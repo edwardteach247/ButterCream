@@ -1626,31 +1626,62 @@ uint pack(float3 c) {
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
 groupshared float raise_tile_d[10][10];
+groupshared uint raise_tile_ao[5][5];
+groupshared float4 raise_tile_pt[16][4];
 [RootSignature(RS_RAISE)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     float2 size = float2(width, height);
+    float2 inv_size = 1.0 / size;
     int2 max_p = int2(width - 1, height - 1);
-    // Cooperatively load an 8x8 + 1px-halo depth tile into LDS BEFORE any early return
-    // (cuts c/l/r/u/d depth loads 3.2x: 320 -> 100 per threadgroup).
+    // Cooperatively load:
+    //  - 10x10 linear depth tile (`-1.0` for sky/non-finite; 320 -> 100 divides/group)
+    //  - 5x5 half-res AO tile (256 -> 25 global loads/group)
+    //  - 4x4 probe tile when `width >= 800 && height >= 450` (1024 -> 64 float4 loads/group)
+    // Total LDS: 400 + 100 + 1024 = 1524 B.
     int2 tile_base = int2(gid.xy) * 8 - int2(1, 1);
     uint tid = gtid.y * 8u + gtid.x;
     int2 loc0 = int2(tid % 10u, tid / 10u);
-    raise_tile_d[loc0.y][loc0.x] = depth.Load(int3(clamp(tile_base + loc0, int2(0, 0), max_p), 0));
+    float d0 = depth.Load(int3(clamp(tile_base + loc0, int2(0, 0), max_p), 0));
+    raise_tile_d[loc0.y][loc0.x] = (!ok1(d0) || d0 <= 0.0) ? -1.0 : min(near / max(d0, 1e-7), 1000.0);
     uint tid1 = tid + 64u;
     if (tid1 < 100u) {
         int2 loc1 = int2(tid1 % 10u, tid1 / 10u);
-        raise_tile_d[loc1.y][loc1.x] = depth.Load(int3(clamp(tile_base + loc1, int2(0, 0), max_p), 0));
+        float d1 = depth.Load(int3(clamp(tile_base + loc1, int2(0, 0), max_p), 0));
+        raise_tile_d[loc1.y][loc1.x] = (!ok1(d1) || d1 <= 0.0) ? -1.0 : min(near / max(d1, 1e-7), 1000.0);
+    }
+    uint half_w = (width + 1u) >> 1;
+    uint half_h = (height + 1u) >> 1;
+    int2 ao_base = int2(gid.xy) * 4;
+    if (strength > 0.0 && tid < 25u) {
+        int2 lo = int2(tid % 5u, tid / 5u);
+        int2 hq = clamp(ao_base + lo, int2(0, 0), int2(int(half_w) - 1, int(half_h) - 1));
+        raise_tile_ao[lo.y][lo.x] = ao_half[uint(hq.y) * half_w + uint(hq.x)];
+    }
+    // `g_max - g_min = 7*(PX/width) + 0.5 <= 1.90 < 2.0` at `width >= 800 && height >= 450`,
+    // so `floor(g_max) - floor(g_min - 1e-5) <= 2` and every `g0 + {0,1}` lies strictly in `[pt_base, pt_base + 3]`.
+    bool use_pt_tile = (constant <= 0.0) && (width >= 800u) && (height >= 450u);
+    int2 pt_base = int2(0, 0);
+    if (use_pt_tile) {
+        float2 g_min = (float2(gid.xy * 8u) + 0.5) * inv_size * float2(PX, PY) - 0.75;
+        pt_base = int2(floor(g_min - 1e-5));
+        uint pt_i = tid >> 2;
+        uint pt_c = tid & 3u;
+        int2 pt_off = int2(pt_i & 3u, pt_i >> 2);
+        int2 pq = clamp(pt_base + pt_off, int2(0, 0), int2(PX - 1, PY - 1));
+        uint qi = uint(pq.y * PX + pq.x);
+        raise_tile_pt[pt_i][pt_c] = (pt_c == 3u)
+            ? float4(points[POINT_Z_OFF + qi].x, 0.0, 0.0, 0.0)
+            : points[qi * 3u + pt_c];
     }
     GroupMemoryBarrierWithGroupSync();
     if (at.x >= width || at.y >= height) return;
-    float2 inv_size = 1.0 / size;
     float tan_x = tan_y * size.x * inv_size.y;
     int2 p = int2(at.xy);
-    float d_raw = raise_tile_d[gtid.y + 1u][gtid.x + 1u];
+    float z_raw = raise_tile_d[gtid.y + 1u][gtid.x + 1u];
     // Skip only true sky (`d <= 0.0` in reversed-Z); distant geometry (`c.z > 900.0`)
     // skips neighbor/AO sampling below while still running the scrub/clamp on `light[p]`.
-    if (!ok1(d_raw) || d_raw <= 0.0) {
+    if (z_raw < 0.0) {
         if (once > 0.0) {
             float2 gc = (float2(p) + 0.5) * inv_size * float2(CX, CY);
             uint2 cell = min(uint2(gc), uint2(CX - 1, CY - 1));
@@ -1662,7 +1693,6 @@ void raise(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
         }
         return;
     }
-    float z_raw = min(near / max(d_raw, 1e-7), 1000.0);
     float2 ndc_p = (float2(p) + 0.5) * inv_size * 2.0 - 1.0;
     float3 c = float3(ndc_p.x * tan_x * z_raw, -ndc_p.y * tan_y * z_raw, z_raw);
     float3 n = float3(0.0, 0.0, -1.0);
@@ -1671,10 +1701,10 @@ void raise(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
     if (c.z <= 900.0) {
         float2 step_ndc = 2.0 * inv_size;
-        float zl = min(near / max(raise_tile_d[gtid.y + 1u][gtid.x], 1e-7), 1000.0);
-        float zr = min(near / max(raise_tile_d[gtid.y + 1u][gtid.x + 2u], 1e-7), 1000.0);
-        float zu = min(near / max(raise_tile_d[gtid.y][gtid.x + 1u], 1e-7), 1000.0);
-        float zd = min(near / max(raise_tile_d[gtid.y + 2u][gtid.x + 1u], 1e-7), 1000.0);
+        float zl = raise_tile_d[gtid.y + 1u][gtid.x]; zl = zl < 0.0 ? 1000.0 : zl;
+        float zr = raise_tile_d[gtid.y + 1u][gtid.x + 2u]; zr = zr < 0.0 ? 1000.0 : zr;
+        float zu = raise_tile_d[gtid.y][gtid.x + 1u]; zu = zu < 0.0 ? 1000.0 : zu;
+        float zd = raise_tile_d[gtid.y + 2u][gtid.x + 1u]; zd = zd < 0.0 ? 1000.0 : zd;
         float3 l = float3((ndc_p.x - step_ndc.x) * tan_x * zl, -ndc_p.y * tan_y * zl, zl);
         float3 r = float3((ndc_p.x + step_ndc.x) * tan_x * zr, -ndc_p.y * tan_y * zr, zr);
         float3 u = float3(ndc_p.x * tan_x * zu, -(ndc_p.y - step_ndc.y) * tan_y * zu, zu);
@@ -1684,15 +1714,13 @@ void raise(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
         n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
         if (dot(n, c) > 0.0) n = -n;
         if (strength > 0.0 && c.z < 400.0) {
-            uint half_w = (width + 1u) >> 1;
-            uint half_h = (height + 1u) >> 1;
             float2 hg = float2(p) * 0.5;
             int2 h0 = int2(floor(hg));
             float2 hf = hg - float2(h0);
             float ao_sum = 0.0, ao_w = 0.0;
             [unroll] for (int k = 0; k < 4; k++) {
-                int2 hq = clamp(h0 + int2(k & 1, k >> 1), int2(0, 0), int2(int(half_w) - 1, int(half_h) - 1));
-                uint packed = ao_half[uint(hq.y) * half_w + uint(hq.x)];
+                int2 lh = clamp(h0 + int2(k & 1, k >> 1) - ao_base, int2(0, 0), int2(4, 4));
+                uint packed = raise_tile_ao[lh.y][lh.x];
                 float o_k = f16tof32(packed & 0xffffu);
                 float z_k = f16tof32(packed >> 16);
                 float2 b = float2((k & 1) ? hf.x : (1.0 - hf.x), (k >> 1) ? hf.y : (1.0 - hf.y));
@@ -1722,16 +1750,27 @@ void raise(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
         float4 sr = 0, sg = 0, sb = 0;
         float sum = 0;
         [unroll] for (int k = 0; k < 4; k++) {
-            int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
-            uint qi = uint(q.y * PX + q.x);
-            float z = points[POINT_Z_OFF + qi].x;
             float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
-            float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
-            uint at0 = qi * 3u;
-            sr += w * points[at0];
-            sg += w * points[at0 + 1];
-            sb += w * points[at0 + 2];
-            sum += w;
+            if (use_pt_tile) {
+                int2 lp = clamp(g0 + int2(k & 1, k >> 1) - pt_base, int2(0, 0), int2(3, 3));
+                uint pi = uint(lp.y * 4 + lp.x);
+                float z = raise_tile_pt[pi][3].x;
+                float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
+                sr += w * raise_tile_pt[pi][0];
+                sg += w * raise_tile_pt[pi][1];
+                sb += w * raise_tile_pt[pi][2];
+                sum += w;
+            } else {
+                int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+                uint qi = uint(q.y * PX + q.x);
+                float z = points[POINT_Z_OFF + qi].x;
+                float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
+                uint at0 = qi * 3u;
+                sr += w * points[at0];
+                sg += w * points[at0 + 1];
+                sb += w * points[at0 + 2];
+                sum += w;
+            }
         }
         float3 all = float3(sr.w, sg.w, sb.w) / sum;
         found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;

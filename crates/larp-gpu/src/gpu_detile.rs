@@ -24,10 +24,12 @@ use larp_formats::texture::{Dimension, Layout, Swizzle};
 /// Maximum single-op tiled or detiled size routed through GPU compute detile (64 MiB).
 const MAX_OP_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum pooled VRAM kept across frames for transient detile staging buffers:
-/// `128 MiB` on `>= 20 GiB` GPUs (RTX 4090/5090), `64 MiB` below (holds at least two
-/// `budget / 2` slabs or 4–8 smaller overlapping slabs; still reclaimed down to `0`
-/// by `trim_scratch_pool` on VRAM pressure).
+/// - `< 10 GiB` (8 GB cards): `64 MiB` (`2 × 32 MiB` packs; reclaimed down to `0` on pressure).
+/// - `10..20 GiB` (12–16 GB cards): `128 MiB` (`4 × 32 MiB` packs matching `ASYNC_RING_SLOTS = 4`
+///   so overlapping async compute packs stop churning `CreateCommittedResource`).
+/// - `>= 20 GiB` (RTX 4090/5090): `128 MiB` (`2 × 64 MiB` packs).
 const POOL_BUDGET_LOW_BYTES: u64 = 64 * 1024 * 1024;
+const POOL_BUDGET_MID_BYTES: u64 = 128 * 1024 * 1024;
 const POOL_BUDGET_HIGH_BYTES: u64 = 128 * 1024 * 1024;
 /// Maximum number of retained staging buffers in `SCRATCH_POOL` so tiny slices
 /// never poison the pool and force repeated synchronous `CreateCommittedResource` calls.
@@ -51,17 +53,33 @@ fn flush_wc_fence() {
 }
 
 #[inline]
-fn pool_budget_bytes() -> u64 {
-    let vram = crate::host::host().map_or(0, |h| h.adapter_memory());
-    if vram >= HIGH_VRAM_POOL_THRESHOLD { POOL_BUDGET_HIGH_BYTES } else { POOL_BUDGET_LOW_BYTES }
+const fn pool_budget_bytes_for(vram: u64) -> u64 {
+    if vram >= HIGH_VRAM_POOL_THRESHOLD {
+        POOL_BUDGET_HIGH_BYTES
+    } else if vram >= MID_VRAM_POOL_THRESHOLD {
+        POOL_BUDGET_MID_BYTES
+    } else {
+        POOL_BUDGET_LOW_BYTES
+    }
 }
 
-/// Per-submission multi-batch packing ceiling (`pool_budget / 2`: `32 MiB` on `< 20 GiB`,
-/// `64 MiB` on `>= 20 GiB`) so packed `Op::GpuDetile` ops never exceed `POOL_BUDGET_*`
-/// and two full-size packs can coexist in the scratch pool without evicting each other.
+#[inline]
+const fn scratch_pack_budget_bytes_for(vram: u64) -> u64 {
+    if vram >= HIGH_VRAM_POOL_THRESHOLD {
+        POOL_BUDGET_HIGH_BYTES / 2
+    } else {
+        POOL_BUDGET_LOW_BYTES / 2
+    }
+}
+
+/// Per-submission multi-batch packing ceiling (`32 MiB` on `< 20 GiB`, `64 MiB` on
+/// `>= 20 GiB`). Kept at `32 MiB` on `10..20 GiB` while `pool_budget_bytes_for()` grows
+/// to `128 MiB` so `12–16 GB` GPUs retain 4 overlapping `32 MiB` slabs (= `ASYNC_RING_SLOTS`)
+/// instead of 2× `64 MiB` slabs.
 #[inline]
 pub(crate) fn scratch_pack_budget_bytes() -> u64 {
-    pool_budget_bytes() / 2
+    let vram = crate::host::host().map_or(0, |h| h.adapter_memory());
+    scratch_pack_budget_bytes_for(vram)
 }
 
 /// Stride of each packed batch job record in `u32` words (21 params + `groups_x` + `groups_y` + `group_start`).
@@ -106,8 +124,12 @@ unsafe impl Send for Batch {}
 /// protected by the `768 MiB` `MIN_VRAM_HEADROOM_BYTES` runtime gate); `!mesh`/legacy
 /// and `<= 4.5 GiB` `ultra_low_vram` GPUs auto-stay on CPU detiling.
 const AUTO_VRAM_THRESHOLD: u64 = crate::texheap::ULTRA_LOW_VRAM_MAX;
-/// High-VRAM threshold (20 GiB) enabling the larger `128 MiB` scratch pool budget
-/// and `8 MiB` scratch floor slab without squeezing 6–19 GiB GPUs.
+/// Mid-VRAM threshold (10 GiB) enabling the `128 MiB` (`4 × 32 MiB`) scratch pool budget
+/// on 12–16 GB GPUs (`RTX 3080 Ti`, `RX 6700 XT`, `RTX 4080/5070 Ti`) while keeping `< 10 GiB`
+/// at `64 MiB`.
+const MID_VRAM_POOL_THRESHOLD: u64 = 10 << 30;
+/// High-VRAM threshold (20 GiB) enabling `64 MiB` per-pack slabs and the `8 MiB` scratch
+/// floor slab without squeezing 6–19 GiB GPUs.
 const HIGH_VRAM_POOL_THRESHOLD: u64 = 20 << 30;
 /// Default auto-offload floor (`64 KiB`) when `LARP_GPU_DETILE` is unset/`auto`
 /// on modern DX12 GPUs (keeps `< 64 KiB` mips on CPU + `COPY_STREAM` DMA so tiny
@@ -1349,13 +1371,13 @@ impl<T> ScratchPoolCore<T> {
         ready_after: u64,
         compute_ready_after: u64,
         budget: u64,
+        max_cached_slab: u64,
         max_entries: usize,
     ) -> Vec<(T, u64)> {
         let mut evicted = Vec::new();
-        // Cap cached slabs at `budget / 2` (matches `scratch_pack_budget_bytes`) so a rare
+        // Cap cached slabs at `max_cached_slab` (`scratch_pack_budget_bytes`) so a rare
         // oversized boot/urgent burst (e.g. 64–88 MiB) never evicts the warm multi-slab pool
-        // or occupies 100% of `SCRATCH_POOL` while in-flight, starving concurrent drains.
-        let max_cached_slab = budget / 2;
+        // or occupies 50–100% of `SCRATCH_POOL` while in-flight, starving concurrent drains.
         if size > max_cached_slab || max_entries == 0 {
             evicted.push((buffer, size));
             return evicted;
@@ -1533,11 +1555,13 @@ pub(crate) fn take_scratch(
 
 /// Returns a staging buffer to the pool after submission `submission` finishes.
 pub(crate) fn return_scratch(buffer: ID3D12Resource, size: u64, _state: D3D12_RESOURCE_STATES, submission: u64) {
-    let budget = pool_budget_bytes();
+    let vram = crate::host::host().map_or(0, |h| h.adapter_memory());
+    let budget = pool_budget_bytes_for(vram);
+    let max_cached_slab = scratch_pack_budget_bytes_for(vram);
     let compute_ready_after = take_scratch_compute_fence(&buffer);
     let evicted = {
         let mut pool = SCRATCH_POOL.lock().unwrap_or_else(|e| e.into_inner());
-        pool.put(buffer, size, submission, compute_ready_after, budget, MAX_POOL_ENTRIES)
+        pool.put(buffer, size, submission, compute_ready_after, budget, max_cached_slab, MAX_POOL_ENTRIES)
     };
     if !evicted.is_empty() {
         SCRATCH_POOL_EVICTS.fetch_add(evicted.len() as u64, Relaxed);
@@ -2376,36 +2400,56 @@ mod tests {
     fn scratch_pool_rejects_slab_above_half_budget_so_pool_never_starves() {
         let mut pool: ScratchPoolCore<u32> = ScratchPoolCore::new();
         let budget = 64 << 20;
-        assert!(pool.put(32, 32 << 20, 1, 0, budget, MAX_POOL_ENTRIES).is_empty());
-        assert!(pool.put(16, 16 << 20, 2, 0, budget, MAX_POOL_ENTRIES).is_empty());
-        assert!(pool.put(81, 8 << 20, 3, 0, budget, MAX_POOL_ENTRIES).is_empty());
-        assert!(pool.put(82, 8 << 20, 4, 0, budget, MAX_POOL_ENTRIES).is_empty());
+        let cap = budget / 2;
+        assert!(pool.put(32, 32 << 20, 1, 0, budget, cap, MAX_POOL_ENTRIES).is_empty());
+        assert!(pool.put(16, 16 << 20, 2, 0, budget, cap, MAX_POOL_ENTRIES).is_empty());
+        assert!(pool.put(81, 8 << 20, 3, 0, budget, cap, MAX_POOL_ENTRIES).is_empty());
+        assert!(pool.put(82, 8 << 20, 4, 0, budget, cap, MAX_POOL_ENTRIES).is_empty());
         // Oversized 64 MiB / 88 MiB bursts are rejected immediately without evicting warm slabs.
-        assert_eq!(pool.put(64, 64 << 20, 5, 0, budget, MAX_POOL_ENTRIES), vec![(64, 64 << 20)]);
-        assert_eq!(pool.put(88, 88 << 20, 6, 0, budget, MAX_POOL_ENTRIES), vec![(88, 88 << 20)]);
+        assert_eq!(pool.put(64, 64 << 20, 5, 0, budget, cap, MAX_POOL_ENTRIES), vec![(64, 64 << 20)]);
+        assert_eq!(pool.put(88, 88 << 20, 6, 0, budget, cap, MAX_POOL_ENTRIES), vec![(88, 88 << 20)]);
         assert_eq!(pool.entries.len(), 4);
 
         // Two full `budget / 2` slabs coexist, and an overlapping 4 MiB return evicts the oldest
         // rather than trapping the pool at 100% busy.
         let mut pair: ScratchPoolCore<u32> = ScratchPoolCore::new();
-        assert!(pair.put(1, 32 << 20, 10, 0, budget, MAX_POOL_ENTRIES).is_empty());
-        assert!(pair.put(2, 32 << 20, 11, 0, budget, MAX_POOL_ENTRIES).is_empty());
-        assert_eq!(pair.put(3, 4 << 20, 12, 0, budget, MAX_POOL_ENTRIES), vec![(1, 32 << 20)]);
+        assert!(pair.put(1, 32 << 20, 10, 0, budget, cap, MAX_POOL_ENTRIES).is_empty());
+        assert!(pair.put(2, 32 << 20, 11, 0, budget, cap, MAX_POOL_ENTRIES).is_empty());
+        assert_eq!(pair.put(3, 4 << 20, 12, 0, budget, cap, MAX_POOL_ENTRIES), vec![(1, 32 << 20)]);
         assert_eq!(pair.entries.len(), 2);
         assert!(pair.entries.iter().any(|e| e.buffer == 3 && e.size == 4 << 20));
+
+        // 12–16 GB (`10..20 GiB`) retains four 32 MiB overlapping slabs (= `ASYNC_RING_SLOTS`),
+        // keeping `pack_budget` at 32 MiB so a 64 MiB burst cannot collapse the pool to 2 slabs.
+        assert_eq!(pool_budget_bytes_for(8 << 30), 64 << 20);
+        assert_eq!(scratch_pack_budget_bytes_for(8 << 30), 32 << 20);
+        assert_eq!(pool_budget_bytes_for(12 << 30), 128 << 20);
+        assert_eq!(scratch_pack_budget_bytes_for(12 << 30), 32 << 20);
+        assert_eq!(pool_budget_bytes_for(24 << 30), 128 << 20);
+        assert_eq!(scratch_pack_budget_bytes_for(24 << 30), 64 << 20);
+        let mut mid: ScratchPoolCore<u32> = ScratchPoolCore::new();
+        let mid_b = pool_budget_bytes_for(12 << 30);
+        let mid_cap = scratch_pack_budget_bytes_for(12 << 30);
+        for id in 1..=4u32 {
+            assert!(mid.put(id, 32 << 20, id as u64, 0, mid_b, mid_cap, MAX_POOL_ENTRIES).is_empty());
+        }
+        assert_eq!(mid.entries.len(), 4);
+        assert_eq!(mid.put(5, 64 << 20, 5, 0, mid_b, mid_cap, MAX_POOL_ENTRIES), vec![(5, 64 << 20)]);
+        assert_eq!(mid.entries.len(), 4);
     }
 
     #[test]
     fn scratch_pool_evicts_small_buffers_and_respects_compute_fence() {
         let mut pool: ScratchPoolCore<u32> = ScratchPoolCore::new();
         let budget = 32 << 20;
+        let cap = budget / 2;
         // Fill pool with eight 4 MiB buffers (= 32 MiB).
         for id in 1..=8u32 {
-            let evicted = pool.put(id, 4 << 20, id as u64, 0, budget, MAX_POOL_ENTRIES);
+            let evicted = pool.put(id, 4 << 20, id as u64, 0, budget, cap, MAX_POOL_ENTRIES);
             assert!(evicted.is_empty());
         }
         // Returning a 16 MiB buffer must evict smaller entries to fit within budget instead of rejecting.
-        let evicted = pool.put(99, 16 << 20, 10, 50, budget, MAX_POOL_ENTRIES);
+        let evicted = pool.put(99, 16 << 20, 10, 50, budget, cap, MAX_POOL_ENTRIES);
         assert_eq!(evicted.len(), 4, "must evict 4x4MiB to make room for 16MiB within 32MiB");
         // Must NOT hand out buffer 99 while its async COMPUTE fence (50) is incomplete,
         // even if GRAPHICS submission (10) already completed!
@@ -2448,10 +2492,11 @@ mod tests {
     fn scratch_pool_trim_idle_evicts_largest_completed_and_skips_inflight() {
         let mut pool: ScratchPoolCore<u32> = ScratchPoolCore::new();
         let budget = 64 << 20;
-        pool.put(1, 4 << 20, 5, 10, budget, MAX_POOL_ENTRIES);
-        pool.put(2, 16 << 20, 5, 10, budget, MAX_POOL_ENTRIES);
-        pool.put(3, 32 << 20, 12, 10, budget, MAX_POOL_ENTRIES); // graphics in-flight
-        pool.put(4, 8 << 20, 5, 20, budget, MAX_POOL_ENTRIES);   // compute in-flight
+        let cap = budget / 2;
+        pool.put(1, 4 << 20, 5, 10, budget, cap, MAX_POOL_ENTRIES);
+        pool.put(2, 16 << 20, 5, 10, budget, cap, MAX_POOL_ENTRIES);
+        pool.put(3, 32 << 20, 12, 10, budget, cap, MAX_POOL_ENTRIES); // graphics in-flight
+        pool.put(4, 8 << 20, 5, 20, budget, cap, MAX_POOL_ENTRIES);   // compute in-flight
         let evicted = pool.trim_idle(0, 10, 15);
         assert_eq!(evicted, vec![(2, 16 << 20), (1, 4 << 20)]);
         assert_eq!(pool.entries.len(), 2);

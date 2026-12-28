@@ -376,7 +376,12 @@ impl IndirectionTable {
         if max_reclaim == 0 || !self.has_drainable_quarantine(landed_frame) {
             return 0;
         }
-        let mut ready = Vec::new();
+        thread_local! {
+            static READY_SCRATCH: std::cell::RefCell<Vec<u32>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut ready = READY_SCRATCH.with(|c| c.try_borrow_mut().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default());
+        ready.clear();
         {
             let mut q = self.quarantine.lock().unwrap_or_else(|e| e.into_inner());
             while ready.len() < max_reclaim
@@ -396,11 +401,21 @@ impl IndirectionTable {
             }
         }
         let count = ready.len() as u32;
-        for phys in ready {
+        for phys in ready.drain(..) {
             on_reclaim(phys);
             self.live_phys.fetch_sub(1, Ordering::Relaxed);
             self.push_shard(&self.shards[(phys as usize) & (FREELIST_SHARDS - 1)], phys);
         }
+        if ready.capacity() > 16_384 {
+            ready.shrink_to(2048);
+        }
+        let _ = READY_SCRATCH.try_with(|c| {
+            if let Ok(mut slot) = c.try_borrow_mut()
+                && slot.capacity() < ready.capacity()
+            {
+                *slot = ready;
+            }
+        });
         count
     }
 

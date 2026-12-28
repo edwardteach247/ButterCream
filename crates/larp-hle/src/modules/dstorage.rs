@@ -2101,15 +2101,18 @@ struct File {
 }
 
 #[inline]
-const fn unbuffered_min_bytes_for(mode: UnbufferedMode, hdd: bool, use_ioring: bool) -> usize {
+const fn unbuffered_min_bytes_for(mode: UnbufferedMode, hdd: bool, _use_ioring: bool) -> usize {
     match mode {
         UnbufferedMode::On => 1,
-        // On Win10 (`!use_ioring`) SSDs, route all archive reads through
-        // `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` (`tls_read_buf_hits`),
-        // eliminating mixed buffered+unbuffered NTFS contention, OS page-cache
-        // churn, and `ReOpenFile` pool pressure (`c89-unbuf1`: -24.7% dsw,
-        // `reader_reopens=0`; `c89-combo-b1`: -53.3% dsw, `PM >=100ms -14.1%`).
-        UnbufferedMode::Auto if !hdd && !use_ioring => 1,
+        // On all Windows SSDs (Win10 `!IoRing` and Win11 `IoRing` v3, paired with
+        // `11df8750` per-worker `<=128 KiB` `small_aligned_bufs`), route all archive
+        // reads through `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED`, eliminating
+        // mixed buffered+unbuffered NTFS contention and OS page-cache churn:
+        // - 4C/8T Win10 `Laptop-970M`: `-58.1%` dsw (`59.5 -> 25.0..25.6 s`), `>=100: 993..1039 -> 927..952`
+        // - 6C/12T Win11 `pc-6700xt` `4K`: `PM 27.17 -> 28.65 (+5.45%)`, `>=100: 192 -> 13` (w/ `11df8750`)
+        // - 8C/16T Win11 `dev-pc` `4K`: `BU1 30.88`, `0.1% +8.5%`, `worst -14.3%`, `ge100=0`, `decode -30.1%`
+        // HDDs and explicit `LARP_DSTORAGE_UNBUFFERED=0` keep `UNBUFFERED_MIN_BYTES`.
+        UnbufferedMode::Auto if !hdd => 1,
         UnbufferedMode::Auto | UnbufferedMode::Off => UNBUFFERED_MIN_BYTES,
     }
 }
@@ -3760,19 +3763,16 @@ fn bulk_want_below_normal(
     !holding_input && !burst_boost_enabled_for(mode, holding_input, frame, world_drawn, pending)
 }
 
-/// On `<= 12T` CPUs (post-`Win32SyncReaderPool` / `READER_OPEN_LIMIT=512`),
-/// keeping bulk workers at `THREAD_PRIORITY_NORMAL` avoids `BELOW_NORMAL`
-/// preemption stalls AND per-batch `SetThreadPriority` toggles (`4C/8T` Win10
-/// `Laptop-970M` `c89-boost` 2x2: `-60.4%` dsw, `c89-combo-b1`: `Overall 9.9/11.6`,
-/// `PM >=100ms -14.1%`, `create_tex -35.3%`; `6C/12T` Win11 `pc-6700xt`:
-/// `bulk_prio_boosts 20,445 -> 0`, `p99 -5.42 ms`, `PM +0.23`, `DropPSO 96 -> 3`).
-/// `13T+` hosts keep dynamic `LARP_DSTORAGE_BULK_PRIO` gating so CPU ceilings
-/// stay untouched until measured.
-const BULK_STAY_NORMAL_MAX_CPUS: usize = 12;
-
+/// Post-`Win32SyncReaderPool` / `READER_OPEN_LIMIT=512`, keeping bulk workers at
+/// `THREAD_PRIORITY_NORMAL` avoids `BELOW_NORMAL` preemption stalls AND eliminates
+/// `19k..20k+` per-batch `SetThreadPriority` toggles across all tested CPU tiers:
+/// - `4C/8T` Win10 `Laptop-970M`: `-60.4%` dsw, `PM >=100ms -14.1%`
+/// - `6C/12T` Win11 `pc-6700xt`: `bulk_prio_boosts 20,445 -> 0`, `p99 -5.42 ms`, `PM +0.23`, `DropPSO 96 -> 3`
+/// - `8C/16T` Win11 `dev-pc` `4K`: `bulk_prio_boosts 19,381 -> 0`, `0.1% +8.5%`, `worst -14.3%`, `decode -30.1%`
+/// `LARP_DSTORAGE_BULK_PRIO=0` and `LARP_DSTORAGE_BOOST=0` remain kill-switches.
 #[inline]
-const fn bulk_stays_normal_for_tier(usable_cpus: usize) -> bool {
-    usable_cpus <= BULK_STAY_NORMAL_MAX_CPUS
+const fn bulk_stays_normal_for_tier(_usable_cpus: usize) -> bool {
+    true
 }
 
 #[inline(always)]
@@ -3906,6 +3906,29 @@ const WORK_BATCH_BULK: usize = 16;
 const WORK_BATCH_FAST: usize = 8;
 const WORK_BATCH_MAX_SRC_BYTES: u64 = 16 << 20;
 const WORK_BATCH_MAX_BCPACK_DST_BYTES: u64 = 1 << 20;
+/// Base size (`64 KiB`, `16 x 64 KiB = 1 MiB` per worker) and ceiling (`128 KiB`
+/// for unaligned `64 KiB` reads or `64 KiB`-sector volumes) for the per-worker
+/// small `ArchiveAligned` pool. Keeps `<64 KiB` `Win11 IoRing` unbuffered batch
+/// reads out of `SHARED_POOL_MIN_CLASS` (`256 KiB`), eliminating the `77,993`
+/// `shared_pool_evicts` / `32.88 GB` `VirtualAlloc` storm seen on `pc-6700xt`.
+const SMALL_ALIGNED_BASE_BYTES: usize = 64 << 10;
+const SMALL_ALIGNED_MAX_BYTES: usize = 128 << 10;
+
+#[inline]
+const fn small_aligned_bucket(len: usize, align: usize) -> usize {
+    let min_sz = if len > align { len } else { align };
+    let base = if min_sz > SMALL_ALIGNED_BASE_BYTES {
+        min_sz
+    } else {
+        SMALL_ALIGNED_BASE_BYTES
+    };
+    let pow2 = base.next_power_of_two();
+    if pow2 > SMALL_ALIGNED_MAX_BYTES {
+        SMALL_ALIGNED_MAX_BYTES
+    } else {
+        pow2
+    }
+}
 
 #[inline]
 fn next_backlog_unpinned(currently_unpinned: bool, pending: usize, high_water: usize) -> bool {
@@ -3924,6 +3947,7 @@ fn next_backlog_unpinned(currently_unpinned: bool, pending: usize, high_water: u
 pub(super) struct BatchScratch {
     bufs: Vec<Vec<u8>>,
     aligned_bufs: Vec<AlignedBuf>,
+    small_aligned_bufs: Vec<AlignedBuf>,
     in_use_bytes: usize,
     tracker: scratch::WindowTracker,
 }
@@ -3933,6 +3957,7 @@ impl BatchScratch {
         Self {
             bufs: Vec::new(),
             aligned_bufs: Vec::new(),
+            small_aligned_bufs: Vec::new(),
             in_use_bytes: 0,
             tracker: scratch::WindowTracker::new(),
         }
@@ -4002,6 +4027,29 @@ impl BatchScratch {
     }
 
     fn take_aligned(&mut self, len: usize, align: usize) -> Option<AlignedBuf> {
+        if len <= SMALL_ALIGNED_MAX_BYTES && align <= SMALL_ALIGNED_MAX_BYTES {
+            let best_small = self
+                .small_aligned_bufs
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.fits(len, align))
+                .min_by_key(|(_, b)| b.cap())
+                .map(|(i, _)| i);
+            let buf = match best_small {
+                Some(i) => self.small_aligned_bufs.swap_remove(i),
+                None => {
+                    let want = if len == 0 {
+                        0
+                    } else {
+                        small_aligned_bucket(len, align)
+                    };
+                    AlignedBuf::new(want, align)?
+                }
+            };
+            self.in_use_bytes = self.in_use_bytes.saturating_add(len);
+            self.tracker.note(self.in_use_bytes);
+            return Some(buf);
+        }
         let best = self
             .aligned_bufs
             .iter()
@@ -4051,6 +4099,14 @@ impl BatchScratch {
         let retain_cap = current_unbuf_retain_cap();
         let cap = buf.cap();
         if cap == 0 {
+            return;
+        }
+        if cap <= SMALL_ALIGNED_MAX_BYTES {
+            // Keep `<= 128 KiB` unbuffered batch buffers strictly local so they
+            // never evict hot `8/16 MiB` slots or churn `shared_aligned_pool`.
+            if self.small_aligned_bufs.len() < WORK_BATCH_BULK {
+                self.small_aligned_bufs.push(buf);
+            }
             return;
         }
         if cap > retain_cap {
@@ -4140,13 +4196,16 @@ impl BatchScratch {
     }
 
     pub(super) fn holding(&self) -> bool {
-        !self.bufs.is_empty() || !self.aligned_bufs.is_empty()
+        !self.bufs.is_empty()
+            || !self.aligned_bufs.is_empty()
+            || !self.small_aligned_bufs.is_empty()
     }
 
     pub(super) fn total_capacity(&self) -> usize {
         let plain: usize = self.bufs.iter().map(Vec::capacity).sum();
         let aligned: usize = self.aligned_bufs.iter().map(AlignedBuf::cap).sum();
-        plain.saturating_add(aligned)
+        let small: usize = self.small_aligned_bufs.iter().map(AlignedBuf::cap).sum();
+        plain.saturating_add(aligned).saturating_add(small)
     }
 
     pub(super) fn after_batch(&mut self) {
@@ -4182,6 +4241,16 @@ impl BatchScratch {
                 false
             }
         });
+        self.small_aligned_bufs.retain(|b| {
+            let cap = b.cap();
+            if cap <= budget && kept.saturating_add(cap) <= budget {
+                kept += cap;
+                true
+            } else {
+                freed += cap;
+                false
+            }
+        });
         self.bufs.retain(|v| {
             let cap = v.capacity();
             if cap <= budget && kept.saturating_add(cap) <= budget {
@@ -4199,7 +4268,10 @@ impl BatchScratch {
         self.in_use_bytes = 0;
         let freed_plain: usize = self.bufs.drain(..).map(|v| v.capacity()).sum();
         let freed_aligned: usize = self.aligned_bufs.drain(..).map(|b| b.cap()).sum();
-        let freed = freed_plain.saturating_add(freed_aligned);
+        let freed_small: usize = self.small_aligned_bufs.drain(..).map(|b| b.cap()).sum();
+        let freed = freed_plain
+            .saturating_add(freed_aligned)
+            .saturating_add(freed_small);
         self.tracker.reset();
         scratch::record_released_idle(freed);
         freed
@@ -9998,11 +10070,13 @@ mod queue_tests {
         let f_hdd = File::new_with_mode(path_str.clone(), open_std(), Some(true), None, UnbufferedMode::Auto);
         assert!(f_hdd.unbuffered.is_none());
 
-        // `Auto` on SSD with `use_ioring = true` keeps the 64 KiB threshold;
-        // on Win10 (`use_ioring = false`) SSDs, routes all non-empty sizes through unbuffered (min_bytes = 1).
+        // `Auto` on all Windows SSDs (`use_ioring = true` and `false`) routes all
+        // non-empty sizes through unbuffered (min_bytes = 1).
         let f_auto = File::new_with_mode(path_str.clone(), open_std(), Some(false), None, UnbufferedMode::Auto);
         assert!(f_auto.unbuffered.is_some());
-        assert!(f_auto.active_unbuffered(UNBUFFERED_MIN_BYTES - 1).is_none());
+        assert_eq!(f_auto.unbuffered_min_bytes, 1);
+        assert!(f_auto.active_unbuffered(1).is_some());
+        assert!(f_auto.active_unbuffered(UNBUFFERED_MIN_BYTES - 1).is_some());
         assert!(f_auto.active_unbuffered(UNBUFFERED_MIN_BYTES).is_some());
         assert!(f_auto.probe_unbuffered());
         assert!(f_auto.is_unbuffered_probed());
@@ -10010,7 +10084,10 @@ mod queue_tests {
             File::new_with_mode_io(path_str.clone(), open_std(), Some(false), None, UnbufferedMode::Auto, false);
         assert_eq!(f_auto_win10.unbuffered_min_bytes, 1);
         assert!(f_auto_win10.active_unbuffered(1).is_some());
+        assert_eq!(unbuffered_min_bytes_for(UnbufferedMode::Auto, false, true), 1);
+        assert_eq!(unbuffered_min_bytes_for(UnbufferedMode::Auto, true, true), UNBUFFERED_MIN_BYTES);
         assert_eq!(unbuffered_min_bytes_for(UnbufferedMode::Auto, true, false), UNBUFFERED_MIN_BYTES);
+        assert_eq!(unbuffered_min_bytes_for(UnbufferedMode::Off, false, true), UNBUFFERED_MIN_BYTES);
         assert_eq!(unbuffered_min_bytes_for(UnbufferedMode::Off, false, false), UNBUFFERED_MIN_BYTES);
 
         // `On` routes all non-empty sizes through unbuffered (min_bytes = 1).
@@ -10112,7 +10189,7 @@ mod queue_tests {
         let mut bs = BatchScratch::new();
         let b = bs.take_aligned(70_000, sector).unwrap();
         assert!((b.as_ptr() as usize).is_multiple_of(sector));
-        assert_eq!(b.cap(), SHARED_POOL_MIN_CLASS);
+        assert_eq!(b.cap(), SMALL_ALIGNED_MAX_BYTES);
         bs.give_aligned(b, 70_000);
         assert!(bs.holding());
         assert!(bs.total_capacity() >= 70_000);
@@ -10770,53 +10847,22 @@ mod queue_tests {
         // Settled gameplay (>= 5 s): drops cleanly to BELOW_NORMAL so 1% lows never regress.
         assert!(bulk_want_below_normal(1, false, 500, Some(WORLD_LOAD_SETTLE), 64));
 
-        // Dynamic `LARP_DSTORAGE_BULK_PRIO` gameplay boost (`W23C-5(c)` + `c89-boost`):
-        // - `<= 12T` CPUs (4C/8T Win10 `Laptop-970M`, 6C/12T Win11 `pc-6700xt`) stay NORMAL
+        // Dynamic `LARP_DSTORAGE_BULK_PRIO` gameplay boost (`c89-boost` + `pw4k-ds-4way`):
+        // - all CPU tiers (4C/8T Win10, 6C/12T Win11, 8C/16T Win11, 17T+) stay NORMAL
         //   with zero per-batch `SetThreadPriority` toggles (`bulk_prio_boosts = 0`)
-        // - boosts on large class=3 zlib regardless of core count or queue depth on `13T+`
-        // - boosts on deep backlog (`>= 32`) on `13..=16` logical-CPU hosts (e.g. 8C/16T)
-        // - stays BELOW_NORMAL on 16T light/non-RT streaming (< 32 pending) and 17T+ ordinary backlogs
         // - kill-switch (`bulk_prio_on = false`) and `LARP_DSTORAGE_BOOST=0` disable unconditionally.
+        for cpus in [8usize, 12, 13, 16, 17, 24, 32] {
+            assert_eq!(
+                bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 0, true, false, cpus),
+                (false, false, false)
+            );
+            assert_eq!(
+                bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, true, cpus),
+                (false, false, false)
+            );
+        }
         assert_eq!(
-            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 0, true, true, 16),
-            (false, true, false)
-        );
-        assert_eq!(
-            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, false, 12),
-            (false, false, false)
-        );
-        assert_eq!(
-            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, false, 8),
-            (false, false, false)
-        );
-        assert_eq!(
-            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 0, true, false, 8),
-            (false, false, false)
-        );
-        assert_eq!(
-            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 31, true, false, 12),
-            (false, false, false)
-        );
-        // 13-16T starvation guard (`W23C-5(c)`, e.g. Ryzen 7 7700X 16T & 6P+4E 16T):
-        assert_eq!(
-            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 31, true, false, 16),
-            (true, false, false)
-        );
-        assert_eq!(
-            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 32, true, false, 13),
-            (false, false, true)
-        );
-        assert_eq!(
-            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, false, 16),
-            (false, false, true)
-        );
-        // 17T+ / 24T hybrid ordinary backlog stays BELOW_NORMAL (RT zlib still boosts):
-        assert_eq!(
-            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, false, 17),
-            (true, false, false)
-        );
-        assert_eq!(
-            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, false, 24),
+            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, false, true, 16),
             (true, false, false)
         );
         assert_eq!(
@@ -11141,6 +11187,62 @@ mod queue_tests {
     }
 
     static LARGE_UNBUF_CAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn small_aligned_batch_slab_stays_local_and_avoids_shared_pool_evicts() {
+        let mut bs = BatchScratch::new();
+        let mut held = Vec::new();
+        let mut warm_ptrs = std::collections::HashSet::new();
+        for i in 0..WORK_BATCH_BULK {
+            let len = if i % 2 == 0 { 4096 } else { 32768 };
+            let b = bs.take_aligned(len, 4096).unwrap();
+            assert_eq!(b.cap(), SMALL_ALIGNED_BASE_BYTES);
+            assert!(b.fits(len, 4096));
+            warm_ptrs.insert(b.as_ptr() as usize);
+            held.push((b, len));
+        }
+        assert_eq!(bs.small_aligned_bufs.len(), 0);
+        for (b, len) in held.drain(..) {
+            bs.give_aligned(b, len);
+        }
+        assert_eq!(bs.small_aligned_bufs.len(), WORK_BATCH_BULK);
+        assert_eq!(bs.aligned_bufs.len(), 0);
+        assert_eq!(bs.total_capacity(), WORK_BATCH_BULK * SMALL_ALIGNED_BASE_BYTES);
+
+        // Subsequent 4 KiB..64 KiB batches reuse the exact 16 warm pointers (0 new OS allocs).
+        for _ in 0..4 {
+            let mut reuse_ptrs = std::collections::HashSet::new();
+            for _ in 0..WORK_BATCH_BULK {
+                let b = bs.take_aligned(12288, 4096).unwrap();
+                reuse_ptrs.insert(b.as_ptr() as usize);
+                held.push((b, 12288));
+            }
+            assert_eq!(reuse_ptrs, warm_ptrs);
+            for (b, len) in held.drain(..) {
+                bs.give_aligned(b, len);
+            }
+        }
+
+        // Overflow beyond `WORK_BATCH_BULK` drops locally without touching `aligned_bufs`.
+        let extra = bs.take_aligned(68 << 10, 4096).unwrap();
+        assert_eq!(extra.cap(), SMALL_ALIGNED_MAX_BYTES);
+        bs.give_aligned(extra, 68 << 10);
+        assert_eq!(bs.small_aligned_bufs.len(), WORK_BATCH_BULK);
+        assert_eq!(bs.aligned_bufs.len(), 0);
+
+        // Idle release drains all 16 x 64 KiB = 1 MiB.
+        assert_eq!(bs.release_idle(), WORK_BATCH_BULK * SMALL_ALIGNED_BASE_BYTES);
+        assert!(!bs.holding());
+
+        // Unaligned 64 KiB read (`range.len = 68 KiB`) buckets to 128 KiB and stays local.
+        let b68 = bs.take_aligned(68 << 10, 4096).unwrap();
+        assert_eq!(b68.cap(), SMALL_ALIGNED_MAX_BYTES);
+        bs.give_aligned(b68, 68 << 10);
+        assert_eq!(bs.small_aligned_bufs.len(), 1);
+        assert_eq!(bs.aligned_bufs.len(), 0);
+        assert_eq!(bs.release_idle(), SMALL_ALIGNED_MAX_BYTES);
+        assert!(!bs.holding());
+    }
 
     #[test]
     fn batch_scratch_large_pow2_bucket_and_over_cap_stats() {
@@ -12291,7 +12393,7 @@ mod queue_tests {
             file,
             Some(false),
             None,
-            UnbufferedMode::Auto,
+            UnbufferedMode::Off,
         );
         let before = NON_IORING_SMALL_SYNC_READS.load(Ordering::Relaxed);
         let mut small = vec![0u8; 0x3000];
