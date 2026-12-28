@@ -706,7 +706,6 @@ impl Shader {
     /// DXIL 1.10 (SM 6.10) opcode for `dx.op.rayQuery_CommittedTriangleObjectPosition.f32`
     /// (`DirectXShaderCompiler` `DxilConstants.h` / `utils/hct/hctdb.py`: overload `f`,
     /// `ro`, returns `$vec9` = `<9 x float>` `[p0.xyz, p1.xyz, p2.xyz]`).
-    #[allow(dead_code)]
     pub(super) const DXOP_RAY_QUERY_COMMITTED_TRIANGLE_OBJECT_POSITION: u32 = 320;
 
     /// Effective DXIL shader model minor version (`6`..=`10`, `V3-5.3`).
@@ -722,22 +721,20 @@ impl Shader {
         host_sm610 || (target_sm & 0xF) >= 10
     }
 
-    /// Fail-closed gate for SM 6.10 `dx.op.rayQuery_CommittedTriangleObjectPosition.f32`
+    /// Pure-Rust SM 6.10 emitter for `dx.op.rayQuery_CommittedTriangleObjectPosition.f32`
     /// (opcode [`Self::DXOP_RAY_QUERY_COMMITTED_TRIANGLE_OBJECT_POSITION`] = `320`,
-    /// `V3-5.3` / `V4-C5`).
+    /// `NS3-4.2`).
     ///
     /// Returns `None` without bumping `min_sm_minor` or `flags` (preserving SM 6.6–6.9
-    /// output bit-for-bit) until `emit::bitcode::Module` gains `<9 x float>` vector
-    /// emission (`TypeDef::Vector` + `Op::ExtractElement` for `hctdb.py`'s `$vec9`) and
-    /// `dxil.dll 1.10` / `DXC_6_10` validation is available (current SDK ships `1.9`).
-    /// The prior stub emitted reserved opcode `260` with an invented
-    /// `%dx.types.TrianglePositions` struct; all live `posfetch` paths instead use
-    /// precompiled `cs_6_10` HLSL replacements (`6_10/*.dxil`).
-    #[allow(dead_code)]
+    /// output bit-for-bit) unless the host supports SM 6.10 or `LARP_TARGET_SM=6.10`.
+    /// When enabled, declares and calls `<9 x float> @dx.op.rayQuery_CommittedTriangleObjectPosition.f32(i32 320, i32 %rq)`
+    /// (`Attr::ReadOnly`), sets `min_sm_minor >= 10` (`dx.version` / `dx.valver` = `1.10`,
+    /// `dx.shaderModel` = `6.10`) and `flags::RAYTRACING_TIER_1_1` (`SFI0 = 0x10_0000`),
+    /// and extracts `[p0.xyz, p1.xyz, p2.xyz]` via LLVM 3.7 `extractelement` (code `6`).
     pub(super) fn ray_query_committed_triangle_positions(
         &mut self,
-        _block: usize,
-        _rq: V,
+        block: usize,
+        rq: V,
     ) -> Option<[V; 9]> {
         if !Self::sm610_posfetch_allowed_for(
             super::lower::target_shader_model(),
@@ -745,7 +742,29 @@ impl Shader {
         ) {
             return None;
         }
-        None
+        Some(self.emit_ray_query_committed_triangle_positions(block, rq))
+    }
+
+    pub(super) fn emit_ray_query_committed_triangle_positions(
+        &mut self,
+        block: usize,
+        rq: V,
+    ) -> [V; 9] {
+        self.min_sm_minor = self.min_sm_minor.max(10);
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let vec9 = self.m.vector(9, self.t.f32);
+        let packed = self.op(
+            block,
+            "rayQuery_CommittedTriangleObjectPosition.f32",
+            Attr::ReadOnly,
+            vec9,
+            Self::DXOP_RAY_QUERY_COMMITTED_TRIANGLE_OBJECT_POSITION,
+            &[rq],
+        );
+        std::array::from_fn(|k| {
+            let idx = self.m.i32(k as u32);
+            self.m.extract_element(block, packed, idx)
+        })
     }
 
     /// A compute shader written for waves of 64 lanes, rewritten for host waves of 32 whose
@@ -2959,6 +2978,224 @@ mod tests {
             s.finish()
         };
         assert_eq!(build(false), build(true), "fail-closed posfetch probe must not alter SM 6.6 DXIL");
+    }
+
+    #[test]
+    fn sm610_posfetch_emits_vec9_extractelt_and_validates_with_dxil_1_10() {
+        struct Br<'a> {
+            b: &'a [u8],
+            pos: usize,
+        }
+        impl<'a> Br<'a> {
+            fn read(&mut self, n: u32) -> u64 {
+                let mut v = 0u64;
+                for i in 0..n {
+                    let byte = self.b[self.pos / 8];
+                    v |= u64::from((byte >> (self.pos % 8)) & 1) << i;
+                    self.pos += 1;
+                }
+                v
+            }
+            fn vbr(&mut self, w: u32) -> u64 {
+                let mut v = 0u64;
+                let mut shift = 0u32;
+                let hi = 1u64 << (w - 1);
+                loop {
+                    let c = self.read(w);
+                    v |= (c & (hi - 1)) << shift;
+                    if c & hi == 0 {
+                        return v;
+                    }
+                    shift += w - 1;
+                }
+            }
+            fn align32(&mut self) {
+                let rem = self.pos % 32;
+                if rem != 0 {
+                    self.pos += 32 - rem;
+                }
+            }
+        }
+        fn walk(
+            r: &mut Br<'_>,
+            bid: u64,
+            w: u32,
+            end: usize,
+            vec9_records: &mut Vec<Vec<u64>>,
+            extractelt_records: &mut Vec<Vec<u64>>,
+            named_md: &mut Vec<String>,
+            strtab_names: &mut Vec<String>,
+        ) {
+            while r.pos < end {
+                let code = r.read(w);
+                match code {
+                    0 => {
+                        r.align32();
+                        return;
+                    }
+                    1 => {
+                        let sub = r.vbr(8);
+                        let sw = r.vbr(4) as u32;
+                        r.align32();
+                        let words = r.read(32) as usize;
+                        let sub_end = r.pos + words * 32;
+                        if matches!(sub, 8 | 12 | 14 | 15 | 17) {
+                            walk(
+                                r,
+                                sub,
+                                sw,
+                                sub_end,
+                                vec9_records,
+                                extractelt_records,
+                                named_md,
+                                strtab_names,
+                            );
+                        }
+                        r.pos = sub_end;
+                    }
+                    3 => {
+                        let rc = r.vbr(6);
+                        let nops = r.vbr(6) as usize;
+                        let ops: Vec<u64> = (0..nops).map(|_| r.vbr(6)).collect();
+                        if bid == 17 && rc == 12 {
+                            vec9_records.push(ops);
+                        } else if bid == 12 && rc == 6 {
+                            extractelt_records.push(ops);
+                        } else if bid == 14 && rc == 1 && ops.len() > 1 {
+                            let s: String = ops[1..].iter().map(|&x| x as u8 as char).collect();
+                            strtab_names.push(s);
+                        } else if bid == 15 && rc == 4 {
+                            let s: String = ops.iter().map(|&x| x as u8 as char).collect();
+                            named_md.push(s);
+                        }
+                    }
+                    _ => panic!("unexpected abbrev code {code} in larp-shader bitstream"),
+                }
+            }
+        }
+
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let e = s.entry;
+        let hit = s.m.new_block();
+        let done = s.m.new_block();
+        let (i1, i32t, f32t, void) = (s.t.i1, s.t.i32, s.t.f32, s.t.void);
+        let tlas = s.rtas_handle(0);
+        let uav = s.root_uav_handle(0);
+        let zero_i = s.m.i32(0);
+        let zero_f = s.m.f32(0.0f32.to_bits());
+        let one_f = s.m.f32(1.0f32.to_bits());
+        let tmax = s.m.f32(100.0f32.to_bits());
+        let mask = s.m.i32(0xff);
+        let tid = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero_i]);
+        let rq = s.op(e, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[zero_i]);
+        s.op(
+            e,
+            "rayQuery_TraceRayInline",
+            Attr::NoUnwind,
+            void,
+            179,
+            &[
+                rq, tlas, zero_i, mask, zero_f, zero_f, zero_f, zero_f, zero_f, zero_f, one_f,
+                tmax,
+            ],
+        );
+        let _ = s.op(e, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+        let status = s.op(e, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
+        let one_i = s.m.i32(1);
+        let is_hit = s.m.cmp(e, crate::emit::bitcode::pred::EQ, status, one_i);
+        s.m.terminate(e, Term::CondBr(is_hit, hit, done));
+
+        let pos = s.emit_ray_query_committed_triangle_positions(hit, rq);
+        assert_eq!(s.effective_sm_minor(), 10);
+        assert_ne!(s.flags & flags::RAYTRACING_TIER_1_1, 0);
+        let mut sum = pos[0];
+        for &p in &pos[1..] {
+            sum = s.m.bin(hit, Bin::Add, sum, p);
+        }
+        let byte = s.m.bin(hit, Bin::Mul, tid, s.m.i32(4));
+        let undef_i = s.m.undef(i32t);
+        let undef_f = s.m.undef(f32t);
+        let mask1 = s.m.i8(1);
+        let align4 = s.m.i32(4);
+        s.op(
+            hit,
+            "rawBufferStore.f32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[uav, byte, undef_i, sum, undef_f, undef_f, undef_f, mask1, align4],
+        );
+        s.m.terminate(hit, Term::Br(done));
+        s.m.terminate(done, Term::Ret);
+        assert!(s.m.verify().is_ok(), "SM 6.10 posfetch IR failed Module::verify()");
+
+        let mut dxil = s.finish();
+        let container = crate::dxbc::Container::parse(&dxil).expect("parse DXBC");
+        let sfi0 = u64::from_le_bytes(
+            container.part(crate::dxbc::FourCC::SFI0).expect("SFI0").data[..8]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(sfi0 & 0x10_0000, 0x10_0000, "SFI0 must declare RAYTRACING_TIER_1_1 (0x100000)");
+        let part = container.part(crate::dxbc::FourCC::DXIL).expect("DXIL part");
+        let sm_word = u32::from_le_bytes(part.data[0..4].try_into().unwrap());
+        let dxil_ver = u32::from_le_bytes(part.data[12..16].try_into().unwrap());
+        assert_eq!(sm_word, (5 << 16) | 0x6a, "expected cs_6_10 program version");
+        assert_eq!(dxil_ver, 0x10a, "expected DXIL 1.10");
+
+        let bc_off = u32::from_le_bytes(part.data[16..20].try_into().unwrap()) as usize + 8;
+        let bc = &part.data[bc_off..];
+        assert!(bc.starts_with(b"BC\xC0\xDE"));
+        let mut vec9_records = Vec::new();
+        let mut extractelt_records = Vec::new();
+        let mut named_md = Vec::new();
+        let mut strtab_names = Vec::new();
+        walk(
+            &mut Br { b: bc, pos: 32 },
+            0,
+            2,
+            bc.len() * 8,
+            &mut vec9_records,
+            &mut extractelt_records,
+            &mut named_md,
+            &mut strtab_names,
+        );
+        assert!(
+            vec9_records.iter().any(|r| r.len() == 2 && r[0] == 9),
+            "expected TYPE_CODE_VECTOR (12) with 9 elements, got {vec9_records:?}"
+        );
+        assert_eq!(
+            extractelt_records.len(),
+            9,
+            "expected 9 FUNC_CODE_INST_EXTRACTELT (6) records, got {extractelt_records:?}"
+        );
+        assert!(
+            extractelt_records.iter().all(|r| r.len() == 2),
+            "each EXTRACTELT record must encode [rel_vec, rel_idx], got {extractelt_records:?}"
+        );
+        assert!(
+            strtab_names
+                .iter()
+                .any(|n| n == "dx.op.rayQuery_CommittedTriangleObjectPosition.f32"),
+            "missing dx.op.rayQuery_CommittedTriangleObjectPosition.f32 in symtab: {strtab_names:?}"
+        );
+        assert!(
+            named_md.iter().any(|n| n == "dx.valver"),
+            "missing dx.valver metadata: {named_md:?}"
+        );
+
+        let local_app_data = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+        let dxil_110 = local_app_data
+            .map(|p| p.join(r"dilih\sm610-preview\dxc\bin\x64\dxil.dll"))
+            .filter(|p| p.exists());
+        if let Some(path) = dxil_110 {
+            let mut validator = super::super::validator::Validator::load(Some(&path))
+                .expect("load dxil.dll 1.10");
+            validator
+                .validate(&mut dxil)
+                .expect("dxil.dll 1.10 must validate pure-Rust cs_6_10 posfetch DXIL");
+        }
     }
 
     #[test]

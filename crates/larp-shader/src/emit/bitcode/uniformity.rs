@@ -22,7 +22,9 @@ pub(super) fn uniform(m: &Module, v: V, memo: &mut [Option<bool>], depth: u32) -
             }
             let mut same = |v| uniform(m, v, memo, depth - 1);
             let value = match &m.insts[i].op {
-                Op::Bin(_, a, b) | Op::Cmp(_, a, b) => same(*a) && same(*b),
+                Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::ExtractElement(a, b) => {
+                    same(*a) && same(*b)
+                }
                 Op::Cast(_, v) | Op::Extract(v, _) => same(*v),
                 Op::Select(c, a, b) => same(*c) && same(*a) && same(*b),
                 Op::Call(f, args) => {
@@ -283,7 +285,7 @@ impl Module {
                 return false;
             }
             match &m.insts[idx].op {
-                Op::Bin(_, a, b) | Op::Cmp(_, a, b) => {
+                Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::ExtractElement(a, b) => {
                     uniform_at(m, ctrl, use_blk, *a, base_memo, depth - 1)
                         && uniform_at(m, ctrl, use_blk, *b, base_memo, depth - 1)
                 }

@@ -219,7 +219,12 @@ impl Module {
         let inst = &self.insts[at as usize];
         match &inst.op {
             Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, ..) => Some((2, Reads::Nothing)),
-            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Extract(..) | Op::Select(..) => {
+            Op::Bin(..)
+            | Op::Cast(..)
+            | Op::Cmp(..)
+            | Op::Extract(..)
+            | Op::ExtractElement(..)
+            | Op::Select(..) => {
                 Some((1, Reads::Nothing))
             }
             Op::Call(f, args) => {

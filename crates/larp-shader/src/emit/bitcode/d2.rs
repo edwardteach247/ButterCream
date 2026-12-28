@@ -716,6 +716,7 @@ impl Module {
             | Op::Cmp(..)
             | Op::Select(..)
             | Op::Extract(..)
+            | Op::ExtractElement(..)
             | Op::Gep(..) => (all_g(op), all_w(op)),
             Op::Load(p) if self.is_const_global_ptr(*p) => (is_g(*p), is_w(*p)),
             Op::Call(f, args) => {
@@ -978,6 +979,7 @@ impl Module {
                     | Op::Cmp(..)
                     | Op::Select(..)
                     | Op::Extract(..)
+                    | Op::ExtractElement(..)
                     | Op::Gep(..) => true,
                     Op::Load(p) => self.is_const_global_ptr(*p),
                     Op::Call(f, _) => effects[*f as usize] == Effect::Pure,

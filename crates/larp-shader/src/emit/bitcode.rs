@@ -119,6 +119,7 @@ pub(super) enum TypeDef {
     Ptr(Ty, u32),
     Struct(Option<String>, Vec<Ty>),
     Array(u32, Ty),
+    Vector(u32, Ty),
     Func(Ty, Vec<Ty>),
 }
 
@@ -280,6 +281,7 @@ pub(super) enum Op {
     Cmp(u8, V, V),
     Select(V, V, V),
     Extract(V, u32),
+    ExtractElement(V, V),
     Call(u32, Vec<V>),
     /// Filled in later: (value, block).
     Phi(Vec<(V, usize)>),
@@ -705,6 +707,9 @@ impl Module {
     pub fn array(&mut self, n: u32, of: Ty) -> Ty {
         self.ty(TypeDef::Array(n, of))
     }
+    pub fn vector(&mut self, n: u32, of: Ty) -> Ty {
+        self.ty(TypeDef::Vector(n, of))
+    }
     pub fn named_struct(&mut self, name: &str, fields: Vec<Ty>) -> Ty {
         self.ty(TypeDef::Struct(Some(name.into()), fields))
     }
@@ -1060,7 +1065,7 @@ impl Module {
                 !incoming.is_empty()
                     && incoming.iter().all(|&(y, _)| self.is_computed_within(y, steps))
             }
-            Op::Extract(y, _) => self.is_computed_within(*y, steps),
+            Op::Extract(y, _) | Op::ExtractElement(y, _) => self.is_computed_within(*y, steps),
             Op::Call(f, args) => self.funcs[*f as usize]
                 .name
                 .strip_prefix("dx.op.")
@@ -2475,6 +2480,23 @@ impl Module {
         };
         self.push(block, ty, Op::Extract(agg, index))
     }
+    pub fn extract_element(&mut self, block: usize, vec: V, idx: V) -> V {
+        if matches!(vec, V::Inst(_)) {
+            for &id in self.blocks[block].body.iter().rev().take(8) {
+                if let Op::ExtractElement(v, i) = &self.insts[id as usize].op
+                    && *v == vec
+                    && *i == idx
+                {
+                    return V::Inst(id);
+                }
+            }
+        }
+        let ty = match &self.types[self.type_of(vec).0 as usize] {
+            TypeDef::Vector(_, t) => *t,
+            t => panic!("extractelement from {t:?}"),
+        };
+        self.push(block, ty, Op::ExtractElement(vec, idx))
+    }
     pub fn call(&mut self, block: usize, f: V, args: Vec<V>) -> V {
         let V::Func(i) = f else {
             panic!("call of a non-function")
@@ -3214,6 +3236,7 @@ impl Module {
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
+                TypeDef::Vector(n, e) => w.record(12, &[u64::from(*n), u64::from(e.0)]),
                 TypeDef::Struct(name, fields) => {
                     r.clear();
                     r.push(0);
@@ -3542,6 +3565,7 @@ impl Module {
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
                     Op::Extract(a, idx) => w.record(26, &[rel(*a), u64::from(*idx)]),
+                    Op::ExtractElement(vec, idx) => w.record(6, &[rel(*vec), rel(*idx)]),
                     Op::Call(f, args) => {
                         r.clear();
                         r.extend([0, 1 << 15, u64::from(self.funcs[*f as usize].ty.0)]);
@@ -3623,7 +3647,11 @@ const MD_KIND_DX_PRECISE: u64 = 15;
 /// Calls `f` with every value `op` reads, in operand order.
 fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
     match op {
-        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+        Op::Bin(_, a, b)
+        | Op::Cmp(_, a, b)
+        | Op::Store(a, b)
+        | Op::AtomicRmw(_, a, b)
+        | Op::ExtractElement(a, b) => {
             f(*a);
             f(*b);
         }
@@ -3644,7 +3672,11 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
 
 fn map_operands(op: &mut Op, mut f: impl FnMut(&mut V)) {
     match op {
-        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+        Op::Bin(_, a, b)
+        | Op::Cmp(_, a, b)
+        | Op::Store(a, b)
+        | Op::AtomicRmw(_, a, b)
+        | Op::ExtractElement(a, b) => {
             f(a);
             f(b);
         }

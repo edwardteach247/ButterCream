@@ -837,10 +837,14 @@ impl<'a> Lower<'a> {
                 let view = self.view_index(s, site)?.0;
                 let tru = self.s.m.bool(true);
                 let corners = if site.needs_triangle_vertices() {
-                    let mut query = PoolQuery { s: &mut self.s, cur: self.cur };
-                    let out = query.pool_triangle_positions(rq, tru, view, [index, geometry, prim]);
-                    self.cur = query.cur;
-                    out
+                    if let Some(p) = self.s.ray_query_committed_triangle_positions(self.cur, rq) {
+                        std::array::from_fn(|k| p[CORNERS[k / 3] * 3 + (k % 3)])
+                    } else {
+                        let mut query = PoolQuery { s: &mut self.s, cur: self.cur };
+                        let out = query.pool_triangle_positions(rq, tru, view, [index, geometry, prim]);
+                        self.cur = query.cur;
+                        out
+                    }
                 } else {
                     [self.s.m.f32(0); 9]
                 };
@@ -2439,10 +2443,14 @@ impl<'a> Lower<'a> {
             let prim = self.s.op(read, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 210, &[rq]);
             self.cur = read;
             let corners = if site.needs_triangle_vertices() {
-                let mut query = PoolQuery { s: &mut self.s, cur: self.cur };
-                let out = query.pool_triangle_positions(rq, tru, ext_view.expect("ext_view"), [index, geom, prim]);
-                self.cur = query.cur;
-                out
+                if let Some(p) = self.s.ray_query_committed_triangle_positions(self.cur, rq) {
+                    std::array::from_fn(|k| p[CORNERS[k / 3] * 3 + (k % 3)])
+                } else {
+                    let mut query = PoolQuery { s: &mut self.s, cur: self.cur };
+                    let out = query.pool_triangle_positions(rq, tru, ext_view.expect("ext_view"), [index, geom, prim]);
+                    self.cur = query.cur;
+                    out
+                }
             } else {
                 [self.s.m.f32(0); 9]
             };
