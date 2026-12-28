@@ -945,8 +945,9 @@ mod tests {
             apart,
         }) {
             assert_eq!(PackedShape::of(shape.code()), Some(shape));
-            for most in [7, 65_535] {
+            for most in [8, 65_535] {
                 let most = shape.most(most);
+                assert!(most > 0, "{shape:?}");
                 for groups in (0..60).chain([57_600, 115_200]) {
                     let mut ran = vec![0u8; groups as usize];
                     let mut base = 0;
