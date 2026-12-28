@@ -246,17 +246,11 @@ fn hash_buffer(h: &mut Hasher, f: Option<&mut Hasher>, at: u64, len: u64, known_
 }
 
 /// Clean-room extension (`W8C-4` #19): also cache static immutable `built()`
-/// BLASes (`!top && !ALLOW_UPDATE && posts.is_empty()`), defaulting ON whenever
-/// `LARP_RT_STRUCT_CACHE` is `LIVE` (`LARP_RT_BUILT_CACHE=0` disables).
+/// BLASes (`!top && !ALLOW_UPDATE && posts.is_empty()`) whenever
+/// `LARP_RT_STRUCT_CACHE` is `LIVE`.
 #[inline]
 pub(super) fn built_cache_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        mode() == LIVE
-            && !std::env::var("LARP_RT_BUILT_CACHE").is_ok_and(|v| {
-                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-            })
-    })
+    mode() == LIVE
 }
 
 #[cfg(test)]

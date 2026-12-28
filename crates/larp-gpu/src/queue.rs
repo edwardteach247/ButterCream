@@ -630,20 +630,6 @@ pub(crate) fn async_submit_enabled() -> bool {
     })
 }
 
-fn async_present_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = async_submit_enabled()
-            && !std::env::var("LARP_ASYNC_PRESENT")
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
-        if on {
-            tracing::info!("queues: async non-blocking PresentX via larp-submit enabled (LARP_ASYNC_PRESENT=0 disables)");
-        }
-        on
-    })
-}
-
 fn submit_lane() -> Option<&'static SubmitLane> {
     if !async_submit_enabled() {
         return None;
@@ -919,7 +905,7 @@ fn enqueue_present(
     over: Vec<(std::sync::Arc<crate::resource::HostTexture>, bool)>,
     frame: u64,
 ) -> bool {
-    if !async_present_enabled() || IN_SUBMIT_LANE.with(std::cell::Cell::get) {
+    if !async_submit_enabled() || IN_SUBMIT_LANE.with(std::cell::Cell::get) {
         return false;
     }
     let Some(lane) = submit_lane() else {
@@ -2482,7 +2468,7 @@ extern "system" fn present(
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     let can_async_present = !has_held
         && !cfg!(feature = "diagnostics")
-        && async_present_enabled()
+        && async_submit_enabled()
         && !crate::capture::wanted(frame)
         && !crate::capture::listed(frame)
         && !crate::slfg::live()
