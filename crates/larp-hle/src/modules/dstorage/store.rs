@@ -116,21 +116,21 @@ const WRITE_MERGE_MAX: usize = 16 << 10;
 /// Index records read per startup chunk (~64 KiB).
 const INDEX_CHUNK_RECORDS: usize = 65_536 / INDEX_RECORD;
 /// Minimum decoded destination size for opt-in plain-ZLIB caching when IoRing v3 is unavailable
-/// (Win10, `LARP_DSTORAGE_STORE_ZLIB`, `01-vodka 2475487`, W11C-9b).
+/// Legacy Win10 `16 KiB` minimum (retained for unit tests; superseded by `4 MiB` across all
+/// Windows SSDs after `#27+#33` unbuffered SSD `<64 KiB` reads + `NORMAL` bulk workers, because
+/// `16 KiB` filled `8,191 / 8,192 MiB` with `65,817` tiny entries on `Laptop-970M`, permanently
+/// starving `6..29 MiB` `G:\levels.rpf` and causing `100%` of `>=100 ms` `dstorage_wait` stalls).
+#[cfg(test)]
 const ZLIB_STORE_MIN_BYTES: u32 = 16 * 1024;
-/// Minimum decoded destination size for plain-ZLIB disk caching when Win11 IoRing v3 is active
-/// (`LARGE_ZLIB_DST_BYTES = 4 MiB`): keeps tiny `<4 MiB` streams on zero-bounce IoRing v3 +
-/// RAM CLOCK cache instead of saturating `8 GiB` with `59k` tiny entries and triggering `42k`
-/// `FILE_FLAG_NO_BUFFERING` reads (`c80a/b/c` on `pc-6700xt`).
+/// Minimum decoded destination size for plain-ZLIB disk caching (`LARGE_ZLIB_DST_BYTES = 4 MiB`)
+/// across both Win11 IoRing v3 (`c80a/b/c`) and Win10 `!IoRing` (`c95-rf4`: `65,817` entries
+/// filled `8,191/8,192 MiB`, starving `6..29 MiB` `G:\levels.rpf`). Legacy `<4 MiB` entries are
+/// skipped automatically during index replay on boot with zero loss of `>=4 MiB` cached whales.
 const ZLIB_STORE_MIN_BYTES_IORING: u32 = 4 * 1024 * 1024;
 
 #[inline]
-const fn zlib_store_min_bytes(ioring_active: bool) -> u32 {
-    if ioring_active {
-        ZLIB_STORE_MIN_BYTES_IORING
-    } else {
-        ZLIB_STORE_MIN_BYTES
-    }
+const fn zlib_store_min_bytes(_ioring_active: bool) -> u32 {
+    ZLIB_STORE_MIN_BYTES_IORING
 }
 /// Default disk store cap (GiB) on SSDs when plain-ZLIB persistence is off (Win11 IoRing).
 const DEFAULT_CAP_GB: u64 = 8;
@@ -1989,8 +1989,8 @@ fn request_eligible(request: &Request, zlib_enabled: bool, zlib_min_bytes: u32) 
 
 /// The store's interest in a request: a BCPack request (with or without
 /// zlib), or (when `LARP_DSTORAGE_STORE_ZLIB` is opted in) a plain-zlib
-/// request of at least [`zlib_store_min_bytes`] (`16 KiB` on Win10, `4 MiB` on
-/// Win11 IoRing v3), from a file the store can tell apart, while the store is open.
+/// request of at least [`zlib_store_min_bytes`] (`4 MiB` across Windows SSDs),
+/// from a file the store can tell apart, while the store is open.
 pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
     let zlib_min = zlib_store_min_bytes(super::ioring_v3_enabled());
     if !request_eligible(request, super::store_zlib_enabled(), zlib_min) {
@@ -2948,7 +2948,7 @@ mod tests {
 
     #[test]
     fn plain_zlib_eligibility_is_opt_in_and_respects_min_bytes() {
-        assert_eq!(zlib_store_min_bytes(false), ZLIB_STORE_MIN_BYTES);
+        assert_eq!(zlib_store_min_bytes(false), ZLIB_STORE_MIN_BYTES_IORING);
         assert_eq!(zlib_store_min_bytes(true), ZLIB_STORE_MIN_BYTES_IORING);
 
         let mut r = request(0, ZLIB_STORE_MIN_BYTES);
