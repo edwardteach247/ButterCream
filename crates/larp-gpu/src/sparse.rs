@@ -2506,8 +2506,13 @@ const MOVE_MOST: u64 = 4 << 20;
 const MOVE_SLACK: u64 = 48 << 20;
 const MOVE_SLACK_ULTRA_LOW: u64 = 16 << 20;
 const MOVE_SPARSE_MILLI: u64 = 750;
+/// On tight `<= 8.5 GiB` DXR GPUs over target (`4K PortWatch` `8 MiB` geom heaps
+/// with `1 MiB` chunks averaging `78.2%` full), drain up to `7/8` (`87.5%`) full
+/// heaps every 2 frames so ~150-200 MiB of fragmented slack packs promptly.
+const MOVE_SPARSE_MILLI_TIGHT_OVER: u64 = 875;
 const MOVE_EVERY: u64 = 16;
 const MOVE_EVERY_ULTRA_LOW: u64 = 4;
+const MOVE_EVERY_TIGHT_OVER: u64 = 2;
 const MOVE_MOST_REFUSED: usize = 16;
 const MOVE_REST_US: u64 = 5_000_000;
 
@@ -2517,21 +2522,37 @@ pub(crate) fn moved() -> [u64; 2] {
     [MOVED[0].load(Ordering::Relaxed), MOVED[1].load(Ordering::Relaxed)]
 }
 
+#[cfg(test)]
 fn move_from(heaps: &[(usize, u64, u64)], card_over: bool, ultra_low: bool) -> Option<Vec<(usize, u64)>> {
+    move_from_ex(heaps, card_over, ultra_low, false)
+}
+
+fn move_from_ex(
+    heaps: &[(usize, u64, u64)],
+    card_over: bool,
+    ultra_low: bool,
+    tight_dxr: bool,
+) -> Option<Vec<(usize, u64)>> {
     let (free, size) = heaps
         .iter()
         .fold((0u64, 0u64), |(f, s), &(_, free, size)| (f + free, s + size));
-    let slack = if ultra_low && card_over {
+    let tight_over = card_over && tight_dxr;
+    let slack = if card_over && (ultra_low || tight_dxr) {
         MOVE_SLACK_ULTRA_LOW
     } else {
         MOVE_SLACK
+    };
+    let sparse_milli = if tight_over {
+        MOVE_SPARSE_MILLI_TIGHT_OVER
+    } else {
+        MOVE_SPARSE_MILLI
     };
     if free < slack || (!card_over && free * 4 < size) {
         return None;
     }
     let from: Vec<(usize, u64)> = heaps
         .iter()
-        .filter(|&&(_, free, size)| free < size && (size - free) * 1000 <= size * MOVE_SPARSE_MILLI)
+        .filter(|&&(_, free, size)| free < size && (size - free) * 1000 <= size * sparse_milli)
         .map(|&(i, free, _)| (i, free))
         .collect();
     (!from.is_empty()).then_some(from)
@@ -2638,6 +2659,31 @@ impl Moves {
     }
 }
 
+fn compaction_due_ex(
+    enabled: bool,
+    fg_active: bool,
+    cur_frame: u64,
+    last_frame: u64,
+    now_us: u64,
+    resume_us: u64,
+    card_over: bool,
+    ultra_low: bool,
+    tight_dxr: bool,
+) -> bool {
+    if !enabled || (fg_active && !card_over) || now_us < resume_us {
+        return false;
+    }
+    let every = if card_over && tight_dxr {
+        MOVE_EVERY_TIGHT_OVER
+    } else if ultra_low && card_over {
+        MOVE_EVERY_ULTRA_LOW
+    } else {
+        MOVE_EVERY
+    };
+    last_frame == u64::MAX || cur_frame.saturating_sub(last_frame) >= every
+}
+
+#[cfg(test)]
 fn compaction_due(
     enabled: bool,
     fg_active: bool,
@@ -2648,15 +2694,17 @@ fn compaction_due(
     card_over: bool,
     ultra_low: bool,
 ) -> bool {
-    if !enabled || (fg_active && !card_over) || now_us < resume_us {
-        return false;
-    }
-    let every = if ultra_low && card_over {
-        MOVE_EVERY_ULTRA_LOW
-    } else {
-        MOVE_EVERY
-    };
-    last_frame == u64::MAX || cur_frame.saturating_sub(last_frame) >= every
+    compaction_due_ex(
+        enabled,
+        fg_active,
+        cur_frame,
+        last_frame,
+        now_us,
+        resume_us,
+        card_over,
+        ultra_low,
+        false,
+    )
 }
 
 /// Picks up to [`MOVE_MOST`] of mapped `Class::Geometry` chunks from fragmented
@@ -2675,14 +2723,16 @@ pub(crate) fn moves() -> Option<Moves> {
                 crate::texheap::is_ultra_low_vram_budget(f.budget),
             )
         });
+    let tight_dxr = crate::heaps::is_tight_dxr_vram();
     let fg_active = crate::dlssfg::any_fg_active();
     let cur_frame = crate::frame::current();
     let now_us = crate::host::now_us();
     static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     static RESUME_US: AtomicU64 = AtomicU64::new(0);
     static ULTRA_LOW_FAST_LOGGED: AtomicBool = AtomicBool::new(false);
+    static TIGHT_FAST_LOGGED: AtomicBool = AtomicBool::new(false);
     let last_frame = LAST_FRAME.load(Ordering::Relaxed);
-    if !compaction_due(
+    if !compaction_due_ex(
         true,
         fg_active,
         cur_frame,
@@ -2691,6 +2741,7 @@ pub(crate) fn moves() -> Option<Moves> {
         RESUME_US.load(Ordering::Relaxed),
         card_over,
         ultra_low,
+        tight_dxr,
     ) {
         return None;
     }
@@ -2700,7 +2751,14 @@ pub(crate) fn moves() -> Option<Moves> {
     {
         return None;
     }
-    if ultra_low && card_over && !ULTRA_LOW_FAST_LOGGED.swap(true, Ordering::Relaxed) {
+    if tight_dxr && card_over && !TIGHT_FAST_LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            move_every = MOVE_EVERY_TIGHT_OVER,
+            move_slack_mb = MOVE_SLACK_ULTRA_LOW >> 20,
+            sparse_milli = MOVE_SPARSE_MILLI_TIGHT_OVER,
+            "sparse: tight-DXR over-target chunk compaction fast cadence active"
+        );
+    } else if ultra_low && card_over && !ULTRA_LOW_FAST_LOGGED.swap(true, Ordering::Relaxed) {
         tracing::info!(
             move_every = MOVE_EVERY_ULTRA_LOW,
             move_slack_mb = MOVE_SLACK_ULTRA_LOW >> 20,
@@ -2708,7 +2766,7 @@ pub(crate) fn moves() -> Option<Moves> {
         );
     }
     let started = std::time::Instant::now();
-    let from = move_from(&crate::heaps::tile_heaps(), card_over, ultra_low);
+    let from = move_from_ex(&crate::heaps::tile_heaps(), card_over, ultra_low, tight_dxr);
     let picked = from.and_then(pick);
     crate::compact::CHUNKS.looked(started, picked.is_some());
     if matches!(picked, Some(None)) {
@@ -2925,6 +2983,13 @@ mod tests {
         assert_eq!(move_from(&slack_20, true, true), Some(vec![(0, 10 * M), (1, 10 * M)]));
         let slack_15 = [(0, 10 * M, 16 * M), (1, 5 * M, 16 * M)];
         assert_eq!(move_from(&slack_15, true, true), None);
+        // Tight-DXR over-target lowers slack to 16 MiB and drains 7/8 (87.5%) full 8 MiB heaps.
+        let eight_7_of_8: Vec<_> = (0..18).map(|i| (i, M, 8 * M)).collect();
+        assert_eq!(move_from_ex(&eight_7_of_8, true, false, false), None);
+        assert_eq!(move_from_ex(&eight_7_of_8, false, false, true), None);
+        assert_eq!(move_from_ex(&eight_7_of_8, true, false, true).map(|f| f.len()), Some(18));
+        assert!(!compaction_due_ex(true, false, 11, 10, 1, 0, true, false, true));
+        assert!(compaction_due_ex(true, false, 12, 10, 1, 0, true, false, true));
     }
 
     #[test]
