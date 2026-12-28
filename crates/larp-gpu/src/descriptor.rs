@@ -3756,6 +3756,15 @@ pub(super) fn constant_range(i: u32, generation: u32) -> (u64, u32) {
     (payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
+/// Decodes `(address, size)` directly from a descriptor record header
+/// `(i, generation)` when `generation >> KIND_SHIFT == CONSTANT`, returning
+/// `None` for any other record kind (`0`, `PLACED`, `MIP`) so callers fall
+/// back cleanly to [`view_from_head`].
+#[inline(always)]
+pub(crate) fn constant_range_opt(i: u32, generation: u32) -> Option<(u64, u32)> {
+    (generation >> KIND_SHIFT == CONSTANT).then(|| constant_range(i, generation))
+}
+
 fn constant_of(i: u32, generation: u32) -> View {
     let (addr, size) = constant_range(i, generation);
     View::Constant(addr, size)
@@ -7762,5 +7771,33 @@ mod null_view_tests {
         WAITING_LEN.store(prev_len, std::sync::atomic::Ordering::Release);
         HAS_MADE_LATE.store(prev_has, std::sync::atomic::Ordering::Release);
         *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()) = prev_made;
+    }
+
+    #[test]
+    fn constant_range_opt_matches_view_constant_and_rejects_other_kinds() {
+        let cases = [
+            (0x0000_0000_0000_0000u64, 0u32),
+            (0x0000_0001_2345_6780u64, 128u32),
+            (0x0000_7FFF_FFFF_FFFFu64, (1u32 << 14) - 1),
+            (0x0000_0002_0000_1000u64, 1u32 << 14),
+            (0x0000_5555_AAAA_1200u64, ((1u32 << 14) - 1) << 8),
+        ];
+        for (addr, size) in cases {
+            let [i, generation] = constant_words(addr, size).expect("encodable constant range");
+            assert_eq!(constant_range_opt(i, generation), Some((addr, size)));
+            assert_eq!(view_from_head(i, generation), Some(View::Constant(addr, size)));
+        }
+
+        // Unencodable constant ranges return `None` from `constant_words`.
+        assert!(constant_words(1u64 << CONSTANT_ADDRESS_BITS, 256).is_none());
+        assert!(constant_words(0x1000, (1u32 << 14) + 1).is_none());
+        assert!(constant_words(0x1000, 1u32 << 22).is_none());
+
+        // Non-CONSTANT kinds (table/SRV/UAV/Sampler/Null = 0, PLACED = 2, MIP = 3) return `None`.
+        for kind in [0u32, PLACED, MIP] {
+            assert_eq!(constant_range_opt(0, kind << KIND_SHIFT), None);
+            assert_eq!(constant_range_opt(42, (kind << KIND_SHIFT) | 7), None);
+            assert_eq!(constant_range_opt(u32::MAX, (kind << KIND_SHIFT) | PAYLOAD_HI_MASK), None);
+        }
     }
 }

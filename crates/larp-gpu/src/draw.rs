@@ -2566,7 +2566,7 @@ struct Built {
     /// this table, plus the contiguous virtual title-slot span `[mirror_first .. +mirror_count)`
     /// (`mirror_count == 0` when table extends past heap end or is empty). Kept in CL1 so
     /// `stage_lists` validates freshness without touching the cold tail.
-    mirror_epoch: u64,
+    mirror_epoch: std::sync::atomic::AtomicU64,
     mirror_first: u32,
     mirror_count: u32,
     /// True iff `bytes` is non-empty, letting `stage_lists` skip touching CL5+ `bytes` / `bytes_bits`.
@@ -3204,9 +3204,33 @@ impl Built {
     /// at the start of cold build (replacing eager cleaning in `Built::reuse()`).
     #[inline]
     fn clean_active_slots(&mut self) {
+        self.clean_active_slots_for(0, false);
+    }
+
+    /// Like [`Self::clean_active_slots`], skipping `[0..n_words)` when
+    /// `dense_exact` proves the main build loop overwrites every slot in
+    /// `[0..n_words)` (still cleaning any stale `[n_words..dirty_wl)` tail).
+    #[inline]
+    fn clean_active_slots_for(&mut self, n_words: usize, dense_exact: bool) {
         if self.filled_valid {
-            let null = self.filled_null;
             let n = self.words.len().min(self.at.len());
+            if dense_exact && self.words.len() == self.at.len() {
+                let dirty = self.dirty_word_len.min(n);
+                let wl = if dirty > 0 {
+                    dirty.max(self.word_len.min(n))
+                } else {
+                    self.word_len.min(n)
+                };
+                if wl > n_words {
+                    let null = self.filled_null;
+                    fill_u32_inline(&mut self.words[n_words..wl], null);
+                    // SAFETY: `n_words < wl <= self.at.len()` and `u16` is valid as all-zero bytes.
+                    unsafe { zero_u16_inline(self.at.as_mut_ptr().add(n_words), wl - n_words) };
+                }
+                self.dirty_word_len = 0;
+                return;
+            }
+            let null = self.filled_null;
             let dirty = self.dirty_word_len.min(n);
             if dirty > 0 {
                 let wl = dirty.max(self.word_len.min(n));
@@ -3286,7 +3310,7 @@ impl Built {
         self.has_packed_shift = false;
         self.has_dynamic_slots = false;
         self.shift_epoch = 0;
-        self.mirror_epoch = 0;
+        *self.mirror_epoch.get_mut() = 0;
         self.mirror_first = 0;
         self.mirror_count = 0;
     }
@@ -3421,9 +3445,42 @@ const ENTRY_LIST_DYNAMIC: u32 = 1 << 22;
 const LASTS_MASK_COUNTS: u8 = 1 << 0;
 const LASTS_MASK_OPENING: u8 = 1 << 1;
 
+const REUSE_CARRIABLE_MASK: u32 =
+    ENTRY_CARRIABLE | OWED | UNBUILT | ENTRY_BYTES | ENTRY_PACKED_SHIFT | ENTRY_LIST_DYNAMIC;
+
 #[inline(always)]
 fn entry_is_list_owned(entry: u32) -> bool {
     ((entry & (ENTRY_CARRIABLE | UNBUILT)) == 0) || ((entry & ENTRY_LIST_DYNAMIC) != 0)
+}
+
+#[inline(always)]
+fn entry_is_reuse_carriable(entry: u32) -> bool {
+    (entry & REUSE_CARRIABLE_MASK) == ENTRY_CARRIABLE
+}
+
+/// Returns `true` iff `entries` has length `n_words` (`1..=128`) and visits
+/// every slot in `0..n_words` exactly once (no gaps, no duplicates). Because
+/// `tablefill::read_layout` does not deduplicate layout slots, callers MUST
+/// verify this before skipping `clean_active_slots` over `[0..n_words)`.
+#[inline]
+fn entries_cover_dense_exact(entries: &[u32], n_words: usize) -> bool {
+    if entries.len() != n_words || n_words == 0 || n_words > 128 {
+        return false;
+    }
+    let mut seen = [0u64; 2];
+    for &e in entries {
+        let k = (e & crate::tablefill::INDEX) as usize;
+        if k >= n_words {
+            return false;
+        }
+        let w = k >> 6;
+        let bit = 1u64 << (k & 63);
+        if (seen[w] & bit) != 0 {
+            return false;
+        }
+        seen[w] |= bit;
+    }
+    true
 }
 
 #[inline(always)]
@@ -4570,6 +4627,9 @@ impl DirectMemo {
             self.list = list;
             self.forget();
         }
+        if self.slots.is_empty() {
+            return None;
+        }
         let set = Self::set(key);
         let want = self.generation << 1;
         let ways = &mut self.slots.get_mut(set)?.0;
@@ -4692,6 +4752,18 @@ impl DirectMemo {
         Some((s.answer != DirectSlot::NONE).then_some(s.answer))
     }
 
+    #[cold]
+    #[inline(never)]
+    fn init_or_wrap_handle(&mut self) {
+        if self.handle_slots.is_empty() {
+            self.handle_slots.resize(DIRECT_HANDLE_SETS, DirectHandleSlotSet::default());
+        }
+        if self.handle_gen == 0 || self.handle_gen >= DIRECT_HANDLE_GEN_LIMIT {
+            self.advance_handle_gen();
+        }
+    }
+
+    #[inline]
     fn put_handle(
         &mut self,
         slot_va: u64,
@@ -4700,45 +4772,44 @@ impl DirectMemo {
         rec_gen: u32,
         gpu: Option<u64>,
     ) {
-        if self.handle_slots.is_empty() {
-            self.handle_slots.resize(DIRECT_HANDLE_SETS, DirectHandleSlotSet::default());
-        }
-        if self.handle_gen == 0 || self.handle_gen >= DIRECT_HANDLE_GEN_LIMIT {
-            self.advance_handle_gen();
+        if self.handle_slots.is_empty()
+            || self.handle_gen == 0
+            || self.handle_gen >= DIRECT_HANDLE_GEN_LIMIT
+        {
+            self.init_or_wrap_handle();
         }
         let rec_key = (u64::from(rec_gen) << 32) | u64::from(rec_i);
-        let set = Self::handle_set(slot_va, end_flags);
         let generation = self.handle_gen;
-        let ways = &mut self.handle_slots[set].0;
+        let want = generation << 1;
+        let answer = gpu.unwrap_or(DirectSlot::NONE);
         let new_slot = DirectHandleSlot {
             slot_va,
             end_flags,
-            tag: generation << 1,
+            tag: want,
             rec_key,
-            answer: gpu.unwrap_or(DirectSlot::NONE),
+            answer,
         };
         self.handle_mru = new_slot;
-        if (ways[0].tag >> 1) == generation
+        let set = Self::handle_set(slot_va, end_flags);
+        let ways = &mut self.handle_slots[set].0;
+        if (ways[0].tag & !1) == want
             && ways[0].slot_va == slot_va
             && ways[0].end_flags == end_flags
         {
-            ways[0] = new_slot;
+            ways[0].tag = want;
+            ways[0].rec_key = rec_key;
+            ways[0].answer = answer;
             return;
         }
-        if (ways[1].tag >> 1) == generation
+        let hot = want | 1;
+        let way1_hit = (ways[1].tag & !1) == want
             && ways[1].slot_va == slot_va
-            && ways[1].end_flags == end_flags
-        {
-            ways[1] = ways[0];
-            ways[0] = new_slot;
-            return;
+            && ways[1].end_flags == end_flags;
+        let mut old0 = ways[0];
+        if !way1_hit && old0.tag == hot && ways[1].tag == hot {
+            old0.tag = want;
         }
-        let cold0 = (ways[0].tag >> 1) != generation || (ways[0].tag & 1) == 0;
-        let cold1 = (ways[1].tag >> 1) != generation || (ways[1].tag & 1) == 0;
-        if !cold0 && !cold1 {
-            ways[0].tag &= !1;
-        }
-        ways[1] = ways[0];
+        ways[1] = old0;
         ways[0] = new_slot;
     }
 
@@ -8341,22 +8412,26 @@ impl State {
         {
             return gpu;
         }
-        let host = crate::descriptor::heap(heap_key as This).host()?;
-        let view = crate::descriptor::view_from_head(rec_i, rec_gen)?;
-        let (is_constant, (address, size)) = match &view {
-            &View::Constant(address, size) => (true, (address, size)),
-            view => {
-                if direct_buffers_host()
-                    && let Some((gpu, keep)) = self.direct_buffer_view(list, d, view, cbv)
-                {
-                    if keep {
-                        self.direct.put_handle(slot_va, end_flags, rec_i, rec_gen, gpu);
+        let (is_constant, (address, size)) =
+            if let Some(range) = crate::descriptor::constant_range_opt(rec_i, rec_gen) {
+                (true, range)
+            } else {
+                let view = crate::descriptor::view_from_head(rec_i, rec_gen)?;
+                match &view {
+                    &View::Constant(address, size) => (true, (address, size)),
+                    view => {
+                        if direct_buffers_host()
+                            && let Some((gpu, keep)) = self.direct_buffer_view(list, d, view, cbv)
+                        {
+                            if keep {
+                                self.direct.put_handle(slot_va, end_flags, rec_i, rec_gen, gpu);
+                            }
+                            return gpu;
+                        }
+                        (false, direct_bytes(view, d.end)?)
                     }
-                    return gpu;
                 }
-                (false, direct_bytes(view, d.end)?)
-            }
-        };
+            };
         if address == 0 || size == 0 {
             if is_constant {
                 self.direct.put_handle(slot_va, end_flags, rec_i, rec_gen, None);
@@ -8369,6 +8444,7 @@ impl State {
             self.direct.put_handle(slot_va, end_flags, rec_i, rec_gen, gpu);
             return gpu;
         }
+        let host = crate::descriptor::heap(heap_key as This).host()?;
         let Some(at) =
             table_constants(list, host, &mut self.memo, &mut self.fed_held_list, address, size)
         else {
@@ -13148,10 +13224,7 @@ impl State {
                     && (table_plan.named.len() as u32)
                         .max(table_plan.halves.last().map_or(0, |&k| k + 1)) as usize
                         <= b.word_len
-                    && (b.mirror_count == 0
-                        || (b.mirror_first == first
-                            && (b.mirror_epoch == mirror_epoch
-                                || mirror_range_fresh_at(dirty_ring, first, b.mirror_first, b.mirror_count, b.mirror_epoch, mirror_epoch)))))
+                    && b.mirror_fresh_advance(dirty_ring, first, mirror_epoch))
                 {
                     break;
                 }
@@ -13274,10 +13347,7 @@ impl State {
                         || (b.counts.buffers == now.buffers && b.counts.textures == now.textures))
                     && ((b.lasts_mask & LASTS_MASK_OPENING) == 0 || b.counts.objects == now.objects)
                     && (b.owed == 0 || !built_owes_reads(b, Reads { bits: &table_plan.named_bits, picks }))
-                    && (b.mirror_count == 0
-                        || (b.mirror_first == first
-                            && (b.mirror_epoch == mirror_epoch
-                                || mirror_range_fresh_at(dirty_ring, first, b.mirror_first, b.mirror_count, b.mirror_epoch, mirror_epoch))))
+                    && b.mirror_fresh_advance(dirty_ring, first, mirror_epoch)
                 {
                     let owed = b.owed;
                     let len = b.word_len;
@@ -13981,7 +14051,15 @@ impl State {
         } else {
             None
         };
-        built.clean_active_slots();
+        // `tablefill::entries` populates `built.entries` before `table_reuse` because
+        // `reads_mask`, `prepare_with_prefetch`, and `find` all inspect its `(index, class)`
+        // words and `tablefill.rs` has no separate slice-borrow API.
+        let unbuilt = (bind_flags() & BIND_FLAG_UNBUILT) != 0;
+        let dense_exact = !unbuilt
+            && built.filled_valid
+            && built.filled_null == title_null
+            && entries_cover_dense_exact(&built.entries, n_words);
+        built.clean_active_slots_for(n_words, dense_exact);
         if built.filled_valid && built.filled_null == title_null && built.words.len() == built.at.len() {
             if built.words.len() < n_words {
                 grow_fill_u32_inline(&mut built.words, n_words, title_null);
@@ -14031,11 +14109,11 @@ impl State {
         let mut has_packed_shift = false;
         let mut has_dynamic_slots = false;
         let mut has_list_owned = false;
+        let mut all_carriable = true;
         let mut words_or = 0u32;
         let mut owing_lo = usize::MAX;
         let mut owing_hi = 0usize;
         let hv_range = ctx.host.heap_view_range();
-        let unbuilt = (bind_flags() & BIND_FLAG_UNBUILT) != 0;
         let is_transient = req.is_transient;
         #[cfg(not(feature = "diagnostics"))]
         let packed_null = pack_table_word_from(req.shifts, title_null, req.pack_t252);
@@ -14135,6 +14213,7 @@ impl State {
                 words_or |= ppacked;
                 let next_e = walked(e, &pe, false, entry_packed_shift);
                 has_list_owned |= entry_is_list_owned(next_e);
+                all_carriable &= entry_is_reuse_carriable(next_e);
                 // SAFETY: `k < count <= n_words` and `i < n_entries`; all backing buffers checked before loop.
                 unsafe {
                     *words_ptr.add(k as usize) = ppacked;
@@ -14189,6 +14268,7 @@ impl State {
                     {
                         prev_rec = None;
                     }
+                    all_carriable = false;
                     // SAFETY: `k < count <= n_words` and `i < n_entries`; all backing buffers checked before loop.
                     unsafe {
                         *words_ptr.add(k as usize) = word;
@@ -14203,6 +14283,7 @@ impl State {
                 defer_unbuilt = !is_read && unbuilt;
             }
             if defer_unbuilt {
+                all_carriable = false;
                 let w = (k as usize) >> 6;
                 // SAFETY: `tablefill::entries` guarantees `k < count <= n_words`; checked before loop.
                 unsafe {
@@ -14370,6 +14451,7 @@ impl State {
             words_or |= packed;
             let next_e = walked(e, &entry, is_bytes, entry_packed_shift);
             has_list_owned |= entry_is_list_owned(next_e);
+            all_carriable &= entry_is_reuse_carriable(next_e);
             // SAFETY: `k < count <= n_words` and `i < n_entries`; all backing buffers checked before loop.
             unsafe {
                 *words_ptr.add(k as usize) = packed;
@@ -14413,10 +14495,7 @@ impl State {
             && !built.has_bytes
             && !built.has_packed_shift
             && !built.has_list_owned
-            && built.entries.iter().all(|&e| {
-                (e & ENTRY_CARRIABLE) != 0
-                    && (e & (OWED | UNBUILT | ENTRY_BYTES | ENTRY_PACKED_SHIFT | ENTRY_LIST_DYNAMIC)) == 0
-            })
+            && all_carriable
             && let Some(cache) = self.table_reuse.as_deref_mut()
         {
             let ins = table_reuse::KeptInsert {
@@ -14797,7 +14876,7 @@ impl State {
         built.found.clear();
         Self::stand_reowe_all(built, now);
         (built.part, built.list, built.live) = (self.part, list_id, self.live.serial());
-        built.mirror_epoch = host.dirty_ring().epoch();
+        *built.mirror_epoch.get_mut() = host.dirty_ring().epoch();
         tablefill_add(N::Found, 1);
         true
     }
@@ -15043,6 +15122,7 @@ impl State {
         } else {
             0
         };
+        let saved_mirror_epoch = *built.mirror_epoch.get_mut();
         let mirror_clean = stands_base
             && (built.mirror_count == 0
                 || mirror_range_fresh_at(
@@ -15050,7 +15130,7 @@ impl State {
                     first,
                     built.mirror_first,
                     built.mirror_count,
-                    built.mirror_epoch,
+                    saved_mirror_epoch,
                     now_mirror_epoch,
                 ));
         let stands = stands_base && mirror_clean;
@@ -15058,8 +15138,22 @@ impl State {
         // just proven clean against `now_mirror_epoch` so subsequent draws stay
         // on `stage_lists`'s O(1) `b.mirror_epoch == mirror_epoch` fast path and
         // never suffer spurious ring-wrap invalidation from unrelated mutations.
-        if stands && built.mirror_count != 0 && built.mirror_epoch != now_mirror_epoch {
-            built.mirror_epoch = now_mirror_epoch;
+        if stands && built.mirror_count != 0 && saved_mirror_epoch != now_mirror_epoch {
+            *built.mirror_epoch.get_mut() = now_mirror_epoch;
+        }
+        // Fast-return before syncing `self.seen` when the table already stands,
+        // owes zero work, and matches `now` / `shift_epoch` (nothing in this
+        // return path reads `self.seen`).
+        if stands
+            && built.owed == 0
+            && !built.moved_stale(now.moved)
+            && (!pack_t252 || !built.has_dynamic_slots || built.shift_epoch == now_shift_epoch)
+            && built.counts == *now
+        {
+            built.found.clear();
+            tablefill_add(N::Found, 1);
+            tablefill_add(N::Skipped, 1);
+            return Some(touched_counts);
         }
         // Sync `seen` against `list` once per `stand()` so per-entry `ready_fast` /
         // `made_ready_fast` avoid ~40k/f redundant `refresh_key` / `texture_writes` loads.
@@ -18006,9 +18100,47 @@ impl Built {
     /// `[first .. first + count)` verified for this table (`V5-D4`).
     #[inline]
     fn set_mirror_fresh(&mut self, epoch: u64, first: u32, count: u32) {
-        self.mirror_epoch = epoch;
+        *self.mirror_epoch.get_mut() = epoch;
         self.mirror_first = first;
         self.mirror_count = count;
+    }
+
+    /// Checks `[first .. first + mirror_count)` freshness against a caller-captured
+    /// `now_mirror_epoch` (captured **before** calling this method!) and advances
+    /// `self.mirror_epoch` in-place via `Relaxed` store when proven clean so
+    /// subsequent `stage_lists` calls hit the O(1) equality fast path without
+    /// silently skipping mutations that occur during the ring check.
+    #[inline]
+    fn mirror_fresh_advance(
+        &self,
+        dirty_ring: &crate::descriptor::mirror::MirrorDirtyRing,
+        first: u32,
+        now_mirror_epoch: u64,
+    ) -> bool {
+        if self.mirror_count == 0 {
+            return true;
+        }
+        if self.mirror_first != first {
+            return false;
+        }
+        let saved_epoch = self.mirror_epoch.load(std::sync::atomic::Ordering::Relaxed);
+        if saved_epoch == now_mirror_epoch {
+            return true;
+        }
+        if mirror_range_fresh_at(
+            dirty_ring,
+            first,
+            self.mirror_first,
+            self.mirror_count,
+            saved_epoch,
+            now_mirror_epoch,
+        ) {
+            self.mirror_epoch
+                .store(now_mirror_epoch, std::sync::atomic::Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -19851,5 +19983,179 @@ mod old_shadows_tests {
         assert!(!hidden_while_made(Quad::Pixels(0b0010, true), || false));
         assert!(!hidden_while_made(Quad::Pixels(0b0011, true), || true));
         assert!(!hidden_while_made(Quad::Whole, || true));
+    }
+}
+
+#[cfg(test)]
+mod w83_bind_cpu_tests {
+    use super::*;
+
+    #[test]
+    fn direct_memo_get_empty_and_put_handle_mru_eviction() {
+        let mut memo = DirectMemo::default();
+        // Empty `get` returns `None` without allocating `slots`, while tracking `list`
+        // so a subsequent `put` in the same list hits immediately.
+        assert_eq!(memo.get((1, 2), (0x1000, 256, 256)), None);
+        assert!(memo.slots.is_empty());
+        memo.put((0x1000, 256, 256), Some(0xABC0));
+        assert_eq!(memo.get((1, 2), (0x1000, 256, 256)), Some(Some(0xABC0)));
+
+        // First `put_handle` initializes the 512-slot (256-set) table and MRU slot.
+        let list = (3, 4);
+        let heap = 99;
+        assert_eq!(memo.get_handle(list, heap, 0x2000, 0x10, 1, 1), None);
+        memo.put_handle(0x2000, 0x10, 1, 1, Some(0xD000));
+        assert_eq!(memo.handle_slots.len(), DIRECT_HANDLE_SETS);
+        assert_eq!(memo.get_handle(list, heap, 0x2000, 0x10, 1, 1), Some(Some(0xD000)));
+
+        // Find two colliding keys in the same set as `k0 = (0x2000, 0x10)`.
+        let target_set = DirectMemo::handle_set(0x2000, 0x10);
+        let mut collisions = Vec::new();
+        for n in 1u64..100_000 {
+            let va = 0x2000 + n * 32;
+            if DirectMemo::handle_set(va, 0x10) == target_set {
+                collisions.push(va);
+                if collisions.len() == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(collisions.len(), 2);
+        let (va1, va2) = (collisions[0], collisions[1]);
+
+        // Way-0 update preserves way 1 and updates `rec_key`/`answer` in-place.
+        memo.put_handle(0x2000, 0x10, 2, 1, Some(0xD002));
+        assert_eq!(memo.get_handle(list, heap, 0x2000, 0x10, 1, 1), None);
+        assert_eq!(memo.get_handle(list, heap, 0x2000, 0x10, 2, 1), Some(Some(0xD002)));
+
+        // Insert colliding `va1` (moves `0x2000` to way 1). Touching `0x2000` marks way 1 hot.
+        memo.put_handle(va1, 0x10, 3, 1, Some(0xD100));
+        assert_eq!(memo.get_handle(list, heap, 0x2000, 0x10, 2, 1), Some(Some(0xD002)));
+        assert_eq!(memo.get_handle(list, heap, va1, 0x10, 3, 1), Some(Some(0xD100)));
+
+        // Both ways are hot; inserting `va2` clears hot bit on old way 0 (`va1`), moves it to
+        // way 1, and places `va2` in way 0 (evicting `0x2000`).
+        memo.put_handle(va2, 0x10, 4, 1, Some(0xD200));
+        let set_ways = &memo.handle_slots[target_set].0;
+        assert_eq!(set_ways[0].slot_va, va2);
+        assert_eq!(set_ways[1].slot_va, va1);
+        assert_eq!(set_ways[1].tag & 1, 0);
+        assert_eq!(memo.get_handle(list, heap, 0x2000, 0x10, 2, 1), None);
+        assert_eq!(memo.get_handle(list, heap, va1, 0x10, 3, 1), Some(Some(0xD100)));
+        assert_eq!(memo.get_handle(list, heap, va2, 0x10, 4, 1), Some(Some(0xD200)));
+
+        // Way-1 hit update promotes `va1` back to way 0 while keeping `va2` in way 1.
+        memo.put_handle(va1, 0x10, 5, 1, None);
+        assert_eq!(memo.handle_slots[target_set].0[0].slot_va, va1);
+        assert_eq!(memo.handle_slots[target_set].0[1].slot_va, va2);
+        assert_eq!(memo.get_handle(list, heap, va1, 0x10, 5, 1), Some(None));
+
+        // Generation wrap cleanly clears handle cache and resets `handle_gen` to 1.
+        memo.handle_gen = DIRECT_HANDLE_GEN_LIMIT;
+        memo.put_handle(0x9000, 0x10, 6, 1, Some(0xD900));
+        assert_eq!(memo.handle_gen, 1);
+        assert_eq!(memo.get_handle(list, heap, va2, 0x10, 4, 1), None);
+        assert_eq!(memo.get_handle(list, heap, 0x9000, 0x10, 6, 1), Some(Some(0xD900)));
+    }
+
+    #[test]
+    fn all_carriable_and_clean_active_slots_dense_vs_sparse() {
+        // Exact equivalence of `entry_is_reuse_carriable` across all 6 flag bits.
+        let flags = [
+            ENTRY_CARRIABLE,
+            OWED,
+            UNBUILT,
+            ENTRY_BYTES,
+            ENTRY_PACKED_SHIFT,
+            ENTRY_LIST_DYNAMIC,
+        ];
+        for mask in 0u32..(1 << flags.len()) {
+            let mut e = 7u32;
+            for (bit, &flag) in flags.iter().enumerate() {
+                if (mask & (1 << bit)) != 0 {
+                    e |= flag;
+                }
+            }
+            let expected = (e & ENTRY_CARRIABLE) != 0
+                && (e & (OWED | UNBUILT | ENTRY_BYTES | ENTRY_PACKED_SHIFT | ENTRY_LIST_DYNAMIC)) == 0;
+            assert_eq!(entry_is_reuse_carriable(e), expected, "mask={mask:#x}");
+        }
+
+        // Dense-exact predicate rejects gaps, duplicates, out-of-range, 0, and >128.
+        assert!(!entries_cover_dense_exact(&[], 0));
+        assert!(!entries_cover_dense_exact(&[0, 1, 2], 4));
+        assert!(!entries_cover_dense_exact(&[0, 0, 1, 2], 4)); // duplicate slot 0!
+        assert!(!entries_cover_dense_exact(&[0, 1, 2, 4], 4)); // out-of-range slot 4!
+        assert!(entries_cover_dense_exact(&[0, 1, 2, 3], 4));
+        assert!(entries_cover_dense_exact(&[3, 1 | (1 << 16), 0, 2 | (2 << 16)], 4));
+        let dense_128: Vec<u32> = (0..128u32).rev().collect();
+        assert!(entries_cover_dense_exact(&dense_128, 128));
+        let dense_129: Vec<u32> = (0..129u32).collect();
+        assert!(!entries_cover_dense_exact(&dense_129, 129));
+
+        // When `dense_exact` is true, `[0..n_words)` is NOT reset while stale `[n_words..dirty)` IS reset.
+        let mut built = Built {
+            filled_valid: true,
+            filled_null: 0x5555,
+            words: vec![0x1111; 8],
+            at: vec![9; 8],
+            word_len: 8,
+            dirty_word_len: 8,
+            ..Built::default()
+        };
+        built.clean_active_slots_for(4, true);
+        assert_eq!(&built.words[..4], &[0x1111; 4]);
+        assert_eq!(&built.at[..4], &[9; 4]);
+        assert_eq!(&built.words[4..8], &[0x5555; 4]);
+        assert_eq!(&built.at[4..8], &[0; 4]);
+        assert_eq!(built.dirty_word_len, 0);
+
+        // When `!dense_exact` (e.g., duplicates/gaps/unbuilt), full active prefix is reset.
+        built.words.fill(0x2222);
+        built.at.fill(7);
+        built.dirty_word_len = 8;
+        built.clean_active_slots_for(4, false);
+        assert_eq!(&built.words[..8], &[0x5555; 8]);
+        assert_eq!(&built.at[..8], &[0; 8]);
+        assert_eq!(built.dirty_word_len, 0);
+    }
+
+    #[test]
+    fn built_mirror_epoch_atomic_advance_invariant() {
+        let ring = crate::descriptor::mirror::MirrorDirtyRing::new();
+        let mut built = Built::default();
+        built.set_mirror_fresh(ring.epoch(), 100, 4);
+
+        // Unrelated mutation advances ring epoch; checking against `now_epoch`
+        // captured BEFORE verification advances `built.mirror_epoch` to `now_epoch`.
+        ring.record_dirty(500);
+        let now_epoch = ring.epoch();
+        assert_eq!(now_epoch, 1);
+        assert!(built.mirror_fresh_advance(&ring, 100, now_epoch));
+        assert_eq!(built.mirror_epoch.load(std::sync::atomic::Ordering::Relaxed), now_epoch);
+
+        // Simulate a concurrent in-range mutation AFTER `now_epoch` (1) was captured:
+        // checking against `now_epoch` advances strictly to `1` (NOT `2`), so the next
+        // check at epoch `2` MUST detect dirty slot `102` and return `false`.
+        built.set_mirror_fresh(0, 100, 4);
+        ring.record_dirty(102);
+        assert!(built.mirror_fresh_advance(&ring, 100, now_epoch));
+        assert_eq!(built.mirror_epoch.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let after_epoch = ring.epoch();
+        assert_eq!(after_epoch, 2);
+        assert!(!built.mirror_fresh_advance(&ring, 100, after_epoch));
+        assert_eq!(built.mirror_epoch.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        // Ring overflow returns `false` and must NOT advance `built.mirror_epoch`.
+        for i in 0..(crate::descriptor::mirror::RING_LEN + 8) {
+            ring.record_dirty(2000 + (i as u32 & 0xFF));
+        }
+        let overflow_epoch = ring.epoch();
+        assert!(!built.mirror_fresh_advance(&ring, 100, overflow_epoch));
+        assert_eq!(built.mirror_epoch.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        // Mismatched `first` returns `false` without mutating `mirror_epoch`.
+        assert!(!built.mirror_fresh_advance(&ring, 104, overflow_epoch));
+        assert_eq!(built.mirror_epoch.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }

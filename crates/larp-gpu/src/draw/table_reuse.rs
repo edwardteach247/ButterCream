@@ -552,19 +552,23 @@ impl KeptLists {
 fn entries_shape_eq(blocks: &[WordsBlock], want: &[u32]) -> bool {
     let mut chunks = want.chunks_exact(8);
     for (blk, chunk) in blocks.iter().zip(&mut chunks) {
+        let mut diff = 0u32;
         for i in 0..8 {
-            if ((blk.0[i] ^ chunk[i]) & SHAPE) != 0 {
-                return false;
-            }
+            diff |= blk.0[i] ^ chunk[i];
+        }
+        if (diff & SHAPE) != 0 {
+            return false;
         }
     }
     let rem = chunks.remainder();
     if !rem.is_empty() {
         let blk = &blocks[want.len() / 8];
+        let mut diff = 0u32;
         for (i, &w) in rem.iter().enumerate() {
-            if ((blk.0[i] ^ w) & SHAPE) != 0 {
-                return false;
-            }
+            diff |= blk.0[i] ^ w;
+        }
+        if (diff & SHAPE) != 0 {
+            return false;
         }
     }
     true
@@ -572,11 +576,17 @@ fn entries_shape_eq(blocks: &[WordsBlock], want: &[u32]) -> bool {
 
 #[inline]
 fn push_words_blocks(dst: &mut Vec<WordsBlock>, src: &[u32]) {
-    dst.reserve(src.len().div_ceil(8));
-    let mut chunks = src.chunks_exact(8);
-    for c in &mut chunks {
-        dst.push(WordsBlock([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+    let blocks = src.len().div_ceil(8);
+    if blocks == 0 {
+        return;
     }
+    dst.reserve(blocks);
+    let mut chunks = src.chunks_exact(8);
+    dst.extend(chunks.by_ref().map(|c| {
+        let mut blk = [0u32; 8];
+        blk.copy_from_slice(c);
+        WordsBlock(blk)
+    }));
     let rem = chunks.remainder();
     if !rem.is_empty() {
         let mut tail = [0u32; 8];
@@ -587,14 +597,17 @@ fn push_words_blocks(dst: &mut Vec<WordsBlock>, src: &[u32]) {
 
 #[inline]
 fn push_at_blocks(dst: &mut Vec<AtBlock>, src: &[u16]) {
-    dst.reserve(src.len().div_ceil(16));
-    let mut chunks = src.chunks_exact(16);
-    for c in &mut chunks {
-        dst.push(AtBlock([
-            c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
-            c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15],
-        ]));
+    let blocks = src.len().div_ceil(16);
+    if blocks == 0 {
+        return;
     }
+    dst.reserve(blocks);
+    let mut chunks = src.chunks_exact(16);
+    dst.extend(chunks.by_ref().map(|c| {
+        let mut blk = [0u16; 16];
+        blk.copy_from_slice(c);
+        AtBlock(blk)
+    }));
     let rem = chunks.remainder();
     if !rem.is_empty() {
         let mut tail = [0u16; 16];
