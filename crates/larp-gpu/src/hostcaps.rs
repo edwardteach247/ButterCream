@@ -29,7 +29,6 @@ pub(crate) const WORK_GRAPHS_TIER_1_1: i32 = 11;
 static MAX_1D_DISPATCH_SIZE: AtomicU32 = AtomicU32::new(65_535);
 static MAX_1D_DISPATCH_MESH_SIZE: AtomicU32 = AtomicU32::new(65_535);
 static SER_ACTUALLY_REORDERS: AtomicBool = AtomicBool::new(false);
-static WORK_GRAPHS_TIER: AtomicI32 = AtomicI32::new(0);
 static SHADER_MODEL: AtomicI32 = AtomicI32::new(0);
 static BARYCENTRICS: AtomicI8 = AtomicI8::new(-1);
 static BINDING_TIER3: AtomicI8 = AtomicI8::new(-1);
@@ -71,19 +70,6 @@ pub(crate) fn max_1d_dispatch_mesh_size() -> u32 {
 #[inline]
 pub(crate) fn ser_actually_reorders() -> bool {
     SER_ACTUALLY_REORDERS.load(Ordering::Relaxed)
-}
-
-/// Hardware `D3D12_OPTIONS21.WorkGraphsTier` (`0` = unsupported, `10` = Tier 1.0,
-/// `11` = Tier 1.1 with Mesh Nodes on Agility 1.620+).
-#[inline]
-pub(crate) fn work_graphs_tier() -> i32 {
-    WORK_GRAPHS_TIER.load(Ordering::Relaxed)
-}
-
-/// Whether the device supports Work Graphs 1.1 Mesh Nodes (`WorkGraphsTier >= 11`).
-#[inline]
-pub(crate) fn work_graphs_mesh_nodes() -> bool {
-    work_graphs_tier() >= WORK_GRAPHS_TIER_1_1
 }
 
 /// Highest supported D3D shader model (`0x66` = 6.6, `0x69` = 6.9, `0x6a` = 6.10).
@@ -461,7 +447,6 @@ pub(crate) fn of(device: &ID3D12Device) -> &'static Caps {
         MAX_1D_DISPATCH_SIZE.store(eff_1d, Ordering::Relaxed);
         MAX_1D_DISPATCH_MESH_SIZE.store(eff_mesh_1d, Ordering::Relaxed);
         SER_ACTUALLY_REORDERS.store(caps.ser_actually_reorders, Ordering::Relaxed);
-        WORK_GRAPHS_TIER.store(caps.work_graphs_tier, Ordering::Relaxed);
         BINDING_TIER3.store(i8::from(caps.binding_tier3), Ordering::Release);
         SHADER_MODEL.store(caps.shader_model, Ordering::Release);
         BARYCENTRICS.store(i8::from(caps.barycentrics), Ordering::Relaxed);
