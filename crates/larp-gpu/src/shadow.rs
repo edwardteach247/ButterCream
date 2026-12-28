@@ -9488,6 +9488,20 @@ fn next_watch_streak(streak: u64, dirty: usize, total: usize) -> u64 {
     }
 }
 
+/// Copies `src[..dst.len()]` into write-combining GPU upload memory `dst`
+/// via `safecopy::read_to_wc_nofence` (AVX-512F/AVX2 `vmovntdq` streaming stores),
+/// falling back to `host::read_title` (`ReadProcessMemory`) and zero-fill on fault.
+/// Callers issue a single trailing `safecopy::wc_sfence()` after all spans.
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+fn copy_span_to_wc(src: *const u8, dst: &mut [u8]) {
+    if !crate::safecopy::read_to_wc_nofence(src, dst.as_mut_ptr(), dst.len())
+        && !crate::host::read_title(src, dst)
+    {
+        dst.fill(0);
+    }
+}
+
 /// Adaptive dirty-page write-watch copy into WC `GPU_UPLOAD` memory (`into`,
 /// length `shadow.len`) for both `bufobj` and `taken_ring` direct shadows.
 /// Uses 4 KiB sub-page masks (`watch::subpages`, `LARP_DIRTY_4K`) when proven
@@ -9506,9 +9520,7 @@ fn direct_write_watched_wc(shadow: &Shadow, why: Upload, into: &mut [u8]) -> usi
                 None => WATCH_UNAVAILABLE,
             };
             shadow.watch_since.store(next, Ordering::Relaxed);
-            if !crate::host::read_title(shadow.start as *const u8, into) {
-                into.fill(0);
-            }
+            copy_span_to_wc(shadow.start as *const u8, into);
             return len;
         }
         if let Some((since, streak)) = unpack_watch_since(shadow.watch_since.load(Ordering::Relaxed)) {
@@ -9518,19 +9530,23 @@ fn direct_write_watched_wc(shadow: &Shadow, why: Upload, into: &mut [u8]) -> usi
                         let subs = crate::watch::subpages(start, end);
                         coalesce_dirty_spans_4k(start, end, since, &pages, &subs)
                     } else {
-                        (Vec::new(), 0)
+                        (DirtySpans::new(), 0)
                     };
                     if let Some(&(lo0, hi0)) = spans.first() {
-                        crate::safecopy::prefetch_read_nta((shadow.start + lo0 as u64) as *const u8, hi0 - lo0);
+                        let n0 = hi0 - lo0;
+                        if (16 << 10..512 << 10).contains(&n0) {
+                            crate::safecopy::prefetch_read_nta((shadow.start + lo0 as u64) as *const u8, n0);
+                        }
                     }
                     for (idx, &(lo, hi)) in spans.iter().enumerate() {
                         if let Some(&(nlo, nhi)) = spans.get(idx + 1) {
-                            crate::safecopy::prefetch_read_nta((shadow.start + nlo as u64) as *const u8, nhi - nlo);
+                            let nlen = nhi - nlo;
+                            if nlen < (512 << 10) {
+                                crate::safecopy::prefetch_read_nta((shadow.start + nlo as u64) as *const u8, nlen);
+                            }
                         }
                         let dst = &mut into[lo..hi];
-                        if !crate::host::read_title((shadow.start + lo as u64) as *const u8, dst) {
-                            dst.fill(0);
-                        }
+                        copy_span_to_wc((shadow.start + lo as u64) as *const u8, dst);
                     }
                     let next_streak = next_watch_streak(streak, dirty_bytes, len);
                     shadow
@@ -9539,28 +9555,93 @@ fn direct_write_watched_wc(shadow: &Shadow, why: Upload, into: &mut [u8]) -> usi
                     return dirty_bytes;
                 }
                 Some((now, _, fresh)) => {
-                    if !crate::host::read_title(shadow.start as *const u8, into) {
-                        into.fill(0);
-                    }
+                    copy_span_to_wc(shadow.start as *const u8, into);
                     shadow
                         .watch_since
                         .store(if fresh { pack_watch_since(now, streak) } else { 0 }, Ordering::Relaxed);
                     return len;
                 }
                 None => {
-                    if !crate::host::read_title(shadow.start as *const u8, into) {
-                        into.fill(0);
-                    }
+                    copy_span_to_wc(shadow.start as *const u8, into);
                     shadow.watch_since.store(WATCH_UNAVAILABLE, Ordering::Relaxed);
                     return len;
                 }
             }
         }
     }
-    if !crate::host::read_title(shadow.start as *const u8, into) {
-        into.fill(0);
-    }
+    copy_span_to_wc(shadow.start as *const u8, into);
     len
+}
+
+const DIRTY_SPANS_INLINE: usize = 32;
+
+/// Stack-inline span buffer for [`coalesce_dirty_spans_4k`] avoiding per-call
+/// heap allocation for the common `<= 32` disjoint dirty-span path.
+enum DirtySpans {
+    Inline {
+        buf: [(usize, usize); DIRTY_SPANS_INLINE],
+        len: usize,
+    },
+    Heap(Vec<(usize, usize)>),
+}
+
+impl DirtySpans {
+    #[inline]
+    const fn new() -> Self {
+        Self::Inline {
+            buf: [(0, 0); DIRTY_SPANS_INLINE],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(usize, usize)] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn last_mut(&mut self) -> Option<&mut (usize, usize)> {
+        match self {
+            Self::Inline { buf, len } => (*len > 0).then(|| &mut buf[*len - 1]),
+            Self::Heap(v) => v.last_mut(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, span: (usize, usize)) {
+        match self {
+            Self::Inline { buf, len } => {
+                if *len < DIRTY_SPANS_INLINE {
+                    buf[*len] = span;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(DIRTY_SPANS_INLINE * 2);
+                    v.extend_from_slice(&buf[..*len]);
+                    v.push(span);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(span),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn is_heap(&self) -> bool {
+        matches!(self, Self::Heap(_))
+    }
+}
+
+impl std::ops::Deref for DirtySpans {
+    type Target = [(usize, usize)];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
 }
 
 /// Coalesces dirty pages (`asked > since`) clipped to `[start, end)` into
@@ -9575,10 +9656,10 @@ fn coalesce_dirty_spans_4k(
     since: u64,
     pages: &[(usize, u64)],
     subs: &[(usize, u64, u64, u16)],
-) -> (Vec<(usize, usize)>, usize) {
+) -> (DirtySpans, usize) {
     const KERNEL_PAGE: usize = 4096;
     const SUB_PAGES: usize = PAGE / KERNEL_PAGE;
-    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut spans = DirtySpans::new();
     let mut dirty_bytes = 0usize;
     let mut sub_iter = subs.iter().peekable();
     let mut push_span = |lo: usize, hi: usize| {
@@ -9650,7 +9731,7 @@ fn coalesce_dirty_spans(
             asked > since && page * PAGE < end && (page + 1) * PAGE > start
         })
         .count();
-    (spans, dirty_pages)
+    (spans.to_vec(), dirty_pages)
 }
 
 /// Direct ReBAR `GPU_UPLOAD` (or AMD APU UMA `WB L0`) write of a `bufobj` or
@@ -9700,7 +9781,7 @@ fn direct_bufobj_upload(shadow: &Arc<Shadow>, why: Upload) {
                     if pages.iter().any(|&(_, a)| a > since) {
                         let subs = crate::watch::subpages(start, end);
                         let (spans, _) = coalesce_dirty_spans_4k(start, end, since, &pages, &subs);
-                        for (lo, hi) in spans {
+                        for &(lo, hi) in spans.as_slice() {
                             diff_copy_title_range_wb(shadow.start, into.as_mut_ptr(), lo, hi);
                         }
                     }
@@ -10138,7 +10219,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                         let subs = crate::watch::subpages(start, end);
                         coalesce_dirty_spans_4k(start, end, since, &pages, &subs)
                     } else {
-                        (Vec::new(), 0)
+                        (DirtySpans::new(), 0)
                     };
                     let next_watch = pack_watch_since(now, next_watch_streak(streak, dirty_bytes, len));
                     if dirty_bytes == 0 {
@@ -10185,26 +10266,31 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                                 // SAFETY: `piece` holds `dirty_bytes` mapped WC bytes pinned by `_flight`.
                                 let dst_all = unsafe { std::slice::from_raw_parts_mut(data, dirty_bytes) };
                                 if let Some(&(lo0, hi0)) = spans.first() {
-                                    crate::safecopy::prefetch_read_nta(
-                                        (shadow.start + lo0 as u64) as *const u8,
-                                        hi0 - lo0,
-                                    );
+                                    let n0 = hi0 - lo0;
+                                    if (16 << 10..512 << 10).contains(&n0) {
+                                        crate::safecopy::prefetch_read_nta(
+                                            (shadow.start + lo0 as u64) as *const u8,
+                                            n0,
+                                        );
+                                    }
                                 }
                                 let mut off = 0usize;
                                 for (idx, &(lo, hi)) in spans.iter().enumerate() {
                                     if let Some(&(nlo, nhi)) = spans.get(idx + 1) {
-                                        crate::safecopy::prefetch_read_nta(
-                                            (shadow.start + nlo as u64) as *const u8,
-                                            nhi - nlo,
-                                        );
+                                        let nlen = nhi - nlo;
+                                        if nlen < (512 << 10) {
+                                            crate::safecopy::prefetch_read_nta(
+                                                (shadow.start + nlo as u64) as *const u8,
+                                                nlen,
+                                            );
+                                        }
                                     }
                                     let n = hi - lo;
                                     let dst = &mut dst_all[off..off + n];
-                                    if !crate::host::read_title((shadow.start + lo as u64) as *const u8, dst) {
-                                        dst.fill(0);
-                                    }
+                                    copy_span_to_wc((shadow.start + lo as u64) as *const u8, dst);
                                     off += n;
                                 }
+                                crate::safecopy::wc_sfence();
                                 if let Some(object) = &shadow.uploaded {
                                     crate::bufobj::sent(object, crate::bufobj::Sent::Close, dst_all);
                                 } else {
@@ -10462,9 +10548,8 @@ fn fill_owned_upload(
             }
             #[cfg(not(feature = "diagnostics"))]
             {
-                if !crate::host::read_title(shadow.start as *const u8, into) {
-                    into.fill(0);
-                }
+                copy_span_to_wc(shadow.start as *const u8, into);
+                crate::safecopy::wc_sfence();
                 crate::bufobj::sent(object, why, into);
             }
         }
@@ -10479,9 +10564,17 @@ fn fill_owned_upload(
                     copy_to_wc(beside.as_ptr(), into.as_mut_ptr(), beside.len());
                 }
                 drop(_flight);
-            } else if !crate::host::read_title(shadow.start as *const u8, into) {
-                // A page not readable reads as zeros.
-                into.fill(0);
+            } else {
+                #[cfg(not(feature = "diagnostics"))]
+                {
+                    copy_span_to_wc(shadow.start as *const u8, into);
+                    crate::safecopy::wc_sfence();
+                }
+                #[cfg(feature = "diagnostics")]
+                if !crate::host::read_title(shadow.start as *const u8, into) {
+                    // A page not readable reads as zeros.
+                    into.fill(0);
+                }
             }
             if !matches!(why, Upload::Readback) {
                 let i = why as usize * 2;
@@ -15175,9 +15268,10 @@ mod shadow_dir_tests {
             (13, 20, 15, 1u16 << 5),
         ];
         let (spans4, bytes4) = super::coalesce_dirty_spans_4k(s4, e4, 10, &p4, &subs4);
+        assert!(!spans4.is_heap());
         assert_eq!(
-            spans4,
-            vec![
+            spans4.as_slice(),
+            &[
                 (11 * PAGE + 2 * K4 - s4, 11 * PAGE + 4 * K4 - s4),
                 (11 * PAGE + 15 * K4 - s4, 12 * PAGE + K4 - s4),
                 (12 * PAGE + 10 * K4 - s4, 12 * PAGE + 11 * K4 - s4),
@@ -15195,7 +15289,8 @@ mod shadow_dir_tests {
         ];
         let (spans_fc, bytes_fc) =
             super::coalesce_dirty_spans_4k(20 * PAGE, 23 * PAGE, 10, &p_fc, &subs_fc);
-        assert_eq!(spans_fc, vec![(0, 3 * PAGE)]);
+        assert!(!spans_fc.is_heap());
+        assert_eq!(spans_fc.as_slice(), &[(0, 3 * PAGE)]);
         assert_eq!(bytes_fc, 3 * PAGE);
 
         // Streak progression: >= 75% dirty increments; < 75% resets to 0.
@@ -15204,6 +15299,66 @@ mod shadow_dir_tests {
         assert_eq!(super::next_watch_streak(2, 2, 4), 0);
         assert_eq!(super::next_watch_streak(1, 0, 16), 0);
         assert_eq!(pack_watch_since(500, super::next_watch_streak(2, 3, 4)), WATCH_UNAVAILABLE);
+    }
+
+    #[test]
+    fn coalesce_dirty_spans_4k_inline_and_overflow() {
+        use super::{DIRTY_SPANS_INLINE, PAGE, coalesce_dirty_spans_4k};
+        let make_disjoint = |n: usize| -> (usize, usize, Vec<(usize, u64)>, Vec<(usize, usize)>) {
+            let start = 0usize;
+            let end = (n * 2) * PAGE;
+            let pages: Vec<(usize, u64)> = (0..n).map(|i| (i * 2, 20)).collect();
+            let expected: Vec<(usize, usize)> = (0..n).map(|i| (i * 2 * PAGE, (i * 2 + 1) * PAGE)).collect();
+            (start, end, pages, expected)
+        };
+
+        // 0 spans stays inline.
+        let (s0, b0) = coalesce_dirty_spans_4k(0, PAGE, 10, &[], &[]);
+        assert!(!s0.is_heap());
+        assert!(s0.is_empty());
+        assert_eq!(b0, 0);
+
+        // Exactly 32 disjoint spans stays inline (zero heap allocation).
+        let (st, en, p32, exp32) = make_disjoint(DIRTY_SPANS_INLINE);
+        let (s32, b32) = coalesce_dirty_spans_4k(st, en, 10, &p32, &[]);
+        assert!(!s32.is_heap());
+        assert_eq!(s32.as_slice(), exp32.as_slice());
+        assert_eq!(b32, DIRTY_SPANS_INLINE * PAGE);
+
+        // Adjacent page extending the 32nd span coalesces in place without spilling.
+        let mut p32_merge = p32.clone();
+        p32_merge.push(((DIRTY_SPANS_INLINE - 1) * 2 + 1, 20));
+        let (s32m, b32m) = coalesce_dirty_spans_4k(st, en, 10, &p32_merge, &[]);
+        assert!(!s32m.is_heap());
+        assert_eq!(s32m.len(), DIRTY_SPANS_INLINE);
+        assert_eq!(s32m[DIRTY_SPANS_INLINE - 1].1, en);
+        assert_eq!(b32m, (DIRTY_SPANS_INLINE + 1) * PAGE);
+
+        // 33 and 64 disjoint spans spill cleanly to heap with exact parity.
+        for n in [DIRTY_SPANS_INLINE + 1, DIRTY_SPANS_INLINE * 2] {
+            let (st, en, pn, expn) = make_disjoint(n);
+            let (sn, bn) = coalesce_dirty_spans_4k(st, en, 10, &pn, &[]);
+            assert!(sn.is_heap());
+            assert_eq!(sn.as_slice(), expn.as_slice());
+            assert_eq!(bn, n * PAGE);
+        }
+    }
+
+    #[cfg(not(feature = "diagnostics"))]
+    #[test]
+    fn direct_write_watched_wc_copy_span_handles_fault_safely() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+        };
+        let mut dst = vec![0xCDu8; 4096];
+        let guard = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE, PAGE_NOACCESS) as *const u8 };
+        assert!(!guard.is_null());
+        super::copy_span_to_wc(guard, &mut dst);
+        crate::safecopy::wc_sfence();
+        assert!(dst.iter().all(|&b| b == 0), "faulted WC span must zero-fill cleanly");
+        unsafe {
+            VirtualFree(guard as *mut _, 0, MEM_RELEASE);
+        }
     }
 
     #[test]
