@@ -4997,6 +4997,187 @@ impl BufferCopyResolver for LiveBufferCopyResolver<'_> {
 }
 
 #[inline(always)]
+const fn should_use_fast_buf_path(
+    fast_buf_group: bool,
+    has_list: bool,
+    has_virtual_held: bool,
+) -> bool {
+    fast_buf_group && (has_list || has_virtual_held)
+}
+
+#[inline]
+fn dedup_ptr_push<T>(
+    items: &mut Vec<T>,
+    set: &mut crate::host::FastSet<usize>,
+    ptr: usize,
+    ptr_of: impl Fn(&T) -> usize,
+    make: impl FnOnce() -> T,
+) -> bool {
+    if items.len() <= 8 {
+        if items.iter().any(|x| ptr_of(x) == ptr) {
+            return false;
+        }
+        if items.len() == 8 {
+            set.reserve(16);
+            for existing in items.iter() {
+                set.insert(ptr_of(existing));
+            }
+            set.insert(ptr);
+        }
+        items.push(make());
+        true
+    } else if set.insert(ptr) {
+        items.push(make());
+        true
+    } else {
+        false
+    }
+}
+
+struct VirtualHeldCopies {
+    copies: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    set: crate::host::FastSet<usize>,
+}
+
+impl VirtualHeldCopies {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            copies: Vec::new(),
+            set: crate::host::FastSet::default(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, shadow: std::sync::Arc<crate::shadow::Shadow>) {
+        let ptr = std::sync::Arc::as_ptr(&shadow) as usize;
+        dedup_ptr_push(
+            &mut self.copies,
+            &mut self.set,
+            ptr,
+            |s| std::sync::Arc::as_ptr(s) as usize,
+            move || shadow,
+        );
+    }
+
+    #[inline]
+    fn push_ref(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        dedup_ptr_push(
+            &mut self.copies,
+            &mut self.set,
+            ptr,
+            |s| std::sync::Arc::as_ptr(s) as usize,
+            || std::sync::Arc::clone(shadow),
+        );
+    }
+}
+
+struct VirtualBufferCopyResolver<'a> {
+    held: &'a mut VirtualHeldCopies,
+    last_held_ptr: [usize; 2],
+}
+
+impl BufferCopyResolver for VirtualBufferCopyResolver<'_> {
+    #[inline(always)]
+    fn buffer_bytes(&mut self, res: usize) -> Option<(*mut u8, u64)> {
+        crate::resource::buffer_bytes(res as crate::object::This)
+    }
+
+    #[inline(always)]
+    fn existing_copies(
+        &mut self,
+        ptr: u64,
+        len: u64,
+        scratch: &mut Vec<std::sync::Arc<crate::shadow::Shadow>>,
+        mut on_raw: impl FnMut(usize),
+    ) -> crate::shadow::ExistingCopies {
+        let held = &mut *self.held;
+        let last_held_ptr = &mut self.last_held_ptr;
+        crate::shadow::existing_copies_with(ptr, len, scratch, |shadow| {
+            let shadow_ptr = std::sync::Arc::as_ptr(shadow) as usize;
+            if (shadow_ptr != last_held_ptr[0]) & (shadow_ptr != last_held_ptr[1]) {
+                held.push_ref(shadow);
+                last_held_ptr[1] = last_held_ptr[0];
+                last_held_ptr[0] = shadow_ptr;
+            }
+            on_raw(shadow.buffer.as_raw() as usize);
+        })
+    }
+}
+
+static VIRT_BARRIER_STATS: [std::sync::atomic::AtomicU64; 10] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
+#[cold]
+#[inline(never)]
+fn maybe_flush_virt_barrier_stats() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let prev_ms = VIRT_BARRIER_STATS[9].load(Relaxed);
+    if now_ms.saturating_sub(prev_ms) < 5_000
+        || VIRT_BARRIER_STATS[9]
+            .compare_exchange(prev_ms, now_ms, Relaxed, Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let try_ok = VIRT_BARRIER_STATS[0].swap(0, Relaxed);
+    let try_ok_us = VIRT_BARRIER_STATS[1].swap(0, Relaxed);
+    let try_fail = VIRT_BARRIER_STATS[2].swap(0, Relaxed);
+    let try_fail_us = VIRT_BARRIER_STATS[3].swap(0, Relaxed);
+    let mat_calls = VIRT_BARRIER_STATS[4].swap(0, Relaxed);
+    let mat_us = VIRT_BARRIER_STATS[5].swap(0, Relaxed);
+    let buf_fast = VIRT_BARRIER_STATS[6].swap(0, Relaxed);
+    let buf_slow = VIRT_BARRIER_STATS[7].swap(0, Relaxed);
+    let buf_skips = VIRT_BARRIER_STATS[8].swap(0, Relaxed);
+    if (try_ok | try_fail | mat_calls | buf_fast | buf_slow) == 0 {
+        return;
+    }
+    tracing::info!(
+        target: "larp_gpu::hitch",
+        try_ok,
+        try_ok_ms = format_args!("{:.1}", try_ok_us as f64 / 1000.0),
+        try_fail,
+        try_fail_ms = format_args!("{:.1}", try_fail_us as f64 / 1000.0),
+        mat_calls,
+        mat_ms = format_args!("{:.1}", mat_us as f64 / 1000.0),
+        virt_buf_fast = buf_fast,
+        virt_buf_slow = buf_slow,
+        virt_buf_skips = buf_skips,
+        "virt_barrier_stats"
+    );
+}
+
+#[inline(always)]
+pub(crate) fn note_virt_try_ok(us: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    VIRT_BARRIER_STATS[0].fetch_add(1, Relaxed);
+    VIRT_BARRIER_STATS[1].fetch_add(us, Relaxed);
+    if (VIRT_BARRIER_STATS[0].load(Relaxed) & 63) == 0 {
+        maybe_flush_virt_barrier_stats();
+    }
+}
+
+#[inline(always)]
+pub(crate) fn note_virt_try_fail(us: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    VIRT_BARRIER_STATS[2].fetch_add(1, Relaxed);
+    VIRT_BARRIER_STATS[3].fetch_add(us, Relaxed);
+    maybe_flush_virt_barrier_stats();
+}
+
+#[inline(always)]
+pub(crate) fn note_materialize(us: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    VIRT_BARRIER_STATS[4].fetch_add(1, Relaxed);
+    VIRT_BARRIER_STATS[5].fetch_add(us, Relaxed);
+    maybe_flush_virt_barrier_stats();
+}
+
+#[inline(always)]
 fn read_buffer_group_fast(list: &HostList, records: &[BufferRecord], read: &mut Read, covered: bool) {
     let mut resolver = LiveBufferCopyResolver {
         list,
@@ -5315,6 +5496,19 @@ fn read_into_with_full(
     bflags: u16,
     after_full: bool,
 ) {
+    read_into_with_full_impl(list, None, count, groups, read, bflags, after_full);
+}
+
+#[inline(never)]
+fn read_into_with_full_impl(
+    list: Option<&HostList>,
+    mut virtual_held: Option<&mut VirtualHeldCopies>,
+    count: u32,
+    groups: *const u8,
+    read: &mut Read,
+    bflags: u16,
+    after_full: bool,
+) {
     if !read.copies.is_empty() {
         read.copies.clear();
     }
@@ -5377,9 +5571,25 @@ fn read_into_with_full(
                             *objects.entry(r.resource).or_insert(0) += 1;
                         }
                     }
-                    if fast_buf_group && let Some(list) = list {
-                        read_buffer_group_fast(list, records, read, covered);
+                    if should_use_fast_buf_path(fast_buf_group, list.is_some(), virtual_held.is_some()) {
+                        if let Some(list) = list {
+                            read_buffer_group_fast(list, records, read, covered);
+                        } else if let Some(held) = virtual_held.as_deref_mut() {
+                            let mut resolver = VirtualBufferCopyResolver {
+                                held,
+                                last_held_ptr: [0; 2],
+                            };
+                            let skips = read_buffer_group_fast_with(records, read, covered, &mut resolver);
+                            note_buf_fast(skips);
+                            if crate::hitch::enabled() {
+                                VIRT_BARRIER_STATS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                VIRT_BARRIER_STATS[8].fetch_add(u64::from(skips), std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
                     } else {
+                        if virtual_held.is_some() && crate::hitch::enabled() {
+                            VIRT_BARRIER_STATS[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         let scoped_buf = (bflags & BF_SCOPED_BUFFER) != 0;
                         let scoped_multi = scoped_buf && (bflags & BF_SCOPED_MULTI) != 0;
                         let war_no_access = (bflags & BF_WAR_NO_ACCESS) != 0;
@@ -9473,7 +9683,8 @@ struct VirtualBarrierState {
     arena: BarrierArena,
     entries: Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, u32)>,
     named: Vec<(std::sync::Arc<crate::resource::HostTexture>, bool)>,
-    held_copies: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    named_idx: crate::host::FastMap<usize, usize>,
+    held_copies: VirtualHeldCopies,
 }
 
 impl VirtualBarrierState {
@@ -9486,7 +9697,8 @@ impl VirtualBarrierState {
             arena: BarrierArena::default(),
             entries: Vec::new(),
             named: Vec::new(),
-            held_copies: Vec::new(),
+            named_idx: crate::host::FastMap::default(),
+            held_copies: VirtualHeldCopies::new(),
         }
     }
 
@@ -9501,14 +9713,30 @@ impl VirtualBarrierState {
         }
         for &(at, written) in says {
             let copy = &copies[at];
-            if let Some((_, existing_written)) = self
-                .named
-                .iter_mut()
-                .find(|(c, _)| std::sync::Arc::ptr_eq(c, copy))
-            {
-                *existing_written |= written;
+            let ptr = std::sync::Arc::as_ptr(copy) as usize;
+            if self.named.len() <= 8 {
+                if let Some((_, existing_written)) = self
+                    .named
+                    .iter_mut()
+                    .find(|(c, _)| std::sync::Arc::as_ptr(c) as usize == ptr)
+                {
+                    *existing_written |= written;
+                } else {
+                    let idx = self.named.len();
+                    self.named.push((std::sync::Arc::clone(copy), written));
+                    if idx == 8 {
+                        self.named_idx.reserve(16);
+                        for (i, (c, _)) in self.named.iter().enumerate() {
+                            self.named_idx.insert(std::sync::Arc::as_ptr(c) as usize, i);
+                        }
+                    }
+                }
+            } else if let Some(&idx) = self.named_idx.get(&ptr) {
+                self.named[idx].1 |= written;
             } else {
+                let idx = self.named.len();
                 self.named.push((std::sync::Arc::clone(copy), written));
+                self.named_idx.insert(ptr, idx);
             }
         }
         if textures.len() == copies.len() {
@@ -9556,7 +9784,15 @@ fn resolve_title_groups_virtual(
     READ.with_borrow_mut(|read| {
         let bflags = barrier_flags();
         let after_full = state.after_full;
-        read_into_with_full(None, count, groups, read, bflags, after_full);
+        read_into_with_full_impl(
+            None,
+            Some(&mut state.held_copies),
+            count,
+            groups,
+            read,
+            bflags,
+            after_full,
+        );
         let non_global_len = read.buffers.len()
             | read.textures.len()
             | read.copies.len()
@@ -9733,13 +9969,7 @@ fn resolve_title_groups_virtual(
         }
         if read.has_cold && !read.buffer_copies.is_empty() {
             for shadow in read.buffer_copies.drain(..) {
-                if !state
-                    .held_copies
-                    .iter()
-                    .any(|s| std::sync::Arc::ptr_eq(s, &shadow))
-                {
-                    state.held_copies.push(shadow);
-                }
+                state.held_copies.push(shadow);
             }
         }
         let pure_global = (read.buffers.len() | read.textures.len()) == 0;
@@ -9816,7 +10046,7 @@ pub(crate) fn resolve_pending_barriers(
         ResolvedPendingBarriers {
             entries: state.entries,
             named: state.named,
-            held_copies: state.held_copies,
+            held_copies: state.held_copies.copies,
             group_slot: std::sync::atomic::AtomicU64::new(0),
         },
         batches,
@@ -15788,5 +16018,36 @@ mod device_copy_source_tests {
         assert!(sub_ranges_overlap([0, 1, 0, 1, 0, 1], non_canonical_all));
         assert!(sub_ranges_overlap([0, 1, 0, 0, 0, 0], [0, 1, 0, 1, 0, 1]));
         assert!(!sub_ranges_overlap([0, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn virtual_fast_buf_path_gate_and_dedup_transition_at_eight() {
+        use super::{dedup_ptr_push, should_use_fast_buf_path};
+
+        assert!(should_use_fast_buf_path(true, true, false));
+        assert!(should_use_fast_buf_path(true, false, true));
+        assert!(!should_use_fast_buf_path(true, false, false));
+        assert!(!should_use_fast_buf_path(false, false, true));
+        assert!(!should_use_fast_buf_path(false, true, false));
+
+        let mut items = Vec::new();
+        let mut set = crate::host::FastSet::default();
+        for p in 1..=8 {
+            assert!(dedup_ptr_push(&mut items, &mut set, p, |&x| x, || p));
+            assert!(!dedup_ptr_push(&mut items, &mut set, p, |&x| x, || p));
+        }
+        assert!(set.is_empty(), "set stays unallocated at <= 8 items");
+        // 9th unique item triggers seeding of items 1..=8 plus 9.
+        assert!(dedup_ptr_push(&mut items, &mut set, 9, |&x| x, || 9));
+        assert_eq!(set.len(), 9);
+        assert!(!dedup_ptr_push(&mut items, &mut set, 1, |&x| x, || 1));
+        assert!(!dedup_ptr_push(&mut items, &mut set, 8, |&x| x, || 8));
+        assert!(!dedup_ptr_push(&mut items, &mut set, 9, |&x| x, || 9));
+        for p in 10..=20 {
+            assert!(dedup_ptr_push(&mut items, &mut set, p, |&x| x, || p));
+            assert!(!dedup_ptr_push(&mut items, &mut set, p, |&x| x, || p));
+        }
+        assert_eq!(items.len(), 20);
+        assert_eq!(set.len(), 20);
     }
 }

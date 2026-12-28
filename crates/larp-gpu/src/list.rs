@@ -1376,7 +1376,17 @@ impl Detached {
         if pb.readback_hold.is_some() {
             return None;
         }
-        let (resolved, batches) = crate::barriers::resolve_pending_barriers(&pb.pending)?;
+        let prof = crate::hitch::enabled();
+        let t0 = prof.then(std::time::Instant::now);
+        let Some((resolved, batches)) = crate::barriers::resolve_pending_barriers(&pb.pending) else {
+            if let Some(t) = t0 {
+                crate::barriers::note_virt_try_fail(t.elapsed().as_micros() as u64);
+            }
+            return None;
+        };
+        if let Some(t) = t0 {
+            crate::barriers::note_virt_try_ok(t.elapsed().as_micros() as u64);
+        }
         let old = std::mem::replace(
             &mut self.inner,
             DetachedHost::ResolvedBarriers(Box::new(resolved)),
@@ -1395,6 +1405,8 @@ impl Detached {
         if !matches!(self.inner, DetachedHost::Barriers(_)) {
             return false;
         }
+        let prof = crate::hitch::enabled();
+        let t0 = prof.then(std::time::Instant::now);
         let Some(fresh) = fresh_list(crate::allocators::DIRECT) else {
             return false;
         };
@@ -1410,6 +1422,9 @@ impl Detached {
             }
         }
         keep_pending_barriers(pb.pending);
+        if let Some(t) = t0 {
+            crate::barriers::note_materialize(t.elapsed().as_micros() as u64);
+        }
         true
     }
 
