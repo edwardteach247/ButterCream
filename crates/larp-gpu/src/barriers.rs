@@ -2250,66 +2250,16 @@ const fn discard_read_keep() -> bool {
     true
 }
 
-/// Bounded sharded set keyed by `Arc::as_ptr(&host_tex)` holding `Weak<T>` so
-/// live `HostTexture` addresses are 100% ABA-free with zero false positives and
-/// automatic reclamation of dropped textures (zero changes to `resource.rs`).
-const SHADER_WRITTEN_SHARDS: usize = 64;
-const SHADER_WRITTEN_PRUNE_AT: usize = 1024;
-const SHADER_WRITTEN_SHARD_CAP: usize = 8192;
-
-struct ShaderWrittenTracker<T> {
-    shards: [std::sync::Mutex<crate::host::FastMap<usize, std::sync::Weak<T>>>; SHADER_WRITTEN_SHARDS],
-}
-
-impl<T> ShaderWrittenTracker<T> {
-    fn new() -> Self {
-        Self {
-            shards: std::array::from_fn(|_| std::sync::Mutex::new(crate::host::FastMap::default())),
-        }
-    }
-
-    #[inline]
-    fn shard(&self, key: usize) -> &std::sync::Mutex<crate::host::FastMap<usize, std::sync::Weak<T>>> {
-        &self.shards[(key >> 4).wrapping_mul(0x9E37_79B9) & (SHADER_WRITTEN_SHARDS - 1)]
-    }
-
-    #[inline]
-    fn note(&self, item: &std::sync::Arc<T>) {
-        let key = std::sync::Arc::as_ptr(item) as usize;
-        let mut map = self.shard(key).lock().unwrap_or_else(|e| e.into_inner());
-        if map.contains_key(&key) {
-            return;
-        }
-        if map.len() >= SHADER_WRITTEN_PRUNE_AT {
-            map.retain(|_, w| w.strong_count() > 0);
-        }
-        if map.len() < SHADER_WRITTEN_SHARD_CAP {
-            map.insert(key, std::sync::Arc::downgrade(item));
-        }
-    }
-
-    #[inline]
-    fn contains(&self, item: &std::sync::Arc<T>) -> bool {
-        let key = std::sync::Arc::as_ptr(item) as usize;
-        let map = self.shard(key).lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&key).is_some_and(|w| w.strong_count() > 0)
-    }
-}
-
-fn shader_written_textures() -> &'static ShaderWrittenTracker<crate::resource::HostTexture> {
-    static TRACKER: std::sync::OnceLock<ShaderWrittenTracker<crate::resource::HostTexture>> =
-        std::sync::OnceLock::new();
-    TRACKER.get_or_init(ShaderWrittenTracker::new)
-}
-
-#[inline]
+/// Lock-free `HostTexture::shader_written` tracker (replaces the 64-mutex
+/// `ShaderWrittenTracker` shard map).
+#[inline(always)]
 fn note_shader_written(host_tex: &std::sync::Arc<crate::resource::HostTexture>) {
-    shader_written_textures().note(host_tex);
+    host_tex.note_shader_written();
 }
 
-#[inline]
+#[inline(always)]
 fn is_shader_written(host_tex: &std::sync::Arc<crate::resource::HostTexture>) -> bool {
-    shader_written_textures().contains(host_tex)
+    host_tex.is_shader_written()
 }
 
 /// One side of a title texture entry on the host: the layout, access and
@@ -6563,17 +6513,9 @@ impl Read {
             (last_tex.at, last_tex.tex_raw, last_tex.depth_unordered, last_tex.twin)
         } else {
             let resource = r.resource as crate::object::This;
-            let depth_unordered = !resource.is_null() && crate::resource::depth_and_unordered(resource);
-            let need_twin = depth_unordered && need_twin_layout;
-            // `W14A-17` (`82-cal b1bbfdc`): only materialize a depth-UAV texture's colour
-            // twin when a barrier actually touches `UNORDERED_ACCESS` (or legacy global mode);
-            // once materialized, subsequent non-UAV barriers MUST still receive the existing
-            // twin so depth<->twin synchronization runs on every transition.
-            let Some((copy, twin_ref)) = (if need_twin {
-                crate::resource::host_side_with_twin_ref(resource)
-            } else {
-                crate::resource::host_side_existing_twin_ref(resource)
-            }) else {
+            let Some((copy, depth_unordered, twin_ref)) =
+                crate::resource::texture_barrier_info(resource, need_twin_layout)
+            else {
                 self.refused += 1;
                 return;
             };
@@ -9911,7 +9853,9 @@ impl PendingBarriers {
 /// All fields are auto-`Send + Sync`.
 #[derive(Default)]
 pub(crate) struct ResolvedPendingBarriers {
-    pub(crate) entries: Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, u32)>,
+    /// `(named_idx, sub, layout_after, sync_after)` referencing `self.named`
+    /// without duplicating `Arc<HostTexture>` refcounts per barrier entry.
+    pub(crate) entries: Vec<(u32, [u32; 6], u32, u32)>,
     pub(crate) named: Vec<(std::sync::Arc<crate::resource::HostTexture>, bool)>,
     pub(crate) held_copies: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     pub(crate) held_twins: Vec<std::sync::Arc<crate::resource::Twin>>,
@@ -9957,7 +9901,7 @@ struct VirtualBarrierState {
     after_full: bool,
     tracker: Option<ListBarrierTracker>,
     arena: BarrierArena,
-    entries: Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, u32)>,
+    entries: Vec<(u32, [u32; 6], u32, u32)>,
     named: Vec<(std::sync::Arc<crate::resource::HostTexture>, bool)>,
     named_idx: crate::host::FastMap<usize, usize>,
     held_copies: VirtualHeldCopies,
@@ -10002,7 +9946,13 @@ impl VirtualBarrierState {
         self.held_copies.clear();
         self.twin_kept.clear();
         self.sub_ns = [0; 8];
-        out.clear();
+        debug_assert!(
+            out.entries.is_empty()
+                && out.named.is_empty()
+                && out.held_copies.is_empty()
+                && out.held_twins.is_empty()
+                && out.discard_events.is_empty()
+        );
         std::mem::swap(&mut self.entries, &mut out.entries);
         std::mem::swap(&mut self.named, &mut out.named);
         std::mem::swap(&mut self.held_copies.copies, &mut out.held_copies);
@@ -10065,6 +10015,78 @@ impl VirtualBarrierState {
         }
     }
 
+    #[inline]
+    fn intern_named_owned(
+        &mut self,
+        copy: std::sync::Arc<crate::resource::HostTexture>,
+        ptr: usize,
+        written: bool,
+    ) -> u32 {
+        let len = self.named.len();
+        if len <= 8 {
+            if let Some((pos, (_, existing_written))) = self
+                .named
+                .iter_mut()
+                .enumerate()
+                .find(|(_, (c, _))| std::sync::Arc::as_ptr(c) as usize == ptr)
+            {
+                *existing_written |= written;
+                return pos as u32;
+            }
+            self.named.push((copy, written));
+            if len == 8 {
+                self.named_idx.reserve(16);
+                for (i, (c, _)) in self.named.iter().enumerate() {
+                    self.named_idx.insert(std::sync::Arc::as_ptr(c) as usize, i);
+                }
+            }
+            len as u32
+        } else if let Some(&idx) = self.named_idx.get(&ptr) {
+            self.named[idx].1 |= written;
+            idx as u32
+        } else {
+            self.named.push((copy, written));
+            self.named_idx.insert(ptr, len);
+            len as u32
+        }
+    }
+
+    #[inline]
+    fn intern_named_ref(
+        &mut self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        ptr: usize,
+        written: bool,
+    ) -> u32 {
+        let len = self.named.len();
+        if len <= 8 {
+            if let Some((pos, (_, existing_written))) = self
+                .named
+                .iter_mut()
+                .enumerate()
+                .find(|(_, (c, _))| std::sync::Arc::as_ptr(c) as usize == ptr)
+            {
+                *existing_written |= written;
+                return pos as u32;
+            }
+            self.named.push((std::sync::Arc::clone(copy), written));
+            if len == 8 {
+                self.named_idx.reserve(16);
+                for (i, (c, _)) in self.named.iter().enumerate() {
+                    self.named_idx.insert(std::sync::Arc::as_ptr(c) as usize, i);
+                }
+            }
+            len as u32
+        } else if let Some(&idx) = self.named_idx.get(&ptr) {
+            self.named[idx].1 |= written;
+            idx as u32
+        } else {
+            self.named.push((std::sync::Arc::clone(copy), written));
+            self.named_idx.insert(ptr, len);
+            len as u32
+        }
+    }
+
     fn record_named_and_entries(
         &mut self,
         copies: &mut Vec<std::sync::Arc<crate::resource::HostTexture>>,
@@ -10083,36 +10105,13 @@ impl VirtualBarrierState {
             indices.clear();
             indices.reserve(textures.len());
         }
-        for &(at, written) in says {
-            let copy = &copies[at];
-            let ptr = std::sync::Arc::as_ptr(copy) as usize;
-            if self.named.len() <= 8 {
-                if let Some((_, existing_written)) = self
-                    .named
-                    .iter_mut()
-                    .find(|(c, _)| std::sync::Arc::as_ptr(c) as usize == ptr)
-                {
-                    *existing_written |= written;
-                } else {
-                    let idx = self.named.len();
-                    self.named.push((std::sync::Arc::clone(copy), written));
-                    if idx == 8 {
-                        self.named_idx.reserve(16);
-                        for (i, (c, _)) in self.named.iter().enumerate() {
-                            self.named_idx.insert(std::sync::Arc::as_ptr(c) as usize, i);
-                        }
-                    }
-                }
-            } else if let Some(&idx) = self.named_idx.get(&ptr) {
-                self.named[idx].1 |= written;
-            } else {
-                let idx = self.named.len();
-                self.named.push((std::sync::Arc::clone(copy), written));
-                self.named_idx.insert(ptr, idx);
-            }
-        }
         if own_copies && textures.len() == copies.len() {
-            for (copy, texture) in copies.drain(..).zip(textures.iter()) {
+            for (copy, (texture, &(at, written))) in
+                copies.drain(..).zip(textures.iter().zip(says.iter()))
+            {
+                debug_assert!(at < textures.len());
+                let ptr = std::sync::Arc::as_ptr(&copy) as usize;
+                let nidx = self.intern_named_owned(copy, ptr, written);
                 if texture.layout[0] == texture.layout[1]
                     && texture.layout[0] != LAYOUT_COMMON
                     && texture.layout[0] != LAYOUT_UNDEFINED
@@ -10125,10 +10124,13 @@ impl VirtualBarrierState {
                 if let Some(indices) = out_entry_indices.as_deref_mut() {
                     indices.push(self.entries.len() as u32);
                 }
-                self.entries.push((copy, texture.sub, texture.layout[1], texture.sync[1]));
+                self.entries.push((nidx, texture.sub, texture.layout[1], texture.sync[1]));
             }
         } else {
-            for (texture, &(at, _)) in textures.iter().zip(says) {
+            for (texture, &(at, written)) in textures.iter().zip(says.iter()) {
+                let copy = &copies[at];
+                let ptr = std::sync::Arc::as_ptr(copy) as usize;
+                let nidx = self.intern_named_ref(copy, ptr, written);
                 if texture.layout[0] == texture.layout[1]
                     && texture.layout[0] != LAYOUT_COMMON
                     && texture.layout[0] != LAYOUT_UNDEFINED
@@ -10141,19 +10143,15 @@ impl VirtualBarrierState {
                 if let Some(indices) = out_entry_indices.as_deref_mut() {
                     indices.push(self.entries.len() as u32);
                 }
-                self.entries.push((
-                    std::sync::Arc::clone(&copies[at]),
-                    texture.sub,
-                    texture.layout[1],
-                    texture.sync[1],
-                ));
+                self.entries.push((nidx, texture.sub, texture.layout[1], texture.sync[1]));
             }
         }
     }
 }
 
 fn prior_in_list_states_from_entries(
-    entries: &[(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, u32)],
+    named: &[(std::sync::Arc<crate::resource::HostTexture>, bool)],
+    entries: &[(u32, [u32; 6], u32, u32)],
     copies: &[std::sync::Arc<crate::resource::HostTexture>],
     textures: &[Texture],
     aliased_clears: &[(usize, usize, [u32; 6])],
@@ -10181,8 +10179,11 @@ fn prior_in_list_states_from_entries(
             continue;
         }
         let t = &textures[tex_idx];
-        let relevant_rev = entries.iter().rev().filter_map(|(held, sub, layout, sync_after)| {
-            std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *layout, *sync_after))
+        let relevant_rev = entries.iter().rev().filter_map(|(nidx, sub, layout, sync_after)| {
+            named
+                .get(*nidx as usize)
+                .is_some_and(|(held, _)| std::sync::Arc::ptr_eq(held, copy))
+                .then_some((*sub, *layout, *sync_after))
         });
         let prior = match resolve_in_list_range_state_rev(copy.shape(), relevant_rev, t.sub) {
             Some(Some((layout, sync_after))) => PriorInList::Uniform(layout, sync_after),
@@ -10577,6 +10578,7 @@ fn resolve_title_groups_virtual(
         let s3_l2_flush = do_clears & s3_l2_flush_enabled();
         if s3_l2_flush {
             prior_in_list_states_from_entries(
+                &state.named,
                 &state.entries,
                 &read.copies,
                 &read.textures,
@@ -16109,8 +16111,7 @@ mod device_copy_source_tests {
         use super::{
             LAYOUT_COMMON, LAYOUT_COMPUTE_SHADER_RESOURCE, LAYOUT_DIRECT_GENERIC_READ,
             LAYOUT_GENERIC_READ, LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED,
-            LAYOUT_UNORDERED_ACCESS, ShaderWrittenTracker, parse_discard_read_keep,
-            pure_read_layout,
+            LAYOUT_UNORDERED_ACCESS, parse_discard_read_keep, pure_read_layout,
         };
         assert!(pure_read_layout(LAYOUT_SHADER_RESOURCE));
         assert!(pure_read_layout(LAYOUT_GENERIC_READ));
@@ -16130,16 +16131,6 @@ mod device_copy_source_tests {
         assert!(parse_discard_read_keep(Some("1")));
         assert!(!parse_discard_read_keep(Some("0")));
         assert!(!parse_discard_read_keep(Some("off")));
-        let tracker: ShaderWrittenTracker<u32> = ShaderWrittenTracker::new();
-        let a = std::sync::Arc::new(1u32);
-        let b = std::sync::Arc::new(2u32);
-        assert!(!tracker.contains(&a));
-        tracker.note(&a);
-        assert!(tracker.contains(&a));
-        assert!(!tracker.contains(&b));
-        let key = std::sync::Arc::as_ptr(&a) as usize;
-        drop(a);
-        assert!(!tracker.shard(key).lock().unwrap().get(&key).is_some_and(|w| w.strong_count() > 0));
     }
 
     #[test]

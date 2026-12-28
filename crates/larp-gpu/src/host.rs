@@ -15602,6 +15602,55 @@ fn extend_touch_with_barriers<'a>(
 /// Applies deduplicated `(HostTexture, subresource, layout)` entries in exact
 /// recorded order (shared by [`HostList::layouts_submitted`] and virtualized
 /// barrier-only `DIRECT` lists).
+fn apply_resolved_layout_entries(
+    named: &[(std::sync::Arc<crate::resource::HostTexture>, bool)],
+    entries: &[(u32, [u32; 6], u32, u32)],
+) {
+    let n = entries.len();
+    if n <= 1 {
+        if let Some(&(nidx, sub, layout, _)) = entries.first() {
+            named[nidx as usize].0.stated(sub, layout);
+        }
+        return;
+    }
+    const SMALL: usize = 8;
+    if n <= SMALL {
+        let mut keys = [(0usize, [0u32; 6]); SMALL];
+        for (dst, &(nidx, sub, _, _)) in keys[..n].iter_mut().zip(entries.iter()) {
+            *dst = (std::sync::Arc::as_ptr(&named[nidx as usize].0) as usize, sub);
+        }
+        let mut keep = [0usize; SMALL];
+        let keep_len = dedup_layout_entry_indices_small(&keys[..n], &mut keep);
+        for &idx in keep[..keep_len].iter().rev() {
+            let &(nidx, sub, layout, _) = &entries[idx];
+            named[nidx as usize].0.stated(sub, layout);
+        }
+        return;
+    }
+    thread_local! {
+        static DEDUP: std::cell::RefCell<(GenSet<usize>, GenSet<(usize, [u32; 6])>, Vec<usize>)> =
+            std::cell::RefCell::new((GenSet::default(), GenSet::default(), Vec::new()));
+    }
+    DEDUP.with(|cell| {
+        let (seen_whole, seen_sub, keep) = &mut *cell.borrow_mut();
+        seen_whole.clear();
+        seen_sub.clear();
+        keep.clear();
+        dedup_layout_entry_indices(
+            entries
+                .iter()
+                .map(|&(nidx, sub, _, _)| (std::sync::Arc::as_ptr(&named[nidx as usize].0) as usize, sub)),
+            seen_whole,
+            seen_sub,
+            keep,
+        );
+        for &idx in keep.iter().rev() {
+            let &(nidx, sub, layout, _) = &entries[idx];
+            named[nidx as usize].0.stated(sub, layout);
+        }
+    });
+}
+
 fn apply_layout_entries(
     entries: &[(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, u32)],
 ) {
@@ -30286,7 +30335,7 @@ impl Host {
                 }
                 let resolved = vb_meta[next_vb].1;
                 materialize_solo(&mut pending_solo, prelude);
-                apply_layout_entries(&resolved.entries);
+                apply_resolved_layout_entries(&resolved.named, &resolved.entries);
                 for shadow in &resolved.held_copies {
                     if shadow.tracks_inflight() {
                         shadow.note_submitted(this_submission);
@@ -30589,7 +30638,7 @@ impl Host {
             }
             let resolved = vb_meta[next_vb].1;
             materialize_solo(&mut pending_solo, prelude);
-            apply_layout_entries(&resolved.entries);
+            apply_resolved_layout_entries(&resolved.named, &resolved.entries);
             for shadow in &resolved.held_copies {
                 if shadow.tracks_inflight() {
                     shadow.note_submitted(this_submission);
