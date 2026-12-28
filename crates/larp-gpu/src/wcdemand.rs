@@ -269,14 +269,17 @@ fn refused_live_at(live: &BTreeMap<usize, LiveEntry>, at: usize) -> bool {
 /// The allocator object `allocator` handed out `[at, at + len)`: its pages
 /// are committed before the caller has the address. If eager commit fails under
 /// Windows commit pressure (`02-larpcity #6784`), releases `LIVE` and retries
-/// up to 3 times before marking the allocation `commit_failed`.
-pub fn allocated(allocator: usize, at: usize, len: usize) {
+/// up to 3 times before removing `at` from `LIVE` and returning `false` so the
+/// caller returns the block to the allocator and hands `0` to the title
+/// (`72-kittygasm 7e0bafb`, `apps/larp` `hooks::wc_heap_alloc`).
+#[must_use = "an address whose pages were refused must not reach the title"]
+pub fn allocated(allocator: usize, at: usize, len: usize) -> bool {
     if at == 0 || allocator != ALLOCATOR.load(Relaxed) || !in_range(at) {
-        return;
+        return true;
     }
     let len = len.max(1);
     let Some(end) = at.checked_add(len).and_then(|e| e.checked_next_multiple_of(PAGE)) else {
-        return;
+        return true;
     };
     let (from, to) = (at & !(PAGE - 1), end);
     let protect = PROTECT.load(Relaxed) as u32;
@@ -287,7 +290,7 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
         if keep && kept_take(from, to) {
             let now = COUNTS[0].fetch_add((to - from) as u64, Relaxed) + (to - from) as u64;
             COUNTS[1].fetch_max(now, Relaxed);
-            return;
+            return true;
         }
         let started = std::time::Instant::now();
         // SAFETY: pages of the heap's reservation; committing a committed page
@@ -301,7 +304,7 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
             }
             let now = COUNTS[0].fetch_add((to - from) as u64, Relaxed) + (to - from) as u64;
             COUNTS[1].fetch_max(now, Relaxed);
-            return;
+            return true;
         }
         if let Some(entry) = live.get_mut(&at) {
             entry.commit_failed = true;
@@ -325,14 +328,24 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
                 if keep {
                     kept().mark(from, to, true);
                 }
-                return;
+                return true;
             }
-            Recommit::Gone => return,
+            Recommit::Gone => return true,
             Recommit::Refused => {}
         }
     }
 
     let error = std::io::Error::last_os_error();
+    {
+        // Only remove if this exact refused allocation is still live; if freed/reused
+        // between dropping the retry lock and here, leave the newer entry intact.
+        let mut live = live();
+        if !live.get(&at).is_some_and(|e| e.len == len && e.commit_failed) {
+            return true;
+        }
+        // Not live: kept, it would hold on to the pages its neighbours free (`72-kittygasm 7e0bafb`).
+        live.remove(&at);
+    }
     let _ = larp_core::commit::record_failure(
         larp_core::commit::Subsystem::WriteCombinedHeap,
         from,
@@ -356,6 +369,7 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
             "write-combined heap: an allocation's pages could not be committed after retries"
         );
     }
+    false
 }
 
 /// The allocator object `allocator` is about to free the allocation at
@@ -822,5 +836,82 @@ mod tests {
         assert!(!m[&a].commit_failed);
         assert_eq!(committed.load(Relaxed), PAGE as u64);
         assert_eq!(recommit_if_still_failed(&mut m, &committed, &peak, a, 64, |_, _| true), Recommit::Gone);
+    }
+
+    #[test]
+    fn refused_allocation_rolls_back_live_entry_and_leaves_neighbor_intact() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+
+        struct Cleanup(usize);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                RANGE[0].store(0, Relaxed);
+                RANGE[1].store(0, Relaxed);
+                ALLOCATOR.store(0, Relaxed);
+                PROTECT.store(0, Relaxed);
+                live().clear();
+                {
+                    let mut k = kept();
+                    k.bits.clear();
+                    k.ranges.clear();
+                    k.ages.clear();
+                    k.bytes = 0;
+                    k.next = 0;
+                    KEPT_BYTES.store(0, Relaxed);
+                }
+                // SAFETY: reservation created by this test, globals cleared above.
+                let freed = unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+                if !std::thread::panicking() {
+                    assert_ne!(freed, 0);
+                }
+            }
+        }
+
+        const HEAP: usize = 0x1234;
+        // Protection 0 forces VirtualAlloc(MEM_COMMIT) to fail without exhausting system commit.
+        const REFUSED: usize = 0;
+        // SAFETY: fresh 4-page reservation owned exclusively by this test.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let _cleanup = Cleanup(base);
+        arm(HEAP);
+        reserved(base, 4 * PAGE, PAGE_READWRITE);
+        let committed_before = COUNTS[0].load(Relaxed);
+        let refused_before = COUNTS[3].load(Relaxed);
+
+        // Null pointer, another allocator, and out-of-range addresses pass through as true.
+        assert!(allocated(HEAP, 0, 64));
+        assert!(allocated(HEAP + 1, base, 64));
+        assert!(allocated(HEAP, base + 4 * PAGE, 64));
+        assert!(live().is_empty());
+
+        // Granted allocation is live and writable.
+        assert!(allocated(HEAP, base, 64));
+        // SAFETY: live committed page.
+        unsafe { (base as *mut u64).write_volatile(7) };
+
+        // Terminal refusal returns false, counts the refusal, removes from live, and leaves neighbor intact.
+        PROTECT.store(REFUSED, Relaxed);
+        assert!(!allocated(HEAP, base + 64, 2 * PAGE));
+        assert_eq!(COUNTS[3].load(Relaxed), refused_before + 1);
+        assert_eq!(COUNTS[0].load(Relaxed), committed_before + PAGE as u64);
+        {
+            let l = live();
+            assert_eq!(l.keys().copied().collect::<Vec<_>>(), [base]);
+            assert!(!refused_live_at(&l, base + 64));
+        }
+        // SAFETY: neighbor allocation remains live and committed.
+        assert_eq!(unsafe { (base as *const u64).read_volatile() }, 7);
+
+        // Once commits succeed again, the same range allocates and frees cleanly.
+        PROTECT.store(PAGE_READWRITE as usize, Relaxed);
+        assert!(allocated(HEAP, base + 64, 2 * PAGE));
+        // SAFETY: tail page of the newly committed allocation.
+        unsafe { ((base + 2 * PAGE) as *mut u64).write_volatile(9) };
+        assert_eq!(unsafe { ((base + 2 * PAGE) as *const u64).read_volatile() }, 9);
+        freeing(HEAP, base + 64);
+        freeing(HEAP, base);
+        assert!(live().is_empty());
+        assert_eq!(COUNTS[0].load(Relaxed), committed_before);
     }
 }
