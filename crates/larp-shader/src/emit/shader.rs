@@ -3113,7 +3113,8 @@ mod tests {
         for &p in &pos[1..] {
             sum = s.m.bin(hit, Bin::Add, sum, p);
         }
-        let byte = s.m.bin(hit, Bin::Mul, tid, s.m.i32(4));
+        let four_i = s.m.i32(4);
+        let byte = s.m.bin(hit, Bin::Mul, tid, four_i);
         let undef_i = s.m.undef(i32t);
         let undef_f = s.m.undef(f32t);
         let mask1 = s.m.i8(1);
