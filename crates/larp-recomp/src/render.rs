@@ -257,6 +257,67 @@ unsafe fn resolve_material_resource_raw(raw: usize, global_tbl: *const u8) -> us
 /// encountered right before it is bound and stamped (`heapfeed::written`).
 pub type UnstampedMaterialFn = unsafe fn(ptr: usize, bytes: usize);
 
+/// Sentinel `param_idx` for [`reload_aliased_material_state_cold`] selecting
+/// the default-CBV branch (re-reads index from reloaded `*m00` and leaves
+/// `size_map`/`reg_map` null). Dynamic CBV bytecode indices are `u8` (`0..=255`).
+const DEFAULT_CBV_RELOAD_IDX: usize = usize::MAX;
+
+#[repr(C)]
+struct AliasedMaterialState {
+    m00: *const u8,
+    buf_tbl: *mut u8,
+    size_map: *const u16,
+    reg_map: *const u16,
+    heap_base: u64,
+    dev: *mut u8,
+}
+
+/// Shared cold reload + frame-stamp helper for both CBV branches of
+/// `bind_shader_material_params_inner`. Keeps the hot non-aliased path and
+/// dynamic-CBV loop compact and marks `if aliased` cold so LLVM places the
+/// reload trampoline out of line (cutting IC/ITLB footprint in `material_binding`).
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn reload_aliased_material_state_cold(
+    mat: *const u8,
+    base: usize,
+    stamp_now: u64,
+    param_idx: usize,
+    out: *mut AliasedMaterialState,
+) {
+    // SAFETY: called only after a CBV slow path (`create_cbv_slow_cold` or
+    // `clear_tracked_slot_cold`) returned `aliased = true` with valid `mat`,
+    // `base`, and `out`.
+    unsafe {
+        let m0 = *(mat as *const *const u8);
+        let m00 = *(m0 as *const *const u8);
+        let buf_tbl = *(mat.add(0x30) as *const *mut u8);
+        let heap_base = *((base + HEAP_BASE_PTR_RVA) as *const u64);
+        let dev = *((base + DEVICE_PTR_RVA) as *const *mut u8);
+        let (size_map, reg_map, idx) = if param_idx == DEFAULT_CBV_RELOAD_IDX {
+            (std::ptr::null(), std::ptr::null(), (*m00) as usize)
+        } else {
+            (
+                *(m00.add(0x18) as *const *const u16),
+                *(m00.add(0x28) as *const *const u16),
+                param_idx,
+            )
+        };
+        let sp = buf_tbl.add((idx << 4) + 8) as *mut u64;
+        if sp.read() != stamp_now {
+            sp.write(stamp_now);
+        }
+        out.write(AliasedMaterialState {
+            m00,
+            buf_tbl,
+            size_map,
+            reg_map,
+            heap_base,
+            dev,
+        });
+    }
+}
+
 /// Core implementation of `vic_BindShaderMaterialParams` (`+0x4da8bd0`), fused
 /// with `heap_events::material_binding` (`V3-2.8`):
 /// - Walks `mat` and `bc` ONCE (hoisting `m0`, `m00`, `buf_tbl`, `res_tbl`,
@@ -275,7 +336,7 @@ unsafe fn bind_shader_material_params_inner(
     let mut saw_zero = false;
     // SAFETY: all offsets verified against `+0x4da8bd0` disassembly and `heap_events.rs`.
     unsafe {
-        let mut m0 = *(mat as *const *const u8);
+        let m0 = *(mat as *const *const u8);
         let mut m00 = *(m0 as *const *const u8);
         let mut buf_tbl = *(mat.add(0x30) as *const *mut u8);
         // Hoist per-call global reads once (kept live per call, never cached across frames).
@@ -345,16 +406,19 @@ unsafe fn bind_shader_material_params_inner(
                 }
             }
             if aliased {
-                m0 = *(mat as *const *const u8);
-                m00 = *(m0 as *const *const u8);
-                buf_tbl = *(mat.add(0x30) as *const *mut u8);
-                heap_base = *((base + HEAP_BASE_PTR_RVA) as *const u64);
-                dev = *((base + DEVICE_PTR_RVA) as *const *mut u8);
-                let idx2 = (*m00) as usize;
-                let sp = buf_tbl.add((idx2 << 4) + 8) as *mut u64;
-                if sp.read() != stamp_now {
-                    sp.write(stamp_now);
-                }
+                let mut reloaded = std::mem::MaybeUninit::<AliasedMaterialState>::uninit();
+                reload_aliased_material_state_cold(
+                    mat,
+                    base,
+                    stamp_now,
+                    DEFAULT_CBV_RELOAD_IDX,
+                    reloaded.as_mut_ptr(),
+                );
+                let r = reloaded.assume_init();
+                m00 = r.m00;
+                buf_tbl = r.buf_tbl;
+                heap_base = r.heap_base;
+                dev = r.dev;
             } else if old_stamp != stamp_now {
                 stamp_ptr.write(stamp_now);
             }
@@ -473,16 +537,20 @@ unsafe fn bind_shader_material_params_inner(
                     }
                 }
                 if aliased {
-                    buf_tbl = *(mat.add(0x30) as *const *mut u8);
-                    m00 = **(mat as *const *const *const u8);
-                    size_map = *(m00.add(0x18) as *const *const u16);
-                    reg_map = *(m00.add(0x28) as *const *const u16);
-                    heap_base = *((base + HEAP_BASE_PTR_RVA) as *const u64);
-                    dev = *((base + DEVICE_PTR_RVA) as *const *mut u8);
-                    let sp = buf_tbl.add((param_idx << 4) + 8) as *mut u64;
-                    if sp.read() != stamp_now {
-                        sp.write(stamp_now);
-                    }
+                    let mut reloaded = std::mem::MaybeUninit::<AliasedMaterialState>::uninit();
+                    reload_aliased_material_state_cold(
+                        mat,
+                        base,
+                        stamp_now,
+                        param_idx,
+                        reloaded.as_mut_ptr(),
+                    );
+                    let r = reloaded.assume_init();
+                    buf_tbl = r.buf_tbl;
+                    size_map = r.size_map;
+                    reg_map = r.reg_map;
+                    heap_base = r.heap_base;
+                    dev = r.dev;
                 } else if old_stamp != stamp_now {
                     stamp_ptr.write(stamp_now);
                 }
@@ -4499,5 +4567,310 @@ mod tests {
             None, None, false,
             "overlap dst_slot",
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bind_shader_material_params_aliased_reload_and_saw_zero() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        struct VirtualBase(usize);
+        impl Drop for VirtualBase {
+            fn drop(&mut self) {
+                unsafe {
+                    VirtualFree(self.0 as *mut _, 0, MEM_RELEASE);
+                }
+            }
+        }
+
+        struct AliasSwapState {
+            calls: usize,
+            mat: *mut u8,
+            base: usize,
+            new_m0: *const u8,
+            new_buf_tbl: *mut u8,
+            new_heap_base: u64,
+            new_dev: *mut u8,
+        }
+
+        #[repr(C)]
+        struct FakeDev {
+            vtable: *const usize,
+            _pad0: u64,
+            _pad1: u64,
+            use_slow: u8,
+            _pad2: [u8; 7],
+            state: *mut AliasSwapState,
+        }
+        assert_eq!(std::mem::offset_of!(FakeDev, use_slow), 0x18);
+
+        static UNSTAMPED_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static LAST_UNSTAMPED_PTR: AtomicUsize = AtomicUsize::new(0);
+        static LAST_UNSTAMPED_BYTES: AtomicUsize = AtomicUsize::new(0);
+        static WATCHED_STAMP_ADDR: AtomicUsize = AtomicUsize::new(0);
+        static STAMP_AT_CALLBACK: AtomicU64 = AtomicU64::new(u64::MAX);
+
+        unsafe fn record_unstamped(ptr: usize, bytes: usize) {
+            let addr = WATCHED_STAMP_ADDR.load(Relaxed);
+            if addr != 0 {
+                STAMP_AT_CALLBACK.store(unsafe { *(addr as *const u64) }, Relaxed);
+            }
+            LAST_UNSTAMPED_PTR.store(ptr, Relaxed);
+            LAST_UNSTAMPED_BYTES.store(bytes, Relaxed);
+            UNSTAMPED_CALLS.fetch_add(1, Relaxed);
+        }
+
+        unsafe extern "win64" fn fake_create_cbv(
+            dev: *mut u8,
+            _desc: *const CbvDesc,
+            _desc_dst: *mut u8,
+        ) {
+            unsafe {
+                let fdev = &*(dev as *const FakeDev);
+                let st = &mut *fdev.state;
+                st.calls += 1;
+                *(st.mat as *mut *const u8) = st.new_m0;
+                *(st.mat.add(0x30) as *mut *mut u8) = st.new_buf_tbl;
+                *((st.base + HEAP_BASE_PTR_RVA) as *mut u64) = st.new_heap_base;
+                *((st.base + DEVICE_PTR_RVA) as *mut *mut u8) = st.new_dev;
+            }
+        }
+
+        let reset_cb_state = || {
+            UNSTAMPED_CALLS.store(0, Relaxed);
+            LAST_UNSTAMPED_PTR.store(0, Relaxed);
+            LAST_UNSTAMPED_BYTES.store(0, Relaxed);
+            WATCHED_STAMP_ADDR.store(0, Relaxed);
+            STAMP_AT_CALLBACK.store(u64::MAX, Relaxed);
+        };
+        let stamp_idx = |entry: usize| entry * 2 + 1;
+        let ptr_idx = |entry: usize| entry * 2;
+        const FRAME_STAMP: u64 = 0x42;
+
+        let img_size = FRAME_STAMP_RVA + 0x2000;
+        let vbase = VirtualBase(unsafe {
+            VirtualAlloc(std::ptr::null(), img_size, MEM_RESERVE, PAGE_READWRITE) as usize
+        });
+        assert_ne!(vbase.0, 0);
+        let base = vbase.0;
+        for rva in [
+            HEAP_BASE_PTR_RVA,
+            DEFAULT_CBV_REG_RVA,
+            DEVICE_PTR_RVA,
+            TEX_HANDLE_TABLE_RVA,
+            FRAME_STAMP_RVA,
+        ] {
+            let page = (base + rva) & !0xfff;
+            let committed = unsafe { VirtualAlloc(page as *const _, 0x1000, MEM_COMMIT, PAGE_READWRITE) };
+            assert!(!committed.is_null());
+        }
+
+        let mut vtable = [0usize; 0x90 / 8];
+        vtable[0x88 / 8] = fake_create_cbv as *const () as usize;
+
+        let mut ctx = vec![0u64; 0x10000 / 8];
+        let mut desc_dst_1 = [0u64; 4];
+        let mut desc_dst_2 = [0u64; 4];
+        let reset_ctx = |ctx: &mut [u64], d1: &mut [u64; 4], d2: &mut [u64; 4]| {
+            ctx.fill(0);
+            d1.fill(0);
+            d2.fill(0);
+            unsafe {
+                let p = ctx.as_mut_ptr() as *mut u8;
+                (p.add(0x7440 + (1 << 6) + 0x38) as *mut *mut u8).write(d1.as_mut_ptr().cast());
+                (p.add(0x7440 + (2 << 6) + 0x38) as *mut *mut u8).write(d2.as_mut_ptr().cast());
+            }
+        };
+
+        let mut mat_buf = [0usize; 8];
+        let mat = mat_buf.as_mut_ptr() as *mut u8;
+        let mut m0_a = vec![0u64; 0xd10 / 8];
+        let mut m0_b = vec![0u64; 0xd10 / 8];
+        let mut m00_a = vec![0u64; 0x40 / 8];
+        let mut m00_b = vec![0u64; 0x40 / 8];
+        let mut buf_tbl_a = vec![0u64; 8];
+        let mut buf_tbl_b = vec![0u64; 8];
+        let size_map_a: [u16; 4] = [32, 0, 0, 0];
+        let reg_map_a: [u16; 4] = [4, 0, 0, 0];
+        let size_map_b: [u16; 4] = [0, 48, 0, 0];
+        let reg_map_b: [u16; 4] = [0, 8, 0, 0];
+
+        let mut dev_b = FakeDev {
+            vtable: vtable.as_ptr(),
+            _pad0: 0,
+            _pad1: 0,
+            use_slow: 0,
+            _pad2: [0; 7],
+            state: std::ptr::null_mut(),
+        };
+        let mut swap = AliasSwapState {
+            calls: 0,
+            mat,
+            base,
+            new_m0: m0_b.as_ptr().cast(),
+            new_buf_tbl: buf_tbl_b.as_mut_ptr().cast(),
+            new_heap_base: 0x2000,
+            new_dev: (&raw mut dev_b).cast(),
+        };
+        let mut dev_a = FakeDev {
+            vtable: vtable.as_ptr(),
+            _pad0: 0,
+            _pad1: 0,
+            use_slow: 1,
+            _pad2: [0; 7],
+            state: &raw mut swap,
+        };
+
+        unsafe {
+            *((base + FRAME_STAMP_RVA) as *mut u32) = FRAME_STAMP as u32;
+            *((base + DEFAULT_CBV_REG_RVA) as *mut u16) = 4; // slot 1
+            *((base + TEX_HANDLE_TABLE_RVA) as *mut *const u8) = std::ptr::null();
+        }
+
+        // 1. Default-CBV branch (`b0 == 0xff, bc[1] == 1, cbv_count == 0`) with `aliased == true`:
+        //    proves `on_unstamped` fires before stamping, `saw_zero == true`, reload picks up
+        //    `m0_b -> m00_b -> idx2 = 2` and `buf_tbl_b`, and `size_map`/`reg_map` stay untouched.
+        m0_a[0] = m00_a.as_ptr() as u64;
+        unsafe { m0_a.as_mut_ptr().cast::<u8>().add(0xcfd).write(4) }; // 4 words = 16 B
+        m00_a[0] = 1;
+        buf_tbl_a[ptr_idx(1)] = 0x1100;
+        buf_tbl_a[stamp_idx(1)] = 0;
+        m0_b[0] = m00_b.as_ptr() as u64;
+        m00_b[0] = 2;
+        m00_b[0x18 / 8] = 0xdead;
+        m00_b[0x28 / 8] = 0xdead;
+        buf_tbl_b[ptr_idx(2)] = 0x2200;
+        buf_tbl_b[stamp_idx(2)] = 7;
+        reset_ctx(&mut ctx, &mut desc_dst_1, &mut desc_dst_2);
+        reset_cb_state();
+        swap.calls = 0;
+        unsafe {
+            WATCHED_STAMP_ADDR.store(buf_tbl_a.as_ptr().add(stamp_idx(1)) as usize, Relaxed);
+            *(mat as *mut *const u8) = m0_a.as_ptr().cast();
+            *(mat.add(0x30) as *mut *mut u8) = buf_tbl_a.as_mut_ptr().cast();
+            *((base + HEAP_BASE_PTR_RVA) as *mut u64) = 0x1000;
+            *((base + DEVICE_PTR_RVA) as *mut *mut u8) = (&raw mut dev_a).cast();
+        }
+        let bc_default = [0xffu8, 1, 0, 0];
+        let saw_zero = unsafe {
+            bind_shader_material_params_inner(
+                mat,
+                ctx.as_mut_ptr().cast(),
+                bc_default.as_ptr(),
+                base,
+                Some(record_unstamped),
+            )
+        };
+        assert!(saw_zero);
+        assert_eq!(swap.calls, 1);
+        assert_eq!(UNSTAMPED_CALLS.load(Relaxed), 1);
+        assert_eq!(LAST_UNSTAMPED_PTR.load(Relaxed), 0x1100);
+        assert_eq!(LAST_UNSTAMPED_BYTES.load(Relaxed), 16);
+        assert_eq!(STAMP_AT_CALLBACK.load(Relaxed), 0);
+        assert_eq!(buf_tbl_a[stamp_idx(1)], 0);
+        assert_eq!(buf_tbl_b[stamp_idx(2)], FRAME_STAMP);
+        assert_eq!(unsafe { *(ctx.as_ptr().cast::<u8>().add(0x70c0 + 2) as *const u16) }, 0);
+
+        // 2. Default-CBV reload propagates `m00_b`/`buf_tbl_b`/`heap_base`/`dev_b` into CBV loop.
+        m00_b[0x18 / 8] = size_map_b.as_ptr() as u64;
+        m00_b[0x28 / 8] = reg_map_b.as_ptr() as u64;
+        buf_tbl_b[ptr_idx(1)] = 0x2400;
+        buf_tbl_b[stamp_idx(1)] = FRAME_STAMP;
+        buf_tbl_b[stamp_idx(2)] = 7;
+        reset_ctx(&mut ctx, &mut desc_dst_1, &mut desc_dst_2);
+        reset_cb_state();
+        swap.calls = 0;
+        unsafe {
+            *(mat as *mut *const u8) = m0_a.as_ptr().cast();
+            *(mat.add(0x30) as *mut *mut u8) = buf_tbl_a.as_mut_ptr().cast();
+            *((base + HEAP_BASE_PTR_RVA) as *mut u64) = 0x1000;
+            *((base + DEVICE_PTR_RVA) as *mut *mut u8) = (&raw mut dev_a).cast();
+        }
+        let bc_default_then_cbv = [0xffu8, 1, 0, 1, 1];
+        let saw_zero = unsafe {
+            bind_shader_material_params_inner(
+                mat,
+                ctx.as_mut_ptr().cast(),
+                bc_default_then_cbv.as_ptr(),
+                base,
+                Some(record_unstamped),
+            )
+        };
+        assert!(saw_zero);
+        assert_eq!(swap.calls, 1);
+        assert_eq!(UNSTAMPED_CALLS.load(Relaxed), 1);
+        assert_eq!(buf_tbl_b[stamp_idx(2)], FRAME_STAMP);
+        assert_eq!(desc_dst_2[0], 0x0010_0000_0000_2400u64);
+        assert_eq!(desc_dst_2[1], 0x0002_403c_0000_0003u64);
+
+        // 3. Dynamic-CBV loop (`cbv_count == 2`) with `aliased == true` on iter 0:
+        //    proves reload stamps `param_idx = 0` (NOT `*m00_b == 3`) and propagates
+        //    reloaded `buf_tbl_b`, `size_map_b`, `reg_map_b`, `heap_base`, and `dev_b` to iter 1.
+        m00_a[0] = 3;
+        m00_a[0x18 / 8] = size_map_a.as_ptr() as u64;
+        m00_a[0x28 / 8] = reg_map_a.as_ptr() as u64;
+        buf_tbl_a[ptr_idx(0)] = 0x1200;
+        buf_tbl_a[stamp_idx(0)] = 0;
+        m00_b[0] = 3;
+        buf_tbl_b[ptr_idx(0)] = 0x2300;
+        buf_tbl_b[stamp_idx(0)] = 9;
+        buf_tbl_b[ptr_idx(1)] = 0x2400;
+        buf_tbl_b[stamp_idx(1)] = FRAME_STAMP;
+        buf_tbl_b[ptr_idx(3)] = 0x2500;
+        buf_tbl_b[stamp_idx(3)] = 5;
+        reset_ctx(&mut ctx, &mut desc_dst_1, &mut desc_dst_2);
+        reset_cb_state();
+        swap.calls = 0;
+        unsafe {
+            WATCHED_STAMP_ADDR.store(buf_tbl_a.as_ptr().add(stamp_idx(0)) as usize, Relaxed);
+            *(mat as *mut *const u8) = m0_a.as_ptr().cast();
+            *(mat.add(0x30) as *mut *mut u8) = buf_tbl_a.as_mut_ptr().cast();
+            *((base + HEAP_BASE_PTR_RVA) as *mut u64) = 0x1000;
+            *((base + DEVICE_PTR_RVA) as *mut *mut u8) = (&raw mut dev_a).cast();
+        }
+        let bc_cbv_loop = [0xffu8, 0, 0, 2, 0, 1];
+        let saw_zero = unsafe {
+            bind_shader_material_params_inner(
+                mat,
+                ctx.as_mut_ptr().cast(),
+                bc_cbv_loop.as_ptr(),
+                base,
+                Some(record_unstamped),
+            )
+        };
+        assert!(saw_zero);
+        assert_eq!(swap.calls, 1);
+        assert_eq!(UNSTAMPED_CALLS.load(Relaxed), 1);
+        assert_eq!(LAST_UNSTAMPED_PTR.load(Relaxed), 0x1200);
+        assert_eq!(LAST_UNSTAMPED_BYTES.load(Relaxed), 32);
+        assert_eq!(STAMP_AT_CALLBACK.load(Relaxed), 0);
+        assert_eq!(buf_tbl_a[stamp_idx(0)], 0);
+        assert_eq!(buf_tbl_b[stamp_idx(0)], FRAME_STAMP);
+        assert_eq!(buf_tbl_b[stamp_idx(3)], 5);
+        assert_eq!(desc_dst_2[0], 0x0010_0000_0000_2400u64);
+        assert_eq!(desc_dst_2[1], 0x0002_403c_0000_0003u64);
+
+        // 4. Non-aliased already-stamped fast path returns `saw_zero == false`.
+        reset_ctx(&mut ctx, &mut desc_dst_1, &mut desc_dst_2);
+        reset_cb_state();
+        swap.calls = 0;
+        let bc_stamped = [0xffu8, 0, 0, 1, 1];
+        let saw_zero = unsafe {
+            bind_shader_material_params_inner(
+                mat,
+                ctx.as_mut_ptr().cast(),
+                bc_stamped.as_ptr(),
+                base,
+                Some(record_unstamped),
+            )
+        };
+        assert!(!saw_zero);
+        assert_eq!(swap.calls, 0);
+        assert_eq!(UNSTAMPED_CALLS.load(Relaxed), 0);
+        assert_eq!(desc_dst_2[0], 0x0010_0000_0000_2400u64);
+        assert_eq!(desc_dst_2[1], 0x0002_403c_0000_0003u64);
+        reset_cb_state();
     }
 }
