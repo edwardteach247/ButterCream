@@ -46789,7 +46789,6 @@ impl Host {
             lists.push(Some(p));
         }
         crate::cardzones::layers_before(i, queue);
-        let has_rt = rt_boundary.is_some();
         if let Some(b) = rt_boundary {
             rt_at.push((lists.len(), b));
         }

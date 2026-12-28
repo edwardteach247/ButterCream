@@ -1448,7 +1448,7 @@ impl InlineCoalescer {
         prev_state
     }
 
-    pub(crate) fn finish(self) -> EncodedChunk {
+    pub(crate) fn finish(mut self) -> EncodedChunk {
         if self.0.state.has_pending_mdei() {
             self.0.state.flush_mdei(&self.0.host);
         }
