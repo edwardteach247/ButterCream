@@ -712,14 +712,18 @@ pub(crate) fn drain_into(
             unsafe { host.device.CreateRenderTargetView(&item.texture, Some(&view), h) };
             handles.push(h);
         }
-        if item.layout != target.0 as u32 {
+        let undef = D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32;
+        if item.layout != target.0 as u32 && item.layout != undef {
+            let after_layout = D3D12_BARRIER_LAYOUT(item.layout as i32);
+            let (after_sync, after_access) =
+                post_discard_sync_access(after_layout, false, false);
             post_barriers.push(D3D12_TEXTURE_BARRIER {
                 SyncBefore: rt.0,
-                SyncAfter: none.0,
+                SyncAfter: after_sync,
                 AccessBefore: rt.1,
-                AccessAfter: none.1,
+                AccessAfter: after_access,
                 LayoutBefore: target,
-                LayoutAfter: D3D12_BARRIER_LAYOUT(item.layout as i32),
+                LayoutAfter: after_layout,
                 // SAFETY: borrowed; `retain` keeps `item.texture` alive until GPU completion.
                 pResource: unsafe { std::mem::transmute_copy(&item.texture) },
                 Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {

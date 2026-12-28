@@ -318,7 +318,9 @@ std::arch::global_asm!(
     // (`src=rcx, shadow=rdx, full_lines=r8, out_dirty_bits=r9 -> u32`).
     // Leaf Win64 function using only volatile registers (`rax,rcx,rdx,r8..r11,ymm0..ymm5`).
     // Sets bit `line_idx` in pre-zeroed `out_dirty_bits` for every 64B line where
-    // `src != shadow`, streaming 256B/iter with `prefetchnta` to avoid evicting L3.
+    // `src != shadow`, streaming 256B/iter via the CPU hardware prefetcher (manual
+    // `prefetchnta`/`prefetcht1` dropped Zen 4 BW from 30.8-38.1 to 25.2 GB/s warm
+    // and 25.2-28.5 to 17.8 GB/s cold on 12.28 MiB scans).
     // Returns `0` on success, `1` on fault, `2` on guard page (re-armed by VEH).
     ".p2align 4",
     ".globl larp_diff_scan_avx2",
@@ -335,15 +337,6 @@ std::arch::global_asm!(
     "sub rax, r10",
     "cmp rax, 4",
     "jb 302f",
-    "cmp rax, 20",
-    "jb 301f",
-    "prefetchnta byte ptr [rcx + 1024]",
-    "prefetchnta byte ptr [rcx + 1152]",
-    "prefetcht1 byte ptr [rdx + 1024]",
-    "prefetcht1 byte ptr [rdx + 1088]",
-    "prefetcht1 byte ptr [rdx + 1152]",
-    "prefetcht1 byte ptr [rdx + 1216]",
-    "301:",
     "vmovdqu ymm0, ymmword ptr [rcx]",
     "vpxor ymm0, ymm0, ymmword ptr [rdx]",
     "vmovdqu ymm1, ymmword ptr [rcx + 32]",
