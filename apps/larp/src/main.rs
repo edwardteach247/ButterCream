@@ -518,6 +518,9 @@ enum Command {
         /// Force a full catalog recount on `--check` (or full scan on `--if-needed`), bypassing the fast stamp.
         #[arg(long)]
         exact: bool,
+        /// Precompile work tier (`full` bakes driver PSOs; `fast` translates shaders only).
+        #[arg(long, value_enum, default_value_t = precompile::PrepareMode::Full)]
+        prepare_mode: precompile::PrepareMode,
         /// Print machine-readable progress lines (`progress <done>/<total> ...`).
         #[arg(long)]
         progress: bool,
@@ -868,6 +871,7 @@ fn main() -> Result<()> {
             if_needed,
             check,
             exact,
+            prepare_mode,
             progress,
             procs,
             threads,
@@ -899,6 +903,7 @@ fn main() -> Result<()> {
                     if_needed,
                     check,
                     exact,
+                    prepare_mode,
                     progress,
                     procs,
                     threads,
@@ -1250,6 +1255,40 @@ mod precompile_cli_tests {
             "p",
             "--no-keep-disk-cache",
         ]));
+    }
+
+    #[test]
+    fn precompile_prepare_mode_cli_parses_default_full_fast_and_rejects_invalid() {
+        use clap::CommandFactory;
+        let parse_mode = |args: &[&str]| -> super::precompile::PrepareMode {
+            let cli = Cli::try_parse_from(args).unwrap_or_else(|e| panic!("failed {args:?}: {e}"));
+            match cli.command {
+                Command::Precompile { prepare_mode, .. } => prepare_mode,
+                _ => panic!("expected Precompile"),
+            }
+        };
+        assert_eq!(parse_mode(&["larp", "precompile"]), super::precompile::PrepareMode::Full);
+        assert_eq!(
+            parse_mode(&["larp", "precompile", "--prepare-mode", "full"]),
+            super::precompile::PrepareMode::Full
+        );
+        assert_eq!(
+            parse_mode(&["larp", "precompile", "--prepare-mode", "fast"]),
+            super::precompile::PrepareMode::Fast
+        );
+        assert_eq!(
+            parse_mode(&["larp", "precompile", "--used-only", "--if-needed", "--prepare-mode=fast"]),
+            super::precompile::PrepareMode::Fast
+        );
+        assert!(Cli::try_parse_from(["larp", "precompile", "--prepare-mode", "invalid"]).is_err());
+
+        let mut cmd = Cli::command();
+        let sub = cmd
+            .find_subcommand_mut("precompile")
+            .expect("precompile subcommand must exist");
+        let help = sub.render_help().to_string();
+        assert!(help.contains("--prepare-mode"), "missing --prepare-mode in help: {help}");
+        assert!(help.contains("full") && help.contains("fast"), "missing enum values in help: {help}");
     }
 
     #[test]
