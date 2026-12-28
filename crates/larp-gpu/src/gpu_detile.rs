@@ -56,6 +56,14 @@ fn pool_budget_bytes() -> u64 {
     if vram >= HIGH_VRAM_POOL_THRESHOLD { POOL_BUDGET_HIGH_BYTES } else { POOL_BUDGET_LOW_BYTES }
 }
 
+/// Per-submission multi-batch packing ceiling (`pool_budget / 2`: `32 MiB` on `< 20 GiB`,
+/// `64 MiB` on `>= 20 GiB`) so packed `Op::GpuDetile` ops never exceed `POOL_BUDGET_*`
+/// and two full-size packs can coexist in the scratch pool without evicting each other.
+#[inline]
+pub(crate) fn scratch_pack_budget_bytes() -> u64 {
+    pool_budget_bytes() / 2
+}
+
 /// Stride of each packed batch job record in `u32` words (21 params + `groups_x` + `groups_y` + `group_start`).
 pub(crate) const BATCH_JOB_WORDS: usize = 24;
 pub(crate) const BATCH_JOB_BYTES: usize = BATCH_JOB_WORDS * 4;

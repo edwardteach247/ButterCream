@@ -1924,6 +1924,37 @@ fn choose_paced_cut(
     want
 }
 
+/// Shrinks a paced cut so packed `Op::GpuDetile` batches in one submission stay
+/// within `pack_budget` bytes (`pool_budget / 2`: `32 MiB` on `< 20 GiB`, `64 MiB`
+/// on `>= 20 GiB`) instead of coalescing past `POOL_BUDGET_*` into a 72–76 MiB
+/// allocation that `return_scratch` immediately rejects and reaps. Always keeps
+/// the first `Op::GpuDetile` (and any non-detile prefix) so streaming never stalls.
+fn cap_cut_for_gpu_detile(
+    cut: usize,
+    detile_bytes_at: impl Fn(usize) -> u64,
+    pack_budget: u64,
+) -> usize {
+    if cut == 0 || pack_budget == 0 {
+        return cut;
+    }
+    let mut sum = 0u64;
+    let mut saw_detile = false;
+    for i in 0..cut {
+        let bytes = detile_bytes_at(i);
+        if bytes == 0 {
+            continue;
+        }
+        let aligned = sum.next_multiple_of(crate::gpu_detile::SCRATCH_ALIGN);
+        let next = aligned.saturating_add(bytes);
+        if saw_detile && next > pack_budget {
+            return i;
+        }
+        sum = next;
+        saw_detile = true;
+    }
+    cut
+}
+
 static LAST_PACED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 static PACED_FRAME_OPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -2122,6 +2153,14 @@ fn take_paced_inner(non_blocking: bool) -> Option<Vec<Op>> {
         sent,
         sub_budget,
         frame_budget,
+    );
+    let cut = cap_cut_for_gpu_detile(
+        cut,
+        |i| match &queued[i] {
+            Op::GpuDetile { batch, .. } => batch.dst_total,
+            _ => 0,
+        },
+        crate::gpu_detile::scratch_pack_budget_bytes(),
     );
     let mut out = if cut >= queued.len() {
         std::mem::take(&mut *queued)
@@ -8703,6 +8742,26 @@ mod paced_tests {
             choose_paced_cut(MIPS_BACKLOG_CEILING + 300, |i| i % 2 == 1, 0, 512, 256, 512),
             300
         );
+    }
+
+    #[test]
+    fn cap_cut_for_gpu_detile_keeps_batches_within_pack_budget() {
+        let mib = 1024 * 1024u64;
+        // [20M, Shows, 20M, Shows] with 32M budget cuts cleanly right before second 20M op.
+        let sizes = [20 * mib, 0, 20 * mib, 0];
+        assert_eq!(super::cap_cut_for_gpu_detile(4, |i| sizes[i], 32 * mib), 2);
+        // [48M, Shows] exceeds 32M alone, so first op still advances without stalling.
+        let single_big = [48 * mib, 0];
+        assert_eq!(super::cap_cut_for_gpu_detile(2, |i| single_big[i], 32 * mib), 2);
+        // Two 16M ops plus trailing Shows fit together inside 32M (exact boundary).
+        let exact = [16 * mib, 0, 16 * mib, 0];
+        assert_eq!(super::cap_cut_for_gpu_detile(4, |i| exact[i], 32 * mib), 4);
+        // 512-byte SCRATCH_ALIGN padding pushes 16M + 16M + 1B past 32M.
+        let padded = [16 * mib - 1, 16 * mib + 1];
+        assert_eq!(super::cap_cut_for_gpu_detile(2, |i| padded[i], 32 * mib), 1);
+        // Disabled / zero cut passthrough.
+        assert_eq!(super::cap_cut_for_gpu_detile(0, |_| 64 * mib, 32 * mib), 0);
+        assert_eq!(super::cap_cut_for_gpu_detile(4, |_| 64 * mib, 0), 4);
     }
 
     #[test]
