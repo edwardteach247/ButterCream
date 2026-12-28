@@ -4447,6 +4447,14 @@ fn direct_buffer_plan(
     })
 }
 
+#[derive(Clone, Copy)]
+struct DirectHeapBounds {
+    key: usize,
+    start: u64,
+    span: u64,
+    host: *const crate::descriptor::host::HostHeap,
+}
+
 #[repr(C, align(64))]
 #[derive(Default)]
 struct DirectMemo {
@@ -4576,7 +4584,7 @@ impl DirectMemo {
     }
 
     #[inline(always)]
-    fn prefetch_handle_miss(&self, slot_va: u64, end_flags: u32) {
+    fn prefetch_handle_miss_set(&self, slot_va: u64, end_flags: u32) -> Option<usize> {
         if !self.handle_slots.is_empty()
             && (self.handle_mru.slot_va != slot_va || self.handle_mru.end_flags != end_flags)
         {
@@ -4584,12 +4592,20 @@ impl DirectMemo {
             if let Some(s) = self.handle_slots.get(set) {
                 prefetch_t0(s);
             }
+            Some(set)
+        } else {
+            None
         }
     }
 
     #[inline(always)]
+    fn prefetch_handle_miss(&self, slot_va: u64, end_flags: u32) {
+        let _ = self.prefetch_handle_miss_set(slot_va, end_flags);
+    }
+
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn get_handle(
+    fn get_handle_with_set(
         &mut self,
         list: (u64, u64),
         heap: u64,
@@ -4597,30 +4613,32 @@ impl DirectMemo {
         end_flags: u32,
         rec_i: u32,
         rec_gen: u32,
-    ) -> Option<Option<u64>> {
+        known_set: Option<usize>,
+    ) -> Result<Option<u64>, usize> {
         if self.handle_list != list || self.handle_heap != heap || self.handle_gen == 0 {
             self.handle_list = list;
             self.handle_heap = heap;
             if !self.handle_slots.is_empty() || self.handle_gen == 0 {
                 self.advance_handle_gen();
             }
-            return None;
+            return Err(known_set.unwrap_or_else(|| Self::handle_set(slot_va, end_flags)));
         }
         let rec_key = (u64::from(rec_gen) << 32) | u64::from(rec_i);
         let want = self.handle_gen << 1;
-        if (self.handle_mru.tag & !1) == want
+        if known_set.is_none()
+            && (self.handle_mru.tag & !1) == want
             && self.handle_mru.slot_va == slot_va
             && self.handle_mru.end_flags == end_flags
             && self.handle_mru.rec_key == rec_key
         {
             let ans = self.handle_mru.answer;
-            return Some((ans != DirectSlot::NONE).then_some(ans));
+            return Ok((ans != DirectSlot::NONE).then_some(ans));
         }
-        if self.handle_slots.is_empty() {
-            return None;
-        }
-        let set = Self::handle_set(slot_va, end_flags);
-        let ways = &mut self.handle_slots.get_mut(set)?.0;
+        let set = known_set.unwrap_or_else(|| Self::handle_set(slot_va, end_flags));
+        let Some(slot_set) = self.handle_slots.get_mut(set) else {
+            return Err(set);
+        };
+        let ways = &mut slot_set.0;
         let s = if (ways[0].tag & !1) == want
             && ways[0].slot_va == slot_va
             && ways[0].end_flags == end_flags
@@ -4634,13 +4652,28 @@ impl DirectMemo {
         {
             &mut ways[1]
         } else {
-            return None;
+            return Err(set);
         };
         if s.tag & 1 == 0 {
             s.tag |= 1;
         }
         self.handle_mru = *s;
-        Some((s.answer != DirectSlot::NONE).then_some(s.answer))
+        Ok((s.answer != DirectSlot::NONE).then_some(s.answer))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn get_handle(
+        &mut self,
+        list: (u64, u64),
+        heap: u64,
+        slot_va: u64,
+        end_flags: u32,
+        rec_i: u32,
+        rec_gen: u32,
+    ) -> Option<Option<u64>> {
+        self.get_handle_with_set(list, heap, slot_va, end_flags, rec_i, rec_gen, None).ok()
     }
 
     #[cold]
@@ -4654,21 +4687,22 @@ impl DirectMemo {
         }
     }
 
+    /// Inserts into precomputed `set` (returned by `get_handle_with_set` miss),
+    /// skipping redundant `handle_set` hashing and `handle_gen` wrap checks.
     #[inline]
-    fn put_handle(
+    fn put_handle_in_set(
         &mut self,
         slot_va: u64,
         end_flags: u32,
+        set: usize,
         rec_i: u32,
         rec_gen: u32,
         gpu: Option<u64>,
     ) {
-        if self.handle_slots.is_empty()
-            || self.handle_gen == 0
-            || self.handle_gen >= DIRECT_HANDLE_GEN_LIMIT
-        {
+        if self.handle_slots.is_empty() {
             self.init_or_wrap_handle();
         }
+        debug_assert!(self.handle_gen != 0 && self.handle_gen < DIRECT_HANDLE_GEN_LIMIT);
         let rec_key = (u64::from(rec_gen) << 32) | u64::from(rec_i);
         let generation = self.handle_gen;
         let want = generation << 1;
@@ -4681,7 +4715,6 @@ impl DirectMemo {
             answer,
         };
         self.handle_mru = new_slot;
-        let set = Self::handle_set(slot_va, end_flags);
         let ways = &mut self.handle_slots[set].0;
         if (ways[0].tag & !1) == want
             && ways[0].slot_va == slot_va
@@ -4702,6 +4735,26 @@ impl DirectMemo {
         }
         ways[1] = old0;
         ways[0] = new_slot;
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    fn put_handle(
+        &mut self,
+        slot_va: u64,
+        end_flags: u32,
+        rec_i: u32,
+        rec_gen: u32,
+        gpu: Option<u64>,
+    ) {
+        if self.handle_slots.is_empty()
+            || self.handle_gen == 0
+            || self.handle_gen >= DIRECT_HANDLE_GEN_LIMIT
+        {
+            self.init_or_wrap_handle();
+        }
+        let set = Self::handle_set(slot_va, end_flags);
+        self.put_handle_in_set(slot_va, end_flags, set, rec_i, rec_gen, gpu);
     }
 
     fn forget(&mut self) {
@@ -8248,7 +8301,7 @@ impl State {
         &self,
         compute: bool,
         d: larp_shader::emit::DirectConstant,
-        heap_bounds: &mut Option<(usize, u64, u64)>,
+        heap_bounds: &mut Option<DirectHeapBounds>,
     ) -> Option<(usize, u64)> {
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(d.table_param))
         else {
@@ -8259,11 +8312,16 @@ impl State {
             return None;
         }
         let (heap_start, heap_span) = match *heap_bounds {
-            Some((hk, hs, hspan)) if hk == heap_key => (hs, hspan),
+            Some(b) if b.key == heap_key => (b.start, b.span),
             _ => {
                 let heap = crate::descriptor::heap(heap_key as This);
                 let (hs, _heap_shift, hspan) = heap.bounds()?;
-                *heap_bounds = Some((heap_key, hs, hspan));
+                *heap_bounds = Some(DirectHeapBounds {
+                    key: heap_key,
+                    start: hs,
+                    span: hspan,
+                    host: std::ptr::null(),
+                });
                 (hs, hspan)
             }
         };
@@ -8280,19 +8338,25 @@ impl State {
         compute: bool,
         d: larp_shader::emit::DirectConstant,
         cbv: bool,
-        heap_bounds: &mut Option<(usize, u64, u64)>,
+        heap_bounds: &mut Option<DirectHeapBounds>,
     ) -> Option<u64> {
         let (heap_key, slot_va) = self.direct_slot_va(compute, d, heap_bounds)?;
         let end_flags = d.end | if cbv { DIRECT_CBV_KEY } else { 0 };
-        self.direct.prefetch_handle_miss(slot_va, end_flags);
+        let prefetched_set = self.direct.prefetch_handle_miss_set(slot_va, end_flags);
         let (rec_i, rec_gen) = crate::descriptor::view_head(slot_va)?;
         let refresh_key = list.refresh_key();
-        if let Some(gpu) =
-            self.direct
-                .get_handle(refresh_key, heap_key as u64, slot_va, end_flags, rec_i, rec_gen)
-        {
-            return gpu;
-        }
+        let set = match self.direct.get_handle_with_set(
+            refresh_key,
+            heap_key as u64,
+            slot_va,
+            end_flags,
+            rec_i,
+            rec_gen,
+            prefetched_set,
+        ) {
+            Ok(gpu) => return gpu,
+            Err(set) => set,
+        };
         let (is_constant, (address, size)) =
             if let Some(range) = crate::descriptor::constant_range_opt(rec_i, rec_gen) {
                 (true, range)
@@ -8305,7 +8369,8 @@ impl State {
                             && let Some((gpu, keep)) = self.direct_buffer_view(list, d, view, cbv)
                         {
                             if keep {
-                                self.direct.put_handle(slot_va, end_flags, rec_i, rec_gen, gpu);
+                                self.direct
+                                    .put_handle_in_set(slot_va, end_flags, set, rec_i, rec_gen, gpu);
                             }
                             return gpu;
                         }
@@ -8315,17 +8380,35 @@ impl State {
             };
         if address == 0 || size == 0 {
             if is_constant {
-                self.direct.put_handle(slot_va, end_flags, rec_i, rec_gen, None);
+                self.direct
+                    .put_handle_in_set(slot_va, end_flags, set, rec_i, rec_gen, None);
             }
             return None;
         }
         let end_key = direct_memo_end_key(is_constant, cbv, size, d.end);
         let key = (address, size, end_key);
         if let Some(gpu) = self.direct.get(refresh_key, key) {
-            self.direct.put_handle(slot_va, end_flags, rec_i, rec_gen, gpu);
+            self.direct
+                .put_handle_in_set(slot_va, end_flags, set, rec_i, rec_gen, gpu);
             return gpu;
         }
-        let host = crate::descriptor::heap(heap_key as This).host()?;
+        let host = match heap_bounds.as_mut() {
+            Some(b) if b.key == heap_key && !b.host.is_null() => {
+                // SAFETY: `b.host` came from `descriptor::heap(heap_key).host()` inside this
+                // root-bind loop where `heap_key` remains bound and `Heap::host` (`OnceLock`)
+                // never moves once initialized.
+                unsafe { &*b.host }
+            }
+            slot => {
+                let h = crate::descriptor::heap(heap_key as This).host()?;
+                if let Some(b) = slot
+                    && b.key == heap_key
+                {
+                    b.host = h;
+                }
+                h
+            }
+        };
         let Some(at) =
             table_constants(list, host, &mut self.memo, &mut self.fed_held_list, address, size)
         else {
@@ -8342,7 +8425,8 @@ impl State {
         if keep {
             let store_key = if gpu.is_some() { key } else { (address, size, end_flags) };
             self.direct.put(store_key, gpu);
-            self.direct.put_handle(slot_va, end_flags, rec_i, rec_gen, gpu);
+            self.direct
+                .put_handle_in_set(slot_va, end_flags, set, rec_i, rec_gen, gpu);
         }
         gpu
     }
@@ -8450,6 +8534,8 @@ impl State {
 
     /// Whether a compute dispatch of `p` traces a title TLAS that has not been
     /// built yet and must be dropped on AMD Windows (`W23A-3(a)`, `02-larpcity #1450`).
+    #[cold]
+    #[inline(never)]
     fn traces_unbuilt(&self, p: &HostPipeline) -> bool {
         p.stages.iter().any(|s| {
             s.plan.structures
@@ -8463,7 +8549,7 @@ impl State {
 
     fn bind_inner(&mut self, list: &HostList, p: &HostPipeline, compute: bool, check_pass_state: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
-        if compute && self.traces_unbuilt(p) {
+        if compute && p.traces_structures && self.traces_unbuilt(p) {
             return false;
         }
         if !p.stages.is_empty() {
@@ -8539,8 +8625,22 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let shared_reads_on = (bflags & BIND_FLAG_SHARED_READS) != 0;
         let list_id = list.id();
-        let mut heap_tbl0: Option<u64> = None;
-        let mut heap_tbl1: Option<u64> = None;
+        let (mut heap_tbl0, mut heap_tbl1) = if fast_heap_tables {
+            (
+                if self.heap_tables[0].0 == list_id && self.heap_tables[0].1 == self.heaps {
+                    self.heap_tables[0].2
+                } else {
+                    0
+                },
+                if self.heap_tables[1].0 == list_id && self.heap_tables[1].1 == self.heaps {
+                    self.heap_tables[1].2
+                } else {
+                    0
+                },
+            )
+        } else {
+            (0, 0)
+        };
         for (_stage_idx, stage) in p.stages.iter().enumerate() {
             // Tier-B `ExpandedCs` stage 0 belongs to `pipe.cs_root`, bound inside
             // `dispatch_expanded_mesh_cold` right before `Dispatch` + pull-VS draw.
@@ -8721,24 +8821,14 @@ impl State {
                 }
             }
             if let Some(param) = stage.strides_param {
-                let gpu = match heap_tbl0 {
-                    Some(g) => Some(g),
-                    None if fast_heap_tables
-                        && self.heap_tables[0].0 == list_id
-                        && self.heap_tables[0].1 == self.heaps
-                        && self.heap_tables[0].2 != 0 =>
-                    {
-                        let g = self.heap_tables[0].2;
-                        heap_tbl0 = Some(g);
-                        Some(g)
+                let gpu = if heap_tbl0 != 0 {
+                    Some(heap_tbl0)
+                } else {
+                    let g = self.heap_buffers(list);
+                    if fast_heap_tables {
+                        heap_tbl0 = g.unwrap_or(0);
                     }
-                    None => {
-                        let g = self.heap_buffers(list);
-                        if fast_heap_tables {
-                            heap_tbl0 = g;
-                        }
-                        g
-                    }
+                    g
                 };
                 match gpu {
                     // SAFETY: an open list; the table lives as long as the heap the list holds.
@@ -8751,24 +8841,14 @@ impl State {
                 }
             }
             if let Some(param) = stage.shifts_param {
-                let gpu = match heap_tbl1 {
-                    Some(g) => Some(g),
-                    None if fast_heap_tables
-                        && self.heap_tables[1].0 == list_id
-                        && self.heap_tables[1].1 == self.heaps
-                        && self.heap_tables[1].2 != 0 =>
-                    {
-                        let g = self.heap_tables[1].2;
-                        heap_tbl1 = Some(g);
-                        Some(g)
+                let gpu = if heap_tbl1 != 0 {
+                    Some(heap_tbl1)
+                } else {
+                    let g = self.view_shifts(list);
+                    if fast_heap_tables {
+                        heap_tbl1 = g.unwrap_or(0);
                     }
-                    None => {
-                        let g = self.view_shifts(list);
-                        if fast_heap_tables {
-                            heap_tbl1 = g;
-                        }
-                        g
-                    }
+                    g
                 };
                 match gpu {
                     // SAFETY: an open list; the list holds the table.
@@ -9077,7 +9157,7 @@ impl State {
         root_cbvs: &[(u8, u32)],
     ) -> bool {
         let _zc = larp_tracy::zone_fine!("bind: root_cbvs");
-        let mut dc_heap_bounds: Option<(usize, u64, u64)> = None;
+        let mut dc_heap_bounds: Option<DirectHeapBounds> = None;
         let opt_on = crate::descriptor::draw_cpu_opt_enabled();
         for (idx, &(slot, param)) in root_cbvs.iter().enumerate() {
             if opt_on
@@ -9144,7 +9224,7 @@ impl State {
         const _: () = assert!(larp_shader::emit::sites::SLOT_RTAS >= SPECIAL_SRV_MIN);
         let _zs = larp_tracy::zone_fine!("bind: root_srvs");
         let mut dir_pin: Option<crate::shadow::DirPin> = None;
-        let mut dc_heap_bounds: Option<(usize, u64, u64)> = None;
+        let mut dc_heap_bounds: Option<DirectHeapBounds> = None;
         #[cfg(not(feature = "diagnostics"))]
         let mut srv_epochs: Option<(u64, u64)> = None;
         #[cfg(feature = "diagnostics")]
@@ -9453,7 +9533,7 @@ impl State {
         param: u32,
         memory: Option<&crate::memory::Ready>,
         arrays: &mut [Option<u64>; larp_shader::emit::sites::RTAS_VIEWS as usize],
-        dc_heap_bounds: &mut Option<(usize, u64, u64)>,
+        dc_heap_bounds: &mut Option<DirectHeapBounds>,
     ) -> bool {
         const RTAS_SLOT_END: u8 = larp_shader::emit::sites::SLOT_RTAS + larp_shader::emit::sites::RTAS_VIEWS;
         if larp_shader::emit::is_direct_constant_slot(slot) {
@@ -12794,9 +12874,22 @@ impl State {
         let mut tp_idx = 0usize;
         #[cfg_attr(feature = "diagnostics", allow(unused_mut))]
         let mut fast_hits = 0u64;
+        let (heap_start, heap_shift, heap_span) = heap.bounds().unwrap_or((0, 0, 0));
+        #[cfg(not(feature = "diagnostics"))]
+        enum FastBreak {
+            None,
+            Sampler,
+            Undescribed { slot: u8, table: u64 },
+            NeedFullCheck { at: At, described: Described, first: u32, table: u64, writes: u64 },
+            StandMiss { at: At, described: Described, first: u32, table: u64, writes: u64 },
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let mut fast_break = FastBreak::None;
         // Hoist `roots`, `table_slots`, `persistent`, `strip_packed`, `dirty_ring`,
-        // and `mirror_epoch` across the common all-standing fast loop (100% safe Rust
-        // via disjoint field borrows). Any miss breaks directly into the full loop at `tp_idx`.
+        // `mirror_epoch`, and `heap.bounds()` across the common all-standing fast loop
+        // (100% safe Rust via disjoint field borrows). Any miss passes already-loaded
+        // metadata straight into the full loop at `tp_idx` so `roots`, `heap.bounds()`,
+        // `table_slots`, `tablefill::writes(i)`, and failed standing checks never repeat.
         #[cfg(not(feature = "diagnostics"))]
         if probe.is_none() {
             let roots: &[Root] = if compute { &self.compute } else { &self.graphics };
@@ -12805,7 +12898,6 @@ impl State {
             let part = self.part;
             let scratch_lists = &mut self.scratch.lists;
             let scratch_made = &mut self.scratch.made;
-            let (heap_start, heap_shift, heap_span) = heap.bounds().unwrap_or((0, 0, 0));
             while tp_idx < tables.len() {
                 let table_plan = &tables[tp_idx];
                 if let Some(next_tp) = tables.get(tp_idx + 1) {
@@ -12821,6 +12913,7 @@ impl State {
                 };
                 let at_byte = table.wrapping_sub(heap_start);
                 if at_byte >= heap_span {
+                    fast_break = FastBreak::Sampler;
                     break;
                 }
                 let first = (at_byte >> heap_shift) as u32;
@@ -12828,38 +12921,61 @@ impl State {
                     .get(usize::from(slot))
                     .filter(|s| s.state_gen == slot_gen && s.table == table)
                 else {
+                    fast_break = FastBreak::Undescribed { slot, table };
                     break;
                 };
-                let (at, b, writes) = match slot_entry.described {
+                let described = slot_entry.described;
+                let (at, b, writes) = match described {
                     Described::Transient(_) => (At::Slot(slot), &*slot_entry.built, 0),
                     Described::Persistent(i) => {
-                        let Some(b) = persistent.get(i) else { break };
-                        (At::Persistent(i), b, crate::tablefill::writes(i))
+                        let writes = crate::tablefill::writes(i);
+                        let Some(b) = persistent.get(i) else {
+                            fast_break = FastBreak::StandMiss {
+                                at: At::Persistent(i),
+                                described,
+                                first,
+                                table,
+                                writes,
+                            };
+                            break;
+                        };
+                        (At::Persistent(i), b, writes)
                     }
-                    Described::None => break,
+                    Described::None => {
+                        fast_break = FastBreak::Undescribed { slot, table };
+                        break;
+                    }
                 };
-                if !(b.made
+                let core_standing = b.made
                     && b.part == part
                     && b.list == list_id
                     && b.live == live_serial
                     && b.heap == heap_key
                     && b.writes == writes
-                    && b.owed == 0
-                    && !b.has_packed_shift
-                    && !b.has_bytes
                     && (!pack_t252 || !b.has_dynamic_slots || b.shift_epoch == now_shift_epoch)
                     && !b.moved_stale(now.moved)
                     && ((b.lasts_mask & LASTS_MASK_COUNTS) == 0
                         || (b.counts.buffers == now.buffers && b.counts.textures == now.textures))
-                    && ((b.lasts_mask & LASTS_MASK_OPENING) == 0 || b.counts.objects == now.objects)
+                    && ((b.lasts_mask & LASTS_MASK_OPENING) == 0 || b.counts.objects == now.objects);
+                if !core_standing {
+                    fast_break = FastBreak::StandMiss { at, described, first, table, writes };
+                    break;
+                }
+                let simple_shape = b.owed == 0
+                    && !b.has_packed_shift
+                    && !b.has_bytes
                     && table_plan.half_dwords.is_empty()
                     && table_plan.indexed.is_empty()
                     && table_plan.halves.last().is_none_or(|&k| k < LIST_MOST)
                     && (table_plan.named.len() as u32)
                         .max(table_plan.halves.last().map_or(0, |&k| k + 1)) as usize
-                        <= b.word_len
-                    && b.mirror_fresh_advance(dirty_ring, first, mirror_epoch))
-                {
+                        <= b.word_len;
+                if !simple_shape {
+                    fast_break = FastBreak::NeedFullCheck { at, described, first, table, writes };
+                    break;
+                }
+                if !b.mirror_fresh_advance(dirty_ring, first, mirror_epoch) {
+                    fast_break = FastBreak::StandMiss { at, described, first, table, writes };
                     break;
                 }
                 fast_hits += 1;
@@ -12899,52 +13015,115 @@ impl State {
                 }
             }
             let slot = table_plan.slot;
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
-                continue;
-            };
-            // A table of another heap (samplers): as without lists, its
-            // entries' host slots made from the title's records. (The view
-            // heap is the bound heap `heap_of` asks first, and the other
-            // is a sampler heap: the table is of the view heap exactly
-            // when it lies in it.)
-            let Some(first) = heap.index(table) else {
-                self.stage_lists_sampler_fallback(list, table_plan, compute, stores);
-                continue;
+            #[cfg(not(feature = "diagnostics"))]
+            let (table, first, described, at, writes, skip_fast_check) =
+                match std::mem::replace(&mut fast_break, FastBreak::None) {
+                    FastBreak::Sampler => {
+                        self.stage_lists_sampler_fallback(list, table_plan, compute, stores);
+                        continue;
+                    }
+                    FastBreak::Undescribed { slot: u_slot, table } => {
+                        if found_hits != 0 {
+                            tablefill_add(crate::tablefill::N::Found, found_hits);
+                        }
+                        if skipped_hits != 0 {
+                            tablefill_add(crate::tablefill::N::Skipped, skipped_hits);
+                        }
+                        stage_lists_undescribed_cold(u_slot, table);
+                        return None;
+                    }
+                    FastBreak::NeedFullCheck { at, described, first, table, writes } => {
+                        (table, first, described, at, writes, false)
+                    }
+                    FastBreak::StandMiss { at, described, first, table, writes } => {
+                        (table, first, described, at, writes, true)
+                    }
+                    FastBreak::None => {
+                        let Some(&Root::Table(table)) =
+                            self.roots_ref(compute).get(usize::from(slot))
+                        else {
+                            continue;
+                        };
+                        let at_byte = table.wrapping_sub(heap_start);
+                        if at_byte >= heap_span {
+                            self.stage_lists_sampler_fallback(list, table_plan, compute, stores);
+                            continue;
+                        }
+                        let first = (at_byte >> heap_shift) as u32;
+                        let slot_entry = self.table_slots[c]
+                            .get(usize::from(slot))
+                            .filter(|s| s.state_gen == slot_gen && s.table == table);
+                        let described = slot_entry.map_or(Described::None, |s| s.described);
+                        let at = match described {
+                            Described::None => {
+                                if found_hits != 0 {
+                                    tablefill_add(crate::tablefill::N::Found, found_hits);
+                                }
+                                if skipped_hits != 0 {
+                                    tablefill_add(crate::tablefill::N::Skipped, skipped_hits);
+                                }
+                                stage_lists_undescribed_cold(slot, table);
+                                return None;
+                            }
+                            Described::Transient(_) => At::Slot(slot),
+                            Described::Persistent(i) => At::Persistent(i),
+                        };
+                        let writes = match described {
+                            Described::Persistent(i) => crate::tablefill::writes(i),
+                            _ => 0,
+                        };
+                        (table, first, described, at, writes, false)
+                    }
+                };
+            #[cfg(feature = "diagnostics")]
+            let (table, first, described, at, writes, skip_fast_check) = {
+                let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                    continue;
+                };
+                let at_byte = table.wrapping_sub(heap_start);
+                if at_byte >= heap_span {
+                    self.stage_lists_sampler_fallback(list, table_plan, compute, stores);
+                    continue;
+                }
+                let first = (at_byte >> heap_shift) as u32;
+                drawstat::add(drawstat::LIST_TABLES, 1);
+                let slot_entry = self.table_slots[c]
+                    .get(usize::from(slot))
+                    .filter(|s| s.state_gen == slot_gen && s.table == table);
+                let described = slot_entry.map_or(Described::None, |s| s.described);
+                let at = match described {
+                    Described::None => {
+                        if found_hits != 0 {
+                            tablefill_add(crate::tablefill::N::Found, found_hits);
+                        }
+                        if skipped_hits != 0 {
+                            tablefill_add(crate::tablefill::N::Skipped, skipped_hits);
+                        }
+                        stage_lists_undescribed_cold(slot, table);
+                        return None;
+                    }
+                    Described::Transient(_) => At::Slot(slot),
+                    Described::Persistent(i) => At::Persistent(i),
+                };
+                let writes = match described {
+                    Described::Persistent(i) => crate::tablefill::writes(i),
+                    _ => 0,
+                };
+                (table, first, described, at, writes, false)
             };
             if shift_epoch_dirty {
                 now_shift_epoch = host.table_shift_epoch();
                 bctx.cached_shift_epoch = Some(now_shift_epoch);
                 shift_epoch_dirty = false;
             }
-            #[cfg(feature = "diagnostics")]
-            drawstat::add(drawstat::LIST_TABLES, 1);
-            let slot_idx = usize::from(slot);
-            let slot_entry = self.table_slots[c]
-                .get(slot_idx)
-                .filter(|s| s.state_gen == slot_gen && s.table == table);
-            let described = slot_entry.map_or(Described::None, |s| s.described);
-            let at = match described {
-                Described::None => {
-                    if found_hits != 0 {
-                        tablefill_add(crate::tablefill::N::Found, found_hits);
-                    }
-                    if skipped_hits != 0 {
-                        tablefill_add(crate::tablefill::N::Skipped, skipped_hits);
-                    }
-                    stage_lists_undescribed_cold(slot, table);
-                    return None;
-                }
-                Described::Transient(_) => At::Slot(slot),
-                Described::Persistent(i) => At::Persistent(i),
-            };
             let probe_target = probe.and_then(|(target, pslot)| (pslot == slot).then_some(target));
-            let maybe_built = match at {
-                At::Slot(_) => slot_entry.map(|s| &*s.built),
-                At::Persistent(i) => self.persistent.get(i),
-            };
-            let writes = match described {
-                Described::Persistent(i) => crate::tablefill::writes(i),
-                _ => 0,
+            let maybe_built = if skip_fast_check {
+                None
+            } else {
+                match at {
+                    At::Slot(s) => self.table_slots[c].get(usize::from(s)).map(|st| &*st.built),
+                    At::Persistent(i) => self.persistent.get(i),
+                }
             };
             let has_selected;
             let needs_slot_views;
@@ -13383,23 +13562,31 @@ impl State {
         let own = Own::of(old);
         let kept = (same_record && (old & UNBUILT) == 0 && own != Own::Place)
             .then(|| (own, unpack_table_slot(target.words[k as usize])));
-        let may_be_bytes = in_range
-            && crate::descriptor::stage::is_carried_bytes_raw(record_opt.unwrap_or(&target.records[i].0));
-        if !may_be_bytes && kept.is_none() && s.unbuilt && !s.reads.has_fast(s.reads_single, s.reads_bits0, k) {
-            s.bytes_dirty |= (old & ENTRY_BYTES) != 0;
-            let w = (k as usize) >> 6;
-            target.owing[w] |= 1u64 << (k & 63);
-            s.owed += 1;
-            s.owing_lo = s.owing_lo.min(w);
-            s.owing_hi = s.owing_hi.max(w + 1);
-            if let Some(r) = record_opt {
-                target.records[i].0 = *r;
+        let raw = record_opt.unwrap_or(&target.records[i].0);
+        let mut read_k_opt: Option<bool> = None;
+        let may_be_bytes = if s.unbuilt && kept.is_none() {
+            let rk = s.reads.has_fast(s.reads_single, s.reads_bits0, k);
+            read_k_opt = Some(rk);
+            let mb = in_range && crate::descriptor::stage::is_carried_bytes_raw(raw);
+            if !mb && !rk {
+                s.bytes_dirty |= (old & ENTRY_BYTES) != 0;
+                let w = (k as usize) >> 6;
+                target.owing[w] |= 1u64 << (k & 63);
+                s.owed += 1;
+                s.owing_lo = s.owing_lo.min(w);
+                s.owing_hi = s.owing_hi.max(w + 1);
+                if let Some(r) = record_opt {
+                    target.records[i].0 = *r;
+                }
+                target.entries[i] = mark_unbuilt(old);
+                return Some(());
             }
-            target.entries[i] = mark_unbuilt(old);
-            return Some(());
-        }
+            mb
+        } else {
+            in_range && crate::descriptor::stage::is_carried_bytes_raw(raw)
+        };
         let parsed = if in_range {
-            crate::descriptor::parse_raw_record(record_opt.unwrap_or(&target.records[i].0))
+            crate::descriptor::parse_raw_record(raw)
         } else {
             crate::descriptor::ParsedRecord::Empty
         };
@@ -13421,13 +13608,14 @@ impl State {
         } else {
             None
         };
-        let read_k = bytes_word.is_none() && s.reads.has_fast(s.reads_single, s.reads_bits0, k);
+        let read_k = bytes_word.is_none()
+            && read_k_opt.unwrap_or_else(|| s.reads.has_fast(s.reads_single, s.reads_bits0, k));
         let is_bytes = bytes_word.is_some();
         let was_bytes = (old & ENTRY_BYTES) != 0;
         if was_bytes != is_bytes {
             s.bytes_dirty = true;
         }
-        if !is_bytes && kept.is_none() && !read_k && s.unbuilt {
+        if may_be_bytes && !is_bytes && kept.is_none() && !read_k && s.unbuilt {
             let w = (k as usize) >> 6;
             target.owing[w] |= 1u64 << (k & 63);
             s.owed += 1;
@@ -13582,14 +13770,48 @@ impl State {
             && count > 0
             && count <= table_reuse::MAX_REUSE_COUNT;
         let opt_on = crate::descriptor::draw_cpu_opt_enabled();
+        let mut reuse_dense_exact: Option<bool> = None;
         let reuse_key = if reuse_eligible {
+            // Fold `entries_cover_dense_exact` into the `reads_mask` scan (0 extra passes on miss)
+            // and take a branchless bitmask path when `reads_single` is true.
             let mut reads_mask = [0u64; 2];
-            for &e in &built.entries {
-                let k = e & tablefill::INDEX;
-                if req.reads.has_fast(reads_single, reads_bits0, k) {
-                    reads_mask[(k as usize) >> 6] |= 1u64 << (k & 63);
+            let mut seen = [0u64; 2];
+            let mut dense_ok = built.entries.len() == n_words;
+            if reads_single {
+                let mut present0 = 0u64;
+                for &e in &built.entries {
+                    let ku = (e & tablefill::INDEX) as usize;
+                    if ku < n_words {
+                        let w = ku >> 6;
+                        let bit = 1u64 << (ku & 63);
+                        dense_ok &= (seen[w] & bit) == 0;
+                        seen[w] |= bit;
+                        if w == 0 {
+                            present0 |= bit;
+                        }
+                    } else {
+                        dense_ok = false;
+                    }
+                }
+                reads_mask[0] = present0 & reads_bits0;
+            } else {
+                for &e in &built.entries {
+                    let k = e & tablefill::INDEX;
+                    let ku = k as usize;
+                    if ku < n_words {
+                        let w = ku >> 6;
+                        let bit = 1u64 << (ku & 63);
+                        dense_ok &= (seen[w] & bit) == 0;
+                        seen[w] |= bit;
+                        if req.reads.has(k) {
+                            reads_mask[w] |= bit;
+                        }
+                    } else {
+                        dense_ok = false;
+                    }
                 }
             }
+            reuse_dense_exact = Some(dense_ok);
             let ground = table_reuse::Ground {
                 part: self.part,
                 list_id: req.list_id,
@@ -13692,7 +13914,7 @@ impl State {
         let dense_exact = !unbuilt
             && built.filled_valid
             && built.filled_null == title_null
-            && entries_cover_dense_exact(&built.entries, n_words);
+            && reuse_dense_exact.unwrap_or_else(|| entries_cover_dense_exact(&built.entries, n_words));
         built.clean_active_slots_for(n_words, dense_exact);
         if built.filled_valid && built.filled_null == title_null && built.words.len() == built.at.len() {
             if built.words.len() < n_words {
@@ -13752,7 +13974,7 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let packed_null = pack_table_word_from(req.shifts, title_null, req.pack_t252);
         #[cfg(not(feature = "diagnostics"))]
-        let mut prev_rec: Option<([u64; 4], ResourceType, bool, Entry, u32)> = None;
+        let mut prev_rec: Option<(usize, ResourceType, bool, Entry, u32)> = None;
         let n_entries = built.entries.len();
         assert!(
             built.words.len() >= n_words
@@ -13834,11 +14056,16 @@ impl State {
             // or `inline_entry` (`prev_rec` only stores resolved non-owed, non-bytes, non-UAV entries).
             #[cfg(not(feature = "diagnostics"))]
             if in_range
-                && let Some((pr, pk, pread, pe, ppacked)) = prev_rec
-                && pk == entry_kind(e)
-                && (!is_read || pread)
-                && pr == record
+                && let Some(prev) = prev_rec.as_ref()
+                && prev.1 == entry_kind(e)
+                && (!is_read || prev.2)
+                // SAFETY: `prev.0 < i < n_entries`; `built.records[prev.0]` holds the
+                // 32B-aligned raw record written on iteration `prev.0` (or pre-populated
+                // when `looked_reused`), and `record` is 32 readable bytes on the stack.
+                && unsafe { record_eq_32_ptr(records_ptr.add(prev.0), &record) }
             {
+                let pe = prev.3;
+                let ppacked = prev.4;
                 stage_domains |= pe.domain;
                 lasts_mask |= pe.lasts.mask_bit();
                 let entry_packed_shift = req.pack_t252 && word_has_packed_shift(ppacked);
@@ -14056,7 +14283,9 @@ impl State {
                                     && (entry.word & larp_shader::emit::CONSTANTS_IN_HEAP) != 0))
                         {
                             let p = pack_table_word_from(req.shifts, entry.word, req.pack_t252);
-                            prev_rec = Some((record, kind, is_read, entry, p));
+                            if i + 1 < n_entries {
+                                prev_rec = Some((i, kind, is_read, entry, p));
+                            }
                             Some(p)
                         } else {
                             prev_rec = None;
