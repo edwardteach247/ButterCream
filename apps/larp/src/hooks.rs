@@ -1731,9 +1731,11 @@ mod alias_pool_rollback_tests {
 
 /// The title's ray-traced reflections at the full render size where
 /// `reflection_resolution` says full: the three reflection profiles'
-/// resolution shifts (1, half of each side) become 0, and their spatial
-/// filter is left out (`Capacities::reflection_filter_off`). Before the
-/// title runs.
+/// resolution shifts (1, half of each side) become 0. Native spatial filters
+/// (`63381c32` / `ff6fdf23`, patched for full-res 4-pass + `s90` stores in
+/// `by_hash/code.rs`) stay ON whenever DLSS Ray Reconstruction is inactive;
+/// `rr_reflections.rs` (`LARP_RR_REFLECTION_BYPASS=auto`) handles dynamic
+/// RR-only bypass instead of unconditionally patching `0x15EB674`/`0x1EED726`.
 fn reflection_resolution(c: &larp_game::hooks::Capacities, base: usize) {
     if !larp_hle::settings::full_reflections() {
         return;
@@ -1748,16 +1750,8 @@ fn reflection_resolution(c: &larp_game::hooks::Capacities, base: usize) {
             Err(e) => tracing::warn!("hook: reflection profile at title+{rva:#x} not patched: {e}"),
         }
     }
-    let mut filter = 0;
-    for &(rva, old, new) in &c.reflection_filter_off {
-        // SAFETY: as above; whole instructions of the same length.
-        match unsafe { larp_loader::patch(base + rva, old, new) } {
-            Ok(()) => filter += 1,
-            Err(e) => tracing::warn!("hook: reflection filter at title+{rva:#x} not patched: {e}"),
-        }
-    }
     tracing::info!(
-        "hook: ray-traced reflections at the full render size, {patched} of 3 profiles patched, spatial filter off ({filter} of 2)"
+        "hook: ray-traced reflections at the full render size, {patched} of 3 profiles patched (native spatial filters kept ON unless RR bypasses them)"
     );
 }
 
@@ -4840,12 +4834,37 @@ pub fn separate_reflection_tiles_for_destroy() -> (usize, usize) {
 static REFL_SIZE_BASE: AtomicUsize = AtomicUsize::new(0);
 static REFL_SIZE_SYNC: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+fn desired_reflection_upscale(tier: i32, full_reflections: bool) -> u8 {
+    if full_reflections {
+        0 // `reflection_resolution=full` zeroed shifts for Low/Medium/High/Ultra alike.
+    } else {
+        u8::from(tier < 2) // Half-res on Low/Medium (0,1) => upscale 1; High/Ultra (>=2) => 0.
+    }
+}
+
+#[cfg(test)]
+mod reflection_upscale_tests {
+    use super::desired_reflection_upscale;
+
+    #[test]
+    fn full_reflections_clears_upscale_across_all_gi_tiers() {
+        for tier in [0, 1, 2, 3] {
+            assert_eq!(desired_reflection_upscale(tier, true), 0);
+        }
+        assert_eq!(desired_reflection_upscale(0, false), 1);
+        assert_eq!(desired_reflection_upscale(1, false), 1);
+        assert_eq!(desired_reflection_upscale(2, false), 0);
+        assert_eq!(desired_reflection_upscale(3, false), 0);
+    }
+}
+
 fn sync_reflection_upscale(force: bool) {
     use larp_loader::larp_titledb::w22_b2::{REFL_GI_TIER_RVA, REFL_SR_UPSCALE_RVA};
     let base = REFL_SIZE_BASE.load(Ordering::Relaxed);
     if base == 0 {
         return;
     }
+    let full = larp_hle::settings::full_reflections();
     // SAFETY: verified retail 1.0.2.1 `.data` RVAs stored after bounds check in `reflection_tiles`.
     let (tier, cur) = unsafe {
         (
@@ -4853,7 +4872,7 @@ fn sync_reflection_upscale(force: bool) {
             ((base + REFL_SR_UPSCALE_RVA) as *const u8).read_volatile(),
         )
     };
-    let want = u8::from(tier < 2); // Low/Medium (0,1) => half-res upscale (1); High/Ultra (>=2) => full (0).
+    let want = desired_reflection_upscale(tier, full);
     if !force && cur == want {
         return;
     }
@@ -4861,7 +4880,7 @@ fn sync_reflection_upscale(force: bool) {
     // Re-read under lock so stale thread views cannot overwrite newer tiers.
     unsafe {
         let tier2 = ((base + REFL_GI_TIER_RVA) as *const i32).read_volatile();
-        let want2 = u8::from(tier2 < 2);
+        let want2 = desired_reflection_upscale(tier2, full);
         ((base + REFL_SR_UPSCALE_RVA) as *mut u8).write_volatile(want2);
     }
 }
