@@ -10102,6 +10102,8 @@ pub(crate) struct HostList {
     /// Title view heap (`This as usize`) currently bound via `SetDescriptorHeaps`
     /// on this open host list (`0` if none bound yet or invalidated by foreign pass).
     bound_view_heap: std::sync::atomic::AtomicUsize,
+    /// Win32 thread ID that opened this `HostList` (Stage 0 continuation analysis).
+    record_tid: std::sync::atomic::AtomicU32,
     has_plane_slots: std::sync::atomic::AtomicBool,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
@@ -20550,6 +20552,7 @@ impl Host {
                 heap_pass_stamp: std::sync::atomic::AtomicU64::new(0),
                 pass_state: std::sync::atomic::AtomicU8::new(PASS_STATE_NONE),
                 bound_view_heap: std::sync::atomic::AtomicUsize::new(0),
+                record_tid: std::sync::atomic::AtomicU32::new(if lease.is_some() { thread_id() } else { 0 }),
                 has_plane_slots: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
@@ -30332,6 +30335,7 @@ impl Host {
         let parallel_preludes = !cardzones_on;
         let direct_seg_on = direct_recorder::enabled();
         let baph_on = direct_seg_on && direct_recorder::baphomet_enabled();
+        let mut cont_prev: Option<direct_recorder::ContSlot> = None;
         if direct_seg_on {
             direct_recorder::begin_submission();
         }
@@ -30379,6 +30383,7 @@ impl Host {
                 if let Some(all_batches) = vb_batches.as_deref_mut() {
                     let batches = std::mem::take(&mut all_batches[next_vb]);
                     if !batches.is_empty() {
+                        cont_prev = None;
                         queue_barriers(prelude, batches);
                     }
                 }
@@ -30464,20 +30469,13 @@ impl Host {
                     Vec::new()
                 };
                 let raw_ends_at_write = list.ends_at_write();
-                let (baph_unawaited_flag, baph_loose) = if baph_on {
-                    direct_recorder::baphomet_flags_for(list.id())
-                } else {
-                    (false, false)
-                };
+                let baph_unawaited_flag = baph_on && direct_recorder::baphomet_is_progress(list.id());
                 let baphomet_unawaited = raw_ends_at_write
                     && baph_unawaited_flag
                     && !has_job
                     && rt_boundary.is_none()
                     && (!list.has_writes.load(Ordering::Acquire)
                         || list.deferred_ro().writes.len() <= 1);
-                if baphomet_unawaited {
-                    direct_recorder::record_baphomet_suppressed();
-                }
                 let ends_at_write = raw_ends_at_write && !baphomet_unawaited;
                 if direct_seg_on {
                     let rt_flags = u16::from(list.rt_read.load(Ordering::Relaxed))
@@ -30499,7 +30497,7 @@ impl Host {
                         final_layout_hash: layout_hash,
                         read_mask,
                         write_mask,
-                        baphomet_loose_rotation: baph_loose,
+                        baphomet_loose_rotation: false,
                         baphomet_unawaited_label: baphomet_unawaited,
                         has_queue_job: has_job,
                         has_rt_boundary: rt_boundary.is_some(),
@@ -30507,7 +30505,7 @@ impl Host {
                         requires_queue_wait_split: false,
                         is_released: released,
                         is_empty_untouched: !gpu_work && was_untouched,
-                        view_heap_ptr: list.bound_view_heap.load(Ordering::Relaxed),
+                        view_heap_ptr: list.current_bound_view_heap(),
                         sampler_heap_ptr: 0,
                     });
                 }
@@ -30630,6 +30628,31 @@ impl Host {
                         crate::allocators::sent_untouched();
                     }
                     list.layouts_submitted();
+                    if standalone {
+                        cont_prev = None;
+                    }
+                    let cont_in = direct_recorder::ContInput {
+                        enabled: direct_seg_on,
+                        queue_kind: direct_recorder::queue_kind_for_alloc(list.alloc_kind()),
+                        record_tid: list.record_tid.load(Ordering::Relaxed),
+                        has_gpu_work: gpu_work,
+                        has_wait_or_write: any_waits || raw_ends_at_write || has_job,
+                        has_rt_or_hudless: rt_boundary.is_some()
+                            || hudless != 0
+                            || list.rt_read.load(Ordering::Relaxed)
+                            || list.rt_write.load(Ordering::Relaxed),
+                        has_aux_work: list.has_card_fills.load(Ordering::Relaxed)
+                            || list.has_mdei_pre()
+                            || list.has_incoming_reads.load(Ordering::Relaxed)
+                            || list.has_writes.load(Ordering::Relaxed),
+                        has_queries_or_cardzones: cardzones_on || list.queries.open(),
+                        view_heap_ptr: list.current_bound_view_heap(),
+                        draws: u32::from(gpu_work),
+                    };
+                    direct_recorder::observe_cont_step(&mut cont_prev, &cont_in);
+                    if write_mark {
+                        cont_prev = None;
+                    }
                     lists.push(Some(list.list.clone().into()));
                     if hudless != 0 {
                         crate::hudless::submitted(list.take_hudless());
@@ -30646,6 +30669,8 @@ impl Host {
                     jobs.push((lists.len(), job));
                 }
             } else {
+                cont_prev = None;
+                direct_recorder::record_cont_break(direct_recorder::ContBreakReason::NonDirect);
                 let _cmp_ends_at_write = self.submit_compute_run(
                     i,
                     queue,
@@ -32588,6 +32613,7 @@ impl HostList {
         }
         self.closed_side(LEASE_LIST);
         self.finish_record_cache();
+        direct_recorder::record_real_title_close();
         direct_recorder::seal_baphomet_flags(self.id());
         if self.live_stamp.load(Ordering::Relaxed) != 0 && self.is_empty_for_retire() {
             let stamp = self.live_stamp.swap(0, Ordering::AcqRel);
@@ -32672,6 +32698,7 @@ impl HostList {
         self.bump_discard_acq_epoch();
         self.discard_tail_kind.store(DISCARD_TAIL_OTHER, Ordering::Relaxed);
         self.bound_view_heap.store(0, Ordering::Relaxed);
+        self.record_tid.store(thread_id(), Ordering::Relaxed);
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -46582,9 +46609,6 @@ impl Host {
             && !has_rt
             && (!list.has_writes.load(Ordering::Acquire)
                 || list.deferred_ro().writes.len() <= 1);
-        if baphomet_unawaited {
-            direct_recorder::record_baphomet_suppressed();
-        }
         let ends_at_write = raw_ends_at_write && !baphomet_unawaited;
         if list.released() {
             crate::allocators::skipped();
