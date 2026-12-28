@@ -8,7 +8,7 @@
 //! - `waitonaddress` (default): verifies all four retail `1.0.2.1` RAGE queue-put
 //!   symbols (`[rsi+14h]` turn counter) and all five spinlock symbols in
 //!   `larp-titledb` before installing a `call_stub` at `RageQueuePutWait`
-//!   (`spin -> yield -> WaitOnAddress`/`WakeByAddressAll` via striped `Beds`).
+//!   (`spin -> WaitOnAddress`/`WakeByAddressAll` via striped `Beds`).
 //!   Completely disjoint from `hooks::install_sysdep_futex` (`0x0221_C3B9` /
 //!   `0x04DA_4240`).
 //! - `futex` (1-release burn-in kill-switch): leaves `hooks::install_sysdep_futex`
@@ -38,8 +38,7 @@ unsafe extern "system" {
     fn WakeByAddressAll(address: *const c_void);
 }
 
-const QUEUE_PUT_SPINS: u32 = 64;
-const QUEUE_PUT_YIELDS: u32 = 16;
+const QUEUE_PUT_SPINS: u32 = 96;
 const QUEUE_PUT_BED_MS: u32 = 2;
 
 /// Selectable job wait mode (`LARP_JOB_WAIT_MODE=waitonaddress|futex`).
@@ -218,7 +217,6 @@ impl Beds {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QueuePutPause {
     Spin,
-    Yield,
     Sleep,
 }
 
@@ -226,8 +224,6 @@ enum QueuePutPause {
 const fn queue_put_pause_for(turn: u32) -> QueuePutPause {
     if turn < QUEUE_PUT_SPINS {
         QueuePutPause::Spin
-    } else if turn < QUEUE_PUT_SPINS + QUEUE_PUT_YIELDS {
-        QueuePutPause::Yield
     } else {
         QueuePutPause::Sleep
     }
@@ -255,7 +251,6 @@ extern "system" fn queue_put_open_in_turn(counter: usize, mine: u32, next: u32) 
         || counter.compare_exchange(mine, next, SeqCst, SeqCst).is_ok(),
         |p| match p {
             QueuePutPause::Spin => pause_hint(),
-            QueuePutPause::Yield => std::thread::yield_now(),
             QueuePutPause::Sleep => BEDS.sleep(counter, mine, QUEUE_PUT_BED_MS),
         },
     );
@@ -507,18 +502,14 @@ mod tests {
         let total = queue_put_in_turn(
             || {
                 attempts += 1;
-                attempts > QUEUE_PUT_SPINS + QUEUE_PUT_YIELDS + 2
+                attempts > QUEUE_PUT_SPINS + 2
             },
             |p| seen.push(p),
         );
-        assert_eq!(total, QUEUE_PUT_SPINS + QUEUE_PUT_YIELDS + 2);
+        assert_eq!(total, QUEUE_PUT_SPINS + 2);
         assert!(seen[..QUEUE_PUT_SPINS as usize].iter().all(|&p| p == QueuePutPause::Spin));
-        assert!(
-            seen[QUEUE_PUT_SPINS as usize..(QUEUE_PUT_SPINS + QUEUE_PUT_YIELDS) as usize]
-                .iter()
-                .all(|&p| p == QueuePutPause::Yield)
-        );
-        assert_eq!(seen.last().copied(), Some(QueuePutPause::Sleep));
+        assert!(seen[QUEUE_PUT_SPINS as usize..].iter().all(|&p| p == QueuePutPause::Sleep));
+        assert_eq!(seen.len(), (QUEUE_PUT_SPINS + 2) as usize);
         assert_ne!(BEDS.slot_index(0x1000, 1), BEDS.slot_index(0x1000, 2));
     }
 }

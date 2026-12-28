@@ -245,6 +245,7 @@ const LF_RING_CAP: usize = 256;
 const LF_SPIN_LIMIT: u32 = 32;
 const LF_YIELD_LIMIT: u32 = 64;
 const LF_WAIT_TIMEOUT_MS: u32 = 5;
+const LF_LIGHT_PREPOP_WAIT_MS: u32 = 15;
 
 #[repr(align(64))]
 struct AlignedAtomicU32(AtomicU32);
@@ -350,6 +351,20 @@ impl LfTaskRing {
     }
 
     #[inline(always)]
+    fn wake_consumers_all(&self) {
+        // Paired with `SeqCst` `P15_LIGHT_FENCE`/`LIGHT_SYNC` updates and `SeqCst` `pop_waiters` bump.
+        if self.pop_waiters.0.load(Ordering::SeqCst) != 0 {
+            self.pop_epoch.0.fetch_add(1, Ordering::Release);
+            // SAFETY: `pop_epoch` is a valid live `AtomicU32` address.
+            unsafe {
+                windows_sys::Win32::System::Threading::WakeByAddressAll(
+                    (&raw const self.pop_epoch.0).cast::<std::ffi::c_void>(),
+                );
+            }
+        }
+    }
+
+    #[inline(always)]
     fn wake_producer(&self) {
         // Paired with `SeqCst` `occ_mask.fetch_and` before this call and `SeqCst` `push_waiters` bump.
         if self.push_waiters.0.load(Ordering::SeqCst) != 0 {
@@ -370,6 +385,38 @@ impl LfTaskRing {
         self.pop_waiters.0.fetch_add(1, Ordering::SeqCst);
         if !self.any_occupied() && self.null_sentinels.0.load(Ordering::Acquire) == 0 {
             wait_on_u32(&self.pop_epoch.0, epoch, LF_WAIT_TIMEOUT_MS);
+        }
+        self.pop_waiters.0.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wait_for_light_or_work<L>(
+        &self,
+        prev_masks: [u64; 4],
+        slot: usize,
+        expected_seq: u64,
+        task: u64,
+        timeout_ms: u32,
+        is_light_wait: &mut L,
+    ) where
+        L: FnMut(u64) -> bool,
+    {
+        let epoch = self.pop_epoch.0.load(Ordering::Acquire);
+        self.pop_waiters.0.fetch_add(1, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let cur_masks = [
+            self.occ_mask[0].0.load(Ordering::Acquire),
+            self.occ_mask[1].0.load(Ordering::Acquire),
+            self.occ_mask[2].0.load(Ordering::Acquire),
+            self.occ_mask[3].0.load(Ordering::Acquire),
+        ];
+        let changed = cur_masks != prev_masks
+            || self.null_sentinels.0.load(Ordering::Acquire) != 0
+            || self.slots[slot].seq.load(Ordering::Acquire) != expected_seq
+            || !is_light_wait(task);
+        if !changed {
+            wait_on_u32(&self.pop_epoch.0, epoch, timeout_ms);
         }
         self.pop_waiters.0.fetch_sub(1, Ordering::Relaxed);
     }
@@ -436,10 +483,27 @@ impl LfTaskRing {
         self.wake_consumer_one();
     }
 
+    #[cfg(test)]
     #[inline]
-    fn pop_with<F>(&self, reach: u32, mut is_ready: F) -> u64
+    fn pop_with<F>(&self, reach: u32, is_ready: F) -> u64
     where
         F: FnMut(u64) -> bool,
+    {
+        self.pop_with_light_wait(reach, is_ready, |_| false, |_| false)
+    }
+
+    #[inline]
+    fn pop_with_light_wait<F, L, P>(
+        &self,
+        reach: u32,
+        mut is_ready: F,
+        mut is_light_wait: L,
+        mut is_p15: P,
+    ) -> u64
+    where
+        F: FnMut(u64) -> bool,
+        L: FnMut(u64) -> bool,
+        P: FnMut(u64) -> bool,
     {
         #[derive(Clone, Copy)]
         struct Cand {
@@ -452,6 +516,7 @@ impl LfTaskRing {
         let mut cands = [const { std::mem::MaybeUninit::<Cand>::uninit() }; LF_RING_CAP];
         let mut idle_spins = 0u32;
         let mut inflight_spins = 0u32;
+        let mut light_wait_deadline: Option<Instant> = None;
         'outer: loop {
             let m0 = self.occ_mask[0].0.load(Ordering::Acquire);
             let m1 = self.occ_mask[1].0.load(Ordering::Acquire);
@@ -555,6 +620,8 @@ impl LfTaskRing {
             let mut best_ready_idx: Option<usize> = None;
             let mut best_ready_w: u32 = 0;
             let mut best_ready_num: u32 = u32::MAX;
+            let mut lowest_non_light_idx: Option<usize> = None;
+            let mut lowest_non_light_num: u32 = u32::MAX;
             let mut lowest_runnable_idx: Option<usize> = None;
             let mut lowest_runnable_num: u32 = u32::MAX;
             let mut lowest_fallback_idx: Option<usize> = None;
@@ -590,10 +657,46 @@ impl LfTaskRing {
                         best_ready_w = c.weight;
                         best_ready_num = c.num;
                     }
+                } else if !is_light_wait(c.task) && c.num < lowest_non_light_num {
+                    lowest_non_light_num = c.num;
+                    lowest_non_light_idx = Some(idx);
                 }
             }
 
-            let Some(chosen_idx) = best_ready_idx.or(lowest_runnable_idx).or(lowest_fallback_idx) else {
+            let chosen_idx = if let Some(idx) = best_ready_idx {
+                idx
+            } else if let Some(idx) = lowest_non_light_idx {
+                idx
+            } else if let Some(idx) = lowest_runnable_idx {
+                let p15_beyond_reach = active
+                    .iter()
+                    .any(|c| c.num.saturating_sub(min_num) >= reach && is_p15(c.task));
+                if !p15_beyond_reach {
+                    let now = Instant::now();
+                    let deadline = *light_wait_deadline.get_or_insert_with(|| {
+                        now + std::time::Duration::from_millis(u64::from(LF_LIGHT_PREPOP_WAIT_MS))
+                    });
+                    if now < deadline {
+                        let rem_ms = deadline
+                            .saturating_duration_since(now)
+                            .as_millis()
+                            .clamp(1, u128::from(LF_WAIT_TIMEOUT_MS)) as u32;
+                        let c = active[idx];
+                        self.wait_for_light_or_work(
+                            masks,
+                            c.slot as usize,
+                            c.seq,
+                            c.task,
+                            rem_ms,
+                            &mut is_light_wait,
+                        );
+                        continue 'outer;
+                    }
+                }
+                idx
+            } else if let Some(idx) = lowest_fallback_idx {
+                idx
+            } else {
                 // Only async tasks remain in the ring and all spare contexts are lent:
                 // wait on `return_epoch` (`WaitOnAddress`) until a worker frees one.
                 crate::subrender::beside::wait_for_context(5);
@@ -631,6 +734,13 @@ impl LfTaskRing {
 
 static LF_RING: LfTaskRing = LfTaskRing::new();
 
+/// Wakes workers parked in [`LfTaskRing::pop_with_light_wait`] after a
+/// `P15_LIGHT_FENCE` or `LIGHT_SYNC` transition.
+#[inline]
+pub(crate) fn wake_lf_ring_waiters() {
+    LF_RING.wake_consumers_all();
+}
+
 /// Lock-free task push entry called directly from patched guest sites:
 /// - `0x043C_3150` (shutdown null sentinel, `task == 0`)
 /// - `0x043C_3B3E` (end-of-row null sentinel, `task == 0`)
@@ -657,9 +767,14 @@ extern "system" fn lf_ring_push_hook(task: u64) {
 /// Lock-free ready-aware LPT task pop called from patched worker loop `0x043C_42A9`.
 extern "system" fn lf_ring_pop_hook() -> u64 {
     let base = BASE.load(Relaxed);
-    LF_RING.pop_with(REACH as u32, |task| unsafe {
-        crate::subrender_lpt::is_task_ready(task) && ready::phase90_ready(base, task)
-    })
+    LF_RING.pop_with_light_wait(
+        REACH as u32,
+        |task| unsafe {
+            crate::subrender_lpt::is_task_ready(task) && ready::phase90_ready(base, task)
+        },
+        |task| unsafe { crate::subrender_lpt::is_lighting_wait_task(task) },
+        |task| unsafe { crate::subrender_lpt::is_phase15_task(task) },
+    )
 }
 
 /// Returns `true` when `LARP_RECORD_READY` owns `0x043C_42AC` on the `RING_LOCK` path.
@@ -1528,5 +1643,76 @@ mod tests {
         for (i, c) in seen.iter().enumerate() {
             assert_eq!(c.load(Ordering::Relaxed), 1, "backpressure task {i} seen mismatch");
         }
+    }
+
+    #[test]
+    fn lf_ring_defers_light_wait_tasks_until_ready_and_avoids_deadlock() {
+        use std::sync::Arc;
+
+        // 1. Ready non-lighting task wins over heavier waiting lighting task.
+        let ring = LfTaskRing::new();
+        ring.push(0x1000, 9_000, 0); // waiting lighting task
+        ring.push(0x1030, 100, 1); // ready non-lighting task
+        let first = ring.pop_with_light_wait(
+            60,
+            |t| t == 0x1030,
+            |t| t == 0x1000,
+            |_| false,
+        );
+        assert_eq!(first, 0x1030);
+        // Drain remaining task cleanly via ready=true.
+        assert_eq!(ring.pop_with(60, |_| true), 0x1000);
+
+        // 2. Only waiting lighting task remains: parks cleanly, wakes on signal.
+        let ring = Arc::new(LfTaskRing::new());
+        let blocked = Arc::new(AtomicBool::new(true));
+        let done = Arc::new(AtomicBool::new(false));
+        ring.push(0x2000, 5_000, 0);
+        let r = Arc::clone(&ring);
+        let b = Arc::clone(&blocked);
+        let d = Arc::clone(&done);
+        let worker = std::thread::spawn(move || {
+            let t = r.pop_with_light_wait(
+                60,
+                |task| task == 0x2000 && !b.load(Ordering::Acquire),
+                |task| task == 0x2000 && b.load(Ordering::Acquire),
+                |_| false,
+            );
+            d.store(true, Ordering::Release);
+            t
+        });
+        let spin_start = Instant::now();
+        while ring.pop_waiters.0.load(Ordering::Acquire) == 0
+            && !done.load(Ordering::Acquire)
+            && spin_start.elapsed() < std::time::Duration::from_millis(200)
+        {
+            std::thread::yield_now();
+        }
+        assert!(
+            !done.load(Ordering::Acquire),
+            "worker must defer waiting lighting task instead of popping early"
+        );
+        blocked.store(false, Ordering::SeqCst);
+        ring.wake_consumers_all();
+        assert_eq!(worker.join().unwrap(), 0x2000);
+
+        // 3. Deadlock-freedom: never-signaling lighting task falls back after bounded wait.
+        let ring = LfTaskRing::new();
+        ring.push(0x3000, 5_000, 0);
+        let fallback = ring.pop_with_light_wait(60, |_| false, |t| t == 0x3000, |_| false);
+        assert_eq!(fallback, 0x3000);
+
+        // 4. Deadlock-freedom: P15 beyond REACH bypasses waiting immediately.
+        let ring = LfTaskRing::new();
+        ring.push(0x4000, 5_000, 0);
+        ring.push(0x4030, 8_000, 10);
+        let immediate = ring.pop_with_light_wait(
+            4,
+            |_| false,
+            |t| t == 0x4000,
+            |t| t == 0x4030,
+        );
+        assert_eq!(immediate, 0x4000);
+        assert_eq!(ring.pop_with(60, |_| true), 0x4030);
     }
 }
