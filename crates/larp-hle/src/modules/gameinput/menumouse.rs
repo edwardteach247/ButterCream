@@ -12,20 +12,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 use super::{A, B, DOWN, LEFT_SHOULDER, PadState, RIGHT_SHOULDER, UP, X};
 
-/// `LARP_UI_MOUSE` (default ON in MnK/Auto mode; `0`/`off` disables non-map menu mouse).
-pub(super) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_UI_MOUSE").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        })
-    })
-}
-
 /// Active non-map menu mode (`UiMode::Menu` when in pause/frontend/shop menus and not on map/F10).
 pub(super) fn current_mode() -> UiMode {
-    if !enabled()
-        || !super::mouse::mnk_enabled()
+    if !super::mouse::mnk_enabled()
         || crate::settings::is_open()
         || crate::mapmouse::is_map_active()
     {

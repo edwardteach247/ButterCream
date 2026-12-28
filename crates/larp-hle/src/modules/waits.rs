@@ -349,14 +349,6 @@ pub(crate) mod pdata_stub {
     }
 }
 
-fn hires_sleep_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_HIRES_SLEEP")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    })
-}
-
 struct HiResTimer(windows_sys::Win32::Foundation::HANDLE);
 
 impl Drop for HiResTimer {
@@ -438,7 +430,7 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
         if place == MIXER_PACER_RET {
             super::audio::scheduling::mixer_pacer();
         }
-        if ms == 1 && hires_sleep_enabled() && sleep_half_ms() {
+        if ms == 1 && sleep_half_ms() {
             return;
         }
         unsafe { windows_sys::Win32::System::Threading::Sleep(ms) }

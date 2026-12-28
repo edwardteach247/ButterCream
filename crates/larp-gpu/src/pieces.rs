@@ -493,34 +493,9 @@ fn blake3_system(system: usize, len: usize) -> Option<[u8; 32]> {
     Some(*hasher.finalize().as_bytes())
 }
 
-#[cfg(test)]
-thread_local! {
-    static VRAM_DEDUP_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// `LARP_PIECES_VRAM_DEDUP=0` (1-release kill-switch, default ON):
-/// aliases overlapping immutable read-only `Kind::Placed` / `Kind::Other`
+/// Aliases overlapping immutable read-only `Kind::Placed` / `Kind::Other`
 /// buffer objects in the same `pager` block generation onto one VRAM master
 /// piece (`0` CPU `MEM_DECOMMIT` involvement, `0` extra upload bytes).
-#[inline]
-pub(crate) fn vram_dedup_enabled() -> bool {
-    #[cfg(test)]
-    if let Some(v) = VRAM_DEDUP_HERE.get() {
-        return v;
-    }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_PIECES_VRAM_DEDUP").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(
-            on,
-            "pieces: immutable MasterPiece VRAM interval deduplication (LARP_PIECES_VRAM_DEDUP)"
-        );
-        on
-    })
-}
-
 /// Only non-empty read-only `Kind::Placed` / `Kind::Other` buffers (never
 /// `VertexCopy`, never UAV `0x80`, never copy-destination `0x100` such as
 /// `0x104`/`0x108`) may share or be a dedup master. Read-only CBVs (`0x04`)
@@ -820,33 +795,21 @@ const fn piece_merge_enabled() -> bool {
     true
 }
 
-/// `LARP_PIECES_DIRECT` (`04-jaxe c3a9cd2d`, Wave 4D-1 / V3-4.5): places
-/// non-sparse piece buffers in CPU-visible ReBAR VRAM (`card_mapped_buffer_as`)
+/// Direct ReBAR VRAM piece placement (`04-jaxe c3a9cd2d`, Wave 4D-1 / V3-4.5):
+/// places non-sparse piece buffers in CPU-visible ReBAR VRAM (`card_mapped_buffer_as`)
 /// so initial uploads (`!overwrite`) write directly without staging + DMA copies.
 /// Auto-enabled on `>= 20 GiB` VRAM & `>= 20 GiB` RAM systems with ReBAR
-/// `GPU_UPLOAD` support; explicit `=1`/`=0` overrides.
+/// `GPU_UPLOAD` support.
 #[inline]
 fn pieces_direct_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = match std::env::var("LARP_PIECES_DIRECT")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("1" | "on" | "true" | "yes") => true,
-            Some("0" | "off" | "false" | "no") => false,
-            _ => {
-                let vram_ok = crate::host::host()
-                    .is_some_and(|h| h.gpu_upload_supported() && h.adapter_memory() >= (20 << 30));
-                let ram_ok = crate::host::total_physical_ram().is_some_and(|r| r >= (20 << 30));
-                vram_ok && ram_ok
-            }
-        };
+        let vram_ok = crate::host::host()
+            .is_some_and(|h| h.gpu_upload_supported() && h.adapter_memory() >= (20 << 30));
+        let ram_ok = crate::host::total_physical_ram().is_some_and(|r| r >= (20 << 30));
+        let on = vram_ok && ram_ok;
         if on {
-            tracing::info!("LARP_PIECES_DIRECT active: direct CPU-visible ReBAR VRAM piece writes enabled");
+            tracing::info!("pieces: direct CPU-visible ReBAR VRAM piece writes enabled");
         }
         on
     })
@@ -855,7 +818,7 @@ fn pieces_direct_enabled() -> bool {
 /// A buffer of pieces: a large one (its free units) or one of its own.
 struct Buffer {
     resource: ID3D12Resource,
-    /// Optional persistent CPU-visible VRAM mapping when `LARP_PIECES_DIRECT=1`.
+    /// Optional persistent CPU-visible VRAM mapping for direct ReBAR writes.
     mapped: Option<*mut u8>,
     /// The slots it takes.
     slots: u32,
@@ -2459,11 +2422,8 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let began = std::time::Instant::now();
     let kind = kind_of(vtable);
     record_piece_made_stage0(kind, bind);
-    let dedup_on = vram_dedup_enabled();
     // Query pager generation strictly BEFORE acquiring `STATE.write()` (zero lock inversion).
-    let pager_block_gen = if !dedup_on {
-        0
-    } else if !matches!(kind, Kind::Placed | Kind::Other) {
+    let pager_block_gen = if !matches!(kind, Kind::Placed | Kind::Other) {
         record_dedup_miss(&DEDUP_MISS_KIND);
         0
     } else if len == 0 || is_gpu_writable_bind(bind) {
@@ -2480,7 +2440,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     };
     // Stage A (`NS3-2.3`): compute fast sampled content signature outside `STATE`
     // (~15–50 ns; zero full-buffer read on unique buffers; excludes `Placed && bind==0x8`).
-    let quick = if dedup_on && pager_block_gen != 0 && is_content_dedup_eligible(kind, bind, len) {
+    let quick = if pager_block_gen != 0 && is_content_dedup_eligible(kind, bind, len) {
         quick_content_sig(system, len)
     } else {
         None
@@ -3485,7 +3445,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, refill: Option<u64>, 
         return true;
     }
     let at = refill.unwrap_or(0);
-    // `LARP_PIECES_DIRECT`: direct write into CPU-visible ReBAR VRAM backing.
+    // Direct write into CPU-visible ReBAR VRAM backing.
     if !overwrite && pieces_direct_enabled() {
         let g = state_read();
         if let Some(dst_ptr) = g.as_ref().and_then(|s| {
@@ -5344,12 +5304,6 @@ mod tests {
         s.unregister_master(42, 0x88000, 100);
         assert!(!s.has_live_gen_mismatch(43, base + 0x400, 0x2000));
         assert_eq!(s.try_alias_from_master(0xC103, 0x9, 42, base + 0x400, 0x2000), None);
-        // Kill-switch thread-local override.
-        VRAM_DEDUP_HERE.set(Some(false));
-        assert!(!vram_dedup_enabled());
-        VRAM_DEDUP_HERE.set(Some(true));
-        assert!(vram_dedup_enabled());
-        VRAM_DEDUP_HERE.set(None);
         // `bind=9` is NEVER eligible for CPU pager MEM_DECOMMIT.
         assert!(!is_gpu_only_decommit_bind(9));
     }
