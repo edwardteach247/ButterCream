@@ -827,19 +827,131 @@ fn unused_save_path(base: &Path, suffix: &str) -> std::io::Result<PathBuf> {
     Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
+/// Parses the version number from a primary (`v<N>.new`) or numbered fallback
+/// (`v<N>.<attempt>.new`) staging directory name.
+fn staging_version(file: &str) -> Option<u64> {
+    let stem = file.strip_suffix(".new")?;
+    if let Some(n) = version_number(stem) {
+        return Some(n);
+    }
+    let (ver, attempt) = stem.rsplit_once('.')?;
+    if !attempt.is_empty() && attempt.bytes().all(|b| b.is_ascii_digit()) {
+        version_number(ver)
+    } else {
+        None
+    }
+}
+
 /// Matches both primary (`v<N>.new`) and numbered fallback (`v<N>.<attempt>.new`) staging dirs.
 fn is_staging_dir(file: &str) -> bool {
-    let Some(stem) = file.strip_suffix(".new") else {
+    staging_version(file).is_some()
+}
+
+/// Matches a quarantined all-corrupt container directory (`<container>.damaged<N>`).
+fn is_damaged_dir(file: &str) -> bool {
+    let Some((base, num)) = file.rsplit_once(".damaged") else {
         return false;
     };
-    if version_number(stem).is_some() {
-        return true;
+    is_container_dir(base) && !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Renames an unlocked, fully corrupt container directory aside to
+/// `<slot>.damaged<N>` without ever deleting user save data (`[CLEAN-ROOM]`).
+fn quarantine_damaged_slot(dir: &Path) -> Option<PathBuf> {
+    let mut target = None;
+    for n in 1..=u32::MAX {
+        let candidate = append_suffix(dir, &format!("damaged{n}"));
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                target = Some(candidate);
+                break;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    %e,
+                    "game save: could not pick .damaged<N> quarantine path; leaving slot in place"
+                );
+                return None;
+            }
+        }
     }
-    stem.rsplit_once('.').is_some_and(|(ver, attempt)| {
-        version_number(ver).is_some()
-            && !attempt.is_empty()
-            && attempt.bytes().all(|b| b.is_ascii_digit())
-    })
+    let target = target?;
+    match std::fs::rename(dir, &target) {
+        Ok(()) => {
+            tracing::warn!(
+                from = %dir.display(),
+                to = %target.display(),
+                "game save: all versions unreadable; renamed unlocked slot aside to .damaged<N> (never deleted)"
+            );
+            Some(target)
+        }
+        Err(e) => {
+            tracing::warn!(
+                dir = %dir.display(),
+                %e,
+                "game save: all versions unreadable, but could not rename slot aside to .damaged<N>; left in place"
+            );
+            None
+        }
+    }
+}
+
+/// Validates that `path` holds a complete, name-matching save version (manifest,
+/// blob-count sentinel, and every numbered blob file). Staging-dir rescues
+/// pass `require_blob_count = true` so pre-sentinel partial writes are rejected.
+fn validate_version_dir(
+    dir: &Path,
+    path: &Path,
+    waits: &[u64],
+    require_blob_count: bool,
+) -> std::io::Result<Option<(String, String, Vec<String>, Vec<u64>)>> {
+    let manifest = match retry_transient_fs_with_waits(waits, || std::fs::read(path.join(MANIFEST))) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let Some(mut names) = parse_manifest(&manifest) else {
+        return Ok(None);
+    };
+    let blobs = names.split_off(2);
+    let Ok([name, display]) = <[String; 2]>::try_from(names) else {
+        return Ok(None);
+    };
+    // A manifest truncated at a string boundary can still parse with fewer blob
+    // names whose files exist; `blobs` (written before `manifest`, `#5264`)
+    // catches torn manifests while leaving older pre-sentinel committed saves readable.
+    match retry_transient_fs_with_waits(waits, || std::fs::read(path.join(BLOB_COUNT))) {
+        Ok(count) if count == (blobs.len() as u32).to_le_bytes() => {}
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !require_blob_count => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let expected = container_dir(Path::new(""), &name);
+    if !dir
+        .file_name()
+        .zip(expected.file_name())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    {
+        return Ok(None);
+    }
+    // Check every blob file even if one is missing so an access error still fails closed (`#246`).
+    let mut blob_sizes = Vec::with_capacity(blobs.len());
+    let mut complete = true;
+    for b in 0..blobs.len() {
+        match retry_transient_fs_with_waits(waits, || std::fs::metadata(path.join(b.to_string()))) {
+            Ok(m) if m.is_file() => blob_sizes.push(m.len()),
+            Ok(_) => complete = false,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => complete = false,
+            Err(e) => return Err(e),
+        }
+    }
+    if !complete || blob_sizes.len() != blobs.len() {
+        return Ok(None);
+    }
+    Ok(Some((name, display, blobs, blob_sizes)))
 }
 
 /// Matches both primary (`<container>.gone`) and numbered fallback (`<container>.<attempt>.gone`) dirs.
@@ -874,6 +986,7 @@ fn current_inner(
 ) -> std::io::Result<Option<Version>> {
     let waits: &[u64] = if retry { &TRANSIENT_FS_WAITS_MS } else { &[] };
     let mut committed = Vec::new();
+    let mut staged = Vec::new();
     let mut highest = 0;
     for entry in retry_transient_fs_with_waits(waits, || std::fs::read_dir(dir))? {
         let entry = entry?;
@@ -889,50 +1002,97 @@ fn current_inner(
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
-        } else if is_staging_dir(&file) {
-            schedule_delete_dir(&entry.path());
+        } else if let Some(sv) = staging_version(&file) {
+            staged.push((sv, entry.path()));
         } else if is_version_trash_dir(&file) {
             enqueue_existing_trash_dir(entry.path());
         }
     }
     committed.sort_unstable_by(|a, b| b.cmp(a));
-    for (i, number) in committed.iter().enumerate() {
+    let mut found_committed: Option<(usize, u64, Version)> = None;
+    for (i, &number) in committed.iter().enumerate() {
         let path = dir.join(format!("v{number}"));
-        let manifest = match retry_transient_fs_with_waits(waits, || std::fs::read(path.join(MANIFEST))) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        let Some(mut names) = parse_manifest(&manifest) else { continue };
-        let blobs = names.split_off(2);
-        let Ok([name, display]) = <[String; 2]>::try_from(names) else { continue };
-        // A manifest truncated at a string boundary can still parse with fewer blob
-        // names whose files exist; `blobs` (written before `manifest`, `#5264`)
-        // catches torn manifests while leaving older pre-sentinel saves readable.
-        match retry_transient_fs_with_waits(waits, || std::fs::read(path.join(BLOB_COUNT))) {
-            Ok(count) if count == (blobs.len() as u32).to_le_bytes() => {}
-            Ok(_) => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        if let Some((name, display, blobs, blob_sizes)) =
+            validate_version_dir(dir, &path, waits, false)?
+        {
+            found_committed = Some((
+                i,
+                number,
+                Version { dir: path, highest, name, display, blobs, blob_sizes },
+            ));
+            break;
         }
-        let expected = container_dir(Path::new(""), &name);
-        if !dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
-            continue;
-        }
-        // Check every blob file even if one is missing so an access error still fails closed (`#246`).
-        let mut blob_sizes = Vec::with_capacity(blobs.len());
-        let mut complete = true;
-        for b in 0..blobs.len() {
-            match retry_transient_fs_with_waits(waits, || std::fs::metadata(path.join(b.to_string()))) {
-                Ok(m) if m.is_file() => blob_sizes.push(m.len()),
-                Ok(_) => complete = false,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => complete = false,
-                Err(e) => return Err(e),
+    }
+
+    // `[CLEAN-ROOM]` Rescue the newest intact staged `v<N>.new` (with valid manifest,
+    // matching blob-count sentinel, and all blob files) before discarding leftover
+    // staging directories, so a crash right before the final rename never loses a save.
+    staged.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let min_rescue = found_committed.as_ref().map(|(_, n, _)| *n);
+    let mut rescued: Option<Version> = None;
+    let mut stale_stages = Vec::new();
+    for (sv, spath) in staged {
+        if rescued.is_none() && min_rescue.is_none_or(|best| sv > best) {
+            match validate_version_dir(dir, &spath, waits, true) {
+                Ok(Some((name, display, blobs, blob_sizes))) => {
+                    let preferred = dir.join(format!("v{sv}"));
+                    let target_num = match std::fs::symlink_metadata(&preferred) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(sv),
+                        Ok(_) => highest.checked_add(1),
+                        Err(_) => None,
+                    };
+                    if let Some(num) = target_num {
+                        let target = dir.join(format!("v{num}"));
+                        match retry_transient_fs_with_waits(waits, || std::fs::rename(&spath, &target)) {
+                            Ok(()) => {
+                                highest = highest.max(num);
+                                tracing::info!(
+                                    from = %spath.display(),
+                                    to = %target.display(),
+                                    previous = ?min_rescue,
+                                    "game save: rescued intact staged version"
+                                );
+                                rescued = Some(Version {
+                                    dir: target,
+                                    highest,
+                                    name,
+                                    display,
+                                    blobs,
+                                    blob_sizes,
+                                });
+                                continue;
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    path = %spath.display(),
+                                    %e,
+                                    "game save: intact staged version could not be renamed; leaving in place"
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    // Could not allocate a non-colliding version dir right now; keep staged save intact.
+                    continue;
+                }
+                Ok(None) => stale_stages.push(spath),
+                Err(_) => {
+                    // Temporarily unreadable staging folder: leave in place instead of deleting or hiding a healthy committed save.
+                }
             }
+        } else {
+            stale_stages.push(spath);
         }
-        if !complete || blob_sizes.len() != blobs.len() {
-            continue;
-        }
+    }
+    for stale in stale_stages {
+        schedule_delete_dir(&stale);
+    }
+
+    if let Some(mut v) = rescued {
+        v.highest = highest;
+        return Ok(Some(v));
+    }
+    if let Some((i, _, v)) = found_committed {
         let began = began_map
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -950,7 +1110,7 @@ fn current_inner(
                 let _ = std::fs::remove_dir(&old);
             }
         }
-        return Ok(Some(Version { dir: path, highest, name, display, blobs, blob_sizes }));
+        return Ok(Some(v));
     }
     if highest == 0 {
         Ok(None)
@@ -1167,8 +1327,8 @@ fn scan_result_with(
             schedule_delete_dir(&path);
         } else if is_root_trash_dir(&file) {
             enqueue_existing_trash_dir(path);
-        } else if file.contains(".migrated-") {
-            // Converted old-layout folder preserved as a backup.
+        } else if file.contains(".migrated-") || is_damaged_dir(&file) {
+            // Converted old-layout and quarantined all-corrupt folders preserved as backups.
         } else if file.contains('~') {
             if let Some((checked_dir, version)) = checked
                 && checked_dir == path
@@ -1212,6 +1372,13 @@ fn scan_result_with(
                     scan.skipped.push((file, Skip::NoVersion));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    if quarantined {
+                        out_of_reach
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&path);
+                    }
+                    quarantine_damaged_slot(&path);
                     scan.skipped.push((file, Skip::NoWholeVersion));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -2937,6 +3104,72 @@ mod read_tests {
         assert!(dir.join("v2").join("0").is_file(), "foreign older version preserved");
         assert!(!dir.join("v3").exists(), "empty leftover directory removed");
         assert!(dir.join("v4").is_dir(), "latest version kept");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn intact_newer_staging_dir_is_rescued_and_corrupt_slot_moves_to_damaged() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "larp-xgamesave-rescue-{}-{unique}",
+            std::process::id()
+        ));
+
+        // 1. Intact `v2.new` newer than committed `v1` is promoted to `v2` before cleanup.
+        let rescued_dir = container_dir(&root, "RescuedSlot");
+        commit(&rescued_dir, 1, "RescuedSlot", "One", &[("s", Source::Data(b"v1"))]).unwrap();
+        let stage = rescued_dir.join("v2.new");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("0"), b"v2-rescued").unwrap();
+        std::fs::write(stage.join(BLOB_COUNT), &1u32.to_le_bytes()).unwrap();
+        std::fs::write(stage.join(MANIFEST), manifest("RescuedSlot", "Two", &["s"])).unwrap();
+        // Incomplete `v3.new` missing `BLOB_COUNT` must NOT be rescued and must be discarded.
+        let partial = rescued_dir.join("v3.new");
+        std::fs::create_dir_all(&partial).unwrap();
+        std::fs::write(partial.join("0"), b"partial").unwrap();
+        std::fs::write(partial.join(MANIFEST), manifest("RescuedSlot", "Three", &["s"])).unwrap();
+
+        let v = current(&rescued_dir).unwrap().unwrap();
+        assert_eq!(v.highest, 2);
+        assert_eq!(v.display, "Two");
+        assert_eq!(
+            read(&Container { dir: rescued_dir.clone(), name: "RescuedSlot".into() }, None).unwrap(),
+            vec![("s".to_owned(), b"v2-rescued".to_vec())]
+        );
+        assert!(rescued_dir.join("v2").is_dir());
+        assert!(!stage.exists());
+        assert!(!partial.exists());
+
+        // 2. Corrupt slot with no valid version or intact staging dir is renamed to `.damaged<N>`.
+        let bad_dir = container_dir(&root, "BrokenSlot");
+        std::fs::create_dir_all(bad_dir.join("v1")).unwrap();
+        std::fs::write(bad_dir.join("v1").join(MANIFEST), b"corrupt").unwrap();
+        let existing_damaged = append_suffix(&bad_dir, "damaged1");
+        std::fs::create_dir_all(&existing_damaged).unwrap();
+        std::fs::write(existing_damaged.join("keep"), b"prior").unwrap();
+
+        let oor = Mutex::new(BTreeSet::new());
+        let scan = scan_result_with(&root, false, None, &oor).unwrap();
+        assert_eq!(scan.found.len(), 1);
+        assert_eq!(scan.found[0].name, "RescuedSlot");
+        assert!(!bad_dir.exists(), "all-corrupt unlocked slot must be moved aside");
+        assert!(existing_damaged.join("keep").is_file(), "existing .damaged1 preserved");
+        let moved = append_suffix(&bad_dir, "damaged2");
+        assert_eq!(
+            std::fs::read(moved.join("v1").join(MANIFEST)).unwrap(),
+            b"corrupt"
+        );
+        assert!(is_damaged_dir(&moved.file_name().unwrap().to_string_lossy()));
+        assert!(!is_damaged_dir("random.damaged1"));
+
+        // Rescanning ignores `.damaged<N>` backup directories without re-reporting them.
+        let rescan = scan_result_with(&root, false, None, &oor).unwrap();
+        assert_eq!(rescan.found.len(), 1);
+        assert!(rescan.skipped.is_empty());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
