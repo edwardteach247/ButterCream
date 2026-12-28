@@ -615,7 +615,7 @@ where
 }
 
 fn publish_staging(tmp: &Path, path: &Path, replace: bool) -> std::io::Result<()> {
-    publish_staging_with(tmp, path, replace, std::fs::rename, std::thread::sleep)
+    publish_staging_with(tmp, path, replace, |from, to| std::fs::rename(from, to), std::thread::sleep)
 }
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
