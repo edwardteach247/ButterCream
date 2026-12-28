@@ -9,6 +9,7 @@ const MAX_BATCH_CULL_INDIRECT_COUNT: u32 = 65_535;
 /// Hard safety ceiling preventing uninitialized/corrupted `u32::MAX` indirect counts.
 const MAX_GENERAL_INDIRECT_COUNT: u32 = 262_144;
 
+#[cfg(feature = "diagnostics")]
 static INDIRECT_GUARD_CHECKED: AtomicU64 = AtomicU64::new(0);
 static INDIRECT_GUARD_CLAMPED: AtomicU64 = AtomicU64::new(0);
 static INDIRECT_GUARD_DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -47,8 +48,12 @@ pub(super) fn indirect_guard_enabled() -> bool {
 #[inline]
 #[allow(dead_code)]
 pub(crate) fn indirect_guard_stats() -> (u64, u64, u64) {
+    #[cfg(feature = "diagnostics")]
+    let checked = INDIRECT_GUARD_CHECKED.load(Ordering::Relaxed);
+    #[cfg(not(feature = "diagnostics"))]
+    let checked = 0;
     (
-        INDIRECT_GUARD_CHECKED.load(Ordering::Relaxed),
+        checked,
         INDIRECT_GUARD_CLAMPED.load(Ordering::Relaxed),
         INDIRECT_GUARD_DROPPED.load(Ordering::Relaxed),
     )
@@ -596,10 +601,11 @@ impl State {
         {
             self.flush_mdei(list);
         }
-        if kind == DISPATCH && !crate::rt::active() && self.maybe_skip_sky_miss_cold(list, p) {
+        let rt_active = crate::rt::active();
+        if kind == DISPATCH && !rt_active && self.maybe_skip_sky_miss_cold(list, p) {
             return IndirectOutcome::Dropped;
         }
-        if kind == DISPATCH && !crate::rt::active() && self.rt_off_fog_skip(p) {
+        if kind == DISPATCH && !rt_active && self.rt_off_fog_skip(p) {
             return IndirectOutcome::Dropped;
         }
         if kind == DISPATCH {
@@ -715,7 +721,7 @@ impl State {
         // dispatch even if `LARP_INDIRECT_GUARD=0` so stale args cannot cause a 4B-group TDR.
         let missing_compute_guard = crate::indirect::missing_compute_guard_active();
         let guard_on = indirect_guard_enabled() || missing_compute_guard;
-        let is_cull_guard = self.cull_chain_dispatched || is_cull_chain_pipeline(p);
+        let is_cull_guard = guard_on && (self.cull_chain_dispatched || is_cull_chain_pipeline(p));
         let (max, guard_clamped) = clamp_indirect_max_count(
             guard_on,
             kind,
@@ -725,6 +731,7 @@ impl State {
             is_cull_guard,
         );
         if guard_on {
+            #[cfg(feature = "diagnostics")]
             INDIRECT_GUARD_CHECKED.fetch_add(1, Ordering::Relaxed);
             if guard_clamped {
                 let n = INDIRECT_GUARD_CLAMPED.fetch_add(1, Ordering::Relaxed) + 1;
@@ -761,6 +768,10 @@ impl State {
         };
         #[cfg(not(feature = "diagnostics"))]
         let _ = exempt;
+        // Lazy per-call cache avoids repeated `Acquire` loads of `HOST_PTR` without
+        // forcing `host_init()` on early-return or test paths.
+        let mut host_cache = None;
+        let mut get_host = || *host_cache.get_or_insert_with(crate::host::host);
         // Keep owned scratch resource alive only on the rare clamped/split/expanded path;
         // unclamped calls borrow `args.buffer` (already kept by `list.hold_copy`).
         let ser_indirect_ready = kind == DISPATCH
@@ -773,7 +784,7 @@ impl State {
             && p.ser.is_some()
             && crate::shader_replace::rt_ser_enabled()
             && (crate::rt::indirect_rays::IndirectRaysConverter::is_ready()
-                || crate::host::host().is_some_and(|h| {
+                || get_host().is_some_and(|h| {
                     crate::rt::indirect_rays::IndirectRaysConverter::get_or_init(&h.device).is_some()
                 }));
         let legacy_mesh_corner = matches!(kind, MESH | MESH_X)
@@ -851,6 +862,8 @@ impl State {
             _ => 0,
         };
         let mut corner_mdei = false;
+        let mut cached_quad: Option<Quad> = None;
+        let mut corner_gather_ready: Option<bool> = None;
         let (owned_bounded, bounded_raw, at, exec_kind, exec_stride, ran_compute, ser_converted) = if let crate::legacy::MeshExec::CornerVs { vertices_per_group } = p.mesh_exec
             && matches!(kind, MESH | MESH_X)
         {
@@ -882,6 +895,9 @@ impl State {
                     quad_resolved = true;
                 }
             }
+            if self.quad_mask.is_some() && !quad_resolved {
+                cached_quad = Some(quad_class);
+            }
             let quad_blocks_mdei = self.quad_mask.is_some()
                 && !quad_resolved
                 && (!crate::indirect::mdei_quad_whole_enabled()
@@ -903,7 +919,11 @@ impl State {
                 diag_capture,
                 !p.mesh && fsr_reactive_active(),
                 crate::indirect::mdei_corner_uav_inline_enabled(),
-            ) && crate::indirect::corner_mdei_gather_ready();
+            ) && {
+                let ready = crate::indirect::corner_mdei_gather_ready();
+                corner_gather_ready = Some(ready);
+                ready
+            };
             if corner_mdei {
                 if p.any_uav_writes || p.any_stores {
                     crate::indirect::note_corner_mdei_uav_admitted();
@@ -939,7 +959,9 @@ impl State {
                         crate::indirect::note_corner_quad_pixels(pixels, partial);
                     }
                     crate::indirect::CornerMdeiReject::QuadMask
-                } else if !crate::indirect::corner_mdei_gather_ready() {
+                } else if !corner_gather_ready
+                    .unwrap_or_else(crate::indirect::corner_mdei_gather_ready)
+                {
                     crate::indirect::CornerMdeiReject::GatherNotReady
                 } else {
                     crate::indirect::CornerMdeiReject::Other
@@ -1017,7 +1039,7 @@ impl State {
             };
             sig.as_raw()
         } else if ser_converted {
-            let Some(conv) = crate::host::host()
+            let Some(conv) = get_host()
                 .and_then(|h| crate::rt::indirect_rays::IndirectRaysConverter::get_or_init(&h.device))
             else {
                 why("indirect SER converter unavailable");
@@ -1063,7 +1085,7 @@ impl State {
             && (self.quad_mask.is_none()
                 || (corner_mdei && quad_resolved)
                 || (crate::indirect::mdei_quad_whole_enabled()
-                    && matches!(self.quad_class(p), Quad::Whole)))
+                    && matches!(cached_quad.unwrap_or_else(|| self.quad_class(p)), Quad::Whole)))
             && self.upload_blocks.is_empty()
             && !diag_capture
             && at.is_multiple_of(4)
@@ -1072,7 +1094,7 @@ impl State {
         let is_native_mesh = !is_compute && p.mesh && !corner_mdei;
         let is_amd = mdei_pre_vendor_ok
             && is_native_mesh
-            && crate::host::host().is_some_and(|h| h.is_amd());
+            && get_host().is_some_and(|h| h.is_amd());
         let amd_mesh_mdei = is_amd && crate::indirect::amd_mesh_mdei_enabled();
         let fsr_mesh_ok = mdei_fsr_and_mesh_allowed(
             is_compute,
@@ -1092,7 +1114,7 @@ impl State {
                     && !p.post_temporal_barrier
                     && !p.rt_gather_primary_far
                     && !p.rt_gather_irradiance_far
-                    && !(!crate::rt::active() && p.rt_off_post_dispatch)
+                    && !(!rt_active && p.rt_off_post_dispatch)
                     && !(crate::barriers::exposure_wait_active()
                         && p.stages.iter().any(|s| s.shader.hash.eq_ignore_ascii_case("214cae4f6e1ef745")))
                     && rr_guard.0.is_none()));
@@ -1214,7 +1236,7 @@ impl State {
                 && !p.window_visibility_barrier
                 && matches!(exec_kind, DRAW | INDEXED)
                 && if corner_mdei {
-                    crate::indirect::corner_mdei_gather_ready()
+                    corner_gather_ready.unwrap_or_else(crate::indirect::corner_mdei_gather_ready)
                 } else {
                     crate::indirect::mdei_gather_ready()
                 }
