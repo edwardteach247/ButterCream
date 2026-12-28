@@ -5786,10 +5786,13 @@ fn view_object_addr(view: &View) -> u64 {
         let _ = index;
     }
 
-    /// Prefetches `made[index]`, `is_registry_tex[word]`, `handle`, and the
-    /// record seqlock stripe before `make_from_with` locks `made_locks`.
+    /// Prefetches `made[index]`, `is_registry_tex[word]`, `indirection[index]`,
+    /// `handle`, and the record seqlock stripe before `make_from_with` locks `made_locks`.
     #[inline(always)]
     fn prefetch_make_from_slot(&self, index: u32, handle: u64) {
+        if let Some(ind) = self.indirection.as_ref() {
+            ind.prefetch_lookup(index);
+        }
         #[cfg(target_arch = "x86_64")]
         if (index as usize) < self.made.len() {
             // SAFETY: `_mm_prefetch` is a non-faulting hint; `index < self.made.len()`.

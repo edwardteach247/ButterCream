@@ -243,7 +243,6 @@ impl IndirectionTable {
 
     /// Prefetches `virt_to_phys[virt]` into L1D ahead of a subsequent
     /// [`Self::lookup`] call. Non-faulting hint; zero OOB pointer arithmetic.
-    #[allow(dead_code)] // Remove once wired into descriptor/host.rs prefetch_make_from_slot
     #[inline(always)]
     pub(crate) fn prefetch_lookup(&self, virt: u32) {
         #[cfg(target_arch = "x86_64")]
