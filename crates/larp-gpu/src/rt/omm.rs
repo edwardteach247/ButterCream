@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -1251,6 +1251,18 @@ pub(crate) mod tier0 {
                 super::BAKE_COUNTS
                     .tier0_guard_blocked
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let policy = match outcome {
+                    Tier0Outcome::SkipShadowCard => OmmHitRecordPolicy::ProjectedShadowCard,
+                    _ => OmmHitRecordPolicy::ForceUnknownTransparent,
+                };
+                super::log_tier0_guard_blocked_once(
+                    &super::TIER0_PROMO_GUARD_SAMPLES,
+                    "apply_promotion",
+                    0,
+                    0,
+                    hit_flags,
+                    policy,
+                );
             }
             Tier0Outcome::Disabled => {}
         }
@@ -1896,6 +1908,10 @@ struct BakeCounts {
     hitrec_table_captured: AtomicU64,
     hitrec_resolved: AtomicU64,
     hitrec_rejected_flags: AtomicU64,
+    hitrec_rej_flags0: AtomicU64,
+    hitrec_rej_flags1: AtomicU64,
+    hitrec_rej_thresh: AtomicU64,
+    hitrec_rej_classify: AtomicU64,
     hitrec_missing_view: AtomicU64,
     hitrec_needs_uv_xform: AtomicU64,
 }
@@ -1928,6 +1944,10 @@ static BAKE_COUNTS: BakeCounts = BakeCounts {
     hitrec_table_captured: AtomicU64::new(0),
     hitrec_resolved: AtomicU64::new(0),
     hitrec_rejected_flags: AtomicU64::new(0),
+    hitrec_rej_flags0: AtomicU64::new(0),
+    hitrec_rej_flags1: AtomicU64::new(0),
+    hitrec_rej_thresh: AtomicU64::new(0),
+    hitrec_rej_classify: AtomicU64::new(0),
     hitrec_missing_view: AtomicU64::new(0),
     hitrec_needs_uv_xform: AtomicU64::new(0),
 };
@@ -2068,6 +2088,18 @@ pub(crate) fn hitrec_stage0_counts() -> (u64, u64, u64, u64, u64) {
         BAKE_COUNTS.hitrec_rejected_flags.load(Ordering::Relaxed),
         BAKE_COUNTS.hitrec_missing_view.load(Ordering::Relaxed),
         BAKE_COUNTS.hitrec_needs_uv_xform.load(Ordering::Relaxed),
+    )
+}
+
+/// Snapshot of the 4 mutually-exclusive `omm_hitrec_rejected_flags` sub-counters:
+/// `(rej_flags0, rej_flags1, rej_thresh, rej_classify)`.
+#[inline]
+pub(crate) fn hitrec_reject_split_counts() -> (u64, u64, u64, u64) {
+    (
+        BAKE_COUNTS.hitrec_rej_flags0.load(Ordering::Relaxed),
+        BAKE_COUNTS.hitrec_rej_flags1.load(Ordering::Relaxed),
+        BAKE_COUNTS.hitrec_rej_thresh.load(Ordering::Relaxed),
+        BAKE_COUNTS.hitrec_rej_classify.load(Ordering::Relaxed),
     )
 }
 
@@ -2349,6 +2381,9 @@ static HITREC_LAST_TABLE_VA: AtomicU64 = AtomicU64::new(0);
 static HITREC_LAST_TABLE_LEN: AtomicU64 = AtomicU64::new(0);
 static HITREC_LAST_HEAP_START: AtomicU64 = AtomicU64::new(0);
 static HITREC_XFORM_SAMPLES: AtomicUsize = AtomicUsize::new(0);
+static HITREC_REJ_SAMPLES: AtomicU32 = AtomicU32::new(0);
+static TIER0_GUARD_SAMPLES: AtomicU32 = AtomicU32::new(0);
+static TIER0_PROMO_GUARD_SAMPLES: AtomicU32 = AtomicU32::new(0);
 
 /// Captures RAGE's 116-byte `grcRtHitRecord` table SRV range and the bound title
 /// view-heap geometry (pure value + COM ref — never retains a raw `Heap` pointer).
@@ -2539,6 +2574,131 @@ fn log_hitrec_xform_sample_once(dest: u64, geom: u32, rec: &HitRecord, hdr: &Raw
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HitRecRejectReason {
+    Flags0,
+    Flags1,
+    Threshold,
+    Classify,
+}
+
+impl HitRecRejectReason {
+    #[inline]
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Flags0 => "rej_flags0",
+            Self::Flags1 => "rej_flags1",
+            Self::Threshold => "rej_thresh",
+            Self::Classify => "rej_classify",
+        }
+    }
+}
+
+/// Evaluates the 4 mutually-exclusive `resolve_hit_record_alpha_source` reject
+/// conditions in priority order so `rej_flags0 + rej_flags1 + rej_thresh +
+/// rej_classify == hitrec_rejected_flags`.
+#[inline]
+const fn classify_hitrec_reject(rec: &HitRecord) -> Option<HitRecRejectReason> {
+    if (rec.flags0 & HIT_RECORD_REJECT_FLAGS0_MASK) != 0 {
+        Some(HitRecRejectReason::Flags0)
+    } else if (rec.flags1 & HIT_RECORD_FLAG1_SHADOW_CARD) != 0 {
+        Some(HitRecRejectReason::Flags1)
+    } else if !rec.has_unit_interval_threshold() {
+        Some(HitRecRejectReason::Threshold)
+    } else if !matches!(classify_hit_record(rec.flags()), OmmHitRecordPolicy::Allow) {
+        Some(HitRecRejectReason::Classify)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn record_hitrec_reject(reason: HitRecRejectReason) {
+    BAKE_COUNTS.hitrec_rejected_flags.fetch_add(1, Ordering::Relaxed);
+    match reason {
+        HitRecRejectReason::Flags0 => BAKE_COUNTS.hitrec_rej_flags0.fetch_add(1, Ordering::Relaxed),
+        HitRecRejectReason::Flags1 => BAKE_COUNTS.hitrec_rej_flags1.fetch_add(1, Ordering::Relaxed),
+        HitRecRejectReason::Threshold => BAKE_COUNTS.hitrec_rej_thresh.fetch_add(1, Ordering::Relaxed),
+        HitRecRejectReason::Classify => BAKE_COUNTS.hitrec_rej_classify.fetch_add(1, Ordering::Relaxed),
+    };
+}
+
+#[cold]
+#[inline(never)]
+fn log_hitrec_reject_sample_once(
+    dest: u64,
+    geom: u32,
+    contrib: u32,
+    rec_idx: u32,
+    rec: &HitRecord,
+    reason: HitRecRejectReason,
+) {
+    if HITREC_REJ_SAMPLES.load(Ordering::Relaxed) >= 8 {
+        return;
+    }
+    let sample = HITREC_REJ_SAMPLES.fetch_add(1, Ordering::Relaxed);
+    if sample >= 8 {
+        return;
+    }
+    tracing::info!(
+        sample,
+        dest = format_args!("{dest:#x}"),
+        geom,
+        contrib,
+        rec_idx,
+        flags0 = format_args!("{:#x}", rec.flags0),
+        flags1 = format_args!("{:#x}", rec.flags1),
+        thresh = rec.alpha_threshold,
+        uv_slot = rec.uv_slot,
+        tex_slot = rec.tex_slot,
+        mask_reason = reason.as_str(),
+        "rt::omm: grcRtHitRecord rejected (fail-closed)"
+    );
+}
+
+#[inline]
+const fn tier0_guard_reason(flags: HitRecordFlags) -> &'static str {
+    if (flags.flags1 & HIT_RECORD_SHADOW_CARD_FLAGS1_BIT) != 0 {
+        "flags1_shadow_card"
+    } else if (flags.flags0 & HIT_RECORD_SHADOW_CARD_FLAGS0_MASK) != 0 {
+        "flags0_shadow_card"
+    } else if is_class3_transparent(flags) {
+        "class3_transparent"
+    } else {
+        "allow"
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn log_tier0_guard_blocked_once(
+    counter: &AtomicU32,
+    site: &'static str,
+    dest: u64,
+    geom: u32,
+    flags: HitRecordFlags,
+    classify: OmmHitRecordPolicy,
+) {
+    if counter.load(Ordering::Relaxed) >= 4 {
+        return;
+    }
+    let sample = counter.fetch_add(1, Ordering::Relaxed);
+    if sample >= 4 {
+        return;
+    }
+    tracing::info!(
+        sample,
+        site,
+        dest = format_args!("{dest:#x}"),
+        geom,
+        flags0 = format_args!("{:#x}", flags.flags0),
+        flags1 = format_args!("{:#x}", flags.flags1),
+        classify = ?classify,
+        reason = tier0_guard_reason(flags),
+        "rt::omm: tier0_guard_blocked"
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn hitrec_source_generation(
     uv_gpu_va: u64,
@@ -2613,11 +2773,9 @@ pub(crate) fn resolve_hit_record_alpha_source(
         return HitRecResolve::MissingView;
     };
     let rec_flags = rec.flags();
-    if rec.is_rejected_flags()
-        || !rec.has_unit_interval_threshold()
-        || classify_hit_record(rec_flags) != OmmHitRecordPolicy::Allow
-    {
-        BAKE_COUNTS.hitrec_rejected_flags.fetch_add(1, Ordering::Relaxed);
+    if let Some(reason) = classify_hitrec_reject(&rec) {
+        record_hitrec_reject(reason);
+        log_hitrec_reject_sample_once(dest, geometry_index, contrib, rec_idx, &rec, reason);
         return HitRecResolve::RejectedFlags(rec_flags);
     }
     if rec.uv_slot == 0 || rec.tex_slot == 0 {
@@ -4815,11 +4973,20 @@ pub(crate) fn prepare_pending(
 
         let mut aligned_source = source;
         let hit_flags = hit_record_flags_for(dest, geom.geometry_index, aligned_source.uv_gpu_va);
-        if classify_hit_record(hit_flags) != OmmHitRecordPolicy::Allow {
+        let hit_policy = classify_hit_record(hit_flags);
+        if hit_policy != OmmHitRecordPolicy::Allow {
             // Fail closed: Class-3 transparent and projected shadow cards must never
             // be falsely baked as opaque by the shipped unguarded bake shader.
             // Leaving the geometry non-opaque keeps hardware alpha-test evaluation exact.
             BAKE_COUNTS.tier0_guard_blocked.fetch_add(1, Ordering::Relaxed);
+            log_tier0_guard_blocked_once(
+                &TIER0_GUARD_SAMPLES,
+                "bake_dispatch",
+                dest,
+                geom.geometry_index,
+                hit_flags,
+                hit_policy,
+            );
             continue;
         }
         aligned_source.uv_gpu_va = aligned_uv_va;
@@ -5355,9 +5522,10 @@ pub(crate) fn summary() -> String {
     let tier0_hit_records_synced = tier0_hit_records_synced();
     let (m_chk, m_hit, m_no_src, m_span_uv, m_guard, m_fit, m_enrolled) = match_stage0_counts();
     let (hr_cap, hr_res, hr_rej, hr_miss, hr_xform) = hitrec_stage0_counts();
+    let (rej_flags0, rej_flags1, rej_thresh, rej_classify) = hitrec_reject_split_counts();
     let ld = tier0_leaf_diag();
     format!(
-        "omm_format={} omm_sources={total} (ia={ia} mesh={mesh} bindless={bindless}) omm_linked={} omm_bake_dispatched={} omm_bake_cached={} omm_bake_failed={} omm_deferred_rebuilds={} omm_hitrec_table_captured={hr_cap} omm_hitrec_resolved={hr_res} omm_hitrec_rejected_flags={hr_rej} omm_hitrec_missing_view={hr_miss} omm_hitrec_needs_uv_xform={hr_xform} omm_match_checked={m_chk} omm_match_hit={m_hit} omm_match_miss_no_source={m_no_src} omm_match_miss_span_uv={m_span_uv} omm_match_miss_guard={m_guard} omm_match_miss_fit={m_fit} omm_rehydrate_enrolled={m_enrolled} mixed_geoms={} per_tri_omm_built={} tier0_checked={tier0_checked} tier0_promoted={tier0_promoted} tier0_geom_promoted={tier0_promoted} tier0_hit_records_synced={tier0_hit_records_synced} tier0_non_opaque_kept={tier0_kept_non_opaque} tier0_kept_non_opaque={tier0_kept_non_opaque} tier0_guard_blocked={tier0_guard_blocked} tier0_leaf_scanned={} tier0_leaf_bits={:?} tier0_leaf_geoms=(zero={},all_op={},all_non={},mixed={},oob_gi={})",
+        "omm_format={} omm_sources={total} (ia={ia} mesh={mesh} bindless={bindless}) omm_linked={} omm_bake_dispatched={} omm_bake_cached={} omm_bake_failed={} omm_deferred_rebuilds={} omm_hitrec_table_captured={hr_cap} omm_hitrec_resolved={hr_res} omm_hitrec_rejected_flags={hr_rej} (rej_flags0={rej_flags0} rej_flags1={rej_flags1} rej_thresh={rej_thresh} rej_classify={rej_classify}) omm_hitrec_missing_view={hr_miss} omm_hitrec_needs_uv_xform={hr_xform} omm_match_checked={m_chk} omm_match_hit={m_hit} omm_match_miss_no_source={m_no_src} omm_match_miss_span_uv={m_span_uv} omm_match_miss_guard={m_guard} omm_match_miss_fit={m_fit} omm_rehydrate_enrolled={m_enrolled} mixed_geoms={} per_tri_omm_built={} tier0_checked={tier0_checked} tier0_promoted={tier0_promoted} tier0_geom_promoted={tier0_promoted} tier0_hit_records_synced={tier0_hit_records_synced} tier0_non_opaque_kept={tier0_kept_non_opaque} tier0_kept_non_opaque={tier0_kept_non_opaque} tier0_guard_blocked={tier0_guard_blocked} tier0_leaf_scanned={} tier0_leaf_bits={:?} tier0_leaf_geoms=(zero={},all_op={},all_non={},mixed={},oob_gi={})",
         omm_format_name(),
         linked(),
         BAKE_COUNTS.dispatched.load(Ordering::Relaxed),
@@ -6994,11 +7162,72 @@ mod tests {
             "omm_hitrec_table_captured=",
             "omm_hitrec_resolved=",
             "omm_hitrec_rejected_flags=",
+            "rej_flags0=",
+            "rej_flags1=",
+            "rej_thresh=",
+            "rej_classify=",
             "omm_hitrec_missing_view=",
             "omm_hitrec_needs_uv_xform=",
             "omm_linked=",
         ] {
             assert!(text.contains(key), "missing {key} in summary: {text}");
         }
+    }
+
+    #[test]
+    fn ns3_4_2_hitrec_reject_split_counters_and_guard_reasons() {
+        let mk = |flags0, flags1, thresh| {
+            parse_hit_record(&make_hitrec_bytes(
+                flags0,
+                flags1,
+                1,
+                2,
+                3,
+                [1.0, 1.0, 0.0, 0.0],
+                thresh,
+            ))
+            .unwrap()
+        };
+
+        assert_eq!(classify_hitrec_reject(&mk(0, 0, 0.5)), None);
+        assert_eq!(classify_hitrec_reject(&mk(0x0200, HIT_RECORD_FLAG1_SHADOW_CARD, 0.0)), Some(HitRecRejectReason::Flags0));
+        assert_eq!(classify_hitrec_reject(&mk(0x3C000, 0, 0.5)), Some(HitRecRejectReason::Flags0));
+        assert_eq!(classify_hitrec_reject(&mk(0x0800, 0, 0.5)), Some(HitRecRejectReason::Flags0));
+        assert_eq!(classify_hitrec_reject(&mk(3, HIT_RECORD_FLAG1_SHADOW_CARD, 0.0)), Some(HitRecRejectReason::Flags1));
+        assert_eq!(classify_hitrec_reject(&mk(3, 0, 1.0)), Some(HitRecRejectReason::Threshold));
+        assert_eq!(classify_hitrec_reject(&mk(0, 0, 0.0)), Some(HitRecRejectReason::Threshold));
+        assert_eq!(classify_hitrec_reject(&mk(3, 0, 0.5)), Some(HitRecRejectReason::Classify));
+
+        assert_eq!(tier0_guard_reason(HitRecordFlags::new(3, HIT_RECORD_FLAG1_SHADOW_CARD)), "flags1_shadow_card");
+        assert_eq!(tier0_guard_reason(HitRecordFlags::new(0x0800 | 3, 0)), "flags0_shadow_card");
+        assert_eq!(tier0_guard_reason(HitRecordFlags::new(3, 0)), "class3_transparent");
+        assert_eq!(tier0_guard_reason(HitRecordFlags::new(0, 0)), "allow");
+
+        let before_total = hitrec_stage0_counts().2;
+        let (before_f0, before_f1, before_t, before_c) = hitrec_reject_split_counts();
+
+        let cases = [
+            (mk(0x0200, 0, 0.5), 1usize),
+            (mk(0, HIT_RECORD_FLAG1_SHADOW_CARD, 0.5), 2),
+            (mk(0, 0, 1.0), 3),
+            (mk(3, 0, 0.5), 4),
+        ];
+        for (rec, count) in cases {
+            let reason = classify_hitrec_reject(&rec).expect("case must reject");
+            for _ in 0..count {
+                record_hitrec_reject(reason);
+            }
+        }
+
+        let after_total = hitrec_stage0_counts().2;
+        let (after_f0, after_f1, after_t, after_c) = hitrec_reject_split_counts();
+        let d_f0 = after_f0 - before_f0;
+        let d_f1 = after_f1 - before_f1;
+        let d_t = after_t - before_t;
+        let d_c = after_c - before_c;
+        let d_total = after_total - before_total;
+        assert_eq!((d_f0, d_f1, d_t, d_c), (1, 2, 3, 4));
+        assert_eq!(d_f0 + d_f1 + d_t + d_c, d_total);
+        assert_eq!(after_f0 + after_f1 + after_t + after_c, after_total);
     }
 }
