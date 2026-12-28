@@ -453,6 +453,9 @@ static BULK_PRIO_BACKLOG_BOOSTS: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_SOLO_RESCUE_HITS: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_STORE_RESCUE_HITS: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_STORE_BATCH_HITS: AtomicU64 = AtomicU64::new(0);
+static STORE_DIRECT_BODY_NOBUF_HITS: AtomicU64 = AtomicU64::new(0);
+static STORE_DIRECT_BODY_UNALIGNED_OFF: AtomicU64 = AtomicU64::new(0);
+static STORE_DIRECT_BODY_UNALIGNED_DST: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_ND_SMALL_SRC: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_ND_CACHE_SKIP: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_ND_NO_UNBUF: AtomicU64 = AtomicU64::new(0);
@@ -756,6 +759,10 @@ fn maybe_log_stage0_stats() {
     let [shield_raises, shield_fallbacks, shield_contended_drops, shield_small_skipped, shield_capped_waits] =
         shield::stats();
     let dstorage_nobuf_reads = store::nobuf_reads();
+    let store_body_aligned_writes = store::body_aligned_writes();
+    let store_direct_body_nobuf_hits = STORE_DIRECT_BODY_NOBUF_HITS.load(Ordering::Relaxed);
+    let store_direct_body_unaligned_off = STORE_DIRECT_BODY_UNALIGNED_OFF.load(Ordering::Relaxed);
+    let store_direct_body_unaligned_dst = STORE_DIRECT_BODY_UNALIGNED_DST.load(Ordering::Relaxed);
     let tls_read_buf_hits = TLS_READ_BUF_HITS.load(Ordering::Relaxed);
     let stream_prewarm_chunks = STREAM_PREWARM_CHUNKS.load(Ordering::Relaxed);
     let stream_prewarm_hashes = STREAM_PREWARM_HASHES.load(Ordering::Relaxed);
@@ -798,6 +805,8 @@ fn maybe_log_stage0_stats() {
         && shield_small_skipped == 0
         && shield_capped_waits == 0
         && dstorage_nobuf_reads == 0
+        && store_body_aligned_writes == 0
+        && store_direct_body_nobuf_hits == 0
         && tls_read_buf_hits == 0
     {
         return;
@@ -873,6 +882,10 @@ fn maybe_log_stage0_stats() {
         shield_small_skipped,
         shield_capped_waits,
         dstorage_nobuf_reads,
+        store_body_aligned_writes,
+        store_direct_body_nobuf_hits,
+        store_direct_body_unaligned_off,
+        store_direct_body_unaligned_dst,
         tls_read_buf_hits,
         "dstorage: par_large stage0 counters"
     );
@@ -5364,6 +5377,19 @@ fn work(
                                             s,
                                         )
                                 });
+                                if body_nobuf.is_some() {
+                                    STORE_DIRECT_BODY_NOBUF_HITS.fetch_add(1, Ordering::Relaxed);
+                                } else if body_out.len() >= UNBUFFERED_MIN_BYTES
+                                    && let Some((_, s)) = store_nobuf
+                                {
+                                    if (body_off & (s as u64 - 1)) != 0 {
+                                        STORE_DIRECT_BODY_UNALIGNED_OFF
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        STORE_DIRECT_BODY_UNALIGNED_DST
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
                                 op_min_bytes.push(head_out.len());
                                 op_is_store_nobuf.push(false);
                                 ops.push(ioring::BatchReadOp {

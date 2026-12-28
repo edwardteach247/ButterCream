@@ -495,6 +495,7 @@ impl ShardedIndex {
 const NOBUF_MIN_BYTES: usize = 64 * 1024;
 
 static NOBUF_READS: AtomicU64 = AtomicU64::new(0);
+static BODY_ALIGNED_WRITES: AtomicU64 = AtomicU64::new(0);
 
 /// Total `dstorage/store.rs` `data.bin` reads completed via `FILE_FLAG_NO_BUFFERING`.
 #[inline]
@@ -505,6 +506,37 @@ pub(crate) fn nobuf_reads() -> u64 {
 #[inline]
 pub(crate) fn note_nobuf_read() {
     NOBUF_READS.fetch_add(1, Relaxed);
+}
+
+/// Total `>= 64 KiB` SSD records written with a sector-aligned body offset (`V4`).
+#[inline]
+pub(crate) fn body_aligned_writes() -> u64 {
+    BODY_ALIGNED_WRITES.load(Relaxed)
+}
+
+/// Advances `start` by `0..sector` bytes so `offset + head_len` lands on a `sector`
+/// boundary for SSD `>= 64 KiB` records, enabling zero-copy `FILE_FLAG_NO_BUFFERING`
+/// `StoreDirect` reads without changing the `data.bin` / `index.bin` record format.
+#[inline]
+pub(crate) fn align_record_offset_for_body(
+    start: u64,
+    head_len: usize,
+    body_len: usize,
+    sector: usize,
+) -> u64 {
+    if body_len < NOBUF_MIN_BYTES || !(512..=65_536).contains(&sector) || !sector.is_power_of_two() {
+        return start;
+    }
+    let sec = sector as u64;
+    let Some(body_off) = start.checked_add(head_len as u64) else {
+        return start;
+    };
+    let rem = body_off & (sec - 1);
+    if rem == 0 {
+        start
+    } else {
+        start.checked_add(sec - rem).unwrap_or(start)
+    }
 }
 
 #[inline]
@@ -1757,8 +1789,20 @@ fn write_one_with(
         OVER_CAP.fetch_add(1, Relaxed);
         return Ok(());
     }
-    let turn = files.head + len > store.cap;
-    loc.offset = if turn { HEADER } else { files.head };
+    let head_len = RECORD_HEAD + entry.path.len();
+    let sector = files.nobuf_sector;
+    let cand = align_record_offset_for_body(files.head, head_len, bytes.len(), sector);
+    let turn = cand.checked_add(len).is_none_or(|e| e > store.cap);
+    loc.offset = if turn {
+        let wrapped = align_record_offset_for_body(HEADER, head_len, bytes.len(), sector);
+        if wrapped.checked_add(len).is_some_and(|e| e <= store.cap) {
+            wrapped
+        } else {
+            HEADER
+        }
+    } else {
+        cand
+    };
     let end = loc.offset + len;
     if end > files.data_len && !files.has_room(end.saturating_sub(files.data_len)) {
         NO_ROOM.fetch_add(1, Relaxed);
@@ -1785,7 +1829,6 @@ fn write_one_with(
     if files.index.is_none() {
         return Err(std::io::ErrorKind::NotFound.into());
     }
-    let head_len = RECORD_HEAD + entry.path.len();
     let merge = bytes.len() <= WRITE_MERGE_MAX;
     write_buf.clear();
     write_buf.reserve(if merge { head_len + bytes.len() } else { head_len });
@@ -1822,6 +1865,12 @@ fn write_one_with(
     let entries = store.index.insert(entry.key, loc);
     if entry.key.plain_zlib() {
         store.zlib_bytes.fetch_add(len, Relaxed);
+    }
+    if sector > 0
+        && bytes.len() >= NOBUF_MIN_BYTES
+        && ((loc.offset + head_len as u64) & (sector as u64 - 1)) == 0
+    {
+        BODY_ALIGNED_WRITES.fetch_add(1, Relaxed);
     }
     STORED.fetch_add(1, Relaxed);
     STORED_BYTES.fetch_add(u64::from(loc.len), Relaxed);
@@ -3484,5 +3533,52 @@ mod tests {
         assert!(r.head_skip + head_len + body_len <= r.len);
         // Must also handle overflow safely.
         assert!(plan_nobuf_record_read(0, usize::MAX, 1, sector).is_none());
+    }
+
+    #[test]
+    fn align_record_offset_for_body_aligns_large_ssd_records_and_roundtrips() {
+        let sector = 4096usize;
+        // Small payloads (< 64 KiB) stay tightly packed; HDD (sector=0) stays packed.
+        assert_eq!(align_record_offset_for_body(HEADER, 96, 1024, sector), HEADER);
+        assert_eq!(align_record_offset_for_body(HEADER, 96, NOBUF_MIN_BYTES, 0), HEADER);
+        // Large SSD payloads align `offset + head_len` onto a 4096-byte boundary.
+        let off1 = align_record_offset_for_body(HEADER, 96, NOBUF_MIN_BYTES, sector);
+        assert_eq!((off1 + 96) % sector as u64, 0);
+        assert!(off1 >= HEADER && off1 - HEADER < sector as u64);
+        // Already-aligned body offset adds zero padding.
+        assert_eq!(align_record_offset_for_body(4096 - 96, 96, NOBUF_MIN_BYTES, sector), 4096 - 96);
+        // End-to-end append + wrap-turn + replay round-trip with `nobuf_sector = 4096`.
+        let dir = dir("v4-body-align");
+        let f = file();
+        let n = NOBUF_MIN_BYTES + 4096;
+        let head_len = RECORD_HEAD + f.path.len();
+        let rec_len = (head_len + n) as u64;
+        // Room for ~2 aligned records so the 3rd triggers a wrap-turn.
+        let cap = HEADER + 2 * (rec_len + sector as u64) + 512;
+        let d0 = bytes(31, n);
+        let d1 = bytes(32, n);
+        let d2 = bytes(33, n);
+        let (store, mut files) = reopen(&dir, cap);
+        files.nobuf_sector = sector;
+        // Fall back to regular writes on non-nobuf handle by checking offset directly via helper + replay.
+        let (nobuf_data, active_sec) = reopen_nobuf_data(&dir.join("data.bin"), files.data, sector).unwrap();
+        files.data = nobuf_data;
+        files.nobuf_sector = active_sec;
+        if active_sec > 0 {
+            put(&store, &mut files, &f, 0, &d0);
+            put(&store, &mut files, &f, 0x20000, &d1);
+            let k0 = Key::of(&f, &request(0, n as u32));
+            let k1 = Key::of(&f, &request(0x20000, n as u32));
+            let l0 = store.index.get(&k0).unwrap();
+            let l1 = store.index.get(&k1).unwrap();
+            assert_eq!((l0.offset + head_len as u64) % active_sec as u64, 0);
+            assert_eq!((l1.offset + head_len as u64) % active_sec as u64, 0);
+            put(&store, &mut files, &f, 0x40000, &d2);
+            drop((store, files));
+            let (store2, _files2) = reopen(&dir, cap);
+            assert_eq!(get(&store2, &f, 0x20000, n as u32).as_ref(), Some(&d1));
+            assert_eq!(get(&store2, &f, 0x40000, n as u32).as_ref(), Some(&d2));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
