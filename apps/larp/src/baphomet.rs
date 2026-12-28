@@ -1,17 +1,22 @@
 //! Baphomet Patch (`FN2-GFX.1` / `NS3-3.1`, adapted from `09-darner` `9fb71388`, GPL-3.0-or-later).
 //!
-//! Resolves both retail `1.0.2.1` RAGE command-list entry points exclusively via
-//! `larp_titledb::TitleDb::retail_1_0_2_1()` (zero raw hex RVAs or hardcoded
-//! prologues) and installs `.pdata`-safe [`larp_loader::AtomicRelayHook`] relays
-//! behind `ymm0..ymm15`-preserving pre-call thunks:
-//! - `SymbolId::BAPHOMET_ROTATE` (`ListSplits`): RAGE rotates its guest list token
-//!   within the same segment strictly to sort draw packets. Marks the thread's
-//!   state `loose = true` so the open `DirectSegmentedRecorder` / `PodStream`
-//!   segment carries across the token rotation without closing or emitting a
-//!   global barrier.
-//! - `SymbolId::BAPHOMET_PROGRESS` (`LabelWord`): RAGE writes an unawaited GPU
-//!   progress marker word. Classifies the marker `goes_on(false)` so it records
-//!   inline as `WriteBufferImmediate` instead of splitting physical segments.
+//! Resolves the retail `1.0.2.1` `SymbolId::BAPHOMET_PROGRESS` (`LabelWord`) entry
+//! point exclusively via `larp_titledb::TitleDb::retail_1_0_2_1()` (zero raw hex
+//! RVAs or hardcoded prologues) and installs a `.pdata`-safe
+//! [`larp_loader::AtomicRelayHook`] relay behind a tiny pure-GPR / zero-XMM/YMM
+//! pre-call thunk:
+//! - Fast path (Win32 `TlsAlloc()` slot `< 64`, self-checked against `gs:[0x1480 + slot*8]`):
+//!   19-byte leaf thunk (`mov qword ptr gs:[0x1480 + slot*8], 1; jmp [rip+orig]`).
+//!   Zero GPR clobbers, zero `rflags` clobbers, zero stack traffic, zero XMM/YMM touches,
+//!   zero `call`, zero AVX-SSE transition penalty.
+//! - Fallback path (`TlsAlloc()` slot `>= 64` or unavailable, self-checked against
+//!   `gs:[0x48] == GetCurrentThreadId()`): 44-byte pure-GPR thunk writing the current
+//!   thread ID into `direct_recorder`'s 8192-entry static `AtomicU32` table.
+//!   Zero `call`, zero XMM/YMM touches, zero `vmovups`.
+//!
+//! `SymbolId::BAPHOMET_ROTATE` (`ListSplits`) was removed in Round 2: it only fed
+//! the planner-only `C_RG_DIRECT_SUMMARIES_FED` counter while running a 325-byte
+//! `ymm0..15` `vmovups` thunk with no `vzeroupper` (~123-160 calls/frame).
 //!
 //! Controlled by kill-switch `LARP_BAPHOMET_COALESCE=0|1` (default `1`).
 
@@ -21,9 +26,9 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use larp_loader::larp_titledb::{SymbolEntry, SymbolId, TitleDb};
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 use larp_loader::larp_titledb::HookMode;
+use larp_loader::larp_titledb::{SymbolEntry, SymbolId, TitleDb};
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 use windows_sys::Win32::System::Diagnostics::Debug::{
     FlushInstructionCache, IMAGE_RUNTIME_FUNCTION_ENTRY, IMAGE_RUNTIME_FUNCTION_ENTRY_0,
@@ -35,25 +40,61 @@ use windows_sys::Win32::System::Memory::{
     VirtualFree, VirtualProtect,
 };
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadId, TLS_OUT_OF_INDEXES, TlsAlloc, TlsFree, TlsGetValue,
+    TlsSetValue,
+};
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 unsafe extern "system" {
     fn RtlDeleteFunctionTable(function_table: *mut c_void) -> u8;
 }
 
-const WHICH_LIST_SPLITS: u32 = 2;
-const WHICH_LABEL_WORD: u32 = 4;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+const TEB_TLS_SLOTS_OFFSET: usize = 0x1480;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+const TEB_DIRECT_TLS_LIMIT: u32 = 64;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+const BAPH_TID_TABLE_LEN: usize = 8192;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+const BAPH_TID_HASH_MUL: u32 = 0x9E37_79B1;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+const BAPH_TID_HASH_SHIFT: u8 = 19; // 32 - 13 = 19 -> 0..8191
+
+/// `13` (`mov qword ptr gs:[0x1480 + slot*8], 1`) + `6` (`jmp [rip+orig]`) = `19` bytes.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+const TLS_SLOT_THUNK_SIZE: usize = 19;
+/// `5` prologue + `8` read `gs:[0x48]` + `6` `imul` + `3` `shr` + `7` load table ptr +
+/// `4` store `[r10+rcx*4]` + `5` epilogue + `6` `jmp [rip+orig]` = `44` bytes.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+const TID_TABLE_THUNK_SIZE: usize = 44;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+const SLAB_PAGE_SIZE: usize = 0x1000;
+
+/// Pure-leaf unwind info (0 prolog, 0 unwind codes).
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+const LEAF_UNWIND_INFO: [u8; 4] = [0x01, 0x00, 0x00, 0x00];
+
+/// Exact Windows x64 `UNWIND_INFO` for the 44-byte TID-table thunk prologue:
+/// `pushfq` (end=1), `push rax` (end=2), `push rcx` (end=3), `push r10` (end=5).
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+const TID_TABLE_UNWIND_INFO: [u8; 12] = [
+    0x01, 5, 4, 0x00,
+    5, 0xA0, // UWOP_PUSH_NONVOL(r10=10) at offset 5
+    3, 0x10, // UWOP_PUSH_NONVOL(rcx=1) at offset 3
+    2, 0x00, // UWOP_PUSH_NONVOL(rax=0) at offset 2
+    1, 0x02, // UWOP_ALLOC_SMALL(8 bytes for pushfq) at offset 1
+];
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-static INSTALLED_RELAYS: OnceLock<(Vec<larp_loader::AtomicRelayHook>, BaphometThunkSlab)> =
+static INSTALLED_RELAY: OnceLock<(larp_loader::AtomicRelayHook, BaphometThunkSlab)> =
     OnceLock::new();
 
-#[cfg(not(test))]
+#[cfg(all(target_os = "windows", target_arch = "x86_64", not(test)))]
 unsafe extern "C" {
-    fn larp_baphomet_set_loose_split(loose: bool);
-    fn larp_baphomet_mark_unawaited_label_word();
+    fn larp_baphomet_set_tls_slot(slot: u32);
+    fn larp_baphomet_label_tid_table(len_out: *mut usize) -> *const std::sync::atomic::AtomicU32;
 }
 
 #[inline]
@@ -73,110 +114,66 @@ pub fn env_enabled() -> bool {
     parse_enabled(std::env::var("LARP_BAPHOMET_COALESCE").ok().as_deref())
 }
 
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 #[inline]
-fn dispatch_before(which: u32, set_loose: impl FnOnce(bool), mark_label: impl FnOnce()) {
-    match which {
-        WHICH_LIST_SPLITS => set_loose(true),
-        WHICH_LABEL_WORD => mark_label(),
-        _ => {}
+unsafe fn read_gs_u64(off: usize) -> u64 {
+    let val: u64;
+    // SAFETY: caller passes a verified Windows x64 TEB field offset.
+    unsafe {
+        std::arch::asm!(
+            "mov {out}, gs:[{off}]",
+            off = in(reg) off,
+            out = out(reg) val,
+            options(nostack, readonly, preserves_flags),
+        );
     }
+    val
 }
 
-#[cfg(not(test))]
-extern "system" fn before(which: u32) {
-    dispatch_before(
-        which,
-        // SAFETY: exported `#[unsafe(no_mangle)]` pure-TLS/atomic entry in `larp-gpu::host::direct_recorder`.
-        |loose| unsafe { larp_baphomet_set_loose_split(loose) },
-        || unsafe { larp_baphomet_mark_unawaited_label_word() },
-    );
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[inline]
+unsafe fn read_gs_u32(off: usize) -> u32 {
+    let val: u32;
+    // SAFETY: caller passes a verified Windows x64 TEB field offset.
+    unsafe {
+        std::arch::asm!(
+            "mov {out:e}, gs:[{off}]",
+            off = in(reg) off,
+            out = out(reg) val,
+            options(nostack, readonly, preserves_flags),
+        );
+    }
+    val
 }
 
-#[cfg(test)]
-extern "system" fn before(_which: u32) {}
-
-/// 19-byte prologue: saves RFLAGS + volatile GPRs and allocates 552 bytes
-/// (`0x20` Win64 shadow space + `16 * 32` B `ymm0..ymm15` + 8 B alignment pad),
-/// maintaining `rsp % 16 == 0` for the call to `before(which)`.
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-const BAPHOMET_PROLOGUE: [u8; 19] = [
-    0x9C, // pushfq (end=1)
-    0x50, // push rax (end=2)
-    0x51, // push rcx (end=3)
-    0x52, // push rdx (end=4)
-    0x41, 0x50, // push r8 (end=6)
-    0x41, 0x51, // push r9 (end=8)
-    0x41, 0x52, // push r10 (end=10)
-    0x41, 0x53, // push r11 (end=12)
-    0x48, 0x81, 0xEC, 0x28, 0x02, 0x00, 0x00, // sub rsp, 552 (0x228, end=19)
-];
-
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-const BAPHOMET_EPILOGUE: [u8; 19] = [
-    0x48, 0x81, 0xC4, 0x28, 0x02, 0x00, 0x00, // add rsp, 552
-    0x41, 0x5B, // pop r11
-    0x41, 0x5A, // pop r10
-    0x41, 0x59, // pop r9
-    0x41, 0x58, // pop r8
-    0x5A, // pop rdx
-    0x59, // pop rcx
-    0x58, // pop rax
-    0x9D, // popfq
-];
-
-/// Exact Windows x64 `UNWIND_INFO` for [`BAPHOMET_PROLOGUE`]:
-/// version 1, prolog 19 bytes, 10 unwind-code slots (`4 + 10*2 = 24` bytes).
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-const BAPHOMET_UNWIND_INFO: [u8; 24] = [
-    0x01, 19, 10, 0x00,
-    19, 0x01, 0x45, 0x00, // UWOP_ALLOC_LARGE(OpInfo=0 -> 0x45 * 8 = 552)
-    12, 0x02, // push r11
-    10, 0x02, // push r10
-    8, 0x02, // push r9
-    6, 0x02, // push r8
-    4, 0x02, // push rdx
-    3, 0x02, // push rcx
-    2, 0x02, // push rax
-    1, 0x02, // pushfq
-];
-
-/// `19` prologue + `135` save ymm0..15 + `5` mov ecx + `6` call [rip] +
-/// `135` restore ymm0..15 + `19` epilogue + `6` jmp [rip] = `325` bytes.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-const BAPHOMET_THUNK_SIZE: usize = 325;
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-const BAPHOMET_THUNK_STRIDE: usize = (BAPHOMET_THUNK_SIZE + 15) & !15;
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-const SLAB_PAGE_SIZE: usize = 0x1000;
-
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-fn emit_vmovups_ymm_rsp(out: &mut [u8], mut at: usize, opcode: u8) -> usize {
-    for i in 0..16u32 {
-        let off = 32 + i * 32;
-        let vex1 = if i < 8 { 0xFC } else { 0x7C };
-        let reg = (i as u8) & 7;
-        if off < 128 {
-            let insn = [0xC5, vex1, opcode, 0x44 | (reg << 3), 0x24, off as u8];
-            out[at..at + insn.len()].copy_from_slice(&insn);
-            at += insn.len();
-        } else {
-            let disp = off.to_le_bytes();
-            let insn = [
-                0xC5,
-                vex1,
-                opcode,
-                0x84 | (reg << 3),
-                0x24,
-                disp[0],
-                disp[1],
-                disp[2],
-                disp[3],
-            ];
-            out[at..at + insn.len()].copy_from_slice(&insn);
-            at += insn.len();
+#[inline]
+fn verify_teb_tls_slot(slot: u32) -> bool {
+    if slot >= TEB_DIRECT_TLS_LIMIT {
+        return false;
+    }
+    const SENTINEL: usize = 0x5A17_C0DE_BEEF_F00D;
+    let off = TEB_TLS_SLOTS_OFFSET + (slot as usize) * 8;
+    // SAFETY: `slot` is an exclusively owned Win32 `TlsAlloc()` slot `< 64`.
+    unsafe {
+        if TlsSetValue(slot, SENTINEL as *mut c_void) == 0 {
+            return false;
         }
+        let via_api = TlsGetValue(slot) as usize;
+        let via_gs = read_gs_u64(off) as usize;
+        let _ = TlsSetValue(slot, std::ptr::null_mut());
+        via_api == SENTINEL && via_gs == SENTINEL
     }
-    at
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[inline]
+fn verify_teb_tid_offset() -> bool {
+    // SAFETY: plain TEB `ClientId.UniqueThread` (`gs:[0x48]`) self-check vs `GetCurrentThreadId`.
+    unsafe {
+        let tid = GetCurrentThreadId();
+        tid != 0 && read_gs_u32(0x48) == tid
+    }
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -190,60 +187,108 @@ fn write_rip_rel(
     out[at..at + opcode.len()].copy_from_slice(opcode);
     at += opcode.len();
     let next_ip = thunk_ip + (at + 4) as u64;
-    let disp = i32::try_from(target as i128 - next_ip as i128)
-        .map_err(|_| format!("baphomet: RIP-relative target {target:#x} out of range from {next_ip:#x}"))?;
+    let disp = i32::try_from(target as i128 - next_ip as i128).map_err(|_| {
+        format!("baphomet: RIP-relative target {target:#x} out of range from {next_ip:#x}")
+    })?;
     out[at..at + 4].copy_from_slice(&disp.to_le_bytes());
     Ok(at + 4)
 }
 
-/// Emits a `.pdata`-compatible x64 pre-call thunk preserving `rflags`,
-/// `rax, rcx, rdx, r8..r11`, and `ymm0..ymm15` across `before(which)` before
-/// tail-jumping to `*orig_slot`.
+/// Emits the 19-byte zero-GPR, zero-flag, zero-stack, zero-XMM/YMM `TEB.TlsSlots`
+/// thunk: `mov qword ptr gs:[0x1480 + slot*8], 1; jmp qword ptr [rip + orig_slot]`.
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-fn emit_baphomet_thunk(
+fn emit_tls_slot_thunk(
     thunk_ip: u64,
-    which: u32,
-    before_slot: u64,
+    tls_slot: u32,
     orig_slot: u64,
-) -> Result<[u8; BAPHOMET_THUNK_SIZE], String> {
-    let mut out = [0xCCu8; BAPHOMET_THUNK_SIZE];
-    let mut at = 0usize;
-    out[at..at + BAPHOMET_PROLOGUE.len()].copy_from_slice(&BAPHOMET_PROLOGUE);
-    at += BAPHOMET_PROLOGUE.len();
-    at = emit_vmovups_ymm_rsp(&mut out, at, 0x11); // vmovups [rsp + off], ymmN
-    out[at] = 0xB9; // mov ecx, imm32
-    out[at + 1..at + 5].copy_from_slice(&which.to_le_bytes());
-    at += 5;
-    at = write_rip_rel(&mut out, at, thunk_ip, &[0xFF, 0x15], before_slot)?; // call [rip+before]
-    at = emit_vmovups_ymm_rsp(&mut out, at, 0x10); // vmovups ymmN, [rsp + off]
-    out[at..at + BAPHOMET_EPILOGUE.len()].copy_from_slice(&BAPHOMET_EPILOGUE);
-    at += BAPHOMET_EPILOGUE.len();
-    at = write_rip_rel(&mut out, at, thunk_ip, &[0xFF, 0x25], orig_slot)?; // jmp [rip+orig]
-    debug_assert_eq!(at, BAPHOMET_THUNK_SIZE);
+) -> Result<[u8; TLS_SLOT_THUNK_SIZE], String> {
+    if tls_slot >= TEB_DIRECT_TLS_LIMIT {
+        return Err(format!("baphomet: tls_slot {tls_slot} outside TEB.TlsSlots[0..64]"));
+    }
+    let disp = (TEB_TLS_SLOTS_OFFSET + (tls_slot as usize) * 8) as u32;
+    let disp_bytes = disp.to_le_bytes();
+    let mut out = [0xCCu8; TLS_SLOT_THUNK_SIZE];
+    let mov = [
+        0x65, 0x48, 0xC7, 0x04, 0x25, // mov qword ptr gs:[disp32], imm32
+        disp_bytes[0], disp_bytes[1], disp_bytes[2], disp_bytes[3],
+        0x01, 0x00, 0x00, 0x00, // imm32 = 1
+    ];
+    out[..mov.len()].copy_from_slice(&mov);
+    let at = write_rip_rel(&mut out, mov.len(), thunk_ip, &[0xFF, 0x25], orig_slot)?;
+    debug_assert_eq!(at, TLS_SLOT_THUNK_SIZE);
     Ok(out)
 }
 
+/// Emits the 44-byte pure-GPR fallback thunk (zero `call`, zero XMM/YMM, zero `vmovups`):
+/// saves `rflags, rax, rcx, r10`, writes `gs:[0x48]` (`tid`) into
+/// `table[(tid.wrapping_mul(0x9E37_79B1) >> 19) & 8191]`, restores, and tail-jumps.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+fn emit_tid_table_thunk(
+    thunk_ip: u64,
+    table_ptr_slot: u64,
+    orig_slot: u64,
+) -> Result<[u8; TID_TABLE_THUNK_SIZE], String> {
+    let mul = BAPH_TID_HASH_MUL.to_le_bytes();
+    let mut out = [0xCCu8; TID_TABLE_THUNK_SIZE];
+    let mut at = 0usize;
+    let head: [u8; 22] = [
+        0x9C, // pushfq (end=1)
+        0x50, // push rax (end=2)
+        0x51, // push rcx (end=3)
+        0x41, 0x52, // push r10 (end=5)
+        0x65, 0x8B, 0x04, 0x25, 0x48, 0x00, 0x00, 0x00, // mov eax, dword ptr gs:[0x48]
+        0x69, 0xC8, mul[0], mul[1], mul[2], mul[3], // imul ecx, eax, 0x9E3779B1
+        0xC1, 0xE9, BAPH_TID_HASH_SHIFT, // shr ecx, 19
+    ];
+    out[at..at + head.len()].copy_from_slice(&head);
+    at += head.len();
+    at = write_rip_rel(&mut out, at, thunk_ip, &[0x4C, 0x8B, 0x15], table_ptr_slot)?; // mov r10, [rip+tbl]
+    let tail_store_and_pop: [u8; 9] = [
+        0x41, 0x89, 0x04, 0x8A, // mov dword ptr [r10 + rcx*4], eax
+        0x41, 0x5A, // pop r10
+        0x59, // pop rcx
+        0x58, // pop rax
+        0x9D, // popfq
+    ];
+    out[at..at + tail_store_and_pop.len()].copy_from_slice(&tail_store_and_pop);
+    at += tail_store_and_pop.len();
+    at = write_rip_rel(&mut out, at, thunk_ip, &[0xFF, 0x25], orig_slot)?; // jmp [rip+orig]
+    debug_assert_eq!(at, TID_TABLE_THUNK_SIZE);
+    Ok(out)
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+enum ThunkBackend {
+    TlsSlot(u32),
+    TidTable(usize),
+}
+
 /// W^X 2-page slab (`PAGE_EXECUTE_READ` code + `PAGE_READWRITE` data) holding
-/// both Baphomet pre-call thunks with Windows x64 `.pdata` unwind entries
-/// registered via `RtlAddFunctionTable` (removed on `Drop`).
+/// the single `BAPHOMET_PROGRESS` pre-call thunk with a registered `.pdata` entry.
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 struct BaphometThunkSlab {
     base: usize,
     table_ptr: usize,
-    thunks: [usize; 2],
-    orig_slots: [usize; 2],
+    thunk: usize,
+    orig_slot: usize,
+    tls_slot: Option<u32>,
+    free_tls_on_drop: bool,
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 // SAFETY: slab memory is exclusively owned until Drop; mutable trampoline
-// targets live in atomic slots inside the writable data page.
+// target lives in an atomic slot inside the writable data page.
 unsafe impl Send for BaphometThunkSlab {}
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 unsafe impl Sync for BaphometThunkSlab {}
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 impl BaphometThunkSlab {
-    fn new(before_fn: usize) -> Result<Self, String> {
+    fn new(backend: ThunkBackend) -> Result<Self, String> {
+        let (tls_slot, free_tls_on_drop) = match backend {
+            ThunkBackend::TlsSlot(s) => (Some(s), true),
+            ThunkBackend::TidTable(_) => (None, false),
+        };
         // SAFETY: reserves two adjacent pages (`[code | data]`) owned exclusively by `Self`.
         let base = unsafe {
             VirtualAlloc(
@@ -254,77 +299,74 @@ impl BaphometThunkSlab {
             )
         } as usize;
         if base == 0 {
+            if let Some(slot) = tls_slot {
+                // SAFETY: freeing un-registered slot on allocation failure.
+                unsafe { let _ = TlsFree(slot); }
+            }
             return Err("baphomet: VirtualAlloc for .pdata thunk slab failed".to_owned());
         }
-        let cleanup = |base: usize, table: usize| unsafe {
+        let cleanup = |base: usize, table: usize, free_slot: Option<u32>| unsafe {
             if table != 0 {
                 let _ = RtlDeleteFunctionTable(table as *mut c_void);
             }
             let _ = VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
+            if let Some(slot) = free_slot {
+                let _ = TlsFree(slot);
+            }
         };
 
         let data_base = base + SLAB_PAGE_SIZE;
         let unwind_addr = data_base;
-        let table_addr = unwind_addr + BAPHOMET_UNWIND_INFO.len(); // +0x18 (8-byte aligned)
-        let before_slot = table_addr + 2 * std::mem::size_of::<IMAGE_RUNTIME_FUNCTION_ENTRY>();
-        let orig_slots = [before_slot + 8, before_slot + 16];
-        let thunks = [base, base + BAPHOMET_THUNK_STRIDE];
-        let whiches = [WHICH_LIST_SPLITS, WHICH_LABEL_WORD];
+        let (unwind_bytes, thunk_len): (&[u8], usize) = match backend {
+            ThunkBackend::TlsSlot(_) => (&LEAF_UNWIND_INFO, TLS_SLOT_THUNK_SIZE),
+            ThunkBackend::TidTable(_) => (&TID_TABLE_UNWIND_INFO, TID_TABLE_THUNK_SIZE),
+        };
+        let table_addr = unwind_addr + unwind_bytes.len(); // 4-byte aligned (`4` or `12`)
+        let orig_slot = (table_addr + std::mem::size_of::<IMAGE_RUNTIME_FUNCTION_ENTRY>() + 7) & !7;
+        let table_ptr_slot = orig_slot + 8;
 
         // SAFETY: `base..base + 2*SLAB_PAGE_SIZE` is freshly committed `PAGE_READWRITE`.
         unsafe {
             std::ptr::write_bytes(base as *mut u8, 0xCC, SLAB_PAGE_SIZE);
-            std::ptr::copy_nonoverlapping(
-                BAPHOMET_UNWIND_INFO.as_ptr(),
-                unwind_addr as *mut u8,
-                BAPHOMET_UNWIND_INFO.len(),
-            );
-            (before_slot as *mut usize).write(before_fn);
-            for &slot in &orig_slots {
-                (slot as *mut AtomicUsize).write(AtomicUsize::new(0));
+            std::ptr::copy_nonoverlapping(unwind_bytes.as_ptr(), unwind_addr as *mut u8, unwind_bytes.len());
+            (orig_slot as *mut AtomicUsize).write(AtomicUsize::new(0));
+            if let ThunkBackend::TidTable(tbl) = backend {
+                (table_ptr_slot as *mut usize).write(tbl);
             }
         }
 
-        for i in 0..2 {
-            let code = match emit_baphomet_thunk(
-                thunks[i] as u64,
-                whiches[i],
-                before_slot as u64,
-                orig_slots[i] as u64,
-            ) {
-                Ok(c) => c,
-                Err(e) => {
-                    cleanup(base, 0);
-                    return Err(e);
-                }
-            };
-            // SAFETY: non-overlapping slices within the code page.
-            unsafe {
-                std::ptr::copy_nonoverlapping(code.as_ptr(), thunks[i] as *mut u8, code.len());
+        let code_res: Result<Vec<u8>, String> = match backend {
+            ThunkBackend::TlsSlot(slot) => {
+                emit_tls_slot_thunk(base as u64, slot, orig_slot as u64).map(|b| b.to_vec())
             }
+            ThunkBackend::TidTable(_) => {
+                emit_tid_table_thunk(base as u64, table_ptr_slot as u64, orig_slot as u64)
+                    .map(|b| b.to_vec())
+            }
+        };
+        let code = match code_res {
+            Ok(c) => c,
+            Err(e) => {
+                cleanup(base, 0, tls_slot);
+                return Err(e);
+            }
+        };
+        debug_assert_eq!(code.len(), thunk_len);
+        // SAFETY: non-overlapping destination inside freshly committed code page.
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), base as *mut u8, code.len());
         }
 
-        let unwind_rva = (unwind_addr - base) as u32;
-        let entries = [
-            IMAGE_RUNTIME_FUNCTION_ENTRY {
-                BeginAddress: (thunks[0] - base) as u32,
-                EndAddress: (thunks[0] + BAPHOMET_THUNK_SIZE - base) as u32,
-                Anonymous: IMAGE_RUNTIME_FUNCTION_ENTRY_0 {
-                    UnwindInfoAddress: unwind_rva,
-                },
+        let entry = IMAGE_RUNTIME_FUNCTION_ENTRY {
+            BeginAddress: 0,
+            EndAddress: thunk_len as u32,
+            Anonymous: IMAGE_RUNTIME_FUNCTION_ENTRY_0 {
+                UnwindInfoAddress: (unwind_addr - base) as u32,
             },
-            IMAGE_RUNTIME_FUNCTION_ENTRY {
-                BeginAddress: (thunks[1] - base) as u32,
-                EndAddress: (thunks[1] + BAPHOMET_THUNK_SIZE - base) as u32,
-                Anonymous: IMAGE_RUNTIME_FUNCTION_ENTRY_0 {
-                    UnwindInfoAddress: unwind_rva,
-                },
-            },
-        ];
+        };
 
-        // Seal code page to W^X (`PAGE_EXECUTE_READ`), flush icache, then register `.pdata`.
         let mut old = 0u32;
-        // SAFETY: owned code page & data page inside `base`.
+        // SAFETY: seal code page W^X (`PAGE_EXECUTE_READ`), flush icache, register `.pdata`.
         unsafe {
             if VirtualProtect(
                 base as *const c_void,
@@ -333,14 +375,14 @@ impl BaphometThunkSlab {
                 &mut old,
             ) == 0
             {
-                cleanup(base, 0);
+                cleanup(base, 0, tls_slot);
                 return Err("baphomet: VirtualProtect(PAGE_EXECUTE_READ) failed".to_owned());
             }
             FlushInstructionCache(GetCurrentProcess(), base as *const c_void, SLAB_PAGE_SIZE);
             let tbl = table_addr as *mut IMAGE_RUNTIME_FUNCTION_ENTRY;
-            std::ptr::copy_nonoverlapping(entries.as_ptr(), tbl, entries.len());
-            if !RtlAddFunctionTable(tbl, entries.len() as u32, base as u64) {
-                cleanup(base, 0);
+            tbl.write(entry);
+            if !RtlAddFunctionTable(tbl, 1, base as u64) {
+                cleanup(base, 0, tls_slot);
                 return Err("baphomet: RtlAddFunctionTable failed".to_owned());
             }
         }
@@ -348,21 +390,23 @@ impl BaphometThunkSlab {
         Ok(Self {
             base,
             table_ptr: table_addr,
-            thunks,
-            orig_slots,
+            thunk: base,
+            orig_slot,
+            tls_slot,
+            free_tls_on_drop,
         })
     }
 
     #[inline]
-    fn thunk_addr(&self, idx: usize) -> usize {
-        self.thunks[idx]
+    fn thunk_addr(&self) -> usize {
+        self.thunk
     }
 
     #[inline]
-    fn orig_slot(&self, idx: usize) -> &AtomicUsize {
-        // SAFETY: `orig_slots[idx]` is an 8-byte-aligned `AtomicUsize` living
-        // inside the owned data page for the lifetime of `&self`.
-        unsafe { &*(self.orig_slots[idx] as *const AtomicUsize) }
+    fn orig_slot(&self) -> &AtomicUsize {
+        // SAFETY: `orig_slot` is an 8-byte-aligned `AtomicUsize` living inside
+        // the owned data page for the lifetime of `&self`.
+        unsafe { &*(self.orig_slot as *const AtomicUsize) }
     }
 }
 
@@ -373,40 +417,18 @@ impl Drop for BaphometThunkSlab {
         unsafe {
             let _ = RtlDeleteFunctionTable(self.table_ptr as *mut c_void);
             let _ = VirtualFree(self.base as *mut c_void, 0, MEM_RELEASE);
+            if self.free_tls_on_drop
+                && let Some(slot) = self.tls_slot
+            {
+                let _ = TlsFree(slot);
+            }
         }
     }
 }
 
-struct RelaySpec<'a> {
-    entry: &'static SymbolEntry,
-    hook: usize,
-    original: &'a AtomicUsize,
-}
-
-fn resolve_specs<'a>(
-    db: &TitleDb,
-    rotate_hook: usize,
-    progress_hook: usize,
-    rotate_orig: &'a AtomicUsize,
-    progress_orig: &'a AtomicUsize,
-) -> Option<[RelaySpec<'a>; 2]> {
-    let rotate = db.get(SymbolId::BAPHOMET_ROTATE)?;
+fn resolve_progress_spec(db: &TitleDb) -> Option<&'static SymbolEntry> {
     let progress = db.get(SymbolId::BAPHOMET_PROGRESS)?;
-    if !rotate.has_verified_prologue() || !progress.has_verified_prologue() {
-        return None;
-    }
-    Some([
-        RelaySpec {
-            entry: rotate,
-            hook: rotate_hook,
-            original: rotate_orig,
-        },
-        RelaySpec {
-            entry: progress,
-            hook: progress_hook,
-            original: progress_orig,
-        },
-    ])
+    progress.has_verified_prologue().then_some(progress)
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -433,50 +455,10 @@ fn pe_image_size(base: usize) -> Option<usize> {
     }
 }
 
-fn install_all_atomic<H, FInstall, FActivate, FRollback>(
-    base: usize,
-    specs: &[RelaySpec<'_>; 2],
-    mut install_one: FInstall,
-    mut activate_one: FActivate,
-    mut rollback_one: FRollback,
-) -> Result<Vec<H>, String>
-where
-    FInstall: FnMut(usize, usize, &AtomicUsize) -> Result<H, String>,
-    FActivate: FnMut(&H),
-    FRollback: FnMut(H),
-{
-    let mut placed: Vec<(H, &AtomicUsize)> = Vec::with_capacity(specs.len());
-    for spec in specs {
-        let target = base
-            .checked_add(spec.entry.rva as usize)
-            .ok_or_else(|| format!("baphomet: address overflow for {}", spec.entry.name))?;
-        match install_one(target, spec.hook, spec.original) {
-            Ok(handle) => placed.push((handle, spec.original)),
-            Err(err) => {
-                for (handle, orig_slot) in placed.into_iter().rev() {
-                    rollback_one(handle);
-                    orig_slot.store(0, Ordering::Release);
-                }
-                return Err(format!(
-                    "baphomet: {} at title+{:#x} .pdata relay failed: {err}; rolled back all baphomet hooks",
-                    spec.entry.name, spec.entry.rva
-                ));
-            }
-        }
-    }
-    // Activate only after EVERY trampoline pointer is stored with Release ordering.
-    let mut handles = Vec::with_capacity(placed.len());
-    for (handle, _) in placed {
-        activate_one(&handle);
-        handles.push(handle);
-    }
-    Ok(handles)
-}
-
-/// Installs the Baphomet Patch (`SymbolId::BAPHOMET_ROTATE` & `SymbolId::BAPHOMET_PROGRESS`)
-/// via `larp-titledb` verification and `.pdata`-registered `AtomicRelayHook` relays
-/// before title threads start. Safe no-op on non-retail builds, non-AVX CPUs, or
-/// when `LARP_BAPHOMET_COALESCE=0`.
+/// Installs the `BAPHOMET_PROGRESS` Patch (`SymbolId::BAPHOMET_PROGRESS`) via
+/// `larp-titledb` verification and a `.pdata`-registered `AtomicRelayHook` relay
+/// behind a pure-GPR / zero-XMM/YMM pre-call thunk before title threads start.
+/// Safe no-op on non-retail builds or when `LARP_BAPHOMET_COALESCE=0`.
 pub fn install(blake3_hex: &str, base: usize) {
     #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
     {
@@ -494,97 +476,125 @@ pub fn install(blake3_hex: &str, base: usize) {
             tracing::debug!("baphomet: skipping non-retail build");
             return;
         }
-        if !std::is_x86_feature_detected!("avx") {
-            tracing::info!("baphomet: AVX unavailable; skipping ymm-preserving relays");
+        let Some(image_size) = pe_image_size(base) else {
+            tracing::warn!("baphomet: could not read mapped PE SizeOfImage; skipping relay");
+            return;
+        };
+        let Some(progress) = resolve_progress_spec(db) else {
+            tracing::warn!("baphomet: TitleDb BAPHOMET_PROGRESS missing or unverified; skipping relay");
+            return;
+        };
+        let end = (progress.rva as usize).saturating_add(progress.mask_byte_len());
+        if end > image_size {
+            tracing::warn!(
+                symbol = progress.name,
+                rva = format_args!("{:#x}", progress.rva),
+                image_size,
+                "baphomet: symbol outside mapped image"
+            );
             return;
         }
-        let Some(image_size) = pe_image_size(base) else {
-            tracing::warn!("baphomet: could not read mapped PE SizeOfImage; skipping relays");
+        // SAFETY: bounds checked against mapped PE `SizeOfImage` before title threads run.
+        if let Err(err) = unsafe { db.verify_prologue(base, progress) } {
+            tracing::warn!(symbol = progress.name, %err, "baphomet: prologue mismatch");
             return;
-        };
-        let thunk_slab = match BaphometThunkSlab::new(before as *const () as usize) {
-            Ok(slab) => slab,
-            Err(why) => {
-                tracing::warn!("{why}; skipping relays");
-                return;
-            }
-        };
-        let Some(specs) = resolve_specs(
-            db,
-            thunk_slab.thunk_addr(0),
-            thunk_slab.thunk_addr(1),
-            thunk_slab.orig_slot(0),
-            thunk_slab.orig_slot(1),
-        ) else {
-            tracing::warn!("baphomet: TitleDb entries missing or unverified; skipping relays");
-            return;
-        };
+        }
         if INSTALLED.swap(true, Ordering::AcqRel) {
             return;
         }
-        for spec in &specs {
-            let end = (spec.entry.rva as usize).saturating_add(spec.entry.mask_byte_len());
-            if end > image_size {
+
+        // Prefer 19-byte zero-GPR/zero-flag/zero-stack `TEB.TlsSlots[0..64]` fast path;
+        // fall back cleanly to 44-byte pure-GPR `TID`-table thunk if `slot >= 64`.
+        let backend = {
+            // SAFETY: Win32 `TlsAlloc` query before title threads start.
+            let slot = unsafe { TlsAlloc() };
+            if slot != TLS_OUT_OF_INDEXES && verify_teb_tls_slot(slot) {
+                ThunkBackend::TlsSlot(slot)
+            } else {
+                if slot != TLS_OUT_OF_INDEXES {
+                    // SAFETY: freeing unusable slot (`>= 64` or failed TEB self-check).
+                    unsafe { let _ = TlsFree(slot); }
+                }
+                if !verify_teb_tid_offset() {
+                    INSTALLED.store(false, Ordering::Release);
+                    tracing::warn!("baphomet: TEB `gs:[0x48]` self-check failed; skipping relay");
+                    return;
+                }
+                #[cfg(not(test))]
+                let (tbl_ptr, tbl_len) = {
+                    let mut len = 0usize;
+                    // SAFETY: exported `#[unsafe(no_mangle)]` static-BSS getter in `larp-gpu`.
+                    let ptr = unsafe { larp_baphomet_label_tid_table(&mut len) };
+                    (ptr as usize, len)
+                };
+                #[cfg(test)]
+                let (tbl_ptr, tbl_len) = (0usize, 0usize);
+                if tbl_ptr == 0 || tbl_len != BAPH_TID_TABLE_LEN {
+                    INSTALLED.store(false, Ordering::Release);
+                    tracing::warn!("baphomet: TID table unavailable or mismatched; skipping relay");
+                    return;
+                }
+                ThunkBackend::TidTable(tbl_ptr)
+            }
+        };
+        let mode_label = match backend {
+            ThunkBackend::TlsSlot(_) => "teb-tls-19B",
+            ThunkBackend::TidTable(_) => "gpr-tid-44B",
+        };
+        #[cfg_attr(test, allow(unused_mut))]
+        let mut thunk_slab = match BaphometThunkSlab::new(backend) {
+            Ok(slab) => slab,
+            Err(why) => {
                 INSTALLED.store(false, Ordering::Release);
-                tracing::warn!(
-                    symbol = spec.entry.name,
-                    rva = format_args!("{:#x}", spec.entry.rva),
-                    image_size,
-                    "baphomet: symbol outside mapped image"
-                );
+                tracing::warn!("{why}; skipping relay");
                 return;
             }
-            // SAFETY: bounds checked against mapped PE `SizeOfImage` before title threads run.
-            if let Err(err) = unsafe { db.verify_prologue(base, spec.entry) } {
-                INSTALLED.store(false, Ordering::Release);
-                tracing::warn!(symbol = spec.entry.name, %err, "baphomet: prologue mismatch");
-                return;
-            }
-        }
+        };
         let Ok(zone) = larp_loader::RelayZone::create_near(base, image_size, 0x1_0000, 0x4000) else {
             INSTALLED.store(false, Ordering::Release);
             tracing::warn!("baphomet: failed to reserve .pdata RelayZone near title image");
             return;
         };
-        match install_all_atomic(
-            base,
-            &specs,
-            |target, hook, orig_slot| {
-                // Install in `HookMode::Off` first so `orig_slot` always holds the
-                // `.pdata`-registered trampoline before switching live to `HookMode::Replace`.
-                // SAFETY: exact retail 1.0.2.1 prologues verified via `TitleDb::verify_prologue`.
-                let relay = unsafe { zone.install(target, 0, hook, HookMode::Off) }
-                    .map_err(|e| e.to_string())?;
-                orig_slot.store(relay.original(), Ordering::Release);
-                Ok(relay)
-            },
-            |relay| {
-                let _ = relay.set_mode(HookMode::Replace);
-            },
-            |relay| {
-                if let Err(e) = relay.uninstall() {
-                    tracing::error!("baphomet: relay rollback failed: {e}");
-                }
-            },
-        ) {
-            Ok(relays) => {
-                let _ = zone.seal();
-                let placed = relays.len();
-                let rotate_rva = specs[0].entry.rva;
-                let progress_rva = specs[1].entry.rva;
-                let _ = INSTALLED_RELAYS.set((relays, thunk_slab));
-                tracing::info!(
-                    placed,
-                    rotate_rva = format_args!("{rotate_rva:#x}"),
-                    progress_rva = format_args!("{progress_rva:#x}"),
-                    "baphomet: installed TitleDb .pdata relays (loose=true & goes_on=false)"
-                );
-            }
-            Err(why) => {
+        let Some(target) = base.checked_add(progress.rva as usize) else {
+            INSTALLED.store(false, Ordering::Release);
+            tracing::warn!("baphomet: address overflow for {}", progress.name);
+            return;
+        };
+        // Install in `HookMode::Off` first so `orig_slot` always holds the
+        // `.pdata`-registered trampoline before switching live to `HookMode::Replace`.
+        // SAFETY: exact retail 1.0.2.1 prologue verified via `TitleDb::verify_prologue`.
+        let relay = match unsafe { zone.install(target, 0, thunk_slab.thunk_addr(), HookMode::Off) } {
+            Ok(r) => r,
+            Err(err) => {
                 INSTALLED.store(false, Ordering::Release);
-                tracing::warn!("{why}");
+                tracing::warn!(
+                    symbol = progress.name,
+                    rva = format_args!("{:#x}", progress.rva),
+                    %err,
+                    "baphomet: .pdata relay failed"
+                );
+                return;
             }
+        };
+        thunk_slab.orig_slot().store(relay.original(), Ordering::Release);
+        let registered_tls = thunk_slab.tls_slot;
+        #[cfg(not(test))]
+        if let Some(slot) = registered_tls {
+            // Register TLS slot BEFORE activating the relay so zero calls are missed.
+            // SAFETY: `slot` is an exclusively owned Win32 TLS slot verified `< 64`.
+            unsafe { larp_baphomet_set_tls_slot(slot) };
+            thunk_slab.free_tls_on_drop = false;
         }
+        let _ = relay.set_mode(HookMode::Replace);
+        let _ = zone.seal();
+        let progress_rva = progress.rva;
+        let _ = INSTALLED_RELAY.set((relay, thunk_slab));
+        tracing::info!(
+            mode = mode_label,
+            tls_slot = ?registered_tls,
+            progress_rva = format_args!("{progress_rva:#x}"),
+            "baphomet: installed BAPHOMET_PROGRESS-only zero-XMM relay (BAPHOMET_ROTATE deleted)"
+        );
     }
 }
 
@@ -604,129 +614,154 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_before_routes_split_and_label_exclusively() {
-        let mut loose = false;
-        let mut label = 0u32;
-        dispatch_before(WHICH_LIST_SPLITS, |v| loose = v, || label += 1);
-        assert!(loose);
-        assert_eq!(label, 0);
-
-        loose = false;
-        dispatch_before(WHICH_LABEL_WORD, |v| loose = v, || label += 1);
-        assert!(!loose);
-        assert_eq!(label, 1);
-
-        dispatch_before(99, |v| loose = v, || label += 1);
-        assert!(!loose);
-        assert_eq!(label, 1);
-    }
-
-    #[test]
-    fn resolves_titledb_entries_and_rolls_back_partial_relay_failure() {
+    fn resolves_progress_only_titledb_entry() {
         let db = TitleDb::retail_1_0_2_1();
-        let orig0 = AtomicUsize::new(0);
-        let orig1 = AtomicUsize::new(0);
-        let specs = resolve_specs(db, 0x1000, 0x2000, &orig0, &orig1)
-            .expect("both Baphomet symbols registered with verified prologues");
-        assert_eq!(specs[0].entry.id, SymbolId::BAPHOMET_ROTATE);
-        assert_eq!(specs[1].entry.id, SymbolId::BAPHOMET_PROGRESS);
-
-        let mut rolled_back = Vec::new();
-        let mut activated = Vec::new();
-        let mut calls = 0usize;
-        let err = install_all_atomic(
-            0x1_0000_0000,
-            &specs,
-            |addr, _hook, slot| {
-                calls += 1;
-                if calls == 2 {
-                    return Err("injected failure".to_owned());
-                }
-                slot.store(addr + 0x40, Ordering::Release);
-                Ok(addr)
-            },
-            |&addr| activated.push(addr),
-            |addr| rolled_back.push(addr),
-        )
-        .expect_err("second relay fails");
-        assert!(err.contains("rolled back"));
-        assert_eq!(rolled_back, vec![0x1_0000_0000 + specs[0].entry.rva as usize]);
-        assert!(activated.is_empty(), "must not activate before both trampolines exist");
-        assert_eq!(orig0.load(Ordering::Acquire), 0);
-        assert_eq!(orig1.load(Ordering::Acquire), 0);
+        let entry = resolve_progress_spec(db)
+            .expect("BAPHOMET_PROGRESS registered with verified prologue");
+        assert_eq!(entry.id, SymbolId::BAPHOMET_PROGRESS);
     }
 
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     #[test]
-    fn pdata_baphomet_thunk_decodes_unwinds_and_executes_cleanly() {
-        use std::sync::atomic::AtomicU32;
+    fn pdata_tls_slot_19b_thunk_decodes_zero_xmm_unwinds_and_sets_slot() {
         use windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry;
 
-        static SEEN_WHICH: AtomicU32 = AtomicU32::new(0);
-        extern "system" fn test_before(which: u32) {
-            SEEN_WHICH.store(which, Ordering::Relaxed);
-        }
         extern "system" fn test_target(a: u64, b: u64, c: u64, d: u64) -> u64 {
             a.wrapping_mul(3).wrapping_add(b).wrapping_add(c << 4).wrapping_add(d)
         }
 
-        let slab = BaphometThunkSlab::new(test_before as *const () as usize)
-            .expect("create .pdata baphomet thunk slab");
+        let slot = unsafe { TlsAlloc() };
+        if slot == TLS_OUT_OF_INDEXES || !verify_teb_tls_slot(slot) {
+            if slot != TLS_OUT_OF_INDEXES {
+                unsafe { let _ = TlsFree(slot); }
+            }
+            return;
+        }
+        let slab = BaphometThunkSlab::new(ThunkBackend::TlsSlot(slot))
+            .expect("create 19-byte TLS-slot thunk slab");
 
-        // Verify emitted bytes decode cleanly with `iced_x86` and match exact size.
         let code = unsafe {
-            std::slice::from_raw_parts(slab.thunk_addr(0) as *const u8, BAPHOMET_THUNK_SIZE)
+            std::slice::from_raw_parts(slab.thunk_addr() as *const u8, TLS_SLOT_THUNK_SIZE)
         };
         let mut decoder = iced_x86::Decoder::with_ip(
             64,
             code,
-            slab.thunk_addr(0) as u64,
+            slab.thunk_addr() as u64,
             iced_x86::DecoderOptions::NONE,
         );
-        let mut insns = Vec::new();
+        let mut mnemonics = Vec::new();
         while decoder.can_decode() {
             let insn = decoder.decode();
             assert!(!insn.is_invalid(), "invalid instruction at {:#x}", insn.ip());
-            insns.push(insn);
+            mnemonics.push(insn.mnemonic());
         }
-        assert_eq!(insns.first().unwrap().mnemonic(), iced_x86::Mnemonic::Pushfq);
-        assert_eq!(insns.last().unwrap().mnemonic(), iced_x86::Mnemonic::Jmp);
+        assert_eq!(
+            mnemonics,
+            vec![iced_x86::Mnemonic::Mov, iced_x86::Mnemonic::Jmp],
+            "19B TLS-slot thunk must be exactly mov gs:[disp],1 + jmp [rip+orig] (zero XMM/YMM/call)"
+        );
 
-        // Verify Windows `.pdata` lookup resolves both thunks inside `slab.base`.
-        for idx in 0..2 {
-            let mut img_base = 0u64;
-            let rf = unsafe {
-                RtlLookupFunctionEntry(
-                    slab.thunk_addr(idx) as u64,
-                    &mut img_base,
-                    std::ptr::null_mut(),
-                )
-            };
-            assert!(!rf.is_null(), "thunk {idx} missing .pdata RUNTIME_FUNCTION");
-            assert_eq!(img_base, slab.base as u64);
-        }
+        let mut img_base = 0u64;
+        let rf = unsafe {
+            RtlLookupFunctionEntry(slab.thunk_addr() as u64, &mut img_base, std::ptr::null_mut())
+        };
+        assert!(!rf.is_null());
+        assert_eq!(img_base, slab.base as u64);
 
-        if std::is_x86_feature_detected!("avx") {
-            slab.orig_slot(0)
-                .store(test_target as *const () as usize, Ordering::Release);
-            slab.orig_slot(1)
-                .store(test_target as *const () as usize, Ordering::Release);
-            let f0: extern "system" fn(u64, u64, u64, u64) -> u64 =
-                unsafe { std::mem::transmute(slab.thunk_addr(0)) };
-            let f1: extern "system" fn(u64, u64, u64, u64) -> u64 =
-                unsafe { std::mem::transmute(slab.thunk_addr(1)) };
-            assert_eq!(f0(10, 20, 3, 7), test_target(10, 20, 3, 7));
-            assert_eq!(SEEN_WHICH.load(Ordering::Relaxed), WHICH_LIST_SPLITS);
-            assert_eq!(f1(5, 9, 2, 11), test_target(5, 9, 2, 11));
-            assert_eq!(SEEN_WHICH.load(Ordering::Relaxed), WHICH_LABEL_WORD);
-        }
+        unsafe { let _ = TlsSetValue(slot, std::ptr::null_mut()); }
+        slab.orig_slot()
+            .store(test_target as *const () as usize, Ordering::Release);
+        let f: extern "system" fn(u64, u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(slab.thunk_addr()) };
+        assert_eq!(f(10, 20, 3, 7), test_target(10, 20, 3, 7));
+        assert_eq!(unsafe { TlsGetValue(slot) as usize }, 1);
+        unsafe { let _ = TlsSetValue(slot, std::ptr::null_mut()); }
 
-        let thunk0 = slab.thunk_addr(0);
+        let thunk = slab.thunk_addr();
         drop(slab);
         let mut after_base = 0u64;
-        let rf_after = unsafe {
-            RtlLookupFunctionEntry(thunk0 as u64, &mut after_base, std::ptr::null_mut())
+        assert!(unsafe {
+            RtlLookupFunctionEntry(thunk as u64, &mut after_base, std::ptr::null_mut())
+        }
+        .is_null());
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[test]
+    fn pdata_tid_table_44b_thunk_decodes_gpr_only_unwinds_and_writes_tid() {
+        use std::sync::atomic::AtomicU32;
+        use windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry;
+
+        extern "system" fn test_target(a: u64, b: u64, c: u64, d: u64) -> u64 {
+            a.wrapping_mul(5).wrapping_add(b).wrapping_add(c << 3).wrapping_add(d)
+        }
+
+        assert!(verify_teb_tid_offset());
+        let table: Box<[AtomicU32]> = (0..BAPH_TID_TABLE_LEN)
+            .map(|_| AtomicU32::new(0))
+            .collect();
+        let slab = BaphometThunkSlab::new(ThunkBackend::TidTable(table.as_ptr() as usize))
+            .expect("create 44-byte GPR TID-table thunk slab");
+
+        let code = unsafe {
+            std::slice::from_raw_parts(slab.thunk_addr() as *const u8, TID_TABLE_THUNK_SIZE)
         };
-        assert!(rf_after.is_null(), "Drop must unregister .pdata via RtlDeleteFunctionTable");
+        let mut decoder = iced_x86::Decoder::with_ip(
+            64,
+            code,
+            slab.thunk_addr() as u64,
+            iced_x86::DecoderOptions::NONE,
+        );
+        let mut mnemonics = Vec::new();
+        while decoder.can_decode() {
+            let insn = decoder.decode();
+            assert!(!insn.is_invalid(), "invalid instruction at {:#x}", insn.ip());
+            mnemonics.push(insn.mnemonic());
+        }
+        use iced_x86::Mnemonic;
+        assert_eq!(
+            mnemonics,
+            vec![
+                Mnemonic::Pushfq,
+                Mnemonic::Push,
+                Mnemonic::Push,
+                Mnemonic::Push,
+                Mnemonic::Mov,
+                Mnemonic::Imul,
+                Mnemonic::Shr,
+                Mnemonic::Mov,
+                Mnemonic::Mov,
+                Mnemonic::Pop,
+                Mnemonic::Pop,
+                Mnemonic::Pop,
+                Mnemonic::Popfq,
+                Mnemonic::Jmp,
+            ],
+            "44B TID-table thunk must be pure GPR + jmp (zero XMM/YMM/vmovups/call)"
+        );
+
+        let mut img_base = 0u64;
+        let rf = unsafe {
+            RtlLookupFunctionEntry(slab.thunk_addr() as u64, &mut img_base, std::ptr::null_mut())
+        };
+        assert!(!rf.is_null());
+        assert_eq!(img_base, slab.base as u64);
+
+        slab.orig_slot()
+            .store(test_target as *const () as usize, Ordering::Release);
+        let f: extern "system" fn(u64, u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(slab.thunk_addr()) };
+        assert_eq!(f(11, 22, 4, 9), test_target(11, 22, 4, 9));
+        let tid = unsafe { GetCurrentThreadId() };
+        let idx = (tid.wrapping_mul(BAPH_TID_HASH_MUL) >> BAPH_TID_HASH_SHIFT) as usize;
+        assert_eq!(table[idx].load(Ordering::Acquire), tid);
+
+        let thunk = slab.thunk_addr();
+        drop(slab);
+        let mut after_base = 0u64;
+        assert!(unsafe {
+            RtlLookupFunctionEntry(thunk as u64, &mut after_base, std::ptr::null_mut())
+        }
+        .is_null());
     }
 }

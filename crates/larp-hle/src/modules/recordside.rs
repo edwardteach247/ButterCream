@@ -4,8 +4,9 @@
 //!
 //! Classifies title threads (`Render`, `Recorder`, `Submit`, `Pool0..Pool3`,
 //! `PoolLow`) and layer frame threads (`Relay`, `Lander`, `Helper`) at creation:
-//! - Reserves the top `LARP_RECORD_SIDE_RESERVE` (10..=12, default 10) fast
-//!   logical CPUs for `Render`, `Recorder`, `Submit`, `Relay`, and `Lander`.
+//! - Reserves the top `LARP_RECORD_SIDE_RESERVE` (10..=14; default 12 on hybrid
+//!   CPUs with `>= 16` fast logical CPUs and `e_mask != 0`, else 10) fast logical
+//!   CPUs for `Render`, `Recorder`, `Submit`, `Relay`, and `Lander`.
 //! - Places title job pools (`Pool0`, `Pool1`) and layer helpers on the
 //!   remaining fast logical CPUs, and `Pool3`/`PoolLow` on remaining fast +
 //!   slow (E-core) CPUs.
@@ -53,22 +54,66 @@ pub(super) fn on() -> bool {
     mode() != Mode::Off
 }
 
-fn reserve_count() -> u32 {
-    static N: OnceLock<u32> = OnceLock::new();
-    *N.get_or_init(|| match std::env::var("LARP_RECORD_SIDE_RESERVE").as_deref().map(str::trim) {
-        Err(_) | Ok("") => 10,
-        Ok(text) => match text.parse::<u32>() {
-            Ok(n) if (10..=12).contains(&n) => n,
-            _ => 10,
-        },
-    })
+fn default_reserve_count(fast_count: u32, has_slow: bool) -> u32 {
+    // On hybrid 8P+8E (`>= 16` fast logical CPUs + non-empty E-core mask), widen
+    // the reservation from 10 (5P) to 12 (6P) so Render+Recorders+p78+Submit+Relay+Lander
+    // do not cram onto 5 physical P-cores while still leaving 2 physical P-cores in `rest`.
+    if has_slow && fast_count >= 16 {
+        12
+    } else {
+        10
+    }
 }
 
-#[derive(Clone, Copy)]
+fn parse_reserve_override(raw: Option<&str>) -> Option<u32> {
+    match raw.map(str::trim) {
+        None | Some("") => None,
+        Some(text) => match text.parse::<u32>() {
+            Ok(n) if (10..=14).contains(&n) => Some(n),
+            _ => None,
+        },
+    }
+}
+
+fn reserve_override() -> Option<u32> {
+    static N: OnceLock<Option<u32>> = OnceLock::new();
+    *N.get_or_init(|| parse_reserve_override(std::env::var("LARP_RECORD_SIDE_RESERVE").ok().as_deref()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Sets {
     record: u64,
     rest: u64,
     rest_slow: u64,
+}
+
+fn resolve_split(
+    bound: Option<u64>,
+    slow: Option<u64>,
+    reserve_override: Option<u32>,
+) -> Result<Sets, &'static str> {
+    let Some(fast) = bound else {
+        return Err("nothing is bound (uniform CPU or LARP_CORES != fast)");
+    };
+    let slow_mask = slow.unwrap_or(0);
+    let fast_count = fast.count_ones();
+    let n = reserve_override.unwrap_or_else(|| default_reserve_count(fast_count, slow_mask != 0));
+    if fast_count < n + 2 {
+        return Err("fewer fast logical CPUs than reserve + 2");
+    }
+    let (mut record, mut left) = (0u64, n);
+    for bit in (0..64).rev() {
+        if left == 0 {
+            break;
+        }
+        if fast >> bit & 1 == 1 {
+            record |= 1 << bit;
+            left -= 1;
+        }
+    }
+    let rest = fast & !record;
+    debug_assert_ne!(rest, 0, "record side: rest P-core mask must never be empty");
+    Ok(Sets { record, rest, rest_slow: rest | slow_mask })
 }
 
 fn dual_ccd_split_enabled() -> bool {
@@ -119,31 +164,16 @@ fn split() -> Result<Sets, &'static str> {
             );
             return Ok(sets);
         }
-        let Some(fast) = super::bound_to() else {
-            return Err("nothing is bound (uniform CPU or LARP_CORES != fast)");
-        };
-        let fast = fast as u64;
-        let n = reserve_count();
-        if fast.count_ones() < n + 2 {
-            return Err("fewer fast logical CPUs than reserve + 2");
-        }
-        let (mut record, mut left) = (0u64, n);
-        for bit in (0..64).rev() {
-            if left == 0 {
-                break;
-            }
-            if fast >> bit & 1 == 1 {
-                record |= 1 << bit;
-                left -= 1;
-            }
-        }
-        let rest = fast & !record;
-        let slow = super::slow_cores().map_or(0, |s| s as u64);
-        let sets = Sets { record, rest, rest_slow: rest | slow };
+        let bound = super::bound_to().map(|m| m as u64);
+        let slow = super::slow_cores().map(|s| s as u64);
+        let sets = resolve_split(bound, slow, reserve_override())?;
         tracing::info!(
             record = super::listed(sets.record),
             rest = super::listed(sets.rest),
             rest_slow = super::listed(sets.rest_slow),
+            reserve_n = sets.record.count_ones(),
+            fast_n = bound.map_or(0, u64::count_ones),
+            has_slow = slow.unwrap_or(0) != 0,
             "record side: P-core reservation split active (LARP_RECORD_SIDE=0 disables)"
         );
         Ok(sets)
@@ -385,5 +415,64 @@ mod tests {
         assert_eq!(classify_frame_thread_name(Some("larp-wide-0")), Class::Helper);
         assert_eq!(classify_frame_thread_name(Some("unrelated")), Class::Other);
         assert_eq!(classify_frame_thread_name(None), Class::Other);
+    }
+
+    #[test]
+    fn hybrid_8p8e_widens_reserve_to_12_and_honors_override_14() {
+        let fast = 0x0000_FFFFu64;
+        let slow = 0x00FF_0000u64;
+        let sets = resolve_split(Some(fast), Some(slow), None).expect("8P+8E split");
+        assert_eq!(
+            sets,
+            Sets { record: 0x0000_FFF0, rest: 0x0000_000F, rest_slow: 0x00FF_000F }
+        );
+        assert_eq!(sets.record.count_ones(), 12);
+        assert_eq!(sets.rest.count_ones(), 4);
+        assert_eq!(sets.record & sets.rest, 0);
+        assert_eq!(sets.record | sets.rest, fast);
+
+        let wide = resolve_split(Some(fast), Some(slow), Some(14)).expect("8P+8E reserve=14");
+        assert_eq!(
+            wide,
+            Sets { record: 0x0000_FFFC, rest: 0x0000_0003, rest_slow: 0x00FF_0003 }
+        );
+        assert_eq!(wide.record.count_ones(), 14);
+        assert_eq!(wide.rest.count_ones(), 2);
+
+        let narrow = resolve_split(Some(fast), Some(slow), Some(10)).expect("8P+8E reserve=10");
+        assert_eq!(narrow.record, 0x0000_FFC0);
+        assert_eq!(narrow.rest, 0x0000_003F);
+        assert_eq!(parse_reserve_override(None), None);
+        assert_eq!(parse_reserve_override(Some("12")), Some(12));
+        assert_eq!(parse_reserve_override(Some("14")), Some(14));
+        assert_eq!(parse_reserve_override(Some("9")), None);
+        assert_eq!(parse_reserve_override(Some("15")), None);
+    }
+
+    #[test]
+    fn hybrid_6p8e_keeps_reserve_10_and_never_leaves_rest_empty() {
+        let fast = 0x0000_0FFFu64;
+        let slow = 0x000F_F000u64;
+        let sets = resolve_split(Some(fast), Some(slow), None).expect("6P+8E split");
+        assert_eq!(
+            sets,
+            Sets { record: 0x0000_0FFC, rest: 0x0000_0003, rest_slow: 0x000F_F003 }
+        );
+        assert_eq!(sets.record.count_ones(), 10);
+        assert_eq!(sets.rest.count_ones(), 2);
+        // Reserve 12 on 12P would leave rest empty and must be rejected.
+        assert!(resolve_split(Some(fast), Some(slow), Some(12)).is_err());
+    }
+
+    #[test]
+    fn non_hybrid_7700x_16p0e_stays_disabled() {
+        // Uniform single-CCD 7700X: `bound_to()` and `slow_cores()` are both `None`.
+        assert!(resolve_split(None, None, None).is_err());
+        // Even if manually bound with zero slow cores, default stays conservative at 10.
+        let uniform = resolve_split(Some(0x0000_FFFF), None, None).expect("manual uniform bind");
+        assert_eq!(
+            uniform,
+            Sets { record: 0x0000_FFC0, rest: 0x0000_003F, rest_slow: 0x0000_003F }
+        );
     }
 }

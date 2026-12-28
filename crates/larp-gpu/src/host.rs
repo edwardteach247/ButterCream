@@ -2971,6 +2971,11 @@ const CT_RT_UNFENCED: usize = 7;
 const CT_RT_FENCED: usize = 8;
 #[cfg(feature = "diagnostics")]
 const CT_TRAILING_SKIPPED: usize = 9;
+/// Stage 0 counter: submissions forced to full `copy_wait_limit = u64::MAX`
+/// because a run carries `has_staged_dirs` (`stage_memory_directories` does not
+/// record its `StagedDirectory` copy fence in `CopyFenceTracker`).
+static COPY_WAIT_STAGED_DIR_FULL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// Since the last frame line: per [`CopyClass`], the copies the copy queue
 /// was sent and their bytes; then its lists (each an `ExecuteCommandLists`
@@ -10097,6 +10102,8 @@ pub(crate) struct HostList {
     /// Title view heap (`This as usize`) currently bound via `SetDescriptorHeaps`
     /// on this open host list (`0` if none bound yet or invalidated by foreign pass).
     bound_view_heap: std::sync::atomic::AtomicUsize,
+    /// Win32 thread ID that opened this `HostList` (Stage 0 continuation analysis).
+    record_tid: std::sync::atomic::AtomicU32,
     has_plane_slots: std::sync::atomic::AtomicBool,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
@@ -10998,6 +11005,11 @@ impl<'a> PreBatch<'a> {
                 fail(format_args!("no host list for the pre-submission upload batch"));
             };
             crate::cardzones::layer_at(&small.1.list, 0, "layer: pre-submit uploads");
+            if self.lists.is_empty()
+                && self.host.try_record_pacer_begin_inline(&small.1.list).is_some()
+            {
+                crate::reflex::gpu_timer::note_begin_source(true);
+            }
             self.open = Some(small);
             self.trace.opened_lists = self.trace.opened_lists.saturating_add(1);
             self.trace.reused_list = reused;
@@ -20540,6 +20552,7 @@ impl Host {
                 heap_pass_stamp: std::sync::atomic::AtomicU64::new(0),
                 pass_state: std::sync::atomic::AtomicU8::new(PASS_STATE_NONE),
                 bound_view_heap: std::sync::atomic::AtomicUsize::new(0),
+                record_tid: std::sync::atomic::AtomicU32::new(if lease.is_some() { thread_id() } else { 0 }),
                 has_plane_slots: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
@@ -20763,12 +20776,34 @@ impl Host {
     /// `run_parallel_handles_cfg` when `>= 6`, then splices all closed lists into
     /// `lists` and retires all leases in ONE lock. Reuses TLS scratch buffers and
     /// returns emptied inner `PreludeWork` vectors to `free_vecs`.
+    /// Records `pacer_gpu_timer` `begin` onto an already-open `DIRECT` list so
+    /// non-Reflex frames avoid allocating/closing an extra standalone command list.
+    #[inline]
+    fn try_record_pacer_begin_inline(&self, list: &ID3D12GraphicsCommandList) -> Option<usize> {
+        if crate::draw::is_null_exec() {
+            return None;
+        }
+        let slot = self.pacer_gpu_timer.try_begin_slot(
+            &self.device,
+            &self.queues[crate::queues::GRAPHICS],
+            &self.fences[crate::queues::GRAPHICS],
+            crate::frame::current(),
+        )?;
+        if self.pacer_gpu_timer.record_begin_on_list(list, slot) {
+            Some(slot)
+        } else {
+            self.pacer_gpu_timer.cancel_begin_slot(slot);
+            None
+        }
+    }
+
     fn finish_parallel_preludes(
         &self,
         number: u64,
         pending: &mut Vec<(usize, Vec<PreludeWork<CardFill>>)>,
         free_vecs: &mut Vec<Vec<PreludeWork<CardFill>>>,
         lists: &mut [Option<ID3D12CommandList>],
+        allow_timer_begin: bool,
     ) {
         const PARALLEL_PRELUDE_MIN: usize = 6;
         if pending.is_empty() {
@@ -20777,12 +20812,16 @@ impl Host {
         if pending.len() == 1 {
             let (slot, mut work) = pending.pop().unwrap();
             if direct_recorder::enabled() {
+                let mut timer_slot = None;
                 match direct_recorder::record_prelude_segment(
                     &self.device,
                     crate::allocators::DIRECT,
                     number,
                     1,
                     |list, list7, list10| {
+                        if allow_timer_begin && slot == 0 {
+                            timer_slot = self.try_record_pacer_begin_inline(list);
+                        }
                         let cmd = SmallCmd {
                             list: list.clone(),
                             list7: list7.clone(),
@@ -20792,11 +20831,17 @@ impl Host {
                     },
                 ) {
                     Ok(cmd) => {
+                        if timer_slot.is_some() {
+                            crate::reflex::gpu_timer::note_begin_source(true);
+                        }
                         lists[slot] = Some(cmd);
                         recycle_prelude_vec(work, free_vecs);
                         return;
                     }
                     Err(e) => {
+                        if let Some(ts) = timer_slot {
+                            self.pacer_gpu_timer.cancel_begin_slot(ts);
+                        }
                         tracing::warn!(error = %e, "direct_recorder: single prelude segment failed; falling back");
                     }
                 }
@@ -20804,6 +20849,12 @@ impl Host {
             let Some((lease, cmd)) = self.small_list() else {
                 fail(format_args!("no host list for the submission prelude"));
             };
+            if allow_timer_begin
+                && slot == 0
+                && self.try_record_pacer_begin_inline(&cmd.list).is_some()
+            {
+                crate::reflex::gpu_timer::note_begin_source(true);
+            }
             Self::record_prelude(&cmd, &mut work);
             // SAFETY: open list owned exclusively by this submission.
             if let Err(e) = unsafe { cmd.list.Close() } {
@@ -20820,12 +20871,16 @@ impl Host {
         if direct_recorder::enabled() && pending.len() < PARALLEL_PRELUDE_MIN {
             let mut failed = Vec::new();
             for (slot, mut work) in pending.drain(..) {
+                let mut timer_slot = None;
                 match direct_recorder::record_prelude_segment(
                     &self.device,
                     crate::allocators::DIRECT,
                     number,
                     1,
                     |list, list7, list10| {
+                        if allow_timer_begin && slot == 0 {
+                            timer_slot = self.try_record_pacer_begin_inline(list);
+                        }
                         let cmd = SmallCmd {
                             list: list.clone(),
                             list7: list7.clone(),
@@ -20835,10 +20890,16 @@ impl Host {
                     },
                 ) {
                     Ok(cmd) => {
+                        if timer_slot.is_some() {
+                            crate::reflex::gpu_timer::note_begin_source(true);
+                        }
                         lists[slot] = Some(cmd);
                         recycle_prelude_vec(work, free_vecs);
                     }
                     Err(e) => {
+                        if let Some(ts) = timer_slot {
+                            self.pacer_gpu_timer.cancel_begin_slot(ts);
+                        }
                         tracing::warn!(error = %e, "direct_recorder: inline prelude segment failed; falling back");
                         failed.push((slot, work));
                     }
@@ -30273,6 +30334,8 @@ impl Host {
         let passthrough = prelude_passthrough();
         let parallel_preludes = !cardzones_on;
         let direct_seg_on = direct_recorder::enabled();
+        let baph_on = direct_seg_on && direct_recorder::baphomet_enabled();
+        let mut cont_prev: Option<direct_recorder::ContSlot> = None;
         if direct_seg_on {
             direct_recorder::begin_submission();
         }
@@ -30320,6 +30383,7 @@ impl Host {
                 if let Some(all_batches) = vb_batches.as_deref_mut() {
                     let batches = std::mem::take(&mut all_batches[next_vb]);
                     if !batches.is_empty() {
+                        cont_prev = None;
                         queue_barriers(prelude, batches);
                     }
                 }
@@ -30405,20 +30469,15 @@ impl Host {
                     Vec::new()
                 };
                 let raw_ends_at_write = list.ends_at_write();
-                let baphomet_unawaited = direct_seg_on
-                    && raw_ends_at_write
-                    && direct_recorder::baphomet_enabled()
-                    && direct_recorder::is_list_baphomet_unawaited(list.id())
+                let baph_unawaited_flag = baph_on && direct_recorder::baphomet_is_progress(list.id());
+                let baphomet_unawaited = raw_ends_at_write
+                    && baph_unawaited_flag
                     && !has_job
                     && rt_boundary.is_none()
-                    && list.deferred_ro().writes.len() <= 1;
-                if baphomet_unawaited {
-                    direct_recorder::record_baphomet_suppressed();
-                }
+                    && (!list.has_writes.load(Ordering::Acquire)
+                        || list.deferred_ro().writes.len() <= 1);
                 let ends_at_write = raw_ends_at_write && !baphomet_unawaited;
                 if direct_seg_on {
-                    let baph_loose = direct_recorder::baphomet_enabled()
-                        && direct_recorder::is_list_baphomet_loose(list.id());
                     let rt_flags = u16::from(list.rt_read.load(Ordering::Relaxed))
                         | (u16::from(list.rt_write.load(Ordering::Relaxed)) << 1);
                     let write_mask = u64::from(
@@ -30438,7 +30497,7 @@ impl Host {
                         final_layout_hash: layout_hash,
                         read_mask,
                         write_mask,
-                        baphomet_loose_rotation: baph_loose,
+                        baphomet_loose_rotation: false,
                         baphomet_unawaited_label: baphomet_unawaited,
                         has_queue_job: has_job,
                         has_rt_boundary: rt_boundary.is_some(),
@@ -30446,7 +30505,7 @@ impl Host {
                         requires_queue_wait_split: false,
                         is_released: released,
                         is_empty_untouched: !gpu_work && was_untouched,
-                        view_heap_ptr: list.bound_view_heap.load(Ordering::Relaxed),
+                        view_heap_ptr: list.current_bound_view_heap(),
                         sampler_heap_ptr: 0,
                     });
                 }
@@ -30558,6 +30617,7 @@ impl Host {
                 if i == 0 || standalone {
                     crate::cardzones::layers_before(i, queue);
                 }
+                let has_rt_boundary = rt_boundary.is_some();
                 if let Some(b) = rt_boundary {
                     rt_at.push((lists.len(), b));
                 }
@@ -30569,6 +30629,31 @@ impl Host {
                         crate::allocators::sent_untouched();
                     }
                     list.layouts_submitted();
+                    if standalone {
+                        cont_prev = None;
+                    }
+                    let cont_in = direct_recorder::ContInput {
+                        enabled: direct_seg_on,
+                        queue_kind: direct_recorder::queue_kind_for_alloc(list.alloc_kind()),
+                        record_tid: list.record_tid.load(Ordering::Relaxed),
+                        has_gpu_work: gpu_work,
+                        has_wait_or_write: any_waits || raw_ends_at_write || has_job,
+                        has_rt_or_hudless: has_rt_boundary
+                            || hudless != 0
+                            || list.rt_read.load(Ordering::Relaxed)
+                            || list.rt_write.load(Ordering::Relaxed),
+                        has_aux_work: list.has_card_fills.load(Ordering::Relaxed)
+                            || list.has_mdei_pre()
+                            || list.has_incoming_reads.load(Ordering::Relaxed)
+                            || list.has_writes.load(Ordering::Relaxed),
+                        has_queries_or_cardzones: cardzones_on || list.queries.open(),
+                        view_heap_ptr: list.current_bound_view_heap(),
+                        draws: u32::from(gpu_work),
+                    };
+                    direct_recorder::observe_cont_step(&mut cont_prev, &cont_in);
+                    if write_mark {
+                        cont_prev = None;
+                    }
                     lists.push(Some(list.list.clone().into()));
                     if hudless != 0 {
                         crate::hudless::submitted(list.take_hudless());
@@ -30585,6 +30670,8 @@ impl Host {
                     jobs.push((lists.len(), job));
                 }
             } else {
+                cont_prev = None;
+                direct_recorder::record_cont_break(direct_recorder::ContBreakReason::NonDirect);
                 let _cmp_ends_at_write = self.submit_compute_run(
                     i,
                     queue,
@@ -30663,7 +30750,13 @@ impl Host {
             && !cardzones_on
             && coalesce;
         if !pending_preludes.is_empty() && !defer_preludes_for_prebatch {
-            self.finish_parallel_preludes(this_submission, pending_preludes, free_prelude_vecs, lists);
+            self.finish_parallel_preludes(
+                this_submission,
+                pending_preludes,
+                free_prelude_vecs,
+                lists,
+                late && is_graphics,
+            );
         }
         let mut tail = if prelude.is_empty()
             && let Some((_solo_i, solo)) = pending_solo.take()
@@ -30936,7 +31029,13 @@ impl Host {
         }
         if !pending_preludes.is_empty() {
             crate::submitzones::to(crate::submitzones::Place::Preludes);
-            self.finish_parallel_preludes(this_submission, pending_preludes, free_prelude_vecs, lists);
+            self.finish_parallel_preludes(
+                this_submission,
+                pending_preludes,
+                free_prelude_vecs,
+                lists,
+                late && is_graphics,
+            );
             crate::submitzones::to(crate::submitzones::Place::CardBefore);
         }
         if let Some(tail) = tail {
@@ -31008,6 +31107,7 @@ impl Host {
                                 let begin_list: ID3D12CommandList = small.1.list.clone().into();
                                 keep_small(this_submission, small, Vec::new());
                                 pre_vec.insert(0, Some(begin_list));
+                                crate::reflex::gpu_timer::note_begin_source(false);
                             }
                             Err(e) => {
                                 tracing::debug!(error = %e, "gpu_timer: begin list close failed");
@@ -31135,11 +31235,16 @@ impl Host {
         );
         let has_rt_work = has_rt_write || has_rt_read;
         if late {
+            let any_staged_dirs = runs.iter().any(|r| r.has_staged_dirs.load(Ordering::Relaxed));
+            // Keep `copy_wait_limit = u64::MAX` whenever `any_staged_dirs` is true:
+            // `stage_memory_directories` enqueues `staged_dir` DMA without calling
+            // `copy_tracker.note_required(signal_val)`, and `trailing` batches do
+            // not track `StagedDirectory::buffer` indirect address-table reads.
             let copy_wait_limit = if async_copy_submit_on()
                 && !own
                 && !has_rt_work
                 && !copy_tracker.trailing.is_empty()
-                && !runs.iter().any(|r| r.has_staged_dirs.load(Ordering::Relaxed))
+                && !any_staged_dirs
             {
                 let now_q = self.copy_queued.load(Ordering::Acquire);
                 copy_tracker.sync_floor(now_q);
@@ -31178,6 +31283,15 @@ impl Host {
                     req
                 }
             } else {
+                if any_staged_dirs && !copy_tracker.trailing.is_empty() {
+                    let n = COPY_WAIT_STAGED_DIR_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n.is_multiple_of(1024) {
+                        tracing::info!(
+                            copy_wait_staged_dir_full = n,
+                            "host: copy_wait_limit kept u64::MAX for staged_dirs safety (Stage 0)"
+                        );
+                    }
+                }
                 u64::MAX
             };
             crate::submitzones::to(crate::submitzones::Place::Execute);
@@ -32500,6 +32614,7 @@ impl HostList {
         }
         self.closed_side(LEASE_LIST);
         self.finish_record_cache();
+        direct_recorder::record_real_title_close();
         direct_recorder::seal_baphomet_flags(self.id());
         if self.live_stamp.load(Ordering::Relaxed) != 0 && self.is_empty_for_retire() {
             let stamp = self.live_stamp.swap(0, Ordering::AcqRel);
@@ -32584,6 +32699,7 @@ impl HostList {
         self.bump_discard_acq_epoch();
         self.discard_tail_kind.store(DISCARD_TAIL_OTHER, Ordering::Relaxed);
         self.bound_view_heap.store(0, Ordering::Relaxed);
+        self.record_tid.store(thread_id(), Ordering::Relaxed);
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -46492,10 +46608,8 @@ impl Host {
             && direct_recorder::is_list_baphomet_unawaited(list.id())
             && !has_job
             && !has_rt
-            && list.deferred_ro().writes.len() <= 1;
-        if baphomet_unawaited {
-            direct_recorder::record_baphomet_suppressed();
-        }
+            && (!list.has_writes.load(Ordering::Acquire)
+                || list.deferred_ro().writes.len() <= 1);
         let ends_at_write = raw_ends_at_write && !baphomet_unawaited;
         if list.released() {
             crate::allocators::skipped();

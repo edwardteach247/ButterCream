@@ -5392,6 +5392,90 @@ pub(crate) fn note_materialize(us: u64) {
 }
 
 #[inline(always)]
+fn read_single_buffer_fast(list: &HostList, record: &BufferRecord, read: &mut Read, covered: bool) {
+    let mut resolver = LiveBufferCopyResolver {
+        list,
+        last_held_raw: [0; 2],
+    };
+    read_single_buffer_fast_with(record, read, covered, &mut resolver);
+    note_buf_fast(0);
+}
+
+/// Fast path for a single `BufferRecord` skipping `Vec::reserve`, loop setup,
+/// prefetch bounds checks, and the 1-entry dedup/scoped cache while preserving
+/// exact `SYNC_NONE`, `RAR`, `res == 0`, indirect, and sentinel semantics.
+#[inline]
+fn read_single_buffer_fast_with<R: BufferCopyResolver>(
+    r: &BufferRecord,
+    read: &mut Read,
+    covered: bool,
+    resolver: &mut R,
+) {
+    let res = r.resource;
+    let sync0 = r.sync[0];
+    let sync1 = r.sync[1];
+    let acc0 = r.access[0];
+    let acc1 = r.access[1];
+    let g = Global { sync: [sync0, sync1], access: [acc0, acc1] };
+    let known = g.known();
+    if (sync0 == SYNC_NONE) | (sync1 == SYNC_NONE) {
+        #[cfg(feature = "diagnostics")]
+        if sync1 == SYNC_SPLIT {
+            read.split_begins += 1;
+        }
+        if known {
+            if (res != 0) & (sync0 == SYNC_NONE) & (sync1 != SYNC_NONE) & (acc0 == ACCESS_NO_ACCESS) {
+                read.buf_acquires.push((res, sync1, acc1));
+            }
+            read.dropped[usize::from(sync0 != SYNC_NONE)] += 1;
+        } else {
+            read.record_unknown_value();
+        }
+        return;
+    }
+    if is_buffer_readonly_access(acc0)
+        & is_buffer_readonly_access(acc1)
+        & known
+        & !g.orders_indirect()
+    {
+        read.covered_reads += u32::from(covered);
+        #[cfg(feature = "diagnostics")]
+        if !covered {
+            stats::add(stats::BUFFER_RAR_ELIDED, 1);
+        }
+        return;
+    }
+    if (res == 0) | !buffer_barrier_eligible([sync0, sync1], [acc0, acc1]) {
+        read.take_buffer(g, covered);
+        return;
+    }
+    let Some((ptr, len)) = resolver.buffer_bytes(res) else {
+        read.take_buffer(g, covered);
+        return;
+    };
+    let buffers = &mut read.buffers;
+    let buf_title_keys = &mut read.buf_title_keys;
+    match resolver.existing_copies(ptr as u64, len, &mut read.copy_scratch, |raw_addr| {
+        buffers.push(Buffer {
+            sync: [sync0, sync1],
+            access: [acc0, acc1],
+            resource: raw_addr as *mut core::ffi::c_void,
+            offset: 0,
+            size: u64::MAX,
+        });
+        buf_title_keys.push(res);
+    }) {
+        crate::shadow::ExistingCopies::Scoped(_) => {
+            read.orders_indirect |= g.orders_indirect();
+        }
+        crate::shadow::ExistingCopies::NoneBacked => {}
+        crate::shadow::ExistingCopies::Fallback => {
+            read.take_buffer(g, covered);
+        }
+    }
+}
+
+#[inline(always)]
 fn read_buffer_group_fast(list: &HostList, records: &[BufferRecord], read: &mut Read, covered: bool) {
     let mut resolver = LiveBufferCopyResolver {
         list,
@@ -5422,6 +5506,11 @@ fn read_buffer_group_fast_with<R: BufferCopyResolver>(
     const SCOPED_UNCACHED: usize = 0;
     const SCOPED_NO_BYTES: usize = 1;
     const SCOPED_NONE_BACKED: usize = usize::MAX;
+
+    if records.len() == 1 {
+        read_single_buffer_fast_with(&records[0], read, covered, resolver);
+        return 0;
+    }
 
     read.buffers.reserve(records.len());
     read.buf_title_keys.reserve(records.len());
@@ -5753,12 +5842,19 @@ fn read_into_with_full_impl(
     }
     if groups.is_null() | (count > MOST_GROUPS) {
         read.record_unknown_group();
-    } else {
+    } else if count != 0 {
         // SAFETY: the title passes `count` groups.
         let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
         // A texture group can insert twin copies (`twin_out`) ahead of this batch,
         // so full-barrier adjacency applies strictly to buffer-only calls (`W12C-10b`).
-        let covered = after_full && groups.iter().all(|group| group.kind == GROUP_BUFFER);
+        // Single-group calls avoid the pre-loop `groups.iter().all(...)` scan entirely.
+        let covered = if !after_full {
+            false
+        } else if count == 1 {
+            groups[0].kind == GROUP_BUFFER
+        } else {
+            groups.iter().all(|group| group.kind == GROUP_BUFFER)
+        };
         #[cfg(feature = "diagnostics")]
         let mut pairs = stats::PAIRS.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
@@ -5769,83 +5865,181 @@ fn read_into_with_full_impl(
         let objects = objects.get_or_insert_with(Default::default);
         let fast_buf_group = (bflags & (BF_SCOPED_BUFFER | BF_SCOPED_MULTI | BF_WAR_NO_ACCESS))
             == (BF_SCOPED_BUFFER | BF_SCOPED_MULTI);
-        let mut last_tex = LastTex::default();
-        for group in groups {
-            if group.records.is_null() | (group.count == 0) | (group.count > MOST_RECORDS) {
-                read.record_unknown_group();
-                continue;
+        #[cfg(not(feature = "diagnostics"))]
+        if count == 1
+            && groups[0].kind == GROUP_BUFFER
+            && groups[0].count == 1
+            && !groups[0].records.is_null()
+            && should_use_fast_buf_path(fast_buf_group, list.is_some(), virtual_held.is_some())
+        {
+            let _zb = larp_tracy::zone_fine!("barrier: read_buf");
+            let t_g = sub_ns.as_ref().map(|_| std::time::Instant::now());
+            // SAFETY: validated single-record buffer group.
+            let rec = unsafe { &*groups[0].records.cast::<BufferRecord>() };
+            if let Some(list) = list {
+                read_single_buffer_fast(list, rec, read, covered);
+            } else if let Some(held) = virtual_held.as_deref_mut() {
+                let mut resolver = VirtualBufferCopyResolver { held };
+                read_single_buffer_fast_with(rec, read, covered, &mut resolver);
+                note_buf_fast(0);
+                if crate::hitch::enabled() {
+                    VIRT_BARRIER_STATS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
-            match group.kind {
-                GROUP_BUFFER => {
-                    let _zb = larp_tracy::zone_fine!("barrier: read_buf");
-                    let t_g = sub_ns.as_ref().map(|_| std::time::Instant::now());
-                    // SAFETY: the group holds `count` buffer barriers.
-                    let records = unsafe {
-                        std::slice::from_raw_parts(group.records.cast::<BufferRecord>(), group.count as usize)
-                    };
-                    #[cfg(feature = "diagnostics")]
-                    {
+            if let Some(t) = t_g {
+                rbuf_acc += t.elapsed().as_nanos() as u64;
+            }
+        } else {
+            let mut last_tex = LastTex::default();
+            for group in groups {
+                if group.records.is_null() | (group.count == 0) | (group.count > MOST_RECORDS) {
+                    read.record_unknown_group();
+                    continue;
+                }
+                match group.kind {
+                    GROUP_BUFFER => {
+                        let _zb = larp_tracy::zone_fine!("barrier: read_buf");
+                        let t_g = sub_ns.as_ref().map(|_| std::time::Instant::now());
+                        // SAFETY: the group holds `count` buffer barriers.
+                        let records = unsafe {
+                            std::slice::from_raw_parts(group.records.cast::<BufferRecord>(), group.count as usize)
+                        };
+                        if should_use_fast_buf_path(fast_buf_group, list.is_some(), virtual_held.is_some()) {
+                            if let Some(list) = list {
+                                read_buffer_group_fast(list, records, read, covered);
+                            } else if let Some(held) = virtual_held.as_deref_mut() {
+                                let mut resolver = VirtualBufferCopyResolver { held };
+                                let skips = read_buffer_group_fast_with(records, read, covered, &mut resolver);
+                                note_buf_fast(skips);
+                                if crate::hitch::enabled() {
+                                    VIRT_BARRIER_STATS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    VIRT_BARRIER_STATS[8].fetch_add(u64::from(skips), std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                        } else {
+                            if virtual_held.is_some() && crate::hitch::enabled() {
+                                VIRT_BARRIER_STATS[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            let scoped_buf = (bflags & BF_SCOPED_BUFFER) != 0;
+                            let scoped_multi = scoped_buf && (bflags & BF_SCOPED_MULTI) != 0;
+                            let war_no_access = (bflags & BF_WAR_NO_ACCESS) != 0;
+                            read_buffer_group_slow(
+                                list,
+                                records,
+                                read,
+                                scoped_buf,
+                                scoped_multi,
+                                war_no_access,
+                                covered,
+                            );
+                        }
+                        if let Some(t) = t_g {
+                            rbuf_acc += t.elapsed().as_nanos() as u64;
+                        }
+                    }
+                    GROUP_TEXTURE => {
+                        let _zt = larp_tracy::zone_fine!("barrier: read_tex");
+                        let t_g = sub_ns.as_ref().map(|_| std::time::Instant::now());
+                        // SAFETY: the group holds `count` texture barriers.
+                        let records = unsafe {
+                            std::slice::from_raw_parts(group.records.cast::<TextureRecord>(), group.count as usize)
+                        };
+                        read.textures.reserve(records.len());
+                        read.tex_no_elide.reserve(records.len());
+                        read.says.reserve(records.len());
+                        let exact_srv = exact_srv_layout();
+                        let direct = list.is_none_or(|l| l.alloc_kind() != crate::allocators::COMPUTE);
+                        let discard_mode = discard_zero_mode();
+                        let scoped_multi = scoped_multi_barriers();
+                        for (idx, r) in records.iter().enumerate() {
+                            if let Some(next) = records.get(idx + 2) {
+                                prefetch_resource_t0(next.resource, true);
+                            }
+                            read.texture_with(r, exact_srv, direct, discard_mode, scoped_multi, &mut last_tex);
+                        }
+                        if let Some(t) = t_g {
+                            rtex_acc += t.elapsed().as_nanos() as u64;
+                        }
+                    }
+                    _ => {
+                        read.record_unknown_group();
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let mut last_tex = LastTex::default();
+            for group in groups {
+                if group.records.is_null() | (group.count == 0) | (group.count > MOST_RECORDS) {
+                    read.record_unknown_group();
+                    continue;
+                }
+                match group.kind {
+                    GROUP_BUFFER => {
+                        let _zb = larp_tracy::zone_fine!("barrier: read_buf");
+                        let t_g = sub_ns.as_ref().map(|_| std::time::Instant::now());
+                        // SAFETY: the group holds `count` buffer barriers.
+                        let records = unsafe {
+                            std::slice::from_raw_parts(group.records.cast::<BufferRecord>(), group.count as usize)
+                        };
                         stats::add(stats::BUFFER_ENTRIES, u64::from(group.count));
                         for r in records {
                             *pairs.entry(Global { sync: r.sync, access: r.access }).or_insert(0) += 1;
                             *objects.entry(r.resource).or_insert(0) += 1;
                         }
-                    }
-                    if should_use_fast_buf_path(fast_buf_group, list.is_some(), virtual_held.is_some()) {
-                        if let Some(list) = list {
-                            read_buffer_group_fast(list, records, read, covered);
-                        } else if let Some(held) = virtual_held.as_deref_mut() {
-                            let mut resolver = VirtualBufferCopyResolver { held };
-                            let skips = read_buffer_group_fast_with(records, read, covered, &mut resolver);
-                            note_buf_fast(skips);
-                            if crate::hitch::enabled() {
-                                VIRT_BARRIER_STATS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                VIRT_BARRIER_STATS[8].fetch_add(u64::from(skips), std::sync::atomic::Ordering::Relaxed);
+                        if should_use_fast_buf_path(fast_buf_group, list.is_some(), virtual_held.is_some()) {
+                            if let Some(list) = list {
+                                read_buffer_group_fast(list, records, read, covered);
+                            } else if let Some(held) = virtual_held.as_deref_mut() {
+                                let mut resolver = VirtualBufferCopyResolver { held };
+                                let skips = read_buffer_group_fast_with(records, read, covered, &mut resolver);
+                                note_buf_fast(skips);
+                                if crate::hitch::enabled() {
+                                    VIRT_BARRIER_STATS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    VIRT_BARRIER_STATS[8].fetch_add(u64::from(skips), std::sync::atomic::Ordering::Relaxed);
+                                }
                             }
+                        } else {
+                            if virtual_held.is_some() && crate::hitch::enabled() {
+                                VIRT_BARRIER_STATS[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            let scoped_buf = (bflags & BF_SCOPED_BUFFER) != 0;
+                            let scoped_multi = scoped_buf && (bflags & BF_SCOPED_MULTI) != 0;
+                            let war_no_access = (bflags & BF_WAR_NO_ACCESS) != 0;
+                            read_buffer_group_slow(
+                                list,
+                                records,
+                                read,
+                                scoped_buf,
+                                scoped_multi,
+                                war_no_access,
+                                covered,
+                            );
                         }
-                    } else {
-                        if virtual_held.is_some() && crate::hitch::enabled() {
-                            VIRT_BARRIER_STATS[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(t) = t_g {
+                            rbuf_acc += t.elapsed().as_nanos() as u64;
                         }
-                        let scoped_buf = (bflags & BF_SCOPED_BUFFER) != 0;
-                        let scoped_multi = scoped_buf && (bflags & BF_SCOPED_MULTI) != 0;
-                        let war_no_access = (bflags & BF_WAR_NO_ACCESS) != 0;
-                        read_buffer_group_slow(
-                            list,
-                            records,
-                            read,
-                            scoped_buf,
-                            scoped_multi,
-                            war_no_access,
-                            covered,
-                        );
                     }
-                    if let Some(t) = t_g {
-                        rbuf_acc += t.elapsed().as_nanos() as u64;
-                    }
-                }
-                GROUP_TEXTURE => {
-                    let _zt = larp_tracy::zone_fine!("barrier: read_tex");
-                    let t_g = sub_ns.as_ref().map(|_| std::time::Instant::now());
-                    // SAFETY: the group holds `count` texture barriers.
-                    let records = unsafe {
-                        std::slice::from_raw_parts(group.records.cast::<TextureRecord>(), group.count as usize)
-                    };
-                    #[cfg(feature = "diagnostics")]
-                    stats::add(stats::TEXTURE_ENTRIES, u64::from(group.count));
-                    read.textures.reserve(records.len());
-                    read.tex_no_elide.reserve(records.len());
-                    read.says.reserve(records.len());
-                    let exact_srv = exact_srv_layout();
-                    let direct = list.is_none_or(|l| l.alloc_kind() != crate::allocators::COMPUTE);
-                    let discard_mode = discard_zero_mode();
-                    let scoped_multi = scoped_multi_barriers();
-                    for (idx, r) in records.iter().enumerate() {
-                        if let Some(next) = records.get(idx + 2) {
-                            prefetch_resource_t0(next.resource, true);
-                        }
-                        #[cfg(feature = "diagnostics")]
-                        {
+                    GROUP_TEXTURE => {
+                        let _zt = larp_tracy::zone_fine!("barrier: read_tex");
+                        let t_g = sub_ns.as_ref().map(|_| std::time::Instant::now());
+                        // SAFETY: the group holds `count` texture barriers.
+                        let records = unsafe {
+                            std::slice::from_raw_parts(group.records.cast::<TextureRecord>(), group.count as usize)
+                        };
+                        stats::add(stats::TEXTURE_ENTRIES, u64::from(group.count));
+                        read.textures.reserve(records.len());
+                        read.tex_no_elide.reserve(records.len());
+                        read.says.reserve(records.len());
+                        let exact_srv = exact_srv_layout();
+                        let direct = list.is_none_or(|l| l.alloc_kind() != crate::allocators::COMPUTE);
+                        let discard_mode = discard_zero_mode();
+                        let scoped_multi = scoped_multi_barriers();
+                        for (idx, r) in records.iter().enumerate() {
+                            if let Some(next) = records.get(idx + 2) {
+                                prefetch_resource_t0(next.resource, true);
+                            }
                             *pairs.entry(Global { sync: r.sync, access: r.access }).or_insert(0) += 1;
                             if r.sub[1] != 0 || r.sub[0] != ALL_SUBRESOURCES {
                                 read.ranged_named.push(r.resource);
@@ -5854,15 +6048,15 @@ fn read_into_with_full_impl(
                             } else {
                                 read.told.push((r.resource, r.layout[1]));
                             }
+                            read.texture_with(r, exact_srv, direct, discard_mode, scoped_multi, &mut last_tex);
                         }
-                        read.texture_with(r, exact_srv, direct, discard_mode, scoped_multi, &mut last_tex);
+                        if let Some(t) = t_g {
+                            rtex_acc += t.elapsed().as_nanos() as u64;
+                        }
                     }
-                    if let Some(t) = t_g {
-                        rtex_acc += t.elapsed().as_nanos() as u64;
+                    _ => {
+                        read.record_unknown_group();
                     }
-                }
-                _ => {
-                    read.record_unknown_group();
                 }
             }
         }
@@ -15616,6 +15810,186 @@ mod device_copy_source_tests {
         read_into_with_full(None, 2, mixed_groups.as_ptr().cast(), &mut r, 0, true);
         assert_eq!(r.covered_reads, 0, "mixed texture+buffer call must disable post-FULL covered elision");
         assert_eq!(r.kept, vec![indirect_read]);
+    }
+
+    #[test]
+    fn cpu144_single_buffer_fast_path_matches_legacy_group_path() {
+        use super::{
+            ACCESS_CONSTANT_BUFFER, ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE,
+            ACCESS_UNORDERED_ACCESS, BF_SCOPED_BUFFER, BF_SCOPED_MULTI, BufferCopyResolver,
+            BufferRecord, GROUP_BUFFER, Global, Group, Read, SYNC_ALL_SHADING,
+            SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT, SYNC_NONE, SYNC_SPLIT,
+            read_buffer_group_fast_with, read_into_with_full, read_single_buffer_fast_with,
+        };
+        use crate::shadow::ExistingCopies;
+
+        struct MockResolver {
+            bytes: Option<(*mut u8, u64)>,
+            mode: u8, // 0=Scoped, 1=NoneBacked, 2=Fallback
+            raws: &'static [usize],
+        }
+        impl BufferCopyResolver for MockResolver {
+            fn buffer_bytes(&mut self, _res: usize) -> Option<(*mut u8, u64)> {
+                self.bytes
+            }
+            fn existing_copies(
+                &mut self,
+                _ptr: u64,
+                _len: u64,
+                _scratch: &mut Vec<std::sync::Arc<crate::shadow::Shadow>>,
+                mut on_raw: impl FnMut(usize),
+            ) -> ExistingCopies {
+                for &raw in self.raws {
+                    on_raw(raw);
+                }
+                match self.mode {
+                    0 => ExistingCopies::Scoped(self.raws.len()),
+                    1 => ExistingCopies::NoneBacked,
+                    _ => ExistingCopies::Fallback,
+                }
+            }
+        }
+
+        let cases = [
+            // SYNC_NONE acquire with NO_ACCESS -> dropped[0] + buf_acquires
+            BufferRecord {
+                sync: [SYNC_NONE, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS],
+                resource: 0x1000,
+                offset: 0,
+                size: u64::MAX,
+            },
+            // SYNC_NONE release -> dropped[1]
+            BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_NONE],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS],
+                resource: 0x1000,
+                offset: 0,
+                size: u64::MAX,
+            },
+            // SYNC_SPLIT begin -> dropped[0] + split_begins (diag)
+            BufferRecord {
+                sync: [SYNC_NONE, SYNC_SPLIT],
+                access: [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE],
+                resource: 0x1000,
+                offset: 0,
+                size: u64::MAX,
+            },
+            // Pure RAR -> elided (covered_reads == 1 when covered)
+            BufferRecord {
+                sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_SHADER_RESOURCE, ACCESS_CONSTANT_BUFFER],
+                resource: 0x2000,
+                offset: 0,
+                size: u64::MAX,
+            },
+            // Scoped UAV -> SRV buffer barrier
+            BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                resource: 0x3000,
+                offset: 0,
+                size: u64::MAX,
+            },
+            // Indirect-ordering read -> orders_indirect + scoped push
+            BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                resource: 0x4000,
+                offset: 0,
+                size: u64::MAX,
+            },
+            // res == 0 write -> kept global
+            BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                resource: 0,
+                offset: 0,
+                size: u64::MAX,
+            },
+        ];
+
+        for covered in [false, true] {
+            for mode in 0..3u8 {
+                for rec in &cases {
+                    let mut fast_r = Read::default();
+                    let mut grp_r = Read::default();
+                    let bytes = (mode != 2).then_some((0x8000usize as *mut u8, 64));
+                    let raws: &'static [usize] = if mode == 0 { &[0x9000usize] } else { &[] };
+                    let mut m1 = MockResolver { bytes, mode, raws };
+                    let mut m2 = MockResolver { bytes, mode, raws };
+                    read_single_buffer_fast_with(rec, &mut fast_r, covered, &mut m1);
+                    let skips =
+                        read_buffer_group_fast_with(std::slice::from_ref(rec), &mut grp_r, covered, &mut m2);
+                    assert_eq!(skips, 0);
+                    assert_eq!(fast_r.dropped, grp_r.dropped);
+                    assert_eq!(fast_r.covered_reads, grp_r.covered_reads);
+                    assert_eq!(fast_r.orders_indirect, grp_r.orders_indirect);
+                    assert_eq!(fast_r.kept, grp_r.kept);
+                    assert_eq!(fast_r.buf_acquires, grp_r.buf_acquires);
+                    assert_eq!(fast_r.buf_title_keys, grp_r.buf_title_keys);
+                    assert_eq!(fast_r.buffers.len(), grp_r.buffers.len());
+                    for (a, b) in fast_r.buffers.iter().zip(&grp_r.buffers) {
+                        assert_eq!(a.sync, b.sync);
+                        assert_eq!(a.access, b.access);
+                        assert_eq!(a.resource, b.resource);
+                        assert_eq!(a.offset, b.offset);
+                        assert_eq!(a.size, b.size);
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    assert_eq!(fast_r.split_begins, grp_r.split_begins);
+                }
+            }
+        }
+
+        // `read_into_with_full` count == 0 and single-group buffer covered == true.
+        let mut r = Read::default();
+        read_into_with_full(
+            None,
+            0,
+            std::ptr::null::<Group>().cast(),
+            &mut r,
+            BF_SCOPED_BUFFER | BF_SCOPED_MULTI,
+            true,
+        );
+        // Null pointer still records unknown group (preserves existing contract).
+        assert_eq!(r.kept, vec![super::FULL]);
+
+        let mut empty_non_null = [Group {
+            kind: GROUP_BUFFER,
+            count: 0,
+            records: std::ptr::null(),
+        }];
+        read_into_with_full(
+            None,
+            0,
+            empty_non_null.as_ptr().cast(),
+            &mut r,
+            BF_SCOPED_BUFFER | BF_SCOPED_MULTI,
+            true,
+        );
+        assert!(r.kept.is_empty());
+        assert_eq!(r.covered_reads, 0);
+
+        let single_rar = [BufferRecord {
+            sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_CONSTANT_BUFFER],
+            resource: 0,
+            offset: 0,
+            size: u64::MAX,
+        }];
+        empty_non_null[0] = Group {
+            kind: GROUP_BUFFER,
+            count: 1,
+            records: single_rar.as_ptr().cast(),
+        };
+        read_into_with_full(None, 1, empty_non_null.as_ptr().cast(), &mut r, 0, true);
+        assert_eq!(r.covered_reads, 1);
+        assert!(r.kept.is_empty());
+        let _ = Global {
+            sync: single_rar[0].sync,
+            access: single_rar[0].access,
+        };
     }
 
     #[test]

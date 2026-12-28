@@ -945,12 +945,23 @@ fn log_bulk_pin_once(pool: &'static str, before: usize, mask: usize) {
     }
 }
 
+/// Minimum free background E-core logical CPUs required for `AudioCores::Auto`
+/// to offload the 4 dedicated `larp-apu`/`larp-dsp` threads off hybrid P-cores.
+const MIN_AUDIO_ECO_CORES: u32 = 4;
+
 /// What `LARP_AUDIO_CORES` asks for dedicated audio/DSP coprocessor threads (`W19Q-2F`):
-/// - `fast` (default): P-cores / preferred L3 CCD (avoids E-core latency & cross-CCD bounce).
+/// - `auto` (default): on true hybrid CPUs with `>= 4` background E-core LPs (e.g. `8P+8E`
+///   `i7-14650HX`), pins `ABOVE_NORMAL` audio/DSP workers to E-cores so they hit their
+///   `5.3 ms` deadline without preempting P-core game/recording threads; falls back to `fast`
+///   on non-hybrid CPUs (incl. dual-CCD AMD and `<= 12T` `GH #78` CPUs) or `< 4` E-cores.
+/// - `eco`: pins to hybrid E-cores when available (even `< 4`), else falls back to `fast`.
+/// - `fast`: P-cores / preferred L3 CCD (avoids E-core latency & cross-CCD bounce).
 /// - `primary`: compact primary physical-core cluster within the fast domain (tightest cache locality).
 /// - `all`: unrestricted across the process affinity mask.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum AudioCores {
+    Auto,
+    Eco,
     Fast,
     Primary,
     All,
@@ -958,9 +969,11 @@ pub(crate) enum AudioCores {
 
 fn parse_audio_cores(raw: Option<&str>) -> AudioCores {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("eco" | "e" | "ecore" | "ecores" | "slow") => AudioCores::Eco,
+        Some("fast" | "p" | "pcore" | "pcores") => AudioCores::Fast,
         Some("primary") => AudioCores::Primary,
         Some("all" | "any" | "free" | "0" | "off") => AudioCores::All,
-        _ => AudioCores::Fast,
+        _ => AudioCores::Auto,
     }
 }
 
@@ -970,27 +983,79 @@ fn audio_cores_mode() -> AudioCores {
         let m = parse_audio_cores(std::env::var("LARP_AUDIO_CORES").ok().as_deref());
         tracing::info!(
             mode = ?m,
-            "audio cores: coprocessor affinity policy (LARP_AUDIO_CORES=fast|primary|all)"
+            "audio cores: coprocessor affinity policy (LARP_AUDIO_CORES=auto|eco|fast|primary|all)"
         );
         m
     })
 }
 
-/// Computes the affinity mask for audio/DSP coprocessor workers.
-/// Returns `None` when workers should remain unrestricted across all allowed CPUs.
+/// Returns the background E-core bitmask on true hybrid CPUs (distinct efficiency classes),
+/// excluding any E-cores lent to title/frame threads via `LARP_CORES_E_SHARE`.
+/// Returns `None` on uniform-class CPUs (dual-CCD AMD Ryzen and `<= 12T` non-hybrid CPUs).
+fn hybrid_e_mask_from_cores(cores: &[(u8, u64)], allowed: u64, e_share_pct: u32) -> Option<u64> {
+    let fastest = cores.iter().map(|core| core.0).max()?;
+    if cores.iter().all(|core| core.0 == fastest) {
+        return None;
+    }
+    let lesser = cores
+        .iter()
+        .filter(|core| core.0 != fastest)
+        .fold(0u64, |acc, core| acc | core.1)
+        & allowed;
+    let (_, bg_only) = split_lesser_cores(lesser, e_share_pct);
+    (bg_only != 0 && bg_only != allowed).then_some(bg_only)
+}
+
+fn hybrid_e_cores() -> Option<usize> {
+    static ECO: OnceLock<Option<usize>> = OnceLock::new();
+    *ECO.get_or_init(|| {
+        let allowed = process_allowed_mask() as u64;
+        if allowed == 0 {
+            return None;
+        }
+        let cores = classed_cores().ok()?;
+        hybrid_e_mask_from_cores(&cores, allowed, e_core_share_percent()).map(|m| m as usize)
+    })
+}
+
+/// Computes `(tier, affinity_mask)` for audio/DSP coprocessor workers.
+/// Returns `None` mask when workers should remain unrestricted across all allowed CPUs.
 fn select_audio_cores_mask(
     mode: AudioCores,
     fast_mask: Option<usize>,
+    hybrid_e_mask: Option<usize>,
     allowed_mask: usize,
-) -> Option<usize> {
+) -> (&'static str, Option<usize>) {
     if allowed_mask == 0 {
-        return None;
+        return ("all", None);
     }
+    let fast_filtered = fast_mask
+        .map(|m| m & allowed_mask)
+        .filter(|&m| m != 0 && m != allowed_mask);
+    let eco_filtered = hybrid_e_mask
+        .map(|m| m & allowed_mask)
+        .filter(|&m| m != 0 && m != allowed_mask);
     match mode {
-        AudioCores::All => None,
-        AudioCores::Fast => fast_mask
-            .map(|m| m & allowed_mask)
-            .filter(|&m| m != 0 && m != allowed_mask),
+        AudioCores::All => ("all", None),
+        AudioCores::Auto => {
+            if let Some(m) = eco_filtered.filter(|m| m.count_ones() >= MIN_AUDIO_ECO_CORES) {
+                ("eco", Some(m))
+            } else if let Some(m) = fast_filtered {
+                ("fast", Some(m))
+            } else {
+                ("all", None)
+            }
+        }
+        AudioCores::Eco => {
+            if let Some(m) = eco_filtered {
+                ("eco", Some(m))
+            } else if let Some(m) = fast_filtered {
+                ("fast", Some(m))
+            } else {
+                ("all", None)
+            }
+        }
+        AudioCores::Fast => (if fast_filtered.is_some() { "fast" } else { "all" }, fast_filtered),
         AudioCores::Primary => {
             let domain = fast_mask
                 .map(|m| m & allowed_mask)
@@ -1008,7 +1073,8 @@ fn select_audio_cores_mask(
                 picked |= lsb;
                 rem &= !lsb;
             }
-            (picked != 0 && picked != allowed_mask).then_some(picked)
+            let mask = (picked != 0 && picked != allowed_mask).then_some(picked);
+            (if mask.is_some() { "primary" } else { "all" }, mask)
         }
     }
 }
@@ -1040,11 +1106,16 @@ fn process_allowed_mask() -> usize {
 }
 
 /// Places the calling dedicated audio/DSP coprocessor thread according to
-/// `LARP_AUDIO_CORES=fast|primary|all` (`W19Q-2F`).
+/// `LARP_AUDIO_CORES=auto|eco|fast|primary|all` (`W19Q-2F`).
 pub(crate) fn audio_coproc_thread(pool: &'static str) {
-    let mode = audio_cores_mode();
+    let audio_mode = audio_cores_mode();
     let allowed = process_allowed_mask();
-    let mask = select_audio_cores_mask(mode, bound_to(), allowed);
+    let eco = if audio_mode == AudioCores::Auto && mode() == Mode::Free {
+        None
+    } else {
+        hybrid_e_cores()
+    };
+    let (tier, mask) = select_audio_cores_mask(audio_mode, bound_to(), eco, allowed);
     let n = AUDIO_THREADS_PLACED.fetch_add(1, Relaxed) + 1;
     if let Some(mask) = mask {
         let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
@@ -1055,17 +1126,19 @@ pub(crate) fn audio_coproc_thread(pool: &'static str) {
             said.push(pool);
             tracing::info!(
                 pool,
-                ?mode,
+                mode = ?audio_mode,
+                tier,
                 before = listed(before as u64),
                 now = listed(mask as u64),
                 audio_threads_placed = n,
-                "audio cores: pinned coprocessor worker (LARP_AUDIO_CORES=fast|primary|all)"
+                "audio cores: pinned coprocessor worker (LARP_AUDIO_CORES=auto|eco|fast|primary|all)"
             );
         }
     } else if n <= 4 {
         tracing::debug!(
             pool,
-            ?mode,
+            mode = ?audio_mode,
+            tier,
             audio_threads_placed = n,
             "audio cores: coprocessor worker running across all allowed CPUs"
         );
@@ -2791,21 +2864,53 @@ mod tests {
             AudioCores, PRIORITY_BELOW_NORMAL, PRIORITY_NORMAL, bink_decode_thread_policy,
             parse_audio_cores, parse_bink_priority, select_audio_cores_mask,
         };
-        assert_eq!(parse_audio_cores(None), AudioCores::Fast);
+        assert_eq!(parse_audio_cores(None), AudioCores::Auto);
+        assert_eq!(parse_audio_cores(Some("auto")), AudioCores::Auto);
+        assert_eq!(parse_audio_cores(Some("ECO")), AudioCores::Eco);
         assert_eq!(parse_audio_cores(Some("fast")), AudioCores::Fast);
         assert_eq!(parse_audio_cores(Some("PRIMARY")), AudioCores::Primary);
         assert_eq!(parse_audio_cores(Some("all")), AudioCores::All);
         assert_eq!(parse_audio_cores(Some("0")), AudioCores::All);
 
         // Hybrid 8P (0x00FF) + 8E (0xFF00) host (allowed = 0xFFFF).
-        assert_eq!(select_audio_cores_mask(AudioCores::All, Some(0x00FF), 0xFFFF), None);
-        assert_eq!(select_audio_cores_mask(AudioCores::Fast, Some(0x00FF), 0xFFFF), Some(0x00FF));
-        assert_eq!(select_audio_cores_mask(AudioCores::Primary, Some(0x00FF), 0xFFFF), Some(0x0003));
-        // Uniform host (fast_mask = None).
-        assert_eq!(select_audio_cores_mask(AudioCores::Fast, None, 0xFFFF), None);
-        assert_eq!(select_audio_cores_mask(AudioCores::Primary, None, 0xFFFF), Some(0x0003));
+        assert_eq!(
+            select_audio_cores_mask(AudioCores::Auto, Some(0x00FF), Some(0xFF00), 0xFFFF),
+            ("eco", Some(0xFF00))
+        );
+        assert_eq!(
+            select_audio_cores_mask(AudioCores::Eco, Some(0x00FF), Some(0xFF00), 0xFFFF),
+            ("eco", Some(0xFF00))
+        );
+        assert_eq!(
+            select_audio_cores_mask(AudioCores::All, Some(0x00FF), Some(0xFF00), 0xFFFF),
+            ("all", None)
+        );
+        assert_eq!(
+            select_audio_cores_mask(AudioCores::Fast, Some(0x00FF), Some(0xFF00), 0xFFFF),
+            ("fast", Some(0x00FF))
+        );
+        assert_eq!(
+            select_audio_cores_mask(AudioCores::Primary, Some(0x00FF), Some(0xFF00), 0xFFFF),
+            ("primary", Some(0x0003))
+        );
+        // Uniform host (fast_mask = None, hybrid_e_mask = None).
+        assert_eq!(
+            select_audio_cores_mask(AudioCores::Auto, None, None, 0xFFFF),
+            ("all", None)
+        );
+        assert_eq!(
+            select_audio_cores_mask(AudioCores::Fast, None, None, 0xFFFF),
+            ("all", None)
+        );
+        assert_eq!(
+            select_audio_cores_mask(AudioCores::Primary, None, None, 0xFFFF),
+            ("primary", Some(0x0003))
+        );
         // Narrow 2-CPU host: Primary matches allowed so returns None (no redundant pin).
-        assert_eq!(select_audio_cores_mask(AudioCores::Primary, None, 0x0003), None);
+        assert_eq!(
+            select_audio_cores_mask(AudioCores::Primary, None, None, 0x0003),
+            ("all", None)
+        );
 
         // Bink2 Tier-2 policy: routes onto slow_mask at BELOW_NORMAL by default, NORMAL on override.
         assert_eq!(parse_bink_priority(None), PRIORITY_BELOW_NORMAL);
@@ -2825,6 +2930,97 @@ mod tests {
         assert_eq!(
             bink_decode_thread_policy(true, Some(0xFFFF), 0xFFFF, PRIORITY_BELOW_NORMAL),
             (None, PRIORITY_BELOW_NORMAL)
+        );
+    }
+
+    #[test]
+    fn audio_cores_hybrid_eco_and_gh78_non_hybrid() {
+        use super::{AudioCores, hybrid_e_mask_from_cores, select_audio_cores_mask};
+
+        // i7-14650HX: 8P SMT (16 LPs, class 1) + 8E (8 LPs, class 0) = 24T.
+        let mut hx_cores = Vec::with_capacity(16);
+        for p in 0..8 {
+            hx_cores.push((1u8, 0b11u64 << (p * 2)));
+        }
+        for e in 0..8 {
+            hx_cores.push((0u8, 1u64 << (16 + e)));
+        }
+        let hx_allowed = 0x00FF_FFFFu64;
+        let hx_eco = hybrid_e_mask_from_cores(&hx_cores, hx_allowed, 0);
+        assert_eq!(hx_eco, Some(0x00FF_0000));
+        assert_eq!(
+            select_audio_cores_mask(AudioCores::Auto, Some(0x0000_FFFF), hx_eco.map(|m| m as usize), hx_allowed as usize),
+            ("eco", Some(0x00FF_0000))
+        );
+        // With 50% E-core share lent to title (4 remain), Auto stays on the 4 remaining E-cores.
+        let hx_eco_50 = hybrid_e_mask_from_cores(&hx_cores, hx_allowed, 50);
+        assert_eq!(hx_eco_50, Some(0x00F0_0000));
+        assert_eq!(
+            select_audio_cores_mask(AudioCores::Auto, Some(0x0000_FFFF), hx_eco_50.map(|m| m as usize), hx_allowed as usize),
+            ("eco", Some(0x00F0_0000))
+        );
+        // With 75% E-core share lent to title (2 remain < MIN_AUDIO_ECO_CORES=4), Auto falls back to Fast.
+        let hx_eco_75 = hybrid_e_mask_from_cores(&hx_cores, hx_allowed, 75);
+        assert_eq!(hx_eco_75, Some(0x00C0_0000));
+        assert_eq!(
+            select_audio_cores_mask(AudioCores::Auto, Some(0x0000_FFFF), hx_eco_75.map(|m| m as usize), hx_allowed as usize),
+            ("fast", Some(0x0000_FFFF))
+        );
+        assert_eq!(
+            select_audio_cores_mask(AudioCores::Eco, Some(0x0000_FFFF), hx_eco_75.map(|m| m as usize), hx_allowed as usize),
+            ("eco", Some(0x00C0_0000))
+        );
+
+        // 4P+4E (popcount 4 == MIN_AUDIO_ECO_CORES): Auto offloads to E-cores.
+        let hybrid_4e: Vec<(u8, u64)> = (0..4)
+            .map(|p| (1u8, 0b11u64 << (p * 2)))
+            .chain((0..4).map(|e| (0u8, 1u64 << (8 + e))))
+            .collect();
+        let eco_4e = hybrid_e_mask_from_cores(&hybrid_4e, 0x0FFF, 0);
+        assert_eq!(eco_4e, Some(0x0F00));
+        assert_eq!(
+            select_audio_cores_mask(AudioCores::Auto, None, eco_4e.map(|m| m as usize), 0x0FFF),
+            ("eco", Some(0x0F00))
+        );
+
+        // 4P+2E (popcount 2 < 4): Auto avoids crowding 4 audio threads onto 2 E-cores.
+        let hybrid_2e: Vec<(u8, u64)> = (0..4)
+            .map(|p| (1u8, 0b11u64 << (p * 2)))
+            .chain((0..2).map(|e| (0u8, 1u64 << (8 + e))))
+            .collect();
+        let eco_2e = hybrid_e_mask_from_cores(&hybrid_2e, 0x03FF, 0);
+        assert_eq!(eco_2e, Some(0x0300));
+        assert_eq!(
+            select_audio_cores_mask(AudioCores::Auto, Some(0x00FF), eco_2e.map(|m| m as usize), 0x03FF),
+            ("fast", Some(0x00FF))
+        );
+        assert_eq!(
+            select_audio_cores_mask(AudioCores::Eco, Some(0x00FF), eco_2e.map(|m| m as usize), 0x03FF),
+            ("eco", Some(0x0300))
+        );
+
+        // 8C/16T non-hybrid (e.g. Ryzen 7 7700X, uniform class 0): never routed to E-cores.
+        let zen_8c: Vec<(u8, u64)> = (0..8).map(|c| (0u8, 0b11u64 << (c * 2))).collect();
+        assert_eq!(hybrid_e_mask_from_cores(&zen_8c, 0xFFFF, 0), None);
+        assert_eq!(
+            select_audio_cores_mask(AudioCores::Auto, None, None, 0xFFFF),
+            ("all", None)
+        );
+        // Dual-CCD uniform AMD (e.g. 9950X3D, all class 0): stays on preferred CCD (`fast_mask`),
+        // never pushed onto CCD1 by `hybrid_e_mask_from_cores`.
+        let amd_dual: Vec<(u8, u64)> = (0..16).map(|c| (0u8, 0b11u64 << (c * 2))).collect();
+        assert_eq!(hybrid_e_mask_from_cores(&amd_dual, 0xFFFF_FFFF, 0), None);
+        assert_eq!(
+            select_audio_cores_mask(AudioCores::Auto, Some(0x0000_FFFF), None, 0xFFFF_FFFF),
+            ("fast", Some(0x0000_FFFF))
+        );
+
+        // 6C/12T non-hybrid (i7-8700K, GH #78): unrestricted across all 12 threads.
+        let cpu_6c12t: Vec<(u8, u64)> = (0..6).map(|c| (0u8, 0b11u64 << (c * 2))).collect();
+        assert_eq!(hybrid_e_mask_from_cores(&cpu_6c12t, 0x0FFF, 0), None);
+        assert_eq!(
+            select_audio_cores_mask(AudioCores::Auto, None, None, 0x0FFF),
+            ("all", None)
         );
     }
 

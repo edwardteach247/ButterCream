@@ -1508,8 +1508,10 @@ pub(crate) unsafe fn stream_copy_wc_unfenced(from: *const u8, to: *mut u8, bytes
         }
         return false;
     }
-    // Align destination `to` to a 64-byte cache line; both `stream_lines_avx512`
-    // and `stream_lines_avx` use unaligned loads so NT stores run regardless of `from % 64`.
+    // Align destination `to` to a 64-byte cache line; `stream_lines_avx512` uses
+    // aligned `_mm512_load_si512` (512B unroll) for `from % 64 == 0` and 64B-aligned
+    // `permutex2var`/shift recombination for `from % 64 != 0`, so NT stores run
+    // regardless of `from % 64` with zero split loads on AVX-512F.
     let head = ((to as usize).wrapping_neg() & (CACHE_LINE - 1)).min(bytes);
     let lines = (bytes - head) & !(CACHE_LINE - 1);
     let mut did_nt = false;
@@ -1657,31 +1659,175 @@ unsafe fn copy_wc_small_nonoverlapping_avx(from: *const u8, to: *mut u8, bytes: 
 #[target_feature(enable = "avx512f")]
 #[allow(clippy::incompatible_msrv)]
 unsafe fn stream_lines_avx512(from: *const u8, to: *mut u8, bytes: usize) {
-    use std::arch::x86_64::{_mm512_loadu_si512, _mm512_stream_si512};
+    use std::arch::x86_64::{
+        _mm_cvtsi64_si128, _mm512_add_epi64, _mm512_load_si512, _mm512_or_si512,
+        _mm512_permutex2var_epi64, _mm512_set_epi64, _mm512_set1_epi64, _mm512_sll_epi64,
+        _mm512_srl_epi64, _mm512_stream_si512,
+    };
     debug_assert_eq!((to as usize) % CACHE_LINE, 0);
     debug_assert_eq!(bytes % CACHE_LINE, 0);
-    // 4 x 64 B ZMMs (zmm0..zmm3: strictly Win64-volatile, zero xmm6..15 saves).
+    if bytes == 0 {
+        return;
+    }
     // Manual `_mm_prefetch(_MM_HINT_NTA)` dropped so Zen 4 HW prefetcher streams cleanly.
+    let src_off = (from as usize) & (CACHE_LINE - 1);
     let mut off = 0usize;
-    while off + 256 <= bytes {
-        // SAFETY: `to + off` is 64-byte aligned; `off + 256 <= bytes`.
-        unsafe {
-            let a = _mm512_loadu_si512(from.add(off).cast());
-            let b = _mm512_loadu_si512(from.add(off + 64).cast());
-            let c = _mm512_loadu_si512(from.add(off + 128).cast());
-            let d = _mm512_loadu_si512(from.add(off + 192).cast());
-            _mm512_stream_si512(to.add(off).cast(), a);
-            _mm512_stream_si512(to.add(off + 64).cast(), b);
-            _mm512_stream_si512(to.add(off + 128).cast(), c);
-            _mm512_stream_si512(to.add(off + 192).cast(), d);
+    if src_off == 0 {
+        // Aligned `from` & `to`: 512B/iter (8 x 64B ZMMs, 4 live at a time to stay
+        // within volatile `zmm0..zmm3` without callee-saved `xmm6..15` spills).
+        while off + 512 <= bytes {
+            // SAFETY: `from + off` and `to + off` are 64B-aligned; `off + 512 <= bytes`.
+            unsafe {
+                let a = _mm512_load_si512(from.add(off).cast());
+                let b = _mm512_load_si512(from.add(off + 64).cast());
+                let c = _mm512_load_si512(from.add(off + 128).cast());
+                let d = _mm512_load_si512(from.add(off + 192).cast());
+                _mm512_stream_si512(to.add(off).cast(), a);
+                _mm512_stream_si512(to.add(off + 64).cast(), b);
+                _mm512_stream_si512(to.add(off + 128).cast(), c);
+                _mm512_stream_si512(to.add(off + 192).cast(), d);
+                let e = _mm512_load_si512(from.add(off + 256).cast());
+                let f = _mm512_load_si512(from.add(off + 320).cast());
+                let g = _mm512_load_si512(from.add(off + 384).cast());
+                let h = _mm512_load_si512(from.add(off + 448).cast());
+                _mm512_stream_si512(to.add(off + 256).cast(), e);
+                _mm512_stream_si512(to.add(off + 320).cast(), f);
+                _mm512_stream_si512(to.add(off + 384).cast(), g);
+                _mm512_stream_si512(to.add(off + 448).cast(), h);
+            }
+            off += 512;
         }
-        off += 256;
+        while off < bytes {
+            // SAFETY: `from + off` and `to + off` are 64B-aligned; `off + 64 <= bytes`.
+            unsafe {
+                let a = _mm512_load_si512(from.add(off).cast());
+                _mm512_stream_si512(to.add(off).cast(), a);
+            }
+            off += CACHE_LINE;
+        }
+        return;
+    }
+
+    // Unaligned `from`: load strictly 64B-aligned lines starting at `aligned_from`
+    // (same 64B line & 4 KiB OS page as `from`) and recombine via pure AVX-512F
+    // `vpermt2q` (plus `vpsrlq`/`vpsllq`/`vporq` when `src_off & 7 != 0`).
+    // Every loaded line `k` satisfies `k * 64 < src_off + bytes`, so it contains
+    // at least 1 valid byte of `[from, from + bytes)`; bytes outside are discarded.
+    let aligned_from = from.wrapping_sub(src_off);
+    let q = (src_off >> 3) as i64;
+    let b = src_off & 7;
+    let base_idx = _mm512_set_epi64(7, 6, 5, 4, 3, 2, 1, 0);
+    let idx = _mm512_add_epi64(base_idx, _mm512_set1_epi64(q));
+    // SAFETY: `aligned_from` is 64B-aligned and shares the 4 KiB page of `from` (`bytes >= 64`).
+    let mut l0 = unsafe { _mm512_load_si512(aligned_from.cast()) };
+    if b == 0 {
+        while off + 512 <= bytes {
+            // SAFETY: `off + 512 <= bytes` and `src_off >= 8` guarantee `aligned_from + off + 512`
+            // holds at least 8 valid bytes of `[from, from + bytes)`.
+            unsafe {
+                let l1 = _mm512_load_si512(aligned_from.add(off + 64).cast());
+                let l2 = _mm512_load_si512(aligned_from.add(off + 128).cast());
+                let l3 = _mm512_load_si512(aligned_from.add(off + 192).cast());
+                let l4 = _mm512_load_si512(aligned_from.add(off + 256).cast());
+                _mm512_stream_si512(to.add(off).cast(), _mm512_permutex2var_epi64(l0, idx, l1));
+                _mm512_stream_si512(to.add(off + 64).cast(), _mm512_permutex2var_epi64(l1, idx, l2));
+                _mm512_stream_si512(to.add(off + 128).cast(), _mm512_permutex2var_epi64(l2, idx, l3));
+                _mm512_stream_si512(to.add(off + 192).cast(), _mm512_permutex2var_epi64(l3, idx, l4));
+                let l5 = _mm512_load_si512(aligned_from.add(off + 320).cast());
+                let l6 = _mm512_load_si512(aligned_from.add(off + 384).cast());
+                let l7 = _mm512_load_si512(aligned_from.add(off + 448).cast());
+                let l8 = _mm512_load_si512(aligned_from.add(off + 512).cast());
+                _mm512_stream_si512(to.add(off + 256).cast(), _mm512_permutex2var_epi64(l4, idx, l5));
+                _mm512_stream_si512(to.add(off + 320).cast(), _mm512_permutex2var_epi64(l5, idx, l6));
+                _mm512_stream_si512(to.add(off + 384).cast(), _mm512_permutex2var_epi64(l6, idx, l7));
+                _mm512_stream_si512(to.add(off + 448).cast(), _mm512_permutex2var_epi64(l7, idx, l8));
+                l0 = l8;
+            }
+            off += 512;
+        }
+        while off < bytes {
+            // SAFETY: `off + 64 <= bytes` and `src_off >= 8` guarantee `aligned_from + off + 64`
+            // holds at least 8 valid bytes of `[from, from + bytes)`.
+            unsafe {
+                let l1 = _mm512_load_si512(aligned_from.add(off + CACHE_LINE).cast());
+                _mm512_stream_si512(to.add(off).cast(), _mm512_permutex2var_epi64(l0, idx, l1));
+                l0 = l1;
+            }
+            off += CACHE_LINE;
+        }
+        return;
+    }
+
+    let idx1 = _mm512_add_epi64(idx, _mm512_set1_epi64(1));
+    let sr = _mm_cvtsi64_si128((b * 8) as i64);
+    let sl = _mm_cvtsi64_si128((64 - b * 8) as i64);
+    while off + 512 <= bytes {
+        // SAFETY: `off + 512 <= bytes` and `src_off >= 1` guarantee `aligned_from + off + 512`
+        // holds at least 1 valid byte of `[from, from + bytes)`.
+        unsafe {
+            let l1 = _mm512_load_si512(aligned_from.add(off + 64).cast());
+            let l2 = _mm512_load_si512(aligned_from.add(off + 128).cast());
+            let l3 = _mm512_load_si512(aligned_from.add(off + 192).cast());
+            let l4 = _mm512_load_si512(aligned_from.add(off + 256).cast());
+            let o0 = _mm512_or_si512(
+                _mm512_srl_epi64(_mm512_permutex2var_epi64(l0, idx, l1), sr),
+                _mm512_sll_epi64(_mm512_permutex2var_epi64(l0, idx1, l1), sl),
+            );
+            let o1 = _mm512_or_si512(
+                _mm512_srl_epi64(_mm512_permutex2var_epi64(l1, idx, l2), sr),
+                _mm512_sll_epi64(_mm512_permutex2var_epi64(l1, idx1, l2), sl),
+            );
+            let o2 = _mm512_or_si512(
+                _mm512_srl_epi64(_mm512_permutex2var_epi64(l2, idx, l3), sr),
+                _mm512_sll_epi64(_mm512_permutex2var_epi64(l2, idx1, l3), sl),
+            );
+            let o3 = _mm512_or_si512(
+                _mm512_srl_epi64(_mm512_permutex2var_epi64(l3, idx, l4), sr),
+                _mm512_sll_epi64(_mm512_permutex2var_epi64(l3, idx1, l4), sl),
+            );
+            _mm512_stream_si512(to.add(off).cast(), o0);
+            _mm512_stream_si512(to.add(off + 64).cast(), o1);
+            _mm512_stream_si512(to.add(off + 128).cast(), o2);
+            _mm512_stream_si512(to.add(off + 192).cast(), o3);
+            let l5 = _mm512_load_si512(aligned_from.add(off + 320).cast());
+            let l6 = _mm512_load_si512(aligned_from.add(off + 384).cast());
+            let l7 = _mm512_load_si512(aligned_from.add(off + 448).cast());
+            let l8 = _mm512_load_si512(aligned_from.add(off + 512).cast());
+            let o4 = _mm512_or_si512(
+                _mm512_srl_epi64(_mm512_permutex2var_epi64(l4, idx, l5), sr),
+                _mm512_sll_epi64(_mm512_permutex2var_epi64(l4, idx1, l5), sl),
+            );
+            let o5 = _mm512_or_si512(
+                _mm512_srl_epi64(_mm512_permutex2var_epi64(l5, idx, l6), sr),
+                _mm512_sll_epi64(_mm512_permutex2var_epi64(l5, idx1, l6), sl),
+            );
+            let o6 = _mm512_or_si512(
+                _mm512_srl_epi64(_mm512_permutex2var_epi64(l6, idx, l7), sr),
+                _mm512_sll_epi64(_mm512_permutex2var_epi64(l6, idx1, l7), sl),
+            );
+            let o7 = _mm512_or_si512(
+                _mm512_srl_epi64(_mm512_permutex2var_epi64(l7, idx, l8), sr),
+                _mm512_sll_epi64(_mm512_permutex2var_epi64(l7, idx1, l8), sl),
+            );
+            _mm512_stream_si512(to.add(off + 256).cast(), o4);
+            _mm512_stream_si512(to.add(off + 320).cast(), o5);
+            _mm512_stream_si512(to.add(off + 384).cast(), o6);
+            _mm512_stream_si512(to.add(off + 448).cast(), o7);
+            l0 = l8;
+        }
+        off += 512;
     }
     while off < bytes {
-        // SAFETY: `to + off` is 64-byte aligned; `off + 64 <= bytes`.
+        // SAFETY: `off + 64 <= bytes` and `src_off >= 1` guarantee `aligned_from + off + 64`
+        // holds at least 1 valid byte of `[from, from + bytes)`.
         unsafe {
-            let a = _mm512_loadu_si512(from.add(off).cast());
-            _mm512_stream_si512(to.add(off).cast(), a);
+            let l1 = _mm512_load_si512(aligned_from.add(off + CACHE_LINE).cast());
+            let o = _mm512_or_si512(
+                _mm512_srl_epi64(_mm512_permutex2var_epi64(l0, idx, l1), sr),
+                _mm512_sll_epi64(_mm512_permutex2var_epi64(l0, idx1, l1), sl),
+            );
+            _mm512_stream_si512(to.add(off).cast(), o);
+            l0 = l1;
         }
         off += CACHE_LINE;
     }
@@ -3067,6 +3213,48 @@ mod tests {
                         &dst_dispatch.0[..dst_off + size + 16],
                         &dst_ref.0[..dst_off + size + 16],
                         "boundary mismatch size={size} src_off={src_off} dst_off={dst_off}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stream_lines_avx512_all_64_offsets_and_512b_unroll() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !std::arch::is_x86_feature_detected!("avx512f") {
+                return;
+            }
+            #[repr(align(64))]
+            struct Aligned([u8; 8192]);
+            let mut src = Box::new(Aligned([0u8; 8192]));
+            let mut dst_ref = Box::new(Aligned([0u8; 8192]));
+            let mut dst_got = Box::new(Aligned([0u8; 8192]));
+            for (i, b) in src.0.iter_mut().enumerate() {
+                *b = ((i * 97 + 43) ^ (i >> 4)) as u8;
+            }
+            for &lines_bytes in &[0usize, 64, 128, 256, 448, 512, 576, 1024, 4096] {
+                for src_off in 0..CACHE_LINE {
+                    dst_ref.0[..lines_bytes + CACHE_LINE].fill(0x7E);
+                    dst_got.0[..lines_bytes + CACHE_LINE].fill(0x7E);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src.0.as_ptr().add(src_off),
+                            dst_ref.0.as_mut_ptr(),
+                            lines_bytes,
+                        );
+                        stream_lines_avx512(
+                            src.0.as_ptr().add(src_off),
+                            dst_got.0.as_mut_ptr(),
+                            lines_bytes,
+                        );
+                        std::arch::x86_64::_mm_sfence();
+                    }
+                    assert_eq!(
+                        &dst_got.0[..lines_bytes + CACHE_LINE],
+                        &dst_ref.0[..lines_bytes + CACHE_LINE],
+                        "stream_lines_avx512 mismatch bytes={lines_bytes} src_off={src_off}"
                     );
                 }
             }

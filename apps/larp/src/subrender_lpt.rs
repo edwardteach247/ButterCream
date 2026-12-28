@@ -131,17 +131,18 @@ impl ReadyGate {
     }
 
     #[inline]
-    fn wait(&self) {
+    fn wait_timed(&self) -> u64 {
         let mut cur = self.state.load(Ordering::Acquire);
         if (cur & 1) != 0 {
-            return;
+            return 0;
         }
+        let start = light_prof_now_us();
         let my_epoch = cur >> 1;
         for _ in 0..64 {
             core::hint::spin_loop();
             cur = self.state.load(Ordering::Acquire);
             if (cur & 1) != 0 || (cur >> 1) != my_epoch {
-                return;
+                return light_prof_now_us().saturating_sub(start);
             }
         }
         self.waiters.fetch_add(1, Ordering::AcqRel);
@@ -153,6 +154,13 @@ impl ReadyGate {
             wait_on_address_u64(&self.state, cur, 5);
         }
         self.waiters.fetch_sub(1, Ordering::Release);
+        light_prof_now_us().saturating_sub(start)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn wait(&self) {
+        let _ = self.wait_timed();
     }
 }
 
@@ -246,6 +254,55 @@ const REACH: u32 = 60;
 static LPT_BASE: AtomicUsize = AtomicUsize::new(0);
 static WORKER_COUNT: AtomicUsize = AtomicUsize::new(5);
 static ORDER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Non-wrapping 32-bit synthetic sentinel RVAs for Rust static split-phase
+/// entries in `phases.log` (real guest RVAs stay `< 0x1000_0000`).
+const PHASE_LOG_SENTINEL_PART_A2: usize = 0xF000_0001;
+const PHASE_LOG_SENTINEL_PART_B: usize = 0xF000_0002;
+const PHASE_LOG_SENTINEL_PART_C: usize = 0xF000_0003;
+const PHASE_LOG_SENTINEL_P11_B: usize = 0xF000_0011;
+const PHASE_LOG_SENTINEL_P67_B: usize = 0xF000_0067;
+const PHASE_LOG_SENTINEL_P69_B: usize = 0xF000_0069;
+const PHASE_LOG_SENTINEL_P70_B: usize = 0xF000_0070;
+const PHASE_LOG_SENTINEL_P74_B: usize = 0xF000_0074;
+const PHASE_LOG_SENTINEL_P76_B: usize = 0xF000_0076;
+const PHASE_LOG_SENTINEL_P77_B: usize = 0xF000_0077;
+
+#[inline(always)]
+fn encode_phase_log_key(pid: u32, rva: usize) -> usize {
+    ((pid as usize) << 40) | (rva & 0xFF_FFFF_FFFF)
+}
+
+/// Resolves a phase object's `phases.log` key: maps Rust static split-phase
+/// entries to clean non-wrapping 32-bit sentinel RVAs (`0xF000_xxxx`) while
+/// leaving real guest RVAs intact.
+#[inline]
+fn resolve_phase_log_key(phase: usize, base: usize, fn_ptr: usize, pid: u32) -> usize {
+    let rva = if phase == (&raw const PART_A2_PHASE) as usize {
+        PHASE_LOG_SENTINEL_PART_A2
+    } else if phase == (&raw const PART_B_PHASE) as usize {
+        PHASE_LOG_SENTINEL_PART_B
+    } else if phase == (&raw const PART_C_PHASE) as usize {
+        PHASE_LOG_SENTINEL_PART_C
+    } else if phase == (&raw const P11_B_PHASE) as usize {
+        PHASE_LOG_SENTINEL_P11_B
+    } else if phase == (&raw const P69_B_PHASE) as usize {
+        PHASE_LOG_SENTINEL_P69_B
+    } else if phase == (&raw const P76_B_PHASE) as usize {
+        PHASE_LOG_SENTINEL_P76_B
+    } else if phase == (&raw const P67_B_PHASE) as usize {
+        PHASE_LOG_SENTINEL_P67_B
+    } else if phase == (&raw const P70_B_PHASE) as usize {
+        PHASE_LOG_SENTINEL_P70_B
+    } else if phase == (&raw const P77_B_PHASE) as usize {
+        PHASE_LOG_SENTINEL_P77_B
+    } else if phase == (&raw const P74_B_PHASE) as usize {
+        PHASE_LOG_SENTINEL_P74_B
+    } else {
+        fn_ptr.wrapping_sub(base)
+    };
+    encode_phase_log_key(pid, rva)
+}
 
 #[repr(C, align(64))]
 struct RagePhase {
@@ -388,6 +445,7 @@ struct Phase15LightFence {
     waiters: AtomicU32,
     phase15_light_fences: AtomicU64,
     phase15_light_waits: AtomicU64,
+    phase15_light_wait_us: AtomicU64,
 }
 
 impl Phase15LightFence {
@@ -399,6 +457,7 @@ impl Phase15LightFence {
             waiters: AtomicU32::new(0),
             phase15_light_fences: AtomicU64::new(0),
             phase15_light_waits: AtomicU64::new(0),
+            phase15_light_wait_us: AtomicU64::new(0),
         }
     }
 
@@ -462,30 +521,40 @@ impl Phase15LightFence {
     }
 
     #[inline]
-    fn wait_bounded(&self, max_wait_ms: u32) -> bool {
+    fn wait_bounded_timed(&self, max_wait_ms: u32) -> (bool, u64) {
         if !self.is_armed() {
-            return true;
+            return (true, 0);
         }
         let fences = self.phase15_light_fences.fetch_add(1, Ordering::Relaxed) + 1;
         let mut cur = self.state.load(Ordering::Acquire);
         if (cur & 1) != 0 {
             if fences == 1 || fences % 600 == 0 {
                 let waits = self.phase15_light_waits.load(Ordering::Relaxed);
+                let wait_us = self.phase15_light_wait_us.load(Ordering::Relaxed);
                 tracing::info!(
                     phase15_light_fences = fences,
                     phase15_light_waits = waits,
+                    phase15_light_wait_us = wait_us,
+                    p15_wait_ms_avg = format_args!("{:.3}", wait_us as f64 / fences.max(1) as f64 / 1000.0),
                     "subrender_lpt: phase 15 -> lighting fence active (zero-stall fast path)"
                 );
             }
-            return true;
+            return (true, 0);
         }
+        let wait_start = light_prof_now_us();
         let waits = self.phase15_light_waits.fetch_add(1, Ordering::Relaxed) + 1;
+        LPT_STAT_P15_WAITS.fetch_add(1, Ordering::Relaxed);
         let my_gen = cur >> 1;
         for _ in 0..64 {
             core::hint::spin_loop();
             cur = self.state.load(Ordering::Acquire);
             if (cur & 1) != 0 || (cur >> 1) != my_gen {
-                return true;
+                let waited_us = light_prof_now_us().saturating_sub(wait_start);
+                if waited_us > 0 {
+                    self.phase15_light_wait_us.fetch_add(waited_us, Ordering::Relaxed);
+                    LPT_STAT_P15_WAIT_US.fetch_add(waited_us, Ordering::Relaxed);
+                }
+                return (true, waited_us);
             }
         }
         let deadline = std::time::Instant::now()
@@ -509,15 +578,27 @@ impl Phase15LightFence {
             wait_on_address_u64(&self.state, cur, rem_ms);
         }
         self.waiters.fetch_sub(1, Ordering::Release);
+        let waited_us = light_prof_now_us().saturating_sub(wait_start);
+        if waited_us > 0 {
+            self.phase15_light_wait_us.fetch_add(waited_us, Ordering::Relaxed);
+            LPT_STAT_P15_WAIT_US.fetch_add(waited_us, Ordering::Relaxed);
+        }
         if !done && (waits == 1 || waits.is_power_of_two()) {
             tracing::warn!(
                 phase15_light_fences = fences,
                 phase15_light_waits = waits,
+                waited_us,
                 max_wait_ms,
                 "subrender_lpt: phase 15 -> lighting fence timed out (continuing to avoid deadlock)"
             );
         }
-        done
+        (done, waited_us)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn wait_bounded(&self, max_wait_ms: u32) -> bool {
+        self.wait_bounded_timed(max_wait_ms).0
     }
 
     #[inline(always)]
@@ -662,6 +743,17 @@ static P11_PROF_FRAMES: AtomicU64 = AtomicU64::new(0);
 static P11_PROF_A_US: AtomicU64 = AtomicU64::new(0);
 static P11_PROF_B_US: AtomicU64 = AtomicU64::new(0);
 
+/// Always-on cold-path telemetry (incremented only on actual wait/strip paths;
+/// zero atomics on unblocked ready fast paths) logged every 240 lighting frames.
+static LPT_WAIT_STAT_FRAMES: AtomicU64 = AtomicU64::new(0);
+static LPT_WAIT_STRIPPED_US: AtomicU64 = AtomicU64::new(0);
+static LPT_STAT_P15_WAITS: AtomicU64 = AtomicU64::new(0);
+static LPT_STAT_P15_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static LPT_STAT_P11_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static LPT_STAT_A2_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static LPT_STAT_B_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static LPT_STAT_C_WAIT_US: AtomicU64 = AtomicU64::new(0);
+
 static PART_A2_CALLS: AtomicU64 = AtomicU64::new(0);
 static PART_B_CALLS: AtomicU64 = AtomicU64::new(0);
 static PART_C_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -680,6 +772,7 @@ struct ExecFrame {
     is_4way: bool,
     ema_slot: Option<usize>,
     prev_prio: Option<i32>,
+    enter_blocked_us: u64,
     phase_log_start_us: u64,
     phase_log_key: usize,
 }
@@ -697,8 +790,9 @@ thread_local! {
     /// Per-phase `RenderDrawBucket` call ordinal for matching Part A / Part B steal cursors.
     static TLS_BUCKET_ORDINAL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TLS_DYN_HOISTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static TLS_B_BLOCKED_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static TLS_C_BLOCKED_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Lock-free per-thread accumulator for in-body sync waits (`LIGHT_SYNC`
+    /// `A1/A2/B/C`), drained on `on_exec_exit` and stripped from LPT durations.
+    static TLS_SYNC_BLOCKED_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static TLS_EXEC_FRAME: std::cell::Cell<Option<ExecFrame>> = const { std::cell::Cell::new(None) };
     /// One-time per-worker thread priority elevation flag (replaces 10x/frame
     /// `GetThreadPriority` + `SetThreadPriority` kernel syscalls!).
@@ -1164,12 +1258,36 @@ fn light_signal_a1() {
     LIGHT_SYNC.signal(LIGHT_BIT_A1_READY);
 }
 
+/// Subtracts accumulated sync-wait microseconds from elapsed task duration,
+/// returning `(work_us, stripped_us)` clamped so `work_us >= 1` and
+/// `stripped_us <= raw_us` (prevents blocked consumers from inflating LPT
+/// weights above producers or underflowing below 1 us).
+#[inline(always)]
+pub(crate) fn strip_sync_wait_us(raw_us: u64, blocked_us: u64) -> (u64, u64) {
+    let work_us = raw_us.saturating_sub(blocked_us).max(1);
+    let stripped_us = raw_us.saturating_sub(work_us);
+    (work_us, stripped_us)
+}
+
+#[inline(always)]
+fn record_sync_wait_us(elapsed: u64) {
+    if elapsed > 0 {
+        TLS_SYNC_BLOCKED_US.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
+    }
+}
+
 fn light_wait_a1() {
     if LIGHT_SYNC.has_bits(LIGHT_BIT_A1_READY) {
         return;
     }
+    let start = light_prof_now_us();
     let my_epoch = TLS_LIGHT_EPOCH.with(|c| c.get());
     LIGHT_SYNC.wait(my_epoch, LIGHT_BIT_A1_READY);
+    let elapsed = light_prof_now_us().saturating_sub(start);
+    record_sync_wait_us(elapsed);
+    if elapsed > 0 {
+        LPT_STAT_A2_WAIT_US.fetch_add(elapsed, Ordering::Relaxed);
+    }
 }
 
 fn light_signal_past_46() {
@@ -1204,7 +1322,10 @@ fn light_wait_part_a() {
     let my_epoch = TLS_LIGHT_EPOCH.with(|c| c.get());
     LIGHT_SYNC.wait(my_epoch, LIGHT_BIT_PART_A);
     let elapsed = light_prof_now_us().saturating_sub(start);
-    TLS_B_BLOCKED_US.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
+    record_sync_wait_us(elapsed);
+    if elapsed > 0 {
+        LPT_STAT_B_WAIT_US.fetch_add(elapsed, Ordering::Relaxed);
+    }
     if lighting_prof_enabled() {
         LIGHT_PROF_B_WAIT_US.fetch_add(elapsed, Ordering::Relaxed);
     }
@@ -1219,7 +1340,10 @@ fn light_wait_part_c() {
     let my_epoch = TLS_LIGHT_EPOCH.with(|c| c.get());
     LIGHT_SYNC.wait(my_epoch, req_bits);
     let elapsed = light_prof_now_us().saturating_sub(start);
-    TLS_C_BLOCKED_US.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
+    record_sync_wait_us(elapsed);
+    if elapsed > 0 {
+        LPT_STAT_C_WAIT_US.fetch_add(elapsed, Ordering::Relaxed);
+    }
     if lighting_prof_enabled() {
         LIGHT_PROF_C_WAIT_US.fetch_add(elapsed, Ordering::Relaxed);
     }
@@ -1233,7 +1357,10 @@ fn light_wait_at_4e(role: u8) {
     let my_epoch = TLS_LIGHT_EPOCH.with(|c| c.get());
     LIGHT_SYNC.wait(my_epoch, LIGHT_BIT_PART_A);
     let elapsed = light_prof_now_us().saturating_sub(start);
-    TLS_B_BLOCKED_US.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
+    record_sync_wait_us(elapsed);
+    if elapsed > 0 {
+        LPT_STAT_B_WAIT_US.fetch_add(elapsed, Ordering::Relaxed);
+    }
     if lighting_prof_enabled() {
         LIGHT_PROF_B_WAIT_US.fetch_add(elapsed, Ordering::Relaxed);
     }
@@ -1247,8 +1374,12 @@ fn p11_signal_ready() {
     P11_GATE.signal();
 }
 
-fn p11_wait_ready() {
-    P11_GATE.wait();
+fn p11_wait_ready() -> u64 {
+    let waited = P11_GATE.wait_timed();
+    if waited > 0 {
+        LPT_STAT_P11_WAIT_US.fetch_add(waited, Ordering::Relaxed);
+    }
+    waited
 }
 
 /// Computes the disjoint half-open item slice `(start, len)` for `part` of `parts`
@@ -2997,8 +3128,7 @@ pub(crate) fn on_exec_enter(task: usize) {
                 is_phase15 = pid == PHASE_ID_15;
                 ema_slot = Some(lpt_ema_slot(phase, base, fn_ptr, pid));
                 if phase_log_on {
-                    let rva = fn_ptr.wrapping_sub(base) & 0xFF_FFFF_FFFF;
-                    phase_log_key = ((pid as usize) << 40) | rva;
+                    phase_log_key = resolve_phase_log_key(phase, base, fn_ptr, pid);
                 }
                 if phase == (&raw const PART_A2_PHASE) as usize {
                     light_kind = 5;
@@ -3065,12 +3195,14 @@ pub(crate) fn on_exec_enter(task: usize) {
     let rt_boost = is_rt_bvh && rt_phase_boost_enabled();
     let is_4way = SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
     let prev_prio: Option<i32> = None;
+    let mut enter_blocked_us = 0u64;
     if is_lighting || rt_boost {
         larp_hle::set_defer_heap_pass(true);
     }
 
     if is_lighting {
-        let _ = P15_LIGHT_FENCE.wait_bounded(PHASE15_FENCE_MAX_WAIT_MS);
+        let (_, p15_wait_us) = P15_LIGHT_FENCE.wait_bounded_timed(PHASE15_FENCE_MAX_WAIT_MS);
+        enter_blocked_us = enter_blocked_us.saturating_add(p15_wait_us);
         let tls_role = match light_kind {
             1 => 1,
             2 => 2,
@@ -3080,11 +3212,6 @@ pub(crate) fn on_exec_enter(task: usize) {
         };
         TLS_LIGHT_ROLE.with(|c| c.set(tls_role));
         TLS_LIGHT_EPOCH.with(|c| c.set(LIGHT_SYNC.epoch()));
-        if light_kind == 2 {
-            TLS_B_BLOCKED_US.with(|wait| wait.set(0));
-        } else if light_kind == 3 {
-            TLS_C_BLOCKED_US.with(|wait| wait.set(0));
-        }
         if parity_phase_id() == 1 {
             let (parity_role, parity_start_marker) = if is_4way {
                 match light_kind {
@@ -3106,7 +3233,7 @@ pub(crate) fn on_exec_enter(task: usize) {
         if p11_kind == 1 {
             p11_signal_ready();
         } else if p11_kind == 2 {
-            p11_wait_ready();
+            enter_blocked_us = enter_blocked_us.saturating_add(p11_wait_ready());
         }
         let p11_role = if p11_kind == 1 || p11_kind == 2 { p11_kind } else { 0 };
         TLS_P11_ROLE.with(|c| c.set(p11_role));
@@ -3122,22 +3249,23 @@ pub(crate) fn on_exec_enter(task: usize) {
         };
         match bucket_kind {
             1 => { P69_GATE.signal(); TLS_BUCKET_SPLIT.with(|c| c.set(mode(0, 0))); }
-            2 => { P69_GATE.wait();   TLS_BUCKET_SPLIT.with(|c| c.set(mode(0, 1))); }
+            2 => { enter_blocked_us = enter_blocked_us.saturating_add(P69_GATE.wait_timed()); TLS_BUCKET_SPLIT.with(|c| c.set(mode(0, 1))); }
             3 => { P76_GATE.signal(); TLS_BUCKET_SPLIT.with(|c| c.set(mode(1, 0))); }
-            4 => { P76_GATE.wait();   TLS_BUCKET_SPLIT.with(|c| c.set(mode(1, 1))); }
+            4 => { enter_blocked_us = enter_blocked_us.saturating_add(P76_GATE.wait_timed()); TLS_BUCKET_SPLIT.with(|c| c.set(mode(1, 1))); }
             11 => { P67_GATE.signal(); TLS_BUCKET_SPLIT.with(|c| c.set(mode(5, 0))); }
-            12 => { P67_GATE.wait();   TLS_BUCKET_SPLIT.with(|c| c.set(mode(5, 1))); }
+            12 => { enter_blocked_us = enter_blocked_us.saturating_add(P67_GATE.wait_timed()); TLS_BUCKET_SPLIT.with(|c| c.set(mode(5, 1))); }
             13 => { P70_GATE.signal(); TLS_BUCKET_SPLIT.with(|c| c.set(mode(6, 0))); }
-            14 => { P70_GATE.wait();   TLS_BUCKET_SPLIT.with(|c| c.set(mode(6, 1))); }
+            14 => { enter_blocked_us = enter_blocked_us.saturating_add(P70_GATE.wait_timed()); TLS_BUCKET_SPLIT.with(|c| c.set(mode(6, 1))); }
             15 => { P77_GATE.signal(); TLS_BUCKET_SPLIT.with(|c| c.set(mode(7, 0))); }
-            16 => { P77_GATE.wait();   TLS_BUCKET_SPLIT.with(|c| c.set(mode(7, 1))); }
+            16 => { enter_blocked_us = enter_blocked_us.saturating_add(P77_GATE.wait_timed()); TLS_BUCKET_SPLIT.with(|c| c.set(mode(7, 1))); }
             // Blend-ordered decals (`p74`): strictly deterministic sequential 2-way slice!
             17 => { P74_GATE.signal(); TLS_BUCKET_SPLIT.with(|c| c.set(0x20)); }
-            18 => { P74_GATE.wait();   TLS_BUCKET_SPLIT.with(|c| c.set(0x21)); }
+            18 => { enter_blocked_us = enter_blocked_us.saturating_add(P74_GATE.wait_timed()); TLS_BUCKET_SPLIT.with(|c| c.set(0x21)); }
             _ => {}
         }
     }
 
+    TLS_SYNC_BLOCKED_US.with(|wait| wait.set(0));
     TLS_EXEC_FRAME.with(|c| {
         c.set(Some(ExecFrame {
             light_kind,
@@ -3148,6 +3276,7 @@ pub(crate) fn on_exec_enter(task: usize) {
             is_4way,
             ema_slot,
             prev_prio,
+            enter_blocked_us,
             phase_log_start_us,
             phase_log_key,
         }));
@@ -3155,24 +3284,36 @@ pub(crate) fn on_exec_enter(task: usize) {
 }
 
 /// Called right after `subrender_exec_task` returns, with elapsed microseconds `dt_us`.
-pub(crate) fn on_exec_exit(dt_us: u64) {
+/// Returns wait-stripped `work_us` (`>= 1`) for `subrender_order::learn()`.
+pub(crate) fn on_exec_exit(dt_us: u64) -> u32 {
+    on_exec_exit_inner(dt_us, false)
+}
+
+fn on_exec_exit_inner(dt_us: u64, include_enter_wait: bool) -> u32 {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
     let Some(frame) = TLS_EXEC_FRAME.with(|c| c.take()) else {
-        return;
+        TLS_SYNC_BLOCKED_US.with(|wait| wait.set(0));
+        return dt_us.min(u64::from(u32::MAX)) as u32;
     };
     if frame.is_phase15 {
         P15_LIGHT_FENCE.signal_one_done();
     }
+    // Exclude sync wait from LPT's work-duration EMA and `subrender_order::MICROS`;
+    // otherwise blocked Part A2/B/C consumers look heavier than producers and create a convoy.
+    // `run_wrapper` timestamps after `on_exec_enter`, so it strips only in-body waits
+    // (`include_enter_wait == false`), avoiding double subtraction.
+    let exec_blocked = TLS_SYNC_BLOCKED_US.with(|wait| wait.replace(0));
+    let blocked = if include_enter_wait {
+        exec_blocked.saturating_add(frame.enter_blocked_us)
+    } else {
+        exec_blocked
+    };
+    let (work_us, stripped_us) = strip_sync_wait_us(dt_us, blocked);
+    if stripped_us > 0 {
+        LPT_WAIT_STRIPPED_US.fetch_add(stripped_us, Ordering::Relaxed);
+    }
     if let Some(slot) = frame.ema_slot {
-        // Exclude sync wait from LPT's work-duration EMA; otherwise a waiting
-        // Part B or Part C looks heavier than its producer and creates a convoy.
-        let blocked = match frame.light_kind {
-            2 => TLS_B_BLOCKED_US.with(|wait| wait.get()),
-            3 => TLS_C_BLOCKED_US.with(|wait| wait.get()),
-            _ => 0,
-        };
-        let elapsed = dt_us.saturating_sub(blocked);
-        lpt_ema_update(slot, elapsed.min(u64::from(u32::MAX)) as u32);
+        lpt_ema_update(slot, work_us.min(u64::from(u32::MAX)) as u32);
     }
     if frame.phase_log_start_us != 0 && larp_core::phase::enabled() {
         // SAFETY: cheap current Win32 thread ID for Gantt attribution.
@@ -3198,6 +3339,29 @@ pub(crate) fn on_exec_exit(dt_us: u64) {
         TLS_LIGHT_ROLE.with(|c| c.set(0));
         if parity_phase_id() == 1 {
             larp_core::phase::parity_set_role(0, 0);
+        }
+        if frame.light_kind == 1 || frame.light_kind == 4 {
+            let stat_fr = LPT_WAIT_STAT_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+            if stat_fr.is_multiple_of(240) {
+                let stripped_avg = LPT_WAIT_STRIPPED_US.swap(0, Ordering::Relaxed) as f64 / 240.0;
+                let p15_wait_avg = LPT_STAT_P15_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 240.0;
+                let p15_waits = LPT_STAT_P15_WAITS.swap(0, Ordering::Relaxed);
+                let p11_wait_avg = LPT_STAT_P11_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 240.0;
+                let a2_wait_avg = LPT_STAT_A2_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 240.0;
+                let b_wait_avg = LPT_STAT_B_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 240.0;
+                let c_wait_avg = LPT_STAT_C_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 240.0;
+                tracing::info!(
+                    lpt_wait_stripped_us = format_args!("{stripped_avg:.1}"),
+                    p15_wait_us = format_args!("{p15_wait_avg:.1}"),
+                    p15_wait_ms = format_args!("{:.3}", p15_wait_avg / 1000.0),
+                    p15_waits,
+                    p11_wait_us = format_args!("{p11_wait_avg:.1}"),
+                    a2_wait_us = format_args!("{a2_wait_avg:.1}"),
+                    b_wait_us = format_args!("{b_wait_avg:.1}"),
+                    c_wait_us = format_args!("{c_wait_avg:.1}"),
+                    "subrender_lpt: sync-wait strip stats (240fr avg/lighting-frame)"
+                );
+            }
         }
         if lighting_prof_enabled() && dt_us >= 1000 {
             if frame.light_kind == 5 {
@@ -3271,6 +3435,7 @@ pub(crate) fn on_exec_exit(dt_us: u64) {
             Some(v.saturating_sub(1))
         });
     }
+    work_us.min(u64::from(u32::MAX)) as u32
 }
 
 /// Fallback wrapper for `0x43c430f: call 0x43c4370` installed ONLY when
@@ -3293,7 +3458,7 @@ extern "system" fn fallback_exec_task(task: usize, gctx: usize, async_ctx: usize
     let dt_us = u64::from(crate::subrender_order::tsc_delta_us(
         crate::subrender_order::rdtsc_now().saturating_sub(t0),
     ));
-    on_exec_exit(dt_us);
+    let _ = on_exec_exit_inner(dt_us, true);
     res
 }
 
@@ -3906,5 +4071,54 @@ mod tests {
         put_u32(&mut list, 0x458, 1);
         put_usize(&mut list, 0x50 + 8, p15_addr);
         assert_eq!(unsafe { count_phase15_for_lighting_row(list.as_ptr() as usize, fake_img) }, 0);
+    }
+
+    #[test]
+    fn strip_sync_wait_us_subtracts_and_clamps_without_underflow() {
+        assert_eq!(strip_sync_wait_us(0, 0), (1, 0));
+        assert_eq!(strip_sync_wait_us(0, 500), (1, 0));
+        assert_eq!(strip_sync_wait_us(500, 0), (500, 0));
+        assert_eq!(strip_sync_wait_us(500, 200), (300, 200));
+        assert_eq!(strip_sync_wait_us(500, 500), (1, 499));
+        assert_eq!(strip_sync_wait_us(500, 9_999), (1, 499));
+
+        TLS_SYNC_BLOCKED_US.with(|w| w.set(0));
+        record_sync_wait_us(1_200);
+        record_sync_wait_us(800);
+        let drained = TLS_SYNC_BLOCKED_US.with(|w| w.replace(0));
+        assert_eq!(drained, 2_000);
+        assert_eq!(TLS_SYNC_BLOCKED_US.with(|w| w.get()), 0);
+        assert_eq!(strip_sync_wait_us(1_500, drained), (1, 1_499));
+    }
+
+    #[test]
+    fn phase_log_key_maps_split_phases_to_sentinels_and_keeps_guest_rvas() {
+        let fake_guest_base = 0x0000_01FC_4000_0000usize;
+        let fake_rust_fn = 0x0000_0000_01FC_1C90usize; // < base, would wrap without sentinel!
+        let cases = [
+            ((&raw const PART_A2_PHASE) as usize, 1u32, PHASE_LOG_SENTINEL_PART_A2),
+            ((&raw const PART_B_PHASE) as usize, 1u32, PHASE_LOG_SENTINEL_PART_B),
+            ((&raw const PART_C_PHASE) as usize, 1u32, PHASE_LOG_SENTINEL_PART_C),
+            ((&raw const P11_B_PHASE) as usize, 0x0Bu32, PHASE_LOG_SENTINEL_P11_B),
+            ((&raw const P67_B_PHASE) as usize, 0x43u32, PHASE_LOG_SENTINEL_P67_B),
+            ((&raw const P69_B_PHASE) as usize, 0x45u32, PHASE_LOG_SENTINEL_P69_B),
+            ((&raw const P70_B_PHASE) as usize, 0x46u32, PHASE_LOG_SENTINEL_P70_B),
+            ((&raw const P74_B_PHASE) as usize, 0x4Au32, PHASE_LOG_SENTINEL_P74_B),
+            ((&raw const P76_B_PHASE) as usize, 0x4Cu32, PHASE_LOG_SENTINEL_P76_B),
+            ((&raw const P77_B_PHASE) as usize, 0x4Du32, PHASE_LOG_SENTINEL_P77_B),
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for (phase_addr, pid, sentinel) in cases {
+            assert!((0xF000_0000..=0xF000_FFFF).contains(&sentinel));
+            assert!(seen.insert(sentinel), "duplicate sentinel {sentinel:#x}");
+            let key = resolve_phase_log_key(phase_addr, fake_guest_base, fake_rust_fn, pid);
+            assert_eq!((key >> 40) & 0xFFFF, pid as usize);
+            assert_eq!(key & 0xFF_FFFF_FFFF, sentinel);
+        }
+        // Real guest phase pointer keeps exact guest RVA.
+        let guest_rva: usize = 0x015B_4AA0;
+        let guest_fn = fake_guest_base.wrapping_add(guest_rva);
+        let guest_key = resolve_phase_log_key(0xDEAD_BEEF, fake_guest_base, guest_fn, 1);
+        assert_eq!(guest_key, (1usize << 40) | guest_rva);
     }
 }

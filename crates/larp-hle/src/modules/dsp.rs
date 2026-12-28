@@ -817,6 +817,9 @@ fn dsp_pool() -> &'static DspPool {
                         use windows_sys::Win32::System::Threading::{
                             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
                         };
+                        // Keep `ABOVE_NORMAL` when offloaded to hybrid E-cores (or unrestricted on
+                        // `<= 12T` non-hybrid CPUs alongside GH #78) so DSP meets its deadline
+                        // without preempting P-core game/recording threads.
                         // SAFETY: calling thread's own pseudo handle (dedicated audio coprocessor).
                         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
                     }
