@@ -1610,6 +1610,22 @@ impl Shader {
                 .m
                 .optimise_with_placement(passes, &ctx, self.should_place_shared());
             self.m.verify_after("optimise");
+            if self.m.roomy_addresses() {
+                self.m.verify_after("roomy_addresses");
+            }
+            if self.m.join_field_rows(true) {
+                self.m.verify_after("join_field_rows");
+            }
+            if self.m.turn_field_rows() {
+                self.m.verify_after("turn_field_rows");
+            }
+            if self.pixel && self.m.hoist_quad_reads() {
+                self.m.verify_after("hoist_quad_reads");
+            }
+            // Note: `bitcode::heap_views::raw_views_from_table` (`t0, space5`) is compiled &
+            // unit-tested here, held for Phase 2 once `gh-hotfix` merges
+            // `larp-gpu/src/pipeline/host.rs` with the matching root-signature parameter
+            // (`SLOT_HEAP_VIEWS = 246`, `HEAP_VIEWS_SPACE = 5`).
             let cleanup = passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD);
             if super::load_groups_enabled()
                 && passes & super::bitcode::opt::LOADS != 0
@@ -1667,6 +1683,14 @@ impl Shader {
             {
                 self.m.optimise_cleanup(cleanup);
                 self.m.verify_after("early_mesh_counts");
+            }
+            if self.mesh.is_some()
+                && !self.corner_mesh
+                && super::lower::host_amd()
+                && let Some([t, ..]) = self.threads
+                && self.m.write_mesh_outputs_once(t)
+            {
+                self.m.verify_after("write_mesh_outputs_once");
             }
             let mut pre_skip_wave_ops = None;
             if !self.pixel && super::skip_gates_enabled() {

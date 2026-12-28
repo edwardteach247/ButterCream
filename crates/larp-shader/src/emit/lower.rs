@@ -9042,7 +9042,7 @@ fn user_zero_for_mode(nvidia: bool, stage: HwStage, mode: UserZeroMode) -> bool 
 thread_local! {
     static TEST_HOST_FLOAT_BITS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     static TEST_NATIVE_NARROW: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    static TEST_HOST_RDNA4: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_HOST_RDNA4: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether the host GPU is a discrete AMD RDNA 4 card (RX 9000); see [`set_host_rdna4`].

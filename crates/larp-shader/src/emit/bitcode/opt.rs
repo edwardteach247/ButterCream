@@ -30427,13 +30427,13 @@ mod pr3145_tests {
             let ordinary = m.bin(b, Bin::Mul, scale, scale);
             let inv = m.bin(b, Bin::SDiv, one, input);
 
-            // Dynamic mul stays unpropagated; only constant scales propagate (#4715).
+            // Dynamic mul now propagates non-finiteness through both operands (#4715).
             let dyn_mul = if reversed {
                 m.bin(b, Bin::Mul, inv, mask)
             } else {
                 m.bin(b, Bin::Mul, mask, inv)
             };
-            assert!(!m.may_be_non_finite(dyn_mul, 3));
+            assert!(m.may_be_non_finite(dyn_mul, 3));
 
             let mut chain = inv;
             for depth in 1..=4 {

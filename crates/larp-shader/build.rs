@@ -19,9 +19,13 @@ use std::path::{Path, PathBuf};
 const SCOPED_SOURCES: &[&str] = &[
     "emit/alike.rs",
     "emit/atlas.rs",
+    "emit/bitcode/heap_views.rs",
     "emit/bitcode/mesh_fold.rs",
+    "emit/bitcode/mesh_once.rs",
+    "emit/bitcode/opt/field_rows.rs",
     "emit/bitcode/opt/foliage_mesh.rs",
     "emit/bitcode/opt/mesh_fold_v2.rs",
+    "emit/bitcode/opt/quad_reads.rs",
     "emit/bitcode/opt/scene.rs",
     "emit/bitcode/opt/sm120_picks.rs",
     "emit/bitcode/opt/use_recompute.rs",
@@ -29,6 +33,9 @@ const SCOPED_SOURCES: &[&str] = &[
     "emit/bitcode/pack.rs",
     "emit/bitcode/pairs.rs",
     "emit/bvh_lift.rs",
+    "emit/by_hash/contact_shadows.rs",
+    "emit/by_hash/probe_places.rs",
+    "emit/by_hash/reflected_leaves.rs",
     "emit/by_hash/sample_grad_bias.rs",
     "emit/cascade_tiles.rs",
     "emit/diffuse_guard.rs",
@@ -43,6 +50,7 @@ const SCOPED_SOURCES: &[&str] = &[
     "emit/legacy/mod.rs",
     "emit/local_visibility.rs",
     "emit/lower/perm.rs",
+    "emit/lower/prefix.rs",
     "emit/lower/reflection_color.rs",
     "emit/lower/reflections.rs",
     "emit/lower/rr_raw.rs",
@@ -53,6 +61,7 @@ const SCOPED_SOURCES: &[&str] = &[
     "emit/sites.rs",
     "emit/t2_depth_upscale.rs",
     "emit/tile_balance.rs",
+    "emit/w3_ray_bin_offsets.rs",
 ];
 
 /// The files `larp_shader::sources()` includes (its `include_str!`s, in

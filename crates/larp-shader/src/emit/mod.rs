@@ -159,6 +159,7 @@ pub(super) mod trailmap_stochastic_round;
 mod unseen_old;
 pub use unseen_old::{same_loads, trim_guards};
 pub mod validator;
+pub mod w3_ray_bin_offsets;
 mod waterfall;
 mod wave;
 pub(super) mod weathering_stochastic_round;
@@ -284,7 +285,7 @@ pub use lower::{
     heap_nonuniform_programs, host_amd, host_amd_windows, host_float_bits, host_intel_xe_hpg,
     host_max_wave,
     host_native_16bit, host_native_16bit_verified, host_native16,
-    host_native_amd, host_nvidia, host_rdna2, host_rt_tier, host_shader_model, host_supports_dxr12,
+    host_native_amd, host_nvidia, host_rdna2, host_rdna4, host_rt_tier, host_shader_model, host_supports_dxr12,
     host_supports_sm610, host_supports_work_graphs, host_ultra_gi_reflections, host_uses_wave32,
     host_work_graphs_tier, moves_user_data, nan_guard_on, packed_t252_enabled,
     pingpong_exchange_enabled, ps_keep_waterfall_enabled, root_views,
@@ -1311,6 +1312,9 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let mut native = translated_program(&c)?;
     if let Some(shader) = rect_vs::try_emit(&c, &native) {
+        return Ok(shader);
+    }
+    if let Some(shader) = w3_ray_bin_offsets::try_emit(&c, &native) {
         return Ok(shader);
     }
     // The PostFX effects [`with_postfx_strips`] leaves out, in the console code before anything
