@@ -37179,11 +37179,13 @@ mod lane_a_lower_tests {
         let mut st = crate::structure::structure(&p).expect("structure");
         let a = st.bools.atom(Atom::Lane(Value(9001)), 0);
         let x = st.bools.atom(Atom::Lane(Value(9002)), 1);
-        let mut and_not = st.bools.and(st.bools.not(a), x);
-        let mut or_not = st.bools.or(st.bools.not(a), x);
+        let not_a = st.bools.not(a);
+        let mut and_not = st.bools.and(not_a, x);
+        let mut or_not = st.bools.or(not_a, x);
         if st.bools.node(and_not).map(|(_, _, hi)| hi) != Some(Bool::FALSE) {
-            and_not = st.bools.and(st.bools.not(x), a);
-            or_not = st.bools.or(st.bools.not(x), a);
+            let not_x = st.bools.not(x);
+            and_not = st.bools.and(not_x, a);
+            or_not = st.bools.or(not_x, a);
         }
         assert_eq!(st.bools.node(and_not).map(|(_, _, hi)| hi), Some(Bool::FALSE));
         assert_eq!(st.bools.node(or_not).map(|(_, lo, _)| lo), Some(Bool::TRUE));

@@ -433,7 +433,8 @@ mod tests {
         let (yes, no, end) = (s.m.new_block(), s.m.new_block(), s.m.new_block());
         set_counts(&mut s, b, THREADS, 5);
         indices(&mut s, b, lane, zero);
-        let c = s.m.cmp(b, pred::IULT, lane, s.m.i32(4));
+        let four = s.m.i32(4);
+        let c = s.m.cmp(b, pred::IULT, lane, four);
         s.m.terminate(b, Term::CondBr(c, yes, no));
         let k1 = s.m.i32(1);
         let v_yes = s.m.bin(yes, Bin::Add, lane, k1);

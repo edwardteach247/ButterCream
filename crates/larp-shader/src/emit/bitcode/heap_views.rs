@@ -401,9 +401,10 @@ mod tests {
     fn raw_view_is_taken_from_table_at_same_index() {
         for apart in [false, true] {
             let mut s = Shader::new(false);
+            let entry = s.entry;
             let index = s.m.i32(1234);
-            let h = raw_heap_handle(&mut s, s.entry, index, apart, (11, 0));
-            read(&mut s, s.entry, h);
+            let h = raw_heap_handle(&mut s, entry, index, apart, (11, 0));
+            read(&mut s, entry, h);
             let expected = s.m.i32(1234);
             assert_eq!(views(&mut s), [vec![], vec![(expected, apart)]]);
         }
@@ -413,9 +414,10 @@ mod tests {
     fn uav_and_typed_views_stay_on_heap() {
         for props in [(11 | 0x1000, 0), (10, 0x409)] {
             let mut s = Shader::new(false);
+            let entry = s.entry;
             let index = s.m.i32(7);
-            let h = raw_heap_handle(&mut s, s.entry, index, false, props);
-            read(&mut s, s.entry, h);
+            let h = raw_heap_handle(&mut s, entry, index, false, props);
+            read(&mut s, entry, h);
             let expected = s.m.i32(7);
             assert_eq!(views(&mut s), [vec![(expected, false)], vec![]]);
         }

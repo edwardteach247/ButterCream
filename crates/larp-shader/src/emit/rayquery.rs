@@ -4304,7 +4304,7 @@ mod tests {
         assert!(ir.contains("2139095040"), "expected 0x7F80_0000 bound:\n{ir}");
         assert!(ir.contains("Cmp(36,"), "expected unsigned IULT (<) checks:\n{ir}");
         assert!(
-            s.m.insts
+            s.m.insts()
                 .iter()
                 .any(|inst| matches!(inst.op, crate::emit::bitcode::Op::Bin(Bin::Or, _, _))),
             "expected bitwise Or across direction magnitudes:\n{ir}"
