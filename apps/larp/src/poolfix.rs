@@ -2278,10 +2278,6 @@ fn parse_disabled(raw: Option<&str>) -> bool {
     })
 }
 
-fn env_disabled(var: &str) -> bool {
-    parse_disabled(std::env::var(var).ok().as_deref())
-}
-
 fn cmdline_has_disable_shared_pools(cmdline: &str) -> bool {
     cmdline.to_ascii_lowercase().contains("+disablesharedpools")
 }
@@ -2486,7 +2482,7 @@ fn commit_arena4_lazy_chunk(
 
 /// Idempotently commits all 64 KiB chunks covering `[addr, addr + len)` inside
 /// any lazy-reserved Arena 4 span (safe no-op outside lazy spans).
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 pub fn ensure_arena4_committed(addr: usize, len: usize) {
     if len == 0 || !ARENA4_LAZY_ENABLED.load(Ordering::Acquire) {
         return;
@@ -2518,7 +2514,7 @@ pub fn ensure_arena4_committed(addr: usize, len: usize) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(test, not(windows)))]
 pub fn ensure_arena4_committed(_addr: usize, _len: usize) {}
 
 #[cfg(windows)]
@@ -2829,7 +2825,7 @@ fn install_arena4_canary(blake3_hex: &str, base: usize) {
         }
         return;
     }
-    let lazy_on = !env_disabled(ARENA4_LAZY_ENV);
+    let lazy_on = should_enable_arena4_lazy(raw_lazy.as_deref(), &cmdline);
     let canary_on = should_enable_arena4_canary(raw_canary.as_deref(), &cmdline);
     if !lazy_on && !canary_on {
         if raw_lazy.is_some() {
