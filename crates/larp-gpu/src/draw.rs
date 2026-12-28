@@ -1450,6 +1450,8 @@ pub(crate) struct State {
     /// `V6-E2`: lazily-allocated multi-PSO pre-pass deferred execution queue
     /// (populated only in `LARP_MDEI_PASS_HOIST=prepass` strictly before Draw #0).
     prepass_queue: Option<Box<PrepassMdeiQueue>>,
+    /// Tier-B direct `ExpandedCs` run batcher (`K × Dispatch -> 1 barrier -> K × DrawInstanced`).
+    expanded_batch: Option<Box<ExpandedDirectBatch>>,
     /// Wave D.2: cached `retained_bytes()` refreshed every 16 resets instead of
     /// walking 45+ container fields on all ~200k list resets/capture.
     cached_retained_bytes: usize,
@@ -5661,6 +5663,7 @@ impl State {
             pass_boundary_epoch,
             pass_gather_batch,
             prepass_queue,
+            expanded_batch,
             cached_retained_bytes: _,
             retained_age: _,
             table_reuse,
@@ -5679,6 +5682,10 @@ impl State {
             queue.clear();
         }
         mdei_run.prepass_pending = false;
+        if let Some(batch) = expanded_batch.as_deref_mut() {
+            batch.clear();
+        }
+        mdei_run.expanded_pending = false;
         if mdei_run.active || !mdei_run.draws.is_empty() || !mdei_run.buf_raws.is_empty() {
             mdei_run.clear_for_reuse();
         }
@@ -7068,6 +7075,10 @@ impl State {
             queue.clear();
         }
         self.mdei_run.prepass_pending = false;
+        if let Some(batch) = self.expanded_batch.as_deref_mut() {
+            batch.clear();
+        }
+        self.mdei_run.expanded_pending = false;
         self.bump_draw_state();
     }
 
@@ -7653,6 +7664,10 @@ impl State {
             queue.clear();
         }
         self.mdei_run.prepass_pending = false;
+        if let Some(batch) = self.expanded_batch.as_deref_mut() {
+            batch.clear();
+        }
+        self.mdei_run.expanded_pending = false;
         self.mdei_ff_deferred = 0;
         self.mdei_run.window_vis_latch.clear();
         self.table_slab.clear();
@@ -11473,7 +11488,12 @@ impl State {
         if groups[0] == 0 || groups[1] == 0 || groups[2] == 0 {
             return;
         }
-        self.flush_mdei(list);
+        if self.mdei_run.active
+            || self.mdei_run.prepass_pending
+            || self.mdei_run.window_vis_latch.is_pending()
+        {
+            self.flush_mdei_cold(list);
+        }
         self.invalidate_last_draw();
         if self.has_any_indirect_cache() {
             self.clear_all_indirect_caches();
@@ -11512,9 +11532,34 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ready = match self.prepare_for(list, false, true) {
-            Prepare::MaskedOut => return,
-            Prepare::Ready(p) => Some(p),
-            Prepare::Dropped => None,
+            Prepare::MaskedOut => {
+                if self.mdei_run.expanded_pending {
+                    self.flush_expanded_direct_cold(list);
+                }
+                return;
+            }
+            Prepare::Ready(p) => {
+                let batchable_exp = matches!(p.mesh_exec, crate::legacy::MeshExec::ExpandedCs(_))
+                    && !p.any_uav_writes
+                    && !p.any_stores
+                    && !list.queries().open();
+                if self.mdei_run.expanded_pending && !batchable_exp {
+                    self.flush_expanded_direct_cold(list);
+                    match self.prepare_for(list, false, true) {
+                        Prepare::MaskedOut => return,
+                        Prepare::Ready(p2) => Some(p2),
+                        Prepare::Dropped => None,
+                    }
+                } else {
+                    Some(p)
+                }
+            }
+            Prepare::Dropped => {
+                if self.mdei_run.expanded_pending {
+                    self.flush_expanded_direct_cold(list);
+                }
+                None
+            }
         };
         let ran = ready.is_some();
         if let Some(p) = ready {
@@ -11557,7 +11602,18 @@ impl State {
                     }
                 }
                 crate::legacy::MeshExec::ExpandedCs(ref pipe) => {
-                    let _ = self.dispatch_expanded_mesh_cold(list, p, pipe, mx);
+                    if !p.any_uav_writes
+                        && !p.any_stores
+                        && mx != 0
+                        && !list.queries().open()
+                    {
+                        let _ = self.enqueue_expanded_direct_cold(list, p, pipe, mx);
+                    } else {
+                        if self.mdei_run.expanded_pending {
+                            self.flush_expanded_direct_cold(list);
+                        }
+                        let _ = self.dispatch_expanded_mesh_cold(list, p, pipe, mx);
+                    }
                     self.v2_bind.invalidate_topology();
                 }
             }
@@ -11577,6 +11633,74 @@ impl State {
         if !ran {
             record_missing_draw_drop(ready.is_none(), self.pipeline);
         }
+    }
+
+    /// Cold batched direct Tier-B `ExpandedCs` enqueue: emits `pipe.cs_pso` expansion
+    /// immediately without `cs_to_vs_global_barrier()`, deferring the pull-VS draw until
+    /// `flush_expanded_direct_cold` (or ring wrap / batch cap / non-`ExpandedCs` op).
+    #[cold]
+    #[inline(never)]
+    fn enqueue_expanded_direct_cold(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        pipe: &crate::legacy::ExpandedMeshPipe,
+        group_count_x: u32,
+    ) -> bool {
+        let Some(ring) = crate::legacy::mesh_expand::ring() else {
+            return false;
+        };
+        if self.mdei_run.expanded_pending
+            && self
+                .expanded_batch
+                .as_deref()
+                .is_some_and(|b| b.list_id != list.id() || b.items.len() >= MAX_EXPANDED_BATCH_DRAWS)
+        {
+            self.flush_expanded_direct_cold(list);
+        }
+        let Some(mut item) = self.snapshot_expanded_gfx_entry(p, pipe.vs_srv_param, group_count_x)
+        else {
+            if self.mdei_run.expanded_pending {
+                self.flush_expanded_direct_cold(list);
+            }
+            return self.dispatch_expanded_mesh_cold(list, p, pipe, group_count_x);
+        };
+        let bytes = u64::from(pipe.record_bytes_per_group).saturating_mul(u64::from(group_count_x));
+        if self.mdei_run.expanded_pending {
+            let fits = list.with_mesh_epoch(ring.half_bytes, |ep| ep.direct_slot_fits(bytes));
+            if !fits {
+                // Drain in-flight queued pull-VS reads before wrapping back to offset 0.
+                self.flush_expanded_direct_cold(list);
+            }
+        }
+        let queued = list.with_mesh_epoch(ring.half_bytes, |epoch| {
+            self.sent.begin(true);
+            crate::legacy::mesh_expand::queue_expanded_mesh_cs_with_epoch(
+                list,
+                pipe,
+                epoch,
+                group_count_x,
+                |list| self.bind_expanded_cs_stage(list, p),
+            )
+        });
+        self.host_roots[1] = 0;
+        self.host_pipeline = 0;
+        self.sent.begin(true);
+        let Some((records_va, verts)) = queued else {
+            if self.mdei_run.expanded_pending {
+                self.flush_expanded_direct_cold(list);
+            }
+            return false;
+        };
+        item.records_va = records_va;
+        item.verts = verts;
+        let batch = self
+            .expanded_batch
+            .get_or_insert_with(|| Box::new(ExpandedDirectBatch::default()));
+        batch.list_id = list.id();
+        batch.items.push(item);
+        self.mdei_run.expanded_pending = true;
+        true
     }
 
     /// Cold Tier-B `ExpandedCs` dispatch: allocates disjoint 256 B record/meta slots
@@ -11712,7 +11836,14 @@ impl State {
                     };
                     if let Some((param, dwords)) = stage.user_data {
                         let dwords_usize = dwords as usize;
-                        let mut vals = vec![0u32; dwords_usize];
+                        let mut stack_vals = [0u32; 64];
+                        let mut heap_vals: Vec<u32>;
+                        let vals: &mut [u32] = if dwords_usize <= stack_vals.len() {
+                            &mut stack_vals[..dwords_usize]
+                        } else {
+                            heap_vals = vec![0u32; dwords_usize];
+                            &mut heap_vals
+                        };
                         let rc = &self.root_constants[0];
                         for u in &t.host.user_data {
                             let val = match u.root {

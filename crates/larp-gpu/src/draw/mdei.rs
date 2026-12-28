@@ -208,6 +208,10 @@ pub(super) struct MdeiRun {
     /// True while `State::prepass_queue` holds deferred pre-pass indirect draws
     /// awaiting a single coalesced `hoist_pass_gathers` strictly before Draw #0.
     pub(super) prepass_pending: bool,
+    /// True while `State::expanded_batch` holds direct Tier-B `ExpandedCs` draws
+    /// whose CS expansion already ran and await one shared `cs_to_vs_global_barrier()`
+    /// followed by their pull-VS `DrawInstanced` calls.
+    pub(super) expanded_pending: bool,
     /// Deferred `Wait::WindowVisibility` latch co-located with `active` on CL0 so
     /// `has_pending_mdei()` / `flush_mdei()` stay a single cache-line check.
     pub(super) window_vis_latch: WindowVisibilityLatch,
@@ -325,6 +329,7 @@ impl Default for MdeiRun {
         Self {
             active: false,
             prepass_pending: false,
+            expanded_pending: false,
             window_vis_latch: WindowVisibilityLatch::default(),
             window_visibility_barrier: false,
             direct: false,
@@ -1083,7 +1088,10 @@ impl State {
 
     #[inline(always)]
     pub(crate) fn has_pending_mdei(&self) -> bool {
-        self.mdei_run.active || self.mdei_run.prepass_pending || self.mdei_run.window_vis_latch.is_pending()
+        self.mdei_run.active
+            || self.mdei_run.prepass_pending
+            || self.mdei_run.expanded_pending
+            || self.mdei_run.window_vis_latch.is_pending()
     }
 
     /// True if vertex & index buffers currently bound on `list` still match
@@ -1665,7 +1673,11 @@ impl State {
 
     #[inline(always)]
     pub(crate) fn flush_mdei(&mut self, list: &HostList) {
-        if !self.mdei_run.active && !self.mdei_run.prepass_pending && !self.mdei_run.window_vis_latch.is_pending() {
+        if !self.mdei_run.active
+            && !self.mdei_run.prepass_pending
+            && !self.mdei_run.expanded_pending
+            && !self.mdei_run.window_vis_latch.is_pending()
+        {
             return;
         }
         self.flush_mdei_cold(list);
@@ -1907,6 +1919,9 @@ impl State {
         }
         if self.mdei_run.prepass_pending {
             self.flush_prepass_queue_cold(list);
+        }
+        if self.mdei_run.expanded_pending {
+            self.flush_expanded_direct_cold(list);
         }
         if self.mdei_run.window_vis_latch.is_pending() {
             self.flush_pending_window_visibility_cold(list);
@@ -4068,6 +4083,228 @@ pub(super) struct PrepassGfxRootArg {
     pub(super) const_words: [u32; SENT_WORDS_INLINE],
     pub(super) const_len: u8,
     pub(super) spill_words: Option<Box<[u32]>>,
+}
+
+pub(super) struct ExpandedDirectDraw {
+    pub(super) entry: PrepassDrawEntry,
+    pub(super) vs_srv_param: u32,
+    pub(super) records_va: u64,
+    pub(super) verts: u32,
+    pub(super) groups_x: u32,
+}
+
+#[derive(Default)]
+pub(super) struct ExpandedDirectBatch {
+    pub(super) list_id: u64,
+    pub(super) items: Vec<ExpandedDirectDraw>,
+}
+
+impl ExpandedDirectBatch {
+    pub(super) fn clear(&mut self) {
+        self.list_id = 0;
+        self.items.clear();
+    }
+}
+
+pub(super) const MAX_EXPANDED_BATCH_DRAWS: usize = 128;
+
+impl State {
+    pub(super) fn snapshot_expanded_gfx_entry(
+        &self,
+        p: &HostPipeline,
+        vs_srv_param: u32,
+        groups_x: u32,
+    ) -> Option<ExpandedDirectDraw> {
+        if !self.prepass_snapshot_state_ok() {
+            return None;
+        }
+        let mut root_args = Vec::new();
+        for idx in 0..SENT_INLINE {
+            if idx == vs_srv_param as usize {
+                continue;
+            }
+            let k = self.sent.kinds[0][idx];
+            if k == 0 {
+                continue;
+            }
+            let mut arg = PrepassGfxRootArg {
+                param: idx as u8,
+                kind: k,
+                val: self.sent.values[0][idx],
+                const_words: [0; SENT_WORDS_INLINE],
+                const_len: 0,
+                spill_words: None,
+            };
+            if k == Arg::Constants as u8 {
+                let s = self.sent.const_slot[0][idx];
+                if s != u8::MAX {
+                    let ic = self.sent.inline_consts[0].get(s as usize)?;
+                    let len = usize::from(ic.len);
+                    if len > SENT_WORDS_INLINE {
+                        return None;
+                    }
+                    arg.const_len = ic.len;
+                    arg.const_words[..len].copy_from_slice(&ic.words[..len]);
+                } else {
+                    let w = self.sent.words[0].get(idx)?;
+                    if w.is_empty() {
+                        return None;
+                    }
+                    arg.spill_words = Some(w.clone().into_boxed_slice());
+                }
+            }
+            root_args.push(arg);
+        }
+        let mut viewports = [D3D12_VIEWPORT::default(); PREPASS_MAX_VIEWPORTS];
+        let mut scissors = [RECT::default(); PREPASS_MAX_SCISSORS];
+        let (viewport_len, scissor_len) = copy_host_viewports_scissors(
+            self.ui_halved,
+            &self.viewports,
+            &self.scissors,
+            &mut viewports,
+            &mut scissors,
+        );
+        let entry = PrepassDrawEntry {
+            pso_raw: p.pso.as_raw() as usize,
+            root_raw: p.root.as_raw() as usize,
+            mdei_sig_raw: 0,
+            dst_buf_raw: 0,
+            dst_off: 0,
+            n: 1,
+            kind: 0,
+            corner_vpg: 1,
+            host_topology: windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0
+                as u32,
+            blend: self.blend,
+            stencil: self.stencil,
+            depth_bounds: self.depth_bounds,
+            shading_rate: self.shading_rate,
+            vrs_bound: self.vrs_bound.clone(),
+            viewports,
+            viewport_len,
+            scissors,
+            scissor_len,
+            vbvs: [D3D12_VERTEX_BUFFER_VIEW::default(); MDEI_VBV_SLOTS_TRACKED],
+            vbv_mask: 0,
+            ibv: None,
+            root_args,
+            modifies_vb: false,
+            modifies_ib: false,
+            modifies_root_mask: 0,
+        };
+        Some(ExpandedDirectDraw {
+            entry,
+            vs_srv_param,
+            records_va: 0,
+            verts: 0,
+            groups_x,
+        })
+    }
+
+    /// Emits ONE shared `cs_to_vs_global_barrier()` followed by all queued pull-VS
+    /// `DrawInstanced` calls in `self.expanded_batch`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn flush_expanded_direct_cold(&mut self, list: &HostList) {
+        self.mdei_run.expanded_pending = false;
+        let Some(mut batch) = self.expanded_batch.take() else {
+            return;
+        };
+        if batch.items.is_empty() || batch.list_id != list.id() {
+            batch.clear();
+            self.expanded_batch = Some(batch);
+            return;
+        }
+        crate::legacy::mesh_expand::emit_cs_to_vs_barrier(&list.list7);
+        let k = batch.items.len() as u64;
+        crate::legacy::mesh_expand::note_tier_b_direct_batch(k, k.saturating_sub(1));
+        let mut applied = PrepassAppliedState::default();
+        let mut last_pso = 0usize;
+        let mut last_root = 0usize;
+        let mut last_depth_bounds_set = false;
+        let mut last_shading_rate_set = false;
+        let mut last_vrs_raw = 0usize;
+        for item in &batch.items {
+            let entry = &item.entry;
+            let cur_vrs_raw = entry.vrs_bound.as_ref().map_or(0, |r| r.as_raw() as usize);
+            let plan = plan_prepass_rebind_with_vrs(&mut applied, entry, cur_vrs_raw);
+            // SAFETY: open command list; `pso`/`root` are immortal; `records_va` is in the
+            // active ring half guarded by `cs_to_vs_global_barrier()` emitted above.
+            unsafe {
+                if plan.reset_depth_bounds
+                    && crate::host::host().is_some_and(|h| h.depth_bounds())
+                {
+                    depth_bounds(list, 0.0, 1.0);
+                }
+                if plan.reset_shading_rate {
+                    shading_rate(list, 0, None);
+                }
+                if plan.reset_vrs_image && crate::vrs::image_active() {
+                    list.list7.RSSetShadingRateImage(None);
+                }
+                self.rebind_prepass_baseline_with_plan(list, entry, &plan);
+                list.list
+                    .SetGraphicsRootShaderResourceView(item.vs_srv_param, item.records_va);
+                crate::query::before_draw(list);
+                list.list.DrawInstanced(item.verts, item.groups_x, 0, 0);
+            }
+            // Note: `DrawInstanced` never clobbers root args, so `applied` remains exact
+            // across consecutive draws in the batch (including `root_args` dedup!).
+            last_depth_bounds_set = entry.depth_bounds.is_some();
+            last_shading_rate_set = entry.shading_rate.is_some();
+            last_vrs_raw = cur_vrs_raw;
+            last_pso = entry.pso_raw;
+            last_root = entry.root_raw;
+        }
+        if last_depth_bounds_set
+            && self.depth_bounds.is_none()
+            && crate::host::host().is_some_and(|h| h.depth_bounds())
+        {
+            depth_bounds(list, 0.0, 1.0);
+        }
+        if last_shading_rate_set && self.shading_rate.is_none() {
+            shading_rate(list, 0, None);
+        }
+        if last_vrs_raw != 0 && self.vrs_bound.is_none() && crate::vrs::image_active() {
+            // SAFETY: open list with Tier 2 VRS image support active.
+            unsafe { list.list7.RSSetShadingRateImage(None) };
+        }
+        self.pass_has_drawn = true;
+        self.host_pipeline = last_pso;
+        self.host_roots[0] = last_root;
+        self.host_roots[1] = 0;
+        self.sent.begin(false);
+        self.sent.begin(true);
+        self.ff_host_set &= !(FF_TOPOLOGY
+            | FF_VIEWPORTS
+            | FF_SCISSORS
+            | FF_BLEND
+            | FF_STENCIL
+            | FF_DEPTH_BOUNDS
+            | FF_SHADING_RATE
+            | FF_SHADING_RATE_IMG);
+        self.ff_dirty |= FF_TOPOLOGY | FF_VIEWPORTS | FF_SCISSORS;
+        if self.blend.is_some() {
+            self.ff_dirty |= FF_BLEND;
+        }
+        if self.stencil.is_some() {
+            self.ff_dirty |= FF_STENCIL;
+        }
+        if self.depth_bounds.is_some() {
+            self.ff_dirty |= FF_DEPTH_BOUNDS;
+        }
+        if self.shading_rate.is_some() {
+            self.ff_dirty |= FF_SHADING_RATE;
+        }
+        if self.vrs_bound.is_some() {
+            self.ff_dirty |= FF_SHADING_RATE_IMG;
+        }
+        self.v2_bind.invalidate_topology();
+        self.invalidate_last_draw();
+        self.bump_draw_state();
+        batch.clear();
+        self.expanded_batch = Some(batch);
+    }
 }
 
 pub(super) struct PrepassDrawEntry {

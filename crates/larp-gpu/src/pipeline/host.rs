@@ -2945,7 +2945,9 @@ impl HostPipeline {
         // On legacy GPUs lacking mesh shaders (`V7-L1`), lower Tier-A `MeshCorner` ONCE
         // up front so root signatures, `Stage` binding plans, and graphics PSOs share
         // the lowered VS's exact `user_data` and root descriptors.
-        let legacy_corner = if legacy_mesh {
+        let force_expanded = legacy_mesh
+            && mesh.is_some_and(|ms| crate::legacy::prefer_expanded(&ms.hash));
+        let legacy_corner = if legacy_mesh && !force_expanded {
             let corner_t0 = super::make::holding_input().then(std::time::Instant::now);
             let resolved = mesh.and_then(|ms| ms_full_corner(ms, cached_only));
             if let Some(t0) = corner_t0 {
@@ -4703,7 +4705,8 @@ impl HostPipeline {
                         root_uavs: ms.host.root_uavs.clone(),
                     };
                     let corner_hr = std::cell::Cell::new(None);
-                    let skip_corner = matches!(first.legacy_corner.get(), Some(None));
+                    let skip_corner =
+                        force_expanded || matches!(first.legacy_corner.get(), Some(None));
                     let built = crate::legacy::build_mesh_pipeline_opts(
                         &req,
                         skip_corner,
