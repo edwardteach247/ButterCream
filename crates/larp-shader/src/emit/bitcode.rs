@@ -4276,12 +4276,14 @@ mod tests {
         s.m.terminate(b_exit, Term::Ret);
 
         s.flags |= flags::WAVE_OPS;
-        let mut dxil = s.finish();
+        assert_eq!(s.m.fold_dom_false_nand_ballots(), 2);
 
         let non_true_ballots = s.m.blocks.iter().flat_map(|blk| blk.body.iter()).filter(|&&id| {
             matches!(&s.m.insts[id as usize].op, Op::Call(f, args) if s.m.funcs[*f as usize].name == "dx.op.waveActiveBallot" && args[1] != yes)
         }).count();
         assert_eq!(non_true_ballots, 0, "expected both dominated NAND ballots to fold to true");
+
+        let mut dxil = s.finish();
 
         let vp = Validator::default_path().expect("dxil.dll not found");
         let mut validator = Validator::load(Some(&vp)).expect("load dxil.dll");
