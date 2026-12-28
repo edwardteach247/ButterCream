@@ -1032,7 +1032,6 @@ mod tests {
             "LARP_VSYNC",
             "LARP_COMMIT_PRESSURE",
             "LARP_RT_SER",
-            "LARP_WORK_GRAPHS",
             "LARP_REFLECTION_RATES",
             "LARP_FG_NOTICE",
             "LARP_STAGE_CACHE_WAYS",

@@ -35,6 +35,11 @@ pub(super) struct Place {
     pub(super) choosing: Option<usize>,
     /// The last input came from a pad: its buttons are shown at the foot.
     pub(super) pad: bool,
+    /// In-game F10 search bar focus (`Ctrl+F`) and active filter query.
+    pub(super) search_focused: bool,
+    pub(super) search_query: String,
+    /// Active mouse slider drag target row index inside the current tab.
+    drag_row: Option<usize>,
 }
 
 /// A row of a tab: an option (an index into the state's) or a menu/host item.
@@ -79,7 +84,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "Performance",
         &[
             ("Upscaling", &["upscaler", "fsr_version", "upscaler_mode", "scaling_mode", "upscaler_sharpening", "+upscaler_sharpener", "fsr4_int8", "ray_reconstruction", "+dlss_rr_preset", "+dlss_rr_scale", "+raw_reflections", "wronggpu_sr", "taa"]),
-            ("Neural Rendering (DLSS 5)", &["*dlss_nr_status", "+dlss_nr", "+dlss_nr_scale", "+dlss_nr_style", "+dlss_nr_intensity", "+nr_enabled", "+nr_style", "+nr_intensity", "+nr_structure", "+nr_tone", "+nr_skin", "+nr_color", "+nr_scale"]),
+            ("Neural Rendering (DLSS 5)", &["*dlss_nr_status", "+dlss_nr", "+dlss_nr_scale", "+dlss_nr_style", "+dlss_nr_intensity"]),
             ("Frames & Latency", &["frame_rate", "frame_cap", "frame_pacing", "+vsync", "+present_vsync", "+no_tearing", "frame_generation", "frame_generator", "dlss_mfg_unlock", "mfg_unlocker", "reflex", "anti_lag2", "+frame_warp", "+frame_warp_max_deg", "sync_interval"]),
             ("Detail & Density", &["texture_detail", "+texture_sharpness", "+aniso_16", "draw_scale", "crowd_density", "traffic_density", "ray_tracing", "distant_rt_shadows", "reflection_resolution", "full_size_reflections", "graphics"]),
             ("Memory & Budgets", &["+stream_budget", "+card_budget", "*heap", "texture_cache", "nvapi_cvv"]),
@@ -88,9 +93,9 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "Display",
         &[
-            ("Window & Output", &["*console", "+display_mode", "monitor", "resolution", "+stretch", "+no_letterbox", "+uw_map"]),
+            ("Window & Output", &["*console", "+display_mode", "monitor", "resolution", "+stretch", "+no_letterbox", "+uw_cutscenes", "+uw_map"]),
             ("Image & HDR", &["gamma", "exposure", "+color_filter", "+luma_sharpen", "+vibrance", "+heat_haze", "+dark_edges", "+depth_of_field", "+no_aim_vignette", "+screenfx_vignette", "+screenfx_grain", "+screenfx_flares", "+screenfx_ca", "+rain_fix", "+weather_fix", "hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white", "hdr_max_nits", "hdr_full_frame_nits", "hdr_min_nits", "hdr_tonemap", "hdr_peak_nits", "hdr_game_nits", "hdr_black_floor", "hdr_highlights", "hdr_shadows", "hdr_contrast", "hdr_saturation", "hdr_vignette"]),
-            ("Camera & Motion", &["first_person", "fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle", "motion_blur", "motion_blur_limit", "motion_blur_scale"]),
+            ("Camera & Motion", &["first_person", "+first_person_key", "fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle", "motion_blur", "motion_blur_limit", "motion_blur_scale"]),
             ("HUD", &["hud_scale", "hud_placement"]),
         ],
     ),
@@ -98,7 +103,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "Controls",
         &[
             ("Mouse", &["+mnk_enabled", "+sensitivity", "+invert_y", "+wheel_invert", "+mouse_linear_look", "+vehicle_auto_center", "+kb_throttle_ramp", "+gamepad_hide_cursor"]),
-            ("Controller & Prompts", &["+controls_mode", "+prompts", "key_icons", "+ds_triggers", "ds_trigger_strength", "+ds_haptics", "+ds_bt_haptics", "+ds_speaker", "+ds_speaker_route", "+ds_wanted_lightbar", "+xbox_view_tap_hold", "+auto_sprint"]),
+            ("Controller & Prompts", &["+controls_mode", "+prompts", "key_icons", "+ds_hid", "+ds_triggers", "ds_trigger_strength", "+ds_haptics", "+ds_bt_haptics", "+ds_speaker", "+ds_speaker_route", "+ds_wanted_lightbar", "+xbox_view_tap_hold", "+auto_sprint", "+edge_fnl", "+edge_fnr"]),
             ("Native PC Controls (JF)", &["+native_input", "+phone_touch"]),
         ],
     ),
@@ -235,7 +240,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                                 return larp_gpu::legacy::is_active().then_some(Item::LegacyStatus);
                             }
                             if k == "*dlss_nr_status" {
-                                return (!larp_gpu::nr::is_loaded()).then_some(Item::DlssNrStatus);
+                                return Some(Item::DlssNrStatus);
                             }
                             if k == "*bug_bundle" {
                                 return Some(Item::BugBundle);
@@ -247,12 +252,6 @@ fn tabs(s: &State) -> Vec<Tab> {
                                 return Some(Item::Quit);
                             }
                             if let Some(key) = k.strip_prefix('+') {
-                                if key.starts_with("nr_") && !larp_gpu::nr::is_loaded() {
-                                    return None;
-                                }
-                                if key.starts_with("dlss_nr") && larp_gpu::nr::is_loaded() {
-                                    return None;
-                                }
                                 if key.starts_with("legacy_") && !larp_gpu::legacy::is_active() {
                                     return None;
                                 }
@@ -302,6 +301,68 @@ fn rows(tab: &Tab) -> Vec<Item> {
     tab.sections.iter().flat_map(|s| s.items.iter().copied()).collect()
 }
 
+/// Returns `(label, raw_key)` lowercase search haystacks for an F10 menu row.
+fn item_search_fields(s: &State, item: Item) -> (String, String) {
+    match item {
+        Item::Opt(o) => (
+            menu::setting_label(s.opts[o].def).to_ascii_lowercase(),
+            s.opts[o].def.key.to_ascii_lowercase(),
+        ),
+        Item::Start(i) => {
+            let key = super::extra::STARTS[i].key;
+            (start_label(key).to_ascii_lowercase(), key.to_ascii_lowercase())
+        }
+        Item::Console => (t("look.console.label").to_ascii_lowercase(), "console".to_owned()),
+        Item::See => (t("look.see.label").to_ascii_lowercase(), "see".to_owned()),
+        Item::Text => (t("look.text.label").to_ascii_lowercase(), "text".to_owned()),
+        Item::Heap => (t("look.heap.label").to_ascii_lowercase(), "heap".to_owned()),
+        Item::BugBundle => ("save bug report bundle".to_owned(), "bug_bundle".to_owned()),
+        Item::LegacyStatus => ("legacy gpu wall status".to_owned(), "legacy_status".to_owned()),
+        Item::DlssNrStatus => ("dlss 5 status".to_owned(), "dlss_nr_status".to_owned()),
+        Item::Restart => (t("look.restart.label").to_ascii_lowercase(), "restart".to_owned()),
+        Item::Quit => (t("look.quit.label").to_ascii_lowercase(), "quit".to_owned()),
+    }
+}
+
+/// Returns `true` when `query` matches either an item's display label or key (case-insensitive).
+fn query_matches_fields(query: &str, label: &str, key: &str) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let l = label.to_ascii_lowercase();
+    let k = key.to_ascii_lowercase();
+    q.split_whitespace().all(|tok| l.contains(tok) || k.contains(tok))
+}
+
+fn item_matches_query(s: &State, item: Item, query: &str) -> bool {
+    let (label, key) = item_search_fields(s, item);
+    query_matches_fields(query, &label, &key)
+}
+
+/// Returns the active tabs filtered by `query`. When `query` is non-empty, merges
+/// all matching sections across tabs into a single `"Search"` tab.
+fn filtered_tabs(s: &State, query: &str) -> Vec<Tab> {
+    let all = tabs(s);
+    if query.trim().is_empty() {
+        return all;
+    }
+    let mut sections = Vec::new();
+    for tab in all {
+        for mut section in tab.sections {
+            section.items.retain(|&item| item_matches_query(s, item, query));
+            if !section.items.is_empty() {
+                sections.push(section);
+            }
+        }
+    }
+    vec![Tab { name: "Search", sections }]
+}
+
+fn active_tabs(s: &State) -> Vec<Tab> {
+    filtered_tabs(s, &s.menu.look.search_query)
+}
+
 fn t(key: &str) -> &str {
     larp_core::i18n::lookup(key).unwrap_or(key)
 }
@@ -320,14 +381,6 @@ fn start_label(key: &str) -> String {
         "panel_small_detail" => "F9 bar detail",
         "panel_advanced_info" => "F9 advanced info",
         "overlay_theme" => "Menu & overlay theme",
-        "nr_enabled" => "DLSS 5 Neural Rendering (F6)",
-        "nr_style" => "NR style preset",
-        "nr_intensity" => "NR intensity",
-        "nr_structure" => "NR local structure",
-        "nr_tone" => "NR local tone",
-        "nr_skin" => "NR skin structure",
-        "nr_color" => "NR color strength",
-        "nr_scale" => "NR working scale",
         "dlss_nr" => "DLSS 5 Neural Rendering (F6)",
         "dlss_nr_scale" => "DLSS 5 working scale",
         "dlss_nr_style" => "DLSS 5 style preset",
@@ -357,6 +410,7 @@ fn start_label(key: &str) -> String {
         "present_vsync" => "VSync (incl. DLSS-G)",
         "no_tearing" => "Disable tearing",
         "ds_speaker" => "DualSense speaker (Default OFF)",
+        "ds_hid" => "Native PlayStation HID",
         "ds_speaker_route" => "DualSense speaker routing",
         "ds_haptics" => "DualSense USB haptics",
         "ds_bt_haptics" => "DualSense BT haptics",
@@ -369,6 +423,7 @@ fn start_label(key: &str) -> String {
         "frame_warp" => "Frame Warp (opt-in)",
         "frame_warp_max_deg" => "Frame Warp max angle",
         "no_letterbox" => "Remove cutscene letterbox",
+        "uw_cutscenes" => "Ultrawide cutscene framing",
         "uw_map" => "Ultrawide world map",
         "gamepad_hide_cursor" => "Hide cursor on gamepad",
         "kb_throttle_ramp" => "KB throttle ramp",
@@ -378,6 +433,9 @@ fn start_label(key: &str) -> String {
         "auto_sprint" => "Auto-sprint (left stick)",
         "menu_key" => "Settings menu hotkey",
         "panel_key" => "Perf overlay hotkey",
+        "first_person_key" => "First-person toggle key",
+        "edge_fnl" => "DualSense Edge Fn Left",
+        "edge_fnr" => "DualSense Edge Fn Right",
         "menu_scale" => "F10 menu scale",
         "hide_pipeline_banner" => "Hide shader compile banner",
         _ => key,
@@ -405,14 +463,6 @@ fn start_about(key: &str) -> String {
         "color_filter" => "Linear-light yellow-cast reduction (#3069): 0% leaves the picture unchanged; 100% applies maximum reduction (LARP_COLOR_FILTER).",
         "native_input" => "Default ON jf-pc-native-controls integration: native RAGE per-action bindings, prompt rebinding, minigames (gym/pool/golf/meditation/lockpick/fishing), GTA V PC mouse steering, weapon hotkeys, phone touch, and F2 Berry Espresso key-rebind panel (Shift+F2 toggles Live Bottleneck Advisor while active; LARP_NATIVE_INPUT=0 disables). Takes effect on restart; keeps DualSense/Switch/XInput pads live.",
         "phone_touch" => "Standalone phone touchscreen emulation by mouse (tap, drag/inertia scroll, swipe, RMB back, MMB peek). Works with ButterCream's existing KBM or controllers without enabling full native KBM. Takes effect on restart.",
-        "nr_enabled" => "Toggles DLSS 5 Neural Rendering live without tearing down the resident Vulkan network (same as pressing F6).",
-        "nr_style" => "Selects the neural rendering style preset in dlssnr-amd.ini (Standard, Natural, Cinematic). Takes effect at the next start.",
-        "nr_intensity" => "Adjusts neural rendering blend strength in dlssnr-amd.ini. Takes effect at the next start.",
-        "nr_structure" => "Adjusts local detail/structure preservation in dlssnr-amd.ini. Takes effect at the next start.",
-        "nr_tone" => "Adjusts local tone enhancement strength in dlssnr-amd.ini. Takes effect at the next start.",
-        "nr_skin" => "Adjusts skin detail handling in dlssnr-amd.ini (enables AutoMask when set to Soft/Natural). Takes effect at the next start.",
-        "nr_color" => "Adjusts color strength in dlssnr-amd.ini. Takes effect at the next start.",
-        "nr_scale" => "Adjusts the neural network working resolution scale in dlssnr-amd.ini. Takes effect at the next start.",
         "dlss_nr" => "Official signed NVIDIA NGX Feature 18 (nvngx_dlssnr.dll) for RTX 50 Blackwell GPUs with driver 610.88+. Default Off; reclaims 0 B VRAM when Off. Toggle live with F6; pairs with Streamline Frame Generation.",
         "dlss_nr_scale" => "Sets the internal working resolution for official DLSS 5 Neural Rendering (67% default, 50% fastest, 75% sharp, 100% native). Applies live; reclaims 0 B VRAM when Off. Pairs with Streamline Frame Generation.",
         "dlss_nr_style" => "Selects the official NVIDIA NGX Feature 18 style preset (Natural default, Standard, Cinematic). Applies live; requires RTX 50 Blackwell, driver 610.88+, and signed nvngx_dlssnr.dll.",
@@ -426,6 +476,8 @@ fn start_about(key: &str) -> String {
         "dark_edges" => "Dark vignette border edges around the screen (LARP_DARK_EDGES).",
         "depth_of_field" => "Depth-of-field blur effect (LARP_DEPTH_OF_FIELD).",
         "no_aim_vignette" => "Removes the dark vignette while aiming down sights (LARP_NO_AIM_VIGNETTE). Takes effect at next start.",
+        "uw_cutscenes" => "Selects ultrawide cutscene zoom framing (Original 16:9 or Fill zoom; LARP_UW_CUTSCENES). Takes effect at next start.",
+        "ds_hid" => "Reads PlayStation controllers via native HID when enabled (disable to delegate to SDL3; LARP_DS_HID). Takes effect at next start.",
         "screenfx_vignette" => "Live zero-cache screen vignette toggle (LARP_SCREENFX_VIGNETTE). Separate from HDR gradient vignette.",
         "screenfx_grain" => "Live zero-cache film grain toggle (LARP_SCREENFX_GRAIN).",
         "screenfx_flares" => "Live zero-cache lens flare toggle (LARP_SCREENFX_FLARES).",
@@ -457,6 +509,9 @@ fn start_about(key: &str) -> String {
         "auto_sprint" => "Opt-in auto-sprint when pushing the left stick past 90% on foot (LARP_AUTO_SPRINT, default OFF).",
         "menu_key" => "Remap the ButterCream settings menu key (LARP_MENU_KEY; F11 is reserved for profiling/HDR).",
         "panel_key" => "Remap the F9 performance overlay key (LARP_PANEL_KEY; F11 is reserved for profiling/HDR).",
+        "first_person_key" => "Remap the first-person view toggle key (LARP_FIRST_PERSON_KEY, default F7; F11 is reserved for profiling/HDR).",
+        "edge_fnl" => "Bind DualSense Edge Fn Left button to a title button live (LARP_EDGE_FNL; overrides pad.ini when set).",
+        "edge_fnr" => "Bind DualSense Edge Fn Right button to a title button live (LARP_EDGE_FNR; overrides pad.ini when set).",
         "menu_scale" => "Scale the F10 settings menu layout live (75%..150%; LARP_MENU_SCALE).",
         "hide_pipeline_banner" => "Hide the top shader-compile progress banner while keeping loading-gate 1% low accuracy (LARP_HIDE_PIPELINE_BANNER).",
         _ => "",
@@ -580,16 +635,33 @@ fn reset_upscaler_mode_target(native_ok: bool) -> &'static str {
 
 /// The new look's share of a press: `act`, the actions pressed or repeating.
 pub(super) fn act_on(s: &mut State, act: u32, repeat_for: std::time::Duration) {
-    let tabs = tabs(s);
-    let n = tabs.len();
+    let tabs = active_tabs(s);
+    let n = tabs.len().max(1);
     s.menu.look.row.resize(n, 0);
     s.menu.look.tab = s.menu.look.tab.min(n - 1);
     let tab = s.menu.look.tab;
     let list = rows(&tabs[tab]);
-    let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
+    let at = if list.is_empty() {
+        0
+    } else {
+        s.menu.look.row[tab].min(list.len() - 1)
+    };
     let armed_restart = s.menu.note.as_deref() == Some(t("look.restart.again"));
     let armed_quit = s.menu.note.as_deref() == Some(t("look.quit.again"));
     s.menu.note = None;
+    // Esc/B clears active search focus/query before closing F10.
+    if act & BACK != 0
+        && !s.menu.look.ask_close
+        && !s.menu.look.ask_reset
+        && s.menu.look.choosing.is_none()
+        && (s.menu.look.search_focused || !s.menu.look.search_query.is_empty())
+    {
+        s.menu.look.search_focused = false;
+        s.menu.look.search_query.clear();
+        s.menu.look.drag_row = None;
+        MOUSE_DRAG_ACTIVE.store(false, Ordering::Release);
+        return;
+    }
     // Staged changes confirmation on close: A/Enter applies, X/Space discards, B/Esc stays.
     if s.menu.look.ask_close {
         if act & CONFIRM != 0 {
@@ -659,9 +731,13 @@ pub(super) fn act_on(s: &mut State, act: u32, repeat_for: std::time::Duration) {
         return;
     }
     if act & UP != 0 {
-        s.menu.look.row[tab] = (at + list.len() - 1) % list.len();
+        if !list.is_empty() {
+            s.menu.look.row[tab] = (at + list.len() - 1) % list.len();
+        }
     } else if act & DOWN != 0 {
-        s.menu.look.row[tab] = (at + 1) % list.len();
+        if !list.is_empty() {
+            s.menu.look.row[tab] = (at + 1) % list.len();
+        }
     } else if act & PREV_PAGE != 0 {
         s.menu.look.tab = (tab + n - 1) % n;
     } else if act & NEXT_PAGE != 0 {
@@ -856,6 +932,10 @@ struct View {
     text: f32,
     /// Optional lock-free header VRAM usage / target bar snapshot (`#5092`).
     vram: Option<larp_gpu::cardmem_observed::HeaderVram>,
+    /// Active F10 search bar state.
+    search_query: String,
+    search_focused: bool,
+    match_count: usize,
     words: Words,
 }
 
@@ -896,9 +976,10 @@ fn console_name(series_s: bool) -> &'static str {
 
 fn view(s: &State) -> View {
     let chinese = larp_core::i18n::language().starts_with("zh");
-    let tabs = tabs(s);
+    let tabs = active_tabs(s);
     let tab = s.menu.look.tab.min(tabs.len() - 1);
     let list = rows(&tabs[tab]);
+    let match_count = list.len();
     let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
     let console_words = [console_name(false).to_owned(), console_name(true).to_owned()];
     let mut lines = Vec::new();
@@ -1145,7 +1226,6 @@ fn view(s: &State) -> View {
                     | "prompts"
                     | "overlay_theme"
                     | "mouse_linear_look"
-                    | "nr_enabled"
                     | "dlss_nr"
                     | "dlss_nr_scale"
                     | "dlss_nr_style"
@@ -1297,6 +1377,15 @@ fn view(s: &State) -> View {
             }
             (menu::setting_label(opt.def).to_owned(), menu::setting_about(opt.def).to_owned(), options, notes)
         }
+        None if !s.menu.look.search_query.trim().is_empty() => (
+            "Search".to_owned(),
+            format!(
+                "No settings match \"{}\". Press Esc or clear the search box to show all tabs.",
+                s.menu.look.search_query.trim()
+            ),
+            Vec::new(),
+            Vec::new(),
+        ),
         None => (String::new(), String::new(), Vec::new(), Vec::new()),
     };
     if tabs[tab].sections.iter().any(|s| s.title == "look.section.untested") {
@@ -1337,6 +1426,9 @@ fn view(s: &State) -> View {
         see: menu::see(s),
         text: text_size(s).2,
         vram: larp_gpu::cardmem_observed::header_vram(),
+        search_query: s.menu.look.search_query.clone(),
+        search_focused: s.menu.look.search_focused,
+        match_count,
         words: Words {
             options: t("look.options").to_owned(),
             buttons: [
@@ -2035,6 +2127,20 @@ fn draw_control(
                 c.chevron(left, mid, chevron_h, false, ink);
                 c.chevron(right, mid, chevron_h, true, ink);
             }
+            if values.len() >= 8
+                && let Some(i) = at
+            {
+                let frac = (i as f32 / (values.len() - 1) as f32).clamp(0.0, 1.0);
+                let (bx0, bx1) = (geo.x(SLIDER_DRAG_X0), geo.x(SLIDER_DRAG_X1));
+                let by0 = mid + geo.s(21.0);
+                let by1 = by0 + geo.s(3.5).max(2.5);
+                let track_col = if picked { lp.accent_fg } else { lp.track };
+                let fill_col = if picked { lp.accent_fg } else { lp.accent };
+                c.rect(bx0, by0, bx1, by1, track_col, if picked { 0.25 } else { 0.90 }, true);
+                if frac > 0.0 {
+                    c.rect(bx0, by0, bx0 + (bx1 - bx0) * frac, by1, fill_col, 1.0, true);
+                }
+            }
         }
         Control::Status(tone) => {
             let status_ink = if picked {
@@ -2223,7 +2329,30 @@ fn paint_header_vram(c: &mut Canvas, geo: Geo, lp: &LookPalette, vram: larp_gpu:
     }
 }
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+/// Shared 1920x1080 reference layout constants for painting and mouse hit-testing.
+const TAB_Y0: f32 = 77.0;
+const TAB_Y1: f32 = 112.0;
+const TAB_ROOM0: f32 = 76.0;
+const TAB_ROOM1: f32 = 985.0;
+const SEARCH_X0: f32 = 33.0;
+const SEARCH_X1: f32 = 970.0;
+const SEARCH_Y0: f32 = 123.0;
+const SEARCH_Y1: f32 = 160.0;
+const LIST_TOP: f32 = 171.0;
+const LIST_BOTTOM: f32 = 850.0;
+const LIST_X0: f32 = 33.0;
+const LIST_X1: f32 = 970.0;
+const LIST_ROW_H: f32 = 68.0;
+const LIST_HEADING_GAP: f32 = 30.0;
+const ARROW_RIGHT: f32 = 925.0;
+const ARROW_LEFT_HIT: f32 = ARROW_RIGHT - 56.0;
+const ARROW_RIGHT_HIT: f32 = ARROW_RIGHT - 18.0;
+const SLIDER_DRAG_X0: f32 = 620.0;
+const SLIDER_DRAG_X1: f32 = 855.0;
+const SEARCH_QUERY_MAX_CHARS: usize = 64;
 
 /// Live F10 menu layout scale (`LARP_MENU_SCALE`, 0.75..=1.50; default 1.00; `Q-1.3`).
 static MENU_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000);
@@ -2231,6 +2360,440 @@ static MENU_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000);
 static FORCE_REFRESH: AtomicBool = AtomicBool::new(false);
 /// Tracks active F10 mouse slider drag state (cleared cleanly on cancel/focus loss/resize; `W22E-4`).
 static MOUSE_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Hit-test target inside the painted F10 menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HitTarget {
+    SearchBar,
+    Tab(usize),
+    Row(usize),
+    RowDec(usize),
+    RowInc(usize),
+    /// Horizontal drag/scrub track (`norm` in `0..=1000`).
+    RowTrack { row: usize, norm: u16 },
+    Outside,
+}
+
+#[derive(Clone)]
+struct HitRow {
+    item_idx: usize,
+    y0: f32,
+    y1: f32,
+    choice_count: usize,
+    is_switch: bool,
+}
+
+#[derive(Clone)]
+struct CachedHitLayout {
+    geo: Geo,
+    search_rect: [f32; 4],
+    tabs: Vec<(usize, [f32; 4])>,
+    rows: Vec<HitRow>,
+}
+
+static HIT_LAYOUT: Mutex<Option<CachedHitLayout>> = Mutex::new(None);
+
+fn compute_geo(w: u32, h: u32, scale: f32, text: f32) -> Geo {
+    let scale = scale.clamp(0.75, 1.50);
+    let k = (w as f32 / 1920.0).min(h as f32 / 1080.0) * scale;
+    let ox = ((w as f32 - 1920.0 * k) / 2.0).clamp(-(w as f32 * 0.25), w as f32 * 0.25);
+    let oy = ((h as f32 - 1080.0 * k) / 2.0).clamp(-(h as f32 * 0.25), h as f32 * 0.25);
+    Geo { k, ox, oy, text }
+}
+
+fn compute_list_layout(lines: &[Line], picked: usize) -> (Vec<(f32, f32)>, f32, f32) {
+    let mut ys: Vec<(f32, f32)> = Vec::with_capacity(lines.len());
+    let mut y = LIST_TOP;
+    for (i, l) in lines.iter().enumerate() {
+        if matches!(l, Line::Heading(_)) && i > 0 {
+            y += LIST_HEADING_GAP;
+        }
+        ys.push((y, y + LIST_ROW_H));
+        y += LIST_ROW_H;
+    }
+    let content_end = y;
+    let mut scroll: f32 = 0.0;
+    if let Some(&(_, end)) = ys.get(picked) {
+        let first = if picked > 0 && matches!(lines[picked - 1], Line::Heading(_)) {
+            picked - 1
+        } else {
+            picked
+        };
+        if end > LIST_BOTTOM {
+            scroll = end - LIST_BOTTOM;
+        }
+        if ys[first].0 - scroll < LIST_TOP {
+            scroll = ys[first].0 - LIST_TOP;
+        }
+    }
+    scroll = scroll.clamp(0.0, (content_end - LIST_BOTTOM).max(0.0));
+    (ys, content_end, scroll)
+}
+
+fn in_rect(x: f32, y: f32, r: [f32; 4]) -> bool {
+    x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3]
+}
+
+fn hit_test_in(layout: &CachedHitLayout, x: f32, y: f32) -> HitTarget {
+    if in_rect(x, y, layout.search_rect) {
+        return HitTarget::SearchBar;
+    }
+    for &(tab_idx, rect) in &layout.tabs {
+        if in_rect(x, y, rect) {
+            return HitTarget::Tab(tab_idx);
+        }
+    }
+    let rx0 = layout.geo.x(LIST_X0);
+    let rx1 = layout.geo.x(LIST_X1);
+    if x < rx0 || x > rx1 {
+        return HitTarget::Outside;
+    }
+    let rx = (x - layout.geo.ox) / layout.geo.k.max(1e-5);
+    for row in &layout.rows {
+        if y >= row.y0 && y <= row.y1 {
+            if !row.is_switch && row.choice_count > 1 {
+                if rx >= ARROW_LEFT_HIT && rx < ARROW_RIGHT_HIT {
+                    return HitTarget::RowDec(row.item_idx);
+                }
+                if rx >= ARROW_RIGHT_HIT && rx <= LIST_X1 {
+                    return HitTarget::RowInc(row.item_idx);
+                }
+                if row.choice_count >= 3 && rx >= SLIDER_DRAG_X0 && rx <= SLIDER_DRAG_X1 {
+                    let frac = ((rx - SLIDER_DRAG_X0) / (SLIDER_DRAG_X1 - SLIDER_DRAG_X0)).clamp(0.0, 1.0);
+                    return HitTarget::RowTrack {
+                        row: row.item_idx,
+                        norm: (frac * 1000.0).round() as u16,
+                    };
+                }
+            }
+            return HitTarget::Row(row.item_idx);
+        }
+    }
+    HitTarget::Outside
+}
+
+/// Hit-tests screen coordinates `(x, y)` against the latest painted F10 menu layout.
+pub fn hit_test(x: f32, y: f32) -> HitTarget {
+    let guard = HIT_LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().map_or(HitTarget::Outside, |l| hit_test_in(l, x, y))
+}
+
+/// Computes normalized `0.0..=1.0` slider position at screen X coordinate `x`.
+pub fn slider_fraction_at(x: f32, w: u32, h: u32) -> f32 {
+    let geo = compute_geo(w, h, menu_scale_factor(), 1.0);
+    let rx = (x - geo.ox) / geo.k.max(1e-5);
+    ((rx - SLIDER_DRAG_X0) / (SLIDER_DRAG_X1 - SLIDER_DRAG_X0)).clamp(0.0, 1.0)
+}
+
+/// Returns `true` when an F10 mouse slider drag is currently active.
+pub fn is_mouse_drag_active() -> bool {
+    MOUSE_DRAG_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Returns `true` when the F10 search bar is focused or holds a non-empty query.
+pub fn search_active() -> bool {
+    super::state()
+        .as_ref()
+        .is_some_and(|s| s.menu.look.search_focused || !s.menu.look.search_query.is_empty())
+}
+
+fn apply_slider_fraction(s: &mut State, row: usize, frac: f32) -> bool {
+    let tabs = active_tabs(s);
+    let tab = s.menu.look.tab.min(tabs.len().saturating_sub(1));
+    let list = rows(&tabs[tab]);
+    let Some(&item) = list.get(row) else {
+        return false;
+    };
+    let Some((count, current)) = values_of(s, &item) else {
+        return false;
+    };
+    if count <= 1 {
+        return false;
+    }
+    let target = ((frac.clamp(0.0, 1.0) * (count - 1) as f32).round() as usize).min(count - 1);
+    if target == current {
+        return false;
+    }
+    if let Item::Opt(o) = item {
+        if s.opts[o].env.is_some() {
+            return false;
+        }
+        let vis = visible_indices(s.opts[o].def);
+        if let Some(&raw_idx) = vis.get(target)
+            && let Some(why) = choice_rejection(s.opts[o].def, raw_idx)
+        {
+            s.menu.note = Some(why);
+            return true;
+        }
+    }
+    set_to(s, item, target);
+    true
+}
+
+/// Handles a left mouse press inside the F10 menu (ready for `settings.rs`/`mouse.rs` wiring).
+pub fn on_mouse_down(x: f32, y: f32, w: u32, h: u32) -> bool {
+    let target = hit_test(x, y);
+    let mut guard = super::state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    let changed = match target {
+        HitTarget::SearchBar => {
+            s.menu.look.search_focused = true;
+            s.menu.look.choosing = None;
+            true
+        }
+        HitTarget::Tab(idx) => {
+            let tabs = active_tabs(s);
+            if idx < tabs.len() {
+                s.menu.look.tab = idx;
+                s.menu.look.search_focused = false;
+                s.menu.look.choosing = None;
+                true
+            } else {
+                false
+            }
+        }
+        HitTarget::RowDec(row) => {
+            let tabs = active_tabs(s);
+            let tab = s.menu.look.tab.min(tabs.len().saturating_sub(1));
+            s.menu.look.row.resize(tabs.len(), 0);
+            s.menu.look.row[tab] = row;
+            s.menu.look.search_focused = false;
+            act_on(s, LEFT, std::time::Duration::ZERO);
+            true
+        }
+        HitTarget::RowInc(row) => {
+            let tabs = active_tabs(s);
+            let tab = s.menu.look.tab.min(tabs.len().saturating_sub(1));
+            s.menu.look.row.resize(tabs.len(), 0);
+            s.menu.look.row[tab] = row;
+            s.menu.look.search_focused = false;
+            act_on(s, RIGHT, std::time::Duration::ZERO);
+            true
+        }
+        HitTarget::RowTrack { row, norm } => {
+            let tabs = active_tabs(s);
+            let tab = s.menu.look.tab.min(tabs.len().saturating_sub(1));
+            s.menu.look.row.resize(tabs.len(), 0);
+            s.menu.look.row[tab] = row;
+            s.menu.look.search_focused = false;
+            s.menu.look.choosing = None;
+            s.menu.look.drag_row = Some(row);
+            MOUSE_DRAG_ACTIVE.store(true, Ordering::Release);
+            let _ = apply_slider_fraction(s, row, f32::from(norm) / 1000.0);
+            let _ = (w, h);
+            true
+        }
+        HitTarget::Row(row) => {
+            let tabs = active_tabs(s);
+            let tab = s.menu.look.tab.min(tabs.len().saturating_sub(1));
+            s.menu.look.row.resize(tabs.len(), 0);
+            s.menu.look.row[tab] = row;
+            s.menu.look.search_focused = false;
+            act_on(s, CONFIRM, std::time::Duration::ZERO);
+            true
+        }
+        HitTarget::Outside => {
+            if s.menu.look.search_focused {
+                s.menu.look.search_focused = false;
+                true
+            } else {
+                false
+            }
+        }
+    };
+    if changed {
+        FORCE_REFRESH.store(true, Ordering::Release);
+        show(s);
+    }
+    changed
+}
+
+/// Handles mouse movement inside the F10 menu, scrubbing active slider drags.
+pub fn on_mouse_move(x: f32, y: f32, w: u32, h: u32) -> bool {
+    let mut guard = super::state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    if MOUSE_DRAG_ACTIVE.load(Ordering::Acquire) {
+        if let Some(row) = s.menu.look.drag_row {
+            let frac = slider_fraction_at(x, w, h);
+            if apply_slider_fraction(s, row, frac) {
+                FORCE_REFRESH.store(true, Ordering::Release);
+                show(s);
+                return true;
+            }
+        }
+        return false;
+    }
+    s.menu.look.drag_row = None;
+    if s.menu.look.choosing.is_some() || s.menu.look.ask_close || s.menu.look.ask_reset {
+        return false;
+    }
+    let target = hit_test(x, y);
+    let hover_row = match target {
+        HitTarget::Row(r) | HitTarget::RowDec(r) | HitTarget::RowInc(r) | HitTarget::RowTrack { row: r, .. } => Some(r),
+        _ => None,
+    };
+    if let Some(row) = hover_row {
+        let tabs = active_tabs(s);
+        let tab = s.menu.look.tab.min(tabs.len().saturating_sub(1));
+        s.menu.look.row.resize(tabs.len(), 0);
+        if s.menu.look.row[tab] != row {
+            s.menu.look.row[tab] = row;
+            FORCE_REFRESH.store(true, Ordering::Release);
+            show(s);
+            return true;
+        }
+    }
+    false
+}
+
+/// Finishes any active F10 mouse slider drag.
+pub fn on_mouse_up(_x: f32, _y: f32, _w: u32, _h: u32) -> bool {
+    let was_dragging = MOUSE_DRAG_ACTIVE.swap(false, Ordering::AcqRel);
+    if let Some(s) = super::state().as_mut() {
+        s.menu.look.drag_row = None;
+    }
+    was_dragging
+}
+
+/// Handles mouse-wheel scrolling over the F10 menu list (positive delta scrolls up).
+pub fn on_mouse_wheel(delta: i16) -> bool {
+    if delta == 0 {
+        return false;
+    }
+    let mut guard = super::state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    let act = if delta > 0 { UP } else { DOWN };
+    act_on(s, act, std::time::Duration::ZERO);
+    FORCE_REFRESH.store(true, Ordering::Release);
+    show(s);
+    true
+}
+
+/// Applies a search-bar keystroke character (`\u{8}` backspace, `\u{1b}` clear, `\r`/`\n` unfocus).
+fn apply_search_char(place: &mut Place, ch: char) -> bool {
+    match ch {
+        '\u{1b}' => {
+            if place.search_focused || !place.search_query.is_empty() {
+                place.search_focused = false;
+                place.search_query.clear();
+                place.tab = 0;
+                place.row.clear();
+                return true;
+            }
+            false
+        }
+        '\u{8}' => {
+            if place.search_query.pop().is_some() {
+                place.tab = 0;
+                place.row.clear();
+                true
+            } else {
+                false
+            }
+        }
+        '\r' | '\n' => {
+            if place.search_focused {
+                place.search_focused = false;
+                true
+            } else {
+                false
+            }
+        }
+        c if !c.is_control() => {
+            if place.search_query.chars().count() < SEARCH_QUERY_MAX_CHARS {
+                place.search_focused = true;
+                place.search_query.push(c);
+                place.tab = 0;
+                place.row.clear();
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Toggles F10 search bar focus (`Ctrl+F`).
+pub fn toggle_search() -> bool {
+    let mut guard = super::state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    s.menu.look.search_focused = !s.menu.look.search_focused;
+    s.menu.look.choosing = None;
+    FORCE_REFRESH.store(true, Ordering::Release);
+    show(s);
+    true
+}
+
+/// Clears any active F10 search query and unfocuses the search bar.
+pub fn clear_search() -> bool {
+    let mut guard = super::state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    let changed = apply_search_char(&mut s.menu.look, '\u{1b}');
+    if changed {
+        FORCE_REFRESH.store(true, Ordering::Release);
+        show(s);
+    }
+    changed
+}
+
+/// Handles a typed character when F10 search is focused (or `Ctrl+F` opened it).
+pub fn handle_search_char(ch: char) -> bool {
+    let mut guard = super::state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    let changed = apply_search_char(&mut s.menu.look, ch);
+    if changed {
+        FORCE_REFRESH.store(true, Ordering::Release);
+        show(s);
+    }
+    changed
+}
+
+/// Renders the Whipped ButterCream search filter bar between the tab bar and row list.
+fn paint_search_bar(c: &mut Canvas, geo: Geo, lp: &LookPalette, v: &View) {
+    let (x0, y0, x1, y1) = (geo.x(SEARCH_X0), geo.y(SEARCH_Y0), geo.x(SEARCH_X1), geo.y(SEARCH_Y1));
+    let active = v.search_focused || !v.search_query.is_empty();
+    let bg = if active { lp.card_bg } else { lp.track };
+    let border = if active { lp.accent } else { lp.card_border };
+    c.rect(x0, y0, x1, y1, bg, if active { 0.94 } else { 0.78 }, true);
+    c.outline(x0, y0, x1, y1, geo.s(if active { 1.6 } else { 1.1 }).max(1.0), border, 0.95);
+    if active {
+        c.rect(x0, y0, x0 + geo.s(3.5).max(2.0), y1, lp.accent_2, 1.0, true);
+    }
+    let mid = (y0 + y1) * 0.5;
+    let f = (BODY_FACE, geo.px(20.0), 400);
+    let hint_f = (BODY_FACE, geo.px(18.0), 400);
+    let right_note = if !v.search_query.is_empty() {
+        format!("{} match{} · Esc", v.match_count, if v.match_count == 1 { "" } else { "es" })
+    } else if v.search_focused {
+        "Type to filter · Esc".to_owned()
+    } else {
+        "Ctrl+F".to_owned()
+    };
+    let nw = c.width(&right_note, hint_f);
+    let note_col = if !v.search_query.is_empty() { lp.accent } else { lp.fg_muted };
+    c.text(x1 - geo.s(12.0) - nw, mid, &right_note, hint_f, note_col);
+    let text_room = (x1 - x0 - nw - geo.s(38.0)).max(geo.s(80.0));
+    let (shown, ink) = if v.search_query.is_empty() {
+        ("Search settings...", lp.fg_muted)
+    } else {
+        (v.search_query.as_str(), lp.fg)
+    };
+    let fitted = c.fitted(shown, f, text_room);
+    c.text(x0 + geo.s(14.0), mid, &fitted, f, ink);
+}
 
 pub fn set_menu_scale(scale: f32) {
     let clamped = if scale.is_finite() { scale.clamp(0.75, 1.50) } else { 1.0 };
@@ -2257,6 +2820,11 @@ pub fn force_refresh() {
     FORCE_REFRESH.store(true, Ordering::Release);
 }
 
+/// Consumes whether an F10 repaint was requested (e.g., by `Alt+Enter`, `display_mode`, or `set_menu_scale`; `Q-1.3`).
+pub fn take_force_refresh() -> bool {
+    FORCE_REFRESH.swap(false, Ordering::AcqRel)
+}
+
 /// Releases any active F10 mouse drag on `WM_CANCELMODE`, `WM_KILLFOCUS`, `WM_CAPTURECHANGED`, or `WM_SIZE` (`W22E-4`).
 pub fn cancel_mouse_drag_on_message(message: u32) -> bool {
     // WM_SIZE=0x0005, WM_KILLFOCUS=0x0008, WM_CANCELMODE=0x001F, WM_CAPTURECHANGED=0x0215
@@ -2275,11 +2843,10 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
         return None;
     }
-    let _ = FORCE_REFRESH.swap(false, Ordering::AcqRel);
+    let _ = take_force_refresh();
     let lp = LookPalette::from_overlay(larp_gpu::overlay::palette());
     let mut c = Canvas::new(w, h, v.chinese)?;
-    let k = (w as f32 / 1920.0).min(h as f32 / 1080.0) * menu_scale_factor().clamp(0.75, 1.15);
-    let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
+    let geo = compute_geo(w, h, menu_scale_factor(), v.text);
     if v.ask_reset {
         paint_reset(&mut c, v, geo, &lp, w, h);
         return Some((w, h, c.finish()));
@@ -2313,10 +2880,10 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         paint_header_vram(&mut c, geo, &lp, vram);
     }
     // Tab bar: slanted translucent blocks, active tab in ButterCream Gold with Deep Espresso ink.
-    let (ty0, ty1) = (geo.y(77.0), geo.y(112.0));
+    let (ty0, ty1) = (geo.y(TAB_Y0), geo.y(TAB_Y1));
     let tmid = (ty0 + ty1) / 2.0;
     let (key_l, key_r) = if v.pad { ("LB", "RB") } else { ("Q", "E") };
-    let (room0, room1) = (geo.x(76.0), geo.x(985.0));
+    let (room0, room1) = (geo.x(TAB_ROOM0), geo.x(TAB_ROOM1));
     let (pad_x, gap, slant, fade) = (geo.s(15.0), geo.s(6.0), geo.s(6.0), geo.s(56.0));
     let widths: Vec<f32> = v.tabs.iter().map(|n| c.width(n, tab_font) + 2.0 * pad_x).collect();
     let mut starts = Vec::with_capacity(widths.len());
@@ -2325,9 +2892,12 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         starts.push(x);
         x += wd + gap;
     }
-    let row_len = x - gap;
+    let row_len = (x - gap).max(0.0);
     let room = room1 - room0;
-    let shown_end = starts[v.tab] + widths[v.tab] + if v.tab + 1 < widths.len() { fade } else { 0.0 };
+    let tab_sel = v.tab.min(widths.len().saturating_sub(1));
+    let shown_end = widths.get(tab_sel).map_or(0.0, |wd| {
+        starts[tab_sel] + wd + if tab_sel + 1 < widths.len() { fade } else { 0.0 }
+    });
     let shift = (shown_end - room).max(0.0).min((row_len - room).max(0.0));
     // The strip's ground before the tabs: what hidden parts and the fade go back to.
     let (sx0, sx1) = (0u32, ((room1 + slant * 2.0 + geo.s(400.0)) as u32).min(w));
@@ -2342,12 +2912,14 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             })
             .collect()
     };
+    let mut hit_tabs: Vec<(usize, [f32; 4])> = Vec::with_capacity(v.tabs.len());
     for (i, name) in v.tabs.iter().enumerate() {
         let x0 = room0 + starts[i] - shift;
         let x1 = x0 + widths[i];
         if x1 <= room0 - slant || x0 >= room1 + slant {
             continue;
         }
+        hit_tabs.push((i, [x0.max(room0), ty0, x1.min(room1), ty1]));
         let active = i == v.tab;
         let (hh, s) = (ty1 - ty0, slant);
         // Both sides lean as "/": the bottom further left than the top.
@@ -2401,41 +2973,29 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         c.text(kx - kw / 2.0, tmid, kname, kf, lp.accent_fg);
     }
 
+    paint_search_bar(&mut c, geo, &lp, v);
+
     // The list: rows always 68 high (the list scrolls), a heading 68 high with 30 before it.
-    let (top, bottom): (f32, f32) = (171.0, 850.0);
-    let mut ys: Vec<(f32, f32)> = Vec::with_capacity(v.lines.len());
-    let mut y = top;
-    for (i, l) in v.lines.iter().enumerate() {
-        if matches!(l, Line::Heading(_)) && i > 0 {
-            y += 30.0;
-        }
-        ys.push((y, y + 68.0));
-        y += 68.0;
-    }
-    let content_end = y;
-    let mut scroll: f32 = 0.0;
-    if let Some(&(_, end)) = ys.get(v.picked) {
-        let at = v.picked;
-        let first = if at > 0 && matches!(v.lines[at - 1], Line::Heading(_)) { at - 1 } else { at };
-        if end > bottom {
-            scroll = end - bottom;
-        }
-        if ys[first].0 - scroll < top {
-            scroll = ys[first].0 - top;
-        }
-    }
-    scroll = scroll.clamp(0.0, (content_end - bottom).max(0.0));
-    let (lx0, lx1): (f32, f32) = (33.0, 970.0);
-    let arrow_right = 925.0;
+    let (top, bottom) = (LIST_TOP, LIST_BOTTOM);
+    let (ys, content_end, scroll) = compute_list_layout(&v.lines, v.picked);
+    let (lx0, lx1) = (LIST_X0, LIST_X1);
+    let arrow_right = ARROW_RIGHT;
     let yes_no = (t("menu.choice.on"), t("menu.choice.off"));
     let mut counter = (0, 0);
+    let mut hit_rows: Vec<HitRow> = Vec::new();
+    let mut item_idx = 0usize;
     for (i, (l, &(y0, y1))) in v.lines.iter().zip(&ys).enumerate() {
-        if matches!(l, Line::Row { .. }) {
+        let this_item = if matches!(l, Line::Row { .. }) {
+            let idx = item_idx;
+            item_idx += 1;
             counter.1 += 1;
             if i == v.picked {
                 counter.0 = counter.1;
             }
-        }
+            Some(idx)
+        } else {
+            None
+        };
         let (y0, y1) = (y0 - scroll, y1 - scroll);
         if y0 < top - 0.5 || y1 > bottom + 0.5 {
             continue;
@@ -2448,6 +3008,15 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         match l {
             Line::Heading(title) => c.text(geo.x(lx0), geo.y(y0 + 35.0), title, heading_font, lp.accent),
             Line::Row { label, value, values, control, dim, pending } => {
+                if let Some(idx) = this_item {
+                    hit_rows.push(HitRow {
+                        item_idx: idx,
+                        y0: geo.y(y0),
+                        y1: geo.y(y1),
+                        choice_count: values.len(),
+                        is_switch: matches!(control, Control::Switch(_)),
+                    });
+                }
                 let picked = i == v.picked;
                 let ink = if picked { lp.accent_fg } else if *dim { lp.dim } else { lp.fg };
                 if picked {
@@ -2465,6 +3034,15 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 draw_control(&mut c, geo, &lp, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, yes_no);
             }
         }
+    }
+    // Skip overwriting cached hit boxes during `show()`'s tiny 320x180 GDI probe.
+    if w >= 640 && h >= 360 {
+        *HIT_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedHitLayout {
+            geo,
+            search_rect: [geo.x(SEARCH_X0), geo.y(SEARCH_Y0), geo.x(SEARCH_X1), geo.y(SEARCH_Y1)],
+            tabs: hit_tabs,
+            rows: hit_rows,
+        });
     }
     // Where the row picked is in the list, under it at the left: "17 / 24".
     if counter.0 > 0 {
@@ -2628,6 +3206,7 @@ mod tests {
 
     #[test]
     fn close_modal_paints_over_menu() {
+        let _guard = LOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut v = sample(false);
         v.ask_close = true;
         v.staged = 3;
@@ -2650,6 +3229,7 @@ mod tests {
 
     #[test]
     fn the_reset_question_paints_over_all_of_the_menu() {
+        let _guard = LOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_, _, px) = paint(&sample(true), 640, 360).unwrap();
         assert!(px.iter().all(|p| p[3] == 255));
     }
@@ -2683,6 +3263,9 @@ mod tests {
             see: 20,
             text: 1.0,
             vram: None,
+            search_query: String::new(),
+            search_focused: false,
+            match_count: 2,
             words: Words {
                 options: "Options".into(),
                 buttons: [('Y', "RESET ALL"), ('X', "RESET"), ('T', "TAB"), ('A', "SELECT"), ('B', "BACK")].map(|(k, w)| (w.to_owned(), k)),
@@ -2696,6 +3279,7 @@ mod tests {
 
     #[test]
     fn paints() {
+        let _guard = LOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for ask in [false, true] {
             let (w, h, px) = paint(&sample(ask), 1280, 720).expect("painted");
             assert_eq!(px.len(), (w * h) as usize);
@@ -2820,6 +3404,9 @@ mod tests {
                 11 * (1u64 << 30),
                 true,
             )),
+            search_query: String::new(),
+            search_focused: false,
+            match_count: 6,
             words: Words {
                 options: "Options".into(),
                 buttons: [
@@ -2899,6 +3486,7 @@ mod tests {
 
     #[test]
     fn header_vram_bar_paints_brand_status_tokens() {
+        let _guard = LOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let gib = 1u64 << 30;
         let lp = LookPalette::from_overlay(larp_gpu::overlay::OverlayPalette::BUTTERCREAM);
         assert_eq!(lp.ok, (0x6E, 0xE7, 0xA8));
@@ -2958,6 +3546,7 @@ mod tests {
 
     #[test]
     fn menu_drag_cancel_and_scale_bounds() {
+        let _guard = LOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         MOUSE_DRAG_ACTIVE.store(true, Ordering::Release);
         assert!(cancel_mouse_drag_on_message(0x001F)); // WM_CANCELMODE
         assert!(!MOUSE_DRAG_ACTIVE.load(Ordering::Acquire));
@@ -2968,8 +3557,96 @@ mod tests {
         assert!(!cancel_mouse_drag_on_message(0x0200)); // WM_MOUSEMOVE
         set_menu_scale(2.5);
         assert!((menu_scale_factor() - 1.50).abs() < 1e-4);
+        assert!(take_force_refresh());
+        assert!(!take_force_refresh());
+        assert!(paint(&sample(false), 1280, 720).is_some());
         set_menu_scale(0.1);
         assert!((menu_scale_factor() - 0.75).abs() < 1e-4);
         set_menu_scale(1.0);
+        let _ = take_force_refresh();
+    }
+
+    static LOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn mouse_hit_test_and_slider_drag_state_lifecycle() {
+        let _guard = LOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_menu_scale(1.0);
+        let mut v = sample(false);
+        // Add a multi-choice slider row (10 values) to verify RowTrack hit-testing & paint.
+        v.lines.push(Line::Row {
+            label: "Exposure".into(),
+            value: "5".into(),
+            values: (0..10).map(|i| i.to_string()).collect(),
+            control: Control::Choice,
+            dim: false,
+            pending: false,
+        });
+        v.tab = 0;
+        let (w, h, _px) = paint(&v, 1920, 1080).expect("painted");
+        let geo = compute_geo(w, h, 1.0, 1.0);
+
+        // Search bar hit box sits cleanly between tabs and first list row.
+        assert_eq!(hit_test(geo.x(200.0), geo.y(140.0)), HitTarget::SearchBar);
+        assert_eq!(hit_test(geo.x(150.0), geo.y(95.0)), HitTarget::Tab(0));
+        // Row 0 ("one", 2 choices) left/right chevron & row body.
+        let r0_y = geo.y(LIST_TOP + LIST_ROW_H * 1.5);
+        assert_eq!(hit_test(geo.x(200.0), r0_y), HitTarget::Row(0));
+        assert_eq!(hit_test(geo.x(ARROW_LEFT_HIT + 4.0), r0_y), HitTarget::RowDec(0));
+        assert_eq!(hit_test(geo.x(ARROW_RIGHT_HIT + 4.0), r0_y), HitTarget::RowInc(0));
+        // Row 2 ("Exposure", 10 choices) track scrub region.
+        let r2_y = geo.y(LIST_TOP + LIST_ROW_H * 3.5);
+        let mid_x = geo.x((SLIDER_DRAG_X0 + SLIDER_DRAG_X1) * 0.5);
+        assert_eq!(
+            hit_test(mid_x, r2_y),
+            HitTarget::RowTrack { row: 2, norm: 500 }
+        );
+        assert!((slider_fraction_at(geo.x(SLIDER_DRAG_X0), w, h) - 0.0).abs() < 1e-4);
+        assert!((slider_fraction_at(geo.x(SLIDER_DRAG_X1), w, h) - 1.0).abs() < 1e-4);
+
+        // Drag state clears on both mouse-up and Win32 cancel messages.
+        MOUSE_DRAG_ACTIVE.store(true, Ordering::Release);
+        assert!(is_mouse_drag_active());
+        assert!(on_mouse_up(mid_x, r2_y, w, h));
+        assert!(!is_mouse_drag_active());
+        MOUSE_DRAG_ACTIVE.store(true, Ordering::Release);
+        assert!(cancel_mouse_drag_on_message(0x001F));
+        assert!(!is_mouse_drag_active());
+        assert_eq!(hit_test(geo.x(1700.0), geo.y(500.0)), HitTarget::Outside);
+    }
+
+    #[test]
+    fn search_filter_matches_labels_and_keys_and_esc_clears() {
+        let _guard = LOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_menu_scale(1.0);
+        assert!(query_matches_fields("", "Shadow Quality", "shadow_quality"));
+        assert!(query_matches_fields("dlss super", "DLSS Super Resolution", "upscaler"));
+        assert!(query_matches_fields("color_filter", "Color filter (yellow-cast)", "color_filter"));
+        assert!(!query_matches_fields("reflex", "Shadow Quality", "shadow_quality"));
+
+        let mut place = Place::default();
+        assert!(apply_search_char(&mut place, 'd'));
+        assert!(apply_search_char(&mut place, 'l'));
+        assert!(place.search_focused);
+        assert_eq!(place.search_query, "dl");
+        assert!(apply_search_char(&mut place, '\u{8}'));
+        assert_eq!(place.search_query, "d");
+        assert!(apply_search_char(&mut place, '\r'));
+        assert!(!place.search_focused);
+        assert_eq!(place.search_query, "d");
+        assert!(apply_search_char(&mut place, '\u{1b}'));
+        assert!(!place.search_focused);
+        assert!(place.search_query.is_empty());
+
+        // Active search bar paints cleanly using Whipped ButterCream brand tokens.
+        larp_gpu::overlay::set_theme("buttercream");
+        let mut v = sample(false);
+        v.search_focused = true;
+        v.search_query = "dlss".into();
+        v.match_count = 1;
+        let (_, _, px) = paint(&v, 1280, 720).expect("painted with search bar");
+        // Berry Rose focus accent strip (#F06E9C) and Vanilla Ink (#FFF5E4) present.
+        assert!(px.iter().any(|p| p[0] == 0xF0 && p[1] == 0x6E && p[2] == 0x9C));
+        assert!(px.iter().any(|p| p[0] == 0xFF && p[1] == 0xF5 && p[2] == 0xE4));
     }
 }

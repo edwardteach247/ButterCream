@@ -42,7 +42,6 @@ mod retirebuckets;
 pub(crate) mod sendprep;
 pub(crate) mod shader_ab;
 pub(crate) mod vblanks;
-pub mod workgraphs;
 pub(crate) use neutral::make_neutral_texture;
 
 /// Reads a D3D12 fence's completed value, returning `0` when the device is removed
@@ -7992,8 +7991,7 @@ fn create() -> windows::core::Result<Host> {
                 && !on_wine()
                 && is_rdna4_device(crate::vendor::device()),
         );
-        // W2 / V3-6.3: publish NVIDIA Blackwell detection before shader translation
-        // and initialize D3D12 Work Graphs 1.0 (+ Tier 1.1 Mesh Nodes) when supported.
+        // W2 / V3-6.3: publish NVIDIA Blackwell detection before shader translation.
         let chosen_name = CHOSEN_ADAPTER
             .get()
             .map(|(name, _)| name.as_str())
@@ -8003,7 +8001,6 @@ fn create() -> windows::core::Result<Host> {
             && crate::vendor::classify_nvidia(chosen_name, crate::vendor::device())
                 == crate::vendor::NvidiaArch::Blackwell;
         larp_shader::emit::set_host_blackwell(is_blackwell);
-        workgraphs::init(&device, is_blackwell);
         // Switch off D3D12's background shader re-compilation threads unless opted in.
         crate::background::at_device(&device);
         // Shader Model 6.10 triangle position fetch probe (preview or GA).
@@ -9798,8 +9795,8 @@ fn return_card_const_slab(slab: ID3D12Resource) -> Option<ID3D12Resource> {
         .give(slab)
 }
 
-/// Work of another API's (e.g. Vulkan neural rendering, `crate::nr`) to run on a
-/// host command queue immediately after a cut command list (`crate::list::cut_for_queue`).
+/// External queue job to run on a host command queue immediately after a cut
+/// command list (`crate::list::cut_for_queue`).
 pub(crate) type QueueJob = Box<dyn FnOnce(&ID3D12CommandQueue) + Send>;
 
 const COLD_AWAY: u64 = 1 << 0;
@@ -14794,19 +14791,6 @@ fn effective_late_most(base_cap: usize, aperture_tight: bool, land_ahead_on: boo
     } else {
         base_cap
     }
-}
-
-/// `LARP_EARLY_COPY_UPLOAD` (`W14C-12`, adapted from `86-aetos afc0881`, GPL-3.0-or-later):
-/// default OFF for A/B. When `opt_copy_batch()` is ON, lets `early_copy_kick()` also fire on
-/// submissions without GPU work when uploads are already queued; when `opt_copy_batch()` is OFF,
-/// kicks `small_send` / `heapfeed::send` ahead of list preparation.
-fn early_copy_upload_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_EARLY_COPY_UPLOAD")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-    })
 }
 
 /// Maximum in-flight host command lists before `Host::execute` paces on the
@@ -30087,12 +30071,9 @@ impl Host {
         let mut copy_tracker = CopyFenceTracker::new(self.copy_queued.load(Ordering::Acquire));
         let mut slab_zeros_fence: u64 = 0;
         let mut dropped_submitted_after_kick = false;
-        let early_upload = early_copy_upload_on();
         let early_readbacks = if crate::perf_flags::opt_copy_batch()
             && !own
-            && (runs.iter().any(|r| r.has_gpu_work())
-                || (early_upload
-                    && (crate::shadow::owned_sends_waiting() || crate::heapfeed::queued())))
+            && runs.iter().any(|r| r.has_gpu_work())
         {
             let kick_pieces = is_graphics
                 || runs.iter().any(|r| {
@@ -30102,15 +30083,6 @@ impl Host {
                 });
             self.early_copy_kick(this_submission, is_graphics, kick_pieces, &mut copy_tracker)
         } else {
-            if early_upload && !own && !crate::perf_flags::opt_copy_batch() {
-                if crate::shadow::owned_sends_waiting() {
-                    self.small_send(this_submission);
-                }
-                if crate::heapfeed::queued() {
-                    crate::heapfeed::send(self, this_submission);
-                }
-                self.signal_copies();
-            }
             Vec::new()
         };
         let t_begin3 = begin_hitch.then(std::time::Instant::now);
@@ -30607,12 +30579,10 @@ impl Host {
                 if write_mark {
                     ends.push(lists.len());
                 }
-                if let Some(job) = job {
-                    if late {
-                        jobs.push((lists.len(), job));
-                    } else {
-                        crate::nr::dropped();
-                    }
+                if let Some(job) = job
+                    && late
+                {
+                    jobs.push((lists.len(), job));
                 }
             } else {
                 let _cmp_ends_at_write = self.submit_compute_run(
@@ -36359,8 +36329,8 @@ impl HostList {
         self.ends_at_write.load(Ordering::Relaxed)
     }
 
-    /// Work of another API's (e.g. `crate::nr`) to run on the host queue right
-    /// after this list (`crate::list::cut_for_queue`).
+    /// External queue job to run on the host queue right after this list
+    /// (`crate::list::cut_for_queue`).
     pub(crate) fn set_queue_job(&self, job: QueueJob) {
         self.cold_lock().queue_job = Some(job);
         self.has_queue_job.store(true, Ordering::Release);
@@ -41127,7 +41097,6 @@ impl Meter {
             }
             late_line(frames);
             crate::mesh_rest::line(frames);
-            workgraphs::log_line(frames);
             #[cfg(feature = "diagnostics")]
             crate::queues::line(frames);
             #[cfg(feature = "diagnostics")]
@@ -45254,9 +45223,50 @@ pub fn set_borderless(on: bool) -> bool {
 /// `larp_hle::settings::cancel_mouse_drag_on_message` so
 /// `WM_CANCELMODE | WM_KILLFOCUS | WM_CAPTURECHANGED | WM_SIZE` cancel active drags.
 static DRAG_CANCEL_HOOK: OnceLock<fn(u32) -> bool> = OnceLock::new();
+/// Optional F10 mouse/search window-message hook registered by `larp-hle`.
+static MENU_INPUT_HOOK: OnceLock<fn(*mut std::ffi::c_void, u32, usize, isize) -> bool> =
+    OnceLock::new();
+/// Optional callback notifying `larp-hle` when `Alt+Enter` flips borderless mode live.
+static DISPLAY_MODE_SYNC_HOOK: OnceLock<fn(bool)> = OnceLock::new();
 
 pub fn register_drag_cancel_hook(hook: fn(u32) -> bool) {
     let _ = DRAG_CANCEL_HOOK.set(hook);
+}
+
+pub fn register_menu_input_hook(hook: fn(*mut std::ffi::c_void, u32, usize, isize) -> bool) {
+    let _ = MENU_INPUT_HOOK.set(hook);
+}
+
+pub fn register_display_mode_sync_hook(hook: fn(bool)) {
+    let _ = DISPLAY_MODE_SYNC_HOOK.set(hook);
+}
+
+#[inline]
+fn maybe_handle_menu_input(
+    hwnd: *mut std::ffi::c_void,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> bool {
+    const WM_KEYDOWN_MSG: u32 = 0x0100;
+    const WM_CHAR_MSG: u32 = 0x0102;
+    const WM_MOUSEMOVE_MSG: u32 = 0x0200;
+    const WM_LBUTTONDOWN_MSG: u32 = 0x0201;
+    const WM_LBUTTONUP_MSG: u32 = 0x0202;
+    const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
+    if matches!(
+        message,
+        WM_KEYDOWN_MSG
+            | WM_CHAR_MSG
+            | WM_MOUSEMOVE_MSG
+            | WM_LBUTTONDOWN_MSG
+            | WM_LBUTTONUP_MSG
+            | WM_MOUSEWHEEL_MSG
+    ) && let Some(hook) = MENU_INPUT_HOOK.get()
+    {
+        return hook(hwnd, message, wparam, lparam);
+    }
+    false
 }
 
 #[inline]
@@ -45346,13 +45356,26 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         WM_SYSCHAR => wparam == usize::from(b'\r'),
         _ => false,
     };
-    if !enter || lparam & ALT == 0 || hwnd as usize != SHOWN_IN.load(Ordering::Acquire) {
-        return false;
+    if enter && lparam & ALT != 0 && hwnd as usize == shown {
+        if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
+            let before = BORDERLESS_NOW.load(Ordering::Acquire);
+            switch_borderless(HWND(hwnd), true, "Alt+Enter");
+            let after = BORDERLESS_NOW.load(Ordering::Acquire);
+            if after != before
+                && let Some(hook) = DISPLAY_MODE_SYNC_HOOK.get()
+            {
+                hook(after);
+            }
+        }
+        return true;
     }
-    if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
-        switch_borderless(HWND(hwnd), true, "Alt+Enter");
+    if shown != 0
+        && hwnd as usize == shown
+        && maybe_handle_menu_input(hwnd, message, wparam, lparam)
+    {
+        return true;
     }
-    true
+    false
 }
 
 /// Whether `hwnd` is borderless over its monitor according to [`WINDOWED`]
@@ -46476,12 +46499,10 @@ impl Host {
         if late && (ends_at_write || has_job) {
             ends.push(lists.len());
         }
-        if let Some(job) = job {
-            if late {
-                jobs.push((lists.len(), job));
-            } else {
-                crate::nr::dropped();
-            }
+        if let Some(job) = job
+            && late
+        {
+            jobs.push((lists.len(), job));
         }
         ends_at_write
     }

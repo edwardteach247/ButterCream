@@ -1142,7 +1142,7 @@ pub(crate) struct State {
     /// True while bound render/depth targets are halved by `crate::ui_half` (W4A).
     ui_halved: bool,
     /// True after a culling compute shader dispatched on this recording until a
-    /// downstream mesh pass consumes or clears it (`V3-6.3` Work Graphs bridge).
+    /// downstream mesh pass consumes or clears it (`W22A-12(a)` indirect guard).
     cull_chain_dispatched: bool,
     pipeline: usize,
     /// View heap, sampler heap.
@@ -7854,6 +7854,11 @@ impl State {
         if kind == USER_GROUP_BASE {
             return 0;
         }
+        // Safe default (1 title group per host group) for indirect dispatches
+        // and between direct dispatches (`WL3-D1.1` / `NS3-7.3`).
+        if kind == crate::pipeline::host::USER_PACKED_GROUPS_ROOT {
+            return crate::pipeline::host::PACKED_ONE;
+        }
         // Added to the row of every other user-data read on NVIDIA (`USER_ZERO`).
         if kind == USER_ZERO {
             return 0;
@@ -10546,6 +10551,22 @@ impl State {
             // Programs with `USER_GROUP_BASE` split cleanly across `(z, y, x)`
             // via nested `parts()` loops below (`V6-A7`, ref `11-larp-rtx fc6d006a`).
             requested
+        } else if let Some(pg) = p.packed_groups.filter(|_| p.ser.is_none()) {
+            let axis = pg.axis as usize;
+            let axis_limit = if axis == 0 && requested[1] == 1 && requested[2] == 1 {
+                max_1d_x
+            } else {
+                crate::indirect::PART
+            };
+            if requested[axis] <= crate::pipeline::host::PACKED_ONE
+                && pg.host_groups(requested[axis]) <= axis_limit
+            {
+                let mut capped = direct_groups(requested, false, max_1d_x);
+                capped[axis] = requested[axis];
+                capped
+            } else {
+                direct_groups(requested, false, max_1d_x)
+            }
         } else {
             direct_groups(requested, false, max_1d_x)
         };
@@ -10563,13 +10584,10 @@ impl State {
                 crate::barriers::exposure_wait(list, &stage.shader.hash);
             }
         }
-        let cull_chain = (crate::host::workgraphs::ready() || cull_wait_chain_fast())
-            && is_cull_chain_pipeline(p);
+        let cull_chain = cull_wait_chain_fast() && is_cull_chain_pipeline(p);
         if cull_chain {
             self.cull_chain_dispatched = true;
-            if cull_wait_chain_fast() {
-                crate::barriers::cull_chain_wait(list, false);
-            }
+            crate::barriers::cull_chain_wait(list, false);
         }
         let rt_order = crate::rtgather::around_flags(p.rt_gather_primary_far, p.rt_gather_irradiance_far);
         if rt_order.before {
@@ -10633,7 +10651,31 @@ impl State {
                 }
                 // SAFETY: an open list with everything set.
                 _ => {
-                    unsafe { list.list.Dispatch(dx, dy, dz) };
+                    let ([pdx, pdy, pdz], pword) = crate::pipeline::host::scale_packed_dispatch(
+                        p.packed_groups,
+                        [dx, dy, dz],
+                        max_x,
+                        crate::indirect::PART,
+                    );
+                    if let Some(pg) = p.packed_groups
+                        && pword != crate::pipeline::host::PACKED_ONE
+                    {
+                        // SAFETY: an open list with everything set; `pg.param` and `pg.dword`
+                        // are the pipeline's `USER_PACKED_GROUPS` root word. Restore `PACKED_ONE`
+                        // right after dispatch so subsequent indirect dispatches fail closed.
+                        unsafe {
+                            list.list.SetComputeRoot32BitConstant(pg.param, pword, pg.dword);
+                            list.list.Dispatch(pdx, pdy, pdz);
+                            list.list.SetComputeRoot32BitConstant(
+                                pg.param,
+                                crate::pipeline::host::PACKED_ONE,
+                                pg.dword,
+                            );
+                        }
+                        self.sent.forget(true, pg.param);
+                    } else {
+                        unsafe { list.list.Dispatch(dx, dy, dz) };
+                    }
                 }
             }
         }
@@ -16920,80 +16962,6 @@ impl State {
         0
     }
 
-    /// `V3-6.3` / `V4-D3` Work Graphs compute -> mesh culling bridge: when a culling
-    /// compute pass produced 1D indirect mesh launch args on this list and Work
-    /// Graphs are ready, compact/clamp them via `CullMeshBridgeNode` into a scratch
-    /// slot. All cheap readiness, alignment, bounds, and scratch checks happen
-    /// BEFORE `flush_mdei` / `clamp_before`; if `dispatch_cull_mesh_bridge` ever
-    /// records a fallback while `list10` and `ready()` are both true (meaning the
-    /// immutable `CullMeshBridgeNode` entrypoint is absent), the process-wide latch
-    /// disables subsequent attempts so no further `clamp_before` barriers leak.
-    #[cold]
-    #[inline(never)]
-    fn try_workgraph_cull_mesh_bridge(
-        &mut self,
-        list: &HostList,
-        args_buf_raw: *mut std::ffi::c_void,
-        offset: u64,
-        stride: u32,
-        args_left_bytes: u64,
-    ) -> Option<(ID3D12Resource, *mut std::ffi::c_void, u64)> {
-        use crate::host::workgraphs::{self, NodeKind};
-
-        if !should_try_workgraph_cull_mesh_bridge(
-            self.cull_chain_dispatched,
-            1,
-            true,
-            stride,
-            args_left_bytes,
-            workgraphs::ready(),
-            list.list10.is_some(),
-            cull_mesh_bridge_unavailable(),
-        ) {
-            self.cull_chain_dispatched = false;
-            return None;
-        }
-        let (dispatches_before, _, fallbacks_before) = workgraphs::stats_for(NodeKind::CullMeshBridge);
-        if !CULL_MESH_BRIDGE_SUCCEEDED.load(Ordering::Relaxed) && dispatches_before == 0 && fallbacks_before > 0 {
-            CULL_MESH_BRIDGE_UNAVAILABLE.store(true, Ordering::Relaxed);
-            self.cull_chain_dispatched = false;
-            return None;
-        }
-        // SAFETY: `args_buf_raw` is kept alive on `list` for the whole recording.
-        let src = unsafe { ID3D12Resource::from_raw_borrowed(&args_buf_raw) }?;
-        let src_gpu = unsafe { src.GetGPUVirtualAddress() }.checked_add(offset)?;
-        if !src_gpu.is_multiple_of(4) {
-            self.cull_chain_dispatched = false;
-            return None;
-        }
-        let (dst, dst_at) = list.indirect_slot(12)?;
-        let dst_gpu = unsafe { dst.GetGPUVirtualAddress() }.checked_add(dst_at)?;
-        // Flush any open MDEI batch before `clamp_before` / `DispatchGraph` alters compute state.
-        self.flush_mdei(list);
-        crate::barriers::clamp_before(list, src, None);
-        if !workgraphs::dispatch_cull_mesh_bridge(list, 0, src_gpu, dst_gpu, 0, 0, true) {
-            let (_, _, fallbacks_after) = workgraphs::stats_for(NodeKind::CullMeshBridge);
-            if fallbacks_after > fallbacks_before {
-                CULL_MESH_BRIDGE_UNAVAILABLE.store(true, Ordering::Relaxed);
-            }
-            self.cull_chain_dispatched = false;
-            return None;
-        }
-        if workgraphs::mesh_nodes_ready() {
-            once!(
-                "workgraphs: Tier 1.1 mesh nodes ready; direct CullMeshDrawDispatch awaits title meshlet/VB/IB bindings (using CullMeshBridge)"
-            );
-        }
-        if !CULL_MESH_BRIDGE_SUCCEEDED.load(Ordering::Relaxed) {
-            CULL_MESH_BRIDGE_SUCCEEDED.store(true, Ordering::Relaxed);
-        }
-        list.note_compute_stage();
-        crate::barriers::clamp_after(list, &dst);
-        self.cull_chain_dispatched = false;
-        let dst_raw = dst.as_raw();
-        Some((dst, dst_raw, dst_at))
-    }
-
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -19624,53 +19592,6 @@ fn note_indirect_ser_fallback_cold(
             );
         }
     }
-}
-
-/// Process-wide latches for `CullMeshBridgeNode` availability (`V4-D3`).
-static CULL_MESH_BRIDGE_UNAVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static CULL_MESH_BRIDGE_SUCCEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-#[inline(always)]
-fn cull_mesh_bridge_unavailable() -> bool {
-    CULL_MESH_BRIDGE_UNAVAILABLE.load(Ordering::Relaxed)
-}
-
-/// Pure eligibility gate for `State::try_workgraph_cull_mesh_bridge` (`V4-D3`).
-#[inline]
-#[allow(clippy::too_many_arguments)]
-const fn should_try_workgraph_cull_mesh_bridge(
-    cull_chain_dispatched: bool,
-    max: u32,
-    count_is_none: bool,
-    stride: u32,
-    args_left_bytes: u64,
-    workgraphs_ready: bool,
-    has_list10: bool,
-    unavailable: bool,
-) -> bool {
-    cull_chain_dispatched
-        && max == 1
-        && count_is_none
-        && stride == 12
-        && args_left_bytes >= 12
-        && workgraphs_ready
-        && has_list10
-        && !unavailable
-}
-
-/// Pure eligibility gate for future Tier 1.1 `CullMeshDraw` Work Graph dispatch (`V6-B3` / `V7-A5`).
-/// Dead `State::try_workgraph_cull_mesh_draw` stub was removed until a live raw-buffer meshlet
-/// decoder (Agility SDK 1.621+ / meshlet-table VA producer) feeds `CullMeshDrawDispatch`.
-#[cfg(test)]
-#[inline]
-const fn should_try_workgraph_cull_mesh_draw(
-    mesh_nodes_ready: bool,
-    has_list10: bool,
-    vertices_gpu: u64,
-    indices_gpu: u64,
-    meshlet_count: u32,
-) -> bool {
-    mesh_nodes_ready && has_list10 && vertices_gpu != 0 && indices_gpu != 0 && meshlet_count != 0
 }
 
 /// True when a local-light shadow tracer must bypass `stage_bind_cache` to

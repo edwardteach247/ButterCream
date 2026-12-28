@@ -51,9 +51,25 @@ fn matches(base: usize, size: usize, at: usize, bytes: &[u8]) -> bool {
     unsafe { std::slice::from_raw_parts((base + at) as *const u8, bytes.len()) == bytes }
 }
 
+/// Callback registered with `larp_hle::postfx::register_live_fx_hook` so F10 toggles
+/// (`dark_edges`, `depth_of_field`, `vignette`, `heat_haze`) apply live with zero shader recompile (`Q-0.1`).
+fn on_live_fx_toggle(key: &str, enabled: bool) {
+    let effect = match key {
+        "dark_edges" => LiveEffect::DarkEdges,
+        "depth_of_field" => LiveEffect::DepthOfField,
+        "vignette" => LiveEffect::Vignette,
+        "heat_haze" => LiveEffect::HeatHaze,
+        _ => return,
+    };
+    set_enabled(effect, enabled);
+    tracing::info!(effect = key, enabled, "live effects: toggled from F10 settings");
+    log_live_summary();
+}
+
 /// Applies what the switches ask to the title image of `size` bytes at `base`. Call before the
 /// title runs.
 pub fn install(base: usize, size: usize) {
+    larp_hle::postfx::register_live_fx_hook(on_live_fx_toggle);
     if asked("LARP_NO_AIM_VIGNETTE") {
         let msg = aim_vignette(base, size);
         tracing::info!("title patch: {msg}");
@@ -123,13 +139,11 @@ fn live_fx_enabled() -> bool {
 }
 
 /// Enables or disables a screen effect live; takes effect from the next frame with zero recompile.
-#[allow(dead_code)]
 pub fn set_enabled(effect: LiveEffect, enabled: bool) {
     WITHOUT[effect.index()].store(!enabled, Ordering::Relaxed);
 }
 
 /// Whether `effect` is currently enabled.
-#[allow(dead_code)]
 pub fn is_enabled(effect: LiveEffect) -> bool {
     !WITHOUT[effect.index()].load(Ordering::Relaxed)
 }
@@ -143,7 +157,6 @@ fn note_skip(effect: usize) {
 }
 
 /// Returns Stage-0 skip counters for live engine post-FX hooks.
-#[allow(dead_code)]
 pub fn live_snapshot() -> EffectsLiveSnapshot {
     let vignette_skips = SKIP_COUNTS[CORNERS].load(Ordering::Relaxed);
     let dark_edges_skips = SKIP_COUNTS[EDGES].load(Ordering::Relaxed);
@@ -160,7 +173,6 @@ pub fn live_snapshot() -> EffectsLiveSnapshot {
 }
 
 /// Emits the Stage-0 `effects_live:` summary line.
-#[allow(dead_code)]
 pub fn log_live_summary() {
     let s = live_snapshot();
     tracing::info!(
@@ -284,10 +296,10 @@ fn install_live(base: usize, size: usize) -> String {
     if asked("LARP_NO_VIGNETTE") {
         set_enabled(LiveEffect::Vignette, false);
     }
-    if asked("LARP_NO_DARK_EDGES") {
+    if asked("LARP_NO_DARK_EDGES") || env_disabled("LARP_DARK_EDGES") {
         set_enabled(LiveEffect::DarkEdges, false);
     }
-    if asked("LARP_NO_DOF") {
+    if asked("LARP_NO_DOF") || env_disabled("LARP_DEPTH_OF_FIELD") {
         set_enabled(LiveEffect::DepthOfField, false);
     }
     if env_disabled("LARP_HEAT_HAZE") {
@@ -317,6 +329,7 @@ fn install_live(base: usize, size: usize) -> String {
         }
     }
     LIVE_HOOKS_INSTALLED.store(installed, Ordering::Relaxed);
+    log_live_summary();
     format!(
         "installed {installed}/3 zero-recompile hooks (vignette={} dark_edges={} heat_haze={} dof={})",
         is_enabled(LiveEffect::Vignette),
@@ -471,5 +484,15 @@ mod tests {
         assert_eq!(snap.dof_skips, 1);
         assert_eq!(snap.heat_haze_skips, 1);
         assert_eq!(snap.effects_live_skips, 4);
+
+        // Live F10 toggle callback updates dark_edges / depth_of_field with zero recompile (`Q-0.1`).
+        on_live_fx_toggle("dark_edges", false);
+        assert!(!is_enabled(LiveEffect::DarkEdges));
+        on_live_fx_toggle("dark_edges", true);
+        assert!(is_enabled(LiveEffect::DarkEdges));
+        on_live_fx_toggle("depth_of_field", false);
+        assert!(!is_enabled(LiveEffect::DepthOfField));
+        on_live_fx_toggle("depth_of_field", true);
+        assert!(is_enabled(LiveEffect::DepthOfField));
     }
 }

@@ -94,16 +94,36 @@ pub(crate) fn heat_haze_stripped() -> bool {
     crate::host::heat_haze_stripped()
 }
 
+static LIVE_FX_HOOK: OnceLock<fn(&str, bool)> = OnceLock::new();
+
+/// Registers the `larp` binary's zero-recompile live post-FX toggle callback (`Q-0.1`),
+/// mirroring `register_drag_cancel_hook` so `larp-hle` and `larp` stay acyclic.
+pub fn register_live_fx_hook(hook: fn(&str, bool)) {
+    let _ = LIVE_FX_HOOK.set(hook);
+}
+
+/// Invokes the registered live post-FX callback (`dark_edges`, `depth_of_field`, `vignette`, `heat_haze`).
+pub fn notify_live_fx(key: &str, enabled: bool) {
+    if let Some(hook) = LIVE_FX_HOOK.get() {
+        hook(key, enabled);
+    }
+}
+
 fn strip_env_on(name: &str) -> bool {
     std::env::var(name).ok().is_some_and(|v| {
         matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
     })
 }
 
-fn strip_env_off(name: &str) -> bool {
-    std::env::var(name).ok().is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-    })
+/// Computes active shader-strip flags. `LARP_DEPTH_OF_FIELD=0` intentionally bypasses
+/// `Strips.dof` (`Q-0.1`) so DoF uses strictly the zero-cache live engine hook.
+fn compute_strips(no_vignette: bool, no_gradient: bool, no_dof_legacy: bool, heat_haze: bool) -> larp_shader::emit::Strips {
+    larp_shader::emit::Strips {
+        vignette: no_vignette,
+        gradient: no_gradient,
+        dof: no_dof_legacy,
+        heat_haze,
+    }
 }
 
 /// Active screen-effect strips forwarded into `larp_shader::emit::with_postfx_strips`
@@ -112,12 +132,12 @@ fn strip_env_off(name: &str) -> bool {
 pub(crate) fn asked_strips() -> larp_shader::emit::Strips {
     static ASKED: OnceLock<larp_shader::emit::Strips> = OnceLock::new();
     *ASKED.get_or_init(|| {
-        let strips = larp_shader::emit::Strips {
-            vignette: strip_env_on("LARP_NO_VIGNETTE"),
-            gradient: strip_env_on("LARP_NO_SCREEN_GRADIENT"),
-            dof: strip_env_on("LARP_NO_DOF") || strip_env_off("LARP_DEPTH_OF_FIELD"),
-            heat_haze: heat_haze_stripped(),
-        };
+        let strips = compute_strips(
+            strip_env_on("LARP_NO_VIGNETTE"),
+            strip_env_on("LARP_NO_SCREEN_GRADIENT"),
+            strip_env_on("LARP_NO_DOF"),
+            heat_haze_stripped(),
+        );
         if strips.any() {
             tracing::info!(
                 vignette = strips.vignette,
@@ -794,5 +814,20 @@ mod tests {
         assert!(!hlsl.contains("isfinite("));
         crate::host::compile(&hlsl, s!("vs"), s!("vs_5_1")).expect("vertex shader compiles");
         crate::host::compile(&hlsl, s!("ps"), s!("ps_5_1")).expect("pixel shader compiles");
+    }
+
+    #[test]
+    fn dof_strip_and_live_fx_hook_stay_zero_cache() {
+        let s = compute_strips(false, false, false, false);
+        assert!(!s.dof && !s.any());
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        fn cb(key: &str, enabled: bool) {
+            if key == "depth_of_field" && !enabled {
+                SEEN.fetch_add(1, Relaxed);
+            }
+        }
+        register_live_fx_hook(cb);
+        notify_live_fx("depth_of_field", false);
+        assert!(SEEN.load(Relaxed) >= 1);
     }
 }

@@ -70,7 +70,28 @@ pub(crate) fn progress_stalled(
 const WORKER_BATCH_SIZE: usize = 2048;
 const STAMP_PREFIX: &str = "v3";
 const STAMP_FILE: &str = "precompiled-current.stamp";
+const FAST_STAMP_FILE: &str = "translated-current.stamp";
 const STAMP_DOMAIN: &[u8] = b"larp-precompile-stamp-v3\0";
+
+/// Offline precompile work tier (`NS3-7.2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum PrepareMode {
+    /// Translate shaders and compile D3D12 driver PSOs via LPT worker processes.
+    #[default]
+    Full,
+    /// Translate missing shaders and quad variants into the disk shader cache
+    /// only, skipping LPT driver PSO worker bake, marker merge, and tail rewarm.
+    Fast,
+}
+
+impl PrepareMode {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Fast => "fast",
+        }
+    }
+}
 
 /// Parent-side `larp precompile` options.
 #[derive(Clone, Debug)]
@@ -79,6 +100,7 @@ pub(crate) struct Options {
     pub(crate) if_needed: bool,
     pub(crate) check: bool,
     pub(crate) exact: bool,
+    pub(crate) prepare_mode: PrepareMode,
     pub(crate) progress: bool,
     pub(crate) procs: Option<usize>,
     pub(crate) threads: Option<usize>,
@@ -208,21 +230,31 @@ pub(crate) fn run(opts: Options) -> Result<()> {
         std::env::vars_os(),
     );
     let stamp = shaders_dir.join(STAMP_FILE);
+    let fast_stamp = shaders_dir.join(FAST_STAMP_FILE);
     let prev_stamp_text = std::fs::read_to_string(&stamp).ok();
+    let prev_fast_stamp_text = (opts.prepare_mode == PrepareMode::Fast)
+        .then(|| std::fs::read_to_string(&fast_stamp).ok())
+        .flatten();
     let mode_str = if opts.used_only { "used" } else { "all" };
+    let prepare_str = opts.prepare_mode.as_str();
     let probed_cache_present = probed_scope
         .as_deref()
         .is_some_and(larp_hle::precompile::scope_has_cache);
     if opts.limit.is_none()
         && !opts.exact
-        && probed_cache_present
-        && let Some(ref text) = prev_stamp_text
-        && stamp_matches(text, &probed_stamp.digest, opts.used_only)
+        && let Some((warm_tier, warm_text)) = select_warm_stamp(
+            opts.prepare_mode,
+            prev_stamp_text.as_deref(),
+            probed_cache_present,
+            prev_fast_stamp_text.as_deref(),
+            &probed_stamp.digest,
+            opts.used_only,
+        )
     {
-        let (total, listed) = parse_stamp_counts(text);
+        let (total, listed) = parse_stamp_counts(warm_text);
         if opts.check {
             println!(
-                "PRECOMPILE_CHECK listed={listed} selected={total} cached={total} to_compile=0 unresolved=0 needs_rebuild=false mode={mode_str} fast_stamp=true reasons=none"
+                "PRECOMPILE_CHECK listed={listed} selected={total} cached={total} to_compile=0 unresolved=0 needs_rebuild=false mode={mode_str} prepare_mode={prepare_str} fast_stamp=true reasons=none"
             );
             let _ = std::io::stdout().flush();
             return Ok(());
@@ -233,7 +265,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
                 let _ = std::io::stdout().flush();
             }
             println!(
-                "precompile: cache already warm for build {} ({}, mode={mode_str})",
+                "precompile: cache already warm for build {} ({}, mode={mode_str}, prepare_mode={prepare_str}, stamp={warm_tier})",
                 env!("BC_BUILD_ID"),
                 &probed_stamp.digest[..12]
             );
@@ -267,11 +299,29 @@ pub(crate) fn run(opts: Options) -> Result<()> {
         &replace_digest_hex,
         std::env::vars_os(),
     );
-    let mut reasons = diff_stamp_reasons(prev_stamp_text.as_deref(), &stamp_inputs, opts.used_only);
+    let mut reasons = if opts.prepare_mode == PrepareMode::Fast && prev_fast_stamp_text.is_some() {
+        diff_stamp_reasons_for(
+            prev_fast_stamp_text.as_deref(),
+            &stamp_inputs,
+            opts.used_only,
+            PrepareMode::Fast,
+        )
+    } else {
+        diff_stamp_reasons_for(
+            prev_stamp_text.as_deref(),
+            &stamp_inputs,
+            opts.used_only,
+            opts.prepare_mode,
+        )
+    };
     if opts.exact && !reasons.iter().any(|r| r == "forced_exact") {
         reasons.push("forced_exact".to_owned());
     }
-    if !probed_cache_present && !larp_hle::precompile::scope_has_cache(&scope) && !reasons.iter().any(|r| r == "cache_empty") {
+    if opts.prepare_mode == PrepareMode::Full
+        && !probed_cache_present
+        && !larp_hle::precompile::scope_has_cache(&scope)
+        && !reasons.iter().any(|r| r == "cache_empty")
+    {
         reasons.push("cache_empty".to_owned());
     }
     let hold = larp_hle::precompile::hold_scope(&scope).map_err(anyhow::Error::msg)?;
@@ -279,7 +329,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     if plan.listed == 0 {
         if opts.check {
             println!(
-                "PRECOMPILE_CHECK listed=0 selected=0 cached=0 to_compile=0 unresolved=0 needs_rebuild=false mode={mode_str} fast_stamp=false reasons=no_catalog"
+                "PRECOMPILE_CHECK listed=0 selected=0 cached=0 to_compile=0 unresolved=0 needs_rebuild=false mode={mode_str} prepare_mode={prepare_str} fast_stamp=false reasons=no_catalog"
             );
             let _ = std::io::stdout().flush();
             return Ok(());
@@ -337,25 +387,41 @@ pub(crate) fn run(opts: Options) -> Result<()> {
         let to_compile = todo_indices.len();
         let needs_rebuild = to_compile > 0;
         println!(
-            "PRECOMPILE_CHECK listed={} selected={} cached={} to_compile={} unresolved={} needs_rebuild={} mode={} fast_stamp=false reasons={}",
-            plan.listed, total, already, to_compile, plan.unresolved, needs_rebuild, mode_str, reasons_str
+            "PRECOMPILE_CHECK listed={} selected={} cached={} to_compile={} unresolved={} needs_rebuild={} mode={} prepare_mode={} fast_stamp=false reasons={}",
+            plan.listed, total, already, to_compile, plan.unresolved, needs_rebuild, mode_str, prepare_str, reasons_str
         );
         let _ = std::io::stdout().flush();
         return Ok(());
     }
     println!(
-        "precompile     {} listed, {} selected ({} cached, {} to compile, {} unresolved) reasons={}",
+        "precompile     {} listed, {} selected ({} cached, {} to compile, {} unresolved) prepare_mode={} reasons={}",
         plan.listed,
         total,
         already,
         todo_indices.len(),
         plan.unresolved,
+        prepare_str,
         reasons_str
     );
     let _ = std::io::stdout().flush();
 
     let own_exe = std::env::current_exe().ok();
     if todo_indices.is_empty() {
+        if opts.prepare_mode == PrepareMode::Fast {
+            if opts.limit.is_none() {
+                write_fast_stamp(&fast_stamp, &stamp_inputs, opts.used_only, total, plan.listed);
+            }
+            if opts.progress {
+                println!("progress {total}/{total} done 100");
+                let _ = std::io::stdout().flush();
+            }
+            println!(
+                "precompile: fast translate-only skipped (all {total} pipelines already cached, {:.1}s)",
+                started.elapsed().as_secs_f64()
+            );
+            let _ = std::io::stdout().flush();
+            return Ok(());
+        }
         if opts.progress {
             println!("progress {total}/{total} merging 99");
             let _ = std::io::stdout().flush();
@@ -414,6 +480,39 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     }
     let _ = std::io::stdout().flush();
 
+    if opts.prepare_mode == PrepareMode::Fast {
+        // Translate-only tier (`NS3-7.2`): skip LPT driver PSO workers,
+        // `hold.merge()`, `driver_blobs::record_outcome()`, tail rewarm, and
+        // `precompiled-current.stamp`; record only `translated-current.stamp`.
+        if opts.limit.is_none() {
+            if tr.failed == 0 {
+                write_fast_stamp(&fast_stamp, &stamp_inputs, opts.used_only, total, plan.listed);
+            } else {
+                tracing::warn!(
+                    failed = tr.failed,
+                    shaders = tr.shaders,
+                    "precompile: refusing to stamp translated-current.stamp; next start will retry"
+                );
+            }
+        }
+        if opts.progress {
+            println!("progress {total}/{total} done 100");
+            let _ = std::io::stdout().flush();
+        }
+        println!(
+            "precompile: fast translate-only complete ({}/{} shaders, {} quad variants, {} failed, {} cached, {} poison-skipped) in {:.1}s (driver PSO bake skipped)",
+            tr.translated,
+            tr.shaders,
+            tr.quad_variants,
+            tr.failed,
+            already,
+            poison_skipped,
+            started.elapsed().as_secs_f64()
+        );
+        let _ = std::io::stdout().flush();
+        return Ok(());
+    }
+
     let (def_procs, def_threads) = default_split(logical, ram_gib);
     let procs = opts.procs.unwrap_or(def_procs).clamp(1, todo_indices.len().max(1));
     let worker_threads = opts.threads.unwrap_or(def_threads).max(1);
@@ -461,6 +560,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
             .unwrap_or_else(Instant::now),
     );
 
+    let compile_started = Instant::now();
     let emit_progress = |done: usize, force: bool| {
         if !opts.progress {
             return;
@@ -472,7 +572,14 @@ pub(crate) fn run(opts: Options) -> Result<()> {
         }
         *prev = now;
         let pct = if total > 0 { (done * 100) / total } else { 100 };
-        println!("progress {done}/{total} compiling {pct}");
+        let elapsed_s = compile_started.elapsed().as_secs_f64();
+        let completed_now = done.saturating_sub(already);
+        if completed_now >= 4 && done < total && elapsed_s >= 3.0 {
+            let rem_s = ((total - done) as f64 * elapsed_s / completed_now as f64).ceil() as u64;
+            println!("progress {done}/{total} compiling {pct} eta={rem_s}s");
+        } else {
+            println!("progress {done}/{total} compiling {pct}");
+        }
         let _ = std::io::stdout().flush();
     };
     emit_progress(already, true);
@@ -1199,10 +1306,20 @@ fn symmetric_csv_diff(prev: &str, cur: &str) -> Vec<String> {
     a.symmetric_difference(&b).copied().map(str::to_owned).collect()
 }
 
+#[cfg(test)]
 pub(crate) fn diff_stamp_reasons(
     prev_contents: Option<&str>,
     cur: &StampComponents,
     used_only: bool,
+) -> Vec<String> {
+    diff_stamp_reasons_for(prev_contents, cur, used_only, PrepareMode::Full)
+}
+
+pub(crate) fn diff_stamp_reasons_for(
+    prev_contents: Option<&str>,
+    cur: &StampComponents,
+    used_only: bool,
+    prepare_mode: PrepareMode,
 ) -> Vec<String> {
     let Some(text) = prev_contents else {
         return vec!["no_stamp".to_owned()];
@@ -1251,10 +1368,18 @@ pub(crate) fn diff_stamp_reasons(
     if !used_only && prev.get("mode").copied() == Some("used") {
         reasons.push("mode_upgrade".to_owned());
     }
+    if prepare_mode == PrepareMode::Full && prev.get("prepare_mode").copied() == Some("fast") {
+        reasons.push("prepare_mode_upgrade".to_owned());
+    }
     reasons
 }
 
-pub(crate) fn stamp_matches(contents: &str, expected_digest: &str, used_only: bool) -> bool {
+pub(crate) fn stamp_matches_for(
+    contents: &str,
+    expected_digest: &str,
+    used_only: bool,
+    expected_prepare: PrepareMode,
+) -> bool {
     let Some(map) = parse_stamp_kv(contents) else {
         return false;
     };
@@ -1264,7 +1389,41 @@ pub(crate) fn stamp_matches(contents: &str, expected_digest: &str, used_only: bo
     let Some(digest) = map.get("digest").copied() else {
         return false;
     };
-    digest == expected_digest && (mode == "all" || (used_only && mode == "used"))
+    let prepare_ok = match (expected_prepare, map.get("prepare_mode").copied()) {
+        // Legacy v3 stamps omit `prepare_mode` and always came from full PSO runs.
+        (PrepareMode::Full, None | Some("full")) => true,
+        (PrepareMode::Full, Some(_)) => false,
+        (PrepareMode::Fast, None | Some("full") | Some("fast")) => true,
+        (PrepareMode::Fast, Some(_)) => false,
+    };
+    prepare_ok && digest == expected_digest && (mode == "all" || (used_only && mode == "used"))
+}
+
+pub(crate) fn stamp_matches(contents: &str, expected_digest: &str, used_only: bool) -> bool {
+    stamp_matches_for(contents, expected_digest, used_only, PrepareMode::Full)
+}
+
+pub(crate) fn select_warm_stamp<'a>(
+    prepare_mode: PrepareMode,
+    full_stamp: Option<&'a str>,
+    full_cache_present: bool,
+    fast_stamp: Option<&'a str>,
+    expected_digest: &str,
+    used_only: bool,
+) -> Option<(&'static str, &'a str)> {
+    if full_cache_present
+        && let Some(text) = full_stamp
+        && stamp_matches_for(text, expected_digest, used_only, PrepareMode::Full)
+    {
+        return Some(("full", text));
+    }
+    if prepare_mode == PrepareMode::Fast
+        && let Some(text) = fast_stamp
+        && stamp_matches_for(text, expected_digest, used_only, PrepareMode::Fast)
+    {
+        return Some(("fast", text));
+    }
+    None
 }
 
 pub(crate) fn parse_stamp_counts(contents: &str) -> (usize, usize) {
@@ -1276,10 +1435,17 @@ pub(crate) fn parse_stamp_counts(contents: &str) -> (usize, usize) {
     (total, listed)
 }
 
-fn format_stamp(c: &StampComponents, used_only: bool, total: usize, listed: usize) -> String {
+fn format_stamp_for(
+    c: &StampComponents,
+    used_only: bool,
+    prepare_mode: PrepareMode,
+    total: usize,
+    listed: usize,
+) -> String {
     let mode = if used_only { "used" } else { "all" };
+    let prepare = prepare_mode.as_str();
     format!(
-        "version={STAMP_PREFIX}\nmode={mode}\ndigest={}\ntotal={total}\nlisted={listed}\nbuild_id={}\ntranslator_sources={}\nscoped={}\nrules_tables={}\namd_source={}\nscope={}\ndiagnostics={}\nswitches={}\nswitch_names={}\nenv={}\nenv_names={}\nreplace={}\ntune={}\n",
+        "version={STAMP_PREFIX}\nmode={mode}\nprepare_mode={prepare}\ndigest={}\ntotal={total}\nlisted={listed}\nbuild_id={}\ntranslator_sources={}\nscoped={}\nrules_tables={}\namd_source={}\nscope={}\ndiagnostics={}\nswitches={}\nswitch_names={}\nenv={}\nenv_names={}\nreplace={}\ntune={}\n",
         c.digest,
         c.build_id,
         c.translator_sources,
@@ -1297,13 +1463,34 @@ fn format_stamp(c: &StampComponents, used_only: bool, total: usize, listed: usiz
     )
 }
 
+#[cfg(test)]
+fn format_stamp(c: &StampComponents, used_only: bool, total: usize, listed: usize) -> String {
+    format_stamp_for(c, used_only, PrepareMode::Full, total, listed)
+}
+
 fn write_stamp(path: &Path, c: &StampComponents, used_only: bool, total: usize, listed: usize) {
     if used_only
         && std::fs::read_to_string(path).is_ok_and(|cur| stamp_matches(&cur, &c.digest, false))
     {
         return;
     }
-    let _ = std::fs::write(path, format_stamp(c, used_only, total, listed));
+    let _ = std::fs::write(
+        path,
+        format_stamp_for(c, used_only, PrepareMode::Full, total, listed),
+    );
+}
+
+fn write_fast_stamp(path: &Path, c: &StampComponents, used_only: bool, total: usize, listed: usize) {
+    if used_only
+        && std::fs::read_to_string(path)
+            .is_ok_and(|cur| stamp_matches_for(&cur, &c.digest, false, PrepareMode::Fast))
+    {
+        return;
+    }
+    let _ = std::fs::write(
+        path,
+        format_stamp_for(c, used_only, PrepareMode::Fast, total, listed),
+    );
 }
 
 pub(crate) fn translate_threads(logical: usize, ram_gib: Option<u64>) -> usize {
@@ -1960,6 +2147,122 @@ mod tests {
         assert_eq!(worker_batch_tag("w0-1-0", 0, 1), "w0-1-0");
         assert_eq!(worker_batch_tag("w0-1-0", 0, 3), "w0-1-0-b0");
         assert_eq!(worker_batch_tag("w0-1-0", 2, 3), "w0-1-0-b2");
+    }
+
+    #[test]
+    fn prepare_mode_parse_and_stamp_isolation() {
+        use clap::ValueEnum;
+        assert_eq!(PrepareMode::default(), PrepareMode::Full);
+        assert_eq!(PrepareMode::from_str("full", false), Ok(PrepareMode::Full));
+        assert_eq!(PrepareMode::from_str("fast", false), Ok(PrepareMode::Fast));
+        assert_eq!(PrepareMode::from_str("FAST", true), Ok(PrepareMode::Fast));
+        assert!(PrepareMode::from_str("fast", true).is_ok());
+        assert!(PrepareMode::from_str("turbo", false).is_err());
+        assert!(PrepareMode::from_str("", true).is_err());
+        assert_eq!(PrepareMode::Full.as_str(), "full");
+        assert_eq!(PrepareMode::Fast.as_str(), "fast");
+        assert_ne!(STAMP_FILE, FAST_STAMP_FILE);
+
+        let dir = Path::new(r"C:\cache\pipelines");
+        let base = compute_stamp_components(
+            "abc12345",
+            "src1",
+            &[],
+            "rules1",
+            "amd1",
+            dir,
+            Some("blobs-a"),
+            "rep1",
+            Vec::<(OsString, OsString)>::new(),
+        );
+        let full_all = format_stamp_for(&base, false, PrepareMode::Full, 500, 500);
+        let full_used = format_stamp_for(&base, true, PrepareMode::Full, 120, 500);
+        let fast_all = format_stamp_for(&base, false, PrepareMode::Fast, 500, 500);
+        let fast_used = format_stamp_for(&base, true, PrepareMode::Fast, 120, 500);
+        let legacy_full_used = format!(
+            "version={STAMP_PREFIX}\nmode=used\ndigest={}\ntotal=120\nlisted=500\n",
+            base.digest
+        );
+        let bogus_prepare = format!(
+            "version={STAMP_PREFIX}\nmode=all\nprepare_mode=bogus\ndigest={}\ntotal=500\nlisted=500\n",
+            base.digest
+        );
+
+        // Fast stamp must NEVER satisfy Full checks (even if copied onto STAMP_FILE).
+        assert!(!stamp_matches(&fast_all, &base.digest, false));
+        assert!(!stamp_matches(&fast_all, &base.digest, true));
+        assert!(!stamp_matches(&fast_used, &base.digest, true));
+        assert_eq!(
+            diff_stamp_reasons(Some(&fast_all), &base, true),
+            vec!["prepare_mode_upgrade"]
+        );
+        assert!(diff_stamp_reasons_for(Some(&fast_all), &base, true, PrepareMode::Fast).is_empty());
+        assert_eq!(
+            select_warm_stamp(PrepareMode::Full, Some(&fast_all), true, Some(&fast_all), &base.digest, true),
+            None
+        );
+
+        // Full stamp (including legacy v3 without prepare_mode) satisfies both Full and Fast.
+        assert!(stamp_matches(&legacy_full_used, &base.digest, true));
+        assert!(stamp_matches_for(&legacy_full_used, &base.digest, true, PrepareMode::Fast));
+        assert!(stamp_matches(&full_all, &base.digest, false));
+        assert!(stamp_matches_for(&full_all, &base.digest, false, PrepareMode::Fast));
+        assert_eq!(
+            select_warm_stamp(PrepareMode::Full, Some(&full_used), true, None, &base.digest, true),
+            Some(("full", full_used.as_str()))
+        );
+        assert_eq!(
+            select_warm_stamp(PrepareMode::Fast, Some(&full_used), true, None, &base.digest, true),
+            Some(("full", full_used.as_str()))
+        );
+        // Full `used` stamp does not satisfy `all` (full or fast).
+        assert_eq!(
+            select_warm_stamp(PrepareMode::Fast, Some(&full_used), true, None, &base.digest, false),
+            None
+        );
+
+        // Matching fast stamp satisfies Fast `--if-needed` even without pipeline blob cache.
+        assert_eq!(
+            select_warm_stamp(PrepareMode::Fast, None, false, Some(&fast_used), &base.digest, true),
+            Some(("fast", fast_used.as_str()))
+        );
+        assert_eq!(
+            select_warm_stamp(PrepareMode::Fast, None, false, Some(&fast_all), &base.digest, false),
+            Some(("fast", fast_all.as_str()))
+        );
+        assert_eq!(
+            select_warm_stamp(PrepareMode::Fast, None, false, Some(&fast_used), &base.digest, false),
+            None
+        );
+        // Full stamp with empty pipeline cache does not satisfy Full or Fast without fast stamp.
+        assert_eq!(
+            select_warm_stamp(PrepareMode::Fast, Some(&full_all), false, None, &base.digest, true),
+            None
+        );
+        // Unknown prepare_mode is rejected for both Full and Fast.
+        assert!(!stamp_matches_for(&bogus_prepare, &base.digest, true, PrepareMode::Full));
+        assert!(!stamp_matches_for(&bogus_prepare, &base.digest, true, PrepareMode::Fast));
+
+        // write_fast_stamp writes FAST_STAMP_FILE cleanly and refuses to downgrade all -> used.
+        let tmp = std::env::temp_dir().join(format!(
+            "larp-fast-stamp-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fast_path = tmp.join(FAST_STAMP_FILE);
+        write_fast_stamp(&fast_path, &base, false, 500, 500);
+        let written_all = std::fs::read_to_string(&fast_path).unwrap();
+        assert!(!tmp.join(STAMP_FILE).exists());
+        assert!(written_all.contains("prepare_mode=fast"));
+        assert!(written_all.contains("mode=all"));
+        write_fast_stamp(&fast_path, &base, true, 120, 500);
+        let after_used = std::fs::read_to_string(&fast_path).unwrap();
+        assert!(after_used.contains("mode=all"));
+        assert!(!stamp_matches(&after_used, &base.digest, true));
+        assert!(stamp_matches_for(&after_used, &base.digest, true, PrepareMode::Fast));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

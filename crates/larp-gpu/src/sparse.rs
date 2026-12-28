@@ -1467,7 +1467,14 @@ fn live_unmap_policy(
             max_ops: 128,
         };
     };
-    if budget > 0 && used >= budget {
+    if budget == 0 {
+        return LiveUnmapPolicy {
+            tier: UnmapTier::Tight,
+            allow: elapsed >= LIVE_UNMAP_CADENCE_TIGHT,
+            max_ops: 128,
+        };
+    }
+    if used >= budget {
         return LiveUnmapPolicy {
             tier: UnmapTier::OverBudget,
             allow: elapsed >= LIVE_UNMAP_CADENCE_OVER_BUDGET,
@@ -1496,6 +1503,24 @@ fn live_unmap_policy(
     }
 }
 
+/// Applies `CardTexTilesFine` defrag backpressure onto [`live_unmap_policy`] without
+/// ever collapsing `Healthy` into per-texture synchronous unmaps (`NS3-2.2`).
+fn live_unmap_policy_with_defrag(
+    batch_on: bool,
+    cur_frame: u64,
+    last_frame: u64,
+    budget_and_used: Option<(u64, u64)>,
+    fine_defrag: bool,
+) -> LiveUnmapPolicy {
+    let mut p = live_unmap_policy(batch_on, cur_frame, last_frame, budget_and_used);
+    if fine_defrag && p.tier == UnmapTier::Healthy {
+        p.tier = UnmapTier::Tight;
+        p.allow = cur_frame.saturating_sub(last_frame) >= LIVE_UNMAP_CADENCE_TIGHT;
+        p.max_ops = 128;
+    }
+    p
+}
+
 fn maybe_log_sparse_unmap_stats() {
     static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
     let now_ms = std::time::SystemTime::now()
@@ -1517,8 +1542,10 @@ fn maybe_log_sparse_unmap_stats() {
     tracing::info!(
         batch_on = sparse_unmap_batch_enabled(),
         virtual_mips_tier = virtual_mips_tier_str(),
-        batches = LIVE_UNMAP_BATCHES.load(Ordering::Relaxed),
+        tile_map_calls = TILE_MAP_CALLS.load(Ordering::Relaxed),
         tile_map_batches = TILE_MAP_BATCHES.load(Ordering::Relaxed),
+        live_unmap_batches = LIVE_UNMAP_BATCHES.load(Ordering::Relaxed),
+        live_unmap_tiles_batched = LIVE_UNMAP_TILES_BATCHED.load(Ordering::Relaxed),
         fine_tile_heaps_reclaimed = fine_arenas.empty_heaps_reclaimed,
         fine_tiles_live = fine_arenas.live_tiles,
         fine_tiles_free = fine_arenas.free_tiles,
@@ -1527,7 +1554,6 @@ fn maybe_log_sparse_unmap_stats() {
         over_budget = LIVE_UNMAP_OVER_BUDGET.load(Ordering::Relaxed),
         critical = LIVE_UNMAP_CRITICAL.load(Ordering::Relaxed),
         tight = LIVE_UNMAP_TIGHT.load(Ordering::Relaxed),
-        tiles_batched = LIVE_UNMAP_TILES_BATCHED.load(Ordering::Relaxed),
         dead_reclaimed = LIVE_UNMAP_DEAD_RECLAIMED.load(Ordering::Relaxed),
         figures_skipped = LIVE_UNMAP_FIGURES_SKIPPED.load(Ordering::Relaxed),
         create_reserved_fail = TEX_CREATE_RESERVED_FAIL.load(Ordering::Relaxed),
@@ -2186,18 +2212,11 @@ fn flush_texture_tile_ops_inner(host: &crate::host::Host, allow_eof_unmaps: bool
         let fine_defrag =
             larp_vram::fine_tile_defrag_pressure(fine_stats.live_tiles, fine_stats.free_tiles);
         let fig = crate::cardmem::cached_figures().map(|f| (f.budget, f.used));
-        let mut p = live_unmap_policy(batch_on, cur_frame, last_frame, fig);
-        if fine_defrag && p.tier == UnmapTier::Healthy {
-            // Drain fragmented fine-mip tiles promptly at end-of-frame cadence.
-            p.tier = UnmapTier::Tight;
-            p.allow = cur_frame.saturating_sub(last_frame) >= LIVE_UNMAP_CADENCE_TIGHT;
-            p.max_ops = 128;
-        }
-        p
-    } else {
-        if want_unmaps {
+        if fig.is_none() {
             LIVE_UNMAP_FIGURES_SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
+        live_unmap_policy_with_defrag(batch_on, cur_frame, last_frame, fig, fine_defrag)
+    } else {
         LiveUnmapPolicy {
             tier: UnmapTier::Healthy,
             allow: false,
@@ -2383,6 +2402,7 @@ fn flush_texture_tile_ops_inner(host: &crate::host::Host, allow_eof_unmaps: bool
     }
     // Dispatch batched unmaps BEFORE maps so `send_virtual_tex_maps` on `stream_copy_queue`
     // waits on the fresh `tiles_fence` value from `geometry_tiles_sent()`.
+    let mut unmaps_tiles_target = 0u64;
     if !unmaps.is_empty() {
         LAST_TEX_UNMAP_FRAME.store(cur_frame, Ordering::Relaxed);
         LIVE_UNMAP_BATCHES.fetch_add(1, Ordering::Relaxed);
@@ -2396,6 +2416,7 @@ fn flush_texture_tile_ops_inner(host: &crate::host::Host, allow_eof_unmaps: bool
         };
         host.tiles_send(true, |queue| update_tex_ops(queue, &mut unmaps));
         host.geometry_tiles_sent();
+        unmaps_tiles_target = host.tiles_sent_value();
         UNMAPS[Class::StreamedMips as usize].fetch_add(unmapped_tiles, Ordering::Relaxed);
     }
     if !maps.is_empty() {
@@ -2404,11 +2425,36 @@ fn flush_texture_tile_ops_inner(host: &crate::host::Host, allow_eof_unmaps: bool
         MAPS[Class::StreamedMips as usize].fetch_add(mapped_tiles, Ordering::Relaxed);
     }
     if !live_back.is_empty() {
-        crate::host::retire_release(0, live_back);
+        if unmaps_tiles_target != 0 {
+            crate::host::retire_release_behind_tiles(unmaps_tiles_target, false, live_back);
+        } else {
+            crate::host::retire_release(0, live_back);
+        }
     }
     if want_unmaps {
         maybe_log_sparse_unmap_stats();
     }
+}
+
+/// Pure coalescing step for contiguous tile ranges within one `(resource, heap)`
+/// `UpdateTileMappings` group (`NS3-2.2`), unit-testable without D3D12 COM objects.
+#[inline]
+fn can_merge_tex_range(
+    last_subresource: u32,
+    last_y: u32,
+    last_x: u32,
+    last_num_tiles: u32,
+    last_heap_off: u32,
+    subresource: u32,
+    y: u32,
+    x: u32,
+    is_map: bool,
+    heap_off: u32,
+) -> bool {
+    let res_contig =
+        last_subresource == subresource && last_y == y && last_x.checked_add(last_num_tiles) == Some(x);
+    let heap_contig = !is_map || last_heap_off.checked_add(last_num_tiles) == Some(heap_off);
+    res_contig && heap_contig
 }
 
 /// Issues coalesced `ID3D12CommandQueue::UpdateTileMappings` for virtual texture ops.
@@ -2431,12 +2477,18 @@ pub(crate) fn update_tex_ops(queue: &ID3D12CommandQueue, ops: &mut [TexOp]) {
             let merge = if let (Some(last_coord), Some(last_size), Some(&last_off)) =
                 (coords.last(), sizes.last(), offsets.last())
             {
-                let res_contig = last_coord.Subresource == o.subresource
-                    && last_coord.Y == o.y
-                    && last_coord.X.checked_add(last_size.NumTiles) == Some(o.x);
-                let heap_contig =
-                    o.heap.is_none() || last_off.checked_add(last_size.NumTiles) == Some(heap_off);
-                res_contig && heap_contig
+                can_merge_tex_range(
+                    last_coord.Subresource,
+                    last_coord.Y,
+                    last_coord.X,
+                    last_size.NumTiles,
+                    last_off,
+                    o.subresource,
+                    o.y,
+                    o.x,
+                    o.heap.is_some(),
+                    heap_off,
+                )
             } else {
                 false
             };
@@ -3360,6 +3412,48 @@ mod tests {
             live_unmap_policy(false, 101, 100, Some((b8, b8 - (2048 << 20)))),
             LiveUnmapPolicy { tier: UnmapTier::Healthy, allow: false, max_ops: 64 }
         );
+
+        // Unknown / zero DXGI budget must stay bounded Tight (never false Critical!).
+        assert_eq!(
+            live_unmap_policy(true, 107, 100, None),
+            LiveUnmapPolicy { tier: UnmapTier::Tight, allow: false, max_ops: 128 }
+        );
+        assert_eq!(
+            live_unmap_policy(true, 108, 100, Some((0, 512 << 20))),
+            LiveUnmapPolicy { tier: UnmapTier::Tight, allow: true, max_ops: 128 }
+        );
+
+        // Fine-tile defrag promotes Healthy to bounded Tight (8-frame cadence, cap 128),
+        // without changing OverBudget / Critical caps.
+        assert_eq!(
+            live_unmap_policy_with_defrag(true, 107, 100, Some((b8, b8 - (2048 << 20))), true),
+            LiveUnmapPolicy { tier: UnmapTier::Tight, allow: false, max_ops: 128 }
+        );
+        assert_eq!(
+            live_unmap_policy_with_defrag(true, 108, 100, Some((b8, b8 - (2048 << 20))), true),
+            LiveUnmapPolicy { tier: UnmapTier::Tight, allow: true, max_ops: 128 }
+        );
+        assert_eq!(
+            live_unmap_policy_with_defrag(true, 104, 100, Some((b8, b8 + (64 << 20))), true),
+            LiveUnmapPolicy {
+                tier: UnmapTier::OverBudget,
+                allow: true,
+                max_ops: LIVE_UNMAP_MAX_OPS_OVER_BUDGET,
+            }
+        );
+    }
+
+    #[test]
+    fn can_merge_tex_range_coalesces_contiguous_unmaps_and_maps() {
+        // Contiguous unmaps on same (subresource, y) merge regardless of heap_off.
+        assert!(can_merge_tex_range(2, 1, 4, 3, 0, 2, 1, 7, false, 99));
+        // Non-contiguous x, different y, or different subresource stay split.
+        assert!(!can_merge_tex_range(2, 1, 4, 3, 0, 2, 1, 8, false, 0));
+        assert!(!can_merge_tex_range(2, 1, 4, 3, 0, 2, 2, 7, false, 0));
+        assert!(!can_merge_tex_range(2, 1, 4, 3, 0, 3, 1, 7, false, 0));
+        // Maps require BOTH resource and heap offset contiguity.
+        assert!(can_merge_tex_range(0, 0, 0, 4, 10, 0, 0, 4, true, 14));
+        assert!(!can_merge_tex_range(0, 0, 0, 4, 10, 0, 0, 4, true, 15));
     }
 
     #[test]

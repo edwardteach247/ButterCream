@@ -97,6 +97,15 @@ fn reclaim_cpu_commit_lockfree() {
     }
 }
 
+/// Optional zero-cost callback registered by `apps/larp/src/poolfix.rs` when
+/// `LARP_ARENA4_CANARY=1` (and `+disableSharedPools` is absent) to arm the
+/// lock-free `PAGE_NOACCESS` VEH canary on the committed Arena 4 span (`NS3-7.3`).
+static ARENA4_CANARY_HOOK: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
+
+pub fn register_arena4_canary_hook(hook: fn(usize, usize) -> bool) {
+    let _ = ARENA4_CANARY_HOOK.set(hook);
+}
+
 fn commit_with_oom_retry<T>(
     retry_on: bool,
     is_oom: impl Fn(u32) -> bool,
@@ -1643,6 +1652,11 @@ fn virtual_alloc_aligned(
         larp_gpu::wcdemand::reserved(at as usize, size, protect);
     } else if kind & MEM_COMMIT != 0 {
         track_valloc_commit(at as usize, size, flags & GPU_OPTIMAL_BIT != 0);
+        if !placeholder_commit
+            && let Some(hook) = ARENA4_CANARY_HOOK.get()
+        {
+            let _ = hook(at as usize, size);
+        }
     }
     // Keep BC Wave 1.1 per-reservation `ReservationVa` + 64 KiB leaf placeholders intact,
     // while invalidating any stale reservation/placeholder/private-commit entries on reuse.

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use larp_loader::larp_titledb::w22_b2 as db;
-use larp_loader::larp_titledb::BuildId;
+use larp_loader::larp_titledb::{BuildId, SymbolId, TitleDb};
 
 // ---------------------------------------------------------------------------
 // Near-page stub emitter (RW -> copy -> RX -> FlushInstructionCache)
@@ -1462,6 +1462,82 @@ fn install_map_types(base: usize, size: usize) {
 }
 
 // ---------------------------------------------------------------------------
+// 14. `shadow_by_drawing` (`NS3-3.2` / `WL3-M1`, opt-in `LARP_SHADOW_BY_DRAWING=1`)
+// ---------------------------------------------------------------------------
+
+const SHADOW_RANGE_NEW: [u8; 32] = [
+    0x75, 0x11, 0x41, 0xC7, 0x47, 0x12, 0x00, 0x00, 0x21, 0x00, 0x66, 0x41, 0xC7, 0x47, 0x16, 0x00,
+    0x10, 0xEB, 0x0D, 0x41, 0x83, 0x4F, 0x12, 0xFF, 0x66, 0x41, 0x83, 0x4F, 0x16, 0xFF, 0x66, 0x90,
+];
+const SHADOW_SWITCH_NEW: [u8; 7] = [0xC6, 0x05, 0xF8, 0xFC, 0x7D, 0x07, 0x00];
+
+fn parse_shadow_by_drawing_enabled(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    })
+}
+
+fn shadow_by_drawing_symbol_bytes(
+    db: &TitleDb,
+    id: SymbolId,
+) -> Option<(usize, Vec<u8>)> {
+    let entry = db.get(id)?;
+    let mut old = Vec::with_capacity(entry.prologue_mask.len());
+    for byte in entry.prologue_mask {
+        match *byte {
+            larp_loader::larp_titledb::PrologueByte::Exact(b) => old.push(b),
+            _ => return None,
+        }
+    }
+    Some((entry.rva as usize, old))
+}
+
+#[cfg(windows)]
+fn install_shadow_by_drawing(base: usize, size: usize) {
+    let raw = std::env::var("LARP_SHADOW_BY_DRAWING").ok();
+    if !parse_shadow_by_drawing_enabled(raw.as_deref()) {
+        return;
+    }
+    let db = TitleDb::retail_1_0_2_1();
+    let (Some((range_rva, range_old)), Some((switch_rva, switch_old))) = (
+        shadow_by_drawing_symbol_bytes(db, SymbolId::ShadowByDrawingRange),
+        shadow_by_drawing_symbol_bytes(db, SymbolId::ShadowByDrawingSwitch),
+    ) else {
+        tracing::warn!("w22: WL3-M1 shadow_by_drawing titledb entries unavailable");
+        return;
+    };
+    if range_old.len() != SHADOW_RANGE_NEW.len()
+        || switch_old.len() != SHADOW_SWITCH_NEW.len()
+        || !holds(base, size, range_rva, &range_old)
+        || !holds(base, size, switch_rva, &switch_old)
+    {
+        tracing::warn!(
+            range_rva = format_args!("{range_rva:#x}"),
+            switch_rva = format_args!("{switch_rva:#x}"),
+            "w22: WL3-M1 shadow_by_drawing bytes mismatch; skipped"
+        );
+        return;
+    }
+    // SAFETY: exact retail sites verified inside mapped image before title threads start.
+    match unsafe {
+        patch_group(
+            "shadow_by_drawing",
+            &[
+                (base + range_rva, &SHADOW_RANGE_NEW),
+                (base + switch_rva, &SHADOW_SWITCH_NEW),
+            ],
+        )
+    } {
+        Ok(()) => tracing::info!(
+            range_rva = format_args!("{range_rva:#x}"),
+            switch_rva = format_args!("{switch_rva:#x}"),
+            "w22: NS3-3.2 WL3-M1 shadow_by_drawing active (LARP_SHADOW_BY_DRAWING=1, Stage 0)"
+        ),
+        Err(e) => tracing::warn!("w22: WL3-M1 shadow_by_drawing skipped: {e}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
@@ -1483,6 +1559,7 @@ pub fn install(blake3_hex: &str, base: usize, size: usize) {
         install_secmo_colliders(base, size);
         install_leg_ik_bound(base, size);
         install_skeleton_bone_lookup(base, size);
+        install_shadow_by_drawing(base, size);
     }
     install_script_shutdown_gc(base, size);
     install_map_types(base, size);
@@ -1523,5 +1600,29 @@ mod tests {
         assert!(!s.allows_immediate());
         s.scoped_holds = 0;
         assert!(s.allows_immediate());
+    }
+
+    #[test]
+    fn shadow_by_drawing_flag_and_titledb_patch_lengths() {
+        assert!(!parse_shadow_by_drawing_enabled(None));
+        assert!(!parse_shadow_by_drawing_enabled(Some("")));
+        assert!(!parse_shadow_by_drawing_enabled(Some("0")));
+        assert!(!parse_shadow_by_drawing_enabled(Some("off")));
+        assert!(parse_shadow_by_drawing_enabled(Some("1")));
+        assert!(parse_shadow_by_drawing_enabled(Some("ON")));
+        assert!(parse_shadow_by_drawing_enabled(Some("true")));
+        let db = TitleDb::retail_1_0_2_1();
+        let (range_rva, range_old) =
+            shadow_by_drawing_symbol_bytes(db, SymbolId::ShadowByDrawingRange)
+                .expect("ShadowByDrawingRange exact mask");
+        let (switch_rva, switch_old) =
+            shadow_by_drawing_symbol_bytes(db, SymbolId::ShadowByDrawingSwitch)
+                .expect("ShadowByDrawingSwitch exact mask");
+        assert!(range_rva > 0 && switch_rva > 0);
+        assert_eq!(range_old.len(), SHADOW_RANGE_NEW.len());
+        assert_eq!(switch_old.len(), SHADOW_SWITCH_NEW.len());
+        // Preserve RIP-relative displacement of the shadow switch store byte.
+        assert_eq!(&switch_old[3..7], &SHADOW_SWITCH_NEW[2..6]);
+        assert_eq!(SHADOW_SWITCH_NEW[6], 0x00);
     }
 }

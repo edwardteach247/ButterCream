@@ -3085,7 +3085,7 @@ fn block_config() -> BlockConfig {
     }
     let primary = std::env::var("LARP_TEXHEAP_BLOCK_MB").ok();
     let env_mb = parse_block_mb_env(primary.as_deref(), None);
-    let build = |budget: Option<u64>| {
+    let build = |budget: Option<u64>, low_vram: bool| {
         if env_mb.is_none() && crate::host::uma_opt() {
             return BlockConfig {
                 block: 16 << 20,
@@ -3098,7 +3098,7 @@ fn block_config() -> BlockConfig {
         let large_mb = ultra_large_mb();
         let (block, _, _, ultra_low_blocks) = block_sizes_for_budget_full(
             budget,
-            crate::cardmem::low_vram(),
+            low_vram,
             pixels,
             env_mb,
             ultra_low_blocks_enabled(),
@@ -3114,12 +3114,16 @@ fn block_config() -> BlockConfig {
     let budget = crate::cardmem::cached_figures()
         .or_else(crate::cardmem::figures)
         .map(|f| f.budget);
+    // Evaluate `cardmem::low_vram()` strictly OUTSIDE `CFG.get_or_init` so a
+    // budget-change refresh during boot (`finish_look_refresh -> block_size()`)
+    // can never re-enter `CFG` on the same thread and self-deadlock.
+    let low_vram = crate::cardmem::low_vram();
     // Never latch default 32/8/64 MiB blocks before DXGI reports a non-zero
     // VRAM budget (single-flight `LOOK_QUERY_IN_FLIGHT` can return `None`).
     if env_mb.is_none() && !crate::host::uma_opt() && budget.is_none_or(|b| b == 0) {
-        return build(budget);
+        return build(budget, low_vram);
     }
-    *CFG.get_or_init(|| build(budget))
+    *CFG.get_or_init(|| build(budget, low_vram))
 }
 
 pub(crate) fn block_size() -> u64 {

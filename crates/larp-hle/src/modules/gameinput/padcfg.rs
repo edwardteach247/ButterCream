@@ -133,6 +133,8 @@ static STICK_CURVE: AtomicU32 = AtomicU32::new(0);
 static AUTO_SPRINT: AtomicBool = AtomicBool::new(false);
 /// Last 1 Hz `controls.ini` hot-reload poll timestamp (millis).
 static CONTROLS_RELOAD_MS: AtomicU64 = AtomicU64::new(0);
+/// Last observed `controls.ini` modification time for zero-I/O 1 Hz hot-reload skips (`Q-1.2`).
+static CONTROLS_INI_MTIME: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
 /// pad.ini, beside the settings file ([`load`]).
 static FILE: OnceLock<PathBuf> = OnceLock::new();
 
@@ -357,6 +359,39 @@ pub fn edge_bound_in(mode: ControlMode, paddle: usize) -> Option<usize> {
     edge_target_of(effective_edge_map(mode), paddle)
 }
 
+/// Parses a DualSense Edge button target name (`"none"` / `"unbound"` / `"off"` or any [`BUTTONS`] key).
+pub fn parse_edge_target(value: &str) -> Option<Option<usize>> {
+    let v = value.trim().to_ascii_lowercase();
+    if matches!(v.as_str(), "" | "none" | "unbound" | "off") {
+        Some(None)
+    } else {
+        BUTTONS.iter().position(|b| b.1 == v).map(Some)
+    }
+}
+
+/// Sets a DualSense Edge global binding (`paddle`: `0` = L4, `1` = R4, `2` = FnL, `3` = FnR) by name.
+/// Unknown names leave the current binding unchanged and return `false`.
+pub fn set_edge_binding_name(paddle: usize, value: &str) -> bool {
+    if paddle >= EDGE_BINDINGS.len() {
+        return false;
+    }
+    let Some(target) = parse_edge_target(value) else {
+        return false;
+    };
+    bind_edge_in(ControlMode::Global, paddle, target);
+    true
+}
+
+/// Sets DualSense Edge Fn Left (`LARP_EDGE_FNL`) globally from a button name (`"none"` or [`BUTTONS`] key).
+pub fn set_edge_fnl(value: &str) -> bool {
+    set_edge_binding_name(2, value)
+}
+
+/// Sets DualSense Edge Fn Right (`LARP_EDGE_FNR`) globally from a button name (`"none"` or [`BUTTONS`] key).
+pub fn set_edge_fnr(value: &str) -> bool {
+    set_edge_binding_name(3, value)
+}
+
 /// Binds DualSense Edge button `paddle` (`0..4`: L4, R4, FnL, FnR) to `target_button` in `mode`.
 pub fn bind_edge_in(mode: ControlMode, paddle: usize, target_button: Option<usize>) {
     if paddle >= EDGE_BINDINGS.len() {
@@ -424,10 +459,94 @@ pub fn name(i: usize) -> &'static str {
     if playstation_names() { BUTTONS[i].3 } else { BUTTONS[i].2 }
 }
 
+/// Applies stick tuning & flight-preset overrides from a `controls.ini` / `pad.ini` key-value pair.
+fn apply_tuning_kv(key: &str, value: &str) -> bool {
+    let on = matches!(value, "1" | "on" | "true" | "yes");
+    match key {
+        "left_dead_zone" => {
+            if let Ok(v) = value.trim_end_matches('%').parse::<u32>() {
+                set_left_dead_zone(v);
+                return true;
+            }
+        }
+        "right_dead_zone" => {
+            if let Ok(v) = value.trim_end_matches('%').parse::<u32>() {
+                set_right_dead_zone(v);
+                return true;
+            }
+        }
+        "left_sensitivity" => {
+            if let Ok(v) = value.trim_end_matches('%').parse::<u32>() {
+                set_left_sensitivity(v);
+                return true;
+            }
+        }
+        "right_sensitivity" => {
+            if let Ok(v) = value.trim_end_matches('%').parse::<u32>() {
+                set_right_sensitivity(v);
+                return true;
+            }
+        }
+        "stick_curve" => {
+            let curve = match value {
+                "soft" | "1" => StickCurve::Soft,
+                "aggressive" | "fast" | "2" => StickCurve::Aggressive,
+                _ => StickCurve::Linear,
+            };
+            set_stick_curve(curve);
+            return true;
+        }
+        "auto_sprint" => {
+            set_auto_sprint(on);
+            return true;
+        }
+        "flight_bumper_yaw" => {
+            if on {
+                apply_flight_bumper_yaw_preset();
+            }
+            return true;
+        }
+        _ => {}
+    }
+    false
+}
+
+/// Polls `controls.ini` at most once per second and applies any live stick-tuning or
+/// `flight_bumper_yaw` changes when its mtime changes (`Q-1.2` / `Q-1.1`).
+fn maybe_hot_reload_controls_ini(now_ms: u64) {
+    if !should_poll_controls_ini_1hz(now_ms) {
+        return;
+    }
+    let path = super::mouse::default_controls_save_path();
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return;
+    };
+    let mtime = meta.modified().ok();
+    let mut prev = super::lock(&CONTROLS_INI_MTIME);
+    if *prev == mtime {
+        return;
+    }
+    *prev = mtime;
+    drop(prev);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') || line.starts_with('[') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let _ = apply_tuning_kv(&k.trim().to_ascii_lowercase(), &v.trim().to_ascii_lowercase());
+        }
+    }
+}
+
 /// The buttons as the title is to get them, DualSense Edge paddle bindings,
 /// and the sticks past the dead zone.
 pub(super) fn apply(mut pads: [Option<PadState>; PADS]) -> [Option<PadState>; PADS] {
     start_battery_watch();
+    maybe_hot_reload_controls_ini(super::now() / 1000);
     let max_lt = pads
         .iter()
         .flatten()
@@ -577,16 +696,16 @@ fn parse_pad_ini(text: &str) -> ParsedPadCfg {
                     }
                     continue;
                 }
-                _ => {}
+                _ => {
+                    if apply_tuning_kv(&key, &value) {
+                        continue;
+                    }
+                }
             }
         }
         let idx = section as usize;
         if let Some(edge_idx) = edge_index_for_key(&key) {
-            let target = if matches!(value.as_str(), "" | "none" | "unbound" | "off") {
-                None
-            } else {
-                BUTTONS.iter().position(|b| b.1 == value)
-            };
+            let target = parse_edge_target(&value).flatten();
             cfg.edge_maps[idx] = set_edge_target(cfg.edge_maps[idx], edge_idx, target);
             continue;
         }
@@ -638,6 +757,16 @@ pub fn load(settings: &Path) {
             EDGE_MAPS[idx].store(parsed.edge_maps[idx], Ordering::Relaxed);
         }
         println!("settings       pad binds, vibration and dead zone from {}", path.display());
+    }
+    if let Ok(v) = std::env::var("LARP_EDGE_FNL")
+        && !v.trim().is_empty()
+    {
+        set_edge_fnl(&v);
+    }
+    if let Ok(v) = std::env::var("LARP_EDGE_FNR")
+        && !v.trim().is_empty()
+    {
+        set_edge_fnr(&v);
     }
     let _ = FILE.set(path);
 }
@@ -993,5 +1122,37 @@ edge_fnr = rs
         assert!(should_poll_controls_ini_1hz(1000));
         assert!(!should_poll_controls_ini_1hz(1500));
         assert!(should_poll_controls_ini_1hz(2000));
+
+        // Verify live tuning KV parser & flight bumper yaw preset (`Q-1.1`, `Q-1.2`).
+        assert!(apply_tuning_kv("left_dead_zone", "12"));
+        assert!(apply_tuning_kv("right_dead_zone", "8%"));
+        assert!(apply_tuning_kv("left_sensitivity", "125"));
+        assert!(apply_tuning_kv("right_sensitivity", "90"));
+        assert!(apply_tuning_kv("stick_curve", "soft"));
+        assert_eq!(LEFT_DEAD_ZONE.load(Ordering::Relaxed), 12);
+        assert_eq!(RIGHT_DEAD_ZONE.load(Ordering::Relaxed), 8);
+        assert_eq!(LEFT_SENS.load(Ordering::Relaxed), 125);
+        assert_eq!(RIGHT_SENS.load(Ordering::Relaxed), 90);
+        assert_eq!(STICK_CURVE.load(Ordering::Relaxed), StickCurve::Soft as u32);
+        reset_mode(ControlMode::Vehicle);
+        assert!(apply_tuning_kv("flight_bumper_yaw", "1"));
+        assert!(MODE_ACTIVE[ControlMode::Vehicle as usize].load(Ordering::Relaxed));
+        reset_mode(ControlMode::Vehicle);
+    }
+
+    #[test]
+    fn edge_fnl_fnr_name_setters_bind_clear_and_reject_unknown() {
+        let prev = EDGE_MAPS[0].load(Ordering::Relaxed);
+        assert!(set_edge_fnl("ls"));
+        assert!(set_edge_fnr("rs"));
+        assert_eq!(edge_bound_in(ControlMode::Global, 2), Some(6));
+        assert_eq!(edge_bound_in(ControlMode::Global, 3), Some(7));
+        assert!(!set_edge_fnl("bogus_button"));
+        assert_eq!(edge_bound_in(ControlMode::Global, 2), Some(6));
+        assert!(set_edge_fnl("none"));
+        assert!(set_edge_fnr("off"));
+        assert_eq!(edge_bound_in(ControlMode::Global, 2), None);
+        assert_eq!(edge_bound_in(ControlMode::Global, 3), None);
+        EDGE_MAPS[0].store(prev, Ordering::Relaxed);
     }
 }

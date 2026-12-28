@@ -5,6 +5,7 @@
 //! grid, player `Pos` + actual camera pose `CamPos`, and optional F2 Advisor callout.
 
 use super::super::panels;
+use super::super::threads::HeartbeatState;
 use super::canvas::{Align, Canvas};
 use super::paint::{
     O_LABEL, O_SUBTLE, O_WHITE, Snapshot, draw_card_chrome, draw_frametime_graph, draw_load_bar,
@@ -26,6 +27,15 @@ fn fmt_size(bytes: u64) -> String {
         format!("{:.1}G", gb(bytes))
     } else {
         format!("{}M", bytes >> 20)
+    }
+}
+
+fn fmt_hb_age(state: HeartbeatState, age_ms: u64) -> String {
+    match state {
+        HeartbeatState::Idle => "idle".to_owned(),
+        _ if age_ms >= 1000 => format!("{:.1}s", age_ms as f32 / 1000.0),
+        _ if age_ms == 0 => "ok".to_owned(),
+        _ => format!("{age_ms}ms"),
     }
 }
 
@@ -234,6 +244,13 @@ pub(super) fn paint(s: &Snapshot, output_w: u32, output_h: u32) -> Canvas {
     let sys_hdr_ref = 12.0;
     let kv_row_ref = 12.0;
     let pose_row_ref = 11.5;
+    let hb_hdr_ref = 11.5;
+    let hb_pill_h_ref = 19.0;
+    let hb_block_ref = if full.is_some() {
+        5.0 + hb_hdr_ref + hb_pill_h_ref
+    } else {
+        0.0
+    };
     let adv_ref = if advisor_rows > 0 {
         16.0 + advisor_rows as f32 * 11.5 + 4.0
     } else {
@@ -278,6 +295,7 @@ pub(super) fn paint(s: &Snapshot, output_w: u32, output_h: u32) -> Canvas {
         + 7.0
         + sys_hdr_ref
         + kv_rows as f32 * kv_row_ref
+        + hb_block_ref
         + pose_block_ref
         + if advisor_rows > 0 { 6.0 + adv_ref } else { 0.0 }
         + 7.0;
@@ -672,6 +690,34 @@ pub(super) fn paint(s: &Snapshot, output_w: u32, output_h: u32) -> Canvas {
         out.text_right(lx + cw, ly, 7.6 * k, 400, item.color, 0.98, &item.value);
     }
     cy += kv_rows as f32 * kv_row_ref * k;
+
+    // Compact zero-alloc live subsystem heartbeat pills (`Frame`, `Submit`, `Copy`, `PSO`, `Poll`).
+    if let Some(fd) = full {
+        cy += 2.0 * k;
+        divider(&mut out, cy);
+        cy += 3.0 * k;
+        out.text(x0, cy, 7.2 * k, 600, O_LABEL, 0.92, Align::Left, "HEARTBEATS");
+        cy += hb_hdr_ref * k;
+        let pill_gap = 3.0 * k;
+        let pill_w = (inner_w - pill_gap * 4.0) / 5.0;
+        let pill_h = hb_pill_h_ref * k;
+        for (i, hb) in fd.heartbeats.iter().enumerate() {
+            let px = x0 + i as f32 * (pill_w + pill_gap);
+            let col = hb.state.color(&pal);
+            let border_col = if hb.state == HeartbeatState::Idle {
+                pal.border_strong
+            } else {
+                col
+            };
+            out.fill_rounded_rect(px, cy, pill_w, pill_h, 3.0 * k, [10, 8, 7], 0.56);
+            out.stroke_rounded_rect(px, cy, pill_w, pill_h, 3.0 * k, 1.0, border_col, 0.55);
+            out.fill_circle(px + 5.0 * k, cy + 5.5 * k, 1.8 * k, col, 0.96);
+            out.text(px + 8.8 * k, cy + 2.0 * k, 6.5 * k, 600, O_WHITE, 0.95, Align::Left, hb.label);
+            let age_txt = fmt_hb_age(hb.state, hb.age_ms);
+            out.text_right(px + pill_w - 3.5 * k, cy + 10.2 * k, 6.5 * k, 600, col, 0.98, &age_txt);
+        }
+        cy += pill_h;
+    }
 
     // Player character position (`Pos`) + actual rendered camera pose (`CamPos`).
     if (has_pos || has_cam) && let Some(fd) = full {

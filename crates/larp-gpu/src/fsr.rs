@@ -887,38 +887,6 @@ fn once_failed(what: &str, result: u32) {
     }
 }
 
-/// The upscaler's colour, depth and motion vectors for DLSS 5 Neural Rendering
-/// (`crate::nr::before_upscale`), each in the state the title's barriers left it in.
-fn neural(title: &DispatchUpscale, ctx_flags: u32, title_list: This) {
-    let named = title.resources.map(|r| r.resource as This);
-    let mut frame = None;
-    crate::list::with_state(title_list, |list, _| {
-        let input = |i: usize| {
-            crate::dlss::input_resource(list, named[i]).map(|r| crate::nr::Input {
-                resource: r.clone(),
-                state: legacy_state(title.resources[i].state),
-            })
-        };
-        let Some(colour) = input(0) else { return };
-        frame = Some(crate::nr::Upscaled {
-            colour,
-            depth: input(1),
-            motion: input(2),
-            motion_scale: normalized_motion_scale(title.vectors_scale, title.render),
-            depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
-            reset: title.reset != 0,
-        });
-    });
-    if let Some(frame) = frame {
-        crate::nr::before_upscale(title_list, frame);
-    }
-}
-
-fn normalized_motion_scale(scale: [f32; 2], render: [u32; 2]) -> [f32; 2] {
-    let over = |s: f32, n: u32| if n == 0 { s } else { s / n as f32 };
-    [over(scale[0], render[0]), over(scale[1], render[1])]
-}
-
 /// Picks the exact enhanced texture layout to bridge through `LAYOUT_COMMON`
 /// before handing a title texture to AMD's legacy-`ResourceBarrier` FidelityFX
 /// upscaler (`37-legend` `4b58fe3`).
@@ -1015,9 +983,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 "upscaler (FidelityFX): dispatch exceeds context maxima; passing through to runtime (said once)"
             );
         }
-    }
-    if crate::nr::on() {
-        neural(&title, ctx_flags, title_list);
     }
     let mut code = ffx::ERROR;
     let mut ran = false;

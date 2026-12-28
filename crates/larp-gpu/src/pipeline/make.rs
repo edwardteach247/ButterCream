@@ -6836,6 +6836,7 @@ fn progress() {
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(ProgressStage, u64, u64, bool, bool, u64, u64, u64, u64, Option<String>)> = None;
         let mut eta_tracker = BannerEta::new();
+        let mut time_left_est = super::timeleft::TimeLeft::default();
         let mut last = (0u64, Instant::now());
         let mut post_hold_stall_next = POST_HOLD_STALL_FIRST;
         let mut commit_checked_at: Option<Instant> = None;
@@ -7039,6 +7040,7 @@ fn progress() {
                 batch_warmed_from = WARMED_QUEUED.load(Ordering::Relaxed);
                 batch_start = Instant::now();
                 eta_tracker.reset();
+                time_left_est = super::timeleft::TimeLeft::default();
                 last_stage = None;
                 if shown.take().is_some() {
                     crate::overlay::hide_top();
@@ -7056,6 +7058,7 @@ fn progress() {
                 last_stage = Some(stage);
                 batch_start = Instant::now();
                 eta_tracker.reset();
+                time_left_est = super::timeleft::TimeLeft::default();
             }
             let (disp_made, disp_of) = if of == 0 && stuttering {
                 (finished_now, finished_now)
@@ -7074,8 +7077,27 @@ fn progress() {
             }
             let elapsed_secs = batch_start.elapsed().as_secs();
             let waiting_disp = disp_of.saturating_sub(disp_made);
-            let eta = eta_tracker
-                .sample(batch_start.elapsed(), disp_made, waiting_disp, LISTED_QUEUED.load(Ordering::Relaxed))
+            let tl_eta = time_left_est
+                .update(
+                    Instant::now(),
+                    super::timeleft::Queue {
+                        made: disp_made,
+                        of: disp_of,
+                        shaders_made: 0,
+                        shaders_of: 0,
+                    },
+                    4,
+                )
+                .map(super::timeleft::Left::text);
+            let eta = tl_eta
+                .or_else(|| {
+                    eta_tracker.sample(
+                        batch_start.elapsed(),
+                        disp_made,
+                        waiting_disp,
+                        LISTED_QUEUED.load(Ordering::Relaxed),
+                    )
+                })
                 .or_else(|| time_left(disp_made, waiting_disp, batch_start.elapsed()));
             let next_key = (
                 stage,
@@ -7234,8 +7256,8 @@ fn progress_panel(
     let base_count = larp_core::i18n::format("overlay.shaders_progress", &[&made, &of]);
     // Append completion percentage (`35-shadder` `e138276`) when live elapsed timer is active.
     let count = if elapsed_secs.is_some() && of > 0 {
-        let pct = (made.min(of) * 100 / of).min(100);
-        format!("{base_count} ({pct}%)")
+        let pct = super::timeleft::Queue { made: made.min(of), of, shaders_made: 0, shaders_of: 0 }.percent(4);
+        crate::overlay::format_compile_progress(&base_count, pct)
     } else {
         base_count
     };

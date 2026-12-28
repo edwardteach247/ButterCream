@@ -4740,11 +4740,10 @@ impl RenderGraphDag {
         proven_n
     }
 
-    /// Opt-in entry point gated on `LARP_DAG_OVERWRITE_ELIDE=1` (strictly default OFF
-    /// to preserve Ampere DCC/HiZ fast-clear semantics; returns `0` in one relaxed load
-    /// when disabled). When enabled, evaluates `acquisitions` via
-    /// [`Self::evaluate_discard_elisions`] and updates `C_RG_OVERWRITE_PROVEN` plus the
-    /// monotonic fail-closed `discard_zero` ledger.
+    /// Default-ON entry point gated on `LARP_DAG_OVERWRITE_ELIDE` (`=0` burn-in kill-switch
+    /// restores conservative discard handling; returns `0` in one relaxed load when disabled).
+    /// When enabled, evaluates `acquisitions` via [`Self::evaluate_discard_elisions`] and
+    /// updates `C_RG_OVERWRITE_PROVEN` plus the monotonic fail-closed `discard_zero` ledger.
     #[allow(dead_code)]
     #[inline]
     pub(crate) fn try_evaluate_discard_elisions(&self, acquisitions: &[DiscardAcquisition]) -> usize {

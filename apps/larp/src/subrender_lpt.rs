@@ -371,6 +371,227 @@ const EXT_BIT_P74: u8 = 1 << 4;
 static EXT_PREV_SPLIT_MASK: AtomicU8 = AtomicU8::new(0);
 static ROW_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Phase 15 (`0x0f`) updates the shared lighting texture pointer consumed by
+/// Phase 1 (lighting) without engine synchronization (`NS3-3.1`/`NS3-3.3`).
+const PHASE_ID_15: u32 = 15;
+const PHASE15_FENCE_MAX_WAIT_MS: u32 = 50;
+
+/// Lock-free generation-stamped ordering barrier preventing Phase 1 lighting
+/// recording from overtaking Phase 15 within a parallel `run_phases` row.
+/// Fast path when Phase 15 is absent or already complete is one `Acquire` load.
+#[repr(align(64))]
+struct Phase15LightFence {
+    /// `(generation << 1) | ready_bit`.
+    state: AtomicU64,
+    armed: AtomicBool,
+    pending: AtomicU32,
+    waiters: AtomicU32,
+    phase15_light_fences: AtomicU64,
+    phase15_light_waits: AtomicU64,
+}
+
+impl Phase15LightFence {
+    const fn new_ready() -> Self {
+        Self {
+            state: AtomicU64::new(1),
+            armed: AtomicBool::new(false),
+            pending: AtomicU32::new(0),
+            waiters: AtomicU32::new(0),
+            phase15_light_fences: AtomicU64::new(0),
+            phase15_light_waits: AtomicU64::new(0),
+        }
+    }
+
+    #[inline(always)]
+    fn is_armed(&self) -> bool {
+        self.armed.load(Ordering::Acquire)
+    }
+
+    #[inline(always)]
+    fn is_ready(&self) -> bool {
+        (self.state.load(Ordering::Acquire) & 1) != 0
+    }
+
+    #[inline]
+    fn arm_row(&self, p15_count: u32) {
+        if p15_count == 0 {
+            self.disarm_row();
+            return;
+        }
+        self.pending.store(p15_count, Ordering::Release);
+        let cur = self.state.load(Ordering::Relaxed);
+        let next_gen = (cur >> 1).wrapping_add(1);
+        self.state.store(next_gen << 1, Ordering::Release);
+        self.armed.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn disarm_row(&self) {
+        self.pending.store(0, Ordering::Release);
+        self.armed.store(false, Ordering::Release);
+        let prev = self.state.fetch_or(1, Ordering::AcqRel);
+        if (prev & 1) == 0 && self.waiters.load(Ordering::Acquire) != 0 {
+            wake_all_u64(&self.state);
+        }
+    }
+
+    #[inline]
+    fn signal_one_done(&self) {
+        if !self.is_armed() {
+            return;
+        }
+        loop {
+            let cur = self.pending.load(Ordering::Acquire);
+            if cur == 0 {
+                return;
+            }
+            if self
+                .pending
+                .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if cur == 1 {
+                    let prev = self.state.fetch_or(1, Ordering::AcqRel);
+                    if (prev & 1) == 0 && self.waiters.load(Ordering::Acquire) != 0 {
+                        wake_all_u64(&self.state);
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    #[inline]
+    fn wait_bounded(&self, max_wait_ms: u32) -> bool {
+        if !self.is_armed() {
+            return true;
+        }
+        let fences = self.phase15_light_fences.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut cur = self.state.load(Ordering::Acquire);
+        if (cur & 1) != 0 {
+            if fences == 1 || fences % 600 == 0 {
+                let waits = self.phase15_light_waits.load(Ordering::Relaxed);
+                tracing::info!(
+                    phase15_light_fences = fences,
+                    phase15_light_waits = waits,
+                    "subrender_lpt: phase 15 -> lighting fence active (zero-stall fast path)"
+                );
+            }
+            return true;
+        }
+        let waits = self.phase15_light_waits.fetch_add(1, Ordering::Relaxed) + 1;
+        let my_gen = cur >> 1;
+        for _ in 0..64 {
+            core::hint::spin_loop();
+            cur = self.state.load(Ordering::Acquire);
+            if (cur & 1) != 0 || (cur >> 1) != my_gen {
+                return true;
+            }
+        }
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_millis(u64::from(max_wait_ms));
+        self.waiters.fetch_add(1, Ordering::AcqRel);
+        let mut done = false;
+        loop {
+            cur = self.state.load(Ordering::Acquire);
+            if (cur & 1) != 0 || (cur >> 1) != my_gen {
+                done = true;
+                break;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let rem_ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, 5) as u32;
+            wait_on_address_u64(&self.state, cur, rem_ms);
+        }
+        self.waiters.fetch_sub(1, Ordering::Release);
+        if !done && (waits == 1 || waits.is_power_of_two()) {
+            tracing::warn!(
+                phase15_light_fences = fences,
+                phase15_light_waits = waits,
+                max_wait_ms,
+                "subrender_lpt: phase 15 -> lighting fence timed out (continuing to avoid deadlock)"
+            );
+        }
+        done
+    }
+
+    #[inline(always)]
+    fn stats(&self) -> (u64, u64) {
+        (
+            self.phase15_light_fences.load(Ordering::Relaxed),
+            self.phase15_light_waits.load(Ordering::Relaxed),
+        )
+    }
+}
+
+static P15_LIGHT_FENCE: Phase15LightFence = Phase15LightFence::new_ready();
+
+/// Stage 0 counters `(phase15_light_fences, phase15_light_waits)`.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn phase15_light_fence_stats() -> (u64, u64) {
+    P15_LIGHT_FENCE.stats()
+}
+
+/// Returns `true` when `phase` is Phase 1 lighting or one of its split sub-phases.
+/// Uses strictly `rvadb::apps::SUBRENDER_LIGHTING_ENTRY_RVA` (zero raw hex RVAs).
+#[inline(always)]
+unsafe fn is_lighting_phase_ptr(phase: usize, base: usize) -> bool {
+    if phase == 0 {
+        return false;
+    }
+    if phase == (&raw const PART_A2_PHASE) as usize
+        || phase == (&raw const PART_B_PHASE) as usize
+        || phase == (&raw const PART_C_PHASE) as usize
+    {
+        return true;
+    }
+    let fn_ptr = unsafe { ((phase + 0x08) as *const usize).read() };
+    fn_ptr == resolve_rva(base, rvadb::apps::SUBRENDER_LIGHTING_ENTRY_RVA)
+}
+
+/// Scans a `run_phases` ring for enabled Phase 15 tasks alongside any Phase 1
+/// lighting task; returns the number of Phase 15 tasks to fence on (`0` when
+/// Phase 15 is absent, disabled by `flags[15] == 0x8000_0000`, or no lighting
+/// task is present in this row).
+unsafe fn count_phase15_for_lighting_row(list: usize, base: usize) -> u32 {
+    if list == 0 || base == 0 {
+        return 0;
+    }
+    unsafe {
+        let flags = *((list + 0x530) as *const usize);
+        if flags == 0 || *((flags + (PHASE_ID_15 as usize) * 4) as *const u32) == 0x8000_0000 {
+            return 0;
+        }
+        let entries = (list + 0x50) as *const usize;
+        let read_idx = *((list + 0x454) as *const u32) as usize;
+        let count = *((list + 0x458) as *const u32) as usize;
+        if count == 0 || count > RING_LEN {
+            return 0;
+        }
+        let mut p15_count = 0u32;
+        let mut has_light = false;
+        for j in 0..count {
+            let phase = entries.add((read_idx + 1 + j) % RING_LEN).read();
+            if phase == 0 {
+                continue;
+            }
+            let pid = ((phase + 0x1C) as *const u32).read();
+            if pid == PHASE_ID_15 {
+                p15_count = p15_count.saturating_add(1);
+            } else if !has_light && is_lighting_phase_ptr(phase, base) {
+                has_light = true;
+            }
+        }
+        if has_light { p15_count } else { 0 }
+    }
+}
+
 static P11_GATE: ReadyGate = ReadyGate::new_ready();
 static P69_GATE: ReadyGate = ReadyGate::new_ready();
 static P76_GATE: ReadyGate = ReadyGate::new_ready();
@@ -454,6 +675,7 @@ struct ExecFrame {
     p11_kind: u8,
     /// 0 = none, 1/2 = P69 A/B, 3/4 = P76 A/B, 5/6 = P25 A/B, 7/8 = P24 A/B
     bucket_kind: u8,
+    is_phase15: bool,
     rt_boost: bool,
     is_4way: bool,
     ema_slot: Option<usize>,
@@ -747,7 +969,8 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize) -> (bool, u32) {
         if !ready {
             return (false, 0);
         }
-        if (phase == (&raw const PART_A2_PHASE) as usize
+        if (!P15_LIGHT_FENCE.is_ready() && is_lighting_phase_ptr(phase, base))
+            || (phase == (&raw const PART_A2_PHASE) as usize
             && SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
             && lighting_a1_sync_enabled()
             && !LIGHT_SYNC.has_bits(LIGHT_BIT_A1_READY))
@@ -844,7 +1067,9 @@ pub(crate) unsafe fn is_task_ready(task: u64) -> bool {
         if dep_sem != 0 && (*(dep_sem as *const std::sync::atomic::AtomicI32)).load(Ordering::Acquire) >= 0 {
             return false;
         }
-        if (phase == (&raw const PART_A2_PHASE) as usize
+        if (!P15_LIGHT_FENCE.is_ready()
+            && is_lighting_phase_ptr(phase, LPT_BASE.load(Ordering::Relaxed)))
+            || (phase == (&raw const PART_A2_PHASE) as usize
             && SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
             && lighting_a1_sync_enabled()
             && !LIGHT_SYNC.has_bits(LIGHT_BIT_A1_READY))
@@ -890,6 +1115,10 @@ pub(crate) unsafe fn task_priority_bias(task: u64) -> u32 {
         }
         if phase == (&raw const PART_A2_PHASE) as usize {
             return 3_000;
+        }
+        let pid = ((phase + 0x1C) as *const u32).read();
+        if pid == PHASE_ID_15 && P15_LIGHT_FENCE.is_armed() && !P15_LIGHT_FENCE.is_ready() {
+            return 4_500;
         }
         let fn_ptr = ((phase + 0x08) as *const usize).read();
         let fn_rva = fn_ptr.wrapping_sub(base);
@@ -1891,10 +2120,13 @@ pub(crate) fn on_run_phases_enter(list: usize) {
     P70_SPLIT_ACTIVE_THIS_FRAME.store(p70_split, Ordering::Release);
     P77_SPLIT_ACTIVE_THIS_FRAME.store(p77_split, Ordering::Release);
     P74_SPLIT_ACTIVE_THIS_FRAME.store(p74_split, Ordering::Release);
+    let p15_count = unsafe { count_phase15_for_lighting_row(list, base) };
+    P15_LIGHT_FENCE.arm_row(p15_count);
     larp_core::phase::run_phases_enter();
 }
 
 pub(crate) fn on_run_phases_exit() {
+    P15_LIGHT_FENCE.disarm_row();
     SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     SPLIT_3WAY_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     SPLIT_4WAY_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
@@ -2749,6 +2981,7 @@ pub(crate) fn on_exec_enter(task: usize) {
     let mut light_kind: u8 = 0;
     let mut p11_kind: u8 = 0;
     let mut bucket_kind: u8 = 0;
+    let mut is_phase15 = false;
     let mut is_rt_bvh = false;
     let mut ema_slot: Option<usize> = None;
     let phase_log_on = larp_core::phase::enabled();
@@ -2761,6 +2994,7 @@ pub(crate) fn on_exec_enter(task: usize) {
             if phase != 0 {
                 let fn_ptr = ((phase + 0x08) as *const usize).read();
                 let pid = ((phase + 0x1C) as *const u32).read();
+                is_phase15 = pid == PHASE_ID_15;
                 ema_slot = Some(lpt_ema_slot(phase, base, fn_ptr, pid));
                 if phase_log_on {
                     let rva = fn_ptr.wrapping_sub(base) & 0xFF_FFFF_FFFF;
@@ -2836,6 +3070,7 @@ pub(crate) fn on_exec_enter(task: usize) {
     }
 
     if is_lighting {
+        let _ = P15_LIGHT_FENCE.wait_bounded(PHASE15_FENCE_MAX_WAIT_MS);
         let tls_role = match light_kind {
             1 => 1,
             2 => 2,
@@ -2908,6 +3143,7 @@ pub(crate) fn on_exec_enter(task: usize) {
             light_kind,
             p11_kind,
             bucket_kind,
+            is_phase15,
             rt_boost,
             is_4way,
             ema_slot,
@@ -2924,6 +3160,9 @@ pub(crate) fn on_exec_exit(dt_us: u64) {
     let Some(frame) = TLS_EXEC_FRAME.with(|c| c.take()) else {
         return;
     };
+    if frame.is_phase15 {
+        P15_LIGHT_FENCE.signal_one_done();
+    }
     if let Some(slot) = frame.ema_slot {
         // Exclude sync wait from LPT's work-duration EMA; otherwise a waiting
         // Part B or Part C looks heavier than its producer and creates a convoy.
@@ -3574,5 +3813,98 @@ mod tests {
         assert_eq!(blend.0[8], (-0.25_f32).exp());
         assert_eq!(blend.0[9], (-1.0_f32).exp());
         assert_eq!(&blend.0[10..], &[0.0; 2]);
+    }
+
+    #[test]
+    fn phase15_light_fence_orders_light_after_phase15_with_zero_stall_when_done() {
+        let fence = std::sync::Arc::new(Phase15LightFence::new_ready());
+        // Unarmed row (Phase 15 absent): instant zero-stall pass.
+        assert!(fence.wait_bounded(10));
+        assert_eq!(fence.stats(), (0, 0));
+
+        // Armed with 2 Phase 15 tasks: light must wait until BOTH finish.
+        fence.arm_row(2);
+        assert!(fence.is_armed());
+        assert!(!fence.is_ready());
+        let order = std::sync::Arc::new(AtomicU32::new(0));
+        let f_light = fence.clone();
+        let ord_light = order.clone();
+        let light = std::thread::spawn(move || {
+            assert!(f_light.wait_bounded(500));
+            assert_eq!(
+                ord_light.load(Ordering::Acquire),
+                2,
+                "light task must never overtake Phase 15"
+            );
+        });
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        order.store(1, Ordering::Release);
+        fence.signal_one_done();
+        assert!(!fence.is_ready(), "first of two Phase 15 tasks must not release light");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        order.store(2, Ordering::Release);
+        fence.signal_one_done();
+        light.join().unwrap();
+        assert!(fence.is_ready());
+        assert_eq!(fence.stats(), (1, 1));
+
+        // Zero-stall fast path once Phase 15 is already complete.
+        assert!(fence.wait_bounded(10));
+        assert_eq!(fence.stats(), (2, 1));
+
+        // Bounded timeout prevents deadlock if Phase 15 never signals.
+        fence.arm_row(1);
+        assert!(!fence.wait_bounded(10));
+        assert_eq!(fence.stats(), (3, 2));
+        fence.disarm_row();
+        assert!(!fence.is_armed());
+        assert!(fence.is_ready());
+    }
+
+    #[test]
+    fn phase15_row_scan_arms_only_when_enabled_alongside_lighting() {
+        let fake_img = 0x1_0000_0000usize;
+        let light_fn = resolve_rva(fake_img, rvadb::apps::SUBRENDER_LIGHTING_ENTRY_RVA);
+        let mut p15 = RagePhase {
+            dep_sem: 0,
+            fn_ptr: fake_img.wrapping_add(0x1234),
+            this_ptr: 0,
+            arg_u32: 0,
+            phase_id: PHASE_ID_15,
+            _pad: [0; 4],
+        };
+        let mut light = RagePhase {
+            dep_sem: 0,
+            fn_ptr: light_fn,
+            this_ptr: 0,
+            arg_u32: 0,
+            phase_id: 1,
+            _pad: [0; 4],
+        };
+        let mut flags = [0u32; 32];
+        let mut list = vec![0u8; 0x540];
+        let put_usize = |buf: &mut [u8], off: usize, v: usize| {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        let put_u32 = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let p15_addr = (&raw mut p15) as usize;
+        let light_addr = (&raw mut light) as usize;
+        put_usize(&mut list, 0x530, flags.as_mut_ptr() as usize);
+        put_u32(&mut list, 0x454, 0); // read_idx = 0
+        put_u32(&mut list, 0x458, 2); // count = 2
+        put_usize(&mut list, 0x50 + 8, light_addr);
+        put_usize(&mut list, 0x50 + 16, p15_addr);
+
+        assert_eq!(unsafe { count_phase15_for_lighting_row(list.as_ptr() as usize, fake_img) }, 1);
+        // Disabled Phase 15 (`0x8000_0000`) must not arm the fence.
+        flags[PHASE_ID_15 as usize] = 0x8000_0000;
+        assert_eq!(unsafe { count_phase15_for_lighting_row(list.as_ptr() as usize, fake_img) }, 0);
+        // Enabled Phase 15 without lighting must not arm the fence.
+        flags[PHASE_ID_15 as usize] = 0;
+        put_u32(&mut list, 0x458, 1);
+        put_usize(&mut list, 0x50 + 8, p15_addr);
+        assert_eq!(unsafe { count_phase15_for_lighting_row(list.as_ptr() as usize, fake_img) }, 0);
     }
 }

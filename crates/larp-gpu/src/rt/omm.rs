@@ -1884,6 +1884,14 @@ struct BakeCounts {
     /// Ada+ (`omm_enabled`) per-triangle OMM arrays committed via `commit_prepared`.
     /// Decoupled from RTX 3080 Ti Tier-0 whole-geometry `FLAG_OPAQUE` promotion.
     per_tri_omm_built: AtomicU64,
+    /// Stage-0 match & deferred-rehydrate diagnostics (`NS3-4.2`).
+    match_checked: AtomicU64,
+    match_hit: AtomicU64,
+    match_miss_no_source: AtomicU64,
+    match_miss_span_uv: AtomicU64,
+    match_miss_guard: AtomicU64,
+    match_miss_fit: AtomicU64,
+    rehydrate_enrolled: AtomicU64,
 }
 
 static BAKE_COUNTS: BakeCounts = BakeCounts {
@@ -1904,6 +1912,13 @@ static BAKE_COUNTS: BakeCounts = BakeCounts {
     tier0_leaf_mixed: AtomicU64::new(0),
     tier0_leaf_oob_gi: AtomicU64::new(0),
     per_tri_omm_built: AtomicU64::new(0),
+    match_checked: AtomicU64::new(0),
+    match_hit: AtomicU64::new(0),
+    match_miss_no_source: AtomicU64::new(0),
+    match_miss_span_uv: AtomicU64::new(0),
+    match_miss_guard: AtomicU64::new(0),
+    match_miss_fit: AtomicU64::new(0),
+    rehydrate_enrolled: AtomicU64::new(0),
 };
 
 /// Snapshot of dehydrated leaf-flag histogram counters collected by
@@ -1993,6 +2008,43 @@ pub(crate) fn tier0_stage0_counts() -> (u64, u64, u64) {
 #[inline]
 pub(crate) fn per_tri_omm_built() -> u64 {
     BAKE_COUNTS.per_tri_omm_built.load(Ordering::Relaxed)
+}
+
+/// Result of resolving an [`AlphaSource`] for a BLAS geometry vertex buffer (`NS3-4.2`).
+pub(crate) enum MatchResult {
+    Hit(AlphaSource),
+    MissNoSource,
+    MissSpanUv,
+}
+
+#[inline]
+pub(crate) fn note_match_guard() {
+    BAKE_COUNTS.match_miss_guard.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn note_match_fit() {
+    BAKE_COUNTS.match_miss_fit.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn note_rehydrate_enrolled() {
+    BAKE_COUNTS.rehydrate_enrolled.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Snapshot of Stage-0 OMM match & enrollment counters:
+/// `(checked, hit, miss_no_source, miss_span_uv, miss_guard, miss_fit, rehydrate_enrolled)`.
+#[inline]
+pub(crate) fn match_stage0_counts() -> (u64, u64, u64, u64, u64, u64, u64) {
+    (
+        BAKE_COUNTS.match_checked.load(Ordering::Relaxed),
+        BAKE_COUNTS.match_hit.load(Ordering::Relaxed),
+        BAKE_COUNTS.match_miss_no_source.load(Ordering::Relaxed),
+        BAKE_COUNTS.match_miss_span_uv.load(Ordering::Relaxed),
+        BAKE_COUNTS.match_miss_guard.load(Ordering::Relaxed),
+        BAKE_COUNTS.match_miss_fit.load(Ordering::Relaxed),
+        BAKE_COUNTS.rehydrate_enrolled.load(Ordering::Relaxed),
+    )
 }
 
 /// Records `n` committed Ada+ per-triangle OMM array builds.
@@ -2426,10 +2478,11 @@ pub(crate) fn move_blas_sources(from: u64, to: u64) {
 
 /// Fast-path check used before cloning COM heaps or building an [`AlphaSource`].
 pub(crate) fn has_vertex_source(vertex_va: u64, generation: u64) -> bool {
+    let key_va = crate::pieces::system_va(vertex_va);
     let guard = VERTEX_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
     guard
         .as_ref()
-        .and_then(|r| r.map.get(&vertex_va))
+        .and_then(|r| r.map.get(&key_va))
         .is_some_and(|s| s.generation == generation)
 }
 
@@ -2443,28 +2496,32 @@ fn insert_vertex_span_locked(
     if vertex_va == 0 {
         return false;
     }
-    let span_end = vertex_va.saturating_add(span_bytes);
-    if reg.map.get(&vertex_va).is_some_and(|cur| cur.generation == source.generation) {
+    let key_va = crate::pieces::system_va(vertex_va);
+    if key_va == 0 {
+        return false;
+    }
+    let span_end = key_va.saturating_add(span_bytes);
+    if reg.map.get(&key_va).is_some_and(|cur| cur.generation == source.generation) {
         if span_bytes > 0 {
             reg.spans
-                .entry(vertex_va)
+                .entry(key_va)
                 .and_modify(|cur| {
                     cur.0 = cur.0.max(span_end);
                     if cur.2 == 0 && pos_stride > 0 {
                         cur.2 = pos_stride;
                     }
                 })
-                .or_insert((span_end, vertex_va, pos_stride));
+                .or_insert((span_end, key_va, pos_stride));
         }
         return false;
     }
-    let is_new = !reg.map.contains_key(&vertex_va);
-    reg.map.insert(vertex_va, source);
+    let is_new = !reg.map.contains_key(&key_va);
+    reg.map.insert(key_va, source);
     if span_bytes > 0 {
-        reg.spans.insert(vertex_va, (span_end, vertex_va, pos_stride));
+        reg.spans.insert(key_va, (span_end, key_va, pos_stride));
     }
     if is_new {
-        reg.order.push_back(vertex_va);
+        reg.order.push_back(key_va);
         while reg.map.len() > MAX_VERTEX_SOURCES {
             if let Some(old) = reg.order.pop_front() {
                 reg.map.remove(&old);
@@ -2474,8 +2531,8 @@ fn insert_vertex_span_locked(
             }
         }
     }
-    if reg.pending_set.insert(vertex_va) {
-        reg.pending_rebuilds.push_back(vertex_va);
+    if reg.pending_set.insert(key_va) {
+        reg.pending_rebuilds.push_back(key_va);
         PENDING_REBUILD_COUNT.store(reg.pending_rebuilds.len(), Ordering::Relaxed);
     }
     true
@@ -2549,29 +2606,100 @@ pub(crate) fn source_for_vertex_with_header(
     header_bytes: u64,
     blas_pos_stride: u32,
 ) -> Option<AlphaSource> {
+    match source_for_vertex_checked(vertex_va, header_bytes, blas_pos_stride) {
+        MatchResult::Hit(src) => Some(src),
+        MatchResult::MissNoSource | MatchResult::MissSpanUv => None,
+    }
+}
+
+static MISS_DIAG_SAMPLES: AtomicUsize = AtomicUsize::new(0);
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn log_miss_diag_once(
+    misses: u64,
+    reason: &str,
+    title_vb: u64,
+    sys_vb: u64,
+    header_bytes: u64,
+    blas_pos_stride: u32,
+    source_count: usize,
+    sample_span: Option<(u64, u64, u32)>,
+) {
+    if misses < 100 || BAKE_COUNTS.match_hit.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    let sample = MISS_DIAG_SAMPLES.fetch_add(1, Ordering::Relaxed);
+    if sample >= 4 {
+        return;
+    }
+    let sample_registered_span = sample_span.map_or_else(
+        || "none".to_string(),
+        |(s, e, stride)| format!("[{s:#x}..{e:#x}) stride={stride}"),
+    );
+    tracing::info!(
+        sample,
+        misses,
+        reason,
+        title_vb = format_args!("{title_vb:#x}"),
+        sys_vb = format_args!("{sys_vb:#x}"),
+        in_pieces = crate::pieces::holds(title_vb, 1),
+        header_bytes,
+        blas_pos_stride,
+        sources = source_count,
+        %sample_registered_span,
+        "rt::omm: Stage-0 miss diagnostic (omm_match_hit=0)"
+    );
+}
+
+/// Resolves an alpha source for BLAS geometry at `vertex_va` while recording
+/// lightweight Stage-0 match/miss diagnostics (`NS3-4.2`).
+pub(crate) fn source_for_vertex_checked(
+    vertex_va: u64,
+    header_bytes: u64,
+    blas_pos_stride: u32,
+) -> MatchResult {
+    BAKE_COUNTS.match_checked.fetch_add(1, Ordering::Relaxed);
+    let sys_vb = crate::pieces::system_va(vertex_va);
     let guard = VERTEX_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
-    let reg = guard.as_ref()?;
-    if let Some(exact) = reg.map.get(&vertex_va) {
-        return Some(exact.clone());
+    let Some(reg) = guard.as_ref() else {
+        let no_src = BAKE_COUNTS.match_miss_no_source.fetch_add(1, Ordering::Relaxed) + 1;
+        let misses = no_src + BAKE_COUNTS.match_miss_span_uv.load(Ordering::Relaxed);
+        drop(guard);
+        if misses >= 100
+            && BAKE_COUNTS.match_hit.load(Ordering::Relaxed) == 0
+            && MISS_DIAG_SAMPLES.load(Ordering::Relaxed) < 4
+        {
+            log_miss_diag_once(misses, "empty_registry", vertex_va, sys_vb, header_bytes, blas_pos_stride, 0, None);
+        }
+        return MatchResult::MissNoSource;
+    };
+    if let Some(exact) = reg.map.get(&sys_vb) {
+        BAKE_COUNTS.match_hit.fetch_add(1, Ordering::Relaxed);
+        return MatchResult::Hit(exact.clone());
     }
     let header_va = (header_bytes > 0)
-        .then(|| vertex_va.checked_sub(header_bytes))
+        .then(|| sys_vb.checked_sub(header_bytes))
         .flatten();
     if let Some(hva) = header_va
         && let Some(exact) = reg.map.get(&hva)
     {
-        return Some(exact.clone());
+        BAKE_COUNTS.match_hit.fetch_add(1, Ordering::Relaxed);
+        return MatchResult::Hit(exact.clone());
     }
-    for (&start, &(end, key, pos_stride)) in reg.spans.range(..=vertex_va).rev() {
-        if vertex_va >= end {
+    let mut saw_covering_span = false;
+    for (&start, &(end, key, pos_stride)) in reg.spans.range(..=sys_vb).rev() {
+        if sys_vb >= end {
             continue;
         }
         let Some(mut src) = reg.map.get(&key).cloned() else {
             continue;
         };
+        saw_covering_span = true;
         let eff_pos_stride = if pos_stride > 0 { pos_stride } else { blas_pos_stride };
         if header_va != Some(start) && eff_pos_stride > 0 && src.uv_stride > 0 {
-            let vertex_delta = (vertex_va - start) / u64::from(eff_pos_stride);
+            let vertex_delta = (sys_vb - start) / u64::from(eff_pos_stride);
             let Some(uv_byte_delta) = vertex_delta.checked_mul(u64::from(src.uv_stride)) else {
                 continue;
             };
@@ -2593,18 +2721,59 @@ pub(crate) fn source_for_vertex_with_header(
             src.uv_gpu_va = new_uv_va;
             src.uv_buf_bytes = remaining;
         }
-        return Some(src);
+        BAKE_COUNTS.match_hit.fetch_add(1, Ordering::Relaxed);
+        return MatchResult::Hit(src);
     }
-    None
+    let (misses, reason) = if saw_covering_span {
+        let span_uv = BAKE_COUNTS.match_miss_span_uv.fetch_add(1, Ordering::Relaxed) + 1;
+        (span_uv + BAKE_COUNTS.match_miss_no_source.load(Ordering::Relaxed), "span_uv")
+    } else {
+        let no_src = BAKE_COUNTS.match_miss_no_source.fetch_add(1, Ordering::Relaxed) + 1;
+        (no_src + BAKE_COUNTS.match_miss_span_uv.load(Ordering::Relaxed), "no_source")
+    };
+    let sample = if misses >= 100
+        && BAKE_COUNTS.match_hit.load(Ordering::Relaxed) == 0
+        && MISS_DIAG_SAMPLES.load(Ordering::Relaxed) < 4
+    {
+        let nearest = reg
+            .spans
+            .range(..=sys_vb)
+            .next_back()
+            .or_else(|| reg.spans.iter().next())
+            .map(|(&s, &(e, _, stride))| (s, e, stride))
+            .or_else(|| reg.map.keys().next().map(|&k| (k, k, 0)));
+        Some((reg.map.len(), nearest))
+    } else {
+        None
+    };
+    drop(guard);
+    if let Some((source_count, sample_span)) = sample {
+        log_miss_diag_once(
+            misses,
+            reason,
+            vertex_va,
+            sys_vb,
+            header_bytes,
+            blas_pos_stride,
+            source_count,
+            sample_span,
+        );
+    }
+    if saw_covering_span {
+        MatchResult::MissSpanUv
+    } else {
+        MatchResult::MissNoSource
+    }
 }
 
 pub(crate) fn vertex_span_for(vertex_va: u64) -> Option<(u64, u64)> {
+    let key_va = crate::pieces::system_va(vertex_va);
     let guard = VERTEX_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
     let reg = guard.as_ref()?;
     reg.spans
-        .range(..=vertex_va)
+        .range(..=key_va)
         .rev()
-        .find(|&(_, &(end, _, _))| vertex_va < end)
+        .find(|&(_, &(end, _, _))| key_va < end)
         .map(|(&start, &(end, _, _))| (start, end))
 }
 
@@ -3039,7 +3208,8 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Finds the PC `dxc.exe` (`LARP_PC_DXC` / `CLANCY_PC_DXC` / `DXC`, else newest Windows SDK).
+/// Finds the PC `dxc.exe` for tests (`LARP_PC_DXC` / `CLANCY_PC_DXC` / `DXC`, else newest Windows SDK).
+#[cfg(test)]
 fn dxc() -> Option<PathBuf> {
     for var in ["LARP_PC_DXC", "CLANCY_PC_DXC", "DXC"] {
         if let Some(p) = std::env::var_os(var) {
@@ -3071,7 +3241,7 @@ fn dxc() -> Option<PathBuf> {
 }
 
 /// The bake shader compiled ahead (`dxc -T cs_6_6 -E main -O3` on `bake::emit_bake_hlsl(None)`),
-/// so a player needs no dxc.exe; a changed source falls back to dxc.
+/// so runtime needs zero `dxc.exe`; a mismatched source fails closed cleanly.
 const SHIPPED_BAKE: &[u8] = &[
     0x44, 0x58, 0x42, 0x43, 0x14, 0x74, 0xef, 0x79, 0xd5, 0x71, 0x6e, 0x7a, 0xfb, 0xb6, 0xcf, 0x75,
     0x62, 0x88, 0x5e, 0xbf, 0x01, 0x00, 0x00, 0x00, 0xf0, 0x23, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00,
@@ -3652,64 +3822,41 @@ const SHIPPED_BAKE: &[u8] = &[
 /// `fnv1a64` of the source [`SHIPPED_BAKE`] was compiled from.
 const SHIPPED_BAKE_SOURCE: u64 = 0x7741_70b9_eb5b_5c87;
 
+fn load_bake_pipeline(device: &ID3D12Device) -> Result<&'static str, &'static str> {
+    let src = bake::emit_bake_hlsl(None);
+    let hash = fnv1a64(src.as_bytes());
+    if hash == SHIPPED_BAKE_SOURCE && init_pipeline(device, SHIPPED_BAKE) {
+        return Ok("shipped");
+    }
+    let dir = env_os("LARP_CACHE", "CLANCY_CACHE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("larp-omm-bake");
+    let cached = dir.join(format!("bake_{hash:016x}.dxil"));
+    if let Ok(bytes) = std::fs::read(&cached)
+        && !bytes.is_empty()
+        && init_pipeline(device, &bytes)
+    {
+        return Ok("cached");
+    }
+    Err("SHIPPED_BAKE source mismatch and no cached bake DXIL; runtime dxc.exe removed (fail-closed)")
+}
+
 fn ensure_pipeline(device: &ID3D12Device) {
     static TRIED: OnceLock<()> = OnceLock::new();
     if PIPELINE.get().is_some() {
         return;
     }
-    TRIED.get_or_init(|| {
-        let src = bake::emit_bake_hlsl(None);
-        let hash = fnv1a64(src.as_bytes());
-        if hash == SHIPPED_BAKE_SOURCE && init_pipeline(device, SHIPPED_BAKE) {
+    TRIED.get_or_init(|| match load_bake_pipeline(device) {
+        Ok("shipped") => {
             tracing::info!(bytes = SHIPPED_BAKE.len(), "LARP_RT_OMM_BAKE: shipped bake pipeline loaded");
-            return;
         }
-        let dir = env_os("LARP_CACHE", "CLANCY_CACHE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("larp-omm-bake");
-        let cached = dir.join(format!("bake_{hash:016x}.dxil"));
-        if let Ok(bytes) = std::fs::read(&cached)
-            && !bytes.is_empty()
-            && init_pipeline(device, &bytes)
-        {
-            tracing::info!(bytes = bytes.len(), "LARP_RT_OMM_BAKE: loaded cached bake pipeline");
-            return;
+        Ok(source) => {
+            tracing::info!(source, "LARP_RT_OMM_BAKE: loaded cached bake pipeline");
         }
-        let Some(dxc) = dxc() else {
-            tracing::warn!("LARP_RT_OMM_BAKE: no dxc.exe (set LARP_PC_DXC); GPU OMM bake is off");
-            return;
-        };
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
-        let pid = std::process::id();
-        let hlsl = dir.join(format!("bake_{hash:016x}.{pid}.hlsl"));
-        let tmp_dxil = dir.join(format!("bake_{hash:016x}.{pid}.dxil.tmp"));
-        if std::fs::write(&hlsl, &src).is_err() {
-            return;
-        }
-        let status = std::process::Command::new(&dxc)
-            .args(["-nologo", "-T", "cs_6_6", "-E", "main", "-O3", "-Fo"])
-            .arg(&tmp_dxil)
-            .arg(&hlsl)
-            .status();
-        let _ = std::fs::remove_file(&hlsl);
-        if !status.is_ok_and(|s| s.success()) {
-            let _ = std::fs::remove_file(&tmp_dxil);
-            tracing::warn!(dxc = %dxc.display(), "LARP_RT_OMM_BAKE: dxc failed; GPU OMM bake is off");
-            return;
-        }
-        let Ok(bytes) = std::fs::read(&tmp_dxil) else {
-            let _ = std::fs::remove_file(&tmp_dxil);
-            return;
-        };
-        let _ = std::fs::rename(&tmp_dxil, &cached);
-        if init_pipeline(device, &bytes) {
-            tracing::info!(bytes = bytes.len(), "LARP_RT_OMM_BAKE: bake pipeline compiled");
-        } else {
-            tracing::warn!("LARP_RT_OMM_BAKE: the bake pipeline was refused");
+        Err(why) => {
+            tracing::warn!("LARP_RT_OMM_BAKE: {why}; GPU OMM bake is off");
         }
     });
 }
@@ -4515,9 +4662,10 @@ pub(crate) fn summary() -> String {
     let (total, ia, mesh, bindless) = vertex_source_counts();
     let (tier0_checked, tier0_promoted, tier0_kept_non_opaque, tier0_guard_blocked) = tier0_counts();
     let tier0_hit_records_synced = tier0_hit_records_synced();
+    let (m_chk, m_hit, m_no_src, m_span_uv, m_guard, m_fit, m_enrolled) = match_stage0_counts();
     let ld = tier0_leaf_diag();
     format!(
-        "omm_format={} omm_sources={total} (ia={ia} mesh={mesh} bindless={bindless}) omm_linked={} omm_bake_dispatched={} omm_bake_cached={} omm_bake_failed={} omm_deferred_rebuilds={} mixed_geoms={} per_tri_omm_built={} tier0_checked={tier0_checked} tier0_promoted={tier0_promoted} tier0_geom_promoted={tier0_promoted} tier0_hit_records_synced={tier0_hit_records_synced} tier0_non_opaque_kept={tier0_kept_non_opaque} tier0_kept_non_opaque={tier0_kept_non_opaque} tier0_guard_blocked={tier0_guard_blocked} tier0_leaf_scanned={} tier0_leaf_bits={:?} tier0_leaf_geoms=(zero={},all_op={},all_non={},mixed={},oob_gi={})",
+        "omm_format={} omm_sources={total} (ia={ia} mesh={mesh} bindless={bindless}) omm_linked={} omm_bake_dispatched={} omm_bake_cached={} omm_bake_failed={} omm_deferred_rebuilds={} omm_match_checked={m_chk} omm_match_hit={m_hit} omm_match_miss_no_source={m_no_src} omm_match_miss_span_uv={m_span_uv} omm_match_miss_guard={m_guard} omm_match_miss_fit={m_fit} omm_rehydrate_enrolled={m_enrolled} mixed_geoms={} per_tri_omm_built={} tier0_checked={tier0_checked} tier0_promoted={tier0_promoted} tier0_geom_promoted={tier0_promoted} tier0_hit_records_synced={tier0_hit_records_synced} tier0_non_opaque_kept={tier0_kept_non_opaque} tier0_kept_non_opaque={tier0_kept_non_opaque} tier0_guard_blocked={tier0_guard_blocked} tier0_leaf_scanned={} tier0_leaf_bits={:?} tier0_leaf_geoms=(zero={},all_op={},all_non={},mixed={},oob_gi={})",
         omm_format_name(),
         linked(),
         BAKE_COUNTS.dispatched.load(Ordering::Relaxed),
@@ -5499,6 +5647,8 @@ mod tests {
         {
             let mut guard = VERTEX_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
             let reg = guard.get_or_insert_with(VertexRegistry::new);
+            reg.pending_set.clear();
+            reg.pending_rebuilds.clear();
             reg.map.insert(va, mk_src(7));
             reg.pending_set.insert(va);
             reg.pending_rebuilds.push_back(va);
@@ -5891,5 +6041,67 @@ mod tests {
         // Ampere (RTX 3090 `0x2204`) stays OFF by default (no HW OMM) unless explicitly opted in.
         assert!(!device_ok_for(dxr12, Some((0x10de, 0x2204)), OmmMode::Bake, false));
         assert!(device_ok_for(dxr12, Some((0x10de, 0x2204)), OmmMode::Bake, true));
+    }
+
+    #[test]
+    fn ns3_4_2_match_stage0_counters_distinguish_hit_no_source_span_uv_and_guards() {
+        let base_va = 0x7777_0000_0000u64;
+        let uv_va = 0x8888_0000_0000u64;
+        let (c0, _h0, ns0, _su0, g0, f0, e0) = match_stage0_counts();
+        assert!(matches!(source_for_vertex_checked(base_va + 0x1000, 0, 12), MatchResult::MissNoSource));
+        note_match_guard();
+        note_match_fit();
+        note_rehydrate_enrolled();
+        let (c1, h1, ns1, su1, g1, f1, e1) = match_stage0_counts();
+        assert!(c1 >= c0 + 1);
+        assert!(ns1 >= ns0 + 1);
+        assert!(g1 >= g0 + 1);
+        assert!(f1 >= f0 + 1);
+        assert!(e1 >= e0 + 1);
+        let text = summary();
+        for key in [
+            "omm_match_checked=",
+            "omm_match_hit=",
+            "omm_match_miss_no_source=",
+            "omm_match_miss_span_uv=",
+            "omm_match_miss_guard=",
+            "omm_match_miss_fit=",
+            "omm_rehydrate_enrolled=",
+        ] {
+            assert!(text.contains(key), "missing {key} in summary: {text}");
+        }
+        let Some(host) = crate::host::host() else { return };
+        let Some(srv_heap) = heap(&host.device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) else { return };
+        // SAFETY: live heap.
+        let alpha_srv = unsafe { srv_heap.GetGPUDescriptorHandleForHeapStart() };
+        let src = AlphaSource {
+            uv_gpu_va: uv_va,
+            uv_buf_bytes: 8, // single 8-byte UV entry -> sub-slice delta > 0 overflows remaining
+            uv_stride: 8,
+            uv_offset: 0,
+            uv_format: bake::UvFormat::F32x2 as u32,
+            srv_heap,
+            alpha_srv,
+            cutoff: 0.5,
+            alpha_channel: 3,
+            flags: 0,
+            level: 2,
+            format: Format::FourState,
+            generation: 1,
+            source_kind: SourceKind::Bindless,
+            sampler_clamp: false,
+            uv_refresh: None,
+            keep: Vec::new(),
+            alpha_host_tex: None,
+            alpha_most_detailed_mip: 0,
+            alpha_component_mapping: 0,
+        };
+        assert!(register_vertex_span(base_va, 12 * 16, 12, src));
+        assert!(matches!(source_for_vertex_checked(base_va, 0, 12), MatchResult::Hit(_)));
+        assert!(matches!(source_for_vertex_checked(base_va + 12 * 4, 0, 12), MatchResult::MissSpanUv));
+        let (c2, h2, _, su2, _, _, _) = match_stage0_counts();
+        assert!(c2 >= c1 + 2);
+        assert!(h2 >= h1 + 1);
+        assert!(su2 >= su1 + 1);
     }
 }

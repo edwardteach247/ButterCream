@@ -71,6 +71,8 @@ param(
     [switch]$SkipBench,
     [switch]$SkipProfilers,
     [switch]$SkipVisualGuard,
+    [switch]$SkipViperFreshnessCheck,
+    [string]$ViperRootDir = "",
     [switch]$AllowComposedFlip,
     [switch]$AllowPartialSuite,
     [switch]$SkipCommit,
@@ -243,6 +245,112 @@ function Assert-PresentMonIndFlip {
         ComposedRows = $composed
         IndFlipPct   = $indFlipPct
         ModesSummary = $summary
+    }
+}
+
+function Compare-BcSemVerSimple([string]$A, [string]$B) {
+    $parse = {
+        param([string]$v)
+        $clean = ($v -replace '^[vV]', '').Split('-')[0]
+        $parts = @($clean.Split('.') | ForEach-Object { $n = 0; if ([int]::TryParse($_, [ref]$n)) { $n } else { 0 } })
+        while ($parts.Count -lt 3) { $parts += 0 }
+        return $parts[0..2]
+    }
+    $pa = & $parse $A
+    $pb = & $parse $B
+    for ($i = 0; $i -lt 3; $i++) {
+        if ($pa[$i] -ne $pb[$i]) { return [Math]::Sign($pa[$i] - $pb[$i]) }
+    }
+    return 0
+}
+
+# Pre-release VIper Freshness Gate (R-2; mirrors ButterCream-Launcher/launcher/bin/mods.ps1)
+function Test-ViperFreshnessGate {
+    param(
+        [Parameter(Mandatory = $true)][string]$RootDir,
+        [int]$MaxAgeDays = 90,
+        [string]$MinNativeCompatVer = "0.3.13"
+    )
+    $warnings = New-Object System.Collections.Generic.List[string]
+    $errors = New-Object System.Collections.Generic.List[string]
+    $legacyMods = New-Object System.Collections.Generic.List[string]
+    $coreDll = Join-Path $RootDir "viper\core\viper_core.dll"
+    $coreAsi = Join-Path $RootDir "viper\core\viper_asi.dll"
+    $stagedAsi = Join-Path $RootDir "mods\viper_asi.dll"
+    $viperModsDir = Join-Path $RootDir "viper\mods"
+    $viseDir = Join-Path $RootDir "viper\vise"
+    $stateFile = Join-Path $RootDir "viper\.bc-viper-state.json"
+
+    $installed = (Test-Path -LiteralPath $coreDll -PathType Leaf) -and (Test-Path -LiteralPath $coreAsi -PathType Leaf)
+    $enabled = $false
+    $coreVer = ""
+    if (Test-Path -LiteralPath $stateFile -PathType Leaf) {
+        try {
+            $st = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($st.version) { $coreVer = [string]$st.version }
+            if ($null -ne $st.enabled) { $enabled = [bool]$st.enabled }
+        } catch {
+            $warnings.Add("Unable to parse VIper state JSON: $stateFile")
+        }
+    }
+    $enabled = $installed -and ($enabled -or (Test-Path -LiteralPath $stagedAsi -PathType Leaf))
+
+    $ageDays = -1
+    if ($installed) {
+        try {
+            $ageDays = [int][Math]::Floor(([DateTime]::UtcNow - (Get-Item -LiteralPath $coreDll).LastWriteTimeUtc).TotalDays)
+            if ($MaxAgeDays -gt 0 -and $ageDays -gt $MaxAgeDays) {
+                $warnings.Add("VIper core DLL is $ageDays day(s) old (threshold: $MaxAgeDays days).")
+            }
+        } catch {}
+    }
+
+    $needsCompatEnv = $false
+    if ($installed -and ($coreVer -eq "" -or (Compare-BcSemVerSimple $coreVer $MinNativeCompatVer) -lt 0)) {
+        $needsCompatEnv = $true
+        $warnings.Add("VIper v$coreVer is older than native compat baseline v$MinNativeCompatVer.")
+    }
+
+    $enabledViperDlls = @()
+    if (Test-Path -LiteralPath $viperModsDir -PathType Container) {
+        $enabledViperDlls = @(Get-ChildItem -LiteralPath $viperModsDir -Filter "*.dll" -File -ErrorAction SilentlyContinue)
+        $enc = [System.Text.Encoding]::GetEncoding(28591)
+        foreach ($f in $enabledViperDlls) {
+            if ($f.Length -lt 16 -or $f.Length -gt 32MB) { continue }
+            try {
+                $text = [System.IO.File]::ReadAllText($f.FullName, $enc)
+                $hasHomeDir = ($text.IndexOf("VIPER_HOME_DIR", [System.StringComparison]::Ordinal) -ge 0)
+                $hasPadHost = ($text.IndexOf("pad_host", [System.StringComparison]::Ordinal) -ge 0) -or ($text.IndexOf("pad menu:", [System.StringComparison]::Ordinal) -ge 0)
+                if (-not $hasHomeDir -and $hasPadHost) {
+                    $legacyMods.Add($f.Name)
+                }
+            } catch {}
+        }
+    }
+    if ($legacyMods.Count -gt 0) {
+        $errors.Add("Legacy VIper pad_host mod(s) detected: " + ($legacyMods -join ", "))
+    }
+
+    $enabledViseCount = 0
+    $viseModsDir = Join-Path $viseDir "mods"
+    if (Test-Path -LiteralPath $viseModsDir -PathType Container) {
+        $enabledViseCount = @(Get-ChildItem -LiteralPath $viseModsDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @(".dll", ".asi") }).Count
+    }
+    $orphanViperMods = (-not $enabled) -and (($enabledViperDlls.Count + $enabledViseCount) -gt 0)
+    if ($orphanViperMods) {
+        $warnings.Add("Enabled VIper/VISE mods exist while VIper Framework is disabled.")
+    }
+
+    return [PSCustomObject]@{
+        Ok               = ($errors.Count -eq 0)
+        Installed        = $installed
+        CoreVersion      = $coreVer
+        NeedsCompatEnv   = $needsCompatEnv
+        HasLegacyPadHost = ($legacyMods.Count -gt 0)
+        LegacyMods       = @($legacyMods.ToArray())
+        AgeDays          = $ageDays
+        Warnings         = @($warnings.ToArray())
+        Errors           = @($errors.ToArray())
     }
 }
 
@@ -899,6 +1007,10 @@ try {
         if (-not $SkipBench) {
             Write-Host "  3b. Print Baseline -> After delta table, verify 0 stale placeholders & VG_PENDING == 0, and append to $deltaLedgerPath"
         }
+        if (-not $SkipViperFreshnessCheck) {
+            $vpDirPreview = if (-not [string]::IsNullOrWhiteSpace($ViperRootDir)) { $ViperRootDir } elseif ($env:LARP_VIPER_ROOT) { $env:LARP_VIPER_ROOT } else { $workspaceRoot }
+            Write-Host "  3c. VIper freshness gate (R-2, root=$vpDirPreview; fail-closed on Tier 3 legacy pad_host mods)"
+        }
         if (-not $SkipCommit) { Write-Host "  4a. git add -A; git commit (if working tree dirty)" }
         if (-not $SkipTag) { Write-Host "  4b. git tag -a $Tag -m `"$HandoffName : $summaryNotes`"" }
         if (-not $SkipPackage) {
@@ -930,6 +1042,34 @@ try {
         Write-Host "----------------------------------------------------------------------" -ForegroundColor DarkGray
         Write-Host "DRY-RUN OK." -ForegroundColor Green
         exit 0
+    }
+
+    $gateCheckBadges = New-Object System.Collections.Generic.List[string]
+
+    # Automated pre-release VIper freshness gate (R-2; fail-fast before tests/build/bench, fail-closed on Tier 3 unless -SkipViperFreshnessCheck)
+    if (-not $SkipViperFreshnessCheck) {
+        $effectiveViperRoot = if (-not [string]::IsNullOrWhiteSpace($ViperRootDir)) {
+            $ViperRootDir
+        } elseif ($env:LARP_VIPER_ROOT) {
+            $env:LARP_VIPER_ROOT
+        } else {
+            $workspaceRoot
+        }
+        $viperGate = Test-ViperFreshnessGate -RootDir $effectiveViperRoot
+        foreach ($vw in $viperGate.Warnings) {
+            Write-Warning "[R-2 VIper freshness] $vw"
+        }
+        if (-not $viperGate.Ok) {
+            $errText = $viperGate.Errors -join "; "
+            if ($Tier -eq 3) {
+                throw "Pre-release VIper freshness gate (R-2) FAILED (Tier 3 fail-closed): $errText (pass -SkipViperFreshnessCheck to override)."
+            }
+            Write-Warning "[R-2 VIper freshness] $errText"
+        } else {
+            $vBadge = if ($viperGate.Installed) { "VIper=OK(v$($viperGate.CoreVersion))" } else { "VIper=absent(OK)" }
+            $gateCheckBadges.Add($vBadge)
+            Write-Host "  [R-2] VIper freshness gate PASS ($vBadge, warnings=$($viperGate.Warnings.Count))" -ForegroundColor Green
+        }
     }
 
     # [1/6] Full workspace tests & clippy
@@ -1008,7 +1148,6 @@ try {
     $deltaMarkdown = ""
     $releaseExePath = Join-Path $repoRoot "target\release\larp.exe"
     $singleBinarySha = Get-FileSha256Short $releaseExePath
-    $gateCheckBadges = New-Object System.Collections.Generic.List[string]
     $profilerTour = if ($Tier -eq 3) { & $combinedTourHelper -OutPath (Join-Path $BenchOutRoot "explosion_highway.txt") } else { "explosion" }
 
     if (-not $SkipBench) {

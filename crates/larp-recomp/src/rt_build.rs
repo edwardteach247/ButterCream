@@ -483,6 +483,135 @@ fn prefetch_t0(ptr: *const u8) {
     }
 }
 
+const SWISS_GROUP_BYTES: usize = 0x790;
+const LOOP5_REC_STRIDE: usize = 0x44;
+const LOOP5_PIPE: usize = 8;
+
+/// Exact Murmur3 `fmix64` matching `crate::lookup::rt_swiss_fmix64`.
+#[inline(always)]
+fn swiss_fmix64(mut k: u64) -> u64 {
+    k ^= k >> 33;
+    k = k.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    k ^= k >> 33;
+    k = k.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    k ^= k >> 33;
+    k
+}
+
+/// Non-faulting prefetch of the target SwissTable group control line (`0x790` stride).
+#[inline(always)]
+unsafe fn prefetch_swiss_group(group_count: u32, groups: *const u8, key: u64) {
+    if group_count != 0 && (groups as usize) >= 0x10000 {
+        let mask = group_count - 1;
+        let g = ((swiss_fmix64(key) as u32) >> 7) & mask;
+        // SAFETY: `prefetcht0` is a non-faulting x86 hint; `mask` bounds `g < group_count`.
+        prefetch_t0(groups.wrapping_add((g as usize) * SWISS_GROUP_BYTES));
+    }
+}
+
+#[inline(always)]
+unsafe fn load_swiss_header(table: *const u8) -> (u32, *const u8) {
+    // SAFETY: valid retail `1.0.2.1` SwissTable descriptor (`+0` group_count, `+8` groups ptr).
+    unsafe { ((table as *const u32).read(), (table.add(8) as *const *const u8).read()) }
+}
+
+/// Two-stage software-pipelined Loop 5 collector (`PIPE = 8`, zero heap allocation).
+///
+/// Overlaps both dependent DRAM misses (`obj + 0x12E` and `tbl + idx * 0x44`),
+/// deduplicates `items5` cache-line prefetches to 1 per 4 items, and stashes
+/// `(idx, w)` in a stack ring so `items5[i]` and `obj + 0x12E` are never reloaded.
+/// Emits items strictly in `0..count5` order (100% bit-exact with stock Loop 5).
+unsafe fn loop5_collect_pipelined(
+    items5: *const u8,
+    count5: usize,
+    tbl: *const u8,
+    out: &mut Vec<RtBuildDispatchItem>,
+) {
+    let mut ring_idx = [0xFFFFu16; LOOP5_PIPE];
+    let mut ring_w = [0u32; LOOP5_PIPE];
+
+    let prime_s0 = count5.min(LOOP5_PIPE);
+    for p in 0..prime_s0 {
+        unsafe {
+            if (p & 3) == 0 {
+                prefetch_t0(items5.add(p * 16));
+            }
+            let obj = *(items5.add(p * 16) as *const *const u8);
+            if (obj as usize) >= 0x10000 {
+                prefetch_t0(obj.add(0x12E));
+            }
+        }
+    }
+    let prime_s1 = count5.min(4);
+    for p in 0..prime_s1 {
+        unsafe {
+            let it = items5.add(p * 16);
+            let obj = *(it as *const *const u8);
+            let idx = *(obj.add(0x12E) as *const u16);
+            let w = *(it.add(8) as *const u32);
+            ring_idx[p & (LOOP5_PIPE - 1)] = idx;
+            ring_w[p & (LOOP5_PIPE - 1)] = w;
+            if idx != 0xFFFF {
+                let rec = tbl.add(usize::from(idx) * LOOP5_REC_STRIDE);
+                prefetch_t0(rec.add(0x28));
+                prefetch_t0(rec.add(0x40));
+            }
+        }
+    }
+
+    for i in 0..count5 {
+        unsafe {
+            let s0 = i + LOOP5_PIPE;
+            if s0 < count5 {
+                if (s0 & 3) == 0 {
+                    prefetch_t0(items5.add(s0 * 16));
+                }
+                let next_obj = *(items5.add(s0 * 16) as *const *const u8);
+                if (next_obj as usize) >= 0x10000 {
+                    prefetch_t0(next_obj.add(0x12E));
+                }
+            }
+            let s1 = i + 4;
+            if s1 < count5 {
+                let it = items5.add(s1 * 16);
+                let obj = *(it as *const *const u8);
+                let idx = *(obj.add(0x12E) as *const u16);
+                let w = *(it.add(8) as *const u32);
+                ring_idx[s1 & (LOOP5_PIPE - 1)] = idx;
+                ring_w[s1 & (LOOP5_PIPE - 1)] = w;
+                if idx != 0xFFFF {
+                    let rec = tbl.add(usize::from(idx) * LOOP5_REC_STRIDE);
+                    prefetch_t0(rec.add(0x28));
+                    prefetch_t0(rec.add(0x40));
+                }
+            }
+
+            let slot = i & (LOOP5_PIPE - 1);
+            let idx = ring_idx[slot];
+            if idx == 0xFFFF {
+                continue;
+            }
+            let rec = tbl.add(usize::from(idx) * LOOP5_REC_STRIDE);
+            let v3c = *(rec.add(0x3C) as *const u32);
+            if (v3c >> 16) == 0xFFFF {
+                continue;
+            }
+            let w = ring_w[slot];
+            let (edx, r8d, r9d, a5_u32, gx) = pack_loop5_args(
+                v3c,
+                w,
+                *(rec.add(0x28) as *const u32),
+                *(rec.add(0x38) as *const u32),
+                *(rec.add(0x40) as *const u32),
+            );
+            out.push(RtBuildDispatchItem {
+                consts: [edx, r8d, r9d, a5_u32],
+                groups_x: gx,
+            });
+        }
+    }
+}
+
 #[inline]
 fn pe_size_of_image(base: usize) -> Option<usize> {
     if base < 0x10000 {
@@ -936,14 +1065,42 @@ unsafe fn build_b_impl(
             let batch_cb = batch_dispatch_cb();
             let mut batcher = RtBuildPsoGroupBatcher::new(&mut scratch.pso_buckets, &mut scratch.batch_tail);
 
+            let mut tbl_a = swiss_table_ptr(base, tidx as usize, 1);
+            let mut tbl_b = swiss_table_ptr(base, tidx as usize, 0);
+            let (mut gc_a, mut grp_a) = load_swiss_header(tbl_a);
+            let (mut gc_b, mut grp_b) = load_swiss_header(tbl_b);
+
             for i in 0..count1 {
+                if (i & 3) == 0 && i + 8 < count1 {
+                    prefetch_t0(items1.add((i + 8) * 16));
+                }
                 if i + 4 < count1 {
-                    prefetch_t0(items1.add((i + 4) * 16));
+                    let pf_it = items1.add((i + 4) * 16);
+                    let pf_key = *(pf_it as *const u64);
+                    if pf_it.add(8).read() == 1 {
+                        prefetch_swiss_group(gc_a, grp_a, pf_key);
+                    } else {
+                        prefetch_swiss_group(gc_b, grp_b, pf_key);
+                    }
                 }
                 let item = items1.add(i * 16);
                 let flag = item.add(8).read();
-                let (groups, r12) = swiss_lookup(base, tidx as usize, flag, item);
-                scratch.memo.push(MemoEntry { groups: groups as usize, val: r12, key: *(item as *const u64) });
+                let key = *(item as *const u64);
+                let is_a = flag == 1;
+                let (tbl, cur_grp) = if is_a { (tbl_a, grp_a) } else { (tbl_b, grp_b) };
+                let (groups, r12) =
+                    crate::lookup::rt_swisstable_find_or_insert_direct(base, tbl, is_a, key);
+                if groups as *const u8 != cur_grp {
+                    let hdr = load_swiss_header(tbl);
+                    if is_a {
+                        gc_a = hdr.0;
+                        grp_a = hdr.1;
+                    } else {
+                        gc_b = hdr.0;
+                        grp_b = hdr.1;
+                    }
+                }
+                scratch.memo.push(MemoEntry { groups: groups as usize, val: r12, key });
 
                 let p58 = *(r12.add(0x58) as *const *const u8);
                 if p58.is_null() {
@@ -1046,6 +1203,10 @@ unsafe fn build_b_impl(
                 let (kind, p58_now) = if ran_slow {
                     pso_tbl = PsoTable::load(base, RVA_PSO_L1_OBJ, RVA_PSO_L1_IDX);
                     tidx = *((base + RVA_TABLE_IDX) as *const u32);
+                    tbl_a = swiss_table_ptr(base, tidx as usize, 1);
+                    tbl_b = swiss_table_ptr(base, tidx as usize, 0);
+                    (gc_a, grp_a) = load_swiss_header(tbl_a);
+                    (gc_b, grp_b) = load_swiss_header(tbl_b);
                     d8e1 = *((base + RVA_FLAG_D8E1) as *const u8) != 0;
                     ((*(r12 as *const u32)) & 0xF, *(r12.add(0x58) as *const *const u8))
                 } else {
@@ -1132,14 +1293,42 @@ unsafe fn build_b_impl(
             scratch.l2_a.reserve(count2);
             scratch.l2_b.reserve(count2);
             scratch.l2_c.reserve(count2);
+            let items2 = *((base + RVA_ITEMS_6360) as *const *const u8);
+            let tidx2 = *((base + RVA_TABLE_IDX) as *const u32) as usize;
+            let tbl2_a = swiss_table_ptr(base, tidx2, 1);
+            let tbl2_b = swiss_table_ptr(base, tidx2, 0);
+            let (mut gc2_a, mut grp2_a) = load_swiss_header(tbl2_a);
+            let (mut gc2_b, mut grp2_b) = load_swiss_header(tbl2_b);
             for i in 0..count2 {
-                let items2 = *((base + RVA_ITEMS_6360) as *const *const u8);
+                if (i & 3) == 0 && i + 8 < count2 {
+                    prefetch_t0(items2.add((i + 8) * 16));
+                }
                 if i + 4 < count2 {
-                    prefetch_t0(items2.add((i + 4) * 16));
+                    let pf_it = items2.add((i + 4) * 16);
+                    let pf_key = *(pf_it as *const u64);
+                    if pf_it.add(8).read() == 1 {
+                        prefetch_swiss_group(gc2_a, grp2_a, pf_key);
+                    } else {
+                        prefetch_swiss_group(gc2_b, grp2_b, pf_key);
+                    }
                 }
                 let item = items2.add(i * 16);
-                let tidx = *((base + RVA_TABLE_IDX) as *const u32) as usize;
-                let (_, val) = swiss_lookup(base, tidx, item.add(8).read(), item);
+                let flag = item.add(8).read();
+                let key = *(item as *const u64);
+                let is_a = flag == 1;
+                let (tbl, cur_grp) = if is_a { (tbl2_a, grp2_a) } else { (tbl2_b, grp2_b) };
+                let (groups, val) =
+                    crate::lookup::rt_swisstable_find_or_insert_direct(base, tbl, is_a, key);
+                if groups as *const u8 != cur_grp {
+                    let hdr = load_swiss_header(tbl);
+                    if is_a {
+                        gc2_a = hdr.0;
+                        grp2_a = hdr.1;
+                    } else {
+                        gc2_b = hdr.0;
+                        grp2_b = hdr.1;
+                    }
+                }
                 let p28 = *(val.add(0x28) as *const usize);
                 if p28 == 0 {
                     continue;
@@ -1205,11 +1394,13 @@ unsafe fn build_b_impl(
             let mut groups_b = *(swiss_table_ptr(base, tidx3 as usize, 0).add(8) as *const usize);
 
             for i in 0..count3 {
-                if i + 4 < count3 {
-                    prefetch_t0(items3.add((i + 4) * 16));
-                    if memo_ok {
-                        prefetch_t0(scratch.memo[i + 4].val);
-                    }
+                if (i & 3) == 0 && i + 8 < count3 {
+                    prefetch_t0(items3.add((i + 8) * 16));
+                }
+                if memo_ok && i + 4 < count3 {
+                    let pf_val = scratch.memo[i + 4].val;
+                    prefetch_t0(pf_val.wrapping_sub(8));
+                    prefetch_t0(pf_val.wrapping_add(0x40));
                 }
                 let item = items3.add(i * 16);
                 let flag = item.add(8).read();
@@ -1378,56 +1569,51 @@ unsafe fn build_b_impl(
                 if batch_cb.is_some() {
                     scratch.batch_items.clear();
                     scratch.batch_items.reserve(count5);
-                }
-                for i in 0..count5 {
-                    if i + 4 < count5 {
-                        prefetch_t0(items5.add((i + 4) * 16));
+                    loop5_collect_pipelined(items5, count5, tbl, &mut scratch.batch_items);
+                    if !scratch.batch_items.is_empty() {
+                        emit_anchored_run(
+                            base,
+                            ctx,
+                            pso5,
+                            &scratch.batch_items,
+                            &mut scratch.batch_tail,
+                            batch_cb,
+                        );
+                        scratch.batch_items.clear();
                     }
-                    if i + 2 < count5 {
-                        let next_obj = *(items5.add((i + 2) * 16) as *const *const u8);
-                        if (next_obj as usize) >= 0x10000 {
-                            prefetch_t0(next_obj.add(0x12E));
+                } else {
+                    for i in 0..count5 {
+                        if (i & 3) == 0 && i + 8 < count5 {
+                            prefetch_t0(items5.add((i + 8) * 16));
                         }
-                    }
-                    let it = items5.add(i * 16);
-                    let obj = *(it as *const *const u8);
-                    let idx = *(obj.add(0x12E) as *const u16);
-                    if idx == 0xFFFF {
-                        continue;
-                    }
-                    let rec = tbl.add(usize::from(idx) * 0x44);
-                    let v3c = *(rec.add(0x3C) as *const u32);
-                    if (v3c >> 16) == 0xFFFF {
-                        continue;
-                    }
-                    let w = *(it.add(8) as *const u32);
-                    let (edx, r8d, r9d, a5_u32, gx) = pack_loop5_args(
-                        v3c,
-                        w,
-                        *(rec.add(0x28) as *const u32),
-                        *(rec.add(0x38) as *const u32),
-                        *(rec.add(0x40) as *const u32),
-                    );
-                    if batch_cb.is_some() {
-                        scratch.batch_items.push(RtBuildDispatchItem {
-                            consts: [edx, r8d, r9d, a5_u32],
-                            groups_x: gx,
-                        });
-                    } else {
+                        if i + 4 < count5 {
+                            let next_obj = *(items5.add((i + 4) * 16) as *const *const u8);
+                            if (next_obj as usize) >= 0x10000 {
+                                prefetch_t0(next_obj.add(0x12E));
+                            }
+                        }
+                        let it = items5.add(i * 16);
+                        let obj = *(it as *const *const u8);
+                        let idx = *(obj.add(0x12E) as *const u16);
+                        if idx == 0xFFFF {
+                            continue;
+                        }
+                        let rec = tbl.add(usize::from(idx) * LOOP5_REC_STRIDE);
+                        let v3c = *(rec.add(0x3C) as *const u32);
+                        if (v3c >> 16) == 0xFFFF {
+                            continue;
+                        }
+                        let w = *(it.add(8) as *const u32);
+                        let (edx, r8d, r9d, a5_u32, gx) = pack_loop5_args(
+                            v3c,
+                            w,
+                            *(rec.add(0x28) as *const u32),
+                            *(rec.add(0x38) as *const u32),
+                            *(rec.add(0x40) as *const u32),
+                        );
                         vtbl_fn::<Vt70>(ctx, 0x70)(ctx, edx, r8d, r9d, a5_u32);
                         vtbl_fn::<Vt160>(ctx, 0x160)(ctx, gx, 1, 1);
                     }
-                }
-                if batch_cb.is_some() && !scratch.batch_items.is_empty() {
-                    emit_anchored_run(
-                        base,
-                        ctx,
-                        pso5,
-                        &scratch.batch_items,
-                        &mut scratch.batch_tail,
-                        batch_cb,
-                    );
-                    scratch.batch_items.clear();
                 }
             }
             if is_mode_1_or_2(ctx) {
@@ -1648,5 +1834,82 @@ mod tests {
         // Bucket storage kept alive across flushes (zero steady-state reallocation).
         assert_eq!(buckets.len(), 3);
         assert!(buckets.iter().all(|b| b.items.is_empty()));
+    }
+
+    #[test]
+    fn loop5_collect_pipelined_matches_scalar_across_lengths_and_skips() {
+        // Build 16 synthetic 0x44-byte table records with deterministic bit patterns and skips.
+        let mut tbl = vec![0u8; 16 * LOOP5_REC_STRIDE];
+        for r in 0..16usize {
+            let off = r * LOOP5_REC_STRIDE;
+            let v3c: u32 = if r % 5 == 4 {
+                0xFFFF_0000 | (r as u32)
+            } else {
+                0x0012_0000 | (r as u32)
+            };
+            tbl[off + 0x28..off + 0x2C].copy_from_slice(&((r as u32 * 3 + 1) | 4).to_le_bytes());
+            tbl[off + 0x38..off + 0x3C].copy_from_slice(&(0x8000_0000u32 | r as u32).to_le_bytes());
+            tbl[off + 0x3C..off + 0x40].copy_from_slice(&v3c.to_le_bytes());
+            tbl[off + 0x40..off + 0x44].copy_from_slice(&(0xCAFE_0000u32 | r as u32).to_le_bytes());
+        }
+        // Build 64 synthetic objects with `+0x12E` u16 index (mix of valid and 0xFFFF skip).
+        let mut objs = vec![vec![0u8; 0x140]; 64];
+        let mut items = vec![0u8; 64 * 16];
+        for i in 0..64usize {
+            let idx: u16 = if i % 7 == 3 { 0xFFFF } else { (i % 16) as u16 };
+            objs[i][0x12E..0x130].copy_from_slice(&idx.to_le_bytes());
+            let ptr = objs[i].as_ptr() as usize;
+            let w: u32 = ((i as u32 * 3 + 17) << 16) | (i as u32 & 0xFFFF);
+            items[i * 16..i * 16 + 8].copy_from_slice(&ptr.to_le_bytes());
+            items[i * 16 + 8..i * 16 + 12].copy_from_slice(&w.to_le_bytes());
+        }
+
+        for count in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64] {
+            let mut got = Vec::new();
+            unsafe {
+                loop5_collect_pipelined(items.as_ptr(), count, tbl.as_ptr(), &mut got);
+            }
+            let mut expected = Vec::new();
+            for i in 0..count {
+                let it = unsafe { items.as_ptr().add(i * 16) };
+                let obj = unsafe { *(it as *const *const u8) };
+                let idx = unsafe { *(obj.add(0x12E) as *const u16) };
+                if idx == 0xFFFF {
+                    continue;
+                }
+                let rec = unsafe { tbl.as_ptr().add(usize::from(idx) * LOOP5_REC_STRIDE) };
+                let v3c = unsafe { *(rec.add(0x3C) as *const u32) };
+                if (v3c >> 16) == 0xFFFF {
+                    continue;
+                }
+                let w = unsafe { *(it.add(8) as *const u32) };
+                let (edx, r8d, r9d, a5_u32, gx) = unsafe {
+                    pack_loop5_args(
+                        v3c,
+                        w,
+                        *(rec.add(0x28) as *const u32),
+                        *(rec.add(0x38) as *const u32),
+                        *(rec.add(0x40) as *const u32),
+                    )
+                };
+                expected.push(RtBuildDispatchItem {
+                    consts: [edx, r8d, r9d, a5_u32],
+                    groups_x: gx,
+                });
+            }
+            assert_eq!(got, expected, "loop5 mismatch for count={count}");
+        }
+    }
+
+    #[test]
+    fn swiss_fmix64_matches_reference_constants() {
+        let mut h = 0x1234_5678_9ABC_DEF0u64;
+        let got = swiss_fmix64(h);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+        h ^= h >> 33;
+        assert_eq!(got, h);
     }
 }

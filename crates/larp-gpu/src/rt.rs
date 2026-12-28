@@ -1619,6 +1619,20 @@ fn buffer_in(
     state: D3D12_RESOURCE_STATES,
     what: &'static str,
 ) -> Option<ID3D12Resource> {
+    buffer_in_tracked(kind, size, state, what).map(|(r, _)| r)
+}
+
+/// Like [`buffer_in`], also returning `true` when the buffer is a standalone
+/// committed default-heap resource (never a placed resource inside a shared heap
+/// and never a shader-visible descriptor heap), so cold-BLAS residency demotion
+/// (`NS3-7.5`) only calls `SetResidencyPriority` on committed BLAS slabs.
+#[track_caller]
+fn buffer_in_tracked(
+    kind: crate::heaps::Kind,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    what: &'static str,
+) -> Option<(ID3D12Resource, bool)> {
     let host = host()?;
     let state = crate::heaps::placed_buffer_initial_state(kind, state);
     let width = size.max(256).next_multiple_of(256);
@@ -1632,7 +1646,7 @@ fn buffer_in(
             rtas_flags,
         ) {
             crate::host::note_buffer(what, &made, size);
-            return Some(made);
+            return Some((made, false));
         }
         if let Ok(device10) = host.device.cast::<ID3D12Device10>() {
             let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -1668,7 +1682,7 @@ fn buffer_in(
                 crate::made::at(what, size);
                 crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, &b);
                 crate::host::note_buffer(what, &b, size);
-                return Some(b);
+                return Some((b, true));
             }
         }
     }
@@ -1684,7 +1698,7 @@ fn buffer_in(
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     ) {
         crate::host::note_buffer(what, &made, size);
-        return Some(made);
+        return Some((made, false));
     }
     crate::made::at(what, size);
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -1706,10 +1720,11 @@ fn buffer_in(
             .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)
     };
     match r {
-        Ok(()) => made.inspect(|b| {
-            crate::residency::set_resource(&host.device, b, crate::residency::Priority::Critical);
-            crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);
-            crate::host::note_buffer(what, b, size);
+        Ok(()) => made.map(|b| {
+            crate::residency::set_resource(&host.device, &b, crate::residency::Priority::Critical);
+            crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, &b);
+            crate::host::note_buffer(what, &b, size);
+            (b, true)
         }),
         Err(e) => {
             C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
@@ -3871,6 +3886,11 @@ fn gone(m: &mut StructureMap, at: u64) -> Option<Structure> {
                 }
                 omm::clear_blas_sources(at);
             }
+            if ENROLLED_REHYDRATE_NONEMPTY.load(Ordering::Relaxed)
+                || PENDING_OMM_REHYDRATE_COUNT.load(Ordering::Relaxed) > 0
+            {
+                omm_rehydrate_evict(at);
+            }
         }
     }
     old
@@ -5787,20 +5807,293 @@ fn retire_structures(dropped: &mut Vec<Structure>) {
     }
 }
 
+/// Bounded LRU registry of non-opaque static `Rehydrate` BLASes whose first build
+/// missed draw-time `VERTEX_SOURCES` (`NS3-4.2` Blackwell 4-state OMM live fix).
+/// Indexed by `title_vb` in a `BTreeMap` so late `register_vertex_span` /
+/// `register_mesh_spans` calls match exact, quantized-header, and sub-slice VAs.
+const MAX_ENROLLED_OMM_REHYDRATES: usize = 4096;
+const MAX_PENDING_OMM_REHYDRATES: usize = 256;
+const MAX_OMM_REHYDRATE_RETRIES: u8 = 2;
+
+#[derive(Clone)]
+struct EnrolledRehydrate {
+    dest: u64,
+    hdr: [u32; 6],
+    source: u64,
+    build_gen: u64,
+    retries: u8,
+    vbs: Vec<(u64, u64, u32)>,
+}
+
+#[derive(Default)]
+struct OmmRehydrateRegistry {
+    by_dest: BTreeMap<u64, EnrolledRehydrate>,
+    order: VecDeque<u64>,
+    by_vb: BTreeMap<u64, Vec<u64>>,
+}
+
+impl OmmRehydrateRegistry {
+    fn enroll(&mut self, mut entry: EnrolledRehydrate) {
+        if entry.dest == 0 || entry.vbs.is_empty() {
+            return;
+        }
+        for (vb, _, _) in &mut entry.vbs {
+            *vb = crate::pieces::system_va(*vb);
+        }
+        let dest = entry.dest;
+        self.evict_dest(dest);
+        while self.by_dest.len() >= MAX_ENROLLED_OMM_REHYDRATES {
+            let Some(old_dest) = self.order.pop_front() else {
+                break;
+            };
+            self.remove_index_for(old_dest);
+        }
+        for &(vb, _, _) in &entry.vbs {
+            if vb != 0 {
+                let list = self.by_vb.entry(vb).or_default();
+                if !list.contains(&dest) {
+                    list.push(dest);
+                }
+            }
+        }
+        self.order.push_back(dest);
+        self.by_dest.insert(dest, entry);
+    }
+
+    fn remove_index_for(&mut self, dest: u64) -> Option<EnrolledRehydrate> {
+        let old = self.by_dest.remove(&dest)?;
+        for &(vb, _, _) in &old.vbs {
+            if let Some(list) = self.by_vb.get_mut(&vb) {
+                list.retain(|&d| d != dest);
+                if list.is_empty() {
+                    self.by_vb.remove(&vb);
+                }
+            }
+        }
+        Some(old)
+    }
+
+    fn evict_dest(&mut self, dest: u64) -> bool {
+        if self.remove_index_for(dest).is_some() {
+            self.order.retain(|&d| d != dest);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn drain_for_vb_span(&mut self, start: u64, end: u64, budget: usize) -> Vec<EnrolledRehydrate> {
+        if budget == 0 || start >= end || self.by_vb.is_empty() {
+            return Vec::new();
+        }
+        let span_len = end - start;
+        let start = crate::pieces::system_va(start);
+        let end = start.saturating_add(span_len);
+        let mut matched_dests: Vec<u64> = Vec::new();
+        for (_, dests) in self.by_vb.range(start..end) {
+            for &d in dests {
+                if !matched_dests.contains(&d) {
+                    matched_dests.push(d);
+                    if matched_dests.len() >= budget {
+                        break;
+                    }
+                }
+            }
+            if matched_dests.len() >= budget {
+                break;
+            }
+        }
+        let mut out = Vec::with_capacity(matched_dests.len());
+        for d in matched_dests {
+            if let Some(entry) = self.remove_index_for(d) {
+                self.order.retain(|&x| x != d);
+                out.push(entry);
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.by_dest.len()
+    }
+}
+
+static ENROLLED_REHYDRATES: Mutex<Option<OmmRehydrateRegistry>> = Mutex::new(None);
+static ENROLLED_REHYDRATE_NONEMPTY: AtomicBool = AtomicBool::new(false);
+static PENDING_OMM_REHYDRATES: Mutex<VecDeque<EnrolledRehydrate>> = Mutex::new(VecDeque::new());
+static PENDING_OMM_REHYDRATE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn omm_rehydrate_enroll(entry: EnrolledRehydrate) {
+    let mut guard = ENROLLED_REHYDRATES.lock().unwrap_or_else(|e| e.into_inner());
+    let reg = guard.get_or_insert_with(OmmRehydrateRegistry::default);
+    reg.enroll(entry);
+    ENROLLED_REHYDRATE_NONEMPTY.store(!reg.by_dest.is_empty(), Ordering::Relaxed);
+    omm::note_rehydrate_enrolled();
+}
+
+fn omm_rehydrate_evict(dest: u64) {
+    if ENROLLED_REHYDRATE_NONEMPTY.load(Ordering::Relaxed) {
+        let mut guard = ENROLLED_REHYDRATES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reg) = guard.as_mut() {
+            reg.evict_dest(dest);
+            ENROLLED_REHYDRATE_NONEMPTY.store(!reg.by_dest.is_empty(), Ordering::Relaxed);
+        }
+    }
+    if PENDING_OMM_REHYDRATE_COUNT.load(Ordering::Relaxed) > 0 {
+        let mut q = PENDING_OMM_REHYDRATES.lock().unwrap_or_else(|e| e.into_inner());
+        q.retain(|e| e.dest != dest);
+        PENDING_OMM_REHYDRATE_COUNT.store(q.len(), Ordering::Relaxed);
+    }
+}
+
 /// Drains up to `omm::rebuild_budget()` pending OMM vertex-buffer rebuild requests
-/// when DXR 1.2 OMM is enabled on this device, invalidating cached `baked_generation`
-/// entries so modified foliage/alpha-tested buffers rebake on the next build.
+/// when DXR 1.2 OMM is enabled on this device: invalidates cached `baked_generation`
+/// entries in `SOURCES` AND moves enrolled static `Rehydrate` BLASes whose `title_vb`
+/// falls inside the newly discovered source/span onto `PENDING_OMM_REHYDRATES`.
 /// Zero-cost (one relaxed atomic load) when OMM is unavailable (e.g. Ampere) or idle.
 fn drain_pending_omm_rebuilds(omm_enabled: bool) -> usize {
     if !omm_enabled || omm::pending_vertex_rebuild_count() == 0 {
         return 0;
     }
-    let pending = omm::take_pending_vertex_rebuilds(omm::rebuild_budget());
-    let mut invalidated = 0usize;
+    let budget = omm::rebuild_budget();
+    let pending = omm::take_pending_vertex_rebuilds(budget);
+    let mut handled = 0usize;
+    let mut to_queue: Vec<EnrolledRehydrate> = Vec::new();
     for va in pending {
-        invalidated += omm::invalidate_baked_for_vertex(va);
+        handled += omm::invalidate_baked_for_vertex(va);
+        if to_queue.len() >= budget || !ENROLLED_REHYDRATE_NONEMPTY.load(Ordering::Relaxed) {
+            continue;
+        }
+        let (start, end) = omm::vertex_span_for(va)
+            .map(|(s, e)| (s, e.max(va.saturating_add(HEADER + 1))))
+            .unwrap_or((va, va.saturating_add(HEADER + 1)));
+        let remain = budget - to_queue.len();
+        let matched = {
+            let mut guard = ENROLLED_REHYDRATES.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(reg) = guard.as_mut() {
+                let out = reg.drain_for_vb_span(start, end, remain);
+                ENROLLED_REHYDRATE_NONEMPTY.store(!reg.by_dest.is_empty(), Ordering::Relaxed);
+                out
+            } else {
+                Vec::new()
+            }
+        };
+        if !matched.is_empty() {
+            handled += matched.len();
+            to_queue.extend(matched);
+        }
     }
-    invalidated
+    if !to_queue.is_empty() {
+        let mut q = PENDING_OMM_REHYDRATES.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in to_queue {
+            if q.iter().any(|e| e.dest == entry.dest) {
+                continue;
+            }
+            if q.len() >= MAX_PENDING_OMM_REHYDRATES {
+                break;
+            }
+            q.push_back(entry);
+            omm::note_deferred_rebuild();
+        }
+        PENDING_OMM_REHYDRATE_COUNT.store(q.len(), Ordering::Relaxed);
+    }
+    handled
+}
+
+/// Pops up to `omm::rebuild_budget()` deferred OMM rehydrate candidates, validates
+/// each is still mapped at `build_gen` without OMMs, rebuilds its `Job` from the
+/// title header, and appends it to `jobs` only when at least one non-opaque
+/// geometry now resolves an `AlphaSource`.
+fn take_deferred_omm_rehydrates(
+    ready: &Ready,
+    copies: &mut CopyBatch,
+    jobs: &mut Vec<Job>,
+    omm_enabled: bool,
+) {
+    if !omm_enabled || PENDING_OMM_REHYDRATE_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let budget = omm::rebuild_budget();
+    let batch: Vec<EnrolledRehydrate> = {
+        let mut q = PENDING_OMM_REHYDRATES.lock().unwrap_or_else(|e| e.into_inner());
+        let n = budget.min(q.len());
+        let out: Vec<EnrolledRehydrate> = q.drain(..n).collect();
+        PENDING_OMM_REHYDRATE_COUNT.store(q.len(), Ordering::Relaxed);
+        out
+    };
+    if batch.is_empty() {
+        return;
+    }
+    let mut last_committed = (0u64, 0u64);
+    let mut dir_pin: Option<crate::shadow::DirPin> = None;
+    let mut raw_geoms = take_geom_scratch();
+    let mut shadow_cache = ShadowCache::default();
+    let mut packed_ib = take_packed_ib_scratch();
+    let compact_rehydrates = slim::compact_active() || rt_slim_opt_in();
+    for entry in batch {
+        let still_valid = map_read().as_ref().and_then(|m| m.get(&entry.dest)).is_some_and(|s| {
+            !s.top && !s.updatable && s.omm_arrays.is_empty() && s.build_gen == entry.build_gen
+        });
+        if !still_valid {
+            continue;
+        }
+        let any_ready = entry
+            .vbs
+            .iter()
+            .any(|&(vb, hdr, stride)| omm::source_for_vertex_with_header(vb, hdr, stride).is_some());
+        if !any_ready {
+            if entry.retries < MAX_OMM_REHYDRATE_RETRIES {
+                let mut retry = entry;
+                retry.retries += 1;
+                omm_rehydrate_enroll(retry);
+            }
+            continue;
+        }
+        let Some(mut job) = job_from_header_into(
+            entry.dest,
+            entry.hdr,
+            Some(&mut shadow_cache),
+            &mut dir_pin,
+            false,
+            false,
+            true,
+            false,
+            &mut last_committed,
+            GeomSource::Unread(&mut raw_geoms),
+            &[],
+            Some(&mut packed_ib),
+            copies,
+        ) else {
+            continue;
+        };
+        if job.top || job.refused || job.omm_geoms.is_empty() {
+            continue;
+        }
+        job.flags &= !0x20;
+        job.rehydrate = true;
+        job.omm_rehydrate_retry = entry.retries.saturating_add(1);
+        let mut added_compact = false;
+        if (job.flags & 0x1 == 0)
+            && (job.flags & ALLOW_COMPACTION == 0)
+            && slim::compact_at_build(compact_rehydrates, job.top, job.flags)
+        {
+            job.flags |= ALLOW_COMPACTION;
+            added_compact = true;
+        }
+        size_job(ready, &mut job);
+        if added_compact && job.info.ResultDataMaxSizeInBytes < slim::REHYDRATE_COMPACT_MIN_BYTES {
+            job.flags &= !ALLOW_COMPACTION;
+            size_job(ready, &mut job);
+        }
+        if job.omm_rehydrate_retry < MAX_OMM_REHYDRATE_RETRIES {
+            job.rehydrate_hdr = Some(Box::new((entry.hdr, entry.source)));
+        }
+        jobs.push(job);
+    }
+    put_geom_scratch(raw_geoms);
+    put_packed_ib_scratch(packed_ib);
 }
 
 /// The structure at `at`, taken out of the map, ends: the heap slots that show it stop, and the
@@ -6235,6 +6528,131 @@ fn slab_size() -> u64 {
     slab_size_for(mem)
 }
 
+/// Cold unreferenced BLAS slab residency demotion (`NS3-7.5` / `HA-PF8 #2`):
+/// demotes standalone committed BLAS slabs untouched for `>= 120` frames to
+/// `D3D12_RESIDENCY_PRIORITY_LOW` on `<= 12 GiB` discrete GPUs (never placed
+/// resources, never shader-visible descriptor heaps), promoting back to `NORMAL`
+/// before reuse.
+const COLD_BLAS_DEMOTE_FRAMES: u64 = 120;
+const COLD_BLAS_MAX_VRAM_BYTES: u64 = 12 << 30;
+static RT_COLD_BLAS_DEMOTED: AtomicU64 = AtomicU64::new(0);
+static RT_COLD_BLAS_PROMOTED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+const fn cold_blas_demotion_enabled_for(dedicated_bytes: u64, is_uma: bool) -> bool {
+    dedicated_bytes > 0 && dedicated_bytes <= COLD_BLAS_MAX_VRAM_BYTES && !is_uma
+}
+
+#[inline]
+fn cold_blas_demotion_enabled() -> bool {
+    let mem = crate::host::host().map_or(0, |h| h.adapter_memory());
+    cold_blas_demotion_enabled_for(mem, crate::host::is_uma_if_ready())
+}
+
+#[inline]
+const fn should_demote_cold_slab(
+    now_frame: u64,
+    last_used_frame: u64,
+    demoted: bool,
+    committed: bool,
+    used: u64,
+) -> bool {
+    committed
+        && !demoted
+        && used > 0
+        && now_frame.saturating_sub(last_used_frame) >= COLD_BLAS_DEMOTE_FRAMES
+}
+
+fn set_slab_residency_priority(device: &ID3D12Device, resource: &ID3D12Resource, low: bool) -> bool {
+    let Ok(device1) = device.cast::<ID3D12Device1>() else {
+        return false;
+    };
+    let Ok(pageable) = resource.cast::<ID3D12Pageable>() else {
+        return false;
+    };
+    let prio = if low {
+        D3D12_RESIDENCY_PRIORITY_LOW
+    } else {
+        D3D12_RESIDENCY_PRIORITY_NORMAL
+    };
+    let objects = [Some(pageable)];
+    let priorities = [prio];
+    // SAFETY: standalone committed BLAS slab resource (never placed, never descriptor heap).
+    unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) }.is_ok()
+}
+
+fn promote_slab_before_reuse(resource: &ID3D12Resource) {
+    if let Some(h) = crate::host::host()
+        && set_slab_residency_priority(&h.device, resource, false)
+    {
+        RT_COLD_BLAS_PROMOTED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn demote_cold_blas_slabs() {
+    if !cold_blas_demotion_enabled() {
+        return;
+    }
+    let Some(h) = crate::host::host() else {
+        return;
+    };
+    let now_frame = crate::frame::current();
+    let mut live_ptrs: crate::host::FastSet<usize> = crate::host::FastSet::default();
+    if let Some(m) = map_read().as_ref() {
+        for s in m.by_addr.values() {
+            if !s.top {
+                continue;
+            }
+            match s.holds.as_deref() {
+                Some(Holds::Explicit { buffers, leases, .. }) => {
+                    for r in buffers {
+                        live_ptrs.insert(r.as_raw() as usize);
+                    }
+                    for l in leases {
+                        live_ptrs.insert(l.resource.as_raw() as usize);
+                    }
+                }
+                Some(Holds::Chunks { chunks, .. }) => {
+                    for c in chunks {
+                        for r in &c.unique_buffers {
+                            live_ptrs.insert(r.as_raw() as usize);
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    let mut ops: Vec<(ID3D12Resource, bool)> = Vec::new();
+    {
+        let mut s = slabs();
+        for b in s.by_id.values_mut() {
+            if !b.committed {
+                continue;
+            }
+            if live_ptrs.contains(&(b.resource.as_raw() as usize)) {
+                b.last_used_frame = now_frame;
+                if b.demoted {
+                    b.demoted = false;
+                    ops.push((b.resource.clone(), false));
+                }
+            } else if should_demote_cold_slab(now_frame, b.last_used_frame, b.demoted, b.committed, b.used) {
+                b.demoted = true;
+                ops.push((b.resource.clone(), true));
+            }
+        }
+    }
+    for (res, low) in ops {
+        if set_slab_residency_priority(&h.device, &res, low) {
+            if low {
+                RT_COLD_BLAS_DEMOTED.fetch_add(1, Ordering::Relaxed);
+            } else {
+                RT_COLD_BLAS_PROMOTED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// A buffer of the layer's in the structures' state that prebuilt structures lie in, several to
 /// it, each in a range on 256 bytes (D3D12's alignment of a structure's address) ([`Lease`]).
 struct Slab {
@@ -6247,6 +6665,10 @@ struct Slab {
     /// `W14C-6` (`L10-univied` / `60-vodka-rdna`): `true` for compacted BLAS slabs
     /// segregated from short-lived / non-compacted slabs (`LARP_RT_COMPACT_SEGREGATE`).
     compacted: bool,
+    /// `true` only for standalone committed default-heap buffers (`NS3-7.5` cold demotion).
+    committed: bool,
+    last_used_frame: u64,
+    demoted: bool,
 }
 
 /// The slabs by the order they were made in, which is the order a range is looked for in: the
@@ -6395,7 +6817,7 @@ fn pick_slab_id(
     }
 }
 
-fn try_take_existing_slab(s: &mut Slabs, len: u64, slab_own: u64, staging: bool) -> Option<Lease> {
+fn try_take_existing_slab(s: &mut Slabs, len: u64, slab_own: u64, staging: bool) -> (Option<Lease>, Option<ID3D12Resource>) {
     try_take_existing_slab_mode(s, len, slab_own, staging, false, !staging && compact_segregate())
 }
 
@@ -6406,25 +6828,41 @@ fn try_take_existing_slab_mode(
     staging: bool,
     compacted: bool,
     segregate: bool,
-) -> Option<Lease> {
+) -> (Option<Lease>, Option<ID3D12Resource>) {
     if len > slab_own {
-        return None;
+        return (None, None);
     }
-    let id = pick_slab_id(
+    let Some(id) = pick_slab_id(
         s.by_id
             .iter()
             .map(|(&id, b)| (id, b.compacted, b.len, b.used, b.free.can_fit(len))),
         len,
         compacted,
         segregate,
-    )?;
-    let b = s.by_id.get_mut(&id)?;
-    let at = b.free.take(len)?;
+    ) else {
+        return (None, None);
+    };
+    let Some(b) = s.by_id.get_mut(&id) else {
+        return (None, None);
+    };
+    let Some(at) = b.free.take(len) else {
+        return (None, None);
+    };
     b.used += len;
+    b.last_used_frame = crate::frame::current();
+    let promote = if b.demoted && b.committed {
+        b.demoted = false;
+        Some(b.resource.clone())
+    } else {
+        None
+    };
     let (resource, gpu) = (b.resource.clone(), b.gpu + at);
     s.leases += 1;
     s.leased += len;
-    Some(Lease { slab: id, at, len, resource, gpu, staging, cached: AtomicBool::new(false) })
+    (
+        Some(Lease { slab: id, at, len, resource, gpu, staging, cached: AtomicBool::new(false) }),
+        promote,
+    )
 }
 
 impl Lease {
@@ -6460,6 +6898,7 @@ impl Lease {
         let slab_sz = slab_size();
         let slab_own = slab_sz / 2;
         let mut remaining = 0usize;
+        let mut promotes: Vec<ID3D12Resource> = Vec::new();
         {
             let mut s = staging_slabs();
             for (k, job) in jobs.iter().enumerate() {
@@ -6467,12 +6906,19 @@ impl Lease {
                     continue;
                 }
                 let len = job.info.ResultDataMaxSizeInBytes.max(1).next_multiple_of(256);
-                if let Some(lease) = try_take_existing_slab(&mut s, len, slab_own, true) {
+                let (got, promote) = try_take_existing_slab(&mut s, len, slab_own, true);
+                if let Some(res) = promote {
+                    promotes.push(res);
+                }
+                if let Some(lease) = got {
                     out[k] = Some(Arc::new(lease));
                 } else {
                     remaining += 1;
                 }
             }
+        }
+        for res in promotes {
+            promote_slab_before_reuse(&res);
         }
         if remaining == 0 {
             return;
@@ -6492,16 +6938,26 @@ impl Lease {
                 break;
             }
             if len <= slab_own {
-                let mut s = staging_slabs();
-                for j in (k + 1)..jobs.len() {
-                    if out[j].is_some() || !needs_rehydrate_staging(jobs[j].rehydrate, true, &jobs[j]) {
-                        continue;
+                let mut more_promotes: Vec<ID3D12Resource> = Vec::new();
+                {
+                    let mut s = staging_slabs();
+                    for j in (k + 1)..jobs.len() {
+                        if out[j].is_some() || !needs_rehydrate_staging(jobs[j].rehydrate, true, &jobs[j]) {
+                            continue;
+                        }
+                        let jlen = jobs[j].info.ResultDataMaxSizeInBytes.max(1).next_multiple_of(256);
+                        let (got, promote) = try_take_existing_slab(&mut s, jlen, slab_own, true);
+                        if let Some(res) = promote {
+                            more_promotes.push(res);
+                        }
+                        if let Some(next_lease) = got {
+                            out[j] = Some(Arc::new(next_lease));
+                            remaining -= 1;
+                        }
                     }
-                    let jlen = jobs[j].info.ResultDataMaxSizeInBytes.max(1).next_multiple_of(256);
-                    if let Some(next_lease) = try_take_existing_slab(&mut s, jlen, slab_own, true) {
-                        out[j] = Some(Arc::new(next_lease));
-                        remaining -= 1;
-                    }
+                }
+                for res in more_promotes {
+                    promote_slab_before_reuse(&res);
                 }
                 if remaining == 0 {
                     break;
@@ -6521,7 +6977,11 @@ impl Lease {
         let slab_sz = slab_size();
         let slab_own = slab_sz / 2;
         let lock_pool = || if staging { staging_slabs() } else { slabs() };
-        if let Some(lease) = try_take_existing_slab(&mut lock_pool(), len, slab_own, staging) {
+        let (existing, promote) = try_take_existing_slab(&mut lock_pool(), len, slab_own, staging);
+        if let Some(res) = promote {
+            promote_slab_before_reuse(&res);
+        }
+        if let Some(lease) = existing {
             return Some(lease);
         }
         // `W20C-8`: Before creating a new persistent D3D12 RT buffer, borrow an idle (`used == 0`)
@@ -6535,6 +6995,13 @@ impl Lease {
                 if let Some(at) = b.free.take(len) {
                     b.used = len;
                     b.compacted = false;
+                    b.last_used_frame = crate::frame::current();
+                    let promote = if b.demoted && b.committed {
+                        b.demoted = false;
+                        Some(b.resource.clone())
+                    } else {
+                        None
+                    };
                     let lease_resource = b.resource.clone();
                     let gpu = b.gpu + at;
                     let mut s = slabs();
@@ -6543,6 +7010,10 @@ impl Lease {
                     s.by_id.insert(id, b);
                     s.leases += 1;
                     s.leased += len;
+                    drop(s);
+                    if let Some(res) = promote {
+                        promote_slab_before_reuse(&res);
+                    }
                     RT_IDLE_SLAB_BORROWS.fetch_add(1, Ordering::Relaxed);
                     return Some(Lease {
                         slab: id,
@@ -6569,7 +7040,7 @@ impl Lease {
         } else {
             "ray tracing prebuilt structures"
         };
-        let (resource, _) = structure_buffer(whole, label, false)?;
+        let (resource, _, committed) = structure_buffer_tracked(whole, label, false)?;
         crate::host::name(&resource, || {
             if staging {
                 "host ray tracing: prebuilt staging structures".into()
@@ -6581,11 +7052,25 @@ impl Lease {
         let gpu = unsafe { resource.GetGPUVirtualAddress() };
         let mut free = Runs::new(whole);
         let at = free.take(len)?;
+        let now_frame = crate::frame::current();
         let mut s = lock_pool();
         let id = s.next;
         s.next += 1;
         let lease_resource = resource.clone();
-        s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: len, compacted: false });
+        s.by_id.insert(
+            id,
+            Slab {
+                resource,
+                gpu,
+                len: whole,
+                free,
+                used: len,
+                compacted: false,
+                committed,
+                last_used_frame: now_frame,
+                demoted: false,
+            },
+        );
         C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
         s.leases += 1;
         s.leased += len;
@@ -6961,6 +7446,14 @@ const ASIDE_MOST: usize = 16;
 /// one can be made, else a whole one. `None` when no buffer could be made, or every one tried
 /// met the range.
 fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID3D12Resource, Option<Arc<Sparse>>)> {
+    structure_buffer_tracked(size, what, reserved).map(|(r, s, _)| (r, s))
+}
+
+fn structure_buffer_tracked(
+    size: u64,
+    what: &'static str,
+    reserved: bool,
+) -> Option<(ID3D12Resource, Option<Arc<Sparse>>, bool)> {
     const STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
     // PIX GPU Capturer rejects reserved acceleration structure resources; fall back to whole buffers under `LARP_PIX=1`.
     let reserved = reserved && !pix_capture_mode();
@@ -6970,7 +7463,7 @@ fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID
         let made = match sparse {
             Some(s) => {
                 crate::host::note_buffer(what, s.resource(), size);
-                (s.resource().clone(), Some(s))
+                (s.resource().clone(), Some(s), false)
             }
             None => {
                 if reserved {
@@ -6978,7 +7471,8 @@ fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID
                 }
                 // Long-lived BLAS slabs and structure blocks belong in `CardPinned`,
                 // not `CardTransient`, so they never pin/fragment 1-frame RT scratch heaps.
-                (buffer_in(crate::heaps::Kind::CardPinned, size, STATE, what)?, None)
+                let (res, committed) = buffer_in_tracked(crate::heaps::Kind::CardPinned, size, STATE, what)?;
+                (res, None, committed)
             }
         };
         // SAFETY: a live buffer.
@@ -8143,8 +8637,12 @@ struct Job {
     /// (allows coalesced pure-BLAS `AsyncRecordPayload::Builds` batches to retain
     /// each enqueue call's pre-registered `PostBuild` buffer).
     pre_post_buf: u16,
-    /// Optional O(1) static rehydrate dedup fingerprint (`P6A`).
-    rehydrate_fp: Option<RehydrateFingerprint>,
+    /// Optional O(1) static rehydrate dedup fingerprint (`P6A`, boxed to keep `size_of::<Job>() <= 512`).
+    rehydrate_fp: Option<Box<RehydrateFingerprint>>,
+    /// Optional `(hdr, source)` kept only when `omm_bake && !top` and eligible non-opaque
+    /// geometries exist so late draw-time `VERTEX_SOURCES` discovery can re-rehydrate (`NS3-4.2`).
+    rehydrate_hdr: Option<Box<([u32; 6], u64)>>,
+    omm_rehydrate_retry: u8,
     /// `LARP_RT_REFIT_LEASE` (`55-larp-lite`): an update routed into a layer
     /// persistent `Lease` mapped at the title's destination.
     leased: bool,
@@ -9198,12 +9696,14 @@ fn scan_leaf_chunk(
             }
         }
         match states.get_mut(gi) {
-            Some(st) if *st & (LEAF_SKIP | LEAF_NON_OPAQUE) == 0 => {
+            Some(st) if *st & LEAF_SKIP == 0 => {
                 if (flag & 1) == 0 {
-                    *st |= LEAF_NON_OPAQUE;
-                    *remaining -= 1;
-                    if *remaining == 0 {
-                        return true;
+                    if *st & LEAF_NON_OPAQUE == 0 {
+                        *st |= LEAF_NON_OPAQUE;
+                        *remaining -= 1;
+                        if *remaining == 0 {
+                            return true;
+                        }
                     }
                 } else {
                     *st |= LEAF_SEEN;
@@ -9728,7 +10228,16 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
                     added_compact = true;
                 }
             }
-            job.rehydrate_fp = build_fp(fp_parts);
+            if omm_bake
+                && !job.top
+                && job
+                    .omm_geoms
+                    .iter()
+                    .any(|&(g, vb, ..)| vb != 0 && omm_eligible_geometry(job.geometries[g].Flags))
+            {
+                job.rehydrate_hdr = Some(Box::new((e.hdr, e.source)));
+            }
+            job.rehydrate_fp = build_fp(fp_parts).map(Box::new);
             size_job(ready, &mut job);
             // Tiny BLASes below `REHYDRATE_COMPACT_MIN_BYTES` skip `STAGING_SLABS` in
             // `needs_rehydrate_staging`; strip our synthetic `ALLOW_COMPACTION` flag so
@@ -14136,15 +14645,20 @@ fn record_inner(
         clear_refusals(&jobs);
         return;
     };
-    let mode = buildq::mode();
-    let movable = mode == buildq::COMPUTE && buildq::movable(&jobs);
-    if mode == buildq::COMPUTE && !movable {
-        buildq::reader(list);
-    }
     if rehydrate {
         for j in &mut jobs {
             j.rehydrate = true;
         }
+    }
+    let omm_enabled = omm::linkable() && omm::is_capture_active() && omm::tier_1_2_supported(&ready.device);
+    if omm_enabled {
+        let _ = drain_pending_omm_rebuilds(true);
+        take_deferred_omm_rehydrates(ready, &mut copies, &mut jobs, true);
+    }
+    let mode = buildq::mode();
+    let movable = mode == buildq::COMPUTE && buildq::movable(&jobs);
+    if mode == buildq::COMPUTE && !movable {
+        buildq::reader(list);
     }
     let mut jobs = Some(jobs);
     let mut keyed = Some(keyed);
@@ -14622,11 +15136,9 @@ fn record_jobs(
                         }
                     }
                     let n = sc.decode_specs.len() as u64;
-                    if !try_wg_rt_decode_and_positions(l, &sc.decode_specs, &[]) {
-                        mega.dispatch_decode(l, &ready.decode, &sc.decode_specs, |va| {
-                            resolve_rt_buffer(va, held_copies, None, &sc.job_decoded, None, None)
-                        });
-                    }
+                    mega.dispatch_decode(l, &ready.decode, &sc.decode_specs, |va| {
+                        resolve_rt_buffer(va, held_copies, None, &sc.job_decoded, None, None)
+                    });
                     if n > 0 {
                         C[C_DECODED].fetch_add(n, Ordering::Relaxed);
                     }
@@ -14874,26 +15386,17 @@ fn record_jobs(
                     pos_vertices += u64::from(vertices);
                 }
             }
-            // V3-6.3: Co-launch DECODE + POSITIONS via D3D12 Work Graphs 1.0
-            // (`MULTI_NODE_CPU_INPUT` when sharing `(src_base, dst_base)`), falling
-            // back seamlessly to `rt::megakernel` when inactive.
-            let wg_done = (!sc.decode_specs.is_empty() || !sc.pos_specs.is_empty())
-                && try_wg_rt_decode_and_positions(l, &sc.decode_specs, &sc.pos_specs);
             if !sc.decode_specs.is_empty() {
-                if !wg_done {
-                    mega.dispatch_decode(l, &ready.decode, &sc.decode_specs, |va| {
-                        resolve_rt_buffer(va, held_copies, Some((base, &out)), &sc.job_decoded, None, None)
-                    });
-                }
+                mega.dispatch_decode(l, &ready.decode, &sc.decode_specs, |va| {
+                    resolve_rt_buffer(va, held_copies, Some((base, &out)), &sc.job_decoded, None, None)
+                });
                 C[C_DECODED].fetch_add(sc.decode_specs.len() as u64, Ordering::Relaxed);
                 decode_bound = true;
             }
             if !sc.pos_specs.is_empty() {
-                if !wg_done {
-                    mega.dispatch_positions(l, &ready.positions, &sc.pos_specs, |va| {
-                        resolve_rt_buffer(va, held_copies, Some((base, &out)), &sc.job_decoded, None, None)
-                    });
-                }
+                mega.dispatch_positions(l, &ready.positions, &sc.pos_specs, |va| {
+                    resolve_rt_buffer(va, held_copies, Some((base, &out)), &sc.job_decoded, None, None)
+                });
                 C[C_POSITIONS].fetch_add(sc.pos_specs.len() as u64, Ordering::Relaxed);
                 C[C_POSITION_VERTICES].fetch_add(pos_vertices, Ordering::Relaxed);
                 pos_dispatched = true;
@@ -15001,7 +15504,6 @@ fn record_jobs(
     // (`omm::linkable()` is a single relaxed atomic load when disabled).
     let omm_enabled = omm::linkable() && omm::is_capture_active() && omm::tier_1_2_supported(&ready.device);
     let tier0_enabled = omm::tier0_enabled();
-    let _omm_rebuilds_invalidated = drain_pending_omm_rebuilds(omm_enabled);
     let mut held_arrays: Vec<Arc<Range>> = Vec::new();
     let mut pool_barriered = false;
     let mut scene_pool_copied = false;
@@ -15592,6 +16094,7 @@ fn record_jobs(
                 Vec<u64>,
             )> = None;
             let mut ran_ada_omm_sync = false;
+            let mut missed_omm_vbs: Vec<(u64, u64, u32)> = Vec::new();
             if !job.top
                 && omm_enabled
                 && job
@@ -15611,8 +16114,18 @@ fn record_jobs(
                         continue;
                     }
                     let hdr = if quantised { HEADER } else { 0 };
-                    let Some(src) = omm::source_for_vertex_with_header(title_vb, hdr, title_stride) else {
-                        continue;
+                    let src = match omm::source_for_vertex_checked(title_vb, hdr, title_stride) {
+                        omm::MatchResult::Hit(s) => s,
+                        omm::MatchResult::MissNoSource | omm::MatchResult::MissSpanUv => {
+                            if job.rehydrate && job.rehydrate_hdr.is_some() {
+                                missed_omm_vbs.push((
+                                    crate::pieces::system_va(title_vb),
+                                    hdr,
+                                    title_stride,
+                                ));
+                            }
+                            continue;
+                        }
                     };
                     let meta = omm::GeomOpacityMeta {
                         guest_geom_flags: d.Flags.0 as u32,
@@ -15627,6 +16140,7 @@ fn record_jobs(
                     let derived_hit = omm::derive_hit_record_flags_for_geom(existing_hit, meta);
                     let hit_flags = omm::sync_hit_record_flags(job.dest, g as u32, title_vb, derived_hit);
                     if omm::classify_hit_record(hit_flags) != omm::OmmHitRecordPolicy::Allow {
+                        omm::note_match_guard();
                         continue;
                     }
                     // `V7-A5`: only register alpha sources when `omm_enabled` (`is_capture_active()`),
@@ -15693,9 +16207,12 @@ fn record_jobs(
                         .is_none_or(|(_, range)| omm_info.ScratchDataSizeInBytes <= range || refit_lease_on);
                     if full > 0 && fits_block && fits_scratch {
                         chosen_omm = Some((pin, omm_info, omm_sig, omm_arrays));
-                    } else if let Some(ref p) = job_prepared_omm {
-                        p.note_aborted();
-                        job_prepared_omm = None;
+                    } else {
+                        omm::note_match_fit();
+                        if let Some(ref p) = job_prepared_omm {
+                            p.note_aborted();
+                            job_prepared_omm = None;
+                        }
                     }
                 }
             }
@@ -15722,6 +16239,7 @@ fn record_jobs(
                         passes = true;
                         omm::commit_prepared(prepared);
                     } else {
+                        omm::note_match_fit();
                         prepared.note_aborted();
                         chosen_omm = None;
                     }
@@ -15907,6 +16425,7 @@ fn record_jobs(
             }
             let mut inputs =
                 host_inputs_with(ft_mode, min_mem, pos_blas_flag, job.top, flags, job.count, &job.geometries, instance_descs);
+            let has_chosen_omm = chosen_omm.is_some();
             let omms = chosen_omm.as_ref().and_then(|_| Omms::of(&omm_links));
             let omm_arrays = if let Some((pin, _, _, arrays)) = chosen_omm {
                 for link in omm_links.iter().flatten() {
@@ -16107,6 +16626,7 @@ fn record_jobs(
             };
             let block_range = job.block.as_ref().map_or(0, |b| b.range);
             let sparse_loc = job.block.as_mut().and_then(|b| b.sparse.take());
+            let my_build_gen = NEXT_BUILD_GEN.fetch_add(1, Ordering::Relaxed);
             let (old_struct, keep_old) = put_with_keep(
                 m,
                 job.dest,
@@ -16129,17 +16649,34 @@ fn record_jobs(
                     compacted,
                     updated,
                     decoded,
-                    rehydrate_fp: job.rehydrate_fp.take(),
+                    rehydrate_fp: job.rehydrate_fp.take().map(|b| *b),
                     ready_fence: ready_fence.clone(),
                     abandoned,
                     refit_lease: job.leased,
                     omm_arrays,
                     omms,
                     recorded: Recorded::on(l, ready_fence),
-                    build_gen: NEXT_BUILD_GEN.fetch_add(1, Ordering::Relaxed),
+                    build_gen: my_build_gen,
                 },
                 |o, n| replaced_keep(o, n.top, &n.holds, &n.span, &n.omms),
             );
+            if omm_enabled
+                && job.rehydrate
+                && !job.top
+                && !has_chosen_omm
+                && !missed_omm_vbs.is_empty()
+                && job.omm_rehydrate_retry < MAX_OMM_REHYDRATE_RETRIES
+                && let Some(hdr_box) = job.rehydrate_hdr.take()
+            {
+                omm_rehydrate_enroll(EnrolledRehydrate {
+                    dest: job.dest,
+                    hdr: hdr_box.0,
+                    source: hdr_box.1,
+                    build_gen: my_build_gen,
+                    retries: job.omm_rehydrate_retry,
+                    vbs: missed_omm_vbs,
+                });
+            }
             if let Some(keep) = keep_old {
                 kept_overwritten.push(keep);
             }
@@ -17542,185 +18079,6 @@ fn copy_view(address: u64) -> (u64, u32) {
     (address & !15, (address & 15) as u32)
 }
 
-/// Plans combined Work Graph `RtDecodeNode` + `RtPositionsNode` scratch layout
-/// and `RtIoDispatch` batches so batches sharing `(src_base, dst_base)` share
-/// `items_va` and fan out via `RtPrepEntryNode`'s `NodeOutput` edges (with
-/// `MULTI_NODE_CPU_INPUT` fallback).
-fn build_wg_rt_io_plan(
-    decode_specs: &[megakernel::DecodeSpec],
-    pos_specs: &[megakernel::PositionSpec],
-    scratch_base_va: u64,
-) -> (
-    Vec<megakernel::DecodeItem>,
-    Vec<megakernel::PositionItem>,
-    usize,
-    Vec<crate::host::workgraphs::RtIoDispatch>,
-    Vec<crate::host::workgraphs::RtIoDispatch>,
-) {
-    let (dec_items, dec_batches) = megakernel::plan_decode_batches(decode_specs);
-    let (pos_items, pos_batches) = megakernel::plan_position_batches(pos_specs);
-    let dec_bytes = dec_items.len() * std::mem::size_of::<megakernel::DecodeItem>();
-    let pos_byte_off = (dec_bytes + 15) & !15;
-    let wg_dec = dec_batches
-        .into_iter()
-        .map(|b| crate::host::workgraphs::RtIoDispatch {
-            items_va: scratch_base_va,
-            item_offset_bytes: (b.item_start * std::mem::size_of::<megakernel::DecodeItem>()) as u32,
-            src_base: b.key.0,
-            dst_base: b.key.1,
-            item_count: b.item_count,
-            total_groups: b.total_groups,
-        })
-        .collect();
-    let wg_pos = pos_batches
-        .into_iter()
-        .map(|b| crate::host::workgraphs::RtIoDispatch {
-            items_va: scratch_base_va,
-            item_offset_bytes: (pos_byte_off + b.item_start * std::mem::size_of::<megakernel::PositionItem>()) as u32,
-            src_base: b.key.0,
-            dst_base: b.key.1,
-            item_count: b.item_count,
-            total_groups: b.total_groups,
-        })
-        .collect();
-    (dec_items, pos_items, pos_byte_off, wg_dec, wg_pos)
-}
-
-/// Uploads batched RT `DECODE` and/or `POSITIONS` items to one shared scratch
-/// region and dispatches via D3D12 Work Graphs 1.0 (`RtDecodeNode` / `RtPositionsNode`).
-/// Returns `false` cleanly so caller falls back to `rt::megakernel`.
-fn try_wg_rt_decode_and_positions(
-    l: &HostList,
-    decode_specs: &[megakernel::DecodeSpec],
-    pos_specs: &[megakernel::PositionSpec],
-) -> bool {
-    if !crate::host::workgraphs::ready() || l.list10.is_none() {
-        return false;
-    }
-    if decode_specs.is_empty() && pos_specs.is_empty() {
-        return true;
-    }
-    let (dec_items, pos_items, pos_byte_off, mut wg_dec, mut wg_pos) =
-        build_wg_rt_io_plan(decode_specs, pos_specs, 0);
-    if wg_dec.iter().any(|b| b.total_groups > crate::indirect::PART)
-        || wg_pos.iter().any(|b| b.total_groups > crate::indirect::PART)
-    {
-        return false;
-    }
-    let dec_bytes = dec_items.len() * std::mem::size_of::<megakernel::DecodeItem>();
-    let pos_bytes = pos_items.len() * std::mem::size_of::<megakernel::PositionItem>();
-    let total_bytes = (pos_byte_off + pos_bytes) as u64;
-    if total_bytes == 0 || total_bytes > u64::from(u32::MAX) {
-        return false;
-    }
-    let Some((scratch_va, dst_ptr)) = l.scratch(total_bytes) else {
-        return false;
-    };
-    // SAFETY: `dst_ptr` points to `total_bytes` writable mapped upload memory owned by `l`.
-    unsafe {
-        if dec_bytes > 0 {
-            std::ptr::copy_nonoverlapping(dec_items.as_ptr().cast::<u8>(), dst_ptr, dec_bytes);
-        }
-        if pos_bytes > 0 {
-            std::ptr::copy_nonoverlapping(
-                pos_items.as_ptr().cast::<u8>(),
-                dst_ptr.add(pos_byte_off),
-                pos_bytes,
-            );
-        }
-    }
-    for d in &mut wg_dec {
-        d.items_va = scratch_va;
-    }
-    for p in &mut wg_pos {
-        p.items_va = scratch_va;
-    }
-    if crate::host::workgraphs::dispatch_rt_decode_and_positions(l, &wg_dec, &wg_pos) {
-        l.mark_gpu_work();
-        true
-    } else {
-        false
-    }
-}
-
-/// Plans batched Work Graph `RtTrianglesNode` dispatches from `TriangleSpec`s.
-fn build_wg_rt_tri_plan(
-    specs: &[megakernel::TriangleSpec],
-    scratch_base_va: u64,
-) -> (Vec<megakernel::TriangleItem>, Vec<crate::host::workgraphs::RtTrianglesDispatch>) {
-    let (items, batches) = megakernel::plan_triangle_batches(specs);
-    let dispatches = batches
-        .into_iter()
-        .map(|b| crate::host::workgraphs::RtTrianglesDispatch {
-            items_va: scratch_base_va + (b.item_start * std::mem::size_of::<megakernel::TriangleItem>()) as u64,
-            vb_base: b.key.0,
-            ib_base: b.key.1,
-            tf_base: b.key.2,
-            uav_base: b.key.3,
-            item_count: b.item_count,
-            total_groups: b.total_groups,
-        })
-        .collect();
-    (items, dispatches)
-}
-
-/// Validates whether a single-group Work Graph producer (`RtDecodeNode` or
-/// `RtPositionsNode`) can safely chain directly into `RtTrianglesNode` inside one
-/// `DispatchGraph` (`RT_BATCH_FLAG_CHAIN_TRIANGLES`, zero UAV aliasing).
-/// NOTE (`V7-A5`): `dispatch_rt_chained_batch` requires `producer.src_base == triangles.vb_base`
-/// and `producer.dst_base == triangles.uav_base`, whereas `record_jobs` currently decodes into a
-/// separate transient buffer and writes triangles to `copies._pool`. The dead `try_wg_rt_chained_batch`
-/// wrapper was removed until a unified suballocated pool backs both stages.
-#[cfg(test)]
-fn rt_chained_batch_if_eligible(
-    stage: crate::host::workgraphs::RtProducerStage,
-    producer: crate::host::workgraphs::RtIoDispatch,
-    triangles: crate::host::workgraphs::RtTrianglesDispatch,
-    triangles_item_offset_bytes: u32,
-    chain_record_offset_bytes: u32,
-) -> Option<crate::host::workgraphs::RtChainedBatch> {
-    let batch = crate::host::workgraphs::RtChainedBatch {
-        stage,
-        producer,
-        triangles,
-        triangles_item_offset_bytes,
-        chain_record_offset_bytes,
-    };
-    crate::host::workgraphs::build_rt_chained_records(&batch).map(|_| batch)
-}
-
-/// Uploads batched RT `TRIANGLES` items to scratch and dispatches via Work Graphs 1.0
-/// (`RtTrianglesNode`). Returns `false` cleanly to fall back to `rt::megakernel`.
-fn try_wg_rt_triangles(l: &HostList, specs: &[megakernel::TriangleSpec]) -> bool {
-    if !crate::host::workgraphs::ready() || l.list10.is_none() || specs.is_empty() {
-        return false;
-    }
-    let (items, mut dispatches) = build_wg_rt_tri_plan(specs, 0);
-    if dispatches.iter().any(|b| b.total_groups > crate::indirect::PART) {
-        return false;
-    }
-    let total_bytes = (items.len() * std::mem::size_of::<megakernel::TriangleItem>()) as u64;
-    if total_bytes == 0 {
-        return true;
-    }
-    let Some((scratch_va, dst_ptr)) = l.scratch(total_bytes) else {
-        return false;
-    };
-    // SAFETY: `dst_ptr` points to `total_bytes` writable mapped upload memory owned by `l`.
-    unsafe {
-        std::ptr::copy_nonoverlapping(items.as_ptr().cast::<u8>(), dst_ptr, total_bytes as usize);
-    }
-    for d in &mut dispatches {
-        d.items_va += scratch_va;
-    }
-    if crate::host::workgraphs::dispatch_rt_triangles(l, &dispatches) {
-        l.mark_gpu_work();
-        true
-    } else {
-        false
-    }
-}
-
 /// Dispatches one thread per triangle corner while keeping thread 0 alive to
 /// write the header of an empty geometry (`67-moist-larp ad520c41`).
 #[inline]
@@ -17891,18 +18249,16 @@ fn write_copies(
             }
             total_triangles += u64::from(first);
         }
-        if !try_wg_rt_triangles(l, specs) {
-            mega.dispatch_triangles(l, &copies.triangles, specs, |va| {
-                resolve_rt_buffer(
-                    va,
-                    held_copies,
-                    decoded_buf,
-                    job_decoded,
-                    tf_res,
-                    Some((&copies._pool, copies.gpu, copies.pool_bytes)),
-                )
-            });
-        }
+        mega.dispatch_triangles(l, &copies.triangles, specs, |va| {
+            resolve_rt_buffer(
+                va,
+                held_copies,
+                decoded_buf,
+                job_decoded,
+                tf_res,
+                Some((&copies._pool, copies.gpu, copies.pool_bytes)),
+            )
+        });
     } else {
         copies.triangles.bind(l);
         let mut last_vb = u64::MAX;
@@ -19742,6 +20098,20 @@ pub(crate) fn second() {
     slim::second();
     refit_line();
     fading_advance_if_new_frame(crate::frame::current());
+    demote_cold_blas_slabs();
+    {
+        static LAST_COLD_SIG: AtomicU64 = AtomicU64::new(0);
+        let demoted = RT_COLD_BLAS_DEMOTED.load(Ordering::Relaxed);
+        let promoted = RT_COLD_BLAS_PROMOTED.load(Ordering::Relaxed);
+        let sig = demoted.wrapping_add(promoted.rotate_left(31));
+        if sig != 0 && LAST_COLD_SIG.swap(sig, Ordering::Relaxed) != sig {
+            tracing::info!(
+                rt_cold_blas_demoted = demoted,
+                rt_cold_blas_promoted = promoted,
+                "rt::cold_blas (Stage 0)"
+            );
+        }
+    }
     {
         static LAST_FADING_SIG: AtomicU64 = AtomicU64::new(0);
         static FADING_LOG_TICKS: AtomicU64 = AtomicU64::new(0);
@@ -19864,6 +20234,7 @@ pub(crate) fn second() {
         let per_tri = omm::per_tri_omm_built();
         let (sources, _, _, _) = omm::vertex_source_counts();
         let sources = sources as u64;
+        let (m_chk, m_hit, m_no_src, m_span_uv, m_guard, m_fit, m_enrolled) = omm::match_stage0_counts();
         let cur = linked
             .wrapping_add(per_tri.rotate_left(9))
             .wrapping_add(sources.rotate_left(13))
@@ -19871,7 +20242,14 @@ pub(crate) fn second() {
             .wrapping_add(t0_prom.rotate_left(29))
             .wrapping_add(t0_synced.rotate_left(37))
             .wrapping_add(t0_kept.rotate_left(45))
-            .wrapping_add(t0_blk.rotate_left(53));
+            .wrapping_add(t0_blk.rotate_left(53))
+            .wrapping_add(m_chk.rotate_left(5))
+            .wrapping_add(m_hit.rotate_left(11))
+            .wrapping_add(m_no_src.rotate_left(19))
+            .wrapping_add(m_span_uv.rotate_left(23))
+            .wrapping_add(m_guard.rotate_left(31))
+            .wrapping_add(m_fit.rotate_left(41))
+            .wrapping_add(m_enrolled.rotate_left(47));
         if cur != 0 && LAST_OMM_SIG.swap(cur, Ordering::Relaxed) != cur {
             let line = omm::summary();
             let prefer_sm610 = prefer_sm610_translation(
@@ -21211,121 +21589,7 @@ mod live_parts_tests {
     }
 
     #[test]
-    fn workgraph_rt_io_and_triangle_plans_share_scratch_for_multinode_colaunch() {
-        use super::megakernel;
-        let dec = [megakernel::DecodeSpec {
-            src_base: 0x1000_0000,
-            dst_base: 0x2000_0000,
-            triangles: 128,
-            mode: 256,
-            src_bias: 0,
-            limit: 1000,
-            dst_offset: 0,
-        }];
-        let pos = [megakernel::PositionSpec {
-            src_base: 0x1000_0000,
-            dst_base: 0x2000_0000,
-            vertices: 192,
-            stride: 8,
-            src_bias: 64,
-            sanitize: 1,
-            dst_offset: 1024,
-        }];
-        let (dec_items, pos_items, pos_off, wg_dec, wg_pos) =
-            super::build_wg_rt_io_plan(&dec, &pos, 0xABCD_0000);
-        assert_eq!(dec_items.len(), 1);
-        assert_eq!(pos_items.len(), 1);
-        assert_eq!(pos_off, 32);
-        assert_eq!(wg_dec.len(), 1);
-        assert_eq!(wg_pos.len(), 1);
-        // Shared `items_va` + `(src_base, dst_base)` enables `MULTI_NODE_CPU_INPUT` co-launch!
-        assert_eq!(wg_dec[0].items_va, 0xABCD_0000);
-        assert_eq!(wg_pos[0].items_va, 0xABCD_0000);
-        assert_eq!(wg_dec[0].item_offset_bytes, 0);
-        assert_eq!(wg_pos[0].item_offset_bytes, 32);
-        assert_eq!(wg_dec[0].src_base, wg_pos[0].src_base);
-        assert_eq!(wg_dec[0].dst_base, wg_pos[0].dst_base);
-
-        let tri = [megakernel::TriangleSpec {
-            vb_base: 0x3000_0000,
-            ib_base: 0x4000_0000,
-            tf_base: 0x5000_0000,
-            uav_base: 0x6000_0000,
-            item: megakernel::TriangleItem {
-                triangles: 128,
-                geometries: 1,
-                ..Default::default()
-            },
-        }];
-        let (tri_items, wg_tri) = super::build_wg_rt_tri_plan(&tri, 0xDEAD_0000);
-        assert_eq!(tri_items.len(), 1);
-        assert_eq!(wg_tri.len(), 1);
-        assert_eq!(wg_tri[0].items_va, 0xDEAD_0000);
-        assert_eq!(wg_tri[0].item_count, 1);
-        assert_eq!(wg_tri[0].total_groups, 6);
-
-        // Paired `(decode, positions)` batches map cleanly into `RtPrepEntryRecord`.
-        let prep = crate::host::workgraphs::RtPrepEntryRecord::for_io_pair(wg_dec[0], wg_pos[0]);
-        assert_eq!(
-            prep.flags,
-            crate::host::workgraphs::RT_PREP_FLAG_DECODE | crate::host::workgraphs::RT_PREP_FLAG_POSITIONS
-        );
-        assert_eq!(prep.decode.item_offset_bytes, 0);
-        assert_eq!(prep.positions.item_offset_bytes, 32);
-
-        // Chained producer->triangles batch helper accepts matching single-group buffers
-        // and rejects mismatched/aliasing UAV bases (`out` != `copies.gpu`).
-        let mut single_dec = wg_dec[0];
-        single_dec.total_groups = 1;
-        let matching_tri = crate::host::workgraphs::RtTrianglesDispatch {
-            items_va: single_dec.items_va,
-            vb_base: single_dec.src_base,
-            ib_base: 0,
-            tf_base: 0,
-            uav_base: single_dec.dst_base,
-            item_count: 1,
-            total_groups: 2,
-        };
-        assert!(
-            super::rt_chained_batch_if_eligible(
-                crate::host::workgraphs::RtProducerStage::Decode,
-                single_dec,
-                matching_tri,
-                64,
-                128,
-            )
-            .is_some()
-        );
-        let mismatched_tri = crate::host::workgraphs::RtTrianglesDispatch {
-            uav_base: single_dec.dst_base.wrapping_add(0x1000),
-            ..matching_tri
-        };
-        assert!(
-            super::rt_chained_batch_if_eligible(
-                crate::host::workgraphs::RtProducerStage::Decode,
-                single_dec,
-                mismatched_tri,
-                64,
-                128,
-            )
-            .is_none()
-        );
-
-        // Verify `#[repr(C)]` item layouts match `workgraphs.hlsl` byte offsets verbatim.
-        assert_eq!(std::mem::size_of::<megakernel::DecodeItem>(), 32);
-        assert_eq!(std::mem::offset_of!(megakernel::DecodeItem, dst_offset), 16);
-        assert_eq!(std::mem::offset_of!(megakernel::DecodeItem, group_start), 20);
-        assert_eq!(std::mem::offset_of!(megakernel::DecodeItem, group_end), 24);
-        assert_eq!(std::mem::size_of::<megakernel::PositionItem>(), 32);
-        assert_eq!(std::mem::offset_of!(megakernel::PositionItem, dst_offset), 16);
-        assert_eq!(std::mem::offset_of!(megakernel::PositionItem, group_start), 20);
-        assert_eq!(std::mem::offset_of!(megakernel::PositionItem, group_end), 24);
-        assert_eq!(std::mem::size_of::<megakernel::TriangleItem>(), 64);
-        assert_eq!(std::mem::offset_of!(megakernel::TriangleItem, uav_offset), 48);
-        assert_eq!(std::mem::offset_of!(megakernel::TriangleItem, group_start), 52);
-        assert_eq!(std::mem::offset_of!(megakernel::TriangleItem, group_end), 56);
-        assert_eq!(std::mem::offset_of!(megakernel::TriangleItem, threads), 60);
-
+    fn decoded_indices_aligns_odd_triangle_counts() {
         // `decoded_indices` always allocates full 12-byte triangle pairs (256 B aligned) for odd counts.
         for tris in [1u32, 3, 5, 101] {
             let alloc = super::decoded_indices(tris);
@@ -23359,5 +23623,88 @@ mod live_parts_tests {
         });
         t.join().unwrap();
         assert_eq!(HITS.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn ns3_4_2_omm_rehydrate_registry_enrolls_matches_span_and_evicts() {
+        use super::{EnrolledRehydrate, MAX_ENROLLED_OMM_REHYDRATES, OmmRehydrateRegistry};
+        let mut reg = OmmRehydrateRegistry::default();
+        let vb = 0x5000_0020u64;
+        reg.enroll(EnrolledRehydrate {
+            dest: 0x1000,
+            hdr: [1, 2, 3, 4, 5, 6],
+            source: 0x2000,
+            build_gen: 7,
+            retries: 0,
+            vbs: vec![(vb, 32, 8)],
+        });
+        assert_eq!(reg.len(), 1);
+        // Span covering `[0x5000_0000, 0x5000_1000)` matches quantized `vb = 0x5000_0020`.
+        let out = reg.drain_for_vb_span(0x5000_0000, 0x5000_1000, 4);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].dest, 0x1000);
+        assert_eq!(out[0].build_gen, 7);
+        assert_eq!(reg.len(), 0);
+        // Re-enroll and verify `evict_dest` removes both primary and reverse VB index.
+        reg.enroll(EnrolledRehydrate {
+            dest: 0x3000,
+            hdr: [0; 6],
+            source: 0,
+            build_gen: 8,
+            retries: 0,
+            vbs: vec![(vb, 0, 12)],
+        });
+        assert!(reg.evict_dest(0x3000));
+        assert!(reg.drain_for_vb_span(vb, vb + 64, 4).is_empty());
+        // Verify bounded LRU eviction caps memory strictly.
+        for i in 0..(MAX_ENROLLED_OMM_REHYDRATES as u64 + 10) {
+            reg.enroll(EnrolledRehydrate {
+                dest: 0x10_0000 + i * 16,
+                hdr: [0; 6],
+                source: 0,
+                build_gen: i,
+                retries: 0,
+                vbs: vec![(0x20_0000 + i * 16, 0, 12)],
+            });
+        }
+        assert_eq!(reg.len(), MAX_ENROLLED_OMM_REHYDRATES);
+        // Oldest entries (0..10) were evicted cleanly.
+        assert!(reg.drain_for_vb_span(0x20_0000, 0x20_0000 + 10 * 16, 16).is_empty());
+    }
+
+    #[test]
+    fn ns3_4_2_scan_leaf_chunk_records_mixed_when_non_opaque_precedes_opaque() {
+        use super::{LEAF_NON_OPAQUE, LEAF_SEEN, scan_leaf_chunk};
+        let mut chunk = Vec::new();
+        // geom 0: non-opaque first, opaque second; geom 1: still waiting for non-opaque.
+        for (gi, _) in [(0u32, 0u8), (0u32, 1u8), (1u32, 1u8)] {
+            chunk.extend_from_slice(&gi.to_le_bytes()[..3]);
+        }
+        chunk.extend_from_slice(&[0u8, 1u8, 1u8]);
+        let mut states = [0u8, 0u8];
+        let mut rem = 2usize;
+        assert!(!scan_leaf_chunk(&chunk, 3, &mut states, &mut rem, None));
+        assert_eq!(rem, 1);
+        assert_eq!(states[0], LEAF_NON_OPAQUE | LEAF_SEEN);
+        assert_eq!(states[1], LEAF_SEEN);
+    }
+
+    #[test]
+    fn ns3_7_5_cold_blas_demotion_gates_vram_uma_committed_and_frame_age() {
+        use super::{
+            COLD_BLAS_DEMOTE_FRAMES, cold_blas_demotion_enabled_for, should_demote_cold_slab,
+        };
+        assert!(cold_blas_demotion_enabled_for(8 << 30, false));
+        assert!(cold_blas_demotion_enabled_for(12 << 30, false));
+        assert!(!cold_blas_demotion_enabled_for((12 << 30) + 1, false));
+        assert!(!cold_blas_demotion_enabled_for(16 << 30, false));
+        assert!(!cold_blas_demotion_enabled_for(8 << 30, true));
+        assert!(!cold_blas_demotion_enabled_for(0, false));
+
+        assert!(!should_demote_cold_slab(119, 0, false, true, 4096));
+        assert!(should_demote_cold_slab(COLD_BLAS_DEMOTE_FRAMES, 0, false, true, 4096));
+        assert!(!should_demote_cold_slab(500, 0, true, true, 4096)); // already demoted
+        assert!(!should_demote_cold_slab(500, 0, false, false, 4096)); // placed resource
+        assert!(!should_demote_cold_slab(500, 0, false, true, 0)); // empty slab
     }
 }

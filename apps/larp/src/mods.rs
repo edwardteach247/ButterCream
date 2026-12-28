@@ -640,8 +640,25 @@ fn read_order(dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn default_load_rank(path: &Path) -> u8 {
+    let name = file_name(path).to_ascii_lowercase();
+    if ASI_HOSTS.contains(&name.as_str()) {
+        0
+    } else if has_ext(path, "dll") {
+        1
+    } else if has_ext(path, "asi") {
+        2
+    } else {
+        3
+    }
+}
+
 fn apply_order(order: &[String], files: &mut [PathBuf]) {
-    files.sort();
+    // Host-first default order (`116-ryuki 401ee99`, GPL-3.0-or-later):
+    // plugin hosts (e.g. `ViceHook.dll`) load before other `.dll`s, which load
+    // before `.asi` plugins (e.g. `Kerosene.asi`). Explicit `load-order.txt`
+    // entries always take precedence verbatim.
+    files.sort_by(|a, b| default_load_rank(a).cmp(&default_load_rank(b)).then_with(|| a.cmp(b)));
     if order.is_empty() {
         return;
     }
@@ -1275,8 +1292,8 @@ mod load_library_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        ModEvent, error_meaning, has_vise_payload, load_folders, load_from,
-        should_default_vise_status_vk, windows_reserved,
+        ModEvent, apply_order, error_meaning, file_name, has_vise_payload, load_folders, load_from,
+        parse_order, should_default_vise_status_vk, windows_reserved,
     };
     use std::path::{Path, PathBuf};
 
@@ -1647,5 +1664,35 @@ mod tests {
         assert_eq!(pe_iat_slot_rva(&img, b"ntdll.dll", b"NtReadFile"), Some(0x280));
         assert_eq!(pe_iat_slot_rva(&img, b"ntdll.dll", b"OtherFunc"), None);
         assert_eq!(pe_iat_slot_rva(&img[..32], b"ntdll.dll", b"NtReadFile"), None);
+    }
+
+    #[test]
+    fn default_load_order_places_vicehook_before_dlls_and_kerosene_asi() {
+        let mut files = vec![
+            PathBuf::from("mods/Kerosene.asi"),
+            PathBuf::from("mods/alpha.dll"),
+            PathBuf::from("mods/zeta.dll"),
+            PathBuf::from("mods/a_first.asi"),
+            PathBuf::from("mods/ViceHook.dll"),
+        ];
+        apply_order(&[], &mut files);
+        let names: Vec<String> = files.iter().map(|p| file_name(p)).collect();
+        assert_eq!(
+            names,
+            vec!["ViceHook.dll", "alpha.dll", "zeta.dll", "Kerosene.asi", "a_first.asi"]
+        );
+    }
+
+    #[test]
+    fn explicit_load_order_overrides_default_host_first_order() {
+        let mut files = vec![
+            PathBuf::from("mods/ViceHook.dll"),
+            PathBuf::from("mods/alpha.dll"),
+            PathBuf::from("mods/Kerosene.asi"),
+        ];
+        let order = parse_order("Kerosene.asi\nViceHook.dll\n");
+        apply_order(&order, &mut files);
+        let names: Vec<String> = files.iter().map(|p| file_name(p)).collect();
+        assert_eq!(names, vec!["Kerosene.asi", "ViceHook.dll", "alpha.dll"]);
     }
 }
