@@ -341,9 +341,33 @@ struct ManualMapping {
 const PLACEHOLDER_GRAIN: usize = 64 * 1024;
 /// Trailing stub slab reserved for placeholder-remapped images (`256 KiB`, 4 x `64 KiB`).
 const PLACEHOLDER_STUB_SLAB_BYTES: usize = 256 * 1024;
-/// `MapViewOfFile3` flags required to atomically replace a `2 MiB`-aligned placeholder
+/// Win32 `ERROR_INVALID_PARAMETER` (`87`), returned by `MapViewOfFile3` on
+/// builds that reject `MEM_LARGE_PAGES` alongside `MEM_REPLACE_PLACEHOLDER`
+/// for an already-`SEC_LARGE_PAGES` section handle.
+const ERROR_INVALID_PARAMETER: i32 = 87;
+/// `MapViewOfFile3` flags to atomically replace a `2 MiB`-aligned placeholder
 /// with a `SEC_LARGE_PAGES` view backed by real `2 MiB` large pages on Windows 10 1703+ / 11.
 const PLACEHOLDER_LARGE_PAGE_MAP_FLAGS: u32 = MEM_REPLACE_PLACEHOLDER | MEM_LARGE_PAGES;
+
+/// Ordered `MapViewOfFile3` `AllocationType` attempts for mapping a
+/// `SEC_LARGE_PAGES` section into a split placeholder: try
+/// `MEM_REPLACE_PLACEHOLDER | MEM_LARGE_PAGES` first, then retry with
+/// `MEM_REPLACE_PLACEHOLDER` alone on `ERROR_INVALID_PARAMETER` (`87`).
+#[inline]
+const fn placeholder_large_page_map_attempts() -> [u32; 2] {
+    [PLACEHOLDER_LARGE_PAGE_MAP_FLAGS, MEM_REPLACE_PLACEHOLDER]
+}
+
+/// Pure predicate deciding whether a failed `MapViewOfFile3` attempt should
+/// fall back to the next flag set in [`placeholder_large_page_map_attempts`].
+#[inline]
+const fn should_retry_placeholder_map_flags(
+    attempt_flags: u32,
+    raw_os_error: Option<i32>,
+) -> bool {
+    attempt_flags == PLACEHOLDER_LARGE_PAGE_MAP_FLAGS
+        && matches!(raw_os_error, Some(ERROR_INVALID_PARAMETER))
+}
 
 /// Selects the target `2 MiB`-aligned pure-RX span for in-place placeholder
 /// `SEC_LARGE_PAGES` remapping:
@@ -1045,35 +1069,87 @@ fn try_load_placeholder_large_pages(prepared: &PreparedImage, path: PathBuf) -> 
             std::io::Error::last_os_error()
         );
     }
-    let mapped = unsafe {
-        MapViewOfFile3(
-            section,
-            proc,
-            hot_va as *const c_void,
-            0,
-            splits.lp_len,
-            PLACEHOLDER_LARGE_PAGE_MAP_FLAGS,
-            PAGE_EXECUTE_READWRITE,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    let map_err = std::io::Error::last_os_error();
+    let attempts = placeholder_large_page_map_attempts();
+    let mut mapped_result: Option<(MEMORY_MAPPED_VIEW_ADDRESS, u32)> = None;
+    let mut last_failure: Option<(u32, std::io::Error)> = None;
+    for (idx, &flags) in attempts.iter().enumerate() {
+        // SAFETY: `section` is a valid `SEC_LARGE_PAGES` handle of `splits.lp_len`
+        // bytes, `proc` is `GetCurrentProcess()`, and `hot_va` is a `2 MiB`-aligned
+        // placeholder of exact size `splits.lp_len`.
+        let candidate = unsafe {
+            MapViewOfFile3(
+                section,
+                proc,
+                hot_va as *const c_void,
+                0,
+                splits.lp_len,
+                flags,
+                PAGE_EXECUTE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if !candidate.Value.is_null() {
+            mapped_result = Some((candidate, flags));
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if idx + 1 < attempts.len()
+            && should_retry_placeholder_map_flags(flags, err.raw_os_error())
+        {
+            tracing::info!(
+                hot_va = format_args!("{hot_va:#x}"),
+                mb = splits.lp_len >> 20,
+                failed_flags = format_args!("{flags:#x}"),
+                next_flags = format_args!("{:#x}", attempts[idx + 1]),
+                error = %err,
+                "NS3-4.1 MapViewOfFile3 rejected MEM_LARGE_PAGES with ERROR_INVALID_PARAMETER; retrying SEC_LARGE_PAGES section with MEM_REPLACE_PLACEHOLDER"
+            );
+            last_failure = Some((flags, err));
+            continue;
+        }
+        last_failure = Some((flags, err));
+        break;
+    }
     unsafe { CloseHandle(section) };
-    if mapped.Value.is_null() {
+    let Some((mapped, map_flags)) = mapped_result else {
+        let (flags, map_err) = last_failure
+            .unwrap_or_else(|| (attempts[0], std::io::Error::from_raw_os_error(0)));
         bail!(
-            "MapViewOfFile3(MEM_REPLACE_PLACEHOLDER, {hot_va:#x}, {} MiB) failed: {map_err}",
+            "MapViewOfFile3(flags={flags:#x}, {hot_va:#x}, {} MiB) failed: {map_err}",
             splits.lp_len >> 20
         );
-    }
+    };
     if mapped.Value as usize != hot_va {
         unsafe { UnmapViewOfFile2(proc, mapped, 0) };
         bail!(
-            "MapViewOfFile3 mapped at {:#x} instead of exact target RVA VA {hot_va:#x}",
+            "MapViewOfFile3(flags={map_flags:#x}) mapped at {:#x} instead of exact target RVA VA {hot_va:#x}",
             mapped.Value as usize
         );
     }
     guard.lp_mapped = true;
+
+    // Verify the mapped `SEC_LARGE_PAGES` view is committed across the full `splits.lp_len` span.
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let vq_got = unsafe {
+        VirtualQuery(
+            hot_va as *const c_void,
+            &mut mbi,
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if vq_got == 0 || mbi.State != MEM_COMMIT || mbi.RegionSize < splits.lp_len {
+        bail!(
+            "VirtualQuery after MapViewOfFile3(flags={map_flags:#x}, {hot_va:#x}, {} MiB) invalid: got={vq_got} state={:#x} region_size={:#x} type={:#x}",
+            splits.lp_len >> 20,
+            mbi.State,
+            mbi.RegionSize,
+            mbi.Type
+        );
+    }
+    let mbi_state = mbi.State;
+    let mbi_region_size = mbi.RegionSize;
+    let mbi_type = mbi.Type;
 
     // Copy headers & sections directly into their exact target RVAs (zero disjoint copies).
     unsafe {
@@ -1154,6 +1230,10 @@ fn try_load_placeholder_large_pages(prepared: &PreparedImage, path: PathBuf) -> 
         backing_base = format_args!("{hot_va:#x}"),
         lp_rva = format_args!("{:#x}", splits.lp_rva),
         bolt_placeholder_mapped_bytes = splits.lp_len,
+        map_flags = format_args!("{map_flags:#x}"),
+        mbi_state = format_args!("{mbi_state:#x}"),
+        mbi_region_size = format_args!("{mbi_region_size:#x}"),
+        mbi_type = format_args!("{mbi_type:#x}"),
         relocs_applied,
         "NS3-4.1 placeholder SEC_LARGE_PAGES in-place remap active (backing_base == source_va)"
     );
@@ -2423,6 +2503,29 @@ mod tests {
             PLACEHOLDER_LARGE_PAGE_MAP_FLAGS,
             MEM_REPLACE_PLACEHOLDER | MEM_LARGE_PAGES
         );
+        assert_eq!(
+            placeholder_large_page_map_attempts(),
+            [
+                MEM_REPLACE_PLACEHOLDER | MEM_LARGE_PAGES,
+                MEM_REPLACE_PLACEHOLDER,
+            ]
+        );
+        assert!(should_retry_placeholder_map_flags(
+            MEM_REPLACE_PLACEHOLDER | MEM_LARGE_PAGES,
+            Some(ERROR_INVALID_PARAMETER),
+        ));
+        assert!(!should_retry_placeholder_map_flags(
+            MEM_REPLACE_PLACEHOLDER | MEM_LARGE_PAGES,
+            Some(5),
+        ));
+        assert!(!should_retry_placeholder_map_flags(
+            MEM_REPLACE_PLACEHOLDER | MEM_LARGE_PAGES,
+            None,
+        ));
+        assert!(!should_retry_placeholder_map_flags(
+            MEM_REPLACE_PLACEHOLDER,
+            Some(ERROR_INVALID_PARAMETER),
+        ));
         assert_eq!(parse_large_page_mode(Some("0"), false), LargePageMode::Off);
         assert_eq!(parse_large_page_mode(Some("off"), false), LargePageMode::Off);
         assert_eq!(
