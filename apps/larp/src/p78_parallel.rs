@@ -563,6 +563,75 @@ const fn expect_sliced_followup(bidx: usize, last_b1_sliced: bool) -> bool {
     bidx == 0 && last_b1_sliced
 }
 
+struct TtasPatch {
+    try_pc: usize,
+    jne_init_pos: usize,
+    jnz_retry_pos: usize,
+}
+
+/// Emits the straight-line fast head of a read-first TTAS spinlock acquire
+/// (`cmp byte ptr [lock], 0` before any RFO `xchg`) using either `r10b`
+/// (`use_r10 = true`) or `al` (`use_r10 = false`). Pair with
+/// [`emit_ttas_cold_tail`] placed after the critical section / `jmp`/`ret`
+/// so the uncontended acquire path executes with zero taken branches and no
+/// cold `pause` bytes between `xchg` and the critical section.
+fn emit_ttas_fast_head(
+    cw: &mut CodeWriter,
+    lock_addr: usize,
+    use_r10: bool,
+) -> anyhow::Result<TtasPatch> {
+    let d_init = cw.rel32_to(lock_addr, 7)?;
+    cw.emit(&[0x80, 0x3D]);
+    cw.emit(&d_init.to_le_bytes());
+    cw.emit(&[0x00]); // cmp byte ptr [lock], 0
+    let jne_init_pos = cw.buf.len();
+    cw.emit(&[0x75, 0x00]); // jne .spin_cold
+
+    let try_pc = cw.pc();
+    if use_r10 {
+        cw.emit(&[0x41, 0xB2, 0x01]); // mov r10b, 1
+        cw.emit_rel32_at(&[0x44, 0x86, 0x15], lock_addr)?; // xchg [lock], r10b
+        cw.emit(&[0x45, 0x84, 0xD2]); // test r10b, r10b
+    } else {
+        cw.emit(&[0xB0, 0x01]); // mov al, 1
+        cw.emit_rel32_at(&[0x86, 0x05], lock_addr)?; // xchg [lock], al
+        cw.emit(&[0x84, 0xC0]); // test al, al
+    }
+    let jnz_retry_pos = cw.buf.len();
+    cw.emit(&[0x75, 0x00]); // jnz .spin_cold
+    Ok(TtasPatch { try_pc, jne_init_pos, jnz_retry_pos })
+}
+
+/// Emits the cold read-spin tail paired with [`emit_ttas_fast_head`], failing
+/// cleanly if either `rel8` displacement exceeds signed 8-bit range.
+fn emit_ttas_cold_tail(
+    cw: &mut CodeWriter,
+    lock_addr: usize,
+    patch: TtasPatch,
+) -> anyhow::Result<()> {
+    let spin_off = cw.buf.len();
+    let d_init = i8::try_from(spin_off as isize - (patch.jne_init_pos + 2) as isize)
+        .map_err(|_| anyhow::anyhow!("p78_parallel: TTAS init rel8 overflow"))?;
+    let d_retry = i8::try_from(spin_off as isize - (patch.jnz_retry_pos + 2) as isize)
+        .map_err(|_| anyhow::anyhow!("p78_parallel: TTAS retry rel8 overflow"))?;
+    cw.buf[patch.jne_init_pos + 1] = d_init as u8;
+    cw.buf[patch.jnz_retry_pos + 1] = d_retry as u8;
+
+    let spin_read = cw.pc();
+    cw.emit(&[0xF3, 0x90]); // pause
+    let d_cmp = cw.rel32_to(lock_addr, 7)?;
+    cw.emit(&[0x80, 0x3D]);
+    cw.emit(&d_cmp.to_le_bytes());
+    cw.emit(&[0x00]); // cmp byte ptr [lock], 0
+    let jne_spin = i8::try_from(spin_read as isize - (cw.pc() as isize + 2))
+        .map_err(|_| anyhow::anyhow!("p78_parallel: TTAS spin rel8 overflow"))?;
+    cw.emit(&[0x75, jne_spin as u8]); // jne .spin_cold
+    let jmp_try = i8::try_from(patch.try_pc as isize - (cw.pc() as isize + 2))
+        .map_err(|_| anyhow::anyhow!("p78_parallel: TTAS back rel8 overflow"))?;
+    cw.emit(&[0xEB, jmp_try as u8]); // jmp .try_xchg
+    Ok(())
+}
+
 /// Emits a true read-first TTAS spinlock acquire (`cmp byte ptr [lock], 0` before any
 /// RFO `xchg`) using either `r10b` (`use_r10 = true`) or `al` (`use_r10 = false`),
 /// eliminating unconditional cache-line invalidation against the active lock holder.
@@ -614,9 +683,10 @@ fn emit_647a_ttas_lock_and_load(
 ) -> anyhow::Result<usize> {
     cw.align(16);
     let entry = cw.pc();
-    emit_ttas_acquire(cw, lock_647a, false)?;
+    let ttas = emit_ttas_fast_head(cw, lock_647a, false)?;
     cw.emit_rel32_at(&[0x0F, 0xB7, 0x05], bss_647a)?; // movzx eax, word ptr [bss_647a]
     cw.emit(&[0xC3]);
+    emit_ttas_cold_tail(cw, lock_647a, ttas)?;
     Ok(entry)
 }
 
@@ -835,8 +905,17 @@ fn emit_spinlock_call_wrapper(
         cw.emit_rel32_at(&[0xFF, 0x25], ret_save_addr)?;
         return Ok(entry);
     }
-    // Read-first TTAS spinlock: zero RFO cache-line ping-pong on Zen 4 while waiting!
-    emit_ttas_acquire(cw, lock_addr, true)?;
+    // Save caller return address outside the critical section using volatile `r10`
+    // (avoids microcoded `pop qword ptr [mem]` while holding the lock; `ret_save` is
+    // per-worker and unaliased past the `holds_addr` reentrant guard above).
+    cw.emit(&[0x4C, 0x8B, 0x14, 0x24]); // mov r10, qword ptr [rsp]
+    cw.emit_rel32_at(&[0x4C, 0x89, 0x15], ret_save_addr)?; // mov qword ptr [ret_save], r10
+    cw.emit(&[0x48, 0x83, 0xC4, 0x08]); // add rsp, 8
+
+    // Read-first TTAS spinlock with straight-line uncontended fast path (cold `pause`
+    // loop parked after `jmp qword ptr [ret_save]`): zero RFO ping-pong on Zen 4 and
+    // zero taken branches between acquire and `call target_addr`.
+    let ttas = emit_ttas_fast_head(cw, lock_addr, true)?;
     if let Some(sa) = seq_addr {
         cw.emit_rel32_at(&[0xFF, 0x05], sa)?; // inc dword ptr [seq] (now odd!)
     }
@@ -846,7 +925,6 @@ fn emit_spinlock_call_wrapper(
         cw.emit(&d_set.to_le_bytes());
         cw.emit(&[0x01]);
     }
-    cw.emit_rel32_at(&[0x8F, 0x05], ret_save_addr)?; // pop qword ptr [ret_save]
     cw.emit_call_rel32(target_addr)?; // call target
     if let Some(ha) = holds_addr {
         let d_clr = cw.rel32_to(ha, 7)?;
@@ -862,6 +940,7 @@ fn emit_spinlock_call_wrapper(
     cw.emit(&disp_unlock.to_le_bytes());
     cw.emit(&[0x00]);
     cw.emit_rel32_at(&[0xFF, 0x25], ret_save_addr)?; // jmp qword ptr [ret_save]
+    emit_ttas_cold_tail(cw, lock_addr, ttas)?;
     Ok(entry)
 }
 
@@ -1191,9 +1270,10 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
     cw.align(16);
     let stub_d894_lock_and_load = cw.pc();
     {
-        emit_ttas_acquire(&mut cw, lock_d894, false)?;
+        let ttas = emit_ttas_fast_head(&mut cw, lock_d894, false)?;
         cw.emit_rel32_at(&[0x8B, 0x05], base + BSS_D894)?;
         cw.emit(&[0xC3]);
+        emit_ttas_cold_tail(&mut cw, lock_d894, ttas)?;
     }
 
     cw.align(16);
@@ -2925,6 +3005,124 @@ mod tests {
         }
         assert!(count >= 14, "expected >= 14 insns in read-first TTAS seqlocked wrapper, got {count}");
         assert!(saw_cmp_before_xchg && saw_xchg, "expected read-first cmp before xchg");
+    }
+
+    #[test]
+    fn spinlock_wrapper_saves_ret_outside_lock_and_preserves_win64_abi() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        extern "win64" fn callee(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+            a.wrapping_add(b).wrapping_add(c).wrapping_add(d).wrapping_add(e)
+        }
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        } as usize;
+        assert_ne!(page, 0);
+        let lock_addr = page + 0x800;
+        let seq_addr = page + 0x804;
+        let holds_addr = page + 0x808;
+        let ret_leaf = page + 0x840;
+        let ret_seq = page + 0x848;
+        let relay = page + 0x900;
+
+        let mut cw = CodeWriter::new(page, 0x800);
+        let wrap_leaf = emit_spinlock_call_wrapper(&mut cw, lock_addr, None, None, ret_leaf, relay, None).unwrap();
+        let wrap_seq = emit_spinlock_call_wrapper(&mut cw, lock_addr, Some(seq_addr), Some(holds_addr), ret_seq, relay, None).unwrap();
+        assert!(cw.buf.len() <= 0x800);
+
+        // Verify straight-line uncontended fast path: `ret_save` stored BEFORE `xchg`,
+        // `pause` parked AFTER `jmp qword ptr [ret_save]` (zero taken jumps before `call`),
+        // and no invalid instructions.
+        for (name, start, end, ret_slot) in [
+            ("leaf", wrap_leaf - page, wrap_seq - page, ret_leaf),
+            ("seqlock", wrap_seq - page, cw.buf.len(), ret_seq),
+        ] {
+            let mut dec = Decoder::with_ip(64, &cw.buf[start..end], (page + start) as u64, DecoderOptions::NONE);
+            let mut saw_ret_store = false;
+            let mut saw_xchg = false;
+            let mut saw_call = false;
+            let mut saw_jmp_ret = false;
+            let mut saw_pause = false;
+            while dec.can_decode() {
+                let ins = dec.decode();
+                assert!(!ins.is_invalid(), "invalid insn in {name} wrapper at {:#x}", ins.ip());
+                match ins.mnemonic() {
+                    iced_x86::Mnemonic::Pop => panic!("unexpected microcoded pop in {name} wrapper"),
+                    iced_x86::Mnemonic::Mov
+                        if ins.is_ip_rel_memory_operand()
+                            && ins.ip_rel_memory_address() as usize == ret_slot =>
+                    {
+                        assert!(!saw_xchg, "{name}: ret_save must be written before xchg");
+                        saw_ret_store = true;
+                    }
+                    iced_x86::Mnemonic::Xchg => {
+                        assert!(saw_ret_store, "{name}: xchg before ret_save store");
+                        saw_xchg = true;
+                    }
+                    iced_x86::Mnemonic::Call => {
+                        assert!(saw_xchg && !saw_pause, "{name}: pause must sit after jmp [ret_save]");
+                        saw_call = true;
+                    }
+                    iced_x86::Mnemonic::Jmp if ins.op0_kind() == OpKind::Memory => {
+                        assert_eq!(ins.ip_rel_memory_address() as usize, ret_slot);
+                        saw_jmp_ret = true;
+                    }
+                    iced_x86::Mnemonic::Pause => {
+                        assert!(saw_jmp_ret, "{name}: pause appeared on hot path before jmp [ret_save]");
+                        saw_pause = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_ret_store && saw_xchg && saw_call && saw_jmp_ret && saw_pause, "{name} incomplete");
+        }
+
+        // Write wrapper code + absolute relay to `callee`.
+        let mut rcw = CodeWriter::new(relay, 32);
+        rcw.emit_abs_jmp(callee as *const () as usize);
+        unsafe {
+            std::ptr::copy_nonoverlapping(cw.buf.as_ptr(), page as *mut u8, cw.buf.len());
+            std::ptr::copy_nonoverlapping(rcw.buf.as_ptr(), relay as *mut u8, rcw.buf.len());
+            FlushInstructionCache(GetCurrentProcess(), page as *const c_void, 0x920);
+            (lock_addr as *mut u8).write(0);
+            (seq_addr as *mut u32).write(0);
+            (holds_addr as *mut u8).write(0);
+        }
+
+        let f_leaf: extern "win64" fn(u64, u64, u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(wrap_leaf) };
+        let f_seq: extern "win64" fn(u64, u64, u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(wrap_seq) };
+        assert_eq!(f_leaf(1, 2, 3, 4, 5), 15);
+        assert_eq!(unsafe { (lock_addr as *const u8).read() }, 0);
+        assert_eq!(f_seq(10, 20, 30, 40, 50), 150);
+        assert_eq!(unsafe { (lock_addr as *const u8).read() }, 0);
+        assert_eq!(unsafe { (seq_addr as *const u32).read() }, 2);
+        assert_eq!(unsafe { (holds_addr as *const u8).read() }, 0);
+
+        // Reentrant path (`holds == 1`) tail-jumps without clobbering `ret_seq` or `seq`.
+        unsafe {
+            (holds_addr as *mut u8).write(1);
+            (ret_seq as *mut u64).write(0xDEAD_BEEF_CAFE_BABEu64);
+        }
+        assert_eq!(f_seq(1, 10, 100, 1000, 10000), 11111);
+        assert_eq!(unsafe { (ret_seq as *const u64).read() }, 0xDEAD_BEEF_CAFE_BABEu64);
+        assert_eq!(unsafe { (seq_addr as *const u32).read() }, 2);
+        assert_eq!(unsafe { (holds_addr as *const u8).read() }, 1);
+        unsafe { (holds_addr as *mut u8).write(0) };
+
+        // Contended execution on leaf wrapper across threads.
+        unsafe { (lock_addr as *mut u8).write(1) };
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            unsafe { (*(lock_addr as *const AtomicBool)).store(false, Ordering::Release) };
+        });
+        assert_eq!(f_leaf(7, 8, 9, 10, 11), 45);
+        assert_eq!(unsafe { (lock_addr as *const u8).read() }, 0);
+        releaser.join().unwrap();
+
+        unsafe { VirtualFree(page as *mut c_void, 0, MEM_RELEASE) };
     }
 
     #[test]
