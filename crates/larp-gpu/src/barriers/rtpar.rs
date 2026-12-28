@@ -105,6 +105,9 @@ struct Held {
     /// True when any held build call wrote non-staged compaction-size buffers that may
     /// later be read via `CopyBufferRegion` (`SYNC_COPY` + `ACCESS_COPY_SOURCE`).
     has_post_copy: bool,
+    /// True when any held call recorded `CopyRaytracingAccelerationStructure`
+    /// (`SYNC_COPY_RTAS` before + `ACCESS_RTAS_WRITE` after for WAW safety).
+    has_copy_rtas: bool,
 }
 
 /// Outcome of [`prepare`] for an incoming RT build call.
@@ -128,7 +131,9 @@ const C_RANGES: usize = 4;
 const C_SETTLED: usize = 5;
 const C_SB_ABSORBED: usize = 6;
 const C_SB_FLUSH_CAP: usize = 7;
-static C: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+const C_COPY_OVERLAP: usize = 8;
+const C_COPY_DEFERRED: usize = 9;
+static C: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// Builds the raw pre-narrowing post-build RTAS global barrier while keeping
 /// `SYNC_ALL` strictly normalized (never OR-ing `SYNC_ALL` with narrower bits).
@@ -171,6 +176,9 @@ fn raw_post_global_for(
         a
     };
     let mut access_after = ACCESS_RTAS_READ | ACCESS_UNORDERED_ACCESS;
+    if include_copy_rtas_before {
+        access_after |= ACCESS_RTAS_WRITE;
+    }
     if has_writes {
         access_after |= ACCESS_SHADER_RESOURCE;
     }
@@ -518,11 +526,12 @@ pub(crate) fn prepare(list: &HostList, ranges: &[(u64, u64)], top: bool) -> Prep
                 }
                 (prep, None)
             } else {
-                let info = (h.top, h.syncs, h.has_writes, h.has_post_copy);
+                let info = (h.top, h.syncs, h.has_writes, h.has_post_copy, h.has_copy_rtas);
                 h.ranges.clear();
                 h.super_batch_builds = 0;
                 h.has_writes = false;
                 h.has_post_copy = false;
+                h.has_copy_rtas = false;
                 s.held.store(false, Release);
                 (prep, Some(info))
             }
@@ -538,7 +547,7 @@ pub(crate) fn prepare(list: &HostList, ranges: &[(u64, u64)], top: bool) -> Prep
         Prep::Ranges => C_RANGES,
     };
     C[i].fetch_add(1, Relaxed);
-    if let Some((held_top, syncs, has_writes, has_post_copy)) = settle_info {
+    if let Some((held_top, syncs, has_writes, has_post_copy, has_copy_rtas)) = settle_info {
         let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
         let next_is_tlas_build_only = prep == Prep::Level && !held_top && top;
         let g = settled_global_for(
@@ -550,12 +559,125 @@ pub(crate) fn prepare(list: &HostList, ranges: &[(u64, u64)], top: bool) -> Prep
             super::graph::on(),
             has_writes,
             has_post_copy,
-            false,
+            has_copy_rtas,
         );
         super::record_for_list(list, &[g], &[], &[]);
         C[C_SETTLED].fetch_add(1, Relaxed);
     }
     prep
+}
+
+/// Checks whether a `CopyRaytracingAccelerationStructure` reading `source_range` and
+/// writing `dest_range` on level `top` can overlap the held RT batch on `list`.
+/// Only `dest_range` is recorded into `h.ranges` on overlap (via [`defer_copy`]) so
+/// multiple clones reading the same immutable source run concurrently with zero stall,
+/// while RAW (`source_range` overlaps a held write) and WAW (`dest_range` overlaps a
+/// held write) settle first with `ACCESS_RTAS_WRITE` preserved.
+pub(crate) fn prepare_copy(
+    list: &HostList,
+    source_range: (u64, u64),
+    dest_range: (u64, u64),
+    top: bool,
+) -> Prep {
+    list.loom.mark_rt_producers_dirty();
+    let s = &list.loom.rt;
+    let use_sorted = sorted_rt();
+    let sb_on = super_batch_on();
+    let check = [source_range, dest_range];
+    let (prep, settle_info) = if s.held.load(Acquire) {
+        let mut h = s.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.held.load(Relaxed) {
+            (Prep::First, None)
+        } else {
+            let mut prep = decide(Some((h.top, &h.ranges)), top, &check, use_sorted);
+            if prep == Prep::Overlap && super_batch_cap_reached(h.super_batch_builds, top, sb_on) {
+                C[C_SB_FLUSH_CAP].fetch_add(1, Relaxed);
+                prep = Prep::Ranges;
+            }
+            if prep == Prep::Overlap {
+                if use_sorted {
+                    merge_sorted_ranges(&mut h.ranges, &[dest_range]);
+                } else {
+                    h.ranges.push(dest_range);
+                }
+                if !top && sb_on {
+                    h.super_batch_builds = h.super_batch_builds.saturating_add(1);
+                    C[C_SB_ABSORBED].fetch_add(1, Relaxed);
+                }
+                C[C_COPY_OVERLAP].fetch_add(1, Relaxed);
+                (prep, None)
+            } else {
+                let info = (h.top, h.syncs, h.has_writes, h.has_post_copy, h.has_copy_rtas);
+                h.ranges.clear();
+                h.super_batch_builds = 0;
+                h.has_writes = false;
+                h.has_post_copy = false;
+                h.has_copy_rtas = false;
+                s.held.store(false, Release);
+                (prep, Some(info))
+            }
+        }
+    } else {
+        (Prep::First, None)
+    };
+    let i = match prep {
+        Prep::Overlap if top => C_OVERLAP_TOP,
+        Prep::Overlap => C_OVERLAP_BOTTOM,
+        Prep::First => C_FIRST,
+        Prep::Level => C_LEVEL,
+        Prep::Ranges => C_RANGES,
+    };
+    C[i].fetch_add(1, Relaxed);
+    if let Some((held_top, syncs, has_writes, has_post_copy, has_copy_rtas)) = settle_info {
+        let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
+        let next_is_tlas_build_only = prep == Prep::Level && !held_top && top;
+        let mut g = settled_global_for(
+            syncs,
+            held_top,
+            is_compute,
+            next_is_tlas_build_only,
+            list.loom.has_raytracing(),
+            super::graph::on(),
+            has_writes,
+            has_post_copy,
+            has_copy_rtas,
+        );
+        if g.access[1] != super::ACCESS_COMMON && g.access[1] != super::ACCESS_NO_ACCESS {
+            g.access[1] |= ACCESS_RTAS_WRITE;
+        }
+        super::record_for_list(list, &[g], &[], &[]);
+        C[C_SETTLED].fetch_add(1, Relaxed);
+    }
+    prep
+}
+
+/// Defers the post-copy RTAS barrier for a `CopyRaytracingAccelerationStructure`
+/// writing `dest_range` on level `top`, collapsing consecutive disjoint copies into
+/// one trailing enhanced global barrier instead of per-copy `SYNC_ALL_SHADING` drains.
+pub(crate) fn defer_copy(list: &HostList, dest_range: (u64, u64), top: bool) {
+    list.loom.mark_rt_producers_dirty();
+    let s = &list.loom.rt;
+    let use_sorted = sorted_rt();
+    let mut h = s.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if s.held.load(Relaxed) {
+        h.syncs = [h.syncs[0] | SYNC_COPY_RTAS, h.syncs[1] | SYNC_COPY_RTAS];
+        h.has_copy_rtas = true;
+    } else {
+        h.top = top;
+        h.ranges.clear();
+        if use_sorted {
+            merge_sorted_ranges(&mut h.ranges, &[dest_range]);
+        } else {
+            h.ranges.push(dest_range);
+        }
+        h.syncs = [SYNC_COPY_RTAS, SYNC_COPY_RTAS];
+        h.super_batch_builds = usize::from(!top);
+        h.has_writes = false;
+        h.has_post_copy = false;
+        h.has_copy_rtas = true;
+        s.held.store(true, Release);
+    }
+    C[C_COPY_DEFERRED].fetch_add(1, Relaxed);
 }
 
 /// Holds the post-build barrier for a call of level `top` writing `ranges` on `list`.
@@ -590,6 +712,7 @@ pub(crate) fn defer(
         h.super_batch_builds = usize::from(!top);
         h.has_writes = has_writes;
         h.has_post_copy = has_post_copy;
+        h.has_copy_rtas = false;
         s.held.store(true, Release);
     }
 }
@@ -608,16 +731,17 @@ pub(super) fn take_held(list: &HostList, has_dispatch_rays: bool) -> Option<Glob
 #[cold]
 fn take_held_slow(list: &HostList, has_dispatch_rays: bool) -> Option<Global> {
     let s = &list.loom.rt;
-    let (held_top, syncs, has_writes, has_post_copy) = {
+    let (held_top, syncs, has_writes, has_post_copy, has_copy_rtas) = {
         let mut h = s.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !s.held.swap(false, AcqRel) {
             return None;
         }
         h.ranges.clear();
         h.super_batch_builds = 0;
-        let out = (h.top, h.syncs, h.has_writes, h.has_post_copy);
+        let out = (h.top, h.syncs, h.has_writes, h.has_post_copy, h.has_copy_rtas);
         h.has_writes = false;
         h.has_post_copy = false;
+        h.has_copy_rtas = false;
         out
     };
     let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
@@ -631,7 +755,7 @@ fn take_held_slow(list: &HostList, has_dispatch_rays: bool) -> Option<Global> {
         super::graph::on(),
         has_writes,
         has_post_copy,
-        false,
+        has_copy_rtas,
     ))
 }
 
@@ -664,6 +788,7 @@ pub(crate) fn opened(list: &HostList) {
         h.super_batch_builds = 0;
         h.has_writes = false;
         h.has_post_copy = false;
+        h.has_copy_rtas = false;
     }
 }
 
@@ -673,7 +798,7 @@ pub(crate) fn report(frames: f64) {
         return;
     }
     let per = |i: usize| C[i].swap(0, Relaxed) as f64 / frames.max(1.0);
-    let [bottom, top, first, level, ranges, settled, sb_absorbed, sb_cap] = [
+    let [bottom, top, first, level, ranges, settled, sb_absorbed, sb_cap, copy_ov, copy_def] = [
         C_OVERLAP_BOTTOM,
         C_OVERLAP_TOP,
         C_FIRST,
@@ -682,9 +807,13 @@ pub(crate) fn report(frames: f64) {
         C_SETTLED,
         C_SB_ABSORBED,
         C_SB_FLUSH_CAP,
+        C_COPY_OVERLAP,
+        C_COPY_DEFERRED,
     ]
     .map(per);
-    if bottom + top + first + level + ranges + settled + sb_absorbed + sb_cap == 0.0 {
+    if bottom + top + first + level + ranges + settled + sb_absorbed + sb_cap + copy_ov + copy_def
+        == 0.0
+    {
         return;
     }
     tracing::info!(
@@ -696,6 +825,8 @@ pub(crate) fn report(frames: f64) {
         held_barriers_recorded = format_args!("{settled:.1}"),
         super_batch_absorbed = format_args!("{sb_absorbed:.1}"),
         super_batch_cap_flushes = format_args!("{sb_cap:.1}"),
+        copies_overlapped = format_args!("{copy_ov:.1}"),
+        copies_deferred = format_args!("{copy_def:.1}"),
         "ray tracing: LARP_RT_PARALLEL_BUILDS per frame over the last 30 s"
     );
 }
@@ -855,6 +986,42 @@ mod tests {
         assert_ne!(blas_compute_pure.sync[1] & SYNC_COMPUTE_SHADING, 0);
         assert_ne!(blas_compute_pure.sync[1] & SYNC_RAYTRACING, 0);
         assert_eq!(blas_compute_pure.access[1], ACCESS_RTAS_READ | ACCESS_UNORDERED_ACCESS);
+
+        // Deferred RTAS copy (`has_copy_rtas=true`) includes SYNC_COPY_RTAS before
+        // and ACCESS_RTAS_WRITE after so consecutive copies followed by a build/copy
+        // overlap cleanly and settle RAW/WAW-legally.
+        let copy_settled = settled_global_for(
+            [SYNC_COPY_RTAS, SYNC_COPY_RTAS],
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            true,
+        );
+        assert_ne!(copy_settled.sync[0] & SYNC_COPY_RTAS, 0);
+        assert_ne!(copy_settled.sync[1] & (SYNC_ALL_SHADING | SYNC_COPY_RTAS | SYNC_BUILD_RTAS), 0);
+        assert_ne!(copy_settled.access[0] & ACCESS_RTAS_WRITE, 0);
+        assert_ne!(copy_settled.access[1] & ACCESS_RTAS_READ, 0);
+        assert_ne!(copy_settled.access[1] & ACCESS_RTAS_WRITE, 0);
+
+        // Copy overlap check: two clones reading the same source into disjoint dests
+        // overlap, while RAW (src hits held dst) and WAW (dst hits held dst) settle first.
+        let held_dsts = [(0x2000u64, 0x3000u64)];
+        assert_eq!(
+            decide(Some((false, &held_dsts)), false, &[(0x1000, 0x1800), (0x4000, 0x5000)], true),
+            Prep::Overlap
+        );
+        assert_eq!(
+            decide(Some((false, &held_dsts)), false, &[(0x2400, 0x2800), (0x4000, 0x5000)], true),
+            Prep::Ranges
+        );
+        assert_eq!(
+            decide(Some((false, &held_dsts)), false, &[(0x1000, 0x1800), (0x2800, 0x3800)], true),
+            Prep::Ranges
+        );
     }
 
     #[test]

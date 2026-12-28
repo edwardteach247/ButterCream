@@ -113,8 +113,8 @@ pub(crate) use loom::{
     push_textures as loom_push_textures, second as loom_second, work as loom_work,
 };
 pub(crate) use rtpar::{
-    Prep as RtPrep, defer as rt_defer, on as rt_parallel, prepare as rt_prepare,
-    settle as rt_settle,
+    Prep as RtPrep, defer as rt_defer, defer_copy as rt_defer_copy, on as rt_parallel,
+    prepare as rt_prepare, prepare_copy as rt_prepare_copy, settle as rt_settle,
 };
 
 // D3D12_BARRIER_SYNC bits.

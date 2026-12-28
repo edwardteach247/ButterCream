@@ -10133,7 +10133,7 @@ fn record_copy(
     }
     let m = map_guard.get_or_insert_with(StructureMap::new);
     let from = m.get(&source).expect("verified source under MAP above");
-    let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
+    let (from_gpu, from_size, top, holds) = (from.gpu, from.size, from.top, from.holds.clone());
     let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
     let omm_arrays = from.omm_arrays.clone();
     let omms = from.omms.clone();
@@ -10195,7 +10195,19 @@ fn record_copy(
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
     };
     let copy_positions = from_range.is_some() && copy_pass_range.is_some();
-    let settled = crate::barriers::rt_settle(l);
+    let use_rtpar_copy =
+        !use_staging && !copy_positions && from_size > 0 && size > 0 && crate::barriers::rt_parallel();
+    let (settled, rt_prep) = if use_rtpar_copy {
+        let src_rng = (from_gpu, from_gpu.saturating_add(from_size));
+        let dst_rng = (gpu, gpu.saturating_add(size));
+        let prep = crate::barriers::rt_prepare_copy(l, src_rng, dst_rng, top);
+        let settled = matches!(prep, crate::barriers::RtPrep::Level | crate::barriers::RtPrep::Ranges);
+        (settled, Some((prep, dst_rng)))
+    } else {
+        (crate::barriers::rt_settle(l), None)
+    };
+    let skip_pre_barrier = settled
+        || matches!(rt_prep, Some((crate::barriers::RtPrep::Overlap, _)));
     l.note_rt_write();
     if compute
         && let Some(dl) = defer_list
@@ -10206,7 +10218,7 @@ fn record_copy(
     // SAFETY: an open list; both structures (and the process-lifetime positions pool)
     // live while the list holds them.
     unsafe {
-        if !settled {
+        if !skip_pre_barrier {
             let mut buf_barriers = [RawBufferBarrier::ZERO; 3];
             let mut n = 0usize;
             buf_barriers[n] = RawBufferBarrier::new(
@@ -10296,41 +10308,48 @@ fn record_copy(
         compute_bound = true;
         POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
     }
-    // SAFETY: an open list; order copied AS (and positions pool if copied) for subsequent RT/shader readers.
-    unsafe {
-        let is_compute = l.alloc_kind() == crate::allocators::COMPUTE;
-        let shading = rt_shading_sync(is_compute, true);
-        let mut buf_barriers = [RawBufferBarrier::ZERO; 2];
-        let mut n = 0usize;
-        buf_barriers[n] = RawBufferBarrier::new(
-            &resource,
-            [
-                D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
-                shading
-                    | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
-                    | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
-            ],
-            [
-                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
-                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
-                    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
-            ],
-        );
-        n += 1;
-        if copy_positions {
+    // Defer the post-copy RTAS barrier through `rtpar` when consecutive copies are
+    // disjoint (no staging, no positions compute copy), turning N per-copy
+    // `SYNC_ALL_SHADING` / `PSB` drains into one trailing barrier (`C6 i=3779`).
+    if let Some((_, dst_rng)) = rt_prep {
+        crate::barriers::rt_defer_copy(l, dst_rng, top);
+    } else {
+        // SAFETY: an open list; order copied AS (and positions pool if copied) for subsequent RT/shader readers.
+        unsafe {
+            let is_compute = l.alloc_kind() == crate::allocators::COMPUTE;
+            let shading = rt_shading_sync(is_compute, true);
+            let mut buf_barriers = [RawBufferBarrier::ZERO; 2];
+            let mut n = 0usize;
             buf_barriers[n] = RawBufferBarrier::new(
-                &ready.copies._pool,
-                [D3D12_BARRIER_SYNC_COMPUTE_SHADING, shading | D3D12_BARRIER_SYNC_COPY],
+                &resource,
                 [
-                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-                        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                        | D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                    shading
+                        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                        | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                ],
+                [
+                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
                 ],
             );
             n += 1;
+            if copy_positions {
+                buf_barriers[n] = RawBufferBarrier::new(
+                    &ready.copies._pool,
+                    [D3D12_BARRIER_SYNC_COMPUTE_SHADING, shading | D3D12_BARRIER_SYNC_COPY],
+                    [
+                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                            | D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    ],
+                );
+                n += 1;
+            }
+            rt_buffer_barriers(l, &buf_barriers[..n]);
         }
-        rt_buffer_barriers(l, &buf_barriers[..n]);
     }
     l.keep(&from_resource);
     l.keep(&resource);
