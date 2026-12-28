@@ -430,7 +430,7 @@ pub fn set_camera_reader(reader: fn() -> Option<CameraPose>) {
 }
 
 /// Returns the latest camera pose (prefers fresh `dlssfg::camera_now()` sample, else fallback reader).
-pub(super) fn camera_pose() -> Option<CameraPose> {
+pub(crate) fn camera_pose() -> Option<CameraPose> {
     if let Some((at, pose)) = *CAMERA_POSE_SAMPLE.lock().unwrap_or_else(|e| e.into_inner())
         && at.elapsed() <= Duration::from_millis(500)
     {
@@ -740,7 +740,7 @@ pub(super) fn pad_text(pal: &super::OverlayPalette) -> Option<(String, [u8; 3])>
     Some((text, col))
 }
 
-pub(super) fn world_telemetry() -> Option<WorldTelemetry> {
+pub(crate) fn world_telemetry() -> Option<WorldTelemetry> {
     WORLD_READER.get().and_then(|f| f())
 }
 
@@ -960,11 +960,80 @@ pub fn set_game_resolution(width: u32, height: u32) {
     GAME_H.store(height, Ordering::Relaxed);
 }
 
+static LAST_FPS_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+static LAST_MS_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+static LAST_LOW1_FPS_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+static LAST_LOW1_AT_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_SECOND_SAMPLE: std::sync::Mutex<Option<(Instant, u64)>> = std::sync::Mutex::new(None);
+static EPOCH_ORIGIN: OnceLock<Instant> = OnceLock::new();
+
+fn epoch_ms_now() -> u64 {
+    EPOCH_ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+pub(crate) fn note_low1_fps(low1_fps: f32) {
+    if low1_fps.is_finite() && low1_fps > 0.0 {
+        LAST_LOW1_FPS_BITS.store(low1_fps.to_bits(), Ordering::Relaxed);
+        LAST_LOW1_AT_MS.store(epoch_ms_now(), Ordering::Relaxed);
+    }
+}
+
+/// Lightweight 1 Hz perf snapshot for F12 screenshot debug cards (zero per-frame overhead).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ShotPerfStats {
+    pub(crate) fps: Option<f32>,
+    pub(crate) frame_ms: Option<f32>,
+    pub(crate) low1_fps: Option<f32>,
+    pub(crate) gpu_busy_pct: Option<f32>,
+    pub(crate) vram: Option<[[u64; 4]; 2]>,
+    pub(crate) output: (u32, u32),
+}
+
+pub(crate) fn shot_perf_stats() -> ShotPerfStats {
+    let f = |a: &AtomicU32| {
+        let v = f32::from_bits(a.load(Ordering::Relaxed));
+        (v.is_finite() && v > 0.0).then_some(v)
+    };
+    let low1_fps = {
+        let at = LAST_LOW1_AT_MS.load(Ordering::Relaxed);
+        (at != 0 && epoch_ms_now().saturating_sub(at) <= 2_500)
+            .then(|| f(&LAST_LOW1_FPS_BITS))
+            .flatten()
+    };
+    let gpu_busy_pct = {
+        let v = f32::from_bits(BUSY.load(Ordering::Relaxed));
+        (v.is_finite() && (0.0..=100.0).contains(&v)).then_some(v)
+    };
+    ShotPerfStats {
+        fps: f(&LAST_FPS_BITS),
+        frame_ms: f(&LAST_MS_BITS),
+        low1_fps,
+        gpu_busy_pct,
+        vram: cached_vram(),
+        output: effective_output_size().unwrap_or_else(output_size),
+    }
+}
+
 /// The frame line's figures of the second just counted (`host`'s meter).
 pub(crate) fn second(busy_percent: f64, copied_mb: f64, prep_ms: f64) {
     BUSY.store((busy_percent as f32).to_bits(), Ordering::Relaxed);
     COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
     PREP_MS.store((prep_ms as f32).to_bits(), Ordering::Relaxed);
+    let now = Instant::now();
+    let presents = PRESENTS.load(Ordering::Relaxed);
+    let mut prev = LAST_SECOND_SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((last_at, last_presents)) = *prev {
+        let dt = now.duration_since(last_at).as_secs_f64();
+        let dp = presents.saturating_sub(last_presents);
+        if dt >= 0.25 && dp > 0 {
+            let fps = (dp as f64 / dt) as f32;
+            LAST_FPS_BITS.store(fps.to_bits(), Ordering::Relaxed);
+            LAST_MS_BITS.store((1000.0 / fps).to_bits(), Ordering::Relaxed);
+            *prev = Some((now, presents));
+        }
+    } else {
+        *prev = Some((now, presents));
+    }
 }
 
 /// GPU busy fraction in `[0.0, 1.0]` from the latest 1 s host meter sample, or `None` before the first.
@@ -1502,6 +1571,9 @@ mod sampler {
             let lows = (self.minute.len() >= LOWS_LEAST)
                 .then(|| super::frame_lows(self.minute.iter().copied()))
                 .flatten();
+            if let Some([l1, _, _]) = lows {
+                super::note_low1_fps(l1);
+            }
             let low = |share: f32| match lows {
                 Some([l1, l01, _]) => if share <= 0.002 { l01 } else { l1 },
                 None => 0.0,

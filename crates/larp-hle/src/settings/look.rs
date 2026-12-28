@@ -110,7 +110,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "System",
         &[
-            ("Performance Panel (F9)", &["+perf_overlay", "+panel_style", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color", "+panel_small_detail", "+panel_advanced_info", "+hide_pipeline_banner", "+advisor"]),
+            ("Performance Panel (F9)", &["+perf_overlay", "+panel_style", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color", "+panel_small_detail", "+panel_advanced_info", "+hide_pipeline_banner", "+shot_debug_info", "+advisor"]),
             ("Menu & Language", &["language", "+overlay_theme", "+menu_scale", "+menu_key", "+panel_key", "*see", "*text"]),
             ("Legacy GPU Compatibility", &["*legacy_status", "+legacy_bary_mode", "+legacy_skip_shadow_mesh", "+legacy_skip_grass", "+legacy_nan_scrub"]),
             ("Session", &["exit_game", "*bug_bundle", "*restart", "*quit"]),
@@ -438,6 +438,7 @@ fn start_label(key: &str) -> String {
         "edge_fnr" => "DualSense Edge Fn Right",
         "menu_scale" => "F10 menu scale",
         "hide_pipeline_banner" => "Hide shader compile banner",
+        "shot_debug_info" => "F12 debug overlay",
         _ => key,
     }
     .to_owned()
@@ -514,6 +515,7 @@ fn start_about(key: &str) -> String {
         "edge_fnr" => "Bind DualSense Edge Fn Right button to a title button live (LARP_EDGE_FNR; overrides pad.ini when set).",
         "menu_scale" => "Scale the F10 settings menu layout live (75%..150%; LARP_MENU_SCALE).",
         "hide_pipeline_banner" => "Hide the top shader-compile progress banner while keeping loading-gate 1% low accuracy (LARP_HIDE_PIPELINE_BANNER).",
+        "shot_debug_info" => "Embeds camera pose, player position, FPS, VRAM, build, and integrity telemetry on F12 screenshots (Compact card, live F9 box, or Off; LARP_SHOT_DEBUG_INFO). Visual-guard checkpoints and Photo Mode always stay clean.",
         _ => "",
     }
     .to_owned()

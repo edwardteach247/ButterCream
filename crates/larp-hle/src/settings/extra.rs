@@ -134,6 +134,16 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "panel_small_detail", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_SMALL_DETAIL") },
     Start { key: "panel_advanced_info", store: Store::Menu, values: OFF_ON, first: Some("LARP_PANEL_ADVANCED_INFO") },
     Start {
+        key: "shot_debug_info",
+        store: Store::Menu,
+        values: &[
+            ("compact", "Compact"),
+            ("f9", "Live F9 Box"),
+            ("off", "Off"),
+        ],
+        first: Some("LARP_SHOT_DEBUG_INFO"),
+    },
+    Start {
         key: "overlay_theme",
         store: Store::Menu,
         values: &[
@@ -799,6 +809,11 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     if o.key == "hide_pipeline_banner" {
         larp_gpu::overlay::set_hide_pipeline_banner(value == "1");
         println!("settings       menu: hide_pipeline_banner -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "shot_debug_info" {
+        larp_gpu::screenshot::set_debug_info_mode(value);
+        println!("settings       menu: shot_debug_info -> {}", name(o.values[to].1));
         return;
     }
     if o.key == "display_mode" {

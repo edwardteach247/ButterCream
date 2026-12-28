@@ -1962,6 +1962,12 @@ mod guest_text_lock_tests {
         assert_eq!(lookup("panel_advanced_info"), "LARP_PANEL_ADVANCED_INFO");
         assert_eq!(map_menu_ini_value("panel_advanced_info", "1"), Some("1"));
         assert_eq!(map_menu_ini_value("panel_advanced_info", "0"), None);
+
+        assert_eq!(lookup("shot_debug_info"), "LARP_SHOT_DEBUG_INFO");
+        assert_eq!(map_menu_ini_value("shot_debug_info", "compact"), Some("compact"));
+        assert_eq!(map_menu_ini_value("shot_debug_info", "f9"), Some("f9"));
+        assert_eq!(map_menu_ini_value("shot_debug_info", "off"), Some("off"));
+        assert_eq!(map_menu_ini_value("shot_debug_info", "invalid"), None);
     }
 
     #[test]

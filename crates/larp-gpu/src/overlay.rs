@@ -26,6 +26,9 @@ pub(crate) mod threads;
 
 /// Normalized release version embedded at build time (from `BC_VERSION` env, git tag, or package version).
 pub(crate) const VERSION: &str = env!("BC_VERSION");
+pub(crate) fn version_label() -> String {
+    logo::version_label()
+}
 
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -446,7 +449,7 @@ const MARGIN: u32 = 20;
 /// How a panel is drawn: the scale of its pixels, and its spacing before
 /// scaling.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Look {
+pub(crate) struct Look {
     /// Pixels of the picture for one before scaling; need not be whole.
     scale: f32,
     /// Around the rows, and between the panel's sides and its text.
@@ -464,7 +467,7 @@ impl Look {
     }
 
     /// The corner and top banner panels: closer set, with a crisp card border.
-    fn corner(scale: f32) -> Look {
+    pub(crate) fn corner(scale: f32) -> Look {
         Look { scale, margin: 12, row: 22, border: true }
     }
 
@@ -1268,7 +1271,7 @@ fn fill_hgradient_rgb(dst: &mut [[u8; 3]], left: [u8; 3], right: [u8; 3]) {
     }
 }
 
-fn raster(panel: &Panel, look: Look) -> Picture {
+pub(crate) fn raster(panel: &Panel, look: Look) -> Picture {
     let p = palette();
     let (w, h) = size(panel, &look);
     let px = |v: u32| look.px(v);
