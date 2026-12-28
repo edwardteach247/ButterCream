@@ -5833,9 +5833,12 @@ struct OmmRehydrateRegistry {
 }
 
 impl OmmRehydrateRegistry {
-    fn enroll(&mut self, entry: EnrolledRehydrate) {
+    fn enroll(&mut self, mut entry: EnrolledRehydrate) {
         if entry.dest == 0 || entry.vbs.is_empty() {
             return;
+        }
+        for (vb, _, _) in &mut entry.vbs {
+            *vb = crate::pieces::system_va(*vb);
         }
         let dest = entry.dest;
         self.evict_dest(dest);
@@ -5883,6 +5886,9 @@ impl OmmRehydrateRegistry {
         if budget == 0 || start >= end || self.by_vb.is_empty() {
             return Vec::new();
         }
+        let span_len = end - start;
+        let start = crate::pieces::system_va(start);
+        let end = start.saturating_add(span_len);
         let mut matched_dests: Vec<u64> = Vec::new();
         for (_, dests) in self.by_vb.range(start..end) {
             for &d in dests {
@@ -16112,7 +16118,11 @@ fn record_jobs(
                         omm::MatchResult::Hit(s) => s,
                         omm::MatchResult::MissNoSource | omm::MatchResult::MissSpanUv => {
                             if job.rehydrate && job.rehydrate_hdr.is_some() {
-                                missed_omm_vbs.push((title_vb, hdr, title_stride));
+                                missed_omm_vbs.push((
+                                    crate::pieces::system_va(title_vb),
+                                    hdr,
+                                    title_stride,
+                                ));
                             }
                             continue;
                         }
