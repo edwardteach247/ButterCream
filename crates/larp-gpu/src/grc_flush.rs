@@ -57,26 +57,144 @@ pub fn native_grc_flush_enabled() -> bool {
     matches!(active_flush_mode(), FlushMode::Native)
 }
 
-/// Boot-time env-only check (safe BEFORE `D3D12CreateDevice`) for whether all 3
-/// Step B paired switches (`LARP_NATIVE_GRC_FLUSH`, `LARP_DIRECT_SM66_BINDLESS`,
-/// `LARP_USER_DATA_DENSE`) are armed and not disabled by any `=0` kill-switch or
-/// `LARP_VERIFY_FLUSH=1`. Runtime dispatch additionally gates on [`sm66_capable`].
+/// State encoding for [`DIRECT_SM66_NATIVE_GATE`] single-load fast path.
+const NATIVE_GATE_UNINIT: u8 = 0;
+const NATIVE_GATE_OFF: u8 = 1;
+const NATIVE_GATE_ON: u8 = 2;
+
+/// Process-wide cached gate (`0` = probe/device SM 6.6 unknown, `1` = OFF, `2` = ON)
+/// so `try_native_draw_bindings` / `try_native_compute_{wide,narrow}` exit in
+/// one relaxed byte load with zero manifest/hash/I-cache churn when native
+/// SM 6.6 bypass is inactive.
+static DIRECT_SM66_NATIVE_GATE: AtomicU8 = AtomicU8::new(NATIVE_GATE_UNINIT);
+
+/// Pure eligibility predicate for direct SM 6.6 native `grcContext::Flush` bypass.
+/// Requires all Step B host gates, actual SM 6.6 shader emission
+/// (`larp_shader::emit::direct_sm66_bindless()`), legacy `IndirectionTable`
+/// disabled (`!indirection_enabled`), and SM 6.6 + Binding Tier 3 hardware.
+#[inline(always)]
+pub const fn direct_sm66_native_predicate(
+    flush_mode_native: bool,
+    manifest_direct_sm66_env: bool,
+    user_data_dense_env: bool,
+    shader_direct_sm66: bool,
+    indirection_enabled: bool,
+    sm66_capable: bool,
+) -> bool {
+    flush_mode_native
+        && manifest_direct_sm66_env
+        && user_data_dense_env
+        && shader_direct_sm66
+        && !indirection_enabled
+        && sm66_capable
+}
+
+/// Evaluates the cached gate byte without latching `NATIVE_GATE_OFF` while
+/// hardware SM 6.6 capability is still unknown (`None`) and static flags are armed.
+#[inline(always)]
+const fn eval_direct_sm66_native_gate(
+    boot_native: bool,
+    direct_sm66_env: bool,
+    user_data_dense_env: bool,
+    shader_direct_sm66: bool,
+    indirection_enabled: bool,
+    sm66_known: Option<bool>,
+) -> u8 {
+    if !(boot_native
+        && direct_sm66_env
+        && user_data_dense_env
+        && shader_direct_sm66
+        && !indirection_enabled)
+    {
+        return NATIVE_GATE_OFF;
+    }
+    match sm66_known {
+        None => NATIVE_GATE_UNINIT,
+        Some(false) => NATIVE_GATE_OFF,
+        Some(true) => NATIVE_GATE_ON,
+    }
+}
+
+/// Pure helper evaluating whether legacy `IndirectionTable` is fully bypassed
+/// by at least one live native SM 6.6 flush draw.
+#[inline(always)]
+const fn eval_native_bypass_active(
+    direct_sm66_native: bool,
+    indirection_enabled: bool,
+    native_draws: u64,
+) -> bool {
+    direct_sm66_native && !indirection_enabled && native_draws > 0
+}
+
+#[cold]
+#[inline(never)]
+fn direct_sm66_native_enabled_slow() -> bool {
+    let boot_native = matches!(boot_flush_mode(), FlushMode::Native);
+    let direct_env = direct_manifest::direct_sm66_bindless_env_enabled();
+    let dense_env = direct_manifest::user_data_dense_env_enabled();
+    let shader_direct = larp_shader::emit::direct_sm66_bindless();
+    let indirection_on = crate::descriptor::indirection::indirection_table_enabled();
+    let sm66_known = if boot_native && direct_env && dense_env && shader_direct && !indirection_on {
+        direct_manifest::sm66_capability_known()
+    } else {
+        None
+    };
+    let next = eval_direct_sm66_native_gate(
+        boot_native,
+        direct_env,
+        dense_env,
+        shader_direct,
+        indirection_on,
+        sm66_known,
+    );
+    if next != NATIVE_GATE_UNINIT {
+        static LOG_ONCE: std::sync::Once = std::sync::Once::new();
+        LOG_ONCE.call_once(|| {
+            tracing::info!(
+                target: "larp_gpu::grc_flush",
+                native_gate = next == NATIVE_GATE_ON,
+                boot_native,
+                direct_env,
+                dense_env,
+                shader_direct,
+                indirection_on,
+                sm66_capable = sm66_known.unwrap_or(false),
+                "grc_flush: resolved direct SM 6.6 native bypass gate (no half-bypass)"
+            );
+        });
+        // Keep the process-global latch clean under `#[cfg(test)]` where
+        // `TEST_DIRECT_SM66_BINDLESS` is a per-thread override.
+        #[cfg(not(test))]
+        DIRECT_SM66_NATIVE_GATE.store(next, Ordering::Relaxed);
+    }
+    next == NATIVE_GATE_ON
+}
+
+/// Boot-time env-only check (safe BEFORE `D3D12CreateDevice`) for whether all
+/// Step B paired switches AND actual shader emission (`LARP_DIRECT_SM66_BINDLESS=1`,
+/// `LARP_INDIRECTION_TABLE=0`, `LARP_USER_DATA_DENSE=1`, `LARP_NATIVE_GRC_FLUSH!=0`,
+/// `!LARP_VERIFY_FLUSH`) are armed. Runtime dispatch additionally gates on [`sm66_capable`].
 #[inline(always)]
 pub fn step_b_env_enabled() -> bool {
     matches!(boot_flush_mode(), FlushMode::Native)
         && direct_manifest::direct_sm66_bindless_env_enabled()
         && direct_manifest::user_data_dense_env_enabled()
+        && larp_shader::emit::direct_sm66_bindless()
+        && !crate::descriptor::indirection::indirection_table_enabled()
 }
 
-/// Returns `true` iff all 3 Step B paired switches (`LARP_NATIVE_GRC_FLUSH`,
-/// `LARP_DIRECT_SM66_BINDLESS`, `LARP_USER_DATA_DENSE`) are active AND the live
-/// host GPU is confirmed SM 6.6 + Binding Tier 3 capable (fail-closed OFF if
-/// `!sm66`, `LARP_VERIFY_FLUSH=1`, or any explicit `=0` burn-in kill-switch).
+/// Returns `true` iff all Step B switches are active, shaders actually emit
+/// SM 6.6 direct bindless (`larp_shader::emit::direct_sm66_bindless()`), legacy
+/// `IndirectionTable` is disabled (`LARP_INDIRECTION_TABLE=0`), AND the live
+/// host GPU is confirmed SM 6.6 + Binding Tier 3 capable.
+/// Fast path is one relaxed byte load from [`DIRECT_SM66_NATIVE_GATE`].
 #[inline(always)]
 pub fn direct_sm66_native_enabled() -> bool {
-    native_grc_flush_enabled()
-        && direct_manifest::direct_sm66_bindless_enabled()
-        && direct_manifest::user_data_dense_enabled()
+    match DIRECT_SM66_NATIVE_GATE.load(Ordering::Relaxed) {
+        NATIVE_GATE_OFF => false,
+        NATIVE_GATE_ON => true,
+        _ => direct_sm66_native_enabled_slow(),
+    }
 }
 
 /// Returns `true` when Step B direct SM 6.6 native flush is live AND at least
@@ -93,12 +211,13 @@ pub fn direct_manifest_fast_path_active() -> bool {
 /// legacy/replaced shaders and virtual slots above `PORTABLE_VIEWS` stay safe.
 #[inline(always)]
 pub fn native_bypass_active() -> bool {
-    direct_sm66_native_enabled()
-        && !crate::descriptor::indirection::indirection_table_enabled()
-        && GLOBAL_COUNTERS
+    eval_native_bypass_active(
+        direct_sm66_native_enabled(),
+        crate::descriptor::indirection::indirection_table_enabled(),
+        GLOBAL_COUNTERS
             .grc_flush_native_draws
-            .load(Ordering::Relaxed)
-            > 0
+            .load(Ordering::Relaxed),
+    )
 }
 
 /// Cached process-wide env-only [`FlushMode`] resolved from `LARP_VERIFY_FLUSH`,
@@ -188,6 +307,7 @@ pub fn log_snapshot(context: &'static str) -> GrcFlushStatsSnapshot {
         flush_mode = ?active_flush_mode(),
         sm66_capable = direct_manifest::sm66_capable(),
         direct_sm66_native = direct_sm66_native_enabled(),
+        direct_sm66_gate = DIRECT_SM66_NATIVE_GATE.load(Ordering::Relaxed),
         shader_direct_sm66 = larp_shader::emit::direct_sm66_bindless(),
         shader_user_data_dense = larp_shader::emit::user_data_layout().0,
         direct_bindless_bypass = crate::descriptor::indirection::direct_bindless_bypass_ready(),
@@ -1374,9 +1494,17 @@ fn resolve_program_shader_hashes(
 /// Learns `program -> shader_hashes` right after `GrcFlushDrawState` updates
 /// `ctx + 0x32148` (`draw.pipeline`) so the very next `draw_bindings` hits
 /// `DirectManifestCache` immediately with zero misses.
-#[inline]
+#[inline(always)]
 pub fn observe_post_draw_state(ctx: u64) {
-    if ctx == 0 || direct_manifest::registered_manifest_count() == 0 {
+    if ctx == 0 || !direct_sm66_native_enabled() {
+        return;
+    }
+    observe_post_draw_state_hot(ctx);
+}
+
+#[inline(never)]
+fn observe_post_draw_state_hot(ctx: u64) {
+    if direct_manifest::registered_manifest_count() == 0 {
         return;
     }
     let layout = FlushLayout::retail_1_0_2_1();
@@ -1697,49 +1825,60 @@ fn try_native_draw_bindings_with(
     if program == 0 || cmd_list == 0 {
         return false;
     }
+
+    // Pre-flight read-only scan of all 4 table slots BEFORE taking any sharded
+    // `ProgramHashCache` / `DirectManifestCache` read locks or mutating `ctx`/`cmd_list`.
+    // Dirty non-empty transient tables (`persistent == 0 && table_count != 0`) require
+    // RAGE's descriptor ring allocator + `table_fill_gfx` and must fail closed.
+    let prog_ptr = program as *const u8;
+    let mut active_tables: [Option<(u8, u64)>; 4] = [None; 4];
+    let all_empty_word = u32::from(o.no_root).wrapping_mul(0x0101_0101);
+    // SAFETY: `prog_ptr` is a live `grcProgram`; `ctx` covers `given_tables` & `draw_tables`.
+    let skip_tables =
+        unsafe { prog_ptr.add(o.draw_program.roots).cast::<u32>().read_unaligned() }
+            == all_empty_word;
+    if !skip_tables {
+        for i in 0..4usize {
+            // SAFETY: `prog_ptr` is a live `grcProgram`; `ctx` covers `given_tables` & `draw_tables`.
+            unsafe {
+                let root = *prog_ptr.add(o.draw_program.roots + i);
+                if root == o.no_root {
+                    continue;
+                }
+                let table_dirty = ((dirty >> i) & m.table_change) != 0;
+                let cached = live.add(d.draw_tables + i * 8).cast::<u64>().read_unaligned();
+                if table_dirty || cached == 0 {
+                    let persistent = live
+                        .add(d.given_tables + i * 8)
+                        .cast::<u64>()
+                        .read_unaligned();
+                    if persistent != 0 {
+                        active_tables[i] = Some((root, persistent));
+                    } else {
+                        let desc = prog_ptr
+                            .add(o.draw_program.descriptions + i * 8)
+                            .cast::<*const u8>()
+                            .read_unaligned();
+                        if !desc.is_null()
+                            && desc.add(o.table_count).cast::<u16>().read_unaligned() != 0
+                        {
+                            // Dirty/uncached non-empty transient table needs RAGE descriptor ring alloc + fill.
+                            return false;
+                        }
+                    }
+                } else {
+                    active_tables[i] = Some((root, cached));
+                }
+            }
+        }
+    }
+
     let Some(hashes) = resolve_program_shader_hashes(ctx, program, false, false) else {
         return false;
     };
     let Some(record) = direct_manifest::lookup_direct_manifest_for_hashes(hashes.as_slice()) else {
         return false;
     };
-
-    // Pre-flight read-only scan of all 4 table slots BEFORE mutating `ctx` or `cmd_list`.
-    let prog_ptr = program as *const u8;
-    let mut active_tables: [Option<(u8, u64)>; 4] = [None; 4];
-    for i in 0..4usize {
-        // SAFETY: `prog_ptr` is a live `grcProgram`; `ctx` covers `given_tables` & `draw_tables`.
-        unsafe {
-            let root = *prog_ptr.add(o.draw_program.roots + i);
-            if root == o.no_root {
-                continue;
-            }
-            let table_dirty = ((dirty >> i) & m.table_change) != 0;
-            let cached = live.add(d.draw_tables + i * 8).cast::<u64>().read_unaligned();
-            if table_dirty || cached == 0 {
-                let persistent = live
-                    .add(d.given_tables + i * 8)
-                    .cast::<u64>()
-                    .read_unaligned();
-                if persistent != 0 {
-                    active_tables[i] = Some((root, persistent));
-                } else {
-                    let desc = prog_ptr
-                        .add(o.draw_program.descriptions + i * 8)
-                        .cast::<*const u8>()
-                        .read_unaligned();
-                    if !desc.is_null()
-                        && desc.add(o.table_count).cast::<u16>().read_unaligned() != 0
-                    {
-                        // Dirty non-empty transient table needs RAGE descriptor ring alloc + fill.
-                        return false;
-                    }
-                }
-            } else {
-                active_tables[i] = Some((root, cached));
-            }
-        }
-    }
 
     // All 4 tables are clean/cached, empty, or persistent -> emit natively into `DirectSegmentedRecorder`!
     let mut live_ctx = ContextShadow::live(live);
@@ -1766,16 +1905,32 @@ fn try_native_draw_bindings_with(
 
 /// Native `grcContext::Flush` draw-bindings bridge (`0x0003_2130`) called from
 /// `apps/larp/src/hooks.rs` when Step B paired SM 6.6 native flush is active
-/// (`LARP_NATIVE_GRC_FLUSH`, `LARP_DIRECT_SM66_BINDLESS`, `LARP_USER_DATA_DENSE`
+/// (`LARP_DIRECT_SM66_BINDLESS=1`, `LARP_INDIRECTION_TABLE=0`,
+/// `LARP_USER_DATA_DENSE=1`, `LARP_NATIVE_GRC_FLUSH!=0`, `!LARP_VERIFY_FLUSH`,
 /// on an SM 6.6 + Binding Tier 3 GPU).
-/// Resolves `program -> shader_hash -> DirectBindingManifest` and emits root
-/// tables, root CBV/SRV/UAV VAs, and root constants directly into
-/// `larp_gpu::list::List` (`DirectSegmentedRecorder`) via zero-alloc
-/// [`decode_draw_bindings_fast`], bypassing RAGE `orig` (`return true`) on all
-/// persistent/cached/empty-table draws and failing closed (`false`) whenever
-/// no manifest is present or a dirty transient table requires RAGE ring allocation.
+/// Hot entry exits in one relaxed byte load when gated off so zero manifest
+/// lookups, hash lookups, or I-cache bloat occur on default `IndirectionTable=1` runs.
+#[inline(always)]
 pub fn try_native_draw_bindings(ctx: u64, dirty: u64) -> bool {
-    if ctx == 0 || !direct_manifest_fast_path_active() {
+    match DIRECT_SM66_NATIVE_GATE.load(Ordering::Relaxed) {
+        NATIVE_GATE_OFF => false,
+        NATIVE_GATE_ON => ctx != 0 && try_native_draw_bindings_hot(ctx, dirty),
+        _ => try_native_draw_bindings_slow(ctx, dirty),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn try_native_draw_bindings_slow(ctx: u64, dirty: u64) -> bool {
+    if ctx == 0 || !direct_sm66_native_enabled_slow() {
+        return false;
+    }
+    try_native_draw_bindings_hot(ctx, dirty)
+}
+
+#[inline(never)]
+fn try_native_draw_bindings_hot(ctx: u64, dirty: u64) -> bool {
+    if direct_manifest::registered_manifest_count() == 0 {
         return false;
     }
     let layout = FlushLayout::retail_1_0_2_1();
@@ -1847,19 +2002,16 @@ fn try_native_compute_with(
     if program == 0 || cmd_list == 0 {
         return false;
     }
-    let Some(hashes) = resolve_program_shader_hashes(ctx, program, true, narrow) else {
-        return false;
-    };
-    let Some(record) = direct_manifest::lookup_direct_manifest_for_hashes(hashes.as_slice()) else {
-        return false;
-    };
     // Never bypass compute `orig` without a verified `pre_bind` barrier flusher.
+    // Check BEFORE taking any sharded `ProgramHashCache` / `DirectManifestCache` read locks.
     let Some(pre_bind_fn) = pre_bind else {
         return false;
     };
 
     let prog_ptr = program as *const u8;
-    // SAFETY: `prog_ptr` is a live `grcComputeProgram`; pre-flight scan before any mutation.
+    // SAFETY: `prog_ptr` is a live `grcComputeProgram`; pre-flight scan before any
+    // sharded cache lock or context mutation. Dirty/uncached non-empty transient
+    // compute tables (`persistent == 0 && table_count != 0`) require RAGE ring alloc + fill.
     let (pso, skip_reset, sig, effective_mask, all_empty, active_tables, table_updates) = unsafe {
         let pso = prog_ptr
             .add(o.compute_pipeline)
@@ -1906,7 +2058,7 @@ fn try_native_compute_with(
                         if !desc.is_null()
                             && desc.add(o.table_count).cast::<u16>().read_unaligned() != 0
                         {
-                            // Dirty non-empty transient compute table needs RAGE ring alloc + fill.
+                            // Dirty/uncached non-empty transient compute table needs RAGE ring alloc + fill.
                             return false;
                         }
                     }
@@ -1928,6 +2080,13 @@ fn try_native_compute_with(
             active,
             (updates, update_len),
         )
+    };
+
+    let Some(hashes) = resolve_program_shader_hashes(ctx, program, true, narrow) else {
+        return false;
+    };
+    let Some(record) = direct_manifest::lookup_direct_manifest_for_hashes(hashes.as_slice()) else {
+        return false;
     };
 
     // Execute natively: PSO -> root signature -> `pre_bind` barriers -> tables -> root args -> mask=0.
@@ -2016,45 +2175,59 @@ fn try_native_compute_with(
 }
 
 /// Native compute-wide flush sink hook (`0x0248_C2A0`).
+/// Hot entry exits in one relaxed byte load when gated off.
+#[inline(always)]
 pub fn try_native_compute_wide(ctx: u64) -> bool {
-    if ctx == 0 || !direct_manifest_fast_path_active() {
-        return false;
+    match DIRECT_SM66_NATIVE_GATE.load(Ordering::Relaxed) {
+        NATIVE_GATE_OFF => false,
+        NATIVE_GATE_ON => ctx != 0 && try_native_compute_hot(ctx, false),
+        _ => try_native_compute_slow(ctx, false),
     }
-    let layout = FlushLayout::retail_1_0_2_1();
-    // SAFETY: `ctx` is a live compute-wide `grcContext`.
-    let cmd_list = unsafe {
-        (ctx as *const u8)
-            .add(layout.draw.list)
-            .cast::<u64>()
-            .read_unaligned()
-    };
-    let pre_bind_addr = COMPUTE_PRE_BIND_FNS[0].load(Ordering::Acquire);
-    let pre_bind = (pre_bind_addr != 0)
-        .then(|| unsafe { std::mem::transmute::<usize, ComputePreBindFn>(pre_bind_addr) });
-    if let Some(hooks) = is_direct_larp_list(cmd_list) {
-        return try_native_compute_with(ctx, false, hooks, pre_bind, &GLOBAL_COUNTERS);
-    }
-    false
 }
 
 /// Native compute-narrow flush sink hook (`0x0248_C6B0`).
+/// Hot entry exits in one relaxed byte load when gated off.
+#[inline(always)]
 pub fn try_native_compute_narrow(ctx: u64) -> bool {
-    if ctx == 0 || !direct_manifest_fast_path_active() {
+    match DIRECT_SM66_NATIVE_GATE.load(Ordering::Relaxed) {
+        NATIVE_GATE_OFF => false,
+        NATIVE_GATE_ON => ctx != 0 && try_native_compute_hot(ctx, true),
+        _ => try_native_compute_slow(ctx, true),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn try_native_compute_slow(ctx: u64, narrow: bool) -> bool {
+    if ctx == 0 || !direct_sm66_native_enabled_slow() {
+        return false;
+    }
+    try_native_compute_hot(ctx, narrow)
+}
+
+#[inline(never)]
+fn try_native_compute_hot(ctx: u64, narrow: bool) -> bool {
+    if direct_manifest::registered_manifest_count() == 0 {
         return false;
     }
     let layout = FlushLayout::retail_1_0_2_1();
-    // SAFETY: `ctx` is a live compute-narrow `grcContext`.
+    let (list_off, slot) = if narrow {
+        (layout.narrow.list, 1)
+    } else {
+        (layout.draw.list, 0)
+    };
+    // SAFETY: `ctx` is a live compute `grcContext`.
     let cmd_list = unsafe {
         (ctx as *const u8)
-            .add(layout.narrow.list)
+            .add(list_off)
             .cast::<u64>()
             .read_unaligned()
     };
-    let pre_bind_addr = COMPUTE_PRE_BIND_FNS[1].load(Ordering::Acquire);
+    let pre_bind_addr = COMPUTE_PRE_BIND_FNS[slot].load(Ordering::Acquire);
     let pre_bind = (pre_bind_addr != 0)
         .then(|| unsafe { std::mem::transmute::<usize, ComputePreBindFn>(pre_bind_addr) });
     if let Some(hooks) = is_direct_larp_list(cmd_list) {
-        return try_native_compute_with(ctx, true, hooks, pre_bind, &GLOBAL_COUNTERS);
+        return try_native_compute_with(ctx, narrow, hooks, pre_bind, &GLOBAL_COUNTERS);
     }
     false
 }
@@ -2770,5 +2943,149 @@ mod tests {
         assert!(!should_emit_throttled_log(&slot, 6_000, PROGRESS_LOG_INTERVAL_MS));
         assert!(!should_emit_throttled_log(&slot, 10_000, PROGRESS_LOG_INTERVAL_MS));
         assert!(should_emit_throttled_log(&slot, 10_001, PROGRESS_LOG_INTERVAL_MS));
+    }
+
+    #[test]
+    fn direct_sm66_native_gate_prevents_half_bypass_and_activates_when_paired() {
+        // Default state (`shader_direct_sm66=false`, `indirection=true`) MUST fail closed
+        // with `NATIVE_GATE_OFF` even on SM 6.6 GPUs with `FlushMode::Native` + `user_data_dense`.
+        assert!(!direct_sm66_native_predicate(true, true, true, false, true, true));
+        assert!(!direct_sm66_native_predicate(true, true, true, false, false, true));
+        assert!(!direct_sm66_native_predicate(true, true, true, true, true, true));
+        assert!(!direct_sm66_native_predicate(true, true, false, true, false, true));
+        assert!(!direct_sm66_native_predicate(true, false, true, true, false, true));
+        assert!(!direct_sm66_native_predicate(false, true, true, true, false, true));
+        assert!(!direct_sm66_native_predicate(true, true, true, true, false, false));
+
+        assert_eq!(
+            eval_direct_sm66_native_gate(true, true, true, false, true, Some(true)),
+            NATIVE_GATE_OFF
+        );
+        assert_eq!(
+            eval_direct_sm66_native_gate(true, true, true, true, true, Some(true)),
+            NATIVE_GATE_OFF
+        );
+        // When all static gates are armed before `D3D12CreateDevice`, stay `UNINIT` (never latch OFF).
+        assert_eq!(
+            eval_direct_sm66_native_gate(true, true, true, true, false, None),
+            NATIVE_GATE_UNINIT
+        );
+        assert_eq!(
+            eval_direct_sm66_native_gate(true, true, true, true, false, Some(false)),
+            NATIVE_GATE_OFF
+        );
+        // Full paired SM 6.6 activation (`DIRECT_SM66=1`, `INDIRECTION=0`, `DENSE=1`, SM 6.6).
+        assert!(direct_sm66_native_predicate(true, true, true, true, false, true));
+        assert_eq!(
+            eval_direct_sm66_native_gate(true, true, true, true, false, Some(true)),
+            NATIVE_GATE_ON
+        );
+        assert!(!eval_native_bypass_active(true, true, 10));
+        assert!(!eval_native_bypass_active(true, false, 0));
+        assert!(eval_native_bypass_active(true, false, 1));
+
+        // Verify live default-env entry points do 0 manifest lookups and 0 hash churn.
+        let mut fake_ctx = vec![0u8; 0x48000];
+        let hits_before = GLOBAL_COUNTERS.direct_manifest_hits.load(Ordering::Relaxed);
+        let misses_before = GLOBAL_COUNTERS.direct_manifest_misses.load(Ordering::Relaxed);
+        assert!(!direct_sm66_native_enabled());
+        assert!(!try_native_draw_bindings(fake_ctx.as_mut_ptr() as u64, 1));
+        assert!(!try_native_compute_wide(fake_ctx.as_mut_ptr() as u64));
+        assert!(!try_native_compute_narrow(fake_ctx.as_mut_ptr() as u64));
+        observe_post_draw_state(fake_ctx.as_mut_ptr() as u64);
+        assert_eq!(
+            GLOBAL_COUNTERS.direct_manifest_hits.load(Ordering::Relaxed),
+            hits_before
+        );
+        assert_eq!(
+            GLOBAL_COUNTERS.direct_manifest_misses.load(Ordering::Relaxed),
+            misses_before
+        );
+    }
+
+    #[test]
+    fn dirty_transient_table_bails_before_manifest_lookup_and_empty_roots_skip_scan() {
+        let l = FlushLayout::retail_1_0_2_1();
+        let mut ctx = vec![0u8; 0x48000];
+        let mut draw_prog = vec![0u8; 0x140];
+        let mut desc = [0u8; 16];
+        desc[8] = 2; // non-empty transient table
+        draw_prog[l.objects.draw_program.roots..l.objects.draw_program.roots + 4]
+            .copy_from_slice(&[1, 0xFF, 0xFF, 0xFF]);
+        draw_prog[l.objects.draw_program.descriptions..l.objects.draw_program.descriptions + 8]
+            .copy_from_slice(&(desc.as_ptr() as u64).to_le_bytes());
+
+        let put64 = |buf: &mut [u8], off: usize, v: u64| {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        put64(&mut ctx, l.draw.draw_program, draw_prog.as_ptr() as u64);
+        put64(&mut ctx, l.draw.list, 0x0000_0100_0000_2000);
+        put64(&mut ctx, l.draw.given_tables, 0);
+        let noop_hooks = crate::list::DirectListHooks {
+            vtable_std: 0,
+            vtable_newer: 0,
+            set_pipeline: 0,
+            set_cmp_table: 0,
+            set_gfx_table: 0,
+            set_cmp_tables_batch: 0,
+            set_gfx_tables_batch: 0,
+            set_cmp_constants: 0,
+            set_gfx_constants: 0,
+            set_cmp_srv: 0,
+            set_gfx_srv: 0,
+            set_cmp_uav: 0,
+            set_gfx_uav: 0,
+            execute_indirect: 0,
+            execute_indirect_gfx_va: 0,
+            execute_indirect_gfx_buf: 0,
+        };
+        let counters = GrcFlushCounters::new();
+        let hits_before = GLOBAL_COUNTERS.direct_manifest_hits.load(Ordering::Relaxed);
+        let misses_before = GLOBAL_COUNTERS.direct_manifest_misses.load(Ordering::Relaxed);
+        assert!(!try_native_draw_bindings_with(
+            ctx.as_mut_ptr() as u64,
+            l.masks.table_change,
+            noop_hooks,
+            &counters,
+        ));
+        assert_eq!(
+            GLOBAL_COUNTERS.direct_manifest_hits.load(Ordering::Relaxed),
+            hits_before
+        );
+        assert_eq!(
+            GLOBAL_COUNTERS.direct_manifest_misses.load(Ordering::Relaxed),
+            misses_before
+        );
+
+        // All-empty roots (`0xFF_FF_FF_FF`) skip the table loop and succeed once manifest resolves.
+        draw_prog[l.objects.draw_program.roots..l.objects.draw_program.roots + 4]
+            .copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+        let ps_hash = 0x7373_7373_0000_0009_u64;
+        let _ = register_direct_manifest(
+            ps_hash,
+            larp_shader::emit::DirectBindingManifest {
+                stage: larp_shader::native::HwStage::Ps,
+                cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                views: Vec::new(),
+                shared_from: None,
+                bundle_raw: false,
+                unordered: Vec::new(),
+                unordered_shift_base: 0,
+                sampler_runs: Vec::new(),
+                raw_shifts: Vec::new(),
+                dwords: 0,
+            },
+        );
+        let mut hashes = ProgramShaderHashes::new();
+        hashes.push(ps_hash);
+        register_program_shader_hashes(draw_prog.as_ptr() as u64, hashes);
+        assert!(try_native_draw_bindings_with(
+            ctx.as_mut_ptr() as u64,
+            l.masks.table_change,
+            noop_hooks,
+            &counters,
+        ));
+        assert_eq!(counters.grc_flush_native_draws.load(Ordering::Relaxed), 1);
     }
 }

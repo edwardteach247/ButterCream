@@ -305,32 +305,6 @@ fn omm_inspect_buffer_view_and_sampler_clamp_match_mesh_foliage_contract() {
 }
 
 #[test]
-fn workgraph_cull_mesh_bridge_gate_skips_when_off_or_ineligible() {
-    // Eligible only when all preconditions hold.
-    assert!(should_try_workgraph_cull_mesh_bridge(true, 1, true, 12, 12, true, true, false));
-    assert!(should_try_workgraph_cull_mesh_bridge(true, 1, true, 12, 64, true, true, false));
-    // `LARP_WORK_GRAPHS=off` (`workgraphs_ready == false`): never runs or emits barriers.
-    assert!(!should_try_workgraph_cull_mesh_bridge(true, 1, true, 12, 64, false, true, false));
-    assert!(!should_try_workgraph_cull_mesh_bridge(false, 1, true, 12, 64, true, true, false));
-    assert!(!should_try_workgraph_cull_mesh_bridge(true, 2, true, 12, 64, true, true, false));
-    assert!(!should_try_workgraph_cull_mesh_bridge(true, 1, false, 12, 64, true, true, false));
-    assert!(!should_try_workgraph_cull_mesh_bridge(true, 1, true, 16, 64, true, true, false));
-    assert!(!should_try_workgraph_cull_mesh_bridge(true, 1, true, 12, 8, true, true, false));
-    assert!(!should_try_workgraph_cull_mesh_bridge(true, 1, true, 12, 64, true, false, false));
-    assert!(!should_try_workgraph_cull_mesh_bridge(true, 1, true, 12, 64, true, true, true));
-}
-
-#[test]
-fn workgraph_cull_mesh_draw_gate_strictly_gated_on_mesh_nodes_ready() {
-    assert!(should_try_workgraph_cull_mesh_draw(true, true, 0x1000, 0x2000, 8));
-    assert!(!should_try_workgraph_cull_mesh_draw(false, true, 0x1000, 0x2000, 8));
-    assert!(!should_try_workgraph_cull_mesh_draw(true, false, 0x1000, 0x2000, 8));
-    assert!(!should_try_workgraph_cull_mesh_draw(true, true, 0, 0x2000, 8));
-    assert!(!should_try_workgraph_cull_mesh_draw(true, true, 0x1000, 0, 8));
-    assert!(!should_try_workgraph_cull_mesh_draw(true, true, 0x1000, 0x2000, 0));
-}
-
-#[test]
 fn ia_dedup_flag_defaults_on_and_rejects_off_words() {
     assert!(ia_dedup_for(None));
     assert!(ia_dedup_for(Some("1")));

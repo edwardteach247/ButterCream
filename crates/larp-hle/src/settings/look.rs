@@ -2257,6 +2257,11 @@ pub fn force_refresh() {
     FORCE_REFRESH.store(true, Ordering::Release);
 }
 
+/// Consumes whether an F10 repaint was requested (e.g., by `Alt+Enter`, `display_mode`, or `set_menu_scale`; `Q-1.3`).
+pub fn take_force_refresh() -> bool {
+    FORCE_REFRESH.swap(false, Ordering::AcqRel)
+}
+
 /// Releases any active F10 mouse drag on `WM_CANCELMODE`, `WM_KILLFOCUS`, `WM_CAPTURECHANGED`, or `WM_SIZE` (`W22E-4`).
 pub fn cancel_mouse_drag_on_message(message: u32) -> bool {
     // WM_SIZE=0x0005, WM_KILLFOCUS=0x0008, WM_CANCELMODE=0x001F, WM_CAPTURECHANGED=0x0215
@@ -2275,11 +2280,14 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
         return None;
     }
-    let _ = FORCE_REFRESH.swap(false, Ordering::AcqRel);
+    let _ = take_force_refresh();
     let lp = LookPalette::from_overlay(larp_gpu::overlay::palette());
     let mut c = Canvas::new(w, h, v.chinese)?;
-    let k = (w as f32 / 1920.0).min(h as f32 / 1080.0) * menu_scale_factor().clamp(0.75, 1.15);
-    let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
+    let scale = menu_scale_factor().clamp(0.75, 1.50);
+    let k = (w as f32 / 1920.0).min(h as f32 / 1080.0) * scale;
+    let ox = ((w as f32 - 1920.0 * k) / 2.0).clamp(-(w as f32 * 0.25), w as f32 * 0.25);
+    let oy = ((h as f32 - 1080.0 * k) / 2.0).clamp(-(h as f32 * 0.25), h as f32 * 0.25);
+    let geo = Geo { k, ox, oy, text: v.text };
     if v.ask_reset {
         paint_reset(&mut c, v, geo, &lp, w, h);
         return Some((w, h, c.finish()));
@@ -2968,8 +2976,12 @@ mod tests {
         assert!(!cancel_mouse_drag_on_message(0x0200)); // WM_MOUSEMOVE
         set_menu_scale(2.5);
         assert!((menu_scale_factor() - 1.50).abs() < 1e-4);
+        assert!(take_force_refresh());
+        assert!(!take_force_refresh());
+        assert!(paint(&sample(false), 1280, 720).is_some());
         set_menu_scale(0.1);
         assert!((menu_scale_factor() - 0.75).abs() < 1e-4);
         set_menu_scale(1.0);
+        let _ = take_force_refresh();
     }
 }

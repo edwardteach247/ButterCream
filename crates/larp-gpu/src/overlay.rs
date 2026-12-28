@@ -339,6 +339,11 @@ pub fn set_hide_pipeline_banner(hide: bool) {
     }
 }
 
+/// Formats compile-banner percentage suffix (`Q-3.1`) for Whipped ButterCream top banner chrome.
+pub(crate) fn format_compile_progress(base_count: &str, pct: u8) -> String {
+    format!("{base_count} ({}%)", pct.min(100))
+}
+
 /// Whether the top shader-compile progress banner is currently hidden.
 pub fn hide_pipeline_banner() -> bool {
     hide_pipeline_banner_cell().load(Ordering::Acquire)

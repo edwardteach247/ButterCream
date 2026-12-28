@@ -696,6 +696,11 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         Store::SettingsIni => return,
     }
     s.sync.record(o.key, value);
+    if matches!(o.key, "dark_edges" | "depth_of_field") {
+        larp_gpu::postfx::notify_live_fx(o.key, value == "1");
+        println!("settings       menu: {} (live) -> {}", o.key, name(o.values[to].1));
+        return;
+    }
     if o.key == "dlss_nr" {
         larp_gpu::dlssnr::set_live_enabled(value == "1");
         println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));

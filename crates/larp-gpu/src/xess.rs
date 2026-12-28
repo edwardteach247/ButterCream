@@ -919,38 +919,6 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
         crate::dlssfg::missed_upscale(Some(title_list));
         return FFX_ERROR;
     }
-    // Optional external Neural Rendering pre-upscale cut (`03-gimzzy e86d422`).
-    if crate::nr::on() {
-        let mut nr_frame = None;
-        crate::list::with_state(title_list, |list, _| {
-            let color_res = crate::dlss::input_resource(list, named[0]);
-            if let Some(colour) = color_res {
-                let legacy = |s: u32| -> u32 {
-                    [(1 << 1, 0x8), (1 << 2, 0x40), (1 << 3, 0x80), (1 << 4, 0x800), (1 << 5, 0x400), (1 << 8, 0x4), (1 << 9, 0x10)]
-                        .iter()
-                        .filter(|(b, _)| s & b != 0)
-                        .fold(0, |a, (_, l)| a | l)
-                };
-                nr_frame = Some(crate::nr::Upscaled {
-                    colour: crate::nr::Input { resource: colour.clone(), state: legacy(states[0]).max(0x40) },
-                    depth: crate::dlss::input_resource(list, named[1]).map(|r| crate::nr::Input {
-                        resource: r.clone(),
-                        state: legacy(states[1]).max(0x40),
-                    }),
-                    motion: crate::dlss::input_resource(list, named[2]).map(|r| crate::nr::Input {
-                        resource: r.clone(),
-                        state: legacy(states[2]).max(0x40),
-                    }),
-                    motion_scale: scale,
-                    depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
-                    reset: title_reset,
-                });
-            }
-        });
-        if let Some(frame) = nr_frame {
-            let _ = crate::nr::before_upscale(title_list, frame);
-        }
-    }
     let mut code = FFX_ERROR;
     let mut ran_list = false;
     crate::list::with_state(title_list, |list, state| {

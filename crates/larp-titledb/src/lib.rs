@@ -208,6 +208,17 @@ pub enum SymbolId {
     RecordQueueLock,
     RecordQueuePut0,
     RecordQueuePut1,
+    // Wave 8.2: `effects.rs` live post-FX hooks, `WL3-M1` `SHADOW_BY_DRAWING`, and `WL3-M2` Arena 4.
+    EffectsDarkEdges,
+    EffectsVignette,
+    EffectsHeatHaze,
+    EffectsDofObject,
+    EffectsAimVignette,
+    EffectsFastVignette,
+    ShadowByDrawingRange,
+    ShadowByDrawingSwitch,
+    Arena4Range0,
+    Arena4Range1,
     // NS3-1.5 / NS3-2.3 sibling (`W23A-5`): pager watch global for `wt-81-ns3-2-vram`.
     PagerWatch,
     // Wave 22 (`W22C-1` AVX-512 software occlusion & `W22A-1` 60k texture-streaming record pool).
@@ -1103,7 +1114,8 @@ pub const RETAIL_1_0_2_1_SYMBOLS: &[SymbolEntry] = &[
         prologue_mask: &[PrologueByte::Wildcard; 4],
         subsystem: Subsystem::Streaming,
     },
-    // NS3-1.5 (`W23A-9(d)` clean-room): 128-task recording ring wait cap sites.
+    // NS3-1.5 (`W23A-9(d)` clean-room): 128-task recording ring wait cap sites
+    // (executable masks verified byte-for-byte against retail `1.0.2.1`).
     SymbolEntry {
         id: SymbolId::RecordQueueCount,
         name: "record_queue_count",
@@ -1115,22 +1127,119 @@ pub const RETAIL_1_0_2_1_SYMBOLS: &[SymbolEntry] = &[
         id: SymbolId::RecordQueueLock,
         name: "record_queue_lock",
         rva: 0x04E9_B640,
-        prologue_mask: &[PrologueByte::Wildcard; 4],
+        prologue_mask: exact_bytes![
+            0xB8, 0x01, 0x00, 0x00, 0x00, 0xF0, 0x0F, 0xC1, 0x41, 0x08, 0x85, 0xC0, 0x0F, 0x85,
+            0x3E, 0x0D, 0x1C, 0xFB, 0xC3
+        ],
         subsystem: Subsystem::Scheduler,
     },
     SymbolEntry {
         id: SymbolId::RecordQueuePut0,
         name: "record_queue_put_0",
         rva: 0x043C_3C77,
-        prologue_mask: &[PrologueByte::Wildcard; 4],
+        prologue_mask: exact_bytes![0xE8, 0xC4, 0x79, 0xAD, 0x00],
         subsystem: Subsystem::Scheduler,
     },
     SymbolEntry {
         id: SymbolId::RecordQueuePut1,
         name: "record_queue_put_1",
         rva: 0x043C_3B41,
-        prologue_mask: &[PrologueByte::Wildcard; 4],
+        prologue_mask: exact_bytes![0xE8, 0xFA, 0x7A, 0xAD, 0x00],
         subsystem: Subsystem::Scheduler,
+    },
+    // Wave 8.2: `effects.rs` live post-FX hooks, `WL3-M1` `SHADOW_BY_DRAWING`, and `WL3-M2` Arena 4
+    // (all executable and `.rdata` masks verified byte-for-byte against retail `1.0.2.1`;
+    // `EffectsDofObject` is a `.data` BSS pointer slot).
+    SymbolEntry {
+        id: SymbolId::EffectsDarkEdges,
+        name: "effects_dark_edges",
+        rva: 0x025F_2A60,
+        prologue_mask: exact_bytes![
+            0x48, 0x81, 0xEC, 0xD8, 0x00, 0x00, 0x00, 0xC5, 0x78, 0x29, 0xBC, 0x24, 0xC0, 0x00,
+            0x00, 0x00
+        ],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::EffectsVignette,
+        name: "effects_vignette",
+        rva: 0x0067_E110,
+        prologue_mask: exact_bytes![
+            0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00, 0xC5, 0xF8, 0x29, 0xBC,
+            0x24, 0x90
+        ],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::EffectsHeatHaze,
+        name: "effects_heat_haze",
+        rva: 0x00AA_1290,
+        prologue_mask: exact_bytes![
+            0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x48, 0x83, 0xC1, 0x44, 0xE8, 0x4F,
+            0x00, 0x00
+        ],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::EffectsDofObject,
+        name: "effects_dof_object",
+        rva: 0x09E2_4E70,
+        prologue_mask: &[PrologueByte::Wildcard; 8],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::EffectsAimVignette,
+        name: "effects_aim_vignette",
+        rva: 0x0049_6AAF,
+        prologue_mask: exact_bytes![0x80, 0x3D, 0xF6, 0x0F, 0x70, 0x07, 0x01, 0x75, 0x27],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::EffectsFastVignette,
+        name: "effects_fast_vignette",
+        rva: 0x0049_6B47,
+        prologue_mask: exact_bytes![
+            0xA8, 0x40, 0x0F, 0x94, 0xC1, 0x08, 0xD9, 0xF6, 0xC1, 0x01, 0x75, 0x43
+        ],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::ShadowByDrawingRange,
+        name: "shadow_by_drawing_range",
+        rva: 0x0106_534F,
+        prologue_mask: exact_bytes![
+            0xB8, 0xC1, 0x00, 0x00, 0x00, 0xB9, 0x21, 0x00, 0x00, 0x00, 0x0F, 0x45, 0xC8, 0x66,
+            0x41, 0xC7, 0x47, 0x12, 0x00, 0x00, 0x66, 0x41, 0x89, 0x4F, 0x14, 0x66, 0x41, 0xC7,
+            0x47, 0x16, 0x00, 0x10
+        ],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::ShadowByDrawingSwitch,
+        name: "shadow_by_drawing_switch",
+        rva: 0x00CB_FE81,
+        prologue_mask: exact_bytes![0x40, 0x88, 0x2D, 0xF8, 0xFC, 0x7D, 0x07],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::Arena4Range0,
+        name: "arena4_range_0",
+        rva: 0x0618_6278,
+        prologue_mask: exact_bytes![
+            0x00, 0x00, 0x20, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x10, 0x00, 0x00,
+            0x00, 0x00
+        ],
+        subsystem: Subsystem::Memory,
+    },
+    SymbolEntry {
+        id: SymbolId::Arena4Range1,
+        name: "arena4_range_1",
+        rva: 0x0618_62C8,
+        prologue_mask: exact_bytes![
+            0x00, 0x00, 0x30, 0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x25, 0x00, 0x00,
+            0x00, 0x00
+        ],
+        subsystem: Subsystem::Memory,
     },
     // NS3-1.5 / NS3-2.3 (`W23A-5`): retail `1.0.2.1` pager watch address for sibling VRAM lane.
     SymbolEntry {
@@ -3248,14 +3357,85 @@ mod tests {
         );
         assert_eq!(ns3_15::RECORD_QUEUE_CAP, 128);
         assert_eq!(ns3_15::RECORD_QUEUE_MAX_WAIT_MS, 10_000);
+        // Verify both 5-byte `call rel32` put-site masks decode cleanly to `RecordQueueLock`.
+        for (id, expected_bytes) in [
+            (SymbolId::RecordQueuePut0, [0xE8u8, 0xC4, 0x79, 0xAD, 0x00]),
+            (SymbolId::RecordQueuePut1, [0xE8u8, 0xFA, 0x7A, 0xAD, 0x00]),
+        ] {
+            let entry = db.get(id).unwrap();
+            assert_eq!(
+                db.verify_prologue_slice(&expected_bytes, entry, None)
+                    .unwrap()
+                    .bytes_checked,
+                5
+            );
+            let disp = i32::from_le_bytes(expected_bytes[1..5].try_into().unwrap());
+            assert_eq!(
+                (entry.rva as usize + 5).wrapping_add_signed(disp as isize),
+                0x04E9_B640
+            );
+        }
+    }
+
+    #[test]
+    fn w82_effects_shadow_and_arena4_symbols_verified() {
+        let db = TitleDb::retail_1_0_2_1();
+        let expected: &[(SymbolId, u32, Subsystem)] = &[
+            (SymbolId::EffectsDarkEdges, 0x025F_2A60, Subsystem::Graphics),
+            (SymbolId::EffectsVignette, 0x0067_E110, Subsystem::Graphics),
+            (SymbolId::EffectsHeatHaze, 0x00AA_1290, Subsystem::Graphics),
+            (SymbolId::EffectsDofObject, 0x09E2_4E70, Subsystem::Graphics),
+            (SymbolId::EffectsAimVignette, 0x0049_6AAF, Subsystem::Graphics),
+            (SymbolId::EffectsFastVignette, 0x0049_6B47, Subsystem::Graphics),
+            (SymbolId::ShadowByDrawingRange, 0x0106_534F, Subsystem::Graphics),
+            (SymbolId::ShadowByDrawingSwitch, 0x00CB_FE81, Subsystem::Graphics),
+            (SymbolId::Arena4Range0, 0x0618_6278, Subsystem::Memory),
+            (SymbolId::Arena4Range1, 0x0618_62C8, Subsystem::Memory),
+        ];
+        for &(id, rva, subsystem) in expected {
+            let entry = db.get(id).expect("Wave 8.2 symbol registered");
+            assert_eq!(entry.rva, rva);
+            assert_eq!(entry.subsystem, subsystem);
+            assert_eq!(db.find_by_rva(rva).unwrap().id, id);
+            assert!(entry.has_verified_prologue());
+        }
+        // Reject mutated opcode byte on executable entries.
+        let sw = db.get(SymbolId::ShadowByDrawingSwitch).unwrap();
+        let sw_bytes = [0x40u8, 0x88, 0x2D, 0xF8, 0xFC, 0x7D, 0x07];
+        assert_eq!(db.verify_prologue_slice(&sw_bytes, sw, None).unwrap().bytes_checked, 7);
+        let mut sw_bad = sw_bytes;
+        sw_bad[0] = 0x90;
+        assert!(matches!(
+            db.verify_prologue_slice(&sw_bad, sw, None),
+            Err(TitleDbError::PrologueMismatch {
+                name: "shadow_by_drawing_switch",
+                offset: 0,
+                ..
+            })
+        ));
+        // Arena 4 `.rdata` size entries verify exact retail pair widths.
+        let a0 = db.get(SymbolId::Arena4Range0).unwrap();
+        let a0_bytes = [
+            0x00u8, 0x00, 0x20, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x10, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        assert_eq!(db.verify_prologue_slice(&a0_bytes, a0, None).unwrap().bytes_checked, 16);
+        let a1 = db.get(SymbolId::Arena4Range1).unwrap();
+        let a1_bytes = [
+            0x00u8, 0x00, 0x30, 0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x25, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        assert_eq!(db.verify_prologue_slice(&a1_bytes, a1, None).unwrap().bytes_checked, 16);
+        // Existing `VIGNETTE_TABLES` entry stays present in `rvadb::hle::screenfx`.
+        assert_eq!(crate::rvadb::hle::screenfx::VIGNETTE_TABLES[0], 0x0765_9A80);
     }
 
     #[test]
     fn all_retail_1_0_2_1_symbols_have_non_empty_prologues() {
-        assert_eq!(RETAIL_1_0_2_1_SYMBOLS.len(), 137);
+        assert_eq!(RETAIL_1_0_2_1_SYMBOLS.len(), 147);
         assert!(
             RETAIL_1_0_2_1_SYMBOLS.iter().all(|s| !s.prologue_mask.is_empty()),
-            "all 137 retail 1.0.2.1 TitleDB entries must carry a non-empty prologue_mask"
+            "all 147 retail 1.0.2.1 TitleDB entries must carry a non-empty prologue_mask"
         );
 
         let db = TitleDb::retail_1_0_2_1();

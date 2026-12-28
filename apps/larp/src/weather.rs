@@ -12,7 +12,8 @@
 //! `DayPattern` tables — no title data tables or asset strings are embedded.
 //!
 //! `LARP_WEATHER_FIX` defaults OFF (opt-in via `LARP_WEATHER_FIX=1` / `on` / `true`,
-//! citing MiniXS RC4 `#668` TDR reports); `LARP_RAIN_FIX` remains independent and ON by default.
+//! citing MiniXS RC4 `#668` TDR reports); `LARP_RAIN_FIX` is independent and also defaults OFF
+//! (opt-in via `LARP_RAIN_FIX=1|on|true|yes`, matching `DROPS_ON` and `SETTINGS_SCHEMA` default `"0"`).
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -1835,16 +1836,22 @@ unsafe fn restore_code_bytes(target: usize, orig: &[u8]) {
     }
 }
 
-/// universal rain fix (`LARP_RAIN_FIX`) in the mapped image at `base` (`size` bytes).
+/// Parses `LARP_RAIN_FIX` (`Q-0.6`): defaults OFF to match `DROPS_ON` and `SETTINGS_SCHEMA` (`"0"`).
+#[inline]
+fn rain_fix_enabled(raw: Option<&str>) -> bool {
+    parse_enabled(raw)
+}
+
+/// universal rain fix (`LARP_RAIN_FIX`, opt-in) in the mapped image at `base` (`size` bytes).
 /// Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize, size: usize) {
     let weather_on = env_enabled("LARP_WEATHER_FIX");
-    let rain_on = !env_disabled("LARP_RAIN_FIX");
+    let rain_on = rain_fix_enabled(std::env::var("LARP_RAIN_FIX").ok().as_deref());
     if !weather_on {
         tracing::info!("weather: fix off by default (set LARP_WEATHER_FIX=1 to enable)");
     }
     if !rain_on {
-        tracing::info!("weather: rain fix off (LARP_RAIN_FIX)");
+        tracing::info!("weather: rain fix off by default (set LARP_RAIN_FIX=1 to enable)");
     }
     if !weather_on && !rain_on {
         return;
@@ -1858,13 +1865,10 @@ pub fn install(blake3_hex: &str, base: usize, size: usize) {
         let c = w.rain_check;
         if image_bytes_match(base, size, c.rva, c.old) {
             RAIN_ON.store(true, Ordering::Relaxed);
-            // `Q-0.6` falling-rain `Drops` strength stays strictly behind explicit opt-in `LARP_RAIN_FIX=1|on|true|yes`.
-            if env_enabled("LARP_RAIN_FIX") {
-                DROPS_ON.store(true, Ordering::Relaxed);
-                tracing::info!("weather: Q-0.6 falling-rain Drops strength armed (explicit LARP_RAIN_FIX=1)");
-            }
+            // `Q-0.6` falling-rain `Drops` strength stays aligned with explicit opt-in `LARP_RAIN_FIX=1|on|true|yes`.
+            DROPS_ON.store(true, Ordering::Relaxed);
             tracing::info!(
-                "weather: rain fix armed (bytes at title+{:#x} as expected; LARP_RAIN_FIX=0 turns it off)",
+                "weather: rain fix & Q-0.6 falling-rain Drops strength armed (bytes at title+{:#x}; explicit LARP_RAIN_FIX=1)",
                 c.rva
             );
         } else {
@@ -2023,6 +2027,15 @@ mod tests {
         assert!(!parse_enabled(Some("")));
         assert!(!parse_enabled(Some("0")));
         assert!(!parse_enabled(Some("off")));
+        assert!(!rain_fix_enabled(None));
+        assert!(!rain_fix_enabled(Some("")));
+        assert!(!rain_fix_enabled(Some("0")));
+        assert!(!rain_fix_enabled(Some("off")));
+        assert!(!rain_fix_enabled(Some("false")));
+        assert!(rain_fix_enabled(Some("1")));
+        assert!(rain_fix_enabled(Some("on")));
+        assert!(rain_fix_enabled(Some("true")));
+        assert!(rain_fix_enabled(Some("YES")));
         assert!(parse_enabled(Some("1")));
         assert!(parse_enabled(Some("on")));
         assert!(parse_enabled(Some("true")));
