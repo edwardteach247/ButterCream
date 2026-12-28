@@ -23436,18 +23436,21 @@ impl Host {
         let t_drain = prof.map(|t| t.elapsed());
         let mut due = crate::texevents::due();
         let due_n = due.len();
-        // Wave D.3: coalesce `drained.mirrors` + `due` into ONE `mirror_batch` pass
-        // (1 `FREED`/`REGISTRY`/`HELD` lock round instead of 2, parallelized >=16).
+        // `mirrors` (`drained.mirrors`) are newly-written descriptor records (`key != prev_made`),
+        // so `mirror_batch` (`again = false`) is valid. `due` (`texevents::due()`) holds slots
+        // whose `prev_made` STILL equals `key` (mip-handle `T1 -> T2` upgrades restored by
+        // `restore_batch_pending`); running them with `again = false` hits `BatchClaim::Reverted`
+        // / `!again && prev_made == key`, dropping the hold while leaving stale `T1` rendered and
+        // pinned forever in `texevents::REGISTRY` (`by_handle` + `by_address`). Always flip `due`
+        // through `remake_batch` / `remake(By::Drain)` (`again = true`).
         let d_mirrors = {
             let _z = larp_tracy::zone!("texture_send: mirrors_due");
             let t_m0 = prof.map(|_| std::time::Instant::now());
-            if !mirrors.is_empty() || !due.is_empty() {
-                let began = (!due.is_empty()).then(std::time::Instant::now);
-                if due.len() >= 8 {
-                    due.sort_unstable();
-                    due.dedup();
-                }
-                let run_mirrors = |handles: &[u64]| {
+            let mut due_elapsed = None;
+            dispatch_mirrors_and_due(
+                &mut mirrors,
+                &mut due,
+                |handles| {
                     if batch_mirrors_on() && handles.len() >= 8 {
                         crate::descriptor::mirror_batch(handles);
                     } else if handles.len() >= 64 {
@@ -23458,27 +23461,27 @@ impl Host {
                             crate::descriptor::mirror_now(handle);
                         }
                     }
-                };
-                if mirrors.is_empty() {
-                    run_mirrors(&due);
-                } else if due.is_empty() {
-                    if mirrors.len() >= 16 {
-                        mirrors.sort_unstable();
-                        mirrors.dedup();
+                },
+                |handles| {
+                    let began = std::time::Instant::now();
+                    if batch_mirrors_on() && handles.len() >= 8 {
+                        crate::descriptor::remake_batch(handles);
+                    } else if handles.len() >= 64 {
+                        run_parallel_handles(handles, |handle| {
+                            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
+                        });
+                    } else {
+                        let _retire_batch = (handles.len() >= 8).then(crate::descriptor::host::batch_retire_guard);
+                        for &handle in handles {
+                            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
+                        }
                     }
-                    run_mirrors(&mirrors);
-                } else {
-                    mirrors.extend_from_slice(&due);
-                    mirrors.sort_unstable();
-                    mirrors.dedup();
-                    run_mirrors(&mirrors);
-                }
-                if !due.is_empty() {
-                    crate::texevents::tried_batch(&due);
-                    if let Some(b) = began {
-                        crate::texevents::flips_took(b.elapsed().as_micros() as u64);
-                    }
-                }
+                    crate::texevents::tried_batch(handles);
+                    due_elapsed = Some(began.elapsed().as_micros() as u64);
+                },
+            );
+            if let Some(us) = due_elapsed {
+                crate::texevents::flips_took(us);
             }
             t_m0.map_or(std::time::Duration::ZERO, |t| t.elapsed())
         };
@@ -47330,6 +47333,30 @@ const fn should_encode_mips_inline(sync_only: bool, encoder_alive: bool) -> bool
     sync_only || !encoder_alive
 }
 
+/// Dispatches newly-written descriptor `mirrors` with `run_mirrors` (`again = false`)
+/// and held-flip `due` slots strictly with `run_remakes` (`again = true`).
+fn dispatch_mirrors_and_due(
+    mirrors: &mut Vec<u64>,
+    due: &mut Vec<u64>,
+    mut run_mirrors: impl FnMut(&[u64]),
+    mut run_remakes: impl FnMut(&[u64]),
+) {
+    if !mirrors.is_empty() {
+        if mirrors.len() >= 16 {
+            mirrors.sort_unstable();
+            mirrors.dedup();
+        }
+        run_mirrors(mirrors);
+    }
+    if !due.is_empty() {
+        if due.len() >= 8 {
+            due.sort_unstable();
+            due.dedup();
+        }
+        run_remakes(due);
+    }
+}
+
 #[cfg(test)]
 mod mips_encode_dispatch_tests {
     use super::{should_encode_mips_inline, should_wake_mips_encoder};
@@ -47386,5 +47413,35 @@ mod mips_encode_dispatch_tests {
         assert!(fg_requested(2, 0));
         assert!(fg_requested(1, 1));
         assert!(fg_requested(0, 2));
+    }
+
+    #[test]
+    fn dispatch_mirrors_and_due_never_routes_due_through_mirror_again_false() {
+        use super::dispatch_mirrors_and_due;
+        let mut mirrors = vec![0x30u64, 0x10, 0x20];
+        let mut due = vec![0x50u64, 0x10, 0x40, 0x10, 0x60, 0x70, 0x80, 0x90];
+        let mut mirrored = Vec::new();
+        let mut remade = Vec::new();
+        dispatch_mirrors_and_due(
+            &mut mirrors,
+            &mut due,
+            |h| mirrored.extend_from_slice(h),
+            |h| remade.extend_from_slice(h),
+        );
+        assert_eq!(mirrored, vec![0x30, 0x10, 0x20]);
+        assert_eq!(remade, vec![0x10, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90]);
+
+        let mut empty_m = Vec::new();
+        let mut one_due = vec![0xabc];
+        let mut mirrored2 = Vec::new();
+        let mut remade2 = Vec::new();
+        dispatch_mirrors_and_due(
+            &mut empty_m,
+            &mut one_due,
+            |h| mirrored2.extend_from_slice(h),
+            |h| remade2.extend_from_slice(h),
+        );
+        assert!(mirrored2.is_empty());
+        assert_eq!(remade2, vec![0xabc]);
     }
 }
