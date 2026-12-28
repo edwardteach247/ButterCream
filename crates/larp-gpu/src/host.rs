@@ -42,7 +42,6 @@ mod retirebuckets;
 pub(crate) mod sendprep;
 pub(crate) mod shader_ab;
 pub(crate) mod vblanks;
-pub mod workgraphs;
 pub(crate) use neutral::make_neutral_texture;
 
 /// Reads a D3D12 fence's completed value, returning `0` when the device is removed
@@ -7992,8 +7991,7 @@ fn create() -> windows::core::Result<Host> {
                 && !on_wine()
                 && is_rdna4_device(crate::vendor::device()),
         );
-        // W2 / V3-6.3: publish NVIDIA Blackwell detection before shader translation
-        // and initialize D3D12 Work Graphs 1.0 (+ Tier 1.1 Mesh Nodes) when supported.
+        // W2 / V3-6.3: publish NVIDIA Blackwell detection before shader translation.
         let chosen_name = CHOSEN_ADAPTER
             .get()
             .map(|(name, _)| name.as_str())
@@ -8003,7 +8001,6 @@ fn create() -> windows::core::Result<Host> {
             && crate::vendor::classify_nvidia(chosen_name, crate::vendor::device())
                 == crate::vendor::NvidiaArch::Blackwell;
         larp_shader::emit::set_host_blackwell(is_blackwell);
-        workgraphs::init(&device, is_blackwell);
         // Switch off D3D12's background shader re-compilation threads unless opted in.
         crate::background::at_device(&device);
         // Shader Model 6.10 triangle position fetch probe (preview or GA).
@@ -9798,8 +9795,8 @@ fn return_card_const_slab(slab: ID3D12Resource) -> Option<ID3D12Resource> {
         .give(slab)
 }
 
-/// Work of another API's (e.g. Vulkan neural rendering, `crate::nr`) to run on a
-/// host command queue immediately after a cut command list (`crate::list::cut_for_queue`).
+/// External queue job to run on a host command queue immediately after a cut
+/// command list (`crate::list::cut_for_queue`).
 pub(crate) type QueueJob = Box<dyn FnOnce(&ID3D12CommandQueue) + Send>;
 
 const COLD_AWAY: u64 = 1 << 0;
@@ -30541,12 +30538,10 @@ impl Host {
                 if write_mark {
                     ends.push(lists.len());
                 }
-                if let Some(job) = job {
-                    if late {
-                        jobs.push((lists.len(), job));
-                    } else {
-                        crate::nr::dropped();
-                    }
+                if let Some(job) = job
+                    && late
+                {
+                    jobs.push((lists.len(), job));
                 }
             } else {
                 let _cmp_ends_at_write = self.submit_compute_run(
@@ -36380,8 +36375,8 @@ impl HostList {
         self.ends_at_write.load(Ordering::Relaxed)
     }
 
-    /// Work of another API's (e.g. `crate::nr`) to run on the host queue right
-    /// after this list (`crate::list::cut_for_queue`).
+    /// External queue job to run on the host queue right after this list
+    /// (`crate::list::cut_for_queue`).
     pub(crate) fn set_queue_job(&self, job: QueueJob) {
         self.cold_lock().queue_job = Some(job);
         self.has_queue_job.store(true, Ordering::Release);
@@ -41148,7 +41143,6 @@ impl Meter {
             }
             late_line(frames);
             crate::mesh_rest::line(frames);
-            workgraphs::log_line(frames);
             #[cfg(feature = "diagnostics")]
             crate::queues::line(frames);
             #[cfg(feature = "diagnostics")]
@@ -46497,12 +46491,10 @@ impl Host {
         if late && (ends_at_write || has_job) {
             ends.push(lists.len());
         }
-        if let Some(job) = job {
-            if late {
-                jobs.push((lists.len(), job));
-            } else {
-                crate::nr::dropped();
-            }
+        if let Some(job) = job
+            && late
+        {
+            jobs.push((lists.len(), job));
         }
         ends_at_write
     }
