@@ -44,7 +44,6 @@ pub fn scoped_digest(name: &str) -> Option<[u8; 32]> {
 /// hash only switches that are set and non-empty in the environment, so adding a
 /// new default-OFF switch here never invalidates existing caches.
 pub const SWITCHES: &[&str] = &[
-    "LARP_ALLOW_DXC_FALLBACK",
     "LARP_AMD_CBV_RAW_LOAD",
     "LARP_AMD_NATIVE_FLOAT",
     "LARP_AUTO_BVH_LIFT",
@@ -63,8 +62,6 @@ pub const SWITCHES: &[&str] = &[
     "LARP_DIFFUSE_GUARD",
     "LARP_DIRECT_CBV",
     "LARP_DIRECT_SM66_BINDLESS",
-    "LARP_DXC_OPT",
-    "LARP_DXC_POST_REMAT",
     "LARP_DXIL_REVERT",
     "LARP_E3_DEMAND_SINK",
     "LARP_E3_MESH_FOLD_DYN",

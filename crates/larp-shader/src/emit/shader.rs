@@ -1606,28 +1606,6 @@ impl Shader {
                     self.m.verify_after("split_joins");
                 }
             }
-            // `V4-C5` (`LARP_DXC_POST_REMAT`): `IDxcOptimizer` runs after `Module::write()`
-            // (write-only bitcode) and after Rust `sink_and_rematerialize()`, so run a
-            // non-hoisting, non-CSE algebraic/CFG simplification stage before pressure
-            // estimation and remat. Omitting `DEAD` from `pre` skips the late
-            // `sink_to_lca`/`loop_prefetch`/`remat` hooks inside `optimise_with`; bracket
-            // with `optimise_cleanup(DEAD)` instead.
-            if !super::structured_exits_here()
-                && super::dxc_opt::post_remat_enabled()
-                && super::dxc_opt::active()
-                && passes & (super::bitcode::opt::DEAD | super::bitcode::opt::REUSE)
-                    == (super::bitcode::opt::DEAD | super::bitcode::opt::REUSE)
-            {
-                let pre = pre_remat_passes(passes);
-                if pre != 0 {
-                    self.m.optimise_cleanup(super::bitcode::opt::DEAD);
-                    self.m.scrub_detached_calls();
-                    let _ = self.m.optimise_with(pre, &ctx);
-                    self.m.optimise_cleanup(super::bitcode::opt::DEAD);
-                    self.m.scrub_detached_calls();
-                    self.m.verify_after("pre_remat_simplify");
-                }
-            }
             opt_summary = self
                 .m
                 .optimise_with_placement(passes, &ctx, self.should_place_shared());
@@ -2267,80 +2245,35 @@ impl Shader {
 
         // Entry properties: shader flags (tag 0), geometry state (1),
         // thread-group size (4), wave size (11).
-        // Decide `dxc_mode` BEFORE constructing `flags_md` and calling `self.m.write()`
-        // (`V7-D2a` / `V7-D2b`):
-        // - `SkipPostRemat` and `RustFinalize` run `opt::rust_dxil_finalize()` in pure Rust
-        //   (ADCE + GlobalDCE + dead `dx.resources` pruning + exact `SFI0` flags), keeping
-        //   a single `self.m.write()` and bypassing `dxcompiler.dll` completely.
-        // - Legacy `IDxcOptimizer` modes and `LARP_RUST_FINALIZE=0` (`RustPreRematEmit`)
-        //   omit instruction-derived flags before running `-hlsl-dxilfinalize` so DXC
-        //   recomputes post-optimization flags, keeping `UseNativeLowPrecision` (`1 << 23`).
-        const DXC_DERIVABLE_FLAGS: u64 = flags::RAW_BUFFERS
-            | flags::DOUBLES
-            | flags::TYPED_UAV_LOADS
-            | flags::ROVS
-            | flags::WAVE_OPS
-            | flags::INT64
-            | flags::BARYCENTRICS
-            | (1 << 5)
-            | flags::RAYTRACING_TIER_1_1
-            | flags::ATOMIC_TYPED64
-            | flags::ATOMIC_HEAP64
-            | flags::RESOURCE_HEAP
-            | flags::SAMPLER_HEAP;
-        let dxc_active = super::dxc_opt::active();
-        let dxc_mode = super::dxc_opt::select_mode(
-            opt_summary.used_sink_remat,
-            opt_summary.has_rt_proceed,
-            opt_summary.est_vgprs,
-            super::dxc_opt::post_remat_policy(),
+        // Pure-Rust finalization (`opt::rust_dxil_finalize()`) handles ADCE + GlobalDCE +
+        // dead `dx.resources` pruning + exact `SFI0` flags in a single `self.m.write()`.
+        let report = self.m.rust_dxil_finalize(
+            self.flags,
+            self.pixel,
+            compute,
+            has_stencil_ref,
+            has_bary_input,
         );
-        let use_rust_finalize = matches!(
-            dxc_mode,
-            super::dxc_opt::DxcOptMode::SkipPostRemat | super::dxc_opt::DxcOptMode::RustFinalize
-        );
-        let will_try_dxc = dxc_active && !use_rust_finalize;
-        let pre_finalize_flags = self.flags;
-        let mut atomic_groupshared64 = false;
-        if use_rust_finalize {
-            let report = self.m.rust_dxil_finalize(
-                self.flags,
-                self.pixel,
-                compute,
-                has_stencil_ref,
-                has_bary_input,
-            );
-            self.flags = report.flags;
-            atomic_groupshared64 = report.atomic_groupshared64;
-            if !report.pruned_bindings.is_empty() {
-                bindings.retain(|b| {
-                    !report
-                        .pruned_bindings
-                        .contains(&(b.kind as u8, b.space, b.register))
-                });
-                // Clear `resources` if `rust_dxil_finalize` removed all 4 resource classes.
-                if bindings.is_empty() {
-                    resources = None;
-                }
-            }
-            super::dxc_opt::note_rust_finalized();
-            if dxc_active && pre_finalize_flags != (pre_finalize_flags & !DXC_DERIVABLE_FLAGS) {
-                super::dxc_opt::note_double_write_saved();
+        self.flags = report.flags;
+        let atomic_groupshared64 = report.atomic_groupshared64;
+        if !report.pruned_bindings.is_empty() {
+            bindings.retain(|b| {
+                !report
+                    .pruned_bindings
+                    .contains(&(b.kind as u8, b.space, b.register))
+            });
+            // Clear `resources` if `rust_dxil_finalize` removed all 4 resource classes.
+            if bindings.is_empty() {
+                resources = None;
             }
         }
-        let initial_flags = if will_try_dxc {
-            self.flags & !DXC_DERIVABLE_FLAGS
-        } else {
-            self.flags
-        };
+        super::dxc_opt::note_rust_finalized();
         let mut props = Vec::new();
-        let mut flags_md: Option<Md> = None;
         if self.flags != 0 {
             props.push(i32c(&mut self, 0));
             let i64t = self.m.int(64);
-            let f = self.m.int_const(i64t, initial_flags as i64);
+            let f = self.m.int_const(i64t, self.flags as i64);
             let md = self.m.md_value(f);
-            flags_md = Some(md);
             props.push(md);
         }
         if let Some(g) = self.geometry {
@@ -2419,32 +2352,9 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
-        let mut bitcode = self.m.write();
+        let bitcode = self.m.write();
         let sm_word = kind << 16 | (0x60 | sm_minor);
         let dxil_ver = 0x100u32 | sm_minor;
-        let mut dxil_header = [0u8; 24];
-        dxil_header[0..4].copy_from_slice(&sm_word.to_le_bytes());
-        dxil_header[8..12].copy_from_slice(b"DXIL");
-        dxil_header[12..16].copy_from_slice(&dxil_ver.to_le_bytes());
-        dxil_header[16..20].copy_from_slice(&16u32.to_le_bytes());
-        let mut reflected_sfi0 = None;
-        if will_try_dxc {
-            if let Some((opt_bc, sfi0)) =
-                super::dxc_opt::optimize_with_sfi0_mode(&bitcode, &dxil_header, dxc_mode)
-                && sfi0.is_some()
-            {
-                bitcode = opt_bc;
-                reflected_sfi0 = sfi0;
-            } else if initial_flags != self.flags
-                && let Some(md) = flags_md
-            {
-                // Fail-closed fallback: restore original pre-DXC shader flags.
-                let i64t = self.m.int(64);
-                let f = self.m.int_const(i64t, self.flags as i64);
-                self.m.set_md_value(md, f);
-                bitcode = self.m.write();
-            }
-        }
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend(sm_word.to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
@@ -2454,8 +2364,7 @@ impl Shader {
         dxil.extend((bitcode.len() as u32).to_le_bytes());
         dxil.extend(&bitcode);
 
-        let features = reflected_sfi0
-            .unwrap_or_else(|| super::dxc_opt::sfi0_from_flags(self.flags, atomic_groupshared64));
+        let features = super::dxc_opt::sfi0_from_flags(self.flags, atomic_groupshared64);
         let sfi0 = features.to_le_bytes();
         let isg1 = program_signature(&self.inputs, true);
         let osg1 = program_signature(&self.outputs, false);
@@ -2545,24 +2454,6 @@ impl Shader {
         }
         Some(self.m.md_node(list))
     }
-}
-
-/// Non-hoisting, non-CSE algebraic and CFG simplification subset run ahead of
-/// `Module::optimise_with` when `LARP_DXC_POST_REMAT` is enabled (`V4-C5`).
-/// Excludes `DEAD` (so `optimise_with` skips late sinking/prefetch/remat hooks;
-/// callers bracket with `optimise_cleanup(DEAD)`) and excludes `REUSE`/`FIXED`/
-/// `LOADS`/`WIDE`/`DOM_LOADS`/`LICM`/`D2`/`JUMPS`/`TAILS`/`RAYQ`.
-fn pre_remat_passes(passes: u32) -> u32 {
-    use super::bitcode::opt;
-    passes
-        & (opt::FOLD
-            | opt::FACTS
-            | opt::INT_RANGE
-            | opt::IDIOMS
-            | opt::GUARDS
-            | opt::GUARDED_FACTS
-            | opt::FINITE_MUL
-            | opt::FPCLASS)
 }
 
 /// A per-vertex fetch can make a packed float constant during lowering
@@ -2863,94 +2754,6 @@ mod tests {
                 });
             }
         }
-        // Verify `DxcOptMode::PostRemat` omits `-early-cse` so IDxcOptimizer never undoes remat.
-        let post_remat_passes = crate::emit::dxc_opt::DxcOptMode::PostRemat.pass_names();
-        assert!(
-            !post_remat_passes.iter().any(|&p| p.contains("early-cse")),
-            "DxcOptMode::PostRemat must omit -early-cse"
-        );
-    }
-
-    #[test]
-    fn pre_remat_passes_mask_excludes_hoisting_cse_and_late_hooks() {
-        use crate::emit::bitcode::opt;
-        use crate::emit::validator::Validator;
-        let pre = pre_remat_passes(opt::ALL | opt::GUARDED_FACTS);
-        for req in [
-            opt::FOLD,
-            opt::FACTS,
-            opt::INT_RANGE,
-            opt::IDIOMS,
-            opt::GUARDS,
-            opt::GUARDED_FACTS,
-            opt::FINITE_MUL,
-            opt::FPCLASS,
-        ] {
-            assert_ne!(pre & req, 0, "pre_remat_passes must keep {req:#x}");
-        }
-        for forbid in [
-            opt::DEAD,
-            opt::REUSE,
-            opt::LOADS,
-            opt::FIXED,
-            opt::WIDE,
-            opt::DOM_LOADS,
-            opt::D2,
-            opt::JUMPS,
-            opt::TAILS,
-            opt::LICM,
-            opt::RAYQ,
-        ] {
-            assert_eq!(pre & forbid, 0, "pre_remat_passes must exclude {forbid:#x}");
-        }
-
-        // Exercise the bracketed pre-remat stage before `finish()` and validate output.
-        let mut s = Shader::new(false);
-        s.threads = Some([64, 1, 1]);
-        let b = s.entry;
-        let h_srv = s.root_srv_handle(0);
-        let h_uav = s.root_uav_handle(1);
-        let (zero, undef, four, mask) = (
-            s.m.i32(0),
-            s.m.undef(s.t.i32),
-            s.m.i32(4),
-            s.m.i8(1),
-        );
-        let i32t = s.t.i32;
-        let res_i32 = s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
-        let ld = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_i32, 139, &[h_srv, zero, undef, mask, four]);
-        let x = s.m.extract(b, ld, 0);
-        let x_plus_0 = s.m.bin(b, Bin::Add, x, zero);
-        let one = s.m.i32(1);
-        let y = s.m.bin(b, Bin::Add, x_plus_0, one);
-        let voidt = s.t.void;
-        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, zero, undef, y, undef, undef, undef, mask, four]);
-        s.m.terminate(b, Term::Ret);
-        let ctx = opt::OptContext { is_compute: true, threads: s.threads, host_wave: 32, ..Default::default() };
-        s.m.optimise_cleanup(opt::DEAD);
-        s.m.scrub_detached_calls();
-        let _ = s.m.optimise_with(pre, &ctx);
-        s.m.optimise_cleanup(opt::DEAD);
-        s.m.scrub_detached_calls();
-        s.m.verify_after("pre_remat_simplify");
-        let mut container = s.finish();
-        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
-            v.validate(&mut container).expect("pre-remat simplified shader failed dxil.dll validation");
-        }
-
-        // Regression test: an unused handle call dropped by `optimise_cleanup(DEAD)` compacts
-        // `Module::funcs`; `scrub_detached_calls()` must prevent stale-index panics in the
-        // subsequent `optimise_with()` (`wave_uniform_set` / `fold_uniform_wave_reads`).
-        let mut dead = Shader::new(false);
-        dead.threads = Some([1, 1, 1]);
-        let _unused_handle = dead.root_uav_handle(0);
-        dead.m.terminate(dead.entry, Term::Ret);
-        dead.m.optimise_cleanup(opt::DEAD);
-        dead.m.scrub_detached_calls();
-        let _ = dead.m.optimise_with(pre, &opt::OptContext { is_compute: true, ..Default::default() });
-        dead.m.optimise_cleanup(opt::DEAD);
-        dead.m.scrub_detached_calls();
-        let _ = dead.finish();
     }
 
     #[test]
@@ -3654,7 +3457,7 @@ mod wave64_min_lanes_gate {
     use super::*;
     use super::super::bitcode::{Bin, Term};
     use super::super::by_hash::{Rule, tune_table};
-    use super::super::dxc_opt::{self, DxcOptMode, PostRematPolicy};
+    use super::super::dxc_opt::{self, DxcOptMode};
     use super::super::lower::TEST_HOST_WAVE32;
     use super::super::validator::Validator;
     use crate::dxbc::{Container, FourCC, u32_at};
@@ -3912,40 +3715,19 @@ mod wave64_min_lanes_gate {
 
     #[test]
     fn rust_finalize_emits_valid_sfi0_psv0_and_extra_srv_space4_without_dxc() {
-        // Exhaustively verify every non-`LARP_RUST_FINALIZE=0` combination selects pure-Rust
-        // finalization (never invoking `dxcompiler.dll` pass pipelines).
-        dxc_opt::with_rust_dxc_opt(true, || {
-            dxc_opt::with_rust_finalize(true, || {
-                for used_remat in [false, true] {
-                    for has_rt in [false, true] {
-                        for vgprs in [0usize, 32, 64, 128] {
-                            for policy in [
-                                PostRematPolicy::Off,
-                                PostRematPolicy::Cleanup,
-                                PostRematPolicy::Strict,
-                            ] {
-                                let mode = dxc_opt::select_mode(used_remat, has_rt, vgprs, policy);
-                                let expected = if used_remat {
-                                    DxcOptMode::SkipPostRemat
-                                } else {
-                                    DxcOptMode::RustFinalize
-                                };
-                                assert_eq!(mode, expected);
-                                assert!(mode.pass_names().is_empty());
-                            }
-                        }
-                    }
-                }
-            });
-        });
-        assert!(
-            dxc_opt::optimize_with_sfi0_mode(b"BC\xC0\xDE", &[0; 24], DxcOptMode::RustFinalize)
-                .is_none()
-        );
-        assert!(
-            dxc_opt::optimize_with_sfi0_mode(b"BC\xC0\xDE", &[0; 24], DxcOptMode::SkipPostRemat)
-                .is_none()
-        );
+        // Pure-Rust finalization is unconditional post-NS3-5.1 (zero `dxcompiler.dll` fallback).
+        assert!(!dxc_opt::enabled());
+        assert!(!dxc_opt::active());
+        for used_remat in [false, true] {
+            let mode = dxc_opt::select_mode(used_remat);
+            let expected = if used_remat {
+                DxcOptMode::SkipPostRemat
+            } else {
+                DxcOptMode::RustFinalize
+            };
+            assert_eq!(mode, expected);
+            assert!(mode.pass_names().is_empty());
+        }
 
         let before = dxc_opt::finalize_stats();
         let mut s = build_wave64_cs(6, [64, 1, 1], true);
@@ -3955,14 +3737,7 @@ mod wave64_min_lanes_gate {
         });
         let after = dxc_opt::finalize_stats();
         assert!(after.0 > before.0, "rust_finalized must increment ({} -> {})", before.0, after.0);
-        if dxc_opt::active() {
-            assert!(
-                after.2 > before.2,
-                "double_write_saved must increment when dxc active ({} -> {})",
-                before.2,
-                after.2
-            );
-        }
+        assert_eq!(after.1, before.1, "dxc_fallback must stay 0");
 
         let c = Container::parse(&dxil).expect("parse DXBC");
         let sfi0 = c.part(FourCC(*b"SFI0")).expect("SFI0 missing").data;

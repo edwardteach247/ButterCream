@@ -478,20 +478,41 @@ pub fn wave_scans() -> bool {
     explicit.unwrap_or_else(|| host_nvidia() && host_uses_wave32())
 }
 
+static DIRECT_SM66_BINDLESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static DIRECT_SM66_BINDLESS_SET: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Latches whether the live host adapter supports SM 6.6 direct bindless
+/// (`ResourceDescriptorHeap` / `SamplerDescriptorHeap`). Defaults fail-closed
+/// to `false`; explicit `LARP_DIRECT_SM66_BINDLESS=1` still requires this latch
+/// to be `true` once the host has probed the adapter (preserving offline tests).
+pub fn set_direct_sm66_bindless(on: bool) {
+    DIRECT_SM66_BINDLESS.store(on, std::sync::atomic::Ordering::Relaxed);
+    DIRECT_SM66_BINDLESS_SET.store(true, std::sync::atomic::Ordering::Release);
+}
+
 /// `LARP_DIRECT_SM66_BINDLESS` (`FN2-SHD.4`): emit direct SM 6.6
 /// `ResourceDescriptorHeap[idx]` / `SamplerDescriptorHeap[idx]` (`dx.op.createHandleFromHeap`)
 /// and cross-vendor promoted root CBVs through the pure [`target_ir::TargetEmitter`] seam,
 /// bypassing `SLOT_TABLES` (`t252`) and `IndirectionTable` indirection loads.
-/// Default OFF until paired with `FN2-GFX.3`'s live 1:1 root-signature flip.
+/// Default OFF until paired with `FN2-GFX.3`'s live 1:1 root-signature flip;
+/// `!sm66` adapters stay fail-closed via [`set_direct_sm66_bindless`].
 pub fn direct_sm66_bindless() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_DIRECT_SM66_BINDLESS.get() {
         return on;
     }
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    ASKED
-        .get_or_init(|| switch_word(std::env::var("LARP_DIRECT_SM66_BINDLESS").ok().as_deref()))
-        .unwrap_or(false)
+    match *ASKED.get_or_init(|| {
+        switch_word(std::env::var("LARP_DIRECT_SM66_BINDLESS").ok().as_deref())
+    }) {
+        Some(true) => {
+            !DIRECT_SM66_BINDLESS_SET.load(std::sync::atomic::Ordering::Acquire)
+                || DIRECT_SM66_BINDLESS.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        Some(false) | None => false,
+    }
 }
 
 /// `LARP_PACK_COMPUTE_GROUPS` (`WL3-D1.1` / `NS3-7.3`): pack `2` or `4` single-wave
@@ -2849,13 +2870,6 @@ fn emit_forms_inner(
                 return paired.map(|(shader, _)| shader);
             }
         }
-        // Opt-in wave64->wave32 register-doubling fold (`LARP_WAVE_FOLDED=1`, G7 GIMZZY).
-        // Off by default because broad folding doubles register pressure and can drop FPS.
-        if crate::fold::enabled()
-            && let Ok(shader) = folded(c, native)
-        {
-            return Ok(shader);
-        }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs. Where the
         // wave operations are the allocation idiom ([`lower::wave_local`])
@@ -3056,7 +3070,7 @@ fn emit_forms_inner(
         }
         // True last-resort fallback before leaving a wave64 compute program at 64 lanes
         // (which fails `CreateComputePipelineState` with `E_INVALIDARG` on 32-lane hosts):
-        // try exact wave64->wave32 folding unless `LARP_WAVE_FOLDED=0`.
+        // try exact wave64->wave32 folding as a last resort.
         if crate::fold::last_resort()
             && let Ok(shader) = folded(c, native)
         {
