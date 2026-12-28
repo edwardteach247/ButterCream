@@ -2357,7 +2357,7 @@ mod tests {
                     let base_item = items_addr as *mut [u8; 16];
                     for j in 0..PER_PRODUCER {
                         let idx = pid * PER_PRODUCER + j;
-                        let item = unsafe { base_item.add(idx).cast::<u8>() };
+                        let item = base_item.add(idx).cast::<u8>();
                         recomp_mpmc_priority_push(q, item);
                     }
                 }));
@@ -2371,7 +2371,7 @@ mod tests {
                     while popped.load(Acquire) < TOTAL {
                         let ptr = recomp_mpmc_priority_pop(p);
                         if ptr != 0 {
-                            let id = unsafe { (ptr as *const u32).read_unaligned() } as usize;
+                            let id = (ptr as *const u32).read_unaligned() as usize;
                             assert!(id < TOTAL, "out-of-range item id {id}");
                             assert_eq!(
                                 seen[id].fetch_add(1, Relaxed),

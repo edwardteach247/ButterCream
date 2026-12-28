@@ -390,6 +390,8 @@ impl LfTaskRing {
         self.pop_waiters.0.fetch_sub(1, Ordering::Relaxed);
     }
 
+    /// Returns `true` when it parked on `WaitOnAddress`, or `false` when state
+    /// changed before sleeping.
     #[cold]
     #[inline(never)]
     fn wait_for_light_or_work<L>(
@@ -400,7 +402,8 @@ impl LfTaskRing {
         task: u64,
         timeout_ms: u32,
         is_light_wait: &mut L,
-    ) where
+    ) -> bool
+    where
         L: FnMut(u64) -> bool,
     {
         let epoch = self.pop_epoch.0.load(Ordering::Acquire);
@@ -412,8 +415,10 @@ impl LfTaskRing {
             self.occ_mask[2].0.load(Ordering::Acquire),
             self.occ_mask[3].0.load(Ordering::Acquire),
         ];
+        // Do NOT treat `null_sentinels != 0` as changed here: end-of-row sentinels
+        // stay queued until `occ_mask == 0`, so checking them caused all idle workers
+        // waiting on P15/A1 to busy-spin hammering `pop_waiters` (16.2% CPU in uProf!).
         let changed = cur_masks != prev_masks
-            || self.null_sentinels.0.load(Ordering::Acquire) != 0
             || self.slots[slot].seq.load(Ordering::Acquire) != expected_seq
             || !is_light_wait(task);
         if !changed {
@@ -422,6 +427,7 @@ impl LfTaskRing {
             std::hint::spin_loop();
         }
         self.pop_waiters.0.fetch_sub(1, Ordering::Relaxed);
+        !changed
     }
 
     #[cold]
@@ -1719,5 +1725,31 @@ mod tests {
         );
         assert_eq!(immediate, 0x4000);
         assert_eq!(ring.pop_with(60, |_| true), 0x4030);
+
+        // 5. End-of-row null sentinel queued alongside a waiting lighting task must NOT
+        //    force `wait_for_light_or_work` into a busy-spin: it must still park on
+        //    WaitOnAddress instead of returning early with `changed == true`.
+        let ring = LfTaskRing::new();
+        ring.push(0x5000, 5_000, 0);
+        ring.push(0, 0, 0);
+        let masks = [
+            ring.occ_mask[0].0.load(Ordering::Acquire),
+            ring.occ_mask[1].0.load(Ordering::Acquire),
+            ring.occ_mask[2].0.load(Ordering::Acquire),
+            ring.occ_mask[3].0.load(Ordering::Acquire),
+        ];
+        let slot = masks[0].trailing_zeros() as usize;
+        let expected_seq = ring.slots[slot].seq.load(Ordering::Acquire);
+        let parked = ring.wait_for_light_or_work(
+            masks,
+            slot,
+            expected_seq,
+            0x5000,
+            1,
+            &mut |_| true,
+        );
+        assert!(parked, "must park on WaitOnAddress even when null_sentinels > 0");
+        assert_eq!(ring.pop_with(60, |_| true), 0x5000);
+        assert_eq!(ring.pop_with(60, |_| true), 0);
     }
 }
