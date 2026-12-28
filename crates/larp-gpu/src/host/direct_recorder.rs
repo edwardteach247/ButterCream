@@ -8,11 +8,10 @@
 //! - Uses pooled `(ID3D12CommandAllocator, ID3D12GraphicsCommandList7)` segments
 //!   with cached `CommandList2/4/6/7/10` interfaces (`W20C-4`: 0 per-draw `QI`).
 //! - Reports real physical D3D12 `Close()` counts (`real_physical_closes` =
-//!   `real_title_closes + prelude_segments`, covering both pooled prelude
-//!   segments and `SmallCmd` / parallel prelude `Close()` calls), separate from
-//!   planner-only `planner_physical_closes`, plus real `cont_absorbed` (logical
-//!   `DIRECT` lists actually replayed onto an already-open shared physical
-//!   `HostList`) and exact `cont_breaks_*` / `cont_would_absorb` diagnostics.
+//!   `real_title_closes + prelude_segments`), separate from planner-only
+//!   `planner_physical_closes`, plus real `cont_absorbed` and exact
+//!   `cont_breaks_*` / `cont_would_absorb` Stage 0 diagnostics for open-`HostList`
+//!   continuation feasibility.
 //! - Tombstone (R3-Lists Bucket-4 delete): `BAPHOMET_PROGRESS` relay/TLS/table
 //!   removed after `baphomet_suppressed = 0` across >1.5M labels.
 
@@ -224,133 +223,6 @@ pub(crate) fn observe_cont_step(prev: &mut Option<ContSlot>, input: &ContInput) 
     }
 }
 
-/// Active continuation window for true-submission-order physical coalescing
-/// inside `Host::execute_late_unwaited` (no `cross_thread` break because true
-/// submission order is already resolved).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ContRunSlot {
-    pub(crate) view_heap_ptr: usize,
-    pub(crate) logical_len: u32,
-    pub(crate) draw_count: u32,
-}
-
-/// Per-list inputs evaluated for physical `DetachedHost::Encoded` coalescing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ContRunInput {
-    pub(crate) enabled: bool,
-    pub(crate) queue_kind: SegmentQueueKind,
-    pub(crate) has_wait_or_write: bool,
-    pub(crate) has_rt_or_hudless: bool,
-    pub(crate) has_submit_sensitive_op: bool,
-    pub(crate) has_queries_or_cardzones: bool,
-    pub(crate) has_prev_hazard: bool,
-    pub(crate) prev_view_heap_ptr: usize,
-    pub(crate) view_heap_ptr: usize,
-    pub(crate) draws: u32,
-}
-
-/// Decision returned by [`classify_cont_run_step`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ContRunDecision {
-    First(ContRunSlot),
-    Continue(ContRunSlot),
-    Break {
-        reason: ContBreakReason,
-        next: Option<ContRunSlot>,
-    },
-}
-
-/// Evaluates whether an `Encoded` logical `DIRECT` list can physically replay
-/// onto the currently open shared `HostList` in true submission order.
-/// Unlike [`classify_cont_step`], does not break on `record_tid` changes;
-/// allows `view_heap_ptr == 0` (e.g. `BOUND_VIEW_HEAP_CLOBBERED` / unset)
-/// because `InlineCoalescer::append_list` rebinds via `State::replay`.
-#[inline]
-pub(crate) fn classify_cont_run_step(
-    prev: Option<ContRunSlot>,
-    input: &ContRunInput,
-) -> ContRunDecision {
-    if !input.enabled {
-        return ContRunDecision::Break {
-            reason: ContBreakReason::Disabled,
-            next: None,
-        };
-    }
-    if input.queue_kind != SegmentQueueKind::Direct {
-        return ContRunDecision::Break {
-            reason: ContBreakReason::NonDirect,
-            next: None,
-        };
-    }
-    if input.has_wait_or_write {
-        return ContRunDecision::Break {
-            reason: ContBreakReason::WaitsOrWrite,
-            next: None,
-        };
-    }
-    if input.has_rt_or_hudless {
-        return ContRunDecision::Break {
-            reason: ContBreakReason::RtHudless,
-            next: None,
-        };
-    }
-    if input.has_queries_or_cardzones {
-        return ContRunDecision::Break {
-            reason: ContBreakReason::QueriesCardzones,
-            next: None,
-        };
-    }
-    let fresh = ContRunSlot {
-        view_heap_ptr: input.view_heap_ptr,
-        logical_len: 1,
-        draw_count: input.draws,
-    };
-    if input.has_submit_sensitive_op {
-        return ContRunDecision::Break {
-            reason: ContBreakReason::AuxWork,
-            next: None,
-        };
-    }
-    let Some(p) = prev else {
-        return ContRunDecision::First(fresh);
-    };
-    if input.has_prev_hazard {
-        return ContRunDecision::Break {
-            reason: ContBreakReason::AuxWork,
-            next: Some(fresh),
-        };
-    }
-    let active_heap = if input.prev_view_heap_ptr != 0 {
-        input.prev_view_heap_ptr
-    } else {
-        p.view_heap_ptr
-    };
-    if active_heap != 0 && input.view_heap_ptr != 0 && input.view_heap_ptr != active_heap {
-        return ContRunDecision::Break {
-            reason: ContBreakReason::HeapChange,
-            next: Some(fresh),
-        };
-    }
-    if p.logical_len >= MAX_CONT_LOGICAL
-        || p.draw_count.saturating_add(input.draws) > MAX_CONT_DRAWS
-    {
-        return ContRunDecision::Break {
-            reason: ContBreakReason::Cap,
-            next: Some(fresh),
-        };
-    }
-    let merged_heap = if input.view_heap_ptr != 0 {
-        input.view_heap_ptr
-    } else {
-        active_heap
-    };
-    ContRunDecision::Continue(ContRunSlot {
-        view_heap_ptr: merged_heap,
-        logical_len: p.logical_len.saturating_add(1),
-        draw_count: p.draw_count.saturating_add(input.draws),
-    })
-}
-
 /// Snapshot of lock-free Stage 0 [`direct_recorder`] counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DirectRecorderStats {
@@ -418,20 +290,6 @@ pub(crate) fn record_qi_elided(count: u64) {
 #[inline(always)]
 pub(crate) fn record_real_title_close() {
     STATS_REAL_TITLE_CLOSES.fetch_add(1, Ordering::Relaxed);
-}
-
-#[inline(always)]
-pub(crate) fn record_prelude_close() {
-    STATS_PRELUDE_SEGMENTS.fetch_add(1, Ordering::Relaxed);
-}
-
-/// Counts logical `DIRECT` lists that actually replayed onto an already-open
-/// shared physical `HostList` (never bumped for planner-only estimates).
-#[inline(always)]
-pub(crate) fn record_cont_absorbed(count: u64) {
-    if count > 0 {
-        STATS_CONT_ABSORBED.fetch_add(count, Ordering::Relaxed);
-    }
 }
 
 #[inline(always)]
@@ -823,92 +681,6 @@ mod tests {
         assert!(matches!(
             classify_cont_step(Some(at_draw_cap), &base),
             ContDecision::Break { reason: ContBreakReason::Cap, next: Some(_) }
-        ));
-    }
-
-    #[test]
-    fn cont_run_policy_enforces_breaks_caps_and_clobbered_heap_rebind() {
-        let base = ContRunInput {
-            enabled: true,
-            queue_kind: SegmentQueueKind::Direct,
-            has_wait_or_write: false,
-            has_rt_or_hudless: false,
-            has_submit_sensitive_op: false,
-            has_queries_or_cardzones: false,
-            has_prev_hazard: false,
-            prev_view_heap_ptr: 0xDEAD_BEE0,
-            view_heap_ptr: 0xDEAD_BEE0,
-            draws: 64,
-        };
-        let ContRunDecision::First(slot) = classify_cont_run_step(None, &base) else {
-            panic!("expected First");
-        };
-        assert_eq!(slot.logical_len, 1);
-        assert_eq!(slot.draw_count, 64);
-
-        // Same heap continues (submission-order coalescing has no cross-thread break).
-        let ContRunDecision::Continue(slot2) = classify_cont_run_step(Some(slot), &base) else {
-            panic!("expected Continue");
-        };
-        assert_eq!(slot2.logical_len, 2);
-        assert_eq!(slot2.draw_count, 128);
-
-        // `BOUND_VIEW_HEAP_CLOBBERED` / unset (`0`) continues safely because `State::replay` rebinds.
-        let mut c = base;
-        c.prev_view_heap_ptr = 0;
-        c.view_heap_ptr = 0;
-        assert!(matches!(
-            classify_cont_run_step(Some(slot), &c),
-            ContRunDecision::Continue(_)
-        ));
-
-        // Explicit different non-zero heaps break.
-        c = base;
-        c.prev_view_heap_ptr = 0xDEAD_BEE0;
-        c.view_heap_ptr = 0xCAFE_BAB0;
-        assert!(matches!(
-            classify_cont_run_step(Some(slot), &c),
-            ContRunDecision::Break { reason: ContBreakReason::HeapChange, next: Some(_) }
-        ));
-
-        // Submit-sensitive op breaks with `next: None` (cannot open a coalesced run either).
-        c = base;
-        c.has_submit_sensitive_op = true;
-        assert_eq!(
-            classify_cont_run_step(Some(slot), &c),
-            ContRunDecision::Break { reason: ContBreakReason::AuxWork, next: None }
-        );
-
-        // Previous host hazard breaks with `next: Some(_)` so the new list can start fresh.
-        c = base;
-        c.has_prev_hazard = true;
-        assert!(matches!(
-            classify_cont_run_step(Some(slot), &c),
-            ContRunDecision::Break { reason: ContBreakReason::AuxWork, next: Some(_) }
-        ));
-
-        // Disabled / NonDirect / WaitsOrWrite / RtHudless / QueriesCardzones hard breaks.
-        for (input, reason) in [
-            (ContRunInput { enabled: false, ..base }, ContBreakReason::Disabled),
-            (ContRunInput { queue_kind: SegmentQueueKind::Compute, ..base }, ContBreakReason::NonDirect),
-            (ContRunInput { has_wait_or_write: true, ..base }, ContBreakReason::WaitsOrWrite),
-            (ContRunInput { has_rt_or_hudless: true, ..base }, ContBreakReason::RtHudless),
-            (ContRunInput { has_queries_or_cardzones: true, ..base }, ContBreakReason::QueriesCardzones),
-        ] {
-            assert_eq!(
-                classify_cont_run_step(Some(slot), &input),
-                ContRunDecision::Break { reason, next: None }
-            );
-        }
-
-        // TDR caps: 24 logical lists / 4096 draws.
-        assert!(matches!(
-            classify_cont_run_step(Some(ContRunSlot { logical_len: MAX_CONT_LOGICAL, ..slot }), &base),
-            ContRunDecision::Break { reason: ContBreakReason::Cap, next: Some(_) }
-        ));
-        assert!(matches!(
-            classify_cont_run_step(Some(ContRunSlot { draw_count: MAX_CONT_DRAWS, ..slot }), &base),
-            ContRunDecision::Break { reason: ContBreakReason::Cap, next: Some(_) }
         ));
     }
 }
