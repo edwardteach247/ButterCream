@@ -245,6 +245,10 @@ define_larp_flags! {
     "LARP_SAFE_STRICT" => FlagCategory::SafetySwitch,
     "LARP_MENU_INPUT_HOLD" => FlagCategory::SafetySwitch,
     "LARP_DS_HID" => FlagCategory::UserSetting,
+    "LARP_UW_CUTSCENES" => FlagCategory::UserSetting,
+    "LARP_SHADOW_BY_DRAWING" => FlagCategory::DiagOnly,
+    "LARP_ARENA4_CANARY" => FlagCategory::DiagOnly,
+    "LARP_FLICKER_TRIGGER" => FlagCategory::DiagOnly,
     "LARP_DS_TOUCHPAD" => FlagCategory::UserSetting,
     "LARP_DS_BT_HAPTICS_BUFFER" => FlagCategory::UserSetting,
     "LARP_SWITCH" => FlagCategory::UserSetting,
@@ -854,7 +858,6 @@ pub const PLACE_ENV_VARS: &[&str] = &[
     "LARP_SETTINGS_PATH",
     "LARP_STREAMLINE_PATH",
     "LARP_SKODAR_PATH",
-    "LARP_NR",
 ];
 
 /// Returns `true` when uppercase `upper_key` is registered as runtime-only or
