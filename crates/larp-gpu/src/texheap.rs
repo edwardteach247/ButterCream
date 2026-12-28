@@ -3080,9 +3080,12 @@ fn choose_block_size(budget: Option<u64>, low_vram: bool, env_mb: Option<u64>) -
 
 fn block_config() -> BlockConfig {
     static CFG: OnceLock<BlockConfig> = OnceLock::new();
-    *CFG.get_or_init(|| {
-        let primary = std::env::var("LARP_TEXHEAP_BLOCK_MB").ok();
-        let env_mb = parse_block_mb_env(primary.as_deref(), None);
+    if let Some(&cfg) = CFG.get() {
+        return cfg;
+    }
+    let primary = std::env::var("LARP_TEXHEAP_BLOCK_MB").ok();
+    let env_mb = parse_block_mb_env(primary.as_deref(), None);
+    let build = |budget: Option<u64>| {
         if env_mb.is_none() && crate::host::uma_opt() {
             return BlockConfig {
                 block: 16 << 20,
@@ -3090,7 +3093,6 @@ fn block_config() -> BlockConfig {
                 ultra_large_mb: ULTRA_LARGE_MB_DEFAULT,
             };
         }
-        let budget = crate::cardmem::figures().map(|f| f.budget);
         let (w, h) = crate::output_mode::selected().unwrap_or((0, 0));
         let pixels = u64::from(w).saturating_mul(u64::from(h));
         let large_mb = ultra_large_mb();
@@ -3108,7 +3110,16 @@ fn block_config() -> BlockConfig {
             ultra_low_blocks,
             ultra_large_mb: large_mb,
         }
-    })
+    };
+    let budget = crate::cardmem::cached_figures()
+        .or_else(crate::cardmem::figures)
+        .map(|f| f.budget);
+    // Never latch default 32/8/64 MiB blocks before DXGI reports a non-zero
+    // VRAM budget (single-flight `LOOK_QUERY_IN_FLIGHT` can return `None`).
+    if env_mb.is_none() && !crate::host::uma_opt() && budget.is_none_or(|b| b == 0) {
+        return build(budget);
+    }
+    *CFG.get_or_init(|| build(budget))
 }
 
 pub(crate) fn block_size() -> u64 {

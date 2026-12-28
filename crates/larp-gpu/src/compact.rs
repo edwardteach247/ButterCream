@@ -49,15 +49,19 @@ pub(crate) fn chunks() -> bool {
     if let Some(&on) = ON.get() {
         return on;
     }
-    if crate::cardmem::cached_figures().is_none() && crate::host::host_if_initialized().is_none() {
+    let cached = crate::cardmem::cached_figures();
+    let host_ready = crate::host::host_if_initialized().is_some();
+    if !host_ready {
+        return false;
+    }
+    let figs = cached.or_else(crate::cardmem::figures);
+    if figs.is_none_or(|f| f.budget == 0) {
         return false;
     }
     *ON.get_or_init(|| {
         let tight_dxr = crate::heaps::is_tight_dxr_vram();
         let tight = crate::heaps::is_tight_vram();
-        let ultra = crate::cardmem::cached_figures()
-            .or_else(crate::cardmem::figures)
-            .is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget));
+        let ultra = figs.is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget));
         let on = decide_chunks(None, tight, ultra);
         if on {
             let tier = match (tight_dxr, tight, ultra) {

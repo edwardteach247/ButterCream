@@ -288,6 +288,14 @@ fn resolve_heap_tier(
     resolve_heap_tier_ex(figures, card_env, rt_env, None, None)
 }
 
+#[inline]
+const fn should_latch_heap_tier(host_ready: bool, figures: Option<crate::cardmem::Figures>) -> bool {
+    match figures {
+        Some(f) => host_ready && f.budget > 0,
+        None => false,
+    }
+}
+
 fn heap_tier() -> HeapTierConfig {
     static CONFIG: OnceLock<HeapTierConfig> = OnceLock::new();
     if let Some(&cfg) = CONFIG.get() {
@@ -295,11 +303,11 @@ fn heap_tier() -> HeapTierConfig {
     }
     let cached = crate::cardmem::cached_figures();
     let host_ready = crate::host::host_if_initialized().is_some();
-    if cached.is_none() && !host_ready {
+    if !host_ready {
         // Avoid spinning up D3D12 (or latching a pre-host fallback) in unit
         // tests or early calls before `Host` finishes initializing.
         return resolve_heap_tier_ex(
-            None,
+            cached,
             card_heap_env_override(),
             rt_tiles_4mb_env_override(),
             geom_heap_env_override(),
@@ -308,6 +316,19 @@ fn heap_tier() -> HeapTierConfig {
     }
     let figures = cached.or_else(crate::cardmem::figures);
     let dxr_capable = crate::rt::expected_on();
+    if !should_latch_heap_tier(host_ready, figures) {
+        // Single-flight `cardmem::look_full()` (`LOOK_QUERY_IN_FLIGHT`) can return
+        // `None` on frame 0 before `LOOK.figures` populates; never latch
+        // `budget_mb=0` (`32 MiB` heaps, `tight_vram=false`, `tight_dxr_vram=false`).
+        return resolve_heap_tier_full(
+            figures,
+            card_heap_env_override(),
+            rt_tiles_4mb_env_override(),
+            geom_heap_env_override(),
+            textiles_heap_env_override(),
+            dxr_capable,
+        );
+    }
     *CONFIG.get_or_init(|| {
         let cfg = resolve_heap_tier_full(
             figures,
@@ -3113,6 +3134,11 @@ mod tests {
         }
         assert_eq!(resolve_heap_tier(None, None, None).card_heap_bytes, 32 << 20);
         assert!(!resolve_heap_tier(None, None, None).rt_tiles_4mb);
+        assert!(!super::should_latch_heap_tier(false, None));
+        assert!(!super::should_latch_heap_tier(false, Some(fig(7_123))));
+        assert!(!super::should_latch_heap_tier(true, None));
+        assert!(!super::should_latch_heap_tier(true, Some(fig(0))));
+        assert!(super::should_latch_heap_tier(true, Some(fig(7_123))));
 
         // Verify per-kind sizing: only Card* shrink; Upload stays 64 MiB, ReadBack/Shared stay 32 MiB,
         // CardTilesFixed stays 4 MiB, and every card pool remains a multiple of 4 MiB.
