@@ -120,10 +120,11 @@ fn parse_env_tile_heap_mb(val: Option<&str>) -> Option<u64> {
 const TIGHT_DXR_VRAM_MAX_BYTES: u64 = 8_704 << 20;
 const TIGHT_DXR_TILE_HEAP: u64 = 8 << 20;
 /// On tight `<= 8.5 GiB` DXR GPUs, `CardPinned` (max common slab `DECODE_SLAB = 2 MiB`)
-/// shrinks from `16 MiB` to `4 MiB` to eliminate ~90 MiB of tail waste across `23+` heaps,
-/// and `CardTilesFixed` (`POOL_CHUNK = 256 KiB`, `BLOCK_CHUNK = 64 KiB`) shrinks from
-/// `4 MiB` to `1 MiB` to eliminate ~65-80 MiB of empty slack across `29+` RT tile heaps.
-const TIGHT_DXR_PINNED_HEAP: u64 = 4 << 20;
+/// shrinks from `16 MiB` -> `4 MiB` -> `2 MiB` to match `DECODE_SLAB` 1:1 and halve tail
+/// waste (`42..62 MiB` trapped slack across `50` `4 MiB` heaps on `4K PortWatch`; `0` slow
+/// `CreateHeap` calls observed), and `CardTilesFixed` (`POOL_CHUNK = 256 KiB`, `BLOCK_CHUNK = 64 KiB`)
+/// shrinks from `4 MiB` to `1 MiB` to eliminate ~65-80 MiB of empty slack across `29+` RT tile heaps.
+const TIGHT_DXR_PINNED_HEAP: u64 = 2 << 20;
 const TIGHT_DXR_RT_TILE_HEAP: u64 = 1 << 20;
 
 #[inline]
@@ -3292,7 +3293,7 @@ mod tests {
         assert!(!rtx_8g.ultra_low_vram);
         assert!(rtx_8g.tight_dxr_vram);
         assert_eq!(rtx_8g.card_heap_bytes, 16 << 20);
-        assert_eq!(rtx_8g.pinned_heap_bytes, 4 << 20);
+        assert_eq!(rtx_8g.pinned_heap_bytes, 2 << 20);
         assert_eq!(rtx_8g.geom_heap_bytes, 8 << 20);
         assert_eq!(rtx_8g.textiles_heap_bytes, 8 << 20);
         assert_eq!(rtx_8g.rt_tile_heap_bytes, 1 << 20);
@@ -3308,7 +3309,7 @@ mod tests {
                 rtx_8g.textiles_heap_bytes,
                 rtx_8g.fine_textiles_heap_bytes,
             ),
-            4 << 20
+            2 << 20
         );
         assert_eq!(
             heap_size_for_tier_v2(
