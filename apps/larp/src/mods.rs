@@ -1292,8 +1292,8 @@ mod load_library_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        ModEvent, error_meaning, has_vise_payload, load_folders, load_from,
-        should_default_vise_status_vk, windows_reserved,
+        ModEvent, apply_order, error_meaning, file_name, has_vise_payload, load_folders, load_from,
+        parse_order, should_default_vise_status_vk, windows_reserved,
     };
     use std::path::{Path, PathBuf};
 
