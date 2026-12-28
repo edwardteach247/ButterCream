@@ -7516,20 +7516,6 @@ pub(crate) fn wake_workers() {
     REQUESTED_AVAIL.notify_all();
 }
 
-/// During startup warmup hold, pick compute pipelines first and then the largest
-/// resident shader container bytes first within [`GRAPHICS_SCAN`] (`05-larp-dilih`
-/// `LARP_HOLD_LARGEST_FIRST`, default ON; `0`/`off` disables) so heavy shaders
-/// start early instead of becoming long-tail stragglers.
-fn hold_largest_first() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_HOLD_LARGEST_FIRST").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-            Some("0" | "off" | "false" | "no")
-        )
-    })
-}
-
 fn pipeline_hold_weight(p: &Pending) -> (u8, usize) {
     let bytes: usize = p.shaders.iter().map(|s| s.container_resident_len()).sum();
     (u8::from(p.computes()), bytes)
@@ -7648,7 +7634,7 @@ impl Queue {
             return None;
         }
         let compiling = &self.compiling;
-        let largest = full_compile_burst() && hold_largest_first();
+        let largest = full_compile_burst();
         let at = if largest {
             let mut best: Option<(usize, (u8, usize))> = None;
             for (idx, p) in self.queued.iter().take(GRAPHICS_SCAN).enumerate() {

@@ -1106,13 +1106,8 @@ impl ChangedSlots {
     }
 
     #[inline]
-    fn mark(&self, index: u32) {
-        if !pass_echo_enabled() && in_heap_pass_walk() {
-            return;
-        }
+    fn mark_word(&self, word: usize, bit: u64) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
-        let word = (index as usize) >> 6;
-        let bit = 1u64 << (index & 63);
         let Some(slot_word) = self.bits.get(word) else {
             return;
         };
@@ -1128,6 +1123,14 @@ impl ChangedSlots {
         if !ANY_BUFFER_CHANGES.load(Relaxed) {
             ANY_BUFFER_CHANGES.store(true, Release);
         }
+    }
+
+    #[inline]
+    fn mark(&self, index: u32) {
+        if !pass_echo_enabled() && in_heap_pass_walk() {
+            return;
+        }
+        self.mark_word((index as usize) >> 6, 1u64 << (index & 63));
     }
 
     #[inline]
@@ -4765,16 +4768,16 @@ impl HostHeap {
         if prev_made == BATCH_PENDING {
             return false;
         }
-        if prev_made == key && super::key_never_expires(i, generation) {
-            return true;
-        }
         if prev_made != key {
+            // All callers are `By::Write` guest calls, never inside `HeapPassWalk`;
+            // reuse `(word, bit)` and skip `pass_echo_enabled()` + TLS depth check.
+            debug_assert!(!in_heap_pass_walk(), "try_fast_fed_buf_mirror called inside HeapPassWalk");
             self.write_stride_lockfree(index, stride_val);
-            self.changed.mark(index);
+            self.changed.mark_word(word, bit);
             self.dirty_ring.record_dirty(index);
             return true;
         }
-        false
+        super::key_never_expires(i, generation)
     }
 
     /// Updates `is_buffer`, `buffer_count`, and `changed` without touching the
@@ -5783,10 +5786,13 @@ fn view_object_addr(view: &View) -> u64 {
         let _ = index;
     }
 
-    /// Prefetches `made[index]`, `is_registry_tex[word]`, `handle`, and the
-    /// record seqlock stripe before `make_from_with` locks `made_locks`.
+    /// Prefetches `made[index]`, `is_registry_tex[word]`, `indirection[index]`,
+    /// `handle`, and the record seqlock stripe before `make_from_with` locks `made_locks`.
     #[inline(always)]
     fn prefetch_make_from_slot(&self, index: u32, handle: u64) {
+        if let Some(ind) = self.indirection.as_ref() {
+            ind.prefetch_lookup(index);
+        }
         #[cfg(target_arch = "x86_64")]
         if (index as usize) < self.made.len() {
             // SAFETY: `_mm_prefetch` is a non-faulting hint; `index < self.made.len()`.
@@ -5814,9 +5820,10 @@ fn view_object_addr(view: &View) -> u64 {
         let _ = (index, handle);
     }
 
-    /// Prefetches `made[index]`, `is_buffer`, and `is_registry_tex` ahead of
-    /// `try_fast_fed_buf_mirror` in `create_placed_srv` so L1D misses overlap
-    /// with descriptor loading, shape lookup, and staging classification.
+    /// Prefetches `made[index]`, `is_buffer`, `is_registry_tex`, and
+    /// `changed.bits` ahead of `try_fast_fed_buf_mirror` in `create_placed_srv`
+    /// so L1D/L2 misses overlap with shape lookup, staging classification, and
+    /// `write_words`.
     #[inline(always)]
     pub(super) fn prefetch_mirror_slot_for_buf(&self, index: u32) {
         #[cfg(target_arch = "x86_64")]
@@ -5835,6 +5842,12 @@ fn view_object_addr(view: &View) -> u64 {
                     );
                 }
                 if let Some(w) = self.is_registry_tex.get(word) {
+                    std::arch::x86_64::_mm_prefetch(
+                        std::ptr::from_ref(w).cast::<i8>(),
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+                if let Some(w) = self.changed.bits.get(word) {
                     std::arch::x86_64::_mm_prefetch(
                         std::ptr::from_ref(w).cast::<i8>(),
                         std::arch::x86_64::_MM_HINT_T0,
@@ -11201,6 +11214,27 @@ mod tests {
         assert!(!changed.contains(64));
         changed.mark(64);
         assert_eq!(changed.drain(), vec![64]);
+    }
+
+    #[test]
+    fn changed_slots_mark_word_matches_mark_and_handles_oob_and_walk() {
+        let changed = ChangedSlots::new(5000);
+        let expected = vec![0u32, 1, 63, 64, 4095, 4096, 4999];
+        for &slot in &expected {
+            changed.mark_word((slot as usize) >> 6, 1u64 << (slot & 63));
+            assert!(changed.contains(slot));
+        }
+        // Out-of-bounds word is a safe no-op.
+        changed.mark_word(999_999, 1);
+        assert!(changed.has_any());
+        assert_eq!(changed.drain(), expected);
+        assert!(!changed.has_any());
+        if !pass_echo_enabled() {
+            let _walk = HeapPassWalk::enter();
+            changed.mark(64);
+            assert!(!changed.contains(64));
+            assert!(!changed.has_any());
+        }
     }
 
     #[test]

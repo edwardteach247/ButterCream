@@ -114,7 +114,6 @@ impl Config {
         core_env: Option<&str>,
         jobs_env: Option<&str>,
         stream_env: Option<&str>,
-        title_jobs_env: Option<&str>,
     ) -> Self {
         let mut cfg = Self::default();
         if let Some(spec) = master {
@@ -175,7 +174,6 @@ impl Config {
         if let Some(v) = core_env.and_then(parse_bool) { cfg.core_rt = v; }
         if let Some(v) = jobs_env.and_then(parse_bool) { cfg.jobs = v; }
         if let Some(v) = stream_env.and_then(parse_bool) { cfg.stream_gc = v; }
-        if let Some(v) = title_jobs_env.and_then(parse_bool) { cfg.title_jobs = v; }
         cfg
     }
 
@@ -193,7 +191,6 @@ impl Config {
             get("LARP_RECOMP_CORE").as_deref(),
             get("LARP_RECOMP_JOBS").as_deref(),
             get("LARP_RECOMP_STREAM").as_deref(),
-            get("LARP_RECOMP_TITLE_JOBS").as_deref(),
         )
     }
 }
@@ -648,14 +645,14 @@ mod tests {
 
     #[test]
     fn config_defaults_on_and_respects_kill_switches() {
-        let def = Config::parse(None, None, None, None, None, None, None, None, None, None, None, None);
+        let def = Config::parse(None, None, None, None, None, None, None, None, None, None, None);
         assert!(def.any());
         assert!(def.ring && def.sync && def.render && def.spatial && def.lookup && def.title_jobs);
-        let off = Config::parse(Some("0"), None, None, None, None, None, None, None, None, None, None, None);
+        let off = Config::parse(Some("0"), None, None, None, None, None, None, None, None, None, None);
         assert!(!off.any());
-        let partial = Config::parse(None, Some("0"), None, None, None, None, None, None, None, None, None, Some("0"));
-        assert!(!partial.ring && partial.sync && !partial.title_jobs);
-        let only_tj = Config::parse(Some("title_jobs"), None, None, None, None, None, None, None, None, None, None, None);
+        let partial = Config::parse(None, Some("0"), None, None, None, None, None, None, None, None, None);
+        assert!(!partial.ring && partial.sync && partial.title_jobs);
+        let only_tj = Config::parse(Some("title_jobs"), None, None, None, None, None, None, None, None, None, None);
         assert!(only_tj.title_jobs && !only_tj.ring);
     }
 

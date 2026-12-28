@@ -38,11 +38,14 @@ use windows_sys::Win32::System::Threading::{
 const BUILD_1021: &str = "b99f876b74d4a77f";
 
 // Workers `0..active` dynamically steal chunks of each bucket (`0` = caller, `1..active` =
-// persistent OS threads `larp-p78-1..`). Compiled capacity supports up to `MAX_WORKERS = 6`:
-// - Default `6` on `>= 16` logical-thread CPUs (e.g. 8C/16T `7700X`, 16C/24T `14650HX`, X3D).
+// persistent OS threads `larp-p78-1..`). Compiled capacity supports up to `MAX_WORKERS = 8`:
+// - Default `6` (`DEFAULT_HIGH_CORE_WORKERS`) on `>= 16` logical-thread CPUs (e.g. 8C/16T
+//   `7700X`, 16C/24T `14650HX`, X3D) — kept conservative until paired A/B proves `8` wins.
 // - Default `4` (`FALLBACK_WORKERS`) on `< 16` logical-thread CPUs (e.g. 4C/8T, 6C/12T).
-// - Optional env override `LARP_P78_WORKERS=4..=6` (or `=1` serial kill-switch).
-// - Per-frame graceful `d918` / `647e` / `644c` budget fallback `6 -> 4 -> serial` when
+// - Optional env override `LARP_P78_WORKERS=4..=8` (or `=1` serial kill-switch).
+// - Optional env override `LARP_P78_CHUNK=16..=96` (default `24`), clamped to keep
+//   `D918_REFILL_HEADROOM` (`384`) safe mid-chunk against per-worker `FN_D918_CAP`.
+// - Per-frame graceful `d918` / `647e` / `644c` budget fallback `8 -> 6 -> 4 -> serial` when
 //   remaining staging capacity cannot grant every worker a full `D918_SLAB_SIZE` slab.
 //
 // Bucket-overlap (`b0` concurrent with `b1`) remains unsafe and disabled:
@@ -52,7 +55,8 @@ const BUILD_1021: &str = "b99f876b74d4a77f";
 // - `title+0x06A8870` (`R_H1`, `title+0x06AB0FB..title+0x06AB112`) executes an unlocked
 //   `inc dword ptr [b1+0x110]` while `title+0x3262946..title+0x3262970` compares `[b1+0x110]` against
 //   `[b1+0x330]`.
-const MAX_WORKERS: usize = 6;
+const MAX_WORKERS: usize = 8;
+const DEFAULT_HIGH_CORE_WORKERS: usize = 6;
 const FALLBACK_WORKERS: usize = 4;
 const HIGH_CORE_THREADS_THRESHOLD: usize = 16;
 const DISPATCH_SEQ_MASK: u32 = 0x0FFF_FFFF;
@@ -65,8 +69,10 @@ const JOIN_SPIN_ITERS: u32 = 2048;
 const WORKER_FOLLOWUP_SPIN_ITERS: u32 = 6144;
 const WORKER_IDLE_SPIN_ITERS: u32 = 256;
 const MIN_SLICE_ITEMS: u32 = 96;
-const CHUNK_SIZE: u32 = 24;
-// Sized so a 24-entity chunk never hits the per-worker `FN_D918_CAP` ceiling
+const MIN_CHUNK_SIZE: u32 = 16;
+const DEFAULT_CHUNK_SIZE: u32 = 24;
+const MAX_CHUNK_SIZE: u32 = 96;
+// Sized so a chunk never hits the per-worker `FN_D918_CAP` ceiling
 // mid-chunk (the root cause of the coastal condo `STATE R <-> M` / `OVER`
 // BLAS-eviction storm when slabs were 256/64). Refilled only at chunk
 // boundaries (`stub_slice_bounds` / `stub_chunk_next`), never inside
@@ -77,6 +83,10 @@ const D918_TAIL_SLAB_SIZE: u32 = 256;
 const D918_MID_THRESHOLD: u32 = 4096;
 const D918_TAIL_THRESHOLD: u32 = 1536;
 const D918_REFILL_HEADROOM: u32 = 384;
+// Bounds `LARP_P78_CHUNK` so `D918_REFILL_HEADROOM` guarantees at least 4 d918
+// staging slots per entity (`384 / 4 = 96`) and stays strictly `<= 127` for `add eax, imm8`.
+const D918_SAFE_SLOTS_PER_ENTITY: u32 = 4;
+const D918_HEADROOM_MAX_CHUNK: u32 = D918_REFILL_HEADROOM / D918_SAFE_SLOTS_PER_ENTITY;
 
 // Cloned code regions (RVAs from image base; verified 0 indirect jumps via full `.pdata` closure).
 const R_MAIN_START: usize = 0x0326_1FD0;
@@ -221,27 +231,39 @@ const OFF_SEQ_A_TMP: usize = 0x1_5044; // u32 seqlock snapshot for SwissTable A 
 const OFF_SEQ_B_TMP: usize = 0x1_5048; // u32 seqlock snapshot for SwissTable B probe
 const OFF_RET_9CD0_A567: usize = 0x1_5050; // u64 return save for R12 0x0326_A567 acquire+reprobe
 
-// Shared data region at the end of `DATA_SLAB` (offset `MAX_WORKERS * WORKER_DATA_STRIDE`, 64B cacheline-separated!).
+// Shared data region at the end of `DATA_SLAB` (offset `MAX_WORKERS * WORKER_DATA_STRIDE`,
+// strictly 64B cacheline-separated across hot writers and read-mostly fields).
 const SHARED_DATA_OFF: usize = MAX_WORKERS * WORKER_DATA_STRIDE;
-const OFF_LOCK_BUCKET: usize = 0x0000; // u8 dedicated spinlock for title+0x4E93BD0 ONLY
-const OFF_LOCK_SWISS_B: usize = 0x0040; // u8 spinlock for SwissTable B (`title+0x840D850`)
-const OFF_SEQ_SWISS_B: usize = 0x0044; // u32 seqlock counter (odd = write in progress, even = clean)
-const OFF_LOCK_SWISS_A: usize = 0x0080; // u8 spinlock for SwissTable A (`title+0x840D870`)
-const OFF_SEQ_SWISS_A: usize = 0x0084; // u32 seqlock counter (odd = write in progress, even = clean)
-const OFF_LOCK_ITEMS: usize = 0x00C0; // u8 leaf spinlock for items_634c/635c, RT alloc/free, d900/d90c
-const OFF_LOCK_D894: usize = 0x0100; // u8 spinlock
-const OFF_LOCK_647A: usize = 0x0140; // u8 spinlock
-const OFF_PROLOGUE_254: usize = 0x0180; // u32
-const OFF_PROLOGUE_258: usize = 0x0184; // u32
-const OFF_PROLOGUE_EPOCH: usize = 0x0188; // u32 (written by W0 after prologue; read by W1..3)
-const OFF_TARGET_EPOCH: usize = 0x018C; // u32 (current dispatch epoch for W1..3 spin check)
-const OFF_CHUNK_NEXT: usize = 0x01C0; // u32 atomic next-chunk cursor (`lock xadd` by W0..3)
-const OFF_CHUNK_TOTAL: usize = 0x01C4; // u32 total entities in current sliced bucket
-const OFF_D918_NEXT: usize = 0x0200; // u32 atomic next-slab cursor for `d918` material staging
-const OFF_D918_GLOBAL_CAP: usize = 0x0204; // u32 global ceiling for sliced-worker `d918` slabs
+const SHARED_DATA_BYTES: usize = 0x1000;
+const OFF_LOCK_BUCKET: usize = 0x0000; // u8 dedicated spinlock for title+0x4E93BD0 ONLY (CL 0)
+const OFF_LOCK_SWISS_B: usize = 0x0040; // u8 spinlock for SwissTable B (`title+0x840D850`) (CL 1)
+const OFF_SEQ_SWISS_B: usize = 0x0080; // u32 seqlock counter (odd = write, even = clean; dedicated CL 2)
+const OFF_LOCK_SWISS_A: usize = 0x00C0; // u8 spinlock for SwissTable A (`title+0x840D870`) (CL 3)
+const OFF_SEQ_SWISS_A: usize = 0x0100; // u32 seqlock counter (odd = write, even = clean; dedicated CL 4)
+const OFF_LOCK_ITEMS: usize = 0x0140; // u8 leaf spinlock for items_634c/635c, RT alloc/free, d900/d90c (CL 5)
+const OFF_LOCK_D894: usize = 0x0180; // u8 spinlock (CL 6)
+const OFF_LOCK_647A: usize = 0x01C0; // u8 spinlock (CL 7)
+const OFF_PROLOGUE_254: usize = 0x0200; // u32 (CL 8: written once per bucket by W0, read by workers)
+const OFF_PROLOGUE_258: usize = 0x0204; // u32
+const OFF_PROLOGUE_EPOCH: usize = 0x0208; // u32
+const OFF_TARGET_EPOCH: usize = 0x020C; // u32
+const OFF_CHUNK_NEXT: usize = 0x0240; // u32 hot `lock xadd` next-chunk cursor (dedicated CL 9)
+const OFF_D918_NEXT: usize = 0x0280; // u32 hot `lock cmpxchg` d918 slab cursor (dedicated CL 10)
+const OFF_CHUNK_TOTAL: usize = 0x02C0; // u32 read-mostly entity count for current sliced bucket (CL 11)
+const OFF_D918_GLOBAL_CAP: usize = 0x02C4; // u32 read-mostly global ceiling for d918 slabs (CL 11)
 
-const DATA_SLAB_BYTES: usize = SHARED_DATA_OFF + 0x1000; // 772 KiB (6 * 128 KiB + 4 KiB)
-const CODE_SLAB_BYTES: usize = 0x10_0000; // 1 MiB (6 * ~98.5 KiB + 3-domain wrappers & seqlock stubs)
+const DATA_SLAB_BYTES: usize = SHARED_DATA_OFF + SHARED_DATA_BYTES; // 1028 KiB (8 * 128 KiB + 4 KiB)
+const CODE_SLAB_BYTES: usize = 0x14_0000; // 1.25 MiB (8 * ~101 KiB + 3-domain wrappers & seqlock stubs; fits in 2 MiB stub_slab)
+
+const _: () = assert!(MAX_WORKERS <= DISPATCH_ACTIVE_MASK as usize);
+const _: () = assert!(OFF_D918_GLOBAL_CAP + size_of::<u32>() <= SHARED_DATA_BYTES);
+const _: () = assert!(OFF_SEQ_SWISS_B / 64 != OFF_LOCK_SWISS_B / 64);
+const _: () = assert!(OFF_SEQ_SWISS_A / 64 != OFF_LOCK_SWISS_A / 64);
+const _: () = assert!(OFF_SEQ_SWISS_A / 64 != OFF_SEQ_SWISS_B / 64);
+const _: () = assert!(OFF_CHUNK_TOTAL / 64 != OFF_CHUNK_NEXT / 64);
+const _: () = assert!(OFF_D918_GLOBAL_CAP / 64 != OFF_D918_NEXT / 64);
+const _: () = assert!(OFF_CHUNK_NEXT / 64 != OFF_D918_NEXT / 64);
+const _: () = assert!(OFF_CHUNK_TOTAL / 64 == OFF_D918_GLOBAL_CAP / 64);
 /// Conservative span covering the entire build 1.0.2.1 PE image (`SizeOfImage = 0xB06_D000`)
 /// for RIP-relative `disp32` reach verification when placing `CODE_SLAB` in `stub_slab`.
 const IMAGE_REL32_SPAN: usize = 0x1000_0000;
@@ -273,6 +295,7 @@ static WARN_TIGHT_ONCE: AtomicBool = AtomicBool::new(false);
 static PARALLEL_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 static PARALLEL_SMALL_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static PARALLEL_TIGHT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static PARALLEL_FALLBACK_6W: AtomicU64 = AtomicU64::new(0);
 static PARALLEL_FALLBACK_4W: AtomicU64 = AtomicU64::new(0);
 
 /// Pure gate recording why a bucket chose single-threaded vs 4-way execution (`NS3-4.2`).
@@ -424,9 +447,10 @@ unsafe fn set_mxcsr(v: u32) {
 }
 
 /// Resolves the target p78 slice-worker count from logical thread count and
-/// optional `LARP_P78_WORKERS` override (`1` = serial kill-switch, `4..=6` =
-/// active pool size; values outside `4..=6` clamp to `4..=6`; unset/invalid
-/// defaults to `6` on `>= 16` logical threads, else `4`).
+/// optional `LARP_P78_WORKERS` override (`1` = serial kill-switch, `4..=8` =
+/// active pool size; values outside `4..=8` clamp to `4..=8`; unset/invalid
+/// defaults to `6` (`DEFAULT_HIGH_CORE_WORKERS`) on `>= 16` logical threads,
+/// else `4`, keeping auto-count conservative until paired A/B proves `8` wins).
 fn resolve_configured_workers(logical_threads: usize, raw_env: Option<&str>) -> usize {
     if let Some(raw) = raw_env
         && let Ok(n) = raw.trim().parse::<usize>()
@@ -439,7 +463,7 @@ fn resolve_configured_workers(logical_threads: usize, raw_env: Option<&str>) -> 
         }
     }
     if logical_threads >= HIGH_CORE_THREADS_THRESHOLD {
-        MAX_WORKERS
+        DEFAULT_HIGH_CORE_WORKERS
     } else {
         FALLBACK_WORKERS
     }
@@ -453,6 +477,28 @@ fn configured_workers() -> usize {
             .unwrap_or(FALLBACK_WORKERS);
         let raw = std::env::var("LARP_P78_WORKERS").ok();
         resolve_configured_workers(threads, raw.as_deref())
+    })
+}
+
+/// Resolves the dynamic chunk-steal size from optional `LARP_P78_CHUNK`
+/// (`16..=96`, default `24`), clamped to keep `D918_REFILL_HEADROOM` (`384`)
+/// strictly safe mid-chunk against per-worker `FN_D918_CAP`.
+fn resolve_configured_chunk(raw_env: Option<&str>) -> u32 {
+    let max_safe = MAX_CHUNK_SIZE.min(D918_HEADROOM_MAX_CHUNK.max(MIN_CHUNK_SIZE));
+    if let Some(raw) = raw_env
+        && let Ok(n) = raw.trim().parse::<u32>()
+        && n > 0
+    {
+        return n.clamp(MIN_CHUNK_SIZE, max_safe);
+    }
+    DEFAULT_CHUNK_SIZE.clamp(MIN_CHUNK_SIZE, max_safe)
+}
+
+fn configured_chunk_size() -> u32 {
+    static CHUNK: OnceLock<u32> = OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        let raw = std::env::var("LARP_P78_CHUNK").ok();
+        resolve_configured_chunk(raw.as_deref())
     })
 }
 
@@ -473,7 +519,7 @@ const fn next_dispatch_seq(prev_word: u32) -> u32 {
 }
 
 /// Selects the active slice-worker count for one bucket dispatch, falling back
-/// gracefully `6 -> 4 -> None (serial)` when staging headroom is tighter than
+/// gracefully `8 -> 6 -> 4 -> None (serial)` when staging headroom is tighter than
 /// `configured_workers * D918_SLAB_SIZE` (or `647e` / `644c` floors).
 #[inline]
 const fn choose_active_workers_for_budget(
@@ -490,6 +536,14 @@ const fn choose_active_workers_for_budget(
         && (cap_644c == 0 || avail_644c >= c * 32)
     {
         return Some(configured);
+    }
+    let mid = DEFAULT_HIGH_CORE_WORKERS as u32;
+    if configured > DEFAULT_HIGH_CORE_WORKERS
+        && avail_d918 >= mid * D918_SLAB_SIZE
+        && avail_647e >= mid * 256
+        && (cap_644c == 0 || avail_644c >= mid * 32)
+    {
+        return Some(DEFAULT_HIGH_CORE_WORKERS);
     }
     let fb = FALLBACK_WORKERS as u32;
     if configured > FALLBACK_WORKERS
@@ -748,51 +802,90 @@ fn emit_ttas_cold_tail(
     let jne_spin = i8::try_from(spin_read as isize - (cw.pc() as isize + 2))
         .map_err(|_| anyhow::anyhow!("p78_parallel: TTAS spin rel8 overflow"))?;
     cw.emit(&[0x75, jne_spin as u8]); // jne .spin_cold
-    let jmp_try = i8::try_from(patch.try_pc as isize - (cw.pc() as isize + 2))
-        .map_err(|_| anyhow::anyhow!("p78_parallel: TTAS back rel8 overflow"))?;
-    cw.emit(&[0xEB, jmp_try as u8]); // jmp .try_xchg
+    let jmp_try = patch.try_pc as isize - (cw.pc() as isize + 2);
+    if let Ok(rel8) = i8::try_from(jmp_try) {
+        cw.emit(&[0xEB, rel8 as u8]); // jmp .try_xchg
+    } else {
+        cw.emit_jmp_rel32(patch.try_pc)?; // jmp rel32 .try_xchg
+    }
     Ok(())
 }
 
-/// Emits a true read-first TTAS spinlock acquire (`cmp byte ptr [lock], 0` before any
-/// RFO `xchg`) using either `r10b` (`use_r10 = true`) or `al` (`use_r10 = false`),
-/// eliminating unconditional cache-line invalidation against the active lock holder.
-fn emit_ttas_acquire(cw: &mut CodeWriter, lock_addr: usize, use_r10: bool) -> anyhow::Result<()> {
-    let d_init = cw.rel32_to(lock_addr, 7)?;
-    cw.emit(&[0x80, 0x3D]);
-    cw.emit(&d_init.to_le_bytes());
-    cw.emit(&[0x00]); // cmp byte ptr [lock], 0
-    let jne_spin_init = cw.buf.len();
-    cw.emit(&[0x75, 0x00]); // jne .spin_read
+struct InlineLockPatch {
+    ttas: TtasPatch,
+    spin_counter_addr: Option<usize>,
+}
 
-    let try_pc = cw.pc();
-    if use_r10 {
-        cw.emit(&[0x41, 0xB2, 0x01]); // mov r10b, 1
-        cw.emit_rel32_at(&[0x44, 0x86, 0x15], lock_addr)?; // xchg [lock], r10b
-        cw.emit(&[0x45, 0x84, 0xD2]); // test r10b, r10b
-    } else {
-        cw.emit(&[0xB0, 0x01]); // mov al, 1
-        cw.emit_rel32_at(&[0x86, 0x05], lock_addr)?; // xchg [lock], al
-        cw.emit(&[0x84, 0xC0]); // test al, al
+/// Emits the straight-line register-preserving (`r10` saved/restored) fast head
+/// of a read-first TTAS inline lock acquire. Pair with [`emit_inline_lock_cold_tail`]
+/// emitted after the stub's exiting `jmp`/`ret` so uncontended acquires execute
+/// with zero taken branches and no cold `pause` loop bytes on the hot path.
+fn emit_inline_lock_head(
+    cw: &mut CodeWriter,
+    lock_addr: usize,
+    seq_addr: Option<usize>,
+    holds_addr: Option<usize>,
+    call_counter_addr: Option<usize>,
+    spin_counter_addr: Option<usize>,
+) -> anyhow::Result<InlineLockPatch> {
+    cw.emit(&[0x41, 0x52]); // push r10
+    let ttas = emit_ttas_fast_head(cw, lock_addr, true)?;
+    if let Some(sa) = seq_addr {
+        cw.emit_rel32_at(&[0xFF, 0x05], sa)?; // inc dword ptr [seq] (now odd!)
     }
-    let jz_got = cw.buf.len();
-    cw.emit(&[0x74, 0x00]); // jz .got
+    if let Some(cnt_addr) = call_counter_addr {
+        cw.emit(&[0x49, 0xBA]); // mov r10, imm64
+        cw.emit_u64(cnt_addr as u64);
+        cw.emit(&[0xF0, 0x49, 0xFF, 0x02]); // lock inc qword ptr [r10]
+    }
+    if let Some(ha) = holds_addr {
+        let d_set = cw.rel32_to(ha, 7)?;
+        cw.emit(&[0xC6, 0x05]);
+        cw.emit(&d_set.to_le_bytes());
+        cw.emit(&[0x01]);
+    }
+    cw.emit(&[0x41, 0x5A]); // pop r10
+    Ok(InlineLockPatch { ttas, spin_counter_addr })
+}
+
+/// Emits the out-of-line cold contended spin loop paired with [`emit_inline_lock_head`].
+/// `r10` remains saved on the stack across the spin loop and retry jump, and
+/// falls back cleanly from `EB rel8` to `E9 rel32` if a stub + prof counter
+/// pushes the backward jump past `-128` bytes.
+fn emit_inline_lock_cold_tail(
+    cw: &mut CodeWriter,
+    lock_addr: usize,
+    patch: InlineLockPatch,
+) -> anyhow::Result<()> {
+    let Some(sp_addr) = patch.spin_counter_addr else {
+        return emit_ttas_cold_tail(cw, lock_addr, patch.ttas);
+    };
+    let spin_off = cw.buf.len();
+    let d_init = i8::try_from(spin_off as isize - (patch.ttas.jne_init_pos + 2) as isize)
+        .map_err(|_| anyhow::anyhow!("p78_parallel: inline TTAS init rel8 overflow"))?;
+    let d_retry = i8::try_from(spin_off as isize - (patch.ttas.jnz_retry_pos + 2) as isize)
+        .map_err(|_| anyhow::anyhow!("p78_parallel: inline TTAS retry rel8 overflow"))?;
+    cw.buf[patch.ttas.jne_init_pos + 1] = d_init as u8;
+    cw.buf[patch.ttas.jnz_retry_pos + 1] = d_retry as u8;
 
     let spin_read = cw.pc();
-    let spin_off = cw.buf.len();
-    cw.buf[jne_spin_init + 1] = (spin_off - (jne_spin_init + 2)) as u8;
     cw.emit(&[0xF3, 0x90]); // pause
+    cw.emit(&[0x49, 0xBA]); // mov r10, imm64
+    cw.emit_u64(sp_addr as u64);
+    cw.emit(&[0xF0, 0x49, 0xFF, 0x02]); // lock inc qword ptr [r10]
     let d_cmp = cw.rel32_to(lock_addr, 7)?;
     cw.emit(&[0x80, 0x3D]);
     cw.emit(&d_cmp.to_le_bytes());
     cw.emit(&[0x00]); // cmp byte ptr [lock], 0
-    let jne_spin = spin_read as isize - (cw.pc() as isize + 2);
-    cw.emit(&[0x75, jne_spin as i8 as u8]); // jne .spin_read
-    let jmp_try = try_pc as isize - (cw.pc() as isize + 2);
-    cw.emit(&[0xEB, jmp_try as i8 as u8]); // jmp .try_xchg
-
-    let got_off = cw.buf.len();
-    cw.buf[jz_got + 1] = (got_off - (jz_got + 2)) as u8;
+    let jne_spin = i8::try_from(spin_read as isize - (cw.pc() as isize + 2))
+        .map_err(|_| anyhow::anyhow!("p78_parallel: inline TTAS spin rel8 overflow"))?;
+    cw.emit(&[0x75, jne_spin as u8]); // jne .spin_cold
+    let jmp_try = patch.ttas.try_pc as isize - (cw.pc() as isize + 2);
+    if let Ok(rel8) = i8::try_from(jmp_try) {
+        cw.emit(&[0xEB, rel8 as u8]); // jmp .try_xchg
+    } else {
+        cw.emit_jmp_rel32(patch.ttas.try_pc)?; // jmp rel32 .try_xchg
+    }
     Ok(())
 }
 
@@ -1304,7 +1397,7 @@ fn clone_and_relocate_region(
     Ok(dst)
 }
 
-/// Builds all `MAX_WORKERS` (6) per-worker cloned code instances & shared atomic/lock stubs in `CODE_SLAB`.
+/// Builds all `MAX_WORKERS` (8) per-worker cloned code instances & shared atomic/lock stubs in `CODE_SLAB`.
 fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
     let db = TitleDb::retail_1_0_2_1();
     let swiss_cur_idx = db
@@ -1339,7 +1432,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
     };
     let mut cw = CodeWriter::new(code_slab, CODE_SLAB_BYTES);
 
-    // ---- Shared stubs (used by all 4 workers) ----
+    // ---- Shared stubs (used by all workers) ----
     cw.align(16);
     let stub_lock_add_db10 = cw.pc();
     cw.emit_rel32_at(&[0xF0, 0x48, 0x01, 0x05], base + BSS_DB10)?;
@@ -1578,61 +1671,18 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
             (base + FN_BUCKET_APPEND, wrap_bucket_append),
         ];
 
-        // ---- Register-preserving read-first TTAS inline lock helper (preserves ALL GPRs incl. r10!) ----
-        let emit_inline_lock = |cw: &mut CodeWriter,
-                                lock_addr: usize,
-                                seq_addr: Option<usize>,
-                                holds_addr: Option<usize>,
-                                prof_slot: Option<u32>|
-         -> anyhow::Result<()> {
-            cw.emit(&[0x41, 0x52]); // push r10
-            if prof_lock {
-                let try_pc = cw.pc();
-                cw.emit(&[0x41, 0xB2, 0x01]); // mov r10b, 1
-                cw.emit_rel32_at(&[0x44, 0x86, 0x15], lock_addr)?; // xchg [lock], r10b
-                cw.emit(&[0x45, 0x84, 0xD2]); // test r10b, r10b
-                let jz_got = cw.buf.len();
-                cw.emit(&[0x74, 0x00]);
-                let spin_read = cw.pc();
-                cw.emit(&[0xF3, 0x90]); // pause
-                if let Some(slot) = prof_slot {
-                    let sp_addr = (&raw const PROF_SPINS[slot as usize]) as usize;
-                    cw.emit(&[0x49, 0xBA]);
-                    cw.emit_u64(sp_addr as u64);
-                    cw.emit(&[0xF0, 0x49, 0xFF, 0x02]);
-                }
-                let d_cmp = cw.rel32_to(lock_addr, 7)?;
-                cw.emit(&[0x80, 0x3D]);
-                cw.emit(&d_cmp.to_le_bytes());
-                cw.emit(&[0x00]);
-                let jne_spin = spin_read as isize - (cw.pc() as isize + 2);
-                cw.emit(&[0x75, jne_spin as i8 as u8]);
-                let jmp_try = try_pc as isize - (cw.pc() as isize + 2);
-                cw.emit(&[0xEB, jmp_try as i8 as u8]);
-                let got_off = cw.buf.len();
-                cw.buf[jz_got + 1] = (got_off - (jz_got + 2)) as u8;
-            } else {
-                emit_ttas_acquire(cw, lock_addr, true)?;
-            }
-            if let Some(sa) = seq_addr {
-                cw.emit_rel32_at(&[0xFF, 0x05], sa)?; // inc dword ptr [seq] (now odd!)
-            }
-            if prof_lock {
-                if let Some(slot) = prof_slot {
-                    let cnt_addr = (&raw const PROF_CALLS[slot as usize]) as usize;
-                    cw.emit(&[0x49, 0xBA]);
-                    cw.emit_u64(cnt_addr as u64);
-                    cw.emit(&[0xF0, 0x49, 0xFF, 0x02]);
-                }
-            }
-            if let Some(ha) = holds_addr {
-                let d_set = cw.rel32_to(ha, 7)?;
-                cw.emit(&[0xC6, 0x05]);
-                cw.emit(&d_set.to_le_bytes());
-                cw.emit(&[0x01]);
-            }
-            cw.emit(&[0x41, 0x5A]); // pop r10
-            Ok(())
+        // ---- Optional lock-prof counter addresses for split read-first TTAS inline locks ----
+        let prof_call_addr = |slot: Option<u32>| -> Option<usize> {
+            prof_lock
+                .then_some(slot)
+                .flatten()
+                .map(|s| (&raw const PROF_CALLS[s as usize]) as usize)
+        };
+        let prof_spin_addr = |slot: Option<u32>| -> Option<usize> {
+            prof_lock
+                .then_some(slot)
+                .flatten()
+                .map(|s| (&raw const PROF_SPINS[s as usize]) as usize)
         };
 
         // ---- 1) R8 (`0x0029_1A00`, SwissTable B): seqlock cur-probe + LOCK_SWISS_B + leaf LOCK_ITEMS ----
@@ -1720,7 +1770,14 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
             cw.emit(&[0x00]);
             let jne_already = cw.buf.len();
             cw.emit(&[0x75, 0x00]);
-            emit_inline_lock(&mut cw, lock_swiss_b, Some(seq_swiss_b), Some(holds_swiss_b), Some(21))?;
+            let lock_patch = emit_inline_lock_head(
+                &mut cw,
+                lock_swiss_b,
+                Some(seq_swiss_b),
+                Some(holds_swiss_b),
+                prof_call_addr(Some(21)),
+                prof_spin_addr(Some(21)),
+            )?;
             cw.emit(&[0x4C, 0x8B, 0xAD, 0xF8, 0x00, 0x00, 0x00]); // mov r13, [rbp+0xf8]
             cw.emit(&[0x8A, 0x9D, 0x67, 0x01, 0x00, 0x00]); // mov bl, [rbp+0x167]
             cw.emit_jmp_rel32(region_clones[8] + (0x0029_1C5E - R_H8_START))?;
@@ -1728,6 +1785,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
             cw.buf[jne_already + 1] = (already_off - (jne_already + 2)) as u8;
             cw.emit(&[0xB9, 0x01, 0x00, 0x00, 0x00]); // mov ecx, 1
             cw.emit_jmp_rel32(region_clones[8] + (0x0029_1DD0 - R_H8_START))?;
+            emit_inline_lock_cold_tail(&mut cw, lock_swiss_b, lock_patch)?;
         }
 
         cw.align(16);
@@ -1755,7 +1813,14 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
             cw.emit(&[0x00]);
             let jne_do = cw.buf.len();
             cw.emit(&[0x75, 0x00]);
-            emit_inline_lock(&mut cw, lock_swiss_b, Some(seq_swiss_b), Some(holds_swiss_b), Some(21))?;
+            let lock_patch = emit_inline_lock_head(
+                &mut cw,
+                lock_swiss_b,
+                Some(seq_swiss_b),
+                Some(holds_swiss_b),
+                prof_call_addr(Some(21)),
+                prof_spin_addr(Some(21)),
+            )?;
             cw.emit(&[0x49, 0x8B, 0x44, 0x24, 0x18]); // mov rax, [r12+0x18]
             cw.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
             cw.emit_rel32_at(&[0x0F, 0x88], region_clones[8] + (0x0029_1F14 - R_H8_START))?;
@@ -1763,6 +1828,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
             cw.buf[jne_do + 1] = (do_off - (jne_do + 2)) as u8;
             cw.emit(&[0x41, 0x81, 0x4C, 0x24, 0x08, 0x00, 0x00, 0xFF, 0xFF]);
             cw.emit_jmp_rel32(region_clones[8] + (0x0029_1ED9 - R_H8_START))?;
+            emit_inline_lock_cold_tail(&mut cw, lock_swiss_b, lock_patch)?;
         }
 
         cw.align(16);
@@ -1793,9 +1859,10 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
         cw.align(16);
         let stub_r8_634c_lock = cw.pc();
         {
-            emit_inline_lock(&mut cw, lock_items, None, None, None)?;
+            let lock_patch = emit_inline_lock_head(&mut cw, lock_items, None, None, None, None)?;
             cw.emit(&[0x49, 0x8B, 0x5C, 0x24, 0x08]); // mov rbx, [r12+8]
             cw.emit_jmp_rel32(region_clones[8] + (0x0029_3722 - R_H8_START))?;
+            emit_inline_lock_cold_tail(&mut cw, lock_items, lock_patch)?;
         }
         cw.align(16);
         let stub_r8_634c_unlock = cw.pc();
@@ -1810,9 +1877,10 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
         cw.align(16);
         let stub_r8_635c_lock = cw.pc();
         {
-            emit_inline_lock(&mut cw, lock_items, None, None, None)?;
+            let lock_patch = emit_inline_lock_head(&mut cw, lock_items, None, None, None, None)?;
             cw.emit_rel32_at(&[0x44, 0x8B, 0x35], items_635c)?; // mov r14d, [title+0x0840_635c]
             cw.emit_jmp_rel32(region_clones[8] + (0x0029_39C2 - R_H8_START))?;
+            emit_inline_lock_cold_tail(&mut cw, lock_items, lock_patch)?;
         }
         cw.align(16);
         let stub_r8_635c_unlock = cw.pc();
@@ -1918,13 +1986,21 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
             cw.emit(&[0x00]);
             let jne_already = cw.buf.len();
             cw.emit(&[0x75, 0x00]);
-            emit_inline_lock(&mut cw, lock_swiss_a, Some(seq_swiss_a), Some(holds_swiss_a), Some(22))?;
+            let lock_patch = emit_inline_lock_head(
+                &mut cw,
+                lock_swiss_a,
+                Some(seq_swiss_a),
+                Some(holds_swiss_a),
+                prof_call_addr(Some(22)),
+                prof_spin_addr(Some(22)),
+            )?;
             cw.emit(&[0x48, 0x8B, 0x54, 0x24, 0x78]); // mov rdx, [rsp+0x78]
             cw.emit_jmp_rel32(region_clones[10] + (0x0552_D521 - R_H10_START))?;
             let already_off = cw.buf.len();
             cw.buf[jne_already + 1] = (already_off - (jne_already + 2)) as u8;
             cw.emit(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
             cw.emit_jmp_rel32(region_clones[10] + (0x0552_D643 - R_H10_START))?;
+            emit_inline_lock_cold_tail(&mut cw, lock_swiss_a, lock_patch)?;
         }
 
         cw.align(16);
@@ -2005,7 +2081,14 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
         {
             // Pop return address (`0x0326_A56C`) so rsp matches R12 frame (0 mod 16!).
             cw.emit_rel32_at(&[0x8F, 0x05], ret_9cd0_a567)?;
-            emit_inline_lock(&mut cw, lock_swiss_a, Some(seq_swiss_a), Some(holds_swiss_a), Some(23))?;
+            let lock_patch = emit_inline_lock_head(
+                &mut cw,
+                lock_swiss_a,
+                Some(seq_swiss_a),
+                Some(holds_swiss_a),
+                prof_call_addr(Some(23)),
+                prof_spin_addr(Some(23)),
+            )?;
             // Double-check SwissTable A `cur` for `r14` (preserving ecx/edx = args to title+0x00751c0!).
             cw.emit(&[0x51, 0x52]); // push rcx; push rdx (rsp still 0 mod 16!)
             cw.emit(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 0x20
@@ -2031,6 +2114,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
             // Still missing -> call `title+0x00751C0` under leaf `LOCK_ITEMS`, keep `LOCK_SWISS_A` held until ret!
             cw.emit_call_rel32(wrap_items_00751c0)?;
             cw.emit_rel32_at(&[0xFF, 0x25], ret_9cd0_a567)?;
+            emit_inline_lock_cold_tail(&mut cw, lock_swiss_a, lock_patch)?;
         }
 
         cw.align(16);
@@ -2139,6 +2223,11 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
         // Dynamic `AtomicU32` chunk-stealing stubs at `title+0x3262640` (first chunk, preserves `rax`)
         // and `title+0x3262907` (next chunk when current chunk finishes; jumps directly to `title+0x32626DD`).
         let (stub_slice_bounds, stub_chunk_next) = {
+            let chunk_size = configured_chunk_size();
+            assert!(
+                (MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&chunk_size),
+                "chunk_size {chunk_size} out of safe imm8/d918 range"
+            );
             let chunk_next_addr = shared_data_addr(OFF_CHUNK_NEXT);
             let chunk_total_addr = shared_data_addr(OFF_CHUNK_TOTAL);
             let ep_target = if w == 0 {
@@ -2152,13 +2241,13 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
             {
                 cw.emit(&[0x50]); // push rax (live across title+0x3262640 -> title+0x3262645!)
                 cw.emit(&[0xB8]);
-                cw.emit(&CHUNK_SIZE.to_le_bytes()); // mov eax, CHUNK_SIZE
+                cw.emit(&chunk_size.to_le_bytes()); // mov eax, chunk_size
                 cw.emit_rel32_at(&[0xF0, 0x0F, 0xC1, 0x05], chunk_next_addr)?; // lock xadd [chunk_next], eax
                 cw.emit_rel32_at(&[0x3B, 0x05], chunk_total_addr)?; // cmp eax, [chunk_total]
                 let jae_done = cw.buf.len();
                 cw.emit(&[0x73, 0x00]);
                 cw.emit(&[0x41, 0x89, 0xC5]); // mov r13d, eax
-                cw.emit(&[0x83, 0xC0, CHUNK_SIZE as u8]); // add eax, CHUNK_SIZE
+                cw.emit(&[0x83, 0xC0, chunk_size as u8]); // add eax, chunk_size (<= 96 <= 127)
                 cw.emit_rel32_at(&[0x3B, 0x05], chunk_total_addr)?; // cmp eax, [chunk_total]
                 cw.emit(&[0x76, 0x06]); // jbe +6 (skip 6B mov)
                 cw.emit_rel32_at(&[0x8B, 0x05], chunk_total_addr)?; // mov eax, [chunk_total]
@@ -2177,13 +2266,13 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
             let p_next = cw.pc();
             {
                 cw.emit(&[0xB8]);
-                cw.emit(&CHUNK_SIZE.to_le_bytes()); // mov eax, CHUNK_SIZE
+                cw.emit(&chunk_size.to_le_bytes()); // mov eax, chunk_size
                 cw.emit_rel32_at(&[0xF0, 0x0F, 0xC1, 0x05], chunk_next_addr)?; // lock xadd [chunk_next], eax
                 cw.emit_rel32_at(&[0x3B, 0x05], chunk_total_addr)?; // cmp eax, [chunk_total]
                 let jae_done = cw.buf.len();
                 cw.emit(&[0x73, 0x00]);
                 cw.emit(&[0x41, 0x89, 0xC5]); // mov r13d, eax
-                cw.emit(&[0x83, 0xC0, CHUNK_SIZE as u8]); // add eax, CHUNK_SIZE
+                cw.emit(&[0x83, 0xC0, chunk_size as u8]); // add eax, chunk_size (<= 96 <= 127)
                 cw.emit_rel32_at(&[0x3B, 0x05], chunk_total_addr)?; // cmp eax, [chunk_total]
                 cw.emit(&[0x76, 0x06]); // jbe +6
                 cw.emit_rel32_at(&[0x8B, 0x05], chunk_total_addr)?; // mov eax, [chunk_total]
@@ -2426,11 +2515,12 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
         data_bytes = DATA_SLAB_BYTES,
         max_workers = MAX_WORKERS,
         configured_workers = configured_workers(),
+        chunk_size = configured_chunk_size(),
         regions = NUM_REGIONS,
         from_stub_slab = code_from_stub_slab,
         code_slab = format_args!("{code_slab:#x}"),
         data_slab = format_args!("{data_slab:#x}"),
-        "p78_parallel: built 6 cloned RT visibility instances (title+0x3261FD0 + 19 helper regions)"
+        "p78_parallel: built {MAX_WORKERS} cloned RT visibility instances (title+0x3261FD0 + 19 helper regions)"
     );
     Ok(entries)
 }
@@ -2614,11 +2704,14 @@ pub fn install(blake3_hex: &str, base: usize) -> bool {
             } {
                 Ok(()) => {
                     let workers = configured_workers();
+                    let chunk_size = configured_chunk_size();
                     tracing::info!(
                         workers,
+                        chunk_size,
+                        default_high_core_workers = DEFAULT_HIGH_CORE_WORKERS,
                         max_workers = MAX_WORKERS,
                         fallback_workers = FALLBACK_WORKERS,
-                        "p78_parallel: installed V3-2.1 {workers}-way dynamic chunk slicing + 4-ahead prefetch at 0x016E_FAB6"
+                        "p78_parallel: installed V3-2.1 {workers}-way dynamic chunk slicing (chunk={chunk_size}) + 4-ahead prefetch at 0x016E_FAB6"
                     );
                     true
                 }
@@ -2972,7 +3065,9 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         return r;
     };
 
-    if target_workers > FALLBACK_WORKERS && active_workers == FALLBACK_WORKERS {
+    if target_workers > DEFAULT_HIGH_CORE_WORKERS && active_workers == DEFAULT_HIGH_CORE_WORKERS {
+        PARALLEL_FALLBACK_6W.fetch_add(1, Ordering::Relaxed);
+    } else if target_workers > FALLBACK_WORKERS && active_workers == FALLBACK_WORKERS {
         PARALLEL_FALLBACK_4W.fetch_add(1, Ordering::Relaxed);
     }
     LAST_ACTIVE_WORKERS.store(active_workers as u32, Ordering::Relaxed);
@@ -3099,7 +3194,9 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
             tracing::info!(
                 dispatches = n_disp,
                 workers = target_workers,
+                chunk_size = configured_chunk_size(),
                 last_active = LAST_ACTIVE_WORKERS.load(Ordering::Relaxed),
+                fallback_6w = PARALLEL_FALLBACK_6W.load(Ordering::Relaxed),
                 fallback_4w = PARALLEL_FALLBACK_4W.load(Ordering::Relaxed),
                 small_skip = PARALLEL_SMALL_SKIPPED.load(Ordering::Relaxed),
                 tight_fb = PARALLEL_TIGHT_FALLBACKS.load(Ordering::Relaxed),
@@ -3389,14 +3486,16 @@ mod tests {
     }
 
     #[test]
-    fn worker_count_scales_to_6_and_rel32_span_check() {
-        assert_eq!(MAX_WORKERS, 6);
+    fn worker_count_scales_to_8_and_rel32_span_check() {
+        assert_eq!(MAX_WORKERS, 8);
+        assert_eq!(DEFAULT_HIGH_CORE_WORKERS, 6);
         assert_eq!(FALLBACK_WORKERS, 4);
-        assert_eq!(CODE_SLAB_BYTES, 0x10_0000);
-        assert_eq!(SHARED_DATA_OFF, 6 * WORKER_DATA_STRIDE);
-        assert_eq!(DATA_SLAB_BYTES, 6 * WORKER_DATA_STRIDE + 0x1000);
+        assert_eq!(CODE_SLAB_BYTES, 0x14_0000);
+        assert_eq!(SHARED_DATA_OFF, 8 * WORKER_DATA_STRIDE);
+        assert_eq!(DATA_SLAB_BYTES, 8 * WORKER_DATA_STRIDE + SHARED_DATA_BYTES);
 
-        // Runtime policy: >= 16 logical threads => 6, < 16 => 4, explicit env overrides honored.
+        // Runtime policy: >= 16 logical threads => 6 (conservative default until A/B proves 8),
+        // < 16 => 4, explicit env overrides 4..=8 honored.
         assert_eq!(resolve_configured_workers(8, None), 4);
         assert_eq!(resolve_configured_workers(12, None), 4);
         assert_eq!(resolve_configured_workers(15, None), 4);
@@ -3407,49 +3506,263 @@ mod tests {
         assert_eq!(resolve_configured_workers(16, Some(" 4 ")), 4);
         assert_eq!(resolve_configured_workers(8, Some("5")), 5);
         assert_eq!(resolve_configured_workers(8, Some("6")), 6);
+        assert_eq!(resolve_configured_workers(16, Some("7")), 7);
+        assert_eq!(resolve_configured_workers(16, Some("8")), 8);
         assert_eq!(resolve_configured_workers(16, Some("2")), 4);
-        assert_eq!(resolve_configured_workers(16, Some("9")), 6);
+        assert_eq!(resolve_configured_workers(16, Some("12")), 8);
         assert_eq!(resolve_configured_workers(16, Some("bogus")), 6);
         assert_eq!(resolve_configured_workers(12, Some("0")), 4);
 
         // Dispatch word packing + 28-bit wrap skipping 0.
         assert_eq!(next_dispatch_seq(0), 1);
-        let w6 = pack_dispatch_word(1, 6);
+        let w8 = pack_dispatch_word(1, 8);
+        assert_eq!(unpack_dispatch_active(w8), 8);
+        assert_eq!(next_dispatch_seq(w8), 2);
+        let w6 = pack_dispatch_word(2, 6);
         assert_eq!(unpack_dispatch_active(w6), 6);
-        assert_eq!(next_dispatch_seq(w6), 2);
         let w_max = pack_dispatch_word(DISPATCH_SEQ_MASK, 4);
         assert_eq!(unpack_dispatch_active(w_max), 4);
         assert_eq!(next_dispatch_seq(w_max), 1);
 
-        let base = 0x1_4000_0000usize;
-        let stub = base.wrapping_add(0x0B20_0000);
-        let data_below = (base + NEAR_DATA_HINT_OFF) - 0x4000_0000;
+        let img_origin = 0x1_4000_0000usize;
+        let stub = img_origin.wrapping_add(0x0B20_0000);
+        let data_below = (img_origin + NEAR_DATA_HINT_OFF) - 0x4000_0000;
         assert!(span_within_rel32(stub, CODE_SLAB_BYTES, data_below, DATA_SLAB_BYTES));
-        assert!(span_within_rel32(stub, CODE_SLAB_BYTES, base, IMAGE_REL32_SPAN));
+        assert!(span_within_rel32(stub, CODE_SLAB_BYTES, img_origin, IMAGE_REL32_SPAN));
         assert!(!span_within_rel32(stub, CODE_SLAB_BYTES, stub + 0x8000_0000, DATA_SLAB_BYTES));
-        assert!(!span_within_rel32(usize::MAX - 8, 64, base, DATA_SLAB_BYTES));
+        assert!(!span_within_rel32(usize::MAX - 8, 64, img_origin, DATA_SLAB_BYTES));
     }
 
     #[test]
-    fn d918_budget_fallback_6_to_4_to_serial_and_partition_parity() {
-        // 6-worker configured: 6144 -> 6, 5000 -> graceful 4 (NOT serial!), 4096 -> 4, 4095 -> None.
+    fn shared_data_cache_lines_are_disjoint_and_in_bounds() {
+        let lines = [
+            OFF_LOCK_BUCKET / 64,
+            OFF_LOCK_SWISS_B / 64,
+            OFF_SEQ_SWISS_B / 64,
+            OFF_LOCK_SWISS_A / 64,
+            OFF_SEQ_SWISS_A / 64,
+            OFF_LOCK_ITEMS / 64,
+            OFF_LOCK_D894 / 64,
+            OFF_LOCK_647A / 64,
+            OFF_PROLOGUE_254 / 64,
+            OFF_CHUNK_NEXT / 64,
+            OFF_D918_NEXT / 64,
+            OFF_CHUNK_TOTAL / 64,
+        ];
+        let unique: std::collections::HashSet<usize> = lines.into_iter().collect();
+        assert_eq!(unique.len(), lines.len(), "shared data cache lines collide: {lines:?}");
+
+        assert_ne!(OFF_SEQ_SWISS_B / 64, OFF_LOCK_SWISS_B / 64);
+        assert_ne!(OFF_SEQ_SWISS_A / 64, OFF_LOCK_SWISS_A / 64);
+        assert_ne!(OFF_CHUNK_TOTAL / 64, OFF_CHUNK_NEXT / 64);
+        assert_ne!(OFF_D918_GLOBAL_CAP / 64, OFF_D918_NEXT / 64);
+        assert_eq!(OFF_CHUNK_TOTAL / 64, OFF_D918_GLOBAL_CAP / 64);
+
+        for (off, sz) in [
+            (OFF_LOCK_BUCKET, 1usize),
+            (OFF_LOCK_SWISS_B, 1),
+            (OFF_SEQ_SWISS_B, 4),
+            (OFF_LOCK_SWISS_A, 1),
+            (OFF_SEQ_SWISS_A, 4),
+            (OFF_LOCK_ITEMS, 1),
+            (OFF_LOCK_D894, 1),
+            (OFF_LOCK_647A, 1),
+            (OFF_PROLOGUE_254, 4),
+            (OFF_PROLOGUE_258, 4),
+            (OFF_PROLOGUE_EPOCH, 4),
+            (OFF_TARGET_EPOCH, 4),
+            (OFF_CHUNK_NEXT, 4),
+            (OFF_D918_NEXT, 4),
+            (OFF_CHUNK_TOTAL, 4),
+            (OFF_D918_GLOBAL_CAP, 4),
+        ] {
+            assert!(off + sz <= SHARED_DATA_BYTES, "offset {off:#x}+{sz} overflows SHARED_DATA_BYTES");
+        }
+        assert_eq!(OFF_PROLOGUE_254 % 64, 0);
+        assert_eq!(OFF_PROLOGUE_258 / 64, OFF_PROLOGUE_254 / 64);
+        assert_eq!(OFF_PROLOGUE_EPOCH / 64, OFF_PROLOGUE_254 / 64);
+        assert_eq!(OFF_TARGET_EPOCH / 64, OFF_PROLOGUE_254 / 64);
+    }
+
+    #[test]
+    fn chunk_size_clamps_to_safe_d918_headroom_range() {
+        assert_eq!(resolve_configured_chunk(None), 24);
+        assert_eq!(resolve_configured_chunk(Some("0")), 24);
+        assert_eq!(resolve_configured_chunk(Some("bogus")), 24);
+        assert_eq!(resolve_configured_chunk(Some("1")), 16);
+        assert_eq!(resolve_configured_chunk(Some("8")), 16);
+        assert_eq!(resolve_configured_chunk(Some("16")), 16);
+        assert_eq!(resolve_configured_chunk(Some("24")), 24);
+        assert_eq!(resolve_configured_chunk(Some(" 48 ")), 48);
+        assert_eq!(resolve_configured_chunk(Some("64")), 64);
+        assert_eq!(resolve_configured_chunk(Some("96")), 96);
+        assert_eq!(resolve_configured_chunk(Some("128")), 96);
+        assert_eq!(resolve_configured_chunk(Some("999999")), 96);
+        assert!(MAX_CHUNK_SIZE * D918_SAFE_SLOTS_PER_ENTITY <= D918_REFILL_HEADROOM);
+        assert!(MAX_CHUNK_SIZE <= 127, "add eax, imm8 requires chunk <= 127");
+    }
+
+    #[test]
+    fn inline_lock_fast_head_and_cold_tail_decode_and_execute() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        } as usize;
+        assert_ne!(page, 0);
+
+        let lock_addr = page + 0x800;
+        let seq_addr = page + 0x804;
+        let holds_addr = page + 0x808;
+        let calls_addr = page + 0x810;
+        let spins_addr = page + 0x818;
+
+        for (name, slot_off, is_prof) in [("plain", 0usize, false), ("prof", 0x200usize, true)] {
+            let entry = page + slot_off;
+            let mut cw = CodeWriter::new(entry, 0x200);
+            let call_arg = is_prof.then_some(calls_addr);
+            let spin_arg = is_prof.then_some(spins_addr);
+            let lock_patch = emit_inline_lock_head(
+                &mut cw,
+                lock_addr,
+                Some(seq_addr),
+                Some(holds_addr),
+                call_arg,
+                spin_arg,
+            )
+            .unwrap();
+            // 80-byte body matching `stub_9cd0_a567` worst-case rel8/rel32 reach.
+            let body_start = cw.buf.len();
+            cw.buf.resize(body_start + 80, 0x90);
+            cw.emit(&[0xC3]); // ret
+            emit_inline_lock_cold_tail(&mut cw, lock_addr, lock_patch).unwrap();
+            assert!(cw.buf.len() <= 0x200);
+
+            let mut dec = Decoder::with_ip(64, &cw.buf, entry as u64, DecoderOptions::NONE);
+            let mut saw_cmp_before_xchg = false;
+            let mut saw_xchg = false;
+            let mut saw_ret = false;
+            let mut saw_pause = false;
+            let mut saw_lock_inc_spin = false;
+            let mut saw_back_jmp_rel32 = false;
+            while dec.can_decode() {
+                let ins = dec.decode();
+                assert!(!ins.is_invalid(), "{name}: invalid insn at {:#x}", ins.ip());
+                match ins.mnemonic() {
+                    iced_x86::Mnemonic::Cmp if !saw_xchg => saw_cmp_before_xchg = true,
+                    iced_x86::Mnemonic::Xchg => saw_xchg = true,
+                    iced_x86::Mnemonic::Ret => saw_ret = true,
+                    iced_x86::Mnemonic::Pause => {
+                        assert!(saw_ret, "{name}: pause appeared on hot path before ret");
+                        saw_pause = true;
+                    }
+                    iced_x86::Mnemonic::Inc
+                        if saw_ret
+                            && ins.has_lock_prefix()
+                            && ins.memory_base() == iced_x86::Register::R10 =>
+                    {
+                        saw_lock_inc_spin = true;
+                    }
+                    iced_x86::Mnemonic::Jmp if saw_ret && ins.len() == 5 => {
+                        saw_back_jmp_rel32 = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                saw_cmp_before_xchg && saw_xchg && saw_ret && saw_pause,
+                "{name}: incomplete decode"
+            );
+            assert_eq!(saw_lock_inc_spin, is_prof, "{name}: spin counter mismatch");
+            assert_eq!(saw_back_jmp_rel32, is_prof, "{name}: rel32 fallback mismatch");
+
+            unsafe {
+                std::ptr::copy_nonoverlapping(cw.buf.as_ptr(), entry as *mut u8, cw.buf.len());
+                FlushInstructionCache(GetCurrentProcess(), entry as *const c_void, cw.buf.len());
+                (lock_addr as *mut u8).write(0);
+                (seq_addr as *mut u32).write(0);
+                (holds_addr as *mut u8).write(0);
+                (calls_addr as *mut u64).write(0);
+                (spins_addr as *mut u64).write(0);
+            }
+
+            let invoke = || -> u64 {
+                let r10_out: u64;
+                unsafe {
+                    std::arch::asm!(
+                        "call {f}",
+                        f = in(reg) entry,
+                        inout("r10") 0xCAFE_BABE_1234_5678u64 => r10_out,
+                    );
+                }
+                r10_out
+            };
+
+            // Uncontended acquire: preserves r10, bumps seq once (odd), sets holds=1.
+            assert_eq!(invoke(), 0xCAFE_BABE_1234_5678u64);
+            assert_eq!(unsafe { (lock_addr as *const u8).read() }, 1);
+            assert_eq!(unsafe { (seq_addr as *const u32).read() }, 1);
+            assert_eq!(unsafe { (holds_addr as *const u8).read() }, 1);
+            if is_prof {
+                assert_eq!(unsafe { (calls_addr as *const u64).read() }, 1);
+                assert_eq!(unsafe { (spins_addr as *const u64).read() }, 0);
+            }
+
+            // Contended acquire: spins in cold tail until released, preserves r10, bumps counters.
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                unsafe {
+                    (*(lock_addr as *const AtomicBool)).store(false, Ordering::Release);
+                }
+            });
+            assert_eq!(invoke(), 0xCAFE_BABE_1234_5678u64);
+            releaser.join().unwrap();
+            assert_eq!(unsafe { (lock_addr as *const u8).read() }, 1);
+            assert_eq!(unsafe { (seq_addr as *const u32).read() }, 2);
+            assert_eq!(unsafe { (holds_addr as *const u8).read() }, 1);
+            if is_prof {
+                assert_eq!(unsafe { (calls_addr as *const u64).read() }, 2);
+                assert!(unsafe { (spins_addr as *const u64).read() } >= 1);
+            }
+        }
+
+        unsafe {
+            let _ = VirtualFree(page as *mut c_void, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn d918_budget_fallback_8_to_6_to_4_to_serial_and_partition_parity() {
+        // 8-worker configured: 8192 -> 8, 7000 -> graceful 6, 6144 -> 6, 5000 -> 4, 4096 -> 4, 4095 -> None.
+        assert_eq!(choose_active_workers_for_budget(8, 8192, 8 * 256, 1024, 8 * 32), Some(8));
+        assert_eq!(choose_active_workers_for_budget(8, 7000, 8 * 256, 1024, 8 * 32), Some(6));
+        assert_eq!(choose_active_workers_for_budget(8, 6144, 8 * 256, 1024, 8 * 32), Some(6));
+        assert_eq!(choose_active_workers_for_budget(8, 5000, 8 * 256, 1024, 8 * 32), Some(4));
+        assert_eq!(choose_active_workers_for_budget(8, 4096, 8 * 256, 1024, 8 * 32), Some(4));
+        assert_eq!(choose_active_workers_for_budget(8, 4095, 8 * 256, 1024, 8 * 32), None);
+        // Tight `647e` or `644c` for 8 steps down 8 -> 6 -> 4 -> None.
+        assert_eq!(choose_active_workers_for_budget(8, 16384, 7 * 256, 0, 0), Some(6));
+        assert_eq!(choose_active_workers_for_budget(8, 16384, 5 * 256, 0, 0), Some(4));
+        assert_eq!(choose_active_workers_for_budget(8, 16384, 3 * 256, 0, 0), None);
+        assert_eq!(choose_active_workers_for_budget(8, 16384, 4096, 512, 7 * 32), Some(6));
+        assert_eq!(choose_active_workers_for_budget(8, 16384, 4096, 512, 5 * 32), Some(4));
+        assert_eq!(choose_active_workers_for_budget(8, 16384, 4096, 512, 3 * 32), None);
+        // 7-worker configured falls back 7 -> 6 -> 4 -> None.
+        assert_eq!(choose_active_workers_for_budget(7, 7168, 4096, 0, 0), Some(7));
+        assert_eq!(choose_active_workers_for_budget(7, 6500, 4096, 0, 0), Some(6));
+        assert_eq!(choose_active_workers_for_budget(7, 5000, 4096, 0, 0), Some(4));
+        // 6-worker configured: 6144 -> 6, 5000 -> 4, 4095 -> None.
         assert_eq!(choose_active_workers_for_budget(6, 6144, 6 * 256, 1024, 6 * 32), Some(6));
         assert_eq!(choose_active_workers_for_budget(6, 5000, 6 * 256, 1024, 6 * 32), Some(4));
         assert_eq!(choose_active_workers_for_budget(6, 4096, 6 * 256, 1024, 6 * 32), Some(4));
         assert_eq!(choose_active_workers_for_budget(6, 4095, 6 * 256, 1024, 6 * 32), None);
-        // Tight `647e` or `644c` for 6 falls back to 4 before serial.
-        assert_eq!(choose_active_workers_for_budget(6, 16384, 5 * 256, 0, 0), Some(4));
-        assert_eq!(choose_active_workers_for_budget(6, 16384, 3 * 256, 0, 0), None);
-        assert_eq!(choose_active_workers_for_budget(6, 16384, 4096, 512, 5 * 32), Some(4));
-        assert_eq!(choose_active_workers_for_budget(6, 16384, 4096, 512, 3 * 32), None);
-        // 5-worker configured falls back to 4 at 4500; 4-worker configured stays 4 at 5000.
-        assert_eq!(choose_active_workers_for_budget(5, 5120, 4096, 0, 0), Some(5));
-        assert_eq!(choose_active_workers_for_budget(5, 4500, 4096, 0, 0), Some(4));
+        // 4-worker configured stays 4 at 5000.
         assert_eq!(choose_active_workers_for_budget(4, 5000, 4096, 0, 0), Some(4));
         assert_eq!(choose_active_workers_for_budget(4, 4095, 4096, 0, 0), None);
 
-        // Verify disjoint, contiguous, exact-ceiling partitions for both 4 and 6 active workers.
-        for active in [FALLBACK_WORKERS, MAX_WORKERS] {
+        // Verify disjoint, contiguous, exact-ceiling partitions for 4, 6, and 8 active workers.
+        for active in [FALLBACK_WORKERS, DEFAULT_HIGH_CORE_WORKERS, MAX_WORKERS] {
             let (es, ee, cs, ce) = compute_partition_ranges(active, 17, 4099, 101, 2003);
             assert_eq!(es[0], 17);
             assert_eq!(cs[0], 101);
@@ -3474,7 +3787,7 @@ mod tests {
     }
 
     #[test]
-    fn six_worker_code_slab_and_data_slab_fit_and_decode_all_6_instances() {
+    fn eight_worker_code_slab_and_data_slab_fit_and_decode_all_8_instances() {
         let img_origin = 0x1_4000_0000usize;
         let fake_data = img_origin + 0x0400_0000;
         let code_slab = img_origin + 0x0B20_0000;
@@ -3549,10 +3862,10 @@ mod tests {
             stub_spans.push((s0, cw.buf.len()));
         }
 
-        // Exact 6-worker footprint leaves huge headroom inside 1 MiB `CODE_SLAB_BYTES`.
+        // Exact 8-worker footprint leaves generous headroom inside 1.25 MiB `CODE_SLAB_BYTES`.
         assert!(
-            cw.buf.len() + 6 * 4096 < CODE_SLAB_BYTES,
-            "6-worker code slab too tight: {} bytes vs {CODE_SLAB_BYTES}",
+            cw.buf.len() + 8 * 4096 < CODE_SLAB_BYTES,
+            "8-worker code slab too tight: {} bytes vs {CODE_SLAB_BYTES}",
             cw.buf.len()
         );
         for w in 1..MAX_WORKERS {

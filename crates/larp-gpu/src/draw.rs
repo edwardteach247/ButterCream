@@ -231,6 +231,17 @@ fn prefetch_t0<T>(ptr: *const T) {
     let _ = ptr;
 }
 
+/// Prefetches `Built` cache lines 0 (`made..shift_epoch`) and 1 (`chunk..has_bytes`).
+#[cfg(any(not(feature = "diagnostics"), test))]
+#[inline(always)]
+fn prefetch_built_cl0_cl1(b: &Built) {
+    let p: *const Built = b;
+    prefetch_t0(p);
+    // `Built` is `#[repr(C, align(64))]` with CL1 (`chunk`, `offset`, `word_len`,
+    // `mirror_epoch`, `mirror_first`, `mirror_count`, `has_bytes`) at byte offset 64.
+    prefetch_t0(p.cast::<u8>().wrapping_add(64));
+}
+
 #[inline(never)]
 fn ensure_dir_pin_slow(pin: &mut Option<crate::shadow::DirPin>) {
     *pin = crate::shadow::dir_pin();
@@ -2813,6 +2824,16 @@ impl PersistentBuilt {
             .filter(|b| b.last_used_gen == self.epoch)
     }
 
+    /// Non-faulting prefetch of `Built` CL0+CL1 for persistent slot `i` without
+    /// dereferencing `b.last_used_gen` (avoids stalling the caller loop).
+    #[cfg(any(not(feature = "diagnostics"), test))]
+    #[inline(always)]
+    fn prefetch(&self, i: u32) {
+        if let Some(Some(b)) = self.slots.get(i as usize) {
+            prefetch_built_cl0_cl1(b);
+        }
+    }
+
     #[inline]
     fn get_or_insert(&mut self, i: u32, pool: &mut Vec<Box<Built>>, pool_bytes: &mut usize) -> &mut Box<Built> {
         let idx = i as usize;
@@ -4520,7 +4541,11 @@ const DIRECT_SLOTS: usize = 512;
 const DIRECT_HANDLE_SLOTS: usize = 512;
 const DIRECT_SETS: usize = DIRECT_SLOTS / 2;
 const DIRECT_HANDLE_SETS: usize = DIRECT_HANDLE_SLOTS / 2;
-const DIRECT_HANDLE_GEN_LIMIT: u32 = 1u32 << 31;
+const DIRECT_HANDLE_GEN_LIMIT: u32 = 1u32 << 30;
+/// Bit 31 marks a permanently-null / non-buffer handle entry whose `(rec_i, rec_gen)`
+/// cannot yield a GPU VA across `list.id()`, `refresh_epoch`, or `heap_key` transitions.
+/// Transient generation tags use `(1..DIRECT_HANDLE_GEN_LIMIT) << 1`, so bit 31 is always 0.
+const DIRECT_HANDLE_PERM_NONE_TAG: u32 = 1u32 << 31;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HandleProbe {
@@ -4626,23 +4651,32 @@ impl DirectMemo {
         rec_gen: u32,
         probe: HandleProbe,
     ) -> Result<Option<u64>, usize> {
-        if self.handle_list != list || self.handle_heap != heap || self.handle_gen == 0 {
+        let list_changed =
+            self.handle_list != list || self.handle_heap != heap || self.handle_gen == 0;
+        if list_changed {
             self.handle_list = list;
             self.handle_heap = heap;
             if !self.handle_slots.is_empty() || self.handle_gen == 0 {
                 self.advance_handle_gen();
             }
-            let set = match probe {
-                HandleProbe::SetPrefetched(set) => set,
-                HandleProbe::MruMatched | HandleProbe::Uninit => Self::handle_set(slot_va, end_flags),
-            };
-            return Err(set);
+            if self.handle_slots.is_empty() {
+                let set = match probe {
+                    HandleProbe::SetPrefetched(set) => set,
+                    HandleProbe::MruMatched | HandleProbe::Uninit => {
+                        Self::handle_set(slot_va, end_flags)
+                    }
+                };
+                return Err(set);
+            }
         }
         let rec_key = (u64::from(rec_gen) << 32) | u64::from(rec_i);
         let want = self.handle_gen << 1;
         let set = match probe {
             HandleProbe::MruMatched => {
-                if (self.handle_mru.tag & !1) == want && self.handle_mru.rec_key == rec_key {
+                let mru_tag = self.handle_mru.tag & !1;
+                if (mru_tag == want || mru_tag == DIRECT_HANDLE_PERM_NONE_TAG)
+                    && self.handle_mru.rec_key == rec_key
+                {
                     let ans = self.handle_mru.answer;
                     return Ok((ans != DirectSlot::NONE).then_some(ans));
                 }
@@ -4655,13 +4689,15 @@ impl DirectMemo {
             return Err(set);
         };
         let ways = &mut slot_set.0;
-        let s = if (ways[0].tag & !1) == want
+        let w0_tag = ways[0].tag & !1;
+        let w1_tag = ways[1].tag & !1;
+        let s = if (w0_tag == want || w0_tag == DIRECT_HANDLE_PERM_NONE_TAG)
             && ways[0].slot_va == slot_va
             && ways[0].end_flags == end_flags
             && ways[0].rec_key == rec_key
         {
             &mut ways[0]
-        } else if (ways[1].tag & !1) == want
+        } else if (w1_tag == want || w1_tag == DIRECT_HANDLE_PERM_NONE_TAG)
             && ways[1].slot_va == slot_va
             && ways[1].end_flags == end_flags
             && ways[1].rec_key == rec_key
@@ -4710,7 +4746,71 @@ impl DirectMemo {
         }
     }
 
-    /// Inserts into precomputed `set` (returned by `get_handle_with_set` miss),
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn put_handle_in_set_raw(
+        &mut self,
+        slot_va: u64,
+        end_flags: u32,
+        set: usize,
+        rec_i: u32,
+        rec_gen: u32,
+        gpu: Option<u64>,
+        perm_none: bool,
+    ) {
+        if self.handle_slots.is_empty() {
+            self.init_or_wrap_handle();
+        }
+        debug_assert!(self.handle_gen != 0 && self.handle_gen < DIRECT_HANDLE_GEN_LIMIT);
+        let rec_key = (u64::from(rec_gen) << 32) | u64::from(rec_i);
+        let want = self.handle_gen << 1;
+        let entry_tag = if perm_none { DIRECT_HANDLE_PERM_NONE_TAG } else { want };
+        let answer = if perm_none {
+            DirectSlot::NONE
+        } else {
+            gpu.unwrap_or(DirectSlot::NONE)
+        };
+        let new_slot = DirectHandleSlot {
+            slot_va,
+            end_flags,
+            tag: entry_tag,
+            rec_key,
+            answer,
+        };
+        self.handle_mru = new_slot;
+        let ways = &mut self.handle_slots[set].0;
+        let w0_tag = ways[0].tag & !1;
+        let w0_live = w0_tag == want || w0_tag == DIRECT_HANDLE_PERM_NONE_TAG;
+        if w0_live && ways[0].slot_va == slot_va && ways[0].end_flags == end_flags {
+            ways[0].tag = entry_tag;
+            ways[0].rec_key = rec_key;
+            ways[0].answer = answer;
+            return;
+        }
+        let w1_tag = ways[1].tag & !1;
+        let w1_live = w1_tag == want || w1_tag == DIRECT_HANDLE_PERM_NONE_TAG;
+        let way1_hit = w1_live && ways[1].slot_va == slot_va && ways[1].end_flags == end_flags;
+        if way1_hit
+            && w1_tag == entry_tag
+            && ways[1].rec_key == rec_key
+            && ways[1].answer == answer
+        {
+            if ways[1].tag & 1 == 0 {
+                ways[1].tag |= 1;
+            }
+            return;
+        }
+        if way1_hit || w0_live {
+            let mut old0 = ways[0];
+            if !way1_hit && (old0.tag & 1) != 0 && (ways[1].tag & 1) != 0 && w1_live {
+                old0.tag &= !1;
+            }
+            ways[1] = old0;
+        }
+        ways[0] = new_slot;
+    }
+
+    /// Inserts into precomputed `set` (returned by `get_handle_with_probe` miss),
     /// skipping redundant `handle_set` hashing and `handle_gen` wrap checks.
     #[inline]
     fn put_handle_in_set(
@@ -4722,42 +4822,21 @@ impl DirectMemo {
         rec_gen: u32,
         gpu: Option<u64>,
     ) {
-        if self.handle_slots.is_empty() {
-            self.init_or_wrap_handle();
-        }
-        debug_assert!(self.handle_gen != 0 && self.handle_gen < DIRECT_HANDLE_GEN_LIMIT);
-        let rec_key = (u64::from(rec_gen) << 32) | u64::from(rec_i);
-        let generation = self.handle_gen;
-        let want = generation << 1;
-        let answer = gpu.unwrap_or(DirectSlot::NONE);
-        let new_slot = DirectHandleSlot {
-            slot_va,
-            end_flags,
-            tag: want,
-            rec_key,
-            answer,
-        };
-        self.handle_mru = new_slot;
-        let ways = &mut self.handle_slots[set].0;
-        if (ways[0].tag & !1) == want
-            && ways[0].slot_va == slot_va
-            && ways[0].end_flags == end_flags
-        {
-            ways[0].tag = want;
-            ways[0].rec_key = rec_key;
-            ways[0].answer = answer;
-            return;
-        }
-        let hot = want | 1;
-        let way1_hit = (ways[1].tag & !1) == want
-            && ways[1].slot_va == slot_va
-            && ways[1].end_flags == end_flags;
-        let mut old0 = ways[0];
-        if !way1_hit && old0.tag == hot && ways[1].tag == hot {
-            old0.tag = want;
-        }
-        ways[1] = old0;
-        ways[0] = new_slot;
+        self.put_handle_in_set_raw(slot_va, end_flags, set, rec_i, rec_gen, gpu, false);
+    }
+
+    /// Inserts a permanently-null / non-buffer handle resolution whose `(rec_i, rec_gen)`
+    /// cannot yield a GPU VA across `list.id()`, `refresh_epoch`, or `heap_key` transitions.
+    #[inline]
+    fn put_handle_perm_none_in_set(
+        &mut self,
+        slot_va: u64,
+        end_flags: u32,
+        set: usize,
+        rec_i: u32,
+        rec_gen: u32,
+    ) {
+        self.put_handle_in_set_raw(slot_va, end_flags, set, rec_i, rec_gen, None, true);
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -8397,18 +8476,37 @@ impl State {
             Ok(gpu) => return gpu,
             Err(set) => set,
         };
+        let mut perm_none = false;
         let (is_constant, (address, size)) =
             if let Some(range) = crate::descriptor::constant_range_opt(rec_i, rec_gen) {
+                if range.0 == 0 || range.1 == 0 {
+                    // Inline `CONSTANT` record header is immutable forever; never depends on
+                    // `list.id()`, `refresh_epoch`, or `heap_key`.
+                    self.direct
+                        .put_handle_perm_none_in_set(slot_va, end_flags, set, rec_i, rec_gen);
+                    return None;
+                }
                 (true, range)
             } else {
                 let view = crate::descriptor::view_from_head(rec_i, rec_gen)?;
                 match &view {
                     &View::Constant(address, size) => (true, (address, size)),
                     view => {
+                        let permanent = crate::descriptor::key_never_expires(rec_i, rec_gen);
                         match Self::resolve_non_constant_direct(
                             d.end,
                             direct_buffers_host(),
-                            || crate::descriptor::host::buffer_range(view),
+                            || {
+                                let range = crate::descriptor::host::buffer_range(view);
+                                match range {
+                                    None if permanent => perm_none = true,
+                                    Some((addr, len)) if permanent && (addr == 0 || len == 0) => {
+                                        perm_none = true;
+                                    }
+                                    _ => {}
+                                }
+                                range
+                            },
                             |address, len, size| {
                                 self.direct_buffer_view_range(
                                     list,
@@ -8421,15 +8519,29 @@ impl State {
                                     cbv,
                                 )
                             },
-                        )? {
-                            Ok(range) => (false, range),
-                            Err((gpu, keep)) => {
+                        ) {
+                            Some(Ok(range)) => (false, range),
+                            Some(Err((gpu, keep))) => {
                                 if keep {
-                                    self.direct.put_handle_in_set(
-                                        slot_va, end_flags, set, rec_i, rec_gen, gpu,
-                                    );
+                                    if gpu.is_none() && perm_none {
+                                        self.direct.put_handle_perm_none_in_set(
+                                            slot_va, end_flags, set, rec_i, rec_gen,
+                                        );
+                                    } else {
+                                        self.direct.put_handle_in_set(
+                                            slot_va, end_flags, set, rec_i, rec_gen, gpu,
+                                        );
+                                    }
                                 }
                                 return gpu;
+                            }
+                            None => {
+                                if perm_none {
+                                    self.direct.put_handle_perm_none_in_set(
+                                        slot_va, end_flags, set, rec_i, rec_gen,
+                                    );
+                                }
+                                return None;
                             }
                         }
                     }
@@ -8439,6 +8551,9 @@ impl State {
             if is_constant {
                 self.direct
                     .put_handle_in_set(slot_va, end_flags, set, rec_i, rec_gen, None);
+            } else if perm_none {
+                self.direct
+                    .put_handle_perm_none_in_set(slot_va, end_flags, set, rec_i, rec_gen);
             }
             return None;
         }
@@ -12999,6 +13114,13 @@ impl State {
                     prefetch_t0(next_tp as *const crate::pipeline::host::TablePlan);
                     if let Some(ns) = table_slots.get(usize::from(next_tp.slot)) {
                         prefetch_t0(ns as *const SlotTable);
+                        if ns.state_gen == slot_gen {
+                            match ns.described {
+                                Described::Transient(_) => prefetch_built_cl0_cl1(&ns.built),
+                                Described::Persistent(i) => persistent.prefetch(i),
+                                Described::None => {}
+                            }
+                        }
                     }
                 }
                 let slot = table_plan.slot;
@@ -13066,7 +13188,11 @@ impl State {
                     fast_break = FastBreak::NeedFullCheck { at, described, first, table, writes };
                     break;
                 }
-                if !b.mirror_fresh_advance(dirty_ring, first, mirror_epoch) {
+                let mirror_ok = match b.mirror_fresh_fast(first, mirror_epoch) {
+                    Some(ok) => ok,
+                    None => b.mirror_fresh_advance_slow(dirty_ring, first, mirror_epoch),
+                };
+                if !mirror_ok {
                     fast_break = FastBreak::StandMiss { at, described, first, table, writes };
                     break;
                 }
@@ -18604,6 +18730,35 @@ impl Built {
         self.mirror_count = count;
     }
 
+    /// O(1) CL1-only mirror freshness fast check for the `stage_lists` fast loop:
+    /// returns `Some(true)` when empty or already verified at `now_mirror_epoch`,
+    /// `Some(false)` when `mirror_first != first`, and `None` when the caller must
+    /// fall back to [`Self::mirror_fresh_advance_slow`] to scan `dirty_ring`.
+    #[cfg(any(not(feature = "diagnostics"), test))]
+    #[inline(always)]
+    fn mirror_fresh_fast(&self, first: u32, now_mirror_epoch: u64) -> Option<bool> {
+        if self.mirror_count == 0 {
+            return Some(true);
+        }
+        if self.mirror_first != first {
+            return Some(false);
+        }
+        (self.mirror_epoch.load(std::sync::atomic::Ordering::Relaxed) == now_mirror_epoch)
+            .then_some(true)
+    }
+
+    #[cfg(any(not(feature = "diagnostics"), test))]
+    #[cold]
+    #[inline(never)]
+    fn mirror_fresh_advance_slow(
+        &self,
+        dirty_ring: &crate::descriptor::mirror::MirrorDirtyRing,
+        first: u32,
+        now_mirror_epoch: u64,
+    ) -> bool {
+        self.mirror_fresh_advance(dirty_ring, first, now_mirror_epoch)
+    }
+
     /// Checks `[first .. first + mirror_count)` freshness against a caller-captured
     /// `now_mirror_epoch` (captured **before** calling this method!) and advances
     /// `self.mirror_epoch` in-place via `Relaxed` store when proven clean so
@@ -21081,5 +21236,142 @@ mod w83_bind_cpu_tests {
             ..Built::default()
         };
         assert!(State::standing_invalidation_fresh(&b_open_only, &now));
+    }
+
+    #[test]
+    fn w88b_direct_memo_perm_none_persists_while_transient_invalidates() {
+        let mut memo = DirectMemo::default();
+        let list_a = (1u64, 1u64);
+        let list_b_epoch = (1u64, 2u64);
+        let list_c = (2u64, 1u64);
+        let heap_a = 10u64;
+        let heap_b = 20u64;
+
+        let va_perm = 0x4000u64;
+        let set_p = DirectMemo::handle_set(va_perm, 16);
+        let mut peers = Vec::new();
+        for n in 1u64..100_000 {
+            let va = va_perm + n * 32;
+            if DirectMemo::handle_set(va, 16) == set_p {
+                peers.push(va);
+                if peers.len() == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(peers.len(), 2);
+        let (va_tran, va_third) = (peers[0], peers[1]);
+
+        // Seed `list_a`/`heap_a` via `get_handle_with_probe`, insert permanent `None` and transient `Some(gpu)`.
+        assert!(memo.get_handle_with_probe(list_a, heap_a, va_perm, 16, 1, 7, HandleProbe::Uninit).is_err());
+        memo.put_handle_perm_none_in_set(va_perm, 16, set_p, 1, 7);
+        memo.put_handle_in_set(va_tran, 16, set_p, 2, 7, Some(0xBEE0));
+        assert_eq!(memo.get_handle(list_a, heap_a, va_perm, 16, 1, 7), Some(None));
+        assert_eq!(memo.get_handle(list_a, heap_a, va_tran, 16, 2, 7), Some(Some(0xBEE0)));
+
+        // Re-inserting an identical `PERM_NONE` in way 1 must NOT shift `ways[1] = old0`.
+        assert_eq!(memo.handle_slots[set_p].0[0].slot_va, va_tran);
+        assert_eq!(memo.handle_slots[set_p].0[1].slot_va, va_perm);
+        memo.put_handle_perm_none_in_set(va_perm, 16, set_p, 1, 7);
+        assert_eq!(memo.handle_slots[set_p].0[0].slot_va, va_tran);
+        assert_eq!(memo.handle_slots[set_p].0[1].slot_va, va_perm);
+        assert_eq!(memo.handle_slots[set_p].0[1].tag, DIRECT_HANDLE_PERM_NONE_TAG | 1);
+
+        // `refresh_epoch` change invalidates transient `Some(gpu)` AND transient `None`,
+        // while `PERM_NONE` survives via both `MruMatched` and `SetPrefetched`.
+        assert_eq!(memo.prefetch_handle_miss_probe(va_perm, 16), HandleProbe::MruMatched);
+        assert_eq!(
+            memo.get_handle_with_probe(list_b_epoch, heap_a, va_perm, 16, 1, 7, HandleProbe::MruMatched),
+            Ok(None)
+        );
+        assert_eq!(memo.get_handle(list_b_epoch, heap_a, va_tran, 16, 2, 7), None);
+
+        // Transient `None` inserted in `list_b_epoch` MUST invalidate on `list_c` AND `heap_b`.
+        memo.put_handle_in_set(va_tran, 16, set_p, 3, 7, None);
+        assert_eq!(memo.get_handle(list_b_epoch, heap_a, va_tran, 16, 3, 7), Some(None));
+        assert_eq!(memo.get_handle(list_c, heap_b, va_tran, 16, 3, 7), None);
+        // `PERM_NONE` still survives across `list.id()` AND `heap_key` via `SetPrefetched`.
+        let p_perm = memo.prefetch_handle_miss_probe(va_perm, 16);
+        assert!(matches!(p_perm, HandleProbe::SetPrefetched(s) if s == set_p));
+        assert_eq!(
+            memo.get_handle_with_probe(list_c, heap_b, va_perm, 16, 1, 7, p_perm),
+            Ok(None)
+        );
+
+        // Changed `rec_gen` misses `PERM_NONE` and updates in place without evicting peer.
+        memo.put_handle_in_set(va_third, 16, set_p, 9, 1, Some(0xCAFE));
+        assert_eq!(memo.handle_slots[set_p].0[0].slot_va, va_third);
+        assert_eq!(memo.handle_slots[set_p].0[1].slot_va, va_perm);
+        assert_eq!(memo.get_handle(list_c, heap_b, va_perm, 16, 1, 8), None);
+        memo.put_handle_in_set(va_perm, 16, set_p, 1, 8, Some(0xD00D));
+        assert_eq!(memo.get_handle(list_c, heap_b, va_perm, 16, 1, 8), Some(Some(0xD00D)));
+        assert_eq!(memo.get_handle(list_c, heap_b, va_third, 16, 9, 1), Some(Some(0xCAFE)));
+
+        // Both ways hot (`PERM_NONE` in way 0 + transient in way 1): CLOCK demotion clears
+        // only bit 0, preserving `DIRECT_HANDLE_PERM_NONE_TAG`.
+        memo.put_handle_perm_none_in_set(va_perm, 16, set_p, 1, 9);
+        assert_eq!(memo.get_handle(list_c, heap_b, va_perm, 16, 1, 9), Some(None));
+        assert_eq!(memo.get_handle(list_c, heap_b, va_third, 16, 9, 1), Some(Some(0xCAFE)));
+        memo.put_handle_in_set(va_tran, 16, set_p, 4, 1, Some(0xF00D));
+        assert_eq!(memo.handle_slots[set_p].0[1].slot_va, va_perm);
+        assert_eq!(memo.handle_slots[set_p].0[1].tag, DIRECT_HANDLE_PERM_NONE_TAG);
+
+        // Generation wrap clears both transient and `PERM_NONE` cleanly.
+        memo.handle_gen = DIRECT_HANDLE_GEN_LIMIT - 1;
+        memo.advance_handle_gen();
+        assert_eq!(memo.handle_gen, 1);
+        assert_eq!(memo.get_handle(list_c, heap_b, va_perm, 16, 1, 9), None);
+        assert_eq!(memo.get_handle(list_c, heap_b, va_tran, 16, 4, 1), None);
+    }
+
+    #[test]
+    fn w88b_stage_lists_mirror_fresh_fast_and_prefetch() {
+        let ring = crate::descriptor::mirror::MirrorDirtyRing::new();
+        let mut built = Built::default();
+
+        // `mirror_count == 0` short-circuits to `Some(true)` regardless of `first`/`epoch`.
+        built.set_mirror_fresh(0, 10, 0);
+        assert_eq!(built.mirror_fresh_fast(999, 42), Some(true));
+
+        // `mirror_first != first` short-circuits to `Some(false)` even if epochs match.
+        built.set_mirror_fresh(5, 100, 4);
+        assert_eq!(built.mirror_fresh_fast(104, 5), Some(false));
+        assert_eq!(built.mirror_fresh_fast(100, 5), Some(true));
+
+        // Stale epoch returns `None`, delegating strictly to `mirror_fresh_advance_slow`.
+        ring.record_dirty(500);
+        let e1 = ring.epoch();
+        built.set_mirror_fresh(0, 100, 4);
+        assert_eq!(built.mirror_fresh_fast(100, e1), None);
+        assert!(built.mirror_fresh_advance_slow(&ring, 100, e1));
+        assert_eq!(built.mirror_fresh_fast(100, e1), Some(true));
+
+        // In-range dirty slot fails slow check without advancing `mirror_epoch`.
+        ring.record_dirty(102);
+        let e2 = ring.epoch();
+        assert_eq!(built.mirror_fresh_fast(100, e2), None);
+        assert!(!built.mirror_fresh_advance_slow(&ring, 100, e2));
+        assert_eq!(built.mirror_epoch.load(std::sync::atomic::Ordering::Relaxed), e1);
+
+        // Ring overflow fails slow check without advancing `mirror_epoch`.
+        for i in 0..(crate::descriptor::mirror::RING_LEN + 4) {
+            ring.record_dirty(2000 + (i as u32 & 0xFF));
+        }
+        let e3 = ring.epoch();
+        assert_eq!(built.mirror_fresh_fast(100, e3), None);
+        assert!(!built.mirror_fresh_advance_slow(&ring, 100, e3));
+        assert_eq!(built.mirror_epoch.load(std::sync::atomic::Ordering::Relaxed), e1);
+
+        // Prefetch helpers execute safely on live and out-of-bounds slots.
+        prefetch_built_cl0_cl1(&built);
+        let persistent = PersistentBuilt {
+            slots: vec![Some(Box::new(built))],
+            active: vec![0],
+            epoch: 1,
+            oldest_gen: 1,
+            active_bytes: 0,
+        };
+        persistent.prefetch(0);
+        persistent.prefetch(99);
     }
 }

@@ -154,7 +154,7 @@ fn owned_ids() -> &'static [String] {
             .filter(|s| !s.is_empty())
             .collect();
         if !ids.is_empty() {
-            tracing::info!(owned = ?ids, "store: add-ons the user owns (LARP_OWNED)");
+            tracing::info!(owned_count = ids.len(), "store: add-ons configured (LARP_OWNED)");
         }
         ids
     })
@@ -166,8 +166,8 @@ fn owns_store_id(id: &str) -> bool {
         .any(|o| o == "ALL" || o == "*" || o.eq_ignore_ascii_case(id))
 }
 
-/// A durable's licence is valid if named in `LARP_OWNED` (or `LARP_OWNED=all`). Every queried ID is
-/// logged once with its answer so store IDs can be inspected from the log.
+/// A durable's licence is valid if named in `LARP_OWNED` (or `LARP_OWNED=all`).
+/// Each distinct queried ID logs only its grant result once (never raw store IDs).
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
@@ -180,7 +180,7 @@ extern "system" fn license_for_durables_async(
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|s| s.eq_ignore_ascii_case(&id)) {
         said.push(id.to_string());
-        tracing::info!(store_id = %id, owned, "store: durable licence asked");
+        tracing::info!(owned, "store: durable licence asked");
     }
     drop(said);
     license_for(owned, block)

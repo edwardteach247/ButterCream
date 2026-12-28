@@ -241,6 +241,25 @@ impl IndirectionTable {
         self.live_phys.load(Ordering::Relaxed)
     }
 
+    /// Prefetches `virt_to_phys[virt]` into L1D ahead of a subsequent
+    /// [`Self::lookup`] call. Non-faulting hint; zero OOB pointer arithmetic.
+    #[inline(always)]
+    pub(crate) fn prefetch_lookup(&self, virt: u32) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(slot) = self.virt_to_phys.get(virt as usize) {
+            // SAFETY: `_mm_prefetch` is a non-faulting hint and `slot` is an
+            // in-bounds reference returned by `slice::get`.
+            unsafe {
+                std::arch::x86_64::_mm_prefetch(
+                    std::ptr::from_ref(slot).cast::<i8>(),
+                    std::arch::x86_64::_MM_HINT_T0,
+                );
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = virt;
+    }
+
     #[inline(always)]
     pub(crate) fn lookup(&self, virt: u32) -> Option<u32> {
         let p = self.virt_to_phys.get(virt as usize)?.load(Ordering::Acquire);
