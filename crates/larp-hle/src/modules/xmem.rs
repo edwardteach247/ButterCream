@@ -106,6 +106,49 @@ pub fn register_arena4_canary_hook(hook: fn(usize, usize) -> bool) {
     let _ = ARENA4_CANARY_HOOK.set(hook);
 }
 
+/// Optional zero-cost hooks registered by `apps/larp/src/poolfix.rs` when
+/// `LARP_LAZY_ARENA4` is active (default ON, skipped when `+disableSharedPools`
+/// is present) to reserve Arena 4 with `MEM_RESERVE` only and demand-commit
+/// 64 KiB chunks in the lock-free VEH (`NS3-7.3 WL3-M2`).
+static ARENA4_LAZY_PREDICATE: OnceLock<fn(usize, u32, u64, u32) -> bool> = OnceLock::new();
+static ARENA4_LAZY_ON_RESERVE: OnceLock<fn(usize, usize, bool, u32, u64, u32)> = OnceLock::new();
+
+pub fn register_arena4_lazy_hooks(
+    should_reserve: fn(usize, u32, u64, u32) -> bool,
+    on_reserve: fn(usize, usize, bool, u32, u64, u32),
+) {
+    let _ = ARENA4_LAZY_PREDICATE.set(should_reserve);
+    let _ = ARENA4_LAZY_ON_RESERVE.set(on_reserve);
+}
+
+/// Records demand-committed chunks from a non-VEH thread (e.g., `poolfix`'s 10 s
+/// logger) so the lock-free VEH never acquires `VALLOC_REGIONS`.
+pub fn track_deferred_valloc_commit(base: usize, size: usize, gpu_opt: bool) {
+    track_valloc_commit(base, size, gpu_opt);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_arena4_lazy_eligible(
+    base: usize,
+    size: usize,
+    asked_kind: u32,
+    flags: u64,
+    asked_protect: u32,
+    on_demand: bool,
+    placeholder: bool,
+    use_large_pages: bool,
+    used_awe: bool,
+    predicate: Option<fn(usize, u32, u64, u32) -> bool>,
+) -> bool {
+    !on_demand
+        && !placeholder
+        && !use_large_pages
+        && !used_awe
+        && base == 0
+        && asked_kind & MEM_COMMIT != 0
+        && predicate.is_some_and(|pred| pred(size, asked_kind, flags, asked_protect))
+}
+
 fn commit_with_oom_retry<T>(
     retry_on: bool,
     is_oom: impl Fn(u32) -> bool,
@@ -1444,7 +1487,19 @@ fn virtual_alloc_aligned(
         && kind & MEM_REPLACE_PLACEHOLDER == 0
         && awe_arena_active_for_reservation(size);
     let mut used_awe = use_awe;
-    if on_demand {
+    let lazy_arena4 = is_arena4_lazy_eligible(
+        base as usize,
+        size,
+        asked_kind,
+        flags,
+        asked_protect,
+        on_demand,
+        placeholder,
+        use_large_pages,
+        used_awe,
+        ARENA4_LAZY_PREDICATE.get().copied(),
+    );
+    if on_demand || lazy_arena4 {
         kind &= !MEM_COMMIT;
     }
     if used_awe {
@@ -1650,6 +1705,27 @@ fn virtual_alloc_aligned(
     super::heapkeep::reserved(at as usize, size, asked_kind, flags, asked_protect);
     if on_demand {
         larp_gpu::wcdemand::reserved(at as usize, size, protect);
+    } else if lazy_arena4 {
+        tracing::info!(
+            at = format_args!("{at:p}"),
+            size,
+            size_mib = size >> 20,
+            asked_kind = format_args!("{asked_kind:#x}"),
+            kind = format_args!("{kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            protect = format_args!("{asked_protect:#x}"),
+            "xmem: arena4_lazy reserved without eager MEM_COMMIT"
+        );
+        if let Some(on_reserve) = ARENA4_LAZY_ON_RESERVE.get() {
+            on_reserve(
+                at as usize,
+                size,
+                flags & GPU_OPTIMAL_BIT != 0,
+                asked_kind,
+                flags,
+                asked_protect,
+            );
+        }
     } else if kind & MEM_COMMIT != 0 {
         track_valloc_commit(at as usize, size, flags & GPU_OPTIMAL_BIT != 0);
         if !placeholder_commit
@@ -6439,5 +6515,60 @@ mod working_set_tests {
         let (_, free_str, used_str) = low_room::format_low_va_layout(&used_only, 5);
         assert_eq!(free_str, "none");
         assert_eq!(used_str, "0x200000:48MiB(commit)");
+    }
+
+    #[test]
+    fn arena4_lazy_eligibility_skips_special_alloc_kinds_and_matches_predicate() {
+        fn match_563m(size: usize, _kind: u32, _flags: u64, _protect: u32) -> bool {
+            size == 563 * MIB
+        }
+        let sz = 563 * MIB;
+        let commit_kind = MEM_RESERVE | MEM_COMMIT;
+        assert!(is_arena4_lazy_eligible(0, sz, commit_kind, 0x200, PAGE_READWRITE, false, false, false, false, Some(match_563m)));
+        // Missing predicate or mismatched size.
+        assert!(!is_arena4_lazy_eligible(0, sz, commit_kind, 0x200, PAGE_READWRITE, false, false, false, false, None));
+        assert!(!is_arena4_lazy_eligible(0, 128 * MIB, commit_kind, 0x200, PAGE_READWRITE, false, false, false, false, Some(match_563m)));
+        // Skip non-null base, reserve-only, on_demand, placeholder, large_pages, awe.
+        assert!(!is_arena4_lazy_eligible(0x10000, sz, commit_kind, 0x200, PAGE_READWRITE, false, false, false, false, Some(match_563m)));
+        assert!(!is_arena4_lazy_eligible(0, sz, MEM_RESERVE, 0x200, PAGE_READWRITE, false, false, false, false, Some(match_563m)));
+        assert!(!is_arena4_lazy_eligible(0, sz, commit_kind, 0x200, PAGE_READWRITE, true, false, false, false, Some(match_563m)));
+        assert!(!is_arena4_lazy_eligible(0, sz, commit_kind, 0x200, PAGE_READWRITE, false, true, false, false, Some(match_563m)));
+        assert!(!is_arena4_lazy_eligible(0, sz, commit_kind, 0x200, PAGE_READWRITE, false, false, true, false, Some(match_563m)));
+        assert!(!is_arena4_lazy_eligible(0, sz, commit_kind, 0x200, PAGE_READWRITE, false, false, false, true, Some(match_563m)));
+    }
+
+    #[test]
+    fn arena4_lazy_virtual_query_reports_reserve_then_commit_graphics() {
+        let len = 256 * 1024usize;
+        // SAFETY: owned temporary reservation freed below.
+        let mem = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) };
+        assert!(!mem.is_null());
+        let mut info = BasicInformation {
+            host: MEMORY_BASIC_INFORMATION::default(),
+            flags: 0xDEAD,
+            tag_code: 0xDEAD,
+            tag: [0xFF; 4],
+        };
+        // SAFETY: own process handle and live local `BasicInformation`.
+        assert_ne!(unsafe { XMemVirtualQuery(GetCurrentProcess(), mem, &mut info) }, 0);
+        assert_eq!(info.host.State, MEM_RESERVE);
+        assert_eq!(info.flags, 0);
+
+        // Commit a single 64 KiB chunk like the lazy VEH does.
+        let committed = unsafe { VirtualAlloc(mem, 64 * 1024, MEM_COMMIT, PAGE_READWRITE) };
+        assert_eq!(committed, mem);
+        assert_ne!(unsafe { XMemVirtualQuery(GetCurrentProcess(), mem, &mut info) }, 0);
+        assert_eq!(info.host.State, MEM_COMMIT);
+        assert_eq!(info.flags, GRAPHICS);
+        // Trailing 192 KiB stays reserved.
+        let tail = (mem as usize + 64 * 1024) as *const c_void;
+        assert_ne!(unsafe { XMemVirtualQuery(GetCurrentProcess(), tail, &mut info) }, 0);
+        assert_eq!(info.host.State, MEM_RESERVE);
+        assert_eq!(info.flags, 0);
+
+        // SAFETY: owned reservation released cleanly.
+        unsafe {
+            assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
+        }
     }
 }

@@ -569,8 +569,24 @@ fn spawn_worker_pool_telemetry() {
         .name("larp-worker-pools".to_owned())
         .spawn(|| {
             let mut any_seen = false;
+            let mut synced_lazy = [(0u64, [0u64; ARENA4_LAZY_BITMAP_WORDS]); ARENA4_LAZY_MAX_SLOTS];
             loop {
                 std::thread::sleep(WORKER_TELEMETRY_INTERVAL);
+                if ARENA4_LAZY_ENABLED.load(Ordering::Acquire) {
+                    sync_arena4_lazy_valloc_tracking(&mut synced_lazy);
+                    let stats = arena4_lazy_stats();
+                    tracing::info!(
+                        armed = stats.spans > 0,
+                        spans = stats.spans,
+                        reserved_mib = stats.reserved_bytes >> 20,
+                        committed_kib = stats.committed_bytes >> 10,
+                        demand_faults = stats.demand_faults,
+                        first_rip = format_args!("{:#x}", stats.first_rip),
+                        first_off = format_args!("{:#x}", stats.first_off),
+                        saved_mib = stats.reserved_bytes.saturating_sub(stats.committed_bytes) >> 20,
+                        "poolfix: WL3-M2 arena4_lazy status"
+                    );
+                }
                 let base = WORKER_BASE.load(Ordering::Acquire);
                 if base == 0 {
                     continue;
@@ -599,18 +615,34 @@ fn spawn_worker_pool_telemetry() {
                     "poolfix: worker-thread object pools used/peak/room ({WORKER_POOL_ENV})"
                 );
                 if ARENA4_ENABLED.load(Ordering::Acquire) {
-                    let base = ARENA4_CANARY_BASE.load(Ordering::Acquire);
-                    let end = ARENA4_CANARY_END.load(Ordering::Acquire);
-                    let (faults, first_rip, first_off) = arena4_canary_stats();
-                    tracing::info!(
-                        armed = base != 0 && end > base,
-                        base = format_args!("{base:#x}"),
-                        len_mib = end.saturating_sub(base) >> 20,
-                        faults,
-                        first_rip = format_args!("{first_rip:#x}"),
-                        first_off = format_args!("{first_off:#x}"),
-                        "poolfix: WL3-M2 arena4 canary status"
-                    );
+                    if ARENA4_LAZY_ENABLED.load(Ordering::Acquire) {
+                        let stats = arena4_lazy_stats();
+                        let (primary_base, primary_len) = arena4_lazy_primary_span();
+                        tracing::info!(
+                            armed = stats.spans > 0,
+                            lazy = true,
+                            base = format_args!("{primary_base:#x}"),
+                            len_mib = primary_len >> 20,
+                            committed_kib = stats.committed_bytes >> 10,
+                            faults = stats.demand_faults,
+                            first_rip = format_args!("{:#x}", stats.first_rip),
+                            first_off = format_args!("{:#x}", stats.first_off),
+                            "poolfix: WL3-M2 arena4 canary status"
+                        );
+                    } else {
+                        let base = ARENA4_CANARY_BASE.load(Ordering::Acquire);
+                        let end = ARENA4_CANARY_END.load(Ordering::Acquire);
+                        let (faults, first_rip, first_off) = arena4_canary_stats();
+                        tracing::info!(
+                            armed = base != 0 && end > base,
+                            base = format_args!("{base:#x}"),
+                            len_mib = end.saturating_sub(base) >> 20,
+                            faults,
+                            first_rip = format_args!("{first_rip:#x}"),
+                            first_off = format_args!("{first_off:#x}"),
+                            "poolfix: WL3-M2 arena4 canary status"
+                        );
+                    }
                 }
             }
         });
@@ -2045,20 +2077,178 @@ mod tests {
             VirtualFree(mem, 0, MEM_RELEASE);
         }
     }
+
+    #[test]
+    fn arena4_lazy_kill_switch_and_disable_shared_pools_bypass() {
+        assert!(should_enable_arena4_lazy(None, ""));
+        assert!(should_enable_arena4_lazy(Some(""), ""));
+        assert!(should_enable_arena4_lazy(Some("1"), ""));
+        assert!(should_enable_arena4_lazy(Some("on"), "-fullscreen"));
+        assert!(!should_enable_arena4_lazy(Some("0"), ""));
+        assert!(!should_enable_arena4_lazy(Some("off"), ""));
+        assert!(!should_enable_arena4_lazy(Some("FALSE"), ""));
+        assert!(!should_enable_arena4_lazy(Some("no"), ""));
+        assert!(!should_enable_arena4_lazy(None, "+disableSharedPools"));
+        assert!(!should_enable_arena4_lazy(Some("1"), "game.exe +disablesharedpools -x"));
+        assert!(!should_enable_arena4_lazy(Some("true"), "-foo +DISABLESHAREDPOOLS=1"));
+    }
+
+    #[test]
+    fn arena4_lazy_chunk_alignment_and_span_end_clamping() {
+        let base = 0x2_3960_0000usize;
+        let len = 80 * 1024usize;
+        let end = base + len;
+        assert_eq!(arena4_lazy_chunk_bounds(base, end, base - 1), None);
+        assert_eq!(arena4_lazy_chunk_bounds(base, end, end), None);
+        assert_eq!(arena4_lazy_chunk_bounds(base, end, base + 0x10), Some((base, base + ARENA4_LAZY_CHUNK_SIZE)));
+        assert_eq!(
+            arena4_lazy_chunk_bounds(base, end, base + ARENA4_LAZY_CHUNK_SIZE - 1),
+            Some((base, base + ARENA4_LAZY_CHUNK_SIZE))
+        );
+        // Second chunk clamped strictly to `span_end` (16 KiB tail).
+        assert_eq!(
+            arena4_lazy_chunk_bounds(base, end, base + 70 * 1024),
+            Some((base + ARENA4_LAZY_CHUNK_SIZE, end))
+        );
+        assert_eq!(arena4_lazy_chunk_index(base, base), Some(0));
+        assert_eq!(arena4_lazy_chunk_index(base, base + ARENA4_LAZY_CHUNK_SIZE), Some(1));
+        assert_eq!(arena4_lazy_chunk_index(base, base + ARENA4_LAZY_BITMAP_MAX_BYTES), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn arena4_lazy_two_span_lookup_and_veh_64k_demand_commit() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree, VirtualQuery,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let _guard = ARENA4_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_arena4_lazy_state_for_test();
+        let len = 256 * 1024usize;
+        // SAFETY: fresh owned test reservations released below after disarming.
+        let mem0 = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) };
+        let mem1 = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) };
+        assert!(!mem0.is_null() && !mem1.is_null());
+        let base0 = mem0 as usize;
+        let base1 = mem1 as usize;
+        assert!(ensure_arena4_veh());
+        ARENA4_LAZY_ENABLED.store(true, Ordering::Release);
+        assert!(register_arena4_lazy_span(base0, len, false));
+        assert!(register_arena4_lazy_span(base1, len, true));
+        // Third slot rejected so callers fall back to eager commit.
+        assert!(!register_arena4_lazy_span(base1.wrapping_add(0x1000_0000), len, false));
+
+        // Write 1 byte inside span 0 offset +0x10: commits exactly 64 KiB.
+        unsafe { std::ptr::write_volatile((base0 + 0x10) as *mut u8, 0x5A) };
+        let val0 = unsafe { std::ptr::read_volatile((base0 + 0x10) as *const u8) };
+        assert_eq!(val0, 0x5A);
+        let stats = arena4_lazy_stats();
+        assert_eq!(stats.spans, 2);
+        assert_eq!(stats.reserved_bytes, len * 2);
+        assert_eq!(stats.committed_bytes, ARENA4_LAZY_CHUNK_SIZE);
+        assert_eq!(stats.demand_faults, 1);
+        assert_ne!(stats.first_rip, 0);
+        assert_eq!(stats.first_off, 0x10);
+
+        // Second access in same 64 KiB chunk must not fault or commit more.
+        unsafe { std::ptr::write_volatile((base0 + 0x200) as *mut u8, 0xA5) };
+        assert_eq!(arena4_lazy_stats().demand_faults, 1);
+        assert_eq!(arena4_lazy_stats().committed_bytes, ARENA4_LAZY_CHUNK_SIZE);
+
+        // Remaining 192 KiB of span 0 and all 256 KiB of span 1 stay `MEM_RESERVE`.
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        assert_ne!(
+            unsafe { VirtualQuery((base0 + ARENA4_LAZY_CHUNK_SIZE) as *const _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) },
+            0
+        );
+        assert_eq!(mbi.State, MEM_RESERVE);
+        assert_ne!(unsafe { VirtualQuery(base1 as *const _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) }, 0);
+        assert_eq!(mbi.State, MEM_RESERVE);
+
+        // Write 1 byte inside span 1 offset +0x1_0020: proves 2-span VEH lookup.
+        unsafe { std::ptr::write_volatile((base1 + 0x1_0020) as *mut u8, 0x77) };
+        let stats2 = arena4_lazy_stats();
+        assert_eq!(stats2.demand_faults, 2);
+        assert_eq!(stats2.committed_bytes, ARENA4_LAZY_CHUNK_SIZE * 2);
+        // `first_rip` / `first_off` stay locked to the very first fault.
+        assert_eq!(stats2.first_off, 0x10);
+        assert_ne!(
+            unsafe { VirtualQuery((base1 + 0x1_0000) as *const _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) },
+            0
+        );
+        assert_eq!(mbi.State, MEM_COMMIT);
+
+        // Idempotent helper: already-committed range adds 0 bytes; new chunk adds 64 KiB without incrementing faults.
+        ensure_arena4_committed(base0 + 0x10, 0x1000);
+        assert_eq!(arena4_lazy_stats().committed_bytes, ARENA4_LAZY_CHUNK_SIZE * 2);
+        ensure_arena4_committed(base0 + ARENA4_LAZY_CHUNK_SIZE, 0x4000);
+        let stats3 = arena4_lazy_stats();
+        assert_eq!(stats3.committed_bytes, ARENA4_LAZY_CHUNK_SIZE * 3);
+        assert_eq!(stats3.demand_faults, 2);
+
+        reset_arena4_lazy_state_for_test();
+        // SAFETY: disarmed owned test reservations.
+        unsafe {
+            assert_ne!(VirtualFree(mem0, 0, MEM_RELEASE), 0);
+            assert_ne!(VirtualFree(mem1, 0, MEM_RELEASE), 0);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
-// NS3-7.3 WL3-M2: Clean-room Stage-0 Arena 4 `0`-access canary
-// (`LARP_ARENA4_CANARY=1`, default OFF).
+// NS3-7.3 WL3-M2: Arena 4 lazy 64 KiB VEH demand-commit (`LARP_LAZY_ARENA4`,
+// default ON; `=0|off|false|no` reverts to eager commit) + optional Stage-0
+// canary (`LARP_ARENA4_CANARY=1`, default OFF).
 //
 // Reads verified `Arena4Range0` / `Arena4Range1` entries exclusively from
 // `TitleDb::retail_1_0_2_1()` (zero raw hex RVAs in `poolfix.rs`).
 // Skips completely whenever `+disableSharedPools` is active on cmdline.
-// VEH handler is 100% lock-free (never touches `HEAPS` or any mutex).
+// VEH handler is 100% lock-free (zero mutexes, zero heap allocations).
 // ---------------------------------------------------------------------------
 
+const ARENA4_LAZY_ENV: &str = "LARP_LAZY_ARENA4";
 const ARENA4_CANARY_ENV: &str = "LARP_ARENA4_CANARY";
 const ARENA4_PAGE_SIZE: usize = 4096;
+const ARENA4_LAZY_CHUNK_SIZE: usize = 64 * 1024;
+const ARENA4_LAZY_MAX_SLOTS: usize = 2;
+/// 256 * 64 = 16,384 bits * 64 KiB = 1 GiB coverage per slot (retail max is 563 MiB).
+const ARENA4_LAZY_BITMAP_WORDS: usize = 256;
+const ARENA4_LAZY_BITMAP_BITS: usize = ARENA4_LAZY_BITMAP_WORDS * 64;
+const ARENA4_LAZY_BITMAP_MAX_BYTES: usize = ARENA4_LAZY_BITMAP_BITS * ARENA4_LAZY_CHUNK_SIZE;
+
+struct Arena4LazySlot {
+    /// `0` = empty, `usize::MAX` = claim-in-progress, otherwise live span base.
+    base: AtomicUsize,
+    end: AtomicUsize,
+    gpu_opt: AtomicBool,
+    generation: AtomicU64,
+    committed_bytes: AtomicUsize,
+    bitmap: [AtomicU64; ARENA4_LAZY_BITMAP_WORDS],
+}
+
+impl Arena4LazySlot {
+    const fn new() -> Self {
+        Self {
+            base: AtomicUsize::new(0),
+            end: AtomicUsize::new(0),
+            gpu_opt: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            committed_bytes: AtomicUsize::new(0),
+            bitmap: [const { AtomicU64::new(0) }; ARENA4_LAZY_BITMAP_WORDS],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Arena4LazyStats {
+    spans: usize,
+    reserved_bytes: usize,
+    committed_bytes: usize,
+    demand_faults: u64,
+    first_rip: u64,
+    first_off: u64,
+}
 
 static ARENA4_VEH_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static ARENA4_CANARY_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -2070,11 +2260,34 @@ static ARENA4_FIRST_RIP: AtomicU64 = AtomicU64::new(0);
 static ARENA4_FIRST_OFFSET: AtomicU64 = AtomicU64::new(u64::MAX);
 static ARENA4_ENABLED: AtomicBool = AtomicBool::new(false);
 
+static ARENA4_LAZY_ENABLED: AtomicBool = AtomicBool::new(false);
+static ARENA4_LAZY_SLOTS: [Arena4LazySlot; ARENA4_LAZY_MAX_SLOTS] =
+    [const { Arena4LazySlot::new() }; ARENA4_LAZY_MAX_SLOTS];
+static ARENA4_LAZY_GEN: AtomicU64 = AtomicU64::new(1);
+static ARENA4_DEMAND_FAULTS: AtomicU64 = AtomicU64::new(0);
+static ARENA4_COMMITTED_BYTES: AtomicUsize = AtomicUsize::new(0);
+static ARENA4_LAZY_FIRST_RIP: AtomicU64 = AtomicU64::new(0);
+static ARENA4_LAZY_FIRST_OFFSET: AtomicU64 = AtomicU64::new(u64::MAX);
+
 #[cfg(test)]
 static ARENA4_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+fn parse_disabled(raw: Option<&str>) -> bool {
+    raw.is_some_and(|s| {
+        matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+fn env_disabled(var: &str) -> bool {
+    parse_disabled(std::env::var(var).ok().as_deref())
+}
+
 fn cmdline_has_disable_shared_pools(cmdline: &str) -> bool {
     cmdline.to_ascii_lowercase().contains("+disablesharedpools")
+}
+
+fn should_enable_arena4_lazy(env_val: Option<&str>, cmdline: &str) -> bool {
+    !parse_disabled(env_val) && !cmdline_has_disable_shared_pools(cmdline)
 }
 
 fn should_enable_arena4_canary(env_val: Option<&str>, cmdline: &str) -> bool {
@@ -2082,6 +2295,307 @@ fn should_enable_arena4_canary(env_val: Option<&str>, cmdline: &str) -> bool {
         matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
     });
     on && !cmdline_has_disable_shared_pools(cmdline)
+}
+
+fn arena4_lazy_chunk_bounds(span_base: usize, span_end: usize, addr: usize) -> Option<(usize, usize)> {
+    if span_base == 0 || span_base == usize::MAX || span_end <= span_base || addr < span_base || addr >= span_end {
+        return None;
+    }
+    let aligned = addr & !(ARENA4_LAZY_CHUNK_SIZE - 1);
+    let chunk_start = aligned.max(span_base);
+    let chunk_end = aligned.saturating_add(ARENA4_LAZY_CHUNK_SIZE).min(span_end);
+    (chunk_end > chunk_start).then_some((chunk_start, chunk_end))
+}
+
+fn arena4_lazy_chunk_index(span_base: usize, chunk_start: usize) -> Option<usize> {
+    let base_aligned = span_base & !(ARENA4_LAZY_CHUNK_SIZE - 1);
+    let off = chunk_start.checked_sub(base_aligned)?;
+    let idx = off / ARENA4_LAZY_CHUNK_SIZE;
+    (idx < ARENA4_LAZY_BITMAP_BITS).then_some(idx)
+}
+
+fn register_arena4_lazy_span(region_base: usize, region_len: usize, gpu_opt: bool) -> bool {
+    if region_base == 0 || region_base == usize::MAX || region_len == 0 || region_len > ARENA4_LAZY_BITMAP_MAX_BYTES {
+        return false;
+    }
+    let Some(end) = region_base.checked_add(region_len) else {
+        return false;
+    };
+    for slot in &ARENA4_LAZY_SLOTS {
+        if slot
+            .base
+            .compare_exchange(0, usize::MAX, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            for word in &slot.bitmap {
+                word.store(0, Ordering::Release);
+            }
+            slot.committed_bytes.store(0, Ordering::Release);
+            slot.gpu_opt.store(gpu_opt, Ordering::Release);
+            slot.generation.store(ARENA4_LAZY_GEN.fetch_add(1, Ordering::Relaxed), Ordering::Release);
+            slot.end.store(end, Ordering::Release);
+            slot.base.store(region_base, Ordering::Release);
+            return true;
+        }
+    }
+    false
+}
+
+fn arena4_lazy_stats() -> Arena4LazyStats {
+    let mut spans = 0usize;
+    let mut reserved_bytes = 0usize;
+    for slot in &ARENA4_LAZY_SLOTS {
+        let base = slot.base.load(Ordering::Acquire);
+        let end = slot.end.load(Ordering::Acquire);
+        if base != 0 && base != usize::MAX && end > base {
+            spans += 1;
+            reserved_bytes = reserved_bytes.saturating_add(end - base);
+        }
+    }
+    let off = ARENA4_LAZY_FIRST_OFFSET.load(Ordering::Acquire);
+    Arena4LazyStats {
+        spans,
+        reserved_bytes,
+        committed_bytes: ARENA4_COMMITTED_BYTES.load(Ordering::Acquire),
+        demand_faults: ARENA4_DEMAND_FAULTS.load(Ordering::Acquire),
+        first_rip: ARENA4_LAZY_FIRST_RIP.load(Ordering::Acquire),
+        first_off: if off == u64::MAX { 0 } else { off },
+    }
+}
+
+fn arena4_lazy_primary_span() -> (usize, usize) {
+    for slot in &ARENA4_LAZY_SLOTS {
+        let base = slot.base.load(Ordering::Acquire);
+        let end = slot.end.load(Ordering::Acquire);
+        if base != 0 && base != usize::MAX && end > base {
+            return (base, end - base);
+        }
+    }
+    (0, 0)
+}
+
+#[cfg(test)]
+fn reset_arena4_lazy_state_for_test() {
+    ARENA4_LAZY_ENABLED.store(false, Ordering::Release);
+    for slot in &ARENA4_LAZY_SLOTS {
+        slot.base.store(0, Ordering::Release);
+        slot.end.store(0, Ordering::Release);
+        slot.gpu_opt.store(false, Ordering::Release);
+        slot.committed_bytes.store(0, Ordering::Release);
+        for word in &slot.bitmap {
+            word.store(0, Ordering::Release);
+        }
+    }
+    ARENA4_DEMAND_FAULTS.store(0, Ordering::Release);
+    ARENA4_COMMITTED_BYTES.store(0, Ordering::Release);
+    ARENA4_LAZY_FIRST_RIP.store(0, Ordering::Release);
+    ARENA4_LAZY_FIRST_OFFSET.store(u64::MAX, Ordering::Release);
+}
+
+#[cfg(windows)]
+fn sync_arena4_lazy_valloc_tracking(
+    synced: &mut [(u64, [u64; ARENA4_LAZY_BITMAP_WORDS]); ARENA4_LAZY_MAX_SLOTS],
+) {
+    for (slot_idx, slot) in ARENA4_LAZY_SLOTS.iter().enumerate() {
+        let base = slot.base.load(Ordering::Acquire);
+        let end = slot.end.load(Ordering::Acquire);
+        let slot_gen = slot.generation.load(Ordering::Acquire);
+        if base == 0 || base == usize::MAX || end <= base {
+            continue;
+        }
+        if synced[slot_idx].0 != slot_gen {
+            synced[slot_idx] = (slot_gen, [0u64; ARENA4_LAZY_BITMAP_WORDS]);
+        }
+        let gpu_opt = slot.gpu_opt.load(Ordering::Acquire);
+        let base_aligned = base & !(ARENA4_LAZY_CHUNK_SIZE - 1);
+        for word_idx in 0..ARENA4_LAZY_BITMAP_WORDS {
+            let cur = slot.bitmap[word_idx].load(Ordering::Acquire);
+            let fresh = cur & !synced[slot_idx].1[word_idx];
+            if fresh == 0 {
+                continue;
+            }
+            let mut bit = 0usize;
+            while bit < 64 {
+                if (fresh >> bit) & 1 == 0 {
+                    bit += 1;
+                    continue;
+                }
+                let run_lo = bit;
+                while bit < 64 && ((fresh >> bit) & 1) != 0 {
+                    bit += 1;
+                }
+                let run_hi = bit;
+                let chunk0 = base_aligned.saturating_add((word_idx * 64 + run_lo) * ARENA4_LAZY_CHUNK_SIZE);
+                let chunk1 = base_aligned.saturating_add((word_idx * 64 + run_hi) * ARENA4_LAZY_CHUNK_SIZE);
+                let c_start = chunk0.max(base);
+                let c_end = chunk1.min(end);
+                if c_end > c_start {
+                    larp_hle::modules::xmem::track_deferred_valloc_commit(c_start, c_end - c_start, gpu_opt);
+                }
+            }
+            synced[slot_idx].1[word_idx] |= fresh;
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn sync_arena4_lazy_valloc_tracking(
+    _synced: &mut [(u64, [u64; ARENA4_LAZY_BITMAP_WORDS]); ARENA4_LAZY_MAX_SLOTS],
+) {
+}
+
+#[cfg(windows)]
+fn commit_arena4_lazy_chunk(
+    slot: &Arena4LazySlot,
+    span_base: usize,
+    chunk_start: usize,
+    chunk_end: usize,
+    is_fault: bool,
+) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+    let chunk_len = chunk_end - chunk_start;
+    let idx = arena4_lazy_chunk_index(span_base, chunk_start);
+    if !is_fault
+        && let Some(i) = idx
+        && slot.bitmap[i / 64].load(Ordering::Acquire) & (1u64 << (i % 64)) != 0
+    {
+        return true;
+    }
+    // SAFETY: `chunk_start..chunk_end` lies inside an owned `MEM_RESERVE` span;
+    // `VirtualAlloc(MEM_COMMIT)` is thread-safe and idempotent.
+    let ok = !unsafe { VirtualAlloc(chunk_start as *const _, chunk_len, MEM_COMMIT, PAGE_READWRITE) }.is_null();
+    if !ok {
+        return false;
+    }
+    let newly_committed = match idx {
+        Some(i) => {
+            let mask = 1u64 << (i % 64);
+            (slot.bitmap[i / 64].fetch_or(mask, Ordering::AcqRel) & mask) == 0
+        }
+        None => true,
+    };
+    if newly_committed {
+        slot.committed_bytes.fetch_add(chunk_len, Ordering::Relaxed);
+        ARENA4_COMMITTED_BYTES.fetch_add(chunk_len, Ordering::Relaxed);
+        if is_fault {
+            ARENA4_DEMAND_FAULTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    true
+}
+
+/// Idempotently commits all 64 KiB chunks covering `[addr, addr + len)` inside
+/// any lazy-reserved Arena 4 span (safe no-op outside lazy spans).
+#[cfg(windows)]
+pub fn ensure_arena4_committed(addr: usize, len: usize) {
+    if len == 0 || !ARENA4_LAZY_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    let req_end = addr.saturating_add(len);
+    for slot in &ARENA4_LAZY_SLOTS {
+        let base = slot.base.load(Ordering::Acquire);
+        let end = slot.end.load(Ordering::Acquire);
+        if base == 0 || base == usize::MAX || end <= base {
+            continue;
+        }
+        let lo = addr.max(base);
+        let hi = req_end.min(end);
+        if lo >= hi {
+            continue;
+        }
+        let mut cursor = lo & !(ARENA4_LAZY_CHUNK_SIZE - 1);
+        while cursor < hi {
+            let c_start = cursor.max(base);
+            let c_end = cursor.saturating_add(ARENA4_LAZY_CHUNK_SIZE).min(end);
+            if c_end > c_start {
+                let _ = commit_arena4_lazy_chunk(slot, base, c_start, c_end, false);
+            }
+            let Some(next) = cursor.checked_add(ARENA4_LAZY_CHUNK_SIZE) else {
+                break;
+            };
+            cursor = next;
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn ensure_arena4_committed(_addr: usize, _len: usize) {}
+
+#[cfg(windows)]
+unsafe fn protect_allows_access(protect: u32, access_kind: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+        PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+    };
+    if protect & PAGE_GUARD != 0 {
+        return false;
+    }
+    match access_kind {
+        1 => matches!(
+            protect & 0xFF,
+            PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+        ),
+        8 => matches!(
+            protect & 0xFF,
+            PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+        ),
+        _ => matches!(
+            protect & 0xFF,
+            PAGE_READONLY
+                | PAGE_READWRITE
+                | PAGE_WRITECOPY
+                | PAGE_EXECUTE_READ
+                | PAGE_EXECUTE_READWRITE
+                | PAGE_EXECUTE_WRITECOPY
+        ),
+    }
+}
+
+#[cfg(windows)]
+unsafe fn handle_arena4_lazy_fault(
+    fault: usize,
+    access_kind: usize,
+    ctx: *mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
+) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+    };
+    for slot in &ARENA4_LAZY_SLOTS {
+        let base = slot.base.load(Ordering::Acquire);
+        let end = slot.end.load(Ordering::Acquire);
+        let Some((chunk_start, chunk_end)) = arena4_lazy_chunk_bounds(base, end, fault) else {
+            continue;
+        };
+        let idx = arena4_lazy_chunk_index(base, chunk_start);
+        if let Some(i) = idx
+            && slot.bitmap[i / 64].load(Ordering::Acquire) & (1u64 << (i % 64)) != 0
+        {
+            let mut mbi = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: queries metadata of the faulting address; strictly lock-free.
+            let got = unsafe { VirtualQuery(fault as *const _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            if got == 0 {
+                return false;
+            }
+            if mbi.State == MEM_COMMIT {
+                // Benign race where another thread finished committing; do not loop on RO/guard faults.
+                return unsafe { protect_allows_access(mbi.Protect, access_kind) };
+            }
+            if mbi.State != MEM_RESERVE {
+                return false;
+            }
+        }
+        if !commit_arena4_lazy_chunk(slot, base, chunk_start, chunk_end, true) {
+            return false;
+        }
+        let off = (fault - base) as u64;
+        let _ = ARENA4_LAZY_FIRST_OFFSET.compare_exchange(u64::MAX, off, Ordering::AcqRel, Ordering::Relaxed);
+        // SAFETY: OS exception context pointer when non-null.
+        if !ctx.is_null() {
+            let _ = ARENA4_LAZY_FIRST_RIP.compare_exchange(0, unsafe { (*ctx).Rip }, Ordering::AcqRel, Ordering::Relaxed);
+        }
+        return true;
+    }
+    false
 }
 
 #[cfg(windows)]
@@ -2126,13 +2640,15 @@ unsafe extern "system" fn arena4_veh_handler(
         if rec.is_null() || (*rec).ExceptionCode != EXCEPTION_ACCESS_VIOLATION || (*rec).NumberParameters < 2 {
             return EXCEPTION_CONTINUE_SEARCH;
         }
+        let fault = (*rec).ExceptionInformation[1];
+        if ARENA4_LAZY_ENABLED.load(Ordering::Acquire)
+            && handle_arena4_lazy_fault(fault, (*rec).ExceptionInformation[0], (*info).ContextRecord)
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         let base = ARENA4_CANARY_BASE.load(Ordering::Acquire);
         let end = ARENA4_CANARY_END.load(Ordering::Acquire);
-        if base == 0 || end <= base {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        let fault = (*rec).ExceptionInformation[1];
-        if fault < base || fault >= end {
+        if base == 0 || end <= base || fault < base || fault >= end {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         ARENA4_FAULTS.fetch_add(1, Ordering::Relaxed);
@@ -2233,7 +2749,54 @@ fn arena4_commit_len_matches(region_len: usize, len0: usize, len1: usize) -> boo
 }
 
 #[cfg(windows)]
+fn arena4_lazy_should_reserve(size: usize, asked_kind: u32, _flags: u64, _protect: u32) -> bool {
+    use windows_sys::Win32::System::Memory::MEM_COMMIT;
+    if !ARENA4_LAZY_ENABLED.load(Ordering::Acquire) {
+        return false;
+    }
+    if asked_kind & MEM_COMMIT == 0 || size == 0 || size > ARENA4_LAZY_BITMAP_MAX_BYTES {
+        return false;
+    }
+    let len0 = ARENA4_EXPECTED_LEN0.load(Ordering::Acquire);
+    let len1 = ARENA4_EXPECTED_LEN1.load(Ordering::Acquire);
+    arena4_commit_len_matches(size, len0, len1)
+        && ARENA4_LAZY_SLOTS.iter().any(|s| s.base.load(Ordering::Acquire) == 0)
+}
+
+#[cfg(windows)]
+fn on_xmem_arena4_lazy_reserve(
+    region_base: usize,
+    region_len: usize,
+    gpu_opt: bool,
+    asked_kind: u32,
+    flags: u64,
+    asked_protect: u32,
+) {
+    if register_arena4_lazy_span(region_base, region_len, gpu_opt) {
+        tracing::info!(
+            base = format_args!("{region_base:#x}"),
+            len_mib = region_len >> 20,
+            gpu_opt,
+            asked_kind = format_args!("{asked_kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            protect = format_args!("{asked_protect:#x}"),
+            "poolfix: WL3-M2 arena4_lazy span armed for 64 KiB VEH demand-commit"
+        );
+    } else {
+        tracing::warn!(
+            base = format_args!("{region_base:#x}"),
+            len_mib = region_len >> 20,
+            "poolfix: WL3-M2 arena4_lazy span table full or invalid span"
+        );
+    }
+}
+
+#[cfg(windows)]
 fn on_xmem_arena4_commit(region_base: usize, region_len: usize) -> bool {
+    // Never call `VirtualProtect(PAGE_NOACCESS)` on uncommitted lazy pages.
+    if ARENA4_LAZY_ENABLED.load(Ordering::Acquire) {
+        return false;
+    }
     let len0 = ARENA4_EXPECTED_LEN0.load(Ordering::Acquire);
     let len1 = ARENA4_EXPECTED_LEN1.load(Ordering::Acquire);
     if !ARENA4_ENABLED.load(Ordering::Acquire)
@@ -2257,15 +2820,21 @@ fn install_arena4_canary(blake3_hex: &str, base: usize) {
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
         return;
     }
-    let raw = std::env::var(ARENA4_CANARY_ENV).ok();
+    let raw_lazy = std::env::var(ARENA4_LAZY_ENV).ok();
+    let raw_canary = std::env::var(ARENA4_CANARY_ENV).ok();
     let cmdline = process_cmdline();
     if cmdline_has_disable_shared_pools(&cmdline) {
-        if raw.is_some() {
-            tracing::info!("poolfix: WL3-M2 arena4 canary skipped (+disableSharedPools active)");
+        if raw_lazy.is_some() || raw_canary.is_some() {
+            tracing::info!("poolfix: WL3-M2 arena4 lazy/canary skipped (+disableSharedPools active)");
         }
         return;
     }
-    if !should_enable_arena4_canary(raw.as_deref(), &cmdline) {
+    let lazy_on = !env_disabled(ARENA4_LAZY_ENV);
+    let canary_on = should_enable_arena4_canary(raw_canary.as_deref(), &cmdline);
+    if !lazy_on && !canary_on {
+        if raw_lazy.is_some() {
+            tracing::info!("poolfix: WL3-M2 arena4_lazy disabled ({ARENA4_LAZY_ENV}=0/off); using eager commit");
+        }
         return;
     }
     let db = TitleDb::retail_1_0_2_1();
@@ -2283,7 +2852,7 @@ fn install_arena4_canary(blake3_hex: &str, base: usize) {
     if db.verify_prologue_slice(&buf0, e0, None).is_err()
         || db.verify_prologue_slice(&buf1, e1, None).is_err()
     {
-        tracing::warn!("poolfix: WL3-M2 arena4 .rdata prologue mismatch; canary disabled");
+        tracing::warn!("poolfix: WL3-M2 arena4 .rdata prologue mismatch; lazy/canary disabled");
         return;
     }
     #[cfg(windows)]
@@ -2293,6 +2862,32 @@ fn install_arena4_canary(blake3_hex: &str, base: usize) {
     }
     ARENA4_EXPECTED_LEN0.store(lo0 as usize, Ordering::Release);
     ARENA4_EXPECTED_LEN1.store(lo1 as usize, Ordering::Release);
+    if lazy_on {
+        ARENA4_LAZY_ENABLED.store(true, Ordering::Release);
+        #[cfg(windows)]
+        larp_hle::modules::xmem::register_arena4_lazy_hooks(
+            arena4_lazy_should_reserve,
+            on_xmem_arena4_lazy_reserve,
+        );
+        if canary_on {
+            // Telemetry flag only: skip registering `ARENA4_CANARY_HOOK` so lazy
+            // uncommitted pages are never passed to `VirtualProtect(PAGE_NOACCESS)`.
+            ARENA4_ENABLED.store(true, Ordering::Release);
+        }
+        tracing::info!(
+            armed = true,
+            canary_also_requested = canary_on,
+            range0_lo = format_args!("{lo0:#x}"),
+            range0_hi = format_args!("{hi0:#x}"),
+            range1_lo = format_args!("{lo1:#x}"),
+            range1_hi = format_args!("{hi1:#x}"),
+            expected_len0_mib = lo0 >> 20,
+            expected_len1_mib = lo1 >> 20,
+            chunk_kib = ARENA4_LAZY_CHUNK_SIZE >> 10,
+            "poolfix: NS3-7.3 WL3-M2 arena4_lazy: armed=true (LARP_LAZY_ARENA4 default ON; 64 KiB VEH demand-commit)"
+        );
+        return;
+    }
     ARENA4_ENABLED.store(true, Ordering::Release);
     #[cfg(windows)]
     larp_hle::modules::xmem::register_arena4_canary_hook(on_xmem_arena4_commit);

@@ -2100,17 +2100,43 @@ struct File {
     id: Option<store::FileId>,
 }
 
+#[inline]
+const fn unbuffered_min_bytes_for(mode: UnbufferedMode, hdd: bool, use_ioring: bool) -> usize {
+    match mode {
+        UnbufferedMode::On => 1,
+        // On Win10 (`!use_ioring`) SSDs, route all archive reads through
+        // `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` (`tls_read_buf_hits`),
+        // eliminating mixed buffered+unbuffered NTFS contention, OS page-cache
+        // churn, and `ReOpenFile` pool pressure (`c89-unbuf1`: -24.7% dsw,
+        // `reader_reopens=0`; `c89-combo-b1`: -53.3% dsw, `PM >=100ms -14.1%`).
+        UnbufferedMode::Auto if !hdd && !use_ioring => 1,
+        UnbufferedMode::Auto | UnbufferedMode::Off => UNBUFFERED_MIN_BYTES,
+    }
+}
+
 impl File {
     fn new(path: String, file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
-        Self::new_with_mode(path, file, seeks, id, unbuffered_mode())
+        Self::new_with_mode_io(path, file, seeks, id, unbuffered_mode(), ioring_v3_enabled())
     }
 
+    #[cfg(test)]
     fn new_with_mode(
         path: String,
         file: std::fs::File,
         seeks: Option<bool>,
         id: Option<store::FileId>,
         unbuf_mode: UnbufferedMode,
+    ) -> Self {
+        Self::new_with_mode_io(path, file, seeks, id, unbuf_mode, true)
+    }
+
+    fn new_with_mode_io(
+        path: String,
+        file: std::fs::File,
+        seeks: Option<bool>,
+        id: Option<store::FileId>,
+        unbuf_mode: UnbufferedMode,
+        use_ioring: bool,
     ) -> Self {
         // Keep per-worker reopened handles enabled on SSDs and unknown volumes,
         // and only serialize through the shared handle on spinning HDDs (`Some(true)`).
@@ -2140,10 +2166,7 @@ impl File {
             Some((handle, sector)) => (Some(handle), sector),
             None => (None, UNBUFFERED_MIN_SECTOR),
         };
-        let unbuffered_min_bytes = match unbuf_mode {
-            UnbufferedMode::On => 1,
-            UnbufferedMode::Auto | UnbufferedMode::Off => UNBUFFERED_MIN_BYTES,
-        };
+        let unbuffered_min_bytes = unbuffered_min_bytes_for(unbuf_mode, hdd, use_ioring);
         let unbuffered_state = AtomicU8::new(if unbuffered.is_some() { UNBUF_UNPROBED } else { UNBUF_DISABLED });
         Self {
             path,
@@ -3737,6 +3760,21 @@ fn bulk_want_below_normal(
     !holding_input && !burst_boost_enabled_for(mode, holding_input, frame, world_drawn, pending)
 }
 
+/// On `<= 12T` CPUs (post-`Win32SyncReaderPool` / `READER_OPEN_LIMIT=512`),
+/// keeping bulk workers at `THREAD_PRIORITY_NORMAL` avoids `BELOW_NORMAL`
+/// preemption stalls AND per-batch `SetThreadPriority` toggles (`4C/8T` Win10
+/// `Laptop-970M` `c89-boost` 2x2: `-60.4%` dsw, `c89-combo-b1`: `Overall 9.9/11.6`,
+/// `PM >=100ms -14.1%`, `create_tex -35.3%`; `6C/12T` Win11 `pc-6700xt`:
+/// `bulk_prio_boosts 20,445 -> 0`, `p99 -5.42 ms`, `PM +0.23`, `DropPSO 96 -> 3`).
+/// `13T+` hosts keep dynamic `LARP_DSTORAGE_BULK_PRIO` gating so CPU ceilings
+/// stay untouched until measured.
+const BULK_STAY_NORMAL_MAX_CPUS: usize = 12;
+
+#[inline]
+const fn bulk_stays_normal_for_tier(usable_cpus: usize) -> bool {
+    usable_cpus <= BULK_STAY_NORMAL_MAX_CPUS
+}
+
 #[inline(always)]
 fn bulk_want_below_normal_for_batch(
     mode: u8,
@@ -3753,6 +3791,9 @@ fn bulk_want_below_normal_for_batch(
     }
     if !bulk_prio_on || mode == 0 {
         return (true, false, false);
+    }
+    if bulk_stays_normal_for_tier(usable_cpus) {
+        return (false, false, false);
     }
     let backlog_boost = (BULK_PRIO_BACKLOG_MIN_CPUS..=BULK_PRIO_BACKLOG_MAX_CPUS)
         .contains(&usable_cpus)
@@ -9957,13 +9998,20 @@ mod queue_tests {
         let f_hdd = File::new_with_mode(path_str.clone(), open_std(), Some(true), None, UnbufferedMode::Auto);
         assert!(f_hdd.unbuffered.is_none());
 
-        // `Auto` on SSD opens unbuffered and gates reads at 64 KiB.
+        // `Auto` on SSD with `use_ioring = true` keeps the 64 KiB threshold;
+        // on Win10 (`use_ioring = false`) SSDs, routes all non-empty sizes through unbuffered (min_bytes = 1).
         let f_auto = File::new_with_mode(path_str.clone(), open_std(), Some(false), None, UnbufferedMode::Auto);
         assert!(f_auto.unbuffered.is_some());
         assert!(f_auto.active_unbuffered(UNBUFFERED_MIN_BYTES - 1).is_none());
         assert!(f_auto.active_unbuffered(UNBUFFERED_MIN_BYTES).is_some());
         assert!(f_auto.probe_unbuffered());
         assert!(f_auto.is_unbuffered_probed());
+        let f_auto_win10 =
+            File::new_with_mode_io(path_str.clone(), open_std(), Some(false), None, UnbufferedMode::Auto, false);
+        assert_eq!(f_auto_win10.unbuffered_min_bytes, 1);
+        assert!(f_auto_win10.active_unbuffered(1).is_some());
+        assert_eq!(unbuffered_min_bytes_for(UnbufferedMode::Auto, true, false), UNBUFFERED_MIN_BYTES);
+        assert_eq!(unbuffered_min_bytes_for(UnbufferedMode::Off, false, false), UNBUFFERED_MIN_BYTES);
 
         // `On` routes all non-empty sizes through unbuffered (min_bytes = 1).
         let f_on = Arc::new(File::new_with_mode(path_str.clone(), open_std(), Some(false), None, UnbufferedMode::On));
@@ -10722,10 +10770,11 @@ mod queue_tests {
         // Settled gameplay (>= 5 s): drops cleanly to BELOW_NORMAL so 1% lows never regress.
         assert!(bulk_want_below_normal(1, false, 500, Some(WORLD_LOAD_SETTLE), 64));
 
-        // Dynamic `LARP_DSTORAGE_BULK_PRIO` gameplay boost (`W23C-5(c)`):
-        // - boosts on large class=3 zlib regardless of core count or queue depth
-        // - boosts on deep backlog (`>= 32`) on `9..=16` logical-CPU hosts (incl. 6C/12T and 8C/16T)
-        //   (`<= 8T` stays BELOW_NORMAL to stop preempting saturated 4C/8T cores)
+        // Dynamic `LARP_DSTORAGE_BULK_PRIO` gameplay boost (`W23C-5(c)` + `c89-boost`):
+        // - `<= 12T` CPUs (4C/8T Win10 `Laptop-970M`, 6C/12T Win11 `pc-6700xt`) stay NORMAL
+        //   with zero per-batch `SetThreadPriority` toggles (`bulk_prio_boosts = 0`)
+        // - boosts on large class=3 zlib regardless of core count or queue depth on `13T+`
+        // - boosts on deep backlog (`>= 32`) on `13..=16` logical-CPU hosts (e.g. 8C/16T)
         // - stays BELOW_NORMAL on 16T light/non-RT streaming (< 32 pending) and 17T+ ordinary backlogs
         // - kill-switch (`bulk_prio_on = false`) and `LARP_DSTORAGE_BOOST=0` disable unconditionally.
         assert_eq!(
@@ -10734,19 +10783,19 @@ mod queue_tests {
         );
         assert_eq!(
             bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, false, 12),
-            (false, false, true)
+            (false, false, false)
         );
         assert_eq!(
             bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, false, 8),
-            (true, false, false)
+            (false, false, false)
         );
         assert_eq!(
-            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, true, 8),
-            (false, true, false)
+            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 0, true, false, 8),
+            (false, false, false)
         );
         assert_eq!(
             bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 31, true, false, 12),
-            (true, false, false)
+            (false, false, false)
         );
         // 13-16T starvation guard (`W23C-5(c)`, e.g. Ryzen 7 7700X 16T & 6P+4E 16T):
         assert_eq!(
@@ -10776,6 +10825,14 @@ mod queue_tests {
         );
         assert_eq!(
             bulk_want_below_normal_for_batch(0, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, true, 12),
+            (true, false, false)
+        );
+        assert_eq!(
+            bulk_want_below_normal_for_batch(0, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, true, 8),
+            (true, false, false)
+        );
+        assert_eq!(
+            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, false, true, 8),
             (true, false, false)
         );
 
