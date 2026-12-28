@@ -508,6 +508,7 @@ struct ShaderSlotTlsHint {
     start: u64,
     hspan: u64,
     heap_ptr: usize,
+    shift: u8,
 }
 
 impl ShaderSlotTlsHint {
@@ -516,12 +517,31 @@ impl ShaderSlotTlsHint {
         start: 0,
         hspan: 0,
         heap_ptr: 0,
+        shift: 0,
     };
 }
 
 thread_local! {
     static SHADER_SLOT_HINT: std::cell::Cell<ShaderSlotTlsHint> =
         const { std::cell::Cell::new(ShaderSlotTlsHint::EMPTY) };
+}
+
+#[inline(always)]
+fn cache_shader_slot_hint(snap_ptr: *const ShaderHeapSnap, heap: &Heap, at: usize) {
+    // Store the exact `count << shift` span so a TLS hint hit can compute
+    // `((handle - hint.start) >> hint.shift) as u32` without re-reading
+    // `heap.desc.kind`, `heap.start`, or `heap.desc.count` (handles `count == 0`).
+    if let Some(shift) = increment_shift(heap.desc.kind) {
+        SHADER_SLOT_HINT.with(|c| {
+            c.set(ShaderSlotTlsHint {
+                snap_ptr,
+                start: heap.start,
+                hspan: u64::from(heap.desc.count) << shift,
+                heap_ptr: at,
+                shift: shift as u8,
+            });
+        });
+    }
 }
 
 /// The shader-visible heap holding `handle`, and the descriptor's index.
@@ -542,13 +562,15 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     let opt_on = draw_cpu_opt_enabled();
     if opt_on {
         let hint = SHADER_SLOT_HINT.with(std::cell::Cell::get);
-        if hint.snap_ptr == snap_ptr && handle.wrapping_sub(hint.start) < hint.hspan {
+        let at = handle.wrapping_sub(hint.start);
+        if hint.snap_ptr == snap_ptr && at < hint.hspan {
             count_draw_cpu_opt(DrawCpuOpt::TlsHeapHit);
             // SAFETY: `hint.snap_ptr == snap_ptr` matches the live `Acquire`-loaded
-            // `SHADER_HEAPS_BOUNDS.read` snapshot (never freed/reused for the run), and
-            // `hint.heap_ptr` came directly from that snapshot.
+            // `SHADER_HEAPS_BOUNDS.read` snapshot (never freed/reused for the run),
+            // `hint.heap_ptr` came directly from that snapshot, and `hint.hspan`
+            // equals `u64::from(heap.desc.count) << hint.shift` for `hint.start == heap.start`.
             let heap = unsafe { &*(hint.heap_ptr as *const Heap) };
-            return Some((heap, heap.index(handle)?));
+            return Some((heap, (at >> hint.shift) as u32));
         }
     }
     // SAFETY: null checked above, or a snapshot published for the run.
@@ -556,20 +578,14 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     let n = snap.count.min(SHADER_HEAPS_INLINE);
     for &(start, hspan, at) in &snap.entries[..n] {
         if handle.wrapping_sub(start) < hspan {
-            if opt_on {
-                SHADER_SLOT_HINT.with(|c| {
-                    c.set(ShaderSlotTlsHint {
-                        snap_ptr,
-                        start,
-                        hspan,
-                        heap_ptr: at,
-                    });
-                });
-            }
             // SAFETY: a heap is in the snapshot until it is dropped, and the title
             // writes no descriptor into a heap it is releasing ([`SHADER_HEAPS_READ`]).
             let heap = unsafe { &*(at as *const Heap) };
-            return Some((heap, heap.index(handle)?));
+            let index = heap.index(handle)?;
+            if opt_on {
+                cache_shader_slot_hint(snap_ptr, heap, at);
+            }
+            return Some((heap, index));
         }
     }
     if snap.count > SHADER_HEAPS_INLINE {
@@ -586,24 +602,18 @@ fn shader_slot_overflow<'a>(
     handle: u64,
     opt_on: bool,
 ) -> Option<(&'a Heap, u32)> {
-    let &(start, hspan, at) = snap
+    let &(_, _, at) = snap
         .overflow
         .iter()
         .find(|&&(start, hspan, _)| handle.wrapping_sub(start) < hspan)?;
-    if opt_on {
-        SHADER_SLOT_HINT.with(|c| {
-            c.set(ShaderSlotTlsHint {
-                snap_ptr,
-                start,
-                hspan,
-                heap_ptr: at,
-            });
-        });
-    }
     // SAFETY: a heap is in the snapshot until it is dropped, and the title
     // writes no descriptor into a heap it is releasing ([`SHADER_HEAPS_READ`]).
     let heap = unsafe { &*(at as *const Heap) };
-    Some((heap, heap.index(handle)?))
+    let index = heap.index(handle)?;
+    if opt_on {
+        cache_shader_slot_hint(snap_ptr, heap, at);
+    }
+    Some((heap, index))
 }
 
 /// Returns owned COM references (`add_ref` already called; caller must call
@@ -3232,6 +3242,35 @@ fn pack_buf_mp_df(lanes: &[u64; 12]) -> u64 {
     u64::from(lanes[8] as u32) | (lanes[11] << 32)
 }
 
+/// Reconstructs all 12 normalized placed buffer SRV lanes (`r0 == 1`, `dp[1] == 1`,
+/// [`is_std_buf_srv_lanes`] true) from the 6 variable packed scalars already held
+/// in registers on `create_placed_srv`'s hot path, avoiding volatile re-reads and
+/// preventing a 96-byte `[u64; 12]` stack spill on the hot path.
+#[inline(always)]
+pub(super) fn std_buf_srv_lanes_from_packed(
+    align: u64,
+    width: u64,
+    first_element: u64,
+    num_elements_stride: u64,
+    rf_fmt: u64,
+    mp_df: u64,
+) -> [u64; 12] {
+    [
+        1u64,
+        align,
+        width,
+        STD_BUF_LANE3,
+        STD_BUF_LANE4,
+        STD_BUF_LANE5,
+        u64::from(rf_fmt as u32),
+        (rf_fmt >> 32) | (1u64 << 32),
+        u64::from(mp_df as u32),
+        first_element,
+        num_elements_stride,
+        mp_df >> 32,
+    ]
+}
+
 /// 2-multiply parallel index hash for `HOT_BUF_SHAPES` (~4 cyc critical path
 /// vs ~15 cyc for `shape_hash_u64s`'s 12 chained multiplies).
 #[inline(always)]
@@ -3386,14 +3425,22 @@ fn hot_buf_shape_lookup(idx: usize, lanes: &[u64; 12]) -> Option<u32> {
 }
 
 #[inline(always)]
-fn hot_buf_shape_put(idx: usize, lanes: &[u64; 12], number: u32) {
-    let rf_fmt = pack_buf_rf_fmt(lanes);
-    let mp_df = pack_buf_mp_df(lanes);
+#[allow(clippy::too_many_arguments)]
+fn hot_buf_shape_put_packed(
+    idx: usize,
+    alignment: u64,
+    width: u64,
+    first_element: u64,
+    num_elements_stride: u64,
+    rf_fmt: u64,
+    mp_df: u64,
+    number: u32,
+) {
     let new_slot = BufHotShapeSlot {
-        alignment: lanes[1],
-        width: lanes[2],
-        first_element: lanes[9],
-        num_elements_stride: lanes[10],
+        alignment,
+        width,
+        first_element,
+        num_elements_stride,
         r_flags_format: rf_fmt,
         mapping_d_flags: mp_df,
         stored: number + 1,
@@ -3405,10 +3452,10 @@ fn hot_buf_shape_put(idx: usize, lanes: &[u64; 12], number: u32) {
         && !(set.0[0].stored != 0
             && buf_hot_shape_slot_eq_packed(
                 &set.0[0],
-                lanes[1],
-                lanes[2],
-                lanes[9],
-                lanes[10],
+                alignment,
+                width,
+                first_element,
+                num_elements_stride,
                 rf_fmt,
                 mp_df,
             ))
@@ -3416,6 +3463,21 @@ fn hot_buf_shape_put(idx: usize, lanes: &[u64; 12], number: u32) {
         set.0[1] = set.0[0];
     }
     set.0[0] = new_slot;
+}
+
+#[cfg(test)]
+#[inline(always)]
+fn hot_buf_shape_put(idx: usize, lanes: &[u64; 12], number: u32) {
+    hot_buf_shape_put_packed(
+        idx,
+        lanes[1],
+        lanes[2],
+        lanes[9],
+        lanes[10],
+        pack_buf_rf_fmt(lanes),
+        pack_buf_mp_df(lanes),
+        number,
+    );
 }
 
 #[inline(always)]
@@ -4233,15 +4295,6 @@ fn words_for_placed_buffer_srv_aligned(
         return placed_words(n, address);
     }
     words_for_placed_buffer_srv_miss(words24, h, address)
-}
-
-#[cold]
-#[inline(never)]
-unsafe fn words_for_placed_buffer_srv_miss_raw(rp: *const u32, dp: *const u32, h: u64, address: u64) -> [u32; 2] {
-    // SAFETY: caller verified `rp` points to 14 `u32`s (`rp[0] == 1`) and `dp` points to 16 `u32`s (`dp[1] == 1`).
-    let (lanes, _) = unsafe { load_placed_buffer_srv_lanes(rp, dp) };
-    let words24 = AlignedShapeWords::from_u64s(lanes);
-    words_for_placed_buffer_srv_miss(&words24, h, address)
 }
 
 #[cold]
@@ -5874,66 +5927,52 @@ pub(super) unsafe fn load_placed_buffer_srv_lanes(rp: *const u32, dp: *const u32
     }
 }
 
-/// Cold payload bundled by reference so [`finish_placed_srv_shader_slot`] fits
-/// in Win64's 4 integer parameter registers (`rcx, rdx, r8, r9`) with zero stack args.
-struct PlacedSrvShaderSlot {
-    rp: *const u32,
-    dp: *const u32,
-    host: *const host::HostHeap,
-    address: u64,
-    i: u32,
-    generation: u32,
-    carried: [u32; 5],
-    precomputed_stride: Option<u32>,
+#[cold]
+#[inline(never)]
+fn mirror_unhosted_placed_srv(heap: &Heap, index: u32, handle: u64) {
+    mirror_slot(heap, index, handle, host::By::Write);
 }
 
+/// Shared `HOT_SHAPES` / miss resolution for standard placed buffer SRVs
+/// (`r0 == 1 && dp[1] == 1`, [`is_std_buf_srv_lanes`] true), reconstructing the
+/// 12 lanes from the 6 already-loaded packed scalars so zero volatile re-read
+/// and zero 96-byte `[u64; 12]` stack spill occurs on `create_placed_srv`'s hot path.
+#[cold]
 #[inline(never)]
-unsafe fn finish_placed_srv_shader_slot(
-    heap: &Heap,
-    index: u32,
-    handle: u64,
-    slot: &PlacedSrvShaderSlot,
-) {
-    write_words(handle, slot.i, slot.generation, Some(slot.carried));
-    if !slot.host.is_null() {
-        // SAFETY: caller verified `slot.host` came from `heap.host.get()` (live for this call)
-        // and `slot.rp` (`rp[0] == 1`) and `slot.dp` (`dp[1] == 1`) remain live.
-        unsafe {
-            (&*slot.host).mirror_written_buffer_srv_raw(
-                index,
-                handle,
-                slot.i,
-                slot.generation,
-                slot.rp,
-                slot.dp,
-                slot.address,
-                slot.precomputed_stride,
-                stage::is_carried_bytes(&slot.carried),
-            );
-        }
-    } else {
-        mirror_slot(heap, index, handle, host::By::Write);
-    }
-}
-
-/// Shared `HOT_SHAPES` / miss resolution for placed buffer SRVs (`r0 == 1 && dp[1] == 1`),
-/// kept out-of-line so `create_placed_srv`'s ~99% `HOT_BUF_SHAPES` hit path keeps only
-/// the 6 packed standard-buffer scalars in SSA registers with zero stack spills.
-#[inline(never)]
-unsafe fn resolve_placed_srv_shape_miss(
-    rp: *const u32,
-    dp: *const u32,
+#[allow(clippy::too_many_arguments)]
+fn resolve_placed_srv_shape_miss(
+    align: u64,
+    width: u64,
+    first_element: u64,
+    num_elements_stride: u64,
+    rf_fmt: u64,
+    mp_df: u64,
     address: u64,
     std_idx: usize,
 ) -> [u32; 2] {
-    // SAFETY: caller verified `rp` (`rp[0] == 1`) and `dp` (`dp[1] == 1`) remain live.
-    let (lanes, _) = unsafe { load_placed_buffer_srv_lanes(rp, dp) };
+    let lanes = std_buf_srv_lanes_from_packed(
+        align,
+        width,
+        first_element,
+        num_elements_stride,
+        rf_fmt,
+        mp_df,
+    );
     let h = shape_hash_u64s(false, &lanes);
     if address >> PLACED_ADDRESS_BITS == 0
         && let Some(n) = hot_shape_lookup_u64s(h, false, &lanes)
     {
-        if std_idx != usize::MAX && n < setnames::FRAMED_SHAPE && is_std_buf_srv_lanes(&lanes) {
-            hot_buf_shape_put(std_idx, &lanes, n);
+        if n < setnames::FRAMED_SHAPE {
+            hot_buf_shape_put_packed(
+                std_idx,
+                align,
+                width,
+                first_element,
+                num_elements_stride,
+                rf_fmt,
+                mp_df,
+                n,
+            );
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -5942,12 +5981,21 @@ unsafe fn resolve_placed_srv_shape_miss(
         }
         return placed_words(n, address);
     }
-    // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
-    let [i, generation] = unsafe { words_for_placed_buffer_srv_miss_raw(rp, dp, h, address) };
-    if std_idx != usize::MAX && generation >> KIND_SHIFT == PLACED && is_std_buf_srv_lanes(&lanes) {
+    let words24 = AlignedShapeWords::from_u64s(lanes);
+    let [i, generation] = words_for_placed_buffer_srv_miss(&words24, h, address);
+    if generation >> KIND_SHIFT == PLACED {
         let n = (payload(i, generation) >> PLACED_ADDRESS_BITS) as u32;
         if n < setnames::FRAMED_SHAPE {
-            hot_buf_shape_put(std_idx, &lanes, n);
+            hot_buf_shape_put_packed(
+                std_idx,
+                align,
+                width,
+                first_element,
+                num_elements_stride,
+                rf_fmt,
+                mp_df,
+                n,
+            );
         }
     }
     [i, generation]
@@ -5989,45 +6037,32 @@ unsafe fn create_placed_srv_buffer_srv_fallback(
         }
         placed_words(n, address)
     } else {
-        // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
-        unsafe { words_for_placed_buffer_srv_miss_raw(rp, dp, h, address) }
+        let words24 = AlignedShapeWords::from_u64s(lanes);
+        words_for_placed_buffer_srv_miss(&words24, h, address)
     };
-    let width = lanes[2];
-    let format = lanes[7] as u32;
-    let first_element = lanes[9];
-    let num_elements = lanes[10] as u32;
-    let stride = (lanes[10] >> 32) as u32;
-    let flags = (lanes[11] as u32) as i32;
-    // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
-    let (carried, precomputed_stride) = unsafe {
-        stage::carry_placed_buffer_srv_raw(
-            rp,
-            dp,
-            width,
-            format,
-            first_element,
-            num_elements,
-            stride,
-            flags,
-            address,
-            i,
-            generation,
-        )
-    };
+    let (carried, precomputed_stride) =
+        stage::carry_placed_buffer_srv_lanes(&lanes, address, i, generation);
     if let Some((heap, index)) = resolved {
-        let slot = PlacedSrvShaderSlot {
-            rp,
-            dp,
-            host: host_ptr,
-            address,
-            i,
-            generation,
-            carried,
-            precomputed_stride,
-        };
-        // SAFETY: `rp`, `dp`, and `host_ptr` remain live for this call.
-        unsafe {
-            finish_placed_srv_shader_slot(heap, index, handle, &slot);
+        let in_fed_heap = stage::is_carried_bytes(&carried);
+        write_words(handle, i, generation, Some(carried));
+        if !host_ptr.is_null() {
+            // SAFETY: `host_ptr` came from `heap.host.get()` (live for this call)
+            // and `rp` (`rp[0] == 1`) and `dp` (`dp[1] == 1`) remain live.
+            unsafe {
+                (&*host_ptr).mirror_written_buffer_srv_raw(
+                    index,
+                    handle,
+                    i,
+                    generation,
+                    rp,
+                    dp,
+                    address,
+                    precomputed_stride,
+                    in_fed_heap,
+                );
+            }
+        } else {
+            mirror_unhosted_placed_srv(heap, index, handle);
         }
     } else {
         write_words_unstriped(handle, i, generation, Some(carried));
@@ -6124,43 +6159,49 @@ pub(crate) extern "system" fn create_placed_srv(
             placed_words(n, address)
         } else {
             count_fast_buf_shape_miss();
-            // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
-            unsafe { resolve_placed_srv_shape_miss(rp, dp, address, idx) }
-        };
-        let format = (rf_fmt >> 32) as u32;
-        let num_elements = num_elements_stride as u32;
-        let stride = (num_elements_stride >> 32) as u32;
-        let flags = (mp_df >> 32) as u32 as i32;
-        // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
-        let (carried, precomputed_stride) = unsafe {
-            stage::carry_placed_buffer_srv_raw(
-                rp,
-                dp,
+            resolve_placed_srv_shape_miss(
+                align,
                 width,
-                format,
                 first_element,
-                num_elements,
-                stride,
-                flags,
+                num_elements_stride,
+                rf_fmt,
+                mp_df,
                 address,
-                i,
-                generation,
+                idx,
             )
         };
+        let (carried, precomputed_stride) = stage::carry_placed_buffer_srv_std(
+            align,
+            width,
+            first_element,
+            num_elements_stride,
+            rf_fmt,
+            mp_df,
+            address,
+            i,
+            generation,
+        );
         if let Some((heap, index)) = resolved {
-            let slot = PlacedSrvShaderSlot {
-                rp,
-                dp,
-                host: host_ptr,
-                address,
-                i,
-                generation,
-                carried,
-                precomputed_stride,
-            };
-            // SAFETY: `rp`, `dp`, and `host_ptr` remain live and validated.
-            unsafe {
-                finish_placed_srv_shader_slot(heap, index, handle, &slot);
+            let in_fed_heap = stage::is_carried_bytes(&carried);
+            write_words(handle, i, generation, Some(carried));
+            if !host_ptr.is_null() {
+                // SAFETY: `host_ptr` came from `heap.host.get()` (live for this call)
+                // and `rp` (`rp[0] == 1`) and `dp` (`dp[1] == 1`) remain live and validated.
+                unsafe {
+                    (&*host_ptr).mirror_written_buffer_srv_raw(
+                        index,
+                        handle,
+                        i,
+                        generation,
+                        rp,
+                        dp,
+                        address,
+                        precomputed_stride,
+                        in_fed_heap,
+                    );
+                }
+            } else {
+                mirror_unhosted_placed_srv(heap, index, handle);
             }
         } else {
             write_words_unstriped(handle, i, generation, Some(carried));
@@ -7242,6 +7283,17 @@ mod null_view_tests {
 
         let (lanes, _) = unsafe { load_placed_buffer_srv_lanes(raw_res.as_ptr(), raw_desc.as_ptr()) };
         assert!(is_std_buf_srv_lanes(&lanes));
+        assert_eq!(
+            std_buf_srv_lanes_from_packed(
+                lanes[1],
+                lanes[2],
+                lanes[9],
+                lanes[10],
+                pack_buf_rf_fmt(&lanes),
+                pack_buf_mp_df(&lanes),
+            ),
+            lanes
+        );
 
         // Any deviation in standard D3D12 buffer invariant lanes must reject to `HOT_SHAPES`.
         for fixed_lane in 3..=5 {
