@@ -145,6 +145,7 @@ fn evaluate_heartbeats(
         (_, Some(p)) if p.is_finite() && p >= 10.0 => (HeartbeatState::Warn, p.max(0.0).round() as u64),
         (_, Some(p)) if p.is_finite() => (HeartbeatState::Ok, p.max(0.0).round() as u64),
         (Some(_), _) => (HeartbeatState::Ok, 0),
+        (None, Some(_)) => (HeartbeatState::Idle, 0),
     };
     let [made, loaded, making, waiting] = pso_counts;
     let done = made.saturating_add(loaded);
