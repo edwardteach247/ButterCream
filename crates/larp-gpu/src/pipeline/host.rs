@@ -8258,6 +8258,9 @@ mod graphics_state_tests {
             replaced,
             link_mesh: stage == HwStage::Ms,
             reload: None,
+            dxil_proved: std::sync::atomic::AtomicU8::new(0),
+            dxil_evicted: std::sync::atomic::AtomicBool::new(false),
+            last_used_s: std::sync::atomic::AtomicU32::new(0),
             store_provenance: None,
             plan: OnceLock::new(),
         };

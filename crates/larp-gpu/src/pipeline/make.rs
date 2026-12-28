@@ -10794,7 +10794,7 @@ mod tests {
 
     #[test]
     fn completion_wait_caps_at_runaway_hold_and_idle_evict_throttles_30s() {
-        assert_eq!(DRAW_WAIT_CAP, super::host::runaway::RUNAWAY_HOLD);
+        assert_eq!(DRAW_WAIT_CAP, crate::pipeline::host::runaway::RUNAWAY_HOLD);
         assert!(!draw_wait_timed_out(Duration::from_millis(29_999), DRAW_WAIT_CAP));
         assert!(draw_wait_timed_out(Duration::from_millis(30_000), DRAW_WAIT_CAP));
 
