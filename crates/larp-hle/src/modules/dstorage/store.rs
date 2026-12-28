@@ -946,12 +946,24 @@ fn header() -> [u8; HEADER as usize] {
     header
 }
 
-const OPEN_SHARING_RETRIES: usize = 40;
+const OPEN_SHARING_FAST_RETRIES: usize = 40;
+const OPEN_SHARING_RETRIES: usize = 110;
 const OPEN_SHARING_BACKOFF: Duration = Duration::from_millis(250);
+const OPEN_SHARING_SLOW_BACKOFF: Duration = Duration::from_millis(500);
+
+#[inline]
+fn sharing_retry_delay(attempt: usize) -> Duration {
+    if attempt < OPEN_SHARING_FAST_RETRIES {
+        OPEN_SHARING_BACKOFF
+    } else {
+        OPEN_SHARING_SLOW_BACKOFF
+    }
+}
 
 fn is_transient_sharing_error(err: &std::io::Error) -> bool {
     // ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33) from a just-exited
-    // instance or brief AV scan must not permanently disable the 5+ GB store.
+    // instance or brief AV scan (e.g. Win11 Defender scanning an 8 GiB data.bin
+    // for ~28-38 s after close) must not permanently disable the store.
     matches!(err.raw_os_error(), Some(32 | 33))
 }
 
@@ -960,6 +972,7 @@ fn open_with_sharing_retry<T>(
     mut open: impl FnMut() -> std::io::Result<T>,
     mut sleep: impl FnMut(Duration),
 ) -> std::io::Result<T> {
+    let mut waited_ms = 0u64;
     for attempt in 0..=OPEN_SHARING_RETRIES {
         match open() {
             Ok(file) => {
@@ -967,21 +980,23 @@ fn open_with_sharing_retry<T>(
                     tracing::info!(
                         path = %path.display(),
                         retries = attempt,
-                        waited_ms = (attempt as u64) * (OPEN_SHARING_BACKOFF.as_millis() as u64),
+                        waited_ms,
                         "dstorage store: recovered transient sharing violation opening file"
                     );
                 }
                 return Ok(file);
             }
             Err(error) if attempt < OPEN_SHARING_RETRIES && is_transient_sharing_error(&error) => {
-                sleep(OPEN_SHARING_BACKOFF);
+                let delay = sharing_retry_delay(attempt);
+                sleep(delay);
+                waited_ms = waited_ms.saturating_add(delay.as_millis() as u64);
             }
             Err(error) => {
                 if attempt > 0 && is_transient_sharing_error(&error) {
                     tracing::warn!(
                         path = %path.display(),
                         retries = attempt,
-                        waited_ms = (attempt as u64) * (OPEN_SHARING_BACKOFF.as_millis() as u64),
+                        waited_ms,
                         %error,
                         "dstorage store: exhausted sharing-violation retries opening file"
                     );
@@ -3416,8 +3431,9 @@ mod tests {
         assert_eq!(fatal_calls, 1);
         assert_eq!(fatal_sleeps, 0);
 
-        // Persistent err 32 stops after OPEN_SHARING_RETRIES retries.
-        let mut cap_sleeps = 0usize;
+        // Persistent err 32 stops after OPEN_SHARING_RETRIES retries spanning 45 s
+        // (40 x 250 ms = 10 s fast phase + 70 x 500 ms = 35 s Defender-scan phase).
+        let mut cap_sleeps = Vec::new();
         let mut cap_calls = 0usize;
         let err: std::io::Error = open_with_sharing_retry(
             p,
@@ -3425,12 +3441,34 @@ mod tests {
                 cap_calls += 1;
                 Err(std::io::Error::from_raw_os_error(32))
             },
-            |_| cap_sleeps += 1,
+            |d| cap_sleeps.push(d),
         )
         .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(32));
         assert_eq!(cap_calls, OPEN_SHARING_RETRIES + 1);
-        assert_eq!(cap_sleeps, OPEN_SHARING_RETRIES);
+        assert_eq!(cap_sleeps.len(), OPEN_SHARING_RETRIES);
+        let total_ms: u64 = cap_sleeps.iter().map(|d| d.as_millis() as u64).sum();
+        assert_eq!(total_ms, 45_000);
+        assert_eq!(cap_sleeps[39], OPEN_SHARING_BACKOFF);
+        assert_eq!(cap_sleeps[40], OPEN_SHARING_SLOW_BACKOFF);
+
+        // A ~35 s post-close AV scan lock recovers cleanly inside the stepped window.
+        let mut slow_calls = 0usize;
+        let recovered = open_with_sharing_retry(
+            p,
+            || {
+                slow_calls += 1;
+                if slow_calls <= 90 {
+                    Err(std::io::Error::from_raw_os_error(32))
+                } else {
+                    Ok(7usize)
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(recovered, 7);
+        assert_eq!(slow_calls, 91);
     }
 
     #[test]
