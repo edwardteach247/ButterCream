@@ -4732,6 +4732,28 @@ pub(crate) fn test_live_list_begin() -> u64 {
 }
 
 #[cfg(test)]
+#[track_caller]
+pub(crate) fn test_live_list_begin_aged(age_frames: u64, age_secs: u64) -> u64 {
+    let caller = std::panic::Location::caller();
+    let cur_frame = crate::frame::current();
+    let now = std::time::Instant::now();
+    let opened_at = now
+        .checked_sub(std::time::Duration::from_secs(age_secs))
+        .unwrap_or(now);
+    let entry = LiveListEntry {
+        loc: caller,
+        list_id: 0,
+        opened_frame: cur_frame.saturating_sub(age_frames),
+        opened_at,
+    };
+    let mut set = LIVE_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    set.serial = set.serial.wrapping_add(1).max(1);
+    let serial = set.serial;
+    set.live.insert(serial, entry);
+    serial
+}
+
+#[cfg(test)]
 pub(crate) fn test_live_list_end(serial: u64) {
     live_list_end(serial);
 }
@@ -4800,6 +4822,21 @@ fn evict_stale_live_lists(held_bytes: u64, held_objects: u64) {
             "retire: evicted abandoned live-list pin blocking freed VRAM (LARP_HOLD_FREED=0 disables)"
         );
     }
+}
+
+/// Evicts abandoned `LIVE_LISTS` pins using the combined bytes/object count of
+/// both [`RETIRED_LISTS`] and `pieces::State::resting_lists` (`GH #78`).
+/// Without this, an abandoned boot list could freeze freed streamed geometry
+/// pieces for minutes and leak multi-GiB VRAM while `RETIRED_LISTS` stayed below
+/// `STALE_LIVE_LIST_MIN_HELD_BYTES` / `STALE_LIVE_LIST_MIN_OBJECTS`.
+pub(crate) fn evict_stale_live_lists_for_pieces(pieces_bytes: u64, pieces_objects: u64) {
+    let total_bytes = HELD_FOR_LISTS[HELD_BYTES]
+        .load(Ordering::Relaxed)
+        .saturating_add(pieces_bytes);
+    let total_objects = HELD_FOR_LISTS[HELD_N]
+        .load(Ordering::Relaxed)
+        .saturating_add(pieces_objects);
+    evict_stale_live_lists(total_bytes, total_objects);
 }
 
 #[inline]
@@ -5653,11 +5690,19 @@ fn bury_inner(finished: u64, from_land: bool, allow_overflow: bool) {
         drain_retired_tiles(host);
     }
     let bucketed = retirebuckets::on();
-    if RETIRED_LISTS_COUNT.load(Ordering::Acquire) > 0 {
+    let (pieces_held_bytes, pieces_held_objects) = crate::pieces::resting_lists_held();
+    let retired_lists_non_empty = RETIRED_LISTS_COUNT.load(Ordering::Acquire) > 0;
+    if retired_lists_non_empty || pieces_held_objects > 0 {
         evict_stale_live_lists(
-            HELD_FOR_LISTS[HELD_BYTES].load(Ordering::Relaxed),
-            HELD_FOR_LISTS[HELD_N].load(Ordering::Relaxed),
+            HELD_FOR_LISTS[HELD_BYTES]
+                .load(Ordering::Relaxed)
+                .saturating_add(pieces_held_bytes),
+            HELD_FOR_LISTS[HELD_N]
+                .load(Ordering::Relaxed)
+                .saturating_add(pieces_held_objects),
         );
+    }
+    if retired_lists_non_empty {
         let mut promoted_plain: Vec<(u64, Retired)> = Vec::new();
         let mut promoted_release: Vec<ReleaseEntry> = Vec::new();
         let promoted_n: u64;
@@ -35042,7 +35087,12 @@ impl HostList {
         buffers: &[crate::barriers::Buffer],
         textures: &[crate::barriers::Texture],
     ) {
-        self.ensure_live_stamp();
+        // Pure global barriers (`buffers` and `textures` both empty) reference zero
+        // `ID3D12Resource` allocations, so they must not pin `LIVE_LISTS` (`GH #78`:
+        // unsubmitted boot barrier-only lists previously froze `pieces::resting_lists`).
+        if !buffers.is_empty() || !textures.is_empty() {
+            self.ensure_live_stamp();
+        }
         self.bump_indirect_epoch();
         if self.gpu_work.load(Ordering::Relaxed) < GPU_COMMANDS {
             self.barrier_batches

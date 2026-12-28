@@ -373,17 +373,19 @@ fn geometry_whole(vram: u64, physical_ram: u64, is_uma: bool, uma_auto: bool) ->
     ov.unwrap_or_else(|| geometry_whole_fits(vram, physical_ram, is_uma, uma_auto))
 }
 
-/// Pure policy for `W12A-5b` (`46-ravana 19f6a17e`, GPL-3.0-or-later):
-/// On native Windows AMD with `>= 20 GiB` physical RAM (or unknown RAM = `0`),
-/// streamed geometry buffers (`Class::Geometry`) default to non-reserved (whole)
-/// to avoid RDNA 4 copy-queue `UpdateTileMappings(NULL)` vs host graphics-read
-/// races (`0x887A0006`). Below `20 GiB` RAM (e.g. 16 GB PCs like GH `#37`),
-/// default to sparse tile-mapped geometry (`02-larpcity #6792`) because each
-/// whole `LARGE = 256 MiB` `DEFAULT` buffer counts against Windows commit under
-/// WDDM. Override explicitly with `LARP_AMD_WHOLE_ALLOTMENTS=0|1` (or
-/// `RAVANA_AMD_WHOLE_ALLOTMENTS=0|1`).
+/// Pure policy for `W12A-5b` (`46-ravana 19f6a17e`, GPL-3.0-or-later) + `GH #78`:
+/// On native Windows AMD with `>= 14 GiB` VRAM (or unknown VRAM = `0`, matching
+/// `GEOMETRY_WHOLE_VRAM` for 16–24 GB cards) AND `>= 20 GiB` physical RAM (or
+/// unknown RAM = `0`), streamed geometry buffers (`Class::Geometry`) default to
+/// non-reserved (whole) to avoid RDNA 4 copy-queue `UpdateTileMappings(NULL)` vs
+/// host graphics-read races (`0x887A0006`). Below `14 GiB` VRAM (e.g. 8–12 GB
+/// RX 6700 XT / Safe Mode `8 GiB` budget) or below `20 GiB` RAM (GH `#37`),
+/// default to sparse tile-mapped geometry (`02-larpcity #6792`) now that
+/// `c0e0b3a3` + `f639e02e` gate tile unmaps behind `unmap_tiles_fence`, preventing
+/// permanent 256 MiB whole-buffer VRAM traps. Override explicitly with
+/// `LARP_AMD_WHOLE_ALLOTMENTS=0|1`.
 #[inline]
-fn amd_whole_allotments_for(is_amd: bool, on_wine: bool, physical_ram: u64, env: Option<&str>) -> bool {
+fn amd_whole_allotments_for(is_amd: bool, on_wine: bool, vram: u64, physical_ram: u64, env: Option<&str>) -> bool {
     if !is_amd || on_wine {
         return false;
     }
@@ -395,15 +397,15 @@ fn amd_whole_allotments_for(is_amd: bool, on_wine: bool, physical_ram: u64, env:
             return true;
         }
     }
-    physical_ram == 0 || physical_ram >= GEOMETRY_WHOLE_RAM
+    (vram == 0 || vram >= GEOMETRY_WHOLE_VRAM) && (physical_ram == 0 || physical_ram >= GEOMETRY_WHOLE_RAM)
 }
 
-fn amd_whole_allotments(host: &crate::host::Host, physical_ram: u64) -> bool {
+fn amd_whole_allotments(host: &crate::host::Host, vram: u64, physical_ram: u64) -> bool {
     static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let env = ENV.get_or_init(|| {
         std::env::var("LARP_AMD_WHOLE_ALLOTMENTS").ok()
     });
-    amd_whole_allotments_for(host.is_amd(), crate::host::on_wine(), physical_ram, env.as_deref())
+    amd_whole_allotments_for(host.is_amd(), crate::host::on_wine(), vram, physical_ram, env.as_deref())
 }
 
 /// Matches `crate::rt::enhanced_barriers` (`LARP_RT_ENHANCED_BARRIERS`, on by default).
@@ -447,23 +449,29 @@ impl Sparse {
         let is_uma = crate::host::is_uma_if_ready() || crate::host::uma_opt();
         let uma_auto = crate::cardmem::uma_mode() && !crate::cardmem::has_explicit_budget();
         if class == Class::Geometry && host.is_amd() && !crate::host::on_wine() {
-            if amd_whole_allotments(host, physical_ram) {
+            if amd_whole_allotments(host, vram, physical_ram) {
                 static AMD_WHOLE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !AMD_WHOLE_LOGGED.swap(true, Ordering::Relaxed) {
                     tracing::info!(
+                        vram_mib = vram >> 20,
                         ram_mib = physical_ram >> 20,
-                        "sparse: native Windows AMD defaulting streamed geometry buffers whole to avoid copy-queue \
-                         UpdateTileMappings(NULL) vs graphics-read races (LARP_AMD_WHOLE_ALLOTMENTS=0 forces sparse)"
+                        "sparse: native Windows AMD (>=14 GiB VRAM & >=20 GiB RAM) defaulting streamed geometry \
+                         buffers whole (LARP_AMD_WHOLE_ALLOTMENTS=0 forces sparse)"
                     );
                 }
                 return None;
             } else {
                 static AMD_SPARSE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                if !AMD_SPARSE_LOGGED.swap(true, Ordering::Relaxed) && physical_ram > 0 && physical_ram < GEOMETRY_WHOLE_RAM {
+                if !AMD_SPARSE_LOGGED.swap(true, Ordering::Relaxed)
+                    && ((vram > 0 && vram < GEOMETRY_WHOLE_VRAM)
+                        || (physical_ram > 0 && physical_ram < GEOMETRY_WHOLE_RAM))
+                {
                     tracing::info!(
+                        vram_mib = vram >> 20,
                         ram_mib = physical_ram >> 20,
-                        "sparse: keeping streamed geometry sparse on native Windows AMD below 20 GiB RAM to prevent \
-                         WDDM commit exhaustion (GH #37; LARP_AMD_WHOLE_ALLOTMENTS=1 forces whole)"
+                        "sparse: keeping streamed geometry sparse on native Windows AMD (<14 GiB VRAM or <20 GiB RAM) \
+                         to prevent permanent 256 MiB whole-buffer VRAM/WDDM commit exhaustion (GH #37/#78; \
+                         LARP_AMD_WHOLE_ALLOTMENTS=1 forces whole)"
                     );
                 }
             }
@@ -2951,22 +2959,29 @@ mod tests {
 
     #[test]
     fn amd_whole_allotments_defaults_on_for_native_windows_amd_only() {
+        let vram_16g = 16u64 << 30;
+        let vram_12g = 12u64 << 30;
+        let vram_8g = 8u64 << 30;
         let ram_32g = 32u64 << 30;
         let ram_20g = 20u64 << 30;
         let ram_16g = 16u64 << 30;
-        assert!(amd_whole_allotments_for(true, false, ram_32g, None));
-        assert!(amd_whole_allotments_for(true, false, ram_20g, None));
-        assert!(amd_whole_allotments_for(true, false, 0, None));
+        assert!(amd_whole_allotments_for(true, false, vram_16g, ram_32g, None));
+        assert!(amd_whole_allotments_for(true, false, vram_16g, ram_20g, None));
+        assert!(amd_whole_allotments_for(true, false, 0, 0, None));
+        // GH #78: 8-12 GB AMD GPUs (e.g. RX 6700 XT 12 GB, Safe Mode 8 GB budget) stay sparse.
+        assert!(!amd_whole_allotments_for(true, false, vram_12g, ram_32g, None));
+        assert!(!amd_whole_allotments_for(true, false, vram_8g, ram_32g, None));
+        assert!(amd_whole_allotments_for(true, false, vram_12g, ram_32g, Some("1")));
         // GH #37: below 20 GiB RAM defaults sparse so 256 MiB whole buffers do not exhaust WDDM commit.
-        assert!(!amd_whole_allotments_for(true, false, ram_16g, None));
-        assert!(amd_whole_allotments_for(true, false, ram_16g, Some("1")));
-        assert!(amd_whole_allotments_for(true, false, ram_16g, Some("on")));
-        assert!(!amd_whole_allotments_for(true, false, ram_32g, Some("0")));
-        assert!(!amd_whole_allotments_for(true, false, ram_32g, Some(" off ")));
-        assert!(!amd_whole_allotments_for(true, false, ram_32g, Some("false")));
-        assert!(!amd_whole_allotments_for(true, true, ram_32g, None));
-        assert!(!amd_whole_allotments_for(false, false, ram_32g, None));
-        assert!(!amd_whole_allotments_for(false, false, ram_32g, Some("1")));
+        assert!(!amd_whole_allotments_for(true, false, vram_16g, ram_16g, None));
+        assert!(amd_whole_allotments_for(true, false, vram_16g, ram_16g, Some("1")));
+        assert!(amd_whole_allotments_for(true, false, vram_16g, ram_16g, Some("on")));
+        assert!(!amd_whole_allotments_for(true, false, vram_16g, ram_32g, Some("0")));
+        assert!(!amd_whole_allotments_for(true, false, vram_16g, ram_32g, Some(" off ")));
+        assert!(!amd_whole_allotments_for(true, false, vram_16g, ram_32g, Some("false")));
+        assert!(!amd_whole_allotments_for(true, true, vram_16g, ram_32g, None));
+        assert!(!amd_whole_allotments_for(false, false, vram_16g, ram_32g, None));
+        assert!(!amd_whole_allotments_for(false, false, vram_16g, ram_32g, Some("1")));
     }
 
     #[test]

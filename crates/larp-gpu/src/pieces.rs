@@ -1039,7 +1039,9 @@ struct State {
     /// Phase 1: released pieces waiting for recorded-but-unsubmitted command lists
     /// (`host::LIVE_LISTS`) live at release before promotion to `resting` with a
     /// fresh submission fence (so recycled VA slots are never overwritten mid-list).
-    resting_lists: VecDeque<(u64, Rest)>,
+    /// Each entry stores `(live_stamp, rest, held_bytes)`.
+    resting_lists: VecDeque<(u64, Rest, u64)>,
+    resting_lists_bytes: u64,
     resting: VecDeque<(u64, Rest)>,
     next_id: u64,
     large_made: u64,
@@ -1070,6 +1072,19 @@ static PIECES_GEN: AtomicU64 = AtomicU64::new(1);
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
 static HAS_FILLED_COPIES: AtomicBool = AtomicBool::new(false);
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Lock-free mirror of `(bytes, count)` held in `State::resting_lists` so
+/// `host::bury_inner` includes blocked geometry pieces in `evict_stale_live_lists`
+/// without taking `pieces::STATE` (`GH #78`).
+static RESTING_LISTS_BYTES: AtomicU64 = AtomicU64::new(0);
+static RESTING_LISTS_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn resting_lists_held() -> (u64, u64) {
+    (
+        RESTING_LISTS_BYTES.load(Ordering::Relaxed),
+        RESTING_LISTS_COUNT.load(Ordering::Relaxed),
+    )
+}
 /// Signalled when a submission took what waited.
 static DRAINED: Condvar = Condvar::new();
 
@@ -2000,19 +2015,28 @@ impl State {
     /// `pending_submit_runs`) so a just-submitted list finishes on GPU first.
     /// Returns detached buffers/spans so the caller drops them outside `STATE`.
     fn settle(&mut self) -> Vec<SettledDrop> {
-        if let Some(&(front_stamp, _)) = self.resting_lists.front()
-            && crate::host::live_lists_cleared_since(front_stamp)
-        {
-            let (raw_fence, _) = crate::host::piece_release_fence();
-            let fence = raw_fence.max(self.resting.back().map_or(0, |r| r.0));
-            while self
-                .resting_lists
-                .front()
-                .is_some_and(|&(stamp, _)| crate::host::live_lists_cleared_since(stamp))
-            {
-                if let Some((_, rest)) = self.resting_lists.pop_front() {
-                    self.resting.push_back((fence, rest));
+        if let Some(&(front_stamp, _, _)) = self.resting_lists.front() {
+            if !crate::host::live_lists_cleared_since(front_stamp) {
+                crate::host::evict_stale_live_lists_for_pieces(
+                    self.resting_lists_bytes,
+                    self.resting_lists.len() as u64,
+                );
+            }
+            if crate::host::live_lists_cleared_since(front_stamp) {
+                let (raw_fence, _) = crate::host::piece_release_fence();
+                let fence = raw_fence.max(self.resting.back().map_or(0, |r| r.0));
+                while self
+                    .resting_lists
+                    .front()
+                    .is_some_and(|&(stamp, _, _)| crate::host::live_lists_cleared_since(stamp))
+                {
+                    if let Some((_, rest, bytes)) = self.resting_lists.pop_front() {
+                        self.resting_lists_bytes = self.resting_lists_bytes.saturating_sub(bytes);
+                        self.resting.push_back((fence, rest));
+                    }
                 }
+                RESTING_LISTS_BYTES.store(self.resting_lists_bytes, Ordering::Relaxed);
+                RESTING_LISTS_COUNT.store(self.resting_lists.len() as u64, Ordering::Relaxed);
             }
         }
         let finished = crate::host::submissions().1;
@@ -2179,7 +2203,14 @@ impl State {
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
         if live_stamp != 0 {
-            self.resting_lists.push_back((live_stamp, rest));
+            let held_bytes = match &rest {
+                Rest::Units(_, _, n, _) => u64::from(*n) * UNIT,
+                Rest::Own(slot) => self.buffers.get(slot).map_or(LARGE, |b| u64::from(b.slots) * LARGE),
+            };
+            self.resting_lists_bytes = self.resting_lists_bytes.saturating_add(held_bytes);
+            self.resting_lists.push_back((live_stamp, rest, held_bytes));
+            RESTING_LISTS_BYTES.store(self.resting_lists_bytes, Ordering::Relaxed);
+            RESTING_LISTS_COUNT.store(self.resting_lists.len() as u64, Ordering::Relaxed);
         } else {
             let monotone = fence.max(self.resting.back().map_or(0, |r| r.0));
             self.resting.push_back((monotone, rest));
@@ -4961,9 +4992,34 @@ mod tests {
         crate::host::test_live_list_end(live);
         let _ = s.settle();
         assert!(s.resting_lists.is_empty());
+        assert_eq!(s.resting_lists_bytes, 0);
         // With no active GPU submissions in unit tests (`finished == started == 0`), the promoted
         // entry immediately satisfies `fence <= finished` and settles cleanly.
         assert!(s.resting.is_empty());
+    }
+
+    #[test]
+    fn settle_evicts_abandoned_live_list_when_resting_lists_exceeds_budget() {
+        let mut s = State::default();
+        // Create an abandoned live-list pin older than `STALE_LIVE_LIST_MIN_FRAMES` (240)
+        // and `STALE_LIVE_LIST_MIN_SECS` (6 s).
+        crate::frame::ensure_min_for_test(500);
+        let stale_live = crate::host::test_live_list_begin_aged(300, 10);
+        // Insert a 140 MiB piece (> STALE_LIVE_LIST_MIN_HELD_BYTES = 128 MiB) and release it.
+        let big_len = 140u64 << 20;
+        insert_test_piece(&mut s, UNIT, REACH, 64);
+        s.pieces.get_mut(&UNIT).unwrap().len = big_len;
+        assert!(s.release(UNIT).is_some());
+        assert_eq!(s.resting_lists.len(), 1);
+        assert_eq!(s.resting_lists_bytes, big_len);
+
+        // `settle()` must feed `resting_lists_bytes` into `evict_stale_live_lists`,
+        // evicting `stale_live` and draining `resting_lists` immediately.
+        let _ = s.settle();
+        assert!(s.resting_lists.is_empty());
+        assert_eq!(s.resting_lists_bytes, 0);
+        assert!(crate::host::live_lists_cleared_since(stale_live));
+        crate::host::test_live_list_end(stale_live);
     }
 
     fn insert_placed_master(
