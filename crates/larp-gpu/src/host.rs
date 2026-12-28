@@ -20836,6 +20836,7 @@ impl Host {
             let name = match &work {
                 PreludeWork::Sync => "layer: title's waits for earlier work, recorded again",
                 PreludeWork::TitleBarriers(_) => "layer: title's barriers",
+                PreludeWork::VirtSideEffects(_) => "layer: title's barriers and aliased zeroing",
                 PreludeWork::Fills(_) | PreludeWork::FedScatter(_) => "layer: preludes",
                 PreludeWork::ReadBridges(_) => "layer: depth read bridges",
                 PreludeWork::MdeiGather(_) => "layer: mdei gather",
@@ -20844,6 +20845,9 @@ impl Host {
             match work {
                 PreludeWork::Sync => crate::barriers::sync_on(list7),
                 PreludeWork::TitleBarriers(batches) => crate::barriers::record_batches(list7, &batches),
+                PreludeWork::VirtSideEffects(cmds) => {
+                    crate::barriers::record_prelude_cmds(list, list7, &cmds);
+                }
                 PreludeWork::ReadBridges(bridges) => {
                     if !bridges.is_empty() {
                         crate::barriers::record_textures7(list7, &bridges);
@@ -28882,17 +28886,22 @@ impl Host {
                 }
             }
             let mut v_batches: Vec<Vec<crate::barriers::Batch>> = Vec::new();
+            let mut v_side_effects: Vec<Vec<crate::barriers::PreludeCmd>> = Vec::new();
             let mut v_slots: Vec<(usize, usize)> = Vec::new();
             let mut run_pos = 0usize;
             let mut kept_order: Vec<usize> = Vec::with_capacity(order.len());
             for &i in &order {
                 if lists[i].is_barriers() {
+                    if !allow_virtual || dup_barriers.contains(&i) {
+                        crate::barriers::note_mat_reason(if !allow_virtual { 5 } else { 7 });
+                    }
                     if allow_virtual
                         && !dup_barriers.contains(&i)
-                        && let Some(batches) = lists[i].try_resolve_barriers()
+                        && let Some((batches, side_effects)) = lists[i].try_resolve_barriers()
                     {
                         v_slots.push((run_pos, i));
                         v_batches.push(batches);
+                        v_side_effects.push(side_effects);
                         kept_order.push(i);
                     } else if lists[i].materialize_barriers() {
                         kept_order.push(i);
@@ -28922,7 +28931,11 @@ impl Host {
                     vb_meta.push((pos, r));
                 }
             }
-            let vb_arg = (!vb_meta.is_empty()).then_some((vb_meta.as_slice(), v_batches.as_mut_slice()));
+            let vb_arg = (!vb_meta.is_empty()).then_some((
+                vb_meta.as_slice(),
+                v_batches.as_mut_slice(),
+                v_side_effects.as_mut_slice(),
+            ));
             let jt_pre = jprof.then(std::time::Instant::now);
             let s = self.submit(&runs, true, false, queue, after, order.len() == lists.len(), None, vb_arg);
             (s, jt_pre)
@@ -29730,11 +29743,12 @@ impl Host {
         virtual_barriers: Option<(
             &[(usize, &crate::barriers::ResolvedPendingBarriers)],
             &mut [Vec<crate::barriers::Batch>],
+            &mut [Vec<crate::barriers::PreludeCmd>],
         )>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
-        let (vb_meta, mut vb_batches) = match virtual_barriers {
-            Some((meta, batches)) => (meta, Some(batches)),
-            None => (&[][..], None),
+        let (vb_meta, mut vb_batches, mut vb_side_effects) = match virtual_barriers {
+            Some((meta, batches, side_effects)) => (meta, Some(batches), Some(side_effects)),
+            None => (&[][..], None, None),
         };
         struct FlightSubmitGuard(u64);
         impl Drop for FlightSubmitGuard {
@@ -29950,7 +29964,7 @@ impl Host {
         // acquisitions/clears/draws/barriers in exact GPU submission order across
         // command-list boundaries before queue execution. Zero cost when OFF.
         if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
-            crate::barriers::graph::replay_submit_discard_events_for_lists(runs);
+            crate::barriers::graph::replay_submit_discard_events_interleaved(runs, vb_meta);
         }
         // V7-E2 (`LARP_RG_ASYNC_OVERLAP=1`, default OFF): hoisted async-compute
         // window planning executed strictly BEFORE queue selection, `title_ordered`,
@@ -30271,6 +30285,12 @@ impl Host {
                         queue_barriers(prelude, batches);
                     }
                 }
+                if let Some(all_se) = vb_side_effects.as_deref_mut() {
+                    let cmds = std::mem::take(&mut all_se[next_vb]);
+                    if !cmds.is_empty() {
+                        prelude.push(PreludeWork::VirtSideEffects(cmds));
+                    }
+                }
                 resolved.group_slot.store((ends.len() as u64).saturating_add(1), Ordering::Relaxed);
                 crate::allocators::skipped();
                 next_vb += 1;
@@ -30566,6 +30586,12 @@ impl Host {
                 let batches = std::mem::take(&mut all_batches[next_vb]);
                 if !batches.is_empty() {
                     queue_barriers(prelude, batches);
+                }
+            }
+            if let Some(all_se) = vb_side_effects.as_deref_mut() {
+                let cmds = std::mem::take(&mut all_se[next_vb]);
+                if !cmds.is_empty() {
+                    prelude.push(PreludeWork::VirtSideEffects(cmds));
                 }
             }
             resolved.group_slot.store((ends.len() as u64).saturating_add(1), Ordering::Relaxed);
@@ -46502,6 +46528,7 @@ enum PreludeWork<T> {
     FedScatter(SendFedSnapshots),
     ReadBridges(Vec<crate::barriers::Texture>),
     TitleBarriers(Vec<crate::barriers::Batch>),
+    VirtSideEffects(Vec<crate::barriers::PreludeCmd>),
     MdeiGather(Vec<std::sync::Arc<Vec<crate::indirect::MdeiDispatchBatch>>>),
 }
 
@@ -46674,6 +46701,15 @@ fn merge_prelude_work<T>(dst: &mut Vec<PreludeWork<T>>, mut src: Vec<PreludeWork
                 }
             }
             PreludeWork::TitleBarriers(batches) => queue_barriers(dst, batches),
+            PreludeWork::VirtSideEffects(mut cmds) => {
+                if !cmds.is_empty() {
+                    if let Some(PreludeWork::VirtSideEffects(queued)) = dst.last_mut() {
+                        queued.append(&mut cmds);
+                    } else {
+                        dst.push(PreludeWork::VirtSideEffects(cmds));
+                    }
+                }
+            }
             PreludeWork::MdeiGather(mut batches) => {
                 if !batches.is_empty() {
                     if let Some(PreludeWork::MdeiGather(queued)) = dst.last_mut() {
@@ -46900,6 +46936,11 @@ fn ends_in_full_wait<T>(work: &[PreludeWork<T>]) -> bool {
     match work.last() {
         Some(PreludeWork::Sync) => true,
         Some(PreludeWork::TitleBarriers(batches)) => batches.last().is_some_and(crate::barriers::Batch::full),
+        Some(PreludeWork::VirtSideEffects(cmds)) => matches!(
+            cmds.last(),
+            Some(crate::barriers::PreludeCmd::Barriers(batches))
+                if batches.last().is_some_and(crate::barriers::Batch::full)
+        ),
         _ => false,
     }
 }

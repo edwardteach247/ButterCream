@@ -4182,14 +4182,19 @@ pub(crate) fn apply_discard_event_in(pending: &mut Vec<PendingDiscard>, ev: Disc
 static SUBMIT_PENDING_DISCARDS: std::sync::Mutex<Vec<PendingDiscard>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Replays recorded per-list [`DiscardEvent`] streams in exact submission order on
-/// `Host::submit` (strictly serialized under `self.submitted`; zero worker-thread locks).
-pub(crate) fn replay_submit_discard_events_for_lists(runs: &[&crate::host::HostList]) {
+/// Replays recorded per-list and virtualized-barrier [`DiscardEvent`] streams in exact
+/// submission order on `Host::submit` (strictly serialized under `self.submitted`; zero
+/// worker-thread locks).
+pub(crate) fn replay_submit_discard_events_interleaved(
+    runs: &[&crate::host::HostList],
+    vb_meta: &[(usize, &super::ResolvedPendingBarriers)],
+) {
     if !super::discard_zero::dag_overwrite_elide_enabled() {
         return;
     }
-    let any = runs.iter().any(|l| l.has_pending_discards());
-    if !any {
+    let any_list = runs.iter().any(|l| l.has_pending_discards());
+    let any_vb = vb_meta.iter().any(|(_, r)| !r.discard_events.is_empty());
+    if !any_list && !any_vb {
         return;
     }
     thread_local! {
@@ -4198,7 +4203,14 @@ pub(crate) fn replay_submit_discard_events_for_lists(runs: &[&crate::host::HostL
     SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         let mut pending = SUBMIT_PENDING_DISCARDS.lock().unwrap_or_else(|e| e.into_inner());
-        for &list in runs {
+        let mut next_vb = 0usize;
+        for (i, &list) in runs.iter().enumerate() {
+            while next_vb < vb_meta.len() && vb_meta[next_vb].0 == i {
+                for &ev in &vb_meta[next_vb].1.discard_events {
+                    apply_discard_event_in(&mut pending, ev);
+                }
+                next_vb += 1;
+            }
             if !list.has_pending_discards() {
                 continue;
             }
@@ -4208,7 +4220,45 @@ pub(crate) fn replay_submit_discard_events_for_lists(runs: &[&crate::host::HostL
                 apply_discard_event_in(&mut pending, ev);
             }
         }
+        while next_vb < vb_meta.len() {
+            for &ev in &vb_meta[next_vb].1.discard_events {
+                apply_discard_event_in(&mut pending, ev);
+            }
+            next_vb += 1;
+        }
     });
+}
+
+pub(super) fn append_barrier_tex_discard_events(
+    out: &mut Vec<DiscardEvent>,
+    textures: &[Texture],
+    res_spans: &[(usize, Span)],
+) {
+    if textures.is_empty() || !super::discard_zero::dag_overwrite_elide_enabled() {
+        return;
+    }
+    for t in textures {
+        if t.resource.is_null() {
+            continue;
+        }
+        let span = lookup_tex_span(t.resource, res_spans);
+        out.push(DiscardEvent::BarrierTex {
+            resource: t.resource as usize,
+            sub: t.sub,
+            span,
+        });
+    }
+}
+
+pub(super) fn append_acquire_discard_events(
+    out: &mut Vec<DiscardEvent>,
+    acqs: &[PendingDiscard],
+) {
+    if acqs.is_empty() || !super::discard_zero::dag_overwrite_elide_enabled() {
+        return;
+    }
+    count(C_RG_DISCARD_ACQS, acqs.len() as u64);
+    out.extend(acqs.iter().copied().map(DiscardEvent::Acquire));
 }
 
 /// Fail-closed end-of-frame flush: any discard that survived the entire frame without

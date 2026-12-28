@@ -5106,8 +5106,69 @@ impl BufferCopyResolver for VirtualBufferCopyResolver<'_> {
     }
 }
 
+/// Ordered GPU recording operations emitted by virtualizing a barrier-only
+/// `DIRECT` list that includes aliased RT clears, birth discards, or UAV zero
+/// copies (`PreludeWork::VirtSideEffects`). Runs directly on a pooled `SmallCmd`
+/// inside `Host::record_prelude`, avoiding standalone `fresh_list()` + `Close()`.
+pub(crate) enum PreludeCmd {
+    Barriers(Vec<Batch>),
+    ClearRt {
+        tex: std::sync::Arc<crate::resource::HostTexture>,
+        sub: [u32; 6],
+        poison: bool,
+    },
+    DiscardRes {
+        tex: std::sync::Arc<crate::resource::HostTexture>,
+        sub: [u32; 6],
+    },
+    CopyZero {
+        tex: std::sync::Arc<crate::resource::HostTexture>,
+        sub: [u32; 6],
+        poison: bool,
+    },
+}
+
+/// Replays virtualized barrier-list side effects onto an already-open `DIRECT`
+/// `SmallCmd` command list (100% thread-safe: only touches pre-baked RTV CPU
+/// handles, `copy_zero_info`, and permanent zero/poison resources).
+pub(crate) fn record_prelude_cmds(
+    list: &ID3D12GraphicsCommandList,
+    list7: &ID3D12GraphicsCommandList7,
+    cmds: &[PreludeCmd],
+) {
+    for cmd in cmds {
+        match cmd {
+            PreludeCmd::Barriers(batches) => graph::record_batches(list7, batches),
+            PreludeCmd::ClearRt { tex, sub, poison } => {
+                let _ = clear_aliased_rt_prebaked(list, tex, *sub, *poison);
+            }
+            PreludeCmd::DiscardRes { tex, sub } => {
+                discard_resource_sub(list, tex, *sub);
+            }
+            PreludeCmd::CopyZero { tex, sub, poison } => {
+                if let Some(zeros) = zero_texels() {
+                    let src = if *poison { poison_texels().unwrap_or(zeros) } else { zeros };
+                    copy_zeros_on(list7, tex, *sub, src);
+                }
+            }
+        }
+    }
+}
+
 static VIRT_BARRIER_STATS: [std::sync::atomic::AtomicU64; 10] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+/// Breakdown of remaining `try_fail` and direct `materialize_barriers` causes:
+/// `[0]=twins, [1]=twin_aliases, [2]=twin_uavs, [3]=forget,
+///  [4]=clear_non_prebaked, [5]=mat_non_gfx, [6]=mat_readback_hold, [7]=mat_dup_or_sync`.
+static VIRT_FAIL_REASONS: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+#[inline(always)]
+pub(crate) fn note_mat_reason(idx: usize) {
+    if crate::hitch::enabled() && idx < 8 {
+        VIRT_FAIL_REASONS[idx].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 #[cold]
 #[inline(never)]
@@ -5133,6 +5194,14 @@ fn maybe_flush_virt_barrier_stats() {
     let buf_fast = VIRT_BARRIER_STATS[6].swap(0, Relaxed);
     let buf_slow = VIRT_BARRIER_STATS[7].swap(0, Relaxed);
     let buf_skips = VIRT_BARRIER_STATS[8].swap(0, Relaxed);
+    let r_twins = VIRT_FAIL_REASONS[0].swap(0, Relaxed);
+    let r_twin_al = VIRT_FAIL_REASONS[1].swap(0, Relaxed);
+    let r_twin_uav = VIRT_FAIL_REASONS[2].swap(0, Relaxed);
+    let r_forget = VIRT_FAIL_REASONS[3].swap(0, Relaxed);
+    let r_clr_np = VIRT_FAIL_REASONS[4].swap(0, Relaxed);
+    let r_non_gfx = VIRT_FAIL_REASONS[5].swap(0, Relaxed);
+    let r_rb_hold = VIRT_FAIL_REASONS[6].swap(0, Relaxed);
+    let r_dup = VIRT_FAIL_REASONS[7].swap(0, Relaxed);
     if (try_ok | try_fail | mat_calls | buf_fast | buf_slow) == 0 {
         return;
     }
@@ -5147,6 +5216,14 @@ fn maybe_flush_virt_barrier_stats() {
         virt_buf_fast = buf_fast,
         virt_buf_slow = buf_slow,
         virt_buf_skips = buf_skips,
+        r_twins,
+        r_twin_al,
+        r_twin_uav,
+        r_forget,
+        r_clr_np,
+        r_non_gfx,
+        r_rb_hold,
+        r_dup,
         "virt_barrier_stats"
     );
 }
@@ -8729,46 +8806,8 @@ fn apply_side_effects_after(
                 continue;
             }
             let (_, _, raw_dim, _, total_mips, total_slices) = host_tex.desc_meta();
-            match birth_discard_target(sub, raw_dim, total_mips, total_slices) {
-                BirthDiscardTarget::Whole => {
-                    // SAFETY: open direct list; all subresources remain in `RT|DSW` (`id=1334`/`id=1422`).
-                    unsafe { list.list.DiscardResource(&host_tex.texture, None) };
-                }
-                BirthDiscardTarget::SingleRange { first_sub, num_subs } => {
-                    let region = windows::Win32::Graphics::Direct3D12::D3D12_DISCARD_REGION {
-                        NumRects: 0,
-                        pRects: core::ptr::null(),
-                        FirstSubresource: first_sub,
-                        NumSubresources: num_subs,
-                    };
-                    // SAFETY: open direct list; exact subresource range remains in `RT|DSW` (`id=1334`/`id=1422`).
-                    unsafe { list.list.DiscardResource(&host_tex.texture, Some(&region)) };
-                }
-                BirthDiscardTarget::PerSlice {
-                    first_mip,
-                    num_mips,
-                    first_slice,
-                    num_slices,
-                    first_plane,
-                    num_planes,
-                    mips,
-                    array_size,
-                } => {
-                    for plane in first_plane..first_plane + num_planes {
-                        let plane_base = plane * mips * array_size;
-                        for slice in first_slice..first_slice + num_slices {
-                            let region = windows::Win32::Graphics::Direct3D12::D3D12_DISCARD_REGION {
-                                NumRects: 0,
-                                pRects: core::ptr::null(),
-                                FirstSubresource: plane_base + slice * mips + first_mip,
-                                NumSubresources: num_mips,
-                            };
-                            // SAFETY: open direct list; exact subresource slice remains in `RT|DSW` (`id=1334`/`id=1422`).
-                            unsafe { list.list.DiscardResource(&host_tex.texture, Some(&region)) };
-                        }
-                    }
-                }
-            }
+            let _ = (raw_dim, total_mips, total_slices);
+            discard_resource_sub(&list.list, host_tex, sub);
         }
     }
     if !read.copy_zero_there.is_empty()
@@ -9671,6 +9710,7 @@ pub(crate) struct ResolvedPendingBarriers {
     pub(crate) entries: Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, u32)>,
     pub(crate) named: Vec<(std::sync::Arc<crate::resource::HostTexture>, bool)>,
     pub(crate) held_copies: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    pub(crate) discard_events: Vec<graph::DiscardEvent>,
     /// Exact fence-group watermark (`ends.len() + 1`) assigned during `Host::submit`.
     pub(crate) group_slot: std::sync::atomic::AtomicU64,
 }
@@ -9685,6 +9725,8 @@ struct VirtualBarrierState {
     named: Vec<(std::sync::Arc<crate::resource::HostTexture>, bool)>,
     named_idx: crate::host::FastMap<usize, usize>,
     held_copies: VirtualHeldCopies,
+    discard_events: Vec<graph::DiscardEvent>,
+    side_effects: Vec<PreludeCmd>,
 }
 
 impl VirtualBarrierState {
@@ -9699,6 +9741,17 @@ impl VirtualBarrierState {
             named: Vec::new(),
             named_idx: crate::host::FastMap::default(),
             held_copies: VirtualHeldCopies::new(),
+            discard_events: Vec::new(),
+            side_effects: Vec::new(),
+        }
+    }
+
+    fn flush_arena_to_side_effects(&mut self) {
+        if !self.arena.counts.is_empty() {
+            let batches = self.arena.to_batches(true);
+            if !batches.is_empty() {
+                self.side_effects.push(PreludeCmd::Barriers(batches));
+            }
         }
     }
 
@@ -9707,9 +9760,18 @@ impl VirtualBarrierState {
         copies: &mut Vec<std::sync::Arc<crate::resource::HostTexture>>,
         textures: &[Texture],
         says: &[(usize, bool)],
+        own_copies: bool,
+        mut out_entry_indices: Option<&mut Vec<u32>>,
     ) {
         if textures.is_empty() {
+            if let Some(indices) = out_entry_indices.as_deref_mut() {
+                indices.clear();
+            }
             return;
+        }
+        if let Some(indices) = out_entry_indices.as_deref_mut() {
+            indices.clear();
+            indices.reserve(textures.len());
         }
         for &(at, written) in says {
             let copy = &copies[at];
@@ -9739,13 +9801,19 @@ impl VirtualBarrierState {
                 self.named_idx.insert(ptr, idx);
             }
         }
-        if textures.len() == copies.len() {
+        if own_copies && textures.len() == copies.len() {
             for (copy, texture) in copies.drain(..).zip(textures.iter()) {
                 if texture.layout[0] == texture.layout[1]
                     && texture.layout[0] != LAYOUT_COMMON
                     && texture.layout[0] != LAYOUT_UNDEFINED
                 {
+                    if let Some(indices) = out_entry_indices.as_deref_mut() {
+                        indices.push(u32::MAX);
+                    }
                     continue;
+                }
+                if let Some(indices) = out_entry_indices.as_deref_mut() {
+                    indices.push(self.entries.len() as u32);
                 }
                 self.entries.push((copy, texture.sub, texture.layout[1], texture.sync[1]));
             }
@@ -9755,7 +9823,13 @@ impl VirtualBarrierState {
                     && texture.layout[0] != LAYOUT_COMMON
                     && texture.layout[0] != LAYOUT_UNDEFINED
                 {
+                    if let Some(indices) = out_entry_indices.as_deref_mut() {
+                        indices.push(u32::MAX);
+                    }
                     continue;
+                }
+                if let Some(indices) = out_entry_indices.as_deref_mut() {
+                    indices.push(self.entries.len() as u32);
                 }
                 self.entries.push((
                     std::sync::Arc::clone(&copies[at]),
@@ -9765,6 +9839,265 @@ impl VirtualBarrierState {
                 ));
             }
         }
+    }
+}
+
+fn prior_in_list_states_from_entries(
+    entries: &[(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, u32)],
+    copies: &[std::sync::Arc<crate::resource::HostTexture>],
+    textures: &[Texture],
+    aliased_clears: &[(usize, usize, [u32; 6])],
+    out: &mut Vec<(usize, PriorInList)>,
+) {
+    out.clear();
+    if aliased_clears.is_empty() {
+        return;
+    }
+    if entries.is_empty() {
+        for &(tex_idx, at, _) in aliased_clears {
+            let prior = if copies[at].pooled() {
+                PriorInList::Ambiguous
+            } else {
+                PriorInList::Untouched
+            };
+            out.push((tex_idx, prior));
+        }
+        return;
+    }
+    for &(tex_idx, at, _) in aliased_clears {
+        let copy = &copies[at];
+        if copy.pooled() {
+            out.push((tex_idx, PriorInList::Ambiguous));
+            continue;
+        }
+        let t = &textures[tex_idx];
+        let relevant_rev = entries.iter().rev().filter_map(|(held, sub, layout, sync_after)| {
+            std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *layout, *sync_after))
+        });
+        let prior = match resolve_in_list_range_state_rev(copy.shape(), relevant_rev, t.sub) {
+            Some(Some((layout, sync_after))) => PriorInList::Uniform(layout, sync_after),
+            Some(None) => PriorInList::Ambiguous,
+            None => PriorInList::Untouched,
+        };
+        out.push((tex_idx, prior));
+    }
+}
+
+fn virtual_clears_all_prebaked(
+    copies: &[std::sync::Arc<crate::resource::HostTexture>],
+    aliased_clears: &[(usize, usize, [u32; 6])],
+) -> bool {
+    if aliased_clears.is_empty() {
+        return true;
+    }
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    for &(_, at, sub) in aliased_clears {
+        let host_tex = &copies[at];
+        let (_, raw_fmt, _, _, total_mips, total_slices) = host_tex.desc_meta();
+        if clear_rt_format(raw_fmt).is_none() {
+            continue;
+        }
+        let (_, first_slice, slice_count) = clear_subresource_bounds(sub, total_mips, total_slices);
+        if first_slice != 0 || slice_count != total_slices {
+            return false;
+        }
+        if host_tex.aliased_rtvs().get_or_init(|| bake_aliased_rtvs(host, host_tex)).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+fn discard_resource_sub(
+    list: &ID3D12GraphicsCommandList,
+    host_tex: &crate::resource::HostTexture,
+    sub: [u32; 6],
+) {
+    let (_, _, raw_dim, _, total_mips, total_slices) = host_tex.desc_meta();
+    match birth_discard_target(sub, raw_dim, total_mips, total_slices) {
+        BirthDiscardTarget::Whole => {
+            // SAFETY: open direct list; all subresources remain in `RT|DSW` (`id=1334`/`id=1422`).
+            unsafe { list.DiscardResource(&host_tex.texture, None) };
+        }
+        BirthDiscardTarget::SingleRange { first_sub, num_subs } => {
+            let region = windows::Win32::Graphics::Direct3D12::D3D12_DISCARD_REGION {
+                NumRects: 0,
+                pRects: core::ptr::null(),
+                FirstSubresource: first_sub,
+                NumSubresources: num_subs,
+            };
+            // SAFETY: open direct list; exact subresource range remains in `RT|DSW` (`id=1334`/`id=1422`).
+            unsafe { list.DiscardResource(&host_tex.texture, Some(&region)) };
+        }
+        BirthDiscardTarget::PerSlice {
+            first_mip,
+            num_mips,
+            first_slice,
+            num_slices,
+            first_plane,
+            num_planes,
+            mips,
+            array_size,
+        } => {
+            for plane in first_plane..first_plane + num_planes {
+                let plane_base = plane * mips * array_size;
+                for slice in first_slice..first_slice + num_slices {
+                    let region = windows::Win32::Graphics::Direct3D12::D3D12_DISCARD_REGION {
+                        NumRects: 0,
+                        pRects: core::ptr::null(),
+                        FirstSubresource: plane_base + slice * mips + first_mip,
+                        NumSubresources: num_mips,
+                    };
+                    // SAFETY: open direct list; exact subresource slice remains in `RT|DSW` (`id=1334`/`id=1422`).
+                    unsafe { list.DiscardResource(&host_tex.texture, Some(&region)) };
+                }
+            }
+        }
+    }
+}
+
+fn push_virt_side_effects(state: &mut VirtualBarrierState, read: &mut Read, do_clears: bool) {
+    if do_clears {
+        let has_poison = !read.aliased_clear_poison.is_empty();
+        let n = read.aliased_clears.len();
+        if n <= 1 {
+            for (idx, &(_, at, sub)) in read.aliased_clears.iter().enumerate() {
+                let poison = has_poison && read.aliased_clear_poison.get(idx).copied().unwrap_or(false);
+                state.side_effects.push(PreludeCmd::ClearRt {
+                    tex: std::sync::Arc::clone(&read.copies[at]),
+                    sub,
+                    poison,
+                });
+            }
+            if n == 1 {
+                discard_zero::note_batch(1, 1);
+            }
+        } else {
+            read.clear_spans.clear();
+            read.clear_spans.extend(
+                read.aliased_clears
+                    .iter()
+                    .map(|&(_, at, sub)| exact_clear_span(&read.copies[at], sub)),
+            );
+            let spans = &read.clear_spans;
+            discard_zero::runs_apart_into(n, |j, k| clears_overlap(spans[j], spans[k]), &mut read.clear_runs);
+            discard_zero::note_batch(n, read.clear_runs.len());
+            for (run_idx, run) in read.clear_runs.iter().enumerate() {
+                if run_idx > 0 {
+                    state.side_effects.push(PreludeCmd::Barriers(vec![Batch::new(
+                        &[BETWEEN_CLEARS],
+                        &[],
+                        &[],
+                    )]));
+                }
+                for idx in run.clone() {
+                    let (_, at, sub) = read.aliased_clears[idx];
+                    let poison = has_poison && read.aliased_clear_poison.get(idx).copied().unwrap_or(false);
+                    state.side_effects.push(PreludeCmd::ClearRt {
+                        tex: std::sync::Arc::clone(&read.copies[at]),
+                        sub,
+                        poison,
+                    });
+                }
+            }
+        }
+        if !read.post_clear_barriers.is_empty() {
+            state.side_effects.push(PreludeCmd::Barriers(vec![Batch::new(
+                &[],
+                &[],
+                &read.post_clear_barriers,
+            )]));
+        }
+    }
+    if !read.birth_discards.is_empty() {
+        for &(at, sub) in &read.birth_discards {
+            let host_tex = &read.copies[at];
+            let tex_raw = host_tex.texture.as_raw();
+            if !birth_discard_still_legal(tex_raw, sub, &read.textures, &read.post_clear_barriers) {
+                continue;
+            }
+            state.side_effects.push(PreludeCmd::DiscardRes {
+                tex: std::sync::Arc::clone(host_tex),
+                sub,
+            });
+        }
+    }
+    if !read.copy_zero_there.is_empty() && zero_texels().is_some() {
+        let has_poison = !read.aliased_copy_poison.is_empty();
+        state.side_effects.push(PreludeCmd::Barriers(vec![Batch::new(
+            &[],
+            &[],
+            &read.copy_zero_there,
+        )]));
+        let n = read.copy_zero_there.len();
+        if n == 1 {
+            let at = read.copy_zero_copies[0];
+            let poison = has_poison
+                && read
+                    .copy_zero_picked
+                    .first()
+                    .and_then(|&p| read.aliased_copy_poison.get(p).copied())
+                    .unwrap_or(false);
+            state.side_effects.push(PreludeCmd::CopyZero {
+                tex: std::sync::Arc::clone(&read.copies[at]),
+                sub: read.copy_zero_there[0].sub,
+                poison,
+            });
+            discard_zero::note_batch(1, 1);
+        } else {
+            read.clear_spans.clear();
+            read.clear_spans.extend(
+                read.copy_zero_there
+                    .iter()
+                    .zip(&read.copy_zero_copies)
+                    .map(|(t, &at)| exact_clear_span(&read.copies[at], t.sub)),
+            );
+            let spans = &read.clear_spans;
+            discard_zero::runs_apart_into(n, |j, k| clears_overlap(spans[j], spans[k]), &mut read.clear_runs);
+            discard_zero::note_batch(n, read.clear_runs.len());
+            for (run_idx, run) in read.clear_runs.iter().enumerate() {
+                if run_idx > 0 {
+                    state.side_effects.push(PreludeCmd::Barriers(vec![Batch::new(
+                        &[BETWEEN_COPIES],
+                        &[],
+                        &[],
+                    )]));
+                }
+                for idx in run.clone() {
+                    let at = read.copy_zero_copies[idx];
+                    let poison = has_poison
+                        && read
+                            .copy_zero_picked
+                            .get(idx)
+                            .and_then(|&p| read.aliased_copy_poison.get(p).copied())
+                            .unwrap_or(false);
+                    state.side_effects.push(PreludeCmd::CopyZero {
+                        tex: std::sync::Arc::clone(&read.copies[at]),
+                        sub: read.copy_zero_there[idx].sub,
+                        poison,
+                    });
+                }
+            }
+        }
+        state.side_effects.push(PreludeCmd::Barriers(vec![Batch::new(
+            &[],
+            &[],
+            &read.copy_zero_back,
+        )]));
+    }
+    if !read.post_clear_barriers.is_empty() {
+        read.post_clear_barriers.clear();
+    }
+    if !read.clear_spans.is_empty() {
+        read.clear_spans.clear();
+    }
+    if !read.copy_zero_there.is_empty() {
+        read.copy_zero_there.clear();
+        read.copy_zero_back.clear();
+        read.copy_zero_copies.clear();
+        read.copy_zero_picked.clear();
     }
 }
 
@@ -9859,15 +10192,22 @@ fn resolve_title_groups_virtual(
             }
             return true;
         }
-        let needs_host = read.has_cold
-            && !(read.aliased_clears.is_empty()
-                && read.aliased_copies.is_empty()
-                && read.aliased_discard_acqs.is_empty()
-                && read.twins.is_empty()
+        let needs_twin_or_forget = read.has_cold
+            && !(read.twins.is_empty()
                 && read.twin_aliases.is_empty()
                 && read.twin_uavs.is_empty()
                 && read.forget.is_empty());
-        if needs_host {
+        let non_prebaked_clear =
+            read.has_cold && !virtual_clears_all_prebaked(&read.copies, &read.aliased_clears);
+        if needs_twin_or_forget || non_prebaked_clear {
+            if crate::hitch::enabled() {
+                use std::sync::atomic::Ordering::Relaxed;
+                if !read.twins.is_empty() { VIRT_FAIL_REASONS[0].fetch_add(1, Relaxed); }
+                if !read.twin_aliases.is_empty() { VIRT_FAIL_REASONS[1].fetch_add(1, Relaxed); }
+                if !read.twin_uavs.is_empty() { VIRT_FAIL_REASONS[2].fetch_add(1, Relaxed); }
+                if !read.forget.is_empty() { VIRT_FAIL_REASONS[3].fetch_add(1, Relaxed); }
+                if non_prebaked_clear { VIRT_FAIL_REASONS[4].fetch_add(1, Relaxed); }
+            }
             if !read.copies.is_empty() {
                 read.copies.clear();
             }
@@ -9887,28 +10227,79 @@ fn resolve_title_groups_virtual(
                 }
             }
         }
+        let (do_clears, do_copies) = if read.has_cold {
+            (!read.aliased_clears.is_empty(), !read.aliased_copies.is_empty())
+        } else {
+            (false, false)
+        };
+        let do_zeros = do_clears | do_copies;
+        let has_birth_discards = read.has_cold && !read.birth_discards.is_empty();
+        let has_side_effects = do_zeros | has_birth_discards;
+        let s3_l2_flush = do_clears & s3_l2_flush_enabled();
+        if s3_l2_flush {
+            prior_in_list_states_from_entries(
+                &state.entries,
+                &read.copies,
+                &read.textures,
+                &read.aliased_clears,
+                &mut read.prior_in_list,
+            );
+        } else if !read.prior_in_list.is_empty() {
+            read.prior_in_list.clear();
+        }
         let graph_on = graph::on();
+        let dag_elide_on = discard_zero::dag_overwrite_elide_enabled();
+        if !read.textures.is_empty() && dag_elide_on {
+            title_groups_collect_spans_cold(read, false);
+        }
         if !read.textures.is_empty() {
-            state.record_named_and_entries(&mut read.copies, &read.textures, &read.says);
+            let own_copies = (!do_zeros) & (!has_birth_discards);
+            let idx_out = do_zeros.then_some(&mut read.stated_entry_indices);
+            state.record_named_and_entries(&mut read.copies, &read.textures, &read.says, own_copies, idx_out);
+        }
+        if read.has_cold {
+            read.post_clear_barriers.clear();
+            if !read.copy_zero_there.is_empty() {
+                read.copy_zero_there.clear();
+                read.copy_zero_back.clear();
+                read.copy_zero_copies.clear();
+                read.copy_zero_picked.clear();
+            }
+            if do_zeros {
+                prepare_aliased_zeros(read, do_clears, do_copies, s3_l2_flush);
+                if !read.widened_sync.is_empty() {
+                    for &(tex_idx, sync_after) in &read.widened_sync {
+                        if let Some(&eidx) = read.stated_entry_indices.get(tex_idx)
+                            && eidx != u32::MAX
+                            && let Some(entry) = state.entries.get_mut(eidx as usize)
+                        {
+                            entry.3 = sync_after;
+                        }
+                    }
+                }
+            }
         }
         if !read.textures.is_empty() && graph_on {
+            let discard_blocked = read.tex_aliased_zero_mask;
+            let discard_blocked_hi = read.tex_aliased_zero_hi;
             graph::narrow_textures_masked(
                 &mut read.textures,
                 &read.tex_no_elide,
                 true,
-                0,
-                false,
-                0,
-                false,
+                discard_blocked,
+                discard_blocked_hi,
+                discard_blocked,
+                discard_blocked_hi,
                 false,
             );
         }
         if (bflags & BF_EXACT_BARRIER_SYNC) != 0
             && ((!read.buffers.is_empty() && !read.has_full)
                 || !read.buf_acquires.is_empty()
-                || !read.textures.is_empty())
+                || !read.textures.is_empty()
+                || !read.post_clear_barriers.is_empty())
         {
-            if !read.textures.is_empty() {
+            if !read.textures.is_empty() && !do_zeros {
                 coalesce_textures_inner(&mut read.textures, Some(&mut read.tex_no_elide));
             }
             let tracker = state.tracker.get_or_insert_with(ListBarrierTracker::default);
@@ -9918,14 +10309,22 @@ fn resolve_title_groups_virtual(
             if !read.buf_acquires.is_empty() {
                 tracker.note_buffer_acquires(&read.buf_acquires, 1, 0, 0, 0);
             }
-            if !read.textures.is_empty() {
-                tracker.process_textures(&mut read.textures, &read.tex_no_elide, &[], 1, 0, 0, 0);
+            if !read.textures.is_empty() || !read.post_clear_barriers.is_empty() {
+                tracker.process_textures(
+                    &mut read.textures,
+                    &read.tex_no_elide,
+                    &read.post_clear_barriers,
+                    1,
+                    0,
+                    0,
+                    0,
+                );
             }
         }
         if !read.buffers.is_empty() && (read.has_full || read.buffers.len() > 1) {
             read.coalesce_buffers();
         }
-        if !read.textures.is_empty() {
+        if !do_zeros && !read.textures.is_empty() {
             if graph_on {
                 if read.has_tex_ro_noop && deep::on() {
                     deep::drop_readonly_noops(&mut read.textures, &read.tex_no_elide);
@@ -9972,24 +10371,44 @@ fn resolve_title_groups_virtual(
                 state.held_copies.push(shadow);
             }
         }
-        let pure_global = (read.buffers.len() | read.textures.len()) == 0;
+        let pure_global = ((read.buffers.len() | read.textures.len()) == 0) & (!has_side_effects);
         if pure_global && (bflags & BF_DEDUP_GLOBAL) != 0 && !read.kept.is_empty() {
             if let Some(prev) = state.last_global {
                 read.kept.retain(|&g| !global_subsumed_by(g, prev));
             }
         }
+        if dag_elide_on && !read.textures.is_empty() {
+            graph::append_barrier_tex_discard_events(
+                &mut state.discard_events,
+                &read.textures,
+                &read.tex_res_spans,
+            );
+        }
         let empty = (read.kept.len() | read.buffers.len() | read.textures.len()) == 0;
         if !empty {
+            if graph_on && has_side_effects && read.textures.len() > 1 {
+                graph::fold_chained_textures_masked(&mut read.textures, &mut read.tex_no_elide);
+            }
             state.arena.push(&read.kept, &read.buffers, &read.textures);
             if pure_global && read.kept.len() == 1 {
                 state.last_global = Some(read.kept[0]);
             }
         }
+        if has_side_effects {
+            state.flush_arena_to_side_effects();
+            push_virt_side_effects(state, read, do_clears);
+        }
+        if dag_elide_on && read.has_cold && !read.aliased_discard_acqs.is_empty() {
+            graph::append_acquire_discard_events(
+                &mut state.discard_events,
+                &read.aliased_discard_acqs,
+            );
+        }
         let full_after = after_full_state(
             after_full,
             &read.kept,
             !(read.buffers.is_empty() && read.textures.is_empty()),
-            false,
+            do_zeros,
             [],
         );
         state.after_full = full_after;
@@ -10008,11 +10427,11 @@ fn resolve_title_groups_virtual(
 
 /// Resolves a closed [`PendingBarriers`] snapshot on a `DIRECT` submission path
 /// without allocating, resetting, or closing a native D3D12 command list.
-/// Returns `None` if any op requires a real `HostList` (aliased zeroing, depth
-/// twin sync/alias/UAV, or twin forget).
+/// Returns `None` only if any op requires depth-twin sync/alias/UAV, twin forget,
+/// or a non-prebaked partial-slice aliased RT clear.
 pub(crate) fn resolve_pending_barriers(
     pending: &PendingBarriers,
-) -> Option<(ResolvedPendingBarriers, Vec<Batch>)> {
+) -> Option<(ResolvedPendingBarriers, Vec<Batch>, Vec<PreludeCmd>)> {
     let mut state = VirtualBarrierState::new();
     for &op in &pending.ops {
         let ok = match op {
@@ -10041,15 +10460,22 @@ pub(crate) fn resolve_pending_barriers(
             return None;
         }
     }
-    let batches = state.arena.to_batches(true);
+    let (batches, side_effects) = if state.side_effects.is_empty() {
+        (state.arena.to_batches(true), Vec::new())
+    } else {
+        state.flush_arena_to_side_effects();
+        (Vec::new(), state.side_effects)
+    };
     Some((
         ResolvedPendingBarriers {
             entries: state.entries,
             named: state.named,
             held_copies: state.held_copies.copies,
+            discard_events: state.discard_events,
             group_slot: std::sync::atomic::AtomicU64::new(0),
         },
         batches,
+        side_effects,
     ))
 }
 
@@ -10441,6 +10867,15 @@ fn copy_zeros(
     sub: [u32; 6],
     zeros: &ID3D12Resource,
 ) {
+    copy_zeros_on(&list.list7, host_tex, sub, zeros);
+}
+
+fn copy_zeros_on(
+    list7: &ID3D12GraphicsCommandList7,
+    host_tex: &crate::resource::HostTexture,
+    sub: [u32; 6],
+    zeros: &ID3D12Resource,
+) {
     let Some(host) = crate::host::host() else { return };
     let info = host_tex.copy_zero_info(&host.device);
     let texture = &host_tex.texture;
@@ -10473,7 +10908,7 @@ fn copy_zeros(
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: placed },
                 };
                 // SAFETY: open direct list, live texture held by list, permanent zero buffer.
-                unsafe { list.list7.CopyTextureRegion(&to, 0, y, z, &from, None) };
+                unsafe { list7.CopyTextureRegion(&to, 0, y, z, &from, None) };
             }
         }
     }
@@ -10926,7 +11361,49 @@ fn clear_subresource_bounds(sub: [u32; 6], total_mips: u32, total_slices: u32) -
 /// Issues a hardware zero-clear on an aliased `poolheap` render target acquired
 /// from `LAYOUT_UNDEFINED` / `DISCARD` so unwritten pixels match freshly zeroed
 /// committed resources instead of inheriting stale sibling VRAM (`#8080FF`).
+fn clear_aliased_rt_prebaked(
+    list: &ID3D12GraphicsCommandList,
+    host_tex: &crate::resource::HostTexture,
+    sub: [u32; 6],
+    poison: bool,
+) -> bool {
+    let Some(host) = crate::host::host() else { return true };
+    let (_, raw_fmt, _, _, total_mips, total_slices) = host_tex.desc_meta();
+    if clear_rt_format(raw_fmt).is_none() {
+        return true;
+    }
+    let (mips, first_slice, slice_count) = clear_subresource_bounds(sub, total_mips, total_slices);
+    if first_slice != 0 || slice_count != total_slices {
+        return false;
+    }
+    let zero = if poison {
+        [discard_zero::POISON; 4]
+    } else {
+        host_tex.clear_color().unwrap_or([0.0f32; 4])
+    };
+    let Some(prebaked) = host_tex.aliased_rtvs().get_or_init(|| bake_aliased_rtvs(host, host_tex)).as_ref() else {
+        return false;
+    };
+    if prebaked.multisampled {
+        if let Some(handle) = prebaked.handle(0) {
+            // SAFETY: texture is in LAYOUT_RENDER_TARGET on a direct list; handle is pre-baked.
+            unsafe { list.ClearRenderTargetView(handle, &zero, None) };
+        }
+    } else {
+        for mip in mips {
+            if let Some(handle) = prebaked.handle(mip) {
+                // SAFETY: texture is in LAYOUT_RENDER_TARGET on a direct list; handle is pre-baked.
+                unsafe { list.ClearRenderTargetView(handle, &zero, None) };
+            }
+        }
+    }
+    true
+}
+
 fn clear_aliased_rt(list: &HostList, host_tex: &crate::resource::HostTexture, sub: [u32; 6], poison: bool) {
+    if clear_aliased_rt_prebaked(&list.list, host_tex, sub, poison) {
+        return;
+    }
     let Some(host) = crate::host::host() else { return };
     let (_, raw_fmt, raw_dim, samples, total_mips, total_slices) = host_tex.desc_meta();
     let Some(format) = clear_rt_format(raw_fmt) else { return };
@@ -10937,27 +11414,6 @@ fn clear_aliased_rt(list: &HostList, host_tex: &crate::resource::HostTexture, su
     } else {
         host_tex.clear_color().unwrap_or([0.0f32; 4])
     };
-    // Fast path (`V3-4.3`): full-slice clears (99.9%+ of aliased RT / promoted-UAV discards)
-    // reuse persistent pre-baked CPU RTV handles on `HostTexture` with ZERO `CreateRenderTargetView`
-    // COM calls per discard.
-    if first_slice == 0 && slice_count == total_slices {
-        if let Some(prebaked) = host_tex.aliased_rtvs().get_or_init(|| bake_aliased_rtvs(host, host_tex)).as_ref() {
-            if prebaked.multisampled {
-                if let Some(handle) = prebaked.handle(0) {
-                    // SAFETY: texture is in LAYOUT_RENDER_TARGET on a direct list; handle is pre-baked.
-                    unsafe { list.list.ClearRenderTargetView(handle, &zero, None) };
-                }
-            } else {
-                for mip in mips {
-                    if let Some(handle) = prebaked.handle(mip) {
-                        // SAFETY: texture is in LAYOUT_RENDER_TARGET on a direct list; handle is pre-baked.
-                        unsafe { list.list.ClearRenderTargetView(handle, &zero, None) };
-                    }
-                }
-            }
-            return;
-        }
-    }
     let texture = &host_tex.texture;
     if dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D && samples > 1 {
         let Some(rtv_desc) =
@@ -13223,12 +13679,14 @@ mod scoped_copy_tests {
 
         // Verify `resolve_pending_barriers` resolves pure-global + unbacked-transition
         // snapshots with no D3D12 device and preserves the global barrier batch.
-        let (resolved, batches) =
+        let (resolved, batches, side_effects) =
             resolve_pending_barriers(&pending).expect("pure-global resolves virtually");
         assert!(!batches.is_empty());
+        assert!(side_effects.is_empty());
         assert!(resolved.entries.is_empty());
         assert!(resolved.named.is_empty());
         assert!(resolved.held_copies.is_empty());
+        assert!(resolved.discard_events.is_empty());
         assert!(batches.iter().any(Batch::full));
 
         // Verify `clear()` resets logical state while retaining allocation capacity across Reset().
@@ -13249,8 +13707,9 @@ mod scoped_copy_tests {
         let mut pending = PendingBarriers::default();
         pending.push_groups(1, std::ptr::null());
         pending.push_groups(1, std::ptr::null());
-        let (_resolved, batches) =
+        let (_resolved, batches, side_effects) =
             resolve_pending_barriers(&pending).expect("double FULL resolves virtually");
+        assert!(side_effects.is_empty());
         if (barrier_flags() & BF_DEDUP_GLOBAL) != 0 {
             assert_eq!(batches.len(), 1);
             assert!(batches[0].full());
