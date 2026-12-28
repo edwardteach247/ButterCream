@@ -3998,34 +3998,18 @@ impl HostHeap {
         let _retire_batch = batch_retire_guard();
         ind.drain_quarantine_capped(landed_frame, max_reclaim, |phys| {
             self.keep(phys, None);
-            // `indirection.rs::retire` already redirected `IndirectionTable[virt]` to
-            // `title_null` and unmapped `phys_to_virt[phys]`, and both `ensure_phys_slot`
-            // callers unconditionally rewrite descriptor, shift, stride, and `kept` on
-            // `fresh_phys == true` before `publish_phys_slot` (and bypass `skip_keep_none`).
-            // Skip redundant `CreateShaderResourceView(null)` + WC shift/stride clears in
-            // normal release builds (`~1M/tour` on `larp-submit` during `buffer_changes_into`);
-            // keep them under `diagnostics` (`shows::wrote`) and `D3D12_DEBUG=1`.
-            let wrote_null = if self.sampler {
+            if self.sampler {
                 self.null_sampler(phys);
-                true
-            } else if cfg!(feature = "diagnostics") || crate::host::d3d12_debug() {
+            } else {
                 null_view(self.cpu(phys));
-                true
-            } else {
-                false
-            };
-            if wrote_null {
-                self.set_shift(phys, 0);
-                self.write_stride_lockfree_phys(phys, 0);
             }
-            let next_null_kind = if self.sampler || !wrote_null {
-                NULL_KIND_OTHER
-            } else {
-                NULL_KIND_DEFAULT_SRV
-            };
-            store_u8_if_changed(
-                &self.null_kind[phys as usize],
-                next_null_kind,
+            // `phys` is unmapped while quarantined, so skipping WC `strides[phys]=0`
+            // here is safe because `fresh_phys` publish always passes `strides_held[phys]`
+            // (including `Some(0)`) to `patcher.hlsl` (`PATCH_FLAG_META_AT_PHYS`).
+            self.set_shift(phys, 0);
+            self.write_stride_lockfree_phys(phys, 0);
+            self.null_kind[phys as usize].store(
+                if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
                 std::sync::atomic::Ordering::Release,
             );
             #[cfg(feature = "diagnostics")]
