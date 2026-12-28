@@ -688,6 +688,8 @@ pub(crate) fn maybe_log_contig_stage0(win: &ContiguousWindow, turns_snapshots: u
     let ipi_avoided = CONTIG_IPI_AVOIDED.swap(0, Relaxed);
     let ipi_calls = CONTIG_IPI_CALLS.load(Relaxed);
     let draw92_deduped = CONTIG_DRAW92_DEDUPED.swap(0, Relaxed);
+    let lastings_skipped = lasting_clean_fast_skips;
+    let stream_copy_wc_avx512_active = wc_stream_avx512_active();
     tracing::info!(
         interval_ms = now_ms.saturating_sub(prev),
         clwb_writeback_bytes,
@@ -704,7 +706,7 @@ pub(crate) fn maybe_log_contig_stage0(win: &ContiguousWindow, turns_snapshots: u
         lasting_diff_bytes_skipped,
         lasting_diff_forced_pages,
         lasting_clean_fast_skips,
-        lastings_skipped = lasting_clean_fast_skips,
+        lastings_skipped,
         tls_epoch_clean_skips,
         wc_sfences_elided,
         wc_sfences_emitted,
@@ -714,6 +716,7 @@ pub(crate) fn maybe_log_contig_stage0(win: &ContiguousWindow, turns_snapshots: u
         ipi_avoided,
         ipi_calls,
         draw92_deduped,
+        stream_copy_wc_avx512_active,
         whole_retries = win.cached.as_ref().map_or(0, CachedSplit::retries),
         cached_direct_wc = !win.cached_cpu_ptr.is_null(),
         turns_snapshots,
@@ -1442,12 +1445,50 @@ impl CachedSplit {
     }
 }
 
+/// Runtime ISA selection cache for [`stream_copy_wc_unfenced`]:
+/// `0` = uninitialized, `1` = AVX2 (`stream_lines_avx`), `2` = AVX-512F (`stream_lines_avx512`).
+#[cfg(target_arch = "x86_64")]
+static WC_STREAM_ISA: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn init_wc_stream_isa() -> u8 {
+    let avx512f = std::arch::is_x86_feature_detected!("avx512f");
+    let isa = if avx512f { 2 } else { 1 };
+    if WC_STREAM_ISA
+        .compare_exchange(0, isa, Release, Relaxed)
+        .is_ok()
+    {
+        tracing::info!(
+            stream_copy_wc_avx512_active = avx512f,
+            "heapfeed::space: stream_copy_wc_avx512_active={avx512f} (isa={})",
+            if avx512f { "avx512f" } else { "avx2" }
+        );
+    }
+    isa
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn wc_stream_avx512_active() -> bool {
+    WC_STREAM_ISA.load(Relaxed) == 2
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn wc_stream_avx512_active() -> bool {
+    false
+}
+
 /// Copies `bytes` from cached RAM `from` into write-combined/ReBAR memory `to`
 /// using strictly-forward non-overlapping inline AVX stores for `< 4096 B` /
 /// unaligned head+tail (eliminating `vcruntime140!MoveSmall4` DLL calls and
 /// overlapping tail stores that re-open closed 64 B WC lines) and 256B-unrolled
-/// `_mm256_loadu_si256` + `_mm256_stream_si256` + `_mm_prefetch(_MM_HINT_NTA)`
-/// aligned on `to` for `>= 4096 B`.
+/// runtime-dispatched AVX-512F (`_mm512_loadu_si512` + `_mm512_stream_si512`,
+/// 1-store 64 B full WC line fill) or AVX2 (`_mm256_loadu_si256` +
+/// `_mm256_stream_si256`) aligned on `to` for `>= 4096 B`, letting the CPU
+/// hardware prefetcher stream cleanly with zero manual `PREFETCH_NTA`.
 /// Returns `true` iff non-temporal streaming stores actually ran (caller must
 /// fence with `_mm_sfence()` or `_mm_mfence()` before ordering subsequent reads).
 ///
@@ -1467,8 +1508,8 @@ pub(crate) unsafe fn stream_copy_wc_unfenced(from: *const u8, to: *mut u8, bytes
         }
         return false;
     }
-    // Align destination `to` to a 64-byte cache line; `stream_lines_avx` uses
-    // `_mm256_loadu_si256` so NT stores run regardless of `from % 64`.
+    // Align destination `to` to a 64-byte cache line; both `stream_lines_avx512`
+    // and `stream_lines_avx` use unaligned loads so NT stores run regardless of `from % 64`.
     let head = ((to as usize).wrapping_neg() & (CACHE_LINE - 1)).min(bytes);
     let lines = (bytes - head) & !(CACHE_LINE - 1);
     let mut did_nt = false;
@@ -1480,7 +1521,15 @@ pub(crate) unsafe fn stream_copy_wc_unfenced(from: *const u8, to: *mut u8, bytes
         if lines != 0 {
             #[cfg(target_arch = "x86_64")]
             {
-                stream_lines_avx(from.add(head), to.add(head), lines);
+                let mut isa = WC_STREAM_ISA.load(Relaxed);
+                if isa == 0 {
+                    isa = init_wc_stream_isa();
+                }
+                if isa == 2 {
+                    stream_lines_avx512(from.add(head), to.add(head), lines);
+                } else {
+                    stream_lines_avx(from.add(head), to.add(head), lines);
+                }
                 did_nt = true;
             }
             #[cfg(not(target_arch = "x86_64"))]
@@ -1605,24 +1654,51 @@ unsafe fn copy_wc_small_nonoverlapping_avx(from: *const u8, to: *mut u8, bytes: 
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx")]
-unsafe fn stream_lines_avx(from: *const u8, to: *mut u8, bytes: usize) {
-    use std::arch::x86_64::{
-        _MM_HINT_NTA, _mm_prefetch, _mm256_loadu_si256, _mm256_stream_si256,
-    };
-    const PREFETCH_DIST: usize = 512;
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::incompatible_msrv)]
+unsafe fn stream_lines_avx512(from: *const u8, to: *mut u8, bytes: usize) {
+    use std::arch::x86_64::{_mm512_loadu_si512, _mm512_stream_si512};
     debug_assert_eq!((to as usize) % CACHE_LINE, 0);
     debug_assert_eq!(bytes % CACHE_LINE, 0);
+    // 4 x 64 B ZMMs (zmm0..zmm3: strictly Win64-volatile, zero xmm6..15 saves).
+    // Manual `_mm_prefetch(_MM_HINT_NTA)` dropped so Zen 4 HW prefetcher streams cleanly.
     let mut off = 0usize;
     while off + 256 <= bytes {
         // SAFETY: `to + off` is 64-byte aligned; `off + 256 <= bytes`.
         unsafe {
-            if off + PREFETCH_DIST + 192 < bytes {
-                _mm_prefetch(from.add(off + PREFETCH_DIST).cast(), _MM_HINT_NTA);
-                _mm_prefetch(from.add(off + PREFETCH_DIST + 64).cast(), _MM_HINT_NTA);
-                _mm_prefetch(from.add(off + PREFETCH_DIST + 128).cast(), _MM_HINT_NTA);
-                _mm_prefetch(from.add(off + PREFETCH_DIST + 192).cast(), _MM_HINT_NTA);
-            }
+            let a = _mm512_loadu_si512(from.add(off).cast());
+            let b = _mm512_loadu_si512(from.add(off + 64).cast());
+            let c = _mm512_loadu_si512(from.add(off + 128).cast());
+            let d = _mm512_loadu_si512(from.add(off + 192).cast());
+            _mm512_stream_si512(to.add(off).cast(), a);
+            _mm512_stream_si512(to.add(off + 64).cast(), b);
+            _mm512_stream_si512(to.add(off + 128).cast(), c);
+            _mm512_stream_si512(to.add(off + 192).cast(), d);
+        }
+        off += 256;
+    }
+    while off < bytes {
+        // SAFETY: `to + off` is 64-byte aligned; `off + 64 <= bytes`.
+        unsafe {
+            let a = _mm512_loadu_si512(from.add(off).cast());
+            _mm512_stream_si512(to.add(off).cast(), a);
+        }
+        off += CACHE_LINE;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn stream_lines_avx(from: *const u8, to: *mut u8, bytes: usize) {
+    use std::arch::x86_64::{_mm256_loadu_si256, _mm256_stream_si256};
+    debug_assert_eq!((to as usize) % CACHE_LINE, 0);
+    debug_assert_eq!(bytes % CACHE_LINE, 0);
+    // Manual `_mm_prefetch(_MM_HINT_NTA)` dropped so HW prefetcher streams cleanly
+    // (`b68e1779` showed manual NTA prefetch hurts Zen 4 streaming bandwidth).
+    let mut off = 0usize;
+    while off + 256 <= bytes {
+        // SAFETY: `to + off` is 64-byte aligned; `off + 256 <= bytes`.
+        unsafe {
             let a0 = _mm256_loadu_si256(from.add(off).cast());
             let a1 = _mm256_loadu_si256(from.add(off + 32).cast());
             let b0 = _mm256_loadu_si256(from.add(off + 64).cast());
@@ -2861,6 +2937,135 @@ mod tests {
                 );
                 assert!(dst.0[..dst_off].iter().all(|&b| b == 0x5A));
                 assert!(dst.0[dst_off + size..].iter().all(|&b| b == 0x5A));
+            }
+        }
+    }
+
+    #[test]
+    fn stream_copy_wc_avx512_avx2_scalar_parity() {
+        #[repr(align(64))]
+        struct Aligned([u8; 70_000]);
+
+        let mut src = Box::new(Aligned([0u8; 70_000]));
+        let mut dst_ref = Box::new(Aligned([0u8; 70_000]));
+        let mut dst_dispatch = Box::new(Aligned([0u8; 70_000]));
+        for (i, b) in src.0.iter_mut().enumerate() {
+            *b = ((i * 73 + 29) ^ (i >> 5)) as u8;
+        }
+
+        // Sweep every length in `0..=4096+73` rotating `(src_off, dst_off)` through all `0..64` alignments.
+        for size in 0..=(WC_NT_MIN_BYTES + 73) {
+            let dst_off = size & 63;
+            let src_off = (size * 7 + 13) & 63;
+            dst_ref.0[..dst_off + size + 16].fill(0xC3);
+            dst_dispatch.0[..dst_off + size + 16].fill(0xC3);
+            // SAFETY: non-overlapping heap buffers within bounds.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.0.as_ptr().add(src_off),
+                    dst_ref.0.as_mut_ptr().add(dst_off),
+                    size,
+                );
+                let did_nt = stream_copy_wc_unfenced(
+                    src.0.as_ptr().add(src_off),
+                    dst_dispatch.0.as_mut_ptr().add(dst_off),
+                    size,
+                );
+                if did_nt {
+                    #[cfg(target_arch = "x86_64")]
+                    std::arch::x86_64::_mm_sfence();
+                }
+                assert_eq!(
+                    did_nt,
+                    cfg!(target_arch = "x86_64") && size >= WC_NT_MIN_BYTES,
+                    "did_nt mismatch size={size} src_off={src_off} dst_off={dst_off}"
+                );
+            }
+            assert_eq!(
+                &dst_dispatch.0[..dst_off + size + 16],
+                &dst_ref.0[..dst_off + size + 16],
+                "dispatch mismatch size={size} src_off={src_off} dst_off={dst_off}"
+            );
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let has_avx512f = std::arch::is_x86_feature_detected!("avx512f");
+            assert_eq!(
+                wc_stream_avx512_active(),
+                has_avx512f,
+                "wc_stream_avx512_active must track runtime AVX-512F detection after >=4096B stream"
+            );
+            // Direct `stream_lines_avx` vs `stream_lines_avx512` vs scalar parity across
+            // all 64B-multiple lengths in `0..=4096+64` and unaligned source offsets `0..64`.
+            let mut dst_avx2 = Box::new(Aligned([0u8; 70_000]));
+            let mut dst_avx512 = has_avx512f.then(|| Box::new(Aligned([0u8; 70_000])));
+            for lines_bytes in (0..=(WC_NT_MIN_BYTES + CACHE_LINE)).step_by(CACHE_LINE) {
+                let src_off = (lines_bytes / CACHE_LINE) & 63;
+                dst_ref.0[..lines_bytes + 64].fill(0x96);
+                dst_avx2.0[..lines_bytes + 64].fill(0x96);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.0.as_ptr().add(src_off),
+                        dst_ref.0.as_mut_ptr(),
+                        lines_bytes,
+                    );
+                    stream_lines_avx(
+                        src.0.as_ptr().add(src_off),
+                        dst_avx2.0.as_mut_ptr(),
+                        lines_bytes,
+                    );
+                    std::arch::x86_64::_mm_sfence();
+                }
+                assert_eq!(
+                    &dst_avx2.0[..lines_bytes + 64],
+                    &dst_ref.0[..lines_bytes + 64],
+                    "stream_lines_avx mismatch bytes={lines_bytes} src_off={src_off}"
+                );
+                if let Some(dst_avx512) = dst_avx512.as_mut() {
+                    dst_avx512.0[..lines_bytes + 64].fill(0x96);
+                    unsafe {
+                        stream_lines_avx512(
+                            src.0.as_ptr().add(src_off),
+                            dst_avx512.0.as_mut_ptr(),
+                            lines_bytes,
+                        );
+                        std::arch::x86_64::_mm_sfence();
+                    }
+                    assert_eq!(
+                        &dst_avx512.0[..lines_bytes + 64],
+                        &dst_ref.0[..lines_bytes + 64],
+                        "stream_lines_avx512 mismatch bytes={lines_bytes} src_off={src_off}"
+                    );
+                }
+            }
+            // Exhaustive `0..64` source/destination alignments on key boundary lengths.
+            for &size in &[0usize, 1, 63, 64, 65, 255, 256, 257, 4095, 4096, 4097, 4169, 65536] {
+                for &(src_off, dst_off) in &[(0usize, 0usize), (1, 63), (63, 1), (13, 29), (37, 0), (0, 37)] {
+                    dst_ref.0[..dst_off + size + 16].fill(0xE1);
+                    dst_dispatch.0[..dst_off + size + 16].fill(0xE1);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src.0.as_ptr().add(src_off),
+                            dst_ref.0.as_mut_ptr().add(dst_off),
+                            size,
+                        );
+                        let did_nt = stream_copy_wc_unfenced(
+                            src.0.as_ptr().add(src_off),
+                            dst_dispatch.0.as_mut_ptr().add(dst_off),
+                            size,
+                        );
+                        if did_nt {
+                            std::arch::x86_64::_mm_sfence();
+                        }
+                        assert_eq!(did_nt, size >= WC_NT_MIN_BYTES);
+                    }
+                    assert_eq!(
+                        &dst_dispatch.0[..dst_off + size + 16],
+                        &dst_ref.0[..dst_off + size + 16],
+                        "boundary mismatch size={size} src_off={src_off} dst_off={dst_off}"
+                    );
+                }
             }
         }
     }

@@ -317,6 +317,8 @@ std::arch::global_asm!(
     // VEH-safe direct zero-bounce AVX2 64B-line diff scanner
     // (`src=rcx, shadow=rdx, full_lines=r8, out_dirty_bits=r9 -> u32`).
     // Leaf Win64 function using only volatile registers (`rax,rcx,rdx,r8..r11,ymm0..ymm5`).
+    // Accumulates one 64-bit dirty word mask in `r11` across each 64-line (4 KiB) block
+    // and commits once via `mov qword ptr [r9], r11` (replacing microcoded `bts [m], r`).
     // Sets bit `line_idx` in pre-zeroed `out_dirty_bits` for every 64B line where
     // `src != shadow`, streaming 256B/iter via the CPU hardware prefetcher (manual
     // `prefetchnta`/`prefetcht1` dropped Zen 4 BW from 30.8-38.1 to 25.2 GB/s warm
@@ -328,15 +330,16 @@ std::arch::global_asm!(
     ".seh_proc larp_diff_scan_avx2",
     "larp_diff_scan_avx2:",
     ".seh_endprologue",
-    "xor r10d, r10d",
     ".globl larp_diff_scan_avx2_start",
     "larp_diff_scan_avx2_start:",
+    "cmp r8, 64",
+    "jb 302f",
+    ".p2align 4",
+    "299:",
+    "xor r11d, r11d",
+    "mov r10d, 1",
     ".p2align 4",
     "300:",
-    "mov rax, r8",
-    "sub rax, r10",
-    "cmp rax, 4",
-    "jb 302f",
     "vmovdqu ymm0, ymmword ptr [rcx]",
     "vpxor ymm0, ymm0, ymmword ptr [rdx]",
     "vmovdqu ymm1, ymmword ptr [rcx + 32]",
@@ -364,43 +367,43 @@ std::arch::global_asm!(
     "jz 303f",
     "vptest ymm0, ymm0",
     "jz 304f",
-    "mov rax, r10",
-    "mov r11, rax",
-    "shr rax, 6",
-    "and r11d, 63",
-    "bts qword ptr [r9 + rax*8], r11",
+    "or r11, r10",
     "304:",
     "vptest ymm1, ymm1",
     "jz 305f",
-    "lea rax, [r10 + 1]",
-    "mov r11, rax",
-    "shr rax, 6",
-    "and r11d, 63",
-    "bts qword ptr [r9 + rax*8], r11",
+    "lea rax, [r10 + r10]",
+    "or r11, rax",
     "305:",
     "vptest ymm2, ymm2",
     "jz 306f",
-    "lea rax, [r10 + 2]",
-    "mov r11, rax",
-    "shr rax, 6",
-    "and r11d, 63",
-    "bts qword ptr [r9 + rax*8], r11",
+    "mov rax, r10",
+    "shl rax, 2",
+    "or r11, rax",
     "306:",
     "vptest ymm3, ymm3",
     "jz 303f",
-    "lea rax, [r10 + 3]",
-    "mov r11, rax",
-    "shr rax, 6",
-    "and r11d, 63",
-    "bts qword ptr [r9 + rax*8], r11",
+    "mov rax, r10",
+    "shl rax, 3",
+    "or r11, rax",
     "303:",
     "add rcx, 256",
     "add rdx, 256",
-    "add r10, 4",
-    "jmp 300b",
+    "shl r10, 4",
+    "jnz 300b",
+    "test r11, r11",
+    "jz 301f",
+    "mov qword ptr [r9], r11",
+    "301:",
+    "add r9, 8",
+    "sub r8, 64",
+    "cmp r8, 64",
+    "jae 299b",
     "302:",
-    "cmp r10, r8",
-    "jae 309f",
+    "test r8, r8",
+    "jz 309f",
+    "xor r11d, r11d",
+    "mov r10d, 1",
+    "308:",
     "vmovdqu ymm0, ymmword ptr [rcx]",
     "vpxor ymm0, ymm0, ymmword ptr [rdx]",
     "vmovdqu ymm1, ymmword ptr [rcx + 32]",
@@ -408,16 +411,16 @@ std::arch::global_asm!(
     "vpor ymm0, ymm0, ymm1",
     "vptest ymm0, ymm0",
     "jz 307f",
-    "mov rax, r10",
-    "mov r11, rax",
-    "shr rax, 6",
-    "and r11d, 63",
-    "bts qword ptr [r9 + rax*8], r11",
+    "or r11, r10",
     "307:",
     "add rcx, 64",
     "add rdx, 64",
-    "inc r10",
-    "jmp 302b",
+    "shl r10, 1",
+    "dec r8",
+    "jnz 308b",
+    "test r11, r11",
+    "jz 309f",
+    "mov qword ptr [r9], r11",
     ".globl larp_diff_scan_avx2_end",
     "larp_diff_scan_avx2_end:",
     "309:",
@@ -431,6 +434,164 @@ std::arch::global_asm!(
     "ret",
     ".globl larp_diff_scan_avx2_guard",
     "larp_diff_scan_avx2_guard:",
+    "vzeroupper",
+    "mov eax, 2",
+    "ret",
+    ".seh_endproc",
+
+    // VEH-safe direct zero-bounce AVX-512F 512B/iter 64B-line diff scanner
+    // (`src=rcx, shadow=rdx, full_lines=r8, out_dirty_bits=r9 -> u32`).
+    // Leaf Win64 function using ONLY volatile registers
+    // (`rax,rcx,rdx,r8..r11,zmm0..zmm5,zmm16..zmm21,k1`) — zero callee-saved
+    // `xmm6..xmm15` touches and pure AVX-512F instructions (`vmovdqu64`, `vpxorq`,
+    // `vporq`, `vptestmq`, `kortestw`; no BW/DQ/VL required).
+    // Accumulates one 64-bit dirty word mask in `r11` across each 64-line (4 KiB) block
+    // (8 iterations x 8 lines x 64 B) and commits once via `mov qword ptr [r9], r11`.
+    // Returns `0` on success, `1` on fault, `2` on guard page (re-armed by VEH).
+    ".p2align 4",
+    ".globl larp_diff_scan_avx512",
+    ".def larp_diff_scan_avx512; .scl 2; .type 32; .endef",
+    ".seh_proc larp_diff_scan_avx512",
+    "larp_diff_scan_avx512:",
+    ".seh_endprologue",
+    ".globl larp_diff_scan_avx512_start",
+    "larp_diff_scan_avx512_start:",
+    "cmp r8, 64",
+    "jb 502f",
+    ".p2align 4",
+    "499:",
+    "xor r11d, r11d",
+    "mov r10d, 1",
+    ".p2align 4",
+    "500:",
+    "vmovdqu64 zmm0, zmmword ptr [rcx]",
+    "vpxorq zmm0, zmm0, zmmword ptr [rdx]",
+    "vmovdqu64 zmm1, zmmword ptr [rcx + 64]",
+    "vpxorq zmm1, zmm1, zmmword ptr [rdx + 64]",
+    "vmovdqu64 zmm2, zmmword ptr [rcx + 128]",
+    "vpxorq zmm2, zmm2, zmmword ptr [rdx + 128]",
+    "vmovdqu64 zmm3, zmmword ptr [rcx + 192]",
+    "vpxorq zmm3, zmm3, zmmword ptr [rdx + 192]",
+    "vmovdqu64 zmm16, zmmword ptr [rcx + 256]",
+    "vpxorq zmm16, zmm16, zmmword ptr [rdx + 256]",
+    "vmovdqu64 zmm17, zmmword ptr [rcx + 320]",
+    "vpxorq zmm17, zmm17, zmmword ptr [rdx + 320]",
+    "vmovdqu64 zmm18, zmmword ptr [rcx + 384]",
+    "vpxorq zmm18, zmm18, zmmword ptr [rdx + 384]",
+    "vmovdqu64 zmm19, zmmword ptr [rcx + 448]",
+    "vpxorq zmm19, zmm19, zmmword ptr [rdx + 448]",
+    "vporq zmm4, zmm0, zmm1",
+    "vporq zmm5, zmm2, zmm3",
+    "vporq zmm4, zmm4, zmm5",
+    "vporq zmm20, zmm16, zmm17",
+    "vporq zmm21, zmm18, zmm19",
+    "vporq zmm20, zmm20, zmm21",
+    "vporq zmm4, zmm4, zmm20",
+    "vptestmq k1, zmm4, zmm4",
+    "kortestw k1, k1",
+    "jz 503f",
+    "vptestmq k1, zmm0, zmm0",
+    "kortestw k1, k1",
+    "jz 511f",
+    "or r11, r10",
+    "511:",
+    "vptestmq k1, zmm1, zmm1",
+    "kortestw k1, k1",
+    "jz 512f",
+    "lea rax, [r10 + r10]",
+    "or r11, rax",
+    "512:",
+    "vptestmq k1, zmm2, zmm2",
+    "kortestw k1, k1",
+    "jz 513f",
+    "mov rax, r10",
+    "shl rax, 2",
+    "or r11, rax",
+    "513:",
+    "vptestmq k1, zmm3, zmm3",
+    "kortestw k1, k1",
+    "jz 514f",
+    "mov rax, r10",
+    "shl rax, 3",
+    "or r11, rax",
+    "514:",
+    "vptestmq k1, zmm20, zmm20",
+    "kortestw k1, k1",
+    "jz 503f",
+    "vptestmq k1, zmm16, zmm16",
+    "kortestw k1, k1",
+    "jz 515f",
+    "mov rax, r10",
+    "shl rax, 4",
+    "or r11, rax",
+    "515:",
+    "vptestmq k1, zmm17, zmm17",
+    "kortestw k1, k1",
+    "jz 516f",
+    "mov rax, r10",
+    "shl rax, 5",
+    "or r11, rax",
+    "516:",
+    "vptestmq k1, zmm18, zmm18",
+    "kortestw k1, k1",
+    "jz 517f",
+    "mov rax, r10",
+    "shl rax, 6",
+    "or r11, rax",
+    "517:",
+    "vptestmq k1, zmm19, zmm19",
+    "kortestw k1, k1",
+    "jz 503f",
+    "mov rax, r10",
+    "shl rax, 7",
+    "or r11, rax",
+    "503:",
+    "add rcx, 512",
+    "add rdx, 512",
+    "shl r10, 8",
+    "jnz 500b",
+    "test r11, r11",
+    "jz 501f",
+    "mov qword ptr [r9], r11",
+    "501:",
+    "add r9, 8",
+    "sub r8, 64",
+    "cmp r8, 64",
+    "jae 499b",
+    "502:",
+    "test r8, r8",
+    "jz 509f",
+    "xor r11d, r11d",
+    "mov r10d, 1",
+    "508:",
+    "vmovdqu64 zmm0, zmmword ptr [rcx]",
+    "vpxorq zmm0, zmm0, zmmword ptr [rdx]",
+    "vptestmq k1, zmm0, zmm0",
+    "kortestw k1, k1",
+    "jz 507f",
+    "or r11, r10",
+    "507:",
+    "add rcx, 64",
+    "add rdx, 64",
+    "shl r10, 1",
+    "dec r8",
+    "jnz 508b",
+    "test r11, r11",
+    "jz 509f",
+    "mov qword ptr [r9], r11",
+    ".globl larp_diff_scan_avx512_end",
+    "larp_diff_scan_avx512_end:",
+    "509:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_diff_scan_avx512_fault",
+    "larp_diff_scan_avx512_fault:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    ".globl larp_diff_scan_avx512_guard",
+    "larp_diff_scan_avx512_guard:",
     "vzeroupper",
     "mov eax, 2",
     "ret",
@@ -2551,6 +2712,8 @@ unsafe extern "C" {
     fn larp_read_in_place_avx2_wide_aligned(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// Direct zero-bounce AVX2 64B-line diff scanner (`0=done, 1=fault, 2=guard`).
     fn larp_diff_scan_avx2(src: *const u8, shadow: *const u8, full_lines: usize, out_dirty_bits: *mut u64) -> u32;
+    /// Direct zero-bounce AVX-512F 512B/iter 64B-line diff scanner (`0=done, 1=fault, 2=guard`).
+    fn larp_diff_scan_avx512(src: *const u8, shadow: *const u8, full_lines: usize, out_dirty_bits: *mut u64) -> u32;
     /// 1-instruction guarded loads: 1 if read into `*out`, 0 on fault, 2 on `PAGE_GUARD`.
     fn larp_safe_load8(src: usize, out: *mut u64) -> u32;
     fn larp_safe_load16(src: usize, out: *mut u64) -> u32;
@@ -2568,6 +2731,10 @@ unsafe extern "C" {
     static larp_diff_scan_avx2_end: u8;
     static larp_diff_scan_avx2_fault: u8;
     static larp_diff_scan_avx2_guard: u8;
+    static larp_diff_scan_avx512_start: u8;
+    static larp_diff_scan_avx512_end: u8;
+    static larp_diff_scan_avx512_fault: u8;
+    static larp_diff_scan_avx512_guard: u8;
     static larp_read_in_place_avx2_wide_start: u8;
     static larp_read_in_place_avx2_wide_end: u8;
     static larp_read_in_place_avx2_wide_fault: u8;
@@ -2814,6 +2981,19 @@ fn install() {
                     context.Rip = std::ptr::addr_of!(larp_diff_scan_avx2_guard) as u64;
                 } else {
                     context.Rip = std::ptr::addr_of!(larp_diff_scan_avx2_fault) as u64;
+                }
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            let diff512_start = std::ptr::addr_of!(larp_diff_scan_avx512_start) as usize;
+            let diff512_end = std::ptr::addr_of!(larp_diff_scan_avx512_end) as usize;
+            if rip >= diff512_start && rip < diff512_end {
+                if guard {
+                    if r.NumberParameters >= 2 {
+                        rearm_guard(r.ExceptionInformation[1]);
+                    }
+                    context.Rip = std::ptr::addr_of!(larp_diff_scan_avx512_guard) as u64;
+                } else {
+                    context.Rip = std::ptr::addr_of!(larp_diff_scan_avx512_fault) as u64;
                 }
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
@@ -3136,9 +3316,49 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     copy_in_place(src, dst, len) == InPlace::Done
 }
 
+/// Runtime ISA selection cache for [`diff_scan_avx2`]:
+/// `0` = uninitialized, `1` = AVX2, `2` = AVX-512F, `3` = unsupported (< AVX2).
+#[cfg(target_arch = "x86_64")]
+static DIFF_SCAN_ISA: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn init_diff_scan_isa() -> u8 {
+    let isa = if std::is_x86_feature_detected!("avx512f") {
+        2
+    } else if std::is_x86_feature_detected!("avx2") {
+        1
+    } else {
+        3
+    };
+    if DIFF_SCAN_ISA
+        .compare_exchange(
+            0,
+            isa,
+            std::sync::atomic::Ordering::Release,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_ok()
+    {
+        let active = isa == 2;
+        tracing::info!(
+            diff_scan_avx512_active = active,
+            "safecopy: diff_scan_avx512_active={active} (isa={})",
+            match isa {
+                2 => "avx512f",
+                1 => "avx2",
+                _ => "none",
+            }
+        );
+    }
+    isa
+}
+
 /// Scans `full_lines` 64-byte lines directly from `src` against `shadow` with
 /// zero bounce copy, setting bit `i` in `out_dirty_bits` (must be pre-zeroed and
 /// hold at least `full_lines.div_ceil(64)` words) whenever line `i` differs.
+/// Runtime-dispatches AVX-512F (512 B/iter) when available, else AVX2 (256 B/iter).
 /// Returns `InPlace::Guard` (re-armed) or `InPlace::Faulted` on any memory fault.
 #[inline]
 pub(crate) fn diff_scan_avx2(
@@ -3152,14 +3372,26 @@ pub(crate) fn diff_scan_avx2(
         if full_lines == 0 {
             return InPlace::Done;
         }
-        if out_dirty_bits.len() < full_lines.div_ceil(64) || !std::is_x86_feature_detected!("avx2") {
+        if out_dirty_bits.len() < full_lines.div_ceil(64) {
+            return InPlace::Faulted;
+        }
+        let mut isa = DIFF_SCAN_ISA.load(std::sync::atomic::Ordering::Relaxed);
+        if isa == 0 {
+            isa = init_diff_scan_isa();
+        }
+        if isa == 3 {
             return InPlace::Faulted;
         }
         ensure_veh_installed();
         // SAFETY: VEH is installed; caller guarantees `shadow` covers `full_lines * 64` bytes
         // and `out_dirty_bits` covers `full_lines.div_ceil(64)` words. Faults/guards on `src`
-        // redirect cleanly to `larp_diff_scan_avx2_{fault,guard}`.
-        match unsafe { larp_diff_scan_avx2(src, shadow, full_lines, out_dirty_bits.as_mut_ptr()) } {
+        // redirect cleanly to `larp_diff_scan_avx{2,512}_{fault,guard}`.
+        let rc = if isa == 2 {
+            unsafe { larp_diff_scan_avx512(src, shadow, full_lines, out_dirty_bits.as_mut_ptr()) }
+        } else {
+            unsafe { larp_diff_scan_avx2(src, shadow, full_lines, out_dirty_bits.as_mut_ptr()) }
+        };
+        match rc {
             0 => InPlace::Done,
             2 => InPlace::Guard,
             _ => InPlace::Faulted,
@@ -3509,6 +3741,16 @@ mod tests {
         assert!(diff_end <= wide_start || wide_end <= diff_start);
         assert!(diff_end <= wa_start || wa_end <= diff_start);
         assert!(rep_at < diff_start || rep_at >= diff_end);
+        let diff512_start = std::ptr::addr_of!(larp_diff_scan_avx512_start) as usize;
+        let diff512_end = std::ptr::addr_of!(larp_diff_scan_avx512_end) as usize;
+        let diff512_fault = std::ptr::addr_of!(larp_diff_scan_avx512_fault) as usize;
+        let diff512_guard = std::ptr::addr_of!(larp_diff_scan_avx512_guard) as usize;
+        assert!(diff512_start < diff512_end && diff512_end <= diff512_fault && diff512_fault < diff512_guard);
+        assert!(diff512_end <= diff_start || diff_end <= diff512_start);
+        assert!(diff512_end <= avx_start || avx_end <= diff512_start);
+        assert!(diff512_end <= wide_start || wide_end <= diff512_start);
+        assert!(diff512_end <= wa_start || wa_end <= diff512_start);
+        assert!(rep_at < diff512_start || rep_at >= diff512_end);
         assert!(rep_fault < rep_guard);
         assert!(avx_fault < avx_guard);
         assert!(wide_fault < wide_guard);
@@ -3804,50 +4046,139 @@ mod tests {
             return;
         }
         install();
-        // Test unaligned source + 4-line block edges + 64-line word edges + remainder (1..3 lines).
-        for lines in [0usize, 1, 3, 4, 5, 63, 64, 65, 259] {
-            let bytes = lines * 64 + 7;
+        let has_avx512f = std::is_x86_feature_detected!("avx512f");
+        let mut fns: Vec<(&str, unsafe extern "C" fn(*const u8, *const u8, usize, *mut u64) -> u32)> =
+            vec![("avx2", larp_diff_scan_avx2)];
+        if has_avx512f {
+            fns.push(("avx512f", larp_diff_scan_avx512));
+        }
+
+        // Test unaligned src (+7) and shadow (+3) across 4/8/64-line block edges and remainders.
+        let line_counts = [
+            0usize, 1, 3, 4, 5, 7, 8, 9, 15, 16, 63, 64, 65, 71, 72, 127, 128, 129, 255, 256, 259, 513,
+        ];
+        let dirty_indices = [
+            0usize, 1, 2, 3, 4, 5, 6, 7, 8, 31, 32, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65,
+            71, 127, 128, 199, 255, 258, 512,
+        ];
+        for lines in line_counts {
+            let bytes = lines * 64 + 16;
             let mut src = vec![0x33u8; bytes];
             let shadow = vec![0x33u8; bytes];
             let mut expect = vec![0u64; lines.div_ceil(64)];
-            for &idx in &[0usize, 1, 3, 4, 63, 64, 65, 199, 258] {
+            let mut avx2_bits = vec![0u64; lines.div_ceil(64)];
+            // 1. All clean.
+            for &(name, f) in &fns {
+                let mut got = vec![0u64; lines.div_ceil(64)];
+                assert_eq!(
+                    unsafe { f(src.as_ptr().add(7), shadow.as_ptr().add(3), lines, got.as_mut_ptr()) },
+                    0,
+                    "{name} clean lines={lines}"
+                );
+                assert_eq!(got, expect, "{name} clean mismatch lines={lines}");
+            }
+            // 2. Sparse dirty across every bit position in `0..63` and word boundaries.
+            for &idx in &dirty_indices {
                 if idx < lines {
                     src[7 + idx * 64 + (idx % 64)] ^= 0xA5;
                     expect[idx / 64] |= 1u64 << (idx % 64);
                 }
             }
-            let mut got = vec![0u64; lines.div_ceil(64)];
+            for &(name, f) in &fns {
+                let mut got = vec![0u64; lines.div_ceil(64)];
+                assert_eq!(
+                    unsafe { f(src.as_ptr().add(7), shadow.as_ptr().add(3), lines, got.as_mut_ptr()) },
+                    0,
+                    "{name} sparse lines={lines}"
+                );
+                assert_eq!(got, expect, "{name} sparse mismatch lines={lines}");
+                if name == "avx2" {
+                    avx2_bits.copy_from_slice(&got);
+                } else {
+                    assert_eq!(got, avx2_bits, "avx512f vs avx2 sparse mismatch lines={lines}");
+                }
+            }
+            let mut wrap_got = vec![0u64; lines.div_ceil(64)];
             assert_eq!(
-                diff_scan_avx2(unsafe { src.as_ptr().add(7) }, shadow.as_ptr(), lines, &mut got),
+                diff_scan_avx2(unsafe { src.as_ptr().add(7) }, unsafe { shadow.as_ptr().add(3) }, lines, &mut wrap_got),
                 InPlace::Done,
-                "lines={lines}"
+                "wrapper sparse lines={lines}"
             );
-            assert_eq!(got, expect, "lines={lines}");
+            assert_eq!(wrap_got, expect, "wrapper sparse mismatch lines={lines}");
+            // 3. All dirty (checks full 0xFFFF_FFFF_FFFF_FFFF words and masked tail words).
+            let mut all_src = vec![0xCCu8; bytes];
+            let mut all_expect = vec![0u64; lines.div_ceil(64)];
+            for idx in 0..lines {
+                all_src[7 + idx * 64 + (idx & 63)] ^= 0x01;
+                all_expect[idx / 64] |= 1u64 << (idx % 64);
+            }
+            for &(name, f) in &fns {
+                let mut got = vec![0u64; lines.div_ceil(64)];
+                assert_eq!(
+                    unsafe { f(all_src.as_ptr().add(7), shadow.as_ptr().add(3), lines, got.as_mut_ptr()) },
+                    0,
+                    "{name} all-dirty lines={lines}"
+                );
+                assert_eq!(got, all_expect, "{name} all-dirty mismatch lines={lines}");
+            }
         }
+        // Short output slice must fail cleanly without touching memory.
+        let tiny_src = vec![0x11u8; 64];
+        let tiny_sh = vec![0x11u8; 64];
+        let mut empty_bits: [u64; 0] = [];
+        assert_eq!(
+            diff_scan_avx2(tiny_src.as_ptr(), tiny_sh.as_ptr(), 1, &mut empty_bits),
+            InPlace::Faulted
+        );
+
         unsafe {
             let prot_of = |addr: usize| {
                 let mut mbi = std::mem::zeroed::<MEMORY_BASIC_INFORMATION>();
                 assert_ne!(VirtualQuery(addr as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()), 0);
                 mbi.Protect
             };
+            let shadow = vec![0x55u8; 0x2000];
+            for &(name, f) in &fns {
+                // Full 64-line block boundary fault, mid-512B-block fault (`zmm18` `[rcx+384]`),
+                // and tail-loop fault (`< 64` lines).
+                for (start_off, lines) in [(0usize, 128usize), (0xE80usize, 64usize), (0xFC0usize, 4usize)] {
+                    let buf_addr = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+                    assert_ne!(buf_addr, 0);
+                    (buf_addr as *mut u8).write_bytes(0x55, 0x2000);
+                    let guard = buf_addr + 0x1000;
+                    let mut old = 0u32;
+                    assert_ne!(VirtualProtect(guard as *const _, 0x1000, PAGE_READWRITE | PAGE_GUARD, &mut old), 0);
+                    let mut bits = vec![0u64; lines.div_ceil(64)];
+                    assert_eq!(
+                        f((buf_addr + start_off) as *const u8, shadow.as_ptr(), lines, bits.as_mut_ptr()),
+                        2,
+                        "{name} guard start_off={start_off:#x} lines={lines}"
+                    );
+                    assert_ne!(prot_of(guard) & PAGE_GUARD, 0, "{name} must keep PAGE_GUARD");
+                    VirtualFree(buf_addr as *mut _, 0, MEM_RELEASE);
+
+                    let noacc = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+                    assert_ne!(noacc, 0);
+                    assert_ne!(VirtualProtect((noacc + 0x1000) as *const _, 0x1000, PAGE_NOACCESS, &mut old), 0);
+                    bits.fill(0);
+                    assert_eq!(
+                        f((noacc + start_off) as *const u8, shadow.as_ptr(), lines, bits.as_mut_ptr()),
+                        1,
+                        "{name} noaccess start_off={start_off:#x} lines={lines}"
+                    );
+                    VirtualFree(noacc as *mut _, 0, MEM_RELEASE);
+                }
+            }
             let buf_addr = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
             assert_ne!(buf_addr, 0);
             (buf_addr as *mut u8).write_bytes(0x55, 0x2000);
             let guard = buf_addr + 0x1000;
             let mut old = 0u32;
             assert_ne!(VirtualProtect(guard as *const _, 0x1000, PAGE_READWRITE | PAGE_GUARD, &mut old), 0);
-            let shadow = vec![0x55u8; 0x2000];
             let mut bits = vec![0u64; 2];
             assert_eq!(diff_scan_avx2(buf_addr as *const u8, shadow.as_ptr(), 128, &mut bits), InPlace::Guard);
-            assert_ne!(prot_of(guard) & PAGE_GUARD, 0, "diff_scan_avx2 must keep PAGE_GUARD");
+            assert_ne!(prot_of(guard) & PAGE_GUARD, 0, "diff_scan_avx2 wrapper must keep PAGE_GUARD");
             VirtualFree(buf_addr as *mut _, 0, MEM_RELEASE);
-
-            let noacc = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
-            assert_ne!(noacc, 0);
-            assert_ne!(VirtualProtect((noacc + 0x1000) as *const _, 0x1000, PAGE_NOACCESS, &mut old), 0);
-            bits.fill(0);
-            assert_eq!(diff_scan_avx2(noacc as *const u8, shadow.as_ptr(), 128, &mut bits), InPlace::Faulted);
-            VirtualFree(noacc as *mut _, 0, MEM_RELEASE);
         }
     }
 
