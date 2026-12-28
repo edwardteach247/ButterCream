@@ -6510,7 +6510,7 @@ fn view_object_addr(view: &View) -> u64 {
                 self.wait_batch_pending(index);
             }
         };
-        let retry = if again {
+        let retry = if matches!(again_mode, Again::Paging(_)) {
             self.make_from_paging_check_cold(index, prev_made, &again_mode)?
         } else {
             None
@@ -6534,10 +6534,17 @@ fn view_object_addr(view: &View) -> u64 {
         }
         let reg_word = (index as usize) >> 6;
         let reg_bit = 1u64 << (index & 63);
-        let was_reg_tex = self
-            .is_registry_tex
-            .get(reg_word)
-            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
+        // Defer the `is_registry_tex` atomic read when `again` is set: `Again::Pick`
+        // (`~1.6–3.6M/tour` on `larp-submit`) returns early on `Selection::Keep` /
+        // `buffer_slot_held` without ever consulting `was_reg_tex`.
+        let was_reg_tex_deferred = again;
+        let mut was_reg_tex = if !was_reg_tex_deferred {
+            self.is_registry_tex
+                .get(reg_word)
+                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0)
+        } else {
+            false
+        };
         // Fast path for write/copy callers that discard the returned `Option<View>`:
         // when the slot already holds this exact permanent inline key (`CONSTANT`,
         // `MIP`, or non-ring `PLACED`), skip `view_at` / `placed_of` / `shape_at`.
@@ -6597,6 +6604,13 @@ fn view_object_addr(view: &View) -> u64 {
         };
         let backing = selected.is_some() && !placed_pass;
         let again = force || backing;
+        // Re-read deferred `is_registry_tex` for any `again` path that fell through `make_from_again_cold`.
+        if was_reg_tex_deferred {
+            was_reg_tex = self
+                .is_registry_tex
+                .get(reg_word)
+                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
+        }
         // Keep admission closed through every return path, including nulls.
         let _replacement = replacement;
         // A buffer view slot the title freed keeps its host descriptor, stride,

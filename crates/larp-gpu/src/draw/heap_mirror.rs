@@ -522,6 +522,10 @@ static HEAP_CATCHUP_DRAIN_US: AtomicU64 = AtomicU64::new(0);
 static HEAP_CATCHUP_MIRROR_US: AtomicU64 = AtomicU64::new(0);
 static HEAP_CATCHUP_REPLACE_US: AtomicU64 = AtomicU64::new(0);
 static HEAP_CATCHUP_REFRESH_US: AtomicU64 = AtomicU64::new(0);
+static HEAP_CATCHUP_HELD: AtomicU64 = AtomicU64::new(0);
+static HEAP_CATCHUP_NONE: AtomicU64 = AtomicU64::new(0);
+static HEAP_CATCHUP_COPY: AtomicU64 = AtomicU64::new(0);
+static HEAP_CATCHUP_UNCHANGED: AtomicU64 = AtomicU64::new(0);
 static HEAP_WAIT_LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
 static HEAP_WAIT_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
@@ -558,6 +562,10 @@ fn maybe_log_heap_wait_stats(now: std::time::Instant) {
         mirror_ms = HEAP_CATCHUP_MIRROR_US.load(Ordering::Relaxed) as f64 / 1000.0,
         replace_ms = HEAP_CATCHUP_REPLACE_US.load(Ordering::Relaxed) as f64 / 1000.0,
         refresh_ms = HEAP_CATCHUP_REFRESH_US.load(Ordering::Relaxed) as f64 / 1000.0,
+        pick_held = HEAP_CATCHUP_HELD.load(Ordering::Relaxed),
+        pick_none = HEAP_CATCHUP_NONE.load(Ordering::Relaxed),
+        pick_copy = HEAP_CATCHUP_COPY.load(Ordering::Relaxed),
+        pick_unchanged = HEAP_CATCHUP_UNCHANGED.load(Ordering::Relaxed),
         "heap_wait: submit-side async heap pass breakdown"
     );
 }
@@ -915,6 +923,7 @@ fn heap_catch_up_for_submit(
 
     asks.clear();
     seen_only_held.clear();
+    let (mut n_held, mut n_none, mut n_copy, mut n_unchanged) = (0u64, 0u64, 0u64, 0u64);
     {
         let _replace_zone = larp_tracy::zone_fine!("heap_catchup: replace");
         let mut kept = larp_tracy::lock_mutex(&HEAP_PICKS, larp_tracy::location!("lock wait: HEAP_PICKS"));
@@ -922,12 +931,16 @@ fn heap_catch_up_for_submit(
             debug_assert!(!known_initialized || picks.passes > 0);
             for (&index, outcome) in slots.iter().zip(results.drain(..)) {
                 let SlotMirror::Replace { picked: now, retry } = outcome else {
+                    n_held += 1;
                     continue;
                 };
                 if retry {
                     picks.retry.push(index);
                 }
-                if let Some((shadow, from, to)) = now.as_ref().and_then(|p| p.copy.as_ref()) {
+                if now.is_none() {
+                    n_none += 1;
+                } else if let Some((shadow, from, to)) = now.as_ref().and_then(|p| p.copy.as_ref()) {
+                    n_copy += 1;
                     if shadow.only_held() {
                         if seen_only_held.insert(std::sync::Arc::as_ptr(shadow) as usize) {
                             asks.push((shadow.clone(), *from, *to));
@@ -936,9 +949,23 @@ fn heap_catch_up_for_submit(
                         asks.push((shadow.clone(), *from, *to));
                     }
                 }
-                picks.replace(index, now);
+                if picks.replace(index, now) {
+                    n_unchanged += 1;
+                }
             }
         }
+    }
+    if n_held != 0 {
+        HEAP_CATCHUP_HELD.fetch_add(n_held, Ordering::Relaxed);
+    }
+    if n_none != 0 {
+        HEAP_CATCHUP_NONE.fetch_add(n_none, Ordering::Relaxed);
+    }
+    if n_copy != 0 {
+        HEAP_CATCHUP_COPY.fetch_add(n_copy, Ordering::Relaxed);
+    }
+    if n_unchanged != 0 {
+        HEAP_CATCHUP_UNCHANGED.fetch_add(n_unchanged, Ordering::Relaxed);
     }
     let t_after_replace = std::time::Instant::now();
     HEAP_CATCHUP_REPLACE_US.fetch_add(
@@ -2296,10 +2323,10 @@ impl Picks {
     /// Replaces `slot`'s picked record, skipping all index mutations and
     /// `spans_cache` invalidation when the new record is identical to the old,
     /// and avoiding redundant `entry`/`watch` remove+insert when unchanged.
-    pub(super) fn replace(&mut self, slot: u32, next: Option<Picked>) {
+    pub(super) fn replace(&mut self, slot: u32, next: Option<Picked>) -> bool {
         match (self.slot_get(slot), &next) {
-            (None, None) => return,
-            (Some(old), Some(new)) if picked_eq(old, new) => return,
+            (None, None) => return true,
+            (Some(old), Some(new)) if picked_eq(old, new) => return true,
             (Some(_), Some(_)) => {
                 let new = next.unwrap();
                 let cell = self.slot_entry_mut(slot).unwrap();
@@ -2397,7 +2424,7 @@ impl Picks {
                         self.insert_span(&shadow, from, to);
                     }
                 }
-                return;
+                return false;
             }
             _ => {}
         }
@@ -2409,6 +2436,7 @@ impl Picks {
         if let Some(new) = next {
             self.put(slot, new);
         }
+        false
     }
 
     pub(super) fn remove_span(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, from: u64, to: u64) {
