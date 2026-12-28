@@ -804,6 +804,69 @@ pub(crate) fn effective_ui_pool_bytes_for_mode(
     }
 }
 
+/// Pure gate for AMD wide/4K (`>= 3840` px wide) Series X 2-plane UI default
+/// (`GH #78/#83`: RX 6700 XT hits `0x887A0006` at `0x3024000..0x66d1000` in 1-plane
+/// mode at `3840x2160` and `3840x1200`, while 2-plane passes at `3840x1200`,
+/// `3840x2160`, and `3840x2400`).
+pub(crate) fn amd_wide_2plane_needed((w, _h): (u32, u32), is_amd: bool) -> bool {
+    is_amd && w >= 3840
+}
+
+#[cfg(windows)]
+fn primary_gpu_is_amd() -> bool {
+    static IS_AMD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_AMD.get_or_init(|| {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+        const AMD_VENDOR_ID: u32 = 0x1002;
+        // SAFETY: standard COM factory creation with no preconditions.
+        let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+            return false;
+        };
+        let wanted = std::env::var("LARP_ADAPTER")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let wanted_index = wanted.as_deref().and_then(|s| s.parse::<u32>().ok());
+        let wanted_sub = wanted
+            .as_deref()
+            .filter(|s| s.parse::<u32>().is_err())
+            .map(str::to_ascii_lowercase);
+        let mut best: Option<(u64, bool)> = None;
+        for index in 0..32u32 {
+            // SAFETY: valid `IDXGIFactory1`.
+            let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
+                break;
+            };
+            // SAFETY: valid `IDXGIAdapter1`.
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            let is_amd = desc.VendorId == AMD_VENDOR_ID;
+            if wanted_index == Some(index) {
+                return is_amd;
+            }
+            let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..end]);
+            if wanted_sub.as_deref().is_some_and(|sub| name.to_ascii_lowercase().contains(sub)) {
+                return is_amd;
+            }
+            let vram = desc.DedicatedVideoMemory as u64;
+            if best.is_none_or(|(best_vram, _)| vram > best_vram) {
+                best = Some((vram, is_amd));
+            }
+        }
+        best.is_some_and(|(_, is_amd)| is_amd)
+    })
+}
+
+#[cfg(not(windows))]
+fn primary_gpu_is_amd() -> bool {
+    false
+}
+
 /// Pure trigger predicate for forcing RAGE's 2-plane UI switch (`[rsi+0x638]=1`)
 /// on 16:9 Series X runs (`LARP_NATIVE_2PLANE=0` kill-switch overrides all).
 pub(crate) fn two_plane_ui_requested(
@@ -813,8 +876,9 @@ pub(crate) fn two_plane_ui_requested(
     fg: bool,
     frame_warp: bool,
     uw_plane: bool,
+    amd_wide_2plane: bool,
 ) -> bool {
-    native_2plane && (hdr || sm86_hud || fg || frame_warp || uw_plane)
+    native_2plane && (hdr || sm86_hud || fg || frame_warp || uw_plane || amd_wide_2plane)
 }
 
 fn env_truthy(name: &str) -> bool {
@@ -863,7 +927,15 @@ fn two_plane_ui_pool_needed((w, h): (u32, u32)) -> bool {
         == crate::letterbox::UwMapMode::Plane
         && crate::letterbox::uw_map_plane_size((w, h), true, true, false, crate::letterbox::UwMapMode::Plane)
             .is_some();
-    two_plane_ui_requested(native_2plane, hdr, sm86_hud, fg, frame_warp, uw_plane)
+    let amd_wide_2plane = amd_wide_2plane_needed((w, h), primary_gpu_is_amd());
+    if native_2plane && amd_wide_2plane {
+        tracing::info!(
+            width = w,
+            height = h,
+            "hook: AMD wide/4K (>=3840px) defaulting to 2-plane UI to avoid 1-plane 0x887A0006 (GH #78/#83; LARP_NATIVE_2PLANE=0 disables)"
+        );
+    }
+    two_plane_ui_requested(native_2plane, hdr, sm86_hud, fg, frame_warp, uw_plane, amd_wide_2plane)
 }
 
 /// Ensures default Series X `3840x2160` runs (when `requested_resolution()` is `None`
@@ -971,7 +1043,11 @@ fn ui_pool_for_resolution_with_size(
             relax_slack_check();
             if two_plane_active {
                 // Fail-closed: only force `+0x638 = 1` after the 2-plane UI pool patch succeeds.
-                let _ = install_two_plane_ui_cave(blake3_hex, base, (3840, 2160), image_size);
+                if install_two_plane_ui_cave(blake3_hex, base, (3840, 2160), image_size)
+                    && (w, h) == (3840, 2160)
+                {
+                    larp_hle::settings::set_force_two_plane_ui_4k(true);
+                }
             }
             larp_hle::dlss::render_pools_ready(w, h);
             tracing::info!(
@@ -1052,14 +1128,21 @@ mod ui_pool_tests {
         let next = i64::from(SETTINGS_CAVE) + cave.len() as i64;
         assert_eq!(next + i64::from(rel), i64::from(super::SETTINGS_COPY) + super::SETTINGS_COPY_LEN as i64);
 
-        // Trigger predicate activates for HDR, SM86 HUD, FG, Frame Warp, or UW plane; kill-switch disables all.
-        assert!(!super::two_plane_ui_requested(true, false, false, false, false, false));
-        assert!(super::two_plane_ui_requested(true, true, false, false, false, false));
-        assert!(super::two_plane_ui_requested(true, false, true, false, false, false));
-        assert!(super::two_plane_ui_requested(true, false, false, true, false, false));
-        assert!(super::two_plane_ui_requested(true, false, false, false, true, false));
-        assert!(super::two_plane_ui_requested(true, false, false, false, false, true));
-        assert!(!super::two_plane_ui_requested(false, true, true, true, true, true));
+        // Trigger predicate activates for HDR, SM86 HUD, FG, Frame Warp, UW plane, or AMD >=3840px; kill-switch disables all.
+        assert!(!super::two_plane_ui_requested(true, false, false, false, false, false, false));
+        assert!(super::two_plane_ui_requested(true, true, false, false, false, false, false));
+        assert!(super::two_plane_ui_requested(true, false, true, false, false, false, false));
+        assert!(super::two_plane_ui_requested(true, false, false, true, false, false, false));
+        assert!(super::two_plane_ui_requested(true, false, false, false, true, false, false));
+        assert!(super::two_plane_ui_requested(true, false, false, false, false, true, false));
+        assert!(super::two_plane_ui_requested(true, false, false, false, false, false, true));
+        assert!(!super::two_plane_ui_requested(false, true, true, true, true, true, true));
+
+        assert!(super::amd_wide_2plane_needed((3840, 2160), true));
+        assert!(super::amd_wide_2plane_needed((3840, 1200), true));
+        assert!(!super::amd_wide_2plane_needed((2560, 1440), true));
+        assert!(!super::amd_wide_2plane_needed((3200, 1800), true));
+        assert!(!super::amd_wide_2plane_needed((3840, 2160), false));
     }
 
     #[test]

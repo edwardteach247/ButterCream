@@ -1700,6 +1700,19 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
     }
 }
 
+static FORCE_TWO_PLANE_UI_4K: AtomicBool = AtomicBool::new(false);
+
+/// Records that the 128 MiB 2-plane UI pool and `SETTINGS_CAVE` (`+0x638 = 1`)
+/// are installed for `3840x2160`, so `put(Target::OutputSize)` keeps `+0x638 = 1`
+/// instead of resetting it to `0` (`GH #78/#83` RX 6700 XT 1-plane `0x887A0006`).
+pub fn set_force_two_plane_ui_4k(on: bool) {
+    FORCE_TWO_PLANE_UI_4K.store(on, Ordering::Release);
+}
+
+fn output_size_two_plane_flag((w, h): (u32, u32), force_4k: bool) -> bool {
+    (w, h) != (3840, 2160) || force_4k
+}
+
 /// Puts an option's value into a settings block; nothing for one of the
 /// layer's own options.
 ///
@@ -1721,8 +1734,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 // the title's legacy 4K UI layout flag (+0x638) and size (+0x63C/+0x640) so
                 // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
                 // At 4K explicitly turn the separate UI plane off so Series S at 4K matches the
-                // 64 MiB two-buffer pool instead of asserting at +0x247AF2D.
-                if (w, h) == (3840, 2160) {
+                // 64 MiB two-buffer pool instead of asserting at +0x247AF2D, unless the 128 MiB
+                // 2-plane UI pool + cave were installed for Series X 4K (HDR/FG/Warp/AMD >=3840px).
+                if !output_size_two_plane_flag((w, h), FORCE_TWO_PLANE_UI_4K.load(Ordering::Acquire)) {
                     write(block, 0x638, Kind::Bool, 0.0);
                 } else {
                     write(block, 0x638, Kind::Bool, 1.0);
@@ -3314,5 +3328,14 @@ mod floor_tests {
         assert_eq!(super::tex_upgrade_step(0, 12 * GIB, t12 * 76 / 100, t12), 0);
         assert_eq!(super::tex_upgrade_step(10, 12 * GIB, t12 * 79 / 100, t12), 10);
         assert_eq!(super::tex_upgrade_step(10, 12 * GIB, t12 * 80 / 100, t12), 0);
+    }
+
+    #[test]
+    fn output_size_two_plane_flag_preserves_forced_4k_two_plane() {
+        assert!(!super::output_size_two_plane_flag((3840, 2160), false));
+        assert!(super::output_size_two_plane_flag((3840, 2160), true));
+        assert!(super::output_size_two_plane_flag((3840, 1200), false));
+        assert!(super::output_size_two_plane_flag((2560, 1440), false));
+        assert!(super::output_size_two_plane_flag((1920, 1080), false));
     }
 }
