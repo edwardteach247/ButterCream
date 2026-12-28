@@ -3863,11 +3863,11 @@ mod tests {
 
     #[test]
     fn phase15_row_scan_arms_only_when_enabled_alongside_lighting() {
-        let base = 0x1_0000_0000usize;
-        let light_fn = resolve_rva(base, rvadb::apps::SUBRENDER_LIGHTING_ENTRY_RVA);
+        let fake_img = 0x1_0000_0000usize;
+        let light_fn = resolve_rva(fake_img, rvadb::apps::SUBRENDER_LIGHTING_ENTRY_RVA);
         let mut p15 = RagePhase {
             dep_sem: 0,
-            fn_ptr: base + 0x1234,
+            fn_ptr: fake_img.wrapping_add(0x1234),
             this_ptr: 0,
             arg_u32: 0,
             phase_id: PHASE_ID_15,
@@ -3897,14 +3897,14 @@ mod tests {
         put_usize(&mut list, 0x50 + 8, light_addr);
         put_usize(&mut list, 0x50 + 16, p15_addr);
 
-        assert_eq!(unsafe { count_phase15_for_lighting_row(list.as_ptr() as usize, base) }, 1);
+        assert_eq!(unsafe { count_phase15_for_lighting_row(list.as_ptr() as usize, fake_img) }, 1);
         // Disabled Phase 15 (`0x8000_0000`) must not arm the fence.
         flags[PHASE_ID_15 as usize] = 0x8000_0000;
-        assert_eq!(unsafe { count_phase15_for_lighting_row(list.as_ptr() as usize, base) }, 0);
+        assert_eq!(unsafe { count_phase15_for_lighting_row(list.as_ptr() as usize, fake_img) }, 0);
         // Enabled Phase 15 without lighting must not arm the fence.
         flags[PHASE_ID_15 as usize] = 0;
         put_u32(&mut list, 0x458, 1);
         put_usize(&mut list, 0x50 + 8, p15_addr);
-        assert_eq!(unsafe { count_phase15_for_lighting_row(list.as_ptr() as usize, base) }, 0);
+        assert_eq!(unsafe { count_phase15_for_lighting_row(list.as_ptr() as usize, fake_img) }, 0);
     }
 }
