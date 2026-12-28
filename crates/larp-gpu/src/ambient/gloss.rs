@@ -207,6 +207,14 @@ pub(crate) fn record(
         frame_tag,
         u32::from(stencil.is_some()),
     ];
+    crate::cardzones::own(
+        list,
+        if stencil.is_some() {
+            "layer: RT-off gloss cache"
+        } else {
+            "layer: RT-off gloss clamp"
+        },
+    );
     crate::barriers::compute_uav_sync(list);
     // Live descriptors from this dispatch, persistent buffers. The smooth
     // path never loads t1, and cache-only rough passes never touch u0; bind valid
@@ -229,6 +237,7 @@ pub(crate) fn record(
         rec.refresh();
     }
     if run_clamp && target.is_some() {
+        crate::cardzones::own(list, "layer: RT-off gloss clamp");
         rec.set_pipeline_state(&p.clamp);
         rec.dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         crate::barriers::compute_uav_sync(list);

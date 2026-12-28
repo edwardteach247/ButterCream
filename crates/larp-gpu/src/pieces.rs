@@ -157,7 +157,9 @@ fn held_fit_enabled() -> bool {
     }
     let compact = crate::compact::chunks_explicit_on();
     let env = std::env::var("LARP_PIECES_HELD_FIT").ok();
-    if crate::cardmem::cached_figures().is_none() && crate::host::host_if_initialized().is_none() {
+    let cached = crate::cardmem::cached_figures();
+    let host_ready = crate::host::host_if_initialized().is_some();
+    if !host_ready || cached.or_else(crate::cardmem::figures).is_none_or(|f| f.budget == 0) {
         return decide_held_fit(env.as_deref(), compact);
     }
     *ON.get_or_init(|| {
