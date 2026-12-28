@@ -1328,15 +1328,27 @@ fn light_atlas_ptfx_disabled(raw: Option<&std::ffi::OsStr>) -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
+fn low_light_history_disabled(raw: Option<&std::ffi::OsStr>) -> bool {
+    raw.and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 fn emit_rules_stamp_with_inputs(exe_dir: Option<&Path>, tune_env: Option<&std::ffi::OsStr>) -> Option<[u8; 32]> {
     let light_atlas_env = std::env::var_os("LARP_W3_LIGHT_ATLAS_PTFX");
-    emit_rules_stamp_with_env(exe_dir, tune_env, light_atlas_env.as_deref())
+    let low_light_env = std::env::var_os("LARP_LOW_LIGHT_HISTORY");
+    emit_rules_stamp_with_env(
+        exe_dir,
+        tune_env,
+        light_atlas_env.as_deref(),
+        low_light_env.as_deref(),
+    )
 }
 
 fn emit_rules_stamp_with_env(
     exe_dir: Option<&Path>,
     tune_env: Option<&std::ffi::OsStr>,
     light_atlas_env: Option<&std::ffi::OsStr>,
+    low_light_env: Option<&std::ffi::OsStr>,
 ) -> Option<[u8; 32]> {
     let mut h = blake3::Hasher::new();
     h.update(&RULES_IDX_SCHEMA.to_le_bytes());
@@ -1381,6 +1393,9 @@ fn emit_rules_stamp_with_env(
     }
     if light_atlas_ptfx_disabled(light_atlas_env) {
         h.update(b"LARP_W3_LIGHT_ATLAS_PTFX=0\0");
+    }
+    if low_light_history_disabled(low_light_env) {
+        h.update(b"LARP_LOW_LIGHT_HISTORY=0\0");
     }
     if tune_json_disabled(tune_env) {
         h.update(b"LARP_SHADER_TUNE_JSON=off\0");
@@ -2577,21 +2592,42 @@ mod tests {
 
     #[test]
     fn emit_rules_stamp_tracks_light_atlas_ptfx_kill_switch() {
-        let base = emit_rules_stamp_with_env(None, None, None).unwrap();
+        let base = emit_rules_stamp_with_env(None, None, None, None).unwrap();
         for on in ["", "1", "true", "on", "yes"] {
             assert_eq!(
-                emit_rules_stamp_with_env(None, None, Some(std::ffi::OsStr::new(on))).unwrap(),
+                emit_rules_stamp_with_env(None, None, Some(std::ffi::OsStr::new(on)), None).unwrap(),
                 base,
                 "enabled/unset value {on:?} must preserve baseline emit_rules_stamp"
             );
         }
-        let off = emit_rules_stamp_with_env(None, None, Some(std::ffi::OsStr::new("0"))).unwrap();
+        let off = emit_rules_stamp_with_env(None, None, Some(std::ffi::OsStr::new("0")), None).unwrap();
         assert_ne!(off, base, "LARP_W3_LIGHT_ATLAS_PTFX=0 must refresh created-rules.idx");
         for v in [" 0 ", "false", "OFF", "no"] {
             assert_eq!(
-                emit_rules_stamp_with_env(None, None, Some(std::ffi::OsStr::new(v))).unwrap(),
+                emit_rules_stamp_with_env(None, None, Some(std::ffi::OsStr::new(v)), None).unwrap(),
                 off,
                 "disabled value {v:?} must match LARP_W3_LIGHT_ATLAS_PTFX=0 stamp"
+            );
+        }
+    }
+
+    #[test]
+    fn emit_rules_stamp_tracks_low_light_history_kill_switch() {
+        let base = emit_rules_stamp_with_env(None, None, None, None).unwrap();
+        for on in ["", "1", "true", "on", "yes"] {
+            assert_eq!(
+                emit_rules_stamp_with_env(None, None, None, Some(std::ffi::OsStr::new(on))).unwrap(),
+                base,
+                "enabled/unset value {on:?} must preserve baseline emit_rules_stamp"
+            );
+        }
+        let off = emit_rules_stamp_with_env(None, None, None, Some(std::ffi::OsStr::new("0"))).unwrap();
+        assert_ne!(off, base, "LARP_LOW_LIGHT_HISTORY=0 must refresh created-rules.idx");
+        for v in [" 0 ", "false", "OFF", "no"] {
+            assert_eq!(
+                emit_rules_stamp_with_env(None, None, None, Some(std::ffi::OsStr::new(v))).unwrap(),
+                off,
+                "disabled value {v:?} must match LARP_LOW_LIGHT_HISTORY=0 stamp"
             );
         }
     }
