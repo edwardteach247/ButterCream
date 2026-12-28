@@ -224,8 +224,140 @@ fn wrap_start_async_thread(dll: &str, name: &str, address: usize) -> usize {
     start_async_thread as *const () as usize
 }
 
+/// Limited-range broadcast black (BT.709 Y=16, Cr/Cb=128). Zeroed chroma
+/// planes decode to bright green when a movie fails to unpack or is primed
+/// before its first decoded frame (`20-tequila 3efb515e`, GPL-3.0-or-later).
+const BLACK_Y: u8 = 0x10;
+const BLACK_CHROMA: u8 = 0x80;
+
+/// `BINKPLANE`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct BinkPlane {
+    buffer: usize,
+    /// Non-zero when the movie allocates this plane.
+    allocate: u32,
+    pitch: u32,
+}
+
+/// `BINKFRAMEBUFFERS`: up to three sets of Y, Cr, Cb, alpha, and HDR planes.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct BinkFrameBuffers {
+    sets: u32,
+    y_size: [u32; 2],
+    chroma_size: [u32; 2],
+    _current: u32,
+    planes: [[BinkPlane; 5]; 3],
+}
+const _: () = assert!(std::mem::offset_of!(BinkFrameBuffers, planes) == 0x18);
+const _: () = assert!(size_of::<BinkFrameBuffers>() == 0x108);
+
+/// Original `BinkRegisterFrameBuffers` address (0 until bound).
+static REGISTER_FRAME_BUFFERS_ORIG: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns validated `(address, byte_len, fill_value)` plane fills for broadcast
+/// black initialization, or `None` if movie dimensions, set count, buffer
+/// pointer, or pitch fail sanity checks.
+///
+/// # Safety
+/// `movie` and `buffers` must be null or point to readable `Movie` and
+/// `BinkFrameBuffers` structs as passed to `BinkRegisterFrameBuffers`.
+unsafe fn black_fill_planes(
+    movie: *const Movie,
+    buffers: *const BinkFrameBuffers,
+) -> Option<Vec<(usize, usize, u8)>> {
+    if movie.is_null() || buffers.is_null() {
+        return None;
+    }
+    // SAFETY: caller contract; unaligned reads handle arbitrary caller alignment.
+    let (movie, given) = unsafe { (movie.read_unaligned(), buffers.read_unaligned()) };
+    let near = |actual: u32, wanted: u32| (wanted..=wanted.saturating_add(256)).contains(&actual);
+    let half = |size: u32| (size / 2).max(1);
+    let valid = (1..=8192).contains(&movie.width)
+        && (1..=8192).contains(&movie.height)
+        && (1..=given.planes.len() as u32).contains(&given.sets)
+        && near(given.y_size[0], movie.width)
+        && near(given.y_size[1], movie.height)
+        && near(given.chroma_size[0], half(movie.width))
+        && near(given.chroma_size[1], half(movie.height));
+    if !valid {
+        return None;
+    }
+    let mut out = Vec::new();
+    for set in &given.planes[..given.sets as usize] {
+        for (plane, [width, height], fill) in [
+            (set[0], given.y_size, BLACK_Y),
+            (set[1], given.chroma_size, BLACK_CHROMA),
+            (set[2], given.chroma_size, BLACK_CHROMA),
+        ] {
+            if plane.allocate == 0 || plane.buffer == 0 {
+                continue;
+            }
+            // Reject null-page pointers and unexpected row pitches (small planes pad to 256 B).
+            let max_pitch = width.saturating_mul(4).max(width.saturating_add(256));
+            if plane.buffer < 0x1_0000 || !(width..=max_pitch).contains(&plane.pitch) {
+                return None;
+            }
+            let bytes = (plane.pitch as usize).checked_mul(height as usize)?;
+            if bytes == 0 || plane.buffer.checked_add(bytes).is_none() {
+                return None;
+            }
+            out.push((plane.buffer, bytes, fill));
+        }
+    }
+    Some(out)
+}
+
+/// Default-ON `BinkRegisterFrameBuffers` wrapper: initializes Y=0x10 and
+/// Cr/Cb=0x80 before handing buffers to the Bink DLL so undecoded frames stay
+/// black rather than green (`20-tequila 3efb515e`, zero env flags).
+extern "system" fn register_frame_buffers(
+    movie: *mut Movie,
+    buffers: *mut BinkFrameBuffers,
+    c: usize,
+    d: usize,
+) -> usize {
+    // SAFETY: validated planes belong to the title for this call and have not been decoded into yet.
+    unsafe {
+        if let Some(fills) = black_fill_planes(movie, buffers) {
+            for (addr, bytes, value) in fills {
+                std::ptr::write_bytes(addr as *mut u8, value, bytes);
+            }
+        }
+    }
+    let orig = REGISTER_FRAME_BUFFERS_ORIG.load(Ordering::Acquire);
+    if orig == 0 {
+        return 0;
+    }
+    // SAFETY: `orig` is the bound `BinkRegisterFrameBuffers` export (2 args; `c`/`d` preserved).
+    let f: extern "system" fn(*mut Movie, *mut BinkFrameBuffers, usize, usize) -> usize =
+        unsafe { std::mem::transmute(orig) };
+    f(movie, buffers, c, d)
+}
+
+fn wrap_register_frame_buffers(dll: &str, name: &str, address: usize) -> usize {
+    if !is_bink_dll(dll) || address == 0 || name != "BinkRegisterFrameBuffers" {
+        return address;
+    }
+    let first = REGISTER_FRAME_BUFFERS_ORIG.compare_exchange(
+        0,
+        address,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+    if first.is_err_and(|bound| bound != address) {
+        tracing::warn!(dll, name, "a second Bink DLL: broadcast-black fill skipped");
+        return address;
+    }
+    tracing::info!(dll, "bink: wrapped BinkRegisterFrameBuffers for default-ON broadcast-black fill");
+    register_frame_buffers as *const () as usize
+}
+
 /// The address an import of `dll!name` found at `address` is bound to:
-/// a wrapper when movies are skipped or when placing Bink2 async threads.
+/// always wraps `BinkStartAsyncThread` (Tier-2 decode placement) and
+/// `BinkRegisterFrameBuffers` (default-ON broadcast-black fill), plus playback
+/// exports when `LARP_SKIP_BINK`/`LARP_SKIP_INTRO` asks for it.
 pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
     static FROM_ENV: OnceLock<Mode> = OnceLock::new();
     let mode = *FROM_ENV.get_or_init(|| {
@@ -240,6 +372,9 @@ pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
     });
     if name == "BinkStartAsyncThread" {
         return wrap_start_async_thread(dll, name, address);
+    }
+    if name == "BinkRegisterFrameBuffers" {
+        return wrap_register_frame_buffers(dll, name, address);
     }
     wrap_with(mode, dll, name, address)
 }
@@ -778,5 +913,84 @@ mod tests {
         // Late poll resets without accumulating negative debt.
         assert_eq!(pace_step(&mut next, iv, t0 + Duration::from_secs(2)), None);
         assert_eq!(next, Some(t0 + Duration::from_secs(2) + iv));
+    }
+
+    extern "system" fn dll_register_buffers(
+        _: *mut Movie,
+        buffers: *mut BinkFrameBuffers,
+        c: usize,
+        d: usize,
+    ) -> usize {
+        (buffers as usize).wrapping_add(c).wrapping_add(d)
+    }
+
+    #[test]
+    fn register_frame_buffers_fills_broadcast_black_and_rejects_bad_layouts() {
+        // BT.709 limited-range math: zeroed planes turn bright green, 0x10/0x80/0x80 is black.
+        let bt709 = |y: u8, cr: u8, cb: u8| {
+            let (y, cr, cb) = (
+                1.164 * (f32::from(y) - 16.0),
+                f32::from(cr) - 128.0,
+                f32::from(cb) - 128.0,
+            );
+            [y + 1.793 * cr, y - 0.213 * cb - 0.533 * cr, y + 2.112 * cb]
+                .map(|v| v.clamp(0.0, 255.0) as u8)
+        };
+        let [r, g, b] = bt709(0, 0, 0);
+        assert!(r == 0 && g > 70 && b == 0, "expected green for zeros, got ({r}, {g}, {b})");
+        assert_eq!(bt709(BLACK_Y, BLACK_CHROMA, BLACK_CHROMA), [0, 0, 0]);
+
+        // Unconditional default-ON wrapping on Bink DLLs only; second DLL keeps its export.
+        let orig = dll_register_buffers as *const () as usize;
+        assert_eq!(wrap("other.dll", "BinkRegisterFrameBuffers", orig), orig);
+        let wrapped_addr = wrap("Bink2Scarlett.dll", "BinkRegisterFrameBuffers", orig);
+        assert_eq!(wrapped_addr, register_frame_buffers as *const () as usize);
+        assert_eq!(wrap("bink2other.dll", "BinkRegisterFrameBuffers", 0x9999_0000), 0x9999_0000);
+
+        let mut y_buf = vec![0u8; 256 * 8];
+        let mut cr_buf = vec![0u8; 256 * 4];
+        let mut cb_buf = vec![0u8; 256 * 4];
+        let mut a_buf = vec![0x55u8; 256 * 8];
+        let mut m = movie(10, 0);
+        m.width = 16;
+        m.height = 8;
+        let mut fb = BinkFrameBuffers {
+            sets: 1,
+            y_size: [16, 8],
+            chroma_size: [8, 4],
+            _current: 0,
+            planes: [[BinkPlane::default(); 5]; 3],
+        };
+        fb.planes[0][0] = BinkPlane { buffer: y_buf.as_mut_ptr() as usize, allocate: 1, pitch: 256 };
+        fb.planes[0][1] = BinkPlane { buffer: cr_buf.as_mut_ptr() as usize, allocate: 1, pitch: 256 };
+        fb.planes[0][2] = BinkPlane { buffer: cb_buf.as_mut_ptr() as usize, allocate: 1, pitch: 256 };
+        fb.planes[0][3] = BinkPlane { buffer: a_buf.as_mut_ptr() as usize, allocate: 1, pitch: 256 };
+
+        // SAFETY: valid test structs and heap buffers.
+        let ret = unsafe {
+            let f: extern "system" fn(*mut Movie, *mut BinkFrameBuffers, usize, usize) -> usize =
+                std::mem::transmute(wrapped_addr);
+            f(&mut *m, &mut fb, 3, 4)
+        };
+        assert_eq!(ret, (&raw mut fb as usize).wrapping_add(7));
+        assert!(y_buf.iter().all(|&v| v == BLACK_Y));
+        assert!(cr_buf.iter().all(|&v| v == BLACK_CHROMA));
+        assert!(cb_buf.iter().all(|&v| v == BLACK_CHROMA));
+        assert!(a_buf.iter().all(|&v| v == 0x55), "alpha plane must remain untouched");
+
+        // Reject invalid dimensions, set counts, low pointers, and bad pitch.
+        unsafe {
+            assert!(black_fill_planes(std::ptr::null(), &fb).is_none());
+            assert!(black_fill_planes(&*m, std::ptr::null()).is_none());
+            let mut bad_sets = fb;
+            bad_sets.sets = 4;
+            assert!(black_fill_planes(&*m, &bad_sets).is_none());
+            let mut bad_ptr = fb;
+            bad_ptr.planes[0][0].buffer = 0x1000;
+            assert!(black_fill_planes(&*m, &bad_ptr).is_none());
+            let mut bad_pitch = fb;
+            bad_pitch.planes[0][0].pitch = 8;
+            assert!(black_fill_planes(&*m, &bad_pitch).is_none());
+        }
     }
 }
