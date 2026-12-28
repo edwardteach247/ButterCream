@@ -1279,7 +1279,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 }
                 // Sanitize HDR colour (NaN/Inf + 4-neighbor firefly clamp) and motion vectors
                 // (signed non-finite -> 0) before both `fsr_reactive::generate` and FSR dispatch
-                // (`LARP_FSR_SANITIZE=0` disables). Keep `host[0]` as the reactive-mask key.
+                // (`LARP_FSR_SANITIZE=0` disables). Prefers zero-VRAM in-place UAV sanitization
+                // when supported; keeps `host[0]` as the reactive-mask key.
                 let mut sanitized_color: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> = None;
                 let mut dering_src_state = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES(
                     legacy_state(d.resources[0].state) as i32,
@@ -1288,7 +1289,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     && let Some(color_tex) = host[0]
                 {
                     let src_state = dering_src_state;
-                    if let Some(clean_color) =
+                    if let Some(sanitize::Output::Copy(clean_color)) =
                         sanitize::record(list, color_tex, src_state, sanitize::Kind::Color, title.render)
                     {
                         d.resources[0] = ffx::resource(&clean_color, ffx::STATE_PIXEL_COMPUTE_READ);
@@ -1305,7 +1306,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     let src_state = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES(
                         legacy_state(d.resources[MOTION_VECTORS].state) as i32,
                     );
-                    if let Some(clean_mv) =
+                    if let Some(sanitize::Output::Copy(clean_mv)) =
                         sanitize::record(list, mv_tex, src_state, sanitize::Kind::Vectors, mv_area)
                     {
                         d.resources[MOTION_VECTORS] = ffx::resource(&clean_mv, ffx::STATE_PIXEL_COMPUTE_READ);
@@ -1468,7 +1469,11 @@ pub(crate) fn report(frames: f64) -> String {
 /// clamp, hue-preserving cap at `SANITIZE_HDR_CAP`, border zeroed with alpha 1) and float
 /// motion vectors (signed non-finite -> 0, border zeroed) before `fsr_reactive` and FSR
 /// dispatch. Uses a host-serialized root signature and bitwise IEEE-754 exponent checks
-/// for Wine/vkd3d-shader compatibility. `LARP_FSR_SANITIZE=0` disables.
+/// for Wine/vkd3d-shader compatibility. Prefers zero-VRAM in-place UAV sanitization
+/// (skipping stores on clean pixels; intra-tile `groupshared` 8x8 neighbor cache for
+/// race-free colour repairs) and falls back to a pooled out-of-place copy when the input
+/// texture lacks `ALLOW_UNORDERED_ACCESS` or typed UAV load+store support.
+/// `LARP_FSR_SANITIZE=0` disables.
 mod sanitize {
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
     use std::sync::{Mutex, OnceLock};
@@ -1489,6 +1494,168 @@ mod sanitize {
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
     );
     const CARD_SANITIZE: &str = "layer: FSR sanitize";
+
+    pub(super) enum Output {
+        InPlace,
+        Copy(ID3D12Resource),
+    }
+
+    const SOURCE_INPLACE_COLOR: &str = r#"
+RWTexture2D<float4> dst : register(u0);
+cbuffer Extent : register(b0) {
+    uint width;
+    uint height;
+    uint tex_w;
+    uint tex_h;
+    float hdr_cap;
+    uint mode;
+};
+
+groupshared float3 tile[8][8];
+
+bool is_nonfinite_f32(float v) {
+    return (asuint(v) & 0x7F800000u) == 0x7F800000u;
+}
+
+bool is_nonfinite_rgb(float3 rgb) {
+    uint3 b = asuint(rgb);
+    return any((b & 0x7F800000u) == 0x7F800000u);
+}
+
+bool is_firefly_rgb(float3 rgb, float cap) {
+    if (is_nonfinite_rgb(rgb)) return true;
+    float mx = max(rgb.x, max(rgb.y, rgb.z));
+    float mn = max(0.0, min(rgb.x, min(rgb.y, rgb.z)));
+    if (mx > 1024.0) return true;
+    if (mx > cap && mx > mn * 8.0 + 16.0) return true;
+    return false;
+}
+
+float3 clamp_hdr(float3 rgb, float cap) {
+    rgb = max(rgb, 0.0.xxx);
+    float mx = max(rgb.x, max(rgb.y, rgb.z));
+    if (mx > cap) {
+        rgb *= (cap / mx);
+    }
+    return rgb;
+}
+
+[numthreads(8, 8, 1)]
+void larp_fsr_sanitize_color_inplace(uint3 id : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID) {
+    bool in_tex = id.x < tex_w && id.y < tex_h;
+    bool in_area = id.x < width && id.y < height;
+    float4 c = float4(0.0, 0.0, 0.0, 1.0);
+    if (in_tex) {
+        c = dst[id.xy];
+    }
+    // Always store into groupshared and sync across the whole threadgroup before returning
+    // on non-multiple-of-8 edges so `GroupMemoryBarrierWithGroupSync` stays uniform.
+    tile[gt.y][gt.x] = c.xyz;
+    GroupMemoryBarrierWithGroupSync();
+    if (!in_tex) return;
+    if (!in_area) {
+        if (any(asuint(c) != asuint(float4(0.0, 0.0, 0.0, 1.0)))) {
+            dst[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        }
+        return;
+    }
+    bool nonfin = is_nonfinite_rgb(c.xyz);
+    bool neg = any(c.xyz < 0.0.xxx);
+    bool over_cap = max(c.x, max(c.y, c.z)) > hdr_cap;
+    bool a_dirty = is_nonfinite_f32(c.w) || c.w < 0.0 || c.w > 1.0;
+    if (!nonfin && !neg && !over_cap && !a_dirty) return;
+    float a = is_nonfinite_f32(c.w) ? 1.0 : clamp(c.w, 0.0, 1.0);
+    float3 rgb;
+    if (nonfin || is_firefly_rgb(c.xyz, hdr_cap)) {
+        float3 sum = 0.0.xxx;
+        float cnt = 0.0;
+        float avail = 0.0;
+        int2 lp = int2(gt.xy);
+        int2 p = int2(id.xy);
+        int2 offs[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+        [unroll]
+        for (int i = 0; i < 4; ++i) {
+            int2 np = lp + offs[i];
+            int2 gp = p + offs[i];
+            if (np.x >= 0 && np.x < 8 && np.y >= 0 && np.y < 8
+                && gp.x >= 0 && gp.y >= 0 && uint(gp.x) < width && uint(gp.y) < height) {
+                avail += 1.0;
+                float3 n = tile[np.y][np.x];
+                if (!is_firefly_rgb(n, hdr_cap)) {
+                    sum += clamp_hdr(n, hdr_cap);
+                    cnt += 1.0;
+                }
+            }
+        }
+        if (nonfin) {
+            if (cnt > 0.0) {
+                rgb = sum / cnt;
+            } else {
+                float3 fsum = 0.0.xxx;
+                float fcnt = 0.0;
+                [unroll]
+                for (int i = 0; i < 4; ++i) {
+                    int2 np = lp + offs[i];
+                    int2 gp = p + offs[i];
+                    if (np.x >= 0 && np.x < 8 && np.y >= 0 && np.y < 8
+                        && gp.x >= 0 && gp.y >= 0 && uint(gp.x) < width && uint(gp.y) < height) {
+                        float3 n = tile[np.y][np.x];
+                        if (!is_nonfinite_rgb(n)) {
+                            fsum += clamp_hdr(n, hdr_cap);
+                            fcnt += 1.0;
+                        }
+                    }
+                }
+                rgb = (fcnt > 0.0) ? (fsum / fcnt) : 0.0.xxx;
+            }
+        } else if (cnt >= max(2.0, avail - 1.0)) {
+            rgb = sum / cnt;
+        } else {
+            rgb = clamp_hdr(c.xyz, hdr_cap);
+        }
+    } else {
+        rgb = clamp_hdr(c.xyz, hdr_cap);
+    }
+    dst[id.xy] = float4(rgb, a);
+}
+"#;
+
+    const SOURCE_INPLACE_MV: &str = r#"
+RWTexture2D<float4> dst : register(u0);
+cbuffer Extent : register(b0) {
+    uint width;
+    uint height;
+    uint tex_w;
+    uint tex_h;
+    float hdr_cap;
+    uint mode;
+};
+
+bool is_nonfinite_f32(float v) {
+    return (asuint(v) & 0x7F800000u) == 0x7F800000u;
+}
+
+float clean_mv(float v) {
+    return is_nonfinite_f32(v) ? 0.0 : v;
+}
+
+[numthreads(8, 8, 1)]
+void larp_fsr_sanitize_mv_inplace(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= tex_w || id.y >= tex_h) return;
+    float4 c = dst[id.xy];
+    if (id.x >= width || id.y >= height) {
+        if (any(asuint(c.xy) != uint2(0u, 0u))) {
+            dst[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        }
+        return;
+    }
+    if (!is_nonfinite_f32(c.x) && !is_nonfinite_f32(c.y)
+        && !is_nonfinite_f32(c.z) && !is_nonfinite_f32(c.w)) {
+        return;
+    }
+    dst[id.xy] = float4(clean_mv(c.x), clean_mv(c.y), clean_mv(c.z), clean_mv(c.w));
+}
+"#;
 
     const SOURCE: &str = r#"
 Texture2D<float4> src : register(t0);
@@ -1692,6 +1859,32 @@ void larp_fsr_sanitize(uint3 id : SV_DispatchThreadID) {
         ]
     }
 
+    fn inplace_ranges() -> [D3D12_DESCRIPTOR_RANGE; 1] {
+        [D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 0,
+        }]
+    }
+
+    fn inplace_params(ranges: &[D3D12_DESCRIPTOR_RANGE; 1]) -> [D3D12_ROOT_PARAMETER; 2] {
+        [
+            crate::host::root_param_constants(0, CONSTANTS),
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: ranges.len() as u32,
+                        pDescriptorRanges: ranges.as_ptr(),
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ]
+    }
+
     fn uav_store_supported(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
         let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
         // SAFETY: plain query into a struct of its own size on a live device.
@@ -1707,6 +1900,22 @@ void larp_fsr_sanitize(uint3 id : SV_DispatchThreadID) {
             && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
     }
 
+    fn uav_load_store_supported(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+        // SAFETY: plain query into a struct of its own size on a live device.
+        let ok = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut support).cast(),
+                std::mem::size_of_val(&support) as u32,
+            )
+        };
+        ok.is_ok()
+            && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
+            && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
+            && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0 != 0
+    }
+
     fn choose_output_format(device: &ID3D12Device, srv_fmt: DXGI_FORMAT, kind: Kind) -> Option<DXGI_FORMAT> {
         if srv_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT || uav_store_supported(device, srv_fmt) {
             Some(srv_fmt)
@@ -1717,6 +1926,12 @@ void larp_fsr_sanitize(uint3 id : SV_DispatchThreadID) {
         }
     }
 
+    struct InPlacePipelines {
+        root: ID3D12RootSignature,
+        color: ID3D12PipelineState,
+        mv: ID3D12PipelineState,
+    }
+
     struct SanitizePipeline {
         views: ID3D12DescriptorHeap,
         cpu: usize,
@@ -1725,12 +1940,57 @@ void larp_fsr_sanitize(uint3 id : SV_DispatchThreadID) {
         next: AtomicU32,
         root: ID3D12RootSignature,
         pipeline: ID3D12PipelineState,
+        inplace: Option<InPlacePipelines>,
     }
 
-    // SAFETY: D3D12 descriptor heap, root signature, and compute PSO are free-threaded.
+    // SAFETY: D3D12 descriptor heap, root signatures, and compute PSOs are free-threaded.
     unsafe impl Send for SanitizePipeline {}
     // SAFETY: as above.
     unsafe impl Sync for SanitizePipeline {}
+
+    impl InPlacePipelines {
+        fn new(device: &ID3D12Device) -> Result<Self, String> {
+            let color_code = crate::host::compile(
+                SOURCE_INPLACE_COLOR,
+                s!("larp_fsr_sanitize_color_inplace"),
+                s!("cs_5_1"),
+            )
+            .map_err(|e| format!("color compile failed: {e}"))?;
+            let mv_code = crate::host::compile(
+                SOURCE_INPLACE_MV,
+                s!("larp_fsr_sanitize_mv_inplace"),
+                s!("cs_5_1"),
+            )
+            .map_err(|e| format!("mv compile failed: {e}"))?;
+            let ranges = inplace_ranges();
+            let root = crate::host::root_signature_from_params(device, &inplace_params(&ranges))
+                .map_err(|e| format!("inplace root signature failed: {e}"))?;
+            // SAFETY: live device, host-serialized root signature, and compiled CS bytecodes.
+            unsafe {
+                let color: ID3D12PipelineState = device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: color_code.as_ptr().cast(),
+                            BytecodeLength: color_code.len(),
+                        },
+                        ..Default::default()
+                    })
+                    .map_err(|e| format!("color PSO failed: {e}"))?;
+                let mv: ID3D12PipelineState = device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: mv_code.as_ptr().cast(),
+                            BytecodeLength: mv_code.len(),
+                        },
+                        ..Default::default()
+                    })
+                    .map_err(|e| format!("mv PSO failed: {e}"))?;
+                Ok(Self { root, color, mv })
+            }
+        }
+    }
 
     impl SanitizePipeline {
         fn new(device: &ID3D12Device) -> Result<Self, String> {
@@ -1740,6 +2000,16 @@ void larp_fsr_sanitize(uint3 id : SV_DispatchThreadID) {
             let ranges = ranges();
             let root = crate::host::root_signature_from_params(device, &params(&ranges))
                 .map_err(|e| format!("root signature failed: {e}"))?;
+            let inplace = match InPlacePipelines::new(device) {
+                Ok(ip) => Some(ip),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "upscaler (FSR): in-place UAV sanitizer unavailable; using pooled copy fallback"
+                    );
+                    None
+                }
+            };
             // SAFETY: live device, host-serialized root signature, and compiled CS bytecode.
             unsafe {
                 let pipeline: ID3D12PipelineState = device
@@ -1768,6 +2038,7 @@ void larp_fsr_sanitize(uint3 id : SV_DispatchThreadID) {
                     next: AtomicU32::new(0),
                     root,
                     pipeline,
+                    inplace,
                 })
             }
         }
@@ -1861,16 +2132,56 @@ void larp_fsr_sanitize(uint3 id : SV_DispatchThreadID) {
         result
     }
 
-    /// Records the pre-FSR sanitize pass from `src_tex` (in `src_state`) into a pooled
-    /// output texture resting in `REST` (`PIXEL_SHADER_RESOURCE | NON_PIXEL_SHADER_RESOURCE`),
-    /// restoring `src_tex` back to `src_state` if transitioned. Returns `None` on skip/failure.
+    fn note_active(kind: Kind, srv_fmt: DXGI_FORMAT, out_fmt: DXGI_FORMAT, constants: [u32; 6], tex_w: u32, tex_h: u32, src_state: D3D12_RESOURCE_STATES, src_flags: D3D12_RESOURCE_FLAGS, in_place: bool) {
+        match kind {
+            Kind::Color => {
+                if SANITIZED_COLOR.fetch_add(1, Relaxed) == 0 {
+                    tracing::info!(
+                        in_place,
+                        src_format = srv_fmt.0,
+                        out_format = out_fmt.0,
+                        width = constants[0],
+                        height = constants[1],
+                        tex_w,
+                        tex_h,
+                        src_state = format_args!("{:#x}", src_state.0),
+                        src_flags = format_args!("{:#x}", src_flags.0),
+                        "upscaler (FSR): sanitizer active on color (first frame)"
+                    );
+                }
+            }
+            Kind::Vectors => {
+                if SANITIZED_MV.fetch_add(1, Relaxed) == 0 {
+                    tracing::info!(
+                        in_place,
+                        src_format = srv_fmt.0,
+                        out_format = out_fmt.0,
+                        width = constants[0],
+                        height = constants[1],
+                        tex_w,
+                        tex_h,
+                        src_state = format_args!("{:#x}", src_state.0),
+                        src_flags = format_args!("{:#x}", src_flags.0),
+                        "upscaler (FSR): sanitizer active on motion vectors (first frame)"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Records the pre-FSR sanitize pass on `src_tex` (in `src_state`). Prefers zero-VRAM
+    /// in-place UAV sanitization (restoring `src_tex` to `src_state`, returning
+    /// `Output::InPlace`). When `src_tex` lacks `ALLOW_UNORDERED_ACCESS` or typed UAV
+    /// load+store support, writes into a pooled output texture resting in `REST`
+    /// (`PIXEL_SHADER_RESOURCE | NON_PIXEL_SHADER_RESOURCE`), restoring `src_tex` back to
+    /// `src_state`, and returns `Output::Copy`. Returns `None` on skip/failure.
     pub(super) fn record(
         list: &crate::host::HostList,
         src_tex: &ID3D12Resource,
         src_state: D3D12_RESOURCE_STATES,
         kind: Kind,
         area: [u32; 2],
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<Output> {
         if !enabled() || area[0] == 0 || area[1] == 0 {
             return None;
         }
@@ -1897,6 +2208,53 @@ void larp_fsr_sanitize(uint3 id : SV_DispatchThreadID) {
         let host = crate::host::host()?;
         let device = &host.device;
         let pipe = pipeline(device)?;
+        let has_uav = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != D3D12_RESOURCE_FLAG_NONE;
+        if has_uav
+            && let Some(ref ip) = pipe.inplace
+            && uav_load_store_supported(device, srv_fmt)
+        {
+            let pair = pipe.next.fetch_add(1, Relaxed) % (SANITIZE_VIEWS / 2) * 2;
+            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pipe.cpu + (pair * pipe.step) as usize };
+            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pipe.gpu + u64::from(pair * pipe.step) };
+            let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: srv_fmt,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+                },
+            };
+            let ua = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            let needs_uav_barrier = (src_state.0 & ua.0) == 0;
+            list.keep(src_tex);
+            list.keep(&pipe.views);
+            crate::cardzones::own(list, CARD_SANITIZE);
+            // SAFETY: live device, open host list, ring descriptor slot, valid resource states.
+            unsafe {
+                device.CreateUnorderedAccessView(Some(src_tex), None::<&ID3D12Resource>, Some(&uav_desc), cpu);
+                if needs_uav_barrier {
+                    crate::barriers::record_state_transitions7(&list.list7, &[(src_tex, src_state, ua)]);
+                } else {
+                    crate::barriers::uav_enhanced7(&list.list7, None, crate::barriers::SYNC_ALL_SHADING);
+                }
+                let l = &list.list;
+                l.SetDescriptorHeaps(&[Some(pipe.views.clone())]);
+                l.SetComputeRootSignature(&ip.root);
+                l.SetPipelineState(match kind {
+                    Kind::Color => &ip.color,
+                    Kind::Vectors => &ip.mv,
+                });
+                l.SetComputeRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
+                l.SetComputeRootDescriptorTable(1, gpu);
+                l.Dispatch(groups[0], groups[1], 1);
+                if needs_uav_barrier {
+                    crate::barriers::record_state_transitions7(&list.list7, &[(src_tex, ua, src_state)]);
+                } else {
+                    crate::barriers::uav_enhanced7(&list.list7, None, crate::barriers::SYNC_ALL_SHADING);
+                }
+            }
+            note_active(kind, srv_fmt, srv_fmt, constants, tex_w, tex_h, src_state, desc.Flags, true);
+            return Some(Output::InPlace);
+        }
         let Some(out_fmt) = choose_output_format(device, srv_fmt, kind) else {
             PASSED.fetch_add(1, Relaxed);
             return None;
@@ -1958,37 +2316,8 @@ void larp_fsr_sanitize(uint3 id : SV_DispatchThreadID) {
                 crate::barriers::record_state_transitions7(&list.list7, &[(&out, ua, REST)]);
             }
         }
-        match kind {
-            Kind::Color => {
-                if SANITIZED_COLOR.fetch_add(1, Relaxed) == 0 {
-                    tracing::info!(
-                        src_format = srv_fmt.0,
-                        out_format = out_fmt.0,
-                        width = constants[0],
-                        height = constants[1],
-                        tex_w,
-                        tex_h,
-                        src_state = format_args!("{:#x}", src_state.0),
-                        "upscaler (FSR): sanitizer active on color (first frame)"
-                    );
-                }
-            }
-            Kind::Vectors => {
-                if SANITIZED_MV.fetch_add(1, Relaxed) == 0 {
-                    tracing::info!(
-                        src_format = srv_fmt.0,
-                        out_format = out_fmt.0,
-                        width = constants[0],
-                        height = constants[1],
-                        tex_w,
-                        tex_h,
-                        src_state = format_args!("{:#x}", src_state.0),
-                        "upscaler (FSR): sanitizer active on motion vectors (first frame)"
-                    );
-                }
-            }
-        }
-        Some(out)
+        note_active(kind, srv_fmt, out_fmt, constants, tex_w, tex_h, src_state, desc.Flags, false);
+        Some(Output::Copy(out))
     }
 
     #[cfg(test)]
@@ -2068,6 +2397,27 @@ void larp_fsr_sanitize(uint3 id : SV_DispatchThreadID) {
             assert_eq!(params[1].ParameterType, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE);
             if let Err(e) = crate::host::compile(SOURCE, s!("larp_fsr_sanitize"), s!("cs_5_1")) {
                 panic!("FSR sanitize compile failed: {e}");
+            }
+            assert!(SANITIZE_HDR_CAP <= 1024.0);
+            let ip_ranges = inplace_ranges();
+            assert_eq!(ip_ranges[0].RangeType, D3D12_DESCRIPTOR_RANGE_TYPE_UAV);
+            assert_eq!(ip_ranges[0].OffsetInDescriptorsFromTableStart, 0);
+            let ip_params = inplace_params(&ip_ranges);
+            assert_eq!(ip_params[0].ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+            assert_eq!(ip_params[1].ParameterType, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE);
+            for (src, entry) in [
+                (SOURCE_INPLACE_COLOR, s!("larp_fsr_sanitize_color_inplace")),
+                (SOURCE_INPLACE_MV, s!("larp_fsr_sanitize_mv_inplace")),
+            ] {
+                let ip_code: String = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+                assert!(!ip_code.contains("[RootSignature("));
+                assert!(!ip_code.contains("isfinite("));
+                assert!(!ip_code.contains("isnan("));
+                assert!(!ip_code.contains("isinf("));
+                assert!(ip_code.contains("0x7F800000u"));
+                if let Err(e) = crate::host::compile(src, entry, s!("cs_5_1")) {
+                    panic!("FSR in-place sanitize compile failed: {e}");
+                }
             }
         }
     }

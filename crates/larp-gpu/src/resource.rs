@@ -2040,6 +2040,9 @@ pub(crate) struct HostTexture {
     /// `CREATE_NOT_ZEROED` heap has not yet received its one-time birth
     /// `DiscardResource` (fixes D3D12 `id=1422` without losing `CREATE_NOT_ZEROED`).
     needs_birth_discard: std::sync::atomic::AtomicBool,
+    /// Set once when any barrier transitions this texture into `UNORDERED_ACCESS`,
+    /// replacing the 64-mutex `ShaderWrittenTracker` map in `barriers.rs`.
+    shader_written: std::sync::atomic::AtomicBool,
     /// True when this aliased UAV-only texture was promoted with
     /// `D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET` (`#6604` / `V3-4.3` / S3) so
     /// `barriers::texture_aliased` routes it through `taken()` (skipping
@@ -3209,6 +3212,7 @@ impl HostTexture {
             clear_color: None,
             known_zero_at_birth: std::sync::atomic::AtomicBool::new(false),
             needs_birth_discard: std::sync::atomic::AtomicBool::new(false),
+            shader_written: std::sync::atomic::AtomicBool::new(false),
             promoted_rt: false,
             aliased_rtvs: std::sync::OnceLock::new(),
             vrs_watched: std::sync::atomic::AtomicBool::new(false),
@@ -3398,6 +3402,21 @@ impl HostTexture {
             self.known_zero_at_birth
                 .store(false, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// Marks this texture as having entered `UNORDERED_ACCESS` (lock-free fast path:
+    /// skips atomic store once already set).
+    #[inline(always)]
+    pub(crate) fn note_shader_written(&self) {
+        if !self.shader_written.load(std::sync::atomic::Ordering::Relaxed) {
+            self.shader_written.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Whether any barrier has transitioned this texture into `UNORDERED_ACCESS`.
+    #[inline(always)]
+    pub(crate) fn is_shader_written(&self) -> bool {
+        self.shader_written.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -3738,6 +3757,40 @@ pub(crate) fn host_side_existing_twin_ref<'a>(
 pub(crate) fn host_side_existing_twin(this: This) -> Option<Made> {
     let (host, twin) = host_side_existing_twin_ref(this)?;
     Some((host.clone(), twin.cloned()))
+}
+
+/// Combined texture barrier lookup folding `depth_and_unordered` +
+/// `host_side_with_twin_ref` / `host_side_existing_twin_ref` into a single
+/// null/dimension/flags check while preserving `W14A-17` lazy twin semantics.
+#[inline]
+pub(crate) fn texture_barrier_info<'a>(
+    this: This,
+    need_twin_layout: bool,
+) -> Option<(&'a std::sync::Arc<HostTexture>, bool, Option<&'a std::sync::Arc<Twin>>)> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    let depth_unordered = (r.desc.flags & 6) == 6;
+    let p = r.host.made.load(std::sync::atomic::Ordering::Acquire);
+    let made = if !p.is_null() {
+        // SAFETY: `p` points to a heap-allocated `Box<Made>` kept alive until `Drop` or
+        // deferred `host::retire` after all in-flight frames finish.
+        unsafe { &*p }
+    } else if r.host.refused.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    } else {
+        hosted_make(this, r)?
+    };
+    let twin = if depth_unordered && need_twin_layout {
+        made.1.as_ref().or_else(|| ensure_twin_ref(this))
+    } else {
+        existing_twin_ref(this, &made.1)
+    };
+    Some((&made.0, depth_unordered, twin))
 }
 
 /// Like [`host_side_ref`], but lazily materializes a depth-UAV colour twin when
