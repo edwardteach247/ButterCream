@@ -4097,7 +4097,16 @@ mod tests {
                 "light task must never overtake Phase 15"
             );
         });
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while fence.waiters.load(Ordering::Acquire) == 0
+            && std::time::Instant::now() < wait_deadline
+        {
+            std::thread::yield_now();
+        }
+        assert!(
+            fence.waiters.load(Ordering::Acquire) > 0,
+            "light thread must enter Phase15LightFence wait before Phase 15 signals"
+        );
         order.store(1, Ordering::Release);
         fence.signal_one_done();
         assert!(!fence.is_ready(), "first of two Phase 15 tasks must not release light");
