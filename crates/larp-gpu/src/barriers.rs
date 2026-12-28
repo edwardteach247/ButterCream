@@ -5140,6 +5140,12 @@ pub(crate) enum PreludeCmd {
     },
     TwinUavs(Vec<std::sync::Arc<crate::resource::Twin>>),
     TwinAliases(Vec<std::sync::Arc<crate::resource::Twin>>),
+    TwinCopy {
+        depth: std::sync::Arc<crate::resource::HostTexture>,
+        twin: std::sync::Arc<crate::resource::Twin>,
+        sub: [u32; 6],
+        colour: bool,
+    },
 }
 
 /// Emits Enhanced `NO_ACCESS/UNDEFINED -> UAV/UAV` barriers flushing prior
@@ -5271,6 +5277,47 @@ pub(crate) fn record_prelude_cmds(
             }
             PreludeCmd::TwinUavs(twins) => record_twin_uavs(list7, twins),
             PreludeCmd::TwinAliases(twins) => record_twin_aliases(list7, twins),
+            PreludeCmd::TwinCopy { depth, twin, sub, colour } => {
+                use windows::Win32::Graphics::Direct3D12::{
+                    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATES,
+                };
+                let colour = *colour;
+                if let Some(rest) = twin.colour.rest() {
+                    let wanted = crate::host::legal_for(
+                        twin.colour.flags(),
+                        if colour {
+                            D3D12_RESOURCE_STATE_COPY_DEST.0 as u32
+                        } else {
+                            D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32
+                        },
+                    );
+                    let copy_state = if wanted & !rest == 0 { rest } else { wanted };
+                    if copy_state != rest {
+                        record_state_transitions7(
+                            list7,
+                            &[(
+                                &twin.colour.texture,
+                                D3D12_RESOURCE_STATES(rest as i32),
+                                D3D12_RESOURCE_STATES(copy_state as i32),
+                            )],
+                        );
+                    }
+                    crate::host::record_twin_copy_on(list, list7, depth, twin, *sub, colour);
+                    if copy_state != rest {
+                        record_state_transitions7(
+                            list7,
+                            &[(
+                                &twin.colour.texture,
+                                D3D12_RESOURCE_STATES(copy_state as i32),
+                                D3D12_RESOURCE_STATES(rest as i32),
+                            )],
+                        );
+                    }
+                } else {
+                    crate::host::record_twin_copy_on(list, list7, depth, twin, *sub, colour);
+                }
+            }
         }
     }
 }
@@ -9915,6 +9962,7 @@ struct VirtualBarrierState {
     named_idx: crate::host::FastMap<usize, usize>,
     held_copies: VirtualHeldCopies,
     held_twins: Vec<std::sync::Arc<crate::resource::Twin>>,
+    twin_kept: Vec<(usize, [u32; 6])>,
     discard_events: Vec<graph::DiscardEvent>,
     side_effects: Vec<PreludeCmd>,
     sub_ns: [u64; 8],
@@ -9933,6 +9981,7 @@ impl VirtualBarrierState {
             named_idx: crate::host::FastMap::default(),
             held_copies: VirtualHeldCopies::new(),
             held_twins: Vec::new(),
+            twin_kept: Vec::new(),
             discard_events: Vec::new(),
             side_effects: Vec::new(),
             sub_ns: [0; 8],
@@ -9951,6 +10000,7 @@ impl VirtualBarrierState {
         self.named_idx.clear();
         self.side_effects.clear();
         self.held_copies.clear();
+        self.twin_kept.clear();
         self.sub_ns = [0; 8];
         out.clear();
         std::mem::swap(&mut self.entries, &mut out.entries);
@@ -9971,10 +10021,39 @@ impl VirtualBarrierState {
         self.named.clear();
         self.held_copies.clear();
         self.held_twins.clear();
+        self.twin_kept.clear();
         self.discard_events.clear();
         self.named_idx.clear();
         self.arena.clear();
         self.side_effects.clear();
+    }
+
+    fn mark_named_written(&mut self, copy: &std::sync::Arc<crate::resource::HostTexture>) {
+        let ptr = std::sync::Arc::as_ptr(copy) as usize;
+        if self.named.len() <= 8 {
+            if let Some((_, existing_written)) = self
+                .named
+                .iter_mut()
+                .find(|(c, _)| std::sync::Arc::as_ptr(c) as usize == ptr)
+            {
+                *existing_written = true;
+            } else {
+                let idx = self.named.len();
+                self.named.push((std::sync::Arc::clone(copy), true));
+                if idx == 8 {
+                    self.named_idx.reserve(16);
+                    for (i, (c, _)) in self.named.iter().enumerate() {
+                        self.named_idx.insert(std::sync::Arc::as_ptr(c) as usize, i);
+                    }
+                }
+            }
+        } else if let Some(&idx) = self.named_idx.get(&ptr) {
+            self.named[idx].1 = true;
+        } else {
+            let idx = self.named.len();
+            self.named.push((std::sync::Arc::clone(copy), true));
+            self.named_idx.insert(ptr, idx);
+        }
     }
 
     fn flush_arena_to_side_effects(&mut self) {
@@ -10432,12 +10511,24 @@ fn resolve_title_groups_virtual(
             }
             return true;
         }
-        // Only `read.twins` (`twin_in`/`twin_out`) requires a native `HostList`:
-        // `read.forget` is a pure no-op on a fresh list whenever `twins` is empty
-        // (`has_twin_kept` starts false and only `twin_in` ever sets it true),
-        // while `twin_uavs` / `twin_aliases` record directly via `PreludeCmd` with
-        // `Arc<Twin>` retained on `ResolvedPendingBarriers::held_twins`.
-        let needs_twins = read.has_cold && !read.twins.is_empty();
+        // Virtualize `twin_in` / non-plane-pass `twin_out` via `PreludeCmd::TwinCopy`;
+        // fall back to a native `HostList` only when `twin_out` needs `record_plane_pass`
+        // (allocated `twin.plane()` + asked + non-stencil-only subresource), ranged
+        // stencil copy (`twin.through.is_some() && !is_all_subresources(sub)`), or a
+        // non-prebaked partial-slice aliased RT clear.
+        let elide_twins = crate::perf_flags::opt_twin_elide();
+        let needs_twins = read.has_cold
+            && !read.twins.is_empty()
+            && read.twins.iter().any(|&(colour, _, ref twin, sub)| {
+                let (asked_colour, asked_plane) = twin.uav_asked();
+                let need_colour = !elide_twins || asked_colour || !twin.has_stencil();
+                let ranged_stencil = need_colour && twin.through.is_some() && !is_all_subresources(sub);
+                let needs_plane_pass = !colour
+                    && twin.plane().is_some()
+                    && (!elide_twins || asked_plane)
+                    && !(sub[1] != 0 && sub[5] > 0 && sub[4] > 0);
+                ranged_stencil || needs_plane_pass
+            });
         let non_prebaked_clear =
             read.has_cold && !virtual_clears_all_prebaked(&read.copies, &read.aliased_clears);
         if needs_twins || non_prebaked_clear {
@@ -10468,20 +10559,21 @@ fn resolve_title_groups_virtual(
                 }
             }
         }
-        let (do_clears, do_copies, do_twin_uavs, do_twin_aliases) = if read.has_cold {
+        let (do_clears, do_copies, do_twin_uavs, do_twin_aliases, do_twins) = if read.has_cold {
             (
                 !read.aliased_clears.is_empty(),
                 !read.aliased_copies.is_empty(),
                 !read.twin_uavs.is_empty(),
                 !read.twin_aliases.is_empty(),
+                !read.twins.is_empty(),
             )
         } else {
-            (false, false, false, false)
+            (false, false, false, false, false)
         };
         let do_zeros = do_clears | do_copies;
         let has_birth_discards = read.has_cold && !read.birth_discards.is_empty();
         let has_side_effects = do_zeros | has_birth_discards;
-        let has_any_side_effects = has_side_effects | do_twin_uavs | do_twin_aliases;
+        let has_any_side_effects = has_side_effects | do_twin_uavs | do_twin_aliases | do_twins;
         let s3_l2_flush = do_clears & s3_l2_flush_enabled();
         if s3_l2_flush {
             prior_in_list_states_from_entries(
@@ -10501,7 +10593,8 @@ fn resolve_title_groups_virtual(
         }
         let t_rec = prof.then(std::time::Instant::now);
         if !read.textures.is_empty() {
-            let own_copies = (!do_zeros) & (!has_birth_discards);
+            let has_forget = read.has_cold && !read.forget.is_empty();
+            let own_copies = (!do_zeros) & (!has_birth_discards) & (!do_twins) & (!has_forget);
             let idx_out = do_zeros.then_some(&mut read.stated_entry_indices);
             state.record_named_and_entries(&mut read.copies, &read.textures, &read.says, own_copies, idx_out);
         }
@@ -10639,6 +10732,44 @@ fn resolve_title_groups_virtual(
                 &read.tex_res_spans,
             );
         }
+        let keep_twins = do_twins && crate::resource::twin_keep();
+        let mut emitted_twin_out = false;
+        if do_twins {
+            for &(colour, at, ref twin, sub) in read.twins.iter().filter(|t| !t.0) {
+                let _ = colour;
+                let (asked_colour, _) = twin.uav_asked();
+                let depth = &read.copies[at];
+                let key = std::sync::Arc::as_ptr(depth) as usize;
+                let colour_kept_clean = if keep_twins && !state.twin_kept.is_empty() {
+                    if let Some(pos) = state.twin_kept.iter().position(|&(k, _)| k == key) {
+                        if state.twin_kept[pos].1 == sub {
+                            true
+                        } else {
+                            state.twin_kept.swap_remove(pos);
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                let need_colour = !elide_twins || asked_colour || !twin.has_stencil();
+                if need_colour && !colour_kept_clean {
+                    state.flush_arena_to_side_effects();
+                    state.held_twins.push(std::sync::Arc::clone(twin));
+                    state.mark_named_written(depth);
+                    state.side_effects.push(PreludeCmd::TwinCopy {
+                        depth: std::sync::Arc::clone(depth),
+                        twin: std::sync::Arc::clone(twin),
+                        sub,
+                        colour: false,
+                    });
+                    state.last_global = None;
+                    emitted_twin_out = true;
+                }
+            }
+        }
         if do_twin_uavs {
             // Matches `apply_side_effects_before`: twin UAV barriers precede this batch's barriers.
             state.flush_arena_to_side_effects();
@@ -10658,8 +10789,14 @@ fn resolve_title_groups_virtual(
                 state.last_global = Some(read.kept[0]);
             }
         }
-        if has_side_effects || do_twin_aliases {
-            state.flush_arena_to_side_effects();
+        if do_twins && read.invalidates_twin && !state.twin_kept.is_empty() {
+            state.twin_kept.clear();
+        }
+        let mut emitted_twin_in = false;
+        if has_side_effects || do_twin_aliases || do_twins {
+            if has_side_effects || do_twin_aliases {
+                state.flush_arena_to_side_effects();
+            }
             if has_side_effects {
                 push_virt_side_effects(state, read, do_clears);
             }
@@ -10671,6 +10808,38 @@ fn resolve_title_groups_virtual(
                 }
                 state.side_effects.push(PreludeCmd::TwinAliases(twins));
             }
+            if do_twins {
+                for &(_, at, ref twin, sub) in read.twins.iter().filter(|t| t.0) {
+                    let (asked_colour, _) = twin.uav_asked();
+                    if elide_twins && !asked_colour && twin.has_stencil() {
+                        continue;
+                    }
+                    let depth = &read.copies[at];
+                    let key = std::sync::Arc::as_ptr(depth) as usize;
+                    if keep_twins && state.twin_kept.iter().any(|&(k, s)| k == key && s == sub) {
+                        continue;
+                    }
+                    state.flush_arena_to_side_effects();
+                    state.held_twins.push(std::sync::Arc::clone(twin));
+                    state.side_effects.push(PreludeCmd::TwinCopy {
+                        depth: std::sync::Arc::clone(depth),
+                        twin: std::sync::Arc::clone(twin),
+                        sub,
+                        colour: true,
+                    });
+                    if keep_twins {
+                        state.twin_kept.retain(|&(k, _)| k != key);
+                        state.twin_kept.push((key, sub));
+                    }
+                    emitted_twin_in = true;
+                }
+            }
+        }
+        if read.has_cold && !read.forget.is_empty() && !state.twin_kept.is_empty() {
+            for &at in &read.forget {
+                let key = std::sync::Arc::as_ptr(&read.copies[at]) as usize;
+                state.twin_kept.retain(|&(k, _)| k != key);
+            }
         }
         if dag_elide_on && read.has_cold && !read.aliased_discard_acqs.is_empty() {
             graph::append_acquire_discard_events(
@@ -10679,10 +10848,10 @@ fn resolve_title_groups_virtual(
             );
         }
         let full_after = after_full_state(
-            after_full,
+            after_full && !emitted_twin_out,
             &read.kept,
             !(read.buffers.is_empty() && read.textures.is_empty()),
-            do_zeros,
+            do_zeros | emitted_twin_in,
             [],
         );
         state.after_full = full_after;
