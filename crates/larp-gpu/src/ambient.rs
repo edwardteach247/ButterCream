@@ -30,7 +30,6 @@
 //! - a number: that share of the estimate (`1`: all of it).
 //! - `constant:<level>`: a fixed constant ambient level.
 //!
-//! `LARP_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //! `LARP_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
 //! stand-in's light coming back to it ([`once`]).
 //!
@@ -137,27 +136,8 @@ fn is_text_in(bytes: &[u8], len: usize, target: u64) -> bool {
     false
 }
 
-fn parse_light_records_level(set: Option<&str>) -> f32 {
-    match set.map(str::trim) {
-        None | Some("") => LIGHT_RECORDS_DEFAULT,
-        Some(v) => v
-            .parse::<f32>()
-            .ok()
-            .filter(|l| l.is_finite() && *l >= 0.0)
-            .unwrap_or(LIGHT_RECORDS_DEFAULT)
-            .min(16.0),
-    }
-}
-
-fn light_records_level() -> f32 {
-    static LEVEL: OnceLock<f32> = OnceLock::new();
-    *LEVEL.get_or_init(|| {
-        parse_light_records_level(std::env::var("LARP_LIGHT_RECORDS").ok().as_deref())
-    })
-}
-
 pub(crate) fn light_records_on() -> bool {
-    light_records_level() > 0.0
+    true
 }
 
 fn light_records_count(filled: u32, bytes: u64) -> u32 {
@@ -240,8 +220,8 @@ pub(crate) fn after_light_records(
     view: &crate::descriptor::View,
     filled: u32,
 ) -> bool {
-    let multiple = light_records_level();
-    if multiple <= 0.0 || filled == 0 || crate::rt::active() {
+    let multiple = LIGHT_RECORDS_DEFAULT;
+    if filled == 0 || crate::rt::active() {
         return false;
     }
     let (share, constant) = match set() {
@@ -558,21 +538,9 @@ fn cell_rise() -> f32 {
     })
 }
 
-/// Garbage probe filter level (`LARP_AMBIENT_FILTER=<level>`, `2.0` when unset):
-/// `0` disables filtering, `1` filters magenta and neon green garbage probes,
-/// `2` also filters bluer violet probes.
-fn parse_filter(raw: &str) -> f32 {
-    raw.trim()
-        .parse::<f32>()
-        .ok()
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or(2.0)
-}
-
-fn filter() -> f32 {
-    static SET: OnceLock<f32> = OnceLock::new();
-    *SET.get_or_init(|| parse_filter(&std::env::var("LARP_AMBIENT_FILTER").unwrap_or_default()))
-}
+/// Baked-in garbage probe filter level (`2.0`: filters magenta, neon green,
+/// and bluer violet garbage probes).
+const AMBIENT_FILTER_LEVEL: f32 = 2.0;
 
 /// How the slow mean of the light around follows the frames
 /// (`LARP_AMBIENT_SETTLE=<time constant in ms>[,<jump factor>[,<fresh
@@ -656,48 +624,11 @@ fn frame_ms(role: Role) -> f32 {
     dt
 }
 
-/// Strength and radius of the creases' shade.
-fn shade() -> [f32; 2] {
-    static SET: OnceLock<[f32; 2]> = OnceLock::new();
-    *SET.get_or_init(|| {
-        let mut shade = [1.0, 0.6];
-        let set = std::env::var("LARP_AMBIENT_SHADE").unwrap_or_default();
-        for (to, v) in shade.iter_mut().zip(set.split(',')) {
-            if let Ok(v) = v.trim().parse() {
-                *to = v;
-            }
-        }
-        shade
-    })
-}
-
-fn parse_clean(raw: Option<&str>) -> bool {
-    raw.map(str::trim) != Some("0")
-}
-
-/// Caps specular reflection stand-in luminance (`min(found, 1.5)`) via
-/// `#define CLEAN` (default on; `LARP_AMBIENT_CLEAN=0` disables).
-/// Ported from `HUAXIANs/VIctory-RTX` (`e49340b`, GPL-3.0).
-fn clean_define() -> &'static str {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if *ON.get_or_init(|| parse_clean(std::env::var("LARP_AMBIENT_CLEAN").ok().as_deref())) {
-        "#define CLEAN\n"
-    } else {
-        ""
-    }
-}
+/// Baked-in strength and radius (in metres) of the creases' shade.
+const AMBIENT_SHADE: [f32; 2] = [1.0, 0.6];
 
 fn parse_chroma_scrub(raw: Option<&str>) -> bool {
     raw.map(str::trim) != Some("0")
-}
-
-/// Chromatic probe-garbage scrub for reflections and diffuse resolves
-/// (default on; `LARP_AMBIENT_CHROMA_SCRUB=0` disables): drops acid-green
-/// and electric-cyan probe spikes alongside magenta/blue-violet garbage.
-/// Ported from `HUAXIANs/VIctory-RTX` (`e49340b`, GPL-3.0).
-fn chroma_scrub() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_chroma_scrub(std::env::var("LARP_AMBIENT_CHROMA_SCRUB").ok().as_deref()))
 }
 
 /// Red probe-garbage scrub (default on; `LARP_AMBIENT_RED_SCRUB=0` disables):
@@ -710,17 +641,17 @@ fn red_scrub() -> bool {
     *ON.get_or_init(|| parse_chroma_scrub(std::env::var("LARP_AMBIENT_RED_SCRUB").ok().as_deref()))
 }
 
-/// The scrub word the shaders read: bit 0 the chroma scrub, bit 1 the red one
-/// (reflections), bit 2 the red one on bounce light too: always for the light
-/// of transparent surfaces (`glass`, the Alpha role: frosted glass indoors
-/// without it), and for the rest only while the picture counts as outdoors
-/// (the frost fix's own test, 0.9 / 0.6 of the title's interior stencil):
-/// indoors the lamps' warm bounce on solid surfaces is kept, as dropping it
-/// left doors, beds and frames cold and frosty.
+/// The scrub word the shaders read: bit 0 the chroma scrub (always on), bit 1
+/// the red one (reflections), bit 2 the red one on bounce light too: always for
+/// the light of transparent surfaces (`glass`, the Alpha role: frosted glass
+/// indoors without it), and for the rest only while the picture counts as
+/// outdoors (the frost fix's own test, 0.9 / 0.6 of the title's interior
+/// stencil): indoors the lamps' warm bounce on solid surfaces is kept, as
+/// dropping it left doors, beds and frames cold and frosty.
 fn scrub_bits(glass: bool) -> u32 {
     let red = red_scrub();
     let bounce = red && (glass || indoor_weight(0.9, 0.6) <= 0.0);
-    scrub_word(chroma_scrub(), red, bounce)
+    scrub_word(true, red, bounce)
 }
 
 fn scrub_word(chroma: bool, red: bool, red_bounce: bool) -> u32 {
@@ -1494,9 +1425,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.1 * all, 3.0 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level;
     found = scrub_found_estimate(found);
-#ifdef CLEAN
     found = min(found, 1.5);
-#endif
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     // Drop magenta/violet/blue/chromatic probe garbage before mixing sky reflections
@@ -1535,9 +1464,7 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     }
     found *= level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
-#ifdef CLEAN
     found = min(found, 1.5);
-#endif
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     if (filter > 0.5 && was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
@@ -1861,10 +1788,9 @@ unsafe impl Send for Pass {}
 unsafe impl Sync for Pass {}
 
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
-    let clean = clean_define();
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{clean}{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -1883,7 +1809,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let (ao_root, ao_half) = {
-        let code = crate::host::compile(&format!("#define AO_HALF\n{clean}{SOURCE}"), s!("ao_half_pass"), s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define AO_HALF\n{SOURCE}"), s!("ao_half_pass"), s!("cs_5_1"))?;
         // SAFETY: the root signature is embedded in the compiled shader; plain creations.
         unsafe {
             let ao_root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
@@ -1896,7 +1822,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         }
     };
     let (raise_root, raise) = {
-        let code = crate::host::compile(&format!("#define RAISE\n{clean}{SOURCE}"), s!("raise"), s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define RAISE\n{SOURCE}"), s!("raise"), s!("cs_5_1"))?;
         // SAFETY: the root signature is embedded in the compiled shader; plain creations.
         unsafe {
             let raise_root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
@@ -1912,7 +1838,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let alpha = pipeline("ALPHA", s!("bound_alpha"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let bound = (|| -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
-        let code = crate::host::compile(&format!("#define BOUND\n{clean}{SOURCE}"), s!("bound_light"), s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define BOUND\n{SOURCE}"), s!("bound_light"), s!("cs_5_1"))?;
         // SAFETY: the root signature is embedded in the compiled shader; plain creations.
         unsafe {
             let bound_root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
@@ -1929,9 +1855,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     .ok();
     let stencil = (|| -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState, ID3D12PipelineState)> {
         let place_code =
-            crate::host::compile(&format!("#define PLACE_STENCIL\n{clean}{SOURCE}"), s!("place_stencil"), s!("cs_5_1"))?;
+            crate::host::compile(&format!("#define PLACE_STENCIL\n{SOURCE}"), s!("place_stencil"), s!("cs_5_1"))?;
         let gather_code = crate::host::compile(
-            &format!("#define GATHER_STENCIL\n{clean}{SOURCE}"),
+            &format!("#define GATHER_STENCIL\n{SOURCE}"),
             s!("gather_stencil"),
             s!("cs_5_1"),
         )?;
@@ -2510,7 +2436,7 @@ pub(crate) fn without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE,
     for (to, v) in words.iter_mut().zip([share, sky, gathered]) {
         *to = v.to_bits();
     }
-    words[16] = filter().to_bits();
+    words[16] = AMBIENT_FILTER_LEVEL.to_bits();
     words[17] = scrub_bits(false);
     crate::barriers::compute_uav_sync(list);
     // SAFETY: `pass.cells` and `pass.points` are live process-lifetime UAV buffers.
@@ -2735,7 +2661,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);
-    let [strength, radius] = shade();
+    let [strength, radius] = AMBIENT_SHADE;
     let floats = [level, constant, strength, radius, 0.1, 0.45];
     let mut words = [0u32; WORDS];
     for (to, v) in words.iter_mut().zip(floats) {
@@ -2754,7 +2680,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Resolve {
         words[15] = floor().to_bits();
     }
-    words[16] = filter().to_bits();
+    words[16] = AMBIENT_FILTER_LEVEL.to_bits();
     words[17] = scrub_bits(role == Role::Alpha);
     words[18] = 1.0f32.to_bits();
     words[19] = cell_rise().to_bits();
@@ -3159,17 +3085,6 @@ mod tests {
         assert_eq!(parse_most("nan"), 1.0);
         assert_eq!(parse_most("inf"), 1.0);
         assert_eq!(parse_most(" 2.5 "), 2.5);
-    }
-
-    #[test]
-    fn ambient_filter_parser_defaults_to_two_and_rejects_negative_or_nan() {
-        assert_eq!(parse_filter(""), 2.0);
-        assert_eq!(parse_filter("-1"), 2.0);
-        assert_eq!(parse_filter("nan"), 2.0);
-        assert_eq!(parse_filter("inf"), 2.0);
-        assert_eq!(parse_filter("0"), 0.0);
-        assert_eq!(parse_filter(" 1 "), 1.0);
-        assert_eq!(parse_filter("2"), 2.0);
     }
 
     #[test]
@@ -3730,13 +3645,7 @@ mod tests {
     }
 
     #[test]
-    fn clean_and_chroma_scrub_default_on_with_zero_kill_switch() {
-        assert!(parse_clean(None));
-        assert!(parse_clean(Some("")));
-        assert!(parse_clean(Some("1")));
-        assert!(!parse_clean(Some("0")));
-        assert!(!parse_clean(Some(" 0 ")));
-
+    fn chroma_scrub_default_on_with_zero_kill_switch() {
         assert!(parse_chroma_scrub(None));
         assert!(parse_chroma_scrub(Some("")));
         assert!(parse_chroma_scrub(Some("1")));
@@ -3787,9 +3696,7 @@ mod tests {
             ("#define AIR\n", s!("clear_air")),
             ("#define ALPHA\n", s!("bound_alpha")),
             ("#define REFLECT\n", s!("reflect_light")),
-            ("#define REFLECT\n#define CLEAN\n", s!("reflect_light")),
             ("#define BOUND\n", s!("bound_light")),
-            ("#define BOUND\n#define CLEAN\n", s!("bound_light")),
         ] {
             let code = format!("{define}{SOURCE}");
             crate::host::compile(&code, entry, s!("cs_5_1")).unwrap();
@@ -3797,7 +3704,7 @@ mod tests {
     }
 
     /// Executes `reflect_light` and `bound_light` on the WARP software D3D12
-    /// device to verify `#define CLEAN`'s `1.5` luminance cap and chromatic
+    /// device to verify the baked-in `1.5` luminance cap and chromatic
     /// probe-garbage scrubbing (`magenta`, `blue-violet`, `acid-green`,
     /// `electric-cyan`) while keeping natural colors intact.
     #[test]
@@ -4084,9 +3991,8 @@ mod tests {
                 (root, pso)
             };
 
-            let reflect_raw = make_pass("#define REFLECT\n", s!("reflect_light"));
-            let reflect_clean = make_pass("#define REFLECT\n#define CLEAN\n", s!("reflect_light"));
-            let bound_clean = make_pass("#define BOUND\n#define CLEAN\n", s!("bound_light"));
+            let reflect_clean = make_pass("#define REFLECT\n", s!("reflect_light"));
+            let bound_clean = make_pass("#define BOUND\n", s!("bound_light"));
 
             let mut run = |(root, pso): &(ID3D12RootSignature, ID3D12PipelineState), bound: bool, constant_mix: f32, filter_val: f32, scrub_val: u32| -> [[f32; 4]; 16] {
                 let mut words = [0u32; WORDS];
@@ -4183,9 +4089,7 @@ mod tests {
                 rows
             };
 
-            // 1. #define CLEAN caps stand-in reflection `found` from 3.6 down to 1.5.
-            let uncap = run(&reflect_raw, false, 0.0, 2.0, 1);
-            assert!((uncap[0][0] - 3.6).abs() < 1e-3, "expected uncapped 3.6, got {:?}", uncap[0]);
+            // 1. Baked-in cap limits stand-in reflection `found` to 1.5.
             for (name, pass, bound) in [("reflect_light", &reflect_clean, false), ("bound_light", &bound_clean, true)] {
                 let capped = run(pass, bound, 0.0, 2.0, 1);
                 assert!((capped[4][0] - 1.5).abs() < 1e-3, "{name}: expected CLEAN cap 1.5, got {:?}", capped[4]);
@@ -4927,11 +4831,6 @@ mod tests {
         assert!(is_text_in(&hay, needle.len(), light_records_hash(needle)));
         assert!(!is_text_in(b"short", needle.len(), light_records_hash(needle)));
         assert!(!is_light_records_program(b"DXBC other shader"));
-        assert_eq!(parse_light_records_level(None), LIGHT_RECORDS_DEFAULT);
-        assert_eq!(parse_light_records_level(Some("0")), 0.0);
-        assert_eq!(parse_light_records_level(Some("99")), 16.0);
-        assert_eq!(parse_light_records_level(Some("nan")), LIGHT_RECORDS_DEFAULT);
-        assert_eq!(parse_light_records_level(Some("-1")), LIGHT_RECORDS_DEFAULT);
         assert_eq!(light_records_count(12, 56 * 10), 10);
         assert_eq!(light_records_count(3, 56 * 10), 3);
         assert_eq!(light_records_count(1, 55), 0);

@@ -36,9 +36,16 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering::{AcqRel, Acquire, Relaxed},
+};
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, ID3D12DescriptorHeap, ID3D12Device,
+    ID3D12GraphicsCommandList, ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
 };
@@ -222,19 +229,122 @@ unsafe impl Send for Context {}
 // SAFETY: as above.
 unsafe impl Sync for Context {}
 
-impl Drop for Context {
+/// Extra frames to retain a replaced FidelityFX frame generation context
+/// before destroying it so no in-flight GPU work references a freed handle
+/// (`134-doomsday 544be6a7b`, `#33`).
+pub(crate) const DESTROY_DELAY_FRAMES: u64 = 2;
+
+/// Shader-visible `CBV_SRV_UAV` descriptor heap counts that AMD FidelityFX
+/// frame generation v4.0.2.4555 creates without checking `HRESULT` before
+/// calling `GetDesc()` (`134-doomsday 544be6a7b`, `#33`).
+const PREFLIGHT_CBV_SRV_UAV_HEAPS: [u32; 2] = [512, 475_136];
+
+/// Monotonic lifecycle generation bumped on FFX context teardown and input
+/// resets so off-lock [`Context::make`] calls discard stale results.
+static LIFECYCLE_GEN: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn lifecycle_gen() -> u64 {
+    LIFECYCLE_GEN.load(Acquire)
+}
+
+pub(crate) fn bump_lifecycle_gen() -> u64 {
+    LIFECYCLE_GEN.fetch_add(1, AcqRel).wrapping_add(1)
+}
+
+/// Validates whether an off-lock [`Context::make`] result may be committed
+/// after re-acquiring the presenting mutex.
+pub(crate) const fn can_commit_created(
+    create_gen: u64,
+    current_gen: u64,
+    target_matches: bool,
+    slot_matches: bool,
+) -> bool {
+    create_gen == current_gen && target_matches && slot_matches
+}
+
+/// Runs the pre-`api.create` device-loss and descriptor-heap preflight checks.
+/// Both heaps are held together briefly to match FFX's internal allocation
+/// pair, then dropped immediately before `ffxCreateContext` runs.
+fn preflight_with<H>(
+    device_ok: bool,
+    mut alloc_heap: impl FnMut(u32) -> Result<H, String>,
+) -> Result<(), String> {
+    if !device_ok {
+        return Err("the host device is removed".to_owned());
+    }
+    let mut probed = Vec::with_capacity(PREFLIGHT_CBV_SRV_UAV_HEAPS.len());
+    for count in PREFLIGHT_CBV_SRV_UAV_HEAPS {
+        let heap = alloc_heap(count)
+            .map_err(|err| format!("preflight CBV_SRV_UAV heap ({count} descriptors) failed: {err}"))?;
+        probed.push(heap);
+    }
+    drop(probed);
+    Ok(())
+}
+
+fn preflight_device(device: &ID3D12Device) -> Result<(), String> {
+    // SAFETY: plain status query on the live host device.
+    let device_ok = unsafe { device.GetDeviceRemovedReason() }.is_ok();
+    preflight_with(device_ok, |count| {
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: count,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        };
+        // SAFETY: plain shader-visible descriptor heap probe, dropped before FFX runs.
+        unsafe { device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&desc) }
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Owns a raw FidelityFX context handle until `host::retire` runs after all
+/// in-flight submissions complete (skipping destroy on device loss).
+struct DeferredDestroy {
+    library: ffx::Library,
+    handle: ffx::Context,
+}
+
+// SAFETY: ownership of the handle moves out of `Context` once on drop and is
+// destroyed once by `host::retire` after running submissions finish.
+unsafe impl Send for DeferredDestroy {}
+
+impl Drop for DeferredDestroy {
     fn drop(&mut self) {
+        if self.handle.is_null() {
+            return;
+        }
+        if ffx::device_removed() {
+            tracing::warn!(
+                generator = self.library.name(),
+                "frame generation: skipping FidelityFX context destroy after device removal"
+            );
+            return;
+        }
         let Some(api) = ffx::api(self.library) else { return };
         // Every list of ours that named the context has run (as for NGX's
         // feature, `crate::dlssfg`). The SDK's shutdown configures the
         // context off first to flush its replacement swap chain's work,
         // which there is none of here.
-        // SAFETY: a context the runtime made.
+        // SAFETY: a context the runtime made; in-flight GPU work has drained.
         let result = unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) };
         if result != OK {
             tracing::warn!(result, generator = self.library.name(), "frame generation: the context could not be destroyed");
         }
+    }
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        let handle = std::mem::replace(&mut self.handle, std::ptr::null_mut());
+        if handle.is_null() {
+            return;
+        }
+        bump_lifecycle_gen();
+        // Flush already-completed retired objects and shadow windows before
+        // retiring the handle so destroy never races in-flight GPU work.
         crate::host::drain_for_context_reset();
+        crate::host::retire(DeferredDestroy { library: self.library, handle });
     }
 }
 
@@ -290,6 +400,8 @@ impl Context {
         flags: u32,
     ) -> Result<Context, String> {
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
+        let host = crate::host::host().ok_or("no host device")?;
+        preflight_device(&host.device)?;
         if ffx::device_removed() {
             return Err("the host device is removed".to_owned());
         }
@@ -307,9 +419,7 @@ impl Context {
         // AMD FSR 3.1 car/shadow/edge fixes (`crate::fgcar`): swap AMD's compute passes
         // during `api.create` only for AMD's runtime (DittoSR is untouched).
         let wanted = crate::fgcar::wanted();
-        let fgcar_host = (library == ffx::Library::Amd && wanted.any())
-            .then(crate::host::host)
-            .flatten();
+        let fgcar_host = (library == ffx::Library::Amd && wanted.any()).then_some(host);
         // SAFETY: a chain of descriptions that live until the call returns;
         // no allocation callbacks.
         let (result, patched) = match &fgcar_host {
@@ -554,8 +664,9 @@ pub(crate) const fn plan_proxy_configure(
 #[cfg(test)]
 mod tests {
     use super::{
-        NO_SWAP_CHAIN, PresentOutcome, adaptive_flip_failed, classify_present,
-        generation_fixed_off, plan_proxy_configure,
+        DESTROY_DELAY_FRAMES, NO_SWAP_CHAIN, PREFLIGHT_CBV_SRV_UAV_HEAPS, PresentOutcome,
+        adaptive_flip_failed, bump_lifecycle_gen, can_commit_created, classify_present,
+        generation_fixed_off, lifecycle_gen, plan_proxy_configure, preflight_with,
     };
 
     #[test]
@@ -611,5 +722,82 @@ mod tests {
             assert_eq!(plan.flags, NO_SWAP_CHAIN);
             assert!(!plan.allow_async);
         }
+    }
+
+    #[test]
+    fn preflight_rejects_removed_device_and_heap_failure_and_drops_probes() {
+        use std::cell::{Cell, RefCell};
+
+        struct Probe<'a> {
+            live: &'a Cell<usize>,
+            dropped: &'a RefCell<Vec<u32>>,
+            count: u32,
+        }
+        impl Drop for Probe<'_> {
+            fn drop(&mut self) {
+                self.live.set(self.live.get() - 1);
+                self.dropped.borrow_mut().push(self.count);
+            }
+        }
+
+        // Device already removed: fails before allocating either heap.
+        let mut called = 0usize;
+        let err = preflight_with::<()>(false, |_| {
+            called += 1;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.contains("removed"), "{err}");
+        assert_eq!(called, 0);
+
+        // Failure on the first (512) heap returns clean Err.
+        let err = preflight_with::<()>(true, |count| Err(format!("oom {count}"))).unwrap_err();
+        assert!(err.contains("512"), "{err}");
+
+        // Failure on the second (475_136) heap returns clean Err and drops the 512 probe.
+        let live = Cell::new(0usize);
+        let dropped = RefCell::new(Vec::new());
+        let err = preflight_with(true, |count| {
+            if count == PREFLIGHT_CBV_SRV_UAV_HEAPS[1] {
+                assert_eq!(live.get(), 1);
+                return Err("E_OUTOFMEMORY".to_owned());
+            }
+            live.set(live.get() + 1);
+            Ok(Probe { live: &live, dropped: &dropped, count })
+        })
+        .unwrap_err();
+        assert!(err.contains("475136"), "{err}");
+        assert_eq!(live.get(), 0);
+        assert_eq!(*dropped.borrow(), vec![512]);
+
+        // Success holds both probes together, then drops both before returning.
+        let mut seen = Vec::new();
+        let mut peak_live = 0usize;
+        dropped.borrow_mut().clear();
+        preflight_with(true, |count| {
+            seen.push(count);
+            live.set(live.get() + 1);
+            peak_live = peak_live.max(live.get());
+            Ok(Probe { live: &live, dropped: &dropped, count })
+        })
+        .unwrap();
+        assert_eq!(seen, PREFLIGHT_CBV_SRV_UAV_HEAPS.to_vec());
+        assert_eq!(peak_live, 2);
+        assert_eq!(live.get(), 0);
+        assert_eq!(dropped.borrow().len(), 2);
+    }
+
+    #[test]
+    fn lifecycle_gen_and_commit_guard_reject_stale_creates() {
+        assert_eq!(DESTROY_DELAY_FRAMES, 2);
+        let before = lifecycle_gen();
+        let after = bump_lifecycle_gen();
+        assert!(after > before);
+        assert!(lifecycle_gen() >= after);
+
+        assert!(can_commit_created(after, after, true, true));
+        assert!(!can_commit_created(before, after, true, true));
+        assert!(!can_commit_created(after, after, false, true));
+        assert!(!can_commit_created(after, after, true, false));
     }
 }

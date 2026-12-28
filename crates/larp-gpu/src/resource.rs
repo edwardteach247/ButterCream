@@ -2723,6 +2723,9 @@ fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
         Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
         _ => 0,
     };
+    // Capture the placement the title object was registered under before making
+    // its host copy (which may happen after the pool was replaced).
+    let placement = if at != 0 { crate::poolheap::placement_of(this as usize) } else { None };
     let Some(HostTextureMade {
         texture,
         casts,
@@ -2730,7 +2733,7 @@ fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
         pooled,
         already_placedrt_cleared,
         pool_token,
-    }) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at)
+    }) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, placement)
     else {
         r.host.refused.store(true, Relaxed);
         return None;
@@ -4008,6 +4011,7 @@ fn host_texture(
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
+    placement: Option<u64>,
 ) -> Option<HostTextureMade> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
@@ -4142,7 +4146,7 @@ fn host_texture(
     let commit_desc1 = if commit_s3_upgrade { pool_desc1 } else { desc1 };
     let commit_clear = if commit_s3_upgrade { pool_clear } else { clear_value };
     let (in_pool, pool_token) = if at != 0 {
-        match crate::poolheap::texture_with_token(at, &pool_plain) {
+        match crate::poolheap::texture_with_token(at, &pool_plain, placement) {
             Some((heap, off, tok)) => (Some((heap, off)), Some(tok)),
             None => (crate::poolheap::shared_depth::texture(at, &plain), None),
         }
@@ -4346,6 +4350,18 @@ fn host_texture(
     }
     match made {
         Ok(Some(t)) => {
+            // Tag non-shared alias-pool textures (both committed and `placedrt::make`,
+            // where `aliased_pool` is `false` even though `pooled` may be `true`) with
+            // their object's registration placement so stale descriptor slots sweep them
+            // on resolution/upscaler switches (`02-larpcity #1340`).
+            if let Some(placement) = placement.filter(|_| !aliased_pool.get()) {
+                let bytes = crate::texheap::cached_alloc_bytes(host, &plain).unwrap_or_else(|| {
+                    // SAFETY: plain query on a live device.
+                    let size = unsafe { host.device.GetResourceAllocationInfo(0, &[plain]) }.SizeInBytes;
+                    if size == u64::MAX { 0 } else { size }
+                });
+                crate::poolheap::on_its_own(&t, placement, bytes);
+            }
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
                 if let Some(p) = crate::residency::for_texture_flags(d.flags) {
@@ -4453,7 +4469,7 @@ fn hand_out_resource(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    hand_out_resource_placed(desc, heap, heap_flags, backing, state, clear, casts, false, iid, out)
+    hand_out_resource_placed(desc, heap, heap_flags, backing, state, clear, casts, false, iid, out, |_| {})
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4468,10 +4484,16 @@ fn hand_out_resource_placed(
     placed: bool,
     iid: *const Iid,
     out: *mut This,
+    unlisted: impl FnOnce(This),
 ) -> HRESULT {
     let resource = new_resource(desc, heap, heap_flags, backing, state, clear, casts);
     if placed {
         resource.host.placed.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    // Register pool membership before publishing `resource` into `TEXTURES` /
+    // `TARGETS_AT` so another thread never creates its host copy without a placement.
+    if !out.is_null() {
+        unlisted(std::ptr::from_ref::<Resource>(&resource) as This);
     }
     let mut makeahead_target: Option<(This, u32, usize)> = None;
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -4856,24 +4878,14 @@ fn create_at_address_inner(
         creation_nodes: 1,
         visible_nodes: 1,
     };
-    let made = hand_out_resource_placed(
-        desc,
-        DEFAULT,
-        0,
-        Backing::Address(address as *mut u8),
-        layout,
-        clear,
-        &[],
-        placed,
-        iid,
-        out,
-    );
-    // A member of the alias pool, if it lies there (`crate::poolheap`):
-    // with its host copy's description, a buffer's as
-    // `crate::shadow` makes the copy of memory the GPU owns.
-    if made == S_OK && !this.is_null() && !out.is_null() {
-        // SAFETY: on success the title's out pointer holds the resource.
-        let object = unsafe { out.read() } as usize;
+    // Register in the alias pool before `hand_out_resource_placed` lists the
+    // object in `TEXTURES` / `TARGETS_AT`, so concurrent host-copy creation always
+    // sees its registration placement (`02-larpcity #1340`).
+    let join_pool = |object: This| {
+        if this.is_null() {
+            return;
+        }
+        let object = object as usize;
         if desc.dimension == BUFFER {
             let size = desc.width.next_multiple_of(1 << 16);
             crate::poolheap::member(
@@ -4923,7 +4935,20 @@ fn create_at_address_inner(
                 twin_desc,
             );
         }
-    }
+    };
+    let made = hand_out_resource_placed(
+        desc,
+        DEFAULT,
+        0,
+        Backing::Address(address as *mut u8),
+        layout,
+        clear,
+        &[],
+        placed,
+        iid,
+        out,
+        join_pool,
+    );
     // The title's own texture objects at addresses (not those `texture_at`
     // makes, which pass no device): placed views of their memory are
     // theirs ([`object_at`]).
@@ -6702,6 +6727,53 @@ mod layout_cache_tests {
         crate::poolheap::set_gone_probe(None);
         assert_eq!(CALLS.load(Ordering::Relaxed), 1);
         assert!(!STILL_IN_SHADOW.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn unlisted_callback_runs_before_texture_tables_publish() {
+        let mem = Box::new([0u8; 256]);
+        let addr = mem.as_ptr() as usize;
+        let desc = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 8,
+            height: 8,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 1,
+        };
+        let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+        let mut out = std::ptr::null();
+        let mut seen = None;
+        let hr = hand_out_resource_placed(
+            desc,
+            heap,
+            0,
+            Backing::Address(mem.as_ptr().cast_mut()),
+            0,
+            std::ptr::null(),
+            &[],
+            true,
+            &RESOURCE_IIDS[0],
+            &mut out,
+            |obj| {
+                let in_textures = textures().0.objects.contains(&(obj as usize));
+                let in_targets = targets_at()
+                    .read()
+                    .unwrap()
+                    .get(&(addr as u64))
+                    .is_some_and(|v| v.contains(&(obj as usize)));
+                seen = Some((obj as usize, in_textures, in_targets));
+            },
+        );
+        assert_eq!(hr, S_OK);
+        assert_eq!(seen, Some((out as usize, false, false)));
+        assert!(textures().0.objects.contains(&(out as usize)));
+        assert_eq!(resource_release(out), 0);
     }
 
     #[test]
