@@ -1227,7 +1227,7 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in one run). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
-    if kept() {
+    if ranges.is_empty() || kept() {
         return;
     }
     let _zone = larp_tracy::zone!("write watch: ask ahead");
@@ -1248,12 +1248,21 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
 }
 
 fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(usize, usize)> {
+    // Fast lock-free exit before reading contract tables or `GUARDS` (`37-legend df80c298`).
+    if ranges.is_empty() || (!allow_singletons && ranges.len() < 2) {
+        return Vec::new();
+    }
     let retire_contracts = watch_retire() && !watch_verify() && CONTRACTS_ACTIVE.load(Ordering::Acquire);
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         .filter(|r| r.0 < r.1 && !(retire_contracts && contract_covered(r.0, r.1)))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
+    // No range left to classify: skip `known_view` so an empty lookahead never
+    // waits on `GUARDS` while a writer holds it (`37-legend df80c298`).
+    if pieces.is_empty() || (!allow_singletons && pieces.len() < 2) {
+        return Vec::new();
+    }
     // Known views would fail the asking of every run they are in: left to
     // `writes`, which guards them.
     {
@@ -5914,5 +5923,27 @@ mod watch_tests {
         crate::wcheap::CONTRACT_ALL_HERE.set(None);
         WATCH_RETIRE_HERE.set(None);
         WATCH_VERIFY_HERE.set(None);
+    }
+
+    #[test]
+    fn empty_lookahead_does_not_wait_for_unrelated_view_writes() {
+        let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Hold `GUARDS` exclusively until we know whether the reader finished.
+        // On regression, release before joining so the test fails instead of deadlocking.
+        let hold = guards_mut();
+        let (done, result) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            ask_ahead(&[]);
+            ask_ahead(&[(PAGE, PAGE), (PAGE + 1, PAGE)]);
+            ask_ahead(&[(PAGE, PAGE + 1)]);
+            assert!(ask_ahead_ranges(&[], true).is_empty());
+            assert!(ask_ahead_ranges(&[(PAGE, PAGE), (PAGE + 1, PAGE)], true).is_empty());
+            assert!(ask_ahead_ranges(&[(PAGE, PAGE + 1)], false).is_empty());
+            done.send(()).unwrap();
+        });
+        let completed = result.recv_timeout(std::time::Duration::from_secs(2));
+        drop(hold);
+        reader.join().unwrap();
+        completed.expect("empty/singleton lookahead must not block on GUARDS");
     }
 }
