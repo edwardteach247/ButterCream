@@ -2988,7 +2988,12 @@ fn choose_block_size_for_tier_ex(
         } else {
             BLOCK_LOW_VRAM_4K
         }
-    } else if budget.is_some_and(|b| b > 0 && b < BLOCK_TIGHT_UNDER) && pixels > BLOCK_4K_PIXELS {
+    } else if budget.is_some_and(|b| b > 0 && b < BLOCK_TIGHT_UNDER)
+        && (pixels == 0 || pixels > BLOCK_4K_PIXELS)
+    {
+        // When `LARP_RESOLUTION` is unset (`pixels == 0`), the title keeps its own
+        // Series X default (`3840x2160`); without this guard, `< 9 GiB` GPUs silently
+        // fell back to 32/8 MiB blocks (`cap_mb=400`, 810..1,273 MiB `streamed_free`).
         BLOCK_LOW_VRAM_4K
     } else if low_vram || budget.is_some_and(|b| b < HIGH_VRAM_BUDGET) {
         BLOCK_LOW_VRAM
@@ -5278,6 +5283,20 @@ mod tests {
         );
         assert_eq!(
             block_sizes_for_budget(Some(7_162 * MIB), true, PX_4K, None, true),
+            (8 * MIB, 4 * MIB, 64 * MIB, false)
+        );
+        // Unset resolution (`pixels == 0`, e.g. Series X default 3840x2160) and ultrawides
+        // (`5120x2160`, `7680x1440`) on < 9 GiB GPUs must also use 8/4/64 MiB blocks.
+        assert_eq!(
+            block_sizes_for_budget(Some(7_162 * MIB), true, 0, None, true),
+            (8 * MIB, 4 * MIB, 64 * MIB, false)
+        );
+        assert_eq!(
+            block_sizes_for_budget(Some(7_162 * MIB), true, 5120 * 2160, None, true),
+            (8 * MIB, 4 * MIB, 64 * MIB, false)
+        );
+        assert_eq!(
+            block_sizes_for_budget(Some(7_162 * MIB), true, 7680 * 1440, None, true),
             (8 * MIB, 4 * MIB, 64 * MIB, false)
         );
         // 16 GB+ stays (64 MiB, 16 MiB, 128 MiB, false).
