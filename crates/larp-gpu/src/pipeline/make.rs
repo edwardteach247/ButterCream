@@ -3939,9 +3939,10 @@ fn run_make(p: &Pending, active: &AtomicU64) -> bool {
         let msg = panic_message(payload);
         tracing::error!("pipeline: build panicked and was skipped: {msg}");
         warm::unsaved(1);
-        // The parked thread never leaves `drivercomp::admit` on its own.
-    super::drivercomp::abandon(p.demand());
-    let _ = p.made.set(None);
+        // Idempotent cleanup alongside `drivercomp::abandon` in case unwinding skipped a drop.
+        super::drivercomp::abandon(p.demand());
+        super::host::runaway::abandon(p.key());
+        let _ = p.made.set(None);
         p.completion.notify();
         return false;
     }
@@ -9976,8 +9977,9 @@ fn lost(slot: usize) {
             let _ = writeln!(f, "{}", format_bad_entry(&p.key, &fingerprint, &reason));
         }
     }
-    // The parked thread never leaves `drivercomp::admit` on its own.
+    // The parked thread never leaves `drivercomp::admit` or drops `_runaway` on its own.
     super::drivercomp::abandon(p.demand());
+    super::host::runaway::abandon(p.key());
     let _ = p.made.set(None);
     p.completion.notify();
     BUSY.fetch_sub(1, Ordering::Relaxed);

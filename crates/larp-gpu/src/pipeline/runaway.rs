@@ -32,6 +32,7 @@ struct Running {
     start_private: u64,
     key: String,
     about: String,
+    flagged: bool,
 }
 
 #[derive(Default)]
@@ -58,9 +59,7 @@ impl Drop for Compiling {
     fn drop(&mut self) {
         let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
         s.running.retain(|r| r.id != self.id);
-        if s.running.is_empty() {
-            HOLD_ACTIVE.store(false, Ordering::Release);
-        }
+        HOLD_ACTIVE.store(s.running.iter().any(|r| r.flagged), Ordering::Release);
     }
 }
 
@@ -74,8 +73,22 @@ pub(crate) fn begin(key: String, about: String, start_private: u64) -> Compiling
         start_private,
         key,
         about,
+        flagged: false,
     });
     Compiling { id }
+}
+
+/// Removes active compile entry/entries for a worker thread parked permanently by
+/// `LARP_COMPILER_GUARD` (whose `Compiling::drop` never executes), recomputing
+/// [`HOLD_ACTIVE`] immediately so a single driver compiler crash cannot wedge
+/// speculative pipeline warmup off for the remainder of the session.
+pub(crate) fn abandon(key: &str) {
+    let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
+    let before = s.running.len();
+    s.running.retain(|r| r.key != key);
+    if s.running.len() != before {
+        HOLD_ACTIVE.store(s.running.iter().any(|r| r.flagged), Ordering::Release);
+    }
 }
 
 /// Returns `true` when any compile currently exceeds [`RUNAWAY_HOLD`] or [`RUNAWAY_COMMIT_GROWTH`].
@@ -91,14 +104,15 @@ pub(crate) fn is_runaway(elapsed: Duration, start_private: u64, now_private: u64
 }
 
 /// Checks all active compiles and records strikes / persists newly quarantined keys.
-/// Returns the keys newly flagged during this check.
+/// Returns the keys that newly reached [`BAD_STRIKE_LIMIT`] during this check.
 pub(crate) fn check_active(now: Instant, now_private: u64) -> Vec<String> {
     let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
     let mut flagged = Vec::new();
     let mut any_hold = false;
-    for r in &s.running {
+    for r in &mut s.running {
         let elapsed = now.saturating_duration_since(r.began);
         if is_runaway(elapsed, r.start_private, now_private) {
+            r.flagged = true;
             any_hold = true;
             flagged.push((r.key.clone(), r.about.clone(), elapsed, now_private.saturating_sub(r.start_private)));
         }
@@ -110,6 +124,9 @@ pub(crate) fn check_active(now: Instant, now_private: u64) -> Vec<String> {
         let strikes = *count;
         if strikes >= BAD_STRIKE_LIMIT {
             s.bad.insert(key.clone(), strikes);
+            if strikes == BAD_STRIKE_LIMIT {
+                newly_bad.push(key.clone());
+            }
         }
         tracing::warn!(
             pipeline = %key,
@@ -119,7 +136,6 @@ pub(crate) fn check_active(now: Instant, now_private: u64) -> Vec<String> {
             strikes,
             "pipeline runaway compile hold (>30 s or +2 GiB commit)"
         );
-        newly_bad.push(key);
     }
     HOLD_ACTIVE.store(any_hold, Ordering::Release);
     newly_bad
@@ -214,5 +230,32 @@ mod tests {
         let parsed = parse_warm_bad(&text);
         assert_eq!(parsed, map);
         assert_eq!(parse_warm_bad("# comment\n\npso_x\n").get("pso_x"), Some(&BAD_STRIKE_LIMIT));
+    }
+
+    #[test]
+    fn abandon_clears_parked_hold_and_newly_bad_fires_once() {
+        let key = "parked_guard_test_pso";
+        // Simulate a thread parked inside `LARP_COMPILER_GUARD` whose `Compiling::drop` never runs.
+        let guard = begin(key.to_owned(), "compute test".to_owned(), 100);
+        std::mem::forget(guard);
+
+        let now = Instant::now() + RUNAWAY_HOLD;
+        // Strike 1 flags the hold but does not persist yet.
+        assert!(check_active(now, 100).is_empty());
+        assert!(hold_active());
+        assert!(!should_skip_warm(key));
+
+        // Strike 2 emits `newly_bad` once and quarantines the key.
+        assert_eq!(check_active(now, 100), vec![key.to_owned()]);
+        assert!(should_skip_warm(key));
+
+        // Strike 3 keeps hold active while parked, without re-emitting `newly_bad`.
+        assert!(check_active(now, 100).is_empty());
+        assert!(hold_active());
+
+        // `lost()` calls `abandon(key)` -> clears leaked entry & `HOLD_ACTIVE` immediately.
+        abandon(key);
+        assert!(!hold_active());
+        assert!(check_active(now, 100).is_empty());
     }
 }
