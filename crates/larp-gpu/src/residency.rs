@@ -80,15 +80,29 @@ fn stepped_priority(priority: Priority, bytes: u64) -> D3D12_RESIDENCY_PRIORITY 
     D3D12_RESIDENCY_PRIORITY(bumped.min(PRIORITY_STEP_CAP) as i32)
 }
 
-/// Never demotes an already-assigned priority (`W20A-7`).
-#[cfg(test)]
+/// Never demotes an already-assigned priority (`W20A-7`), except when
+/// `stale_demote` is explicitly requested to lower a replaced or stale RT/heap
+/// to `D3D12_RESIDENCY_PRIORITY_MINIMUM` (`09-darner daa6ec58`).
 #[inline]
-fn never_demote(current: D3D12_RESIDENCY_PRIORITY, requested: D3D12_RESIDENCY_PRIORITY) -> D3D12_RESIDENCY_PRIORITY {
+fn never_demote_unless_stale(
+    current: D3D12_RESIDENCY_PRIORITY,
+    requested: D3D12_RESIDENCY_PRIORITY,
+    stale_demote: bool,
+) -> D3D12_RESIDENCY_PRIORITY {
+    if stale_demote && requested == D3D12_RESIDENCY_PRIORITY_MINIMUM {
+        return requested;
+    }
     if (requested.0 as u32) < (current.0 as u32) {
         current
     } else {
         requested
     }
+}
+
+#[cfg(test)]
+#[inline]
+fn never_demote(current: D3D12_RESIDENCY_PRIORITY, requested: D3D12_RESIDENCY_PRIORITY) -> D3D12_RESIDENCY_PRIORITY {
+    never_demote_unless_stale(current, requested, false)
 }
 
 /// Stage 0 counter: `>= HIGH` priority calls issued with `W20A-7` stepping.
@@ -998,14 +1012,23 @@ fn on_by_card(asked: Option<&str>, own_mb: u32) -> bool {
     on_by_card_threshold(asked, own_mb, SMALL_CARD_MB)
 }
 
+fn env_flag() -> Option<&'static str> {
+    static ENV: OnceLock<Option<String>> = OnceLock::new();
+    ENV.get_or_init(|| std::env::var("LARP_RESIDENCY_PRIORITY").ok()).as_deref()
+}
+
+fn explicitly_off() -> bool {
+    env_flag().is_some_and(|v| !flag_on(Some(v)))
+}
+
 /// Whether residency priorities are enabled (`LARP_RESIDENCY_PRIORITY`:
 /// default on above 12.5 GiB VRAM, default off at or below 12.5 GiB).
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = std::env::var("LARP_RESIDENCY_PRIORITY").ok();
+        let asked = env_flag();
         let own_mb = crate::vendor::own_mb();
-        let on = on_by_card(asked.as_deref(), own_mb);
+        let on = on_by_card(asked, own_mb);
         tracing::info!(
             on,
             own_mb,
@@ -1095,6 +1118,23 @@ pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Prior
     }
     if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
         set_pageable_raw(device, &pageable, effective, priority);
+    }
+}
+
+/// Demotes a replaced or stale memory heap (`ID3D12Heap` — never a shader-visible
+/// `ID3D12DescriptorHeap`) to `D3D12_RESIDENCY_PRIORITY_MINIMUM` unless the
+/// player explicitly disabled `LARP_RESIDENCY_PRIORITY=0`.
+pub(crate) fn set_heap_stale_minimum(device: &ID3D12Device, heap: &ID3D12Heap) {
+    if explicitly_off() || !SUPPORTED.load(Ordering::Relaxed) {
+        return;
+    }
+    let target = never_demote_unless_stale(
+        D3D12_RESIDENCY_PRIORITY_HIGH,
+        Priority::Minimum.raw(),
+        true,
+    );
+    if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
+        set_pageable_raw(device, &pageable, target, Priority::Minimum);
     }
 }
 
@@ -1271,6 +1311,19 @@ mod tests {
         assert_eq!(super::stepped_priority(Priority::Low, 500 << 20).0 as u32, low);
         assert_eq!(super::never_demote(Priority::Critical.raw(), Priority::Low.raw()).0 as u32, critical);
         assert_eq!(super::never_demote(Priority::Elevated.raw(), Priority::Critical.raw()).0 as u32, critical);
+        assert_eq!(
+            super::never_demote_unless_stale(Priority::Critical.raw(), Priority::Minimum.raw(), false).0 as u32,
+            critical
+        );
+        assert_eq!(
+            super::never_demote_unless_stale(Priority::Critical.raw(), Priority::Minimum.raw(), true).0 as u32,
+            min
+        );
+        // Stale-demote override only allows Minimum, never arbitrary Low demotions.
+        assert_eq!(
+            super::never_demote_unless_stale(Priority::Critical.raw(), Priority::Low.raw(), true).0 as u32,
+            critical
+        );
     }
 
     #[test]

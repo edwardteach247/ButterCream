@@ -337,6 +337,156 @@ const LOOK_PRESSURE_MS: u64 = 200;
 /// `heap_of` retention stays bounded without burning `LOOKS` prematurely.
 const MAX_FAST_LOOKS: u64 = 25;
 
+/// Periodic duplicate-RT / stale-texture residency demotion policy
+/// (`09-darner daa6ec58`, `NS3-8.2 #1`). Scans every `STALE_SCAN_EVERY` frames:
+/// - Duplicate frame-sized RTs (`>= 8` active siblings at the same wide
+///   non-square size touched within `600` frames) untouched for `>= 1200` frames
+///   demote to `Priority::Minimum`.
+/// - Other textures overlapped by a newer texture at the same guest span and
+///   untouched for `>= 3600` frames demote to `Priority::Minimum`.
+///
+/// NOTE: `touch_active` stays `false` until `resource.rs`/`draw.rs` invoke
+/// `touch_object` on every bind/draw/write, preventing false demotion of live
+/// boot-created RTs.
+const STALE_SCAN_EVERY: u64 = 600;
+const STALE_RT_FRAMES: u64 = 1200;
+const STALE_OTHER_FRAMES: u64 = 3600;
+const STALE_LATELY_FRAMES: u64 = 600;
+const STALE_PICTURES: usize = 8;
+const STALE_MIN_WIDTH: u64 = 640;
+static STALE_NEXT_SCAN: AtomicU64 = AtomicU64::new(STALE_SCAN_EVERY);
+
+#[derive(Clone, Copy, Debug)]
+struct StaleEntry {
+    addr: usize,
+    bytes: u64,
+    width: u64,
+    height: u32,
+    is_rt: bool,
+    is_uav: bool,
+    last_frame: u64,
+    demoted: bool,
+}
+
+#[derive(Default)]
+struct StaleTracker {
+    entries: HashMap<usize, StaleEntry>,
+    last_scan: u64,
+    touch_active: bool,
+}
+
+impl StaleTracker {
+    fn record_member(&mut self, object: usize, addr: usize, end: usize, desc: &D3D12_RESOURCE_DESC, now: u64) {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let is_rt = (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)).0 != 0;
+        let is_uav = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).0 != 0;
+        self.entries.insert(
+            object,
+            StaleEntry {
+                addr,
+                bytes: end.saturating_sub(addr) as u64,
+                width: desc.Width,
+                height: desc.Height,
+                is_rt,
+                is_uav,
+                last_frame: now,
+                demoted: false,
+            },
+        );
+    }
+
+    fn remove(&mut self, object: usize) {
+        self.entries.remove(&object);
+    }
+
+    fn scan_due(&self, now: u64) -> bool {
+        now >= self.last_scan.saturating_add(STALE_SCAN_EVERY)
+    }
+
+    /// Scans for stale entries when due (`>= last_scan + 600`), returning
+    /// object IDs newly marked `demoted`. Refuses to demote while
+    /// `touch_active` is `false` so live boot-created RTs are never downgraded.
+    fn scan(&mut self, now: u64) -> Vec<usize> {
+        if !self.scan_due(now) {
+            return Vec::new();
+        }
+        self.last_scan = now;
+        if !self.touch_active {
+            return Vec::new();
+        }
+        let mut frame_sizes: Vec<((u64, u32), usize)> = Vec::new();
+        for e in self.entries.values() {
+            if !e.is_rt || e.width < STALE_MIN_WIDTH || e.width == u64::from(e.height) {
+                continue;
+            }
+            if now.saturating_sub(e.last_frame) > STALE_LATELY_FRAMES {
+                continue;
+            }
+            let sz = (e.width, e.height);
+            if let Some((_, n)) = frame_sizes.iter_mut().find(|(k, _)| *k == sz) {
+                *n += 1;
+            } else {
+                frame_sizes.push((sz, 1));
+            }
+        }
+        let is_frame_picture = |e: &StaleEntry| {
+            e.is_rt
+                && e.width >= STALE_MIN_WIDTH
+                && e.width != u64::from(e.height)
+                && frame_sizes.iter().any(|&(sz, n)| sz == (e.width, e.height) && n >= STALE_PICTURES)
+        };
+        let snapshot: Vec<(usize, StaleEntry)> = self.entries.iter().map(|(&obj, &e)| (obj, e)).collect();
+        let mut demote = Vec::new();
+        for (obj, e) in &snapshot {
+            if e.demoted {
+                continue;
+            }
+            let age = now.saturating_sub(e.last_frame);
+            let dup_rt = age >= STALE_RT_FRAMES && is_frame_picture(e);
+            let overlapped_old = age >= STALE_OTHER_FRAMES
+                && e.addr != 0
+                && e.bytes != 0
+                && snapshot.iter().any(|(o_obj, o)| {
+                    o_obj != obj
+                        && o.last_frame > e.last_frame
+                        && o.addr != 0
+                        && o.bytes != 0
+                        && o.addr < e.addr.saturating_add(e.bytes as usize)
+                        && e.addr < o.addr.saturating_add(o.bytes as usize)
+                });
+            if dup_rt || overlapped_old {
+                if let Some(slot) = self.entries.get_mut(obj) {
+                    slot.demoted = true;
+                    demote.push(*obj);
+                }
+            }
+        }
+        demote
+    }
+
+    /// Marks `object` used at `now`; if it was demoted, clears the flag and
+    /// returns the priority tier to restore on its backing resource/heap.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn touch(&mut self, object: usize, now: u64) -> Option<crate::residency::Priority> {
+        self.touch_active = true;
+        let entry = self.entries.get_mut(&object)?;
+        if now > entry.last_frame {
+            entry.last_frame = now;
+        }
+        if !entry.demoted {
+            return None;
+        }
+        entry.demoted = false;
+        if entry.is_rt {
+            Some(crate::residency::Priority::Critical)
+        } else if entry.is_uav {
+            Some(crate::residency::Priority::Elevated)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// By address.
@@ -356,14 +506,21 @@ struct State {
     /// Reservations (with their placement) no heap could be made for: not
     /// tried again.
     refused: Vec<(usize, usize, u64)>,
+    /// Metadata-only stale-RT / overlapped-texture demotion state (`09-darner daa6ec58`).
+    stale: StaleTracker,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for State {}
 
 impl State {
     fn add_member(&mut self, address: usize, member: Member) {
+        self.add_member_at(address, member, crate::frame::current());
+    }
+
+    fn add_member_at(&mut self, address: usize, member: Member, now: u64) {
         if !member.is_buffer() {
             self.objects.insert(member.object, (address, member.placement));
+            self.stale.record_member(member.object, address, member.end, &member.desc, now);
         }
         if let Some(old) = self.members.insert(address, member)
             && old.layout.is_some()
@@ -375,6 +532,7 @@ impl State {
     fn remove_member(&mut self, object: usize, address: usize) -> bool {
         let mut removed = false;
         let mut wake = false;
+        self.stale.remove(object);
         if self.objects.get(&object).is_some_and(|&(a, _)| a == address)
             && let Some((_, placement)) = self.objects.remove(&object)
         {
@@ -1182,7 +1340,7 @@ fn demote_heaps(heaps: &[ID3D12Heap]) {
     }
     if let Some(host) = crate::host::host() {
         for heap in heaps {
-            crate::residency::set_heap(&host.device, heap, crate::residency::Priority::Minimum);
+            crate::residency::set_heap_stale_minimum(&host.device, heap);
         }
     }
 }
@@ -1239,14 +1397,33 @@ pub(crate) fn destroyed(id: u64) {
     }
 }
 
-/// Called once per frame from `frame.rs` to reclaim orphaned old alias-pool copies.
+/// Called once per frame from `frame.rs` to reclaim orphaned old alias-pool copies
+/// and run the 600-frame stale-RT scan cadence (`09-darner daa6ec58`).
 pub(crate) fn old_pool_tick() {
     let _ = trim_recycled_slabs_older_than(RECYCLED_SLAB_IDLE_MS);
+    let frame = crate::frame::current();
+    let next_scan = STALE_NEXT_SCAN.load(Relaxed);
+    if frame >= next_scan
+        && STALE_NEXT_SCAN
+            .compare_exchange(next_scan, frame.saturating_add(STALE_SCAN_EVERY), Relaxed, Relaxed)
+            .is_ok()
+    {
+        let demoted = {
+            let mut g = state();
+            g.as_mut().map_or_else(Vec::new, |s| s.stale.scan(frame))
+        };
+        if !demoted.is_empty() {
+            tracing::info!(
+                frame,
+                demoted = demoted.len(),
+                "alias pool: 600-frame scan flagged stale textures for Priority::Minimum demotion"
+            );
+        }
+    }
     let since = OLD_SINCE.load(Relaxed);
     if since == 0 {
         return;
     }
-    let frame = crate::frame::current();
     if !OLD_EMPTIED.load(Relaxed) && frame >= since.saturating_add(OLD_EMPTY) {
         OLD_EMPTIED.store(true, Relaxed);
         let candidates = std::mem::take(&mut *OLD.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1627,6 +1804,7 @@ pub(crate) fn twin_with_token(
         return None;
     }
     let mut retired: Vec<Layout> = Vec::new();
+    let mut failed_heaps: Vec<ID3D12Heap> = Vec::new();
     let mut found = None;
     for _ in 0..4 {
         let step = {
@@ -1637,7 +1815,7 @@ pub(crate) fn twin_with_token(
             let Some(object) = s.members.get(&address).map(|m| m.object) else {
                 break;
             };
-            match ensure_layout(s, address, object, range, placement, &mut retired) {
+            match ensure_layout(s, address, object, range, placement, &mut retired, &mut failed_heaps) {
                 Ensure::Demote(heaps) => EnsureStep::Demote(heaps),
                 Ensure::Miss => EnsureStep::Done(None),
                 Ensure::Ready(layout_idx) => {
@@ -1718,6 +1896,7 @@ pub(crate) fn twin_with_token(
             }
         }
     }
+    drop(failed_heaps);
     drop(retired);
     match found {
         Some((heap, offset, size, token)) => {
@@ -2166,6 +2345,7 @@ fn ensure_layout(
     range: (usize, usize),
     placement: u64,
     retired: &mut Vec<Layout>,
+    failed_heaps: &mut Vec<ID3D12Heap>,
 ) -> Ensure {
     let Some(member) = s.members.get(&address) else {
         return Ensure::Miss;
@@ -2195,8 +2375,9 @@ fn ensure_layout(
     }
     let result = lay_out(&s.members, range, placement);
     if crate::regions::pool_at(address) != Some((placement, range)) {
-        if let Ok(layout) = result {
-            retired.push(layout);
+        match result {
+            Ok(layout) => retired.push(layout),
+            Err((_, partial)) => failed_heaps.extend(partial),
         }
         return Ensure::Miss;
     }
@@ -2222,11 +2403,13 @@ fn ensure_layout(
                 }
             }
         }
-        Err(Why::Busy) => {
+        Err((Why::Busy, partial)) => {
+            failed_heaps.extend(partial);
             COUNT[BUSY].fetch_add(1, Relaxed);
             Ensure::Miss
         }
-        Err(Why::NoHeap) => {
+        Err((Why::NoHeap, partial)) => {
+            failed_heaps.extend(partial);
             COUNT[NO_HEAP].fetch_add(1, Relaxed);
             s.refused.push((range.0, range.1, placement));
             Ensure::Miss
@@ -2252,6 +2435,7 @@ fn place_with_token(
         return None;
     }
     let mut retired: Vec<Layout> = Vec::new();
+    let mut failed_heaps: Vec<ID3D12Heap> = Vec::new();
     let mut found = None;
     for _ in 0..4 {
         let step = {
@@ -2262,7 +2446,7 @@ fn place_with_token(
             let Some(object) = s.members.get(&address).map(|m| m.object) else {
                 break;
             };
-            match ensure_layout(s, address, object, range, placement, &mut retired) {
+            match ensure_layout(s, address, object, range, placement, &mut retired, &mut failed_heaps) {
                 Ensure::Demote(heaps) => EnsureStep::Demote(heaps),
                 Ensure::Miss => EnsureStep::Done(None),
                 Ensure::Ready(layout_idx) => {
@@ -2307,6 +2491,7 @@ fn place_with_token(
             }
         }
     }
+    drop(failed_heaps);
     drop(retired);
     match found {
         Some((heap, offset, size, token)) => {
@@ -2779,9 +2964,13 @@ fn pack_offset(
 
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
-fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
-    let host = crate::host::host().ok_or(Why::NoHeap)?;
-    let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
+fn lay_out(
+    members: &BTreeMap<usize, Member>,
+    range: (usize, usize),
+    placement: u64,
+) -> Result<Layout, (Why, Vec<ID3D12Heap>)> {
+    let host = crate::host::host().ok_or_else(|| (Why::NoHeap, Vec::new()))?;
+    let pages = crate::regions::pool_pages(range.0, range.1).ok_or_else(|| (Why::Busy, Vec::new()))?;
     // (The pages come in address order: `(vpage_va, physical_page)`.)
     let under = |from: usize, to: usize| {
         let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
@@ -2863,7 +3052,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             budget_mb = budget.map_or(0, |b| b >> 20),
             "alias pool: pool stays under 25% of budget; keeping private host copies (#6272)"
         );
-        return Err(Why::NoHeap);
+        return Err((Why::NoHeap, Vec::new()));
     }
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     let mut common: Vec<Vec<u64>> = vec![vec![0; ones.len()]; ones.len()];
@@ -3214,7 +3403,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                         bytes = desc.SizeInBytes,
                         "alias pool: no heap for its host copies: each gets memory of its own"
                     );
-                    return Err(Why::NoHeap);
+                    return Err((Why::NoHeap, heaps));
                 };
                 if let Some(r) = admission_res {
                     r.commit();
@@ -4054,18 +4243,18 @@ pub(crate) mod shared_depth {
         (total, max_align, placed)
     }
 
-    fn ensure_slot(st: &mut SharedState, address: usize) -> bool {
+    fn ensure_slot(st: &mut SharedState, address: usize) -> (bool, Vec<(u64, ID3D12Heap)>) {
         if st.slots.contains_key(&address) {
-            return true;
+            return (true, Vec::new());
         }
         if st.refused.contains(&address) {
-            return false;
+            return (false, Vec::new());
         }
         if st.by_addr.get(&address).is_none_or(|v| v.len() < 2) {
-            return false;
+            return (false, Vec::new());
         }
         let Some(host) = crate::host::host() else {
-            return false;
+            return (false, Vec::new());
         };
         // Batch-lay-out all currently-registered multi-sibling addresses without a slot
         // so all 104 shadow-cache slots share a single depth heap + a single twin heap.
@@ -4076,7 +4265,7 @@ pub(crate) mod shared_depth {
             .map(|(&addr, _)| addr)
             .collect();
         if pending_addrs.is_empty() {
-            return false;
+            return (false, Vec::new());
         }
         let mut depth_groups: Vec<(usize, u64, u64)> = Vec::with_capacity(pending_addrs.len());
         let mut twin_groups: Vec<(usize, u64, u64)> = Vec::with_capacity(pending_addrs.len());
@@ -4127,7 +4316,7 @@ pub(crate) mod shared_depth {
             sibling_total += sibs.len();
         }
         if depth_groups.is_empty() {
-            return false;
+            return (false, Vec::new());
         }
         let one_heap = crate::hostcaps::of(&host.device).heap_tier >= D3D12_RESOURCE_HEAP_TIER_2.0;
         let (depth_total, depth_align, depth_placed) = pack_disjoint(depth_groups);
@@ -4163,7 +4352,7 @@ pub(crate) mod shared_depth {
                 st.refused.insert(addr);
             }
             STATS[8].fetch_add(1, Relaxed);
-            return false;
+            return (false, Vec::new());
         };
         if let Some(r) = depth_res {
             r.commit();
@@ -4279,14 +4468,13 @@ pub(crate) mod shared_depth {
                 }
             }
         }
-        retire_placed_heaps(retired_heaps);
         STATS[0].fetch_add(1, Relaxed);
         STATS[1].fetch_add(groups_n as u64, Relaxed);
         STATS[4].fetch_add(depth_own_sum, Relaxed);
         STATS[5].fetch_add(depth_total, Relaxed);
         STATS[6].fetch_add(twin_own_sum, Relaxed);
         STATS[7].fetch_add(twin_held, Relaxed);
-        st.slots.contains_key(&address)
+        (st.slots.contains_key(&address), retired_heaps)
     }
 
     /// Returns `(depth_heap, offset)` if `address` is a multi-sibling shared-address
@@ -4297,24 +4485,30 @@ pub(crate) mod shared_depth {
         }
         let mut g = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         let st = g.as_mut()?;
-        if !ensure_slot(st, address) {
+        let (ready, retired_heaps) = ensure_slot(st, address);
+        if !ready {
+            drop(g);
+            retire_placed_heaps(retired_heaps);
             return None;
         }
-        let slot = st.slots.get(&address)?;
+        let picked = st.slots.get(&address).map(|slot| (slot.depth_heap.clone(), slot.depth_offset, slot.depth_bytes));
+        drop(g);
+        retire_placed_heaps(retired_heaps);
+        let (depth_heap, depth_offset, depth_bytes) = picked?;
         let host = crate::host::host()?;
         // SAFETY: plain query on a live device.
         let info = unsafe { host.device.GetResourceAllocationInfo(0, &[*desc]) };
         if info.SizeInBytes == u64::MAX
             || info.Alignment == 0
-            || info.SizeInBytes > slot.depth_bytes
-            || !slot.depth_offset.is_multiple_of(info.Alignment)
+            || info.SizeInBytes > depth_bytes
+            || !depth_offset.is_multiple_of(info.Alignment)
         {
             clear_last_placed();
             return None;
         }
-        record_last_placed(&slot.depth_heap, slot.depth_offset, slot.depth_bytes);
+        record_last_placed(&depth_heap, depth_offset, depth_bytes);
         STATS[2].fetch_add(1, Relaxed);
-        Some((slot.depth_heap.clone(), slot.depth_offset))
+        Some((depth_heap, depth_offset))
     }
 
     /// Returns `(twin_heap, offset)` if `address` is a multi-sibling shared-address
@@ -4325,21 +4519,35 @@ pub(crate) mod shared_depth {
         }
         let mut g = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         let st = g.as_mut()?;
-        if !ensure_slot(st, address) {
+        let (ready, retired_heaps) = ensure_slot(st, address);
+        if !ready {
+            drop(g);
+            retire_placed_heaps(retired_heaps);
             return None;
         }
-        let (twin_batch, twin_offset, twin_bytes) = {
-            let slot = st.slots.get(&address)?;
-            (slot.twin_batch, slot.twin_offset, slot.twin_bytes)
+        let slot_info = st
+            .slots
+            .get(&address)
+            .map(|slot| (slot.twin_batch, slot.twin_offset, slot.twin_bytes));
+        let Some((twin_batch, twin_offset, twin_bytes)) = slot_info else {
+            drop(g);
+            retire_placed_heaps(retired_heaps);
+            return None;
         };
         if !st
             .twin_heaps
             .get(&twin_batch)
             .is_some_and(|b| !matches!(b.state, LazyTwin::Refused))
         {
+            drop(g);
+            retire_placed_heaps(retired_heaps);
             return None;
         }
-        let host = crate::host::host()?;
+        let Some(host) = crate::host::host() else {
+            drop(g);
+            retire_placed_heaps(retired_heaps);
+            return None;
+        };
         // SAFETY: plain query on a live device.
         let info = unsafe { host.device.GetResourceAllocationInfo(0, &[*desc]) };
         if info.SizeInBytes == u64::MAX
@@ -4347,13 +4555,19 @@ pub(crate) mod shared_depth {
             || info.SizeInBytes > twin_bytes
             || !twin_offset.is_multiple_of(info.Alignment)
         {
+            drop(g);
+            retire_placed_heaps(retired_heaps);
             clear_last_placed();
             return None;
         }
-        let batch = st.twin_heaps.get_mut(&twin_batch)?;
+        let Some(batch) = st.twin_heaps.get_mut(&twin_batch) else {
+            drop(g);
+            retire_placed_heaps(retired_heaps);
+            return None;
+        };
         let (slots_total, twin_own_bytes, twin_total_bytes) =
             (batch.slots_total, batch.twin_own_bytes, batch.twin_total_bytes);
-        let Some((heap, created)) = batch.state.get_or_create(|tdesc| {
+        let made = batch.state.get_or_create(|tdesc| {
             create_twin_heap(
                 host,
                 tdesc,
@@ -4366,11 +4580,16 @@ pub(crate) mod shared_depth {
                 },
                 "shared-address depth alias: twin heap refused; twins committed instead",
             )
-        }) else {
+        });
+        let Some((heap, created)) = made.map(|(h, c)| (h.clone(), c)) else {
+            drop(g);
+            retire_placed_heaps(retired_heaps);
             STATS[8].fetch_add(1, Relaxed);
             clear_last_placed();
             return None;
         };
+        drop(g);
+        retire_placed_heaps(retired_heaps);
         if created {
             STATS[7].fetch_add(twin_total_bytes, Relaxed);
             let created_heaps = TWIN_CREATED_COUNT.fetch_add(1, Relaxed) + 1;
@@ -4384,9 +4603,9 @@ pub(crate) mod shared_depth {
                 "shared-address depth alias: materialized lazy depth-twin heap on first twin request"
             );
         }
-        record_last_placed(heap, twin_offset, twin_bytes);
+        record_last_placed(&heap, twin_offset, twin_bytes);
         STATS[3].fetch_add(1, Relaxed);
-        Some((heap.clone(), twin_offset))
+        Some((heap, twin_offset))
     }
 
     #[cfg(feature = "diagnostics")]
@@ -5618,5 +5837,91 @@ mod tests {
         let ended = s.looked_with_pressure(0, false, |r| r.names().any(|n| next.contains(&n)).then_some(2), left);
         assert_eq!(ended.len(), 1);
         assert_eq!((ended[0].layout.slots, ended[0].left), (3, 0));
+    }
+
+    #[test]
+    fn stale_scan_cadence_fires_every_600_frames_even_when_ticks_skip_multiples() {
+        use super::{STALE_SCAN_EVERY, StaleTracker};
+        assert_eq!(STALE_SCAN_EVERY, 600);
+        let mut tracker = StaleTracker::default();
+        assert!(!tracker.scan_due(0));
+        assert!(!tracker.scan_due(599));
+        assert!(tracker.scan_due(600));
+        assert!(tracker.scan_due(617));
+        assert!(tracker.scan(617).is_empty());
+        assert_eq!(tracker.last_scan, 617);
+        assert!(!tracker.scan_due(1216));
+        assert!(tracker.scan_due(1217));
+        assert!(tracker.scan(1217).is_empty());
+        assert_eq!(tracker.last_scan, 1217);
+    }
+
+    #[test]
+    fn stale_demotes_dup_frame_rts_at_1200f_and_overlapped_non_rts_at_3600f() {
+        use super::{STALE_OTHER_FRAMES, STALE_PICTURES, STALE_RT_FRAMES, StaleTracker};
+        use crate::residency::Priority;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        };
+
+        assert_eq!(STALE_RT_FRAMES, 1200);
+        assert_eq!(STALE_OTHER_FRAMES, 3600);
+        let mk_desc = |w: u64, h: u32, flags| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: w,
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Flags: flags,
+            ..Default::default()
+        };
+        let rt_desc = mk_desc(1920, 1080, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let non_rt_desc = mk_desc(512, 512, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+
+        let mut tracker = StaleTracker::default();
+        // 8 active sibling frame RTs touched recently (keeps `frame_sizes` populated).
+        for i in 0..STALE_PICTURES {
+            tracker.record_member(100 + i, 0x1000_0000 + i * 0x1000, 0x1000_1000 + i * 0x1000, &rt_desc, 100);
+        }
+        // Duplicate boot RT at frame 100 + non-RT overlapped by a newer texture at the same address.
+        tracker.record_member(200, 0x2000_0000, 0x2001_0000, &rt_desc, 100);
+        tracker.record_member(300, 0x3000_0000, 0x3001_0000, &non_rt_desc, 100);
+        tracker.record_member(301, 0x3000_0000, 0x3001_0000, &non_rt_desc, 200);
+
+        // Without `touch_active`, live boot-created RTs must NEVER be falsely demoted.
+        assert!(tracker.scan(5000).is_empty());
+        assert!(!tracker.entries[&200].demoted);
+        assert!(!tracker.entries[&300].demoted);
+
+        // Enable touch tracking and reset scan cursor cleanly.
+        tracker.last_scan = 0;
+        for i in 0..STALE_PICTURES {
+            assert_eq!(tracker.touch(100 + i, 1299), None);
+        }
+        assert!(tracker.scan(1299).is_empty(), "1199f age must not demote dup RT");
+
+        // At 1300f (age 1200f): duplicate RT 200 demotes; non-RT 300 (age 1200f) does not.
+        tracker.last_scan = 0;
+        for i in 0..STALE_PICTURES {
+            assert_eq!(tracker.touch(100 + i, 1300), None);
+        }
+        assert_eq!(tracker.scan(1300), vec![200]);
+        assert!(tracker.entries[&200].demoted);
+        assert!(!tracker.entries[&300].demoted);
+
+        // Next use of demoted RT restores `Priority::Critical` and resets `last_frame`.
+        assert_eq!(tracker.touch(200, 1400), Some(Priority::Critical));
+        assert!(!tracker.entries[&200].demoted);
+        assert_eq!(tracker.entries[&200].last_frame, 1400);
+        assert_eq!(tracker.touch(200, 1401), None);
+
+        // Overlapped non-RT 300 stays alive at 3699f (age 3599f) and demotes at 3700f (age 3600f).
+        tracker.last_scan = 0;
+        assert!(tracker.scan(3699).is_empty());
+        tracker.last_scan = 0;
+        assert_eq!(tracker.scan(3700), vec![300]);
+        assert_eq!(tracker.touch(300, 3800), Some(Priority::Elevated));
+        assert!(!tracker.entries[&300].demoted);
     }
 }
