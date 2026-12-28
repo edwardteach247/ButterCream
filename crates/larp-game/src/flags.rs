@@ -730,7 +730,6 @@ define_larp_flags! {
     // Wave NS3-3 runtime flags (non-shader-cache; LARP_DIRECT_SM66_BINDLESS &
     // LARP_USER_DATA_DENSE affect DXIL codegen and stay out of RUNTIME_ONLY).
     "LARP_ASYNC_COMPUTE" => FlagCategory::SafetySwitch,
-    "LARP_BAPHOMET_COALESCE" => FlagCategory::BurnIn { expires: "8.3" },
     "LARP_DIRECT_SEG_RECORDER" => FlagCategory::BurnIn { expires: "8.3" },
     "LARP_GUEST_ASYNC_BESIDE" => FlagCategory::HwTier,
     "LARP_MAKEAHEAD" => FlagCategory::BurnIn { expires: "8.3" },

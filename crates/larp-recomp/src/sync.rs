@@ -1073,9 +1073,19 @@ pub extern "win64" fn recomp_critical_section_lock(lock: *mut u8) {
 const MPMC_RING_STRIDE: usize = 0x6008;
 const MPMC_RING_MASK: u32 = 0x7ff; // 2048 slots
 const MPMC_RING_CAP: u32 = 0x800;
+const MPMC_MAX_BACKOFF: u32 = 16;
+
+#[inline(always)]
+fn mpmc_spin_backoff(backoff: &mut u32) {
+    for _ in 0..*backoff {
+        core::hint::spin_loop();
+    }
+    *backoff = (*backoff << 1).min(MPMC_MAX_BACKOFF);
+}
 
 /// Out-of-line Vyukov bounded MPMC dequeue (`+0x4d9da60`), invoked only when
-/// `recomp_mpmc_priority_pop` observes `head != tail`.
+/// `recomp_mpmc_priority_pop` observes `head != tail` and `seq >= tail + 1`
+/// (loaded with `Acquire` ordering).
 ///
 /// Layout of each ring (`0x6008` bytes):
 /// - `[ring + 0x00]`: `AtomicU32` enqueue head
@@ -1083,14 +1093,15 @@ const MPMC_RING_CAP: u32 = 0x800;
 /// - `[ring + 0x08..0x2008]`: `[AtomicU32; 2048]` per-slot sequence numbers
 /// - `[ring + 0x2008..0x6008]`: `[u64; 2048]` per-slot payloads
 #[inline(never)]
-unsafe fn mpmc_dequeue_nonempty(ring: *mut u8, mut tail: u32) -> usize {
-    // SAFETY: `ring` points to a valid `0x6008`-byte Vyukov priority ring.
+unsafe fn mpmc_dequeue_nonempty(ring: *mut u8, mut tail: u32, mut seq: u32) -> usize {
+    // SAFETY: `ring` points to a valid `0x6008`-byte Vyukov priority ring, and
+    // `seq` was loaded with `Acquire` from `ring + 0x08 + (tail & MASK) * 4`.
     unsafe {
         let tail_atomic = &*(ring.add(0x04) as *const AtomicU32);
+        let mut slot_idx = (tail & MPMC_RING_MASK) as usize;
+        let mut seq_atomic = &*(ring.add(0x08 + slot_idx * 4) as *const AtomicU32);
+        let mut backoff = 1u32;
         loop {
-            let slot_idx = (tail & MPMC_RING_MASK) as usize;
-            let seq_atomic = &*(ring.add(0x08 + slot_idx * 4) as *const AtomicU32);
-            let seq = seq_atomic.load(Acquire);
             let diff = seq.wrapping_sub(tail.wrapping_add(1)) as i32;
             if diff == 0 {
                 #[cfg(target_arch = "x86_64")]
@@ -1109,19 +1120,24 @@ unsafe fn mpmc_dequeue_nonempty(ring: *mut u8, mut tail: u32) -> usize {
                         seq_atomic.store(tail.wrapping_add(MPMC_RING_CAP), Release);
                         return val;
                     }
-                    Err(actual) => {
-                        tail = actual;
-                        core::hint::spin_loop();
+                    Err(_) => {
+                        // Back off and reload `tail` before re-reading `seq` so
+                        // contending consumers stop hammering the shared 64B line.
+                        mpmc_spin_backoff(&mut backoff);
+                        tail = tail_atomic.load(Relaxed);
                     }
                 }
             } else if diff > 0 {
-                // Another consumer advanced `tail`; reload and retry.
-                core::hint::spin_loop();
+                // Another consumer advanced `tail`; back off, reload, and retry.
+                mpmc_spin_backoff(&mut backoff);
                 tail = tail_atomic.load(Relaxed);
             } else {
                 // Queue is empty (`diff < 0`); try next lower priority.
                 return 0;
             }
+            slot_idx = (tail & MPMC_RING_MASK) as usize;
+            seq_atomic = &*(ring.add(0x08 + slot_idx * 4) as *const AtomicU32);
+            seq = seq_atomic.load(Acquire);
         }
     }
 }
@@ -1148,9 +1164,19 @@ pub extern "win64" fn recomp_mpmc_priority_pop(pool: *const u8) -> usize {
             let ht = (&*(ring as *const AtomicU64)).load(Relaxed);
             let tail = (ht >> 32) as u32;
             if (ht as u32) != tail {
-                let val = mpmc_dequeue_nonempty(ring, tail);
-                if val != 0 {
-                    return val;
+                // Fast-check `seq` with `Acquire` before calling the out-of-line
+                // dequeue helper, skipping false positives when a producer has
+                // reserved `head` but not yet published `seq = tail + 1`.
+                let slot_idx = (tail & MPMC_RING_MASK) as usize;
+                let seq = (&*(ring.add(0x08 + slot_idx * 4) as *const AtomicU32)).load(Acquire);
+                let diff = seq.wrapping_sub(tail.wrapping_add(1)) as i32;
+                if diff >= 0 {
+                    let val = mpmc_dequeue_nonempty(ring, tail, seq);
+                    if val != 0 {
+                        return val;
+                    }
+                } else {
+                    core::hint::spin_loop();
                 }
             }
             if ring == base {
@@ -1397,17 +1423,18 @@ pub extern "win64" fn recomp_critical_section_unlock(lock: *mut u8) {
 // 6. `SYNC_PushMpmcPriorityQueue` (`+0x4da41a0`).
 
 pub extern "win64" fn recomp_mpmc_priority_push(queue: *mut u8, item: *mut u8) {
-    // SAFETY: mirrors `+0x4da41a0` bit-for-bit with `spin_loop()` backoff.
+    // SAFETY: mirrors `+0x4da41a0` bit-for-bit with bounded `spin_loop()` backoff.
     unsafe {
         let prio = item.add(0x0c).read() as usize;
         let ring = queue.add(prio * 0x6008);
         let tail_atomic = &*(ring as *const AtomicU32);
         let mut pos = tail_atomic.load(Relaxed);
+        let mut backoff = 1u32;
         loop {
             let slot = (pos & 0x7ff) as usize;
             let seq_slot = &*(ring.add(0x08 + slot * 4) as *const AtomicU32);
             if seq_slot.load(Acquire) != pos {
-                core::hint::spin_loop();
+                mpmc_spin_backoff(&mut backoff);
                 pos = tail_atomic.load(Relaxed);
                 continue;
             }
@@ -1418,9 +1445,9 @@ pub extern "win64" fn recomp_mpmc_priority_push(queue: *mut u8, item: *mut u8) {
                     seq_slot.store(next, Release);
                     return;
                 }
-                Err(actual) => {
-                    pos = actual;
-                    core::hint::spin_loop();
+                Err(_) => {
+                    mpmc_spin_backoff(&mut backoff);
+                    pos = tail_atomic.load(Relaxed);
                 }
             }
         }
@@ -2230,6 +2257,147 @@ mod tests {
 
             (pool.add(0x18) as *mut i32).write(-1);
             assert_eq!(recomp_mpmc_priority_pop(pool), 0);
+        }
+    }
+
+    #[test]
+    fn mpmc_priority_queue_orders_priorities_handles_wrap_and_contention() {
+        use std::sync::{Arc, Barrier};
+
+        const PRIOS: usize = 3;
+        let mut rings = vec![0u64; PRIOS * MPMC_RING_STRIDE / 8];
+        let mut pool_words = [0u64; 4];
+        unsafe {
+            let r0 = rings.as_mut_ptr().cast::<u8>();
+            for p in 0..PRIOS {
+                let r = r0.add(p * MPMC_RING_STRIDE);
+                for i in 0..MPMC_RING_CAP {
+                    (r.add(0x08 + (i as usize) * 4) as *mut u32).write(i);
+                }
+            }
+            let pool = pool_words.as_mut_ptr().cast::<u8>();
+            (pool.add(0x08) as *mut *mut u8).write(r0);
+            (pool.add(0x18) as *mut i32).write((PRIOS - 1) as i32);
+
+            // 1. Strict priority order + FIFO within each priority ring.
+            let mut items = [[0u8; 16]; 5];
+            let prios = [0u8, 2, 1, 2, 0];
+            for (item, &prio) in items.iter_mut().zip(prios.iter()) {
+                item[0x0c] = prio;
+                recomp_mpmc_priority_push(r0, item.as_mut_ptr());
+            }
+            let expected = [
+                items.as_ptr().add(1) as usize,
+                items.as_ptr().add(3) as usize,
+                items.as_ptr().add(2) as usize,
+                items.as_ptr() as usize,
+                items.as_ptr().add(4) as usize,
+            ];
+            for want in expected {
+                assert_eq!(recomp_mpmc_priority_pop(pool), want);
+            }
+            assert_eq!(recomp_mpmc_priority_pop(pool), 0);
+
+            // 2. Wrap-around at tail = u32::MAX (unpublished false-positive
+            //    fallthrough on ring 2 and published dequeue on ring 1).
+            let r1 = r0.add(MPMC_RING_STRIDE);
+            let r2 = r0.add(2 * MPMC_RING_STRIDE);
+            let last_slot = MPMC_RING_MASK as usize;
+            (r2 as *mut u32).write(0);
+            (r2.add(0x04) as *mut u32).write(u32::MAX);
+            (r2.add(0x08 + last_slot * 4) as *mut u32).write(u32::MAX);
+
+            (r1 as *mut u32).write(0);
+            (r1.add(0x04) as *mut u32).write(u32::MAX);
+            (r1.add(0x08 + last_slot * 4) as *mut u32).write(0);
+            (r1.add(0x2008 + last_slot * 8) as *mut usize).write(0xcafe_babe);
+
+            assert_eq!(recomp_mpmc_priority_pop(pool), 0xcafe_babe);
+            assert_eq!((r1.add(0x04) as *const u32).read(), 0);
+            assert_eq!(
+                (r1.add(0x08 + last_slot * 4) as *const u32).read(),
+                u32::MAX.wrapping_add(MPMC_RING_CAP)
+            );
+            // Reset all rings to a clean empty state for the contention test
+            // (part 1 advanced head/tail/seq on slots 0..=1 across all prios).
+            for p in 0..PRIOS {
+                let r = r0.add(p * MPMC_RING_STRIDE);
+                (r as *mut u32).write(0);
+                (r.add(0x04) as *mut u32).write(0);
+                for i in 0..MPMC_RING_CAP {
+                    (r.add(0x08 + (i as usize) * 4) as *mut u32).write(i);
+                }
+            }
+
+            // 3. Multi-threaded push/pop contention across all priorities.
+            const PRODUCERS: usize = 4;
+            const CONSUMERS: usize = 4;
+            const PER_PRODUCER: usize = 1000;
+            const TOTAL: usize = PRODUCERS * PER_PRODUCER;
+            let mut stress_items = vec![[0u8; 16]; TOTAL];
+            for (idx, item) in stress_items.iter_mut().enumerate() {
+                let id_bytes = (idx as u32).to_le_bytes();
+                item[0..4].copy_from_slice(&id_bytes);
+                item[0x0c] = (idx % PRIOS) as u8;
+            }
+            let seen: Arc<Vec<AtomicU32>> =
+                Arc::new((0..TOTAL).map(|_| AtomicU32::new(0)).collect());
+            let popped = Arc::new(AtomicUsize::new(0));
+            let barrier = Arc::new(Barrier::new(PRODUCERS + CONSUMERS));
+            let queue_addr = r0 as usize;
+            let pool_addr = pool as usize;
+            let items_addr = stress_items.as_mut_ptr() as usize;
+
+            let mut handles = Vec::with_capacity(PRODUCERS + CONSUMERS);
+            for pid in 0..PRODUCERS {
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    let q = queue_addr as *mut u8;
+                    let base_item = items_addr as *mut [u8; 16];
+                    for j in 0..PER_PRODUCER {
+                        let idx = pid * PER_PRODUCER + j;
+                        let item = base_item.add(idx).cast::<u8>();
+                        recomp_mpmc_priority_push(q, item);
+                    }
+                }));
+            }
+            for _ in 0..CONSUMERS {
+                let (b, seen, popped) =
+                    (Arc::clone(&barrier), Arc::clone(&seen), Arc::clone(&popped));
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    let p = pool_addr as *const u8;
+                    while popped.load(Acquire) < TOTAL {
+                        let ptr = recomp_mpmc_priority_pop(p);
+                        if ptr != 0 {
+                            let id = (ptr as *const u32).read_unaligned() as usize;
+                            assert!(id < TOTAL, "out-of-range item id {id}");
+                            assert_eq!(
+                                seen[id].fetch_add(1, Relaxed),
+                                0,
+                                "duplicate pop for item {id}"
+                            );
+                            popped.fetch_add(1, Release);
+                        } else {
+                            core::hint::spin_loop();
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(popped.load(Acquire), TOTAL);
+            assert!(seen.iter().all(|c| c.load(Acquire) == 1));
+            for p in 0..PRIOS {
+                let r = r0.add(p * MPMC_RING_STRIDE);
+                assert_eq!(
+                    (r as *const u32).read(),
+                    (r.add(0x04) as *const u32).read(),
+                    "ring {p} not empty after draining"
+                );
+            }
         }
     }
 

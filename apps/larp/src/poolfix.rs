@@ -2984,3 +2984,183 @@ pub unsafe fn install_texture_room(
     }
     .map_err(|e| format!("{e:#}"))
 }
+
+// ---------------------------------------------------------------------------
+// NS3-8.1 #8c (`46-ravana c29bb994`): Series S graphics heap floor guard
+// + NS3-7.3 #4 (`WL3-M2`): Arena 4 shutdown summary logger.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeriesSHeapAction {
+    SkipNotSeriesS,
+    SkipLowHostRam,
+    AlreadyExpanded,
+    Upgrade,
+    Mismatch,
+}
+
+fn series_s_heap_action(
+    is_series_s: bool,
+    host_ram_gib: u64,
+    cur_s: u64,
+    cur_x: u64,
+) -> SeriesSHeapAction {
+    use larp_loader::larp_titledb::rvadb::w24::series_s_heap as s;
+    if !is_series_s {
+        return SeriesSHeapAction::SkipNotSeriesS;
+    }
+    if host_ram_gib < s::MIN_HOST_RAM_GIB {
+        return SeriesSHeapAction::SkipLowHostRam;
+    }
+    if cur_s >= s::SERIES_X_HEAP_BYTES {
+        return SeriesSHeapAction::AlreadyExpanded;
+    }
+    if cur_s == s::SERIES_S_HEAP_BYTES && cur_x == s::SERIES_X_HEAP_BYTES {
+        return SeriesSHeapAction::Upgrade;
+    }
+    SeriesSHeapAction::Mismatch
+}
+
+/// Ensures a Series S retail `1.0.2.1` image with `host_ram_gib >= 16` has at
+/// least the Series X `2,199 MiB` main graphics heap floor (`46-ravana c29bb994`).
+///
+/// Must only be called *after* `hooks::capacities`: ButterCream already lifts
+/// both table slots to `WC_HEAP = 0xF000_0000` (3,840 MiB demand-committed), so
+/// this helper treats `cur_s >= 2,199 MiB` as `AlreadyExpanded` and never shrinks it.
+pub fn ensure_series_s_graphics_heap_floor(
+    blake3_hex: &str,
+    base: usize,
+    image_size: usize,
+    is_series_s: bool,
+    host_ram_gib: u64,
+) -> bool {
+    use larp_loader::larp_titledb::rvadb::{resolve_rva, w24::series_s_heap as s};
+    if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) || base == 0 {
+        return false;
+    }
+    let Some(end_s) = s::SERIES_S_HEAP_RVA.checked_add(8) else {
+        return false;
+    };
+    let Some(end_x) = s::SERIES_X_HEAP_RVA.checked_add(8) else {
+        return false;
+    };
+    if end_s > image_size || end_x > image_size {
+        return false;
+    }
+    let mut b_s = [0u8; 8];
+    let mut b_x = [0u8; 8];
+    let addr_s = resolve_rva(base, s::SERIES_S_HEAP_RVA);
+    let addr_x = resolve_rva(base, s::SERIES_X_HEAP_RVA);
+    if !read_process_bytes(addr_s, &mut b_s) || !read_process_bytes(addr_x, &mut b_x) {
+        return false;
+    }
+    let cur_s = u64::from_le_bytes(b_s);
+    let cur_x = u64::from_le_bytes(b_x);
+    match series_s_heap_action(is_series_s, host_ram_gib, cur_s, cur_x) {
+        SeriesSHeapAction::SkipNotSeriesS | SeriesSHeapAction::SkipLowHostRam => false,
+        SeriesSHeapAction::AlreadyExpanded => {
+            tracing::debug!(
+                cur_mib = cur_s >> 20,
+                "poolfix: Series S main graphics heap already >= 2,199 MiB (WC_HEAP preserved)"
+            );
+            true
+        }
+        SeriesSHeapAction::Mismatch => {
+            tracing::warn!(
+                cur_s_mib = cur_s >> 20,
+                cur_x_mib = cur_x >> 20,
+                "poolfix: Series S graphics heap table mismatch; keeping stock size"
+            );
+            false
+        }
+        SeriesSHeapAction::Upgrade => {
+            let own = s::SERIES_S_HEAP_BYTES.to_le_bytes();
+            let target = s::SERIES_X_HEAP_BYTES.to_le_bytes();
+            // SAFETY: mapped verified retail image before title threads start; both table entries checked.
+            match unsafe { larp_loader::patch(addr_s, &own, &target) } {
+                Ok(()) => {
+                    tracing::info!(
+                        from_mib = s::SERIES_S_HEAP_BYTES >> 20,
+                        to_mib = s::SERIES_X_HEAP_BYTES >> 20,
+                        host_ram_gib,
+                        "poolfix: lifted Series S main graphics heap floor to Series X size"
+                    );
+                    true
+                }
+                Err(why) => {
+                    tracing::warn!(%why, "poolfix: Series S graphics heap patch failed");
+                    false
+                }
+            }
+        }
+    }
+}
+
+/// Logs Arena 4 (`WL3-M2`) Stage-0 canary and lazy demand-commit totals cleanly
+/// on process shutdown.
+pub fn log_arena4_shutdown_stats() {
+    let lazy_on = ARENA4_LAZY_ENABLED.load(Ordering::Acquire);
+    let canary_on = ARENA4_ENABLED.load(Ordering::Acquire);
+    if !lazy_on && !canary_on {
+        return;
+    }
+    if lazy_on {
+        let stats = arena4_lazy_stats();
+        tracing::info!(
+            spans = stats.spans,
+            reserved_mib = stats.reserved_bytes >> 20,
+            committed_kib = stats.committed_bytes >> 10,
+            demand_faults = stats.demand_faults,
+            first_rip = format_args!("{:#x}", stats.first_rip),
+            first_off = format_args!("{:#x}", stats.first_off),
+            saved_mib = stats.reserved_bytes.saturating_sub(stats.committed_bytes) >> 20,
+            "poolfix: WL3-M2 arena4_lazy shutdown summary"
+        );
+    }
+    if canary_on && !lazy_on {
+        let base = ARENA4_CANARY_BASE.load(Ordering::Acquire);
+        let end = ARENA4_CANARY_END.load(Ordering::Acquire);
+        let (faults, first_rip, first_off) = arena4_canary_stats();
+        tracing::info!(
+            armed = base != 0 && end > base,
+            len_mib = end.saturating_sub(base) >> 20,
+            faults,
+            first_rip = format_args!("{first_rip:#x}"),
+            first_off = format_args!("{first_off:#x}"),
+            "poolfix: WL3-M2 arena4 Stage-0 canary shutdown summary"
+        );
+    }
+}
+
+#[cfg(test)]
+mod w24_poolfix_tests {
+    use super::*;
+    use larp_loader::larp_titledb::rvadb::w24::series_s_heap as s;
+
+    #[test]
+    fn series_s_heap_policy_preserves_wc_heap_and_gates_ram() {
+        assert_eq!(
+            series_s_heap_action(false, 32, s::SERIES_S_HEAP_BYTES, s::SERIES_X_HEAP_BYTES),
+            SeriesSHeapAction::SkipNotSeriesS
+        );
+        assert_eq!(
+            series_s_heap_action(true, 12, s::SERIES_S_HEAP_BYTES, s::SERIES_X_HEAP_BYTES),
+            SeriesSHeapAction::SkipLowHostRam
+        );
+        assert_eq!(
+            series_s_heap_action(true, 16, s::SERIES_S_HEAP_BYTES, s::SERIES_X_HEAP_BYTES),
+            SeriesSHeapAction::Upgrade
+        );
+        // ButterCream's `WC_HEAP` (0xF000_0000 = 3,840 MiB) must never be shrunk.
+        assert_eq!(
+            series_s_heap_action(true, 32, 0xF000_0000, 0xF000_0000),
+            SeriesSHeapAction::AlreadyExpanded
+        );
+        assert_eq!(
+            series_s_heap_action(true, 32, s::SERIES_S_HEAP_BYTES, 0x1234),
+            SeriesSHeapAction::Mismatch
+        );
+        assert!(!ensure_series_s_graphics_heap_floor("other", 0, 0, true, 32));
+        log_arena4_shutdown_stats();
+    }
+}

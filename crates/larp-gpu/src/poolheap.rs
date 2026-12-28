@@ -4097,6 +4097,19 @@ pub(crate) mod shared_depth {
         twin_heaps: HashMap<u64, TwinBatch>,
         next_batch_id: u64,
         refused: std::collections::HashSet<usize>,
+        pre_layout_deferred: usize,
+    }
+
+    /// Cap on individual shared-depth addresses committed during the brief
+    /// pre-layout boot window before `poolheap::has_laid_out()` flips true.
+    /// Prevents a loading-screen `make_waiting` call from eagerly allocating
+    /// 146 MiB of shadow-cache heaps before the 608 MiB hot RT alias pool
+    /// claims dedicated VRAM, while bounding worst-case committed fallback.
+    const PRE_LAYOUT_COMMIT_LIMIT: usize = 8;
+
+    #[inline]
+    pub(super) fn should_defer_before_layout(laid_out: bool, deferred: usize) -> bool {
+        !laid_out && deferred < PRE_LAYOUT_COMMIT_LIMIT
     }
 
     pub(super) fn release_twin_batch<H>(
@@ -4251,6 +4264,27 @@ pub(crate) mod shared_depth {
             return (false, Vec::new());
         }
         if st.by_addr.get(&address).is_none_or(|v| v.len() < 2) {
+            return (false, Vec::new());
+        }
+        // Defer shared-depth heap creation until the main alias pool has laid
+        // out (matching `makeahead.rs:109`). On tight-VRAM GPUs where residency
+        // priorities are disabled (e.g. 3 GB Maxwell), allocating 146 MiB of
+        // shadow-cache heaps before the 608 MiB hot RT alias pool shifts WDDM
+        // placement and regresses steady-state FPS (~-8..-10%, -1.2..-1.6W).
+        if should_defer_before_layout(crate::poolheap::has_laid_out(), st.pre_layout_deferred) {
+            st.pre_layout_deferred += 1;
+            st.refused.insert(address);
+            let deferred = st.pre_layout_deferred;
+            let registered = st.by_addr.len();
+            if deferred == 1 || deferred == PRE_LAYOUT_COMMIT_LIMIT {
+                tracing::info!(
+                    address = format_args!("{address:#x}"),
+                    deferred,
+                    limit = PRE_LAYOUT_COMMIT_LIMIT,
+                    registered,
+                    "shared-address depth alias: deferred heap creation until alias pool layout completes"
+                );
+            }
             return (false, Vec::new());
         }
         let Some(host) = crate::host::host() else {
@@ -4952,6 +4986,16 @@ mod tests {
         let removed = shared_depth::release_twin_batch(&mut batches, 1);
         assert!(removed.is_some());
         assert!(!batches.contains_key(&1));
+    }
+
+    #[test]
+    fn shared_depth_defers_before_alias_layout_up_to_cap() {
+        assert!(shared_depth::should_defer_before_layout(false, 0));
+        assert!(shared_depth::should_defer_before_layout(false, 7));
+        assert!(!shared_depth::should_defer_before_layout(false, 8));
+        assert!(!shared_depth::should_defer_before_layout(false, 64));
+        assert!(!shared_depth::should_defer_before_layout(true, 0));
+        assert!(!shared_depth::should_defer_before_layout(true, 8));
     }
 
     #[test]

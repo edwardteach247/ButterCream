@@ -1769,15 +1769,19 @@ pub(crate) fn critical_title_mask(process_mask: usize) -> usize {
 /// preserve the audio mixer's `TIME_CRITICAL` + MMCSS `"Pro Audio"` scheduling.
 static THREAD_ENTRY_RVA: Mutex<Option<std::collections::HashMap<usize, usize>>> = Mutex::new(None);
 
-fn record_thread_entry(thread: *mut c_void, start: *const c_void, parameter: *mut c_void) {
+fn record_thread_entry(
+    thread: *mut c_void,
+    start: *const c_void,
+    parameter: *mut c_void,
+) -> Option<usize> {
     if thread.is_null() || parameter.is_null() {
-        return;
+        return None;
     }
     let Some(base) = crate::runtime::main_image() else {
-        return;
+        return None;
     };
     if (start as usize).wrapping_sub(base) != 0x221_5ea0 {
-        return;
+        return None;
     }
     // SAFETY: title's thread-start wrapper block `[real_fn, real_arg, handle]`.
     let real_fn = unsafe { (parameter as *const usize).read_unaligned() };
@@ -1785,6 +1789,115 @@ fn record_thread_entry(thread: *mut c_void, start: *const c_void, parameter: *mu
     let mut map = THREAD_ENTRY_RVA.lock().unwrap_or_else(|e| e.into_inner());
     map.get_or_insert_with(std::collections::HashMap::new)
         .insert(thread as usize, rva);
+    Some(rva)
+}
+
+#[cfg(any(windows, test))]
+fn encode_thread_name_utf16(name: &str, out: &mut [u16; 64]) -> usize {
+    let mut len = 0usize;
+    let mut tmp = [0u16; 2];
+    for ch in name.chars() {
+        let enc = ch.encode_utf16(&mut tmp);
+        if len + enc.len() >= out.len() {
+            break;
+        }
+        out[len..len + enc.len()].copy_from_slice(enc);
+        len += enc.len();
+    }
+    out[len] = 0;
+    len
+}
+
+#[cfg(windows)]
+fn set_thread_description(thread: *mut c_void, name: &str) {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    type SetThreadDescriptionFn = unsafe extern "system" fn(*mut c_void, *const u16) -> i32;
+
+    if thread.is_null() || name.is_empty() {
+        return;
+    }
+    // Resolved once (`None` if absent on legacy Windows / Wine); zero crash if unavailable.
+    static SET_DESC: OnceLock<Option<SetThreadDescriptionFn>> = OnceLock::new();
+    let Some(set_fn) = *SET_DESC.get_or_init(|| {
+        // SAFETY: DLL and export names are static NUL-terminated ASCII strings;
+        // `GetModuleHandleA` does not increment module refcounts.
+        unsafe {
+            for dll in [c"kernel32.dll", c"kernelbase.dll"] {
+                let module = GetModuleHandleA(dll.as_ptr().cast());
+                if module.is_null() {
+                    continue;
+                }
+                if let Some(proc) = GetProcAddress(module, c"SetThreadDescription".as_ptr().cast())
+                {
+                    return Some(std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        SetThreadDescriptionFn,
+                    >(proc));
+                }
+            }
+            None
+        }
+    }) else {
+        return;
+    };
+    let mut wide = [0u16; 64];
+    encode_thread_name_utf16(name, &mut wide);
+    // SAFETY: `set_fn` is `SetThreadDescription(HANDLE, PCWSTR)` resolved from
+    // `kernel32.dll`/`kernelbase.dll`. `thread` is a valid handle returned by
+    // `CreateThread`, and `wide` is NUL-terminated for the call duration; the OS
+    // copies the string and neither retains nor closes `thread`.
+    unsafe {
+        let _ = set_fn(thread, wide.as_ptr());
+    }
+}
+
+#[cfg(not(windows))]
+fn set_thread_description(_thread: *mut c_void, _name: &str) {}
+
+fn format_title_thread_name(
+    class: recordside::Class,
+    entry_rva: Option<usize>,
+    start: usize,
+    image_base: Option<usize>,
+) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
+    match class {
+        recordside::Class::Main => Cow::Borrowed("rage-main"),
+        recordside::Class::Render => Cow::Borrowed("rage-render"),
+        recordside::Class::Recorder | recordside::Class::RecorderCcd1 => {
+            Cow::Borrowed("rage-recorder")
+        }
+        recordside::Class::Submit => Cow::Borrowed("rage-submit"),
+        recordside::Class::Pool0 => Cow::Borrowed("rage-pool0"),
+        recordside::Class::Pool1 => Cow::Borrowed("rage-pool1"),
+        recordside::Class::PoolLow => Cow::Borrowed("rage-pool-low"),
+        recordside::Class::Pool3 => Cow::Borrowed("rage-pool3"),
+        recordside::Class::Relay => Cow::Borrowed("rage-relay"),
+        recordside::Class::Lander => Cow::Borrowed("rage-lander"),
+        recordside::Class::Helper => Cow::Borrowed("rage-helper"),
+        recordside::Class::Other => {
+            if let Some(rva) = entry_rva {
+                Cow::Owned(format!("rage-worker-0x{rva:x}"))
+            } else if let Some(base) = image_base
+                && start >= base
+                && start - base < 0x1000_0000
+            {
+                Cow::Owned(format!("rage-0x{:x}", start - base))
+            } else {
+                Cow::Borrowed("rage-thread")
+            }
+        }
+    }
+}
+
+fn name_title_thread(
+    thread: *mut c_void,
+    class: recordside::Class,
+    entry_rva: Option<usize>,
+    start: usize,
+) {
+    let name = format_title_thread_name(class, entry_rva, start, crate::runtime::main_image());
+    set_thread_description(thread, &name);
 }
 
 #[cfg(test)]
@@ -2029,7 +2142,10 @@ pub extern "system" fn CreateThread(
         if thread.is_null() {
             free_wrapped(wrapped);
         } else {
-            record_thread_entry(thread, original.0 as *const c_void, original.1 as *mut c_void);
+            let entry_rva =
+                record_thread_entry(thread, original.0 as *const c_void, original.1 as *mut c_void);
+            let class = recordside::title_class(original.0, original.1);
+            name_title_thread(thread, class, entry_rva, original.0);
         }
         return thread;
     }
@@ -2038,19 +2154,19 @@ pub extern "system" fn CreateThread(
         free_wrapped(wrapped);
         return thread;
     }
-    record_thread_entry(thread, original.0 as *const c_void, original.1 as *mut c_void);
+    let entry_rva =
+        record_thread_entry(thread, original.0 as *const c_void, original.1 as *mut c_void);
     if is_bink_thread {
         let label = if in_bink_spawn_scope() { "bink-async" } else { "bink-dll" };
+        set_thread_description(thread, label);
         let _ = place_bink_decode_thread(thread, label);
     } else {
-        let class = if recordside::on() {
-            let c = recordside::title_class(original.0, original.1);
-            recordside::register(thread, c);
-            Some(c)
-        } else {
-            None
-        };
-        if let Some(mask) = class.and_then(recordside::live_mask) {
+        let class = recordside::title_class(original.0, original.1);
+        if recordside::on() {
+            recordside::register(thread, class);
+        }
+        name_title_thread(thread, class, entry_rva, original.0);
+        if let Some(mask) = recordside::live_mask(class) {
             bind_mask(thread, Side::Title, mask);
         } else {
             bind(thread, Side::Title);
@@ -3132,5 +3248,70 @@ mod tests {
         assert!(matches!(placed_from_cores(1 << 13, &split_14), Placed::Host(GroupMask { group: 1, mask: 0b11 })));
         assert!(matches!(placed_from_cores((1 << 12) | (1 << 13), &split_14), Placed::Dropped));
         assert!(matches!(placed_from_cores(0, &host_14), Placed::AsItIs));
+    }
+
+    #[test]
+    fn title_thread_names_and_utf16_encoding_cover_all_classes_and_bounds() {
+        use super::recordside::Class;
+        use super::{encode_thread_name_utf16, format_title_thread_name};
+
+        let base = Some(0x1_4000_0000usize);
+        assert_eq!(format_title_thread_name(Class::Main, None, 0, base).as_ref(), "rage-main");
+        assert_eq!(format_title_thread_name(Class::Render, None, 0, base).as_ref(), "rage-render");
+        assert_eq!(
+            format_title_thread_name(Class::Recorder, None, 0, base).as_ref(),
+            "rage-recorder"
+        );
+        assert_eq!(
+            format_title_thread_name(Class::RecorderCcd1, None, 0, base).as_ref(),
+            "rage-recorder"
+        );
+        assert_eq!(format_title_thread_name(Class::Submit, None, 0, base).as_ref(), "rage-submit");
+        assert_eq!(format_title_thread_name(Class::Pool0, None, 0, base).as_ref(), "rage-pool0");
+        assert_eq!(format_title_thread_name(Class::Pool1, None, 0, base).as_ref(), "rage-pool1");
+        assert_eq!(
+            format_title_thread_name(Class::PoolLow, None, 0, base).as_ref(),
+            "rage-pool-low"
+        );
+        assert_eq!(format_title_thread_name(Class::Pool3, None, 0, base).as_ref(), "rage-pool3");
+        assert_eq!(format_title_thread_name(Class::Relay, None, 0, base).as_ref(), "rage-relay");
+        assert_eq!(format_title_thread_name(Class::Lander, None, 0, base).as_ref(), "rage-lander");
+        assert_eq!(format_title_thread_name(Class::Helper, None, 0, base).as_ref(), "rage-helper");
+        assert_eq!(
+            format_title_thread_name(Class::Other, Some(0x221_c1f0), 0x1_4221_5ea0, base).as_ref(),
+            "rage-worker-0x221c1f0"
+        );
+        assert_eq!(
+            format_title_thread_name(Class::Other, None, 0x1_4221_5ea0, base).as_ref(),
+            "rage-0x2215ea0"
+        );
+        assert_eq!(
+            format_title_thread_name(Class::Other, None, 0x1_4000_0000 + 0x2000_0000, base)
+                .as_ref(),
+            "rage-thread"
+        );
+        assert_eq!(
+            format_title_thread_name(Class::Other, None, 0x1_4221_5ea0, None).as_ref(),
+            "rage-thread"
+        );
+
+        let mut buf = [0xFFFFu16; 64];
+        let n = encode_thread_name_utf16("rage-pool0", &mut buf);
+        assert_eq!(n, 10);
+        assert_eq!(buf[10], 0);
+        assert_eq!(String::from_utf16_lossy(&buf[..n]), "rage-pool0");
+
+        let mut buf = [0xFFFFu16; 64];
+        let n = encode_thread_name_utf16(&"a".repeat(80), &mut buf);
+        assert_eq!(n, 63);
+        assert_eq!(buf[63], 0);
+
+        // Non-BMP char (2 UTF-16 code units) at offset 62 must not split surrogate pair.
+        let mut s = "a".repeat(62);
+        s.push('\u{1F600}');
+        let mut buf = [0xFFFFu16; 64];
+        let n = encode_thread_name_utf16(&s, &mut buf);
+        assert_eq!(n, 62);
+        assert_eq!(buf[62], 0);
     }
 }

@@ -30334,7 +30334,6 @@ impl Host {
         let passthrough = prelude_passthrough();
         let parallel_preludes = !cardzones_on;
         let direct_seg_on = direct_recorder::enabled();
-        let baph_on = direct_seg_on && direct_recorder::baphomet_enabled();
         let mut cont_prev: Option<direct_recorder::ContSlot> = None;
         if direct_seg_on {
             direct_recorder::begin_submission();
@@ -30469,14 +30468,7 @@ impl Host {
                     Vec::new()
                 };
                 let raw_ends_at_write = list.ends_at_write();
-                let baph_unawaited_flag = baph_on && direct_recorder::baphomet_is_progress(list.id());
-                let baphomet_unawaited = raw_ends_at_write
-                    && baph_unawaited_flag
-                    && !has_job
-                    && rt_boundary.is_none()
-                    && (!list.has_writes.load(Ordering::Acquire)
-                        || list.deferred_ro().writes.len() <= 1);
-                let ends_at_write = raw_ends_at_write && !baphomet_unawaited;
+                let ends_at_write = raw_ends_at_write;
                 if direct_seg_on {
                     let rt_flags = u16::from(list.rt_read.load(Ordering::Relaxed))
                         | (u16::from(list.rt_write.load(Ordering::Relaxed)) << 1);
@@ -30498,7 +30490,7 @@ impl Host {
                         read_mask,
                         write_mask,
                         baphomet_loose_rotation: false,
-                        baphomet_unawaited_label: baphomet_unawaited,
+                        baphomet_unawaited_label: false,
                         has_queue_job: has_job,
                         has_rt_boundary: rt_boundary.is_some(),
                         raw_ends_at_write,
@@ -32615,7 +32607,6 @@ impl HostList {
         self.closed_side(LEASE_LIST);
         self.finish_record_cache();
         direct_recorder::record_real_title_close();
-        direct_recorder::seal_baphomet_flags(self.id());
         if self.live_stamp.load(Ordering::Relaxed) != 0 && self.is_empty_for_retire() {
             let stamp = self.live_stamp.swap(0, Ordering::AcqRel);
             if stamp != 0 {
@@ -46601,16 +46592,7 @@ impl Host {
         }
         let hudless = list.hudless();
         let raw_ends_at_write = list.ends_at_write();
-        let direct_seg_on = direct_recorder::enabled();
-        let baphomet_unawaited = direct_seg_on
-            && raw_ends_at_write
-            && direct_recorder::baphomet_enabled()
-            && direct_recorder::is_list_baphomet_unawaited(list.id())
-            && !has_job
-            && !has_rt
-            && (!list.has_writes.load(Ordering::Acquire)
-                || list.deferred_ro().writes.len() <= 1);
-        let ends_at_write = raw_ends_at_write && !baphomet_unawaited;
+        let ends_at_write = raw_ends_at_write;
         if list.released() {
             crate::allocators::skipped();
         } else if skip_empty_on && !has_job && was_untouched && !gpu_work && !raw_ends_at_write && hudless == 0 {

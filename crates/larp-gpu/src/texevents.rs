@@ -2234,6 +2234,16 @@ enum Bytes {
     Dropped,
 }
 
+/// Maximum wait for an active detile worker (`09-darner edfb76ca`, `BRING_AGAIN`):
+/// yields cleanly after 8 ms so slow texture reads do not hitch the frame.
+const BYTES_READING_WAIT_CAP: std::time::Duration = std::time::Duration::from_millis(8);
+
+#[inline]
+fn reading_wait_remaining(elapsed: std::time::Duration, cap: std::time::Duration) -> Option<std::time::Duration> {
+    let rest = cap.saturating_sub(elapsed);
+    (!rest.is_zero()).then_some(rest)
+}
+
 impl Late {
     fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64) -> Arc<Late> {
         Arc::new(Late {
@@ -2255,21 +2265,24 @@ impl Late {
         if wait_if_reading && matches!(*state, Bytes::Reading) {
             let _stall = crate::stall::doing(crate::stall::Doing::TextureRead, self.address);
             let started = std::time::Instant::now();
-            let mut warned = false;
+            let mut timed_out = false;
             while matches!(*state, Bytes::Reading) {
+                let Some(rest) = reading_wait_remaining(started.elapsed(), BYTES_READING_WAIT_CAP) else {
+                    timed_out = true;
+                    break;
+                };
                 let (next, _) = self
                     .settled
-                    .wait_timeout(state, std::time::Duration::from_secs(1))
+                    .wait_timeout(state, rest)
                     .unwrap_or_else(|e| e.into_inner());
                 state = next;
-                if !warned && matches!(*state, Bytes::Reading) && started.elapsed() >= std::time::Duration::from_secs(2) {
-                    warned = true;
-                    tracing::warn!(
-                        address = format_args!("{:#x}", self.address),
-                        waited_ms = started.elapsed().as_millis() as u64,
-                        "texture events: drain waited >2 s for a detile worker (W11A++-9)"
-                    );
-                }
+            }
+            if timed_out && matches!(*state, Bytes::Reading) {
+                tracing::debug!(
+                    address = format_args!("{:#x}", self.address),
+                    waited_ms = started.elapsed().as_millis() as u64,
+                    "texture events: detile worker wait hit 8 ms cap; yielding"
+                );
             }
         }
         if !matches!(*state, Bytes::Waiting) {
@@ -8963,6 +8976,35 @@ mod reading_and_filled_tests {
         h.set_unlanded(true);
         h.set_sent(42);
         assert!(!h.unlanded());
+    }
+
+    #[test]
+    fn bytes_reading_wait_caps_at_8ms_and_yields_cleanly() {
+        use std::time::{Duration, Instant};
+
+        assert_eq!(BYTES_READING_WAIT_CAP, Duration::from_millis(8));
+        assert_eq!(reading_wait_remaining(Duration::ZERO, BYTES_READING_WAIT_CAP), Some(Duration::from_millis(8)));
+        assert_eq!(
+            reading_wait_remaining(Duration::from_millis(7), BYTES_READING_WAIT_CAP),
+            Some(Duration::from_millis(1))
+        );
+        assert_eq!(reading_wait_remaining(Duration::from_millis(8), BYTES_READING_WAIT_CAP), None);
+        assert_eq!(reading_wait_remaining(Duration::from_millis(25), BYTES_READING_WAIT_CAP), None);
+
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let Some(shape) = handle_shape(&key, 0) else { return };
+        let late = Late::new(Hosted::dummy_for_test(), shape, 0x7E57_0000_4000);
+        let reading = late.begin_read(false, false, |_, _| {}).unwrap();
+        let waiter = Arc::clone(&late);
+        let started = Instant::now();
+        let res = std::thread::spawn(move || waiter.begin_read(true, true, |_, _| {}).is_some())
+            .join()
+            .unwrap();
+        assert!(!res);
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(matches!(*late.state(), Bytes::Reading));
+        drop(reading);
+        assert!(matches!(*late.state(), Bytes::Waiting));
     }
 
     #[test]
