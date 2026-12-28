@@ -211,9 +211,12 @@ impl LightSync {
 
     #[inline]
     fn signal(&self, bits: u64) {
-        let prev = self.state.fetch_or(bits, Ordering::AcqRel);
-        if (prev & bits) != bits && self.waiters.load(Ordering::Acquire) != 0 {
-            wake_all_u64(&self.state);
+        let prev = self.state.fetch_or(bits, Ordering::SeqCst);
+        if (prev & bits) != bits {
+            if self.waiters.load(Ordering::Acquire) != 0 {
+                wake_all_u64(&self.state);
+            }
+            crate::subrender_order::wake_lf_ring_waiters();
         }
     }
 
@@ -488,9 +491,12 @@ impl Phase15LightFence {
     fn disarm_row(&self) {
         self.pending.store(0, Ordering::Release);
         self.armed.store(false, Ordering::Release);
-        let prev = self.state.fetch_or(1, Ordering::AcqRel);
-        if (prev & 1) == 0 && self.waiters.load(Ordering::Acquire) != 0 {
-            wake_all_u64(&self.state);
+        let prev = self.state.fetch_or(1, Ordering::SeqCst);
+        if (prev & 1) == 0 {
+            if self.waiters.load(Ordering::Acquire) != 0 {
+                wake_all_u64(&self.state);
+            }
+            crate::subrender_order::wake_lf_ring_waiters();
         }
     }
 
@@ -510,9 +516,12 @@ impl Phase15LightFence {
                 .is_ok()
             {
                 if cur == 1 {
-                    let prev = self.state.fetch_or(1, Ordering::AcqRel);
-                    if (prev & 1) == 0 && self.waiters.load(Ordering::Acquire) != 0 {
-                        wake_all_u64(&self.state);
+                    let prev = self.state.fetch_or(1, Ordering::SeqCst);
+                    if (prev & 1) == 0 {
+                        if self.waiters.load(Ordering::Acquire) != 0 {
+                            wake_all_u64(&self.state);
+                        }
+                        crate::subrender_order::wake_lf_ring_waiters();
                     }
                 }
                 return;
@@ -632,8 +641,64 @@ unsafe fn is_lighting_phase_ptr(phase: usize, base: usize) -> bool {
     {
         return true;
     }
+    if base == 0 {
+        return false;
+    }
     let fn_ptr = unsafe { ((phase + 0x08) as *const usize).read() };
     fn_ptr == resolve_rva(base, rvadb::apps::SUBRENDER_LIGHTING_ENTRY_RVA)
+}
+
+/// Returns `true` when `light_kind` must wait on `P15_LIGHT_FENCE` in `on_exec_enter`.
+/// - `1` (`A1` / 2-3-way `A`) and `4` (unsplit single lighting) always own the P15 fence.
+/// - `5` (`A2`) waits transitively behind `LIGHT_BIT_A1_READY` in `on_light_at_3f` when
+///   4-way A1 sync is enabled; otherwise it fences on P15 directly.
+/// - `2` (`B`) unconditionally waits on `LIGHT_BIT_PART_A` in `on_light_at_3f` before any
+///   binds or body execution.
+/// - `3` (`C`) binds SRVs/CBVs and runs `0x15b63ab..0x63b4` before `light_wait_part_c()`,
+///   so it skips fencing/counting once P15 is already ready (normal pre-pop path) while
+///   remaining fenced on early-pop fallbacks (`LF_RING=0`, timeout, or `3way_sync=none`).
+#[inline(always)]
+fn light_needs_p15_fence(
+    light_kind: u8,
+    is_4way: bool,
+    a1_sync: bool,
+    p15_ready: bool,
+) -> bool {
+    match light_kind {
+        1 | 4 => true,
+        5 => !(is_4way && a1_sync),
+        2 => false,
+        3 => !p15_ready,
+        _ => false,
+    }
+}
+
+/// Shared readiness predicate for `P15_LIGHT_FENCE` and `LIGHT_SYNC` ordering gates.
+///
+/// # Safety
+/// `phase` is a live `RagePhase` pointer in the current parallel batch.
+#[inline]
+unsafe fn is_lighting_phase_blocked_by_sync(phase: usize, base: usize) -> bool {
+    if !P15_LIGHT_FENCE.is_ready() && unsafe { is_lighting_phase_ptr(phase, base) } {
+        return true;
+    }
+    if phase == (&raw const PART_A2_PHASE) as usize {
+        return SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
+            && lighting_a1_sync_enabled()
+            && !LIGHT_SYNC.has_bits(LIGHT_BIT_A1_READY);
+    }
+    if phase == (&raw const PART_B_PHASE) as usize {
+        return SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
+            && !part_b_ready_bits(&LIGHT_SYNC);
+    }
+    if phase == (&raw const PART_C_PHASE) as usize {
+        if SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
+            let req = three_way_req_bits(lighting_3way_sync());
+            return req != 0 && !LIGHT_SYNC.has_bits(req);
+        }
+        return false;
+    }
+    false
 }
 
 /// Scans a `run_phases` ring for enabled Phase 15 tasks alongside any Phase 1
@@ -1063,20 +1128,7 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize) -> (bool, u32) {
         if !ready {
             return (false, 0);
         }
-        if (!P15_LIGHT_FENCE.is_ready() && is_lighting_phase_ptr(phase, base))
-            || (phase == (&raw const PART_A2_PHASE) as usize
-            && SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
-            && lighting_a1_sync_enabled()
-            && !LIGHT_SYNC.has_bits(LIGHT_BIT_A1_READY))
-            || (phase == (&raw const PART_B_PHASE) as usize
-                && SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
-                && !part_b_ready_bits(&LIGHT_SYNC))
-            || (phase == (&raw const PART_C_PHASE) as usize
-                && SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
-                && {
-                    let req = three_way_req_bits(lighting_3way_sync());
-                    req != 0 && !LIGHT_SYNC.has_bits(req)
-                })
+        if is_lighting_phase_blocked_by_sync(phase, base)
             || (phase == (&raw const P11_B_PHASE) as usize && !P11_GATE.is_ready())
             || (phase == (&raw const P69_B_PHASE) as usize && !P69_GATE.is_ready())
             || (phase == (&raw const P76_B_PHASE) as usize && !P76_GATE.is_ready())
@@ -1161,21 +1213,7 @@ pub(crate) unsafe fn is_task_ready(task: u64) -> bool {
         if dep_sem != 0 && (*(dep_sem as *const std::sync::atomic::AtomicI32)).load(Ordering::Acquire) >= 0 {
             return false;
         }
-        if (!P15_LIGHT_FENCE.is_ready()
-            && is_lighting_phase_ptr(phase, LPT_BASE.load(Ordering::Relaxed)))
-            || (phase == (&raw const PART_A2_PHASE) as usize
-            && SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
-            && lighting_a1_sync_enabled()
-            && !LIGHT_SYNC.has_bits(LIGHT_BIT_A1_READY))
-            || (phase == (&raw const PART_B_PHASE) as usize
-                && SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
-                && !part_b_ready_bits(&LIGHT_SYNC))
-            || (phase == (&raw const PART_C_PHASE) as usize
-                && SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
-                && {
-                    let req = three_way_req_bits(lighting_3way_sync());
-                    req != 0 && !LIGHT_SYNC.has_bits(req)
-                })
+        if is_lighting_phase_blocked_by_sync(phase, LPT_BASE.load(Ordering::Relaxed))
             || (phase == (&raw const P11_B_PHASE) as usize && !P11_GATE.is_ready())
             || (phase == (&raw const P69_B_PHASE) as usize && !P69_GATE.is_ready())
             || (phase == (&raw const P76_B_PHASE) as usize && !P76_GATE.is_ready())
@@ -1187,6 +1225,56 @@ pub(crate) unsafe fn is_task_ready(task: u64) -> bool {
             return false;
         }
         true
+    }
+}
+
+/// Returns `true` when `task`'s engine `dep_sem` is satisfied and it is blocked
+/// specifically by `P15_LIGHT_FENCE` or `LIGHT_SYNC`, allowing `LfTaskRing` to
+/// leave idle workers free instead of popping waiting lighting tasks early.
+///
+/// # Safety
+/// `task` is a live task pointer in `[base + TASKS ..]`.
+#[inline]
+pub(crate) unsafe fn is_lighting_wait_task(task: u64) -> bool {
+    if task == 0 {
+        return false;
+    }
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `[task]` is the phase pointer of this live ring task.
+    unsafe {
+        let phase = (task as usize as *const usize).read();
+        if phase == 0 {
+            return false;
+        }
+        let dep_sem = (phase as *const usize).read();
+        if dep_sem != 0
+            && (*(dep_sem as *const std::sync::atomic::AtomicI32)).load(Ordering::Acquire) >= 0
+        {
+            return false;
+        }
+        is_lighting_phase_blocked_by_sync(phase, base)
+    }
+}
+
+/// Returns `true` when `task` is a Phase 15 task fencing Phase 1 lighting.
+///
+/// # Safety
+/// `task` is a live task pointer in `[base + TASKS ..]`.
+#[inline]
+pub(crate) unsafe fn is_phase15_task(task: u64) -> bool {
+    if task == 0 {
+        return false;
+    }
+    // SAFETY: `[task]` is the phase pointer of this live ring task.
+    unsafe {
+        let phase = (task as usize as *const usize).read();
+        if phase == 0 {
+            return false;
+        }
+        ((phase + 0x1C) as *const u32).read() == PHASE_ID_15
     }
 }
 
@@ -3201,8 +3289,15 @@ pub(crate) fn on_exec_enter(task: usize) {
     }
 
     if is_lighting {
-        let (_, p15_wait_us) = P15_LIGHT_FENCE.wait_bounded_timed(PHASE15_FENCE_MAX_WAIT_MS);
-        enter_blocked_us = enter_blocked_us.saturating_add(p15_wait_us);
+        if light_needs_p15_fence(
+            light_kind,
+            is_4way,
+            lighting_a1_sync_enabled(),
+            P15_LIGHT_FENCE.is_ready(),
+        ) {
+            let (_, p15_wait_us) = P15_LIGHT_FENCE.wait_bounded_timed(PHASE15_FENCE_MAX_WAIT_MS);
+            enter_blocked_us = enter_blocked_us.saturating_add(p15_wait_us);
+        }
         let tls_role = match light_kind {
             1 => 1,
             2 => 2,
@@ -4120,5 +4215,60 @@ mod tests {
         let guest_fn = fake_guest_base.wrapping_add(guest_rva);
         let guest_key = resolve_phase_log_key(0xDEAD_BEEF, fake_guest_base, guest_fn, 1);
         assert_eq!(guest_key, (1usize << 40) | guest_rva);
+    }
+
+    #[test]
+    fn light_needs_p15_fence_only_on_owner_or_unready_early_part_c() {
+        for is_4way in [false, true] {
+            for a1_sync in [false, true] {
+                for p15_ready in [false, true] {
+                    assert!(light_needs_p15_fence(1, is_4way, a1_sync, p15_ready));
+                    assert!(light_needs_p15_fence(4, is_4way, a1_sync, p15_ready));
+                    assert!(!light_needs_p15_fence(2, is_4way, a1_sync, p15_ready));
+                    assert_eq!(
+                        light_needs_p15_fence(5, is_4way, a1_sync, p15_ready),
+                        !(is_4way && a1_sync),
+                        "A2 fence mismatch for is_4way={is_4way} a1_sync={a1_sync} p15_ready={p15_ready}"
+                    );
+                    assert_eq!(
+                        light_needs_p15_fence(3, is_4way, a1_sync, p15_ready),
+                        !p15_ready,
+                        "C fence mismatch for p15_ready={p15_ready}"
+                    );
+                    assert!(!light_needs_p15_fence(0, is_4way, a1_sync, p15_ready));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn is_lighting_phase_ptr_handles_zero_base_and_split_phases() {
+        let fake_img = 0x1_0000_0000usize;
+        let light_fn = resolve_rva(fake_img, rvadb::apps::SUBRENDER_LIGHTING_ENTRY_RVA);
+        let light_phase = RagePhase {
+            dep_sem: 0,
+            fn_ptr: light_fn,
+            this_ptr: 0,
+            arg_u32: 0,
+            phase_id: 1,
+            _pad: [0; 4],
+        };
+        let other_phase = RagePhase {
+            dep_sem: 0,
+            fn_ptr: rvadb::apps::SUBRENDER_LIGHTING_ENTRY_RVA,
+            this_ptr: 0,
+            arg_u32: 0,
+            phase_id: 2,
+            _pad: [0; 4],
+        };
+        unsafe {
+            assert!(!is_lighting_phase_ptr(0, fake_img));
+            assert!(is_lighting_phase_ptr((&raw const PART_A2_PHASE) as usize, 0));
+            assert!(is_lighting_phase_ptr((&raw const PART_B_PHASE) as usize, 0));
+            assert!(is_lighting_phase_ptr((&raw const PART_C_PHASE) as usize, 0));
+            assert!(!is_lighting_phase_ptr((&raw const other_phase) as usize, 0));
+            assert!(is_lighting_phase_ptr((&raw const light_phase) as usize, fake_img));
+            assert!(!is_lighting_phase_ptr((&raw const other_phase) as usize, fake_img));
+        }
     }
 }

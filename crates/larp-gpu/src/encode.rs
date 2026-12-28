@@ -493,17 +493,47 @@ impl EncodeChunk {
 
 static CHUNK_RECYCLE: Mutex<Vec<Box<EncodeChunk>>> = Mutex::new(Vec::new());
 
-fn take_recycled_chunk() -> Box<EncodeChunk> {
+pub(crate) fn take_recycled_chunk() -> Box<EncodeChunk> {
     let mut pool = CHUNK_RECYCLE.lock().unwrap_or_else(|e| e.into_inner());
     pool.pop().unwrap_or_else(|| Box::new(EncodeChunk::default()))
 }
 
-fn return_recycled_chunk(mut chunk: Box<EncodeChunk>) {
+pub(crate) fn return_recycled_chunk(mut chunk: Box<EncodeChunk>) {
     chunk.clear_for_reuse();
     let mut pool = CHUNK_RECYCLE.lock().unwrap_or_else(|e| e.into_inner());
     if pool.len() < MAX_RECYCLED_CHUNKS {
         pool.push(chunk);
     }
+}
+
+/// True iff `chunk` carries an operation whose prelude/copy/wait semantics
+/// require isolating it onto its own `HostList` during submission-order coalescing.
+#[inline]
+pub(crate) fn chunk_has_submit_sensitive_op(chunk: &EncodeChunk) -> bool {
+    chunk.end_at_write.is_some()
+        || !chunk.own_rt_launches.is_empty()
+        || chunk.ops.iter().any(|op| {
+            matches!(
+                op,
+                EncodeOp::ExecuteIndirect { .. }
+                    | EncodeOp::CopyBufferRegion { .. }
+                    | EncodeOp::CopyResource { .. }
+                    | EncodeOp::SyncWait { .. }
+            )
+        })
+}
+
+/// First non-zero CBV/SRV/UAV descriptor heap explicitly bound inside `chunk.ops`.
+#[inline]
+pub(crate) fn chunk_first_view_heap(chunk: &EncodeChunk) -> usize {
+    for op in &chunk.ops {
+        if let EncodeOp::SetHeaps([view, _]) = *op
+            && view != 0
+        {
+            return view;
+        }
+    }
+    0
 }
 
 /// Output of one encoded chunk: one closed `HostList` (or two if an RT trace
@@ -1283,10 +1313,159 @@ impl OpenChunkEncoder {
     }
 
     fn replay(&mut self, chunk: &EncodeChunk) {
-        let Self { host, done_hosts, state, alloc_kind, is_compute } = self;
-        let alloc_kind = *alloc_kind;
-        let is_compute = *is_compute;
-        for &op in &chunk.ops {
+        replay_chunk_ops(
+            &mut self.host,
+            &mut self.done_hosts,
+            &mut self.state,
+            self.alloc_kind,
+            self.is_compute,
+            chunk,
+        );
+    }
+
+    fn finish(mut self, end_at_write: Option<(u64, crate::queue::Written, u8)>) -> EncodedChunk {
+        if self.state.has_pending_mdei() {
+            self.state.flush_mdei(&self.host);
+        }
+        if let Some((address, what, bytes)) = end_at_write {
+            crate::list::defer_write_on(&self.host, address, what, usize::from(bytes));
+            self.host.end_at_write();
+        }
+        self.host.close_title();
+        self.done_hosts.push(self.host);
+        EncodedChunk { hosts: self.done_hosts, state: self.state }
+    }
+}
+
+/// Replays one `EncodeChunk` synchronously onto an open `HostList` + `State`
+/// (used when exiting `encoded_only` mode back to native recording).
+/// Returns any earlier split `HostList`s produced by an unexpected RT trace cut.
+pub(crate) fn replay_chunk_into_host(
+    host: &mut Box<HostList>,
+    state: &mut State,
+    chunk: &EncodeChunk,
+) -> Vec<Box<HostList>> {
+    let _dir_pin = crate::shadow::dir_pin();
+    chunk.initial_state.apply_to(state);
+    state.replay(host);
+    let mut done_hosts = Vec::new();
+    replay_chunk_ops(
+        host,
+        &mut done_hosts,
+        state,
+        chunk.alloc_kind,
+        chunk.alloc_kind == crate::allocators::COMPUTE,
+        chunk,
+    );
+    if state.has_pending_mdei() {
+        state.flush_mdei(host);
+    }
+    done_hosts
+}
+
+/// Submission-order coalescer that replays multiple eligible `DetachedHost::Encoded`
+/// logical `DIRECT` lists (and eligible inline `PendingBarriers` between them)
+/// onto ONE open physical `HostList`, calling `close_title()` once per run.
+pub(crate) struct InlineCoalescer(OpenChunkEncoder);
+
+impl InlineCoalescer {
+    pub(crate) fn open(
+        chunk: &EncodeChunk,
+        leading_barriers: Option<&crate::barriers::PendingBarriers>,
+    ) -> Option<Self> {
+        let _dir_pin = crate::shadow::dir_pin();
+        let alloc_kind = chunk.alloc_kind;
+        let host = crate::list::fresh_list(alloc_kind)?;
+        let mut state = crate::list::spare_state();
+        if let Some(pb) = leading_barriers
+            && !pb.is_empty()
+        {
+            pb.replay_onto(&host);
+        }
+        chunk.initial_state.apply_to(&mut state);
+        state.replay(&host);
+        let mut enc = OpenChunkEncoder {
+            host,
+            done_hosts: Vec::new(),
+            state,
+            alloc_kind,
+            is_compute: alloc_kind == crate::allocators::COMPUTE,
+        };
+        enc.replay(chunk);
+        Some(Self(enc))
+    }
+
+    #[inline]
+    pub(crate) fn can_continue(&self) -> bool {
+        self.0.done_hosts.is_empty()
+            && !self.0.host.queries().open()
+            && !self.0.host.ends_at_write()
+            && !self.0.host.has_queue_job_flag()
+            && !self.0.host.has_rt_boundary_flag()
+            && self.0.host.hudless() == 0
+            && !self.0.host.has_card_fills_flag()
+            && !self.0.host.has_mdei_pre()
+            && !self.0.host.has_fills_writes_flag()
+    }
+
+    #[inline]
+    pub(crate) fn bound_view_heap(&self) -> usize {
+        self.0.host.current_bound_view_heap()
+    }
+
+    pub(crate) fn append_barriers(&mut self, pb: &crate::barriers::PendingBarriers) {
+        if self.0.state.has_pending_mdei() {
+            self.0.state.flush_mdei(&self.0.host);
+        }
+        crate::barriers::flush_open_guest_splits(&self.0.host);
+        pb.replay_onto(&self.0.host);
+    }
+
+    /// Replays the next logical `DIRECT` list onto this already-open physical
+    /// `HostList` after flushing open guest splits and resetting cached bind
+    /// state via `State::replay` (rebinds heaps/PSO/roots even after
+    /// `BOUND_VIEW_HEAP_CLOBBERED`). Returns the previous logical list's `State`
+    /// so its dynamic descriptor slots stay alive until flight retirement.
+    pub(crate) fn append_list(
+        &mut self,
+        chunk: &EncodeChunk,
+        leading_barriers: Option<&crate::barriers::PendingBarriers>,
+    ) -> Box<State> {
+        let _dir_pin = crate::shadow::dir_pin();
+        if self.0.state.has_pending_mdei() {
+            self.0.state.flush_mdei(&self.0.host);
+        }
+        crate::barriers::flush_open_guest_splits(&self.0.host);
+        let prev_state = std::mem::replace(&mut self.0.state, crate::list::spare_state());
+        if let Some(pb) = leading_barriers
+            && !pb.is_empty()
+        {
+            pb.replay_onto(&self.0.host);
+        }
+        chunk.initial_state.apply_to(&mut self.0.state);
+        self.0.state.replay(&self.0.host);
+        self.0.replay(chunk);
+        prev_state
+    }
+
+    pub(crate) fn finish(self) -> EncodedChunk {
+        if self.0.state.has_pending_mdei() {
+            self.0.state.flush_mdei(&self.0.host);
+        }
+        crate::barriers::flush_open_guest_splits(&self.0.host);
+        self.0.finish(None)
+    }
+}
+
+fn replay_chunk_ops(
+    host: &mut Box<HostList>,
+    done_hosts: &mut Vec<Box<HostList>>,
+    state: &mut State,
+    alloc_kind: usize,
+    is_compute: bool,
+    chunk: &EncodeChunk,
+) {
+    for &op in &chunk.ops {
         match op {
             EncodeOp::SetPipeline(p) => {
                 let _ = state.set_pipeline(p as This);
@@ -1526,20 +1705,6 @@ impl OpenChunkEncoder {
                 crate::list::defer_write_on(host, address, what, usize::from(bytes));
             }
         }
-        }
-    }
-
-    fn finish(mut self, end_at_write: Option<(u64, crate::queue::Written, u8)>) -> EncodedChunk {
-        if self.state.has_pending_mdei() {
-            self.state.flush_mdei(&self.host);
-        }
-        if let Some((address, what, bytes)) = end_at_write {
-            crate::list::defer_write_on(&self.host, address, what, usize::from(bytes));
-            self.host.end_at_write();
-        }
-        self.host.close_title();
-        self.done_hosts.push(self.host);
-        EncodedChunk { hosts: self.done_hosts, state: self.state }
     }
 }
 

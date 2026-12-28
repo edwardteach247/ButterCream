@@ -11047,7 +11047,10 @@ impl<'a> PreBatch<'a> {
             crate::cardzones::layer_close(&cmd.list);
             // SAFETY: open pre-submit list owned exclusively by this submission.
             match unsafe { cmd.list.Close() } {
-                Ok(()) => self.lists.push(Some(cmd.list.clone().into())),
+                Ok(()) => {
+                    direct_recorder::record_prelude_close();
+                    self.lists.push(Some(cmd.list.clone().into()));
+                }
                 Err(e) => {
                     let diag = self.trace.summary(self.number, self.sends_mask, crate::frame::current());
                     // Drop the poisoned command list before its allocator lease; never recycle it.
@@ -11136,7 +11139,10 @@ impl SubmissionTail<'_> {
             Self::Prelude(small) => {
                 // SAFETY: this thread owns the open list and its allocator lease.
                 match unsafe { small.1.list.Close() } {
-                    Ok(()) => lists.push(Some(small.1.list.clone().into())),
+                    Ok(()) => {
+                        direct_recorder::record_prelude_close();
+                        lists.push(Some(small.1.list.clone().into()));
+                    }
                     Err(e) => fail(format_args!("the submission prelude did not close ({e})")),
                 }
                 keep_small(number, small, Vec::new());
@@ -20701,6 +20707,7 @@ impl Host {
         // recorded, as a list kept is.
         match unsafe { cmd.list.Close() } {
             Ok(()) => {
+                direct_recorder::record_prelude_close();
                 let out = cmd.list.clone().into();
                 keep_small(number, (lease, cmd), Vec::new());
                 Some(out)
@@ -20860,6 +20867,7 @@ impl Host {
             if let Err(e) = unsafe { cmd.list.Close() } {
                 fail(format_args!("a submission prelude list did not close ({e})"));
             }
+            direct_recorder::record_prelude_close();
             lists[slot] = Some(cmd.list.clone().into());
             keep_small(number, (lease, cmd), Vec::new());
             recycle_prelude_vec(work, free_vecs);
@@ -20969,6 +20977,7 @@ impl Host {
                 if let Err(e) = unsafe { cmd.list.Close() } {
                     fail(format_args!("a submission prelude list did not close ({e})"));
                 }
+                direct_recorder::record_prelude_close();
                 lists[slot] = Some(cmd.list.clone().into());
                 to_keep.push((lease, cmd));
                 recycle_prelude_vec(work, free_vecs);
@@ -20991,6 +21000,7 @@ impl Host {
             if let Err(e) = unsafe { cmd.list.Close() } {
                 fail(format_args!("parallel submission prelude did not close ({e})"));
             }
+            direct_recorder::record_prelude_close();
             lease.closed();
             task.closed = Some(cmd.list.clone().into());
             task.lease = Some(lease);
@@ -28982,37 +28992,206 @@ impl Host {
         let jprof = crate::hitch::enabled();
         let jt0 = jprof.then(std::time::Instant::now);
         late_threads();
-        let has_barriers = order
+        let has_virtual = order
             .iter()
-            .any(|&i| lists[i].is_barriers() || lists[i].is_resolved_barriers());
-        let sent = if !has_barriers {
+            .any(|&i| lists[i].is_barriers() || lists[i].is_resolved_barriers() || lists[i].is_encoded());
+        let sent = if !has_virtual {
             let runs: Vec<&HostList> = order.iter().filter_map(|&i| lists[i].as_host()).collect();
             let jt_pre = jprof.then(std::time::Instant::now);
             let s = self.submit(&runs, true, false, queue, after, order.len() == lists.len(), None, None);
             (s, jt_pre)
         } else {
+            let orig_unique = order.len() == lists.len();
+            let cardzones_on = crate::cardzones::active();
             let allow_virtual = !cfg!(feature = "diagnostics")
                 && queue == crate::queues::GRAPHICS
                 && !dred_on()
-                && !crate::cardzones::active();
+                && !cardzones_on;
+            let allow_coalesce = allow_virtual && direct_recorder::enabled();
             let mut seen_once = FastSet::default();
             let mut dup_barriers = FastSet::default();
+            let mut seen_enc = FastSet::default();
+            let mut dup_encoded = FastSet::default();
             for &i in &order {
                 if lists[i].is_barriers() && !seen_once.insert(i) {
                     dup_barriers.insert(i);
+                } else if lists[i].is_encoded() && !seen_enc.insert(i) {
+                    dup_encoded.insert(i);
                 }
             }
             let has_host_list = order
                 .iter()
                 .any(|&i| !lists[i].is_barriers() && !lists[i].is_resolved_barriers());
             let mut reserved_rb_host = false;
+            let mut extra_pushed = false;
             let mut v_batches: Vec<Vec<crate::barriers::Batch>> = Vec::new();
             let mut v_side_effects: Vec<Vec<crate::barriers::PreludeCmd>> = Vec::new();
             let mut v_slots: Vec<(usize, usize)> = Vec::new();
             let mut run_pos = 0usize;
             let mut kept_order: Vec<usize> = Vec::with_capacity(order.len());
+            let mut active: Option<(
+                usize,
+                usize,
+                crate::encode::InlineCoalescer,
+                direct_recorder::ContRunSlot,
+                u64,
+            )> = None;
+            let flush_active = |active: &mut Option<(
+                usize,
+                usize,
+                crate::encode::InlineCoalescer,
+                direct_recorder::ContRunSlot,
+                u64,
+            )>,
+            lists: &mut Vec<crate::list::Detached>,
+            kept_order: &mut Vec<usize>,
+            run_pos: &mut usize,
+            extra_pushed: &mut bool| {
+                let Some((owner_idx, last_idx, coal, _slot, absorbed)) = active.take() else {
+                    return;
+                };
+                let mut encoded = coal.finish();
+                lists[last_idx].set_absorbed_state(encoded.state);
+                if let Some(last_host) = encoded.hosts.pop() {
+                    for h in encoded.hosts {
+                        let extra_idx = lists.len();
+                        lists.push(crate::list::Detached::ready(h, Vec::new(), None));
+                        kept_order.push(extra_idx);
+                        *run_pos += 1;
+                        *extra_pushed = true;
+                    }
+                    lists[owner_idx].finish_encoded_ready(last_host, None);
+                    kept_order.push(owner_idx);
+                    *run_pos += 1;
+                }
+                direct_recorder::record_cont_absorbed(absorbed);
+            };
             for &i in &order {
-                if lists[i].is_barriers() {
+                if lists[i].is_encoded() {
+                    if !allow_coalesce || dup_encoded.contains(&i) || lists[i].has_readback_hold() {
+                        flush_active(&mut active, &mut lists, &mut kept_order, &mut run_pos, &mut extra_pushed);
+                        if direct_recorder::enabled() {
+                            direct_recorder::record_cont_break(if queue != crate::queues::GRAPHICS {
+                                direct_recorder::ContBreakReason::NonDirect
+                            } else if cardzones_on {
+                                direct_recorder::ContBreakReason::QueriesCardzones
+                            } else if lists[i].has_readback_hold() {
+                                direct_recorder::ContBreakReason::WaitsOrWrite
+                            } else {
+                                direct_recorder::ContBreakReason::AuxWork
+                            });
+                        }
+                        if let Some(extras) = lists[i].materialize_encoded() {
+                            for h in extras {
+                                let extra_idx = lists.len();
+                                lists.push(crate::list::Detached::ready(h, Vec::new(), None));
+                                kept_order.push(extra_idx);
+                                run_pos += 1;
+                                extra_pushed = true;
+                            }
+                            kept_order.push(i);
+                            run_pos += 1;
+                        }
+                        continue;
+                    }
+                    let Some(enc) = lists[i].take_encoded() else {
+                        continue;
+                    };
+                    let input = direct_recorder::ContRunInput {
+                        enabled: allow_coalesce,
+                        queue_kind: larp_d3d12_exec::SegmentQueueKind::Direct,
+                        has_wait_or_write: enc.chunk.end_at_write.is_some(),
+                        has_rt_or_hudless: !enc.chunk.own_rt_launches.is_empty(),
+                        has_submit_sensitive_op: crate::encode::chunk_has_submit_sensitive_op(&enc.chunk),
+                        has_queries_or_cardzones: cardzones_on,
+                        has_prev_hazard: active
+                            .as_ref()
+                            .is_some_and(|(_, _, coal, _, _)| !coal.can_continue()),
+                        prev_view_heap_ptr: active
+                            .as_ref()
+                            .map_or(0, |(_, _, coal, _, _)| coal.bound_view_heap()),
+                        view_heap_ptr: crate::encode::chunk_first_view_heap(&enc.chunk),
+                        draws: enc.chunk.draws,
+                    };
+                    match direct_recorder::classify_cont_run_step(
+                        active.as_ref().map(|a| a.3),
+                        &input,
+                    ) {
+                        direct_recorder::ContRunDecision::Continue(next_slot) => {
+                            let (_, last_idx, coal, slot, absorbed) =
+                                active.as_mut().expect("active coalescer");
+                            let prev_state =
+                                coal.append_list(&enc.chunk, enc.leading_barriers.as_deref());
+                            lists[*last_idx].set_absorbed_state(prev_state);
+                            *last_idx = i;
+                            *slot = next_slot;
+                            *absorbed = absorbed.saturating_add(1);
+                            crate::list::recycle_encoded_parts(enc.chunk, enc.leading_barriers);
+                        }
+                        direct_recorder::ContRunDecision::First(slot) => {
+                            let coal = crate::encode::InlineCoalescer::open(
+                                &enc.chunk,
+                                enc.leading_barriers.as_deref(),
+                            );
+                            crate::list::recycle_encoded_parts(enc.chunk, enc.leading_barriers);
+                            if let Some(coal) = coal {
+                                let keep_open = coal.can_continue();
+                                active = Some((i, i, coal, slot, 0));
+                                if !keep_open {
+                                    flush_active(
+                                        &mut active,
+                                        &mut lists,
+                                        &mut kept_order,
+                                        &mut run_pos,
+                                        &mut extra_pushed,
+                                    );
+                                }
+                            }
+                        }
+                        direct_recorder::ContRunDecision::Break { reason, next } => {
+                            flush_active(
+                                &mut active,
+                                &mut lists,
+                                &mut kept_order,
+                                &mut run_pos,
+                                &mut extra_pushed,
+                            );
+                            direct_recorder::record_cont_break(reason);
+                            let coal = crate::encode::InlineCoalescer::open(
+                                &enc.chunk,
+                                enc.leading_barriers.as_deref(),
+                            );
+                            crate::list::recycle_encoded_parts(enc.chunk, enc.leading_barriers);
+                            if let Some(coal) = coal {
+                                let keep_open = next.is_some() && coal.can_continue();
+                                let slot = next.unwrap_or_default();
+                                active = Some((i, i, coal, slot, 0));
+                                if !keep_open {
+                                    flush_active(
+                                        &mut active,
+                                        &mut lists,
+                                        &mut kept_order,
+                                        &mut run_pos,
+                                        &mut extra_pushed,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else if lists[i].is_barriers() {
+                    if allow_coalesce
+                        && !dup_barriers.contains(&i)
+                        && !lists[i].has_readback_hold()
+                        && active
+                            .as_ref()
+                            .is_some_and(|(_, _, coal, _, _)| coal.can_continue())
+                        && let Some(pb) = lists[i].take_barriers_for_inline()
+                    {
+                        active.as_mut().unwrap().2.append_barriers(&pb);
+                        crate::list::recycle_pending_barriers(pb);
+                        continue;
+                    }
+                    flush_active(&mut active, &mut lists, &mut kept_order, &mut run_pos, &mut extra_pushed);
                     let force_rb_host = !has_host_list && !reserved_rb_host && lists[i].has_readback_hold();
                     if !allow_virtual || dup_barriers.contains(&i) {
                         crate::barriers::note_mat_reason(if !allow_virtual { 5 } else { 7 });
@@ -29036,15 +29215,18 @@ impl Host {
                         run_pos += 1;
                     }
                 } else if lists[i].is_resolved_barriers() {
+                    flush_active(&mut active, &mut lists, &mut kept_order, &mut run_pos, &mut extra_pushed);
                     tracing::warn!(
                         index = i,
                         "execute_late: unexpected pre-resolved barrier list without pending batches; skipping slot"
                     );
                 } else {
+                    flush_active(&mut active, &mut lists, &mut kept_order, &mut run_pos, &mut extra_pushed);
                     kept_order.push(i);
                     run_pos += 1;
                 }
             }
+            flush_active(&mut active, &mut lists, &mut kept_order, &mut run_pos, &mut extra_pushed);
             order = kept_order;
             let mut runs: Vec<&HostList> = Vec::with_capacity(run_pos);
             for &i in &order {
@@ -29065,7 +29247,7 @@ impl Host {
                 v_side_effects.as_mut_slice(),
             ));
             let jt_pre = jprof.then(std::time::Instant::now);
-            let s = self.submit(&runs, true, false, queue, after, order.len() == lists.len(), None, vb_arg);
+            let s = self.submit(&runs, true, false, queue, after, orig_unique && !extra_pushed, None, vb_arg);
             (s, jt_pre)
         };
         let (sent, jt_pre) = sent;
@@ -30334,7 +30516,6 @@ impl Host {
         let passthrough = prelude_passthrough();
         let parallel_preludes = !cardzones_on;
         let direct_seg_on = direct_recorder::enabled();
-        let baph_on = direct_seg_on && direct_recorder::baphomet_enabled();
         let mut cont_prev: Option<direct_recorder::ContSlot> = None;
         if direct_seg_on {
             direct_recorder::begin_submission();
@@ -30469,14 +30650,7 @@ impl Host {
                     Vec::new()
                 };
                 let raw_ends_at_write = list.ends_at_write();
-                let baph_unawaited_flag = baph_on && direct_recorder::baphomet_is_progress(list.id());
-                let baphomet_unawaited = raw_ends_at_write
-                    && baph_unawaited_flag
-                    && !has_job
-                    && rt_boundary.is_none()
-                    && (!list.has_writes.load(Ordering::Acquire)
-                        || list.deferred_ro().writes.len() <= 1);
-                let ends_at_write = raw_ends_at_write && !baphomet_unawaited;
+                let ends_at_write = raw_ends_at_write;
                 if direct_seg_on {
                     let rt_flags = u16::from(list.rt_read.load(Ordering::Relaxed))
                         | (u16::from(list.rt_write.load(Ordering::Relaxed)) << 1);
@@ -30498,7 +30672,7 @@ impl Host {
                         read_mask,
                         write_mask,
                         baphomet_loose_rotation: false,
-                        baphomet_unawaited_label: baphomet_unawaited,
+                        baphomet_unawaited_label: false,
                         has_queue_job: has_job,
                         has_rt_boundary: rt_boundary.is_some(),
                         raw_ends_at_write,
@@ -30642,10 +30816,10 @@ impl Host {
                             || hudless != 0
                             || list.rt_read.load(Ordering::Relaxed)
                             || list.rt_write.load(Ordering::Relaxed),
-                        has_aux_work: list.has_card_fills.load(Ordering::Relaxed)
-                            || list.has_mdei_pre()
-                            || list.has_incoming_reads.load(Ordering::Relaxed)
-                            || list.has_writes.load(Ordering::Relaxed),
+                        // `card_fills`, `mdei_pre`, and `incoming_reads` are hoisted into
+                        // preludes, and unawaited `has_writes` fire at flight retirement
+                        // (`run_writes`); only `repeat_sync` is genuinely segment-breaking aux work.
+                        has_aux_work: repeat.again && repeat.syncs,
                         has_queries_or_cardzones: cardzones_on || list.queries.open(),
                         view_heap_ptr: list.current_bound_view_heap(),
                         draws: u32::from(gpu_work),
@@ -32615,7 +32789,6 @@ impl HostList {
         self.closed_side(LEASE_LIST);
         self.finish_record_cache();
         direct_recorder::record_real_title_close();
-        direct_recorder::seal_baphomet_flags(self.id());
         if self.live_stamp.load(Ordering::Relaxed) != 0 && self.is_empty_for_retire() {
             let stamp = self.live_stamp.swap(0, Ordering::AcqRel);
             if stamp != 0 {
@@ -34880,6 +35053,7 @@ impl HostList {
         if let Err(e) = recorded {
             fail(format_args!("a host prelude did not record ({e})"));
         }
+        direct_recorder::record_prelude_close();
         self.closed_side(LEASE_PRELUDE);
         if sync_in_prelude {
             *repeat_sync = false;
@@ -36443,6 +36617,26 @@ impl HostList {
     /// Whether [`HostList::end_at_write`] was said since the list's reset.
     pub(crate) fn ends_at_write(&self) -> bool {
         self.ends_at_write.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_queue_job_flag(&self) -> bool {
+        self.has_queue_job.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_rt_boundary_flag(&self) -> bool {
+        self.has_rt_boundary.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_card_fills_flag(&self) -> bool {
+        self.has_card_fills.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_fills_writes_flag(&self) -> bool {
+        self.has_fills_writes.load(Ordering::Relaxed)
     }
 
     /// External queue job to run on the host queue right after this list
@@ -46601,16 +46795,7 @@ impl Host {
         }
         let hudless = list.hudless();
         let raw_ends_at_write = list.ends_at_write();
-        let direct_seg_on = direct_recorder::enabled();
-        let baphomet_unawaited = direct_seg_on
-            && raw_ends_at_write
-            && direct_recorder::baphomet_enabled()
-            && direct_recorder::is_list_baphomet_unawaited(list.id())
-            && !has_job
-            && !has_rt
-            && (!list.has_writes.load(Ordering::Acquire)
-                || list.deferred_ro().writes.len() <= 1);
-        let ends_at_write = raw_ends_at_write && !baphomet_unawaited;
+        let ends_at_write = raw_ends_at_write;
         if list.released() {
             crate::allocators::skipped();
         } else if skip_empty_on && !has_job && was_untouched && !gpu_work && !raw_ends_at_write && hudless == 0 {

@@ -309,6 +309,11 @@ struct List {
     /// `Close()`, `materialize_host_mut` replays `state` onto the newly opened
     /// host list.
     needs_replay: bool,
+    /// True while this small eligible `DIRECT` list keeps its commands in
+    /// `encoder.cur` instead of eagerly opening/closing a native `HostList`
+    /// (coalesced in true submission order inside `Host::execute_late_unwaited`).
+    /// Occupies 1 byte of existing padding before `draw_ops` so `0x980` layout holds.
+    encoded_only: bool,
     /// Phase 19B (`LARP_PARALLEL_ENCODE=1`): draw/dispatch/indirect count on
     /// this recording before promoting to split-list parallel encoding.
     draw_ops: u32,
@@ -338,16 +343,6 @@ impl Drop for List {
     fn drop(&mut self) {
         self.split_active = false;
         resolve_pending_parts(self);
-        if crate::host::direct_recorder::enabled() && crate::host::direct_recorder::baphomet_enabled() {
-            if let Some(host) = self.host.as_deref() {
-                crate::host::direct_recorder::baphomet_flags_remove(host.id());
-            }
-            for part in &self.earlier {
-                if let Some(host) = part.ready_host() {
-                    crate::host::direct_recorder::baphomet_flags_remove(host.id());
-                }
-            }
-        }
         crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
     }
 }
@@ -710,11 +705,11 @@ fn enter_split_mode(list: &mut List, this: This) {
     list.split_active = true;
 }
 
-/// Phase 19B: exits split-list parallel encoding before any rare sync/query/upload/RT
-/// op by sealing any pending chunk non-blocking and restoring `logical` onto `list.state`.
+/// Phase 19B: exits split-list parallel encoding (or `encoded_only` buffering)
+/// before any rare sync/query/upload/RT op, restoring `list.host` + `list.state`.
 #[inline]
 fn exit_split_mode(list: &mut List) {
-    if !list.split_active {
+    if !list.split_active && !list.encoded_only {
         return;
     }
     exit_split_mode_cold(list);
@@ -723,6 +718,13 @@ fn exit_split_mode(list: &mut List) {
 #[cold]
 #[inline(never)]
 fn exit_split_mode_cold(list: &mut List) {
+    if list.encoded_only {
+        list.encoded_only = false;
+        list.split_active = false;
+        list.draw_ops = 0;
+        materialize_encoded_on_list_body(list, false);
+        return;
+    }
     if let Some(enc) = list.encoder.as_deref_mut() {
         if let Some(handle) = enc.seal_remaining() {
             let waits = std::mem::take(&mut list.gate);
@@ -741,10 +743,235 @@ fn exit_split_mode_this(this: This) {
     if !this.is_null() {
         // SAFETY: the title passes one of our lists.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        if list.split_active {
+        if list.split_active || list.encoded_only {
             exit_split_mode_cold(list);
         }
     }
+}
+
+/// Pure eligibility predicate for keeping a `DIRECT` list in `encoded_only`
+/// mode (avoiding eager native `HostList::Reset()`/`Close()` until submit).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn is_encoded_eligible(
+    kind: u32,
+    syncs: u32,
+    has_uploads: bool,
+    gate_empty: bool,
+    has_host: bool,
+    earlier_empty: bool,
+    split_active: bool,
+    needs_replay: bool,
+    diagnostics: bool,
+    defer_open: bool,
+    direct_seg_on: bool,
+    late: bool,
+    host_ready: bool,
+    dred_on: bool,
+    cardzones_on: bool,
+) -> bool {
+    !diagnostics
+        && kind == 0
+        && !has_host
+        && earlier_empty
+        && !split_active
+        && !needs_replay
+        && syncs == 0
+        && !has_uploads
+        && gate_empty
+        && defer_open
+        && direct_seg_on
+        && late
+        && host_ready
+        && !dred_on
+        && !cardzones_on
+}
+
+/// Enters `encoded_only` mode on the first eligible GPU command of a `DIRECT`
+/// list (guarded by `LARP_DIRECT_SEG_RECORDER`, default-ON). Drains any prior
+/// unwaited `pending_writes` into `enc.cur.ops` in FIFO order; any prior
+/// `pending_barriers` stays attached as `leading_barriers` on detach.
+#[inline(always)]
+fn try_enter_encoded_this(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: the title passes one of our lists, recorded by one thread at a time.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if list.host.is_some() || list.split_active || list.encoded_only {
+        return false;
+    }
+    if !is_encoded_eligible(
+        list.kind,
+        list.syncs.load(std::sync::atomic::Ordering::Relaxed),
+        list.has_uploads.load(std::sync::atomic::Ordering::Relaxed),
+        list.gate.is_empty(),
+        false,
+        list.earlier.is_empty(),
+        false,
+        list.needs_replay,
+        cfg!(feature = "diagnostics"),
+        defer_list_open(),
+        crate::host::direct_recorder::enabled(),
+        crate::host::late(),
+        crate::host::host_is_ready(),
+        crate::host::dred_on(),
+        crate::cardzones::active(),
+    ) {
+        return false;
+    }
+    try_enter_encoded_cold(list, this)
+}
+
+#[cold]
+#[inline(never)]
+fn try_enter_encoded_cold(list: &mut List, this: This) -> bool {
+    if !list.state.is_sane() {
+        warn_insane_state(this);
+        return false;
+    }
+    if crate::rt::buildq::mode() == crate::rt::buildq::COMPUTE
+        && list.state.is_dirty()
+        && list.state.borrow_mut().traces_structures()
+    {
+        return false;
+    }
+    let state = list.state.borrow_ref();
+    let enc = list.encoder.get_or_insert_with(crate::encode::ListEncoder::new);
+    enc.start(this as usize, crate::allocators::DIRECT, &state, Vec::new());
+    drop(state);
+    for (address, what, bytes) in list.pending_writes.drain(..) {
+        enc.cur.ops.push(crate::encode::EncodeOp::DeferWrite {
+            address,
+            what,
+            bytes,
+        });
+    }
+    list.split_active = true;
+    list.encoded_only = true;
+    true
+}
+
+/// Takes an eligible `encoded_only` list's buffered chunk and leading barriers
+/// for `DetachedHost::Encoded`. Returns `None` if ineligible or empty (caller
+/// materializes fail-closed when `list.encoded_only` remains non-empty).
+fn take_encoded_detached(
+    list: &mut List,
+    list_pending_writes: &mut Vec<(u64, Written, u8)>,
+) -> Option<(Box<crate::encode::EncodeChunk>, Option<Box<crate::barriers::PendingBarriers>>)> {
+    let eligible = !list.has_uploads.load(std::sync::atomic::Ordering::Relaxed)
+        && list.syncs.load(std::sync::atomic::Ordering::Relaxed) == 0
+        && defer_list_open()
+        && crate::host::direct_recorder::enabled()
+        && crate::host::late()
+        && !crate::host::dred_on()
+        && !crate::cardzones::active();
+    if !eligible {
+        return None;
+    }
+    let (mut chunk, draws) = {
+        let enc = list.encoder.as_deref_mut()?;
+        let c = std::mem::replace(&mut enc.cur, crate::encode::take_recycled_chunk());
+        let d = enc.draws_in_chunk;
+        enc.reset();
+        (c, d)
+    };
+    chunk.draws = draws;
+    if chunk.ops.is_empty() && list_pending_writes.is_empty() {
+        crate::encode::return_recycled_chunk(chunk);
+        return None;
+    }
+    for (address, what, bytes) in list_pending_writes.drain(..) {
+        chunk.ops.push(crate::encode::EncodeOp::DeferWrite {
+            address,
+            what,
+            bytes,
+        });
+    }
+    let leading = list.pending_barriers.take().and_then(|pb| {
+        if pb.is_empty() {
+            keep_pending_barriers(pb);
+            None
+        } else {
+            Some(pb)
+        }
+    });
+    list.encoded_only = false;
+    list.split_active = false;
+    list.draw_ops = 0;
+    Some((chunk, leading))
+}
+
+/// Fail-closed synchronous materialization of an `encoded_only` list onto a
+/// native `HostList` (preserving `pending_barriers`, `chunk.ops`, and `pending_writes`
+/// in exact FIFO order and leaving `list.state` synchronized with `list.host`).
+#[cold]
+#[inline(never)]
+fn materialize_encoded_on_list_body(list: &mut List, close_after: bool) {
+    let chunk = match list.encoder.as_deref_mut() {
+        Some(enc) => {
+            let mut c = std::mem::replace(&mut enc.cur, crate::encode::take_recycled_chunk());
+            c.draws = enc.draws_in_chunk;
+            enc.reset();
+            c
+        }
+        None => return,
+    };
+    if chunk.ops.is_empty() {
+        crate::encode::return_recycled_chunk(chunk);
+        if close_after {
+            materialize_closed_pending(list);
+        }
+        return;
+    }
+    let leading = list.pending_barriers.take();
+    let Some(mut fresh) = fresh_list(crate::allocators::DIRECT) else {
+        crate::encode::return_recycled_chunk(chunk);
+        if let Some(pb) = leading {
+            keep_pending_barriers(pb);
+        }
+        return;
+    };
+    if let Some(pb) = leading {
+        if !pb.is_empty() {
+            pb.replay_onto(&fresh);
+        }
+        keep_pending_barriers(pb);
+    }
+    let done_hosts = if list.state.is_sane() {
+        crate::encode::replay_chunk_into_host(&mut fresh, &mut list.state.borrow_mut(), &chunk)
+    } else {
+        let mut st = spare_state();
+        let done = crate::encode::replay_chunk_into_host(&mut fresh, &mut st, &chunk);
+        st.clear();
+        keep_spare_state(st);
+        done
+    };
+    crate::encode::return_recycled_chunk(chunk);
+    for (address, what, bytes) in list.pending_writes.drain(..) {
+        defer_write_on(&fresh, address, what, usize::from(bytes));
+    }
+    for done in done_hosts {
+        list.earlier.push(Part { waits: Vec::new(), host: PartHost::Ready(done, None) });
+    }
+    if close_after {
+        crate::barriers::flush_open_guest_splits(&fresh);
+        fresh.close_title();
+    }
+    list.host = Some(fresh);
+    list.needs_replay = false;
+}
+
+#[cold]
+#[inline(never)]
+fn materialize_encoded_on_list(list: &mut List) {
+    if !list.encoded_only {
+        return;
+    }
+    list.encoded_only = false;
+    list.split_active = false;
+    list.draw_ops = 0;
+    materialize_encoded_on_list_body(list, true);
 }
 
 #[inline(always)]
@@ -757,10 +984,17 @@ fn try_split_state(this: This, f: impl FnOnce(&mut crate::encode::ListEncoder)) 
     if !list.split_active {
         return false;
     }
+    let mut exit_overflow = false;
     if let Some(enc) = list.encoder.as_deref_mut() {
         let prev = enc.cur.ops.len();
         f(enc);
         enc.account_pushed_ops(prev);
+        if list.encoded_only && enc.cur.ops.len() >= 4096 {
+            exit_overflow = true;
+        }
+    }
+    if exit_overflow {
+        exit_split_mode_cold(list);
     }
     true
 }
@@ -796,8 +1030,11 @@ fn try_split_state_boundary(this: This, f: impl FnOnce(&mut crate::encode::ListE
     if !list.split_active {
         return false;
     }
+    let mut exit_overflow = false;
     if let Some(enc) = list.encoder.as_deref_mut() {
-        if let Some(handle) = enc.maybe_seal_before_boundary() {
+        if !list.encoded_only
+            && let Some(handle) = enc.maybe_seal_before_boundary()
+        {
             let waits = std::mem::take(&mut list.gate);
             list.earlier.push(Part { waits, host: PartHost::Pending(handle) });
             list.has_pending_chunks = true;
@@ -805,6 +1042,12 @@ fn try_split_state_boundary(this: This, f: impl FnOnce(&mut crate::encode::ListE
         let prev = enc.cur.ops.len();
         f(enc);
         enc.account_pushed_ops(prev);
+        if list.encoded_only && enc.cur.ops.len() >= 4096 {
+            exit_overflow = true;
+        }
+    }
+    if exit_overflow {
+        exit_split_mode_cold(list);
     }
     true
 }
@@ -814,10 +1057,44 @@ fn try_split_draw(this: This, f: impl FnOnce(&mut crate::encode::ListEncoder)) -
     if this.is_null() {
         return false;
     }
+    let _ = try_enter_encoded_this(this);
     // SAFETY: the title passes one of our lists, recorded by one thread at a time.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     if !list.split_active {
         return false;
+    }
+    if list.encoded_only {
+        let next = list.draw_ops.wrapping_add(1);
+        list.draw_ops = next;
+        let promote_parallel = crate::encode::enabled() && next >= crate::encode::threshold();
+        let has_barriers = promote_parallel && has_pending_barriers(list);
+        let mut exit_native = false;
+        let mut sealed: Option<crate::encode::ChunkHandle> = None;
+        if let Some(enc) = list.encoder.as_deref_mut() {
+            let prev = enc.cur.ops.len();
+            f(enc);
+            enc.account_pushed_ops(prev);
+            enc.draws_in_chunk += 1;
+            if promote_parallel {
+                if has_barriers {
+                    exit_native = true;
+                } else {
+                    list.encoded_only = false;
+                    sealed = enc.maybe_seal();
+                }
+            } else if enc.draws_in_chunk >= 512 || enc.cur.ops.len() >= 4096 {
+                exit_native = true;
+            }
+        }
+        if let Some(handle) = sealed {
+            let waits = std::mem::take(&mut list.gate);
+            list.earlier.push(Part { waits, host: PartHost::Pending(handle) });
+            list.has_pending_chunks = true;
+        } else if exit_native {
+            exit_split_mode_cold(list);
+            list.draw_ops = next;
+        }
+        return true;
     }
     if let Some(enc) = list.encoder.as_deref_mut() {
         let prev = enc.cur.ops.len();
@@ -1036,6 +1313,22 @@ fn take_pending_barriers() -> Box<crate::barriers::PendingBarriers> {
 }
 
 #[inline]
+pub(crate) fn recycle_pending_barriers(pending: Box<crate::barriers::PendingBarriers>) {
+    keep_pending_barriers(pending);
+}
+
+#[inline]
+pub(crate) fn recycle_encoded_parts(
+    chunk: Box<crate::encode::EncodeChunk>,
+    leading: Option<Box<crate::barriers::PendingBarriers>>,
+) {
+    crate::encode::return_recycled_chunk(chunk);
+    if let Some(pb) = leading {
+        keep_pending_barriers(pb);
+    }
+}
+
+#[inline]
 fn keep_pending_barriers(mut pending: Box<crate::barriers::PendingBarriers>) {
     pending.clear();
     let mut pool = IDLE_PENDING.lock().unwrap_or_else(|e| e.into_inner());
@@ -1195,6 +1488,9 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     // into it.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     resolve_pending_parts(list);
+    if list.encoded_only {
+        materialize_encoded_on_list(list);
+    }
     if list.host.is_none() && has_pending_work(list) {
         materialize_closed_pending(list);
     }
@@ -1244,7 +1540,13 @@ pub(crate) fn has_any_host_lists(this: This) -> bool {
     }
     // SAFETY: closed title command list passed to `ExecuteCommandLists`.
     let list = unsafe { &*this.cast::<List>() };
-    !list.earlier.is_empty() || list.host.is_some() || has_pending_work(list)
+    !list.earlier.is_empty() || list.host.is_some() || list.encoded_only || has_pending_work(list)
+}
+
+pub(crate) struct EncodedDetached {
+    pub(crate) chunk: Box<crate::encode::EncodeChunk>,
+    pub(crate) leading_barriers: Option<Box<crate::barriers::PendingBarriers>>,
+    readback_hold: Option<(std::sync::Arc<crate::copyback::buffers::Held>, bool)>,
 }
 
 struct PendingDetached {
@@ -1264,6 +1566,8 @@ enum DetachedHost {
     Pending(Box<PendingDetached>),
     Barriers(Box<PendingBarriersDetached>),
     ResolvedBarriers(Box<crate::barriers::ResolvedPendingBarriers>),
+    Encoded(Box<EncodedDetached>),
+    Absorbed,
 }
 
 /// Waits can put one recording into separate submissions. A queue can drop
@@ -1293,7 +1597,7 @@ pub(crate) struct Detached {
 
 impl Detached {
     #[inline]
-    fn ready(
+    pub(crate) fn ready(
         host: Box<crate::host::HostList>,
         uploads: Vec<Vec<u8>>,
         state: Option<Box<crate::draw::State>>,
@@ -1333,10 +1637,29 @@ impl Detached {
         }
     }
 
+    #[inline]
+    fn encoded(
+        chunk: Box<crate::encode::EncodeChunk>,
+        leading_barriers: Option<Box<crate::barriers::PendingBarriers>>,
+        uploads: Vec<Vec<u8>>,
+        state: Option<Box<crate::draw::State>>,
+    ) -> Self {
+        Self {
+            inner: DetachedHost::Encoded(Box::new(EncodedDetached {
+                chunk,
+                leading_barriers,
+                readback_hold: None,
+            })),
+            _uploads: uploads,
+            _state: state,
+            split: None,
+        }
+    }
+
     /// Attaches a split-submission readback hold (`LARP_READBACKS_WHOLE`),
     /// deferring attachment onto resolved `HostList`s if this chunk is still
     /// encoding asynchronously (`DetachedHost::Pending`) or virtualized as
-    /// barrier-only (`DetachedHost::Barriers`).
+    /// barrier-only (`DetachedHost::Barriers`) / `Encoded`.
     #[inline]
     pub(crate) fn hold_readbacks(
         &mut self,
@@ -1347,8 +1670,9 @@ impl Detached {
             DetachedHost::Ready(h) => h.hold_readbacks(held, last),
             DetachedHost::Pending(p) => p.readback_hold = Some((held, last)),
             DetachedHost::Barriers(b) => b.readback_hold = Some((held, last)),
-            DetachedHost::ResolvedBarriers(_) => {
-                unreachable!("hold_readbacks must run before resolve_barriers")
+            DetachedHost::Encoded(e) => e.readback_hold = Some((held, last)),
+            DetachedHost::ResolvedBarriers(_) | DetachedHost::Absorbed => {
+                unreachable!("hold_readbacks must run before resolve/coalesce")
             }
         }
     }
@@ -1387,13 +1711,91 @@ impl Detached {
     }
 
     #[inline(always)]
+    pub(crate) fn is_encoded(&self) -> bool {
+        matches!(self.inner, DetachedHost::Encoded(_))
+    }
+
+    #[inline(always)]
     pub(crate) fn has_readback_hold(&self) -> bool {
         match &self.inner {
             DetachedHost::Barriers(pb) => pb.readback_hold.is_some(),
             DetachedHost::Pending(p) => p.readback_hold.is_some(),
             DetachedHost::ResolvedBarriers(rb) => rb.readback_hold.is_some(),
+            DetachedHost::Encoded(e) => e.readback_hold.is_some(),
             DetachedHost::Ready(h) => h.readbacks_held().is_some(),
+            DetachedHost::Absorbed => false,
         }
+    }
+
+    #[inline]
+    pub(crate) fn take_encoded(&mut self) -> Option<Box<EncodedDetached>> {
+        if !matches!(self.inner, DetachedHost::Encoded(_)) {
+            return None;
+        }
+        match std::mem::replace(&mut self.inner, DetachedHost::Absorbed) {
+            DetachedHost::Encoded(e) => Some(e),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_barriers_for_inline(&mut self) -> Option<Box<crate::barriers::PendingBarriers>> {
+        match &self.inner {
+            DetachedHost::Barriers(pb) if pb.readback_hold.is_none() => {}
+            _ => return None,
+        }
+        match std::mem::replace(&mut self.inner, DetachedHost::Absorbed) {
+            DetachedHost::Barriers(pb) => Some(pb.pending),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_absorbed_state(&mut self, state: Box<crate::draw::State>) {
+        if let Some(mut old) = self._state.replace(state) {
+            old.clear();
+            keep_spare_state(old);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn finish_encoded_ready(
+        &mut self,
+        host: Box<crate::host::HostList>,
+        state: Option<Box<crate::draw::State>>,
+    ) {
+        self.inner = DetachedHost::Ready(host);
+        if let Some(st) = state {
+            self.set_absorbed_state(st);
+        }
+    }
+
+    /// Materializes a single `DetachedHost::Encoded` list into closed native
+    /// `HostList`(s), returning any extra split hosts from rare RT trace cuts.
+    #[cold]
+    pub(crate) fn materialize_encoded(&mut self) -> Option<Vec<Box<crate::host::HostList>>> {
+        let enc = self.take_encoded()?;
+        let EncodedDetached { chunk, leading_barriers, readback_hold } = *enc;
+        let coal = crate::encode::InlineCoalescer::open(&chunk, leading_barriers.as_deref());
+        recycle_encoded_parts(chunk, leading_barriers);
+        let Some(coal) = coal else {
+            return None;
+        };
+        let mut encoded = coal.finish();
+        if let Some((held, last)) = readback_hold {
+            let count = encoded.hosts.len();
+            for (idx, h) in encoded.hosts.iter().enumerate() {
+                h.hold_readbacks(std::sync::Arc::clone(&held), last && idx + 1 == count);
+            }
+        }
+        let Some(last_host) = encoded.hosts.pop() else {
+            let mut st = encoded.state;
+            st.clear();
+            keep_spare_state(st);
+            return None;
+        };
+        self.finish_encoded_ready(last_host, Some(encoded.state));
+        Some(encoded.hosts)
     }
 
     /// Resolves a virtualized barrier-only list into layout/`Touch` metadata
@@ -1478,7 +1880,10 @@ impl Detached {
     pub(crate) fn as_host(&self) -> Option<&crate::host::HostList> {
         match &self.inner {
             DetachedHost::Ready(h) => Some(h.as_ref()),
-            DetachedHost::Barriers(_) | DetachedHost::ResolvedBarriers(_) => None,
+            DetachedHost::Barriers(_)
+            | DetachedHost::ResolvedBarriers(_)
+            | DetachedHost::Encoded(_)
+            | DetachedHost::Absorbed => None,
             DetachedHost::Pending(_) => {
                 unreachable!("resolve_detached must run before reading Detached::as_host")
             }
@@ -1659,6 +2064,22 @@ pub(crate) fn resolve_detached(lists: &mut Vec<Detached>, order: &mut Vec<usize>
                     split: item.split,
                 });
             }
+            DetachedHost::Encoded(enc) => {
+                lists.push(Detached {
+                    inner: DetachedHost::Encoded(enc),
+                    _uploads: item._uploads,
+                    _state: item._state,
+                    split: item.split,
+                });
+            }
+            DetachedHost::Absorbed => {
+                lists.push(Detached {
+                    inner: DetachedHost::Absorbed,
+                    _uploads: item._uploads,
+                    _state: item._state,
+                    split: item.split,
+                });
+            }
         }
         map.push(start..lists.len());
     }
@@ -1671,15 +2092,16 @@ pub(crate) fn resolve_detached(lists: &mut Vec<Detached>, order: &mut Vec<usize>
     }
 }
 
-/// Materializes any `DetachedHost::Barriers` entries referenced by `order`
-/// into closed native `HostList`s (for synchronous `Host::execute` paths when
-/// `execute_late` is not used), preserving exact command order and dropping
-/// only indices that fail to allocate or are already `ResolvedBarriers`.
+/// Materializes any `DetachedHost::Barriers` or `DetachedHost::Encoded` entries
+/// referenced by `order` into closed native `HostList`s (for synchronous
+/// `Host::execute` paths when `execute_late` is not used), preserving exact
+/// command order and dropping only indices that fail to allocate or are already
+/// `ResolvedBarriers`/`Absorbed`.
 pub(crate) fn materialize_barriers_in(lists: &mut [Detached], order: &mut Vec<usize>) {
     if !order.iter().any(|&i| {
         lists
             .get(i)
-            .is_some_and(|d| d.is_barriers() || d.is_resolved_barriers())
+            .is_some_and(|d| d.is_barriers() || d.is_resolved_barriers() || d.is_encoded())
     }) {
         return;
     }
@@ -1702,11 +2124,26 @@ pub(crate) fn materialize_barriers_in(lists: &mut [Detached], order: &mut Vec<us
                     "list: failed to materialize virtual barrier list for synchronous execute; skipping slot"
                 );
             }
+        } else if entry.is_encoded() {
+            if failed.contains(&i) {
+                continue;
+            }
+            if entry.materialize_encoded().is_some() {
+                kept.push(i);
+            } else {
+                failed.push(i);
+                tracing::warn!(
+                    index = i,
+                    "list: failed to materialize encoded list for synchronous execute; skipping slot"
+                );
+            }
         } else if entry.is_resolved_barriers() {
             tracing::warn!(
                 index = i,
                 "list: pre-resolved barrier list cannot be materialized for synchronous execute; skipping slot"
             );
+        } else if matches!(entry.inner, DetachedHost::Absorbed) {
+            continue;
         } else {
             kept.push(i);
         }
@@ -2454,6 +2891,23 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                         keep_resolved_barriers(rb);
                         continue;
                     }
+                    DetachedHost::Encoded(enc) => {
+                        if let Some(mut state) = _state {
+                            state.clear();
+                            keep_spare_state(state);
+                        }
+                        drop(_uploads);
+                        recycle_encoded_parts(enc.chunk, enc.leading_barriers);
+                        continue;
+                    }
+                    DetachedHost::Absorbed => {
+                        if let Some(mut state) = _state {
+                            state.clear();
+                            keep_spare_state(state);
+                        }
+                        drop(_uploads);
+                        continue;
+                    }
                     DetachedHost::Pending(_) => continue,
                 };
                 if let Some(mut state) = _state {
@@ -2466,7 +2920,6 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                 } else {
                     ran_vec.get(i).copied().unwrap_or(false)
                 };
-                crate::host::direct_recorder::baphomet_flags_remove(host.id());
                 if !was_ran {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
@@ -2596,6 +3049,29 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                     keep_resolved_barriers(rb);
                     continue;
                 }
+                DetachedHost::Encoded(enc) => {
+                    if let Some(mut state) = _state {
+                        state.clear_into(&mut reap);
+                        let bytes = state.retained_bytes_cached();
+                        states.push((state, bytes));
+                    }
+                    if !_uploads.is_empty() {
+                        dropped_uploads.extend(_uploads);
+                    }
+                    recycle_encoded_parts(enc.chunk, enc.leading_barriers);
+                    continue;
+                }
+                DetachedHost::Absorbed => {
+                    if let Some(mut state) = _state {
+                        state.clear_into(&mut reap);
+                        let bytes = state.retained_bytes_cached();
+                        states.push((state, bytes));
+                    }
+                    if !_uploads.is_empty() {
+                        dropped_uploads.extend(_uploads);
+                    }
+                    continue;
+                }
                 DetachedHost::Pending(_) => continue,
             };
             if let Some(mut state) = _state {
@@ -2655,9 +3131,6 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                 // is already idle on the GPU — release and recycle into `IDLE`
                 // instead of dropping and churning fresh D3D12 command lists.
             }
-            // Always clean up per-list Baphomet flags BEFORE `release_owned_with_id`
-            // rotates `host.id()`, preventing stale entries in `BAPHOMET_TABLE`.
-            crate::host::direct_recorder::baphomet_flags_remove(host.id());
             let kind = host.alloc_kind();
             if projected[kind] >= idle_most(kind).0 {
                 #[cfg(feature = "diagnostics")]
@@ -3236,102 +3709,141 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         {
             resolve_pending_parts(list);
         }
+        if list.encoded_only && (list.host.is_some() || !list.earlier.is_empty()) {
+            materialize_encoded_on_list(list);
+        }
         if list.host.is_none() && !list.earlier.is_empty() && has_pending_barriers(list) {
             materialize_closed_pending(list);
         }
         if list.host.is_none() && list.earlier.is_empty() {
-            let list_pending_writes = std::mem::take(&mut list.pending_writes);
-            if !has_pending_barriers(list) && list_pending_writes.is_empty() {
-                continue;
-            }
-            if has_pending_barriers(list) {
-                if list.syncs.load(std::sync::atomic::Ordering::Relaxed) == 0 && defer_list_open() {
-                    if let Some(pending) = list.pending_barriers.take() {
-                        let again = list.taken.swap(true, std::sync::atomic::Ordering::Relaxed);
-                        if !again {
-                            list.worked.store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        let gate = std::mem::take(&mut list.gate);
-                        let uploads = if list.has_uploads.load(std::sync::atomic::Ordering::Relaxed)
-                            && list.has_uploads.swap(false, std::sync::atomic::Ordering::Relaxed)
-                        {
-                            std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()))
-                        } else {
-                            Vec::new()
-                        };
-                        let state = if list.state.is_dirty() {
-                            Some(list.state.replace(spare_state()))
-                        } else {
-                            None
-                        };
-                        let single = gate.is_empty();
-                        if !gate.is_empty() {
-                            if !carry_writes.is_empty() {
-                                let (_, prev_taken, prev_order) = parts.last_mut().unwrap();
-                                flush_carry_writes_fallback(
-                                    &mut carry_writes,
-                                    carry_kind,
-                                    prev_taken,
-                                    prev_order,
-                                );
-                            }
-                            parts.push((gate, Vec::new(), Vec::new()));
-                            last_open_ready = None;
-                        }
-                        let entry = parts.len() - 1;
-                        let (_, taken, order) = &mut parts[entry];
-                        let place = taken.len();
-                        order.push(place);
-                        taken.push(Detached::barriers(pending, uploads, state));
-                        attach_or_carry_writes(
-                            list_pending_writes,
-                            list.kind,
-                            taken,
-                            last_open_ready,
-                            &mut carry_writes,
-                            &mut carry_kind,
-                        );
-                        seen.insert(this, single.then(|| (entry, vec![place])));
-                        continue;
+            let mut list_pending_writes = std::mem::take(&mut list.pending_writes);
+            if list.encoded_only {
+                if let Some((chunk, leading)) = take_encoded_detached(list, &mut list_pending_writes) {
+                    let again = list.taken.swap(true, std::sync::atomic::Ordering::Relaxed);
+                    if !again {
+                        list.worked.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
+                    let gate = std::mem::take(&mut list.gate);
+                    let single = gate.is_empty();
+                    if !gate.is_empty() {
+                        if !carry_writes.is_empty() {
+                            let (_, prev_taken, prev_order) = parts.last_mut().unwrap();
+                            flush_carry_writes_fallback(
+                                &mut carry_writes,
+                                carry_kind,
+                                prev_taken,
+                                prev_order,
+                            );
+                        }
+                        parts.push((gate, Vec::new(), Vec::new()));
+                        last_open_ready = None;
+                    }
+                    let entry = parts.len() - 1;
+                    let (_, taken, order) = &mut parts[entry];
+                    let place = taken.len();
+                    order.push(place);
+                    taken.push(Detached::encoded(chunk, leading, Vec::new(), None));
+                    seen.insert(this, single.then(|| (entry, vec![place])));
+                    continue;
                 }
                 list.pending_writes = list_pending_writes;
-                materialize_closed_pending(list);
+                materialize_encoded_on_list(list);
                 if list.host.is_none() {
                     continue;
                 }
             } else {
-                // Pure write-only list: coalesce writes onto an eligible `Ready` host
-                // in the current wait-delimited entry (or 1 shared fallback host).
-                let again = list.taken.swap(true, std::sync::atomic::Ordering::Relaxed);
-                if !again {
-                    list.worked.store(true, std::sync::atomic::Ordering::Relaxed);
+                if !has_pending_barriers(list) && list_pending_writes.is_empty() {
+                    continue;
                 }
-                let gate = std::mem::take(&mut list.gate);
-                if !gate.is_empty() {
-                    if !carry_writes.is_empty() {
-                        let (_, prev_taken, prev_order) = parts.last_mut().unwrap();
-                        flush_carry_writes_fallback(
-                            &mut carry_writes,
-                            carry_kind,
-                            prev_taken,
-                            prev_order,
-                        );
+                if has_pending_barriers(list) {
+                    if list.syncs.load(std::sync::atomic::Ordering::Relaxed) == 0 && defer_list_open() {
+                        if let Some(pending) = list.pending_barriers.take() {
+                            let again = list.taken.swap(true, std::sync::atomic::Ordering::Relaxed);
+                            if !again {
+                                list.worked.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            let gate = std::mem::take(&mut list.gate);
+                            let uploads = if list.has_uploads.load(std::sync::atomic::Ordering::Relaxed)
+                                && list.has_uploads.swap(false, std::sync::atomic::Ordering::Relaxed)
+                            {
+                                std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()))
+                            } else {
+                                Vec::new()
+                            };
+                            let state = if list.state.is_dirty() {
+                                Some(list.state.replace(spare_state()))
+                            } else {
+                                None
+                            };
+                            let single = gate.is_empty();
+                            if !gate.is_empty() {
+                                if !carry_writes.is_empty() {
+                                    let (_, prev_taken, prev_order) = parts.last_mut().unwrap();
+                                    flush_carry_writes_fallback(
+                                        &mut carry_writes,
+                                        carry_kind,
+                                        prev_taken,
+                                        prev_order,
+                                    );
+                                }
+                                parts.push((gate, Vec::new(), Vec::new()));
+                                last_open_ready = None;
+                            }
+                            let entry = parts.len() - 1;
+                            let (_, taken, order) = &mut parts[entry];
+                            let place = taken.len();
+                            order.push(place);
+                            taken.push(Detached::barriers(pending, uploads, state));
+                            attach_or_carry_writes(
+                                list_pending_writes,
+                                list.kind,
+                                taken,
+                                last_open_ready,
+                                &mut carry_writes,
+                                &mut carry_kind,
+                            );
+                            seen.insert(this, single.then(|| (entry, vec![place])));
+                            continue;
+                        }
                     }
-                    parts.push((gate, Vec::new(), Vec::new()));
-                    last_open_ready = None;
+                    list.pending_writes = list_pending_writes;
+                    materialize_closed_pending(list);
+                    if list.host.is_none() {
+                        continue;
+                    }
+                } else {
+                    // Pure write-only list: coalesce writes onto an eligible `Ready` host
+                    // in the current wait-delimited entry (or 1 shared fallback host).
+                    let again = list.taken.swap(true, std::sync::atomic::Ordering::Relaxed);
+                    if !again {
+                        list.worked.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let gate = std::mem::take(&mut list.gate);
+                    if !gate.is_empty() {
+                        if !carry_writes.is_empty() {
+                            let (_, prev_taken, prev_order) = parts.last_mut().unwrap();
+                            flush_carry_writes_fallback(
+                                &mut carry_writes,
+                                carry_kind,
+                                prev_taken,
+                                prev_order,
+                            );
+                        }
+                        parts.push((gate, Vec::new(), Vec::new()));
+                        last_open_ready = None;
+                    }
+                    let (_, taken, _) = parts.last().unwrap();
+                    attach_or_carry_writes(
+                        list_pending_writes,
+                        list.kind,
+                        taken,
+                        last_open_ready,
+                        &mut carry_writes,
+                        &mut carry_kind,
+                    );
+                    seen.insert(this, None);
+                    continue;
                 }
-                let (_, taken, _) = parts.last().unwrap();
-                attach_or_carry_writes(
-                    list_pending_writes,
-                    list.kind,
-                    taken,
-                    last_open_ready,
-                    &mut carry_writes,
-                    &mut carry_kind,
-                );
-                seen.insert(this, None);
-                continue;
             }
         }
         let list_pending_writes = if list.host.is_none() {
@@ -3373,19 +3885,6 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             continue;
         };
         taking(list, first_host);
-        if crate::host::direct_recorder::has_pending_baphomet_tls()
-            && crate::host::direct_recorder::enabled()
-            && crate::host::direct_recorder::baphomet_enabled()
-        {
-            for part in &list.earlier {
-                if let Some(h) = part.ready_host() {
-                    crate::host::direct_recorder::seal_baphomet_flags(h.id());
-                }
-            }
-            if let Some(h) = host.as_deref() {
-                crate::host::direct_recorder::seal_baphomet_flags(h.id());
-            }
-        }
         let earlier = std::mem::take(&mut list.earlier);
         list.has_pending_chunks = false;
         let gate = std::mem::take(&mut list.gate);
@@ -3624,75 +4123,100 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         {
             resolve_pending_parts(list);
         }
+        if list.encoded_only && (list.host.is_some() || !list.earlier.is_empty()) {
+            materialize_encoded_on_list(list);
+        }
         if list.host.is_none() && !list.earlier.is_empty() && has_pending_barriers(list) {
             materialize_closed_pending(list);
         }
         if list.host.is_none() && list.earlier.is_empty() {
-            let list_pending_writes = std::mem::take(&mut list.pending_writes);
-            if !has_pending_barriers(list) && list_pending_writes.is_empty() {
-                continue;
-            }
-            if has_pending_barriers(list) {
-                if list.syncs.load(std::sync::atomic::Ordering::Relaxed) == 0 && defer_list_open() {
-                    if let Some(pending) = list.pending_barriers.take() {
-                        let again = list.taken.swap(true, std::sync::atomic::Ordering::Relaxed);
-                        if !again {
-                            list.worked.store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        let uploads = if list.has_uploads.load(std::sync::atomic::Ordering::Relaxed)
-                            && list.has_uploads.swap(false, std::sync::atomic::Ordering::Relaxed)
-                        {
-                            std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()))
-                        } else {
-                            Vec::new()
-                        };
-                        let state = if list.state.is_dirty() {
-                            Some(list.state.replace(spare_state()))
-                        } else {
-                            None
-                        };
-                        let start = taken.len();
-                        taken.push(Detached::barriers(pending, uploads, state));
-                        attach_or_carry_writes(
-                            list_pending_writes,
-                            list.kind,
-                            &taken,
-                            last_open_ready,
-                            &mut carry_writes,
-                            &mut carry_kind,
-                        );
-                        let places = start..taken.len();
-                        order.extend(places.clone());
-                        if let Some(ref mut map) = seen {
-                            map.insert(this, places);
-                        }
-                        continue;
+            let mut list_pending_writes = std::mem::take(&mut list.pending_writes);
+            if list.encoded_only {
+                if let Some((chunk, leading)) = take_encoded_detached(list, &mut list_pending_writes) {
+                    let again = list.taken.swap(true, std::sync::atomic::Ordering::Relaxed);
+                    if !again {
+                        list.worked.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
+                    let start = taken.len();
+                    taken.push(Detached::encoded(chunk, leading, Vec::new(), None));
+                    let places = start..taken.len();
+                    order.extend(places.clone());
+                    if let Some(ref mut map) = seen {
+                        map.insert(this, places);
+                    }
+                    continue;
                 }
                 list.pending_writes = list_pending_writes;
-                materialize_closed_pending(list);
+                materialize_encoded_on_list(list);
                 if list.host.is_none() {
                     continue;
                 }
             } else {
-                // Pure write-only list: coalesce writes onto an eligible `Ready` host
-                // (or 1 shared fallback host at the end of `detach`).
-                let again = list.taken.swap(true, std::sync::atomic::Ordering::Relaxed);
-                if !again {
-                    list.worked.store(true, std::sync::atomic::Ordering::Relaxed);
+                if !has_pending_barriers(list) && list_pending_writes.is_empty() {
+                    continue;
                 }
-                attach_or_carry_writes(
-                    list_pending_writes,
-                    list.kind,
-                    &taken,
-                    last_open_ready,
-                    &mut carry_writes,
-                    &mut carry_kind,
-                );
-                if let Some(ref mut map) = seen {
-                    map.insert(this, 0..0);
+                if has_pending_barriers(list) {
+                    if list.syncs.load(std::sync::atomic::Ordering::Relaxed) == 0 && defer_list_open() {
+                        if let Some(pending) = list.pending_barriers.take() {
+                            let again = list.taken.swap(true, std::sync::atomic::Ordering::Relaxed);
+                            if !again {
+                                list.worked.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            let uploads = if list.has_uploads.load(std::sync::atomic::Ordering::Relaxed)
+                                && list.has_uploads.swap(false, std::sync::atomic::Ordering::Relaxed)
+                            {
+                                std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()))
+                            } else {
+                                Vec::new()
+                            };
+                            let state = if list.state.is_dirty() {
+                                Some(list.state.replace(spare_state()))
+                            } else {
+                                None
+                            };
+                            let start = taken.len();
+                            taken.push(Detached::barriers(pending, uploads, state));
+                            attach_or_carry_writes(
+                                list_pending_writes,
+                                list.kind,
+                                &taken,
+                                last_open_ready,
+                                &mut carry_writes,
+                                &mut carry_kind,
+                            );
+                            let places = start..taken.len();
+                            order.extend(places.clone());
+                            if let Some(ref mut map) = seen {
+                                map.insert(this, places);
+                            }
+                            continue;
+                        }
+                    }
+                    list.pending_writes = list_pending_writes;
+                    materialize_closed_pending(list);
+                    if list.host.is_none() {
+                        continue;
+                    }
+                } else {
+                    // Pure write-only list: coalesce writes onto an eligible `Ready` host
+                    // (or 1 shared fallback host at the end of `detach`).
+                    let again = list.taken.swap(true, std::sync::atomic::Ordering::Relaxed);
+                    if !again {
+                        list.worked.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    attach_or_carry_writes(
+                        list_pending_writes,
+                        list.kind,
+                        &taken,
+                        last_open_ready,
+                        &mut carry_writes,
+                        &mut carry_kind,
+                    );
+                    if let Some(ref mut map) = seen {
+                        map.insert(this, 0..0);
+                    }
+                    continue;
                 }
-                continue;
             }
         }
         let list_pending_writes = if list.host.is_none() {
@@ -3723,19 +4247,6 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             continue;
         };
         taking(list, first_host);
-        if crate::host::direct_recorder::has_pending_baphomet_tls()
-            && crate::host::direct_recorder::enabled()
-            && crate::host::direct_recorder::baphomet_enabled()
-        {
-            for part in &list.earlier {
-                if let Some(h) = part.ready_host() {
-                    crate::host::direct_recorder::seal_baphomet_flags(h.id());
-                }
-            }
-            if let Some(h) = host.as_deref() {
-                crate::host::direct_recorder::seal_baphomet_flags(h.id());
-            }
-        }
         let earlier = std::mem::take(&mut list.earlier);
         list.has_pending_chunks = false;
         let uploads = if list.has_uploads.load(std::sync::atomic::Ordering::Relaxed)
@@ -3933,6 +4444,7 @@ fn new_list(
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
         needs_replay: false,
+        encoded_only: false,
         draw_ops: 0,
         split_active: false,
         has_pending_chunks: false,
@@ -3971,6 +4483,13 @@ extern "system" fn close(this: This) -> HRESULT {
         // SAFETY: the title passes one of our lists.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         if list.split_active {
+            if list.encoded_only {
+                list.split_active = false;
+                if list.encoder.as_deref().is_some_and(|e| e.cur.ops.is_empty()) {
+                    list.encoded_only = false;
+                }
+                return S_OK;
+            }
             if let Some(enc) = list.encoder.as_deref_mut()
                 && let Some(handle) = enc.seal_remaining()
             {
@@ -3984,7 +4503,6 @@ extern "system" fn close(this: This) -> HRESULT {
         flush_pending_mdei(list);
         if let Some(host) = list.host.as_deref() {
             crate::barriers::flush_open_guest_splits(host);
-            // `host.close_title()` already seals any pending Baphomet TLS flags onto `host.id()`.
             host.close_title();
         }
     }
@@ -4004,6 +4522,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     let spare = {
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.split_active = false;
+        list.encoded_only = false;
+        list.draw_ops = 0;
         list.draw_ops = 0;
         if let Some(enc) = list.encoder.as_deref_mut() {
             enc.reset();
@@ -4028,7 +4548,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
                     }
                     if !old.released() {
                         crate::barriers::discard_open_guest_splits(&old);
-                        crate::host::direct_recorder::baphomet_flags_remove(old.id());
                         old.release_owned(&mut reap);
                     }
                     let kind = old.alloc_kind();
@@ -4070,7 +4589,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             if let Some(mut old) = list.host.take() {
                 if !old.released() {
                     crate::barriers::discard_open_guest_splits(&old);
-                    crate::host::direct_recorder::baphomet_flags_remove(old.id());
                     let mut reap = crate::host::DeferredReap::default();
                     old.release_owned(&mut reap);
                     reap.flush();
@@ -4105,7 +4623,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let started = std::time::Instant::now();
         // Skip the redundant second clear on a list freshly taken from the idle
         // pool or created closed (`01-vodka d96453a` / `#4111`).
-        crate::host::direct_recorder::baphomet_flags_remove(host.id());
         host.reset_for_recording(spare && spare_no_double_clear_enabled());
         crate::cardzones::own(host, crate::cardzones::START);
         // SAFETY: `ensure_host_for_state` verified `this` is non-null and live.
@@ -5568,6 +6085,7 @@ extern "system" fn copy_texture_region(
     };
     // SAFETY: `source_box` is null or a valid `[u32; 6]` (`D3D12_BOX`).
     let box_val = unsafe { source_box.as_ref().copied() };
+    let _ = try_enter_encoded_this(this);
     if try_split_state(this, |enc| {
         enc.push_copy_texture_region(crate::encode::CopyTexArgs {
             dst,
@@ -6161,6 +6679,7 @@ extern "system" fn resolve(
     format: u32,
 ) {
     let _zone = larp_tracy::zone_fine!("list: resolve");
+    let _ = try_enter_encoded_this(this);
     if try_split_state(this, |enc| {
         enc.cur.ops.push(crate::encode::EncodeOp::Resolve {
             dst: dst as usize,
@@ -6335,6 +6854,7 @@ extern "system" fn clear_rtv(
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast::<windows::Win32::Foundation::RECT>(), count as usize) }
     });
+    let _ = try_enter_encoded_this(this);
     if try_split_state_boundary(this, |enc| enc.push_clear_rtv(record, color, rects)) {
         return;
     }
@@ -6533,6 +7053,7 @@ extern "system" fn clear_dsv(
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast::<windows::Win32::Foundation::RECT>(), count as usize) }
     });
+    let _ = try_enter_encoded_this(this);
     if try_split_state_boundary(this, |enc| enc.push_clear_dsv(record, flags, depth, stencil, rects)) {
         return;
     }
@@ -6880,7 +7401,11 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u6
 extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
     if !this.is_null() {
         // SAFETY: the title passes one of our lists.
-        unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        list.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if list.encoded_only {
+            exit_split_mode_cold(list);
+        }
     }
     if try_split_state(this, |enc| {
         enc.cur.ops.push(crate::encode::EncodeOp::SyncWait { flags, control });
@@ -7988,13 +8513,8 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// watchdog's location markers at a crash).
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
     crate::queues::write(crate::queues::WRITE_VALUE32);
-    // Consume `BAPHOMET_PROGRESS` unawaited-label bit directly at record time so
-    // unawaited progress words never split the physical `HostList` via `end_at_write`
-    // and never leak onto a subsequent real cross-queue fence write.
-    let baph_unawaited = crate::host::direct_recorder::enabled()
-        && crate::host::direct_recorder::take_unawaited_label_word();
     value_written(this, address, u64::from(value));
-    write_value(this, address, Written::Value(u64::from(value)), 4, baph_unawaited);
+    write_value(this, address, Written::Value(u64::from(value)), 4);
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
     const GPU_TIMESTAMP: u32 = 1;
@@ -8011,7 +8531,7 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
     });
     if let Written::Value(value) = what {
         value_written(this, address, value);
-        write_value(this, address, what, 8, false);
+        write_value(this, address, what, 8);
     } else {
         defer_write(this, address, what, 8);
     }
@@ -8021,25 +8541,32 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
 /// its memory ([`end_at_write`]), else when its flight has run. Only where
 /// submissions are sent ahead (`crate::host::late`): a submission that
 /// runs at once has nothing in the air for a queue to wait behind.
-fn write_value(this: This, address: u64, what: Written, bytes: usize, baph_unawaited: bool) {
+fn write_value(this: This, address: u64, what: Written, bytes: usize) {
     if address != 0 && !this.is_null() {
         // SAFETY: the title passes one of our lists.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         if list.split_active {
-            if crate::host::late() && waited(address, bytes, list.kind) {
-                if baph_unawaited {
-                    crate::host::direct_recorder::record_baphomet_suppressed();
-                } else {
-                    crate::queues::write(crate::queues::WRITE_WAITED);
-                    if let Some(enc) = list.encoder.as_deref_mut()
-                        && let Some(handle) = enc.seal_end_at_write(address, what, bytes)
-                    {
-                        let waits = std::mem::take(&mut list.gate);
-                        list.earlier.push(Part { waits, host: PartHost::Pending(handle) });
-                        list.has_pending_chunks = true;
-                        crate::queues::write(crate::queues::WRITE_ENDED);
+            if list.encoded_only {
+                if crate::host::late() && waited(address, bytes, list.kind) {
+                    exit_split_mode_cold(list);
+                    if ensure_host(this).is_some() {
+                        crate::queues::write(crate::queues::WRITE_WAITED);
+                        end_at_write(this, address, what, bytes);
                         return;
                     }
+                    defer_write(this, address, what, bytes);
+                    return;
+                }
+            } else if crate::host::late() && waited(address, bytes, list.kind) {
+                crate::queues::write(crate::queues::WRITE_WAITED);
+                if let Some(enc) = list.encoder.as_deref_mut()
+                    && let Some(handle) = enc.seal_end_at_write(address, what, bytes)
+                {
+                    let waits = std::mem::take(&mut list.gate);
+                    list.earlier.push(Part { waits, host: PartHost::Pending(handle) });
+                    list.has_pending_chunks = true;
+                    crate::queues::write(crate::queues::WRITE_ENDED);
+                    return;
                 }
             }
             if let Some(enc) = list.encoder.as_deref_mut() {
@@ -8053,14 +8580,10 @@ fn write_value(this: This, address: u64, what: Written, bytes: usize, baph_unawa
         }
         // Check lock-free `waited()` BEFORE materializing a D3D12 `HostList` so
         // unwaited writes on empty or barrier-only lists never trigger `Reset()`/`Close()`.
-        if crate::host::late() && waited(address, bytes, list.kind) {
-            if baph_unawaited {
-                crate::host::direct_recorder::record_baphomet_suppressed();
-            } else if ensure_host(this).is_some() {
-                crate::queues::write(crate::queues::WRITE_WAITED);
-                end_at_write(this, address, what, bytes);
-                return;
-            }
+        if crate::host::late() && waited(address, bytes, list.kind) && ensure_host(this).is_some() {
+            crate::queues::write(crate::queues::WRITE_WAITED);
+            end_at_write(this, address, what, bytes);
+            return;
         }
     }
     defer_write(this, address, what, bytes);
@@ -8725,6 +9248,80 @@ mod virtual_barrier_tests {
             assert!(lists[0].as_host().is_some());
         }
     }
+
+    #[test]
+    fn encoded_eligibility_and_detached_lifecycle() {
+        use super::{is_encoded_eligible, recycle_encoded_parts};
+        use crate::barriers::PendingBarriers;
+
+        assert!(is_encoded_eligible(
+            0, 0, false, true, false, true, false, false, false, true, true, true, true, false,
+            false
+        ));
+        // Any disqualifier fails closed to native `HostList`.
+        assert!(!is_encoded_eligible(
+            1, 0, false, true, false, true, false, false, false, true, true, true, true, false,
+            false
+        )); // non-DIRECT
+        assert!(!is_encoded_eligible(
+            0, 1, false, true, false, true, false, false, false, true, true, true, true, false,
+            false
+        )); // sync_wait
+        assert!(!is_encoded_eligible(
+            0, 0, true, true, false, true, false, false, false, true, true, true, true, false,
+            false
+        )); // has_uploads
+        assert!(!is_encoded_eligible(
+            0, 0, false, false, false, true, false, false, false, true, true, true, true, false,
+            false
+        )); // gate non-empty
+        assert!(!is_encoded_eligible(
+            0, 0, false, true, false, true, false, false, true, true, true, true, true, false,
+            false
+        )); // diagnostics
+        assert!(!is_encoded_eligible(
+            0, 0, false, true, false, true, false, false, false, true, false, true, true, false,
+            false
+        )); // LARP_DIRECT_SEG_RECORDER=0
+        assert!(!is_encoded_eligible(
+            0, 0, false, true, false, true, false, false, false, true, true, true, true, true,
+            false
+        )); // dred_on
+        assert!(!is_encoded_eligible(
+            0, 0, false, true, false, true, false, false, false, true, true, true, true, false,
+            true
+        )); // cardzones_on
+
+        // `DetachedHost::Encoded` and `Absorbed` pass cleanly through `resolve_detached`,
+        // `take_encoded`, and `take_barriers_for_inline` without panicking.
+        let mut lists = vec![
+            Detached::encoded(
+                crate::encode::take_recycled_chunk(),
+                Some(Box::new(PendingBarriers::default())),
+                Vec::new(),
+                None,
+            ),
+            Detached::barriers(Box::new(PendingBarriers::default()), Vec::new(), None),
+        ];
+        let mut order = vec![0, 1];
+        assert!(lists[0].is_encoded());
+        assert!(lists[0].as_host().is_none());
+        assert!(!lists[0].has_readback_hold());
+        resolve_detached(&mut lists, &mut order);
+        assert_eq!(order, vec![0, 1]);
+        assert!(lists[0].is_encoded());
+
+        let enc = lists[0].take_encoded().expect("take_encoded returns boxed payload");
+        assert!(!lists[0].is_encoded());
+        assert!(lists[0].as_host().is_none());
+        recycle_encoded_parts(enc.chunk, enc.leading_barriers);
+
+        let pb = lists[1]
+            .take_barriers_for_inline()
+            .expect("inline barrier fold succeeds without readback_hold");
+        super::recycle_pending_barriers(pb);
+        assert!(!lists[1].is_barriers());
+    }
 }
 
 #[cfg(test)]
@@ -9261,7 +9858,7 @@ mod spec_guard_tests {
     }
 
     #[test]
-    fn baphomet_write32_and_pending_writes_lifecycle_and_coalescing() {
+    fn pending_writes_lifecycle_and_coalescing() {
         use super::{
             LIST_FUNCTIONS, List, StateCell, Written, can_defer_writes, detach, detach_parts,
             has_any_host_lists, has_pending_writes, reset, write32,
@@ -9286,6 +9883,7 @@ mod spec_guard_tests {
                 has_pending_chunks: false,
                 split_active: false,
                 needs_replay: false,
+                encoded_only: false,
                 draw_ops: 0,
                 state: StateCell::default(),
                 host: None,
@@ -9298,34 +9896,15 @@ mod spec_guard_tests {
         };
 
         let mut target_word: u32 = 0;
+        let mut first_word: u32 = 0;
         let addr = std::ptr::addr_of_mut!(target_word) as u64;
+        let first_addr = std::ptr::addr_of_mut!(first_word) as u64;
         let mut list = make_list();
         let this = std::ptr::from_mut(&mut *list).cast();
 
-        // 1. Baphomet `mark_unawaited_label_word` is consumed by `write32` without
-        // leaving stale TLS state behind, suppresses `end_at_write` even when the
-        // word is registered in cross-queue `WAITED`, and defers onto `pending_writes`
-        // (or writes immediately when no host GPU is initialized).
-        static TEST_BAPH_WORD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let baph_addr = std::ptr::addr_of!(TEST_BAPH_WORD) as u64;
-        super::waited_insert_word(baph_addr & !7, super::queue_kind_bit(2));
-        assert!(super::waited(baph_addr, 4, 0));
-        let before_suppressed = crate::host::direct_recorder::stats().baphomet_suppressed;
         let expected_defer = can_defer_writes(&list);
-        crate::host::direct_recorder::larp_baphomet_mark_unawaited_label_word();
-        assert!(crate::host::direct_recorder::has_pending_baphomet_tls());
-        write32(this, baph_addr, 0xCAFE_BABE, 0, 0);
-        assert!(
-            !crate::host::direct_recorder::has_pending_baphomet_tls(),
-            "write32 must consume BAPHOMET_PROGRESS label bit immediately"
-        );
-        assert!(list.earlier.is_empty(), "BAPHOMET_PROGRESS must not split HostList");
-        if crate::host::late() && crate::host::direct_recorder::enabled() {
-            assert!(
-                crate::host::direct_recorder::stats().baphomet_suppressed > before_suppressed,
-                "BAPHOMET_PROGRESS on a waited word must record baphomet_suppressed"
-            );
-        }
+        write32(this, first_addr, 0xCAFE_BABE, 0, 0);
+        assert!(list.earlier.is_empty(), "unwaited write32 must not split HostList");
         if expected_defer {
             assert!(
                 list.host.is_none(),
@@ -9344,7 +9923,7 @@ mod spec_guard_tests {
             assert!(!has_pending_writes(&list2));
             if let Some(h) = taken[0].as_host() {
                 h.run_writes();
-                assert_eq!(TEST_BAPH_WORD.load(std::sync::atomic::Ordering::Acquire) as u32, 0xCAFE_BABE);
+                assert_eq!(first_word, 0xCAFE_BABE);
                 assert_eq!(target_word, 0x1234_5678);
             }
             drop(taken);
@@ -9361,7 +9940,7 @@ mod spec_guard_tests {
             }
             drop(parts);
         } else {
-            assert_eq!(TEST_BAPH_WORD.load(std::sync::atomic::Ordering::Acquire) as u32, 0xCAFE_BABE);
+            assert_eq!(first_word, 0xCAFE_BABE);
             // Manual `pending_writes` marks `has_any_host_lists` and flushes via headless fallback.
             list.pending_writes.push((addr, Written::Value(0x1234_5678), 4));
             assert!(has_pending_writes(&list));
