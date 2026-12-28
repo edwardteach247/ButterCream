@@ -541,6 +541,16 @@ struct Completion {
     done: Condvar,
 }
 
+/// Per-draw wait cap aligned with `super::host::runaway::RUNAWAY_HOLD` (30 s,
+/// `20-tequila 70a3d42f`): ensures a hung driver PSO compile never freezes the
+/// render thread indefinitely.
+const DRAW_WAIT_CAP: Duration = super::host::runaway::RUNAWAY_HOLD;
+
+#[inline]
+fn draw_wait_timed_out(elapsed: Duration, cap: Duration) -> bool {
+    elapsed >= cap
+}
+
 impl Completion {
     const fn new() -> Self {
         Self { lock: Mutex::new(()), done: Condvar::new() }
@@ -551,10 +561,15 @@ impl Completion {
         self.done.notify_all();
     }
 
-    fn wait(&self, started: Instant, budget: Duration, mut ready: impl FnMut() -> bool) {
+    fn wait(&self, started: Instant, budget: Duration, ready: impl FnMut() -> bool) {
+        self.wait_with_cap(started, budget, DRAW_WAIT_CAP, ready);
+    }
+
+    fn wait_with_cap(&self, started: Instant, budget: Duration, cap: Duration, mut ready: impl FnMut() -> bool) {
+        let effective = budget.min(cap);
         let mut held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         while !ready() {
-            let rest = budget.saturating_sub(started.elapsed());
+            let rest = effective.saturating_sub(started.elapsed());
             if rest.is_zero() {
                 break;
             }
@@ -3551,6 +3566,19 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                     }
                     break;
                 }
+                if limit.is_none() && draw_wait_timed_out(elapsed, DRAW_WAIT_CAP) {
+                    if p.made.get().is_none() && mark_wait_expired_for(p, frame, false) {
+                        tracing::warn!(
+                            key = %p.key(),
+                            frame,
+                            s = elapsed.as_secs(),
+                            lasting = p.lasting(),
+                            cold_dxcache,
+                            "pipeline: draw wait exceeded 30 s runaway cap; releasing render thread"
+                        );
+                    }
+                    break;
+                }
                 if boost_worker {
                     let tid = p.maker_tid.load(Ordering::Acquire);
                     if tid != 0 && tid != boosted_tid {
@@ -3565,6 +3593,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 };
                 if let Some(max) = limit {
                     step = step.min(max.saturating_sub(elapsed).max(Duration::from_millis(1)));
+                } else {
+                    step = step.min(DRAW_WAIT_CAP.saturating_sub(elapsed).max(Duration::from_millis(1)));
                 }
                 held = p.completion.done.wait_timeout(held, step).unwrap_or_else(|e| e.into_inner()).0;
                 if started.elapsed() >= said {
@@ -6864,6 +6894,8 @@ fn progress() {
                         || crate::commit_pressure::current() != crate::commit_pressure::CommitPressure::Normal;
                     if should_evict_while_commit_paused(paused, &mut was_commit_paused, &mut last_pause_evict, now) {
                         spawn_evict_disk_backed();
+                    } else {
+                        maybe_evict_periodic_idle();
                     }
                 }
             }
@@ -8809,6 +8841,26 @@ static WORKER_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The most pipelines waiting at once since the workers last ran out.
 static PEAK: AtomicU64 = AtomicU64::new(0);
 
+const IDLE_EVICT_INTERVAL: Duration = Duration::from_secs(super::SHADER_IDLE_EVICT_S as u64);
+static FIRST_EVICT_DONE: AtomicBool = AtomicBool::new(false);
+static LAST_IDLE_EVICT_MS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn should_run_idle_evict(last_ms: u64, now_ms: u64, interval_ms: u64) -> bool {
+    last_ms == 0 || now_ms.saturating_sub(last_ms) >= interval_ms
+}
+
+fn try_claim_idle_evict(now_ms: u64) -> bool {
+    let interval_ms = IDLE_EVICT_INTERVAL.as_millis() as u64;
+    let prev = LAST_IDLE_EVICT_MS.load(Ordering::Relaxed);
+    if !should_run_idle_evict(prev, now_ms, interval_ms) {
+        return false;
+    }
+    LAST_IDLE_EVICT_MS
+        .compare_exchange(prev, now_ms.max(1), Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+}
+
 fn maybe_evict_disk_backed() {
     if !should_evict_disk_backed_on_drain(
         OFFLINE_PRECOMPILE.load(Ordering::Relaxed),
@@ -8818,12 +8870,24 @@ fn maybe_evict_disk_backed() {
     ) {
         return;
     }
-    // Evict disk-backed warmup payloads ONCE off-thread (never on a live title
-    // recording thread inside `make_here`, never before post-HOLD `bg_compute`
-    // finishes draining, and never re-scanning 19k+ shaders on late batches).
-    static EVICTED_ONCE: std::sync::Once = std::sync::Once::new();
-    EVICTED_ONCE.call_once(spawn_evict_disk_backed);
-    crate::drivercache::trigger_early_trim();
+    if !FIRST_EVICT_DONE.swap(true, Ordering::AcqRel) {
+        LAST_IDLE_EVICT_MS.store(crate::host::now_ms().max(1), Ordering::Release);
+        spawn_evict_idle_disk_backed(0);
+        crate::drivercache::trigger_early_trim();
+        return;
+    }
+    if try_claim_idle_evict(crate::host::now_ms()) {
+        spawn_evict_idle_disk_backed(super::SHADER_IDLE_EVICT_S);
+    }
+}
+
+fn maybe_evict_periodic_idle() {
+    if !FIRST_EVICT_DONE.load(Ordering::Acquire) {
+        return;
+    }
+    if try_claim_idle_evict(crate::host::now_ms()) {
+        spawn_evict_idle_disk_backed(super::SHADER_IDLE_EVICT_S);
+    }
 }
 
 /// The workers ran out of work: the "host pipelines: all made" line, after
@@ -8900,9 +8964,15 @@ fn should_evict_while_commit_paused(
     false
 }
 
-/// Runs `super::evict_disk_backed()` off-thread at below-normal priority,
-/// ensuring at most one eviction scan runs at a time.
+/// Runs `super::evict_disk_backed()` off-thread at below-normal priority
+/// (immediate eviction for commit-pressure pauses).
 fn spawn_evict_disk_backed() {
+    spawn_evict_idle_disk_backed(0);
+}
+
+/// Runs `super::evict_idle_disk_backed(idle_s)` off-thread at below-normal priority,
+/// ensuring at most one eviction scan runs at a time (`113-build-z3r0 0f0560b`).
+fn spawn_evict_idle_disk_backed(idle_s: u32) {
     if !shed_dxil_enabled() {
         return;
     }
@@ -8916,14 +8986,14 @@ fn spawn_evict_disk_backed() {
             EVICT_RUNNING.store(false, Ordering::Release);
         }
     }
-    let spawned = std::thread::Builder::new().name("larp-shader-evict".into()).spawn(|| {
+    let spawned = std::thread::Builder::new().name("larp-shader-evict".into()).spawn(move || {
         let _guard = Guard;
         // SAFETY: plain call on our own thread.
         unsafe {
             use windows::Win32::System::Threading::*;
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
-        super::evict_disk_backed();
+        super::evict_idle_disk_backed(idle_s);
     });
     if spawned.is_err() {
         EVICT_RUNNING.store(false, Ordering::Release);
@@ -10720,6 +10790,23 @@ mod tests {
         assert_eq!(worker_wait_limit_for(false, false, true), Some(Duration::from_secs(10)));
         assert_eq!(worker_wait_limit_for(false, true, false), None);
         assert_eq!(worker_wait_limit_for(false, true, true), None);
+    }
+
+    #[test]
+    fn completion_wait_caps_at_runaway_hold_and_idle_evict_throttles_30s() {
+        assert_eq!(DRAW_WAIT_CAP, super::host::runaway::RUNAWAY_HOLD);
+        assert!(!draw_wait_timed_out(Duration::from_millis(29_999), DRAW_WAIT_CAP));
+        assert!(draw_wait_timed_out(Duration::from_millis(30_000), DRAW_WAIT_CAP));
+
+        let c = Completion::new();
+        let started = Instant::now();
+        c.wait_with_cap(started, Duration::from_secs(60), Duration::from_millis(30), || false);
+        assert!(started.elapsed() >= Duration::from_millis(25));
+        assert!(started.elapsed() < Duration::from_millis(250));
+
+        assert!(should_run_idle_evict(0, 1_000, 30_000));
+        assert!(!should_run_idle_evict(10_000, 39_999, 30_000));
+        assert!(should_run_idle_evict(10_000, 40_000, 30_000));
     }
 
     #[test]

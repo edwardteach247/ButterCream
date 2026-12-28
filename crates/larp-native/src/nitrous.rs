@@ -7,8 +7,9 @@
 //! go. (The game's horn call, `_PLAY_VEHICLE_HORN_FOR_DURATION`, made no sound in a driven car; the horn's keyboard key
 //! honks only briefly.) Anywhere else nothing changes: the horn key is the click, the nitrous key does nothing.
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Instant;
 
 use crate::item_use::{Native, PLAYER_PED_ID, fits, native};
 use crate::native_live::Live;
@@ -26,12 +27,60 @@ const NITROUS_PART: usize = 0x505_72a0;
 /// Frames the capacity stays 0 after the horn key is let go, while the game sees the click go up.
 const GIVE_BACK_AFTER: u32 = 3;
 
+/// The game may see the stick click briefly after the horn key is let go: it is still the horn's.
+const HORN_KEY_LINGERS_MS: u64 = 150;
+
 /// The player's vehicle has nitrous and a `Nitrous` key is set: the split is on.
 static SPLIT: AtomicBool = AtomicBool::new(false);
 /// The vehicle whose horn is off, while the nitrous key is held.
 static MUTED: Mutex<Option<[u64; 2]>> = Mutex::new(None);
 /// The vehicle whose nitrous capacity is 0 while the horn key is held, its own capacity, frames since the key went up.
 static EMPTIED: Mutex<Option<([u64; 2], f32, u32)>> = Mutex::new(None);
+static CLICK: Click = Click::new();
+
+/// Which key the pretend pad's left stick click stands for (`109-jf 3dc1924`).
+/// Ready for the `larp-titledb` horn-handler callhook in Wave 8.13C (no raw RVAs in `larp-native`).
+struct Click {
+    nitrous: AtomicBool,
+    /// The click is the horn key's until then (`u64::MAX` while it is held).
+    horn_until: AtomicU64,
+}
+
+impl Click {
+    const fn new() -> Self {
+        Self { nitrous: AtomicBool::new(false), horn_until: AtomicU64::new(0) }
+    }
+
+    fn set(&self, horn_key: bool, nitrous_key: bool, now: u64) {
+        let until = match (horn_key, nitrous_key) {
+            (_, true) => 0,
+            (true, false) => u64::MAX,
+            (false, false) if self.horn_until.load(Relaxed) == u64::MAX => now + HORN_KEY_LINGERS_MS,
+            (false, false) => self.horn_until.load(Relaxed),
+        };
+        self.horn_until.store(until, Relaxed);
+        self.nitrous.store(nitrous_key, Relaxed);
+    }
+
+    /// `Some(true)`: horn key (honk only). `Some(false)`: nitrous key (boost). `None`: controller.
+    fn horn_sounds(&self, now: u64) -> Option<bool> {
+        if self.nitrous.load(Relaxed) {
+            return Some(false);
+        }
+        (now < self.horn_until.load(Relaxed)).then_some(true)
+    }
+}
+
+fn now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Answer for a future `larp-titledb` + `callhook` horn-handler replacement:
+/// `Some(true)` for horn key, `Some(false)` for nitrous key, `None` for controller.
+pub fn horn_sounds_override() -> Option<bool> {
+    CLICK.horn_sounds(now_ms())
+}
 
 /// A call to `target` at `at` (`e8` and its offset).
 fn calls(base: usize, at: usize, target: usize) -> bool {
@@ -88,7 +137,9 @@ fn ready(base: usize) -> bool {
 
 /// The pretend pad's left stick click: the horn key's, and in a car with nitrous the nitrous key's too.
 pub fn stick_click(horn_key: bool, nitrous_key: bool) -> bool {
-    horn_key || (SPLIT.load(Relaxed) && nitrous_key)
+    let nitrous_key = nitrous_key && SPLIT.load(Relaxed);
+    CLICK.set(horn_key, nitrous_key, now_ms());
+    horn_key || nitrous_key
 }
 
 /// The nitrous key is pressed for nothing else in a car with nitrous: anything it also does on the keyboard there (its
@@ -152,5 +203,31 @@ pub fn frame(base: usize, horn_on: bool, front: bool, horn_hash: u32) {
             *muted = Some(v);
         }
         tracing::info!(off = muted.is_some(), "native input: horn off while the nitrous key is held");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_horn_key_only_honks_and_the_nitrous_key_boosts() {
+        let click = Click::new();
+        assert_eq!(click.horn_sounds(0), None, "a controller's click: the game's own answer");
+        click.set(true, false, 10);
+        assert_eq!(click.horn_sounds(99_999), Some(true), "the horn key, however long it is held");
+        click.set(false, false, 1000);
+        click.set(false, false, 1100);
+        assert_eq!(click.horn_sounds(1149), Some(true), "just let go");
+        assert_eq!(click.horn_sounds(1150), None, "a controller again");
+        click.set(false, true, 2000);
+        assert_eq!(click.horn_sounds(2000), Some(false), "the nitrous key");
+        click.set(true, true, 2010);
+        assert_eq!(click.horn_sounds(2010), Some(false), "both keys");
+        click.set(true, false, 2020);
+        assert_eq!(click.horn_sounds(2020), Some(true), "the nitrous key let go, the horn key still held");
+        click.set(false, true, 2030);
+        click.set(false, false, 2040);
+        assert_eq!(click.horn_sounds(2040), None, "no horn key since");
     }
 }
