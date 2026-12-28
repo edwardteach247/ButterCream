@@ -1892,6 +1892,12 @@ struct BakeCounts {
     match_miss_guard: AtomicU64,
     match_miss_fit: AtomicU64,
     rehydrate_enrolled: AtomicU64,
+    /// Stage-0 `grcRtHitRecord` direct-registration diagnostics (`NS3-4.2` Option A).
+    hitrec_table_captured: AtomicU64,
+    hitrec_resolved: AtomicU64,
+    hitrec_rejected_flags: AtomicU64,
+    hitrec_missing_view: AtomicU64,
+    hitrec_needs_uv_xform: AtomicU64,
 }
 
 static BAKE_COUNTS: BakeCounts = BakeCounts {
@@ -1919,6 +1925,11 @@ static BAKE_COUNTS: BakeCounts = BakeCounts {
     match_miss_guard: AtomicU64::new(0),
     match_miss_fit: AtomicU64::new(0),
     rehydrate_enrolled: AtomicU64::new(0),
+    hitrec_table_captured: AtomicU64::new(0),
+    hitrec_resolved: AtomicU64::new(0),
+    hitrec_rejected_flags: AtomicU64::new(0),
+    hitrec_missing_view: AtomicU64::new(0),
+    hitrec_needs_uv_xform: AtomicU64::new(0),
 };
 
 /// Snapshot of dehydrated leaf-flag histogram counters collected by
@@ -2045,6 +2056,684 @@ pub(crate) fn match_stage0_counts() -> (u64, u64, u64, u64, u64, u64, u64) {
         BAKE_COUNTS.match_miss_fit.load(Ordering::Relaxed),
         BAKE_COUNTS.rehydrate_enrolled.load(Ordering::Relaxed),
     )
+}
+
+/// Snapshot of Stage-0 `grcRtHitRecord` direct-registration counters:
+/// `(table_captured, resolved, rejected_flags, missing_view, needs_uv_xform)`.
+#[inline]
+pub(crate) fn hitrec_stage0_counts() -> (u64, u64, u64, u64, u64) {
+    (
+        BAKE_COUNTS.hitrec_table_captured.load(Ordering::Relaxed),
+        BAKE_COUNTS.hitrec_resolved.load(Ordering::Relaxed),
+        BAKE_COUNTS.hitrec_rejected_flags.load(Ordering::Relaxed),
+        BAKE_COUNTS.hitrec_missing_view.load(Ordering::Relaxed),
+        BAKE_COUNTS.hitrec_needs_uv_xform.load(Ordering::Relaxed),
+    )
+}
+
+// ---- `NS3-4.2` Option A: RAGE 116-byte `grcRtHitRecord` direct registration ----
+
+/// Stride in bytes of one RAGE `grcRtHitRecord` entry (`6d7fe7745ab9c6d8` & `RTShadowTrace32*`).
+pub(crate) const HIT_RECORD_BYTES: usize = 116;
+/// `grcRtHitRecord::flags1` (`+4`) bit 5: shadow-card / console decision override.
+pub(crate) const HIT_RECORD_FLAG1_SHADOW_CARD: u32 = HIT_RECORD_SHADOW_CARD_FLAGS1_BIT;
+/// `grcRtHitRecord::flags1` (`+4`) bit 6: swap triangle corners `0 <-> 2`.
+pub(crate) const HIT_RECORD_FLAG1_SWAP_CORNERS: u32 = 1 << 6;
+/// `grcRtHitRecord::flags0` (`+0`) non-standard / reject mask (`0x3DA00 | 0x200`).
+pub(crate) const HIT_RECORD_REJECT_FLAGS0_MASK: u32 = HIT_RECORD_SHADOW_CARD_FLAGS0_MASK | 0x200;
+/// `InstanceContributionToHitGroupIndex` low 14-bit mask matching `rayquery.rs`.
+pub(crate) const HIT_RECORD_CONTRIB_MASK: u32 = 0x3FFF;
+/// 27-bit virtual view-heap slot mask matching `sun_resolve_virt_slot` in `rayquery.rs`.
+pub(crate) const HIT_RECORD_SLOT_MASK: u32 = 0x07FF_FFFF;
+/// Fixed mip level associated with Class-3 (`(flags0 & 7) == 3`) records.
+pub(crate) const HIT_RECORD_FIXED_MIP_CLASS3: u32 = 3;
+
+const AMBIGUOUS_CONTRIB: u32 = u32::MAX;
+const MAX_HITREC_CONTRIB_ENTRIES: usize = 65_536;
+const MAX_HITREC_WAKE_QUEUE: usize = 4_096;
+
+/// Parsed fields of one 116-byte RAGE `grcRtHitRecord` (`rayquery.rs:2045-2295`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct HitRecord {
+    pub(crate) flags0: u32,
+    pub(crate) flags1: u32,
+    pub(crate) mesh_slot: u32,
+    pub(crate) uv_slot: u32,
+    pub(crate) tex_slot: u32,
+    /// `(scale_x, scale_y, offset_x, offset_y)` at `+68..+84`.
+    pub(crate) uv_fit: [f32; 4],
+    /// Alpha test threshold at `+84` (`alpha >= threshold` is opaque).
+    pub(crate) alpha_threshold: f32,
+}
+
+#[inline]
+fn read_le_u32(bytes: &[u8], off: usize) -> Option<u32> {
+    let end = off.checked_add(4)?;
+    let s = bytes.get(off..end)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+#[inline]
+fn read_le_f32(bytes: &[u8], off: usize) -> Option<f32> {
+    read_le_u32(bytes, off).map(f32::from_bits)
+}
+
+/// Pure bitwise IEEE-754 check for strictly finite, non-zero `f32` (zero `isfinite()`).
+#[inline]
+const fn f32_bits_finite_nonzero(bits: u32) -> bool {
+    (bits & 0x7F80_0000) != 0x7F80_0000 && (bits & 0x7FFF_FFFF) != 0
+}
+
+/// Pure bitwise IEEE-754 check for `0.0 < value < 1.0` (rejects NaN, Inf, `<= 0.0`, `>= 1.0`).
+#[inline]
+const fn f32_bits_in_open_unit_interval(bits: u32) -> bool {
+    bits.wrapping_sub(1) < 0x3F80_0000u32.wrapping_sub(1)
+}
+
+/// Pure bitwise IEEE-754 check for `0.0 < value` (matches `rayquery.rs:2065`).
+#[inline]
+const fn f32_bits_strictly_positive(bits: u32) -> bool {
+    bits.wrapping_sub(1) < 0x7F80_0000
+}
+
+/// Parses a single 116-byte `grcRtHitRecord` with strict bounds checks and zero panics.
+pub(crate) fn parse_hit_record(bytes: &[u8]) -> Option<HitRecord> {
+    if bytes.len() < HIT_RECORD_BYTES {
+        return None;
+    }
+    Some(HitRecord {
+        flags0: read_le_u32(bytes, 0)?,
+        flags1: read_le_u32(bytes, 4)?,
+        mesh_slot: read_le_u32(bytes, 12)? & HIT_RECORD_SLOT_MASK,
+        uv_slot: read_le_u32(bytes, 16)? & HIT_RECORD_SLOT_MASK,
+        tex_slot: read_le_u32(bytes, 52)? & HIT_RECORD_SLOT_MASK,
+        uv_fit: [
+            read_le_f32(bytes, 68)?,
+            read_le_f32(bytes, 72)?,
+            read_le_f32(bytes, 76)?,
+            read_le_f32(bytes, 80)?,
+        ],
+        alpha_threshold: read_le_f32(bytes, 84)?,
+    })
+}
+
+impl HitRecord {
+    #[inline]
+    pub(crate) const fn flags(&self) -> HitRecordFlags {
+        HitRecordFlags::new(self.flags0, self.flags1)
+    }
+
+    #[inline]
+    pub(crate) const fn swap_corners(&self) -> bool {
+        (self.flags1 & HIT_RECORD_FLAG1_SWAP_CORNERS) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn is_class3(&self) -> bool {
+        (self.flags0 & HIT_RECORD_CLASS_MASK) == HIT_RECORD_CLASS_TRANSPARENT
+    }
+
+    #[inline]
+    pub(crate) const fn is_rejected_flags(&self) -> bool {
+        (self.flags0 & HIT_RECORD_REJECT_FLAGS0_MASK) != 0
+            || (self.flags1 & HIT_RECORD_FLAG1_SHADOW_CARD) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn fixed_mip(&self) -> u32 {
+        if self.is_class3() && (self.flags1 & HIT_RECORD_FLAG1_SHADOW_CARD) == 0 {
+            HIT_RECORD_FIXED_MIP_CLASS3
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn has_positive_threshold(&self) -> bool {
+        f32_bits_strictly_positive(self.alpha_threshold.to_bits())
+    }
+
+    #[inline]
+    pub(crate) const fn has_unit_interval_threshold(&self) -> bool {
+        f32_bits_in_open_unit_interval(self.alpha_threshold.to_bits())
+    }
+
+    /// True iff `uv_fit` is identity `(1, 1, 0, 0)`, which the unmodified shipped
+    /// OMM bake shader (`SHIPPED_BAKE`) reproduces identically.
+    #[inline]
+    pub(crate) fn is_identity_uv_fit(&self) -> bool {
+        const EPS: f32 = 1e-6;
+        (self.uv_fit[0] - 1.0).abs() <= EPS
+            && (self.uv_fit[1] - 1.0).abs() <= EPS
+            && self.uv_fit[2].abs() <= EPS
+            && self.uv_fit[3].abs() <= EPS
+    }
+}
+
+/// Parsed raw `uv_slot` stream header (`+12` descriptor word + optional `+124` snorm16 scale).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RawUvStreamHeader {
+    pub(crate) fmt: u32,
+    pub(crate) uv_format: bake::UvFormat,
+    pub(crate) elem_bytes: u32,
+    pub(crate) stride: u32,
+    pub(crate) ubase: u32,
+    pub(crate) snorm16_scale: f32,
+}
+
+impl RawUvStreamHeader {
+    #[inline]
+    pub(crate) fn has_unit_snorm_scale(&self) -> bool {
+        if self.uv_format != bake::UvFormat::I16Snorm2 {
+            return true;
+        }
+        (self.snorm16_scale - 1.0).abs() <= 1e-6
+    }
+
+    /// Minimum byte span required inside the raw `uv_slot` buffer for `vertex_count` vertices.
+    #[inline]
+    pub(crate) fn required_data_bytes(&self, vertex_count: u32) -> Option<u64> {
+        if vertex_count == 0 || self.stride == 0 {
+            return None;
+        }
+        let last = u64::from(vertex_count - 1);
+        last.checked_mul(u64::from(self.stride))
+            .and_then(|v| v.checked_add(u64::from(self.elem_bytes)))
+    }
+}
+
+/// Parses raw `uv_slot` stream header dword at `+12` (and `f32` scale at `+124` for
+/// `snorm16x2` streams when `fmt != 2`), matching `rayquery.rs:2190-2240`.
+pub(crate) fn parse_raw_uv_header(bytes: &[u8]) -> Option<RawUvStreamHeader> {
+    let w = read_le_u32(bytes, 12)?;
+    let fmt = w & 15;
+    let stride = (w >> 3) & 60;
+    let ubase = (w >> 7) & 0x01FF_FFFC;
+    let (uv_format, elem_bytes, snorm16_scale) = if fmt == 2 {
+        (bake::UvFormat::F32x2, 8u32, 1.0f32)
+    } else {
+        let scale_bits = read_le_u32(bytes, 124)?;
+        if !f32_bits_finite_nonzero(scale_bits) {
+            return None;
+        }
+        (bake::UvFormat::I16Snorm2, 4u32, f32::from_bits(scale_bits))
+    };
+    if stride == 0 || stride < elem_bytes || !stride.is_multiple_of(4) {
+        return None;
+    }
+    Some(RawUvStreamHeader {
+        fmt,
+        uv_format,
+        elem_bytes,
+        stride,
+        ubase,
+        snorm16_scale,
+    })
+}
+
+/// Locates the `(table_slot, entry_index)` of RAGE's 116-byte `grcRtHitRecord`
+/// SRV table inside a ray-hit lookup shader's `table_used` list (requires both
+/// a 68-byte and a 116-byte `Srv`, matching `pipeline/host.rs::ended_entries`).
+pub(crate) fn find_hit_record_table_entry(table_used: &[larp_shader::UsedResource]) -> Option<(u8, u32)> {
+    let has_68 = table_used
+        .iter()
+        .any(|u| u.kind == larp_shader::ResourceType::Srv && u.stride == 68);
+    if !has_68 {
+        return None;
+    }
+    table_used
+        .iter()
+        .find(|u| u.kind == larp_shader::ResourceType::Srv && u.stride == HIT_RECORD_BYTES as u32)
+        .map(|u| (u.slot, u.table_offset_dwords / 8))
+}
+
+#[derive(Clone)]
+struct HitRecordTableSnapshot {
+    table_va: u64,
+    table_len: u64,
+    heap_start: u64,
+    heap_shift: u32,
+    heap_span: u64,
+    srv_heap: ID3D12DescriptorHeap,
+}
+
+// SAFETY: `ID3D12DescriptorHeap` is free-threaded; all other fields are POD values.
+unsafe impl Send for HitRecordTableSnapshot {}
+// SAFETY: same as `Send`.
+unsafe impl Sync for HitRecordTableSnapshot {}
+
+impl HitRecordTableSnapshot {
+    #[inline]
+    fn slot_to_handle(&self, slot: u32) -> Option<u64> {
+        let off = u64::from(slot).checked_shl(self.heap_shift)?;
+        (off < self.heap_span)
+            .then(|| self.heap_start.checked_add(off))
+            .flatten()
+    }
+
+    #[inline]
+    fn record_va(&self, index: u32) -> Option<u64> {
+        let byte_off = u64::from(index).checked_mul(HIT_RECORD_BYTES as u64)?;
+        let end = byte_off.checked_add(HIT_RECORD_BYTES as u64)?;
+        (end <= self.table_len)
+            .then(|| self.table_va.checked_add(byte_off))
+            .flatten()
+    }
+}
+
+struct HitRecRegistry {
+    table: Option<HitRecordTableSnapshot>,
+    contrib_by_blas: HashMap<u64, u32>,
+    wake_dests: VecDeque<u64>,
+    wake_seen: HashSet<u64>,
+}
+
+impl HitRecRegistry {
+    fn new() -> Self {
+        Self {
+            table: None,
+            contrib_by_blas: HashMap::new(),
+            wake_dests: VecDeque::new(),
+            wake_seen: HashSet::new(),
+        }
+    }
+}
+
+static HITREC_STATE: Mutex<Option<HitRecRegistry>> = Mutex::new(None);
+static HITREC_TABLE_READY: AtomicBool = AtomicBool::new(false);
+static HITREC_CONTRIB_COUNT: AtomicUsize = AtomicUsize::new(0);
+static HITREC_WAKE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static HITREC_LAST_TABLE_VA: AtomicU64 = AtomicU64::new(0);
+static HITREC_LAST_TABLE_LEN: AtomicU64 = AtomicU64::new(0);
+static HITREC_LAST_HEAP_START: AtomicU64 = AtomicU64::new(0);
+static HITREC_XFORM_SAMPLES: AtomicUsize = AtomicUsize::new(0);
+
+/// Captures RAGE's 116-byte `grcRtHitRecord` table SRV range and the bound title
+/// view-heap geometry (pure value + COM ref — never retains a raw `Heap` pointer).
+pub(crate) fn capture_hit_record_table(
+    table_va: u64,
+    table_len: u64,
+    heap_start: u64,
+    heap_shift: u32,
+    heap_span: u64,
+    srv_heap: ID3D12DescriptorHeap,
+) -> bool {
+    if table_va == 0
+        || table_len < HIT_RECORD_BYTES as u64
+        || heap_start == 0
+        || heap_span == 0
+        || heap_shift >= 32
+    {
+        return false;
+    }
+    if HITREC_LAST_TABLE_VA.load(Ordering::Relaxed) == table_va
+        && HITREC_LAST_TABLE_LEN.load(Ordering::Relaxed) == table_len
+        && HITREC_LAST_HEAP_START.load(Ordering::Relaxed) == heap_start
+    {
+        return false;
+    }
+    let mut guard = HITREC_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let reg = guard.get_or_insert_with(HitRecRegistry::new);
+    let was_none = reg.table.is_none();
+    reg.table = Some(HitRecordTableSnapshot {
+        table_va,
+        table_len,
+        heap_start,
+        heap_shift,
+        heap_span,
+        srv_heap,
+    });
+    HITREC_LAST_TABLE_VA.store(table_va, Ordering::Relaxed);
+    HITREC_LAST_TABLE_LEN.store(table_len, Ordering::Relaxed);
+    HITREC_LAST_HEAP_START.store(heap_start, Ordering::Relaxed);
+    HITREC_TABLE_READY.store(true, Ordering::Release);
+    BAKE_COUNTS.hitrec_table_captured.fetch_add(1, Ordering::Relaxed);
+    if was_none && !reg.contrib_by_blas.is_empty() {
+        let existing: Vec<u64> = reg
+            .contrib_by_blas
+            .iter()
+            .filter_map(|(&d, &c)| (c != AMBIGUOUS_CONTRIB).then_some(d))
+            .take(MAX_HITREC_WAKE_QUEUE)
+            .collect();
+        for d in existing {
+            if reg.wake_dests.len() >= MAX_HITREC_WAKE_QUEUE {
+                break;
+            }
+            if reg.wake_seen.insert(d) {
+                reg.wake_dests.push_back(d);
+            }
+        }
+        HITREC_WAKE_COUNT.store(reg.wake_dests.len(), Ordering::Relaxed);
+    }
+    true
+}
+
+fn record_blas_contrib_into(reg: &mut HitRecRegistry, entries: &[(u64, u32)]) -> usize {
+    let mut added = 0usize;
+    let table_ready = reg.table.is_some();
+    for &(blas_dest, raw_contrib) in entries {
+        if blas_dest == 0 {
+            continue;
+        }
+        let contrib = raw_contrib & HIT_RECORD_CONTRIB_MASK;
+        match reg.contrib_by_blas.get_mut(&blas_dest) {
+            Some(cur) => {
+                if *cur != contrib && *cur != AMBIGUOUS_CONTRIB {
+                    *cur = AMBIGUOUS_CONTRIB;
+                }
+            }
+            None => {
+                if reg.contrib_by_blas.len() >= MAX_HITREC_CONTRIB_ENTRIES {
+                    break;
+                }
+                reg.contrib_by_blas.insert(blas_dest, contrib);
+                added += 1;
+                if table_ready
+                    && reg.wake_dests.len() < MAX_HITREC_WAKE_QUEUE
+                    && reg.wake_seen.insert(blas_dest)
+                {
+                    reg.wake_dests.push_back(blas_dest);
+                }
+            }
+        }
+    }
+    added
+}
+
+/// Records TLAS `(blas_dest, InstanceContributionToHitGroupIndex)` pairs.
+/// Conflicting contributions for the same shared BLAS are marked ambiguous
+/// (fail-closed) so the wrong material record is never applied.
+pub(crate) fn record_blas_contrib_batch(entries: &[(u64, u32)]) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut guard = HITREC_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let reg = guard.get_or_insert_with(HitRecRegistry::new);
+    if record_blas_contrib_into(reg, entries) != 0 {
+        HITREC_CONTRIB_COUNT.store(reg.contrib_by_blas.len(), Ordering::Relaxed);
+        HITREC_WAKE_COUNT.store(reg.wake_dests.len(), Ordering::Relaxed);
+    }
+}
+
+/// Lock-free check for whether a hit-record table and any TLAS contrib mapping exist.
+#[inline(always)]
+pub(crate) fn has_hitrec_ready() -> bool {
+    HITREC_TABLE_READY.load(Ordering::Acquire) && HITREC_CONTRIB_COUNT.load(Ordering::Relaxed) > 0
+}
+
+/// Lock-free check for whether `drain_hitrec_wake_dests` has pending BLAS wakes.
+#[inline(always)]
+pub(crate) fn hitrec_wake_count() -> usize {
+    HITREC_WAKE_COUNT.load(Ordering::Relaxed)
+}
+
+/// Drains up to `max` BLAS destinations that just gained both a hit-record table
+/// and a TLAS `contrib_lo` mapping (each destination is woken at most once).
+pub(crate) fn drain_hitrec_wake_dests(max: usize) -> Vec<u64> {
+    if max == 0 || hitrec_wake_count() == 0 {
+        return Vec::new();
+    }
+    let mut guard = HITREC_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(reg) = guard.as_mut() else {
+        return Vec::new();
+    };
+    let n = max.min(reg.wake_dests.len());
+    let out: Vec<u64> = reg.wake_dests.drain(..n).collect();
+    HITREC_WAKE_COUNT.store(reg.wake_dests.len(), Ordering::Relaxed);
+    out
+}
+
+/// Snapshot check for whether `dest` currently has an unambiguous `contrib_lo`.
+pub(crate) fn has_hitrec_for_blas(dest: u64) -> bool {
+    if !has_hitrec_ready() || dest == 0 {
+        return false;
+    }
+    let guard = HITREC_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .and_then(|r| r.contrib_by_blas.get(&dest).copied())
+        .is_some_and(|c| c != AMBIGUOUS_CONTRIB)
+}
+
+/// Outcome of resolving `(dest, geometry_index)` directly against RAGE's captured
+/// 116-byte `grcRtHitRecord` table.
+pub(crate) enum HitRecResolve {
+    /// No table bound yet or no unambiguous TLAS contribution for `dest`:
+    /// fall back cleanly to `source_for_vertex_checked`.
+    Unavailable,
+    /// Valid, bake-compatible `AlphaSource` ready for `register_alpha_source`.
+    Hit(AlphaSource, HitRecord),
+    /// Record carries reject/guard flags (`0x3DA00 | 0x200`, `flags1 & 0x20`,
+    /// Class-3 unguarded under `SHIPPED_BAKE`, or non-unit-interval threshold).
+    RejectedFlags(HitRecordFlags),
+    /// Valid record whose `uv_fit != (1,1,0,0)` or `snorm16_scale != 1.0` requires
+    /// extending `BakeConstants` / the bake shader before baking faithfully.
+    NeedsUvXform(HitRecordFlags),
+    /// Record read failed/OOB or referenced UV/texture view was unbacked/unready.
+    MissingView,
+}
+
+#[cold]
+#[inline(never)]
+fn log_hitrec_xform_sample_once(dest: u64, geom: u32, rec: &HitRecord, hdr: &RawUvStreamHeader) {
+    let sample = HITREC_XFORM_SAMPLES.fetch_add(1, Ordering::Relaxed);
+    if sample >= 4 {
+        return;
+    }
+    tracing::info!(
+        sample,
+        dest = format_args!("{dest:#x}"),
+        geom,
+        flags0 = format_args!("{:#x}", rec.flags0),
+        flags1 = format_args!("{:#x}", rec.flags1),
+        swap = rec.swap_corners(),
+        uv_fmt = hdr.fmt,
+        uv_stride = hdr.stride,
+        uv_ubase = hdr.ubase,
+        snorm16_scale = hdr.snorm16_scale,
+        uv_fit = ?rec.uv_fit,
+        threshold = rec.alpha_threshold,
+        "rt::omm: grcRtHitRecord requires UV scale/offset support beyond SHIPPED_BAKE (fail-closed)"
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hitrec_source_generation(
+    uv_gpu_va: u64,
+    uv_buf_bytes: u64,
+    uv_stride: u32,
+    uv_format: u32,
+    alpha_key: usize,
+    alpha_tex_ptr: usize,
+    most_detailed_mip: u32,
+    component_mapping: u32,
+    cutoff_bits: u32,
+    flags: u32,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ 0x4849_5452_4543_3136;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(&mut h, uv_gpu_va);
+    mix(&mut h, uv_buf_bytes);
+    mix(&mut h, u64::from(uv_stride) | (u64::from(uv_format) << 32));
+    mix(&mut h, alpha_key as u64);
+    mix(&mut h, alpha_tex_ptr as u64);
+    mix(&mut h, u64::from(most_detailed_mip) | (u64::from(component_mapping) << 32));
+    mix(&mut h, u64::from(cutoff_bits) | (u64::from(flags) << 32));
+    if h == 0 { 1 } else { h }
+}
+
+/// Resolves an [`AlphaSource`] directly from RAGE's captured 116-byte
+/// `grcRtHitRecord` table for `(dest, geometry_index)`.
+/// Fail-closed: never panics on short/unmapped reads and never bakes with wrong
+/// UV scale/offset or unguarded Class-3 / shadow-card flags on `SHIPPED_BAKE`.
+pub(crate) fn resolve_hit_record_alpha_source(
+    dest: u64,
+    geometry_index: u32,
+    vertex_count: u32,
+) -> HitRecResolve {
+    if !has_hitrec_ready() || dest == 0 || vertex_count == 0 {
+        return HitRecResolve::Unavailable;
+    }
+    let (snap, contrib) = {
+        let guard = HITREC_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(reg) = guard.as_ref() else {
+            return HitRecResolve::Unavailable;
+        };
+        let Some(ref table) = reg.table else {
+            return HitRecResolve::Unavailable;
+        };
+        let Some(&contrib) = reg.contrib_by_blas.get(&dest) else {
+            return HitRecResolve::Unavailable;
+        };
+        if contrib == AMBIGUOUS_CONTRIB {
+            return HitRecResolve::Unavailable;
+        }
+        (table.clone(), contrib)
+    };
+    let Some(rec_idx) = contrib.checked_add(geometry_index) else {
+        BAKE_COUNTS.hitrec_missing_view.fetch_add(1, Ordering::Relaxed);
+        return HitRecResolve::MissingView;
+    };
+    let Some(rec_va) = snap.record_va(rec_idx) else {
+        BAKE_COUNTS.hitrec_missing_view.fetch_add(1, Ordering::Relaxed);
+        return HitRecResolve::MissingView;
+    };
+    let mut rec_bytes = [0u8; HIT_RECORD_BYTES];
+    if !crate::host::read_into(rec_va as *const u8, &mut rec_bytes) {
+        BAKE_COUNTS.hitrec_missing_view.fetch_add(1, Ordering::Relaxed);
+        return HitRecResolve::MissingView;
+    }
+    let Some(rec) = parse_hit_record(&rec_bytes) else {
+        BAKE_COUNTS.hitrec_missing_view.fetch_add(1, Ordering::Relaxed);
+        return HitRecResolve::MissingView;
+    };
+    let rec_flags = rec.flags();
+    if rec.is_rejected_flags()
+        || !rec.has_unit_interval_threshold()
+        || classify_hit_record(rec_flags) != OmmHitRecordPolicy::Allow
+    {
+        BAKE_COUNTS.hitrec_rejected_flags.fetch_add(1, Ordering::Relaxed);
+        return HitRecResolve::RejectedFlags(rec_flags);
+    }
+    if rec.uv_slot == 0 || rec.tex_slot == 0 {
+        BAKE_COUNTS.hitrec_missing_view.fetch_add(1, Ordering::Relaxed);
+        return HitRecResolve::MissingView;
+    }
+    let Some(uv_handle) = snap.slot_to_handle(rec.uv_slot) else {
+        BAKE_COUNTS.hitrec_missing_view.fetch_add(1, Ordering::Relaxed);
+        return HitRecResolve::MissingView;
+    };
+    let Some(uv_view) = crate::descriptor::view(uv_handle) else {
+        BAKE_COUNTS.hitrec_missing_view.fetch_add(1, Ordering::Relaxed);
+        return HitRecResolve::MissingView;
+    };
+    let Some((uv_title_va, uv_view_len)) = crate::descriptor::host::buffer_range(&uv_view) else {
+        BAKE_COUNTS.hitrec_missing_view.fetch_add(1, Ordering::Relaxed);
+        return HitRecResolve::MissingView;
+    };
+    if uv_title_va == 0 || uv_view_len < 16 {
+        BAKE_COUNTS.hitrec_missing_view.fetch_add(1, Ordering::Relaxed);
+        return HitRecResolve::MissingView;
+    }
+    let mut hdr_bytes = [0u8; 128];
+    let hdr_read_len = usize::try_from(uv_view_len.min(128)).unwrap_or(128);
+    if !crate::host::read_into(uv_title_va as *const u8, &mut hdr_bytes[..hdr_read_len]) {
+        BAKE_COUNTS.hitrec_missing_view.fetch_add(1, Ordering::Relaxed);
+        return HitRecResolve::MissingView;
+    }
+    let Some(uv_hdr) = parse_raw_uv_header(&hdr_bytes[..hdr_read_len]) else {
+        BAKE_COUNTS.hitrec_missing_view.fetch_add(1, Ordering::Relaxed);
+        return HitRecResolve::MissingView;
+    };
+    if !rec.is_identity_uv_fit() || !uv_hdr.has_unit_snorm_scale() {
+        BAKE_COUNTS.hitrec_needs_uv_xform.fetch_add(1, Ordering::Relaxed);
+        log_hitrec_xform_sample_once(dest, geometry_index, &rec, &uv_hdr);
+        return HitRecResolve::NeedsUvXform(rec_flags);
+    }
+    let Some(uv_data_len) = uv_view_len.checked_sub(u64::from(uv_hdr.ubase)) else {
+        BAKE_COUNTS.hitrec_missing_view.fetch_add(1, Ordering::Relaxed);
+        return HitRecResolve::MissingView;
+    };
+    let Some(needed_uv_bytes) = uv_hdr.required_data_bytes(vertex_count) else {
+        BAKE_COUNTS.hitrec_missing_view.fetch_add(1, Ordering::Relaxed);
+        return HitRecResolve::MissingView;
+    };
+    if uv_data_len < needed_uv_bytes {
+        BAKE_COUNTS.hitrec_missing_view.fetch_add(1, Ordering::Relaxed);
+        return HitRecResolve::MissingView;
+    }
+    let Some((uv_found, _, _)) = crate::descriptor::host::buffer_copy(&uv_view) else {
+        BAKE_COUNTS.hitrec_missing_view.fetch_add(1, Ordering::Relaxed);
+        return HitRecResolve::MissingView;
+    };
+    let uv_shadow = uv_found.shared();
+    let Some(uv_data_title_va) = uv_title_va.checked_add(u64::from(uv_hdr.ubase)) else {
+        BAKE_COUNTS.hitrec_missing_view.fetch_add(1, Ordering::Relaxed);
+        return HitRecResolve::MissingView;
+    };
+    let (s_start, s_len) = uv_shadow.span();
+    if uv_data_title_va < s_start || uv_data_title_va >= s_start.saturating_add(s_len) {
+        BAKE_COUNTS.hitrec_missing_view.fetch_add(1, Ordering::Relaxed);
+        return HitRecResolve::MissingView;
+    }
+    let uv_backed = uv_data_len.min(uv_shadow.left(uv_data_title_va));
+    let uv_gpu_va = uv_shadow.gpu(uv_data_title_va);
+    if uv_gpu_va == 0 || uv_backed < needed_uv_bytes {
+        BAKE_COUNTS.hitrec_missing_view.fetch_add(1, Ordering::Relaxed);
+        return HitRecResolve::MissingView;
+    }
+    let Some(tex_handle) = snap.slot_to_handle(rec.tex_slot) else {
+        BAKE_COUNTS.hitrec_missing_view.fetch_add(1, Ordering::Relaxed);
+        return HitRecResolve::MissingView;
+    };
+    let Some((alpha_key, alpha_res, alpha_host_tex, base_mip, component_mapping)) =
+        crate::draw::omm::resolve_omm_alpha_handle(tex_handle, &[], 0)
+    else {
+        BAKE_COUNTS.hitrec_missing_view.fetch_add(1, Ordering::Relaxed);
+        return HitRecResolve::MissingView;
+    };
+    let effective_mip = base_mip.max(rec.fixed_mip());
+    let generation = hitrec_source_generation(
+        uv_gpu_va,
+        uv_backed,
+        uv_hdr.stride,
+        uv_hdr.uv_format as u32,
+        alpha_key,
+        alpha_res.as_raw() as usize,
+        effective_mip,
+        component_mapping,
+        rec.alpha_threshold.to_bits(),
+        0,
+    );
+    let source = AlphaSource {
+        uv_gpu_va,
+        uv_buf_bytes: uv_backed,
+        uv_stride: uv_hdr.stride,
+        uv_offset: 0,
+        uv_format: uv_hdr.uv_format as u32,
+        srv_heap: snap.srv_heap,
+        alpha_srv: D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0 },
+        cutoff: rec.alpha_threshold,
+        alpha_channel: 3,
+        flags: 0,
+        level: bake::configured_level(),
+        format: bake::configured_format(),
+        generation,
+        source_kind: SourceKind::Bindless,
+        sampler_clamp: false,
+        uv_refresh: Some((Arc::clone(&uv_shadow), uv_data_title_va)),
+        alpha_host_tex,
+        alpha_most_detailed_mip: effective_mip,
+        alpha_component_mapping: component_mapping,
+        keep: vec![uv_shadow.buffer.clone(), alpha_res],
+    };
+    BAKE_COUNTS.hitrec_resolved.fetch_add(1, Ordering::Relaxed);
+    BAKE_COUNTS.match_checked.fetch_add(1, Ordering::Relaxed);
+    BAKE_COUNTS.match_hit.fetch_add(1, Ordering::Relaxed);
+    HitRecResolve::Hit(source, rec)
 }
 
 /// Records `n` committed Ada+ per-triangle OMM array builds.
@@ -4663,9 +5352,10 @@ pub(crate) fn summary() -> String {
     let (tier0_checked, tier0_promoted, tier0_kept_non_opaque, tier0_guard_blocked) = tier0_counts();
     let tier0_hit_records_synced = tier0_hit_records_synced();
     let (m_chk, m_hit, m_no_src, m_span_uv, m_guard, m_fit, m_enrolled) = match_stage0_counts();
+    let (hr_cap, hr_res, hr_rej, hr_miss, hr_xform) = hitrec_stage0_counts();
     let ld = tier0_leaf_diag();
     format!(
-        "omm_format={} omm_sources={total} (ia={ia} mesh={mesh} bindless={bindless}) omm_linked={} omm_bake_dispatched={} omm_bake_cached={} omm_bake_failed={} omm_deferred_rebuilds={} omm_match_checked={m_chk} omm_match_hit={m_hit} omm_match_miss_no_source={m_no_src} omm_match_miss_span_uv={m_span_uv} omm_match_miss_guard={m_guard} omm_match_miss_fit={m_fit} omm_rehydrate_enrolled={m_enrolled} mixed_geoms={} per_tri_omm_built={} tier0_checked={tier0_checked} tier0_promoted={tier0_promoted} tier0_geom_promoted={tier0_promoted} tier0_hit_records_synced={tier0_hit_records_synced} tier0_non_opaque_kept={tier0_kept_non_opaque} tier0_kept_non_opaque={tier0_kept_non_opaque} tier0_guard_blocked={tier0_guard_blocked} tier0_leaf_scanned={} tier0_leaf_bits={:?} tier0_leaf_geoms=(zero={},all_op={},all_non={},mixed={},oob_gi={})",
+        "omm_format={} omm_sources={total} (ia={ia} mesh={mesh} bindless={bindless}) omm_linked={} omm_bake_dispatched={} omm_bake_cached={} omm_bake_failed={} omm_deferred_rebuilds={} omm_hitrec_table_captured={hr_cap} omm_hitrec_resolved={hr_res} omm_hitrec_rejected_flags={hr_rej} omm_hitrec_missing_view={hr_miss} omm_hitrec_needs_uv_xform={hr_xform} omm_match_checked={m_chk} omm_match_hit={m_hit} omm_match_miss_no_source={m_no_src} omm_match_miss_span_uv={m_span_uv} omm_match_miss_guard={m_guard} omm_match_miss_fit={m_fit} omm_rehydrate_enrolled={m_enrolled} mixed_geoms={} per_tri_omm_built={} tier0_checked={tier0_checked} tier0_promoted={tier0_promoted} tier0_geom_promoted={tier0_promoted} tier0_hit_records_synced={tier0_hit_records_synced} tier0_non_opaque_kept={tier0_kept_non_opaque} tier0_kept_non_opaque={tier0_kept_non_opaque} tier0_guard_blocked={tier0_guard_blocked} tier0_leaf_scanned={} tier0_leaf_bits={:?} tier0_leaf_geoms=(zero={},all_op={},all_non={},mixed={},oob_gi={})",
         omm_format_name(),
         linked(),
         BAKE_COUNTS.dispatched.load(Ordering::Relaxed),
@@ -6103,5 +6793,205 @@ mod tests {
         assert!(c2 >= c1 + 2);
         assert!(h2 >= h1 + 1);
         assert!(su2 >= su1 + 1);
+    }
+
+    fn make_hitrec_bytes(
+        flags0: u32,
+        flags1: u32,
+        mesh_slot: u32,
+        uv_slot: u32,
+        tex_slot: u32,
+        uv_fit: [f32; 4],
+        threshold: f32,
+    ) -> [u8; HIT_RECORD_BYTES] {
+        let mut buf = [0u8; HIT_RECORD_BYTES];
+        buf[0..4].copy_from_slice(&flags0.to_le_bytes());
+        buf[4..8].copy_from_slice(&flags1.to_le_bytes());
+        buf[12..16].copy_from_slice(&mesh_slot.to_le_bytes());
+        buf[16..20].copy_from_slice(&uv_slot.to_le_bytes());
+        buf[52..56].copy_from_slice(&tex_slot.to_le_bytes());
+        for (i, &f) in uv_fit.iter().enumerate() {
+            let off = 68 + i * 4;
+            buf[off..off + 4].copy_from_slice(&f.to_le_bytes());
+        }
+        buf[84..88].copy_from_slice(&threshold.to_le_bytes());
+        buf
+    }
+
+    fn make_uv_header_bytes(fmt: u32, stride: u32, ubase: u32, snorm_scale: f32) -> [u8; 128] {
+        let mut buf = [0u8; 128];
+        // Matches `rayquery.rs:2193-2201`: fmt = w & 15, stride = (w >> 3) & 60, ubase = (w >> 7) & 0x01FFFFFC.
+        let word = (fmt & 15) | ((stride & 60) << 3) | ((ubase & 0x01FF_FFFC) << 7);
+        buf[12..16].copy_from_slice(&word.to_le_bytes());
+        buf[124..128].copy_from_slice(&snorm_scale.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn ns3_4_2_hitrec_parse_synthetic_formats_flags_and_bounds_safety() {
+        // 1. Short slices fail closed (zero panic).
+        for len in [0usize, 4, 52, 84, 115] {
+            assert_eq!(parse_hit_record(&vec![0u8; len]), None, "len={len} must fail");
+        }
+
+        // 2. Normal f32x2 / snorm16 cutout record with high bits on slot words masked to 27 bits.
+        let raw = make_hitrec_bytes(
+            0x0100, // two-sided bit (allowed)
+            HIT_RECORD_FLAG1_SWAP_CORNERS,
+            0x8000_1234,
+            0xF000_5678,
+            0xA000_9ABC,
+            [1.0, 1.0, 0.0, 0.0],
+            0.5,
+        );
+        let rec = parse_hit_record(&raw).expect("valid 116-byte record");
+        assert_eq!(rec.flags0, 0x0100);
+        assert_eq!(rec.flags1, 0x40);
+        assert_eq!(rec.mesh_slot, 0x1234);
+        assert_eq!(rec.uv_slot, 0x5678);
+        assert_eq!(rec.tex_slot, 0x9ABC);
+        assert!(rec.swap_corners());
+        assert!(!rec.is_class3());
+        assert!(!rec.is_rejected_flags());
+        assert_eq!(rec.fixed_mip(), 0);
+        assert!(rec.has_positive_threshold());
+        assert!(rec.has_unit_interval_threshold());
+        assert!(rec.is_identity_uv_fit());
+        assert_eq!(classify_hit_record(rec.flags()), OmmHitRecordPolicy::Allow);
+
+        // 3. Class-3 record (`flags0 & 7 == 3`): fixed mip 3, kept ForceUnknownTransparent under PEG-5.
+        let c3_raw = make_hitrec_bytes(3, 0, 1, 2, 3, [1.0, 1.0, 0.0, 0.0], 0.33);
+        let c3 = parse_hit_record(&c3_raw).unwrap();
+        assert!(c3.is_class3());
+        assert!(!c3.is_rejected_flags());
+        assert_eq!(c3.fixed_mip(), 3);
+        assert_eq!(classify_hit_record(c3.flags()), OmmHitRecordPolicy::ForceUnknownTransparent);
+
+        // 4. Reject mask `0x3DA00 | 0x200` and `flags1 & 0x20` always reject.
+        for bit in [0x00200u32, 0x00800, 0x01000, 0x04000, 0x08000, 0x10000, 0x20000] {
+            let b = make_hitrec_bytes(bit | 3, 0, 1, 2, 3, [1.0, 1.0, 0.0, 0.0], 0.5);
+            let r = parse_hit_record(&b).unwrap();
+            assert!(r.is_rejected_flags(), "flags0 bit {bit:#x} must reject");
+            assert_eq!(r.fixed_mip(), 3);
+            assert_eq!(classify_hit_record(r.flags()), OmmHitRecordPolicy::ProjectedShadowCard);
+        }
+        let f1_rej = parse_hit_record(&make_hitrec_bytes(
+            3,
+            HIT_RECORD_FLAG1_SHADOW_CARD,
+            1,
+            2,
+            3,
+            [1.0, 1.0, 0.0, 0.0],
+            0.5,
+        ))
+        .unwrap();
+        assert!(f1_rej.is_rejected_flags());
+        assert_eq!(f1_rej.fixed_mip(), 0);
+
+        // 5. Non-identity UV fit rejected from unmodified `SHIPPED_BAKE`.
+        for bad_fit in [
+            [2.0, 1.0, 0.0, 0.0],
+            [1.0, 0.5, 0.0, 0.0],
+            [1.0, 1.0, 0.25, 0.0],
+            [1.0, 1.0, 0.0, -0.1],
+            [f32::NAN, 1.0, 0.0, 0.0],
+            [1.0, f32::INFINITY, 0.0, 0.0],
+        ] {
+            let r = parse_hit_record(&make_hitrec_bytes(0, 0, 1, 2, 3, bad_fit, 0.5)).unwrap();
+            assert!(!r.is_identity_uv_fit(), "uv_fit {bad_fit:?} must not be identity");
+        }
+
+        // 6. Bitwise IEEE-754 threshold checks (zero `isfinite()`).
+        for bad_t in [0.0f32, -0.0, -0.5, 1.0, 1.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let r = parse_hit_record(&make_hitrec_bytes(0, 0, 1, 2, 3, [1.0, 1.0, 0.0, 0.0], bad_t)).unwrap();
+            assert!(!r.has_unit_interval_threshold(), "threshold {bad_t:?} must fail (0, 1)");
+        }
+        for ok_t in [f32::MIN_POSITIVE, 0.001, 0.5, 0.999] {
+            let r = parse_hit_record(&make_hitrec_bytes(0, 0, 1, 2, 3, [1.0, 1.0, 0.0, 0.0], ok_t)).unwrap();
+            assert!(r.has_positive_threshold());
+            assert!(r.has_unit_interval_threshold());
+        }
+
+        // 7. Raw UV header parsing: f32x2 (fmt=2), quantised/snorm16 (fmt=1 / fmt=0), scale & bounds.
+        let f32_hdr_bytes = make_uv_header_bytes(2, 16, 256, 0.0);
+        let f32_hdr = parse_raw_uv_header(&f32_hdr_bytes[..16]).expect("f32x2 needs only 16 bytes");
+        assert_eq!(f32_hdr.fmt, 2);
+        assert_eq!(f32_hdr.uv_format, bake::UvFormat::F32x2);
+        assert_eq!(f32_hdr.elem_bytes, 8);
+        assert_eq!(f32_hdr.stride, 16);
+        assert_eq!(f32_hdr.ubase, 256);
+        assert!(f32_hdr.has_unit_snorm_scale());
+        assert_eq!(f32_hdr.required_data_bytes(4), Some(3 * 16 + 8));
+
+        let snorm_unit_bytes = make_uv_header_bytes(1, 8, 128, 1.0);
+        assert_eq!(parse_raw_uv_header(&snorm_unit_bytes[..127]), None, "snorm16 needs 128 bytes");
+        let snorm_unit = parse_raw_uv_header(&snorm_unit_bytes).expect("valid snorm16 unit scale");
+        assert_eq!(snorm_unit.uv_format, bake::UvFormat::I16Snorm2);
+        assert_eq!(snorm_unit.elem_bytes, 4);
+        assert_eq!(snorm_unit.stride, 8);
+        assert_eq!(snorm_unit.ubase, 128);
+        assert!(snorm_unit.has_unit_snorm_scale());
+        assert_eq!(snorm_unit.required_data_bytes(4), Some(3 * 8 + 4));
+
+        // Format 16 (`16 & 15 == 0`) snorm16 with non-unit scale fails `has_unit_snorm_scale()`.
+        let snorm_scaled_bytes = make_uv_header_bytes(0, 8, 64, 4.0);
+        let snorm_scaled = parse_raw_uv_header(&snorm_scaled_bytes).expect("finite non-unit scale parses");
+        assert!(!snorm_scaled.has_unit_snorm_scale());
+
+        // Invalid headers fail closed.
+        assert_eq!(parse_raw_uv_header(&[0u8; 15]), None);
+        assert_eq!(parse_raw_uv_header(&make_uv_header_bytes(2, 0, 0, 1.0)), None);
+        assert_eq!(parse_raw_uv_header(&make_uv_header_bytes(2, 4, 0, 1.0)), None); // stride 4 < f32x2 8
+        assert_eq!(parse_raw_uv_header(&make_uv_header_bytes(1, 8, 0, 0.0)), None);
+        assert_eq!(parse_raw_uv_header(&make_uv_header_bytes(1, 8, 0, f32::NAN)), None);
+        assert_eq!(parse_raw_uv_header(&make_uv_header_bytes(1, 8, 0, f32::INFINITY)), None);
+        assert_eq!(f32_hdr.required_data_bytes(0), None);
+    }
+
+    #[test]
+    fn ns3_4_2_hitrec_table_finder_contrib_conflicts_and_summary_fields() {
+        let mk = |kind, slot, off_dwords, stride| larp_shader::UsedResource {
+            kind,
+            root: larp_shader::RootType::Table,
+            table_offset_dwords: off_dwords,
+            lower_bound: off_dwords / 8,
+            stride,
+            dwords: 8,
+            user_data: 0,
+            slot,
+        };
+        let lookup = [
+            mk(larp_shader::ResourceType::Srv, 2, 16, 68),
+            mk(larp_shader::ResourceType::Srv, 3, 24, 116),
+        ];
+        assert_eq!(find_hit_record_table_entry(&lookup), Some((3, 3)));
+        assert_eq!(find_hit_record_table_entry(&lookup[..1]), None);
+        assert_eq!(find_hit_record_table_entry(&lookup[1..]), None);
+        let uav_only = [
+            mk(larp_shader::ResourceType::Srv, 2, 16, 68),
+            mk(larp_shader::ResourceType::Uav, 3, 24, 116),
+        ];
+        assert_eq!(find_hit_record_table_entry(&uav_only), None);
+
+        // Contrib tracking: duplicate identical contrib stays valid; conflicting contrib poisons to AMBIGUOUS.
+        let mut reg = HitRecRegistry::new();
+        assert_eq!(record_blas_contrib_into(&mut reg, &[(0, 5), (0x1000, 0x1_0007)]), 1);
+        assert_eq!(reg.contrib_by_blas.get(&0x1000), Some(&7)); // masked to 14 bits
+        assert_eq!(record_blas_contrib_into(&mut reg, &[(0x1000, 7)]), 0);
+        assert_eq!(reg.contrib_by_blas.get(&0x1000), Some(&7));
+        assert_eq!(record_blas_contrib_into(&mut reg, &[(0x1000, 9)]), 0);
+        assert_eq!(reg.contrib_by_blas.get(&0x1000), Some(&AMBIGUOUS_CONTRIB));
+
+        let text = summary();
+        for key in [
+            "omm_hitrec_table_captured=",
+            "omm_hitrec_resolved=",
+            "omm_hitrec_rejected_flags=",
+            "omm_hitrec_missing_view=",
+            "omm_hitrec_needs_uv_xform=",
+            "omm_linked=",
+        ] {
+            assert!(text.contains(key), "missing {key} in summary: {text}");
+        }
     }
 }

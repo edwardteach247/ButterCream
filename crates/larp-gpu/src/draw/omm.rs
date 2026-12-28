@@ -30,6 +30,85 @@ pub(super) struct ResolvedOmmAlpha {
     pub(super) sampler_clamp: bool,
 }
 
+/// Resolves and fail-closed validates an alpha `Texture2D` SRV from a title
+/// descriptor handle (supporting both streamed `View::Placed` world textures
+/// owned by `crate::texevents` and title-object `View::Shader` / `placed_texture`).
+/// Shared by draw-time OMM capture and `rt::omm` `grcRtHitRecord` resolution.
+pub(crate) fn resolve_omm_alpha_handle(
+    handle: u64,
+    exclude_targets: &[usize],
+    exclude_depth: usize,
+) -> Option<(usize, ID3D12Resource, Option<std::sync::Arc<crate::resource::HostTexture>>, u32, u32)> {
+    let raw_view = crate::descriptor::view(handle)?;
+
+    // Path A: Streamed world placed textures owned by `crate::texevents`
+    // (foliage, bushes, chain-link fences loaded via DirectStorage / `crate::mips`).
+    // `descriptor::host::placed_texture` explicitly returns `None` for these,
+    // so we must resolve them directly via `texevents::lookup` with strict
+    // fail-closed residency, state, dimension, mip, and alpha checks.
+    if let View::Placed(false, resource, desc) = &raw_view
+        && crate::texevents::takes(&raw_view)
+    {
+        if resource[0] != D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32 {
+            return None;
+        }
+        let placed_va = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+        if placed_va == 0 {
+            return None;
+        }
+        let view_words: &[u32; 10] = desc[..10].try_into().ok()?;
+        if !omm_precheck_tex2d_alpha_view_words(view_words, resource[8]) {
+            return None;
+        }
+        let Ok((hosted, adjusted_words)) = crate::texevents::lookup(&raw_view) else {
+            return None;
+        };
+        if !hosted.ready() || hosted.unlanded() {
+            return None;
+        }
+        let sf = hosted.stream_fence();
+        if sf != 0 && !crate::host::upload_fence_completed(sf) {
+            return None;
+        }
+        if !omm_rest_state_compute_readable(hosted.rest().0 as u32) {
+            return None;
+        }
+        let tex = hosted.made()?.clone();
+        let (_, most_detailed_mip, component_mapping) =
+            omm_validate_tex2d_alpha_view(hosted.desc(), Some(&adjusted_words))?;
+        return Some((placed_va as usize, tex, None, most_detailed_mip, component_mapping));
+    }
+
+    // Path B: Title-object `View::Shader` (direct or aliased via `placed_texture`).
+    let view = crate::descriptor::host::placed_texture(&raw_view).unwrap_or(raw_view);
+    let View::Shader(res_id, opt_words) = view else {
+        return None;
+    };
+    if res_id == 0
+        || exclude_depth == res_id
+        || exclude_targets.contains(&res_id)
+        || crate::resource::buffer_bytes(res_id as This).is_some()
+    {
+        return None;
+    }
+    let tex = crate::resource::host_copy_made(res_id as This)?;
+    if (tex.flags() & OMM_TARGET_DEPTH_UNORDERED) != 0 {
+        return None;
+    }
+    let is_resting_own = match tex.rest() {
+        None => false,
+        Some(rest) if omm_rest_state_compute_readable(rest) => true,
+        Some(_) => return None,
+    };
+    // SAFETY: live shared host texture copy retained by `Arc`.
+    let desc = unsafe { tex.texture.GetDesc() };
+    let (_, most_detailed_mip, component_mapping) =
+        omm_validate_tex2d_alpha_view(&desc, opt_words.as_ref())?;
+    let resource = tex.texture.clone();
+    let host_tex = (!is_resting_own).then_some(tex);
+    Some((res_id, resource, host_tex, most_detailed_mip, component_mapping))
+}
+
 impl State {
     /// Resolves the pixel shader's alpha texture (named table SRVs, root-indexed
     /// table SRVs, or bindless resource-heap indices in root constants / promoted
@@ -44,83 +123,10 @@ impl State {
         host_heap: &crate::descriptor::host::HostHeap,
     ) -> Option<ResolvedOmmAlpha> {
         let try_handle = |handle: u64| -> Option<ResolvedOmmAlpha> {
-            let raw_view = crate::descriptor::view(handle)?;
-
-            // Path A: Streamed world placed textures owned by `crate::texevents`
-            // (foliage, bushes, chain-link fences loaded via DirectStorage / `crate::mips`).
-            // `descriptor::host::placed_texture` explicitly returns `None` for these,
-            // so we must resolve them directly via `texevents::lookup` with strict
-            // fail-closed residency, state, dimension, mip, and alpha checks.
-            if let View::Placed(false, resource, desc) = &raw_view
-                && crate::texevents::takes(&raw_view)
-            {
-                if resource[0] != D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32 {
-                    return None;
-                }
-                let placed_va = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
-                if placed_va == 0 {
-                    return None;
-                }
-                let view_words: &[u32; 10] = desc[..10].try_into().ok()?;
-                if !omm_precheck_tex2d_alpha_view_words(view_words, resource[8]) {
-                    return None;
-                }
-                let Ok((hosted, adjusted_words)) = crate::texevents::lookup(&raw_view) else {
-                    return None;
-                };
-                if !hosted.ready() || hosted.unlanded() {
-                    return None;
-                }
-                let sf = hosted.stream_fence();
-                if sf != 0 && !crate::host::upload_fence_completed(sf) {
-                    return None;
-                }
-                if !omm_rest_state_compute_readable(hosted.rest().0 as u32) {
-                    return None;
-                }
-                let tex = hosted.made()?.clone();
-                let (_, most_detailed_mip, component_mapping) =
-                    omm_validate_tex2d_alpha_view(hosted.desc(), Some(&adjusted_words))?;
-                return Some(ResolvedOmmAlpha {
-                    key: placed_va as usize,
-                    resource: tex,
-                    host_tex: None,
-                    handle,
-                    most_detailed_mip,
-                    component_mapping,
-                    sampler_clamp: false,
-                });
-            }
-
-            // Path B: Title-object `View::Shader` (direct or aliased via `placed_texture`).
-            let view = crate::descriptor::host::placed_texture(&raw_view).unwrap_or(raw_view);
-            let View::Shader(res_id, opt_words) = view else {
-                return None;
-            };
-            if res_id == 0
-                || self.depth == res_id
-                || self.targets.contains(&res_id)
-                || crate::resource::buffer_bytes(res_id as This).is_some()
-            {
-                return None;
-            }
-            let tex = crate::resource::host_copy_made(res_id as This)?;
-            if (tex.flags() & OMM_TARGET_DEPTH_UNORDERED) != 0 {
-                return None;
-            }
-            let is_resting_own = match tex.rest() {
-                None => false,
-                Some(rest) if omm_rest_state_compute_readable(rest) => true,
-                Some(_) => return None,
-            };
-            // SAFETY: live shared host texture copy retained by `Arc`.
-            let desc = unsafe { tex.texture.GetDesc() };
-            let (_, most_detailed_mip, component_mapping) =
-                omm_validate_tex2d_alpha_view(&desc, opt_words.as_ref())?;
-            let resource = tex.texture.clone();
-            let host_tex = (!is_resting_own).then_some(tex);
+            let (key, resource, host_tex, most_detailed_mip, component_mapping) =
+                resolve_omm_alpha_handle(handle, &self.targets, self.depth)?;
             Some(ResolvedOmmAlpha {
-                key: res_id,
+                key,
                 resource,
                 host_tex,
                 handle,
