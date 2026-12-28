@@ -2539,7 +2539,8 @@ fn discover_tmin(
                 continue;
             }
             let name = inst.name();
-            if !name.starts_with("v_cmp_") || !name.ends_with("_f32") {
+            let is_cmp = name.starts_with("v_cmp_") || name.starts_with("v_cmpx_");
+            if !is_cmp || !name.ends_with("_f32") || name.contains("class") {
                 continue;
             }
             let Fields::Valu(v) = &inst.fields else {
@@ -8213,6 +8214,81 @@ mod tests {
             clamp_tmax_inf_bits(42.5_f32.to_bits()),
             42.5_f32.to_bits()
         );
+    }
+
+    #[test]
+    fn discover_tmin_accepts_v_cmpx_and_excludes_class() {
+        let v_cmpx_le_f32 = |src0: u32, vsrc1: u32| 0x7C00_0000 | 0x13 << 17 | vsrc1 << 9 | src0;
+        let v_cmp_class_f32 = |src0: u32, vsrc1: u32| 0x7C00_0000 | 0x88 << 17 | vsrc1 << 9 | src0;
+        let v_cmpx_class_f32 =
+            |src0: u32, vsrc1: u32| 0x7C00_0000 | 0x98 << 17 | vsrc1 << 9 | src0;
+        let empty_tv = || TriValues {
+            t_num: HashSet::new(),
+            denom: HashSet::new(),
+            bary_i_num: HashSet::new(),
+            bary_j_num: HashSet::new(),
+            rcp_denom: HashSet::new(),
+            t: HashSet::new(),
+            bary_i: HashSet::new(),
+            bary_j: HashSet::new(),
+            hit_kind: HashSet::new(),
+        };
+
+        // 1. `v_cmpx_le_f32 exec, 0.5, v23` recovers `Tmin::Const(0.5)` and ignores a trailing
+        //    `v_cmpx_class_f32 v23, v29`.
+        let w = vec![
+            v_mov_b32(23, 128),
+            v_mov_b32(29, 129),
+            v_cmpx_le_f32(240, 23),
+            v_cmpx_class_f32(256 + 23, 29),
+            S_ENDPGM,
+        ];
+        let (_, p) = make_cs_native(w, false);
+        let cfg = Cfg::build(&p);
+        let defs = DefMap::build(&p);
+        let mut tv = empty_tv();
+        let t_val = p.blocks[0].insts[0].write(Reg::V(23)).expect("t write");
+        tv.t.insert(t_val);
+        let region = Region {
+            e: 0,
+            x: p.blocks.len(),
+            w: vec![true; p.blocks.len()],
+            test: (0, 0),
+            bottom: None,
+        };
+        let found = discover_tmin(&p, &cfg, &defs, &region, [0, 1, 2, 3, 4, 5, 6], &tv, None);
+        assert!(matches!(found, Some(Tmin::Const(f)) if f == 0.5), "got {found:?}");
+
+        // 2. Both `v_cmp_class_f32` and `v_cmpx_class_f32` are ignored even when reading `t`.
+        for class_op in [v_cmp_class_f32(256 + 23, 29), v_cmpx_class_f32(256 + 23, 29)] {
+            let w_cls = vec![v_mov_b32(23, 128), v_mov_b32(29, 129), class_op, S_ENDPGM];
+            let (_, p_cls) = make_cs_native(w_cls, false);
+            let cfg_cls = Cfg::build(&p_cls);
+            let defs_cls = DefMap::build(&p_cls);
+            let mut tv_cls = empty_tv();
+            let t_cls = p_cls.blocks[0].insts[0].write(Reg::V(23)).expect("t write");
+            tv_cls.t.insert(t_cls);
+            let region_cls = Region {
+                e: 0,
+                x: p_cls.blocks.len(),
+                w: vec![true; p_cls.blocks.len()],
+                test: (0, 0),
+                bottom: None,
+            };
+            assert!(
+                discover_tmin(
+                    &p_cls,
+                    &cfg_cls,
+                    &defs_cls,
+                    &region_cls,
+                    [0, 1, 2, 3, 4, 5, 6],
+                    &tv_cls,
+                    None
+                )
+                .is_none(),
+                "class op must not be treated as a tmin compare"
+            );
+        }
     }
 
     #[test]

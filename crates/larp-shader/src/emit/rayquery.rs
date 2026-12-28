@@ -315,6 +315,59 @@ impl HitOrigin {
 /// setting this static flag lets the GPU driver/RT cores take the hardware
 /// triangle-only traversal fast path.
 const RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
+/// `D3D12_RAY_FLAG_CULL_NON_OPAQUE` (`0x80`): culls all non-opaque primitives in hardware.
+const CULL_NON_OPAQUE: u32 = 0x80;
+/// Ray-flag mask guaranteeing hardware `Proceed()` never yields a non-opaque triangle candidate
+/// (`RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_NON_OPAQUE`).
+const ALL_OPAQUE_RAY_FLAGS: u32 = sites::FORCE_OPAQUE | CULL_NON_OPAQUE;
+/// Reflections' V-buffer (`RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar`), guarded on
+/// Windows AMD RDNA 4 (`72-kittygasm dae61d6`).
+const RDNA4_STRICT_RAY_HASH: u64 = 0x6d7f_e774_5ab9_c6d8;
+
+/// Static classification of whether a ray query's flags guarantee `(rflags & 0x81) != 0`
+/// (`66-native-runtime-amd 3d7a1a55`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StaticAllOpaque {
+    /// Provably all-opaque (`CULL_NON_OPAQUE` set, or `FORCE_OPAQUE` set with `FORCE_NON_OPAQUE`
+    /// clear and no dynamic flag override).
+    Always,
+    /// Provably never guaranteed all-opaque from known flag bits.
+    Never,
+    /// Runtime-dependent ray flags (`dyn_flags` or `lane_flags`): branch on `(rflags & 0x81) != 0`.
+    Dynamic,
+}
+
+fn classify_all_opaque(
+    raw_flags: u32,
+    has_dyn_flags: bool,
+    has_lane_flags: bool,
+) -> StaticAllOpaque {
+    let dynamic = has_dyn_flags || has_lane_flags;
+    if (raw_flags & CULL_NON_OPAQUE) != 0
+        || ((raw_flags & sites::FORCE_OPAQUE) != 0
+            && (raw_flags & sites::FORCE_NON_OPAQUE) == 0
+            && !dynamic)
+    {
+        StaticAllOpaque::Always
+    } else if !dynamic {
+        StaticAllOpaque::Never
+    } else {
+        StaticAllOpaque::Dynamic
+    }
+}
+
+fn rdna4_strict_rays(hash: u64) -> bool {
+    hash == RDNA4_STRICT_RAY_HASH && super::host_rdna4() && super::host_amd_windows()
+}
+
+/// Keeps `IndirectionTable` active whenever `indirection_table_enabled()` is on and either
+/// direct SM 6.6 bindless is off OR `view_title_limit()` is below `VIRTUAL_VIEWS_MAX`
+/// (e.g. `770,622` on 1M-capped NVIDIA GPUs, matching `lower.rs:22353`).
+fn use_indirection_table(indirection_on: bool, direct_sm66: bool, title_limit: u32) -> bool {
+    indirection_on
+        && (!direct_sm66
+            || (title_limit > 0 && title_limit < crate::emit::shader::VIRTUAL_VIEWS_MAX))
+}
 
 /// Iteration cap for per-candidate `Proceed` loops (matches `larp-more-better` v0.8.1).
 const RAY_QUERY_CANDIDATE_CAP: u32 = 4095;
@@ -789,33 +842,23 @@ impl<'a> Lower<'a> {
         args.push(tmax);
         self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
         self.s.m.terminate(trace, Term::Br(walk));
-        // Every candidate is an opaque triangle: nothing to decide between the steps.
+        // Every candidate is an opaque triangle when `(rflags & 0x81) != 0`.
         // Cap Proceed iterations via LARP_RQ_PROCEED_CAP (S4, default 512) to prevent GPU TDRs.
+        let all_opaque =
+            classify_all_opaque(raw_flags, dyn_flags.is_some(), site.lane_flags.is_some());
         let cap = rq_proceed_cap();
         let miss_sentinel = self.s.m.i32(COMMITTED_HIT_SENTINEL);
-        if flags_static & 1 != 0 && dyn_flags.is_none() {
-            let _ = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-            self.s.m.terminate(walk, Term::Br(done));
-        } else if cap > 0 {
-            let (cont, abort_blk) = (self.s.m.new_block(), self.s.m.new_block());
-            let zero_i = self.s.m.i32(0);
-            let one_i = self.s.m.i32(1);
-            let cap_v = self.s.m.i32(cap);
-            let iter = self.s.m.phi(walk, i32t);
-            let sentinel_loop = self.s.m.phi(walk, i32t);
-            let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-            self.s.m.terminate(walk, Term::CondBr(more, cont, done));
-            let next = self.s.m.bin(cont, Bin::Add, iter, one_i);
-            let under = self.s.m.cmp(cont, pred::IULT, next, cap_v);
-            self.s.m.terminate(cont, Term::CondBr(under, walk, abort_blk));
-            self.s.m.set_phi(iter, vec![(zero_i, trace), (next, cont)]);
-            self.s.m.set_phi(sentinel_loop, vec![(miss_sentinel, trace), (sentinel_loop, cont)]);
-            self.s.op(abort_blk, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
-            self.s.m.terminate(abort_blk, Term::Br(done));
-        } else {
-            let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-            self.s.m.terminate(walk, Term::CondBr(more, walk, done));
-        }
+        emit_bodyless_proceed(
+            &mut self.s,
+            trace,
+            walk,
+            done,
+            rq,
+            flags,
+            all_opaque,
+            skip_proc,
+            cap,
+        );
         let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(COMMITTED_HIT_VALUE);
@@ -1057,7 +1100,13 @@ impl<'a> Lower<'a> {
     /// under subnormal FTZ (`larpcity/larp#4550`), and `tmax` with `+Inf` (`0x7F80_0000`)
     /// clamped to `f32::MAX` (`0x7F7F_FFFF`) (`WL-D1`).
     fn ray_valid(&mut self, tmin: V, clamp_tmin: bool, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V, V) {
-        emit_ray_valid(&mut self.s, self.cur, tmin, clamp_tmin, tmax, origin, direction)
+        let (mut valid, tmin, tmax) =
+            emit_ray_valid(&mut self.s, self.cur, tmin, clamp_tmin, tmax, origin, direction);
+        if rdna4_strict_rays(super::super::by_hash::current_hash()) {
+            let finite = emit_ray_finite(&mut self.s, self.cur, origin, direction);
+            valid = self.s.m.bin(self.cur, Bin::And, valid, finite);
+        }
+        (valid, tmin, tmax)
     }
 
     /// The root parameter slot and table dword of the structure view the scalar load at
@@ -1122,8 +1171,9 @@ impl<'a> Lower<'a> {
             Some(g) => self.s.m.bin(self.cur, Bin::And, g, valid),
             None => valid,
         };
+        let head_c = self.cur;
         let (trace, join) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(self.cur, Term::CondBr(traced, trace, join));
+        self.s.m.terminate(head_c, Term::CondBr(traced, trace, join));
         let flags = if skip_proc {
             self.emit_ray_flags(trace, raw_flags, dyn_flags)
         } else {
@@ -1148,13 +1198,42 @@ impl<'a> Lower<'a> {
         if sites::counted() && !sites::is_dynamic(s.site) {
             self.body_count(trace, s, 0);
         }
-        self.s.m.terminate(trace, Term::Br(join));
-        self.cur = join;
         let zero = self.s.m.i32(COMMITTED_HIT_SENTINEL);
         let one = self.s.m.i32(1);
-        // Hoist `if (traced)` outside the Proceed() loop: E branches directly to `out` when
-        // `PROCEED == 0` so untraced lanes bypass the loop header entirely.
-        let proceed_init = self.s.m.select(join, traced, one, zero);
+        let all_opaque =
+            classify_all_opaque(raw_flags, dyn_flags.is_some(), site.lane_flags.is_some());
+        let proceed_init = match all_opaque {
+            StaticAllOpaque::Always => {
+                let trace_done =
+                    emit_opaque_proceed_on(&mut self.s, trace, rq, skip_proc, rq_proceed_cap());
+                self.s.m.terminate(trace_done, Term::Br(join));
+                zero
+            }
+            StaticAllOpaque::Dynamic => {
+                let all_opaque_mask = self.s.m.i32(ALL_OPAQUE_RAY_FLAGS);
+                let masked = self.s.m.bin(trace, Bin::And, flags, all_opaque_mask);
+                let is_all_opaque = self.s.m.cmp(trace, pred::NE, masked, zero);
+                let fast_blk = self.s.m.new_block();
+                let slow_blk = self.s.m.new_block();
+                self.s.m.terminate(trace, Term::CondBr(is_all_opaque, fast_blk, slow_blk));
+                let fast_done =
+                    emit_opaque_proceed_on(&mut self.s, fast_blk, rq, skip_proc, rq_proceed_cap());
+                self.s.m.terminate(fast_done, Term::Br(join));
+                self.s.m.terminate(slow_blk, Term::Br(join));
+                let phi = self.s.m.phi(join, i32t);
+                self.s
+                    .m
+                    .set_phi(phi, vec![(zero, head_c), (zero, fast_done), (one, slow_blk)]);
+                phi
+            }
+            StaticAllOpaque::Never => {
+                self.s.m.terminate(trace, Term::Br(join));
+                // Hoist `if (traced)` outside the Proceed() loop: E branches directly to `out` when
+                // `PROCEED == 0` so untraced lanes bypass the loop header entirely.
+                self.s.m.select(join, traced, one, zero)
+            }
+        };
+        self.cur = join;
         self.write_placed(inst, s.proceed_count(), zero, None);
         self.write_placed(inst, s.proceed(), proceed_init, None);
         self.ray_queries.insert(
@@ -1175,39 +1254,7 @@ impl<'a> Lower<'a> {
     /// Runs `Proceed()` on a static `FORCE_OPAQUE` query: a single call when
     /// `SKIP_PROCEDURAL_PRIMITIVES` is set (triangle-only BLAS), or a capped loop otherwise.
     fn emit_opaque_proceed(&mut self, blk: usize, rq: V, skip_proc: bool) -> usize {
-        let (i1, i32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.void);
-        if skip_proc {
-            let _ = self.s.op(blk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-            return blk;
-        }
-        let done = self.s.m.new_block();
-        let cap = rq_proceed_cap();
-        if cap > 0 {
-            let (walk, cont, abort_blk) = (
-                self.s.m.new_block(),
-                self.s.m.new_block(),
-                self.s.m.new_block(),
-            );
-            let zero_i = self.s.m.i32(0);
-            let one_i = self.s.m.i32(1);
-            let cap_v = self.s.m.i32(cap);
-            self.s.m.terminate(blk, Term::Br(walk));
-            let iter = self.s.m.phi(walk, i32t);
-            let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-            self.s.m.terminate(walk, Term::CondBr(more, cont, done));
-            let next = self.s.m.bin(cont, Bin::Add, iter, one_i);
-            let under = self.s.m.cmp(cont, pred::IULT, next, cap_v);
-            self.s.m.terminate(cont, Term::CondBr(under, walk, abort_blk));
-            self.s.m.set_phi(iter, vec![(zero_i, blk), (next, cont)]);
-            self.s.op(abort_blk, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
-            self.s.m.terminate(abort_blk, Term::Br(done));
-        } else {
-            let walk = self.s.m.new_block();
-            self.s.m.terminate(blk, Term::Br(walk));
-            let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-            self.s.m.terminate(walk, Term::CondBr(more, walk, done));
-        }
-        done
+        emit_opaque_proceed_on(&mut self.s, blk, rq, skip_proc, rq_proceed_cap())
     }
 
     /// Lowers an eligible `FORCE_NON_OPAQUE` `Commit::Ne(0xfe)` site at `E` into pure-HW
@@ -1931,7 +1978,11 @@ impl<'a> Lower<'a> {
         let i32t = self.s.t.i32;
         let mask27 = self.s.m.i32(0x07FF_FFFF);
         let idx = self.s.m.bin(block, Bin::And, word, mask27);
-        if crate::emit::shader::indirection_table_enabled() && !crate::emit::direct_sm66_bindless() {
+        if use_indirection_table(
+            crate::emit::shader::indirection_table_enabled(),
+            crate::emit::direct_sm66_bindless(),
+            crate::emit::shader::view_title_limit(),
+        ) {
             let vmax = self.s.m.i32(crate::emit::shader::VIRTUAL_VIEWS_MAX);
             let virt = self.s.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[idx, vmax]);
             let two = self.s.m.i32(2);
@@ -3045,6 +3096,136 @@ fn emit_ray_valid(
     (valid, clamped_tmin, clamped_tmax)
 }
 
+/// Bitwise IEEE-754 check that all 6 origin/direction components are strictly finite
+/// (`(bits & 0x7FFF_FFFF) < 0x7F80_0000`) and direction has non-zero magnitude
+/// (`(abs(dx) | abs(dy) | abs(dz)) > 0`). Zero `isfinite()`, zero `fcmp` (`72-kittygasm dae61d6`).
+fn emit_ray_finite(
+    s: &mut crate::emit::shader::Shader,
+    c: usize,
+    origin: [V; 3],
+    direction: [V; 3],
+) -> V {
+    let i32t = s.t.i32;
+    let abs_mask = s.m.i32(0x7FFF_FFFF);
+    let inf = s.m.i32(0x7F80_0000);
+    let zero = s.m.i32(0);
+    let mut finite = s.m.bool(true);
+    let mut dir_or = zero;
+    for (k, &v) in origin.iter().chain(&direction).enumerate() {
+        let bits = s.m.cast(c, Cast::Bitcast, v, i32t);
+        let mag = s.m.bin(c, Bin::And, bits, abs_mask);
+        let below = s.m.cmp(c, pred::IULT, mag, inf);
+        finite = if k == 0 {
+            below
+        } else {
+            s.m.bin(c, Bin::And, finite, below)
+        };
+        if k >= 3 {
+            dir_or = if k == 3 {
+                mag
+            } else {
+                s.m.bin(c, Bin::Or, dir_or, mag)
+            };
+        }
+    }
+    let nonzero_dir = s.m.cmp(c, pred::IULT, zero, dir_or);
+    s.m.bin(c, Bin::And, finite, nonzero_dir)
+}
+
+/// Runs `Proceed()` for an all-opaque query (`FORCE_OPAQUE` or `CULL_NON_OPAQUE`): a single call
+/// when `SKIP_PROCEDURAL_PRIMITIVES` is set (triangle-only BLAS), or a capped loop otherwise.
+fn emit_opaque_proceed_on(
+    s: &mut crate::emit::shader::Shader,
+    blk: usize,
+    rq: V,
+    skip_proc: bool,
+    cap: u32,
+) -> usize {
+    let (i1, i32t, void) = (s.t.i1, s.t.i32, s.t.void);
+    if skip_proc {
+        let _ = s.op(blk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+        return blk;
+    }
+    let done = s.m.new_block();
+    if cap > 0 {
+        let (walk, cont, abort_blk) = (s.m.new_block(), s.m.new_block(), s.m.new_block());
+        let zero_i = s.m.i32(0);
+        let one_i = s.m.i32(1);
+        let cap_v = s.m.i32(cap);
+        s.m.terminate(blk, Term::Br(walk));
+        let iter = s.m.phi(walk, i32t);
+        let more = s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+        s.m.terminate(walk, Term::CondBr(more, cont, done));
+        let next = s.m.bin(cont, Bin::Add, iter, one_i);
+        let under = s.m.cmp(cont, pred::IULT, next, cap_v);
+        s.m.terminate(cont, Term::CondBr(under, walk, abort_blk));
+        s.m.set_phi(iter, vec![(zero_i, blk), (next, cont)]);
+        s.op(abort_blk, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
+        s.m.terminate(abort_blk, Term::Br(done));
+    } else {
+        let walk = s.m.new_block();
+        s.m.terminate(blk, Term::Br(walk));
+        let more = s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+        s.m.terminate(walk, Term::CondBr(more, walk, done));
+    }
+    done
+}
+
+/// Emits bodyless `Proceed()` lowering with `StaticAllOpaque::{Always, Dynamic, Never}`
+/// (`66-native-runtime-amd 3d7a1a55`).
+#[allow(clippy::too_many_arguments)]
+fn emit_bodyless_proceed(
+    s: &mut crate::emit::shader::Shader,
+    from: usize,
+    walk: usize,
+    done: usize,
+    rq: V,
+    flags: V,
+    all_opaque: StaticAllOpaque,
+    skip_proc: bool,
+    cap: u32,
+) {
+    let (i1, i32t, void) = (s.t.i1, s.t.i32, s.t.void);
+    let emit_loop = |s: &mut crate::emit::shader::Shader, pred_blk: usize, head: usize| {
+        if cap > 0 {
+            let (cont, abort_blk) = (s.m.new_block(), s.m.new_block());
+            let zero_i = s.m.i32(0);
+            let one_i = s.m.i32(1);
+            let cap_v = s.m.i32(cap);
+            let iter = s.m.phi(head, i32t);
+            let more = s.op(head, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+            s.m.terminate(head, Term::CondBr(more, cont, done));
+            let next = s.m.bin(cont, Bin::Add, iter, one_i);
+            let under = s.m.cmp(cont, pred::IULT, next, cap_v);
+            s.m.terminate(cont, Term::CondBr(under, head, abort_blk));
+            s.m.set_phi(iter, vec![(zero_i, pred_blk), (next, cont)]);
+            s.op(abort_blk, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
+            s.m.terminate(abort_blk, Term::Br(done));
+        } else {
+            let more = s.op(head, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+            s.m.terminate(head, Term::CondBr(more, head, done));
+        }
+    };
+    match all_opaque {
+        StaticAllOpaque::Always => {
+            let end = emit_opaque_proceed_on(s, walk, rq, skip_proc, cap);
+            s.m.terminate(end, Term::Br(done));
+        }
+        StaticAllOpaque::Dynamic => {
+            let zero_i = s.m.i32(0);
+            let all_opaque_mask = s.m.i32(ALL_OPAQUE_RAY_FLAGS);
+            let masked = s.m.bin(walk, Bin::And, flags, all_opaque_mask);
+            let is_all_opaque = s.m.cmp(walk, pred::NE, masked, zero_i);
+            let (fast_blk, slow_blk) = (s.m.new_block(), s.m.new_block());
+            s.m.terminate(walk, Term::CondBr(is_all_opaque, fast_blk, slow_blk));
+            let fast_end = emit_opaque_proceed_on(s, fast_blk, rq, skip_proc, cap);
+            s.m.terminate(fast_end, Term::Br(done));
+            emit_loop(s, walk, slow_blk);
+        }
+        StaticAllOpaque::Never => emit_loop(s, from, walk),
+    }
+}
+
 /// Encodes `TraceRayInline` ray flags with `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`).
 /// When `dyn_flags` holds a runtime IEEE-754 float cull multiplier (`bvh_lift::discover_flags_ssa`),
 /// converts `> 0.0` to `CULL_BACK_FACING_TRIANGLES` (`0x10`) and `< 0.0` to
@@ -4095,5 +4276,93 @@ mod tests {
         TEST_RQ_BACKFACE_1TRACE.set(prev_1t);
         TEST_RQ_COALESCE_STATIC.set(prev_cs);
         crate::emit::set_host_rt_tier(prev_rt_tier);
+    }
+
+    #[test]
+    fn rdna4_strict_rays_gate_and_bitwise_ir() {
+        let prev_r4 = super::super::TEST_HOST_RDNA4.replace(Some(true));
+        let prev_aw = super::super::TEST_HOST_AMD_WINDOWS.replace(Some(true));
+        assert!(rdna4_strict_rays(RDNA4_STRICT_RAY_HASH));
+        assert!(!rdna4_strict_rays(0x1234_5678_9abc_def0));
+        super::super::TEST_HOST_RDNA4.set(Some(false));
+        assert!(!rdna4_strict_rays(RDNA4_STRICT_RAY_HASH));
+        super::super::TEST_HOST_RDNA4.set(Some(true));
+        super::super::TEST_HOST_AMD_WINDOWS.set(Some(false));
+        assert!(!rdna4_strict_rays(RDNA4_STRICT_RAY_HASH));
+        super::super::TEST_HOST_RDNA4.set(prev_r4);
+        super::super::TEST_HOST_AMD_WINDOWS.set(prev_aw);
+
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let origin = [s.m.f32(0); 3];
+        let dir = [s.m.f32(0), s.m.f32(0), s.m.f32(1.0_f32.to_bits())];
+        let _valid = emit_ray_finite(&mut s, entry, origin, dir);
+        s.m.terminate(entry, Term::Ret);
+        assert!(s.m.verify().is_ok(), "{:?}", s.m.verify());
+        let ir = s.m.print_ir();
+        assert!(ir.contains("2147483647"), "expected 0x7FFF_FFFF mask:\n{ir}");
+        assert!(ir.contains("2139095040"), "expected 0x7F80_0000 bound:\n{ir}");
+        assert!(ir.contains("Cmp(36,"), "expected unsigned IULT (<) checks:\n{ir}");
+        assert!(
+            s.m.insts
+                .iter()
+                .any(|inst| matches!(inst.op, crate::emit::bitcode::Op::Bin(Bin::Or, _, _))),
+            "expected bitwise Or across direction magnitudes:\n{ir}"
+        );
+        assert!(!ir.contains("fcmp"), "emit_ray_finite must not emit fcmp:\n{ir}");
+        assert!(!ir.contains("isfinite"), "emit_ray_finite must not emit isfinite:\n{ir}");
+    }
+
+    #[test]
+    fn cull_non_opaque_and_static_all_opaque_dynamic_branch() {
+        assert_eq!(classify_all_opaque(sites::FORCE_OPAQUE, false, false), StaticAllOpaque::Always);
+        assert_eq!(classify_all_opaque(CULL_NON_OPAQUE, false, false), StaticAllOpaque::Always);
+        assert_eq!(classify_all_opaque(CULL_NON_OPAQUE, true, true), StaticAllOpaque::Always);
+        assert_eq!(
+            classify_all_opaque(sites::FORCE_OPAQUE | sites::FORCE_NON_OPAQUE, false, false),
+            StaticAllOpaque::Never
+        );
+        assert_eq!(classify_all_opaque(0, false, false), StaticAllOpaque::Never);
+        assert_eq!(classify_all_opaque(0, true, false), StaticAllOpaque::Dynamic);
+        assert_eq!(classify_all_opaque(0, false, true), StaticAllOpaque::Dynamic);
+        assert_eq!(
+            classify_all_opaque(sites::FORCE_OPAQUE, false, true),
+            StaticAllOpaque::Dynamic
+        );
+
+        let build = |mode: StaticAllOpaque| {
+            let mut s = Shader::new(false);
+            let entry = s.entry;
+            let walk = s.m.new_block();
+            let done = s.m.new_block();
+            let flags = s.m.i32(0);
+            let rq = s.op(entry, "allocateRayQuery", Attr::NoUnwind, s.t.i32, 178, &[flags]);
+            s.m.terminate(entry, Term::Br(walk));
+            emit_bodyless_proceed(&mut s, entry, walk, done, rq, flags, mode, true, 512);
+            s.m.terminate(done, Term::Ret);
+            assert!(s.m.verify().is_ok(), "{:?}\n{}", s.m.verify(), s.m.print_ir());
+            s.m.print_ir()
+        };
+        let always_ir = build(StaticAllOpaque::Always);
+        assert!(!always_ir.contains("CondBr("), "Always must skip loop:\n{always_ir}");
+        let dyn_ir = build(StaticAllOpaque::Dynamic);
+        assert!(dyn_ir.contains("Int(129)"), "Dynamic must test (rflags & 0x81):\n{dyn_ir}");
+        assert!(dyn_ir.contains("Cmp(33,"), "Dynamic must emit NE compare:\n{dyn_ir}");
+        let never_ir = build(StaticAllOpaque::Never);
+        assert!(!never_ir.contains("Int(129)"), "Never must not emit 0x81 branch:\n{never_ir}");
+        assert!(never_ir.contains("CondBr("), "Never must keep Proceed loop:\n{never_ir}");
+    }
+
+    #[test]
+    fn indirection_table_kept_for_nvidia_770k_cap() {
+        let vmax = crate::emit::shader::VIRTUAL_VIEWS_MAX;
+        assert!(use_indirection_table(true, true, 770_622));
+        assert!(use_indirection_table(true, true, 999_999));
+        assert!(!use_indirection_table(true, true, vmax));
+        assert!(!use_indirection_table(true, true, 0));
+        assert!(use_indirection_table(true, false, 0));
+        assert!(use_indirection_table(true, false, 770_622));
+        assert!(!use_indirection_table(false, false, 770_622));
+        assert!(!use_indirection_table(false, true, 770_622));
     }
 }
