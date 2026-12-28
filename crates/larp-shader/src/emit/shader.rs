@@ -409,6 +409,9 @@ pub const USER_ZERO: u32 = 0x10a;
 /// `RootType::Other` code of the user-data dwords the host sets for the programs of the reflections
 /// (`LARP_REFLECTION_QUALITY`, `super::lower::reflections`).
 pub const USER_REFLECTIONS: u32 = 0x10b;
+/// `RootType::Other` code of the host word controlling packed compute groups
+/// (`LARP_PACK_COMPUTE_GROUPS`, `bitcode::pack::PackedShape`).
+pub const USER_PACKED_GROUPS: u32 = 0x10d;
 /// The dwords of [`USER_REFLECTIONS`]: the frame's number.
 pub const REFLECTION_FRAME: u32 = 0;
 /// Sampling rates of the three layers (0: opaque, 4: glass, 8: water; 0 keeps title's budget).
@@ -1525,7 +1528,7 @@ impl Shader {
         if self.pixel {
             align_unread_pixel_inputs(&mut self.inputs);
         }
-        let ud_size = (self.user_data * 4).next_multiple_of(16);
+        let mut ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
@@ -1724,7 +1727,121 @@ impl Shader {
                 self.flags |= flags::NATIVE_16BIT;
             }
         }
+        if let Some(new_ud_size) = self.pack_compute_groups_pass(ud_size) {
+            ud_size = new_ud_size;
+        }
         (ud_size, opt_summary)
+    }
+
+    /// Final IR pass for opt-in `LARP_PACK_COMPUTE_GROUPS=2|4` (`WL3-D1.1` / `NS3-7.3`).
+    /// Strictly disabled by default (`0`), on AMD Wave64, and on non-compute stages.
+    fn pack_compute_groups_pass(&mut self, old_ud_size: u32) -> Option<u32> {
+        let groups = super::pack_compute_groups();
+        if groups < 2 || self.pixel || self.mesh.is_some() || self.geometry.is_some() {
+            return None;
+        }
+        if self.wave_size == Some(64) {
+            super::note_packed_groups_refusal("requires wave64");
+            return None;
+        }
+        let threads = self.host_threads()?;
+        let p = super::bitcode::pack::Packing {
+            groups,
+            axis: 0,
+            apart: 0,
+            threads,
+            fences: false,
+        };
+        let plan = match self.m.pack_plan(&p) {
+            Ok(plan) => plan,
+            Err(why) => {
+                super::note_packed_groups_refusal(why);
+                return None;
+            }
+        };
+        let word_idx = self.user_data;
+        self.user_data += 1;
+        let new_ud_size = (self.user_data * 4).next_multiple_of(16);
+        if old_ud_size > 0 && new_ud_size != old_ud_size {
+            let old = [self.m.i32(13), self.m.i32(old_ud_size)];
+            let old_props = self.m.aggregate(self.t.props, &old);
+            let new = [self.m.i32(13), self.m.i32(new_ud_size)];
+            let new_props = self.m.aggregate(self.t.props, &new);
+            self.m.replace_const(old_props, new_props);
+        }
+        let prologue = self.m.new_block();
+        let ud_reg = self.user_data_reg();
+        let reg_v = self.m.i32(ud_reg);
+        let space = self.m.i32(USER_DATA_SPACE);
+        let cbv = self.m.i8(2);
+        let bind = self.m.aggregate(self.t.bind, &[reg_v, reg_v, space, cbv]);
+        let no = self.m.bool(false);
+        let h = self.op(
+            prologue,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, reg_v, no],
+        );
+        self.m.pack_dedup_user_data_handle(bind, h);
+        let h = self.annotate(prologue, h, 13, new_ud_size);
+        let row_idx = self.m.i32(word_idx / 4);
+        let row = self.op(
+            prologue,
+            "cbufferLoadLegacy.i32",
+            Attr::ReadOnly,
+            self.t.cbuf_ret,
+            59,
+            &[h, row_idx],
+        );
+        let word = self.m.extract(prologue, row, word_idx % 4);
+        let flat = self.op(
+            prologue,
+            "flattenedThreadIdInGroup.i32",
+            Attr::ReadNone,
+            self.t.i32,
+            96,
+            &[],
+        );
+        let along = self.m.i32(p.axis);
+        let host = self.op(
+            prologue,
+            "groupId.i32",
+            Attr::ReadNone,
+            self.t.i32,
+            94,
+            &[along],
+        );
+        let zero = self.m.i32(0);
+        let across = if plan.across {
+            self.op(
+                prologue,
+                "groupId.i32",
+                Attr::ReadNone,
+                self.t.i32,
+                94,
+                &[zero],
+            )
+        } else {
+            zero
+        };
+        self.m.pack_apply(&p, &plan, prologue, [word, flat, host, across]);
+        self.threads = Some([threads.iter().product::<u32>() * groups, 1, 1]);
+        self.m.set_threads(self.threads);
+        self.lds_dwords = self.lds_dwords.saturating_mul(groups);
+        if plan.waves {
+            self.wave_size = Some(32);
+            self.flags |= flags::WAVE_OPS;
+        }
+        let shape = super::PackedShape {
+            by: groups.trailing_zeros(),
+            axis: p.axis,
+            apart: p.apart,
+        };
+        super::note_packed_groups(word_idx, shape);
+        self.m.verify_after("pack_groups");
+        Some(new_ud_size)
     }
 
     /// Whether a pixel program the console tests late (`DB_SHADER_CONTROL` without

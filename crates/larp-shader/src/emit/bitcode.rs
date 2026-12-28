@@ -21,6 +21,7 @@ mod legacy;
 mod loops;
 mod mesh_fold;
 pub mod opt;
+pub(crate) mod pack;
 mod pairs;
 pub(crate) mod pass;
 mod remat;
