@@ -659,9 +659,39 @@ pub(crate) fn forget(resource: usize) {
     release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
 }
 
+/// Keeps initial `Case::ReadMap` requests for non-UAV render targets off
+/// unrelated compute submissions (a compute list cannot transition
+/// `RENDER_TARGET` or order the initial CPU read behind the target's next
+/// graphics write — D3D12 ID 1334). Requests remain pending until a direct
+/// submission or an actual writer of that target (`37-legend 9f29b1f6`,
+/// GPL-3.0-or-later).
+fn take_first<T>(
+    pending: &mut Vec<T>,
+    compute: bool,
+    mut info: impl FnMut(&T) -> (Case, u32, bool),
+) -> Vec<T> {
+    if !compute || pending.is_empty() {
+        return std::mem::take(pending);
+    }
+    let target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as u32;
+    let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32;
+    let mut taken = Vec::new();
+    let mut remain = Vec::new();
+    for item in std::mem::take(pending) {
+        let (case, flags, written) = info(&item);
+        if written || case != Case::ReadMap || flags & (target | uav) != target {
+            taken.push(item);
+        } else {
+            remain.push(item);
+        }
+    }
+    *pending = remain;
+    taken
+}
+
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
-/// submission with a host copy already made.
+/// submission with a host copy already made (subject to [`take_first`]).
 pub(super) fn written(
     runs: &[&HostList],
     vb_meta: &[(usize, &crate::barriers::ResolvedPendingBarriers)],
@@ -684,7 +714,14 @@ pub(super) fn written(
         !kepts.first.is_empty()
     };
     if any_first {
-        let mut first = std::mem::take(&mut kept_mut().first);
+        let compute = runs.last().is_some_and(|run| run.is_compute_list());
+        let mut first = take_first(&mut kept_mut().first, compute, |(f, copy)| {
+            (
+                f.case,
+                copy.flags(),
+                work.iter().any(|super::Back(w, _, _, _)| Arc::ptr_eq(w, f)),
+            )
+        });
         first.retain(|(f, _)| !work.iter().any(|super::Back(w, _, _, _)| Arc::ptr_eq(w, f)));
         add(FIRST_COPIES, first.len() as u64);
         work.extend(
@@ -1076,5 +1113,39 @@ mod water_fallback_tests {
         let out3 = super::through_parts(&[(Arc::clone(&g2), true)], &mut w3);
         let vals: Vec<u32> = out3.into_iter().map(|(_, v)| v).collect();
         assert!(vals.contains(&10) && vals.contains(&20));
+    }
+
+    #[test]
+    fn unrelated_compute_keeps_first_read_of_render_target_for_direct() {
+        use super::{Case, take_first};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        };
+
+        let target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as u32;
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32;
+        let read = (Case::ReadMap, target, false);
+        let mut pending = vec![read];
+        assert!(take_first(&mut pending, true, |x| *x).is_empty());
+        assert_eq!(pending, [read]);
+        assert_eq!(take_first(&mut pending, false, |x| *x), [read]);
+        assert!(pending.is_empty());
+
+        let mut others = vec![
+            (Case::ReadMap, target, true),
+            (Case::ReadMap, target | uav, false),
+            (Case::ReadMap, uav, false),
+            (Case::ReadMap, 0, false),
+            (Case::RegionMap, target, false),
+            (Case::QueryTarget, target, false),
+            (Case::WaterTarget, target, false),
+            (Case::Item, target, false),
+        ];
+        let expected = others.clone();
+        others.insert(1, read);
+        assert_eq!(take_first(&mut others, true, |x| *x), expected);
+        assert_eq!(others, [read]);
+        assert_eq!(take_first(&mut others, true, |x| (x.0, x.1, true)), [read]);
+        assert!(others.is_empty());
     }
 }

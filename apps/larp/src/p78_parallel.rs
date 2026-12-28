@@ -43,10 +43,11 @@ const BUILD_1021: &str = "b99f876b74d4a77f";
 //   `7700X`, 16C/24T `14650HX`, X3D) — kept conservative until paired A/B proves `8` wins.
 // - Default `4` (`FALLBACK_WORKERS`) on `< 16` logical-thread CPUs (e.g. 4C/8T, 6C/12T).
 // - Optional env override `LARP_P78_WORKERS=4..=8` (or `=1` serial kill-switch).
-// - Optional env override `LARP_P78_CHUNK=16..=96` (default `24`), clamped to keep
+// - Optional env override `LARP_P78_CHUNK=16..=96` (default `48`), clamped to keep
 //   `D918_REFILL_HEADROOM` (`384`) safe mid-chunk against per-worker `FN_D918_CAP`.
 // - Per-frame graceful `d918` / `647e` / `644c` budget fallback `8 -> 6 -> 4 -> serial` when
-//   remaining staging capacity cannot grant every worker a full `D918_SLAB_SIZE` slab.
+//   remaining staging capacity cannot grant every worker a full `d918_slab_for_workers` slab
+//   (`768` for `W=7..=8`, `1024` for `W<=6`).
 //
 // Bucket-overlap (`b0` concurrent with `b1`) remains unsafe and disabled:
 // - `title+0x4E93BD0` (`FN_BUCKET_APPEND`, `title+0x4E93C39` -> `title+0x4E940B5`) recursively appends
@@ -70,7 +71,7 @@ const WORKER_FOLLOWUP_SPIN_ITERS: u32 = 6144;
 const WORKER_IDLE_SPIN_ITERS: u32 = 256;
 const MIN_SLICE_ITEMS: u32 = 96;
 const MIN_CHUNK_SIZE: u32 = 16;
-const DEFAULT_CHUNK_SIZE: u32 = 24;
+const DEFAULT_CHUNK_SIZE: u32 = 48;
 const MAX_CHUNK_SIZE: u32 = 96;
 // Sized so a chunk never hits the per-worker `FN_D918_CAP` ceiling
 // mid-chunk (the root cause of the coastal condo `STATE R <-> M` / `OVER`
@@ -78,6 +79,10 @@ const MAX_CHUNK_SIZE: u32 = 96;
 // boundaries (`stub_slice_bounds` / `stub_chunk_next`), never inside
 // `stub_prefetch` (refilling at `0x0326_26FF` repeatedly evicted `0x1d..92700-96500`).
 const D918_SLAB_SIZE: u32 = 1024;
+// Wide pools (`W=7..=8`) use a `768`-slot initial slab so `8 * 768 = 6144` fits on
+// `cap_d918 = 8192` with `pre_used >= 1` while keeping `2x` `D918_REFILL_HEADROOM` (`384`)
+// and `~1,750` shared dynamic refill slots.
+const D918_SLAB_SIZE_WIDE: u32 = 768;
 const D918_MID_SLAB_SIZE: u32 = 512;
 const D918_TAIL_SLAB_SIZE: u32 = 256;
 const D918_MID_THRESHOLD: u32 = 4096;
@@ -264,6 +269,9 @@ const _: () = assert!(OFF_CHUNK_TOTAL / 64 != OFF_CHUNK_NEXT / 64);
 const _: () = assert!(OFF_D918_GLOBAL_CAP / 64 != OFF_D918_NEXT / 64);
 const _: () = assert!(OFF_CHUNK_NEXT / 64 != OFF_D918_NEXT / 64);
 const _: () = assert!(OFF_CHUNK_TOTAL / 64 == OFF_D918_GLOBAL_CAP / 64);
+const _: () = assert!(D918_SLAB_SIZE_WIDE >= 2 * D918_REFILL_HEADROOM);
+const _: () = assert!(D918_REFILL_HEADROOM >= DEFAULT_CHUNK_SIZE * 8);
+const _: () = assert!(DEFAULT_CHUNK_SIZE <= MAX_CHUNK_SIZE && MAX_CHUNK_SIZE <= 127);
 /// Conservative span covering the entire build 1.0.2.1 PE image (`SizeOfImage = 0xB06_D000`)
 /// for RIP-relative `disp32` reach verification when placing `CODE_SLAB` in `stub_slab`.
 const IMAGE_REL32_SPAN: usize = 0x1000_0000;
@@ -481,7 +489,7 @@ fn configured_workers() -> usize {
 }
 
 /// Resolves the dynamic chunk-steal size from optional `LARP_P78_CHUNK`
-/// (`16..=96`, default `24`), clamped to keep `D918_REFILL_HEADROOM` (`384`)
+/// (`16..=96`, default `48`), clamped to keep `D918_REFILL_HEADROOM` (`384`)
 /// strictly safe mid-chunk against per-worker `FN_D918_CAP`.
 fn resolve_configured_chunk(raw_env: Option<&str>) -> u32 {
     let max_safe = MAX_CHUNK_SIZE.min(D918_HEADROOM_MAX_CHUNK.max(MIN_CHUNK_SIZE));
@@ -518,9 +526,21 @@ const fn next_dispatch_seq(prev_word: u32) -> u32 {
     if next == 0 { 1 } else { next }
 }
 
+/// Returns the initial per-worker `d918` staging slab size (`768` for `W=7..=8`,
+/// `1024` for `W<=6`) so wide pools unlock `W=8` on `cap_d918 = 8192` while
+/// preserving `2x` `D918_REFILL_HEADROOM` (`384`) per worker.
+#[inline]
+const fn d918_slab_for_workers(active_workers: usize) -> u32 {
+    if active_workers > DEFAULT_HIGH_CORE_WORKERS {
+        D918_SLAB_SIZE_WIDE
+    } else {
+        D918_SLAB_SIZE
+    }
+}
+
 /// Selects the active slice-worker count for one bucket dispatch, falling back
 /// gracefully `8 -> 6 -> 4 -> None (serial)` when staging headroom is tighter than
-/// `configured_workers * D918_SLAB_SIZE` (or `647e` / `644c` floors).
+/// `active_workers * d918_slab_for_workers(active_workers)` (or `647e` / `644c` floors).
 #[inline]
 const fn choose_active_workers_for_budget(
     configured: usize,
@@ -530,30 +550,59 @@ const fn choose_active_workers_for_budget(
     avail_644c: u32,
 ) -> Option<usize> {
     let c = configured as u32;
+    let c_d918 = d918_slab_for_workers(configured);
     if configured >= 2
-        && avail_d918 >= c * D918_SLAB_SIZE
+        && avail_d918 >= c * c_d918
         && avail_647e >= c * 256
         && (cap_644c == 0 || avail_644c >= c * 32)
     {
         return Some(configured);
     }
     let mid = DEFAULT_HIGH_CORE_WORKERS as u32;
+    let mid_d918 = d918_slab_for_workers(DEFAULT_HIGH_CORE_WORKERS);
     if configured > DEFAULT_HIGH_CORE_WORKERS
-        && avail_d918 >= mid * D918_SLAB_SIZE
+        && avail_d918 >= mid * mid_d918
         && avail_647e >= mid * 256
         && (cap_644c == 0 || avail_644c >= mid * 32)
     {
         return Some(DEFAULT_HIGH_CORE_WORKERS);
     }
     let fb = FALLBACK_WORKERS as u32;
+    let fb_d918 = d918_slab_for_workers(FALLBACK_WORKERS);
     if configured > FALLBACK_WORKERS
-        && avail_d918 >= fb * D918_SLAB_SIZE
+        && avail_d918 >= fb * fb_d918
         && avail_647e >= fb * 256
         && (cap_644c == 0 || avail_644c >= fb * 32)
     {
         return Some(FALLBACK_WORKERS);
     }
     None
+}
+
+/// Computes disjoint contiguous initial `[start, end)` `d918` staging slabs of
+/// `slab_size` (`d918_slab_for_workers(active_workers)`) across `active_workers`,
+/// returning `(starts, ends, next_cursor)` where `next_cursor <= d918_slice_cap`
+/// begins the shared tapered dynamic refill pool.
+#[inline]
+fn compute_d918_initial_ranges(
+    active_workers: usize,
+    cur_d918: u16,
+    d918_slice_cap: u32,
+    slab_size: u32,
+) -> ([u16; MAX_WORKERS], [u32; MAX_WORKERS], u32) {
+    let mut starts = [0u16; MAX_WORKERS];
+    let mut ends = [0u32; MAX_WORKERS];
+    let mut cursor = u32::from(cur_d918);
+    let count = active_workers.min(MAX_WORKERS);
+    for w in 0..count {
+        let s = cursor;
+        let e = s.saturating_add(slab_size).min(d918_slice_cap);
+        debug_assert!(s <= u32::from(u16::MAX));
+        starts[w] = s as u16;
+        ends[w] = e;
+        cursor = e;
+    }
+    (starts, ends, cursor)
 }
 
 /// Computes disjoint contiguous `[start, end)` partition ranges for `647e` and
@@ -2735,12 +2784,13 @@ unsafe fn setup_worker_partitions(
     cap_d918: u32,
     cap_647e: u32,
     cap_644c: u32,
-) -> Option<(usize, u32, [u16; MAX_WORKERS], [u32; MAX_WORKERS])> {
+) -> Option<(usize, u32, [u16; MAX_WORKERS], [u16; MAX_WORKERS], [u32; MAX_WORKERS])> {
     let cur_d918 = unsafe { ((base + BSS_D918) as *const u16).read() };
     let cur_647e = unsafe { ((base + BSS_647E) as *const u16).read() };
     let cur_644c = unsafe { ((base + BSS_644C) as *const u32).read() };
 
-    let avail_d918 = cap_d918.saturating_sub(u32::from(cur_d918));
+    let d918_slice_cap = cap_d918.min(u32::from(u16::MAX));
+    let avail_d918 = d918_slice_cap.saturating_sub(u32::from(cur_d918));
     let avail_647e = cap_647e.saturating_sub(u32::from(cur_647e));
     let avail_644c = cap_644c.saturating_sub(cur_644c);
 
@@ -2752,10 +2802,14 @@ unsafe fn setup_worker_partitions(
         avail_644c,
     )?;
 
-    // Active slice workers dynamically pull tapered CAS-clamped `d918` slabs on chunk boundaries.
-    let d918_slice_cap = cap_d918.min(u32::from(u16::MAX));
+    // Pre-grant each active worker an initial contiguous `d918` slab sized for the
+    // active pool (`768` for `W=7..=8`, `1024` for `W<=6`), leaving remaining slots
+    // above `d918_next_init` in the shared tapered CAS-clamped refill pool.
+    let init_d918_slab = d918_slab_for_workers(active_workers);
+    let (d918_starts, d918_ends, d918_next_init) =
+        compute_d918_initial_ranges(active_workers, cur_d918, d918_slice_cap, init_d918_slab);
     unsafe {
-        (shared_data_addr(OFF_D918_NEXT) as *mut u32).write(u32::from(cur_d918));
+        (shared_data_addr(OFF_D918_NEXT) as *mut u32).write(d918_next_init);
         (shared_data_addr(OFF_D918_GLOBAL_CAP) as *mut u32).write(d918_slice_cap);
     }
 
@@ -2764,15 +2818,15 @@ unsafe fn setup_worker_partitions(
 
     for w in 0..active_workers {
         unsafe {
-            (worker_data_addr(w, OFF_D918) as *mut u16).write(0);
-            (worker_data_addr(w, OFF_D918_CAP) as *mut u32).write(0);
+            (worker_data_addr(w, OFF_D918) as *mut u16).write(d918_starts[w]);
+            (worker_data_addr(w, OFF_D918_CAP) as *mut u32).write(d918_ends[w]);
             (worker_data_addr(w, OFF_647E) as *mut u16).write(c647e_starts[w]);
             (worker_data_addr(w, OFF_647E_CAP) as *mut u32).write(c647e_ends[w]);
             (worker_data_addr(w, OFF_644C) as *mut u32).write(c644c_starts[w]);
             (worker_data_addr(w, OFF_644C_CAP) as *mut u32).write(c644c_ends[w]);
         }
     }
-    Some((active_workers, d918_slice_cap, c647e_starts, c644c_starts))
+    Some((active_workers, d918_slice_cap, d918_starts, c647e_starts, c644c_starts))
 }
 
 #[inline]
@@ -2780,6 +2834,7 @@ unsafe fn merge_worker_partitions(
     base: usize,
     active_workers: usize,
     d918_slice_cap: u32,
+    d918_starts: &[u16; MAX_WORKERS],
     c647e_starts: &[u16; MAX_WORKERS],
     c644c_starts: &[u32; MAX_WORKERS],
 ) {
@@ -2792,7 +2847,7 @@ unsafe fn merge_worker_partitions(
         unsafe {
             let d = (worker_data_addr(w, OFF_D918) as *const u16).read();
             let d_clamped = u32::from(d).min(d918_slice_cap) as u16;
-            if d_clamped > max_d918 {
+            if d > d918_starts[w] && d_clamped > max_d918 {
                 max_d918 = d_clamped;
             }
             let e = (worker_data_addr(w, OFF_647E) as *const u16).read();
@@ -3031,7 +3086,7 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         (f_d918(), f_647e(), ((base + BSS_6448) as *const u32).read())
     };
 
-    let Some((active_workers, d918_slice_cap, c647e_starts, c644c_starts)) =
+    let Some((active_workers, d918_slice_cap, d918_starts, c647e_starts, c644c_starts)) =
         (unsafe { setup_worker_partitions(base, target_workers, cap_d918, cap_647e, cap_644c) })
     else {
         #[cfg(feature = "tracy")]
@@ -3135,7 +3190,14 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         #[cfg(feature = "tracy")]
         let _mz = larp_tracy::zone!("p78: merge_partitions");
         unsafe {
-            merge_worker_partitions(base, active_workers, d918_slice_cap, &c647e_starts, &c644c_starts);
+            merge_worker_partitions(
+                base,
+                active_workers,
+                d918_slice_cap,
+                &d918_starts,
+                &c647e_starts,
+                &c644c_starts,
+            );
         }
     }
     if want_cursors {
@@ -3586,9 +3648,9 @@ mod tests {
 
     #[test]
     fn chunk_size_clamps_to_safe_d918_headroom_range() {
-        assert_eq!(resolve_configured_chunk(None), 24);
-        assert_eq!(resolve_configured_chunk(Some("0")), 24);
-        assert_eq!(resolve_configured_chunk(Some("bogus")), 24);
+        assert_eq!(resolve_configured_chunk(None), 48);
+        assert_eq!(resolve_configured_chunk(Some("0")), 48);
+        assert_eq!(resolve_configured_chunk(Some("bogus")), 48);
         assert_eq!(resolve_configured_chunk(Some("1")), 16);
         assert_eq!(resolve_configured_chunk(Some("8")), 16);
         assert_eq!(resolve_configured_chunk(Some("16")), 16);
@@ -3599,6 +3661,7 @@ mod tests {
         assert_eq!(resolve_configured_chunk(Some("128")), 96);
         assert_eq!(resolve_configured_chunk(Some("999999")), 96);
         assert!(MAX_CHUNK_SIZE * D918_SAFE_SLOTS_PER_ENTITY <= D918_REFILL_HEADROOM);
+        assert!(DEFAULT_CHUNK_SIZE * 8 <= D918_REFILL_HEADROOM);
         assert!(MAX_CHUNK_SIZE <= 127, "add eax, imm8 requires chunk <= 127");
     }
 
@@ -3734,26 +3797,35 @@ mod tests {
 
     #[test]
     fn d918_budget_fallback_8_to_6_to_4_to_serial_and_partition_parity() {
-        // 8-worker configured: 8192 -> 8, 7000 -> graceful 6, 6144 -> 6, 5000 -> 4, 4096 -> 4, 4095 -> None.
+        assert_eq!(d918_slab_for_workers(4), 1024);
+        assert_eq!(d918_slab_for_workers(6), 1024);
+        assert_eq!(d918_slab_for_workers(7), 768);
+        assert_eq!(d918_slab_for_workers(8), 768);
+        assert!(D918_SLAB_SIZE_WIDE >= 2 * D918_REFILL_HEADROOM);
+
+        // 8-worker configured uses 768-slot initial slabs (`8 * 768 = 6144`):
+        // 7900 (`cap=8192` minus `pre_used=292`) -> 8, 6144 -> 8, 6143 -> 4, 4096 -> 4, 4095 -> None.
         assert_eq!(choose_active_workers_for_budget(8, 8192, 8 * 256, 1024, 8 * 32), Some(8));
-        assert_eq!(choose_active_workers_for_budget(8, 7000, 8 * 256, 1024, 8 * 32), Some(6));
-        assert_eq!(choose_active_workers_for_budget(8, 6144, 8 * 256, 1024, 8 * 32), Some(6));
+        assert_eq!(choose_active_workers_for_budget(8, 7900, 8 * 256, 1024, 8 * 32), Some(8));
+        assert_eq!(choose_active_workers_for_budget(8, 6144, 8 * 256, 1024, 8 * 32), Some(8));
+        assert_eq!(choose_active_workers_for_budget(8, 6143, 8 * 256, 1024, 8 * 32), Some(4));
         assert_eq!(choose_active_workers_for_budget(8, 5000, 8 * 256, 1024, 8 * 32), Some(4));
         assert_eq!(choose_active_workers_for_budget(8, 4096, 8 * 256, 1024, 8 * 32), Some(4));
         assert_eq!(choose_active_workers_for_budget(8, 4095, 8 * 256, 1024, 8 * 32), None);
         // Tight `647e` or `644c` for 8 steps down 8 -> 6 -> 4 -> None.
-        assert_eq!(choose_active_workers_for_budget(8, 16384, 7 * 256, 0, 0), Some(6));
-        assert_eq!(choose_active_workers_for_budget(8, 16384, 5 * 256, 0, 0), Some(4));
-        assert_eq!(choose_active_workers_for_budget(8, 16384, 3 * 256, 0, 0), None);
-        assert_eq!(choose_active_workers_for_budget(8, 16384, 4096, 512, 7 * 32), Some(6));
-        assert_eq!(choose_active_workers_for_budget(8, 16384, 4096, 512, 5 * 32), Some(4));
-        assert_eq!(choose_active_workers_for_budget(8, 16384, 4096, 512, 3 * 32), None);
-        // 7-worker configured falls back 7 -> 6 -> 4 -> None.
-        assert_eq!(choose_active_workers_for_budget(7, 7168, 4096, 0, 0), Some(7));
-        assert_eq!(choose_active_workers_for_budget(7, 6500, 4096, 0, 0), Some(6));
-        assert_eq!(choose_active_workers_for_budget(7, 5000, 4096, 0, 0), Some(4));
-        // 6-worker configured: 6144 -> 6, 5000 -> 4, 4095 -> None.
+        assert_eq!(choose_active_workers_for_budget(8, 7900, 7 * 256, 0, 0), Some(6));
+        assert_eq!(choose_active_workers_for_budget(8, 7900, 5 * 256, 0, 0), Some(4));
+        assert_eq!(choose_active_workers_for_budget(8, 7900, 3 * 256, 0, 0), None);
+        assert_eq!(choose_active_workers_for_budget(8, 7900, 4096, 512, 7 * 32), Some(6));
+        assert_eq!(choose_active_workers_for_budget(8, 7900, 4096, 512, 5 * 32), Some(4));
+        assert_eq!(choose_active_workers_for_budget(8, 7900, 4096, 512, 3 * 32), None);
+        // 7-worker configured uses 768-slot slabs (`7 * 768 = 5376`) and falls back 7 -> 4 -> None.
+        assert_eq!(choose_active_workers_for_budget(7, 5376, 4096, 0, 0), Some(7));
+        assert_eq!(choose_active_workers_for_budget(7, 5375, 4096, 0, 0), Some(4));
+        assert_eq!(choose_active_workers_for_budget(7, 4095, 4096, 0, 0), None);
+        // 6-worker configured: 6144 -> 6, 6143 -> 4, 4096 -> 4, 4095 -> None.
         assert_eq!(choose_active_workers_for_budget(6, 6144, 6 * 256, 1024, 6 * 32), Some(6));
+        assert_eq!(choose_active_workers_for_budget(6, 6143, 6 * 256, 1024, 6 * 32), Some(4));
         assert_eq!(choose_active_workers_for_budget(6, 5000, 6 * 256, 1024, 6 * 32), Some(4));
         assert_eq!(choose_active_workers_for_budget(6, 4096, 6 * 256, 1024, 6 * 32), Some(4));
         assert_eq!(choose_active_workers_for_budget(6, 4095, 6 * 256, 1024, 6 * 32), None);
@@ -3761,8 +3833,28 @@ mod tests {
         assert_eq!(choose_active_workers_for_budget(4, 5000, 4096, 0, 0), Some(4));
         assert_eq!(choose_active_workers_for_budget(4, 4095, 4096, 0, 0), None);
 
-        // Verify disjoint, contiguous, exact-ceiling partitions for 4, 6, and 8 active workers.
+        // Verify disjoint, contiguous initial `d918` slabs and exact-ceiling `647e`/`644c`
+        // partitions for 4, 6, and 8 active workers (zero overlap with dynamic refill pool).
         for active in [FALLBACK_WORKERS, DEFAULT_HIGH_CORE_WORKERS, MAX_WORKERS] {
+            let slab = d918_slab_for_workers(active);
+            let (ds, de, dnext) = compute_d918_initial_ranges(active, 292, 8192, slab);
+            assert_eq!(ds[0], 292);
+            for w in 0..active {
+                assert_eq!(de[w] - u32::from(ds[w]), slab);
+                assert!(de[w] - u32::from(ds[w]) >= 2 * D918_REFILL_HEADROOM);
+                if w + 1 < active {
+                    assert_eq!(de[w], u32::from(ds[w + 1]));
+                } else {
+                    assert_eq!(de[w], dnext);
+                }
+            }
+            assert_eq!(dnext, 292 + (active as u32) * slab);
+            assert!(dnext <= 8192);
+            for w in active..MAX_WORKERS {
+                assert_eq!(ds[w], 0);
+                assert_eq!(de[w], 0);
+            }
+
             let (es, ee, cs, ce) = compute_partition_ranges(active, 17, 4099, 101, 2003);
             assert_eq!(es[0], 17);
             assert_eq!(cs[0], 101);
@@ -3783,6 +3875,14 @@ mod tests {
                 assert_eq!(cs[w], 0);
                 assert_eq!(ce[w], 0);
             }
+        }
+        // Exact-fit `W=8` boundary (`cur_d918=2048, cap=8192`): zero dynamic remainder, still disjoint.
+        let (ds, de, dnext) = compute_d918_initial_ranges(8, 2048, 8192, D918_SLAB_SIZE_WIDE);
+        assert_eq!(ds[0], 2048);
+        assert_eq!(de[7], 8192);
+        assert_eq!(dnext, 8192);
+        for w in 0..7 {
+            assert_eq!(de[w], u32::from(ds[w + 1]));
         }
     }
 
