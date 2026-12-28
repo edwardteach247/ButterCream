@@ -6707,7 +6707,7 @@ impl State {
         set(roots, slot, Root::Table(handle));
     }
 
-    #[inline(always)]
+    #[inline]
     fn apply_table_binding(
         &mut self,
         c: usize,
@@ -8954,7 +8954,7 @@ impl State {
         self.bind_heap_table_zeros(list, param, compute)
     }
 
-    #[inline(always)]
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     fn bind_stage_user_data(
         &mut self,
@@ -15981,6 +15981,205 @@ impl State {
         }
     }
 
+    #[inline(always)]
+    fn seen_ready_of_slot(
+        s: SeenSlot,
+        kind: ResourceType,
+        texture: bool,
+        list_epoch: u16,
+        buf_epoch: u16,
+        tex_epoch: u16,
+        obj_epoch: u16,
+    ) -> Option<Lasts> {
+        if texture {
+            if kind != ResourceType::Srv {
+                return None;
+            }
+            if (s.list_gen & (LIST_EPOCH_MASK | LIST_TEX_PERM)) == (list_epoch | LIST_TEX_PERM) {
+                return Some(Lasts::List);
+            }
+            (s.aux_gen == tex_epoch).then_some(Lasts::Counts)
+        } else if kind == ResourceType::Uav {
+            if (s.list_gen & (LIST_EPOCH_MASK | LIST_OWNED_WRITE)) == (list_epoch | LIST_OWNED_WRITE) {
+                return Some(Lasts::List);
+            }
+            ((s.buf_gen & (BUF_EPOCH_MASK | BUF_WRITE)) == (buf_epoch | BUF_WRITE))
+                .then_some(Lasts::Counts)
+        } else {
+            if (s.list_gen & (LIST_EPOCH_MASK | LIST_OWNED_READ)) == (list_epoch | LIST_OWNED_READ) {
+                return Some(Lasts::List);
+            }
+            if s.aux_gen == obj_epoch {
+                return Some(Lasts::Opening);
+            }
+            ((s.buf_gen & (BUF_EPOCH_MASK | BUF_READ)) == (buf_epoch | BUF_READ))
+                .then_some(Lasts::Counts)
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_seen_named_and_ready(
+        slot: &mut SeenSlot,
+        live_epoch: u16,
+        list_epoch: u16,
+        buf_epoch: u16,
+        tex_epoch: u16,
+        obj_epoch: u16,
+        texture: bool,
+        steady: Option<Steady>,
+    ) {
+        let live_gen = live_epoch | if texture { LIVE_TEX_BIT } else { 0 };
+        // Zero all readiness epochs whenever `n` is named in a fresh `live` serial
+        // so stale `aux_gen`/`list_gen`/`buf_gen` values from a prior `live` can never alias.
+        let (list_gen, buf_gen, aux_gen) = match steady {
+            None => (0, 0, 0),
+            Some(Steady::Held { writes }) => {
+                (list_epoch | LIST_OWNED_READ | if writes { LIST_OWNED_WRITE } else { 0 }, 0, 0)
+            }
+            Some(Steady::Object) => (0, 0, obj_epoch),
+            Some(Steady::Read) => (0, buf_epoch | BUF_READ, 0),
+            Some(Steady::Any) => (0, buf_epoch | BUF_READ | BUF_WRITE, if texture { tex_epoch } else { 0 }),
+            Some(Steady::Texture) => (0, 0, tex_epoch),
+            Some(Steady::ListTexture) => (list_epoch | LIST_TEX_PERM, 0, 0),
+        };
+        *slot = SeenSlot { live_gen, list_gen, buf_gen, aux_gen };
+    }
+
+    #[inline(always)]
+    fn write_seen_made_ready(
+        slot: &mut SeenSlot,
+        list_epoch: u16,
+        buf_epoch: u16,
+        tex_epoch: u16,
+        obj_epoch: u16,
+        steady: Steady,
+    ) {
+        match steady {
+            Steady::Held { writes } => {
+                let flags = LIST_OWNED_READ | if writes { LIST_OWNED_WRITE } else { 0 };
+                let prev = if (slot.list_gen & LIST_EPOCH_MASK) == list_epoch { slot.list_gen } else { list_epoch };
+                slot.list_gen = prev | flags;
+            }
+            Steady::Object => {
+                slot.aux_gen = obj_epoch;
+            }
+            Steady::Read => {
+                let prev = if (slot.buf_gen & BUF_EPOCH_MASK) == buf_epoch { slot.buf_gen } else { buf_epoch };
+                slot.buf_gen = prev | BUF_READ;
+            }
+            Steady::Any => {
+                slot.buf_gen = buf_epoch | BUF_READ | BUF_WRITE;
+                if (slot.live_gen & LIVE_TEX_BIT) != 0 {
+                    slot.aux_gen = tex_epoch;
+                }
+            }
+            Steady::Texture => {
+                slot.aux_gen = tex_epoch;
+            }
+            Steady::ListTexture => {
+                let prev = if (slot.list_gen & LIST_EPOCH_MASK) == list_epoch { slot.list_gen } else { list_epoch };
+                slot.list_gen = prev | LIST_TEX_PERM;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn steady_allows_ready(steady: Steady, texture: bool, kind: ResourceType) -> Option<Lasts> {
+        // Branchless 4-bit mask:
+        //   bit 0: !texture && kind != Uav
+        //   bit 1: !texture && kind == Uav
+        //   bit 2:  texture && kind == Srv
+        //   bit 3:  texture && kind != Srv
+        let tex = u8::from(texture);
+        let sub = (tex & u8::from(kind != ResourceType::Srv))
+            | ((tex ^ 1) & u8::from(kind == ResourceType::Uav));
+        let case_bit = 1u8 << ((tex << 1) | sub);
+        let allow_mask = match steady {
+            Steady::Any => 0b0111u8,
+            Steady::Texture | Steady::ListTexture => 0b0100u8,
+            Steady::Held { writes } => 0b0001u8 | (u8::from(writes) << 1),
+            Steady::Object | Steady::Read => 0b0001u8,
+        };
+        ((allow_mask & case_bit) != 0).then(|| steady.lasts())
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn finish_staged_body(
+        list: &HostList,
+        stores: bool,
+        kind: ResourceType,
+        read: bool,
+        taken: &crate::descriptor::stage::Taken,
+        was_named: bool,
+        is_numbered: bool,
+        cast_use_dirty: &mut bool,
+        cast_use: &mut CastUse,
+        fed_held_list: &mut u64,
+        #[cfg(not(feature = "diagnostics"))] readable_cache: &mut ReadableL1Cache,
+        touched_counts: Option<&mut bool>,
+    ) -> (Entry, bool, bool, Option<Steady>) {
+        use crate::descriptor::stage::Found;
+        #[cfg(feature = "diagnostics")]
+        use crate::descriptor::host::drawstat;
+        if let Some(t) = touched_counts {
+            *t = true;
+        }
+        #[cfg(feature = "diagnostics")]
+        let why = taken.why();
+        #[cfg(not(feature = "diagnostics"))]
+        let why = 0;
+        #[cfg(feature = "diagnostics")]
+        if read {
+            crate::nullviews::note(crate::nullviews::buffer_why(why), 0, 0, taken.view());
+        }
+        count_view(match (taken.made, taken.found) {
+            (true, _) => Sight::Made,
+            (false, Found::Table) => Sight::Table,
+            (false, Found::Carried) => Sight::Carried,
+            (false, Found::Fallback) => Sight::Fallback,
+        });
+        count_view(if was_named { Sight::Repeat } else { Sight::First });
+        let res = if read {
+            readable_staged(
+                list,
+                kind,
+                taken,
+                stores,
+                cast_use_dirty,
+                cast_use,
+                fed_held_list,
+                #[cfg(not(feature = "diagnostics"))]
+                readable_cache,
+            )
+        } else {
+            None
+        };
+        let uav_tex = read && kind == ResourceType::Uav && taken.has_texture();
+        let steady_to_store = if why == 0 { res } else { None };
+        let texture = taken.is_texture();
+        let ready = if is_numbered {
+            steady_to_store.and_then(|steady| Self::steady_allows_ready(steady, texture, kind))
+        } else {
+            None
+        };
+        #[cfg(feature = "diagnostics")]
+        {
+            drawstat::add(drawstat::LIST_STAGED, 1);
+            drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(kind == ResourceType::Cbv));
+        }
+        let entry = Entry {
+            word: taken.index(),
+            owed: ready.is_none(),
+            lasts: ready.unwrap_or(Lasts::Counts),
+            own: Own::None,
+            domain: taken.domain,
+            list_dynamic: false,
+        };
+        (entry, uav_tex, texture, steady_to_store)
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn list_entry(
@@ -15999,7 +16198,7 @@ impl State {
         use crate::descriptor::{ParsedRecord, stage};
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
-        let &ListEntryCtx { list, host, staged_here, .. } = ctx;
+        let &ListEntryCtx { list, host, staged_here, stores, .. } = ctx;
         let count = |_what: usize| {
             #[cfg(feature = "diagnostics")]
             drawstat::add(_what, 1);
@@ -16041,17 +16240,112 @@ impl State {
         crate::nullviews::clear();
         let cold_view = match parsed {
             ParsedRecord::Staged(r) if staged_here => {
-                // Direct inline quick lookup (zero closure instantiations and zero
-                // 64B `StageLookupCtx` copies): checks fast-skip flags (`OF_NOTHING`,
-                // `LIST_STEADY_TEX`, `FED_HELD_READ`) and `Seen` ONCE inline before
-                // falling back to `list_entry_finish_take`.
-                let mut known_seen: (u32, usize, u8) = (0, 0, 0);
-                let used_pre_tls = pre_tls.is_some();
-                let quick_res = match pre_tls {
-                    Some((q, kept_ptr)) => stage::QuickLookup::Hit(q, stage::QuickHint::Kept(kept_ptr)),
-                    None => stage::quick_lookup_ctx(r, stage_ctx),
-                };
-                let kept_hint = match quick_res {
+                // Path 1: `tls_peek_kept_for_raw` already validated non-null `kept_ptr`,
+                // no fast-skip flags, `domain`, and `numbered(q.index) == Some(q.pre_n)`.
+                // Check `Seen` and finish-take in place with a single 2-level `slot_mut` walk.
+                if let Some((q, kept_ptr)) = pre_tls {
+                    let n = q.pre_n as usize;
+                    debug_assert_eq!(stage_ctx.numbered(q.index), Some(n));
+                    let (live_epoch, list_epoch, buf_epoch, tex_epoch, obj_epoch) = (
+                        self.seen.live_epoch,
+                        self.seen.list_epoch,
+                        self.seen.buf_epoch,
+                        self.seen.tex_epoch,
+                        self.seen.obj_epoch,
+                    );
+                    let slot = self.seen.slot_mut(n);
+                    let s = *slot;
+                    let named = (s.live_gen & LIVE_EPOCH_MASK) == live_epoch;
+                    if !named {
+                        #[cfg(not(feature = "diagnostics"))]
+                        if !read {
+                            *slot = SeenSlot {
+                                live_gen: live_epoch | if q.texture { LIVE_TEX_BIT } else { 0 },
+                                list_gen: 0,
+                                buf_gen: 0,
+                                aux_gen: 0,
+                            };
+                            return Some(Entry {
+                                word: q.index,
+                                owed: true,
+                                lasts: Lasts::Counts,
+                                own: Own::None,
+                                domain: q.domain,
+                                list_dynamic: false,
+                            });
+                        }
+                    } else {
+                        let ready = Self::seen_ready_of_slot(
+                            s,
+                            kind,
+                            (s.live_gen & LIVE_TEX_BIT) != 0,
+                            list_epoch,
+                            buf_epoch,
+                            tex_epoch,
+                            obj_epoch,
+                        );
+                        if ready.is_some() || !read {
+                            #[cfg(feature = "diagnostics")]
+                            self.repeat_checked(list, r, read && !q.texture);
+                            count_view(Sight::Table);
+                            count_view(Sight::Repeat);
+                            count(staged_kind);
+                            as_constants();
+                            return Some(Entry {
+                                word: q.index,
+                                owed: ready.is_none(),
+                                lasts: ready.unwrap_or(Lasts::Counts),
+                                own: Own::None,
+                                domain: q.domain,
+                                list_dynamic: false,
+                            });
+                        }
+                    }
+                    let taken = stage::take_kept_hint_fast(kept_ptr, q.domain, stage_ctx);
+                    debug_assert_eq!(taken.index(), q.index);
+                    let (entry, uav_tex, texture, steady_to_store) = Self::finish_staged_body(
+                        list,
+                        stores,
+                        kind,
+                        read,
+                        &taken,
+                        named,
+                        true,
+                        &mut self.cast_use_dirty,
+                        &mut self.cast_use,
+                        &mut self.fed_held_list,
+                        #[cfg(not(feature = "diagnostics"))]
+                        &mut self.readable_cache,
+                        touched_counts,
+                    );
+                    if uav_tex {
+                        self.seen.textures_now(list);
+                        if !named {
+                            self.seen.mark_named_and_ready(n, texture, steady_to_store);
+                        } else if let Some(steady) = steady_to_store {
+                            self.seen.made_ready_fast(n, steady);
+                        }
+                    } else if !named {
+                        Self::write_seen_named_and_ready(
+                            slot,
+                            live_epoch,
+                            list_epoch,
+                            buf_epoch,
+                            tex_epoch,
+                            obj_epoch,
+                            texture,
+                            steady_to_store,
+                        );
+                    } else if let Some(steady) = steady_to_store {
+                        Self::write_seen_made_ready(slot, list_epoch, buf_epoch, tex_epoch, obj_epoch, steady);
+                    }
+                    return Some(entry);
+                }
+                // Path 2: inline `quick_lookup_ctx` + inline `finish_take_hint_fast` for
+                // `Kept` / verified `TableEntry` / `PlacedEntry`; only the `None` miss
+                // falls into `#[cold] #[inline(never)] list_entry_take_cold` (zero 160 B
+                // `Got` buffer on the hot path, and `kept` is dropped from the staged arm).
+                match stage::quick_lookup_ctx(r, stage_ctx) {
                     stage::QuickLookup::Hit(q, hint) => {
                         #[cfg(not(feature = "diagnostics"))]
                         {
@@ -16073,10 +16367,7 @@ impl State {
                                 });
                             }
                         }
-                        // Overlap `Kept` CL0 fetch with the 2-level `Seen::pages` probe for
-                        // `STAGE_TLS` (`Kept`) hits (`TableEntry`/`PlacedEntry` already prefetched
-                        // inside `quick_lookup*_ctx`).
-                        if read && !used_pre_tls {
+                        if read {
                             match hint {
                                 stage::QuickHint::Kept(k)
                                 | stage::QuickHint::TableEntry { kept: k, .. }
@@ -16085,16 +16376,28 @@ impl State {
                             }
                         }
                         if let Some(n) = stage_ctx.numbered(q.index) {
-                            let (named, ready) = self.seen.named_and_ready(n, kind);
+                            let (live_epoch, list_epoch, buf_epoch, tex_epoch, obj_epoch) = (
+                                self.seen.live_epoch,
+                                self.seen.list_epoch,
+                                self.seen.buf_epoch,
+                                self.seen.tex_epoch,
+                                self.seen.obj_epoch,
+                            );
+                            let slot = self.seen.slot_mut(n);
+                            let s = *slot;
+                            let named = (s.live_gen & LIVE_EPOCH_MASK) == live_epoch;
                             if !named {
                                 #[cfg(not(feature = "diagnostics"))]
                                 if !read {
-                                    // Unread first-sight staged slot: already staged & live, so mark
-                                    // `named` directly without chasing cold `Kept` L3 cache lines.
                                     if !matches!(hint, stage::QuickHint::Kept(_)) {
                                         stage_ctx.cache_quick_hint(&hint);
                                     }
-                                    self.seen.mark_named(n, q.texture);
+                                    *slot = SeenSlot {
+                                        live_gen: live_epoch | if q.texture { LIVE_TEX_BIT } else { 0 },
+                                        list_gen: 0,
+                                        buf_gen: 0,
+                                        aux_gen: 0,
+                                    };
                                     return Some(Entry {
                                         word: q.index,
                                         owed: true,
@@ -16104,43 +16407,144 @@ impl State {
                                         list_dynamic: false,
                                     });
                                 }
-                            } else if ready.is_some() || !read {
-                                if !matches!(hint, stage::QuickHint::Kept(_)) {
-                                    stage_ctx.cache_quick_hint(&hint);
+                            } else {
+                                let ready = Self::seen_ready_of_slot(
+                                    s,
+                                    kind,
+                                    (s.live_gen & LIVE_TEX_BIT) != 0,
+                                    list_epoch,
+                                    buf_epoch,
+                                    tex_epoch,
+                                    obj_epoch,
+                                );
+                                if ready.is_some() || !read {
+                                    if !matches!(hint, stage::QuickHint::Kept(_)) {
+                                        stage_ctx.cache_quick_hint(&hint);
+                                    }
+                                    #[cfg(feature = "diagnostics")]
+                                    self.repeat_checked(list, r, read && !q.texture);
+                                    count_view(if q.carried { Sight::Carried } else { Sight::Table });
+                                    count_view(Sight::Repeat);
+                                    count(staged_kind);
+                                    as_constants();
+                                    return Some(Entry {
+                                        word: q.index,
+                                        owed: ready.is_none(),
+                                        lasts: ready.unwrap_or(Lasts::Counts),
+                                        own: Own::None,
+                                        domain: q.domain,
+                                        list_dynamic: false,
+                                    });
                                 }
-                                #[cfg(feature = "diagnostics")]
-                                self.repeat_checked(list, r, read && !q.texture);
-                                count_view(if q.carried { Sight::Carried } else { Sight::Table });
-                                count_view(Sight::Repeat);
-                                count(staged_kind);
-                                as_constants();
-                                let lasts = ready.unwrap_or(Lasts::Counts);
-                                return Some(Entry {
-                                    word: q.index,
-                                    owed: ready.is_none(),
-                                    lasts,
-                                    own: Own::None,
-                                    domain: q.domain,
-                                    list_dynamic: false,
-                                });
                             }
-                            known_seen = (q.index, n, if named { 2 } else { 1 });
+                            let (taken, deferred_tls) = match stage::finish_take_hint_fast(r, stage_ctx, &hint) {
+                                Some(pair) => pair,
+                                None => {
+                                    return self.list_entry_take_cold(
+                                        ctx,
+                                        r,
+                                        kind,
+                                        read,
+                                        kept,
+                                        stage_ctx,
+                                        (q.index, n, if named { 2 } else { 1 }),
+                                        touched_counts,
+                                    );
+                                }
+                            };
+                            debug_assert_eq!(taken.index(), q.index);
+                            let (entry, uav_tex, texture, steady_to_store) = Self::finish_staged_body(
+                                list,
+                                stores,
+                                kind,
+                                read,
+                                &taken,
+                                named,
+                                true,
+                                &mut self.cast_use_dirty,
+                                &mut self.cast_use,
+                                &mut self.fed_held_list,
+                                #[cfg(not(feature = "diagnostics"))]
+                                &mut self.readable_cache,
+                                touched_counts,
+                            );
+                            if uav_tex {
+                                self.seen.textures_now(list);
+                                if !named {
+                                    self.seen.mark_named_and_ready(n, texture, steady_to_store);
+                                } else if let Some(steady) = steady_to_store {
+                                    self.seen.made_ready_fast(n, steady);
+                                }
+                            } else if !named {
+                                Self::write_seen_named_and_ready(
+                                    slot,
+                                    live_epoch,
+                                    list_epoch,
+                                    buf_epoch,
+                                    tex_epoch,
+                                    obj_epoch,
+                                    texture,
+                                    steady_to_store,
+                                );
+                            } else if let Some(steady) = steady_to_store {
+                                Self::write_seen_made_ready(slot, list_epoch, buf_epoch, tex_epoch, obj_epoch, steady);
+                            }
+                            if let Some(d) = deferred_tls {
+                                stage_ctx.commit_deferred_tls(d);
+                            }
+                            return Some(entry);
                         }
-                        hint
+                        let (taken, deferred_tls) = match stage::finish_take_hint_fast(r, stage_ctx, &hint) {
+                            Some(pair) => pair,
+                            None => {
+                                return self.list_entry_take_cold(
+                                    ctx,
+                                    r,
+                                    kind,
+                                    read,
+                                    kept,
+                                    stage_ctx,
+                                    (0, 0, 0),
+                                    touched_counts,
+                                );
+                            }
+                        };
+                        let (entry, uav_tex, _, _) = Self::finish_staged_body(
+                            list,
+                            stores,
+                            kind,
+                            read,
+                            &taken,
+                            false,
+                            false,
+                            &mut self.cast_use_dirty,
+                            &mut self.cast_use,
+                            &mut self.fed_held_list,
+                            #[cfg(not(feature = "diagnostics"))]
+                            &mut self.readable_cache,
+                            touched_counts,
+                        );
+                        if uav_tex {
+                            self.seen.textures_now(list);
+                        }
+                        if let Some(d) = deferred_tls {
+                            stage_ctx.commit_deferred_tls(d);
+                        }
+                        return Some(entry);
                     }
-                    stage::QuickLookup::Miss => stage::QuickHint::None,
-                };
-                return self.list_entry_finish_take(
-                    ctx,
-                    r,
-                    kind,
-                    read,
-                    kept,
-                    stage_ctx,
-                    &kept_hint,
-                    known_seen,
-                    touched_counts,
-                );
+                    stage::QuickLookup::Miss => {
+                        return self.list_entry_take_cold(
+                            ctx,
+                            r,
+                            kind,
+                            read,
+                            kept,
+                            stage_ctx,
+                            (0, 0, 0),
+                            touched_counts,
+                        );
+                    }
+                }
             }
             ParsedRecord::Staged(r) => {
                 let view = crate::descriptor::view_from_record(r);
@@ -16156,9 +16560,10 @@ impl State {
         self.list_entry_cold(ctx, &mut cold, cold_view)
     }
 
+    #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn list_entry_finish_take(
+    fn list_entry_take_cold(
         &mut self,
         ctx: &ListEntryCtx<'_>,
         r: &crate::descriptor::Record,
@@ -16166,50 +16571,37 @@ impl State {
         read: bool,
         kept: Option<(Own, u32)>,
         stage_ctx: &crate::descriptor::stage::StageLookupCtx,
-        kept_hint: &crate::descriptor::stage::QuickHint,
         known_seen: (u32, usize, u8),
-        mut touched_counts: Option<&mut bool>,
+        touched_counts: Option<&mut bool>,
     ) -> Option<Entry> {
-        use crate::descriptor::stage::{self, Found, Got};
+        use crate::descriptor::stage::{self, Got};
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let &ListEntryCtx { list, stores, .. } = ctx;
+        let mut taken_out = std::mem::MaybeUninit::<stage::Taken>::uninit();
         let mut cold_got = std::mem::MaybeUninit::<Got>::uninit();
-        let (staged, deferred_tls) =
-            stage::finish_take_staged_or_cold(r, self.live.as_live(), stage_ctx, kept_hint, &mut cold_got);
-        if let Some(taken) = staged {
+        if stage::finish_take_ctx_slow(r, self.live.as_live(), stage_ctx, &mut taken_out, &mut cold_got) {
+            // SAFETY: `finish_take_ctx_slow` initializes `taken_out` whenever it returns `true`.
+            let taken = unsafe { taken_out.assume_init() };
             #[cfg(not(feature = "diagnostics"))]
-            if read && matches!(kept_hint, stage::QuickHint::None) {
+            if read {
                 taken.prefetch_target();
             }
-            if let Some(t) = touched_counts.as_deref_mut() {
-                *t = true;
-            }
-            #[cfg(feature = "diagnostics")]
-            let why = taken.why();
-            #[cfg(not(feature = "diagnostics"))]
-            let why = 0;
-            #[cfg(feature = "diagnostics")]
-            if read {
-                crate::nullviews::note(crate::nullviews::buffer_why(why), 0, 0, taken.view());
-            }
             let index = taken.index();
-            count_view(match (taken.made, taken.found) {
-                (true, _) => Sight::Made,
-                (false, Found::Table) => Sight::Table,
-                (false, Found::Carried) => Sight::Carried,
-                (false, Found::Fallback) => Sight::Fallback,
-            });
             let (n, was_named) = if known_seen.2 != 0 && index == known_seen.0 {
-                let named = known_seen.2 == 2;
-                count_view(if named { Sight::Repeat } else { Sight::First });
-                (Some(known_seen.1), named)
+                (Some(known_seen.1), known_seen.2 == 2)
             } else if let Some(n) = stage_ctx.numbered(index) {
                 let (named, ready) = self.seen.named_and_ready(n, kind);
-                count_view(if named { Sight::Repeat } else { Sight::First });
                 if named && let Some(lasts) = ready {
-                    if let Some(d) = deferred_tls {
-                        stage_ctx.commit_deferred_tls(d);
+                    count_view(match (taken.made, taken.found) {
+                        (true, _) => Sight::Made,
+                        (false, stage::Found::Table) => Sight::Table,
+                        (false, stage::Found::Carried) => Sight::Carried,
+                        (false, stage::Found::Fallback) => Sight::Fallback,
+                    });
+                    count_view(Sight::Repeat);
+                    if let Some(t) = touched_counts {
+                        *t = true;
                     }
                     #[cfg(feature = "diagnostics")]
                     {
@@ -16227,76 +16619,37 @@ impl State {
                 }
                 (Some(n), named)
             } else {
-                count_view(Sight::First);
                 (None, false)
             };
-            let res = if read {
-                readable_staged(
-                    list,
-                    kind,
-                    &taken,
-                    stores,
-                    &mut self.cast_use_dirty,
-                    &mut self.cast_use,
-                    &mut self.fed_held_list,
-                    #[cfg(not(feature = "diagnostics"))]
-                    &mut self.readable_cache,
-                )
-            } else {
-                None
-            };
-            if read && kind == ResourceType::Uav && taken.has_texture() {
+            let (entry, uav_tex, texture, steady_to_store) = Self::finish_staged_body(
+                list,
+                stores,
+                kind,
+                read,
+                &taken,
+                was_named,
+                n.is_some(),
+                &mut self.cast_use_dirty,
+                &mut self.cast_use,
+                &mut self.fed_held_list,
+                #[cfg(not(feature = "diagnostics"))]
+                &mut self.readable_cache,
+                touched_counts,
+            );
+            if uav_tex {
                 self.seen.textures_now(list);
             }
-            let steady_to_store = if why == 0 { res } else { None };
-            let ready = if let Some(n) = n {
-                let texture = taken.is_texture();
+            if let Some(n) = n {
                 if !was_named {
                     self.seen.mark_named_and_ready(n, texture, steady_to_store);
                 } else if let Some(steady) = steady_to_store {
                     self.seen.made_ready_fast(n, steady);
                 }
-                steady_to_store.and_then(|steady| {
-                    // Branchless 4-bit mask:
-                    //   bit 0: !texture && kind != Uav
-                    //   bit 1: !texture && kind == Uav
-                    //   bit 2:  texture && kind == Srv
-                    //   bit 3:  texture && kind != Srv
-                    let tex = u8::from(texture);
-                    let sub = (tex & u8::from(kind != ResourceType::Srv))
-                        | ((tex ^ 1) & u8::from(kind == ResourceType::Uav));
-                    let case_bit = 1u8 << ((tex << 1) | sub);
-                    let allow_mask = match steady {
-                        Steady::Any => 0b0111u8,
-                        Steady::Texture | Steady::ListTexture => 0b0100u8,
-                        Steady::Held { writes } => 0b0001u8 | (u8::from(writes) << 1),
-                        Steady::Object | Steady::Read => 0b0001u8,
-                    };
-                    ((allow_mask & case_bit) != 0).then(|| steady.lasts())
-                })
-            } else {
-                None
-            };
-            if let Some(d) = deferred_tls {
-                stage_ctx.commit_deferred_tls(d);
             }
-            #[cfg(feature = "diagnostics")]
-            {
-                drawstat::add(drawstat::LIST_STAGED, 1);
-                drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(kind == ResourceType::Cbv));
-            }
-            let lasts = ready.unwrap_or(Lasts::Counts);
-            return Some(Entry {
-                word: index,
-                owed: ready.is_none(),
-                lasts,
-                own: Own::None,
-                domain: taken.domain,
-                list_dynamic: false,
-            });
+            return Some(entry);
         }
-        // SAFETY: `finish_take_staged_or_cold` initializes `cold_got` with a
-        // non-`Staged` `Got` variant whenever it returns `None`.
+        // SAFETY: `finish_take_ctx_slow` initializes `cold_got` with a
+        // non-`Staged` `Got` variant whenever it returns `false`.
         let cold_view = match unsafe { cold_got.assume_init() } {
             Got::Direct(view) | Got::Other(view) => ColdEntryView::View(Some(view)),
             Got::Refused(view) => ColdEntryView::Refused(view),
