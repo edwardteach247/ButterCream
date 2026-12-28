@@ -84,7 +84,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "Performance",
         &[
             ("Upscaling", &["upscaler", "fsr_version", "upscaler_mode", "scaling_mode", "upscaler_sharpening", "+upscaler_sharpener", "fsr4_int8", "ray_reconstruction", "+dlss_rr_preset", "+dlss_rr_scale", "+raw_reflections", "wronggpu_sr", "taa"]),
-            ("Neural Rendering (DLSS 5)", &["*dlss_nr_status", "+dlss_nr", "+dlss_nr_scale", "+dlss_nr_style", "+dlss_nr_intensity", "+nr_enabled", "+nr_style", "+nr_intensity", "+nr_structure", "+nr_tone", "+nr_skin", "+nr_color", "+nr_scale"]),
+            ("Neural Rendering (DLSS 5)", &["*dlss_nr_status", "+dlss_nr", "+dlss_nr_scale", "+dlss_nr_style", "+dlss_nr_intensity"]),
             ("Frames & Latency", &["frame_rate", "frame_cap", "frame_pacing", "+vsync", "+present_vsync", "+no_tearing", "frame_generation", "frame_generator", "dlss_mfg_unlock", "mfg_unlocker", "reflex", "anti_lag2", "+frame_warp", "+frame_warp_max_deg", "sync_interval"]),
             ("Detail & Density", &["texture_detail", "+texture_sharpness", "+aniso_16", "draw_scale", "crowd_density", "traffic_density", "ray_tracing", "distant_rt_shadows", "reflection_resolution", "full_size_reflections", "graphics"]),
             ("Memory & Budgets", &["+stream_budget", "+card_budget", "*heap", "texture_cache", "nvapi_cvv"]),
@@ -93,7 +93,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "Display",
         &[
-            ("Window & Output", &["*console", "+display_mode", "monitor", "resolution", "+stretch", "+no_letterbox", "+uw_map"]),
+            ("Window & Output", &["*console", "+display_mode", "monitor", "resolution", "+stretch", "+no_letterbox", "+uw_cutscenes", "+uw_map"]),
             ("Image & HDR", &["gamma", "exposure", "+color_filter", "+luma_sharpen", "+vibrance", "+heat_haze", "+dark_edges", "+depth_of_field", "+no_aim_vignette", "+screenfx_vignette", "+screenfx_grain", "+screenfx_flares", "+screenfx_ca", "+rain_fix", "+weather_fix", "hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white", "hdr_max_nits", "hdr_full_frame_nits", "hdr_min_nits", "hdr_tonemap", "hdr_peak_nits", "hdr_game_nits", "hdr_black_floor", "hdr_highlights", "hdr_shadows", "hdr_contrast", "hdr_saturation", "hdr_vignette"]),
             ("Camera & Motion", &["first_person", "fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle", "motion_blur", "motion_blur_limit", "motion_blur_scale"]),
             ("HUD", &["hud_scale", "hud_placement"]),
@@ -103,7 +103,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "Controls",
         &[
             ("Mouse", &["+mnk_enabled", "+sensitivity", "+invert_y", "+wheel_invert", "+mouse_linear_look", "+vehicle_auto_center", "+kb_throttle_ramp", "+gamepad_hide_cursor"]),
-            ("Controller & Prompts", &["+controls_mode", "+prompts", "key_icons", "+ds_triggers", "ds_trigger_strength", "+ds_haptics", "+ds_bt_haptics", "+ds_speaker", "+ds_speaker_route", "+ds_wanted_lightbar", "+xbox_view_tap_hold", "+auto_sprint"]),
+            ("Controller & Prompts", &["+controls_mode", "+prompts", "key_icons", "+ds_hid", "+ds_triggers", "ds_trigger_strength", "+ds_haptics", "+ds_bt_haptics", "+ds_speaker", "+ds_speaker_route", "+ds_wanted_lightbar", "+xbox_view_tap_hold", "+auto_sprint"]),
             ("Native PC Controls (JF)", &["+native_input", "+phone_touch"]),
         ],
     ),
@@ -240,7 +240,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                                 return larp_gpu::legacy::is_active().then_some(Item::LegacyStatus);
                             }
                             if k == "*dlss_nr_status" {
-                                return (!larp_gpu::nr::is_loaded()).then_some(Item::DlssNrStatus);
+                                return Some(Item::DlssNrStatus);
                             }
                             if k == "*bug_bundle" {
                                 return Some(Item::BugBundle);
@@ -252,12 +252,6 @@ fn tabs(s: &State) -> Vec<Tab> {
                                 return Some(Item::Quit);
                             }
                             if let Some(key) = k.strip_prefix('+') {
-                                if key.starts_with("nr_") && !larp_gpu::nr::is_loaded() {
-                                    return None;
-                                }
-                                if key.starts_with("dlss_nr") && larp_gpu::nr::is_loaded() {
-                                    return None;
-                                }
                                 if key.starts_with("legacy_") && !larp_gpu::legacy::is_active() {
                                     return None;
                                 }
@@ -387,14 +381,6 @@ fn start_label(key: &str) -> String {
         "panel_small_detail" => "F9 bar detail",
         "panel_advanced_info" => "F9 advanced info",
         "overlay_theme" => "Menu & overlay theme",
-        "nr_enabled" => "DLSS 5 Neural Rendering (F6)",
-        "nr_style" => "NR style preset",
-        "nr_intensity" => "NR intensity",
-        "nr_structure" => "NR local structure",
-        "nr_tone" => "NR local tone",
-        "nr_skin" => "NR skin structure",
-        "nr_color" => "NR color strength",
-        "nr_scale" => "NR working scale",
         "dlss_nr" => "DLSS 5 Neural Rendering (F6)",
         "dlss_nr_scale" => "DLSS 5 working scale",
         "dlss_nr_style" => "DLSS 5 style preset",
@@ -424,6 +410,7 @@ fn start_label(key: &str) -> String {
         "present_vsync" => "VSync (incl. DLSS-G)",
         "no_tearing" => "Disable tearing",
         "ds_speaker" => "DualSense speaker (Default OFF)",
+        "ds_hid" => "Native PlayStation HID",
         "ds_speaker_route" => "DualSense speaker routing",
         "ds_haptics" => "DualSense USB haptics",
         "ds_bt_haptics" => "DualSense BT haptics",
@@ -436,6 +423,7 @@ fn start_label(key: &str) -> String {
         "frame_warp" => "Frame Warp (opt-in)",
         "frame_warp_max_deg" => "Frame Warp max angle",
         "no_letterbox" => "Remove cutscene letterbox",
+        "uw_cutscenes" => "Ultrawide cutscene framing",
         "uw_map" => "Ultrawide world map",
         "gamepad_hide_cursor" => "Hide cursor on gamepad",
         "kb_throttle_ramp" => "KB throttle ramp",
@@ -472,14 +460,6 @@ fn start_about(key: &str) -> String {
         "color_filter" => "Linear-light yellow-cast reduction (#3069): 0% leaves the picture unchanged; 100% applies maximum reduction (LARP_COLOR_FILTER).",
         "native_input" => "Default ON jf-pc-native-controls integration: native RAGE per-action bindings, prompt rebinding, minigames (gym/pool/golf/meditation/lockpick/fishing), GTA V PC mouse steering, weapon hotkeys, phone touch, and F2 Berry Espresso key-rebind panel (Shift+F2 toggles Live Bottleneck Advisor while active; LARP_NATIVE_INPUT=0 disables). Takes effect on restart; keeps DualSense/Switch/XInput pads live.",
         "phone_touch" => "Standalone phone touchscreen emulation by mouse (tap, drag/inertia scroll, swipe, RMB back, MMB peek). Works with ButterCream's existing KBM or controllers without enabling full native KBM. Takes effect on restart.",
-        "nr_enabled" => "Toggles DLSS 5 Neural Rendering live without tearing down the resident Vulkan network (same as pressing F6).",
-        "nr_style" => "Selects the neural rendering style preset in dlssnr-amd.ini (Standard, Natural, Cinematic). Takes effect at the next start.",
-        "nr_intensity" => "Adjusts neural rendering blend strength in dlssnr-amd.ini. Takes effect at the next start.",
-        "nr_structure" => "Adjusts local detail/structure preservation in dlssnr-amd.ini. Takes effect at the next start.",
-        "nr_tone" => "Adjusts local tone enhancement strength in dlssnr-amd.ini. Takes effect at the next start.",
-        "nr_skin" => "Adjusts skin detail handling in dlssnr-amd.ini (enables AutoMask when set to Soft/Natural). Takes effect at the next start.",
-        "nr_color" => "Adjusts color strength in dlssnr-amd.ini. Takes effect at the next start.",
-        "nr_scale" => "Adjusts the neural network working resolution scale in dlssnr-amd.ini. Takes effect at the next start.",
         "dlss_nr" => "Official signed NVIDIA NGX Feature 18 (nvngx_dlssnr.dll) for RTX 50 Blackwell GPUs with driver 610.88+. Default Off; reclaims 0 B VRAM when Off. Toggle live with F6; pairs with Streamline Frame Generation.",
         "dlss_nr_scale" => "Sets the internal working resolution for official DLSS 5 Neural Rendering (67% default, 50% fastest, 75% sharp, 100% native). Applies live; reclaims 0 B VRAM when Off. Pairs with Streamline Frame Generation.",
         "dlss_nr_style" => "Selects the official NVIDIA NGX Feature 18 style preset (Natural default, Standard, Cinematic). Applies live; requires RTX 50 Blackwell, driver 610.88+, and signed nvngx_dlssnr.dll.",
@@ -493,6 +473,8 @@ fn start_about(key: &str) -> String {
         "dark_edges" => "Dark vignette border edges around the screen (LARP_DARK_EDGES).",
         "depth_of_field" => "Depth-of-field blur effect (LARP_DEPTH_OF_FIELD).",
         "no_aim_vignette" => "Removes the dark vignette while aiming down sights (LARP_NO_AIM_VIGNETTE). Takes effect at next start.",
+        "uw_cutscenes" => "Selects ultrawide cutscene zoom framing (Original 16:9 or Fill zoom; LARP_UW_CUTSCENES). Takes effect at next start.",
+        "ds_hid" => "Reads PlayStation controllers via native HID when enabled (disable to delegate to SDL3; LARP_DS_HID). Takes effect at next start.",
         "screenfx_vignette" => "Live zero-cache screen vignette toggle (LARP_SCREENFX_VIGNETTE). Separate from HDR gradient vignette.",
         "screenfx_grain" => "Live zero-cache film grain toggle (LARP_SCREENFX_GRAIN).",
         "screenfx_flares" => "Live zero-cache lens flare toggle (LARP_SCREENFX_FLARES).",
@@ -1238,7 +1220,6 @@ fn view(s: &State) -> View {
                     | "prompts"
                     | "overlay_theme"
                     | "mouse_linear_look"
-                    | "nr_enabled"
                     | "dlss_nr"
                     | "dlss_nr_scale"
                     | "dlss_nr_style"

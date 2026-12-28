@@ -2045,6 +2045,8 @@ mod tests {
 
 const ARENA4_CANARY_ENV: &str = "LARP_ARENA4_CANARY";
 const ARENA4_PAGE_SIZE: usize = 4096;
+const ARENA4_MIN_BYTES: usize = 756 << 20;
+const ARENA4_MAX_BYTES: usize = 760 << 20;
 
 static ARENA4_VEH_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static ARENA4_CANARY_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -2211,6 +2213,25 @@ fn read_rdata_u64_pair(base: usize, entry: &larp_loader::larp_titledb::SymbolEnt
     Some((buf, lo, hi))
 }
 
+#[cfg(windows)]
+fn on_xmem_arena4_commit(region_base: usize, region_len: usize) -> bool {
+    if !ARENA4_ENABLED.load(Ordering::Acquire)
+        || !(ARENA4_MIN_BYTES..=ARENA4_MAX_BYTES).contains(&region_len)
+        || ARENA4_CANARY_BASE.load(Ordering::Acquire) != 0
+    {
+        return false;
+    }
+    let armed = arm_arena4_canary_region(region_base, region_len);
+    if armed {
+        tracing::info!(
+            base = format_args!("{region_base:#x}"),
+            len_mib = region_len >> 20,
+            "poolfix: WL3-M2 armed Arena 4 PAGE_NOACCESS canary via xmem commit hook"
+        );
+    }
+    armed
+}
+
 fn install_arena4_canary(blake3_hex: &str, base: usize) {
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
         return;
@@ -2250,13 +2271,15 @@ fn install_arena4_canary(blake3_hex: &str, base: usize) {
         return;
     }
     ARENA4_ENABLED.store(true, Ordering::Release);
+    #[cfg(windows)]
+    larp_hle::modules::xmem::register_arena4_canary_hook(on_xmem_arena4_commit);
     tracing::info!(
         range0_lo = format_args!("{lo0:#x}"),
         range0_hi = format_args!("{hi0:#x}"),
         range1_lo = format_args!("{lo1:#x}"),
         range1_hi = format_args!("{hi1:#x}"),
         veh_ready = ARENA4_ENABLED.load(Ordering::Acquire),
-        "poolfix: NS3-7.3 WL3-M2 arena4 lock-free VEH canary ready (LARP_ARENA4_CANARY=1; xmem.rs must call poolfix::arm_arena4_canary_region on committed Arena 4 span)"
+        "poolfix: NS3-7.3 WL3-M2 arena4 lock-free VEH canary ready (LARP_ARENA4_CANARY=1; xmem commit hook registered)"
     );
 }
 

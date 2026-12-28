@@ -45193,9 +45193,50 @@ pub fn set_borderless(on: bool) -> bool {
 /// `larp_hle::settings::cancel_mouse_drag_on_message` so
 /// `WM_CANCELMODE | WM_KILLFOCUS | WM_CAPTURECHANGED | WM_SIZE` cancel active drags.
 static DRAG_CANCEL_HOOK: OnceLock<fn(u32) -> bool> = OnceLock::new();
+/// Optional F10 mouse/search window-message hook registered by `larp-hle`.
+static MENU_INPUT_HOOK: OnceLock<fn(*mut std::ffi::c_void, u32, usize, isize) -> bool> =
+    OnceLock::new();
+/// Optional callback notifying `larp-hle` when `Alt+Enter` flips borderless mode live.
+static DISPLAY_MODE_SYNC_HOOK: OnceLock<fn(bool)> = OnceLock::new();
 
 pub fn register_drag_cancel_hook(hook: fn(u32) -> bool) {
     let _ = DRAG_CANCEL_HOOK.set(hook);
+}
+
+pub fn register_menu_input_hook(hook: fn(*mut std::ffi::c_void, u32, usize, isize) -> bool) {
+    let _ = MENU_INPUT_HOOK.set(hook);
+}
+
+pub fn register_display_mode_sync_hook(hook: fn(bool)) {
+    let _ = DISPLAY_MODE_SYNC_HOOK.set(hook);
+}
+
+#[inline]
+fn maybe_handle_menu_input(
+    hwnd: *mut std::ffi::c_void,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> bool {
+    const WM_KEYDOWN_MSG: u32 = 0x0100;
+    const WM_CHAR_MSG: u32 = 0x0102;
+    const WM_MOUSEMOVE_MSG: u32 = 0x0200;
+    const WM_LBUTTONDOWN_MSG: u32 = 0x0201;
+    const WM_LBUTTONUP_MSG: u32 = 0x0202;
+    const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
+    if matches!(
+        message,
+        WM_KEYDOWN_MSG
+            | WM_CHAR_MSG
+            | WM_MOUSEMOVE_MSG
+            | WM_LBUTTONDOWN_MSG
+            | WM_LBUTTONUP_MSG
+            | WM_MOUSEWHEEL_MSG
+    ) && let Some(hook) = MENU_INPUT_HOOK.get()
+    {
+        return hook(hwnd, message, wparam, lparam);
+    }
+    false
 }
 
 #[inline]
@@ -45285,13 +45326,26 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         WM_SYSCHAR => wparam == usize::from(b'\r'),
         _ => false,
     };
-    if !enter || lparam & ALT == 0 || hwnd as usize != SHOWN_IN.load(Ordering::Acquire) {
-        return false;
+    if enter && lparam & ALT != 0 && hwnd as usize == shown {
+        if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
+            let before = BORDERLESS_NOW.load(Ordering::Acquire);
+            switch_borderless(HWND(hwnd), true, "Alt+Enter");
+            let after = BORDERLESS_NOW.load(Ordering::Acquire);
+            if after != before
+                && let Some(hook) = DISPLAY_MODE_SYNC_HOOK.get()
+            {
+                hook(after);
+            }
+        }
+        return true;
     }
-    if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
-        switch_borderless(HWND(hwnd), true, "Alt+Enter");
+    if shown != 0
+        && hwnd as usize == shown
+        && maybe_handle_menu_input(hwnd, message, wparam, lparam)
+    {
+        return true;
     }
-    true
+    false
 }
 
 /// Whether `hwnd` is borderless over its monitor according to [`WINDOWED`]

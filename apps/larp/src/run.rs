@@ -564,6 +564,26 @@ pub fn run(
     larp_hle::spin_floor::set_recorders(subrender_threads as u32, true);
     // SAFETY: image bytes verified by `check` above; no title thread runs yet.
     let order_active = unsafe { crate::subrender_order::install(image.base()) };
+    // NS3-4.2: Install deferred record_queue put-site guards only when
+    // `LARP_RECORD_ORDER != 0 && LARP_LF_RING == 0` (never override default LF_RING).
+    {
+        let env_off = |name: &str| {
+            std::env::var(name).is_ok_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no"
+                )
+            })
+        };
+        if crate::record_queue::put_hook_mode(
+            env_off("LARP_RECORD_ORDER"),
+            env_off("LARP_LF_RING"),
+        ) == crate::record_queue::PutHookMode::DeferAfterSubrenderOrder
+        {
+            // SAFETY: single-threaded before title threads start; `subrender_order::install` finished.
+            unsafe { crate::record_queue::install_deferred(image.base()) };
+        }
+    }
     // Install LarpCeption Waves 1-7 phase splits (4-way lighting, P11, RT phase=78 boost, dynamic ready-aware pop).
     crate::subrender_lpt::install(&hash, image.base(), subrender_threads, order_active);
     // Scale frame task graph parallel-for batch contexts (default 4x via LARP_JOBPOOL_SCALE, 45-larp-frontier),
@@ -826,6 +846,8 @@ pub fn run(
     larp_hle::pager::stops_with(larp_loader::stream_stop_passed);
     larp_loader::describe_arena_with(larp_hle::pager::describe_arena);
     larp_hle::register_drag_cancel_hook(larp_hle::settings::cancel_mouse_drag_on_message);
+    larp_hle::register_menu_input_hook(larp_hle::settings::handle_menu_window_message);
+    larp_hle::register_display_mode_sync_hook(larp_hle::settings::on_display_mode_changed);
     crate::mips::set_world_mip_bias_probe(larp_hle::world_mip_bias);
     if build.is_some()
         && let Some(watch_addr) = larp_loader::larp_titledb::TitleDb::retail_1_0_2_1()
@@ -954,6 +976,17 @@ pub fn run(
     larp_hle::joinwake::at_exit();
     larp_hle::mips::viewkeep::log_summary();
     larp_hle::modules::d3d12x::grc_flush::log_stats_shutdown();
+    if larp_hle::legacy::is_active() {
+        let s = larp_hle::legacy::mesh_expand::tier_b_stats();
+        tracing::info!(
+            draws = s.draws,
+            indirect = s.indirect_draws,
+            wraps = s.wraps,
+            barriers_saved = s.barriers_saved,
+            direct_batches = s.direct_batches,
+            "legacy Tier-B mesh_expand shutdown summary"
+        );
+    }
     crate::subrender_order::at_exit();
     let gc_skips = crate::titlefixes::gc_mark_null_skips();
     if gc_skips != 0 {

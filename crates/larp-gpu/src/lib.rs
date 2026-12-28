@@ -126,7 +126,6 @@ pub mod fsr;
 pub(crate) mod fsr_reactive;
 mod fsrfg;
 mod mvfg;
-pub mod nr;
 pub mod rr;
 pub mod rrraw;
 pub mod capture;
@@ -170,7 +169,7 @@ pub(crate) mod hudless;
 #[path = "host/fedscatter.rs"]
 pub mod fedscatter;
 mod host;
-pub use host::register_drag_cancel_hook;
+pub use host::{register_display_mode_sync_hook, register_drag_cancel_hook, register_menu_input_hook};
 #[path = "host/ending.rs"]
 pub mod host_ending;
 mod hostcaps;
