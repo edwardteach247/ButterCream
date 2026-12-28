@@ -91,19 +91,19 @@ enum NoCores {
     Few(usize),
 }
 
-/// The host's cores of its fastest kind in the host's order, as the mask of
-/// each core's processors: the first [`CONSOLE_PROCESSORS`] of them, one
-/// for each console processor.
-fn cores() -> &'static Result<[u64; CONSOLE_PROCESSORS], NoCores> {
-    static CORES: OnceLock<Result<[u64; CONSOLE_PROCESSORS], NoCores>> = OnceLock::new();
+/// The host's cores of its fastest kind across processor groups in deterministic
+/// `(group, trailing_zeros)` order: the first [`CONSOLE_PROCESSORS`] of them,
+/// one for each console processor (`HA-PF3`).
+fn cores() -> &'static Result<[GroupMask; CONSOLE_PROCESSORS], NoCores> {
+    static CORES: OnceLock<Result<[GroupMask; CONSOLE_PROCESSORS], NoCores>> = OnceLock::new();
     CORES.get_or_init(|| {
-        let cores = host_cores();
+        let cores = host_cores_grouped();
         match &cores {
             Ok(cores) => tracing::info!(
                 "thread placement: a console processor is a host core; console processors 0 to {} are the host's \
                  processors {}",
                 CONSOLE_PROCESSORS - 1,
-                cores.iter().map(|&core| listed(core)).collect::<Vec<_>>().join(", ")
+                cores.iter().map(|&gm| format!("g{}:{}", gm.group, listed(gm.mask))).collect::<Vec<_>>().join(", ")
             ),
             Err(why) => tracing::info!(
                 "thread placement: the host has no core for each of the console's {CONSOLE_PROCESSORS} processors \
@@ -156,23 +156,80 @@ fn word(bytes: &[u8], at: usize, n: usize) -> u64 {
     bytes[at..at + n].iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b))
 }
 
-/// The host's cores: of each, its efficiency class and its processors.
-fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
-    /// A `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` of a core with one group:
-    /// relationship and size, flags, efficiency class, 20 reserved bytes,
-    /// the group count at 30, the group's mask at 32 and its number at 40.
+/// One Windows processor-group bitmask (`GROUP_AFFINITY` subset).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GroupMask {
+    group: u16,
+    mask: u64,
+}
+
+fn parse_classed_cores_grouped(entries: &[Vec<u8>]) -> Result<Vec<(u8, GroupMask)>, NoCores> {
+    /// A `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` of a core: relationship and
+    /// size, flags, efficiency class, 20 reserved bytes, group count at 30, and
+    /// `GROUP_AFFINITY[GroupCount]` (16 bytes each: mask at +0, group at +8) at 32.
     const ENTRY: usize = 48;
     let mut found = Vec::new();
-    for entry in described(CORE).ok_or(NoCores::NotTold)? {
+    for entry in entries {
         if entry.len() < ENTRY {
             return Err(NoCores::NotTold);
         }
-        if word(&entry, 30, 2) != 1 || word(&entry, 40, 2) != 0 {
-            return Err(NoCores::Groups);
+        let group_count = word(entry, 30, 2) as usize;
+        if group_count == 0 || 32 + group_count * 16 > entry.len() {
+            return Err(NoCores::NotTold);
         }
-        found.push((entry[9], word(&entry, 32, 8)));
+        let class = entry[9];
+        for i in 0..group_count {
+            let off = 32 + i * 16;
+            let mask = word(entry, off, 8);
+            let group = word(entry, off + 8, 2) as u16;
+            if mask != 0 {
+                found.push((class, GroupMask { group, mask }));
+            }
+        }
     }
     Ok(found)
+}
+
+/// The host's cores across all processor groups: efficiency class and `(group, mask)`.
+fn classed_cores_grouped() -> Result<Vec<(u8, GroupMask)>, NoCores> {
+    parse_classed_cores_grouped(&described(CORE).ok_or(NoCores::NotTold)?)
+}
+
+/// The host's cores in group 0: of each, its efficiency class and its processors.
+/// Legacy group-0 callers receive `Err(NoCores::Groups)` if any core lives in group `>= 1`.
+fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
+    let grouped = classed_cores_grouped()?;
+    if grouped.iter().any(|&(_, gm)| gm.group != 0) {
+        return Err(NoCores::Groups);
+    }
+    Ok(grouped.into_iter().map(|(c, gm)| (c, gm.mask)).collect())
+}
+
+fn parse_l3_caches_grouped(entries: &[Vec<u8>]) -> Vec<(u64, GroupMask)> {
+    const ENTRY: usize = 56;
+    let mut out = Vec::new();
+    for entry in entries {
+        if entry.len() < ENTRY || entry[8] != 3 || word(entry, 16, 4) != 0 {
+            continue;
+        }
+        let group_count = (word(entry, 38, 2) as usize).max(1);
+        if 40 + group_count * 16 > entry.len() {
+            continue;
+        }
+        let size = word(entry, 12, 4);
+        if size == 0 {
+            continue;
+        }
+        for i in 0..group_count {
+            let off = 40 + i * 16;
+            let mask = word(entry, off, 8);
+            let group = word(entry, off + 8, 2) as u16;
+            if mask != 0 {
+                out.push((size, GroupMask { group, mask }));
+            }
+        }
+    }
+    out
 }
 
 /// The processors under the largest L3 cache(s), restricted to the fastest core class.
@@ -279,6 +336,98 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
 
 fn largest_cache_mask_with(caches: &[(u64, u64)], fast: u64, pin_symmetric: bool) -> u64 {
     select_l3_mask_and_mode(caches, fast, pin_symmetric).0
+}
+
+fn normalize_group_masks(masks: impl IntoIterator<Item = GroupMask>) -> Vec<GroupMask> {
+    let mut by_group: std::collections::BTreeMap<u16, u64> = std::collections::BTreeMap::new();
+    for gm in masks {
+        if gm.mask != 0 {
+            *by_group.entry(gm.group).or_insert(0) |= gm.mask;
+        }
+    }
+    by_group
+        .into_iter()
+        .map(|(group, mask)| GroupMask { group, mask })
+        .collect()
+}
+
+fn intersect_group_mask(target: GroupMask, allowed: &[GroupMask]) -> u64 {
+    allowed
+        .iter()
+        .filter(|gm| gm.group == target.group)
+        .fold(0u64, |acc, gm| acc | (target.mask & gm.mask))
+}
+
+fn total_group_cpus(masks: &[GroupMask]) -> u32 {
+    masks.iter().map(|gm| gm.mask.count_ones()).sum()
+}
+
+fn select_l3_group_masks_and_mode(
+    caches: &[(u64, GroupMask)],
+    fast: &[GroupMask],
+    pin_symmetric: bool,
+) -> (Vec<GroupMask>, DualCcdMode) {
+    let largest = caches
+        .iter()
+        .filter(|(_, gm)| intersect_group_mask(*gm, fast) != 0)
+        .map(|(size, _)| *size)
+        .max();
+    let Some(largest) = largest else {
+        return (Vec::new(), DualCcdMode::SingleDomainUnpinned);
+    };
+    let has_smaller_fast_l3 = caches
+        .iter()
+        .any(|(size, gm)| *size != 0 && *size < largest && intersect_group_mask(*gm, fast) != 0);
+    let mut masks: Vec<GroupMask> = caches
+        .iter()
+        .filter(|(size, _)| *size == largest)
+        .filter_map(|(_, gm)| {
+            let hit = intersect_group_mask(*gm, fast);
+            (hit != 0).then_some(GroupMask { group: gm.group, mask: hit })
+        })
+        .collect();
+    masks.sort_unstable_by_key(|gm| (gm.group, gm.mask.trailing_zeros(), gm.mask));
+    masks.dedup();
+    if masks.len() > 1 {
+        if !pin_symmetric {
+            return (normalize_group_masks(masks), DualCcdMode::SymmetricDualCcdUnpinned);
+        }
+        if let Some(gm) = masks
+            .iter()
+            .copied()
+            .find(|gm| gm.mask.count_ones() >= CONSOLE_PROCESSORS as u32)
+        {
+            return (vec![gm], DualCcdMode::SymmetricDualCcdPinned);
+        }
+        return (normalize_group_masks(masks), DualCcdMode::SymmetricDualCcdTooSmall);
+    }
+    let mode = if has_smaller_fast_l3 {
+        DualCcdMode::AsymmetricX3dPinned
+    } else {
+        DualCcdMode::SingleDomainUnpinned
+    };
+    (normalize_group_masks(masks), mode)
+}
+
+fn resolve_group_placement_mode(
+    l3_mode: DualCcdMode,
+    wanted: &[GroupMask],
+    allowed: &[GroupMask],
+    min_bound: u32,
+) -> DualCcdMode {
+    let wanted_norm = normalize_group_masks(wanted.iter().copied());
+    let allowed_norm = normalize_group_masks(allowed.iter().copied());
+    if wanted_norm.is_empty() || wanted_norm == allowed_norm {
+        return l3_mode;
+    }
+    if total_group_cpus(&wanted_norm) < min_bound {
+        return DualCcdMode::HybridPcoreUnpinnedLowLp;
+    }
+    if l3_mode == DualCcdMode::SingleDomainUnpinned {
+        DualCcdMode::PinnedFastClass
+    } else {
+        l3_mode
+    }
 }
 
 fn resolve_placement_mode(
@@ -595,7 +744,7 @@ pub fn opt_out_ecoqos() {
 pub fn start() {
     opt_out_ecoqos();
     boost_start();
-    if bound_to().is_some() {
+    if bound_target().is_some() {
         larp_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
@@ -1131,16 +1280,108 @@ pub(crate) fn recordside_priority_override(thread: *mut c_void, asked: i32) -> O
     recordside::priority_override(thread, asked)
 }
 
-/// The processors the title's threads and the layer's frame threads are
-/// bound to (the module's text): in [`Mode::Fast`] the host's better cores
-/// within the process's processors, where they are fewer than those;
-/// otherwise none, and nothing is bound.
-fn bound_to() -> Option<usize> {
-    static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+/// Target processor binding supporting single-group `<= 64T` affinity masks
+/// (100% bit-identical) and multi-processor-group (`96T`/`128T`) `GROUP_AFFINITY`
+/// or `SetThreadSelectedCpuSets` IDs (`HA-PF3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BoundTarget {
+    SingleGroup(usize),
+    Group(GroupMask),
+    CpuSets(Vec<u32>),
 }
 
-fn chosen() -> Option<usize> {
+/// Returns the resolved thread binding target, if any.
+fn bound_target() -> Option<&'static BoundTarget> {
+    static BOUND: OnceLock<Option<BoundTarget>> = OnceLock::new();
+    BOUND.get_or_init(|| if mode() == Mode::Fast { chosen_target() } else { None }).as_ref()
+}
+
+/// The group-0 bitmask the title's threads and the layer's frame threads are
+/// bound to, if single-group; otherwise `None` so group-0-only callers never
+/// confuse a group-1 bit for a group-0 processor.
+fn bound_to() -> Option<usize> {
+    match bound_target() {
+        Some(BoundTarget::SingleGroup(mask)) => Some(*mask),
+        _ => None,
+    }
+}
+
+fn listed_groups(groups: &[GroupMask]) -> String {
+    groups
+        .iter()
+        .map(|gm| format!("g{}:{}", gm.group, listed(gm.mask)))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn chosen_multi_group(cores: &[(u8, GroupMask)]) -> Option<BoundTarget> {
+    let fastest = cores.iter().map(|c| c.0).max()?;
+    let all_groups = normalize_group_masks(cores.iter().map(|&(_, gm)| gm));
+    let fast_groups = normalize_group_masks(
+        cores.iter().filter(|&&(c, _)| c == fastest).map(|&(_, gm)| gm),
+    );
+    let raw_caches = parse_l3_caches_grouped(&described(CACHE).unwrap_or_default());
+    let (under, l3_mode) =
+        select_l3_group_masks_and_mode(&raw_caches, &fast_groups, single_ccd_enabled());
+    let wanted = if under.is_empty() { fast_groups.clone() } else { under };
+    let min_bound = min_bound_threads(single_ccd_enabled());
+    let placement_dual_ccd_mode =
+        resolve_group_placement_mode(l3_mode, &wanted, &all_groups, min_bound).as_str();
+    if wanted.is_empty() || wanted == all_groups {
+        tracing::info!(
+            processors = listed_groups(&all_groups),
+            placement_dual_ccd_mode,
+            "thread placement: multi-group host cores are uniform or kept unioned; nothing is bound"
+        );
+        return None;
+    }
+    let count = total_group_cpus(&wanted);
+    if count < min_bound {
+        tracing::info!(
+            bound = listed_groups(&wanted),
+            count,
+            min = min_bound,
+            placement_dual_ccd_mode,
+            "thread placement: too few better logical processors across groups; nothing is bound"
+        );
+        return None;
+    }
+    if wanted.len() == 1 {
+        let gm = wanted[0];
+        tracing::info!(
+            bound = listed_groups(&wanted),
+            free = listed_groups(&all_groups),
+            placement_dual_ccd_mode,
+            "thread placement: binding title/frame threads via SetThreadGroupAffinity on multi-group host"
+        );
+        return Some(BoundTarget::Group(gm));
+    }
+    let pairs: Vec<(u16, u64)> = wanted.iter().map(|gm| (gm.group, gm.mask)).collect();
+    let ids = larp_gpu::cpus::cpu_set_ids_for_groups(&pairs);
+    if ids.is_empty() {
+        tracing::info!(
+            bound = listed_groups(&wanted),
+            placement_dual_ccd_mode,
+            "thread placement: no CpuSet IDs resolved for multi-group domain; nothing is bound"
+        );
+        return None;
+    }
+    tracing::info!(
+        bound = listed_groups(&wanted),
+        cpu_sets = ids.len(),
+        free = listed_groups(&all_groups),
+        placement_dual_ccd_mode,
+        "thread placement: binding title/frame threads via SetThreadSelectedCpuSets across processor groups"
+    );
+    Some(BoundTarget::CpuSets(ids))
+}
+
+fn chosen_target() -> Option<BoundTarget> {
+    if let Ok(grouped) = classed_cores_grouped()
+        && grouped.iter().any(|&(_, gm)| gm.group != 0)
+    {
+        return chosen_multi_group(&grouped);
+    }
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
@@ -1151,7 +1392,7 @@ fn chosen() -> Option<usize> {
     let Some((better, l3_mode)) = better_with_mode() else {
         tracing::info!(
             placement_dual_ccd_mode = DualCcdMode::SingleDomainUnpinned.as_str(),
-            "thread placement: the host does not describe its cores in one group; nothing is bound"
+            "thread placement: the host does not describe its cores; nothing is bound"
         );
         return None;
     };
@@ -1196,7 +1437,7 @@ fn chosen() -> Option<usize> {
          as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
          libraries' threads) runs on all of the process's processors"
     );
-    Some(wanted as usize)
+    Some(BoundTarget::SingleGroup(wanted as usize))
 }
 
 /// Whose a bound thread is.
@@ -1224,10 +1465,58 @@ fn bind_mask(thread: *mut c_void, side: Side, mask: usize) {
     BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
 }
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
+fn bind_group_mask(thread: *mut c_void, side: Side, gm: GroupMask) {
+    let set = host!("kernel32.dll", "SetThreadGroupAffinity": extern "system" fn(*mut c_void, *const GroupAffinity, *mut GroupAffinity) -> i32);
+    let ga = GroupAffinity { mask: gm.mask as usize, group: gm.group, reserved: [0; 3] };
+    if set(thread, &ga, std::ptr::null_mut()) == 0 {
+        if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                group = gm.group,
+                mask = listed(gm.mask),
+                "thread placement: the host refused SetThreadGroupAffinity"
+            );
+        }
+        return;
+    }
+    BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+}
+
+/// Binds `thread` to [`bound_target`]'s processors, if any.
 fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
-    bind_mask(thread, side, mask);
+    let Some(target) = bound_target() else { return };
+    match target {
+        BoundTarget::SingleGroup(mask) => bind_mask(thread, side, *mask),
+        BoundTarget::Group(gm) => bind_group_mask(thread, side, *gm),
+        BoundTarget::CpuSets(ids) => {
+            if thread == current_thread() {
+                if larp_gpu::cpus::set_thread_selected_cpu_sets(ids) {
+                    BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+                } else if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+                    tracing::warn!("thread placement: SetThreadSelectedCpuSets refused multi-group binding");
+                }
+            } else {
+                use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+                type SetSelectedFn = unsafe extern "system" fn(*mut c_void, *const u32, u32) -> i32;
+                let ok = unsafe {
+                    let k32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+                    let Some(proc) = (!k32.is_null())
+                        .then(|| GetProcAddress(k32, c"SetThreadSelectedCpuSets".as_ptr().cast()))
+                        .flatten()
+                    else {
+                        return;
+                    };
+                    let set_fn = std::mem::transmute::<unsafe extern "system" fn() -> isize, SetSelectedFn>(proc);
+                    set_fn(thread, ids.as_ptr(), ids.len() as u32) != 0
+                };
+                if ok {
+                    BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+                } else if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+                    tracing::warn!("thread placement: SetThreadSelectedCpuSets refused target thread binding");
+                }
+            }
+        }
+    }
 }
 
 fn current_thread() -> *mut c_void {
@@ -1460,13 +1749,14 @@ fn cap_title_priority(priority: i32) -> i32 {
 }
 
 fn is_hybrid_host(process_mask: usize) -> bool {
-    let Ok(cores) = classed_cores() else {
+    let Ok(cores) = classed_cores_grouped() else {
         return false;
     };
+    let multi_group = cores.iter().any(|&(_, gm)| gm.group != 0);
     let mut seen = [false; 256];
     let mut count = 0usize;
-    for &(class, mask) in &cores {
-        if process_mask != 0 && (mask & (process_mask as u64)) == 0 {
+    for &(class, gm) in &cores {
+        if !multi_group && process_mask != 0 && (gm.mask & (process_mask as u64)) == 0 {
             continue;
         }
         if !seen[class as usize] {
@@ -1661,7 +1951,7 @@ pub extern "system" fn CreateThread(
     };
     let is_bink_thread = bink_tier2_enabled()
         && (in_bink_spawn_scope() || is_bink_module_address(original.0));
-    if bound_to().is_none() && !recordside::on() && !is_bink_thread {
+    if bound_target().is_none() && !recordside::on() && !is_bink_thread {
         let thread = spawn_retried(flags);
         if thread.is_null() {
             free_wrapped(wrapped);
@@ -1761,13 +2051,15 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
     }
 }
 
-fn host_cores() -> Result<[u64; CONSOLE_PROCESSORS], NoCores> {
-    // (efficiency class, the core's processors)
-    let found = classed_cores()?;
-    // On a host with two kinds of core, the faster kind (the higher class).
+fn host_cores_grouped() -> Result<[GroupMask; CONSOLE_PROCESSORS], NoCores> {
+    let found = classed_cores_grouped()?;
     let fastest = found.iter().map(|core| core.0).max().ok_or(NoCores::NotTold)?;
-    let mut masks: Vec<u64> = found.iter().filter(|core| core.0 == fastest && core.1 != 0).map(|core| core.1).collect();
-    masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
+    let mut masks: Vec<GroupMask> = found
+        .iter()
+        .filter(|core| core.0 == fastest && core.1.mask != 0)
+        .map(|core| core.1)
+        .collect();
+    masks.sort_unstable_by_key(|gm| (gm.group, gm.mask.trailing_zeros()));
     if masks.len() < CONSOLE_PROCESSORS {
         return Err(NoCores::Few(masks.len()));
     }
@@ -1795,10 +2087,10 @@ fn listed(mask: u64) -> String {
 /// What the layer does with a mask the title places a thread with, in
 /// [`Mode::Title`].
 enum Placed {
-    /// A mask of console processors: these host processors.
-    Host(u64),
-    /// A mask of console processors on a host with no core for each: the
-    /// thread is not placed.
+    /// A mask of console processors mapped onto a single host processor group.
+    Host(GroupMask),
+    /// A mask of console processors on a host with no core for each (or a mask
+    /// spanning two processor groups): the thread is not placed.
     Dropped,
     /// Not console processors (no processor, or one past the console's:
     /// the title's mask of "all", which it makes from the host's own
@@ -1806,14 +2098,36 @@ enum Placed {
     AsItIs,
 }
 
+fn placed_from_cores(mask: u64, cores: &[GroupMask; CONSOLE_PROCESSORS]) -> Placed {
+    if mask == 0 || mask >> CONSOLE_PROCESSORS != 0 {
+        return Placed::AsItIs;
+    }
+    let mut target_group: Option<u16> = None;
+    let mut target_mask = 0u64;
+    for k in 0..CONSOLE_PROCESSORS {
+        if mask >> k & 1 == 1 {
+            let gm = cores[k];
+            if let Some(g) = target_group
+                && g != gm.group
+            {
+                return Placed::Dropped;
+            }
+            target_group = Some(gm.group);
+            target_mask |= gm.mask;
+        }
+    }
+    match target_group {
+        Some(group) if target_mask != 0 => Placed::Host(GroupMask { group, mask: target_mask }),
+        _ => Placed::Dropped,
+    }
+}
+
 fn placed(mask: u64) -> Placed {
     if mask == 0 || mask >> CONSOLE_PROCESSORS != 0 {
         return Placed::AsItIs;
     }
     match cores() {
-        Ok(cores) => Placed::Host(
-            (0..CONSOLE_PROCESSORS).filter(|k| mask >> k & 1 == 1).fold(0, |host, k| host | cores[k]),
-        ),
+        Ok(cores) => placed_from_cores(mask, cores),
         Err(_) => Placed::Dropped,
     }
 }
@@ -1917,12 +2231,10 @@ pub extern "system" fn SetThreadGroupAffinity(
     let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
     match placed {
         Placed::AsItIs => set(thread, affinity, previous),
-        Placed::Host(mask) => {
-            // (The group as the title has it: it reads the thread's own
-            // first, and the cores are all of group 0.)
-            let host = GroupAffinity { mask: mask as usize, ..asked };
+        Placed::Host(gm) => {
+            let host = GroupAffinity { mask: gm.mask as usize, group: gm.group, reserved: [0; 3] };
             let done = set(thread, &host, previous);
-            said(asked.mask as u64, Some(mask), done != 0);
+            said(asked.mask as u64, Some(gm.mask), done != 0);
             done
         }
         Placed::Dropped => {
@@ -2514,5 +2826,115 @@ mod tests {
             bink_decode_thread_policy(true, Some(0xFFFF), 0xFFFF, PRIORITY_BELOW_NORMAL),
             (None, PRIORITY_BELOW_NORMAL)
         );
+    }
+
+    fn core_entry_group(class: u8, smt: bool, group: u16, mask: u64) -> Vec<u8> {
+        let mut r = vec![0u8; 48];
+        r[4..8].copy_from_slice(&48u32.to_le_bytes());
+        r[8] = u8::from(smt);
+        r[9] = class;
+        r[30..32].copy_from_slice(&1u16.to_le_bytes());
+        r[32..40].copy_from_slice(&mask.to_le_bytes());
+        r[40..42].copy_from_slice(&group.to_le_bytes());
+        r
+    }
+
+    fn cache_entry_groups(bytes: u32, groups: &[(u16, u64)]) -> Vec<u8> {
+        let gc = groups.len().max(1);
+        let size = 40 + gc * 16;
+        let mut r = vec![0u8; size];
+        r[0..4].copy_from_slice(&2u32.to_le_bytes());
+        r[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+        r[8] = 3; // L3
+        r[12..16].copy_from_slice(&bytes.to_le_bytes());
+        r[38..40].copy_from_slice(&(groups.len() as u16).to_le_bytes());
+        for (i, &(group, mask)) in groups.iter().enumerate() {
+            let off = 40 + i * 16;
+            r[off..off + 8].copy_from_slice(&mask.to_le_bytes());
+            r[off + 8..off + 10].copy_from_slice(&group.to_le_bytes());
+        }
+        r
+    }
+
+    #[test]
+    fn multi_group_96t_and_128t_placement_parses_without_failing_closed() {
+        use super::{
+            GroupMask, Placed, normalize_group_masks, parse_classed_cores_grouped,
+            parse_l3_caches_grouped, placed_from_cores, resolve_group_placement_mode,
+            select_l3_group_masks_and_mode,
+        };
+
+        // 96T (2 groups x 48T, 3 CCDs x 16T per group, equal 32 MiB L3).
+        let g48 = (1u64 << 48) - 1;
+        let mut entries_96 = Vec::new();
+        let mut caches_96 = Vec::new();
+        for group in 0..2u16 {
+            for c in 0..24u8 {
+                entries_96.push(core_entry_group(0, true, group, 3u64 << (c * 2)));
+            }
+            for ccd in 0..3u8 {
+                caches_96.push(cache_entry_groups(32 << 20, &[(group, 0xFFFFu64 << (ccd * 16))]));
+            }
+        }
+        let cores_96 = parse_classed_cores_grouped(&entries_96).unwrap();
+        assert_eq!(cores_96.len(), 48);
+        let l3_96 = parse_l3_caches_grouped(&caches_96);
+        assert_eq!(l3_96.len(), 6);
+        let fast_96 = normalize_group_masks(cores_96.iter().map(|&(_, gm)| gm));
+        assert_eq!(
+            fast_96,
+            vec![
+                GroupMask { group: 0, mask: g48 },
+                GroupMask { group: 1, mask: g48 },
+            ]
+        );
+        // Default keeps symmetric 96T unioned across both groups; opt-in pins CCD0.
+        let (sel_96, mode_96) = select_l3_group_masks_and_mode(&l3_96, &fast_96, false);
+        assert_eq!(sel_96, fast_96);
+        assert_eq!(mode_96, DualCcdMode::SymmetricDualCcdUnpinned);
+        assert_eq!(
+            resolve_group_placement_mode(mode_96, &sel_96, &fast_96, 12),
+            DualCcdMode::SymmetricDualCcdUnpinned
+        );
+        let (pin_96, pin_mode_96) = select_l3_group_masks_and_mode(&l3_96, &fast_96, true);
+        assert_eq!(pin_96, vec![GroupMask { group: 0, mask: 0xFFFF }]);
+        assert_eq!(pin_mode_96, DualCcdMode::SymmetricDualCcdPinned);
+
+        // 128T (2 groups x 64T, asymmetric 96 MiB V-Cache on group 1 CCD1).
+        let mut entries_128 = Vec::new();
+        let mut caches_128 = Vec::new();
+        for group in 0..2u16 {
+            for c in 0..32u8 {
+                entries_128.push(core_entry_group(0, true, group, 3u64 << (c * 2)));
+            }
+            for ccd in 0..2u8 {
+                let bytes = if group == 1 && ccd == 1 { 96 << 20 } else { 32 << 20 };
+                caches_128.push(cache_entry_groups(bytes, &[(group, 0xFFFF_FFFFu64 << (ccd * 32))]));
+            }
+        }
+        let cores_128 = parse_classed_cores_grouped(&entries_128).unwrap();
+        let l3_128 = parse_l3_caches_grouped(&caches_128);
+        let fast_128 = normalize_group_masks(cores_128.iter().map(|&(_, gm)| gm));
+        let (sel_128, mode_128) = select_l3_group_masks_and_mode(&l3_128, &fast_128, false);
+        assert_eq!(sel_128, vec![GroupMask { group: 1, mask: 0xFFFF_FFFF_0000_0000 }]);
+        assert_eq!(mode_128, DualCcdMode::AsymmetricX3dPinned);
+        assert_eq!(
+            resolve_group_placement_mode(mode_128, &sel_128, &fast_128, 12),
+            DualCcdMode::AsymmetricX3dPinned
+        );
+
+        // `LARP_CORES=title` maps 14 console processors onto group 0 cores cleanly,
+        // and drops a single mask that would have to span two processor groups.
+        let host_14: [GroupMask; CONSOLE_PROCESSORS] =
+            std::array::from_fn(|k| GroupMask { group: 0, mask: 3u64 << (k * 2) });
+        match placed_from_cores(0x1F00, &host_14) {
+            Placed::Host(gm) => assert_eq!(gm, GroupMask { group: 0, mask: 0x3FF_0000 }),
+            _ => panic!("expected Placed::Host"),
+        }
+        let mut split_14 = host_14;
+        split_14[13] = GroupMask { group: 1, mask: 0b11 };
+        assert!(matches!(placed_from_cores(1 << 13, &split_14), Placed::Host(GroupMask { group: 1, mask: 0b11 })));
+        assert!(matches!(placed_from_cores((1 << 12) | (1 << 13), &split_14), Placed::Dropped));
+        assert!(matches!(placed_from_cores(0, &host_14), Placed::AsItIs));
     }
 }
