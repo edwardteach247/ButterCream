@@ -1,7 +1,6 @@
 //! From larp frontier RC9 (cuddlyblanket, GPL-3.0-or-later) via gimzzy.
 //! Hair shadowed in the sun with the title's own `rt_local_shadows` (Low): issue #12,
-//! larp frontier. On by default; `LARP_HAIR_TILE_SHADOWS=off` (or `0`) leaves the
-//! title as it is. The title's bytes are compared first: another build of the title is left alone.
+//! larp frontier. The title's bytes are compared first: another build of the title is left alone.
 //!
 //! What the title does (game_scarlett_master.exe 1.0.2.1, image offsets). The sun's tiled shadows send
 //! a tile to the four hair programs (`CS_ShadowRenderTiledMiscHair*`) only when the tile
@@ -46,22 +45,9 @@ fn matches(base: usize, size: usize, at: usize, bytes: &[u8]) -> bool {
     unsafe { std::slice::from_raw_parts((base + at) as *const u8, bytes.len()) == bytes }
 }
 
-/// Applies the patch to the title image of `size` bytes at `base`, unless
-/// `LARP_HAIR_TILE_SHADOWS=off`. Call before the title runs.
+/// Applies the patch to the title image of `size` bytes at `base`. Call before the title runs.
 pub fn install(base: usize, size: usize) {
-    let mode = std::env::var("LARP_HAIR_TILE_SHADOWS").unwrap_or_default();
-    match mode.trim().to_ascii_lowercase().as_str() {
-        "off" | "0" => tracing::info!(
-            "title patch: hair tile shadows left as the title has them (LARP_HAIR_TILE_SHADOWS=off)"
-        ),
-        "" | "on" | "1" => tracing::info!("title patch: {}", hair_tile_shadows(base, size)),
-        other => {
-            tracing::warn!(
-                "title patch: LARP_HAIR_TILE_SHADOWS={other} is not known (on, off); on"
-            );
-            tracing::info!("title patch: {}", hair_tile_shadows(base, size));
-        }
-    }
+    tracing::info!("title patch: {}", hair_tile_shadows(base, size));
 }
 
 fn hair_tile_shadows(base: usize, size: usize) -> String {
@@ -78,7 +64,7 @@ fn hair_tile_shadows(base: usize, size: usize) -> String {
     {
         return format!("hair tile shadows: title+{BIT28_AT:#x} not patched: {e}");
     }
-    "hair in the hair tile shadows whatever rt_local_shadows is (LARP_HAIR_TILE_SHADOWS=off leaves it out)".into()
+    "hair in the hair tile shadows whatever rt_local_shadows is".into()
 }
 
 #[cfg(test)]

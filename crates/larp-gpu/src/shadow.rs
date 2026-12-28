@@ -539,20 +539,35 @@ const CARD_LEAST: u64 = 1 << 20;
 /// `Card::staging` lives in host RAM).
 const CARD_MOST: u64 = 1024 << 20;
 const CARD_MOST_LOW_VRAM: u64 = 384 << 20;
+/// Tight-budget (`< 8.5 GiB`, e.g. 8 GB GPUs) cap leaving VRAM headroom for
+/// `Geometry`, `Streamed`, `Textures`, and RTs (`120-redline e4c321f`). Note:
+/// `cardmem::tight_budget()` uses `< 12.5 GiB`, which would unintentionally cap
+/// 12 GB GPUs; we check `< 8.5 GiB` directly so `>= 10 GiB` GPUs stay at 1024 MiB.
+const CARD_MOST_TIGHT_VRAM_UNDER: u64 = 8_704 << 20;
+const CARD_MOST_TIGHT: u64 = 320 << 20;
 const CARD_MOST_ULTRA_LOW_VRAM: u64 = 64 << 20;
 
 /// Resolves the card-side copy byte cap (`LARP_SHADOW_CARD_MOST_MB`, `0` disables
 /// card-side copies). On `<= 4.5 GiB` GPUs (`ultra_low_vram`), defaults to
 /// `64 MiB` so hot `>= 1 MiB` writable buffers keep card-local VRAM bandwidth
 /// and hash-compare readback while staying bounded (`Card::before` hashes add
-/// only ~16 KiB per 64 MiB). `LARP_SHADOW_CARD_MOST_MB=0` still disables card
-/// copies completely (relying on `LARP_SHADOW_HOST_SETTLE` for coherency).
-fn card_most_bytes_for(low_vram: bool, ultra_low_vram: bool, env_mb: Option<&str>) -> u64 {
+/// only ~16 KiB per 64 MiB). On `< 8.5 GiB` GPUs, caps at `320 MiB`
+/// (`120-redline e4c321f`); on `8.5..10 GiB`, stays `384 MiB`; `>= 10 GiB`
+/// remains `1024 MiB`. `LARP_SHADOW_CARD_MOST_MB=0` still disables card copies
+/// completely (relying on `LARP_SHADOW_HOST_SETTLE` for coherency).
+fn card_most_bytes_for(
+    budget: Option<u64>,
+    low_vram: bool,
+    ultra_low_vram: bool,
+    env_mb: Option<&str>,
+) -> u64 {
     if let Some(mb) = env_mb.and_then(|v| v.trim().parse::<u64>().ok()) {
         return mb.min(4096) << 20;
     }
     if ultra_low_vram {
         CARD_MOST_ULTRA_LOW_VRAM
+    } else if budget.is_some_and(|b| b > 0 && b < CARD_MOST_TIGHT_VRAM_UNDER) {
+        CARD_MOST_TIGHT
     } else if low_vram {
         CARD_MOST_LOW_VRAM
     } else {
@@ -565,9 +580,11 @@ fn card_most_bytes() -> u64 {
     static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let env_raw = ENV.get_or_init(|| std::env::var("LARP_SHADOW_CARD_MOST_MB").ok());
     let figs = crate::cardmem::cached_figures().or_else(crate::cardmem::figures);
+    let budget = figs.map(|f| f.budget);
     let ultra_low = figs.is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget));
+    let tight_vram = budget.is_some_and(|b| b > 0 && b < CARD_MOST_TIGHT_VRAM_UNDER);
     let low = crate::cardmem::low_vram();
-    let most = card_most_bytes_for(low, ultra_low, env_raw.as_deref());
+    let most = card_most_bytes_for(budget, low, ultra_low, env_raw.as_deref());
     if !LOGGED.load(Ordering::Relaxed)
         && (figs.is_some() || env_raw.is_some())
         && !LOGGED.swap(true, Ordering::Relaxed)
@@ -575,6 +592,7 @@ fn card_most_bytes() -> u64 {
         tracing::info!(
             card_most_mb = most >> 20,
             low_vram = low,
+            tight_vram,
             ultra_low_vram = ultra_low,
             env_override = env_raw.as_deref().unwrap_or(""),
             "shadow: card-side copy cap (LARP_SHADOW_CARD_MOST_MB)"
@@ -1734,6 +1752,154 @@ fn take_stored(held: &mut [u8], now: &[u8], from: usize, failed: &[(usize, usize
 /// bytes stored ([`back_line`] says them).
 #[cfg(feature = "diagnostics")]
 static STORED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Copy merges that met a taken buffer, and the bytes of it neither read nor
+/// stored (`18-larpcity-neo 5745f291`).
+static TAKEN_SKIPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Reads title memory `[from, from + into.len())` except where it lies inside
+/// a taken buffer (`taken_parts_fn`). Inside excluded subranges, fills `into`
+/// with `instead` (the GPU's bytes for copy-back merges so nothing is stored
+/// there; the copy's own reference for CPU-side merges so no CPU write is seen)
+/// without reading title memory, avoiding `regions::stale_read`. Records the
+/// excluded ranges in `excluded` for [`store_outside_taken_with`].
+fn read_outside_taken_with(
+    from: usize,
+    into: &mut [u8],
+    instead: &[u8],
+    excluded: &mut Vec<(usize, usize)>,
+    mut taken_parts_fn: impl FnMut(usize, usize) -> Vec<(usize, usize)>,
+    mut read_fn: impl FnMut(usize, &mut [u8]) -> bool,
+) -> bool {
+    *excluded = taken_parts_fn(from, into.len());
+    if excluded.is_empty() {
+        return read_fn(from, into);
+    }
+    let end = from.saturating_add(into.len());
+    let mut at = from;
+    let mut skipped = 0u64;
+    for &(a, b) in excluded.iter() {
+        let lo = a.max(at);
+        let hi = b.min(end);
+        if lo >= hi {
+            continue;
+        }
+        if at < lo && !read_fn(at, &mut into[at - from..lo - from]) {
+            return false;
+        }
+        let off = lo - from;
+        let len = hi - lo;
+        if instead.len() >= off + len {
+            into[off..off + len].copy_from_slice(&instead[off..off + len]);
+        } else {
+            into[off..off + len].fill(0);
+        }
+        skipped += len as u64;
+        at = hi;
+    }
+    if at < end && !read_fn(at, &mut into[at - from..]) {
+        return false;
+    }
+    if skipped > 0 {
+        let nth = TAKEN_SKIPPED[0].fetch_add(1, Ordering::Relaxed) + 1;
+        TAKEN_SKIPPED[1].fetch_add(skipped, Ordering::Relaxed);
+        if nth.is_power_of_two() {
+            tracing::info!(
+                nth,
+                at = format_args!("{from:#x}"),
+                len = into.len(),
+                taken = excluded.len(),
+                skipped,
+                "copy merges: title memory inside buffers the GPU has taken is neither read nor stored"
+            );
+        }
+    }
+    true
+}
+
+#[inline]
+fn read_outside_taken(
+    from: usize,
+    into: &mut [u8],
+    instead: &[u8],
+    excluded: &mut Vec<(usize, usize)>,
+) -> bool {
+    read_outside_taken_with(
+        from,
+        into,
+        instead,
+        excluded,
+        crate::regions::taken_parts,
+        |addr, dst| crate::host::read_into(addr as *const u8, dst),
+    )
+}
+
+/// Clips `runs` (offsets in `bytes`, base `start`) against `excluded` ranges
+/// retained from [`read_outside_taken_with`] and invokes `store_fn` once per
+/// CPU-owned gap so neither a write nor its `watch::our_write` interval can
+/// ever straddle a taken buffer (`18-larpcity-neo 12ddf58e`).
+fn store_outside_taken_with(
+    start: usize,
+    bytes: &[u8],
+    runs: &[(usize, usize)],
+    excluded: &[(usize, usize)],
+    failed: &mut Vec<(usize, usize)>,
+    mut store_fn: impl FnMut(usize, &[u8], &[(usize, usize)], &mut Vec<(usize, usize)>) -> usize,
+) -> usize {
+    if runs.is_empty() {
+        return 0;
+    }
+    if excluded.is_empty() {
+        return store_fn(start, bytes, runs, failed);
+    }
+    let end = start.saturating_add(bytes.len());
+    let mut written = 0usize;
+    let mut i = 0usize;
+    let mut visible = Vec::new();
+    for (a, b) in outside(start, end, excluded.to_vec()) {
+        let gap_lo = a - start;
+        let gap_hi = b - start;
+        visible.clear();
+        while i < runs.len() {
+            let (offset, n) = runs[i];
+            let run_end = offset + n;
+            if run_end <= gap_lo {
+                i += 1;
+                continue;
+            }
+            if offset >= gap_hi {
+                break;
+            }
+            let lo = offset.max(gap_lo);
+            let hi = run_end.min(gap_hi);
+            if lo < hi {
+                visible.push((lo, hi - lo));
+            }
+            if run_end > gap_hi {
+                break;
+            }
+            i += 1;
+        }
+        if !visible.is_empty() {
+            written += store_fn(start, bytes, &visible, failed);
+        }
+        if i == runs.len() {
+            break;
+        }
+    }
+    written
+}
+
+#[inline]
+fn store_outside_taken(
+    start: usize,
+    bytes: &[u8],
+    runs: &[(usize, usize)],
+    excluded: &[(usize, usize)],
+    failed: &mut Vec<(usize, usize)>,
+) -> usize {
+    store_outside_taken_with(start, bytes, runs, excluded, failed, store_runs)
+}
 
 /// `[from, to)` without the ranges of `skip`, in order.
 /// Exclude GPU-owned (`Owner::Taken`) bytes from a mirror refresh, keeping the
@@ -2903,17 +3069,17 @@ pub(crate) fn back_line(frames: f64) {
 /// snapshot: `host` is the copy's bytes there, `old` the snapshot's. From
 /// the first byte that differs to the last, title memory is read into
 /// `title` (scratch, sized to that stretch) by `read` (the stretch's offset
-/// in the piece, where to), the GPU's bytes are put in ([`merge_piece`])
-/// and `host` takes the result. The stretch's offset in the piece, with
-/// `runs` (scratch) holding the runs to store, as offsets in the stretch
-/// (the bytes are `title`'s); none if nothing differs or title memory is
-/// not there.
+/// in the piece, the copy's bytes over that stretch, and where to read), the
+/// GPU's bytes are put in ([`merge_piece`]) and `host` takes the result. The
+/// stretch's offset in the piece, with `runs` (scratch) holding the runs to
+/// store, as offsets in the stretch (the bytes are `title`'s); none if
+/// nothing differs or title memory is not there.
 fn back_piece(
     host: &mut [u8],
     old: &[u8],
     title: &mut Vec<u8>,
     runs: &mut Vec<(usize, usize)>,
-    read: impl FnOnce(usize, &mut [u8]) -> bool,
+    read: impl FnOnce(usize, &[u8], &mut [u8]) -> bool,
 ) -> Option<(usize, usize, bool)> {
     // From the first byte that differs to the last: title memory is read
     // there only (a shader that sets a few words of a piece cost a read, a
@@ -2926,7 +3092,7 @@ fn back_piece(
         title.resize(n, 0);
     }
     let title = &mut title[..n];
-    if !read(first, title) {
+    if !read(first, host, title) {
         return None;
     }
     let conflict = has_concurrent_cpu_write(host, old, title);
@@ -5025,16 +5191,20 @@ impl Shadow {
             };
             // The pieces' guards opened together.
             self.opening(differing.iter().copied());
+            // No buffer is taken from the reads below until the stores are done.
+            let _takes_held = crate::regions::TakesHeld::new();
             // Sized to each stretch read (`back_piece`): a zeroed 64 KiB per
             // range, most of whose ranges differ nowhere, was most of the
             // work for small ranges.
-            let (mut title, mut runs) = (Vec::new(), Vec::new());
+            let (mut title, mut runs, mut excluded) = (Vec::new(), Vec::new(), Vec::new());
             for (at, n) in differing {
                 // SAFETY: inside the mapping; only the submitting thread
                 // writes it.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                 let old = &before[at - from..at - from + n];
-                let read = |first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
+                let read = |first: usize, instead: &[u8], title: &mut [u8]| {
+                    read_outside_taken(start + at + first, title, instead, &mut excluded)
+                };
                 let Some((first, merged, conflict)) = back_piece(host, old, &mut title, &mut runs, read) else {
                     continue;
                 };
@@ -5046,9 +5216,10 @@ impl Shadow {
                     crate::copyback::readbacks::mark_cpu_conflict(self.id);
                 }
                 audit_merge_piece(self, merged);
-                // Only the runs the GPU changed ([`merge_piece`]). The last
-                // landing of the range: a run not stored stays in the copy alone.
-                written += store_runs(start + at + first, &title, &runs, &mut Vec::new());
+                // Only the runs the GPU changed ([`merge_piece`]), clipped to
+                // CPU-owned gaps outside taken buffers. The last landing of the
+                // range: a run not stored stays in the copy alone.
+                written += store_outside_taken(start + at + first, &title, &runs, &excluded, &mut Vec::new());
             }
             // Our write shows as a title write at the copy's next refresh,
             // which copies those pages once more (some dozens of MB a
@@ -5134,9 +5305,12 @@ impl Shadow {
             title.resize(n, 0);
         }
         let title = &mut title[..n];
+        // No buffer is taken from the read below until the store is done.
+        let _takes_held = crate::regions::TakesHeld::new();
+        let mut excluded = Vec::new();
         // Title memory not there: looked at again when the next flight
         // that declared the range lands (the snapshot stays as it is).
-        if !crate::host::read_into((start + at) as *const u8, title) {
+        if !read_outside_taken(start + at, title, now, &mut excluded) {
             let id = self.id;
             race(5, || format!("copy {id}: merge of {:#x}+{n:#x} left, title memory not there", start + at));
             return 0;
@@ -5146,7 +5320,7 @@ impl Shadow {
         let merged = merge_piece(now, held, title, 0, &mut runs);
         audit_merge_piece(self, merged);
         let mut failed = Vec::new();
-        let stored = store_runs(start + at, title, &runs, &mut failed);
+        let stored = store_outside_taken(start + at, title, &runs, &excluded, &mut failed);
         take_stored(held, now, 0, &failed);
         stored
     }
@@ -5315,13 +5489,25 @@ impl Shadow {
                 // such a merge and compared after it would take the card's
                 // bytes for the title's.
                 let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+                // No buffer is taken from the read below until the title's bytes are in.
+                let _takes_held = crate::regions::TakesHeld::new();
+                let at = lo - start;
+                let own: &[u8] = if self.card.is_some() {
+                    // SAFETY: inside the mapping of the copy's CPU side.
+                    unsafe { std::slice::from_raw_parts(self.data.add(at), n) }
+                } else if let Some(snapshot) = before.as_ref() {
+                    // SAFETY: the snapshot's allocation holds the copy's bytes at `at..at + n`.
+                    unsafe { std::slice::from_raw_parts(snapshot.as_ptr().add(at), n) }
+                } else {
+                    &[]
+                };
+                let mut excluded = Vec::new();
                 // A page that is not there is left as it is, and looked at
                 // again next time.
-                if !crate::host::read_into(lo as *const u8, title) {
+                if !read_outside_taken(lo, title, own, &mut excluded) {
                     continue;
                 }
                 MERGED[0].fetch_add(1, Ordering::Relaxed);
-                let at = lo - start;
                 if self.card.is_some() {
                     // SAFETY: inside the mapping of the copy's CPU side,
                     // which only the submitting thread writes.
@@ -5369,6 +5555,7 @@ impl Shadow {
                         MERGED[2].fetch_add(bytes, Ordering::Relaxed);
                     }
                 }
+                drop(_takes_held);
                 drop(before);
                 // Taken, if the range holds all of the page that is in the
                 // copy; else the rest of it is the refresh's, which notes
@@ -6064,7 +6251,10 @@ impl Shadow {
         }
         let title = &mut title[..n];
         let mut written = 0;
-        if crate::host::read_into((start + at) as *const u8, title) {
+        // No buffer is taken from the read below until the store is done.
+        let _takes_held = crate::regions::TakesHeld::new();
+        let mut excluded = Vec::new();
+        if read_outside_taken(start + at, title, gpu, &mut excluded) {
             // As in `copy_back_with`: the card's byte where it is not what
             // it was before the submission, else the title's as read; the
             // CPU's side takes that, and only the card's runs are stored.
@@ -6074,12 +6264,13 @@ impl Shadow {
             audit_merge_piece(self, merged);
             old.copy_from_slice(title);
             // The last landing: a run not stored stays in the copy alone.
-            written = store_runs(start + at, title, &runs, &mut Vec::new());
+            written = store_outside_taken(start + at, title, &runs, &excluded, &mut Vec::new());
         } else {
             // Title memory is not mapped there: the copy keeps what the
             // card wrote, as before.
             old.copy_from_slice(gpu);
         }
+        drop(_takes_held);
         // The card's side and its "before" take the result.
         self.card_changed(at, at + n);
         written
@@ -6137,7 +6328,10 @@ impl Shadow {
             title.resize(n, 0);
         }
         let title = &mut title[..n];
-        let mapped = crate::host::read_into((start + at) as *const u8, title);
+        // No buffer is taken from the read below until the store is done.
+        let _takes_held = crate::regions::TakesHeld::new();
+        let mut excluded = Vec::new();
+        let mapped = read_outside_taken(start + at, title, gpu, &mut excluded);
         let mut runs = Vec::new();
         let mut merged = 0usize;
         let parts = outside(at, at + n, skip);
@@ -6160,7 +6354,7 @@ impl Shadow {
             return 0;
         }
         let mut failed = Vec::new();
-        let stored = store_runs(start + at, title, &runs, &mut failed);
+        let stored = store_outside_taken(start + at, title, &runs, &excluded, &mut failed);
         for &(a, b) in &parts {
             let (a, b) = (a - at, b - at);
             take_stored(&mut held[a..b], &gpu[a..b], a, &failed);
@@ -13225,13 +13419,13 @@ mod mem6_tests {
         let mut host_buf = now;
         let mut scratch = Vec::new();
         let mut bp_runs = Vec::new();
-        let res_same = back_piece(&mut host_buf, &was, &mut scratch, &mut bp_runs, |_, dst| {
+        let res_same = back_piece(&mut host_buf, &was, &mut scratch, &mut bp_runs, |_, _, dst| {
             dst.copy_from_slice(&[3, 4]);
             true
         });
         assert_eq!(res_same, None);
         let mut host_buf2 = now;
-        let res_diff = back_piece(&mut host_buf2, &was, &mut scratch, &mut bp_runs, |_, dst| {
+        let res_diff = back_piece(&mut host_buf2, &was, &mut scratch, &mut bp_runs, |_, _, dst| {
             dst.copy_from_slice(&[9, 9]);
             true
         });
@@ -15526,17 +15720,192 @@ mod shadow_dir_tests {
     }
 
     #[test]
-    fn card_most_bytes_selects_ultra_low_low_high_and_env_override() {
-        use super::{CARD_MOST, CARD_MOST_LOW_VRAM, CARD_MOST_ULTRA_LOW_VRAM, card_most_bytes_for};
+    fn card_most_bytes_selects_ultra_low_tight_low_high_and_env_override() {
+        use super::{
+            CARD_MOST, CARD_MOST_LOW_VRAM, CARD_MOST_TIGHT, CARD_MOST_TIGHT_VRAM_UNDER,
+            CARD_MOST_ULTRA_LOW_VRAM, card_most_bytes_for,
+        };
         assert_eq!(CARD_MOST_ULTRA_LOW_VRAM, 64 << 20);
-        assert_eq!(card_most_bytes_for(false, false, None), CARD_MOST);
-        assert_eq!(card_most_bytes_for(true, false, None), CARD_MOST_LOW_VRAM);
-        assert_eq!(card_most_bytes_for(true, true, None), 64 << 20);
-        assert_eq!(card_most_bytes_for(false, true, None), 64 << 20);
-        assert_eq!(card_most_bytes_for(true, true, Some("0")), 0);
-        assert_eq!(card_most_bytes_for(true, true, Some(" 256 ")), 256 << 20);
-        assert_eq!(card_most_bytes_for(false, false, Some("9999")), 4096 << 20);
-        assert_eq!(card_most_bytes_for(true, false, Some("bad")), CARD_MOST_LOW_VRAM);
+        assert_eq!(CARD_MOST_TIGHT, 320 << 20);
+        assert_eq!(CARD_MOST_TIGHT_VRAM_UNDER, 8_704 << 20);
+        assert_eq!(card_most_bytes_for(None, false, false, None), CARD_MOST);
+        assert_eq!(card_most_bytes_for(Some(12 << 30), false, false, None), 1024 << 20);
+        assert_eq!(card_most_bytes_for(Some(10 << 30), false, false, None), 1024 << 20);
+        assert_eq!(card_most_bytes_for(Some(9 << 30), true, false, None), CARD_MOST_LOW_VRAM);
+        assert_eq!(card_most_bytes_for(Some(8_704 << 20), true, false, None), CARD_MOST_LOW_VRAM);
+        assert_eq!(card_most_bytes_for(Some(8_703 << 20), true, false, None), 320 << 20);
+        assert_eq!(card_most_bytes_for(Some(8 << 30), true, false, None), 320 << 20);
+        assert_eq!(card_most_bytes_for(Some(8 << 30), false, false, None), 320 << 20);
+        assert_eq!(card_most_bytes_for(None, true, false, None), CARD_MOST_LOW_VRAM);
+        assert_eq!(card_most_bytes_for(Some(3 << 30), true, true, None), 64 << 20);
+        assert_eq!(card_most_bytes_for(Some(3 << 30), false, true, None), 64 << 20);
+        assert_eq!(card_most_bytes_for(Some(3 << 30), true, true, Some("0")), 0);
+        assert_eq!(card_most_bytes_for(Some(8 << 30), true, true, Some(" 256 ")), 256 << 20);
+        assert_eq!(card_most_bytes_for(Some(12 << 30), false, false, Some("9999")), 4096 << 20);
+        assert_eq!(card_most_bytes_for(Some(9 << 30), true, false, Some("bad")), CARD_MOST_LOW_VRAM);
+    }
+
+    #[test]
+    fn read_and_store_outside_taken_skip_holes_and_split_contiguous_runs() {
+        const BASE: usize = 0x7e00_0700_0000;
+        let mem = [0x11u8; 32];
+        let instead = [0xAAu8; 32];
+
+        // Case 1: full overlap -> zero reads, fills `into` with `instead`, zero stores.
+        let mut into = [0u8; 16];
+        let mut excluded = Vec::new();
+        let mut reads = Vec::new();
+        let ok = super::read_outside_taken_with(
+            BASE,
+            &mut into,
+            &instead[..16],
+            &mut excluded,
+            |at, len| vec![(at, at + len)],
+            |at, dst| {
+                reads.push((at - BASE, dst.len()));
+                true
+            },
+        );
+        assert!(ok);
+        assert!(reads.is_empty());
+        assert_eq!(into, [0xAAu8; 16]);
+        let mut store_calls = Vec::new();
+        let written = super::store_outside_taken_with(
+            BASE,
+            &into,
+            &[(0, 16)],
+            &excluded,
+            &mut Vec::new(),
+            |start, _, runs, _| {
+                store_calls.push((start - BASE, runs.to_vec()));
+                runs.iter().map(|r| r.1).sum()
+            },
+        );
+        assert_eq!(written, 0);
+        assert!(store_calls.is_empty());
+
+        // Case 2: two holes inside ONE contiguous changed run ([3..5) and [12..14)).
+        let mut into2 = [0u8; 16];
+        let mut reads2 = Vec::new();
+        let mut excluded2 = Vec::new();
+        let ok2 = super::read_outside_taken_with(
+            BASE,
+            &mut into2,
+            &instead[..16],
+            &mut excluded2,
+            |at, len| {
+                [(3usize, 5usize), (12usize, 14usize)]
+                    .into_iter()
+                    .filter_map(|(a, b)| {
+                        let lo = at.max(BASE + a);
+                        let hi = (at + len).min(BASE + b);
+                        (lo < hi).then_some((lo, hi))
+                    })
+                    .collect()
+            },
+            |at, dst| {
+                reads2.push((at - BASE, at - BASE + dst.len()));
+                dst.copy_from_slice(&mem[..dst.len()]);
+                true
+            },
+        );
+        assert!(ok2);
+        assert_eq!(reads2, vec![(0, 3), (5, 12), (14, 16)]);
+        for i in 0..16usize {
+            let hole = (3..5).contains(&i) || (12..14).contains(&i);
+            assert_eq!(into2[i], if hole { 0xAA } else { 0x11 }, "byte {i}");
+        }
+        let mut gap_writes = Vec::new();
+        let written2 = super::store_outside_taken_with(
+            BASE,
+            &into2,
+            &[(0, 16)],
+            &excluded2,
+            &mut Vec::new(),
+            |start, _, runs, _| {
+                assert_eq!(start, BASE);
+                gap_writes.push(runs.to_vec());
+                runs.iter().map(|r| r.1).sum()
+            },
+        );
+        assert_eq!(written2, 12);
+        assert_eq!(gap_writes, vec![vec![(0, 3)], vec![(5, 7)], vec![(14, 2)]]);
+
+        // Case 3: disjoint -> single full read, single full store.
+        let mut into3 = [0u8; 8];
+        let mut reads3 = Vec::new();
+        let mut excluded3 = Vec::new();
+        assert!(super::read_outside_taken_with(
+            BASE,
+            &mut into3,
+            &instead[..8],
+            &mut excluded3,
+            |_, _| Vec::new(),
+            |at, dst| {
+                reads3.push((at - BASE, dst.len()));
+                dst.copy_from_slice(&mem[..dst.len()]);
+                true
+            },
+        ));
+        assert_eq!(reads3, vec![(0, 8)]);
+        assert!(excluded3.is_empty());
+        let written3 = super::store_outside_taken_with(
+            BASE,
+            &into3,
+            &[(1, 4)],
+            &excluded3,
+            &mut Vec::new(),
+            |_, _, runs, _| {
+                assert_eq!(runs, &[(1, 4)]);
+                4
+            },
+        );
+        assert_eq!(written3, 4);
+
+        // Case 4: `back_piece` with `read_outside_taken_with` skips hole and leaves GPU bytes unchanged.
+        let mut host = [0x5Au8; 16];
+        let old = [0x00u8; 16];
+        let mut scratch = Vec::new();
+        let mut runs = Vec::new();
+        let mut excl = Vec::new();
+        let res = super::back_piece(&mut host, &old, &mut scratch, &mut runs, |first, ins, dst| {
+            super::read_outside_taken_with(
+                BASE + first,
+                dst,
+                ins,
+                &mut excl,
+                |_, _| vec![(BASE + 4, BASE + 8)],
+                |at, out| {
+                    assert!(at + out.len() <= BASE + 4 || at >= BASE + 8);
+                    out.fill(0x22);
+                    true
+                },
+            )
+        });
+        // `merge_piece` counts the full changed span (16 B) while `store_outside_taken_with`
+        // clips the actual write and watch interval to the 12 CPU-owned bytes outside [4..8).
+        assert_eq!(res, Some((0, 16, false)));
+        let mut final_title = vec![0x22u8; 16];
+        let stored = super::store_outside_taken_with(
+            BASE,
+            &scratch[..16],
+            &runs,
+            &excl,
+            &mut Vec::new(),
+            |start, bytes, sub_runs, _| {
+                let mut n = 0;
+                for &(off, len) in sub_runs {
+                    let lo = start - BASE + off;
+                    final_title[lo..lo + len].copy_from_slice(&bytes[off..off + len]);
+                    n += len;
+                }
+                n
+            },
+        );
+        assert_eq!(stored, 12);
+        for i in 0..16usize {
+            assert_eq!(final_title[i], if (4..8).contains(&i) { 0x22 } else { 0x5A }, "byte {i}");
+        }
     }
 
     #[test]
