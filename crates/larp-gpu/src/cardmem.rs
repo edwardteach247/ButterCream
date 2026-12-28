@@ -762,8 +762,13 @@ static LOOK_COUNT: AtomicU64 = AtomicU64::new(0);
 /// `IDXGIAdapter3::RegisterVideoMemoryBudgetChangeNotificationEvent` fires so the
 /// 50 ms `HELD` snapshot invalidates immediately on alt-tab / background-app / FG events.
 static BUDGET_CHANGE_EPOCH: AtomicU64 = AtomicU64::new(0);
-/// Total DXGI budget-change notification events observed (Stage-0 telemetry).
+/// Minimum interval between `BUDGET_CHANGE_EPOCH` invalidations so rapid ±3–5 MiB
+/// DXGI budget-jitter bursts don't thrash the 50 ms `HELD` cache (`GH #86`).
+const BUDGET_CHANGE_COOLDOWN_MS: u64 = 250;
+/// Total DXGI budget-change notification events observed (Stage-0 raw telemetry).
 static BUDGET_CHANGE_EVENTS: AtomicU64 = AtomicU64::new(0);
+/// Monotonic `now_ms()` of the last debounced `BUDGET_CHANGE_EPOCH` bump (`0` = never).
+static BUDGET_CHANGE_LAST_MS: AtomicU64 = AtomicU64::new(0);
 /// Total rising edges of the `< 10 GiB` discrete `NonLocal` spill latch (Stage-0 telemetry).
 static NON_LOCAL_SPILL_LATCHES: AtomicU64 = AtomicU64::new(0);
 
@@ -772,15 +777,36 @@ fn budget_change_epoch() -> u64 {
     BUDGET_CHANGE_EPOCH.load(Relaxed)
 }
 
-fn record_budget_change_event() -> u64 {
+#[inline]
+fn budget_change_should_invalidate(last_ms: u64, now_ms: u64, min_gap_ms: u64) -> bool {
+    last_ms == 0 || now_ms.saturating_sub(last_ms) >= min_gap_ms
+}
+
+fn record_budget_change_event_at(now_ms: u64) -> (u64, bool) {
     let n = BUDGET_CHANGE_EVENTS.fetch_add(1, Relaxed) + 1;
-    BUDGET_CHANGE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
-    n
+    let mut prev = BUDGET_CHANGE_LAST_MS.load(Relaxed);
+    loop {
+        if !budget_change_should_invalidate(prev, now_ms, BUDGET_CHANGE_COOLDOWN_MS) {
+            return (n, false);
+        }
+        match BUDGET_CHANGE_LAST_MS.compare_exchange_weak(
+            prev,
+            now_ms.max(1),
+            Relaxed,
+            Relaxed,
+        ) {
+            Ok(_) => {
+                BUDGET_CHANGE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+                return (n, true);
+            }
+            Err(actual) => prev = actual,
+        }
+    }
 }
 
 #[cfg(windows)]
 mod budget_watch {
-    use super::record_budget_change_event;
+    use super::record_budget_change_event_at;
     use std::thread::JoinHandle;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::Graphics::Dxgi::IDXGIAdapter3;
@@ -838,8 +864,12 @@ mod budget_watch {
                         // SAFETY: both handles remain alive until this thread exits and joins in `Drop`.
                         let res = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
                         if res == WAIT_OBJECT_0 {
-                            let events = record_budget_change_event();
-                            tracing::debug!(events, "card memory: DXGI budget change event invalidated HELD cache");
+                            let (events, invalidated) = record_budget_change_event_at(crate::host::now_ms());
+                            if invalidated {
+                                tracing::debug!(events, "card memory: DXGI budget change event invalidated HELD cache");
+                            } else {
+                                tracing::trace!(events, "card memory: DXGI budget change event debounced (<250 ms)");
+                            }
                         } else {
                             break;
                         }
@@ -4181,5 +4211,24 @@ mod tests {
         // Same frame once HELD elapses -> claims refresh again.
         assert!(try_begin_look_refresh(&l, 10, t0 + HELD, 5, &in_flight));
         assert!(in_flight.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn budget_change_should_invalidate_debounces_jitter_bursts() {
+        use super::{BUDGET_CHANGE_COOLDOWN_MS, budget_change_should_invalidate};
+
+        assert_eq!(BUDGET_CHANGE_COOLDOWN_MS, 250);
+        // First event always invalidates immediately (even at t = 0).
+        assert!(budget_change_should_invalidate(0, 0, BUDGET_CHANGE_COOLDOWN_MS));
+        assert!(budget_change_should_invalidate(0, 42, BUDGET_CHANGE_COOLDOWN_MS));
+        // Rapid jitter within 250 ms is debounced.
+        assert!(!budget_change_should_invalidate(1_000, 1_000, BUDGET_CHANGE_COOLDOWN_MS));
+        assert!(!budget_change_should_invalidate(1_000, 1_043, BUDGET_CHANGE_COOLDOWN_MS));
+        assert!(!budget_change_should_invalidate(1_000, 1_249, BUDGET_CHANGE_COOLDOWN_MS));
+        // Clock regression saturates to 0 < min_gap_ms -> stays debounced.
+        assert!(!budget_change_should_invalidate(1_000, 900, BUDGET_CHANGE_COOLDOWN_MS));
+        // At/after cooldown boundary -> invalidates immediately again.
+        assert!(budget_change_should_invalidate(1_000, 1_250, BUDGET_CHANGE_COOLDOWN_MS));
+        assert!(budget_change_should_invalidate(1_000, 5_000, BUDGET_CHANGE_COOLDOWN_MS));
     }
 }
