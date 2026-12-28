@@ -110,7 +110,7 @@ impl State {
         let window: Vec<Sample> = self
             .ring
             .iter()
-            .filter(|s| s.at_s >= sample.at_s.saturating_sub(WINDOW_S))
+            .filter(|s| s.at_s >= SETTLE_S && s.at_s >= sample.at_s.saturating_sub(WINDOW_S))
             .copied()
             .collect();
         let mut warning = None;
@@ -145,12 +145,21 @@ impl State {
 
     fn format_summary(&self) -> Option<String> {
         let last = self.ring.back()?;
-        let pts: Vec<(u64, u64)> = self
+        let min_s = last.at_s.saturating_sub(WINDOW_S);
+        let mut pts: Vec<(u64, u64)> = self
             .ring
             .iter()
-            .filter(|s| s.at_s >= last.at_s.saturating_sub(WINDOW_S))
+            .filter(|s| s.at_s >= SETTLE_S && s.at_s >= min_s)
             .map(|s| (s.at_s, s.card_used))
             .collect();
+        if pts.is_empty() {
+            pts = self
+                .ring
+                .iter()
+                .filter(|s| s.at_s >= min_s)
+                .map(|s| (s.at_s, s.card_used))
+                .collect();
+        }
         Some(format!(
             "memwatch: vram={} / {} MiB ({}%), tracked={} MiB, texheap_empty={} MiB, slope={:.1} MiB/min, trims={}",
             last.card_used >> 20,
@@ -286,8 +295,10 @@ mod tests {
             };
             let (warn, trim) = st.ingest(sample);
             assert!(!trim);
-            if m == 10 {
-                assert!(warn.is_some(), "expected warning right at SETTLE_S");
+            if m <= 10 {
+                assert!(warn.is_none(), "expected no warning before settled baseline (m={m})");
+            } else if m == 11 {
+                assert!(warn.is_some(), "expected warning on first interval after SETTLE_S");
             }
         }
         let over = Sample {
@@ -298,5 +309,41 @@ mod tests {
         };
         assert!(st.ingest(over).1);
         assert!(st.format_summary().unwrap().contains("vram=8100 / 8000 MiB"));
+    }
+
+    #[test]
+    fn boot_ramp_before_settle_does_not_warn() {
+        let mut st = State::new(20.0);
+        for m in 0..=15u64 {
+            let used_mib = if m == 0 {
+                0
+            } else if m <= 5 {
+                m * 1217 / 5
+            } else {
+                1217
+            };
+            let mut pools_card = [0; POOLS.len()];
+            pools_card[0] = used_mib << 20;
+            let sample = Sample {
+                at_s: m * 60,
+                card_budget: 8000 << 20,
+                card_used: used_mib << 20,
+                tracked_card: used_mib << 20,
+                texheap_empty: 0,
+                pools_card,
+            };
+            let (warn, trim) = st.ingest(sample);
+            assert!(!trim);
+            assert!(
+                warn.is_none(),
+                "unexpected warning after boot ramp at m={m} ({}s): {warn:?}",
+                sample.at_s
+            );
+        }
+        let summary = st.format_summary().unwrap();
+        assert!(
+            summary.contains("slope=0.0 MiB/min"),
+            "expected flat settled slope in summary: {summary}"
+        );
     }
 }
