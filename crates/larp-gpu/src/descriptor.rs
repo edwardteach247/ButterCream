@@ -6356,10 +6356,12 @@ pub(crate) extern "system" fn create_placed_srv(
         let shape_set = unsafe { hot_buf_shapes_ptr().add(idx) };
         prefetch_buf_hot_shape(shape_set);
         // Resolve the shader-visible heap slot and `HostHeap` once while
-        // `HOT_BUF_SHAPES[idx]` is in flight, and prefetch `host.made[index]`,
-        // `is_buffer`, and `is_registry_tex` before the shape slot lookup.
+        // `HOT_BUF_SHAPES[idx]` is in flight, and prefetch `STRIPE[handle]`,
+        // `host.made[index]`, `is_buffer`, `is_registry_tex`, and
+        // `changed.bits` before the shape slot lookup.
         let resolved = shader_slot(handle);
         let host_ptr = if let Some((heap, index)) = resolved {
+            prefetch_stripe(handle);
             if let Some(Some(host)) = heap.host.get() {
                 host.prefetch_mirror_slot_for_buf(index);
                 std::ptr::from_ref(host)
