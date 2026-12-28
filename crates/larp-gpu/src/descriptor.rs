@@ -3078,7 +3078,9 @@ struct BufHotShapeSlot {
     r_flags_format: u64,
     mapping_d_flags: u64,
     stored: u32,
-    _pad: [u8; 12],
+    /// Only meaningful on way 0 (`set.0[0].mru`): 0 => way 0 is MRU, 1 => way 1 is MRU.
+    mru: u8,
+    _pad: [u8; 11],
 }
 
 #[repr(C, align(64))]
@@ -3102,7 +3104,8 @@ impl BufHotShapeSlot {
         r_flags_format: 0,
         mapping_d_flags: 0,
         stored: 0,
-        _pad: [0; 12],
+        mru: 0,
+        _pad: [0; 11],
     };
 }
 
@@ -3372,10 +3375,19 @@ unsafe fn hot_buf_shape_lookup_set(
     mp_df: u64,
 ) -> Option<u32> {
     // SAFETY: caller ensures `set` points to a valid thread-local `HOT_BUF_SHAPES` entry.
-    let set = unsafe { &mut *set };
+    // Keep raw pointer provenance across both ways so reading/updating `(*base).mru`
+    // avoids creating an overlapping `&mut` and replaces the 128-byte `swap(0, 1)`
+    // with a 1-byte MRU bit update on LRU hits only (0 writes on repeated MRU hits).
+    let opt_on = draw_cpu_opt_enabled();
+    let base = set.cast::<BufHotShapeSlot>();
+    let mru = if opt_on {
+        usize::from(unsafe { (*base).mru } & 1)
+    } else {
+        0
+    };
     if let Some(n) = unsafe {
         hot_buf_shape_lookup_slot(
-            &set.0[0],
+            base.add(mru),
             alignment,
             width,
             first_element,
@@ -3386,10 +3398,11 @@ unsafe fn hot_buf_shape_lookup_set(
     } {
         return Some(n);
     }
-    if draw_cpu_opt_enabled()
-        && let Some(n) = unsafe {
+    if opt_on {
+        let lru = mru ^ 1;
+        if let Some(n) = unsafe {
             hot_buf_shape_lookup_slot(
-                &set.0[1],
+                base.add(lru),
                 alignment,
                 width,
                 first_element,
@@ -3397,11 +3410,13 @@ unsafe fn hot_buf_shape_lookup_set(
                 rf_fmt,
                 mp_df,
             )
+        } {
+            unsafe { (*base).mru = lru as u8 };
+            if lru != 0 {
+                count_draw_cpu_opt(DrawCpuOpt::BufShapeWay1);
+            }
+            return Some(n);
         }
-    {
-        set.0.swap(0, 1);
-        count_draw_cpu_opt(DrawCpuOpt::BufShapeWay1);
-        return Some(n);
     }
     None
 }
@@ -3444,25 +3459,54 @@ fn hot_buf_shape_put_packed(
         r_flags_format: rf_fmt,
         mapping_d_flags: mp_df,
         stored: number + 1,
-        _pad: [0; 12],
+        mru: 0,
+        _pad: [0; 11],
     };
     // SAFETY: leaf TLS access, no re-entrancy; index masked to `0..HOT_BUF_SHAPES_SETS`.
     let set = unsafe { &mut *hot_buf_shapes_ptr().add(idx & (HOT_BUF_SHAPES_SETS - 1)) };
-    if draw_cpu_opt_enabled()
-        && !(set.0[0].stored != 0
-            && buf_hot_shape_slot_eq_packed(
-                &set.0[0],
-                alignment,
-                width,
-                first_element,
-                num_elements_stride,
-                rf_fmt,
-                mp_df,
-            ))
-    {
-        set.0[1] = set.0[0];
+    if !draw_cpu_opt_enabled() {
+        set.0[0] = new_slot;
+        return;
     }
-    set.0[0] = new_slot;
+    if set.0[0].stored != 0
+        && buf_hot_shape_slot_eq_packed(
+            &set.0[0],
+            alignment,
+            width,
+            first_element,
+            num_elements_stride,
+            rf_fmt,
+            mp_df,
+        )
+    {
+        set.0[0].stored = number + 1;
+        set.0[0].mru = 0;
+        return;
+    }
+    if set.0[1].stored != 0
+        && buf_hot_shape_slot_eq_packed(
+            &set.0[1],
+            alignment,
+            width,
+            first_element,
+            num_elements_stride,
+            rf_fmt,
+            mp_df,
+        )
+    {
+        set.0[1].stored = number + 1;
+        set.0[0].mru = 1;
+        return;
+    }
+    let victim = if set.0[0].stored == 0 {
+        0
+    } else if set.0[1].stored == 0 {
+        1
+    } else {
+        usize::from((set.0[0].mru & 1) ^ 1)
+    };
+    set.0[victim] = new_slot;
+    set.0[0].mru = victim as u8;
 }
 
 #[cfg(test)]
@@ -6001,8 +6045,186 @@ fn resolve_placed_srv_shape_miss(
     [i, generation]
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StdBufSrvPacked {
+    align: u64,
+    width: u64,
+    first_element: u64,
+    num_elements_stride: u64,
+    rf_fmt: u64,
+    mp_df: u64,
+    address: u64,
+}
+
+#[cfg(target_endian = "little")]
+#[inline(always)]
+unsafe fn load_placed_res_std_aligned8(rp: *const u32) -> Option<(u64, u64, u32)> {
+    // SAFETY: caller verified `rp` is 8-byte aligned and covers 14 `u32`s (`rp[0] == 1`).
+    // Validate `r3..r5` first so they die immediately without touching `dp` on non-std buffers.
+    unsafe {
+        let r3 = rp.add(6).cast::<u64>().read_volatile();
+        let r4 = rp.add(8).cast::<u64>().read_volatile();
+        let r5 = rp.add(10).cast::<u64>().read_volatile();
+        if ((r3 ^ STD_BUF_LANE3) | (r4 ^ STD_BUF_LANE4) | (r5 ^ STD_BUF_LANE5)) != 0 {
+            return None;
+        }
+        let align = rp.add(2).cast::<u64>().read_volatile();
+        let width = rp.add(4).cast::<u64>().read_volatile();
+        let r_flags = rp.add(12).read_volatile();
+        Some((align, width, r_flags))
+    }
+}
+
+#[cfg(target_endian = "little")]
+#[inline(always)]
+unsafe fn load_placed_res_std_aligned4(rp: *const u32) -> Option<(u64, u64, u32)> {
+    // SAFETY: caller verified `rp` is 4-byte aligned and covers 14 `u32`s (`rp[0] == 1`).
+    // Exact-width naturally aligned 4-byte volatile loads avoid cache-line/page splits.
+    let pack = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
+    unsafe {
+        let r3 = pack(rp.add(6).read_volatile(), rp.add(7).read_volatile());
+        let r4 = pack(rp.add(8).read_volatile(), rp.add(9).read_volatile());
+        let r5 = pack(rp.add(10).read_volatile(), rp.add(11).read_volatile());
+        if ((r3 ^ STD_BUF_LANE3) | (r4 ^ STD_BUF_LANE4) | (r5 ^ STD_BUF_LANE5)) != 0 {
+            return None;
+        }
+        let align = pack(rp.add(2).read_volatile(), rp.add(3).read_volatile());
+        let width = pack(rp.add(4).read_volatile(), rp.add(5).read_volatile());
+        let r_flags = rp.add(12).read_volatile();
+        Some((align, width, r_flags))
+    }
+}
+
+#[cfg(target_endian = "little")]
+#[inline(always)]
+unsafe fn load_placed_desc_std_aligned8(dp: *const u32) -> (u32, u32, u64, u64, u32, u64) {
+    // SAFETY: caller verified `dp` is 8-byte aligned and covers 16 `u32`s (`dp[1] == 1`).
+    unsafe {
+        let format = dp.read_volatile();
+        let mapping = dp.add(2).read_volatile();
+        let first_element = dp.add(4).cast::<u64>().read_volatile();
+        let num_elements_stride = dp.add(6).cast::<u64>().read_volatile();
+        let d_flags = dp.add(8).read_volatile();
+        let address = dp.add(10).cast::<u64>().read_volatile();
+        (format, mapping, first_element, num_elements_stride, d_flags, address)
+    }
+}
+
+#[cfg(target_endian = "little")]
+#[inline(always)]
+unsafe fn load_placed_desc_std_aligned4(dp: *const u32) -> (u32, u32, u64, u64, u32, u64) {
+    // SAFETY: caller verified `dp` is 4-byte aligned and covers 16 `u32`s (`dp[1] == 1`).
+    let pack = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
+    unsafe {
+        let format = dp.read_volatile();
+        let mapping = dp.add(2).read_volatile();
+        let first_element = pack(dp.add(4).read_volatile(), dp.add(5).read_volatile());
+        let num_elements_stride = pack(dp.add(6).read_volatile(), dp.add(7).read_volatile());
+        let d_flags = dp.add(8).read_volatile();
+        let address = pack(dp.add(10).read_volatile(), dp.add(11).read_volatile());
+        (format, mapping, first_element, num_elements_stride, d_flags, address)
+    }
+}
+
+/// Extracts the 6 packed standard-buffer scalars and `address` directly from
+/// `(rp, dp)` (`rp[0] == 1 && dp[1] == 1`) without constructing a 96-byte
+/// `[u64; 12]` temporary array. Returns `Err(true)` when standard invariant lanes
+/// `r3..r5` mismatch, or `Err(false)` when `address` exceeds `PLACED_ADDRESS_BITS`.
+#[inline(always)]
+unsafe fn load_placed_std_buf_srv_packed(
+    rp: *const u32,
+    dp: *const u32,
+) -> Result<StdBufSrvPacked, bool> {
+    // SAFETY: caller verified `rp` covers 14 `u32`s (`rp[0] == 1`) and
+    // `dp` covers 16 `u32`s (`dp[1] == 1`). Words `dp[12..16]` are unused.
+    unsafe {
+        #[cfg(target_endian = "little")]
+        let (align, width, r_flags, format, mapping, first_element, num_elements_stride, d_flags, address) = {
+            let align_bits = (rp as usize) | (dp as usize);
+            if align_bits & 7 == 0 {
+                note_desc_align_seen(ALIGN_SEEN_SRV_8);
+                let Some((align, width, r_flags)) = load_placed_res_std_aligned8(rp) else {
+                    return Err(true);
+                };
+                let (format, mapping, first_element, num_elements_stride, d_flags, address) =
+                    load_placed_desc_std_aligned8(dp);
+                (align, width, r_flags, format, mapping, first_element, num_elements_stride, d_flags, address)
+            } else if align_bits & 3 == 0 {
+                note_desc_align_seen(ALIGN_SEEN_SRV_4);
+                let res = if (rp as usize) & 7 == 0 {
+                    load_placed_res_std_aligned8(rp)
+                } else {
+                    load_placed_res_std_aligned4(rp)
+                };
+                let Some((align, width, r_flags)) = res else {
+                    return Err(true);
+                };
+                let (format, mapping, first_element, num_elements_stride, d_flags, address) =
+                    if (dp as usize) & 7 == 0 {
+                        load_placed_desc_std_aligned8(dp)
+                    } else {
+                        load_placed_desc_std_aligned4(dp)
+                    };
+                (align, width, r_flags, format, mapping, first_element, num_elements_stride, d_flags, address)
+            } else {
+                let (lanes, address) = load_placed_buffer_srv_lanes_unaligned(rp, dp);
+                if address >> PLACED_ADDRESS_BITS != 0 {
+                    return Err(false);
+                }
+                if !is_std_buf_srv_lanes(&lanes) {
+                    return Err(true);
+                }
+                return Ok(StdBufSrvPacked {
+                    align: lanes[1],
+                    width: lanes[2],
+                    first_element: lanes[9],
+                    num_elements_stride: lanes[10],
+                    rf_fmt: pack_buf_rf_fmt(&lanes),
+                    mp_df: pack_buf_mp_df(&lanes),
+                    address,
+                });
+            }
+        };
+        #[cfg(not(target_endian = "little"))]
+        {
+            let (lanes, address) = load_placed_buffer_srv_lanes(rp, dp);
+            if address >> PLACED_ADDRESS_BITS != 0 {
+                return Err(false);
+            }
+            if !is_std_buf_srv_lanes(&lanes) {
+                return Err(true);
+            }
+            return Ok(StdBufSrvPacked {
+                align: lanes[1],
+                width: lanes[2],
+                first_element: lanes[9],
+                num_elements_stride: lanes[10],
+                rf_fmt: pack_buf_rf_fmt(&lanes),
+                mp_df: pack_buf_mp_df(&lanes),
+                address,
+            });
+        }
+        #[cfg(target_endian = "little")]
+        {
+            if address >> PLACED_ADDRESS_BITS != 0 {
+                return Err(false);
+            }
+            Ok(StdBufSrvPacked {
+                align,
+                width,
+                first_element,
+                num_elements_stride,
+                rf_fmt: u64::from(r_flags) | (u64::from(format) << 32),
+                mp_df: u64::from(mapping) | (u64::from(d_flags) << 32),
+                address,
+            })
+        }
+    }
+}
+
 /// Out-of-line fallback for placed buffer SRVs when `LARP_FAST_BUF_SHAPE=0`,
 /// `address` exceeds `PLACED_ADDRESS_BITS`, or descriptor invariant lanes are non-standard.
+#[cold]
 #[inline(never)]
 unsafe fn create_placed_srv_buffer_srv_fallback(
     rp: *const u32,
@@ -6095,24 +6317,33 @@ pub(crate) extern "system" fn create_placed_srv(
             create_placed_srv_buffer_non_dim1(resource, desc, handle);
             return;
         }
-        // SAFETY: `r0 == 1` and `dp[1] == 1`. Extract only the 6 standard-buffer
-        // scalars after checking `is_std_buf_srv_lanes` so `lanes[3..6]` die before
-        // `shader_slot` and zero 96-byte `[u64; 12]` spill occurs on the hot path.
-        let (lanes, address) = unsafe { load_placed_buffer_srv_lanes(rp, dp) };
-        let fast_on = fast_buf_shape_enabled() && address >> PLACED_ADDRESS_BITS == 0;
-        if !fast_on || !is_std_buf_srv_lanes(&lanes) {
+        if !fast_buf_shape_enabled() {
             // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
             unsafe {
-                create_placed_srv_buffer_srv_fallback(rp, dp, handle, fast_on);
+                create_placed_srv_buffer_srv_fallback(rp, dp, handle, false);
             }
             return;
         }
-        let align = lanes[1];
-        let width = lanes[2];
-        let first_element = lanes[9];
-        let num_elements_stride = lanes[10];
-        let rf_fmt = pack_buf_rf_fmt(&lanes);
-        let mp_df = pack_buf_mp_df(&lanes);
+        // SAFETY: `r0 == 1` and `dp[1] == 1`. Extract the 6 standard-buffer scalars
+        // directly without constructing a 96-byte `[u64; 12]` temporary array.
+        let StdBufSrvPacked {
+            align,
+            width,
+            first_element,
+            num_elements_stride,
+            rf_fmt,
+            mp_df,
+            address,
+        } = match unsafe { load_placed_std_buf_srv_packed(rp, dp) } {
+            Ok(packed) => packed,
+            Err(nonstd) => {
+                // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
+                unsafe {
+                    create_placed_srv_buffer_srv_fallback(rp, dp, handle, nonstd);
+                }
+                return;
+            }
+        };
         let idx = buf_hot_shape_index_packed(
             align,
             width,
@@ -7417,6 +7648,261 @@ mod null_view_tests {
         } else {
             assert_eq!(hot_buf_shape_lookup(target_idx, &b), Some(20));
             assert_eq!(hot_buf_shape_lookup(target_idx, &a), None);
+        }
+    }
+
+    #[test]
+    fn hot_buf_shapes_one_bit_mru_matches_swap_lru_reference() {
+        assert_eq!(std::mem::size_of::<BufHotShapeSlot>(), 64);
+        assert_eq!(std::mem::align_of::<BufHotShapeSlot>(), 64);
+        assert_eq!(std::mem::size_of::<BufHotShapeSet>(), 128);
+        assert_eq!(std::mem::align_of::<BufHotShapeSet>(), 64);
+        assert_eq!(std::mem::size_of::<[BufHotShapeSet; HOT_BUF_SHAPES_SETS]>(), 16_384);
+
+        let make = |width: u64| -> [u64; 12] {
+            [
+                1,
+                0,
+                width,
+                STD_BUF_LANE3,
+                STD_BUF_LANE4,
+                STD_BUF_LANE5,
+                1,
+                0x0001_0001,
+                0,
+                0,
+                16 | (4u64 << 32),
+                1,
+            ]
+        };
+        let target_idx = buf_hot_shape_index(&make(512));
+        let mut keys = Vec::new();
+        for step in 1u64..100_000 {
+            let cand = make(512 + step * 16);
+            if buf_hot_shape_index(&cand) == target_idx {
+                keys.push(cand);
+                if keys.len() == 4 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(keys.len(), 4, "failed to find 4 colliding buffer shapes");
+        if !draw_cpu_opt_enabled() {
+            return;
+        }
+
+        // Reference swap-based 2-way LRU: index 0 = MRU, index 1 = LRU.
+        let mut ref_set: [Option<([u64; 12], u32)>; 2] = [None, None];
+        let ref_lookup = |s: &mut [Option<([u64; 12], u32)>; 2], k: &[u64; 12]| -> Option<u32> {
+            if let Some((rk, rv)) = s[0]
+                && rk == *k
+            {
+                return Some(rv);
+            }
+            if let Some((rk, rv)) = s[1]
+                && rk == *k
+            {
+                s.swap(0, 1);
+                return Some(rv);
+            }
+            None
+        };
+        let ref_put = |s: &mut [Option<([u64; 12], u32)>; 2], k: [u64; 12], v: u32| {
+            if !(matches!(s[0], Some((rk, _)) if rk == k)) {
+                s[1] = s[0];
+            }
+            s[0] = Some((k, v));
+        };
+
+        unsafe { *hot_buf_shapes_ptr().add(target_idx) = BufHotShapeSet::EMPTY };
+        let mru_bit = || unsafe { (*hot_buf_shapes_ptr().add(target_idx)).0[0].mru };
+
+        // Explicit transitions: way-0 hit, way-1 hit, repeated MRU hits leave `mru` steady,
+        // same-key overwrites on both ways, and evictions when mru == 0 and mru == 1.
+        hot_buf_shape_put(target_idx, &keys[0], 1);
+        ref_put(&mut ref_set, keys[0], 1);
+        assert_eq!(mru_bit(), 0);
+
+        hot_buf_shape_put(target_idx, &keys[1], 2);
+        ref_put(&mut ref_set, keys[1], 2);
+        assert_eq!(mru_bit(), 1);
+        assert_eq!(hot_buf_shape_lookup(target_idx, &keys[1]), ref_lookup(&mut ref_set, &keys[1]));
+        assert_eq!(mru_bit(), 1);
+
+        // Overwrite way-1 entry (keys[1]) while way 1 is MRU -> stays MRU, preserves keys[0].
+        hot_buf_shape_put(target_idx, &keys[1], 22);
+        ref_put(&mut ref_set, keys[1], 22);
+        assert_eq!(mru_bit(), 1);
+        assert_eq!(hot_buf_shape_lookup(target_idx, &keys[0]), ref_lookup(&mut ref_set, &keys[0]));
+        assert_eq!(mru_bit(), 0);
+
+        // Overwrite way-1 entry (keys[1]) while way 0 is MRU -> promotes keys[1] to MRU.
+        hot_buf_shape_put(target_idx, &keys[1], 23);
+        ref_put(&mut ref_set, keys[1], 23);
+        assert_eq!(mru_bit(), 1);
+
+        // Eviction while mru == 1 replaces way 0 (keys[0]) and marks way 0 as MRU.
+        hot_buf_shape_put(target_idx, &keys[2], 3);
+        ref_put(&mut ref_set, keys[2], 3);
+        assert_eq!(mru_bit(), 0);
+        assert_eq!(hot_buf_shape_lookup(target_idx, &keys[0]), None);
+        assert_eq!(ref_lookup(&mut ref_set, &keys[0]), None);
+
+        // Eviction while mru == 0 replaces way 1 (keys[1]) and marks way 1 as MRU.
+        hot_buf_shape_put(target_idx, &keys[3], 4);
+        ref_put(&mut ref_set, keys[3], 4);
+        assert_eq!(mru_bit(), 1);
+        assert_eq!(hot_buf_shape_lookup(target_idx, &keys[1]), None);
+        assert_eq!(ref_lookup(&mut ref_set, &keys[1]), None);
+
+        // 256-step deterministic fuzz against swap-LRU reference.
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+        for step in 0u32..256 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let k_idx = ((rng >> 32) as usize) & 3;
+            if (rng & 3) == 0 {
+                let val = 100 + step;
+                hot_buf_shape_put(target_idx, &keys[k_idx], val);
+                ref_put(&mut ref_set, keys[k_idx], val);
+            } else {
+                let got = hot_buf_shape_lookup(target_idx, &keys[k_idx]);
+                let want = ref_lookup(&mut ref_set, &keys[k_idx]);
+                assert_eq!(got, want, "step {step} key {k_idx} diverged from swap LRU");
+            }
+            assert!(mru_bit() <= 1, "mru bit out of range");
+        }
+
+        // Invalidation of way 0 leaves way 1 live; next insert refills way 0 without evicting way 1.
+        unsafe { *hot_buf_shapes_ptr().add(target_idx) = BufHotShapeSet::EMPTY };
+        hot_buf_shape_put(target_idx, &keys[0], 70);
+        hot_buf_shape_put(target_idx, &keys[1], 71);
+        unsafe { (*hot_buf_shapes_ptr().add(target_idx)).0[0].stored = 0 };
+        assert_eq!(hot_buf_shape_lookup(target_idx, &keys[0]), None);
+        assert_eq!(hot_buf_shape_lookup(target_idx, &keys[1]), Some(71));
+        hot_buf_shape_put(target_idx, &keys[2], 72);
+        assert_eq!(hot_buf_shape_lookup(target_idx, &keys[1]), Some(71));
+        assert_eq!(hot_buf_shape_lookup(target_idx, &keys[2]), Some(72));
+
+        // Invalidation of way 1 leaves way 0 live; next insert refills way 1 without evicting way 0.
+        unsafe { (*hot_buf_shapes_ptr().add(target_idx)).0[1].stored = 0 };
+        assert_eq!(hot_buf_shape_lookup(target_idx, &keys[1]), None);
+        assert_eq!(hot_buf_shape_lookup(target_idx, &keys[2]), Some(72));
+        hot_buf_shape_put(target_idx, &keys[3], 73);
+        assert_eq!(hot_buf_shape_lookup(target_idx, &keys[2]), Some(72));
+        assert_eq!(hot_buf_shape_lookup(target_idx, &keys[3]), Some(73));
+    }
+
+    #[test]
+    fn load_placed_std_buf_srv_packed_matches_lanes_across_alignments() {
+        let base_res: [u32; 14] = [
+            1, 0, 0x0001_0000, 0x0000_0002, 0x0010_0000, 0x0000_0003, 1, 0x0001_0001, 0, 1, 0, 1,
+            0x0000_0005, 0,
+        ];
+        let shapes: &[(u32, u32, u32, u32, u32, u32, u32, u32, u32, u32)] = &[
+            // (format, mapping, fe_lo, fe_hi, num_el, stride, d_flags, addr_lo, addr_hi, r_flags)
+            (41, 5768, 16, 0, 2048, 0, 1, 0x2000, 0x1, 0x4),
+            (0, 5768, 0x8000_0010, 0x2, 4096, 64, 0, 0x1234_5678, 0x3, 0x0),
+            (28, 0x1234, 7, 0x5, 1024, 16, 2, 0x0000_0000, 0x0, 0x10),
+        ];
+
+        #[repr(align(64))]
+        struct AlignedBuf([u8; 160]);
+        let mut res_buf = AlignedBuf([0u8; 160]);
+        let mut desc_buf = AlignedBuf([0u8; 160]);
+        let offsets = [0usize, 4, 8, 12, 1, 2, 3, 5];
+
+        for &(fmt, map, fe_lo, fe_hi, num_el, stride, d_flags, addr_lo, addr_hi, r_flags) in shapes {
+            let mut raw_res = base_res;
+            raw_res[12] = r_flags;
+            let raw_desc: [u32; 16] = [
+                fmt, 1, map, 0, fe_lo, fe_hi, num_el, stride, d_flags, 0, addr_lo, addr_hi, 0, 0,
+                0, 0,
+            ];
+            for &ro in &offsets {
+                for &d_off in &offsets {
+                    // SAFETY: buffers are 160 bytes; max offset 12 + 64 = 76 <= 160.
+                    let rp = unsafe { res_buf.0.as_mut_ptr().add(ro) };
+                    let dp = unsafe { desc_buf.0.as_mut_ptr().add(d_off) };
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(raw_res.as_ptr().cast::<u8>(), rp, 56);
+                        std::ptr::copy_nonoverlapping(raw_desc.as_ptr().cast::<u8>(), dp, 64);
+                        let (want_lanes, want_addr) =
+                            load_placed_buffer_srv_lanes(rp.cast::<u32>(), dp.cast::<u32>());
+                        let got = load_placed_std_buf_srv_packed(rp.cast::<u32>(), dp.cast::<u32>())
+                            .expect("standard buffer must succeed");
+                        assert_eq!(got.align, want_lanes[1], "ro={ro} do={d_off}");
+                        assert_eq!(got.width, want_lanes[2], "ro={ro} do={d_off}");
+                        assert_eq!(got.first_element, want_lanes[9], "ro={ro} do={d_off}");
+                        assert_eq!(got.num_elements_stride, want_lanes[10], "ro={ro} do={d_off}");
+                        assert_eq!(got.rf_fmt, pack_buf_rf_fmt(&want_lanes), "ro={ro} do={d_off}");
+                        assert_eq!(got.mp_df, pack_buf_mp_df(&want_lanes), "ro={ro} do={d_off}");
+                        assert_eq!(got.address, want_addr, "ro={ro} do={d_off}");
+                        assert_eq!(
+                            std_buf_srv_lanes_from_packed(
+                                got.align,
+                                got.width,
+                                got.first_element,
+                                got.num_elements_stride,
+                                got.rf_fmt,
+                                got.mp_df,
+                            ),
+                            want_lanes,
+                            "ro={ro} do={d_off}"
+                        );
+                        let [i, g] = placed_words(1, want_addr);
+                        assert_eq!(
+                            stage::carry_placed_buffer_srv_std(
+                                got.align,
+                                got.width,
+                                got.first_element,
+                                got.num_elements_stride,
+                                got.rf_fmt,
+                                got.mp_df,
+                                got.address,
+                                i,
+                                g,
+                            ),
+                            stage::carry_placed_buffer_srv_lanes(&want_lanes, want_addr, i, g),
+                            "ro={ro} do={d_off}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Every invariant word in r3..r5 (raw_res[6..12]) must reject with Err(true),
+        // and high address bits must reject with Err(false), across 8B/4B/unaligned offsets.
+        let mut raw_desc: [u32; 16] = [41, 1, 5768, 0, 16, 0, 2048, 0, 1, 0, 0x2000, 0, 0, 0, 0, 0];
+        for &off in &[0usize, 4, 1] {
+            let rp = unsafe { res_buf.0.as_mut_ptr().add(off) };
+            let dp = unsafe { desc_buf.0.as_mut_ptr().add(off) };
+            for inv_word in 6..12 {
+                let mut bad_res = base_res;
+                bad_res[inv_word] ^= 1;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bad_res.as_ptr().cast::<u8>(), rp, 56);
+                    std::ptr::copy_nonoverlapping(raw_desc.as_ptr().cast::<u8>(), dp, 64);
+                    assert_eq!(
+                        load_placed_std_buf_srv_packed(rp.cast::<u32>(), dp.cast::<u32>()),
+                        Err(true),
+                        "inv_word={inv_word} off={off}"
+                    );
+                }
+            }
+            let high_addr = 1u64 << PLACED_ADDRESS_BITS;
+            raw_desc[10] = high_addr as u32;
+            raw_desc[11] = (high_addr >> 32) as u32;
+            unsafe {
+                std::ptr::copy_nonoverlapping(base_res.as_ptr().cast::<u8>(), rp, 56);
+                std::ptr::copy_nonoverlapping(raw_desc.as_ptr().cast::<u8>(), dp, 64);
+                assert_eq!(
+                    load_placed_std_buf_srv_packed(rp.cast::<u32>(), dp.cast::<u32>()),
+                    Err(false),
+                    "high_addr off={off}"
+                );
+            }
+            raw_desc[10] = 0x2000;
+            raw_desc[11] = 0;
         }
     }
 

@@ -2030,6 +2030,18 @@ struct FastCarryInit<'a> {
 /// Disjoint mutable slices of `Built` passed into `stand_carry_entry_miss` so
 /// `entries_ptr`/`records_ptr`/`owing_ptr` stay in registers without reloading
 /// heap `Box<Built>` vector headers after every miss.
+const CARRY_MISS_IN_RANGE: u8 = 1 << 0;
+const CARRY_MISS_PRE_CHECKED: u8 = 1 << 1;
+const CARRY_MISS_MAY_BYTES: u8 = 1 << 2;
+const CARRY_MISS_READ_TRUE: u8 = 1 << 3;
+
+#[inline(always)]
+const fn carry_miss_precheck_flags(may_be_bytes: bool) -> u8 {
+    CARRY_MISS_IN_RANGE
+        | CARRY_MISS_PRE_CHECKED
+        | if may_be_bytes { CARRY_MISS_MAY_BYTES } else { CARRY_MISS_READ_TRUE }
+}
+
 struct CarryTarget<'a> {
     words: &'a mut [u32],
     entries: &'a mut [u32],
@@ -8672,22 +8684,11 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let shared_reads_on = (bflags & BIND_FLAG_SHARED_READS) != 0;
         let list_id = list.id();
-        let (mut heap_tbl0, mut heap_tbl1) = if fast_heap_tables {
-            (
-                if self.heap_tables[0].0 == list_id && self.heap_tables[0].1 == self.heaps {
-                    self.heap_tables[0].2
-                } else {
-                    0
-                },
-                if self.heap_tables[1].0 == list_id && self.heap_tables[1].1 == self.heaps {
-                    self.heap_tables[1].2
-                } else {
-                    0
-                },
-            )
-        } else {
-            (0, 0)
-        };
+        // Lazily probe `self.heap_tables[0..2]` inside `stage.strides_param` /
+        // `stage.shifts_param` so draws without either system SRV skip both
+        // cache-line loads and 16B `HeapPair` compares.
+        let mut heap_tbl0 = 0u64;
+        let mut heap_tbl1 = 0u64;
         for (_stage_idx, stage) in p.stages.iter().enumerate() {
             // Tier-B `ExpandedCs` stage 0 belongs to `pipe.cs_root`, bound inside
             // `dispatch_expanded_mesh_cold` right before `Dispatch` + pull-VS draw.
@@ -8734,9 +8735,7 @@ impl State {
             let stage_stores = t.stores;
             #[cfg(feature = "diagnostics")]
             crate::nullviews::begin();
-            if bctx.made_mask != 0 {
-                bctx.made_mask = 0;
-            }
+            bctx.made_mask = 0;
             let mut lists_failed = false;
             let list_view = if plan.lists {
                 let bl = match bound_lists {
@@ -8780,9 +8779,13 @@ impl State {
                             compute,
                             stores: stage_stores,
                         };
-                        self.no_old_shadows = pass_over_old_shadows;
+                        if pass_over_old_shadows {
+                            self.no_old_shadows = true;
+                        }
                         let view = self.table_lists(&call, &mut bctx);
-                        self.no_old_shadows = false;
+                        if pass_over_old_shadows {
+                            self.no_old_shadows = false;
+                        }
                         if view.is_none() {
                             lists_failed = true;
                         }
@@ -8870,6 +8873,14 @@ impl State {
             if let Some(param) = stage.strides_param {
                 let gpu = if heap_tbl0 != 0 {
                     Some(heap_tbl0)
+                } else if fast_heap_tables
+                    && self.heap_tables[0].0 == list_id
+                    && self.heap_tables[0].1 == self.heaps
+                    && self.heap_tables[0].2 != 0
+                {
+                    let g = self.heap_tables[0].2;
+                    heap_tbl0 = g;
+                    Some(g)
                 } else {
                     let g = self.heap_buffers(list);
                     if fast_heap_tables {
@@ -8890,6 +8901,14 @@ impl State {
             if let Some(param) = stage.shifts_param {
                 let gpu = if heap_tbl1 != 0 {
                     Some(heap_tbl1)
+                } else if fast_heap_tables
+                    && self.heap_tables[1].0 == list_id
+                    && self.heap_tables[1].1 == self.heaps
+                    && self.heap_tables[1].2 != 0
+                {
+                    let g = self.heap_tables[1].2;
+                    heap_tbl1 = g;
+                    Some(g)
                 } else {
                     let g = self.view_shifts(list);
                     if fast_heap_tables {
@@ -8907,13 +8926,10 @@ impl State {
                     }
                 }
             }
-            if let Some(param) = stage.sampler_data_srv {
-                // `W15D-4`: fail-closed zero-buffer binding for companion `t0, space4`
-                // raw SRV if any shader emits numeric reads of a sampler descriptor.
-                once!(pipeline = %p.name, "w15d4: binding fail-closed zero buffer to t0,space4 sampler_data_srv");
-                if !self.bind_heap_table_zeros(list, param, compute) {
-                    return false;
-                }
+            if let Some(param) = stage.sampler_data_srv
+                && !self.bind_sampler_data_srv_cold(list, &p.name, param, compute)
+            {
+                return false;
             }
             if !stage.root_srvs.is_empty() || !stage.root_uavs.is_empty() {
                 // The instance arrays of the top levels bound to the structure views (`crate::rt`).
@@ -9062,6 +9078,15 @@ impl State {
                 })
             }
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bind_sampler_data_srv_cold(&mut self, list: &HostList, name: &str, param: u32, compute: bool) -> bool {
+        // `W15D-4`: fail-closed zero-buffer binding for companion `t0, space4`
+        // raw SRV if any shader emits numeric reads of a sampler descriptor.
+        once!(pipeline = %name, "w15d4: binding fail-closed zero buffer to t0,space4 sampler_data_srv");
+        self.bind_heap_table_zeros(list, param, compute)
     }
 
     #[cold]
@@ -13609,7 +13634,8 @@ impl State {
             return Some(());
         }
         let record_opt = (!same_record).then_some(&record);
-        self.stand_carry_entry_miss(ctx, target, stage_ctx_cache, s, i, old, in_range, record_opt)
+        let flags = if in_range { CARRY_MISS_IN_RANGE } else { 0 };
+        self.stand_carry_entry_miss(ctx, target, stage_ctx_cache, s, i, old, flags, record_opt)
     }
 
     #[inline(never)]
@@ -13622,18 +13648,26 @@ impl State {
         s: &mut CarryLoopState<'_>,
         i: usize,
         old: u32,
-        in_range: bool,
+        flags: u8,
         record_opt: Option<&[u64; 4]>,
     ) -> Option<()> {
+        let in_range = (flags & CARRY_MISS_IN_RANGE) != 0;
+        let pre_checked = (flags & CARRY_MISS_PRE_CHECKED) != 0;
+        let pre_read_true = (flags & CARRY_MISS_READ_TRUE) != 0;
         let same_record = record_opt.is_none();
         let k = old & crate::tablefill::INDEX;
         let handle_k = s.table + u64::from(k) * 32;
-        let own = Own::of(old);
-        let kept = (same_record && (old & UNBUILT) == 0 && own != Own::Place)
-            .then(|| (own, unpack_table_slot(target.words[k as usize])));
+        let kept = if same_record && (old & UNBUILT) == 0 {
+            let own = Own::of(old);
+            (own != Own::Place).then(|| (own, unpack_table_slot(target.words[k as usize])))
+        } else {
+            None
+        };
         let raw = record_opt.unwrap_or(&target.records[i].0);
-        let mut read_k_opt: Option<bool> = None;
-        let may_be_bytes = if s.unbuilt && kept.is_none() {
+        let mut read_k_opt: Option<bool> = pre_read_true.then_some(true);
+        let may_be_bytes = if pre_checked {
+            (flags & CARRY_MISS_MAY_BYTES) != 0
+        } else if s.unbuilt && kept.is_none() && !pre_read_true {
             let rk = s.reads.has_fast(s.reads_single, s.reads_bits0, k);
             read_k_opt = Some(rk);
             let mb = in_range && crate::descriptor::stage::is_carried_bytes_raw(raw);
@@ -13802,14 +13836,14 @@ impl State {
         let packed = pack_table_word_from(s.shifts, entry.word, s.pack_t252);
         let entry_packed_shift = s.pack_t252 && word_has_packed_shift(packed);
         s.has_packed_shift |= entry_packed_shift;
-        s.has_dynamic_slots |= !is_bytes && word_is_dynamic_slot(packed, s.title_null);
+        s.has_dynamic_slots |= word_is_dynamic_slot(packed, s.title_null);
         let slot_word = &mut target.words[k as usize];
         s.changed |= packed != *slot_word;
         *slot_word = packed;
         if let Some(r) = record_opt {
             target.records[i].0 = *r;
         }
-        target.entries[i] = walked(old, &entry, is_bytes, entry_packed_shift);
+        target.entries[i] = walked(old, &entry, false, entry_packed_shift);
         Some(())
     }
 
@@ -15175,15 +15209,24 @@ impl State {
             *built.mirror_epoch.get_mut() = now_mirror_epoch;
         }
         // Fast-return before syncing `self.seen` when the table already stands,
-        // owes zero work, and matches `now` / `shift_epoch` (nothing in this
-        // return path reads `self.seen`).
+        // owes zero work, and passes `standing_invalidation_fresh` / `shift_epoch`.
+        // Updating `built.counts = *now` when only ignored counts moved keeps
+        // subsequent transient carries on the fast carry path.
+        #[cfg(not(feature = "diagnostics"))]
+        let inv_fresh = Self::standing_invalidation_fresh(built, now);
+        #[cfg(feature = "diagnostics")]
+        let inv_fresh = !built.moved_stale(now.moved) && built.counts == *now;
         if stands
             && built.owed == 0
-            && !built.moved_stale(now.moved)
+            && inv_fresh
             && (!pack_t252 || !built.has_dynamic_slots || built.shift_epoch == now_shift_epoch)
-            && built.counts == *now
         {
-            built.found.clear();
+            if built.counts != *now {
+                built.counts = *now;
+            }
+            if !built.found.is_empty() {
+                built.found.clear();
+            }
             tablefill_add(N::Found, 1);
             tablefill_add(N::Skipped, 1);
             return Some(touched_counts);
@@ -15198,34 +15241,7 @@ impl State {
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
         if stands_base && !mirror_clean {
-            // `V5-D4` safe fallback: either a slot inside `[first .. first + count)` was
-            // mutated in `HostHeap` or `MirrorDirtyRing` overflowed/wrapped. Re-owe all
-            // entries so every read slot re-verifies against live host views and advance
-            // `mirror_epoch` so subsequent binds return to the O(1) fast path.
-            let mirror_epoch = host.dirty_ring().epoch();
-            let owing_words = built.word_len.div_ceil(64);
-            if built.owing.len() != owing_words {
-                replace_zero_u64_inline(&mut built.owing, owing_words);
-            }
-            built.owed = 0;
-            built.owing_lo = usize::MAX;
-            built.owing_hi = 0;
-            built.lasts_mask = 0;
-            for e in &mut built.entries {
-                *e |= OWED | UNBUILT;
-                let k = (*e & tablefill::INDEX) as usize;
-                let w = k / 64;
-                built.owing[w] |= 1 << (k % 64);
-                built.owed += 1;
-                built.owing_lo = built.owing_lo.min(w);
-                built.owing_hi = built.owing_hi.max(w + 1);
-            }
-            if built.owed == 0 {
-                built.owing_lo = 0;
-                built.owing_hi = 0;
-            }
-            built.counts = *now;
-            built.set_mirror_fresh(mirror_epoch, first, if built.count <= in_heap { built.count } else { 0 });
+            Self::stand_reowe_mirror_dirty_cold(host.dirty_ring().epoch(), built, first, in_heap, now);
         } else if !stands {
             #[cfg(not(feature = "diagnostics"))]
             let reused_persistent = matches!(described, Described::Persistent(_))
@@ -15385,24 +15401,32 @@ impl State {
                             raw_buf = unsafe { src_ptr.read_unaligned() };
                             Some(&raw_buf)
                         };
-                        if let Some(raw) = record_opt
-                            && unbuilt
-                            && !crate::descriptor::stage::is_carried_bytes_raw(raw)
-                            && !reads.has_fast(reads_single, reads_bits0, k)
-                        {
-                            bytes_dirty |= (old & ENTRY_BYTES) != 0;
-                            let w = (k as usize) >> 6;
-                            // SAFETY: `k < count <= word_len` and `i < n_entries`.
-                            unsafe {
-                                *owing_ptr.add(w) |= 1u64 << (k & 63);
-                                (*rec_ptr).0 = *raw;
-                                *entries_ptr.add(i) = mark_unbuilt(old);
+                        let miss_flags = if let Some(raw) = record_opt {
+                            if unbuilt {
+                                let mb = crate::descriptor::stage::is_carried_bytes_raw(raw);
+                                if !mb && !reads.has_fast(reads_single, reads_bits0, k) {
+                                    bytes_dirty |= (old & ENTRY_BYTES) != 0;
+                                    let w = (k as usize) >> 6;
+                                    // SAFETY: `k < count <= word_len` and `i < n_entries`.
+                                    unsafe {
+                                        *owing_ptr.add(w) |= 1u64 << (k & 63);
+                                        (*rec_ptr).0 = *raw;
+                                        *entries_ptr.add(i) = mark_unbuilt(old);
+                                    }
+                                    owed += 1;
+                                    owing_lo = owing_lo.min(w);
+                                    owing_hi = owing_hi.max(w + 1);
+                                    continue;
+                                }
+                                carry_miss_precheck_flags(mb)
+                            } else {
+                                CARRY_MISS_IN_RANGE
                             }
-                            owed += 1;
-                            owing_lo = owing_lo.min(w);
-                            owing_hi = owing_hi.max(w + 1);
-                            continue;
-                        }
+                        } else if (old & UNBUILT) != 0 {
+                            CARRY_MISS_IN_RANGE | CARRY_MISS_READ_TRUE
+                        } else {
+                            CARRY_MISS_IN_RANGE
+                        };
                         let c = match carry_opt {
                             Some(ref mut c) => c,
                             ref mut slot @ None => init_fast_carry_state(
@@ -15429,7 +15453,7 @@ impl State {
                         c.owing_lo = owing_lo;
                         c.owing_hi = owing_hi;
                         c.bytes_dirty = bytes_dirty;
-                        self.stand_carry_entry_miss(&ctx, &mut target, stage_ctx_cache, c, i, old, true, record_opt)?;
+                        self.stand_carry_entry_miss(&ctx, &mut target, stage_ctx_cache, c, i, old, miss_flags, record_opt)?;
                         owed = c.owed;
                         owing_lo = c.owing_lo;
                         owing_hi = c.owing_hi;
@@ -15593,7 +15617,9 @@ impl State {
         }
         // Nothing owed by any entry: nothing to read.
         if built.owed == 0 {
-            built.found.clear();
+            if !built.found.is_empty() {
+                built.found.clear();
+            }
             if stands {
                 tablefill_add(N::Found, 1);
                 tablefill_add(N::Skipped, 1);
@@ -16580,6 +16606,124 @@ impl State {
         (entry, uav_tex, texture, steady_to_store)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn stand_reowe_mirror_dirty_cold(
+        mirror_epoch: u64,
+        built: &mut Built,
+        first: u32,
+        in_heap: u32,
+        now: &Counts,
+    ) {
+        use crate::tablefill;
+        // `V5-D4` safe fallback: either a slot inside `[first .. first + count)` was
+        // mutated in `HostHeap` or `MirrorDirtyRing` overflowed/wrapped. Re-owe all
+        // entries so every read slot re-verifies against live host views and advance
+        // `mirror_epoch` so subsequent binds return to the O(1) fast path.
+        let owing_words = built.word_len.div_ceil(64);
+        if built.owing.len() != owing_words {
+            replace_zero_u64_inline(&mut built.owing, owing_words);
+        }
+        built.owed = 0;
+        built.owing_lo = usize::MAX;
+        built.owing_hi = 0;
+        built.lasts_mask = 0;
+        for e in &mut built.entries {
+            *e |= OWED | UNBUILT;
+            let k = (*e & tablefill::INDEX) as usize;
+            let w = k / 64;
+            built.owing[w] |= 1 << (k % 64);
+            built.owed += 1;
+            built.owing_lo = built.owing_lo.min(w);
+            built.owing_hi = built.owing_hi.max(w + 1);
+        }
+        if built.owed == 0 {
+            built.owing_lo = 0;
+            built.owing_hi = 0;
+        }
+        built.counts = *now;
+        built.set_mirror_fresh(mirror_epoch, first, if built.count <= in_heap { built.count } else { 0 });
+    }
+
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    #[inline(always)]
+    fn seen_entry_unread(seen: &Seen, word: u32, domain: u8, kind: ResourceType, n: usize) -> Entry {
+        let s = seen.slot(n);
+        let ready = if (s.live_gen & LIVE_EPOCH_MASK) == seen.live_epoch {
+            Self::seen_ready_of_slot(
+                s,
+                kind,
+                (s.live_gen & LIVE_TEX_BIT) != 0,
+                seen.list_epoch,
+                seen.buf_epoch,
+                seen.tex_epoch,
+                seen.obj_epoch,
+            )
+        } else {
+            None
+        };
+        Entry {
+            word,
+            owed: ready.is_none(),
+            lasts: ready.unwrap_or(Lasts::Counts),
+            own: Own::None,
+            domain,
+            list_dynamic: false,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_uav_tex_seen_cold(
+        &mut self,
+        list: &HostList,
+        n: usize,
+        named: bool,
+        texture: bool,
+        steady_to_store: Option<Steady>,
+    ) {
+        self.seen.textures_now(list);
+        if !named {
+            self.seen.mark_named_and_ready(n, texture, steady_to_store);
+        } else if let Some(steady) = steady_to_store {
+            self.seen.made_ready_fast(n, steady);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn list_entry_read_parsed_cold(handle: u64) -> crate::descriptor::ParsedRecord {
+        crate::descriptor::read_parsed_record(handle).1
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn list_entry_unstaged_cold(
+        &mut self,
+        ctx: &ListEntryCtx<'_>,
+        parsed: &crate::descriptor::ParsedRecord,
+        kind: ResourceType,
+        read: bool,
+        kept: Option<(Own, u32)>,
+        touched_counts: Option<&mut bool>,
+    ) -> Option<Entry> {
+        use crate::descriptor::ParsedRecord;
+        let cold_view = match parsed {
+            ParsedRecord::Staged(r) => {
+                let view = crate::descriptor::view_from_record(r);
+                #[cfg(feature = "diagnostics")]
+                if view.as_ref().is_some_and(|v| !matches!(v, View::Constant(..))) {
+                    crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_ELSEWHERE, 1);
+                }
+                ColdEntryView::View(view)
+            }
+            ParsedRecord::Constant(address, size) => ColdEntryView::View(Some(View::Constant(*address, *size))),
+            ParsedRecord::Empty => ColdEntryView::View(None),
+        };
+        let mut cold = ListEntryCold { kind, read, kept, touched_counts };
+        self.list_entry_cold(ctx, &mut cold, cold_view)
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn list_entry(
@@ -16599,24 +16743,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let &ListEntryCtx { list, host, staged_here, stores, .. } = ctx;
-        let count = |_what: usize| {
-            #[cfg(feature = "diagnostics")]
-            drawstat::add(_what, 1);
-        };
-        #[cfg(feature = "diagnostics")]
-        let (staged_kind, null_kind, elsewhere_kind) =
-            (drawstat::LIST_STAGED, drawstat::LIST_NULL, drawstat::LIST_ELSEWHERE);
-        #[cfg(not(feature = "diagnostics"))]
-        let (staged_kind, null_kind, elsewhere_kind) = (0, 0, 0);
-        // Diagnostics: an entry the layout names as constants whose record
-        // is another view's (the stage reads that view's slot as a raw view
-        // of constants).
-        let as_constants = || {
-            #[cfg(feature = "diagnostics")]
-            drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(kind == ResourceType::Cbv));
-        };
         if !in_range {
-            count(null_kind);
+            #[cfg(feature = "diagnostics")]
+            drawstat::add(drawstat::LIST_NULL, 1);
             return Some(Entry {
                 word: host.title_null(),
                 owed: false,
@@ -16630,7 +16759,7 @@ impl State {
         let parsed = match pre_parsed {
             Some(p) => p,
             None => {
-                owned_parsed = crate::descriptor::read_parsed_record(handle).1;
+                owned_parsed = Self::list_entry_read_parsed_cold(handle);
                 &owned_parsed
             }
         };
@@ -16638,326 +16767,309 @@ impl State {
         // stage's program (`crate::nullviews`).
         #[cfg(feature = "diagnostics")]
         crate::nullviews::clear();
-        let cold_view = match parsed {
-            ParsedRecord::Staged(r) if staged_here => {
-                // Path 1: `tls_peek_kept_for_raw` already validated non-null `kept_ptr`,
-                // no fast-skip flags, `domain`, and `numbered(q.index) == Some(q.pre_n)`.
-                // Check `Seen` and finish-take in place with a single 2-level `slot_mut` walk.
-                if let Some((q, kept_ptr)) = pre_tls {
-                    let n = q.pre_n as usize;
-                    debug_assert_eq!(stage_ctx.numbered(q.index), Some(n));
-                    let (live_epoch, list_epoch, buf_epoch, tex_epoch, obj_epoch) = (
-                        self.seen.live_epoch,
-                        self.seen.list_epoch,
-                        self.seen.buf_epoch,
-                        self.seen.tex_epoch,
-                        self.seen.obj_epoch,
-                    );
-                    let slot = self.seen.slot_mut(n);
-                    let s = *slot;
-                    let named = (s.live_gen & LIVE_EPOCH_MASK) == live_epoch;
-                    if !named {
-                        #[cfg(not(feature = "diagnostics"))]
-                        if !read {
-                            *slot = SeenSlot {
-                                live_gen: live_epoch | if q.texture { LIVE_TEX_BIT } else { 0 },
-                                list_gen: 0,
-                                buf_gen: 0,
-                                aux_gen: 0,
-                            };
-                            return Some(Entry {
-                                word: q.index,
-                                owed: true,
-                                lasts: Lasts::Counts,
-                                own: Own::None,
-                                domain: q.domain,
-                                list_dynamic: false,
-                            });
-                        }
-                    } else {
-                        let ready = Self::seen_ready_of_slot(
-                            s,
-                            kind,
-                            (s.live_gen & LIVE_TEX_BIT) != 0,
-                            list_epoch,
-                            buf_epoch,
-                            tex_epoch,
-                            obj_epoch,
-                        );
-                        if ready.is_some() || !read {
-                            #[cfg(feature = "diagnostics")]
-                            self.repeat_checked(list, r, read && !q.texture);
-                            count_view(Sight::Table);
-                            count_view(Sight::Repeat);
-                            count(staged_kind);
-                            as_constants();
-                            return Some(Entry {
-                                word: q.index,
-                                owed: ready.is_none(),
-                                lasts: ready.unwrap_or(Lasts::Counts),
-                                own: Own::None,
-                                domain: q.domain,
-                                list_dynamic: false,
-                            });
-                        }
+        let ParsedRecord::Staged(r) = parsed else {
+            return self.list_entry_unstaged_cold(ctx, parsed, kind, read, kept, touched_counts);
+        };
+        if !staged_here {
+            return self.list_entry_unstaged_cold(ctx, parsed, kind, read, kept, touched_counts);
+        }
+        // Converge Path 1 (`pre_tls`) and Path 2 (`quick_lookup_ctx`) onto a single
+        // `finish_staged_body` + `Seen` write tail so `list_entry` expands it once
+        // instead of three times (Zen 4 Op-Cache / L1I density).
+        let (taken, deferred_tls, seen_target): (
+            stage::Taken,
+            Option<stage::DeferredTlsPut>,
+            Option<(usize, bool, u16, u16, u16, u16, u16)>,
+        );
+        if let Some((q, kept_ptr)) = pre_tls {
+            let n = q.pre_n as usize;
+            debug_assert_eq!(stage_ctx.numbered(q.index), Some(n));
+            #[cfg(not(feature = "diagnostics"))]
+            if !read {
+                return Some(Self::seen_entry_unread(&self.seen, q.index, q.domain, kind, n));
+            }
+            let (live_epoch, list_epoch, buf_epoch, tex_epoch, obj_epoch) = (
+                self.seen.live_epoch,
+                self.seen.list_epoch,
+                self.seen.buf_epoch,
+                self.seen.tex_epoch,
+                self.seen.obj_epoch,
+            );
+            let slot = self.seen.slot_mut(n);
+            let s = *slot;
+            let named = (s.live_gen & LIVE_EPOCH_MASK) == live_epoch;
+            if named {
+                let ready = Self::seen_ready_of_slot(
+                    s,
+                    kind,
+                    (s.live_gen & LIVE_TEX_BIT) != 0,
+                    list_epoch,
+                    buf_epoch,
+                    tex_epoch,
+                    obj_epoch,
+                );
+                #[cfg(not(feature = "diagnostics"))]
+                let hit = ready.is_some();
+                #[cfg(feature = "diagnostics")]
+                let hit = ready.is_some() || !read;
+                if hit {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        self.repeat_checked(list, r, read && !q.texture);
+                        drawstat::add(drawstat::LIST_STAGED, 1);
+                        drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(kind == ResourceType::Cbv));
                     }
-                    let taken = stage::take_kept_hint_fast(kept_ptr, q.domain, stage_ctx);
-                    debug_assert_eq!(taken.index(), q.index);
-                    let (entry, uav_tex, texture, steady_to_store) = Self::finish_staged_body(
-                        list,
-                        stores,
+                    count_view(Sight::Table);
+                    count_view(Sight::Repeat);
+                    return Some(Entry {
+                        word: q.index,
+                        owed: ready.is_none(),
+                        lasts: ready.unwrap_or(Lasts::Counts),
+                        own: Own::None,
+                        domain: q.domain,
+                        list_dynamic: false,
+                    });
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            if !named && !read {
+                // Keep exact diagnostics first-sight `Seen` marking when `!read`.
+                *slot = SeenSlot {
+                    live_gen: live_epoch | if q.texture { LIVE_TEX_BIT } else { 0 },
+                    list_gen: 0,
+                    buf_gen: 0,
+                    aux_gen: 0,
+                };
+                count_view(Sight::Table);
+                count_view(Sight::First);
+                drawstat::add(drawstat::LIST_STAGED, 1);
+                drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(kind == ResourceType::Cbv));
+                return Some(Entry {
+                    word: q.index,
+                    owed: true,
+                    lasts: Lasts::Counts,
+                    own: Own::None,
+                    domain: q.domain,
+                    list_dynamic: false,
+                });
+            }
+            taken = stage::take_kept_hint_fast(kept_ptr, q.domain, stage_ctx);
+            debug_assert_eq!(taken.index(), q.index);
+            deferred_tls = None;
+            seen_target = Some((n, named, live_epoch, list_epoch, buf_epoch, tex_epoch, obj_epoch));
+        } else {
+            // Path 2: inline `quick_lookup_ctx` + inline `finish_take_hint_fast` for
+            // `Kept` / verified `TableEntry` / `PlacedEntry`; only the `None` miss
+            // falls into `#[cold] #[inline(never)] list_entry_take_cold`.
+            let stage::QuickLookup::Hit(q, hint) = stage::quick_lookup_ctx(r, stage_ctx) else {
+                return self.list_entry_take_cold(
+                    ctx,
+                    r,
+                    kind,
+                    read,
+                    kept,
+                    stage_ctx,
+                    (0, 0, 0),
+                    touched_counts,
+                );
+            };
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                let fast_skip = q.has_fast_skip()
+                    && (q.of_nothing()
+                        || (q.list_steady_tex() && kind == ResourceType::Srv)
+                        || (q.fed_held_read() && kind != ResourceType::Uav && self.fed_held_list == list.id()));
+                if fast_skip {
+                    if !matches!(hint, stage::QuickHint::None | stage::QuickHint::Kept(_)) {
+                        stage_ctx.cache_quick_hint(&hint);
+                    }
+                    return Some(Entry {
+                        word: q.index,
+                        owed: false,
+                        lasts: Lasts::List,
+                        own: Own::None,
+                        domain: q.domain,
+                        list_dynamic: false,
+                    });
+                }
+            }
+            let numbered = stage_ctx.numbered(q.index);
+            // Hoist `!read` fast exit before `prefetch_kept`, `slot_mut`, and
+            // `finish_take_hint_fast`: reads `Seen` without allocating a page or
+            // dirtying cache lines when `!named`.
+            #[cfg(not(feature = "diagnostics"))]
+            if !read {
+                if let Some(n) = numbered {
+                    if !matches!(hint, stage::QuickHint::None | stage::QuickHint::Kept(_)) {
+                        stage_ctx.cache_quick_hint(&hint);
+                    }
+                    return Some(Self::seen_entry_unread(&self.seen, q.index, q.domain, kind, n));
+                }
+                if !matches!(hint, stage::QuickHint::None) {
+                    if !matches!(hint, stage::QuickHint::Kept(_)) {
+                        stage_ctx.cache_quick_hint(&hint);
+                    }
+                    return Some(Entry {
+                        word: q.index,
+                        owed: true,
+                        lasts: Lasts::Counts,
+                        own: Own::None,
+                        domain: q.domain,
+                        list_dynamic: false,
+                    });
+                }
+                return self.list_entry_take_cold(
+                    ctx,
+                    r,
+                    kind,
+                    false,
+                    kept,
+                    stage_ctx,
+                    (0, 0, 0),
+                    touched_counts,
+                );
+            }
+            // `quick_lookup_ctx` already prefetched `kept` for `TableEntry`/`PlacedEntry`;
+            // only `QuickHint::Kept` (from `tls_get`) still needs `prefetch_kept`.
+            if let stage::QuickHint::Kept(k) = hint {
+                #[cfg(feature = "diagnostics")]
+                if read {
+                    stage::prefetch_kept(k);
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                stage::prefetch_kept(k);
+            }
+            if let Some(n) = numbered {
+                let (live_epoch, list_epoch, buf_epoch, tex_epoch, obj_epoch) = (
+                    self.seen.live_epoch,
+                    self.seen.list_epoch,
+                    self.seen.buf_epoch,
+                    self.seen.tex_epoch,
+                    self.seen.obj_epoch,
+                );
+                let slot = self.seen.slot_mut(n);
+                let s = *slot;
+                let named = (s.live_gen & LIVE_EPOCH_MASK) == live_epoch;
+                if named {
+                    let ready = Self::seen_ready_of_slot(
+                        s,
+                        kind,
+                        (s.live_gen & LIVE_TEX_BIT) != 0,
+                        list_epoch,
+                        buf_epoch,
+                        tex_epoch,
+                        obj_epoch,
+                    );
+                    #[cfg(not(feature = "diagnostics"))]
+                    let hit = ready.is_some();
+                    #[cfg(feature = "diagnostics")]
+                    let hit = ready.is_some() || !read;
+                    if hit {
+                        if !matches!(hint, stage::QuickHint::None | stage::QuickHint::Kept(_)) {
+                            stage_ctx.cache_quick_hint(&hint);
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            self.repeat_checked(list, r, read && !q.texture);
+                            drawstat::add(drawstat::LIST_STAGED, 1);
+                            drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(kind == ResourceType::Cbv));
+                        }
+                        count_view(if q.carried { Sight::Carried } else { Sight::Table });
+                        count_view(Sight::Repeat);
+                        return Some(Entry {
+                            word: q.index,
+                            owed: ready.is_none(),
+                            lasts: ready.unwrap_or(Lasts::Counts),
+                            own: Own::None,
+                            domain: q.domain,
+                            list_dynamic: false,
+                        });
+                    }
+                }
+                let Some((t, d)) = stage::finish_take_hint_fast(r, stage_ctx, &hint) else {
+                    return self.list_entry_take_cold(
+                        ctx,
+                        r,
                         kind,
                         read,
-                        &taken,
-                        named,
-                        true,
-                        &mut self.cast_use_dirty,
-                        &mut self.cast_use,
-                        &mut self.fed_held_list,
-                        #[cfg(not(feature = "diagnostics"))]
-                        &mut self.readable_cache,
+                        kept,
+                        stage_ctx,
+                        (q.index, n, if named { 2 } else { 1 }),
                         touched_counts,
                     );
-                    if uav_tex {
-                        self.seen.textures_now(list);
-                        if !named {
-                            self.seen.mark_named_and_ready(n, texture, steady_to_store);
-                        } else if let Some(steady) = steady_to_store {
-                            self.seen.made_ready_fast(n, steady);
-                        }
-                    } else if !named {
-                        Self::write_seen_named_and_ready(
-                            slot,
-                            live_epoch,
-                            list_epoch,
-                            buf_epoch,
-                            tex_epoch,
-                            obj_epoch,
-                            texture,
-                            steady_to_store,
-                        );
-                    } else if let Some(steady) = steady_to_store {
-                        Self::write_seen_made_ready(slot, list_epoch, buf_epoch, tex_epoch, obj_epoch, steady);
-                    }
-                    return Some(entry);
-                }
-                // Path 2: inline `quick_lookup_ctx` + inline `finish_take_hint_fast` for
-                // `Kept` / verified `TableEntry` / `PlacedEntry`; only the `None` miss
-                // falls into `#[cold] #[inline(never)] list_entry_take_cold` (zero 160 B
-                // `Got` buffer on the hot path, and `kept` is dropped from the staged arm).
-                match stage::quick_lookup_ctx(r, stage_ctx) {
-                    stage::QuickLookup::Hit(q, hint) => {
-                        #[cfg(not(feature = "diagnostics"))]
-                        {
-                            let fast_skip = q.has_fast_skip()
-                                && (q.of_nothing()
-                                    || (q.list_steady_tex() && kind == ResourceType::Srv)
-                                    || (q.fed_held_read() && kind != ResourceType::Uav && self.fed_held_list == list.id()));
-                            if fast_skip {
-                                if !matches!(hint, stage::QuickHint::Kept(_)) {
-                                    stage_ctx.cache_quick_hint(&hint);
-                                }
-                                return Some(Entry {
-                                    word: q.index,
-                                    owed: false,
-                                    lasts: Lasts::List,
-                                    own: Own::None,
-                                    domain: q.domain,
-                                    list_dynamic: false,
-                                });
-                            }
-                        }
-                        if read {
-                            match hint {
-                                stage::QuickHint::Kept(k)
-                                | stage::QuickHint::TableEntry { kept: k, .. }
-                                | stage::QuickHint::PlacedEntry { kept: k, .. } => stage::prefetch_kept(k),
-                                stage::QuickHint::None => {}
-                            }
-                        }
-                        if let Some(n) = stage_ctx.numbered(q.index) {
-                            let (live_epoch, list_epoch, buf_epoch, tex_epoch, obj_epoch) = (
-                                self.seen.live_epoch,
-                                self.seen.list_epoch,
-                                self.seen.buf_epoch,
-                                self.seen.tex_epoch,
-                                self.seen.obj_epoch,
-                            );
-                            let slot = self.seen.slot_mut(n);
-                            let s = *slot;
-                            let named = (s.live_gen & LIVE_EPOCH_MASK) == live_epoch;
-                            if !named {
-                                #[cfg(not(feature = "diagnostics"))]
-                                if !read {
-                                    if !matches!(hint, stage::QuickHint::Kept(_)) {
-                                        stage_ctx.cache_quick_hint(&hint);
-                                    }
-                                    *slot = SeenSlot {
-                                        live_gen: live_epoch | if q.texture { LIVE_TEX_BIT } else { 0 },
-                                        list_gen: 0,
-                                        buf_gen: 0,
-                                        aux_gen: 0,
-                                    };
-                                    return Some(Entry {
-                                        word: q.index,
-                                        owed: true,
-                                        lasts: Lasts::Counts,
-                                        own: Own::None,
-                                        domain: q.domain,
-                                        list_dynamic: false,
-                                    });
-                                }
-                            } else {
-                                let ready = Self::seen_ready_of_slot(
-                                    s,
-                                    kind,
-                                    (s.live_gen & LIVE_TEX_BIT) != 0,
-                                    list_epoch,
-                                    buf_epoch,
-                                    tex_epoch,
-                                    obj_epoch,
-                                );
-                                if ready.is_some() || !read {
-                                    if !matches!(hint, stage::QuickHint::Kept(_)) {
-                                        stage_ctx.cache_quick_hint(&hint);
-                                    }
-                                    #[cfg(feature = "diagnostics")]
-                                    self.repeat_checked(list, r, read && !q.texture);
-                                    count_view(if q.carried { Sight::Carried } else { Sight::Table });
-                                    count_view(Sight::Repeat);
-                                    count(staged_kind);
-                                    as_constants();
-                                    return Some(Entry {
-                                        word: q.index,
-                                        owed: ready.is_none(),
-                                        lasts: ready.unwrap_or(Lasts::Counts),
-                                        own: Own::None,
-                                        domain: q.domain,
-                                        list_dynamic: false,
-                                    });
-                                }
-                            }
-                            let (taken, deferred_tls) = match stage::finish_take_hint_fast(r, stage_ctx, &hint) {
-                                Some(pair) => pair,
-                                None => {
-                                    return self.list_entry_take_cold(
-                                        ctx,
-                                        r,
-                                        kind,
-                                        read,
-                                        kept,
-                                        stage_ctx,
-                                        (q.index, n, if named { 2 } else { 1 }),
-                                        touched_counts,
-                                    );
-                                }
-                            };
-                            debug_assert_eq!(taken.index(), q.index);
-                            let (entry, uav_tex, texture, steady_to_store) = Self::finish_staged_body(
-                                list,
-                                stores,
-                                kind,
-                                read,
-                                &taken,
-                                named,
-                                true,
-                                &mut self.cast_use_dirty,
-                                &mut self.cast_use,
-                                &mut self.fed_held_list,
-                                #[cfg(not(feature = "diagnostics"))]
-                                &mut self.readable_cache,
-                                touched_counts,
-                            );
-                            if uav_tex {
-                                self.seen.textures_now(list);
-                                if !named {
-                                    self.seen.mark_named_and_ready(n, texture, steady_to_store);
-                                } else if let Some(steady) = steady_to_store {
-                                    self.seen.made_ready_fast(n, steady);
-                                }
-                            } else if !named {
-                                Self::write_seen_named_and_ready(
-                                    slot,
-                                    live_epoch,
-                                    list_epoch,
-                                    buf_epoch,
-                                    tex_epoch,
-                                    obj_epoch,
-                                    texture,
-                                    steady_to_store,
-                                );
-                            } else if let Some(steady) = steady_to_store {
-                                Self::write_seen_made_ready(slot, list_epoch, buf_epoch, tex_epoch, obj_epoch, steady);
-                            }
-                            if let Some(d) = deferred_tls {
-                                stage_ctx.commit_deferred_tls(d);
-                            }
-                            return Some(entry);
-                        }
-                        let (taken, deferred_tls) = match stage::finish_take_hint_fast(r, stage_ctx, &hint) {
-                            Some(pair) => pair,
-                            None => {
-                                return self.list_entry_take_cold(
-                                    ctx,
-                                    r,
-                                    kind,
-                                    read,
-                                    kept,
-                                    stage_ctx,
-                                    (0, 0, 0),
-                                    touched_counts,
-                                );
-                            }
-                        };
-                        let (entry, uav_tex, _, _) = Self::finish_staged_body(
-                            list,
-                            stores,
-                            kind,
-                            read,
-                            &taken,
-                            false,
-                            false,
-                            &mut self.cast_use_dirty,
-                            &mut self.cast_use,
-                            &mut self.fed_held_list,
-                            #[cfg(not(feature = "diagnostics"))]
-                            &mut self.readable_cache,
-                            touched_counts,
-                        );
-                        if uav_tex {
-                            self.seen.textures_now(list);
-                        }
-                        if let Some(d) = deferred_tls {
-                            stage_ctx.commit_deferred_tls(d);
-                        }
-                        return Some(entry);
-                    }
-                    stage::QuickLookup::Miss => {
-                        return self.list_entry_take_cold(
-                            ctx,
-                            r,
-                            kind,
-                            read,
-                            kept,
-                            stage_ctx,
-                            (0, 0, 0),
-                            touched_counts,
-                        );
-                    }
-                }
+                };
+                debug_assert_eq!(t.index(), q.index);
+                taken = t;
+                deferred_tls = d;
+                seen_target = Some((n, named, live_epoch, list_epoch, buf_epoch, tex_epoch, obj_epoch));
+            } else {
+                let Some((t, d)) = stage::finish_take_hint_fast(r, stage_ctx, &hint) else {
+                    return self.list_entry_take_cold(
+                        ctx,
+                        r,
+                        kind,
+                        read,
+                        kept,
+                        stage_ctx,
+                        (0, 0, 0),
+                        touched_counts,
+                    );
+                };
+                taken = t;
+                deferred_tls = d;
+                seen_target = None;
             }
-            ParsedRecord::Staged(r) => {
-                let view = crate::descriptor::view_from_record(r);
-                if view.as_ref().is_some_and(|v| !matches!(v, View::Constant(..))) {
-                    count(elsewhere_kind);
-                }
-                ColdEntryView::View(view)
-            }
-            ParsedRecord::Constant(address, size) => ColdEntryView::View(Some(View::Constant(*address, *size))),
-            ParsedRecord::Empty => ColdEntryView::View(None),
+        }
+        let (is_numbered, was_named) = match seen_target {
+            Some((_, named, ..)) => (true, named),
+            None => (false, false),
         };
-        let mut cold = ListEntryCold { kind, read, kept, touched_counts };
-        self.list_entry_cold(ctx, &mut cold, cold_view)
+        #[cfg(not(feature = "diagnostics"))]
+        let finish_read = true;
+        #[cfg(feature = "diagnostics")]
+        let finish_read = read;
+        let (entry, uav_tex, texture, steady_to_store) = Self::finish_staged_body(
+            list,
+            stores,
+            kind,
+            finish_read,
+            &taken,
+            was_named,
+            is_numbered,
+            &mut self.cast_use_dirty,
+            &mut self.cast_use,
+            &mut self.fed_held_list,
+            #[cfg(not(feature = "diagnostics"))]
+            &mut self.readable_cache,
+            touched_counts,
+        );
+        if let Some((n, named, live_epoch, list_epoch, buf_epoch, tex_epoch, obj_epoch)) = seen_target {
+            if uav_tex {
+                self.finish_uav_tex_seen_cold(list, n, named, texture, steady_to_store);
+            } else {
+                let slot = self.seen.slot_mut(n);
+                if !named {
+                    Self::write_seen_named_and_ready(
+                        slot,
+                        live_epoch,
+                        list_epoch,
+                        buf_epoch,
+                        tex_epoch,
+                        obj_epoch,
+                        texture,
+                        steady_to_store,
+                    );
+                } else if let Some(steady) = steady_to_store {
+                    Self::write_seen_made_ready(slot, list_epoch, buf_epoch, tex_epoch, obj_epoch, steady);
+                }
+            }
+        } else if uav_tex {
+            self.seen.textures_now(list);
+        }
+        if let Some(d) = deferred_tls {
+            stage_ctx.commit_deferred_tls(d);
+        }
+        Some(entry)
     }
 
     #[cold]
@@ -20860,5 +20972,114 @@ mod w83_bind_cpu_tests {
         assert!(b.bytes.is_empty());
         assert_eq!(b.bytes_bits, [0; 4]);
         assert!(!b.bytes_overflow);
+    }
+
+    #[test]
+    fn w87g_seen_entry_unread_and_carry_miss_flags_parity() {
+        // Unallocated `Seen` page: `seen_entry_unread` must report `owed=true` without
+        // allocating a page or mutating `alloc_pages`.
+        let mut seen = Seen::default();
+        seen.live_epoch = 3;
+        seen.list_epoch = 5;
+        seen.buf_epoch = 7;
+        seen.tex_epoch = 9;
+        seen.obj_epoch = 11;
+        let e_unalloc = State::seen_entry_unread(&seen, 42, 0b01, ResourceType::Srv, 1024);
+        assert_eq!(e_unalloc.word, 42);
+        assert!(e_unalloc.owed);
+        assert_eq!(e_unalloc.lasts, Lasts::Counts);
+        assert_eq!(e_unalloc.domain, 0b01);
+        assert_eq!(seen.alloc_pages, 0);
+
+        // Named and ready buffer SRV: `seen_entry_unread` must preserve `owed=false` + `Lasts`.
+        seen.mark_named_and_ready(10, false, Some(Steady::Held { writes: false }));
+        let e_ready = State::seen_entry_unread(&seen, 77, 0b10, ResourceType::Srv, 10);
+        assert_eq!(e_ready.word, 77);
+        assert!(!e_ready.owed);
+        assert_eq!(e_ready.lasts, Lasts::List);
+        assert_eq!(e_ready.domain, 0b10);
+
+        // Named texture SRV vs UAV: SRV is ready (`Lasts::Counts`), UAV stays owed.
+        seen.mark_named_and_ready(11, true, Some(Steady::Texture));
+        let e_tex_srv = State::seen_entry_unread(&seen, 88, 0b01, ResourceType::Srv, 11);
+        assert!(!e_tex_srv.owed);
+        assert_eq!(e_tex_srv.lasts, Lasts::Counts);
+        let e_tex_uav = State::seen_entry_unread(&seen, 88, 0b01, ResourceType::Uav, 11);
+        assert!(e_tex_uav.owed);
+
+        // Stale live epoch: `seen_entry_unread` treats slot as unnamed (`owed=true`).
+        seen.live_epoch = 4;
+        let e_stale = State::seen_entry_unread(&seen, 77, 0b10, ResourceType::Srv, 10);
+        assert!(e_stale.owed);
+
+        // `carry_miss_precheck_flags`: non-bytes guarantees `READ_TRUE` (since `!mb && !rk`
+        // deferred inline); bytes keeps `MAY_BYTES` without falsely setting `READ_TRUE`.
+        let f_no_bytes = carry_miss_precheck_flags(false);
+        assert_eq!(
+            f_no_bytes,
+            CARRY_MISS_IN_RANGE | CARRY_MISS_PRE_CHECKED | CARRY_MISS_READ_TRUE
+        );
+        let f_bytes = carry_miss_precheck_flags(true);
+        assert_eq!(
+            f_bytes,
+            CARRY_MISS_IN_RANGE | CARRY_MISS_PRE_CHECKED | CARRY_MISS_MAY_BYTES
+        );
+
+        // `stand_reowe_mirror_dirty_cold` re-owes every entry with `OWED | UNBUILT`,
+        // sets `owing` bitmask/bounds, updates `counts`, and refreshes mirror range.
+        let ring = crate::descriptor::mirror::MirrorDirtyRing::new();
+        ring.record_dirty(10);
+        let epoch = ring.epoch();
+        let mut built = Built {
+            count: 68,
+            word_len: 68,
+            entries: vec![0, 2, 65 | (1 << 16)],
+            owing: vec![0; 1],
+            lasts_mask: LASTS_MASK_COUNTS | LASTS_MASK_OPENING,
+            ..Built::default()
+        };
+        let now = Counts { moved: [1, 2, 3], buffers: 4, textures: 5, objects: 6 };
+        State::stand_reowe_mirror_dirty_cold(epoch, &mut built, 10, 68, &now);
+        assert_eq!(built.owed, 3);
+        assert_eq!(built.owing_lo, 0);
+        assert_eq!(built.owing_hi, 2);
+        assert_eq!(built.lasts_mask, 0);
+        assert!(built.counts == now);
+        assert_eq!(built.mirror_first, 10);
+        assert_eq!(built.mirror_count, 68);
+        assert_eq!(*built.mirror_epoch.get_mut(), epoch);
+        assert_eq!(built.owing.len(), 2);
+        assert_eq!(built.owing[0], (1u64 << 0) | (1u64 << 2));
+        assert_eq!(built.owing[1], 1u64 << 1);
+        for &e in &built.entries {
+            assert_ne!(e & OWED, 0);
+            assert_ne!(e & UNBUILT, 0);
+        }
+    }
+
+    #[test]
+    fn w87g_stand_fast_return_ignores_unrelated_counts() {
+        let now = Counts { moved: [10, 20, 30], buffers: 50, textures: 60, objects: 70 };
+        let b = Built {
+            lasts_mask: 0,
+            stage_domains: 0,
+            counts: Counts { moved: [10, 20, 30], buffers: 49, textures: 59, objects: 69 },
+            ..Built::default()
+        };
+        assert!(State::standing_invalidation_fresh(&b, &now));
+        let b_counts = Built {
+            lasts_mask: LASTS_MASK_COUNTS,
+            stage_domains: 0,
+            counts: Counts { moved: [10, 20, 30], buffers: 49, textures: 60, objects: 69 },
+            ..Built::default()
+        };
+        assert!(!State::standing_invalidation_fresh(&b_counts, &now));
+        let b_open_only = Built {
+            lasts_mask: LASTS_MASK_OPENING,
+            stage_domains: 0,
+            counts: Counts { moved: [10, 20, 30], buffers: 49, textures: 59, objects: 70 },
+            ..Built::default()
+        };
+        assert!(State::standing_invalidation_fresh(&b_open_only, &now));
     }
 }

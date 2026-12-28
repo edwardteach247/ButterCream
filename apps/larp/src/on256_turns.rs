@@ -5,13 +5,14 @@
 //! Extended `on256` CBV alignment (`6 -> 18` retail `1.0.2.1` sites, gated strictly
 //! on `poolfix.rs` bumping `0xA94_3918` / `sizes[7]` by `+46 MiB` so the material
 //! constant pool grows `18 -> 64 MiB`) and frame-turn snapshot hooks (`0x30_2810`
-//! `counts` + `0x267_8250` `FRAME_DONE`) for `LARP_CONTIGUOUS_GFX_HEAP=1`.
+//! `counts` + `0x267_8250` `FRAME_DONE`) for `LARP_CONTIGUOUS_GFX_HEAP` (auto-ON
+//! on full-ReBAR GPUs once `Host` initializes; `=0|off|false|no` kill-switch).
 //!
 //! Kill-switches:
 //! - `LARP_ON256_EXTENDED=0|off|false|no`: disable the 12 extra `on256` sites
 //!   and the `+46 MiB` material constant pool expansion (keeps base 6 sites).
-//! - `LARP_CONTIGUOUS_GFX_HEAP=1`: opt-in for the `0x30_2810` / `0x267_8250`
-//!   turn snapshot hooks paired with the contiguous 4 GiB reserved heap split.
+//! - `LARP_CONTIGUOUS_GFX_HEAP=0|off|false|no`: disable the contiguous 4 GiB
+//!   split and skip installing the `0x30_2810` / `0x267_8250` turn hooks.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,6 +21,7 @@ use larp_game::hooks::On256Extended;
 use larp_hle::heapfeed;
 
 const ON256_SWITCH: &str = "LARP_ON256_EXTENDED";
+const CONTIGUOUS_HEAP_SWITCH: &str = "LARP_CONTIGUOUS_GFX_HEAP";
 const BASE_ON256_SITES: u64 = 6;
 
 static ALLOCATE_FN: AtomicUsize = AtomicUsize::new(0);
@@ -186,10 +188,32 @@ extern "system" fn hook_frame_done(a0: usize, a1: usize, a2: usize, a3: usize) -
     orig(a0, a1, a2, a3)
 }
 
+/// Pure boot-order policy for installing the `+0x30_2810` (`counts`) and
+/// `+0x267_8250` (`FRAME_DONE`) turn hooks *before* `Host` initializes.
+///
+/// `run.rs` calls `on256_turns::install()` before `Host` exists, so
+/// `heapfeed::contiguous_gfx_heap_enabled()` sees `adapter_vram_bytes == 0`
+/// and returns `false` on unset/`auto`. Install whenever
+/// `LARP_CONTIGUOUS_GFX_HEAP` is not explicitly disabled (`0|off|false|no`);
+/// at runtime, `turns_on_count()` / `turns_on_frame_done_guard()` /
+/// `turns_on_flip_*()` fast-path straight through on `CONTIGUOUS_ACTIVE` when
+/// the host is non-ReBAR or unknown-VRAM.
+fn should_install_turns(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
 /// Installs the `+0x30_2810` (`counts`) and `+0x267_8250` (`FRAME_DONE`) snapshot
-/// hooks when `LARP_CONTIGUOUS_GFX_HEAP=1` is opted in.
+/// hooks unless `LARP_CONTIGUOUS_GFX_HEAP` is explicitly disabled (`0|off|false|no`).
 pub fn install_turns(blake3_hex: &str, base: usize) {
-    if !heapfeed::contiguous_gfx_heap_enabled() {
+    let raw = std::env::var(CONTIGUOUS_HEAP_SWITCH).ok();
+    if !should_install_turns(raw.as_deref()) {
+        tracing::info!(
+            "turns: snapshot hooks disabled ({CONTIGUOUS_HEAP_SWITCH}={})",
+            raw.as_deref().unwrap_or("0")
+        );
         return;
     }
     let Some(ft) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.frame_turns) else {
@@ -253,5 +277,20 @@ mod tests {
         assert_eq!(mov_r8d(1), [0x41, 0xB8, 0x01, 0x00, 0x00, 0x00]);
         assert_eq!(mov_r8d(16), [0x41, 0xB8, 0x10, 0x00, 0x00, 0x00]);
         assert_eq!(mov_r8d(256), [0x41, 0xB8, 0x00, 0x01, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn turns_boot_order_install_policy_and_pre_host_noop() {
+        // Default / auto / explicit enable install pre-Host so turns arm once Host enables CGFH.
+        for val in [None, Some(""), Some("  "), Some("auto"), Some("AUTO"), Some("1"), Some("on"), Some("true"), Some("yes"), Some(" YES ")] {
+            assert!(should_install_turns(val), "expected install for {val:?}");
+        }
+        // Explicit kill-switches skip detour installation entirely.
+        for val in [Some("0"), Some(" 0 "), Some("off"), Some("OFF"), Some("false"), Some("False"), Some("no"), Some("NO")] {
+            assert!(!should_install_turns(val), "expected skip for {val:?}");
+        }
+        // Pre-Host / non-ReBAR runtime path (`CONTIGUOUS_ACTIVE == false`) safely no-ops.
+        assert_eq!(heapfeed::turns_on_count(), 0);
+        let _guard = heapfeed::turns_on_frame_done_guard();
     }
 }

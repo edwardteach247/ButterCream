@@ -3132,6 +3132,1019 @@ std::arch::global_asm!(
     "ret",
     ".seh_endproc",
 
+    // Wave 8.7C: VEH-safe runtime-dispatched AVX-512F 512B/iter WC streaming copy (`dst=rcx, src=rdx, len=r8`).
+    // Identical leaf Win64 ABI contract & `b68e1779` prefetch policy as
+    // `larp_read_in_place_avx512_wide_aligned`, replacing aligned 64B stores with
+    // non-temporal `vmovntdq` (pure AVX-512F; zero BW/DQ/VL required) so direct
+    // ReBAR `GPU_UPLOAD` and `UPLOAD` staging writes emit full-line WC bursts
+    // without allocating cache lines or stalling store-queue merging.
+    // Strictly volatile Win64 registers ONLY (`rax,rcx,rdx,r8,zmm0..5,zmm16,zmm17`).
+    // Callers issue a single trailing `_mm_sfence()` after all spans.
+    // `< 256B` tail-jumps directly to `larp_read_in_place_avx2` (own VEH span).
+    ".p2align 4",
+    ".globl larp_read_in_place_avx512_wc",
+    ".def larp_read_in_place_avx512_wc; .scl 2; .type 32; .endef",
+    ".seh_proc larp_read_in_place_avx512_wc",
+    "larp_read_in_place_avx512_wc:",
+    ".seh_endprologue",
+    "cmp r8, 256",
+    "jb larp_read_in_place_avx2",
+    ".globl larp_read_in_place_avx512_wc_start",
+    "larp_read_in_place_avx512_wc_start:",
+    // Align `dst` (`rcx`) to 64B first (required for `vmovntdq zmm` and WC bursts).
+    "test cl, 63",
+    "jnz 980f",
+    "900:",
+    "test dl, 63",
+    "jnz 950f",
+    "cmp r8, 16384",
+    "jae 920f",
+    "cmp r8, 1792",
+    "jb 905f",
+    "prefetcht0 [rdx + 512]",
+    "prefetcht0 [rdx + 576]",
+    "prefetcht0 [rdx + 640]",
+    "prefetcht0 [rdx + 704]",
+    "prefetcht0 [rdx + 768]",
+    "prefetcht0 [rdx + 832]",
+    "prefetcht0 [rdx + 896]",
+    "prefetcht0 [rdx + 960]",
+    "prefetcht0 [rdx + 1024]",
+    "prefetcht0 [rdx + 1088]",
+    "prefetcht0 [rdx + 1152]",
+    "prefetcht0 [rdx + 1216]",
+    "sub r8, 1792",
+    ".p2align 5",
+    "901:",
+    "prefetcht0 [rdx + 1280]",
+    "prefetcht0 [rdx + 1344]",
+    "prefetcht0 [rdx + 1408]",
+    "prefetcht0 [rdx + 1472]",
+    "vmovdqa64 zmm0, zmmword ptr [rdx]",
+    "vmovdqa64 zmm1, zmmword ptr [rdx + 64]",
+    "vmovdqa64 zmm2, zmmword ptr [rdx + 128]",
+    "vmovdqa64 zmm3, zmmword ptr [rdx + 192]",
+    "vmovntdq zmmword ptr [rcx], zmm0",
+    "vmovntdq zmmword ptr [rcx + 64], zmm1",
+    "vmovntdq zmmword ptr [rcx + 128], zmm2",
+    "vmovntdq zmmword ptr [rcx + 192], zmm3",
+    "prefetcht0 [rdx + 1536]",
+    "prefetcht0 [rdx + 1600]",
+    "prefetcht0 [rdx + 1664]",
+    "prefetcht0 [rdx + 1728]",
+    "vmovdqa64 zmm4, zmmword ptr [rdx + 256]",
+    "vmovdqa64 zmm5, zmmword ptr [rdx + 320]",
+    "vmovdqa64 zmm16, zmmword ptr [rdx + 384]",
+    "vmovdqa64 zmm17, zmmword ptr [rdx + 448]",
+    "vmovntdq zmmword ptr [rcx + 256], zmm4",
+    "vmovntdq zmmword ptr [rcx + 320], zmm5",
+    "vmovntdq zmmword ptr [rcx + 384], zmm16",
+    "vmovntdq zmmword ptr [rcx + 448], zmm17",
+    "add rdx, 512",
+    "add rcx, 512",
+    "sub r8, 512",
+    "jae 901b",
+    "add r8, 1280",
+    "jmp 910f",
+    "905:",
+    "cmp r8, 512",
+    "jb 940f",
+    "cmp r8, 768",
+    "jb 906f",
+    "prefetcht0 [rdx + 512]",
+    "prefetcht0 [rdx + 576]",
+    "prefetcht0 [rdx + 640]",
+    "prefetcht0 [rdx + 704]",
+    "cmp r8, 1024",
+    "jb 906f",
+    "prefetcht0 [rdx + 768]",
+    "prefetcht0 [rdx + 832]",
+    "prefetcht0 [rdx + 896]",
+    "prefetcht0 [rdx + 960]",
+    "cmp r8, 1280",
+    "jb 906f",
+    "prefetcht0 [rdx + 1024]",
+    "prefetcht0 [rdx + 1088]",
+    "prefetcht0 [rdx + 1152]",
+    "prefetcht0 [rdx + 1216]",
+    "906:",
+    "sub r8, 512",
+    ".p2align 4",
+    "910:",
+    "vmovdqa64 zmm0, zmmword ptr [rdx]",
+    "vmovdqa64 zmm1, zmmword ptr [rdx + 64]",
+    "vmovdqa64 zmm2, zmmword ptr [rdx + 128]",
+    "vmovdqa64 zmm3, zmmword ptr [rdx + 192]",
+    "vmovdqa64 zmm4, zmmword ptr [rdx + 256]",
+    "vmovdqa64 zmm5, zmmword ptr [rdx + 320]",
+    "vmovdqa64 zmm16, zmmword ptr [rdx + 384]",
+    "vmovdqa64 zmm17, zmmword ptr [rdx + 448]",
+    "vmovntdq zmmword ptr [rcx], zmm0",
+    "vmovntdq zmmword ptr [rcx + 64], zmm1",
+    "vmovntdq zmmword ptr [rcx + 128], zmm2",
+    "vmovntdq zmmword ptr [rcx + 192], zmm3",
+    "vmovntdq zmmword ptr [rcx + 256], zmm4",
+    "vmovntdq zmmword ptr [rcx + 320], zmm5",
+    "vmovntdq zmmword ptr [rcx + 384], zmm16",
+    "vmovntdq zmmword ptr [rcx + 448], zmm17",
+    "add rdx, 512",
+    "add rcx, 512",
+    "sub r8, 512",
+    "jae 910b",
+    "add r8, 512",
+    "jmp 940f",
+    "920:",
+    // Large streaming copies (`r8 >= 512 KiB`): skip manual `prefetchnta` (`b68e1779`).
+    "cmp r8, 524288",
+    "jae 930f",
+    "prefetchnta [rdx + 512]",
+    "prefetchnta [rdx + 576]",
+    "prefetchnta [rdx + 640]",
+    "prefetchnta [rdx + 704]",
+    "prefetchnta [rdx + 768]",
+    "prefetchnta [rdx + 832]",
+    "prefetchnta [rdx + 896]",
+    "prefetchnta [rdx + 960]",
+    "prefetchnta [rdx + 1024]",
+    "prefetchnta [rdx + 1088]",
+    "prefetchnta [rdx + 1152]",
+    "prefetchnta [rdx + 1216]",
+    "sub r8, 1792",
+    ".p2align 5",
+    "921:",
+    "prefetchnta [rdx + 1280]",
+    "prefetchnta [rdx + 1344]",
+    "prefetchnta [rdx + 1408]",
+    "prefetchnta [rdx + 1472]",
+    "vmovdqa64 zmm0, zmmword ptr [rdx]",
+    "vmovdqa64 zmm1, zmmword ptr [rdx + 64]",
+    "vmovdqa64 zmm2, zmmword ptr [rdx + 128]",
+    "vmovdqa64 zmm3, zmmword ptr [rdx + 192]",
+    "vmovntdq zmmword ptr [rcx], zmm0",
+    "vmovntdq zmmword ptr [rcx + 64], zmm1",
+    "vmovntdq zmmword ptr [rcx + 128], zmm2",
+    "vmovntdq zmmword ptr [rcx + 192], zmm3",
+    "prefetchnta [rdx + 1536]",
+    "prefetchnta [rdx + 1600]",
+    "prefetchnta [rdx + 1664]",
+    "prefetchnta [rdx + 1728]",
+    "vmovdqa64 zmm4, zmmword ptr [rdx + 256]",
+    "vmovdqa64 zmm5, zmmword ptr [rdx + 320]",
+    "vmovdqa64 zmm16, zmmword ptr [rdx + 384]",
+    "vmovdqa64 zmm17, zmmword ptr [rdx + 448]",
+    "vmovntdq zmmword ptr [rcx + 256], zmm4",
+    "vmovntdq zmmword ptr [rcx + 320], zmm5",
+    "vmovntdq zmmword ptr [rcx + 384], zmm16",
+    "vmovntdq zmmword ptr [rcx + 448], zmm17",
+    "add rdx, 512",
+    "add rcx, 512",
+    "sub r8, 512",
+    "jae 921b",
+    "add r8, 1280",
+    "jmp 910b",
+    ".p2align 5",
+    "930:",
+    "sub r8, 512",
+    ".p2align 5",
+    "931:",
+    "vmovdqa64 zmm0, zmmword ptr [rdx]",
+    "vmovdqa64 zmm1, zmmword ptr [rdx + 64]",
+    "vmovdqa64 zmm2, zmmword ptr [rdx + 128]",
+    "vmovdqa64 zmm3, zmmword ptr [rdx + 192]",
+    "vmovdqa64 zmm4, zmmword ptr [rdx + 256]",
+    "vmovdqa64 zmm5, zmmword ptr [rdx + 320]",
+    "vmovdqa64 zmm16, zmmword ptr [rdx + 384]",
+    "vmovdqa64 zmm17, zmmword ptr [rdx + 448]",
+    "vmovntdq zmmword ptr [rcx], zmm0",
+    "vmovntdq zmmword ptr [rcx + 64], zmm1",
+    "vmovntdq zmmword ptr [rcx + 128], zmm2",
+    "vmovntdq zmmword ptr [rcx + 192], zmm3",
+    "vmovntdq zmmword ptr [rcx + 256], zmm4",
+    "vmovntdq zmmword ptr [rcx + 320], zmm5",
+    "vmovntdq zmmword ptr [rcx + 384], zmm16",
+    "vmovntdq zmmword ptr [rcx + 448], zmm17",
+    "add rdx, 512",
+    "add rcx, 512",
+    "sub r8, 512",
+    "jae 931b",
+    "add r8, 512",
+    "jmp 940f",
+    // -------- Unaligned `src` (`(src & 63) != 0`, `dst` 64B-aligned) --------
+    "950:",
+    "cmp r8, 16384",
+    "jae 970f",
+    "cmp r8, 1792",
+    "jb 955f",
+    "prefetcht0 [rdx + 512]",
+    "prefetcht0 [rdx + 576]",
+    "prefetcht0 [rdx + 640]",
+    "prefetcht0 [rdx + 704]",
+    "prefetcht0 [rdx + 768]",
+    "prefetcht0 [rdx + 832]",
+    "prefetcht0 [rdx + 896]",
+    "prefetcht0 [rdx + 960]",
+    "prefetcht0 [rdx + 1024]",
+    "prefetcht0 [rdx + 1088]",
+    "prefetcht0 [rdx + 1152]",
+    "prefetcht0 [rdx + 1216]",
+    "sub r8, 1792",
+    ".p2align 5",
+    "951:",
+    "prefetcht0 [rdx + 1280]",
+    "prefetcht0 [rdx + 1344]",
+    "prefetcht0 [rdx + 1408]",
+    "prefetcht0 [rdx + 1472]",
+    "vmovdqu64 zmm0, zmmword ptr [rdx]",
+    "vmovdqu64 zmm1, zmmword ptr [rdx + 64]",
+    "vmovdqu64 zmm2, zmmword ptr [rdx + 128]",
+    "vmovdqu64 zmm3, zmmword ptr [rdx + 192]",
+    "vmovntdq zmmword ptr [rcx], zmm0",
+    "vmovntdq zmmword ptr [rcx + 64], zmm1",
+    "vmovntdq zmmword ptr [rcx + 128], zmm2",
+    "vmovntdq zmmword ptr [rcx + 192], zmm3",
+    "prefetcht0 [rdx + 1536]",
+    "prefetcht0 [rdx + 1600]",
+    "prefetcht0 [rdx + 1664]",
+    "prefetcht0 [rdx + 1728]",
+    "vmovdqu64 zmm4, zmmword ptr [rdx + 256]",
+    "vmovdqu64 zmm5, zmmword ptr [rdx + 320]",
+    "vmovdqu64 zmm16, zmmword ptr [rdx + 384]",
+    "vmovdqu64 zmm17, zmmword ptr [rdx + 448]",
+    "vmovntdq zmmword ptr [rcx + 256], zmm4",
+    "vmovntdq zmmword ptr [rcx + 320], zmm5",
+    "vmovntdq zmmword ptr [rcx + 384], zmm16",
+    "vmovntdq zmmword ptr [rcx + 448], zmm17",
+    "add rdx, 512",
+    "add rcx, 512",
+    "sub r8, 512",
+    "jae 951b",
+    "add r8, 1280",
+    "jmp 960f",
+    "955:",
+    "cmp r8, 512",
+    "jb 940f",
+    "cmp r8, 768",
+    "jb 956f",
+    "prefetcht0 [rdx + 512]",
+    "prefetcht0 [rdx + 576]",
+    "prefetcht0 [rdx + 640]",
+    "prefetcht0 [rdx + 704]",
+    "cmp r8, 1024",
+    "jb 956f",
+    "prefetcht0 [rdx + 768]",
+    "prefetcht0 [rdx + 832]",
+    "prefetcht0 [rdx + 896]",
+    "prefetcht0 [rdx + 960]",
+    "cmp r8, 1280",
+    "jb 956f",
+    "prefetcht0 [rdx + 1024]",
+    "prefetcht0 [rdx + 1088]",
+    "prefetcht0 [rdx + 1152]",
+    "prefetcht0 [rdx + 1216]",
+    "956:",
+    "sub r8, 512",
+    ".p2align 4",
+    "960:",
+    "vmovdqu64 zmm0, zmmword ptr [rdx]",
+    "vmovdqu64 zmm1, zmmword ptr [rdx + 64]",
+    "vmovdqu64 zmm2, zmmword ptr [rdx + 128]",
+    "vmovdqu64 zmm3, zmmword ptr [rdx + 192]",
+    "vmovdqu64 zmm4, zmmword ptr [rdx + 256]",
+    "vmovdqu64 zmm5, zmmword ptr [rdx + 320]",
+    "vmovdqu64 zmm16, zmmword ptr [rdx + 384]",
+    "vmovdqu64 zmm17, zmmword ptr [rdx + 448]",
+    "vmovntdq zmmword ptr [rcx], zmm0",
+    "vmovntdq zmmword ptr [rcx + 64], zmm1",
+    "vmovntdq zmmword ptr [rcx + 128], zmm2",
+    "vmovntdq zmmword ptr [rcx + 192], zmm3",
+    "vmovntdq zmmword ptr [rcx + 256], zmm4",
+    "vmovntdq zmmword ptr [rcx + 320], zmm5",
+    "vmovntdq zmmword ptr [rcx + 384], zmm16",
+    "vmovntdq zmmword ptr [rcx + 448], zmm17",
+    "add rdx, 512",
+    "add rcx, 512",
+    "sub r8, 512",
+    "jae 960b",
+    "add r8, 512",
+    "jmp 940f",
+    "970:",
+    "cmp r8, 524288",
+    "jae 975f",
+    "prefetchnta [rdx + 512]",
+    "prefetchnta [rdx + 576]",
+    "prefetchnta [rdx + 640]",
+    "prefetchnta [rdx + 704]",
+    "prefetchnta [rdx + 768]",
+    "prefetchnta [rdx + 832]",
+    "prefetchnta [rdx + 896]",
+    "prefetchnta [rdx + 960]",
+    "prefetchnta [rdx + 1024]",
+    "prefetchnta [rdx + 1088]",
+    "prefetchnta [rdx + 1152]",
+    "prefetchnta [rdx + 1216]",
+    "sub r8, 1792",
+    ".p2align 5",
+    "971:",
+    "prefetchnta [rdx + 1280]",
+    "prefetchnta [rdx + 1344]",
+    "prefetchnta [rdx + 1408]",
+    "prefetchnta [rdx + 1472]",
+    "vmovdqu64 zmm0, zmmword ptr [rdx]",
+    "vmovdqu64 zmm1, zmmword ptr [rdx + 64]",
+    "vmovdqu64 zmm2, zmmword ptr [rdx + 128]",
+    "vmovdqu64 zmm3, zmmword ptr [rdx + 192]",
+    "vmovntdq zmmword ptr [rcx], zmm0",
+    "vmovntdq zmmword ptr [rcx + 64], zmm1",
+    "vmovntdq zmmword ptr [rcx + 128], zmm2",
+    "vmovntdq zmmword ptr [rcx + 192], zmm3",
+    "prefetchnta [rdx + 1536]",
+    "prefetchnta [rdx + 1600]",
+    "prefetchnta [rdx + 1664]",
+    "prefetchnta [rdx + 1728]",
+    "vmovdqu64 zmm4, zmmword ptr [rdx + 256]",
+    "vmovdqu64 zmm5, zmmword ptr [rdx + 320]",
+    "vmovdqu64 zmm16, zmmword ptr [rdx + 384]",
+    "vmovdqu64 zmm17, zmmword ptr [rdx + 448]",
+    "vmovntdq zmmword ptr [rcx + 256], zmm4",
+    "vmovntdq zmmword ptr [rcx + 320], zmm5",
+    "vmovntdq zmmword ptr [rcx + 384], zmm16",
+    "vmovntdq zmmword ptr [rcx + 448], zmm17",
+    "add rdx, 512",
+    "add rcx, 512",
+    "sub r8, 512",
+    "jae 971b",
+    "add r8, 1280",
+    "jmp 960b",
+    ".p2align 5",
+    "975:",
+    "sub r8, 512",
+    ".p2align 5",
+    "976:",
+    "vmovdqu64 zmm0, zmmword ptr [rdx]",
+    "vmovdqu64 zmm1, zmmword ptr [rdx + 64]",
+    "vmovdqu64 zmm2, zmmword ptr [rdx + 128]",
+    "vmovdqu64 zmm3, zmmword ptr [rdx + 192]",
+    "vmovdqu64 zmm4, zmmword ptr [rdx + 256]",
+    "vmovdqu64 zmm5, zmmword ptr [rdx + 320]",
+    "vmovdqu64 zmm16, zmmword ptr [rdx + 384]",
+    "vmovdqu64 zmm17, zmmword ptr [rdx + 448]",
+    "vmovntdq zmmword ptr [rcx], zmm0",
+    "vmovntdq zmmword ptr [rcx + 64], zmm1",
+    "vmovntdq zmmword ptr [rcx + 128], zmm2",
+    "vmovntdq zmmword ptr [rcx + 192], zmm3",
+    "vmovntdq zmmword ptr [rcx + 256], zmm4",
+    "vmovntdq zmmword ptr [rcx + 320], zmm5",
+    "vmovntdq zmmword ptr [rcx + 384], zmm16",
+    "vmovntdq zmmword ptr [rcx + 448], zmm17",
+    "add rdx, 512",
+    "add rcx, 512",
+    "sub r8, 512",
+    "jae 976b",
+    "add r8, 512",
+    "jmp 940f",
+    // Shared non-overlapping tail (`0 <= r8 <= 511`, `rcx` 64B-aligned).
+    "940:",
+    "cmp r8, 256",
+    "jb 941f",
+    "vmovdqu64 zmm0, zmmword ptr [rdx]",
+    "vmovdqu64 zmm1, zmmword ptr [rdx + 64]",
+    "vmovdqu64 zmm2, zmmword ptr [rdx + 128]",
+    "vmovdqu64 zmm3, zmmword ptr [rdx + 192]",
+    "vmovntdq zmmword ptr [rcx], zmm0",
+    "vmovntdq zmmword ptr [rcx + 64], zmm1",
+    "vmovntdq zmmword ptr [rcx + 128], zmm2",
+    "vmovntdq zmmword ptr [rcx + 192], zmm3",
+    "add rdx, 256",
+    "add rcx, 256",
+    "sub r8, 256",
+    "941:",
+    "cmp r8, 128",
+    "jb 942f",
+    "vmovdqu64 zmm0, zmmword ptr [rdx]",
+    "vmovdqu64 zmm1, zmmword ptr [rdx + 64]",
+    "vmovntdq zmmword ptr [rcx], zmm0",
+    "vmovntdq zmmword ptr [rcx + 64], zmm1",
+    "add rdx, 128",
+    "add rcx, 128",
+    "sub r8, 128",
+    "942:",
+    "cmp r8, 64",
+    "jb 943f",
+    "vmovdqu64 zmm0, zmmword ptr [rdx]",
+    "vmovntdq zmmword ptr [rcx], zmm0",
+    "add rdx, 64",
+    "add rcx, 64",
+    "sub r8, 64",
+    "943:",
+    "cmp r8, 32",
+    "jb 944f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqa ymmword ptr [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    "sub r8, 32",
+    "944:",
+    "test r8, r8",
+    "jz 949f",
+    "test r8, 16",
+    "jz 945f",
+    "vmovdqu xmm0, xmmword ptr [rdx]",
+    "vmovdqa xmmword ptr [rcx], xmm0",
+    "add rdx, 16",
+    "add rcx, 16",
+    "945:",
+    "test r8, 8",
+    "jz 946f",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "946:",
+    "test r8, 4",
+    "jz 947f",
+    "mov eax, dword ptr [rdx]",
+    "mov dword ptr [rcx], eax",
+    "add rdx, 4",
+    "add rcx, 4",
+    "947:",
+    "test r8, 2",
+    "jz 948f",
+    "movzx eax, word ptr [rdx]",
+    "mov word ptr [rcx], ax",
+    "add rdx, 2",
+    "add rcx, 2",
+    "948:",
+    "test r8, 1",
+    "jz 949f",
+    "movzx eax, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "jmp 949f",
+    // Out-of-line non-overlapping naturally aligned head for `(dst & 63) != 0`.
+    "980:",
+    "test cl, 15",
+    "jz 984f",
+    "test cl, 1",
+    "jz 981f",
+    "movzx eax, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "inc rdx",
+    "inc rcx",
+    "dec r8",
+    "981:",
+    "test cl, 2",
+    "jz 982f",
+    "movzx eax, word ptr [rdx]",
+    "mov word ptr [rcx], ax",
+    "add rdx, 2",
+    "add rcx, 2",
+    "sub r8, 2",
+    "982:",
+    "test cl, 4",
+    "jz 983f",
+    "mov eax, dword ptr [rdx]",
+    "mov dword ptr [rcx], eax",
+    "add rdx, 4",
+    "add rcx, 4",
+    "sub r8, 4",
+    "983:",
+    "test cl, 8",
+    "jz 984f",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "sub r8, 8",
+    "984:",
+    "test cl, 16",
+    "jz 985f",
+    "vmovdqu xmm0, xmmword ptr [rdx]",
+    "vmovdqa xmmword ptr [rcx], xmm0",
+    "add rdx, 16",
+    "add rcx, 16",
+    "sub r8, 16",
+    "985:",
+    "test cl, 32",
+    "jz 900b",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqa ymmword ptr [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    "sub r8, 32",
+    "jmp 900b",
+    ".globl larp_read_in_place_avx512_wc_end",
+    "larp_read_in_place_avx512_wc_end:",
+    "949:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_read_in_place_avx512_wc_fault",
+    "larp_read_in_place_avx512_wc_fault:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    ".globl larp_read_in_place_avx512_wc_guard",
+    "larp_read_in_place_avx512_wc_guard:",
+    "vzeroupper",
+    "mov eax, 2",
+    "ret",
+    ".seh_endproc",
+
+    // Wave 8.7C: VEH-safe AVX2 256B/iter WC streaming fallback (`vmovntdq ymm`).
+    // Clean fallback for AVX2-only CPUs (Skylake/Comet Lake/Zen 1-3).
+    // Strictly volatile Win64 registers ONLY (`rax,rcx,rdx,r8,ymm0..5`).
+    // Aligns `dst` to 64B (satisfying both 64B WC burst and 32B `vmovntdq ymm` alignment).
+    // Callers issue a single trailing `_mm_sfence()` after all spans.
+    // `< 256B` tail-jumps directly to `larp_read_in_place_avx2` (own VEH span).
+    ".p2align 4",
+    ".globl larp_read_in_place_avx2_wc",
+    ".def larp_read_in_place_avx2_wc; .scl 2; .type 32; .endef",
+    ".seh_proc larp_read_in_place_avx2_wc",
+    "larp_read_in_place_avx2_wc:",
+    ".seh_endprologue",
+    "cmp r8, 256",
+    "jb larp_read_in_place_avx2",
+    ".globl larp_read_in_place_avx2_wc_start",
+    "larp_read_in_place_avx2_wc_start:",
+    "test cl, 63",
+    "jnz 1080f",
+    "1000:",
+    "test dl, 31",
+    "jnz 1050f",
+    "cmp r8, 16384",
+    "jae 1020f",
+    "cmp r8, 1280",
+    "jb 1005f",
+    "prefetcht0 [rdx + 256]",
+    "prefetcht0 [rdx + 320]",
+    "prefetcht0 [rdx + 384]",
+    "prefetcht0 [rdx + 448]",
+    "prefetcht0 [rdx + 512]",
+    "prefetcht0 [rdx + 576]",
+    "prefetcht0 [rdx + 640]",
+    "prefetcht0 [rdx + 704]",
+    "prefetcht0 [rdx + 768]",
+    "prefetcht0 [rdx + 832]",
+    "prefetcht0 [rdx + 896]",
+    "prefetcht0 [rdx + 960]",
+    "sub r8, 1280",
+    ".p2align 5",
+    "1001:",
+    "prefetcht0 [rdx + 1024]",
+    "prefetcht0 [rdx + 1088]",
+    "vmovdqa ymm0, ymmword ptr [rdx]",
+    "vmovdqa ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqa ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqa ymm3, ymmword ptr [rdx + 96]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "vmovntdq ymmword ptr [rcx + 32], ymm1",
+    "vmovntdq ymmword ptr [rcx + 64], ymm2",
+    "vmovntdq ymmword ptr [rcx + 96], ymm3",
+    "prefetcht0 [rdx + 1152]",
+    "prefetcht0 [rdx + 1216]",
+    "vmovdqa ymm0, ymmword ptr [rdx + 128]",
+    "vmovdqa ymm1, ymmword ptr [rdx + 160]",
+    "vmovdqa ymm2, ymmword ptr [rdx + 192]",
+    "vmovdqa ymm3, ymmword ptr [rdx + 224]",
+    "vmovntdq ymmword ptr [rcx + 128], ymm0",
+    "vmovntdq ymmword ptr [rcx + 160], ymm1",
+    "vmovntdq ymmword ptr [rcx + 192], ymm2",
+    "vmovntdq ymmword ptr [rcx + 224], ymm3",
+    "add rdx, 256",
+    "add rcx, 256",
+    "sub r8, 256",
+    "jae 1001b",
+    "add r8, 1024",
+    "jmp 1010f",
+    "1005:",
+    "cmp r8, 256",
+    "jb 1040f",
+    "cmp r8, 512",
+    "jb 1006f",
+    "prefetcht0 [rdx + 256]",
+    "prefetcht0 [rdx + 320]",
+    "prefetcht0 [rdx + 384]",
+    "prefetcht0 [rdx + 448]",
+    "cmp r8, 768",
+    "jb 1006f",
+    "prefetcht0 [rdx + 512]",
+    "prefetcht0 [rdx + 576]",
+    "prefetcht0 [rdx + 640]",
+    "prefetcht0 [rdx + 704]",
+    "cmp r8, 1024",
+    "jb 1006f",
+    "prefetcht0 [rdx + 768]",
+    "prefetcht0 [rdx + 832]",
+    "prefetcht0 [rdx + 896]",
+    "prefetcht0 [rdx + 960]",
+    "1006:",
+    "sub r8, 256",
+    ".p2align 4",
+    "1010:",
+    "vmovdqa ymm0, ymmword ptr [rdx]",
+    "vmovdqa ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqa ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqa ymm3, ymmword ptr [rdx + 96]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "vmovntdq ymmword ptr [rcx + 32], ymm1",
+    "vmovntdq ymmword ptr [rcx + 64], ymm2",
+    "vmovntdq ymmword ptr [rcx + 96], ymm3",
+    "vmovdqa ymm0, ymmword ptr [rdx + 128]",
+    "vmovdqa ymm1, ymmword ptr [rdx + 160]",
+    "vmovdqa ymm2, ymmword ptr [rdx + 192]",
+    "vmovdqa ymm3, ymmword ptr [rdx + 224]",
+    "vmovntdq ymmword ptr [rcx + 128], ymm0",
+    "vmovntdq ymmword ptr [rcx + 160], ymm1",
+    "vmovntdq ymmword ptr [rcx + 192], ymm2",
+    "vmovntdq ymmword ptr [rcx + 224], ymm3",
+    "add rdx, 256",
+    "add rcx, 256",
+    "sub r8, 256",
+    "jae 1010b",
+    "add r8, 256",
+    "jmp 1040f",
+    "1020:",
+    "cmp r8, 524288",
+    "jae 1030f",
+    "prefetchnta [rdx + 256]",
+    "prefetchnta [rdx + 320]",
+    "prefetchnta [rdx + 384]",
+    "prefetchnta [rdx + 448]",
+    "prefetchnta [rdx + 512]",
+    "prefetchnta [rdx + 576]",
+    "prefetchnta [rdx + 640]",
+    "prefetchnta [rdx + 704]",
+    "prefetchnta [rdx + 768]",
+    "prefetchnta [rdx + 832]",
+    "prefetchnta [rdx + 896]",
+    "prefetchnta [rdx + 960]",
+    "prefetchnta [rdx + 1024]",
+    "prefetchnta [rdx + 1088]",
+    "prefetchnta [rdx + 1152]",
+    "prefetchnta [rdx + 1216]",
+    "sub r8, 1536",
+    ".p2align 5",
+    "1021:",
+    "prefetchnta [rdx + 1280]",
+    "prefetchnta [rdx + 1344]",
+    "vmovdqa ymm0, ymmword ptr [rdx]",
+    "vmovdqa ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqa ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqa ymm3, ymmword ptr [rdx + 96]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "vmovntdq ymmword ptr [rcx + 32], ymm1",
+    "vmovntdq ymmword ptr [rcx + 64], ymm2",
+    "vmovntdq ymmword ptr [rcx + 96], ymm3",
+    "prefetchnta [rdx + 1408]",
+    "prefetchnta [rdx + 1472]",
+    "vmovdqa ymm0, ymmword ptr [rdx + 128]",
+    "vmovdqa ymm1, ymmword ptr [rdx + 160]",
+    "vmovdqa ymm2, ymmword ptr [rdx + 192]",
+    "vmovdqa ymm3, ymmword ptr [rdx + 224]",
+    "vmovntdq ymmword ptr [rcx + 128], ymm0",
+    "vmovntdq ymmword ptr [rcx + 160], ymm1",
+    "vmovntdq ymmword ptr [rcx + 192], ymm2",
+    "vmovntdq ymmword ptr [rcx + 224], ymm3",
+    "add rdx, 256",
+    "add rcx, 256",
+    "sub r8, 256",
+    "jae 1021b",
+    "add r8, 1280",
+    "jmp 1010b",
+    ".p2align 5",
+    "1030:",
+    "sub r8, 256",
+    ".p2align 5",
+    "1031:",
+    "vmovdqa ymm0, ymmword ptr [rdx]",
+    "vmovdqa ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqa ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqa ymm3, ymmword ptr [rdx + 96]",
+    "vmovdqa ymm4, ymmword ptr [rdx + 128]",
+    "vmovdqa ymm5, ymmword ptr [rdx + 160]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "vmovntdq ymmword ptr [rcx + 32], ymm1",
+    "vmovntdq ymmword ptr [rcx + 64], ymm2",
+    "vmovntdq ymmword ptr [rcx + 96], ymm3",
+    "vmovntdq ymmword ptr [rcx + 128], ymm4",
+    "vmovntdq ymmword ptr [rcx + 160], ymm5",
+    "vmovdqa ymm0, ymmword ptr [rdx + 192]",
+    "vmovdqa ymm1, ymmword ptr [rdx + 224]",
+    "vmovntdq ymmword ptr [rcx + 192], ymm0",
+    "vmovntdq ymmword ptr [rcx + 224], ymm1",
+    "add rdx, 256",
+    "add rcx, 256",
+    "sub r8, 256",
+    "jae 1031b",
+    "add r8, 256",
+    "jmp 1040f",
+    // -------- Unaligned `src` (`(src & 31) != 0`, `dst` 64B-aligned) --------
+    "1050:",
+    "cmp r8, 16384",
+    "jae 1070f",
+    "cmp r8, 1280",
+    "jb 1055f",
+    "prefetcht0 [rdx + 256]",
+    "prefetcht0 [rdx + 320]",
+    "prefetcht0 [rdx + 384]",
+    "prefetcht0 [rdx + 448]",
+    "prefetcht0 [rdx + 512]",
+    "prefetcht0 [rdx + 576]",
+    "prefetcht0 [rdx + 640]",
+    "prefetcht0 [rdx + 704]",
+    "prefetcht0 [rdx + 768]",
+    "prefetcht0 [rdx + 832]",
+    "prefetcht0 [rdx + 896]",
+    "prefetcht0 [rdx + 960]",
+    "sub r8, 1280",
+    ".p2align 5",
+    "1051:",
+    "prefetcht0 [rdx + 1024]",
+    "prefetcht0 [rdx + 1088]",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "vmovntdq ymmword ptr [rcx + 32], ymm1",
+    "vmovntdq ymmword ptr [rcx + 64], ymm2",
+    "vmovntdq ymmword ptr [rcx + 96], ymm3",
+    "prefetcht0 [rdx + 1152]",
+    "prefetcht0 [rdx + 1216]",
+    "vmovdqu ymm0, ymmword ptr [rdx + 128]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 160]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 192]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 224]",
+    "vmovntdq ymmword ptr [rcx + 128], ymm0",
+    "vmovntdq ymmword ptr [rcx + 160], ymm1",
+    "vmovntdq ymmword ptr [rcx + 192], ymm2",
+    "vmovntdq ymmword ptr [rcx + 224], ymm3",
+    "add rdx, 256",
+    "add rcx, 256",
+    "sub r8, 256",
+    "jae 1051b",
+    "add r8, 1024",
+    "jmp 1060f",
+    "1055:",
+    "cmp r8, 256",
+    "jb 1040f",
+    "cmp r8, 512",
+    "jb 1056f",
+    "prefetcht0 [rdx + 256]",
+    "prefetcht0 [rdx + 320]",
+    "prefetcht0 [rdx + 384]",
+    "prefetcht0 [rdx + 448]",
+    "cmp r8, 768",
+    "jb 1056f",
+    "prefetcht0 [rdx + 512]",
+    "prefetcht0 [rdx + 576]",
+    "prefetcht0 [rdx + 640]",
+    "prefetcht0 [rdx + 704]",
+    "cmp r8, 1024",
+    "jb 1056f",
+    "prefetcht0 [rdx + 768]",
+    "prefetcht0 [rdx + 832]",
+    "prefetcht0 [rdx + 896]",
+    "prefetcht0 [rdx + 960]",
+    "1056:",
+    "sub r8, 256",
+    ".p2align 4",
+    "1060:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "vmovntdq ymmword ptr [rcx + 32], ymm1",
+    "vmovntdq ymmword ptr [rcx + 64], ymm2",
+    "vmovntdq ymmword ptr [rcx + 96], ymm3",
+    "vmovdqu ymm0, ymmword ptr [rdx + 128]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 160]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 192]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 224]",
+    "vmovntdq ymmword ptr [rcx + 128], ymm0",
+    "vmovntdq ymmword ptr [rcx + 160], ymm1",
+    "vmovntdq ymmword ptr [rcx + 192], ymm2",
+    "vmovntdq ymmword ptr [rcx + 224], ymm3",
+    "add rdx, 256",
+    "add rcx, 256",
+    "sub r8, 256",
+    "jae 1060b",
+    "add r8, 256",
+    "jmp 1040f",
+    "1070:",
+    "cmp r8, 524288",
+    "jae 1075f",
+    "prefetchnta [rdx + 256]",
+    "prefetchnta [rdx + 320]",
+    "prefetchnta [rdx + 384]",
+    "prefetchnta [rdx + 448]",
+    "prefetchnta [rdx + 512]",
+    "prefetchnta [rdx + 576]",
+    "prefetchnta [rdx + 640]",
+    "prefetchnta [rdx + 704]",
+    "prefetchnta [rdx + 768]",
+    "prefetchnta [rdx + 832]",
+    "prefetchnta [rdx + 896]",
+    "prefetchnta [rdx + 960]",
+    "prefetchnta [rdx + 1024]",
+    "prefetchnta [rdx + 1088]",
+    "prefetchnta [rdx + 1152]",
+    "prefetchnta [rdx + 1216]",
+    "sub r8, 1536",
+    ".p2align 5",
+    "1071:",
+    "prefetchnta [rdx + 1280]",
+    "prefetchnta [rdx + 1344]",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "vmovntdq ymmword ptr [rcx + 32], ymm1",
+    "vmovntdq ymmword ptr [rcx + 64], ymm2",
+    "vmovntdq ymmword ptr [rcx + 96], ymm3",
+    "prefetchnta [rdx + 1408]",
+    "prefetchnta [rdx + 1472]",
+    "vmovdqu ymm0, ymmword ptr [rdx + 128]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 160]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 192]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 224]",
+    "vmovntdq ymmword ptr [rcx + 128], ymm0",
+    "vmovntdq ymmword ptr [rcx + 160], ymm1",
+    "vmovntdq ymmword ptr [rcx + 192], ymm2",
+    "vmovntdq ymmword ptr [rcx + 224], ymm3",
+    "add rdx, 256",
+    "add rcx, 256",
+    "sub r8, 256",
+    "jae 1071b",
+    "add r8, 1280",
+    "jmp 1060b",
+    ".p2align 5",
+    "1075:",
+    "sub r8, 256",
+    ".p2align 5",
+    "1076:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovdqu ymm4, ymmword ptr [rdx + 128]",
+    "vmovdqu ymm5, ymmword ptr [rdx + 160]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "vmovntdq ymmword ptr [rcx + 32], ymm1",
+    "vmovntdq ymmword ptr [rcx + 64], ymm2",
+    "vmovntdq ymmword ptr [rcx + 96], ymm3",
+    "vmovntdq ymmword ptr [rcx + 128], ymm4",
+    "vmovntdq ymmword ptr [rcx + 160], ymm5",
+    "vmovdqu ymm0, ymmword ptr [rdx + 192]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 224]",
+    "vmovntdq ymmword ptr [rcx + 192], ymm0",
+    "vmovntdq ymmword ptr [rcx + 224], ymm1",
+    "add rdx, 256",
+    "add rcx, 256",
+    "sub r8, 256",
+    "jae 1076b",
+    "add r8, 256",
+    "jmp 1040f",
+    // Shared non-overlapping tail (`0 <= r8 <= 255`, `rcx` 64B-aligned).
+    "1040:",
+    "cmp r8, 128",
+    "jb 1041f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "vmovntdq ymmword ptr [rcx + 32], ymm1",
+    "vmovntdq ymmword ptr [rcx + 64], ymm2",
+    "vmovntdq ymmword ptr [rcx + 96], ymm3",
+    "add rdx, 128",
+    "add rcx, 128",
+    "sub r8, 128",
+    "1041:",
+    "cmp r8, 64",
+    "jb 1042f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "vmovntdq ymmword ptr [rcx + 32], ymm1",
+    "add rdx, 64",
+    "add rcx, 64",
+    "sub r8, 64",
+    "1042:",
+    "cmp r8, 32",
+    "jb 1043f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    "sub r8, 32",
+    "1043:",
+    "test r8, r8",
+    "jz 1049f",
+    "test r8, 16",
+    "jz 1044f",
+    "vmovdqu xmm0, xmmword ptr [rdx]",
+    "vmovdqa xmmword ptr [rcx], xmm0",
+    "add rdx, 16",
+    "add rcx, 16",
+    "1044:",
+    "test r8, 8",
+    "jz 1045f",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "1045:",
+    "test r8, 4",
+    "jz 1046f",
+    "mov eax, dword ptr [rdx]",
+    "mov dword ptr [rcx], eax",
+    "add rdx, 4",
+    "add rcx, 4",
+    "1046:",
+    "test r8, 2",
+    "jz 1047f",
+    "movzx eax, word ptr [rdx]",
+    "mov word ptr [rcx], ax",
+    "add rdx, 2",
+    "add rcx, 2",
+    "1047:",
+    "test r8, 1",
+    "jz 1049f",
+    "movzx eax, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "jmp 1049f",
+    // Out-of-line non-overlapping naturally aligned head for `(dst & 63) != 0`.
+    "1080:",
+    "test cl, 15",
+    "jz 1084f",
+    "test cl, 1",
+    "jz 1081f",
+    "movzx eax, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "inc rdx",
+    "inc rcx",
+    "dec r8",
+    "1081:",
+    "test cl, 2",
+    "jz 1082f",
+    "movzx eax, word ptr [rdx]",
+    "mov word ptr [rcx], ax",
+    "add rdx, 2",
+    "add rcx, 2",
+    "sub r8, 2",
+    "1082:",
+    "test cl, 4",
+    "jz 1083f",
+    "mov eax, dword ptr [rdx]",
+    "mov dword ptr [rcx], eax",
+    "add rdx, 4",
+    "add rcx, 4",
+    "sub r8, 4",
+    "1083:",
+    "test cl, 8",
+    "jz 1084f",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "sub r8, 8",
+    "1084:",
+    "test cl, 16",
+    "jz 1085f",
+    "vmovdqu xmm0, xmmword ptr [rdx]",
+    "vmovdqa xmmword ptr [rcx], xmm0",
+    "add rdx, 16",
+    "add rcx, 16",
+    "sub r8, 16",
+    "1085:",
+    "test cl, 32",
+    "jz 1000b",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqa ymmword ptr [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    "sub r8, 32",
+    "jmp 1000b",
+    ".globl larp_read_in_place_avx2_wc_end",
+    "larp_read_in_place_avx2_wc_end:",
+    "1049:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_read_in_place_avx2_wc_fault",
+    "larp_read_in_place_avx2_wc_fault:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    ".globl larp_read_in_place_avx2_wc_guard",
+    "larp_read_in_place_avx2_wc_guard:",
+    "vzeroupper",
+    "mov eax, 2",
+    "ret",
+    ".seh_endproc",
+
     // W14C-3 (46-ravana 36b8d888, GPL-3.0-or-later): 1-instruction VEH-guarded
     // loads (`src=rcx, out=rdx`) returning 1 on success, 0 on fault, and 2 on
     // `PAGE_GUARD` (after `rearm_guard`), avoiding `rep movsb` startup overhead
@@ -3238,6 +4251,10 @@ unsafe extern "C" {
     fn larp_read_in_place_avx2_wide_aligned(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// Runtime-dispatched AVX-512F 512B/iter aligned-WC variant (`b68e1779` `>=512 KiB` no-prefetch).
     fn larp_read_in_place_avx512_wide_aligned(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    /// Wave 8.7C: AVX-512F 512B/iter non-temporal WC streaming variant (`vmovntdq zmm`).
+    fn larp_read_in_place_avx512_wc(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    /// Wave 8.7C: AVX2 256B/iter non-temporal WC streaming fallback (`vmovntdq ymm`).
+    fn larp_read_in_place_avx2_wc(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// Direct zero-bounce AVX2 64B-line diff scanner (`0=done, 1=fault, 2=guard`).
     fn larp_diff_scan_avx2(src: *const u8, shadow: *const u8, full_lines: usize, out_dirty_bits: *mut u64) -> u32;
     /// Direct zero-bounce AVX-512F 512B/iter 64B-line diff scanner (`0=done, 1=fault, 2=guard`).
@@ -3275,6 +4292,14 @@ unsafe extern "C" {
     static larp_read_in_place_avx512_wide_aligned_end: u8;
     static larp_read_in_place_avx512_wide_aligned_fault: u8;
     static larp_read_in_place_avx512_wide_aligned_guard: u8;
+    static larp_read_in_place_avx512_wc_start: u8;
+    static larp_read_in_place_avx512_wc_end: u8;
+    static larp_read_in_place_avx512_wc_fault: u8;
+    static larp_read_in_place_avx512_wc_guard: u8;
+    static larp_read_in_place_avx2_wc_start: u8;
+    static larp_read_in_place_avx2_wc_end: u8;
+    static larp_read_in_place_avx2_wc_fault: u8;
+    static larp_read_in_place_avx2_wc_guard: u8;
     static larp_safe_load8_end: u8;
     static larp_safe_load8_out: u8;
     static larp_safe_load8_guard: u8;
@@ -3344,6 +4369,73 @@ fn init_copy_mode() -> u8 {
         );
     }
     mode
+}
+
+/// Write-once WC streaming copy ISA mode (`LARP_SAFECOPY_WC`, default ON):
+/// `0` = uninitialized, `1` = fallback (`read_in_place_raw`),
+/// `2` = AVX2 256B/iter `vmovntdq ymm` (`larp_read_in_place_avx2_wc`),
+/// `3` = AVX-512F 512B/iter `vmovntdq zmm` (`larp_read_in_place_avx512_wc`).
+#[cfg(target_arch = "x86_64")]
+static WC_MODE: AlignedCopyMode = AlignedCopyMode(std::sync::atomic::AtomicU8::new(0));
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn init_wc_mode() -> u8 {
+    install();
+    let avx2 = std::is_x86_feature_detected!("avx2")
+        && !matches!(std::env::var("LARP_SAFECOPY_AVX2").ok().as_deref(), Some("0" | "false" | "off"));
+    let wc_on = avx2
+        && !matches!(
+            std::env::var("LARP_SAFECOPY_WC").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
+        );
+    let mode = if wc_on && std::is_x86_feature_detected!("avx512f") {
+        3
+    } else if wc_on {
+        2
+    } else {
+        1
+    };
+    WC_MODE.0.store(mode, std::sync::atomic::Ordering::Release);
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let name = match mode {
+            3 => "avx512_wc_nt",
+            2 => "avx2_wc_nt",
+            _ => "fallback_read_in_place",
+        };
+        tracing::info!(
+            "safecopy: wc_mode={mode} ({name}) LARP_SAFECOPY_WC={}",
+            u8::from(mode >= 2)
+        );
+    }
+    mode
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn read_to_wc_raw(dst: *mut u8, src: *const u8, len: usize) -> u32 {
+    let mut mode = WC_MODE.0.load(std::sync::atomic::Ordering::Relaxed);
+    if mode == 0 {
+        mode = init_wc_mode();
+    }
+    if mode >= 2 {
+        if len < 256 {
+            // SAFETY: VEH installed & AVX2 detected in `init_wc_mode`.
+            return unsafe { larp_read_in_place_avx2(dst, src, len) };
+        }
+        if mode == 3 {
+            // SAFETY: VEH installed & AVX-512F detected in `init_wc_mode`; caller
+            // upholds `dst`/`len` and issues trailing `wc_sfence()` after all spans.
+            return unsafe { larp_read_in_place_avx512_wc(dst, src, len) };
+        }
+        // SAFETY: VEH installed & AVX2 detected in `init_wc_mode`; caller
+        // upholds `dst`/`len` and issues trailing `wc_sfence()` after all spans.
+        return unsafe { larp_read_in_place_avx2_wc(dst, src, len) };
+    }
+    // SAFETY: fallback to temporal `read_in_place_raw` (`LARP_SAFECOPY_WC=0` or `< AVX2`).
+    unsafe { read_in_place_raw(dst, src, len) }
 }
 
 /// `LARP_SAFE_LOADS` (default ON; `0|off|false|no` disables): uses 1-instruction
@@ -3496,6 +4588,32 @@ fn install() {
                     context.Rip = std::ptr::addr_of!(larp_read_in_place_avx512_wide_aligned_guard) as u64;
                 } else {
                     context.Rip = std::ptr::addr_of!(larp_read_in_place_avx512_wide_aligned_fault) as u64;
+                }
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            let wc512_start = std::ptr::addr_of!(larp_read_in_place_avx512_wc_start) as usize;
+            let wc512_end = std::ptr::addr_of!(larp_read_in_place_avx512_wc_end) as usize;
+            if rip >= wc512_start && rip < wc512_end {
+                if guard {
+                    if r.NumberParameters >= 2 {
+                        rearm_guard(r.ExceptionInformation[1]);
+                    }
+                    context.Rip = std::ptr::addr_of!(larp_read_in_place_avx512_wc_guard) as u64;
+                } else {
+                    context.Rip = std::ptr::addr_of!(larp_read_in_place_avx512_wc_fault) as u64;
+                }
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            let wc2_start = std::ptr::addr_of!(larp_read_in_place_avx2_wc_start) as usize;
+            let wc2_end = std::ptr::addr_of!(larp_read_in_place_avx2_wc_end) as usize;
+            if rip >= wc2_start && rip < wc2_end {
+                if guard {
+                    if r.NumberParameters >= 2 {
+                        rearm_guard(r.ExceptionInformation[1]);
+                    }
+                    context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_wc_guard) as u64;
+                } else {
+                    context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_wc_fault) as u64;
                 }
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
@@ -4060,10 +5178,48 @@ pub(crate) fn load_u64(src: usize) -> Option<u64> {
 /// mapping and protection only through the runtime. If not, the copy
 /// faults, the vectored handler sends it to the failure return, and the
 /// kernel reads the range (counted as "the copy faulted").
+/// Architectural store fence flushing prior non-temporal (`vmovntdq`) and
+/// write-combining stores on this core before GPU submission.
+#[inline(always)]
+pub(crate) fn wc_sfence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: architectural WC/NT store fence.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+}
+
 pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    read_impl::<false>(src, dst, len)
+}
+
+/// Copies `len` bytes of title memory at `src` into write-combining GPU upload
+/// memory at `dst` using non-temporal streaming stores (`vmovntdq`) when enabled
+/// (`LARP_SAFECOPY_WC!=0`), WITHOUT emitting a trailing `_mm_sfence()` so
+/// multi-span callers can issue one fence after all spans.
+#[inline(always)]
+pub(crate) fn read_to_wc_nofence(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    read_impl::<true>(src, dst, len)
+}
+
+/// Copies `len` bytes of title memory at `src` into write-combining GPU upload
+/// memory at `dst` using non-temporal streaming stores (`vmovntdq`) when enabled
+/// (`LARP_SAFECOPY_WC!=0`), issuing one trailing `_mm_sfence()` on success.
+#[cfg(test)]
+#[inline(always)]
+pub(crate) fn read_to_wc(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    let ok = read_impl::<true>(src, dst, len);
+    if ok && len != 0 {
+        wc_sfence();
+    }
+    ok
+}
+
+#[inline(always)]
+fn read_impl<const WC: bool>(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        // VEH installation is handled once on the first `read_in_place_raw` call via `COPY_MODE`.
+        // VEH installation is handled once on the first raw copy call via `COPY_MODE`/`WC_MODE`.
         // A heap the title committed at its reservation holds no thread stack,
         // `PAGE_GUARD` page, runtime view, or uncommitted page: sub-64B reads
         // take Wave 4's branchless AVX2 path (`crate::w4::copy_sub64_avx2`) when
@@ -4087,7 +5243,13 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             // SAFETY: `dst` is the caller's mapped writable memory of `len`
             // bytes; `src` lies in a committed title heap.
             let done = crate::vmcalls::timed(
-                || unsafe { read_in_place_raw(dst, src, len) } == 0,
+                || unsafe {
+                    if WC {
+                        read_to_wc_raw(dst, src, len)
+                    } else {
+                        read_in_place_raw(dst, src, len)
+                    }
+                } == 0,
                 |_| crate::vmcalls::Vm::ReadInPlace,
             );
             step_read(if done { how::HEAPS } else { how::FAULTED });
@@ -4095,13 +5257,19 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         }
         // The layer's own streaming pager arena (`crate::pager`): may hold
         // uncommitted/decommitted pages, so always copy via VEH-protected
-        // `read_in_place_raw` (-> 1 on fault).
+        // raw copy (-> 1 on fault).
         if crate::pager::in_arena(src as usize, len) {
             crate::w4::guest_read(len, false);
             // SAFETY: `dst` is the caller's mapped writable memory of `len`
             // bytes; any decommitted page in the pager arena faults cleanly to return 1.
             let done = crate::vmcalls::timed(
-                || unsafe { read_in_place_raw(dst, src, len) } == 0,
+                || unsafe {
+                    if WC {
+                        read_to_wc_raw(dst, src, len)
+                    } else {
+                        read_in_place_raw(dst, src, len)
+                    }
+                } == 0,
                 |_| crate::vmcalls::Vm::ReadInPlace,
             );
             step_read(if done { how::HEAPS } else { how::FAULTED });
@@ -4151,7 +5319,13 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         // hand, or shown by views the runtime mapped committed, and stay
         // committed while `_held` is held.
         let done = crate::vmcalls::timed(
-            || unsafe { read_in_place_raw(dst, src, len) } == 0,
+            || unsafe {
+                if WC {
+                    read_to_wc_raw(dst, src, len)
+                } else {
+                    read_in_place_raw(dst, src, len)
+                }
+            } == 0,
             |_| crate::vmcalls::Vm::ReadInPlace,
         );
         step_read(if done { taken } else { how::FAULTED });
@@ -5292,7 +6466,7 @@ mod tests {
     fn avx512_wide_aligned_veh_ranges_strictly_disjoint() {
         install();
         let rep_at = std::ptr::addr_of!(larp_read_in_place_at) as usize;
-        let ranges: [(&str, usize, usize, usize, usize); 11] = [
+        let ranges: [(&str, usize, usize, usize, usize); 13] = [
             (
                 "rep_movsb",
                 rep_at,
@@ -5327,6 +6501,20 @@ mod tests {
                 std::ptr::addr_of!(larp_read_in_place_avx512_wide_aligned_end) as usize,
                 std::ptr::addr_of!(larp_read_in_place_avx512_wide_aligned_fault) as usize,
                 std::ptr::addr_of!(larp_read_in_place_avx512_wide_aligned_guard) as usize,
+            ),
+            (
+                "avx512_wc",
+                std::ptr::addr_of!(larp_read_in_place_avx512_wc_start) as usize,
+                std::ptr::addr_of!(larp_read_in_place_avx512_wc_end) as usize,
+                std::ptr::addr_of!(larp_read_in_place_avx512_wc_fault) as usize,
+                std::ptr::addr_of!(larp_read_in_place_avx512_wc_guard) as usize,
+            ),
+            (
+                "avx2_wc",
+                std::ptr::addr_of!(larp_read_in_place_avx2_wc_start) as usize,
+                std::ptr::addr_of!(larp_read_in_place_avx2_wc_end) as usize,
+                std::ptr::addr_of!(larp_read_in_place_avx2_wc_fault) as usize,
+                std::ptr::addr_of!(larp_read_in_place_avx2_wc_guard) as usize,
             ),
             (
                 "diff_scan_avx2",
@@ -5382,6 +6570,183 @@ mod tests {
                 let (nb, sb, eb, _, _) = ranges[j];
                 assert!(ea <= sb || eb <= sa, "VEH range overlap: {na} [{sa:#x},{ea:#x}) vs {nb} [{sb:#x},{eb:#x})");
             }
+        }
+    }
+
+    #[test]
+    fn wc_copy_variants_parity_fault_recovery_and_kill_switch() {
+        const CHILD: &str = "LARP_SAFECOPY_WC_CHILD";
+        const TEST: &str = "safecopy::tests::wc_copy_variants_parity_fault_recovery_and_kill_switch";
+        if std::env::var_os(CHILD).is_none() {
+            for val in ["1", "0"] {
+                let out = std::process::Command::new(std::env::current_exe().expect("test exe"))
+                    .args(["--exact", TEST, "--test-threads=1", "--nocapture"])
+                    .env(CHILD, val)
+                    .env("LARP_SAFECOPY_WC", val)
+                    .output()
+                    .expect("child process");
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && stdout.contains("1 passed"),
+                    "wc kill-switch child val={val} failed: {:?}\n{stdout}\n{}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            return;
+        }
+        install();
+        let expected_wc_mode = if std::env::var("LARP_SAFECOPY_WC").as_deref() == Ok("0")
+            || !std::is_x86_feature_detected!("avx2")
+        {
+            1
+        } else if std::is_x86_feature_detected!("avx512f") {
+            3
+        } else {
+            2
+        };
+
+        let mut fns: Vec<(&str, unsafe extern "C" fn(*mut u8, *const u8, usize) -> u32)> = Vec::new();
+        if std::is_x86_feature_detected!("avx2") {
+            fns.push(("avx2_wc", larp_read_in_place_avx2_wc));
+        }
+        if std::is_x86_feature_detected!("avx512f") {
+            fns.push(("avx512_wc", larp_read_in_place_avx512_wc));
+        }
+
+        let max_len = 528_384usize;
+        let src: Vec<u8> = (0..max_len + 128).map(|i| ((i * 193 + 37) & 0xFF) as u8).collect();
+        let mut dst = vec![0xAAu8; max_len + 128];
+        let base = 64usize;
+
+        // Dispatch check via `read_to_wc_raw`.
+        let rc = unsafe { read_to_wc_raw(dst.as_mut_ptr().add(base), src.as_ptr(), 4096) };
+        wc_sfence();
+        assert_eq!(rc, 0);
+        assert_eq!(WC_MODE.0.load(std::sync::atomic::Ordering::Relaxed), expected_wc_mode);
+        assert_eq!(&dst[base..base + 4096], &src[..4096]);
+
+        // Byte-for-byte parity across misaligned, small, medium, and >= 512 KiB sizes.
+        let mut sizes: Vec<usize> = vec![
+            0, 1, 7, 15, 16, 31, 32, 47, 63, 64, 65, 127, 128, 193, 255, 256, 257, 300, 383, 511, 512, 513, 768, 1024,
+            1279, 1280, 1281, 1535, 1536, 1791, 1792, 1793, 4095, 4096, 4097, 16383, 16384, 16385, 32768, 524_287,
+            524_288, 524_289, max_len,
+        ];
+        sizes.dedup();
+        for &len in &sizes {
+            let dst_offs: &[usize] = if len >= 32768 {
+                &[0, 1, 16, 31, 32, 63]
+            } else {
+                &[0, 1, 2, 4, 8, 15, 16, 31, 32, 48, 63]
+            };
+            let src_offs: &[usize] = if len >= 32768 {
+                &[0, 1, 32, 63]
+            } else {
+                &[0, 1, 7, 16, 31, 32, 47, 63]
+            };
+            for &dst_off in dst_offs {
+                let d0 = base + dst_off;
+                for &src_off in src_offs {
+                    for &(name, copy_fn) in &fns {
+                        dst[d0 - 1] = 0xAA;
+                        dst[d0 + len] = 0x55;
+                        let rc = unsafe { copy_fn(dst.as_mut_ptr().add(d0), src.as_ptr().add(src_off), len) };
+                        wc_sfence();
+                        assert_eq!(rc, 0, "fn={name} len={len} dst_off={dst_off} src_off={src_off}");
+                        assert_eq!(dst[d0 - 1], 0xAA, "underrun fn={name} len={len} dst_off={dst_off}");
+                        assert_eq!(dst[d0 + len], 0x55, "overrun fn={name} len={len} dst_off={dst_off}");
+                        assert_eq!(
+                            &dst[d0..d0 + len],
+                            &src[src_off..src_off + len],
+                            "mismatch fn={name} len={len} dst_off={dst_off} src_off={src_off}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // VEH fault recovery on uncommitted (`PAGE_NOACCESS`) and `PAGE_GUARD` pages,
+        // plus high-level `read_to_wc` returning `false` cleanly without crashing.
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS,
+            PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+        };
+        let prot_of = |at: usize| -> u32 {
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            assert_ne!(got, 0);
+            info.Protect
+        };
+        let committed_len = 524_288usize + 4096;
+        let total_len = committed_len + 4096;
+        unsafe {
+            let region = VirtualAlloc(std::ptr::null(), total_len, MEM_RESERVE, PAGE_NOACCESS) as *mut u8;
+            assert!(!region.is_null());
+            let pages = VirtualAlloc(region as *const _, committed_len, MEM_COMMIT, PAGE_READWRITE) as *mut u8;
+            assert_eq!(pages, region);
+            let slice = std::slice::from_raw_parts_mut(pages, committed_len);
+            for (i, b) in slice.iter_mut().enumerate() {
+                *b = ((i * 67 + 11) & 0xFF) as u8;
+            }
+            let uncomm = pages.add(committed_len);
+            assert!(!read_to_wc(uncomm, dst.as_mut_ptr().add(base), 4096));
+            assert!(!read_to_wc_nofence(uncomm, dst.as_mut_ptr().add(base), 4096));
+
+            for &(name, copy_fn) in &fns {
+                for &len in &[1usize, 63, 256, 512, 1280, 1792, 4096, 16384, 524_288] {
+                    for &src_off in &[0usize, 1, 31, 32, 63] {
+                        let start = committed_len - len - src_off;
+                        assert_eq!(
+                            copy_fn(dst.as_mut_ptr().add(base), pages.add(start), len),
+                            0,
+                            "tail ok fn={name} len={len} src_off={src_off}"
+                        );
+                        wc_sfence();
+                        assert_eq!(&dst[base..base + len], &slice[start..start + len]);
+                        let exact = committed_len - start;
+                        assert_eq!(
+                            copy_fn(dst.as_mut_ptr().add(base), pages.add(start), exact + 1),
+                            1,
+                            "uncommitted fault fn={name} len={len} src_off={src_off}"
+                        );
+                    }
+                }
+                for off in [0usize, 1, 16, 31, 32, 63] {
+                    assert_eq!(
+                        copy_fn(dst.as_mut_ptr().add(base), uncomm.add(off), 1024),
+                        1,
+                        "direct uncommitted fn={name} off={off}"
+                    );
+                }
+            }
+            VirtualFree(region as *mut _, 0, MEM_RELEASE);
+
+            let g_alloc = VirtualAlloc(std::ptr::null(), total_len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as *mut u8;
+            assert!(!g_alloc.is_null());
+            g_alloc.write_bytes(0x5B, total_len);
+            let guard = g_alloc.add(committed_len);
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(guard as *const _, 4096, PAGE_READWRITE | PAGE_GUARD, &mut old), 0);
+            for &(name, copy_fn) in &fns {
+                for &len in &[256usize, 512, 1792, 16384, 524_288] {
+                    for &shift in &[0usize, 1, 32, 63] {
+                        let s = committed_len - (len / 2) - shift;
+                        assert_eq!(
+                            copy_fn(dst.as_mut_ptr().add(base), g_alloc.add(s), len),
+                            2,
+                            "guard straddle fn={name} len={len} shift={shift}"
+                        );
+                        assert_ne!(prot_of(guard as usize) & PAGE_GUARD, 0);
+                        assert_eq!(
+                            copy_fn(dst.as_mut_ptr().add(base), guard.add(shift), len),
+                            2,
+                            "guard direct fn={name} len={len} shift={shift}"
+                        );
+                        assert_ne!(prot_of(guard as usize) & PAGE_GUARD, 0);
+                    }
+                }
+            }
+            VirtualFree(g_alloc as *mut _, 0, MEM_RELEASE);
         }
     }
 }

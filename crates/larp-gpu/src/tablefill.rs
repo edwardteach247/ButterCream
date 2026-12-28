@@ -118,20 +118,25 @@ fn warn_past_size(layout: u64, k: u32, count: u32) {
     });
 }
 
+#[cold]
+fn odd_layout_warn(layout: u64) {
+    add(N::OddLayouts, 1);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(
+            layout = format_args!("{layout:#x}"),
+            "descriptor tables: a transient table's layout has bytes +10 or +12 set, which its fill does not read \
+             (said once; counted)"
+        )
+    });
+}
+
 fn read_layout(layout: u64, persistent: bool, out: &mut Vec<u32>) -> u32 {
     // SAFETY: a layout the title's fill or table object names, title data
     // that lives as long as the program or the object using it (header is 24 bytes).
     let header = unsafe { (layout as *const [u8; 16]).read_unaligned() };
     if !persistent && (header[10] | header[12]) != 0 {
-        add(N::OddLayouts, 1);
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            tracing::warn!(
-                layout = format_args!("{layout:#x}"),
-                "descriptor tables: a transient table's layout has bytes +10 or +12 set, which its fill does not read \
-                 (said once; counted)"
-            )
-        });
+        odd_layout_warn(layout);
     }
     let count = u32::from(u16::from_le_bytes([header[8], header[9]]));
     let runs = if persistent {
@@ -169,21 +174,102 @@ fn read_layout(layout: u64, persistent: bool, out: &mut Vec<u32>) -> u32 {
 
 /// Thread-local 2-way set-associative cache (`512 sets x 2 ways = 1024` slots)
 /// of parsed transient `rage_desc_table_layout` headers & entry lists, backed by
-/// `UnsafeCell` (zero `RefCell` borrow flag RMW) and eliminating direct-mapped
-/// conflict misses (`54.8M` `read_layout` calls).
+/// `UnsafeCell` (zero `RefCell` borrow flag RMW), 1-byte LRU tracking per set
+/// (no 48-byte struct swaps), and inline `[u32; 8]` storage (zero heap chase
+/// for small layouts).
 const LAYOUT_CACHE_SETS: usize = 512;
-const LAYOUT_CACHE_SLOTS: usize = LAYOUT_CACHE_SETS * 2;
+const INLINE_LAYOUT_ENTRIES: usize = 8;
 
+#[repr(C)]
 #[derive(Default)]
 struct CachedLayout {
     layout: u64,
     hdr: u64,
     count: u32,
-    entries: Vec<u32>,
+    /// Number of valid entries: `<= INLINE_LAYOUT_ENTRIES` live in `inline[..len]`,
+    /// otherwise in `spill[..len]` (`spill.len() == len`).
+    len: u32,
+    inline: [u32; INLINE_LAYOUT_ENTRIES],
+    spill: Vec<u32>,
+}
+
+#[derive(Default)]
+struct LayoutSet {
+    ways: [CachedLayout; 2],
+    mru: u8,
 }
 
 thread_local! {
-    static LAYOUT_CACHE: std::cell::UnsafeCell<Vec<CachedLayout>> = const { std::cell::UnsafeCell::new(Vec::new()) };
+    static LAYOUT_CACHE: std::cell::UnsafeCell<Option<Box<[LayoutSet]>>> =
+        const { std::cell::UnsafeCell::new(None) };
+}
+
+#[cold]
+#[inline(never)]
+fn init_layout_cache(cache: &mut Option<Box<[LayoutSet]>>) -> &mut [LayoutSet] {
+    let sets: Vec<LayoutSet> = (0..LAYOUT_CACHE_SETS).map(|_| LayoutSet::default()).collect();
+    cache.insert(sets.into_boxed_slice())
+}
+
+#[inline]
+fn read_layout_into_slot(layout: u64, slot: &mut CachedLayout) -> u32 {
+    // SAFETY: a layout the title's fill names, title data that lives as long as
+    // the program or the object using it (header is 24 bytes).
+    let header = unsafe { (layout as *const [u8; 16]).read_unaligned() };
+    if (header[10] | header[12]) != 0 {
+        odd_layout_warn(layout);
+    }
+    let count = u32::from(u16::from_le_bytes([header[8], header[9]]));
+    let runs = [
+        (SRV, u32::from(header[11])),
+        (UAV, u32::from(header[13])),
+        (CBV, u32::from(header[15])),
+    ];
+    let total = (runs[0].1 + runs[1].1 + runs[2].1) as usize;
+    let mut at = (layout + 24) as *const u32;
+    if total <= INLINE_LAYOUT_ENTRIES {
+        let mut len = 0usize;
+        for (class, n) in runs {
+            let class_bits = class << CLASS_SHIFT;
+            for _ in 0..n {
+                // SAFETY: as above, the layout's words.
+                let word = unsafe { at.read_unaligned() };
+                at = unsafe { at.add(1) };
+                let k = (word >> 16) & 0x3FF;
+                if k >= count {
+                    warn_past_size(layout, k, count);
+                    continue;
+                }
+                // SAFETY: `len < total <= INLINE_LAYOUT_ENTRIES`.
+                unsafe { *slot.inline.get_unchecked_mut(len) = k | class_bits };
+                len += 1;
+            }
+        }
+        slot.len = len as u32;
+        return count;
+    }
+    slot.spill.clear();
+    slot.spill.reserve(total);
+    for (class, n) in runs {
+        let class_bits = class << CLASS_SHIFT;
+        for _ in 0..n {
+            // SAFETY: as above, the layout's words.
+            let word = unsafe { at.read_unaligned() };
+            at = unsafe { at.add(1) };
+            let k = (word >> 16) & 0x3FF;
+            if k >= count {
+                warn_past_size(layout, k, count);
+                continue;
+            }
+            slot.spill.push(k | class_bits);
+        }
+    }
+    let len = slot.spill.len();
+    if len <= INLINE_LAYOUT_ENTRIES {
+        slot.inline[..len].copy_from_slice(&slot.spill);
+    }
+    slot.len = len as u32;
+    count
 }
 
 /// Reads the 8-byte layout header word `(count, srv_counts, uav_counts, cbv_count)`
@@ -274,10 +360,146 @@ fn reserve_u32_cold(dst: &mut Vec<u32>, extra: usize) {
     dst.reserve(extra);
 }
 
+/// Outlined medium/large copy helper for `extend_u32_fast` (`n > 24`):
+/// handles `25..=128` words with an ascending AVX2 loop (zero CRT `memcpy` /
+/// `MoveSmall4` calls) and falls back to `copy_nonoverlapping` above 512 bytes.
+#[inline(never)]
+#[allow(unused_mut)]
+unsafe fn copy_u32_gt24(mut src: *const u32, mut dst: *mut u32, n: usize) {
+    // SAFETY: caller guarantees valid non-overlapping `n`-element ranges.
+    unsafe {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use std::arch::x86_64::*;
+            if n > 128 {
+                std::ptr::copy_nonoverlapping(src, dst, n);
+                return;
+            }
+            let mut rem = n;
+            while rem >= 32 {
+                let a = _mm256_loadu_si256(src.cast());
+                let b = _mm256_loadu_si256(src.add(8).cast());
+                let c = _mm256_loadu_si256(src.add(16).cast());
+                let d = _mm256_loadu_si256(src.add(24).cast());
+                _mm256_storeu_si256(dst.cast(), a);
+                _mm256_storeu_si256(dst.add(8).cast(), b);
+                _mm256_storeu_si256(dst.add(16).cast(), c);
+                _mm256_storeu_si256(dst.add(24).cast(), d);
+                src = src.add(32);
+                dst = dst.add(32);
+                rem -= 32;
+            }
+            if (rem & 16) != 0 {
+                let a = _mm256_loadu_si256(src.cast());
+                let b = _mm256_loadu_si256(src.add(8).cast());
+                _mm256_storeu_si256(dst.cast(), a);
+                _mm256_storeu_si256(dst.add(8).cast(), b);
+                src = src.add(16);
+                dst = dst.add(16);
+            }
+            if (rem & 8) != 0 {
+                _mm256_storeu_si256(dst.cast(), _mm256_loadu_si256(src.cast()));
+                src = src.add(8);
+                dst = dst.add(8);
+            }
+            if (rem & 4) != 0 {
+                _mm_storeu_si128(dst.cast(), _mm_loadu_si128(src.cast()));
+                src = src.add(4);
+                dst = dst.add(4);
+            }
+            if (rem & 2) != 0 {
+                dst.cast::<u64>().write_unaligned(src.cast::<u64>().read_unaligned());
+                src = src.add(2);
+                dst = dst.add(2);
+            }
+            if (rem & 1) != 0 {
+                dst.write(src.read());
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            std::ptr::copy_nonoverlapping(src, dst, n);
+        }
+    }
+}
+
+/// Inline copy for `u32` spans (`n <= 24` inline, `25..=128` outlined AVX2),
+/// eliminating CRT `memcpy` / `larp.exe!MoveSmall4` calls on hot `Vec<u32>`
+/// appends (`tablefill::entries` was the #1 caller at 23.61% of ETW hits).
+#[inline(always)]
+unsafe fn copy_u32_vec_fast(src: *const u32, dst: *mut u32, n: usize) {
+    // SAFETY: caller guarantees valid non-overlapping `n`-element ranges.
+    unsafe {
+        if n <= 3 {
+            if n == 1 {
+                *dst = *src;
+            } else if n == 2 {
+                dst.cast::<u64>().write_unaligned(src.cast::<u64>().read_unaligned());
+            } else if n == 3 {
+                dst.cast::<u64>().write_unaligned(src.cast::<u64>().read_unaligned());
+                *dst.add(2) = *src.add(2);
+            }
+            return;
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use std::arch::x86_64::*;
+            if n <= 7 {
+                let a = _mm_loadu_si128(src.cast());
+                let b = _mm_loadu_si128(src.add(n - 4).cast());
+                _mm_storeu_si128(dst.cast(), a);
+                _mm_storeu_si128(dst.add(n - 4).cast(), b);
+                return;
+            }
+            if n == 8 {
+                _mm256_storeu_si256(dst.cast(), _mm256_loadu_si256(src.cast()));
+                return;
+            }
+            if n <= 12 {
+                let a = _mm256_loadu_si256(src.cast());
+                let b = _mm_loadu_si128(src.add(n - 4).cast());
+                _mm256_storeu_si256(dst.cast(), a);
+                _mm_storeu_si128(dst.add(n - 4).cast(), b);
+                return;
+            }
+            if n <= 16 {
+                let a = _mm256_loadu_si256(src.cast());
+                let b = _mm256_loadu_si256(src.add(n - 8).cast());
+                _mm256_storeu_si256(dst.cast(), a);
+                _mm256_storeu_si256(dst.add(n - 8).cast(), b);
+                return;
+            }
+            if n <= 24 {
+                let a = _mm256_loadu_si256(src.cast());
+                let b = _mm256_loadu_si256(src.add(8).cast());
+                let c = _mm256_loadu_si256(src.add(n - 8).cast());
+                _mm256_storeu_si256(dst.cast(), a);
+                _mm256_storeu_si256(dst.add(8).cast(), b);
+                _mm256_storeu_si256(dst.add(n - 8).cast(), c);
+                return;
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            if n <= 24 {
+                let mut i = 0;
+                while i + 2 <= n {
+                    dst.add(i).cast::<u64>().write_unaligned(src.add(i).cast::<u64>().read_unaligned());
+                    i += 2;
+                }
+                if i < n {
+                    dst.add(i).write(src.add(i).read());
+                }
+                return;
+            }
+        }
+        copy_u32_gt24(src, dst, n);
+    }
+}
+
 /// Fast-path `Vec<u32>::extend_from_slice` for warm reused scratch buffers:
-/// keeps the capacity check + `copy_nonoverlapping` inline and outlines
-/// `Vec::reserve` as `#[cold]` so hot draw/tablefill loops avoid millions of
-/// out-of-line `Vec<u32>::reserve` calls when capacity is already sufficient.
+/// keeps the capacity check + inline SIMD copy hot (zero `MoveSmall4` calls
+/// for `n <= 128`) and outlines `Vec::reserve` as `#[cold]`.
 #[inline(always)]
 pub(crate) fn extend_u32_fast(dst: &mut Vec<u32>, src: &[u32]) {
     let n = src.len();
@@ -291,8 +513,21 @@ pub(crate) fn extend_u32_fast(dst: &mut Vec<u32>, src: &[u32]) {
     // SAFETY: `dst` has capacity for at least `len + n` elements, `src` is valid
     // for `n` `u32`s and does not alias `dst`'s uninitialized tail.
     unsafe {
-        std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().add(len), n);
+        copy_u32_vec_fast(src.as_ptr(), dst.as_mut_ptr().add(len), n);
         dst.set_len(len + n);
+    }
+}
+
+#[inline(always)]
+fn copy_cached_entries(out: &mut Vec<u32>, slot: &CachedLayout) {
+    let len = slot.len as usize;
+    if len <= INLINE_LAYOUT_ENTRIES {
+        // SAFETY: `read_layout_into_slot` guarantees `len <= INLINE_LAYOUT_ENTRIES`
+        // entries are initialized in `slot.inline`.
+        let src = unsafe { slot.inline.get_unchecked(..len) };
+        extend_u32_fast(out, src);
+    } else {
+        extend_u32_fast(out, &slot.spill);
     }
 }
 
@@ -308,31 +543,36 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
                 return None;
             }
             let hdr = layout_header(layout);
-            let base = (((layout.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize) & (LAYOUT_CACHE_SETS - 1)) * 2;
+            let set_idx = ((layout.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize) & (LAYOUT_CACHE_SETS - 1);
             LAYOUT_CACHE.with(|cell| {
-                // SAFETY: non-reentrant leaf TLS access (`read_layout` never calls `entries`).
+                // SAFETY: non-reentrant leaf TLS access (`read_layout_into_slot` never calls `entries`).
                 let cache = unsafe { &mut *cell.get() };
-                if cache.is_empty() {
-                    cache.resize_with(LAYOUT_CACHE_SLOTS, CachedLayout::default);
+                let sets: &mut [LayoutSet] = match cache {
+                    Some(sets) => sets,
+                    None => init_layout_cache(cache),
+                };
+                // SAFETY: `init_layout_cache` allocates exactly `LAYOUT_CACHE_SETS` (power of 2) sets.
+                let set = unsafe { sets.get_unchecked_mut(set_idx) };
+                if set.ways[0].layout == layout && set.ways[0].hdr == hdr {
+                    if set.mru != 0 {
+                        set.mru = 0;
+                    }
+                    copy_cached_entries(out, &set.ways[0]);
+                    return Some(set.ways[0].count);
                 }
-                if cache[base].layout == layout && cache[base].hdr == hdr {
-                    extend_u32_fast(out, &cache[base].entries);
-                    return Some(cache[base].count);
+                if set.ways[1].layout == layout && set.ways[1].hdr == hdr {
+                    set.mru = 1;
+                    copy_cached_entries(out, &set.ways[1]);
+                    return Some(set.ways[1].count);
                 }
-                if cache[base + 1].layout == layout && cache[base + 1].hdr == hdr {
-                    cache.swap(base, base + 1);
-                    extend_u32_fast(out, &cache[base].entries);
-                    return Some(cache[base].count);
-                }
-                // Evict LRU way (`base + 1`) and promote new entry to MRU (`base`).
-                cache.swap(base, base + 1);
-                let slot = &mut cache[base];
-                slot.entries.clear();
-                let count = read_layout(layout, false, &mut slot.entries);
+                let victim = usize::from(set.mru ^ 1);
+                set.mru = victim as u8;
+                let slot = &mut set.ways[victim];
+                let count = read_layout_into_slot(layout, slot);
                 slot.layout = layout;
                 slot.hdr = hdr;
                 slot.count = count;
-                extend_u32_fast(out, &slot.entries);
+                copy_cached_entries(out, slot);
                 Some(count)
             })
         }
@@ -867,5 +1107,131 @@ mod tests {
         let mut e3 = Vec::new();
         assert_eq!(entries(Described::Transient(ptr2), &mut e3), Some(20));
         assert_eq!(e3, e1);
+    }
+
+    #[test]
+    fn extend_u32_fast_matches_extend_from_slice_for_all_sizes() {
+        let src: Vec<u32> = (0..200u32).map(|i| i.wrapping_mul(0x9E37_79B1) ^ 0xA5A5_5A5A).collect();
+        for n in 0..=200 {
+            let mut got = vec![0xDEAD_BEEF, 0xCAFE_BABE];
+            let mut exp = got.clone();
+            extend_u32_fast(&mut got, &src[..n]);
+            exp.extend_from_slice(&src[..n]);
+            assert_eq!(got, exp, "fresh grow mismatch for n={n}");
+
+            // Warm capacity reuse (exact and over-provisioned).
+            let mut warm = Vec::with_capacity(n + 5);
+            warm.extend_from_slice(&[11, 22, 33]);
+            let mut exp_warm = warm.clone();
+            extend_u32_fast(&mut warm, &src[..n]);
+            exp_warm.extend_from_slice(&src[..n]);
+            assert_eq!(warm, exp_warm, "warm reuse mismatch for n={n}");
+        }
+    }
+
+    #[test]
+    fn entries_inline_spill_eviction_and_oob_match_read_layout() {
+        fn make_layout(count: u16, n_srv: usize, n_uav: usize, n_cbv: usize, seed: u32) -> Vec<u32> {
+            let total = n_srv + n_uav + n_cbv;
+            let mut buf = vec![0u32; 6 + total];
+            let mut hdr = [0u8; 8];
+            hdr[0..2].copy_from_slice(&count.to_le_bytes());
+            hdr[3] = n_srv as u8;
+            hdr[5] = n_uav as u8;
+            hdr[7] = n_cbv as u8;
+            buf[2] = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+            buf[3] = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+            for i in 0..total {
+                let k = (seed.wrapping_add(i as u32 * 3)) % u32::from(count.max(1));
+                buf[6 + i] = k << 16;
+            }
+            buf
+        }
+
+        assert_eq!(entries(Described::None, &mut Vec::new()), None);
+        assert_eq!(entries(Described::Transient(0), &mut Vec::new()), None);
+
+        // Edge counts spanning inline (0..=8), spill (9..=160), and AVX2/scalar thresholds.
+        for &(ns, nu, nc) in &[
+            (0, 0, 0),
+            (1, 0, 0),
+            (1, 1, 0),
+            (1, 1, 1),
+            (2, 1, 1),
+            (3, 2, 2),
+            (4, 2, 2),
+            (4, 3, 2),
+            (6, 4, 2),
+            (8, 4, 4),
+            (10, 8, 6),
+            (12, 8, 5),
+            (16, 8, 8),
+            (20, 8, 5),
+            (32, 16, 16),
+            (64, 32, 32),
+            (64, 33, 32),
+            (80, 40, 40),
+        ] {
+            let buf = make_layout(200, ns, nu, nc, (ns * 7 + nu * 13 + nc) as u32);
+            let ptr = buf.as_ptr() as u64;
+            let mut expected = Vec::new();
+            let exp_count = read_layout(ptr, false, &mut expected);
+            let mut first = Vec::new();
+            let mut second = vec![0xFFFF_FFFF];
+            assert_eq!(entries(Described::Transient(ptr), &mut first), Some(exp_count));
+            assert_eq!(first, expected, "miss mismatch ({ns},{nu},{nc})");
+            assert_eq!(entries(Described::Transient(ptr), &mut second), Some(exp_count));
+            assert_eq!(&second[1..], expected.as_slice(), "hit mismatch ({ns},{nu},{nc})");
+        }
+
+        // Filtered OOB entries (`total > INLINE_LAYOUT_ENTRIES` shrinking to `<= INLINE_LAYOUT_ENTRIES`).
+        let mut oob = make_layout(4, 4, 3, 3, 1);
+        for i in 0..6 {
+            oob[6 + i] = 10u32 << 16; // k >= count (4), dropped
+        }
+        let oob_ptr = oob.as_ptr() as u64;
+        let mut exp_oob = Vec::new();
+        read_layout(oob_ptr, false, &mut exp_oob);
+        assert!(exp_oob.len() <= INLINE_LAYOUT_ENTRIES);
+        let mut got_oob_miss = Vec::new();
+        let mut got_oob_hit = Vec::new();
+        assert_eq!(entries(Described::Transient(oob_ptr), &mut got_oob_miss), Some(4));
+        assert_eq!(entries(Described::Transient(oob_ptr), &mut got_oob_hit), Some(4));
+        assert_eq!(got_oob_miss, exp_oob);
+        assert_eq!(got_oob_hit, exp_oob);
+
+        // Find 3 distinct layout addresses that collide on the exact same cache set to exercise
+        // way-0 hit, way-1 hit (LRU flip without struct swap), and inline <-> spill eviction.
+        let set_of = |addr: u64| ((addr.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize) & (LAYOUT_CACHE_SETS - 1);
+        let pool: Vec<Vec<u32>> = (0..4096)
+            .map(|i| {
+                let (ns, nu, nc) = match i % 3 {
+                    0 => (2, 1, 1),   // inline (4)
+                    1 => (10, 4, 2),  // spill (16)
+                    _ => (1, 1, 1),   // inline (3)
+                };
+                make_layout(64, ns, nu, nc, i as u32)
+            })
+            .collect();
+        let mut by_set: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+        let mut trio = None;
+        for (i, b) in pool.iter().enumerate() {
+            let s = set_of(b.as_ptr() as u64);
+            let list = by_set.entry(s).or_default();
+            list.push(i);
+            if list.len() == 3 {
+                trio = Some([list[0], list[1], list[2]]);
+                break;
+            }
+        }
+        let [ia, ib, ic] = trio.expect("pigeonhole guarantees 3 colliding addresses in 4096 allocs");
+        for idx in [ia, ib, ia, ib, ic, ia, ib, ic] {
+            let ptr = pool[idx].as_ptr() as u64;
+            let mut exp = Vec::new();
+            let ec = read_layout(ptr, false, &mut exp);
+            let mut got = Vec::new();
+            assert_eq!(entries(Described::Transient(ptr), &mut got), Some(ec));
+            assert_eq!(got, exp, "collision sequence mismatch idx={idx}");
+        }
     }
 }

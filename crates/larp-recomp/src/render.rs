@@ -1142,10 +1142,21 @@ static GFX_TABLE_OPT_LONG: AtomicU64 = AtomicU64::new(0);
 static GFX_TABLE_OPT_LOGGED: AtomicBool = AtomicBool::new(false);
 const GFX_TABLE_OPT_FLUSH_BATCH: u32 = 4096;
 
+#[derive(Clone, Copy)]
+struct GfxTableOptTls {
+    calls: u32,
+    short: u32,
+    long: u32,
+}
+
 thread_local! {
-    static GFX_TABLE_OPT_TLS_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static GFX_TABLE_OPT_TLS_SHORT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static GFX_TABLE_OPT_TLS_LONG: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static GFX_TABLE_OPT_TLS: std::cell::Cell<GfxTableOptTls> = const {
+        std::cell::Cell::new(GfxTableOptTls {
+            calls: 0,
+            short: 0,
+            long: 0,
+        })
+    };
 }
 
 fn gfx_table_opt_setting(value: Option<&str>) -> bool {
@@ -1197,23 +1208,37 @@ fn flush_gfx_table_opt_counters(calls: u32, short_batched: u32, long_pipelined: 
 }
 
 #[inline(always)]
-fn count_gfx_table_opt(short_inc: u32, long_inc: u32) {
-    let calls = GFX_TABLE_OPT_TLS_CALLS.with(|c| {
-        let n = c.get().wrapping_add(1);
-        c.set(n);
-        n
+fn gfx_section_bucket(n: usize) -> u32 {
+    if n >= 4 {
+        1 << 16
+    } else if n >= 2 {
+        1
+    } else {
+        0
+    }
+}
+
+#[inline(always)]
+fn count_gfx_table_opt(short_long: u32) {
+    let flush = GFX_TABLE_OPT_TLS.with(|c| {
+        let mut st = c.get();
+        st.calls = st.calls.wrapping_add(1);
+        st.short = st.short.wrapping_add(short_long & 0xFFFF);
+        st.long = st.long.wrapping_add(short_long >> 16);
+        if st.calls >= GFX_TABLE_OPT_FLUSH_BATCH {
+            c.set(GfxTableOptTls {
+                calls: 0,
+                short: 0,
+                long: 0,
+            });
+            Some(st)
+        } else {
+            c.set(st);
+            None
+        }
     });
-    if short_inc != 0 {
-        GFX_TABLE_OPT_TLS_SHORT.with(|c| c.set(c.get().wrapping_add(short_inc)));
-    }
-    if long_inc != 0 {
-        GFX_TABLE_OPT_TLS_LONG.with(|c| c.set(c.get().wrapping_add(long_inc)));
-    }
-    if calls >= GFX_TABLE_OPT_FLUSH_BATCH {
-        let s = GFX_TABLE_OPT_TLS_SHORT.with(|c| c.replace(0));
-        let l = GFX_TABLE_OPT_TLS_LONG.with(|c| c.replace(0));
-        GFX_TABLE_OPT_TLS_CALLS.with(|c| c.set(0));
-        flush_gfx_table_opt_counters(calls, s, l);
+    if let Some(st) = flush {
+        flush_gfx_table_opt_counters(st.calls, st.short, st.long);
     }
 }
 
@@ -1306,52 +1331,138 @@ unsafe fn fill_gfx_flagged_short<const IS_CBV: bool>(
 ) {
     debug_assert!((1..=3).contains(&n));
     unsafe {
-        let e0 = *entries;
-        let s0 = (e0 & 0x7FF) as usize;
-        if n == 1 {
-            let f0 = *flags.add(s0);
-            let v0 = *views.add(s0);
-            if f0 == 0 {
-                let d0 = *resolve_gfx_slot_ptr_clean::<IS_CBV>(e0, v0, null_descs);
-                copy_desc32(d0, dst.add(gfx_dst_off(e0)));
-            } else {
-                fill_gfx_flagged_dirty_cold::<IS_CBV>(
-                    base, ctx, entries, 1, flags, views, null_descs, dst,
-                );
+        match n {
+            1 => {
+                let e0 = *entries;
+                let s0 = (e0 & 0x7FF) as usize;
+                let f0 = *flags.add(s0);
+                let v0 = *views.add(s0);
+                if f0 == 0 {
+                    let d0 = *resolve_gfx_slot_ptr_clean::<IS_CBV>(e0, v0, null_descs);
+                    copy_desc32(d0, dst.add(gfx_dst_off(e0)));
+                } else {
+                    fill_gfx_flagged_dirty_cold::<IS_CBV>(
+                        base, ctx, entries, 1, flags, views, null_descs, dst,
+                    );
+                }
             }
+            2 => {
+                let e0 = *entries;
+                let e1 = *entries.add(1);
+                let s0 = (e0 & 0x7FF) as usize;
+                let s1 = (e1 & 0x7FF) as usize;
+                let f0 = *flags.add(s0);
+                let v0 = *views.add(s0);
+                let f1 = *flags.add(s1);
+                let v1 = *views.add(s1);
+                if (f0 | f1) == 0 {
+                    let d0 = *resolve_gfx_slot_ptr_clean::<IS_CBV>(e0, v0, null_descs);
+                    let d1 = *resolve_gfx_slot_ptr_clean::<IS_CBV>(e1, v1, null_descs);
+                    copy_desc32(d0, dst.add(gfx_dst_off(e0)));
+                    copy_desc32(d1, dst.add(gfx_dst_off(e1)));
+                } else {
+                    fill_gfx_flagged_dirty_cold::<IS_CBV>(
+                        base, ctx, entries, 2, flags, views, null_descs, dst,
+                    );
+                }
+            }
+            _ => {
+                let e0 = *entries;
+                let e1 = *entries.add(1);
+                let e2 = *entries.add(2);
+                let s0 = (e0 & 0x7FF) as usize;
+                let s1 = (e1 & 0x7FF) as usize;
+                let s2 = (e2 & 0x7FF) as usize;
+                let f0 = *flags.add(s0);
+                let v0 = *views.add(s0);
+                let f1 = *flags.add(s1);
+                let v1 = *views.add(s1);
+                let f2 = *flags.add(s2);
+                let v2 = *views.add(s2);
+                if (f0 | f1 | f2) == 0 {
+                    let d0 = *resolve_gfx_slot_ptr_clean::<IS_CBV>(e0, v0, null_descs);
+                    let d1 = *resolve_gfx_slot_ptr_clean::<IS_CBV>(e1, v1, null_descs);
+                    let d2 = *resolve_gfx_slot_ptr_clean::<IS_CBV>(e2, v2, null_descs);
+                    copy_desc32(d0, dst.add(gfx_dst_off(e0)));
+                    copy_desc32(d1, dst.add(gfx_dst_off(e1)));
+                    copy_desc32(d2, dst.add(gfx_dst_off(e2)));
+                } else {
+                    fill_gfx_flagged_dirty_cold::<IS_CBV>(
+                        base, ctx, entries, 3, flags, views, null_descs, dst,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fill_gfx_flagged_wave4<const IS_CBV: bool, const PREFETCH_NEXT: bool>(
+    base: usize,
+    ctx: *mut u8,
+    p_start: *const u32,
+    flags: *mut u16,
+    views: *mut *const u8,
+    null_descs: *const *const u8,
+    dst: *mut u8,
+) {
+    unsafe {
+        // Unconditionally issue flags[slot] and views[slot] for the 4-entry wave
+        // (MLP = 8 loads). Any non-zero flag diverts strictly before dereferencing
+        // or prefetching `view`, keeping the clean wave free of sentinel checks.
+        let e0 = *p_start;
+        let e1 = *p_start.add(1);
+        let e2 = *p_start.add(2);
+        let e3 = *p_start.add(3);
+        let slot0 = (e0 & 0x7FF) as usize;
+        let slot1 = (e1 & 0x7FF) as usize;
+        let slot2 = (e2 & 0x7FF) as usize;
+        let slot3 = (e3 & 0x7FF) as usize;
+        let f0 = *flags.add(slot0);
+        let v0 = *views.add(slot0);
+        let f1 = *flags.add(slot1);
+        let v1 = *views.add(slot1);
+        let f2 = *flags.add(slot2);
+        let v2 = *views.add(slot2);
+        let f3 = *flags.add(slot3);
+        let v3 = *views.add(slot3);
+        if (f0 | f1 | f2 | f3) != 0 {
+            fill_gfx_flagged_dirty_cold::<IS_CBV>(
+                base, ctx, p_start, 4, flags, views, null_descs, dst,
+            );
             return;
         }
-        let e1 = *entries.add(1);
-        let s1 = (e1 & 0x7FF) as usize;
-        let mut any_dirty = *flags.add(s0) | *flags.add(s1);
-        let v0 = *views.add(s0);
-        let v1 = *views.add(s1);
-        let (e2, v2) = if n == 3 {
-            let e = *entries.add(2);
-            let s = (e & 0x7FF) as usize;
-            any_dirty |= *flags.add(s);
-            (e, *views.add(s))
-        } else {
-            (0u32, std::ptr::null())
-        };
-        if any_dirty == 0 {
-            let d0 = *resolve_gfx_slot_ptr_clean::<IS_CBV>(e0, v0, null_descs);
-            let d1 = *resolve_gfx_slot_ptr_clean::<IS_CBV>(e1, v1, null_descs);
-            let d2 = if n == 3 {
-                *resolve_gfx_slot_ptr_clean::<IS_CBV>(e2, v2, null_descs)
-            } else {
-                std::ptr::null()
-            };
-            copy_desc32(d0, dst.add(gfx_dst_off(e0)));
-            copy_desc32(d1, dst.add(gfx_dst_off(e1)));
-            if n == 3 {
-                copy_desc32(d2, dst.add(gfx_dst_off(e2)));
-            }
-        } else {
-            fill_gfx_flagged_dirty_cold::<IS_CBV>(
-                base, ctx, entries, n, flags, views, null_descs, dst,
-            );
+        let s0_ptr = resolve_gfx_slot_ptr_clean::<IS_CBV>(e0, v0, null_descs);
+        let s1_ptr = resolve_gfx_slot_ptr_clean::<IS_CBV>(e1, v1, null_descs);
+        let s2_ptr = resolve_gfx_slot_ptr_clean::<IS_CBV>(e2, v2, null_descs);
+        let s3_ptr = resolve_gfx_slot_ptr_clean::<IS_CBV>(e3, v3, null_descs);
+        let d0 = *s0_ptr;
+        let d1 = *s1_ptr;
+        let d2 = *s2_ptr;
+        let d3 = *s3_ptr;
+        prefetch_t0_ptr(d0);
+        prefetch_t0_ptr(d1);
+        prefetch_t0_ptr(d2);
+        prefetch_t0_ptr(d3);
+        if PREFETCH_NEXT {
+            let pn0 = (*p_start.add(4) & 0x7FF) as usize;
+            let pn1 = (*p_start.add(5) & 0x7FF) as usize;
+            let pn2 = (*p_start.add(6) & 0x7FF) as usize;
+            let pn3 = (*p_start.add(7) & 0x7FF) as usize;
+            prefetch_t0_ptr(flags.add(pn0).cast());
+            prefetch_t0_ptr(views.add(pn0).cast());
+            prefetch_t0_ptr(flags.add(pn1).cast());
+            prefetch_t0_ptr(views.add(pn1).cast());
+            prefetch_t0_ptr(flags.add(pn2).cast());
+            prefetch_t0_ptr(views.add(pn2).cast());
+            prefetch_t0_ptr(flags.add(pn3).cast());
+            prefetch_t0_ptr(views.add(pn3).cast());
         }
+        copy_desc32(d0, dst.add(gfx_dst_off(e0)));
+        copy_desc32(d1, dst.add(gfx_dst_off(e1)));
+        copy_desc32(d2, dst.add(gfx_dst_off(e2)));
+        copy_desc32(d3, dst.add(gfx_dst_off(e3)));
     }
 }
 
@@ -1369,118 +1480,73 @@ unsafe fn fill_gfx_flagged_section<const IS_CBV: bool>(
 ) {
     unsafe {
         let mut p_start = entries;
-        let mut total_rem = n;
-        'outer: loop {
-            if total_rem < 4 {
-                if total_rem != 0 {
-                    fill_gfx_flagged_short::<IS_CBV>(
-                        base, ctx, p_start, total_rem, flags, views, null_descs, dst,
-                    );
-                }
-                return;
-            }
-
-            // Unconditionally issue flags[slot] and views[slot] for the 4-entry wave
-            // (MLP = 8 loads). Any non-zero flag diverts strictly before dereferencing
-            // or prefetching `view`, keeping the entire hot loop free of `addr() == 1`
-            // sentinel checks and inline dirty recovery code.
-            let mut e0 = *p_start;
-            let mut e1 = *p_start.add(1);
-            let mut e2 = *p_start.add(2);
-            let mut e3 = *p_start.add(3);
-            let slot0 = (e0 & 0x7FF) as usize;
-            let slot1 = (e1 & 0x7FF) as usize;
-            let slot2 = (e2 & 0x7FF) as usize;
-            let slot3 = (e3 & 0x7FF) as usize;
-            let f0 = *flags.add(slot0);
-            let v0 = *views.add(slot0);
-            let f1 = *flags.add(slot1);
-            let v1 = *views.add(slot1);
-            let f2 = *flags.add(slot2);
-            let v2 = *views.add(slot2);
-            let f3 = *flags.add(slot3);
-            let v3 = *views.add(slot3);
-            if (f0 | f1 | f2 | f3) != 0 {
-                fill_gfx_flagged_dirty_cold::<IS_CBV>(
-                    base, ctx, p_start, 4, flags, views, null_descs, dst,
-                );
-                p_start = p_start.add(4);
-                total_rem -= 4;
-                continue 'outer;
-            }
-
-            let s0_ptr = resolve_gfx_slot_ptr_clean::<IS_CBV>(e0, v0, null_descs);
-            let s1_ptr = resolve_gfx_slot_ptr_clean::<IS_CBV>(e1, v1, null_descs);
-            let mut s2_ptr = resolve_gfx_slot_ptr_clean::<IS_CBV>(e2, v2, null_descs);
-            let mut s3_ptr = resolve_gfx_slot_ptr_clean::<IS_CBV>(e3, v3, null_descs);
-            let mut d0 = *s0_ptr;
-            let mut d1 = *s1_ptr;
-            prefetch_t0_ptr(d0);
-            prefetch_t0_ptr(d1);
-            prefetch_t0_ptr(s2_ptr.cast());
-            prefetch_t0_ptr(s3_ptr.cast());
-
-            let mut p_cur = p_start.add(4);
-            let mut rem = total_rem - 4;
-            while rem != 0 {
-                copy_desc32(d0, dst.add(gfx_dst_off(e0)));
-
-                if rem > 2 {
-                    let sp = (*p_cur.add(2) & 0x7FF) as usize;
-                    prefetch_t0_ptr(flags.add(sp).cast());
-                    prefetch_t0_ptr(views.add(sp).cast());
-                }
-                let e4 = *p_cur;
-                let slot4 = (e4 & 0x7FF) as usize;
-                let f4 = *flags.add(slot4);
-                let v4 = *views.add(slot4);
-                if f4 != 0 {
-                    // `e0` (`p_cur - 4`) was just copied. Resolve `e1, e2, e3, e4`
-                    // in exact sequential order in the cold handler, then resume the
-                    // clean pipeline at `p_cur + 1` with fresh flags/views.
-                    fill_gfx_flagged_dirty_cold::<IS_CBV>(
-                        base,
-                        ctx,
-                        p_cur.sub(3),
-                        4,
-                        flags,
-                        views,
-                        null_descs,
-                        dst,
-                    );
-                    p_start = p_cur.add(1);
-                    total_rem = rem - 1;
-                    continue 'outer;
-                }
-                let s4_ptr = resolve_gfx_slot_ptr_clean::<IS_CBV>(e4, v4, null_descs);
-                prefetch_t0_ptr(s4_ptr.cast());
-                let d2 = *s2_ptr;
-                prefetch_t0_ptr(d2);
-
-                p_cur = p_cur.add(1);
-                rem -= 1;
-
-                e0 = e1;
-                d0 = d1;
-                e1 = e2;
-                d1 = d2;
-                e2 = e3;
-                s2_ptr = s3_ptr;
-                e3 = e4;
-                s3_ptr = s4_ptr;
-            }
-
-            // Straight-line drain: all 4 remaining entries are guaranteed clean.
-            let d2 = *s2_ptr;
-            prefetch_t0_ptr(d2);
-            copy_desc32(d0, dst.add(gfx_dst_off(e0)));
-            let d3 = *s3_ptr;
-            prefetch_t0_ptr(d3);
-            copy_desc32(d1, dst.add(gfx_dst_off(e1)));
-            copy_desc32(d2, dst.add(gfx_dst_off(e2)));
-            copy_desc32(d3, dst.add(gfx_dst_off(e3)));
-            return;
+        let mut rem = n;
+        // Peeled 4-wide clean wave loop: unconditional next-wave lookahead prefetch
+        // with zero `rem > 2` branch or sliding-window register rotation/spills.
+        while rem >= 8 {
+            fill_gfx_flagged_wave4::<IS_CBV, true>(
+                base, ctx, p_start, flags, views, null_descs, dst,
+            );
+            p_start = p_start.add(4);
+            rem -= 4;
         }
+        if rem >= 4 {
+            fill_gfx_flagged_wave4::<IS_CBV, false>(
+                base, ctx, p_start, flags, views, null_descs, dst,
+            );
+            p_start = p_start.add(4);
+            rem -= 4;
+        }
+        if rem != 0 {
+            fill_gfx_flagged_short::<IS_CBV>(
+                base, ctx, p_start, rem, flags, views, null_descs, dst,
+            );
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn fill_gfx_uav_wave4<const PREFETCH_NEXT: bool>(
+    p_start: *const u32,
+    uav_views: *const *const u8,
+    null_uavs: *const *const u8,
+    dst: *mut u8,
+) {
+    unsafe {
+        let e0 = *p_start;
+        let e1 = *p_start.add(1);
+        let e2 = *p_start.add(2);
+        let e3 = *p_start.add(3);
+        let v0 = *uav_views.add((e0 & 0x7FF) as usize);
+        let v1 = *uav_views.add((e1 & 0x7FF) as usize);
+        let v2 = *uav_views.add((e2 & 0x7FF) as usize);
+        let v3 = *uav_views.add((e3 & 0x7FF) as usize);
+        let s0_ptr = resolve_gfx_slot_ptr_clean::<false>(e0, v0, null_uavs);
+        let s1_ptr = resolve_gfx_slot_ptr_clean::<false>(e1, v1, null_uavs);
+        let s2_ptr = resolve_gfx_slot_ptr_clean::<false>(e2, v2, null_uavs);
+        let s3_ptr = resolve_gfx_slot_ptr_clean::<false>(e3, v3, null_uavs);
+        let d0 = *s0_ptr;
+        let d1 = *s1_ptr;
+        let d2 = *s2_ptr;
+        let d3 = *s3_ptr;
+        prefetch_t0_ptr(d0);
+        prefetch_t0_ptr(d1);
+        prefetch_t0_ptr(d2);
+        prefetch_t0_ptr(d3);
+        if PREFETCH_NEXT {
+            let pn0 = (*p_start.add(4) & 0x7FF) as usize;
+            let pn1 = (*p_start.add(5) & 0x7FF) as usize;
+            let pn2 = (*p_start.add(6) & 0x7FF) as usize;
+            let pn3 = (*p_start.add(7) & 0x7FF) as usize;
+            prefetch_t0_ptr(uav_views.add(pn0).cast());
+            prefetch_t0_ptr(uav_views.add(pn1).cast());
+            prefetch_t0_ptr(uav_views.add(pn2).cast());
+            prefetch_t0_ptr(uav_views.add(pn3).cast());
+        }
+        copy_desc32(d0, dst.add(gfx_dst_off(e0)));
+        copy_desc32(d1, dst.add(gfx_dst_off(e1)));
+        copy_desc32(d2, dst.add(gfx_dst_off(e2)));
+        copy_desc32(d3, dst.add(gfx_dst_off(e3)));
     }
 }
 
@@ -1494,91 +1560,50 @@ unsafe fn fill_gfx_uav_section(
 ) {
     debug_assert!(n >= 1);
     unsafe {
-        if n >= 4 {
-            let mut e0 = *entries;
-            let mut e1 = *entries.add(1);
-            let mut e2 = *entries.add(2);
-            let mut e3 = *entries.add(3);
-            let v0 = *uav_views.add((e0 & 0x7FF) as usize);
-            let v1 = *uav_views.add((e1 & 0x7FF) as usize);
-            let v2 = *uav_views.add((e2 & 0x7FF) as usize);
-            let v3 = *uav_views.add((e3 & 0x7FF) as usize);
-            let s0_ptr = resolve_gfx_slot_ptr_clean::<false>(e0, v0, null_uavs);
-            let s1_ptr = resolve_gfx_slot_ptr_clean::<false>(e1, v1, null_uavs);
-            let mut s2_ptr = resolve_gfx_slot_ptr_clean::<false>(e2, v2, null_uavs);
-            let mut s3_ptr = resolve_gfx_slot_ptr_clean::<false>(e3, v3, null_uavs);
-            let mut d0 = *s0_ptr;
-            let mut d1 = *s1_ptr;
-            prefetch_t0_ptr(d0);
-            prefetch_t0_ptr(d1);
-            prefetch_t0_ptr(s2_ptr.cast());
-            prefetch_t0_ptr(s3_ptr.cast());
-
-            let mut p_cur = entries.add(4);
-            let mut rem = n - 4;
-            while rem != 0 {
-                copy_desc32(d0, dst.add(gfx_dst_off(e0)));
-
-                if rem > 2 {
-                    let sp = (*p_cur.add(2) & 0x7FF) as usize;
-                    prefetch_t0_ptr(uav_views.add(sp).cast());
-                }
-                let e4 = *p_cur;
-                let v4 = *uav_views.add((e4 & 0x7FF) as usize);
-                let s4_ptr = resolve_gfx_slot_ptr_clean::<false>(e4, v4, null_uavs);
-                prefetch_t0_ptr(s4_ptr.cast());
-                let d2 = *s2_ptr;
-                prefetch_t0_ptr(d2);
-
-                p_cur = p_cur.add(1);
-                rem -= 1;
-
-                e0 = e1;
-                d0 = d1;
-                e1 = e2;
-                d1 = d2;
-                e2 = e3;
-                s2_ptr = s3_ptr;
-                e3 = e4;
-                s3_ptr = s4_ptr;
+        let mut p_start = entries;
+        let mut rem = n;
+        while rem >= 8 {
+            fill_gfx_uav_wave4::<true>(p_start, uav_views, null_uavs, dst);
+            p_start = p_start.add(4);
+            rem -= 4;
+        }
+        if rem >= 4 {
+            fill_gfx_uav_wave4::<false>(p_start, uav_views, null_uavs, dst);
+            p_start = p_start.add(4);
+            rem -= 4;
+        }
+        match rem {
+            0 => {}
+            1 => {
+                let e = *p_start;
+                let view = *uav_views.add((e & 0x7FF) as usize);
+                let desc_ptr = *resolve_gfx_slot_ptr_clean::<false>(e, view, null_uavs);
+                copy_desc32(desc_ptr, dst.add(gfx_dst_off(e)));
             }
-
-            let d2 = *s2_ptr;
-            prefetch_t0_ptr(d2);
-            copy_desc32(d0, dst.add(gfx_dst_off(e0)));
-            let d3 = *s3_ptr;
-            prefetch_t0_ptr(d3);
-            copy_desc32(d1, dst.add(gfx_dst_off(e1)));
-            copy_desc32(d2, dst.add(gfx_dst_off(e2)));
-            copy_desc32(d3, dst.add(gfx_dst_off(e3)));
-        } else if n >= 2 {
-            let e0 = *entries;
-            let e1 = *entries.add(1);
-            let v0 = *uav_views.add((e0 & 0x7FF) as usize);
-            let v1 = *uav_views.add((e1 & 0x7FF) as usize);
-            let (e2, v2) = if n == 3 {
-                let e = *entries.add(2);
-                (e, *uav_views.add((e & 0x7FF) as usize))
-            } else {
-                (0u32, std::ptr::null())
-            };
-            let d0 = *resolve_gfx_slot_ptr_clean::<false>(e0, v0, null_uavs);
-            let d1 = *resolve_gfx_slot_ptr_clean::<false>(e1, v1, null_uavs);
-            let d2 = if n == 3 {
-                *resolve_gfx_slot_ptr_clean::<false>(e2, v2, null_uavs)
-            } else {
-                std::ptr::null()
-            };
-            copy_desc32(d0, dst.add(gfx_dst_off(e0)));
-            copy_desc32(d1, dst.add(gfx_dst_off(e1)));
-            if n == 3 {
+            2 => {
+                let e0 = *p_start;
+                let e1 = *p_start.add(1);
+                let v0 = *uav_views.add((e0 & 0x7FF) as usize);
+                let v1 = *uav_views.add((e1 & 0x7FF) as usize);
+                let d0 = *resolve_gfx_slot_ptr_clean::<false>(e0, v0, null_uavs);
+                let d1 = *resolve_gfx_slot_ptr_clean::<false>(e1, v1, null_uavs);
+                copy_desc32(d0, dst.add(gfx_dst_off(e0)));
+                copy_desc32(d1, dst.add(gfx_dst_off(e1)));
+            }
+            _ => {
+                let e0 = *p_start;
+                let e1 = *p_start.add(1);
+                let e2 = *p_start.add(2);
+                let v0 = *uav_views.add((e0 & 0x7FF) as usize);
+                let v1 = *uav_views.add((e1 & 0x7FF) as usize);
+                let v2 = *uav_views.add((e2 & 0x7FF) as usize);
+                let d0 = *resolve_gfx_slot_ptr_clean::<false>(e0, v0, null_uavs);
+                let d1 = *resolve_gfx_slot_ptr_clean::<false>(e1, v1, null_uavs);
+                let d2 = *resolve_gfx_slot_ptr_clean::<false>(e2, v2, null_uavs);
+                copy_desc32(d0, dst.add(gfx_dst_off(e0)));
+                copy_desc32(d1, dst.add(gfx_dst_off(e1)));
                 copy_desc32(d2, dst.add(gfx_dst_off(e2)));
             }
-        } else {
-            let e = *entries;
-            let view = *uav_views.add((e & 0x7FF) as usize);
-            let desc_ptr = *resolve_gfx_slot_ptr_clean::<false>(e, view, null_uavs);
-            copy_desc32(desc_ptr, dst.add(gfx_dst_off(e)));
         }
     }
 }
@@ -1629,8 +1654,8 @@ unsafe fn fill_gfx_table_native_opt(
         let srv_entries = layout.add(0x18) as *const u32;
         let uav_entries = srv_entries.add(n_srv);
         let cbv_entries = uav_entries.add(n_uav);
-        let mut short_inc = 0u32;
-        let mut long_inc = 0u32;
+        let short_long =
+            gfx_section_bucket(n_srv) + gfx_section_bucket(n_uav) + gfx_section_bucket(n_cbv);
 
         // Prime the first UAV/CBV table entries while the preceding loop runs.
         if n_srv != 0 {
@@ -1651,11 +1676,6 @@ unsafe fn fill_gfx_table_native_opt(
 
         // 1. SRV entries (`[layout + 0x0B]`).
         if n_srv != 0 {
-            if n_srv >= 4 {
-                long_inc += 1;
-            } else if n_srv >= 2 {
-                short_inc += 1;
-            }
             fill_gfx_flagged_section::<false>(
                 base,
                 ctx,
@@ -1670,11 +1690,6 @@ unsafe fn fill_gfx_table_native_opt(
 
         // 2. UAV entries (`[layout + 0x0D]`).
         if n_uav != 0 {
-            if n_uav >= 4 {
-                long_inc += 1;
-            } else if n_uav >= 2 {
-                short_inc += 1;
-            }
             fill_gfx_uav_section(
                 uav_entries,
                 n_uav,
@@ -1686,11 +1701,6 @@ unsafe fn fill_gfx_table_native_opt(
 
         // 3. CBV entries (`[layout + 0x0F]`).
         if n_cbv != 0 {
-            if n_cbv >= 4 {
-                long_inc += 1;
-            } else if n_cbv >= 2 {
-                short_inc += 1;
-            }
             fill_gfx_flagged_section::<true>(
                 base,
                 ctx,
@@ -1703,7 +1713,7 @@ unsafe fn fill_gfx_table_native_opt(
             );
         }
 
-        count_gfx_table_opt(short_inc, long_inc);
+        count_gfx_table_opt(short_long);
     }
 }
 
@@ -4404,11 +4414,12 @@ mod tests {
             assert_eq!(cv_o, cv_b, "{label}: cbv_views mismatch");
         };
 
-        // 1. Clean variable-length sweep `0..=17` across all 3 sections.
-        for n in 0..=17usize {
-            let srvs: Vec<u32> = (0..n).map(|i| enc(i as u32, (i % 4) as u32, i % 5 == 4, i as u32)).collect();
-            let uavs: Vec<u32> = (0..n).map(|i| enc(i as u32, (i % 4) as u32, i == 7, (n + i) as u32)).collect();
-            let cbvs: Vec<u32> = (0..n).map(|i| enc(i as u32, 0, false, (2 * n + i) as u32)).collect();
+        // 1. Clean variable-length sweep `0..=64` across all 3 sections (covers
+        //    short `1..=3`, single-wave `4..=7`, peeled prefetch `>= 8`, and unaligned tails).
+        for n in 0..=64usize {
+            let srvs: Vec<u32> = (0..n).map(|i| enc((i % 24) as u32, (i % 4) as u32, i % 5 == 4, i as u32)).collect();
+            let uavs: Vec<u32> = (0..n).map(|i| enc((i % 24) as u32, (i % 4) as u32, i == 7 || i == 31, (n + i) as u32)).collect();
+            let cbvs: Vec<u32> = (0..n).map(|i| enc((i % 24) as u32, 0, false, (2 * n + i) as u32)).collect();
             run_pair(
                 n, n, n, &srvs, &uavs, &cbvs, &[], &[], None, None, false,
                 &format!("clean n={n}"),
@@ -4419,14 +4430,15 @@ mod tests {
         assert_eq!(GFX_DIRTY_SENTINEL.addr(), SENTINEL_ADDR);
 
         // 2. Dirty SRV/CBV sweep covering v0, v1, v2, v3, f4 (index 4), mid, tail,
-        //    `addr() == 1` (`GFX_DIRTY_SENTINEL`), and null initial view across lengths 1..=17.
-        for n in 1..=17usize {
-            for &pos in &[0usize, 1, 2, 3, 4, 5, n.saturating_sub(2), n - 1] {
+        //    `addr() == 1` (`GFX_DIRTY_SENTINEL`), and null initial view across lengths 1..=17
+        //    plus peeled-wave boundaries 24, 32, 64.
+        for n in (1..=17usize).chain([24usize, 32, 64]) {
+            for &pos in &[0usize, 1, 2, 3, 4, 5, 8, 9, n / 2, n.saturating_sub(2), n - 1] {
                 if pos >= n {
                     continue;
                 }
-                let srvs: Vec<u32> = (0..n).map(|i| enc(i as u32, (i % 4) as u32, i % 6 == 5, i as u32)).collect();
-                let cbvs: Vec<u32> = (0..n).map(|i| enc(i as u32, 0, false, (n + i) as u32)).collect();
+                let srvs: Vec<u32> = (0..n).map(|i| enc((i % 24) as u32, (i % 4) as u32, i % 6 == 5, i as u32)).collect();
+                let cbvs: Vec<u32> = (0..n).map(|i| enc((i % 24) as u32, 0, false, (n + i) as u32)).collect();
                 let init_views: &[usize] = if matches!(pos, 2 | 3 | 4) {
                     &[SENTINEL_ADDR, 0]
                 } else if pos % 2 == 0 {
@@ -4437,8 +4449,8 @@ mod tests {
                 for &init_view in init_views {
                     run_pair(
                         n, 0, n, &srvs, &[], &cbvs,
-                        &[(pos, 3, init_view)],
-                        &[(pos, 5, init_view)],
+                        &[(pos % 24, 3, init_view)],
+                        &[(pos % 24, 5, init_view)],
                         None, None, false,
                         &format!("dirty n={n} pos={pos} init={init_view}"),
                     );
