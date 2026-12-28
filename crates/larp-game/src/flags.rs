@@ -736,8 +736,10 @@ define_larp_flags! {
     "LARP_RAM_BUDGET_MB" => FlagCategory::HwTier,
     "LARP_LOW_VRAM" => FlagCategory::HwTier,
     "LARP_UMA_MODE" => FlagCategory::HwTier,
-    // ButterCream-Launcher v2.64.0 Workbench `fast_play` compat: keep runtime-only so
-    // Launcher-exported vars never invalidate warm-manifest or `--if-needed` stamps.
+    // Auto-precompile stale caches on interactive launch (`0`/`off` disables; `used`/`all` selects scope).
+    "LARP_AUTO_PRECOMPILE" => FlagCategory::UserSetting,
+    // Legacy ButterCream-Launcher compat no-ops: kept runtime-only so older launchers or
+    // existing `engine-switches.txt`/`user.env` files never invalidate precompile stamps.
     "LARP_FAST_PLAY" => FlagCategory::UserSetting,
     "LARP_FAST_PLAY_BASE" => FlagCategory::UserSetting,
     "LARP_TLS_DIRECT" => FlagCategory::BurnIn { expires: "8.0" },
@@ -890,6 +892,7 @@ mod tests {
         for &prefix in RUNTIME_ONLY_PREFIXES {
             assert!(seen_prefixes.insert(prefix), "duplicate prefix: {prefix}");
         }
+        assert!(is_runtime_only("LARP_AUTO_PRECOMPILE"));
         assert!(is_runtime_only("LARP_FAST_PLAY"));
         assert!(is_runtime_only("LARP_FAST_PLAY_BASE"));
         assert!(is_runtime_only("LARP_APU_MMCSS"));

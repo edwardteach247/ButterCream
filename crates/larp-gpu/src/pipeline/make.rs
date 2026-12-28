@@ -46,9 +46,7 @@ mod warm;
 static DEFER_GRAPHICS_WARMUP: AtomicBool = AtomicBool::new(false);
 static OFFLINE_PRECOMPILE: AtomicBool = AtomicBool::new(false);
 /// True once the title leaves the starting menu and begins loading/rendering the
-/// 3D world (`wait_until_all_made` or first world frame). While `false` in Fast
-/// Mode (`LARP_FAST_PLAY=1`), all logical CPUs stay active compiling shaders at
-/// `NORMAL` priority until the user presses Play.
+/// 3D world (`wait_until_all_made` or first world frame).
 static WORLD_ENTERED: AtomicBool = AtomicBool::new(false);
 
 const CURRENT_PIPELINE_CAP: usize = 64;
@@ -734,13 +732,12 @@ fn warm_defer_siblings_enabled() -> bool {
 }
 
 fn should_promote_siblings_in_hold(
-    fast_play: bool,
     keep_siblings: bool,
     has_used_exact: bool,
     used_only: bool,
     defer_siblings: bool,
 ) -> bool {
-    !fast_play && keep_siblings && has_used_exact && !(used_only && defer_siblings)
+    keep_siblings && has_used_exact && !(used_only && defer_siblings)
 }
 
 /// Whether to also prewarm graphics state siblings sharing the exact same
@@ -4748,7 +4745,6 @@ fn queue(p: &Arc<Pending>, _from_title: bool) -> bool {
             keep_eager.contains(p.key()),
             p.culls() || p.lasting(),
             false,
-            false,
             true,
         )
         && defer_gfx_to_bg(p)
@@ -5499,7 +5495,6 @@ fn listed() {
         let select_siblings = keep_used_siblings() && !used_exact.is_empty();
         let defer_siblings = used_only && warm_defer_siblings_enabled();
         let promote_siblings = should_promote_siblings_in_hold(
-            false,
             keep_used_siblings(),
             !used_exact.is_empty(),
             used_only,
@@ -5710,7 +5705,6 @@ fn listed() {
                     false,
                     p.culls() || p.lasting(),
                     offline,
-                    false,
                     holding,
                 );
                 if defer && defer_gfx_to_bg(&p) {
@@ -11595,15 +11589,14 @@ mod tests {
         assert!(!parse_toggle_default_on(Some("NO")));
 
         // Under LARP_WARM=used_only with defer_siblings=true, siblings are NOT promoted.
-        assert!(!should_promote_siblings_in_hold(false, true, true, true, true));
+        assert!(!should_promote_siblings_in_hold(true, true, true, true));
         // Kill-switch LARP_WARM_DEFER_SIBLINGS=0 restores promotion.
-        assert!(should_promote_siblings_in_hold(false, true, true, true, false));
+        assert!(should_promote_siblings_in_hold(true, true, true, false));
         // LARP_WARM=all preserves promotion.
-        assert!(should_promote_siblings_in_hold(false, true, true, false, true));
-        // Fast-play, keep_siblings=false, or empty used_exact never promote.
-        assert!(!should_promote_siblings_in_hold(true, true, true, false, false));
-        assert!(!should_promote_siblings_in_hold(false, false, true, false, false));
-        assert!(!should_promote_siblings_in_hold(false, true, false, false, false));
+        assert!(should_promote_siblings_in_hold(true, true, false, true));
+        // keep_siblings=false or empty used_exact never promote.
+        assert!(!should_promote_siblings_in_hold(false, true, false, false));
+        assert!(!should_promote_siblings_in_hold(true, false, false, false));
     }
 
     #[test]

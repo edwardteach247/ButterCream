@@ -47,7 +47,6 @@ pub(super) fn should_defer_gfx_to_bg(
     is_keep_eager: bool,
     is_cull_or_lasting: bool,
     is_offline: bool,
-    is_fast_play: bool,
     holding: bool,
 ) -> bool {
     bg_enabled
@@ -56,7 +55,6 @@ pub(super) fn should_defer_gfx_to_bg(
         && !is_keep_eager
         && !is_cull_or_lasting
         && !is_offline
-        && !is_fast_play
         && holding
 }
 
@@ -604,15 +602,14 @@ mod tests {
 
     #[test]
     fn bg_gfx_policy_defers_only_cached_non_opening_non_cull_graphics_in_hold() {
-        assert!(should_defer_gfx_to_bg(true, true, true, false, false, false, false, true));
-        assert!(!should_defer_gfx_to_bg(false, true, true, false, false, false, false, true));
-        assert!(!should_defer_gfx_to_bg(true, false, true, false, false, false, false, true));
-        assert!(!should_defer_gfx_to_bg(true, true, false, false, false, false, false, true));
-        assert!(!should_defer_gfx_to_bg(true, true, true, true, false, false, false, true));
-        assert!(!should_defer_gfx_to_bg(true, true, true, false, true, false, false, true));
-        assert!(!should_defer_gfx_to_bg(true, true, true, false, false, true, false, true));
-        assert!(!should_defer_gfx_to_bg(true, true, true, false, false, false, true, true));
-        assert!(!should_defer_gfx_to_bg(true, true, true, false, false, false, false, false));
+        assert!(should_defer_gfx_to_bg(true, true, true, false, false, false, true));
+        assert!(!should_defer_gfx_to_bg(false, true, true, false, false, false, true));
+        assert!(!should_defer_gfx_to_bg(true, false, true, false, false, false, true));
+        assert!(!should_defer_gfx_to_bg(true, true, false, false, false, false, true));
+        assert!(!should_defer_gfx_to_bg(true, true, true, true, false, false, true));
+        assert!(!should_defer_gfx_to_bg(true, true, true, false, true, false, true));
+        assert!(!should_defer_gfx_to_bg(true, true, true, false, false, true, true));
+        assert!(!should_defer_gfx_to_bg(true, true, true, false, false, false, false));
     }
 
     #[test]

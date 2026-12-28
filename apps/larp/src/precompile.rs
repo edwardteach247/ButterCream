@@ -2563,3 +2563,406 @@ pub(crate) mod driver_blobs {
         }
     }
 }
+
+/// Interactive boot-time auto-precompile gate & child-process launcher.
+///
+/// Runs before `mods::load_all`, `host_name::apply`, or D3D12 device setup so
+/// the game process keeps clean `OnceLock` state and never touches NVIDIA's
+/// disk-cache disable API directly. Warm stamps return immediately (0 s wait,
+/// 0 child spawn); missing catalogs, benchmarks, Safe Mode, diagnostics,
+/// non-interactive stdin/stdout, `--no-precompile`, `LARP_AUTO_PRECOMPILE=0`,
+/// and legacy `LARP_FAST_PLAY=1` all bypass silently.
+pub(crate) mod auto {
+    use std::io::{IsTerminal, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    use super::{STAMP_FILE, compute_stamp_components, stamp_matches};
+
+    const COUNTDOWN_SECS: u64 = 3;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum AutoMode {
+        Off,
+        Used,
+        All,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct GateInput {
+        pub(crate) execute: bool,
+        pub(crate) no_precompile_flag: bool,
+        pub(crate) env_mode: AutoMode,
+        pub(crate) legacy_fast_play: bool,
+        pub(crate) is_bench: bool,
+        pub(crate) is_safe_mode: bool,
+        pub(crate) is_diagnostics_build: bool,
+        pub(crate) diag_env_active: bool,
+        pub(crate) is_interactive_tty: bool,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct CheckSummary {
+        pub(crate) listed: usize,
+        pub(crate) selected: usize,
+        pub(crate) cached: usize,
+        pub(crate) to_compile: usize,
+        pub(crate) needs_rebuild: bool,
+        pub(crate) mode: String,
+        pub(crate) reasons: String,
+    }
+
+    pub(crate) fn parse_auto_mode(raw: Option<&str>) -> AutoMode {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("" | "1" | "true" | "on" | "yes" | "auto" | "used" | "used_only") => {
+                AutoMode::Used
+            }
+            Some("all" | "full") => AutoMode::All,
+            Some("0" | "false" | "off" | "no" | "skip") => AutoMode::Off,
+            Some(other) => {
+                tracing::warn!(
+                    value = other,
+                    "LARP_AUTO_PRECOMPILE: expected 0/off, used, or all; using used"
+                );
+                AutoMode::Used
+            }
+        }
+    }
+
+    pub(crate) fn decide_auto_mode(g: GateInput) -> Option<AutoMode> {
+        if !g.execute
+            || g.no_precompile_flag
+            || g.legacy_fast_play
+            || g.is_bench
+            || g.is_safe_mode
+            || g.is_diagnostics_build
+            || g.diag_env_active
+            || !g.is_interactive_tty
+        {
+            return None;
+        }
+        match g.env_mode {
+            AutoMode::Off => None,
+            AutoMode::Used => Some(AutoMode::Used),
+            AutoMode::All => Some(AutoMode::All),
+        }
+    }
+
+    pub(crate) fn parse_check_line(stdout: &str) -> Option<CheckSummary> {
+        let line = stdout.lines().rev().find(|l| l.starts_with("PRECOMPILE_CHECK "))?;
+        let mut listed = None;
+        let mut selected = None;
+        let mut cached = None;
+        let mut to_compile = None;
+        let mut needs_rebuild = None;
+        let mut mode = None;
+        let mut reasons = None;
+        for tok in line.split_whitespace().skip(1) {
+            let Some((k, v)) = tok.split_once('=') else {
+                continue;
+            };
+            match k {
+                "listed" => listed = v.parse::<usize>().ok(),
+                "selected" => selected = v.parse::<usize>().ok(),
+                "cached" => cached = v.parse::<usize>().ok(),
+                "to_compile" => to_compile = v.parse::<usize>().ok(),
+                "needs_rebuild" => needs_rebuild = v.parse::<bool>().ok(),
+                "mode" => mode = Some(v.to_owned()),
+                "reasons" => reasons = Some(v.to_owned()),
+                _ => {}
+            }
+        }
+        Some(CheckSummary {
+            listed: listed?,
+            selected: selected?,
+            cached: cached?,
+            to_compile: to_compile?,
+            needs_rebuild: needs_rebuild?,
+            mode: mode.unwrap_or_else(|| "used".to_owned()),
+            reasons: reasons.unwrap_or_else(|| "unknown".to_owned()),
+        })
+    }
+
+    fn env_truthy(name: &str) -> bool {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+    }
+
+    fn diag_env_active() -> bool {
+        env_truthy("LARP_D3D12_DEBUG") || env_truthy("LARP_CARD_TIMES")
+    }
+
+    fn fast_stamp_is_warm(used_only: bool) -> bool {
+        let Ok(cfg) = larp_core::Config::load() else {
+            return false;
+        };
+        let Ok(shaders_dir) = cfg.cache_subdir("shaders") else {
+            return false;
+        };
+        let pipelines_dir = crate::run::resolve_pipelines_dir(&cfg, &shaders_dir);
+        larp_hle::precompile::set_expected_sdk_version(
+            crate::agility::D3D12SDKVersion.load(Ordering::Relaxed),
+        );
+        let probed_scope = larp_hle::precompile::probe_scope(&pipelines_dir);
+        let Some(scope_path) = probed_scope.as_deref() else {
+            return false;
+        };
+        if !larp_hle::precompile::scope_has_cache(scope_path) {
+            return false;
+        }
+        let scope_name = scope_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        let (_, replace_digest_hex) = crate::shader::replace_digest();
+        let probed_stamp = compute_stamp_components(
+            env!("BC_BUILD_ID"),
+            larp_shader::SOURCES,
+            larp_shader::SCOPED_DIGESTS,
+            larp_shader::RULES_TABLES_DIGEST,
+            larp_shader::emit::amd::source(),
+            &pipelines_dir,
+            scope_name.as_deref(),
+            &replace_digest_hex,
+            std::env::vars_os(),
+        );
+        let stamp_path = shaders_dir.join(STAMP_FILE);
+        std::fs::read_to_string(&stamp_path)
+            .ok()
+            .is_some_and(|text| stamp_matches(&text, &probed_stamp.digest, used_only))
+    }
+
+    fn run_check_child(exe: &std::path::Path, used_only: bool) -> Option<CheckSummary> {
+        let mut cmd = Command::new(exe);
+        cmd.arg("precompile");
+        if used_only {
+            cmd.arg("--used-only");
+        }
+        cmd.arg("--check")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let out = cmd.output().ok()?;
+        if !out.status.success() {
+            tracing::warn!(status = %out.status, "auto-precompile: check child exited non-zero; skipping");
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        parse_check_line(&text)
+    }
+
+    #[cfg(windows)]
+    fn wait_for_skip_key(total: Duration) -> bool {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, INPUT_RECORD, KEY_EVENT, ReadConsoleInputW, STD_INPUT_HANDLE,
+        };
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        const VK_RETURN: u16 = 0x0D;
+        const VK_ESCAPE: u16 = 0x1B;
+
+        // SAFETY: reading standard input console handle returned by Win32.
+        let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        if handle.is_null() || handle == (-1isize as _) {
+            std::thread::sleep(total);
+            return false;
+        }
+        let deadline = Instant::now() + total;
+        let mut last_secs = u64::MAX;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let secs_left = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+            if secs_left != last_secs {
+                last_secs = secs_left;
+                print!("\rprecompile     press Enter (or Esc) to skip in {secs_left}s... ");
+                let _ = std::io::stdout().flush();
+            }
+            let wait_ms = remaining.as_millis().clamp(1, 200) as u32;
+            // SAFETY: valid console handle, bounded timeout.
+            if unsafe { WaitForSingleObject(handle, wait_ms) } != WAIT_OBJECT_0 {
+                continue;
+            }
+            let mut rec: INPUT_RECORD = unsafe { std::mem::zeroed() };
+            let mut read = 0u32;
+            // SAFETY: valid handle & initialized single-record buffer.
+            if unsafe { ReadConsoleInputW(handle, &mut rec, 1, &mut read) } == 0 || read == 0 {
+                continue;
+            }
+            if rec.EventType == KEY_EVENT as u16 {
+                // SAFETY: `EventType == KEY_EVENT`.
+                let key = unsafe { rec.Event.KeyEvent };
+                if key.bKeyDown != 0 && (key.wVirtualKeyCode == VK_RETURN || key.wVirtualKeyCode == VK_ESCAPE) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn wait_for_skip_key(total: Duration) -> bool {
+        let _ = total;
+        false
+    }
+
+    /// Checks whether the shader/PSO cache is stale and, on interactive runs,
+    /// offers a 3-second Enter-to-skip countdown before spawning a clean child
+    /// `larp precompile` process. Never aborts game launch on precompile failure.
+    pub(crate) fn maybe_run(execute: bool, no_precompile_flag: bool, is_safe_mode: bool) {
+        let env_mode = parse_auto_mode(std::env::var("LARP_AUTO_PRECOMPILE").ok().as_deref());
+        let gate = GateInput {
+            execute,
+            no_precompile_flag,
+            env_mode,
+            legacy_fast_play: env_truthy("LARP_FAST_PLAY"),
+            is_bench: std::env::var_os("LARP_BENCH").is_some_and(|v| !v.is_empty()),
+            is_safe_mode,
+            is_diagnostics_build: cfg!(feature = "diagnostics"),
+            diag_env_active: diag_env_active(),
+            is_interactive_tty: std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        };
+        let Some(mode) = decide_auto_mode(gate) else {
+            return;
+        };
+        let used_only = mode == AutoMode::Used;
+        if fast_stamp_is_warm(used_only) {
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let Some(check) = run_check_child(&exe, used_only) else {
+            return;
+        };
+        if check.listed == 0 || check.reasons == "no_catalog" {
+            println!("precompile     first launch (no recorded pipeline catalog yet); skipping offline precompile.");
+            let _ = std::io::stdout().flush();
+            return;
+        }
+        if !check.needs_rebuild || check.to_compile == 0 {
+            return;
+        }
+        println!(
+            "precompile     {} of {} pipeline(s) need compiling (mode={}, reasons={}).",
+            check.to_compile, check.selected, check.mode, check.reasons
+        );
+        let _ = std::io::stdout().flush();
+        if wait_for_skip_key(Duration::from_secs(COUNTDOWN_SECS)) {
+            println!();
+            println!(
+                "precompile     skipped; continuing with in-game warmup (pass --no-precompile or LARP_AUTO_PRECOMPILE=0 to skip automatically)."
+            );
+            let _ = std::io::stdout().flush();
+            return;
+        }
+        println!();
+        println!("precompile     starting offline precompiler...");
+        let _ = std::io::stdout().flush();
+        let mut cmd = Command::new(&exe);
+        cmd.arg("precompile");
+        if used_only {
+            cmd.arg("--used-only");
+        }
+        cmd.arg("--progress")
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        match cmd.status() {
+            Ok(st) if st.success() => {
+                println!("precompile     complete; launching game...");
+                let _ = std::io::stdout().flush();
+            }
+            Ok(st) => {
+                eprintln!(
+                    "precompile     warning: offline precompiler exited with {st}; continuing with in-game warmup."
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "precompile     warning: failed to start offline precompiler ({e}); continuing with in-game warmup."
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn base_gate() -> GateInput {
+            GateInput {
+                execute: true,
+                no_precompile_flag: false,
+                env_mode: AutoMode::Used,
+                legacy_fast_play: false,
+                is_bench: false,
+                is_safe_mode: false,
+                is_diagnostics_build: false,
+                diag_env_active: false,
+                is_interactive_tty: true,
+            }
+        }
+
+        #[test]
+        fn parse_auto_mode_defaults_to_used_and_honors_off_and_all() {
+            assert_eq!(parse_auto_mode(None), AutoMode::Used);
+            assert_eq!(parse_auto_mode(Some("")), AutoMode::Used);
+            assert_eq!(parse_auto_mode(Some("1")), AutoMode::Used);
+            assert_eq!(parse_auto_mode(Some("used_only")), AutoMode::Used);
+            assert_eq!(parse_auto_mode(Some("all")), AutoMode::All);
+            assert_eq!(parse_auto_mode(Some("FULL")), AutoMode::All);
+            assert_eq!(parse_auto_mode(Some("0")), AutoMode::Off);
+            assert_eq!(parse_auto_mode(Some("off")), AutoMode::Off);
+            assert_eq!(parse_auto_mode(Some("false")), AutoMode::Off);
+        }
+
+        #[test]
+        fn decide_auto_mode_bypasses_every_unsafe_or_noninteractive_case() {
+            assert_eq!(decide_auto_mode(base_gate()), Some(AutoMode::Used));
+            let mut g = base_gate();
+            g.env_mode = AutoMode::All;
+            assert_eq!(decide_auto_mode(g), Some(AutoMode::All));
+
+            for mutate in [
+                (|x: &mut GateInput| x.execute = false) as fn(&mut GateInput),
+                |x| x.no_precompile_flag = true,
+                |x| x.env_mode = AutoMode::Off,
+                |x| x.legacy_fast_play = true,
+                |x| x.is_bench = true,
+                |x| x.is_safe_mode = true,
+                |x| x.is_diagnostics_build = true,
+                |x| x.diag_env_active = true,
+                |x| x.is_interactive_tty = false,
+            ] {
+                let mut blocked = base_gate();
+                mutate(&mut blocked);
+                assert_eq!(decide_auto_mode(blocked), None);
+            }
+        }
+
+        #[test]
+        fn parse_check_line_reads_rebuild_and_no_catalog() {
+            let need = "noise\nPRECOMPILE_CHECK listed=94000 selected=7859 cached=7000 to_compile=859 unresolved=0 needs_rebuild=true mode=used fast_stamp=false reasons=translator_sources\n";
+            let s = parse_check_line(need).unwrap();
+            assert_eq!(s.listed, 94000);
+            assert_eq!(s.selected, 7859);
+            assert_eq!(s.cached, 7000);
+            assert_eq!(s.to_compile, 859);
+            assert!(s.needs_rebuild);
+            assert_eq!(s.mode, "used");
+            assert_eq!(s.reasons, "translator_sources");
+
+            let empty = "PRECOMPILE_CHECK listed=0 selected=0 cached=0 to_compile=0 unresolved=0 needs_rebuild=false mode=used fast_stamp=false reasons=no_catalog\n";
+            let e = parse_check_line(empty).unwrap();
+            assert_eq!(e.listed, 0);
+            assert!(!e.needs_rebuild);
+            assert_eq!(e.reasons, "no_catalog");
+            assert!(parse_check_line("unrelated output").is_none());
+        }
+    }
+}

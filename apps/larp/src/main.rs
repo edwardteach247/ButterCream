@@ -571,6 +571,9 @@ enum Command {
         /// Enable FN2-GFX.3 dry-run shadow equivalence verification for `grcContext::Flush` and `table_fill`.
         #[arg(long)]
         verify_flush: bool,
+        /// Skip the automatic stale-cache precompiler prompt before launching.
+        #[arg(long)]
+        no_precompile: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -608,6 +611,9 @@ enum Command {
         /// Enable FN2-GFX.3 dry-run shadow equivalence verification for `grcContext::Flush` and `table_fill`.
         #[arg(long)]
         verify_flush: bool,
+        /// Skip the automatic stale-cache precompiler prompt before launching.
+        #[arg(long)]
+        no_precompile: bool,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -729,7 +735,9 @@ fn is_dump_settings_schema_argv(args: &[String]) -> bool {
 }
 
 fn rewrite_cli_args(raw_args: &[String]) -> Vec<String> {
-    if raw_args.get(1).is_some_and(|a| a == "--play" || a == "-p") {
+    if raw_args.len() == 1 {
+        vec![raw_args[0].clone(), "play".to_owned()]
+    } else if raw_args.get(1).is_some_and(|a| a == "--play" || a == "-p") {
         let mut rewritten = vec![raw_args[0].clone(), "play".to_owned()];
         rewritten.extend(raw_args.iter().skip(2).cloned());
         rewritten
@@ -908,39 +916,27 @@ fn main() -> Result<()> {
             safe,
             safe_strict,
             verify_flush,
+            no_precompile,
         } => {
             if verify_flush {
                 // SAFETY: single-threaded startup before spawning any worker or title threads.
                 unsafe { std::env::set_var("LARP_VERIFY_FLUSH", "1") };
                 tracing::info!("grc_flush: --verify-flush enabled (dry-run shadow equivalence mode)");
             }
+            let exe = match exe {
+                Some(p) => p,
+                None => resolve_default_game_exe()?,
+            };
+            let stream_budget = larp_core::sense::budget_mb("--stream-budget", stream_budget);
+            let card_budget = larp_core::sense::budget_mb("--card-budget", card_budget);
+            let (console, stream_budget, card_budget, marker, safe_active) =
+                prepare_safe_mode(true, &exe, safe, safe_strict, console, stream_budget, card_budget)?;
+            // Auto-precompile stale caches in a clean child process before loading mods/driver DLLs.
+            precompile::auto::maybe_run(true, no_precompile, safe_active);
             // SAFETY: single-threaded startup before spawning worker threads; auto-skips if stdout is redirected.
             if let Some(log_path) = unsafe { play_log::start() } {
                 println!("play log       {}", log_path.display());
             }
-            let exe = match exe {
-                Some(p) => p,
-                None => {
-                    let cfg = larp_core::Config::load()?;
-                    cfg.game_dir
-                        .as_deref()
-                        .map(|d| d.join("Game.exe"))
-                        .filter(|p| p.is_file())
-                        .or_else(|| {
-                            let local = PathBuf::from("Game.exe");
-                            local.is_file().then_some(local)
-                        })
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "play: Game.exe not found (pass a path or set LARP_GAME_DIR)"
-                            )
-                        })?
-                }
-            };
-            let stream_budget = larp_core::sense::budget_mb("--stream-budget", stream_budget);
-            let card_budget = larp_core::sense::budget_mb("--card-budget", card_budget);
-            let (console, stream_budget, card_budget, marker) =
-                prepare_safe_mode(true, &exe, safe, safe_strict, console, stream_budget, card_budget)?;
             let own_exe = std::env::current_exe().ok();
             let (stream_budget, card_budget) =
                 run::menu_choices(&exe, own_exe.as_deref(), stream_budget, card_budget);
@@ -987,6 +983,7 @@ fn main() -> Result<()> {
             safe,
             safe_strict,
             verify_flush,
+            no_precompile,
             title_args,
         } => {
             if verify_flush {
@@ -994,6 +991,12 @@ fn main() -> Result<()> {
                 unsafe { std::env::set_var("LARP_VERIFY_FLUSH", "1") };
                 tracing::info!("grc_flush: --verify-flush enabled (dry-run shadow equivalence mode)");
             }
+            let stream_budget = larp_core::sense::budget_mb("--stream-budget", stream_budget);
+            let card_budget = larp_core::sense::budget_mb("--card-budget", card_budget);
+            let (console, stream_budget, card_budget, marker, safe_active) =
+                prepare_safe_mode(execute, &exe, safe, safe_strict, console, stream_budget, card_budget)?;
+            // Auto-precompile stale caches in a clean child process before reserving VA or loading mods/driver DLLs.
+            precompile::auto::maybe_run(execute, no_precompile, safe_active);
             if execute {
                 // Reserve 32-bit placeholder window + low-4G VA cushion BEFORE play_log/driver DLLs/mods load.
                 larp_hle::modules::xmem::reserve_low_window();
@@ -1003,10 +1006,6 @@ fn main() -> Result<()> {
                     println!("play log       {}", log_path.display());
                 }
             }
-            let stream_budget = larp_core::sense::budget_mb("--stream-budget", stream_budget);
-            let card_budget = larp_core::sense::budget_mb("--card-budget", card_budget);
-            let (console, stream_budget, card_budget, marker) =
-                prepare_safe_mode(execute, &exe, safe, safe_strict, console, stream_budget, card_budget)?;
             // Capture the real executable path before `host_name::apply` masks PEB ImagePathName.
             let own_exe = std::env::current_exe().ok();
             // The start options chosen in the settings menu, where the
@@ -1110,6 +1109,28 @@ fn main() -> Result<()> {
 /// Resolves Safe Mode flags and previous crash marker (`02-larpcity #1879/#6214`).
 /// Automated benchmarks (`LARP_BENCH`) and explicit `LARP_SAFE_MODE=0` skip auto-arming
 /// and crash-marker auto-recovery so benchmark harnesses never accidentally enter Safe Mode.
+fn resolve_default_game_exe() -> Result<PathBuf> {
+    const NAMES: &[&str] = &["game_scarlett_master.exe", "Game.exe"];
+    let cfg = larp_core::Config::load()?;
+    if let Some(dir) = cfg.game_dir.as_deref() {
+        for name in NAMES {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    for name in NAMES {
+        let local = PathBuf::from(name);
+        if local.is_file() {
+            return Ok(local);
+        }
+    }
+    anyhow::bail!(
+        "play: game executable not found (checked game_scarlett_master.exe and Game.exe in LARP_GAME_DIR and cwd). Launch via ButterCream-Launcher.bat, pass a path to `play`, or run with `--help`."
+    )
+}
+
 fn prepare_safe_mode(
     execute: bool,
     exe: &std::path::Path,
@@ -1118,7 +1139,7 @@ fn prepare_safe_mode(
     console: Option<Console>,
     stream_budget: Option<u64>,
     card_budget: Option<u64>,
-) -> Result<(Option<Console>, Option<u64>, Option<u64>, Option<safe_mode::CrashMarker>)> {
+) -> Result<(Option<Console>, Option<u64>, Option<u64>, Option<safe_mode::CrashMarker>, bool)> {
     let cache_dir = larp_core::Config::load()?.cache_dir;
     let bench = std::env::var_os("LARP_BENCH").is_some_and(|v| !v.is_empty());
     let explicit_off = std::env::var("LARP_SAFE_MODE").ok().is_some_and(|v| {
@@ -1163,9 +1184,9 @@ fn prepare_safe_mode(
         // `CrashMarker` when already running from a previous crash, otherwise a crash
         // inside Safe Mode traps the user in an infinite instant-CTD loop.
         let next_marker = if previous_crash { None } else { marker };
-        Ok((plan.console, plan.stream_budget, plan.card_budget, next_marker))
+        Ok((plan.console, plan.stream_budget, plan.card_budget, next_marker, true))
     } else {
-        Ok((console, stream_budget, card_budget, marker))
+        Ok((console, stream_budget, card_budget, marker, false))
     }
 }
 
@@ -1255,7 +1276,13 @@ mod precompile_cli_tests {
         let run = Cli::try_parse_from(["larp", "run", "Game.exe", "--verify-flush"]).unwrap();
         assert!(matches!(run.command, Command::Run { verify_flush: true, .. }));
         let default_play = Cli::try_parse_from(["larp", "play"]).unwrap();
-        assert!(matches!(default_play.command, Command::Play { verify_flush: false, .. }));
+        assert!(matches!(default_play.command, Command::Play { verify_flush: false, no_precompile: false, .. }));
+        let no_pc_play = Cli::try_parse_from(["larp", "play", "--no-precompile"]).unwrap();
+        assert!(matches!(no_pc_play.command, Command::Play { no_precompile: true, .. }));
+        let no_pc_run = Cli::try_parse_from(["larp", "run", "Game.exe", "--execute", "--no-precompile"]).unwrap();
+        assert!(matches!(no_pc_run.command, Command::Run { no_precompile: true, .. }));
+        let bare = Cli::try_parse_from(super::rewrite_cli_args(&["larp".to_owned()])).unwrap();
+        assert!(matches!(bare.command, Command::Play { no_precompile: false, .. }));
     }
 
     #[test]
