@@ -5547,47 +5547,108 @@ pub(crate) fn carry_placed_buffer_srv(
     }
 }
 
-/// Like [`carry_placed_buffer_srv`], accepting scalar descriptor fields directly
-/// from registers on the `create_placed_srv` fast path so `lanes` never spills
-/// to the stack; only the cold non-fed fallback re-reads `(rp, dp)`.
+/// Like [`carry_placed_buffer_srv`], accepting the 6 standard-buffer packed
+/// scalars directly from registers on `create_placed_srv`'s hot path so `lanes`
+/// never spills to the stack and the cold non-fed fallback reconstructs `words24`
+/// without volatile re-reads of `(rp, dp)`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn carry_placed_buffer_srv_raw(
-    rp: *const u32,
-    dp: *const u32,
+pub(super) fn carry_placed_buffer_srv_std(
+    align: u64,
     width: u64,
-    format: u32,
     first_element: u64,
-    num_elements: u32,
-    stride: u32,
-    flags: i32,
+    num_elements_stride: u64,
+    rf_fmt: u64,
+    mp_df: u64,
     address: u64,
     i: u32,
     generation: u32,
 ) -> ([u32; 5], Option<u32>) {
+    let format = (rf_fmt >> 32) as u32;
+    let num_elements = num_elements_stride as u32;
+    let stride = (num_elements_stride >> 32) as u32;
+    let flags = (mp_df >> 32) as u32 as i32;
     match carry_placed_buffer_srv_classify(i, generation, || {
         super::host::fed_bytes_with_stride_inner(format, stride, flags, first_element, num_elements, address, width)
     }) {
         Ok(res) => res,
-        // SAFETY: caller verified `rp` (`rp[0] == 1`) and `dp` (`dp[1] == 1`) remain valid.
-        Err((kind, way)) => unsafe { carry_placed_buffer_srv_non_fed_raw(rp, dp, address, i, generation, kind, way) },
+        Err((kind, way)) => carry_placed_buffer_srv_non_fed_std(
+            align,
+            width,
+            first_element,
+            num_elements_stride,
+            rf_fmt,
+            mp_df,
+            address,
+            i,
+            generation,
+            kind,
+            way,
+        ),
     }
 }
 
 #[cold]
 #[inline(never)]
-unsafe fn carry_placed_buffer_srv_non_fed_raw(
-    rp: *const u32,
-    dp: *const u32,
+#[allow(clippy::too_many_arguments)]
+fn carry_placed_buffer_srv_non_fed_std(
+    align: u64,
+    width: u64,
+    first_element: u64,
+    num_elements_stride: u64,
+    rf_fmt: u64,
+    mp_df: u64,
     address: u64,
     i: u32,
     generation: u32,
     kind: u32,
     way: Way,
 ) -> ([u32; 5], Option<u32>) {
-    // SAFETY: caller verified `rp` (`rp[0] == 1`) and `dp` (`dp[1] == 1`) remain valid.
-    let (lanes, _) = unsafe { super::load_placed_buffer_srv_lanes(rp, dp) };
-    let words24 = super::lanes_to_words24(&lanes);
+    let lanes = super::std_buf_srv_lanes_from_packed(
+        align,
+        width,
+        first_element,
+        num_elements_stride,
+        rf_fmt,
+        mp_df,
+    );
+    carry_placed_buffer_srv_non_fed_lanes(&lanes, address, i, generation, kind, way)
+}
+
+/// Like [`carry_placed_buffer_srv`], reusing already-loaded `lanes` on cold
+/// non-standard buffer fallbacks so `(rp, dp)` are never re-read.
+#[inline(always)]
+pub(super) fn carry_placed_buffer_srv_lanes(
+    lanes: &[u64; 12],
+    address: u64,
+    i: u32,
+    generation: u32,
+) -> ([u32; 5], Option<u32>) {
+    let width = lanes[2];
+    let format = lanes[7] as u32;
+    let first_element = lanes[9];
+    let num_elements = lanes[10] as u32;
+    let stride = (lanes[10] >> 32) as u32;
+    let flags = (lanes[11] as u32) as i32;
+    match carry_placed_buffer_srv_classify(i, generation, || {
+        super::host::fed_bytes_with_stride_inner(format, stride, flags, first_element, num_elements, address, width)
+    }) {
+        Ok(res) => res,
+        Err((kind, way)) => carry_placed_buffer_srv_non_fed_lanes(lanes, address, i, generation, kind, way),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn carry_placed_buffer_srv_non_fed_lanes(
+    lanes: &[u64; 12],
+    address: u64,
+    i: u32,
+    generation: u32,
+    kind: u32,
+    way: Way,
+) -> ([u32; 5], Option<u32>) {
+    let words24 = super::lanes_to_words24(lanes);
     carry_placed_buffer_srv_non_fed(&words24, address, i, generation, kind, way)
 }
 
