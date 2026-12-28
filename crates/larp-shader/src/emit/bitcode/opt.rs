@@ -17528,7 +17528,6 @@ impl Module {
             let mut ballot_id: Option<u32> = None;
             let mut mask0_id: Option<u32> = None;
             let mut rep_lane_id: Option<u32> = None;
-            let mut lane_id: Option<u32> = None;
             let mut cnt_id: Option<u32> = None;
             for &id in &self.blocks[match_blk].body {
                 let v = V::Inst(id);
@@ -17537,10 +17536,6 @@ impl Module {
                     && self.int_k(cond) == Some((1, 1))
                 {
                     ballot_id = Some(id);
-                } else if let Some(&[op]) = self.call_args(v, "dx.op.waveGetLaneIndex")
-                    && self.int_value(op) == Some(111)
-                {
-                    lane_id = Some(id);
                 } else if let Some(&[op, val, kind, flag]) = self.call_args(v, "dx.op.waveActiveOp.i32")
                     && self.int_value(op) == Some(119)
                     && self.int_k(val) == Some((32, 1))
@@ -17550,7 +17545,7 @@ impl Module {
                     cnt_id = Some(id);
                 }
             }
-            let (Some(ballot_id), Some(lane_id)) = (ballot_id, lane_id) else {
+            let Some(ballot_id) = ballot_id else {
                 continue;
             };
             for &id in &self.blocks[match_blk].body {
@@ -17577,12 +17572,36 @@ impl Module {
                 continue;
             };
 
-            let (atomic_blk, not_rep) = {
+            // `waveGetLaneIndex` is pure/read-only so `licm` frequently hoists it
+            // into `pre` before this pass runs; match it via `c_match`'s other
+            // operand instead of requiring it to stay in `match_blk`.
+            let is_wave_lane = |v: V| -> Option<u32> {
+                let V::Inst(id) = v else { return None };
+                let &[op] = self.call_args(v, "dx.op.waveGetLaneIndex")? else {
+                    return None;
+                };
+                (self.int_value(op) == Some(111)).then_some(id)
+            };
+            let (atomic_blk, not_rep, lane_id) = {
                 let V::Inst(cid) = c_match else { continue };
-                let (rl, ln) = (V::Inst(rep_lane_id), V::Inst(lane_id));
+                let rl = V::Inst(rep_lane_id);
                 match self.insts[cid as usize].op {
-                    Op::Cmp(pred::EQ, a, b) if (a == rl && b == ln) || (a == ln && b == rl) => (tm, fm),
-                    Op::Cmp(pred::NE, a, b) if (a == rl && b == ln) || (a == ln && b == rl) => (fm, tm),
+                    Op::Cmp(pred::EQ, a, b) if a == rl => {
+                        let Some(ln) = is_wave_lane(b) else { continue };
+                        (tm, fm, ln)
+                    }
+                    Op::Cmp(pred::EQ, a, b) if b == rl => {
+                        let Some(ln) = is_wave_lane(a) else { continue };
+                        (tm, fm, ln)
+                    }
+                    Op::Cmp(pred::NE, a, b) if a == rl => {
+                        let Some(ln) = is_wave_lane(b) else { continue };
+                        (fm, tm, ln)
+                    }
+                    Op::Cmp(pred::NE, a, b) if b == rl => {
+                        let Some(ln) = is_wave_lane(a) else { continue };
+                        (fm, tm, ln)
+                    }
                     _ => continue,
                 }
             };

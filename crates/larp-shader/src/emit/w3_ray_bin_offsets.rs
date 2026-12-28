@@ -715,6 +715,17 @@ mod tests {
     ) -> (Vec<u32>, Vec<u32>, u32) {
         let area = grid[0] * grid[1];
         let mut starts = vec![0u32; (area * BINS) as usize];
+        for lane in 0..64u32 {
+            let tile = (group_x + first_group) * 64 + lane;
+            if tile >= area {
+                continue;
+            }
+            let mut acc = 0u32;
+            for b in 0..BINS {
+                starts[(tile * BINS + b) as usize] = acc;
+                acc = acc.wrapping_add(counts[(tile * BINS + b) as usize]);
+            }
+        }
         let mut per_cell: Vec<(u32, u32, u32)> = Vec::new();
         for bin in 0..BINS {
             for lane in 0..64u32 {
@@ -723,26 +734,15 @@ mod tests {
                     continue;
                 }
                 let mut acc = 0u32;
-                let mut n_bin = 0u32;
-                for b in 0..BINS {
-                    let nb = counts[(tile * BINS + b) as usize];
-                    if bin == 0 {
-                        starts[(tile * BINS + b) as usize] = acc;
-                    }
-                    if b == bin {
-                        n_bin = nb;
-                    }
-                    if b < bin {
-                        acc = acc.wrapping_add(nb);
-                    } else if b == bin {
-                        let batches = (n_bin + 31) >> 5;
-                        if batches != 0 {
-                            let tile_base = tile.wrapping_mul(rays_per_tile).wrapping_shl(15);
-                            let head = (tile_base.wrapping_add(acc) & RAY_MASK) | (n_bin << 27);
-                            per_cell.push((batches, head, acc));
-                        }
-                        break;
-                    }
+                for b in 0..bin {
+                    acc = acc.wrapping_add(counts[(tile * BINS + b) as usize]);
+                }
+                let n_bin = counts[(tile * BINS + bin) as usize];
+                let batches = (n_bin + 31) >> 5;
+                if batches != 0 {
+                    let tile_base = tile.wrapping_mul(rays_per_tile).wrapping_shl(15);
+                    let head = (tile_base.wrapping_add(acc) & RAY_MASK) | (n_bin << 27);
+                    per_cell.push((batches, head, acc));
                 }
             }
         }
