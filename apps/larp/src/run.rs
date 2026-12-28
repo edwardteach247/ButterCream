@@ -616,7 +616,8 @@ pub fn run(
         }
     }
     crate::on256_turns::install(&hash, image.base());
-    crate::baphomet::install(&hash, image.base());
+    // Tombstone (R3-Lists Bucket-4 delete): `baphomet::install` (`BAPHOMET_PROGRESS`)
+    // recorded 0 suppressions across >1.5M labels (static + 4x A-B-A-B + 12-scene tour).
     crate::poolfull::install(&hash, image.base());
     crate::vehfree::install(&hash, image.base(), image.info().size_of_image as usize);
     // Opt-in water disturber generation ordering and intra-pass count-tear guard

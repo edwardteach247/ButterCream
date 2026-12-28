@@ -338,16 +338,6 @@ impl Drop for List {
     fn drop(&mut self) {
         self.split_active = false;
         resolve_pending_parts(self);
-        if crate::host::direct_recorder::enabled() && crate::host::direct_recorder::baphomet_enabled() {
-            if let Some(host) = self.host.as_deref() {
-                crate::host::direct_recorder::baphomet_flags_remove(host.id());
-            }
-            for part in &self.earlier {
-                if let Some(host) = part.ready_host() {
-                    crate::host::direct_recorder::baphomet_flags_remove(host.id());
-                }
-            }
-        }
         crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
     }
 }
@@ -2466,7 +2456,6 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                 } else {
                     ran_vec.get(i).copied().unwrap_or(false)
                 };
-                crate::host::direct_recorder::baphomet_flags_remove(host.id());
                 if !was_ran {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
@@ -2655,9 +2644,6 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                 // is already idle on the GPU — release and recycle into `IDLE`
                 // instead of dropping and churning fresh D3D12 command lists.
             }
-            // Always clean up per-list Baphomet flags BEFORE `release_owned_with_id`
-            // rotates `host.id()`, preventing stale entries in `BAPHOMET_TABLE`.
-            crate::host::direct_recorder::baphomet_flags_remove(host.id());
             let kind = host.alloc_kind();
             if projected[kind] >= idle_most(kind).0 {
                 #[cfg(feature = "diagnostics")]
@@ -3373,19 +3359,6 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             continue;
         };
         taking(list, first_host);
-        if crate::host::direct_recorder::has_pending_baphomet_tls()
-            && crate::host::direct_recorder::enabled()
-            && crate::host::direct_recorder::baphomet_enabled()
-        {
-            for part in &list.earlier {
-                if let Some(h) = part.ready_host() {
-                    crate::host::direct_recorder::seal_baphomet_flags(h.id());
-                }
-            }
-            if let Some(h) = host.as_deref() {
-                crate::host::direct_recorder::seal_baphomet_flags(h.id());
-            }
-        }
         let earlier = std::mem::take(&mut list.earlier);
         list.has_pending_chunks = false;
         let gate = std::mem::take(&mut list.gate);
@@ -3723,19 +3696,6 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             continue;
         };
         taking(list, first_host);
-        if crate::host::direct_recorder::has_pending_baphomet_tls()
-            && crate::host::direct_recorder::enabled()
-            && crate::host::direct_recorder::baphomet_enabled()
-        {
-            for part in &list.earlier {
-                if let Some(h) = part.ready_host() {
-                    crate::host::direct_recorder::seal_baphomet_flags(h.id());
-                }
-            }
-            if let Some(h) = host.as_deref() {
-                crate::host::direct_recorder::seal_baphomet_flags(h.id());
-            }
-        }
         let earlier = std::mem::take(&mut list.earlier);
         list.has_pending_chunks = false;
         let uploads = if list.has_uploads.load(std::sync::atomic::Ordering::Relaxed)
@@ -3984,7 +3944,6 @@ extern "system" fn close(this: This) -> HRESULT {
         flush_pending_mdei(list);
         if let Some(host) = list.host.as_deref() {
             crate::barriers::flush_open_guest_splits(host);
-            // `host.close_title()` already seals any pending Baphomet TLS flags onto `host.id()`.
             host.close_title();
         }
     }
@@ -4028,7 +3987,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
                     }
                     if !old.released() {
                         crate::barriers::discard_open_guest_splits(&old);
-                        crate::host::direct_recorder::baphomet_flags_remove(old.id());
                         old.release_owned(&mut reap);
                     }
                     let kind = old.alloc_kind();
@@ -4070,7 +4028,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             if let Some(mut old) = list.host.take() {
                 if !old.released() {
                     crate::barriers::discard_open_guest_splits(&old);
-                    crate::host::direct_recorder::baphomet_flags_remove(old.id());
                     let mut reap = crate::host::DeferredReap::default();
                     old.release_owned(&mut reap);
                     reap.flush();
@@ -4105,7 +4062,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let started = std::time::Instant::now();
         // Skip the redundant second clear on a list freshly taken from the idle
         // pool or created closed (`01-vodka d96453a` / `#4111`).
-        crate::host::direct_recorder::baphomet_flags_remove(host.id());
         host.reset_for_recording(spare && spare_no_double_clear_enabled());
         crate::cardzones::own(host, crate::cardzones::START);
         // SAFETY: `ensure_host_for_state` verified `this` is non-null and live.
@@ -7988,13 +7944,8 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// watchdog's location markers at a crash).
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
     crate::queues::write(crate::queues::WRITE_VALUE32);
-    // Consume `BAPHOMET_PROGRESS` unawaited-label bit directly at record time so
-    // unawaited progress words never split the physical `HostList` via `end_at_write`
-    // and never leak onto a subsequent real cross-queue fence write.
-    let baph_unawaited = crate::host::direct_recorder::enabled()
-        && crate::host::direct_recorder::take_unawaited_label_word();
     value_written(this, address, u64::from(value));
-    write_value(this, address, Written::Value(u64::from(value)), 4, baph_unawaited);
+    write_value(this, address, Written::Value(u64::from(value)), 4);
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
     const GPU_TIMESTAMP: u32 = 1;
@@ -8011,7 +7962,7 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
     });
     if let Written::Value(value) = what {
         value_written(this, address, value);
-        write_value(this, address, what, 8, false);
+        write_value(this, address, what, 8);
     } else {
         defer_write(this, address, what, 8);
     }
@@ -8021,25 +7972,21 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
 /// its memory ([`end_at_write`]), else when its flight has run. Only where
 /// submissions are sent ahead (`crate::host::late`): a submission that
 /// runs at once has nothing in the air for a queue to wait behind.
-fn write_value(this: This, address: u64, what: Written, bytes: usize, baph_unawaited: bool) {
+fn write_value(this: This, address: u64, what: Written, bytes: usize) {
     if address != 0 && !this.is_null() {
         // SAFETY: the title passes one of our lists.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         if list.split_active {
             if crate::host::late() && waited(address, bytes, list.kind) {
-                if baph_unawaited {
-                    crate::host::direct_recorder::record_baphomet_suppressed();
-                } else {
-                    crate::queues::write(crate::queues::WRITE_WAITED);
-                    if let Some(enc) = list.encoder.as_deref_mut()
-                        && let Some(handle) = enc.seal_end_at_write(address, what, bytes)
-                    {
-                        let waits = std::mem::take(&mut list.gate);
-                        list.earlier.push(Part { waits, host: PartHost::Pending(handle) });
-                        list.has_pending_chunks = true;
-                        crate::queues::write(crate::queues::WRITE_ENDED);
-                        return;
-                    }
+                crate::queues::write(crate::queues::WRITE_WAITED);
+                if let Some(enc) = list.encoder.as_deref_mut()
+                    && let Some(handle) = enc.seal_end_at_write(address, what, bytes)
+                {
+                    let waits = std::mem::take(&mut list.gate);
+                    list.earlier.push(Part { waits, host: PartHost::Pending(handle) });
+                    list.has_pending_chunks = true;
+                    crate::queues::write(crate::queues::WRITE_ENDED);
+                    return;
                 }
             }
             if let Some(enc) = list.encoder.as_deref_mut() {
@@ -8053,14 +8000,10 @@ fn write_value(this: This, address: u64, what: Written, bytes: usize, baph_unawa
         }
         // Check lock-free `waited()` BEFORE materializing a D3D12 `HostList` so
         // unwaited writes on empty or barrier-only lists never trigger `Reset()`/`Close()`.
-        if crate::host::late() && waited(address, bytes, list.kind) {
-            if baph_unawaited {
-                crate::host::direct_recorder::record_baphomet_suppressed();
-            } else if ensure_host(this).is_some() {
-                crate::queues::write(crate::queues::WRITE_WAITED);
-                end_at_write(this, address, what, bytes);
-                return;
-            }
+        if crate::host::late() && waited(address, bytes, list.kind) && ensure_host(this).is_some() {
+            crate::queues::write(crate::queues::WRITE_WAITED);
+            end_at_write(this, address, what, bytes);
+            return;
         }
     }
     defer_write(this, address, what, bytes);
@@ -9261,7 +9204,7 @@ mod spec_guard_tests {
     }
 
     #[test]
-    fn baphomet_write32_and_pending_writes_lifecycle_and_coalescing() {
+    fn pending_writes_lifecycle_and_coalescing() {
         use super::{
             LIST_FUNCTIONS, List, StateCell, Written, can_defer_writes, detach, detach_parts,
             has_any_host_lists, has_pending_writes, reset, write32,
@@ -9298,34 +9241,15 @@ mod spec_guard_tests {
         };
 
         let mut target_word: u32 = 0;
+        let mut first_word: u32 = 0;
         let addr = std::ptr::addr_of_mut!(target_word) as u64;
+        let first_addr = std::ptr::addr_of_mut!(first_word) as u64;
         let mut list = make_list();
         let this = std::ptr::from_mut(&mut *list).cast();
 
-        // 1. Baphomet `mark_unawaited_label_word` is consumed by `write32` without
-        // leaving stale TLS state behind, suppresses `end_at_write` even when the
-        // word is registered in cross-queue `WAITED`, and defers onto `pending_writes`
-        // (or writes immediately when no host GPU is initialized).
-        static TEST_BAPH_WORD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let baph_addr = std::ptr::addr_of!(TEST_BAPH_WORD) as u64;
-        super::waited_insert_word(baph_addr & !7, super::queue_kind_bit(2));
-        assert!(super::waited(baph_addr, 4, 0));
-        let before_suppressed = crate::host::direct_recorder::stats().baphomet_suppressed;
         let expected_defer = can_defer_writes(&list);
-        crate::host::direct_recorder::larp_baphomet_mark_unawaited_label_word();
-        assert!(crate::host::direct_recorder::has_pending_baphomet_tls());
-        write32(this, baph_addr, 0xCAFE_BABE, 0, 0);
-        assert!(
-            !crate::host::direct_recorder::has_pending_baphomet_tls(),
-            "write32 must consume BAPHOMET_PROGRESS label bit immediately"
-        );
-        assert!(list.earlier.is_empty(), "BAPHOMET_PROGRESS must not split HostList");
-        if crate::host::late() && crate::host::direct_recorder::enabled() {
-            assert!(
-                crate::host::direct_recorder::stats().baphomet_suppressed > before_suppressed,
-                "BAPHOMET_PROGRESS on a waited word must record baphomet_suppressed"
-            );
-        }
+        write32(this, first_addr, 0xCAFE_BABE, 0, 0);
+        assert!(list.earlier.is_empty(), "unwaited write32 must not split HostList");
         if expected_defer {
             assert!(
                 list.host.is_none(),
@@ -9344,7 +9268,7 @@ mod spec_guard_tests {
             assert!(!has_pending_writes(&list2));
             if let Some(h) = taken[0].as_host() {
                 h.run_writes();
-                assert_eq!(TEST_BAPH_WORD.load(std::sync::atomic::Ordering::Acquire) as u32, 0xCAFE_BABE);
+                assert_eq!(first_word, 0xCAFE_BABE);
                 assert_eq!(target_word, 0x1234_5678);
             }
             drop(taken);
@@ -9361,7 +9285,7 @@ mod spec_guard_tests {
             }
             drop(parts);
         } else {
-            assert_eq!(TEST_BAPH_WORD.load(std::sync::atomic::Ordering::Acquire) as u32, 0xCAFE_BABE);
+            assert_eq!(first_word, 0xCAFE_BABE);
             // Manual `pending_writes` marks `has_any_host_lists` and flushes via headless fallback.
             list.pending_writes.push((addr, Written::Value(0x1234_5678), 4));
             assert!(has_pending_writes(&list));
