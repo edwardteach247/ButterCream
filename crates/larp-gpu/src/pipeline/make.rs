@@ -8924,7 +8924,7 @@ fn spawn_evict_disk_backed() {
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
 /// shader compiler on RX 9060 XT / 9070 XT (RDNA 4) and unknown AMD GPUs.
-/// RDNA 2 (RX 6000) and RDNA 3 (RX 7000) compile it cleanly (`17-revive 15e0e1b`).
+/// Known RDNA 3 (RX 7000) GPUs allowlisted by [`amd_glass_safe_device`] compile it cleanly.
 /// Override via `LARP_AMD_GLASS_PREPASS=1|0`.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
@@ -9540,7 +9540,8 @@ fn recover_in_flight_markers(dir: &std::path::Path, fingerprint: &str) -> Vec<St
             tracing::warn!(
                 pipeline = %key,
                 fingerprint,
-                "pipeline: recovered surviving in-flight crash marker; quarantining in BAD_KEYS"
+                threshold = IN_FLIGHT_QUARANTINE_STRIKES,
+                "pipeline: recovered surviving in-flight crash marker; recording strike (quarantines at threshold)"
             );
             promoted.push(key);
         }
