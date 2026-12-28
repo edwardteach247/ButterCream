@@ -2318,10 +2318,16 @@ mod tests {
                 (r1.add(0x08 + last_slot * 4) as *const u32).read(),
                 u32::MAX.wrapping_add(MPMC_RING_CAP)
             );
-            // Reset rings 1 & 2 to clean empty state for the contention test.
-            (r1.add(0x08 + last_slot * 4) as *mut u32).write(last_slot as u32);
-            (r2.add(0x04) as *mut u32).write(0);
-            (r2.add(0x08 + last_slot * 4) as *mut u32).write(last_slot as u32);
+            // Reset all rings to a clean empty state for the contention test
+            // (part 1 advanced head/tail/seq on slots 0..=1 across all prios).
+            for p in 0..PRIOS {
+                let r = r0.add(p * MPMC_RING_STRIDE);
+                (r as *mut u32).write(0);
+                (r.add(0x04) as *mut u32).write(0);
+                for i in 0..MPMC_RING_CAP {
+                    (r.add(0x08 + (i as usize) * 4) as *mut u32).write(i);
+                }
+            }
 
             // 3. Multi-threaded push/pop contention across all priorities.
             const PRODUCERS: usize = 4;
