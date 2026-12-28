@@ -4020,6 +4020,13 @@ fn lb_key_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
         .any(|&(vk, bit)| bit == LEFT_SHOULDER && bound_vk_held(keys, mb, vk))
 }
 
+/// Whether a key bound to D-pad Right is held: on a pad that opens the character switch.
+fn switch_key_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
+    cfg.buttons
+        .iter()
+        .any(|&(vk, bit)| bit == RIGHT && bound_vk_held(keys, mb, vk))
+}
+
 /// Whether keyboard driving overrides stay active (outside pause/shop menus, `#6718`).
 fn driving_active(
     keyboard_driving: bool,
@@ -4522,8 +4529,9 @@ fn sync_live_prompt_context(cfg: &Bindings, ctx: larp_game::prompts::PromptConte
 }
 
 /// Tracks whether the current hold of the driving radio key (`Q`) started before
-/// `LB` (`Tab`), so `Q -> Tab` keeps D-pad Left latched to step stations (`#6718`),
-/// while `Tab -> Q` yields to `Q`'s regular binding (`RB` next panel).
+/// `LB` (`Tab`) or the character switch (`D-pad Right`), so `Q -> Tab` keeps D-pad
+/// Left latched to step stations (`#6718`), while `Tab -> Q` or `Right -> Q` yields
+/// to `Q`'s regular binding (`RB` next panel / next character, `02-larpcity 487bfaff4`).
 fn advance_radio_latch(
     state: &mut RadioLatchState,
     driving: bool,
@@ -4716,7 +4724,9 @@ fn eval_buttons_latched(
     direct_active: bool,
 ) -> u32 {
     let in_vehicle = driving && !lb_key_held(cfg, keys, mb);
-    let radio_active = in_vehicle || (driving && radio_latched);
+    // The character switch (D-pad Right held) also uses RB for "next", so Q yields
+    // back to RB there while horn and headlights stay active (`02-larpcity 487bfaff4`).
+    let radio_active = (in_vehicle && !switch_key_held(cfg, keys, mb)) || (driving && radio_latched);
     // `29a3a33`: Only bikes and boats use Shift/Ctrl to lean (`lean_active`), so
     // Shift/Ctrl keep their normal bindings inside cars (`Seat::Driver`). Similarly,
     // Space acts as Xbox A handbrake on cars and bikes, while boats keep Space on its
@@ -5003,7 +5013,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut st,
             driving,
             any_bound_vk_held(keys, mb, &cfg.radio_vks),
-            lb_key_held(&cfg, keys, mb),
+            lb_key_held(&cfg, keys, mb) || switch_key_held(&cfg, keys, mb),
         );
         RADIO_WHEEL_LATCH.store(st as u8, Ordering::Relaxed);
         active
@@ -5923,6 +5933,42 @@ mod tests {
         assert!(advance_radio_latch(&mut latch, true, true, true));
         assert!(!advance_radio_latch(&mut latch, true, false, true));
         assert!(!advance_radio_latch(&mut latch, true, true, true));
+        assert!(!advance_radio_latch(&mut latch, true, true, false));
+    }
+
+    /// `02-larpcity 487bfaff4`: while D-pad Right (character switch) is held in a
+    /// vehicle, `Q` yields back to `RB` (next character) unless the radio wheel
+    /// was latched first (`Q -> Right`).
+    #[test]
+    fn radio_key_switches_character_while_dpad_right_is_held() {
+        let map = parse_ini_text("profile = classic\nheadlights = H\nradio_wheel = Q\nhorn = G\n");
+        let b = build_bindings(&map);
+        let (right, q) = (ks(0x27), ks(b'Q'));
+        for seat in [Seat::Driver, Seat::BoatDriver, Seat::None] {
+            assert_eq!(
+                eval_buttons(&b, &[right, q], 0, seat, seat != Seat::None, false, false),
+                RIGHT | RIGHT_SHOULDER,
+                "{seat:?}"
+            );
+        }
+        // Radio key alone, horn, and headlights keep driving behavior.
+        assert_eq!(eval_buttons(&b, &[q], 0, Seat::Driver, true, false, false), LEFT);
+        assert_eq!(
+            eval_buttons(&b, &[right, ks(b'G')], 0, Seat::Driver, true, false, false),
+            RIGHT | LEFT_STICK
+        );
+        assert_eq!(
+            eval_buttons(&b, &[right, ks(b'H')], 0, Seat::Driver, true, false, false),
+            RIGHT | B
+        );
+        // Radio latched before D-pad Right keeps D-pad Left open alongside Right.
+        let held = eval_buttons_latched(&b, &[q, right], 0, Seat::Driver, true, false, false, true, false);
+        assert_eq!(held, LEFT | RIGHT);
+        // `switch_key_held` feeding `advance_radio_latch` prevents Right -> Q from latching radio.
+        assert!(switch_key_held(&b, &[right], 0));
+        assert!(!switch_key_held(&b, &[q], 0));
+        let mut latch = RadioLatchState::Idle;
+        assert!(!advance_radio_latch(&mut latch, true, true, switch_key_held(&b, &[right], 0)));
         assert!(!advance_radio_latch(&mut latch, true, true, false));
     }
 
