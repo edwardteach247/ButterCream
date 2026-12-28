@@ -28858,13 +28858,17 @@ impl Host {
         }
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
+        let jprof = crate::hitch::enabled();
+        let jt0 = jprof.then(std::time::Instant::now);
         late_threads();
         let has_barriers = order
             .iter()
             .any(|&i| lists[i].is_barriers() || lists[i].is_resolved_barriers());
         let sent = if !has_barriers {
             let runs: Vec<&HostList> = order.iter().filter_map(|&i| lists[i].as_host()).collect();
-            self.submit(&runs, true, false, queue, after, order.len() == lists.len(), None, None)
+            let jt_pre = jprof.then(std::time::Instant::now);
+            let s = self.submit(&runs, true, false, queue, after, order.len() == lists.len(), None, None);
+            (s, jt_pre)
         } else {
             let allow_virtual = !cfg!(feature = "diagnostics")
                 && queue == crate::queues::GRAPHICS
@@ -28919,13 +28923,21 @@ impl Host {
                 }
             }
             let vb_arg = (!vb_meta.is_empty()).then_some((vb_meta.as_slice(), v_batches.as_mut_slice()));
-            self.submit(&runs, true, false, queue, after, order.len() == lists.len(), None, vb_arg)
+            let jt_pre = jprof.then(std::time::Instant::now);
+            let s = self.submit(&runs, true, false, queue, after, order.len() == lists.len(), None, vb_arg);
+            (s, jt_pre)
+        };
+        let (sent, jt_pre) = sent;
+        let pre_resolve_us = match (jt0, jt_pre) {
+            (Some(a), Some(b)) => b.saturating_duration_since(a).as_micros() as u64,
+            _ => 0,
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
             crate::list::recycle(lists, &order);
             return false;
         };
+        let jt_post = jprof.then(std::time::Instant::now);
         // Compute `flight_effects` & `has_land_work` outside any lock using atomic `HostList` flags.
         let n_lists = order.len();
         let effects = flight_effects(&sent, &lists, &order);
@@ -28934,8 +28946,14 @@ impl Host {
         let flight_f = sent.fence;
         let flight_num = sent.number;
         let has_writes_in = !sent.back.is_empty() || !sent.backs.is_empty() || !sent.closed.is_empty();
+        let jt_eff = jprof.then(std::time::Instant::now);
+        let mut line_lock_us = 0u64;
+        let mut line_body_us = 0u64;
+        let mut line_entered = false;
         if has_writes_in || !sent.writes.is_empty() || effects {
+            line_entered = true;
             let mut line = line();
+            let jt_locked = jprof.then(std::time::Instant::now);
             if has_writes_in {
                 let Line { written, by_copy, write_flights, next_write_epoch, .. } = &mut *line;
                 *next_write_epoch += 1;
@@ -28990,7 +29008,13 @@ impl Host {
                 line.push_pending_write(Some((flight_q, flight_f, mark)), at, what, bytes);
             }
             line.sync_late_met_active();
+            drop(line);
+            if let (Some(a), Some(b)) = (jt_eff, jt_locked) {
+                line_lock_us = b.saturating_duration_since(a).as_micros() as u64;
+                line_body_us = b.elapsed().as_micros() as u64;
+            }
         }
+        let jt_pub0 = jprof.then(std::time::Instant::now);
         let lists_count = order.len().max(1);
         let mut submitted_live_stamps: Vec<u64> = Vec::new();
         if retire_hold_any() {
@@ -29031,6 +29055,7 @@ impl Host {
             HOLD_FREED_STAGE0[HF_ENDED_SUBMIT].fetch_add(n, Ordering::Relaxed);
         }
         drop(publish_guard);
+        let jt_pub1 = jprof.then(std::time::Instant::now);
         // The flight is published on `QUEUE_RINGS[flight_q]` and `LINE`; drop
         // `self.submitted` before `enqueue_submit_record`, `wake_relay_for_queue`
         // (Win32 `SetEvent`), and `relay_wait(WHY_MOST)` so `execute_present_copy`
@@ -29039,6 +29064,75 @@ impl Host {
         crate::relaywatch::note_submit();
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         wake_relay_for_queue(flight_q);
+        if jprof {
+            let jt_end = std::time::Instant::now();
+            let effects_us = match (jt_post, jt_eff) {
+                (Some(a), Some(b)) => b.saturating_duration_since(a).as_micros() as u64,
+                _ => 0,
+            };
+            let publish_us = match (jt_pub0, jt_pub1) {
+                (Some(a), Some(b)) => b.saturating_duration_since(a).as_micros() as u64,
+                _ => 0,
+            };
+            let unlock_wake_us = jt_pub1
+                .map_or(0, |b| jt_end.saturating_duration_since(b).as_micros() as u64);
+            let total_us = pre_resolve_us
+                .saturating_add(effects_us)
+                .saturating_add(line_lock_us)
+                .saturating_add(line_body_us)
+                .saturating_add(publish_us)
+                .saturating_add(unlock_wake_us);
+            static JOIN_PROF: [std::sync::atomic::AtomicU64; 10] =
+                [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+            JOIN_PROF[0].fetch_add(1, Ordering::Relaxed);
+            if line_entered {
+                JOIN_PROF[1].fetch_add(1, Ordering::Relaxed);
+            }
+            JOIN_PROF[2].fetch_add(pre_resolve_us, Ordering::Relaxed);
+            JOIN_PROF[3].fetch_add(effects_us, Ordering::Relaxed);
+            JOIN_PROF[4].fetch_add(line_lock_us, Ordering::Relaxed);
+            JOIN_PROF[5].fetch_add(line_body_us, Ordering::Relaxed);
+            JOIN_PROF[6].fetch_add(publish_us, Ordering::Relaxed);
+            JOIN_PROF[7].fetch_add(unlock_wake_us, Ordering::Relaxed);
+            JOIN_PROF[8].fetch_max(total_us, Ordering::Relaxed);
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            let prev_ms = JOIN_PROF[9].load(Ordering::Relaxed);
+            if now_ms.saturating_sub(prev_ms) >= 5_000
+                && JOIN_PROF[9]
+                    .compare_exchange(prev_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                let calls = JOIN_PROF[0].swap(0, Ordering::Relaxed);
+                let line_n = JOIN_PROF[1].swap(0, Ordering::Relaxed);
+                let pre_us = JOIN_PROF[2].swap(0, Ordering::Relaxed);
+                let eff_us = JOIN_PROF[3].swap(0, Ordering::Relaxed);
+                let lk_us = JOIN_PROF[4].swap(0, Ordering::Relaxed);
+                let bd_us = JOIN_PROF[5].swap(0, Ordering::Relaxed);
+                let pb_us = JOIN_PROF[6].swap(0, Ordering::Relaxed);
+                let uw_us = JOIN_PROF[7].swap(0, Ordering::Relaxed);
+                let max_us = JOIN_PROF[8].swap(0, Ordering::Relaxed);
+                if calls > 0 {
+                    let sum_us = pre_us + eff_us + lk_us + bd_us + pb_us + uw_us;
+                    tracing::info!(
+                        target: "larp_gpu::hitch",
+                        calls,
+                        line_entries = line_n,
+                        pre_resolve_ms = format_args!("{:.1}", pre_us as f64 / 1000.0),
+                        effects_ms = format_args!("{:.1}", eff_us as f64 / 1000.0),
+                        line_lock_ms = format_args!("{:.1}", lk_us as f64 / 1000.0),
+                        line_body_ms = format_args!("{:.1}", bd_us as f64 / 1000.0),
+                        publish_ms = format_args!("{:.1}", pb_us as f64 / 1000.0),
+                        unlock_wake_ms = format_args!("{:.1}", uw_us as f64 / 1000.0),
+                        total_ms = format_args!("{:.1}", sum_us as f64 / 1000.0),
+                        avg_us = format_args!("{:.1}", sum_us as f64 / calls as f64),
+                        max_us,
+                        "join_subphase_stats"
+                    );
+                }
+            }
+        }
         crate::submitzones::to(crate::submitzones::Place::Most);
         let cap = effective_late_most(
             late_most(),
