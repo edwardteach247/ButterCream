@@ -175,6 +175,7 @@ pub(super) fn mirror_heap_slot(
         return SlotMirror::Replace { picked: None, retry: false };
     };
     let installed = host.pick_buffer_slot_no_view(index, handle);
+    record_pick_path(installed.path);
     if installed.held {
         return SlotMirror::KeepHeld;
     }
@@ -526,7 +527,33 @@ static HEAP_CATCHUP_HELD: AtomicU64 = AtomicU64::new(0);
 static HEAP_CATCHUP_NONE: AtomicU64 = AtomicU64::new(0);
 static HEAP_CATCHUP_COPY: AtomicU64 = AtomicU64::new(0);
 static HEAP_CATCHUP_UNCHANGED: AtomicU64 = AtomicU64::new(0);
+static HEAP_CATCHUP_PICK_PATHS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static HEAP_WAIT_LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static PICK_PATH_TLS: std::cell::Cell<[u64; 8]> = const { std::cell::Cell::new([0; 8]) };
+}
+
+#[inline]
+fn record_pick_path(path: crate::descriptor::host::PickPath) {
+    let idx = (path as usize).min(7);
+    let _ = PICK_PATH_TLS.try_with(|c| {
+        let mut counts = c.get();
+        counts[idx] += 1;
+        c.set(counts);
+    });
+}
+
+#[inline]
+fn flush_pick_path_tls() {
+    let _ = PICK_PATH_TLS.try_with(|c| {
+        let counts = c.replace([0; 8]);
+        for (dst, n) in HEAP_CATCHUP_PICK_PATHS.iter().zip(counts) {
+            if n != 0 {
+                dst.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    });
+}
 static HEAP_WAIT_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 #[inline]
@@ -566,6 +593,13 @@ fn maybe_log_heap_wait_stats(now: std::time::Instant) {
         pick_none = HEAP_CATCHUP_NONE.load(Ordering::Relaxed),
         pick_copy = HEAP_CATCHUP_COPY.load(Ordering::Relaxed),
         pick_unchanged = HEAP_CATCHUP_UNCHANGED.load(Ordering::Relaxed),
+        p_null0 = HEAP_CATCHUP_PICK_PATHS[1].load(Ordering::Relaxed),
+        p_nullnz = HEAP_CATCHUP_PICK_PATHS[2].load(Ordering::Relaxed),
+        p_nonbuf = HEAP_CATCHUP_PICK_PATHS[3].load(Ordering::Relaxed),
+        p_keep = HEAP_CATCHUP_PICK_PATHS[4].load(Ordering::Relaxed),
+        p_repl = HEAP_CATCHUP_PICK_PATHS[5].load(Ordering::Relaxed),
+        p_remake = HEAP_CATCHUP_PICK_PATHS[6].load(Ordering::Relaxed),
+        p_held = HEAP_CATCHUP_PICK_PATHS[7].load(Ordering::Relaxed),
         "heap_wait: submit-side async heap pass breakdown"
     );
 }
@@ -916,6 +950,7 @@ fn heap_catch_up_for_submit(
         }
     }
     let t_after_mirror = std::time::Instant::now();
+    flush_pick_path_tls();
     HEAP_CATCHUP_MIRROR_US.fetch_add(
         t_after_mirror.saturating_duration_since(t_after_drain).as_micros() as u64,
         Ordering::Relaxed,

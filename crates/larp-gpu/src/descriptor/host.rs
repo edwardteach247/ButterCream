@@ -755,6 +755,21 @@ impl BufferPass<'_> {
 
 /// What the title slot actually shows, sampled under its making stripe.
 /// A null descriptor has no shadow even if the lookup found a resource.
+/// Stage-0 tag naming which branch `Again::Pick` took inside `make_from_again_cold`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum PickPath {
+    #[default]
+    None = 0,
+    Null0 = 1,
+    NullNz = 2,
+    NonBuf = 3,
+    SameKeep = 4,
+    SameReplace = 5,
+    DiffRemake = 6,
+    Held = 7,
+}
+
 #[derive(Default)]
 pub(crate) struct BufferPick {
     pub(crate) shadow: Option<Arc<Shadow>>,
@@ -762,6 +777,7 @@ pub(crate) struct BufferPick {
     pub(crate) entry: Option<u32>,
     pub(crate) retry: bool,
     pub(crate) held: bool,
+    pub(crate) path: PickPath,
 }
 
 /// Striped storage for per-slot retained host resources (`0..kept_end`).
@@ -6296,6 +6312,7 @@ fn view_object_addr(view: &View) -> u64 {
         if let Some(out) = pick.as_deref_mut() {
             if self.buffer_slot_held(index) {
                 out.held = true;
+                out.path = PickPath::Held;
                 return std::ops::ControlFlow::Break(None);
             }
             out.entry = super::entry_of([tag, i, generation]);
@@ -6312,13 +6329,23 @@ fn view_object_addr(view: &View) -> u64 {
                     Selection::Keep { shadow, retry } => {
                         out.shadow = shadow;
                         out.retry = retry;
+                        out.path = PickPath::SameKeep;
                         return std::ops::ControlFlow::Break(if need_view { view } else { None });
                     }
                     Selection::Replace(permit, wanted) => {
+                        out.path = PickPath::SameReplace;
                         replacement = Some(permit);
                         selected = Some(wanted);
                     }
                 }
+            } else {
+                out.path = if view.is_none() {
+                    if prev_made == 0 { PickPath::Null0 } else { PickPath::NullNz }
+                } else if out.watch.is_none() {
+                    PickPath::NonBuf
+                } else {
+                    PickPath::DiffRemake
+                };
             }
         }
         std::ops::ControlFlow::Continue(MakeFromAgainState {
@@ -7641,17 +7668,60 @@ impl BufferWatch {
     }
 }
 
+/// Single-pass extraction of `(read_range, extent, writable)` for `buffer_watch`,
+/// calling `resource::buffer_bytes` and `srv_desc`/`unordered_range` only once.
 fn buffer_watch(view: &View) -> Option<BufferWatch> {
-    let (address, len) = buffer_range(view)?;
+    let ((address, len), extent, writable) = match view {
+        View::Shader(r, Some(desc)) => {
+            let (ptr, width) = crate::resource::buffer_bytes(*r as crate::object::This)?;
+            let base = ptr as u64;
+            let srv = srv_desc(desc);
+            let element = element_size(&srv);
+            // SAFETY: a buffer view's union member.
+            let buffer = unsafe { srv.Anonymous.Buffer };
+            let range = (
+                base + buffer.FirstElement * element,
+                u64::from(buffer.NumElements) * element,
+            );
+            (range, Some((base, width)), false)
+        }
+        View::Unordered(r, _, Some(desc)) => {
+            let (ptr, width) = crate::resource::buffer_bytes(*r as crate::object::This)?;
+            let base = ptr as u64;
+            (unordered_range(base, desc)?, Some((base, width)), true)
+        }
+        View::Placed(false, resource, desc) if resource[0] == 1 => {
+            let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let words: &[u32; 10] = desc[..10].try_into().ok()?;
+            let srv = srv_desc(words);
+            let element = element_size(&srv);
+            // SAFETY: a buffer view's union member.
+            let buffer = unsafe { srv.Anonymous.Buffer };
+            let range = (
+                base + buffer.FirstElement * element,
+                u64::from(buffer.NumElements) * element,
+            );
+            let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            let read_end = range.0.saturating_add(range.1);
+            (range, Some((base, crate::shadow::view_extent(base, width, read_end))), false)
+        }
+        View::Placed(true, resource, desc) if resource[0] == 1 => {
+            let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let words: &[u32; 10] = desc[..10].try_into().ok()?;
+            let range = unordered_range(base, words)?;
+            let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            let read_end = range.0.saturating_add(range.1);
+            (range, Some((base, crate::shadow::view_extent(base, width, read_end))), true)
+        }
+        _ => return None,
+    };
     if len == 0 {
         return None;
     }
-    let extent = buffer_extent(view);
     let end = address.saturating_add(len);
     let watch = extent.map_or((address, end), |(base, width)| {
         (base.min(address), base.saturating_add(width.max(1)).max(end))
     });
-    let writable = matches!(view, View::Unordered(..) | View::Placed(true, ..));
     Some(BufferWatch { read: (address, len), extent, watch, writable })
 }
 
@@ -11634,6 +11704,40 @@ mod tests {
         assert!(installed.shown.is_empty());
         assert_eq!(users.write_state_locks.load(Relaxed), 1, "idle title write locked state");
         drop(current);
+    }
+
+    #[test]
+    fn buffer_watch_matches_range_and_extent_for_placed_views() {
+        let base: u64 = 0x0001_2000_0000;
+        let width: u64 = 0x4000;
+        let mut resource = [0u32; 14];
+        resource[0] = 1; // D3D12_RESOURCE_DIMENSION_BUFFER
+        resource[4] = width as u32;
+        resource[5] = (width >> 32) as u32;
+        let srv = |num: u32| -> [u32; 16] {
+            [39, 1, 0x1688, 0, 0, 0, num, 0, 1, 0, base as u32, (base >> 32) as u32, 0, 0, 0, 0]
+        };
+        let uav = |num: u32| -> [u32; 16] {
+            [39, 1, 0, 0, num, 0, 0, 0, 1, 0, base as u32, (base >> 32) as u32, 0, 0, 0, 0]
+        };
+        for (writable, desc) in [(false, srv(16)), (true, uav(16))] {
+            let view = View::Placed(writable, resource, desc);
+            let expected_range = buffer_range(&view);
+            let expected_extent = buffer_extent(&view);
+            let (addr, len) = expected_range.expect("non-empty buffer range");
+            assert!(len > 0);
+            let w = buffer_watch(&view).expect("expected Some(BufferWatch)");
+            assert_eq!(w.read, (addr, len));
+            assert_eq!(w.extent, expected_extent);
+            assert_eq!(w.writable, writable);
+            let end = addr.saturating_add(len);
+            let expected_watch = expected_extent.map_or((addr, end), |(b, wd)| {
+                (b.min(addr), b.saturating_add(wd.max(1)).max(end))
+            });
+            assert_eq!(w.watch, expected_watch);
+        }
+        assert!(buffer_watch(&View::Placed(false, resource, srv(0))).is_none());
+        assert!(buffer_watch(&View::Placed(true, resource, uav(0))).is_none());
     }
 
     #[test]
