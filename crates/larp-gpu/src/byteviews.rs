@@ -229,9 +229,19 @@ fn byte_view_range(first: u64, count: u32, element: u64) -> Option<(u64, u64)> {
     Some((offset, size))
 }
 
+/// Returns `true` when `element > 0` and the element-indexed end stays within
+/// [`ELEMENT_VIEW_LIMIT`] (`0xFFFF_FFC0`), so `ID3D12Device::CreateShaderResourceView`
+/// can skip `ID3D12Device15::TryCreateShaderResourceView` (`BYTE_OFFSET`) validation
+/// on validated `<= 4 GiB` buffer SRVs (`host.rs::buffer_view_ok`).
+#[inline(always)]
+fn use_element_srv(element: u64, first: u64, count: u32) -> bool {
+    element > 0 && view_end(first, count, element) <= ELEMENT_VIEW_LIMIT
+}
+
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
-/// by byte offset where the device has it, else by element. `element` is the
-/// bytes of one of its elements (4 for a raw view, the stride of a
+/// by element when validated end `<= ELEMENT_VIEW_LIMIT` (`<= 4 GiB`) or when
+/// byte-offset views are unavailable, else by byte offset (`TryCreateShaderResourceView`).
+/// `element` is the bytes of one of its elements (4 for a raw view, the stride of a
 /// structured one, the format's size of a typed one). Returns the buffer
 /// shown, or writes a null buffer view and returns `None` on refusal.
 pub(crate) fn srv<'a>(
@@ -241,11 +251,12 @@ pub(crate) fn srv<'a>(
     element: u64,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<&'a ID3D12Resource> {
-    if element == 0 || !supported(device) {
-        // SAFETY: the caller's view is a buffer's.
-        let view = unsafe { desc.Anonymous.Buffer };
-        let end = view_end(view.FirstElement, view.NumElements, element);
-        if element > 0 && end > ELEMENT_VIEW_LIMIT {
+    // SAFETY: the caller's view is a buffer's.
+    let view = unsafe { desc.Anonymous.Buffer };
+    let element_ok = use_element_srv(element, view.FirstElement, view.NumElements);
+    if element == 0 || element_ok || !supported(device) {
+        if element > 0 && !element_ok {
+            let end = view_end(view.FirstElement, view.NumElements, element);
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::warn!(
@@ -265,8 +276,6 @@ pub(crate) fn srv<'a>(
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
         return Some(buffer);
     }
-    // SAFETY: the caller's view is a buffer's.
-    let view = unsafe { desc.Anonymous.Buffer };
     let Some((offset, size)) = byte_view_range(view.FirstElement, view.NumElements, element) else {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -327,6 +336,17 @@ mod refused_srv_tests {
         assert!(view_end(4, (ELEMENT_VIEW_LIMIT / 4) as u32, 4) > ELEMENT_VIEW_LIMIT);
         assert!(view_end(0, (1u64 << 30) as u32, 4) > ELEMENT_VIEW_LIMIT);
         assert_eq!(view_end(u64::MAX, 1, 4), u64::MAX);
+    }
+
+    #[test]
+    fn use_element_srv_gates_strictly_at_element_view_limit() {
+        use super::{ELEMENT_VIEW_LIMIT, use_element_srv};
+
+        assert!(!use_element_srv(0, 0, 16));
+        assert!(use_element_srv(4, 0, (ELEMENT_VIEW_LIMIT / 4) as u32));
+        assert!(!use_element_srv(4, 4, (ELEMENT_VIEW_LIMIT / 4) as u32));
+        assert!(!use_element_srv(4, 0, (1u64 << 30) as u32));
+        assert!(!use_element_srv(4, u64::MAX, 1));
     }
 
     #[test]
