@@ -605,11 +605,20 @@ fn prewarm_count_for(
 
 fn slab_bytes() -> u64 {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&b) = BYTES.get() {
+        return b;
+    }
+    let slab_raw = std::env::var("LARP_POOLHEAP_SLAB_MB").ok();
+    let max_raw = std::env::var("LARP_ALIAS_HEAP_MAX_MB").ok();
+    let ultra_low_vram = is_ultra_low_vram();
+    let bytes = effective_slab_bytes_for(slab_raw.as_deref(), max_raw.as_deref(), ultra_low_vram);
+    let budget_ready = slab_raw.is_some()
+        || max_raw.is_some()
+        || crate::cardmem::cached_figures().is_some_and(|f| f.budget > 0);
+    if !budget_ready {
+        return bytes;
+    }
     *BYTES.get_or_init(|| {
-        let slab_raw = std::env::var("LARP_POOLHEAP_SLAB_MB").ok();
-        let max_raw = std::env::var("LARP_ALIAS_HEAP_MAX_MB").ok();
-        let ultra_low_vram = is_ultra_low_vram();
-        let bytes = effective_slab_bytes_for(slab_raw.as_deref(), max_raw.as_deref(), ultra_low_vram);
         tracing::info!(
             slab_mb = bytes >> 20,
             ultra_low_vram,

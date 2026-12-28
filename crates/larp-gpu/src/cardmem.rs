@@ -1212,12 +1212,15 @@ fn query_look_sample() -> LookSample<'static> {
     };
     let mut raw_local: Option<(u64, u64)> = None;
     let mut dedicated = 0u64;
-    let budget_epoch = budget_change_epoch();
+    let mut budget_epoch = budget_change_epoch();
     let sample_guard = admission::begin_sample();
     let figures = crate::host::host().and_then(|h| {
         #[cfg(windows)]
         if let Some(adapter) = h.adapter() {
             budget_watch::ensure_registered(adapter);
+            // Re-read after first-time registration so an immediate DXGI
+            // registration signal does not make this fresh sample look stale.
+            budget_epoch = budget_change_epoch();
         }
         static ADAPTER_DEDICATED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         dedicated = *ADAPTER_DEDICATED.get_or_init(|| h.adapter_memory());
@@ -1402,7 +1405,35 @@ fn empty_block_ceiling(
     (room / 2).clamp(least, cap)
 }
 
+thread_local! {
+    static IN_FINISH_LOOK_REFRESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct FinishLookRefreshGuard;
+
+impl FinishLookRefreshGuard {
+    #[inline]
+    fn try_enter() -> Option<Self> {
+        IN_FINISH_LOOK_REFRESH.with(|active| {
+            if active.replace(true) {
+                None
+            } else {
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for FinishLookRefreshGuard {
+    fn drop(&mut self) {
+        IN_FINISH_LOOK_REFRESH.with(|active| active.set(false));
+    }
+}
+
 fn finish_look_refresh(refresh: LookRefresh) {
+    let Some(_reentrancy_guard) = FinishLookRefreshGuard::try_enter() else {
+        return;
+    };
     if let Some((latched, non_local_used, local_budget, dedicated, latches)) = refresh.spill_edge {
         tracing::info!(
             latched,
