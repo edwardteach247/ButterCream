@@ -2740,6 +2740,9 @@ pub(crate) struct HostPipeline {
     /// passes (`ambient`, `gloss`, or `sky_gather_zero`) so indirect dispatch excludes
     /// them from MDEI batching when RT is off (`GH #65/#67`).
     pub(crate) rt_off_post_dispatch: bool,
+    /// Precomputed `(table_slot, table_offset_dwords)` for RAGE's 116-byte
+    /// `grcRtHitRecord` SRV table on compute ray-hit lookup pipelines (`NS3-4.2`).
+    pub(crate) hit_record_table: Option<(u8, u32)>,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
@@ -3889,6 +3892,9 @@ impl HostPipeline {
                     || s.shader.gloss.is_some()
                     || crate::pipeline::sky_gather_slot(&s.shader.hash).is_some()
             });
+            let hit_record_table = stages
+                .iter()
+                .find_map(|s| crate::rt::omm::find_hit_record_table_entry(&s.plan.table_used));
             let ser = if !fallback {
                 stages
                     .first()
@@ -3953,6 +3959,7 @@ impl HostPipeline {
                 rt_gather_primary_far,
                 rt_gather_irradiance_far,
                 rt_off_post_dispatch,
+                hit_record_table,
                 name,
                 name_id,
                 slots: 0,
@@ -4990,6 +4997,7 @@ impl HostPipeline {
                     rt_gather_primary_far: false,
                     rt_gather_irradiance_far: false,
                     rt_off_post_dispatch: false,
+                    hit_record_table: None,
                     name,
                     name_id,
                     slots: 0,
@@ -5243,6 +5251,7 @@ impl HostPipeline {
                 rt_gather_primary_far: false,
                 rt_gather_irradiance_far: false,
                 rt_off_post_dispatch: false,
+                hit_record_table: None,
                 name,
                 name_id,
                 slots: 0,
@@ -5560,6 +5569,7 @@ impl HostPipeline {
             rt_gather_primary_far: false,
             rt_gather_irradiance_far: false,
             rt_off_post_dispatch: false,
+            hit_record_table: None,
             name,
             name_id,
             slots: if zero_gs_rect { 0 } else { g.slots() },
