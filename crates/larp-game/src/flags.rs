@@ -393,7 +393,6 @@ define_larp_flags! {
     "LARP_TOUR" => FlagCategory::DiagOnly,
     "LARP_HEADLESS" => FlagCategory::DiagOnly,
     "LARP_RT_SER" => FlagCategory::HwTier,
-    "LARP_WORK_GRAPHS" => FlagCategory::HwTier,
     "LARP_REFLECTION_RATES" => FlagCategory::HwTier,
     "LARP_FG_NOTICE" => FlagCategory::UserSetting,
     "LARP_DXCACHE_WARM" => FlagCategory::HwTier,

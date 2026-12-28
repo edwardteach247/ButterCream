@@ -3039,7 +3039,8 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Finds the PC `dxc.exe` (`LARP_PC_DXC` / `CLANCY_PC_DXC` / `DXC`, else newest Windows SDK).
+/// Finds the PC `dxc.exe` for tests (`LARP_PC_DXC` / `CLANCY_PC_DXC` / `DXC`, else newest Windows SDK).
+#[cfg(test)]
 fn dxc() -> Option<PathBuf> {
     for var in ["LARP_PC_DXC", "CLANCY_PC_DXC", "DXC"] {
         if let Some(p) = std::env::var_os(var) {
@@ -3071,7 +3072,7 @@ fn dxc() -> Option<PathBuf> {
 }
 
 /// The bake shader compiled ahead (`dxc -T cs_6_6 -E main -O3` on `bake::emit_bake_hlsl(None)`),
-/// so a player needs no dxc.exe; a changed source falls back to dxc.
+/// so runtime needs zero `dxc.exe`; a mismatched source fails closed cleanly.
 const SHIPPED_BAKE: &[u8] = &[
     0x44, 0x58, 0x42, 0x43, 0x14, 0x74, 0xef, 0x79, 0xd5, 0x71, 0x6e, 0x7a, 0xfb, 0xb6, 0xcf, 0x75,
     0x62, 0x88, 0x5e, 0xbf, 0x01, 0x00, 0x00, 0x00, 0xf0, 0x23, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00,
@@ -3652,64 +3653,41 @@ const SHIPPED_BAKE: &[u8] = &[
 /// `fnv1a64` of the source [`SHIPPED_BAKE`] was compiled from.
 const SHIPPED_BAKE_SOURCE: u64 = 0x7741_70b9_eb5b_5c87;
 
+fn load_bake_pipeline(device: &ID3D12Device) -> Result<&'static str, &'static str> {
+    let src = bake::emit_bake_hlsl(None);
+    let hash = fnv1a64(src.as_bytes());
+    if hash == SHIPPED_BAKE_SOURCE && init_pipeline(device, SHIPPED_BAKE) {
+        return Ok("shipped");
+    }
+    let dir = env_os("LARP_CACHE", "CLANCY_CACHE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("larp-omm-bake");
+    let cached = dir.join(format!("bake_{hash:016x}.dxil"));
+    if let Ok(bytes) = std::fs::read(&cached)
+        && !bytes.is_empty()
+        && init_pipeline(device, &bytes)
+    {
+        return Ok("cached");
+    }
+    Err("SHIPPED_BAKE source mismatch and no cached bake DXIL; runtime dxc.exe removed (fail-closed)")
+}
+
 fn ensure_pipeline(device: &ID3D12Device) {
     static TRIED: OnceLock<()> = OnceLock::new();
     if PIPELINE.get().is_some() {
         return;
     }
-    TRIED.get_or_init(|| {
-        let src = bake::emit_bake_hlsl(None);
-        let hash = fnv1a64(src.as_bytes());
-        if hash == SHIPPED_BAKE_SOURCE && init_pipeline(device, SHIPPED_BAKE) {
+    TRIED.get_or_init(|| match load_bake_pipeline(device) {
+        Ok("shipped") => {
             tracing::info!(bytes = SHIPPED_BAKE.len(), "LARP_RT_OMM_BAKE: shipped bake pipeline loaded");
-            return;
         }
-        let dir = env_os("LARP_CACHE", "CLANCY_CACHE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("larp-omm-bake");
-        let cached = dir.join(format!("bake_{hash:016x}.dxil"));
-        if let Ok(bytes) = std::fs::read(&cached)
-            && !bytes.is_empty()
-            && init_pipeline(device, &bytes)
-        {
-            tracing::info!(bytes = bytes.len(), "LARP_RT_OMM_BAKE: loaded cached bake pipeline");
-            return;
+        Ok(source) => {
+            tracing::info!(source, "LARP_RT_OMM_BAKE: loaded cached bake pipeline");
         }
-        let Some(dxc) = dxc() else {
-            tracing::warn!("LARP_RT_OMM_BAKE: no dxc.exe (set LARP_PC_DXC); GPU OMM bake is off");
-            return;
-        };
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
-        let pid = std::process::id();
-        let hlsl = dir.join(format!("bake_{hash:016x}.{pid}.hlsl"));
-        let tmp_dxil = dir.join(format!("bake_{hash:016x}.{pid}.dxil.tmp"));
-        if std::fs::write(&hlsl, &src).is_err() {
-            return;
-        }
-        let status = std::process::Command::new(&dxc)
-            .args(["-nologo", "-T", "cs_6_6", "-E", "main", "-O3", "-Fo"])
-            .arg(&tmp_dxil)
-            .arg(&hlsl)
-            .status();
-        let _ = std::fs::remove_file(&hlsl);
-        if !status.is_ok_and(|s| s.success()) {
-            let _ = std::fs::remove_file(&tmp_dxil);
-            tracing::warn!(dxc = %dxc.display(), "LARP_RT_OMM_BAKE: dxc failed; GPU OMM bake is off");
-            return;
-        }
-        let Ok(bytes) = std::fs::read(&tmp_dxil) else {
-            let _ = std::fs::remove_file(&tmp_dxil);
-            return;
-        };
-        let _ = std::fs::rename(&tmp_dxil, &cached);
-        if init_pipeline(device, &bytes) {
-            tracing::info!(bytes = bytes.len(), "LARP_RT_OMM_BAKE: bake pipeline compiled");
-        } else {
-            tracing::warn!("LARP_RT_OMM_BAKE: the bake pipeline was refused");
+        Err(why) => {
+            tracing::warn!("LARP_RT_OMM_BAKE: {why}; GPU OMM bake is off");
         }
     });
 }
