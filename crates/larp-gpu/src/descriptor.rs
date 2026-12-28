@@ -4952,7 +4952,7 @@ fn read_words_unaligned<const N: usize>(handle: u64) -> [u32; N] {
 /// title's heaps) by 16-byte loads, each one access; otherwise by exact-width
 /// naturally aligned 8-byte/4-byte volatile loads so Zen 4 never executes
 /// 64-byte cache-line-splitting or 4 KiB page-splitting loads.
-#[inline(always)]
+#[inline]
 pub(super) fn read_words<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(target_arch = "x86_64")]
     if handle & 15 == 0 {

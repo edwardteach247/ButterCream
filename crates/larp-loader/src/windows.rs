@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, GetLargePageMinimum, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT,
-    MEM_EXTENDED_PARAMETER, MEM_LARGE_PAGES, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+    MEM_EXTENDED_PARAMETER, MEM_LARGE_PAGES, MEM_MAPPED, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
     MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
     MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, MemExtendedParameterAddressRequirements,
     PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
@@ -330,6 +330,7 @@ struct ManualMapping {
     image_alloc_size: usize,
     total_alloc_size: usize,
     large_pages: bool,
+    large_page_map_flags: Option<u32>,
     granularity: usize,
     pdata_table: usize,
     stub_slab_base: usize,
@@ -1138,7 +1139,11 @@ fn try_load_placeholder_large_pages(prepared: &PreparedImage, path: PathBuf) -> 
             std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
         )
     };
-    if vq_got == 0 || mbi.State != MEM_COMMIT || mbi.RegionSize < splits.lp_len {
+    if vq_got == 0
+        || mbi.State != MEM_COMMIT
+        || mbi.Type != MEM_MAPPED
+        || mbi.RegionSize < splits.lp_len
+    {
         bail!(
             "VirtualQuery after MapViewOfFile3(flags={map_flags:#x}, {hot_va:#x}, {} MiB) invalid: got={vq_got} state={:#x} region_size={:#x} type={:#x}",
             splits.lp_len >> 20,
@@ -1216,6 +1221,7 @@ fn try_load_placeholder_large_pages(prepared: &PreparedImage, path: PathBuf) -> 
             image_alloc_size,
             total_alloc_size,
             large_pages: true,
+            large_page_map_flags: Some(map_flags),
             granularity: 4096,
             pdata_table,
             stub_slab_base,
@@ -1363,6 +1369,7 @@ fn try_load_manual(prepared: &PreparedImage, path: PathBuf, want_large_pages: bo
             image_alloc_size,
             total_alloc_size,
             large_pages: want_large_pages,
+            large_page_map_flags: None,
             granularity,
             pdata_table,
             stub_slab_base,
@@ -1672,6 +1679,14 @@ impl LoadedImage {
             .as_ref()
             .and_then(|m| m.placeholder.as_ref())
             .map_or(0, |p| p.lp_len)
+    }
+
+    /// Exact `MapViewOfFile3` `AllocationType` flags that succeeded for a
+    /// placeholder-remapped `SEC_LARGE_PAGES` view (`MEM_REPLACE_PLACEHOLDER | MEM_LARGE_PAGES`
+    /// primary vs `MEM_REPLACE_PLACEHOLDER` `ERROR_INVALID_PARAMETER` fallback),
+    /// or `None` when no placeholder `MapViewOfFile3` mapping was used.
+    pub fn large_page_map_flags(&self) -> Option<u32> {
+        self.manual.as_ref().and_then(|m| m.large_page_map_flags)
     }
 
     /// Returns the exact mapped `(start_va, len_bytes)` backed by `2 MiB` large pages,

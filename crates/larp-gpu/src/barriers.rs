@@ -2308,7 +2308,7 @@ fn exact_srv_layout() -> bool {
 /// spec "Access Bits Barrier Sync Compatibility", reverse direction required by
 /// D3D12 debug layer `id=1331`). Callers only invoke this for concrete `access`
 /// (neither `ACCESS_COMMON` nor `ACCESS_NO_ACCESS`).
-#[inline(always)]
+#[inline]
 const fn compatible_sync_for_access(access: u32) -> u32 {
     const VS_ACC: u32 = ACCESS_VERTEX_BUFFER
         | ACCESS_CONSTANT_BUFFER
@@ -5401,7 +5401,7 @@ fn read_buffer_group_fast(list: &HostList, records: &[BufferRecord], read: &mut 
     note_buf_fast(same_res_skips);
 }
 
-#[inline(always)]
+#[inline]
 fn read_buffer_group_fast_with<R: BufferCopyResolver>(
     records: &[BufferRecord],
     read: &mut Read,
@@ -5839,6 +5839,7 @@ fn read_into_with_full_impl(
                     let exact_srv = exact_srv_layout();
                     let direct = list.is_none_or(|l| l.alloc_kind() != crate::allocators::COMPUTE);
                     let discard_mode = discard_zero_mode();
+                    let scoped_multi = scoped_multi_barriers();
                     for (idx, r) in records.iter().enumerate() {
                         if let Some(next) = records.get(idx + 2) {
                             prefetch_resource_t0(next.resource, true);
@@ -5854,7 +5855,7 @@ fn read_into_with_full_impl(
                                 read.told.push((r.resource, r.layout[1]));
                             }
                         }
-                        read.texture_with(r, exact_srv, direct, discard_mode, &mut last_tex);
+                        read.texture_with(r, exact_srv, direct, discard_mode, scoped_multi, &mut last_tex);
                     }
                     if let Some(t) = t_g {
                         rtex_acc += t.elapsed().as_nanos() as u64;
@@ -6494,6 +6495,7 @@ impl Read {
         exact_srv: bool,
         direct: bool,
         discard_mode: DiscardZeroMode,
+        scoped_multi: bool,
         last_tex: &mut LastTex<'a>,
     ) {
         use windows::core::Interface;
@@ -6505,7 +6507,7 @@ impl Read {
             )
         };
         let to_uav = is_uav_layout(to);
-        let need_twin_layout = is_uav_layout(from) || to_uav || !scoped_multi_barriers();
+        let need_twin_layout = is_uav_layout(from) || to_uav || !scoped_multi;
         let (at, tex_raw, depth_unordered, twin_opt) = if (r.resource != 0)
             & (r.resource == last_tex.resource)
             & !(last_tex.depth_unordered & need_twin_layout & last_tex.twin.is_none())
@@ -6586,9 +6588,6 @@ impl Read {
             // which poisons subsequent accesses in the same ExecuteCommandLists scope (`id=1417`).
             after = before;
         }
-        if to_uav {
-            note_shader_written(&self.copies[at]);
-        }
         let has_twin = twin_opt.is_some();
         if readonly_undef_release(r.layout, r.sync, r.access, has_twin) {
             // Keep `SyncAfter` non-`NONE` so subsequent accesses in the same
@@ -6605,30 +6604,56 @@ impl Read {
         }
         let tex_idx = self.textures.len();
         let is_discard = (r.layout[0] == LAYOUT_UNDEFINED) | ((r.flags & 1) != 0);
-        #[cfg(feature = "diagnostics")]
-        if self.copies[at].aliased_depth() {
-            if is_discard {
-                crate::poolheap::shared_depth::note_depth_barrier(0);
-            } else if r.layout[1] == LAYOUT_DEPTH_STENCIL_WRITE {
-                crate::poolheap::shared_depth::note_depth_barrier(1);
-            } else if r.layout[1] == LAYOUT_UNORDERED_ACCESS {
-                crate::poolheap::shared_depth::note_depth_barrier(2);
+        let (is_aliased_clear, is_aliased_copy, need_birth_discard) = if direct && is_discard {
+            // Release shared `self.copies[at]` borrow before calling `&mut self`
+            // `texture_discard_zero`; re-index only after the cold helper returns.
+            {
+                let host_tex = &self.copies[at];
+                if to_uav {
+                    note_shader_written(host_tex);
+                }
+                #[cfg(feature = "diagnostics")]
+                if host_tex.aliased_depth() {
+                    crate::poolheap::shared_depth::note_depth_barrier(0);
+                }
             }
-        }
-        let (is_aliased_clear, is_aliased_copy) = if direct && is_discard {
-            self.texture_discard_zero(r, tex_idx, at, after.0, discard_mode, &mut last_tex.birth_cleared)
+            let (ac, a_cp) = self.texture_discard_zero(
+                r,
+                tex_idx,
+                at,
+                after.0,
+                discard_mode,
+                &mut last_tex.birth_cleared,
+            );
+            let bd = !(ac | a_cp)
+                && matches!(after.0, LAYOUT_RENDER_TARGET | LAYOUT_DEPTH_STENCIL_WRITE)
+                && self.copies[at].take_birth_discard();
+            (ac, a_cp, bd)
         } else {
+            let host_tex = &self.copies[at];
+            if to_uav {
+                note_shader_written(host_tex);
+            }
+            #[cfg(feature = "diagnostics")]
+            if host_tex.aliased_depth() {
+                if is_discard {
+                    crate::poolheap::shared_depth::note_depth_barrier(0);
+                } else if r.layout[1] == LAYOUT_DEPTH_STENCIL_WRITE {
+                    crate::poolheap::shared_depth::note_depth_barrier(1);
+                } else if r.layout[1] == LAYOUT_UNORDERED_ACCESS {
+                    crate::poolheap::shared_depth::note_depth_barrier(2);
+                }
+            }
             if !last_tex.birth_cleared {
-                self.copies[at].clear_known_zero_at_birth();
+                host_tex.clear_known_zero_at_birth();
                 last_tex.birth_cleared = true;
             }
-            (false, false)
+            let bd = direct
+                && matches!(after.0, LAYOUT_RENDER_TARGET | LAYOUT_DEPTH_STENCIL_WRITE)
+                && host_tex.take_birth_discard();
+            (false, false, bd)
         };
-        let did_birth_discard = if direct
-            && !(is_aliased_clear | is_aliased_copy)
-            && matches!(after.0, LAYOUT_RENDER_TARGET | LAYOUT_DEPTH_STENCIL_WRITE)
-            && self.copies[at].take_birth_discard()
-        {
+        let did_birth_discard = if need_birth_discard {
             self.push_birth_discard(at, r.sub)
         } else {
             false

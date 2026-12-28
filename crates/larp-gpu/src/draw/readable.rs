@@ -124,7 +124,7 @@ pub(super) fn readable_buffer(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[inline(always)]
+#[inline]
 pub(super) fn readable_texture_side(
     list: &HostList,
     kind: ResourceType,
