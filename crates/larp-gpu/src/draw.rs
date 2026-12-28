@@ -18787,45 +18787,69 @@ impl State {
     /// `RTShadowTrace32*`) behind `crate::rt::omm::is_capture_active()`.
     #[inline]
     fn capture_hit_record_table_if_present(&self, p: &HostPipeline) {
-        if self.heaps[0] == 0
-            || !p
-                .stages
-                .iter()
-                .any(|s| s.plan.structures || s.heap_structures || s.walks_listed)
-        {
-            return;
+        if let Some((table_slot, table_offset_dwords)) = p.hit_record_table {
+            if self.heaps[0] != 0 {
+                self.capture_hit_record_table_cold(table_slot, table_offset_dwords);
+            }
         }
-        self.capture_hit_record_table_cold(p);
     }
 
     #[cold]
     #[inline(never)]
-    fn capture_hit_record_table_cold(&self, p: &HostPipeline) {
-        let Some((table_slot, entry_index)) = p
-            .stages
-            .iter()
-            .filter(|s| s.plan.structures || s.heap_structures || s.walks_listed)
-            .find_map(|s| crate::rt::omm::find_hit_record_table_entry(&s.plan.table_used))
-        else {
-            return;
+    fn capture_hit_record_table_cold(&self, table_slot: u8, table_offset_dwords: u32) {
+        static MISS_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let log_miss = |reason: &'static str, root_kind: &'static str, has_view: bool, addr: u64, len: u64| {
+            if MISS_LOG.load(Ordering::Relaxed) < 4 && MISS_LOG.fetch_add(1, Ordering::Relaxed) < 4 {
+                tracing::info!(
+                    table_slot,
+                    table_offset_dwords,
+                    root_kind,
+                    has_view,
+                    addr = format_args!("{addr:#x}"),
+                    len,
+                    reason,
+                    "omm: hit-record table capture skipped"
+                );
+            }
         };
-        let Some(&Root::Table(table_va)) = self.roots_ref(true).get(usize::from(table_slot)) else {
-            return;
+        let table_va = match self.roots_ref(true).get(usize::from(table_slot)).copied() {
+            Some(Root::Table(va)) => va,
+            Some(Root::View(_, _)) => {
+                log_miss("root_not_table", "view", false, 0, 0);
+                return;
+            }
+            Some(Root::Constants) => {
+                log_miss("root_not_table", "constants", false, 0, 0);
+                return;
+            }
+            Some(Root::None) => {
+                log_miss("root_not_table", "none", false, 0, 0);
+                return;
+            }
+            None => {
+                log_miss("root_not_table", "oob", false, 0, 0);
+                return;
+            }
         };
-        let Some(view) = crate::descriptor::view(table_va + u64::from(entry_index) * 32) else {
+        let Some(view) = crate::descriptor::view(table_va + u64::from(table_offset_dwords) * 4) else {
+            log_miss("no_view", "table", false, 0, 0);
             return;
         };
         let Some((addr, len)) = crate::descriptor::host::buffer_range(&view) else {
+            log_miss("no_buffer_range", "table", true, 0, 0);
             return;
         };
         if addr == 0 || len < crate::rt::omm::HIT_RECORD_BYTES as u64 {
+            log_miss("bad_range", "table", true, addr, len);
             return;
         }
         let view_heap = crate::descriptor::heap(self.heaps[0] as This);
         let Some((heap_start, heap_shift, heap_span)) = view_heap.bounds() else {
+            log_miss("no_heap_bounds", "table", true, addr, len);
             return;
         };
         let Some(host_heap) = view_heap.host() else {
+            log_miss("no_host_heap", "table", true, addr, len);
             return;
         };
         let _ = crate::rt::omm::capture_hit_record_table(

@@ -1263,6 +1263,9 @@ impl State {
         }
         if kind == DISPATCH {
             self.observe_rr_dispatch(p);
+            if crate::rt::omm::is_capture_active() {
+                self.capture_hit_record_table_if_present(p);
+            }
             if rr_guard.0.is_some() {
                 self.snapshot_rr_resolve(list, &mut rr_guard);
             }
