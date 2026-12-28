@@ -5950,7 +5950,7 @@ impl OmmRehydrateRegistry {
 
     fn remove_index_for(&mut self, dest: u64) -> Option<EnrolledRehydrate> {
         let old = self.by_dest.remove(&dest)?;
-        for (vb, _, _) in old.vbs {
+        for &(vb, _, _) in &old.vbs {
             if let Some(list) = self.by_vb.get_mut(&vb) {
                 list.retain(|&d| d != dest);
                 if list.is_empty() {
@@ -6684,7 +6684,7 @@ fn demote_cold_blas_slabs() {
     let now_frame = crate::frame::current();
     let mut live_ptrs: crate::host::FastSet<usize> = crate::host::FastSet::default();
     if let Some(m) = map_read().as_ref() {
-        for s in m.values() {
+        for s in m.by_addr.values() {
             if !s.top {
                 continue;
             }
@@ -8722,8 +8722,8 @@ struct Job {
     /// (allows coalesced pure-BLAS `AsyncRecordPayload::Builds` batches to retain
     /// each enqueue call's pre-registered `PostBuild` buffer).
     pre_post_buf: u16,
-    /// Optional O(1) static rehydrate dedup fingerprint (`P6A`).
-    rehydrate_fp: Option<RehydrateFingerprint>,
+    /// Optional O(1) static rehydrate dedup fingerprint (`P6A`, boxed to keep `size_of::<Job>() <= 512`).
+    rehydrate_fp: Option<Box<RehydrateFingerprint>>,
     /// Optional `(hdr, source)` kept only when `omm_bake && !top` and eligible non-opaque
     /// geometries exist so late draw-time `VERTEX_SOURCES` discovery can re-rehydrate (`NS3-4.2`).
     rehydrate_hdr: Option<Box<([u32; 6], u64)>>,
@@ -10322,7 +10322,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
             {
                 job.rehydrate_hdr = Some(Box::new((e.hdr, e.source)));
             }
-            job.rehydrate_fp = build_fp(fp_parts);
+            job.rehydrate_fp = build_fp(fp_parts).map(Box::new);
             size_job(ready, &mut job);
             // Tiny BLASes below `REHYDRATE_COMPACT_MIN_BYTES` skip `STAGING_SLABS` in
             // `needs_rehydrate_staging`; strip our synthetic `ALLOW_COMPACTION` flag so
@@ -16730,7 +16730,7 @@ fn record_jobs(
                     compacted,
                     updated,
                     decoded,
-                    rehydrate_fp: job.rehydrate_fp.take(),
+                    rehydrate_fp: job.rehydrate_fp.take().map(|b| *b),
                     ready_fence: ready_fence.clone(),
                     abandoned,
                     refit_lease: job.leased,
