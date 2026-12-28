@@ -57,7 +57,7 @@ param(
     [string]$BoltEtlPath = '',
     [string[]]$BoltProfilePath = @(),
     [ValidateRange(1, 16)]
-    [int]$BoltHotBudgetMb = 3,
+    [int]$BoltHotBudgetMb = 4,
     [ValidateRange(0, 16)]
     [int]$HostBoltHotBudgetMb = 0,
     [ValidateSet('auto', 'flat', 'etw-stackwalk', 'uprof-css')]
