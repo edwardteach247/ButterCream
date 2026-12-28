@@ -416,8 +416,9 @@ struct Alloc {
     frame: u64,
     copies: u32,
     consts: u32,
-    /// Host textures copied as inputs this frame: the execution and place.
-    inputs: HashMap<usize, (u64, String)>,
+    /// Host textures copied as inputs on a command list this frame:
+    /// keyed by `(list_id, host_texture)` so separate lists never alias copies.
+    inputs: HashMap<(u64, usize), (u64, String)>,
     ring: Option<Ring>,
     ring_failed: bool,
     frozen: bool,
@@ -796,6 +797,26 @@ fn crop_box(c: &Config, w: u32, h: u32, block: bool, depth_stencil: bool) -> [u3
     [x, y, bw, bh]
 }
 
+#[inline]
+fn input_key(list_id: u64, host: usize) -> (u64, usize) {
+    (list_id, host)
+}
+
+fn record_input_or_invalidate(
+    inputs: &mut HashMap<(u64, usize), (u64, String)>,
+    role: &str,
+    list_id: u64,
+    host: usize,
+    exec: u64,
+    place: String,
+) {
+    if role == "in" {
+        inputs.insert(input_key(list_id, host), (exec, place));
+    } else {
+        inputs.retain(|&(_, h), _| h != host);
+    }
+}
+
 /// Records a copy of subresource 0 of `tex` (in the layout the list's last
 /// use of it needs, `crate::barriers::read_first`) on `list`, into the
 /// ring or the pool.
@@ -810,6 +831,7 @@ fn texture(
     exec: u64,
     record_frame: u64,
 ) -> TexCopy {
+    let list_id = list.id();
     let host = Arc::as_ptr(tex) as usize;
     // SAFETY: a live texture.
     let d = unsafe { tex.texture.GetDesc() };
@@ -851,7 +873,7 @@ fn texture(
             if asset && let Some(s) = a.assets.get(&(resource, host)) {
                 return Some((s.clone(), true));
             }
-            if role == "in" && let Some(s) = a.inputs.get(&host) {
+            if role == "in" && let Some(s) = a.inputs.get(&input_key(list_id, host)) {
                 return Some((s.clone(), false));
             }
             None
@@ -914,11 +936,7 @@ fn texture(
         })?;
         a.copies += 1;
         // An input is copied again after a watched execution wrote it.
-        if role == "in" {
-            a.inputs.insert(host, (exec, copy.place.clone()));
-        } else {
-            a.inputs.remove(&host);
-        }
+        record_input_or_invalidate(&mut a.inputs, role, list_id, host, exec, copy.place.clone());
         if asset {
             a.assets.insert((resource, host), (exec, copy.place.clone()));
         }
@@ -2077,4 +2095,30 @@ pub(crate) fn line(frames: f64) {
         (QUEUED.load(Relaxed) + waiting) as f64 / f64::from(1 << 20),
         f(at::LOST),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inputs_are_list_scoped_and_invalidated_on_write() {
+        let mut inputs: HashMap<(u64, usize), (u64, String)> = HashMap::new();
+        let (tex_a, tex_b) = (0x1000usize, 0x2000usize);
+
+        record_input_or_invalidate(&mut inputs, "in", 10, tex_a, 1, "cs t0+0 srv".to_owned());
+        assert_eq!(inputs.get(&input_key(10, tex_a)), Some(&(1, "cs t0+0 srv".to_owned())));
+        assert_eq!(inputs.get(&input_key(20, tex_a)), None);
+
+        record_input_or_invalidate(&mut inputs, "in", 20, tex_a, 2, "ps t0+0 srv".to_owned());
+        record_input_or_invalidate(&mut inputs, "in", 10, tex_b, 3, "ps t0+1 srv".to_owned());
+        assert_eq!(inputs.len(), 3);
+        assert_eq!(inputs.get(&input_key(10, tex_a)), Some(&(1, "cs t0+0 srv".to_owned())));
+        assert_eq!(inputs.get(&input_key(20, tex_a)), Some(&(2, "ps t0+0 srv".to_owned())));
+
+        record_input_or_invalidate(&mut inputs, "out", 20, tex_a, 4, "target 0".to_owned());
+        assert_eq!(inputs.get(&input_key(10, tex_a)), None);
+        assert_eq!(inputs.get(&input_key(20, tex_a)), None);
+        assert_eq!(inputs.get(&input_key(10, tex_b)), Some(&(3, "ps t0+1 srv".to_owned())));
+    }
 }
