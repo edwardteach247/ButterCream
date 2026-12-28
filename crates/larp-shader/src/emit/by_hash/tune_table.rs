@@ -263,12 +263,6 @@ const TUNE_MESH_BYTE_EARLY: ShaderTuneVec = ShaderTuneVec {
     ..ShaderTuneVec::EMPTY
 };
 
-const TUNE_NO_HOIST_EMIT: ShaderTuneVec = ShaderTuneVec {
-    licm_mode: Some(LicmMode::Off),
-    d2_deschoist: Some(D2DeschoistMode::HandlesOnly),
-    ..ShaderTuneVec::EMPTY
-};
-
 const TUNE_NO_HOIST_NO_PH: ShaderTuneVec = ShaderTuneVec {
     pressure_hoist: Some(false),
     licm_mode: Some(LicmMode::Off),
