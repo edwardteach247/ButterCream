@@ -941,6 +941,7 @@ mod tests {
         std::thread::scope(|scope| {
             for _ in 0..8 {
                 let names = &names;
+                let pid_prefix = pid_prefix.as_str();
                 scope.spawn(move || {
                     for _ in 0..16 {
                         let name = tempfile_in(dir)
@@ -948,7 +949,7 @@ mod tests {
                             .unwrap()
                             .to_string_lossy()
                             .into_owned();
-                        assert!(name.starts_with(&pid_prefix), "unexpected temp name: {name}");
+                        assert!(name.starts_with(pid_prefix), "unexpected temp name: {name}");
                         assert!(
                             names.lock().unwrap().insert(name.clone()),
                             "duplicate temp name: {name}"
