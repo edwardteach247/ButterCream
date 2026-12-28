@@ -1025,7 +1025,7 @@ fn report(event: ModEvent) {
                 larp_loader::set_viper_compat(true);
                 if larp_loader::viper_compat_active() {
                     tracing::info!(
-                        "mods: VIper (viper_asi.dll) loaded — surgical compatibility active (6 recomp detours + 6 TLS sites deferred; set VIPER_OFF=1 or LARP_VIPER_COMPAT=0 to disable)"
+                        "mods: VIper (viper_asi.dll) loaded — surgical compatibility active (6 recomp detours + VIper TLS signature sites thunked; set VIPER_OFF=1 or LARP_VIPER_COMPAT=0 to disable)"
                     );
                 }
             }

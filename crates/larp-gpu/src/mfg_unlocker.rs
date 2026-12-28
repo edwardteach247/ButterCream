@@ -31,6 +31,8 @@ const SETTINGS: &str = "RTX40MFG-UI.ini";
 enum Start {
     /// Turned off (F10, MFG Unlocker).
     Off,
+    /// Refused on Blackwell (RTX 50), which already has native MFG.
+    Blackwell,
     /// Not in `bin\mfg`.
     Missing(PathBuf),
     Loaded(PathBuf),
@@ -91,6 +93,13 @@ pub fn start(on: Option<bool>) {
             tracing::warn!("MFG Unlocker: opted in, but {DLL} was not found (checked: {checked}); running without it");
             return Start::Missing(at);
         };
+        if primary_gpu_is_blackwell() {
+            tracing::warn!(
+                dll = %dll.display(),
+                "MFG Unlocker (external) not loaded: Blackwell (RTX 50) already has native MFG; built-in unlocker remains available"
+            );
+            return Start::Blackwell;
+        }
         if let Some(dir) = exe_dir() {
             menu_key(&dir.join(SETTINGS));
         }
@@ -133,6 +142,7 @@ fn now_status() -> String {
     match START.get() {
         None => String::new(),
         Some(Start::Off) => "Off: not loaded in this run (opt-in via F10 or LARP_MFG_UNLOCKER=1).".to_owned(),
+        Some(Start::Blackwell) => "Skipped: RTX 50 (Blackwell) already has native multi frame generation.".to_owned(),
         Some(Start::Missing(at)) => format!(
             "Not there: put MFGUnlocker.dll from its releases (github.com/dashdogy/MFG-Unlocker) at {}, then start again.",
             at.display()
@@ -154,10 +164,63 @@ fn exe_dir() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.to_owned())
 }
 
+/// Probes DXGI before D3D12 device creation to mirror `apps/larp/src/mods.rs`'s
+/// Blackwell refusal when `mfg_unlocker::start` / `ensure_started` runs directly.
+fn primary_gpu_is_blackwell() -> bool {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+
+    // SAFETY: standard read-only DXGI adapter enumeration.
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return false;
+    };
+    let wanted = std::env::var("LARP_D3D12_ADAPTER")
+        .or_else(|_| std::env::var("LARP_ADAPTER"))
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    let wanted_index = wanted.as_deref().and_then(|s| s.parse::<u32>().ok());
+    let wanted_sub = wanted
+        .as_deref()
+        .filter(|s| s.parse::<u32>().is_err())
+        .map(str::to_ascii_lowercase);
+    let mut best: Option<(u64, bool)> = None;
+    for index in 0..32u32 {
+        // SAFETY: `factory` is a valid `IDXGIFactory1`.
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
+            break;
+        };
+        // SAFETY: `adapter` is a valid `IDXGIAdapter1`.
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+            continue;
+        }
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end]);
+        let blackwell = desc.VendorId == crate::vendor::NVIDIA
+            && crate::vendor::classify_nvidia(&name, desc.DeviceId) == crate::vendor::NvidiaArch::Blackwell;
+        if wanted_index == Some(index) {
+            return blackwell;
+        }
+        if wanted_sub.as_deref().is_some_and(|sub| name.to_ascii_lowercase().contains(sub)) {
+            return blackwell;
+        }
+        let vram = desc.DedicatedVideoMemory as u64;
+        if best.is_none_or(|(best_vram, _)| vram > best_vram) {
+            best = Some((vram, blackwell));
+        }
+    }
+    best.is_some_and(|(_, blackwell)| blackwell)
+}
+
 /// `mfg\MFGUnlocker.dll` beside the executable (or `bin\mfg\MFGUnlocker.dll`
-/// when `exe_dir` is the game root, or `..\mfg\MFGUnlocker.dll` for `bin\tracy`).
+/// when `exe_dir` is not already `bin`, or `..\mfg\MFGUnlocker.dll` for `bin\tracy`).
 fn candidate_paths(dir: &Path) -> Vec<PathBuf> {
-    let mut paths = vec![dir.join("mfg").join(DLL), dir.join("bin").join("mfg").join(DLL)];
+    let mut paths = vec![dir.join("mfg").join(DLL)];
+    if !dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin")) {
+        paths.push(dir.join("bin").join("mfg").join(DLL));
+    }
     if let Some(up) = dir.parent() {
         paths.push(up.join("mfg").join(DLL));
     }
@@ -244,7 +307,9 @@ fn with_menu_key(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::with_menu_key;
+    use std::path::{Path, PathBuf};
+
+    use super::{candidate_paths, with_menu_key};
 
     #[test]
     fn menu_key_added_once() {
@@ -255,5 +320,30 @@ mod tests {
         );
         assert_eq!(with_menu_key("[Overlay]\r\nToggleKey = 45\r\n"), None);
         assert!(with_menu_key("[Keybinds]\r\nToggleKey=8\r\n").unwrap().ends_with("[Overlay]\r\nToggleKey=118\r\n"));
+    }
+
+    #[test]
+    fn candidate_paths_skip_duplicate_bin_mfg() {
+        let bin_paths = candidate_paths(Path::new(r"C:\x\bin"));
+        assert!(
+            !bin_paths
+                .iter()
+                .any(|p| p.to_string_lossy().to_ascii_lowercase().contains(r"bin\bin\mfg")),
+            "unexpected duplicate bin\\bin\\mfg in {bin_paths:?}"
+        );
+        assert!(bin_paths.contains(&PathBuf::from(r"C:\x\bin\mfg\MFGUnlocker.dll")));
+        assert!(bin_paths.contains(&PathBuf::from(r"C:\x\mfg\MFGUnlocker.dll")));
+
+        let bin_upper = candidate_paths(Path::new(r"C:\x\BIN"));
+        assert!(
+            !bin_upper
+                .iter()
+                .any(|p| p.to_string_lossy().to_ascii_lowercase().contains(r"bin\bin\mfg")),
+            "unexpected duplicate bin\\bin\\mfg in {bin_upper:?}"
+        );
+
+        let root_paths = candidate_paths(Path::new(r"C:\x"));
+        assert!(root_paths.contains(&PathBuf::from(r"C:\x\bin\mfg\MFGUnlocker.dll")));
+        assert!(root_paths.contains(&PathBuf::from(r"C:\x\mfg\MFGUnlocker.dll")));
     }
 }

@@ -274,16 +274,16 @@ fn sync_live_prompts(pad_kind: ConnectedPad) {
     let effective = padfile::pad_kind_override().unwrap_or(pad_kind);
     let mode = mouse::controls_mode();
     let auto_live = mode == mouse::ControlsMode::Auto && padfile::pad_kind_override().is_none();
-    let style = if auto_live {
+    let (style, reason) = if auto_live {
         match last_input() {
-            LastInput::KeyboardMouse => larp_game::prompts::Style::KeyCaps,
-            LastInput::PlayStationPad => larp_game::prompts::Style::PlayStation,
-            LastInput::NintendoPad => larp_game::prompts::Style::Nintendo,
-            LastInput::Pad => effective.prompt_style(mouse::ControlsMode::Pad),
-            LastInput::None => effective.prompt_style(mode),
+            LastInput::KeyboardMouse => (larp_game::prompts::Style::KeyCaps, "kb_mouse"),
+            LastInput::PlayStationPad => (larp_game::prompts::Style::PlayStation, "pad_input"),
+            LastInput::NintendoPad => (larp_game::prompts::Style::Nintendo, "pad_input"),
+            LastInput::Pad => (effective.prompt_style(mouse::ControlsMode::Pad), "pad_input"),
+            LastInput::None => (effective.prompt_style(mode), "hotplug"),
         }
     } else {
-        effective.prompt_style(mode)
+        (effective.prompt_style(mode), "hotplug")
     };
     let raw = match style {
         larp_game::prompts::Style::Xbox => 0,
@@ -311,9 +311,9 @@ fn sync_live_prompts(pad_kind: ConnectedPad) {
         return;
     }
     #[cfg(windows)]
-    larp_game::prompts::hook::set_auto_style(style);
+    larp_game::prompts::hook::set_auto_style_with_reason(style, reason);
     #[cfg(not(windows))]
-    let _ = style;
+    let _ = (style, reason);
 }
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
@@ -2480,11 +2480,12 @@ impl Hub {
             #[cfg(windows)]
             pad_cursor::on_controller_gesture();
             menumouse::on_pad_activity();
-        } else if !keys.is_empty() {
-            note_kb_mouse();
         }
-        sync_live_prompts(pad_kind);
         let keys = keyhold::filter(keys);
+        let pre_hotkey_len = keys.len();
+        let panel_vk = panel_key_vk();
+        let menu_vk = menu_key_vk();
+        let f9_held = keys.iter().any(|k| k.virtual_key == panel_vk);
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
@@ -2492,6 +2493,16 @@ impl Hub {
         // then apply button swap permutation + deadzone + mask host-only `GUIDE` ONLY for the title!
         padcfg::set_menu_raw(pads.iter().flatten().fold(0u32, |b, p| b | p.buttons));
         let (menu_taken, pads, keys) = menu_input(pads, keys);
+        let consumed_hotkey = keys.len() < pre_hotkey_len;
+        if !pad_active
+            && !menu_taken
+            && has_gameplay_kb_input(&keys, consumed_hotkey, f9_held, panel_vk, menu_vk, |vk| {
+                viper_chord::is_synthetic_vk(vk, Instant::now())
+            })
+        {
+            note_kb_mouse();
+        }
+        sync_live_prompts(pad_kind);
         let mut pads = padcfg::apply(pads);
         for pad in pads.iter_mut().flatten() {
             pad.buttons &= TITLE_BUTTONS;
@@ -3360,9 +3371,35 @@ mod viper_chord {
     // 120 ms spans multiple frames even at 10-20 FPS or shader hitches so VIper's
     // GetAsyncKeyState poll reliably observes the synthetic menu key tap on non-XInput pads.
     const KEYUP_HOLD: Duration = Duration::from_millis(120);
+    #[cfg(windows)]
+    // Extra window after keyup so a trailing poll frame never flips pad prompts to KB/M.
+    const SYNTHETIC_PROMPT_GRACE: Duration = Duration::from_millis(200);
 
     #[cfg(windows)]
     static PENDING_KEYUP: std::sync::Mutex<Option<(MenuKey, Instant)>> = std::sync::Mutex::new(None);
+    #[cfg(windows)]
+    static SYNTHETIC_KEY_WINDOW: std::sync::Mutex<Option<(MenuKey, Instant)>> = std::sync::Mutex::new(None);
+
+    #[cfg(windows)]
+    pub(super) fn is_synthetic_vk(vk: u8, now: Instant) -> bool {
+        let mut slot = SYNTHETIC_KEY_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((key, until)) = *slot else {
+            return false;
+        };
+        if now >= until {
+            *slot = None;
+            return false;
+        }
+        u16::from(vk) == key.vk
+            || (key.ctrl && matches!(vk, 0x11 | 0xA2 | 0xA3))
+            || (key.shift && matches!(vk, 0x10 | 0xA0 | 0xA1))
+            || (key.alt && matches!(vk, 0x12 | 0xA4 | 0xA5))
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn is_synthetic_vk(_vk: u8, _now: Instant) -> bool {
+        false
+    }
 
     #[cfg(windows)]
     fn xinput_has_start_select() -> bool {
@@ -3483,6 +3520,8 @@ mod viper_chord {
         }
         *slot = Some((key, now + KEYUP_HOLD));
         drop(slot);
+        *SYNTHETIC_KEY_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((key, now + KEYUP_HOLD + SYNTHETIC_PROMPT_GRACE));
         tracing::info!(
             vk = key.vk,
             hold_ms = KEYUP_HOLD.as_millis() as u64,
@@ -4877,6 +4916,35 @@ mod w11_switch_tests {
     }
 }
 
+fn is_modifier_vk(vk: u8) -> bool {
+    matches!(vk, 0x10..=0x12 | 0xA0..=0xA5)
+}
+
+fn is_host_hotkey_vk(vk: u8, panel_vk: u8, menu_vk: u8) -> bool {
+    vk == 0x7B || vk == panel_vk || vk == menu_vk
+}
+
+/// Returns `true` only when post-hotkey keys contain real gameplay keyboard input
+/// that should switch `LARP_PROMPTS=auto` to KB/M glyphs.
+fn has_gameplay_kb_input(
+    keys_after_hotkeys: &[KeyState],
+    consumed_hotkey: bool,
+    f9_held: bool,
+    panel_vk: u8,
+    menu_vk: u8,
+    viper_synthetic: impl Fn(u8) -> bool,
+) -> bool {
+    if f9_held || keys_after_hotkeys.is_empty() {
+        return false;
+    }
+    keys_after_hotkeys.iter().any(|k| {
+        let vk = k.virtual_key;
+        !is_host_hotkey_vk(vk, panel_vk, menu_vk)
+            && !viper_synthetic(vk)
+            && !(consumed_hotkey && is_modifier_vk(vk))
+    })
+}
+
 /// Computes `gameinput: poll` sleep cadence (`CR-9`): keeps full `base` cadence
 /// (500 Hz default) while focused or freshly unfocused, and backs off gently
 /// only after sustained unfocused idle so background CPU drops without adding
@@ -4984,5 +5052,31 @@ mod wl_e4_tests {
         assert_eq!(st.step(true, 1400), (false, true)); // >=400 ms hold -> MENU once
         assert_eq!(st.step(true, 1600), (false, false));
         assert_eq!(st.step(false, 1700), (false, false)); // release after hold -> no VIEW tap
+    }
+
+    #[test]
+    fn host_hotkeys_do_not_trigger_kb_mouse_prompt_switch() {
+        use super::{KeyState, has_gameplay_kb_input};
+        let key = |vk: u8| KeyState { scan_code: 0, code_point: 0, virtual_key: vk, dead_key: false };
+        let (f9, f10, f12) = (0x78u8, 0x79u8, 0x7Bu8);
+
+        // Unconsumed host-only hotkeys and empty post-filter lists never flip prompts.
+        assert!(!has_gameplay_kb_input(&[], true, false, f9, f10, |_| false));
+        assert!(!has_gameplay_kb_input(&[key(f12)], false, false, f9, f10, |_| false));
+        assert!(!has_gameplay_kb_input(&[key(f9)], false, false, f9, f10, |_| false));
+        assert!(!has_gameplay_kb_input(&[key(f10)], false, false, f9, f10, |_| false));
+        // F9 overlay chords (e.g. F9 + ArrowRight) never flip prompts.
+        assert!(!has_gameplay_kb_input(&[key(0x27)], true, true, f9, f10, |_| false));
+        // Leftover modifier after consuming Ctrl+F12 / Shift+2 / Shift+F11 never flips prompts.
+        assert!(!has_gameplay_kb_input(&[key(0xA2)], true, false, f9, f10, |_| false));
+        assert!(!has_gameplay_kb_input(&[key(0xA0)], true, false, f9, f10, |_| false));
+        // Synthetic VIper Start+Select key tap never flips prompts.
+        assert!(!has_gameplay_kb_input(&[key(0x73)], false, false, f9, f10, |vk| vk == 0x73));
+
+        // Real gameplay keys (W, plain sprint LShift, or W held during F12) still switch immediately.
+        assert!(has_gameplay_kb_input(&[key(b'W')], false, false, f9, f10, |_| false));
+        assert!(has_gameplay_kb_input(&[key(0xA0)], false, false, f9, f10, |_| false));
+        assert!(has_gameplay_kb_input(&[key(b'W')], true, false, f9, f10, |_| false));
+        assert!(has_gameplay_kb_input(&[key(0x73)], false, false, f9, f10, |_| false));
     }
 }

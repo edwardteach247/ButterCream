@@ -689,7 +689,7 @@ fn find_shape_tag_locations(movie: &[u8]) -> HashMap<u16, gfx::ShapeTagLocation>
                 gfx::ShapeTagLocation {
                     id,
                     tag_offset: at as i32,
-                    tag_length: (data + len - at) as i32,
+                    tag_length: len as i32,
                     tag_data_offset: data as i32,
                 },
             );
@@ -2030,5 +2030,74 @@ mod tests {
             store.snapshot_for(PromptContext::OnFoot),
             Some(vec![(PadControl::A, vec![0x10])])
         );
+    }
+
+    #[test]
+    fn find_shape_tag_locations_matches_replace_and_append_shapes_short_and_long() {
+        use super::{Movie, find_shape_tag_locations, fixtures, gfx};
+
+        let short_shape = gfx::shape(1, [0xFF; 4], &[]).unwrap();
+        let long_edges: Vec<Edge> = (1..=32)
+            .map(|i| Edge::Line(Point { x: i * 100, y: if i % 2 == 0 { 0 } else { 200 } }))
+            .chain([Edge::Line(Point { x: 0, y: 0 })])
+            .collect();
+        let long_shape = gfx::shape(
+            2,
+            [0xF4, 0xC9, 0x7A, 0xFF],
+            &[Contour { start: Point { x: 0, y: 0 }, edges: long_edges }],
+        )
+        .unwrap();
+        assert!(short_shape.bytes().len() < 63, "short shape must be < 63 bytes");
+        assert!(long_shape.bytes().len() >= 63, "long shape must be >= 63 bytes");
+
+        // Build a mixed SWF movie: short 2-byte header for shape 1, long 6-byte header for shape 2.
+        let mut mixed = b"GFX\x0b\0\0\0\0\0\0\x1e\x01\0".to_vec();
+        let short_off = mixed.len();
+        mixed.extend(((fixtures::DEFINE_SHAPE_3 << 6) | short_shape.bytes().len() as u16).to_le_bytes());
+        mixed.extend(short_shape.bytes());
+        let long_off = mixed.len();
+        mixed.extend(fixtures::tag(fixtures::DEFINE_SHAPE_3, long_shape.bytes()));
+        mixed.extend(fixtures::tag(fixtures::SHOW_FRAME, &[]));
+        mixed.extend(fixtures::tag(fixtures::END, &[]));
+        let total = u32::try_from(mixed.len()).unwrap().to_le_bytes();
+        mixed[4..8].copy_from_slice(&total);
+
+        let mixed_locs = find_shape_tag_locations(&mixed);
+        let s_loc = mixed_locs[&1];
+        assert_eq!(s_loc.tag_offset, short_off as i32);
+        assert_eq!(s_loc.tag_data_offset, (short_off + 2) as i32);
+        assert_eq!(s_loc.tag_length, short_shape.bytes().len() as i32);
+        assert_eq!(
+            &mixed[s_loc.tag_data_offset as usize..(s_loc.tag_data_offset + s_loc.tag_length) as usize],
+            short_shape.bytes()
+        );
+        let l_loc = mixed_locs[&2];
+        assert_eq!(l_loc.tag_offset, long_off as i32);
+        assert_eq!(l_loc.tag_data_offset, (long_off + 6) as i32);
+        assert_eq!(l_loc.tag_length, long_shape.bytes().len() as i32);
+        assert_eq!(
+            &mixed[l_loc.tag_data_offset as usize..(l_loc.tag_data_offset + l_loc.tag_length) as usize],
+            long_shape.bytes()
+        );
+
+        // Compare directly against Movie::replace_and_append_shapes() for both short & long payloads.
+        let parsed = Movie::parse(&mixed).unwrap();
+        let (rebuilt, expected_locs) = parsed
+            .replace_and_append_shapes(&[short_shape.clone(), long_shape.clone()], &[])
+            .unwrap();
+        let found = find_shape_tag_locations(&rebuilt);
+        assert_eq!(expected_locs.len(), 2);
+        for expected in expected_locs {
+            let actual = found[&expected.id];
+            assert_eq!(actual, expected);
+            let data = actual.tag_data_offset as usize;
+            let len = actual.tag_length as usize;
+            let expected_bytes = if expected.id == 1 {
+                short_shape.bytes()
+            } else {
+                long_shape.bytes()
+            };
+            assert_eq!(&rebuilt[data..data + len], expected_bytes);
+        }
     }
 }

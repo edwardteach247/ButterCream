@@ -1044,6 +1044,28 @@ fn keep_pending_barriers(mut pending: Box<crate::barriers::PendingBarriers>) {
     }
 }
 
+const IDLE_RESOLVED_MAX: usize = 256;
+static IDLE_RESOLVED: std::sync::Mutex<Vec<Box<crate::barriers::ResolvedPendingBarriers>>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[inline]
+fn take_resolved_barriers() -> Box<crate::barriers::ResolvedPendingBarriers> {
+    IDLE_RESOLVED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .unwrap_or_default()
+}
+
+#[inline]
+fn keep_resolved_barriers(mut resolved: Box<crate::barriers::ResolvedPendingBarriers>) {
+    resolved.clear();
+    let mut pool = IDLE_RESOLVED.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < IDLE_RESOLVED_MAX {
+        pool.push(resolved);
+    }
+}
+
 #[inline(always)]
 fn has_pending_barriers(list: &List) -> bool {
     list.pending_barriers.as_ref().is_some_and(|p| !p.is_empty())
@@ -1387,9 +1409,11 @@ impl Detached {
         };
         let prof = crate::hitch::enabled();
         let t0 = prof.then(std::time::Instant::now);
-        let Some((resolved, batches, side_effects)) =
-            crate::barriers::resolve_pending_barriers(&pb.pending)
+        let mut resolved = take_resolved_barriers();
+        let Some((batches, side_effects)) =
+            crate::barriers::resolve_pending_barriers_into(&pb.pending, &mut resolved)
         else {
+            keep_resolved_barriers(resolved);
             if let Some(t) = t0 {
                 crate::barriers::note_virt_try_fail(t.elapsed().as_micros() as u64);
             }
@@ -1400,7 +1424,7 @@ impl Detached {
         }
         let old = std::mem::replace(
             &mut self.inner,
-            DetachedHost::ResolvedBarriers(Box::new(resolved)),
+            DetachedHost::ResolvedBarriers(resolved),
         );
         if let DetachedHost::Barriers(pb) = old {
             if let DetachedHost::ResolvedBarriers(ref mut rb) = self.inner {
@@ -2421,12 +2445,13 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                         keep_pending_barriers(pb.pending);
                         continue;
                     }
-                    DetachedHost::ResolvedBarriers(_) => {
+                    DetachedHost::ResolvedBarriers(rb) => {
                         if let Some(mut state) = _state {
                             state.clear();
                             keep_spare_state(state);
                         }
                         drop(_uploads);
+                        keep_resolved_barriers(rb);
                         continue;
                     }
                     DetachedHost::Pending(_) => continue,
@@ -2559,7 +2584,7 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                     keep_pending_barriers(pb.pending);
                     continue;
                 }
-                DetachedHost::ResolvedBarriers(_) => {
+                DetachedHost::ResolvedBarriers(rb) => {
                     if let Some(mut state) = _state {
                         state.clear_into(&mut reap);
                         let bytes = state.retained_bytes_cached();
@@ -2568,6 +2593,7 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                     if !_uploads.is_empty() {
                         dropped_uploads.extend(_uploads);
                     }
+                    keep_resolved_barriers(rb);
                     continue;
                 }
                 DetachedHost::Pending(_) => continue,

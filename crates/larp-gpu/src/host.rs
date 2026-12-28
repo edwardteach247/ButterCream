@@ -12163,15 +12163,14 @@ fn twin_copy_indices(sub: [u32; 6], mips: u32, slices: u32) -> Vec<u32> {
         .collect()
 }
 
-fn record_twin_copy(
-    host_list: &HostList,
+pub(crate) fn record_twin_copy_on(
+    list: &ID3D12GraphicsCommandList,
+    list7: &ID3D12GraphicsCommandList7,
     depth: &crate::resource::HostTexture,
     twin: &crate::resource::Twin,
     sub: [u32; 6],
     colour: bool,
 ) -> bool {
-    let list = &host_list.list;
-    let list7 = &host_list.list7;
     let whole = is_all_subresources(sub);
     let [mips, slices, _] = depth.shape();
     let depth = &depth.texture;
@@ -34218,7 +34217,7 @@ impl HostList {
         } else {
             sub
         };
-        let copied = record_twin_copy(self, depth, twin, sub, colour);
+        let copied = record_twin_copy_on(&self.list, &self.list7, depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
         if copied && sync.is_some() {
             self.cold_lock().synced_twin = sync;
