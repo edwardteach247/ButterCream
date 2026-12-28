@@ -11,10 +11,12 @@
       "load_vec_span": 0
     },
     "5e3dd99e0f067aee": {
+      "pressure_hoist": false,
       "licm_mode": "Off",
       "d2_deschoist": "HandlesOnly"
     },
     "7842e2ce8ccd9280": {
+      "pressure_hoist": false,
       "licm_mode": "Off",
       "d2_deschoist": "HandlesOnly"
     },
@@ -389,6 +391,16 @@
       "d2_deschoist": "HandlesOnly"
     },
     "5a51983c7d66607b": {
+      "pressure_hoist": false,
+      "licm_mode": "Off",
+      "d2_deschoist": "HandlesOnly"
+    },
+    "6a17862db2c70793": {
+      "pressure_hoist": false,
+      "licm_mode": "Off",
+      "d2_deschoist": "HandlesOnly"
+    },
+    "915ed81ea580a276": {
       "pressure_hoist": false,
       "licm_mode": "Off",
       "d2_deschoist": "HandlesOnly"
