@@ -1206,6 +1206,10 @@ static COMPACT_BACKOFF_SKIPS: AtomicU64 = AtomicU64::new(0);
 static COMPACT_REFUSAL_STREAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Excess VRAM bytes to trim off idle spare heaps (0 = no trim requested).
 static TRIM_EXCESS: AtomicU64 = AtomicU64::new(0);
+/// One-shot eviction-recovery pass queued when PDH saw `>= 192 MiB` evicted
+/// to shared RAM and local VRAM headroom held positive for `>= 10 s`.
+static EVICTION_RECOVERY_PENDING: AtomicBool = AtomicBool::new(false);
+static EVICTION_RECOVERY_PASSES: AtomicU64 = AtomicU64::new(0);
 /// True while at least one known bucket is below its spare target (fast-path
 /// gate for `notify_headroom` so steady-state frames take zero locks).
 static SPARE_NEEDED: AtomicBool = AtomicBool::new(false);
@@ -1811,10 +1815,57 @@ pub(crate) fn maybe_trim_to_adaptive() {
     }
 }
 
+/// Lock-free peek indicating whether a one-shot PDH eviction-recovery compaction
+/// pass is waiting to run on `larp-mip-compaction`.
+#[inline]
+pub(crate) fn eviction_recovery_pending() -> bool {
+    EVICTION_RECOVERY_PENDING.load(Ordering::Relaxed)
+}
+
+/// Consumes the one-shot PDH eviction-recovery compaction pass once the
+/// `larp-mip-compaction` worker slot is free.
+#[inline]
+pub(crate) fn take_eviction_recovery_pending() -> bool {
+    if !EVICTION_RECOVERY_PENDING.load(Ordering::Relaxed) {
+        return false;
+    }
+    EVICTION_RECOVERY_PENDING.swap(false, Ordering::AcqRel)
+}
+
+/// Consumes a one-shot PDH eviction-recovery pulse (`cardmem::take_eviction_recovery_due`)
+/// and schedules one non-blocking off-thread recovery pass:
+/// - wakes `larp-mip-compaction` to migrate one sparse streamed-texture heap into
+///   denser resident memory (`EVICTION_RECOVERY_PENDING` + `wake_compaction()`), and
+/// - trims up to one idle spare heap off-thread on `larp-texheap-warm` when any
+///   reclaimable spare exists above protected floors.
+///
+/// Never blocks the render thread and never calls PDH on the render thread.
+fn maybe_recover_evicted_vram() -> bool {
+    if !crate::cardmem::take_eviction_recovery_due() {
+        return false;
+    }
+    let outside_mib = crate::cardmem::shared_outside_bytes() >> 20;
+    let pass = EVICTION_RECOVERY_PASSES.fetch_add(1, Ordering::Relaxed) + 1;
+    tracing::info!(
+        outside_mib,
+        pass,
+        "card memory: triggering VRAM eviction recovery pass (PDH outside_mib)"
+    );
+    EVICTION_RECOVERY_PENDING.store(true, Ordering::Release);
+    wake_compaction();
+    if SPARE_BYTES.load(Ordering::Relaxed) > 0 {
+        request_trim(block_size());
+    }
+    true
+}
+
 /// Called from `cardmem::look()` when VRAM headroom opens back up below
 /// `target() - block_size() - margin` so trimmed spares refill proactively
 /// *before* the next streaming burst rather than waiting for a synchronous miss.
 pub(crate) fn notify_headroom() {
+    if maybe_recover_evicted_vram() {
+        return;
+    }
     let now_ms = crate::host::now_ms();
     if trim_cooldown_enabled() {
         try_reset_trim_cooldown(now_ms, crate::cardmem::cached_figures());
@@ -5729,5 +5780,37 @@ mod tests {
         // Cold non-RT/DS spares (>= 15 s idle) demote to LOW whether focused or unfocused.
         assert!(should_demote_spare_cold(10_000, 10_000 + SPARE_IDLE_REAP_MS, true, false));
         assert!(should_demote_spare_cold(10_000, 10_000 + SPARE_IDLE_REAP_MS, false, false));
+    }
+
+    #[test]
+    fn eviction_recovery_consumes_pdh_pulse_once_and_queues_off_thread_pass() {
+        use super::{
+            EVICTION_RECOVERY_PASSES, eviction_recovery_pending, notify_headroom,
+            take_eviction_recovery_pending,
+        };
+        use std::sync::atomic::Ordering;
+
+        let _ = crate::cardmem::take_eviction_recovery_due();
+        let _ = take_eviction_recovery_pending();
+        let before = EVICTION_RECOVERY_PASSES.load(Ordering::Relaxed);
+
+        // No pulse armed -> no recovery pass queued.
+        notify_headroom();
+        assert_eq!(EVICTION_RECOVERY_PASSES.load(Ordering::Relaxed), before);
+        assert!(!eviction_recovery_pending());
+
+        // Arm one PDH pulse -> consumed exactly once, queues one off-thread pass.
+        crate::cardmem::arm_eviction_recovery_for_test(256 << 20);
+        notify_headroom();
+        assert!(!crate::cardmem::take_eviction_recovery_due());
+        assert_eq!(EVICTION_RECOVERY_PASSES.load(Ordering::Relaxed), before + 1);
+        assert!(eviction_recovery_pending());
+        assert!(take_eviction_recovery_pending());
+        assert!(!take_eviction_recovery_pending());
+
+        // Second tick without a fresh PDH pulse stays quiet.
+        notify_headroom();
+        assert_eq!(EVICTION_RECOVERY_PASSES.load(Ordering::Relaxed), before + 1);
+        assert!(!eviction_recovery_pending());
     }
 }

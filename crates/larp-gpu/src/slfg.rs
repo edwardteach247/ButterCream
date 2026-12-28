@@ -2591,7 +2591,6 @@ pub(crate) fn release_fg_resources() {
 /// Final Streamline shutdown phase (`37-legend b4a0ef21`): caller must run this
 /// AFTER GPU drain, `release_fg_resources()`, and NGX `Shutdown1` (and after
 /// Streamline's proxy swap chain is dropped) to avoid `0xbad00004` on exit.
-#[allow(dead_code)]
 pub(crate) fn finish_shutdown() {
     if SHUTDOWN_DONE.swap(true, AcqRel) {
         return;

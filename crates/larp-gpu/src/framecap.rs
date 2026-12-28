@@ -110,6 +110,36 @@ fn smooth_asked() -> bool {
     })
 }
 
+/// Minimum interval between two pictures before the world is entered (the
+/// loading screen and menu): they have next to nothing to draw and otherwise
+/// run at 600-970 FPS, burning a core in `Present` and risking races with
+/// driver pipeline creation (`80-vcrr 97a40c1`).
+const LOADING_FRAME: Duration = Duration::from_millis(8);
+
+/// How long the next picture of the loading screen waits, `since` after the last one.
+#[inline]
+fn loading_wait(since: Duration) -> Option<Duration> {
+    LOADING_FRAME.checked_sub(since).filter(|left| !left.is_zero())
+}
+
+/// Holds the calling thread, about to present, to [`LOADING_FRAME`] (125 fps)
+/// strictly before the first 3D world frame (`world_frames_drawn() == 0`).
+/// Single relaxed load and immediate return once in-world or in `NullExec`.
+pub(crate) fn pace_loading() {
+    if crate::hitch::world_frames_drawn() != 0 || crate::draw::is_null_exec() {
+        return;
+    }
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let wait = {
+        let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        last.and_then(|at| loading_wait(at.elapsed()))
+    };
+    if let Some(left) = wait {
+        std::thread::sleep(left);
+    }
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
+
 fn shown_each() -> u32 {
     if crate::slfg::live() {
         crate::slfg::shown_per_frame()
@@ -363,6 +393,17 @@ fn sleep_until_hires(due: Instant, now: Instant) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_loading_screen_waits_out_the_rest_of_its_frame_and_no_more() {
+        assert_eq!(loading_wait(Duration::ZERO), Some(LOADING_FRAME));
+        assert_eq!(
+            loading_wait(Duration::from_millis(3)),
+            Some(LOADING_FRAME - Duration::from_millis(3))
+        );
+        assert_eq!(loading_wait(LOADING_FRAME), None);
+        assert_eq!(loading_wait(Duration::from_secs(1)), None);
+    }
 
     #[test]
     fn auto_is_just_under_the_refresh() {

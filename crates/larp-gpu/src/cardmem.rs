@@ -232,12 +232,20 @@ pub(crate) fn shared_outside_bytes() -> u64 {
 /// Consumes the lock-free eviction recovery signal armed when `outside >= 192 MiB`
 /// and local VRAM headroom (`budget - usage`) held positive for `>= 10 s`.
 ///
-/// Wave 8.12B hook: poll from `texheap.rs` / `mips.rs` housekeeping to migrate
-/// streamed texture heaps 1 kind at a time into fresh resident heaps.
-#[allow(dead_code)]
+/// Polled from `texheap::notify_headroom()` to trigger one non-blocking off-thread
+/// eviction recovery pass (spare trim + single-heap streamed-texture migration).
 #[inline]
 pub(crate) fn take_eviction_recovery_due() -> bool {
+    if !EVICTION_RECOVERY_DUE.load(Relaxed) {
+        return false;
+    }
     EVICTION_RECOVERY_DUE.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+#[cfg(test)]
+pub(crate) fn arm_eviction_recovery_for_test(outside_bytes: u64) {
+    SHARED_OUTSIDE_BYTES.store(outside_bytes, Relaxed);
+    EVICTION_RECOVERY_DUE.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Tracks Windows-evicted shared memory (`PDH \Shared Usage - DXGI non-local - min_baseline`)

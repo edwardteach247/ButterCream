@@ -1245,6 +1245,10 @@ fn observe_cpu_bound_from_latency(stats: &Latency) {
         && gpu_avg_ms > 0.0
     {
         present_pacer::note_hw_gpu_us((gpu_avg_ms * 1000.0) as u64);
+        crate::heapfeed::space::note_gpu_frame_ms(
+            gpu_avg_ms,
+            crate::hdr::world_drawn_for().is_some(),
+        );
     }
     if !cpu_sleep_auto_enabled() {
         return;

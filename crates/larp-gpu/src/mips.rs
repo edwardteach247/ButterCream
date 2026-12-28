@@ -6535,14 +6535,16 @@ fn check_compaction(mut timings: Option<&mut SubmissionTimings>) {
     let in_flight_now = COMPACT_IN_FLIGHT.load(Ordering::Acquire) != 0;
     let frame = crate::frame::current();
     let mode = compact_mode();
+    let recovery_armed = crate::texheap::eviction_recovery_pending();
     let card_over = if mode == 2 {
         figures.is_some_and(|(used, target)| used > target)
-    } else {
-        let Some(over) = crate::texheap::compaction_pressure_for(figures, budget) else {
-            drop(ready_stale);
-            return;
-        };
+    } else if let Some(over) = crate::texheap::compaction_pressure_for(figures, budget) {
         over
+    } else if recovery_armed {
+        false
+    } else {
+        drop(ready_stale);
+        return;
     };
     let Ok(mut gate) = GATE.try_lock() else {
         drop(ready_stale);
@@ -6596,7 +6598,8 @@ fn check_compaction(mut timings: Option<&mut SubmissionTimings>) {
         }
         return;
     }
-    if !gate.ready(frame, crate::host::finished(), card_over) {
+    let recovery_pass = crate::texheap::take_eviction_recovery_pending();
+    if !recovery_pass && !gate.ready(frame, crate::host::finished(), card_over) {
         if backoff_on && gate.refusal_streak() > 0 && frame < gate.retry_at() {
             crate::texheap::record_compact_backoff_skip(
                 gate.refusal_streak(),
@@ -6619,17 +6622,21 @@ fn check_compaction(mut timings: Option<&mut SubmissionTimings>) {
     }
     let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
     let occupied = crate::texheap::compaction_occupied_bytes(pooled, taken, crate::texheap::empty_spare_bytes());
-    if !crate::texheap::compaction_wanted_for(
-        occupied,
-        taken,
-        crate::texheap::block_size(),
-        card_over,
-        ultra_low_vram,
-    ) {
+    if !recovery_pass
+        && !crate::texheap::compaction_wanted_for(
+            occupied,
+            taken,
+            crate::texheap::block_size(),
+            card_over,
+            ultra_low_vram,
+        )
+    {
         return;
     }
     let t_sparse_start = timings.as_ref().map(|_| std::time::Instant::now());
-    let Some((sparse, free)) = crate::texheap::sparse(sparse_milli_for(ultra_low_vram), COMPACT_HEAPS) else { return };
+    let sparse_milli = if recovery_pass { 999 } else { sparse_milli_for(ultra_low_vram) };
+    let sparse_cap = if recovery_pass { 1 } else { COMPACT_HEAPS };
+    let Some((sparse, free)) = crate::texheap::sparse(sparse_milli, sparse_cap) else { return };
     let t_sparse_end = timings.as_ref().map(|_| std::time::Instant::now());
     if let (Some(tm), Some(a), Some(b)) = (timings.as_deref_mut(), t_sparse_start, t_sparse_end) {
         tm.compact_sparse_us = b.duration_since(a).as_micros() as u64;
@@ -6646,6 +6653,10 @@ fn check_compaction(mut timings: Option<&mut SubmissionTimings>) {
     } else {
         leave_slice_budget(card_over, leave_slices_enabled())
     };
+    // Eviction recovery never falls back synchronously onto the render thread.
+    if recovery_pass && mode == 3 {
+        return;
+    }
     // Default (`mode == 1` or `2`): offload `choose` + `place_moves` onto the
     // `BELOW_NORMAL` `larp-mip-compaction` worker and keep publish inline in `mips_send`.
     // `LARP_COMPACT_TEXTURES=sync` (`mode == 3`) restores inline placement.

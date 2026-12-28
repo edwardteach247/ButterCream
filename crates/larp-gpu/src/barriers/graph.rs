@@ -1552,8 +1552,9 @@ fn optimize_globals_inner(globals: &mut Vec<Global>) -> u32 {
         return 0;
     }
     if globals.contains(&FULL) {
-        globals.clear();
-        globals.push(FULL);
+        // Preserve unpaired `SYNC_SPLIT` half-barriers alongside `FULL` (`60-vodka-rdna 0bedec2`, `BNT-004`).
+        globals.retain(|g| has_split(g.sync));
+        globals.insert(0, FULL);
     } else {
         let mut out = 0usize;
         for i in 0..g_before {
@@ -8227,6 +8228,30 @@ mod tests {
         let bm = try_merge_buffer_pair(ba, bb).expect("buffer shared equivalent consumer merges");
         assert_eq!(bm.sync, [SYNC_COMPUTE_SHADING | SYNC_COPY, SYNC_ALL_SHADING]);
         assert_eq!(bm.access, [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS]);
+    }
+
+    #[test]
+    fn optimize_globals_inner_preserves_unpaired_sync_split_alongside_full() {
+        let split_begin = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS],
+        };
+        let split_end = Global {
+            sync: [SYNC_SPLIT, SYNC_PIXEL_SHADING],
+            access: [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let non_split = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+
+        let mut mixed = vec![split_begin, FULL, non_split, FULL, split_end];
+        assert_eq!(optimize_globals_inner(&mut mixed), 2);
+        assert_eq!(mixed, vec![FULL, split_begin, split_end]);
+
+        let mut full_only = vec![FULL, non_split, FULL];
+        assert_eq!(optimize_globals_inner(&mut full_only), 2);
+        assert_eq!(full_only, vec![FULL]);
     }
 
     #[test]

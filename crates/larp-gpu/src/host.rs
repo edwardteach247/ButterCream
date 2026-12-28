@@ -7562,6 +7562,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
     let _claim = crate::host_ending::claim_with(&text, save_failure_line);
     crate::hdrauto::restore();
+    crate::shortcuts::restore();
     crate::display_awake::clear_for_thread();
     let mut removed = false;
     if let Some(host) = host_if_initialized() {
@@ -7796,11 +7797,25 @@ fn host_init() -> Option<&'static Host> {
             unsafe extern "C" {
                 fn atexit(func: extern "C" fn()) -> std::ffi::c_int;
             }
+            extern "C" fn shutdown_slfg_at_exit() {
+                if crate::slfg::ready() {
+                    crate::slfg::window_closed();
+                    if let Some(h) = host_if_initialized()
+                        && let Ok(mut p) = h.presenter.try_lock()
+                    {
+                        *p = None;
+                    }
+                }
+                crate::slfg::finish_shutdown();
+            }
             extern "C" fn end_ram_at_exit() {
+                crate::shortcuts::restore();
                 crate::ram::end();
             }
-            // SAFETY: registers an idempotent counter-only exit log callback.
+            // SAFETY: registers idempotent exit callbacks (LIFO: shortcuts/RAM end first,
+            // then Streamline drain + proxy swap-chain drop + `slShutdown`).
             unsafe {
+                let _ = atexit(shutdown_slfg_at_exit);
                 let _ = atexit(end_ram_at_exit);
             }
         }
@@ -32557,7 +32572,7 @@ impl HostList {
     }
 
     fn close_native(&self) {
-        if self.has_gpu_work() {
+        if self.has_gpu_work() || self.zones.has_key() {
             crate::cardzones::close(self);
         } else {
             self.zones.reset();
@@ -41348,6 +41363,7 @@ impl Host {
         async_post: Option<Option<fn()>>,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        crate::framecap::pace_loading();
         crate::card_waits::maybe_dump();
         let frame_cur = crate::frame::current();
         let present_t0 = crate::hitch::enabled().then(std::time::Instant::now);
@@ -41503,6 +41519,7 @@ impl Host {
                     if !self.prepare_swap_chain_recreate() {
                         return None;
                     }
+                    release_old_swap_chain_buffers(p);
                     *presenter = None;
                     match self.create_presenter_for_hwnd(target_hwnd, was_fallback, width, height, format) {
                         Ok(new_p) => {
@@ -42711,8 +42728,11 @@ impl Host {
     }
 
     fn retire_presenter(&self, presenter: &mut Option<Presenter>) {
-        let _ = self.prepare_swap_chain_recreate();
-        if let Some(p) = presenter.as_mut() {
+        let prepared = self.prepare_swap_chain_recreate();
+        if let Some(p) = presenter.as_ref() {
+            if prepared {
+                release_old_swap_chain_buffers(p);
+            }
             window_destroyed(p.hwnd.0);
         }
         *presenter = None;
@@ -42965,6 +42985,9 @@ impl Host {
                 tracing::warn!(error = %e, "window: could not disable Alt+Enter on the swap chain parent");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            if GetForegroundWindow() == hwnd {
+                crate::shortcuts::on_focus(true);
+            }
             crate::outputrate::note_window(hwnd.0 as usize);
             let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                 Some(hwnd),
@@ -43411,6 +43434,7 @@ pub fn presentation_hwnd() -> *mut std::ffi::c_void {
 /// Retire a presentation window on `WM_NCDESTROY`, before the next Present (`#2205`).
 pub fn window_destroyed(hwnd: *mut std::ffi::c_void) {
     if clear_if_shown(&SHOWN_IN, HWND(hwnd)) {
+        crate::shortcuts::restore_now();
         crate::outputrate::note_window(0);
         let mut saved = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
         if saved.as_ref().is_some_and(|w| w.hwnd == hwnd as usize) {
@@ -43511,14 +43535,67 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
     }
 }
 
+/// Shrinks a retiring swap chain's buffers to `8x8` before dropping it so
+/// third-party overlays release their back-buffer references (`09-darner 4c868110`).
+/// Must run strictly after `prepare_swap_chain_recreate()` has drained all
+/// in-flight presents and GPU work referencing the swap chain.
+fn release_old_swap_chain_buffers(p: &Presenter) {
+    if p.width == 0 || p.height == 0 || !window_alive(p.hwnd) {
+        return;
+    }
+    // SAFETY: all our back-buffer refs and in-flight presents are drained;
+    // `BufferCount = 0` preserves the existing chain's buffer count.
+    if let Err(e) = unsafe {
+        p.swap_chain.ResizeBuffers(
+            0,
+            8,
+            8,
+            p.format,
+            swap_chain_flags(p.tearing, p.waitable),
+        )
+    } {
+        tracing::debug!(
+            error = %e,
+            "swap chain: 8x8 retire resize skipped; dropping old buffers as-is"
+        );
+    }
+}
+
+/// Number of consecutive `E_ABORT` results from `Present` before ending the run:
+/// a driver exception swallowed inside `Present` leaves internal locks held,
+/// so subsequent presents fail and the next driver call hangs indefinitely (`80-vcrr 28c536d`).
+const PRESENT_ABORT_LIMIT: u32 = 3;
+static PRESENT_ABORTS: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+fn next_present_abort_count(previous: u32, result: windows::core::HRESULT) -> u32 {
+    if result == windows::Win32::Foundation::E_ABORT {
+        previous.saturating_add(1)
+    } else {
+        0
+    }
+}
+
 /// The result of a swap chain's Present, and whether it took the picture (`#5120`):
 /// only `S_OK` does. Every other result (including `DXGI_STATUS_OCCLUDED`) is
 /// not a shown picture and is not counted in overlay/FG presents.
 pub(crate) fn presented(result: windows::core::HRESULT) -> bool {
+    let mut aborts = 0;
+    let _ = PRESENT_ABORTS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+        aborts = next_present_abort_count(prev, result);
+        Some(aborts)
+    });
     if took_present(result) {
         crate::overlay::perf::presented();
         crate::profile::presented();
         return true;
+    }
+    if aborts >= PRESENT_ABORT_LIMIT {
+        crate::shortcuts::restore();
+        fail(format_args!(
+            "the graphics driver failed inside Present {aborts} times in a row ({:#010x}): it does not recover, start the game again",
+            result.0 as u32
+        ));
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -43531,6 +43608,27 @@ pub(crate) fn presented(result: windows::core::HRESULT) -> bool {
         );
     }
     false
+}
+
+#[cfg(test)]
+mod present_abort_tests {
+    use super::{PRESENT_ABORT_LIMIT, next_present_abort_count};
+    use windows::Win32::Foundation::{DXGI_STATUS_MODE_CHANGED, DXGI_STATUS_OCCLUDED, E_ABORT, S_OK};
+    use windows::core::HRESULT;
+
+    #[test]
+    fn present_abort_counter_resets_on_non_abort_and_trips_at_three() {
+        assert_eq!(next_present_abort_count(0, S_OK), 0);
+        assert_eq!(next_present_abort_count(0, E_ABORT), 1);
+        assert_eq!(next_present_abort_count(1, E_ABORT), 2);
+        // Non-abort statuses must reset the streak back to 0.
+        assert_eq!(next_present_abort_count(2, S_OK), 0);
+        assert_eq!(next_present_abort_count(2, DXGI_STATUS_OCCLUDED), 0);
+        assert_eq!(next_present_abort_count(2, DXGI_STATUS_MODE_CHANGED), 0);
+        assert_eq!(next_present_abort_count(2, HRESULT(0x887A_0005_u32 as i32)), 0);
+        assert_eq!(next_present_abort_count(2, E_ABORT), PRESENT_ABORT_LIMIT);
+        assert_eq!(next_present_abort_count(u32::MAX, E_ABORT), u32::MAX);
+    }
 }
 
 /// Whether a Present with this result took the picture (`#5120`).
@@ -44953,24 +45051,69 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         .position(barrier)
         .map_or(history.len(), |b| (done + b).max(done + 1));
     let mut text = format!(", commands {from}..{to} between its barriers:");
-    let mut shown = 0;
+    let first = from.max(done.saturating_sub(4));
+    let (mut shown, mut all) = (0usize, 0usize);
+    // Keep the first-seen ordinal for deterministic ordering of equal counts.
+    // `markers` is built by enumerating `history` in strictly increasing order.
+    let mut programs = std::collections::HashMap::<&str, (usize, usize)>::new();
     // From just before the command the GPU had not finished: the first
     // twelve after the barrier named draws long done when a list of 79
     // mesh draws stopped at its 45th.
-    for i in from.max(done.saturating_sub(4))..to {
+    for i in from..to {
         let op = history[i];
-        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || shown == 12 {
+        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER {
             continue;
         }
-        shown += 1;
         let marker = i
             .checked_sub(1)
             .filter(|&m| history[m] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-            .and_then(|m| markers.iter().find(|(at, _)| *at as usize == m))
-            .map_or("no marker", |(_, s)| s.as_str());
+            .and_then(|m| markers.binary_search_by_key(&m, |(at, _)| *at as usize).ok())
+            .map(|idx| markers[idx].1.as_str())
+            .unwrap_or("no marker");
+        programs.entry(marker).or_insert((0, all)).0 += 1;
+        all += 1;
+        if i < first || shown == 12 {
+            continue;
+        }
+        shown += 1;
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
+    if all > shown {
+        const PROGRAMS: usize = 24;
+        let more = programs.len().saturating_sub(PROGRAMS);
+        let mut ranked: Vec<(&str, (usize, usize))> = programs.into_iter().collect();
+        ranked.sort_unstable_by_key(|&(_, (count, ord))| (std::cmp::Reverse(count), ord));
+        let counted: Vec<String> = ranked
+            .iter()
+            .take(PROGRAMS)
+            .map(|&(p, (count, _))| format!("{count} {p}"))
+            .collect();
+        text.push_str(&format!("; all {all} by program: {}", counted.join(", ")));
+        if more > 0 {
+            text.push_str(&format!(" and {more} programs more"));
+        }
+    }
     text
+}
+
+#[cfg(test)]
+mod in_flight_perf_tests {
+    use super::*;
+
+    #[test]
+    fn full_breadcrumb_history_keeps_rank_and_output_bounded() {
+        let mut history = Vec::new();
+        let mut markers = Vec::new();
+        for i in 0..32_768u32 {
+            let program = if i % 4 == 3 { 100_000 } else { i };
+            markers.push((history.len() as u32, format!("draw [vertex {program}]")));
+            history.extend([D3D12_AUTO_BREADCRUMB_OP_SETMARKER, D3D12_AUTO_BREADCRUMB_OP_DISPATCH]);
+        }
+        let text = in_flight(&history, &markers, history.len() - 3);
+        assert!(text.contains("; all 32768 by program: 8192 draw [vertex 100000], 1 draw [vertex 0],"), "{text}");
+        assert!(text.ends_with(" and 24553 programs more"), "{text}");
+        assert!(text.len() < 2000, "{}", text.len());
+    }
 }
 
 /// Emits a single deduplicated batch of resource-scoped `D3D12_RESOURCE_BARRIER_TYPE_UAV`
@@ -45090,6 +45233,7 @@ extern "system" fn window_proc(
         return LRESULT(0);
     }
     if message == WM_DESTROY {
+        crate::shortcuts::restore_now();
         if FALLBACK_WINDOW_THREAD.get() {
             // SAFETY: ends only the retiring `larp-window` fallback thread's pump.
             unsafe { PostQuitMessage(0) };
@@ -45293,6 +45437,7 @@ pub(crate) fn set_window_focused(focused: bool) {
     if prev == focused {
         return;
     }
+    crate::shortcuts::on_focus(focused);
     let now = focus_clock_ms();
     if focused {
         let lost = FOCUS_LOST_AT_MS.swap(0, Ordering::AcqRel);
