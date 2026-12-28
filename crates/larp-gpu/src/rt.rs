@@ -6688,7 +6688,7 @@ fn demote_cold_blas_slabs() {
             if !s.top {
                 continue;
             }
-            match s.holds.as_ref() {
+            match s.holds.as_deref() {
                 Some(Holds::Explicit { buffers, leases, .. }) => {
                     for r in buffers {
                         live_ptrs.insert(r.as_raw() as usize);
