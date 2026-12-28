@@ -246,6 +246,7 @@ const LF_SPIN_LIMIT: u32 = 32;
 const LF_YIELD_LIMIT: u32 = 64;
 const LF_WAIT_TIMEOUT_MS: u32 = 5;
 const LF_LIGHT_PREPOP_WAIT_MS: u32 = 15;
+const LF_LIGHT_PREPOP_WAIT_US: u32 = LF_LIGHT_PREPOP_WAIT_MS * 1000;
 
 #[repr(align(64))]
 struct AlignedAtomicU32(AtomicU32);
@@ -417,6 +418,8 @@ impl LfTaskRing {
             || !is_light_wait(task);
         if !changed {
             wait_on_u32(&self.pop_epoch.0, epoch, timeout_ms);
+        } else {
+            std::hint::spin_loop();
         }
         self.pop_waiters.0.fetch_sub(1, Ordering::Relaxed);
     }
@@ -516,7 +519,7 @@ impl LfTaskRing {
         let mut cands = [const { std::mem::MaybeUninit::<Cand>::uninit() }; LF_RING_CAP];
         let mut idle_spins = 0u32;
         let mut inflight_spins = 0u32;
-        let mut light_wait_deadline: Option<Instant> = None;
+        let mut light_wait_start_tsc: Option<u64> = None;
         'outer: loop {
             let m0 = self.occ_mask[0].0.load(Ordering::Acquire);
             let m1 = self.occ_mask[1].0.load(Ordering::Acquire);
@@ -672,15 +675,17 @@ impl LfTaskRing {
                     .iter()
                     .any(|c| c.num.saturating_sub(min_num) >= reach && is_p15(c.task));
                 if !p15_beyond_reach {
-                    let now = Instant::now();
-                    let deadline = *light_wait_deadline.get_or_insert_with(|| {
-                        now + std::time::Duration::from_millis(u64::from(LF_LIGHT_PREPOP_WAIT_MS))
-                    });
-                    if now < deadline {
-                        let rem_ms = deadline
-                            .saturating_duration_since(now)
-                            .as_millis()
-                            .clamp(1, u128::from(LF_WAIT_TIMEOUT_MS)) as u32;
+                    if TSC_TO_US_MULT.load(Relaxed) == 0 {
+                        calibrate_tsc();
+                    }
+                    let now_tsc = rdtsc_now();
+                    let start_tsc = *light_wait_start_tsc.get_or_insert(now_tsc);
+                    let elapsed_us = tsc_delta_us(now_tsc.saturating_sub(start_tsc));
+                    if elapsed_us < LF_LIGHT_PREPOP_WAIT_US {
+                        let rem_us = LF_LIGHT_PREPOP_WAIT_US - elapsed_us;
+                        let rem_ms = rem_us
+                            .div_ceil(1000)
+                            .clamp(1, LF_WAIT_TIMEOUT_MS);
                         let c = active[idx];
                         self.wait_for_light_or_work(
                             masks,
