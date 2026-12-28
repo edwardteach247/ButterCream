@@ -12396,8 +12396,8 @@ fn size_job(ready: &Ready, job: &mut Job) {
         &job.positions,
     );
     job.geom_sig = sig;
-    let temp_copies = job.temp_copies();
-    if temp_copies.is_empty()
+    let has_temp_copies = !job.temp_copies().is_empty();
+    if !has_temp_copies
         && let Some(info) = prebuild_cache_get(&key)
     {
         job.info = info;
@@ -12408,7 +12408,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
     if job.transforms.is_empty()
         && job.decodes.is_empty()
         && job.positions.is_empty()
-        && temp_copies.is_empty()
+        && !has_temp_copies
     {
         let inputs = host_inputs(job.top, base_flags, job.count, &job.geometries, instances);
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
@@ -12424,7 +12424,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
         for g in job.positions.iter().map(|p| p.0) {
             geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
         }
-        for tc in temp_copies {
+        for tc in job.temp_copies() {
             match tc.kind {
                 TempCopyKind::Vertex => {
                     geometries[tc.geom].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
@@ -12439,7 +12439,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
     }
-    if temp_copies.is_empty() {
+    if !has_temp_copies {
         prebuild_cache_put(key, job.info);
     }
 }
