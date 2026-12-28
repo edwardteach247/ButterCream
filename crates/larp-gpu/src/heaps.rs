@@ -119,22 +119,29 @@ fn parse_env_tile_heap_mb(val: Option<&str>) -> Option<u64> {
 /// non-DXR 8 GB Pascal stays at `32 MiB`; `<= 4.5 GiB` ultra-low VRAM stays `4/4/4/8`).
 const TIGHT_DXR_VRAM_MAX_BYTES: u64 = 8_704 << 20;
 const TIGHT_DXR_TILE_HEAP: u64 = 8 << 20;
-/// On tight `<= 8.5 GiB` DXR GPUs, `CardPinned` (max common slab `DECODE_SLAB = 2 MiB`)
-/// shrinks from `16 MiB` -> `4 MiB` -> `2 MiB` to match `DECODE_SLAB` 1:1 and halve tail
-/// waste (`42..62 MiB` trapped slack across `50` `4 MiB` heaps on `4K PortWatch`; `0` slow
-/// `CreateHeap` calls observed), and `CardTilesFixed` (`POOL_CHUNK = 256 KiB`, `BLOCK_CHUNK = 64 KiB`)
-/// shrinks from `4 MiB` to `1 MiB` to eliminate ~65-80 MiB of empty slack across `29+` RT tile heaps.
+/// On tight `<= 8.5 GiB` GPUs:
+/// - DXR GPUs shrink `CardPinned` (max common slab `DECODE_SLAB = 2 MiB`) `16 -> 4 -> 2 MiB`
+///   (`cyc88-pin2m`: `Mem -205/-261 MiB`, `pinned 207->157 MB`, `urgent trims -53.5%`, `0` stalls),
+///   and `CardTilesFixed` (`POOL_CHUNK = 256 KiB`, `BLOCK_CHUNK = 64 KiB`) `4 -> 1 MiB`.
+/// - Non-DXR GPUs (8 GB Pascal) shrink `CardPinned` `32 -> 4 MiB` (`cyc85-tv-nondxr`:
+///   `pinned 4/256 -> 1/128 MB [99.2% packed]`, `Mem max -578 MiB`, `PM_G -13.6%`, `>=100ms -51.4%`).
 const TIGHT_DXR_PINNED_HEAP: u64 = 2 << 20;
+const TIGHT_NON_DXR_PINNED_HEAP: u64 = 4 << 20;
 const TIGHT_DXR_RT_TILE_HEAP: u64 = 1 << 20;
 
 #[inline]
 const fn pinned_heap_bytes_for(
+    tight_vram: bool,
     tight_dxr_vram: bool,
     card_heap_bytes: u64,
     card_env: Option<bool>,
 ) -> u64 {
-    if tight_dxr_vram && card_env.is_none() {
+    if card_env.is_some() {
+        card_heap_bytes
+    } else if tight_dxr_vram {
         TIGHT_DXR_PINNED_HEAP
+    } else if tight_vram {
+        TIGHT_NON_DXR_PINNED_HEAP
     } else {
         card_heap_bytes
     }
@@ -261,7 +268,7 @@ fn resolve_heap_tier_full(
         tight_dxr_vram,
         budget_mb: budget >> 20,
         card_heap_bytes,
-        pinned_heap_bytes: pinned_heap_bytes_for(tight_dxr_vram, card_heap_bytes, card_env),
+        pinned_heap_bytes: pinned_heap_bytes_for(tight_vram, tight_dxr_vram, card_heap_bytes, card_env),
         rt_tiles_4mb: rt_tile_heap_4mb_for(compact_tile_heaps, rt_env),
         rt_tile_heap_bytes: rt_tile_heap_bytes_for(tight_dxr_vram, card_env, rt_env),
         geom_heap_bytes: tile_pool_heap_bytes_for(ultra_low_vram, tight_vram, card_heap_bytes, card_env, geom_env_mb),
@@ -3274,16 +3281,19 @@ mod tests {
         assert_eq!(ulv_card_off.geom_heap_bytes, 32 << 20);
         assert_eq!(ulv_card_off.textiles_heap_bytes, 32 << 20);
         // Non-DXR 8 GB Pascal (`tight_vram && !tight_dxr_vram`, cyc75 `drv_max -294 MiB`,
-        // `1% +13.1%`, `0` CreateHeap stalls) gets 8 MiB `CardGeometry` heaps while keeping
-        // `textiles`/`card` at 32/32 MiB unless overridden.
+        // `1% +13.1%`, `0` CreateHeap stalls) gets 8 MiB `CardGeometry` and 4 MiB `CardPinned`
+        // heaps while keeping `textiles`/`card` at 32/32 MiB unless overridden.
         let non_ulv = resolve_heap_tier_ex(Some(fig(7_162)), None, None, None, None);
         assert!(non_ulv.tight_vram);
         assert!(!non_ulv.tight_dxr_vram);
         assert_eq!(non_ulv.geom_heap_bytes, 8 << 20);
+        assert_eq!(non_ulv.pinned_heap_bytes, 4 << 20);
         assert_eq!(non_ulv.textiles_heap_bytes, 32 << 20);
         assert_eq!(non_ulv.card_heap_bytes, 32 << 20);
         let non_ulv_geom_off = resolve_heap_tier_ex(Some(fig(7_162)), None, None, Some(0), None);
         assert_eq!(non_ulv_geom_off.geom_heap_bytes, 32 << 20);
+        let non_ulv_card_off = resolve_heap_tier_ex(Some(fig(7_162)), Some(false), None, None, None);
+        assert_eq!(non_ulv_card_off.pinned_heap_bytes, 32 << 20);
         // Ultra-low-VRAM (<= 4,608 MiB) stays at 4 MiB geom heaps and is NOT flagged tight_vram.
         assert!(!ulv.tight_vram);
         // NS3-2.3 `h8` promotion (5060-lead Cycle 20+21 double-sealed): <=8.5 GiB DXR/RT-capable

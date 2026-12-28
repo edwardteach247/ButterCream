@@ -2780,7 +2780,7 @@ pub(crate) fn moves() -> Option<Moves> {
                 crate::texheap::is_ultra_low_vram_budget(f.budget),
             )
         });
-    let tight_dxr = crate::heaps::is_tight_dxr_vram();
+    let tight_vram = crate::heaps::is_tight_vram();
     let fg_active = crate::dlssfg::any_fg_active();
     let cur_frame = crate::frame::current();
     let now_us = crate::host::now_us();
@@ -2798,7 +2798,7 @@ pub(crate) fn moves() -> Option<Moves> {
         RESUME_US.load(Ordering::Relaxed),
         card_over,
         ultra_low,
-        tight_dxr,
+        tight_vram,
     ) {
         return None;
     }
@@ -2808,12 +2808,12 @@ pub(crate) fn moves() -> Option<Moves> {
     {
         return None;
     }
-    if tight_dxr && card_over && !TIGHT_FAST_LOGGED.swap(true, Ordering::Relaxed) {
+    if tight_vram && card_over && !TIGHT_FAST_LOGGED.swap(true, Ordering::Relaxed) {
         tracing::info!(
             move_every = MOVE_EVERY_TIGHT_OVER,
             move_slack_mb = MOVE_SLACK_ULTRA_LOW >> 20,
             sparse_milli = MOVE_SPARSE_MILLI_TIGHT_OVER,
-            "sparse: tight-DXR over-target chunk compaction fast cadence active"
+            "sparse: tight-VRAM over-target chunk compaction fast cadence active"
         );
     } else if ultra_low && card_over && !ULTRA_LOW_FAST_LOGGED.swap(true, Ordering::Relaxed) {
         tracing::info!(
@@ -2823,7 +2823,7 @@ pub(crate) fn moves() -> Option<Moves> {
         );
     }
     let started = std::time::Instant::now();
-    let from = move_from_ex(&crate::heaps::tile_heaps(), card_over, ultra_low, tight_dxr);
+    let from = move_from_ex(&crate::heaps::tile_heaps(), card_over, ultra_low, tight_vram);
     let picked = from.and_then(pick);
     crate::compact::CHUNKS.looked(started, picked.is_some());
     if matches!(picked, Some(None)) {
