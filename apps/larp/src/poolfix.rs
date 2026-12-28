@@ -598,6 +598,20 @@ fn spawn_worker_pool_telemetry() {
                     give_back_peak_waiting = GIVE_BACK_GUARD.peak_waiting.load(Ordering::Relaxed),
                     "poolfix: worker-thread object pools used/peak/room ({WORKER_POOL_ENV})"
                 );
+                if ARENA4_ENABLED.load(Ordering::Acquire) {
+                    let base = ARENA4_CANARY_BASE.load(Ordering::Acquire);
+                    let end = ARENA4_CANARY_END.load(Ordering::Acquire);
+                    let (faults, first_rip, first_off) = arena4_canary_stats();
+                    tracing::info!(
+                        armed = base != 0 && end > base,
+                        base = format_args!("{base:#x}"),
+                        len_mib = end.saturating_sub(base) >> 20,
+                        faults,
+                        first_rip = format_args!("{first_rip:#x}"),
+                        first_off = format_args!("{first_off:#x}"),
+                        "poolfix: WL3-M2 arena4 canary status"
+                    );
+                }
             }
         });
 }
@@ -2045,12 +2059,12 @@ mod tests {
 
 const ARENA4_CANARY_ENV: &str = "LARP_ARENA4_CANARY";
 const ARENA4_PAGE_SIZE: usize = 4096;
-const ARENA4_MIN_BYTES: usize = 756 << 20;
-const ARENA4_MAX_BYTES: usize = 760 << 20;
 
 static ARENA4_VEH_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static ARENA4_CANARY_BASE: AtomicUsize = AtomicUsize::new(0);
 static ARENA4_CANARY_END: AtomicUsize = AtomicUsize::new(0);
+static ARENA4_EXPECTED_LEN0: AtomicUsize = AtomicUsize::new(0);
+static ARENA4_EXPECTED_LEN1: AtomicUsize = AtomicUsize::new(0);
 static ARENA4_FAULTS: AtomicU64 = AtomicU64::new(0);
 static ARENA4_FIRST_RIP: AtomicU64 = AtomicU64::new(0);
 static ARENA4_FIRST_OFFSET: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -2214,9 +2228,16 @@ fn read_rdata_u64_pair(base: usize, entry: &larp_loader::larp_titledb::SymbolEnt
 }
 
 #[cfg(windows)]
+fn arena4_commit_len_matches(region_len: usize, len0: usize, len1: usize) -> bool {
+    region_len > 0 && ((len0 > 0 && region_len == len0) || (len1 > 0 && region_len == len1))
+}
+
+#[cfg(windows)]
 fn on_xmem_arena4_commit(region_base: usize, region_len: usize) -> bool {
+    let len0 = ARENA4_EXPECTED_LEN0.load(Ordering::Acquire);
+    let len1 = ARENA4_EXPECTED_LEN1.load(Ordering::Acquire);
     if !ARENA4_ENABLED.load(Ordering::Acquire)
-        || !(ARENA4_MIN_BYTES..=ARENA4_MAX_BYTES).contains(&region_len)
+        || !arena4_commit_len_matches(region_len, len0, len1)
         || ARENA4_CANARY_BASE.load(Ordering::Acquire) != 0
     {
         return false;
@@ -2270,6 +2291,8 @@ fn install_arena4_canary(blake3_hex: &str, base: usize) {
         tracing::warn!("poolfix: WL3-M2 arena4 VEH registration failed");
         return;
     }
+    ARENA4_EXPECTED_LEN0.store(lo0 as usize, Ordering::Release);
+    ARENA4_EXPECTED_LEN1.store(lo1 as usize, Ordering::Release);
     ARENA4_ENABLED.store(true, Ordering::Release);
     #[cfg(windows)]
     larp_hle::modules::xmem::register_arena4_canary_hook(on_xmem_arena4_commit);
@@ -2278,6 +2301,8 @@ fn install_arena4_canary(blake3_hex: &str, base: usize) {
         range0_hi = format_args!("{hi0:#x}"),
         range1_lo = format_args!("{lo1:#x}"),
         range1_hi = format_args!("{hi1:#x}"),
+        expected_len0_mib = lo0 >> 20,
+        expected_len1_mib = lo1 >> 20,
         veh_ready = ARENA4_ENABLED.load(Ordering::Acquire),
         "poolfix: NS3-7.3 WL3-M2 arena4 lock-free VEH canary ready (LARP_ARENA4_CANARY=1; xmem commit hook registered)"
     );
