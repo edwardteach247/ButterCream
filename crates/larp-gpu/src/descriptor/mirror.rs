@@ -34,6 +34,26 @@ const BLOCK_MASK: usize = BLOCK_BUCKETS - 1;
 const SLOT_BITS: u32 = 24;
 const SLOT_MASK: u64 = (1u64 << SLOT_BITS) - 1;
 
+/// Number of low bits in [`AlignedEpoch::state`] holding the in-flight writer count.
+const PENDING_BITS: u32 = 16;
+const PENDING_MASK: u64 = 0xFFFF;
+/// Value added to [`AlignedEpoch::state`] to advance the packed epoch by 1.
+const EPOCH_ONE: u64 = 1u64 << PENDING_BITS;
+const EPOCH_BITS: u32 = 64 - PENDING_BITS;
+const EPOCH_MASK: u64 = (1u64 << EPOCH_BITS) - 1;
+
+/// Width and mask of the epoch tag stored in the upper bits of each ring entry.
+const TAG_BITS: u32 = 64 - SLOT_BITS;
+const TAG_MASK: u64 = (1u64 << TAG_BITS) - 1;
+
+const _: () = {
+    assert!(PENDING_MASK == (1u64 << PENDING_BITS) - 1);
+    assert!(EPOCH_ONE == 1u64 << PENDING_BITS);
+    // Packed 48-bit epoch must cover the 40-bit ring entry tag so
+    // `(epoch << SLOT_BITS) >> SLOT_BITS == epoch & TAG_MASK`.
+    assert!(EPOCH_BITS >= TAG_BITS);
+};
+
 /// Result of draining mutated slots from [`MirrorDirtyRing::drain_since`].
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,10 +68,11 @@ pub(crate) enum DirtyDrain {
 
 #[repr(align(64))]
 struct AlignedEpoch {
-    write_seq: AtomicU64,
-    /// Number of writers that have incremented `write_seq` and have not yet
-    /// finished publishing both `ring[epoch]` and `block_gen[bucket]`.
-    pending: std::sync::atomic::AtomicU32,
+    /// Packed `(write_seq << PENDING_BITS) | (pending & PENDING_MASK)`:
+    /// - bits `16..64`: monotonic 48-bit mutation epoch (`0` = untouched).
+    /// - bits `0..16`: number of writers that incremented `write_seq` and have
+    ///   not yet finished publishing both `ring[epoch]` and `block_gen[bucket]`.
+    state: AtomicU64,
 }
 
 /// Lock-free write-time dirty-slot generation ring owned by each shader-visible
@@ -70,8 +91,7 @@ impl MirrorDirtyRing {
     pub(crate) fn new() -> Self {
         Self {
             write_seq: AlignedEpoch {
-                write_seq: AtomicU64::new(0),
-                pending: std::sync::atomic::AtomicU32::new(0),
+                state: AtomicU64::new(0),
             },
             ring: (0..RING_LEN).map(|_| AtomicU64::new(0)).collect(),
             block_gen: (0..BLOCK_BUCKETS).map(|_| AtomicU64::new(0)).collect(),
@@ -81,24 +101,29 @@ impl MirrorDirtyRing {
     /// Current monotonic heap mutation epoch.
     #[inline(always)]
     pub(crate) fn epoch(&self) -> u64 {
-        self.write_seq.write_seq.load(Ordering::Acquire)
+        self.write_seq.state.load(Ordering::Acquire) >> PENDING_BITS
     }
 
     /// Records a write/invalidation of virtual title descriptor slot `slot`.
-    /// Completely lock-free: tracks `pending` across `write_seq`, `ring`, and
-    /// `block_gen` so concurrent `is_range_clean*` readers never observe an
-    /// incremented `write_seq` paired with a stale `block_gen[bucket]`.
+    /// Completely lock-free: packs `write_seq` and `pending` into one
+    /// `AtomicU64` (`3` RMWs instead of `4`: `state.fetch_add`, `block_gen.fetch_max`,
+    /// `state.fetch_sub`) so concurrent `is_range_clean*` and `drain_since` readers
+    /// never observe a torn `(epoch, pending)` pair or stale `block_gen[bucket]`.
     #[inline]
     pub(crate) fn record_dirty(&self, slot: u32) {
-        self.write_seq.pending.fetch_add(1, Ordering::SeqCst);
-        let epoch = self.write_seq.write_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let prev = self.write_seq.state.fetch_add(EPOCH_ONE | 1, Ordering::SeqCst);
+        debug_assert!(
+            (prev & PENDING_MASK) < PENDING_MASK,
+            "MirrorDirtyRing pending writer count overflow"
+        );
+        let epoch = (prev >> PENDING_BITS).wrapping_add(1) & EPOCH_MASK;
         let packed = (epoch << SLOT_BITS) | (u64::from(slot) & SLOT_MASK);
         self.ring[(epoch as usize) & RING_MASK].store(packed, Ordering::Release);
         let bucket = ((slot as usize) >> 6) & BLOCK_MASK;
         // Monotonic max ensures concurrent writers in the same 64-slot block
         // never regress `block_gen[bucket]` below a newer generation.
         self.block_gen[bucket].fetch_max(epoch, Ordering::Release);
-        self.write_seq.pending.fetch_sub(1, Ordering::Release);
+        self.write_seq.state.fetch_sub(1, Ordering::Release);
     }
 
     /// O(1) 1-load check: returns `true` iff zero slots anywhere in this heap
@@ -106,7 +131,7 @@ impl MirrorDirtyRing {
     #[cfg(test)]
     #[inline(always)]
     pub(crate) fn is_heap_unchanged(&self, since_epoch: u64) -> bool {
-        self.write_seq.write_seq.load(Ordering::Acquire) == since_epoch
+        self.epoch() == since_epoch
     }
 
     /// O(1) check whether a single title descriptor slot `slot` is guaranteed
@@ -131,13 +156,13 @@ impl MirrorDirtyRing {
         if count == 0 {
             return true;
         }
-        let now = self.write_seq.write_seq.load(Ordering::Acquire);
-        self.is_range_clean_at(base_slot, count, since_epoch, now)
+        let state = self.write_seq.state.load(Ordering::Acquire);
+        self.is_range_clean_inner(base_slot, count, since_epoch, state >> PENDING_BITS, state)
     }
 
     /// Same as [`Self::is_range_clean`], reusing a caller-captured `Acquire`
     /// `now` epoch so hot loops (`draw.rs::stage_lists`) avoid repeating
-    /// `write_seq.load(Acquire)` for every descriptor table.
+    /// `write_seq.load(Acquire)` for every descriptor table when unchanged.
     #[inline]
     pub(crate) fn is_range_clean_at(
         &self,
@@ -152,9 +177,29 @@ impl MirrorDirtyRing {
         if now < since_epoch {
             return false;
         }
-        // Wait-free happens-before guard: if any writer incremented `write_seq`
-        // without finishing `ring` + `block_gen`, fail closed to dirty.
-        if self.write_seq.pending.load(Ordering::Acquire) != 0 {
+        let state = self.write_seq.state.load(Ordering::Acquire);
+        self.is_range_clean_inner(base_slot, count, since_epoch, now, state)
+    }
+
+    #[inline]
+    fn is_range_clean_inner(
+        &self,
+        base_slot: u32,
+        count: u32,
+        since_epoch: u64,
+        now: u64,
+        state: u64,
+    ) -> bool {
+        if now == since_epoch {
+            return true;
+        }
+        if now < since_epoch {
+            return false;
+        }
+        // Wait-free happens-before guard: checked on the same `Acquire` load of
+        // `state` (closes the torn `(epoch, pending)` load window). Fail closed if
+        // any writer is in flight or if the 48-bit epoch wrapped below `now`.
+        if (state & PENDING_MASK) != 0 || (state >> PENDING_BITS) < now {
             return false;
         }
         let end_slot = base_slot.saturating_add(count);
@@ -183,7 +228,7 @@ impl MirrorDirtyRing {
         }
         for g in (since_epoch + 1)..=now {
             let entry = self.ring[(g as usize) & RING_MASK].load(Ordering::Acquire);
-            if (entry >> SLOT_BITS) != (g & ((1u64 << (64 - SLOT_BITS)) - 1)) {
+            if (entry >> SLOT_BITS) != (g & TAG_MASK) {
                 // Either wrapped or the writer hasn't published its ring store yet.
                 return false;
             }
@@ -200,27 +245,28 @@ impl MirrorDirtyRing {
     /// occurred or a concurrent writer has not finished storing its ring slot.
     #[cfg(test)]
     pub(crate) fn drain_since(&self, since_epoch: u64, out: &mut Vec<u32>) -> DirtyDrain {
-        let now = self.write_seq.write_seq.load(Ordering::Acquire);
+        let state = self.write_seq.state.load(Ordering::Acquire);
+        let now = state >> PENDING_BITS;
         if now == since_epoch {
             return DirtyDrain::Unchanged;
         }
         if now < since_epoch
             || now.wrapping_sub(since_epoch) > RING_LEN as u64
-            || self.write_seq.pending.load(Ordering::Acquire) != 0
+            || (state & PENDING_MASK) != 0
         {
             return DirtyDrain::Overflow { current_epoch: now };
         }
         let start_len = out.len();
         for g in (since_epoch + 1)..=now {
             let entry = self.ring[(g as usize) & RING_MASK].load(Ordering::Acquire);
-            if (entry >> SLOT_BITS) != (g & ((1u64 << (64 - SLOT_BITS)) - 1)) {
+            if (entry >> SLOT_BITS) != (g & TAG_MASK) {
                 out.truncate(start_len);
                 return DirtyDrain::Overflow { current_epoch: now };
             }
             out.push((entry & SLOT_MASK) as u32);
         }
         // Re-verify no wrap clobbered our earliest read entry while draining.
-        let after = self.write_seq.write_seq.load(Ordering::Acquire);
+        let after = self.write_seq.state.load(Ordering::Acquire) >> PENDING_BITS;
         if after < since_epoch || after.wrapping_sub(since_epoch) > RING_LEN as u64 {
             out.truncate(start_len);
             return DirtyDrain::Overflow { current_epoch: after };
@@ -334,20 +380,56 @@ mod tests {
         let threads = 4usize;
         let per_thread = 256u32;
         let base_epoch = ring.epoch();
+        // Record a sentinel slot strictly after `base_epoch` so concurrent
+        // readers can assert it is never falsely classified clean.
+        let sentinel_slot = 70_000u32;
+        ring.record_dirty(sentinel_slot);
 
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         std::thread::scope(|scope| {
-            for t in 0..threads {
-                let r = Arc::clone(&ring);
-                scope.spawn(move || {
-                    let start = (t as u32) * 1024;
-                    for k in 0..per_thread {
-                        r.record_dirty(start + k);
+            let reader_ring = Arc::clone(&ring);
+            let reader_done = Arc::clone(&done);
+            let reader = scope.spawn(move || {
+                let mut buf = Vec::new();
+                while !reader_done.load(Ordering::Acquire) {
+                    let snap = reader_ring.epoch();
+                    if snap > base_epoch {
+                        assert!(!reader_ring.is_slot_clean(sentinel_slot, base_epoch));
+                        assert!(!reader_ring.is_range_clean_at(sentinel_slot, 1, base_epoch, snap));
                     }
-                });
+                    buf.clear();
+                    if let DirtyDrain::Exact { count, current_epoch } =
+                        reader_ring.drain_since(base_epoch, &mut buf)
+                    {
+                        assert!(current_epoch > base_epoch);
+                        assert_eq!(count, buf.len());
+                        assert_eq!(buf[0], sentinel_slot);
+                    }
+                }
+            });
+            let writers: Vec<_> = (0..threads)
+                .map(|t| {
+                    let r = Arc::clone(&ring);
+                    scope.spawn(move || {
+                        let start = (t as u32) * 1024;
+                        for k in 0..per_thread {
+                            r.record_dirty(start + k);
+                        }
+                    })
+                })
+                .collect();
+            for w in writers {
+                w.join().unwrap();
             }
+            done.store(true, Ordering::Release);
+            reader.join().unwrap();
         });
 
-        let expected = (threads as u64) * u64::from(per_thread);
+        let expected = 1 + (threads as u64) * u64::from(per_thread);
+        assert_eq!(
+            ring.write_seq.state.load(Ordering::Acquire),
+            expected << PENDING_BITS
+        );
         assert_eq!(ring.epoch(), expected);
         let mut out = Vec::new();
         assert_eq!(
@@ -357,7 +439,9 @@ mod tests {
                 count: expected as usize,
             }
         );
+        assert_eq!(out[0], sentinel_slot);
         out.sort_unstable();
+        assert!(out.binary_search(&sentinel_slot).is_ok());
         for t in 0..threads {
             let start = (t as u32) * 1024;
             for k in 0..per_thread {
@@ -412,12 +496,14 @@ mod tests {
     #[test]
     fn pending_writer_guard_blocks_stale_block_gen_and_partial_drain() {
         let ring = MirrorDirtyRing::new();
-        ring.write_seq.pending.store(1, Ordering::Release);
-        ring.write_seq.write_seq.store(1, Ordering::Release);
+        ring.write_seq
+            .state
+            .store((1u64 << PENDING_BITS) | 1, Ordering::Release);
 
-        // `write_seq` advanced before `ring[1]` / `block_gen[b]` landed: both
-        // `is_range_clean_at` and `drain_since` must fail closed instead of
-        // reporting a false-clean block or missing slot 200.
+        // `state` advanced epoch to 1 with `pending == 1` before `ring[1]` /
+        // `block_gen[b]` landed: `is_range_clean`, `is_range_clean_at`, and
+        // `drain_since` must fail closed instead of reporting a false-clean block
+        // or missing slot 200.
         assert!(!ring.is_range_clean(0, 64, 0));
         assert!(!ring.is_range_clean_at(0, 64, 0, 1));
         let mut drained = Vec::new();
@@ -431,10 +517,14 @@ mod tests {
         let packed = (1u64 << SLOT_BITS) | 200u64;
         ring.ring[1].store(packed, Ordering::Release);
         ring.block_gen[200 >> 6].fetch_max(1, Ordering::Release);
-        ring.write_seq.pending.store(0, Ordering::Release);
+        ring.write_seq
+            .state
+            .store(1u64 << PENDING_BITS, Ordering::Release);
 
         assert!(ring.is_range_clean_at(0, 64, 0, 1));
         assert!(!ring.is_range_clean_at(200, 1, 0, 1));
+        // Synthetic wrap where observed epoch is below caller `now` fails closed.
+        assert!(!ring.is_range_clean_at(0, 64, 0, 2));
         assert_eq!(
             ring.drain_since(0, &mut drained),
             DirtyDrain::Exact {
@@ -443,5 +533,67 @@ mod tests {
             }
         );
         assert_eq!(drained, vec![200]);
+    }
+
+    #[test]
+    fn packed_state_tag_boundary_epoch_wrap_and_max_pending_detection() {
+        // 40-bit ring tag boundary: 48-bit epoch advances past `TAG_MASK` cleanly
+        // while ring entry tag wraps modulo 2^40 to match `g & TAG_MASK`.
+        let ring = MirrorDirtyRing::new();
+        ring.write_seq
+            .state
+            .store(TAG_MASK << PENDING_BITS, Ordering::Release);
+        let e0 = ring.epoch();
+        assert_eq!(e0, TAG_MASK);
+        ring.record_dirty(42);
+        let e1 = ring.epoch();
+        assert_eq!(e1, TAG_MASK + 1);
+        assert_eq!(
+            ring.write_seq.state.load(Ordering::Acquire),
+            e1 << PENDING_BITS
+        );
+        assert!(ring.is_range_clean_at(0, 42, e0, e1));
+        assert!(!ring.is_range_clean_at(42, 1, e0, e1));
+        let mut drained = Vec::new();
+        assert_eq!(
+            ring.drain_since(e0, &mut drained),
+            DirtyDrain::Exact {
+                current_epoch: e1,
+                count: 1,
+            }
+        );
+        assert_eq!(drained, vec![42]);
+
+        // 48-bit epoch wrap: wraps cleanly to 0 without leaving bit 48 in `block_gen`.
+        let wrapped = MirrorDirtyRing::new();
+        wrapped
+            .write_seq
+            .state
+            .store(EPOCH_MASK << PENDING_BITS, Ordering::Release);
+        let w0 = wrapped.epoch();
+        assert_eq!(w0, EPOCH_MASK);
+        wrapped.record_dirty(7);
+        assert_eq!(wrapped.write_seq.state.load(Ordering::Acquire), 0);
+        assert_eq!(wrapped.epoch(), 0);
+        assert_eq!(wrapped.block_gen[0].load(Ordering::Acquire), 0);
+        assert!(!wrapped.is_range_clean_at(1000, 64, w0, 0));
+        drained.clear();
+        assert_eq!(
+            wrapped.drain_since(w0, &mut drained),
+            DirtyDrain::Overflow { current_epoch: 0 }
+        );
+
+        // Max 16-bit nonzero `pending` count is detected on the same atomic load.
+        wrapped
+            .write_seq
+            .state
+            .store((2u64 << PENDING_BITS) | PENDING_MASK, Ordering::Release);
+        assert_eq!(wrapped.epoch(), 2);
+        assert!(!wrapped.is_range_clean(0, 64, 0));
+        assert!(!wrapped.is_range_clean_at(0, 64, 0, 2));
+        assert_eq!(
+            wrapped.drain_since(0, &mut drained),
+            DirtyDrain::Overflow { current_epoch: 2 }
+        );
     }
 }
