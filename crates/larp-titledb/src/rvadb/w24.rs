@@ -193,10 +193,10 @@ mod tests {
             decode_rip_target(rt_local_shadows::CONST_COST_AND_HAIR_RVA, 6, d0),
             rt_local_shadows::FLAG_CONST_COST_RVA
         );
-        let d1_orig = rt_local_shadows::CONST_COST_AND_HAIR_ORIG[8..12]
+        let d1_orig: [u8; 4] = rt_local_shadows::CONST_COST_AND_HAIR_ORIG[8..12]
             .try_into()
             .unwrap();
-        let d1_patch = rt_local_shadows::CONST_COST_AND_HAIR_PATCH[8..12]
+        let d1_patch: [u8; 4] = rt_local_shadows::CONST_COST_AND_HAIR_PATCH[8..12]
             .try_into()
             .unwrap();
         assert_eq!(d1_orig, d1_patch);
