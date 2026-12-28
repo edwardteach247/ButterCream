@@ -5,12 +5,11 @@ use anyhow::{Context, Result, bail, ensure};
 use iced_x86::{Decoder, DecoderOptions};
 use larp_loader::larp_titledb::{SymbolId, TitleDb};
 use larp_pe::ImageInfo;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Shared pair read by the title's UI references and its settings copy.
 /// It is published only after the title's references have been patched.
 static STAGE_ADDRESS: AtomicUsize = AtomicUsize::new(0);
-static RECREATE_UI: AtomicU8 = AtomicU8::new(0);
 static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
 static RESET_REQUEST: AtomicUsize = AtomicUsize::new(0);
 static OUTPUT: AtomicU64 = AtomicU64::new(0);
@@ -86,24 +85,9 @@ pub fn resetting() {
             .fetch_max(crate::hooks::ui_pool_bytes_for_layout(stage, output), Ordering::AcqRel);
         current.store(desired, Ordering::Release);
         larp_hle::modules::d3d12x::set_active_virtual_size(stage);
-        RECREATE_UI.store(1, Ordering::Release);
+        crate::hooks::pulse_recreate_ui();
         tracing::info!(width = stage.0, height = stage.1, "HUD: applying stage at frame reset");
     }
-}
-
-/// Preserve the game's comparison unless a HUD resize requested a rebuild.
-/// The byte exchange consumes that request once on the render thread; the
-/// original comparison and its flags are retained for ordinary frame resets.
-fn recreate_ui_compare_stub(request: usize, title_flag: usize) -> Vec<u8> {
-    let mut code = vec![0x52, 0x50, 0x48, 0xba]; // push rdx; push rax; mov rdx, request
-    code.extend_from_slice(&(request as u64).to_le_bytes());
-    code.extend_from_slice(&[0x31, 0xc0, 0x86, 0x02, 0x84, 0xc0, 0x58, 0x75, 0x0e]);
-    // xor eax,eax; xchg [rdx],al; test al,al; pop rax; jnz force
-    code.extend_from_slice(&[0x48, 0xba]); // mov rdx, title_flag
-    code.extend_from_slice(&(title_flag as u64).to_le_bytes());
-    code.extend_from_slice(&[0x38, 0x02, 0x5a, 0xc3]); // cmp [rdx],al; pop rdx; ret
-    code.extend_from_slice(&[0x5a, 0xc3]); // force: pop rdx; ret (ZF = 0)
-    code
 }
 
 const RETAIL: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -197,19 +181,9 @@ pub fn install(base: usize, hash: &str, original: &[u8], output: (u32, u32)) -> 
         applied += 1;
     }
     // The title normally rebuilds these resources only when its legacy UI
-    // flag changes. This checked stub can request the same path for a size
-    // change, while retaining the original comparison on all other resets.
-    let db = TitleDb::retail_1_0_2_1();
-    let compare = db
-        .resolve(base, SymbolId::HudRecreateUiCompare)
-        .context("HUD compare site missing from TitleDb")?;
-    let legacy_flag = db
-        .resolve(base, SymbolId::HudLegacyUiFlag)
-        .context("HUD legacy UI flag missing from TitleDb")?;
-    let expected = [0x38, 0x05, 0xc5, 0x60, 0x4b, 0x08];
-    let stub = recreate_ui_compare_stub(&RECREATE_UI as *const AtomicU8 as usize, legacy_flag);
-    // SAFETY: the title image is hash-verified and no title thread runs yet.
-    unsafe { larp_loader::call_stub(compare, &expected, &stub) }?;
+    // flag changes. Share the checked stub with live resolution switching so
+    // `HudRecreateUiCompare` is patched at most once.
+    crate::hooks::install_recreate_ui_compare_stub(hash, base)?;
     // SAFETY: memory remains allocated until process termination.
     let actual = unsafe { (*(memory as *const AtomicU64)).load(Ordering::Relaxed) };
     STAGE_ADDRESS.store(memory, Ordering::Release);

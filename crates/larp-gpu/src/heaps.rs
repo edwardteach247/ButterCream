@@ -84,6 +84,7 @@ const MOST: u64 = 32 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HeapTierConfig {
     ultra_low_vram: bool,
+    tight_vram: bool,
     tight_dxr_vram: bool,
     budget_mb: u64,
     card_heap_bytes: u64,
@@ -215,17 +216,18 @@ fn resolve_heap_tier_full(
 ) -> HeapTierConfig {
     let budget = figures.map_or(0, |f| f.budget);
     let ultra_low_vram = crate::texheap::is_ultra_low_vram_budget(budget);
-    let tight_dxr_vram =
-        !ultra_low_vram && dxr_capable && budget > 0 && budget <= TIGHT_DXR_VRAM_MAX_BYTES;
+    let tight_vram = !ultra_low_vram && budget > 0 && budget <= TIGHT_DXR_VRAM_MAX_BYTES;
+    let tight_dxr_vram = tight_vram && dxr_capable;
     let compact_tile_heaps = ultra_low_vram || tight_dxr_vram;
     let card_heap_bytes = card_heap_bytes_for(ultra_low_vram, tight_dxr_vram, card_env);
     HeapTierConfig {
         ultra_low_vram,
+        tight_vram,
         tight_dxr_vram,
         budget_mb: budget >> 20,
         card_heap_bytes,
         rt_tiles_4mb: rt_tile_heap_4mb_for(compact_tile_heaps, rt_env),
-        geom_heap_bytes: tile_pool_heap_bytes_for(ultra_low_vram, tight_dxr_vram, card_heap_bytes, card_env, geom_env_mb),
+        geom_heap_bytes: tile_pool_heap_bytes_for(ultra_low_vram, tight_vram, card_heap_bytes, card_env, geom_env_mb),
         textiles_heap_bytes: tile_pool_heap_bytes_for(ultra_low_vram, tight_dxr_vram, card_heap_bytes, card_env, textiles_env_mb),
         fine_textiles_heap_bytes: fine_tile_pool_heap_bytes_for(budget, card_heap_bytes, textiles_env_mb),
     }
@@ -307,6 +309,11 @@ fn heap_tier() -> HeapTierConfig {
         }
         cfg
     })
+}
+
+/// True on tight `<= 8.5 GiB` non-ultra-low-VRAM GPUs (incl. non-DXR 8 GB Pascal).
+pub(crate) fn is_tight_vram() -> bool {
+    heap_tier().tight_vram
 }
 
 /// True on tight `<= 8.5 GiB` DXR/RT-capable GPUs (e.g. RTX 5060 / 5060 Ti 8 GB).
@@ -3137,9 +3144,19 @@ mod tests {
         let ulv_card_off = resolve_heap_tier_ex(Some(fig(2_494)), Some(false), None, None, None);
         assert_eq!(ulv_card_off.geom_heap_bytes, 32 << 20);
         assert_eq!(ulv_card_off.textiles_heap_bytes, 32 << 20);
+        // Non-DXR 8 GB Pascal (`tight_vram && !tight_dxr_vram`, cyc75 `drv_max -294 MiB`,
+        // `1% +13.1%`, `0` CreateHeap stalls) gets 8 MiB `CardGeometry` heaps while keeping
+        // `textiles`/`card` at 32/32 MiB unless overridden.
         let non_ulv = resolve_heap_tier_ex(Some(fig(7_162)), None, None, None, None);
-        assert_eq!(non_ulv.geom_heap_bytes, 32 << 20);
+        assert!(non_ulv.tight_vram);
+        assert!(!non_ulv.tight_dxr_vram);
+        assert_eq!(non_ulv.geom_heap_bytes, 8 << 20);
         assert_eq!(non_ulv.textiles_heap_bytes, 32 << 20);
+        assert_eq!(non_ulv.card_heap_bytes, 32 << 20);
+        let non_ulv_geom_off = resolve_heap_tier_ex(Some(fig(7_162)), None, None, Some(0), None);
+        assert_eq!(non_ulv_geom_off.geom_heap_bytes, 32 << 20);
+        // Ultra-low-VRAM (<= 4,608 MiB) stays at 4 MiB geom heaps and is NOT flagged tight_vram.
+        assert!(!ulv.tight_vram);
         // NS3-2.3 `h8` promotion (5060-lead Cycle 20+21 double-sealed): <=8.5 GiB DXR/RT-capable
         // GPUs (RTX 5060 / 5060 Ti 8 GB) auto-enable 8/8/4/16 MiB heaps; 12 GB DXR and 8 GB
         // non-DXR (Pascal) stay at 32 MiB; <=4.5 GiB ultra-low VRAM stays 4/4/4/8 MiB.

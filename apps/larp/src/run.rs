@@ -537,6 +537,14 @@ pub fn run(
     }
     // Cutscene letterbox bar removal (`title+0x1914942`, auto on ultrawide >16:9 or `LARP_NO_LETTERBOX=1`).
     crate::letterbox::install(&hash, image.base(), image.info().size_of_image as usize);
+    // Dynamic UI pool load stub + `HudRecreateUiCompare` pulse + retail listener-readiness gate
+    // so F10 Apply changes `resolution`, `upscaler`, and `upscaler_mode` live without restart.
+    crate::hooks::install_live_output(
+        &hash,
+        image.base(),
+        matches!(console, Console::SeriesS),
+        image.info().size_of_image as usize,
+    );
     // NS3-1.5 (`W23A-4` #1405): pack-entry null-type guard (`EntryTypeRead` -> NO_TYPE).
     larp_loader::entry_type::install(&hash, image.base());
     // NS3-1.5 (`W23A-9(d)` clean-room): 128-task recording ring wait cap symbol verification.

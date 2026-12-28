@@ -210,7 +210,23 @@ fn asked_upscaler() -> u32 {
 
 /// Settled output once the host has confirmed render-pool/UI budgets for this size
 /// (`01-vodka bc10254`: enables experimental Series S DLAA through 2560x1440).
-static BUDGETED_OUTPUT: OnceLock<(u32, u32)> = OnceLock::new();
+/// Updated dynamically on live output-resolution frame resets.
+static BUDGETED_OUTPUT: AtomicU64 = AtomicU64::new(0);
+
+fn budgeted_output() -> Option<(u32, u32)> {
+    let packed = BUDGETED_OUTPUT.load(Relaxed);
+    (packed != 0).then(|| (packed as u32, (packed >> 32) as u32))
+}
+
+/// Optional build-specific check ensuring the title's boot init DAG and frame-reset
+/// listener singletons exist before raising `g_frame_reset_request` (prevents the
+/// retail 1.0.2.1 `+0x577d480` / `+0x2a615de` early-reset NULL deref).
+static RESET_LISTENERS_READY: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// Registers the build-specific listener-readiness gate checked by [`render_frame_begins`].
+pub fn set_reset_listeners_ready(check: fn() -> bool) {
+    let _ = RESET_LISTENERS_READY.set(check);
+}
 
 /// Called once after custom resolution / UI pool budget checks succeed.
 /// Whether the next frame reset will use an external temporal upscaler
@@ -276,7 +292,9 @@ impl RrCameraCarry {
 }
 
 pub fn render_pools_ready(width: u32, height: u32) {
-    let _ = BUDGETED_OUTPUT.set((width, height));
+    if width != 0 && height != 0 {
+        BUDGETED_OUTPUT.store(u64::from(width) | (u64::from(height) << 32), Relaxed);
+    }
 }
 
 const NATIVE: f32 = 0.98;
@@ -304,7 +322,7 @@ fn native_allowed(console: crate::console::Console, upscaler: u32, output: Optio
 /// Whether Native / DLAA is allowed for the current console, upscaler, and settled output.
 pub fn native_available() -> bool {
     let backend = if NOT_USED.get().is_some() { OWN } else { asked_upscaler() };
-    native_allowed(crate::console::current(), backend, BUDGETED_OUTPUT.get().copied())
+    native_allowed(crate::console::current(), backend, budgeted_output())
 }
 
 fn resolved_scale(scale: f32, console: crate::console::Console, upscaler: u32, output: Option<(u32, u32)>) -> f32 {
@@ -370,7 +388,7 @@ fn asked_scale_for(upscaler: u32) -> f32 {
     } else {
         f32::from_bits(ASKED_SCALE.load(Relaxed))
     };
-    let scale = resolved_scale(raw, crate::console::current(), upscaler, BUDGETED_OUTPUT.get().copied());
+    let scale = resolved_scale(raw, crate::console::current(), upscaler, budgeted_output());
     if scale != raw {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -542,7 +560,8 @@ fn should_raise_reset_request(request: usize, taken: u64, asked: u64, phases_rea
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    let phases_ready = crate::pipeline::render_phases_ready();
+    let listeners_ready = RESET_LISTENERS_READY.get().is_none_or(|f| f());
+    let phases_ready = crate::pipeline::render_phases_ready() && listeners_ready;
     let can_ask = phases_ready && request != 0 && taken != NOT_TAKEN;
     let upscaler_on = wanted() && NOT_USED.get().is_none();
     let end_raw = crate::rrraw::state::frame_begins(can_ask);

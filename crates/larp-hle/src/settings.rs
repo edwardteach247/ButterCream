@@ -149,6 +149,12 @@ impl Opt {
                 When::Start("no hook of the condition of the settings manager's update")
             }
             When::Reset
+                if matches!(self.def.target, Target::OutputSize { .. })
+                    && !LIVE_OUTPUT_HOOK_READY.load(Ordering::Acquire) =>
+            {
+                When::Start("live resolution switching is unavailable on this build")
+            }
+            When::Reset
                 if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale | Target::FsrVersion)
                     && !larp_gpu::dlss::live() =>
             {
@@ -1701,6 +1707,33 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
 }
 
 static FORCE_TWO_PLANE_UI_4K: AtomicBool = AtomicBool::new(false);
+static LIVE_OUTPUT_HOOK_READY: AtomicBool = AtomicBool::new(false);
+static LAST_APPLIED_OUTPUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LIVE_OUTPUT_HOOKS: std::sync::OnceLock<(fn(u32, u32), fn(u32, u32))> = std::sync::OnceLock::new();
+
+/// Registers the build-specific hooks that resize the title's UI pool / output
+/// override cave before and after a live `resolution` frame reset.
+pub fn set_live_output_hooks(prepare: fn(u32, u32), applied: fn(u32, u32)) {
+    let _ = LIVE_OUTPUT_HOOKS.set((prepare, applied));
+    LIVE_OUTPUT_HOOK_READY.store(true, Ordering::Release);
+}
+
+fn note_applied_output(width: u32, height: u32, first: bool) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let packed = u64::from(width) | (u64::from(height) << 32);
+    let prev = LAST_APPLIED_OUTPUT.swap(packed, Ordering::AcqRel);
+    larp_gpu::overlay::perf::set_game_resolution(width, height);
+    if !first && prev != packed {
+        if let Some((_, applied)) = LIVE_OUTPUT_HOOKS.get() {
+            applied(width, height);
+        }
+        larp_gpu::set_present_size(width, height);
+        larp_gpu::dlss::render_pools_ready(width, height);
+        tracing::info!(width, height, "resolution: applied live output size change");
+    }
+}
 
 /// Records that the 128 MiB 2-plane UI pool and `SETTINGS_CAVE` (`+0x638 = 1`)
 /// are installed for `3840x2160`, so `put(Target::OutputSize)` keeps `+0x638 = 1`
@@ -2086,6 +2119,13 @@ pub unsafe fn applying(block: *mut u8) {
     }
     // SAFETY: all distance fields in the caller's block are final now.
     let draw = unsafe { AppliedDraw::read(block) };
+    let applied_output = s
+        .opts
+        .iter()
+        .find(|o| matches!(o.def.target, Target::OutputSize { .. }))
+        // SAFETY: `block` is a readable `BLOCK_SIZE` settings block.
+        .and_then(|o| unsafe { get(block, o.def.target) })
+        .map(size_of);
     if s.applied.replace(draw) != Some(draw) {
         tracing::info!("settings: draw apply {draw:?}");
         CHECK_DRAW.store(true, Ordering::Release);
@@ -2101,6 +2141,12 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
+    }
+    drop(guard);
+    // Run live-output hooks after releasing `STATE` so callbacks such as
+    // `prepare_live_output` -> `low_preset()` never self-deadlock.
+    if let Some((w, h)) = applied_output {
+        note_applied_output(w, h, first);
     }
 }
 
@@ -2288,6 +2334,7 @@ pub unsafe fn asking(manager: usize, world_lod: *const f32) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
+    let mut pending_output: Option<(u32, u32)> = None;
     let rt_changed = RT_DIRTY.swap(false, Ordering::AcqRel) || apply_hw_rt_off;
     let gfx_changed = GFX_DIRTY.swap(false, Ordering::AcqRel)
         || (apply_hw_rt_off && GFX_ULTRA.load(Ordering::Relaxed));
@@ -2349,6 +2396,12 @@ pub unsafe fn asking(manager: usize, world_lod: *const f32) {
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
+            if matches!(o.def.target, Target::OutputSize { .. }) {
+                let (w, h) = size_of(v);
+                if w > 0 && h > 0 {
+                    pending_output = Some((w, h));
+                }
+            }
             if o.def.env == Some("LARP_FRAME_RATE") {
                 larp_gpu::frame::set_cap_fps(v.round() as u32);
                 larp_gpu::reflex::set_frame_cap(v);
@@ -2484,6 +2537,13 @@ pub unsafe fn asking(manager: usize, world_lod: *const f32) {
     drop(guard);
     if given.is_empty() {
         return;
+    }
+    // Prepare UI pool / output cave outside `STATE` so callbacks never
+    // self-deadlock on `larp_hle::settings::low_preset()`.
+    if let Some((w, h)) = pending_output
+        && let Some((prepare, _)) = LIVE_OUTPUT_HOOKS.get()
+    {
+        prepare(w, h);
     }
     // SAFETY: the manager's vtable and its set slot (the table); the set
     // reads the copy (frame_settings_copy into its pending block) and does
