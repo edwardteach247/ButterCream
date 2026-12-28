@@ -556,6 +556,10 @@ pub const SETTINGS: &[Setting] = &[
             c("zh-TW", 6.0),
             c("es", 7.0),
             c("pt-BR", 8.0),
+            c("it", 9.0),
+            c("ja", 10.0),
+            c("ko", 11.0),
+            c("ru", 12.0),
         ],
         when: When::Now,
         env: Some("LARP_LANGUAGE"),
@@ -1524,8 +1528,6 @@ pub enum SettingStore {
     MenuStyle,
     /// `controls.ini` (mouse and camera options read by `larp_hle::modules::gameinput`).
     ControlsIni,
-    /// `dlssnr-amd.ini` beside `kgnr.dll` (DLSS 5 Neural Rendering).
-    NrIni,
 }
 
 impl SettingStore {
@@ -1534,7 +1536,6 @@ impl SettingStore {
             SettingStore::SettingsIni => "settings.ini",
             SettingStore::MenuStyle => "menu_style.ini",
             SettingStore::ControlsIni => "controls.ini",
-            SettingStore::NrIni => "dlssnr-amd.ini",
         }
     }
 }
@@ -1586,7 +1587,7 @@ pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 
 /// Single-source declarative table of every player-facing setting (`SETTINGS` + `STARTS`).
 pub const SETTINGS_SCHEMA: &[SettingDef] = &[
-    SettingDef { key: "language", env: "LARP_LANGUAGE", store: SettingStore::SettingsIni, default: "auto", domain: "en|de|fr|pl|tr|zh-CN|zh-TW|es|pt-BR", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_core::i18n" },
+    SettingDef { key: "language", env: "LARP_LANGUAGE", store: SettingStore::SettingsIni, default: "auto", domain: "en|de|fr|pl|tr|zh-CN|zh-TW|es|pt-BR|it|ja|ko|ru", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_core::i18n" },
     SettingDef { key: "resolution", env: "LARP_RESOLUTION", store: SettingStore::SettingsIni, default: "title", domain: "7680x1440|5760x1080|5120x2880|5120x2160|3840x2400|3840x2160|3840x1200|3440x1440|3200x2000|3200x1800|2880x1800|2560x1600|2560x1440|1920x1200|1920x1080|1680x1050|1664x936|1280x800|1280x720|1024x576|960x540", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Display", consumer_id: "title::settings_block+0x654/0x658" },
     SettingDef { key: "frame_rate", env: "LARP_FRAME_RATE", store: SettingStore::SettingsIni, default: "title", domain: "30|40|60|72|90|92|116|120|138|144|158|165|224|240|uncapped", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "title::settings_block+0x660" },
     SettingDef { key: "upscaler", env: "LARP_UPSCALER", store: SettingStore::SettingsIni, default: "DLSS where the card has it, else FSR", domain: "off|dlss|fsr|dittosr|dlss-rr|xess", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::dlss" },
@@ -1764,14 +1765,6 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     SettingDef { key: "stretch", env: "LARP_STRETCH", store: SettingStore::MenuStyle, default: "0", domain: "0|1", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::planes" },
     SettingDef { key: "stream_budget", env: "", store: SettingStore::MenuStyle, default: "default", domain: "default|2000|3000|4000|5000|6000", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp::run::stream_budget" },
     SettingDef { key: "card_budget", env: "", store: SettingStore::MenuStyle, default: "default", domain: "default|4096|6144|8192|10240|12288", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp::run::card_budget" },
-    SettingDef { key: "nr_enabled", env: "", store: SettingStore::NrIni, default: "1", domain: "1|0", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::nr::set_live_enabled" },
-    SettingDef { key: "nr_style", env: "", store: SettingStore::NrIni, default: "0", domain: "0|1|2", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::nr::ini" },
-    SettingDef { key: "nr_intensity", env: "", store: SettingStore::NrIni, default: "0.50", domain: "0.50|0.75|1.00|1.15|1.25|1.50|1.75|2.00", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::nr::ini" },
-    SettingDef { key: "nr_structure", env: "", store: SettingStore::NrIni, default: "0.50", domain: "0.50|0.75|1.00|1.15|1.25|1.50", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::nr::ini" },
-    SettingDef { key: "nr_tone", env: "", store: SettingStore::NrIni, default: "0.00", domain: "0.00|0.20|0.40|0.60|0.80|1.00", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::nr::ini" },
-    SettingDef { key: "nr_skin", env: "", store: SettingStore::NrIni, default: "0.25", domain: "0.25|0.50|-1.00", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::nr::ini" },
-    SettingDef { key: "nr_color", env: "", store: SettingStore::NrIni, default: "0.75", domain: "0.75|0.85|0.95|1.00|1.15", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::nr::ini" },
-    SettingDef { key: "nr_scale", env: "", store: SettingStore::NrIni, default: "0.65", domain: "0.65|0.75|0.85|1.00", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::nr::ini" },
     SettingDef { key: "dlss_nr", env: "LARP_DLSS_NR", store: SettingStore::MenuStyle, default: "0", domain: "0|1", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::dlssnr::set_live_enabled" },
     SettingDef { key: "dlss_nr_scale", env: "LARP_DLSS_NR_SCALE", store: SettingStore::MenuStyle, default: "67", domain: "50|67|75|100", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::dlssnr::ask_scale_quarters" },
     SettingDef { key: "dlss_nr_style", env: "LARP_DLSS_NR_STYLE", store: SettingStore::MenuStyle, default: "natural", domain: "standard|natural|cinematic", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::dlssnr::ask_style" },
@@ -1789,8 +1782,8 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     SettingDef { key: "phone_touch", env: "LARP_PHONE_TOUCH", store: SettingStore::MenuStyle, default: "0", domain: "0|1", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Controls", consumer_id: "larp_hle::native::phone_touch" },
     // Wave 8.1-A Track Q (`Q-0.1..Q-0.8`, `Q-1.1..Q-1.3`, `Q-2.3`): zero-placebo single-source schema parity.
     // Zero-cache live post-FX (NEVER exposes cache-busting legacy LARP_NO_VIGNETTE).
-    SettingDef { key: "dark_edges", env: "LARP_DARK_EDGES", store: SettingStore::MenuStyle, default: "1", domain: "1|0", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::effects_live::dark_edges" },
-    SettingDef { key: "depth_of_field", env: "LARP_DEPTH_OF_FIELD", store: SettingStore::MenuStyle, default: "1", domain: "1|0", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::effects_live::dof" },
+    SettingDef { key: "dark_edges", env: "LARP_DARK_EDGES", store: SettingStore::MenuStyle, default: "1", domain: "1|0", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp::effects::on_live_fx_toggle" },
+    SettingDef { key: "depth_of_field", env: "LARP_DEPTH_OF_FIELD", store: SettingStore::MenuStyle, default: "1", domain: "1|0", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp::effects::on_live_fx_toggle" },
     SettingDef { key: "no_aim_vignette", env: "LARP_NO_AIM_VIGNETTE", store: SettingStore::MenuStyle, default: "0", domain: "0|1", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp::effects::aim_vignette" },
     SettingDef { key: "screenfx_vignette", env: "LARP_SCREENFX_VIGNETTE", store: SettingStore::MenuStyle, default: "1", domain: "1|0", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_hle::screenfx::vignette" },
     SettingDef { key: "screenfx_grain", env: "LARP_SCREENFX_GRAIN", store: SettingStore::MenuStyle, default: "1", domain: "1|0", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_hle::screenfx::grain" },
@@ -1820,7 +1813,9 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     SettingDef { key: "frame_warp", env: "LARP_FRAME_WARP", store: SettingStore::MenuStyle, default: "0", domain: "0|1", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::framewarp" },
     SettingDef { key: "frame_warp_max_deg", env: "LARP_FRAME_WARP_MAX_DEG", store: SettingStore::MenuStyle, default: "6", domain: "2|4|6|8|12", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::framewarp::max_deg" },
     SettingDef { key: "no_letterbox", env: "LARP_NO_LETTERBOX", store: SettingStore::MenuStyle, default: "0", domain: "0|1", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp::letterbox" },
+    SettingDef { key: "uw_cutscenes", env: "LARP_UW_CUTSCENES", store: SettingStore::MenuStyle, default: "original", domain: "original|fill", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp::letterbox::install_cutscene_zoom" },
     SettingDef { key: "uw_map", env: "LARP_UW_MAP", store: SettingStore::MenuStyle, default: "0", domain: "0|1", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_hle::mapmouse::uw_map" },
+    SettingDef { key: "ds_hid", env: "LARP_DS_HID", store: SettingStore::MenuStyle, default: "1", domain: "1|0", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Controls", consumer_id: "larp_hle::modules::gameinput::playstation::mode" },
     SettingDef { key: "gamepad_hide_cursor", env: "LARP_GAMEPAD_HIDE_CURSOR", store: SettingStore::MenuStyle, default: "1", domain: "1|0", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Controls", consumer_id: "larp_hle::modules::gameinput::mouse::gamepad_hide_cursor" },
     // Player input & hotkeys (`Q-1.1`, `Q-1.2`; F11 strictly forbidden!).
     SettingDef { key: "kb_throttle_ramp", env: "LARP_KB_THROTTLE_RAMP", store: SettingStore::MenuStyle, default: "0", domain: "0|smooth|80|160|250|400", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Controls", consumer_id: "larp_hle::vehicle::kb_throttle_ramp" },
@@ -1891,7 +1886,12 @@ pub fn map_menu_ini_value(key: &str, value: &str) -> Option<&'static str> {
         },
         "dark_edges" | "depth_of_field" | "screenfx_vignette" | "screenfx_grain"
         | "screenfx_flares" | "screenfx_ca" | "ds_haptics" | "ds_bt_haptics"
-        | "gamepad_hide_cursor" | "mnk_enabled" => (value == "0").then_some("0"),
+        | "ds_hid" | "gamepad_hide_cursor" | "mnk_enabled" => (value == "0").then_some("0"),
+        "uw_cutscenes" => match value {
+            "original" => Some("original"),
+            "fill" => Some("fill"),
+            _ => None,
+        },
         "luma_sharpen" => match value {
             "0.25" => Some("0.25"),
             "0.5" => Some("0.5"),

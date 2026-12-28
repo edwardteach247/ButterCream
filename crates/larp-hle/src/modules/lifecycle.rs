@@ -320,7 +320,11 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (x, y, width, height) = if parent.is_null() && width >= 320 && height >= 200 {
+        restore_window_geom(x, y, width, height).unwrap_or_else(|| fit(parent, x, y, width, height))
+    } else {
+        fit(parent, x, y, width, height)
+    };
     // SAFETY: `name` is the title's NUL-terminated UTF-16 window caption.
     let name = if parent.is_null()
         && (style & wm::WS_CHILD) == 0
@@ -355,7 +359,11 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (x, y, width, height) = if parent.is_null() && width >= 320 && height >= 200 {
+        restore_window_geom(x, y, width, height).unwrap_or_else(|| fit(parent, x, y, width, height))
+    } else {
+        fit(parent, x, y, width, height)
+    };
     // SAFETY: `name` is the title's NUL-terminated ANSI window caption.
     let name = if parent.is_null()
         && (style & wm::WS_CHILD) == 0
@@ -411,6 +419,131 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
         (f64::from(width) * scale) as i32,
         (f64::from(height) * scale) as i32,
     )
+}
+
+/// Parses persisted `window_geom.ini` (`x,y,w,h`), rejecting malformed or tiny boxes.
+fn parse_window_geom(text: &str) -> Option<(i32, i32, i32, i32)> {
+    let raw = text.lines().find_map(|l| {
+        let t = l.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+            return None;
+        }
+        t.strip_prefix("window_geom")
+            .and_then(|rest| rest.trim_start().strip_prefix('='))
+            .map(str::trim)
+            .or(Some(t))
+    })?;
+    let mut parts = raw.split(',').map(|p| p.trim().parse::<i32>().ok());
+    let (Some(x), Some(y), Some(w), Some(h)) = (
+        parts.next().flatten(),
+        parts.next().flatten(),
+        parts.next().flatten(),
+        parts.next().flatten(),
+    ) else {
+        return None;
+    };
+    if parts.next().is_some() || w < 320 || h < 200 {
+        return None;
+    }
+    Some((x, y, w, h))
+}
+
+fn format_window_geom(x: i32, y: i32, w: i32, h: i32) -> String {
+    format!("window_geom = {x},{y},{w},{h}\n")
+}
+
+/// Clamps a saved window rectangle onto a live monitor work area so off-screen
+/// windows (e.g. after disconnecting a monitor) always open visibly.
+fn clamp_window_geom_to_work_area(
+    (x, y, w, h): (i32, i32, i32, i32),
+    work: RECT,
+) -> (i32, i32, i32, i32) {
+    let max_w = (work.right - work.left).max(320);
+    let max_h = (work.bottom - work.top).max(200);
+    let cw = w.clamp(320, max_w);
+    let ch = h.clamp(200, max_h);
+    let max_x = work.right - cw;
+    let max_y = work.bottom - ch;
+    let cx = x.clamp(work.left, max_x.max(work.left));
+    let cy = y.clamp(work.top, max_y.max(work.top));
+    (cx, cy, cw, ch)
+}
+
+fn restore_window_geom(
+    _x: i32,
+    _y: i32,
+    _width: i32,
+    _height: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+    };
+    if std::env::var("LARP_DISPLAY_MODE")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("borderless"))
+    {
+        return None;
+    }
+    let path = crate::settings::window_geom_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let geom @ (gx, gy, gw, gh) = parse_window_geom(&text)?;
+    let probe = RECT {
+        left: gx,
+        top: gy,
+        right: gx.saturating_add(gw),
+        bottom: gy.saturating_add(gh),
+    };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        rcMonitor: RECT::default(),
+        rcWork: RECT::default(),
+        dwFlags: 0,
+    };
+    // SAFETY: queries the nearest live monitor for the saved rectangle.
+    let ok = unsafe {
+        let mon = MonitorFromRect(&probe, MONITOR_DEFAULTTONEAREST);
+        !mon.is_null() && GetMonitorInfoW(mon, &mut info) != 0
+    };
+    if !ok {
+        return None;
+    }
+    let clamped = clamp_window_geom_to_work_area(geom, info.rcWork);
+    tracing::debug!(saved = ?geom, restored = ?clamped, "title window: restored window_geom.ini");
+    Some(clamped)
+}
+
+fn save_window_geom_if_windowed(hwnd: HWND) {
+    if !larp_gpu::is_title_window(hwnd) {
+        return;
+    }
+    let Some(path) = crate::settings::window_geom_path() else {
+        return;
+    };
+    let mut rc = RECT::default();
+    // SAFETY: plain queries on the live top-level title window.
+    let eligible = unsafe {
+        let style = wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE) as u32;
+        let framed = (style & (wm::WS_CAPTION | wm::WS_THICKFRAME)) != 0;
+        framed
+            && wm::IsIconic(hwnd) == 0
+            && wm::IsZoomed(hwnd) == 0
+            && wm::GetWindowRect(hwnd, &mut rc) != 0
+    };
+    if !eligible {
+        return;
+    }
+    let w = rc.right.saturating_sub(rc.left);
+    let h = rc.bottom.saturating_sub(rc.top);
+    if w < 320 || h < 200 {
+        return;
+    }
+    let content = format_window_geom(rc.left, rc.top, w, h);
+    let tmp = path.with_extension("ini.tmp");
+    if std::fs::write(&tmp, content.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 /// Puts our procedure in front of the title's.
@@ -477,6 +610,7 @@ extern "system" fn window_proc(
     // a close addressed to the title's presentation window ends the title (`#2205`).
     let close_target = is_close_request(message, wparam) && larp_gpu::is_title_window(hwnd);
     if let Some(why) = close_request(message, wparam, close_target) {
+        save_window_geom_if_windowed(hwnd);
         end_title(why, Box::new(|| {}));
         return 0;
     }
@@ -493,6 +627,7 @@ extern "system" fn window_proc(
     } else if message == wm::WM_EXITSIZEMOVE {
         // SAFETY: valid hooked window on its owning thread.
         unsafe { wm::KillTimer(hwnd, SIZE_MOVE_TIMER_ID) };
+        save_window_geom_if_windowed(hwnd);
     } else if message == wm::WM_TIMER && wparam == SIZE_MOVE_TIMER_ID {
         feed_watchdog_during_sizemove();
         return 0;
@@ -621,6 +756,24 @@ mod keep_active_tests {
         assert!(is_modal_menu_message(wm::WM_NCRBUTTONDOWN, 0));
         assert!(is_modal_menu_message(wm::WM_NCRBUTTONUP, 0));
         assert!(is_modal_menu_message(WM_POPUPSYSTEMMENU, 0));
+    }
+
+    #[test]
+    fn window_geom_roundtrip_and_monitor_clamp() {
+        let text = format_window_geom(100, 120, 1920, 1080);
+        assert_eq!(parse_window_geom(&text), Some((100, 120, 1920, 1080)));
+        assert_eq!(parse_window_geom("10, 20, 1280, 720"), Some((10, 20, 1280, 720)));
+        assert_eq!(parse_window_geom("window_geom = 0,0,100,100"), None);
+        assert_eq!(parse_window_geom("bad"), None);
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        assert_eq!(
+            clamp_window_geom_to_work_area((5000, -500, 2560, 1440), work),
+            (0, 0, 1920, 1040)
+        );
+        assert_eq!(
+            clamp_window_geom_to_work_area((1500, 800, 1280, 720), work),
+            (640, 320, 1280, 720)
+        );
     }
 
     #[test]
