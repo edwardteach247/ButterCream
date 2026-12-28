@@ -2352,6 +2352,7 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        let _ = self.m.fold_dom_false_nand_ballots();
         let bitcode = self.m.write();
         let sm_word = kind << 16 | (0x60 | sm_minor);
         let dxil_ver = 0x100u32 | sm_minor;
