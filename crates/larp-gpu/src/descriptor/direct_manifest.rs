@@ -12,7 +12,7 @@ use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use super::stage::KeyHasher;
+use crate::descriptor::stage::KeyHasher;
 
 /// Fast non-SipHash `u64` map (`KeyHasher`) eliminating `RandomState`/SipHash overhead
 /// on hot `DirectManifestCache` / `ProgramHashCache` lookups (`devpc-lead` ETW `-1.04%` CPU).
