@@ -2358,7 +2358,7 @@ fn scoped_gates_with_lowering(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     l: &Lowering,
-) -> [(&'static str, bool); 35] {
+) -> [(&'static str, bool); 36] {
     scoped_gates_eval(
         h,
         program,
@@ -2376,7 +2376,7 @@ fn scoped_gates_eval(
     l: &Lowering,
     scene_opt_on: bool,
     tile_balance_on: bool,
-) -> [(&'static str, bool); 35] {
+) -> [(&'static str, bool); 36] {
     let all = program.is_none() || sited;
     let ms = program.as_ref().is_none_or(|p| {
         p.stage == crate::HwStage::Ms || matches!(p.io, crate::native::StageIo::Ms(_))
@@ -2435,6 +2435,7 @@ fn scoped_gates_eval(
         ("emit/bitcode/opt/sm120_picks.rs", b2_picks),
         ("emit/bitcode/opt/use_recompute.rs", b2_recompute),
         ("emit/bitcode/opt/use_recompute/measured.rs", b2_recompute_measured),
+        ("emit/bitcode/pack.rs", cs && super::pack_compute_groups() > 1),
         ("emit/bitcode/pairs.rs", needs_pairs),
         ("emit/by_hash/sample_grad_bias.rs", h == 0xd4f7_cbbb_f181_e452),
         ("emit/cascade_tiles.rs", l.cascade_tiles.is_some() || l.fma_split),
@@ -2482,7 +2483,7 @@ fn scoped_gates(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     alike: bool,
-) -> [(&'static str, bool); 35] {
+) -> [(&'static str, bool); 36] {
     let mut l = lowering_for(h, &[]);
     l.alike = alike;
     scoped_gates_with_lowering(h, program, sited, &l)
@@ -2502,7 +2503,7 @@ pub(crate) fn scoped_gates_for_test(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     alike: bool,
-) -> [(&'static str, bool); 35] {
+) -> [(&'static str, bool); 36] {
     scoped_gates(h, program, sited, alike)
 }
 
