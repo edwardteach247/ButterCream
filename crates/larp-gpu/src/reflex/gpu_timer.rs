@@ -39,8 +39,12 @@ pub(crate) const MIN_VALID_US: u64 = 1;
 pub(crate) const MAX_VALID_US: u64 = 500_000;
 
 /// Stage 0 active-path counter: number of valid non-Reflex hardware GPU
-/// timestamp samples harvested and forwarded to `present_pacer::note_hw_gpu_us`.
+/// timestamp samples harvested and forwarded to `present_pacer::note_gpu_timer_us`.
 pub(crate) static PACER_HW_TIMESTAMP_SAMPLES: AtomicU64 = AtomicU64::new(0);
+/// Stage 0 counters tracking inline `begin` injection onto an existing open
+/// `DIRECT` list (`PreBatch` / slot-0 prelude) vs standalone `small_list()` fallback.
+pub(crate) static PACER_BEGIN_INLINE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PACER_BEGIN_STANDALONE: AtomicU64 = AtomicU64::new(0);
 
 static ATEXIT_REGISTERED: Once = Once::new();
 static LOGGED_FIRST_SAMPLE: AtomicBool = AtomicBool::new(false);
@@ -51,7 +55,9 @@ unsafe extern "C" {
 
 extern "C" fn log_shutdown_summary() {
     let n = PACER_HW_TIMESTAMP_SAMPLES.load(Relaxed);
-    if n == 0 {
+    let begin_inline = PACER_BEGIN_INLINE.load(Relaxed);
+    let begin_standalone = PACER_BEGIN_STANDALONE.load(Relaxed);
+    if n == 0 && begin_inline == 0 && begin_standalone == 0 {
         return;
     }
     let ema = present_pacer::gpu_tail_ema_us();
@@ -60,14 +66,25 @@ extern "C" fn log_shutdown_summary() {
         present_pacer::live_diagnostics();
     tracing::info!(
         pacer_hw_timestamp_samples = n,
+        begin_inline,
+        begin_standalone,
         gpu_tail_ema_us = ema,
         actively_pacing = active,
         wall_span,
         starvation_skips,
         last_sleep_us,
         frame_wall_ema_us,
-        "gpu_timer (shutdown): pacer_hw_timestamp_samples={n} gpu_tail_ema_us={ema} actively_pacing={active} wall_span={wall_span} starvation_skips={starvation_skips} last_sleep_us={last_sleep_us} frame_wall_ema_us={frame_wall_ema_us}"
+        "gpu_timer (shutdown): pacer_hw_timestamp_samples={n} begin_inline={begin_inline} begin_standalone={begin_standalone} gpu_tail_ema_us={ema} actively_pacing={active} wall_span={wall_span} starvation_skips={starvation_skips} last_sleep_us={last_sleep_us} frame_wall_ema_us={frame_wall_ema_us}"
     );
+}
+
+#[inline]
+pub(crate) fn note_begin_source(inline: bool) {
+    if inline {
+        PACER_BEGIN_INLINE.fetch_add(1, Relaxed);
+    } else {
+        PACER_BEGIN_STANDALONE.fetch_add(1, Relaxed);
+    }
 }
 
 #[inline]
@@ -78,6 +95,18 @@ pub(crate) fn samples_collected() -> u64 {
 #[inline]
 pub(crate) fn should_run_for(pacer_enabled: bool, reflex_supplies_timestamps: bool) -> bool {
     pacer_enabled && !reflex_supplies_timestamps
+}
+
+/// Restricts non-Reflex `gpu_timer` capture strictly to modes where Mode B
+/// (`UncappedRenderGate`) can actively consume timing (skipping Mode A AL2/Reflex,
+/// Mode C capped where wall-span timestamps are never trusted, and Mode D FG).
+#[inline]
+pub(crate) fn should_run_for_mode(
+    pacer_enabled: bool,
+    reflex_supplies_timestamps: bool,
+    mode_b_can_sleep: bool,
+) -> bool {
+    should_run_for(pacer_enabled, reflex_supplies_timestamps) && mode_b_can_sleep
 }
 
 /// Converts raw D3D12 timestamp ticks into clamped microseconds, rejecting
@@ -149,6 +178,12 @@ impl RingCore {
             }
         }
         (samples, count)
+    }
+
+    /// Lock-free check matching `RingCore::try_begin`'s duplicate/stale open guard.
+    #[inline]
+    pub(crate) fn is_open_and_fresh(open_frame_plus1: u64, frame_id: u64) -> bool {
+        open_frame_plus1 != 0 && frame_id.saturating_sub(open_frame_plus1 - 1) <= 2
     }
 
     /// Reserves `frame_id % 4` for `begin` if no frame is currently open (clearing
@@ -326,6 +361,10 @@ impl TimerState {
 pub(crate) struct PacerGpuTimer {
     state: Mutex<TimerState>,
     has_open: AtomicBool,
+    /// `0` when no slot is open; otherwise `open_frame.saturating_add(1).max(1)` so
+    /// subsequent submissions in the same frame skip `GetCompletedValue()` and the
+    /// state mutex entirely without losing stale-slot recovery after `> 2` frames.
+    open_frame_plus1: AtomicU64,
 }
 
 impl PacerGpuTimer {
@@ -333,14 +372,33 @@ impl PacerGpuTimer {
         Self {
             state: Mutex::new(TimerState::new()),
             has_open: AtomicBool::new(false),
+            open_frame_plus1: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn sync_open_atomics(&self, open_slot: Option<(usize, u64)>) {
+        match open_slot {
+            Some((_, frame)) => {
+                self.open_frame_plus1
+                    .store(frame.saturating_add(1).max(1), Release);
+                self.has_open.store(true, Release);
+            }
+            None => {
+                self.open_frame_plus1.store(0, Release);
+                self.has_open.store(false, Release);
+            }
         }
     }
 
     #[inline]
     fn active_mode() -> bool {
-        should_run_for(
-            present_pacer::enabled(),
+        let pacer_on = present_pacer::enabled();
+        let auth = crate::frame::cadence_engine::authority();
+        should_run_for_mode(
+            pacer_on,
             super::supplies_hw_gpu_timestamps(),
+            crate::frame::cadence_engine::allows_render_gate_sleep(auth, pacer_on),
         )
     }
 
@@ -350,12 +408,16 @@ impl PacerGpuTimer {
             let n = PACER_HW_TIMESTAMP_SAMPLES.fetch_add(1, Relaxed) + 1;
             let first = !LOGGED_FIRST_SAMPLE.swap(true, Relaxed);
             if first || n.is_multiple_of(300) {
+                let begin_inline = PACER_BEGIN_INLINE.load(Relaxed);
+                let begin_standalone = PACER_BEGIN_STANDALONE.load(Relaxed);
                 let ema = present_pacer::gpu_tail_ema_us();
                 let active = present_pacer::is_actively_pacing();
                 let (wall_span, starvation_skips, last_sleep_us, frame_wall_ema_us) =
                     present_pacer::live_diagnostics();
                 tracing::info!(
                     pacer_hw_timestamp_samples = n,
+                    begin_inline,
+                    begin_standalone,
                     gpu_tail_ema_us = ema,
                     actively_pacing = active,
                     hw_gpu_us = us,
@@ -363,7 +425,7 @@ impl PacerGpuTimer {
                     starvation_skips,
                     last_sleep_us,
                     frame_wall_ema_us,
-                    "gpu_timer: pacer_hw_timestamp_samples={n} gpu_tail_ema_us={ema} actively_pacing={active} wall_span={wall_span} starvation_skips={starvation_skips} last_sleep_us={last_sleep_us} frame_wall_ema_us={frame_wall_ema_us}"
+                    "gpu_timer: pacer_hw_timestamp_samples={n} begin_inline={begin_inline} begin_standalone={begin_standalone} gpu_tail_ema_us={ema} actively_pacing={active} wall_span={wall_span} starvation_skips={starvation_skips} last_sleep_us={last_sleep_us} frame_wall_ema_us={frame_wall_ema_us}"
                 );
             }
         }
@@ -379,6 +441,9 @@ impl PacerGpuTimer {
         frame_id: u64,
     ) -> Option<usize> {
         if !Self::active_mode() {
+            return None;
+        }
+        if RingCore::is_open_and_fresh(self.open_frame_plus1.load(Acquire), frame_id) {
             return None;
         }
         ATEXIT_REGISTERED.call_once(|| {
@@ -421,7 +486,7 @@ impl PacerGpuTimer {
                 ([0; SLOTS], 0)
             };
             let slot = core.try_begin(frame_id);
-            self.has_open.store(core.open_slot.is_some(), Release);
+            self.sync_open_atomics(core.open_slot);
             (samples, count, slot)
         };
         if count > 0 {
@@ -460,7 +525,7 @@ impl PacerGpuTimer {
     pub(crate) fn cancel_begin_slot(&self, slot: usize) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.core.cancel_begin(slot);
-        self.has_open.store(st.core.open_slot.is_some(), Release);
+        self.sync_open_atomics(st.core.open_slot);
     }
 
     /// Emits `EndQuery(slot * 2 + 1)` + `ResolveQueryData` on the open pre-`Present()`
@@ -472,7 +537,7 @@ impl PacerGpuTimer {
         if !Self::active_mode() {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let _ = st.core.take_open_for_end();
-            self.has_open.store(false, Release);
+            self.sync_open_atomics(None);
             return None;
         }
         // SAFETY: plain command-list type query on an open command list.
@@ -481,7 +546,7 @@ impl PacerGpuTimer {
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let slot = st.core.take_open_for_end()?;
-        self.has_open.store(false, Release);
+        self.sync_open_atomics(None);
         let res = st.resources.as_ref()?;
         let start_index = (slot as u32) * QUERIES_PER_SLOT;
         let end_index = start_index + 1;
@@ -633,5 +698,56 @@ mod tests {
             cadence_engine::CadenceAuthority::UncappedRenderGate,
             true,
         ));
+    }
+
+    #[test]
+    fn inline_begin_and_mode_gating_preserve_query_pairing() {
+        // Non-Reflex timer skips Mode A (AL2/Reflex), Mode C (capped), and Mode D (FG).
+        for auth in [
+            cadence_engine::CadenceAuthority::VendorLatencySdk,
+            cadence_engine::CadenceAuthority::TwoStageFlatLimiter,
+            cadence_engine::CadenceAuthority::FrameGenPaced,
+        ] {
+            let can_sleep = cadence_engine::allows_render_gate_sleep(auth, true);
+            assert!(!should_run_for_mode(true, false, can_sleep));
+        }
+        assert!(should_run_for_mode(
+            true,
+            false,
+            cadence_engine::allows_render_gate_sleep(
+                cadence_engine::CadenceAuthority::UncappedRenderGate,
+                true,
+            ),
+        ));
+        assert!(!should_run_for_mode(true, true, true));
+        assert!(!should_run_for_mode(false, false, true));
+
+        // Lock-free duplicate-submit fast skip matches RingCore::try_begin stale recovery.
+        assert!(!RingCore::is_open_and_fresh(0, 10));
+        assert!(RingCore::is_open_and_fresh(1, 0)); // frame 0 open, submit 2 of frame 0
+        assert!(RingCore::is_open_and_fresh(1, 2)); // +2 frames still waits for Present
+        assert!(!RingCore::is_open_and_fresh(1, 3)); // >2 frames triggers stale recovery
+
+        // Query pairing: begin -> end -> commit leaves no unpaired open slot; cancel recovers.
+        let mut ring = RingCore::new();
+        let slot = ring.try_begin(10).expect("inline begin slot");
+        assert!(ring.open_slot.is_some());
+        assert_eq!(ring.try_begin(10), None, "must not emit second begin in same frame");
+        assert_eq!(ring.take_open_for_end(), Some(slot));
+        assert!(ring.open_slot.is_none());
+        ring.commit_end(slot, 100);
+        assert!(ring.slots[slot].active);
+
+        let slot2 = ring.try_begin(11).expect("next frame slot");
+        ring.cancel_begin(slot2);
+        assert!(ring.open_slot.is_none());
+        assert_eq!(ring.try_begin(11), Some(slot2));
+
+        let bi0 = PACER_BEGIN_INLINE.load(Relaxed);
+        let bs0 = PACER_BEGIN_STANDALONE.load(Relaxed);
+        note_begin_source(true);
+        note_begin_source(false);
+        assert_eq!(PACER_BEGIN_INLINE.load(Relaxed), bi0 + 1);
+        assert_eq!(PACER_BEGIN_STANDALONE.load(Relaxed), bs0 + 1);
     }
 }
