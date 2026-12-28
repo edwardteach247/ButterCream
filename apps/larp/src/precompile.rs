@@ -3274,11 +3274,16 @@ mod tests {
         let msg = format_amd_zero_hit_warning(Some(win_exe), "lookup", 10, 0).unwrap();
         assert!(msg.contains("larp.exe"));
         assert!(msg.contains("0%"));
+        assert!(msg.contains("(0/10 hits)"));
         assert!(!msg.contains("SecretUser"));
         assert!(!msg.contains("Users"));
+        assert!(!msg.contains("Games"));
         assert!(!msg.contains("C:"));
         assert!(!msg.contains('\\'));
-        assert!(!msg.contains('/'));
+        let unix_msg = format_amd_zero_hit_warning(Some(unix_exe), "lookup", 10, 0).unwrap();
+        assert!(unix_msg.contains("larp.exe"));
+        assert!(!unix_msg.contains("/home"));
+        assert!(!unix_msg.contains("secret"));
     }
 
     #[cfg(all(windows, target_pointer_width = "64"))]
