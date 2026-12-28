@@ -163,10 +163,10 @@ pub enum UwMapMode {
     Plane,
 }
 
-/// Parses `LARP_UW_MAP` (only `"plane"` enables the dedicated UI plane).
+/// Parses `LARP_UW_MAP` (`"1" | "on" | "true" | "plane"` enable the dedicated UI plane).
 pub fn parse_uw_map_mode(raw: Option<&str>) -> UwMapMode {
-    match raw.map(str::trim) {
-        Some(v) if v.eq_ignore_ascii_case("plane") => UwMapMode::Plane,
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "plane") => UwMapMode::Plane,
         _ => UwMapMode::Legacy,
     }
 }
@@ -699,7 +699,16 @@ mod tests {
     #[test]
     fn uw_map_plane_only_enables_on_supported_21_9_series_x_layouts() {
         assert_eq!(parse_uw_map_mode(None), UwMapMode::Legacy);
+        assert_eq!(parse_uw_map_mode(Some("")), UwMapMode::Legacy);
+        assert_eq!(parse_uw_map_mode(Some("0")), UwMapMode::Legacy);
+        assert_eq!(parse_uw_map_mode(Some("off")), UwMapMode::Legacy);
+        assert_eq!(parse_uw_map_mode(Some("false")), UwMapMode::Legacy);
         assert_eq!(parse_uw_map_mode(Some("legacy")), UwMapMode::Legacy);
+        assert_eq!(parse_uw_map_mode(Some("1")), UwMapMode::Plane);
+        assert_eq!(parse_uw_map_mode(Some("on")), UwMapMode::Plane);
+        assert_eq!(parse_uw_map_mode(Some("ON")), UwMapMode::Plane);
+        assert_eq!(parse_uw_map_mode(Some("true")), UwMapMode::Plane);
+        assert_eq!(parse_uw_map_mode(Some(" TRUE ")), UwMapMode::Plane);
         assert_eq!(parse_uw_map_mode(Some("plane")), UwMapMode::Plane);
         assert_eq!(parse_uw_map_mode(Some(" PLANE ")), UwMapMode::Plane);
 

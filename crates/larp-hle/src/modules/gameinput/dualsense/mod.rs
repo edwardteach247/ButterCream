@@ -47,7 +47,7 @@ mod watch;
 
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::lock;
@@ -84,6 +84,36 @@ fn enabled() -> bool {
 fn logging() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_DS_LOG").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Optional wanted-level hint (`0..=6` stars) supplied by a verified title-state reader (`Q-1.1`).
+/// Zero by default (no invented RVAs); when `wanted_lightbar_enabled()` is on and `stars > 0`,
+/// alternates police red/blue lightbar strobe cleanly without touching trigger/rumble state.
+static WANTED_LEVEL_HINT: AtomicU32 = AtomicU32::new(0);
+
+#[allow(dead_code)] // Clean hook entrypoint for future verified wanted-level RVA reader (`Q-1.1`).
+pub(super) fn set_wanted_level_hint(stars: u8) {
+    WANTED_LEVEL_HINT.store(u32::from(stars.min(6)), Ordering::Release);
+}
+
+fn wanted_lightbar_color(stars: u8, now_ms: u64) -> Option<[u8; 3]> {
+    if stars == 0 {
+        return None;
+    }
+    let period_ms = if stars >= 3 { 140 } else { 250 };
+    if (now_ms / period_ms).is_multiple_of(2) {
+        Some([0xFF, 0x00, 0x00])
+    } else {
+        Some([0x00, 0x30, 0xFF])
+    }
+}
+
+fn wanted_lightbar_override(now_ms: u64) -> Option<[u8; 3]> {
+    if !super::wanted_lightbar_enabled() {
+        return None;
+    }
+    let stars = WANTED_LEVEL_HINT.load(Ordering::Acquire).min(6) as u8;
+    wanted_lightbar_color(stars, now_ms)
 }
 
 /// DualSenses SDL has open.
@@ -445,12 +475,13 @@ impl Output {
         if logging() {
             stats::sent(now.heavy, now.light);
         }
+        let wanted_rgb = wanted_lightbar_override(super::now() / 1000);
         let mut block = effects(
             now.heavy,
             now.light,
             resolve(before.left, now.title.left),
             resolve(before.right, now.title.right),
-            now.title.lightbar.unwrap_or(LIGHTBAR_OFF),
+            wanted_rgb.or(now.title.lightbar).unwrap_or(LIGHTBAR_OFF),
             now.audio,
         );
         if self.enhanced {
@@ -503,22 +534,81 @@ pub(super) struct Hid {
 
 static HID: OnceLock<Hid> = OnceLock::new();
 
-/// An open DualSense: its HID path, transport, and enhanced-rumble capability.
+/// An open DualSense: its HID path, transport, enhanced-rumble capability,
+/// and optional Bluetooth `0x36` Opus speaker worker stop flag (`Q-0.3`).
 struct Pad {
     path: CString,
     bluetooth: bool,
     enhanced: bool,
+    bt_speaker_stop: Option<Arc<AtomicBool>>,
 }
 
 static PADS: Mutex<Vec<Pad>> = Mutex::new(Vec::new());
+
+fn spawn_bt_speaker_worker(path: CString, stop: Arc<AtomicBool>) {
+    let spawned = std::thread::Builder::new()
+        .name("larp-ds-bt-speaker".to_owned())
+        .spawn(move || {
+            let Some(hid) = HID.get() else {
+                return;
+            };
+            let Ok(mut encoder) = opus_pure::OpusEncoder::new(
+                48_000,
+                1,
+                opus_pure::Application::Audio,
+            ) else {
+                tracing::warn!("DualSense BT speaker: failed to initialize 48 kHz Opus encoder");
+                return;
+            };
+            // SAFETY: terminated HID path and SDL HID callbacks valid for process lifetime.
+            let dev = unsafe { (hid.open)(path.as_ptr()) };
+            if dev.is_null() {
+                tracing::warn!("DualSense BT speaker: failed to open BT HID device");
+                return;
+            }
+            let mut pcm = [0.0f32; speaker::BT_SPEAKER_OPUS_FRAME_SAMPLES];
+            let (mut seq, mut counter) = (0u8, 0u8);
+            while !stop.load(Ordering::Acquire) && !RELEASING.load(Ordering::Acquire) {
+                let sent = speaker::bt_speaker_send_tick(
+                    &mut encoder,
+                    &mut pcm,
+                    &mut seq,
+                    &mut counter,
+                    |frame| {
+                        // SAFETY: open HID device handle and fixed 262-byte `0x36` report.
+                        unsafe { (hid.write)(dev, frame.as_ptr(), frame.len()) >= 0 }
+                    },
+                );
+                if !sent {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            // SAFETY: valid handle opened above.
+            unsafe {
+                let _ = (hid.close)(dev);
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "DualSense BT speaker: failed to spawn worker thread");
+    }
+}
 
 /// SDL opened a DualSense (`path` its HID path; `None` when SDL has none).
 /// From now on the hooks act; the haptics player starts with the first.
 pub(super) fn opened(hid: Hid, path: Option<CString>, bluetooth: bool, fw_version: Option<u16>) -> bool {
     let enhanced = supports_enhanced_rumble(bluetooth, fw_version);
     let _ = HID.set(hid);
+    let bt_speaker_stop = if bluetooth && speaker::enabled() {
+        path.clone().map(|bt_path| {
+            let stop = Arc::new(AtomicBool::new(false));
+            spawn_bt_speaker_worker(bt_path, Arc::clone(&stop));
+            stop
+        })
+    } else {
+        None
+    };
     if let Some(path) = path {
-        lock(&PADS).push(Pad { path, bluetooth, enhanced });
+        lock(&PADS).push(Pad { path, bluetooth, enhanced, bt_speaker_stop });
     }
     tracing::info!(
         bluetooth,
@@ -536,7 +626,15 @@ pub(super) fn opened(hid: Hid, path: Option<CString>, bluetooth: bool, fw_versio
 /// SDL closed a DualSense.
 pub(super) fn closed(path: Option<&CString>) {
     if let Some(path) = path {
-        lock(&PADS).retain(|pad| &pad.path != path);
+        let mut pads = lock(&PADS);
+        for pad in pads.iter() {
+            if &pad.path == path
+                && let Some(stop) = &pad.bt_speaker_stop
+            {
+                stop.store(true, Ordering::Release);
+            }
+        }
+        pads.retain(|pad| &pad.path != path);
     }
     let was = OPEN.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
     if was == Ok(1) {
@@ -891,5 +989,14 @@ mod tests {
         out.refused_at(t0 + RESEND_AFTER + Duration::from_millis(1));
         out.next_at((0, 0), t0 + RESEND_MOST + Duration::from_secs(1)).expect("stop retries after backoff");
         out.delivered();
+    }
+
+    #[test]
+    fn wanted_lightbar_strobe_is_noop_when_disabled_or_zero_stars() {
+        assert_eq!(wanted_lightbar_color(0, 0), None);
+        assert_eq!(wanted_lightbar_color(1, 0), Some([0xFF, 0x00, 0x00]));
+        assert_eq!(wanted_lightbar_color(1, 250), Some([0x00, 0x30, 0xFF]));
+        assert_eq!(wanted_lightbar_color(4, 140), Some([0x00, 0x30, 0xFF]));
+        assert_eq!(wanted_lightbar_override(0), None);
     }
 }

@@ -243,6 +243,45 @@ fn should_bypass_auto_center() -> bool {
     )
 }
 
+/// Returns the elapsed auto-center settle time (in seconds) right after the mouse-look idle
+/// delay expires, strictly for KBM driving under `AutoCenterMode::Auto` / `On` (`Q-0.7`).
+/// Returns `None` on pad input, while bypassed, or after the `1.10 s` settle window.
+fn hurry_settle_elapsed_secs(
+    mode: AutoCenterMode,
+    last_move_us: u64,
+    now: u64,
+    controls: ControlsMode,
+    camera: LastInput,
+) -> Option<f32> {
+    if mode == AutoCenterMode::Off
+        || last_move_us == 0
+        || !keyboard_or_mouse_controls(controls, camera)
+    {
+        return None;
+    }
+    let dt_us = now.saturating_sub(last_move_us);
+    if dt_us < AUTO_CENTER_IDLE_DELAY_US {
+        return None;
+    }
+    let elapsed_secs = dt_us.saturating_sub(AUTO_CENTER_IDLE_DELAY_US) as f32 / 1_000_000.0;
+    (elapsed_secs < 1.10).then_some(elapsed_secs)
+}
+
+/// Scales a forward-advancing auto-center settle timer delta by `hurry_auto_center_scale()`.
+/// Clean-room bounded: never modifies NaN/Inf, never reverses or stalls a countdown, and caps
+/// per-step acceleration cleanly to avoid overshoot.
+fn advance_settle_timer(before: f32, after: f32, elapsed_secs: f32) -> f32 {
+    if !before.is_finite() || !after.is_finite() || after <= before {
+        return after;
+    }
+    let scale = hurry_auto_center_scale(elapsed_secs);
+    if scale <= 1.0 {
+        return after;
+    }
+    let dt = (after - before).min(0.25);
+    before + dt * scale
+}
+
 /// Clean-room faster vehicle camera auto-center spring settle factors (`hurry_auto_center`, `Q-0.7` / `W22E-4`).
 /// Applies a crisp 3-stage settle schedule after the mouse-look idle delay expires.
 pub const FAST_TIMES: [f32; 3] = [2.4, 1.8, 1.25];
@@ -399,6 +438,23 @@ unsafe extern "win64" fn ac_wrapper(ac: u64, flag: u64) -> u64 {
     let saved = std::panic::catch_unwind(|| auto_center_state(ac, flag))
         .ok()
         .flatten();
+    let hurry = if saved.is_none() && (flag & 0xff) == 0 && seat() != Seat::None && ptr_ok(ac) {
+        let mode = AutoCenterMode::from_u8(AUTO_CENTER_MODE.load(Ordering::Relaxed));
+        hurry_settle_elapsed_secs(
+            mode,
+            LAST_MOUSE_MOVE_US.load(Ordering::Relaxed),
+            now_us(),
+            mouse::controls_mode(),
+            gameinput::camera_input(),
+        )
+        .map(|elapsed| {
+            // SAFETY: `ac` passed `ptr_ok`; `+0x178` is the auto-center settle timer (`hold`).
+            let before = unsafe { ((ac + 0x178) as *const f32).read_unaligned() };
+            (elapsed, before)
+        })
+    } else {
+        None
+    };
     let base = BASE.load(Ordering::Acquire);
     // SAFETY: verified target `AUTO_CENTER_UPDATE` with matching 2-GPR Win64 ABI.
     let orig: unsafe extern "win64" fn(u64, u64) -> u64 =
@@ -409,6 +465,16 @@ unsafe extern "win64" fn ac_wrapper(ac: u64, flag: u64) -> u64 {
             // SAFETY: `ac` was checked in `auto_center_state` for this call.
             unsafe { hold(ac, h, p) };
         });
+    } else if let Some((elapsed, before)) = hurry {
+        // SAFETY: `ac` passed `ptr_ok` above; scale only a finite forward-advancing settle step.
+        unsafe {
+            let slot = (ac + 0x178) as *mut f32;
+            let after = slot.read_unaligned();
+            let next = advance_settle_timer(before, after, elapsed);
+            if next != after {
+                slot.write_unaligned(next);
+            }
+        }
     }
     ret
 }
@@ -1069,6 +1135,27 @@ mod tests {
         assert_eq!(hurry_auto_center_scale(0.40), FAST_TIMES[1]);
         assert_eq!(hurry_auto_center_scale(0.80), FAST_TIMES[2]);
         assert_eq!(hurry_auto_center_scale(1.50), 1.0);
+        // Clean-room settle timer scaling (`Q-0.7`).
+        let idle_done = 1_000_000 + AUTO_CENTER_IDLE_DELAY_US;
+        assert_eq!(
+            hurry_settle_elapsed_secs(AutoCenterMode::Auto, 1_000_000, idle_done - 1, kbm.0, kbm.1),
+            None
+        );
+        assert_eq!(
+            hurry_settle_elapsed_secs(AutoCenterMode::Off, 1_000_000, idle_done + 100_000, kbm.0, kbm.1),
+            None
+        );
+        assert_eq!(
+            hurry_settle_elapsed_secs(AutoCenterMode::Auto, 1_000_000, idle_done + 100_000, kbm.0, kbm.1),
+            Some(0.1)
+        );
+        assert_eq!(
+            hurry_settle_elapsed_secs(AutoCenterMode::Auto, 1_000_000, idle_done + 1_200_000, kbm.0, kbm.1),
+            None
+        );
+        assert!((advance_settle_timer(1.0, 1.016, 0.10) - (1.0 + 0.016 * FAST_TIMES[0])).abs() < 1e-5);
+        assert_eq!(advance_settle_timer(1.0, 0.9, 0.10), 0.9);
+        assert_eq!(advance_settle_timer(1.0, 1.016, 1.50), 1.016);
     }
 
     #[test]
