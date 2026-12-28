@@ -137,14 +137,18 @@ fn should_skip_for_keep_warm(
     !is_early && keep_warm_for(total, available, env)
 }
 
-fn should_defer_one_shot_for_busy(is_retrim: bool, short_mem: bool, one_shot_done: bool) -> bool {
-    !is_retrim && !short_mem && !one_shot_done
+/// Defer non-emergency trims (both initial one-shot and healthy-RAM `long_wait`
+/// retrims) while pipelines are pending or compiling. Under `short_mem`
+/// (`< low_mb`), trim immediately so 16 GB hosts avoid pagefile thrash / OOM.
+fn should_defer_for_busy(is_retrim: bool, short_mem: bool, one_shot_done: bool) -> bool {
+    !short_mem && (!one_shot_done || is_retrim)
 }
 
-/// Only abort a first-pass trim on `pipeline_busy()` when physical RAM is healthy;
-/// under `short_mem` (`< low_mb`) moving dead `.nvph` pages to Standby prevents pagefile thrash.
-fn should_interrupt_for_busy(again: bool, short_mem: bool) -> bool {
-    !again && !short_mem
+/// Interrupt chunked `VirtualUnlock` passes on `pipeline_busy()` whenever
+/// physical RAM is healthy; under `short_mem` (`< low_mb`) moving dead `.nvph`
+/// pages to Standby prevents pagefile thrash / OOM (shutdown always stops).
+fn should_interrupt_for_busy(short_mem: bool) -> bool {
+    !short_mem
 }
 
 fn interrupted_retry_period(
@@ -196,8 +200,53 @@ fn prune_partial_offsets(offsets: &mut Vec<(usize, usize)>, live: &[(usize, usiz
     offsets.retain(|&(base, _)| live.iter().any(|&(b, _)| b == base));
 }
 
+#[inline]
+fn is_pipeline_busy(making_now: u64, bg_gfx_pending: usize) -> bool {
+    making_now > 0 || bg_gfx_pending > 0
+}
+
+#[inline]
+fn should_stop_trim(
+    exiting: bool,
+    emergency_mem: bool,
+    making_now: u64,
+    bg_gfx_pending: usize,
+) -> bool {
+    exiting || (!emergency_mem && is_pipeline_busy(making_now, bg_gfx_pending))
+}
+
+#[inline]
 fn pipeline_busy() -> bool {
-    crate::pipeline::make::making_now() > 0
+    let making = crate::pipeline::make::making_now();
+    if making > 0 {
+        return is_pipeline_busy(making, 0);
+    }
+    is_pipeline_busy(0, crate::pipeline::make::bg_gfx_pending_count())
+}
+
+#[inline]
+fn stop_trim(emergency_mem: bool) -> bool {
+    let exiting = crate::pipeline::exiting();
+    if exiting || emergency_mem {
+        return should_stop_trim(exiting, emergency_mem, 0, 0);
+    }
+    let making = crate::pipeline::make::making_now();
+    if making > 0 {
+        return should_stop_trim(false, false, making, 0);
+    }
+    should_stop_trim(false, false, 0, crate::pipeline::make::bg_gfx_pending_count())
+}
+
+/// Sleeps up to `dur` during busy-defer polling while waking promptly if
+/// `WAKE` is signaled (e.g. rising RAM pressure or `long_wait`).
+fn wait_defer_poll(dur: Duration) {
+    let (lock, cv) = &WAKE;
+    let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if !*pending {
+        let (g, _) = cv.wait_timeout(pending, dur).unwrap_or_else(|e| e.into_inner());
+        pending = g;
+    }
+    *pending = false;
 }
 
 /// Available physical RAM ceiling above which `long_wait()` skips re-trimming
@@ -959,6 +1008,9 @@ fn run(every: u64) {
             }
             *pending = false;
         }
+        if crate::pipeline::exiting() {
+            return;
+        }
         looks = looks.saturating_add(1);
         RESTED_MS.store(
             crate::host::now_ms().saturating_add(PRESSURE_RETRIM_COOLDOWN_MS),
@@ -973,12 +1025,12 @@ fn run(every: u64) {
         // post-warmup trim even on 32-64 GB PCs (unless explicitly disabled via
         // `LARP_DRIVER_CACHE_TRIM=0` or `LARP_DRIVER_CACHE_KEEP_WARM=1`) so dead
         // boot-scanned `*.nvph` views leave the working set once, then park.
-        let available = crate::host::available_physical_ram().unwrap_or(u64::MAX);
+        let mut available = crate::host::available_physical_ram().unwrap_or(u64::MAX);
         let _ = pressure_rose_transition(&PRESSURE_LATCH, available, low_mb);
-        let short_mem = short_of_memory(available, low_mb);
+        let mut short_mem = short_of_memory(available, low_mb);
         let now_check = Instant::now();
         let retrim_cooldown_ok = next_pressure_at.is_none_or(|at| now_check >= at);
-        let is_retrim = raw_retrim && (short_mem || (should_retrim_after_long_wait(available, low_mb) && retrim_cooldown_ok));
+        let mut is_retrim = raw_retrim && (short_mem || (should_retrim_after_long_wait(available, low_mb) && retrim_cooldown_ok));
         if raw_retrim && !is_retrim {
             tracing::debug!(
                 avail_mb = available >> 20,
@@ -1007,24 +1059,49 @@ fn run(every: u64) {
             }
             continue;
         }
-        let defer_for_busy = should_defer_one_shot_for_busy(is_retrim, short_mem, one_shot_done);
+        let defer_for_busy = should_defer_for_busy(is_retrim, short_mem, one_shot_done);
         if defer_for_busy {
             let mut busy_defers = 0u32;
-            while pipeline_busy() && busy_defers < MAX_BUSY_DEFERS_PER_LOOK {
+            while !short_mem && pipeline_busy() && busy_defers < MAX_BUSY_DEFERS_PER_LOOK {
+                if crate::pipeline::exiting() {
+                    return;
+                }
                 busy_defers += 1;
-                std::thread::sleep(Duration::from_secs(BUSY_DEFER_POLL_SECS));
+                wait_defer_poll(Duration::from_secs(BUSY_DEFER_POLL_SECS));
+                if crate::pipeline::exiting() {
+                    return;
+                }
+                available = crate::host::available_physical_ram().unwrap_or(u64::MAX);
+                let _ = pressure_rose_transition(&PRESSURE_LATCH, available, low_mb);
+                short_mem = short_of_memory(available, low_mb);
+                if raw_retrim && short_mem {
+                    is_retrim = true;
+                }
             }
-            if pipeline_busy() {
+            if !short_mem && pipeline_busy() {
                 tracing::debug!(
                     looks,
                     busy_defers,
-                    "driver shader cache: one-shot post-warmup trim deferred while pipelines are compiling"
+                    bg_gfx_pending = crate::pipeline::make::bg_gfx_pending_count(),
+                    making_now = crate::pipeline::make::making_now(),
+                    "driver shader cache: trim deferred while pipelines are pending/compiling"
                 );
-                period = if looks >= LOOKS {
-                    base_period.max(Duration::from_secs(IDLE_POLL_SECS))
+                if is_retrim {
+                    interrupted_streak = interrupted_streak.saturating_add(1);
+                    if interrupted_streak <= MAX_NON_SHORT_INTERRUPTED_RETRIES {
+                        RETRIM_PENDING.store(true, Ordering::Release);
+                        period = interrupted_retry_period(base_period, looks, interrupted_streak, false);
+                    } else {
+                        interrupted_streak = 0;
+                        period = base_period.max(Duration::from_secs(IDLE_POLL_SECS));
+                    }
                 } else {
-                    Duration::from_secs(BUSY_DEFER_POLL_SECS)
-                };
+                    period = if looks >= LOOKS {
+                        base_period.max(Duration::from_secs(IDLE_POLL_SECS))
+                    } else {
+                        Duration::from_secs(BUSY_DEFER_POLL_SECS)
+                    };
+                }
                 continue;
             }
         }
@@ -1121,19 +1198,26 @@ fn run(every: u64) {
         let mut bytes_unlocked = 0u64;
         let mut interrupted = false;
         let mut any_unmapped = false;
-        let interrupt_on_busy = should_interrupt_for_busy(again, short_mem);
+        let emergency_mem = !should_interrupt_for_busy(short_mem);
         for &(base, len) in &views {
-            let start_offset = if again {
+            if crate::pipeline::exiting() {
+                return;
+            }
+            let start_offset = if again && short_mem {
                 clear_partial_offset(&mut partial_offsets, base);
                 0
             } else {
                 partial_offset_for(&partial_offsets, base).min(len)
             };
-            let outcome = if interrupt_on_busy {
-                take_out_budgeted(base, start_offset, len, pause, pause_every, None, pipeline_busy)
-            } else {
-                take_out_budgeted(base, start_offset, len, pause, pause_every, None, || false)
-            };
+            let outcome = take_out_budgeted(
+                base,
+                start_offset,
+                len,
+                pause,
+                pause_every,
+                None,
+                || stop_trim(emergency_mem),
+            );
             bytes_unlocked = bytes_unlocked.saturating_add(outcome.bytes_unlocked);
             if outcome.completed {
                 clear_partial_offset(&mut partial_offsets, base);
@@ -1147,19 +1231,42 @@ fn run(every: u64) {
                 break;
             }
         }
+        if crate::pipeline::exiting() {
+            return;
+        }
         let unlock_ms = t_unlock.elapsed().as_millis();
         let after = working_set();
         let avail_after = crate::host::available_physical_ram().unwrap_or(0);
         let freed = before.saturating_sub(after);
         let mb = |b: u64| b >> 20;
         if again {
-            if !interrupted {
-                interrupted_streak = 0;
-            }
             record_trimmed_views(&completed_views, &mut done);
             if !completed_views.is_empty() {
                 one_shot_done = true;
             }
+            if interrupted {
+                interrupted_streak = interrupted_streak.saturating_add(1);
+                let retry_short = short_mem || short_of_memory(avail_after, low_mb);
+                if retry_short || interrupted_streak <= MAX_NON_SHORT_INTERRUPTED_RETRIES {
+                    RETRIM_PENDING.store(true, Ordering::Release);
+                    period = interrupted_retry_period(base_period, looks, interrupted_streak, retry_short);
+                } else {
+                    interrupted_streak = 0;
+                    period = base_period.max(Duration::from_secs(IDLE_POLL_SECS));
+                }
+                tracing::debug!(
+                    looks,
+                    interrupted_streak,
+                    unlock_ms,
+                    unlocked_mb = mb(bytes_unlocked),
+                    freed_mb = mb(freed),
+                    bg_gfx_pending = crate::pipeline::make::bg_gfx_pending_count(),
+                    making_now = crate::pipeline::make::making_now(),
+                    "driver shader cache: re-trim paused while pipelines are pending/compiling"
+                );
+                continue;
+            }
+            interrupted_streak = 0;
             if freed < MIN_PRESSURE_GAIN_BYTES {
                 zero_gain_streak = zero_gain_streak.saturating_add(1);
                 let cooldown = pressure_retrim_period(base_period, short_mem, retrim_on, zero_gain_streak);
@@ -1224,8 +1331,9 @@ fn run(every: u64) {
             // Park permanently at `IDLE_POLL_SECS` (300 s) once the one-shot pass
             // completes unless physical RAM is already tight with opt-in
             // `LARP_DRIVER_CACHE_RETRIM=1` (`W15A-0`).
+            let retry_short = short_mem || short_of_memory(avail_after, low_mb);
             period = if interrupted && !one_shot_done {
-                interrupted_retry_period(base_period, looks, interrupted_streak, short_mem)
+                interrupted_retry_period(base_period, looks, interrupted_streak, retry_short)
             } else if retrim_on && short_of_memory(avail_after, low_mb) {
                 pressure_retrim_period(base_period, true, true, 0)
             } else {
@@ -1320,6 +1428,9 @@ fn store_find_cache(views: &[(usize, usize)]) {
 /// When `include_done` is false (normal `Pressure` band), views already trimmed
 /// post-warmup are skipped unless `Red` memory pressure requires a re-sweep.
 pub(crate) fn trim_now(budget: Duration, include_done: bool) -> u64 {
+    if stop_trim(include_done) {
+        return 0;
+    }
     let deadline = Instant::now() + budget;
     let mut cursor = TRIM_CURSOR.lock().unwrap_or_else(|e| e.into_inner());
     if cursor.idx >= cursor.views.len() {
@@ -1362,7 +1473,7 @@ pub(crate) fn trim_now(budget: Duration, include_done: bool) -> u64 {
             Duration::from_millis(2),
             1,
             Some(deadline),
-            || false,
+            || stop_trim(include_done),
         );
         if outcome.next_offset >= len {
             if !outcome.unmapped {
@@ -2561,11 +2672,15 @@ mod tests {
         assert!(!should_skip_for_keep_warm(false, false, true, g64, avail_low, None));
         assert!(!should_skip_for_keep_warm(false, false, true, g32, avail_high, None));
         assert!(!should_skip_for_keep_warm(false, true, true, g64, avail_high, None));
-        // Busy deferral applies only to the one-shot post-warmup pass (never emergency low-RAM retrim).
-        assert!(should_defer_one_shot_for_busy(false, false, false));
-        assert!(!should_defer_one_shot_for_busy(false, false, true));
-        assert!(!should_defer_one_shot_for_busy(true, false, false));
-        assert!(!should_defer_one_shot_for_busy(false, true, false));
+        // Busy deferral applies to non-emergency trims (never low-RAM `short_mem`).
+        assert!(should_defer_for_busy(false, false, false));
+        assert!(!should_defer_for_busy(false, false, true));
+        assert!(should_defer_for_busy(true, false, false));
+        assert!(should_defer_for_busy(true, false, true));
+        assert!(!should_defer_for_busy(false, true, false));
+        assert!(!should_defer_for_busy(false, true, true));
+        assert!(!should_defer_for_busy(true, true, false));
+        assert!(!should_defer_for_busy(true, true, true));
     }
 
     #[test]
@@ -2738,10 +2853,103 @@ mod tests {
 
     #[test]
     fn should_interrupt_for_busy_overrides_under_short_mem() {
-        assert!(should_interrupt_for_busy(false, false));
-        assert!(!should_interrupt_for_busy(false, true));
-        assert!(!should_interrupt_for_busy(true, false));
-        assert!(!should_interrupt_for_busy(true, true));
+        assert!(should_interrupt_for_busy(false));
+        assert!(!should_interrupt_for_busy(true));
+    }
+
+    #[test]
+    fn pipeline_busy_and_stop_trim_respect_bg_gfx_short_mem_and_shutdown() {
+        assert!(!is_pipeline_busy(0, 0));
+        assert!(is_pipeline_busy(1, 0));
+        assert!(is_pipeline_busy(0, 1));
+        assert!(is_pipeline_busy(2, 3));
+
+        // Healthy RAM pauses on either active compiles or queued BG PSOs.
+        assert!(!should_stop_trim(false, false, 0, 0));
+        assert!(should_stop_trim(false, false, 1, 0));
+        assert!(should_stop_trim(false, false, 0, 1));
+
+        // Emergency low-RAM (`short_mem` / `Band::Red`) overrides busy pauses.
+        assert!(!should_stop_trim(false, true, 0, 0));
+        assert!(!should_stop_trim(false, true, 2, 0));
+        assert!(!should_stop_trim(false, true, 0, 5));
+        assert!(!should_stop_trim(false, true, 2, 5));
+
+        // Shutdown always stops immediately, even during emergency low-RAM trims.
+        assert!(should_stop_trim(true, false, 0, 0));
+        assert!(should_stop_trim(true, false, 1, 1));
+        assert!(should_stop_trim(true, true, 0, 0));
+        assert!(should_stop_trim(true, true, 2, 5));
+    }
+
+    #[test]
+    fn take_out_budgeted_pauses_on_bg_gfx_pending_resumes_and_overrides_on_short_mem_and_exit() {
+        use std::sync::atomic::AtomicUsize;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+            PAGE_READWRITE, UnmapViewOfFile,
+        };
+        const LEN: usize = PIECE * 2;
+        // SAFETY: anonymous section mapped, trimmed, and unmapped solely in this test.
+        unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                LEN as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let base = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, LEN).Value as usize;
+            assert_ne!(base, 0);
+
+            // Pause between 4 MiB chunks once `bg_gfx_pending` rises above 0.
+            let calls = AtomicUsize::new(0);
+            let bg_pending = AtomicUsize::new(0);
+            let paused = take_out_budgeted(base, 0, LEN, Duration::ZERO, 1, None, || {
+                if calls.fetch_add(1, Ordering::Relaxed) == 1 {
+                    bg_pending.store(1, Ordering::Relaxed);
+                }
+                should_stop_trim(false, false, 0, bg_pending.load(Ordering::Relaxed))
+            });
+            assert_eq!(paused.next_offset, PIECE);
+            assert_eq!(paused.bytes_unlocked, PIECE as u64);
+            assert!(!paused.completed);
+            assert!(!paused.unmapped);
+
+            // Resume cleanly once `bg_gfx_pending` drains to 0.
+            bg_pending.store(0, Ordering::Relaxed);
+            let resumed = take_out_budgeted(base, paused.next_offset, LEN, Duration::ZERO, 1, None, || {
+                should_stop_trim(false, false, 0, bg_pending.load(Ordering::Relaxed))
+            });
+            assert_eq!(resumed.next_offset, LEN);
+            assert_eq!(resumed.bytes_unlocked, PIECE as u64);
+            assert!(resumed.completed);
+            assert!(!resumed.unmapped);
+
+            // `short_mem` / emergency override ignores pending BG PSOs and completes.
+            let emergency = take_out_budgeted(base, 0, LEN, Duration::ZERO, 1, None, || {
+                should_stop_trim(false, true, 2, 5)
+            });
+            assert_eq!(emergency.next_offset, LEN);
+            assert_eq!(emergency.bytes_unlocked, LEN as u64);
+            assert!(emergency.completed);
+            assert!(!emergency.unmapped);
+
+            // Shutdown stops before the very first `VirtualUnlock` chunk even on emergency.
+            let exiting = take_out_budgeted(base, 0, LEN, Duration::ZERO, 1, None, || {
+                should_stop_trim(true, true, 0, 0)
+            });
+            assert_eq!(exiting.next_offset, 0);
+            assert_eq!(exiting.bytes_unlocked, 0);
+            assert!(!exiting.completed);
+            assert!(!exiting.unmapped);
+
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut _ });
+            CloseHandle(section);
+        }
     }
 
     #[test]
