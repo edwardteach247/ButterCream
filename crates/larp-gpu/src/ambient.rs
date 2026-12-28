@@ -2592,6 +2592,29 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         }
     }
     words[20] = u32::from(est_only);
+    crate::cardzones::own(
+        list,
+        match role {
+            Role::Radiance => "layer: ambient keep",
+            Role::Air => "layer: ambient air",
+            Role::Alpha => "layer: ambient alpha",
+            Role::Resolve => {
+                if constant == 0.0 {
+                    "layer: ambient place"
+                } else {
+                    "layer: ambient raise"
+                }
+            }
+            Role::Miss => {
+                if miss_needs_gather(set(), GATHERED_FRAME.load(Ordering::Relaxed), crate::queue::presented()) {
+                    "layer: ambient place"
+                } else {
+                    "layer: ambient reflect"
+                }
+            }
+            Role::LightRecords => "layer: ambient records",
+        },
+    );
     crate::barriers::compute_uav_sync(list);
     // SAFETY: `pass.cells` and `pass.points` are live process-lifetime UAV buffers.
     let (cells_va, points_va) = unsafe {
@@ -2610,6 +2633,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             rec.dispatch(8, 9, 1);
             crate::barriers::compute_uav_sync(list);
             rec.refresh();
+            crate::cardzones::own(list, "layer: ambient mean");
             rec.set_pipeline_state(&pass.mean);
             rec.dispatch(1, 1, 1);
             crate::barriers::compute_uav_sync(list);
@@ -2670,6 +2694,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     rec.dispatch(8, 9, 1);
                     crate::barriers::compute_uav_sync(list);
                     rec.refresh();
+                    crate::cardzones::own(list, "layer: ambient gather");
                     rec.set_pipeline_state(gather_st);
                     rec.dispatch(20, 12, 1);
                     crate::barriers::compute_uav_sync(list);
@@ -2686,6 +2711,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     rec.dispatch(8, 9, 1);
                     crate::barriers::compute_uav_sync(list);
                     rec.refresh();
+                    crate::cardzones::own(list, "layer: ambient gather");
                     rec.set_pipeline_state(&pass.gather);
                     rec.dispatch(20, 12, 1);
                     crate::barriers::compute_uav_sync(list);
@@ -2694,6 +2720,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 GATHERED.store(true, Ordering::Relaxed);
                 GATHERED_FRAME.store(crate::queue::presented(), Ordering::Relaxed);
             }
+            crate::cardzones::own(list, "layer: ambient raise");
             rec.set_pipeline_state(&pass.raise);
             rec.dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             crate::barriers::compute_uav_sync(list);
@@ -2713,6 +2740,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 rec.dispatch(8, 9, 1);
                 crate::barriers::compute_uav_sync(list);
                 rec.refresh();
+                crate::cardzones::own(list, "layer: ambient gather");
                 rec.set_pipeline_state(&pass.gather);
                 rec.dispatch(20, 12, 1);
                 crate::barriers::compute_uav_sync(list);
@@ -2720,6 +2748,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 GATHERED.store(true, Ordering::Relaxed);
                 GATHERED_FRAME.store(frame, Ordering::Relaxed);
             }
+            crate::cardzones::own(list, "layer: ambient reflect");
             rec.set_pipeline_state(&pass.reflect);
             rec.dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             crate::barriers::compute_uav_sync(list);
