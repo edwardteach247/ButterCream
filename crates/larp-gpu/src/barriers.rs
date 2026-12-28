@@ -9242,6 +9242,47 @@ fn apply_side_effects_after(
     }
 }
 
+/// Promotes `globals` to [`FULL`] when a single `Barrier` call contains any
+/// entry with no access named (`weak`) alongside any global or buffer entry
+/// targeting `SYNC_ALL | SYNC_COPY | SYNC_EXECUTE_INDIRECT` (`late`)
+/// (`02-larpcity fe1e73a58`, `#1501`, GPL-3.0-or-later).
+///
+/// On NVIDIA drivers, neither a copy nor an indirect fetch waits behind a
+/// barrier that names `[ACCESS_COMMON, ACCESS_COMMON]` (or `ACCESS_COMMON`
+/// after alone ahead of `SYNC_COPY` without `SYNC_ALL`), and a weak entry in
+/// the same call can strip a copy's wait from its siblings. Texture-only
+/// entries targeting `SYNC_COPY` do not set `late` (only globals and buffers
+/// do). Unpaired `SYNC_SPLIT` half-barriers in `globals` are preserved
+/// alongside `FULL`, matching [`Read::coalesce_globals`] (`60-vodka-rdna 0bedec2`).
+fn full_ahead_of_copies(globals: &mut Vec<Global>, buffers: &[Buffer], textures: &[Texture]) {
+    const LATE: u32 = SYNC_ALL | SYNC_COPY | SYNC_EXECUTE_INDIRECT;
+    if globals.first() == Some(&FULL)
+        && globals[1..]
+            .iter()
+            .all(|g| (g.sync[0] | g.sync[1]) & SYNC_SPLIT != 0)
+    {
+        return;
+    }
+    let mut weak = textures.iter().any(|t| t.access == FULL.access);
+    let mut late = false;
+    for (sync, access) in globals
+        .iter()
+        .map(|g| (g.sync, g.access))
+        .chain(buffers.iter().map(|b| (b.sync, b.access)))
+    {
+        let to_a_copy = sync[1] & (SYNC_ALL | SYNC_COPY) == SYNC_COPY;
+        weak |= access == FULL.access || (access[1] == ACCESS_COMMON && to_a_copy);
+        late |= sync[1] & LATE != 0;
+        if weak && late {
+            break;
+        }
+    }
+    if weak && late {
+        globals.retain(|g| (g.sync[0] | g.sync[1]) & SYNC_SPLIT != 0);
+        globals.insert(0, FULL);
+    }
+}
+
 /// Whether the host command list ends [`title_groups`] immediately after a
 /// full global barrier (`W12C-10b`, `02-larpcity 8b7cb1b5c` `#211`, GPL-3.0-or-later).
 ///
@@ -9512,6 +9553,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                         read.coalesce_globals();
                     }
                 }
+                full_ahead_of_copies(&mut read.kept, &read.buffers, &read.textures);
                 if (bflags & BF_NARROW) != 0 {
                     let prev_st = list.stage_state();
                     let mut st = prev_st;
@@ -9717,6 +9759,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 deep::refine_textures(&mut read.textures, &read.tex_no_elide);
             }
         }
+        full_ahead_of_copies(&mut read.kept, &read.buffers, &read.textures);
         let any_entries = (read.kept.len() | read.buffers.len() | read.textures.len()) != 0;
         if ((bflags & BF_NARROW) != 0) & any_entries {
             let prev_st = list.stage_state();
@@ -10683,6 +10726,7 @@ fn resolve_title_groups_virtual(
                         read.coalesce_globals();
                     }
                 }
+                full_ahead_of_copies(&mut read.kept, &read.buffers, &read.textures);
                 if (bflags & BF_NARROW) != 0 {
                     let prev_st = state.stage_state;
                     let mut st = prev_st;
@@ -10902,6 +10946,7 @@ fn resolve_title_groups_virtual(
         if let Some(t) = t_trk {
             state.sub_ns[4] += t.elapsed().as_nanos() as u64;
         }
+        full_ahead_of_copies(&mut read.kept, &read.buffers, &read.textures);
         let any_entries = (read.kept.len() | read.buffers.len() | read.textures.len()) != 0;
         if ((bflags & BF_NARROW) != 0) & any_entries {
             let prev_st = state.stage_state;
@@ -11182,15 +11227,11 @@ pub(crate) fn typeless_format(format: u32) -> bool {
 }
 
 /// Resolves `format` to a concrete render-target DXGI format for `#6604` /
-/// `V3-4.3` alias-pool UAV promotion (mapping renderable typeless formats
-/// through `clear_rt_format` so typeless UAV alias-pool members also take
-/// hardware fast-clear instead of `copy_zeros`).
+/// `V3-4.3` alias-pool UAV promotion by delegating directly to
+/// [`clear_rt_format`] (single source of truth for RTV-renderable formats,
+/// `BNT-002`).
 fn clearable_rt_format(format: u32) -> Option<u32> {
-    if typeless_format(format) {
-        clear_rt_format(format as i32).map(|f| f.0 as u32)
-    } else {
-        Some(format)
-    }
+    clear_rt_format(format as i32).map(|f| f.0 as u32)
 }
 
 /// Whether a pooled texture of host resource `flags` (`0x1` render target,
@@ -11891,7 +11932,9 @@ fn aliased_rtv_handle(host: &crate::host::Host, capacity: u32, slot: u32) -> Opt
 
 /// Maps a typeless DXGI format to a concrete render-target format of the same
 /// bit width so `ClearRenderTargetView([0, 0, 0, 0])` zeroes all bits via
-/// hardware fast-clear. Returns `None` for non-render-target formats.
+/// hardware fast-clear. Returns `None` for non-RTV-renderable formats
+/// (unknown, 96-bit RGB, depth/stencil, R1, R9G9B9E5, YUV/planar, block-compressed,
+/// XR-bias, sampler-feedback, and undefined/negative values).
 fn clear_rt_format(dxgi: i32) -> Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     let resolved = match dxgi {
@@ -11907,9 +11950,24 @@ fn clear_rt_format(dxgi: i32) -> Option<windows::Win32::Graphics::Dxgi::Common::
         60 => 61, // R8_TYPELESS -> R8_UNORM
         90 => 87, // B8G8R8A8_TYPELESS -> B8G8R8A8_UNORM
         92 => 88, // B8G8R8X8_TYPELESS -> B8G8R8X8_UNORM
-        // Block-compressed / depth-only / unknown formats cannot be RTV-cleared.
-        0 | 5 | 19..=22 | 44..=47 | 70..=84 | 94..=99 => return None,
-        concrete => concrete,
+        // Concrete RTV-renderable formats only (single source of truth shared
+        // with `clearable_rt_format` / `taken`, `BNT-002`).
+        concrete @ (2..=4
+        | 10..=14
+        | 16..=18
+        | 24..=26
+        | 28..=32
+        | 34..=38
+        | 41..=43
+        | 49..=52
+        | 54
+        | 56..=59
+        | 61..=65
+        | 85..=88
+        | 91
+        | 93
+        | 115) => concrete,
+        _ => return None,
     };
     Some(DXGI_FORMAT(resolved))
 }
@@ -13499,6 +13557,20 @@ mod scoped_copy_tests {
         assert_eq!(clear_rt_format(26), Some(DXGI_FORMAT(26))); // R11G11B10_FLOAT concrete
         assert_eq!(clear_rt_format(71), None);                  // BC1_UNORM not clearable as RTV
         assert_eq!(clear_rt_format(45), None);                  // D24_UNORM_S8_UINT not RTV
+        for bad in [-1, 0, 5, 6, 7, 8, 19, 20, 40, 44, 45, 55, 66, 67, 68, 69, 70, 71, 89, 94, 98, 100, 103, 113, 114, 130, 131, 132, 189, 190] {
+            assert_eq!(clear_rt_format(bad), None, "expected None for DXGI_FORMAT({bad})");
+            if bad >= 0 {
+                assert_eq!(clearable_rt_format(bad as u32), None);
+            }
+        }
+        assert_eq!(clearable_rt_format(u32::MAX), None);
+        for ok in [2, 10, 16, 24, 26, 28, 29, 34, 41, 49, 54, 56, 61, 65, 85, 86, 87, 88, 91, 93, 115] {
+            assert_eq!(clear_rt_format(ok), Some(DXGI_FORMAT(ok)));
+            assert_eq!(clearable_rt_format(ok as u32), Some(ok as u32));
+        }
+        for fmt in 0u32..=195 {
+            assert_eq!(clearable_rt_format(fmt), clear_rt_format(fmt as i32).map(|f| f.0 as u32));
+        }
 
         assert_eq!(clear_subresource_bounds([ALL_SUBRESOURCES, 0, 0, 0, 0, 0], 4, 6), (0..4, 0, 6));
         assert_eq!(clear_subresource_bounds([5, 0, 0, 0, 0, 0], 4, 6), (1..2, 1, 1));
@@ -13775,6 +13847,113 @@ mod scoped_copy_tests {
         r.has_full = true;
         r.coalesce_globals();
         assert_eq!(r.kept, vec![FULL, split_begin, split_end]);
+    }
+
+    #[test]
+    fn full_ahead_of_copies_promotes_weak_plus_copy_and_preserves_split() {
+        const WRITE_TO_COPY: Global = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+        };
+        const DEPTH_TO_SHADERS: Global = Global {
+            sync: [SYNC_DEPTH_STENCIL, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_UNORDERED_ACCESS],
+        };
+        const ANY: [u32; 2] = [ACCESS_COMMON; 2];
+
+        let run = |entries: &[Global], buffers: &[Global], textures: &[[u32; 2]]| -> Vec<Global> {
+            let mut r = Read::default();
+            r.kept.extend_from_slice(entries);
+            r.host_access();
+            r.coalesce_globals();
+            let buffers: Vec<Buffer> = buffers
+                .iter()
+                .map(|g| Buffer {
+                    sync: g.sync,
+                    access: g.access,
+                    resource: std::ptr::null_mut(),
+                    offset: 0,
+                    size: u64::MAX,
+                })
+                .collect();
+            let textures: Vec<Texture> = textures
+                .iter()
+                .map(|&access| Texture {
+                    sync: [SYNC_COMPUTE_SHADING | SYNC_COPY; 2],
+                    access,
+                    layout: [LAYOUT_COMMON; 2],
+                    resource: std::ptr::null_mut(),
+                    sub: WHOLE,
+                    flags: 0,
+                })
+                .collect();
+            full_ahead_of_copies(&mut r.kept, &buffers, &textures);
+            r.kept
+        };
+
+        // Weak global targeting copy, indirect, or all promotes to FULL.
+        for (sync, access) in [
+            ([SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_SOURCE]),
+            ([SYNC_ALL, SYNC_EXECUTE_INDIRECT], [ACCESS_COMMON, ACCESS_INDIRECT_ARGUMENT]),
+            ([SYNC_DEPTH_STENCIL, SYNC_ALL], [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON]),
+            ([SYNC_COMPUTE_SHADING, SYNC_COPY], [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]),
+            ([SYNC_COMPUTE_SHADING, SYNC_COPY], ANY),
+        ] {
+            assert_eq!(run(&[Global { sync, access }], &[], &[]), vec![FULL]);
+        }
+
+        // Named accesses (and named-before + ACCESS_COMMON-after targeting SYNC_ALL) stay as-is.
+        let named_to_all = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+        };
+        assert_eq!(run(&[WRITE_TO_COPY], &[], &[]), vec![WRITE_TO_COPY]);
+        assert_eq!(run(&[named_to_all], &[], &[]), vec![named_to_all]);
+
+        // Weak global targeting shaders/draws only (no copy/indirect/all) stays as-is.
+        for after in [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING, SYNC_DEPTH_STENCIL, SYNC_INDEX_INPUT] {
+            let g = Global { sync: [SYNC_ALL, after], access: ANY };
+            assert_eq!(run(&[g], &[], &[]), vec![g]);
+        }
+
+        // Weak + late across globals, buffers, and weak textures promote to FULL.
+        let given = Global { access: ANY, ..DEPTH_TO_SHADERS };
+        let to_shaders = Global {
+            sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+        };
+        assert_eq!(run(&[DEPTH_TO_SHADERS, WRITE_TO_COPY], &[], &[]), vec![FULL]);
+        assert_eq!(run(&[WRITE_TO_COPY, DEPTH_TO_SHADERS], &[], &[]), vec![FULL]);
+        assert_eq!(run(&[DEPTH_TO_SHADERS], &[WRITE_TO_COPY], &[]), vec![FULL]);
+        assert_eq!(run(&[WRITE_TO_COPY], &[given], &[]), vec![FULL]);
+        assert_eq!(run(&[WRITE_TO_COPY], &[], &[ANY]), vec![FULL]);
+        assert_eq!(run(&[], &[WRITE_TO_COPY], &[ANY]), vec![FULL]);
+        assert_eq!(run(&[], &[Global { access: ANY, ..WRITE_TO_COPY }], &[]), vec![FULL]);
+
+        // Texture-only entries targeting SYNC_COPY do NOT set `late`.
+        let copied_over = [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_DEST];
+        assert_eq!(run(&[DEPTH_TO_SHADERS], &[], &[copied_over]), vec![given]);
+        assert_eq!(run(&[], &[], &[ANY]), Vec::<Global>::new());
+        assert_eq!(run(&[DEPTH_TO_SHADERS], &[to_shaders], &[ANY]), vec![given]);
+        assert_eq!(run(&[DEPTH_TO_SHADERS, WRITE_TO_COPY], &[], &[copied_over]), vec![FULL]);
+        assert_eq!(run(&[DEPTH_TO_SHADERS], &[WRITE_TO_COPY], &[copied_over]), vec![FULL]);
+
+        // Strong named accesses across globals/buffers/textures do NOT promote.
+        let copied = Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_DEST, ACCESS_COMMON] };
+        let from_any = Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COPY_SOURCE] };
+        let half = [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON];
+        assert_eq!(run(&[copied, WRITE_TO_COPY], &[from_any], &[half]), vec![copied, WRITE_TO_COPY]);
+
+        // Unpaired SYNC_SPLIT half-barriers in globals are preserved alongside FULL.
+        let split_begin = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT],
+            access: ANY,
+        };
+        assert_eq!(run(&[split_begin], &[], &[]), vec![split_begin]);
+        assert_eq!(run(&[split_begin], &[WRITE_TO_COPY], &[]), vec![FULL, split_begin]);
+        assert_eq!(run(&[DEPTH_TO_SHADERS, split_begin], &[WRITE_TO_COPY], &[]), vec![FULL, split_begin]);
+        assert_eq!(run(&[FULL], &[WRITE_TO_COPY], &[]), vec![FULL]);
+        assert_eq!(run(&[FULL, split_begin], &[WRITE_TO_COPY], &[]), vec![FULL, split_begin]);
     }
 
     #[test]
@@ -14572,8 +14751,12 @@ mod scoped_copy_tests {
         assert!(clearable_with(UNORDERED, 28, 1, |f| f == 28));
         // Single-sample renderable typeless UAV (`R8G8B8A8_TYPELESS = 27 -> R8G8B8A8_UNORM = 28`) -> promoted.
         assert!(clearable_with(UNORDERED, 27, 1, |f| f == 28));
-        // Non-renderable format (e.g. R9G9B9E5 or host returns false) -> stays copy.
+        // Non-renderable formats (e.g. R9G9B9E5, D32_FLOAT, D16_UNORM, R32G32B32_FLOAT,
+        // NV12, P208) -> never promoted even if the callback returns true (`BNT-002`).
         assert!(!clearable_with(UNORDERED, 67, 1, |_| false));
+        for non_rt in [6, 40, 55, 67, 103, 130] {
+            assert!(!clearable_with(UNORDERED, non_rt, 1, |_| true));
+        }
         // Block-compressed typeless (`BC1_TYPELESS = 70`) -> never renderable.
         assert!(!clearable_with(UNORDERED, 70, 1, |_| true));
         // Already RT, or depth, or no UAV, or MSAA -> not promoted.
