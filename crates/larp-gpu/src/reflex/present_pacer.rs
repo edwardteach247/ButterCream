@@ -11,9 +11,6 @@
 //! ~`1.22-1.26x` with `0` GPU starvation bubbles instead of `2.04x`).
 //!
 //! Feature flags:
-//! - `LARP_RENDER_GATED_PACER=0|1` — default ON (`=0` burn-in kill-switch); enables
-//!   [`PresentPacer`] gating and 5 s telemetry (promoted after Wave 5 + Wave 9 paired
-//!   `A-B-A-B` `PresentMon` `1440p` wins: `-3.61 ms` and `-1.70 ms` non-overlapping `DisplayLatency`).
 //! - `LARP_WAITABLE_TEARING=0|1` — default OFF; enables `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`
 //!   (`SetMaximumFrameLatency(1)`) even on uncapped tearing (`DXGI_PRESENT_ALLOW_TEARING`),
 //!   automatically yielding to AMD Anti-Lag 2 when active (`HA-PF8 NR4`).
@@ -91,17 +88,10 @@ fn parse_default_on_flag(raw: Option<&str>) -> bool {
     )
 }
 
-/// True when `LARP_RENDER_GATED_PACER` is active (default ON; `=0|off|false|no` kill-switch).
+/// Render-gated closed-loop JIT pacer is permanently enabled.
+#[inline(always)]
 pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_default_on_flag(std::env::var("LARP_RENDER_GATED_PACER").ok().as_deref());
-        tracing::info!(
-            on,
-            "present_pacer: render-gated closed-loop JIT pacer (LARP_RENDER_GATED_PACER=0 disables)"
-        );
-        on
-    })
+    true
 }
 
 /// Kill-switch restoring legacy `present_pacer` bypass bugs:
@@ -186,13 +176,9 @@ pub(crate) const fn waitable_at_frame_start_state(
 /// (Reflex/AL2) and Mode D (FG) stay untouched.
 #[inline]
 pub(crate) fn should_wait_waitable_at_frame_start() -> bool {
-    let pacer_on = enabled();
-    if !pacer_on {
-        return true;
-    }
     let fix_on = backpressure_fix_enabled();
     let auth = crate::frame::cadence_engine::refresh_authority();
-    let pacer_owns = crate::frame::cadence_engine::allows_render_gate_sleep(auth, pacer_on);
+    let pacer_owns = crate::frame::cadence_engine::allows_render_gate_sleep(auth, true);
     let is_two_stage = crate::frame::cadence_engine::allows_two_stage_gate(auth);
     let gpu_bound_below_cap = is_two_stage
         && is_mode_c_gpu_bound_below_cap(
@@ -200,7 +186,7 @@ pub(crate) fn should_wait_waitable_at_frame_start() -> bool {
             gpu_tail_ema_us(),
         );
     waitable_at_frame_start_state(
-        pacer_on,
+        true,
         pacer_owns,
         fix_on,
         is_two_stage,
@@ -225,7 +211,7 @@ pub(crate) const fn is_actively_pacing_state(
 #[inline]
 pub(crate) fn is_actively_pacing() -> bool {
     is_actively_pacing_state(
-        enabled(),
+        true,
         backpressure_fix_enabled(),
         PACER.gpu_tail_ema_us.load(Acquire) > 0,
     )
@@ -991,8 +977,7 @@ impl PresentPacer {
 
 static PACER: PresentPacer = PresentPacer::new();
 
-/// Global render-gated entry point called at `Render`/`Submit` start when
-/// `LARP_RENDER_GATED_PACER=1`. Returns a no-op decision when disabled.
+/// Global render-gated entry point called at `Render`/`Submit` start.
 // Glue entry point for `host.rs` / `frame.rs` (see V7-E5 coordinator merge patch).
 #[allow(dead_code)]
 pub(crate) fn begin_render_gate(
@@ -1007,9 +992,6 @@ pub(crate) fn begin_render_gate(
     } else {
         waitable_handle
     };
-    if !enabled() {
-        return GateDecision::default();
-    }
     if !crate::frame::cadence_engine::allow_present_pacer_sleep() {
         crate::frame::cadence_engine::note_double_sleep_prevented();
         return GateDecision::default();
@@ -1026,9 +1008,6 @@ pub(crate) fn begin_render_gate(
 // Glue entry point for `host.rs` (see V7-E5 coordinator merge patch).
 #[allow(dead_code)]
 pub(crate) fn note_submit(explicit_gpu_tail_us: u64) {
-    if !enabled() {
-        return;
-    }
     let _ = PACER.note_submit_at(monotonic_ns(), explicit_gpu_tail_us);
 }
 
@@ -1036,9 +1015,6 @@ pub(crate) fn note_submit(explicit_gpu_tail_us: u64) {
 /// true driver/hardware GPU execution time (e.g. Reflex `stats.gpu`), never
 /// from sleep-contaminated wall-clock deltas.
 pub(crate) fn note_hw_gpu_us(gpu_us: u64) {
-    if !enabled() {
-        return;
-    }
     PACER.note_hw_gpu_us_on(gpu_us);
 }
 
@@ -1046,9 +1022,6 @@ pub(crate) fn note_hw_gpu_us(gpu_us: u64) {
 /// timestamps (`begin_list -> pre_Present_list`). Keeps Mode C cap-miss
 /// detection and telemetry live without starving uncapped Mode B (`maxfps`).
 pub(crate) fn note_gpu_timer_us(gpu_us: u64) {
-    if !enabled() {
-        return;
-    }
     PACER.note_gpu_timer_us_on(gpu_us);
 }
 
@@ -1057,9 +1030,6 @@ pub(crate) fn note_gpu_timer_us(gpu_us: u64) {
 /// `est_gpu_free_ns`, and never feeds wall-clock poll deltas into `gpu_tail_ema_us`.
 #[allow(dead_code)]
 pub(crate) fn note_gpu_complete_from_fence(completed_fence: u64, retired_frame: u64) {
-    if !enabled() {
-        return;
-    }
     let _ = PACER.note_gpu_complete_from_fence_at(monotonic_ns(), completed_fence, retired_frame);
 }
 
@@ -1067,17 +1037,11 @@ pub(crate) fn note_gpu_complete_from_fence(completed_fence: u64, retired_frame: 
 // Glue entry point for `host.rs` (see V7-E5 coordinator merge patch).
 #[allow(dead_code)]
 pub(crate) fn note_gpu_complete(_actual_gpu_us: u64) {
-    if !enabled() {
-        return;
-    }
     PACER.note_gpu_complete_at(monotonic_ns(), 0);
 }
 
 /// Emits 5 s lock-free telemetry from `reflex::line()` when active.
 pub(crate) fn line() {
-    if !enabled() {
-        return;
-    }
     let snap = PACER.take_snapshot();
     if snap.gate_waits == 0 && snap.fence_completions == 0 {
         return;
