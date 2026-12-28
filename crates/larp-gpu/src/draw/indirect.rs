@@ -21,27 +21,233 @@ pub(super) fn parse_indirect_guard_env(raw: Option<&str>) -> bool {
     })
 }
 
-/// Default-ON burn-in kill-switch (`LARP_INDIRECT_GUARD=0|1`, default `1`; `W18C-4`).
+const IND_FLAG_GUARD: u16 = 1 << 0;
+const IND_FLAG_MDEI: u16 = 1 << 1;
+const IND_FLAG_MDEI_COMPUTE: u16 = 1 << 2;
+const IND_FLAG_MDEI_QUAD_WHOLE: u16 = 1 << 3;
+const IND_FLAG_MDEI_QUAD_PIXELS: u16 = 1 << 4;
+const IND_FLAG_MDEI_SCOPED_HAZARD: u16 = 1 << 5;
+const IND_FLAG_AMD_MESH_MDEI: u16 = 1 << 6;
+const IND_FLAG_EXPOSURE_WAIT: u16 = 1 << 7;
+const IND_FLAG_PRECISE_GFX_UAV: u16 = 1 << 8;
+const IND_FLAG_CULL_WAIT_CHAIN: u16 = 1 << 9;
+const IND_FLAG_DAG_ELIDE: u16 = 1 << 10;
+const IND_FLAG_INFINITE_GPU_TINY: u16 = 1 << 11;
+const IND_FLAG_PASS_HOIST_SHIFT: u16 = 12;
+const IND_FLAG_PASS_HOIST_MASK: u16 = 0b11 << IND_FLAG_PASS_HOIST_SHIFT;
+const IND_FLAG_INIT: u16 = 1 << 15;
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+const fn pack_indirect_flags(
+    guard: bool,
+    mdei: bool,
+    mdei_compute: bool,
+    mdei_quad_whole: bool,
+    mdei_quad_pixels: bool,
+    mdei_scoped_hazard: bool,
+    amd_mesh_mdei: bool,
+    exposure_wait: bool,
+    precise_gfx_uav: bool,
+    cull_wait_chain: bool,
+    dag_elide: bool,
+    infinite_gpu_tiny: bool,
+    pass_hoist: PassHoistMode,
+) -> u16 {
+    let hoist_bits: u16 = if !mdei {
+        0
+    } else {
+        match pass_hoist {
+            PassHoistMode::Off => 0,
+            PassHoistMode::Legacy => 1,
+            PassHoistMode::MultiRun => 2,
+            PassHoistMode::PrePass => 3,
+        }
+    };
+    let mut f = IND_FLAG_INIT | (hoist_bits << IND_FLAG_PASS_HOIST_SHIFT);
+    if guard {
+        f |= IND_FLAG_GUARD;
+    }
+    if mdei {
+        f |= IND_FLAG_MDEI;
+    }
+    if mdei_compute {
+        f |= IND_FLAG_MDEI_COMPUTE;
+    }
+    if mdei_quad_whole {
+        f |= IND_FLAG_MDEI_QUAD_WHOLE;
+    }
+    if mdei_quad_pixels {
+        f |= IND_FLAG_MDEI_QUAD_PIXELS;
+    }
+    if mdei_scoped_hazard {
+        f |= IND_FLAG_MDEI_SCOPED_HAZARD;
+    }
+    if amd_mesh_mdei {
+        f |= IND_FLAG_AMD_MESH_MDEI;
+    }
+    if exposure_wait {
+        f |= IND_FLAG_EXPOSURE_WAIT;
+    }
+    if precise_gfx_uav {
+        f |= IND_FLAG_PRECISE_GFX_UAV;
+    }
+    if cull_wait_chain {
+        f |= IND_FLAG_CULL_WAIT_CHAIN;
+    }
+    if dag_elide {
+        f |= IND_FLAG_DAG_ELIDE;
+    }
+    if infinite_gpu_tiny {
+        f |= IND_FLAG_INFINITE_GPU_TINY;
+    }
+    f
+}
+
 #[inline(always)]
-pub(super) fn indirect_guard_enabled() -> bool {
-    use std::sync::atomic::AtomicU8;
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    let s = STATE.load(Ordering::Relaxed);
-    if s != 0 {
-        return s == 2;
+const fn unpack_pass_hoist_mode(flags: u16) -> PassHoistMode {
+    match (flags & IND_FLAG_PASS_HOIST_MASK) >> IND_FLAG_PASS_HOIST_SHIFT {
+        1 => PassHoistMode::Legacy,
+        2 => PassHoistMode::MultiRun,
+        3 => PassHoistMode::PrePass,
+        _ => PassHoistMode::Off,
+    }
+}
+
+/// Single-load coalesced bitfield of immutable process-lifetime indirect execution
+/// flags, replacing ~12 separate `AtomicU8`/`OnceLock` loads across
+/// `State::execute_indirect` and `State::execute_indirect_submit`.
+#[inline(always)]
+fn indirect_flags() -> u16 {
+    use std::sync::atomic::AtomicU16;
+    static FLAGS: AtomicU16 = AtomicU16::new(0);
+    let f = FLAGS.load(Ordering::Relaxed);
+    if f != 0 {
+        return f;
     }
     #[cold]
     #[inline(never)]
-    fn init() -> bool {
-        let on = parse_indirect_guard_env(std::env::var("LARP_INDIRECT_GUARD").ok().as_deref());
-        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    fn init() -> u16 {
+        let guard = parse_indirect_guard_env(std::env::var("LARP_INDIRECT_GUARD").ok().as_deref());
         tracing::info!(
-            on,
+            on = guard,
             "draw: batch-cull & OOB indirect count guard (LARP_INDIRECT_GUARD, W18C-4)"
         );
-        on
+        let mdei = crate::indirect::mdei_enabled();
+        let pass_hoist = if mdei {
+            mdei_pass_hoist_mode()
+        } else {
+            PassHoistMode::Off
+        };
+        let f = pack_indirect_flags(
+            guard,
+            mdei,
+            crate::indirect::mdei_compute_enabled(),
+            crate::indirect::mdei_quad_whole_enabled(),
+            crate::indirect::mdei_quad_pixels_enabled(),
+            crate::indirect::mdei_scoped_hazard_enabled(),
+            crate::indirect::amd_mesh_mdei_enabled(),
+            crate::barriers::exposure_wait_active(),
+            precise_gfx_uav_stage(),
+            cull_wait_chain_fast(),
+            crate::barriers::discard_zero::dag_overwrite_elide_enabled(),
+            infinite_gpu_sim() == InfiniteGpuSim::Tiny,
+            pass_hoist,
+        );
+        FLAGS.store(f, Ordering::Relaxed);
+        f
     }
     init()
+}
+
+/// Exact ASCII case-insensitive match for the 16-byte exposure histogram sum
+/// shader hash (`"214cae4f6e1ef745"`), replacing `str::eq_ignore_ascii_case`'s
+/// byte-by-byte branchy ASCII lowering loop with two unaligned `u64` masked
+/// comparisons (zero branches after length check, zero false positives for any
+/// byte value `0x00..=0xFF`).
+#[inline(always)]
+pub(super) fn is_exposure_sums_hash(hash: &str) -> bool {
+    const LOWER_LO: u64 = u64::from_ne_bytes(*b"214cae4f");
+    const LOWER_HI: u64 = u64::from_ne_bytes(*b"6e1ef745");
+    // Only letter positions ('a'-'f') accept bit 5 (0x20) case toggling;
+    // digit positions ('0'-'9') require exact byte equality (mask 0x00).
+    const ALPHA_LO: u64 = u64::from_ne_bytes([0x00, 0x00, 0x00, 0x20, 0x20, 0x20, 0x00, 0x20]);
+    const ALPHA_HI: u64 = u64::from_ne_bytes([0x00, 0x20, 0x00, 0x20, 0x20, 0x00, 0x00, 0x00]);
+    let b = hash.as_bytes();
+    if b.len() != 16 {
+        return false;
+    }
+    let lo = u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let hi = u64::from_ne_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    (((lo ^ LOWER_LO) & !ALPHA_LO) | ((hi ^ LOWER_HI) & !ALPHA_HI)) == 0
+}
+
+#[inline]
+fn pipeline_has_exposure_sums(p: &HostPipeline) -> bool {
+    p.stages.iter().any(|s| is_exposure_sums_hash(&s.shader.hash))
+}
+
+#[cold]
+#[inline(never)]
+fn on_indirect_guard_clamped(
+    p: &HostPipeline,
+    cull_chain_dispatched: bool,
+    kind: u32,
+    stride: u32,
+    clamped_max: u32,
+    args_left_bytes: u64,
+) -> bool {
+    let n = INDIRECT_GUARD_CLAMPED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        let is_cull_guard = cull_chain_dispatched || is_cull_chain_pipeline(p);
+        tracing::warn!(
+            kind,
+            stride,
+            clamped_max,
+            args_left_bytes,
+            is_cull_guard,
+            clamped_total = n,
+            "indirect_guard: clamped impossible/OOB indirect count (LARP_INDIRECT_GUARD)"
+        );
+    }
+    if clamped_max == 0 {
+        INDIRECT_GUARD_DROPPED.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
+fn warn_expanded_mesh_multi_record(max: u32) {
+    static WARNED: AtomicU64 = AtomicU64::new(0);
+    let n = WARNED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        tracing::warn!(
+            max,
+            dropped_total = n,
+            "legacy Tier-B ExpandedCs multi-record indirect mesh draw skipped (max > 1)"
+        );
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn note_corner_prepass_reject_cold(pass_epoch_mismatch: bool, pass_has_drawn: bool) {
+    let reason = if pass_epoch_mismatch {
+        crate::indirect::CornerPrepassReject::Epoch
+    } else if pass_has_drawn {
+        crate::indirect::CornerPrepassReject::Drawn
+    } else {
+        crate::indirect::CornerPrepassReject::KillOrUav
+    };
+    crate::indirect::note_corner_prepass_reject(reason);
+}
+
+/// Default-ON burn-in kill-switch (`LARP_INDIRECT_GUARD=0|1`, default `1`; `W18C-4`).
+#[inline(always)]
+pub(super) fn indirect_guard_enabled() -> bool {
+    (indirect_flags() & IND_FLAG_GUARD) != 0
 }
 
 /// Stage-0 snapshot of `LARP_INDIRECT_GUARD` counters (`checked, clamped, dropped`).
@@ -533,6 +739,119 @@ impl State {
         };
     }
 
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn expand_corner_mesh_rejected_cold(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        stride: u32,
+        max: u32,
+        arguments: u64,
+        count: Option<u64>,
+        args_buf_raw: *mut std::ffi::c_void,
+        offset: u64,
+        args_left_bytes: u64,
+        counter_raw: Option<(*mut std::ffi::c_void, u64)>,
+        active_vpg: u32,
+        quad_blocks_mdei: bool,
+        quad_class: Quad,
+        diag_capture: bool,
+        corner_gather_ready: Option<bool>,
+    ) -> Option<(Option<ID3D12Resource>, *mut std::ffi::c_void, u64, bool)> {
+        let _ = diag_capture;
+        let reason = if max != 1 {
+            crate::indirect::CornerMdeiReject::MaxGt1
+        } else if count.is_some() {
+            crate::indirect::CornerMdeiReject::HasCount
+        } else if p.any_uav_writes || p.any_stores {
+            crate::indirect::CornerMdeiReject::UavOrStores
+        } else if !p.mesh && fsr_reactive_active() {
+            crate::indirect::CornerMdeiReject::FsrReactive
+        } else if stride < 12
+            || !stride.is_multiple_of(4)
+            || !offset.is_multiple_of(4)
+            || args_left_bytes < 12
+            || offset.saturating_add(u64::from(stride)) > u64::from(u32::MAX)
+        {
+            crate::indirect::CornerMdeiReject::Layout
+        } else if !self.upload_blocks.is_empty() {
+            crate::indirect::CornerMdeiReject::UploadBlocks
+        } else if quad_blocks_mdei {
+            if let Quad::Pixels(pixels, partial) = quad_class {
+                crate::indirect::note_corner_quad_pixels(pixels, partial);
+            }
+            crate::indirect::CornerMdeiReject::QuadMask
+        } else if !corner_gather_ready.unwrap_or_else(crate::indirect::corner_mdei_gather_ready) {
+            crate::indirect::CornerMdeiReject::GatherNotReady
+        } else {
+            crate::indirect::CornerMdeiReject::Other
+        };
+        crate::indirect::note_corner_mdei_reject(reason);
+        let (dst, dst_raw, dst_at, did_compute) = self.expand_indirect_corner_mesh(
+            list,
+            stride,
+            max,
+            arguments,
+            count,
+            args_buf_raw,
+            offset,
+            counter_raw,
+            active_vpg,
+        )?;
+        if did_compute {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            self.bump_draw_state();
+        }
+        Some((dst, dst_raw, dst_at, did_compute))
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn execute_indirect_corner_fallback_cold(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        stride: u32,
+        max: u32,
+        arguments: u64,
+        count: Option<u64>,
+        args_buf_raw: *mut std::ffi::c_void,
+        offset: u64,
+        counter_raw: Option<(*mut std::ffi::c_void, u64)>,
+        corner_vpg: u32,
+        quad_resolved: bool,
+    ) -> Result<(Option<ID3D12Resource>, *mut std::ffi::c_void, u64), &'static str> {
+        crate::indirect::note_corner_mdei_reject(
+            crate::indirect::CornerMdeiReject::Line1127Fallback,
+        );
+        let Some((dst, dst_raw, dst_at, did_compute)) = self.expand_indirect_corner_mesh(
+            list,
+            stride,
+            max,
+            arguments,
+            count,
+            args_buf_raw,
+            offset,
+            counter_raw,
+            corner_vpg,
+        ) else {
+            return Err("legacy corner mesh indirect: expand_corner_mesh_draw failed");
+        };
+        if did_compute {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            self.bump_draw_state();
+            if !self.prepare_with_pipeline_inner(list, p, false, !quad_resolved) {
+                return Err("prepare failed");
+            }
+        }
+        Ok((dst, dst_raw, dst_at))
+    }
+
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
@@ -601,7 +920,12 @@ impl State {
         {
             self.flush_mdei(list);
         }
-        let rt_active = crate::rt::active();
+        let ind_flags = indirect_flags();
+        let rt_active = if kind == DISPATCH {
+            crate::rt::active()
+        } else {
+            false
+        };
         if kind == DISPATCH && !rt_active && self.maybe_skip_sky_miss_cold(list, p) {
             return IndirectOutcome::Dropped;
         }
@@ -719,9 +1043,13 @@ impl State {
         }
         // W22A-12(a): force argument clamping for 60 frames after a dropped compute
         // dispatch even if `LARP_INDIRECT_GUARD=0` so stale args cannot cause a 4B-group TDR.
-        let missing_compute_guard = crate::indirect::missing_compute_guard_active();
-        let guard_on = indirect_guard_enabled() || missing_compute_guard;
-        let is_cull_guard = guard_on && (self.cull_chain_dispatched || is_cull_chain_pipeline(p));
+        let guard_on = (ind_flags & IND_FLAG_GUARD) != 0
+            || crate::indirect::missing_compute_guard_active();
+        // `clamp_indirect_max_count` only differentiates `is_cull_chain` (65,535 vs 262,144)
+        // when `max > MAX_BATCH_CULL_INDIRECT_COUNT`, avoiding a `p.stages` scan on normal calls.
+        let is_cull_guard = guard_on
+            && max > MAX_BATCH_CULL_INDIRECT_COUNT
+            && (self.cull_chain_dispatched || is_cull_chain_pipeline(p));
         let (max, guard_clamped) = clamp_indirect_max_count(
             guard_on,
             kind,
@@ -733,24 +1061,18 @@ impl State {
         if guard_on {
             #[cfg(feature = "diagnostics")]
             INDIRECT_GUARD_CHECKED.fetch_add(1, Ordering::Relaxed);
-            if guard_clamped {
-                let n = INDIRECT_GUARD_CLAMPED.fetch_add(1, Ordering::Relaxed) + 1;
-                if n <= 8 || n.is_power_of_two() {
-                    tracing::warn!(
-                        kind,
-                        stride,
-                        clamped_max = max,
-                        args_left_bytes,
-                        is_cull_guard,
-                        clamped_total = n,
-                        "indirect_guard: clamped impossible/OOB indirect count (LARP_INDIRECT_GUARD)"
-                    );
-                }
-                if max == 0 {
-                    INDIRECT_GUARD_DROPPED.fetch_add(1, Ordering::Relaxed);
-                    why("indirect guard clamped impossible count to 0");
-                    return IndirectOutcome::Dropped;
-                }
+            if guard_clamped
+                && on_indirect_guard_clamped(
+                    p,
+                    self.cull_chain_dispatched,
+                    kind,
+                    stride,
+                    max,
+                    args_left_bytes,
+                )
+            {
+                why("indirect guard clamped impossible count to 0");
+                return IndirectOutcome::Dropped;
             }
         }
         // A dispatch by a program that takes the number of its first group,
@@ -831,15 +1153,7 @@ impl State {
                 why("legacy Tier-B ExpandedCs indirect mesh dispatch failed");
                 return IndirectOutcome::Dropped;
             }
-            static WARNED: AtomicU64 = AtomicU64::new(0);
-            let n = WARNED.fetch_add(1, Ordering::Relaxed) + 1;
-            if n <= 16 || n.is_power_of_two() {
-                tracing::warn!(
-                    max,
-                    dropped_total = n,
-                    "legacy Tier-B ExpandedCs multi-record indirect mesh draw skipped (max > 1)"
-                );
-            }
+            warn_expanded_mesh_multi_record(max);
             why("legacy Tier-B ExpandedCs multi-record indirect mesh draw unsupported");
             return IndirectOutcome::Dropped;
         }
@@ -880,7 +1194,7 @@ impl State {
             let mut active_vpg = vertices_per_group;
             if self.quad_mask.is_some()
                 && matches!(quad_class, Quad::Pixels(pixels, _) if pixels != 0)
-                && crate::indirect::mdei_quad_pixels_enabled()
+                && (ind_flags & IND_FLAG_MDEI_QUAD_PIXELS) != 0
             {
                 let Some(p_eff) = self.quad_pipeline(p) else {
                     return IndirectOutcome::Dropped;
@@ -900,12 +1214,12 @@ impl State {
             }
             let quad_blocks_mdei = self.quad_mask.is_some()
                 && !quad_resolved
-                && (!crate::indirect::mdei_quad_whole_enabled()
+                && ((ind_flags & IND_FLAG_MDEI_QUAD_WHOLE) == 0
                     || !matches!(quad_class, Quad::Whole));
             corner_mdei = corner_mdei_eligible_with_uav_inline(
                 crate::indirect::corner_mdei_enabled(),
                 crate::indirect::corner_indirect_opt_enabled(),
-                crate::indirect::mdei_enabled(),
+                (ind_flags & IND_FLAG_MDEI) != 0,
                 max,
                 count.is_some(),
                 stride,
@@ -937,55 +1251,26 @@ impl State {
                 }
                 (None, args_buf_raw, offset, DRAW, 16, false, false)
             } else {
-                let reason = if max != 1 {
-                    crate::indirect::CornerMdeiReject::MaxGt1
-                } else if count.is_some() {
-                    crate::indirect::CornerMdeiReject::HasCount
-                } else if p.any_uav_writes || p.any_stores {
-                    crate::indirect::CornerMdeiReject::UavOrStores
-                } else if !p.mesh && fsr_reactive_active() {
-                    crate::indirect::CornerMdeiReject::FsrReactive
-                } else if stride < 12
-                    || !stride.is_multiple_of(4)
-                    || !offset.is_multiple_of(4)
-                    || args_left_bytes < 12
-                    || offset.saturating_add(u64::from(stride)) > u64::from(u32::MAX)
-                {
-                    crate::indirect::CornerMdeiReject::Layout
-                } else if !self.upload_blocks.is_empty() {
-                    crate::indirect::CornerMdeiReject::UploadBlocks
-                } else if quad_blocks_mdei {
-                    if let Quad::Pixels(pixels, partial) = quad_class {
-                        crate::indirect::note_corner_quad_pixels(pixels, partial);
-                    }
-                    crate::indirect::CornerMdeiReject::QuadMask
-                } else if !corner_gather_ready
-                    .unwrap_or_else(crate::indirect::corner_mdei_gather_ready)
-                {
-                    crate::indirect::CornerMdeiReject::GatherNotReady
-                } else {
-                    crate::indirect::CornerMdeiReject::Other
-                };
-                crate::indirect::note_corner_mdei_reject(reason);
-                let Some((dst, dst_raw, dst_at, did_compute)) = self.expand_indirect_corner_mesh(
+                let Some((dst, dst_raw, dst_at, did_compute)) = self.expand_corner_mesh_rejected_cold(
                     list,
+                    p,
                     stride,
                     max,
                     arguments,
                     count,
                     args_buf_raw,
                     offset,
+                    args_left_bytes,
                     counter_raw,
                     active_vpg,
+                    quad_blocks_mdei,
+                    quad_class,
+                    diag_capture,
+                    corner_gather_ready,
                 ) else {
                     why("legacy corner mesh indirect: expand_corner_mesh_draw failed");
                     return IndirectOutcome::Dropped;
                 };
-                if did_compute {
-                    self.host_pipeline = 0;
-                    self.host_roots[1] = 0;
-                    self.bump_draw_state();
-                }
                 (dst, dst_raw, dst_at, DRAW, 16, did_compute, false)
             }
         } else if needs_rewrite {
@@ -1077,25 +1362,25 @@ impl State {
             u64::from(exec_stride)
         };
         let mdei_pre_vendor_ok = max == 1
+            && (ind_flags & IND_FLAG_MDEI) != 0
             && count.is_none()
             && parts.is_none()
             && !ran_compute
             && (!legacy_mesh_corner || corner_mdei)
             && !ser_converted
-            && (self.quad_mask.is_none()
-                || (corner_mdei && quad_resolved)
-                || (crate::indirect::mdei_quad_whole_enabled()
-                    && matches!(cached_quad.unwrap_or_else(|| self.quad_class(p)), Quad::Whole)))
             && self.upload_blocks.is_empty()
             && !diag_capture
             && at.is_multiple_of(4)
             && at.saturating_add(mdei_range_len) <= u64::from(u32::MAX)
-            && crate::indirect::mdei_enabled();
+            && (self.quad_mask.is_none()
+                || (corner_mdei && quad_resolved)
+                || ((ind_flags & IND_FLAG_MDEI_QUAD_WHOLE) != 0
+                    && matches!(cached_quad.unwrap_or_else(|| self.quad_class(p)), Quad::Whole)));
         let is_native_mesh = !is_compute && p.mesh && !corner_mdei;
         let is_amd = mdei_pre_vendor_ok
             && is_native_mesh
             && get_host().is_some_and(|h| h.is_amd());
-        let amd_mesh_mdei = is_amd && crate::indirect::amd_mesh_mdei_enabled();
+        let amd_mesh_mdei = is_amd && (ind_flags & IND_FLAG_AMD_MESH_MDEI) != 0;
         let fsr_mesh_ok = mdei_fsr_and_mesh_allowed(
             is_compute,
             corner_mdei,
@@ -1107,20 +1392,30 @@ impl State {
         if mdei_pre_vendor_ok && is_native_mesh && is_amd && !amd_mesh_mdei {
             crate::indirect::note_amd_mesh_mdei_gated();
         }
+        // `0` = unchecked, `1` = known no match, `2` = known match.
+        let mut exposure_sums_state: u8 = 0;
         let mdei_base_eligible = mdei_pre_vendor_ok
             && fsr_mesh_ok
             && (!is_compute
-                || (crate::indirect::mdei_compute_enabled()
+                || ((ind_flags & IND_FLAG_MDEI_COMPUTE) != 0
                     && !p.post_temporal_barrier
                     && !p.rt_gather_primary_far
                     && !p.rt_gather_irradiance_far
                     && !(!rt_active && p.rt_off_post_dispatch)
-                    && !(crate::barriers::exposure_wait_active()
-                        && p.stages.iter().any(|s| s.shader.hash.eq_ignore_ascii_case("214cae4f6e1ef745")))
-                    && rr_guard.0.is_none()));
+                    && rr_guard.0.is_none()
+                    && !((ind_flags & IND_FLAG_EXPOSURE_WAIT) != 0 && {
+                        let matched = pipeline_has_exposure_sums(p);
+                        exposure_sums_state = if matched { 2 } else { 1 };
+                        matched
+                    })));
         let allow_inline = corner_mdei;
-        let pass_hoist_mode = mdei_pass_hoist_mode();
-        let cur_ind_epoch = list.indirect_epoch();
+        let pass_hoist_mode = unpack_pass_hoist_mode(ind_flags);
+        let pass_hoist_on = pass_hoist_mode != PassHoistMode::Off;
+        let cur_ind_epoch = if !is_compute || self.mdei_run.active {
+            list.indirect_epoch()
+        } else {
+            0
+        };
         let pass_epoch_mismatch = !is_compute
             && matches!(pass_hoist_mode, PassHoistMode::MultiRun | PassHoistMode::PrePass)
             && self.pass_boundary_epoch != u64::MAX
@@ -1142,8 +1437,8 @@ impl State {
             && mdei_base_eligible
             && !is_compute
             && corner_prepass_allowed_with_midpass(
-                crate::indirect::corner_prepass_enabled(),
-                crate::indirect::corner_midpass_enabled(),
+                pass_hoist_on,
+                pass_hoist_on,
                 pass_hoist_mode,
                 self.pass_boundary_epoch,
                 cur_ind_epoch,
@@ -1152,14 +1447,7 @@ impl State {
                 p.window_visibility_barrier,
             );
         if corner_mdei && !is_compute && !allow_corner_prepass {
-            let reason = if pass_epoch_mismatch {
-                crate::indirect::CornerPrepassReject::Epoch
-            } else if self.pass_has_drawn {
-                crate::indirect::CornerPrepassReject::Drawn
-            } else {
-                crate::indirect::CornerPrepassReject::KillOrUav
-            };
-            crate::indirect::note_corner_prepass_reject(reason);
+            note_corner_prepass_reject_cold(pass_epoch_mismatch, self.pass_has_drawn);
         }
         let allow_pass_hoist = mdei_base_eligible
             && !is_compute
@@ -1167,8 +1455,8 @@ impl State {
                 allow_corner_prepass
             } else {
                 crate::indirect::pass_gather_prepass_hoist_allowed(
-                    pass_hoist_mode != PassHoistMode::Off,
-                    crate::indirect::mdei_scoped_hazard_enabled(),
+                    pass_hoist_on,
+                    (ind_flags & IND_FLAG_MDEI_SCOPED_HAZARD) != 0,
                     self.pass_boundary_epoch,
                     cur_ind_epoch,
                     self.pass_has_drawn,
@@ -1183,7 +1471,7 @@ impl State {
                 {
                     max == 1
                         && count.is_none()
-                        && crate::indirect::mdei_enabled()
+                        && (ind_flags & IND_FLAG_MDEI) != 0
                         && list.has_indirect_hazard_for(bounded_raw as usize, at, u64::from(exec_stride))
                 }
                 #[cfg(not(feature = "diagnostics"))]
@@ -1193,7 +1481,7 @@ impl State {
             };
         let mdei_eligible = mdei_base_eligible && (!prior_indirect_hazard || allow_inline || allow_pass_hoist);
         #[cfg(feature = "diagnostics")]
-        if !mdei_eligible && max == 1 && count.is_none() && crate::indirect::mdei_enabled() {
+        if !mdei_eligible && max == 1 && count.is_none() && (ind_flags & IND_FLAG_MDEI) != 0 {
             if prior_indirect_hazard {
                 mdei_stats::add(mdei_stats::SKIP_PRIOR_WRITE, 1);
             } else {
@@ -1346,11 +1634,9 @@ impl State {
             }
         }
         let (_keep_corner_dst, submit_raw, submit_at) = if corner_mdei {
-            crate::indirect::note_corner_mdei_reject(
-                crate::indirect::CornerMdeiReject::Line1127Fallback,
-            );
-            let Some((dst, dst_raw, dst_at, did_compute)) = self.expand_indirect_corner_mesh(
+            match self.execute_indirect_corner_fallback_cold(
                 list,
+                p,
                 stride,
                 max,
                 arguments,
@@ -1359,26 +1645,22 @@ impl State {
                 offset,
                 counter_raw,
                 corner_vpg,
-            ) else {
-                why("legacy corner mesh indirect: expand_corner_mesh_draw failed");
-                return IndirectOutcome::Dropped;
-            };
-            if did_compute {
-                self.host_pipeline = 0;
-                self.host_roots[1] = 0;
-                self.bump_draw_state();
-                if !self.prepare_with_pipeline_inner(list, p, false, !quad_resolved) {
-                    why("prepare failed");
+                quad_resolved,
+            ) {
+                Ok(res) => res,
+                Err(msg) => {
+                    why(msg);
                     return IndirectOutcome::Dropped;
                 }
             }
-            (dst, dst_raw, dst_at)
         } else {
             (None, bounded_raw, at)
         };
         self.execute_indirect_submit(
             list,
             p,
+            ind_flags,
+            exposure_sums_state,
             kind,
             stride,
             max,
@@ -1532,6 +1814,8 @@ impl State {
         &mut self,
         list: &HostList,
         p: &HostPipeline,
+        ind_flags: u16,
+        exposure_sums_state: u8,
         kind: u32,
         stride: u32,
         max: u32,
@@ -1584,14 +1868,16 @@ impl State {
         // host copies are kept alive by `_keep_owned` / `rect_indirect_cache` / `list.hold_copy`,
         // and the signature stays alive in thread-local `MINE`.
         let cull_chain = kind == DISPATCH
-            && cull_wait_chain_fast()
+            && (ind_flags & IND_FLAG_CULL_WAIT_CHAIN) != 0
             && is_cull_chain_pipeline(p);
         if kind == DISPATCH {
             crate::barriers::loom_dispatch(list);
             self.sent.sync_cbvs(list, true);
-            if crate::barriers::exposure_wait_active() {
+            if (ind_flags & IND_FLAG_EXPOSURE_WAIT) != 0 && exposure_sums_state != 1 {
                 for stage in &p.stages {
-                    crate::barriers::exposure_wait(list, &stage.shader.hash);
+                    if is_exposure_sums_hash(&stage.shader.hash) {
+                        crate::barriers::exposure_wait(list, &stage.shader.hash);
+                    }
                 }
             }
             list.note_compute_work();
@@ -1607,13 +1893,18 @@ impl State {
             }
             self.before_fsr_reactive_target(list, p);
             self.sent.sync_cbvs(list, kind == DISPATCH);
-            if crate::barriers::discard_zero::dag_overwrite_elide_enabled()
-                && self.targets_need_discard_taint(list)
-            {
+            if (ind_flags & IND_FLAG_DAG_ELIDE) != 0 && self.targets_need_discard_taint(list) {
                 self.taint_bound_targets_for_discard(list, false);
             }
-            list.note_draw_work(if precise_gfx_uav_stage() { p.any_uav_writes } else { true });
-            if pass_hoist_should_latch_drawn(mdei_pass_hoist_mode(), p.any_stores || p.any_uav_writes) {
+            list.note_draw_work(if (ind_flags & IND_FLAG_PRECISE_GFX_UAV) != 0 {
+                p.any_uav_writes
+            } else {
+                true
+            });
+            if pass_hoist_should_latch_drawn(
+                unpack_pass_hoist_mode(ind_flags),
+                p.any_stores || p.any_uav_writes,
+            ) {
                 self.pass_has_drawn = true;
             }
             if p.any_stores || p.any_uav_writes {
@@ -1631,7 +1922,7 @@ impl State {
         if kind == DISPATCH && p.ser.is_some() && !ser_converted {
             note_indirect_ser_fallback_cold(p, max, has_count, parts.is_some(), false);
         }
-        if parts.is_none() && infinite_gpu_sim() != InfiniteGpuSim::Tiny {
+        if parts.is_none() && (ind_flags & IND_FLAG_INFINITE_GPU_TINY) == 0 {
             if kind != DISPATCH {
                 crate::query::before_draw(list);
             }
@@ -1787,7 +2078,7 @@ impl State {
         if kind == DISPATCH && p.post_temporal_barrier {
             post_temporal_sync_cold(list, false);
         }
-        if cull_chain && cull_wait_chain_fast() {
+        if cull_chain {
             crate::barriers::cull_chain_wait(list, true);
         }
         if matches!(kind, MESH | MESH_X) {
@@ -1796,8 +2087,10 @@ impl State {
         if let Some(m) = self.ia_mirror.as_deref_mut() {
             m.after_simple_indirect(kind);
         }
-        let is_corner_mesh = matches!(p.mesh_exec, crate::legacy::MeshExec::CornerVs { .. });
-        if kind == DISPATCH || (kind == MESH && !is_corner_mesh) || p.any_stores {
+        if kind == DISPATCH
+            || (kind == MESH && !matches!(p.mesh_exec, crate::legacy::MeshExec::CornerVs { .. }))
+            || p.any_stores
+        {
             list.bump_indirect_epoch();
             if self.has_any_indirect_cache() {
                 self.clear_all_indirect_caches();
@@ -2358,5 +2651,108 @@ mod indirect_guard_tests {
         assert_eq!(clamp_indirect_max_count(true, 1, 1, 20, 8, false), (0, true));
         // Kill-switch (`LARP_INDIRECT_GUARD=0`) passes through untouched.
         assert_eq!(clamp_indirect_max_count(false, 10, u32::MAX, 12, 16, true), (u32::MAX, false));
+    }
+
+    #[test]
+    fn packed_indirect_flags_roundtrip_all_bits_and_pass_hoist_modes() {
+        for mode in [
+            PassHoistMode::Off,
+            PassHoistMode::Legacy,
+            PassHoistMode::MultiRun,
+            PassHoistMode::PrePass,
+        ] {
+            for bit in 0u32..12 {
+                let b = |i: u32| i == bit;
+                let flags = pack_indirect_flags(
+                    b(0), b(1), b(2), b(3), b(4), b(5),
+                    b(6), b(7), b(8), b(9), b(10), b(11),
+                    mode,
+                );
+                assert_ne!(flags & IND_FLAG_INIT, 0);
+                assert_eq!((flags & IND_FLAG_GUARD) != 0, b(0));
+                assert_eq!((flags & IND_FLAG_MDEI) != 0, b(1));
+                assert_eq!((flags & IND_FLAG_MDEI_COMPUTE) != 0, b(2));
+                assert_eq!((flags & IND_FLAG_MDEI_QUAD_WHOLE) != 0, b(3));
+                assert_eq!((flags & IND_FLAG_MDEI_QUAD_PIXELS) != 0, b(4));
+                assert_eq!((flags & IND_FLAG_MDEI_SCOPED_HAZARD) != 0, b(5));
+                assert_eq!((flags & IND_FLAG_AMD_MESH_MDEI) != 0, b(6));
+                assert_eq!((flags & IND_FLAG_EXPOSURE_WAIT) != 0, b(7));
+                assert_eq!((flags & IND_FLAG_PRECISE_GFX_UAV) != 0, b(8));
+                assert_eq!((flags & IND_FLAG_CULL_WAIT_CHAIN) != 0, b(9));
+                assert_eq!((flags & IND_FLAG_DAG_ELIDE) != 0, b(10));
+                assert_eq!((flags & IND_FLAG_INFINITE_GPU_TINY) != 0, b(11));
+                let expected_mode = if b(1) { mode } else { PassHoistMode::Off };
+                assert_eq!(unpack_pass_hoist_mode(flags), expected_mode);
+            }
+        }
+        let all_on = pack_indirect_flags(
+            true, true, true, true, true, true,
+            true, true, true, true, true, true,
+            PassHoistMode::PrePass,
+        );
+        assert_eq!(unpack_pass_hoist_mode(all_on), PassHoistMode::PrePass);
+        assert_ne!(all_on & IND_FLAG_INIT, 0);
+        let all_off = pack_indirect_flags(
+            false, false, false, false, false, false,
+            false, false, false, false, false, false,
+            PassHoistMode::PrePass,
+        );
+        assert_eq!(all_off, IND_FLAG_INIT);
+        assert_eq!(unpack_pass_hoist_mode(all_off), PassHoistMode::Off);
+    }
+
+    #[test]
+    fn exposure_sums_swar_matches_eq_ignore_ascii_case_exhaustively() {
+        const TARGET: &str = "214cae4f6e1ef745";
+        for s in [
+            "214cae4f6e1ef745",
+            "214CAE4F6E1EF745",
+            "214CaE4f6E1eF745",
+            "214cAe4F6e1Ef745",
+            "214cae4f6e1ef74",
+            "214cae4f6e1ef7450",
+            "",
+            "0000000000000000",
+            "314cae4f6e1ef745",
+            "214cae4f6e1ef744",
+            "214dae4f6e1ef745",
+            "214cae4f6e1ef746",
+        ] {
+            assert_eq!(
+                is_exposure_sums_hash(s),
+                s.eq_ignore_ascii_case(TARGET),
+                "mismatch for {s:?}"
+            );
+        }
+        // Check single-byte mutations across all 16 positions and full ASCII range
+        // (including control chars `byte ^ 0x20` that naive `| 0x20` would mis-accept).
+        let base = TARGET.as_bytes();
+        for pos in 0..16 {
+            for b in 0u8..=127u8 {
+                let mut buf = [0u8; 16];
+                buf.copy_from_slice(base);
+                buf[pos] = b;
+                let s = std::str::from_utf8(&buf).unwrap();
+                assert_eq!(
+                    is_exposure_sums_hash(s),
+                    s.eq_ignore_ascii_case(TARGET),
+                    "mismatch at pos={pos} byte={b:#04x} ({s:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cull_guard_skip_when_max_within_batch_cull_limit_is_exact() {
+        for max in [0u32, 1, 64, 65_534, 65_535, 65_536, 262_144, 262_145, u32::MAX] {
+            for args_left in [0u64, 12, 16, 12 * 100, 12 * 65_535, 12 * 262_144, 1 << 30] {
+                for is_cull in [false, true] {
+                    let exact = clamp_indirect_max_count(true, 2, max, 12, args_left, is_cull);
+                    let fast_cull = max > MAX_BATCH_CULL_INDIRECT_COUNT && is_cull;
+                    let fast = clamp_indirect_max_count(true, 2, max, 12, args_left, fast_cull);
+                    assert_eq!(fast, exact, "max={max} args_left={args_left} is_cull={is_cull}");
+                }
+            }
+        }
     }
 }
