@@ -804,6 +804,7 @@ define_larp_flags! {
     "LARP_PANEL_KEY" => FlagCategory::UserSetting,
     "LARP_MENU_SCALE" => FlagCategory::UserSetting,
     "LARP_HIDE_PIPELINE_BANNER" => FlagCategory::UserSetting,
+    "LARP_SHOT_DEBUG_INFO" => FlagCategory::UserSetting,
 }
 
 /// Shared runtime-only environment-variable prefixes excluded from both

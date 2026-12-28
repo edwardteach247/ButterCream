@@ -40,10 +40,288 @@ use crate::hostmem::Pool;
 use crate::overlay::{Band, Panel, Row, Span, Tone};
 
 const MODE_NONE: u8 = 0;
-const MODE_FILE: u8 = 1;
+pub(crate) const MODE_FILE: u8 = 1;
 const MODE_PHOTO: u8 = 2;
 const MODE_CLIPBOARD: u8 = 3;
 pub(crate) const MODE_CHECKPOINT: u8 = 4;
+
+/// Controls debug/pose telemetry embedded into interactive F12 screenshots (`LARP_SHOT_DEBUG_INFO`).
+/// Visual-guard checkpoints (`MODE_CHECKPOINT`) and Photo Mode (`MODE_PHOTO`) are never stamped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ShotDebugMode {
+    Compact = 0,
+    F9 = 1,
+    Off = 2,
+}
+
+impl ShotDebugMode {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::F9,
+            2 => Self::Off,
+            _ => Self::Compact,
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "false" | "no" | "none" => Self::Off,
+            "f9" | "full" | "box" | "overlay" => Self::F9,
+            _ => Self::Compact,
+        }
+    }
+}
+
+static DEBUG_INFO_MODE: AtomicU8 = AtomicU8::new(u8::MAX);
+
+/// Updates the live F12 debug overlay mode from the F10 settings menu.
+pub fn set_debug_info_mode(value: &str) {
+    DEBUG_INFO_MODE.store(ShotDebugMode::parse(value) as u8, Ordering::Release);
+}
+
+/// Active F12 debug overlay mode (defaults to `Compact` when `LARP_SHOT_DEBUG_INFO` is unset).
+pub fn debug_info_mode() -> ShotDebugMode {
+    let raw = DEBUG_INFO_MODE.load(Ordering::Acquire);
+    if raw != u8::MAX {
+        return ShotDebugMode::from_u8(raw);
+    }
+    let parsed = std::env::var("LARP_SHOT_DEBUG_INFO")
+        .ok()
+        .map_or(ShotDebugMode::Compact, |v| ShotDebugMode::parse(&v));
+    let _ = DEBUG_INFO_MODE.compare_exchange(
+        u8::MAX,
+        parsed as u8,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+    ShotDebugMode::from_u8(DEBUG_INFO_MODE.load(Ordering::Acquire))
+}
+
+/// Whether `F12` (`MODE_FILE`) should capture after `overlay::record()` so the live F9 box appears.
+pub(crate) fn include_live_overlay() -> bool {
+    debug_info_mode() == ShotDebugMode::F9
+}
+
+fn should_stamp_debug_info(mode: u8, cfg: ShotDebugMode, overlay_baked: bool) -> bool {
+    mode == MODE_FILE && !overlay_baked && cfg != ShotDebugMode::Off
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct DebugSnapshot {
+    version: String,
+    output: (u32, u32),
+    scale_label: String,
+    hdr: bool,
+    fps: Option<f32>,
+    frame_ms: Option<f32>,
+    low1_fps: Option<f32>,
+    gpu_busy_pct: Option<f32>,
+    vram_used_gb: Option<f64>,
+    vram_budget_gb: Option<f64>,
+    drops: u64,
+    misses: u64,
+    fg: Option<String>,
+    compiling: Option<(u64, u64)>,
+    world: Option<crate::overlay::perf::WorldTelemetry>,
+    cam: Option<crate::overlay::perf::CameraPose>,
+}
+
+fn capture_debug_snapshot(fallback_size: [u32; 2]) -> DebugSnapshot {
+    let perf = crate::overlay::perf::shot_perf_stats();
+    let output = if perf.output.0 > 0 && perf.output.1 > 0 {
+        perf.output
+    } else {
+        (fallback_size[0], fallback_size[1])
+    };
+    let (kind, sizes, scale) = crate::dlss::perf_scaling();
+    let scale_label = if kind == "Native" {
+        "Native".to_owned()
+    } else if sizes[0] > 0 && sizes[1] > 0 {
+        let pct = if sizes[2] > 0 {
+            (f64::from(sizes[0]) / f64::from(sizes[2]) * 100.0).round() as u32
+        } else {
+            (scale * 100.0).round() as u32
+        };
+        format!("{kind} {pct}%")
+    } else {
+        format!("{kind} {:.0}%", scale * 100.0)
+    };
+    let (vram_used_gb, vram_budget_gb) = match perf.vram {
+        Some(g) => {
+            let gb = f64::from(1u32 << 30);
+            (Some(g[0][1] as f64 / gb), Some(g[0][0] as f64 / gb))
+        }
+        None => (None, None),
+    };
+    let fg_status = crate::overlay::perf::fg_status();
+    let fg = match fg_status.health {
+        crate::overlay::perf::FgHealth::Off => None,
+        crate::overlay::perf::FgHealth::Active => {
+            Some(format!("{} {}x", fg_status.name, fg_status.factor.max(2)))
+        }
+        crate::overlay::perf::FgHealth::Paused => Some(format!("{} paused", fg_status.name)),
+        crate::overlay::perf::FgHealth::Fallback => Some(format!("{} fallback", fg_status.name)),
+    };
+    let [_made, _loaded, making, waiting] = crate::pipeline::host_counts();
+    let compiling = (waiting > 0).then(|| (making, waiting.saturating_sub(making)));
+    DebugSnapshot {
+        version: crate::overlay::version_label(),
+        output,
+        scale_label,
+        hdr: crate::hdr::hdr_active(),
+        fps: perf.fps,
+        frame_ms: perf.frame_ms,
+        low1_fps: perf.low1_fps,
+        gpu_busy_pct: perf.gpu_busy_pct,
+        vram_used_gb,
+        vram_budget_gb,
+        drops: crate::draw::dropped_total() + crate::list::indirect_dropped_total(),
+        misses: crate::shader_cache::counts().1,
+        fg,
+        compiling,
+        world: crate::overlay::perf::world_telemetry(),
+        cam: crate::overlay::perf::camera_pose(),
+    }
+}
+
+fn build_debug_panel(snap: &DebugSnapshot) -> Panel {
+    let brand = "ButterCream";
+    let header_end = 3 + brand.len() + 1 + snap.version.len();
+    let mut out_val = format!(
+        "{}x{} {} {}",
+        snap.output.0,
+        snap.output.1,
+        snap.scale_label,
+        if snap.hdr { "HDR" } else { "SDR" }
+    );
+    if let (Some(fps), Some(ms)) = (snap.fps, snap.frame_ms) {
+        out_val.push_str(&format!("  {fps:.0}fps {ms:.1}ms"));
+    }
+    if let Some(low1) = snap.low1_fps {
+        out_val.push_str(&format!(" 1%:{low1:.0}"));
+    }
+    if let Some(busy) = snap.gpu_busy_pct {
+        out_val.push_str(&format!("  GPU {busy:.0}%"));
+    }
+    let pos_val = match snap.world {
+        Some(w) => format!(
+            "{:.1}, {:.1}, {:.1}  hdg {:.0}  {:02}:{:02}",
+            w.x, w.y, w.z, w.heading_deg, w.hour, w.minute
+        ),
+        None => "n/a".to_owned(),
+    };
+    let cam_val = match snap.cam {
+        Some(c) if c.roll_deg.abs() >= 0.5 => format!(
+            "{:.1}, {:.1}, {:.1}  h {:.0} p {:.0} r {:.0} f {:.0}",
+            c.x, c.y, c.z, c.yaw_deg, c.pitch_deg, c.roll_deg, c.fov_deg
+        ),
+        Some(c) => format!(
+            "{:.1}, {:.1}, {:.1}  h {:.0} p {:.0} f {:.0}",
+            c.x, c.y, c.z, c.yaw_deg, c.pitch_deg, c.fov_deg
+        ),
+        None => "n/a".to_owned(),
+    };
+    let mut mem_val = match (snap.vram_used_gb, snap.vram_budget_gb) {
+        (Some(used), Some(budget)) => format!("VRAM {used:.1}/{budget:.1}G"),
+        _ => "VRAM n/a".to_owned(),
+    };
+    mem_val.push_str(&format!("  D/M {}/{}", snap.drops, snap.misses));
+    if let Some(fg) = &snap.fg {
+        mem_val.push_str(&format!("  FG {fg}"));
+    }
+    if let Some((making, queued)) = snap.compiling {
+        mem_val.push_str(&format!("  PSO {making}+{queued}"));
+    }
+
+    let max_val = [out_val.len(), pos_val.len(), cam_val.len(), mem_val.len()]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+    let columns = (5 + max_val).max(header_end).clamp(36, 96) as u16;
+    let mem_tone = if snap.drops == 0 && snap.misses == 0 {
+        Tone::Value
+    } else {
+        Tone::Fixed
+    };
+    let row = |label: &str, value: String, tone: Tone| Row {
+        band: Band::Plain,
+        spans: vec![
+            Span {
+                column: 0,
+                text: label.to_owned(),
+                tone: Tone::Dim,
+            },
+            Span {
+                column: 5,
+                text: value,
+                tone,
+            },
+        ],
+    };
+    Panel {
+        columns,
+        rows: vec![
+            Row {
+                band: Band::BrandTitle { compact: true },
+                spans: vec![
+                    Span {
+                        column: 3,
+                        text: brand.to_owned(),
+                        tone: Tone::Value,
+                    },
+                    Span {
+                        column: (3 + brand.len() + 1) as u16,
+                        text: snap.version.clone(),
+                        tone: Tone::Heading,
+                    },
+                ],
+            },
+            row("OUT", out_val, Tone::Value),
+            row("POS", pos_val, if snap.world.is_some() { Tone::Text } else { Tone::Dim }),
+            row("CAM", cam_val, if snap.cam.is_some() { Tone::Text } else { Tone::Dim }),
+            row("MEM", mem_val, mem_tone),
+        ],
+    }
+}
+
+fn debug_panel_scale([width, height]: [u32; 2]) -> f32 {
+    let by_h = height as f32 / 1080.0;
+    let by_w = width as f32 / 1920.0;
+    by_h.min(by_w).clamp(0.5, 2.2)
+}
+
+fn blend_panel_bottom_left(sdr: &mut [u8], [width, height]: [u32; 2], pic: &crate::overlay::Picture) {
+    let (w, h) = (width as usize, height as usize);
+    let (pw, ph) = (pic.width as usize, pic.height as usize);
+    if w == 0 || h == 0 || pw == 0 || ph == 0 || sdr.len() < w * h * 3 || pic.pixels.len() < pw * ph {
+        return;
+    }
+    let margin = ((height as f32 / 1080.0) * 16.0).round() as usize;
+    let x0 = margin.min(w.saturating_sub(pw));
+    let y0 = h.saturating_sub(ph.saturating_add(margin));
+    let copy_w = pw.min(w.saturating_sub(x0));
+    let copy_h = ph.min(h.saturating_sub(y0));
+    const ALPHA: u32 = 230;
+    const INV: u32 = 255 - ALPHA;
+    for py in 0..copy_h {
+        let src_row = &pic.pixels[py * pw..][..copy_w];
+        let dst_row = &mut sdr[((y0 + py) * w + x0) * 3..][..copy_w * 3];
+        for (px, &[r, g, b]) in src_row.iter().enumerate() {
+            let i = px * 3;
+            dst_row[i] = ((u32::from(b) * ALPHA + u32::from(dst_row[i]) * INV + 127) / 255) as u8;
+            dst_row[i + 1] = ((u32::from(g) * ALPHA + u32::from(dst_row[i + 1]) * INV + 127) / 255) as u8;
+            dst_row[i + 2] = ((u32::from(r) * ALPHA + u32::from(dst_row[i + 2]) * INV + 127) / 255) as u8;
+        }
+    }
+}
+
+fn stamp_debug_panel(sdr: &mut [u8], size: [u32; 2], snap: &DebugSnapshot) {
+    let panel = build_debug_panel(snap);
+    let look = crate::overlay::Look::corner(debug_panel_scale(size));
+    let pic = crate::overlay::raster(&panel, look);
+    blend_panel_bottom_left(sdr, size, &pic);
+}
 
 const MAX_QUEUED_CHECKPOINTS: usize = 32;
 
@@ -230,6 +508,7 @@ pub(crate) struct Taken {
     paper_white: u32,
     mode: u8,
     checkpoint: Option<CheckpointReq>,
+    debug_snap: Option<DebugSnapshot>,
 }
 
 struct Job {
@@ -247,6 +526,19 @@ pub(crate) fn record(
     picture: &ID3D12Resource,
     format: DXGI_FORMAT,
     req: &Request,
+) -> Option<Taken> {
+    record_with_overlay(host, list, picture, format, req, false)
+}
+
+/// Like [`record`], with `overlay_baked = true` when the live F9 overlay was already
+/// rendered into `picture` before copying (prevents double-stamping the compact card).
+pub(crate) fn record_with_overlay(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    picture: &ID3D12Resource,
+    format: DXGI_FORMAT,
+    req: &Request,
+    overlay_baked: bool,
 ) -> Option<Taken> {
     let pq = format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_pq_active();
     let Some(kind) = Kind::of(format, pq) else {
@@ -283,6 +575,8 @@ pub(crate) fn record(
         };
         list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
+    let debug_snap = should_stamp_debug_info(req.mode, debug_info_mode(), overlay_baked)
+        .then(|| capture_debug_snapshot([footprint.Footprint.Width, footprint.Footprint.Height]));
     Some(Taken {
         buffer,
         footprint,
@@ -290,6 +584,7 @@ pub(crate) fn record(
         paper_white: crate::hdr::paper_white().round() as u32,
         mode: req.mode,
         checkpoint: req.checkpoint.clone(),
+        debug_snap,
     })
 }
 
@@ -369,6 +664,7 @@ fn save(job: Job) {
         paper_white,
         mode,
         checkpoint,
+        debug_snap,
     } = taken;
     let f = footprint.Footprint;
     let size = [f.Width, f.Height];
@@ -376,7 +672,7 @@ fn save(job: Job) {
     let len = pitch * (f.Height as usize).saturating_sub(1) + f.Width as usize * kind.bytes();
     let mut data = std::ptr::null_mut();
     // SAFETY: copy fence completed; mapping spans readback rows.
-    let pictures = unsafe {
+    let mut pictures = unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
             tracing::warn!("screenshot: readback buffer map failed");
             return;
@@ -387,6 +683,12 @@ fn save(job: Job) {
         pictures
     };
     drop(buffer);
+
+    if mode == MODE_FILE
+        && let Some(snap) = debug_snap.as_ref()
+    {
+        stamp_debug_panel(&mut pictures.sdr, size, snap);
+    }
 
     if mode == MODE_CLIPBOARD {
         if copy_bgr24_to_clipboard(&pictures.sdr, size) {
@@ -948,5 +1250,85 @@ mod tests {
         let out = convert(Kind::Rgba8, [2, 1], 8, &rows, 150.0);
         assert_eq!(out.sdr, [30, 20, 10, 60, 50, 40]);
         assert!(out.hdr.is_none());
+    }
+
+    #[test]
+    fn shot_debug_mode_parse_and_stamp_gating() {
+        assert_eq!(ShotDebugMode::parse("compact"), ShotDebugMode::Compact);
+        assert_eq!(ShotDebugMode::parse("1"), ShotDebugMode::Compact);
+        assert_eq!(ShotDebugMode::parse("f9"), ShotDebugMode::F9);
+        assert_eq!(ShotDebugMode::parse("FULL"), ShotDebugMode::F9);
+        assert_eq!(ShotDebugMode::parse("box"), ShotDebugMode::F9);
+        assert_eq!(ShotDebugMode::parse("off"), ShotDebugMode::Off);
+        assert_eq!(ShotDebugMode::parse("0"), ShotDebugMode::Off);
+        assert_eq!(ShotDebugMode::parse("unknown"), ShotDebugMode::Compact);
+
+        assert!(should_stamp_debug_info(MODE_FILE, ShotDebugMode::Compact, false));
+        assert!(should_stamp_debug_info(MODE_FILE, ShotDebugMode::F9, false));
+        assert!(!should_stamp_debug_info(MODE_FILE, ShotDebugMode::F9, true));
+        assert!(!should_stamp_debug_info(MODE_FILE, ShotDebugMode::Off, false));
+        // Hard invariant: visual-guard checkpoints, Photo Mode, and clipboard stay unstamped.
+        for cfg in [ShotDebugMode::Compact, ShotDebugMode::F9, ShotDebugMode::Off] {
+            for mode in [MODE_CHECKPOINT, MODE_PHOTO, MODE_CLIPBOARD] {
+                assert!(!should_stamp_debug_info(mode, cfg, false));
+                assert!(!should_stamp_debug_info(mode, cfg, true));
+            }
+        }
+    }
+
+    #[test]
+    fn debug_panel_formats_pose_and_blends_without_oob() {
+        let snap = DebugSnapshot {
+            version: "v6.11.1".into(),
+            output: (1920, 1080),
+            scale_label: "DLSS 67%".into(),
+            hdr: true,
+            fps: Some(62.4),
+            frame_ms: Some(16.0),
+            low1_fps: Some(48.2),
+            gpu_busy_pct: Some(96.0),
+            vram_used_gb: Some(6.8),
+            vram_budget_gb: Some(12.0),
+            drops: 0,
+            misses: 0,
+            fg: Some("DLSS 2x".into()),
+            compiling: Some((2, 9)),
+            world: Some(crate::overlay::perf::WorldTelemetry {
+                x: 124.2,
+                y: -88.5,
+                z: 14.1,
+                heading_deg: 45.0,
+                hour: 12,
+                minute: 30,
+            }),
+            cam: Some(crate::overlay::perf::CameraPose {
+                x: 127.8,
+                y: -91.2,
+                z: 16.0,
+                yaw_deg: 44.0,
+                pitch_deg: -12.0,
+                roll_deg: 2.0,
+                fov_deg: 55.0,
+            }),
+        };
+        let panel = build_debug_panel(&snap);
+        assert_eq!(panel.rows.len(), 5);
+        assert!(panel.rows[1].spans[1].text.contains("HDR"));
+        assert!(panel.rows[2].spans[1].text.contains("124.2, -88.5, 14.1"));
+        assert!(panel.rows[2].spans[1].text.contains("12:30"));
+        assert!(panel.rows[3].spans[1].text.contains("r 2"));
+        assert!(panel.rows[4].spans[1].text.contains("PSO 2+9"));
+
+        // Verify bottom-left blend alters corner pixels while leaving top-right untouched.
+        let mut sdr = vec![200u8; 1280 * 720 * 3];
+        stamp_debug_panel(&mut sdr, [1280, 720], &snap);
+        let top_right = (1279) * 3;
+        assert_eq!(&sdr[top_right..top_right + 3], &[200, 200, 200]);
+        let bot_left = (720 - 20) * 1280 * 3 + 20 * 3;
+        assert_ne!(&sdr[bot_left..bot_left + 3], &[200, 200, 200]);
+
+        // Tiny image safety: must clip cleanly without panicking.
+        let mut tiny = vec![10u8; 4 * 4 * 3];
+        stamp_debug_panel(&mut tiny, [4, 4], &snap);
     }
 }

@@ -1832,6 +1832,7 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     // F10 scale & compile banner toggle (`Q-1.3`, `Q-2.3`).
     SettingDef { key: "menu_scale", env: "LARP_MENU_SCALE", store: SettingStore::MenuStyle, default: "100", domain: "75|85|100|115|125|150", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_hle::settings::look::set_menu_scale" },
     SettingDef { key: "hide_pipeline_banner", env: "LARP_HIDE_PIPELINE_BANNER", store: SettingStore::MenuStyle, default: "0", domain: "0|1", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_gpu::overlay::set_hide_pipeline_banner" },
+    SettingDef { key: "shot_debug_info", env: "LARP_SHOT_DEBUG_INFO", store: SettingStore::MenuStyle, default: "compact", domain: "compact|f9|off", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_gpu::screenshot::set_debug_info_mode" },
 ];
 
 /// Looks up a single-source [`SettingDef`] by its canonical key.
@@ -1886,6 +1887,12 @@ pub fn map_menu_ini_value(key: &str, value: &str) -> Option<&'static str> {
         "perf_overlay" => match value {
             "1" => Some("1"),
             "2" => Some("2"),
+            _ => None,
+        },
+        "shot_debug_info" => match value {
+            "compact" => Some("compact"),
+            "f9" => Some("f9"),
+            "off" => Some("off"),
             _ => None,
         },
         "dark_edges" | "depth_of_field" | "screenfx_vignette" | "screenfx_grain"

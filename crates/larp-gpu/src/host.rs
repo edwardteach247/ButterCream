@@ -42133,8 +42133,17 @@ impl Host {
                 }
             }
             let mut shot = pre_ui_shot;
-            if shot.is_none()
-                && let Some(req) = shot_req
+            let shot_after_overlay = shot.is_none()
+                && !overlay_done
+                && !overlay_empty_skip
+                && crate::overlay::perf::visible()
+                && shot_req.as_ref().is_some_and(|r| {
+                    r.mode == crate::screenshot::MODE_FILE
+                        && crate::screenshot::include_live_overlay()
+                });
+            if !shot_after_overlay
+                && shot.is_none()
+                && let Some(req) = shot_req.take()
             {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 shot = crate::screenshot::record(self, list, &back, format, &req);
@@ -42159,6 +42168,15 @@ impl Host {
                             overlay = Some(OverlayHeld::Many(existing));
                         }
                     }
+                }
+            }
+            if shot_after_overlay
+                && let Some(req) = shot_req.take()
+            {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                shot = crate::screenshot::record_with_overlay(self, list, &back, format, &req, true);
+                if shot.is_none() {
+                    crate::screenshot::cancel(req.mode);
                 }
             }
             #[cfg(feature = "diagnostics")]
