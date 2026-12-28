@@ -3700,6 +3700,7 @@ impl HostPipeline {
                     Ok(_) => crate::rt::omm::set_pipelines_allow(true),
                     Err(e)
                         if !super::blobs::passed_over()
+                            && !super::blobs::compiler_fault_caught()
                             && !super::make::out_of_memory(e)
                             && !super::blobs::device_lost(e.code()) =>
                     {
@@ -3720,12 +3721,12 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
-                Err(e) if fixed_list.is_some() && !super::blobs::device_lost(e.code()) => {
+                Err(e) if fixed_list.is_some() && !super::blobs::compiler_fault_caught() && !super::blobs::device_lost(e.code()) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused with fixed-list root SRV, retrying tabled");
                     host.log_messages();
                     return Self::build(shaders, g, quad, dynamic, fallback, lean, false);
                 }
-                Err(e) if can_fallback && !super::make::out_of_memory(&e) && !super::blobs::device_lost(e.code()) => {
+                Err(e) if can_fallback && !super::blobs::compiler_fault_caught() && !super::make::out_of_memory(&e) && !super::blobs::device_lost(e.code()) => {
                     tracing::warn!(
                         error = %e,
                         ?shaders,
@@ -5027,7 +5028,12 @@ impl HostPipeline {
                 })
             };
             let made = match create(linked.as_deref()) {
-                Err(e) if linked.is_some() && !super::blobs::passed_over() && !cached_only => {
+                Err(e)
+                    if linked.is_some()
+                        && !super::blobs::passed_over()
+                        && !super::blobs::compiler_fault_caught()
+                        && !cached_only =>
+                {
                     tracing::warn!(error = %e, ?shaders, "linked mesh pipeline refused, retrying original stages");
                     host.log_messages();
                     create(None)
@@ -5038,7 +5044,7 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
-                Err(e) if can_fallback && !super::make::out_of_memory(&e) && !super::blobs::device_lost(e.code()) => {
+                Err(e) if can_fallback && !super::blobs::compiler_fault_caught() && !super::make::out_of_memory(&e) && !super::blobs::device_lost(e.code()) => {
                     tracing::warn!(
                         error = %e,
                         ?shaders,
@@ -5337,6 +5343,7 @@ impl HostPipeline {
         }
         if let Err(ref e) = made
             && rect_gs.is_some()
+            && !super::blobs::compiler_fault_caught()
             && !super::blobs::device_lost(e.code())
         {
             // The host refused the geometry stage: once more without it.
@@ -5348,7 +5355,7 @@ impl HostPipeline {
         }
         let (pso, shared) = match made {
             Ok(pso) => pso,
-            Err(e) if can_fallback && !super::make::out_of_memory(&e) && !super::blobs::device_lost(e.code()) => {
+            Err(e) if can_fallback && !super::blobs::compiler_fault_caught() && !super::make::out_of_memory(&e) && !super::blobs::device_lost(e.code()) => {
                 tracing::warn!(
                     error = %e,
                     ?shaders,

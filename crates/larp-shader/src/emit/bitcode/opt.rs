@@ -3369,8 +3369,10 @@ impl Module {
                     m.guard_sunk_input_sample_coords() > 0
                 });
             }
-            if !crate::emit::lower::host_nvidia() {
-                p.run(self, "localize_heap_handles", Self::localize_heap_handles_rdna);
+            if crate::emit::amd::separate_texture_size_handles()
+                && p.run(self, "localize_heap_handles", Self::localize_heap_handles_rdna)
+            {
+                p.run(self, "drop_dead", Self::drop_dead);
             }
             self.apply_vendor_fold_targets(cur_hash, crate::emit::TargetCaps::from_host());
         }

@@ -4549,13 +4549,32 @@ fn module_offset(address: usize) -> String {
     )
 }
 
+thread_local! {
+    /// Set by [`finish_guarded`] when the direct-C SEH compiler guard caught an
+    /// access violation inside a vendor shader compiler DLL (`amdxc64.dll` etc.).
+    /// After a SEH unwind out of a vendor compiler, the driver's thread-local or
+    /// internal compiler lock may be left held, so callers MUST NOT immediately
+    /// retry `Create*PipelineState` on the same thread (prevents RDNA2 `amdxc64`
+    /// deadlock on `"linked mesh pipeline refused, retrying original stages"`).
+    static COMPILER_FAULT_CAUGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Returns whether the most recent guarded `Create*PipelineState` call on this
+/// thread caught a vendor shader compiler SEH fault (`LARP_COMPILER_GUARD`).
+#[inline]
+pub(super) fn compiler_fault_caught() -> bool {
+    COMPILER_FAULT_CAUGHT.with(|c| c.get())
+}
+
 unsafe fn finish_guarded(
     hr: windows::core::HRESULT,
     out: *mut std::ffi::c_void,
     fault: &CompilerFault,
     mode: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    if fault.module_base != 0 {
+    let faulted = fault.module_base != 0;
+    COMPILER_FAULT_CAUGHT.with(|c| c.set(faulted));
+    if faulted {
         tracing::error!(
             mode,
             shaders = %label_now(),
@@ -4575,6 +4594,7 @@ pub(crate) unsafe fn create_compute_pso(
     desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
     mode: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    COMPILER_FAULT_CAUGHT.with(|c| c.set(false));
     if !compiler_guard() {
         // SAFETY: caller upholds D3D12 preconditions.
         return unsafe { device.CreateComputePipelineState(desc) };
@@ -4593,6 +4613,7 @@ pub(crate) unsafe fn create_graphics_pso(
     desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     mode: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    COMPILER_FAULT_CAUGHT.with(|c| c.set(false));
     if !compiler_guard() {
         // SAFETY: caller upholds D3D12 preconditions.
         return unsafe { device.CreateGraphicsPipelineState(desc) };
@@ -4611,6 +4632,7 @@ pub(crate) unsafe fn create_stream_pso(
     desc: &D3D12_PIPELINE_STATE_STREAM_DESC,
     mode: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    COMPILER_FAULT_CAUGHT.with(|c| c.set(false));
     if !compiler_guard() {
         // SAFETY: caller upholds D3D12 preconditions.
         return unsafe { device.CreatePipelineState(desc) };
@@ -4906,7 +4928,7 @@ fn pipeline_in_mode<T>(
                     });
                     return Ok(pso);
                 }
-                Err(e) if device_lost(e.code()) => return Err(e),
+                Err(e) if device_lost(e.code()) || compiler_fault_caught() => return Err(e),
                 Err(e) => {
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());

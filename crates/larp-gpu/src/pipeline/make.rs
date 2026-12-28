@@ -3066,6 +3066,16 @@ fn can_claim_for_sync_wait(
     !slow && (startup || !cold_dxcache || known_warm_d3ds || culls)
 }
 
+/// On native Windows AMD with `LARP_COMPILER_GUARD` active, cold PSO compiles
+/// (no cached blob on disk) must run on replaceable VEH-guarded worker threads
+/// instead of inline on a foreground title thread (`made_here=true`), so any
+/// `amdxc64.dll` compiler fault parks & replaces a worker without crashing or
+/// deadlocking a title thread.
+#[inline]
+fn can_claim_for_sync_wait_guarded(can_claim: bool, amd_guard_active: bool, has_cached_blob: bool) -> bool {
+    can_claim && (!amd_guard_active || has_cached_blob)
+}
+
 /// Records an expired in-world `wait_for` timeout on `p`: sets `slow` (returns
 /// `true` on the first expiration for log deduplication) and, for non-lasting
 /// pipelines, also sets `timed_out` so follow-up draws on the same or next frame
@@ -3474,12 +3484,19 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let known_warm_d3ds = cached_blob && super::opening::is_d3dscache_warm(&p.key_raw());
         let is_cold_gfx = cold_dxcache && !known_warm_d3ds && !p.lasting() && !p.culls();
         let mut limit = worker_wait_limit(p, startup, cold_dxcache, known_warm_d3ds, urgent_fix);
-        let can_claim = can_claim_for_sync_wait(
+        let can_claim_base = can_claim_for_sync_wait(
             startup,
             cold_dxcache,
             known_warm_d3ds,
             p.culls(),
             p.slow.load(Ordering::Relaxed),
+        );
+        let amd_guard_active =
+            AMDXC_BASE.load(Ordering::Relaxed) != 0 && GUARD_ACTIVE.load(Ordering::Acquire);
+        let can_claim = can_claim_for_sync_wait_guarded(
+            can_claim_base,
+            amd_guard_active,
+            cached_blob || (amd_guard_active && has_blob(p)),
         );
         let made_here_flag = can_claim && claim_for_sync_wait(p);
         if made_here_flag {
@@ -10862,6 +10879,12 @@ mod tests {
 
         // A previously expired pipeline (`slow=true`) is never claimed inline again.
         assert!(!can_claim_for_sync_wait(true, false, true, true, true));
+        // AMD compiler guard: cold compiles stay on replaceable VEH-guarded worker threads,
+        // while warm cached-blob hits remain eligible for fast inline claim.
+        assert!(!can_claim_for_sync_wait_guarded(true, true, false));
+        assert!(can_claim_for_sync_wait_guarded(true, true, true));
+        assert!(can_claim_for_sync_wait_guarded(true, false, false));
+        assert!(!can_claim_for_sync_wait_guarded(false, false, true));
 
         // Expiration sets both `slow` and `timed_out` on non-lasting graphics (preventing
         // a 500 ms follow-up `WAIT_BUDGET` stall in `wait()`), while preserving `timed_out=false`
