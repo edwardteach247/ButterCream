@@ -19,12 +19,28 @@ use super::{Attr, Bin, FxHashMap, Inst, Module, Op, Ty, V, for_each_operand, opt
 
 /// Root SRV slot for the unbounded view-heap mirror table (`t246` logically in `root_srvs`).
 /// Strictly disjoint from BC's `SLOT_TABLES_PS = 247` and `SLOT_RTAS = 248`.
-pub(crate) const SLOT_HEAP_VIEWS: u32 = 246;
+pub(crate) const SLOT_HEAP_VIEWS: u32 = crate::emit::shader::SLOT_HEAP_VIEWS as u32;
 
 /// Register space for the unbounded view-heap mirror table (`t0..unbounded, space5`).
 /// Strictly disjoint from BC's `SAMPLER_DATA_SPACE = 4`, `GLOBAL_SAMPLER_SPACE = 2`,
 /// `ROOT_CBV_SPACE = 1`, `USER_DATA_SPACE = 0`, and `LAYER_CONSTANTS_SPACE = 50`.
-pub(crate) const HEAP_VIEWS_SPACE: u32 = 5;
+pub(crate) const HEAP_VIEWS_SPACE: u32 = crate::emit::shader::HEAP_VIEWS_SPACE;
+
+/// Programs measured to gain from [`Module::raw_views_from_table`] (`80-vcrr abdd565`).
+/// Kept sorted for binary search. Only compute programs are rewritten in Phase 2 so
+/// `GlobalGfx` stays strictly within its 64-DW root-signature budget.
+#[rustfmt::skip]
+const VIEWS_FROM_TABLE: &[u64] = &[
+    0x0d95a0ceb34fc6f1, 0x2c21eabe9e9c0bd4, 0x2dc364df5d3278b8, 0x4a05640ec16718ad,
+    0x577248728544d74b, 0x6118bc6caf96212f, 0x627936a28dc0045d, 0x6318f669e4f17d65,
+    0x84fa3f0e36ec63f4, 0x87bf9e3f2bf2f052, 0x87e1b24c2ba5f304, 0x940c2635dc1312f4,
+    0xea8689d4263d085e,
+];
+
+/// Whether `hash` is eligible for [`Module::raw_views_from_table`] on NVIDIA compute hosts.
+pub(crate) fn views_from_table(hash: u64) -> bool {
+    VIEWS_FROM_TABLE.binary_search(&hash).is_ok()
+}
 
 impl Module {
     /// Rewrites every raw SRV view (`raw`: `annotateHandle` properties `{11, 0}`) coming from
@@ -310,6 +326,15 @@ mod tests {
         assert_eq!(HEAP_VIEWS_SPACE, 5);
         assert_ne!(SLOT_HEAP_VIEWS, u32::from(crate::emit::shader::SLOT_TABLES_PS));
         assert_ne!(HEAP_VIEWS_SPACE, crate::emit::lower::SAMPLER_DATA_SPACE);
+    }
+
+    #[test]
+    fn views_from_table_list_is_sorted_unique_and_matches_expected_entries() {
+        assert!(VIEWS_FROM_TABLE.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(VIEWS_FROM_TABLE.len(), 13);
+        assert!(views_from_table(0x2dc3_64df_5d32_78b8));
+        assert!(views_from_table(0x940c_2635_dc13_12f4));
+        assert!(!views_from_table(0xdead_beef_cafe_babe));
     }
 
     fn raw_heap_handle(s: &mut Shader, at: usize, index: V, apart: bool, props: (u32, u32)) -> V {

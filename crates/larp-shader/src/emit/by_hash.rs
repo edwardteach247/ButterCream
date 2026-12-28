@@ -2434,8 +2434,11 @@ fn scoped_gates_eval(
         ("emit/join.rs", all || super::hdr_join::cache_tag(h) == Some(41)),
         ("emit/alike.rs", all || l.alike || wave32_cs64),
         ("emit/atlas.rs", l.shadow_atlas),
-        // Held for Phase 2 once `gh-hotfix` merges `larp-gpu/src/pipeline/host.rs` (`t0, space5`).
-        ("emit/bitcode/heap_views.rs", false),
+        (
+            "emit/bitcode/heap_views.rs",
+            cs && super::lower::host_nvidia()
+                && super::bitcode::heap_views::views_from_table(h),
+        ),
         ("emit/bitcode/mesh_fold.rs", all || ms),
         ("emit/bitcode/mesh_once.rs", ms && super::lower::host_amd()),
         (
