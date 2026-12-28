@@ -3475,11 +3475,11 @@ mod tests {
 
     #[test]
     fn six_worker_code_slab_and_data_slab_fit_and_decode_all_6_instances() {
-        let base = 0x1_4000_0000usize;
-        let fake_data = base + 0x0400_0000;
-        let code_slab = base + 0x0B20_0000;
+        let img_origin = 0x1_4000_0000usize;
+        let fake_data = img_origin + 0x0400_0000;
+        let code_slab = img_origin + 0x0B20_0000;
         assert!(span_within_rel32(code_slab, CODE_SLAB_BYTES, fake_data, DATA_SLAB_BYTES));
-        assert!(span_within_rel32(code_slab, CODE_SLAB_BYTES, base, IMAGE_REL32_SPAN));
+        assert!(span_within_rel32(code_slab, CODE_SLAB_BYTES, img_origin, IMAGE_REL32_SPAN));
 
         let mut cw = CodeWriter::new(code_slab, CODE_SLAB_BYTES);
         let shared = fake_data + SHARED_DATA_OFF;
@@ -3497,14 +3497,14 @@ mod tests {
                     entries[w] = r_va;
                 }
                 let mut src = vec![0x90u8; len];
-                let scratch_va = base + BSS_SCRATCH_START + w * 4;
-                let d = (scratch_va as i64 - (base + rs + 6) as i64) as i32;
+                let scratch_va = img_origin + BSS_SCRATCH_START + w * 4;
+                let d = (scratch_va as i64 - (img_origin + rs + 6) as i64) as i32;
                 src[0..2].copy_from_slice(&[0x8B, 0x05]);
                 src[2..6].copy_from_slice(&d.to_le_bytes());
                 src[len - 1] = 0xC3;
                 let clones = [r_va; NUM_REGIONS];
                 let prev = DATA_SLAB.swap(fake_data, Ordering::AcqRel);
-                let cloned = clone_and_relocate_region(&src, base + rs, r_va, base, w, &clones, &[]).unwrap();
+                let cloned = clone_and_relocate_region(&src, img_origin + rs, r_va, img_origin, w, &clones, &[]).unwrap();
                 DATA_SLAB.store(prev, Ordering::Release);
                 assert_eq!(cloned.len(), len);
                 cw.emit(&cloned);
@@ -3518,7 +3518,7 @@ mod tests {
                 None,
                 None,
                 wd + OFF_RET_BUCKET,
-                base + FN_BUCKET_APPEND,
+                img_origin + FN_BUCKET_APPEND,
                 None,
             )
             .unwrap();
@@ -3543,7 +3543,7 @@ mod tests {
             let _ = emit_647a_ttas_lock_and_load(
                 &mut cw,
                 shared + OFF_LOCK_647A,
-                base + BSS_647A,
+                img_origin + BSS_647A,
             )
             .unwrap();
             stub_spans.push((s0, cw.buf.len()));
