@@ -721,13 +721,6 @@ pub(crate) fn maybe_log_contig_stage0(win: &ContiguousWindow, turns_snapshots: u
     );
 }
 
-/// Dedicated VRAM ceiling (`10 GiB`) for auto-enabling `LARP_CONTIGUOUS_GFX_HEAP`
-/// on full-ReBAR GPUs (`8 GB` RTX 5060 / 5060 Ti win `+3.1%` FPS & `-285..-650 MiB`
-/// `card_pool`, avoiding the 8 GB DLSS-RR PCIe-spill cliff; `> 10 GiB` GPUs stay
-/// on flat `LARP_FED_HEAP_DIRECT=1` for `+1.9 FPS` at P0 `maxfps` until `lasting_diff`
-/// wires into `whole_lasting_copy`).
-pub(crate) const CONTIGUOUS_AUTO_MAX_VRAM_BYTES: u64 = 10 << 30;
-
 /// Streams a contiguous run of 64-byte `lasting_diff` lines into a 32-byte-aligned
 /// write-combined destination via AVX2 non-temporal stores (`vmovntdq`).
 ///
@@ -837,7 +830,8 @@ pub(crate) unsafe fn write_diff_payload_to_wc(
 /// Pure hardware-tier policy resolver for `LARP_CONTIGUOUS_GFX_HEAP`:
 /// - Explicit `=1|on|true|yes` -> enabled when `gpu_upload_supported`.
 /// - Explicit `=0|off|false|no` -> disabled.
-/// - Unset / `auto` -> enabled on `<= 10 GiB` full-ReBAR GPUs, disabled on `> 10 GiB`.
+/// - Unset / `auto` -> enabled on any full-ReBAR GPU (`gpu_upload_supported && adapter_vram_bytes > 0`),
+///   disabled when `!gpu_upload_supported` or `adapter_vram_bytes == 0`.
 #[inline]
 pub(crate) fn resolve_contiguous_heap_policy(
     val: Option<&str>,
@@ -850,16 +844,18 @@ pub(crate) fn resolve_contiguous_heap_policy(
     match val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("1" | "on" | "true" | "yes") => true,
         Some("0" | "off" | "false" | "no") => false,
-        _ => adapter_vram_bytes > 0 && adapter_vram_bytes <= CONTIGUOUS_AUTO_MAX_VRAM_BYTES,
+        _ => adapter_vram_bytes > 0,
     }
 }
 
-/// `LARP_CONTIGUOUS_GFX_HEAP` (`FN2-MEM.3`, **hardware-tier auto-policy** for `8.0.0`):
+/// `LARP_CONTIGUOUS_GFX_HEAP` (`NS3-2.1` / `FN2-MEM.3`, **full-ReBAR auto-ON**):
 /// enables the contiguous 4 GiB `CreateReservedResource` `120 MiB ReBAR / 100 MiB
-/// cached-RAM clwb/turns` graphics heap split on `<= 10 GiB` full-ReBAR GPUs by
-/// default (`8 GB` Blackwell `+3.1%` FPS, `-285..-650 MiB` `card_pool`), while
-/// keeping `> 10 GiB` GPUs on flat `LARP_FED_HEAP_DIRECT=1` (`+1.9 FPS` P0 `maxfps`).
-/// Explicit `=1` / `=0` always overrides. Does not latch before `Host` initializes.
+/// cached-RAM clwb/turns` graphics heap split on any full-ReBAR GPU (`rebar && vram > 0`)
+/// by default (`8 GB` Blackwell `+3.1%` FPS, `-285..-650 MiB` `card_pool`, `0` IPIs;
+/// `12 GB` RTX 3080 Ti Wave 8.3 quiet `ETW infgpu` A-B-A-B w/ `LARP_DIRECT_LASTING_DIFF`:
+/// `+0.60 FPS`, Total CPU `-9.7%`, Host CPU `-10.9%`, `larp_read_in_place -48%`).
+/// Explicit `=0|off|false|no` remains the 1-release burn-in kill-switch; `!rebar`
+/// and `vram == 0` stay OFF. Does not latch before `Host` initializes.
 pub fn contiguous_gfx_heap_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     if let Some(&on) = ON.get() {
@@ -882,7 +878,7 @@ pub fn contiguous_gfx_heap_enabled() -> bool {
             vram_mb = vram >> 20,
             gpu_upload_supported = rebar,
             env_override = raw.as_deref().unwrap_or("auto"),
-            "heapfeed: contiguous 4 GiB CreateReservedResource 120/100 MiB split (LARP_CONTIGUOUS_GFX_HEAP; auto ON <=10GiB ReBAR, OFF >10GiB, =1/=0 override)"
+            "heapfeed: contiguous 4 GiB CreateReservedResource 120/100 MiB split (LARP_CONTIGUOUS_GFX_HEAP; auto ON all full-ReBAR GPUs, OFF non-ReBAR/unknown-VRAM, =0 kill-switch/=1 override)"
         );
         on
     })
@@ -2782,10 +2778,10 @@ mod tests {
         assert!(!validate_rebar_bounds(start, rebar, start as usize, start as usize));
         assert!(!validate_rebar_bounds(start, rebar, start as usize - 64, start as usize + 64));
 
-        // `LARP_CONTIGUOUS_GFX_HEAP` hardware-tier auto-policy:
-        // - <= 10 GiB full-ReBAR (e.g. 8 GB Blackwell): auto ON, =0 disables.
-        // - > 10 GiB (e.g. 12 GB RTX 3080 Ti): auto OFF, =1 enables.
+        // `LARP_CONTIGUOUS_GFX_HEAP` full-ReBAR auto-policy (`NS3-2.1`):
+        // - Any full-ReBAR GPU with known VRAM (<= 10 GiB and > 10 GiB): auto ON, =0|off|false|no disables.
         // - Non-ReBAR: always OFF even if =1.
+        // - Unknown VRAM (0): OFF on auto.
         const GIB: u64 = 1 << 30;
         assert!(resolve_contiguous_heap_policy(None, 8 * GIB, true));
         assert!(resolve_contiguous_heap_policy(Some(""), 8 * GIB, true));
@@ -2794,8 +2790,12 @@ mod tests {
         assert!(!resolve_contiguous_heap_policy(Some("off"), 8 * GIB, true));
         assert!(!resolve_contiguous_heap_policy(Some("false"), 8 * GIB, true));
         assert!(!resolve_contiguous_heap_policy(Some("no"), 8 * GIB, true));
-        assert!(!resolve_contiguous_heap_policy(None, 12 * GIB, true));
-        assert!(!resolve_contiguous_heap_policy(Some("auto"), 16 * GIB, true));
+        assert!(resolve_contiguous_heap_policy(None, 12 * GIB, true));
+        assert!(resolve_contiguous_heap_policy(Some("auto"), 16 * GIB, true));
+        assert!(!resolve_contiguous_heap_policy(Some("0"), 12 * GIB, true));
+        assert!(!resolve_contiguous_heap_policy(Some("off"), 12 * GIB, true));
+        assert!(!resolve_contiguous_heap_policy(Some("false"), 16 * GIB, true));
+        assert!(!resolve_contiguous_heap_policy(Some("no"), 16 * GIB, true));
         assert!(resolve_contiguous_heap_policy(Some("1"), 12 * GIB, true));
         assert!(resolve_contiguous_heap_policy(Some("on"), 12 * GIB, true));
         assert!(resolve_contiguous_heap_policy(Some("true"), 12 * GIB, true));
@@ -2803,6 +2803,7 @@ mod tests {
         assert!(!resolve_contiguous_heap_policy(None, 8 * GIB, false));
         assert!(!resolve_contiguous_heap_policy(Some("1"), 8 * GIB, false));
         assert!(!resolve_contiguous_heap_policy(None, 0, true));
+        assert!(!resolve_contiguous_heap_policy(Some("auto"), 0, true));
     }
 
     #[test]

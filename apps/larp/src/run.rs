@@ -212,6 +212,7 @@ pub fn run(
         let bolt_placeholder_mapped_bytes = image
             .placeholder_mapped_bytes()
             .max(texthot.bolt_placeholder_mapped_bytes);
+        let large_page_map_flags = image.large_page_map_flags().unwrap_or(0);
         let bolt_unprivileged_vlock_fallback = texthot.bolt_unprivileged_vlock_fallback;
         let stage0_backing_base = texthot.backing_ptr().map_or(0usize, |p| p as usize);
         let stage0_source_va = texthot.source_va();
@@ -227,6 +228,7 @@ pub fn run(
         tracing::info!(
             bolt_large_pages_active,
             bolt_placeholder_mapped_bytes,
+            large_page_map_flags = format_args!("{large_page_map_flags:#x}"),
             bolt_unprivileged_vlock_fallback,
             texthot_large_pages = stage0_texthot_lp,
             backing_base = format_args!("{stage0_backing_base:#x}"),
