@@ -36,10 +36,39 @@ use rvadb::{
 const TLS_SUBRENDER_FLAG_OFFSET: usize = 0x1110;
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
-/// Precomputed `base + ENTITY_FADE_BASE2_RVA` (`base2` at `+0x00`, `count` at `+0x0c`,
-/// `tbl` at `+0x10` — all on one 32B half-line) so `recomp_lookup_entity_fade_params`
-/// loads all three from a single base pointer with zero 32-bit RVA displacements.
-static ENTITY_FADE_META_ADDR: AtomicUsize = AtomicUsize::new(0);
+
+#[repr(C, align(64))]
+struct EntityFadeGlobals {
+    meta: std::sync::atomic::AtomicPtr<u8>,
+    tls_off: AtomicUsize,
+}
+
+/// Read-only sentinel meta block (`count == 0` at `+0x0c`) so calling
+/// `recomp_lookup_entity_fade_params` before `apply()` returns the exact OOB
+/// default (`[1.0, 1.0, 0, 0, 0]`, `out_f` untouched) with zero null-check branch.
+static ZERO_ENTITY_FADE_META: [u32; 6] = [0; 6];
+
+/// Single cache-line-isolated read-mostly block holding both:
+/// - `+0x00`: precomputed `base + ENTITY_FADE_BASE2_RVA` (`base2` at `+0x00`,
+///   `count` at `+0x0c`, `tbl` at `+0x10` — all on one 32B half-line).
+/// - `+0x08`: `TEB->TlsSlots[i]` byte offset (`larp_loader::direct_tls_block_offset()`),
+///   eliminating the cross-module `SYNC_FAST_PACKED` cache line & `shr 48` shift.
+/// Written once during init and isolated from mutable counters so the hot lookup
+/// touches only this read-only line.
+static ENTITY_FADE_GLOBALS: EntityFadeGlobals = EntityFadeGlobals {
+    meta: std::sync::atomic::AtomicPtr::new(
+        (&raw const ZERO_ENTITY_FADE_META).cast_mut().cast(),
+    ),
+    tls_off: AtomicUsize::new(0),
+};
+
+const _: () = {
+    assert!(ENTITY_FADE_COUNT_RVA - ENTITY_FADE_BASE2_RVA == 0x0c);
+    assert!(ENTITY_FADE_TABLE_RVA - ENTITY_FADE_BASE2_RVA == 0x10);
+    assert!(std::mem::size_of_val(&ZERO_ENTITY_FADE_META) >= 0x18);
+    assert!(std::mem::offset_of!(EntityFadeGlobals, meta) == 0);
+    assert!(std::mem::offset_of!(EntityFadeGlobals, tls_off) == 8);
+};
 
 pub(crate) const LOOKUP_SHADER_PARAM_PROLOGUE: &[u8] = &[
     0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x66, 0x85, 0xd2,
@@ -1342,12 +1371,31 @@ unsafe fn write_entity_fade_outputs(
     }
 }
 
+#[inline(always)]
+unsafe fn write_entity_fade_oob(
+    out_a: *mut u32,
+    out_b: *mut u32,
+    out_c: *mut u32,
+    out_d: *mut u32,
+    out_e: *mut u32,
+) {
+    unsafe {
+        out_a.write(0x3f80_0000);
+        out_b.write(0x3f80_0000);
+        out_c.write(0);
+        out_d.write(0);
+        out_e.write(0);
+    }
+}
+
 /// Direct uncached lookup writing `out_a..out_f` in exact order per branch without
 /// collecting a 6-word tuple at a shared join block. Hoists `base2` onto the same
-/// cache-line fetch as `count` and `tbl` so it overlaps the `entry` miss, and reads
-/// all 6 words of the 32-byte `rec` before writing `out_a..out_f` with branchless
-/// `cmov` selects (zero store-to-load aliasing barriers and zero `flag2`/`flag8`
-/// branch mispredicts).
+/// cache-line fetch as `count` and `tbl`, issues `base2[r14]` before reading
+/// `edi`/`sub_idx`, and loads the entire 32-byte `rec` into two volatile XMM
+/// registers (on `sse4.1+`) before storing `out_a..out_f` with branchless `cmov`
+/// selects (zero store-to-load aliasing barriers, zero conditional memory operands,
+/// and minimal GPR pressure).
+#[cfg(any(test, not(all(windows, target_arch = "x86_64", target_feature = "avx"))))]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn lookup_entity_fade_params_write_from(
@@ -1364,11 +1412,7 @@ unsafe fn lookup_entity_fade_params_write_from(
 ) {
     unsafe {
         if count <= idx {
-            out_a.write(0x3f80_0000);
-            out_b.write(0x3f80_0000);
-            out_c.write(0);
-            out_d.write(0);
-            out_e.write(0);
+            write_entity_fade_oob(out_a, out_b, out_c, out_d, out_e);
             return;
         }
         // `base2` sits at `+0x00` of the same 32B half-line as `count` (`+0x0c`) and
@@ -1392,13 +1436,17 @@ unsafe fn lookup_entity_fade_params_write_from(
             return;
         }
         let r14 = (entry as *const u32).read() as usize;
+        // Start the dependent `base2[r14]` load immediately while reading `edi`/`sub_idx`
+        // from the already-resident entry line.
+        let node_table = (base2.add((r14 << 5) + 8) as *const *const u8).read();
         let edi = (entry.add(4) as *const u32).read() as usize;
         let sub_idx = (entry.add(0x0c) as *const u32).read() as usize;
-        let node = (base2.add((r14 << 5) + 8) as *const *const u8).read().add(edi << 6);
+        let node = node_table.add(edi << 6);
         if (flags & 6) == 2 {
             let arr = (node.add(8) as *const *const u8).read().add(sub_idx << 4);
-            let v4 = (arr.add(4) as *const u32).read();
-            let v8 = (arr.add(8) as *const u32).read();
+            let packed = (arr.add(4) as *const u64).read_unaligned();
+            let v4 = packed as u32;
+            let v8 = (packed >> 32) as u32;
             out_a.write(v4);
             out_b.write(v4);
             out_c.write(0);
@@ -1407,22 +1455,41 @@ unsafe fn lookup_entity_fade_params_write_from(
             out_f.write(v8);
             return;
         }
-        // `rec` is always a 32-byte record (`sub_idx << 5`); load all 6 words of `rec`
-        // into locals before writing `out_a..out_f` so `*mut u32` stores never introduce
-        // aliasing/store-forwarding barriers before the remaining loads, and compute
-        // `a`/`b`/`d` via explicit `select_unpredictable` (`cmov`, preventing LLVM from
-        // turning `flag2`/`flag8` into conditional branches).
+        // `rec` is always a 32-byte record (`sub_idx << 5`); load `[rec..rec+0x20]` into
+        // two volatile 128-bit XMM registers (VEX-128 on `x86-64-v3`, no `vzeroupper`)
+        // before writing `out_a..out_f` so stores never introduce aliasing/store-forwarding
+        // barriers, memory operands stay unconditional, and GPRs stay free.
         let rec = (node.add(0x18) as *const *const u8).read().add(sub_idx << 5);
-        let v4 = (rec.add(4) as *const u32).read();
-        let v8 = (rec.add(8) as *const u32).read();
-        let e = (rec.add(0x0c) as *const u32).read();
-        let f = (rec.add(0x10) as *const u32).read();
-        let c = (rec.add(0x14) as *const u32).read();
-        let d_raw = (rec.add(0x1c) as *const u32).read();
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+        let (v4, v8, e, f, c, d_raw) = {
+            use std::arch::x86_64::{_mm_extract_epi32, _mm_loadu_si128};
+            let lo = _mm_loadu_si128(rec.cast());
+            let hi = _mm_loadu_si128(rec.add(0x10).cast());
+            (
+                _mm_extract_epi32::<1>(lo) as u32,
+                _mm_extract_epi32::<2>(lo) as u32,
+                _mm_extract_epi32::<3>(lo) as u32,
+                _mm_extract_epi32::<0>(hi) as u32,
+                _mm_extract_epi32::<1>(hi) as u32,
+                _mm_extract_epi32::<3>(hi) as u32,
+            )
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+        let (v4, v8, e, f, c, d_raw) = (
+            (rec.add(4) as *const u32).read(),
+            (rec.add(8) as *const u32).read(),
+            (rec.add(0x0c) as *const u32).read(),
+            (rec.add(0x10) as *const u32).read(),
+            (rec.add(0x14) as *const u32).read(),
+            (rec.add(0x1c) as *const u32).read(),
+        );
+        // `flag2` overrides `flag8` for both `a` and `b`, and forces `d = 0`:
+        // test bit 3 once (`flag8`), then bit 1 once (`flag2`), lowering to cmov.
         let flag2 = (flags & 2) != 0;
         let flag8 = (flags & 8) != 0;
-        let a = core::hint::select_unpredictable(!flag2 && flag8, 0x3f80_0000u32, v4);
+        let a_non2 = core::hint::select_unpredictable(flag8, 0x3f80_0000u32, v4);
         let b_non2 = core::hint::select_unpredictable(flag8, 0x3f80_0000u32, v8);
+        let a = core::hint::select_unpredictable(flag2, v4, a_non2);
         let b = core::hint::select_unpredictable(flag2, v4, b_non2);
         let d = core::hint::select_unpredictable(flag2, 0u32, d_raw);
         out_a.write(a);
@@ -1434,6 +1501,161 @@ unsafe fn lookup_entity_fade_params_write_from(
     }
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn lookup_entity_fade_params_write_at(
+    meta: *const u8,
+    idx: u32,
+    out_a: *mut u32,
+    out_b: *mut u32,
+    out_c: *mut u32,
+    out_d: *mut u32,
+    out_e: *mut u32,
+    out_f: *mut u32,
+) {
+    unsafe {
+        if meta.is_null() {
+            write_entity_fade_oob(out_a, out_b, out_c, out_d, out_e);
+            return;
+        }
+        let count = (meta.add(ENTITY_FADE_COUNT_RVA - ENTITY_FADE_BASE2_RVA) as *const u32).read();
+        let tbl = (meta.add(ENTITY_FADE_TABLE_RVA - ENTITY_FADE_BASE2_RVA) as *const *const u8).read();
+        let base2_slot = meta as *const *const u8;
+        lookup_entity_fade_params_write_from(
+            idx, count, tbl, base2_slot, out_a, out_b, out_c, out_d, out_e, out_f,
+        );
+    }
+}
+
+/// Shared zero-frame Windows x64 leaf body for uncached entity fade lookups.
+/// Expects `r10 = meta`, `ecx = idx`, `rdx = out_a`, `r8 = out_b`, `r9 = out_c`,
+/// `[rsp+0x28..0x38] = out_d..out_f`. Touches only volatile GPRs (`rax, rcx, rdx,
+/// r8, r9, r10, r11`) and VEX-128 `xmm0..xmm1` (zero pushes/pops/`sub rsp`, no
+/// `.pdata` unwind overhead, no `vzeroupper` needed).
+#[cfg(all(windows, target_arch = "x86_64", target_feature = "avx"))]
+macro_rules! entity_fade_lookup_naked_asm {
+    ($($prefix:literal,)* ; $($extra:tt)*) => {
+        core::arch::naked_asm!(
+            $($prefix,)*
+            "cmp dword ptr [r10 + 0x0c], ecx",
+            "jbe 2f",
+            "mov r11, qword ptr [r10]",
+            "mov r10, qword ptr [r10 + 0x10]",
+            "mov eax, ecx",
+            "lea rcx, [rax + 2*rax]",
+            "lea r10, [r10 + 8*rcx]",
+            "prefetcht0 byte ptr [r10]",
+            "movzx eax, byte ptr [r10 + 0x14]",
+            "test al, 1",
+            "jz 3f",
+
+            "mov ecx, dword ptr [r10]",
+            "shl rcx, 5",
+            "mov r11, qword ptr [r11 + rcx + 8]",
+            "mov ecx, dword ptr [r10 + 4]",
+            "mov r10d, dword ptr [r10 + 0x0c]",
+            "shl rcx, 6",
+            "add r11, rcx",
+
+            "mov ecx, eax",
+            "and cl, 6",
+            "cmp cl, 2",
+            "je 4f",
+
+            "mov r11, qword ptr [r11 + 0x18]",
+            "shl r10, 5",
+            "add r11, r10",
+            "vmovdqu xmm0, xmmword ptr [r11]",
+            "vmovdqu xmm1, xmmword ptr [r11 + 0x10]",
+            "vpextrd r10d, xmm0, 1",
+            "vpextrd r11d, xmm0, 2",
+            "mov ecx, 0x3f800000",
+            "test al, 8",
+            "cmovne r11d, ecx",
+            "cmove ecx, r10d",
+            "test al, 2",
+            "cmovne ecx, r10d",
+            "cmovne r11d, r10d",
+            "mov eax, 0",
+            "vpextrd r10d, xmm1, 3",
+            "cmove eax, r10d",
+            "mov r10, qword ptr [rsp + 0x28]",
+            "mov dword ptr [rdx], ecx",
+            "mov dword ptr [r8], r11d",
+            "vpextrd dword ptr [r9], xmm1, 1",
+            "mov dword ptr [r10], eax",
+            "mov r11, qword ptr [rsp + 0x30]",
+            "mov rcx, qword ptr [rsp + 0x38]",
+            "vpextrd dword ptr [r11], xmm0, 3",
+            "vmovd dword ptr [rcx], xmm1",
+            "ret",
+
+            "2:",
+            "mov r10, qword ptr [rsp + 0x28]",
+            "mov r11, qword ptr [rsp + 0x30]",
+            "mov dword ptr [rdx], 0x3f800000",
+            "mov dword ptr [r8], 0x3f800000",
+            "mov dword ptr [r9], 0",
+            "mov dword ptr [r10], 0",
+            "mov dword ptr [r11], 0",
+            "ret",
+
+            "3:",
+            "mov r10, qword ptr [rsp + 0x28]",
+            "mov r11, qword ptr [rsp + 0x30]",
+            "mov rcx, qword ptr [rsp + 0x38]",
+            "xor eax, eax",
+            "mov dword ptr [rdx], eax",
+            "mov dword ptr [r8], eax",
+            "mov dword ptr [r9], eax",
+            "mov dword ptr [r10], eax",
+            "mov dword ptr [r11], eax",
+            "mov dword ptr [rcx], eax",
+            "ret",
+
+            "4:",
+            "mov r11, qword ptr [r11 + 8]",
+            "shl r10, 4",
+            "mov rax, qword ptr [r11 + r10 + 4]",
+            "mov r10, qword ptr [rsp + 0x28]",
+            "mov r11, qword ptr [rsp + 0x30]",
+            "mov rcx, qword ptr [rsp + 0x38]",
+            "mov dword ptr [rdx], eax",
+            "mov dword ptr [r8], eax",
+            "mov dword ptr [r9], 0",
+            "mov dword ptr [r10], 0",
+            "shr rax, 32",
+            "mov dword ptr [r11], eax",
+            "mov dword ptr [rcx], eax",
+            "ret",
+
+            $($extra)*
+        );
+    };
+}
+
+/// Zero-frame leaf uncached lookup loading `ENTITY_FADE_GLOBALS.meta` directly
+/// (used by the cold `cached` fallback and directly verified by unit tests).
+#[cfg(all(windows, target_arch = "x86_64", target_feature = "avx"))]
+#[unsafe(naked)]
+unsafe extern "win64" fn lookup_entity_fade_params_write(
+    idx: u32,
+    out_a: *mut u32,
+    out_b: *mut u32,
+    out_c: *mut u32,
+    out_d: *mut u32,
+    out_e: *mut u32,
+    out_f: *mut u32,
+) {
+    entity_fade_lookup_naked_asm!(
+        "mov r10, qword ptr [rip + {globals}]",
+        ;
+        globals = sym ENTITY_FADE_GLOBALS,
+    );
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64", target_feature = "avx")))]
 #[inline(always)]
 unsafe fn lookup_entity_fade_params_write(
     idx: u32,
@@ -1444,7 +1666,9 @@ unsafe fn lookup_entity_fade_params_write(
     out_e: *mut u32,
     out_f: *mut u32,
 ) {
-    let meta = ENTITY_FADE_META_ADDR.load(Relaxed) as *const u8;
+    // `ENTITY_FADE_GLOBALS.meta` is initialized to `&ZERO_ENTITY_FADE_META` and only
+    // ever overwritten with a non-null `base + ENTITY_FADE_BASE2_RVA` in `apply()`.
+    let meta = ENTITY_FADE_GLOBALS.meta.load(Relaxed) as *const u8;
     unsafe {
         let count = (meta.add(ENTITY_FADE_COUNT_RVA - ENTITY_FADE_BASE2_RVA) as *const u32).read();
         let tbl = (meta.add(ENTITY_FADE_TABLE_RVA - ENTITY_FADE_BASE2_RVA) as *const *const u8).read();
@@ -1468,6 +1692,12 @@ unsafe extern "win64" fn lookup_entity_fade_params_miss_and_fill(
     out_f: *mut u32,
 ) {
     let base = IMAGE_BASE.load(Relaxed);
+    if base == 0 {
+        unsafe {
+            write_entity_fade_oob(out_a, out_b, out_c, out_d, out_e);
+        }
+        return;
+    }
     unsafe {
         let stamp = ((base + FRAME_STAMP_RVA) as *const u32).read();
         let count = ((base + ENTITY_FADE_COUNT_RVA) as *const u32).read();
@@ -1500,12 +1730,25 @@ unsafe extern "win64" fn lookup_entity_fade_params_cached(
         let mut tls = super::sync::current_title_tls_block_fast();
         if tls.is_null() {
             tls = super::sync::current_title_tls_block();
-            if tls.is_null() || tls.add(TLS_SUBRENDER_FLAG_OFFSET).read() == 0 {
-                lookup_entity_fade_params_write(idx, out_a, out_b, out_c, out_d, out_e, out_f);
-                return;
-            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if ENTITY_FADE_GLOBALS.tls_off.load(Relaxed) == 0
+            && let Some(off) = larp_loader::direct_tls_block_offset()
+            && off != 0
+        {
+            ENTITY_FADE_GLOBALS
+                .tls_off
+                .store(off, std::sync::atomic::Ordering::Release);
+        }
+        if tls.is_null() || tls.add(TLS_SUBRENDER_FLAG_OFFSET).read() == 0 {
+            lookup_entity_fade_params_write(idx, out_a, out_b, out_c, out_d, out_e, out_f);
+            return;
         }
         let base = IMAGE_BASE.load(Relaxed);
+        if base == 0 {
+            lookup_entity_fade_params_write(idx, out_a, out_b, out_c, out_d, out_e, out_f);
+            return;
+        }
         let stamp = ((base + FRAME_STAMP_RVA) as *const u32).read();
         if stamp == 0 {
             lookup_entity_fade_params_write(idx, out_a, out_b, out_c, out_d, out_e, out_f);
@@ -1534,10 +1777,42 @@ unsafe extern "win64" fn lookup_entity_fade_params_cached(
 
 /// Replacement for `LOOKUP_ENTITY_FADE_PARAMS_RVA` (`RVA 0x04DA_33F0`, #1 guest address in Wave 2 uProf, `0.195 IPC`):
 /// verified instruction-by-instruction against `RVA 0x04DA_33F0..0x04DA_3528`.
-/// Executes the dominant non-subrender (`tls + 0x1110 == 0`, >93% of ETW samples)
-/// uncached lookup inline with zero wrapper stack-arg copy or call/ret overhead,
-/// and tail-calls [`lookup_entity_fade_params_cached`] (256-entry 32B-aligned
-/// frame-generation TLS cache + TEB fallback) on recording workers or null TLS.
+/// Executes the dominant non-subrender (`tls + 0x1110 == 0`, 100% of sampled ETW
+/// hits in Wave 8.4/8.5) uncached lookup as a zero-frame leaf (`0` pushes/pops,
+/// `0` `sub rsp`, single cache-line-isolated `ENTITY_FADE_GLOBALS` load, VEX-128
+/// `vmovdqu` loads of `rec`) — bypassing `ENTITY_FADE_CACHE` because non-subrender
+/// threads are not proven immutable under `FRAME_STAMP_RVA` — and tail-calls
+/// [`lookup_entity_fade_params_cached`] (`jz`) on recording workers or null TLS.
+#[cfg(all(windows, target_arch = "x86_64", target_feature = "avx"))]
+#[unsafe(naked)]
+pub extern "win64" fn recomp_lookup_entity_fade_params(
+    idx: u32,
+    out_a: *mut u32,
+    out_b: *mut u32,
+    out_c: *mut u32,
+    out_d: *mut u32,
+    out_e: *mut u32,
+    out_f: *mut u32,
+) {
+    entity_fade_lookup_naked_asm!(
+        "lea r11, [rip + {globals}]",
+        "mov r10, qword ptr [r11]",
+        "mov rax, qword ptr [r11 + 8]",
+        "test rax, rax",
+        "jz {cached}",
+        "mov rax, qword ptr gs:[rax]",
+        "test rax, rax",
+        "jz {cached}",
+        "cmp byte ptr [rax + {subrender_off}], 0",
+        "jne {cached}",
+        ;
+        globals = sym ENTITY_FADE_GLOBALS,
+        subrender_off = const TLS_SUBRENDER_FLAG_OFFSET,
+        cached = sym lookup_entity_fade_params_cached,
+    );
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64", target_feature = "avx")))]
 pub extern "win64" fn recomp_lookup_entity_fade_params(
     idx: u32,
     out_a: *mut u32,
@@ -1560,7 +1835,19 @@ pub extern "win64" fn recomp_lookup_entity_fade_params(
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     IMAGE_BASE.store(base, Relaxed);
-    ENTITY_FADE_META_ADDR.store(base + ENTITY_FADE_BASE2_RVA, Relaxed);
+    if base != 0 {
+        ENTITY_FADE_GLOBALS
+            .meta
+            .store((base + ENTITY_FADE_BASE2_RVA) as *mut u8, std::sync::atomic::Ordering::Release);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(off) = larp_loader::direct_tls_block_offset()
+        && off != 0
+    {
+        ENTITY_FADE_GLOBALS
+            .tls_off
+            .store(off, std::sync::atomic::Ordering::Release);
+    }
     let param_lookup_entry = {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
@@ -2612,6 +2899,325 @@ mod tests {
                 assert_eq!(oob, [0x3f80_0000, 0x3f80_0000, 0, 0, 0, 0xdead_beef]);
             }
         }
+    }
+
+    #[test]
+    fn entity_fade_params_parity_flags_oob_null_meta_and_cache_invalidation() {
+        /// Verbatim copy of the original pre-optimization scalar logic for
+        /// bit-for-bit parity comparison.
+        unsafe fn reference_orig(
+            idx: u32,
+            count: u32,
+            tbl: *const u8,
+            base2: *const u8,
+        ) -> ([u32; 6], bool) {
+            if count <= idx {
+                return ([0x3f80_0000, 0x3f80_0000, 0, 0, 0, 0], false);
+            }
+            unsafe {
+                let entry = tbl.add((idx as usize) * 24);
+                let flags = entry.add(0x14).read();
+                if (flags & 1) == 0 {
+                    return ([0; 6], true);
+                }
+                let r14 = (entry as *const u32).read() as usize;
+                let edi = (entry.add(4) as *const u32).read() as usize;
+                let sub_idx = (entry.add(0x0c) as *const u32).read() as usize;
+                let node = (base2.add((r14 << 5) + 8) as *const *const u8)
+                    .read()
+                    .add(edi << 6);
+                if (flags & 6) == 2 {
+                    let arr = (node.add(8) as *const *const u8).read().add(sub_idx << 4);
+                    let v4 = (arr.add(4) as *const u32).read();
+                    let v8 = (arr.add(8) as *const u32).read();
+                    return ([v4, v4, 0, 0, v8, v8], true);
+                }
+                let rec = (node.add(0x18) as *const *const u8).read().add(sub_idx << 5);
+                let v4 = (rec.add(4) as *const u32).read();
+                let v8 = (rec.add(8) as *const u32).read();
+                let e = (rec.add(0x0c) as *const u32).read();
+                let f = (rec.add(0x10) as *const u32).read();
+                let c = (rec.add(0x14) as *const u32).read();
+                let d_raw = (rec.add(0x1c) as *const u32).read();
+                let flag2 = (flags & 2) != 0;
+                let flag8 = (flags & 8) != 0;
+                let a = if !flag2 && flag8 { 0x3f80_0000 } else { v4 };
+                let b = if flag2 {
+                    v4
+                } else if flag8 {
+                    0x3f80_0000
+                } else {
+                    v8
+                };
+                let d = if flag2 { 0 } else { d_raw };
+                ([a, b, c, d, e, f], true)
+            }
+        }
+
+        // Build 2 `base2` slots, 2 `node`s per slot, 2 `arr16` and 2 `rec32` records per node
+        // (16-byte / 32-byte aligned buffers matching real guest stride layout).
+        #[repr(align(32))]
+        struct AlignedRecs([u32; 16]);
+        #[repr(align(16))]
+        struct AlignedArrs([u32; 8]);
+
+        let arr_a = AlignedArrs([0xaaaa_0000, 0x3e80_0000, 0x3f00_0000, 0xaaaa_0003, 0xbbbb_0000, 0x3d80_0000, 0x3f40_0000, 0xbbbb_0003]);
+        let rec_a = AlignedRecs([
+            0x0000_cafe, 0x3e11_1111, 0x3e22_2222, 0x3e33_3333,
+            0x3e44_4444, 0x3e55_5555, 0x0000_babe, 0x3e77_7777,
+            0x1111_cafe, 0x3f11_1111, 0x3f22_2222, 0x3f33_3333,
+            0x3f44_4444, 0x3f55_5555, 0x1111_babe, 0x3f77_7777,
+        ]);
+        let mut nodes = [0usize; 16]; // 2 nodes x 64B
+        nodes[1] = arr_a.0.as_ptr() as usize; // node 0 +0x08
+        nodes[3] = rec_a.0.as_ptr() as usize; // node 0 +0x18
+        nodes[8 + 1] = arr_a.0.as_ptr() as usize; // node 1 +0x08
+        nodes[8 + 3] = rec_a.0.as_ptr() as usize; // node 1 +0x18
+
+        let mut base2_arr = [0usize; 8]; // 2 slots x 32B
+        base2_arr[1] = nodes.as_ptr() as usize; // r14=0 +0x08
+        base2_arr[4 + 1] = nodes.as_ptr() as usize; // r14=1 +0x08
+
+        let mut tbl = vec![0u8; 24 * 3];
+        #[repr(C)]
+        struct FakeMeta {
+            base2: *const u8,
+            pad: u32,
+            count: u32,
+            tbl: *const u8,
+        }
+        let mut meta = FakeMeta {
+            base2: base2_arr.as_ptr().cast(),
+            pad: 0,
+            count: 3,
+            tbl: tbl.as_ptr(),
+        };
+
+        // Exhaustively test all 4-bit flag values 0..=15 (explicitly covering {1, 2, 6, 8})
+        // plus non-zero `r14`, `edi`, `sub_idx`.
+        for &(r14, edi, sub_idx) in &[(0u32, 0u32, 0u32), (1, 1, 1)] {
+            for flags in 0u8..=15 {
+                let e = 24usize;
+                tbl[e..e + 4].copy_from_slice(&r14.to_le_bytes());
+                tbl[e + 4..e + 8].copy_from_slice(&edi.to_le_bytes());
+                tbl[e + 0x0c..e + 0x10].copy_from_slice(&sub_idx.to_le_bytes());
+                tbl[e + 0x14] = flags;
+
+                let (want_vals, want_f) = unsafe {
+                    reference_orig(1, meta.count, meta.tbl, meta.base2)
+                };
+                let (core_vals, core_f) = unsafe {
+                    lookup_entity_fade_params_core(1, meta.count, meta.tbl, meta.base2)
+                };
+                assert_eq!((core_vals, core_f), (want_vals, want_f));
+
+                let mut out = [0xdead_beefu32; 6];
+                unsafe {
+                    lookup_entity_fade_params_write_at(
+                        (&raw const meta).cast(),
+                        1,
+                        &mut out[0],
+                        &mut out[1],
+                        &mut out[2],
+                        &mut out[3],
+                        &mut out[4],
+                        &mut out[5],
+                    );
+                }
+                assert_eq!(&out[..5], &want_vals[..5], "flags={flags:#x} sub={sub_idx}");
+                assert_eq!(out[5], if want_f { want_vals[5] } else { 0xdead_beef });
+            }
+        }
+
+        // OOB cases: `count == 0`, `count == idx`, `count < idx` leave `out_f` untouched.
+        for &(count, idx) in &[(0u32, 0u32), (3, 3), (3, 99)] {
+            meta.count = count;
+            let mut out = [0xcafe_babeu32; 6];
+            unsafe {
+                lookup_entity_fade_params_write_at(
+                    (&raw const meta).cast(),
+                    idx,
+                    &mut out[0],
+                    &mut out[1],
+                    &mut out[2],
+                    &mut out[3],
+                    &mut out[4],
+                    &mut out[5],
+                );
+            }
+            assert_eq!(out, [0x3f80_0000, 0x3f80_0000, 0, 0, 0, 0xcafe_babe]);
+        }
+
+        // Null meta pointer and uninitialized global `ZERO_ENTITY_FADE_META` sentinel.
+        let mut null_out = [0x1122_3344u32; 6];
+        unsafe {
+            lookup_entity_fade_params_write_at(
+                std::ptr::null(),
+                0,
+                &mut null_out[0],
+                &mut null_out[1],
+                &mut null_out[2],
+                &mut null_out[3],
+                &mut null_out[4],
+                &mut null_out[5],
+            );
+        }
+        assert_eq!(null_out, [0x3f80_0000, 0x3f80_0000, 0, 0, 0, 0x1122_3344]);
+
+        let mut uninit_out = [0x5566_7788u32; 6];
+        recomp_lookup_entity_fade_params(
+            0,
+            &mut uninit_out[0],
+            &mut uninit_out[1],
+            &mut uninit_out[2],
+            &mut uninit_out[3],
+            &mut uninit_out[4],
+            &mut uninit_out[5],
+        );
+        assert_eq!(uninit_out, [0x3f80_0000, 0x3f80_0000, 0, 0, 0, 0x5566_7788]);
+
+        // Uninitialized `IMAGE_BASE == 0` guard on `miss_and_fill` & `cached`.
+        let mut uninit_miss = [0x7788_99aau32; 6];
+        unsafe {
+            lookup_entity_fade_params_miss_and_fill(
+                0,
+                &mut uninit_miss[0],
+                &mut uninit_miss[1],
+                &mut uninit_miss[2],
+                &mut uninit_miss[3],
+                &mut uninit_miss[4],
+                &mut uninit_miss[5],
+            );
+        }
+        assert_eq!(uninit_miss, [0x3f80_0000, 0x3f80_0000, 0, 0, 0, 0x7788_99aa]);
+
+        // `EntityFadeCache` bitset coverage across all four 64-bit words, collision
+        // overwrite, `write_f == false` preservation, and stamp-bump invalidation.
+        let mut cache = EntityFadeCache::EMPTY;
+        for &slot in &[0usize, 63, 64, 127, 128, 191, 192, 255] {
+            let idx = (slot as u32) + 1000;
+            let vals = [slot as u32, 1, 2, 3, 4, 5];
+            let write_f = (slot & 1) == 0;
+            cache.insert(slot, idx, 7, vals, write_f);
+            assert_eq!(cache.get(slot, idx, 7), Some((vals, write_f)));
+            assert_eq!(cache.get(slot, idx + 1, 7), None);
+        }
+        // Colliding index overwrites existing slot under the same stamp.
+        cache.insert(64, 9999, 7, [9; 6], false);
+        assert_eq!(cache.get(64, 1064, 7), None);
+        assert_eq!(cache.get(64, 9999, 7), Some(([9; 6], false)));
+        // Bumping stamp clears all four valid bitset words in one shot.
+        assert_eq!(cache.get(0, 1000, 8), None);
+        assert_eq!(cache.valid, [0; ENTITY_FADE_CACHE_LEN / 64]);
+        assert_eq!(cache.get(255, 1255, 8), None);
+        assert_eq!(cache.get(64, 9999, 8), None);
+        // Re-insert under stamp 8 works cleanly.
+        cache.insert(255, 1255, 8, [42; 6], true);
+        assert_eq!(cache.get(255, 1255, 8), Some(([42; 6], true)));
+
+        // Exercise the exact `naked_asm!` / production `lookup_entity_fade_params_write`
+        // entry across all 16 flag values, non-zero indices, dirty upper 32 bits of
+        // `rcx` (Win64 ABI), and OOB counts. Restores `ZERO_ENTITY_FADE_META` on drop.
+        {
+            struct MetaGuard(*mut u8);
+            impl Drop for MetaGuard {
+                fn drop(&mut self) {
+                    ENTITY_FADE_GLOBALS
+                        .meta
+                        .store(self.0, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let prev = ENTITY_FADE_GLOBALS
+                .meta
+                .swap((&raw mut meta).cast(), std::sync::atomic::Ordering::AcqRel);
+            let _guard = MetaGuard(prev);
+            #[cfg(all(windows, target_arch = "x86_64", target_feature = "avx"))]
+            let call_write = |idx: u32,
+                              out: &mut [u32; 6]| unsafe {
+                type DirtyIdxFn = unsafe extern "win64" fn(
+                    u64,
+                    *mut u32,
+                    *mut u32,
+                    *mut u32,
+                    *mut u32,
+                    *mut u32,
+                    *mut u32,
+                );
+                let f: DirtyIdxFn = std::mem::transmute(
+                    lookup_entity_fade_params_write
+                        as unsafe extern "win64" fn(
+                            u32,
+                            *mut u32,
+                            *mut u32,
+                            *mut u32,
+                            *mut u32,
+                            *mut u32,
+                            *mut u32,
+                        ),
+                );
+                f(
+                    0xdead_beef_0000_0000u64 | u64::from(idx),
+                    &mut out[0],
+                    &mut out[1],
+                    &mut out[2],
+                    &mut out[3],
+                    &mut out[4],
+                    &mut out[5],
+                );
+            };
+            #[cfg(not(all(windows, target_arch = "x86_64", target_feature = "avx")))]
+            let call_write = |idx: u32,
+                              out: &mut [u32; 6]| unsafe {
+                lookup_entity_fade_params_write(
+                    idx,
+                    &mut out[0],
+                    &mut out[1],
+                    &mut out[2],
+                    &mut out[3],
+                    &mut out[4],
+                    &mut out[5],
+                );
+            };
+            for &(r14, edi, sub_idx) in &[(0u32, 0u32, 0u32), (1, 1, 1)] {
+                for flags in 0u8..=15 {
+                    let e = 24usize;
+                    tbl[e..e + 4].copy_from_slice(&r14.to_le_bytes());
+                    tbl[e + 4..e + 8].copy_from_slice(&edi.to_le_bytes());
+                    tbl[e + 0x0c..e + 0x10].copy_from_slice(&sub_idx.to_le_bytes());
+                    tbl[e + 0x14] = flags;
+                    unsafe { (&raw mut meta.count).write(3) };
+                    let (want_vals, want_f) = unsafe {
+                        reference_orig(1, 3, tbl.as_ptr(), base2_arr.as_ptr().cast())
+                    };
+                    let mut out = [0xa5a5_5a5au32; 6];
+                    call_write(1, &mut out);
+                    assert_eq!(&out[..5], &want_vals[..5], "asm flags={flags:#x} sub={sub_idx}");
+                    assert_eq!(out[5], if want_f { want_vals[5] } else { 0xa5a5_5a5a });
+                }
+            }
+            for &(count, idx) in &[(0u32, 0u32), (3, 3), (3, 99)] {
+                unsafe { (&raw mut meta.count).write(count) };
+                let mut out = [0x1234_5678u32; 6];
+                call_write(idx, &mut out);
+                assert_eq!(out, [0x3f80_0000, 0x3f80_0000, 0, 0, 0, 0x1234_5678]);
+            }
+        }
+
+        // Direct `write_entity_fade_outputs` parity for `write_f == false` vs `true`.
+        let mut wf_out = [0x9999_9999u32; 6];
+        unsafe {
+            write_entity_fade_outputs(
+                [0x3f80_0000, 0x3f80_0000, 0, 0, 0, 777],
+                false,
+                &mut wf_out[0],
+                &mut wf_out[1],
+                &mut wf_out[2],
+                &mut wf_out[3],
+                &mut wf_out[4],
+                &mut wf_out[5],
+            );
+        }
+        assert_eq!(wf_out, [0x3f80_0000, 0x3f80_0000, 0, 0, 0, 0x9999_9999]);
     }
 
     #[test]
