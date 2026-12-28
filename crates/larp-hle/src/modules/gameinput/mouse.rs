@@ -1776,7 +1776,7 @@ struct LiveStore {
     enabled: bool,
 }
 
-fn default_controls_save_path() -> PathBuf {
+pub(super) fn default_controls_save_path() -> PathBuf {
     if let Ok(explicit) = std::env::var("LARP_CONTROLS_INI") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
@@ -3437,6 +3437,7 @@ pub fn handle_window_message(
             && !crate::settings::is_open()
         {
             MENU_RELEASED.store(false, Ordering::Relaxed);
+            super::menumouse::forget_lists();
             set_capture(hwnd, true);
         }
     }
@@ -3568,7 +3569,7 @@ pub fn handle_window_message(
             // F5 toggles force on-foot mode, F6 toggles cursor capture, F8 cycles vehicle camera
             // auto-center when hooked, and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
-            if wparam == 0x79 /* VK_F10 */ {
+            if wparam == usize::from(super::menu_key_vk()) {
                 if !is_repeat && CAPTURED.load(Ordering::Relaxed) && !menu_open {
                     set_capture(hwnd, false);
                     MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);

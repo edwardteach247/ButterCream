@@ -179,6 +179,39 @@ pub(super) fn bt_speaker_opus_0x36_frame(
     r
 }
 
+/// Drains one 20 ms mono 48 kHz speaker frame (`960` samples) when available, encodes it into a
+/// 200-byte CBR Opus packet, frames it as Bluetooth DualSense HID report `0x36`, and sends it via `send`.
+/// Returns `true` if a `0x36` packet was transmitted (`Q-0.3`).
+pub(super) fn bt_speaker_send_tick(
+    encoder: &mut opus_pure::OpusEncoder,
+    pcm: &mut [f32; BT_SPEAKER_OPUS_FRAME_SAMPLES],
+    seq: &mut u8,
+    counter: &mut u8,
+    send: impl FnOnce(&[u8; BT_SPEAKER_0X36_REPORT_LEN]) -> bool,
+) -> bool {
+    if queued() < BT_SPEAKER_OPUS_FRAME_SAMPLES {
+        return false;
+    }
+    let drained = drain_into(pcm);
+    if drained == 0 {
+        return false;
+    }
+    if drained < BT_SPEAKER_OPUS_FRAME_SAMPLES {
+        pcm[drained..].fill(0.0);
+    }
+    let Some(opus_payload) = encode_bt_speaker_opus_200b(encoder, pcm) else {
+        return false;
+    };
+    let frame = bt_speaker_opus_0x36_frame(*seq, *counter, &opus_payload);
+    if !send(&frame) {
+        return false;
+    }
+    *seq = seq.wrapping_add(1) & 0x0f;
+    *counter = counter.wrapping_add(1);
+    stats::PLAYED.fetch_add(drained as u64, Ordering::Relaxed);
+    true
+}
+
 /// Applies 0-enum LED enable flag on Bluetooth `0x31` effect blocks whenever the
 /// lightbar update flag (`block[1] & 0x04`) is set, leaving player LED bits untouched.
 pub(super) fn apply_bt_zero_enum_led(block: &mut [u8]) {
@@ -391,7 +424,7 @@ fn enabled_from_env(raw: Option<&str>) -> bool {
     raw.is_some_and(on_word)
 }
 
-fn enabled() -> bool {
+pub(super) fn enabled() -> bool {
     enabled_from_env(std::env::var("LARP_DS_SPEAKER").ok().as_deref())
 }
 
@@ -1171,6 +1204,23 @@ mod tests {
         assert_eq!(&frame[13..13 + BT_SPEAKER_0X36_OPUS_BYTES], &payload);
         let expected_crc = super::super::crc32(&[&[0xa2], &frame[..BT_SPEAKER_0X36_CRC_AT]]);
         assert_eq!(u32::from_le_bytes(frame[BT_SPEAKER_0X36_CRC_AT..].try_into().unwrap()), expected_crc);
+
+        // Verify bt_speaker_send_tick drains 960 samples, encodes 200B Opus, frames 0x36, and advances seq/counter.
+        {
+            let mut ring = lock(&RING);
+            ring.clear();
+            ring.extend(std::iter::repeat_n(0.0f32, BT_SPEAKER_OPUS_FRAME_SAMPLES));
+        }
+        let (mut seq, mut counter) = (2u8, 40u8);
+        let mut pcm_buf = [0.0f32; BT_SPEAKER_OPUS_FRAME_SAMPLES];
+        let mut sent_len = 0usize;
+        let sent = bt_speaker_send_tick(&mut enc, &mut pcm_buf, &mut seq, &mut counter, |pkt| {
+            sent_len = pkt.len();
+            pkt[0] == BT_SPEAKER_0X36_REPORT_ID && pkt[1] == 0x20 && pkt[10] == 40
+        });
+        assert!(sent);
+        assert_eq!(sent_len, BT_SPEAKER_0X36_REPORT_LEN);
+        assert_eq!((seq, counter), (3, 41));
     }
 
     #[test]

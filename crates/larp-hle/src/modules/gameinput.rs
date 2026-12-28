@@ -1415,28 +1415,10 @@ pub(super) fn trigger_rumble_enabled() -> bool {
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
-    if mouse::mnk_enabled() {
-        return mouse::mnk_pad(keys);
+    if !mouse::mnk_enabled() {
+        return PadState::default();
     }
-    let on = |vk: u8| {
-        if keys.iter().any(|k| k.virtual_key == vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
-    PadState {
-        buttons: FALLBACK_BUTTONS
-            .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
-            .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
-    }
+    mouse::mnk_pad(keys)
 }
 
 /// Whether all host pads are joined into one always-connected virtual gamepad
@@ -2218,6 +2200,8 @@ struct State {
     drop_pause: drop_pause::DropPause,
     takeover: takeover::Takeover,
     view_chords: [ViewChord; PADS],
+    view_tap_hold: [XboxViewTapHold; PADS],
+    view_tap_pulse: [(u32, u64); PADS],
     pad_pressure: [mouse::PadPressure; PADS],
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
@@ -2320,6 +2304,8 @@ impl Hub {
                 drop_pause: Default::default(),
                 takeover: Default::default(),
                 view_chords: [ViewChord::default(); PADS],
+                view_tap_hold: [XboxViewTapHold::default(); PADS],
+                view_tap_pulse: [(0, 0); PADS],
                 pad_pressure: Default::default(),
                 taps: Default::default(),
                 slots: Default::default(),
@@ -2627,10 +2613,31 @@ impl State {
             keys.clear();
         } else {
             let mut trigger_viper = false;
+            let now_ms = now / 1000;
+            let tap_hold_on = xbox_view_tap_hold_enabled();
             for (slot, pad) in pads.iter_mut().enumerate() {
                 match pad {
                     Some(p) => {
                         *p = self.pad_pressure[slot].apply(*p, pressure_mode, false);
+                        if tap_hold_on {
+                            let (emit_view, emit_menu) =
+                                self.view_tap_hold[slot].step((p.buttons & VIEW) != 0, now_ms);
+                            p.buttons &= !VIEW;
+                            if emit_view {
+                                self.view_tap_pulse[slot] = (VIEW, now_ms.saturating_add(60));
+                            } else if emit_menu {
+                                self.view_tap_pulse[slot] = (MENU, now_ms.saturating_add(60));
+                            }
+                            let (pulse_bit, until_ms) = self.view_tap_pulse[slot];
+                            if pulse_bit != 0 && now_ms < until_ms {
+                                p.buttons |= pulse_bit;
+                            } else if pulse_bit != 0 {
+                                self.view_tap_pulse[slot] = (0, 0);
+                            }
+                        } else {
+                            self.view_tap_hold[slot] = XboxViewTapHold::default();
+                            self.view_tap_pulse[slot] = (0, 0);
+                        }
                         if pad_chord {
                             // Hold standalone View (and Menu when VIper owns View+Menu)
                             // 100 ms so `LB+RB+View` (F10) and `Start+Select` (VIper)
@@ -2646,6 +2653,8 @@ impl State {
                     None => {
                         self.pad_pressure[slot] = mouse::PadPressure::default();
                         self.view_chords[slot] = ViewChord::default();
+                        self.view_tap_hold[slot] = XboxViewTapHold::default();
+                        self.view_tap_pulse[slot] = (0, 0);
                     }
                 }
             }
@@ -2718,7 +2727,12 @@ impl State {
                 let pad = pad.map(|p| with_keys(p, &keys));
                 self.update(hub, devices, slot, pad.map(Value::Pad), now, &mut events);
             }
-            self.update(hub, devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+            let title_keys = if mouse::mnk_enabled() || truekeys || native_active {
+                keys
+            } else {
+                Vec::new()
+            };
+            self.update(hub, devices, KEYBOARD, Some(Value::Keys(title_keys)), now, &mut events);
             // Advance 2-epoch RCU retirement when the previous epoch has zero active readers.
             let cur_ep = (hub.latest_epoch.load(Ordering::Relaxed) & 1) as usize;
             let prev_ep = cur_ep ^ 1;
@@ -2731,7 +2745,12 @@ impl State {
             }
             return (events, zero_slots);
         }
-        self.update(hub, devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        let title_keys = if mouse::mnk_enabled() || truekeys || native_active {
+            keys
+        } else {
+            Vec::new()
+        };
+        self.update(hub, devices, KEYBOARD, Some(Value::Keys(title_keys)), now, &mut events);
         // Advance 2-epoch RCU retirement when the previous epoch has zero active readers.
         let cur_ep = (hub.latest_epoch.load(Ordering::Relaxed) & 1) as usize;
         let prev_ep = cur_ep ^ 1;

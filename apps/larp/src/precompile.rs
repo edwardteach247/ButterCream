@@ -461,6 +461,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
             .unwrap_or_else(Instant::now),
     );
 
+    let compile_started = Instant::now();
     let emit_progress = |done: usize, force: bool| {
         if !opts.progress {
             return;
@@ -472,7 +473,14 @@ pub(crate) fn run(opts: Options) -> Result<()> {
         }
         *prev = now;
         let pct = if total > 0 { (done * 100) / total } else { 100 };
-        println!("progress {done}/{total} compiling {pct}");
+        let elapsed_s = compile_started.elapsed().as_secs_f64();
+        let completed_now = done.saturating_sub(already);
+        if completed_now >= 4 && done < total && elapsed_s >= 3.0 {
+            let rem_s = ((total - done) as f64 * elapsed_s / completed_now as f64).ceil() as u64;
+            println!("progress {done}/{total} compiling {pct} eta={rem_s}s");
+        } else {
+            println!("progress {done}/{total} compiling {pct}");
+        }
         let _ = std::io::stdout().flush();
     };
     emit_progress(already, true);

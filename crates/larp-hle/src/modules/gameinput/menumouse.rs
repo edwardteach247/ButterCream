@@ -282,11 +282,67 @@ impl Ui {
         if self.mode != mode {
             *self = Ui { mode, ..Default::default() };
             clear_map_inputs();
-            if mode != UiMode::Map {
+            if mode == UiMode::Map {
+                set_map_panel_rect(configured_map_panel_rect());
+            } else {
+                set_map_panel_rect(None);
                 set_map_cursor_active(false);
             }
         }
     }
+}
+
+/// Computes normalized inner picture bounds inside a `w x h` client area when an optional
+/// `LARP_MENU_PICTURE_ASPECT` (e.g. `1.7778`) is active, defaulting to full-client `[0, 0, 1, 1]`.
+fn picture_rect_for_client(w: i32, h: i32) -> [f32; 4] {
+    static TARGET_ASPECT: OnceLock<Option<f32>> = OnceLock::new();
+    let Some(target) = *TARGET_ASPECT.get_or_init(|| {
+        std::env::var("LARP_MENU_PICTURE_ASPECT")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|a| a.is_finite() && *a > 0.5 && *a < 10.0)
+    }) else {
+        return [0.0, 0.0, 1.0, 1.0];
+    };
+    if w <= 0 || h <= 0 {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    let client = w as f32 / h as f32;
+    if client > target * 1.005 {
+        let frac = (target / client).clamp(0.1, 1.0);
+        let pad = (1.0 - frac) * 0.5;
+        [pad, 0.0, 1.0 - pad, 1.0]
+    } else if target > client * 1.005 {
+        let frac = (client / target).clamp(0.1, 1.0);
+        let pad = (1.0 - frac) * 0.5;
+        [0.0, pad, 1.0, 1.0 - pad]
+    } else {
+        [0.0, 0.0, 1.0, 1.0]
+    }
+}
+
+/// Optional `LARP_MAP_PANEL_RECT="x0,y0,x1,y1"` normalized side-panel rect where map wheel
+/// scrolling must not zoom the world map (`Q-1.2`).
+fn configured_map_panel_rect() -> Option<[f32; 4]> {
+    static RECT_OPT: OnceLock<Option<[f32; 4]>> = OnceLock::new();
+    *RECT_OPT.get_or_init(|| {
+        let raw = std::env::var("LARP_MAP_PANEL_RECT").ok()?;
+        let vals: Vec<f32> = raw
+            .split(',')
+            .filter_map(|p| p.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .collect();
+        if vals.len() == 4 && vals[2] > vals[0] && vals[3] > vals[1] {
+            Some([
+                vals[0].clamp(0.0, 1.0),
+                vals[1].clamp(0.0, 1.0),
+                vals[2].clamp(0.0, 1.0),
+                vals[3].clamp(0.0, 1.0),
+            ])
+        } else {
+            None
+        }
+    })
 }
 
 fn client(hwnd: *mut std::ffi::c_void) -> Option<(i32, i32)> {
@@ -316,16 +372,24 @@ fn ignored_while_held(message: u32) -> bool {
 /// the cursor's position, clicks, drags and the wheel. Returns whether it
 /// was taken (the bindings do not see it).
 pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
-    let mut ui = lock(&UI);
-    ui.sync(mode);
     if mode == UiMode::None {
+        let was_active = lock(&UI).mode != UiMode::None;
+        if was_active {
+            lock(&UI).sync(UiMode::None);
+            forget_lists();
+        }
         return false;
     }
+    let mut ui = lock(&UI);
+    ui.sync(mode);
     if larp_gpu::pipeline::holding_input() && ignored_while_held(message) {
         return true;
     }
     let at = ((lparam & 0xffff) as u16 as i16 as i32, ((lparam >> 16) & 0xffff) as u16 as i16 as i32);
     let size = client(hwnd);
+    if let Some((cw, ch)) = size {
+        note_picture(picture_rect_for_client(cw, ch));
+    }
     let norm = size.map_or_else(cursor_norm, |s| on_picture(norm_at(at.0, at.1, s)));
     let place = |norm: [f32; 2]| {
         let moved = cursor_norm() != norm;
