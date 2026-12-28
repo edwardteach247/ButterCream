@@ -11699,10 +11699,11 @@ impl State {
             return false;
         };
         if self.mdei_run.expanded_pending
-            && self
-                .expanded_batch
-                .as_deref()
-                .is_some_and(|b| b.list_id != list.id() || b.items.len() >= MAX_EXPANDED_BATCH_DRAWS)
+            && self.expanded_batch.as_deref().is_some_and(|b| {
+                !b.indirect_items.is_empty()
+                    || b.list_id != list.id()
+                    || b.items.len() >= MAX_EXPANDED_BATCH_DRAWS
+            })
         {
             self.flush_expanded_direct_cold(list);
         }
@@ -11782,6 +11783,149 @@ impl State {
         self.host_roots[1] = 0;
         self.sent.begin(true);
         ran
+    }
+
+    /// Cold batched indirect Tier-B `ExpandedCs` enqueue: snapshots graphics + compute
+    /// stage bindings and defers `clamp_cs` (atomic ring cursor), `ExecuteIndirect(DISPATCH)`,
+    /// one shared `cs_to_vs_global_barrier()`, and `ExecuteIndirect(DRAW)` until flush.
+    #[cold]
+    #[inline(never)]
+    fn enqueue_expanded_mesh_indirect_cold(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        pipe: &crate::legacy::ExpandedMeshPipe,
+        src_args: (&ID3D12Resource, u64),
+        count_arg: Option<(&ID3D12Resource, u64)>,
+        stride: u32,
+    ) -> bool {
+        if pipe.max_primitives == 0 || pipe.record_bytes_per_group == 0 {
+            return true;
+        }
+        let Some(_ring) = crate::legacy::mesh_expand::ring() else {
+            return false;
+        };
+        let aligned_group_bytes = u64::from(pipe.record_bytes_per_group)
+            .max(crate::legacy::mesh_expand::INDIRECT_CMD_ALIGN)
+            .next_multiple_of(crate::legacy::mesh_expand::INDIRECT_CMD_ALIGN);
+        let blocks_per_group = (aligned_group_bytes >> 8) as u32;
+        let verts = pipe.max_primitives.saturating_mul(3);
+        let batchable = !p.any_uav_writes
+            && !p.any_stores
+            && !list.queries().open()
+            && pipe.cs_records_param < 64
+            && pipe.cs_meta_param < 64
+            && pipe.vs_srv_param < 64
+            && crate::indirect::pack_expanded_mesh_batch_arg(verts, blocks_per_group).is_some()
+            && crate::indirect::expanded_mesh_batch_signature_raw(
+                &pipe.cs_root,
+                pipe.cs_records_param,
+                true,
+            )
+            .is_some()
+            && crate::indirect::expanded_mesh_batch_signature_raw(
+                &pipe.root,
+                pipe.vs_srv_param,
+                false,
+            )
+            .is_some()
+            && self.heaps == self.host_heaps
+            && self.prepass_snapshot_state_ok();
+        if !batchable {
+            if self.mdei_run.expanded_pending {
+                self.flush_expanded_direct_cold(list);
+            }
+            return self.dispatch_expanded_mesh_indirect_cold(
+                list, p, pipe, src_args, count_arg, stride,
+            );
+        }
+        if self.mdei_run.expanded_pending
+            && self.expanded_batch.as_deref().is_some_and(|b| {
+                !b.items.is_empty()
+                    || (!b.indirect_items.is_empty()
+                        && (b.list_id != list.id()
+                            || b.ind_heaps != self.heaps.0
+                            || b.indirect_items.len() >= MAX_EXPANDED_INDIRECT_BATCH_DRAWS))
+            })
+        {
+            self.flush_expanded_direct_cold(list);
+        }
+        self.invalidate_last_draw();
+        if !self.prepare_with_pipeline(list, p, false) {
+            return false;
+        }
+        let Some(gfx_entry) = self.snapshot_expanded_gfx_entry(p, pipe.vs_srv_param, 1) else {
+            if self.mdei_run.expanded_pending {
+                self.flush_expanded_direct_cold(list);
+            }
+            return self.dispatch_expanded_mesh_indirect_cold(
+                list, p, pipe, src_args, count_arg, stride,
+            );
+        };
+        let heaps_now = self.heaps;
+        if self.mdei_run.expanded_pending
+            && self
+                .expanded_batch
+                .as_deref()
+                .is_some_and(|b| !b.indirect_items.is_empty() && b.ind_heaps != heaps_now.0)
+        {
+            self.flush_expanded_direct_cold(list);
+            return self.dispatch_expanded_mesh_indirect_cold(
+                list, p, pipe, src_args, count_arg, stride,
+            );
+        }
+        // SAFETY: open command list; `pipe.cs_root` matches `bind_expanded_cs_stage`.
+        unsafe { list.list.SetComputeRootSignature(&pipe.cs_root) };
+        self.sent.begin(true);
+        let cs_ok = self.bind_expanded_cs_stage(list, p);
+        let cs_skip = (1u64 << pipe.cs_records_param) | (1u64 << pipe.cs_meta_param);
+        let cs_root_args = if cs_ok && self.heaps == heaps_now {
+            self.snapshot_sent_root_args(true, cs_skip)
+        } else {
+            None
+        };
+        self.host_pipeline = 0;
+        self.host_roots = [0, 0];
+        self.sent.begin(true);
+        self.bump_draw_state();
+        self.v2_bind.invalidate_topology();
+        if !cs_ok {
+            return false;
+        }
+        let Some(cs_root_args) = cs_root_args else {
+            if self.mdei_run.expanded_pending {
+                self.flush_expanded_direct_cold(list);
+            }
+            return self.dispatch_expanded_mesh_indirect_cold(
+                list, p, pipe, src_args, count_arg, stride,
+            );
+        };
+        let batch = self
+            .expanded_batch
+            .get_or_insert_with(|| Box::new(ExpandedDirectBatch::default()));
+        batch.list_id = list.id();
+        batch.ind_heaps = heaps_now.0;
+        batch.indirect_items.push(ExpandedIndirectDraw {
+            gfx_entry: gfx_entry.entry,
+            vs_srv_param: pipe.vs_srv_param,
+            cs_pso: pipe.cs_pso.clone(),
+            cs_root: pipe.cs_root.clone(),
+            gfx_root: pipe.root.clone(),
+            cs_records_param: pipe.cs_records_param,
+            cs_meta_param: pipe.cs_meta_param,
+            cs_root_args,
+            src_buf: src_args.0.clone(),
+            src_off: src_args.1,
+            count_buf: count_arg.map(|(r, _)| r.clone()),
+            count_off: count_arg.map_or(0, |(_, off)| off),
+            stride,
+            verts,
+            blocks_per_group,
+        });
+        self.mdei_run.expanded_pending = true;
+        self.cull_chain_dispatched = false;
+        self.note_drawn();
+        true
     }
 
     /// Cold indirect Tier-B `ExpandedCs` dispatch (`GH #36`): clamps a single indirect

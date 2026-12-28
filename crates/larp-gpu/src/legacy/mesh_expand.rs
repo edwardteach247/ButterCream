@@ -178,6 +178,10 @@ pub struct TierBStats {
     pub direct_batches: u64,
     pub direct_batched_draws: u64,
     pub direct_cs_to_vs_saved: u64,
+    pub indirect_batches: u64,
+    pub indirect_batched_draws: u64,
+    pub indirect_cs_to_vs_saved: u64,
+    pub indirect_solo_fast: u64,
 }
 
 static TIER_B_DRAWS: AtomicU64 = AtomicU64::new(0);
@@ -187,12 +191,28 @@ static TIER_B_WRAPS: AtomicU64 = AtomicU64::new(0);
 static TIER_B_DIRECT_BATCHES: AtomicU64 = AtomicU64::new(0);
 static TIER_B_DIRECT_BATCHED_DRAWS: AtomicU64 = AtomicU64::new(0);
 static TIER_B_DIRECT_CS_TO_VS_SAVED: AtomicU64 = AtomicU64::new(0);
+static TIER_B_INDIRECT_BATCHES: AtomicU64 = AtomicU64::new(0);
+static TIER_B_INDIRECT_BATCHED_DRAWS: AtomicU64 = AtomicU64::new(0);
+static TIER_B_INDIRECT_CS_TO_VS_SAVED: AtomicU64 = AtomicU64::new(0);
+static TIER_B_INDIRECT_SOLO_FAST: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub(crate) fn note_tier_b_direct_batch(draws: u64, saved_cs_to_vs: u64) {
     TIER_B_DIRECT_BATCHES.fetch_add(1, Ordering::Relaxed);
     TIER_B_DIRECT_BATCHED_DRAWS.fetch_add(draws, Ordering::Relaxed);
     TIER_B_DIRECT_CS_TO_VS_SAVED.fetch_add(saved_cs_to_vs, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn note_tier_b_indirect_batch(draws: u64, saved_cs_to_vs: u64) {
+    TIER_B_INDIRECT_BATCHES.fetch_add(1, Ordering::Relaxed);
+    TIER_B_INDIRECT_BATCHED_DRAWS.fetch_add(draws, Ordering::Relaxed);
+    TIER_B_INDIRECT_CS_TO_VS_SAVED.fetch_add(saved_cs_to_vs, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn note_tier_b_indirect_solo() {
+    TIER_B_INDIRECT_SOLO_FAST.fetch_add(1, Ordering::Relaxed);
 }
 
 #[inline]
@@ -220,6 +240,10 @@ pub(crate) fn note_tier_b_draw(indirect: bool, saved_reuse_barrier: bool, wrappe
             direct_batches = s.direct_batches,
             direct_batched_draws = s.direct_batched_draws,
             direct_cs_to_vs_saved = s.direct_cs_to_vs_saved,
+            indirect_batches = s.indirect_batches,
+            indirect_batched_draws = s.indirect_batched_draws,
+            indirect_cs_to_vs_saved = s.indirect_cs_to_vs_saved,
+            indirect_solo_fast = s.indirect_solo_fast,
             "legacy Tier-B ExpandedCs stats"
         );
     }
@@ -236,6 +260,10 @@ pub fn tier_b_stats() -> TierBStats {
         direct_batches: TIER_B_DIRECT_BATCHES.load(Ordering::Relaxed),
         direct_batched_draws: TIER_B_DIRECT_BATCHED_DRAWS.load(Ordering::Relaxed),
         direct_cs_to_vs_saved: TIER_B_DIRECT_CS_TO_VS_SAVED.load(Ordering::Relaxed),
+        indirect_batches: TIER_B_INDIRECT_BATCHES.load(Ordering::Relaxed),
+        indirect_batched_draws: TIER_B_INDIRECT_BATCHED_DRAWS.load(Ordering::Relaxed),
+        indirect_cs_to_vs_saved: TIER_B_INDIRECT_CS_TO_VS_SAVED.load(Ordering::Relaxed),
+        indirect_solo_fast: TIER_B_INDIRECT_SOLO_FAST.load(Ordering::Relaxed),
     }
 }
 
@@ -898,10 +926,16 @@ mod tests {
 
         let before = tier_b_stats();
         note_tier_b_direct_batch(5, 4);
+        note_tier_b_indirect_batch(8, 7);
+        note_tier_b_indirect_solo();
         let after = tier_b_stats();
         assert_eq!(after.direct_batches, before.direct_batches + 1);
         assert_eq!(after.direct_batched_draws, before.direct_batched_draws + 5);
         assert_eq!(after.direct_cs_to_vs_saved, before.direct_cs_to_vs_saved + 4);
+        assert_eq!(after.indirect_batches, before.indirect_batches + 1);
+        assert_eq!(after.indirect_batched_draws, before.indirect_batched_draws + 8);
+        assert_eq!(after.indirect_cs_to_vs_saved, before.indirect_cs_to_vs_saved + 7);
+        assert_eq!(after.indirect_solo_fast, before.indirect_solo_fast + 1);
     }
 
     #[test]

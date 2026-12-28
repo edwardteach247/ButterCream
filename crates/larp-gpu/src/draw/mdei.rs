@@ -4093,22 +4093,135 @@ pub(super) struct ExpandedDirectDraw {
     pub(super) groups_x: u32,
 }
 
+pub(super) struct ExpandedIndirectDraw {
+    pub(super) gfx_entry: PrepassDrawEntry,
+    pub(super) vs_srv_param: u32,
+    pub(super) cs_pso: ID3D12PipelineState,
+    pub(super) cs_root: ID3D12RootSignature,
+    pub(super) gfx_root: ID3D12RootSignature,
+    pub(super) cs_records_param: u32,
+    pub(super) cs_meta_param: u32,
+    pub(super) cs_root_args: Vec<PrepassGfxRootArg>,
+    pub(super) src_buf: ID3D12Resource,
+    pub(super) src_off: u64,
+    pub(super) count_buf: Option<ID3D12Resource>,
+    pub(super) count_off: u64,
+    pub(super) stride: u32,
+    pub(super) verts: u32,
+    pub(super) blocks_per_group: u32,
+}
+
 #[derive(Default)]
 pub(super) struct ExpandedDirectBatch {
     pub(super) list_id: u64,
+    pub(super) ind_heaps: [usize; 2],
     pub(super) items: Vec<ExpandedDirectDraw>,
+    pub(super) indirect_items: Vec<ExpandedIndirectDraw>,
 }
 
 impl ExpandedDirectBatch {
     pub(super) fn clear(&mut self) {
         self.list_id = 0;
+        self.ind_heaps = [0, 0];
         self.items.clear();
+        self.indirect_items.clear();
     }
 }
 
 pub(super) const MAX_EXPANDED_BATCH_DRAWS: usize = 128;
+pub(super) const MAX_EXPANDED_INDIRECT_BATCH_DRAWS: usize = 64;
+/// Minimum run length for atomic-cursor indirect `ExpandedCs` batching (`K <= 2` uses
+/// the zero-`dst_pre` / zero-`cursor_bar` single-draw path so solo draws and pairs never
+/// pay extra barriers).
+pub(super) const MIN_EXPANDED_INDIRECT_BATCH_DRAWS: usize = 3;
+
+#[inline]
+unsafe fn apply_cs_root_args(list: &HostList, args: &[PrepassGfxRootArg]) {
+    for arg in args {
+        let param = u32::from(arg.param);
+        // SAFETY: caller holds open command list with matching compute root signature bound.
+        unsafe {
+            if arg.kind == Arg::Srv as u8 {
+                list.list.SetComputeRootShaderResourceView(param, arg.val);
+            } else if arg.kind == Arg::Cbv as u8 {
+                list.list.SetComputeRootConstantBufferView(param, arg.val);
+            } else if arg.kind == Arg::Uav as u8 {
+                list.list.SetComputeRootUnorderedAccessView(param, arg.val);
+            } else if arg.kind == Arg::Table as u8 {
+                list.list.SetComputeRootDescriptorTable(
+                    param,
+                    D3D12_GPU_DESCRIPTOR_HANDLE { ptr: arg.val },
+                );
+            } else if arg.kind == Arg::Constants as u8 {
+                if let Some(ref spill) = arg.spill_words {
+                    if !spill.is_empty() {
+                        list.list.SetComputeRoot32BitConstants(
+                            param,
+                            spill.len() as u32,
+                            spill.as_ptr().cast(),
+                            0,
+                        );
+                    }
+                } else if arg.const_len > 0 {
+                    list.list.SetComputeRoot32BitConstants(
+                        param,
+                        u32::from(arg.const_len),
+                        arg.const_words.as_ptr().cast(),
+                        0,
+                    );
+                }
+            }
+        }
+    }
+}
 
 impl State {
+    pub(super) fn snapshot_sent_root_args(
+        &self,
+        compute: bool,
+        skip_mask: u64,
+    ) -> Option<Vec<PrepassGfxRootArg>> {
+        let side = usize::from(compute);
+        let mut root_args = Vec::new();
+        for idx in 0..SENT_INLINE {
+            if idx < 64 && (skip_mask & (1u64 << idx)) != 0 {
+                continue;
+            }
+            let k = self.sent.kinds[side][idx];
+            if k == 0 {
+                continue;
+            }
+            let mut arg = PrepassGfxRootArg {
+                param: idx as u8,
+                kind: k,
+                val: self.sent.values[side][idx],
+                const_words: [0; SENT_WORDS_INLINE],
+                const_len: 0,
+                spill_words: None,
+            };
+            if k == Arg::Constants as u8 {
+                let s = self.sent.const_slot[side][idx];
+                if s != u8::MAX {
+                    let ic = self.sent.inline_consts[side].get(s as usize)?;
+                    let len = usize::from(ic.len);
+                    if len > SENT_WORDS_INLINE {
+                        return None;
+                    }
+                    arg.const_len = ic.len;
+                    arg.const_words[..len].copy_from_slice(&ic.words[..len]);
+                } else {
+                    let w = self.sent.words[side].get(idx)?;
+                    if w.is_empty() {
+                        return None;
+                    }
+                    arg.spill_words = Some(w.clone().into_boxed_slice());
+                }
+            }
+            root_args.push(arg);
+        }
+        Some(root_args)
+    }
+
     pub(super) fn snapshot_expanded_gfx_entry(
         &self,
         p: &HostPipeline,
@@ -4118,43 +4231,12 @@ impl State {
         if !self.prepass_snapshot_state_ok() {
             return None;
         }
-        let mut root_args = Vec::new();
-        for idx in 0..SENT_INLINE {
-            if idx == vs_srv_param as usize {
-                continue;
-            }
-            let k = self.sent.kinds[0][idx];
-            if k == 0 {
-                continue;
-            }
-            let mut arg = PrepassGfxRootArg {
-                param: idx as u8,
-                kind: k,
-                val: self.sent.values[0][idx],
-                const_words: [0; SENT_WORDS_INLINE],
-                const_len: 0,
-                spill_words: None,
-            };
-            if k == Arg::Constants as u8 {
-                let s = self.sent.const_slot[0][idx];
-                if s != u8::MAX {
-                    let ic = self.sent.inline_consts[0].get(s as usize)?;
-                    let len = usize::from(ic.len);
-                    if len > SENT_WORDS_INLINE {
-                        return None;
-                    }
-                    arg.const_len = ic.len;
-                    arg.const_words[..len].copy_from_slice(&ic.words[..len]);
-                } else {
-                    let w = self.sent.words[0].get(idx)?;
-                    if w.is_empty() {
-                        return None;
-                    }
-                    arg.spill_words = Some(w.clone().into_boxed_slice());
-                }
-            }
-            root_args.push(arg);
-        }
+        let skip = if vs_srv_param < 64 {
+            1u64 << vs_srv_param
+        } else {
+            0
+        };
+        let root_args = self.snapshot_sent_root_args(false, skip)?;
         let mut viewports = [D3D12_VIEWPORT::default(); PREPASS_MAX_VIEWPORTS];
         let mut scissors = [RECT::default(); PREPASS_MAX_SCISSORS];
         let (viewport_len, scissor_len) = copy_host_viewports_scissors(
@@ -4210,6 +4292,14 @@ impl State {
         let Some(mut batch) = self.expanded_batch.take() else {
             return;
         };
+        if !batch.indirect_items.is_empty() {
+            if batch.list_id == list.id() {
+                self.flush_expanded_indirect_items(list, &batch.indirect_items);
+            }
+            batch.clear();
+            self.expanded_batch = Some(batch);
+            return;
+        }
         if batch.items.is_empty() || batch.list_id != list.id() {
             batch.clear();
             self.expanded_batch = Some(batch);
@@ -4304,6 +4394,309 @@ impl State {
         self.bump_draw_state();
         batch.clear();
         self.expanded_batch = Some(batch);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_expanded_indirect_items(
+        &mut self,
+        list: &HostList,
+        items: &[ExpandedIndirectDraw],
+    ) {
+        let Some(ring) = crate::legacy::mesh_expand::ring() else {
+            return;
+        };
+        let cap_blocks = (ring.half_bytes >> 8) as u32;
+        if cap_blocks == 0 {
+            return;
+        }
+        let half = list.with_mesh_epoch(ring.half_bytes, |epoch| {
+            let h = epoch.active_half();
+            let _ = epoch.reset_for_full_half_indirect(256);
+            h
+        });
+        let records_base_va = ring.records_gpu[half];
+        let meta_va = ring.meta_gpu[half];
+        let k = items.len();
+        if k < MIN_EXPANDED_INDIRECT_BATCH_DRAWS {
+            // Fast path for solo/pair runs (`K <= 2`): avoids `dst_pre`, `cursor_bar`,
+            // and `InterlockedCompareExchange` overhead completely (matches pre-c45 barrier
+            // count on all `20k+` solo indirect draws!).
+            let (Some(disp_sig), Some(draw_sig)) = (
+                crate::indirect::expanded_mesh_dispatch_signature(),
+                crate::indirect::corner_mesh_draw_signature(),
+            ) else {
+                return;
+            };
+            let mut applied = PrepassAppliedState::default();
+            let mut last_pso = 0usize;
+            let mut last_root = 0usize;
+            let mut last_depth_bounds_set = false;
+            let mut last_shading_rate_set = false;
+            let mut last_vrs_raw = 0usize;
+            for item in items {
+                let max_groups = (u64::from(cap_blocks) / u64::from(item.blocks_per_group.max(1)))
+                    .min(u64::from(u32::MAX)) as u32;
+                if max_groups == 0 {
+                    continue;
+                }
+                let Some((dst, dst_at)) = crate::indirect::expand_tier_b_mesh_args_with_barrier(
+                    list,
+                    (&item.src_buf, item.src_off),
+                    item.count_buf.as_ref().map(|r| (r, item.count_off)),
+                    item.stride,
+                    item.verts,
+                    max_groups,
+                    crate::legacy::mesh_expand::vs_to_cs_reuse_barrier(),
+                ) else {
+                    continue;
+                };
+                // SAFETY: open list; `dst` ordered by fused buffer+global barrier above.
+                unsafe {
+                    list.list.SetComputeRootSignature(&item.cs_root);
+                    list.list.SetPipelineState(&item.cs_pso);
+                    list.list
+                        .SetComputeRootUnorderedAccessView(item.cs_records_param, records_base_va);
+                    list.list
+                        .SetComputeRootUnorderedAccessView(item.cs_meta_param, meta_va);
+                    apply_cs_root_args(list, &item.cs_root_args);
+                    list.list.ExecuteIndirect(disp_sig, 1, &dst, dst_at, None, 0);
+                }
+                crate::legacy::mesh_expand::emit_cs_to_vs_barrier(&list.list7);
+                let entry = &item.gfx_entry;
+                let cur_vrs_raw = entry.vrs_bound.as_ref().map_or(0, |r| r.as_raw() as usize);
+                let plan = plan_prepass_rebind_with_vrs(&mut applied, entry, cur_vrs_raw);
+                // SAFETY: open list; `records_base_va` ordered by `cs_to_vs_global_barrier()`.
+                unsafe {
+                    if plan.reset_depth_bounds
+                        && crate::host::host().is_some_and(|h| h.depth_bounds())
+                    {
+                        depth_bounds(list, 0.0, 1.0);
+                    }
+                    if plan.reset_shading_rate {
+                        shading_rate(list, 0, None);
+                    }
+                    if plan.reset_vrs_image && crate::vrs::image_active() {
+                        list.list7.RSSetShadingRateImage(None);
+                    }
+                    self.rebind_prepass_baseline_with_plan(list, entry, &plan);
+                    list.list
+                        .SetGraphicsRootShaderResourceView(item.vs_srv_param, records_base_va);
+                    crate::query::before_draw(list);
+                    list.list
+                        .ExecuteIndirect(draw_sig, 1, &dst, dst_at + 16, None, 0);
+                }
+                last_depth_bounds_set = entry.depth_bounds.is_some();
+                last_shading_rate_set = entry.shading_rate.is_some();
+                last_vrs_raw = cur_vrs_raw;
+                last_pso = entry.pso_raw;
+                last_root = entry.root_raw;
+                crate::legacy::mesh_expand::note_tier_b_draw(true, false, false);
+                crate::legacy::mesh_expand::note_tier_b_indirect_solo();
+            }
+            if last_depth_bounds_set
+                && self.depth_bounds.is_none()
+                && crate::host::host().is_some_and(|h| h.depth_bounds())
+            {
+                depth_bounds(list, 0.0, 1.0);
+            }
+            if last_shading_rate_set && self.shading_rate.is_none() {
+                shading_rate(list, 0, None);
+            }
+            if last_vrs_raw != 0 && self.vrs_bound.is_none() && crate::vrs::image_active() {
+                // SAFETY: open list with Tier 2 VRS image support active.
+                unsafe { list.list7.RSSetShadingRateImage(None) };
+            }
+            self.pass_has_drawn = true;
+            self.host_pipeline = last_pso;
+            self.host_roots[0] = last_root;
+            self.host_roots[1] = 0;
+            self.sent.begin(false);
+            self.sent.begin(true);
+            self.ff_host_set &= !(FF_TOPOLOGY
+                | FF_VIEWPORTS
+                | FF_SCISSORS
+                | FF_BLEND
+                | FF_STENCIL
+                | FF_DEPTH_BOUNDS
+                | FF_SHADING_RATE
+                | FF_SHADING_RATE_IMG);
+            self.ff_dirty |= FF_TOPOLOGY | FF_VIEWPORTS | FF_SCISSORS;
+            if self.blend.is_some() {
+                self.ff_dirty |= FF_BLEND;
+            }
+            if self.stencil.is_some() {
+                self.ff_dirty |= FF_STENCIL;
+            }
+            if self.depth_bounds.is_some() {
+                self.ff_dirty |= FF_DEPTH_BOUNDS;
+            }
+            if self.shading_rate.is_some() {
+                self.ff_dirty |= FF_SHADING_RATE;
+            }
+            if self.vrs_bound.is_some() {
+                self.ff_dirty |= FF_SHADING_RATE_IMG;
+            }
+            self.v2_bind.invalidate_topology();
+            self.invalidate_last_draw();
+            self.bump_draw_state();
+            return;
+        }
+        let clamp_items: Vec<crate::indirect::ExpandedIndirectClampItem<'_>> = items
+            .iter()
+            .map(|it| crate::indirect::ExpandedIndirectClampItem {
+                src: (&it.src_buf, it.src_off),
+                count: it.count_buf.as_ref().map(|r| (r, it.count_off)),
+                stride: it.stride,
+                verts_per_group: it.verts,
+                blocks_per_group: it.blocks_per_group,
+            })
+            .collect();
+        let Some((dst, dst_at)) = crate::indirect::expand_tier_b_mesh_batch_args(
+            list,
+            &clamp_items,
+            records_base_va,
+            cap_blocks,
+            crate::legacy::mesh_expand::vs_to_cs_reuse_barrier(),
+        ) else {
+            return;
+        };
+        // Phase 1: back-to-back compute expansion `ExecuteIndirect([ROOT_UAV, DISPATCH])`.
+        let mut last_cs_root = 0usize;
+        let mut last_cs_pso = 0usize;
+        let mut last_meta_param = u32::MAX;
+        for (idx, item) in items.iter().enumerate() {
+            let Some(disp_sig_raw) = crate::indirect::expanded_mesh_batch_signature_raw(
+                &item.cs_root,
+                item.cs_records_param,
+                true,
+            ) else {
+                continue;
+            };
+            // SAFETY: open list; `item.cs_root`/`item.cs_pso`/`dst` live; `disp_sig_raw` immortal.
+            unsafe {
+                let cs_root_raw = item.cs_root.as_raw() as usize;
+                if cs_root_raw != last_cs_root {
+                    list.list.SetComputeRootSignature(&item.cs_root);
+                    last_cs_root = cs_root_raw;
+                    last_meta_param = u32::MAX;
+                }
+                let cs_pso_raw = item.cs_pso.as_raw() as usize;
+                if cs_pso_raw != last_cs_pso {
+                    list.list.SetPipelineState(&item.cs_pso);
+                    last_cs_pso = cs_pso_raw;
+                }
+                if item.cs_meta_param != last_meta_param {
+                    list.list
+                        .SetComputeRootUnorderedAccessView(item.cs_meta_param, meta_va);
+                    last_meta_param = item.cs_meta_param;
+                }
+                apply_cs_root_args(list, &item.cs_root_args);
+                if let Some(sig) = ID3D12CommandSignature::from_raw_borrowed(&disp_sig_raw) {
+                    list.list
+                        .ExecuteIndirect(sig, 1, &dst, dst_at + (idx as u64) * 64, None, 0);
+                }
+            }
+            crate::legacy::mesh_expand::note_tier_b_draw(true, idx > 0, false);
+        }
+
+        // Single shared CS->VS barrier for the entire batch of `K` indirect draws!
+        crate::legacy::mesh_expand::emit_cs_to_vs_barrier(&list.list7);
+        crate::legacy::mesh_expand::note_tier_b_indirect_batch(
+            k as u64,
+            (k as u64).saturating_sub(1),
+        );
+
+        // Phase 2: back-to-back pull-VS `ExecuteIndirect([ROOT_SRV, DRAW])`.
+        let mut applied = PrepassAppliedState::default();
+        let mut last_pso = 0usize;
+        let mut last_root = 0usize;
+        let mut last_depth_bounds_set = false;
+        let mut last_shading_rate_set = false;
+        let mut last_vrs_raw = 0usize;
+        for (idx, item) in items.iter().enumerate() {
+            let Some(draw_sig_raw) = crate::indirect::expanded_mesh_batch_signature_raw(
+                &item.gfx_root,
+                item.vs_srv_param,
+                false,
+            ) else {
+                continue;
+            };
+            let entry = &item.gfx_entry;
+            let cur_vrs_raw = entry.vrs_bound.as_ref().map_or(0, |r| r.as_raw() as usize);
+            let plan = plan_prepass_rebind_with_vrs(&mut applied, entry, cur_vrs_raw);
+            // SAFETY: open list; `dst` ordered by `cs_to_vs_global_barrier()`; `draw_sig_raw` immortal.
+            unsafe {
+                if plan.reset_depth_bounds
+                    && crate::host::host().is_some_and(|h| h.depth_bounds())
+                {
+                    depth_bounds(list, 0.0, 1.0);
+                }
+                if plan.reset_shading_rate {
+                    shading_rate(list, 0, None);
+                }
+                if plan.reset_vrs_image && crate::vrs::image_active() {
+                    list.list7.RSSetShadingRateImage(None);
+                }
+                self.rebind_prepass_baseline_with_plan(list, entry, &plan);
+                crate::query::before_draw(list);
+                if let Some(sig) = ID3D12CommandSignature::from_raw_borrowed(&draw_sig_raw) {
+                    list.list
+                        .ExecuteIndirect(sig, 1, &dst, dst_at + (idx as u64) * 64 + 32, None, 0);
+                }
+            }
+            last_depth_bounds_set = entry.depth_bounds.is_some();
+            last_shading_rate_set = entry.shading_rate.is_some();
+            last_vrs_raw = cur_vrs_raw;
+            last_pso = entry.pso_raw;
+            last_root = entry.root_raw;
+        }
+        if last_depth_bounds_set
+            && self.depth_bounds.is_none()
+            && crate::host::host().is_some_and(|h| h.depth_bounds())
+        {
+            depth_bounds(list, 0.0, 1.0);
+        }
+        if last_shading_rate_set && self.shading_rate.is_none() {
+            shading_rate(list, 0, None);
+        }
+        if last_vrs_raw != 0 && self.vrs_bound.is_none() && crate::vrs::image_active() {
+            // SAFETY: open list with Tier 2 VRS image support active.
+            unsafe { list.list7.RSSetShadingRateImage(None) };
+        }
+        self.pass_has_drawn = true;
+        self.host_pipeline = last_pso;
+        self.host_roots[0] = last_root;
+        self.host_roots[1] = 0;
+        self.sent.begin(false);
+        self.sent.begin(true);
+        self.ff_host_set &= !(FF_TOPOLOGY
+            | FF_VIEWPORTS
+            | FF_SCISSORS
+            | FF_BLEND
+            | FF_STENCIL
+            | FF_DEPTH_BOUNDS
+            | FF_SHADING_RATE
+            | FF_SHADING_RATE_IMG);
+        self.ff_dirty |= FF_TOPOLOGY | FF_VIEWPORTS | FF_SCISSORS;
+        if self.blend.is_some() {
+            self.ff_dirty |= FF_BLEND;
+        }
+        if self.stencil.is_some() {
+            self.ff_dirty |= FF_STENCIL;
+        }
+        if self.depth_bounds.is_some() {
+            self.ff_dirty |= FF_DEPTH_BOUNDS;
+        }
+        if self.shading_rate.is_some() {
+            self.ff_dirty |= FF_SHADING_RATE;
+        }
+        if self.vrs_bound.is_some() {
+            self.ff_dirty |= FF_SHADING_RATE_IMG;
+        }
+        self.v2_bind.invalidate_topology();
+        self.invalidate_last_draw();
+        self.bump_draw_state();
     }
 }
 

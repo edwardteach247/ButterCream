@@ -1126,7 +1126,15 @@ impl State {
                 return IndirectOutcome::Ran;
             }
             if max == 1 {
-                self.flush_mdei(list);
+                if self.mdei_run.active {
+                    self.flush_mdei_only_cold(list);
+                }
+                if self.mdei_run.prepass_pending {
+                    self.flush_prepass_queue_cold(list);
+                }
+                if self.mdei_run.window_vis_latch.is_pending() {
+                    self.flush_pending_window_visibility_cold(list);
+                }
                 let Some(args_res) = (unsafe { ID3D12Resource::from_raw_borrowed(&args_buf_raw) }) else {
                     why("legacy Tier-B ExpandedCs indirect: missing args resource");
                     return IndirectOutcome::Dropped;
@@ -1138,7 +1146,7 @@ impl State {
                     .as_ref()
                     .zip(counter_raw)
                     .map(|(r, (_, off))| (*r, off));
-                let ran = self.dispatch_expanded_mesh_indirect_cold(
+                let ran = self.enqueue_expanded_mesh_indirect_cold(
                     list,
                     p,
                     pipe,

@@ -63,7 +63,12 @@ cbuffer Record : register(b0) {
     // because bits 6 and 7 are already assigned). Bit 10: budget-free Tier-A
     // Corner Mesh fast rewrite (paired with bit 8, skips `budget` atomics and
     // group sync while keeping `count_buf`, `MAX_MESH_1D`, 1D normalization, and
-    // a per-record `verts_per_group * gx <= BUDGET` TDR guard).
+    // a per-record `verts_per_group * gx <= BUDGET` TDR guard). Bit 11 (`2048u`):
+    // batched Tier-B indirect `ExpandedCs` draw #0 (initializes atomic ring
+    // cursor in `u1` and writes 64 B `[UAV+DISPATCH, SRV+DRAW]`). Bit 12
+    // (`4096u`): batched Tier-B indirect `ExpandedCs` draws #1..K (atomically
+    // allocates disjoint slices via `InterlockedCompareExchange` on `u1`
+    // capped at `cap_blocks`).
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -189,6 +194,97 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             dst_args[draw_at + 1u] = gx;
             dst_args[draw_at + 2u] = 0u;
             dst_args[draw_at + 3u] = 0u;
+        }
+        return;
+    }
+    // Bits 11 & 12 (uniform across the dispatch): batched Tier-B indirect
+    // `ExpandedCs` rewrite (1 record per dispatch). Root constants carry:
+    //   kind = records_base_va lo, stride = records_base_va hi,
+    //   records = cap_blocks (256 B units), verts_per_group = (bpg << 12) | vpg.
+    // `u1` (`budget`) holds `[cursor_blocks, overflow_count]` (8 B per batch).
+    // Writes 64 B (16 dwords) into `dst_args`:
+    //   +0..+32:  [va_lo, va_hi, gx, act, act, 0, 0, 0]   (UAV + DISPATCH)
+    //   +32..+64: [va_lo, va_hi, vpg_out, gx, 0, 0, 0, 0] (SRV + DRAW)
+    if ((has_count & 6144u) != 0u) {
+        if (id.x == 0u) {
+            uint eff = 1u;
+            if ((has_count & 1u) != 0u) {
+                eff = min(1u, count_buf[count_offset / 4u]);
+            }
+            uint base_lo = kind;
+            uint base_hi = stride;
+            uint cap_blocks = records;
+            uint bpg = verts_per_group >> 12u;
+            uint vpg_only = verts_per_group & 0xFFFu;
+            bool reset_cursor = (has_count & 2048u) != 0u;
+            uint gx = 0u;
+            if (eff != 0u) {
+                uint src_at = args_offset / 4u;
+                uint3 g = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
+                if (g.x > MAX_MESH_1D || vpg_only == 0u || bpg == 0u || g.x > (BUDGET / max(vpg_only, 1u))) {
+                    g = uint3(0u, 0u, 0u);
+                } else if ((has_count & 64u) != 0u && g.x != 0u) {
+                    g = uint3(g.x, 1u, 1u);
+                } else if ((has_count & 128u) != 0u && g.x != 0u && g.y == 0u && g.z == 0u) {
+                    g = uint3(g.x, 1u, 1u);
+                } else if (g.y == 0u || g.z == 0u) {
+                    g = uint3(0u, 0u, 0u);
+                }
+                gx = g.x;
+            }
+            uint need_blocks = 0u;
+            if (gx > 0u && vpg_only > 0u && bpg > 0u && gx <= (cap_blocks / bpg)) {
+                need_blocks = gx * bpg;
+            } else {
+                gx = 0u;
+            }
+            uint off_blocks = 0u;
+            if (reset_cursor) {
+                budget[0] = need_blocks;
+                budget[1] = 0u;
+                off_blocks = 0u;
+            } else if (gx > 0u) {
+                uint cur;
+                InterlockedOr(budget[0], 0u, cur);
+                bool ok = false;
+                [loop]
+                while (cur <= cap_blocks && need_blocks <= (cap_blocks - cur)) {
+                    uint prev;
+                    InterlockedCompareExchange(budget[0], cur, cur + need_blocks, prev);
+                    if (prev == cur) {
+                        off_blocks = cur;
+                        ok = true;
+                        break;
+                    }
+                    cur = prev;
+                }
+                if (!ok) {
+                    gx = 0u;
+                    off_blocks = 0u;
+                    uint ov;
+                    InterlockedAdd(budget[1], 1u, ov);
+                }
+            }
+            uint off_bytes = off_blocks << 8u;
+            uint va_lo = base_lo + off_bytes;
+            uint va_hi = base_hi + ((va_lo < base_lo) ? 1u : 0u);
+            uint act = (gx == 0u) ? 0u : 1u;
+            dst_args[0] = va_lo;
+            dst_args[1] = va_hi;
+            dst_args[2] = gx;
+            dst_args[3] = act;
+            dst_args[4] = act;
+            dst_args[5] = 0u;
+            dst_args[6] = 0u;
+            dst_args[7] = 0u;
+            dst_args[8] = va_lo;
+            dst_args[9] = va_hi;
+            dst_args[10] = (act == 0u) ? 0u : vpg_only;
+            dst_args[11] = gx;
+            dst_args[12] = 0u;
+            dst_args[13] = 0u;
+            dst_args[14] = 0u;
+            dst_args[15] = 0u;
         }
         return;
     }
@@ -1014,6 +1110,15 @@ pub(crate) const EXPANDED_MESH_INDIRECT: u32 = 512;
 /// group sync (`LARP_CORNER_INDIRECT_OPT`, default ON; paired with
 /// [`CORNER_MESH_EXPAND`]).
 pub(crate) const CORNER_MESH_NO_BUDGET: u32 = 1024;
+/// Batched Tier-B indirect `ExpandedCs` draw #0 (resets atomic ring cursor in `u1`
+/// and writes 64 B `[UAV+DISPATCH, SRV+DRAW]`).
+pub(crate) const EXPANDED_MESH_INDIRECT_RESET: u32 = 2048;
+/// Batched Tier-B indirect `ExpandedCs` draws #1..K (atomically allocates disjoint
+/// 256 B record slices from `u1` via `InterlockedCompareExchange`).
+pub(crate) const EXPANDED_MESH_INDIRECT_ALLOC: u32 = 4096;
+/// Bitmask for batched Tier-B indirect `ExpandedCs` cursor modes.
+pub(crate) const EXPANDED_MESH_INDIRECT_BATCH_MASK: u32 =
+    EXPANDED_MESH_INDIRECT_RESET | EXPANDED_MESH_INDIRECT_ALLOC;
 
 static CORNER_TOPO_ELIDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CORNER_INDIRECT_CACHE_HITS: std::sync::atomic::AtomicU64 =
@@ -1596,6 +1701,344 @@ pub(crate) fn expand_tier_b_mesh_args_with_barrier(
     Some((dst, at))
 }
 
+/// Packs `(verts_per_group, blocks_per_group)` into `verts_per_group` root constant for
+/// batched Tier-B indirect `ExpandedCs`: low 12 bits hold `verts_per_group` (`<= 3,069`),
+/// high 20 bits hold `blocks_per_group` (`aligned_group_bytes >> 8`, `<= 1,048,575`).
+#[inline]
+pub(crate) fn pack_expanded_mesh_batch_arg(
+    verts_per_group: u32,
+    blocks_per_group: u32,
+) -> Option<u32> {
+    if verts_per_group == 0 || verts_per_group > 0xFFF || blocks_per_group == 0 || blocks_per_group > 0xF_FFFF {
+        return None;
+    }
+    Some((blocks_per_group << 12) | verts_per_group)
+}
+
+/// Pure reference model of batched Tier-B indirect `ExpandedCs` (`6144u`) matching
+/// `SOURCE` word-for-word, returning `([u32; 8] dispatch, [u32; 8] draw, next_cursor, next_overflow)`.
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rewrite_expanded_mesh_batch_record(
+    src: [u32; 3],
+    active: bool,
+    records_base_va: u64,
+    cap_blocks: u32,
+    verts_per_group: u32,
+    blocks_per_group: u32,
+    max_mesh_1d: u32,
+    one_dim_x: bool,
+    reset_cursor: bool,
+    cursor_in: u32,
+    overflow_in: u32,
+) -> ([u32; 8], [u32; 8], u32, u32) {
+    const BUDGET: u32 = 1u32 << 29;
+    let vpg_only = verts_per_group & 0xFFF;
+    let bpg = blocks_per_group & 0xF_FFFF;
+    let mut gx = if !active
+        || src[0] > max_mesh_1d
+        || vpg_only == 0
+        || bpg == 0
+        || src[0] > (BUDGET / vpg_only.max(1))
+        || (!one_dim_x && (src[1] == 0 || src[2] == 0))
+    {
+        0
+    } else {
+        src[0]
+    };
+    let need_blocks = if gx > 0 && gx <= (cap_blocks / bpg) {
+        gx * bpg
+    } else {
+        gx = 0;
+        0
+    };
+    let mut off_blocks = 0u32;
+    let mut cursor_out = cursor_in;
+    let mut overflow_out = overflow_in;
+    if reset_cursor {
+        cursor_out = need_blocks;
+        overflow_out = 0;
+    } else if gx > 0 {
+        if cursor_in <= cap_blocks && need_blocks <= (cap_blocks - cursor_in) {
+            off_blocks = cursor_in;
+            cursor_out = cursor_in + need_blocks;
+        } else {
+            gx = 0;
+            off_blocks = 0;
+            overflow_out = overflow_in.saturating_add(1);
+        }
+    }
+    let base_lo = records_base_va as u32;
+    let base_hi = (records_base_va >> 32) as u32;
+    let off_bytes = off_blocks << 8;
+    let va_lo = base_lo.wrapping_add(off_bytes);
+    let va_hi = base_hi.wrapping_add(u32::from(va_lo < base_lo));
+    let act = u32::from(gx != 0);
+    (
+        [va_lo, va_hi, gx, act, act, 0, 0, 0],
+        [va_lo, va_hi, if act == 0 { 0 } else { vpg_only }, gx, 0, 0, 0, 0],
+        cursor_out,
+        overflow_out,
+    )
+}
+
+/// One indirect Tier-B `ExpandedCs` draw entry passed to [`expand_tier_b_mesh_batch_args`].
+pub(crate) struct ExpandedIndirectClampItem<'a> {
+    pub src: (&'a ID3D12Resource, u64),
+    pub count: Option<(&'a ID3D12Resource, u64)>,
+    pub stride: u32,
+    pub verts_per_group: u32,
+    pub blocks_per_group: u32,
+}
+
+/// Records a batched Tier-B indirect `ExpandedCs` clamp+allocate pass for `items` (`>= 1`):
+/// draw #0 resets `cursor` (`dst_at + len * 64`, 8 B `[cursor, overflow]`), one `dst`
+/// compute-UAV barrier orders draw #0 before draws `#1..len`, draws `#1..len` allocate
+/// disjoint 256 B record slices via L2 `InterlockedCompareExchange` with zero intervening
+/// barriers, and one fused `list7.Barrier(&[dst_buf, reuse_barrier])` prepares all
+/// `ExecuteIndirect` arguments and guards ring reuse.
+pub(crate) fn expand_tier_b_mesh_batch_args(
+    list: &HostList,
+    items: &[ExpandedIndirectClampItem<'_>],
+    records_base_va: u64,
+    cap_blocks: u32,
+    reuse_barrier: D3D12_GLOBAL_BARRIER,
+) -> Option<(ID3D12Resource, u64)> {
+    use windows::core::Interface;
+    if items.is_empty()
+        || records_base_va == 0
+        || !records_base_va.is_multiple_of(256)
+        || cap_blocks == 0
+        || cap_blocks > 0x00FF_FFFF
+    {
+        return None;
+    }
+    let c = clamp()?;
+    let mut validated: Vec<(u64, u64, [u32; 7])> = Vec::with_capacity(items.len());
+    let base_lo = records_base_va as u32;
+    let base_hi = (records_base_va >> 32) as u32;
+    for (idx, item) in items.iter().enumerate() {
+        let spec = (10, item.stride, 1);
+        let bytes = validate_layout(spec, item.src.1, item.count.map(|(_, off)| off))?;
+        let packed = pack_expanded_mesh_batch_arg(item.verts_per_group, item.blocks_per_group)?;
+        // SAFETY: live D3D12 buffer resources.
+        let src_base = unsafe { item.src.0.GetGPUVirtualAddress() };
+        let (src_gpu, args_offset) = resolve_clamp_va_window(src_base, item.src.1, bytes)?;
+        let (count_gpu, has_count, count_offset) = match item.count {
+            Some((buf, off)) => {
+                // SAFETY: live D3D12 buffer resource.
+                let c_base = unsafe { buf.GetGPUVirtualAddress() };
+                let (gpu, c_off) = resolve_clamp_va_window(c_base, off, 4)?;
+                (gpu, 1u32, c_off)
+            }
+            None => (src_gpu, 0u32, 0u32),
+        };
+        let mode = if idx == 0 {
+            EXPANDED_MESH_INDIRECT_RESET
+        } else {
+            EXPANDED_MESH_INDIRECT_ALLOC
+        };
+        let constants = [
+            base_lo,
+            base_hi,
+            cap_blocks,
+            args_offset,
+            has_count | EXPANDED_MESH_INDIRECT | ONE_DIM_MESH | mode,
+            count_offset,
+            packed,
+        ];
+        validated.push((src_gpu, count_gpu, constants));
+    }
+    let count_items = items.len() as u64;
+    let dst_size = count_items.checked_mul(64)?.checked_add(16)?;
+    let (dst, at) = list.indirect_slot_aligned(dst_size, 16)?;
+    // SAFETY: live D3D12 buffer resource.
+    let dst_base = unsafe { dst.GetGPUVirtualAddress() };
+    let dst_gpu = resolve_clamp_dst_va(dst_base, at, dst_size)?;
+    let cursor_gpu = dst_gpu.checked_add(count_items * 64)?;
+
+    // Deduplicate `clamp_before` across unique `(src, count)` resources in the batch.
+    let mut seen_res: Vec<usize> = Vec::with_capacity(items.len().min(16));
+    for item in items {
+        let s_raw = item.src.0.as_raw() as usize;
+        let need_s = !seen_res.contains(&s_raw);
+        let c_opt = item.count.and_then(|(b, _)| {
+            let c_raw = b.as_raw() as usize;
+            (c_raw != s_raw && !seen_res.contains(&c_raw)).then_some(b)
+        });
+        if need_s {
+            seen_res.push(s_raw);
+            if let Some(cb) = c_opt {
+                seen_res.push(cb.as_raw() as usize);
+            }
+            crate::barriers::clamp_before(list, item.src.0, c_opt);
+        } else if let Some(cb) = c_opt {
+            seen_res.push(cb.as_raw() as usize);
+            crate::barriers::clamp_before(list, cb, None);
+        }
+    }
+
+    // SAFETY: open list; `c.root`, `c.single`/`c.pso`, `dst`, and all `src`/`count` buffers are live.
+    unsafe {
+        let l = &list.list;
+        // Order any prior `ExecuteIndirect` read of `indirect_scratch` before UAV writes.
+        let dst_pre = D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0,
+            ),
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS(
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0,
+            ),
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            pResource: std::mem::transmute_copy(&dst),
+            Offset: 0,
+            Size: u64::MAX,
+        };
+        let pre_group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: &dst_pre,
+            },
+        };
+        list.list7.Barrier(&[pre_group]);
+
+        l.SetComputeRootSignature(&c.root);
+        l.SetPipelineState(c.single.as_ref().unwrap_or(&c.pso));
+        l.SetComputeRootUnorderedAccessView(4, cursor_gpu);
+        for (idx, &(src_gpu, count_gpu, constants)) in validated.iter().enumerate() {
+            if idx >= 1 {
+                // Order each prior dispatch's `dst_args` + `budget[0]` (`cursor`) UAV
+                // writes before the next dispatch touches the same `dst` buffer (avoids
+                // concurrent `InterlockedCompareExchange` + shared 128 B cache-line races).
+                let cursor_bar = D3D12_BUFFER_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    pResource: std::mem::transmute_copy(&dst),
+                    Offset: 0,
+                    Size: u64::MAX,
+                };
+                let cur_group = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 {
+                        pBufferBarriers: &cursor_bar,
+                    },
+                };
+                list.list7.Barrier(&[cur_group]);
+            }
+            l.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+            l.SetComputeRootShaderResourceView(1, src_gpu);
+            l.SetComputeRootShaderResourceView(2, count_gpu);
+            l.SetComputeRootUnorderedAccessView(3, dst_gpu + (idx as u64) * 64);
+            l.Dispatch(1, 1, 1);
+        }
+        // Fused `dst` COMPUTE UAV -> EXECUTE_INDIRECT + `vs_to_cs_reuse_barrier`.
+        let buf_barrier = D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            pResource: std::mem::transmute_copy(&dst),
+            Offset: 0,
+            Size: u64::MAX,
+        };
+        let groups = [
+            D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: &buf_barrier,
+                },
+            },
+            D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: &reuse_barrier,
+                },
+            },
+        ];
+        list.list7.Barrier(&groups);
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::IndirectBounded, validated.len() as u64);
+    list.note_compute_stage();
+    list.mark_gpu_clamp_work();
+    Some((dst, at))
+}
+
+/// Cached immortal command signature (`ByteStride = 32`) for batched Tier-B indirect
+/// `ExpandedCs`: either `[ROOT_UAV(param), DISPATCH]` (`is_dispatch = true`) or
+/// `[ROOT_SRV(param), DRAW]` (`is_dispatch = false`).
+pub(crate) fn expanded_mesh_batch_signature_raw(
+    root_sig: &ID3D12RootSignature,
+    param: u32,
+    is_dispatch: bool,
+) -> Option<*mut std::ffi::c_void> {
+    use windows::core::Interface;
+    static GLOBAL: std::sync::OnceLock<
+        std::sync::RwLock<crate::host::FastMap<(usize, u32, bool), Option<SendCommandSignature>>>,
+    > = std::sync::OnceLock::new();
+    let key = (root_sig.as_raw() as usize, param, is_dispatch);
+    let global = GLOBAL.get_or_init(|| std::sync::RwLock::new(crate::host::FastMap::default()));
+    if let Some(hit) = global.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return hit.as_ref().map(|s| s.0.as_raw());
+    }
+    let device = &host()?.device;
+    let args = if is_dispatch {
+        [
+            D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
+                Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                    UnorderedAccessView: D3D12_INDIRECT_ARGUMENT_DESC_0_4 {
+                        RootParameterIndex: param,
+                    },
+                },
+            },
+            D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+                Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0::default(),
+            },
+        ]
+    } else {
+        [
+            D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
+                Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                    ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 {
+                        RootParameterIndex: param,
+                    },
+                },
+            },
+            D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
+                Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0::default(),
+            },
+        ]
+    };
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: 32,
+        NumArgumentDescs: 2,
+        pArgumentDescs: args.as_ptr(),
+        NodeMask: 0,
+    };
+    let mut out: Option<ID3D12CommandSignature> = None;
+    // SAFETY: `args` lives on stack; `root_sig` is required for root UAV/SRV arguments.
+    unsafe {
+        let _ = device.CreateCommandSignature(&desc, Some(root_sig), &mut out);
+    }
+    let raw = out.as_ref().map(|s| s.as_raw());
+    global
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, out.map(SendCommandSignature));
+    raw
+}
+
 /// Cached immortal 1-argument `D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH` command signature
 /// (`ByteStride = 16`, `pRootSignature = None`) for Tier-B indirect mesh expansion (`GH #36`).
 pub(crate) fn expanded_mesh_dispatch_signature() -> Option<&'static ID3D12CommandSignature> {
@@ -1747,7 +2190,7 @@ pub(crate) fn corner_mesh_draw_signature() -> Option<&'static ID3D12CommandSigna
 /// `WriteBufferImmediate` + legacy `ResourceBarrier` + list-close readback copies.
 #[inline]
 pub(crate) const fn clamp_uses_budget(how: u32) -> bool {
-    (how & (RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED)) == 0
+    (how & (RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED | EXPANDED_MESH_INDIRECT_BATCH_MASK)) == 0
         && (how & (CORNER_MESH_EXPAND | CORNER_MESH_NO_BUDGET))
             != (CORNER_MESH_EXPAND | CORNER_MESH_NO_BUDGET)
 }
@@ -2225,7 +2668,9 @@ fn clamp_into_at_with_verts(
 /// clamp mode `how` (`IN_PARTS`, `RECT_EXPAND_INDEXED`, `CORNER_MESH_EXPAND`, or in-stride copy).
 #[inline]
 fn clamp_dst_bytes(how: u32, src_bytes: u64, records: u32) -> Option<u64> {
-    if (how & EXPANDED_MESH_INDIRECT) != 0 {
+    if (how & EXPANDED_MESH_INDIRECT_BATCH_MASK) != 0 {
+        Some(64)
+    } else if (how & EXPANDED_MESH_INDIRECT) != 0 {
         Some(32)
     } else if (how & IN_PARTS) != 0 {
         u64::from(records).checked_mul(u64::from(SPLIT) * PART_BYTES)
@@ -5595,6 +6040,114 @@ mod tests {
             rewrite_expanded_mesh_record([u32::MAX, 1, 1], 768, 100, 65535, false, true),
             ([0, 0, 0, 0], [0, 0, 0, 0])
         );
+        assert_eq!(
+            (EXPANDED_MESH_INDIRECT_RESET | EXPANDED_MESH_INDIRECT_ALLOC)
+                & (CORNER_MESH_NO_BUDGET
+                    | EXPANDED_MESH_INDIRECT
+                    | CORNER_MESH_EXPAND
+                    | ONE_DIM_MESH
+                    | MESH_1D_ZERO_YZ
+                    | IN_PARTS
+                    | RECT_EXPAND_DRAW
+                    | RECT_EXPAND_INDEXED
+                    | 8
+                    | 1),
+            0
+        );
+        assert_eq!(clamp_dst_bytes(EXPANDED_MESH_INDIRECT_RESET, 12, 1), Some(64));
+        assert_eq!(clamp_dst_bytes(EXPANDED_MESH_INDIRECT_ALLOC, 12, 1), Some(64));
+        assert!(!clamp_uses_budget(EXPANDED_MESH_INDIRECT_RESET));
+        assert!(!clamp_uses_budget(EXPANDED_MESH_INDIRECT_ALLOC));
+        let b_packed = pack_expanded_mesh_batch_arg(768, 64).expect("batch pack");
+        assert_eq!(b_packed & 0xFFF, 768);
+        assert_eq!(b_packed >> 12, 64);
+        assert_eq!(pack_expanded_mesh_batch_arg(0, 64), None);
+        assert_eq!(pack_expanded_mesh_batch_arg(4096, 64), None);
+        assert_eq!(pack_expanded_mesh_batch_arg(768, 0), None);
+        assert_eq!(pack_expanded_mesh_batch_arg(768, 1 << 20), None);
+        // Reset (draw #0) initializes cursor = 10 * 64 = 640 and places at records_base_va.
+        let base = 0x0000_0001_FFFF_FE00u64; // straddles 4 GiB carry within 2 blocks
+        let (d0, v0, c0, ov0) = rewrite_expanded_mesh_batch_record(
+            [10, 0, 0],
+            true,
+            base,
+            1000,
+            768,
+            64,
+            65535,
+            true,
+            true,
+            999,
+            7,
+        );
+        assert_eq!((c0, ov0), (640, 0));
+        assert_eq!(d0, [0xFFFF_FE00, 1, 10, 1, 1, 0, 0, 0]);
+        assert_eq!(v0, [0xFFFF_FE00, 1, 768, 10, 0, 0, 0, 0]);
+        // Alloc (draw #1) advances past 4 GiB boundary with exact carry into va_hi.
+        let (d1, v1, c1, ov1) = rewrite_expanded_mesh_batch_record(
+            [5, 1, 1],
+            true,
+            base,
+            1000,
+            768,
+            64,
+            65535,
+            true,
+            false,
+            c0,
+            ov0,
+        );
+        assert_eq!((c1, ov1), (960, 0));
+        let exp1 = base + 640 * 256;
+        assert_eq!(d1, [exp1 as u32, (exp1 >> 32) as u32, 5, 1, 1, 0, 0, 0]);
+        assert_eq!(v1, [exp1 as u32, (exp1 >> 32) as u32, 768, 5, 0, 0, 0, 0]);
+        // Alloc (draw #2) exceeding remaining 40 blocks clips cleanly with valid base VA & ov=1.
+        let (d2, v2, c2, ov2) = rewrite_expanded_mesh_batch_record(
+            [1, 1, 1],
+            true,
+            base,
+            1000,
+            768,
+            64,
+            65535,
+            true,
+            false,
+            c1,
+            ov1,
+        );
+        assert_eq!((c2, ov2), (960, 1));
+        assert_eq!(d2, [base as u32, (base >> 32) as u32, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(v2, [base as u32, (base >> 32) as u32, 0, 0, 0, 0, 0, 0]);
+        // Reset with inactive count still zeros cursor and keeps base VA non-null.
+        let (d3, v3, c3, ov3) = rewrite_expanded_mesh_batch_record(
+            [5, 1, 1],
+            false,
+            base,
+            1000,
+            768,
+            64,
+            65535,
+            true,
+            true,
+            500,
+            3,
+        );
+        assert_eq!((c3, ov3), (0, 0));
+        assert_eq!(d3[2..5], [0, 0, 0]);
+        assert_eq!(v3[2..4], [0, 0]);
+        // HLSL invariant check for batched indirect cursor block.
+        let b_start = SOURCE
+            .find("if ((has_count & 6144u) != 0u)")
+            .expect("batched expanded indirect block");
+        let b_end = SOURCE[b_start..]
+            .find("return;\r\n    }\r\n    bool split")
+            .or_else(|| SOURCE[b_start..].find("return;\n    }\n    bool split"))
+            .expect("batched expanded indirect end");
+        let b_block = &SOURCE[b_start..b_start + b_end];
+        assert!(b_block.contains("InterlockedCompareExchange(budget[0]"));
+        assert!(b_block.contains("cap_blocks / bpg"));
+        assert!(b_block.contains("InterlockedAdd(budget[1], 1u"));
+        assert!(b_block.contains("if (id.x == 0u)"));
         assert_eq!(rewrite_corner_mesh_record([32, 1, 1], 384, 65_535, false, true), [384, 32, 0, 0]);
         assert_eq!(rewrite_corner_mesh_record([32, 0, 0], 384, 65_535, false, true), [384, 32, 0, 0]);
         assert_eq!(rewrite_corner_mesh_record([32, 0, 1], 384, 65_535, false, false), [0, 0, 0, 0]);
