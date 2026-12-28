@@ -5126,11 +5126,117 @@ pub(crate) enum PreludeCmd {
         sub: [u32; 6],
         poison: bool,
     },
+    TwinUavs(Vec<std::sync::Arc<crate::resource::Twin>>),
+    TwinAliases(Vec<std::sync::Arc<crate::resource::Twin>>),
+}
+
+/// Emits Enhanced `NO_ACCESS/UNDEFINED -> UAV/UAV` barriers flushing prior
+/// aliased sibling writes in `poolheap`'s twin heap (caller keeps `twins` live
+/// until the GPU fence completes).
+pub(crate) fn record_twin_aliases(
+    list7: &ID3D12GraphicsCommandList7,
+    twins: &[std::sync::Arc<crate::resource::Twin>],
+) {
+    if twins.is_empty() {
+        return;
+    }
+    // SAFETY: valid open command list.
+    let list_type = unsafe { list7.GetType() };
+    let rt_bit = if crate::rt::active() { SYNC_RAYTRACING } else { 0 };
+    // Depth twins in `poolheap`'s `twin_heap` are strictly `ALLOW_UNORDERED_ACCESS`
+    // colour UAV textures (never RT/DSV). D3D12 Enhanced Barriers (`id=1331`)
+    // require `SyncBefore = SYNC_ALL` (or `NONE`/`SPLIT`) whenever
+    // `AccessBefore == ACCESS_NO_ACCESS`, while `SyncAfter` narrows safely
+    // to `ALL_SHADING | CLEAR_UAV [| RT]` paired with `ACCESS_UNORDERED_ACCESS`.
+    let sync_after_u32 = queue_safe_sync(SYNC_ALL_SHADING | SYNC_CLEAR_UAV | rt_bit, list_type);
+    let sync_after = D3D12_BARRIER_SYNC(sync_after_u32 as i32);
+    let mut barriers = Vec::with_capacity(twins.len());
+    for twin in twins {
+        barriers.push(D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: sync_after,
+            AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
+            LayoutAfter: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            // SAFETY: borrowed pointer; caller keeps `Arc<Twin>` live until fence retirement.
+            pResource: unsafe { std::mem::transmute_copy(&twin.colour.texture) },
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                NumMipLevels: 0,
+                FirstArraySlice: 0,
+                NumArraySlices: 0,
+                FirstPlane: 0,
+                NumPlanes: 0,
+            },
+            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        });
+    }
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_TEXTURE,
+        NumBarriers: barriers.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: barriers.as_ptr() },
+    };
+    note_cbv_write_barrier();
+    // SAFETY: open command list and live placed resources kept by caller.
+    unsafe { list7.Barrier(&[group]) };
+}
+
+/// Emits resource-scoped Enhanced `UAV -> UAV` barriers on depth twins' `colour`
+/// (and optional `plane`) textures (caller keeps `twins` live until fence retirement).
+pub(crate) fn record_twin_uavs(
+    list7: &ID3D12GraphicsCommandList7,
+    twins: &[std::sync::Arc<crate::resource::Twin>],
+) {
+    if twins.is_empty() {
+        return;
+    }
+    // SAFETY: valid open command list.
+    let list_type = unsafe { list7.GetType() };
+    let sync_u32 = queue_safe_sync(SYNC_ALL_SHADING | SYNC_CLEAR_UAV, list_type);
+    let sync = D3D12_BARRIER_SYNC(sync_u32 as i32);
+    let mut barriers = Vec::with_capacity(twins.len() * 2);
+    let push_tex = |out: &mut Vec<D3D12_TEXTURE_BARRIER>, res: &ID3D12Resource| {
+        out.push(D3D12_TEXTURE_BARRIER {
+            SyncBefore: sync,
+            SyncAfter: sync,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            LayoutBefore: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            LayoutAfter: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            // SAFETY: borrowed pointer; caller keeps `Arc<Twin>` live until fence retirement.
+            pResource: unsafe { std::mem::transmute_copy(res) },
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                NumMipLevels: 0,
+                FirstArraySlice: 0,
+                NumArraySlices: 0,
+                FirstPlane: 0,
+                NumPlanes: 0,
+            },
+            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        });
+    };
+    for twin in twins {
+        push_tex(&mut barriers, &twin.colour.texture);
+        if let Some(plane) = twin.plane() {
+            push_tex(&mut barriers, &plane.texture);
+        }
+    }
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_TEXTURE,
+        NumBarriers: barriers.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: barriers.as_ptr() },
+    };
+    note_cbv_write_barrier();
+    // SAFETY: open command list and live resources in `UNORDERED_ACCESS` kept by caller.
+    unsafe { list7.Barrier(&[group]) };
 }
 
 /// Replays virtualized barrier-list side effects onto an already-open `DIRECT`
 /// `SmallCmd` command list (100% thread-safe: only touches pre-baked RTV CPU
-/// handles, `copy_zero_info`, and permanent zero/poison resources).
+/// handles, `copy_zero_info`, permanent zero/poison resources, and live `Arc<Twin>`
+/// handles retained on `ResolvedPendingBarriers::held_twins`).
 pub(crate) fn record_prelude_cmds(
     list: &ID3D12GraphicsCommandList,
     list7: &ID3D12GraphicsCommandList7,
@@ -5151,6 +5257,8 @@ pub(crate) fn record_prelude_cmds(
                     copy_zeros_on(list7, tex, *sub, src);
                 }
             }
+            PreludeCmd::TwinUavs(twins) => record_twin_uavs(list7, twins),
+            PreludeCmd::TwinAliases(twins) => record_twin_aliases(list7, twins),
         }
     }
 }
@@ -9710,7 +9818,9 @@ pub(crate) struct ResolvedPendingBarriers {
     pub(crate) entries: Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, u32)>,
     pub(crate) named: Vec<(std::sync::Arc<crate::resource::HostTexture>, bool)>,
     pub(crate) held_copies: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    pub(crate) held_twins: Vec<std::sync::Arc<crate::resource::Twin>>,
     pub(crate) discard_events: Vec<graph::DiscardEvent>,
+    pub(crate) readback_hold: Option<(std::sync::Arc<crate::copyback::buffers::Held>, bool)>,
     /// Exact fence-group watermark (`ends.len() + 1`) assigned during `Host::submit`.
     pub(crate) group_slot: std::sync::atomic::AtomicU64,
 }
@@ -9725,6 +9835,7 @@ struct VirtualBarrierState {
     named: Vec<(std::sync::Arc<crate::resource::HostTexture>, bool)>,
     named_idx: crate::host::FastMap<usize, usize>,
     held_copies: VirtualHeldCopies,
+    held_twins: Vec<std::sync::Arc<crate::resource::Twin>>,
     discard_events: Vec<graph::DiscardEvent>,
     side_effects: Vec<PreludeCmd>,
 }
@@ -9741,6 +9852,7 @@ impl VirtualBarrierState {
             named: Vec::new(),
             named_idx: crate::host::FastMap::default(),
             held_copies: VirtualHeldCopies::new(),
+            held_twins: Vec::new(),
             discard_events: Vec::new(),
             side_effects: Vec::new(),
         }
@@ -10192,14 +10304,15 @@ fn resolve_title_groups_virtual(
             }
             return true;
         }
-        let needs_twin_or_forget = read.has_cold
-            && !(read.twins.is_empty()
-                && read.twin_aliases.is_empty()
-                && read.twin_uavs.is_empty()
-                && read.forget.is_empty());
+        // Only `read.twins` (`twin_in`/`twin_out`) requires a native `HostList`:
+        // `read.forget` is a pure no-op on a fresh list whenever `twins` is empty
+        // (`has_twin_kept` starts false and only `twin_in` ever sets it true),
+        // while `twin_uavs` / `twin_aliases` record directly via `PreludeCmd` with
+        // `Arc<Twin>` retained on `ResolvedPendingBarriers::held_twins`.
+        let needs_twins = read.has_cold && !read.twins.is_empty();
         let non_prebaked_clear =
             read.has_cold && !virtual_clears_all_prebaked(&read.copies, &read.aliased_clears);
-        if needs_twin_or_forget || non_prebaked_clear {
+        if needs_twins || non_prebaked_clear {
             if crate::hitch::enabled() {
                 use std::sync::atomic::Ordering::Relaxed;
                 if !read.twins.is_empty() { VIRT_FAIL_REASONS[0].fetch_add(1, Relaxed); }
@@ -10227,14 +10340,20 @@ fn resolve_title_groups_virtual(
                 }
             }
         }
-        let (do_clears, do_copies) = if read.has_cold {
-            (!read.aliased_clears.is_empty(), !read.aliased_copies.is_empty())
+        let (do_clears, do_copies, do_twin_uavs, do_twin_aliases) = if read.has_cold {
+            (
+                !read.aliased_clears.is_empty(),
+                !read.aliased_copies.is_empty(),
+                !read.twin_uavs.is_empty(),
+                !read.twin_aliases.is_empty(),
+            )
         } else {
-            (false, false)
+            (false, false, false, false)
         };
         let do_zeros = do_clears | do_copies;
         let has_birth_discards = read.has_cold && !read.birth_discards.is_empty();
         let has_side_effects = do_zeros | has_birth_discards;
+        let has_any_side_effects = has_side_effects | do_twin_uavs | do_twin_aliases;
         let s3_l2_flush = do_clears & s3_l2_flush_enabled();
         if s3_l2_flush {
             prior_in_list_states_from_entries(
@@ -10371,7 +10490,7 @@ fn resolve_title_groups_virtual(
                 state.held_copies.push(shadow);
             }
         }
-        let pure_global = ((read.buffers.len() | read.textures.len()) == 0) & (!has_side_effects);
+        let pure_global = ((read.buffers.len() | read.textures.len()) == 0) & (!has_any_side_effects);
         if pure_global && (bflags & BF_DEDUP_GLOBAL) != 0 && !read.kept.is_empty() {
             if let Some(prev) = state.last_global {
                 read.kept.retain(|&g| !global_subsumed_by(g, prev));
@@ -10384,6 +10503,15 @@ fn resolve_title_groups_virtual(
                 &read.tex_res_spans,
             );
         }
+        if do_twin_uavs {
+            // Matches `apply_side_effects_before`: twin UAV barriers precede this batch's barriers.
+            state.flush_arena_to_side_effects();
+            let twins = std::mem::take(&mut read.twin_uavs);
+            for t in &twins {
+                state.held_twins.push(std::sync::Arc::clone(t));
+            }
+            state.side_effects.push(PreludeCmd::TwinUavs(twins));
+        }
         let empty = (read.kept.len() | read.buffers.len() | read.textures.len()) == 0;
         if !empty {
             if graph_on && has_side_effects && read.textures.len() > 1 {
@@ -10394,9 +10522,19 @@ fn resolve_title_groups_virtual(
                 state.last_global = Some(read.kept[0]);
             }
         }
-        if has_side_effects {
+        if has_side_effects || do_twin_aliases {
             state.flush_arena_to_side_effects();
-            push_virt_side_effects(state, read, do_clears);
+            if has_side_effects {
+                push_virt_side_effects(state, read, do_clears);
+            }
+            if do_twin_aliases {
+                // Matches post-barrier order right after aliased clears/discards/zero copies.
+                let twins = std::mem::take(&mut read.twin_aliases);
+                for t in &twins {
+                    state.held_twins.push(std::sync::Arc::clone(t));
+                }
+                state.side_effects.push(PreludeCmd::TwinAliases(twins));
+            }
         }
         if dag_elide_on && read.has_cold && !read.aliased_discard_acqs.is_empty() {
             graph::append_acquire_discard_events(
@@ -10471,7 +10609,9 @@ pub(crate) fn resolve_pending_barriers(
             entries: state.entries,
             named: state.named,
             held_copies: state.held_copies.copies,
+            held_twins: state.held_twins,
             discard_events: state.discard_events,
+            readback_hold: None,
             group_slot: std::sync::atomic::AtomicU64::new(0),
         },
         batches,

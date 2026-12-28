@@ -1364,6 +1364,16 @@ impl Detached {
         matches!(self.inner, DetachedHost::ResolvedBarriers(_))
     }
 
+    #[inline(always)]
+    pub(crate) fn has_readback_hold(&self) -> bool {
+        match &self.inner {
+            DetachedHost::Barriers(pb) => pb.readback_hold.is_some(),
+            DetachedHost::Pending(p) => p.readback_hold.is_some(),
+            DetachedHost::ResolvedBarriers(rb) => rb.readback_hold.is_some(),
+            DetachedHost::Ready(h) => h.readbacks_held().is_some(),
+        }
+    }
+
     /// Resolves a virtualized barrier-only list into layout/`Touch` metadata
     /// (retained on `Detached`) plus prelude `Batch`es (returned to `Host::submit`)
     /// without opening or closing a native D3D12 list. Returns `None` if a real
@@ -1375,10 +1385,6 @@ impl Detached {
         let DetachedHost::Barriers(ref pb) = self.inner else {
             return None;
         };
-        if pb.readback_hold.is_some() {
-            crate::barriers::note_mat_reason(6);
-            return None;
-        }
         let prof = crate::hitch::enabled();
         let t0 = prof.then(std::time::Instant::now);
         let Some((resolved, batches, side_effects)) =
@@ -1397,6 +1403,9 @@ impl Detached {
             DetachedHost::ResolvedBarriers(Box::new(resolved)),
         );
         if let DetachedHost::Barriers(pb) = old {
+            if let DetachedHost::ResolvedBarriers(ref mut rb) = self.inner {
+                rb.readback_hold = pb.readback_hold;
+            }
             keep_pending_barriers(pb.pending);
         }
         Some((batches, side_effects))

@@ -28885,6 +28885,10 @@ impl Host {
                     dup_barriers.insert(i);
                 }
             }
+            let has_host_list = order
+                .iter()
+                .any(|&i| !lists[i].is_barriers() && !lists[i].is_resolved_barriers());
+            let mut reserved_rb_host = false;
             let mut v_batches: Vec<Vec<crate::barriers::Batch>> = Vec::new();
             let mut v_side_effects: Vec<Vec<crate::barriers::PreludeCmd>> = Vec::new();
             let mut v_slots: Vec<(usize, usize)> = Vec::new();
@@ -28892,11 +28896,15 @@ impl Host {
             let mut kept_order: Vec<usize> = Vec::with_capacity(order.len());
             for &i in &order {
                 if lists[i].is_barriers() {
+                    let force_rb_host = !has_host_list && !reserved_rb_host && lists[i].has_readback_hold();
                     if !allow_virtual || dup_barriers.contains(&i) {
                         crate::barriers::note_mat_reason(if !allow_virtual { 5 } else { 7 });
+                    } else if force_rb_host {
+                        crate::barriers::note_mat_reason(6);
                     }
                     if allow_virtual
                         && !dup_barriers.contains(&i)
+                        && !force_rb_host
                         && let Some((batches, side_effects)) = lists[i].try_resolve_barriers()
                     {
                         v_slots.push((run_pos, i));
@@ -28904,6 +28912,9 @@ impl Host {
                         v_side_effects.push(side_effects);
                         kept_order.push(i);
                     } else if lists[i].materialize_barriers() {
+                        if force_rb_host {
+                            reserved_rb_host = true;
+                        }
                         kept_order.push(i);
                         run_pos += 1;
                     }
@@ -30656,7 +30667,7 @@ impl Host {
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
         if !own {
-            crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail);
+            crate::copyback::behind(self, runs, vb_meta, this_submission, &mut noted.moves, &mut tail);
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
@@ -34228,54 +34239,11 @@ impl HostList {
         if twins.is_empty() {
             return;
         }
-        // SAFETY: valid open command list.
-        let list_type = unsafe { self.list7.GetType() };
-        let rt_bit = if crate::rt::active() { crate::barriers::SYNC_RAYTRACING } else { 0 };
-        // Depth twins in `poolheap`'s `twin_heap` are strictly `ALLOW_UNORDERED_ACCESS`
-        // colour UAV textures (never RT/DSV). D3D12 Enhanced Barriers (`id=1331`)
-        // require `SyncBefore = SYNC_ALL` (or `NONE`/`SPLIT`) whenever
-        // `AccessBefore == ACCESS_NO_ACCESS`, while `SyncAfter` narrows safely
-        // to `ALL_SHADING | CLEAR_UAV [| RT]` paired with `ACCESS_UNORDERED_ACCESS`.
-        let sync_before = D3D12_BARRIER_SYNC_ALL;
-        let sync_after_u32 = crate::barriers::queue_safe_sync(
-            crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_CLEAR_UAV | rt_bit,
-            list_type,
-        );
-        let sync_after = D3D12_BARRIER_SYNC(sync_after_u32 as i32);
         for twin in twins {
             self.holds_twin(twin);
         }
         self.mark_gpu_barrier_work();
-        let mut barriers = Vec::with_capacity(twins.len());
-        for twin in twins {
-            barriers.push(D3D12_TEXTURE_BARRIER {
-                SyncBefore: sync_before,
-                SyncAfter: sync_after,
-                AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
-                AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
-                LayoutAfter: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
-                // SAFETY: borrowed pointer; `self.holds_twin` keeps it live until list reset.
-                pResource: unsafe { std::mem::transmute_copy(&twin.colour.texture) },
-                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
-                    IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    NumMipLevels: 0,
-                    FirstArraySlice: 0,
-                    NumArraySlices: 0,
-                    FirstPlane: 0,
-                    NumPlanes: 0,
-                },
-                Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
-            });
-        }
-        let group = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_TEXTURE,
-            NumBarriers: barriers.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: barriers.as_ptr() },
-        };
-        crate::barriers::note_cbv_write_barrier();
-        // SAFETY: open command list and live placed resources held by `self.twins`.
-        unsafe { self.list7.Barrier(&[group]) };
+        crate::barriers::record_twin_aliases(&self.list7, twins);
     }
 
     /// V2 Loop 2A (`LARP_SCOPED_TWIN_BARRIER`): emits resource-scoped Enhanced
@@ -34286,55 +34254,11 @@ impl HostList {
         if twins.is_empty() {
             return;
         }
-        // SAFETY: valid open command list.
-        let list_type = unsafe { self.list7.GetType() };
-        let sync_u32 = crate::barriers::queue_safe_sync(
-            crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_CLEAR_UAV,
-            list_type,
-        );
-        let sync = D3D12_BARRIER_SYNC(sync_u32 as i32);
         for twin in twins {
             self.holds_twin(twin);
         }
         self.mark_gpu_barrier_work();
-        {
-            let mut barriers = Vec::with_capacity(twins.len() * 2);
-            let push_tex = |out: &mut Vec<D3D12_TEXTURE_BARRIER>, res: &ID3D12Resource| {
-                out.push(D3D12_TEXTURE_BARRIER {
-                    SyncBefore: sync,
-                    SyncAfter: sync,
-                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                    AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                    LayoutBefore: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
-                    LayoutAfter: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
-                    // SAFETY: borrowed pointer; `self.holds_twin` keeps it live until list reset.
-                    pResource: unsafe { std::mem::transmute_copy(res) },
-                    Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
-                        IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        NumMipLevels: 0,
-                        FirstArraySlice: 0,
-                        NumArraySlices: 0,
-                        FirstPlane: 0,
-                        NumPlanes: 0,
-                    },
-                    Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
-                });
-            };
-            for twin in twins {
-                push_tex(&mut barriers, &twin.colour.texture);
-                if let Some(plane) = twin.plane() {
-                    push_tex(&mut barriers, &plane.texture);
-                }
-            }
-            let group = D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_TEXTURE,
-                NumBarriers: barriers.len() as u32,
-                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: barriers.as_ptr() },
-            };
-            crate::barriers::note_cbv_write_barrier();
-            // SAFETY: open command list and live resources in `UNORDERED_ACCESS` held by `self.twins`.
-            unsafe { self.list7.Barrier(&[group]) };
-        }
+        crate::barriers::record_twin_uavs(&self.list7, twins);
     }
 
     /// `W9C+-1` (`LARP_TWIN_KEEP`): invalidates kept twin state when `copy`
