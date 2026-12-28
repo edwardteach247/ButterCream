@@ -4417,15 +4417,6 @@ fn find_direct_constant(
         .or_else(|| plan.direct.iter().find(|d| d.root_slot == slot))
 }
 
-#[inline(always)]
-fn direct_bytes(view: &View, end: u32) -> Option<(u64, u32)> {
-    match view {
-        View::Constant(address, size) => Some((*address, *size)),
-        _ => crate::descriptor::host::buffer_range(view)
-            .map(|(address, len)| (address, len.min(u64::from(end)) as u32)),
-    }
-}
-
 fn direct_buffer_plan(
     left: u64,
     len: u64,
@@ -4519,6 +4510,13 @@ const DIRECT_SETS: usize = DIRECT_SLOTS / 2;
 const DIRECT_HANDLE_SETS: usize = DIRECT_HANDLE_SLOTS / 2;
 const DIRECT_HANDLE_GEN_LIMIT: u32 = 1u32 << 31;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandleProbe {
+    MruMatched,
+    SetPrefetched(usize),
+    Uninit,
+}
+
 impl DirectMemo {
     #[inline]
     fn get(&mut self, list: (u64, u64), key: (u64, u32, u32)) -> Option<Option<u64>> {
@@ -4584,28 +4582,29 @@ impl DirectMemo {
     }
 
     #[inline(always)]
-    fn prefetch_handle_miss_set(&self, slot_va: u64, end_flags: u32) -> Option<usize> {
-        if !self.handle_slots.is_empty()
-            && (self.handle_mru.slot_va != slot_va || self.handle_mru.end_flags != end_flags)
-        {
+    fn prefetch_handle_miss_probe(&self, slot_va: u64, end_flags: u32) -> HandleProbe {
+        if self.handle_mru.slot_va == slot_va && self.handle_mru.end_flags == end_flags {
+            return HandleProbe::MruMatched;
+        }
+        if !self.handle_slots.is_empty() {
             let set = Self::handle_set(slot_va, end_flags);
             if let Some(s) = self.handle_slots.get(set) {
                 prefetch_t0(s);
             }
-            Some(set)
+            HandleProbe::SetPrefetched(set)
         } else {
-            None
+            HandleProbe::Uninit
         }
     }
 
     #[inline(always)]
     fn prefetch_handle_miss(&self, slot_va: u64, end_flags: u32) {
-        let _ = self.prefetch_handle_miss_set(slot_va, end_flags);
+        let _ = self.prefetch_handle_miss_probe(slot_va, end_flags);
     }
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn get_handle_with_set(
+    fn get_handle_with_probe(
         &mut self,
         list: (u64, u64),
         heap: u64,
@@ -4613,7 +4612,7 @@ impl DirectMemo {
         end_flags: u32,
         rec_i: u32,
         rec_gen: u32,
-        known_set: Option<usize>,
+        probe: HandleProbe,
     ) -> Result<Option<u64>, usize> {
         if self.handle_list != list || self.handle_heap != heap || self.handle_gen == 0 {
             self.handle_list = list;
@@ -4621,20 +4620,25 @@ impl DirectMemo {
             if !self.handle_slots.is_empty() || self.handle_gen == 0 {
                 self.advance_handle_gen();
             }
-            return Err(known_set.unwrap_or_else(|| Self::handle_set(slot_va, end_flags)));
+            let set = match probe {
+                HandleProbe::SetPrefetched(set) => set,
+                HandleProbe::MruMatched | HandleProbe::Uninit => Self::handle_set(slot_va, end_flags),
+            };
+            return Err(set);
         }
         let rec_key = (u64::from(rec_gen) << 32) | u64::from(rec_i);
         let want = self.handle_gen << 1;
-        if known_set.is_none()
-            && (self.handle_mru.tag & !1) == want
-            && self.handle_mru.slot_va == slot_va
-            && self.handle_mru.end_flags == end_flags
-            && self.handle_mru.rec_key == rec_key
-        {
-            let ans = self.handle_mru.answer;
-            return Ok((ans != DirectSlot::NONE).then_some(ans));
-        }
-        let set = known_set.unwrap_or_else(|| Self::handle_set(slot_va, end_flags));
+        let set = match probe {
+            HandleProbe::MruMatched => {
+                if (self.handle_mru.tag & !1) == want && self.handle_mru.rec_key == rec_key {
+                    let ans = self.handle_mru.answer;
+                    return Ok((ans != DirectSlot::NONE).then_some(ans));
+                }
+                Self::handle_set(slot_va, end_flags)
+            }
+            HandleProbe::SetPrefetched(set) => set,
+            HandleProbe::Uninit => return Err(Self::handle_set(slot_va, end_flags)),
+        };
         let Some(slot_set) = self.handle_slots.get_mut(set) else {
             return Err(set);
         };
@@ -4673,7 +4677,14 @@ impl DirectMemo {
         rec_i: u32,
         rec_gen: u32,
     ) -> Option<Option<u64>> {
-        self.get_handle_with_set(list, heap, slot_va, end_flags, rec_i, rec_gen, None).ok()
+        let probe = if self.handle_mru.slot_va == slot_va && self.handle_mru.end_flags == end_flags {
+            HandleProbe::MruMatched
+        } else if !self.handle_slots.is_empty() {
+            HandleProbe::SetPrefetched(Self::handle_set(slot_va, end_flags))
+        } else {
+            HandleProbe::Uninit
+        };
+        self.get_handle_with_probe(list, heap, slot_va, end_flags, rec_i, rec_gen, probe).ok()
     }
 
     #[cold]
@@ -8332,6 +8343,23 @@ impl State {
         Some((heap_key, table + u64::from(d.entry) * 32))
     }
 
+    #[inline(always)]
+    fn resolve_non_constant_direct(
+        end: u32,
+        host_enabled: bool,
+        buffer_range_fn: impl FnOnce() -> Option<(u64, u64)>,
+        try_host_fn: impl FnOnce(u64, u64, u32) -> Option<(Option<u64>, bool)>,
+    ) -> Option<Result<(u64, u32), (Option<u64>, bool)>> {
+        let (address, len) = buffer_range_fn()?;
+        let size = len.min(u64::from(end)) as u32;
+        if host_enabled
+            && let Some(hit) = try_host_fn(address, len, size)
+        {
+            return Some(Err(hit));
+        }
+        Some(Ok((address, size)))
+    }
+
     fn direct_constants_cached(
         &mut self,
         list: &HostList,
@@ -8342,17 +8370,17 @@ impl State {
     ) -> Option<u64> {
         let (heap_key, slot_va) = self.direct_slot_va(compute, d, heap_bounds)?;
         let end_flags = d.end | if cbv { DIRECT_CBV_KEY } else { 0 };
-        let prefetched_set = self.direct.prefetch_handle_miss_set(slot_va, end_flags);
+        let probe = self.direct.prefetch_handle_miss_probe(slot_va, end_flags);
         let (rec_i, rec_gen) = crate::descriptor::view_head(slot_va)?;
         let refresh_key = list.refresh_key();
-        let set = match self.direct.get_handle_with_set(
+        let set = match self.direct.get_handle_with_probe(
             refresh_key,
             heap_key as u64,
             slot_va,
             end_flags,
             rec_i,
             rec_gen,
-            prefetched_set,
+            probe,
         ) {
             Ok(gpu) => return gpu,
             Err(set) => set,
@@ -8365,16 +8393,33 @@ impl State {
                 match &view {
                     &View::Constant(address, size) => (true, (address, size)),
                     view => {
-                        if direct_buffers_host()
-                            && let Some((gpu, keep)) = self.direct_buffer_view(list, d, view, cbv)
-                        {
-                            if keep {
-                                self.direct
-                                    .put_handle_in_set(slot_va, end_flags, set, rec_i, rec_gen, gpu);
+                        match Self::resolve_non_constant_direct(
+                            d.end,
+                            direct_buffers_host(),
+                            || crate::descriptor::host::buffer_range(view),
+                            |address, len, size| {
+                                self.direct_buffer_view_range(
+                                    list,
+                                    refresh_key,
+                                    d.end,
+                                    view,
+                                    address,
+                                    len,
+                                    size,
+                                    cbv,
+                                )
+                            },
+                        )? {
+                            Ok(range) => (false, range),
+                            Err((gpu, keep)) => {
+                                if keep {
+                                    self.direct.put_handle_in_set(
+                                        slot_va, end_flags, set, rec_i, rec_gen, gpu,
+                                    );
+                                }
+                                return gpu;
                             }
-                            return gpu;
                         }
-                        (false, direct_bytes(view, d.end)?)
                     }
                 }
             };
@@ -8431,21 +8476,23 @@ impl State {
         gpu
     }
 
-    fn direct_buffer_view(
+    #[allow(clippy::too_many_arguments)]
+    fn direct_buffer_view_range(
         &mut self,
         list: &HostList,
-        d: larp_shader::emit::DirectConstant,
+        refresh_key: (u64, u64),
+        end: u32,
         view: &View,
+        address: u64,
+        len: u64,
+        size: u32,
         cbv: bool,
     ) -> Option<(Option<u64>, bool)> {
-        let (address, len) = crate::descriptor::host::buffer_range(view)?;
         if address == 0 || len == 0 {
             return Some((None, true));
         }
-        let end = d.end;
-        let size = len.min(u64::from(end)) as u32;
         let key = (address, size, end | DIRECT_BUFFER_KEY | if cbv { DIRECT_CBV_KEY } else { 0 });
-        if let Some(gpu) = self.direct.get(list.refresh_key(), key) {
+        if let Some(gpu) = self.direct.get(refresh_key, key) {
             return Some((gpu, true));
         }
         let (copy, at, _) = crate::descriptor::host::buffer_copy(view)?;
@@ -12733,6 +12780,29 @@ impl State {
         Some((stood?, stood_placed))
     }
 
+    /// Checks staging-domain and count-based invalidation for a standing `Built`.
+    /// When both `lasts_mask` and `stage_domains` are `0` (all entries are
+    /// `Lasts::List` with no staged domain), skips touching CL2 `b.counts` and
+    /// `now` completely.
+    #[cfg(any(not(feature = "diagnostics"), test))]
+    #[inline(always)]
+    fn standing_invalidation_fresh(b: &Built, now: &Counts) -> bool {
+        let lm = b.lasts_mask;
+        let sd = b.stage_domains;
+        if (lm | sd) == 0 {
+            return true;
+        }
+        if sd != 0 && b.moved_stale(now.moved) {
+            return false;
+        }
+        if lm == 0 {
+            return true;
+        }
+        ((lm & LASTS_MASK_COUNTS) == 0
+            || (b.counts.buffers == now.buffers && b.counts.textures == now.textures))
+            && ((lm & LASTS_MASK_OPENING) == 0 || b.counts.objects == now.objects)
+    }
+
     #[inline(never)]
     fn stage_lists(
         &mut self,
@@ -12953,10 +13023,7 @@ impl State {
                     && b.heap == heap_key
                     && b.writes == writes
                     && (!pack_t252 || !b.has_dynamic_slots || b.shift_epoch == now_shift_epoch)
-                    && !b.moved_stale(now.moved)
-                    && ((b.lasts_mask & LASTS_MASK_COUNTS) == 0
-                        || (b.counts.buffers == now.buffers && b.counts.textures == now.textures))
-                    && ((b.lasts_mask & LASTS_MASK_OPENING) == 0 || b.counts.objects == now.objects);
+                    && Self::standing_invalidation_fresh(b, now);
                 if !core_standing {
                     fast_break = FastBreak::StandMiss { at, described, first, table, writes };
                     break;
@@ -12999,10 +13066,12 @@ impl State {
                         placed.slot,
                         (placed.offset * 8) as u32,
                     );
-                    made_dirty = true;
                 }
                 push_start(scratch_lists, ls_opt, &mut starts_buf, &mut starts_len, placed);
                 tp_idx += 1;
+            }
+            if made_inline_all && fast_hits != 0 {
+                made_dirty = true;
             }
         }
         let mut found_hits = fast_hits;
@@ -13744,6 +13813,105 @@ impl State {
         Some(())
     }
 
+    /// Computes `(dense_exact, reads_mask)` over `entries` in a single pass.
+    /// Uses a single-`u64` register fast path for `n_words <= 8` (and `<= 64`)
+    /// with a pigeonhole end check instead of a loop-carried duplicate dependency.
+    #[inline]
+    fn scan_entries_reads_dense(
+        entries: &[u32],
+        n_words: usize,
+        reads_single: bool,
+        reads_bits0: u64,
+        mut has_read: impl FnMut(u32) -> bool,
+    ) -> (bool, [u64; 2]) {
+        if n_words == 0 || n_words > table_reuse::MAX_REUSE_COUNT as usize {
+            return (false, [0; 2]);
+        }
+        if n_words <= 8 {
+            let mut seen0 = 0u64;
+            if reads_single {
+                for &e in entries {
+                    let ku = (e & crate::tablefill::INDEX) as usize;
+                    if ku < n_words {
+                        seen0 |= 1u64 << ku;
+                    }
+                }
+                let dense_ok = entries.len() == n_words && seen0 == ((1u64 << n_words) - 1);
+                return (dense_ok, [seen0 & reads_bits0, 0]);
+            }
+            let mut reads0 = 0u64;
+            for &e in entries {
+                let k = e & crate::tablefill::INDEX;
+                let ku = k as usize;
+                if ku < n_words {
+                    let bit = 1u64 << ku;
+                    seen0 |= bit;
+                    if has_read(k) {
+                        reads0 |= bit;
+                    }
+                }
+            }
+            let dense_ok = entries.len() == n_words && seen0 == ((1u64 << n_words) - 1);
+            return (dense_ok, [reads0, 0]);
+        }
+        if n_words <= 64 {
+            let mut seen0 = 0u64;
+            let target = u64::MAX >> (64 - n_words);
+            if reads_single {
+                for &e in entries {
+                    let ku = (e & crate::tablefill::INDEX) as usize;
+                    if ku < n_words {
+                        seen0 |= 1u64 << ku;
+                    }
+                }
+                let dense_ok = entries.len() == n_words && seen0 == target;
+                return (dense_ok, [seen0 & reads_bits0, 0]);
+            }
+            let mut reads0 = 0u64;
+            for &e in entries {
+                let k = e & crate::tablefill::INDEX;
+                let ku = k as usize;
+                if ku < n_words {
+                    let bit = 1u64 << ku;
+                    seen0 |= bit;
+                    if has_read(k) {
+                        reads0 |= bit;
+                    }
+                }
+            }
+            let dense_ok = entries.len() == n_words && seen0 == target;
+            return (dense_ok, [reads0, 0]);
+        }
+        let mut seen = [0u64; 2];
+        let mut reads_mask = [0u64; 2];
+        if reads_single {
+            for &e in entries {
+                let ku = (e & crate::tablefill::INDEX) as usize;
+                if ku < n_words {
+                    seen[ku >> 6] |= 1u64 << (ku & 63);
+                }
+            }
+            reads_mask[0] = seen[0] & reads_bits0;
+        } else {
+            for &e in entries {
+                let k = e & crate::tablefill::INDEX;
+                let ku = k as usize;
+                if ku < n_words {
+                    let w = ku >> 6;
+                    let bit = 1u64 << (ku & 63);
+                    seen[w] |= bit;
+                    if has_read(k) {
+                        reads_mask[w] |= bit;
+                    }
+                }
+            }
+        }
+        let dense_ok = entries.len() == n_words
+            && seen[0] == u64::MAX
+            && seen[1] == (u64::MAX >> (128 - n_words));
+        (dense_ok, reads_mask)
+    }
+
     #[inline(never)]
     fn stand_build_fresh(
         &mut self,
@@ -13757,7 +13925,9 @@ impl State {
         built.slot_mask = 0;
         built.stage_domains = 0;
         built.entries.clear();
-        built.clear_bytes();
+        if built.has_bytes {
+            built.clear_bytes();
+        }
         let count = tablefill::entries(req.described, &mut built.entries)?;
         let n_words = count.max(1) as usize;
         let title_null = ctx.host.title_null();
@@ -13773,44 +13943,14 @@ impl State {
         let mut reuse_dense_exact: Option<bool> = None;
         let reuse_key = if reuse_eligible {
             // Fold `entries_cover_dense_exact` into the `reads_mask` scan (0 extra passes on miss)
-            // and take a branchless bitmask path when `reads_single` is true.
-            let mut reads_mask = [0u64; 2];
-            let mut seen = [0u64; 2];
-            let mut dense_ok = built.entries.len() == n_words;
-            if reads_single {
-                let mut present0 = 0u64;
-                for &e in &built.entries {
-                    let ku = (e & tablefill::INDEX) as usize;
-                    if ku < n_words {
-                        let w = ku >> 6;
-                        let bit = 1u64 << (ku & 63);
-                        dense_ok &= (seen[w] & bit) == 0;
-                        seen[w] |= bit;
-                        if w == 0 {
-                            present0 |= bit;
-                        }
-                    } else {
-                        dense_ok = false;
-                    }
-                }
-                reads_mask[0] = present0 & reads_bits0;
-            } else {
-                for &e in &built.entries {
-                    let k = e & tablefill::INDEX;
-                    let ku = k as usize;
-                    if ku < n_words {
-                        let w = ku >> 6;
-                        let bit = 1u64 << (ku & 63);
-                        dense_ok &= (seen[w] & bit) == 0;
-                        seen[w] |= bit;
-                        if req.reads.has(k) {
-                            reads_mask[w] |= bit;
-                        }
-                    } else {
-                        dense_ok = false;
-                    }
-                }
-            }
+            // with a single-`u64` fast path for `count <= 8` / `<= 64`.
+            let (dense_ok, reads_mask) = Self::scan_entries_reads_dense(
+                &built.entries,
+                n_words,
+                reads_single,
+                reads_bits0,
+                |k| req.reads.has(k),
+            );
             reuse_dense_exact = Some(dense_ok);
             let ground = table_reuse::Ground {
                 part: self.part,
@@ -13992,9 +14132,11 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let prefetch_next_tls = ctx.staged_here && is_transient && all_in_heap;
         #[cfg(not(feature = "diagnostics"))]
+        let prefetch_req_table = !looked_reused && all_in_heap;
+        #[cfg(not(feature = "diagnostics"))]
         let mut prefetched_idx: usize = usize::MAX;
         #[cfg(not(feature = "diagnostics"))]
-        let mut prefetched_rec: RawRecord = RawRecord([0; 4]);
+        let mut prefetched_rec = std::mem::MaybeUninit::<[u64; 4]>::uninit();
         #[cfg(not(feature = "diagnostics"))]
         let mut prefetched_tls: Option<(crate::descriptor::stage::Quick, *const crate::descriptor::stage::Kept)> = None;
         // Hold one re-entrant `TableGuard` across the entry loop so inner
@@ -14004,8 +14146,15 @@ impl State {
         let _table_guard = (opt_on && n_entries > 0 && ctx.staged_here)
             .then(crate::descriptor::stage::TableGuard::enter_hoisted);
         for i in 0..n_entries {
-            if !looked_reused && i + 4 < n_entries {
-                // SAFETY: `i + 4 < n_entries == built.entries.len()`.
+            #[cfg(not(feature = "diagnostics"))]
+            if prefetch_req_table && i + 4 < n_entries {
+                // SAFETY: `i + 4 < n_entries == built.entries.len()` and `all_in_heap` guarantees `next_k < req.in_heap`.
+                let next_k = unsafe { (*entries_ptr.add(i + 4)) & tablefill::INDEX };
+                prefetch_t0((req.table + u64::from(next_k) * 32) as *const u8);
+            }
+            #[cfg(feature = "diagnostics")]
+            if !looked_reused && all_in_heap && i + 4 < n_entries {
+                // SAFETY: `i + 4 < n_entries == built.entries.len()` and `all_in_heap` guarantees `next_k < req.in_heap`.
                 let next_k = unsafe { (*entries_ptr.add(i + 4)) & tablefill::INDEX };
                 prefetch_t0((req.table + u64::from(next_k) * 32) as *const u8);
             }
@@ -14021,7 +14170,14 @@ impl State {
             let (record, pre_tls): ([u64; 4], Option<(crate::descriptor::stage::Quick, *const crate::descriptor::stage::Kept)>) =
                 if prefetched_idx == i {
                     prefetched_idx = usize::MAX;
-                    (prefetched_rec.0, prefetched_tls)
+                    let rec = if looked_reused {
+                        // SAFETY: `i < n_entries == built.records.len()`.
+                        unsafe { (*records_ptr.add(i)).0 }
+                    } else {
+                        // SAFETY: `prefetched_idx == i` is only reached after `prefetched_rec.write`.
+                        unsafe { prefetched_rec.assume_init() }
+                    };
+                    (rec, prefetched_tls)
                 } else if looked_reused {
                     // SAFETY: `i < n_entries == built.records.len()` and `built.records`
                     // holds the exact snapshot read by `table_reuse::prepare_with_prefetch`.
@@ -14256,7 +14412,9 @@ impl State {
                                         None
                                     };
                                     prefetched_idx = i + 1;
-                                    prefetched_rec = RawRecord(next_rec);
+                                    if !looked_reused {
+                                        prefetched_rec.write(next_rec);
+                                    }
                                     prefetched_tls = next_tls;
                                 }
                             }
@@ -20440,5 +20598,254 @@ mod w83_bind_cpu_tests {
         // Mismatched `first` returns `false` without mutating `mirror_epoch`.
         assert!(!built.mirror_fresh_advance(&ring, 104, overflow_epoch));
         assert_eq!(built.mirror_epoch.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn direct_memo_handle_probe_and_non_constant_single_lookup() {
+        let mut memo = DirectMemo::default();
+        let list = (10, 1);
+        let heap = 77;
+        // Uninit probe does not touch `handle_slots`, initializes list/heap/gen, and returns `Err`.
+        assert_eq!(memo.prefetch_handle_miss_probe(0x3000, 0x40), HandleProbe::Uninit);
+        assert!(memo.get_handle_with_probe(list, heap, 0x3000, 0x40, 1, 1, HandleProbe::Uninit).is_err());
+        assert!(memo.handle_slots.is_empty());
+
+        memo.put_handle(0x3000, 0x40, 1, 1, Some(0xAA00));
+        // Exact MRU match skips CL1 `handle_slots` and hits on matching `(list, heap, gen, rec_key)`.
+        assert_eq!(memo.prefetch_handle_miss_probe(0x3000, 0x40), HandleProbe::MruMatched);
+        assert_eq!(
+            memo.get_handle_with_probe(list, heap, 0x3000, 0x40, 1, 1, HandleProbe::MruMatched),
+            Ok(Some(0xAA00))
+        );
+        // Changed `rec_gen` invalidates MRU hit cleanly.
+        assert!(memo.get_handle_with_probe(list, heap, 0x3000, 0x40, 1, 2, HandleProbe::MruMatched).is_err());
+        // Different slot returns `SetPrefetched(set)` and hits/misses via the set table.
+        memo.put_handle(0x3020, 0x40, 2, 1, Some(0xBB00));
+        let p0 = memo.prefetch_handle_miss_probe(0x3000, 0x40);
+        assert!(matches!(p0, HandleProbe::SetPrefetched(_)));
+        assert_eq!(memo.get_handle_with_probe(list, heap, 0x3000, 0x40, 1, 1, p0), Ok(Some(0xAA00)));
+        // Stale list invalidates even an `MruMatched` probe.
+        assert_eq!(memo.prefetch_handle_miss_probe(0x3000, 0x40), HandleProbe::MruMatched);
+        assert!(memo.get_handle_with_probe((11, 1), heap, 0x3000, 0x40, 1, 1, HandleProbe::MruMatched).is_err());
+        // Stale heap invalidates even an `MruMatched` probe.
+        memo.put_handle(0x3000, 0x40, 1, 1, Some(0xAA00));
+        assert!(memo.get_handle_with_probe((11, 1), heap + 1, 0x3000, 0x40, 1, 1, HandleProbe::MruMatched).is_err());
+
+        // Non-constant direct view invokes `buffer_range` exactly once across all outcomes.
+        for host_on in [false, true] {
+            let mut range_calls = 0usize;
+            let res = State::resolve_non_constant_direct(
+                64,
+                host_on,
+                || {
+                    range_calls += 1;
+                    Some((0x5000, 128))
+                },
+                |_addr, _len, _size| None,
+            );
+            assert_eq!(range_calls, 1);
+            assert_eq!(res, Some(Ok((0x5000, 64))));
+        }
+        let mut range_calls = 0usize;
+        let hit = State::resolve_non_constant_direct(
+            64,
+            true,
+            || {
+                range_calls += 1;
+                Some((0x6000, 32))
+            },
+            |addr, len, size| {
+                assert_eq!((addr, len, size), (0x6000, 32, 32));
+                Some((Some(0xCC00), true))
+            },
+        );
+        assert_eq!(range_calls, 1);
+        assert_eq!(hit, Some(Err((Some(0xCC00), true))));
+
+        let mut range_calls = 0usize;
+        assert_eq!(
+            State::resolve_non_constant_direct(
+                64,
+                true,
+                || {
+                    range_calls += 1;
+                    None
+                },
+                |_, _, _| unreachable!("host path must not run when buffer_range is None"),
+            ),
+            None
+        );
+        assert_eq!(range_calls, 1);
+    }
+
+    #[test]
+    fn stage_lists_standing_invalidation_fresh_lasts_mask_and_domains() {
+        let now = Counts {
+            moved: [10, 20, 30],
+            buffers: 100,
+            textures: 200,
+            objects: 300,
+        };
+        let stale_counts = Counts {
+            moved: [999, 999, 999],
+            buffers: 999,
+            textures: 999,
+            objects: 999,
+        };
+        // `lasts_mask == 0 && stage_domains == 0`: always fresh even if all counts differ.
+        let b_clean = Built {
+            lasts_mask: 0,
+            stage_domains: 0,
+            counts: stale_counts,
+            ..Built::default()
+        };
+        assert!(State::standing_invalidation_fresh(&b_clean, &now));
+
+        // `lasts_mask == 0 && stage_domains != 0`: MUST still check `moved_stale`!
+        let b_staged_list = Built {
+            lasts_mask: 0,
+            stage_domains: crate::descriptor::stage::DOMAIN_TABLE,
+            counts: stale_counts,
+            ..Built::default()
+        };
+        assert!(!State::standing_invalidation_fresh(&b_staged_list, &now));
+        let b_staged_fresh = Built {
+            lasts_mask: 0,
+            stage_domains: crate::descriptor::stage::DOMAIN_TABLE,
+            counts: Counts { moved: [10, 999, 999], ..stale_counts },
+            ..Built::default()
+        };
+        assert!(State::standing_invalidation_fresh(&b_staged_fresh, &now));
+
+        // Non-zero `lasts_mask` checks only the requested count class(es).
+        let b_counts = Built {
+            lasts_mask: LASTS_MASK_COUNTS,
+            stage_domains: 0,
+            counts: Counts { buffers: 100, textures: 200, objects: 999, moved: [999; 3] },
+            ..Built::default()
+        };
+        assert!(State::standing_invalidation_fresh(&b_counts, &now));
+        let b_counts_stale = Built {
+            counts: Counts { buffers: 100, textures: 201, ..b_counts.counts },
+            ..b_counts
+        };
+        assert!(!State::standing_invalidation_fresh(&b_counts_stale, &now));
+
+        let b_open = Built {
+            lasts_mask: LASTS_MASK_OPENING,
+            stage_domains: 0,
+            counts: Counts { buffers: 999, textures: 999, objects: 300, moved: [999; 3] },
+            ..Built::default()
+        };
+        assert!(State::standing_invalidation_fresh(&b_open, &now));
+        let b_open_stale = Built {
+            counts: Counts { objects: 301, ..b_open.counts },
+            ..b_open
+        };
+        assert!(!State::standing_invalidation_fresh(&b_open_stale, &now));
+    }
+
+    #[test]
+    fn stand_build_scan_entries_reads_dense_small_mid_large() {
+        fn ref_scan(
+            entries: &[u32],
+            n_words: usize,
+            reads_single: bool,
+            reads_bits0: u64,
+            mut has_read: impl FnMut(u32) -> bool,
+        ) -> (bool, [u64; 2]) {
+            let mut reads_mask = [0u64; 2];
+            let mut seen = [0u64; 2];
+            let mut dense_ok = entries.len() == n_words;
+            if reads_single {
+                let mut present0 = 0u64;
+                for &e in entries {
+                    let ku = (e & crate::tablefill::INDEX) as usize;
+                    if ku < n_words {
+                        let w = ku >> 6;
+                        let bit = 1u64 << (ku & 63);
+                        dense_ok &= (seen[w] & bit) == 0;
+                        seen[w] |= bit;
+                        if w == 0 {
+                            present0 |= bit;
+                        }
+                    } else {
+                        dense_ok = false;
+                    }
+                }
+                reads_mask[0] = present0 & reads_bits0;
+            } else {
+                for &e in entries {
+                    let k = e & crate::tablefill::INDEX;
+                    let ku = k as usize;
+                    if ku < n_words {
+                        let w = ku >> 6;
+                        let bit = 1u64 << (ku & 63);
+                        dense_ok &= (seen[w] & bit) == 0;
+                        seen[w] |= bit;
+                        if has_read(k) {
+                            reads_mask[w] |= bit;
+                        }
+                    } else {
+                        dense_ok = false;
+                    }
+                }
+            }
+            (dense_ok, reads_mask)
+        }
+
+        let cases: &[(usize, Vec<u32>)] = &[
+            (1, vec![0]),
+            (4, vec![3, 1 | (1 << 16), 0, 2 | (2 << 16)]),
+            (4, vec![0, 0, 1, 2]),         // duplicate
+            (4, vec![0, 1, 2]),            // gap / short
+            (4, vec![0, 1, 2, 4]),         // out-of-range
+            (4, vec![0, 1, 2, 3, 4]),      // longer than n_words
+            (8, vec![7, 6, 5, 4, 3, 2, 1, 0]),
+            (9, (0..9u32).collect()),
+            (64, (0..64u32).rev().collect()),
+            (65, (0..65u32).collect()),
+            (128, (0..128u32).collect()),
+            (128, {
+                let mut v: Vec<u32> = (0..128u32).collect();
+                v[127] = 64; // duplicate in upper u64
+                v
+            }),
+        ];
+        for (n_words, entries) in cases {
+            for reads_single in [false, true] {
+                let bits0 = 0xA5A5_5A5A_00FF_0F0Fu64;
+                let got = State::scan_entries_reads_dense(
+                    entries,
+                    *n_words,
+                    reads_single,
+                    bits0,
+                    |k| (k % 3) == 0 || k == 64 || k == 127,
+                );
+                let exp = ref_scan(
+                    entries,
+                    *n_words,
+                    reads_single,
+                    bits0,
+                    |k| (k % 3) == 0 || k == 64 || k == 127,
+                );
+                assert_eq!(got, exp, "n_words={n_words} reads_single={reads_single} entries={entries:?}");
+            }
+        }
+        assert_eq!(State::scan_entries_reads_dense(&[], 0, true, u64::MAX, |_| true), (false, [0; 2]));
+        assert_eq!(State::scan_entries_reads_dense(&[0], 129, true, u64::MAX, |_| true), (false, [0; 2]));
+
+        // `has_bytes == false` skips `clear_bytes()` cleanly (no stale `bytes_bits` mutation),
+        // while `has_bytes == true` clears `bytes`, `bytes_bits`, `bytes_overflow`, and `has_bytes`.
+        let mut b = Built::default();
+        b.push_byte_slot(5);
+        assert!(b.has_bytes);
+        if b.has_bytes {
+            b.clear_bytes();
+        }
+        assert!(!b.has_bytes);
+        assert!(b.bytes.is_empty());
+        assert_eq!(b.bytes_bits, [0; 4]);
+        assert!(!b.bytes_overflow);
     }
 }
