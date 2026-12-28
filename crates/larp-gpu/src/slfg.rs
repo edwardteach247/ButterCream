@@ -37,6 +37,7 @@
 
 pub(crate) mod abi;
 
+use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI8, AtomicI32, AtomicU32, AtomicU64, Ordering::*};
@@ -179,6 +180,8 @@ unsafe impl Sync for Library {}
 struct Sl {
     _library: Library,
     init: abi::SlInit,
+    shutdown: Option<abi::SlShutdown>,
+    free_resources: Option<abi::SlFreeResources>,
     is_feature_supported: abi::SlIsFeatureSupported,
     set_tag_for_frame: abi::SlSetTagForFrame,
     get_feature_requirements: abi::SlGetFeatureRequirements,
@@ -192,6 +195,10 @@ struct Sl {
 }
 
 static SL: OnceLock<Sl> = OnceLock::new();
+/// Set once shutdown begins so concurrent `GetState`, tagging, and enable calls stop cleanly.
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+/// Ensures `slShutdown()` runs at most once.
+static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default)]
 struct Functions {
@@ -683,6 +690,45 @@ fn default_adapter() -> Option<(String, LUID)> {
     Some(chosen)
 }
 
+/// Log substring emitted when Streamline waited ~500 ms on a GPU fence and timed out
+/// (`09-darner d4cd2044`).
+const GPU_FENCE_TIMEOUT_LOG: &str = "Wait on gpu fence timed out";
+
+/// Sliding-window detector for repeated Streamline GPU-fence stalls (`09-darner d4cd2044`):
+/// trips after `5` distinct stalls (spaced `>= 1 s` apart) within a `60 s` window.
+#[derive(Default)]
+struct StallWindow(VecDeque<Instant>);
+
+impl StallWindow {
+    const MAX_STALLS: usize = 5;
+    const WINDOW: Duration = Duration::from_secs(60);
+    const MIN_GAP: Duration = Duration::from_secs(1);
+
+    fn record(&mut self, now: Instant) {
+        if self.0.back().is_none_or(|last| now.saturating_duration_since(*last) >= Self::MIN_GAP) {
+            self.0.push_back(now);
+        }
+        while self.0.len() > Self::MAX_STALLS {
+            self.0.pop_front();
+        }
+    }
+
+    fn tripped(&self) -> bool {
+        self.0.len() >= Self::MAX_STALLS
+            && self
+                .0
+                .back()
+                .zip(self.0.front())
+                .is_some_and(|(last, first)| last.saturating_duration_since(*first) <= Self::WINDOW)
+    }
+}
+
+static STALLS: Mutex<StallWindow> = Mutex::new(StallWindow(VecDeque::new()));
+
+fn too_many_stalls() -> bool {
+    give_up_allowed() && STALLS.lock().unwrap_or_else(|e| e.into_inner()).tripped()
+}
+
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     if message.is_null() {
         return;
@@ -693,6 +739,9 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     // (Every plugin in the folder that was not asked for says so.)
     if text.contains("since it is was not requested by the host") {
         return;
+    }
+    if text.contains(GPU_FENCE_TIMEOUT_LOG) {
+        STALLS.lock().unwrap_or_else(|e| e.into_inner()).record(Instant::now());
     }
     // Streamline's RSYNC log reports whether frames reach the display via Independent Flip (`45-larp-frontier ae94d13`).
     if let Some(iflip) = crate::overlay::perf::parse_streamline_iflip_line(&text) {
@@ -796,6 +845,14 @@ fn load(path: &Path) -> Result<Sl, String> {
     }
     Ok(Sl {
         init: get!(c"slInit", abi::SlInit),
+        shutdown: find(c"slShutdown")
+            .ok()
+            // SAFETY: sl_core_api.h, `slShutdown() -> sl::Result`.
+            .map(|f| unsafe { std::mem::transmute::<*const c_void, abi::SlShutdown>(f) }),
+        free_resources: find(c"slFreeResources")
+            .ok()
+            // SAFETY: sl_core_api.h, `slFreeResources(feature, const ViewportHandle&) -> sl::Result`.
+            .map(|f| unsafe { std::mem::transmute::<*const c_void, abi::SlFreeResources>(f) }),
         is_feature_supported: get!(c"slIsFeatureSupported", abi::SlIsFeatureSupported),
         set_tag_for_frame: get!(c"slSetTagForFrame", abi::SlSetTagForFrame),
         get_feature_requirements: get!(c"slGetFeatureRequirements", abi::SlGetFeatureRequirements),
@@ -1204,18 +1261,38 @@ impl FocusGate {
 
 /// Decides whether `DLSSG_RETAIN_RESOURCES_WHEN_OFF` stays set when switching
 /// Streamline DLSS-G. Drops retention immediately when the user turns FG off
-/// (`requested == 0`) so DLSS-G releases its VRAM instead of pinning it on
-/// `>=10 GiB` GPUs (`slfg.rs` `NS3-1.3`), while keeping menu/focus behavior
-/// intact when FG remains requested.
-fn retain_resources_when_off(base_retain: bool, enabling: bool, requested: u32, focus: &FocusGate) -> bool {
-    if requested == 0 {
+/// (`requested == 0`), during stall restarts (`restart == true`), on `<10 GiB`
+/// GPUs (`!base_retain`), or under `RESULT_WARN_OUT_OF_VRAM` pressure, while
+/// retaining resources across transient pacer-guard, menu, load, and unpressured
+/// focus pauses so pause/resume transitions do not thrash feature recreation.
+fn retain_resources_for_pause(
+    base_retain: bool,
+    enabling: bool,
+    requested: u32,
+    restart: bool,
+    pacer_paused: bool,
+    focus: &FocusGate,
+) -> bool {
+    if requested == 0 || restart {
         return false;
     }
-    base_retain && focus.retain(enabling)
+    if enabling {
+        return base_retain;
+    }
+    if pacer_paused {
+        return base_retain && !focus.pressure;
+    }
+    base_retain && focus.retain(false)
 }
 
-/// Stage 0 counter: times Streamline DLSS-G dropped `DLSSG_RETAIN_RESOURCES_WHEN_OFF`.
+#[cfg(test)]
+fn retain_resources_when_off(base_retain: bool, enabling: bool, requested: u32, focus: &FocusGate) -> bool {
+    retain_resources_for_pause(base_retain, enabling, requested, false, false, focus)
+}
+
+/// Stage 0 counters for Streamline DLSS-G retention vs release transitions.
 static RETAIN_DROPPED: AtomicU64 = AtomicU64::new(0);
+static PAUSE_RETAINED: AtomicU64 = AtomicU64::new(0);
 
 fn focus_gate_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1287,6 +1364,8 @@ struct State {
     focus: FocusGate,
     /// True while Streamline holds DLSS-G allocations (active or retained across off).
     retained: bool,
+    /// True after DLSS-G was enabled until `slFreeResources` retires viewport 0 (`37-legend b4a0ef21`).
+    fg_resources: bool,
     /// Continuous explicit-off timer trimming inactive Streamline copy sets (`W23C-4(c)`).
     input_off_trim: InputOffTrim,
     /// Frame generation on, and the frames generated to each it was asked.
@@ -1589,7 +1668,7 @@ pub(crate) fn tag_on_list(
     list: &ID3D12GraphicsCommandList,
     hudless: Option<HudlessTag<'_>>,
 ) -> (bool, Option<Box<dyn std::any::Any + Send>>) {
-    if !live() {
+    if !live() || SHUTDOWN.load(Acquire) {
         return (false, None);
     }
     let Some(sl) = SL.get() else { return (false, None) };
@@ -1715,7 +1794,20 @@ pub(crate) fn before_present(
     format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
     tagged: bool,
 ) {
-    if !live() {
+    if !live() || SHUTDOWN.load(Acquire) {
+        return;
+    }
+    if too_many_stalls() {
+        tracing::warn!(
+            stalls = StallWindow::MAX_STALLS,
+            window_secs = StallWindow::WINDOW.as_secs(),
+            "Streamline: GPU fence wait timed out {} times within {} s; auto-disabling Streamline DLSS-G cleanly to prevent hangs",
+            StallWindow::MAX_STALLS,
+            StallWindow::WINDOW.as_secs()
+        );
+        let _ = resizing();
+        GAVE_UP.store(true, Release);
+        FG_PER.store(1, Relaxed);
         return;
     }
     let Some(functions) = FUNCTIONS.get() else { return };
@@ -1898,6 +1990,8 @@ fn switch(
             "Streamline: clamped FG multiplier under active VRR/frame cap to prevent base-FPS deadlock"
         );
     }
+    let pacer_paused = on && raw_generated > 0 && generated == 0;
+    let on = on && !pacer_paused;
     let changed = on != state.on
         || generated != state.generated
         || format_u32 != state.last_format
@@ -1907,7 +2001,7 @@ fn switch(
         return;
     }
     let base_retain = retain_when_off_flags() != 0;
-    let retain = retain_resources_when_off(base_retain, on, requested, &state.focus);
+    let retain = retain_resources_for_pause(base_retain, on, requested, restart, pacer_paused, &state.focus);
     let release_now = !on && !retain && state.retained;
     if !changed && !release_now {
         return;
@@ -1937,13 +2031,23 @@ fn switch(
         tracing::info!(
             slfg_retain_dropped = dropped,
             user_off = (requested == 0),
+            pacer_paused,
             "Streamline: FG off dropped DLSSG_RETAIN_RESOURCES_WHEN_OFF"
+        );
+    } else if !on && retain && accepted(code) {
+        let kept = PAUSE_RETAINED.fetch_add(1, Relaxed) + 1;
+        tracing::debug!(
+            slfg_pause_retained = kept,
+            pacer_paused,
+            focus_held = state.focus.held,
+            "Streamline: retained DLSS-G resources across transient pause"
         );
     }
     state.focus.pressure |= code == abi::RESULT_WARN_OUT_OF_VRAM;
     tracing::info!(
         on,
         restart,
+        pacer_paused,
         retain,
         times = if on { generated + 1 } else { 1 },
         format = format_u32,
@@ -1956,6 +2060,7 @@ fn switch(
             state.stalled = 0;
         }
         state.on = on;
+        state.fg_resources |= on;
         state.generated = generated;
         if on || retain {
             state.retained = true;
@@ -1977,22 +2082,41 @@ unsafe extern "C" fn present_error(error: *const i32) {
 /// After the present: what DLSS-G says it showed, plus foreground-aware
 /// recovery if Streamline silently stops adding frames while in focus.
 pub(crate) fn after_present(swap_chain: &IDXGISwapChain3) {
-    if !live() {
+    if !live() || SHUTDOWN.load(Acquire) {
+        return;
+    }
+    if too_many_stalls() {
+        tracing::warn!(
+            stalls = StallWindow::MAX_STALLS,
+            window_secs = StallWindow::WINDOW.as_secs(),
+            "Streamline: GPU fence wait timed out {} times within {} s; auto-disabling Streamline DLSS-G cleanly to prevent hangs",
+            StallWindow::MAX_STALLS,
+            StallWindow::WINDOW.as_secs()
+        );
+        let _ = resizing();
+        GAVE_UP.store(true, Release);
+        FG_PER.store(1, Relaxed);
         return;
     }
     let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else { return };
-    let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
-    if !on {
-        return;
-    }
     let mut state = abi::DlssgState::default();
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    // SAFETY: a structure to fill, no options.
-    let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-    if code == abi::RESULT_WARN_OUT_OF_VRAM {
-        if let Some(s) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    // Keep the viewport live under `STATE` until `GetState` returns, including during shutdown (`37-legend b4a0ef21`).
+    let code = {
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.as_ref().is_some_and(|s| s.on) || SHUTDOWN.load(Acquire) {
+            return;
+        }
+        // SAFETY: a structure to fill, no options; viewport stays live under `STATE`.
+        let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+        if code == abi::RESULT_WARN_OUT_OF_VRAM
+            && let Some(s) = guard.as_mut()
+        {
             s.focus.pressure = true;
         }
+        code
+    };
+    if code == abi::RESULT_WARN_OUT_OF_VRAM {
         once!(
             warn,
             estimated_vram_mb = state.estimated_vram_usage_in_bytes >> 20,
@@ -2109,7 +2233,20 @@ pub(crate) fn out_of_focus() -> bool {
 /// `before_present()` -> `switch()` so one complete present runs with DLSS-G off
 /// before re-enabling cleanly on the following present.
 fn rearm() {
-    if !live() {
+    if !live() || SHUTDOWN.load(Acquire) {
+        return;
+    }
+    if too_many_stalls() {
+        tracing::warn!(
+            stalls = StallWindow::MAX_STALLS,
+            window_secs = StallWindow::WINDOW.as_secs(),
+            "Streamline: GPU fence wait timed out {} times within {} s; auto-disabling Streamline DLSS-G cleanly to prevent hangs",
+            StallWindow::MAX_STALLS,
+            StallWindow::WINDOW.as_secs()
+        );
+        let _ = resizing();
+        GAVE_UP.store(true, Release);
+        FG_PER.store(1, Relaxed);
         return;
     }
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2363,10 +2500,142 @@ fn resizing_with(
     true
 }
 
-/// Turns Streamline DLSS-G off cleanly when the window is closing so
-/// Streamline stops querying `getRefreshRate` on a destroyed HWND.
-pub(crate) fn window_closed() {
+// NVIDIA ProgrammingGuideDLSS_G.md, "Disabling DLSS-G": Off, then
+// `slFreeResources`. An Off present is not guaranteed on the exit path (`37-legend b4a0ef21`).
+fn release_viewport(
+    state: &mut State,
+    free: impl FnOnce(u32, &abi::ViewportHandle) -> i32,
+) -> Option<i32> {
+    if state.on || !std::mem::take(&mut state.fg_resources) {
+        return None;
+    }
+    Some(free(abi::FEATURE_DLSS_G, &abi::ViewportHandle::new(VIEWPORT_FG)))
+}
+
+fn drain_graphics_for_shutdown(timeout: Duration) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    struct EventGuard(HANDLE);
+    impl Drop for EventGuard {
+        fn drop(&mut self) {
+            // SAFETY: owns the handle returned by `CreateEventW`.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    let Some(host) = crate::host::host() else {
+        return true;
+    };
+    // SAFETY: creates a temporary fence on the live host device.
+    let Ok(fence) = (unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }) else {
+        return false;
+    };
+    if host.signal_graphics(&fence, 1).is_err() {
+        return false;
+    }
+    // SAFETY: read-only fence completion query.
+    let done = unsafe { fence.GetCompletedValue() };
+    if done == u64::MAX {
+        return false;
+    }
+    if done >= 1 {
+        return true;
+    }
+    // SAFETY: plain auto-reset event creation.
+    let Ok(raw_event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        return false;
+    };
+    let event = EventGuard(raw_event);
+    // SAFETY: live fence and event handle outliving wait.
+    if unsafe { fence.SetEventOnCompletion(1, event.0) }.is_err() {
+        return false;
+    }
+    let wait_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+    // SAFETY: live event handle and bounded timeout.
+    unsafe { WaitForSingleObject(event.0, wait_ms) == WAIT_OBJECT_0 }
+}
+
+/// After GPU idle and `DLSSG_OFF`, retires DLSS-G viewport 0 via `slFreeResources`
+/// while the device's NGX instance is still live (`37-legend b4a0ef21`).
+pub(crate) fn release_fg_resources() {
+    let Some(sl) = SL.get() else { return };
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = guard.as_mut() else { return };
+    let Some(free) = sl.free_resources else {
+        if state.fg_resources {
+            tracing::warn!("Streamline: missing slFreeResources at shutdown");
+        }
+        return;
+    };
+    if let Some(code) = release_viewport(state, |feature, viewport| {
+        // SAFETY: `slInit` succeeded, viewport is off, GPU is drained, and `STATE`
+        // excludes concurrent DLSS-G calls on this viewport.
+        unsafe { free(feature, viewport) }
+    }) {
+        if code == abi::RESULT_OK {
+            state.retained = false;
+            tracing::info!("Streamline: released DLSS-G viewport before NGX shutdown");
+        } else {
+            tracing::warn!(
+                code,
+                result = abi::result_name(code),
+                "Streamline: slFreeResources(DLSS-G) failed"
+            );
+        }
+    }
+}
+
+/// Final Streamline shutdown phase (`37-legend b4a0ef21`): caller must run this
+/// AFTER GPU drain, `release_fg_resources()`, and NGX `Shutdown1` (and after
+/// Streamline's proxy swap chain is dropped) to avoid `0xbad00004` on exit.
+#[allow(dead_code)]
+pub(crate) fn finish_shutdown() {
+    if SHUTDOWN_DONE.swap(true, AcqRel) {
+        return;
+    }
+    SHUTDOWN.store(true, Release);
     let _ = resizing();
+    release_fg_resources();
+    if !SUPPORTED.load(Acquire) {
+        return;
+    }
+    let Some(sl) = SL.get() else { return };
+    FG_READY.store(false, Release);
+    SWAP_CHAIN_PROXIED.store(false, Release);
+    REFLEX_READY.store(false, Release);
+    match sl.shutdown {
+        Some(shutdown) => {
+            // SAFETY: called once on shutdown after GPU drain and `slFreeResources`.
+            let code = unsafe { shutdown() };
+            if code == abi::RESULT_OK {
+                tracing::info!("Streamline: slShutdown completed cleanly");
+            } else {
+                tracing::warn!(
+                    code,
+                    result = abi::result_name(code),
+                    "Streamline: slShutdown returned an error"
+                );
+            }
+        }
+        None => tracing::warn!("Streamline: missing slShutdown export"),
+    }
+}
+
+/// Turns Streamline DLSS-G off cleanly when the window is closing, drains GPU
+/// work, and frees viewport 0 via `slFreeResources` so Streamline stops
+/// querying `getRefreshRate` on a destroyed HWND and never hits `0xbad00004`.
+/// (`finish_shutdown()` should run after NGX `Shutdown1` & swap chain drop.)
+pub(crate) fn window_closed() {
+    SHUTDOWN.store(true, Release);
+    let _ = resizing();
+    if drain_graphics_for_shutdown(Duration::from_secs(2)) {
+        release_fg_resources();
+    } else {
+        tracing::warn!("Streamline: skipping slFreeResources after GPU drain timed out");
+    }
 }
 
 /// Frames shown for each of the title's, as DLSS-G last said (1: none
@@ -2423,7 +2692,20 @@ pub(crate) fn status() -> Option<String> {
 /// A line for the frame-rate report.
 #[allow(dead_code)]
 pub(crate) fn line(frames: f64) {
-    if !live() {
+    if !live() || SHUTDOWN.load(Acquire) {
+        return;
+    }
+    if too_many_stalls() {
+        tracing::warn!(
+            stalls = StallWindow::MAX_STALLS,
+            window_secs = StallWindow::WINDOW.as_secs(),
+            "Streamline: GPU fence wait timed out {} times within {} s; auto-disabling Streamline DLSS-G cleanly to prevent hangs",
+            StallWindow::MAX_STALLS,
+            StallWindow::WINDOW.as_secs()
+        );
+        let _ = resizing();
+        GAVE_UP.store(true, Release);
+        FG_PER.store(1, Relaxed);
         return;
     }
     let presents = PRESENTS.swap(0, Relaxed);
@@ -2686,6 +2968,67 @@ mod slfg_stability_tests {
         }
         assert!(!s.input_off_trim.due(25_999, true));
         assert!(s.input_off_trim.due(26_000, true));
+    }
+
+    #[test]
+    fn release_only_a_retained_off_viewport_once_and_report_errors() {
+        let mut state = State::default();
+        assert_eq!(release_viewport(&mut state, |_, _| unreachable!()), None);
+        state.on = true;
+        state.fg_resources = true;
+        assert_eq!(release_viewport(&mut state, |_, _| unreachable!()), None);
+        state.on = false;
+        let mut seen = None;
+        let code = release_viewport(&mut state, |f, v| {
+            seen = Some((f, v.value));
+            abi::RESULT_OK
+        });
+        assert_eq!(seen, Some((abi::FEATURE_DLSS_G, VIEWPORT_FG)));
+        assert_eq!(code, Some(abi::RESULT_OK));
+        assert_eq!(release_viewport(&mut state, |_, _| unreachable!()), None);
+
+        let mut failed = State { fg_resources: true, ..State::default() };
+        assert_eq!(release_viewport(&mut failed, |_, _| 17), Some(17));
+        assert_eq!(release_viewport(&mut failed, |_, _| unreachable!()), None);
+    }
+
+    #[test]
+    fn stall_window_trips_at_five_distinct_stalls_within_sixty_seconds() {
+        let start = Instant::now();
+        let after = |seconds: &[f64]| {
+            let mut w = StallWindow::default();
+            let mut when = None;
+            for &s in seconds {
+                w.record(start + Duration::from_secs_f64(s));
+                when = when.or(w.tripped().then_some(s));
+            }
+            when
+        };
+        assert_eq!(after(&[0.0, 48.6, 48.6, 51.4, 51.4, 59.1, 59.1, 62.2, 62.2, 63.8, 63.8]), Some(63.8));
+        assert_eq!(after(&[0.0, 1.3, 3.0, 4.4, 6.0, 7.6]), Some(6.0));
+        assert_eq!(after(&[0.0, 30.1, 50.1, 55.1, 60.2, 65.2]), Some(65.2));
+        // Duplicate bursts under 1 s apart and sparse stalls do not trip.
+        assert_eq!(after(&[0.0, 0.5, 1.0, 1.6, 2.4, 3.2, 4.1]), None);
+        assert_eq!(after(&[0.0, 90.3]), None);
+        assert_eq!(after(&[0.0, 20.0, 40.0, 65.0, 85.0, 105.0]), None);
+    }
+
+    #[test]
+    fn pacer_pause_retains_on_roomy_gpu_and_reclaims_on_low_vram_or_pressure() {
+        let mut gate = FocusGate::default();
+        // Transient pacer-guard pause on >=10 GiB GPU retains SL resources without thrashing.
+        assert!(retain_resources_for_pause(true, false, 1, false, true, &gate));
+        // <10 GiB GPU always drops retention to preserve low-VRAM reclaim behavior.
+        assert!(!retain_resources_for_pause(false, false, 1, false, true, &gate));
+        // User FG off or stall restart always drops retention even during pacer pause.
+        assert!(!retain_resources_for_pause(true, false, 0, false, true, &gate));
+        assert!(!retain_resources_for_pause(true, false, 1, true, true, &gate));
+        // RESULT_WARN_OUT_OF_VRAM pressure drops retention across pacer pause.
+        gate.pressure = true;
+        assert!(!retain_resources_for_pause(true, false, 1, false, true, &gate));
+        // Re-enabling on roomy GPU retains; on <10 GiB drops.
+        assert!(retain_resources_for_pause(true, true, 1, false, false, &gate));
+        assert!(!retain_resources_for_pause(false, true, 1, false, false, &gate));
     }
 
     #[test]

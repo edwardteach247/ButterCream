@@ -857,85 +857,26 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     },
     // sr_denoising:CS_SpatialFilter_Std (63381c3250b287fa) and sr_denoising:CS_SpatialFilter
     // (ff6fdf23ce0b9048), the reflections' spatial filters, are written for a reflection traced
-    // at half resolution and are wrong where the title traces it at full resolution (the
-    // filter's constants' width equal to the frame's: global illumination high and ultra). A
-    // group takes one tile of the list the tiling (2cc4c197, CS_Tiling_Generate_Opaque) makes,
-    // a word a tile: the corner of the tile's 8 x 8 threads in the tiling's grid, half the
-    // frame's (y << 16 | x). Its pixel (x, y), in the traced reflection's own pixels, is that
-    // corner plus its place in the group, and the filter ends with an upsampling store to the
-    // four pixels (2x, 2y) .. (2x + 1, 2y + 1) of the full-resolution target, each kept by its
-    // own sample of the stencil gather (bit 0x4 clear and the value not 0). At full resolution
-    // the filter splits a tile among four groups (its scale s6 = 2; the groups come from
-    // `crate::draw`'s `sr_filter_shift`, larp-gpu) but takes the corner as it is and still
-    // doubles at the store: recordings showed the filtered pixels drawn at twice their place
-    // (83% of the changed pixels on the stencil's shape at 2x, under 10% at any other scale)
-    // and, with the store alone mended, every changed pixel inside the top left 856 x 480
-    // (x 40-815, y 84-445): the cars, right of and below the middle, kept what the screen-probe
-    // resolve had left in the target, the ridged paint.
-    //
-    // At full resolution the corner is now doubled and the store writes the pixel itself. Room:
-    // the division of the group's number by s6 * s6 (1 or 4), done in floats, is now a shift and
-    // a mask, and its last 23 instructions hold, besides those, s80 = scale - 1, s81 = 2 - scale
-    // (the store's shift: 1, else 0) and s82 = (scale - 1) << 15 | s81 (the store's "+ 1": 1,
-    // else 0x8000); no instruction of either program names s80 up (s86 up in the second, which
-    // reads s80). The comparison that made v3 the shift of the quarter's row (1 at full
-    // resolution) is replaced by the corner's shifts by s80, and the shift itself takes s80. At
-    // half resolution every value is the title's. At full resolution the fourth store, kept by
-    // the sample of (x, y) itself (the gather's w), writes (x, y), and the other three write past
-    // the target's 960 rows or 1712 columns, which writes nothing.
+    // at half resolution. Ported from `zeldapkmn/larp-RT` (`60d5d4a16`, GPL-3.0-or-later, via
+    // `05-larp-dilih` `gi_ultra_reflect.rs`): replaces the older `.w`-only store + `+64 B`
+    // four-groups-a-tile shift (which dropped pixels on texel-center gather rounding and read
+    // unused `2cc4c197` lists `+0xa0/+0xe0`) with:
+    //   1. `s90 = 2 - s6` (1 at half res, 0 at full res) in place of `s_waitcnt vmcnt(0)` at
+    //      `0xcc`: all four stores write `(v0, v1)` at full res so any valid gathered pixel
+    //      preserves the texel (identical `(2*v0+i, 2*v1+j)` at half res).
+    //   2. Four-passes-in-one-group tile loop (`s91` pass, `s92` group, `s93 = s6 * s6` passes,
+    //      `s[94:95]` entry EXEC, `s96` saved `s4`, redirecting both `s_endpgm` exits to `0x70`)
+    //      so the title's 1-group-per-tile lists (`+0x120/+0x60`, counts `+0x140 +0/+32`) work
+    //      at both half and full resolution without `SrShift::Filter`.
+    // 63381c3250b287fa: `s90` and the four stores' coordinates: (0, 1), (1, 1), (1, 0), (0, 0).
     Code {
         len: 5504,
         fnv: 0x5760_82ff_a6c8_171c,
-        from: 0x68,
-        to: 0xc0,
+        from: 0xcc,
+        to: 0xd0,
         every_host: true,
         words: &[
-            0x9009_8107, // 68 s_lshr_b32 s9, s7, 1
-            0x9009_090A, // 6c s_lshr_b32 s9, s10, s9
-            0x8108_C107, // 70 s_add_i32 s8, s7, -1
-            0x8708_080A, // 74 s_and_b32 s8, s10, s8
-            0x8150_C106, // 78 s_add_i32 s80, s6, -1
-            0x81D1_5081, // 7c s_sub_i32 s81, 1, s80
-            0x8F52_8F50, // 80 s_lshl_b32 s82, s80, 15
-            0x8852_5152, // 84 s_or_b32 s82, s82, s81
-            0xBF80_0000, // 88 s_nop 0
-            0xBF80_0000, // 8c s_nop 0
-            0xBF80_0000, // 90 s_nop 0
-            0xBF80_0000, // 94 s_nop 0
-            0xBF80_0000, // 98 s_nop 0
-            0xBF80_0000, // 9c s_nop 0
-            0xBF80_0000, // a0 s_nop 0
-            0xBF80_0000, // a4 s_nop 0
-            0xBF80_0000, // a8 s_nop 0
-            0xBF80_0000, // ac s_nop 0
-            0xBF80_0000, // b0 s_nop 0
-            0xBF80_0000, // b4 s_nop 0
-            0xBF80_0000, // b8 s_nop 0
-            0xBF80_0000, // bc s_nop 0
-        ],
-    },
-    Code {
-        len: 5504,
-        fnv: 0x5760_82ff_a6c8_171c,
-        from: 0xe0,
-        to: 0xf0,
-        every_host: true,
-        words: &[
-            0x8F03_5003, // e0 s_lshl_b32 s3, s3, s80
-            0x8F02_5002, // e4 s_lshl_b32 s2, s2, s80
-            0xBF80_0000, // e8 s_nop 0
-            0xBF80_0000, // ec s_nop 0
-        ],
-    },
-    Code {
-        len: 5504,
-        fnv: 0x5760_82ff_a6c8_171c,
-        from: 0x100,
-        to: 0x108,
-        every_host: true,
-        words: &[
-            0xD516_0003, // 100 v_lshrrev_b32_e64 v3, s80, s0
-            0x0000_0050,
+            0x81DA_0682, // cc s_sub_i32 s90, 2, s6 (s_waitcnt vmcnt(0))
         ],
     },
     Code {
@@ -945,9 +886,9 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         to: 0x13e8,
         every_host: true,
         words: &[
-            0xD76F_0008, // 13dc v_lshl_or_b32 v8, v1, s81, s82
-            0x0148_A301,
-            0x340E_0051, // 13e4 v_lshlrev_b32_e32 v7, s81, v0
+            0xD76F_0008, // 13dc v_lshl_or_b32 v8, v1, s90, s90
+            0x0168_B501,
+            0x340E_005A, // 13e4 v_lshlrev_b32 v7, s90, v0
         ],
     },
     Code {
@@ -957,10 +898,10 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         to: 0x1420,
         every_host: true,
         words: &[
-            0xD76F_0003, // 1410 v_lshl_or_b32 v3, v1, s81, s82
-            0x0148_A301,
-            0xD76F_0002, // 1418 v_lshl_or_b32 v2, v0, s81, s82
-            0x0148_A300,
+            0xD76F_0003, // 1410 v_lshl_or_b32 v3, v1, s90, s90
+            0x0168_B501,
+            0xD76F_0002, // 1418 v_lshl_or_b32 v2, v0, s90, s90
+            0x0168_B500,
         ],
     },
     Code {
@@ -970,9 +911,9 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         to: 0x1468,
         every_host: true,
         words: &[
-            0x3406_0251, // 145c v_lshlrev_b32_e32 v3, s81, v1
-            0xD76F_0002, // 1460 v_lshl_or_b32 v2, v0, s81, s82
-            0x0148_A300,
+            0x3406_025A, // 145c v_lshlrev_b32 v3, s90, v1
+            0xD76F_0002, // 1460 v_lshl_or_b32 v2, v0, s90, s90
+            0x0168_B500,
         ],
     },
     Code {
@@ -982,63 +923,19 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         to: 0x14ac,
         every_host: true,
         words: &[
-            0x3406_0251, // 14a4 v_lshlrev_b32_e32 v3, s81, v1
-            0x3404_0051, // 14a8 v_lshlrev_b32_e32 v2, s81, v0
+            0x3406_025A, // 14a4 v_lshlrev_b32 v3, s90, v1
+            0x3404_005A, // 14a8 v_lshlrev_b32 v2, s90, v0
         ],
     },
+    // ff6fdf23ce0b9048: `s90` and the four stores' coordinates.
     Code {
         len: 14336,
         fnv: 0x0af3_8db4_05c5_9ec3,
-        from: 0x68,
-        to: 0xc0,
+        from: 0xcc,
+        to: 0xd0,
         every_host: true,
         words: &[
-            0x9009_8107, // 68 s_lshr_b32 s9, s7, 1
-            0x9009_090A, // 6c s_lshr_b32 s9, s10, s9
-            0x8108_C107, // 70 s_add_i32 s8, s7, -1
-            0x8708_080A, // 74 s_and_b32 s8, s10, s8
-            0x8156_C106, // 78 s_add_i32 s86, s6, -1
-            0x81D7_5681, // 7c s_sub_i32 s87, 1, s86
-            0x8F58_8F56, // 80 s_lshl_b32 s88, s86, 15
-            0x8858_5758, // 84 s_or_b32 s88, s88, s87
-            0xBF80_0000, // 88 s_nop 0
-            0xBF80_0000, // 8c s_nop 0
-            0xBF80_0000, // 90 s_nop 0
-            0xBF80_0000, // 94 s_nop 0
-            0xBF80_0000, // 98 s_nop 0
-            0xBF80_0000, // 9c s_nop 0
-            0xBF80_0000, // a0 s_nop 0
-            0xBF80_0000, // a4 s_nop 0
-            0xBF80_0000, // a8 s_nop 0
-            0xBF80_0000, // ac s_nop 0
-            0xBF80_0000, // b0 s_nop 0
-            0xBF80_0000, // b4 s_nop 0
-            0xBF80_0000, // b8 s_nop 0
-            0xBF80_0000, // bc s_nop 0
-        ],
-    },
-    Code {
-        len: 14336,
-        fnv: 0x0af3_8db4_05c5_9ec3,
-        from: 0xe0,
-        to: 0xf0,
-        every_host: true,
-        words: &[
-            0x8F03_5603, // e0 s_lshl_b32 s3, s3, s86
-            0x8F02_5602, // e4 s_lshl_b32 s2, s2, s86
-            0xBF80_0000, // e8 s_nop 0
-            0xBF80_0000, // ec s_nop 0
-        ],
-    },
-    Code {
-        len: 14336,
-        fnv: 0x0af3_8db4_05c5_9ec3,
-        from: 0x100,
-        to: 0x108,
-        every_host: true,
-        words: &[
-            0xD516_0003, // 100 v_lshrrev_b32_e64 v3, s86, s0
-            0x0000_0056,
+            0x81DA_0682, // cc s_sub_i32 s90, 2, s6 (s_waitcnt vmcnt(0))
         ],
     },
     Code {
@@ -1048,9 +945,9 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         to: 0x3678,
         every_host: true,
         words: &[
-            0xD76F_000C, // 366c v_lshl_or_b32 v12, v1, s87, s88
-            0x0160_AF01,
-            0x3416_0057, // 3674 v_lshlrev_b32_e32 v11, s87, v0
+            0xD76F_000C, // 366c v_lshl_or_b32 v12, v1, s90, s90
+            0x0168_B501,
+            0x3416_005A, // 3674 v_lshlrev_b32 v11, s90, v0
         ],
     },
     Code {
@@ -1060,10 +957,10 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         to: 0x36b0,
         every_host: true,
         words: &[
-            0xD76F_0003, // 36a0 v_lshl_or_b32 v3, v1, s87, s88
-            0x0160_AF01,
-            0xD76F_0002, // 36a8 v_lshl_or_b32 v2, v0, s87, s88
-            0x0160_AF00,
+            0xD76F_0003, // 36a0 v_lshl_or_b32 v3, v1, s90, s90
+            0x0168_B501,
+            0xD76F_0002, // 36a8 v_lshl_or_b32 v2, v0, s90, s90
+            0x0168_B500,
         ],
     },
     Code {
@@ -1073,9 +970,9 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         to: 0x36f8,
         every_host: true,
         words: &[
-            0x3406_0257, // 36ec v_lshlrev_b32_e32 v3, s87, v1
-            0xD76F_0002, // 36f0 v_lshl_or_b32 v2, v0, s87, s88
-            0x0160_AF00,
+            0x3406_025A, // 36ec v_lshlrev_b32 v3, s90, v1
+            0xD76F_0002, // 36f0 v_lshl_or_b32 v2, v0, s90, s90
+            0x0168_B500,
         ],
     },
     Code {
@@ -1085,8 +982,152 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         to: 0x373c,
         every_host: true,
         words: &[
-            0x3406_0257, // 3734 v_lshlrev_b32_e32 v3, s87, v1
-            0x3404_0057, // 3738 v_lshlrev_b32_e32 v2, s87, v0
+            0x3406_025A, // 3734 v_lshlrev_b32 v3, s90, v1
+            0x3404_005A, // 3738 v_lshlrev_b32 v2, s90, v0
+        ],
+    },
+    // 63381c3250b287fa: 1 group = 1 tile, 4 passes at full resolution (`s[64:65]` table base).
+    Code {
+        len: 5504,
+        fnv: 0x5760_82ff_a6c8_171c,
+        from: 0x0,
+        to: 0x28,
+        every_host: true,
+        words: &[
+            0xBEC0_0305, // 0 s_mov_b32 s64, s5 (the title's 0x1c)
+            0xBE85_0380, // 4 s_mov_b32 s5, 0 (0x20)
+            0xBEC1_0380, // 8 s_mov_b32 s65, 0 (0x24)
+            0xBEE0_0304, // c s_mov_b32 s96, s4
+            0xBEDE_047E, // 10 s_mov_b64 s[94:95], exec
+            0xBEDC_030A, // 14 s_mov_b32 s92, s10: the group
+            0xBEDB_0380, // 18 s_mov_b32 s91, 0: the pass
+        ],
+    },
+    Code {
+        len: 5504,
+        fnv: 0x5760_82ff_a6c8_171c,
+        from: 0x64,
+        to: 0xc0,
+        every_host: true,
+        words: &[
+            0x935D_0606, // 64 s_mul_i32 s93, s6, s6: the passes, 1 or 4
+            0xBE89_035C, // 68 s_mov_b32 s9, s92: the tile is the group
+            0xBF82_0014, // 6c s_branch 0xc0
+            0x815B_815B, // 70 s_add_i32 s91, s91, 1
+            0xBF0A_5D5B, // 74 s_cmp_lt_u32 s91, s93
+            0xBF84_0006, // 78 s_cbranch_scc0 0x94
+            0xBEFE_045E, // 7c s_mov_b64 exec, s[94:95]
+            0x3600_0087, // 80 v_and_b32 v0, 7, v0: the thread in its group again
+            0x3602_0287, // 84 v_and_b32 v1, 7, v1
+            0xBE84_0360, // 88 s_mov_b32 s4, s96
+            0xBE85_0380, // 8c s_mov_b32 s5, 0
+            0xBF82_FFE5, // 90 s_branch 0x28
+            0xBF81_0000, // 94 s_endpgm
+        ],
+    },
+    Code {
+        len: 5504,
+        fnv: 0x5760_82ff_a6c8_171c,
+        from: 0xf0,
+        to: 0x100,
+        every_host: true,
+        words: &[
+            0xBE80_035B, // f0 s_mov_b32 s0, s91
+            0x8106_C106, // f4 s_add_i32 s6, s6, -1 (the title's 0xfc)
+            0x8F03_0603, // f8 s_lshl_b32 s3, s3, s6: x
+            0x8F02_0602, // fc s_lshl_b32 s2, s2, s6: y
+        ],
+    },
+    Code {
+        len: 5504,
+        fnv: 0x5760_82ff_a6c8_171c,
+        from: 0x29c,
+        to: 0x2a0,
+        every_host: true,
+        words: &[
+            0xBF82_FF74, // 29c s_branch 0x70 (s_endpgm)
+        ],
+    },
+    Code {
+        len: 5504,
+        fnv: 0x5760_82ff_a6c8_171c,
+        from: 0x14dc,
+        to: 0x14e0,
+        every_host: true,
+        words: &[
+            0xBF82_FAE4, // 14dc s_branch 0x70 (s_endpgm)
+        ],
+    },
+    // ff6fdf23ce0b9048: 1 group = 1 tile, 4 passes at full resolution (`s[76:77]` table base).
+    Code {
+        len: 14336,
+        fnv: 0x0af3_8db4_05c5_9ec3,
+        from: 0x0,
+        to: 0x28,
+        every_host: true,
+        words: &[
+            0xBECC_0305, // 0 s_mov_b32 s76, s5 (the title's 0x1c)
+            0xBE85_0380, // 4 s_mov_b32 s5, 0 (0x20)
+            0xBECD_0380, // 8 s_mov_b32 s77, 0 (0x24)
+            0xBEE0_0304, // c s_mov_b32 s96, s4
+            0xBEDE_047E, // 10 s_mov_b64 s[94:95], exec
+            0xBEDC_030A, // 14 s_mov_b32 s92, s10: the group
+            0xBEDB_0380, // 18 s_mov_b32 s91, 0: the pass
+        ],
+    },
+    Code {
+        len: 14336,
+        fnv: 0x0af3_8db4_05c5_9ec3,
+        from: 0x64,
+        to: 0xc0,
+        every_host: true,
+        words: &[
+            0x935D_0606, // 64 s_mul_i32 s93, s6, s6: the passes, 1 or 4
+            0xBE89_035C, // 68 s_mov_b32 s9, s92: the tile is the group
+            0xBF82_0014, // 6c s_branch 0xc0
+            0x815B_815B, // 70 s_add_i32 s91, s91, 1
+            0xBF0A_5D5B, // 74 s_cmp_lt_u32 s91, s93
+            0xBF84_0006, // 78 s_cbranch_scc0 0x94
+            0xBEFE_045E, // 7c s_mov_b64 exec, s[94:95]
+            0x3600_0087, // 80 v_and_b32 v0, 7, v0: the thread in its group again
+            0x3602_0287, // 84 v_and_b32 v1, 7, v1
+            0xBE84_0360, // 88 s_mov_b32 s4, s96
+            0xBE85_0380, // 8c s_mov_b32 s5, 0
+            0xBF82_FFE5, // 90 s_branch 0x28
+            0xBF81_0000, // 94 s_endpgm
+        ],
+    },
+    Code {
+        len: 14336,
+        fnv: 0x0af3_8db4_05c5_9ec3,
+        from: 0xf0,
+        to: 0x100,
+        every_host: true,
+        words: &[
+            0xBE80_035B, // f0 s_mov_b32 s0, s91
+            0x8106_C106, // f4 s_add_i32 s6, s6, -1 (the title's 0xfc)
+            0x8F03_0603, // f8 s_lshl_b32 s3, s3, s6: x
+            0x8F02_0602, // fc s_lshl_b32 s2, s2, s6: y
+        ],
+    },
+    Code {
+        len: 14336,
+        fnv: 0x0af3_8db4_05c5_9ec3,
+        from: 0x2a8,
+        to: 0x2ac,
+        every_host: true,
+        words: &[
+            0xBF82_FF71, // 2a8 s_branch 0x70 (s_endpgm)
+        ],
+    },
+    Code {
+        len: 14336,
+        fnv: 0x0af3_8db4_05c5_9ec3,
+        from: 0x376c,
+        to: 0x3770,
+        every_host: true,
+        words: &[
+            0xBF82_F240, // 376c s_branch 0x70 (s_endpgm)
         ],
     },
     // CS_TemporalResolve2_Water (9a33a94e), from Nerr 5.2 by phys1ks: at full resolution (global

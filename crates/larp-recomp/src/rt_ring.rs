@@ -23,8 +23,7 @@
 //!   `D3D12_RANGE.End`; when zero, `cmove r8, rax` passes `NULL` to `Unmap`, and when
 //!   non-zero it passes `&lock+0x20` (`D3D12_RANGE { Begin: 0, End: ebx * 64 }`).
 //!
-//! Default ON on verified retail `1.0.2.1` (`LARP_RT_RING_EXACT_UPLOAD=0` or
-//! `LARP_RECOMP=0` disables; explicit `LARP_RT_RING_EXACT_UPLOAD=1` overrides `LARP_RECOMP=0`).
+//! Default ON on verified retail `1.0.2.1` (`LARP_RECOMP=0` disables).
 
 #![cfg(all(windows, target_arch = "x86_64"))]
 
@@ -69,12 +68,9 @@ pub const TRAMP_LEN: usize = 52;
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
-/// Pure toggle parser for `LARP_RT_RING_EXACT_UPLOAD` + master `LARP_RECOMP`.
+/// Pure toggle parser for master `LARP_RECOMP`.
 #[inline]
-pub fn parse_enabled(ring_env: Option<&str>, master_env: Option<&str>) -> bool {
-    if let Some(b) = ring_env.and_then(crate::parse_bool) {
-        return b;
-    }
+pub fn parse_enabled(master_env: Option<&str>) -> bool {
     !master_env.is_some_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
@@ -87,12 +83,7 @@ pub fn parse_enabled(ring_env: Option<&str>, master_env: Option<&str>) -> bool {
 #[inline]
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        parse_enabled(
-            std::env::var("LARP_RT_RING_EXACT_UPLOAD").ok().as_deref(),
-            std::env::var("LARP_RECOMP").ok().as_deref(),
-        )
-    })
+    *ON.get_or_init(|| parse_enabled(std::env::var("LARP_RECOMP").ok().as_deref()))
 }
 
 #[inline]
@@ -353,7 +344,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) -> bool {
             tracing::info!(
                 site = format_args!("{site:#x}"),
                 tramp = format_args!("{tramp_addr:#x}"),
-                "larp-recomp::rt_ring: W11C-10d exact ebx*64 RT-ring upload hook installed at +0x758DB (LARP_RT_RING_EXACT_UPLOAD=0 disables)"
+                "larp-recomp::rt_ring: W11C-10d exact ebx*64 RT-ring upload hook installed at +0x758DB"
             );
             true
         }
@@ -372,16 +363,13 @@ mod tests {
 
     #[test]
     fn toggle_defaults_on_and_respects_kill_switches() {
-        assert!(parse_enabled(None, None));
-        assert!(parse_enabled(None, Some("1")));
-        assert!(!parse_enabled(Some("0"), None));
-        assert!(!parse_enabled(Some("off"), None));
-        assert!(!parse_enabled(Some("false"), None));
-        assert!(!parse_enabled(Some("no"), None));
-        assert!(!parse_enabled(None, Some("0")));
-        assert!(!parse_enabled(None, Some("none")));
-        // Explicit `LARP_RT_RING_EXACT_UPLOAD=1` overrides `LARP_RECOMP=0`.
-        assert!(parse_enabled(Some("1"), Some("0")));
+        assert!(parse_enabled(None));
+        assert!(parse_enabled(Some("1")));
+        assert!(!parse_enabled(Some("0")));
+        assert!(!parse_enabled(Some("off")));
+        assert!(!parse_enabled(Some("false")));
+        assert!(!parse_enabled(Some("no")));
+        assert!(!parse_enabled(Some("none")));
     }
 
     #[test]

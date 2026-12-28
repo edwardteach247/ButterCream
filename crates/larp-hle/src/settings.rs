@@ -268,15 +268,6 @@ pub mod full_size_reflections_state {
     pub const SUPERSEDED: u8 = 4;
 }
 
-/// Whether native reflection temporal-resolve shaders (`71883e40620a567a`,
-/// `34992f2b65a789a5`) need the 192-entry (`12x16`) LDS cache widening patch:
-/// required whenever any reflection layer traces at full render resolution
-/// (`global_illumination_quality = ultra`, `reflection_resolution = full`, or
-/// `full_size_reflections = on`).
-fn needs_wide_reflection_lds(gi_quality: Option<f64>, full_refl: bool, full_size_refl: bool) -> bool {
-    gi_quality == Some(3.0) || full_refl || full_size_refl
-}
-
 /// Whether ray-traced reflections should be patched to full render resolution at start.
 pub fn full_reflections() -> bool {
     FULL_REFLECTIONS.load(Ordering::Relaxed)
@@ -1537,13 +1528,9 @@ pub fn load(default_path: PathBuf) {
             ours(o.def.target, o.written());
         }
     }
-    let gi_quality = opts
-        .iter()
-        .find(|o| o.def.key == "global_illumination_quality")
-        .and_then(|o| o.written());
-    if needs_wide_reflection_lds(gi_quality, full_reflections(), full_size_reflections()) {
-        larp_gpu::set_ultra_gi_reflections(true);
-    }
+    // `W23D-5(d)` made the 16x16 (`4,608 B`) reflection cache unconditional on every host,
+    // so toggling `host_ultra_gi_reflections` here would only churn `created-rules.idx`
+    // and disable `emit/replay.rs` fast-path for `full` / `ultra` / `full_size_reflections`.
     let mut set: Vec<String> = opts
         .iter()
         .filter(|o| o.wanted.is_some())
@@ -3475,16 +3462,6 @@ mod floor_tests {
             assert_eq!(get(ptr, limit), Some(0.0));
             assert_eq!(get(ptr, scale), Some(0.0));
         }
-    }
-
-    #[test]
-    fn full_reflections_and_ultra_gi_both_enable_wide_reflection_lds() {
-        assert!(!super::needs_wide_reflection_lds(Some(2.0), false, false));
-        assert!(!super::needs_wide_reflection_lds(None, false, false));
-        assert!(super::needs_wide_reflection_lds(Some(3.0), false, false));
-        assert!(super::needs_wide_reflection_lds(Some(2.0), true, false));
-        assert!(super::needs_wide_reflection_lds(Some(2.0), false, true));
-        assert!(super::needs_wide_reflection_lds(None, true, false));
     }
 
     #[test]

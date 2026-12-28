@@ -260,6 +260,20 @@ pub enum SymbolId {
     ReflSrUpscale,
     RainDropsStrength,
     FrameHeapAlloc,
+    // NS3-8.1: retail `1.0.2.1` world-object pool, shared-shader free UAF, emptied-request
+    // null check, High/Ultra billboard distance, countdown fractional-ms remainder, and
+    // 3.3 s save-wait wall-clock floor.
+    WorldObjectPoolCap,
+    WorldObjectPoolPtr,
+    SharedShaderFree,
+    RequestNullCheck,
+    TreeBillboardDist,
+    CountdownStep,
+    CountdownStoreMs,
+    SaveTimeoutCheck,
+    SaveWaitCall0,
+    SaveWaitCall1,
+    SaveWaitCall2,
 }
 
 impl SymbolId {
@@ -1551,6 +1565,105 @@ pub const RETAIL_1_0_2_1_SYMBOLS: &[SymbolEntry] = &[
         prologue_mask: &[PrologueByte::Wildcard; 4],
         subsystem: Subsystem::Graphics,
     },
+    // NS3-8.1 (`09-darner bc59b57d`): world-object pool `1,500 -> 3,000` init lookup call
+    // and `.data` BSS pool pointer global (`game_scarlett_master.exe` `.pdata` `[0x5bb10c0..0x5bb1140]`).
+    SymbolEntry {
+        id: SymbolId::WorldObjectPoolCap,
+        name: "world_object_pool_cap",
+        rva: 0x05BB_10E0,
+        prologue_mask: exact_bytes![0xE8, 0x5B, 0xDE, 0x51, 0xFF],
+        subsystem: Subsystem::Memory,
+    },
+    SymbolEntry {
+        id: SymbolId::WorldObjectPoolPtr,
+        name: "world_object_pool_ptr",
+        rva: 0x098F_1478,
+        prologue_mask: &[PrologueByte::Wildcard; 8],
+        subsystem: Subsystem::Memory,
+    },
+    // NS3-8.1 (`131-charlatan d77cc08` / Darner `aa6a3bd0`): skip dtor+free of shared shader
+    // pointer `[+0x084D_CA20]` (fixes `+0x5387667` UAF; `.pdata` `[0x328f990..0x328f9d2]`).
+    SymbolEntry {
+        id: SymbolId::SharedShaderFree,
+        name: "shared_shader_free",
+        rva: 0x0328_F9A1,
+        prologue_mask: exact_bytes![
+            0x48, 0x89, 0xF1, 0xE8, 0x87, 0x06, 0xD2, 0x01, 0xBA, 0x40, 0x00, 0x00, 0x00, 0x48,
+            0x89, 0xF1, 0xE8, 0x7A, 0xC7, 0xB0, 0x01
+        ],
+        subsystem: Subsystem::Graphics,
+    },
+    // NS3-8.1 (`131-charlatan d77cc08` / Darner `aa6a3bd0`): guard null `[rdi+0x10]` before
+    // `[rax+0x28]` read (fixes `+0x1EC8C3D`; `.pdata` `[0x1ec84f0..0x1ec8eb3]`).
+    SymbolEntry {
+        id: SymbolId::RequestNullCheck,
+        name: "request_null_check",
+        rva: 0x01EC_8C2F,
+        prologue_mask: exact_bytes![
+            0x48, 0x8B, 0x47, 0x10, 0x49, 0xBC, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+            0x80, 0x78, 0x28, 0x00, 0x0F, 0x88, 0x0C, 0x01, 0x00, 0x00
+        ],
+        subsystem: Subsystem::Streaming,
+    },
+    // NS3-8.1 (clean-room, High/Ultra tree billboard transition scale `[1.5f32, 2.0f32]` in `.rdata`).
+    SymbolEntry {
+        id: SymbolId::TreeBillboardDist,
+        name: "tree_billboard_dist",
+        rva: 0x0620_34C0,
+        prologue_mask: exact_bytes![0x00, 0x00, 0xC0, 0x3F, 0x00, 0x00, 0x00, 0x40],
+        subsystem: Subsystem::Graphics,
+    },
+    // NS3-8.1 (clean-room, countdown clock step entry & frame-only ms store `mov [rcx+0x10], edx`).
+    SymbolEntry {
+        id: SymbolId::CountdownStep,
+        name: "countdown_step",
+        rva: 0x0222_6040,
+        prologue_mask: exact_bytes![
+            0x45, 0x84, 0xC9, 0x74, 0x51, 0xC5, 0xFA, 0x10, 0x1D, 0x73, 0x3E, 0xF3, 0x03, 0x80,
+            0x3D, 0x6C
+        ],
+        subsystem: Subsystem::Other,
+    },
+    SymbolEntry {
+        id: SymbolId::CountdownStoreMs,
+        name: "countdown_store_ms",
+        rva: 0x0222_60F7,
+        prologue_mask: exact_bytes![0x89, 0x51, 0x10],
+        subsystem: Subsystem::Other,
+    },
+    // NS3-8.1 (clean-room, save-memory timeout predicate `.pdata` `[0x25967d0..0x2596806]` and
+    // the three save-wait caller sites that receive a 3.3 s wall-clock floor).
+    SymbolEntry {
+        id: SymbolId::SaveTimeoutCheck,
+        name: "save_timeout_check",
+        rva: 0x0259_67D0,
+        prologue_mask: exact_bytes![
+            0x56, 0x48, 0x83, 0xEC, 0x20, 0x83, 0x79, 0x04, 0x00, 0x74, 0x23, 0x48, 0x89, 0xCE,
+            0xE8, 0xFD
+        ],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::SaveWaitCall0,
+        name: "save_wait_call_0",
+        rva: 0x0289_95BC,
+        prologue_mask: exact_bytes![0xE8, 0x0F, 0xD2, 0xCF, 0xFF],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::SaveWaitCall1,
+        name: "save_wait_call_1",
+        rva: 0x0289_B653,
+        prologue_mask: exact_bytes![0xE8, 0x78, 0xB1, 0xCF, 0xFF],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::SaveWaitCall2,
+        name: "save_wait_call_2",
+        rva: 0x0289_CA9C,
+        prologue_mask: exact_bytes![0xE8, 0x2F, 0x9D, 0xCF, 0xFF],
+        subsystem: Subsystem::Streaming,
+    },
 ];
 
 /// Verified retail `1.0.2.1` constants for Wave 22 (`W22C-1` AVX-512 software occlusion
@@ -2084,6 +2197,30 @@ pub mod ns3_14 {
     pub const GIVE_BACK_RING_FIRST: usize = 8;
     /// Stride in bytes between ring 0 and ring 1.
     pub const GIVE_BACK_RING_STEP: usize = 0x2_7108;
+}
+
+/// Verified retail `1.0.2.1` constants and anchor bytes for `NS3-8.1` runtime
+/// guards (`w22_fixes.rs`).
+pub mod ns3_81 {
+    /// Chained-map lookup callee targeted by `WorldObjectPoolCap` (`0x05BB_10E0`).
+    pub const WORLD_OBJECT_POOL_LOOKUP_RVA: usize = 0x050C_EF40;
+    pub const WORLD_OBJECT_POOL_OLD_CAP: u32 = 1_500;
+    pub const WORLD_OBJECT_POOL_NEW_CAP: u32 = 3_000;
+    /// Shared shader pointer global cleared right after `SharedShaderFree` (`+0x0328_F9B6`).
+    pub const SHARED_SHADER_GLOBAL_RVA: usize = 0x084D_CA20;
+    /// Destructor and 64-byte free targets inside `SharedShaderFree`.
+    pub const SHARED_SHADER_DTOR_RVA: usize = 0x04FB_0030;
+    pub const SHARED_SHADER_FREE_RVA: usize = 0x04D9_C130;
+    /// Skip destination reached by `RequestNullCheck` (`+0x01EC_8C2F`).
+    pub const REQUEST_SKIP_TARGET_RVA: usize = 0x01EC_8D53;
+    /// `vcvttss2si eax, xmm1` (cumulative ms) and `vcvttss2si edx, xmm1` (frame-only ms)
+    /// inside `CountdownStep` (`+0x0222_6040`).
+    pub const COUNTDOWN_SUM_MS_RVA: usize = 0x0222_60D3;
+    pub const COUNTDOWN_SUM_MS_BYTES: [u8; 5] = [0xC4, 0xE1, 0xFA, 0x2C, 0xC1];
+    pub const COUNTDOWN_FRAME_MS_RVA: usize = 0x0222_60EA;
+    pub const COUNTDOWN_FRAME_MS_BYTES: [u8; 5] = [0xC4, 0xE1, 0xFA, 0x2C, 0xD1];
+    /// Console 30 fps wall-clock equivalent of the title's 100-frame save-memory wait.
+    pub const SAVE_WAIT_FLOOR_MS: u64 = 3_300;
 }
 
 /// Callee RVA for `FN2-AUD.4` (`ReverbBlocksFree` `call rel32` target).
@@ -3294,11 +3431,155 @@ mod tests {
     }
 
     #[test]
+    fn ns3_81_retail_symbols_and_targets_verified() {
+        let db = TitleDb::retail_1_0_2_1();
+        let expected: &[(SymbolId, u32, Subsystem)] = &[
+            (SymbolId::WorldObjectPoolCap, 0x05BB_10E0, Subsystem::Memory),
+            (SymbolId::WorldObjectPoolPtr, 0x098F_1478, Subsystem::Memory),
+            (SymbolId::SharedShaderFree, 0x0328_F9A1, Subsystem::Graphics),
+            (SymbolId::RequestNullCheck, 0x01EC_8C2F, Subsystem::Streaming),
+            (SymbolId::TreeBillboardDist, 0x0620_34C0, Subsystem::Graphics),
+            (SymbolId::CountdownStep, 0x0222_6040, Subsystem::Other),
+            (SymbolId::CountdownStoreMs, 0x0222_60F7, Subsystem::Other),
+            (SymbolId::SaveTimeoutCheck, 0x0259_67D0, Subsystem::Streaming),
+            (SymbolId::SaveWaitCall0, 0x0289_95BC, Subsystem::Streaming),
+            (SymbolId::SaveWaitCall1, 0x0289_B653, Subsystem::Streaming),
+            (SymbolId::SaveWaitCall2, 0x0289_CA9C, Subsystem::Streaming),
+        ];
+        for &(id, rva, subsystem) in expected {
+            let entry = db.get(id).expect("NS3-8.1 symbol registered");
+            assert_eq!(entry.rva, rva);
+            assert_eq!(entry.subsystem, subsystem);
+            assert_eq!(db.find_by_rva(rva).unwrap().id, id);
+            assert!(entry.has_verified_prologue());
+        }
+
+        // World-object pool lookup target and 17-bit handle headroom.
+        let pool_bytes = [0xE8u8, 0x5B, 0xDE, 0x51, 0xFF];
+        let pool_entry = db.get(SymbolId::WorldObjectPoolCap).unwrap();
+        assert_eq!(
+            db.verify_prologue_slice(&pool_bytes, pool_entry, None)
+                .unwrap()
+                .bytes_checked,
+            5
+        );
+        let pool_disp = i32::from_le_bytes(pool_bytes[1..5].try_into().unwrap());
+        assert_eq!(
+            (pool_entry.rva as usize + 5).wrapping_add_signed(pool_disp as isize),
+            ns3_81::WORLD_OBJECT_POOL_LOOKUP_RVA
+        );
+        assert!(ns3_81::WORLD_OBJECT_POOL_NEW_CAP > ns3_81::WORLD_OBJECT_POOL_OLD_CAP);
+        assert!(ns3_81::WORLD_OBJECT_POOL_NEW_CAP < 0x1_FFFE);
+
+        // Shared shader free dtor/free call targets and mutation rejection.
+        let sh_bytes = [
+            0x48u8, 0x89, 0xF1, 0xE8, 0x87, 0x06, 0xD2, 0x01, 0xBA, 0x40, 0x00, 0x00, 0x00, 0x48,
+            0x89, 0xF1, 0xE8, 0x7A, 0xC7, 0xB0, 0x01,
+        ];
+        let sh_entry = db.get(SymbolId::SharedShaderFree).unwrap();
+        assert_eq!(
+            db.verify_prologue_slice(&sh_bytes, sh_entry, None)
+                .unwrap()
+                .bytes_checked,
+            21
+        );
+        let dtor_disp = i32::from_le_bytes(sh_bytes[4..8].try_into().unwrap());
+        let free_disp = i32::from_le_bytes(sh_bytes[17..21].try_into().unwrap());
+        assert_eq!(
+            (sh_entry.rva as usize + 8).wrapping_add_signed(dtor_disp as isize),
+            ns3_81::SHARED_SHADER_DTOR_RVA
+        );
+        assert_eq!(
+            (sh_entry.rva as usize + 21).wrapping_add_signed(free_disp as isize),
+            ns3_81::SHARED_SHADER_FREE_RVA
+        );
+        let mut sh_bad = sh_bytes;
+        sh_bad[9] = 0x41;
+        assert!(matches!(
+            db.verify_prologue_slice(&sh_bad, sh_entry, None),
+            Err(TitleDbError::PrologueMismatch {
+                name: "shared_shader_free",
+                offset: 9,
+                ..
+            })
+        ));
+
+        // Request null-check jump target.
+        let req_bytes = [
+            0x48u8, 0x8B, 0x47, 0x10, 0x49, 0xBC, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+            0x80, 0x78, 0x28, 0x00, 0x0F, 0x88, 0x0C, 0x01, 0x00, 0x00,
+        ];
+        let req_entry = db.get(SymbolId::RequestNullCheck).unwrap();
+        assert_eq!(
+            db.verify_prologue_slice(&req_bytes, req_entry, None)
+                .unwrap()
+                .bytes_checked,
+            24
+        );
+        let req_disp = i32::from_le_bytes(req_bytes[20..24].try_into().unwrap());
+        assert_eq!(
+            (req_entry.rva as usize + 24).wrapping_add_signed(req_disp as isize),
+            ns3_81::REQUEST_SKIP_TARGET_RVA
+        );
+
+        // Tree billboard distance `.rdata` table holds `[1.5f32, 2.0f32]`.
+        let tree_bytes = [0x00u8, 0x00, 0xC0, 0x3F, 0x00, 0x00, 0x00, 0x40];
+        let tree_entry = db.get(SymbolId::TreeBillboardDist).unwrap();
+        assert_eq!(
+            db.verify_prologue_slice(&tree_bytes, tree_entry, None)
+                .unwrap()
+                .bytes_checked,
+            8
+        );
+        assert_eq!(f32::from_le_bytes(tree_bytes[0..4].try_into().unwrap()), 1.5);
+        assert_eq!(f32::from_le_bytes(tree_bytes[4..8].try_into().unwrap()), 2.0);
+
+        // Countdown store instruction check.
+        let cd_store = db.get(SymbolId::CountdownStoreMs).unwrap();
+        assert_eq!(
+            db.verify_prologue_slice(&[0x89, 0x51, 0x10], cd_store, None)
+                .unwrap()
+                .bytes_checked,
+            3
+        );
+        assert!(matches!(
+            db.verify_prologue_slice(&[0x89, 0x41, 0x10], cd_store, None),
+            Err(TitleDbError::PrologueMismatch {
+                name: "countdown_store_ms",
+                offset: 1,
+                ..
+            })
+        ));
+
+        // All three save-wait call sites decode cleanly to `SaveTimeoutCheck`.
+        let save_target = db.rva(SymbolId::SaveTimeoutCheck).unwrap() as usize;
+        for (id, bytes) in [
+            (SymbolId::SaveWaitCall0, [0xE8u8, 0x0F, 0xD2, 0xCF, 0xFF]),
+            (SymbolId::SaveWaitCall1, [0xE8u8, 0x78, 0xB1, 0xCF, 0xFF]),
+            (SymbolId::SaveWaitCall2, [0xE8u8, 0x2F, 0x9D, 0xCF, 0xFF]),
+        ] {
+            let entry = db.get(id).unwrap();
+            assert_eq!(
+                db.verify_prologue_slice(&bytes, entry, None)
+                    .unwrap()
+                    .bytes_checked,
+                5
+            );
+            let disp = i32::from_le_bytes(bytes[1..5].try_into().unwrap());
+            assert_eq!(
+                (entry.rva as usize + 5).wrapping_add_signed(disp as isize),
+                save_target
+            );
+        }
+        assert_eq!(ns3_81::SAVE_WAIT_FLOOR_MS, 3_300);
+    }
+
+    #[test]
     fn all_retail_1_0_2_1_symbols_have_non_empty_prologues() {
-        assert_eq!(RETAIL_1_0_2_1_SYMBOLS.len(), 147);
+        assert_eq!(RETAIL_1_0_2_1_SYMBOLS.len(), 158);
         assert!(
             RETAIL_1_0_2_1_SYMBOLS.iter().all(|s| !s.prologue_mask.is_empty()),
-            "all 147 retail 1.0.2.1 TitleDB entries must carry a non-empty prologue_mask"
+            "all 158 retail 1.0.2.1 TitleDB entries must carry a non-empty prologue_mask"
         );
 
         let db = TitleDb::retail_1_0_2_1();

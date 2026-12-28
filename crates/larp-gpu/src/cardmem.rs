@@ -2766,11 +2766,8 @@ static PLACED_SINCE_RESET: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn frame_reset() {
     // `[CLEAN-ROOM]` `<=12 GB` VRAM stale `KeptSlots` sweep (two-phase order-serial guarded).
     let _ = crate::descriptor::host::sweep_kept_on_frame_reset();
-    static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var("LARP_PLACE_AT_RESET").is_ok_and(|v| v.trim() == "0")
-    });
     let n = FRAME_RESETS.fetch_add(1, Relaxed) + 1;
-    if n < 2 || *OFF {
+    if n < 2 {
         return;
     }
     let Some(f) = figures() else { return };
@@ -2781,7 +2778,7 @@ pub(crate) fn frame_reset() {
         used_mb = f.used >> 20,
         target_mb = f.target() >> 20,
         grace_s = RESET_GRACE.as_secs(),
-        "card memory: frame reset placement grace active (LARP_PLACE_AT_RESET=0 disables)"
+        "card memory: frame reset placement grace active"
     );
 }
 

@@ -20,7 +20,7 @@
 //!   Rust with zero detour round-trips.
 
 use std::sync::atomic::{
-    AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
+    AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Relaxed, Release},
 };
 
@@ -845,7 +845,7 @@ struct DirectTableEntry {
 
 /// Direct `larp-gpu::list` function pointers registered at startup to bypass
 /// the always-false inline ring check (`put == 0`) and COM vtable double
-/// dereferences on hot render-thread calls (`LARP_RECOMP_DIRECT_LIST=0` disables).
+/// dereferences on hot render-thread calls.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct DirectListHooks {
@@ -888,35 +888,15 @@ static DIRECT_EXEC_INDIRECT: AtomicUsize = AtomicUsize::new(0);
 static DIRECT_EXEC_INDIRECT_GFX_VA: AtomicUsize = AtomicUsize::new(0);
 static DIRECT_EXEC_INDIRECT_GFX_BUF: AtomicUsize = AtomicUsize::new(0);
 
-/// Registers `larp-gpu::list` direct entry points (disabled if
-/// `LARP_RECOMP_DIRECT_LIST=0`; direct tablefill bridge disabled if
-/// `LARP_DIRECT_TABLE_BRIDGE=0`). Must be called before title threads spawn.
+/// Registers `larp-gpu::list` direct entry points. Must be called before title threads spawn.
 pub fn set_direct_list_hooks(hooks: DirectListHooks) {
-    let off = std::env::var("LARP_RECOMP_DIRECT_LIST").is_ok_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-    });
-    if off {
-        tracing::info!("surgical recomp [render]: direct list bypass disabled (LARP_RECOMP_DIRECT_LIST=0)");
-        return;
-    }
-    let bridge_off = std::env::var("LARP_DIRECT_TABLE_BRIDGE").is_ok_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-    });
     DIRECT_SET_PSO.store(hooks.set_pipeline, Relaxed);
     DIRECT_CMP_TABLE.store(hooks.set_cmp_table, Relaxed);
     DIRECT_GFX_TABLE.store(hooks.set_gfx_table, Relaxed);
-    if bridge_off {
-        DIRECT_CMP_TABLES_BATCH.store(0, Relaxed);
-        DIRECT_GFX_TABLES_BATCH.store(0, Relaxed);
-        ORIG_GFX_FILL.store(0, Relaxed);
-        ORIG_CMP_FILL.store(0, Relaxed);
-        tracing::info!("surgical recomp [render]: direct tablefill bridge disabled (LARP_DIRECT_TABLE_BRIDGE=0)");
-    } else {
-        DIRECT_CMP_TABLES_BATCH.store(hooks.set_cmp_tables_batch, Relaxed);
-        DIRECT_GFX_TABLES_BATCH.store(hooks.set_gfx_tables_batch, Relaxed);
-        ORIG_GFX_FILL.store(hooks.orig_gfx_fill, Relaxed);
-        ORIG_CMP_FILL.store(hooks.orig_cmp_fill, Relaxed);
-    }
+    DIRECT_CMP_TABLES_BATCH.store(hooks.set_cmp_tables_batch, Relaxed);
+    DIRECT_GFX_TABLES_BATCH.store(hooks.set_gfx_tables_batch, Relaxed);
+    ORIG_GFX_FILL.store(hooks.orig_gfx_fill, Relaxed);
+    ORIG_CMP_FILL.store(hooks.orig_cmp_fill, Relaxed);
     DIRECT_CMP_CONSTS.store(hooks.set_cmp_constants, Relaxed);
     DIRECT_GFX_CONSTS.store(hooks.set_gfx_constants, Relaxed);
     DIRECT_CMP_SRV.store(hooks.set_cmp_srv, Relaxed);
@@ -929,8 +909,8 @@ pub fn set_direct_list_hooks(hooks: DirectListHooks) {
     DIRECT_VT_STD.store(hooks.vtable_std, Release);
     DIRECT_VT_NEWER.store(hooks.vtable_newer, Release);
     tracing::info!(
-        direct_table_bridge = !bridge_off && hooks.orig_gfx_fill != 0 && hooks.set_gfx_tables_batch != 0,
-        "surgical recomp [render]: direct larp-gpu::list bypass active (LARP_RECOMP_DIRECT_LIST)"
+        direct_table_bridge = hooks.orig_gfx_fill != 0 && hooks.set_gfx_tables_batch != 0,
+        "surgical recomp [render]: direct larp-gpu::list bypass active"
     );
 }
 
@@ -1092,8 +1072,10 @@ unsafe fn prefetch_t0_ptr(p: *const u8) {
     let _ = p;
 }
 
+#[cfg(test)]
 const GFX_DIRTY_SENTINEL: *const u8 = std::ptr::without_provenance(1);
 
+#[cfg(test)]
 #[inline(always)]
 unsafe fn fetch_gfx_flagged_view(
     p: *const u32,
@@ -1117,6 +1099,7 @@ unsafe fn fetch_gfx_flagged_view(
     }
 }
 
+#[cfg(test)]
 #[inline(always)]
 unsafe fn fetch_gfx_uav_view(p: *const u32, views: *const *const u8) -> (u32, *const u8) {
     // SAFETY: caller guarantees `p` is in-bounds and `e & 0x7FF` is within `views`.
@@ -1130,6 +1113,7 @@ unsafe fn fetch_gfx_uav_view(p: *const u32, views: *const *const u8) -> (u32, *c
     }
 }
 
+#[cfg(test)]
 #[inline(always)]
 unsafe fn resolve_gfx_kind_desc(
     e: u32,
@@ -1147,6 +1131,7 @@ unsafe fn resolve_gfx_kind_desc(
     }
 }
 
+#[cfg(test)]
 #[inline(always)]
 unsafe fn resolve_gfx_stage_kind(
     e: u32,
@@ -1168,6 +1153,7 @@ unsafe fn resolve_gfx_stage_kind(
     }
 }
 
+#[cfg(test)]
 #[inline(always)]
 unsafe fn resolve_gfx_stage_uav(
     e: u32,
@@ -1187,6 +1173,7 @@ unsafe fn resolve_gfx_stage_uav(
     }
 }
 
+#[cfg(test)]
 #[inline(always)]
 unsafe fn resolve_gfx_stage_cbv(view: *const u8, null_cbv_desc: *const u8) -> *const u8 {
     // SAFETY: `addr > 1` is a clean non-null CBV view readable at `+0x38`.
@@ -1203,7 +1190,6 @@ unsafe fn resolve_gfx_stage_cbv(view: *const u8, null_cbv_desc: *const u8) -> *c
     }
 }
 
-static GFX_TABLE_OPT_STATE: AtomicU8 = AtomicU8::new(0);
 static GFX_TABLE_OPT_CALLS: AtomicU64 = AtomicU64::new(0);
 static GFX_TABLE_OPT_SHORT: AtomicU64 = AtomicU64::new(0);
 static GFX_TABLE_OPT_LONG: AtomicU64 = AtomicU64::new(0);
@@ -1227,36 +1213,6 @@ thread_local! {
     };
 }
 
-fn gfx_table_opt_setting(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-}
-
-/// Whether the MLP/branchless/short-batched `fill_gfx_table_native` path is enabled
-/// (default ON; `LARP_GFX_TABLE_OPT=0` restores the baseline loop).
-#[inline(always)]
-fn gfx_table_opt_enabled() -> bool {
-    let s = GFX_TABLE_OPT_STATE.load(Relaxed);
-    if s != 0 {
-        return s == 2;
-    }
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        static INIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on = *INIT.get_or_init(|| {
-            let on = gfx_table_opt_setting(std::env::var("LARP_GFX_TABLE_OPT").ok().as_deref());
-            tracing::info!(
-                on,
-                "render: MLP/branchless/short-batched fill_gfx_table_native (LARP_GFX_TABLE_OPT)"
-            );
-            on
-        });
-        GFX_TABLE_OPT_STATE.store(if on { 2 } else { 1 }, Relaxed);
-        on
-    }
-    init()
-}
-
 #[cold]
 #[inline(never)]
 fn flush_gfx_table_opt_counters(calls: u32, short_batched: u32, long_pipelined: u32) {
@@ -1270,7 +1226,7 @@ fn flush_gfx_table_opt_counters(calls: u32, short_batched: u32, long_pipelined: 
             calls = total,
             short_batched = total_short,
             long_pipelined = total_long,
-            "render: gfx_table_opt active (LARP_GFX_TABLE_OPT)"
+            "render: gfx_table_opt active"
         );
     }
 }
@@ -1684,30 +1640,10 @@ unsafe fn fill_gfx_uav_section(
 /// multiple L1I/iTLB pages, with rare dirty-slot callbacks outlined behind
 /// `extern "C"` boundaries so the 3 descriptor-copy loops stay compact with
 /// zero SEH frames and a single `vzeroupper` at epilogue.
-/// Default-ON (`LARP_GFX_TABLE_OPT=0` restores the baseline loop):
-/// - Unconditionally issues `flags[slot]` and `views[slot]` in parallel (MLP=2)
-/// - Splits clean vs dirty (`flag != 0`) strictly so hot loops carry zero
-///   `addr() == 1` sentinel checks and zero inline dirty-recovery bloat
-/// - Pre-computes branchless `cmov` slot pointers once during fetch (eliminating
-///   null/kind re-computation on resolve and prefetch branches on unbound slots)
 /// - Uses register-only waves for `2..=3`-entry short sections and in-bounds
 ///   `rem > 2` lookahead prefetch for `>= 4`-entry loops.
 #[inline(never)]
 unsafe fn fill_gfx_table_native(
-    base: usize,
-    ring_ctx: *mut u8,
-    layout: *const u8,
-    dst: *mut u8,
-) {
-    if !gfx_table_opt_enabled() {
-        unsafe { fill_gfx_table_native_baseline(base, ring_ctx, layout, dst) };
-        return;
-    }
-    unsafe { fill_gfx_table_native_opt(base, ring_ctx, layout, dst) };
-}
-
-#[inline(never)]
-unsafe fn fill_gfx_table_native_opt(
     base: usize,
     ring_ctx: *mut u8,
     layout: *const u8,
@@ -1785,8 +1721,8 @@ unsafe fn fill_gfx_table_native_opt(
     }
 }
 
-/// Baseline implementation retained strictly for `LARP_GFX_TABLE_OPT=0` kill-switch
-/// and unit equivalence verification.
+/// Baseline implementation retained strictly for unit equivalence verification.
+#[cfg(test)]
 #[cold]
 #[inline(never)]
 unsafe fn fill_gfx_table_native_baseline(
@@ -4192,12 +4128,6 @@ mod tests {
 
     #[test]
     fn fill_gfx_table_native_opt_matches_baseline_across_sizes_and_null_kinds() {
-        assert!(!gfx_table_opt_setting(Some("0")));
-        assert!(!gfx_table_opt_setting(Some(" false ")));
-        assert!(!gfx_table_opt_setting(Some("off")));
-        assert!(gfx_table_opt_setting(Some("1")));
-        assert!(gfx_table_opt_setting(None));
-
         let mut backing = vec![0u8; 0x13000];
         let ring_ctx = unsafe { backing.as_mut_ptr().add(0x12800) };
 
@@ -4265,7 +4195,7 @@ mod tests {
                             layout.as_ptr(),
                             dst_base.as_mut_ptr(),
                         );
-                        fill_gfx_table_native_opt(
+                        fill_gfx_table_native(
                             fake_base,
                             ring_ctx,
                             layout.as_ptr(),
@@ -4446,7 +4376,7 @@ mod tests {
                 let mut dst = vec![0xCCu8; total.max(1) * 32];
                 unsafe {
                     if is_opt {
-                        fill_gfx_table_native_opt(
+                        fill_gfx_table_native(
                             fake_base,
                             ring_ctx,
                             layout.as_ptr(),
