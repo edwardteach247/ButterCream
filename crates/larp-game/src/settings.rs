@@ -1435,7 +1435,18 @@ pub const SETTINGS: &[Setting] = &[
     untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
     untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Start(PASS_AT_START)),
     untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
-    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, BVH_QUALITY, When::Now),
+    // Not When::Now: the title stores the value immediately, but the ray-tracing
+    // structures keep the level they were built with until a restart (this field
+    // does not trigger a frame reset, `02-larpcity acba8b808`).
+    untested(
+        "bvh_quality",
+        "Ray-tracing structure quality",
+        "Quality of the ray-tracing structures.",
+        0x4f8,
+        Kind::I32,
+        BVH_QUALITY,
+        When::Start("the ray-tracing structures keep their boot quality until the next start"),
+    ),
     untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
     untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
     untested("decoration_resolution_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),
@@ -1671,7 +1682,7 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     SettingDef { key: "water_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4dc" },
     SettingDef { key: "async_compute_enabled", env: "", store: SettingStore::SettingsIni, default: "title", domain: "off|on", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4f0" },
     SettingDef { key: "alpha_transmission", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4f4" },
-    SettingDef { key: "bvh_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra|ultra+", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4f8" },
+    SettingDef { key: "bvh_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra|ultra+", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4f8" },
     SettingDef { key: "damage_models_enabled", env: "", store: SettingStore::SettingsIni, default: "title", domain: "off|on", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4fc" },
     SettingDef { key: "decal_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x500" },
     SettingDef { key: "decoration_resolution_shift", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0|1|2|3", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x504" },
@@ -2208,6 +2219,29 @@ mod level_tests {
         let bvh = SETTINGS.iter().find(|s| s.key == "bvh_quality").expect("bvh_quality");
         assert_eq!(bvh.choices, BVH_QUALITY);
         assert_eq!(bvh.target, field(0x4f8, Kind::I32));
+    }
+
+    #[test]
+    fn bvh_quality_waits_for_restart_and_sharpen_stays_live_at_2c8() {
+        let bvh = SETTINGS.iter().find(|s| s.key == "bvh_quality").expect("bvh_quality");
+        assert!(matches!(bvh.when, super::When::Start(_)), "{:?}", bvh.when);
+        assert_eq!(
+            super::setting_def("bvh_quality").expect("bvh_quality schema").when,
+            super::SettingApplyWhen::Restart
+        );
+        let async_c = SETTINGS.iter().find(|s| s.key == "async_compute_enabled").expect("async_compute_enabled");
+        assert!(matches!(async_c.when, super::When::Start(_)), "{:?}", async_c.when);
+        assert_eq!(
+            super::setting_def("async_compute_enabled").expect("async_compute_enabled schema").when,
+            super::SettingApplyWhen::Restart
+        );
+        let sharpen = SETTINGS.iter().find(|s| s.key == "sharpen_intensity").expect("sharpen_intensity");
+        assert_eq!(sharpen.target, field(0x2c8, Kind::F32));
+        assert_eq!(sharpen.when, super::When::Now);
+        assert_eq!(
+            super::setting_def("sharpen_intensity").expect("sharpen_intensity schema").when,
+            super::SettingApplyWhen::Live
+        );
     }
 
     #[test]

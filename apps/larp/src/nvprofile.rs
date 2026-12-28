@@ -488,13 +488,29 @@ impl Api {
     }
 }
 
+/// Process-wide serialization for NvAPI DRS sessions. Each [`Drs::open`]
+/// initializes NVAPI and opens a DRS session; holding this lock until after
+/// `NvAPI_DRS_DestroySession` keeps concurrent callers (e.g. startup advisor
+/// checks vs CLI/UI actions) from overlapping inside the driver.
+static ONE_SESSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn acquire_session_lock() -> std::sync::MutexGuard<'static, ()> {
+    // Guards no Rust state: recover cleanly after a panic so later queries keep working.
+    ONE_SESSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 struct Drs {
     api: Api,
     session: Session,
+    // Declared last so `Drs::drop` destroys the session before releasing `ONE_SESSION`.
+    _session_guard: std::sync::MutexGuard<'static, ()>,
 }
 
 impl Drs {
     fn open() -> Result<Self> {
+        let session_guard = acquire_session_lock();
         let api = Api::load()?;
         let mut session: Session = std::ptr::null_mut();
         // SAFETY: valid out-pointer to NvDRSSessionHandle.
@@ -502,7 +518,11 @@ impl Drs {
         if status != OK {
             bail!("NvAPI_DRS_CreateSession failed ({status})");
         }
-        let drs = Self { api, session };
+        let drs = Self {
+            api,
+            session,
+            _session_guard: session_guard,
+        };
         // SAFETY: `drs.session` is live.
         let status = unsafe { (drs.api.load_settings)(drs.session) };
         if status != OK {
@@ -1539,5 +1559,32 @@ mod tests {
         apply_options(&mut fake, 1, &with_heap).unwrap();
         assert_eq!(fake.heap, Some(bytes_of(1024)));
         assert_eq!(fake.rbar_calls, 1);
+    }
+
+    #[test]
+    fn drs_session_lock_serializes_threads_and_recovers_from_poison() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let guard = acquire_session_lock();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let _g = acquire_session_lock();
+            entered_tx.send(()).unwrap();
+        });
+        assert!(
+            entered_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "second thread must wait while ONE_SESSION is held"
+        );
+        drop(guard);
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        waiter.join().unwrap();
+
+        let _ = std::panic::catch_unwind(|| {
+            let _poison = acquire_session_lock();
+            panic!("intentional poison check");
+        });
+        let recovered = acquire_session_lock();
+        drop(recovered);
     }
 }
