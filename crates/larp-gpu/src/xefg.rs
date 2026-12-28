@@ -233,12 +233,64 @@ enum Startup {
 
 static STARTUP: AtomicU8 = AtomicU8::new(Startup::Pending as u8);
 static PAUSED: AtomicBool = AtomicBool::new(false);
+static AUTO_DISABLED: AtomicBool = AtomicBool::new(false);
 static REBUILD_SWAPCHAIN: AtomicBool = AtomicBool::new(false);
 static SWAPCHAIN_CREATE_FAILED: AtomicBool = AtomicBool::new(false);
 static CAPPED_TO: AtomicU32 = AtomicU32::new(0);
 static NEXT_ID: AtomicU32 = AtomicU32::new(0);
 static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
+
+/// Consecutive black or failed XeFG frames before auto-disabling generation for
+/// the session while keeping Intel's proxy swap chain in bypass mode (`132-hustler-amd 7a2a943`).
+const BLACK_FAIL_STRIKES: u32 = 3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BlackScreenGuard {
+    strikes: u32,
+    disabled: bool,
+}
+
+impl BlackScreenGuard {
+    /// Records an enabled XeFG frame outcome. Healthy frames reset the consecutive
+    /// strike count; returns `true` on the exact transition that trips auto-disable.
+    fn observe(&mut self, healthy: bool) -> bool {
+        if self.disabled {
+            return false;
+        }
+        if healthy {
+            self.strikes = 0;
+            return false;
+        }
+        self.strikes = self.strikes.saturating_add(1);
+        if self.strikes >= BLACK_FAIL_STRIKES {
+            self.disabled = true;
+            return true;
+        }
+        false
+    }
+
+    fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+}
+
+/// Guards against submitting XeFG on undrawn / duplicate-present frames where no
+/// new draw call ran since the previous XeFG evaluation (`132-hustler-amd 7a2a943`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UndrawnGuard {
+    last_drawn: u64,
+}
+
+impl UndrawnGuard {
+    fn allow_submit(&mut self, drawn_now: u64) -> bool {
+        if drawn_now == 0 || drawn_now == self.last_drawn {
+            return false;
+        }
+        self.last_drawn = drawn_now;
+        true
+    }
+}
 
 fn phase(requested: bool, state: u8) -> Startup {
     // Once Intel's proxy swap chain is active, keep it alive in bypass mode
@@ -270,11 +322,11 @@ pub(crate) fn presents() -> bool {
     STARTUP.load(Acquire) == Startup::Active as u8
 }
 
-/// A live XeSS swap chain with generation selected and not paused, including
+/// A live XeSS swap chain with generation selected and not paused/auto-disabled, including
 /// its first frame (`04-jaxe 60bcd99`).
 #[allow(dead_code)]
 pub(crate) fn active() -> bool {
-    presents() && on() && !PAUSED.load(Relaxed)
+    presents() && on() && !PAUSED.load(Relaxed) && !AUTO_DISABLED.load(Acquire)
 }
 
 /// Pauses or resumes XeSS-FG generation without tearing down Intel's proxy swap chain.
@@ -883,6 +935,10 @@ struct Running {
     tagged_streak: u32,
     /// Consecutive presents showing fewer pictures than the multiplier.
     short: ShortRun,
+    /// Skips XeFG submission on undrawn / duplicate-present frames.
+    undrawn: UndrawnGuard,
+    /// 3-strike consecutive black/failed-frame auto-disable state machine.
+    guard: BlackScreenGuard,
     /// Timestamp of the last tagged present for `frame_render_time` when legacy markers drive `tag()`.
     last_present: Option<Instant>,
 }
@@ -1191,6 +1247,8 @@ fn build(
         tagged: false,
         tagged_streak: 0,
         short: ShortRun::default(),
+        undrawn: UndrawnGuard::default(),
+        guard: BlackScreenGuard::default(),
         last_present: None,
     };
     Ok((swap_chain, running, actual_mult))
@@ -1333,7 +1391,21 @@ pub(crate) fn tag(
     // XeSS-FG immediately while keeping the proxy swap chain alive (`WL-A12`).
     // Pause strictly on `overlay::menu_shown()` (`Place::Middle` F10 menu), never
     // F9 corner HUD or top toasts (`Place::Corner`/`Place::Top`).
-    if !wanted_now() || generation_blocked(want_mult, PAUSED.load(Relaxed), crate::overlay::menu_shown()) {
+    if r.guard.is_disabled()
+        || !wanted_now()
+        || generation_blocked(want_mult, PAUSED.load(Relaxed), crate::overlay::menu_shown())
+    {
+        set_enabled(api, r, false);
+        return None;
+    }
+    if !r.undrawn.allow_submit(crate::draw::drawn()) {
+        COUNTS[UNDRAWN_SKIPS].fetch_add(1, Relaxed);
+        static SAID_UNDRAWN: AtomicBool = AtomicBool::new(false);
+        if !SAID_UNDRAWN.swap(true, Relaxed) {
+            tracing::info!(
+                "XeSS frame generation: skipping submission on undrawn/duplicate frame (said once)"
+            );
+        }
         set_enabled(api, r, false);
         return None;
     }
@@ -1484,6 +1556,14 @@ pub(crate) fn tag(
                 "XeSS frame generation: a frame could not be tagged; presenting as is (said once)"
             );
         }
+        if r.guard.observe(false) {
+            AUTO_DISABLED.store(true, Release);
+            tracing::error!(
+                strikes = BLACK_FAIL_STRIKES,
+                code,
+                "XeSS frame generation: auto-disabled after {BLACK_FAIL_STRIKES} consecutive tag failures; staying in bypass mode"
+            );
+        }
         set_enabled(api, r, false);
         return Some(input.lease);
     }
@@ -1500,7 +1580,8 @@ const PRESENTS: usize = 2;
 const WITH_GENERATED: usize = 3;
 const SHORT_PRESENTS: usize = 4;
 const CAMERA_FALLBACKS: usize = 5;
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const UNDRAWN_SKIPS: usize = 6;
+static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 static LAST_RESULT: AtomicI32 = AtomicI32::new(0);
 static LAST_ENABLED: AtomicU32 = AtomicU32::new(0);
 
@@ -1516,7 +1597,7 @@ fn report() {
         }
         _ => *last = Some(now),
     }
-    let [tagged, no_inputs, presents, with_generated, short_presents, camera_fallbacks] =
+    let [tagged, no_inputs, presents, with_generated, short_presents, camera_fallbacks, undrawn_skips] =
         COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
     tracing::info!(
         presents,
@@ -1525,6 +1606,7 @@ fn report() {
         with_generated,
         short_presents,
         camera_fallbacks,
+        undrawn_skips,
         last_result = LAST_RESULT.load(Relaxed),
         reported_enabled = LAST_ENABLED.load(Relaxed),
         "XeSS frame generation: status over the last 5 s"
@@ -1615,6 +1697,15 @@ pub(crate) fn after_present() {
                 "XeSS frame generation: last_status query failed; clearing observed state"
             );
         }
+        if r.enabled && r.guard.observe(false) {
+            AUTO_DISABLED.store(true, Release);
+            tracing::error!(
+                strikes = BLACK_FAIL_STRIKES,
+                code = status_code,
+                "XeSS frame generation: auto-disabled after {BLACK_FAIL_STRIKES} consecutive black/failed frames; staying in bypass mode"
+            );
+            set_enabled(api, r, false);
+        }
         report();
         for id in sleep_window {
             running = sleep(api, &presenter_guard, running, id);
@@ -1641,21 +1732,37 @@ pub(crate) fn after_present() {
     LAST_RESULT.store(status.frame_gen_result, Relaxed);
     LAST_ENABLED.store(status.is_frame_gen_enabled, Relaxed);
     report();
-    if r.enabled && status.frame_gen_result < 0 {
-        static SAID_FAIL: AtomicU64 = AtomicU64::new(0);
-        let n = SAID_FAIL.fetch_add(1, Relaxed);
-        if n < 4 || n.is_multiple_of(256) {
-            tracing::warn!(
-                result = status.frame_gen_result,
-                count = n + 1,
-                "XeSS frame generation: generating failed; paused for this frame"
-            );
-        }
-        set_enabled(api, r, false);
-    } else if r.enabled && status.frames_presented > 1 {
-        crate::overlay::perf::presented_more(u64::from(status.frames_presented - 1));
-        if first_generated {
-            tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
+    if r.enabled {
+        let healthy = status.frame_gen_result >= 0 && (!r.tagged || status.frames_presented > 0);
+        if !healthy {
+            static SAID_FAIL: AtomicU64 = AtomicU64::new(0);
+            let n = SAID_FAIL.fetch_add(1, Relaxed);
+            if n < 4 || n.is_multiple_of(256) {
+                tracing::warn!(
+                    result = status.frame_gen_result,
+                    presented = status.frames_presented,
+                    count = n + 1,
+                    "XeSS frame generation: generating failed or presented 0 frames; paused for this frame"
+                );
+            }
+            if r.guard.observe(false) {
+                AUTO_DISABLED.store(true, Release);
+                tracing::error!(
+                    strikes = BLACK_FAIL_STRIKES,
+                    result = status.frame_gen_result,
+                    presented = status.frames_presented,
+                    "XeSS frame generation: auto-disabled after {BLACK_FAIL_STRIKES} consecutive black/failed frames; staying in bypass mode"
+                );
+            }
+            set_enabled(api, r, false);
+        } else {
+            let _ = r.guard.observe(true);
+            if status.frames_presented > 1 {
+                crate::overlay::perf::presented_more(u64::from(status.frames_presented - 1));
+                if first_generated {
+                    tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
+                }
+            }
         }
     }
     // Prime sleep for `N` and `N+1` on the presenting thread (`51-larp-battlemage bb7cb0b`)
@@ -1852,6 +1959,33 @@ mod tests {
         assert_eq!(wrap.simulation_start(t0), Some(0));
         // Camera fallback counter index stays within COUNTS bounds.
         assert!(CAMERA_FALLBACKS < COUNTS.len());
+    }
+
+    #[test]
+    fn undrawn_guard_and_three_strike_black_screen_auto_disable() {
+        let mut undrawn = UndrawnGuard::default();
+        assert!(!undrawn.allow_submit(0), "never submit before any draw");
+        assert!(undrawn.allow_submit(10), "first drawn frame submits");
+        assert!(!undrawn.allow_submit(10), "duplicate undrawn present skipped");
+        assert!(undrawn.allow_submit(25), "next drawn frame submits");
+        assert!(UNDRAWN_SKIPS < COUNTS.len());
+
+        let mut guard = BlackScreenGuard::default();
+        assert!(!guard.is_disabled());
+        // Two consecutive strikes do not trip; a healthy frame resets back to 0.
+        assert!(!guard.observe(false));
+        assert!(!guard.observe(false));
+        assert!(!guard.observe(true));
+        assert_eq!(guard.strikes, 0);
+        assert!(!guard.is_disabled());
+        // Three consecutive strikes trip auto-disable once and remain latched.
+        assert!(!guard.observe(false));
+        assert!(!guard.observe(false));
+        assert!(guard.observe(false));
+        assert!(guard.is_disabled());
+        assert!(!guard.observe(true), "auto-disable stays latched after tripping");
+        assert!(guard.is_disabled());
+        assert!(!guard.observe(false));
     }
 
     #[test]
