@@ -247,6 +247,24 @@ impl Module {
                 };
                 need(field == Some(ty), "extract index or type mismatch")
             }
+            Op::ExtractElement(vec, idx) => {
+                let elem = match self.ty_def(of(*vec)) {
+                    TypeDef::Vector(n, t) => {
+                        if let Some(k) = self.int_value(*idx)
+                            && (k < 0 || (k as u64) >= u64::from(*n))
+                        {
+                            return Err("extractelement index out of bounds");
+                        }
+                        Some(*t)
+                    }
+                    _ => None,
+                };
+                need(
+                    self.ty_int_bits(of(*idx)).is_some(),
+                    "extractelement index is not an integer",
+                )?;
+                need(elem == Some(ty), "extractelement type mismatch")
+            }
             Op::Call(f, args) => {
                 let TypeDef::Func(ret, params) = self.ty_def(self.funcs[*f as usize].ty) else {
                     return Err("callee is not a function");

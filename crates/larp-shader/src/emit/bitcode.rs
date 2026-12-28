@@ -21,6 +21,7 @@ mod legacy;
 mod loops;
 mod mesh_fold;
 pub mod opt;
+pub(crate) mod pack;
 mod pairs;
 pub(crate) mod pass;
 mod remat;
@@ -118,6 +119,7 @@ pub(super) enum TypeDef {
     Ptr(Ty, u32),
     Struct(Option<String>, Vec<Ty>),
     Array(u32, Ty),
+    Vector(u32, Ty),
     Func(Ty, Vec<Ty>),
 }
 
@@ -279,6 +281,7 @@ pub(super) enum Op {
     Cmp(u8, V, V),
     Select(V, V, V),
     Extract(V, u32),
+    ExtractElement(V, V),
     Call(u32, Vec<V>),
     /// Filled in later: (value, block).
     Phi(Vec<(V, usize)>),
@@ -704,6 +707,9 @@ impl Module {
     pub fn array(&mut self, n: u32, of: Ty) -> Ty {
         self.ty(TypeDef::Array(n, of))
     }
+    pub fn vector(&mut self, n: u32, of: Ty) -> Ty {
+        self.ty(TypeDef::Vector(n, of))
+    }
     pub fn named_struct(&mut self, name: &str, fields: Vec<Ty>) -> Ty {
         self.ty(TypeDef::Struct(Some(name.into()), fields))
     }
@@ -1059,7 +1065,7 @@ impl Module {
                 !incoming.is_empty()
                     && incoming.iter().all(|&(y, _)| self.is_computed_within(y, steps))
             }
-            Op::Extract(y, _) => self.is_computed_within(*y, steps),
+            Op::Extract(y, _) | Op::ExtractElement(y, _) => self.is_computed_within(*y, steps),
             Op::Call(f, args) => self.funcs[*f as usize]
                 .name
                 .strip_prefix("dx.op.")
@@ -2474,6 +2480,23 @@ impl Module {
         };
         self.push(block, ty, Op::Extract(agg, index))
     }
+    pub fn extract_element(&mut self, block: usize, vec: V, idx: V) -> V {
+        if matches!(vec, V::Inst(_)) {
+            for &id in self.blocks[block].body.iter().rev().take(8) {
+                if let Op::ExtractElement(v, i) = &self.insts[id as usize].op
+                    && *v == vec
+                    && *i == idx
+                {
+                    return V::Inst(id);
+                }
+            }
+        }
+        let ty = match &self.types[self.type_of(vec).0 as usize] {
+            TypeDef::Vector(_, t) => *t,
+            t => panic!("extractelement from {t:?}"),
+        };
+        self.push(block, ty, Op::ExtractElement(vec, idx))
+    }
     pub fn call(&mut self, block: usize, f: V, args: Vec<V>) -> V {
         let V::Func(i) = f else {
             panic!("call of a non-function")
@@ -3115,6 +3138,95 @@ impl Module {
         (rpo, preds, idom)
     }
 
+    /// Propagates dominating false edges of `br i1 (select p, a && b, true), t, f`
+    /// (or bare `a && b`): in `f` and every block strictly dominated by `f`,
+    /// `!(a && b)` is mathematically guaranteed `true` for every active lane.
+    /// Simplifies `dx.op.waveActiveBallot(116, select(a, !b, true))` (and the
+    /// commutative `(b, a)` / `xor` forms) to `dx.op.waveActiveBallot(116, true)`.
+    /// Bit-exact for every wave size and avoids AMD `amdxc64.dll+0x672188` (`read=0x0`)
+    /// on `002e93a6` / `dbdbf362` `first_lane` reductions after a dominating NAND guard.
+    pub(super) fn fold_dom_false_nand_ballots(&mut self) -> u32 {
+        let has_ballot = self.funcs.iter().any(|f| f.name == "dx.op.waveActiveBallot");
+        if !has_ballot || self.blocks.is_empty() {
+            return 0;
+        }
+        let Some(&i1_id) = self.type_ids.get(&TypeDef::Int(1)) else {
+            return 0;
+        };
+        let i1t = Ty(i1_id);
+        let Some(&true_cid) = self.const_ids.get(&(i1t, Const::Int(-1))) else {
+            return 0;
+        };
+        let yes = V::Const(true_cid);
+        let dom = self.dominator_tree();
+        let (rpo, preds, idom) = (dom.order, dom.preds, dom.idom);
+        let is_not_of = |insts: &[Inst], v: V| -> Option<V> {
+            let V::Inst(id) = v else { return None };
+            match insts.get(id as usize)?.op {
+                Op::Bin(Bin::Xor, a, b) if b == yes => Some(a),
+                Op::Bin(Bin::Xor, a, b) if a == yes => Some(b),
+                _ => None,
+            }
+        };
+        let mut proven_nand: Vec<Vec<(V, V)>> = vec![Vec::new(); self.blocks.len()];
+        let mut folded = 0u32;
+        for &b in &rpo {
+            let parent = idom[b];
+            if parent != b && parent != usize::MAX && !proven_nand[parent].is_empty() {
+                let inherited = proven_nand[parent].clone();
+                proven_nand[b].extend_from_slice(&inherited);
+            }
+            if preds[b].len() == 1 {
+                let p = preds[b][0];
+                if let Some(Term::CondBr(V::Inst(c_id), t, f)) = self.blocks[p].term
+                    && f == b
+                    && t != f
+                {
+                    let inner = match self.insts[c_id as usize].op {
+                        Op::Select(_, tv, fv) if fv == yes => tv,
+                        _ => V::Inst(c_id),
+                    };
+                    if let V::Inst(and_id) = inner
+                        && let Op::Bin(Bin::And, x, y) = self.insts[and_id as usize].op
+                    {
+                        proven_nand[b].push((x, y));
+                    }
+                }
+            }
+            if proven_nand[b].is_empty() {
+                continue;
+            }
+            for i in 0..self.blocks[b].body.len() {
+                let id = self.blocks[b].body[i];
+                let (f_idx, arg1) = match &self.insts[id as usize].op {
+                    Op::Call(f, args) if args.len() == 2 => (*f, args[1]),
+                    _ => continue,
+                };
+                if self.funcs[f_idx as usize].name != "dx.op.waveActiveBallot" || arg1 == yes {
+                    continue;
+                }
+                let V::Inst(g_id) = arg1 else { continue };
+                let Op::Select(a, tv, fv) = self.insts[g_id as usize].op else {
+                    continue;
+                };
+                if fv != yes {
+                    continue;
+                }
+                let Some(b_val) = is_not_of(&self.insts, tv) else {
+                    continue;
+                };
+                let holds = proven_nand[b]
+                    .iter()
+                    .any(|&(x, y)| (x == a && y == b_val) || (x == b_val && y == a));
+                if holds && let Op::Call(_, ref mut args) = self.insts[id as usize].op {
+                    args[1] = yes;
+                    folded += 1;
+                }
+            }
+        }
+        folded
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let est_words = self
             .insts
@@ -3213,6 +3325,7 @@ impl Module {
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
+                TypeDef::Vector(n, e) => w.record(12, &[u64::from(*n), u64::from(e.0)]),
                 TypeDef::Struct(name, fields) => {
                     r.clear();
                     r.push(0);
@@ -3541,6 +3654,7 @@ impl Module {
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
                     Op::Extract(a, idx) => w.record(26, &[rel(*a), u64::from(*idx)]),
+                    Op::ExtractElement(vec, idx) => w.record(6, &[rel(*vec), rel(*idx)]),
                     Op::Call(f, args) => {
                         r.clear();
                         r.extend([0, 1 << 15, u64::from(self.funcs[*f as usize].ty.0)]);
@@ -3622,7 +3736,11 @@ const MD_KIND_DX_PRECISE: u64 = 15;
 /// Calls `f` with every value `op` reads, in operand order.
 fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
     match op {
-        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+        Op::Bin(_, a, b)
+        | Op::Cmp(_, a, b)
+        | Op::Store(a, b)
+        | Op::AtomicRmw(_, a, b)
+        | Op::ExtractElement(a, b) => {
             f(*a);
             f(*b);
         }
@@ -3643,7 +3761,11 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
 
 fn map_operands(op: &mut Op, mut f: impl FnMut(&mut V)) {
     match op {
-        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+        Op::Bin(_, a, b)
+        | Op::Cmp(_, a, b)
+        | Op::Store(a, b)
+        | Op::AtomicRmw(_, a, b)
+        | Op::ExtractElement(a, b) => {
             f(a);
             f(b);
         }
@@ -4110,5 +4232,107 @@ mod tests {
         validator
             .validate(&mut dxil)
             .expect("dxil.dll must validate VS with !dx.precise METADATA_ATTACHMENT");
+    }
+
+    #[test]
+    fn dom_false_nand_ballot_folds_to_true_and_validates() {
+        use super::super::shader::{flags, Shader};
+        use crate::emit::validator::Validator;
+
+        let mut s = Shader::new(false);
+        s.threads = Some([32, 1, 1]);
+        s.wave_size = Some(32);
+        let b0 = s.entry;
+        let b_body = s.m.new_block();
+        let b_arm = s.m.new_block();
+        let b_merge = s.m.new_block();
+        let b_exit = s.m.new_block();
+        let i32t = s.t.i32;
+        let four = s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let lane = s.op(b0, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let z0 = s.m.i32(0);
+        let k1 = s.m.i32(1);
+        let k2 = s.m.i32(2);
+        let yes = s.m.bool(true);
+        let p = s.m.cmp(b0, pred::NE, lane, z0);
+        let a = s.m.cmp(b0, pred::EQ, lane, k1);
+        let b = s.m.cmp(b0, pred::EQ, lane, k2);
+        let both = s.m.bin(b0, Bin::And, a, b);
+        let skip = s.m.select(b0, p, both, yes);
+        s.m.terminate(b0, Term::CondBr(skip, b_exit, b_body));
+
+        let nb = s.m.bin(b_body, Bin::Xor, b, yes);
+        let g1 = s.m.select(b_body, a, nb, yes);
+        let _bal1 = s.op(b_body, "waveActiveBallot", Attr::NoUnwind, four, 116, &[g1]);
+        s.m.terminate(b_body, Term::CondBr(p, b_arm, b_merge));
+
+        s.m.terminate(b_arm, Term::Br(b_merge));
+
+        // Dominated by `b_body`, commutative `(b, !a)` form must also fold.
+        let na = s.m.bin(b_merge, Bin::Xor, yes, a);
+        let g2 = s.m.select(b_merge, b, na, yes);
+        let _bal2 = s.op(b_merge, "waveActiveBallot", Attr::NoUnwind, four, 116, &[g2]);
+        s.m.terminate(b_merge, Term::Ret);
+        s.m.terminate(b_exit, Term::Ret);
+
+        s.flags |= flags::WAVE_OPS;
+        assert_eq!(s.m.fold_dom_false_nand_ballots(), 2);
+
+        let non_true_ballots = s.m.blocks.iter().flat_map(|blk| blk.body.iter()).filter(|&&id| {
+            matches!(&s.m.insts[id as usize].op, Op::Call(f, args) if s.m.funcs[*f as usize].name == "dx.op.waveActiveBallot" && args[1] != yes)
+        }).count();
+        assert_eq!(non_true_ballots, 0, "expected both dominated NAND ballots to fold to true");
+
+        let mut dxil = s.finish();
+
+        let vp = Validator::default_path().expect("dxil.dll not found");
+        let mut validator = Validator::load(Some(&vp)).expect("load dxil.dll");
+        validator
+            .validate(&mut dxil)
+            .expect("dxil.dll must validate shader after dom_false_nand_ballot fold");
+    }
+
+    #[test]
+    fn dom_false_nand_ballot_skips_true_edge_multipred_and_unrelated() {
+        let mut m = Module::default();
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let four = m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let b0 = m.new_block();
+        let b_true = m.new_block();
+        let b_false = m.new_block();
+        let b_join = m.new_block();
+        let yes = m.bool(true);
+        let f_bal = {
+            let fty = m.func_ty(four, vec![i32t, i1t]);
+            m.ptr(fty);
+            m.function("dx.op.waveActiveBallot", fty, Some(Attr::NoUnwind), false)
+        };
+        let op116 = m.i32(116);
+        let a = m.bool(false);
+        let b = m.bool(false);
+        let c = m.bool(false);
+        let both = m.bin(b0, Bin::And, a, b);
+        m.terminate(b0, Term::CondBr(both, b_true, b_false));
+
+        // True edge: `!(a && b)` does NOT hold.
+        let nb_t = m.bin(b_true, Bin::Xor, b, yes);
+        let g_t = m.select(b_true, a, nb_t, yes);
+        let _bt = m.call(b_true, f_bal, vec![op116, g_t]);
+        m.terminate(b_true, Term::Br(b_join));
+
+        // False edge with unrelated `(a, c)`: must NOT fold.
+        let nc = m.bin(b_false, Bin::Xor, c, yes);
+        let g_f = m.select(b_false, a, nc, yes);
+        let _bf = m.call(b_false, f_bal, vec![op116, g_f]);
+        m.terminate(b_false, Term::Br(b_join));
+
+        // Multi-predecessor join: must NOT fold.
+        let nb_j = m.bin(b_join, Bin::Xor, b, yes);
+        let g_j = m.select(b_join, a, nb_j, yes);
+        let _bj = m.call(b_join, f_bal, vec![op116, g_j]);
+        m.terminate(b_join, Term::Ret);
+
+        assert_eq!(m.fold_dom_false_nand_ballots(), 0);
     }
 }

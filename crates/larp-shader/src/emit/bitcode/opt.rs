@@ -840,6 +840,7 @@ enum Key {
     Cmp(u8, V, V),
     Select(V, V, V),
     Extract(V, u32),
+    ExtractElement(V, V),
     Call(u32, Vec<V>),
     Gep(Ty, V, Vec<V>),
     Load(V),
@@ -947,6 +948,11 @@ fn inst_key_hash(ctx: &KeyCtx<'_>, i: u32) -> Option<u64> {
             a.hash(&mut h);
             h.add(u64::from(*n));
         }
+        Op::ExtractElement(v, idx) => {
+            h.add(8);
+            v.hash(&mut h);
+            idx.hash(&mut h);
+        }
         Op::Call(f, args) => {
             h.add(5);
             h.add(u64::from(*f));
@@ -1003,6 +1009,7 @@ fn inst_key_eq(ctx: &KeyCtx<'_>, a_idx: u32, b_idx: u32) -> bool {
         }
         (Op::Select(c1, t1, f1), Op::Select(c2, t2, f2)) => c1 == c2 && t1 == t2 && f1 == f2,
         (Op::Extract(x1, n1), Op::Extract(x2, n2)) => x1 == x2 && n1 == n2,
+        (Op::ExtractElement(v1, i1), Op::ExtractElement(v2, i2)) => v1 == v2 && i1 == i2,
         (Op::Call(f1, args1), Op::Call(f2, args2)) => {
             if f1 != f2 || args1.len() != args2.len() {
                 return false;
@@ -1886,7 +1893,11 @@ pub(super) fn resolve(repl: &[Option<V>], mut v: V) -> V {
 /// Replaces every value `op` reads by `f` of it.
 pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
-        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+        Op::Bin(_, a, b)
+        | Op::Cmp(_, a, b)
+        | Op::Store(a, b)
+        | Op::AtomicRmw(_, a, b)
+        | Op::ExtractElement(a, b) => {
             *a = f(*a);
             *b = f(*b);
         }
@@ -11341,6 +11352,7 @@ impl Module {
             | Op::Cmp(..)
             | Op::Select(..)
             | Op::Extract(..)
+            | Op::ExtractElement(..)
             | Op::Gep(..) => Effect::Pure,
             Op::Load(p) => {
                 // A constant table reads the same whatever is stored.
@@ -11973,6 +11985,7 @@ impl Module {
             Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
             Op::Select(c, t, f) => Key::Select(*c, *t, *f),
             Op::Extract(a, n) => Key::Extract(*a, *n),
+            Op::ExtractElement(v, idx) => Key::ExtractElement(*v, *idx),
             Op::Call(f, args) => {
                 let name = self.funcs[*f as usize].name.as_str();
                 // NVIDIA's DXIL compiler (`nvgpucomp64.dll`) crashes with an access

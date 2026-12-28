@@ -438,7 +438,7 @@ impl Module {
             Op::Cmp(p, _, _) => *p >= 32, // integer icmp only
             Op::Select(_, _, _) => true,
             Op::Cast(Cast::Bitcast, _) => true,
-            Op::Extract(_, _) => true,
+            Op::Extract(_, _) | Op::ExtractElement(_, _) => true,
             Op::Call(f, _) => {
                 *f == fns.heap_fn
                     || *f == fns.ann_fn

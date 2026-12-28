@@ -303,14 +303,15 @@ pub use shader::{
     PS_USER_DATA_REG, ROOT_CBV_SPACE, SAMPLER_SPACE, SHIFT_MASK, SHIFT_STRUCTURE,
     SLOT_DIRECT_BASE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT,
     SLOT_TABLES, SLOT_TABLES_PS, TABLE_SHIFT_SHIFT, TABLE_SLOT_MASK, TABLE_STRUCTURE,
-    USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_REFLECTIONS,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO, VIEW_CONSTANT, REFLECTION_FRAME,
-    REFLECTION_LAYER_SIZE, REFLECTION_OPAQUE_SIZE, REFLECTION_RATES, VIEW_INTEGER,
-    VIEW_SHIFT_MASK, VIEW_SHIFT_SHIFT, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRUCTURE,
+    USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_PACKED_GROUPS, USER_QUAD_MASK,
+    USER_REFLECTIONS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO, VIEW_CONSTANT,
+    REFLECTION_FRAME, REFLECTION_LAYER_SIZE, REFLECTION_OPAQUE_SIZE, REFLECTION_RATES,
+    VIEW_INTEGER, VIEW_SHIFT_MASK, VIEW_SHIFT_SHIFT, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRUCTURE,
     VIRTUAL_VIEWS_MAX, direct_plan, heap_view_slot, indirection_table_enabled,
     indirection_view_slot, is_direct_constant_slot, set_indirection_table, set_view_heap_limit,
     set_view_title_limit, view_heap_limit, view_title_limit,
 };
+pub use bitcode::pack::{PACKED_ONE, PackedShape};
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use f16native::{
@@ -477,20 +478,81 @@ pub fn wave_scans() -> bool {
     explicit.unwrap_or_else(|| host_nvidia() && host_uses_wave32())
 }
 
+static DIRECT_SM66_BINDLESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static DIRECT_SM66_BINDLESS_SET: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Latches whether the live host adapter supports SM 6.6 direct bindless
+/// (`ResourceDescriptorHeap` / `SamplerDescriptorHeap`). Defaults fail-closed
+/// to `false`; explicit `LARP_DIRECT_SM66_BINDLESS=1` still requires this latch
+/// to be `true` once the host has probed the adapter (preserving offline tests).
+pub fn set_direct_sm66_bindless(on: bool) {
+    DIRECT_SM66_BINDLESS.store(on, std::sync::atomic::Ordering::Relaxed);
+    DIRECT_SM66_BINDLESS_SET.store(true, std::sync::atomic::Ordering::Release);
+}
+
 /// `LARP_DIRECT_SM66_BINDLESS` (`FN2-SHD.4`): emit direct SM 6.6
 /// `ResourceDescriptorHeap[idx]` / `SamplerDescriptorHeap[idx]` (`dx.op.createHandleFromHeap`)
 /// and cross-vendor promoted root CBVs through the pure [`target_ir::TargetEmitter`] seam,
 /// bypassing `SLOT_TABLES` (`t252`) and `IndirectionTable` indirection loads.
-/// Default OFF until paired with `FN2-GFX.3`'s live 1:1 root-signature flip.
+/// Default OFF until paired with `FN2-GFX.3`'s live 1:1 root-signature flip;
+/// `!sm66` adapters stay fail-closed via [`set_direct_sm66_bindless`].
 pub fn direct_sm66_bindless() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_DIRECT_SM66_BINDLESS.get() {
         return on;
     }
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    ASKED
-        .get_or_init(|| switch_word(std::env::var("LARP_DIRECT_SM66_BINDLESS").ok().as_deref()))
-        .unwrap_or(false)
+    match *ASKED.get_or_init(|| {
+        switch_word(std::env::var("LARP_DIRECT_SM66_BINDLESS").ok().as_deref())
+    }) {
+        Some(true) => {
+            !DIRECT_SM66_BINDLESS_SET.load(std::sync::atomic::Ordering::Acquire)
+                || DIRECT_SM66_BINDLESS.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        Some(false) | None => false,
+    }
+}
+
+/// `LARP_PACK_COMPUTE_GROUPS` (`WL3-D1.1` / `NS3-7.3`): pack `2` or `4` single-wave
+/// (`<= 32` threads) title compute groups into one host threadgroup via
+/// `emit::bitcode::pack`. Returns `0` (disabled) by default, and always returns `0`
+/// on AMD Wave64 hosts (`host_amd() && !host_uses_wave32()`).
+pub fn pack_compute_groups() -> u32 {
+    if host_amd() && !host_uses_wave32() {
+        return 0;
+    }
+    static FACTOR: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FACTOR.get_or_init(|| match std::env::var("LARP_PACK_COMPUTE_GROUPS").ok().as_deref().map(str::trim) {
+        Some("2") => 2,
+        Some("4") => 4,
+        Some("1" | "on" | "true") => 2,
+        _ => 0,
+    })
+}
+
+thread_local! {
+    static LAST_PACKED_GROUPS: std::cell::Cell<Option<(u32, PackedShape)>> =
+        const { std::cell::Cell::new(None) };
+    static LAST_PACKED_GROUPS_REFUSAL: std::cell::RefCell<Option<&'static str>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn note_packed_groups(word_idx: u32, shape: PackedShape) {
+    LAST_PACKED_GROUPS.with(|slot| slot.set(Some((word_idx, shape))));
+    LAST_PACKED_GROUPS_REFUSAL.with(|slot| *slot.borrow_mut() = None);
+}
+
+pub(crate) fn note_packed_groups_refusal(why: &'static str) {
+    LAST_PACKED_GROUPS.with(|slot| slot.set(None));
+    LAST_PACKED_GROUPS_REFUSAL.with(|slot| *slot.borrow_mut() = Some(why));
+}
+
+/// Returns the reason the last translation on this thread refused to pack compute groups
+/// under `LARP_PACK_COMPUTE_GROUPS=2|4`, if any.
+pub fn last_packed_groups_refusal() -> Option<&'static str> {
+    LAST_PACKED_GROUPS_REFUSAL.with(|slot| *slot.borrow())
 }
 
 /// `LARP_EARLY_DEPTH_RECOVER` (`12-funk-larp 0ea0850e`, W9D-9): strict DXIL
@@ -2808,13 +2870,6 @@ fn emit_forms_inner(
                 return paired.map(|(shader, _)| shader);
             }
         }
-        // Opt-in wave64->wave32 register-doubling fold (`LARP_WAVE_FOLDED=1`, G7 GIMZZY).
-        // Off by default because broad folding doubles register pressure and can drop FPS.
-        if crate::fold::enabled()
-            && let Ok(shader) = folded(c, native)
-        {
-            return Ok(shader);
-        }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs. Where the
         // wave operations are the allocation idiom ([`lower::wave_local`])
@@ -3015,7 +3070,7 @@ fn emit_forms_inner(
         }
         // True last-resort fallback before leaving a wave64 compute program at 64 lanes
         // (which fails `CreateComputePipelineState` with `E_INVALIDARG` on 32-lane hosts):
-        // try exact wave64->wave32 folding unless `LARP_WAVE_FOLDED=0`.
+        // try exact wave64->wave32 folding as a last resort.
         if crate::fold::last_resort()
             && let Ok(shader) = folded(c, native)
         {
@@ -3751,9 +3806,19 @@ fn emit_program(
         prims,
         mesh_stride,
     };
+    LAST_PACKED_GROUPS.with(|slot| slot.set(None));
+    LAST_PACKED_GROUPS_REFUSAL.with(|slot| *slot.borrow_mut() = None);
     let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
         lower::with_idle_raw_loads(by_hash::idle_raw_loads(c), || lower::lower(&parts))
     })?;
+    if let Some((word_idx, shape)) = LAST_PACKED_GROUPS.with(|slot| slot.take()) {
+        l.user_data.push(UserData {
+            index: word_idx,
+            slot: 0,
+            root: RootType::Other(USER_PACKED_GROUPS),
+            dword: shape.code(),
+        });
+    }
     if l.split_lds_atomics {
         SPLIT_LDS_ATOMIC_FORMS.with_borrow_mut(|forms| forms.push(l.dxil.clone()));
     }

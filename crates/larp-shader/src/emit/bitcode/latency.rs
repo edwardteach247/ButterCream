@@ -369,7 +369,13 @@ impl Module {
     /// Whether instruction `i` has no effect and its result depends on its operands alone.
     fn lat_pure(&self, effects: &[Effect], i: u32) -> bool {
         match &self.insts[i as usize].op {
-            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..) => true,
+            Op::Bin(..)
+            | Op::Cast(..)
+            | Op::Cmp(..)
+            | Op::Select(..)
+            | Op::Extract(..)
+            | Op::ExtractElement(..)
+            | Op::Gep(..) => true,
             Op::Call(f, _) => effects[*f as usize] == Effect::Pure,
             _ => false,
         }

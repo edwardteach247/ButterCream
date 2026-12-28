@@ -2215,6 +2215,7 @@ pub(crate) fn probe_view_limit() {
         );
         larp_shader::emit::set_view_title_limit(end);
         larp_shader::emit::set_indirection_table(super::indirection::indirection_table_enabled());
+        larp_shader::emit::set_direct_sm66_bindless(crate::grc_flush::direct_manifest::sm66_capable());
     });
 }
 

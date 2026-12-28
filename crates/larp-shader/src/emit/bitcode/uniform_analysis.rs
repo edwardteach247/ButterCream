@@ -122,6 +122,7 @@ impl Module {
                     out.extend(fields.iter().map(|t| u64::from(t.0)));
                 }
                 TypeDef::Array(len, of) => out.extend([7, u64::from(*len), u64::from(of.0)]),
+                TypeDef::Vector(len, of) => out.extend([9, u64::from(*len), u64::from(of.0)]),
                 TypeDef::Func(ret, params) => {
                     out.extend([8, u64::from(ret.0), params.len() as u64]);
                     out.extend(params.iter().map(|t| u64::from(t.0)));
@@ -176,6 +177,9 @@ impl Module {
                     out.extend([3 << 32, value_word(*c), value_word(*t), value_word(*f)]);
                 }
                 Op::Extract(v, field) => out.extend([(4 << 32) | u64::from(*field), value_word(*v)]),
+                Op::ExtractElement(v, idx) => {
+                    out.extend([9 << 32, value_word(*v), value_word(*idx)]);
+                }
                 Op::Call(f, args) => {
                     out.push((5 << 32) | u64::from(*f));
                     push_values(out, args);
@@ -484,7 +488,13 @@ impl UniformAnalysis {
 
     fn steady(&self, m: &Module, i: u32, b: usize) -> bool {
         match &m.insts[i as usize].op {
-            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..) => {
+            Op::Bin(..)
+            | Op::Cast(..)
+            | Op::Cmp(..)
+            | Op::Select(..)
+            | Op::Extract(..)
+            | Op::ExtractElement(..)
+            | Op::Gep(..) => {
                 true
             }
             Op::Load(p) => m.is_const_global_ptr(*p),
@@ -611,7 +621,12 @@ impl UniformAnalysis {
         }
         let at = |v: V| self.at_raw(v, b);
         match op {
-            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Extract(..) | Op::Gep(..) => {
+            Op::Bin(..)
+            | Op::Cast(..)
+            | Op::Cmp(..)
+            | Op::Extract(..)
+            | Op::ExtractElement(..)
+            | Op::Gep(..) => {
                 let mut level = Level::Group;
                 for_each_operand(op, |v| level = level.max(at(v)));
                 level
