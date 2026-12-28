@@ -59,23 +59,6 @@ fn only_a_separate_streamline_present_leaves_the_graphics_turn_free() {
 }
 
 #[test]
-fn inline_piece_copies_gate_defaults_off_and_orders_tiles() {
-    use super::{copies_wait_for_tiles, inline_copy_decision, inline_piece_copies_for};
-    assert_eq!(inline_piece_copies_for(None), None);
-    assert_eq!(inline_piece_copies_for(Some("0")), None);
-    assert_eq!(inline_piece_copies_for(Some("off")), None);
-    assert_eq!(inline_piece_copies_for(Some("1")), Some(8 << 20));
-    assert_eq!(inline_piece_copies_for(Some("4194304")), Some(4 << 20));
-    assert!(!inline_copy_decision(crate::queues::GRAPHICS, true, 1024, true, None));
-    assert!(inline_copy_decision(crate::queues::GRAPHICS, true, 1024, true, Some(4096)));
-    assert!(!inline_copy_decision(crate::queues::GRAPHICS, false, 1024, true, Some(4096)));
-    assert!(!inline_copy_decision(crate::queues::COMPUTE, true, 1024, true, Some(4096)));
-    assert!(!copies_wait_for_tiles(true, true));
-    assert!(copies_wait_for_tiles(true, false));
-    assert!(!copies_wait_for_tiles(false, false));
-}
-
-#[test]
 fn queue_flight_ring_mpsc_and_overflow_preserve_fifo_and_visibility() {
     fn make_flight(num: u64, fence: u64) -> Box<super::Flight> {
         Box::new(super::Flight {

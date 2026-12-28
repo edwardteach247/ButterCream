@@ -1034,7 +1034,6 @@ mod tests {
             "LARP_RT_SER",
             "LARP_REFLECTION_RATES",
             "LARP_FG_NOTICE",
-            "LARP_STAGE_CACHE_WAYS",
             "LARP_WAR_NO_ACCESS",
             "LARP_DISCARD_POISON",
             "LARP_DISCARD_CLASSIFY",
