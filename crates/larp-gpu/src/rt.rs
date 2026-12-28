@@ -5954,13 +5954,34 @@ fn omm_rehydrate_evict(dest: u64) {
 /// falls inside the newly discovered source/span onto `PENDING_OMM_REHYDRATES`.
 /// Zero-cost (one relaxed atomic load) when OMM is unavailable (e.g. Ampere) or idle.
 fn drain_pending_omm_rebuilds(omm_enabled: bool) -> usize {
-    if !omm_enabled || omm::pending_vertex_rebuild_count() == 0 {
+    if !omm_enabled || (omm::pending_vertex_rebuild_count() == 0 && omm::hitrec_wake_count() == 0) {
         return 0;
     }
     let budget = omm::rebuild_budget();
     let pending = omm::take_pending_vertex_rebuilds(budget);
     let mut handled = 0usize;
     let mut to_queue: Vec<EnrolledRehydrate> = Vec::new();
+    let wake_dests = omm::drain_hitrec_wake_dests(budget);
+    if !wake_dests.is_empty() && ENROLLED_REHYDRATE_NONEMPTY.load(Ordering::Relaxed) {
+        let matched = {
+            let mut guard = ENROLLED_REHYDRATES.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(reg) = guard.as_mut() {
+                let mut out = Vec::with_capacity(wake_dests.len());
+                for d in wake_dests {
+                    if let Some(entry) = reg.remove_index_for(d) {
+                        reg.order.retain(|&x| x != d);
+                        out.push(entry);
+                    }
+                }
+                ENROLLED_REHYDRATE_NONEMPTY.store(!reg.by_dest.is_empty(), Ordering::Relaxed);
+                out
+            } else {
+                Vec::new()
+            }
+        };
+        handled += matched.len();
+        to_queue.extend(matched);
+    }
     for va in pending {
         handled += omm::invalidate_baked_for_vertex(va);
         if to_queue.len() >= budget || !ENROLLED_REHYDRATE_NONEMPTY.load(Ordering::Relaxed) {
@@ -6039,10 +6060,11 @@ fn take_deferred_omm_rehydrates(
         if !still_valid {
             continue;
         }
-        let any_ready = entry
-            .vbs
-            .iter()
-            .any(|&(vb, hdr, stride)| omm::source_for_vertex_with_header(vb, hdr, stride).is_some());
+        let any_ready = omm::has_hitrec_for_blas(entry.dest)
+            || entry
+                .vbs
+                .iter()
+                .any(|&(vb, hdr, stride)| omm::source_for_vertex_with_header(vb, hdr, stride).is_some());
         if !any_ready {
             if entry.retries < MAX_OMM_REHYDRATE_RETRIES {
                 let mut retry = entry;
@@ -11569,6 +11591,17 @@ fn job_from_header_into(
                         job.referenced_blas = Some(addrs);
                     }
                 }
+                if omm::is_capture_active() {
+                    let contribs: Vec<(u64, u32)> = snap
+                        .as_slice()
+                        .iter()
+                        .filter_map(|inst| {
+                            let bottom = u64::from(inst.0[14]) | (u64::from(inst.0[15]) << 32);
+                            (bottom != 0).then_some((bottom, inst.0[13] & omm::HIT_RECORD_CONTRIB_MASK))
+                        })
+                        .collect();
+                    omm::record_blas_contrib_batch(&contribs);
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     let keep_n = snap.len().min(MAX_SCAN as usize);
@@ -11605,11 +11638,22 @@ fn job_from_header_into(
                         return None;
                     }
                     let mut addrs = Vec::with_capacity(n.min(2048));
+                    let mut contribs = if omm::is_capture_active() {
+                        Vec::with_capacity(n.min(2048))
+                    } else {
+                        Vec::new()
+                    };
                     for inst in &d[..n] {
                         let bottom = u64::from(inst[14]) | (u64::from(inst[15]) << 32);
                         if bottom != 0 {
                             addrs.push(bottom);
+                            if omm::is_capture_active() {
+                                contribs.push((bottom, inst[13] & omm::HIT_RECORD_CONTRIB_MASK));
+                            }
                         }
+                    }
+                    if !contribs.is_empty() {
+                        omm::record_blas_contrib_batch(&contribs);
                     }
                     #[cfg(feature = "diagnostics")]
                     {
@@ -16095,38 +16139,37 @@ fn record_jobs(
             )> = None;
             let mut ran_ada_omm_sync = false;
             let mut missed_omm_vbs: Vec<(u64, u64, u32)> = Vec::new();
+            let has_hitrec = !job.top && omm_enabled && omm::has_hitrec_for_blas(job.dest);
             if !job.top
                 && omm_enabled
-                && job
-                    .omm_geoms
-                    .iter()
-                    .any(|&(g, vb, ..)| vb != 0 && omm_eligible_geometry(job.geometries[g].Flags))
+                && (has_hitrec
+                    || job
+                        .omm_geoms
+                        .iter()
+                        .any(|&(g, vb, ..)| vb != 0 && omm_eligible_geometry(job.geometries[g].Flags)))
             {
                 ran_ada_omm_sync = true;
                 batch_map = None;
                 let mut bake_inputs: Vec<omm::BakeGeometryInput> = Vec::new();
-                for &(g, title_vb, quantised, title_stride) in &job.omm_geoms {
-                    if title_vb == 0 {
-                        continue;
+                let mut omm_cursor = 0usize;
+                for g in 0..job.geometries.len() {
+                    while omm_cursor < job.omm_geoms.len() && job.omm_geoms[omm_cursor].0 < g {
+                        omm_cursor += 1;
                     }
+                    let (title_vb, quantised, title_stride) = job
+                        .omm_geoms
+                        .get(omm_cursor)
+                        .filter(|e| e.0 == g)
+                        .map_or((0u64, false, 0u32), |&(_, vb, q, st)| (vb, q, st));
                     let d = &job.geometries[g];
-                    if !omm_eligible_geometry(d.Flags) {
+                    if d.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES
+                        || !omm_eligible_geometry(d.Flags)
+                    {
                         continue;
                     }
+                    // SAFETY: `d.Type == TRIANGLES` checked above.
+                    let t = unsafe { d.Anonymous.Triangles };
                     let hdr = if quantised { HEADER } else { 0 };
-                    let src = match omm::source_for_vertex_checked(title_vb, hdr, title_stride) {
-                        omm::MatchResult::Hit(s) => s,
-                        omm::MatchResult::MissNoSource | omm::MatchResult::MissSpanUv => {
-                            if job.rehydrate && job.rehydrate_hdr.is_some() {
-                                missed_omm_vbs.push((
-                                    crate::pieces::system_va(title_vb),
-                                    hdr,
-                                    title_stride,
-                                ));
-                            }
-                            continue;
-                        }
-                    };
                     let meta = omm::GeomOpacityMeta {
                         guest_geom_flags: d.Flags.0 as u32,
                         is_opaque: false,
@@ -16136,7 +16179,74 @@ fn record_jobs(
                         is_dynamic_or_updatable: (job.flags & (0x1 | 0x20)) != 0,
                         leaves_all_opaque: None,
                     };
-                    let existing_hit = omm::hit_record_flags_for(job.dest, g as u32, title_vb);
+                    let (src, hitrec_flags) = if has_hitrec {
+                        match omm::resolve_hit_record_alpha_source(job.dest, g as u32, t.VertexCount) {
+                            omm::HitRecResolve::Hit(s, rec) => (s, Some(rec.flags())),
+                            omm::HitRecResolve::RejectedFlags(rf) => {
+                                let derived = omm::derive_hit_record_flags_for_geom(rf, meta);
+                                let _ = omm::sync_hit_record_flags(job.dest, g as u32, title_vb, derived);
+                                omm::note_match_guard();
+                                continue;
+                            }
+                            omm::HitRecResolve::NeedsUvXform(rf) => {
+                                let derived = omm::derive_hit_record_flags_for_geom(rf, meta);
+                                let _ = omm::sync_hit_record_flags(job.dest, g as u32, title_vb, derived);
+                                continue;
+                            }
+                            omm::HitRecResolve::MissingView => {
+                                if job.rehydrate && job.rehydrate_hdr.is_some() && title_vb != 0 {
+                                    missed_omm_vbs.push((
+                                        crate::pieces::system_va(title_vb),
+                                        hdr,
+                                        title_stride,
+                                    ));
+                                }
+                                continue;
+                            }
+                            omm::HitRecResolve::Unavailable => {
+                                if title_vb == 0 {
+                                    continue;
+                                }
+                                match omm::source_for_vertex_checked(title_vb, hdr, title_stride) {
+                                    omm::MatchResult::Hit(s) => (s, None),
+                                    omm::MatchResult::MissNoSource | omm::MatchResult::MissSpanUv => {
+                                        if job.rehydrate && job.rehydrate_hdr.is_some() {
+                                            missed_omm_vbs.push((
+                                                crate::pieces::system_va(title_vb),
+                                                hdr,
+                                                title_stride,
+                                            ));
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        if title_vb == 0 {
+                            continue;
+                        }
+                        match omm::source_for_vertex_checked(title_vb, hdr, title_stride) {
+                            omm::MatchResult::Hit(s) => (s, None),
+                            omm::MatchResult::MissNoSource | omm::MatchResult::MissSpanUv => {
+                                if job.rehydrate && job.rehydrate_hdr.is_some() {
+                                    missed_omm_vbs.push((
+                                        crate::pieces::system_va(title_vb),
+                                        hdr,
+                                        title_stride,
+                                    ));
+                                }
+                                continue;
+                            }
+                        }
+                    };
+                    let existing_hit = match hitrec_flags {
+                        Some(rf) => {
+                            let prev = omm::hit_record_flags_for(job.dest, g as u32, title_vb);
+                            omm::HitRecordFlags::new(prev.flags0 | rf.flags0, prev.flags1 | rf.flags1)
+                        }
+                        None => omm::hit_record_flags_for(job.dest, g as u32, title_vb),
+                    };
                     let derived_hit = omm::derive_hit_record_flags_for_geom(existing_hit, meta);
                     let hit_flags = omm::sync_hit_record_flags(job.dest, g as u32, title_vb, derived_hit);
                     if omm::classify_hit_record(hit_flags) != omm::OmmHitRecordPolicy::Allow {
@@ -16146,8 +16256,6 @@ fn record_jobs(
                     // `V7-A5`: only register alpha sources when `omm_enabled` (`is_capture_active()`),
                     // since Tier-0-only DXR 1.1 hosts (Ampere) never populate `VERTEX_SOURCES`.
                     omm::register_alpha_source(job.dest, g as u32, src);
-                    // SAFETY: `d` is `TRIANGLES`.
-                    let t = unsafe { d.Anonymous.Triangles };
                     let tri_count = triangles_of(d);
                     let index_width = match t.IndexFormat {
                         DXGI_FORMAT_R16_UINT => 2,
@@ -20235,6 +20343,7 @@ pub(crate) fn second() {
         let (sources, _, _, _) = omm::vertex_source_counts();
         let sources = sources as u64;
         let (m_chk, m_hit, m_no_src, m_span_uv, m_guard, m_fit, m_enrolled) = omm::match_stage0_counts();
+        let (hr_cap, hr_res, hr_rej, hr_miss, hr_xform) = omm::hitrec_stage0_counts();
         let cur = linked
             .wrapping_add(per_tri.rotate_left(9))
             .wrapping_add(sources.rotate_left(13))
@@ -20249,7 +20358,12 @@ pub(crate) fn second() {
             .wrapping_add(m_span_uv.rotate_left(23))
             .wrapping_add(m_guard.rotate_left(31))
             .wrapping_add(m_fit.rotate_left(41))
-            .wrapping_add(m_enrolled.rotate_left(47));
+            .wrapping_add(m_enrolled.rotate_left(47))
+            .wrapping_add(hr_cap.rotate_left(3))
+            .wrapping_add(hr_res.rotate_left(7))
+            .wrapping_add(hr_rej.rotate_left(15))
+            .wrapping_add(hr_miss.rotate_left(21))
+            .wrapping_add(hr_xform.rotate_left(27));
         if cur != 0 && LAST_OMM_SIG.swap(cur, Ordering::Relaxed) != cur {
             let line = omm::summary();
             let prefer_sm610 = prefer_sm610_translation(
@@ -20274,7 +20388,7 @@ pub(crate) fn second() {
                     logged_info = true;
                 });
             }
-            if linked > 0 || per_tri > 0 || sources > 0 {
+            if linked > 0 || per_tri > 0 || sources > 0 || hr_cap > 0 || hr_res > 0 {
                 LOGGED_HW_OMM_ACTIVE.call_once(|| {
                     tracing::info!(
                         omm_format = omm::omm_format_name(),
@@ -20284,6 +20398,11 @@ pub(crate) fn second() {
                         omm_sources = sources,
                         omm_linked = linked,
                         per_tri_omm_built = per_tri,
+                        omm_hitrec_table_captured = hr_cap,
+                        omm_hitrec_resolved = hr_res,
+                        omm_hitrec_rejected_flags = hr_rej,
+                        omm_hitrec_missing_view = hr_miss,
+                        omm_hitrec_needs_uv_xform = hr_xform,
                         "rt::omm (Stage 0 hw-active): {line}"
                     );
                     logged_info = true;

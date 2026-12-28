@@ -38,7 +38,7 @@ mod heap_mirror;
 mod indirect;
 mod logical_state;
 mod mdei;
-mod omm;
+pub(crate) mod omm;
 mod readable;
 mod rt_drop;
 mod sent;
@@ -10228,6 +10228,9 @@ impl State {
         self.sent.sync_cbvs(list, true);
         self.observe_rr_dispatch(p);
         self.note_hair_tables_if_resolve(p);
+        if crate::rt::omm::is_capture_active() {
+            self.capture_hit_record_table_if_present(p);
+        }
         if rr_guard.0.is_some() {
             self.snapshot_rr_resolve(list, &mut rr_guard);
         }
@@ -18777,6 +18780,62 @@ impl State {
         };
         let ran = crate::ambient::after_light_records(list, &view, filled);
         ran
+    }
+
+    /// Lightweight hot-path gate for capturing RAGE's 116-byte `grcRtHitRecord`
+    /// table SRV from ray-hit lookup compute pipelines (`6d7fe7745ab9c6d8` and
+    /// `RTShadowTrace32*`) behind `crate::rt::omm::is_capture_active()`.
+    #[inline]
+    fn capture_hit_record_table_if_present(&self, p: &HostPipeline) {
+        if self.heaps[0] == 0
+            || !p
+                .stages
+                .iter()
+                .any(|s| s.plan.structures || s.heap_structures || s.walks_listed)
+        {
+            return;
+        }
+        self.capture_hit_record_table_cold(p);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn capture_hit_record_table_cold(&self, p: &HostPipeline) {
+        let Some((table_slot, entry_index)) = p
+            .stages
+            .iter()
+            .filter(|s| s.plan.structures || s.heap_structures || s.walks_listed)
+            .find_map(|s| crate::rt::omm::find_hit_record_table_entry(&s.plan.table_used))
+        else {
+            return;
+        };
+        let Some(&Root::Table(table_va)) = self.roots_ref(true).get(usize::from(table_slot)) else {
+            return;
+        };
+        let Some(view) = crate::descriptor::view(table_va + u64::from(entry_index) * 32) else {
+            return;
+        };
+        let Some((addr, len)) = crate::descriptor::host::buffer_range(&view) else {
+            return;
+        };
+        if addr == 0 || len < crate::rt::omm::HIT_RECORD_BYTES as u64 {
+            return;
+        }
+        let view_heap = crate::descriptor::heap(self.heaps[0] as This);
+        let Some((heap_start, heap_shift, heap_span)) = view_heap.bounds() else {
+            return;
+        };
+        let Some(host_heap) = view_heap.host() else {
+            return;
+        };
+        let _ = crate::rt::omm::capture_hit_record_table(
+            addr,
+            len,
+            heap_start,
+            heap_shift,
+            heap_span,
+            host_heap.heap.clone(),
+        );
     }
 
     fn ambient(&mut self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
