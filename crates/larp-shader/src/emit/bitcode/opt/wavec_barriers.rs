@@ -2282,7 +2282,14 @@ impl Module {
                             work.push(uid);
                         }
                     }
-                    Op::Phi(_) | Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Extract(..) | Op::Gep(..) | Op::Load(..) => {
+                    Op::Phi(_)
+                    | Op::Bin(..)
+                    | Op::Cast(..)
+                    | Op::Cmp(..)
+                    | Op::Extract(..)
+                    | Op::ExtractElement(..)
+                    | Op::Gep(..)
+                    | Op::Load(..) => {
                         if seen.insert(uid) {
                             work.push(uid);
                         }

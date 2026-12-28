@@ -296,6 +296,65 @@ fn small_spare_floor_now() -> usize {
     )
 }
 
+/// Protected **recycle-only** `reg_non_rtds` spare floor (`1 x <= 8 MiB` on `low_vram` /
+/// `ultra_low_vram` GPUs): retains a single already-allocated `8 MiB` heap returned from
+/// `D3D12MA` instead of destroying it to `st.garbage` under `over_target` / `trim_cooldown`,
+/// stopping `DestroyHeap -> CreateHeap(8 MiB)` thrash (`452..721` misses on `8 GB 4K`) with
+/// zero speculative pre-warming and instant release on OOM / `CommitPressure::Critical`.
+#[inline]
+const fn reg_recycle_floor(
+    low_vram: bool,
+    ultra_low_vram: bool,
+    regular_block: u64,
+    commit_critical: bool,
+    is_oom_or_lost: bool,
+    spare_enabled: bool,
+    uma_low_ram: bool,
+) -> usize {
+    if (low_vram || ultra_low_vram)
+        && regular_block <= (8u64 << 20)
+        && !commit_critical
+        && !is_oom_or_lost
+        && spare_enabled
+        && !uma_low_ram
+    {
+        1
+    } else {
+        0
+    }
+}
+
+/// Lock-free `reg_non_rtds` recycle-only floor query (safe under `D3D12MA::BlockVector::m_Mutex`).
+#[inline]
+fn reg_recycle_floor_now(regular_block: u64) -> usize {
+    let avail_ram = crate::host::available_physical_ram();
+    let is_uma = crate::host::host().and_then(|h| h.uma_classification()).unwrap_or(false);
+    let uma_low_ram = is_uma && avail_ram.is_some_and(|a| a < (512u64 << 20));
+    let commit_critical =
+        crate::commit_pressure::current() >= crate::commit_pressure::CommitPressure::Critical;
+    reg_recycle_floor(
+        cached_low_vram(),
+        cached_ultra_low_vram(),
+        regular_block,
+        commit_critical,
+        crate::heaps::device_lost(),
+        spare_pool_enabled(),
+        uma_low_ram,
+    )
+}
+
+#[inline]
+fn bucket_floor_for(spec: SpareSpec, regular_block: u64, small_floor: usize, reg_floor: usize) -> usize {
+    if is_small_bucket(spec, regular_block) {
+        small_floor
+    } else if is_reg_non_rtds_bucket(spec, regular_block) {
+        reg_floor
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
 #[inline]
 const fn can_drop_from_bucket(is_small: bool, heaps_in_bucket: usize, small_floor: usize) -> bool {
     !is_small || heaps_in_bucket > small_floor
@@ -1127,6 +1186,8 @@ struct SparePool {
 static SPARE_POOL: OnceLock<Arc<SparePool>> = OnceLock::new();
 static SPARE_HITS: AtomicU64 = AtomicU64::new(0);
 static SPARE_RECYCLED: AtomicU64 = AtomicU64::new(0);
+static SPARE_REG_RECYCLE_KEPT: AtomicU64 = AtomicU64::new(0);
+static SPARE_REG_GARBAGE_DROPPED: AtomicU64 = AtomicU64::new(0);
 static SPARE_MISSES: AtomicU64 = AtomicU64::new(0);
 static SPARE_BYTES: AtomicU64 = AtomicU64::new(0);
 // Stage 0 per-category spare telemetry (`[RegNonRtds, RegRtds, Small, Large]`).
@@ -1698,6 +1759,8 @@ fn log_spare_stats(reason: &'static str) {
         ultra_demand_refills = SPARE_ULTRA_DEMAND_REFILLS.load(Ordering::Relaxed),
         trim_streak = trim_streak(),
         idle_mb = SPARE_BYTES.load(Ordering::Relaxed) >> 20,
+        reg_recycle_kept = SPARE_REG_RECYCLE_KEPT.load(Ordering::Relaxed),
+        reg_garbage_dropped = SPARE_REG_GARBAGE_DROPPED.load(Ordering::Relaxed),
         "texheap_spare_stats"
     );
 }
@@ -1818,6 +1881,7 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                 if excess > 0 {
                                     let regular_block = block_size();
                                     let small_floor = small_spare_floor_now();
+                                    let reg_floor = reg_recycle_floor_now(regular_block);
                                     let total_heaps: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
                                     let drop_n = heaps_to_trim(total_heaps, excess, regular_block);
                                     let mut to_drop = Vec::with_capacity(drop_n);
@@ -1826,17 +1890,19 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                     for _ in 0..drop_n {
                                         // Drop from the fullest bucket first, breaking ties in favor of
                                         // dropping RT/DS and regular/large heaps before the single `small`
-                                        // spare floor (`4 MiB` on `ultra_low_vram`, `8 MiB` on `low_vram`).
+                                        // spare floor (`4 MiB` on `ultra_low_vram`, `8 MiB` on `low_vram`)
+                                        // and the single recycle-only `reg_non_rtds` floor (`8 MiB`).
                                         if let Some(b) = st
                                             .buckets
                                             .iter_mut()
                                             .filter(|b| {
-                                                !b.heaps.is_empty()
-                                                    && can_drop_from_bucket(
-                                                        is_small_bucket(b.spec, regular_block),
-                                                        b.heaps.len(),
-                                                        small_floor,
-                                                    )
+                                                let keep = bucket_floor_for(
+                                                    b.spec,
+                                                    regular_block,
+                                                    small_floor,
+                                                    reg_floor,
+                                                );
+                                                b.heaps.len() > keep
                                             })
                                             .max_by_key(|b| {
                                                 trim_victim_key(
@@ -1886,10 +1952,14 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                 // so emptied heaps stay resident for reuse).
                                 let mut to_drop = Vec::new();
                                 let mut dropped_bytes = 0u64;
+                                let reg_floor = reg_recycle_floor_now(regular_block);
                                 if should_trim_empty_heaps(crate::host::on_wine()) {
                                     for b in &mut st.buckets {
                                         let cap = bucket_target(b.spec, effective, has_rtds);
-                                        while b.heaps.len() > cap {
+                                        let keep_floor =
+                                            bucket_floor_for(b.spec, regular_block, small_spare_floor_now(), reg_floor);
+                                        let keep = cap.max(keep_floor);
+                                        while b.heaps.len() > keep {
                                             if let Some(h) = b.heaps.pop() {
                                                 dropped_bytes += b.spec.size;
                                                 to_drop.push(h.heap);
@@ -1900,7 +1970,8 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                     }
                                 }
                                 // Then enforce the quota-group (`regular` when `prewarm_rtds`, else
-                                // `regular` + `large`) cap <= `effective`.
+                                // `regular` + `large`) cap <= `effective`, sparing the recycle-only
+                                // `reg_non_rtds` floor (`<= 8 MiB`).
                                 let group_heaps: usize = st
                                     .buckets
                                     .iter()
@@ -1915,7 +1986,12 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                             .iter_mut()
                                             .filter(|b| {
                                                 counts_in_group_quota(b.spec, regular_block, prewarm_rtds)
-                                                    && !b.heaps.is_empty()
+                                                    && b.heaps.len()
+                                                        > if is_reg_non_rtds_bucket(b.spec, regular_block) {
+                                                            reg_floor
+                                                        } else {
+                                                            0
+                                                        }
                                             })
                                             .max_by_key(|b| {
                                                 let excess_here = b
@@ -1941,14 +2017,20 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                     let commit_critical =
                                         crate::commit_pressure::current() >= crate::commit_pressure::CommitPressure::Critical;
                                     for b in &mut st.buckets {
+                                        let floor = bucket_floor_for(
+                                            b.spec,
+                                            regular_block,
+                                            small_floor,
+                                            reg_floor,
+                                        );
                                         let reap_n = spare_bucket_idle_reap_count(
                                             b.heaps.len(),
                                             b.last_used_ms,
                                             now_reap,
                                             focused,
                                             pressure_75,
-                                            small_floor,
-                                            is_small_bucket(b.spec, regular_block),
+                                            floor,
+                                            floor > 0,
                                             commit_critical,
                                         );
                                         for _ in 0..reap_n {
@@ -2341,7 +2423,9 @@ pub extern "C" fn larp_texheap_return_heap(heap: *mut c_void, size: u64, alignme
         let regular_block = block_size();
         let prewarm_rtds = prewarm_rtds_enabled();
         let small_floor = small_spare_floor_now();
+        let reg_floor = reg_recycle_floor_now(regular_block);
         let is_small = is_small_bucket(spec, regular_block);
+        let is_reg = is_reg_non_rtds_bucket(spec, regular_block);
         let group_heaps: usize = st
             .buckets
             .iter()
@@ -2351,7 +2435,7 @@ pub extern "C" fn larp_texheap_return_heap(heap: *mut c_void, size: u64, alignme
         let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
         let cap = bucket_target(spec, effective, has_rtds);
         let bucket_idx = st.buckets.iter().position(|b| b.spec == spec).or_else(|| {
-            if is_small && small_floor > 0 && st.buckets.len() < 8 {
+            if ((is_small && small_floor > 0) || (is_reg && reg_floor > 0)) && st.buckets.len() < 8 {
                 st.buckets.push(SpareBucket {
                     spec,
                     heaps: Vec::new(),
@@ -2367,18 +2451,23 @@ pub extern "C" fn larp_texheap_return_heap(heap: *mut c_void, size: u64, alignme
         let keep_for_small_floor = is_small
             && small_floor > 0
             && bucket_idx.is_some_and(|i| st.buckets[i].heaps.len() < small_floor);
-        if (under_target || keep_for_small_floor)
-            && let Some(i) = bucket_idx
-            && bucket_can_store_for(
-                spec,
-                st.buckets[i].heaps.len(),
-                cap.max(if keep_for_small_floor { small_floor } else { 0 }),
-                group_heaps,
-                effective,
-                regular_block,
-                prewarm_rtds,
-            )
-        {
+        let keep_for_reg_floor = is_reg
+            && reg_floor > 0
+            && bucket_idx.is_some_and(|i| st.buckets[i].heaps.len() < reg_floor);
+        let can_store = keep_for_reg_floor
+            || ((under_target || keep_for_small_floor)
+                && bucket_idx.is_some_and(|i| {
+                    bucket_can_store_for(
+                        spec,
+                        st.buckets[i].heaps.len(),
+                        cap.max(if keep_for_small_floor { small_floor } else { 0 }),
+                        group_heaps,
+                        effective,
+                        regular_block,
+                        prewarm_rtds,
+                    )
+                }));
+        if can_store && let Some(i) = bucket_idx {
             st.buckets[i].heaps.push(SpareHeap { heap, cold_demoted: false });
             st.buckets[i].last_used_ms = crate::host::now_ms();
             SPARE_BYTES.fetch_add(spec.size, Ordering::Relaxed);
@@ -2386,8 +2475,14 @@ pub extern "C" fn larp_texheap_return_heap(heap: *mut c_void, size: u64, alignme
             if !under_target && keep_for_small_floor {
                 record_spare_floor_kept("return_heap", small_floor);
             }
+            if !under_target && keep_for_reg_floor {
+                SPARE_REG_RECYCLE_KEPT.fetch_add(1, Ordering::Relaxed);
+            }
             false
         } else {
+            if is_reg {
+                SPARE_REG_GARBAGE_DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
             st.garbage.push(heap);
             true
         }
@@ -3811,12 +3906,17 @@ pub(crate) fn drain_spares_now(keep: usize) -> u64 {
             return 0;
         };
         let is_oom = oom_now > LAST_OOM_DRAIN_SEEN.fetch_max(oom_now, Ordering::AcqRel);
+        let regular_block = block_size();
         let small_floor = if keep > 0 || is_oom {
             0
         } else {
             small_spare_floor_now()
         };
-        let regular_block = block_size();
+        let reg_floor = if keep > 0 || is_oom {
+            0
+        } else {
+            reg_recycle_floor_now(regular_block)
+        };
         let garbage = std::mem::take(&mut st.garbage);
         let mut total: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
         let mut to_drop = Vec::new();
@@ -3827,12 +3927,8 @@ pub(crate) fn drain_spares_now(keep: usize) -> u64 {
                 .buckets
                 .iter_mut()
                 .filter(|b| {
-                    !b.heaps.is_empty()
-                        && can_drop_from_bucket(
-                            is_small_bucket(b.spec, regular_block),
-                            b.heaps.len(),
-                            small_floor,
-                        )
+                    let keep_here = bucket_floor_for(b.spec, regular_block, small_floor, reg_floor);
+                    b.heaps.len() > keep_here
                 })
                 .max_by_key(|b| {
                     trim_victim_key(
@@ -3906,22 +4002,19 @@ pub(crate) fn reclaimable_spare_bytes_try() -> Option<u64> {
         return Some(0);
     }
     let small_floor = small_spare_floor_now();
-    if small_floor == 0 {
+    let regular_block = block_size();
+    let reg_floor = reg_recycle_floor_now(regular_block);
+    if small_floor == 0 && reg_floor == 0 {
         return Some(total);
     }
     let pool = SPARE_POOL.get()?;
     let st = pool.state.try_lock().ok()?;
-    let regular_block = block_size();
     Some(
         st.buckets
             .iter()
             .map(|b| {
-                reclaimable_bytes_for_bucket(
-                    b.spec.size,
-                    b.heaps.len(),
-                    is_small_bucket(b.spec, regular_block),
-                    small_floor,
-                )
+                let floor = bucket_floor_for(b.spec, regular_block, small_floor, reg_floor);
+                reclaimable_bytes_for_bucket(b.spec.size, b.heaps.len(), floor > 0, floor)
             })
             .sum(),
     )
@@ -5540,6 +5633,37 @@ mod tests {
         assert!(!should_log_spare_floor_kept_info(2880));
         let info_count = (1..=2880).filter(|&k| should_log_spare_floor_kept_info(k)).count();
         assert_eq!(info_count, 3);
+    }
+
+    #[test]
+    fn reg_recycle_floor_keeps_one_le_8mib_only() {
+        use super::{bucket_floor_for, reg_recycle_floor, SpareSpec};
+
+        const MIB: u64 = 1024 * 1024;
+        // low_vram / ultra_low_vram with <= 8 MiB regular block retains 1 recycled heap.
+        assert_eq!(reg_recycle_floor(true, false, 8 * MIB, false, false, true, false), 1);
+        assert_eq!(reg_recycle_floor(false, true, 8 * MIB, false, false, true, false), 1);
+        // > 8 MiB blocks (12 GB 32 MiB, >= 13 GB 64 MiB) keep 0.
+        assert_eq!(reg_recycle_floor(true, false, 32 * MIB, false, false, true, false), 0);
+        assert_eq!(reg_recycle_floor(false, false, 8 * MIB, false, false, true, false), 0);
+        // Disabled on CommitPressure::Critical, device lost/OOM, spares off, or UMA low RAM.
+        assert_eq!(reg_recycle_floor(true, false, 8 * MIB, true, false, true, false), 0);
+        assert_eq!(reg_recycle_floor(true, false, 8 * MIB, false, true, true, false), 0);
+        assert_eq!(reg_recycle_floor(true, false, 8 * MIB, false, false, false, false), 0);
+        assert_eq!(reg_recycle_floor(true, false, 8 * MIB, false, false, true, true), 0);
+
+        let reg = SpareSpec { size: 8 * MIB, alignment: 65536, flags: 0x1044 };
+        let small = SpareSpec { size: 4 * MIB, alignment: 65536, flags: 0x1044 };
+        let rtds = SpareSpec {
+            size: 8 * MIB,
+            alignment: 65536,
+            flags: super::D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 as u32,
+        };
+        let large = SpareSpec { size: 64 * MIB, alignment: 65536, flags: 0x1044 };
+        assert_eq!(bucket_floor_for(reg, 8 * MIB, 1, 1), 1);
+        assert_eq!(bucket_floor_for(small, 8 * MIB, 1, 1), 1);
+        assert_eq!(bucket_floor_for(rtds, 8 * MIB, 1, 1), 0);
+        assert_eq!(bucket_floor_for(large, 8 * MIB, 1, 1), 0);
     }
 
     #[test]

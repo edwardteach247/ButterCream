@@ -8782,7 +8782,6 @@ fn user_zero_for_mode(nvidia: bool, stage: HwStage, mode: UserZeroMode) -> bool 
 #[cfg(test)]
 thread_local! {
     static TEST_HOST_FLOAT_BITS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
-    static TEST_WIND_STRICT_FP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_NATIVE_NARROW: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_HOST_RDNA4: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
@@ -8917,17 +8916,6 @@ pub fn safe_xgather_enabled() -> bool {
     *ON.get_or_init(|| parse_switch_default_on("LARP_SAFE_XGATHER"))
 }
 
-/// `LARP_WIND_STRICT_FP` (`W14D-7`, default OFF; `=1` isolates Blackwell wind compute passes by
-/// clearing all `LARP_HOST_FLOAT` fast-math bits on `HwStage::Cs` while leaving `Ps`/`Ms`/`Vs` fast).
-pub fn wind_strict_fp() -> bool {
-    #[cfg(test)]
-    if let Some(on) = TEST_WIND_STRICT_FP.get() {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_switch_on("LARP_WIND_STRICT_FP"))
-}
-
 #[cfg(test)]
 pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
     TEST_HOST_FLOAT_BITS.replace(bits)
@@ -8973,23 +8961,13 @@ pub fn host_float_bits() -> u32 {
     resolve_host_float_bits(bits, HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// Stage- and denylist-scoped view of [`host_float_bits`] (`W14D-7` + `W14D-10`).
+/// Denylist-scoped view of [`host_float_bits`] (`W14D-10`).
 #[inline]
-pub(crate) fn host_float_bits_for_stage(stage: HwStage) -> u32 {
-    if super::by_hash::current_lowering().fast_math_denied
-        || (stage == HwStage::Cs && wind_strict_fp())
-    {
+pub(crate) fn host_float_bits_for_stage(_stage: HwStage) -> u32 {
+    if super::by_hash::current_lowering().fast_math_denied {
         return 0;
     }
     host_float_bits()
-}
-
-/// `LARP_COMPUTE_WAVE32` (`49-sousa-larp 09ff64a`, W9D-14): declare SM 6.6 `[WaveSize(32)]`
-/// on wave-size-independent compute shaders (`group >= 32`) on Wave64-capable hosts (AMD RDNA 3/4)
-/// to halve VGPR pressure and double occupancy while keeping native Wave64 on cross-lane shaders.
-fn compute_wave32() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_switch_on("LARP_COMPUTE_WAVE32"))
 }
 
 thread_local! {
@@ -10576,8 +10554,6 @@ impl<'a> Lower<'a> {
                 });
             } else if console_lanes || one_wave && s.lds_dwords > 0 || needs_first_lane_wave {
                 s.wave_size = Some(wave);
-            } else if compute_wave32() && !host_uses_wave32() && group >= 32 {
-                s.wave_size = Some(32);
             }
             if !wave_none_group64
                 && !split_lds
@@ -34341,24 +34317,17 @@ mod peg_wave1_tests {
     }
 
     #[test]
-    fn w14d7_wind_strict_fp_and_fast_math_denylist_isolate_cs() {
+    fn w14d10_fast_math_denylist_zeroes_all_stages() {
         use super::{
-            HwStage, TEST_WIND_STRICT_FP, host_float_bit3_active, host_float_bit4_flags,
-            host_float_bit6_active, host_float_bits_for_stage, set_test_host_float_bits,
+            HwStage, host_float_bit3_active, host_float_bit4_flags, host_float_bit6_active,
+            host_float_bits_for_stage, set_test_host_float_bits,
         };
         let prev_hf = set_test_host_float_bits(Some(0b1111_1111));
-        let prev_w = TEST_WIND_STRICT_FP.replace(Some(false));
         assert_eq!(host_float_bit4_flags(HwStage::Cs), 0x1F);
         assert_eq!(host_float_bit4_flags(HwStage::Ps), 0x19);
-        TEST_WIND_STRICT_FP.set(Some(true));
-        assert_eq!(host_float_bits_for_stage(HwStage::Cs), 0);
-        assert_eq!(host_float_bit4_flags(HwStage::Cs), 0);
-        assert!(!host_float_bit3_active(HwStage::Cs));
-        assert!(!host_float_bit6_active(HwStage::Cs));
-        // PS remains untouched when isolating CS wind shaders.
-        assert_eq!(host_float_bit4_flags(HwStage::Ps), 0x19);
+        assert!(host_float_bit3_active(HwStage::Cs));
+        assert!(host_float_bit6_active(HwStage::Cs));
         assert!(host_float_bit3_active(HwStage::Ps));
-        TEST_WIND_STRICT_FP.set(Some(false));
 
         // Denylisted hashes always zero fast-math flags across all stages.
         let _deny = super::super::by_hash::enter_lowering(super::super::by_hash::Lowering {
@@ -34368,7 +34337,9 @@ mod peg_wave1_tests {
         assert_eq!(host_float_bits_for_stage(HwStage::Cs), 0);
         assert_eq!(host_float_bits_for_stage(HwStage::Ps), 0);
         assert_eq!(host_float_bit4_flags(HwStage::Cs), 0);
-        TEST_WIND_STRICT_FP.set(prev_w);
+        assert!(!host_float_bit3_active(HwStage::Cs));
+        assert!(!host_float_bit6_active(HwStage::Cs));
+        assert!(!host_float_bit3_active(HwStage::Ps));
         set_test_host_float_bits(prev_hf);
     }
 

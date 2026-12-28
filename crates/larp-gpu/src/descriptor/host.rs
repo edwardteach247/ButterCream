@@ -755,6 +755,21 @@ impl BufferPass<'_> {
 
 /// What the title slot actually shows, sampled under its making stripe.
 /// A null descriptor has no shadow even if the lookup found a resource.
+/// Stage-0 tag naming which branch `Again::Pick` took inside `make_from_again_cold`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum PickPath {
+    #[default]
+    None = 0,
+    Null0 = 1,
+    NullNz = 2,
+    NonBuf = 3,
+    SameKeep = 4,
+    SameReplace = 5,
+    DiffRemake = 6,
+    Held = 7,
+}
+
 #[derive(Default)]
 pub(crate) struct BufferPick {
     pub(crate) shadow: Option<Arc<Shadow>>,
@@ -762,6 +777,7 @@ pub(crate) struct BufferPick {
     pub(crate) entry: Option<u32>,
     pub(crate) retry: bool,
     pub(crate) held: bool,
+    pub(crate) path: PickPath,
 }
 
 /// Striped storage for per-slot retained host resources (`0..kept_end`).
@@ -2215,6 +2231,7 @@ pub(crate) fn probe_view_limit() {
         );
         larp_shader::emit::set_view_title_limit(end);
         larp_shader::emit::set_indirection_table(super::indirection::indirection_table_enabled());
+        larp_shader::emit::set_direct_sm66_bindless(crate::grc_flush::direct_manifest::sm66_capable());
     });
 }
 
@@ -6295,6 +6312,7 @@ fn view_object_addr(view: &View) -> u64 {
         if let Some(out) = pick.as_deref_mut() {
             if self.buffer_slot_held(index) {
                 out.held = true;
+                out.path = PickPath::Held;
                 return std::ops::ControlFlow::Break(None);
             }
             out.entry = super::entry_of([tag, i, generation]);
@@ -6311,13 +6329,23 @@ fn view_object_addr(view: &View) -> u64 {
                     Selection::Keep { shadow, retry } => {
                         out.shadow = shadow;
                         out.retry = retry;
+                        out.path = PickPath::SameKeep;
                         return std::ops::ControlFlow::Break(if need_view { view } else { None });
                     }
                     Selection::Replace(permit, wanted) => {
+                        out.path = PickPath::SameReplace;
                         replacement = Some(permit);
                         selected = Some(wanted);
                     }
                 }
+            } else {
+                out.path = if view.is_none() {
+                    if prev_made == 0 { PickPath::Null0 } else { PickPath::NullNz }
+                } else if out.watch.is_none() {
+                    PickPath::NonBuf
+                } else {
+                    PickPath::DiffRemake
+                };
             }
         }
         std::ops::ControlFlow::Continue(MakeFromAgainState {
@@ -6509,7 +6537,7 @@ fn view_object_addr(view: &View) -> u64 {
                 self.wait_batch_pending(index);
             }
         };
-        let retry = if again {
+        let retry = if matches!(again_mode, Again::Paging(_)) {
             self.make_from_paging_check_cold(index, prev_made, &again_mode)?
         } else {
             None
@@ -6533,10 +6561,17 @@ fn view_object_addr(view: &View) -> u64 {
         }
         let reg_word = (index as usize) >> 6;
         let reg_bit = 1u64 << (index & 63);
-        let was_reg_tex = self
-            .is_registry_tex
-            .get(reg_word)
-            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
+        // Defer the `is_registry_tex` atomic read when `again` is set: `Again::Pick`
+        // (`~1.6–3.6M/tour` on `larp-submit`) returns early on `Selection::Keep` /
+        // `buffer_slot_held` without ever consulting `was_reg_tex`.
+        let was_reg_tex_deferred = again;
+        let mut was_reg_tex = if !was_reg_tex_deferred {
+            self.is_registry_tex
+                .get(reg_word)
+                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0)
+        } else {
+            false
+        };
         // Fast path for write/copy callers that discard the returned `Option<View>`:
         // when the slot already holds this exact permanent inline key (`CONSTANT`,
         // `MIP`, or non-ring `PLACED`), skip `view_at` / `placed_of` / `shape_at`.
@@ -6555,6 +6590,32 @@ fn view_object_addr(view: &View) -> u64 {
             return None;
         }
         let mut view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        // Fast-exit for `Again::Pick` (`p_null0` ~585k/tour on 970M, ~1.2M on 6700 XT)
+        // when the slot is already unmade and has no held/installed/buffer/registry state.
+        if !mark_changed
+            && prev_made == 0
+            && view.is_none()
+            && matches!(again_mode, Again::Pick(_))
+        {
+            if self.buffer_slot_held(index) {
+                if let Again::Pick(out) = again_mode {
+                    out.held = true;
+                    out.path = PickPath::Held;
+                }
+                return None;
+            }
+            let reg_tex = self
+                .is_registry_tex
+                .get(reg_word)
+                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
+            if !reg_tex && !self.has_installed_bit(index) && !self.is_buffer_bit(index) {
+                if let Again::Pick(out) = again_mode {
+                    out.entry = super::entry_of([tag, i, generation]);
+                    out.path = PickPath::Null0;
+                }
+                return None;
+            }
+        }
         let (resolved_retry, source_guard) = if let Some(pending) = retry {
             resolve_paging_retry_cold(pending, view.as_ref()?)?
         } else {
@@ -6596,6 +6657,13 @@ fn view_object_addr(view: &View) -> u64 {
         };
         let backing = selected.is_some() && !placed_pass;
         let again = force || backing;
+        // Re-read deferred `is_registry_tex` for any `again` path that fell through `make_from_again_cold`.
+        if was_reg_tex_deferred {
+            was_reg_tex = self
+                .is_registry_tex
+                .get(reg_word)
+                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
+        }
         // Keep admission closed through every return path, including nulls.
         let _replacement = replacement;
         // A buffer view slot the title freed keeps its host descriptor, stride,
@@ -6654,7 +6722,8 @@ fn view_object_addr(view: &View) -> u64 {
             // have run before a list that reads this slot: the slot keeps
             // showing the same texture at its old levels until it has
             // (`crate::texevents::hold`; made then by the drain).
-            let event = crate::texevents::takes(&view);
+            let event = !matches!(&view, View::Placed(_, r, _) if r[0] == 1)
+                && crate::texevents::takes(&view);
             let mut making = None;
             // (What the registry had for the record when that was decided:
             // the slot is made of it.)
@@ -7626,17 +7695,60 @@ impl BufferWatch {
     }
 }
 
+/// Single-pass extraction of `(read_range, extent, writable)` for `buffer_watch`,
+/// calling `resource::buffer_bytes` and `srv_desc`/`unordered_range` only once.
 fn buffer_watch(view: &View) -> Option<BufferWatch> {
-    let (address, len) = buffer_range(view)?;
+    let ((address, len), extent, writable) = match view {
+        View::Shader(r, Some(desc)) => {
+            let (ptr, width) = crate::resource::buffer_bytes(*r as crate::object::This)?;
+            let base = ptr as u64;
+            let srv = srv_desc(desc);
+            let element = element_size(&srv);
+            // SAFETY: a buffer view's union member.
+            let buffer = unsafe { srv.Anonymous.Buffer };
+            let range = (
+                base + buffer.FirstElement * element,
+                u64::from(buffer.NumElements) * element,
+            );
+            (range, Some((base, width)), false)
+        }
+        View::Unordered(r, _, Some(desc)) => {
+            let (ptr, width) = crate::resource::buffer_bytes(*r as crate::object::This)?;
+            let base = ptr as u64;
+            (unordered_range(base, desc)?, Some((base, width)), true)
+        }
+        View::Placed(false, resource, desc) if resource[0] == 1 => {
+            let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let words: &[u32; 10] = desc[..10].try_into().ok()?;
+            let srv = srv_desc(words);
+            let element = element_size(&srv);
+            // SAFETY: a buffer view's union member.
+            let buffer = unsafe { srv.Anonymous.Buffer };
+            let range = (
+                base + buffer.FirstElement * element,
+                u64::from(buffer.NumElements) * element,
+            );
+            let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            let read_end = range.0.saturating_add(range.1);
+            (range, Some((base, crate::shadow::view_extent(base, width, read_end))), false)
+        }
+        View::Placed(true, resource, desc) if resource[0] == 1 => {
+            let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let words: &[u32; 10] = desc[..10].try_into().ok()?;
+            let range = unordered_range(base, words)?;
+            let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            let read_end = range.0.saturating_add(range.1);
+            (range, Some((base, crate::shadow::view_extent(base, width, read_end))), true)
+        }
+        _ => return None,
+    };
     if len == 0 {
         return None;
     }
-    let extent = buffer_extent(view);
     let end = address.saturating_add(len);
     let watch = extent.map_or((address, end), |(base, width)| {
         (base.min(address), base.saturating_add(width.max(1)).max(end))
     });
-    let writable = matches!(view, View::Unordered(..) | View::Placed(true, ..));
     Some(BufferWatch { read: (address, len), extent, watch, writable })
 }
 
@@ -9617,29 +9729,29 @@ fn make_with_shadow_ext(
             Some((None, 0))
         }
         View::Placed(unordered, resource, desc) => {
-            if crate::texevents::takes(view) {
-                return make_event(view, at, paging).map(|(kept, _)| (kept, 0));
-            }
-            if let Some(view) = placed_texture_with(view, true) {
-                let made = make_with_shadow_ext(&view, at, None, None, None, failure, bindless, false, paging);
-                #[cfg(feature = "diagnostics")]
-                if made.is_none()
-                    && let View::Shader(r, _) = view
-                {
-                    crate::nullviews::made(if crate::resource::host_resource(r as crate::object::This).is_none() {
-                        crate::nullviews::OLD_NO_HOST
-                    } else {
-                        crate::nullviews::OLD_REFUSED
-                    });
-                }
-                return made;
-            }
             const BUFFER: u32 = 1;
-            #[cfg(feature = "diagnostics")]
-            if !*unordered && resource[0] != BUFFER {
-                crate::nullviews::made(crate::nullviews::OLD_NO_RESOURCE);
-            }
             if resource[0] != BUFFER {
+                if crate::texevents::takes(view) {
+                    return make_event(view, at, paging).map(|(kept, _)| (kept, 0));
+                }
+                if let Some(view) = placed_texture_with(view, true) {
+                    let made = make_with_shadow_ext(&view, at, None, None, None, failure, bindless, false, paging);
+                    #[cfg(feature = "diagnostics")]
+                    if made.is_none()
+                        && let View::Shader(r, _) = view
+                    {
+                        crate::nullviews::made(if crate::resource::host_resource(r as crate::object::This).is_none() {
+                            crate::nullviews::OLD_NO_HOST
+                        } else {
+                            crate::nullviews::OLD_REFUSED
+                        });
+                    }
+                    return made;
+                }
+                #[cfg(feature = "diagnostics")]
+                if !*unordered {
+                    crate::nullviews::made(crate::nullviews::OLD_NO_RESOURCE);
+                }
                 // shortcut: unordered access to a texture the title placed
                 // itself is not mirrored; give it a resource as shader
                 // views of such textures get when a dispatch writes one.
@@ -11619,6 +11731,40 @@ mod tests {
         assert!(installed.shown.is_empty());
         assert_eq!(users.write_state_locks.load(Relaxed), 1, "idle title write locked state");
         drop(current);
+    }
+
+    #[test]
+    fn buffer_watch_matches_range_and_extent_for_placed_views() {
+        let base: u64 = 0x0001_2000_0000;
+        let width: u64 = 0x4000;
+        let mut resource = [0u32; 14];
+        resource[0] = 1; // D3D12_RESOURCE_DIMENSION_BUFFER
+        resource[4] = width as u32;
+        resource[5] = (width >> 32) as u32;
+        let srv = |num: u32| -> [u32; 16] {
+            [39, 1, 0x1688, 0, 0, 0, num, 0, 1, 0, base as u32, (base >> 32) as u32, 0, 0, 0, 0]
+        };
+        let uav = |num: u32| -> [u32; 16] {
+            [39, 1, 0, 0, num, 0, 0, 0, 1, 0, base as u32, (base >> 32) as u32, 0, 0, 0, 0]
+        };
+        for (writable, desc) in [(false, srv(16)), (true, uav(16))] {
+            let view = View::Placed(writable, resource, desc);
+            let expected_range = buffer_range(&view);
+            let expected_extent = buffer_extent(&view);
+            let (addr, len) = expected_range.expect("non-empty buffer range");
+            assert!(len > 0);
+            let w = buffer_watch(&view).expect("expected Some(BufferWatch)");
+            assert_eq!(w.read, (addr, len));
+            assert_eq!(w.extent, expected_extent);
+            assert_eq!(w.writable, writable);
+            let end = addr.saturating_add(len);
+            let expected_watch = expected_extent.map_or((addr, end), |(b, wd)| {
+                (b.min(addr), b.saturating_add(wd.max(1)).max(end))
+            });
+            assert_eq!(w.watch, expected_watch);
+        }
+        assert!(buffer_watch(&View::Placed(false, resource, srv(0))).is_none());
+        assert!(buffer_watch(&View::Placed(true, resource, uav(0))).is_none());
     }
 
     #[test]

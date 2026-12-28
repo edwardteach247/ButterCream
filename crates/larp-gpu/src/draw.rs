@@ -14830,6 +14830,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         heap_key: usize,
         list_id: u64,
+        first: u32,
         writes: u64,
         now: &Counts,
         pack_t252: bool,
@@ -14837,6 +14838,8 @@ impl State {
         built: &mut Built,
     ) -> bool {
         use crate::tablefill::N;
+        let now_mirror_epoch = host.dirty_ring().epoch();
+        let saved_mirror_epoch = *built.mirror_epoch.get_mut();
         if (built.stage_domains & crate::descriptor::stage::DOMAIN_SHARED_FRAMED) != 0
             || built.heap != heap_key
             || built.writes != writes
@@ -14844,6 +14847,15 @@ impl State {
             || built.chunk == 0
             || built.chunk != crate::descriptor::indirection::slot_table_ring_chunk()
             || built.moved_stale(now.moved)
+            || built.mirror_count == 0
+            || !mirror_range_fresh_at(
+                host.dirty_ring(),
+                first,
+                built.mirror_first,
+                built.mirror_count,
+                saved_mirror_epoch,
+                now_mirror_epoch,
+            )
             || !before_sized_for(
                 built.count,
                 built.entries.len(),
@@ -14897,7 +14909,7 @@ impl State {
         built.found.clear();
         Self::stand_reowe_all(built, now);
         (built.part, built.list, built.live) = (self.part, list_id, self.live.serial());
-        *built.mirror_epoch.get_mut() = host.dirty_ring().epoch();
+        *built.mirror_epoch.get_mut() = now_mirror_epoch;
         tablefill_add(N::Found, 1);
         true
     }
@@ -15200,7 +15212,7 @@ impl State {
             built.owing_hi = 0;
             built.lasts_mask = 0;
             for e in &mut built.entries {
-                *e |= OWED;
+                *e |= OWED | UNBUILT;
                 let k = (*e & tablefill::INDEX) as usize;
                 let w = k / 64;
                 built.owing[w] |= 1 << (k % 64);
@@ -15224,6 +15236,7 @@ impl State {
                     host,
                     heap_key,
                     list_id,
+                    first,
                     writes,
                     now,
                     pack_t252,

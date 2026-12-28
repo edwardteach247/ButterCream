@@ -689,11 +689,13 @@ pub(crate) struct Psv<'a> {
     /// Exact input-to-output scalar dependency bitmask table (`ni * no.div_ceil(32)` u32s),
     /// matching `dx.viewIdState` when `Some`; `None` falls back to conservative all-ones.
     pub view_id: Option<&'a [u32]>,
-    /// Shader model minor version (6..=10); SM 6.8+ uses `PSVRuntimeInfo3` (52 bytes).
+    /// Shader model minor version (6..=10); SM 6.8–6.9 uses `PSVRuntimeInfo3` (52 bytes),
+    /// SM 6.10+ uses `PSVRuntimeInfo4` (60 bytes, DXIL Validator 1.10+).
     pub sm_minor: u32,
 }
 
-/// `PSV0` with runtime info version 2 (SM 6.6–6.7, 48 bytes) or version 3 (SM 6.8+, 52 bytes).
+/// `PSV0` with runtime info version 2 (SM 6.6–6.7, 48 bytes), version 3 (SM 6.8–6.9, 52 bytes),
+/// or version 4 (SM 6.10+, 60 bytes).
 pub(crate) fn psv(p: &Psv) -> Vec<u8> {
     let vectors = |els: &[SigElement]| {
         els.iter()
@@ -710,7 +712,8 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         }
     };
     let is_psv3 = p.sm_minor >= 8;
-    // Names of arbitrary semantics (system values use ""), plus entry name for PSV3.
+    let is_psv4 = p.sm_minor >= 10;
+    // Names of arbitrary semantics (system values use ""), plus entry name for PSV3+.
     let mut strings = vec![0u8];
     let entry_name_off = if is_psv3 {
         let off = strings.len() as u32;
@@ -719,7 +722,14 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
     } else {
         0
     };
-    u32s(&mut out, &[if is_psv3 { 52 } else { 48 }]);
+    let runtime_info_size = if is_psv4 {
+        60
+    } else if is_psv3 {
+        52
+    } else {
+        48
+    };
+    u32s(&mut out, &[runtime_info_size]);
     let mut info = [0u8; 48];
     info[0] = u8::from(p.flag);
     if p.stage == 0 {
@@ -762,6 +772,10 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
     out.extend(info);
     if is_psv3 {
         out.extend(entry_name_off.to_le_bytes());
+    }
+    if is_psv4 {
+        // PSVRuntimeInfo4 (DXIL 1.10 / SM 6.10): 8-byte extension past PSVRuntimeInfo3.
+        out.extend([0u8; 8]);
     }
     u32s(&mut out, &[p.bindings.len() as u32]);
     if !p.bindings.is_empty() {

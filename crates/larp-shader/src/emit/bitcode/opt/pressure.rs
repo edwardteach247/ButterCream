@@ -277,7 +277,9 @@ pub(super) fn weight(m: &Module, ty: Ty) -> usize {
         TypeDef::Float | TypeDef::Int(..) => HALF_REG,
         TypeDef::Struct(Some(name), _) if name == "dx.types.Handle" => HALF_REG,
         TypeDef::Struct(_, fields) => fields.iter().map(|&t| weight(m, t)).sum(),
-        TypeDef::Array(n, element) => *n as usize * weight(m, *element),
+        TypeDef::Array(n, element) | TypeDef::Vector(n, element) => {
+            *n as usize * weight(m, *element)
+        }
     }
 }
 
@@ -464,7 +466,9 @@ pub(in crate::emit::bitcode) fn type_half_weight(m: &Module, ty: Ty) -> usize {
         TypeDef::Struct(_, fields) => fields
             .iter()
             .fold(0usize, |acc, &t| acc.saturating_add(type_half_weight(m, t))),
-        TypeDef::Array(n, elem) => (*n as usize).saturating_mul(type_half_weight(m, *elem)),
+        TypeDef::Array(n, elem) | TypeDef::Vector(n, elem) => {
+            (*n as usize).saturating_mul(type_half_weight(m, *elem))
+        }
     }
 }
 

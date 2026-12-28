@@ -59,15 +59,8 @@ pub(crate) fn fits_host_regs(console_vgprs: u16) -> bool {
     2 * u32::from(console_vgprs) + u32::from(TEMP_VGPRS) <= u32::from(HOST_MAX_REGS)
 }
 
-/// Retired broad eager wave64-to-wave32 folding (`LARP_WAVE_FOLDED=1`, Bucket-4 sunset):
-/// on many cards eager folding doubled register pressure and tanked frame times.
-/// Kept as a constant `false` for caller compatibility; last-resort fallback stays active.
-pub fn enabled() -> bool {
-    false
-}
-
-/// Whether, with eager folding retired, a program is still folded as a true last resort
-/// before leaving a wave64 compute program at 64 lanes on a 32-lane host: always `true`.
+/// Whether a wave64 compute program is folded as a true last resort before leaving it
+/// at 64 lanes on a 32-lane host: always `true`.
 pub fn last_resort() -> bool {
     true
 }
