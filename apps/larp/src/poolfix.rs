@@ -338,6 +338,7 @@ pub fn install(blake3_hex: &str, base: usize) {
     install_give_back_guard(blake3_hex, base);
     install_worker_pools(blake3_hex, base);
     audit_recorder_cap_lift(blake3_hex, base);
+    install_arena4_canary(blake3_hex, base);
 }
 
 fn install_record_pools(blake3_hex: &str, base: usize) {
@@ -1982,6 +1983,281 @@ mod tests {
         assert_eq!(regs.rdx, 60_000);
         assert_eq!(regs.r8, 64);
     }
+
+    #[test]
+    fn arena4_canary_skips_when_disabled_or_disable_shared_pools_present() {
+        assert!(!should_enable_arena4_canary(None, ""));
+        assert!(!should_enable_arena4_canary(Some("0"), ""));
+        assert!(!should_enable_arena4_canary(Some("off"), ""));
+        assert!(should_enable_arena4_canary(Some("1"), ""));
+        assert!(should_enable_arena4_canary(Some("ON"), "-fullscreen"));
+        assert!(!should_enable_arena4_canary(Some("1"), "+disableSharedPools"));
+        assert!(!should_enable_arena4_canary(Some("1"), "game.exe +disablesharedpools -x"));
+        assert!(!should_enable_arena4_canary(Some("true"), "-foo +DISABLESHAREDPOOLS=1"));
+
+        let db = TitleDb::retail_1_0_2_1();
+        assert!(db.get(SymbolId::Arena4Range0).is_some());
+        assert!(db.get(SymbolId::Arena4Range1).is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn arena4_canary_veh_counts_fault_unprotects_page_and_recovers() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let _guard = ARENA4_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let len = 16 * 1024usize;
+        // SAFETY: fresh owned test allocation released below after disarming.
+        let mem = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!mem.is_null());
+        let base = mem as usize;
+        assert!(arm_arena4_canary_region(base, len));
+        let off = 4096usize + 128;
+        // SAFETY: faulting read lands inside armed canary; VEH records and flips page RW.
+        let val = unsafe { std::ptr::read_volatile((base + off) as *const u8) };
+        assert_eq!(val, 0);
+        let (faults, first_rip, first_off) = arena4_canary_stats();
+        assert_eq!(faults, 1);
+        assert_ne!(first_rip, 0);
+        assert_eq!(first_off, off as u64);
+        // Second read on the same recovered page must not fault again.
+        let val2 = unsafe { std::ptr::read_volatile((base + off + 4) as *const u8) };
+        assert_eq!(val2, 0);
+        assert_eq!(arena4_canary_stats().0, 1);
+        disarm_arena4_canary_region();
+        // SAFETY: disarmed owned test allocation.
+        unsafe {
+            VirtualFree(mem, 0, MEM_RELEASE);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NS3-7.3 WL3-M2: Clean-room Stage-0 Arena 4 `0`-access canary
+// (`LARP_ARENA4_CANARY=1`, default OFF).
+//
+// Reads verified `Arena4Range0` / `Arena4Range1` entries exclusively from
+// `TitleDb::retail_1_0_2_1()` (zero raw hex RVAs in `poolfix.rs`).
+// Skips completely whenever `+disableSharedPools` is active on cmdline.
+// VEH handler is 100% lock-free (never touches `HEAPS` or any mutex).
+// ---------------------------------------------------------------------------
+
+const ARENA4_CANARY_ENV: &str = "LARP_ARENA4_CANARY";
+const ARENA4_PAGE_SIZE: usize = 4096;
+
+static ARENA4_VEH_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static ARENA4_CANARY_BASE: AtomicUsize = AtomicUsize::new(0);
+static ARENA4_CANARY_END: AtomicUsize = AtomicUsize::new(0);
+static ARENA4_FAULTS: AtomicU64 = AtomicU64::new(0);
+static ARENA4_FIRST_RIP: AtomicU64 = AtomicU64::new(0);
+static ARENA4_FIRST_OFFSET: AtomicU64 = AtomicU64::new(u64::MAX);
+static ARENA4_ENABLED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+static ARENA4_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn cmdline_has_disable_shared_pools(cmdline: &str) -> bool {
+    cmdline.to_ascii_lowercase().contains("+disablesharedpools")
+}
+
+fn should_enable_arena4_canary(env_val: Option<&str>, cmdline: &str) -> bool {
+    let on = env_val.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    });
+    on && !cmdline_has_disable_shared_pools(cmdline)
+}
+
+#[cfg(windows)]
+fn process_cmdline() -> String {
+    use windows_sys::Win32::System::Environment::GetCommandLineW;
+    // SAFETY: returns a live null-terminated UTF-16 command line owned by the OS.
+    let ptr = unsafe { GetCommandLineW() };
+    if ptr.is_null() {
+        return std::env::args().collect::<Vec<_>>().join(" ");
+    }
+    let mut len = 0usize;
+    // SAFETY: scanning null-terminated UTF-16 buffer.
+    while unsafe { *ptr.add(len) } != 0 && len < 32_768 {
+        len += 1;
+    }
+    // SAFETY: `len` UTF-16 code units before terminator.
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    String::from_utf16_lossy(slice)
+}
+
+#[cfg(not(windows))]
+fn process_cmdline() -> String {
+    std::env::args().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn arena4_veh_handler(
+    info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
+    use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
+    };
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+
+    if info.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // SAFETY: OS-provided exception pointers; strictly lock-free (zero mutexes!).
+    unsafe {
+        let rec = (*info).ExceptionRecord;
+        if rec.is_null() || (*rec).ExceptionCode != EXCEPTION_ACCESS_VIOLATION || (*rec).NumberParameters < 2 {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let base = ARENA4_CANARY_BASE.load(Ordering::Acquire);
+        let end = ARENA4_CANARY_END.load(Ordering::Acquire);
+        if base == 0 || end <= base {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let fault = (*rec).ExceptionInformation[1];
+        if fault < base || fault >= end {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        ARENA4_FAULTS.fetch_add(1, Ordering::Relaxed);
+        let off = (fault - base) as u64;
+        let _ = ARENA4_FIRST_OFFSET.compare_exchange(u64::MAX, off, Ordering::AcqRel, Ordering::Relaxed);
+        let ctx = (*info).ContextRecord;
+        if !ctx.is_null() {
+            let _ = ARENA4_FIRST_RIP.compare_exchange(0, (*ctx).Rip, Ordering::AcqRel, Ordering::Relaxed);
+        }
+        let page = fault & !(ARENA4_PAGE_SIZE - 1);
+        let mut old = 0u32;
+        if VirtualProtect(page as *const _, ARENA4_PAGE_SIZE, PAGE_READWRITE, &mut old) != 0 {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        EXCEPTION_CONTINUE_SEARCH
+    }
+}
+
+#[cfg(windows)]
+fn ensure_arena4_veh() -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+    if ARENA4_VEH_HANDLE.load(Ordering::Acquire) != 0 {
+        return true;
+    }
+    // SAFETY: lock-free VEH handler registered once before arming any canary region.
+    let handle = unsafe { AddVectoredExceptionHandler(1, Some(arena4_veh_handler)) };
+    if handle.is_null() {
+        return false;
+    }
+    let prev = ARENA4_VEH_HANDLE.compare_exchange(0, handle as usize, Ordering::AcqRel, Ordering::Acquire);
+    if prev.is_err() {
+        use windows_sys::Win32::System::Diagnostics::Debug::RemoveVectoredExceptionHandler;
+        // SAFETY: lost registration race; remove our duplicate handle.
+        unsafe { RemoveVectoredExceptionHandler(handle) };
+    }
+    true
+}
+
+/// Arms the clean-room `PAGE_NOACCESS` + lock-free VEH canary over `[region_base, region_base + region_len)`.
+/// Callers (`xmem.rs` on Arena 4 commit) MUST skip when `+disableSharedPools` is active.
+#[cfg(windows)]
+pub fn arm_arena4_canary_region(region_base: usize, region_len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, VirtualProtect};
+    if region_base == 0 || region_len == 0 || !region_base.is_multiple_of(ARENA4_PAGE_SIZE) {
+        return false;
+    }
+    let Some(end) = region_base.checked_add(region_len) else {
+        return false;
+    };
+    if !ensure_arena4_veh() {
+        return false;
+    }
+    ARENA4_FAULTS.store(0, Ordering::Release);
+    ARENA4_FIRST_RIP.store(0, Ordering::Release);
+    ARENA4_FIRST_OFFSET.store(u64::MAX, Ordering::Release);
+    ARENA4_CANARY_BASE.store(region_base, Ordering::Release);
+    ARENA4_CANARY_END.store(end, Ordering::Release);
+    let mut old = 0u32;
+    // SAFETY: caller owns committed writable span `[region_base, end)`.
+    let ok = unsafe { VirtualProtect(region_base as *const _, region_len, PAGE_NOACCESS, &mut old) } != 0;
+    if !ok {
+        ARENA4_CANARY_BASE.store(0, Ordering::Release);
+        ARENA4_CANARY_END.store(0, Ordering::Release);
+    }
+    ok
+}
+
+#[cfg(test)]
+fn disarm_arena4_canary_region() {
+    ARENA4_CANARY_BASE.store(0, Ordering::Release);
+    ARENA4_CANARY_END.store(0, Ordering::Release);
+}
+
+/// Returns `(fault_count, first_rip, first_offset)` recorded by the Arena 4 canary VEH.
+pub fn arena4_canary_stats() -> (u64, u64, u64) {
+    let off = ARENA4_FIRST_OFFSET.load(Ordering::Acquire);
+    (
+        ARENA4_FAULTS.load(Ordering::Acquire),
+        ARENA4_FIRST_RIP.load(Ordering::Acquire),
+        if off == u64::MAX { 0 } else { off },
+    )
+}
+
+fn read_rdata_u64_pair(base: usize, entry: &larp_loader::larp_titledb::SymbolEntry) -> Option<([u8; 16], u64, u64)> {
+    let addr = base.checked_add(entry.rva as usize)?;
+    let mut buf = [0u8; 16];
+    if !read_process_bytes(addr, &mut buf) {
+        return None;
+    }
+    let lo = u64::from_le_bytes(buf[0..8].try_into().ok()?);
+    let hi = u64::from_le_bytes(buf[8..16].try_into().ok()?);
+    Some((buf, lo, hi))
+}
+
+fn install_arena4_canary(blake3_hex: &str, base: usize) {
+    if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
+        return;
+    }
+    let raw = std::env::var(ARENA4_CANARY_ENV).ok();
+    let cmdline = process_cmdline();
+    if cmdline_has_disable_shared_pools(&cmdline) {
+        if raw.is_some() {
+            tracing::info!("poolfix: WL3-M2 arena4 canary skipped (+disableSharedPools active)");
+        }
+        return;
+    }
+    if !should_enable_arena4_canary(raw.as_deref(), &cmdline) {
+        return;
+    }
+    let db = TitleDb::retail_1_0_2_1();
+    let (Some(e0), Some(e1)) = (db.get(SymbolId::Arena4Range0), db.get(SymbolId::Arena4Range1)) else {
+        tracing::warn!("poolfix: WL3-M2 arena4 titledb entries unavailable");
+        return;
+    };
+    let (Some((buf0, lo0, hi0)), Some((buf1, lo1, hi1))) =
+        (read_rdata_u64_pair(base, e0), read_rdata_u64_pair(base, e1))
+    else {
+        tracing::warn!("poolfix: WL3-M2 arena4 .rdata entries unreadable");
+        return;
+    };
+    // Verify exact retail table bytes before arming VEH (never VirtualProtect .rdata itself).
+    if db.verify_prologue_slice(&buf0, e0, None).is_err()
+        || db.verify_prologue_slice(&buf1, e1, None).is_err()
+    {
+        tracing::warn!("poolfix: WL3-M2 arena4 .rdata prologue mismatch; canary disabled");
+        return;
+    }
+    #[cfg(windows)]
+    if !ensure_arena4_veh() {
+        tracing::warn!("poolfix: WL3-M2 arena4 VEH registration failed");
+        return;
+    }
+    ARENA4_ENABLED.store(true, Ordering::Release);
+    tracing::info!(
+        range0_lo = format_args!("{lo0:#x}"),
+        range0_hi = format_args!("{hi0:#x}"),
+        range1_lo = format_args!("{lo1:#x}"),
+        range1_hi = format_args!("{hi1:#x}"),
+        veh_ready = ARENA4_ENABLED.load(Ordering::Acquire),
+        "poolfix: NS3-7.3 WL3-M2 arena4 lock-free VEH canary ready (LARP_ARENA4_CANARY=1; xmem.rs must call poolfix::arm_arena4_canary_region on committed Arena 4 span)"
+    );
 }
 
 /// Texture-streaming record pool spec (`02-larpcity d5cb16a4b #1396`, GPL-3.0-or-later).
