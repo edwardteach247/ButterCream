@@ -487,7 +487,7 @@ pub(super) fn view_pass_catchup_enabled() -> bool {
 
 /// Persistent per-heap buffer view mirror state shared between `run_heap_pass_core`
 /// and `State::heap_catch_up`.
-pub(super) static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
+pub(super) static HEAP_PICKS: std::sync::Mutex<Option<crate::host::FastMap<usize, Picks>>> =
     std::sync::Mutex::new(None);
 /// Fast lock-free flag: true only when at least one mixed GPU/CPU gathered
 /// shadow (`W9C-6`) currently lives in `HEAP_PICKS`.
