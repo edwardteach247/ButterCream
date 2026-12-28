@@ -56,6 +56,9 @@ mod keep_old;
 /// Preserve valid probe reflection history under RR (`09-darner 1ceb03e0 #1088`, `W15D-2`).
 #[path = "lower/reflection_color.rs"]
 mod reflection_color;
+/// Proven single-thread LDS scan privatization on NVIDIA Wave32 (`37-legend c011949b`).
+#[path = "lower/prefix.rs"]
+mod prefix;
 use super::meshexact::MeshExact;
 
 type Why = &'static str;
@@ -759,6 +762,9 @@ struct Shared<'a> {
     params: FxHashMap<Value, (usize, u32)>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
+    /// `x.res.scalar` sites grouped by `(param, offset, dynamic)` in original order
+    /// so `descriptor_data`'s `twin` lookup is O(1) (`113-build-z3r0 f247df5`).
+    scalar_by_addr: FxHashMap<(usize, u32, Option<Value>), Vec<Site>>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
@@ -780,6 +786,8 @@ struct Shared<'a> {
     store_waits: HashMap<(usize, usize), u32>,
     whole_blocks: std::cell::OnceCell<Option<Vec<bool>>>,
     uniform_joins: std::cell::OnceCell<Option<UniformJoins>>,
+    /// [`lane_loops`], made at the first divergent compute sample that asks ([`Lower::same_rounds`]).
+    lane_loops: std::cell::OnceCell<Option<LaneLoops>>,
 }
 
 impl<'a> Shared<'a> {
@@ -810,6 +818,14 @@ impl<'a> Shared<'a> {
             .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
             .collect();
         let scalar: HashMap<Site, Address> = x.res.scalar.iter().copied().collect();
+        let mut scalar_by_addr: FxHashMap<(usize, u32, Option<Value>), Vec<Site>> =
+            FxHashMap::default();
+        for &(site, addr) in &x.res.scalar {
+            scalar_by_addr
+                .entry((addr.param, addr.offset, addr.dynamic))
+                .or_default()
+                .push(site);
+        }
         let exports: HashMap<Site, &'a Export> = x.io.exports.iter().map(|e| (e.site, e)).collect();
         let mut interps: HashMap<Site, &'a Interp> =
             x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
@@ -874,6 +890,7 @@ impl<'a> Shared<'a> {
             params,
             descriptors,
             scalar,
+            scalar_by_addr,
             exports,
             interps,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -893,6 +910,7 @@ impl<'a> Shared<'a> {
             store_waits: store_waits::of(x),
             whole_blocks: std::cell::OnceCell::new(),
             uniform_joins: std::cell::OnceCell::new(),
+            lane_loops: std::cell::OnceCell::new(),
         }
     }
 
@@ -3327,6 +3345,20 @@ pub(super) struct Lower<'a> {
     /// [`all_lane_blocks`], made at a compute program's first sample with derivatives
     /// ([`Self::quad_lanes`]).
     quad_every: Option<Option<Vec<bool>>>,
+    /// Each IR block's immediate dominator ([`crate::ir::idoms`]), made at the first such
+    /// sample whose quad may have lanes that did not run the block that made its coordinate
+    /// ([`Self::quad_stale`], `37-legend 0ad55531` G02).
+    quad_idom: Option<Vec<usize>>,
+    /// [`lane_regions`] and [`wave_ways`], made at the first sample that asks for them there.
+    quad_regions: Option<Vec<(usize, Vec<bool>)>>,
+    quad_ways: Option<WaveWays>,
+    /// Per DXIL block asked ([`Self::quad_sources`], [`Self::quad_present`]): the lane
+    /// indices of lanes 0, 1 and 2 of this lane's quad, and whether each is there.
+    quad_sources: HashMap<usize, [V; 3]>,
+    quad_present: HashMap<usize, [V; 3]>,
+    /// [`lane_loops`], made at the first such sample whose coordinate was made in another block
+    /// that only some lanes run ([`Self::same_rounds`]), once for every attempt.
+    lane_loops: &'a std::cell::OnceCell<Option<LaneLoops>>,
     /// Loads being lowered behind `gone`: see [`Span`].
     span: Option<Span>,
     /// A guard and "the wave is not gone" together, by DXIL block and guard.
@@ -3630,6 +3662,225 @@ pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read
 /// Per IR block: every lane of the wave that started the program runs it â€“ no per-lane branch
 /// separates it from the entry (it lies in no lane branch's region: the blocks reachable from
 /// the branch that do not post-dominate it). None with an indirect exit (not followed).
+/// The ways of the console's wave through the program: see [`wave_ways`].
+struct WaveWays {
+    /// Per block: the first block of the same code (a block and its copies have one offset).
+    code: Vec<usize>,
+    /// Per such first block: those the wave comes to it from.
+    from: Vec<Vec<usize>>,
+}
+
+/// The ways of the console's wave through the program: it runs one way through the program's
+/// branches, with the lanes that have no part in a block masked, so a block runs before another
+/// only if a way leads from it to that other one. A block and its copies are one stretch of
+/// code there, which the wave runs once for the lanes of all of them.
+fn wave_ways(p: &Program) -> WaveWays {
+    let mut first = HashMap::new();
+    let code: Vec<usize> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(k, b)| *first.entry(b.offset).or_insert(k))
+        .collect();
+    let mut from = vec![Vec::new(); p.blocks.len()];
+    for (k, block) in p.blocks.iter().enumerate() {
+        for t in block.exit.successors() {
+            from[code[t]].push(code[k]);
+        }
+    }
+    WaveWays { code, from }
+}
+
+impl WaveWays {
+    // Legend[FAC] (FiXaFAiL) - Ignore an older loop value only if the
+    // loop has one exit block and the register is rewritten there. No
+    // iteration is selected as a source. Check the original wave edges
+    // and require every lane edge to follow one of them as well.
+    fn exits_at(&self, p: &Program, lanes: &[LaneExit], from: usize, join: usize) -> bool {
+        let back = self.before(from);
+        if !back[from] || back[join] {
+            return false;
+        }
+        let mut seen = vec![false; p.blocks.len()];
+        let mut stack = vec![from];
+        let mut found = false;
+        while let Some(b) = stack.pop() {
+            if b == join {
+                found = true;
+                continue;
+            }
+            if std::mem::replace(&mut seen[b], true) {
+                continue;
+            }
+            let next = p.blocks[b].exit.successors();
+            if !back[b] {
+                return false;
+            }
+            match lanes[b] {
+                LaneExit::Jump(t) if next.contains(&t) => {}
+                LaneExit::Branch { taken, not_taken, .. }
+                    if next.contains(&taken) && next.contains(&not_taken) => {}
+                _ => return false,
+            }
+            stack.extend(next);
+        }
+        // A separate IR copy might re-enter by a different path.
+        seen[join] = true;
+        found
+            && !self
+                .code
+                .iter()
+                .enumerate()
+                .any(|(b, &first)| b != first && (seen[b] || seen[first]))
+    }
+
+    /// Writes that can affect other lanes at this sample. A clone shares the
+    /// sample's instruction address even without a path between the IR blocks.
+    /// A loop around any contributing value would require per-iteration history.
+    fn possible_writers(
+        &self,
+        here: usize,
+        made: usize,
+        chain: &[(usize, Value)],
+    ) -> Option<Vec<bool>> {
+        let mut writers = self.before(here);
+        if writers[here]
+            || (made != here && self.before(made)[made])
+            || chain.iter().any(|&(b, _)| self.before(b)[b])
+        {
+            return None;
+        }
+        for (k, &code) in self.code.iter().enumerate() {
+            if k != here && code == self.code[here] {
+                writers[k] = true;
+            }
+        }
+        Some(writers)
+    }
+
+    /// Per block: whether the wave may run it before block `to` (or again, for `to` and its
+    /// copies: `to` lies in a loop of the wave).
+    fn before(&self, to: usize) -> Vec<bool> {
+        let mut seen = vec![false; self.code.len()];
+        let mut open = self.from[self.code[to]].clone();
+        while let Some(b) = open.pop() {
+            if !std::mem::replace(&mut seen[b], true) {
+                open.extend(&self.from[b]);
+            }
+        }
+        self.code.iter().map(|&c| seen[c]).collect()
+    }
+}
+
+// Legend[FAC] (FiXaFAiL) - Fixi and Astri: preserve quad inputs across divergent samples.
+/// The loops of the graph the lanes run: see [`lane_loops`].
+#[derive(Debug)]
+pub(super) struct LaneLoops {
+    /// Per block: its innermost loop (an index into `bodies`), if it lies in one.
+    inner: Vec<Option<usize>>,
+    /// Per loop: its blocks.
+    bodies: Vec<Vec<bool>>,
+}
+
+impl LaneLoops {
+    /// Whether every loop around block `made` holds block `at` too, for a block `made` that
+    /// every lane passes on its way to `at`.
+    pub(super) fn same_rounds(&self, made: usize, at: usize) -> bool {
+        match self.inner.get(made) {
+            Some(&Some(l)) => self.bodies[l].get(at).copied().unwrap_or(false),
+            Some(None) => true,
+            None => false,
+        }
+    }
+}
+
+/// The loops of the graph the lanes run ([`Structured::exits`]; reducible). None with an
+/// indirect exit, or where a back-edge walk reaches the entry.
+pub(super) fn lane_loops(st: &Structured) -> Option<LaneLoops> {
+    let mut succ: Vec<([usize; 2], u8)> = Vec::with_capacity(st.exits.len());
+    for e in &st.exits {
+        succ.push(match *e {
+            LaneExit::Jump(t) => ([t, 0], 1),
+            LaneExit::Branch { taken, not_taken, .. } => ([taken, not_taken], 2),
+            LaneExit::End => ([0, 0], 0),
+            LaneExit::Indirect => return None,
+        });
+    }
+    loops_of(&succ)
+}
+
+/// [`lane_loops`] of the graph with these successors per block; block 0 is the entry.
+fn loops_of(succ: &[([usize; 2], u8)]) -> Option<LaneLoops> {
+    let n = succ.len();
+    let mut state = vec![0u8; n]; // 0: not reached, 1: open, 2: closed
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut back: Vec<(usize, usize)> = Vec::new();
+    let mut stack: Vec<(usize, u8)> = Vec::new();
+    if n > 0 {
+        state[0] = 1;
+        stack.push((0, 0));
+    }
+    while let Some(top) = stack.last_mut() {
+        let (b, k) = *top;
+        let (ts, cnt) = succ[b];
+        if k == cnt {
+            state[b] = 2;
+            stack.pop();
+            continue;
+        }
+        top.1 += 1;
+        let t = ts[k as usize];
+        preds[t].push(b);
+        match state[t] {
+            0 => {
+                state[t] = 1;
+                stack.push((t, 0));
+            }
+            1 => back.push((b, t)),
+            _ => {}
+        }
+    }
+    let mut headers: Vec<usize> = Vec::new();
+    let mut bodies: Vec<Vec<bool>> = Vec::new();
+    let mut walk: Vec<usize> = Vec::new();
+    for (q, h) in back {
+        let l = match headers.iter().position(|&x| x == h) {
+            Some(l) => l,
+            None => {
+                let mut body = vec![false; n];
+                body[h] = true;
+                headers.push(h);
+                bodies.push(body);
+                headers.len() - 1
+            }
+        };
+        let body = &mut bodies[l];
+        walk.clear();
+        walk.push(q);
+        while let Some(x) = walk.pop() {
+            if std::mem::replace(&mut body[x], true) {
+                continue;
+            }
+            if x == 0 {
+                return None;
+            }
+            walk.extend_from_slice(&preds[x]);
+        }
+    }
+    let size: Vec<usize> = bodies
+        .iter()
+        .map(|body| body.iter().filter(|&&x| x).count())
+        .collect();
+    let inner = (0..n)
+        .map(|b| {
+            (0..bodies.len())
+                .filter(|&l| bodies[l][b])
+                .min_by_key(|&l| size[l])
+        })
+        .collect();
+    Some(LaneLoops { inner, bodies })
+}
+
 pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let mut all = vec![true; n];
@@ -6138,6 +6389,9 @@ struct Meetings {
 /// ([`lds_left_out`]).
 #[derive(Default)]
 struct LdsLeft {
+    /// Legend[FAC] (FiXaFAiL): one group-private scan. Only the two inner
+    /// accesses are local. Keep the meeting on the publication store.
+    prefix: Option<usize>,
     /// LDS accesses (reads, first writes after entry/barrier, same-op commutative atomics)
     /// in blocks every lane runs whose preceding barrier is omitted, by (IR block, instruction).
     reads: HashSet<(usize, usize)>,
@@ -7890,7 +8144,12 @@ fn lds_left_out_with(
             break;
         }
     }
-    let mut left = LdsLeft { reads: HashSet::new(), start: vec![false; n], exit: vec![false; n] };
+    let mut left = LdsLeft {
+        prefix: None,
+        reads: HashSet::new(),
+        start: vec![false; n],
+        exit: vec![false; n],
+    };
     for b in 0..n {
         walk(b, state_in[b], Some(&mut left));
     }
@@ -9971,6 +10230,31 @@ fn built_descriptor_stride(source: &crate::resource::Source) -> Option<u32> {
     stride
 }
 
+/// Decodes a static sampler for the global root signature, replacing any
+/// min/max reduction bits (`0x180`) with comparison (`0x80`) when `cmp`
+/// (`66-native-runtime-amd 3eb3da84`, matching `emit::comparison_filter`).
+fn global_static_sampler(words: [u32; 4], cmp: bool) -> super::StaticSampler {
+    let mut ss = super::StaticSampler::from_words(words);
+    if cmp {
+        ss.filter = super::comparison_filter(ss.filter);
+    }
+    ss
+}
+
+/// Whether `RootType::ResourceHeap` lookups must go through `IndirectionTable`.
+/// On capped heaps where `0 < view_title_limit() < VIRTUAL_VIEWS_MAX` (e.g.
+/// NVIDIA `PORTABLE_VIEWS = 1_000_000` -> `title_end` `770,622`), keep
+/// `IndirectionTable` even when `direct_sm66_bindless()` is on so virtual
+/// slots >= `limit` remap instead of truncating to null (`NS3-3.3`).
+fn use_indirection_for_resource_heap(
+    indirection_on: bool,
+    direct_sm66: bool,
+    limit: u32,
+) -> bool {
+    let needs_indirection = limit != 0 && limit < super::shader::VIRTUAL_VIEWS_MAX;
+    indirection_on && (!direct_sm66 || needs_indirection)
+}
+
 impl<'a> Lower<'a> {
     /// Built element stride for a raw/structured `idxen` access, if enabled and unambiguous.
     fn built_stride(&self, src: &crate::resource::Source) -> Option<u32> {
@@ -10326,6 +10610,17 @@ impl<'a> Lower<'a> {
                                     cs_threads,
                                     own_part,
                                 );
+                                if cs_threads == [1024, 1, 1]
+                                    && p.wave64
+                                    && !LOCAL_WAVES.get()
+                                    && console_lanes
+                                    && host_nvidia()
+                                    && host_uses_wave32()
+                                    && matches!(x.native.io, StageIo::Cs(_))
+                                {
+                                    lds_left.prefix =
+                                        prefix::find(p, x.st, &x.io.inputs, blocks);
+                                }
                             }
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
@@ -10865,6 +11160,12 @@ impl<'a> Lower<'a> {
             quad_whole: None,
             quad_pos: None,
             quad_every: None,
+            quad_idom: None,
+            quad_regions: None,
+            quad_ways: None,
+            quad_sources: HashMap::new(),
+            quad_present: HashMap::new(),
+            lane_loops: &shared.lane_loops,
             left: &shared.left,
             inner: vec![None; p.blocks.len()],
             ways: Vec::new(),
@@ -15387,6 +15688,13 @@ impl<'a> Lower<'a> {
                 && !x.is_nan()
                 && !y.is_nan()
                 && (bit2 || x != y)
+                // Legend[FAC] (FiXaFAiL, `37-legend 7c854fe4`): native clamps can turn
+                // -0.0 into +0.0; subnormal bounds may flush to either signed zero.
+                // Keep the general path in those cases across all operand permutations.
+                && x.to_bits() != 0x8000_0000
+                && !x.is_subnormal()
+                && y.to_bits() != 0x8000_0000
+                && !y.is_subnormal()
             {
                 let (lo, hi) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
                 let raised = self.binary(35, v, lo);
@@ -15804,6 +16112,20 @@ impl<'a> Lower<'a> {
             (l, Bool::TRUE) => {
                 let l = self.lowered(l, reordered, at)?;
                 self.s.m.bin(at, Bin::Or, a, l)
+            }
+            // Avoid a select for one-sided negated conditions (`113-build-z3r0 200ee09`):
+            // emit `!a & l` and `!a | h` directly.
+            (l, Bool::FALSE) => {
+                let l = self.lowered(l, reordered, at)?;
+                let t = self.s.m.bool(true);
+                let not = self.s.m.bin(at, Bin::Xor, a, t);
+                self.s.m.bin(at, Bin::And, not, l)
+            }
+            (Bool::TRUE, h) => {
+                let h = self.lowered(h, reordered, at)?;
+                let t = self.s.m.bool(true);
+                let not = self.s.m.bin(at, Bin::Xor, a, t);
+                self.s.m.bin(at, Bin::Or, not, h)
             }
             (l, h) => {
                 let l = self.lowered(l, reordered, at)?;
@@ -17778,13 +18100,14 @@ impl<'a> Lower<'a> {
     ///
     /// The console's sampler takes them from the registers of the quad's lanes, those outside
     /// EXEC there included, which hold what they last wrote; a host lane that is not at the
-    /// read has no value to give. So the lanes are read where every lane of the host wave is:
-    /// here if every lane runs this block, else where `v` was made if every lane runs that
-    /// block (a lane outside EXEC here holds `v` from there, as on the console, unless what it
-    /// ran since wrote that register).
-    /// shortcut: where neither holds they are read here, a lane that is not here as the host
-    /// gives it.
-    fn quad_lanes(&mut self, v: Value, x: V) -> [V; 3] {
+    /// read has no value to give. So the lanes are read where the most of them are: here if
+    /// every lane of the host wave runs this block, else where `v` was made when every lane
+    /// runs it or no loop around it is left on the way here ([`Self::same_rounds`]).
+    ///
+    /// A lane of the quad that did not run the block that made `v` holds what it last wrote
+    /// to `reg` (or its entry value); where proven ([`Self::quad_stale`]), [`Self::quad_lanes_with`]
+    /// recovers it (`37-legend 0ad55531` + `8eb68763` G02).
+    fn quad_lanes(&mut self, reg: Reg, v: Value, x: V) -> [V; 3] {
         self.s.flags |= flags::WAVE_OPS;
         let every = self.quad_every.get_or_insert_with(|| all_lane_blocks(self.x.st)).clone();
         let runs = |b: usize| every.as_ref().is_some_and(|e| e.get(b).copied().unwrap_or(false));
@@ -17794,7 +18117,7 @@ impl<'a> Lower<'a> {
             match self.def_block.get(&v) {
                 // (a program input: there on entry)
                 None => self.s.entry,
-                Some(&d) if runs(d) => self.tail[d].unwrap_or(self.cur),
+                Some(&d) if runs(d) || self.same_rounds(d) => self.tail[d].unwrap_or(self.cur),
                 Some(_) => self.cur,
             }
         };
@@ -17812,6 +18135,11 @@ impl<'a> Lower<'a> {
                 }
             }
         };
+        let made = self.def_block.get(&v).copied();
+        let part = made.filter(|&d| !runs(d) && (at != self.cur || d == self.cur_ir));
+        if let Some((nearer, top)) = part.and_then(|d| self.quad_stale(reg, v, d)) {
+            return self.quad_lanes_with(at, x, &nearer, top);
+        }
         if self.linear_1d_quad_compute() {
             let mut r = [x; 3];
             for (k, slot) in r.iter_mut().enumerate() {
@@ -17836,6 +18164,235 @@ impl<'a> Lower<'a> {
             *slot = self.s.op(at, "waveReadLaneAt.i32", Attr::NoUnwind, i32t, 117, &[x, src]);
         }
         r
+    }
+
+    /// What the VGPR `reg` holds in the lanes that did not run block `made`, which made its
+    /// value `v` that a sample in this block reads (`37-legend 0ad55531` + `8eb68763` G02).
+    fn quad_stale(&mut self, reg: Reg, v: Value, made: usize) -> Option<(Vec<(usize, V)>, (usize, V))> {
+        let p = self.x.p;
+        let here = self.cur_ir;
+        let every = self.quad_every.clone().flatten()?;
+        let runs = |b: usize| every.get(b).copied().unwrap_or(false);
+        let wrote = |b: usize| p.blocks[b].insts.iter().rev().find_map(|i| i.write(reg));
+        let joined = |b: usize| p.blocks[b].phis.iter().find(|ph| ph.reg == reg).map(|ph| ph.value);
+        let left = |b: usize| wrote(b).or_else(|| joined(b));
+        let holds = if made == here {
+            p.blocks[made].insts.iter().any(|i| i.write(reg) == Some(v)) || joined(made) == Some(v)
+        } else {
+            left(made) == Some(v)
+        };
+        if !holds {
+            return None;
+        }
+        let mut chain: Vec<(usize, Value)> = {
+            let idom = self.quad_idom.get_or_insert_with(|| {
+                let order = crate::ir::reverse_postorder(&p.blocks);
+                let mut index = vec![usize::MAX; p.blocks.len()];
+                for (n, &b) in order.iter().enumerate() {
+                    index[b] = n;
+                }
+                crate::ir::idoms(&p.blocks, &order, &index)
+            });
+            let mut chain = Vec::new();
+            let mut b = made;
+            loop {
+                let up = idom.get(b).copied().unwrap_or(usize::MAX);
+                if up == b || up == usize::MAX {
+                    break;
+                }
+                b = up;
+                if let Some(x) = left(b) {
+                    chain.push((b, x));
+                    if runs(b) {
+                        break;
+                    }
+                }
+            }
+            chain
+        };
+        let whole = chain.last().is_some_and(|c| runs(c.0));
+        let entry = if whole {
+            None
+        } else {
+            let x = p.inputs.iter().find(|i| i.0 == reg).map(|i| i.1);
+            x.filter(|x| self.x.io.inputs.iter().any(|i| i.0 == *x))
+        };
+        let ways = self.quad_ways.get_or_insert_with(|| wave_ways(p));
+        let writers = ways.possible_writers(here, made, &chain).or_else(|| {
+            if chain.len() < 2 || ways.before(here)[here] || ways.before(made)[made] {
+                return None;
+            }
+            // Only a later, unguarded definition *before* the coordinate
+            // can subsume an earlier cycle. Keep the final root and all
+            // existing checks on paths, other writers and live values.
+            let mut near = made;
+            chain.retain(|&(b, _)| {
+                if near != made && !runs(b) && ways.exits_at(p, &self.x.st.exits, b, near) {
+                    let last = p.blocks[near].insts.iter().rposition(|inst| inst.write(reg).is_some());
+                    if last.is_some_and(|i| self.x.st.guards[near][i].is_none()) {
+                        return false;
+                    }
+                }
+                near = b;
+                true
+            });
+            ways.possible_writers(here, made, &chain)
+        })?;
+        let strays = |from: usize| {
+            let mut seen = vec![false; p.blocks.len()];
+            let mut open = vec![from];
+            while let Some(b) = open.pop() {
+                if std::mem::replace(&mut seen[b], true) {
+                    continue;
+                }
+                let next = p.blocks[b].exit.successors();
+                if next.is_empty() {
+                    return true;
+                }
+                open.extend(
+                    next.iter()
+                        .copied()
+                        .filter(|&t| t != made && !chain.iter().any(|c| c.0 == t)),
+                );
+            }
+            false
+        };
+        let after = {
+            let mut seen = vec![!whole; p.blocks.len()];
+            let mut open: Vec<usize> = chain.last().filter(|_| whole).map(|c| c.0).into_iter().collect();
+            while let Some(b) = open.pop() {
+                if !std::mem::replace(&mut seen[b], true) {
+                    open.extend(p.blocks[b].exit.successors().iter().copied());
+                }
+            }
+            seen
+        };
+        let other = |k: usize| k != made && k != here && !chain.iter().any(|c| c.0 == k);
+        if (0..p.blocks.len()).any(|k| {
+            after[k] && writers[k] && other(k) && wrote(k).is_some() && strays(k)
+        }) {
+            return None;
+        }
+        let regions = self
+            .quad_regions
+            .get_or_insert_with(|| lane_regions(self.x.st).unwrap_or_default());
+        let mut near = made;
+        chain.retain(|&(b, _)| {
+            let apart = regions.iter().any(|(_, r)| r[near] && !r[b]);
+            near = b;
+            apart
+        });
+        let there = |l: &Self, x: Value| matches!(l.vals.get(&x), Some(Val::I32(_) | Val::Bit(_)));
+        if !chain
+            .iter()
+            .all(|&(b, x)| self.tail.get(b).copied().flatten().is_some() && there(self, x))
+            || entry.is_some_and(|x| !there(self, x))
+        {
+            return None;
+        }
+        let i32t = self.s.t.i32;
+        let mut levels = Vec::with_capacity(chain.len() + 1);
+        let places: Vec<(usize, Value)> = chain
+            .iter()
+            .map(|&(b, x)| (self.tail[b].unwrap_or(self.s.entry), x))
+            .collect();
+        for (at, x) in places.into_iter().chain(entry.map(|x| (self.s.entry, x))) {
+            let val = self.vals.get(&x).copied();
+            let y = match val {
+                Some(Val::I32(y)) => y,
+                Some(Val::Bit(b)) => self.s.m.cast(at, Cast::ZExt, b, i32t),
+                _ => return None,
+            };
+            levels.push((at, y));
+        }
+        let top = levels.pop()?;
+        Some((levels, top))
+    }
+
+    /// [`Self::quad_lanes`] with the lanes that are not at the read.
+    fn quad_lanes_with(
+        &mut self,
+        at: usize,
+        x: V,
+        nearer: &[(usize, V)],
+        top: (usize, V),
+    ) -> [V; 3] {
+        let i32t = self.s.t.i32;
+        let (top, top_x) = top;
+        let src = self.quad_sources(top);
+        let mut r = [top_x; 3];
+        for (slot, &lane) in r.iter_mut().zip(&src) {
+            *slot = self
+                .s
+                .op(top, "waveReadLaneAt.i32", Attr::NoUnwind, i32t, 117, &[top_x, lane]);
+        }
+        for &(at, x) in nearer.iter().rev().chain(std::iter::once(&(at, x))) {
+            let there = self.quad_present(at, src);
+            for k in 0..3 {
+                let own = self
+                    .s
+                    .op(at, "waveReadLaneAt.i32", Attr::NoUnwind, i32t, 117, &[x, src[k]]);
+                r[k] = self.s.m.select(at, there[k], own, r[k]);
+            }
+        }
+        r
+    }
+
+    /// The lane indices of lanes 0, 1 and 2 of this lane's quad, made in DXIL block `at`.
+    fn quad_sources(&mut self, at: usize) -> [V; 3] {
+        if let Some(&src) = self.quad_sources.get(&at) {
+            return src;
+        }
+        let i32t = self.s.t.i32;
+        let lane = self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let not3 = self.s.m.i32(!3);
+        let first = self.s.m.bin(at, Bin::And, lane, not3);
+        let (k1, k2) = (self.s.m.i32(1), self.s.m.i32(2));
+        let src = [
+            first,
+            self.s.m.bin(at, Bin::Or, first, k1),
+            self.s.m.bin(at, Bin::Or, first, k2),
+        ];
+        self.quad_sources.insert(at, src);
+        src
+    }
+
+    /// Whether each of the lanes `src` (lanes 0, 1 and 2 of this lane's quad) is in DXIL block
+    /// `at` with this lane: its bit of the host wave's ballot there.
+    fn quad_present(&mut self, at: usize, src: [V; 3]) -> [V; 3] {
+        if let Some(&there) = self.quad_present.get(&at) {
+            return there;
+        }
+        let i32t = self.s.t.i32;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let t = self.s.m.bool(true);
+        let ballot = self.s.op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[t]);
+        let mut word = self.s.m.extract(at, ballot, 0);
+        if self.wave() == 64 {
+            let high = self.s.m.extract(at, ballot, 1);
+            let k32 = self.s.m.i32(32);
+            let low = self.s.m.cmp(at, pred::IULT, src[0], k32);
+            word = self.s.m.select(at, low, word, high);
+        }
+        let (k31, one, z) = (self.s.m.i32(31), self.s.m.i32(1), self.s.m.i32(0));
+        let mut there = [t; 3];
+        for (slot, &lane) in there.iter_mut().zip(&src) {
+            let sh = self.s.m.bin(at, Bin::And, lane, k31);
+            let bit = self.s.m.bin(at, Bin::LShr, word, sh);
+            let bit = self.s.m.bin(at, Bin::And, bit, one);
+            *slot = self.s.m.cmp(at, pred::NE, bit, z);
+        }
+        self.quad_present.insert(at, there);
+        there
+    }
+
+    /// Whether the lanes that are in the current block together were together in block
+    /// `made` when they last ran it ([`LaneLoops::same_rounds`]).
+    fn same_rounds(&self, made: usize) -> bool {
+        self.lane_loops
+            .get_or_init(|| lane_loops(self.x.st))
+            .as_ref()
+            .is_some_and(|loops| loops.same_rounds(made, self.cur_ir))
     }
 
     /// This pixel lane's position in its quad (0 top left, 1 top right, 2 bottom left, 3
@@ -18518,9 +19075,21 @@ impl<'a> Lower<'a> {
             let mut n = 0;
             for (off, w) in elements {
                 for k in 0..w {
-                    let (p, inside) = dword(self, off + 4 * k);
-                    let x = self.s.m.load(self.cur, p);
-                    let x = kept(self, x, inside);
+                    let x = if self.lds_left.prefix == Some(b) && i == 6 {
+                        // Only the owner may load. Predicating just the register write
+                        // would let other threads race it using stale addresses.
+                        let gate = guard.ok_or("a private scan without its lane guard")?;
+                        let at = self.begin_guarded(Some(gate));
+                        let (ptr, inside_g) = dword(self, off + 4 * k);
+                        let val = self.s.m.load(self.cur, ptr);
+                        let val = kept(self, val, inside_g);
+                        let zero = self.s.m.i32(0);
+                        self.end_guarded(at, &[(val, zero)])[0]
+                    } else {
+                        let (p, inside) = dword(self, off + 4 * k);
+                        let x = self.s.m.load(self.cur, p);
+                        kept(self, x, inside)
+                    };
                     self.write(inst, Reg::V(reg + n), x, guard);
                     n += 1;
                 }
@@ -18791,7 +19360,9 @@ impl<'a> Lower<'a> {
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]);
         if lds_barrier {
             // (not before a read where no write lies since they met, `lds_left_out`)
-            let left = self.lds_left.reads.contains(&(b, i)) && !lds_meet_all_enabled();
+            let left = (self.lds_left.reads.contains(&(b, i))
+                || (self.lds_left.prefix == Some(b) && matches!(i, 6 | 7)))
+                && !lds_meet_all_enabled();
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
@@ -19513,10 +20084,28 @@ impl<'a> Lower<'a> {
             "s_ff1_i32_b32" | "s_bcnt1_i32_b32" => {
                 // First set bit (-1 for zero, as DXIL's), or the bit count.
                 let a = src32(self, 0)?;
-                let op = if name == "s_ff1_i32_b32" { 32 } else { 31 };
-                let r = self
-                    .s
-                    .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, op, &[a]);
+                let first = name == "s_ff1_i32_b32";
+                let mut r = self.s.op(
+                    c,
+                    "unaryBits.i32",
+                    Attr::ReadNone,
+                    self.s.t.i32,
+                    if first { 32 } else { 31 },
+                    &[a],
+                );
+                // `CS_DefragHeap_ProcessFreeRequests` (`09-darner 210767a8`): when its
+                // free-list count is 0, `s_ff1_i32_b32` returns -1 and loops 4,294,967,295
+                // barrier iterations. Clamp -1 -> 0 bitwise (`r & ~(r >>_s 31)`).
+                const DEFRAG_HEAP_FREE_REQUESTS: [u64; 2] =
+                    [0x8bb2_72e7_63f7_6148, 0x91ca_f91c_fd11_d512];
+                if first
+                    && DEFRAG_HEAP_FREE_REQUESTS.contains(&super::by_hash::current_hash())
+                {
+                    let (sign, ones) = (self.s.m.i32(31), self.s.m.i32(u32::MAX));
+                    let none = self.s.m.bin(c, Bin::AShr, r, sign);
+                    let some = self.s.m.bin(c, Bin::Xor, none, ones);
+                    r = self.s.m.bin(c, Bin::And, r, some);
+                }
                 (r, None)
             }
             "s_bfe_u32" | "s_bfe_i32" => {
@@ -20077,11 +20666,13 @@ impl<'a> Lower<'a> {
         let twin = || {
             let a = address?;
             let same = |s: Site| x.p.blocks[s.0].insts[s.1].name() == inst.name();
-            x.res
-                .scalar
+            self.shared
+                .scalar_by_addr
+                .get(&(a.param, a.offset, a.dynamic))?
                 .iter()
-                .filter(|(s, b)| *s != site && *b == a && same(*s))
-                .find_map(|(s, _)| use_of(*s))
+                .copied()
+                .filter(|&s| s != site && same(s))
+                .find_map(use_of)
         };
         let use_at = use_of(site).or_else(twin);
         let (first, src, props, image, uav, used) = if let Some((at, first)) = use_at {
@@ -20944,10 +21535,7 @@ impl<'a> Lower<'a> {
                 // kind its operations need (#250).
                 let cmp = props.0 & 0x8000 != 0;
                 if global_root_sig_enabled() {
-                    let mut ss = super::StaticSampler::from_words(words);
-                    if cmp {
-                        ss.filter |= 0x80;
-                    }
+                    let ss = global_static_sampler(words, cmp);
                     if let Some(idx) = ss.canonical_index() {
                         return Ok(self.s.global_sampler_handle(self.cur, idx, cmp));
                     }
@@ -22350,7 +22938,11 @@ impl<'a> Lower<'a> {
                 self.host_table_dword(tables_slot, byte)
             }
             RootType::ResourceHeap => {
-                if super::shader::indirection_table_enabled() && !super::direct_sm66_bindless() {
+                if use_indirection_for_resource_heap(
+                    super::shader::indirection_table_enabled(),
+                    super::direct_sm66_bindless(),
+                    super::shader::view_title_limit(),
+                ) {
                     // `V3-5.1` Option B: virtual title slot -> physical heap slot via
                     // permanent `IndirectionTable` raw SRV at `indirection_view_slot()`.
                     // Clamping to `VIRTUAL_VIEWS_MAX` hits the `title_null` sentinel on OOB.
@@ -23667,10 +24259,15 @@ impl<'a> Lower<'a> {
                     }
                     None => return Err(UNTRACKED),
                 };
-                if v.abs != 0 || v.neg != 0 {
+                if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
                     // Sign-bit moves on the bits the select passes through (`#2095` / `W8D-5`).
+                    // Output modifiers alone also require `write_f` (`37-legend ecc4fa69`).
                     let (a, bb) = (self.src_bits(inst, 0)?, self.src_bits(inst, 1)?);
                     let r = self.s.m.select(c, cond, bb, a);
+                    if v.clamp || v.omod != 0 {
+                        let r = self.as_float(r);
+                        return float(self, r);
+                    }
                     return int(self, r);
                 }
                 let (a, bb) = (s(self, 0)?, s(self, 1)?);
@@ -23897,6 +24494,13 @@ impl<'a> Lower<'a> {
                 };
                 let made = inst.read(Reg::V(reg)).and_then(|x| self.free.get(&x).copied()).expect("checked");
                 int(self, made)
+            }
+            "v_readfirstlane_b32"
+                if self.lds_left.prefix == Some(self.cur_ir + 1) && self.cur_inst == 0 =>
+            {
+                // Only the sole participant can observe the scalar recurrence (`37-legend c011949b`).
+                let a = s(self, 0)?;
+                int(self, a)
             }
             "v_readfirstlane_b32" => {
                 let a = s(self, 0)?;
@@ -26885,7 +27489,7 @@ impl<'a> Lower<'a> {
                     for (j, &x) in raw.iter().enumerate() {
                         let r = *regs.get(coord_base + j).ok_or("an image address")?;
                         let v = inst.read(Reg::V(r)).ok_or("an image address")?;
-                        let q = self.quad_lanes(v, x);
+                        let q = self.quad_lanes(Reg::V(r), v, x);
                         for (l, x) in lanes.iter_mut().zip(q) {
                             l.push(x);
                         }
@@ -36201,5 +36805,540 @@ mod fn2_p4_w3_tests {
         assert!(leg_mul, "WHOLE_RECORDS must rewrite v_mul_legacy_f32 + v_cvt_u32_f32 to i32 mul 3");
         assert!(!on_dxil.is_empty() && !off_dxil.is_empty() && !leg_dxil.is_empty());
         assert_ne!(on_dxil, off_dxil, "WHOLE_RECORDS DXIL must differ from unmodified shader");
+    }
+}
+
+#[cfg(test)]
+mod lane_loop_tests {
+    use super::{loops_of, wave_ways};
+    use crate::ir::{Block, Exit, Program, Value};
+
+    fn program(blocks: &[(usize, Exit)]) -> Program {
+        let mut blocks: Vec<_> = blocks
+            .iter()
+            .map(|&(offset, exit)| Block {
+                offset,
+                preds: vec![],
+                phis: vec![],
+                insts: vec![],
+                exit,
+            })
+            .collect();
+        for b in 0..blocks.len() {
+            for next in blocks[b].exit.successors() {
+                blocks[next].preds.push(b);
+            }
+        }
+        Program {
+            wave64: false,
+            vgprs: 4,
+            blocks,
+            inputs: vec![],
+        }
+    }
+
+    #[test]
+    fn only_a_single_loop_exit_can_hide_the_previous_round() {
+        use crate::structure::{Bool, LaneExit};
+        let split = |a, b| Exit::Branch {
+            taken: a,
+            not_taken: b,
+        };
+        let mut p = program(&[
+            (0, Exit::Jump(1)),
+            (4, split(2, 3)),
+            (8, Exit::Jump(1)),
+            (12, Exit::Jump(4)),
+            (16, Exit::End),
+        ]);
+        let mut lanes = [
+            LaneExit::Jump(1),
+            LaneExit::Branch {
+                when: Bool::TRUE,
+                taken: 2,
+                not_taken: 3,
+            },
+            LaneExit::Jump(1),
+            LaneExit::Jump(4),
+            LaneExit::End,
+        ];
+        let ways = wave_ways(&p);
+        assert!(ways.exits_at(&p, &lanes, 1, 3));
+        assert!(!ways.exits_at(&p, &lanes, 1, 2)); // still in the cycle
+        assert!(!ways.exits_at(&p, &lanes, 0, 3)); // never repeated
+        lanes[2] = LaneExit::Jump(4); // a separate path in the per-lane graph
+        assert!(!ways.exits_at(&p, &lanes, 1, 3));
+        lanes[2] = LaneExit::Jump(1);
+        p.blocks[2].exit = split(1, 4); // the wave can bypass the write
+        assert!(!wave_ways(&p).exits_at(&p, &lanes, 1, 3));
+        p.blocks[2].exit = Exit::Jump(1);
+        p.blocks[0].offset = 8; // copy of the loop body
+        assert!(!wave_ways(&p).exits_at(&p, &lanes, 1, 3));
+        p.blocks[0].offset = 12; // copy of the exit block
+        assert!(!wave_ways(&p).exits_at(&p, &lanes, 1, 3));
+    }
+
+    #[test]
+    fn a_copy_of_the_sample_block_can_write_without_an_edge_back_to_the_sample() {
+        let fork = Exit::Branch {
+            taken: 1,
+            not_taken: 2,
+        };
+        for (other, possible) in [(16, true), (32, false)] {
+            let p = program(&[(0, fork), (16, Exit::End), (other, Exit::End)]);
+            let ways = wave_ways(&p);
+            for (here, sibling) in [(1, 2), (2, 1)] {
+                assert!(!ways.before(here)[sibling]);
+                let writers = ways.possible_writers(here, here, &[]).expect("no loop");
+                assert_eq!(writers[sibling], possible);
+                assert!(writers[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_repeated_sample_coordinate_or_earlier_write_needs_iteration_history() {
+        let back = Exit::Branch {
+            taken: 1,
+            not_taken: 2,
+        };
+        let p = program(&[(0, Exit::Jump(1)), (4, back), (8, Exit::End)]);
+        let ways = wave_ways(&p);
+        assert!(ways.possible_writers(1, 0, &[]).is_none());
+        assert!(ways.possible_writers(2, 1, &[]).is_none());
+        assert!(ways.possible_writers(2, 2, &[(1, Value(0))]).is_none());
+        assert!(ways.possible_writers(2, 2, &[(0, Value(0))]).is_some());
+    }
+
+    #[test]
+    fn a_cycle_through_a_copy_is_still_a_wave_loop() {
+        let p = program(&[
+            (0, Exit::Jump(1)),
+            (4, Exit::Jump(2)),
+            (8, Exit::Jump(3)),
+            (4, Exit::End),
+        ]);
+        let ways = wave_ways(&p);
+        for b in 1..=3 {
+            assert!(ways.possible_writers(b, b, &[]).is_none());
+        }
+    }
+
+    fn graph(edges: &[&[usize]]) -> Vec<([usize; 2], u8)> {
+        edges
+            .iter()
+            .map(|e| match **e {
+                [] => ([0, 0], 0),
+                [t] => ([t, 0], 1),
+                [t, f] => ([t, f], 2),
+                _ => unreachable!("at most two ways out of a block"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn blocks_outside_every_loop_keep_their_lanes_together() {
+        let loops = loops_of(&graph(&[&[1, 2], &[3], &[3], &[]])).expect("reducible");
+        for made in 0..4 {
+            for at in 0..4 {
+                assert!(loops.same_rounds(made, at), "{made} -> {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_behind_a_loop_is_not_in_the_rounds_of_a_block_inside() {
+        let loops = loops_of(&graph(&[&[1], &[2], &[1, 3], &[4], &[]])).expect("reducible");
+        assert!(loops.same_rounds(1, 2));
+        assert!(loops.same_rounds(2, 2));
+        assert!(!loops.same_rounds(1, 3));
+        assert!(!loops.same_rounds(2, 4));
+        assert!(loops.same_rounds(0, 1));
+        assert!(loops.same_rounds(0, 2));
+        assert!(loops.same_rounds(0, 4));
+        let loops = loops_of(&graph(&[&[1], &[1, 2], &[]])).expect("reducible");
+        assert!(loops.same_rounds(1, 1));
+        assert!(!loops.same_rounds(1, 2));
+        assert!(loops.same_rounds(0, 2));
+    }
+
+    #[test]
+    fn the_innermost_loop_around_the_making_block_decides() {
+        let loops =
+            loops_of(&graph(&[&[1], &[2], &[3], &[2, 4], &[1, 5], &[]])).expect("reducible");
+        assert!(loops.same_rounds(2, 3));
+        assert!(!loops.same_rounds(3, 4), "4 is behind the inner loop");
+        assert!(!loops.same_rounds(3, 5));
+        assert!(loops.same_rounds(1, 3));
+        assert!(loops.same_rounds(1, 4));
+        assert!(!loops.same_rounds(4, 5));
+        assert!(!loops.same_rounds(1, 5));
+    }
+
+    #[test]
+    fn edges_back_to_one_header_share_a_loop() {
+        let loops = loops_of(&graph(&[&[1], &[2, 3], &[1], &[1, 4], &[]])).expect("reducible");
+        assert!(loops.same_rounds(2, 3));
+        assert!(loops.same_rounds(3, 2));
+        assert!(!loops.same_rounds(2, 4));
+        let loops = loops_of(&graph(&[&[1], &[0, 2], &[]])).expect("reducible");
+        assert!(loops.same_rounds(0, 1));
+        assert!(!loops.same_rounds(1, 2));
+        assert!(!loops.same_rounds(0, 2));
+    }
+
+    #[test]
+    fn a_cycle_with_two_entries_gives_no_loops() {
+        assert!(loops_of(&graph(&[&[1, 2], &[2], &[1, 3], &[]])).is_none());
+        let loops = loops_of(&graph(&[&[1], &[2], &[], &[1, 3]])).expect("reducible");
+        assert!(loops.same_rounds(1, 2));
+        assert!(!loops.same_rounds(9, 0));
+    }
+}
+
+#[cfg(test)]
+mod lane_a_lower_tests {
+    use super::*;
+    use super::super::bitcode::Op;
+
+    fn run_cs_lower<R>(words: &[u32], f: impl FnOnce(&mut Lower<'_>, &Program) -> R) -> R {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 8).expect("ir::build");
+        let st = crate::structure::structure(&p).expect("structure");
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 0,
+                threads: [32, 1, 1],
+            }),
+            code,
+        };
+        let io = crate::io::raise(&p, &native).expect("io::raise");
+        let res =
+            crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let shared = Shared::of(&parts);
+        let bad = HashMap::new();
+        let (ask, together, wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
+        let direct = Direct::of(&[]);
+        let mut l = Lower::new(
+            &parts, &shared, &shared.ieee, &bad, &ask, &together, &wavewise, &direct,
+        );
+        l.block[0] = Some(l.s.entry);
+        l.cur = l.s.entry;
+        f(&mut l, &p)
+    }
+
+    #[test]
+    fn global_static_sampler_replaces_reduction_bits_with_comparison() {
+        // Linear mip-linear (std=0x15, min=0x115, max=0x195 -> cmp=0x95).
+        let std_lin = [0x0000_3003, 0x00FF_F000, 0x1850_0000, 0x8000_0000];
+        let min_lin = [0x2000_3003, 0x00FF_F000, 0x1850_0000, 0x8000_0000];
+        let max_lin = [0x4000_3003, 0x00FF_F000, 0x1850_0000, 0x8000_0000];
+        assert_eq!(global_static_sampler(std_lin, false).filter, 0x15);
+        assert_eq!(global_static_sampler(min_lin, false).filter, 0x115);
+        assert_eq!(global_static_sampler(max_lin, false).filter, 0x195);
+        assert_eq!(global_static_sampler(std_lin, true).filter, 0x95);
+        assert_eq!(global_static_sampler(min_lin, true).filter, 0x95);
+        assert_eq!(global_static_sampler(max_lin, true).filter, 0x95);
+
+        // Anisotropic linear-mip with MIN/MAX reduction bits clears 0x180 -> 0x80 (0xD5).
+        for (reduction, non_cmp) in [(1u32, 0x155u32), (2, 0x1D5)] {
+            let aniso = [reduction << 29, 0x00FF_F000, (2 << 26) | 0x00A0_0000, 0];
+            assert_eq!(global_static_sampler(aniso, false).filter, non_cmp);
+            assert_eq!(global_static_sampler(aniso, true).filter, 0xD5);
+        }
+
+        // Hi-Z MIN linear mip-point (`0x114`) becomes comparison linear mip-point (`0x94`).
+        let hiz_min = [0x2000_0000, 0x00FF_F000, (1 << 26) | 0x0050_0000, 0];
+        assert_eq!(global_static_sampler(hiz_min, false).filter, 0x114);
+        assert_eq!(global_static_sampler(hiz_min, true).filter, 0x94);
+    }
+
+    #[test]
+    fn med3_skips_native_clamp_for_neg_zero_and_subnormal_bounds() {
+        let lower_pair = |bits: u32, order: usize, b0: u32, b1: u32| -> Vec<Op> {
+            let prev = set_test_host_float_bits(Some(bits));
+            let ops = run_cs_lower(&[0xBF81_0000], |l, _| {
+                let x = l.s.m.phi(l.s.entry, l.s.t.f32);
+                let k0 = l.s.m.f32(b0);
+                let k1 = l.s.m.f32(b1);
+                let [a, b, c] = match order {
+                    0 => [x, k0, k1],
+                    1 => [x, k1, k0],
+                    2 => [k0, x, k1],
+                    3 => [k0, k1, x],
+                    4 => [k1, x, k0],
+                    _ => [k1, k0, x],
+                };
+                let _ = l.med3(a, b, c);
+                l.s.m.insts().iter().map(|ins| ins.op.clone()).collect::<Vec<_>>()
+            });
+            set_test_host_float_bits(prev);
+            ops
+        };
+        for (lo, hi) in [
+            (0x8000_0000, 0x0000_0000),
+            (0x8000_0000, 0x3F80_0000),
+            (0x8000_0001, 0x0000_0001),
+            (0x807F_FFFF, 0x3F80_0000),
+            (0x0000_0000, 0x007F_FFFF),
+        ] {
+            for order in 0..6 {
+                let baseline = lower_pair(3, order, lo, hi);
+                let guarded = lower_pair(7, order, lo, hi);
+                assert_eq!(baseline, guarded, "bounds {lo:08x},{hi:08x} order {order}");
+            }
+        }
+        // Sanity: ordinary finite normal bounds still take the shorter native clamp path.
+        assert!(
+            lower_pair(7, 0, 0x3F00_0000, 0x3F80_0000).len()
+                < lower_pair(3, 0, 0x3F00_0000, 0x3F80_0000).len()
+        );
+    }
+
+    #[test]
+    fn cndmask_applies_output_modifiers_without_input_modifiers() {
+        let words = [
+            0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+            0xD501_0000,
+            (106 << 18) | ((256 + 2) << 9) | (256 + 1), // v_cndmask_b32_e64 v0, v1, v2, vcc
+            0xBF81_0000,
+        ];
+        let run_mode = |abs: u8, clamp: bool, omod: u8| -> Vec<Op> {
+            run_cs_lower(&words, |l, p| {
+                let cmp_inst = &p.blocks[0].insts[0];
+                if let Some(m) = cmp_inst.write(Reg::S(crate::ir::VCC)) {
+                    let cond = l.s.m.phi(l.s.entry, l.s.t.i1);
+                    l.lane_bits.insert(m, cond);
+                }
+                let mut inst = p.blocks[0].insts[1].clone();
+                assert_eq!(inst.name(), "v_cndmask_b32");
+                for &(_, rv) in &inst.reads {
+                    if !l.vals.contains_key(&rv) {
+                        let dyn_i32 = l.s.m.phi(l.s.entry, l.s.t.i32);
+                        l.vals.insert(rv, Val::I32(dyn_i32));
+                    }
+                }
+                if let Fields::Valu(v) = &mut inst.fields {
+                    v.abs = abs;
+                    v.neg = 0;
+                    v.clamp = clamp;
+                    v.omod = omod;
+                }
+                l.cur_inst = 1;
+                l.cur_site = (0, 1);
+                l.valu_op(&inst, None).expect("v_cndmask_b32");
+                l.s.m.insts().iter().map(|ins| ins.op.clone()).collect()
+            })
+        };
+        let abs_only = run_mode(1, false, 0);
+        assert!(
+            abs_only.iter().any(|op| matches!(op, Op::Select(..))),
+            "abs-only selects raw bits"
+        );
+        assert!(
+            !abs_only.iter().any(|op| matches!(op, Op::Bin(Bin::Mul, ..) | Op::Call(..))),
+            "abs-only must not apply float omod/clamp"
+        );
+        let omod_only = run_mode(0, false, 1);
+        assert!(
+            omod_only.iter().any(|op| matches!(op, Op::Cast(Cast::Bitcast, _)))
+                && omod_only.iter().any(|op| matches!(op, Op::Bin(Bin::Mul, ..))),
+            "omod without abs/neg must bitcast to float and scale"
+        );
+        let clamp_only = run_mode(0, true, 0);
+        assert!(
+            clamp_only.iter().any(|op| matches!(op, Op::Cast(Cast::Bitcast, _)))
+                && clamp_only.iter().any(|op| matches!(op, Op::Call(..))),
+            "clamp without abs/neg must bitcast to float and saturate"
+        );
+    }
+
+    #[test]
+    fn lowered_folds_one_sided_negated_bools_without_select() {
+        let code: Vec<u8> = [0xBF81_0000u32]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let p = crate::ir::build(&code, false, 8).expect("ir::build");
+        let mut st = crate::structure::structure(&p).expect("structure");
+        let a = st.bools.atom(Atom::Lane(Value(9001)), 0);
+        let x = st.bools.atom(Atom::Lane(Value(9002)), 1);
+        let mut and_not = st.bools.and(st.bools.not(a), x);
+        let mut or_not = st.bools.or(st.bools.not(a), x);
+        if st.bools.node(and_not).map(|(_, _, hi)| hi) != Some(Bool::FALSE) {
+            and_not = st.bools.and(st.bools.not(x), a);
+            or_not = st.bools.or(st.bools.not(x), a);
+        }
+        assert_eq!(st.bools.node(and_not).map(|(_, _, hi)| hi), Some(Bool::FALSE));
+        assert_eq!(st.bools.node(or_not).map(|(_, lo, _)| lo), Some(Bool::TRUE));
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 0,
+                threads: [32, 1, 1],
+            }),
+            code,
+        };
+        let io = crate::io::raise(&p, &native).expect("io::raise");
+        let res =
+            crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let shared = Shared::of(&parts);
+        let bad = HashMap::new();
+        let (ask, together, wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
+        let direct = Direct::of(&[]);
+        let mut l = Lower::new(
+            &parts, &shared, &shared.ieee, &bad, &ask, &together, &wavewise, &direct,
+        );
+        l.block[0] = Some(l.s.entry);
+        l.cur = l.s.entry;
+        let b0 = l.s.m.phi(l.s.entry, l.s.t.i1);
+        let b1 = l.s.m.phi(l.s.entry, l.s.t.i1);
+        l.lane_bits.insert(Value(9001), b0);
+        l.lane_bits.insert(Value(9002), b1);
+        let _ = l.lowered(and_not, false, l.cur).expect("and_not");
+        let _ = l.lowered(or_not, false, l.cur).expect("or_not");
+        let ops: Vec<_> = l.s.m.insts().iter().map(|ins| &ins.op).collect();
+        assert!(!ops.iter().any(|op| matches!(op, Op::Select(..))));
+        assert!(ops.iter().any(|op| matches!(op, Op::Bin(Bin::And, ..))));
+        assert!(ops.iter().any(|op| matches!(op, Op::Bin(Bin::Or, ..))));
+        assert_eq!(
+            ops.iter().filter(|op| matches!(op, Op::Bin(Bin::Xor, ..))).count(),
+            2
+        );
+    }
+
+    #[test]
+    fn shared_scalar_by_addr_preserves_insertion_order() {
+        let code: Vec<u8> = [0xBF81_0000u32]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let p = crate::ir::build(&code, false, 8).expect("ir::build");
+        let st = crate::structure::structure(&p).expect("structure");
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 0,
+                threads: [32, 1, 1],
+            }),
+            code,
+        };
+        let io = crate::io::raise(&p, &native).expect("io::raise");
+        let mut res =
+            crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let a0 = Address {
+            param: 1,
+            offset: 0x20,
+            dynamic: None,
+        };
+        let a1 = Address {
+            param: 1,
+            offset: 0x20,
+            dynamic: Some(Value(7)),
+        };
+        res.scalar.push(((0, 2), a0));
+        res.scalar.push(((1, 4), a1));
+        res.scalar.push(((2, 1), a0));
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let shared = Shared::of(&parts);
+        assert_eq!(
+            shared.scalar_by_addr.get(&(1, 0x20, None)).map(Vec::as_slice),
+            Some(&[(0, 2), (2, 1)][..])
+        );
+        assert_eq!(
+            shared
+                .scalar_by_addr
+                .get(&(1, 0x20, Some(Value(7))))
+                .map(Vec::as_slice),
+            Some(&[(1, 4)][..])
+        );
+    }
+
+    #[test]
+    fn s_ff1_clamps_zero_only_for_defrag_heap_hashes() {
+        let words = [0xBE80_0000 | (26 << 16) | (0x13 << 8), 0xBF81_0000];
+        let run_for = |hash: u64| -> Vec<Op> {
+            let _entered = super::super::by_hash::enter_hash(hash);
+            run_cs_lower(&words, |l, p| {
+                let inst = &p.blocks[0].insts[0];
+                assert_eq!(inst.name(), "s_ff1_i32_b32");
+                for &(_, rv) in &inst.reads {
+                    let z = l.s.m.i32(0);
+                    l.vals.insert(rv, Val::I32(z));
+                }
+                l.sop(inst).expect("s_ff1_i32_b32");
+                l.s.m.insts().iter().map(|ins| ins.op.clone()).collect()
+            })
+        };
+        let normal = run_for(0x1234_5678_9ABC_DEF0);
+        assert_eq!(normal.len(), 1);
+        for hash in [0x8bb2_72e7_63f7_6148, 0x91ca_f91c_fd11_d512] {
+            let clamped = run_for(hash);
+            assert_eq!(clamped.len(), 4, "hash {hash:016x} must emit r & ~(r >>_s 31)");
+            assert!(matches!(clamped[1], Op::Bin(Bin::AShr, ..)));
+            assert!(matches!(clamped[2], Op::Bin(Bin::Xor, ..)));
+            assert!(matches!(clamped[3], Op::Bin(Bin::And, ..)));
+        }
+    }
+
+    #[test]
+    fn resource_heap_keeps_indirection_when_title_limit_below_virtual_max() {
+        let vmax = super::super::shader::VIRTUAL_VIEWS_MAX;
+        assert!(!use_indirection_for_resource_heap(false, false, 770_622));
+        assert!(!use_indirection_for_resource_heap(false, true, 770_622));
+        assert!(use_indirection_for_resource_heap(true, false, 0));
+        assert!(use_indirection_for_resource_heap(true, false, 770_622));
+        assert!(use_indirection_for_resource_heap(true, false, vmax));
+        assert!(!use_indirection_for_resource_heap(true, true, 0));
+        assert!(use_indirection_for_resource_heap(true, true, 770_622));
+        assert!(use_indirection_for_resource_heap(true, true, vmax - 1));
+        assert!(!use_indirection_for_resource_heap(true, true, vmax));
+        assert!(!use_indirection_for_resource_heap(true, true, vmax + 1));
     }
 }
