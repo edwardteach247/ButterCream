@@ -1211,8 +1211,8 @@ unsafe extern "win64" fn run_wrapper(task: u64, gctx: u64, async_ctx: u64) -> u6
     ready::lower(was);
     let raw_us = tsc_delta_us(rdtsc_now().saturating_sub(began_tsc));
     let dt_us = raw_us.saturating_sub(ready::waited());
-    crate::subrender_lpt::on_exec_exit(u64::from(dt_us));
-    learn(key, dt_us);
+    let work_us = crate::subrender_lpt::on_exec_exit(u64::from(dt_us));
+    learn(key, work_us);
     ret
 }
 
@@ -1359,6 +1359,23 @@ mod tests {
         learn(key, 400);
         assert_eq!(took(key), 700);
         assert_eq!(took(key ^ 1), 0);
+    }
+
+    #[test]
+    fn blocked_consumer_weight_never_exceeds_producer_after_wait_strip() {
+        // Producer took 4000 us; consumer did 1200 us work after 6000 us sync wait (raw 7200 us).
+        let producer_us = 4_000u32;
+        let consumer_work_us = crate::subrender_lpt::strip_sync_wait_us(7_200, 6_000).0 as u32;
+        assert_eq!(consumer_work_us, 1_200);
+        assert!(consumer_work_us < producer_us);
+        assert_eq!(crate::subrender_lpt::strip_sync_wait_us(500, 9_000).0, 1);
+        assert_eq!(crate::subrender_lpt::strip_sync_wait_us(0, 100).0, 1);
+
+        let key = 1 << 63 | 0x0777_0001 << 32 | 9;
+        learn(key, consumer_work_us);
+        assert_eq!(took(key), 1_200);
+        learn(key, crate::subrender_lpt::strip_sync_wait_us(500, 9_000).0 as u32);
+        assert_eq!(took(key), 900);
     }
 
     #[test]
