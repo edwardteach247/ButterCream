@@ -28693,6 +28693,10 @@ impl Host {
         let Ok(sent) = list.list.cast::<ID3D12CommandList>() else {
             fail(format_args!("the moved chunks' list is no command list"));
         };
+        // Wait for all in-flight COMPUTE flights (not only scoped `SEND_TILES`
+        // readers) before copying & remapping live `Class::Geometry` chunks
+        // onto reused `CREATE_NOT_ZEROED` physical tiles.
+        self.graphics_send_unscoped_legacy(crate::queues::SEND_TILES);
         self.tiles_send(true, |queue| moves.send(queue, &sent));
         self.geometry_tiles_sent();
         keep_small(number, (lease, list), Vec::new());

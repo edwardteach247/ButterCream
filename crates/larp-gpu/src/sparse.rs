@@ -2607,6 +2607,11 @@ impl Moves {
     /// # Safety
     /// `list` is open; all move resources are live.
     pub(crate) unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
+        // `self.scratch` was just mapped onto reused `CREATE_NOT_ZEROED`
+        // `Kind::CardGeometry` tiles from `heaps::tiles_fuller`. Issue an
+        // aliasing/full barrier BEFORE writing `self.scratch` (and again after
+        // so writes flush before `UpdateTileMappings` remaps `m.resource`).
+        crate::barriers::aliasing_enhanced(list);
         let mut at = 0u64;
         for m in &self.moves {
             let bytes = u64::from(m.tiles) * TILE;
