@@ -474,6 +474,13 @@ static ZLIB_CACHE_LARGE_REPEAT_SEEN: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_IO_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_NON_IORING_IO_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static NON_IORING_SMALL_SYNC_READS: AtomicU64 = AtomicU64::new(0);
+static READER_POOL_HITS: AtomicU64 = AtomicU64::new(0);
+static READER_REOPENS: AtomicU64 = AtomicU64::new(0);
+static READER_REOPEN_FAILS: AtomicU64 = AtomicU64::new(0);
+static READER_REOPEN_US_TOTAL: AtomicU64 = AtomicU64::new(0);
+static READER_REOPEN_US_MAX: AtomicU64 = AtomicU64::new(0);
+static READER_DROPS_PER_FILE: AtomicU64 = AtomicU64::new(0);
+static READER_DROPS_GLOBAL: AtomicU64 = AtomicU64::new(0);
 static STAGE0_LAST_MS: AtomicU64 = AtomicU64::new(0);
 
 /// `LARP_DSTORAGE_UNINIT_SCRATCH` (default ON; `=0|off|false|no` burn-in kill-switch):
@@ -736,6 +743,13 @@ fn maybe_log_stage0_stats() {
     let zlib_cache_non_ioring_io_skipped =
         ZLIB_CACHE_NON_IORING_IO_SKIPPED.load(Ordering::Relaxed);
     let non_ioring_small_sync_reads = NON_IORING_SMALL_SYNC_READS.load(Ordering::Relaxed);
+    let reader_pool_hits = READER_POOL_HITS.load(Ordering::Relaxed);
+    let reader_reopens = READER_REOPENS.load(Ordering::Relaxed);
+    let reader_reopen_fails = READER_REOPEN_FAILS.load(Ordering::Relaxed);
+    let reader_reopen_us_total = READER_REOPEN_US_TOTAL.load(Ordering::Relaxed);
+    let reader_reopen_us_max = READER_REOPEN_US_MAX.load(Ordering::Relaxed);
+    let reader_drops_per_file = READER_DROPS_PER_FILE.load(Ordering::Relaxed);
+    let reader_drops_global = READER_DROPS_GLOBAL.load(Ordering::Relaxed);
     let large_zlib_non_direct_reqs = LARGE_ZLIB_NON_DIRECT_REQS.load(Ordering::Relaxed);
     let [shield_raises, shield_fallbacks, shield_contended_drops, shield_small_skipped, shield_capped_waits] =
         shield::stats();
@@ -774,6 +788,11 @@ fn maybe_log_stage0_stats() {
         && zlib_cache_io_skipped == 0
         && zlib_cache_non_ioring_io_skipped == 0
         && non_ioring_small_sync_reads == 0
+        && reader_pool_hits == 0
+        && reader_reopens == 0
+        && reader_reopen_fails == 0
+        && reader_drops_per_file == 0
+        && reader_drops_global == 0
         && shield_small_skipped == 0
         && shield_capped_waits == 0
         && dstorage_nobuf_reads == 0
@@ -813,6 +832,13 @@ fn maybe_log_stage0_stats() {
         zlib_cache_io_skipped,
         zlib_cache_non_ioring_io_skipped,
         non_ioring_small_sync_reads,
+        reader_pool_hits,
+        reader_reopens,
+        reader_reopen_fails,
+        reader_reopen_ms_total = reader_reopen_us_total / 1000,
+        reader_reopen_max_us = reader_reopen_us_max,
+        reader_drops_per_file,
+        reader_drops_global,
         large_scratch_hits = LARGE_SCRATCH_HITS.load(Ordering::Relaxed),
         large_scratch_allocs = LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed),
         large_scratch_over_cap_allocs = LARGE_SCRATCH_OVER_CAP_ALLOCS.load(Ordering::Relaxed),
@@ -2229,17 +2255,27 @@ impl File {
             let _ = IDLE_READER_HANDLES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
                 Some(c.saturating_sub(1))
             });
+            READER_POOL_HITS.fetch_add(1, Ordering::Relaxed);
             return Some((reader, low));
         }
         if self.no_readers.load(Ordering::Relaxed) {
             return None;
         }
+        let reopen_started = std::time::Instant::now();
         let Some(reader) = reopen_read_handle(&self.file, 0) else {
+            let us = reopen_started.elapsed().as_micros() as u64;
+            READER_REOPEN_FAILS.fetch_add(1, Ordering::Relaxed);
+            READER_REOPEN_US_TOTAL.fetch_add(us, Ordering::Relaxed);
+            READER_REOPEN_US_MAX.fetch_max(us, Ordering::Relaxed);
             if !self.no_readers.swap(true, Ordering::Relaxed) {
                 tracing::debug!(error = %std::io::Error::last_os_error(), "dstorage: ReOpenFile failed; using shared handle");
             }
             return None;
         };
+        let us = reopen_started.elapsed().as_micros() as u64;
+        READER_REOPENS.fetch_add(1, Ordering::Relaxed);
+        READER_REOPEN_US_TOTAL.fetch_add(us, Ordering::Relaxed);
+        READER_REOPEN_US_MAX.fetch_max(us, Ordering::Relaxed);
         if low {
             hint_low_io_priority(&reader);
         }
@@ -2249,10 +2285,12 @@ impl File {
     fn return_reader(&self, reader: std::fs::File, low: bool) {
         let pool = if low { &self.readers_low } else { &self.readers };
         let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() < MAX_IDLE_READERS_PER_FILE
-            && try_acquire_idle_slot(&IDLE_READER_HANDLES, READER_OPEN_LIMIT)
-        {
+        if guard.len() >= MAX_IDLE_READERS_PER_FILE {
+            READER_DROPS_PER_FILE.fetch_add(1, Ordering::Relaxed);
+        } else if try_acquire_idle_slot(&IDLE_READER_HANDLES, READER_OPEN_LIMIT) {
             guard.push(reader);
+        } else {
+            READER_DROPS_GLOBAL.fetch_add(1, Ordering::Relaxed);
         }
         // Otherwise drop `reader` immediately to stay within `READER_OPEN_LIMIT`.
     }
