@@ -548,13 +548,14 @@ fn record_post_read_barriers(
 pub(crate) fn behind<'a>(
     host: &Host,
     runs: &[&'a HostList],
+    vb_meta: &[(usize, &crate::barriers::ResolvedPendingBarriers)],
     number: u64,
     moved: &mut Vec<usize>,
     tail: &mut Option<SubmissionTail<'a>>,
 ) {
     let Some(&last) = runs.last() else { return };
     // The textures read through a buffer that the runs' lists wrote.
-    let mut kept = buffers::written(runs);
+    let mut kept = buffers::written(runs, vb_meta);
     // The readback objects the runs' lists wrote, and the check's compares.
     let buffer_copies = readbacks::copies(host, runs, number);
     if kept.is_empty() && buffer_copies.is_empty() {

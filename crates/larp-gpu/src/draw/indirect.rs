@@ -835,8 +835,7 @@ impl State {
         let needs_rewrite = expand_rects
             || parts.is_some()
             || ser_indirect_ready
-            || kind == MESH_X
-            || (kind == MESH && self.cull_chain_dispatched);
+            || kind == MESH_X;
         #[cfg(feature = "diagnostics")]
         let diag_capture = crate::passrec::on() || crate::capture::bytes_wanted().is_some();
         #[cfg(not(feature = "diagnostics"))]
@@ -1476,25 +1475,7 @@ impl State {
                     (None, args_buf_raw, offset, kind, stride)
                 }
             }
-        } else if kind == MESH
-            && self.cull_chain_dispatched
-            && max == 1
-            && count.is_none()
-            && stride == 12
-            && args_left_bytes >= 12
-            && crate::host::workgraphs::ready()
-            && !cull_mesh_bridge_unavailable()
-            && let Some((buf, raw, at)) =
-                self.try_workgraph_cull_mesh_bridge(list, args_buf_raw, offset, stride, args_left_bytes)
-        {
-            ran_compute = true;
-            (Some(buf), raw, at, kind, stride)
         } else {
-            // Consume `cull_chain_dispatched` on the matching indirect mesh draw even
-            // when the bridge is disabled/ineligible or the draw returns early via MDEI.
-            if kind == MESH && self.cull_chain_dispatched {
-                self.cull_chain_dispatched = false;
-            }
             (None, args_buf_raw, offset, kind, stride)
         };
         #[cfg(feature = "diagnostics")]
@@ -1578,7 +1559,7 @@ impl State {
         // host copies are kept alive by `_keep_owned` / `rect_indirect_cache` / `list.hold_copy`,
         // and the signature stays alive in thread-local `MINE`.
         let cull_chain = kind == DISPATCH
-            && (crate::host::workgraphs::ready() || cull_wait_chain_fast())
+            && cull_wait_chain_fast()
             && is_cull_chain_pipeline(p);
         if kind == DISPATCH {
             crate::barriers::loom_dispatch(list);
@@ -1592,9 +1573,7 @@ impl State {
             list.note_prior_indirect_hazard();
             if cull_chain {
                 self.cull_chain_dispatched = true;
-                if cull_wait_chain_fast() {
-                    crate::barriers::cull_chain_wait(list, false);
-                }
+                crate::barriers::cull_chain_wait(list, false);
             }
         } else {
             crate::barriers::loom_work(list);

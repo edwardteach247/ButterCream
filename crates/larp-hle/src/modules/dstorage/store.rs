@@ -495,6 +495,7 @@ impl ShardedIndex {
 const NOBUF_MIN_BYTES: usize = 64 * 1024;
 
 static NOBUF_READS: AtomicU64 = AtomicU64::new(0);
+static BODY_ALIGNED_WRITES: AtomicU64 = AtomicU64::new(0);
 
 /// Total `dstorage/store.rs` `data.bin` reads completed via `FILE_FLAG_NO_BUFFERING`.
 #[inline]
@@ -505,6 +506,37 @@ pub(crate) fn nobuf_reads() -> u64 {
 #[inline]
 pub(crate) fn note_nobuf_read() {
     NOBUF_READS.fetch_add(1, Relaxed);
+}
+
+/// Total `>= 64 KiB` SSD records written with a sector-aligned body offset (`V4`).
+#[inline]
+pub(crate) fn body_aligned_writes() -> u64 {
+    BODY_ALIGNED_WRITES.load(Relaxed)
+}
+
+/// Advances `start` by `0..sector` bytes so `offset + head_len` lands on a `sector`
+/// boundary for SSD `>= 64 KiB` records, enabling zero-copy `FILE_FLAG_NO_BUFFERING`
+/// `StoreDirect` reads without changing the `data.bin` / `index.bin` record format.
+#[inline]
+pub(crate) fn align_record_offset_for_body(
+    start: u64,
+    head_len: usize,
+    body_len: usize,
+    sector: usize,
+) -> u64 {
+    if body_len < NOBUF_MIN_BYTES || !(512..=65_536).contains(&sector) || !sector.is_power_of_two() {
+        return start;
+    }
+    let sec = sector as u64;
+    let Some(body_off) = start.checked_add(head_len as u64) else {
+        return start;
+    };
+    let rem = body_off & (sec - 1);
+    if rem == 0 {
+        start
+    } else {
+        start.checked_add(sec - rem).unwrap_or(start)
+    }
 }
 
 #[inline]
@@ -848,19 +880,33 @@ fn fail_open(store: &Store) {
 /// tables; the fast path's sources too while it is on, `super::bcpack_fast`),
 /// which fix an entry's bytes. A change to what a key means or to the stages
 /// before the decoder (`super::unpacked_source`) raises [`FORMAT`].
+fn hash_identity(parts: &[&[u8]]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&FORMAT.to_le_bytes());
+    for (i, part) in parts.iter().enumerate() {
+        if i == 1 {
+            // Index 1 is binary `bcpack-tables.bin` (`BUILTIN`); preserve raw bytes verbatim.
+            hash.update(&(part.len() as u64).to_le_bytes());
+            hash.update(part);
+        } else {
+            // Strip CR on Rust source slices so CRLF/LF Git checkouts cannot wipe the 8 GiB store.
+            let norm_len = part.iter().filter(|&&b| b != b'\r').count() as u64;
+            hash.update(&norm_len.to_le_bytes());
+            for chunk in part.split(|&b| b == b'\r') {
+                hash.update(chunk);
+            }
+        }
+    }
+    *hash.finalize().as_bytes()
+}
+
 fn identity() -> [u8; 32] {
     let parts: &[&[u8]] = if super::bcpack_fast() {
         &larp_formats::bcpack::FAST_IDENTITY
     } else {
         &larp_formats::bcpack::IDENTITY
     };
-    let mut hash = blake3::Hasher::new();
-    hash.update(&FORMAT.to_le_bytes());
-    for part in parts {
-        hash.update(&(part.len() as u64).to_le_bytes());
-        hash.update(part);
-    }
-    *hash.finalize().as_bytes()
+    hash_identity(parts)
 }
 
 /// The open data and index files, where the next record goes, and the
@@ -946,12 +992,24 @@ fn header() -> [u8; HEADER as usize] {
     header
 }
 
-const OPEN_SHARING_RETRIES: usize = 40;
+const OPEN_SHARING_FAST_RETRIES: usize = 40;
+const OPEN_SHARING_RETRIES: usize = 110;
 const OPEN_SHARING_BACKOFF: Duration = Duration::from_millis(250);
+const OPEN_SHARING_SLOW_BACKOFF: Duration = Duration::from_millis(500);
+
+#[inline]
+fn sharing_retry_delay(attempt: usize) -> Duration {
+    if attempt < OPEN_SHARING_FAST_RETRIES {
+        OPEN_SHARING_BACKOFF
+    } else {
+        OPEN_SHARING_SLOW_BACKOFF
+    }
+}
 
 fn is_transient_sharing_error(err: &std::io::Error) -> bool {
     // ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33) from a just-exited
-    // instance or brief AV scan must not permanently disable the 5+ GB store.
+    // instance or brief AV scan (e.g. Win11 Defender scanning an 8 GiB data.bin
+    // for ~28-38 s after close) must not permanently disable the store.
     matches!(err.raw_os_error(), Some(32 | 33))
 }
 
@@ -960,6 +1018,7 @@ fn open_with_sharing_retry<T>(
     mut open: impl FnMut() -> std::io::Result<T>,
     mut sleep: impl FnMut(Duration),
 ) -> std::io::Result<T> {
+    let mut waited_ms = 0u64;
     for attempt in 0..=OPEN_SHARING_RETRIES {
         match open() {
             Ok(file) => {
@@ -967,21 +1026,23 @@ fn open_with_sharing_retry<T>(
                     tracing::info!(
                         path = %path.display(),
                         retries = attempt,
-                        waited_ms = (attempt as u64) * (OPEN_SHARING_BACKOFF.as_millis() as u64),
+                        waited_ms,
                         "dstorage store: recovered transient sharing violation opening file"
                     );
                 }
                 return Ok(file);
             }
             Err(error) if attempt < OPEN_SHARING_RETRIES && is_transient_sharing_error(&error) => {
-                sleep(OPEN_SHARING_BACKOFF);
+                let delay = sharing_retry_delay(attempt);
+                sleep(delay);
+                waited_ms = waited_ms.saturating_add(delay.as_millis() as u64);
             }
             Err(error) => {
                 if attempt > 0 && is_transient_sharing_error(&error) {
                     tracing::warn!(
                         path = %path.display(),
                         retries = attempt,
-                        waited_ms = (attempt as u64) * (OPEN_SHARING_BACKOFF.as_millis() as u64),
+                        waited_ms,
                         %error,
                         "dstorage store: exhausted sharing-violation retries opening file"
                     );
@@ -1742,8 +1803,20 @@ fn write_one_with(
         OVER_CAP.fetch_add(1, Relaxed);
         return Ok(());
     }
-    let turn = files.head + len > store.cap;
-    loc.offset = if turn { HEADER } else { files.head };
+    let head_len = RECORD_HEAD + entry.path.len();
+    let sector = files.nobuf_sector;
+    let cand = align_record_offset_for_body(files.head, head_len, bytes.len(), sector);
+    let turn = cand.checked_add(len).is_none_or(|e| e > store.cap);
+    loc.offset = if turn {
+        let wrapped = align_record_offset_for_body(HEADER, head_len, bytes.len(), sector);
+        if wrapped.checked_add(len).is_some_and(|e| e <= store.cap) {
+            wrapped
+        } else {
+            HEADER
+        }
+    } else {
+        cand
+    };
     let end = loc.offset + len;
     if end > files.data_len && !files.has_room(end.saturating_sub(files.data_len)) {
         NO_ROOM.fetch_add(1, Relaxed);
@@ -1770,7 +1843,6 @@ fn write_one_with(
     if files.index.is_none() {
         return Err(std::io::ErrorKind::NotFound.into());
     }
-    let head_len = RECORD_HEAD + entry.path.len();
     let merge = bytes.len() <= WRITE_MERGE_MAX;
     write_buf.clear();
     write_buf.reserve(if merge { head_len + bytes.len() } else { head_len });
@@ -1807,6 +1879,12 @@ fn write_one_with(
     let entries = store.index.insert(entry.key, loc);
     if entry.key.plain_zlib() {
         store.zlib_bytes.fetch_add(len, Relaxed);
+    }
+    if sector > 0
+        && bytes.len() >= NOBUF_MIN_BYTES
+        && ((loc.offset + head_len as u64) & (sector as u64 - 1)) == 0
+    {
+        BODY_ALIGNED_WRITES.fetch_add(1, Relaxed);
     }
     STORED.fetch_add(1, Relaxed);
     STORED_BYTES.fetch_add(u64::from(loc.len), Relaxed);
@@ -3416,8 +3494,9 @@ mod tests {
         assert_eq!(fatal_calls, 1);
         assert_eq!(fatal_sleeps, 0);
 
-        // Persistent err 32 stops after OPEN_SHARING_RETRIES retries.
-        let mut cap_sleeps = 0usize;
+        // Persistent err 32 stops after OPEN_SHARING_RETRIES retries spanning 45 s
+        // (40 x 250 ms = 10 s fast phase + 70 x 500 ms = 35 s Defender-scan phase).
+        let mut cap_sleeps = Vec::new();
         let mut cap_calls = 0usize;
         let err: std::io::Error = open_with_sharing_retry(
             p,
@@ -3425,12 +3504,34 @@ mod tests {
                 cap_calls += 1;
                 Err(std::io::Error::from_raw_os_error(32))
             },
-            |_| cap_sleeps += 1,
+            |d| cap_sleeps.push(d),
         )
         .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(32));
         assert_eq!(cap_calls, OPEN_SHARING_RETRIES + 1);
-        assert_eq!(cap_sleeps, OPEN_SHARING_RETRIES);
+        assert_eq!(cap_sleeps.len(), OPEN_SHARING_RETRIES);
+        let total_ms: u64 = cap_sleeps.iter().map(|d| d.as_millis() as u64).sum();
+        assert_eq!(total_ms, 45_000);
+        assert_eq!(cap_sleeps[39], OPEN_SHARING_BACKOFF);
+        assert_eq!(cap_sleeps[40], OPEN_SHARING_SLOW_BACKOFF);
+
+        // A ~35 s post-close AV scan lock recovers cleanly inside the stepped window.
+        let mut slow_calls = 0usize;
+        let recovered = open_with_sharing_retry(
+            p,
+            || {
+                slow_calls += 1;
+                if slow_calls <= 90 {
+                    Err(std::io::Error::from_raw_os_error(32))
+                } else {
+                    Ok(7usize)
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(recovered, 7);
+        assert_eq!(slow_calls, 91);
     }
 
     #[test]
@@ -3446,5 +3547,63 @@ mod tests {
         assert!(r.head_skip + head_len + body_len <= r.len);
         // Must also handle overflow safely.
         assert!(plan_nobuf_record_read(0, usize::MAX, 1, sector).is_none());
+    }
+
+    #[test]
+    fn align_record_offset_for_body_aligns_large_ssd_records_and_roundtrips() {
+        let sector = 4096usize;
+        // Small payloads (< 64 KiB) stay tightly packed; HDD (sector=0) stays packed.
+        assert_eq!(align_record_offset_for_body(HEADER, 96, 1024, sector), HEADER);
+        assert_eq!(align_record_offset_for_body(HEADER, 96, NOBUF_MIN_BYTES, 0), HEADER);
+        // Large SSD payloads align `offset + head_len` onto a 4096-byte boundary.
+        let off1 = align_record_offset_for_body(HEADER, 96, NOBUF_MIN_BYTES, sector);
+        assert_eq!((off1 + 96) % sector as u64, 0);
+        assert!(off1 >= HEADER && off1 - HEADER < sector as u64);
+        // Already-aligned body offset adds zero padding.
+        assert_eq!(align_record_offset_for_body(4096 - 96, 96, NOBUF_MIN_BYTES, sector), 4096 - 96);
+        // End-to-end append + wrap-turn + replay round-trip with `nobuf_sector = 4096`.
+        let dir = dir("v4-body-align");
+        let f = file();
+        let n = NOBUF_MIN_BYTES + 4096;
+        let head_len = RECORD_HEAD + f.path.len();
+        let rec_len = (head_len + n) as u64;
+        // Room for ~2 aligned records so the 3rd triggers a wrap-turn.
+        let cap = HEADER + 2 * (rec_len + sector as u64) + 512;
+        let d0 = bytes(31, n);
+        let d1 = bytes(32, n);
+        let d2 = bytes(33, n);
+        let (store, mut files) = reopen(&dir, cap);
+        files.nobuf_sector = sector;
+        // Fall back to regular writes on non-nobuf handle by checking offset directly via helper + replay.
+        let (nobuf_data, active_sec) = reopen_nobuf_data(&dir.join("data.bin"), files.data, sector).unwrap();
+        files.data = nobuf_data;
+        files.nobuf_sector = active_sec;
+        if active_sec > 0 {
+            put(&store, &mut files, &f, 0, &d0);
+            put(&store, &mut files, &f, 0x20000, &d1);
+            let k0 = Key::of(&f, &request(0, n as u32));
+            let k1 = Key::of(&f, &request(0x20000, n as u32));
+            let l0 = store.index.get(&k0).unwrap();
+            let l1 = store.index.get(&k1).unwrap();
+            assert_eq!((l0.offset + head_len as u64) % active_sec as u64, 0);
+            assert_eq!((l1.offset + head_len as u64) % active_sec as u64, 0);
+            put(&store, &mut files, &f, 0x40000, &d2);
+            drop((store, files));
+            let (store2, _files2) = reopen(&dir, cap);
+            assert_eq!(get(&store2, &f, 0x20000, n as u32).as_ref(), Some(&d1));
+            assert_eq!(get(&store2, &f, 0x40000, n as u32).as_ref(), Some(&d2));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hash_identity_normalizes_crlf_sources_and_preserves_binary_tables() {
+        let lf: &[&[u8]] = &[b"line1\nline2\n", b"\x00\x0d\x0a\xff", b"fast\npath\n"];
+        let crlf: &[&[u8]] = &[b"line1\r\nline2\r\n", b"\x00\x0d\x0a\xff", b"fast\r\npath\r\n"];
+        assert_eq!(hash_identity(lf), hash_identity(crlf));
+
+        // Index 1 is binary `bcpack-tables.bin`: changing a raw `0x0d` byte MUST change the hash.
+        let bin_no_cr: &[&[u8]] = &[b"line1\nline2\n", b"\x00\x0a\xff", b"fast\npath\n"];
+        assert_ne!(hash_identity(lf), hash_identity(bin_no_cr));
     }
 }

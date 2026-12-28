@@ -1,12 +1,12 @@
 //! Video-memory chunk heap compaction (port of `larpcity/larp#5692` &
 //! `Mangrove VIr c9bf210`, GPL-3.0).
 //!
-//! Default-ON on `tight_dxr_vram` (`<= 8.5 GiB` DXR/RT-capable; e.g. RTX 5060 /
-//! 5060 Ti 8 GB) and `ultra_low_vram` (`<= 4.5 GiB` budget; e.g. GTX 970M 3 GB)
-//! GPUs via `crate::sparse::moves` (`4 MiB` cap every `16` frames, without
-//! enabling `pieces::held_fit`); `LARP_CHUNK_COMPACT=0` is the 1-release
-//! burn-in kill-switch and `LARP_CHUNK_COMPACT=1` opts in on other GPUs (also
-//! enabling `pieces::held_fit` unless `LARP_PIECES_HELD_FIT=0`).
+//! Default-ON on `tight_vram` (`<= 8.5 GiB`; e.g. RTX 5060 / 5060 Ti / GTX 1080 8 GB)
+//! and `ultra_low_vram` (`<= 4.5 GiB` budget; e.g. GTX 970M 3 GB) GPUs via
+//! `crate::sparse::moves` (`4 MiB` cap every `16` frames, without enabling
+//! `pieces::held_fit`); `LARP_CHUNK_COMPACT=0` is the 1-release burn-in
+//! kill-switch and `LARP_CHUNK_COMPACT=1` opts in on other GPUs (also enabling
+//! `pieces::held_fit` unless `LARP_PIECES_HELD_FIT=0`).
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -53,17 +53,19 @@ pub(crate) fn chunks() -> bool {
         return false;
     }
     *ON.get_or_init(|| {
-        let tight = crate::heaps::is_tight_dxr_vram();
+        let tight_dxr = crate::heaps::is_tight_dxr_vram();
+        let tight = crate::heaps::is_tight_vram();
         let ultra = crate::cardmem::cached_figures()
             .or_else(crate::cardmem::figures)
             .is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget));
         let on = decide_chunks(None, tight, ultra);
         if on {
-            let tier = match (tight, ultra) {
-                (true, true) => "tight_dxr_vram+ultra_low_vram",
-                (true, false) => "tight_dxr_vram",
-                (false, true) => "ultra_low_vram",
-                (false, false) => unreachable!(),
+            let tier = match (tight_dxr, tight, ultra) {
+                (true, _, true) => "tight_dxr_vram+ultra_low_vram",
+                (true, _, false) => "tight_dxr_vram",
+                (false, true, false) => "tight_vram",
+                (false, _, true) => "ultra_low_vram",
+                (false, false, false) => unreachable!(),
             };
             tracing::info!(
                 tier,

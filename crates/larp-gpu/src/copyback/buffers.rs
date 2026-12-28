@@ -315,15 +315,35 @@ impl<K, T> Default for HoldBox<K, T> {
 
 pub(crate) type Held = HoldBox<Kept, Arc<HostTexture>>;
 
-pub(super) fn through(runs: &[&HostList], work: Vec<super::Back>) -> Vec<super::Back> {
+pub(super) fn through(
+    runs: &[&HostList],
+    vb_meta: &[(usize, &crate::barriers::ResolvedPendingBarriers)],
+    work: Vec<super::Back>,
+) -> Vec<super::Back> {
     let mut parts: Vec<(Arc<Held>, bool)> = Vec::new();
-    for run in runs {
-        if let Some((held, last)) = run.readbacks_held() {
-            match parts.iter_mut().find(|(known, _)| Arc::ptr_eq(known, &held)) {
-                Some((_, known_last)) => *known_last |= last,
-                None => parts.push((held, last)),
-            }
+    let mut push_hold = |held: Arc<Held>, last: bool| {
+        match parts.iter_mut().find(|(known, _)| Arc::ptr_eq(known, &held)) {
+            Some((_, known_last)) => *known_last |= last,
+            None => parts.push((held, last)),
         }
+    };
+    let mut next_vb = 0usize;
+    for (i, run) in runs.iter().enumerate() {
+        while next_vb < vb_meta.len() && vb_meta[next_vb].0 == i {
+            if let Some((ref held, last)) = vb_meta[next_vb].1.readback_hold {
+                push_hold(Arc::clone(held), last);
+            }
+            next_vb += 1;
+        }
+        if let Some((held, last)) = run.readbacks_held() {
+            push_hold(held, last);
+        }
+    }
+    while next_vb < vb_meta.len() {
+        if let Some((ref held, last)) = vb_meta[next_vb].1.readback_hold {
+            push_hold(Arc::clone(held), last);
+        }
+        next_vb += 1;
     }
     if parts.is_empty() {
         return work;
@@ -642,7 +662,10 @@ pub(crate) fn forget(resource: usize) {
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
 /// submission with a host copy already made.
-pub(super) fn written(runs: &[&HostList]) -> Vec<super::Back> {
+pub(super) fn written(
+    runs: &[&HostList],
+    vb_meta: &[(usize, &crate::barriers::ResolvedPendingBarriers)],
+) -> Vec<super::Back> {
     let mut work: Vec<super::Back> = Vec::new();
     let any_first = {
         let kepts = kept();
@@ -670,7 +693,7 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<super::Back> {
                 .map(|(k, copy)| super::Back(k, copy, super::UNSENT, 0)),
         );
     }
-    through(runs, work)
+    through(runs, vb_meta, work)
 }
 
 /// Records the copies of `work` ([`written`]) into `list`: each host
@@ -1034,5 +1057,24 @@ mod water_fallback_tests {
     fn item_pitch_and_rows_ignores_missing_blocks() {
         assert_eq!(super::item_pitch_and_rows(0), None);
         assert_eq!(super::item_pitch_and_rows(usize::MAX), None);
+    }
+
+    #[test]
+    fn interleave_hold_parts_matches_submission_order() {
+        use std::sync::Arc;
+        let g1 = Arc::new(super::HoldBox::<u32, u32>::default());
+        let g2 = Arc::new(super::HoldBox::<u32, u32>::default());
+        let mut w1 = vec![(Arc::new(1u32), 10u32)];
+        // Virtual barrier-only list holds `g1` with `last = false`.
+        let out = super::through_parts(&[(Arc::clone(&g1), false)], &mut w1);
+        assert!(out.is_empty());
+        // Next submission has `g1` (`last = true`) on a barrier-only list followed by `g2` (`last = false`).
+        let mut w2 = vec![(Arc::new(2u32), 20u32)];
+        let out2 = super::through_parts(&[(Arc::clone(&g1), true), (Arc::clone(&g2), false)], &mut w2);
+        assert!(out2.is_empty());
+        let mut w3 = Vec::new();
+        let out3 = super::through_parts(&[(Arc::clone(&g2), true)], &mut w3);
+        let vals: Vec<u32> = out3.into_iter().map(|(_, v)| v).collect();
+        assert!(vals.contains(&10) && vals.contains(&20));
     }
 }

@@ -39,7 +39,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, Page, SETTINGS, Setting, Target, When, size, size_of};
 
-pub use look::cancel_mouse_drag_on_message;
+pub use look::{
+    cancel_mouse_drag_on_message, clear_search, force_refresh, handle_search_char,
+    is_mouse_drag_active, on_mouse_down, on_mouse_move, on_mouse_up, on_mouse_wheel,
+    search_active, take_force_refresh, toggle_search,
+};
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP,
     WindowKeyRoute, alt_f4_passthrough, from_pad, guard_rebind_key, guard_rebind_vk, input,
@@ -147,6 +151,12 @@ impl Opt {
             }
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
+            }
+            When::Reset
+                if matches!(self.def.target, Target::OutputSize { .. })
+                    && !LIVE_OUTPUT_HOOK_READY.load(Ordering::Acquire) =>
+            {
+                When::Start("live resolution switching is unavailable on this build")
             }
             When::Reset
                 if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale | Target::FsrVersion)
@@ -960,8 +970,10 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FramePacing => larp_gpu::framecap::ask_smooth(value == Some(1.0)),
         Target::Monitor => larp_gpu::monitor::ask(value.unwrap_or(0.0) as u32),
         Target::Language => {
-            const LANG_TAGS: [&str; 9] =
-                ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR"];
+            const LANG_TAGS: [&str; 13] = [
+                "en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "it", "ja", "ko",
+                "ru",
+            ];
             let tag = match value {
                 Some(v) if v >= 0.0 => LANG_TAGS.get(v as usize).copied(),
                 _ => None,
@@ -1107,6 +1119,116 @@ pub fn resolve_settings_path(default_path: &Path, env_override: Option<&str>) ->
 pub fn effective_settings_path(default_path: &Path) -> PathBuf {
     let raw = std::env::var("LARP_SETTINGS_PATH").ok();
     resolve_settings_path(default_path, raw.as_deref())
+}
+
+/// Shared `window_geom.ini` path beside `menu_style.ini`, or `None` before
+/// `settings::load` initializes the title settings directory.
+pub fn window_geom_path() -> Option<PathBuf> {
+    if let Some(base) = MENU_BASE_PATH.get() {
+        return Some(base.with_file_name("window_geom.ini"));
+    }
+    let guard = state();
+    guard
+        .as_ref()
+        .map(|s| menu_path(&s.path).with_file_name("window_geom.ini"))
+}
+
+/// Syncs the F10 `display_mode` row and requests an immediate repaint when
+/// `Alt+Enter` toggles borderless mode live (`NS3-7.2`).
+pub fn on_display_mode_changed(borderless: bool) {
+    let value = if borderless { "borderless" } else { "windowed" };
+    let mut guard = state();
+    if let Some(s) = guard.as_mut() {
+        menu::set_value(s, "display_mode", Some(value));
+        s.sync.record("display_mode", value);
+    }
+    drop(guard);
+    look::force_refresh();
+}
+
+/// Routes mouse, wheel, `Ctrl+F`, `Esc`, and search-bar character window
+/// messages to the painted F10 menu when open (`NS3-7.2`).
+pub fn handle_menu_window_message(
+    hwnd: *mut std::ffi::c_void,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> bool {
+    if !is_open() {
+        return false;
+    }
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_CHAR: u32 = 0x0102;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_MOUSEWHEEL: u32 = 0x020A;
+    const VK_CONTROL: i32 = 0x11;
+    const VK_ESCAPE: usize = 0x1B;
+    const VK_F: usize = 0x46;
+
+    match message {
+        WM_KEYDOWN => {
+            if wparam == VK_F {
+                // SAFETY: reads synchronous modifier state for the current thread.
+                let ctrl = unsafe {
+                    (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(VK_CONTROL)
+                        as u16)
+                        & 0x8000
+                        != 0
+                };
+                if ctrl {
+                    return look::toggle_search();
+                }
+            } else if wparam == VK_ESCAPE && look::search_active() {
+                return look::clear_search();
+            }
+            false
+        }
+        WM_CHAR => {
+            if !look::search_active() {
+                return false;
+            }
+            let Some(ch) = char::from_u32(wparam as u32) else {
+                return false;
+            };
+            // Swallow Ctrl+F ACK control byte without mutating query.
+            if ch == '\u{0006}' {
+                return true;
+            }
+            look::handle_search_char(ch)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16;
+            look::on_mouse_wheel(delta)
+        }
+        WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP => {
+            if hwnd.is_null() {
+                return false;
+            }
+            let mut rc = windows_sys::Win32::Foundation::RECT::default();
+            // SAFETY: queries client bounds for the live presentation window.
+            if unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc)
+            } == 0
+            {
+                return false;
+            }
+            let w = rc.right.saturating_sub(rc.left);
+            let h = rc.bottom.saturating_sub(rc.top);
+            if w <= 0 || h <= 0 {
+                return false;
+            }
+            let x = (lparam & 0xFFFF) as u16 as i16 as f32;
+            let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as f32;
+            match message {
+                WM_LBUTTONDOWN => look::on_mouse_down(x, y, w as u32, h as u32),
+                WM_MOUSEMOVE => look::on_mouse_move(x, y, w as u32, h as u32),
+                _ => look::on_mouse_up(x, y, w as u32, h as u32),
+            }
+        }
+        _ => false,
+    }
 }
 
 /// The menu's own file beside the shared title settings directory (`menu::menu_file`).
@@ -1701,6 +1823,33 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
 }
 
 static FORCE_TWO_PLANE_UI_4K: AtomicBool = AtomicBool::new(false);
+static LIVE_OUTPUT_HOOK_READY: AtomicBool = AtomicBool::new(false);
+static LAST_APPLIED_OUTPUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LIVE_OUTPUT_HOOKS: std::sync::OnceLock<(fn(u32, u32), fn(u32, u32))> = std::sync::OnceLock::new();
+
+/// Registers the build-specific hooks that resize the title's UI pool / output
+/// override cave before and after a live `resolution` frame reset.
+pub fn set_live_output_hooks(prepare: fn(u32, u32), applied: fn(u32, u32)) {
+    let _ = LIVE_OUTPUT_HOOKS.set((prepare, applied));
+    LIVE_OUTPUT_HOOK_READY.store(true, Ordering::Release);
+}
+
+fn note_applied_output(width: u32, height: u32, first: bool) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let packed = u64::from(width) | (u64::from(height) << 32);
+    let prev = LAST_APPLIED_OUTPUT.swap(packed, Ordering::AcqRel);
+    larp_gpu::overlay::perf::set_game_resolution(width, height);
+    if !first && prev != packed {
+        if let Some((_, applied)) = LIVE_OUTPUT_HOOKS.get() {
+            applied(width, height);
+        }
+        larp_gpu::set_present_size(width, height);
+        larp_gpu::dlss::render_pools_ready(width, height);
+        tracing::info!(width, height, "resolution: applied live output size change");
+    }
+}
 
 /// Records that the 128 MiB 2-plane UI pool and `SETTINGS_CAVE` (`+0x638 = 1`)
 /// are installed for `3840x2160`, so `put(Target::OutputSize)` keeps `+0x638 = 1`
@@ -2086,6 +2235,13 @@ pub unsafe fn applying(block: *mut u8) {
     }
     // SAFETY: all distance fields in the caller's block are final now.
     let draw = unsafe { AppliedDraw::read(block) };
+    let applied_output = s
+        .opts
+        .iter()
+        .find(|o| matches!(o.def.target, Target::OutputSize { .. }))
+        // SAFETY: `block` is a readable `BLOCK_SIZE` settings block.
+        .and_then(|o| unsafe { get(block, o.def.target) })
+        .map(size_of);
     if s.applied.replace(draw) != Some(draw) {
         tracing::info!("settings: draw apply {draw:?}");
         CHECK_DRAW.store(true, Ordering::Release);
@@ -2101,6 +2257,12 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
+    }
+    drop(guard);
+    // Run live-output hooks after releasing `STATE` so callbacks such as
+    // `prepare_live_output` -> `low_preset()` never self-deadlock.
+    if let Some((w, h)) = applied_output {
+        note_applied_output(w, h, first);
     }
 }
 
@@ -2288,6 +2450,7 @@ pub unsafe fn asking(manager: usize, world_lod: *const f32) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
+    let mut pending_output: Option<(u32, u32)> = None;
     let rt_changed = RT_DIRTY.swap(false, Ordering::AcqRel) || apply_hw_rt_off;
     let gfx_changed = GFX_DIRTY.swap(false, Ordering::AcqRel)
         || (apply_hw_rt_off && GFX_ULTRA.load(Ordering::Relaxed));
@@ -2349,6 +2512,12 @@ pub unsafe fn asking(manager: usize, world_lod: *const f32) {
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
+            if matches!(o.def.target, Target::OutputSize { .. }) {
+                let (w, h) = size_of(v);
+                if w > 0 && h > 0 {
+                    pending_output = Some((w, h));
+                }
+            }
             if o.def.env == Some("LARP_FRAME_RATE") {
                 larp_gpu::frame::set_cap_fps(v.round() as u32);
                 larp_gpu::reflex::set_frame_cap(v);
@@ -2484,6 +2653,13 @@ pub unsafe fn asking(manager: usize, world_lod: *const f32) {
     drop(guard);
     if given.is_empty() {
         return;
+    }
+    // Prepare UI pool / output cave outside `STATE` so callbacks never
+    // self-deadlock on `larp_hle::settings::low_preset()`.
+    if let Some((w, h)) = pending_output
+        && let Some((prepare, _)) = LIVE_OUTPUT_HOOKS.get()
+    {
+        prepare(w, h);
     }
     // SAFETY: the manager's vtable and its set slot (the table); the set
     // reads the copy (frame_settings_copy into its pending block) and does

@@ -133,6 +133,8 @@ static STICK_CURVE: AtomicU32 = AtomicU32::new(0);
 static AUTO_SPRINT: AtomicBool = AtomicBool::new(false);
 /// Last 1 Hz `controls.ini` hot-reload poll timestamp (millis).
 static CONTROLS_RELOAD_MS: AtomicU64 = AtomicU64::new(0);
+/// Last observed `controls.ini` modification time for zero-I/O 1 Hz hot-reload skips (`Q-1.2`).
+static CONTROLS_INI_MTIME: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
 /// pad.ini, beside the settings file ([`load`]).
 static FILE: OnceLock<PathBuf> = OnceLock::new();
 
@@ -424,10 +426,94 @@ pub fn name(i: usize) -> &'static str {
     if playstation_names() { BUTTONS[i].3 } else { BUTTONS[i].2 }
 }
 
+/// Applies stick tuning & flight-preset overrides from a `controls.ini` / `pad.ini` key-value pair.
+fn apply_tuning_kv(key: &str, value: &str) -> bool {
+    let on = matches!(value, "1" | "on" | "true" | "yes");
+    match key {
+        "left_dead_zone" => {
+            if let Ok(v) = value.trim_end_matches('%').parse::<u32>() {
+                set_left_dead_zone(v);
+                return true;
+            }
+        }
+        "right_dead_zone" => {
+            if let Ok(v) = value.trim_end_matches('%').parse::<u32>() {
+                set_right_dead_zone(v);
+                return true;
+            }
+        }
+        "left_sensitivity" => {
+            if let Ok(v) = value.trim_end_matches('%').parse::<u32>() {
+                set_left_sensitivity(v);
+                return true;
+            }
+        }
+        "right_sensitivity" => {
+            if let Ok(v) = value.trim_end_matches('%').parse::<u32>() {
+                set_right_sensitivity(v);
+                return true;
+            }
+        }
+        "stick_curve" => {
+            let curve = match value {
+                "soft" | "1" => StickCurve::Soft,
+                "aggressive" | "fast" | "2" => StickCurve::Aggressive,
+                _ => StickCurve::Linear,
+            };
+            set_stick_curve(curve);
+            return true;
+        }
+        "auto_sprint" => {
+            set_auto_sprint(on);
+            return true;
+        }
+        "flight_bumper_yaw" => {
+            if on {
+                apply_flight_bumper_yaw_preset();
+            }
+            return true;
+        }
+        _ => {}
+    }
+    false
+}
+
+/// Polls `controls.ini` at most once per second and applies any live stick-tuning or
+/// `flight_bumper_yaw` changes when its mtime changes (`Q-1.2` / `Q-1.1`).
+fn maybe_hot_reload_controls_ini(now_ms: u64) {
+    if !should_poll_controls_ini_1hz(now_ms) {
+        return;
+    }
+    let path = super::mouse::default_controls_save_path();
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return;
+    };
+    let mtime = meta.modified().ok();
+    let mut prev = super::lock(&CONTROLS_INI_MTIME);
+    if *prev == mtime {
+        return;
+    }
+    *prev = mtime;
+    drop(prev);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') || line.starts_with('[') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let _ = apply_tuning_kv(&k.trim().to_ascii_lowercase(), &v.trim().to_ascii_lowercase());
+        }
+    }
+}
+
 /// The buttons as the title is to get them, DualSense Edge paddle bindings,
 /// and the sticks past the dead zone.
 pub(super) fn apply(mut pads: [Option<PadState>; PADS]) -> [Option<PadState>; PADS] {
     start_battery_watch();
+    maybe_hot_reload_controls_ini(super::now() / 1000);
     let max_lt = pads
         .iter()
         .flatten()
@@ -577,7 +663,11 @@ fn parse_pad_ini(text: &str) -> ParsedPadCfg {
                     }
                     continue;
                 }
-                _ => {}
+                _ => {
+                    if apply_tuning_kv(&key, &value) {
+                        continue;
+                    }
+                }
             }
         }
         let idx = section as usize;
@@ -993,5 +1083,21 @@ edge_fnr = rs
         assert!(should_poll_controls_ini_1hz(1000));
         assert!(!should_poll_controls_ini_1hz(1500));
         assert!(should_poll_controls_ini_1hz(2000));
+
+        // Verify live tuning KV parser & flight bumper yaw preset (`Q-1.1`, `Q-1.2`).
+        assert!(apply_tuning_kv("left_dead_zone", "12"));
+        assert!(apply_tuning_kv("right_dead_zone", "8%"));
+        assert!(apply_tuning_kv("left_sensitivity", "125"));
+        assert!(apply_tuning_kv("right_sensitivity", "90"));
+        assert!(apply_tuning_kv("stick_curve", "soft"));
+        assert_eq!(LEFT_DEAD_ZONE.load(Ordering::Relaxed), 12);
+        assert_eq!(RIGHT_DEAD_ZONE.load(Ordering::Relaxed), 8);
+        assert_eq!(LEFT_SENS.load(Ordering::Relaxed), 125);
+        assert_eq!(RIGHT_SENS.load(Ordering::Relaxed), 90);
+        assert_eq!(STICK_CURVE.load(Ordering::Relaxed), StickCurve::Soft as u32);
+        reset_mode(ControlMode::Vehicle);
+        assert!(apply_tuning_kv("flight_bumper_yaw", "1"));
+        assert!(MODE_ACTIVE[ControlMode::Vehicle as usize].load(Ordering::Relaxed));
+        reset_mode(ControlMode::Vehicle);
     }
 }

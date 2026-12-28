@@ -42,7 +42,6 @@ mod retirebuckets;
 pub(crate) mod sendprep;
 pub(crate) mod shader_ab;
 pub(crate) mod vblanks;
-pub mod workgraphs;
 pub(crate) use neutral::make_neutral_texture;
 
 /// Reads a D3D12 fence's completed value, returning `0` when the device is removed
@@ -7992,8 +7991,7 @@ fn create() -> windows::core::Result<Host> {
                 && !on_wine()
                 && is_rdna4_device(crate::vendor::device()),
         );
-        // W2 / V3-6.3: publish NVIDIA Blackwell detection before shader translation
-        // and initialize D3D12 Work Graphs 1.0 (+ Tier 1.1 Mesh Nodes) when supported.
+        // W2 / V3-6.3: publish NVIDIA Blackwell detection before shader translation.
         let chosen_name = CHOSEN_ADAPTER
             .get()
             .map(|(name, _)| name.as_str())
@@ -8003,7 +8001,6 @@ fn create() -> windows::core::Result<Host> {
             && crate::vendor::classify_nvidia(chosen_name, crate::vendor::device())
                 == crate::vendor::NvidiaArch::Blackwell;
         larp_shader::emit::set_host_blackwell(is_blackwell);
-        workgraphs::init(&device, is_blackwell);
         // Switch off D3D12's background shader re-compilation threads unless opted in.
         crate::background::at_device(&device);
         // Shader Model 6.10 triangle position fetch probe (preview or GA).
@@ -9798,8 +9795,8 @@ fn return_card_const_slab(slab: ID3D12Resource) -> Option<ID3D12Resource> {
         .give(slab)
 }
 
-/// Work of another API's (e.g. Vulkan neural rendering, `crate::nr`) to run on a
-/// host command queue immediately after a cut command list (`crate::list::cut_for_queue`).
+/// External queue job to run on a host command queue immediately after a cut
+/// command list (`crate::list::cut_for_queue`).
 pub(crate) type QueueJob = Box<dyn FnOnce(&ID3D12CommandQueue) + Send>;
 
 const COLD_AWAY: u64 = 1 << 0;
@@ -14795,19 +14792,6 @@ fn effective_late_most(base_cap: usize, aperture_tight: bool, land_ahead_on: boo
     } else {
         base_cap
     }
-}
-
-/// `LARP_EARLY_COPY_UPLOAD` (`W14C-12`, adapted from `86-aetos afc0881`, GPL-3.0-or-later):
-/// default OFF for A/B. When `opt_copy_batch()` is ON, lets `early_copy_kick()` also fire on
-/// submissions without GPU work when uploads are already queued; when `opt_copy_batch()` is OFF,
-/// kicks `small_send` / `heapfeed::send` ahead of list preparation.
-fn early_copy_upload_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_EARLY_COPY_UPLOAD")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-    })
 }
 
 /// Maximum in-flight host command lists before `Host::execute` paces on the
@@ -20836,6 +20820,7 @@ impl Host {
             let name = match &work {
                 PreludeWork::Sync => "layer: title's waits for earlier work, recorded again",
                 PreludeWork::TitleBarriers(_) => "layer: title's barriers",
+                PreludeWork::VirtSideEffects(_) => "layer: title's barriers and aliased zeroing",
                 PreludeWork::Fills(_) | PreludeWork::FedScatter(_) => "layer: preludes",
                 PreludeWork::ReadBridges(_) => "layer: depth read bridges",
                 PreludeWork::MdeiGather(_) => "layer: mdei gather",
@@ -20844,6 +20829,9 @@ impl Host {
             match work {
                 PreludeWork::Sync => crate::barriers::sync_on(list7),
                 PreludeWork::TitleBarriers(batches) => crate::barriers::record_batches(list7, &batches),
+                PreludeWork::VirtSideEffects(cmds) => {
+                    crate::barriers::record_prelude_cmds(list, list7, &cmds);
+                }
                 PreludeWork::ReadBridges(bridges) => {
                     if !bridges.is_empty() {
                         crate::barriers::record_textures7(list7, &bridges);
@@ -23435,18 +23423,21 @@ impl Host {
         let t_drain = prof.map(|t| t.elapsed());
         let mut due = crate::texevents::due();
         let due_n = due.len();
-        // Wave D.3: coalesce `drained.mirrors` + `due` into ONE `mirror_batch` pass
-        // (1 `FREED`/`REGISTRY`/`HELD` lock round instead of 2, parallelized >=16).
+        // `mirrors` (`drained.mirrors`) are newly-written descriptor records (`key != prev_made`),
+        // so `mirror_batch` (`again = false`) is valid. `due` (`texevents::due()`) holds slots
+        // whose `prev_made` STILL equals `key` (mip-handle `T1 -> T2` upgrades restored by
+        // `restore_batch_pending`); running them with `again = false` hits `BatchClaim::Reverted`
+        // / `!again && prev_made == key`, dropping the hold while leaving stale `T1` rendered and
+        // pinned forever in `texevents::REGISTRY` (`by_handle` + `by_address`). Always flip `due`
+        // through `remake_batch` / `remake(By::Drain)` (`again = true`).
         let d_mirrors = {
             let _z = larp_tracy::zone!("texture_send: mirrors_due");
             let t_m0 = prof.map(|_| std::time::Instant::now());
-            if !mirrors.is_empty() || !due.is_empty() {
-                let began = (!due.is_empty()).then(std::time::Instant::now);
-                if due.len() >= 8 {
-                    due.sort_unstable();
-                    due.dedup();
-                }
-                let run_mirrors = |handles: &[u64]| {
+            let mut due_elapsed = None;
+            dispatch_mirrors_and_due(
+                &mut mirrors,
+                &mut due,
+                |handles| {
                     if batch_mirrors_on() && handles.len() >= 8 {
                         crate::descriptor::mirror_batch(handles);
                     } else if handles.len() >= 64 {
@@ -23457,27 +23448,27 @@ impl Host {
                             crate::descriptor::mirror_now(handle);
                         }
                     }
-                };
-                if mirrors.is_empty() {
-                    run_mirrors(&due);
-                } else if due.is_empty() {
-                    if mirrors.len() >= 16 {
-                        mirrors.sort_unstable();
-                        mirrors.dedup();
+                },
+                |handles| {
+                    let began = std::time::Instant::now();
+                    if batch_mirrors_on() && handles.len() >= 8 {
+                        crate::descriptor::remake_batch(handles);
+                    } else if handles.len() >= 64 {
+                        run_parallel_handles(handles, |handle| {
+                            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
+                        });
+                    } else {
+                        let _retire_batch = (handles.len() >= 8).then(crate::descriptor::host::batch_retire_guard);
+                        for &handle in handles {
+                            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
+                        }
                     }
-                    run_mirrors(&mirrors);
-                } else {
-                    mirrors.extend_from_slice(&due);
-                    mirrors.sort_unstable();
-                    mirrors.dedup();
-                    run_mirrors(&mirrors);
-                }
-                if !due.is_empty() {
-                    crate::texevents::tried_batch(&due);
-                    if let Some(b) = began {
-                        crate::texevents::flips_took(b.elapsed().as_micros() as u64);
-                    }
-                }
+                    crate::texevents::tried_batch(handles);
+                    due_elapsed = Some(began.elapsed().as_micros() as u64);
+                },
+            );
+            if let Some(us) = due_elapsed {
+                crate::texevents::flips_took(us);
             }
             t_m0.map_or(std::time::Duration::ZERO, |t| t.elapsed())
         };
@@ -28858,13 +28849,17 @@ impl Host {
         }
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
+        let jprof = crate::hitch::enabled();
+        let jt0 = jprof.then(std::time::Instant::now);
         late_threads();
         let has_barriers = order
             .iter()
             .any(|&i| lists[i].is_barriers() || lists[i].is_resolved_barriers());
         let sent = if !has_barriers {
             let runs: Vec<&HostList> = order.iter().filter_map(|&i| lists[i].as_host()).collect();
-            self.submit(&runs, true, false, queue, after, order.len() == lists.len(), None, None)
+            let jt_pre = jprof.then(std::time::Instant::now);
+            let s = self.submit(&runs, true, false, queue, after, order.len() == lists.len(), None, None);
+            (s, jt_pre)
         } else {
             let allow_virtual = !cfg!(feature = "diagnostics")
                 && queue == crate::queues::GRAPHICS
@@ -28877,20 +28872,36 @@ impl Host {
                     dup_barriers.insert(i);
                 }
             }
+            let has_host_list = order
+                .iter()
+                .any(|&i| !lists[i].is_barriers() && !lists[i].is_resolved_barriers());
+            let mut reserved_rb_host = false;
             let mut v_batches: Vec<Vec<crate::barriers::Batch>> = Vec::new();
+            let mut v_side_effects: Vec<Vec<crate::barriers::PreludeCmd>> = Vec::new();
             let mut v_slots: Vec<(usize, usize)> = Vec::new();
             let mut run_pos = 0usize;
             let mut kept_order: Vec<usize> = Vec::with_capacity(order.len());
             for &i in &order {
                 if lists[i].is_barriers() {
+                    let force_rb_host = !has_host_list && !reserved_rb_host && lists[i].has_readback_hold();
+                    if !allow_virtual || dup_barriers.contains(&i) {
+                        crate::barriers::note_mat_reason(if !allow_virtual { 5 } else { 7 });
+                    } else if force_rb_host {
+                        crate::barriers::note_mat_reason(6);
+                    }
                     if allow_virtual
                         && !dup_barriers.contains(&i)
-                        && let Some(batches) = lists[i].try_resolve_barriers()
+                        && !force_rb_host
+                        && let Some((batches, side_effects)) = lists[i].try_resolve_barriers()
                     {
                         v_slots.push((run_pos, i));
                         v_batches.push(batches);
+                        v_side_effects.push(side_effects);
                         kept_order.push(i);
                     } else if lists[i].materialize_barriers() {
+                        if force_rb_host {
+                            reserved_rb_host = true;
+                        }
                         kept_order.push(i);
                         run_pos += 1;
                     }
@@ -28918,14 +28929,26 @@ impl Host {
                     vb_meta.push((pos, r));
                 }
             }
-            let vb_arg = (!vb_meta.is_empty()).then_some((vb_meta.as_slice(), v_batches.as_mut_slice()));
-            self.submit(&runs, true, false, queue, after, order.len() == lists.len(), None, vb_arg)
+            let vb_arg = (!vb_meta.is_empty()).then_some((
+                vb_meta.as_slice(),
+                v_batches.as_mut_slice(),
+                v_side_effects.as_mut_slice(),
+            ));
+            let jt_pre = jprof.then(std::time::Instant::now);
+            let s = self.submit(&runs, true, false, queue, after, order.len() == lists.len(), None, vb_arg);
+            (s, jt_pre)
+        };
+        let (sent, jt_pre) = sent;
+        let pre_resolve_us = match (jt0, jt_pre) {
+            (Some(a), Some(b)) => b.saturating_duration_since(a).as_micros() as u64,
+            _ => 0,
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
             crate::list::recycle(lists, &order);
             return false;
         };
+        let jt_post = jprof.then(std::time::Instant::now);
         // Compute `flight_effects` & `has_land_work` outside any lock using atomic `HostList` flags.
         let n_lists = order.len();
         let effects = flight_effects(&sent, &lists, &order);
@@ -28934,8 +28957,14 @@ impl Host {
         let flight_f = sent.fence;
         let flight_num = sent.number;
         let has_writes_in = !sent.back.is_empty() || !sent.backs.is_empty() || !sent.closed.is_empty();
+        let jt_eff = jprof.then(std::time::Instant::now);
+        let mut line_lock_us = 0u64;
+        let mut line_body_us = 0u64;
+        let mut line_entered = false;
         if has_writes_in || !sent.writes.is_empty() || effects {
+            line_entered = true;
             let mut line = line();
+            let jt_locked = jprof.then(std::time::Instant::now);
             if has_writes_in {
                 let Line { written, by_copy, write_flights, next_write_epoch, .. } = &mut *line;
                 *next_write_epoch += 1;
@@ -28990,7 +29019,13 @@ impl Host {
                 line.push_pending_write(Some((flight_q, flight_f, mark)), at, what, bytes);
             }
             line.sync_late_met_active();
+            drop(line);
+            if let (Some(a), Some(b)) = (jt_eff, jt_locked) {
+                line_lock_us = b.saturating_duration_since(a).as_micros() as u64;
+                line_body_us = b.elapsed().as_micros() as u64;
+            }
         }
+        let jt_pub0 = jprof.then(std::time::Instant::now);
         let lists_count = order.len().max(1);
         let mut submitted_live_stamps: Vec<u64> = Vec::new();
         if retire_hold_any() {
@@ -29031,6 +29066,7 @@ impl Host {
             HOLD_FREED_STAGE0[HF_ENDED_SUBMIT].fetch_add(n, Ordering::Relaxed);
         }
         drop(publish_guard);
+        let jt_pub1 = jprof.then(std::time::Instant::now);
         // The flight is published on `QUEUE_RINGS[flight_q]` and `LINE`; drop
         // `self.submitted` before `enqueue_submit_record`, `wake_relay_for_queue`
         // (Win32 `SetEvent`), and `relay_wait(WHY_MOST)` so `execute_present_copy`
@@ -29039,6 +29075,75 @@ impl Host {
         crate::relaywatch::note_submit();
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         wake_relay_for_queue(flight_q);
+        if jprof {
+            let jt_end = std::time::Instant::now();
+            let effects_us = match (jt_post, jt_eff) {
+                (Some(a), Some(b)) => b.saturating_duration_since(a).as_micros() as u64,
+                _ => 0,
+            };
+            let publish_us = match (jt_pub0, jt_pub1) {
+                (Some(a), Some(b)) => b.saturating_duration_since(a).as_micros() as u64,
+                _ => 0,
+            };
+            let unlock_wake_us = jt_pub1
+                .map_or(0, |b| jt_end.saturating_duration_since(b).as_micros() as u64);
+            let total_us = pre_resolve_us
+                .saturating_add(effects_us)
+                .saturating_add(line_lock_us)
+                .saturating_add(line_body_us)
+                .saturating_add(publish_us)
+                .saturating_add(unlock_wake_us);
+            static JOIN_PROF: [std::sync::atomic::AtomicU64; 10] =
+                [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+            JOIN_PROF[0].fetch_add(1, Ordering::Relaxed);
+            if line_entered {
+                JOIN_PROF[1].fetch_add(1, Ordering::Relaxed);
+            }
+            JOIN_PROF[2].fetch_add(pre_resolve_us, Ordering::Relaxed);
+            JOIN_PROF[3].fetch_add(effects_us, Ordering::Relaxed);
+            JOIN_PROF[4].fetch_add(line_lock_us, Ordering::Relaxed);
+            JOIN_PROF[5].fetch_add(line_body_us, Ordering::Relaxed);
+            JOIN_PROF[6].fetch_add(publish_us, Ordering::Relaxed);
+            JOIN_PROF[7].fetch_add(unlock_wake_us, Ordering::Relaxed);
+            JOIN_PROF[8].fetch_max(total_us, Ordering::Relaxed);
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            let prev_ms = JOIN_PROF[9].load(Ordering::Relaxed);
+            if now_ms.saturating_sub(prev_ms) >= 5_000
+                && JOIN_PROF[9]
+                    .compare_exchange(prev_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                let calls = JOIN_PROF[0].swap(0, Ordering::Relaxed);
+                let line_n = JOIN_PROF[1].swap(0, Ordering::Relaxed);
+                let pre_us = JOIN_PROF[2].swap(0, Ordering::Relaxed);
+                let eff_us = JOIN_PROF[3].swap(0, Ordering::Relaxed);
+                let lk_us = JOIN_PROF[4].swap(0, Ordering::Relaxed);
+                let bd_us = JOIN_PROF[5].swap(0, Ordering::Relaxed);
+                let pb_us = JOIN_PROF[6].swap(0, Ordering::Relaxed);
+                let uw_us = JOIN_PROF[7].swap(0, Ordering::Relaxed);
+                let max_us = JOIN_PROF[8].swap(0, Ordering::Relaxed);
+                if calls > 0 {
+                    let sum_us = pre_us + eff_us + lk_us + bd_us + pb_us + uw_us;
+                    tracing::info!(
+                        target: "larp_gpu::hitch",
+                        calls,
+                        line_entries = line_n,
+                        pre_resolve_ms = format_args!("{:.1}", pre_us as f64 / 1000.0),
+                        effects_ms = format_args!("{:.1}", eff_us as f64 / 1000.0),
+                        line_lock_ms = format_args!("{:.1}", lk_us as f64 / 1000.0),
+                        line_body_ms = format_args!("{:.1}", bd_us as f64 / 1000.0),
+                        publish_ms = format_args!("{:.1}", pb_us as f64 / 1000.0),
+                        unlock_wake_ms = format_args!("{:.1}", uw_us as f64 / 1000.0),
+                        total_ms = format_args!("{:.1}", sum_us as f64 / 1000.0),
+                        avg_us = format_args!("{:.1}", sum_us as f64 / calls as f64),
+                        max_us,
+                        "join_subphase_stats"
+                    );
+                }
+            }
+        }
         crate::submitzones::to(crate::submitzones::Place::Most);
         let cap = effective_late_most(
             late_most(),
@@ -29636,11 +29741,12 @@ impl Host {
         virtual_barriers: Option<(
             &[(usize, &crate::barriers::ResolvedPendingBarriers)],
             &mut [Vec<crate::barriers::Batch>],
+            &mut [Vec<crate::barriers::PreludeCmd>],
         )>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
-        let (vb_meta, mut vb_batches) = match virtual_barriers {
-            Some((meta, batches)) => (meta, Some(batches)),
-            None => (&[][..], None),
+        let (vb_meta, mut vb_batches, mut vb_side_effects) = match virtual_barriers {
+            Some((meta, batches, side_effects)) => (meta, Some(batches), Some(side_effects)),
+            None => (&[][..], None, None),
         };
         struct FlightSubmitGuard(u64);
         impl Drop for FlightSubmitGuard {
@@ -29856,7 +29962,7 @@ impl Host {
         // acquisitions/clears/draws/barriers in exact GPU submission order across
         // command-list boundaries before queue execution. Zero cost when OFF.
         if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
-            crate::barriers::graph::replay_submit_discard_events_for_lists(runs);
+            crate::barriers::graph::replay_submit_discard_events_interleaved(runs, vb_meta);
         }
         // V7-E2 (`LARP_RG_ASYNC_OVERLAP=1`, default OFF): hoisted async-compute
         // window planning executed strictly BEFORE queue selection, `title_ordered`,
@@ -29913,12 +30019,9 @@ impl Host {
         let mut copy_tracker = CopyFenceTracker::new(self.copy_queued.load(Ordering::Acquire));
         let mut slab_zeros_fence: u64 = 0;
         let mut dropped_submitted_after_kick = false;
-        let early_upload = early_copy_upload_on();
         let early_readbacks = if crate::perf_flags::opt_copy_batch()
             && !own
-            && (runs.iter().any(|r| r.has_gpu_work())
-                || (early_upload
-                    && (crate::shadow::owned_sends_waiting() || crate::heapfeed::queued())))
+            && runs.iter().any(|r| r.has_gpu_work())
         {
             let kick_pieces = is_graphics
                 || runs.iter().any(|r| {
@@ -29928,15 +30031,6 @@ impl Host {
                 });
             self.early_copy_kick(this_submission, is_graphics, kick_pieces, &mut copy_tracker)
         } else {
-            if early_upload && !own && !crate::perf_flags::opt_copy_batch() {
-                if crate::shadow::owned_sends_waiting() {
-                    self.small_send(this_submission);
-                }
-                if crate::heapfeed::queued() {
-                    crate::heapfeed::send(self, this_submission);
-                }
-                self.signal_copies();
-            }
             Vec::new()
         };
         let t_begin3 = begin_hitch.then(std::time::Instant::now);
@@ -30175,6 +30269,12 @@ impl Host {
                     let batches = std::mem::take(&mut all_batches[next_vb]);
                     if !batches.is_empty() {
                         queue_barriers(prelude, batches);
+                    }
+                }
+                if let Some(all_se) = vb_side_effects.as_deref_mut() {
+                    let cmds = std::mem::take(&mut all_se[next_vb]);
+                    if !cmds.is_empty() {
+                        prelude.push(PreludeWork::VirtSideEffects(cmds));
                     }
                 }
                 resolved.group_slot.store((ends.len() as u64).saturating_add(1), Ordering::Relaxed);
@@ -30427,12 +30527,10 @@ impl Host {
                 if write_mark {
                     ends.push(lists.len());
                 }
-                if let Some(job) = job {
-                    if late {
-                        jobs.push((lists.len(), job));
-                    } else {
-                        crate::nr::dropped();
-                    }
+                if let Some(job) = job
+                    && late
+                {
+                    jobs.push((lists.len(), job));
                 }
             } else {
                 let _cmp_ends_at_write = self.submit_compute_run(
@@ -30472,6 +30570,12 @@ impl Host {
                 let batches = std::mem::take(&mut all_batches[next_vb]);
                 if !batches.is_empty() {
                     queue_barriers(prelude, batches);
+                }
+            }
+            if let Some(all_se) = vb_side_effects.as_deref_mut() {
+                let cmds = std::mem::take(&mut all_se[next_vb]);
+                if !cmds.is_empty() {
+                    prelude.push(PreludeWork::VirtSideEffects(cmds));
                 }
             }
             resolved.group_slot.store((ends.len() as u64).saturating_add(1), Ordering::Relaxed);
@@ -30536,7 +30640,7 @@ impl Host {
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
         if !own {
-            crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail);
+            crate::copyback::behind(self, runs, vb_meta, this_submission, &mut noted.moves, &mut tail);
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
@@ -34108,54 +34212,11 @@ impl HostList {
         if twins.is_empty() {
             return;
         }
-        // SAFETY: valid open command list.
-        let list_type = unsafe { self.list7.GetType() };
-        let rt_bit = if crate::rt::active() { crate::barriers::SYNC_RAYTRACING } else { 0 };
-        // Depth twins in `poolheap`'s `twin_heap` are strictly `ALLOW_UNORDERED_ACCESS`
-        // colour UAV textures (never RT/DSV). D3D12 Enhanced Barriers (`id=1331`)
-        // require `SyncBefore = SYNC_ALL` (or `NONE`/`SPLIT`) whenever
-        // `AccessBefore == ACCESS_NO_ACCESS`, while `SyncAfter` narrows safely
-        // to `ALL_SHADING | CLEAR_UAV [| RT]` paired with `ACCESS_UNORDERED_ACCESS`.
-        let sync_before = D3D12_BARRIER_SYNC_ALL;
-        let sync_after_u32 = crate::barriers::queue_safe_sync(
-            crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_CLEAR_UAV | rt_bit,
-            list_type,
-        );
-        let sync_after = D3D12_BARRIER_SYNC(sync_after_u32 as i32);
         for twin in twins {
             self.holds_twin(twin);
         }
         self.mark_gpu_barrier_work();
-        let mut barriers = Vec::with_capacity(twins.len());
-        for twin in twins {
-            barriers.push(D3D12_TEXTURE_BARRIER {
-                SyncBefore: sync_before,
-                SyncAfter: sync_after,
-                AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
-                AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
-                LayoutAfter: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
-                // SAFETY: borrowed pointer; `self.holds_twin` keeps it live until list reset.
-                pResource: unsafe { std::mem::transmute_copy(&twin.colour.texture) },
-                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
-                    IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    NumMipLevels: 0,
-                    FirstArraySlice: 0,
-                    NumArraySlices: 0,
-                    FirstPlane: 0,
-                    NumPlanes: 0,
-                },
-                Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
-            });
-        }
-        let group = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_TEXTURE,
-            NumBarriers: barriers.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: barriers.as_ptr() },
-        };
-        crate::barriers::note_cbv_write_barrier();
-        // SAFETY: open command list and live placed resources held by `self.twins`.
-        unsafe { self.list7.Barrier(&[group]) };
+        crate::barriers::record_twin_aliases(&self.list7, twins);
     }
 
     /// V2 Loop 2A (`LARP_SCOPED_TWIN_BARRIER`): emits resource-scoped Enhanced
@@ -34166,55 +34227,11 @@ impl HostList {
         if twins.is_empty() {
             return;
         }
-        // SAFETY: valid open command list.
-        let list_type = unsafe { self.list7.GetType() };
-        let sync_u32 = crate::barriers::queue_safe_sync(
-            crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_CLEAR_UAV,
-            list_type,
-        );
-        let sync = D3D12_BARRIER_SYNC(sync_u32 as i32);
         for twin in twins {
             self.holds_twin(twin);
         }
         self.mark_gpu_barrier_work();
-        {
-            let mut barriers = Vec::with_capacity(twins.len() * 2);
-            let push_tex = |out: &mut Vec<D3D12_TEXTURE_BARRIER>, res: &ID3D12Resource| {
-                out.push(D3D12_TEXTURE_BARRIER {
-                    SyncBefore: sync,
-                    SyncAfter: sync,
-                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                    AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                    LayoutBefore: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
-                    LayoutAfter: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
-                    // SAFETY: borrowed pointer; `self.holds_twin` keeps it live until list reset.
-                    pResource: unsafe { std::mem::transmute_copy(res) },
-                    Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
-                        IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        NumMipLevels: 0,
-                        FirstArraySlice: 0,
-                        NumArraySlices: 0,
-                        FirstPlane: 0,
-                        NumPlanes: 0,
-                    },
-                    Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
-                });
-            };
-            for twin in twins {
-                push_tex(&mut barriers, &twin.colour.texture);
-                if let Some(plane) = twin.plane() {
-                    push_tex(&mut barriers, &plane.texture);
-                }
-            }
-            let group = D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_TEXTURE,
-                NumBarriers: barriers.len() as u32,
-                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: barriers.as_ptr() },
-            };
-            crate::barriers::note_cbv_write_barrier();
-            // SAFETY: open command list and live resources in `UNORDERED_ACCESS` held by `self.twins`.
-            unsafe { self.list7.Barrier(&[group]) };
-        }
+        crate::barriers::record_twin_uavs(&self.list7, twins);
     }
 
     /// `W9C+-1` (`LARP_TWIN_KEEP`): invalidates kept twin state when `copy`
@@ -36260,8 +36277,8 @@ impl HostList {
         self.ends_at_write.load(Ordering::Relaxed)
     }
 
-    /// Work of another API's (e.g. `crate::nr`) to run on the host queue right
-    /// after this list (`crate::list::cut_for_queue`).
+    /// External queue job to run on the host queue right after this list
+    /// (`crate::list::cut_for_queue`).
     pub(crate) fn set_queue_job(&self, job: QueueJob) {
         self.cold_lock().queue_job = Some(job);
         self.has_queue_job.store(true, Ordering::Release);
@@ -41028,7 +41045,6 @@ impl Meter {
             }
             late_line(frames);
             crate::mesh_rest::line(frames);
-            workgraphs::log_line(frames);
             #[cfg(feature = "diagnostics")]
             crate::queues::line(frames);
             #[cfg(feature = "diagnostics")]
@@ -45155,9 +45171,50 @@ pub fn set_borderless(on: bool) -> bool {
 /// `larp_hle::settings::cancel_mouse_drag_on_message` so
 /// `WM_CANCELMODE | WM_KILLFOCUS | WM_CAPTURECHANGED | WM_SIZE` cancel active drags.
 static DRAG_CANCEL_HOOK: OnceLock<fn(u32) -> bool> = OnceLock::new();
+/// Optional F10 mouse/search window-message hook registered by `larp-hle`.
+static MENU_INPUT_HOOK: OnceLock<fn(*mut std::ffi::c_void, u32, usize, isize) -> bool> =
+    OnceLock::new();
+/// Optional callback notifying `larp-hle` when `Alt+Enter` flips borderless mode live.
+static DISPLAY_MODE_SYNC_HOOK: OnceLock<fn(bool)> = OnceLock::new();
 
 pub fn register_drag_cancel_hook(hook: fn(u32) -> bool) {
     let _ = DRAG_CANCEL_HOOK.set(hook);
+}
+
+pub fn register_menu_input_hook(hook: fn(*mut std::ffi::c_void, u32, usize, isize) -> bool) {
+    let _ = MENU_INPUT_HOOK.set(hook);
+}
+
+pub fn register_display_mode_sync_hook(hook: fn(bool)) {
+    let _ = DISPLAY_MODE_SYNC_HOOK.set(hook);
+}
+
+#[inline]
+fn maybe_handle_menu_input(
+    hwnd: *mut std::ffi::c_void,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> bool {
+    const WM_KEYDOWN_MSG: u32 = 0x0100;
+    const WM_CHAR_MSG: u32 = 0x0102;
+    const WM_MOUSEMOVE_MSG: u32 = 0x0200;
+    const WM_LBUTTONDOWN_MSG: u32 = 0x0201;
+    const WM_LBUTTONUP_MSG: u32 = 0x0202;
+    const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
+    if matches!(
+        message,
+        WM_KEYDOWN_MSG
+            | WM_CHAR_MSG
+            | WM_MOUSEMOVE_MSG
+            | WM_LBUTTONDOWN_MSG
+            | WM_LBUTTONUP_MSG
+            | WM_MOUSEWHEEL_MSG
+    ) && let Some(hook) = MENU_INPUT_HOOK.get()
+    {
+        return hook(hwnd, message, wparam, lparam);
+    }
+    false
 }
 
 #[inline]
@@ -45247,13 +45304,26 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         WM_SYSCHAR => wparam == usize::from(b'\r'),
         _ => false,
     };
-    if !enter || lparam & ALT == 0 || hwnd as usize != SHOWN_IN.load(Ordering::Acquire) {
-        return false;
+    if enter && lparam & ALT != 0 && hwnd as usize == shown {
+        if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
+            let before = BORDERLESS_NOW.load(Ordering::Acquire);
+            switch_borderless(HWND(hwnd), true, "Alt+Enter");
+            let after = BORDERLESS_NOW.load(Ordering::Acquire);
+            if after != before
+                && let Some(hook) = DISPLAY_MODE_SYNC_HOOK.get()
+            {
+                hook(after);
+            }
+        }
+        return true;
     }
-    if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
-        switch_borderless(HWND(hwnd), true, "Alt+Enter");
+    if shown != 0
+        && hwnd as usize == shown
+        && maybe_handle_menu_input(hwnd, message, wparam, lparam)
+    {
+        return true;
     }
-    true
+    false
 }
 
 /// Whether `hwnd` is borderless over its monitor according to [`WINDOWED`]
@@ -46377,12 +46447,10 @@ impl Host {
         if late && (ends_at_write || has_job) {
             ends.push(lists.len());
         }
-        if let Some(job) = job {
-            if late {
-                jobs.push((lists.len(), job));
-            } else {
-                crate::nr::dropped();
-            }
+        if let Some(job) = job
+            && late
+        {
+            jobs.push((lists.len(), job));
         }
         ends_at_write
     }
@@ -46408,6 +46476,7 @@ enum PreludeWork<T> {
     FedScatter(SendFedSnapshots),
     ReadBridges(Vec<crate::barriers::Texture>),
     TitleBarriers(Vec<crate::barriers::Batch>),
+    VirtSideEffects(Vec<crate::barriers::PreludeCmd>),
     MdeiGather(Vec<std::sync::Arc<Vec<crate::indirect::MdeiDispatchBatch>>>),
 }
 
@@ -46580,6 +46649,15 @@ fn merge_prelude_work<T>(dst: &mut Vec<PreludeWork<T>>, mut src: Vec<PreludeWork
                 }
             }
             PreludeWork::TitleBarriers(batches) => queue_barriers(dst, batches),
+            PreludeWork::VirtSideEffects(mut cmds) => {
+                if !cmds.is_empty() {
+                    if let Some(PreludeWork::VirtSideEffects(queued)) = dst.last_mut() {
+                        queued.append(&mut cmds);
+                    } else {
+                        dst.push(PreludeWork::VirtSideEffects(cmds));
+                    }
+                }
+            }
             PreludeWork::MdeiGather(mut batches) => {
                 if !batches.is_empty() {
                     if let Some(PreludeWork::MdeiGather(queued)) = dst.last_mut() {
@@ -46806,6 +46884,11 @@ fn ends_in_full_wait<T>(work: &[PreludeWork<T>]) -> bool {
     match work.last() {
         Some(PreludeWork::Sync) => true,
         Some(PreludeWork::TitleBarriers(batches)) => batches.last().is_some_and(crate::barriers::Batch::full),
+        Some(PreludeWork::VirtSideEffects(cmds)) => matches!(
+            cmds.last(),
+            Some(crate::barriers::PreludeCmd::Barriers(batches))
+                if batches.last().is_some_and(crate::barriers::Batch::full)
+        ),
         _ => false,
     }
 }
@@ -47225,6 +47308,30 @@ const fn should_encode_mips_inline(sync_only: bool, encoder_alive: bool) -> bool
     sync_only || !encoder_alive
 }
 
+/// Dispatches newly-written descriptor `mirrors` with `run_mirrors` (`again = false`)
+/// and held-flip `due` slots strictly with `run_remakes` (`again = true`).
+fn dispatch_mirrors_and_due(
+    mirrors: &mut Vec<u64>,
+    due: &mut Vec<u64>,
+    mut run_mirrors: impl FnMut(&[u64]),
+    mut run_remakes: impl FnMut(&[u64]),
+) {
+    if !mirrors.is_empty() {
+        if mirrors.len() >= 16 {
+            mirrors.sort_unstable();
+            mirrors.dedup();
+        }
+        run_mirrors(mirrors);
+    }
+    if !due.is_empty() {
+        if due.len() >= 8 {
+            due.sort_unstable();
+            due.dedup();
+        }
+        run_remakes(due);
+    }
+}
+
 #[cfg(test)]
 mod mips_encode_dispatch_tests {
     use super::{should_encode_mips_inline, should_wake_mips_encoder};
@@ -47281,5 +47388,35 @@ mod mips_encode_dispatch_tests {
         assert!(fg_requested(2, 0));
         assert!(fg_requested(1, 1));
         assert!(fg_requested(0, 2));
+    }
+
+    #[test]
+    fn dispatch_mirrors_and_due_never_routes_due_through_mirror_again_false() {
+        use super::dispatch_mirrors_and_due;
+        let mut mirrors = vec![0x30u64, 0x10, 0x20];
+        let mut due = vec![0x50u64, 0x10, 0x40, 0x10, 0x60, 0x70, 0x80, 0x90];
+        let mut mirrored = Vec::new();
+        let mut remade = Vec::new();
+        dispatch_mirrors_and_due(
+            &mut mirrors,
+            &mut due,
+            |h| mirrored.extend_from_slice(h),
+            |h| remade.extend_from_slice(h),
+        );
+        assert_eq!(mirrored, vec![0x30, 0x10, 0x20]);
+        assert_eq!(remade, vec![0x10, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90]);
+
+        let mut empty_m = Vec::new();
+        let mut one_due = vec![0xabc];
+        let mut mirrored2 = Vec::new();
+        let mut remade2 = Vec::new();
+        dispatch_mirrors_and_due(
+            &mut empty_m,
+            &mut one_due,
+            |h| mirrored2.extend_from_slice(h),
+            |h| remade2.extend_from_slice(h),
+        );
+        assert!(mirrored2.is_empty());
+        assert_eq!(remade2, vec![0xabc]);
     }
 }

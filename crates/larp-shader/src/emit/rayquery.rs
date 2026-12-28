@@ -534,7 +534,7 @@ impl<'a> Lower<'a> {
                     regs.push(Reg::V(reg));
                     vals.push(v);
                 }
-                if s.kind == Kind::Committed || site.extended_fields() {
+                if s.kind == Kind::Committed || site.extended_fields() || !site.loads.is_empty() {
                     for reg in s.committed_fields() {
                         regs.push(reg);
                         vals.push(zero);

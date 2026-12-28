@@ -649,9 +649,6 @@ impl CameraCutTracker {
 /// each generator's answer, and what frame generation starts with.
 pub fn prepare() -> Vec<String> {
     let mut lines = Vec::new();
-    if let Some(line) = crate::nr::prepare() {
-        lines.push(line);
-    }
     for generator in Generator::ALL {
         let found = OFFERED[generator.index()]
             .get_or_init(|| match generator {

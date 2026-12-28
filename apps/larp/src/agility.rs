@@ -122,13 +122,35 @@ pub fn ask_for_upload_heaps() {
     }
 }
 
+/// Default Agility SDK version (`Microsoft.Direct3D.D3D12 1.621.0`).
+const DEFAULT_SDK_VERSION: u32 = 621;
+
 /// The version of the runtime in `D3D12\` (`D3D12_SDK_VERSION` of package
-/// 1.620.2), or what [`choose`] puts in its place before Direct3D 12 is
-/// loaded. (An atomic: the same bytes as a `u32`, in memory that can be
-/// written.)
+/// 1.621.0), or what [`choose`] puts in its place before Direct3D 12 is
+/// loaded (including existing 1.620.2 installs). (An atomic: the same bytes
+/// as a `u32`, in memory that can be written.)
 #[unsafe(no_mangle)]
 #[used]
-pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
+pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(DEFAULT_SDK_VERSION);
+
+/// Pure selection helper shared by [`choose`] and unit tests.
+/// Returns `(version, reason, keep_default)` where `keep_default == true`
+/// avoids storing into [`D3D12SDKVersion`] on the bundled 621 fast path.
+fn select_sdk_version(
+    off: bool,
+    core_version: Option<Option<u32>>,
+    os_version: impl FnOnce() -> u32,
+) -> (u32, &'static str, bool) {
+    match (off, core_version) {
+        (true, _) => (os_version(), "LARP_AGILITY=0", false),
+        (false, None) => (os_version(), "no D3D12\\D3D12Core.dll beside larp.exe", false),
+        (false, Some(None)) => (os_version(), "D3D12\\D3D12Core.dll is no Agility SDK runtime", false),
+        (false, Some(Some(DEFAULT_SDK_VERSION))) => {
+            (DEFAULT_SDK_VERSION, "bundled D3D12\\D3D12Core.dll", true)
+        }
+        (false, Some(Some(v))) => (v, "the version of D3D12\\D3D12Core.dll", false),
+    }
+}
 
 /// Windows reads [`D3D12SDKVersion`] when `d3d12.dll` is loaded; `build.rs`
 /// has that load wait for its first use, so this, first thing in `main`,
@@ -140,24 +162,19 @@ pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
 ///   are then made by element (that runtime has no `ID3D12Device15`).
 /// - no `D3D12\D3D12Core.dll` beside the program: Windows' own, in place
 ///   of a loader that makes no device.
-/// - a `D3D12Core.dll` there of another version than 620: that version
-///   (asking for 620 of a 1.618 or 1.614 file makes Windows refuse
-///   Direct3D 12 altogether, 0x887E0003).
+/// - a `D3D12Core.dll` there of another version than 621 (e.g. existing
+///   1.620.2 / 620, 1.618, or 1.614 installs): that version (asking for 621
+///   of an older file makes Windows refuse Direct3D 12 altogether, 0x887E0003).
 pub fn choose() {
     let off = std::env::var("LARP_AGILITY").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "system"));
     let core = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")));
     let bytes = core.as_ref().and_then(|c| std::fs::read(c).ok());
-    let (version, why) = match (off, bytes.as_deref().map(agility_version)) {
-        (true, _) => (os_runtime(), "LARP_AGILITY=0"),
-        (false, None) => (os_runtime(), "no D3D12\\D3D12Core.dll beside larp.exe"),
-        (false, Some(None)) => (os_runtime(), "D3D12\\D3D12Core.dll is no Agility SDK runtime"),
-        (false, Some(Some(620))) => {
-            let _ = CHOSEN.set(describe_choice(620, "bundled D3D12\\D3D12Core.dll"));
-            return;
-        }
-        (false, Some(Some(v))) => (v, "the version of D3D12\\D3D12Core.dll"),
-    };
+    let (version, why, keep_default) =
+        select_sdk_version(off, bytes.as_deref().map(agility_version), os_runtime);
     let _ = CHOSEN.set(describe_choice(version, why));
+    if keep_default {
+        return;
+    }
     D3D12SDKVersion.store(version, Ordering::Relaxed);
     eprintln!("D3D12 runtime: asking Windows for SDK version {version} ({why})");
 }
@@ -252,8 +269,47 @@ mod tests {
 
     #[test]
     fn agility_runtimes_are_read_by_their_file_version() {
+        assert_eq!(agility_version(&fixed(1, 621)), Some(621));
         assert_eq!(agility_version(&fixed(1, 620)), Some(620));
         assert_eq!(agility_version(&fixed(1, 614)), Some(614));
+    }
+
+    #[test]
+    fn default_sdk_version_is_621_with_620_auto_detect_fallback() {
+        assert_eq!(DEFAULT_SDK_VERSION, 621);
+        assert_eq!(D3D12SDKVersion.load(Ordering::Relaxed), 621);
+        assert_eq!(
+            select_sdk_version(false, Some(Some(621)), || panic!("should not probe OS")),
+            (621, "bundled D3D12\\D3D12Core.dll", true)
+        );
+        assert_eq!(
+            select_sdk_version(false, Some(Some(620)), || panic!("should not probe OS")),
+            (620, "the version of D3D12\\D3D12Core.dll", false)
+        );
+        assert_eq!(
+            select_sdk_version(false, Some(Some(614)), || panic!("should not probe OS")),
+            (614, "the version of D3D12\\D3D12Core.dll", false)
+        );
+    }
+
+    #[test]
+    fn select_sdk_version_honors_larp_agility_zero_and_missing_core() {
+        assert_eq!(
+            select_sdk_version(true, Some(Some(621)), || 4),
+            (4, "LARP_AGILITY=0", false)
+        );
+        assert_eq!(
+            select_sdk_version(true, Some(Some(620)), || 4),
+            (4, "LARP_AGILITY=0", false)
+        );
+        assert_eq!(
+            select_sdk_version(false, None, || 4),
+            (4, "no D3D12\\D3D12Core.dll beside larp.exe", false)
+        );
+        assert_eq!(
+            select_sdk_version(false, Some(None), || 4),
+            (4, "D3D12\\D3D12Core.dll is no Agility SDK runtime", false)
+        );
     }
 
     #[test]

@@ -6923,7 +6923,7 @@ fn edit(plan: &Plan, blocks: &mut Vec<Block>, wave64: bool, vgprs: u16) -> Resul
         let site: &Site = &planned.site;
         let e = find(blocks, site.entry).ok_or("E")?;
         let x = find(blocks, site.exit).ok_or("X")?;
-        if let Some(range) = planned.body.as_ref().filter(|_| !site.opaque_query()) {
+        if let Some(range) = planned.body.as_ref().filter(|_| !site.opaque_query() && !host_no_rt()) {
             for &r in site.roots {
                 replace_load(blocks, r, Source::Const(1), wave64, vgprs)?;
             }
@@ -8740,5 +8740,67 @@ mod tests {
             );
             assert!(val_ok == "OK" || val_ok == "NO_VAL", "{name}: {val_ok}");
         }
+    }
+
+    #[test]
+    fn host_no_rt_collapses_candidate_body_to_query_jump() {
+        let _prev = TEST_HOST_NO_RT.replace(Some(true));
+        let mut s = site(0x1000, &[], Some(BODY), &[]);
+        s.flags = ACCEPT_FIRST_HIT_AND_END_SEARCH;
+        assert!(!s.opaque_query());
+
+        let mk_block = |offset: usize, preds: Vec<usize>, exit: Exit| Block {
+            offset,
+            preds,
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit,
+        };
+        let planned = Planned {
+            ordinal: 0,
+            site: PlannedSite::Dynamic(s),
+            spare: 100,
+            fields: 112,
+            e: 0,
+            x: 2,
+            body: Some(Range {
+                c: (1, 0),
+                j: (1, 0),
+                blocks: vec![false, true, false],
+                waterfall: false,
+            }),
+            vcc: None,
+            waterfall: None,
+        };
+        let plan = Plan {
+            sites: vec![planned],
+            spares: SHARED_SPARES,
+            unrolled: None,
+            auto_lifted: false,
+            proven_waterfall_offsets: BTreeSet::new(),
+        };
+        let mut blocks = vec![
+            mk_block(0x1000, vec![], Exit::Jump(1)),
+            mk_block(0x1100, vec![0], Exit::Jump(2)),
+            mk_block(0x1400, vec![1], Exit::End),
+        ];
+        edit(&plan, &mut blocks, false, 64).expect("host_no_rt edit");
+        let _ = TEST_HOST_NO_RT.replace(_prev);
+
+        // Candidate body block 0x1100 must be dropped completely; entry emits Kind::Query -> X.
+        assert_eq!(blocks.len(), 2, "expected E and X only, got {}", blocks.len());
+        assert_eq!(blocks[0].offset, 0x1000);
+        assert_eq!(blocks[0].exit, Exit::Jump(1));
+        assert_eq!(blocks[1].offset, 0x1400);
+        let has_query = blocks[0]
+            .insts
+            .iter()
+            .filter_map(|inst| Synthetic::of(&inst.machine))
+            .any(|syn| syn.kind == Kind::Query);
+        assert!(has_query, "expected entry synthetic Query in blocks[0]");
+        assert!(blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .all(|inst| Synthetic::of(&inst.machine).is_none_or(|syn| syn.kind != Kind::Candidate)));
     }
 }

@@ -2578,6 +2578,93 @@ pub(crate) fn bind_pso_raw<R>(key: usize, bind: impl FnOnce() -> R) -> R {
     run_with_mode(first_bind_mode(), None, key, bind)
 }
 
+/// `RootType::Other` code matching `larp_shader::emit::USER_PACKED_GROUPS` (`WL3-D1.1` / `NS3-7.3`).
+pub(crate) const USER_PACKED_GROUPS_ROOT: u32 = 0x10d;
+/// Low bits of the `USER_PACKED_GROUPS` root word holding the title's group count along the packed axis.
+pub(crate) const PACKED_GROUPS_COUNT_BITS: u32 = 28;
+/// `USER_PACKED_GROUPS` word executing one title group per host group (identity / fail-closed fallback).
+pub(crate) const PACKED_ONE: u32 = (1 << PACKED_GROUPS_COUNT_BITS) - 1;
+
+/// Decoded `USER_PACKED_GROUPS` root slot and packing shape mirroring
+/// `larp_shader::emit::bitcode::pack::PackedShape`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PackedGroupsBinding {
+    pub(crate) param: u32,
+    pub(crate) dword: u32,
+    /// `log2(groups_per_host_group)` (`1` for `2x`, `2` for `4x`).
+    pub(crate) by: u32,
+    /// Dispatch axis packed (`0..=2`).
+    pub(crate) axis: u32,
+    /// `log2` partner spacing (`0` = contiguous).
+    pub(crate) apart: u32,
+}
+
+impl PackedGroupsBinding {
+    /// Decodes `PackedShape::code()` (`by:4 | axis:2 << 4 | apart:4 << 6`),
+    /// returning `None` for unpacked (`by == 0`) or out-of-range shapes.
+    pub(crate) const fn from_code(param: u32, dword: u32, code: u32) -> Option<Self> {
+        let by = code & 0xF;
+        let axis = (code >> 4) & 0x3;
+        let apart = (code >> 6) & 0xF;
+        if by == 0 || by > 2 || axis > 2 || apart > 15 {
+            None
+        } else {
+            Some(Self { param, dword, by, axis, apart })
+        }
+    }
+
+    /// Title groups packed into one host group (`2` or `4`).
+    #[cfg(test)]
+    pub(crate) const fn factor(self) -> u32 {
+        1u32 << self.by
+    }
+
+    /// Host groups needed for `title_groups` title groups along `self.axis`.
+    pub(crate) const fn host_groups(self, title_groups: u32) -> u32 {
+        let groups = 1u32 << self.by;
+        let block = 1u32 << self.apart;
+        let chunk = groups * block;
+        let full = title_groups / chunk;
+        let rem = title_groups % chunk;
+        full * block + if rem > block { block } else { rem }
+    }
+
+    /// Encodes the `USER_PACKED_GROUPS` root word for `title_groups` title groups.
+    pub(crate) const fn word(self, title_groups: u32) -> u32 {
+        (self.by << PACKED_GROUPS_COUNT_BITS) | (title_groups & PACKED_ONE)
+    }
+}
+
+/// Scales a direct compute dispatch for `binding` (`None` / factor 1 = zero-cost identity no-op).
+/// Fails closed to `(groups, PACKED_ONE)` when any dimension is zero, exceeds `PACKED_ONE`, or
+/// would still exceed the host dispatch limit after packing.
+pub(crate) fn scale_packed_dispatch(
+    binding: Option<PackedGroupsBinding>,
+    groups: [u32; 3],
+    max_x: u32,
+    max_yz: u32,
+) -> ([u32; 3], u32) {
+    let Some(pg) = binding else {
+        return (groups, PACKED_ONE);
+    };
+    if groups[0] == 0 || groups[1] == 0 || groups[2] == 0 {
+        return (groups, PACKED_ONE);
+    }
+    let axis = pg.axis as usize;
+    let title_groups = groups[axis];
+    if title_groups > PACKED_ONE {
+        return (groups, PACKED_ONE);
+    }
+    let host_groups = pg.host_groups(title_groups);
+    let limit = if axis == 0 { max_x } else { max_yz };
+    if host_groups == 0 || host_groups > limit {
+        return (groups, PACKED_ONE);
+    }
+    let mut scaled = groups;
+    scaled[axis] = host_groups;
+    (scaled, pg.word(title_groups))
+}
+
 pub(crate) struct HostPipeline {
     pub(crate) depth_bias: Option<[f32; 3]>,
     _shared_shadow: Option<Arc<ShadowSlot>>,
@@ -2626,6 +2713,9 @@ pub(crate) struct HostPipeline {
     /// Precomputed: for compute pipelines whose shader consumes `USER_GROUP_BASE`,
     /// `(root_param, dword_index)` of the user-data word holding the base group.
     pub(crate) group_base: Option<(u32, u32)>,
+    /// Precomputed: for compute pipelines whose shader consumes `USER_PACKED_GROUPS`
+    /// (`WL3-D1.1` / `NS3-7.3`), decoded root slot and packing shape (`None` = factor 1).
+    pub(crate) packed_groups: Option<PackedGroupsBinding>,
     /// Precomputed static indirect-dispatch bound class for `stages[0]` (eliminates
     /// per-call `&str` binary searches in `State::execute_indirect`).
     pub(crate) indirect_bound: crate::indirect::BoundClass,
@@ -2945,7 +3035,9 @@ impl HostPipeline {
         // On legacy GPUs lacking mesh shaders (`V7-L1`), lower Tier-A `MeshCorner` ONCE
         // up front so root signatures, `Stage` binding plans, and graphics PSOs share
         // the lowered VS's exact `user_data` and root descriptors.
-        let legacy_corner = if legacy_mesh {
+        let force_expanded = legacy_mesh
+            && mesh.is_some_and(|ms| crate::legacy::prefer_expanded(&ms.hash));
+        let legacy_corner = if legacy_mesh && !force_expanded {
             let corner_t0 = super::make::holding_input().then(std::time::Instant::now);
             let resolved = mesh.and_then(|ms| ms_full_corner(ms, cached_only));
             if let Some(t0) = corner_t0 {
@@ -3765,6 +3857,12 @@ impl HostPipeline {
                 let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
                 Some((param, word.index))
             });
+            let packed_groups = stages.first().and_then(|stage| {
+                let (param, _) = stage.user_data?;
+                let tag = larp_shader::RootType::Other(USER_PACKED_GROUPS_ROOT);
+                let word = stage.translated().host.user_data.iter().find(|u| u.root == tag)?;
+                PackedGroupsBinding::from_code(param, word.index, word.dword)
+            });
             let indirect_bound = stages.first().map_or(crate::indirect::BoundClass::Unread, |s| {
                 crate::indirect::BoundClass::classify(s.shader.hash.as_str())
             });
@@ -3846,6 +3944,7 @@ impl HostPipeline {
                 any_uav_writes,
                 simple_draw_eligible: false,
                 group_base,
+                packed_groups,
                 indirect_bound,
                 sr_shift,
                 ff_reads: 0,
@@ -4703,7 +4802,8 @@ impl HostPipeline {
                         root_uavs: ms.host.root_uavs.clone(),
                     };
                     let corner_hr = std::cell::Cell::new(None);
-                    let skip_corner = matches!(first.legacy_corner.get(), Some(None));
+                    let skip_corner =
+                        force_expanded || matches!(first.legacy_corner.get(), Some(None));
                     let built = crate::legacy::build_mesh_pipeline_opts(
                         &req,
                         skip_corner,
@@ -4881,6 +4981,7 @@ impl HostPipeline {
                     any_uav_writes,
                     simple_draw_eligible,
                     group_base: None,
+                    packed_groups: None,
                     indirect_bound: crate::indirect::BoundClass::Unread,
                     sr_shift: SrShift::None,
                     ff_reads,
@@ -5133,6 +5234,7 @@ impl HostPipeline {
                 any_uav_writes,
                 simple_draw_eligible,
                 group_base: None,
+                packed_groups: None,
                 indirect_bound: crate::indirect::BoundClass::Unread,
                 sr_shift: SrShift::None,
                 ff_reads,
@@ -5449,6 +5551,7 @@ impl HostPipeline {
             any_uav_writes,
             simple_draw_eligible,
             group_base: None,
+            packed_groups: None,
             indirect_bound: crate::indirect::BoundClass::Unread,
             sr_shift: SrShift::None,
             ff_reads,
@@ -8758,5 +8861,66 @@ mod graphics_state_tests {
         assert!(dump_bad_pso_to(&dir, &mut seen, &capped_dump).unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packed_groups_scaling_matches_pack_ir_contract() {
+        // factor == 1 (unpacked / `by == 0`) is rejected by `from_code` and stays an identity no-op.
+        assert_eq!(PackedGroupsBinding::from_code(0, 3, 0), None);
+        assert_eq!(PackedGroupsBinding::from_code(0, 3, 3), None);
+        assert_eq!(PackedGroupsBinding::from_code(0, 3, 3 << 4), None);
+        assert_eq!(
+            scale_packed_dispatch(None, [65, 2, 3], 65_535, 65_535),
+            ([65, 2, 3], PACKED_ONE)
+        );
+
+        // factor == 2 (`by == 1`, `axis == 0`, `apart == 0`).
+        let p2 = PackedGroupsBinding::from_code(1, 5, 1).expect("valid 2x shape");
+        assert_eq!((p2.param, p2.dword, p2.factor(), p2.axis, p2.apart), (1, 5, 2, 0, 0));
+        for (gx, want_host) in [(1, 1), (2, 1), (3, 2), (65, 33)] {
+            assert_eq!(
+                scale_packed_dispatch(Some(p2), [gx, 1, 1], 65_535, 65_535),
+                ([want_host, 1, 1], (1 << PACKED_GROUPS_COUNT_BITS) | gx)
+            );
+        }
+
+        // factor == 4 (`by == 2`, `axis == 0`, `apart == 0`).
+        let p4 = PackedGroupsBinding::from_code(2, 7, 2).expect("valid 4x shape");
+        assert_eq!((p4.param, p4.dword, p4.factor(), p4.axis, p4.apart), (2, 7, 4, 0, 0));
+        for (gx, want_host) in [(1, 1), (4, 1), (5, 2), (100, 25)] {
+            assert_eq!(
+                scale_packed_dispatch(Some(p4), [gx, 1, 1], 65_535, 65_535),
+                ([want_host, 1, 1], (2 << PACKED_GROUPS_COUNT_BITS) | gx)
+            );
+        }
+
+        // Strided spacing (`apart == 1`, `block == 2`, `chunk == 4`) matches `pack.rs`.
+        let p2_s1 = PackedGroupsBinding::from_code(0, 0, 1 | (1 << 6)).expect("valid strided shape");
+        assert_eq!(
+            [1, 2, 3, 4, 5].map(|g| p2_s1.host_groups(g)),
+            [1, 2, 2, 2, 3]
+        );
+
+        // Non-X axis (`axis == 1`) scales only Y and enforces `max_yz`.
+        let p2_y = PackedGroupsBinding::from_code(0, 0, 1 | (1 << 4)).expect("valid Y-axis shape");
+        assert_eq!(
+            scale_packed_dispatch(Some(p2_y), [4, 65, 2], 65_535, 65_535),
+            ([4, 33, 2], (1 << PACKED_GROUPS_COUNT_BITS) | 65)
+        );
+        assert_eq!(
+            scale_packed_dispatch(Some(p2_y), [4, 200_000, 1], 1_000_000, 65_535),
+            ([4, 200_000, 1], PACKED_ONE)
+        );
+
+        // Fail-closed guards: zero dim, `> PACKED_ONE`, or still above `max_x`.
+        assert_eq!(scale_packed_dispatch(Some(p2), [0, 1, 1], 65_535, 65_535), ([0, 1, 1], PACKED_ONE));
+        assert_eq!(
+            scale_packed_dispatch(Some(p2), [PACKED_ONE + 1, 1, 1], u32::MAX, 65_535),
+            ([PACKED_ONE + 1, 1, 1], PACKED_ONE)
+        );
+        assert_eq!(
+            scale_packed_dispatch(Some(p2), [200_000, 1, 1], 65_535, 65_535),
+            ([200_000, 1, 1], PACKED_ONE)
+        );
     }
 }

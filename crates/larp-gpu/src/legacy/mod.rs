@@ -322,6 +322,25 @@ pub fn tier_counts() -> (u64, u64) {
     (TIER_A_COUNT.load(Ordering::Relaxed), TIER_B_COUNT.load(Ordering::Relaxed))
 }
 
+/// Direct color `MS_SKIN` shaders verified faster and spotless via batched
+/// Tier-B `ExpandedCs` (`afa8b72f`: -72.7% / -3.47 ms/f, `51143b3b`: -31.0% / -1.40 ms/f,
+/// `GFX` WMEAN -6.65 ms/f / peak -10.00 ms/f on GTX 1080 `CardTimes`, 0 highway tax).
+/// Other `MS_*` whales stay on Tier-A `CornerVs` until Phase-2b resolves indirect
+/// batching and the 6-shader `ExpandedCs` visual defect.
+const DEFAULT_EXPANDED_HASHES: &[&str] = &[
+    "afa8b72f",
+    "51143b3b",
+];
+
+/// Returns `true` when `ms_hash` is routed by default to batched Tier-B `ExpandedCs`
+/// on legacy GPUs (direct color `MS_SKIN` whales with 3.00x vertex reuse).
+#[inline]
+pub(crate) fn prefer_expanded(ms_hash: &str) -> bool {
+    DEFAULT_EXPANDED_HASHES
+        .iter()
+        .any(|prefix| ms_hash.starts_with(prefix))
+}
+
 /// Registers the `larp_shader::emit::legacy` mesh lowering entry point (called once at init).
 pub fn register_mesh_lowering(f: MeshLowerFn) {
     let _ = MESH_LOWER.set(f);
@@ -920,5 +939,15 @@ mod tests {
         .unwrap();
         assert_eq!(corner_calls_skipped, 0, "skip_corner=true must not retry corner lowering");
         assert!(matches!(out_skipped, LoweredMesh::Expanded(_)));
+    }
+
+    #[test]
+    fn default_expanded_hashes_route_verified_skin_whales_only() {
+        assert!(prefer_expanded("afa8b72f7a6e0236"));
+        assert!(prefer_expanded("51143b3b48a006c2"));
+        assert!(!prefer_expanded("ba8d52f4ea1a1bac"));
+        assert!(!prefer_expanded("38ad582f523fd7cf"));
+        assert!(!prefer_expanded("fa746ce8f67dac96"));
+        assert!(!prefer_expanded("4adfa13bea1c556a"));
     }
 }

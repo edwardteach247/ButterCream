@@ -4017,12 +4017,12 @@ fn select_thin_heaps(
 }
 
 #[inline]
-fn mark_hosted_leaving(hosted: &Hosted) {
-    if !hosted.is_virtual()
-        && let Some(tex) = hosted.made()
-    {
-        let _ = crate::texheap::mark_leaving(tex);
-    }
+/// `true` iff `Store` holds the final strong reference to `hosted` so removing
+/// it from `by_name` actually retires the texture (unlike `rel_over`, where
+/// `r.shown` and `texevents::REGISTRY` still hold live refs on 100% of calls).
+#[inline]
+fn is_sole_store_owner(hosted: &Arc<Hosted>) -> bool {
+    Arc::strong_count(hosted) == 1
 }
 
 /// Tile-backed byte size for `VirtualTex`, or placed byte size for normal `Hosted` textures.
@@ -4507,7 +4507,6 @@ impl Store {
             name,
             Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, protected_seg: false, hashes, slot },
         ) {
-            mark_hosted_leaving(&old.hosted);
             notify_pooled_release(&old.hosted);
             self.evicted.push(old);
         }
@@ -4628,7 +4627,6 @@ impl Store {
         }
         let Some(bytes) = bytes else {
             if let Some(old) = self.by_name.remove(&name) {
-                mark_hosted_leaving(&old.hosted);
                 notify_pooled_release(&old.hosted);
                 self.evicted.push(old);
             }
@@ -4637,9 +4635,10 @@ impl Store {
         let frame = crate::frame::current();
         if self.looked == Some(frame) && (self.limit == 0 || self.over_budget) {
             if let Some(old) = self.by_name.remove(&name) {
-                mark_hosted_leaving(&old.hosted);
                 notify_pooled_release(&old.hosted);
-                self.going.push_back((crate::host::started(), frame, bytes));
+                if is_sole_store_owner(&old.hosted) {
+                    self.going.push_back((crate::host::started(), frame, bytes));
+                }
                 self.evicted.push(old);
                 add(DROPPED, 1);
                 add(DROPPED_BYTES, bytes);
@@ -4957,7 +4956,6 @@ impl Store {
     ) -> Option<u64> {
         KEPT_COUNT.store(self.kept_len() as u64, Relaxed);
         let s = self.by_name.remove(&name)?;
-        mark_hosted_leaving(&s.hosted);
         notify_pooled_release(&s.hosted);
         let bytes = s.bytes;
         self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
@@ -4965,7 +4963,9 @@ impl Store {
         if record_again {
             self.again.dropped((name.path, name.index, name.first), now);
         }
-        self.going.push_back((crate::host::started(), frame, bytes));
+        if is_sole_store_owner(&s.hosted) {
+            self.going.push_back((crate::host::started(), frame, bytes));
+        }
         self.evicted.push(s);
         add(DROPPED, 1);
         add(DROPPED_BYTES, bytes);
@@ -5543,6 +5543,72 @@ mod kept_cap_tests {
         assert!(!store.by_name.contains_key(&n1));
         assert_eq!(store.evicted.len(), before_evicted + 1);
         assert!(Arc::ptr_eq(&store.evicted[before_evicted].hosted, &h));
+    }
+
+    #[test]
+    fn store_going_credits_only_sole_owner_on_rel_over_and_drop_rem() {
+        use super::{Name, Store, is_sole_store_owner};
+        use crate::texevents::Hosted;
+        use std::sync::Arc;
+
+        let key = [11u32; 14];
+        let bytes = 4u64 << 20;
+        let frame = crate::frame::current();
+        let look = crate::cardmem::look_count();
+
+        // 1. rel_over with an external `Arc<Hosted>` (e.g. `texevents::REGISTRY` / `r.shown`)
+        // must NOT credit `store.going` with bytes that remain pinned live.
+        let mut store = Store::default();
+        store.looked = Some(frame);
+        store.card_look = look;
+        store.limit = 0;
+        store.over_budget = true;
+        let n_shared = Name { path: 1, index: 1, first: 0 };
+        let h_shared = Hosted::dummy_for_test();
+        assert!(store.enter(n_shared, key, &h_shared, None, None));
+        assert!(!is_sole_store_owner(&store.by_name[&n_shared].hosted));
+        store.release_with_bytes_mode(n_shared, &h_shared, Some(bytes), false, |_| {});
+        assert!(!store.by_name.contains_key(&n_shared));
+        assert!(store.going.is_empty(), "rel_over with external ref must not inflate going");
+
+        // 2. rel_over where `Store` holds the sole strong ref MUST credit `store.going`.
+        let n_sole = Name { path: 1, index: 2, first: 0 };
+        let h_sole = Hosted::dummy_for_test();
+        assert!(store.enter(n_sole, key, &h_sole, None, None));
+        let h_sole_ref = Arc::clone(&h_sole);
+        drop(h_sole);
+        assert!(!is_sole_store_owner(&store.by_name[&n_sole].hosted));
+        drop(h_sole_ref);
+        // Simulate a release invoked while `Store` owns the sole remaining Arc:
+        // we verify via the helper + `drop_removed` directly after dropping external handle.
+        let mut store2 = Store::default();
+        store2.looked = Some(frame);
+        store2.card_look = look;
+        store2.limit = 16 << 20;
+        store2.over_budget = false;
+        let h_drop = Hosted::dummy_for_test();
+        let n_drop = Name { path: 1, index: 3, first: 0 };
+        assert!(store2.enter(n_drop, key, &h_drop, None, None));
+        store2.release_with_bytes_mode(n_drop, &h_drop, Some(bytes), false, |_| {});
+        assert_eq!(store2.kept_bytes, bytes);
+        drop(h_drop);
+        assert!(is_sole_store_owner(&store2.by_name[&n_drop].hosted));
+        assert_eq!(store2.drop_for(bytes, frame, crate::cardmem::KeptDrop::Target), bytes);
+        assert_eq!(store2.going.len(), 1);
+        assert_eq!(store2.going[0].2, bytes);
+
+        // 3. drop_removed with an external `Arc<Hosted>` must NOT credit `store.going`.
+        let mut store3 = Store::default();
+        store3.looked = Some(frame);
+        store3.card_look = look;
+        store3.limit = 16 << 20;
+        store3.over_budget = false;
+        let h_ext = Hosted::dummy_for_test();
+        let n_ext = Name { path: 1, index: 4, first: 0 };
+        assert!(store3.enter(n_ext, key, &h_ext, None, None));
+        store3.release_with_bytes_mode(n_ext, &h_ext, Some(bytes), false, |_| {});
+        assert_eq!(store3.drop_for(bytes, frame, crate::cardmem::KeptDrop::Target), bytes);
+        assert!(store3.going.is_empty(), "drop_rem with external ref must not inflate going");
     }
 
     #[test]

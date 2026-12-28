@@ -46,9 +46,7 @@ mod warm;
 static DEFER_GRAPHICS_WARMUP: AtomicBool = AtomicBool::new(false);
 static OFFLINE_PRECOMPILE: AtomicBool = AtomicBool::new(false);
 /// True once the title leaves the starting menu and begins loading/rendering the
-/// 3D world (`wait_until_all_made` or first world frame). While `false` in Fast
-/// Mode (`LARP_FAST_PLAY=1`), all logical CPUs stay active compiling shaders at
-/// `NORMAL` priority until the user presses Play.
+/// 3D world (`wait_until_all_made` or first world frame).
 static WORLD_ENTERED: AtomicBool = AtomicBool::new(false);
 
 const CURRENT_PIPELINE_CAP: usize = 64;
@@ -734,13 +732,12 @@ fn warm_defer_siblings_enabled() -> bool {
 }
 
 fn should_promote_siblings_in_hold(
-    fast_play: bool,
     keep_siblings: bool,
     has_used_exact: bool,
     used_only: bool,
     defer_siblings: bool,
 ) -> bool {
-    !fast_play && keep_siblings && has_used_exact && !(used_only && defer_siblings)
+    keep_siblings && has_used_exact && !(used_only && defer_siblings)
 }
 
 /// Whether to also prewarm graphics state siblings sharing the exact same
@@ -4748,7 +4745,6 @@ fn queue(p: &Arc<Pending>, _from_title: bool) -> bool {
             keep_eager.contains(p.key()),
             p.culls() || p.lasting(),
             false,
-            false,
             true,
         )
         && defer_gfx_to_bg(p)
@@ -5499,7 +5495,6 @@ fn listed() {
         let select_siblings = keep_used_siblings() && !used_exact.is_empty();
         let defer_siblings = used_only && warm_defer_siblings_enabled();
         let promote_siblings = should_promote_siblings_in_hold(
-            false,
             keep_used_siblings(),
             !used_exact.is_empty(),
             used_only,
@@ -5710,7 +5705,6 @@ fn listed() {
                     false,
                     p.culls() || p.lasting(),
                     offline,
-                    false,
                     holding,
                 );
                 if defer && defer_gfx_to_bg(&p) {
@@ -6842,6 +6836,7 @@ fn progress() {
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(ProgressStage, u64, u64, bool, bool, u64, u64, u64, u64, Option<String>)> = None;
         let mut eta_tracker = BannerEta::new();
+        let mut time_left_est = super::timeleft::TimeLeft::default();
         let mut last = (0u64, Instant::now());
         let mut post_hold_stall_next = POST_HOLD_STALL_FIRST;
         let mut commit_checked_at: Option<Instant> = None;
@@ -7045,6 +7040,7 @@ fn progress() {
                 batch_warmed_from = WARMED_QUEUED.load(Ordering::Relaxed);
                 batch_start = Instant::now();
                 eta_tracker.reset();
+                time_left_est = super::timeleft::TimeLeft::default();
                 last_stage = None;
                 if shown.take().is_some() {
                     crate::overlay::hide_top();
@@ -7062,6 +7058,7 @@ fn progress() {
                 last_stage = Some(stage);
                 batch_start = Instant::now();
                 eta_tracker.reset();
+                time_left_est = super::timeleft::TimeLeft::default();
             }
             let (disp_made, disp_of) = if of == 0 && stuttering {
                 (finished_now, finished_now)
@@ -7080,8 +7077,27 @@ fn progress() {
             }
             let elapsed_secs = batch_start.elapsed().as_secs();
             let waiting_disp = disp_of.saturating_sub(disp_made);
-            let eta = eta_tracker
-                .sample(batch_start.elapsed(), disp_made, waiting_disp, LISTED_QUEUED.load(Ordering::Relaxed))
+            let tl_eta = time_left_est
+                .update(
+                    Instant::now(),
+                    super::timeleft::Queue {
+                        made: disp_made,
+                        of: disp_of,
+                        shaders_made: 0,
+                        shaders_of: 0,
+                    },
+                    4,
+                )
+                .map(super::timeleft::Left::text);
+            let eta = tl_eta
+                .or_else(|| {
+                    eta_tracker.sample(
+                        batch_start.elapsed(),
+                        disp_made,
+                        waiting_disp,
+                        LISTED_QUEUED.load(Ordering::Relaxed),
+                    )
+                })
                 .or_else(|| time_left(disp_made, waiting_disp, batch_start.elapsed()));
             let next_key = (
                 stage,
@@ -7240,8 +7256,8 @@ fn progress_panel(
     let base_count = larp_core::i18n::format("overlay.shaders_progress", &[&made, &of]);
     // Append completion percentage (`35-shadder` `e138276`) when live elapsed timer is active.
     let count = if elapsed_secs.is_some() && of > 0 {
-        let pct = (made.min(of) * 100 / of).min(100);
-        format!("{base_count} ({pct}%)")
+        let pct = super::timeleft::Queue { made: made.min(of), of, shaders_made: 0, shaders_of: 0 }.percent(4);
+        crate::overlay::format_compile_progress(&base_count, pct)
     } else {
         base_count
     };
@@ -11595,15 +11611,14 @@ mod tests {
         assert!(!parse_toggle_default_on(Some("NO")));
 
         // Under LARP_WARM=used_only with defer_siblings=true, siblings are NOT promoted.
-        assert!(!should_promote_siblings_in_hold(false, true, true, true, true));
+        assert!(!should_promote_siblings_in_hold(true, true, true, true));
         // Kill-switch LARP_WARM_DEFER_SIBLINGS=0 restores promotion.
-        assert!(should_promote_siblings_in_hold(false, true, true, true, false));
+        assert!(should_promote_siblings_in_hold(true, true, true, false));
         // LARP_WARM=all preserves promotion.
-        assert!(should_promote_siblings_in_hold(false, true, true, false, true));
-        // Fast-play, keep_siblings=false, or empty used_exact never promote.
-        assert!(!should_promote_siblings_in_hold(true, true, true, false, false));
-        assert!(!should_promote_siblings_in_hold(false, false, true, false, false));
-        assert!(!should_promote_siblings_in_hold(false, true, false, false, false));
+        assert!(should_promote_siblings_in_hold(true, true, false, true));
+        // keep_siblings=false or empty used_exact never promote.
+        assert!(!should_promote_siblings_in_hold(false, true, false, false));
+        assert!(!should_promote_siblings_in_hold(true, false, false, false));
     }
 
     #[test]

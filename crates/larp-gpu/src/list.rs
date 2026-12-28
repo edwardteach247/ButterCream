@@ -1364,27 +1364,51 @@ impl Detached {
         matches!(self.inner, DetachedHost::ResolvedBarriers(_))
     }
 
+    #[inline(always)]
+    pub(crate) fn has_readback_hold(&self) -> bool {
+        match &self.inner {
+            DetachedHost::Barriers(pb) => pb.readback_hold.is_some(),
+            DetachedHost::Pending(p) => p.readback_hold.is_some(),
+            DetachedHost::ResolvedBarriers(rb) => rb.readback_hold.is_some(),
+            DetachedHost::Ready(h) => h.readbacks_held().is_some(),
+        }
+    }
+
     /// Resolves a virtualized barrier-only list into layout/`Touch` metadata
     /// (retained on `Detached`) plus prelude `Batch`es (returned to `Host::submit`)
     /// without opening or closing a native D3D12 list. Returns `None` if a real
     /// `HostList` is needed (caller calls [`Self::materialize_barriers`]).
     #[inline]
-    pub(crate) fn try_resolve_barriers(&mut self) -> Option<Vec<crate::barriers::Batch>> {
+    pub(crate) fn try_resolve_barriers(
+        &mut self,
+    ) -> Option<(Vec<crate::barriers::Batch>, Vec<crate::barriers::PreludeCmd>)> {
         let DetachedHost::Barriers(ref pb) = self.inner else {
             return None;
         };
-        if pb.readback_hold.is_some() {
+        let prof = crate::hitch::enabled();
+        let t0 = prof.then(std::time::Instant::now);
+        let Some((resolved, batches, side_effects)) =
+            crate::barriers::resolve_pending_barriers(&pb.pending)
+        else {
+            if let Some(t) = t0 {
+                crate::barriers::note_virt_try_fail(t.elapsed().as_micros() as u64);
+            }
             return None;
+        };
+        if let Some(t) = t0 {
+            crate::barriers::note_virt_try_ok(t.elapsed().as_micros() as u64);
         }
-        let (resolved, batches) = crate::barriers::resolve_pending_barriers(&pb.pending)?;
         let old = std::mem::replace(
             &mut self.inner,
             DetachedHost::ResolvedBarriers(Box::new(resolved)),
         );
         if let DetachedHost::Barriers(pb) = old {
+            if let DetachedHost::ResolvedBarriers(ref mut rb) = self.inner {
+                rb.readback_hold = pb.readback_hold;
+            }
             keep_pending_barriers(pb.pending);
         }
-        Some(batches)
+        Some((batches, side_effects))
     }
 
     /// Fail-closed materialization of a virtualized barrier-only list into a
@@ -1395,6 +1419,8 @@ impl Detached {
         if !matches!(self.inner, DetachedHost::Barriers(_)) {
             return false;
         }
+        let prof = crate::hitch::enabled();
+        let t0 = prof.then(std::time::Instant::now);
         let Some(fresh) = fresh_list(crate::allocators::DIRECT) else {
             return false;
         };
@@ -1410,6 +1436,9 @@ impl Detached {
             }
         }
         keep_pending_barriers(pb.pending);
+        if let Some(t) = t0 {
+            crate::barriers::note_materialize(t.elapsed().as_micros() as u64);
+        }
         true
     }
 
@@ -8640,10 +8669,11 @@ mod virtual_barrier_tests {
         assert!(lists[1].is_barriers());
 
         // Resolve slot 1 into `ResolvedBarriers` (as `execute_late` does).
-        let batches = lists[1]
+        let (batches, side_effects) = lists[1]
             .try_resolve_barriers()
             .expect("empty PendingBarriers resolves virtually");
         assert!(batches.is_empty());
+        assert!(side_effects.is_empty());
         assert!(!lists[1].is_barriers());
         assert!(lists[1].is_resolved_barriers());
         assert!(lists[1].as_host().is_none());

@@ -1142,7 +1142,7 @@ pub(crate) struct State {
     /// True while bound render/depth targets are halved by `crate::ui_half` (W4A).
     ui_halved: bool,
     /// True after a culling compute shader dispatched on this recording until a
-    /// downstream mesh pass consumes or clears it (`V3-6.3` Work Graphs bridge).
+    /// downstream mesh pass consumes or clears it (`W22A-12(a)` indirect guard).
     cull_chain_dispatched: bool,
     pipeline: usize,
     /// View heap, sampler heap.
@@ -1450,6 +1450,8 @@ pub(crate) struct State {
     /// `V6-E2`: lazily-allocated multi-PSO pre-pass deferred execution queue
     /// (populated only in `LARP_MDEI_PASS_HOIST=prepass` strictly before Draw #0).
     prepass_queue: Option<Box<PrepassMdeiQueue>>,
+    /// Tier-B direct `ExpandedCs` run batcher (`K × Dispatch -> 1 barrier -> K × DrawInstanced`).
+    expanded_batch: Option<Box<ExpandedDirectBatch>>,
     /// Wave D.2: cached `retained_bytes()` refreshed every 16 resets instead of
     /// walking 45+ container fields on all ~200k list resets/capture.
     cached_retained_bytes: usize,
@@ -5661,6 +5663,7 @@ impl State {
             pass_boundary_epoch,
             pass_gather_batch,
             prepass_queue,
+            expanded_batch,
             cached_retained_bytes: _,
             retained_age: _,
             table_reuse,
@@ -5679,6 +5682,10 @@ impl State {
             queue.clear();
         }
         mdei_run.prepass_pending = false;
+        if let Some(batch) = expanded_batch.as_deref_mut() {
+            batch.clear();
+        }
+        mdei_run.expanded_pending = false;
         if mdei_run.active || !mdei_run.draws.is_empty() || !mdei_run.buf_raws.is_empty() {
             mdei_run.clear_for_reuse();
         }
@@ -7068,6 +7075,10 @@ impl State {
             queue.clear();
         }
         self.mdei_run.prepass_pending = false;
+        if let Some(batch) = self.expanded_batch.as_deref_mut() {
+            batch.clear();
+        }
+        self.mdei_run.expanded_pending = false;
         self.bump_draw_state();
     }
 
@@ -7653,6 +7664,10 @@ impl State {
             queue.clear();
         }
         self.mdei_run.prepass_pending = false;
+        if let Some(batch) = self.expanded_batch.as_deref_mut() {
+            batch.clear();
+        }
+        self.mdei_run.expanded_pending = false;
         self.mdei_ff_deferred = 0;
         self.mdei_run.window_vis_latch.clear();
         self.table_slab.clear();
@@ -7838,6 +7853,11 @@ impl State {
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
             return 0;
+        }
+        // Safe default (1 title group per host group) for indirect dispatches
+        // and between direct dispatches (`WL3-D1.1` / `NS3-7.3`).
+        if kind == crate::pipeline::host::USER_PACKED_GROUPS_ROOT {
+            return crate::pipeline::host::PACKED_ONE;
         }
         // Added to the row of every other user-data read on NVIDIA (`USER_ZERO`).
         if kind == USER_ZERO {
@@ -10531,6 +10551,22 @@ impl State {
             // Programs with `USER_GROUP_BASE` split cleanly across `(z, y, x)`
             // via nested `parts()` loops below (`V6-A7`, ref `11-larp-rtx fc6d006a`).
             requested
+        } else if let Some(pg) = p.packed_groups.filter(|_| p.ser.is_none()) {
+            let axis = pg.axis as usize;
+            let axis_limit = if axis == 0 && requested[1] == 1 && requested[2] == 1 {
+                max_1d_x
+            } else {
+                crate::indirect::PART
+            };
+            if requested[axis] <= crate::pipeline::host::PACKED_ONE
+                && pg.host_groups(requested[axis]) <= axis_limit
+            {
+                let mut capped = direct_groups(requested, false, max_1d_x);
+                capped[axis] = requested[axis];
+                capped
+            } else {
+                direct_groups(requested, false, max_1d_x)
+            }
         } else {
             direct_groups(requested, false, max_1d_x)
         };
@@ -10548,13 +10584,10 @@ impl State {
                 crate::barriers::exposure_wait(list, &stage.shader.hash);
             }
         }
-        let cull_chain = (crate::host::workgraphs::ready() || cull_wait_chain_fast())
-            && is_cull_chain_pipeline(p);
+        let cull_chain = cull_wait_chain_fast() && is_cull_chain_pipeline(p);
         if cull_chain {
             self.cull_chain_dispatched = true;
-            if cull_wait_chain_fast() {
-                crate::barriers::cull_chain_wait(list, false);
-            }
+            crate::barriers::cull_chain_wait(list, false);
         }
         let rt_order = crate::rtgather::around_flags(p.rt_gather_primary_far, p.rt_gather_irradiance_far);
         if rt_order.before {
@@ -10618,7 +10651,31 @@ impl State {
                 }
                 // SAFETY: an open list with everything set.
                 _ => {
-                    unsafe { list.list.Dispatch(dx, dy, dz) };
+                    let ([pdx, pdy, pdz], pword) = crate::pipeline::host::scale_packed_dispatch(
+                        p.packed_groups,
+                        [dx, dy, dz],
+                        max_x,
+                        crate::indirect::PART,
+                    );
+                    if let Some(pg) = p.packed_groups
+                        && pword != crate::pipeline::host::PACKED_ONE
+                    {
+                        // SAFETY: an open list with everything set; `pg.param` and `pg.dword`
+                        // are the pipeline's `USER_PACKED_GROUPS` root word. Restore `PACKED_ONE`
+                        // right after dispatch so subsequent indirect dispatches fail closed.
+                        unsafe {
+                            list.list.SetComputeRoot32BitConstant(pg.param, pword, pg.dword);
+                            list.list.Dispatch(pdx, pdy, pdz);
+                            list.list.SetComputeRoot32BitConstant(
+                                pg.param,
+                                crate::pipeline::host::PACKED_ONE,
+                                pg.dword,
+                            );
+                        }
+                        self.sent.forget(true, pg.param);
+                    } else {
+                        unsafe { list.list.Dispatch(dx, dy, dz) };
+                    }
                 }
             }
         }
@@ -11473,7 +11530,12 @@ impl State {
         if groups[0] == 0 || groups[1] == 0 || groups[2] == 0 {
             return;
         }
-        self.flush_mdei(list);
+        if self.mdei_run.active
+            || self.mdei_run.prepass_pending
+            || self.mdei_run.window_vis_latch.is_pending()
+        {
+            self.flush_mdei_cold(list);
+        }
         self.invalidate_last_draw();
         if self.has_any_indirect_cache() {
             self.clear_all_indirect_caches();
@@ -11512,9 +11574,34 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ready = match self.prepare_for(list, false, true) {
-            Prepare::MaskedOut => return,
-            Prepare::Ready(p) => Some(p),
-            Prepare::Dropped => None,
+            Prepare::MaskedOut => {
+                if self.mdei_run.expanded_pending {
+                    self.flush_expanded_direct_cold(list);
+                }
+                return;
+            }
+            Prepare::Ready(p) => {
+                let batchable_exp = matches!(p.mesh_exec, crate::legacy::MeshExec::ExpandedCs(_))
+                    && !p.any_uav_writes
+                    && !p.any_stores
+                    && !list.queries().open();
+                if self.mdei_run.expanded_pending && !batchable_exp {
+                    self.flush_expanded_direct_cold(list);
+                    match self.prepare_for(list, false, true) {
+                        Prepare::MaskedOut => return,
+                        Prepare::Ready(p2) => Some(p2),
+                        Prepare::Dropped => None,
+                    }
+                } else {
+                    Some(p)
+                }
+            }
+            Prepare::Dropped => {
+                if self.mdei_run.expanded_pending {
+                    self.flush_expanded_direct_cold(list);
+                }
+                None
+            }
         };
         let ran = ready.is_some();
         if let Some(p) = ready {
@@ -11557,7 +11644,18 @@ impl State {
                     }
                 }
                 crate::legacy::MeshExec::ExpandedCs(ref pipe) => {
-                    let _ = self.dispatch_expanded_mesh_cold(list, p, pipe, mx);
+                    if !p.any_uav_writes
+                        && !p.any_stores
+                        && mx != 0
+                        && !list.queries().open()
+                    {
+                        let _ = self.enqueue_expanded_direct_cold(list, p, pipe, mx);
+                    } else {
+                        if self.mdei_run.expanded_pending {
+                            self.flush_expanded_direct_cold(list);
+                        }
+                        let _ = self.dispatch_expanded_mesh_cold(list, p, pipe, mx);
+                    }
                     self.v2_bind.invalidate_topology();
                 }
             }
@@ -11577,6 +11675,74 @@ impl State {
         if !ran {
             record_missing_draw_drop(ready.is_none(), self.pipeline);
         }
+    }
+
+    /// Cold batched direct Tier-B `ExpandedCs` enqueue: emits `pipe.cs_pso` expansion
+    /// immediately without `cs_to_vs_global_barrier()`, deferring the pull-VS draw until
+    /// `flush_expanded_direct_cold` (or ring wrap / batch cap / non-`ExpandedCs` op).
+    #[cold]
+    #[inline(never)]
+    fn enqueue_expanded_direct_cold(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        pipe: &crate::legacy::ExpandedMeshPipe,
+        group_count_x: u32,
+    ) -> bool {
+        let Some(ring) = crate::legacy::mesh_expand::ring() else {
+            return false;
+        };
+        if self.mdei_run.expanded_pending
+            && self
+                .expanded_batch
+                .as_deref()
+                .is_some_and(|b| b.list_id != list.id() || b.items.len() >= MAX_EXPANDED_BATCH_DRAWS)
+        {
+            self.flush_expanded_direct_cold(list);
+        }
+        let Some(mut item) = self.snapshot_expanded_gfx_entry(p, pipe.vs_srv_param, group_count_x)
+        else {
+            if self.mdei_run.expanded_pending {
+                self.flush_expanded_direct_cold(list);
+            }
+            return self.dispatch_expanded_mesh_cold(list, p, pipe, group_count_x);
+        };
+        let bytes = u64::from(pipe.record_bytes_per_group).saturating_mul(u64::from(group_count_x));
+        if self.mdei_run.expanded_pending {
+            let fits = list.with_mesh_epoch(ring.half_bytes, |ep| ep.direct_slot_fits(bytes));
+            if !fits {
+                // Drain in-flight queued pull-VS reads before wrapping back to offset 0.
+                self.flush_expanded_direct_cold(list);
+            }
+        }
+        let queued = list.with_mesh_epoch(ring.half_bytes, |epoch| {
+            self.sent.begin(true);
+            crate::legacy::mesh_expand::queue_expanded_mesh_cs_with_epoch(
+                list,
+                pipe,
+                epoch,
+                group_count_x,
+                |list| self.bind_expanded_cs_stage(list, p),
+            )
+        });
+        self.host_roots[1] = 0;
+        self.host_pipeline = 0;
+        self.sent.begin(true);
+        let Some((records_va, verts)) = queued else {
+            if self.mdei_run.expanded_pending {
+                self.flush_expanded_direct_cold(list);
+            }
+            return false;
+        };
+        item.records_va = records_va;
+        item.verts = verts;
+        let batch = self
+            .expanded_batch
+            .get_or_insert_with(|| Box::new(ExpandedDirectBatch::default()));
+        batch.list_id = list.id();
+        batch.items.push(item);
+        self.mdei_run.expanded_pending = true;
+        true
     }
 
     /// Cold Tier-B `ExpandedCs` dispatch: allocates disjoint 256 B record/meta slots
@@ -11712,7 +11878,14 @@ impl State {
                     };
                     if let Some((param, dwords)) = stage.user_data {
                         let dwords_usize = dwords as usize;
-                        let mut vals = vec![0u32; dwords_usize];
+                        let mut stack_vals = [0u32; 64];
+                        let mut heap_vals: Vec<u32>;
+                        let vals: &mut [u32] = if dwords_usize <= stack_vals.len() {
+                            &mut stack_vals[..dwords_usize]
+                        } else {
+                            heap_vals = vec![0u32; dwords_usize];
+                            &mut heap_vals
+                        };
                         let rc = &self.root_constants[0];
                         for u in &t.host.user_data {
                             let val = match u.root {
@@ -16789,80 +16962,6 @@ impl State {
         0
     }
 
-    /// `V3-6.3` / `V4-D3` Work Graphs compute -> mesh culling bridge: when a culling
-    /// compute pass produced 1D indirect mesh launch args on this list and Work
-    /// Graphs are ready, compact/clamp them via `CullMeshBridgeNode` into a scratch
-    /// slot. All cheap readiness, alignment, bounds, and scratch checks happen
-    /// BEFORE `flush_mdei` / `clamp_before`; if `dispatch_cull_mesh_bridge` ever
-    /// records a fallback while `list10` and `ready()` are both true (meaning the
-    /// immutable `CullMeshBridgeNode` entrypoint is absent), the process-wide latch
-    /// disables subsequent attempts so no further `clamp_before` barriers leak.
-    #[cold]
-    #[inline(never)]
-    fn try_workgraph_cull_mesh_bridge(
-        &mut self,
-        list: &HostList,
-        args_buf_raw: *mut std::ffi::c_void,
-        offset: u64,
-        stride: u32,
-        args_left_bytes: u64,
-    ) -> Option<(ID3D12Resource, *mut std::ffi::c_void, u64)> {
-        use crate::host::workgraphs::{self, NodeKind};
-
-        if !should_try_workgraph_cull_mesh_bridge(
-            self.cull_chain_dispatched,
-            1,
-            true,
-            stride,
-            args_left_bytes,
-            workgraphs::ready(),
-            list.list10.is_some(),
-            cull_mesh_bridge_unavailable(),
-        ) {
-            self.cull_chain_dispatched = false;
-            return None;
-        }
-        let (dispatches_before, _, fallbacks_before) = workgraphs::stats_for(NodeKind::CullMeshBridge);
-        if !CULL_MESH_BRIDGE_SUCCEEDED.load(Ordering::Relaxed) && dispatches_before == 0 && fallbacks_before > 0 {
-            CULL_MESH_BRIDGE_UNAVAILABLE.store(true, Ordering::Relaxed);
-            self.cull_chain_dispatched = false;
-            return None;
-        }
-        // SAFETY: `args_buf_raw` is kept alive on `list` for the whole recording.
-        let src = unsafe { ID3D12Resource::from_raw_borrowed(&args_buf_raw) }?;
-        let src_gpu = unsafe { src.GetGPUVirtualAddress() }.checked_add(offset)?;
-        if !src_gpu.is_multiple_of(4) {
-            self.cull_chain_dispatched = false;
-            return None;
-        }
-        let (dst, dst_at) = list.indirect_slot(12)?;
-        let dst_gpu = unsafe { dst.GetGPUVirtualAddress() }.checked_add(dst_at)?;
-        // Flush any open MDEI batch before `clamp_before` / `DispatchGraph` alters compute state.
-        self.flush_mdei(list);
-        crate::barriers::clamp_before(list, src, None);
-        if !workgraphs::dispatch_cull_mesh_bridge(list, 0, src_gpu, dst_gpu, 0, 0, true) {
-            let (_, _, fallbacks_after) = workgraphs::stats_for(NodeKind::CullMeshBridge);
-            if fallbacks_after > fallbacks_before {
-                CULL_MESH_BRIDGE_UNAVAILABLE.store(true, Ordering::Relaxed);
-            }
-            self.cull_chain_dispatched = false;
-            return None;
-        }
-        if workgraphs::mesh_nodes_ready() {
-            once!(
-                "workgraphs: Tier 1.1 mesh nodes ready; direct CullMeshDrawDispatch awaits title meshlet/VB/IB bindings (using CullMeshBridge)"
-            );
-        }
-        if !CULL_MESH_BRIDGE_SUCCEEDED.load(Ordering::Relaxed) {
-            CULL_MESH_BRIDGE_SUCCEEDED.store(true, Ordering::Relaxed);
-        }
-        list.note_compute_stage();
-        crate::barriers::clamp_after(list, &dst);
-        self.cull_chain_dispatched = false;
-        let dst_raw = dst.as_raw();
-        Some((dst, dst_raw, dst_at))
-    }
-
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -19493,53 +19592,6 @@ fn note_indirect_ser_fallback_cold(
             );
         }
     }
-}
-
-/// Process-wide latches for `CullMeshBridgeNode` availability (`V4-D3`).
-static CULL_MESH_BRIDGE_UNAVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static CULL_MESH_BRIDGE_SUCCEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-#[inline(always)]
-fn cull_mesh_bridge_unavailable() -> bool {
-    CULL_MESH_BRIDGE_UNAVAILABLE.load(Ordering::Relaxed)
-}
-
-/// Pure eligibility gate for `State::try_workgraph_cull_mesh_bridge` (`V4-D3`).
-#[inline]
-#[allow(clippy::too_many_arguments)]
-const fn should_try_workgraph_cull_mesh_bridge(
-    cull_chain_dispatched: bool,
-    max: u32,
-    count_is_none: bool,
-    stride: u32,
-    args_left_bytes: u64,
-    workgraphs_ready: bool,
-    has_list10: bool,
-    unavailable: bool,
-) -> bool {
-    cull_chain_dispatched
-        && max == 1
-        && count_is_none
-        && stride == 12
-        && args_left_bytes >= 12
-        && workgraphs_ready
-        && has_list10
-        && !unavailable
-}
-
-/// Pure eligibility gate for future Tier 1.1 `CullMeshDraw` Work Graph dispatch (`V6-B3` / `V7-A5`).
-/// Dead `State::try_workgraph_cull_mesh_draw` stub was removed until a live raw-buffer meshlet
-/// decoder (Agility SDK 1.621+ / meshlet-table VA producer) feeds `CullMeshDrawDispatch`.
-#[cfg(test)]
-#[inline]
-const fn should_try_workgraph_cull_mesh_draw(
-    mesh_nodes_ready: bool,
-    has_list10: bool,
-    vertices_gpu: u64,
-    indices_gpu: u64,
-    meshlet_count: u32,
-) -> bool {
-    mesh_nodes_ready && has_list10 && vertices_gpu != 0 && indices_gpu != 0 && meshlet_count != 0
 }
 
 /// True when a local-light shadow tracer must bypass `stage_bind_cache` to

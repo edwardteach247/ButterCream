@@ -175,16 +175,29 @@ pub struct TierBStats {
     pub indirect_draws: u64,
     pub barriers_saved: u64,
     pub wraps: u64,
+    pub direct_batches: u64,
+    pub direct_batched_draws: u64,
+    pub direct_cs_to_vs_saved: u64,
 }
 
 static TIER_B_DRAWS: AtomicU64 = AtomicU64::new(0);
 static TIER_B_INDIRECT_DRAWS: AtomicU64 = AtomicU64::new(0);
 static TIER_B_BARRIERS_SAVED: AtomicU64 = AtomicU64::new(0);
 static TIER_B_WRAPS: AtomicU64 = AtomicU64::new(0);
+static TIER_B_DIRECT_BATCHES: AtomicU64 = AtomicU64::new(0);
+static TIER_B_DIRECT_BATCHED_DRAWS: AtomicU64 = AtomicU64::new(0);
+static TIER_B_DIRECT_CS_TO_VS_SAVED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn note_tier_b_direct_batch(draws: u64, saved_cs_to_vs: u64) {
+    TIER_B_DIRECT_BATCHES.fetch_add(1, Ordering::Relaxed);
+    TIER_B_DIRECT_BATCHED_DRAWS.fetch_add(draws, Ordering::Relaxed);
+    TIER_B_DIRECT_CS_TO_VS_SAVED.fetch_add(saved_cs_to_vs, Ordering::Relaxed);
+}
 
 #[inline]
 pub(crate) fn note_tier_b_draw(indirect: bool, saved_reuse_barrier: bool, wrapped: bool) {
-    TIER_B_DRAWS.fetch_add(1, Ordering::Relaxed);
+    let draws = TIER_B_DRAWS.fetch_add(1, Ordering::Relaxed) + 1;
     if indirect {
         TIER_B_INDIRECT_DRAWS.fetch_add(1, Ordering::Relaxed);
     }
@@ -193,6 +206,22 @@ pub(crate) fn note_tier_b_draw(indirect: bool, saved_reuse_barrier: bool, wrappe
     }
     if wrapped {
         TIER_B_WRAPS.fetch_add(1, Ordering::Relaxed);
+    }
+    if draws.is_multiple_of(50_000) {
+        let s = tier_b_stats();
+        let (ta, tb) = crate::legacy::tier_counts();
+        tracing::info!(
+            tier_a_built = ta,
+            tier_b_built = tb,
+            draws = s.draws,
+            indirect = s.indirect_draws,
+            barriers_saved = s.barriers_saved,
+            wraps = s.wraps,
+            direct_batches = s.direct_batches,
+            direct_batched_draws = s.direct_batched_draws,
+            direct_cs_to_vs_saved = s.direct_cs_to_vs_saved,
+            "legacy Tier-B ExpandedCs stats"
+        );
     }
 }
 
@@ -204,6 +233,9 @@ pub fn tier_b_stats() -> TierBStats {
         indirect_draws: TIER_B_INDIRECT_DRAWS.load(Ordering::Relaxed),
         barriers_saved: TIER_B_BARRIERS_SAVED.load(Ordering::Relaxed),
         wraps: TIER_B_WRAPS.load(Ordering::Relaxed),
+        direct_batches: TIER_B_DIRECT_BATCHES.load(Ordering::Relaxed),
+        direct_batched_draws: TIER_B_DIRECT_BATCHED_DRAWS.load(Ordering::Relaxed),
+        direct_cs_to_vs_saved: TIER_B_DIRECT_CS_TO_VS_SAVED.load(Ordering::Relaxed),
     }
 }
 
@@ -311,6 +343,24 @@ impl MeshListEpoch {
         let off = self.meta_cursor;
         self.meta_cursor = next;
         Some(off)
+    }
+
+    /// Returns `true` iff a direct draw of `bytes` fits in the current ring half
+    /// WITHOUT wrapping over offset `0` (so a pending batched `ExpandedCs` run can
+    /// safely dispatch into disjoint memory before a single shared `cs_to_vs` barrier).
+    #[inline]
+    pub fn direct_slot_fits(&self, bytes: u64) -> bool {
+        let aligned_len = bytes.max(INDIRECT_CMD_ALIGN).next_multiple_of(INDIRECT_CMD_ALIGN);
+        aligned_len <= self.record_cap
+            && META_SLOT_BYTES <= self.meta_cap
+            && self
+                .record_cursor
+                .checked_add(aligned_len)
+                .is_some_and(|next| next <= self.record_cap)
+            && self
+                .meta_cursor
+                .checked_add(META_SLOT_BYTES)
+                .is_some_and(|next| next <= self.meta_cap)
     }
 
     /// Reserves a disjoint 256 B record slice and 16 B meta slot for a direct Tier-B draw.
@@ -553,6 +603,47 @@ pub(crate) fn dispatch_expanded_mesh_with_epoch(
     true
 }
 
+/// Queues the compute expansion phase of a direct Tier-B `ExpandedCs` draw into a
+/// caller-owned batch without emitting `cs_to_vs_global_barrier()` or the pull-VS draw.
+///
+/// The caller MUST flush any prior pending batch before calling this if
+/// `!epoch.direct_slot_fits(record_bytes_per_group * group_count_x)` so wrapping to
+/// offset `0` never overwrites an in-flight queued draw's record slice.
+/// Returns `Some((records_va, verts))` on success, or `None` if allocation or binding fails.
+pub(crate) fn queue_expanded_mesh_cs_with_epoch(
+    list: &HostList,
+    pipe: &ExpandedMeshPipe,
+    epoch: &mut MeshListEpoch,
+    group_count_x: u32,
+    bind_cs_stage: impl FnOnce(&HostList) -> bool,
+) -> Option<(u64, u32)> {
+    if group_count_x == 0 || pipe.max_primitives == 0 {
+        return None;
+    }
+    let ring = ring()?;
+    let bytes = u64::from(pipe.record_bytes_per_group).saturating_mul(u64::from(group_count_x));
+    let slot = epoch.alloc_direct_slot(bytes)?;
+    let half = epoch.active_half();
+    let records_va = ring.records_gpu[half] + slot.rec_off;
+    let meta_va = ring.meta_gpu[half] + slot.meta_off;
+    let verts = pipe.max_primitives.saturating_mul(3);
+    let mut rec = crate::host::cmd_sink::ListRecorder::new(list);
+    if slot.needs_reuse_barrier {
+        rec.global_barrier(vs_to_cs_reuse_barrier());
+    }
+    rec.set_compute_root_signature(&pipe.cs_root);
+    rec.set_pipeline_state(&pipe.cs_pso);
+    if !bind_cs_stage(list) {
+        return None;
+    }
+    rec.refresh();
+    rec.set_compute_root_uav(pipe.cs_records_param, records_va);
+    rec.set_compute_root_uav(pipe.cs_meta_param, meta_va);
+    rec.dispatch(group_count_x, 1, 1);
+    note_tier_b_draw(false, !slot.needs_reuse_barrier, slot.wrapped);
+    Some((records_va, verts))
+}
+
 /// Indirect Tier-B fallback (`GH #36`): clamps `[gx, gy, gz]` (and optional `count_buf`)
 /// on the GPU to `max_groups = ring.half_bytes / aligned_rec_bytes`, fuses `clamp_after`
 /// and `vs_to_cs_reuse_barrier` into a single `list7.Barrier(&[buf, global])` call
@@ -791,6 +882,26 @@ mod tests {
         assert_eq!(after.indirect_draws, before.indirect_draws + 1);
         assert_eq!(after.barriers_saved, before.barriers_saved + 1);
         assert_eq!(after.wraps, before.wraps + 1);
+    }
+
+    #[test]
+    fn direct_slot_fits_guards_wrap_and_batch_counters_accumulate() {
+        let mut ep = MeshListEpoch::new(1024);
+        ep.reset(0);
+        assert!(ep.direct_slot_fits(512));
+        let _ = ep.alloc_direct_slot(512).expect("first 512B");
+        assert!(ep.direct_slot_fits(512));
+        assert!(!ep.direct_slot_fits(513), "would wrap over offset 0 and clobber in-flight batch");
+        assert!(!ep.direct_slot_fits(2048), "exceeds ring half");
+        let _ = ep.alloc_direct_slot(512).expect("second 512B fills half");
+        assert!(!ep.direct_slot_fits(1), "ring half full -> caller must flush before wrap");
+
+        let before = tier_b_stats();
+        note_tier_b_direct_batch(5, 4);
+        let after = tier_b_stats();
+        assert_eq!(after.direct_batches, before.direct_batches + 1);
+        assert_eq!(after.direct_batched_draws, before.direct_batched_draws + 5);
+        assert_eq!(after.direct_cs_to_vs_saved, before.direct_cs_to_vs_saved + 4);
     }
 
     #[test]

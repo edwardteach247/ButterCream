@@ -886,7 +886,6 @@ pub fn sdr_fallback_from_pq() -> bool {
 /// When a borderless HDR10 window is dragged onto an SDR monitor (or Windows HDR toggles off),
 /// switches the swap chain to `G22_NONE_P709`, clears HDR10 metadata, and enables PQ→BT.709 SDR
 /// fallback until HDR returns. Zero `.dxil`, zero `isfinite()`.
-#[allow(dead_code)]
 pub(crate) fn poll_swap_chain_output(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT, now_ms: u64) -> bool {
     if !hdr_enabled() {
         return false;

@@ -28,8 +28,7 @@ pub use bary::{
     synthesize_triangle_inputs_gs, vertex_copy_name,
 };
 pub use mesh_corner::{
-    CornerMesh, CornerOutputFilter, corner_filter_for_ps, is_corner_eligible,
-    is_corner_eligible_container, translate_corner_mesh, translate_corner_mesh_filtered,
+    CornerMesh, is_corner_eligible, is_corner_eligible_container, translate_corner_mesh,
 };
 pub use mesh_expand::{
     ExpandedMesh, ExpandedMeshLayout, LEGACY_MESH_SPACE, SLOT_MESH_META, SLOT_MESH_RECORDS,
@@ -228,17 +227,16 @@ pub fn with_config<R>(cfg: LegacyShaderConfig, f: impl FnOnce() -> R) -> R {
 /// for all other output elements/columns into `block` (does not terminate `block`).
 /// Never emits QNAN.
 ///
-/// Also closes `SkipExports` UB (`c8de6dc0`): any `(id, col)` declared in `s.outputs`
-/// that has zero live `storeOutput` writes anywhere in the module (e.g. generic `OSG1`
-/// elements retained for strict `VS.OSG1 ⊇ PS.ISG1` linkage while Pass-B computation
-/// was pruned) gets a constant-zero `storeOutput` emitted into every live `Term::Ret`
-/// block (`b != block`) so no declared `OSG1` output is left unwritten on live vertices.
+/// Also closes unwritten-output UB (`c8de6dc0`): any `(id, col)` declared in `s.outputs`
+/// that has zero live `storeOutput` writes anywhere in the module gets a constant-zero
+/// `storeOutput` emitted into every live `Term::Ret` block (`b != block`) so no declared
+/// `OSG1` output is left unwritten on live vertices.
 pub(crate) fn emit_culled_outputs(s: &mut Shader, block: usize) {
     let f_zero = s.m.f32(0);
     let i_zero = s.m.i32(0);
     let cull_pos = CULL_POS_BITS.map(|bits| s.m.f32(bits));
 
-    // Close `SkipExports` UB on live vertices before writing `block` (`emit_degenerate`):
+    // Close unwritten-output UB on live vertices before writing `block` (`emit_degenerate`):
     // emit constant zero `storeOutput` in every live `Term::Ret` block for any declared
     // `(id, col)` that currently has zero `storeOutput` writes in `s.m`.
     let live_ret_blocks: Vec<usize> = (0..s.m.block_count())

@@ -1415,28 +1415,10 @@ pub(super) fn trigger_rumble_enabled() -> bool {
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
-    if mouse::mnk_enabled() {
-        return mouse::mnk_pad(keys);
+    if !mouse::mnk_enabled() {
+        return PadState::default();
     }
-    let on = |vk: u8| {
-        if keys.iter().any(|k| k.virtual_key == vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
-    PadState {
-        buttons: FALLBACK_BUTTONS
-            .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
-            .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
-    }
+    mouse::mnk_pad(keys)
 }
 
 /// Whether all host pads are joined into one always-connected virtual gamepad
@@ -1716,16 +1698,11 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
         larp_gpu::overlay::perf::toggle_advisor();
     }
 
-    // F6 DLSS 5 Neural Rendering live toggle (BYO LARP_NR if loaded, else eligible official Feature 18)
-    let nr_loaded = larp_gpu::nr::is_loaded();
-    let dlss_nr_eligible = !nr_loaded && larp_gpu::dlssnr::is_eligible();
-    let f6 = (nr_loaded || dlss_nr_eligible) && has(F6);
+    // F6 DLSS 5 Neural Rendering live toggle (eligible official signed Feature 18)
+    let dlss_nr_eligible = larp_gpu::dlssnr::is_eligible();
+    let f6 = dlss_nr_eligible && has(F6);
     if F6_HELD.swap(f6, Ordering::Relaxed) != f6 && f6 {
-        if nr_loaded {
-            larp_gpu::nr::toggle_live();
-        } else {
-            larp_gpu::dlssnr::toggle_live();
-        }
+        larp_gpu::dlssnr::toggle_live();
     }
 
     // F12 file screenshot (.png + HDR .jxr); skip Ctrl+F12 (reserved for bug_bundle)
@@ -1808,7 +1785,7 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
         !matches!(k.virtual_key, F12)
             && k.virtual_key != panel_vk
             && !(k.virtual_key == F2 && (shift || !panel_owns_f2))
-            && !((nr_loaded || dlss_nr_eligible) && k.virtual_key == F6)
+            && !(dlss_nr_eligible && k.virtual_key == F6)
             && !(clip && k.virtual_key == KEY_2)
             && !(spot && k.virtual_key == KEY_3)
             && !(profile_take && k.virtual_key == F11)
@@ -2218,6 +2195,8 @@ struct State {
     drop_pause: drop_pause::DropPause,
     takeover: takeover::Takeover,
     view_chords: [ViewChord; PADS],
+    view_tap_hold: [XboxViewTapHold; PADS],
+    view_tap_pulse: [(u32, u64); PADS],
     pad_pressure: [mouse::PadPressure; PADS],
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
@@ -2320,6 +2299,8 @@ impl Hub {
                 drop_pause: Default::default(),
                 takeover: Default::default(),
                 view_chords: [ViewChord::default(); PADS],
+                view_tap_hold: [XboxViewTapHold::default(); PADS],
+                view_tap_pulse: [(0, 0); PADS],
                 pad_pressure: Default::default(),
                 taps: Default::default(),
                 slots: Default::default(),
@@ -2627,10 +2608,31 @@ impl State {
             keys.clear();
         } else {
             let mut trigger_viper = false;
+            let now_ms = now / 1000;
+            let tap_hold_on = xbox_view_tap_hold_enabled();
             for (slot, pad) in pads.iter_mut().enumerate() {
                 match pad {
                     Some(p) => {
                         *p = self.pad_pressure[slot].apply(*p, pressure_mode, false);
+                        if tap_hold_on {
+                            let (emit_view, emit_menu) =
+                                self.view_tap_hold[slot].step((p.buttons & VIEW) != 0, now_ms);
+                            p.buttons &= !VIEW;
+                            if emit_view {
+                                self.view_tap_pulse[slot] = (VIEW, now_ms.saturating_add(60));
+                            } else if emit_menu {
+                                self.view_tap_pulse[slot] = (MENU, now_ms.saturating_add(60));
+                            }
+                            let (pulse_bit, until_ms) = self.view_tap_pulse[slot];
+                            if pulse_bit != 0 && now_ms < until_ms {
+                                p.buttons |= pulse_bit;
+                            } else if pulse_bit != 0 {
+                                self.view_tap_pulse[slot] = (0, 0);
+                            }
+                        } else {
+                            self.view_tap_hold[slot] = XboxViewTapHold::default();
+                            self.view_tap_pulse[slot] = (0, 0);
+                        }
                         if pad_chord {
                             // Hold standalone View (and Menu when VIper owns View+Menu)
                             // 100 ms so `LB+RB+View` (F10) and `Start+Select` (VIper)
@@ -2646,6 +2648,8 @@ impl State {
                     None => {
                         self.pad_pressure[slot] = mouse::PadPressure::default();
                         self.view_chords[slot] = ViewChord::default();
+                        self.view_tap_hold[slot] = XboxViewTapHold::default();
+                        self.view_tap_pulse[slot] = (0, 0);
                     }
                 }
             }
@@ -2718,7 +2722,12 @@ impl State {
                 let pad = pad.map(|p| with_keys(p, &keys));
                 self.update(hub, devices, slot, pad.map(Value::Pad), now, &mut events);
             }
-            self.update(hub, devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+            let title_keys = if mouse::mnk_enabled() || truekeys || native_active {
+                keys
+            } else {
+                Vec::new()
+            };
+            self.update(hub, devices, KEYBOARD, Some(Value::Keys(title_keys)), now, &mut events);
             // Advance 2-epoch RCU retirement when the previous epoch has zero active readers.
             let cur_ep = (hub.latest_epoch.load(Ordering::Relaxed) & 1) as usize;
             let prev_ep = cur_ep ^ 1;
@@ -2731,7 +2740,12 @@ impl State {
             }
             return (events, zero_slots);
         }
-        self.update(hub, devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        let title_keys = if mouse::mnk_enabled() || truekeys || native_active {
+            keys
+        } else {
+            Vec::new()
+        };
+        self.update(hub, devices, KEYBOARD, Some(Value::Keys(title_keys)), now, &mut events);
         // Advance 2-epoch RCU retirement when the previous epoch has zero active readers.
         let cur_ep = (hub.latest_epoch.load(Ordering::Relaxed) & 1) as usize;
         let prev_ep = cur_ep ^ 1;
