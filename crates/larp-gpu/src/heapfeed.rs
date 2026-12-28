@@ -634,6 +634,31 @@ pub fn turns_init(
 
 struct ContiguousCardSink<'a>(&'a space::ContiguousWindow);
 
+/// Pure env parser for `LARP_DIRECT_LASTING_DIFF` (default ON; `0`/`off`/`false`/`no` disables).
+#[inline]
+fn parse_direct_lasting_diff(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Burn-in kill-switch (`LARP_DIRECT_LASTING_DIFF=0`) restoring blind full
+/// `GPU_UPLOAD` ReBAR copies for `>= 8 MiB` `LASTING` `WriteBack`s on flat
+/// `LARP_FED_HEAP_DIRECT=1` (default ON).
+fn direct_lasting_diff_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_DIRECT_LASTING_DIFF").ok();
+        let on = parse_direct_lasting_diff(raw.as_deref());
+        tracing::info!(
+            on,
+            "heapfeed: lasting_diff wired into flat direct GPU_UPLOAD WriteBack (LARP_DIRECT_LASTING_DIFF=0 restores full BAR1 copy)"
+        );
+        on
+    })
+}
+
 /// Burn-in kill-switch (`LARP_CONTIGUOUS_LASTING_DIFF=0`) restoring full
 /// `whole_copy()` of `LASTING` inside `ContiguousCardSink::copy_whole_lasting`
 /// (`NS3-2.1`, default ON).
@@ -3728,6 +3753,54 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         return;
     }
+    if event == Event::WriteBack
+        && to - from >= lasting_diff::MIN_BYTES
+        && direct_lasting_diff_enabled()
+        && outside_cards_own_envelope(from, to)
+        && FRAME_HEAPS.classify_fallback_domains(from, to, event) == COPY_MASK_OTHER
+        && let Some((guard, plan)) = lasting_diff::acquire_and_diff(from, to)
+    {
+        if plan.spans.is_empty() {
+            lasting_diff::commit_plan(plan);
+            drop(guard);
+            return;
+        }
+        if lockless_direct_enabled() {
+            let my_slot = space::current_tls_epoch_slot();
+            let epoch = DIRECT_TLS_EPOCHS.guard_dekker(my_slot);
+            let fh_target = COPY_FENCES.frame_heap_fence.load(Ordering::Acquire);
+            let other_target = COPY_FENCES.other_fence.load(Ordering::Acquire);
+            if (fh_target | other_target) == 0 && !crate::queue::ahead::is_outstanding() {
+                for &(sa, sb) in &plan.spans {
+                    dispatch_direct_write(start, direct, sa, sb, event, true, false);
+                }
+                flush_wc();
+                let commit_ok = outside_cards_own_envelope(from, to);
+                drop(epoch);
+                if commit_ok {
+                    lasting_diff::commit_plan(plan);
+                } else {
+                    drop(plan);
+                    lasting_diff::invalidate_overlap(from, to);
+                }
+                drop(guard);
+                return;
+            }
+            drop(epoch);
+        }
+        written_fallback_with_diff(
+            address,
+            end,
+            len,
+            start,
+            stop,
+            direct,
+            event,
+            Some(guard),
+            Some(plan),
+        );
+        return;
+    }
     lasting_diff::invalidate_overlap(from, to);
     // Reserve `prefetchnta` for `>= 4096 B` single-pass streaming transfers;
     // use `prefetcht0` for `256..4096 B` shared frame-heap lines so reusable
@@ -5281,10 +5354,30 @@ mod lasting_diff {
 #[cold]
 #[inline(never)]
 fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: usize, direct: usize, event: Event) {
+    written_fallback_with_diff(address, end, len, start, stop, direct, event, None, None);
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn written_fallback_with_diff(
+    address: usize,
+    end: usize,
+    len: usize,
+    start: usize,
+    stop: usize,
+    direct: usize,
+    event: Event,
+    mut lasting_guard: Option<std::sync::MutexGuard<'static, ()>>,
+    mut pending_diff: Option<lasting_diff::DiffPlan>,
+) {
     let has_direct = direct != 0;
-    let mut lasting_guard = None;
-    let mut pending_diff: Option<lasting_diff::DiffPlan> = None;
-    if !has_direct && event == Event::WriteBack && len >= lasting_diff::MIN_BYTES && stop != 0 {
+    if pending_diff.is_none()
+        && !has_direct
+        && event == Event::WriteBack
+        && len >= lasting_diff::MIN_BYTES
+        && stop != 0
+    {
         let cfrom = address.max(start);
         let cto = end.min(stop);
         // Never shadow dynamic Frame Heaps (`FH1`/`FH2`, variable `to` every frame).
@@ -7468,6 +7561,12 @@ mod tests {
         assert!(!parse_lockless_direct(Some("FALSE")));
         assert!(!parse_lockless_direct(Some(" off ")));
         assert!(!parse_lockless_direct(Some("No")));
+        assert!(parse_direct_lasting_diff(None));
+        assert!(parse_direct_lasting_diff(Some("1")));
+        assert!(!parse_direct_lasting_diff(Some("0")));
+        assert!(!parse_direct_lasting_diff(Some(" off ")));
+        assert!(!parse_direct_lasting_diff(Some("false")));
+        assert!(!parse_direct_lasting_diff(Some("No")));
     }
 
     #[test]
