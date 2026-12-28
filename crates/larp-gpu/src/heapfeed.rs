@@ -3934,6 +3934,7 @@ mod lasting_diff {
         tick: u64,
         slots: [Option<Slot>; SLOTS],
         in_flight: Option<InFlight>,
+        dirty_bits: Vec<u64>,
         logged_ranges: [(usize, usize); MAX_LOGGED_RANGES],
         logged_count: usize,
     }
@@ -3944,6 +3945,7 @@ mod lasting_diff {
                 tick: 0,
                 slots: [const { None }; SLOTS],
                 in_flight: None,
+                dirty_bits: Vec::new(),
                 logged_ranges: [(0, 0); MAX_LOGGED_RANGES],
                 logged_count: 0,
             }
@@ -4417,7 +4419,6 @@ mod lasting_diff {
             return None;
         }
         let collapse_at = (len / 4) * 3;
-        let mut read_ns = 0u64;
         let mut tmp = AlignedChunk([0u8; CHUNK_BYTES]);
         let mut spans: Vec<(usize, usize)> = Vec::new();
         let mut line_updates: Vec<(usize, [u8; LINE_BYTES])> = Vec::new();
@@ -4451,7 +4452,8 @@ mod lasting_diff {
                 dirty_bytes += run_bytes;
                 if dirty_bytes > collapse_at {
                     let diff_us = t0.elapsed().as_micros() as u64;
-                    let read_us = read_ns / 1000;
+                    let cmp_us = cmp_ns / 1000;
+                    let read_us = diff_us.saturating_sub(cmp_us);
                     return Some(DiffPlan {
                         spans: vec![(from, to)],
                         full_seed: None,
@@ -4463,7 +4465,7 @@ mod lasting_diff {
                         dirty_bytes,
                         diff_us,
                         read_us,
-                        cmp_us: cmp_ns / 1000,
+                        cmp_us,
                         from,
                         to,
                         collapsed: true,
@@ -4473,11 +4475,9 @@ mod lasting_diff {
                 }
                 let run_off = (w * 64 + start_bit) * LINE_BYTES;
                 let dst = &mut tmp.0[..run_bytes];
-                let tr = std::time::Instant::now();
                 if !read_chunk(from + run_off, dst) {
                     return None;
                 }
-                read_ns = read_ns.saturating_add(tr.elapsed().as_nanos() as u64);
                 push_merged_span(&mut spans, from + run_off, from + run_off + run_bytes);
                 if line_updates.is_empty() {
                     line_updates.reserve(64);
@@ -4496,17 +4496,16 @@ mod lasting_diff {
         if rem_start < len {
             let tail_len = len - rem_start;
             let mut tail = [0u8; LINE_BYTES];
-            let tr = std::time::Instant::now();
             if !read_chunk(from + rem_start, &mut tail[..tail_len]) {
                 return None;
             }
-            read_ns = read_ns.saturating_add(tr.elapsed().as_nanos() as u64);
             let forced_tail = is_page_forced(forced_pages, rem_start / PAGE_BYTES);
             if forced_tail || &tail[..tail_len] != &shadow[rem_start..len] {
                 dirty_bytes += tail_len;
                 if dirty_bytes > collapse_at {
                     let diff_us = t0.elapsed().as_micros() as u64;
-                    let read_us = read_ns / 1000;
+                    let cmp_us = cmp_ns / 1000;
+                    let read_us = diff_us.saturating_sub(cmp_us);
                     return Some(DiffPlan {
                         spans: vec![(from, to)],
                         full_seed: None,
@@ -4518,7 +4517,7 @@ mod lasting_diff {
                         dirty_bytes,
                         diff_us,
                         read_us,
-                        cmp_us: cmp_ns / 1000,
+                        cmp_us,
                         from,
                         to,
                         collapsed: true,
@@ -4533,7 +4532,8 @@ mod lasting_diff {
 
         let sent_bytes: usize = spans.iter().map(|&(a, b)| b - a).sum();
         let diff_us = t0.elapsed().as_micros() as u64;
-        let read_us = read_ns / 1000;
+        let cmp_us = cmp_ns / 1000;
+        let read_us = diff_us.saturating_sub(cmp_us);
         Some(DiffPlan {
             spans,
             full_seed: None,
@@ -4545,7 +4545,7 @@ mod lasting_diff {
             dirty_bytes,
             diff_us,
             read_us,
-            cmp_us: cmp_ns / 1000,
+            cmp_us,
             from,
             to,
             collapsed: false,
@@ -4554,11 +4554,12 @@ mod lasting_diff {
         })
     }
 
-    pub(super) fn diff_direct_avx2(
+    pub(super) fn diff_direct_avx2_with_scratch(
         from: usize,
         to: usize,
         shadow: &[u8],
         forced_pages: &[u64],
+        dirty_bits: &mut Vec<u64>,
         read_chunk: impl FnMut(usize, &mut [u8]) -> bool,
     ) -> Option<DiffPlan> {
         let len = to.saturating_sub(from);
@@ -4566,13 +4567,18 @@ mod lasting_diff {
             return None;
         }
         let full_lines = len / LINE_BYTES;
-        let mut dirty_bits = vec![0u64; full_lines.div_ceil(64)];
+        let need_words = full_lines.div_ceil(64);
+        if dirty_bits.len() != need_words {
+            dirty_bits.resize(need_words, 0);
+        } else {
+            dirty_bits.fill(0);
+        }
         let t0 = std::time::Instant::now();
         let scan = crate::safecopy::diff_scan_avx2(
             from as *const u8,
             shadow.as_ptr(),
             full_lines,
-            &mut dirty_bits,
+            dirty_bits,
         );
         let cmp_ns = t0.elapsed().as_nanos() as u64;
         if scan != crate::safecopy::InPlace::Done {
@@ -4590,11 +4596,23 @@ mod lasting_diff {
             to,
             shadow,
             forced_pages,
-            &dirty_bits,
+            dirty_bits,
             cmp_ns,
             t0,
             read_chunk,
         )
+    }
+
+    #[cfg(test)]
+    pub(super) fn diff_direct_avx2(
+        from: usize,
+        to: usize,
+        shadow: &[u8],
+        forced_pages: &[u64],
+        read_chunk: impl FnMut(usize, &mut [u8]) -> bool,
+    ) -> Option<DiffPlan> {
+        let mut dirty_bits = Vec::new();
+        diff_direct_avx2_with_scratch(from, to, shadow, forced_pages, &mut dirty_bits, read_chunk)
     }
 
     pub(super) fn diff_against_shadow_forced(
@@ -4978,26 +4996,31 @@ mod lasting_diff {
                     if shadow_empty {
                         cache.note_range_once(from, to, "reprobe");
                         Lookup::Cold
+                    } else if has_avx2() {
+                        let mut dirty_bits = std::mem::take(&mut cache.dirty_bits);
+                        let plan = {
+                            let slot = cache.slots[slot_idx].as_ref().unwrap();
+                            diff_direct_avx2_with_scratch(
+                                from,
+                                to,
+                                &slot.shadow,
+                                &slot.forced_pages,
+                                &mut dirty_bits,
+                                read_chunk_safe,
+                            )
+                        };
+                        cache.dirty_bits = dirty_bits;
+                        Lookup::Diff(plan)
                     } else {
                         let slot = cache.slots[slot_idx].as_ref().unwrap();
-                        if has_avx2() {
-                            Lookup::Diff(diff_direct_avx2(
-                                from,
-                                to,
-                                &slot.shadow,
-                                &slot.forced_pages,
-                                read_chunk_safe,
-                            ))
-                        } else {
-                            Lookup::Diff(diff_against_shadow_forced(
-                                from,
-                                to,
-                                &slot.shadow,
-                                &slot.forced_pages,
-                                false,
-                                read_chunk_safe,
-                            ))
-                        }
+                        Lookup::Diff(diff_against_shadow_forced(
+                            from,
+                            to,
+                            &slot.shadow,
+                            &slot.forced_pages,
+                            false,
+                            read_chunk_safe,
+                        ))
                     }
                 }
             } else {
