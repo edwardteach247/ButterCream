@@ -1436,13 +1436,24 @@ static WC_HEAP_FREE: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of `xmem_extheap_alloc_vfn(allocator, size, align)`: the
 /// function as it was, then the pages of what it handed out are committed
-/// if the allocator is the write-combined heap's (`larp_gpu::wcdemand`).
+/// if the allocator is the write-combined heap's (`larp_gpu::wcdemand`). When
+/// the host refuses them, the block is returned to the allocator and the title
+/// receives `0` (no room) instead of an address that would fault.
 extern "system" fn wc_heap_alloc(allocator: u64, size: u64, align: u64) -> u64 {
     // SAFETY: the function as it was, with its arguments.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(WC_HEAP_ALLOC.load(Ordering::Acquire)) };
     let at = original(allocator, size, align);
-    larp_hle::wcdemand::allocated(allocator as usize, at as usize, size as usize);
+    if at != 0 && !larp_hle::wcdemand::allocated(allocator as usize, at as usize, size as usize) {
+        let free = WC_HEAP_FREE.load(Ordering::Acquire);
+        if free != 0 {
+            // SAFETY: `xmem_extheap_free_vfn` as it was, returning the refused block to the allocator.
+            let original_free: extern "system" fn(u64, u64) -> u64 =
+                unsafe { std::mem::transmute(free) };
+            original_free(allocator, at);
+        }
+        return 0;
+    }
     at
 }
 
