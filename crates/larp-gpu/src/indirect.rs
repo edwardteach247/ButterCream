@@ -1110,37 +1110,12 @@ static CORNER_PREPASS_REJECTS: [std::sync::atomic::AtomicU64; CORNER_PREPASS_REJ
     std::sync::atomic::AtomicU64::new(0),
 ];
 
-/// Burn-in kill-switch for hoisting `CornerVs` indirect arg-expansion (both solo
-/// `n == 1` and multi-draw `n >= 2`) into `PrePass` / `PassGatherBatch`
-/// (`LARP_CORNER_PREPASS=0|off|false|no` disables; default ON when
-/// [`corner_mdei_enabled`] and [`mdei_pass_hoist_enabled`]).
+/// Hoisting `CornerVs` indirect arg-expansion (both solo `n == 1` and multi-draw
+/// `n >= 2`) into `PrePass` / `PassGatherBatch` is baked in unconditionally when
+/// [`mdei_pass_hoist_enabled`] is active (`LARP_CORNER_PREPASS` retired in NS3-4.4).
 #[inline(always)]
 pub(crate) fn corner_prepass_enabled() -> bool {
-    if !corner_mdei_enabled() || !mdei_pass_hoist_enabled() {
-        return false;
-    }
-    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    let s = STATE.load(std::sync::atomic::Ordering::Relaxed);
-    if s != 0 {
-        return s == 2;
-    }
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on = *ON.get_or_init(|| {
-            let on =
-                parse_bool_default_on(std::env::var("LARP_CORNER_PREPASS").ok().as_deref());
-            tracing::info!(
-                on,
-                "indirect: hoist CornerVs arg-expand into PrePass (LARP_CORNER_PREPASS, Cycle 6C)"
-            );
-            on
-        });
-        STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-        on
-    }
-    init()
+    mdei_pass_hoist_enabled()
 }
 
 /// Burn-in kill-switch allowing indirect MDEI and `CornerVs` `PrePass` batching when
@@ -1195,64 +1170,20 @@ pub(crate) fn mdei_quad_pixels_enabled() -> bool {
     init()
 }
 
-/// Burn-in kill-switch allowing `CornerVs` indirect draws that write UAVs/stores
-/// to enter **non-reordered** `inline_gather` `corner_mdei` batches (strictly kept
-/// OUT of `PrePass` reordering; `n == 1` stays identical to solo expansion).
-/// (`LARP_CORNER_MDEI_UAV_INLINE=0` restores solo-only fallback; default ON.)
+/// Allowing `CornerVs` indirect draws that write UAVs/stores into non-reordered
+/// `inline_gather` `corner_mdei` batches (strictly kept OUT of `PrePass` reordering;
+/// `n == 1` stays identical to solo expansion) is baked in unconditionally
+/// (`LARP_CORNER_MDEI_UAV_INLINE` retired in NS3-4.4).
 #[inline(always)]
 pub(crate) fn mdei_corner_uav_inline_enabled() -> bool {
-    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    let s = STATE.load(std::sync::atomic::Ordering::Relaxed);
-    if s != 0 {
-        return s == 2;
-    }
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        let on = !std::env::var("LARP_CORNER_MDEI_UAV_INLINE").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-        tracing::info!(
-            on,
-            "indirect: allow CornerVs UAV/store draws into non-reordered inline_gather MDEI (LARP_CORNER_MDEI_UAV_INLINE)"
-        );
-        on
-    }
-    init()
+    true
 }
 
-/// Burn-in kill-switch for mid-pass chunked `CornerVs` prepass batching
-/// (`LARP_CORNER_MIDPASS=0|off|false|no` restores the `!pass_has_drawn` gate
-/// so post-Draw-#0 `CornerVs` draws fall back to per-run `inline_gather`;
-/// default ON when [`corner_prepass_enabled`] is active).
+/// Mid-pass chunked `CornerVs` prepass batching is baked in unconditionally when
+/// [`corner_prepass_enabled`] is active (`LARP_CORNER_MIDPASS` retired in NS3-4.4).
 #[inline(always)]
 pub(crate) fn corner_midpass_enabled() -> bool {
-    if !corner_prepass_enabled() {
-        return false;
-    }
-    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    let s = STATE.load(std::sync::atomic::Ordering::Relaxed);
-    if s != 0 {
-        return s == 2;
-    }
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on = *ON.get_or_init(|| {
-            let on =
-                parse_bool_default_on(std::env::var("LARP_CORNER_MIDPASS").ok().as_deref());
-            tracing::info!(
-                on,
-                "indirect: mid-pass chunked CornerVs prepass batching (LARP_CORNER_MIDPASS)"
-            );
-            on
-        });
-        STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-        on
-    }
-    init()
+    corner_prepass_enabled()
 }
 
 /// Burn-in kill-switch for diff-skipping redundant D3D12 state and root-arg
@@ -1285,61 +1216,18 @@ pub(crate) fn prepass_diff_rebind_enabled() -> bool {
     init()
 }
 
-/// Default ON (`LARP_CORNER_MDEI=0|off|false|no` restores per-draw `CornerVs`
-/// indirect expansion). Requires [`corner_indirect_opt_enabled`] and [`mdei_enabled`].
+/// Batched `CornerVs` arg-expand MDEI is baked in unconditionally
+/// (`LARP_CORNER_MDEI` retired in NS3-4.4; callers still check [`mdei_enabled`]).
 #[inline(always)]
 pub(crate) fn corner_mdei_enabled() -> bool {
-    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    let s = STATE.load(std::sync::atomic::Ordering::Relaxed);
-    if s != 0 {
-        return s == 2;
-    }
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on = *ON.get_or_init(|| {
-            let on =
-                parse_bool_default_on(std::env::var("LARP_CORNER_MDEI").ok().as_deref());
-            tracing::info!(
-                on,
-                "indirect: batched CornerVs arg-expand MDEI (LARP_CORNER_MDEI)"
-            );
-            on
-        });
-        STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-        on
-    }
-    init()
+    true
 }
 
-/// Default ON (`LARP_CORNER_INDIRECT_OPT=0|off|false|no` disables both the
-/// same-list MRU cache and budget-free `CORNER_MESH_NO_BUDGET` clamp fast path).
+/// Same-list MRU cache and budget-free `CORNER_MESH_NO_BUDGET` clamp fast path
+/// are baked in unconditionally (`LARP_CORNER_INDIRECT_OPT` retired in NS3-4.4).
 #[inline(always)]
 pub(crate) fn corner_indirect_opt_enabled() -> bool {
-    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    let s = STATE.load(std::sync::atomic::Ordering::Relaxed);
-    if s != 0 {
-        return s == 2;
-    }
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on = *ON.get_or_init(|| {
-            let on = parse_bool_default_on(
-                std::env::var("LARP_CORNER_INDIRECT_OPT").ok().as_deref(),
-            );
-            tracing::info!(
-                on,
-                "indirect: corner mesh MRU cache & budget-free rewrite (LARP_CORNER_INDIRECT_OPT)"
-            );
-            on
-        });
-        STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-        on
-    }
-    init()
+    true
 }
 
 /// Stage 0 counter: redundant `IASetPrimitiveTopology(TRIANGLELIST)` elided on `CornerVs`.
@@ -1590,7 +1478,7 @@ pub(crate) fn report_corner_indirect_stats() {
         corner_quad_p4 = CORNER_QUAD_PIX_MASK[4].load(std::sync::atomic::Ordering::Relaxed),
         corner_quad_partial = CORNER_QUAD_PIX_PARTIAL.load(std::sync::atomic::Ordering::Relaxed),
         mdei_prepass_hoisted = MDEI_PREPASS_HOISTED.load(std::sync::atomic::Ordering::Relaxed),
-        "corner mesh indirect opt counters (LARP_CORNER_INDIRECT_OPT / LARP_CORNER_MDEI / LARP_CORNER_PREPASS / LARP_MDEI_PASS_HOIST)"
+        "corner mesh indirect opt counters (baked-in corner opts / LARP_MDEI_PASS_HOIST)"
     );
 }
 
@@ -1791,7 +1679,7 @@ pub(crate) fn expand_corner_mesh_draw(
     if records == 0 || verts_per_group == 0 {
         return None;
     }
-    let no_budget = !cfg!(feature = "diagnostics") && corner_indirect_opt_enabled();
+    let no_budget = !cfg!(feature = "diagnostics");
     let how = corner_mesh_expand_how(no_budget);
     let c = clamp()?;
     let dst_bytes = u64::from(records).checked_mul(16)?;
@@ -6570,7 +6458,7 @@ mod tests {
 
     #[test]
     fn corner_mdei_kill_switch_and_counters() {
-        // LARP_CORNER_MDEI uses parse_bool_default_on: default ON, 0|off|false|no disable.
+        // parse_bool_default_on: default ON, 0|off|false|no disable (used by remaining burn-in switches).
         for on in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("yes"), Some("TRUE")] {
             assert!(parse_bool_default_on(on), "expected ON for {on:?}");
         }

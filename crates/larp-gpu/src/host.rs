@@ -14794,19 +14794,6 @@ fn effective_late_most(base_cap: usize, aperture_tight: bool, land_ahead_on: boo
     }
 }
 
-/// `LARP_EARLY_COPY_UPLOAD` (`W14C-12`, adapted from `86-aetos afc0881`, GPL-3.0-or-later):
-/// default OFF for A/B. When `opt_copy_batch()` is ON, lets `early_copy_kick()` also fire on
-/// submissions without GPU work when uploads are already queued; when `opt_copy_batch()` is OFF,
-/// kicks `small_send` / `heapfeed::send` ahead of list preparation.
-fn early_copy_upload_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_EARLY_COPY_UPLOAD")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-    })
-}
-
 /// Maximum in-flight host command lists before `Host::execute` paces on the
 /// relay (`LARP_LATE_MOST`, default 2048 so Frame-Ahead Depth=2 at 144 FPS
 /// with ~250–350 lists/frame never hits spurious `settle:most` GPU drains).
@@ -30032,12 +30019,9 @@ impl Host {
         let mut copy_tracker = CopyFenceTracker::new(self.copy_queued.load(Ordering::Acquire));
         let mut slab_zeros_fence: u64 = 0;
         let mut dropped_submitted_after_kick = false;
-        let early_upload = early_copy_upload_on();
         let early_readbacks = if crate::perf_flags::opt_copy_batch()
             && !own
-            && (runs.iter().any(|r| r.has_gpu_work())
-                || (early_upload
-                    && (crate::shadow::owned_sends_waiting() || crate::heapfeed::queued())))
+            && runs.iter().any(|r| r.has_gpu_work())
         {
             let kick_pieces = is_graphics
                 || runs.iter().any(|r| {
@@ -30047,15 +30031,6 @@ impl Host {
                 });
             self.early_copy_kick(this_submission, is_graphics, kick_pieces, &mut copy_tracker)
         } else {
-            if early_upload && !own && !crate::perf_flags::opt_copy_batch() {
-                if crate::shadow::owned_sends_waiting() {
-                    self.small_send(this_submission);
-                }
-                if crate::heapfeed::queued() {
-                    crate::heapfeed::send(self, this_submission);
-                }
-                self.signal_copies();
-            }
             Vec::new()
         };
         let t_begin3 = begin_hitch.then(std::time::Instant::now);
