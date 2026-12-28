@@ -2478,10 +2478,11 @@ pub(crate) fn move_blas_sources(from: u64, to: u64) {
 
 /// Fast-path check used before cloning COM heaps or building an [`AlphaSource`].
 pub(crate) fn has_vertex_source(vertex_va: u64, generation: u64) -> bool {
+    let key_va = crate::pieces::system_va(vertex_va);
     let guard = VERTEX_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
     guard
         .as_ref()
-        .and_then(|r| r.map.get(&vertex_va))
+        .and_then(|r| r.map.get(&key_va))
         .is_some_and(|s| s.generation == generation)
 }
 
@@ -2495,28 +2496,32 @@ fn insert_vertex_span_locked(
     if vertex_va == 0 {
         return false;
     }
-    let span_end = vertex_va.saturating_add(span_bytes);
-    if reg.map.get(&vertex_va).is_some_and(|cur| cur.generation == source.generation) {
+    let key_va = crate::pieces::system_va(vertex_va);
+    if key_va == 0 {
+        return false;
+    }
+    let span_end = key_va.saturating_add(span_bytes);
+    if reg.map.get(&key_va).is_some_and(|cur| cur.generation == source.generation) {
         if span_bytes > 0 {
             reg.spans
-                .entry(vertex_va)
+                .entry(key_va)
                 .and_modify(|cur| {
                     cur.0 = cur.0.max(span_end);
                     if cur.2 == 0 && pos_stride > 0 {
                         cur.2 = pos_stride;
                     }
                 })
-                .or_insert((span_end, vertex_va, pos_stride));
+                .or_insert((span_end, key_va, pos_stride));
         }
         return false;
     }
-    let is_new = !reg.map.contains_key(&vertex_va);
-    reg.map.insert(vertex_va, source);
+    let is_new = !reg.map.contains_key(&key_va);
+    reg.map.insert(key_va, source);
     if span_bytes > 0 {
-        reg.spans.insert(vertex_va, (span_end, vertex_va, pos_stride));
+        reg.spans.insert(key_va, (span_end, key_va, pos_stride));
     }
     if is_new {
-        reg.order.push_back(vertex_va);
+        reg.order.push_back(key_va);
         while reg.map.len() > MAX_VERTEX_SOURCES {
             if let Some(old) = reg.order.pop_front() {
                 reg.map.remove(&old);
@@ -2526,8 +2531,8 @@ fn insert_vertex_span_locked(
             }
         }
     }
-    if reg.pending_set.insert(vertex_va) {
-        reg.pending_rebuilds.push_back(vertex_va);
+    if reg.pending_set.insert(key_va) {
+        reg.pending_rebuilds.push_back(key_va);
         PENDING_REBUILD_COUNT.store(reg.pending_rebuilds.len(), Ordering::Relaxed);
     }
     true
@@ -2607,6 +2612,47 @@ pub(crate) fn source_for_vertex_with_header(
     }
 }
 
+static MISS_DIAG_SAMPLES: AtomicUsize = AtomicUsize::new(0);
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn log_miss_diag_once(
+    misses: u64,
+    reason: &str,
+    title_vb: u64,
+    sys_vb: u64,
+    header_bytes: u64,
+    blas_pos_stride: u32,
+    source_count: usize,
+    sample_span: Option<(u64, u64, u32)>,
+) {
+    if misses < 100 || BAKE_COUNTS.match_hit.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    let sample = MISS_DIAG_SAMPLES.fetch_add(1, Ordering::Relaxed);
+    if sample >= 4 {
+        return;
+    }
+    let sample_registered_span = sample_span.map_or_else(
+        || "none".to_string(),
+        |(s, e, stride)| format!("[{s:#x}..{e:#x}) stride={stride}"),
+    );
+    tracing::info!(
+        sample,
+        misses,
+        reason,
+        title_vb = format_args!("{title_vb:#x}"),
+        sys_vb = format_args!("{sys_vb:#x}"),
+        in_pieces = crate::pieces::holds(title_vb, 1),
+        header_bytes,
+        blas_pos_stride,
+        sources = source_count,
+        %sample_registered_span,
+        "rt::omm: Stage-0 miss diagnostic (omm_match_hit=0)"
+    );
+}
+
 /// Resolves an alpha source for BLAS geometry at `vertex_va` while recording
 /// lightweight Stage-0 match/miss diagnostics (`NS3-4.2`).
 pub(crate) fn source_for_vertex_checked(
@@ -2615,17 +2661,26 @@ pub(crate) fn source_for_vertex_checked(
     blas_pos_stride: u32,
 ) -> MatchResult {
     BAKE_COUNTS.match_checked.fetch_add(1, Ordering::Relaxed);
+    let sys_vb = crate::pieces::system_va(vertex_va);
     let guard = VERTEX_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
     let Some(reg) = guard.as_ref() else {
-        BAKE_COUNTS.match_miss_no_source.fetch_add(1, Ordering::Relaxed);
+        let no_src = BAKE_COUNTS.match_miss_no_source.fetch_add(1, Ordering::Relaxed) + 1;
+        let misses = no_src + BAKE_COUNTS.match_miss_span_uv.load(Ordering::Relaxed);
+        drop(guard);
+        if misses >= 100
+            && BAKE_COUNTS.match_hit.load(Ordering::Relaxed) == 0
+            && MISS_DIAG_SAMPLES.load(Ordering::Relaxed) < 4
+        {
+            log_miss_diag_once(misses, "empty_registry", vertex_va, sys_vb, header_bytes, blas_pos_stride, 0, None);
+        }
         return MatchResult::MissNoSource;
     };
-    if let Some(exact) = reg.map.get(&vertex_va) {
+    if let Some(exact) = reg.map.get(&sys_vb) {
         BAKE_COUNTS.match_hit.fetch_add(1, Ordering::Relaxed);
         return MatchResult::Hit(exact.clone());
     }
     let header_va = (header_bytes > 0)
-        .then(|| vertex_va.checked_sub(header_bytes))
+        .then(|| sys_vb.checked_sub(header_bytes))
         .flatten();
     if let Some(hva) = header_va
         && let Some(exact) = reg.map.get(&hva)
@@ -2634,8 +2689,8 @@ pub(crate) fn source_for_vertex_checked(
         return MatchResult::Hit(exact.clone());
     }
     let mut saw_covering_span = false;
-    for (&start, &(end, key, pos_stride)) in reg.spans.range(..=vertex_va).rev() {
-        if vertex_va >= end {
+    for (&start, &(end, key, pos_stride)) in reg.spans.range(..=sys_vb).rev() {
+        if sys_vb >= end {
             continue;
         }
         let Some(mut src) = reg.map.get(&key).cloned() else {
@@ -2644,7 +2699,7 @@ pub(crate) fn source_for_vertex_checked(
         saw_covering_span = true;
         let eff_pos_stride = if pos_stride > 0 { pos_stride } else { blas_pos_stride };
         if header_va != Some(start) && eff_pos_stride > 0 && src.uv_stride > 0 {
-            let vertex_delta = (vertex_va - start) / u64::from(eff_pos_stride);
+            let vertex_delta = (sys_vb - start) / u64::from(eff_pos_stride);
             let Some(uv_byte_delta) = vertex_delta.checked_mul(u64::from(src.uv_stride)) else {
                 continue;
             };
@@ -2669,22 +2724,56 @@ pub(crate) fn source_for_vertex_checked(
         BAKE_COUNTS.match_hit.fetch_add(1, Ordering::Relaxed);
         return MatchResult::Hit(src);
     }
+    let (misses, reason) = if saw_covering_span {
+        let span_uv = BAKE_COUNTS.match_miss_span_uv.fetch_add(1, Ordering::Relaxed) + 1;
+        (span_uv + BAKE_COUNTS.match_miss_no_source.load(Ordering::Relaxed), "span_uv")
+    } else {
+        let no_src = BAKE_COUNTS.match_miss_no_source.fetch_add(1, Ordering::Relaxed) + 1;
+        (no_src + BAKE_COUNTS.match_miss_span_uv.load(Ordering::Relaxed), "no_source")
+    };
+    let sample = if misses >= 100
+        && BAKE_COUNTS.match_hit.load(Ordering::Relaxed) == 0
+        && MISS_DIAG_SAMPLES.load(Ordering::Relaxed) < 4
+    {
+        let nearest = reg
+            .spans
+            .range(..=sys_vb)
+            .next_back()
+            .or_else(|| reg.spans.iter().next())
+            .map(|(&s, &(e, _, stride))| (s, e, stride))
+            .or_else(|| reg.map.keys().next().map(|&k| (k, k, 0)));
+        Some((reg.map.len(), nearest))
+    } else {
+        None
+    };
+    drop(guard);
+    if let Some((source_count, sample_span)) = sample {
+        log_miss_diag_once(
+            misses,
+            reason,
+            vertex_va,
+            sys_vb,
+            header_bytes,
+            blas_pos_stride,
+            source_count,
+            sample_span,
+        );
+    }
     if saw_covering_span {
-        BAKE_COUNTS.match_miss_span_uv.fetch_add(1, Ordering::Relaxed);
         MatchResult::MissSpanUv
     } else {
-        BAKE_COUNTS.match_miss_no_source.fetch_add(1, Ordering::Relaxed);
         MatchResult::MissNoSource
     }
 }
 
 pub(crate) fn vertex_span_for(vertex_va: u64) -> Option<(u64, u64)> {
+    let key_va = crate::pieces::system_va(vertex_va);
     let guard = VERTEX_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
     let reg = guard.as_ref()?;
     reg.spans
-        .range(..=vertex_va)
+        .range(..=key_va)
         .rev()
-        .find(|&(_, &(end, _, _))| vertex_va < end)
+        .find(|&(_, &(end, _, _))| key_va < end)
         .map(|(&start, &(end, _, _))| (start, end))
 }
 
