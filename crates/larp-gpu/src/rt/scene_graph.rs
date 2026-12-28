@@ -1876,7 +1876,7 @@ impl TlasGraph {
     /// (every `live_gen` churn frame, `write_array` toggle, or moving-slot cooldown):
     /// skips `hash_guest_desc`, `RetainedPool` lookups, `RetainedPool` upserts, and
     /// reuses `self.meta[i]` (when `same_gen_and_mode`) or the 1-entry `last_gblas` cache.
-    #[inline(always)]
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     fn update_changed_slot_direct(
         &mut self,
