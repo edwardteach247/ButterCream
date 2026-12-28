@@ -219,9 +219,26 @@ impl Cache {
     }
 
     /// Atomically writes raw `output` to `path` (write + sync_data + rename so
-    /// direct file readers never see partial output). Use [`Self::store_at_async`]
-    /// or [`Self::get_or_insert_with`] for the framed, non-blocking writer path.
+    /// direct file readers never see partial output). Transient Windows
+    /// AV/sharing rename collisions degrade cleanly with a warning instead of
+    /// failing callers. Use [`Self::store_at_async`] or
+    /// [`Self::get_or_insert_with`] for the framed, non-blocking writer path.
     pub fn store_at(&self, path: &Path, output: &[u8]) -> Result<()> {
+        if let Err(e) = self.store_at_inner(path, output) {
+            if is_transient_rename_error(&e) {
+                tracing::warn!(
+                    error = %e,
+                    path = %path.display(),
+                    "cache: transient rename collision; continuing in-memory without failing write"
+                );
+                return Ok(());
+            }
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    fn store_at_inner(&self, path: &Path, output: &[u8]) -> std::io::Result<()> {
         let _zone = larp_tracy::zone!("cache: write");
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
@@ -230,10 +247,9 @@ impl Cache {
         drop(file);
         if let Err(e) = written {
             let _ = std::fs::remove_file(&tmp);
-            return Err(e.into());
+            return Err(e);
         }
-        publish_staging(&tmp, path, false)?;
-        Ok(())
+        publish_staging(&tmp, path, false)
     }
 
     /// Returns a cached value for `key` (pending in-memory write or verified disk
@@ -331,7 +347,7 @@ impl Cache {
             let output = converter
                 .convert(input)
                 .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
-            self.store_at(&path, &output)?;
+            self.store_at_inner(&path, &output)?;
         }
         Ok(path)
     }
@@ -483,7 +499,17 @@ fn write_entry(path: &Path, output: &[u8], replace: bool) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
-    publish_staging(&tmp, path, replace)?;
+    if let Err(e) = publish_staging(&tmp, path, replace) {
+        if is_transient_rename_error(&e) {
+            tracing::warn!(
+                error = %e,
+                path = %path.display(),
+                "cache: transient rename collision during background write; keeping in-memory result"
+            );
+            return Ok(());
+        }
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -540,25 +566,91 @@ fn is_empty_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0)
 }
 
-fn publish_staging(tmp: &Path, path: &Path, replace: bool) -> std::io::Result<()> {
-    match std::fs::rename(tmp, path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(tmp);
-            if !replace && has_cached_file(path) {
-                Ok(())
-            } else {
-                Err(e)
+const ERROR_ACCESS_DENIED: i32 = 5;
+const ERROR_SHARING_VIOLATION: i32 = 32;
+const RENAME_MAX_ATTEMPTS: usize = 5;
+const RENAME_BASE_BACKOFF_MS: u64 = 4;
+
+fn is_transient_rename_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+    )
+}
+
+fn publish_staging_with<R, S>(
+    tmp: &Path,
+    path: &Path,
+    replace: bool,
+    mut rename_fn: R,
+    mut sleep_fn: S,
+) -> std::io::Result<()>
+where
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+    S: FnMut(Duration),
+{
+    let mut last_err = None;
+    for attempt in 0..RENAME_MAX_ATTEMPTS {
+        match rename_fn(tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if !replace && has_cached_file(path) {
+                    let _ = std::fs::remove_file(tmp);
+                    return Ok(());
+                }
+                let transient = is_transient_rename_error(&e);
+                last_err = Some(e);
+                if !transient || attempt + 1 >= RENAME_MAX_ATTEMPTS {
+                    break;
+                }
+                sleep_fn(Duration::from_millis(RENAME_BASE_BACKOFF_MS << attempt));
             }
         }
     }
+    let _ = std::fs::remove_file(tmp);
+    if !replace && has_cached_file(path) {
+        return Ok(());
+    }
+    Err(last_err.expect("at least one rename attempt"))
+}
+
+fn publish_staging(tmp: &Path, path: &Path, replace: bool) -> std::io::Result<()> {
+    publish_staging_with(tmp, path, replace, std::fs::rename, std::thread::sleep)
 }
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Per-process startup nonce mixed via splitmix64 to avoid temp-file
+/// collisions after OS PID reuse across restarts.
+fn process_nonce() -> u64 {
+    static NONCE: OnceLock<u64> = OnceLock::new();
+    *NONCE.get_or_init(|| {
+        let mut z = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0u64, |d| d.as_nanos() as u64);
+        z = (z ^ (std::process::id() as u64).rotate_left(17))
+            .wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    })
+}
+
+fn current_thread_tag() -> u32 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::thread::current().id().hash(&mut h);
+    h.finish() as u32
+}
+
 fn tempfile_in(dir: &Path) -> PathBuf {
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!(".tmp-{}-{n}", std::process::id()))
+    let nonce = process_nonce();
+    let tid = current_thread_tag();
+    dir.join(format!(
+        ".tmp-{}-{nonce:016x}-{tid:08x}-{n}",
+        std::process::id()
+    ))
 }
 
 fn create_tempfile_in(dir: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
@@ -838,5 +930,143 @@ mod tests {
             panic!("expected flush barrier");
         };
         assert!(ack.send(()).is_err());
+    }
+
+    #[test]
+    fn tempfile_names_are_unique_across_parallel_threads() {
+        use std::collections::HashSet;
+        let dir = Path::new("cache-tmp-test");
+        let pid_prefix = format!(".tmp-{}-", std::process::id());
+        let names = Mutex::new(HashSet::new());
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let names = &names;
+                scope.spawn(move || {
+                    for _ in 0..16 {
+                        let name = tempfile_in(dir)
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned();
+                        assert!(name.starts_with(&pid_prefix), "unexpected temp name: {name}");
+                        assert!(
+                            names.lock().unwrap().insert(name.clone()),
+                            "duplicate temp name: {name}"
+                        );
+                    }
+                });
+            }
+        });
+        assert_eq!(names.into_inner().unwrap().len(), 128);
+    }
+
+    #[test]
+    fn publish_staging_retries_transient_errors_and_handles_collisions() {
+        assert!(is_transient_rename_error(&std::io::Error::from_raw_os_error(
+            ERROR_ACCESS_DENIED
+        )));
+        assert!(is_transient_rename_error(&std::io::Error::from_raw_os_error(
+            ERROR_SHARING_VIOLATION
+        )));
+        assert!(!is_transient_rename_error(&std::io::Error::from_raw_os_error(2)));
+
+        let dir = TestDir::new();
+        let root = &dir.0.inner.root;
+
+        // Retries transient sharing violation and succeeds on 3rd attempt.
+        let tmp_ok = root.join("stage-ok.tmp");
+        let dst_ok = root.join("dst-ok.bin");
+        std::fs::write(&tmp_ok, b"payload").unwrap();
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+        publish_staging_with(
+            &tmp_ok,
+            &dst_ok,
+            true,
+            |t, p| {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(std::io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION))
+                } else {
+                    std::fs::rename(t, p)
+                }
+            },
+            |d| sleeps.push(d),
+        )
+        .unwrap();
+        assert_eq!(attempts, 3);
+        assert_eq!(sleeps, [Duration::from_millis(4), Duration::from_millis(8)]);
+        assert_eq!(std::fs::read(&dst_ok).unwrap(), b"payload");
+        assert!(!tmp_ok.exists());
+
+        // Concurrent winner already published `dst_peer`: collision is non-fatal.
+        let tmp_peer = root.join("stage-peer.tmp");
+        let dst_peer = root.join("dst-peer.bin");
+        std::fs::write(&tmp_peer, b"ours").unwrap();
+        std::fs::write(&dst_peer, b"winner").unwrap();
+        let mut peer_sleeps = Vec::new();
+        publish_staging_with(
+            &tmp_peer,
+            &dst_peer,
+            false,
+            |_, _| Err(std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED)),
+            |d| peer_sleeps.push(d),
+        )
+        .unwrap();
+        assert!(peer_sleeps.is_empty());
+        assert!(!tmp_peer.exists());
+        assert_eq!(std::fs::read(&dst_peer).unwrap(), b"winner");
+
+        // Exhausted transient error removes temp file and sleeps with bounded backoff.
+        let tmp_fail = root.join("stage-fail.tmp");
+        let dst_fail = root.join("dst-fail.bin");
+        std::fs::write(&tmp_fail, b"data").unwrap();
+        let mut fail_sleeps = Vec::new();
+        let err = publish_staging_with(
+            &tmp_fail,
+            &dst_fail,
+            true,
+            |_, _| Err(std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED)),
+            |d| fail_sleeps.push(d),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(ERROR_ACCESS_DENIED));
+        assert_eq!(
+            fail_sleeps,
+            [
+                Duration::from_millis(4),
+                Duration::from_millis(8),
+                Duration::from_millis(16),
+                Duration::from_millis(32),
+            ]
+        );
+        assert!(!tmp_fail.exists());
+
+        // Non-transient error stops immediately without sleeping.
+        let tmp_perm = root.join("stage-perm.tmp");
+        std::fs::write(&tmp_perm, b"data").unwrap();
+        let mut perm_attempts = 0usize;
+        let mut perm_sleeps = Vec::new();
+        let err = publish_staging_with(
+            &tmp_perm,
+            &root.join("dst-perm.bin"),
+            true,
+            |_, _| {
+                perm_attempts += 1;
+                Err(std::io::Error::from_raw_os_error(2))
+            },
+            |d| perm_sleeps.push(d),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(2));
+        assert_eq!(perm_attempts, 1);
+        assert!(perm_sleeps.is_empty());
+        assert!(!tmp_perm.exists());
+
+        // `write_entry` treats already-present path as non-fatal success.
+        let existing = root.join("existing.bin");
+        std::fs::write(&existing, b"kept").unwrap();
+        write_entry(&existing, b"ignored", false).unwrap();
+        assert_eq!(std::fs::read(&existing).unwrap(), b"kept");
     }
 }

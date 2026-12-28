@@ -18,7 +18,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -28,6 +28,500 @@ pub(crate) const LINE_PREFIX: &str = "@pc ";
 const DEFAULT_RECIPE_TIMEOUT_SECS: u64 = 180;
 const FAULT_STALL_TIMEOUT_SECS: u64 = 120;
 const PROGRESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Matches `larp_gpu::pipeline::precompile::DEVICE_REMOVED_EXIT_CODE`.
+const DEVICE_REMOVED_EXIT_CODE: i32 = 4;
+/// Purge exe-owned files in `%LOCALAPPDATA%\AMD\DxcCache` before a fresh AMD
+/// compile when their combined size strictly exceeds 4 GiB.
+pub(crate) const AMD_DXC_CACHE_PURGE_BYTES: u64 = 4u64 << 30;
+
+/// Returns only the executable basename (never full filesystem path or username)
+/// for privacy-safe diagnostics.
+pub(crate) fn exe_basename_only(exe: Option<&Path>) -> String {
+    exe.and_then(|p| {
+        let raw = p.to_string_lossy();
+        raw.rsplit(['\\', '/'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    })
+    .unwrap_or_else(|| "unknown.exe".to_owned())
+}
+
+/// Formats a privacy-safe warning using only the exe basename when an AMD
+/// cache lookup or retained-cache teardown observes a 0% hit rate.
+pub(crate) fn format_amd_zero_hit_warning(
+    exe: Option<&Path>,
+    phase: &str,
+    selected: usize,
+    hits: usize,
+) -> Option<String> {
+    if selected == 0 || hits > 0 {
+        return None;
+    }
+    let name = exe_basename_only(exe);
+    Some(format!(
+        "precompile: AMD shader cache {phase} hit 0% hit rate for {name} (0/{selected} hits)"
+    ))
+}
+
+/// Matches files/folders inside `%LOCALAPPDATA%\AMD\DxcCache` that are clearly
+/// scoped to `exe_stem` so unrelated titles' cached shaders are never deleted.
+pub(crate) fn amd_cache_file_owned_by_exe(file_name: &str, exe_stem: &str) -> bool {
+    let stem = exe_stem.trim();
+    if stem.len() < 3 {
+        return false;
+    }
+    let lower_name = file_name.to_ascii_lowercase();
+    let lower_stem = stem.to_ascii_lowercase();
+    lower_name == lower_stem
+        || lower_name.starts_with(&format!("{lower_stem}."))
+        || lower_name.starts_with(&format!("{lower_stem}_"))
+        || lower_name.starts_with(&format!("{lower_stem}-"))
+}
+
+/// Returns `true` if another process (excluding `self_pid` and direct
+/// `parent_pid`, such as `auto::maybe_run`) shares `exe_basename`.
+pub(crate) fn has_other_instance(
+    entries: &[(u32, String)],
+    self_pid: u32,
+    parent_pid: u32,
+    exe_basename: &str,
+) -> bool {
+    if exe_basename.is_empty() {
+        return false;
+    }
+    entries.iter().any(|(pid, name)| {
+        *pid != self_pid && *pid != parent_pid && name.eq_ignore_ascii_case(exe_basename)
+    })
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            total = total.saturating_add(dir_size_bytes(&entry.path()));
+        } else {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+/// Removes exe-owned entries inside `cache_dir` when their total size strictly
+/// exceeds `threshold_bytes` and no other game instance is open.
+pub(crate) fn maybe_purge_amd_dxc_cache_with_threshold(
+    cache_dir: &Path,
+    exe: Option<&Path>,
+    other_instance_open: bool,
+    threshold_bytes: u64,
+) -> (u64, usize) {
+    let exe_name = exe_basename_only(exe);
+    if other_instance_open {
+        tracing::info!(
+            exe = %exe_name,
+            "precompile: skipping AMD DxcCache >4 GiB purge because another game instance is open"
+        );
+        return (0, 0);
+    }
+    let exe_stem = exe_name
+        .rsplit_once('.')
+        .map_or(exe_name.as_str(), |(stem, _)| stem);
+    let Ok(rd) = std::fs::read_dir(cache_dir) else {
+        return (0, 0);
+    };
+    let mut owned: Vec<(PathBuf, u64, bool)> = Vec::new();
+    let mut total_bytes = 0u64;
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !amd_cache_file_owned_by_exe(&name, exe_stem) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        let size = if is_dir {
+            dir_size_bytes(&path)
+        } else {
+            meta.len()
+        };
+        total_bytes = total_bytes.saturating_add(size);
+        owned.push((path, size, is_dir));
+    }
+    if total_bytes <= threshold_bytes {
+        return (0, 0);
+    }
+    let mut removed_bytes = 0u64;
+    let mut removed_count = 0usize;
+    for (path, size, is_dir) in owned {
+        let res = if is_dir {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if res.is_ok() {
+            removed_bytes = removed_bytes.saturating_add(size);
+            removed_count += 1;
+        }
+    }
+    tracing::warn!(
+        exe = %exe_name,
+        found_mib = total_bytes >> 20,
+        removed_mib = removed_bytes >> 20,
+        removed_count,
+        "precompile: purged oversized (>4 GiB) exe-owned AMD DxcCache entries before fresh compile"
+    );
+    (removed_bytes, removed_count)
+}
+
+#[cfg(windows)]
+fn primary_gpu_is_amd() -> bool {
+    use std::sync::OnceLock;
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
+        DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter3, IDXGIFactory6,
+    };
+    const AMD_VENDOR_ID: u32 = 0x1002;
+    static IS_AMD: OnceLock<bool> = OnceLock::new();
+    *IS_AMD.get_or_init(|| unsafe {
+        let Ok(factory): std::result::Result<IDXGIFactory6, _> =
+            CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
+        else {
+            return false;
+        };
+        let mut index = 0u32;
+        while let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter3>(
+            index,
+            DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+        ) {
+            index += 1;
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            return desc.VendorId == AMD_VENDOR_ID;
+        }
+        false
+    })
+}
+
+#[cfg(not(windows))]
+fn primary_gpu_is_amd() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn other_game_instance_open(exe: Option<&Path>) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+
+    #[repr(C)]
+    #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
+    struct PROCESSENTRY32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(std::mem::size_of::<PROCESSENTRY32W>() == 568);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> HANDLE;
+        fn Process32FirstW(h_snapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> i32;
+        fn Process32NextW(h_snapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> i32;
+    }
+
+    let self_pid = std::process::id();
+    let exe_name = exe_basename_only(exe);
+    // SAFETY: read-only process snapshot; handle closed before returning.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE {
+        // Fail safe: if process enumeration fails, assume another instance may be open.
+        return true;
+    }
+    // SAFETY: zeroed is a valid PROCESSENTRY32W; `dw_size` is initialized below.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dw_size = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut entries: Vec<(u32, String)> = Vec::new();
+    let mut parent_pid = 0u32;
+    // SAFETY: `snap` is open and `entry` is initialized with its exact size.
+    let mut ok = unsafe { Process32FirstW(snap, &mut entry) } != 0;
+    while ok {
+        let len = entry
+            .sz_exe_file
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.sz_exe_file.len());
+        let name = String::from_utf16_lossy(&entry.sz_exe_file[..len]);
+        if entry.th32_process_id == self_pid {
+            // Exclude direct parent when spawned by `auto::maybe_run` before D3D12 init.
+            parent_pid = entry.th32_parent_process_id;
+        }
+        entries.push((entry.th32_process_id, name));
+        // SAFETY: as above.
+        ok = unsafe { Process32NextW(snap, &mut entry) } != 0;
+    }
+    // SAFETY: we opened `snap`.
+    unsafe { CloseHandle(snap) };
+    has_other_instance(&entries, self_pid, parent_pid, &exe_name)
+}
+
+#[cfg(not(windows))]
+fn other_game_instance_open(_exe: Option<&Path>) -> bool {
+    false
+}
+
+/// Identifies an AMD shader-compiler / device refusal exit requiring worker
+/// throttling and batch requeue.
+pub(crate) fn is_amd_device_refusal(
+    is_amd: bool,
+    exit_code: Option<i32>,
+    saw_end: bool,
+    in_flight_empty: bool,
+    progressed: bool,
+) -> bool {
+    is_amd
+        && !saw_end
+        && (exit_code == Some(DEVICE_REMOVED_EXIT_CODE)
+            || (in_flight_empty && !progressed && matches!(exit_code, Some(c) if c != 0)))
+}
+
+/// Allows one solo retry of an isolated crashed/hung ordinal before poisoning
+/// `precompile-poisoned.txt` or permanently abandoning it.
+pub(crate) fn should_retry_solo_before_poison(retried: &mut HashSet<u32>, ordinal: u32) -> bool {
+    retried.insert(ordinal)
+}
+
+/// Returns `Err` if any pipeline ordinals remain uncompiled or shader
+/// translations failed.
+pub(crate) fn check_uncompiled_ordinals(
+    total: usize,
+    completed: usize,
+    translate_failed: usize,
+) -> Result<()> {
+    let uncompiled = total.saturating_sub(completed);
+    if uncompiled > 0 || translate_failed > 0 {
+        bail!(
+            "precompile: {uncompiled} pipeline ordinal(s) remain uncompiled ({translate_failed} shader translation failure(s))"
+        );
+    }
+    Ok(())
+}
+
+/// Admission gate for concurrent compiler shard processes so AMD device
+/// refusal can decrement the live worker cap cleanly down to `1`.
+pub(crate) struct WorkerPool {
+    state: Mutex<(usize, usize)>,
+    cv: Condvar,
+}
+
+pub(crate) struct WorkerSlot<'a>(&'a WorkerPool);
+
+impl WorkerPool {
+    pub(crate) fn new(initial_cap: usize) -> Self {
+        Self {
+            state: Mutex::new((initial_cap.max(1), 0)),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn acquire(&self) -> WorkerSlot<'_> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.1 >= st.0 {
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.1 += 1;
+        WorkerSlot(self)
+    }
+
+    pub(crate) fn decrement_cap(&self) -> usize {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.0 > 1 {
+            st.0 -= 1;
+            self.cv.notify_all();
+        }
+        st.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cap(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+}
+
+impl Drop for WorkerSlot<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.1 = st.1.saturating_sub(1);
+        self.0.cv.notify_all();
+    }
+}
+
+#[cfg(windows)]
+mod shard_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+
+    pub(super) const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    pub(super) const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
+    pub(super) struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        pub(super) per_process_user_time_limit: i64,
+        pub(super) per_job_user_time_limit: i64,
+        pub(super) limit_flags: u32,
+        pub(super) minimum_working_set_size: usize,
+        pub(super) maximum_working_set_size: usize,
+        pub(super) active_process_limit: u32,
+        pub(super) affinity: usize,
+        pub(super) priority_class: u32,
+        pub(super) scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
+    pub(super) struct IO_COUNTERS {
+        pub(super) read_operation_count: u64,
+        pub(super) write_operation_count: u64,
+        pub(super) other_operation_count: u64,
+        pub(super) read_transfer_count: u64,
+        pub(super) write_transfer_count: u64,
+        pub(super) other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
+    pub(super) struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        pub(super) basic_limit_information: JOBOBJECT_BASIC_LIMIT_INFORMATION,
+        pub(super) io_info: IO_COUNTERS,
+        pub(super) process_memory_limit: usize,
+        pub(super) job_memory_limit: usize,
+        pub(super) peak_process_memory_used: usize,
+        pub(super) peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> HANDLE;
+        fn SetInformationJobObject(
+            h_job: HANDLE,
+            job_object_information_class: i32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: HANDLE, h_process: HANDLE) -> i32;
+    }
+
+    /// Anonymous Win32 Job Object configured with
+    /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so parent crashes or Ctrl-C never
+    /// orphan compiler shard processes.
+    pub(super) struct ShardJob(HANDLE);
+
+    // SAFETY: Win32 kernel job handles are safe to share across threads for
+    // `AssignProcessToJobObject`, and `Drop` runs once after `thread::scope`.
+    unsafe impl Send for ShardJob {}
+    unsafe impl Sync for ShardJob {}
+
+    impl ShardJob {
+        pub(super) fn new() -> Option<Self> {
+            // SAFETY: anonymous job object with default security attributes.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                let err = unsafe { GetLastError() };
+                tracing::warn!(
+                    error = err,
+                    "precompile: CreateJobObjectW failed; continuing without kill-on-close job"
+                );
+                return None;
+            }
+            // SAFETY: all-integer `#[repr(C)]` struct; zeroed is valid.
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: valid handle and initialized struct matching Win32 ABI size.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&raw const info).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                tracing::warn!(
+                    error = err,
+                    "precompile: SetInformationJobObject failed; continuing without kill-on-close job"
+                );
+                unsafe { CloseHandle(handle) };
+                return None;
+            }
+            Some(Self(handle))
+        }
+
+        pub(super) fn assign(&self, child: &Child, tag: &str) {
+            let process = child.as_raw_handle() as HANDLE;
+            // SAFETY: both kernel handles are valid and owned while `child` is live.
+            let ok = unsafe { AssignProcessToJobObject(self.0, process) };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                // Graceful handling for nested-job / restricted-job environments on Windows.
+                tracing::warn!(
+                    shard = %tag,
+                    error = err,
+                    "precompile: AssignProcessToJobObject failed (nested job?); continuing"
+                );
+            }
+        }
+    }
+
+    impl Drop for ShardJob {
+        fn drop(&mut self) {
+            // SAFETY: owned job handle closed once on drop.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod shard_job {
+    use std::process::Child;
+
+    pub(super) struct ShardJob;
+
+    impl ShardJob {
+        pub(super) fn new() -> Option<Self> {
+            None
+        }
+
+        pub(super) fn assign(&self, _child: &Child, _tag: &str) {}
+    }
+}
 
 /// Tracks stalled-tail idle time across worker progress updates (`W15E-1`,
 /// `102-radeonturbo` `399845c`), resetting the timer whenever `(done, queued)`
@@ -406,6 +900,15 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     let _ = std::io::stdout().flush();
 
     let own_exe = std::env::current_exe().ok();
+    let is_amd = primary_gpu_is_amd();
+    if is_amd
+        && !opts.check
+        && (probed_cache_present || larp_hle::precompile::scope_has_cache(&scope))
+        && let Some(msg) = format_amd_zero_hit_warning(own_exe.as_deref(), "lookup", total, already)
+    {
+        tracing::warn!("{msg}");
+        eprintln!("{msg}");
+    }
     if todo_indices.is_empty() {
         if opts.prepare_mode == PrepareMode::Fast {
             if opts.limit.is_none() {
@@ -495,7 +998,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
                 );
             }
         }
-        if opts.progress {
+        if opts.progress && tr.failed == 0 {
             println!("progress {total}/{total} done 100");
             let _ = std::io::stdout().flush();
         }
@@ -510,7 +1013,23 @@ pub(crate) fn run(opts: Options) -> Result<()> {
             started.elapsed().as_secs_f64()
         );
         let _ = std::io::stdout().flush();
+        if tr.failed > 0 {
+            bail!("precompile: {} shader translation(s) failed in fast mode", tr.failed);
+        }
         return Ok(());
+    }
+
+    if is_amd
+        && let Some(local_appdata) = std::env::var_os("LOCALAPPDATA")
+    {
+        let amd_dxc_cache = PathBuf::from(local_appdata).join("AMD").join("DxcCache");
+        let other_open = other_game_instance_open(own_exe.as_deref());
+        let _ = maybe_purge_amd_dxc_cache_with_threshold(
+            &amd_dxc_cache,
+            own_exe.as_deref(),
+            other_open,
+            AMD_DXC_CACHE_PURGE_BYTES,
+        );
     }
 
     let (def_procs, def_threads) = default_split(logical, ram_gib);
@@ -585,6 +1104,12 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     emit_progress(already, true);
 
     let poison_ref = poison_state.as_ref();
+    let shard_job = shard_job::ShardJob::new();
+    let shard_job_ref = shard_job.as_ref();
+    let worker_pool = WorkerPool::new(packed.len());
+    let worker_pool_ref = &worker_pool;
+    let solo_retried: Mutex<HashSet<u32>> = Mutex::new(HashSet::new());
+    let solo_retried_ref = &solo_retried;
     std::thread::scope(|s| {
         for (bin, ordinals) in packed.iter().enumerate() {
             let plan = &plan;
@@ -592,6 +1117,9 @@ pub(crate) fn run(opts: Options) -> Result<()> {
             let scope = &scope;
             let pipelines_dir = &pipelines_dir;
             let poison_ref = poison_ref;
+            let shard_job_ref = shard_job_ref;
+            let worker_pool_ref = worker_pool_ref;
+            let solo_retried_ref = solo_retried_ref;
             let done_count = &done_count;
             let made_count = &made_count;
             let driver_loaded_count = &driver_loaded_count;
@@ -661,8 +1189,12 @@ pub(crate) fn run(opts: Options) -> Result<()> {
                         || !shard_run.abandoned().is_empty()
                         || matches!(threads, 1 if attempt > 1);
                     let fault_limit = recipe_timeout.min(Duration::from_secs(FAULT_STALL_TIMEOUT_SECS));
-                    let success = match cmd.spawn() {
+                    let worker_slot = worker_pool_ref.acquire();
+                    let (success, exit_code) = match cmd.spawn() {
                         Ok(mut child) => {
+                            if let Some(job) = shard_job_ref {
+                                job.assign(&child, &tag);
+                            }
                             let (tx, rx) = mpsc::channel::<String>();
                             let reader = child.stdout.take().map(|stdout| {
                                 std::thread::spawn(move || {
@@ -756,21 +1288,44 @@ pub(crate) fn run(opts: Options) -> Result<()> {
                                     }
                                 }
                             }
-                            let ok = child.wait().is_ok_and(|st| st.success());
+                            let (ok, code) = match child.wait() {
+                                Ok(st) => (st.success(), st.code()),
+                                Err(_) => (false, None),
+                            };
                             if let Some(handle) = reader {
                                 let _ = handle.join();
                             }
-                            ok
+                            (ok, code)
                         }
                         Err(e) => {
                             tracing::warn!(shard = %tag, error = %e, "precompile worker failed to spawn");
-                            false
+                            (false, None)
                         }
                     };
+                    drop(worker_slot);
                     let _ = std::fs::remove_file(&manifest_path);
 
+                    let in_flight_empty = !shard_run.in_flight();
+                    let progressed_before_exit = shard_run.progressed();
+                    let device_refusal = !hung
+                        && is_amd_device_refusal(
+                            is_amd,
+                            exit_code,
+                            saw_end,
+                            in_flight_empty,
+                            progressed_before_exit,
+                        );
+                    if device_refusal {
+                        let new_cap = worker_pool_ref.decrement_cap();
+                        tracing::warn!(
+                            shard = %tag,
+                            exit_code = ?exit_code,
+                            new_cap,
+                            "precompile: AMD device refusal; decremented active worker cap and requeuing"
+                        );
+                    }
                     let exit = exit_of(success, saw_end, hung, shard_run.in_flight());
-                    let exited = shard_run.exited(exit);
+                    let mut exited = shard_run.exited_with_options(exit, device_refusal);
                     if !exited.requeued.is_empty() {
                         let req_made = exited.requeued.iter().filter(|(_, m, d)| *m && !*d).count();
                         let req_drv = exited.requeued.iter().filter(|(_, _, d)| *d).count();
@@ -781,9 +1336,45 @@ pub(crate) fn run(opts: Options) -> Result<()> {
                     if let Some(log) = inflight_log.take() {
                         log.finish_and_remove();
                     }
-                    if !exited.faulty.is_empty() {
-                        let faulty_records: Vec<&larp_hle::precompile::Planned> = exited
-                            .faulty
+                    for ord in exited.abandoned.drain(..) {
+                        let retry = should_retry_solo_before_poison(
+                            &mut solo_retried_ref.lock().unwrap_or_else(|e| e.into_inner()),
+                            ord,
+                        );
+                        if retry {
+                            tracing::info!(
+                                shard = %tag,
+                                ordinal = ord,
+                                "precompile: retrying isolated hung ordinal once alone before abandoning"
+                            );
+                            shard_run.requeue_solo(ord);
+                        } else {
+                            tracing::warn!(
+                                shard = %tag,
+                                ordinal = ord,
+                                "precompile: isolated ordinal hung again after solo retry; leaving abandoned"
+                            );
+                        }
+                    }
+                    let mut final_faulty = Vec::new();
+                    for ord in exited.faulty.drain(..) {
+                        let retry = should_retry_solo_before_poison(
+                            &mut solo_retried_ref.lock().unwrap_or_else(|e| e.into_inner()),
+                            ord,
+                        );
+                        if retry {
+                            tracing::info!(
+                                shard = %tag,
+                                ordinal = ord,
+                                "precompile: retrying isolated crashed ordinal once alone before poisoning"
+                            );
+                            shard_run.requeue_solo(ord);
+                        } else {
+                            final_faulty.push(ord);
+                        }
+                    }
+                    if !final_faulty.is_empty() {
+                        let faulty_records: Vec<&larp_hle::precompile::Planned> = final_faulty
                             .iter()
                             .filter_map(|o| by_ordinal.get(o).and_then(|&idx| plan.records.get(idx)))
                             .collect();
@@ -798,7 +1389,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
                             {
                                 failures.lock().unwrap_or_else(|e| e.into_inner()).push(format!(
                                     "could not mark faulty ordinals {:?}: {e}",
-                                    exited.faulty
+                                    final_faulty
                                 ));
                             } else {
                                 faulty_count.fetch_add(faulty_records.len(), Ordering::Relaxed);
@@ -824,6 +1415,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
         }
     });
 
+    drop(shard_job);
     if opts.progress {
         println!("progress {total}/{total} merging 99");
         let _ = std::io::stdout().flush();
@@ -831,7 +1423,9 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     let merged = hold.merge().map_err(anyhow::Error::msg)?;
     let failures = failures.into_inner().unwrap_or_else(|e| e.into_inner());
     let abandoned = abandoned.into_inner().unwrap_or_else(|e| e.into_inner());
-    let outcome = verdict(&failures, &abandoned, merged.unmerged_shards);
+    let completed = done_count.into_inner();
+    let outcome = verdict(&failures, &abandoned, merged.unmerged_shards)
+        .and_then(|()| check_uncompiled_ordinals(total, completed, tr.failed));
     driver_blobs::record_outcome(
         &pipelines_dir,
         own_exe.as_deref(),
@@ -845,6 +1439,18 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     let faulty = faulty_count.into_inner();
     let transient_oom = transient_oom_count.into_inner();
     let io_errs = io_err_count.into_inner();
+    if is_amd
+        && made > 0
+        && let Some(msg) = format_amd_zero_hit_warning(
+            own_exe.as_deref(),
+            "retained-cache teardown",
+            todo_indices.len(),
+            driver_loaded,
+        )
+    {
+        tracing::warn!("{msg}");
+        eprintln!("{msg}");
+    }
     let through = failures.is_empty() && abandoned.is_empty() && merged.unmerged_shards == 0;
     let whole = is_whole(through, transient_oom, io_errs);
     // Persist the completed compile stamp ONLY when `is_whole` confirms zero
@@ -1647,7 +2253,28 @@ impl ShardRun {
         self.in_flight.len()
     }
 
+    pub(crate) fn progressed(&self) -> bool {
+        self.progressed
+    }
+
+    pub(crate) fn requeue_solo(&mut self, ordinal: u32) {
+        self.faulty.retain(|&o| o != ordinal);
+        self.abandoned.retain(|&o| o != ordinal);
+        self.left.insert(ordinal);
+        if !self.suspects.contains(&ordinal) {
+            self.suspects.push_front(ordinal);
+        }
+    }
+
     pub(crate) fn exited(&mut self, exit: Exit) -> Exited {
+        self.exited_with_options(exit, false)
+    }
+
+    pub(crate) fn exited_with_options(
+        &mut self,
+        exit: Exit,
+        requeue_done_on_crash: bool,
+    ) -> Exited {
         let progressed = std::mem::take(&mut self.progressed);
         let done = std::mem::take(&mut self.done_now);
         let in_flight: Vec<u32> = std::mem::take(&mut self.in_flight).into_iter().collect();
@@ -1659,7 +2286,7 @@ impl ShardRun {
                 ..Exited::default()
             };
         }
-        let requeued = if exit == Exit::Hung {
+        let requeued = if exit == Exit::Hung || (requeue_done_on_crash && exit == Exit::Crashed) {
             self.left.extend(done.iter().map(|&(ordinal, _, _)| ordinal));
             done
         } else {
@@ -2525,6 +3152,141 @@ mod tests {
         assert_eq!(translate_threads(32, Some(16)), 8);
         assert_eq!(translate_threads(32, Some(24)), 12);
         assert_eq!(translate_threads(32, Some(64)), 32);
+    }
+
+    #[test]
+    fn amd_dxc_cache_threshold_ownership_and_instance_check() {
+        assert!(amd_cache_file_owned_by_exe("larp.1234abcd.parc", "larp"));
+        assert!(amd_cache_file_owned_by_exe("LARP_cache.bin", "larp"));
+        assert!(amd_cache_file_owned_by_exe("larp-dx12.bin", "larp"));
+        assert!(!amd_cache_file_owned_by_exe("othergame.larp.bin", "larp"));
+        assert!(!amd_cache_file_owned_by_exe("la.bin", "larp"));
+        assert!(!amd_cache_file_owned_by_exe("ab.bin", "ab"));
+
+        let procs = [
+            (100u32, "larp.exe".to_owned()),
+            (200u32, "larp.exe".to_owned()),
+            (300u32, "explorer.exe".to_owned()),
+        ];
+        assert!(!has_other_instance(&procs, 200, 100, "larp.exe"));
+        assert!(has_other_instance(&procs, 200, 999, "larp.exe"));
+        assert!(has_other_instance(
+            &[
+                (100u32, "LARP.EXE".to_owned()),
+                (200u32, "larp.exe".to_owned()),
+                (400u32, "larp.exe".to_owned()),
+            ],
+            200,
+            100,
+            "larp.exe"
+        ));
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("bc-amd-dxc-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let owned_file = dir.join("larp.001.parc");
+        let other_file = dir.join("other.001.parc");
+        std::fs::write(&owned_file, vec![0u8; 32]).unwrap();
+        std::fs::write(&other_file, vec![0u8; 64]).unwrap();
+        let exe = Path::new(r"C:\Users\Secret\Games\larp.exe");
+
+        // Skip when another game instance is open or size <= threshold.
+        assert_eq!(maybe_purge_amd_dxc_cache_with_threshold(&dir, Some(exe), true, 16), (0, 0));
+        assert!(owned_file.exists());
+        assert_eq!(maybe_purge_amd_dxc_cache_with_threshold(&dir, Some(exe), false, 32), (0, 0));
+        assert!(owned_file.exists());
+
+        // Purge only exe-owned files when size > threshold.
+        assert_eq!(maybe_purge_amd_dxc_cache_with_threshold(&dir, Some(exe), false, 16), (32, 1));
+        assert!(!owned_file.exists());
+        assert!(other_file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn amd_device_refusal_retry_once_before_poison_and_uncompiled_check() {
+        assert!(is_amd_device_refusal(true, Some(DEVICE_REMOVED_EXIT_CODE), false, false, true));
+        assert!(is_amd_device_refusal(true, Some(1), false, true, false));
+        assert!(!is_amd_device_refusal(false, Some(DEVICE_REMOVED_EXIT_CODE), false, false, true));
+        assert!(!is_amd_device_refusal(true, Some(DEVICE_REMOVED_EXIT_CODE), true, false, true));
+        assert!(!is_amd_device_refusal(true, Some(-1073741819), false, false, true));
+
+        let pool = WorkerPool::new(3);
+        assert_eq!(pool.cap(), 3);
+        assert_eq!(pool.decrement_cap(), 2);
+        assert_eq!(pool.decrement_cap(), 1);
+        assert_eq!(pool.decrement_cap(), 1);
+
+        // AMD device refusal requeues completed-but-unflushed records on crash.
+        let mut amd_run = ShardRun::new(vec![10, 11, 12]);
+        assert_eq!(amd_run.next(), Next::Normal(vec![10, 11, 12]));
+        amd_run.started(10);
+        amd_run.finished(10, true, false);
+        amd_run.started(11);
+        let exited = amd_run.exited_with_options(Exit::Crashed, true);
+        assert_eq!(exited.requeued, [(10, true, false)]);
+        assert_eq!(amd_run.next(), Next::Isolated(11));
+
+        // First isolated crash/hang retries once alone before poisoning/abandoning.
+        let mut retried = HashSet::new();
+        amd_run.started(11);
+        let first_iso = amd_run.exited(Exit::Crashed);
+        assert_eq!(first_iso.faulty, [11]);
+        assert!(should_retry_solo_before_poison(&mut retried, 11));
+        amd_run.requeue_solo(11);
+        assert!(amd_run.faulty().is_empty());
+        assert_eq!(amd_run.next(), Next::Isolated(11));
+        amd_run.started(11);
+        let second_iso = amd_run.exited(Exit::Crashed);
+        assert_eq!(second_iso.faulty, [11]);
+        assert!(!should_retry_solo_before_poison(&mut retried, 11));
+
+        let mut hang_run = ShardRun::new(vec![20]);
+        let mut hang_retried = HashSet::new();
+        hang_run.started(20);
+        assert_eq!(hang_run.exited(Exit::Hung).abandoned, [20]);
+        assert!(should_retry_solo_before_poison(&mut hang_retried, 20));
+        hang_run.requeue_solo(20);
+        assert!(hang_run.abandoned().is_empty());
+        assert_eq!(hang_run.next(), Next::Isolated(20));
+        hang_run.started(20);
+        assert_eq!(hang_run.exited(Exit::Hung).abandoned, [20]);
+        assert!(!should_retry_solo_before_poison(&mut hang_retried, 20));
+
+        assert!(check_uncompiled_ordinals(10, 10, 0).is_ok());
+        assert!(check_uncompiled_ordinals(10, 9, 0).is_err());
+        assert!(check_uncompiled_ordinals(10, 10, 1).is_err());
+    }
+
+    #[test]
+    fn amd_zero_hit_warning_redacts_full_path_to_basename_only() {
+        let win_exe = Path::new(r"C:\Users\SecretUser\Games\larp.exe");
+        let unix_exe = Path::new("/home/secret/games/larp.exe");
+        assert_eq!(exe_basename_only(Some(win_exe)), "larp.exe");
+        assert_eq!(exe_basename_only(Some(unix_exe)), "larp.exe");
+        assert_eq!(exe_basename_only(None), "unknown.exe");
+
+        assert_eq!(format_amd_zero_hit_warning(Some(win_exe), "lookup", 0, 0), None);
+        assert_eq!(format_amd_zero_hit_warning(Some(win_exe), "lookup", 10, 1), None);
+        let msg = format_amd_zero_hit_warning(Some(win_exe), "lookup", 10, 0).unwrap();
+        assert!(msg.contains("larp.exe"));
+        assert!(msg.contains("0%"));
+        assert!(!msg.contains("SecretUser"));
+        assert!(!msg.contains("Users"));
+        assert!(!msg.contains("C:"));
+        assert!(!msg.contains('\\'));
+        assert!(!msg.contains('/'));
+    }
+
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    #[test]
+    fn win32_job_struct_abi_sizes_match_windows_sdk() {
+        assert_eq!(std::mem::size_of::<shard_job::JOBOBJECT_BASIC_LIMIT_INFORMATION>(), 64);
+        assert_eq!(std::mem::size_of::<shard_job::IO_COUNTERS>(), 48);
+        assert_eq!(std::mem::size_of::<shard_job::JOBOBJECT_EXTENDED_LIMIT_INFORMATION>(), 144);
     }
 }
 
