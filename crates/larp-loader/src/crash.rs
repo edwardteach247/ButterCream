@@ -1180,8 +1180,8 @@ fn split_module_offset(site: &str) -> Option<(&str, usize)> {
 }
 
 /// Known retail 1.0.2.1 title assertion RVAs and the registers carrying their
-/// diagnostics (offsets and meanings attributed to `46-ravana 9c7fadae`, `#1400`, `#1399`).
-const KNOWN_STOPS: [(usize, &str); 6] = [
+/// diagnostics (offsets and meanings attributed to `46-ravana 9c7fadae`/`c29bb994`, `#1400`, `#1399`).
+const KNOWN_STOPS: [(usize, &str); 7] = [
     (
         0x3_1F50,
         "title assertion: per-frame graphics pool exhausted at top (r12=pool, r14=bottom|(top<<32), r15=requested top)",
@@ -1189,6 +1189,10 @@ const KNOWN_STOPS: [(usize, &str); 6] = [
     (
         0x3_202C,
         "title assertion: per-frame graphics pool exhausted at bottom (r12=pool, r14=bottom|(top<<32), rsi=requested bottom)",
+    ),
+    (
+        larp_titledb::rvadb::w24::series_s_heap::HEAP_OOM_ASSERT_RVA,
+        "title assertion: main graphics heap out of room (Series S retail 1,277 MiB filled, e.g. under RT; hooks::capacities lifts to 3,840 MiB WC_HEAP and poolfix floor keeps >= 2,199 MiB when host RAM >= 16 GiB)",
     ),
     (
         0x4DA_6315,
@@ -2392,6 +2396,10 @@ mod w11_crash_tests {
             assert_eq!(known_stop(rva + 1), None);
         }
         assert!(known_stop(0x524_8F91).unwrap().contains("LARP_POOL_ROOM"));
+        let oom = larp_titledb::rvadb::w24::series_s_heap::HEAP_OOM_ASSERT_RVA;
+        assert!(known_stop(oom).unwrap().contains("main graphics heap"));
+        assert_eq!(known_stop(oom - 1), None);
+        assert_eq!(known_stop(oom + 1), None);
     }
 
     #[test]
