@@ -93,9 +93,12 @@ pub(crate) fn listed(n: u64) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     if CHECKED.swap(n, Relaxed) != n
         && let Some(f) = folder()
-        && std::fs::remove_file(f.join("now")).is_ok()
     {
-        NOW.store(n + 2, Relaxed);
+        if std::fs::remove_file(f.join("now")).is_ok() {
+            NOW.store(n + 2, Relaxed);
+        }
+        #[cfg(feature = "diagnostics")]
+        poll_flicker_trigger(n, f);
     }
     let on_demand = on_demand(n);
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
@@ -1951,6 +1954,105 @@ pub(crate) fn recent_levels() -> Vec<u8> {
     levels.iter().copied().collect()
 }
 
+#[cfg(any(feature = "diagnostics", test))]
+/// Frames between polls of the mid-run flicker/capture file trigger (`46-ravana a24e333`).
+const FLICKER_POLL_EVERY: u64 = 15;
+
+#[cfg(any(feature = "diagnostics", test))]
+/// Action parsed from a mid-run flicker trigger file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlickerAction {
+    Capture,
+    Toggle,
+    On,
+    Off,
+    TargetsAll,
+}
+
+#[cfg(any(feature = "diagnostics", test))]
+static FLICKER_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(feature = "diagnostics", test))]
+/// Returns `true` when the diagnostics mid-run flicker mode is toggled ON.
+pub fn flicker_active() -> bool {
+    FLICKER_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(any(feature = "diagnostics", test))]
+fn parse_flicker_words(text: &str) -> Vec<FlickerAction> {
+    text.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|w| !w.is_empty())
+        .filter_map(|word| match word.to_ascii_lowercase().as_str() {
+            "capture" | "now" => Some(FlickerAction::Capture),
+            "flicker" | "toggle" => Some(FlickerAction::Toggle),
+            "on" => Some(FlickerAction::On),
+            "off" => Some(FlickerAction::Off),
+            "targets" | "all" => Some(FlickerAction::TargetsAll),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(any(feature = "diagnostics", test))]
+fn apply_flicker_trigger_file(path: &std::path::Path, frame: u64) -> Vec<FlickerAction> {
+    use std::sync::atomic::Ordering;
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    if std::fs::remove_file(path).is_err() {
+        return Vec::new();
+    }
+    let actions = parse_flicker_words(&text);
+    for &action in &actions {
+        match action {
+            FlickerAction::Capture => {
+                NOW.store(frame + 2, Ordering::Relaxed);
+            }
+            FlickerAction::Toggle => {
+                let prev = FLICKER_ACTIVE.load(Ordering::Acquire);
+                FLICKER_ACTIVE.store(!prev, Ordering::Release);
+            }
+            FlickerAction::On => {
+                FLICKER_ACTIVE.store(true, Ordering::Release);
+            }
+            FlickerAction::Off => {
+                FLICKER_ACTIVE.store(false, Ordering::Release);
+            }
+            FlickerAction::TargetsAll => {
+                FLICKER_ACTIVE.store(true, Ordering::Release);
+                NOW.store(frame + 2, Ordering::Relaxed);
+            }
+        }
+    }
+    if !actions.is_empty() {
+        tracing::info!(
+            frame,
+            ?actions,
+            flicker = flicker_active(),
+            "diagnostics flicker trigger processed (LARP_FLICKER_TRIGGER)"
+        );
+    }
+    actions
+}
+
+#[cfg(feature = "diagnostics")]
+fn poll_flicker_trigger(frame: u64, capture_dir: &std::path::Path) {
+    if !frame.is_multiple_of(FLICKER_POLL_EVERY) {
+        return;
+    }
+    static TRIGGER_PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    let custom = TRIGGER_PATH.get_or_init(|| {
+        std::env::var_os("LARP_FLICKER_TRIGGER")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    if let Some(path) = custom.as_deref() {
+        let _ = apply_flicker_trigger_file(path, frame);
+    } else {
+        let _ = apply_flicker_trigger_file(&capture_dir.join("flicker"), frame);
+    }
+}
+
 #[cfg(test)]
 mod hdr_and_full_tests {
     use super::*;
@@ -2027,5 +2129,37 @@ mod hdr_and_full_tests {
         flag.store(true, std::sync::atomic::Ordering::Release);
         assert!(flag.swap(false, std::sync::atomic::Ordering::AcqRel));
         assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn diagnostics_flicker_trigger_parses_toggles_and_removes_file() {
+        use std::sync::atomic::Ordering;
+        assert_eq!(FLICKER_POLL_EVERY, 15);
+        assert_eq!(
+            parse_flicker_words("capture, toggle\nON  off  unknown,,targets"),
+            vec![
+                FlickerAction::Capture,
+                FlickerAction::Toggle,
+                FlickerAction::On,
+                FlickerAction::Off,
+                FlickerAction::TargetsAll,
+            ]
+        );
+        FLICKER_ACTIVE.store(false, Ordering::Release);
+        NOW.store(u64::MAX, Ordering::Relaxed);
+
+        let path = std::env::temp_dir().join(format!("larp-flicker-trig-{}.txt", std::process::id()));
+        std::fs::write(&path, "toggle, capture\n").unwrap();
+        let fired = apply_flicker_trigger_file(&path, 120);
+        assert_eq!(fired, vec![FlickerAction::Toggle, FlickerAction::Capture]);
+        assert!(!path.exists(), "trigger file must be consumed once");
+        assert!(flicker_active());
+        assert_eq!(NOW.load(Ordering::Relaxed), 122);
+
+        std::fs::write(&path, "off").unwrap();
+        let fired2 = apply_flicker_trigger_file(&path, 135);
+        assert_eq!(fired2, vec![FlickerAction::Off]);
+        assert!(!flicker_active());
+        NOW.store(u64::MAX, Ordering::Relaxed);
     }
 }

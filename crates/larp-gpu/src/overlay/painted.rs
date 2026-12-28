@@ -470,6 +470,7 @@ impl Recorder {
             0.0
         };
         let frame_ms = if title > 0.0 { 1000.0 / title } else { 0.0 };
+        let _ = super::panels::maybe_show_vram_notice(super::perf::cached_vram());
         let full = (kind == PanelKind::Full).then(|| {
             build_full_details(
                 title as f32,
