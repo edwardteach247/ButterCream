@@ -9583,52 +9583,6 @@ fn with_present_turn<Q: Eq, R>(
     }
 }
 
-/// Default cap of `LARP_INLINE_PIECE_COPIES=1` (8 MiB, ref `L3-vibox e51aaece`).
-const INLINE_PIECE_DEFAULT_BYTES: u64 = 8 << 20;
-static PIECES_INLINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static PIECE_BATCHES: [std::sync::atomic::AtomicU64; 2] = [
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-];
-
-/// Parses `LARP_INLINE_PIECE_COPIES` (default OFF for clean Tier 1 A/B).
-fn inline_piece_copies_for(raw: Option<&str>) -> Option<u64> {
-    let v = raw?.trim();
-    if matches!(v, "" | "0" | "false" | "FALSE" | "off" | "OFF") {
-        None
-    } else if matches!(v, "1" | "true" | "TRUE" | "on" | "ON") {
-        Some(INLINE_PIECE_DEFAULT_BYTES)
-    } else {
-        v.parse::<u64>().ok().filter(|&n| n > 0)
-    }
-}
-
-fn inline_piece_copies() -> Option<u64> {
-    static CAP: OnceLock<Option<u64>> = OnceLock::new();
-    *CAP.get_or_init(|| {
-        inline_piece_copies_for(std::env::var("LARP_INLINE_PIECE_COPIES").ok().as_deref())
-    })
-}
-
-#[inline]
-fn inline_copy_decision(
-    queue: usize,
-    copy_queue_idle: bool,
-    total_bytes: u64,
-    has_pieces: bool,
-    piece_cap: Option<u64>,
-) -> bool {
-    queue == crate::queues::GRAPHICS
-        && copy_queue_idle
-        && has_pieces
-        && piece_cap.is_some_and(|cap| total_bytes <= cap)
-}
-
-#[inline]
-fn copies_wait_for_tiles(pieces: bool, inline: bool) -> bool {
-    pieces && !inline
-}
-
 fn discard_deferred_frame<T>(released: bool, take_frame: impl FnOnce(bool) -> Option<T>) -> bool {
     if !released {
         let _ = take_frame(false);
@@ -20970,7 +20924,6 @@ impl Host {
     fn early_copy_kick(
         &self,
         number: u64,
-        is_graphics: bool,
         kick_pieces: bool,
         tracker: &mut CopyFenceTracker,
     ) -> Vec<crate::shadow::OwnedSend> {
@@ -21182,98 +21135,21 @@ impl Host {
                         self.copy_send_refs(number, &piece_copies);
                         drop(piece_copies);
                     } else {
-                        let piece_cap = inline_piece_copies();
-                        let copy_queue_idle = piece_cap.is_some()
-                            && !COPIES_UNSIGNALLED.load(Ordering::Relaxed)
-                            && self.copy_sent.load(Ordering::Acquire)
-                                <= self.copy_waited[crate::queues::GRAPHICS].load(Ordering::Acquire);
-                        let piece_bytes: u64 = pieces_fresh
-                            .iter()
-                            .chain(pieces_overwrite.iter())
-                            .fold(0u64, |acc, c| acc.saturating_add(c.len));
-                        let inline_pieces = inline_copy_decision(
-                            if is_graphics { crate::queues::GRAPHICS } else { crate::queues::COMPUTE },
-                            copy_queue_idle,
-                            piece_bytes,
-                            n_pieces > 0,
-                            piece_cap,
-                        );
                         if n_pieces > 0 {
                             crate::sparse::send(self);
-                            if copies_wait_for_tiles(true, inline_pieces) {
-                                self.copies_behind_tiles();
-                            }
-                        }
-                        let mut inlined_ok = false;
-                        if inline_pieces {
-                            if let Some((lease, cmd)) = self.small_list() {
-                                unsafe {
-                                    let all_pieces: Vec<_> =
-                                        pieces_fresh.iter().chain(pieces_overwrite.iter()).collect();
-                                    let mut widths: FastMap<usize, u64> = FastMap::default();
-                                    let mut seen_dsts = FastSet::default();
-                                    let mut back_bufs: Vec<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> = Vec::new();
-                                    for c in &all_pieces {
-                                        let dst_raw = c.to.as_raw() as usize;
-                                        let src_raw = c.from.as_raw() as usize;
-                                        let dst_w = *widths.entry(dst_raw).or_insert_with(|| c.to.GetDesc().Width);
-                                        let src_w = *widths.entry(src_raw).or_insert_with(|| c.from.GetDesc().Width);
-                                        if validate_buffer_copy(dst_raw, dst_w, c.at, src_raw, src_w, c.offset, c.len).is_ok() {
-                                            cmd.list.CopyBufferRegion(&c.to, c.at, &c.from, c.offset, c.len);
-                                            if seen_dsts.insert(dst_raw) {
-                                                back_bufs.push((
-                                                    &c.to,
-                                                    D3D12_RESOURCE_STATE_COPY_DEST,
-                                                    D3D12_RESOURCE_STATE_COMMON,
-                                                ));
-                                            }
-                                        }
-                                    }
-                                    if !back_bufs.is_empty() {
-                                        record_buffer_transitions7(&cmd.list7, &back_bufs, false);
-                                    }
-                                }
-                                let sent = unsafe { cmd.list.Close() };
-                                if sent.is_ok() {
-                                    self.exec_leaving(
-                                        crate::queues::GRAPHICS,
-                                        &[Some(cmd.list.clone().into())],
-                                    );
-                                    PIECES_INLINED.store(true, Ordering::Release);
-                                    PIECE_BATCHES[0].fetch_add(1, Ordering::Relaxed);
-                                    let mut piece_res: Vec<ID3D12Resource> = Vec::with_capacity(n_pieces * 2);
-                                    for c in pieces_fresh.iter().chain(pieces_overwrite.iter()) {
-                                        piece_res.push(c.to.clone());
-                                        piece_res.push(c.from.clone());
-                                    }
-                                    keep_small_with_resources(number, (lease, cmd), Vec::new(), piece_res);
-                                    inlined_ok = true;
-                                } else {
-                                    keep_small(number, (lease, cmd), Vec::new());
-                                }
-                            }
-                            if !inlined_ok {
-                                self.copies_behind_tiles();
-                                self.copies_behind_inlined_pieces();
-                                PIECE_BATCHES[1].fetch_add(1, Ordering::Relaxed);
-                            }
-                        } else if piece_cap.is_some() && n_pieces > 0 {
-                            self.copies_behind_inlined_pieces();
-                            PIECE_BATCHES[1].fetch_add(1, Ordering::Relaxed);
+                            self.copies_behind_tiles();
                         }
                         let zeros = up.iter().any(|s| s.tail > 0).then(|| self.zeros()).flatten();
                         let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
-                        if !inlined_ok {
-                            for c in pieces_fresh.iter().chain(pieces_overwrite.iter()) {
-                                copies.push(CopyRef {
-                                    class: c.class,
-                                    to: &c.to,
-                                    from: &c.from,
-                                    offset: c.offset,
-                                    at: c.at,
-                                    len: c.len,
-                                });
-                            }
+                        for c in pieces_fresh.iter().chain(pieces_overwrite.iter()) {
+                            copies.push(CopyRef {
+                                class: c.class,
+                                to: &c.to,
+                                from: &c.from,
+                                offset: c.offset,
+                                at: c.at,
+                                len: c.len,
+                            });
                         }
                         for send in &up {
                             let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
@@ -29311,23 +29187,6 @@ impl Host {
         with_graphics_turn(&self.graphics_turn, queue, || f(&self.queues[queue]))
     }
 
-    /// `LARP_INLINE_PIECE_COPIES` only: orders copy-queue writes behind an
-    /// earlier graphics-queue inlined piece batch via the graphics queue's
-    /// last signal (called under the submission lock; no cycle with `behind_copies`).
-    fn copies_behind_inlined_pieces(&self) {
-        if !PIECES_INLINED.swap(false, Ordering::AcqRel) {
-            return;
-        }
-        let g = crate::queues::GRAPHICS;
-        let value = self.signalled[g].load(Ordering::Acquire);
-        if value > 0 && should_emit_queue_wait(d3d12_debug(), fence_completed_value(&self.fences[g]), value) {
-            // SAFETY: copy queue and graphics fence remain live for the Host lifetime.
-            if let Err(e) = unsafe { queue_wait(&self.copy_queue, &self.fences[g], value) } {
-                fail(format_args!("copy queue could not wait for inlined pieces ({e})"));
-            }
-        }
-    }
-
     /// Presents `swap_chain` during a graphics turn while bracketing the DXGI
     /// call with Reflex PresentStart/PresentEnd when `reflex` is `Some` (`#6189`, `#6864`).
     pub(crate) fn present_swap_chain_args(
@@ -30081,7 +29940,7 @@ impl Host {
                         || r.has_held_spans.load(Ordering::Relaxed)
                         || r.fed_held_ptr.load(Ordering::Relaxed) != 0
                 });
-            self.early_copy_kick(this_submission, is_graphics, kick_pieces, &mut copy_tracker)
+            self.early_copy_kick(this_submission, kick_pieces, &mut copy_tracker)
         } else {
             Vec::new()
         };

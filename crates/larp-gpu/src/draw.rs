@@ -219,14 +219,6 @@ impl TableSlab {
     }
 }
 
-/// Per-stage bind fast-skip cache for consecutive draws sharing the exact same
-/// pipeline stage, descriptor tables, heap, `stage::moved()`, and `seen` counts.
-const STAGE_BIND_PERSISTENT_MAX: usize = 4;
-const STAGE_BIND_MADE_MAX: usize = 8;
-const STAGE_BIND_WAYS: usize = 4;
-#[cfg(not(feature = "diagnostics"))]
-const STAGE_BIND_DEFAULT_WAYS: usize = 0;
-
 /// Non-faulting L1D software prefetch hint (`prefetcht0` on x86-64).
 #[inline(always)]
 fn prefetch_t0<T>(ptr: *const T) {
@@ -249,94 +241,6 @@ fn ensure_dir_pin(pin: &mut Option<crate::shadow::DirPin>) {
     if pin.is_none() {
         ensure_dir_pin_slow(pin);
     }
-}
-
-#[cfg(not(feature = "diagnostics"))]
-struct StageBindCacheInsert<'a> {
-    bl: BoundLists<'a>,
-    plan: &'a crate::pipeline::host::Plan,
-    compute: bool,
-    bind_idx: usize,
-    stage_idx: usize,
-    cache_ways: usize,
-    list_id: u64,
-    pso_raw: usize,
-    now: &'a Counts,
-    shift_epoch: u64,
-    list_view_ptr: u64,
-    made_mask: u64,
-    made_offsets: &'a [std::mem::MaybeUninit<u32>; MADE_INLINE_SLOTS],
-}
-
-#[cfg_attr(feature = "diagnostics", allow(dead_code))]
-#[derive(Clone, Copy)]
-struct StageBindCache {
-    list_id: u64,
-    part: u64,
-    live: u64,
-    heap_key: usize,
-    pso_raw: usize,
-    stage_idx: u8,
-    table_gen: u64,
-    constants_gen: u64,
-    has_indexed: bool,
-    counts: Counts,
-    shift_epoch: u64,
-    persistent_len: u8,
-    persistent: [(u32, u64); STAGE_BIND_PERSISTENT_MAX],
-    list_view_ptr: u64,
-    made_mask: u64,
-    made_len: u8,
-    made: [(u8, u32); STAGE_BIND_MADE_MAX],
-}
-
-impl Default for StageBindCache {
-    fn default() -> Self {
-        Self {
-            list_id: 0,
-            part: 0,
-            live: 0,
-            heap_key: 0,
-            pso_raw: 0,
-            stage_idx: 0,
-            table_gen: 0,
-            constants_gen: 0,
-            has_indexed: false,
-            counts: Counts::default(),
-            shift_epoch: 0,
-            persistent_len: 0,
-            persistent: [(0, 0); STAGE_BIND_PERSISTENT_MAX],
-            list_view_ptr: 0,
-            made_mask: 0,
-            made_len: 0,
-            made: [(0, 0); STAGE_BIND_MADE_MAX],
-        }
-    }
-}
-
-/// Active associativity of `State::stage_bind_cache` (`LARP_STAGE_CACHE_WAYS=0..=4`,
-/// default `0` / disabled since Tracy profiling showed a 99.42% miss rate on
-/// transient tables while inline storage bloated `State` by ~10 KiB and hurt
-/// `land: lists reset`). Opt-in via `LARP_STAGE_CACHE_WAYS=1..=4`.
-#[cfg(not(feature = "diagnostics"))]
-#[inline(always)]
-fn stage_cache_ways() -> usize {
-    static WAYS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
-    let w = WAYS.load(Ordering::Relaxed);
-    if w != u8::MAX {
-        return usize::from(w);
-    }
-    #[cold]
-    #[inline(never)]
-    fn init() -> usize {
-        let w = std::env::var("LARP_STAGE_CACHE_WAYS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(STAGE_BIND_DEFAULT_WAYS, |n| n.min(STAGE_BIND_WAYS)) as u8;
-        WAYS.store(w, Ordering::Relaxed);
-        usize::from(w)
-    }
-    init()
 }
 
 const MADE_INLINE_SLOTS: usize = 16;
@@ -432,12 +336,7 @@ const BIND_FLAG_W4_STATS: u8 = 1 << 1;
 #[cfg(not(feature = "diagnostics"))]
 const BIND_FLAG_SHARED_READS: u8 = 1 << 2;
 const BIND_FLAG_UNBUILT: u8 = 1 << 3;
-#[cfg(not(feature = "diagnostics"))]
-const BIND_FLAG_WAYS_SHIFT: u8 = 4;
-#[cfg(not(feature = "diagnostics"))]
-const BIND_FLAG_WAYS_MASK: u8 = 0x7 << BIND_FLAG_WAYS_SHIFT;
 const BIND_FLAG_INIT: u8 = 1 << 7;
-const _: () = assert!(STAGE_BIND_WAYS <= 7);
 
 /// Single-byte coalesced snapshot of immutable process-lifetime draw/bind flags,
 /// replacing 5 separate `AtomicU8` loads and init branches across `bind_inner`,
@@ -466,10 +365,6 @@ fn bind_flags() -> u8 {
         }
         if unbuilt_on() {
             f |= BIND_FLAG_UNBUILT;
-        }
-        #[cfg(not(feature = "diagnostics"))]
-        {
-            f |= ((stage_cache_ways() as u8) & 0x7) << BIND_FLAG_WAYS_SHIFT;
         }
         FLAGS.store(f, Ordering::Relaxed);
         f
@@ -1224,10 +1119,6 @@ pub(crate) struct State {
     mdei_table_dirty_mask: [u64; 2],
     /// Per-list 2-way CLOCK memo of resolved `DirectConstant` root views (`Mangrove` `DirectMemo`).
     direct: DirectMemo,
-    /// Opt-in per-bind-point stage table-list fast-skip cache (allocated lazily
-    /// only when `LARP_STAGE_CACHE_WAYS >= 1`, keeping `State` ~10 KiB leaner by default).
-    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
-    stage_bind_cache: Option<Box<[[[StageBindCache; STAGE_BIND_WAYS]; 4]; 2]>>,
     /// Inline 1-entry cache of `(kind, stride, raw_cmd_signature)` avoiding TLS
     /// `host_signature_raw` lookup on 95%+ of `ExecuteIndirect` calls.
     last_indirect_sig: (u32, u32, usize),
@@ -5580,7 +5471,6 @@ impl State {
             view_gen,
             mdei_table_dirty_mask,
             direct,
-            stage_bind_cache,
             last_indirect_sig,
             table_slab,
             quad_mask,
@@ -5746,10 +5636,6 @@ impl State {
         *constants_gen = [0; 2];
         *view_gen = [0; 2];
         *mdei_table_dirty_mask = [0; 2];
-        // Wave D.2: `StageBindCache` entries validate `c.list_id == list_id && c.part == self.part`.
-        // Every `HostList` reset stamps a strictly monotonic `fresh_id()`, so old entries can never
-        // match across resets — skip scrubbing 32 dirty cache lines (`2 KiB`) per list reset!
-        let _ = stage_bind_cache;
         *last_indirect_sig = (0, 0, 0);
         if table_slab.list_id != 0 {
             table_slab.clear();
@@ -5961,9 +5847,6 @@ impl State {
             };
         }
         bytes += self.built_pool_bytes;
-        if self.stage_bind_cache.is_some() {
-            bytes += std::mem::size_of::<[[[StageBindCache; STAGE_BIND_WAYS]; 4]; 2]>();
-        }
         if self.ia_mirror.is_some() {
             bytes += std::mem::size_of::<HostIaMirror>();
         }
@@ -7674,8 +7557,6 @@ impl State {
         // `W23A-14` (`11-larp-rtx aaf66d5b`): clear buffer-view lookup on list cut
         // so the new host list re-runs `readable` without discarding allocated slots.
         self.byte_views.clear();
-        // `stage_bind_cache` validates `c.part == self.part` (just incremented above),
-        // so zeroing `list_id` on every cut/replay is redundant.
         for block in &mut self.upload_blocks {
             block.copy = None;
         }
@@ -8580,8 +8461,6 @@ impl State {
         let w4_stats = (bflags & BIND_FLAG_W4_STATS) != 0;
         let fast_heap_tables = Self::fast_heap_tables();
         #[cfg(not(feature = "diagnostics"))]
-        let cache_ways_cfg = usize::from((bflags & BIND_FLAG_WAYS_MASK) >> BIND_FLAG_WAYS_SHIFT);
-        #[cfg(not(feature = "diagnostics"))]
         let shared_reads_on = (bflags & BIND_FLAG_SHARED_READS) != 0;
         let list_id = list.id();
         let mut heap_tbl0: Option<u64> = None;
@@ -8651,102 +8530,40 @@ impl State {
                         None
                     }
                     Some(bl) => {
-                        #[cfg(not(feature = "diagnostics"))]
-                        let stage_idx = _stage_idx;
-                        #[cfg(not(feature = "diagnostics"))]
-                        let cache_ways = if stage_idx < 4 { cache_ways_cfg } else { 0 };
-                        // NS3-1.3 / NS3-3.2: evaluate `oldshadows::passed_over()` BEFORE
-                        // checking `stage_bind_cache` so (a) tracer `Seen::last` stays
-                        // current across cache-hit frames (no false `Why::Gap`) and
-                        // (b) camera cuts / post-load gaps bypass cached history SRVs.
+                        // NS3-1.3 / NS3-3.2: evaluate `oldshadows::passed_over()` so tracer
+                        // `Seen::last` stays current across frames (no false `Why::Gap`) and
+                        // camera cuts / post-load gaps substitute null history SRVs.
                         let pass_over_old_shadows =
                             stage.old_shadows && crate::oldshadows::passed_over();
-                        #[cfg(feature = "diagnostics")]
-                        let cache_hit: Option<(Arg, u64)> = None;
-                        #[cfg(not(feature = "diagnostics"))]
-                        let shift_epoch = if cache_ways > 0 && !pass_over_old_shadows && bctx.pack_t252 {
-                            get_shift_epoch(&mut bctx.cached_shift_epoch, bl.host)
-                        } else {
-                            0
-                        };
-                        #[cfg(not(feature = "diagnostics"))]
-                        let cache_hit = if cache_ways > 0 && !old_shadows_bypass_bind_cache(stage.old_shadows, pass_over_old_shadows) {
-                            self.lookup_stage_bind_cache_cold(
-                                list,
-                                list_id,
-                                bl.heap_key,
-                                pso_raw,
-                                bind_idx,
-                                stage_idx,
-                                cache_ways,
-                                shift_epoch,
-                                stage.fixed_list.is_some(),
-                                &mut bctx.stage_counts,
-                                &mut bctx.made_mask,
-                                &mut bctx.made_offsets,
-                            )
-                        } else {
-                            None
-                        };
-                        if let Some(view) = cache_hit {
-                            let _zh = larp_tracy::zone_fine!("bind: tables_cache_hit");
-                            Some(view)
-                        } else {
-                            let _zm = larp_tracy::zone_fine!("bind: tables_miss");
-                            if !self.scratch.made.is_empty() {
-                                self.scratch.made.clear();
-                            }
-                            #[cfg(not(feature = "diagnostics"))]
-                            let shared_reads: &[crate::pipeline::host::SharedTableRead] =
-                                if !compute && _stage_idx == 0 && shared_reads_on {
-                                    &p.shared_table_reads
-                                } else {
-                                    &[]
-                                };
-                            #[cfg(feature = "diagnostics")]
-                            let shared_reads: &[crate::pipeline::host::SharedTableRead] = &[];
-                            let call = StageListsCall {
-                                list,
-                                bl,
-                                t,
-                                plan,
-                                fixed_list: stage.fixed_list,
-                                shared_reads,
-                                compute,
-                                stores: stage_stores,
-                            };
-                            self.no_old_shadows = pass_over_old_shadows;
-                            let view = self.table_lists(&call, &mut bctx);
-                            #[cfg(not(feature = "diagnostics"))]
-                            let passed_old_shadows = self.no_old_shadows;
-                            self.no_old_shadows = false;
-                            if let Some(_v) = view {
-                                #[cfg(not(feature = "diagnostics"))]
-                                if cache_ways > 0
-                                    && !passed_old_shadows
-                                    && let Some(ref now) = bctx.stage_counts
-                                {
-                                    self.populate_stage_bind_cache(&StageBindCacheInsert {
-                                        bl,
-                                        plan,
-                                        compute,
-                                        bind_idx,
-                                        stage_idx,
-                                        cache_ways,
-                                        list_id,
-                                        pso_raw,
-                                        now,
-                                        shift_epoch,
-                                        list_view_ptr: _v.1,
-                                        made_mask: bctx.made_mask,
-                                        made_offsets: &bctx.made_offsets,
-                                    });
-                                }
-                            } else {
-                                lists_failed = true;
-                            }
-                            view
+                        if !self.scratch.made.is_empty() {
+                            self.scratch.made.clear();
                         }
+                        #[cfg(not(feature = "diagnostics"))]
+                        let shared_reads: &[crate::pipeline::host::SharedTableRead] =
+                            if !compute && _stage_idx == 0 && shared_reads_on {
+                                &p.shared_table_reads
+                            } else {
+                                &[]
+                            };
+                        #[cfg(feature = "diagnostics")]
+                        let shared_reads: &[crate::pipeline::host::SharedTableRead] = &[];
+                        let call = StageListsCall {
+                            list,
+                            bl,
+                            t,
+                            plan,
+                            fixed_list: stage.fixed_list,
+                            shared_reads,
+                            compute,
+                            stores: stage_stores,
+                        };
+                        self.no_old_shadows = pass_over_old_shadows;
+                        let view = self.table_lists(&call, &mut bctx);
+                        self.no_old_shadows = false;
+                        if view.is_none() {
+                            lists_failed = true;
+                        }
+                        view
                     }
                 }
             } else {
@@ -9378,92 +9195,6 @@ impl State {
         }
     }
 
-    #[cfg(not(feature = "diagnostics"))]
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn lookup_stage_bind_cache_cold(
-        &mut self,
-        list: &HostList,
-        list_id: u64,
-        heap_key: usize,
-        pso_raw: usize,
-        bind_idx: usize,
-        stage_idx: usize,
-        cache_ways: usize,
-        shift_epoch: u64,
-        fixed_list: bool,
-        stage_counts: &mut Option<Counts>,
-        made_mask: &mut u64,
-        made_offsets: &mut [std::mem::MaybeUninit<u32>; MADE_INLINE_SLOTS],
-    ) -> Option<(Arg, u64)> {
-        let cache = self.stage_bind_cache.as_deref_mut()?;
-        let live_serial = self.live.serial();
-        let tgen = self.table_gen[bind_idx];
-        let cgen = self.constants_gen[bind_idx];
-        for way in 0..cache_ways {
-            let c = &cache[bind_idx][stage_idx][way];
-            if c.list_id == list_id
-                && c.part == self.part
-                && c.live == live_serial
-                && c.heap_key == heap_key
-                && c.pso_raw == pso_raw
-                && c.stage_idx == stage_idx as u8
-                && c.table_gen == tgen
-                && c.shift_epoch == shift_epoch
-                && (!c.has_indexed || c.constants_gen == cgen)
-            {
-                let now = match *stage_counts {
-                    Some(now) => now,
-                    None => {
-                        let moved = crate::descriptor::stage::moved_domains();
-                        self.seen.refreshes_now(list);
-                        self.seen.textures_now(list);
-                        self.seen.objects_now();
-                        let now = Counts {
-                            moved,
-                            buffers: self.seen.buffers_emptied,
-                            textures: self.seen.textures_emptied,
-                            objects: self.seen.objects_emptied,
-                        };
-                        *stage_counts = Some(now);
-                        now
-                    }
-                };
-                if c.counts == now {
-                    let mut p_ok = true;
-                    for &(pi, pw) in &c.persistent[..usize::from(c.persistent_len)] {
-                        if crate::tablefill::writes(pi) != pw {
-                            p_ok = false;
-                            break;
-                        }
-                    }
-                    if p_ok {
-                        *made_mask = c.made_mask;
-                        let made_len = usize::from(c.made_len);
-                        if !self.scratch.made.is_empty() {
-                            self.scratch.made.clear();
-                        }
-                        for &(slot, off) in &c.made[..made_len] {
-                            if (slot as usize) < MADE_INLINE_SLOTS {
-                                made_offsets[slot as usize].write(off);
-                            } else {
-                                self.scratch.made.push((slot, off));
-                            }
-                        }
-                        let arg = if fixed_list { Arg::Srv } else { Arg::Table };
-                        let ptr = c.list_view_ptr;
-                        if way > 0 {
-                            cache[bind_idx][stage_idx].swap(0, way);
-                        }
-                        return Some((arg, ptr));
-                    }
-                }
-            }
-        }
-        None
-    }
-
     #[cold]
     #[inline(never)]
     fn bind_layer_constants_cold(&mut self, list: &HostList, compute: bool, param: u32) {
@@ -9564,106 +9295,6 @@ impl State {
             unsafe { list9.RSSetDepthBias(bias[0], bias[1], bias[2]) };
             self.host_depth_bias = Some(bias);
         }
-    }
-
-    /// Outlined `StageBindCache` miss insertion path passed via a single
-    /// register reference (zero Win64 stack-arg spills; reduces `bind_inner` L1I/iTLB pressure).
-    #[cfg(not(feature = "diagnostics"))]
-    #[cold]
-    #[inline(never)]
-    fn populate_stage_bind_cache(&mut self, ins: &StageBindCacheInsert<'_>) {
-        let StageBindCacheInsert {
-            bl,
-            plan,
-            compute,
-            bind_idx,
-            stage_idx,
-            cache_ways,
-            list_id,
-            pso_raw,
-            now,
-            shift_epoch,
-            list_view_ptr,
-            made_mask,
-            made_offsets,
-        } = *ins;
-        let mut made_cache_inline: [(u8, u32); STAGE_BIND_MADE_MAX] = [(0, 0); STAGE_BIND_MADE_MAX];
-        let mut made_cache_len: usize = 0;
-        let mut bits = made_mask;
-        while bits != 0 {
-            let slot = bits.trailing_zeros() as u8;
-            bits &= bits - 1;
-            if made_cache_len >= STAGE_BIND_MADE_MAX {
-                return;
-            }
-            let off = if (slot as usize) < MADE_INLINE_SLOTS {
-                // SAFETY: `slot` came from a set bit of `made_mask`.
-                unsafe { made_offsets[slot as usize].assume_init() }
-            } else {
-                match find_made_offset(&self.scratch.made, slot) {
-                    Some(off) => off,
-                    None => return,
-                }
-            };
-            made_cache_inline[made_cache_len] = (slot, off);
-            made_cache_len += 1;
-        }
-        let mut p_len = 0usize;
-        let mut p_arr = [(0u32, 0u64); STAGE_BIND_PERSISTENT_MAX];
-        let mut has_indexed = false;
-        let slots_ref = &self.table_slots[bind_idx];
-        let roots_ref = self.roots_ref(compute);
-        for tp in &plan.tables {
-            if !tp.indexed.is_empty() {
-                has_indexed = true;
-            }
-            if let Some(&Root::Table(table)) = roots_ref.get(usize::from(tp.slot))
-                && bl.heap.index(table).is_some()
-                && let Some(s) = slots_ref
-                    .get(usize::from(tp.slot))
-                    .filter(|s| s.state_gen == self.slot_table_gen && s.table == table)
-                && let Described::Persistent(pi) = s.described
-            {
-                if p_len < STAGE_BIND_PERSISTENT_MAX {
-                    p_arr[p_len] = (pi, crate::tablefill::writes(pi));
-                    p_len += 1;
-                } else {
-                    return;
-                }
-            }
-        }
-        let cache = self
-            .stage_bind_cache
-            .get_or_insert_with(|| Box::new([[[StageBindCache::default(); STAGE_BIND_WAYS]; 4]; 2]));
-        let set = &mut cache[bind_idx][stage_idx];
-        if cache_ways > 1 {
-            // Evict an existing slot for the same PSO if present, else shift LRU.
-            let slot = (0..cache_ways)
-                .find(|&w| set[w].list_id == list_id && set[w].pso_raw == pso_raw)
-                .unwrap_or(cache_ways - 1);
-            for w in (1..=slot).rev() {
-                set[w] = set[w - 1];
-            }
-        }
-        set[0] = StageBindCache {
-            list_id,
-            part: self.part,
-            live: self.live.serial(),
-            heap_key: bl.heap_key,
-            pso_raw,
-            stage_idx: stage_idx as u8,
-            table_gen: self.table_gen[bind_idx],
-            constants_gen: self.constants_gen[bind_idx],
-            has_indexed,
-            counts: *now,
-            shift_epoch,
-            persistent_len: p_len as u8,
-            persistent: p_arr,
-            list_view_ptr,
-            made_mask,
-            made_len: made_cache_len as u8,
-            made: made_cache_inline,
-        };
     }
 
     /// Outlined rare `> 64` dwords `user_data` path (keeps `bind_inner` compact in L1I).
@@ -19594,14 +19225,6 @@ fn note_indirect_ser_fallback_cold(
     }
 }
 
-/// True when a local-light shadow tracer must bypass `stage_bind_cache` to
-/// substitute null SRVs for `crate::oldshadows::HISTORY` (`NS3-1.3`/`NS3-3.2`).
-#[cfg(any(not(feature = "diagnostics"), test))]
-#[inline(always)]
-const fn old_shadows_bypass_bind_cache(stage_old_shadows: bool, passed_over: bool) -> bool {
-    stage_old_shadows && passed_over
-}
-
 /// Replaces `crate::oldshadows::HISTORY` (`[10, 11]`) entries in `table_words`
 /// with `null_slot` so local-light RT shadow tracers drop stale history frames.
 #[inline]
@@ -19806,12 +19429,7 @@ mod old_shadows_tests {
     use super::*;
 
     #[test]
-    fn old_shadows_bypasses_bind_cache_and_substitutes_history_null_srvs() {
-        assert!(!old_shadows_bypass_bind_cache(false, false));
-        assert!(!old_shadows_bypass_bind_cache(false, true));
-        assert!(!old_shadows_bypass_bind_cache(true, false));
-        assert!(old_shadows_bypass_bind_cache(true, true));
-
+    fn old_shadows_substitutes_history_null_srvs() {
         let mut words = [0x1111u32; 16];
         let null_slot = 0xDEAD_0000u32;
         apply_old_shadows_null_srvs(&mut words, null_slot);
