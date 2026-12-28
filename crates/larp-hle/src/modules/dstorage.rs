@@ -3906,6 +3906,29 @@ const WORK_BATCH_BULK: usize = 16;
 const WORK_BATCH_FAST: usize = 8;
 const WORK_BATCH_MAX_SRC_BYTES: u64 = 16 << 20;
 const WORK_BATCH_MAX_BCPACK_DST_BYTES: u64 = 1 << 20;
+/// Base size (`64 KiB`, `16 x 64 KiB = 1 MiB` per worker) and ceiling (`128 KiB`
+/// for unaligned `64 KiB` reads or `64 KiB`-sector volumes) for the per-worker
+/// small `ArchiveAligned` pool. Keeps `<64 KiB` `Win11 IoRing` unbuffered batch
+/// reads out of `SHARED_POOL_MIN_CLASS` (`256 KiB`), eliminating the `77,993`
+/// `shared_pool_evicts` / `32.88 GB` `VirtualAlloc` storm seen on `pc-6700xt`.
+const SMALL_ALIGNED_BASE_BYTES: usize = 64 << 10;
+const SMALL_ALIGNED_MAX_BYTES: usize = 128 << 10;
+
+#[inline]
+const fn small_aligned_bucket(len: usize, align: usize) -> usize {
+    let min_sz = if len > align { len } else { align };
+    let base = if min_sz > SMALL_ALIGNED_BASE_BYTES {
+        min_sz
+    } else {
+        SMALL_ALIGNED_BASE_BYTES
+    };
+    let pow2 = base.next_power_of_two();
+    if pow2 > SMALL_ALIGNED_MAX_BYTES {
+        SMALL_ALIGNED_MAX_BYTES
+    } else {
+        pow2
+    }
+}
 
 #[inline]
 fn next_backlog_unpinned(currently_unpinned: bool, pending: usize, high_water: usize) -> bool {
@@ -3924,6 +3947,7 @@ fn next_backlog_unpinned(currently_unpinned: bool, pending: usize, high_water: u
 pub(super) struct BatchScratch {
     bufs: Vec<Vec<u8>>,
     aligned_bufs: Vec<AlignedBuf>,
+    small_aligned_bufs: Vec<AlignedBuf>,
     in_use_bytes: usize,
     tracker: scratch::WindowTracker,
 }
@@ -3933,6 +3957,7 @@ impl BatchScratch {
         Self {
             bufs: Vec::new(),
             aligned_bufs: Vec::new(),
+            small_aligned_bufs: Vec::new(),
             in_use_bytes: 0,
             tracker: scratch::WindowTracker::new(),
         }
@@ -4002,6 +4027,29 @@ impl BatchScratch {
     }
 
     fn take_aligned(&mut self, len: usize, align: usize) -> Option<AlignedBuf> {
+        if len <= SMALL_ALIGNED_MAX_BYTES && align <= SMALL_ALIGNED_MAX_BYTES {
+            let best_small = self
+                .small_aligned_bufs
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.fits(len, align))
+                .min_by_key(|(_, b)| b.cap())
+                .map(|(i, _)| i);
+            let buf = match best_small {
+                Some(i) => self.small_aligned_bufs.swap_remove(i),
+                None => {
+                    let want = if len == 0 {
+                        0
+                    } else {
+                        small_aligned_bucket(len, align)
+                    };
+                    AlignedBuf::new(want, align)?
+                }
+            };
+            self.in_use_bytes = self.in_use_bytes.saturating_add(len);
+            self.tracker.note(self.in_use_bytes);
+            return Some(buf);
+        }
         let best = self
             .aligned_bufs
             .iter()
@@ -4051,6 +4099,14 @@ impl BatchScratch {
         let retain_cap = current_unbuf_retain_cap();
         let cap = buf.cap();
         if cap == 0 {
+            return;
+        }
+        if cap <= SMALL_ALIGNED_MAX_BYTES {
+            // Keep `<= 128 KiB` unbuffered batch buffers strictly local so they
+            // never evict hot `8/16 MiB` slots or churn `shared_aligned_pool`.
+            if self.small_aligned_bufs.len() < WORK_BATCH_BULK {
+                self.small_aligned_bufs.push(buf);
+            }
             return;
         }
         if cap > retain_cap {
@@ -4140,13 +4196,16 @@ impl BatchScratch {
     }
 
     pub(super) fn holding(&self) -> bool {
-        !self.bufs.is_empty() || !self.aligned_bufs.is_empty()
+        !self.bufs.is_empty()
+            || !self.aligned_bufs.is_empty()
+            || !self.small_aligned_bufs.is_empty()
     }
 
     pub(super) fn total_capacity(&self) -> usize {
         let plain: usize = self.bufs.iter().map(Vec::capacity).sum();
         let aligned: usize = self.aligned_bufs.iter().map(AlignedBuf::cap).sum();
-        plain.saturating_add(aligned)
+        let small: usize = self.small_aligned_bufs.iter().map(AlignedBuf::cap).sum();
+        plain.saturating_add(aligned).saturating_add(small)
     }
 
     pub(super) fn after_batch(&mut self) {
@@ -4182,6 +4241,16 @@ impl BatchScratch {
                 false
             }
         });
+        self.small_aligned_bufs.retain(|b| {
+            let cap = b.cap();
+            if cap <= budget && kept.saturating_add(cap) <= budget {
+                kept += cap;
+                true
+            } else {
+                freed += cap;
+                false
+            }
+        });
         self.bufs.retain(|v| {
             let cap = v.capacity();
             if cap <= budget && kept.saturating_add(cap) <= budget {
@@ -4199,7 +4268,10 @@ impl BatchScratch {
         self.in_use_bytes = 0;
         let freed_plain: usize = self.bufs.drain(..).map(|v| v.capacity()).sum();
         let freed_aligned: usize = self.aligned_bufs.drain(..).map(|b| b.cap()).sum();
-        let freed = freed_plain.saturating_add(freed_aligned);
+        let freed_small: usize = self.small_aligned_bufs.drain(..).map(|b| b.cap()).sum();
+        let freed = freed_plain
+            .saturating_add(freed_aligned)
+            .saturating_add(freed_small);
         self.tracker.reset();
         scratch::record_released_idle(freed);
         freed
@@ -10112,7 +10184,7 @@ mod queue_tests {
         let mut bs = BatchScratch::new();
         let b = bs.take_aligned(70_000, sector).unwrap();
         assert!((b.as_ptr() as usize).is_multiple_of(sector));
-        assert_eq!(b.cap(), SHARED_POOL_MIN_CLASS);
+        assert_eq!(b.cap(), SMALL_ALIGNED_MAX_BYTES);
         bs.give_aligned(b, 70_000);
         assert!(bs.holding());
         assert!(bs.total_capacity() >= 70_000);
@@ -11141,6 +11213,62 @@ mod queue_tests {
     }
 
     static LARGE_UNBUF_CAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn small_aligned_batch_slab_stays_local_and_avoids_shared_pool_evicts() {
+        let mut bs = BatchScratch::new();
+        let mut held = Vec::new();
+        let mut warm_ptrs = std::collections::HashSet::new();
+        for i in 0..WORK_BATCH_BULK {
+            let len = if i % 2 == 0 { 4096 } else { 32768 };
+            let b = bs.take_aligned(len, 4096).unwrap();
+            assert_eq!(b.cap(), SMALL_ALIGNED_BASE_BYTES);
+            assert!(b.fits(len, 4096));
+            warm_ptrs.insert(b.as_ptr() as usize);
+            held.push((b, len));
+        }
+        assert_eq!(bs.small_aligned_bufs.len(), 0);
+        for (b, len) in held.drain(..) {
+            bs.give_aligned(b, len);
+        }
+        assert_eq!(bs.small_aligned_bufs.len(), WORK_BATCH_BULK);
+        assert_eq!(bs.aligned_bufs.len(), 0);
+        assert_eq!(bs.total_capacity(), WORK_BATCH_BULK * SMALL_ALIGNED_BASE_BYTES);
+
+        // Subsequent 4 KiB..64 KiB batches reuse the exact 16 warm pointers (0 new OS allocs).
+        for _ in 0..4 {
+            let mut reuse_ptrs = std::collections::HashSet::new();
+            for _ in 0..WORK_BATCH_BULK {
+                let b = bs.take_aligned(12288, 4096).unwrap();
+                reuse_ptrs.insert(b.as_ptr() as usize);
+                held.push((b, 12288));
+            }
+            assert_eq!(reuse_ptrs, warm_ptrs);
+            for (b, len) in held.drain(..) {
+                bs.give_aligned(b, len);
+            }
+        }
+
+        // Overflow beyond `WORK_BATCH_BULK` drops locally without touching `aligned_bufs`.
+        let extra = bs.take_aligned(68 << 10, 4096).unwrap();
+        assert_eq!(extra.cap(), SMALL_ALIGNED_MAX_BYTES);
+        bs.give_aligned(extra, 68 << 10);
+        assert_eq!(bs.small_aligned_bufs.len(), WORK_BATCH_BULK);
+        assert_eq!(bs.aligned_bufs.len(), 0);
+
+        // Idle release drains all 16 x 64 KiB = 1 MiB.
+        assert_eq!(bs.release_idle(), WORK_BATCH_BULK * SMALL_ALIGNED_BASE_BYTES);
+        assert!(!bs.holding());
+
+        // Unaligned 64 KiB read (`range.len = 68 KiB`) buckets to 128 KiB and stays local.
+        let b68 = bs.take_aligned(68 << 10, 4096).unwrap();
+        assert_eq!(b68.cap(), SMALL_ALIGNED_MAX_BYTES);
+        bs.give_aligned(b68, 68 << 10);
+        assert_eq!(bs.small_aligned_bufs.len(), 1);
+        assert_eq!(bs.aligned_bufs.len(), 0);
+        assert_eq!(bs.release_idle(), SMALL_ALIGNED_MAX_BYTES);
+        assert!(!bs.holding());
+    }
 
     #[test]
     fn batch_scratch_large_pow2_bucket_and_over_cap_stats() {
