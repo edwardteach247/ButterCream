@@ -1528,132 +1528,173 @@ unsafe fn lookup_entity_fade_params_write_at(
     }
 }
 
-/// Shared zero-frame Windows x64 leaf body for uncached entity fade lookups.
-/// Expects `r10 = meta`, `ecx = idx`, `rdx = out_a`, `r8 = out_b`, `r9 = out_c`,
-/// `[rsp+0x28..0x38] = out_d..out_f`. Touches only volatile GPRs (`rax, rcx, rdx,
-/// r8, r9, r10, r11`) and VEX-128 `xmm0..xmm1` (zero pushes/pops/`sub rsp`, no
-/// `.pdata` unwind overhead, no `vzeroupper` needed).
+// Zero-frame Windows x64 leaf assembly for `LOOKUP_ENTITY_FADE_PARAMS_RVA`
+// (`global_asm!` + full `.seh_proc`/`.seh_endprologue`/`.seh_endproc` metadata,
+// matching `larp-gpu::safecopy` and keeping `NAKED_ATTR_ALLOWLIST = 0/0/0`).
+// - Single `.text` copy shared by `larp_recomp_lookup_entity_fade_params` and
+//   `larp_lookup_entity_fade_params_write`.
+// - Expects `ecx = idx`, `rdx = out_a`, `r8 = out_b`, `r9 = out_c`,
+//   `[rsp+0x28..0x38] = out_d..out_f`.
+// - Touches only volatile GPRs (`rax, rcx, rdx, r8, r9, r10, r11`) and VEX-128
+//   `xmm0..xmm1` (0 pushes, 0 pops, 0 `sub rsp`, no `vzeroupper` needed).
 #[cfg(all(windows, target_arch = "x86_64", target_feature = "avx"))]
-macro_rules! entity_fade_lookup_naked_asm {
-    ($($prefix:literal,)* ; $($extra:tt)*) => {
-        core::arch::naked_asm!(
-            $($prefix,)*
-            "cmp dword ptr [r10 + 0x0c], ecx",
-            "jbe 2f",
-            "mov r11, qword ptr [r10]",
-            "mov r10, qword ptr [r10 + 0x10]",
-            "mov eax, ecx",
-            "lea rcx, [rax + 2*rax]",
-            "lea r10, [r10 + 8*rcx]",
-            "prefetcht0 byte ptr [r10]",
-            "movzx eax, byte ptr [r10 + 0x14]",
-            "test al, 1",
-            "jz 3f",
+core::arch::global_asm!(
+    ".section .text,\"xr\"",
+    ".p2align 4",
+    ".globl larp_recomp_lookup_entity_fade_params",
+    ".def larp_recomp_lookup_entity_fade_params; .scl 2; .type 32; .endef",
+    ".seh_proc larp_recomp_lookup_entity_fade_params",
+    "larp_recomp_lookup_entity_fade_params:",
+    ".seh_endprologue",
+    "lea r11, [rip + {globals}]",
+    "mov r10, qword ptr [r11]",
+    "mov rax, qword ptr [r11 + 8]",
+    "test rax, rax",
+    "jz {cached}",
+    "mov rax, qword ptr gs:[rax]",
+    "test rax, rax",
+    "jz {cached}",
+    "cmp byte ptr [rax + {subrender_off}], 0",
+    "jne {cached}",
+    ".Lfade_write_from_r10:",
+    "cmp dword ptr [r10 + 0x0c], ecx",
+    "jbe 2f",
+    "mov r11, qword ptr [r10]",
+    "mov r10, qword ptr [r10 + 0x10]",
+    "mov eax, ecx",
+    "lea rcx, [rax + 2*rax]",
+    "lea r10, [r10 + 8*rcx]",
+    "prefetcht0 byte ptr [r10]",
+    "movzx eax, byte ptr [r10 + 0x14]",
+    "test al, 1",
+    "jz 3f",
 
-            "mov ecx, dword ptr [r10]",
-            "shl rcx, 5",
-            "mov r11, qword ptr [r11 + rcx + 8]",
-            "mov ecx, dword ptr [r10 + 4]",
-            "mov r10d, dword ptr [r10 + 0x0c]",
-            "shl rcx, 6",
-            "add r11, rcx",
+    "mov ecx, dword ptr [r10]",
+    "shl rcx, 5",
+    "mov r11, qword ptr [r11 + rcx + 8]",
+    "mov ecx, dword ptr [r10 + 4]",
+    "mov r10d, dword ptr [r10 + 0x0c]",
+    "shl rcx, 6",
+    "add r11, rcx",
 
-            "mov ecx, eax",
-            "and cl, 6",
-            "cmp cl, 2",
-            "je 4f",
+    "mov ecx, eax",
+    "and cl, 6",
+    "cmp cl, 2",
+    "je 4f",
 
-            "mov r11, qword ptr [r11 + 0x18]",
-            "shl r10, 5",
-            "add r11, r10",
-            "vmovdqu xmm0, xmmword ptr [r11]",
-            "vmovdqu xmm1, xmmword ptr [r11 + 0x10]",
-            "vpextrd r10d, xmm0, 1",
-            "vpextrd r11d, xmm0, 2",
-            "mov ecx, 0x3f800000",
-            "test al, 8",
-            "cmovne r11d, ecx",
-            "cmove ecx, r10d",
-            "test al, 2",
-            "cmovne ecx, r10d",
-            "cmovne r11d, r10d",
-            "mov eax, 0",
-            "vpextrd r10d, xmm1, 3",
-            "cmove eax, r10d",
-            "mov r10, qword ptr [rsp + 0x28]",
-            "mov dword ptr [rdx], ecx",
-            "mov dword ptr [r8], r11d",
-            "vpextrd dword ptr [r9], xmm1, 1",
-            "mov dword ptr [r10], eax",
-            "mov r11, qword ptr [rsp + 0x30]",
-            "mov rcx, qword ptr [rsp + 0x38]",
-            "vpextrd dword ptr [r11], xmm0, 3",
-            "vmovd dword ptr [rcx], xmm1",
-            "ret",
+    "mov r11, qword ptr [r11 + 0x18]",
+    "shl r10, 5",
+    "add r11, r10",
+    "vmovdqu xmm0, xmmword ptr [r11]",
+    "vmovdqu xmm1, xmmword ptr [r11 + 0x10]",
+    "vpextrd r10d, xmm0, 1",
+    "vpextrd r11d, xmm0, 2",
+    "mov ecx, 0x3f800000",
+    "test al, 8",
+    "cmovne r11d, ecx",
+    "cmove ecx, r10d",
+    "test al, 2",
+    "cmovne ecx, r10d",
+    "cmovne r11d, r10d",
+    "mov eax, 0",
+    "vpextrd r10d, xmm1, 3",
+    "cmove eax, r10d",
+    "mov r10, qword ptr [rsp + 0x28]",
+    "mov dword ptr [rdx], ecx",
+    "mov dword ptr [r8], r11d",
+    "vpextrd dword ptr [r9], xmm1, 1",
+    "mov dword ptr [r10], eax",
+    "mov r11, qword ptr [rsp + 0x30]",
+    "mov rcx, qword ptr [rsp + 0x38]",
+    "vpextrd dword ptr [r11], xmm0, 3",
+    "vmovd dword ptr [rcx], xmm1",
+    "ret",
 
-            "2:",
-            "mov r10, qword ptr [rsp + 0x28]",
-            "mov r11, qword ptr [rsp + 0x30]",
-            "mov dword ptr [rdx], 0x3f800000",
-            "mov dword ptr [r8], 0x3f800000",
-            "mov dword ptr [r9], 0",
-            "mov dword ptr [r10], 0",
-            "mov dword ptr [r11], 0",
-            "ret",
+    "2:",
+    "mov r10, qword ptr [rsp + 0x28]",
+    "mov r11, qword ptr [rsp + 0x30]",
+    "mov dword ptr [rdx], 0x3f800000",
+    "mov dword ptr [r8], 0x3f800000",
+    "mov dword ptr [r9], 0",
+    "mov dword ptr [r10], 0",
+    "mov dword ptr [r11], 0",
+    "ret",
 
-            "3:",
-            "mov r10, qword ptr [rsp + 0x28]",
-            "mov r11, qword ptr [rsp + 0x30]",
-            "mov rcx, qword ptr [rsp + 0x38]",
-            "xor eax, eax",
-            "mov dword ptr [rdx], eax",
-            "mov dword ptr [r8], eax",
-            "mov dword ptr [r9], eax",
-            "mov dword ptr [r10], eax",
-            "mov dword ptr [r11], eax",
-            "mov dword ptr [rcx], eax",
-            "ret",
+    "3:",
+    "mov r10, qword ptr [rsp + 0x28]",
+    "mov r11, qword ptr [rsp + 0x30]",
+    "mov rcx, qword ptr [rsp + 0x38]",
+    "xor eax, eax",
+    "mov dword ptr [rdx], eax",
+    "mov dword ptr [r8], eax",
+    "mov dword ptr [r9], eax",
+    "mov dword ptr [r10], eax",
+    "mov dword ptr [r11], eax",
+    "mov dword ptr [rcx], eax",
+    "ret",
 
-            "4:",
-            "mov r11, qword ptr [r11 + 8]",
-            "shl r10, 4",
-            "mov rax, qword ptr [r11 + r10 + 4]",
-            "mov r10, qword ptr [rsp + 0x28]",
-            "mov r11, qword ptr [rsp + 0x30]",
-            "mov rcx, qword ptr [rsp + 0x38]",
-            "mov dword ptr [rdx], eax",
-            "mov dword ptr [r8], eax",
-            "mov dword ptr [r9], 0",
-            "mov dword ptr [r10], 0",
-            "shr rax, 32",
-            "mov dword ptr [r11], eax",
-            "mov dword ptr [rcx], eax",
-            "ret",
+    "4:",
+    "mov r11, qword ptr [r11 + 8]",
+    "shl r10, 4",
+    "mov rax, qword ptr [r11 + r10 + 4]",
+    "mov r10, qword ptr [rsp + 0x28]",
+    "mov r11, qword ptr [rsp + 0x30]",
+    "mov rcx, qword ptr [rsp + 0x38]",
+    "mov dword ptr [rdx], eax",
+    "mov dword ptr [r8], eax",
+    "mov dword ptr [r9], 0",
+    "mov dword ptr [r10], 0",
+    "shr rax, 32",
+    "mov dword ptr [r11], eax",
+    "mov dword ptr [rcx], eax",
+    "ret",
+    ".seh_endproc",
 
-            $($extra)*
-        );
-    };
-}
+    ".p2align 4",
+    ".globl larp_lookup_entity_fade_params_write",
+    ".def larp_lookup_entity_fade_params_write; .scl 2; .type 32; .endef",
+    ".seh_proc larp_lookup_entity_fade_params_write",
+    "larp_lookup_entity_fade_params_write:",
+    ".seh_endprologue",
+    "mov r10, qword ptr [rip + {globals}]",
+    "jmp .Lfade_write_from_r10",
+    ".seh_endproc",
 
-/// Zero-frame leaf uncached lookup loading `ENTITY_FADE_GLOBALS.meta` directly
-/// (used by the cold `cached` fallback and directly verified by unit tests).
+    globals = sym ENTITY_FADE_GLOBALS,
+    subrender_off = const TLS_SUBRENDER_FLAG_OFFSET,
+    cached = sym lookup_entity_fade_params_cached,
+);
+
 #[cfg(all(windows, target_arch = "x86_64", target_feature = "avx"))]
-#[unsafe(naked)]
-unsafe extern "win64" fn lookup_entity_fade_params_write(
-    idx: u32,
-    out_a: *mut u32,
-    out_b: *mut u32,
-    out_c: *mut u32,
-    out_d: *mut u32,
-    out_e: *mut u32,
-    out_f: *mut u32,
-) {
-    entity_fade_lookup_naked_asm!(
-        "mov r10, qword ptr [rip + {globals}]",
-        ;
-        globals = sym ENTITY_FADE_GLOBALS,
+unsafe extern "win64" {
+    /// Replacement for `LOOKUP_ENTITY_FADE_PARAMS_RVA` (`RVA 0x04DA_33F0`).
+    /// Zero-frame `global_asm!` leaf with full `.seh_proc` metadata.
+    pub fn larp_recomp_lookup_entity_fade_params(
+        idx: u32,
+        out_a: *mut u32,
+        out_b: *mut u32,
+        out_c: *mut u32,
+        out_d: *mut u32,
+        out_e: *mut u32,
+        out_f: *mut u32,
+    );
+    /// Direct uncached leaf loading `ENTITY_FADE_GLOBALS.meta` (used by cold
+    /// `cached` fallback and directly verified by unit tests).
+    fn larp_lookup_entity_fade_params_write(
+        idx: u32,
+        out_a: *mut u32,
+        out_b: *mut u32,
+        out_c: *mut u32,
+        out_d: *mut u32,
+        out_e: *mut u32,
+        out_f: *mut u32,
     );
 }
+
+#[cfg(all(windows, target_arch = "x86_64", target_feature = "avx"))]
+use self::larp_lookup_entity_fade_params_write as lookup_entity_fade_params_write;
+#[cfg(all(windows, target_arch = "x86_64", target_feature = "avx"))]
+pub use self::larp_recomp_lookup_entity_fade_params as recomp_lookup_entity_fade_params;
 
 #[cfg(not(all(windows, target_arch = "x86_64", target_feature = "avx")))]
 #[inline(always)]
@@ -1777,41 +1818,7 @@ unsafe extern "win64" fn lookup_entity_fade_params_cached(
 
 /// Replacement for `LOOKUP_ENTITY_FADE_PARAMS_RVA` (`RVA 0x04DA_33F0`, #1 guest address in Wave 2 uProf, `0.195 IPC`):
 /// verified instruction-by-instruction against `RVA 0x04DA_33F0..0x04DA_3528`.
-/// Executes the dominant non-subrender (`tls + 0x1110 == 0`, 100% of sampled ETW
-/// hits in Wave 8.4/8.5) uncached lookup as a zero-frame leaf (`0` pushes/pops,
-/// `0` `sub rsp`, single cache-line-isolated `ENTITY_FADE_GLOBALS` load, VEX-128
-/// `vmovdqu` loads of `rec`) — bypassing `ENTITY_FADE_CACHE` because non-subrender
-/// threads are not proven immutable under `FRAME_STAMP_RVA` — and tail-calls
-/// [`lookup_entity_fade_params_cached`] (`jz`) on recording workers or null TLS.
-#[cfg(all(windows, target_arch = "x86_64", target_feature = "avx"))]
-#[unsafe(naked)]
-pub extern "win64" fn recomp_lookup_entity_fade_params(
-    idx: u32,
-    out_a: *mut u32,
-    out_b: *mut u32,
-    out_c: *mut u32,
-    out_d: *mut u32,
-    out_e: *mut u32,
-    out_f: *mut u32,
-) {
-    entity_fade_lookup_naked_asm!(
-        "lea r11, [rip + {globals}]",
-        "mov r10, qword ptr [r11]",
-        "mov rax, qword ptr [r11 + 8]",
-        "test rax, rax",
-        "jz {cached}",
-        "mov rax, qword ptr gs:[rax]",
-        "test rax, rax",
-        "jz {cached}",
-        "cmp byte ptr [rax + {subrender_off}], 0",
-        "jne {cached}",
-        ;
-        globals = sym ENTITY_FADE_GLOBALS,
-        subrender_off = const TLS_SUBRENDER_FLAG_OFFSET,
-        cached = sym lookup_entity_fade_params_cached,
-    );
-}
-
+/// On Windows x64 (`avx`), see `global_asm!` above (`larp_recomp_lookup_entity_fade_params`).
 #[cfg(not(all(windows, target_arch = "x86_64", target_feature = "avx")))]
 pub extern "win64" fn recomp_lookup_entity_fade_params(
     idx: u32,
@@ -3065,15 +3072,18 @@ mod tests {
         assert_eq!(null_out, [0x3f80_0000, 0x3f80_0000, 0, 0, 0, 0x1122_3344]);
 
         let mut uninit_out = [0x5566_7788u32; 6];
-        recomp_lookup_entity_fade_params(
-            0,
-            &mut uninit_out[0],
-            &mut uninit_out[1],
-            &mut uninit_out[2],
-            &mut uninit_out[3],
-            &mut uninit_out[4],
-            &mut uninit_out[5],
-        );
+        #[allow(unused_unsafe)]
+        unsafe {
+            recomp_lookup_entity_fade_params(
+                0,
+                &mut uninit_out[0],
+                &mut uninit_out[1],
+                &mut uninit_out[2],
+                &mut uninit_out[3],
+                &mut uninit_out[4],
+                &mut uninit_out[5],
+            );
+        }
         assert_eq!(uninit_out, [0x3f80_0000, 0x3f80_0000, 0, 0, 0, 0x5566_7788]);
 
         // Uninitialized `IMAGE_BASE == 0` guard on `miss_and_fill` & `cached`.
