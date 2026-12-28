@@ -48,6 +48,8 @@ static ALIAS_STAGED_HITS: AtomicU64 = AtomicU64::new(0);
 /// Returns a typeless format-family tag for DXGI formats that D3D12 allows
 /// direct `CopyResource` between (same family => bit-compatible direct copy).
 /// Excludes multi-plane depth-stencil formats (`D32_FLOAT_S8X24_UINT`, `D24_UNORM_S8_UINT`).
+/// `DXGI_FORMAT_R9G9B9E5_SHAREDEXP` shares 32-bit family `8`, narrowed by
+/// [`direct_copy_compatible`] to `R32_UINT`/`R32_SINT` only so `D3D12_DEBUG=1` stays clean.
 fn dxgi_typeless_family(f: DXGI_FORMAT) -> Option<u8> {
     match f {
         DXGI_FORMAT_R32G32B32A32_TYPELESS
@@ -87,7 +89,8 @@ fn dxgi_typeless_family(f: DXGI_FORMAT) -> Option<u8> {
         | DXGI_FORMAT_D32_FLOAT
         | DXGI_FORMAT_R32_FLOAT
         | DXGI_FORMAT_R32_UINT
-        | DXGI_FORMAT_R32_SINT => Some(8),
+        | DXGI_FORMAT_R32_SINT
+        | DXGI_FORMAT_R9G9B9E5_SHAREDEXP => Some(8),
         DXGI_FORMAT_R8G8_TYPELESS
         | DXGI_FORMAT_R8G8_UNORM
         | DXGI_FORMAT_R8G8_UINT
@@ -122,11 +125,29 @@ fn dxgi_typeless_family(f: DXGI_FORMAT) -> Option<u8> {
     }
 }
 
+/// D3D12 allows direct `CopyResource` reinterpretation between
+/// `R9G9B9E5_SHAREDEXP` and `R32_UINT`/`R32_SINT` (never `D32_FLOAT`,
+/// `R32_FLOAT`, or `R32_TYPELESS`, keeping `D3D12_DEBUG=1` error-free).
+#[inline]
+fn r9g9b9e5_copy_compatible(other: DXGI_FORMAT) -> bool {
+    matches!(other, DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_SINT)
+}
+
 /// Whether `from` and `to` can be copied directly via `CopyResource` in D3D12.
 fn direct_copy_compatible(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
     // Guard against MSAA depth-stencil <-> color mismatch on strict drivers.
     let depth_mismatch_msaa = a.SampleDesc.Count > 1
         && ((a.Flags.0 ^ b.Flags.0) & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) != 0;
+    let format_ok = if a.Format == b.Format {
+        true
+    } else if a.Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP {
+        r9g9b9e5_copy_compatible(b.Format)
+    } else if b.Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP {
+        r9g9b9e5_copy_compatible(a.Format)
+    } else {
+        dxgi_typeless_family(a.Format)
+            .is_some_and(|fa| dxgi_typeless_family(b.Format) == Some(fa))
+    };
     !depth_mismatch_msaa
         && a.Dimension == b.Dimension
         && a.Width == b.Width
@@ -135,9 +156,7 @@ fn direct_copy_compatible(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> b
         && a.MipLevels == b.MipLevels
         && a.SampleDesc.Count == b.SampleDesc.Count
         && a.SampleDesc.Quality == b.SampleDesc.Quality
-        && (a.Format == b.Format
-            || dxgi_typeless_family(a.Format)
-                .is_some_and(|fa| dxgi_typeless_family(b.Format) == Some(fa)))
+        && format_ok
 }
 
 /// One part of a [`Through`]: its layout in the written texture's format,
@@ -197,8 +216,7 @@ impl CachedAliasPlan {
         }
         match &self.plan {
             AliasPlan::Direct => true,
-            // SAFETY: plain `GetDesc()` on a live `Through` staging buffer.
-            AliasPlan::Through(t) => t.bytes > 0 && unsafe { t.buffer.GetDesc() }.Width >= t.bytes,
+            AliasPlan::Through(t) => t.bytes > 0,
         }
     }
 }
@@ -228,24 +246,88 @@ fn through_fits(
 /// for changed ([`through_fits`]).
 static THROUGH_STALE: AtomicU64 = AtomicU64::new(0);
 
-/// The buffer a texture the host writes is copied through into the texture
-/// of a view the title placed in its memory in another format
-/// ([`alias`]): every level of every layer as each of the two formats lays
-/// it out for a copy (the same bytes: the texels are as wide), the written
-/// texture's layout first.
+/// Layouts of a texture the host writes copied through the shared staging
+/// buffer ([`SHARED_THROUGH`]) into a view the title placed in its memory in
+/// another format ([`alias`]): every level of every layer as each of the two
+/// formats lays it out for a copy (the written texture's layout first).
 struct Through {
     bytes: u64,
-    buffer: ID3D12Resource,
     parts: Vec<AliasPart>,
+}
+
+/// Initial capacity of the shared [`AliasPlan::Through`] staging buffer
+/// (`14 MiB`, replacing ~59 per-view allocations / ~220 MiB; grows cleanly if
+/// a single copy exceeds `14 MiB`).
+const SHARED_THROUGH_BYTES: u64 = 14 << 20;
+
+/// Reusable shared staging buffer for [`AliasPlan::Through`] copies.
+/// Every staged alias writes, transitions, reads back, and restores the buffer
+/// to `COMMON` on the same command list, so one monotonically non-shrinking
+/// buffer serves all staged alias views.
+struct SharedThrough<B> {
+    buffer: Option<(B, u64)>,
+}
+
+impl<B: Clone> SharedThrough<B> {
+    const fn new() -> Self {
+        Self { buffer: None }
+    }
+
+    fn target_bytes(current: u64, needed: u64) -> u64 {
+        if current >= needed {
+            current
+        } else {
+            needed.max(SHARED_THROUGH_BYTES)
+        }
+    }
+
+    fn get(&self, needed: u64) -> Option<B> {
+        let (buffer, cap) = self.buffer.as_ref()?;
+        (*cap >= needed).then(|| buffer.clone())
+    }
+
+    /// Installs `(buffer, cap)` unless a peer already installed a buffer of at
+    /// least `needed` bytes. Returns `(chosen, loser_to_drop_outside_lock)`.
+    fn install(&mut self, buffer: B, cap: u64, needed: u64) -> (B, Option<B>) {
+        if let Some((existing, existing_cap)) = self.buffer.as_ref()
+            && *existing_cap >= needed
+        {
+            return (existing.clone(), Some(buffer));
+        }
+        let old = self.buffer.replace((buffer.clone(), cap)).map(|(b, _)| b);
+        (buffer, old)
+    }
+}
+
+static SHARED_THROUGH: Mutex<SharedThrough<ID3D12Resource>> = Mutex::new(SharedThrough::new());
+
+/// Returns the shared staging buffer holding at least `needed` bytes,
+/// allocating/growing strictly outside [`SHARED_THROUGH`] and dropping any
+/// losing/replaced buffer strictly outside the lock.
+fn shared_through_buffer(host: &crate::host::Host, needed: u64) -> Option<ID3D12Resource> {
+    if needed == 0 {
+        return None;
+    }
+    let current_cap = {
+        let guard = SHARED_THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(buf) = guard.get(needed) {
+            return Some(buf);
+        }
+        guard.buffer.as_ref().map_or(0, |(_, cap)| *cap)
+    };
+    let alloc_bytes = SharedThrough::<ID3D12Resource>::target_bytes(current_cap, needed);
+    let made = host.uav_buffer(crate::hostmem::Pool::Textures, alloc_bytes)?;
+    crate::host::name(&made, || format!("shared alias copy buffer ({} MiB)", alloc_bytes >> 20));
+    let (chosen, loser) = {
+        let mut guard = SHARED_THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+        guard.install(made, alloc_bytes, needed)
+    };
+    drop(loser);
+    Some(chosen)
 }
 
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
 const ALIAS_PARTS: u32 = 54;
-
-// SAFETY: a device-local buffer only lists record copies with.
-unsafe impl Send for Through {}
-// SAFETY: as above.
-unsafe impl Sync for Through {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AliasBarrierSpec {
@@ -445,13 +527,6 @@ fn build_alias_plan(
     if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
         return None;
     }
-    let buffer = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0])?;
-    crate::host::name(&buffer, || {
-        format!(
-            "alias copy {}x{} f{} to f{}",
-            of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
-        )
-    });
     tracing::debug!(
         view = ?placed,
         texture = ?source,
@@ -460,12 +535,12 @@ fn build_alias_plan(
         parts,
         written_as = of_from.Format.0,
         read_as = of_to.Format.0,
-        "alias copies: staged copy through intermediate buffer"
+        bytes = bytes[0],
+        "alias copies: staged copy through shared intermediate buffer"
     );
     let [of_written, of_read] = rows;
     Some(AliasPlan::Through(Through {
         bytes: bytes[0],
-        buffer,
         parts: of_written.into_iter().zip(of_read).collect(),
     }))
 }
@@ -537,7 +612,7 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
                 let cache = guard.get_or_insert_with(PlansCache::new);
                 cache.commit(key, seen_seq, built, |peer| peer.fits(source_id, &of_from, &of_to))
             };
-            // Drop any losing/replaced `Through` buffer strictly outside `PLANS`.
+            // Drop any losing/replaced alias plan strictly outside `PLANS`.
             drop(loser);
             chosen
         }
@@ -557,6 +632,15 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
     if !first && !written && !alias_dirty {
         return true;
     }
+    let through_buf = match plan {
+        AliasPlan::Direct => None,
+        AliasPlan::Through(through) => {
+            let Some(buf) = shared_through_buffer(host, through.bytes) else {
+                return false;
+            };
+            Some(buf)
+        }
+    };
     if to_copy.rest().is_some() {
         crate::barriers::loom_work(list);
     }
@@ -625,6 +709,9 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
             true
         }
         AliasPlan::Through(through) => {
+            let Some(through_buf) = through_buf.as_ref() else {
+                return false;
+            };
             ALIAS_STAGED_HITS.fetch_add(1, Ordering::Relaxed);
             let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
@@ -636,7 +723,7 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
             };
             let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
-                pResource: unsafe { std::mem::transmute_copy(&through.buffer) },
+                pResource: unsafe { std::mem::transmute_copy(through_buf) },
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: *row,
@@ -664,14 +751,14 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
                     )
                 };
                 // SAFETY: a live buffer.
-                let bytes = unsafe { through.buffer.GetDesc() }.Width;
+                let bytes = unsafe { through_buf.GetDesc() }.Width;
                 crate::copystat::where_note(
                     key,
                     format!(
                         "from {source:?} ({}) through a buffer of {bytes:#x} bytes ({}) into {placed:?} ({}): two texture copies \
                          of {} parts, {}",
                         side(from),
-                        crate::host::heap_kind(&through.buffer),
+                        crate::host::heap_kind(through_buf),
                         side(to),
                         through.parts.len(),
                         if first { "the list's first read of the view" } else { "the source was used another way since the last copy" }
@@ -698,7 +785,7 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
             unsafe {
                 crate::barriers::transition_buffer_enhanced7(
                     &list.list7,
-                    &through.buffer,
+                    through_buf,
                     crate::barriers::SYNC_ALL,
                     written_sync,
                     crate::barriers::ACCESS_COMMON,
@@ -710,7 +797,7 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
                 }
                 crate::barriers::transition_buffer_enhanced7(
                     &list.list7,
-                    &through.buffer,
+                    through_buf,
                     written_sync,
                     read_sync,
                     written_access,
@@ -726,7 +813,7 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
                 }
                 crate::barriers::transition_buffer_enhanced7(
                     &list.list7,
-                    &through.buffer,
+                    through_buf,
                     read_sync,
                     crate::barriers::SYNC_ALL,
                     read_access,
@@ -746,7 +833,7 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
                 }
             }
             list.alias_refreshed(&to_copy, &from_copy, write_epoch);
-            list.keep(&through.buffer);
+            list.keep(through_buf);
             true
         }
     }
@@ -1284,5 +1371,75 @@ mod alias_tests {
         assert_eq!(super::detile_slice_len(256, 3, 0, 20), Some(0));
         // Overflow returns None instead of wrapping.
         assert_eq!(super::detile_slice_len(usize::MAX, 2, 1, 1), None);
+    }
+
+    #[test]
+    fn r9g9b9e5_sharedexp_family_and_direct_copy_rules() {
+        assert_eq!(dxgi_typeless_family(DXGI_FORMAT_R9G9B9E5_SHAREDEXP), Some(8));
+        let r9 = tex_desc(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 1706, 960, 1, D3D12_RESOURCE_FLAG_NONE);
+        let r32u = tex_desc(
+            DXGI_FORMAT_R32_UINT,
+            1706,
+            960,
+            1,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        );
+        let r32s = tex_desc(DXGI_FORMAT_R32_SINT, 1706, 960, 1, D3D12_RESOURCE_FLAG_NONE);
+        let r32f = tex_desc(DXGI_FORMAT_R32_FLOAT, 1706, 960, 1, D3D12_RESOURCE_FLAG_NONE);
+        let d32f = tex_desc(DXGI_FORMAT_D32_FLOAT, 1706, 960, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        let r32t = tex_desc(DXGI_FORMAT_R32_TYPELESS, 1706, 960, 1, D3D12_RESOURCE_FLAG_NONE);
+        let rgba = tex_desc(DXGI_FORMAT_R8G8B8A8_UNORM, 1706, 960, 1, D3D12_RESOURCE_FLAG_NONE);
+        let small_r32u = tex_desc(DXGI_FORMAT_R32_UINT, 128, 128, 1, D3D12_RESOURCE_FLAG_NONE);
+
+        assert!(direct_copy_compatible(&r9, &r9));
+        assert!(direct_copy_compatible(&r32u, &r9));
+        assert!(direct_copy_compatible(&r9, &r32u));
+        assert!(direct_copy_compatible(&r32s, &r9));
+        assert!(direct_copy_compatible(&r9, &r32s));
+
+        assert!(!direct_copy_compatible(&r32f, &r9));
+        assert!(!direct_copy_compatible(&r9, &r32f));
+        assert!(!direct_copy_compatible(&d32f, &r9));
+        assert!(!direct_copy_compatible(&r9, &d32f));
+        assert!(!direct_copy_compatible(&r32t, &r9));
+        assert!(!direct_copy_compatible(&r9, &r32t));
+        assert!(!direct_copy_compatible(&rgba, &r9));
+        assert!(!direct_copy_compatible(&small_r32u, &r9));
+    }
+
+    #[test]
+    fn shared_through_sizes_reuses_grows_and_returns_loser_off_lock() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(SHARED_THROUGH_BYTES, 14 * MIB);
+        assert_eq!(SharedThrough::<u32>::target_bytes(0, 4 * MIB), 14 * MIB);
+        assert_eq!(SharedThrough::<u32>::target_bytes(14 * MIB, 8 * MIB), 14 * MIB);
+        assert_eq!(SharedThrough::<u32>::target_bytes(14 * MIB, 14 * MIB), 14 * MIB);
+        assert_eq!(SharedThrough::<u32>::target_bytes(14 * MIB, 20 * MIB), 20 * MIB);
+        assert_eq!(SharedThrough::<u32>::target_bytes(20 * MIB, 6 * MIB), 20 * MIB);
+
+        let mut shared = SharedThrough::<u32>::new();
+        assert_eq!(shared.get(4 * MIB), None);
+
+        // First allocation floors at 14 MiB and serves all smaller views.
+        let (chosen, loser) = shared.install(1, 14 * MIB, 4 * MIB);
+        assert_eq!((chosen, loser), (1, None));
+        assert_eq!(shared.get(1 * MIB), Some(1));
+        assert_eq!(shared.get(14 * MIB), Some(1));
+        assert_eq!(shared.get(14 * MIB + 1), None);
+
+        // Concurrent peer allocating a smaller/equal buffer loses and is returned for off-lock drop.
+        let (chosen, loser) = shared.install(2, 14 * MIB, 8 * MIB);
+        assert_eq!((chosen, loser), (1, Some(2)));
+
+        // Larger copy grows monotonically and returns old 14 MiB buffer for off-lock drop.
+        let (chosen, loser) = shared.install(3, 20 * MIB, 20 * MIB);
+        assert_eq!((chosen, loser), (3, Some(1)));
+        assert_eq!(shared.get(14 * MIB), Some(3));
+        assert_eq!(shared.get(20 * MIB), Some(3));
+
+        // Late-finishing smaller race allocation does not shrink or clobber 20 MiB buffer.
+        let (chosen, loser) = shared.install(4, 16 * MIB, 16 * MIB);
+        assert_eq!((chosen, loser), (3, Some(4)));
+        assert_eq!(shared.get(20 * MIB), Some(3));
     }
 }

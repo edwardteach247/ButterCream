@@ -88,7 +88,7 @@ pub(crate) fn try_push(job: impl FnOnce() + Send + 'static) -> bool {
     true
 }
 
-/// `LARP_UPLOAD_ARENA_ONE` (`26-mandy 6558d1d06..78e75f11a`, default ON unless `0`):
+/// Single-maker upload-arena coordination (`26-mandy 6558d1d06..78e75f11a`):
 /// when the upload arena is full, coordinates streaming threads so only ONE
 /// thread allocates the next arena while peers wait up to 4 x 250 ms instead of
 /// racing to create redundant heaps and discarding all but one.
@@ -123,27 +123,6 @@ pub(crate) mod upload_arena_one {
         fn drop(&mut self) {
             NO_WAIT_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
         }
-    }
-
-    pub(crate) fn parse_enabled(raw: Option<&str>) -> bool {
-        !matches!(
-            raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-            Some("0" | "off" | "false" | "no")
-        )
-    }
-
-    pub(crate) fn enabled() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| {
-            let on = parse_enabled(
-                std::env::var("LARP_UPLOAD_ARENA_ONE")
-                    .or_else(|_| std::env::var("LEONIDA_UPLOAD_ARENA_ONE"))
-                    .ok()
-                    .as_deref(),
-            );
-            tracing::info!(on, "upload arena: single-maker coordination (LARP_UPLOAD_ARENA_ONE)");
-            on
-        })
     }
 
     #[derive(Default)]
@@ -190,7 +169,7 @@ pub(crate) mod upload_arena_one {
     /// arena and this thread is not inside [`NoArenaWait`], waits up to
     /// `4 x 250 ms` for it to finish and returns [`Turn::Retry`].
     pub(crate) fn enter() -> Turn {
-        if !enabled() || NO_WAIT_DEPTH.with(Cell::get) > 0 {
+        if NO_WAIT_DEPTH.with(Cell::get) > 0 {
             return Turn::Bypass;
         }
         let (lock, cv) = gate();
@@ -248,11 +227,6 @@ mod tests {
 
     #[test]
     fn upload_arena_one_coordinates_single_maker_and_respects_no_wait_guard() {
-        assert!(upload_arena_one::parse_enabled(None));
-        assert!(upload_arena_one::parse_enabled(Some("1")));
-        assert!(!upload_arena_one::parse_enabled(Some("0")));
-        assert!(!upload_arena_one::parse_enabled(Some("off")));
-
         // Inside `NoArenaWait`, `enter()` always bypasses without blocking.
         let _guard = upload_arena_one::NoArenaWait::enter();
         assert_eq!(upload_arena_one::enter(), upload_arena_one::Turn::Bypass);

@@ -1,6 +1,5 @@
 //! SysDependency worker futex policy: Dekker exact wake, linked-pool recheck,
-//! and render-half phase-aware spin budget (`LARP_PHASE_AWARE_SPIN`,
-//! `LARP_SYSDEP_EXACT_WAKE`, `LARP_SYSDEP_LINKED_RECHECK`).
+//! and render-half phase-aware spin budget (`LARP_PHASE_AWARE_SPIN`).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
@@ -30,14 +29,14 @@ fn phase_aware_enabled() -> bool {
     *ENABLED.get_or_init(|| parse_default_on(std::env::var("LARP_PHASE_AWARE_SPIN").ok().as_deref()))
 }
 
+#[inline(always)]
 pub(crate) fn exact_wake_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| parse_default_on(std::env::var("LARP_SYSDEP_EXACT_WAKE").ok().as_deref()))
+    true
 }
 
+#[inline(always)]
 pub(crate) fn linked_recheck_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| parse_default_on(std::env::var("LARP_SYSDEP_LINKED_RECHECK").ok().as_deref()))
+    true
 }
 
 /// Default-ON unified topology-pinned Chase-Lev work-stealing runtime and
@@ -584,10 +583,7 @@ pub(crate) fn start() {
             "LARP_PHASE_AWARE_SPIN=1: topology-aware SysDependency spin before futex wait depends on run_phases"
         );
     }
-    tracing::info!(
-        enabled = linked_recheck_enabled(),
-        "LARP_SYSDEP_LINKED_RECHECK: SysDependency workers recheck the linked pool before sleeping"
-    );
+    tracing::info!("SysDependency workers recheck the linked pool before sleeping");
 }
 
 #[cfg(test)]

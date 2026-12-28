@@ -160,22 +160,126 @@ static FILLING: Allocator<ID3D12Heap> = Allocator::new();
 static PLACED: AtomicU64 = AtomicU64::new(0);
 static HEAPS: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
+static BUDGET_PAUSES: AtomicU64 = AtomicU64::new(0);
+
+/// Maximum pre-allocated 256 KiB shared heaps kept in the background refill
+/// queue on AMD `<13 GiB` GPUs (31 buffered + 1 in-flight = 32 heaps / `8 MiB`).
+const FRESH_HEAPS: usize = 32;
+const BUDGET_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
+#[derive(Debug, PartialEq, Eq)]
+enum NewHeap<H> {
+    Ready(H),
+    BudgetPause,
+    Fatal,
+}
+
+struct FreshHeaps<H> {
+    ready: Mutex<std::sync::mpsc::Receiver<H>>,
+    /// Signals the producer to exit even while sleeping in `BudgetPause`.
+    _live: std::sync::Arc<()>,
+}
+
+impl<H> FreshHeaps<H> {
+    fn try_pop(&self) -> Option<H> {
+        self.ready.try_lock().ok()?.try_recv().ok()
+    }
+}
+
+/// Returns whether DXGI VRAM headroom covers refilling the full `FRESH_HEAPS`
+/// queue (`32 * 256 KiB = 8 MiB`). Before any pause, an unavailable snapshot
+/// (`None`) preserves startup creation; after a budget pause, only a strictly
+/// positive headroom sample resumes refilling (`37-legend aaf73a0a`).
+fn has_heap_budget(last: Option<crate::cardmem::Figures>, paused: bool) -> bool {
+    let needed = FRESH_HEAPS as u64 * SLAB;
+    match last {
+        None => !paused,
+        Some(f) => f.budget > 0 && f.budget.saturating_sub(f.used) >= needed,
+    }
+}
+
+fn fresh_heaps<H: Send + 'static>(
+    make: impl FnMut(bool) -> NewHeap<H> + Send + 'static,
+) -> Option<FreshHeaps<H>> {
+    fresh_heaps_with_delay(make, BUDGET_RETRY_DELAY)
+}
+
+fn fresh_heaps_with_delay<H: Send + 'static>(
+    mut make: impl FnMut(bool) -> NewHeap<H> + Send + 'static,
+    retry_delay: std::time::Duration,
+) -> Option<FreshHeaps<H>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(FRESH_HEAPS - 1);
+    let live = std::sync::Arc::new(());
+    let owner = std::sync::Arc::downgrade(&live);
+    std::thread::Builder::new()
+        .name("larp-copy-heaps".into())
+        .spawn(move || {
+            let mut paused = false;
+            loop {
+                match make(paused) {
+                    NewHeap::Ready(heap) => {
+                        paused = false;
+                        // Off-lock send; on disconnect `heap` drops with no mutex held.
+                        if tx.send(heap).is_err() {
+                            break;
+                        }
+                    }
+                    NewHeap::BudgetPause => {
+                        if !paused && BUDGET_PAUSES.fetch_add(1, Relaxed) == 0 {
+                            tracing::info!(
+                                heaps = FRESH_HEAPS,
+                                slab = SLAB,
+                                "host copies: pausing background 256 KiB heap refill at VRAM budget; will resume when positive headroom returns"
+                            );
+                        }
+                        paused = true;
+                        std::thread::sleep(retry_delay);
+                        if owner.strong_count() == 0 {
+                            break;
+                        }
+                    }
+                    NewHeap::Fatal => break,
+                }
+            }
+        })
+        .ok()?;
+    Some(FreshHeaps { ready: Mutex::new(rx), _live: live })
+}
+
+fn make_heap(host: &crate::host::Host) -> Option<ID3D12Heap> {
+    let heap = host.buffer_heap(Pool::Copies, SLAB)?;
+    crate::host::name(&heap, || "small host copies, a 256 KiB shared heap".to_owned());
+    if HEAPS.fetch_add(1, Relaxed) == 0 {
+        tracing::info!(
+            slab = SLAB,
+            most = MOST,
+            "host copies: copies up to {} KiB packed into shared {} KiB card heaps (AMD <13 GiB or LARP_PACK_COPIES=1)",
+            MOST >> 10,
+            SLAB >> 10
+        );
+    }
+    Some(heap)
+}
+
+fn pop_fresh_heap() -> Option<ID3D12Heap> {
+    static QUEUE: std::sync::OnceLock<Option<FreshHeaps<ID3D12Heap>>> = std::sync::OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let host = crate::host::host_if_initialized()?;
+        if !crate::cardmem::pack_copies() {
+            return None;
+        }
+        fresh_heaps(move |paused| {
+            if !has_heap_budget(crate::cardmem::cached_figures(), paused) {
+                return NewHeap::BudgetPause;
+            }
+            make_heap(host).map_or(NewHeap::Fatal, NewHeap::Ready)
+        })
+    });
+    queue.as_ref()?.try_pop()
+}
 
 fn place(size: u64) -> Option<(ID3D12Heap, u64)> {
-    FILLING.place(size, || {
-        let heap = crate::host::host()?.buffer_heap(Pool::Copies, SLAB)?;
-        crate::host::name(&heap, || "small host copies, a 256 KiB shared heap".to_owned());
-        if HEAPS.fetch_add(1, Relaxed) == 0 {
-            tracing::info!(
-                slab = SLAB,
-                most = MOST,
-                "host copies: copies up to {} KiB packed into shared {} KiB card heaps (AMD <13 GiB or LARP_PACK_COPIES=1)",
-                MOST >> 10,
-                SLAB >> 10
-            );
-        }
-        Some(heap)
-    })
+    FILLING.place(size, || pop_fresh_heap().or_else(|| make_heap(crate::host::host()?)))
 }
 
 /// Attempts to place a copy buffer of `size` bytes into a 256 KiB shared heap
@@ -349,5 +453,117 @@ mod tests {
         assert!(allocator.place(K64, || None).is_none());
         assert!(!allocator.state.lock().unwrap().creating);
         assert!(allocator.place(K64, || Some(99)).is_some());
+    }
+
+    #[test]
+    fn budget_check_requires_positive_room_to_resume_after_pause() {
+        use super::{FRESH_HEAPS, SLAB, has_heap_budget};
+        let needed = FRESH_HEAPS as u64 * SLAB;
+        let fig = |used, budget| Some(crate::cardmem::Figures { used, budget, system: budget.saturating_mul(2) });
+        assert_eq!(FRESH_HEAPS, 32);
+        assert!(has_heap_budget(None, false));
+        assert!(!has_heap_budget(None, true));
+        assert!(!has_heap_budget(fig(0, 0), false));
+        assert!(!has_heap_budget(fig(0, 0), true));
+        assert!(!has_heap_budget(fig(2, needed + 1), false));
+        assert!(!has_heap_budget(fig(2, needed + 1), true));
+        assert!(!has_heap_budget(fig(u64::MAX, needed + 1), true));
+        assert!(has_heap_budget(fig(0, needed), false));
+        assert!(has_heap_budget(fig(1, needed + 1), true));
+    }
+
+    #[test]
+    fn budget_pause_resumes_on_positive_room_and_preserves_queue() {
+        use super::NewHeap::*;
+        use std::time::Duration;
+        let mut steps = [
+            (false, Ready(1)),
+            (false, BudgetPause),
+            (true, BudgetPause),
+            (true, Ready(2)),
+            (false, Ready(3)),
+            (false, Fatal),
+        ]
+        .into_iter();
+        let heaps = super::fresh_heaps_with_delay(
+            move |paused| {
+                let (expected, step) = steps.next().expect("extra refill step");
+                assert_eq!(paused, expected);
+                step
+            },
+            Duration::from_millis(1),
+        )
+        .unwrap();
+        let rx = heaps.ready.lock().unwrap();
+        for expected in [1, 2, 3] {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(expected));
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+    }
+
+    #[test]
+    fn budget_pause_exits_when_receiver_drops() {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        use std::time::Duration;
+        let (entered, observed) = channel();
+        let (release, proceed) = channel();
+        let heaps = super::fresh_heaps_with_delay(
+            move |_| {
+                let _ = entered.send(());
+                let _ = proceed.recv();
+                super::NewHeap::<()>::BudgetPause
+            },
+            Duration::from_millis(1),
+        )
+        .unwrap();
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(heaps);
+        release.send(()).unwrap();
+        assert_eq!(observed.recv_timeout(Duration::from_secs(5)), Err(RecvTimeoutError::Disconnected));
+    }
+
+    #[test]
+    fn fresh_heaps_caps_queue_at_32_and_stops_on_fatal() {
+        use std::sync::mpsc::{RecvTimeoutError, TryRecvError, channel};
+        use std::time::Duration;
+        let (produced_tx, produced_rx) = channel();
+        let mut next_id = 0usize;
+        let heaps = super::fresh_heaps_with_delay(
+            move |_| {
+                if next_id >= super::FRESH_HEAPS + 2 {
+                    return super::NewHeap::Fatal;
+                }
+                let id = next_id;
+                next_id += 1;
+                let _ = produced_tx.send(id);
+                super::NewHeap::Ready(id)
+            },
+            Duration::from_millis(1),
+        )
+        .unwrap();
+        for expected in 0..super::FRESH_HEAPS {
+            assert_eq!(produced_rx.recv_timeout(Duration::from_secs(5)), Ok(expected));
+        }
+        // Queue holds 31 buffered + 1 blocked in producer = 32 max before a pop.
+        assert!(matches!(
+            produced_rx.recv_timeout(Duration::from_millis(50)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        for expected in 0..(super::FRESH_HEAPS + 2) {
+            let mut got = None;
+            for _ in 0..500 {
+                if let Some(id) = heaps.try_pop() {
+                    got = Some(id);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(got, Some(expected));
+        }
+        assert!(matches!(heaps.ready.lock().unwrap().try_recv(), Err(TryRecvError::Empty | TryRecvError::Disconnected)));
+        assert_eq!(
+            heaps.ready.lock().unwrap().recv_timeout(Duration::from_secs(5)),
+            Err(RecvTimeoutError::Disconnected)
+        );
     }
 }

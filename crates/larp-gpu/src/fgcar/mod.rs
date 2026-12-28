@@ -1,15 +1,15 @@
 //! Fixes for FSR 3.1 frame generation, each swapping one of AMD's passes for a
 //! patched build ([`swap`]):
 //!
-//! - `LARP_FG_CAR_FIX`: in a chase camera the car stays still on screen while
+//! - Car fix: in a chase camera the car stays still on screen while
 //!   the road streams under it, and AMD's generator drags the car's colour
 //!   across the road. [`mask`] marks the car each frame and hands the mark to
 //!   our disocclusion pass in the distortion field; road the car hid in one
 //!   real frame then takes its colour from the other.
-//! - `LARP_FG_CAR_SHADOW` (with the car fix): the shadow stays with the car
+//! - Car shadow: the shadow stays with the car
 //!   while the road moves, so its edge is drawn twice. Our interpolation pass
 //!   leans toward the real frames where they disagree next to the car.
-//! - `LARP_FG_EDGE_FIX`: a screen-edge fade, against the smeared band along
+//! - Screen-edge fade: against the smeared band along
 //!   the screen's edges while the camera moves.
 //!
 //! FSR 3.1's generator in the shipped DLL only; FSR 4's ML generator is left alone.
@@ -17,32 +17,23 @@
 pub(crate) mod mask;
 pub(crate) mod swap;
 
-use std::sync::OnceLock;
-
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| switch("LARP_FG_CAR_FIX", "car fix"))
+#[inline]
+pub(crate) const fn on() -> bool {
+    true
 }
 
-pub(crate) fn edge_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| switch("LARP_FG_EDGE_FIX", "screen-edge fade"))
+#[inline]
+pub(crate) const fn edge_on() -> bool {
+    true
 }
 
-pub(crate) fn shadow_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| on() && switch("LARP_FG_CAR_SHADOW", "car fix's shadow"))
+#[inline]
+pub(crate) const fn shadow_on() -> bool {
+    true
 }
 
 pub(crate) fn wanted() -> swap::Wanted {
     swap::Wanted { car: on(), edge: edge_on() }
-}
-
-fn switch(variable: &str, what: &str) -> bool {
-    let on = std::env::var(variable)
-        .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
-    tracing::info!("FSR frame generation {what}: {}", if on { "on" } else { "off" });
-    on
 }
 
 /// The field's value for a marked pixel: under half a pixel once the generator

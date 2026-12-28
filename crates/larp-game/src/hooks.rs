@@ -345,10 +345,6 @@ pub struct Capacities {
     /// `[1u32; 3]`, halving each axis). Patched to `[0; 12]` when
     /// `reflection_resolution = full` (`LARP_REFLECTION_RESOLUTION=full`).
     pub reflection_shifts: [usize; 3],
-    /// Two instructions disabling the reflections' half-res spatial filter
-    /// when rendering RT reflections at full resolution (avoids half-size
-    /// block grid lines and purple sparkles on puddles/glass/cars).
-    pub reflection_filter_off: [(usize, &'static [u8], &'static [u8]); 2],
 }
 
 /// The title's 16-bit range allocator, whose two defects are issue #395's:
@@ -2065,10 +2061,6 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x5EB_278D, [0x4C, 0x8D, 0x05]),
         ],
         reflection_shifts: [0x6B4_D780, 0x6B4_D880, 0x6B4_D980],
-        reflection_filter_off: [
-            (0x15E_B674, &[0x0F, 0x97, 0x05, 0xDD, 0x28, 0x56, 0x05], &[0xC6, 0x05, 0xDD, 0x28, 0x56, 0x05, 0x00]),
-            (0x1EE_D726, &[0x8B, 0x8D, 0x38, 0x01, 0x00, 0x00], &[0x31, 0xC9, 0x0F, 0x1F, 0x40, 0x00]),
-        ],
     }),
     // push rsi, rdi, rbp, rbx; sub rsp, 28h; mov ebp, [r8+4]; mov rdi, r8.
     range_allocator: Some(RangeAllocator {
@@ -2892,10 +2884,6 @@ mod tests {
             [(0x247_AD45, 0xB8, 0x0520_0000), (0x247_AD4A, 0xB9, 0x0400_0000)]
         );
         assert_eq!(cap.reflection_shifts, [0x6B4_D780, 0x6B4_D880, 0x6B4_D980]);
-        for &(rva, old, new) in &cap.reflection_filter_off {
-            assert!(rva > 0);
-            assert_eq!(old.len(), new.len());
-        }
         let r = h.rt_clarity.expect("1.0.2.1 rt_clarity entry");
         for f in [&r.sr_init_reset, &r.sr_frame_update, &r.sr_destroy] {
             assert!((5..=19).contains(&f.entry.len()));

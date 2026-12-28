@@ -13,9 +13,10 @@
 
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use larp_loader::larp_titledb::w22_b2 as db;
-use larp_loader::larp_titledb::{BuildId, SymbolId, TitleDb};
+use larp_loader::larp_titledb::{BuildId, SymbolId, TitleDb, ns3_81};
 
 // ---------------------------------------------------------------------------
 // Near-page stub emitter (RW -> copy -> RX -> FlushInstructionCache)
@@ -1477,10 +1478,7 @@ fn parse_shadow_by_drawing_enabled(raw: Option<&str>) -> bool {
     })
 }
 
-fn shadow_by_drawing_symbol_bytes(
-    db: &TitleDb,
-    id: SymbolId,
-) -> Option<(usize, Vec<u8>)> {
+fn exact_symbol_bytes(db: &TitleDb, id: SymbolId) -> Option<(usize, Vec<u8>)> {
     let entry = db.get(id)?;
     let mut old = Vec::with_capacity(entry.prologue_mask.len());
     for byte in entry.prologue_mask {
@@ -1490,6 +1488,13 @@ fn shadow_by_drawing_symbol_bytes(
         }
     }
     Some((entry.rva as usize, old))
+}
+
+fn shadow_by_drawing_symbol_bytes(
+    db: &TitleDb,
+    id: SymbolId,
+) -> Option<(usize, Vec<u8>)> {
+    exact_symbol_bytes(db, id)
 }
 
 #[cfg(windows)]
@@ -1538,10 +1543,368 @@ fn install_shadow_by_drawing(base: usize, size: usize) {
 }
 
 // ---------------------------------------------------------------------------
+// 15. `world_object_pool` (`NS3-8.1`, `09-darner bc59b57d`: 1,500 -> 3,000)
+// ---------------------------------------------------------------------------
+
+const fn mov_eax_imm32(val: u32) -> [u8; 5] {
+    let le = val.to_le_bytes();
+    [0xB8, le[0], le[1], le[2], le[3]]
+}
+
+fn install_world_object_pool(base: usize, size: usize) {
+    let db = TitleDb::retail_1_0_2_1();
+    let Some((rva, old)) = exact_symbol_bytes(db, SymbolId::WorldObjectPoolCap) else {
+        tracing::warn!("w22: NS3-8.1 world_object_pool titledb entry unavailable");
+        return;
+    };
+    let new = mov_eax_imm32(ns3_81::WORLD_OBJECT_POOL_NEW_CAP);
+    if old.len() != new.len() || !holds(base, size, rva, &old) {
+        tracing::warn!(
+            rva = format_args!("{rva:#x}"),
+            "w22: NS3-8.1 world_object_pool bytes mismatch; skipped"
+        );
+        return;
+    }
+    // SAFETY: exact verified retail init call replaced before title threads start.
+    match unsafe { larp_loader::patch(base + rva, &old, &new) } {
+        Ok(()) => tracing::info!(
+            rva = format_args!("{rva:#x}"),
+            old_cap = ns3_81::WORLD_OBJECT_POOL_OLD_CAP,
+            new_cap = ns3_81::WORLD_OBJECT_POOL_NEW_CAP,
+            "w22: NS3-8.1 world_object_pool expanded"
+        ),
+        Err(e) => tracing::warn!("w22: NS3-8.1 world_object_pool skipped: {e}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 16. `shared_shader_keep` (`NS3-8.1`, `131-charlatan d77cc08` / Darner `aa6a3bd0`)
+// ---------------------------------------------------------------------------
+
+fn patch_shared_shader_skip(old: &[u8]) -> Option<Vec<u8>> {
+    if old.len() != 21 {
+        return None;
+    }
+    let mut patched = old.to_vec();
+    patched[0] = 0xEB;
+    patched[1] = (old.len() - 2) as u8;
+    patched[2] = 0x90;
+    Some(patched)
+}
+
+fn install_shared_shader_keep(base: usize, size: usize) {
+    let db = TitleDb::retail_1_0_2_1();
+    let Some((rva, old)) = exact_symbol_bytes(db, SymbolId::SharedShaderFree) else {
+        tracing::warn!("w22: NS3-8.1 shared_shader_keep titledb entry unavailable");
+        return;
+    };
+    let Some(new) = patch_shared_shader_skip(&old) else {
+        tracing::warn!("w22: NS3-8.1 shared_shader_keep unexpected mask length");
+        return;
+    };
+    if !holds(base, size, rva, &old) {
+        tracing::warn!(
+            rva = format_args!("{rva:#x}"),
+            "w22: NS3-8.1 shared_shader_keep bytes mismatch; skipped"
+        );
+        return;
+    }
+    // SAFETY: exact 21-byte dtor+free sequence verified before title threads start.
+    match unsafe { larp_loader::patch(base + rva, &old, &new) } {
+        Ok(()) => tracing::info!(
+            rva = format_args!("{rva:#x}"),
+            "w22: NS3-8.1 shared_shader_keep installed (fixes +0x5387667 UAF)"
+        ),
+        Err(e) => tracing::warn!("w22: NS3-8.1 shared_shader_keep skipped: {e}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 17. `request_null_guard` (`NS3-8.1`, `131-charlatan d77cc08` / Darner `aa6a3bd0`)
+// ---------------------------------------------------------------------------
+
+// `mov rax, [rdi+0x10]; imul r12, rbp, -1; dec rax; js +4; cmp byte [rax+0x29], 0; js +0x10d; nop`
+// All three incoming edges set `rbp = 0x1_0000_0000` (giving `r12 = 0xFFFF_FFFF_0000_0000`),
+// and `rax` is dead at both the fallthrough and skip destinations.
+const REQUEST_NULL_GUARD_NEW: [u8; 24] = [
+    0x48, 0x8B, 0x47, 0x10, 0x4C, 0x6B, 0xE5, 0xFF, 0x48, 0xFF, 0xC8, 0x78, 0x04, 0x80, 0x78, 0x29,
+    0x00, 0x0F, 0x88, 0x0D, 0x01, 0x00, 0x00, 0x90,
+];
+
+fn install_request_null_guard(base: usize, size: usize) {
+    let db = TitleDb::retail_1_0_2_1();
+    let Some((rva, old)) = exact_symbol_bytes(db, SymbolId::RequestNullCheck) else {
+        tracing::warn!("w22: NS3-8.1 request_null_guard titledb entry unavailable");
+        return;
+    };
+    if old.len() != REQUEST_NULL_GUARD_NEW.len() || !holds(base, size, rva, &old) {
+        tracing::warn!(
+            rva = format_args!("{rva:#x}"),
+            "w22: NS3-8.1 request_null_guard bytes mismatch; skipped"
+        );
+        return;
+    }
+    // SAFETY: exact 24-byte retail check verified before title threads start.
+    match unsafe { larp_loader::patch(base + rva, &old, &REQUEST_NULL_GUARD_NEW) } {
+        Ok(()) => tracing::info!(
+            rva = format_args!("{rva:#x}"),
+            "w22: NS3-8.1 request_null_guard installed (fixes +0x1EC8C3D)"
+        ),
+        Err(e) => tracing::warn!("w22: NS3-8.1 request_null_guard skipped: {e}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 18. `tree_billboard_dist` (`NS3-8.1` clean-room, High/Ultra billboard scale -> 1.0)
+// ---------------------------------------------------------------------------
+
+fn tree_billboard_replacement() -> [u8; 8] {
+    let med = 1.0f32.to_le_bytes();
+    let mut out = [0u8; 8];
+    out[..4].copy_from_slice(&med);
+    out[4..8].copy_from_slice(&med);
+    out
+}
+
+fn install_tree_billboard_dist(base: usize, size: usize) {
+    let db = TitleDb::retail_1_0_2_1();
+    let Some((rva, old)) = exact_symbol_bytes(db, SymbolId::TreeBillboardDist) else {
+        tracing::warn!("w22: NS3-8.1 tree_billboard_dist titledb entry unavailable");
+        return;
+    };
+    let new = tree_billboard_replacement();
+    if old.len() != new.len() || !holds(base, size, rva, &old) {
+        tracing::warn!(
+            rva = format_args!("{rva:#x}"),
+            "w22: NS3-8.1 tree_billboard_dist bytes mismatch; skipped"
+        );
+        return;
+    }
+    // SAFETY: verified `.rdata` `[1.5f32, 2.0f32]` table pair before title threads start.
+    match unsafe { larp_loader::patch(base + rva, &old, &new) } {
+        Ok(()) => tracing::info!(
+            rva = format_args!("{rva:#x}"),
+            "w22: NS3-8.1 tree_billboard_dist clamped High/Ultra to Medium (1.0)"
+        ),
+        Err(e) => tracing::warn!("w22: NS3-8.1 tree_billboard_dist skipped: {e}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 19. `countdown_remainder` (`NS3-8.1` clean-room, `mov [rcx+0x10], eax`)
+// ---------------------------------------------------------------------------
+
+const COUNTDOWN_STORE_EAX: [u8; 3] = [0x89, 0x41, 0x10];
+
+fn install_countdown_remainder(base: usize, size: usize) {
+    let db = TitleDb::retail_1_0_2_1();
+    let (Some((step_rva, step_old)), Some((store_rva, store_old))) = (
+        exact_symbol_bytes(db, SymbolId::CountdownStep),
+        exact_symbol_bytes(db, SymbolId::CountdownStoreMs),
+    ) else {
+        tracing::warn!("w22: NS3-8.1 countdown_remainder titledb entries unavailable");
+        return;
+    };
+    if store_old.len() != COUNTDOWN_STORE_EAX.len()
+        || !holds(base, size, step_rva, &step_old)
+        || !holds(base, size, ns3_81::COUNTDOWN_SUM_MS_RVA, &ns3_81::COUNTDOWN_SUM_MS_BYTES)
+        || !holds(base, size, ns3_81::COUNTDOWN_FRAME_MS_RVA, &ns3_81::COUNTDOWN_FRAME_MS_BYTES)
+        || !holds(base, size, store_rva, &store_old)
+    {
+        tracing::warn!(
+            store_rva = format_args!("{store_rva:#x}"),
+            "w22: NS3-8.1 countdown_remainder bytes mismatch; skipped"
+        );
+        return;
+    }
+    // SAFETY: exact function entry, both conversion ops, and store verified before title runs.
+    match unsafe { larp_loader::patch(base + store_rva, &store_old, &COUNTDOWN_STORE_EAX) } {
+        Ok(()) => tracing::info!(
+            store_rva = format_args!("{store_rva:#x}"),
+            "w22: NS3-8.1 countdown_remainder installed (cumulative ms)"
+        ),
+        Err(e) => tracing::warn!("w22: NS3-8.1 countdown_remainder skipped: {e}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 20. `save_wait_floor` (`NS3-8.1` clean-room, 3.3 s wall-clock floor)
+// ---------------------------------------------------------------------------
+
+const MAX_TRACKED_SAVES: usize = 8;
+
+struct SaveRequestWindow {
+    request_addr: usize,
+    deadline_frame: u32,
+    started_at: Instant,
+    polls: u32,
+}
+
+struct SaveWaitTracker {
+    entries: Vec<SaveRequestWindow>,
+}
+
+impl SaveWaitTracker {
+    const fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    fn record_and_should_wait(
+        &mut self,
+        request_addr: usize,
+        deadline_frame: u32,
+        now: Instant,
+        floor: Duration,
+    ) -> (bool, u32) {
+        if let Some(slot) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.request_addr == request_addr && e.deadline_frame == deadline_frame)
+        {
+            slot.polls = slot.polls.saturating_add(1);
+            return (now.saturating_duration_since(slot.started_at) < floor, slot.polls);
+        }
+        if self.entries.len() >= MAX_TRACKED_SAVES
+            && let Some((oldest_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.started_at)
+        {
+            self.entries.swap_remove(oldest_idx);
+        }
+        self.entries.push(SaveRequestWindow {
+            request_addr,
+            deadline_frame,
+            started_at: now,
+            polls: 1,
+        });
+        (Duration::ZERO < floor, 1)
+    }
+}
+
+#[cfg(windows)]
+static SAVE_TIMEOUT_ORIG: AtomicUsize = AtomicUsize::new(0);
+#[cfg(windows)]
+static SAVE_WAIT_TRACKER: LazyLock<Mutex<SaveWaitTracker>> =
+    LazyLock::new(|| Mutex::new(SaveWaitTracker::new()));
+
+#[cfg(windows)]
+extern "win64" fn save_timeout_with_floor(request: *const [u32; 2]) -> u8 {
+    if !request.is_null() {
+        // SAFETY: retail callers pass a readable `[u32; 2]` request header (`[+4]` deadline frame).
+        let deadline_frame = unsafe { (*request)[1] };
+        if deadline_frame != 0 {
+            let (keep_waiting, polls) = SAVE_WAIT_TRACKER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_and_should_wait(
+                    request as usize,
+                    deadline_frame,
+                    Instant::now(),
+                    Duration::from_millis(ns3_81::SAVE_WAIT_FLOOR_MS),
+                );
+            if keep_waiting {
+                if polls == 101 {
+                    tracing::info!(
+                        floor_ms = ns3_81::SAVE_WAIT_FLOOR_MS,
+                        "w22: NS3-8.1 save_wait_floor extending wait past 100 frames"
+                    );
+                }
+                return 0;
+            }
+        }
+    }
+    let orig = SAVE_TIMEOUT_ORIG.load(Ordering::Acquire);
+    if orig == 0 {
+        return 0;
+    }
+    // SAFETY: verified retail `SaveTimeoutCheck` entry stored before patching call sites.
+    let func: unsafe extern "win64" fn(*const [u32; 2]) -> u8 = unsafe { std::mem::transmute(orig) };
+    let expired = unsafe { func(request) };
+    if expired != 0 {
+        tracing::warn!(
+            floor_ms = ns3_81::SAVE_WAIT_FLOOR_MS,
+            "w22: NS3-8.1 save_wait_floor save memory wait expired after floor"
+        );
+    }
+    expired
+}
+
+#[cfg(windows)]
+fn install_save_wait_floor(base: usize, size: usize) {
+    let db = TitleDb::retail_1_0_2_1();
+    let Some((fn_rva, fn_old)) = exact_symbol_bytes(db, SymbolId::SaveTimeoutCheck) else {
+        tracing::warn!("w22: NS3-8.1 save_wait_floor missing SaveTimeoutCheck entry");
+        return;
+    };
+    if !holds(base, size, fn_rva, &fn_old) {
+        tracing::warn!(
+            fn_rva = format_args!("{fn_rva:#x}"),
+            "w22: NS3-8.1 save_wait_floor target prologue mismatch; skipped"
+        );
+        return;
+    }
+    let mut calls: Vec<(usize, [u8; 5])> = Vec::with_capacity(3);
+    for id in [
+        SymbolId::SaveWaitCall0,
+        SymbolId::SaveWaitCall1,
+        SymbolId::SaveWaitCall2,
+    ] {
+        let Some((rva, old)) = exact_symbol_bytes(db, id) else {
+            tracing::warn!("w22: NS3-8.1 save_wait_floor missing entry for {id:?}");
+            return;
+        };
+        let Ok(old5): Result<[u8; 5], _> = old.as_slice().try_into() else {
+            tracing::warn!("w22: NS3-8.1 save_wait_floor invalid call length for {id:?}");
+            return;
+        };
+        if !holds(base, size, rva, &old5) || old5[0] != 0xE8 {
+            tracing::warn!(
+                rva = format_args!("{rva:#x}"),
+                "w22: NS3-8.1 save_wait_floor call bytes mismatch; skipped"
+            );
+            return;
+        }
+        let disp = i32::from_le_bytes([old5[1], old5[2], old5[3], old5[4]]);
+        let target = (rva + 5).wrapping_add_signed(disp as isize);
+        if target != fn_rva {
+            tracing::warn!(
+                rva = format_args!("{rva:#x}"),
+                target = format_args!("{target:#x}"),
+                "w22: NS3-8.1 save_wait_floor call target mismatch; skipped"
+            );
+            return;
+        }
+        calls.push((rva, old5));
+    }
+    SAVE_TIMEOUT_ORIG.store(base + fn_rva, Ordering::Release);
+    let mut applied: Vec<(usize, [u8; 5])> = Vec::with_capacity(calls.len());
+    for &(rva, old5) in &calls {
+        // SAFETY: exact 5-byte `call rel32` verified before title threads start.
+        if let Err(e) = unsafe {
+            larp_loader::call_site(base + rva, &old5, save_timeout_with_floor as *const () as usize)
+        } {
+            tracing::warn!("w22: NS3-8.1 save_wait_floor failed at {rva:#x} ({e}); rolling back");
+            for &(prev_rva, prev_old) in applied.iter().rev() {
+                unsafe { restore_bytes(base + prev_rva, &prev_old) };
+            }
+            return;
+        }
+        applied.push((rva, old5));
+    }
+    tracing::info!(
+        sites = applied.len(),
+        floor_ms = ns3_81::SAVE_WAIT_FLOOR_MS,
+        "w22: NS3-8.1 save_wait_floor installed"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// Installs all verified Wave 8.1-B `B2a` retail `1.0.2.1` crash guards and visual fixes.
+/// Installs all verified Wave 8.1-B `B2a` and `NS3-8.1` retail `1.0.2.1` crash guards and fixes.
 /// Safe to call on any build: non-retail hashes and mismatched bytes fail closed cleanly.
 pub fn install(blake3_hex: &str, base: usize, size: usize) {
     if !BuildId::RETAIL_1_0_2_1.matches_hex(blake3_hex) || base == 0 || size == 0 {
@@ -1560,9 +1923,15 @@ pub fn install(blake3_hex: &str, base: usize, size: usize) {
         install_leg_ik_bound(base, size);
         install_skeleton_bone_lookup(base, size);
         install_shadow_by_drawing(base, size);
+        install_save_wait_floor(base, size);
     }
     install_script_shutdown_gc(base, size);
     install_map_types(base, size);
+    install_world_object_pool(base, size);
+    install_shared_shader_keep(base, size);
+    install_request_null_guard(base, size);
+    install_tree_billboard_dist(base, size);
+    install_countdown_remainder(base, size);
 }
 
 #[cfg(test)]
@@ -1624,5 +1993,94 @@ mod tests {
         // Preserve RIP-relative displacement of the shadow switch store byte.
         assert_eq!(&switch_old[3..7], &SHADOW_SWITCH_NEW[2..6]);
         assert_eq!(SHADOW_SWITCH_NEW[6], 0x00);
+    }
+
+    #[test]
+    fn ns3_81_patch_transforms_and_titledb_masks_match() {
+        let db = TitleDb::retail_1_0_2_1();
+
+        // 1. World-object pool `mov eax, 3000`.
+        let (_, pool_old) =
+            exact_symbol_bytes(db, SymbolId::WorldObjectPoolCap).expect("pool exact mask");
+        let pool_new = mov_eax_imm32(ns3_81::WORLD_OBJECT_POOL_NEW_CAP);
+        assert_eq!(pool_old.len(), pool_new.len());
+        assert_eq!(pool_new, [0xB8, 0xB8, 0x0B, 0x00, 0x00]);
+
+        // 2. Shared shader free skip jumps straight past the 21-byte block.
+        let (_, sh_old) =
+            exact_symbol_bytes(db, SymbolId::SharedShaderFree).expect("shader exact mask");
+        let sh_new = patch_shared_shader_skip(&sh_old).expect("21B skip transform");
+        assert_eq!(sh_new.len(), sh_old.len());
+        assert_eq!((sh_new[0], 2 + usize::from(sh_new[1]), sh_new[2]), (0xEB, 21, 0x90));
+        assert_eq!(&sh_new[3..], &sh_old[3..]);
+        assert!(patch_shared_shader_skip(&[0u8; 20]).is_none());
+
+        // 3. Request null guard keeps identical 24B span and skip destination.
+        let (req_rva, req_old) =
+            exact_symbol_bytes(db, SymbolId::RequestNullCheck).expect("request exact mask");
+        assert_eq!(req_old.len(), REQUEST_NULL_GUARD_NEW.len());
+        assert_eq!(&REQUEST_NULL_GUARD_NEW[..4], &req_old[..4]);
+        let old_disp = i32::from_le_bytes(req_old[20..24].try_into().unwrap());
+        let new_disp = i32::from_le_bytes(REQUEST_NULL_GUARD_NEW[19..23].try_into().unwrap());
+        assert_eq!(
+            (req_rva + 24).wrapping_add_signed(old_disp as isize),
+            (req_rva + 23).wrapping_add_signed(new_disp as isize)
+        );
+        assert_eq!(REQUEST_NULL_GUARD_NEW[23], 0x90);
+
+        // 4. High/Ultra tree billboard scale clamps `[1.5, 2.0]` to `[1.0, 1.0]`.
+        let (_, tree_old) =
+            exact_symbol_bytes(db, SymbolId::TreeBillboardDist).expect("tree exact mask");
+        let tree_new = tree_billboard_replacement();
+        assert_eq!(tree_old.len(), tree_new.len());
+        assert_eq!(f32::from_le_bytes(tree_old[0..4].try_into().unwrap()), 1.5);
+        assert_eq!(f32::from_le_bytes(tree_old[4..8].try_into().unwrap()), 2.0);
+        assert_eq!(f32::from_le_bytes(tree_new[0..4].try_into().unwrap()), 1.0);
+        assert_eq!(f32::from_le_bytes(tree_new[4..8].try_into().unwrap()), 1.0);
+
+        // 5. Countdown store switches `edx` (0x51) -> `eax` (0x41) keeping offset `0x10`.
+        let (_, cd_old) =
+            exact_symbol_bytes(db, SymbolId::CountdownStoreMs).expect("countdown exact mask");
+        assert_eq!(cd_old, [0x89, 0x51, 0x10]);
+        assert_eq!(COUNTDOWN_STORE_EAX, [0x89, 0x41, 0x10]);
+    }
+
+    #[test]
+    fn ns3_81_save_wait_tracker_enforces_floor_and_bounds_entries() {
+        let floor = Duration::from_millis(ns3_81::SAVE_WAIT_FLOOR_MS);
+        let t0 = Instant::now();
+        let mut tracker = SaveWaitTracker::new();
+
+        // New request waits until the full 3.3 s wall-clock floor elapses.
+        assert_eq!(tracker.record_and_should_wait(0x100, 100, t0, floor), (true, 1));
+        assert_eq!(
+            tracker.record_and_should_wait(0x100, 100, t0 + Duration::from_millis(3_299), floor),
+            (true, 2)
+        );
+        assert_eq!(
+            tracker.record_and_should_wait(0x100, 100, t0 + floor, floor),
+            (false, 3)
+        );
+        // Same timed-out request keeps its original timestamp rather than restarting the floor.
+        assert_eq!(
+            tracker.record_and_should_wait(0x100, 100, t0 + floor + Duration::from_millis(50), floor),
+            (false, 4)
+        );
+        // Distinct deadline or distinct request address gets its own window.
+        assert_eq!(
+            tracker.record_and_should_wait(0x100, 200, t0 + floor, floor),
+            (true, 1)
+        );
+        // Capacity stays bounded at `MAX_TRACKED_SAVES`, evicting the oldest entry.
+        for i in 0..20usize {
+            let _ = tracker.record_and_should_wait(
+                0x200 + i * 16,
+                100 + i as u32,
+                t0 + Duration::from_secs(10 + i as u64),
+                floor,
+            );
+        }
+        assert_eq!(tracker.entries.len(), MAX_TRACKED_SAVES);
+        assert!(tracker.entries.iter().all(|e| e.request_addr >= 0x200));
     }
 }
