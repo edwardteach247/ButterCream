@@ -830,7 +830,10 @@ pub extern "C" fn larp_rt_build_b_dispatch_batch(
             || p.rt_gather_primary_far
             || p.rt_gather_irradiance_far
             || crate::gametaa::follows(p)
-            || crate::barriers::exposure_wait_active()
+            || (crate::barriers::exposure_wait_active()
+                && p.stages
+                    .iter()
+                    .any(|s| crate::barriers::is_exposure_sums(&s.shader.hash)))
         {
             reason = 4;
             return;
@@ -1267,5 +1270,11 @@ mod tests {
         assert_eq!(m0 & 1, 1);
         assert_eq!(m1 & 1, 1);
         assert_ne!(m0, m1);
+
+        // Exposure-wait guard must ONLY reject the actual exposure histogram sum shader,
+        // never arbitrary RT build_b compute shaders (regression lock for W22A-10 default-ON).
+        assert!(crate::barriers::is_exposure_sums("214cae4f6e1ef745"));
+        assert!(crate::barriers::is_exposure_sums("214CAE4F6E1EF745"));
+        assert!(!crate::barriers::is_exposure_sums("922e1d0ee1e19a85"));
     }
 }

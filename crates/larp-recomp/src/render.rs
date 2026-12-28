@@ -947,6 +947,14 @@ unsafe fn emit_root_view(cmd_list: *mut u8, root_idx: u32, gpu_va: u64, vtable_o
 
 type GfxDirtySlotHelperFn = unsafe extern "win64" fn(*mut u8, usize, *const u8, usize) -> *const u8;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_GFX_SRV_DIRTY_HOOK: std::cell::Cell<Option<GfxDirtySlotHelperFn>> =
+        const { std::cell::Cell::new(None) };
+    static TEST_GFX_CBV_DIRTY_HOOK: std::cell::Cell<Option<GfxDirtySlotHelperFn>> =
+        const { std::cell::Cell::new(None) };
+}
+
 #[cold]
 #[inline(never)]
 unsafe extern "C" fn resolve_dirty_gfx_srv_cold(
@@ -957,6 +965,12 @@ unsafe extern "C" fn resolve_dirty_gfx_srv_cold(
     flag_val: u16,
 ) -> *const u8 {
     unsafe {
+        #[cfg(test)]
+        if let Some(hook) = TEST_GFX_SRV_DIRTY_HOOK.with(|h| h.get()) {
+            let updated = hook(ctx, slot, *view_ptr, usize::from(flag_val));
+            *view_ptr = updated;
+            return updated;
+        }
         let helper: GfxDirtySlotHelperFn = std::mem::transmute(base + GFX_SRV_DIRTY_HELPER_RVA);
         let updated = helper(ctx, slot, *view_ptr, usize::from(flag_val));
         *view_ptr = updated;
@@ -974,6 +988,12 @@ unsafe extern "C" fn resolve_dirty_gfx_cbv_cold(
     flag_val: u16,
 ) -> *const u8 {
     unsafe {
+        #[cfg(test)]
+        if let Some(hook) = TEST_GFX_CBV_DIRTY_HOOK.with(|h| h.get()) {
+            let updated = hook(ctx, slot, *view_ptr, usize::from(flag_val));
+            *view_ptr = updated;
+            return updated;
+        }
         let helper: GfxDirtySlotHelperFn = std::mem::transmute(base + GFX_CBV_DIRTY_HELPER_RVA);
         let updated = helper(ctx, slot, *view_ptr, usize::from(flag_val));
         *view_ptr = updated;
@@ -1198,179 +1218,367 @@ fn count_gfx_table_opt(short_inc: u32, long_inc: u32) {
 }
 
 #[inline(always)]
-unsafe fn fetch_gfx_flagged_view_mlp(
-    p: *const u32,
-    flags: *const u16,
-    views: *const *const u8,
-    view_desc_off: usize,
-) -> (u32, *const u8) {
-    // SAFETY: caller guarantees `p` is in-bounds and `slot = e & 0x7FF` is within
-    // the 2048-entry `flags` and `views` arrays. Loading both unconditionally
-    // removes the control dependency between `flags[slot]` and `views[slot]`
-    // so both L1/L2 loads execute in parallel.
-    unsafe {
-        let e = *p;
-        let slot = (e & 0x7FF) as usize;
-        let flag = *flags.add(slot);
-        let raw_view = *views.add(slot);
-        let view = if flag == 0 {
-            raw_view
-        } else {
-            GFX_DIRTY_SENTINEL
-        };
-        if view.addr() > 1 {
-            prefetch_t0_ptr(view.add(view_desc_off));
-        }
-        (e, view)
-    }
+fn gfx_dst_off(e: u32) -> usize {
+    ((e >> 11) & 0x7FE0) as usize
 }
 
 #[inline(always)]
-unsafe fn resolve_gfx_kind_desc_branchless(
+unsafe fn resolve_gfx_slot_ptr_clean<const IS_CBV: bool>(
     e: u32,
     view: *const u8,
     null_descs: *const *const u8,
-) -> *const u8 {
-    // SAFETY: `view` is null or readable at `+0x18`; `null_descs` has 5 slots.
-    // `wrapping_add` avoids strict-provenance UB on the discarded arm of the `cmov`.
-    unsafe {
+) -> *const *const u8 {
+    // SAFETY: caller guarantees `flag == 0` (or unflagged UAV), so `view` is
+    // null or readable at `+0x18` (SRV/UAV) / `+0x38` (CBV), and `null_descs`
+    // has 5 slots for SRV/UAV (`!IS_CBV`) or 1 slot for CBV (`IS_CBV`).
+    // `wrapping_add` avoids strict-provenance UB on the discarded arm of `cmov`.
+    if IS_CBV {
+        if view.is_null() {
+            null_descs
+        } else {
+            view.wrapping_add(0x38).cast::<*const u8>()
+        }
+    } else {
         let kind = if (e as i16) < 0 {
             4
         } else {
             ((e >> 12) & 3) as usize
         };
-        let slot_ptr = if view.is_null() {
-            null_descs.add(kind)
+        if view.is_null() {
+            unsafe { null_descs.add(kind) }
         } else {
             view.wrapping_add(0x18).cast::<*const u8>()
-        };
-        *slot_ptr
+        }
     }
 }
 
-#[inline(always)]
-unsafe fn resolve_gfx_stage_kind_branchless(
-    e: u32,
-    view: *const u8,
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fill_gfx_flagged_dirty_cold<const IS_CBV: bool>(
+    base: usize,
+    ctx: *mut u8,
+    entries: *const u32,
+    count: usize,
+    flags: *mut u16,
+    views: *mut *const u8,
     null_descs: *const *const u8,
-) -> *const u8 {
-    // SAFETY: `addr > 1` is clean non-null view; `0` is null; `1` is rare `GFX_DIRTY_SENTINEL`.
+    dst: *mut u8,
+) {
+    // SAFETY: caller guarantees `entries[..count]` are in-bounds and each
+    // `e & 0x7FF` indexes valid slots in `flags` and `views`. Re-reading both
+    // arrays per entry preserves exact sequential side effects when a dirty
+    // helper updates or re-dirties slots.
     unsafe {
-        if view.addr() == 1 {
-            return GFX_DIRTY_SENTINEL;
+        for i in 0..count {
+            let e = *entries.add(i);
+            let slot = (e & 0x7FF) as usize;
+            let flag_ptr = flags.add(slot);
+            let view_ptr = views.add(slot);
+            let flag_val = *flag_ptr;
+            let view = if flag_val != 0 {
+                *flag_ptr = 0;
+                if IS_CBV {
+                    resolve_dirty_gfx_cbv_cold(base, ctx, slot, view_ptr, flag_val)
+                } else {
+                    resolve_dirty_gfx_srv_cold(base, ctx, slot, view_ptr, flag_val)
+                }
+            } else {
+                *view_ptr
+            };
+            let desc_ptr = *resolve_gfx_slot_ptr_clean::<IS_CBV>(e, view, null_descs);
+            copy_desc32(desc_ptr, dst.add(gfx_dst_off(e)));
         }
-        let desc_ptr = resolve_gfx_kind_desc_branchless(e, view, null_descs);
-        prefetch_t0_ptr(desc_ptr);
-        desc_ptr
     }
 }
 
 #[inline(always)]
-unsafe fn resolve_gfx_stage_uav_branchless(
-    e: u32,
-    view: *const u8,
-    null_uavs: *const *const u8,
-) -> *const u8 {
-    // SAFETY: `view` is null or readable at `+0x18`; `null_uavs` has 5 slots. Zero branches.
+#[allow(clippy::too_many_arguments)]
+unsafe fn fill_gfx_flagged_short<const IS_CBV: bool>(
+    base: usize,
+    ctx: *mut u8,
+    entries: *const u32,
+    n: usize,
+    flags: *mut u16,
+    views: *mut *const u8,
+    null_descs: *const *const u8,
+    dst: *mut u8,
+) {
+    debug_assert!((1..=3).contains(&n));
     unsafe {
-        let desc_ptr = resolve_gfx_kind_desc_branchless(e, view, null_uavs);
-        prefetch_t0_ptr(desc_ptr);
-        desc_ptr
-    }
-}
-
-#[inline(always)]
-unsafe fn resolve_gfx_cbv_desc_branchless(
-    view: *const u8,
-    null_cbv_slot: *const *const u8,
-) -> *const u8 {
-    // SAFETY: `view` is null or readable at `+0x38`; `null_cbv_slot` is always readable.
-    unsafe {
-        let slot_ptr = if view.is_null() {
-            null_cbv_slot
+        let e0 = *entries;
+        let s0 = (e0 & 0x7FF) as usize;
+        if n == 1 {
+            let f0 = *flags.add(s0);
+            let v0 = *views.add(s0);
+            if f0 == 0 {
+                let d0 = *resolve_gfx_slot_ptr_clean::<IS_CBV>(e0, v0, null_descs);
+                copy_desc32(d0, dst.add(gfx_dst_off(e0)));
+            } else {
+                fill_gfx_flagged_dirty_cold::<IS_CBV>(
+                    base, ctx, entries, 1, flags, views, null_descs, dst,
+                );
+            }
+            return;
+        }
+        let e1 = *entries.add(1);
+        let s1 = (e1 & 0x7FF) as usize;
+        let mut any_dirty = *flags.add(s0) | *flags.add(s1);
+        let v0 = *views.add(s0);
+        let v1 = *views.add(s1);
+        let (e2, v2) = if n == 3 {
+            let e = *entries.add(2);
+            let s = (e & 0x7FF) as usize;
+            any_dirty |= *flags.add(s);
+            (e, *views.add(s))
         } else {
-            view.wrapping_add(0x38).cast::<*const u8>()
+            (0u32, std::ptr::null())
         };
-        *slot_ptr
+        if any_dirty == 0 {
+            let d0 = *resolve_gfx_slot_ptr_clean::<IS_CBV>(e0, v0, null_descs);
+            let d1 = *resolve_gfx_slot_ptr_clean::<IS_CBV>(e1, v1, null_descs);
+            let d2 = if n == 3 {
+                *resolve_gfx_slot_ptr_clean::<IS_CBV>(e2, v2, null_descs)
+            } else {
+                std::ptr::null()
+            };
+            copy_desc32(d0, dst.add(gfx_dst_off(e0)));
+            copy_desc32(d1, dst.add(gfx_dst_off(e1)));
+            if n == 3 {
+                copy_desc32(d2, dst.add(gfx_dst_off(e2)));
+            }
+        } else {
+            fill_gfx_flagged_dirty_cold::<IS_CBV>(
+                base, ctx, entries, n, flags, views, null_descs, dst,
+            );
+        }
     }
 }
 
 #[inline(always)]
-unsafe fn resolve_gfx_stage_cbv_branchless(
-    view: *const u8,
-    null_cbv_slot: *const *const u8,
-) -> *const u8 {
-    // SAFETY: `addr > 1` is clean non-null CBV view; `0` is null; `1` is rare `GFX_DIRTY_SENTINEL`.
-    unsafe {
-        if view.addr() == 1 {
-            return GFX_DIRTY_SENTINEL;
-        }
-        let desc_ptr = resolve_gfx_cbv_desc_branchless(view, null_cbv_slot);
-        prefetch_t0_ptr(desc_ptr);
-        desc_ptr
-    }
-}
-
-#[cold]
-#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn fill_gfx_srv_short_dirty_cold(
+unsafe fn fill_gfx_flagged_section<const IS_CBV: bool>(
     base: usize,
     ctx: *mut u8,
-    srv_entries: *const u32,
-    n_srv: usize,
-    srv_flags: *mut u16,
-    srv_views: *mut *const u8,
-    null_srvs: *const *const u8,
+    entries: *const u32,
+    n: usize,
+    flags: *mut u16,
+    views: *mut *const u8,
+    null_descs: *const *const u8,
     dst: *mut u8,
 ) {
     unsafe {
-        for i in 0..n_srv {
-            let e = *srv_entries.add(i);
-            let slot = (e & 0x7FF) as usize;
-            let flag_ptr = srv_flags.add(slot);
-            let view_ptr = srv_views.add(slot);
-            let flag_val = *flag_ptr;
-            let view = if flag_val != 0 {
-                *flag_ptr = 0;
-                resolve_dirty_gfx_srv_cold(base, ctx, slot, view_ptr, flag_val)
-            } else {
-                *view_ptr
-            };
-            let desc_ptr = resolve_gfx_kind_desc_branchless(e, view, null_srvs);
-            copy_desc32(desc_ptr, dst.add(((e >> 11) & 0x7FE0) as usize));
+        let mut p_start = entries;
+        let mut total_rem = n;
+        'outer: loop {
+            if total_rem < 4 {
+                if total_rem != 0 {
+                    fill_gfx_flagged_short::<IS_CBV>(
+                        base, ctx, p_start, total_rem, flags, views, null_descs, dst,
+                    );
+                }
+                return;
+            }
+
+            // Unconditionally issue flags[slot] and views[slot] for the 4-entry wave
+            // (MLP = 8 loads). Any non-zero flag diverts strictly before dereferencing
+            // or prefetching `view`, keeping the entire hot loop free of `addr() == 1`
+            // sentinel checks and inline dirty recovery code.
+            let mut e0 = *p_start;
+            let mut e1 = *p_start.add(1);
+            let mut e2 = *p_start.add(2);
+            let mut e3 = *p_start.add(3);
+            let slot0 = (e0 & 0x7FF) as usize;
+            let slot1 = (e1 & 0x7FF) as usize;
+            let slot2 = (e2 & 0x7FF) as usize;
+            let slot3 = (e3 & 0x7FF) as usize;
+            let f0 = *flags.add(slot0);
+            let v0 = *views.add(slot0);
+            let f1 = *flags.add(slot1);
+            let v1 = *views.add(slot1);
+            let f2 = *flags.add(slot2);
+            let v2 = *views.add(slot2);
+            let f3 = *flags.add(slot3);
+            let v3 = *views.add(slot3);
+            if (f0 | f1 | f2 | f3) != 0 {
+                fill_gfx_flagged_dirty_cold::<IS_CBV>(
+                    base, ctx, p_start, 4, flags, views, null_descs, dst,
+                );
+                p_start = p_start.add(4);
+                total_rem -= 4;
+                continue 'outer;
+            }
+
+            let s0_ptr = resolve_gfx_slot_ptr_clean::<IS_CBV>(e0, v0, null_descs);
+            let s1_ptr = resolve_gfx_slot_ptr_clean::<IS_CBV>(e1, v1, null_descs);
+            let mut s2_ptr = resolve_gfx_slot_ptr_clean::<IS_CBV>(e2, v2, null_descs);
+            let mut s3_ptr = resolve_gfx_slot_ptr_clean::<IS_CBV>(e3, v3, null_descs);
+            let mut d0 = *s0_ptr;
+            let mut d1 = *s1_ptr;
+            prefetch_t0_ptr(d0);
+            prefetch_t0_ptr(d1);
+            prefetch_t0_ptr(s2_ptr.cast());
+            prefetch_t0_ptr(s3_ptr.cast());
+
+            let mut p_cur = p_start.add(4);
+            let mut rem = total_rem - 4;
+            while rem != 0 {
+                copy_desc32(d0, dst.add(gfx_dst_off(e0)));
+
+                if rem > 2 {
+                    let sp = (*p_cur.add(2) & 0x7FF) as usize;
+                    prefetch_t0_ptr(flags.add(sp).cast());
+                    prefetch_t0_ptr(views.add(sp).cast());
+                }
+                let e4 = *p_cur;
+                let slot4 = (e4 & 0x7FF) as usize;
+                let f4 = *flags.add(slot4);
+                let v4 = *views.add(slot4);
+                if f4 != 0 {
+                    // `e0` (`p_cur - 4`) was just copied. Resolve `e1, e2, e3, e4`
+                    // in exact sequential order in the cold handler, then resume the
+                    // clean pipeline at `p_cur + 1` with fresh flags/views.
+                    fill_gfx_flagged_dirty_cold::<IS_CBV>(
+                        base,
+                        ctx,
+                        p_cur.sub(3),
+                        4,
+                        flags,
+                        views,
+                        null_descs,
+                        dst,
+                    );
+                    p_start = p_cur.add(1);
+                    total_rem = rem - 1;
+                    continue 'outer;
+                }
+                let s4_ptr = resolve_gfx_slot_ptr_clean::<IS_CBV>(e4, v4, null_descs);
+                prefetch_t0_ptr(s4_ptr.cast());
+                let d2 = *s2_ptr;
+                prefetch_t0_ptr(d2);
+
+                p_cur = p_cur.add(1);
+                rem -= 1;
+
+                e0 = e1;
+                d0 = d1;
+                e1 = e2;
+                d1 = d2;
+                e2 = e3;
+                s2_ptr = s3_ptr;
+                e3 = e4;
+                s3_ptr = s4_ptr;
+            }
+
+            // Straight-line drain: all 4 remaining entries are guaranteed clean.
+            let d2 = *s2_ptr;
+            prefetch_t0_ptr(d2);
+            copy_desc32(d0, dst.add(gfx_dst_off(e0)));
+            let d3 = *s3_ptr;
+            prefetch_t0_ptr(d3);
+            copy_desc32(d1, dst.add(gfx_dst_off(e1)));
+            copy_desc32(d2, dst.add(gfx_dst_off(e2)));
+            copy_desc32(d3, dst.add(gfx_dst_off(e3)));
+            return;
         }
     }
 }
 
-#[cold]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn fill_gfx_cbv_short_dirty_cold(
-    base: usize,
-    ctx: *mut u8,
-    cbv_entries: *const u32,
-    n_cbv: usize,
-    cbv_flags: *mut u16,
-    cbv_views: *mut *const u8,
-    null_cbv_slot: *const *const u8,
+#[inline(always)]
+unsafe fn fill_gfx_uav_section(
+    entries: *const u32,
+    n: usize,
+    uav_views: *const *const u8,
+    null_uavs: *const *const u8,
     dst: *mut u8,
 ) {
+    debug_assert!(n >= 1);
     unsafe {
-        for k in 0..n_cbv {
-            let e = *cbv_entries.add(k);
-            let slot = (e & 0x7FF) as usize;
-            let flag_ptr = cbv_flags.add(slot);
-            let view_ptr = cbv_views.add(slot);
-            let flag_val = *flag_ptr;
-            let view = if flag_val != 0 {
-                *flag_ptr = 0;
-                resolve_dirty_gfx_cbv_cold(base, ctx, slot, view_ptr, flag_val)
+        if n >= 4 {
+            let mut e0 = *entries;
+            let mut e1 = *entries.add(1);
+            let mut e2 = *entries.add(2);
+            let mut e3 = *entries.add(3);
+            let v0 = *uav_views.add((e0 & 0x7FF) as usize);
+            let v1 = *uav_views.add((e1 & 0x7FF) as usize);
+            let v2 = *uav_views.add((e2 & 0x7FF) as usize);
+            let v3 = *uav_views.add((e3 & 0x7FF) as usize);
+            let s0_ptr = resolve_gfx_slot_ptr_clean::<false>(e0, v0, null_uavs);
+            let s1_ptr = resolve_gfx_slot_ptr_clean::<false>(e1, v1, null_uavs);
+            let mut s2_ptr = resolve_gfx_slot_ptr_clean::<false>(e2, v2, null_uavs);
+            let mut s3_ptr = resolve_gfx_slot_ptr_clean::<false>(e3, v3, null_uavs);
+            let mut d0 = *s0_ptr;
+            let mut d1 = *s1_ptr;
+            prefetch_t0_ptr(d0);
+            prefetch_t0_ptr(d1);
+            prefetch_t0_ptr(s2_ptr.cast());
+            prefetch_t0_ptr(s3_ptr.cast());
+
+            let mut p_cur = entries.add(4);
+            let mut rem = n - 4;
+            while rem != 0 {
+                copy_desc32(d0, dst.add(gfx_dst_off(e0)));
+
+                if rem > 2 {
+                    let sp = (*p_cur.add(2) & 0x7FF) as usize;
+                    prefetch_t0_ptr(uav_views.add(sp).cast());
+                }
+                let e4 = *p_cur;
+                let v4 = *uav_views.add((e4 & 0x7FF) as usize);
+                let s4_ptr = resolve_gfx_slot_ptr_clean::<false>(e4, v4, null_uavs);
+                prefetch_t0_ptr(s4_ptr.cast());
+                let d2 = *s2_ptr;
+                prefetch_t0_ptr(d2);
+
+                p_cur = p_cur.add(1);
+                rem -= 1;
+
+                e0 = e1;
+                d0 = d1;
+                e1 = e2;
+                d1 = d2;
+                e2 = e3;
+                s2_ptr = s3_ptr;
+                e3 = e4;
+                s3_ptr = s4_ptr;
+            }
+
+            let d2 = *s2_ptr;
+            prefetch_t0_ptr(d2);
+            copy_desc32(d0, dst.add(gfx_dst_off(e0)));
+            let d3 = *s3_ptr;
+            prefetch_t0_ptr(d3);
+            copy_desc32(d1, dst.add(gfx_dst_off(e1)));
+            copy_desc32(d2, dst.add(gfx_dst_off(e2)));
+            copy_desc32(d3, dst.add(gfx_dst_off(e3)));
+        } else if n >= 2 {
+            let e0 = *entries;
+            let e1 = *entries.add(1);
+            let v0 = *uav_views.add((e0 & 0x7FF) as usize);
+            let v1 = *uav_views.add((e1 & 0x7FF) as usize);
+            let (e2, v2) = if n == 3 {
+                let e = *entries.add(2);
+                (e, *uav_views.add((e & 0x7FF) as usize))
             } else {
-                *view_ptr
+                (0u32, std::ptr::null())
             };
-            let desc_ptr = resolve_gfx_cbv_desc_branchless(view, null_cbv_slot);
-            copy_desc32(desc_ptr, dst.add(((e >> 11) & 0x7FE0) as usize));
+            let d0 = *resolve_gfx_slot_ptr_clean::<false>(e0, v0, null_uavs);
+            let d1 = *resolve_gfx_slot_ptr_clean::<false>(e1, v1, null_uavs);
+            let d2 = if n == 3 {
+                *resolve_gfx_slot_ptr_clean::<false>(e2, v2, null_uavs)
+            } else {
+                std::ptr::null()
+            };
+            copy_desc32(d0, dst.add(gfx_dst_off(e0)));
+            copy_desc32(d1, dst.add(gfx_dst_off(e1)));
+            if n == 3 {
+                copy_desc32(d2, dst.add(gfx_dst_off(e2)));
+            }
+        } else {
+            let e = *entries;
+            let view = *uav_views.add((e & 0x7FF) as usize);
+            let desc_ptr = *resolve_gfx_slot_ptr_clean::<false>(e, view, null_uavs);
+            copy_desc32(desc_ptr, dst.add(gfx_dst_off(e)));
         }
     }
 }
@@ -1385,9 +1593,12 @@ unsafe fn fill_gfx_cbv_short_dirty_cold(
 /// zero SEH frames and a single `vzeroupper` at epilogue.
 /// Default-ON (`LARP_GFX_TABLE_OPT=0` restores the baseline loop):
 /// - Unconditionally issues `flags[slot]` and `views[slot]` in parallel (MLP=2)
-/// - Replaces unpredictable null-vs-bound view branches with branchless `cmov`
-/// - Batches 2..=3-entry short sections into parallel gather -> resolve -> copy waves
-/// - Adds `i+6` lookahead prefetch for `flags`/`views` in `>= 4`-entry loops.
+/// - Splits clean vs dirty (`flag != 0`) strictly so hot loops carry zero
+///   `addr() == 1` sentinel checks and zero inline dirty-recovery bloat
+/// - Pre-computes branchless `cmov` slot pointers once during fetch (eliminating
+///   null/kind re-computation on resolve and prefetch branches on unbound slots)
+/// - Uses register-only waves for `2..=3`-entry short sections and in-bounds
+///   `rem > 2` lookahead prefetch for `>= 4`-entry loops.
 #[inline(never)]
 unsafe fn fill_gfx_table_native(
     base: usize,
@@ -1440,364 +1651,56 @@ unsafe fn fill_gfx_table_native_opt(
 
         // 1. SRV entries (`[layout + 0x0B]`).
         if n_srv != 0 {
-            let srv_flags = ring_ctx.sub(0xC580) as *mut u16;
-            let srv_views = ring_ctx.sub(0x12740) as *mut *const u8;
-            let null_srvs = (base + GFX_NULL_SRV_DESCS_RVA) as *const *const u8;
             if n_srv >= 4 {
                 long_inc += 1;
-                let mut p_cur = srv_entries;
-                let p_end = srv_entries.add(n_srv);
-                let (mut e0, v0) = fetch_gfx_flagged_view_mlp(p_cur, srv_flags, srv_views, 0x18);
-                let (mut e1, v1) =
-                    fetch_gfx_flagged_view_mlp(p_cur.add(1), srv_flags, srv_views, 0x18);
-                let (mut e2, mut v2) =
-                    fetch_gfx_flagged_view_mlp(p_cur.add(2), srv_flags, srv_views, 0x18);
-                let (mut e3, mut v3) =
-                    fetch_gfx_flagged_view_mlp(p_cur.add(3), srv_flags, srv_views, 0x18);
-                p_cur = p_cur.add(4);
-                let mut d0 = resolve_gfx_stage_kind_branchless(e0, v0, null_srvs);
-                let mut d1 = resolve_gfx_stage_kind_branchless(e1, v1, null_srvs);
-
-                while p_cur < p_end {
-                    let desc_ptr = if d0.addr() != 1 {
-                        d0
-                    } else {
-                        let slot = (e0 & 0x7FF) as usize;
-                        let flag_ptr = srv_flags.add(slot);
-                        let view_ptr = srv_views.add(slot);
-                        let flag_val = *flag_ptr;
-                        let view = if flag_val != 0 {
-                            d1 = GFX_DIRTY_SENTINEL;
-                            v2 = GFX_DIRTY_SENTINEL;
-                            v3 = GFX_DIRTY_SENTINEL;
-                            *flag_ptr = 0;
-                            resolve_dirty_gfx_srv_cold(base, ctx, slot, view_ptr, flag_val)
-                        } else {
-                            *view_ptr
-                        };
-                        resolve_gfx_kind_desc_branchless(e0, view, null_srvs)
-                    };
-                    copy_desc32(desc_ptr, dst.add(((e0 >> 11) & 0x7FE0) as usize));
-
-                    if p_cur.add(2) < p_end {
-                        let sp = (*p_cur.add(2) & 0x7FF) as usize;
-                        prefetch_t0_ptr(srv_flags.add(sp).cast());
-                        prefetch_t0_ptr(srv_views.add(sp).cast());
-                    }
-                    // Fetch i+4 after any dirty callback above so flags/views are live.
-                    let (e4, v4) = fetch_gfx_flagged_view_mlp(p_cur, srv_flags, srv_views, 0x18);
-                    p_cur = p_cur.add(1);
-                    let d2 = resolve_gfx_stage_kind_branchless(e2, v2, null_srvs);
-
-                    e0 = e1;
-                    d0 = d1;
-                    e1 = e2;
-                    d1 = d2;
-                    e2 = e3;
-                    v2 = v3;
-                    e3 = e4;
-                    v3 = v4;
-                }
-
-                for rem in 0..4usize {
-                    let desc_ptr = if d0.addr() != 1 {
-                        d0
-                    } else {
-                        let slot = (e0 & 0x7FF) as usize;
-                        let flag_ptr = srv_flags.add(slot);
-                        let view_ptr = srv_views.add(slot);
-                        let flag_val = *flag_ptr;
-                        let view = if flag_val != 0 {
-                            d1 = GFX_DIRTY_SENTINEL;
-                            v2 = GFX_DIRTY_SENTINEL;
-                            v3 = GFX_DIRTY_SENTINEL;
-                            *flag_ptr = 0;
-                            resolve_dirty_gfx_srv_cold(base, ctx, slot, view_ptr, flag_val)
-                        } else {
-                            *view_ptr
-                        };
-                        resolve_gfx_kind_desc_branchless(e0, view, null_srvs)
-                    };
-                    copy_desc32(desc_ptr, dst.add(((e0 >> 11) & 0x7FE0) as usize));
-
-                    let d2 = if rem < 2 {
-                        resolve_gfx_stage_kind_branchless(e2, v2, null_srvs)
-                    } else {
-                        GFX_DIRTY_SENTINEL
-                    };
-                    e0 = e1;
-                    d0 = d1;
-                    e1 = e2;
-                    d1 = d2;
-                    e2 = e3;
-                    v2 = v3;
-                }
             } else if n_srv >= 2 {
                 short_inc += 1;
-                let mut es = [0u32; 3];
-                let mut views = [std::ptr::null::<u8>(); 3];
-                let mut any_dirty = 0u16;
-                for i in 0..n_srv {
-                    let e = *srv_entries.add(i);
-                    let slot = (e & 0x7FF) as usize;
-                    es[i] = e;
-                    any_dirty |= *srv_flags.add(slot);
-                    views[i] = *srv_views.add(slot);
-                }
-                if any_dirty == 0 {
-                    let mut descs = [std::ptr::null::<u8>(); 3];
-                    for i in 0..n_srv {
-                        descs[i] = resolve_gfx_kind_desc_branchless(es[i], views[i], null_srvs);
-                    }
-                    for i in 0..n_srv {
-                        copy_desc32(descs[i], dst.add(((es[i] >> 11) & 0x7FE0) as usize));
-                    }
-                } else {
-                    fill_gfx_srv_short_dirty_cold(
-                        base,
-                        ctx,
-                        srv_entries,
-                        n_srv,
-                        srv_flags,
-                        srv_views,
-                        null_srvs,
-                        dst,
-                    );
-                }
-            } else {
-                let e = *srv_entries;
-                let slot = (e & 0x7FF) as usize;
-                let flag_ptr = srv_flags.add(slot);
-                let view_ptr = srv_views.add(slot);
-                let flag_val = *flag_ptr;
-                let raw_view = *view_ptr;
-                let view = if flag_val != 0 {
-                    *flag_ptr = 0;
-                    resolve_dirty_gfx_srv_cold(base, ctx, slot, view_ptr, flag_val)
-                } else {
-                    raw_view
-                };
-                let desc_ptr = resolve_gfx_kind_desc_branchless(e, view, null_srvs);
-                copy_desc32(desc_ptr, dst.add(((e >> 11) & 0x7FE0) as usize));
             }
+            fill_gfx_flagged_section::<false>(
+                base,
+                ctx,
+                srv_entries,
+                n_srv,
+                ring_ctx.sub(0xC580) as *mut u16,
+                ring_ctx.sub(0x12740) as *mut *const u8,
+                (base + GFX_NULL_SRV_DESCS_RVA) as *const *const u8,
+                dst,
+            );
         }
 
         // 2. UAV entries (`[layout + 0x0D]`).
         if n_uav != 0 {
-            let uav_views = ring_ctx.sub(0xEDC0) as *const *const u8;
-            let null_uavs = (base + GFX_NULL_UAV_DESCS_RVA) as *const *const u8;
             if n_uav >= 4 {
                 long_inc += 1;
-                let mut p_cur = uav_entries;
-                let p_end = uav_entries.add(n_uav);
-                let (mut e0, v0) = fetch_gfx_uav_view(p_cur, uav_views);
-                let (mut e1, v1) = fetch_gfx_uav_view(p_cur.add(1), uav_views);
-                let (mut e2, mut v2) = fetch_gfx_uav_view(p_cur.add(2), uav_views);
-                let (mut e3, mut v3) = fetch_gfx_uav_view(p_cur.add(3), uav_views);
-                p_cur = p_cur.add(4);
-                let mut d0 = resolve_gfx_stage_uav_branchless(e0, v0, null_uavs);
-                let mut d1 = resolve_gfx_stage_uav_branchless(e1, v1, null_uavs);
-
-                while p_cur < p_end {
-                    copy_desc32(d0, dst.add(((e0 >> 11) & 0x7FE0) as usize));
-                    if p_cur.add(2) < p_end {
-                        let sp = (*p_cur.add(2) & 0x7FF) as usize;
-                        prefetch_t0_ptr(uav_views.add(sp).cast());
-                    }
-                    let (e4, v4) = fetch_gfx_uav_view(p_cur, uav_views);
-                    p_cur = p_cur.add(1);
-                    let d2 = resolve_gfx_stage_uav_branchless(e2, v2, null_uavs);
-
-                    e0 = e1;
-                    d0 = d1;
-                    e1 = e2;
-                    d1 = d2;
-                    e2 = e3;
-                    v2 = v3;
-                    e3 = e4;
-                    v3 = v4;
-                }
-
-                for rem in 0..4usize {
-                    copy_desc32(d0, dst.add(((e0 >> 11) & 0x7FE0) as usize));
-                    let d2 = if rem < 2 {
-                        resolve_gfx_stage_uav_branchless(e2, v2, null_uavs)
-                    } else {
-                        std::ptr::null()
-                    };
-                    e0 = e1;
-                    d0 = d1;
-                    e1 = e2;
-                    d1 = d2;
-                    e2 = e3;
-                    v2 = v3;
-                }
             } else if n_uav >= 2 {
                 short_inc += 1;
-                let mut es = [0u32; 3];
-                let mut views = [std::ptr::null::<u8>(); 3];
-                for i in 0..n_uav {
-                    let e = *uav_entries.add(i);
-                    es[i] = e;
-                    views[i] = *uav_views.add((e & 0x7FF) as usize);
-                }
-                let mut descs = [std::ptr::null::<u8>(); 3];
-                for i in 0..n_uav {
-                    descs[i] = resolve_gfx_kind_desc_branchless(es[i], views[i], null_uavs);
-                }
-                for i in 0..n_uav {
-                    copy_desc32(descs[i], dst.add(((es[i] >> 11) & 0x7FE0) as usize));
-                }
-            } else {
-                let e = *uav_entries;
-                let view = *uav_views.add((e & 0x7FF) as usize);
-                let desc_ptr = resolve_gfx_kind_desc_branchless(e, view, null_uavs);
-                copy_desc32(desc_ptr, dst.add(((e >> 11) & 0x7FE0) as usize));
             }
+            fill_gfx_uav_section(
+                uav_entries,
+                n_uav,
+                ring_ctx.sub(0xEDC0) as *const *const u8,
+                (base + GFX_NULL_UAV_DESCS_RVA) as *const *const u8,
+                dst,
+            );
         }
 
         // 3. CBV entries (`[layout + 0x0F]`).
         if n_cbv != 0 {
-            let cbv_flags = ring_ctx.sub(0xB6C0) as *mut u16;
-            let cbv_views = ring_ctx.sub(0xD240) as *mut *const u8;
-            let null_cbv_slot = (base + GFX_NULL_CBV_DESC_RVA) as *const *const u8;
             if n_cbv >= 4 {
                 long_inc += 1;
-                let mut p_cur = cbv_entries;
-                let p_end = cbv_entries.add(n_cbv);
-                let (mut e0, v0) = fetch_gfx_flagged_view_mlp(p_cur, cbv_flags, cbv_views, 0x38);
-                let (mut e1, v1) =
-                    fetch_gfx_flagged_view_mlp(p_cur.add(1), cbv_flags, cbv_views, 0x38);
-                let (mut e2, mut v2) =
-                    fetch_gfx_flagged_view_mlp(p_cur.add(2), cbv_flags, cbv_views, 0x38);
-                let (mut e3, mut v3) =
-                    fetch_gfx_flagged_view_mlp(p_cur.add(3), cbv_flags, cbv_views, 0x38);
-                p_cur = p_cur.add(4);
-                let mut d0 = resolve_gfx_stage_cbv_branchless(v0, null_cbv_slot);
-                let mut d1 = resolve_gfx_stage_cbv_branchless(v1, null_cbv_slot);
-
-                while p_cur < p_end {
-                    let desc_ptr = if d0.addr() != 1 {
-                        d0
-                    } else {
-                        let slot = (e0 & 0x7FF) as usize;
-                        let flag_ptr = cbv_flags.add(slot);
-                        let view_ptr = cbv_views.add(slot);
-                        let flag_val = *flag_ptr;
-                        let view = if flag_val != 0 {
-                            d1 = GFX_DIRTY_SENTINEL;
-                            v2 = GFX_DIRTY_SENTINEL;
-                            v3 = GFX_DIRTY_SENTINEL;
-                            *flag_ptr = 0;
-                            resolve_dirty_gfx_cbv_cold(base, ctx, slot, view_ptr, flag_val)
-                        } else {
-                            *view_ptr
-                        };
-                        resolve_gfx_cbv_desc_branchless(view, null_cbv_slot)
-                    };
-                    copy_desc32(desc_ptr, dst.add(((e0 >> 11) & 0x7FE0) as usize));
-
-                    if p_cur.add(2) < p_end {
-                        let sp = (*p_cur.add(2) & 0x7FF) as usize;
-                        prefetch_t0_ptr(cbv_flags.add(sp).cast());
-                        prefetch_t0_ptr(cbv_views.add(sp).cast());
-                    }
-                    // Fetch k+4 after any dirty callback above so flags/views are live.
-                    let (e4, v4) = fetch_gfx_flagged_view_mlp(p_cur, cbv_flags, cbv_views, 0x38);
-                    p_cur = p_cur.add(1);
-                    let d2 = resolve_gfx_stage_cbv_branchless(v2, null_cbv_slot);
-
-                    e0 = e1;
-                    d0 = d1;
-                    e1 = e2;
-                    d1 = d2;
-                    e2 = e3;
-                    v2 = v3;
-                    e3 = e4;
-                    v3 = v4;
-                }
-
-                for rem in 0..4usize {
-                    let desc_ptr = if d0.addr() != 1 {
-                        d0
-                    } else {
-                        let slot = (e0 & 0x7FF) as usize;
-                        let flag_ptr = cbv_flags.add(slot);
-                        let view_ptr = cbv_views.add(slot);
-                        let flag_val = *flag_ptr;
-                        let view = if flag_val != 0 {
-                            d1 = GFX_DIRTY_SENTINEL;
-                            v2 = GFX_DIRTY_SENTINEL;
-                            v3 = GFX_DIRTY_SENTINEL;
-                            *flag_ptr = 0;
-                            resolve_dirty_gfx_cbv_cold(base, ctx, slot, view_ptr, flag_val)
-                        } else {
-                            *view_ptr
-                        };
-                        resolve_gfx_cbv_desc_branchless(view, null_cbv_slot)
-                    };
-                    copy_desc32(desc_ptr, dst.add(((e0 >> 11) & 0x7FE0) as usize));
-
-                    let d2 = if rem < 2 {
-                        resolve_gfx_stage_cbv_branchless(v2, null_cbv_slot)
-                    } else {
-                        GFX_DIRTY_SENTINEL
-                    };
-                    e0 = e1;
-                    d0 = d1;
-                    e1 = e2;
-                    d1 = d2;
-                    e2 = e3;
-                    v2 = v3;
-                }
             } else if n_cbv >= 2 {
                 short_inc += 1;
-                let mut es = [0u32; 3];
-                let mut views = [std::ptr::null::<u8>(); 3];
-                let mut any_dirty = 0u16;
-                for k in 0..n_cbv {
-                    let e = *cbv_entries.add(k);
-                    let slot = (e & 0x7FF) as usize;
-                    es[k] = e;
-                    any_dirty |= *cbv_flags.add(slot);
-                    views[k] = *cbv_views.add(slot);
-                }
-                if any_dirty == 0 {
-                    let mut descs = [std::ptr::null::<u8>(); 3];
-                    for k in 0..n_cbv {
-                        descs[k] = resolve_gfx_cbv_desc_branchless(views[k], null_cbv_slot);
-                    }
-                    for k in 0..n_cbv {
-                        copy_desc32(descs[k], dst.add(((es[k] >> 11) & 0x7FE0) as usize));
-                    }
-                } else {
-                    fill_gfx_cbv_short_dirty_cold(
-                        base,
-                        ctx,
-                        cbv_entries,
-                        n_cbv,
-                        cbv_flags,
-                        cbv_views,
-                        null_cbv_slot,
-                        dst,
-                    );
-                }
-            } else {
-                let e = *cbv_entries;
-                let slot = (e & 0x7FF) as usize;
-                let flag_ptr = cbv_flags.add(slot);
-                let view_ptr = cbv_views.add(slot);
-                let flag_val = *flag_ptr;
-                let raw_view = *view_ptr;
-                let view = if flag_val != 0 {
-                    *flag_ptr = 0;
-                    resolve_dirty_gfx_cbv_cold(base, ctx, slot, view_ptr, flag_val)
-                } else {
-                    raw_view
-                };
-                let desc_ptr = resolve_gfx_cbv_desc_branchless(view, null_cbv_slot);
-                copy_desc32(desc_ptr, dst.add(((e >> 11) & 0x7FE0) as usize));
             }
+            fill_gfx_flagged_section::<true>(
+                base,
+                ctx,
+                cbv_entries,
+                n_cbv,
+                ring_ctx.sub(0xB6C0) as *mut u16,
+                ring_ctx.sub(0xD240) as *mut *const u8,
+                (base + GFX_NULL_CBV_DESC_RVA) as *const *const u8,
+                dst,
+            );
         }
 
         count_gfx_table_opt(short_inc, long_inc);
@@ -4305,5 +4208,284 @@ mod tests {
         assert!(GFX_TABLE_OPT_CALLS.load(Relaxed) >= before + 1);
         assert!(GFX_TABLE_OPT_SHORT.load(Relaxed) >= 2);
         assert!(GFX_TABLE_OPT_LONG.load(Relaxed) >= 3);
+    }
+
+    #[test]
+    fn fill_gfx_table_native_opt_matches_baseline_dirty_and_varlen() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct DirtyCall {
+            is_cbv: bool,
+            slot: usize,
+            old_view: usize,
+            flag_val: usize,
+        }
+        #[derive(Default)]
+        struct DirtyTestCtx {
+            calls: Vec<DirtyCall>,
+            updated_view: usize,
+            mutate_srv: Option<(usize, u16, usize)>,
+            mutate_cbv: Option<(usize, u16, usize)>,
+            redirty_self: bool,
+            redirty_val: u16,
+            srv_flags_base: usize,
+            srv_views_base: usize,
+            cbv_flags_base: usize,
+            cbv_views_base: usize,
+        }
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                TEST_GFX_SRV_DIRTY_HOOK.with(|h| h.set(None));
+                TEST_GFX_CBV_DIRTY_HOOK.with(|h| h.set(None));
+            }
+        }
+
+        unsafe extern "win64" fn dispatch<const IS_CBV: bool>(
+            ctx: *mut u8,
+            slot: usize,
+            old_view: *const u8,
+            flag_val: usize,
+        ) -> *const u8 {
+            unsafe {
+                let st = &mut **(ctx.cast::<*mut DirtyTestCtx>());
+                st.calls.push(DirtyCall {
+                    is_cbv: IS_CBV,
+                    slot,
+                    old_view: old_view.addr(),
+                    flag_val,
+                });
+                let (flags_base, views_base, mutate_slot) = if IS_CBV {
+                    (st.cbv_flags_base, st.cbv_views_base, st.mutate_cbv)
+                } else {
+                    (st.srv_flags_base, st.srv_views_base, st.mutate_srv)
+                };
+                if st.redirty_self {
+                    *(flags_base as *mut u16).add(slot) = st.redirty_val;
+                }
+                if let Some((mslot, mflag, mview)) = mutate_slot {
+                    *(flags_base as *mut u16).add(mslot) = mflag;
+                    *(views_base as *mut *const u8).add(mslot) = mview as *const u8;
+                }
+                st.updated_view as *const u8
+            }
+        }
+
+        let make_desc = |seed: u8| -> [u8; 32] {
+            std::array::from_fn(|i| seed.wrapping_mul(37).wrapping_add(i as u8))
+        };
+        let descs: Vec<[u8; 32]> = (1..=40u8).map(make_desc).collect();
+        let null_srvs: Vec<[u8; 32]> = (0x80..0x85u8).map(make_desc).collect();
+        let null_uavs: Vec<[u8; 32]> = (0x90..0x95u8).map(make_desc).collect();
+        let null_cbv = make_desc(0xA5);
+        let mut views = vec![[0usize; 8]; 40];
+        for i in 0..40 {
+            views[i][0x18 / 8] = descs[i].as_ptr() as usize;
+            views[i][0x38 / 8] = descs[(i + 7) % 40].as_ptr() as usize;
+        }
+        let mut null_globals = [0usize; 16];
+        let base_off = GFX_NULL_SRV_DESCS_RVA;
+        for k in 0..5 {
+            null_globals[k] = null_srvs[k].as_ptr() as usize;
+            null_globals[(GFX_NULL_UAV_DESCS_RVA - base_off) / 8 + k] = null_uavs[k].as_ptr() as usize;
+        }
+        null_globals[(GFX_NULL_CBV_DESC_RVA - base_off) / 8] = null_cbv.as_ptr() as usize;
+        let fake_base = (null_globals.as_ptr() as usize).wrapping_sub(base_off);
+
+        let enc = |slot: u32, kind: u32, neg: bool, dst_slot: u32| -> u32 {
+            slot | (kind << 12) | (u32::from(neg) << 15) | ((dst_slot * 32) << 11)
+        };
+
+        let run_pair = |n_srv: usize,
+                        n_uav: usize,
+                        n_cbv: usize,
+                        srv_entries: &[u32],
+                        uav_entries: &[u32],
+                        cbv_entries: &[u32],
+                        dirty_srv: &[(usize, u16, usize)],
+                        dirty_cbv: &[(usize, u16, usize)],
+                        mutate_srv: Option<(usize, u16, usize)>,
+                        mutate_cbv: Option<(usize, u16, usize)>,
+                        redirty_self: bool,
+                        label: &str| {
+            let total = n_srv + n_uav + n_cbv;
+            let mut layout = vec![0u8; 0x18 + total * 4];
+            layout[0x0B] = n_srv as u8;
+            layout[0x0D] = n_uav as u8;
+            layout[0x0F] = n_cbv as u8;
+            let mut off = 0x18;
+            for &e in srv_entries.iter().chain(uav_entries).chain(cbv_entries) {
+                layout[off..off + 4].copy_from_slice(&e.to_le_bytes());
+                off += 4;
+            }
+
+            let run_one = |is_opt: bool| -> (Vec<u8>, Vec<DirtyCall>, Vec<u16>, Vec<u16>, Vec<usize>, Vec<usize>) {
+                let mut aligned_backing = vec![0u64; 0x13000 / 8];
+                let ring_ctx = unsafe { (aligned_backing.as_mut_ptr() as *mut u8).add(0x12800) };
+                let ctx_ptr = unsafe { ring_ctx.sub(0x12780) };
+                let sf = unsafe { ring_ctx.sub(0xC580) as *mut u16 };
+                let sv = unsafe { ring_ctx.sub(0x12740) as *mut *const u8 };
+                let uv = unsafe { ring_ctx.sub(0xEDC0) as *mut *const u8 };
+                let cf = unsafe { ring_ctx.sub(0xB6C0) as *mut u16 };
+                let cv = unsafe { ring_ctx.sub(0xD240) as *mut *const u8 };
+
+                unsafe {
+                    for s in 0..24usize {
+                        if s % 4 != 2 {
+                            *sv.add(s) = views[s].as_ptr().cast();
+                            *uv.add(s) = views[(s + 5) % 40].as_ptr().cast();
+                            *cv.add(s) = views[(s + 9) % 40].as_ptr().cast();
+                        }
+                    }
+                    for &(slot, flag, init_view) in dirty_srv {
+                        *sf.add(slot) = flag;
+                        *sv.add(slot) = init_view as *const u8;
+                    }
+                    for &(slot, flag, init_view) in dirty_cbv {
+                        *cf.add(slot) = flag;
+                        *cv.add(slot) = init_view as *const u8;
+                    }
+                }
+
+                let mut state = DirtyTestCtx {
+                    calls: Vec::new(),
+                    updated_view: views[39].as_ptr() as usize,
+                    mutate_srv,
+                    mutate_cbv,
+                    redirty_self,
+                    redirty_val: 9,
+                    srv_flags_base: sf as usize,
+                    srv_views_base: sv as usize,
+                    cbv_flags_base: cf as usize,
+                    cbv_views_base: cv as usize,
+                };
+                unsafe {
+                    std::ptr::write(ctx_ptr.cast::<*mut DirtyTestCtx>(), &mut state);
+                }
+                let _guard = HookGuard;
+                TEST_GFX_SRV_DIRTY_HOOK.with(|h| h.set(Some(dispatch::<false>)));
+                TEST_GFX_CBV_DIRTY_HOOK.with(|h| h.set(Some(dispatch::<true>)));
+
+                let mut dst = vec![0xCCu8; total.max(1) * 32];
+                unsafe {
+                    if is_opt {
+                        fill_gfx_table_native_opt(
+                            fake_base,
+                            ring_ctx,
+                            layout.as_ptr(),
+                            dst.as_mut_ptr(),
+                        );
+                    } else {
+                        fill_gfx_table_native_baseline(
+                            fake_base,
+                            ring_ctx,
+                            layout.as_ptr(),
+                            dst.as_mut_ptr(),
+                        );
+                    }
+                }
+                let out_sf = unsafe { std::slice::from_raw_parts(sf, 24).to_vec() };
+                let out_cf = unsafe { std::slice::from_raw_parts(cf, 24).to_vec() };
+                let out_sv = unsafe {
+                    std::slice::from_raw_parts(sv as *const usize, 24).to_vec()
+                };
+                let out_cv = unsafe {
+                    std::slice::from_raw_parts(cv as *const usize, 24).to_vec()
+                };
+                (dst, state.calls, out_sf, out_cf, out_sv, out_cv)
+            };
+
+            let (dst_b, calls_b, sf_b, cf_b, sv_b, cv_b) = run_one(false);
+            let (dst_o, calls_o, sf_o, cf_o, sv_o, cv_o) = run_one(true);
+            assert_eq!(dst_o, dst_b, "{label}: dst mismatch");
+            assert_eq!(calls_o, calls_b, "{label}: dirty call log mismatch");
+            assert_eq!(sf_o, sf_b, "{label}: srv_flags mismatch");
+            assert_eq!(cf_o, cf_b, "{label}: cbv_flags mismatch");
+            assert_eq!(sv_o, sv_b, "{label}: srv_views mismatch");
+            assert_eq!(cv_o, cv_b, "{label}: cbv_views mismatch");
+        };
+
+        // 1. Clean variable-length sweep `0..=17` across all 3 sections.
+        for n in 0..=17usize {
+            let srvs: Vec<u32> = (0..n).map(|i| enc(i as u32, (i % 4) as u32, i % 5 == 4, i as u32)).collect();
+            let uavs: Vec<u32> = (0..n).map(|i| enc(i as u32, (i % 4) as u32, i == 7, (n + i) as u32)).collect();
+            let cbvs: Vec<u32> = (0..n).map(|i| enc(i as u32, 0, false, (2 * n + i) as u32)).collect();
+            run_pair(
+                n, n, n, &srvs, &uavs, &cbvs, &[], &[], None, None, false,
+                &format!("clean n={n}"),
+            );
+        }
+
+        const SENTINEL_ADDR: usize = 1;
+        assert_eq!(GFX_DIRTY_SENTINEL.addr(), SENTINEL_ADDR);
+
+        // 2. Dirty SRV/CBV sweep covering v0, v1, v2, v3, f4 (index 4), mid, tail,
+        //    `addr() == 1` (`GFX_DIRTY_SENTINEL`), and null initial view across lengths 1..=17.
+        for n in 1..=17usize {
+            for &pos in &[0usize, 1, 2, 3, 4, 5, n.saturating_sub(2), n - 1] {
+                if pos >= n {
+                    continue;
+                }
+                let srvs: Vec<u32> = (0..n).map(|i| enc(i as u32, (i % 4) as u32, i % 6 == 5, i as u32)).collect();
+                let cbvs: Vec<u32> = (0..n).map(|i| enc(i as u32, 0, false, (n + i) as u32)).collect();
+                let init_views: &[usize] = if matches!(pos, 2 | 3 | 4) {
+                    &[SENTINEL_ADDR, 0]
+                } else if pos % 2 == 0 {
+                    &[SENTINEL_ADDR]
+                } else {
+                    &[0]
+                };
+                for &init_view in init_views {
+                    run_pair(
+                        n, 0, n, &srvs, &[], &cbvs,
+                        &[(pos, 3, init_view)],
+                        &[(pos, 5, init_view)],
+                        None, None, false,
+                        &format!("dirty n={n} pos={pos} init={init_view}"),
+                    );
+                }
+            }
+        }
+
+        // 3. Duplicate slots (earlier dirty slot reused later in table), callback
+        //    side effects mutating a later slot's flag+view, self re-dirtying (proves
+        //    `*flag_ptr = 0` executes before callback), and overlapping `dst_slot`.
+        let dup_srvs: Vec<u32> = [0, 1, 2, 3, 4, 2, 4, 5, 6, 7]
+            .into_iter()
+            .enumerate()
+            .map(|(dst, slot)| enc(slot, (dst % 4) as u32, false, dst as u32))
+            .collect();
+        let dup_cbvs: Vec<u32> = [0, 1, 2, 3, 4, 3, 5, 6, 7, 8]
+            .into_iter()
+            .enumerate()
+            .map(|(dst, slot)| enc(slot, 0, false, (10 + dst) as u32))
+            .collect();
+        run_pair(
+            dup_srvs.len(), 0, dup_cbvs.len(), &dup_srvs, &[], &dup_cbvs,
+            &[(2, 7, SENTINEL_ADDR), (4, 11, 0)],
+            &[(3, 13, SENTINEL_ADDR)],
+            Some((5, 2, views[38].as_ptr() as usize)),
+            None,
+            true,
+            "srv dup+mutate+redirty",
+        );
+        run_pair(
+            dup_srvs.len(), 0, dup_cbvs.len(), &dup_srvs, &[], &dup_cbvs,
+            &[(4, 11, SENTINEL_ADDR)],
+            &[(4, 13, SENTINEL_ADDR)],
+            None,
+            Some((6, 4, views[37].as_ptr() as usize)),
+            true,
+            "cbv f4+mutate+redirty",
+        );
+        // Overlapping `dst_slot` writes must preserve exact ascending entry order.
+        let overlap_srvs: Vec<u32> = (0..7u32).map(|i| enc(i, 0, false, i % 3)).collect();
+        let overlap_cbvs: Vec<u32> = (0..5u32).map(|i| enc(i, 0, false, i % 2)).collect();
+        run_pair(
+            overlap_srvs.len(), 0, overlap_cbvs.len(), &overlap_srvs, &[], &overlap_cbvs,
+            &[(3, 1, SENTINEL_ADDR), (6, 2, 0)],
+            &[(2, 4, SENTINEL_ADDR)],
+            None, None, false,
+            "overlap dst_slot",
+        );
     }
 }
