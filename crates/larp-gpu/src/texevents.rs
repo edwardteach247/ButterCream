@@ -1675,6 +1675,10 @@ impl Drop for Hosted {
                 crate::host::retire_release(0, deferred);
             }
             crate::texheap::make::ParkOutcome::Retire(texture) => {
+                // Mark leaving strictly here when the final strong `Arc<Hosted>` drops
+                // and the resource genuinely enters GPU retirement (never while
+                // `texevents::REGISTRY` or `mips::Record` still holds live refs).
+                let _ = crate::texheap::mark_leaving(&texture);
                 // A running submission may still read it; release-only COM drop goes via larp-reaper.
                 crate::host::retire_release(0, texture);
             }
