@@ -693,6 +693,40 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
 /// Monotonic counter incremented every time [`look`] refreshes DXGI figures (`02-larpcity #100`),
 /// closing same-frame loading-screen trim blind spots in `mips::Store::trim`.
 static LOOK_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Single-flight claim so DXGI `QueryVideoMemoryInfo` and `texheap` scans run
+/// outside `LOOK`, preventing a slow driver query from blocking concurrent
+/// `look_full()` / `may_place()` callers (34.9 ms observed on GTX 970M).
+static LOOK_QUERY_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct LookQueryGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for LookQueryGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Returns `true` and sets `in_flight` iff `l` is stale for `frame` and no
+/// other thread currently owns the out-of-lock DXGI refresh.
+fn try_begin_look_refresh(
+    l: &Look,
+    frame: u64,
+    now: Instant,
+    in_flight: &std::sync::atomic::AtomicBool,
+) -> bool {
+    if l.at.is_some_and(|at| l.frame == frame && now.saturating_duration_since(at) < HELD) {
+        return false;
+    }
+    in_flight
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_ok()
+}
 
 #[inline]
 pub(crate) fn look_count() -> u64 {
@@ -923,7 +957,16 @@ pub(crate) fn used_target_percent() -> Option<u32> {
     Some(((f.used.saturating_mul(100)) / target).min(u64::from(u32::MAX)) as u32)
 }
 
-/// Post-refresh side effects from [`refresh_look_locked`], returned so they run
+/// Raw DXGI and `texheap` sample gathered strictly outside `LOOK`.
+struct LookSample<'a> {
+    sample_guard: admission::SampleGuard<'a>,
+    figures: Option<Snapshot>,
+    raw_local: Option<(u64, u64)>,
+    heaps: u64,
+    empty_spare: u64,
+}
+
+/// Post-refresh side effects from [`commit_look_sample`], returned so they run
 /// strictly **after** `LOOK` is dropped.
 struct LookRefresh {
     snap: Option<Snapshot>,
@@ -945,13 +988,8 @@ fn effective_own_budget(own_budget: u64, adapter_mem: u64, uma: Option<bool>) ->
     }
 }
 
-/// Refreshes `l` in place if stale for `frame`. Returns `Some(LookRefresh)`
-/// when a fresh DXGI query ran so the caller runs post-refresh hooks outside `LOOK`.
-fn refresh_look_locked(l: &mut Look) -> Option<LookRefresh> {
-    let frame = crate::frame::current();
-    if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return None;
-    }
+/// Queries DXGI `video_memory()` and `texheap` totals strictly outside `LOOK`.
+fn query_look_sample() -> LookSample<'static> {
     let asked = ASKED.load(Relaxed);
     let pascal = crate::hostcaps::pretend_pascal().then_some(crate::hostcaps::PASCAL_BUDGET_MB << 20);
     let cap = match (asked, pascal) {
@@ -961,7 +999,7 @@ fn refresh_look_locked(l: &mut Look) -> Option<LookRefresh> {
     };
     let mut raw_local: Option<(u64, u64)> = None;
     let sample_guard = admission::begin_sample();
-    l.figures = crate::host::host().and_then(|h| {
+    let figures = crate::host::host().and_then(|h| {
         let [dxgi_budget, own_used, shared_budget, shared_used] = h.video_memory()?;
         let uma_cls = h.uma_classification();
         let own_budget = if dxgi_budget == 0 {
@@ -1008,7 +1046,28 @@ fn refresh_look_locked(l: &mut Look) -> Option<LookRefresh> {
         };
         Some(Snapshot::from_parts(local, shared_budget, shared_used, uma_cls))
     });
-    let sample_gen = sample_guard.finish(raw_local.is_some());
+    let heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    let empty_spare = crate::texheap::empty_spare_bytes();
+    LookSample {
+        sample_guard,
+        figures,
+        raw_local,
+        heaps,
+        empty_spare,
+    }
+}
+
+/// Commits an out-of-lock [`LookSample`] under `LOOK`, preserving `LOOK -> TRACKER`
+/// lock order and retaining any concurrent `may_place` admissions above `placed_at_start`.
+fn commit_look_sample(
+    l: &mut Look,
+    frame: u64,
+    placed_at_start: u64,
+    sample: LookSample<'_>,
+) -> LookRefresh {
+    l.figures = sample.figures;
+    let raw_local = sample.raw_local;
+    let sample_gen = sample.sample_guard.finish(raw_local.is_some());
     let look_now_ms = spike_now_ms();
     if let Some((raw_used, raw_budget)) = raw_local {
         LAST_RAW_USAGE.store(raw_used, Relaxed);
@@ -1022,29 +1081,29 @@ fn refresh_look_locked(l: &mut Look) -> Option<LookRefresh> {
         LAST_NON_LOCAL_TIGHT.store(s.non_local_tight, Relaxed);
         LAST_VALID.store(true, std::sync::atomic::Ordering::Release);
     }
-    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    l.heaps = sample.heaps;
     let room_under = l.figures.and_then(|s| {
         room_look_bytes(
             s.local,
-            crate::texheap::empty_spare_bytes(),
+            sample.empty_spare,
             admission::pending_bytes(crate::hostmem::Place::Card),
         )
     });
     publish_room(&ROOM_LOOK, room_under);
-    l.placed = 0;
+    l.placed = l.placed.saturating_sub(placed_at_start);
     l.sample_gen = sample_gen;
-    PLACED_SINCE.store(0, Relaxed);
+    PLACED_SINCE.store(l.placed, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     LOOK_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
     add(LOOKS, 1);
     if l.figures.is_some_and(Snapshot::under_pressure) {
         add(LOOKS_OVER, 1);
     }
-    Some(LookRefresh {
+    LookRefresh {
         snap: l.figures,
         raw_local,
         now_ms: look_now_ms,
-    })
+    }
 }
 
 /// Maximum bytes of empty D3D12MA texture heaps kept together (`1 GiB`,
@@ -1159,17 +1218,28 @@ fn finish_look_refresh(refresh: LookRefresh) {
 
 /// The figures of this frame, the streamed textures' heaps' bytes at the look
 /// that gave them, and copies placed since that sample; the system is asked at
-/// the first call of a frame (and after [`HELD`] where none begins). `None`:
-/// the system reports none.
+/// the first call of a frame (and after [`HELD`] where none begins). Concurrent
+/// callers during an in-flight DXGI query read the last committed snapshot
+/// without blocking on `QueryVideoMemoryInfo`. `None`: the system reports none.
 fn look_full() -> (Option<Snapshot>, u64, u64) {
+    let frame = crate::frame::current();
+    let now = Instant::now();
+    let placed_at_start = {
+        let l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !try_begin_look_refresh(&l, frame, now, &LOOK_QUERY_IN_FLIGHT) {
+            return (l.figures, l.heaps, l.placed);
+        }
+        l.placed
+    };
+    let guard = LookQueryGuard(&LOOK_QUERY_IN_FLIGHT);
+    let sample = query_look_sample();
     let (out, refresh) = {
         let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let refresh = refresh_look_locked(&mut l);
+        let refresh = commit_look_sample(&mut l, frame, placed_at_start, sample);
         ((l.figures, l.heaps, l.placed), refresh)
     };
-    if let Some(refresh) = refresh {
-        finish_look_refresh(refresh);
-    }
+    drop(guard);
+    finish_look_refresh(refresh);
     out
 }
 
@@ -2096,46 +2166,62 @@ fn after_reset() -> Option<u64> {
     g.and_then(|(at, used)| (at.elapsed() < RESET_GRACE).then_some(used))
 }
 
+fn admit_may_place_locked(l: &mut Look, bytes: u64, reset_used: Option<u64>) -> bool {
+    match l.figures {
+        None => true,
+        Some(s) if s.local.budget == 0 => true,
+        Some(s) => {
+            if let Some(base_used) = reset_used {
+                let cap = s.local.target();
+                let pending_card = admission::pending_bytes(crate::hostmem::Place::Card);
+                PLACED_SINCE_RESET
+                    .fetch_update(Relaxed, Relaxed, |since| {
+                        let next = since.checked_add(bytes)?;
+                        fits_growth(base_used, since.saturating_add(pending_card), bytes, cap).then_some(next)
+                    })
+                    .is_ok()
+            } else {
+                let normal_cap = effective_placeable_cap(s.local.budget);
+                let (pending_card, pending_pc) = admission::pending_pair();
+                let ok = l.admit_copy(bytes, pending_card, pending_pc, normal_cap);
+                if ok {
+                    PLACED_SINCE.store(l.placed, Relaxed);
+                }
+                ok
+            }
+        }
+    }
+}
+
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): under half of budget on
 /// low-VRAM cards (`< 10 GiB`), 70% on 12 GB cards, 80% on larger cards, or
 /// the explicit `LARP_PLACE_LINE` percentage. Charges against the exact `LOOK`
 /// sample that granted admission (`63-sixseven 4c003a2`) plus pre-driver
-/// pending reservations (`02-larpcity 61c32d96e`).
+/// pending reservations (`02-larpcity 61c32d96e`). Concurrent callers during
+/// an in-flight DXGI query evaluate against the last committed snapshot without
+/// blocking on `QueryVideoMemoryInfo`.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let reset_used = after_reset();
+    let frame = crate::frame::current();
+    let now = Instant::now();
+    let placed_at_start = {
+        let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !try_begin_look_refresh(&l, frame, now, &LOOK_QUERY_IN_FLIGHT) {
+            return admit_may_place_locked(&mut l, bytes, reset_used);
+        }
+        l.placed
+    };
+    let guard = LookQueryGuard(&LOOK_QUERY_IN_FLIGHT);
+    let sample = query_look_sample();
     let (admitted, refresh) = {
         let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let refresh = refresh_look_locked(&mut l);
-        let ok = match l.figures {
-            None => true,
-            Some(s) if s.local.budget == 0 => true,
-            Some(s) => {
-                if let Some(base_used) = reset_used {
-                    let cap = s.local.target();
-                    let pending_card = admission::pending_bytes(crate::hostmem::Place::Card);
-                    PLACED_SINCE_RESET
-                        .fetch_update(Relaxed, Relaxed, |since| {
-                            let next = since.checked_add(bytes)?;
-                            fits_growth(base_used, since.saturating_add(pending_card), bytes, cap).then_some(next)
-                        })
-                        .is_ok()
-                } else {
-                    let normal_cap = effective_placeable_cap(s.local.budget);
-                    let (pending_card, pending_pc) = admission::pending_pair();
-                    let ok = l.admit_copy(bytes, pending_card, pending_pc, normal_cap);
-                    if ok {
-                        PLACED_SINCE.store(l.placed, Relaxed);
-                    }
-                    ok
-                }
-            }
-        };
+        let refresh = commit_look_sample(&mut l, frame, placed_at_start, sample);
+        let ok = admit_may_place_locked(&mut l, bytes, reset_used);
         (ok, refresh)
     };
-    if let Some(refresh) = refresh {
-        finish_look_refresh(refresh);
-    }
+    drop(guard);
+    finish_look_refresh(refresh);
     admitted
 }
 
@@ -3669,5 +3755,48 @@ mod tests {
             filter_vram_neighbours(&samples, 999, VRAM_NEIGHBOUR_MIN_MB),
             vec![(300, 600 * mib), (200, 250 * mib)]
         );
+    }
+
+    #[test]
+    fn try_begin_look_refresh_is_single_flight_and_respects_held_window() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use super::{HELD, Look, LookQueryGuard, try_begin_look_refresh};
+
+        let t0 = std::time::Instant::now();
+        let in_flight = AtomicBool::new(false);
+        let mut l = Look {
+            frame: 10,
+            at: None,
+            figures: None,
+            heaps: 0,
+            placed: 0,
+            sample_gen: 0,
+        };
+
+        // Never sampled yet -> first caller claims single-flight.
+        assert!(try_begin_look_refresh(&l, 10, t0, &in_flight));
+        assert!(in_flight.load(Ordering::Acquire));
+
+        // Second caller sees in-flight and returns immediately without blocking.
+        assert!(!try_begin_look_refresh(&l, 10, t0, &in_flight));
+        assert!(in_flight.load(Ordering::Acquire));
+
+        // Guard drop releases single-flight claim.
+        drop(LookQueryGuard(&in_flight));
+        assert!(!in_flight.load(Ordering::Acquire));
+
+        // Fresh snapshot within HELD on same frame -> no refresh claimed.
+        l.at = Some(t0);
+        assert!(!try_begin_look_refresh(&l, 10, t0, &in_flight));
+        assert!(!in_flight.load(Ordering::Acquire));
+
+        // New frame -> claims refresh immediately even within HELD.
+        assert!(try_begin_look_refresh(&l, 11, t0, &in_flight));
+        assert!(in_flight.load(Ordering::Acquire));
+        drop(LookQueryGuard(&in_flight));
+
+        // Same frame once HELD elapses -> claims refresh again.
+        assert!(try_begin_look_refresh(&l, 10, t0 + HELD, &in_flight));
+        assert!(in_flight.load(Ordering::Acquire));
     }
 }
