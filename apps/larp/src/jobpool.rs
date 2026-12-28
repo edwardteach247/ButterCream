@@ -604,14 +604,32 @@ pub mod chase_lev {
         enqueued_at: Option<std::time::Instant>,
     }
 
+    /// Number of brief `spin_loop()` pause iterations before a worker enters
+    /// `wake_lock` and sleeps on the `Condvar` (`~1-2 us` burst-coalescing window).
+    const PARK_SPIN_ITERS: u32 = 48;
+
+    /// Cache-line-isolated atomic counter preventing false sharing between
+    /// sleeping-worker Dekker checks, injector length probes, and hot stats.
+    #[repr(align(64))]
+    struct CacheAlignedUsize(AtomicUsize);
+
     struct Shared {
         deques: Vec<ChaseLevDeque<QueuedJob>>,
         injector: Mutex<VecDeque<QueuedJob>>,
+        /// Exact item count in `injector` (mutated only under `injector` mutex),
+        /// allowing lock-free emptiness probes during pause-spin and Dekker recheck.
+        injector_len: CacheAlignedUsize,
+        /// Separate from `injector` so local/external wakeups never contend on
+        /// the injector queue lock (max lock depth is strictly 1).
+        wake_lock: Mutex<()>,
         wake: Condvar,
-        sleeping: AtomicUsize,
+        sleeping_workers: CacheAlignedUsize,
         shutdown: AtomicBool,
         steals: AtomicUsize,
         executed: AtomicUsize,
+        wake_fast_skipped: AtomicUsize,
+        wake_condvar_notifies: AtomicUsize,
+        spin_wake_hits: AtomicUsize,
         bg_max_wait_us: std::sync::atomic::AtomicU64,
         cpu_sets_active: AtomicUsize,
         cpu_sets_fallback: AtomicUsize,
@@ -670,11 +688,16 @@ pub mod chase_lev {
             let shared = Arc::new(Shared {
                 deques,
                 injector: Mutex::new(VecDeque::new()),
+                injector_len: CacheAlignedUsize(AtomicUsize::new(0)),
+                wake_lock: Mutex::new(()),
                 wake: Condvar::new(),
-                sleeping: AtomicUsize::new(0),
+                sleeping_workers: CacheAlignedUsize(AtomicUsize::new(0)),
                 shutdown: AtomicBool::new(false),
                 steals: AtomicUsize::new(0),
                 executed: AtomicUsize::new(0),
+                wake_fast_skipped: AtomicUsize::new(0),
+                wake_condvar_notifies: AtomicUsize::new(0),
+                spin_wake_hits: AtomicUsize::new(0),
                 bg_max_wait_us: std::sync::atomic::AtomicU64::new(0),
                 cpu_sets_active: AtomicUsize::new(0),
                 cpu_sets_fallback: AtomicUsize::new(0),
@@ -728,6 +751,38 @@ pub mod chase_lev {
             self.shared.executed.load(Ordering::Relaxed)
         }
 
+        /// Submits where `sleeping_workers == 0` skipped `wake_lock` and `notify_one()`.
+        pub fn wake_fast_skipped_count(&self) -> usize {
+            self.shared.wake_fast_skipped.load(Ordering::Relaxed)
+        }
+
+        /// Submits that observed `sleeping_workers != 0` and called `notify_one()`.
+        pub fn wake_condvar_notifies_count(&self) -> usize {
+            self.shared.wake_condvar_notifies.load(Ordering::Relaxed)
+        }
+
+        /// Pause-spin loops that broke early on arriving work without parking.
+        pub fn spin_wake_hits_count(&self) -> usize {
+            self.shared.spin_wake_hits.load(Ordering::Relaxed)
+        }
+
+        /// Current count of workers parked (or inside the Dekker sleep gate).
+        #[cfg(test)]
+        fn sleeping_workers(&self) -> usize {
+            self.shared.sleeping_workers.0.load(Ordering::Acquire)
+        }
+
+        #[inline]
+        fn maybe_wake_one(&self) {
+            if self.shared.sleeping_workers.0.load(Ordering::SeqCst) != 0 {
+                let _w = self.shared.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.shared.wake.notify_one();
+                self.shared.wake_condvar_notifies.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.shared.wake_fast_skipped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
         /// Peak queue wait time in microseconds observed on Background-tier jobs (`0` on Frame tier).
         pub fn max_wait_us(&self) -> u64 {
             self.shared.bg_max_wait_us.load(Ordering::Relaxed)
@@ -767,24 +822,23 @@ pub mod chase_lev {
                 // SAFETY: `CURRENT_WORKER` guarantees only worker `idx` calls `push`.
                 unsafe { self.shared.deques[idx].push(boxed) };
                 fence(Ordering::SeqCst);
-                if self.shared.sleeping.load(Ordering::Acquire) > 0 {
-                    let _g = self.shared.injector.lock().unwrap_or_else(|e| e.into_inner());
-                    self.shared.wake.notify_one();
-                }
+                self.maybe_wake_one();
                 return;
             }
             {
                 let mut inj = self.shared.injector.lock().unwrap_or_else(|e| e.into_inner());
                 inj.push_back(boxed);
-                self.shared.wake.notify_one();
+                self.shared.injector_len.0.fetch_add(1, Ordering::SeqCst);
             }
+            fence(Ordering::SeqCst);
+            self.maybe_wake_one();
         }
 
         /// Signals all workers to finish queued work and exit, joining all handles.
         pub fn shutdown(&self) {
-            self.shared.shutdown.store(true, Ordering::Release);
+            self.shared.shutdown.store(true, Ordering::SeqCst);
             {
-                let _g = self.shared.injector.lock().unwrap_or_else(|e| e.into_inner());
+                let _w = self.shared.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
                 self.shared.wake.notify_all();
             }
             let handles: Vec<JoinHandle<()>> = {
@@ -826,11 +880,41 @@ pub mod chase_lev {
     }
 
     fn pop_injector(shared: &Shared) -> Option<QueuedJob> {
+        if shared.injector_len.0.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut inj = shared.injector.lock().unwrap_or_else(|e| e.into_inner());
+        let job = inj.pop_front()?;
+        shared.injector_len.0.fetch_sub(1, Ordering::Release);
+        Some(job)
+    }
+
+    #[inline]
+    fn has_any_work_hint(shared: &Shared, idx: usize, order: Ordering) -> bool {
+        if shared.injector_len.0.load(order) != 0 {
+            return true;
+        }
         shared
-            .injector
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_front()
+            .deques
+            .iter()
+            .enumerate()
+            .any(|(j, d)| j != idx && d.len() > 0)
+    }
+
+    #[inline]
+    fn try_pop_any(shared: &Shared, idx: usize) -> Option<QueuedJob> {
+        let mine = &shared.deques[idx];
+        // 1. Local LIFO pop (warmest cache line).
+        // SAFETY: thread `idx` is the sole owner of `deques[idx]`.
+        if let Some(job) = unsafe { mine.pop() } {
+            return Some(job);
+        }
+        // 2. Lock-free FIFO steal from siblings.
+        if let Some(job) = steal_from_siblings(shared, idx) {
+            return Some(job);
+        }
+        // 3. Shared injector queue (lock-free empty fast-path via `injector_len`).
+        pop_injector(shared)
     }
 
     #[inline]
@@ -847,47 +931,59 @@ pub mod chase_lev {
     }
 
     fn worker_loop(shared: &Shared, idx: usize) {
-        let mine = &shared.deques[idx];
         loop {
-            // 1. Local LIFO pop (warmest cache line).
-            // SAFETY: thread `idx` is the sole owner of `deques[idx]`.
-            if let Some(job) = unsafe { mine.pop() } {
+            if let Some(job) = try_pop_any(shared, idx) {
                 run_job(shared, job);
                 continue;
             }
-            // 2. Lock-free FIFO steal from siblings.
-            if let Some(job) = steal_from_siblings(shared, idx) {
-                run_job(shared, job);
+            // 4. Brief pause-spin before entering `wake_lock` / `Condvar` so bursty
+            //    submits wake a hot worker without OS parking or mutex traffic.
+            let mut spun_hit = false;
+            for _ in 0..PARK_SPIN_ITERS {
+                std::hint::spin_loop();
+                if has_any_work_hint(shared, idx, Ordering::Acquire)
+                    || shared.shutdown.load(Ordering::Acquire)
+                {
+                    spun_hit = true;
+                    break;
+                }
+            }
+            if spun_hit {
+                if shared.shutdown.load(Ordering::Acquire)
+                    && !has_any_work_hint(shared, idx, Ordering::SeqCst)
+                {
+                    break;
+                }
+                shared.spin_wake_hits.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            // 3. Shared injector queue.
-            if let Some(job) = pop_injector(shared) {
-                run_job(shared, job);
+            // 5. Park cleanly with strict Dekker SeqCst recheck under `wake_lock`:
+            //    - Producer: push + fence(SeqCst) + load sleeping_workers(SeqCst) != 0 -> lock wake_lock + notify_one.
+            //    - Worker: lock wake_lock + sleeping_workers.fetch_add(1, SeqCst) + fence(SeqCst)
+            //      + recheck injector_len/deques/shutdown(SeqCst) -> Condvar::wait(wake_lock)
+            //      + sleeping_workers.fetch_sub(1, SeqCst).
+            let wake_guard = shared.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if has_any_work_hint(shared, idx, Ordering::Acquire) {
+                drop(wake_guard);
                 continue;
             }
-            // 4. Park cleanly with Dekker recheck so no local or external push is missed.
-            let mut inj = shared.injector.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(job) = inj.pop_front() {
-                drop(inj);
-                run_job(shared, job);
-                continue;
+            if shared.shutdown.load(Ordering::Acquire) {
+                break;
             }
-            shared.sleeping.fetch_add(1, Ordering::SeqCst);
+            shared.sleeping_workers.0.fetch_add(1, Ordering::SeqCst);
             fence(Ordering::SeqCst);
-            let any_sibling = shared
-                .deques
-                .iter()
-                .enumerate()
-                .any(|(j, d)| j != idx && d.len() > 0);
-            if any_sibling || shared.shutdown.load(Ordering::Acquire) {
-                shared.sleeping.fetch_sub(1, Ordering::Release);
-                if any_sibling {
+            let any_work = has_any_work_hint(shared, idx, Ordering::SeqCst);
+            let shutting_down = shared.shutdown.load(Ordering::SeqCst);
+            if any_work || shutting_down {
+                shared.sleeping_workers.0.fetch_sub(1, Ordering::SeqCst);
+                drop(wake_guard);
+                if any_work {
                     continue;
                 }
                 break;
             }
-            let _inj = shared.wake.wait(inj).unwrap_or_else(|e| e.into_inner());
-            shared.sleeping.fetch_sub(1, Ordering::Release);
+            let _wake_guard = shared.wake.wait(wake_guard).unwrap_or_else(|e| e.into_inner());
+            shared.sleeping_workers.0.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
@@ -966,8 +1062,34 @@ pub mod chase_lev {
         let _ = super::timer::global().schedule_once(name, delay, cb);
     }
 
+    fn parse_thread_diag(value: Option<&str>) -> bool {
+        value.is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+    }
+
+    fn thread_diag_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            cfg!(feature = "diagnostics")
+                || parse_thread_diag(std::env::var("LARP_THREAD_DIAG").ok().as_deref())
+        })
+    }
+
+    fn live_process_thread_count_if(enabled: bool) -> usize {
+        if !enabled {
+            return 0;
+        }
+        live_process_thread_count()
+    }
+
     /// Counts live OS threads belonging to the current process via ToolHelp32
-    /// without adding extra Cargo features (`kernel32.dll`).
+    /// without adding extra Cargo features (`kernel32.dll`). Gated behind
+    /// `cfg!(feature = "diagnostics")` or `LARP_THREAD_DIAG=1` so release
+    /// builds never enumerate all OS threads every 5 seconds.
     fn live_process_thread_count() -> usize {
         #[repr(C)]
         struct ThreadEntry32 {
@@ -1082,7 +1204,14 @@ pub mod chase_lev {
                         let jobpool_waitonaddress_wakes = super::look::waitonaddress_wakes();
                         let jobpool_spinlook_refused_low_lp =
                             super::look::spinlook_refused_low_lp();
-                        let live_os_threads = live_process_thread_count();
+                        let wake_fast_skipped = pools.frame.wake_fast_skipped_count()
+                            + pools.background.wake_fast_skipped_count();
+                        let wake_condvar_notifies = pools.frame.wake_condvar_notifies_count()
+                            + pools.background.wake_condvar_notifies_count();
+                        let spin_wake_hits = pools.frame.spin_wake_hits_count()
+                            + pools.background.spin_wake_hits_count();
+                        let live_os_threads =
+                            live_process_thread_count_if(thread_diag_enabled());
                         tracing::info!(
                             live_os_threads,
                             os_threads_avoided,
@@ -1104,6 +1233,9 @@ pub mod chase_lev {
                             frame_executed = pools.frame.executed_count(),
                             bg_executed = pools.background.executed_count(),
                             steals,
+                            wake_fast_skipped,
+                            wake_condvar_notifies,
+                            spin_wake_hits,
                             xasync_active,
                             xasync_max,
                             xasync_bg_dispatched,
@@ -1129,7 +1261,7 @@ pub mod chase_lev {
             let jobpool_wait_mode = super::look::active_wait_mode().as_str();
             let jobpool_waitonaddress_wakes = super::look::waitonaddress_wakes();
             let jobpool_spinlook_refused_low_lp = super::look::spinlook_refused_low_lp();
-            let live_os_threads = live_process_thread_count();
+            let live_os_threads = live_process_thread_count_if(thread_diag_enabled());
             tracing::info!(
                 live_os_threads,
                 frame_workers = fg_workers,
@@ -1347,6 +1479,187 @@ pub mod chase_lev {
                 pool.max_wait_us()
             );
             pool.shutdown();
+        }
+
+        #[test]
+        fn thread_diag_gate_defaults_off_and_skips_snapshot() {
+            assert!(!parse_thread_diag(None));
+            assert!(!parse_thread_diag(Some("")));
+            assert!(!parse_thread_diag(Some("0")));
+            assert!(!parse_thread_diag(Some("false")));
+            assert!(!parse_thread_diag(Some("no")));
+            assert!(!parse_thread_diag(Some("off")));
+            assert!(parse_thread_diag(Some("1")));
+            assert!(parse_thread_diag(Some(" 1 ")));
+            assert!(parse_thread_diag(Some("true")));
+            assert!(parse_thread_diag(Some("TRUE")));
+            assert!(parse_thread_diag(Some("yes")));
+            assert!(parse_thread_diag(Some("on")));
+            assert_eq!(live_process_thread_count_if(false), 0);
+        }
+
+        #[test]
+        fn wake_fast_path_skips_condvar_when_no_workers_sleeping() {
+            const BURST: usize = 256;
+            let pool = UnifiedWorkPool::new_for_test(1);
+            let in_job = Arc::new(AtomicBool::new(false));
+            let release = Arc::new(AtomicBool::new(false));
+            let in_job_w = Arc::clone(&in_job);
+            let release_w = Arc::clone(&release);
+            pool.submit(move || {
+                in_job_w.store(true, Ordering::Release);
+                let guard_deadline = Instant::now() + Duration::from_secs(5);
+                while !release_w.load(Ordering::Acquire) && Instant::now() < guard_deadline {
+                    std::thread::yield_now();
+                }
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !in_job.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert!(in_job.load(Ordering::Acquire), "worker failed to enter blocker job");
+            assert_eq!(pool.sleeping_workers(), 0);
+
+            let notifies_before = pool.wake_condvar_notifies_count();
+            let skipped_before = pool.wake_fast_skipped_count();
+            let done = Arc::new(AtomicUsize::new(0));
+            for _ in 0..BURST {
+                let d = Arc::clone(&done);
+                pool.submit(move || {
+                    d.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+            assert_eq!(
+                pool.wake_condvar_notifies_count(),
+                notifies_before,
+                "expected zero condvar notifies while worker is active"
+            );
+            assert_eq!(
+                pool.wake_fast_skipped_count(),
+                skipped_before + BURST,
+                "expected every burst submit to hit sleeping_workers == 0 fast-path"
+            );
+
+            release.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while done.load(Ordering::Acquire) < BURST && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(done.load(Ordering::Acquire), BURST);
+            pool.shutdown();
+            assert_eq!(pool.executed_count(), 1 + BURST);
+        }
+
+        #[test]
+        fn dekker_wake_push_pop_burst_stress_zero_lost_wakeups() {
+            const WORKERS: usize = 4;
+            const ROUNDS: usize = 64;
+            const PER_PRODUCER: usize = 16;
+            let pool = Arc::new(UnifiedWorkPool::new_for_test(WORKERS));
+            let completed = Arc::new(AtomicUsize::new(0));
+
+            for round in 0..ROUNDS {
+                let sleep_wait = if round == 0 {
+                    Duration::from_secs(2)
+                } else {
+                    Duration::from_millis(5)
+                };
+                let sleep_deadline = Instant::now() + sleep_wait;
+                while pool.sleeping_workers() < WORKERS && Instant::now() < sleep_deadline {
+                    std::thread::yield_now();
+                }
+                if round == 0 {
+                    assert_eq!(
+                        pool.sleeping_workers(),
+                        WORKERS,
+                        "expected all idle workers to park before first burst"
+                    );
+                }
+                let expected = (round + 1) * (PER_PRODUCER * 2);
+                let p1_pool = Arc::clone(&pool);
+                let p1_done = Arc::clone(&completed);
+                let h1 = std::thread::spawn(move || {
+                    for _ in 0..PER_PRODUCER {
+                        let d = Arc::clone(&p1_done);
+                        p1_pool.submit(move || {
+                            d.fetch_add(1, Ordering::Relaxed);
+                        });
+                    }
+                });
+                let p2_pool = Arc::clone(&pool);
+                let p2_done = Arc::clone(&completed);
+                let h2 = std::thread::spawn(move || {
+                    for _ in 0..PER_PRODUCER {
+                        let d = Arc::clone(&p2_done);
+                        p2_pool.submit(move || {
+                            d.fetch_add(1, Ordering::Relaxed);
+                        });
+                    }
+                });
+                h1.join().unwrap();
+                h2.join().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while completed.load(Ordering::Acquire) < expected && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                assert_eq!(
+                    completed.load(Ordering::Acquire),
+                    expected,
+                    "lost wakeup detected in burst round {round}"
+                );
+            }
+            assert!(
+                pool.wake_condvar_notifies_count() > 0,
+                "expected Dekker wake path to fire at least once"
+            );
+            pool.shutdown();
+            assert_eq!(pool.executed_count(), ROUNDS * PER_PRODUCER * 2);
+        }
+
+        #[test]
+        fn shutdown_wakes_sleeping_workers_and_drains_queued_jobs() {
+            // Case A: pure idle pool with all workers parked.
+            let idle = UnifiedWorkPool::new_for_test(4);
+            let sleep_deadline = Instant::now() + Duration::from_secs(2);
+            while idle.sleeping_workers() < 4 && Instant::now() < sleep_deadline {
+                std::thread::yield_now();
+            }
+            assert_eq!(idle.sleeping_workers(), 4);
+            idle.shutdown();
+            assert_eq!(idle.executed_count(), 0);
+
+            // Case B: drain queued jobs before exiting on shutdown.
+            const QUEUED: usize = 64;
+            let pool = UnifiedWorkPool::new_for_test(1);
+            let in_job = Arc::new(AtomicBool::new(false));
+            let release = Arc::new(AtomicBool::new(false));
+            let done = Arc::new(AtomicUsize::new(0));
+            let in_job_w = Arc::clone(&in_job);
+            let release_w = Arc::clone(&release);
+            let done_w = Arc::clone(&done);
+            pool.submit(move || {
+                in_job_w.store(true, Ordering::Release);
+                let guard_deadline = Instant::now() + Duration::from_secs(5);
+                while !release_w.load(Ordering::Acquire) && Instant::now() < guard_deadline {
+                    std::thread::yield_now();
+                }
+                done_w.fetch_add(1, Ordering::Relaxed);
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !in_job.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert!(in_job.load(Ordering::Acquire));
+            for _ in 0..QUEUED {
+                let d = Arc::clone(&done);
+                pool.submit(move || {
+                    d.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+            release.store(true, Ordering::Release);
+            pool.shutdown();
+            assert_eq!(done.load(Ordering::Acquire), 1 + QUEUED);
+            assert_eq!(pool.executed_count(), 1 + QUEUED);
         }
     }
 }
