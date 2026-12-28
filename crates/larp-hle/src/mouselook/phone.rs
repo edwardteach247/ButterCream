@@ -140,7 +140,7 @@ const DRAW_ROUNDED: usize = 0x01a3_2c90;
 const DRAW_ROUNDED_PROLOGUE: [u8; 12] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53];
 /// The dot's radius, in the app's units, and its colours (the same read either way round): held, let go.
 const DOT: f32 = 34.0;
-/// Put down, the dot grows by this share of its size and is back to it: how long each takes.
+/// Put down, the dot grows by this share of its size, and is back to it once let go: how long each takes.
 const PULSE: f32 = 0.2;
 const PULSE_UP_US: u64 = 70_000;
 const PULSE_DOWN_US: u64 = 180_000;
@@ -304,6 +304,8 @@ struct State {
     drawn: Option<Dot>,
     /// When the finger was last put down: the dot's [`pulse`].
     pressed_at: Option<u64>,
+    /// When it was let go since.
+    released_at: Option<u64>,
     /// The finger moved: what is under it is to be selected.
     hover: bool,
     /// Notches of the wheel not yet scrolled, up positive; and those of a screen with nothing that scrolls.
@@ -347,6 +349,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     looked: 0,
     drawn: None,
     pressed_at: None,
+    released_at: None,
     hover: false,
     wheel: 0,
     arrows: 0,
@@ -402,7 +405,7 @@ pub fn press() {
         // Nobody taps with a dot not seen yet.
         return;
     }
-    st.pressed_at = Some(now_us());
+    (st.pressed_at, st.released_at) = (Some(now_us()), None);
     let stopped = st.fling.take().is_some_and(|f| stops(f.speed));
     (st.wheel, st.roll) = (0, None);
     st.press = Some(Press { from: finger.at, far: 0.0, stopped, drag: Drag::Unknown });
@@ -416,6 +419,7 @@ fn stops([x, y]: [f32; 2]) -> bool {
 /// The finger is let go.
 fn let_go(st: &mut State, now: u64) {
     let Some(press) = st.press.take() else { return };
+    st.released_at = Some(now);
     match press.drag {
         Drag::On(scroll) => {
             let [x, y] = scroll.speed.map(|v| v.clamp(-FLING[1], FLING[1]));
@@ -715,7 +719,9 @@ pub fn steer((dx, dy): (i32, i32), per_step: i32, pressed: bool) -> Option<[i32;
 /// The phone is let go: the dot stays until something else is selected.
 pub fn lift() {
     let mut st = state();
-    st.press = None;
+    if st.press.take().is_some() {
+        st.released_at = Some(now_us());
+    }
     if let Some(finger) = &mut st.finger {
         (finger.held, finger.step, finger.steps) = (false, None, 0);
     }
@@ -1794,13 +1800,15 @@ pub fn set_colour(rgb: u32) {
     COLOUR.store(rgb & 0x00ff_ffff, Ordering::Relaxed);
 }
 
-/// The dot's size this long after the finger was put down, 1 at rest: quickly up, gently back.
-fn pulse(age: u64) -> f32 {
+/// The dot's size this long after the finger was put down, 1 at rest: quickly up, there while it is `held` (for
+/// how long it was, or is so far), gently back. A tap shorter than the way up still goes all the way.
+fn pulse(age: u64, held: u64) -> f32 {
+    let back = held.max(PULSE_UP_US);
     let up = if age < PULSE_UP_US {
         let left = 1.0 - age as f32 / PULSE_UP_US as f32;
         1.0 - left * left
     } else {
-        let left = 1.0 - ((age - PULSE_UP_US) as f32 / PULSE_DOWN_US as f32).min(1.0);
+        let left = 1.0 - (age.saturating_sub(back) as f32 / PULSE_DOWN_US as f32).min(1.0);
         left * left * (3.0 - 2.0 * left)
     };
     1.0 + PULSE * up
@@ -1813,7 +1821,11 @@ fn dot(st: &State, now: u64) -> Option<Dot> {
         return None;
     }
     let scale = [view.screen[0] / view.canvas[0], view.screen[1] / view.canvas[1]];
-    let radius = DOT * st.pressed_at.map_or(1.0, |at| pulse(now.saturating_sub(at)));
+    let radius = DOT
+        * st.pressed_at.map_or(1.0, |at| {
+            let until = if st.press.is_some() { now } else { st.released_at.unwrap_or(at) };
+            pulse(now.saturating_sub(at), until.saturating_sub(at))
+        });
     Some(([finger.at[0] * scale[0], finger.at[1] * scale[1]], [radius * scale[0], radius * scale[1]], colour(finger.held)))
 }
 
@@ -1865,7 +1877,7 @@ pub fn set_out(out: bool) {
     }
     let mut st = state();
     // Opening it selected something before this was known.
-    (st.finger, st.view, st.drawn, st.pressed_at) = (None, None, None, None);
+    (st.finger, st.view, st.drawn, st.pressed_at, st.released_at) = (None, None, None, None, None);
     st.used = false;
     (st.hover, st.tap, st.asked, st.lead, st.empty) = (false, None, None, false, None);
     (st.wheel, st.arrows, st.roll, st.press, st.fling) = (0, 0, None, None, None);
@@ -2290,11 +2302,22 @@ mod tests {
     #[test]
     fn a_press_makes_the_dot_grow_and_settle() {
         use super::{PULSE, PULSE_DOWN_US, PULSE_UP_US, pulse};
-        assert_eq!(pulse(0), 1.0);
-        assert!((pulse(PULSE_UP_US) - (1.0 + PULSE)).abs() < 0.001);
+        // A tap shorter than the way up.
+        assert_eq!(pulse(0, 0), 1.0);
+        assert!((pulse(PULSE_UP_US, 10_000) - (1.0 + PULSE)).abs() < 0.001);
         // Exactly its size again, or it would be drawn anew forever.
-        assert_eq!(pulse(PULSE_UP_US + PULSE_DOWN_US), 1.0);
-        assert_eq!(pulse(u64::MAX), 1.0);
+        assert_eq!(pulse(PULSE_UP_US + PULSE_DOWN_US, 10_000), 1.0);
+        assert_eq!(pulse(u64::MAX, 0), 1.0);
+    }
+
+    #[test]
+    fn a_held_dot_stays_grown_until_it_is_let_go() {
+        use super::{PULSE, PULSE_DOWN_US, pulse};
+        let held = 3_000_000;
+        assert_eq!(pulse(held / 2, held / 2), 1.0 + PULSE);
+        assert_eq!(pulse(held, held), 1.0 + PULSE);
+        assert!(pulse(held + PULSE_DOWN_US / 2, held) < 1.0 + PULSE);
+        assert_eq!(pulse(held + PULSE_DOWN_US, held), 1.0);
     }
 
     #[test]
