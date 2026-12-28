@@ -560,18 +560,29 @@ const HELD: Duration = Duration::from_millis(50);
 const NON_LOCAL_MARGIN_DIVISOR: u64 = 20;
 
 /// One DXGI memory snapshot capturing both local VRAM and discrete non-local shared pressure
-/// (`02-larpcity #6911`).
+/// (`02-larpcity #6911`) plus the `< 10 GiB` discrete `NonLocal` spill latch (`PEG-12b`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Snapshot {
     pub(crate) local: Figures,
     pub(crate) non_local_budget: u64,
     pub(crate) non_local_used: u64,
     pub(crate) non_local_tight: bool,
+    pub(crate) non_local_spill_latched: bool,
     discrete: bool,
 }
 
 impl Snapshot {
     pub(crate) fn from_parts(local: Figures, non_local_budget: u64, non_local_used: u64, uma: Option<bool>) -> Self {
+        Self::from_parts_with_spill(local, non_local_budget, non_local_used, uma, false)
+    }
+
+    pub(crate) fn from_parts_with_spill(
+        local: Figures,
+        non_local_budget: u64,
+        non_local_used: u64,
+        uma: Option<bool>,
+        non_local_spill_latched: bool,
+    ) -> Self {
         let discrete = uma == Some(false);
         Self {
             local,
@@ -581,6 +592,7 @@ impl Snapshot {
             non_local_tight: discrete
                 && non_local_budget != 0
                 && non_local_used >= non_local_budget.saturating_sub(non_local_budget / NON_LOCAL_MARGIN_DIVISOR),
+            non_local_spill_latched: discrete && non_local_spill_latched,
             discrete,
         }
     }
@@ -603,7 +615,7 @@ impl Snapshot {
     }
 
     pub(crate) fn spill_pressure(self) -> bool {
-        self.spill_cap(self.local.used).is_some()
+        self.non_local_spill_latched || self.spill_cap(self.local.used).is_some()
     }
 
     pub(crate) fn under_pressure(self) -> bool {
@@ -640,6 +652,55 @@ fn fits_growth(used: u64, grown: u64, bytes: u64, target: u64) -> bool {
     u128::from(used) + u128::from(grown) + u128::from(bytes) <= u128::from(target)
 }
 
+/// `< 10 GiB` discrete `NonLocal` spill hysteresis latch thresholds (`PEG-12b` `[CLEAN-ROOM]`):
+/// asserts `+1` mip-drop bias once `non_local_used >= 1,152 MiB` and releases only at `<= 864 MiB`.
+const NON_LOCAL_SPILL_ON_BYTES: u64 = 1_152 << 20;
+const NON_LOCAL_SPILL_OFF_BYTES: u64 = 864 << 20;
+
+#[inline]
+const fn non_local_spill_eligible(discrete: bool, local_budget: u64, dedicated: u64) -> bool {
+    discrete
+        && local_budget != 0
+        && (local_budget < LOW_VRAM_UNDER || (dedicated != 0 && dedicated < LOW_VRAM_UNDER))
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct NonLocalSpillLatch {
+    latched: bool,
+    latches: u64,
+}
+
+impl NonLocalSpillLatch {
+    const fn new() -> Self {
+        Self { latched: false, latches: 0 }
+    }
+
+    /// Steps the hysteresis latch and returns `(latched, edge_changed)`.
+    fn observe(
+        &mut self,
+        discrete: bool,
+        local_budget: u64,
+        dedicated: u64,
+        non_local_used: u64,
+    ) -> (bool, bool) {
+        if !non_local_spill_eligible(discrete, local_budget, dedicated) {
+            let changed = self.latched;
+            self.latched = false;
+            return (false, changed);
+        }
+        if !self.latched && non_local_used >= NON_LOCAL_SPILL_ON_BYTES {
+            self.latched = true;
+            self.latches = self.latches.saturating_add(1);
+            return (true, true);
+        }
+        if self.latched && non_local_used <= NON_LOCAL_SPILL_OFF_BYTES {
+            self.latched = false;
+            return (false, true);
+        }
+        (self.latched, false)
+    }
+}
+
 /// The last look at the system: the frame and the time of it, what it
 /// gave, the bytes of the streamed textures' heaps then, and copies admitted
 /// against this exact sample (`63-sixseven 4c003a2`).
@@ -650,6 +711,8 @@ struct Look {
     heaps: u64,
     placed: u64,
     sample_gen: u64,
+    seen_budget_epoch: u64,
+    non_local_spill: NonLocalSpillLatch,
 }
 
 impl Look {
@@ -689,10 +752,139 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     heaps: 0,
     placed: 0,
     sample_gen: 0,
+    seen_budget_epoch: 0,
+    non_local_spill: NonLocalSpillLatch::new(),
 });
 /// Monotonic counter incremented every time [`look`] refreshes DXGI figures (`02-larpcity #100`),
 /// closing same-frame loading-screen trim blind spots in `mips::Store::trim`.
 static LOOK_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Event-driven DXGI budget-change epoch (`NS3-7.5` `HA-PF5`): bumped whenever
+/// `IDXGIAdapter3::RegisterVideoMemoryBudgetChangeNotificationEvent` fires so the
+/// 50 ms `HELD` snapshot invalidates immediately on alt-tab / background-app / FG events.
+static BUDGET_CHANGE_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Total DXGI budget-change notification events observed (Stage-0 telemetry).
+static BUDGET_CHANGE_EVENTS: AtomicU64 = AtomicU64::new(0);
+/// Total rising edges of the `< 10 GiB` discrete `NonLocal` spill latch (Stage-0 telemetry).
+static NON_LOCAL_SPILL_LATCHES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn budget_change_epoch() -> u64 {
+    BUDGET_CHANGE_EPOCH.load(Relaxed)
+}
+
+fn record_budget_change_event() -> u64 {
+    let n = BUDGET_CHANGE_EVENTS.fetch_add(1, Relaxed) + 1;
+    BUDGET_CHANGE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    n
+}
+
+#[cfg(windows)]
+mod budget_watch {
+    use super::record_budget_change_event;
+    use std::thread::JoinHandle;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::Graphics::Dxgi::IDXGIAdapter3;
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects};
+
+    struct OwnedEvent(HANDLE);
+    // SAFETY: Win32 event handles are thread-safe kernel objects.
+    unsafe impl Send for OwnedEvent {}
+    // SAFETY: as above.
+    unsafe impl Sync for OwnedEvent {}
+
+    impl Drop for OwnedEvent {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: handle uniquely owned by `OwnedEvent`.
+                let _ = unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    struct SendAdapter(IDXGIAdapter3);
+    // SAFETY: DXGI adapter interfaces are free-threaded COM objects.
+    unsafe impl Send for SendAdapter {}
+    // SAFETY: as above.
+    unsafe impl Sync for SendAdapter {}
+
+    pub(super) struct BudgetChangeWatch {
+        adapter: SendAdapter,
+        cookie: u32,
+        _event: OwnedEvent,
+        stop: OwnedEvent,
+        worker: Option<JoinHandle<()>>,
+    }
+
+    impl BudgetChangeWatch {
+        pub(super) fn register(adapter: &IDXGIAdapter3) -> Option<Self> {
+            // SAFETY: creates anonymous auto-reset DXGI event and manual-reset stop event.
+            let event = OwnedEvent(unsafe { CreateEventW(None, false, false, None) }.ok()?);
+            let stop = OwnedEvent(unsafe { CreateEventW(None, true, false, None) }.ok()?);
+            // SAFETY: `event.0` stays valid until `UnregisterVideoMemoryBudgetChangeNotification` in `Drop`.
+            let cookie = match unsafe { adapter.RegisterVideoMemoryBudgetChangeNotificationEvent(event.0) } {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::debug!(error = %e, "card memory: RegisterVideoMemoryBudgetChangeNotificationEvent unavailable");
+                    return None;
+                }
+            };
+            let wait_event = event.0.0 as usize;
+            let wait_stop = stop.0.0 as usize;
+            let worker = match std::thread::Builder::new()
+                .name("larp-vram-budget".into())
+                .spawn(move || {
+                    let handles = [HANDLE(wait_event as *mut _), HANDLE(wait_stop as *mut _)];
+                    loop {
+                        // SAFETY: both handles remain alive until this thread exits and joins in `Drop`.
+                        let res = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                        if res == WAIT_OBJECT_0 {
+                            let events = record_budget_change_event();
+                            tracing::debug!(events, "card memory: DXGI budget change event invalidated HELD cache");
+                        } else {
+                            break;
+                        }
+                    }
+                }) {
+                Ok(t) => t,
+                Err(e) => {
+                    // SAFETY: unregister cookie before closing `event` when thread spawn fails.
+                    unsafe { adapter.UnregisterVideoMemoryBudgetChangeNotification(cookie) };
+                    tracing::debug!(error = %e, "card memory: could not spawn larp-vram-budget thread");
+                    return None;
+                }
+            };
+            tracing::info!(
+                "card memory: registered DXGI video memory budget change event (HA-PF5)"
+            );
+            Some(Self {
+                adapter: SendAdapter(adapter.clone()),
+                cookie,
+                _event: event,
+                stop,
+                worker: Some(worker),
+            })
+        }
+    }
+
+    impl Drop for BudgetChangeWatch {
+        fn drop(&mut self) {
+            // Stop waiter thread before unregistering cookie and closing event handles.
+            // SAFETY: `self.stop.0` is a live manual-reset event owned by `self`.
+            let _ = unsafe { SetEvent(self.stop.0) };
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+            // SAFETY: `self.cookie` was registered on `self.adapter.0` and not yet unregistered.
+            unsafe { self.adapter.0.UnregisterVideoMemoryBudgetChangeNotification(self.cookie) };
+        }
+    }
+
+    pub(super) fn ensure_registered(adapter: &IDXGIAdapter3) {
+        static WATCH: std::sync::OnceLock<Option<BudgetChangeWatch>> = std::sync::OnceLock::new();
+        let _ = WATCH.get_or_init(|| BudgetChangeWatch::register(adapter));
+    }
+}
+
 /// Single-flight claim so DXGI `QueryVideoMemoryInfo` and `texheap` scans run
 /// outside `LOOK`, preventing a slow driver query from blocking concurrent
 /// `look_full()` / `may_place()` callers (34.9 ms observed on GTX 970M).
@@ -707,15 +899,20 @@ impl Drop for LookQueryGuard<'_> {
     }
 }
 
-/// Returns `true` and sets `in_flight` iff `l` is stale for `frame` and no
+/// Returns `true` and sets `in_flight` iff `l` is stale for `(frame, budget_epoch)` and no
 /// other thread currently owns the out-of-lock DXGI refresh.
 fn try_begin_look_refresh(
     l: &Look,
     frame: u64,
     now: Instant,
+    budget_epoch: u64,
     in_flight: &std::sync::atomic::AtomicBool,
 ) -> bool {
-    if l.at.is_some_and(|at| l.frame == frame && now.saturating_duration_since(at) < HELD) {
+    if l.at.is_some_and(|at| {
+        l.frame == frame
+            && l.seen_budget_epoch == budget_epoch
+            && now.saturating_duration_since(at) < HELD
+    }) {
         return false;
     }
     in_flight
@@ -852,6 +1049,7 @@ static LAST_RAW_USAGE: AtomicU64 = AtomicU64::new(0);
 static LAST_RAW_BUDGET: AtomicU64 = AtomicU64::new(0);
 static LAST_LOOK_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_NON_LOCAL_TIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_NON_LOCAL_SPILL_LATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAST_VALID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const RESERVE_LOG_INTERVAL_MS: u64 = 30_000;
@@ -926,6 +1124,13 @@ pub(crate) fn non_local_tight() -> bool {
     LAST_NON_LOCAL_TIGHT.load(Relaxed)
 }
 
+/// Mip-drop bias asserted by the `< 10 GiB` discrete `NonLocal` spill latch (`PEG-12b`):
+/// returns `1` once `non_local_used >= 1,152 MiB` until it drops to `<= 864 MiB`, else `0`.
+#[inline]
+pub(crate) fn non_local_spill_mip_bias() -> u32 {
+    u32::from(LAST_NON_LOCAL_SPILL_LATCHED.load(Relaxed))
+}
+
 /// Lock-free, syscall-free VRAM + system RAM snapshot for fatal GPU error /
 /// `DEVICE_REMOVED` logs (`W15E-2`, `37-legend 0e99b3d5`, GPL-3.0-or-later).
 pub(crate) fn fatal_snapshot_line() -> String {
@@ -942,7 +1147,12 @@ pub(crate) fn fatal_snapshot_line() -> String {
     };
     let avail = crate::host::available_physical_ram().map_or_else(|| "?".to_owned(), |b| format!("{}MiB", mb(b)));
     let total = crate::host::total_physical_ram().map_or_else(|| "?".to_owned(), |b| format!("{}MiB", mb(b)));
-    format!("{vram} non_local_tight={} ram_avail={avail} ram_total={total}", non_local_tight())
+    format!(
+        "{vram} non_local_tight={} non_local_spill_bias={} budget_events={} ram_avail={avail} ram_total={total}",
+        non_local_tight(),
+        non_local_spill_mip_bias(),
+        BUDGET_CHANGE_EVENTS.load(Relaxed)
+    )
 }
 
 /// Current VRAM usage as a percentage of [`Figures::target`] (`0..=u32::MAX`),
@@ -962,6 +1172,8 @@ struct LookSample<'a> {
     sample_guard: admission::SampleGuard<'a>,
     figures: Option<Snapshot>,
     raw_local: Option<(u64, u64)>,
+    dedicated: u64,
+    budget_epoch: u64,
     heaps: u64,
     empty_spare: u64,
 }
@@ -971,6 +1183,7 @@ struct LookSample<'a> {
 struct LookRefresh {
     snap: Option<Snapshot>,
     raw_local: Option<(u64, u64)>,
+    spill_edge: Option<(bool, u64, u64, u64, u64)>,
     now_ms: u64,
 }
 
@@ -998,12 +1211,20 @@ fn query_look_sample() -> LookSample<'static> {
         (a, Some(p)) => Some(a.min(p)),
     };
     let mut raw_local: Option<(u64, u64)> = None;
+    let mut dedicated = 0u64;
+    let budget_epoch = budget_change_epoch();
     let sample_guard = admission::begin_sample();
     let figures = crate::host::host().and_then(|h| {
+        #[cfg(windows)]
+        if let Some(adapter) = h.adapter() {
+            budget_watch::ensure_registered(adapter);
+        }
+        static ADAPTER_DEDICATED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        dedicated = *ADAPTER_DEDICATED.get_or_init(|| h.adapter_memory());
         let [dxgi_budget, own_used, shared_budget, shared_used] = h.video_memory()?;
         let uma_cls = h.uma_classification();
         let own_budget = if dxgi_budget == 0 {
-            let fallback = effective_own_budget(0, h.adapter_memory(), uma_cls);
+            let fallback = effective_own_budget(0, dedicated, uma_cls);
             static ZERO_BUDGET_SAID: std::sync::Once = std::sync::Once::new();
             ZERO_BUDGET_SAID.call_once(|| {
                 if fallback > 0 {
@@ -1052,6 +1273,8 @@ fn query_look_sample() -> LookSample<'static> {
         sample_guard,
         figures,
         raw_local,
+        dedicated,
+        budget_epoch,
         heaps,
         empty_spare,
     }
@@ -1065,7 +1288,24 @@ fn commit_look_sample(
     placed_at_start: u64,
     sample: LookSample<'_>,
 ) -> LookRefresh {
-    l.figures = sample.figures;
+    let mut spill_edge = None;
+    l.figures = sample.figures.map(|mut s| {
+        let (latched, changed) = l.non_local_spill.observe(
+            s.discrete,
+            s.local.budget,
+            sample.dedicated,
+            s.non_local_used,
+        );
+        s.non_local_spill_latched = latched;
+        if changed {
+            let latches = l.non_local_spill.latches;
+            if latched {
+                NON_LOCAL_SPILL_LATCHES.store(latches, Relaxed);
+            }
+            spill_edge = Some((latched, s.non_local_used, s.local.budget, sample.dedicated, latches));
+        }
+        s
+    });
     let raw_local = sample.raw_local;
     let sample_gen = sample.sample_guard.finish(raw_local.is_some());
     let look_now_ms = spike_now_ms();
@@ -1079,6 +1319,7 @@ fn commit_look_sample(
         LAST_SYSTEM.store(s.local.system, Relaxed);
         LAST_USED.store(s.local.used, Relaxed);
         LAST_NON_LOCAL_TIGHT.store(s.non_local_tight, Relaxed);
+        LAST_NON_LOCAL_SPILL_LATCHED.store(s.non_local_spill_latched, Relaxed);
         LAST_VALID.store(true, std::sync::atomic::Ordering::Release);
     }
     l.heaps = sample.heaps;
@@ -1092,6 +1333,7 @@ fn commit_look_sample(
     publish_room(&ROOM_LOOK, room_under);
     l.placed = l.placed.saturating_sub(placed_at_start);
     l.sample_gen = sample_gen;
+    l.seen_budget_epoch = sample.budget_epoch;
     PLACED_SINCE.store(l.placed, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     LOOK_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -1102,6 +1344,7 @@ fn commit_look_sample(
     LookRefresh {
         snap: l.figures,
         raw_local,
+        spill_edge,
         now_ms: look_now_ms,
     }
 }
@@ -1160,6 +1403,18 @@ fn empty_block_ceiling(
 }
 
 fn finish_look_refresh(refresh: LookRefresh) {
+    if let Some((latched, non_local_used, local_budget, dedicated, latches)) = refresh.spill_edge {
+        tracing::info!(
+            latched,
+            non_local_used_mib = non_local_used >> 20,
+            local_budget_mib = local_budget >> 20,
+            dedicated_mib = dedicated >> 20,
+            latches,
+            mip_bias = u32::from(latched),
+            "card memory: <10 GiB discrete NonLocal spill latch {}",
+            if latched { "ON (+1 mip drop bias)" } else { "OFF" }
+        );
+    }
     if let Some((raw_used, raw_budget)) = refresh.raw_local {
         maybe_log_driver_reserve(raw_used, raw_budget, refresh.now_ms);
     }
@@ -1224,9 +1479,10 @@ fn finish_look_refresh(refresh: LookRefresh) {
 fn look_full() -> (Option<Snapshot>, u64, u64) {
     let frame = crate::frame::current();
     let now = Instant::now();
+    let budget_epoch = budget_change_epoch();
     let placed_at_start = {
         let l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !try_begin_look_refresh(&l, frame, now, &LOOK_QUERY_IN_FLIGHT) {
+        if !try_begin_look_refresh(&l, frame, now, budget_epoch, &LOOK_QUERY_IN_FLIGHT) {
             return (l.figures, l.heaps, l.placed);
         }
         l.placed
@@ -1796,10 +2052,13 @@ fn adaptive_drop(level: u32, band: u32) -> u32 {
 }
 
 /// Effective mip-band drop for a streamed texture at `band` (`0..=3`),
-/// combining player `texture_drop()` with opt-in `LARP_THIN_FAR=1` pressure thinning.
+/// combining player `texture_drop()`, `< 10 GiB` discrete `NonLocal` spill
+/// latch bias (`PEG-12b`), and opt-in `LARP_THIN_FAR=1` pressure thinning.
 #[inline]
 pub fn band_drop(band: u32) -> u32 {
-    let base = texture_drop();
+    let base = texture_drop()
+        .saturating_add(non_local_spill_mip_bias())
+        .min(MOST_TEXTURE_DROP);
     let lvl = PRESSURE_LEVEL.load(Relaxed);
     if lvl == 0 {
         base
@@ -1891,7 +2150,7 @@ pub(crate) fn pressure_tick() {
     };
     let non_local_spill = fig.is_some_and(|f| {
         non_local_tight() && f.used >= f.budget.saturating_sub(f.budget / 4)
-    });
+    }) || non_local_spill_mip_bias() > 0;
     let card_over = fig.is_some_and(|f| f.used > f.target()) || non_local_spill;
     let card_over_budget = fig.is_some_and(|f| f.used > f.budget);
     // W9A-8 (`47-clancy-larp 3944eff`): if elastic budget has been stalled under budget
@@ -2205,9 +2464,10 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     let reset_used = after_reset();
     let frame = crate::frame::current();
     let now = Instant::now();
+    let budget_epoch = budget_change_epoch();
     let placed_at_start = {
         let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !try_begin_look_refresh(&l, frame, now, &LOOK_QUERY_IN_FLIGHT) {
+        if !try_begin_look_refresh(&l, frame, now, budget_epoch, &LOOK_QUERY_IN_FLIGHT) {
             return admit_may_place_locked(&mut l, bytes, reset_used);
         }
         l.placed
@@ -2657,11 +2917,16 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     };
     let f = snap.local;
     let non_local_str = if snap.non_local_budget != 0 {
+        let tag = match (snap.non_local_tight, snap.non_local_spill_latched) {
+            (true, true) => " (tight, spill+1)",
+            (true, false) => " (tight)",
+            (false, true) => " (spill+1)",
+            (false, false) => "",
+        };
         format!(
-            ", shared {}/{} MB{}",
+            ", shared {}/{} MB{tag}",
             mb(snap.non_local_used),
             mb(snap.non_local_budget),
-            if snap.non_local_tight { " (tight)" } else { "" }
         )
     } else {
         String::new()
@@ -2739,11 +3004,15 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     );
     let kept_mips_mb = mb(kept);
     let auto_drop = PRESSURE_LEVEL.load(Relaxed);
+    let budget_events = BUDGET_CHANGE_EVENTS.load(Relaxed);
+    let non_local_spill_latches = NON_LOCAL_SPILL_LATCHES.load(Relaxed);
+    let non_local_spill_bias = non_local_spill_mip_bias();
     // `85-vodka-slim`: driver/DLSS/swap-chain VRAM not tracked by any named pool.
     let unnamed_card_mb = mb(f.used) as i64 - mb(a.total(crate::hostmem::Place::Card)) as i64;
     format!(
         "; the card's budget: target {} of a budget of {}{}{non_local_str}, the use {} it by {}; by class: {classes} (what no pool names \
-         is with the required){heaps}{compact_str}; unnamed_card_mb={unnamed_card_mb}, kept_mips_mb={kept_mips_mb}, auto_drop={auto_drop}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
+         is with the required){heaps}{compact_str}; unnamed_card_mb={unnamed_card_mb}, kept_mips_mb={kept_mips_mb}, auto_drop={auto_drop}, \
+         budget_events={budget_events}, non_local_spill_latches={non_local_spill_latches}, non_local_spill_bias={non_local_spill_bias}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB) and {} for the kept side's ceiling ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
          placed {} on 4 KiB, {} MB less than at 64 KiB{win_str}{tex_str}{commit_str}{trim_str}",
         mb(f.target()),
@@ -3347,7 +3616,16 @@ mod tests {
             15 * GB,
             Some(false),
         );
-        let mut l = Look { frame: 1, at: None, figures: Some(snap), heaps: 0, placed: 0, sample_gen: 1 };
+        let mut l = Look {
+            frame: 1,
+            at: None,
+            figures: Some(snap),
+            heaps: 0,
+            placed: 0,
+            sample_gen: 1,
+            seen_budget_epoch: 0,
+            non_local_spill: super::NonLocalSpillLatch::new(),
+        };
         let normal_cap = 12 * GB;
         // 2 GiB remaining before 12 GiB cap.
         assert!(l.admit_copy(1 * GB, 0, 0, normal_cap));
@@ -3758,9 +4036,76 @@ mod tests {
     }
 
     #[test]
+    fn non_local_spill_latch_gates_discrete_sub_10gib_with_hysteresis_and_uma_exclusion() {
+        use super::{
+            Figures, NON_LOCAL_SPILL_OFF_BYTES, NON_LOCAL_SPILL_ON_BYTES, NonLocalSpillLatch,
+            Snapshot,
+        };
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        // Discrete >= 10 GiB (both local.budget and dedicated) never latches.
+        let mut high = NonLocalSpillLatch::new();
+        assert_eq!(high.observe(true, 10 * GIB, 10 * GIB, 2 * GIB), (false, false));
+        assert_eq!(high.observe(true, 16 * GIB, 16 * GIB, 4 * GIB), (false, false));
+        assert_eq!(high.latches, 0);
+
+        // UMA (`discrete = false`) and zero budget are strictly excluded even with huge non_local_used.
+        let mut uma = NonLocalSpillLatch::new();
+        assert_eq!(uma.observe(false, 8 * GIB, 8 * GIB, 2 * GIB), (false, false));
+        assert_eq!(uma.observe(true, 0, 8 * GIB, 2 * GIB), (false, false));
+        assert_eq!(uma.latches, 0);
+
+        // Discrete < 10 GiB: latches ON at 1,152 MiB, holds inside (864, 1,152), releases at <= 864 MiB.
+        let mut low = NonLocalSpillLatch::new();
+        assert_eq!(low.observe(true, 8 * GIB, 8 * GIB, NON_LOCAL_SPILL_ON_BYTES - 1), (false, false));
+        assert_eq!(low.observe(true, 8 * GIB, 8 * GIB, NON_LOCAL_SPILL_ON_BYTES), (true, true));
+        assert_eq!(low.latches, 1);
+        // Deadband holds latched ON with zero extra latch transitions.
+        assert_eq!(low.observe(true, 8 * GIB, 8 * GIB, NON_LOCAL_SPILL_ON_BYTES - MIB), (true, false));
+        assert_eq!(low.observe(true, 8 * GIB, 8 * GIB, NON_LOCAL_SPILL_OFF_BYTES + 1), (true, false));
+        assert_eq!(low.latches, 1);
+        // Releases OFF at <= 864 MiB.
+        assert_eq!(low.observe(true, 8 * GIB, 8 * GIB, NON_LOCAL_SPILL_OFF_BYTES), (false, true));
+        assert_eq!(low.latches, 1);
+        // Re-latching increments counter.
+        assert_eq!(low.observe(true, 8 * GIB, 8 * GIB, NON_LOCAL_SPILL_ON_BYTES + MIB), (true, true));
+        assert_eq!(low.latches, 2);
+        // Budget rising >= 10 GiB on a >= 10 GiB card immediately clears the latch.
+        assert_eq!(low.observe(true, 12 * GIB, 12 * GIB, NON_LOCAL_SPILL_ON_BYTES + MIB), (false, true));
+
+        // Simulated --card-budget < 10 GiB on a 12 GiB discrete card also engages the latch.
+        let mut capped = NonLocalSpillLatch::new();
+        assert_eq!(capped.observe(true, 8 * GIB, 12 * GIB, NON_LOCAL_SPILL_ON_BYTES), (true, true));
+
+        // Snapshot::spill_pressure / under_pressure propagate the latch on discrete only.
+        let local_calm = Figures { budget: 8 * GIB, system: 8 * GIB, used: 4 * GIB };
+        let latched_snap = Snapshot::from_parts_with_spill(
+            local_calm,
+            16 * GIB,
+            NON_LOCAL_SPILL_ON_BYTES,
+            Some(false),
+            true,
+        );
+        assert!(latched_snap.non_local_spill_latched);
+        assert!(latched_snap.spill_pressure());
+        assert!(latched_snap.under_pressure());
+        let uma_snap = Snapshot::from_parts_with_spill(
+            local_calm,
+            16 * GIB,
+            NON_LOCAL_SPILL_ON_BYTES,
+            Some(true),
+            true,
+        );
+        assert!(!uma_snap.non_local_spill_latched);
+        assert!(!uma_snap.spill_pressure());
+        assert!(!uma_snap.under_pressure());
+    }
+
+    #[test]
     fn try_begin_look_refresh_is_single_flight_and_respects_held_window() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        use super::{HELD, Look, LookQueryGuard, try_begin_look_refresh};
+        use super::{HELD, Look, LookQueryGuard, NonLocalSpillLatch, try_begin_look_refresh};
 
         let t0 = std::time::Instant::now();
         let in_flight = AtomicBool::new(false);
@@ -3771,32 +4116,39 @@ mod tests {
             heaps: 0,
             placed: 0,
             sample_gen: 0,
+            seen_budget_epoch: 5,
+            non_local_spill: NonLocalSpillLatch::new(),
         };
 
         // Never sampled yet -> first caller claims single-flight.
-        assert!(try_begin_look_refresh(&l, 10, t0, &in_flight));
+        assert!(try_begin_look_refresh(&l, 10, t0, 5, &in_flight));
         assert!(in_flight.load(Ordering::Acquire));
 
         // Second caller sees in-flight and returns immediately without blocking.
-        assert!(!try_begin_look_refresh(&l, 10, t0, &in_flight));
+        assert!(!try_begin_look_refresh(&l, 10, t0, 5, &in_flight));
         assert!(in_flight.load(Ordering::Acquire));
 
         // Guard drop releases single-flight claim.
         drop(LookQueryGuard(&in_flight));
         assert!(!in_flight.load(Ordering::Acquire));
 
-        // Fresh snapshot within HELD on same frame -> no refresh claimed.
+        // Fresh snapshot within HELD on same frame & same budget epoch -> no refresh claimed.
         l.at = Some(t0);
-        assert!(!try_begin_look_refresh(&l, 10, t0, &in_flight));
+        assert!(!try_begin_look_refresh(&l, 10, t0, 5, &in_flight));
         assert!(!in_flight.load(Ordering::Acquire));
 
+        // DXGI budget change event epoch bump immediately invalidates HELD cache on the same frame!
+        assert!(try_begin_look_refresh(&l, 10, t0, 6, &in_flight));
+        assert!(in_flight.load(Ordering::Acquire));
+        drop(LookQueryGuard(&in_flight));
+
         // New frame -> claims refresh immediately even within HELD.
-        assert!(try_begin_look_refresh(&l, 11, t0, &in_flight));
+        assert!(try_begin_look_refresh(&l, 11, t0, 5, &in_flight));
         assert!(in_flight.load(Ordering::Acquire));
         drop(LookQueryGuard(&in_flight));
 
         // Same frame once HELD elapses -> claims refresh again.
-        assert!(try_begin_look_refresh(&l, 10, t0 + HELD, &in_flight));
+        assert!(try_begin_look_refresh(&l, 10, t0 + HELD, 5, &in_flight));
         assert!(in_flight.load(Ordering::Acquire));
     }
 }
