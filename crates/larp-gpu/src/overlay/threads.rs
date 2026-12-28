@@ -3,8 +3,8 @@
 //! overlay is shown; zero runtime cost when hidden.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
@@ -51,6 +51,158 @@ pub(crate) struct Figures {
 static LAST: Mutex<Option<Figures>> = Mutex::new(None);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static SUBMITTER: AtomicU32 = AtomicU32::new(0);
+static HB_EPOCH: OnceLock<Instant> = OnceLock::new();
+static LAST_FRAME_HB_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_SAMPLER_HB_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_PSO_DONE: AtomicU64 = AtomicU64::new(0);
+static LAST_PSO_PROGRESS_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Health status for one live F9 subsystem heartbeat pill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HeartbeatState {
+    Idle,
+    Ok,
+    Warn,
+    Stall,
+}
+
+impl HeartbeatState {
+    /// Whipped ButterCream status color (`#6EE7A8` OK / `#F5B942` Warn / `#F26D7D` Stall).
+    #[inline]
+    pub(super) const fn color(self, pal: &super::OverlayPalette) -> [u8; 3] {
+        match self {
+            Self::Idle => [140, 120, 104], // Cinnamon Mist
+            Self::Ok => pal.ok,            // Mint Pass (#6EE7A8)
+            Self::Warn => pal.warn,        // Caramel Warn (#F5B942)
+            Self::Stall => pal.danger,     // Cherry Glaze (#F26D7D)
+        }
+    }
+}
+
+/// Fixed-size zero-alloc snapshot of one live subsystem heartbeat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Heartbeat {
+    pub(super) label: &'static str,
+    pub(super) state: HeartbeatState,
+    pub(super) age_ms: u64,
+}
+
+#[inline]
+fn hb_now_ms() -> u64 {
+    HB_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Records a title frame present on the hot path (single relaxed atomic store, no mutex).
+#[inline]
+pub(super) fn note_frame_heartbeat() {
+    LAST_FRAME_HB_MS.store(hb_now_ms().max(1), Ordering::Relaxed);
+}
+
+#[inline]
+fn note_sampler_heartbeat() {
+    LAST_SAMPLER_HB_MS.store(hb_now_ms().max(1), Ordering::Relaxed);
+}
+
+#[inline]
+fn evaluate_age(last_ms: u64, now_ms: u64, warn_ms: u64, stall_ms: u64) -> (HeartbeatState, u64) {
+    if last_ms == 0 {
+        return (HeartbeatState::Idle, 0);
+    }
+    let age = now_ms.saturating_sub(last_ms);
+    let state = if age > stall_ms {
+        HeartbeatState::Stall
+    } else if age > warn_ms {
+        HeartbeatState::Warn
+    } else {
+        HeartbeatState::Ok
+    };
+    (state, age)
+}
+
+fn evaluate_heartbeats(
+    now_ms: u64,
+    last_frame_ms: u64,
+    relay: crate::relaywatch::RelayStatus,
+    copied_mb: Option<f32>,
+    prep_ms: Option<f32>,
+    pso_counts: [u64; 4],
+    last_pso_progress_ms: u64,
+    last_sampler_ms: u64,
+) -> [Heartbeat; 5] {
+    let (frame_state, frame_age) = evaluate_age(last_frame_ms, now_ms, 250, 2_000);
+    let (submit_state, submit_age) = if relay.submitted == 0 {
+        (HeartbeatState::Idle, 0)
+    } else if relay.stalled {
+        (HeartbeatState::Stall, relay.stalled_ms)
+    } else if relay.backlog > 0 && relay.stalled_ms >= 250 {
+        (HeartbeatState::Warn, relay.stalled_ms)
+    } else {
+        (HeartbeatState::Ok, relay.stalled_ms)
+    };
+    let (copy_state, copy_age) = match (copied_mb, prep_ms) {
+        (None, None) => (HeartbeatState::Idle, 0),
+        (_, Some(p)) if p.is_finite() && p >= 25.0 => (HeartbeatState::Stall, p.max(0.0).round() as u64),
+        (_, Some(p)) if p.is_finite() && p >= 10.0 => (HeartbeatState::Warn, p.max(0.0).round() as u64),
+        (_, Some(p)) if p.is_finite() => (HeartbeatState::Ok, p.max(0.0).round() as u64),
+        (Some(_), _) => (HeartbeatState::Ok, 0),
+    };
+    let [made, loaded, making, waiting] = pso_counts;
+    let done = made.saturating_add(loaded);
+    let (pso_state, pso_age) = if done == 0 && making == 0 && waiting == 0 {
+        (HeartbeatState::Idle, 0)
+    } else if waiting == 0 {
+        (HeartbeatState::Ok, 0)
+    } else {
+        let age = if last_pso_progress_ms == 0 {
+            0
+        } else {
+            now_ms.saturating_sub(last_pso_progress_ms)
+        };
+        let state = if age >= 5_000 {
+            HeartbeatState::Stall
+        } else {
+            HeartbeatState::Warn
+        };
+        (state, age)
+    };
+    let (poll_state, poll_age) = evaluate_age(last_sampler_ms, now_ms, 2_500, 6_000);
+    [
+        Heartbeat { label: "Frame", state: frame_state, age_ms: frame_age },
+        Heartbeat { label: "Submit", state: submit_state, age_ms: submit_age },
+        Heartbeat { label: "Copy", state: copy_state, age_ms: copy_age },
+        Heartbeat { label: "PSO", state: pso_state, age_ms: pso_age },
+        Heartbeat { label: "Poll", state: poll_state, age_ms: poll_age },
+    ]
+}
+
+/// Returns zero-alloc live subsystem heartbeats from relaxed atomic timestamps.
+pub(super) fn heartbeats(
+    copied_mb: Option<f32>,
+    prep_ms: Option<f32>,
+    pso_counts: [u64; 4],
+) -> [Heartbeat; 5] {
+    let now = hb_now_ms().max(1);
+    let done = pso_counts[0].saturating_add(pso_counts[1]);
+    let prev_done = LAST_PSO_DONE.load(Ordering::Relaxed);
+    if done != prev_done {
+        LAST_PSO_DONE.store(done, Ordering::Relaxed);
+        LAST_PSO_PROGRESS_MS.store(now, Ordering::Relaxed);
+    } else if LAST_PSO_PROGRESS_MS.load(Ordering::Relaxed) == 0
+        && (pso_counts[2] > 0 || pso_counts[3] > 0)
+    {
+        LAST_PSO_PROGRESS_MS.store(now, Ordering::Relaxed);
+    }
+    evaluate_heartbeats(
+        now,
+        LAST_FRAME_HB_MS.load(Ordering::Relaxed),
+        crate::relaywatch::status(crate::relaywatch::DEFAULT_STALL_MS),
+        copied_mb,
+        prep_ms,
+        pso_counts,
+        LAST_PSO_PROGRESS_MS.load(Ordering::Relaxed),
+        LAST_SAMPLER_HB_MS.load(Ordering::Relaxed),
+    )
+}
 
 pub(crate) fn submitter_is(thread: u32) {
     if SUBMITTER.load(Ordering::Relaxed) != thread {
@@ -91,6 +243,7 @@ fn run(shown: fn() -> bool) {
     loop {
         while shown() {
             let figures = sampler.sample();
+            note_sampler_heartbeat();
             *LAST.lock().unwrap_or_else(|e| e.into_inner()) = figures;
             std::thread::sleep(Duration::from_secs(1));
         }
@@ -290,5 +443,36 @@ fn name_of(thread: u32) -> String {
         }
         CloseHandle(handle);
         name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeats_classify_idle_ok_warn_stall_with_buttercream_tokens() {
+        let pal = super::super::OverlayPalette::BUTTERCREAM;
+        assert_eq!(HeartbeatState::Ok.color(&pal), [0x6E, 0xE7, 0xA8]);
+        assert_eq!(HeartbeatState::Warn.color(&pal), [0xF5, 0xB9, 0x42]);
+        assert_eq!(HeartbeatState::Stall.color(&pal), [0xF2, 0x6D, 0x7D]);
+
+        let idle_relay = crate::relaywatch::evaluate(0, 0, 0, 0, 0, 10_000, 5_000);
+        let idle = evaluate_heartbeats(10_000, 0, idle_relay, None, None, [0; 4], 0, 0);
+        assert!(idle.iter().all(|h| h.state == HeartbeatState::Idle));
+
+        let ok_relay = crate::relaywatch::evaluate(20, 20, 2, 9_900, 9_950, 10_000, 5_000);
+        let ok = evaluate_heartbeats(10_000, 9_980, ok_relay, Some(12.0), Some(3.0), [100, 50, 0, 0], 9_000, 9_500);
+        assert!(ok.iter().all(|h| h.state == HeartbeatState::Ok));
+        assert_eq!(ok[0].age_ms, 20);
+        assert_eq!(ok[2].age_ms, 3);
+
+        let warn_relay = crate::relaywatch::evaluate(21, 20, 2, 9_500, 9_500, 10_000, 5_000);
+        let warn = evaluate_heartbeats(10_000, 9_200, warn_relay, Some(30.0), Some(14.0), [100, 50, 2, 4], 9_000, 6_500);
+        assert!(warn.iter().all(|h| h.state == HeartbeatState::Warn));
+
+        let stall_relay = crate::relaywatch::evaluate(22, 20, 2, 4_000, 4_000, 10_000, 5_000);
+        let stall = evaluate_heartbeats(10_000, 7_000, stall_relay, Some(80.0), Some(30.0), [100, 50, 1, 8], 4_000, 2_000);
+        assert!(stall.iter().all(|h| h.state == HeartbeatState::Stall));
     }
 }

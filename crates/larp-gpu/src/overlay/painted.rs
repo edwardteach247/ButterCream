@@ -139,6 +139,7 @@ pub(super) fn frame(presents: u64) {
     let Some(kind) = kind_of(super::perf::size()) else {
         return;
     };
+    super::threads::note_frame_heartbeat();
     let reset_epoch = super::perf::reset_epoch();
     let r = held.get_or_insert_with(|| Recorder {
         start: Instant::now(),
@@ -371,6 +372,7 @@ fn build_full_details(
     } else {
         Vec::new()
     };
+    let heartbeats = super::threads::heartbeats(copied_mb, prep_ms, [made, loaded, making, waiting]);
     FullDetails {
         copied_mb,
         prep_ms,
@@ -396,6 +398,7 @@ fn build_full_details(
         drops: crate::draw::dropped_total() + crate::list::indirect_dropped_total(),
         misses: crate::shader_cache::counts().1,
         compiling: (waiting > 0).then(|| (making, waiting.saturating_sub(making))),
+        heartbeats,
         pad,
         world_pos,
         heading_time,
@@ -714,6 +717,13 @@ mod tests {
             drops: 0,
             misses: 0,
             compiling: None,
+            heartbeats: [
+                super::super::threads::Heartbeat { label: "Frame", state: super::super::threads::HeartbeatState::Ok, age_ms: 16 },
+                super::super::threads::Heartbeat { label: "Submit", state: super::super::threads::HeartbeatState::Ok, age_ms: 0 },
+                super::super::threads::Heartbeat { label: "Copy", state: super::super::threads::HeartbeatState::Ok, age_ms: 4 },
+                super::super::threads::Heartbeat { label: "PSO", state: super::super::threads::HeartbeatState::Ok, age_ms: 0 },
+                super::super::threads::Heartbeat { label: "Poll", state: super::super::threads::HeartbeatState::Ok, age_ms: 250 },
+            ],
             pad: Some(("XBOX 82%".into(), pal.accent)),
             world_pos: Some("124.2, -88.5, 14.1".into()),
             heading_time: Some("hdg 92°  14:30".into()),

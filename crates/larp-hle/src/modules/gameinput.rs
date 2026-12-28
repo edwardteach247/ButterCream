@@ -1541,6 +1541,8 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
+/// Remappable first-person toggle key (`LARP_FIRST_PERSON_KEY`, default `F7`/`0x76`; strictly refuses `F11`/`0x7A`).
+static FIRST_PERSON_KEY_VK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0x76);
 /// Remappable F10 menu key (`LARP_MENU_KEY`, default `F10`/`0x79`; strictly refuses `F11`/`0x7A`).
 static MENU_KEY_VK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0x79);
 /// Remappable F9 overlay key (`LARP_PANEL_KEY`, default `F9`/`0x78`; strictly refuses `F11`/`0x7A`).
@@ -1552,6 +1554,8 @@ static XBOX_VIEW_TAP_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::At
 
 fn hotkey_vk_from_name(name: &str, default_vk: u8) -> u8 {
     match name.trim().to_ascii_lowercase().as_str() {
+        "f7" => 0x76,
+        "f8" => 0x77,
         "f9" => 0x78,
         "f10" => 0x79,
         "f12" => 0x7B,
@@ -1562,6 +1566,29 @@ fn hotkey_vk_from_name(name: &str, default_vk: u8) -> u8 {
         "pagedown" | "pgdn" => 0x22,
         // F11 (0x7A) stays strictly reserved for profiling / HDR .lhdr.
         _ => default_vk,
+    }
+}
+
+pub fn set_first_person_key(name: &str) {
+    FIRST_PERSON_KEY_VK.store(hotkey_vk_from_name(name, 0x76), Ordering::Release);
+}
+
+pub fn first_person_key_vk() -> u8 {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        if let Ok(v) = std::env::var("LARP_FIRST_PERSON_KEY") {
+            set_first_person_key(&v);
+        }
+    });
+    FIRST_PERSON_KEY_VK.load(Ordering::Acquire)
+}
+
+#[inline]
+fn menu_key_target_vk(vk: u8, menu_vk: u8, fp_vk: u8) -> u8 {
+    match vk {
+        0x79 => menu_vk,
+        0x76 => fp_vk,
+        other => other,
     }
 }
 
@@ -1887,10 +1914,11 @@ fn menu_input(
         (Y, menu::RESET_ALL),
     ];
     let menu_vk = menu_key_vk();
+    let fp_vk = first_person_key_vk();
     let mut held = KEYS
         .iter()
         .filter(|(vk, _)| {
-            let target = if *vk == 0x79 { menu_vk } else { *vk };
+            let target = menu_key_target_vk(*vk, menu_vk, fp_vk);
             keys.iter().any(|k| k.virtual_key == target)
         })
         .fold(0, |all, (_, action)| all | action);
@@ -5052,6 +5080,27 @@ mod wl_e4_tests {
         assert_eq!(st.step(true, 1400), (false, true)); // >=400 ms hold -> MENU once
         assert_eq!(st.step(true, 1600), (false, false));
         assert_eq!(st.step(false, 1700), (false, false)); // release after hold -> no VIEW tap
+    }
+
+    #[test]
+    fn first_person_key_remapping_defaults_f7_and_rejects_f11() {
+        use std::sync::atomic::Ordering;
+        assert_eq!(super::hotkey_vk_from_name("f7", 0x76), 0x76);
+        assert_eq!(super::hotkey_vk_from_name("f8", 0x76), 0x77);
+        assert_eq!(super::hotkey_vk_from_name("f11", 0x76), 0x76);
+        assert_eq!(super::hotkey_vk_from_name("F11", 0x76), 0x76);
+        assert_eq!(super::menu_key_target_vk(0x76, 0x79, 0x77), 0x77);
+        assert_eq!(super::menu_key_target_vk(0x79, 0x7B, 0x77), 0x7B);
+        assert_eq!(super::menu_key_target_vk(0x0D, 0x7B, 0x77), 0x0D);
+
+        let prev = super::FIRST_PERSON_KEY_VK.load(Ordering::Acquire);
+        super::set_first_person_key("f8");
+        assert_eq!(super::FIRST_PERSON_KEY_VK.load(Ordering::Acquire), 0x77);
+        super::set_first_person_key("f11");
+        assert_eq!(super::FIRST_PERSON_KEY_VK.load(Ordering::Acquire), 0x76);
+        super::set_first_person_key("home");
+        assert_eq!(super::FIRST_PERSON_KEY_VK.load(Ordering::Acquire), 0x24);
+        super::FIRST_PERSON_KEY_VK.store(prev, Ordering::Release);
     }
 
     #[test]

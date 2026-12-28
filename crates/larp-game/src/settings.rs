@@ -560,6 +560,7 @@ pub const SETTINGS: &[Setting] = &[
             c("ja", 10.0),
             c("ko", 11.0),
             c("ru", 12.0),
+            c("vi", 13.0),
         ],
         when: When::Now,
         env: Some("LARP_LANGUAGE"),
@@ -1587,7 +1588,7 @@ pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 
 /// Single-source declarative table of every player-facing setting (`SETTINGS` + `STARTS`).
 pub const SETTINGS_SCHEMA: &[SettingDef] = &[
-    SettingDef { key: "language", env: "LARP_LANGUAGE", store: SettingStore::SettingsIni, default: "auto", domain: "en|de|fr|pl|tr|zh-CN|zh-TW|es|pt-BR|it|ja|ko|ru", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_core::i18n" },
+    SettingDef { key: "language", env: "LARP_LANGUAGE", store: SettingStore::SettingsIni, default: "auto", domain: "en|de|fr|pl|tr|zh-CN|zh-TW|es|pt-BR|it|ja|ko|ru|vi", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_core::i18n" },
     SettingDef { key: "resolution", env: "LARP_RESOLUTION", store: SettingStore::SettingsIni, default: "title", domain: "7680x1440|5760x1080|5120x2880|5120x2160|3840x2400|3840x2160|3840x1200|3440x1440|3200x2000|3200x1800|2880x1800|2560x1600|2560x1440|1920x1200|1920x1080|1680x1050|1664x936|1280x800|1280x720|1024x576|960x540", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Display", consumer_id: "title::settings_block+0x654/0x658" },
     SettingDef { key: "frame_rate", env: "LARP_FRAME_RATE", store: SettingStore::SettingsIni, default: "title", domain: "30|40|60|72|90|92|116|120|138|144|158|165|224|240|uncapped", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "title::settings_block+0x660" },
     SettingDef { key: "upscaler", env: "LARP_UPSCALER", store: SettingStore::SettingsIni, default: "DLSS where the card has it, else FSR", domain: "off|dlss|fsr|dittosr|dlss-rr|xess", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::dlss" },
@@ -1825,6 +1826,9 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     SettingDef { key: "auto_sprint", env: "LARP_AUTO_SPRINT", store: SettingStore::MenuStyle, default: "0", domain: "0|1", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Controls", consumer_id: "larp_hle::modules::gameinput::padcfg::set_auto_sprint" },
     SettingDef { key: "menu_key", env: "LARP_MENU_KEY", store: SettingStore::MenuStyle, default: "f10", domain: "f10|f12|home|insert|end|pageup|pagedown", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_hle::modules::gameinput::set_menu_key" },
     SettingDef { key: "panel_key", env: "LARP_PANEL_KEY", store: SettingStore::MenuStyle, default: "f9", domain: "f9|f12|home|insert|end|pageup|pagedown", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_hle::modules::gameinput::set_panel_key" },
+    SettingDef { key: "first_person_key", env: "LARP_FIRST_PERSON_KEY", store: SettingStore::MenuStyle, default: "f7", domain: "f7|f8|f12|home|insert|end|pageup|pagedown", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_hle::modules::gameinput::set_first_person_key" },
+    SettingDef { key: "edge_fnl", env: "LARP_EDGE_FNL", store: SettingStore::MenuStyle, default: "none", domain: "none|a|b|x|y|lb|rb|ls|rs|view|menu|up|down|left|right", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Controls", consumer_id: "larp_hle::modules::gameinput::padcfg::set_edge_fnl" },
+    SettingDef { key: "edge_fnr", env: "LARP_EDGE_FNR", store: SettingStore::MenuStyle, default: "none", domain: "none|a|b|x|y|lb|rb|ls|rs|view|menu|up|down|left|right", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Controls", consumer_id: "larp_hle::modules::gameinput::padcfg::set_edge_fnr" },
     // F10 scale & compile banner toggle (`Q-1.3`, `Q-2.3`).
     SettingDef { key: "menu_scale", env: "LARP_MENU_SCALE", store: SettingStore::MenuStyle, default: "100", domain: "75|85|100|115|125|150", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_hle::settings::look::set_menu_scale" },
     SettingDef { key: "hide_pipeline_banner", env: "LARP_HIDE_PIPELINE_BANNER", store: SettingStore::MenuStyle, default: "0", domain: "0|1", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_gpu::overlay::set_hide_pipeline_banner" },
@@ -1965,6 +1969,33 @@ pub fn map_menu_ini_value(key: &str, value: &str) -> Option<&'static str> {
             "end" => Some("end"),
             "pageup" => Some("pageup"),
             "pagedown" => Some("pagedown"),
+            _ => None,
+        },
+        "first_person_key" => match value {
+            "f8" => Some("f8"),
+            "f12" => Some("f12"),
+            "home" => Some("home"),
+            "insert" => Some("insert"),
+            "end" => Some("end"),
+            "pageup" => Some("pageup"),
+            "pagedown" => Some("pagedown"),
+            _ => None,
+        },
+        "edge_fnl" | "edge_fnr" => match value {
+            "a" => Some("a"),
+            "b" => Some("b"),
+            "x" => Some("x"),
+            "y" => Some("y"),
+            "lb" => Some("lb"),
+            "rb" => Some("rb"),
+            "ls" => Some("ls"),
+            "rs" => Some("rs"),
+            "view" => Some("view"),
+            "menu" => Some("menu"),
+            "up" => Some("up"),
+            "down" => Some("down"),
+            "left" => Some("left"),
+            "right" => Some("right"),
             _ => None,
         },
         "menu_scale" => match value {
@@ -2620,7 +2651,7 @@ mod level_tests {
         for def in super::SETTINGS_SCHEMA {
             assert!(keys.insert(def.key), "duplicate SETTINGS_SCHEMA key `{}`", def.key);
             assert_ne!(def.env, "LARP_NO_VIGNETTE", "cache-busting LARP_NO_VIGNETTE must never be in SETTINGS_SCHEMA");
-            if matches!(def.key, "menu_key" | "panel_key") {
+            if matches!(def.key, "menu_key" | "panel_key" | "first_person_key") {
                 assert!(!def.domain.split('|').any(|v| v.eq_ignore_ascii_case("f11")), "{} must never offer F11", def.key);
             }
         }
@@ -2636,6 +2667,13 @@ mod level_tests {
         assert_eq!(super::map_menu_ini_value("rain_fix", "1"), Some("1"));
         assert_eq!(super::map_menu_ini_value("menu_key", "f11"), None);
         assert_eq!(super::map_menu_ini_value("panel_key", "f11"), None);
+        assert_eq!(super::map_menu_ini_value("first_person_key", "f11"), None);
+        assert_eq!(super::map_menu_ini_value("first_person_key", "f8"), Some("f8"));
+        assert_eq!(super::map_menu_ini_value("edge_fnl", "none"), None);
+        assert_eq!(super::map_menu_ini_value("edge_fnl", "ls"), Some("ls"));
+        assert_eq!(super::map_menu_ini_value("edge_fnr", "rs"), Some("rs"));
+        assert_eq!(super::map_menu_ini_value("edge_fnr", "invalid"), None);
+        assert!(super::setting_def("language").unwrap().domain.split('|').any(|d| d == "vi"));
         assert!(super::setting_def("fov_third_on_foot").unwrap().domain.starts_with("70|75|80|"));
         assert!(super::setting_def("frame_cap").unwrap().domain.contains("|20|"));
     }

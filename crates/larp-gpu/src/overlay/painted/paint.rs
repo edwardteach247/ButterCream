@@ -77,6 +77,8 @@ pub(super) struct FullDetails {
     pub(super) drops: u64,
     pub(super) misses: u64,
     pub(super) compiling: Option<(u64, u64)>,
+    /// Zero-alloc live subsystem heartbeat pills (`Frame`, `Submit`, `Copy`, `PSO`, `Poll`).
+    pub(super) heartbeats: [super::super::threads::Heartbeat; 5],
     pub(super) pad: Option<(String, [u8; 3])>,
     pub(super) world_pos: Option<String>,
     pub(super) heading_time: Option<String>,

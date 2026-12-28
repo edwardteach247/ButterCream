@@ -36,6 +36,23 @@ pub(super) struct Start {
 
 const OFF_ON: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
 const ON_OFF: &[(&str, &str)] = &[("1", "menu.choice.on"), ("0", "menu.choice.off")];
+const EDGE_BUTTON_CHOICES: &[(&str, &str)] = &[
+    ("none", "menu.choice.off"),
+    ("a", "A / Cross"),
+    ("b", "B / Circle"),
+    ("x", "X / Square"),
+    ("y", "Y / Triangle"),
+    ("lb", "LB / L1"),
+    ("rb", "RB / R1"),
+    ("ls", "LS / L3"),
+    ("rs", "RS / R3"),
+    ("view", "View / Share"),
+    ("menu", "Menu / Options"),
+    ("up", "D-pad up"),
+    ("down", "D-pad down"),
+    ("left", "D-pad left"),
+    ("right", "D-pad right"),
+];
 
 /// Every start option, by its key in `LAYOUT` (`+key`).
 pub(super) const STARTS: &[Start] = &[
@@ -355,6 +372,24 @@ pub(super) const STARTS: &[Start] = &[
         store: Store::Menu,
         values: &[("f9", "F9"), ("f12", "F12"), ("home", "Home"), ("insert", "Insert"), ("end", "End"), ("pageup", "Page Up"), ("pagedown", "Page Down")],
         first: Some("LARP_PANEL_KEY"),
+    },
+    Start {
+        key: "first_person_key",
+        store: Store::Menu,
+        values: &[("f7", "F7"), ("f8", "F8"), ("f12", "F12"), ("home", "Home"), ("insert", "Insert"), ("end", "End"), ("pageup", "Page Up"), ("pagedown", "Page Down")],
+        first: Some("LARP_FIRST_PERSON_KEY"),
+    },
+    Start {
+        key: "edge_fnl",
+        store: Store::Menu,
+        values: EDGE_BUTTON_CHOICES,
+        first: Some("LARP_EDGE_FNL"),
+    },
+    Start {
+        key: "edge_fnr",
+        store: Store::Menu,
+        values: EDGE_BUTTON_CHOICES,
+        first: Some("LARP_EDGE_FNR"),
     },
     Start {
         key: "menu_scale",
@@ -739,6 +774,21 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     if o.key == "panel_key" {
         crate::modules::gameinput::set_panel_key(value);
         println!("settings       menu: panel_key -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "first_person_key" {
+        crate::modules::gameinput::set_first_person_key(value);
+        println!("settings       menu: first_person_key -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "edge_fnl" {
+        crate::modules::gameinput::padcfg::set_edge_fnl(value);
+        println!("settings       menu: edge_fnl -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "edge_fnr" {
+        crate::modules::gameinput::padcfg::set_edge_fnr(value);
+        println!("settings       menu: edge_fnr -> {}", name(o.values[to].1));
         return;
     }
     if o.key == "menu_scale" {

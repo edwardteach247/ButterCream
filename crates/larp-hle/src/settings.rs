@@ -970,9 +970,9 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FramePacing => larp_gpu::framecap::ask_smooth(value == Some(1.0)),
         Target::Monitor => larp_gpu::monitor::ask(value.unwrap_or(0.0) as u32),
         Target::Language => {
-            const LANG_TAGS: [&str; 13] = [
+            const LANG_TAGS: [&str; 14] = [
                 "en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "it", "ja", "ko",
-                "ru",
+                "ru", "vi",
             ];
             let tag = match value {
                 Some(v) if v >= 0.0 => LANG_TAGS.get(v as usize).copied(),
