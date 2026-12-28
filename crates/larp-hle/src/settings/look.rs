@@ -3206,6 +3206,7 @@ mod tests {
 
     #[test]
     fn close_modal_paints_over_menu() {
+        let _guard = LOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut v = sample(false);
         v.ask_close = true;
         v.staged = 3;
@@ -3228,6 +3229,7 @@ mod tests {
 
     #[test]
     fn the_reset_question_paints_over_all_of_the_menu() {
+        let _guard = LOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_, _, px) = paint(&sample(true), 640, 360).unwrap();
         assert!(px.iter().all(|p| p[3] == 255));
     }
@@ -3277,6 +3279,7 @@ mod tests {
 
     #[test]
     fn paints() {
+        let _guard = LOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for ask in [false, true] {
             let (w, h, px) = paint(&sample(ask), 1280, 720).expect("painted");
             assert_eq!(px.len(), (w * h) as usize);
@@ -3483,6 +3486,7 @@ mod tests {
 
     #[test]
     fn header_vram_bar_paints_brand_status_tokens() {
+        let _guard = LOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let gib = 1u64 << 30;
         let lp = LookPalette::from_overlay(larp_gpu::overlay::OverlayPalette::BUTTERCREAM);
         assert_eq!(lp.ok, (0x6E, 0xE7, 0xA8));
