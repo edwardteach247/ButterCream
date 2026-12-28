@@ -95,7 +95,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("Window & Output", &["*console", "+display_mode", "monitor", "resolution", "+stretch", "+no_letterbox", "+uw_cutscenes", "+uw_map"]),
             ("Image & HDR", &["gamma", "exposure", "+color_filter", "+luma_sharpen", "+vibrance", "+heat_haze", "+dark_edges", "+depth_of_field", "+no_aim_vignette", "+screenfx_vignette", "+screenfx_grain", "+screenfx_flares", "+screenfx_ca", "+rain_fix", "+weather_fix", "hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white", "hdr_max_nits", "hdr_full_frame_nits", "hdr_min_nits", "hdr_tonemap", "hdr_peak_nits", "hdr_game_nits", "hdr_black_floor", "hdr_highlights", "hdr_shadows", "hdr_contrast", "hdr_saturation", "hdr_vignette"]),
-            ("Camera & Motion", &["first_person", "fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle", "motion_blur", "motion_blur_limit", "motion_blur_scale"]),
+            ("Camera & Motion", &["first_person", "+first_person_key", "fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle", "motion_blur", "motion_blur_limit", "motion_blur_scale"]),
             ("HUD", &["hud_scale", "hud_placement"]),
         ],
     ),
@@ -103,7 +103,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "Controls",
         &[
             ("Mouse", &["+mnk_enabled", "+sensitivity", "+invert_y", "+wheel_invert", "+mouse_linear_look", "+vehicle_auto_center", "+kb_throttle_ramp", "+gamepad_hide_cursor"]),
-            ("Controller & Prompts", &["+controls_mode", "+prompts", "key_icons", "+ds_hid", "+ds_triggers", "ds_trigger_strength", "+ds_haptics", "+ds_bt_haptics", "+ds_speaker", "+ds_speaker_route", "+ds_wanted_lightbar", "+xbox_view_tap_hold", "+auto_sprint"]),
+            ("Controller & Prompts", &["+controls_mode", "+prompts", "key_icons", "+ds_hid", "+ds_triggers", "ds_trigger_strength", "+ds_haptics", "+ds_bt_haptics", "+ds_speaker", "+ds_speaker_route", "+ds_wanted_lightbar", "+xbox_view_tap_hold", "+auto_sprint", "+edge_fnl", "+edge_fnr"]),
             ("Native PC Controls (JF)", &["+native_input", "+phone_touch"]),
         ],
     ),
@@ -433,6 +433,9 @@ fn start_label(key: &str) -> String {
         "auto_sprint" => "Auto-sprint (left stick)",
         "menu_key" => "Settings menu hotkey",
         "panel_key" => "Perf overlay hotkey",
+        "first_person_key" => "First-person toggle key",
+        "edge_fnl" => "DualSense Edge Fn Left",
+        "edge_fnr" => "DualSense Edge Fn Right",
         "menu_scale" => "F10 menu scale",
         "hide_pipeline_banner" => "Hide shader compile banner",
         _ => key,
@@ -506,6 +509,9 @@ fn start_about(key: &str) -> String {
         "auto_sprint" => "Opt-in auto-sprint when pushing the left stick past 90% on foot (LARP_AUTO_SPRINT, default OFF).",
         "menu_key" => "Remap the ButterCream settings menu key (LARP_MENU_KEY; F11 is reserved for profiling/HDR).",
         "panel_key" => "Remap the F9 performance overlay key (LARP_PANEL_KEY; F11 is reserved for profiling/HDR).",
+        "first_person_key" => "Remap the first-person view toggle key (LARP_FIRST_PERSON_KEY, default F7; F11 is reserved for profiling/HDR).",
+        "edge_fnl" => "Bind DualSense Edge Fn Left button to a title button live (LARP_EDGE_FNL; overrides pad.ini when set).",
+        "edge_fnr" => "Bind DualSense Edge Fn Right button to a title button live (LARP_EDGE_FNR; overrides pad.ini when set).",
         "menu_scale" => "Scale the F10 settings menu layout live (75%..150%; LARP_MENU_SCALE).",
         "hide_pipeline_banner" => "Hide the top shader-compile progress banner while keeping loading-gate 1% low accuracy (LARP_HIDE_PIPELINE_BANNER).",
         _ => "",
@@ -3200,6 +3206,7 @@ mod tests {
 
     #[test]
     fn close_modal_paints_over_menu() {
+        let _guard = LOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut v = sample(false);
         v.ask_close = true;
         v.staged = 3;
@@ -3222,6 +3229,7 @@ mod tests {
 
     #[test]
     fn the_reset_question_paints_over_all_of_the_menu() {
+        let _guard = LOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_, _, px) = paint(&sample(true), 640, 360).unwrap();
         assert!(px.iter().all(|p| p[3] == 255));
     }
@@ -3271,6 +3279,7 @@ mod tests {
 
     #[test]
     fn paints() {
+        let _guard = LOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for ask in [false, true] {
             let (w, h, px) = paint(&sample(ask), 1280, 720).expect("painted");
             assert_eq!(px.len(), (w * h) as usize);
@@ -3477,6 +3486,7 @@ mod tests {
 
     #[test]
     fn header_vram_bar_paints_brand_status_tokens() {
+        let _guard = LOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let gib = 1u64 << 30;
         let lp = LookPalette::from_overlay(larp_gpu::overlay::OverlayPalette::BUTTERCREAM);
         assert_eq!(lp.ok, (0x6E, 0xE7, 0xA8));

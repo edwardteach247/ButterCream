@@ -359,6 +359,39 @@ pub fn edge_bound_in(mode: ControlMode, paddle: usize) -> Option<usize> {
     edge_target_of(effective_edge_map(mode), paddle)
 }
 
+/// Parses a DualSense Edge button target name (`"none"` / `"unbound"` / `"off"` or any [`BUTTONS`] key).
+pub fn parse_edge_target(value: &str) -> Option<Option<usize>> {
+    let v = value.trim().to_ascii_lowercase();
+    if matches!(v.as_str(), "" | "none" | "unbound" | "off") {
+        Some(None)
+    } else {
+        BUTTONS.iter().position(|b| b.1 == v).map(Some)
+    }
+}
+
+/// Sets a DualSense Edge global binding (`paddle`: `0` = L4, `1` = R4, `2` = FnL, `3` = FnR) by name.
+/// Unknown names leave the current binding unchanged and return `false`.
+pub fn set_edge_binding_name(paddle: usize, value: &str) -> bool {
+    if paddle >= EDGE_BINDINGS.len() {
+        return false;
+    }
+    let Some(target) = parse_edge_target(value) else {
+        return false;
+    };
+    bind_edge_in(ControlMode::Global, paddle, target);
+    true
+}
+
+/// Sets DualSense Edge Fn Left (`LARP_EDGE_FNL`) globally from a button name (`"none"` or [`BUTTONS`] key).
+pub fn set_edge_fnl(value: &str) -> bool {
+    set_edge_binding_name(2, value)
+}
+
+/// Sets DualSense Edge Fn Right (`LARP_EDGE_FNR`) globally from a button name (`"none"` or [`BUTTONS`] key).
+pub fn set_edge_fnr(value: &str) -> bool {
+    set_edge_binding_name(3, value)
+}
+
 /// Binds DualSense Edge button `paddle` (`0..4`: L4, R4, FnL, FnR) to `target_button` in `mode`.
 pub fn bind_edge_in(mode: ControlMode, paddle: usize, target_button: Option<usize>) {
     if paddle >= EDGE_BINDINGS.len() {
@@ -672,11 +705,7 @@ fn parse_pad_ini(text: &str) -> ParsedPadCfg {
         }
         let idx = section as usize;
         if let Some(edge_idx) = edge_index_for_key(&key) {
-            let target = if matches!(value.as_str(), "" | "none" | "unbound" | "off") {
-                None
-            } else {
-                BUTTONS.iter().position(|b| b.1 == value)
-            };
+            let target = parse_edge_target(&value).flatten();
             cfg.edge_maps[idx] = set_edge_target(cfg.edge_maps[idx], edge_idx, target);
             continue;
         }
@@ -728,6 +757,16 @@ pub fn load(settings: &Path) {
             EDGE_MAPS[idx].store(parsed.edge_maps[idx], Ordering::Relaxed);
         }
         println!("settings       pad binds, vibration and dead zone from {}", path.display());
+    }
+    if let Ok(v) = std::env::var("LARP_EDGE_FNL")
+        && !v.trim().is_empty()
+    {
+        set_edge_fnl(&v);
+    }
+    if let Ok(v) = std::env::var("LARP_EDGE_FNR")
+        && !v.trim().is_empty()
+    {
+        set_edge_fnr(&v);
     }
     let _ = FILE.set(path);
 }
@@ -1099,5 +1138,21 @@ edge_fnr = rs
         assert!(apply_tuning_kv("flight_bumper_yaw", "1"));
         assert!(MODE_ACTIVE[ControlMode::Vehicle as usize].load(Ordering::Relaxed));
         reset_mode(ControlMode::Vehicle);
+    }
+
+    #[test]
+    fn edge_fnl_fnr_name_setters_bind_clear_and_reject_unknown() {
+        let prev = EDGE_MAPS[0].load(Ordering::Relaxed);
+        assert!(set_edge_fnl("ls"));
+        assert!(set_edge_fnr("rs"));
+        assert_eq!(edge_bound_in(ControlMode::Global, 2), Some(6));
+        assert_eq!(edge_bound_in(ControlMode::Global, 3), Some(7));
+        assert!(!set_edge_fnl("bogus_button"));
+        assert_eq!(edge_bound_in(ControlMode::Global, 2), Some(6));
+        assert!(set_edge_fnl("none"));
+        assert!(set_edge_fnr("off"));
+        assert_eq!(edge_bound_in(ControlMode::Global, 2), None);
+        assert_eq!(edge_bound_in(ControlMode::Global, 3), None);
+        EDGE_MAPS[0].store(prev, Ordering::Relaxed);
     }
 }

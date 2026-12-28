@@ -157,7 +157,9 @@ fn held_fit_enabled() -> bool {
     }
     let compact = crate::compact::chunks_explicit_on();
     let env = std::env::var("LARP_PIECES_HELD_FIT").ok();
-    if crate::cardmem::cached_figures().is_none() && crate::host::host_if_initialized().is_none() {
+    let cached = crate::cardmem::cached_figures();
+    let host_ready = crate::host::host_if_initialized().is_some();
+    if !host_ready || cached.or_else(crate::cardmem::figures).is_none_or(|f| f.budget == 0) {
         return decide_held_fit(env.as_deref(), compact);
     }
     *ON.get_or_init(|| {
@@ -3906,6 +3908,22 @@ pub fn system(address: u64) -> Option<u64> {
     Some(e.system + (address - e.addr))
 }
 
+#[inline(always)]
+fn system_va_from(at: u64, entry: Option<PieceTlsEntry>) -> u64 {
+    entry.map_or(at, |e| e.system + (at - e.addr))
+}
+
+/// Pure, side-effect-free canonical backing system VA for `at` when `at` lies in
+/// a live synthetic piece (`holds(at, 1)`), or `at` unchanged otherwise.
+/// Does NOT call `pager::mark_page_cpu_read` or bump `READS` diagnostics.
+#[inline]
+pub(crate) fn system_va(at: u64) -> u64 {
+    if !holds(at, 1) {
+        return at;
+    }
+    system_va_from(at, lookup_piece_cached(at))
+}
+
 /// Who reads at an address it was given ([`readable`]).
 #[derive(Clone, Copy)]
 pub(crate) enum Reader {
@@ -5532,5 +5550,38 @@ mod tests {
         assert!(breaches_i.is_empty());
         assert_eq!(s2.pieces.get(&0xC0000).unwrap().pager_block_gen, 0);
         assert!(s2.masters_by_gen.is_empty());
+    }
+
+    #[test]
+    fn system_va_maps_distinct_pieces_to_identical_backing_without_side_effects() {
+        let mut s = State::default();
+        let backing = 0x5000_0000usize;
+        let piece_a = 0x1000_0000u64;
+        let piece_b = 0x2000_0000u64;
+        insert_test_piece(&mut s, piece_a, backing, 0x2000);
+        insert_test_piece(&mut s, piece_b, backing, 0x2000);
+
+        let to_entry = |(a, p): (&u64, &Piece)| PieceTlsEntry {
+            addr: *a,
+            end: *a + p.len.max(UNIT),
+            used: p.used as u64,
+            system: p.system as u64,
+            id: p.id,
+            written: u8::from(p.written),
+            decommitted: u8::from(p.decommitted),
+        };
+
+        let offset = 0x20u64;
+        let ea = s.at(piece_a + offset).map(to_entry);
+        let eb = s.at(piece_b + offset).map(to_entry);
+        assert_eq!(system_va_from(piece_a + offset, ea), backing as u64 + offset);
+        assert_eq!(system_va_from(piece_b + offset, eb), backing as u64 + offset);
+        assert_eq!(system_va_from(piece_a + offset, ea), system_va_from(piece_b + offset, eb));
+
+        // Non-piece / missing entry returns input VA unchanged.
+        let unmapped = 0x3000_0040u64;
+        assert!(s.at(unmapped).is_none());
+        assert_eq!(system_va_from(unmapped, None), unmapped);
+        assert_eq!(system_va(unmapped), unmapped);
     }
 }

@@ -125,15 +125,16 @@ pub(crate) fn ultra_low_blocks_enabled() -> bool {
     })
 }
 
-/// Burn-in kill-switch for `4 MiB` regular D3D12MA blocks on `ultra_low_vram`
-/// (`<= 4,608 MiB`, when `LARP_TEXHEAP_ULTRA_LOW_BLOCKS` is ON). Default ON
-/// (eliminates `~121–141 MiB` wasted `st_free` slack and `~57–64 MiB` peak
-/// PCIe spill on 3 GB Maxwell, `+0.25..+0.40 FPS` GP/Burst, `0` visual fails);
-/// `LARP_TEXHEAP_4MB=0|off|false|no` restores `8 MiB` regular for 1 release.
+/// Opt-in flag for `4 MiB` regular D3D12MA blocks on `ultra_low_vram`
+/// (`<= 4,608 MiB`, when `LARP_TEXHEAP_ULTRA_LOW_BLOCKS` is ON). Default OFF
+/// (`8/4/16 MiB`: `+3.4%` Avg / `+3.3%` PM / `-5.1%` p95 / `-6.1%` p99 /
+/// `-15.5%` `>=100ms` / `-82.5 MiB` `drv_max` / `-30.6%` `create_heap` in
+/// `2x2 A-B-A-B` on 3 GB Maxwell; also matches `8 MiB > 4 MiB` on 8 GB
+/// Blackwell 4K). `LARP_TEXHEAP_4MB=1|on|true|yes` opts back in for 1 release.
 fn parse_ultra_low_4mb_enabled(val: Option<&str>) -> bool {
-    !matches!(
+    matches!(
         val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "off" | "false" | "no")
+        Some("1" | "on" | "true" | "yes")
     )
 }
 
@@ -3079,9 +3080,12 @@ fn choose_block_size(budget: Option<u64>, low_vram: bool, env_mb: Option<u64>) -
 
 fn block_config() -> BlockConfig {
     static CFG: OnceLock<BlockConfig> = OnceLock::new();
-    *CFG.get_or_init(|| {
-        let primary = std::env::var("LARP_TEXHEAP_BLOCK_MB").ok();
-        let env_mb = parse_block_mb_env(primary.as_deref(), None);
+    if let Some(&cfg) = CFG.get() {
+        return cfg;
+    }
+    let primary = std::env::var("LARP_TEXHEAP_BLOCK_MB").ok();
+    let env_mb = parse_block_mb_env(primary.as_deref(), None);
+    let build = |budget: Option<u64>, low_vram: bool| {
         if env_mb.is_none() && crate::host::uma_opt() {
             return BlockConfig {
                 block: 16 << 20,
@@ -3089,13 +3093,12 @@ fn block_config() -> BlockConfig {
                 ultra_large_mb: ULTRA_LARGE_MB_DEFAULT,
             };
         }
-        let budget = crate::cardmem::figures().map(|f| f.budget);
         let (w, h) = crate::output_mode::selected().unwrap_or((0, 0));
         let pixels = u64::from(w).saturating_mul(u64::from(h));
         let large_mb = ultra_large_mb();
         let (block, _, _, ultra_low_blocks) = block_sizes_for_budget_full(
             budget,
-            crate::cardmem::low_vram(),
+            low_vram,
             pixels,
             env_mb,
             ultra_low_blocks_enabled(),
@@ -3107,7 +3110,20 @@ fn block_config() -> BlockConfig {
             ultra_low_blocks,
             ultra_large_mb: large_mb,
         }
-    })
+    };
+    let budget = crate::cardmem::cached_figures()
+        .or_else(crate::cardmem::figures)
+        .map(|f| f.budget);
+    // Evaluate `cardmem::low_vram()` strictly OUTSIDE `CFG.get_or_init` so a
+    // budget-change refresh during boot (`finish_look_refresh -> block_size()`)
+    // can never re-enter `CFG` on the same thread and self-deadlock.
+    let low_vram = crate::cardmem::low_vram();
+    // Never latch default 32/8/64 MiB blocks before DXGI reports a non-zero
+    // VRAM budget (single-flight `LOOK_QUERY_IN_FLIGHT` can return `None`).
+    if env_mb.is_none() && !crate::host::uma_opt() && budget.is_none_or(|b| b == 0) {
+        return build(budget, low_vram);
+    }
+    *CFG.get_or_init(|| build(budget, low_vram))
 }
 
 pub(crate) fn block_size() -> u64 {
@@ -5213,10 +5229,12 @@ mod tests {
         assert!(!parse_ultra_low_blocks_enabled(Some("FALSE")));
         assert!(!parse_ultra_low_blocks_enabled(Some("no")));
 
-        // LARP_TEXHEAP_4MB defaults ON (1-release kill-switch 0|off|false|no restores 8 MiB); LARP_COMPACT_DRAIN_BLOCKS defaults ON.
-        assert!(super::parse_ultra_low_4mb_enabled(None));
+        // LARP_TEXHEAP_4MB defaults OFF (8/4/16 MiB default; 1-release opt-in 1|on|true|yes restores 4 MiB); LARP_COMPACT_DRAIN_BLOCKS defaults ON.
+        assert!(!super::parse_ultra_low_4mb_enabled(None));
         assert!(super::parse_ultra_low_4mb_enabled(Some("1")));
         assert!(super::parse_ultra_low_4mb_enabled(Some("on")));
+        assert!(super::parse_ultra_low_4mb_enabled(Some("TRUE")));
+        assert!(super::parse_ultra_low_4mb_enabled(Some("yes")));
         assert!(!super::parse_ultra_low_4mb_enabled(Some("0")));
         assert!(!super::parse_ultra_low_4mb_enabled(Some("off")));
         assert!(!super::parse_ultra_low_4mb_enabled(Some("FALSE")));
@@ -5228,7 +5246,7 @@ mod tests {
         assert_eq!(super::parse_ultra_large_mb(Some("8")), 16);
         assert_eq!(super::parse_ultra_large_mb(Some("128")), 64);
 
-        // ultra_low_vram with LARP_TEXHEAP_4MB default ON: (4 MiB, 4 MiB, 16 MiB, true).
+        // ultra_low_vram with LARP_TEXHEAP_4MB=1 opt-in: (4 MiB, 4 MiB, 16 MiB, true).
         assert_eq!(
             super::block_sizes_for_budget_ex(Some(2_494 * MIB), true, PX_720P, None, true, true),
             (4 * MIB, 4 * MIB, 16 * MIB, true)
@@ -5243,7 +5261,7 @@ mod tests {
             super::block_sizes_for_budget_ex(Some(2_494 * MIB), true, PX_720P, Some(4), true, false),
             (4 * MIB, 4 * MIB, 16 * MIB, true)
         );
-        // ultra_low_vram with LARP_TEXHEAP_4MB=0 (<= 4,608 MiB): (8 MiB, 4 MiB, 16 MiB) + MinBlockCount = 0 flag.
+        // ultra_low_vram default (LARP_TEXHEAP_4MB unset / 0, <= 4,608 MiB): (8 MiB, 4 MiB, 16 MiB) + MinBlockCount = 0 flag.
         assert_eq!(
             block_sizes_for_budget(Some(2_488 * MIB), true, PX_540P, None, true),
             (8 * MIB, 4 * MIB, 16 * MIB, true)

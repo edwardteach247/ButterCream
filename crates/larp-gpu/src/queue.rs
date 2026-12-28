@@ -587,15 +587,25 @@ fn async_submit_enabled_for(
 
 pub(crate) fn async_submit_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let late = crate::host::late();
+    let env_raw = std::env::var("LARP_ASYNC_SUBMIT").ok();
+    let figs = crate::cardmem::cached_figures().or_else(crate::cardmem::figures);
+    let logical_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(0);
+    // Avoid permanently latching `ultra_low_vram = false` if single-flight
+    // `LOOK_QUERY_IN_FLIGHT` returns `None` during early startup.
+    if env_raw.is_none()
+        && (crate::host::host_if_initialized().is_none() || figs.is_none_or(|f| f.budget == 0))
+    {
+        return false;
+    }
     *ON.get_or_init(|| {
-        let late = crate::host::late();
-        let env_raw = std::env::var("LARP_ASYNC_SUBMIT").ok();
-        let figs = crate::cardmem::cached_figures().or_else(crate::cardmem::figures);
         let ultra_low_vram =
             figs.is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget));
-        let logical_cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(0);
         let on = async_submit_enabled_for(
             late,
             ultra_low_vram,

@@ -255,6 +255,8 @@ static ASYNC_BATCHES: AtomicU64 = AtomicU64::new(0);
 static ASYNC_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 static ASYNC_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static ASYNC_LAST_LOG: AtomicU64 = AtomicU64::new(0);
+static ASYNC_LAST_VF_LOG: AtomicU64 = AtomicU64::new(0);
+static SCRATCH_TRIM_LATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static BOUNDS_REJECTED: AtomicU64 = AtomicU64::new(0);
 static VRAM_PRESSURE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static SCRATCH_POOL_HITS: AtomicU64 = AtomicU64::new(0);
@@ -317,15 +319,15 @@ pub fn async_stats() -> AsyncDetileStats {
     }
 }
 
-fn log_async_stats(batches: u64, dispatches: u64, fallbacks: u64, force_fallback: bool) {
+fn log_async_stats(batches: u64, dispatches: u64, fallbacks: u64, force_log: bool) {
     let total = DETILE_BATCHES.load(Relaxed);
     let last = ASYNC_LAST_LOG.load(Relaxed);
     if total == 1
         || batches == 1
         || batches.saturating_sub(last) >= 64
-        || (force_fallback && fallbacks == 1)
+        || force_log
     {
-        if force_fallback
+        if force_log
             || ASYNC_LAST_LOG
                 .compare_exchange(last, batches, Relaxed, Relaxed)
                 .is_ok()
@@ -350,13 +352,31 @@ fn log_async_stats(batches: u64, dispatches: u64, fallbacks: u64, force_fallback
 }
 
 #[inline]
+fn note_vram_pressure_fallback() {
+    let vf = VRAM_PRESSURE_FALLBACKS.fetch_add(1, Relaxed) + 1;
+    let last = ASYNC_LAST_VF_LOG.load(Relaxed);
+    if (vf == 1 || vf.saturating_sub(last) >= 4096)
+        && ASYNC_LAST_VF_LOG
+            .compare_exchange(last, vf, Relaxed, Relaxed)
+            .is_ok()
+    {
+        log_async_stats(
+            ASYNC_BATCHES.load(Relaxed),
+            ASYNC_DISPATCHES.load(Relaxed),
+            ASYNC_FALLBACKS.load(Relaxed),
+            true,
+        );
+    }
+}
+
+#[inline]
 pub(crate) fn note_async_fallback() {
     let fb = ASYNC_FALLBACKS.fetch_add(1, Relaxed) + 1;
     log_async_stats(
         ASYNC_BATCHES.load(Relaxed),
         ASYNC_DISPATCHES.load(Relaxed),
         fb,
-        true,
+        fb == 1,
     );
 }
 
@@ -888,26 +908,57 @@ fn pipeline(device: &ID3D12Device) -> Option<&'static Pipeline> {
     .as_ref()
 }
 
-/// Pure VRAM headroom floor: `768 MiB` on `>= 12 GiB` cards, scaling down to
-/// `budget / 16` (floor `256 MiB`) on smaller cards so `8 GB` cards (`~6.8 GiB`
-/// DXGI budget -> `436 MiB` margin) are not forced into CPU detile below `target`.
+/// Pure VRAM headroom floor aligned strictly at or below `over_budget_reclaim`'s
+/// preemptive Tier 2 trim lines (`host.rs:4006`):
+/// - `6..10 GiB` (8 GB cards): `12%` headroom (`88%` ceiling, below `90%` `target()` reset).
+/// - `10..13 GiB` (12 GB cards): `10%` headroom (`90%` ceiling, matching `target()` trigger).
+/// - `< 6 GiB` / `>= 13 GiB`: `budget / 16` clamped to `[256 MiB, 768 MiB]`.
 #[inline]
 fn min_vram_headroom_bytes(budget: u64) -> u64 {
-    MIN_VRAM_HEADROOM_BYTES.min((budget / 16).max(256 << 20))
+    if budget >= (6 << 30) && budget < (10 << 30) {
+        (budget / 100 * 12).max(256 << 20)
+    } else if budget >= (10 << 30) && budget < (13 << 30) {
+        (budget / 10).max(256 << 20)
+    } else {
+        MIN_VRAM_HEADROOM_BYTES.min((budget / 16).max(256 << 20))
+    }
+}
+
+/// Usage threshold at or below which GPU detiling may resume after
+/// `over_budget_reclaim` trims `SCRATCH_POOL` (matches/clears Tier 2 reset lines:
+/// `88%` on `6..10 GiB`, `85%` on `10..13 GiB` `tier1_line`, else `budget - 768 MiB`).
+#[inline]
+fn reclaim_resume_bytes(budget: u64) -> u64 {
+    if budget >= (6 << 30) && budget < (10 << 30) {
+        budget / 100 * 88
+    } else if budget >= (10 << 30) && budget < (13 << 30) {
+        budget / 100 * 85
+    } else {
+        budget.saturating_sub(MIN_VRAM_HEADROOM_BYTES)
+    }
 }
 
 /// Pure VRAM headroom gate: falls back cleanly to zero-VRAM CPU detile + `COPY_STREAM` DMA
-/// once fewer than [`min_vram_headroom_bytes`] remain under `budget` (`436 MiB` on `8 GB`,
-/// `256 MiB` floor on `3 GB`, `656–768 MiB` on `>= 12 GB`). Intentionally decoupled from
-/// `cardmem::Figures::target()` (`budget - budget/10` eviction line on `6..12 GiB`) so a
-/// `<= 64 MiB` pooled scratch buffer is not forced onto CPU detile while `~550–700 MiB`
-/// remain below DXGI budget.
+/// before `over_budget_reclaim` (`host.rs:4056`) enters a `trim_scratch_pool(8 MiB)` <->
+/// `CreateCommittedResource` ping-pong (`2.87..3.25 GiB` churn / `+1.8..3.8 ms` GPU on
+/// `8 GB 4K`).
 #[inline]
 fn vram_headroom_allows(used: u64, budget: u64) -> bool {
     if budget == 0 {
         return true;
     }
     budget.saturating_sub(used) >= min_vram_headroom_bytes(budget)
+}
+
+#[inline]
+fn vram_headroom_allows_with_reclaim(used: u64, budget: u64, trim_latched: bool) -> bool {
+    if budget == 0 {
+        return true;
+    }
+    if trim_latched {
+        return used <= reclaim_resume_bytes(budget);
+    }
+    vram_headroom_allows(used, budget)
 }
 
 /// Whether `layout` and the batch sizes are eligible for GPU compute detiling.
@@ -941,11 +992,15 @@ pub(crate) fn eligible(
     if pats[0].len() != bw as usize || pats[1].len() != bh as usize || pats[2].len() != bd as usize {
         return false;
     }
-    if let Some(fig) = crate::cardmem::figures()
-        && !vram_headroom_allows(fig.used, fig.budget)
-    {
-        VRAM_PRESSURE_FALLBACKS.fetch_add(1, Relaxed);
-        return false;
+    if let Some(fig) = crate::cardmem::figures() {
+        let latched = SCRATCH_TRIM_LATCHED.load(Relaxed);
+        if !vram_headroom_allows_with_reclaim(fig.used, fig.budget, latched) {
+            note_vram_pressure_fallback();
+            return false;
+        }
+        if latched && fig.budget != 0 {
+            SCRATCH_TRIM_LATCHED.store(false, Relaxed);
+        }
     }
     let Some(host) = crate::host::host() else {
         return false;
@@ -1497,6 +1552,9 @@ pub(crate) fn return_scratch(buffer: ID3D12Resource, size: u64, _state: D3D12_RE
 /// Trims completed idle GPU-detile scratch buffers down to `keep_bytes` (largest
 /// first) for VRAM pressure reclamation. Returns the total bytes released.
 pub(crate) fn trim_scratch_pool(keep_bytes: u64) -> u64 {
+    // Latch pressure pause so `eligible()` stays on zero-VRAM CPU detile until usage
+    // falls back to `reclaim_resume_bytes(budget)`, avoiding a reclaim <-> alloc ping-pong.
+    SCRATCH_TRIM_LATCHED.store(true, Relaxed);
     let completed_submission = crate::host::finished();
     let completed_compute = crate::gpu_decomp::shared_compute_completed_value();
     let evicted = {
@@ -2357,22 +2415,32 @@ mod tests {
 
     #[test]
     fn vram_headroom_gate_protects_budget_cliff() {
+        // 12 GB DXGI budget (~10,500 MiB): 10% headroom matches `cardmem::target()` (9,450 MiB),
+        // and reclaim latch stays paused until usage drops to <= 85% `tier1_line` (8,925 MiB).
         let budget = 10_500 << 20;
+        assert_eq!(min_vram_headroom_bytes(budget), budget / 10);
         assert!(vram_headroom_allows(8_000 << 20, budget));
-        assert!(vram_headroom_allows(9_450 << 20, budget)); // 1,050 MiB > budget/16 (656 MiB)
-        assert!(!vram_headroom_allows(9_900 << 20, budget)); // 600 MiB < budget/16 (656 MiB)
+        assert!(vram_headroom_allows(9_450 << 20, budget));
+        assert!(!vram_headroom_allows(9_451 << 20, budget));
+        assert!(!vram_headroom_allows_with_reclaim(9_100 << 20, budget, true));
+        assert!(vram_headroom_allows_with_reclaim(budget / 100 * 85, budget, true));
+        assert!(!vram_headroom_allows_with_reclaim(budget / 100 * 85 + 1, budget, true));
         assert!(vram_headroom_allows(0, 0));
-        // 8 GB DXGI budget (~6,983 MiB): budget/16 = 436 MiB -> allows 6,285..6,546 MiB
-        // (above `cardmem::target()` budget/10 line) while blocking at/above 6,547 MiB.
+        assert!(vram_headroom_allows_with_reclaim(0, 0, true));
+        // 8 GB DXGI budget (~6,983 MiB): 12% headroom (`88%` ceiling) stays below `target()`
+        // (90%) so `over_budget_reclaim` never ping-pongs with `SCRATCH_POOL` allocations.
         let b8 = 6_983 << 20;
-        let min8 = b8 / 16;
+        let min8 = b8 / 100 * 12;
         assert_eq!(min_vram_headroom_bytes(b8), min8);
-        assert!(vram_headroom_allows(6_300 << 20, b8));
+        assert!(vram_headroom_allows(6_100 << 20, b8));
+        assert!(!vram_headroom_allows(6_300 << 20, b8));
         assert!(vram_headroom_allows(b8 - min8, b8));
         assert!(!vram_headroom_allows(b8 - min8 + 1, b8));
+        assert!(vram_headroom_allows_with_reclaim(b8 / 100 * 88, b8, true));
+        assert!(!vram_headroom_allows_with_reclaim(b8 / 100 * 88 + 1, b8, true));
         // 3 GB card: floor stays at 256 MiB.
         assert_eq!(min_vram_headroom_bytes(3_072 << 20), 256 << 20);
-        // 12+ GB card: capped at 768 MiB.
+        // 16+ GB card: capped at 768 MiB.
         assert_eq!(min_vram_headroom_bytes(16_384 << 20), MIN_VRAM_HEADROOM_BYTES);
     }
 

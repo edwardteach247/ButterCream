@@ -634,6 +634,31 @@ pub fn turns_init(
 
 struct ContiguousCardSink<'a>(&'a space::ContiguousWindow);
 
+/// Pure env parser for `LARP_DIRECT_LASTING_DIFF` (default ON; `0`/`off`/`false`/`no` disables).
+#[inline]
+fn parse_direct_lasting_diff(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Burn-in kill-switch (`LARP_DIRECT_LASTING_DIFF=0`) restoring blind full
+/// `GPU_UPLOAD` ReBAR copies for `>= 8 MiB` `LASTING` `WriteBack`s on flat
+/// `LARP_FED_HEAP_DIRECT=1` (default ON).
+fn direct_lasting_diff_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_DIRECT_LASTING_DIFF").ok();
+        let on = parse_direct_lasting_diff(raw.as_deref());
+        tracing::info!(
+            on,
+            "heapfeed: lasting_diff wired into flat direct GPU_UPLOAD WriteBack (LARP_DIRECT_LASTING_DIFF=0 restores full BAR1 copy)"
+        );
+        on
+    })
+}
+
 /// Burn-in kill-switch (`LARP_CONTIGUOUS_LASTING_DIFF=0`) restoring full
 /// `whole_copy()` of `LASTING` inside `ContiguousCardSink::copy_whole_lasting`
 /// (`NS3-2.1`, default ON).
@@ -3728,6 +3753,54 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         return;
     }
+    if event == Event::WriteBack
+        && to - from >= lasting_diff::MIN_BYTES
+        && direct_lasting_diff_enabled()
+        && outside_cards_own_envelope(from, to)
+        && FRAME_HEAPS.classify_fallback_domains(from, to, event) == COPY_MASK_OTHER
+        && let Some((guard, plan)) = lasting_diff::acquire_and_diff(from, to)
+    {
+        if plan.spans.is_empty() {
+            lasting_diff::commit_plan(plan);
+            drop(guard);
+            return;
+        }
+        if lockless_direct_enabled() {
+            let my_slot = space::current_tls_epoch_slot();
+            let epoch = DIRECT_TLS_EPOCHS.guard_dekker(my_slot);
+            let fh_target = COPY_FENCES.frame_heap_fence.load(Ordering::Acquire);
+            let other_target = COPY_FENCES.other_fence.load(Ordering::Acquire);
+            if (fh_target | other_target) == 0 && !crate::queue::ahead::is_outstanding() {
+                for &(sa, sb) in &plan.spans {
+                    dispatch_direct_write(start, direct, sa, sb, event, true, false);
+                }
+                flush_wc();
+                let commit_ok = outside_cards_own_envelope(from, to);
+                drop(epoch);
+                if commit_ok {
+                    lasting_diff::commit_plan(plan);
+                } else {
+                    drop(plan);
+                    lasting_diff::invalidate_overlap(from, to);
+                }
+                drop(guard);
+                return;
+            }
+            drop(epoch);
+        }
+        written_fallback_with_diff(
+            address,
+            end,
+            len,
+            start,
+            stop,
+            direct,
+            event,
+            Some(guard),
+            Some(plan),
+        );
+        return;
+    }
     lasting_diff::invalidate_overlap(from, to);
     // Reserve `prefetchnta` for `>= 4096 B` single-pass streaming transfers;
     // use `prefetcht0` for `256..4096 B` shared frame-heap lines so reusable
@@ -3861,6 +3934,7 @@ mod lasting_diff {
         tick: u64,
         slots: [Option<Slot>; SLOTS],
         in_flight: Option<InFlight>,
+        dirty_bits: Vec<u64>,
         logged_ranges: [(usize, usize); MAX_LOGGED_RANGES],
         logged_count: usize,
     }
@@ -3871,6 +3945,7 @@ mod lasting_diff {
                 tick: 0,
                 slots: [const { None }; SLOTS],
                 in_flight: None,
+                dirty_bits: Vec::new(),
                 logged_ranges: [(0, 0); MAX_LOGGED_RANGES],
                 logged_count: 0,
             }
@@ -4344,7 +4419,6 @@ mod lasting_diff {
             return None;
         }
         let collapse_at = (len / 4) * 3;
-        let mut read_ns = 0u64;
         let mut tmp = AlignedChunk([0u8; CHUNK_BYTES]);
         let mut spans: Vec<(usize, usize)> = Vec::new();
         let mut line_updates: Vec<(usize, [u8; LINE_BYTES])> = Vec::new();
@@ -4378,7 +4452,8 @@ mod lasting_diff {
                 dirty_bytes += run_bytes;
                 if dirty_bytes > collapse_at {
                     let diff_us = t0.elapsed().as_micros() as u64;
-                    let read_us = read_ns / 1000;
+                    let cmp_us = cmp_ns / 1000;
+                    let read_us = diff_us.saturating_sub(cmp_us);
                     return Some(DiffPlan {
                         spans: vec![(from, to)],
                         full_seed: None,
@@ -4390,7 +4465,7 @@ mod lasting_diff {
                         dirty_bytes,
                         diff_us,
                         read_us,
-                        cmp_us: cmp_ns / 1000,
+                        cmp_us,
                         from,
                         to,
                         collapsed: true,
@@ -4400,11 +4475,9 @@ mod lasting_diff {
                 }
                 let run_off = (w * 64 + start_bit) * LINE_BYTES;
                 let dst = &mut tmp.0[..run_bytes];
-                let tr = std::time::Instant::now();
                 if !read_chunk(from + run_off, dst) {
                     return None;
                 }
-                read_ns = read_ns.saturating_add(tr.elapsed().as_nanos() as u64);
                 push_merged_span(&mut spans, from + run_off, from + run_off + run_bytes);
                 if line_updates.is_empty() {
                     line_updates.reserve(64);
@@ -4423,17 +4496,16 @@ mod lasting_diff {
         if rem_start < len {
             let tail_len = len - rem_start;
             let mut tail = [0u8; LINE_BYTES];
-            let tr = std::time::Instant::now();
             if !read_chunk(from + rem_start, &mut tail[..tail_len]) {
                 return None;
             }
-            read_ns = read_ns.saturating_add(tr.elapsed().as_nanos() as u64);
             let forced_tail = is_page_forced(forced_pages, rem_start / PAGE_BYTES);
             if forced_tail || &tail[..tail_len] != &shadow[rem_start..len] {
                 dirty_bytes += tail_len;
                 if dirty_bytes > collapse_at {
                     let diff_us = t0.elapsed().as_micros() as u64;
-                    let read_us = read_ns / 1000;
+                    let cmp_us = cmp_ns / 1000;
+                    let read_us = diff_us.saturating_sub(cmp_us);
                     return Some(DiffPlan {
                         spans: vec![(from, to)],
                         full_seed: None,
@@ -4445,7 +4517,7 @@ mod lasting_diff {
                         dirty_bytes,
                         diff_us,
                         read_us,
-                        cmp_us: cmp_ns / 1000,
+                        cmp_us,
                         from,
                         to,
                         collapsed: true,
@@ -4460,7 +4532,8 @@ mod lasting_diff {
 
         let sent_bytes: usize = spans.iter().map(|&(a, b)| b - a).sum();
         let diff_us = t0.elapsed().as_micros() as u64;
-        let read_us = read_ns / 1000;
+        let cmp_us = cmp_ns / 1000;
+        let read_us = diff_us.saturating_sub(cmp_us);
         Some(DiffPlan {
             spans,
             full_seed: None,
@@ -4472,7 +4545,7 @@ mod lasting_diff {
             dirty_bytes,
             diff_us,
             read_us,
-            cmp_us: cmp_ns / 1000,
+            cmp_us,
             from,
             to,
             collapsed: false,
@@ -4481,11 +4554,12 @@ mod lasting_diff {
         })
     }
 
-    pub(super) fn diff_direct_avx2(
+    pub(super) fn diff_direct_avx2_with_scratch(
         from: usize,
         to: usize,
         shadow: &[u8],
         forced_pages: &[u64],
+        dirty_bits: &mut Vec<u64>,
         read_chunk: impl FnMut(usize, &mut [u8]) -> bool,
     ) -> Option<DiffPlan> {
         let len = to.saturating_sub(from);
@@ -4493,13 +4567,18 @@ mod lasting_diff {
             return None;
         }
         let full_lines = len / LINE_BYTES;
-        let mut dirty_bits = vec![0u64; full_lines.div_ceil(64)];
+        let need_words = full_lines.div_ceil(64);
+        if dirty_bits.len() != need_words {
+            dirty_bits.resize(need_words, 0);
+        } else {
+            dirty_bits.fill(0);
+        }
         let t0 = std::time::Instant::now();
         let scan = crate::safecopy::diff_scan_avx2(
             from as *const u8,
             shadow.as_ptr(),
             full_lines,
-            &mut dirty_bits,
+            dirty_bits,
         );
         let cmp_ns = t0.elapsed().as_nanos() as u64;
         if scan != crate::safecopy::InPlace::Done {
@@ -4517,11 +4596,23 @@ mod lasting_diff {
             to,
             shadow,
             forced_pages,
-            &dirty_bits,
+            dirty_bits,
             cmp_ns,
             t0,
             read_chunk,
         )
+    }
+
+    #[cfg(test)]
+    pub(super) fn diff_direct_avx2(
+        from: usize,
+        to: usize,
+        shadow: &[u8],
+        forced_pages: &[u64],
+        read_chunk: impl FnMut(usize, &mut [u8]) -> bool,
+    ) -> Option<DiffPlan> {
+        let mut dirty_bits = Vec::new();
+        diff_direct_avx2_with_scratch(from, to, shadow, forced_pages, &mut dirty_bits, read_chunk)
     }
 
     pub(super) fn diff_against_shadow_forced(
@@ -4905,26 +4996,31 @@ mod lasting_diff {
                     if shadow_empty {
                         cache.note_range_once(from, to, "reprobe");
                         Lookup::Cold
+                    } else if has_avx2() {
+                        let mut dirty_bits = std::mem::take(&mut cache.dirty_bits);
+                        let plan = {
+                            let slot = cache.slots[slot_idx].as_ref().unwrap();
+                            diff_direct_avx2_with_scratch(
+                                from,
+                                to,
+                                &slot.shadow,
+                                &slot.forced_pages,
+                                &mut dirty_bits,
+                                read_chunk_safe,
+                            )
+                        };
+                        cache.dirty_bits = dirty_bits;
+                        Lookup::Diff(plan)
                     } else {
                         let slot = cache.slots[slot_idx].as_ref().unwrap();
-                        if has_avx2() {
-                            Lookup::Diff(diff_direct_avx2(
-                                from,
-                                to,
-                                &slot.shadow,
-                                &slot.forced_pages,
-                                read_chunk_safe,
-                            ))
-                        } else {
-                            Lookup::Diff(diff_against_shadow_forced(
-                                from,
-                                to,
-                                &slot.shadow,
-                                &slot.forced_pages,
-                                false,
-                                read_chunk_safe,
-                            ))
-                        }
+                        Lookup::Diff(diff_against_shadow_forced(
+                            from,
+                            to,
+                            &slot.shadow,
+                            &slot.forced_pages,
+                            false,
+                            read_chunk_safe,
+                        ))
                     }
                 }
             } else {
@@ -5281,10 +5377,30 @@ mod lasting_diff {
 #[cold]
 #[inline(never)]
 fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: usize, direct: usize, event: Event) {
+    written_fallback_with_diff(address, end, len, start, stop, direct, event, None, None);
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn written_fallback_with_diff(
+    address: usize,
+    end: usize,
+    len: usize,
+    start: usize,
+    stop: usize,
+    direct: usize,
+    event: Event,
+    mut lasting_guard: Option<std::sync::MutexGuard<'static, ()>>,
+    mut pending_diff: Option<lasting_diff::DiffPlan>,
+) {
     let has_direct = direct != 0;
-    let mut lasting_guard = None;
-    let mut pending_diff: Option<lasting_diff::DiffPlan> = None;
-    if !has_direct && event == Event::WriteBack && len >= lasting_diff::MIN_BYTES && stop != 0 {
+    if pending_diff.is_none()
+        && !has_direct
+        && event == Event::WriteBack
+        && len >= lasting_diff::MIN_BYTES
+        && stop != 0
+    {
         let cfrom = address.max(start);
         let cto = end.min(stop);
         // Never shadow dynamic Frame Heaps (`FH1`/`FH2`, variable `to` every frame).
@@ -7468,6 +7584,12 @@ mod tests {
         assert!(!parse_lockless_direct(Some("FALSE")));
         assert!(!parse_lockless_direct(Some(" off ")));
         assert!(!parse_lockless_direct(Some("No")));
+        assert!(parse_direct_lasting_diff(None));
+        assert!(parse_direct_lasting_diff(Some("1")));
+        assert!(!parse_direct_lasting_diff(Some("0")));
+        assert!(!parse_direct_lasting_diff(Some(" off ")));
+        assert!(!parse_direct_lasting_diff(Some("false")));
+        assert!(!parse_direct_lasting_diff(Some("No")));
     }
 
     #[test]

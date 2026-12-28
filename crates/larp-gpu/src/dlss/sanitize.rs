@@ -1,9 +1,13 @@
-//! Clean copies of the colour and the motion vectors DLSS and Ray Reconstruction
-//! read. A NaN or an infinity in either is spread by DLSS over its block and
-//! kept in its history: it shows as small black squares that fade over a few
-//! frames (near the sun, on car paint, on glass). The title's own textures are
-//! never written: a pooled float texture of the same format gets every texel of
-//! the render area, and DLSS reads that copy instead.
+//! Clean copies or zero-VRAM in-place UAV passes for the colour and the motion
+//! vectors DLSS and Ray Reconstruction read. A NaN or an infinity in either is
+//! spread by DLSS over its block and kept in its history: it shows as small
+//! black squares that fade over a few frames (near the sun, on car paint, on
+//! glass). When `LARP_DLSS_SANITIZE_IN_PLACE` is on (default; `=0` reverts to
+//! pooled copies) and the source texture supports `ALLOW_UNORDERED_ACCESS` and
+//! typed UAV load+store, sanitization runs in-place via UAV and skips stores on
+//! clean pixels (`0` bytes allocated in `Pool::Sharpen`). Otherwise a pooled
+//! float texture of the same format gets every texel of the render area, and
+//! DLSS reads that copy instead.
 //!
 //! For colour inputs, `LARP_DLSS_FIREFLY_CLAMP` (default on; `=0` reverts to
 //! legacy NaN-only zeroing) replaces non-finite RGB and isolated HDR firefly
@@ -38,8 +42,201 @@ const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOUR
 const NON_NEGATIVE: u32 = 1;
 const FIREFLY_CLAMP: u32 = 2;
 
-// Root signature is serialized on the host (`root_signature`) rather than via
-// `[RootSignature(...)]`, which Wine's `vkd3d-shader` drops.
+// Root signature is serialized on the host (`root_signature` / `inplace_root_signature`)
+// rather than via `[RootSignature(...)]`, which Wine's `vkd3d-shader` drops.
+const SOURCE_INPLACE_COLOR: &str = r#"
+cbuffer Constants : register(b0)
+{
+    uint width;
+    uint height;
+    uint flags;
+};
+RWTexture2D<float4> clean_io : register(u0);
+
+static const float HDR_CAP = 512.0;
+groupshared float3 tile[8][8];
+
+bool is_nonfinite_f32(float v)
+{
+    return (asuint(v) & 0x7f800000u) == 0x7f800000u;
+}
+
+float clean_f32(float v, bool non_negative)
+{
+    if (is_nonfinite_f32(v))
+        return 0.0;
+    return non_negative ? max(v, 0.0) : v;
+}
+
+bool is_nonfinite_rgb(float3 rgb)
+{
+    uint3 b = asuint(rgb);
+    return any((b & 0x7f800000u) == 0x7f800000u);
+}
+
+bool is_firefly_rgb(float3 rgb, float cap)
+{
+    if (is_nonfinite_rgb(rgb)) return true;
+    float mx = max(rgb.x, max(rgb.y, rgb.z));
+    float mn = max(0.0, min(rgb.x, min(rgb.y, rgb.z)));
+    if (mx > 1024.0) return true;
+    if (mx > cap && mx > mn * 8.0 + 16.0) return true;
+    return false;
+}
+
+float3 clamp_hdr(float3 rgb, float cap)
+{
+    rgb = max(rgb, 0.0.xxx);
+    float mx = max(rgb.x, max(rgb.y, rgb.z));
+    if (mx > cap)
+        rgb *= (cap / mx);
+    return rgb;
+}
+
+[numthreads(8, 8, 1)]
+void larp_dlss_sanitize_color_inplace(uint3 id : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID)
+{
+    bool in_area = id.x < width && id.y < height;
+    float4 c = float4(0.0, 0.0, 0.0, 0.0);
+    if (in_area)
+        c = clean_io[id.xy];
+    // Populate groupshared and sync uniformly before any edge early-return.
+    tile[gt.y][gt.x] = c.xyz;
+    GroupMemoryBarrierWithGroupSync();
+    if (!in_area)
+        return;
+
+    bool non_negative = (flags & 1u) != 0u;
+    bool firefly_clamp = non_negative && ((flags & 2u) != 0u);
+    if (!firefly_clamp)
+    {
+        bool dirty = is_nonfinite_rgb(c.xyz)
+            || (non_negative && any(c.xyz < 0.0.xxx))
+            || is_nonfinite_f32(c.w)
+            || (non_negative && c.w < 0.0);
+        if (!dirty)
+            return;
+        clean_io[id.xy] = float4(
+            clean_f32(c.x, non_negative),
+            clean_f32(c.y, non_negative),
+            clean_f32(c.z, non_negative),
+            clean_f32(c.w, non_negative));
+        return;
+    }
+
+    bool nonfin = is_nonfinite_rgb(c.xyz);
+    bool neg = any(c.xyz < 0.0.xxx);
+    bool over_cap = max(c.x, max(c.y, c.z)) > HDR_CAP;
+    bool a_dirty = is_nonfinite_f32(c.w) || c.w < 0.0;
+    if (!nonfin && !neg && !over_cap && !a_dirty)
+        return;
+
+    float3 rgb;
+    if (nonfin || is_firefly_rgb(c.xyz, HDR_CAP))
+    {
+        float3 sum = 0.0.xxx;
+        float cnt = 0.0;
+        float avail = 0.0;
+        int2 lp = int2(gt.xy);
+        int2 p = int2(id.xy);
+        int2 offs[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+        [unroll]
+        for (int i = 0; i < 4; ++i)
+        {
+            int2 np = lp + offs[i];
+            int2 gp = p + offs[i];
+            if (np.x >= 0 && np.x < 8 && np.y >= 0 && np.y < 8
+                && gp.x >= 0 && gp.y >= 0 && uint(gp.x) < width && uint(gp.y) < height)
+            {
+                avail += 1.0;
+                float3 n = tile[np.y][np.x];
+                if (!is_firefly_rgb(n, HDR_CAP))
+                {
+                    sum += clamp_hdr(n, HDR_CAP);
+                    cnt += 1.0;
+                }
+            }
+        }
+        if (nonfin)
+        {
+            if (cnt > 0.0)
+            {
+                rgb = sum / cnt;
+            }
+            else
+            {
+                float3 fsum = 0.0.xxx;
+                float fcnt = 0.0;
+                [unroll]
+                for (int i = 0; i < 4; ++i)
+                {
+                    int2 np = lp + offs[i];
+                    int2 gp = p + offs[i];
+                    if (np.x >= 0 && np.x < 8 && np.y >= 0 && np.y < 8
+                        && gp.x >= 0 && gp.y >= 0 && uint(gp.x) < width && uint(gp.y) < height)
+                    {
+                        float3 n = tile[np.y][np.x];
+                        if (!is_nonfinite_rgb(n))
+                        {
+                            fsum += clamp_hdr(n, HDR_CAP);
+                            fcnt += 1.0;
+                        }
+                    }
+                }
+                rgb = (fcnt > 0.0) ? (fsum / fcnt) : 0.0.xxx;
+            }
+        }
+        else if (cnt >= max(2.0, avail - 1.0))
+        {
+            rgb = sum / cnt;
+        }
+        else
+        {
+            rgb = clamp_hdr(c.xyz, HDR_CAP);
+        }
+    }
+    else
+    {
+        rgb = clamp_hdr(c.xyz, HDR_CAP);
+    }
+    clean_io[id.xy] = float4(rgb, clean_f32(c.w, true));
+}
+"#;
+
+const SOURCE_INPLACE_MV: &str = r#"
+cbuffer Constants : register(b0)
+{
+    uint width;
+    uint height;
+    uint flags;
+};
+RWTexture2D<float4> clean_io : register(u0);
+
+bool is_nonfinite_f32(float v)
+{
+    return (asuint(v) & 0x7f800000u) == 0x7f800000u;
+}
+
+float clean_mv(float v)
+{
+    return is_nonfinite_f32(v) ? 0.0 : v;
+}
+
+[numthreads(8, 8, 1)]
+void larp_dlss_sanitize_mv_inplace(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= width || id.y >= height)
+        return;
+    float4 c = clean_io[id.xy];
+    if (!is_nonfinite_f32(c.x) && !is_nonfinite_f32(c.y)
+        && !is_nonfinite_f32(c.z) && !is_nonfinite_f32(c.w))
+    {
+        return;
+    }
+    clean_io[id.xy] = float4(clean_mv(c.x), clean_mv(c.y), clean_mv(c.z), clean_mv(c.w));
+}
+"#;
+
 const SOURCE: &str = r#"
 cbuffer Constants : register(b0)
 {
@@ -171,6 +368,18 @@ static CLEANED: AtomicU64 = AtomicU64::new(0);
 static PASSED: AtomicU64 = AtomicU64::new(0);
 static BATCHED_PAIRS: AtomicU64 = AtomicU64::new(0);
 static BATCH_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static IN_PLACE_COLOR: AtomicU64 = AtomicU64::new(0);
+static IN_PLACE_VECTORS: AtomicU64 = AtomicU64::new(0);
+static COPY_FALLBACK_NO_UAV: AtomicU64 = AtomicU64::new(0);
+static COPY_FALLBACK_NO_TYPED: AtomicU64 = AtomicU64::new(0);
+static COPY_FALLBACK_DISABLED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether zero-VRAM in-place UAV sanitization is preferred when supported
+/// (`LARP_DLSS_SANITIZE_IN_PLACE=0|1`, default `1`; `=0` reverts to pooled copies).
+pub(super) fn in_place_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled_for(std::env::var("LARP_DLSS_SANITIZE_IN_PLACE").ok().as_deref()))
+}
 
 /// Whether paired Color + Vectors sanitization shares one descriptor heap,
 /// root/PSO bind, and batched pre/post barriers (`LARP_DLSS_SANITIZE_BATCH=0|1`,
@@ -267,9 +476,63 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
     crate::host::root_signature_from_params(device, &params(&ranges))
 }
 
+fn inplace_ranges() -> [D3D12_DESCRIPTOR_RANGE; 1] {
+    [D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        NumDescriptors: 1,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    }]
+}
+
+fn inplace_params(ranges: &[D3D12_DESCRIPTOR_RANGE; 1]) -> [D3D12_ROOT_PARAMETER; 2] {
+    [
+        crate::host::root_param_constants(0, CONSTANTS),
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: ranges.len() as u32,
+                    pDescriptorRanges: ranges.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ]
+}
+
+fn inplace_root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+    let ranges = inplace_ranges();
+    crate::host::root_signature_from_params(device, &inplace_params(&ranges))
+}
+
+fn uav_load_store_supported(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+    // SAFETY: plain query into a struct of its own size on a live device.
+    let ok = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&raw mut support).cast(),
+            std::mem::size_of_val(&support) as u32,
+        )
+    };
+    ok.is_ok()
+        && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
+        && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
+        && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0 != 0
+}
+
+struct InPlacePass {
+    root: ID3D12RootSignature,
+    color_pso: ID3D12PipelineState,
+    mv_pso: ID3D12PipelineState,
+}
+
 struct Pass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    inplace: Option<InPlacePass>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -277,6 +540,39 @@ unsafe impl Send for Pass {}
 unsafe impl Sync for Pass {}
 
 static MADE: OnceLock<Option<Pass>> = OnceLock::new();
+
+fn make_inplace_for_device(device: &ID3D12Device) -> Result<InPlacePass, String> {
+    let color_code = crate::host::compile(
+        SOURCE_INPLACE_COLOR,
+        s!("larp_dlss_sanitize_color_inplace"),
+        s!("cs_5_1"),
+    )
+    .map_err(|e| format!("color inplace compile: {e}"))?;
+    let mv_code = crate::host::compile(
+        SOURCE_INPLACE_MV,
+        s!("larp_dlss_sanitize_mv_inplace"),
+        s!("cs_5_1"),
+    )
+    .map_err(|e| format!("mv inplace compile: {e}"))?;
+    let root = inplace_root_signature(device).map_err(|e| format!("inplace root signature: {e}"))?;
+    let make_pso = |code: &[u8]| -> windows::core::Result<ID3D12PipelineState> {
+        // SAFETY: valid compiled bytecode and live root signature matching shader bindings.
+        unsafe {
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            };
+            device.CreateComputePipelineState::<ID3D12PipelineState>(&desc)
+        }
+    };
+    let color_pso = make_pso(&color_code).map_err(|e| format!("color inplace PSO: {e}"))?;
+    let mv_pso = make_pso(&mv_code).map_err(|e| format!("mv inplace PSO: {e}"))?;
+    Ok(InPlacePass { root, color_pso, mv_pso })
+}
 
 fn make_for_device(device: &ID3D12Device) -> Option<Pass> {
     let code = match crate::host::compile(SOURCE, s!("larp_dlss_sanitize"), s!("cs_5_1")) {
@@ -293,6 +589,16 @@ fn make_for_device(device: &ID3D12Device) -> Option<Pass> {
             return None;
         }
     };
+    let inplace = match make_inplace_for_device(device) {
+        Ok(ip) => Some(ip),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "DLSS: in-place UAV input cleaning unavailable; falling back to pooled copies"
+            );
+            None
+        }
+    };
     // SAFETY: valid compiled bytecode and live root signature matching `SOURCE`.
     let made = unsafe {
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -306,7 +612,7 @@ fn make_for_device(device: &ID3D12Device) -> Option<Pass> {
         device.CreateComputePipelineState::<ID3D12PipelineState>(&desc)
     };
     match made {
-        Ok(pso) => Some(Pass { root, pso }),
+        Ok(pso) => Some(Pass { root, pso, inplace }),
         Err(e) => {
             tracing::warn!(error = %e, "DLSS: input cleaning PSO was not made; inputs are bound as they are");
             None
@@ -518,6 +824,18 @@ fn area(render: [u32; 2], source: [u32; 2]) -> [u32; 2] {
     [render[0].min(source[0]), render[1].min(source[1])]
 }
 
+struct Inspected {
+    source: ID3D12Resource,
+    kind: Kind,
+    format: DXGI_FORMAT,
+    src_format: DXGI_FORMAT,
+    size: [u32; 2],
+    width: u32,
+    height: u32,
+    words: [u32; 3],
+    flags: D3D12_RESOURCE_FLAGS,
+}
+
 struct Prepared {
     source: ID3D12Resource,
     out: ID3D12Resource,
@@ -528,13 +846,12 @@ struct Prepared {
     words: [u32; 3],
 }
 
-fn prepare_item(
-    device: &ID3D12Device,
+fn inspect_item(
     input: *mut c_void,
     kind: Kind,
     render: [u32; 2],
     clamp: bool,
-) -> Option<Prepared> {
+) -> Option<Inspected> {
     if input.is_null() || render[0] == 0 || render[1] == 0 {
         return None;
     }
@@ -557,10 +874,316 @@ fn prepare_item(
         return None;
     };
     let size = [desc.Width as u32, desc.Height];
-    let (out, starts_common) = acquire_output(device, Key { kind, format, size })?;
     let [width, height] = area(render, size);
     let words = [width, height, flags_for(kind, clamp)];
-    Some(Prepared { source, out, starts_common, format, width, height, words })
+    Some(Inspected {
+        source,
+        kind,
+        format,
+        src_format: desc.Format,
+        size,
+        width,
+        height,
+        words,
+        flags: desc.Flags,
+    })
+}
+
+fn prepare_copy(device: &ID3D12Device, item: Inspected) -> Option<Prepared> {
+    let (out, starts_common) = acquire_output(
+        device,
+        Key { kind: item.kind, format: item.format, size: item.size },
+    )?;
+    Some(Prepared {
+        source: item.source,
+        out,
+        starts_common,
+        format: item.format,
+        width: item.width,
+        height: item.height,
+        words: item.words,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InPlaceEligibility {
+    Eligible,
+    Disabled,
+    NoPipeline,
+    NoUavFlag,
+    NoTypedLoadStore,
+}
+
+#[inline]
+const fn classify_in_place(
+    enabled: bool,
+    has_pipeline: bool,
+    has_uav_flag: bool,
+    typed_load_store: bool,
+) -> InPlaceEligibility {
+    if !enabled {
+        InPlaceEligibility::Disabled
+    } else if !has_pipeline {
+        InPlaceEligibility::NoPipeline
+    } else if !has_uav_flag {
+        InPlaceEligibility::NoUavFlag
+    } else if !typed_load_store {
+        InPlaceEligibility::NoTypedLoadStore
+    } else {
+        InPlaceEligibility::Eligible
+    }
+}
+
+fn check_in_place(device: &ID3D12Device, pass: &Pass, item: &Inspected) -> bool {
+    let enabled = in_place_enabled();
+    let has_uav = (item.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != D3D12_RESOURCE_FLAG_NONE;
+    let typed = if enabled && pass.inplace.is_some() && has_uav {
+        uav_load_store_supported(device, item.format)
+    } else {
+        false
+    };
+    match classify_in_place(enabled, pass.inplace.is_some(), has_uav, typed) {
+        InPlaceEligibility::Eligible => true,
+        InPlaceEligibility::Disabled => {
+            COPY_FALLBACK_DISABLED.fetch_add(1, Relaxed);
+            false
+        }
+        InPlaceEligibility::NoPipeline => false,
+        InPlaceEligibility::NoUavFlag => {
+            COPY_FALLBACK_NO_UAV.fetch_add(1, Relaxed);
+            false
+        }
+        InPlaceEligibility::NoTypedLoadStore => {
+            COPY_FALLBACK_NO_TYPED.fetch_add(1, Relaxed);
+            false
+        }
+    }
+}
+
+#[inline]
+fn inplace_texture_barrier(
+    res: &ID3D12Resource,
+    list_type: D3D12_COMMAND_LIST_TYPE,
+    to_uav: bool,
+) -> D3D12_TEXTURE_BARRIER {
+    let (bs, ba, bl, as_, aa, al) = if to_uav {
+        (
+            D3D12_BARRIER_SYNC_NON_PIXEL_SHADING,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+        )
+    } else {
+        (
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            D3D12_BARRIER_SYNC_NON_PIXEL_SHADING,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+        )
+    };
+    let safe = |s: D3D12_BARRIER_SYNC| {
+        D3D12_BARRIER_SYNC(crate::barriers::queue_safe_sync(s.0 as u32, list_type) as i32)
+    };
+    D3D12_TEXTURE_BARRIER {
+        SyncBefore: safe(bs),
+        SyncAfter: safe(as_),
+        AccessBefore: ba,
+        AccessAfter: aa,
+        LayoutBefore: bl,
+        LayoutAfter: al,
+        // SAFETY: borrowed COM pointer; caller keeps `res` live until fence retirement.
+        pResource: unsafe { std::mem::transmute_copy(res) },
+        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+            IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            NumMipLevels: 0,
+            FirstArraySlice: 0,
+            NumArraySlices: 0,
+            FirstPlane: 0,
+            NumPlanes: 0,
+        },
+        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+    }
+}
+
+/// Emits one fused Enhanced Barrier group for `barriers` directly on `list7`.
+#[inline]
+unsafe fn record_texture_barriers7(
+    list7: &ID3D12GraphicsCommandList7,
+    barriers: &[D3D12_TEXTURE_BARRIER],
+) {
+    if barriers.is_empty() {
+        return;
+    }
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_TEXTURE,
+        NumBarriers: barriers.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: barriers.as_ptr() },
+    };
+    // SAFETY: open command list and live resources kept by caller.
+    unsafe { list7.Barrier(&[group]) };
+}
+
+fn note_in_place(item: &Inspected) {
+    let (c, v) = match item.kind {
+        Kind::Color => (IN_PLACE_COLOR.fetch_add(1, Relaxed) + 1, IN_PLACE_VECTORS.load(Relaxed)),
+        Kind::Vectors => (IN_PLACE_COLOR.load(Relaxed), IN_PLACE_VECTORS.fetch_add(1, Relaxed) + 1),
+    };
+    let count = match item.kind {
+        Kind::Color => c,
+        Kind::Vectors => v,
+    };
+    if should_log_batch(count) {
+        tracing::info!(
+            kind = ?item.kind,
+            src_format = item.src_format.0,
+            view_format = item.format.0,
+            width = item.width,
+            height = item.height,
+            in_place_color = c,
+            in_place_vectors = v,
+            copy_no_uav = COPY_FALLBACK_NO_UAV.load(Relaxed),
+            copy_no_typed = COPY_FALLBACK_NO_TYPED.load(Relaxed),
+            copy_disabled = COPY_FALLBACK_DISABLED.load(Relaxed),
+            "DLSS: zero-VRAM in-place UAV input cleaning active (LARP_DLSS_SANITIZE_IN_PLACE=0 disables)"
+        );
+    }
+}
+
+unsafe fn write_uav_view(
+    device: &ID3D12Device,
+    cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+    step: usize,
+    slot: usize,
+    item: &Inspected,
+) {
+    let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + slot * step };
+    let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: item.format,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+        },
+    };
+    unsafe { device.CreateUnorderedAccessView(Some(&item.source), None::<&ID3D12Resource>, Some(&uav), at) };
+}
+
+fn record_in_place_pair(
+    list: &crate::host::HostList,
+    state: &mut crate::draw::State,
+    device: &ID3D12Device,
+    ip: &InPlacePass,
+    c: &Inspected,
+    v: &Inspected,
+) -> bool {
+    let Some(heap) = acquire_heap(device) else {
+        return false;
+    };
+    crate::barriers::loom_work(list);
+    list.mark_gpu_work();
+    crate::cardzones::own(list, "layer: DLSS input cleaning");
+    // SAFETY: open host list; both distinct sources are in `NON_PIXEL_SHADER_RESOURCE`,
+    // support `ALLOW_UNORDERED_ACCESS` and typed UAV load+store, and are restored to
+    // `NON_PIXEL_SHADER_RESOURCE` using fused `SYNC_COMPUTE_SHADING` Enhanced Barriers.
+    unsafe {
+        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+        write_uav_view(device, cpu, step, 0, c);
+        write_uav_view(device, cpu, step, 1, v);
+
+        let list_type = list.list7.GetType();
+        let pre = [
+            inplace_texture_barrier(&c.source, list_type, true),
+            inplace_texture_barrier(&v.source, list_type, true),
+        ];
+        let post = [
+            inplace_texture_barrier(&c.source, list_type, false),
+            inplace_texture_barrier(&v.source, list_type, false),
+        ];
+        record_texture_barriers7(&list.list7, &pre);
+
+        let raw_list = &list.list;
+        raw_list.SetDescriptorHeaps(&[Some(heap.clone())]);
+        raw_list.SetComputeRootSignature(&ip.root);
+        let gpu0 = heap.GetGPUDescriptorHandleForHeapStart();
+        let gpu1 = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0.ptr + step as u64 };
+        raw_list.SetPipelineState(&ip.color_pso);
+        raw_list.SetComputeRoot32BitConstants(0, c.words.len() as u32, c.words.as_ptr().cast(), 0);
+        raw_list.SetComputeRootDescriptorTable(1, gpu0);
+        raw_list.Dispatch(c.width.div_ceil(GROUP), c.height.div_ceil(GROUP), 1);
+        raw_list.SetPipelineState(&ip.mv_pso);
+        raw_list.SetComputeRoot32BitConstants(0, v.words.len() as u32, v.words.as_ptr().cast(), 0);
+        raw_list.SetComputeRootDescriptorTable(1, gpu1);
+        raw_list.Dispatch(v.width.div_ceil(GROUP), v.height.div_ceil(GROUP), 1);
+
+        record_texture_barriers7(&list.list7, &post);
+    }
+    state.after_foreign(list);
+    CLEANED.fetch_add(2, Relaxed);
+    note_in_place(c);
+    note_in_place(v);
+    let batched = BATCHED_PAIRS.fetch_add(1, Relaxed) + 1;
+    if should_log_batch(batched) {
+        tracing::info!(
+            dlss_sanitize_batched_pairs = batched,
+            dlss_sanitize_batch_fallbacks = BATCH_FALLBACKS.load(Relaxed),
+            "DLSS: batched Color+Vectors input cleaning active (LARP_DLSS_SANITIZE_BATCH=0 disables)"
+        );
+    }
+    list.keep(&c.source);
+    list.keep(&v.source);
+    list.keep(&heap);
+    true
+}
+
+fn record_in_place_single(
+    list: &crate::host::HostList,
+    state: &mut crate::draw::State,
+    device: &ID3D12Device,
+    ip: &InPlacePass,
+    item: &Inspected,
+) -> bool {
+    let Some(heap) = acquire_heap(device) else {
+        return false;
+    };
+    crate::barriers::loom_work(list);
+    list.mark_gpu_work();
+    crate::cardzones::own(list, "layer: DLSS input cleaning");
+    // SAFETY: open host list; `item.source` is in `NON_PIXEL_SHADER_RESOURCE`,
+    // supports `ALLOW_UNORDERED_ACCESS` and typed UAV load+store, and is restored
+    // to `NON_PIXEL_SHADER_RESOURCE` using `SYNC_COMPUTE_SHADING` Enhanced Barriers.
+    unsafe {
+        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+        write_uav_view(device, cpu, step, 0, item);
+
+        let list_type = list.list7.GetType();
+        let pre = [inplace_texture_barrier(&item.source, list_type, true)];
+        let post = [inplace_texture_barrier(&item.source, list_type, false)];
+        record_texture_barriers7(&list.list7, &pre);
+
+        let raw_list = &list.list;
+        raw_list.SetDescriptorHeaps(&[Some(heap.clone())]);
+        raw_list.SetComputeRootSignature(&ip.root);
+        raw_list.SetPipelineState(match item.kind {
+            Kind::Color => &ip.color_pso,
+            Kind::Vectors => &ip.mv_pso,
+        });
+        raw_list.SetComputeRoot32BitConstants(0, item.words.len() as u32, item.words.as_ptr().cast(), 0);
+        raw_list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
+        raw_list.Dispatch(item.width.div_ceil(GROUP), item.height.div_ceil(GROUP), 1);
+
+        record_texture_barriers7(&list.list7, &post);
+    }
+    state.after_foreign(list);
+    CLEANED.fetch_add(1, Relaxed);
+    note_in_place(item);
+    list.keep(&item.source);
+    list.keep(&heap);
+    true
 }
 
 unsafe fn write_pair_views(
@@ -590,9 +1213,12 @@ unsafe fn write_pair_views(
     unsafe { device.CreateUnorderedAccessView(Some(&item.out), None::<&ID3D12Resource>, Some(&uav), at(1)) };
 }
 
-/// Records cleaning of both `color` and `vectors` in one batched descriptor-heap
-/// switch, one root/PSO bind, and one pre/post Enhanced Barrier pair when
-/// `LARP_DLSS_SANITIZE_BATCH=1` (default ON; `=0` falls back to two single calls).
+/// Records cleaning of both `color` and `vectors`. Prefers zero-VRAM in-place
+/// UAV sanitization with one fused `SYNC_COMPUTE_SHADING` barrier pair when
+/// `LARP_DLSS_SANITIZE_IN_PLACE=1` (default) and both sources support
+/// `ALLOW_UNORDERED_ACCESS` + typed UAV load+store (returning `(None, None)` so
+/// callers bind the cleaned original resources directly). Falls back cleanly to
+/// batched pooled copies (`LARP_DLSS_SANITIZE_BATCH=1`) otherwise.
 pub(super) fn record_pair(
     list: &crate::host::HostList,
     state: &mut crate::draw::State,
@@ -619,13 +1245,29 @@ pub(super) fn record_pair(
         return (None, None);
     };
     let clamp = firefly_clamp();
-    let c = prepare_item(device, color, Kind::Color, color_render, clamp);
-    let v = prepare_item(device, vectors, Kind::Vectors, vector_render, clamp);
+    let c = inspect_item(color, Kind::Color, color_render, clamp);
+    let v = inspect_item(vectors, Kind::Vectors, vector_render, clamp);
     let (c, v) = match (c, v) {
         (Some(c), Some(v)) => (c, v),
-        (Some(item), None) => return (record_prepared(list, state, device, pass, item), None),
-        (None, Some(item)) => return (None, record_prepared(list, state, device, pass, item)),
+        (Some(item), None) => return (record_inspected(list, state, device, pass, item), None),
+        (None, Some(item)) => return (None, record_inspected(list, state, device, pass, item)),
         (None, None) => return (None, None),
+    };
+    let c_ip = check_in_place(device, pass, &c);
+    let v_ip = check_in_place(device, pass, &v);
+    if c_ip && v_ip && c.source.as_raw() != v.source.as_raw()
+        && let Some(ref ip) = pass.inplace
+        && record_in_place_pair(list, state, device, ip, &c, &v)
+    {
+        return (None, None);
+    }
+    if c_ip || v_ip {
+        let out_c = record_inspected_checked(list, state, device, pass, c, c_ip);
+        let out_v = record_inspected_checked(list, state, device, pass, v, v_ip);
+        return (out_c, out_v);
+    }
+    let (Some(c), Some(v)) = (prepare_copy(device, c), prepare_copy(device, v)) else {
+        return (None, None);
     };
     let Some(heap) = acquire_heap(device) else {
         return (None, None);
@@ -715,9 +1357,38 @@ fn record_prepared(
     Some(raw)
 }
 
-/// Records the cleaning of `input` (in `NON_PIXEL_SHADER_RESOURCE`) into a
-/// pooled copy left in `NON_PIXEL_SHADER_RESOURCE`, and returns the copy; or
-/// `None` (bind `input` as it is) for a format with no NaN, or on any failure.
+fn record_inspected_checked(
+    list: &crate::host::HostList,
+    state: &mut crate::draw::State,
+    device: &ID3D12Device,
+    pass: &Pass,
+    item: Inspected,
+    can_in_place: bool,
+) -> Option<*mut c_void> {
+    if can_in_place
+        && let Some(ref ip) = pass.inplace
+        && record_in_place_single(list, state, device, ip, &item)
+    {
+        return None;
+    }
+    let prepared = prepare_copy(device, item)?;
+    record_prepared(list, state, device, pass, prepared)
+}
+
+fn record_inspected(
+    list: &crate::host::HostList,
+    state: &mut crate::draw::State,
+    device: &ID3D12Device,
+    pass: &Pass,
+    item: Inspected,
+) -> Option<*mut c_void> {
+    let can_in_place = check_in_place(device, pass, &item);
+    record_inspected_checked(list, state, device, pass, item, can_in_place)
+}
+
+/// Records the cleaning of `input` (in `NON_PIXEL_SHADER_RESOURCE`), preferring
+/// zero-VRAM in-place UAV cleaning when eligible (returns `None` so caller binds
+/// `input` directly), or into a pooled copy left in `NON_PIXEL_SHADER_RESOURCE`.
 pub(super) fn record(
     list: &crate::host::HostList,
     state: &mut crate::draw::State,
@@ -731,8 +1402,8 @@ pub(super) fn record(
     let host = crate::host::host()?;
     let device = &host.device;
     let pass = pass(device)?;
-    let item = prepare_item(device, input, kind, render, firefly_clamp())?;
-    record_prepared(list, state, device, pass, item)
+    let item = inspect_item(input, kind, render, firefly_clamp())?;
+    record_inspected(list, state, device, pass, item)
 }
 
 #[cfg(test)]
@@ -768,18 +1439,56 @@ mod tests {
         if let Err(e) = crate::host::compile(SOURCE, s!("larp_dlss_sanitize"), s!("cs_5_1")) {
             panic!("sanitize compile failed: {e}");
         }
+        if let Err(e) = crate::host::compile(
+            SOURCE_INPLACE_COLOR,
+            s!("larp_dlss_sanitize_color_inplace"),
+            s!("cs_5_1"),
+        ) {
+            panic!("color inplace compile failed: {e}");
+        }
+        if let Err(e) = crate::host::compile(
+            SOURCE_INPLACE_MV,
+            s!("larp_dlss_sanitize_mv_inplace"),
+            s!("cs_5_1"),
+        ) {
+            panic!("mv inplace compile failed: {e}");
+        }
     }
 
     #[test]
     fn shader_avoids_sm5_isfinite_for_wine() {
-        let code: String = SOURCE
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect();
-        assert!(!code.contains("isfinite("));
-        assert!(!code.contains("isnan("));
-        assert!(!code.contains("isinf("));
-        assert!(!code.contains("[RootSignature("));
+        for (name, src) in [
+            ("copy", SOURCE),
+            ("inplace_color", SOURCE_INPLACE_COLOR),
+            ("inplace_mv", SOURCE_INPLACE_MV),
+        ] {
+            let code: String = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect();
+            assert!(!code.contains("isfinite("), "{name}");
+            assert!(!code.contains("isnan("), "{name}");
+            assert!(!code.contains("isinf("), "{name}");
+            assert!(!code.contains("[RootSignature("), "{name}");
+        }
+    }
+
+    #[test]
+    fn inplace_root_signature_and_eligibility_and_barriers() {
+        let ranges = inplace_ranges();
+        assert_eq!(ranges[0].RangeType, D3D12_DESCRIPTOR_RANGE_TYPE_UAV);
+        assert_eq!(ranges[0].NumDescriptors, 1);
+        assert_eq!(ranges[0].OffsetInDescriptorsFromTableStart, 0);
+        let params = inplace_params(&ranges);
+        assert_eq!(params.len(), 2);
+        assert_eq!(params[0].ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+        assert_eq!(params[1].ParameterType, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE);
+
+        assert_eq!(classify_in_place(true, true, true, true), InPlaceEligibility::Eligible);
+        assert_eq!(classify_in_place(false, true, true, true), InPlaceEligibility::Disabled);
+        assert_eq!(classify_in_place(true, false, true, true), InPlaceEligibility::NoPipeline);
+        assert_eq!(classify_in_place(true, true, false, true), InPlaceEligibility::NoUavFlag);
+        assert_eq!(classify_in_place(true, true, true, false), InPlaceEligibility::NoTypedLoadStore);
     }
 
     #[test]
@@ -853,6 +1562,44 @@ mod tests {
             return;
         }
         let device = device.unwrap();
-        assert!(make_for_device(&device).is_some(), "sanitize PSO");
+        let made = make_for_device(&device).expect("sanitize PSO");
+        assert!(made.inplace.is_some(), "in-place sanitize PSOs");
+        // Verify barrier helper uses SYNC_COMPUTE_SHADING on a real committed texture.
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 16,
+            Height: 16,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut tex: Option<ID3D12Resource> = None;
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut tex,
+                )
+                .unwrap();
+        }
+        let tex = tex.unwrap();
+        let pre = inplace_texture_barrier(&tex, D3D12_COMMAND_LIST_TYPE_DIRECT, true);
+        let post = inplace_texture_barrier(&tex, D3D12_COMMAND_LIST_TYPE_DIRECT, false);
+        assert_eq!(pre.SyncBefore, D3D12_BARRIER_SYNC_NON_PIXEL_SHADING);
+        assert_eq!(pre.SyncAfter, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+        assert_eq!(pre.LayoutBefore, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
+        assert_eq!(pre.LayoutAfter, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS);
+        assert_eq!(post.SyncBefore, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+        assert_eq!(post.SyncAfter, D3D12_BARRIER_SYNC_NON_PIXEL_SHADING);
+        assert_eq!(post.LayoutBefore, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS);
+        assert_eq!(post.LayoutAfter, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
     }
 }

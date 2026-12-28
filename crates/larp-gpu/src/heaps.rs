@@ -88,7 +88,9 @@ struct HeapTierConfig {
     tight_dxr_vram: bool,
     budget_mb: u64,
     card_heap_bytes: u64,
+    pinned_heap_bytes: u64,
     rt_tiles_4mb: bool,
+    rt_tile_heap_bytes: u64,
     geom_heap_bytes: u64,
     textiles_heap_bytes: u64,
     fine_textiles_heap_bytes: u64,
@@ -117,6 +119,38 @@ fn parse_env_tile_heap_mb(val: Option<&str>) -> Option<u64> {
 /// non-DXR 8 GB Pascal stays at `32 MiB`; `<= 4.5 GiB` ultra-low VRAM stays `4/4/4/8`).
 const TIGHT_DXR_VRAM_MAX_BYTES: u64 = 8_704 << 20;
 const TIGHT_DXR_TILE_HEAP: u64 = 8 << 20;
+/// On tight `<= 8.5 GiB` DXR GPUs, `CardPinned` (max common slab `DECODE_SLAB = 2 MiB`)
+/// shrinks from `16 MiB` to `4 MiB` to eliminate ~90 MiB of tail waste across `23+` heaps,
+/// and `CardTilesFixed` (`POOL_CHUNK = 256 KiB`, `BLOCK_CHUNK = 64 KiB`) shrinks from
+/// `4 MiB` to `1 MiB` to eliminate ~65-80 MiB of empty slack across `29+` RT tile heaps.
+const TIGHT_DXR_PINNED_HEAP: u64 = 4 << 20;
+const TIGHT_DXR_RT_TILE_HEAP: u64 = 1 << 20;
+
+#[inline]
+const fn pinned_heap_bytes_for(
+    tight_dxr_vram: bool,
+    card_heap_bytes: u64,
+    card_env: Option<bool>,
+) -> u64 {
+    if tight_dxr_vram && card_env.is_none() {
+        TIGHT_DXR_PINNED_HEAP
+    } else {
+        card_heap_bytes
+    }
+}
+
+#[inline]
+const fn rt_tile_heap_bytes_for(
+    tight_dxr_vram: bool,
+    card_env: Option<bool>,
+    rt_env: Option<bool>,
+) -> u64 {
+    if tight_dxr_vram && card_env.is_none() && rt_env.is_none() {
+        TIGHT_DXR_RT_TILE_HEAP
+    } else {
+        FIXED_TILE_HEAP
+    }
+}
 
 /// Pure resolver for `CardGeometry` (`4`) / `CardTexTilesBase` (`9`) / `CardTexTilesFine` (`10`) pool heap size.
 /// Defaults to `4 MiB` (`FIXED_TILE_HEAP`) on `ultra_low_vram` (`<= 4,608 MiB`) and
@@ -226,7 +260,9 @@ fn resolve_heap_tier_full(
         tight_dxr_vram,
         budget_mb: budget >> 20,
         card_heap_bytes,
+        pinned_heap_bytes: pinned_heap_bytes_for(tight_dxr_vram, card_heap_bytes, card_env),
         rt_tiles_4mb: rt_tile_heap_4mb_for(compact_tile_heaps, rt_env),
+        rt_tile_heap_bytes: rt_tile_heap_bytes_for(tight_dxr_vram, card_env, rt_env),
         geom_heap_bytes: tile_pool_heap_bytes_for(ultra_low_vram, tight_vram, card_heap_bytes, card_env, geom_env_mb),
         textiles_heap_bytes: tile_pool_heap_bytes_for(ultra_low_vram, tight_dxr_vram, card_heap_bytes, card_env, textiles_env_mb),
         fine_textiles_heap_bytes: fine_tile_pool_heap_bytes_for(budget, card_heap_bytes, textiles_env_mb),
@@ -252,6 +288,14 @@ fn resolve_heap_tier(
     resolve_heap_tier_ex(figures, card_env, rt_env, None, None)
 }
 
+#[inline]
+const fn should_latch_heap_tier(host_ready: bool, figures: Option<crate::cardmem::Figures>) -> bool {
+    match figures {
+        Some(f) => host_ready && f.budget > 0,
+        None => false,
+    }
+}
+
 fn heap_tier() -> HeapTierConfig {
     static CONFIG: OnceLock<HeapTierConfig> = OnceLock::new();
     if let Some(&cfg) = CONFIG.get() {
@@ -259,11 +303,11 @@ fn heap_tier() -> HeapTierConfig {
     }
     let cached = crate::cardmem::cached_figures();
     let host_ready = crate::host::host_if_initialized().is_some();
-    if cached.is_none() && !host_ready {
+    if !host_ready {
         // Avoid spinning up D3D12 (or latching a pre-host fallback) in unit
         // tests or early calls before `Host` finishes initializing.
         return resolve_heap_tier_ex(
-            None,
+            cached,
             card_heap_env_override(),
             rt_tiles_4mb_env_override(),
             geom_heap_env_override(),
@@ -272,6 +316,19 @@ fn heap_tier() -> HeapTierConfig {
     }
     let figures = cached.or_else(crate::cardmem::figures);
     let dxr_capable = crate::rt::expected_on();
+    if !should_latch_heap_tier(host_ready, figures) {
+        // Single-flight `cardmem::look_full()` (`LOOK_QUERY_IN_FLIGHT`) can return
+        // `None` on frame 0 before `LOOK.figures` populates; never latch
+        // `budget_mb=0` (`32 MiB` heaps, `tight_vram=false`, `tight_dxr_vram=false`).
+        return resolve_heap_tier_full(
+            figures,
+            card_heap_env_override(),
+            rt_tiles_4mb_env_override(),
+            geom_heap_env_override(),
+            textiles_heap_env_override(),
+            dxr_capable,
+        );
+    }
     *CONFIG.get_or_init(|| {
         let cfg = resolve_heap_tier_full(
             figures,
@@ -288,7 +345,7 @@ fn heap_tier() -> HeapTierConfig {
             || cfg.textiles_heap_bytes != HEAP_SMALL
         {
             let rt_tile_heap_mb = if cfg.rt_tiles_4mb {
-                FIXED_TILE_HEAP >> 20
+                cfg.rt_tile_heap_bytes >> 20
             } else {
                 cfg.card_heap_bytes >> 20
             };
@@ -296,12 +353,14 @@ fn heap_tier() -> HeapTierConfig {
                 ultra_low_vram = cfg.ultra_low_vram,
                 budget_mb = cfg.budget_mb,
                 card_heap_mb = cfg.card_heap_bytes >> 20,
+                pinned_heap_mb = cfg.pinned_heap_bytes >> 20,
                 rt_tile_heap_mb,
                 geom_heap_mb = cfg.geom_heap_bytes >> 20,
                 textiles_heap_mb = cfg.textiles_heap_bytes >> 20,
-                "heaps: ultra_low_vram={} card_heap_mb={} rt_tile_heap_mb={} geom_heap_mb={} textiles_heap_mb={}",
+                "heaps: ultra_low_vram={} card_heap_mb={} pinned_heap_mb={} rt_tile_heap_mb={} geom_heap_mb={} textiles_heap_mb={}",
                 cfg.ultra_low_vram,
                 cfg.card_heap_bytes >> 20,
+                cfg.pinned_heap_bytes >> 20,
                 rt_tile_heap_mb,
                 cfg.geom_heap_bytes >> 20,
                 cfg.textiles_heap_bytes >> 20,
@@ -403,6 +462,30 @@ const fn heap_size_for_tier_ex(
 }
 
 #[inline]
+const fn heap_size_for_tier_v2(
+    kind: usize,
+    card_heap_bytes: u64,
+    pinned_heap_bytes: u64,
+    rt_tile_heap_bytes: u64,
+    textiles_follow_card: bool,
+    geom_heap_bytes: u64,
+    textiles_heap_bytes: u64,
+    fine_textiles_heap_bytes: u64,
+) -> u64 {
+    match kind {
+        1 => HEAP_UPLOAD,
+        8 => rt_tile_heap_bytes,
+        4 => geom_heap_bytes,
+        6 => pinned_heap_bytes,
+        0 | 5 | 7 => card_heap_bytes,
+        9 if textiles_follow_card => textiles_heap_bytes,
+        10 if textiles_follow_card => fine_textiles_heap_bytes,
+        _ => HEAP_SMALL,
+    }
+}
+
+#[cfg(test)]
+#[inline]
 const fn heap_size_for_tier_full(
     kind: usize,
     card_heap_bytes: u64,
@@ -411,15 +494,16 @@ const fn heap_size_for_tier_full(
     textiles_heap_bytes: u64,
     fine_textiles_heap_bytes: u64,
 ) -> u64 {
-    match kind {
-        1 => HEAP_UPLOAD,
-        8 => FIXED_TILE_HEAP,
-        4 => geom_heap_bytes,
-        0 | 5 | 6 | 7 => card_heap_bytes,
-        9 if textiles_follow_card => textiles_heap_bytes,
-        10 if textiles_follow_card => fine_textiles_heap_bytes,
-        _ => HEAP_SMALL,
-    }
+    heap_size_for_tier_v2(
+        kind,
+        card_heap_bytes,
+        card_heap_bytes,
+        FIXED_TILE_HEAP,
+        textiles_follow_card,
+        geom_heap_bytes,
+        textiles_heap_bytes,
+        fine_textiles_heap_bytes,
+    )
 }
 
 #[cfg(test)]
@@ -580,9 +664,11 @@ pub(crate) fn heap_size(kind: Kind) -> u64 {
 #[inline]
 fn heap_size_idx(kind: usize) -> u64 {
     let tier = heap_tier();
-    heap_size_for_tier_full(
+    heap_size_for_tier_v2(
         kind,
         tier.card_heap_bytes,
+        tier.pinned_heap_bytes,
+        tier.rt_tile_heap_bytes,
         textiles_follow_card_enabled(),
         tier.geom_heap_bytes,
         tier.textiles_heap_bytes,
@@ -1258,11 +1344,44 @@ fn pool_needs_warm(pool: &Pool, kind: Kind, hs: u64, target_spares: usize) -> bo
     max_active_free < warm_threshold(kind)
 }
 
+/// Reserve at least 64 MiB below hard DXGI budget before retaining the single
+/// empty `CardTransient` spare (`16 MiB` on `<= 8.5 GiB` DXR GPUs), avoiding
+/// repeated `19..52 ms` `CreateHeap(16 MiB)` stalls when `used` hovers at
+/// `92..105%` of `target` while still staying safely below budget.
+const CARD_TRANSIENT_SPARE_HEADROOM_BYTES: u64 = 64 << 20;
+
+#[inline]
+const fn card_transient_has_headroom_for(used: u64, hs: u64, budget: u64) -> bool {
+    budget > 0 && used.saturating_add(hs).saturating_add(CARD_TRANSIENT_SPARE_HEADROOM_BYTES) <= budget
+}
+
 #[inline]
 fn card_transient_has_headroom(hs: u64) -> bool {
-    const HEADROOM: u64 = 256 << 20;
     crate::cardmem::cached_figures()
-        .is_some_and(|f| f.used.saturating_add(hs).saturating_add(HEADROOM) <= f.budget)
+        .is_some_and(|f| card_transient_has_headroom_for(f.used, hs, f.budget))
+}
+
+#[inline]
+const fn card_pressure_for(
+    kind: usize,
+    urgent_trim: bool,
+    low_vram: bool,
+    over_target: bool,
+    settling: bool,
+    used_ge_92: bool,
+    transient_headroom: bool,
+) -> bool {
+    if !is_card_idx(kind) || !(urgent_trim || low_vram || over_target || settling || used_ge_92) {
+        return false;
+    }
+    if kind == Kind::CardTransient as usize {
+        // `cardmem::low_vram()` is a static `< 10 GiB` tier flag, so gate the single
+        // `CardTransient` spare on live headroom (`>= 64 MiB` below DXGI budget),
+        // `urgent_trim`, and `settling` rather than disabling it permanently on 8 GB GPUs.
+        urgent_trim || settling || !transient_headroom
+    } else {
+        true
+    }
 }
 
 fn start_retirer() {
@@ -1374,16 +1493,15 @@ fn start_warmer() {
                         Some(g)
                     };
                     loop {
-                        let card_pressure = if kind == Kind::CardTransient {
-                            crate::cardmem::low_vram()
-                                || crate::cardmem::settling()
-                                || (crate::cardmem::over_target() && !card_transient_has_headroom(hs))
-                        } else {
-                            kind.is_card()
-                                && (crate::cardmem::low_vram()
-                                    || crate::cardmem::over_target()
-                                    || crate::cardmem::settling())
-                        };
+                        let card_pressure = card_pressure_for(
+                            idx,
+                            false,
+                            crate::cardmem::low_vram(),
+                            crate::cardmem::over_target(),
+                            crate::cardmem::settling(),
+                            false,
+                            kind == Kind::CardTransient && card_transient_has_headroom(hs),
+                        );
                         let tight = tight_card_vram(idx);
                         let target_spares = effective_pc_spare_cap(
                             idx,
@@ -1500,17 +1618,15 @@ fn request_warm(kind: Kind) {
     }
     if kind.is_card() {
         let hs = heap_size(kind);
-        let blocked = if kind == Kind::CardTransient {
-            crate::cardmem::low_vram()
-                || crate::cardmem::settling()
-                || (crate::cardmem::over_target() && !card_transient_has_headroom(hs))
-                || !crate::cardmem::may_grow(hs)
-        } else {
-            crate::cardmem::low_vram()
-                || crate::cardmem::over_target()
-                || crate::cardmem::settling()
-                || !crate::cardmem::may_grow(hs)
-        };
+        let blocked = card_pressure_for(
+            kind as usize,
+            false,
+            crate::cardmem::low_vram(),
+            crate::cardmem::over_target(),
+            crate::cardmem::settling(),
+            false,
+            kind == Kind::CardTransient && card_transient_has_headroom(hs),
+        ) || !crate::cardmem::may_grow(hs);
         if blocked {
             return;
         }
@@ -1841,11 +1957,15 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         // so burst release waves reuse heaps instead of triggering 45 ms
         // `CreateHeap` driver locks on the next frame.
         let card_over_target = crate::cardmem::over_target();
-        let card_pressure = is_card_idx(kind)
-            && (crate::cardmem::low_vram()
-                || card_over_target
-                || crate::cardmem::settling()
-                || crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 92));
+        let card_pressure = card_pressure_for(
+            kind,
+            false,
+            crate::cardmem::low_vram(),
+            card_over_target,
+            crate::cardmem::settling(),
+            crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 92),
+            kind == Kind::CardTransient as usize && card_transient_has_headroom(hs),
+        );
         let pc_limit = if is_card_idx(kind) { 1 } else { pc_spare_limit() };
         let pc_pressure = !is_card_idx(kind) && (pc_limit == 0 || (card_over_target && matches!(kind, 2 | 3)));
         let tight = tight_card_vram(kind);
@@ -1920,12 +2040,15 @@ pub(crate) fn trim_idle(now: u64) {
     );
     for kind in 0..KINDS {
         let hs = heap_size_idx(kind);
-        let card_pressure = is_card_idx(kind)
-            && (urgent_trim
-                || crate::cardmem::low_vram()
-                || card_over_target
-                || crate::cardmem::settling()
-                || crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 92));
+        let card_pressure = card_pressure_for(
+            kind,
+            urgent_trim,
+            crate::cardmem::low_vram(),
+            card_over_target,
+            crate::cardmem::settling(),
+            crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 92),
+            kind == Kind::CardTransient as usize && card_transient_has_headroom(hs),
+        );
         let pc_pressure = !is_card_idx(kind) && (pc_limit == 0 || (card_over_target && matches!(kind, 2 | 3)));
         let tight = tight_card_vram(kind);
         let calm = !card_pressure && !tight && calm_card_vram(kind);
@@ -2599,7 +2722,7 @@ pub(crate) fn buffer(
         kind,
         pool,
         len,
-        rt_small_heaps_enabled(),
+        rt_small_heaps_enabled() && len <= max_tile_chunk_bytes(Kind::CardTilesFixed),
         |k| take(device, k, len),
     )?;
     let initial_state = placed_buffer_initial_state(used_kind, state);
@@ -2659,7 +2782,7 @@ pub(crate) fn buffer_enhanced(
         kind,
         pool,
         len,
-        rt_small_heaps_enabled(),
+        rt_small_heaps_enabled() && len <= max_tile_chunk_bytes(Kind::CardTilesFixed),
         |k| take(device, k, len),
     )?;
     let desc = D3D12_RESOURCE_DESC1 {
@@ -3048,6 +3171,11 @@ mod tests {
         }
         assert_eq!(resolve_heap_tier(None, None, None).card_heap_bytes, 32 << 20);
         assert!(!resolve_heap_tier(None, None, None).rt_tiles_4mb);
+        assert!(!super::should_latch_heap_tier(false, None));
+        assert!(!super::should_latch_heap_tier(false, Some(fig(7_123))));
+        assert!(!super::should_latch_heap_tier(true, None));
+        assert!(!super::should_latch_heap_tier(true, Some(fig(0))));
+        assert!(super::should_latch_heap_tier(true, Some(fig(7_123))));
 
         // Verify per-kind sizing: only Card* shrink; Upload stays 64 MiB, ReadBack/Shared stay 32 MiB,
         // CardTilesFixed stays 4 MiB, and every card pool remains a multiple of 4 MiB.
@@ -3164,18 +3292,55 @@ mod tests {
         assert!(!rtx_8g.ultra_low_vram);
         assert!(rtx_8g.tight_dxr_vram);
         assert_eq!(rtx_8g.card_heap_bytes, 16 << 20);
+        assert_eq!(rtx_8g.pinned_heap_bytes, 4 << 20);
         assert_eq!(rtx_8g.geom_heap_bytes, 8 << 20);
         assert_eq!(rtx_8g.textiles_heap_bytes, 8 << 20);
+        assert_eq!(rtx_8g.rt_tile_heap_bytes, 1 << 20);
         assert!(rtx_8g.rt_tiles_4mb);
+        assert_eq!(
+            heap_size_for_tier_v2(
+                Kind::CardPinned as usize,
+                rtx_8g.card_heap_bytes,
+                rtx_8g.pinned_heap_bytes,
+                rtx_8g.rt_tile_heap_bytes,
+                true,
+                rtx_8g.geom_heap_bytes,
+                rtx_8g.textiles_heap_bytes,
+                rtx_8g.fine_textiles_heap_bytes,
+            ),
+            4 << 20
+        );
+        assert_eq!(
+            heap_size_for_tier_v2(
+                Kind::CardTilesFixed as usize,
+                rtx_8g.card_heap_bytes,
+                rtx_8g.pinned_heap_bytes,
+                rtx_8g.rt_tile_heap_bytes,
+                true,
+                rtx_8g.geom_heap_bytes,
+                rtx_8g.textiles_heap_bytes,
+                rtx_8g.fine_textiles_heap_bytes,
+            ),
+            1 << 20
+        );
         let rtx_8g_off = resolve_heap_tier_full(Some(fig(7_380)), Some(false), Some(false), None, None, true);
         assert_eq!(rtx_8g_off.card_heap_bytes, 32 << 20);
+        assert_eq!(rtx_8g_off.pinned_heap_bytes, 32 << 20);
         assert_eq!(rtx_8g_off.geom_heap_bytes, 32 << 20);
+        assert_eq!(rtx_8g_off.rt_tile_heap_bytes, 4 << 20);
         assert!(!rtx_8g_off.rt_tiles_4mb);
+        let rtx_8g_rt_explicit = resolve_heap_tier_full(Some(fig(7_380)), None, Some(true), None, None, true);
+        assert_eq!(rtx_8g_rt_explicit.rt_tile_heap_bytes, 4 << 20);
         let rtx_12g = resolve_heap_tier_full(Some(fig(11_264)), None, None, None, None, true);
         assert!(!rtx_12g.tight_dxr_vram);
         assert_eq!(rtx_12g.card_heap_bytes, 32 << 20);
+        assert_eq!(rtx_12g.pinned_heap_bytes, 32 << 20);
         assert_eq!(rtx_12g.geom_heap_bytes, 32 << 20);
+        assert_eq!(rtx_12g.rt_tile_heap_bytes, 4 << 20);
         assert!(!rtx_12g.rt_tiles_4mb);
+        let ulv_check = resolve_heap_tier_full(Some(fig(2_494)), None, None, None, None, false);
+        assert_eq!(ulv_check.pinned_heap_bytes, 8 << 20);
+        assert_eq!(ulv_check.rt_tile_heap_bytes, 4 << 20);
         assert_eq!(heap_size(Kind::Upload), 64 << 20);
         assert!(warm_threshold(Kind::Upload) > MOST);
         assert_eq!(warm_threshold(Kind::CardGeometry), 24 << 20);
@@ -3248,6 +3413,24 @@ mod tests {
         assert!(!calm_card_vram_for(Kind::CardPinned as usize, true, Some(50)));
         assert!(!calm_card_vram_for(Kind::CardPinned as usize, false, None));
         assert!(!calm_card_vram_for(Kind::Upload as usize, false, Some(50)));
+
+        // `CardTransient` retains its single spare while >= 64 MiB below hard DXGI budget
+        // (even on `< 10 GiB` `low_vram()` hardware) unless urgent_trim or settling is active;
+        // other card pools stay strict.
+        let hs = 16 << 20;
+        let budget = 6_915 << 20;
+        assert!(!card_transient_has_headroom_for(budget, hs, 0));
+        assert!(card_transient_has_headroom_for(6_653 << 20, hs, budget));
+        assert!(card_transient_has_headroom_for(budget - hs - (64 << 20), hs, budget));
+        assert!(!card_transient_has_headroom_for(budget - hs - (64 << 20) + 1, hs, budget));
+        assert!(!card_pressure_for(Kind::CardTransient as usize, false, false, true, false, true, true));
+        assert!(!card_pressure_for(Kind::CardTransient as usize, false, true, true, false, true, true));
+        assert!(card_pressure_for(Kind::CardTransient as usize, false, false, true, false, true, false));
+        assert!(card_pressure_for(Kind::CardTransient as usize, true, false, false, false, false, true));
+        assert!(card_pressure_for(Kind::CardTransient as usize, false, false, false, true, false, true));
+        assert!(card_pressure_for(Kind::Card as usize, false, false, true, false, false, true));
+        assert!(card_pressure_for(Kind::CardGeometry as usize, false, false, false, false, true, true));
+        assert!(!card_pressure_for(Kind::Upload as usize, true, true, true, true, true, false));
     }
 
     #[test]

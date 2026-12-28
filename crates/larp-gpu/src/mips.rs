@@ -4016,7 +4016,6 @@ fn select_thin_heaps(
     rejected
 }
 
-#[inline]
 /// `true` iff `Store` holds the final strong reference to `hosted` so removing
 /// it from `by_name` actually retires the texture (unlike `rel_over`, where
 /// `r.shown` and `texevents::REGISTRY` still hold live refs on 100% of calls).

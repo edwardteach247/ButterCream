@@ -728,9 +728,40 @@ pub(crate) fn maybe_log_contig_stage0(win: &ContiguousWindow, turns_snapshots: u
 /// wires into `whole_lasting_copy`).
 pub(crate) const CONTIGUOUS_AUTO_MAX_VRAM_BYTES: u64 = 10 << 30;
 
+/// Streams a contiguous run of 64-byte `lasting_diff` lines into a 32-byte-aligned
+/// write-combined destination via AVX2 non-temporal stores (`vmovntdq`).
+///
+/// # Safety
+/// `dst_run` must be 32-byte aligned, valid for writes across
+/// `line_updates.len() * 64` bytes, and must not alias `line_updates`. Caller
+/// must ensure AVX2 is supported and issue one trailing `_mm_sfence()` after
+/// completing the diff payload.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn stream_line_run_avx2(dst_run: *mut u8, line_updates: &[(usize, [u8; 64])]) {
+    use std::arch::x86_64::{_mm256_loadu_si256, _mm256_stream_si256};
+    debug_assert_eq!((dst_run as usize) & 31, 0);
+    for (k, (_, line)) in line_updates.iter().enumerate() {
+        let src = line.as_ptr();
+        // SAFETY: caller guarantees `dst_run` is 32-byte aligned and writable for
+        // `line_updates.len() * 64` non-overlapping bytes; adding `k * 64` and `32`
+        // preserves 32-byte alignment for both `vmovntdq` halves.
+        unsafe {
+            let dst = dst_run.add(k * 64);
+            let lo = _mm256_loadu_si256(src.cast());
+            let hi = _mm256_loadu_si256(src.add(32).cast());
+            _mm256_stream_si256(dst.cast(), lo);
+            _mm256_stream_si256(dst.add(32).cast(), hi);
+        }
+    }
+}
+
 /// Writes sorted `lasting_diff` 64-byte `line_updates` (coalescing contiguous
-/// runs to avoid redundant per-line overhead) and optional `tail_update` into
-/// `dst_base[..max_len]` without issuing per-span `_mm_sfence()` (`NS3-2.1`).
+/// runs and using AVX2 non-temporal `vmovntdq` stores on 32-byte-aligned WC
+/// destinations) and optional `tail_update` into `dst_base[..max_len]` without
+/// issuing per-span `_mm_sfence()` (`NS3-2.1`). Callers targeting WC/ReBAR
+/// memory must emit one single trailing `_mm_sfence()` after this returns (see
+/// [`ContiguousWindow::whole_lasting_copy_diff_payload`]).
 ///
 /// # Safety
 /// `dst_base` must be valid for writes across `0..max_len` and must not alias
@@ -741,6 +772,8 @@ pub(crate) unsafe fn write_diff_payload_to_wc(
     line_updates: &[(usize, [u8; 64])],
     tail_update: Option<&(usize, Vec<u8>)>,
 ) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2_nt = std::is_x86_feature_detected!("avx2");
     let mut copied = 0usize;
     let mut i = 0usize;
     while i < line_updates.len() {
@@ -760,14 +793,28 @@ pub(crate) unsafe fn write_diff_payload_to_wc(
         if start_off + run_bytes <= max_len {
             // SAFETY: caller guarantees `dst_base[0..max_len]` is writable and disjoint.
             unsafe {
-                let mut k = 0usize;
-                while k < run_lines {
-                    std::ptr::copy_nonoverlapping(
-                        line_updates[i + k].1.as_ptr(),
-                        dst_base.add(start_off + k * 64),
-                        64,
-                    );
-                    k += 1;
+                let dst_run = dst_base.add(start_off);
+                #[cfg(target_arch = "x86_64")]
+                let streamed = if use_avx2_nt && ((dst_run as usize) & 31) == 0 {
+                    // SAFETY: `dst_run` is 32-byte aligned, writable for `run_bytes`,
+                    // disjoint from `line_updates`, and AVX2 support was verified above.
+                    stream_line_run_avx2(dst_run, &line_updates[i..j]);
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let streamed = false;
+                if !streamed {
+                    let mut k = 0usize;
+                    while k < run_lines {
+                        std::ptr::copy_nonoverlapping(
+                            line_updates[i + k].1.as_ptr(),
+                            dst_run.add(k * 64),
+                            64,
+                        );
+                        k += 1;
+                    }
                 }
             }
             copied = copied.saturating_add(run_bytes);
@@ -2863,5 +2910,78 @@ mod tests {
         writer.join().unwrap();
         assert_eq!(total, 64 * 2 * G, "zero extra bytes under concurrent unrelated clwb storm");
         assert_eq!(split.retries(), 0, "zero retries under concurrent unrelated clwb storm");
+    }
+
+    #[test]
+    fn write_diff_payload_to_wc_avx2_nt_matches_reference_multi_run() {
+        #[repr(align(64))]
+        struct Aligned([u8; 2048]);
+
+        let make_line = |tag: u8| -> [u8; 64] {
+            let mut line = [0u8; 64];
+            for (i, b) in line.iter_mut().enumerate() {
+                *b = tag.wrapping_mul(37).wrapping_add(i as u8);
+            }
+            line
+        };
+
+        let max_len = 1408usize;
+        let line_updates = vec![
+            (0usize, make_line(1)),
+            (64usize, make_line(2)),
+            (128usize, make_line(3)),
+            (192usize, make_line(4)),
+            (512usize, make_line(5)),
+            (1024usize, make_line(6)),
+            (1088usize, make_line(7)),
+            (1152usize, make_line(8)),
+            // Beyond `max_len`: must stop cleanly without writing out of bounds.
+            (max_len, make_line(9)),
+        ];
+        let tail = (1280usize, (0u8..13).map(|b| 0xC0u8.wrapping_add(b)).collect::<Vec<u8>>());
+
+        let mut expected = vec![0xA5u8; 2048];
+        for (off, line) in &line_updates {
+            if *off < max_len {
+                expected[*off..*off + 64].copy_from_slice(line);
+            }
+        }
+        expected[tail.0..tail.0 + tail.1.len()].copy_from_slice(&tail.1);
+
+        // 1. 64B-aligned destination exercises AVX2 `vmovntdq` path on x86-64.
+        let mut dst = Box::new(Aligned([0xA5u8; 2048]));
+        assert_eq!((dst.0.as_ptr() as usize) & 63, 0);
+        // SAFETY: `dst` is 64B-aligned, writable across `max_len`, and disjoint.
+        let copied = unsafe {
+            let n = write_diff_payload_to_wc(
+                dst.0.as_mut_ptr(),
+                max_len,
+                &line_updates,
+                Some(&tail),
+            );
+            #[cfg(target_arch = "x86_64")]
+            std::arch::x86_64::_mm_sfence();
+            n
+        };
+        assert_eq!(copied, 8 * 64 + 13);
+        assert_eq!(&dst.0[..], &expected[..]);
+
+        // 2. Misaligned destination (`+16 B`) must safely fall back to scalar copy.
+        let mut unaligned = Box::new(Aligned([0x5Au8; 2048]));
+        let small = vec![(0usize, make_line(11)), (64usize, make_line(12))];
+        let mut unaligned_expected = vec![0x5Au8; 2048];
+        unaligned_expected[16..80].copy_from_slice(&small[0].1);
+        unaligned_expected[80..144].copy_from_slice(&small[1].1);
+        // SAFETY: valid writable non-overlapping slice within `unaligned`.
+        let copied_fallback = unsafe {
+            write_diff_payload_to_wc(
+                unaligned.0.as_mut_ptr().add(16),
+                256,
+                &small,
+                None,
+            )
+        };
+        assert_eq!(copied_fallback, 128);
+        assert_eq!(&unaligned.0[..], &unaligned_expected[..]);
     }
 }

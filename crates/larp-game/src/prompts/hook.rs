@@ -317,10 +317,16 @@ fn notify_if_changed(before: Style, after: Style, reason: &'static str) {
 /// connect/disconnect). Takes effect immediately on screen when [`PromptMode::Auto`]
 /// is active; ignored while a fixed `LARP_PROMPTS` override is active.
 pub fn set_auto_style(style: Style) {
+    set_auto_style_with_reason(style, "controller hotplug");
+}
+
+/// Same as [`set_auto_style`], recording the specific transition `reason`
+/// (for example `"kb_mouse"`, `"pad_input"`, or `"hotplug"`).
+pub fn set_auto_style_with_reason(style: Style, reason: &'static str) {
     let before = active_style();
     AUTO_STYLE.store(style as u8, Ordering::Release);
     let after = active_style();
-    notify_if_changed(before, after, "controller hotplug");
+    notify_if_changed(before, after, reason);
 }
 
 /// Switches the prompt mode (`Auto` or `Fixed(style)`) live at runtime.

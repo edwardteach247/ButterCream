@@ -736,11 +736,16 @@ const SOURCE: &str = r#"
 // Stencil-aware place/gather root signature (`t1`: scene stencil SRV).
 // Adapted from `ReTerryDavis/ReVIctory` (`cac3d3c`, GPL-3.0).
 #define RS_STENCIL "RootConstants(num32BitConstants=21, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(SRV(t1, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+// Half-resolution AO prepass (`t0`: depth SRV, `u3`: packed half-res `(open, z)`).
+#define RS_AO_HALF "RootConstants(num32BitConstants=21, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), UAV(u3)"
+// `raise` root signature adding the packed half-res AO buffer (`u3`).
+#define RS_RAISE "RootConstants(num32BitConstants=21, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
 #define PX 160
 #define PY 90
+#define POINT_Z_OFF (PX * PY * 3)
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
@@ -1134,6 +1139,7 @@ void gather(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
         points[at0] = float4(red / whole - light.r * toward, light.r);
         points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
         points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+        points[POINT_Z_OFF + safe_at.y * PX + safe_at.x] = float4(p.z, 0.0, 0.0, 0.0);
     }
 }
 #endif
@@ -1234,6 +1240,7 @@ void gather_stencil(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadI
         points[at0] = float4(red / whole - light.r * toward, light.r);
         points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
         points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+        points[POINT_Z_OFF + safe_at.y * PX + safe_at.x] = float4(p.z, 0.0, 0.0, 0.0);
     }
 }
 #endif
@@ -1546,8 +1553,66 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#ifdef AO_HALF
+RWStructuredBuffer<uint> ao_half : register(u3);
+// Half-resolution (`ceil(W/2) x ceil(H/2)`) ambient-occlusion prepass:
+// runs 8 golden-angle spiral depth taps at 1/4 the pixel count (6x fewer
+// depth reads than full-res 12-tap AO on 14.7 MB 1440p depth buffers),
+// packing `(open, view_z)` as two f16s for bilateral upsampling in `raise`.
+[RootSignature(RS_AO_HALF)]
+[numthreads(8, 8, 1)]
+void ao_half_pass(uint3 at : SV_DispatchThreadID) {
+    uint half_w = (width + 1u) >> 1;
+    uint half_h = (height + 1u) >> 1;
+    if (at.x >= half_w || at.y >= half_h) return;
+    float2 size = float2(width, height);
+    int2 max_p = int2(width - 1, height - 1);
+    int2 p = min(int2(at.xy) * 2, max_p);
+    float d_raw = depth.Load(int3(p, 0));
+    if (!ok1(d_raw) || d_raw <= 0.0) {
+        ao_half[at.y * half_w + at.x] = f32tof16(1.0) | (f32tof16(1000.0) << 16);
+        return;
+    }
+    float2 inv_size = 1.0 / size;
+    float tan_x = tan_y * size.x * inv_size.y;
+    float z_raw = min(near / max(d_raw, 1e-7), 1000.0);
+    float2 ndc_p = (float2(p) + 0.5) * inv_size * 2.0 - 1.0;
+    float3 c = float3(ndc_p.x * tan_x * z_raw, -ndc_p.y * tan_y * z_raw, z_raw);
+    float open = 1.0;
+    if (strength > 0.0 && c.z < 400.0) {
+        float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
+        if (px >= 1.5) {
+            float3 l = seen_fast(p + int2(-1, 0), max_p, inv_size, tan_x), r = seen_fast(p + int2(1, 0), max_p, inv_size, tan_x);
+            float3 u = seen_fast(p + int2(0, -1), max_p, inv_size, tan_x), d = seen_fast(p + int2(0, 1), max_p, inv_size, tan_x);
+            float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
+            float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
+            float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
+            if (dot(n, c) > 0.0) n = -n;
+            float noise = frac(52.9829189 * frac(dot(float2(at.xy), float2(0.06711056, 0.00583715))));
+            float sum = 0.0;
+            const int N = 8;
+            float inv_r2 = 1.0 / (radius * radius);
+            float bias = 0.004 * c.z + 0.005;
+            float a0 = noise * 6.2831853;
+            float2 dir = float2(cos(a0), sin(a0));
+            for (int i = 0; i < N; i++) {
+                float2 o = dir * (sqrt((i + 0.5) / N) * px);
+                float3 v = seen_fast(p + int2(round(o)), max_p, inv_size, tan_x) - c;
+                float vv = dot(v, v);
+                float over = dot(v, n) - bias;
+                sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_r2);
+                dir = float2(dir.x * CA - dir.y * SA, dir.x * SA + dir.y * CA);
+            }
+            open = saturate(1.0 - strength * 2.0 * sum / N);
+        }
+    }
+    ao_half[at.y * half_w + at.x] = f32tof16(open) | (f32tof16(min(c.z, 65000.0)) << 16);
+}
+#endif
+
 #ifdef RAISE
 RWTexture2D<uint> light : register(u0);
+RWStructuredBuffer<uint> ao_half : register(u3);
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
 }
@@ -1560,16 +1625,29 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
-[RootSignature(RS)]
+groupshared float raise_tile_d[10][10];
+[RootSignature(RS_RAISE)]
 [numthreads(8, 8, 1)]
-void raise(uint3 at : SV_DispatchThreadID) {
+void raise(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     float2 size = float2(width, height);
-    if (at.x >= width || at.y >= height) return;
     int2 max_p = int2(width - 1, height - 1);
+    // Cooperatively load an 8x8 + 1px-halo depth tile into LDS BEFORE any early return
+    // (cuts c/l/r/u/d depth loads 3.2x: 320 -> 100 per threadgroup).
+    int2 tile_base = int2(gid.xy) * 8 - int2(1, 1);
+    uint tid = gtid.y * 8u + gtid.x;
+    int2 loc0 = int2(tid % 10u, tid / 10u);
+    raise_tile_d[loc0.y][loc0.x] = depth.Load(int3(clamp(tile_base + loc0, int2(0, 0), max_p), 0));
+    uint tid1 = tid + 64u;
+    if (tid1 < 100u) {
+        int2 loc1 = int2(tid1 % 10u, tid1 / 10u);
+        raise_tile_d[loc1.y][loc1.x] = depth.Load(int3(clamp(tile_base + loc1, int2(0, 0), max_p), 0));
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (at.x >= width || at.y >= height) return;
     float2 inv_size = 1.0 / size;
     float tan_x = tan_y * size.x * inv_size.y;
     int2 p = int2(at.xy);
-    float d_raw = depth.Load(int3(clamp(p, int2(0, 0), max_p), 0));
+    float d_raw = raise_tile_d[gtid.y + 1u][gtid.x + 1u];
     // Skip only true sky (`d <= 0.0` in reversed-Z); distant geometry (`c.z > 900.0`)
     // skips neighbor/AO sampling below while still running the scrub/clamp on `light[p]`.
     if (!ok1(d_raw) || d_raw <= 0.0) {
@@ -1592,29 +1670,37 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float open = 1.0;
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
     if (c.z <= 900.0) {
-        float3 l = seen_fast(p + int2(-1, 0), max_p, inv_size, tan_x), r = seen_fast(p + int2(1, 0), max_p, inv_size, tan_x);
-        float3 u = seen_fast(p + int2(0, -1), max_p, inv_size, tan_x), d = seen_fast(p + int2(0, 1), max_p, inv_size, tan_x);
+        float2 step_ndc = 2.0 * inv_size;
+        float zl = min(near / max(raise_tile_d[gtid.y + 1u][gtid.x], 1e-7), 1000.0);
+        float zr = min(near / max(raise_tile_d[gtid.y + 1u][gtid.x + 2u], 1e-7), 1000.0);
+        float zu = min(near / max(raise_tile_d[gtid.y][gtid.x + 1u], 1e-7), 1000.0);
+        float zd = min(near / max(raise_tile_d[gtid.y + 2u][gtid.x + 1u], 1e-7), 1000.0);
+        float3 l = float3((ndc_p.x - step_ndc.x) * tan_x * zl, -ndc_p.y * tan_y * zl, zl);
+        float3 r = float3((ndc_p.x + step_ndc.x) * tan_x * zr, -ndc_p.y * tan_y * zr, zr);
+        float3 u = float3(ndc_p.x * tan_x * zu, -(ndc_p.y - step_ndc.y) * tan_y * zu, zu);
+        float3 d = float3(ndc_p.x * tan_x * zd, -(ndc_p.y + step_ndc.y) * tan_y * zd, zd);
         float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
         float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
         n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
         if (dot(n, c) > 0.0) n = -n;
-        float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
-        if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
-            float sum = 0.0;
-            const int N = 12;
-            float inv_r2 = 1.0 / (radius * radius);
-            float bias = 0.004 * c.z + 0.005;
-            float a0 = noise * 6.2831853;
-            float2 dir = float2(cos(a0), sin(a0));
-            for (int i = 0; i < N; i++) {
-                float2 o = dir * (sqrt((i + 0.5) / N) * px);
-                float3 v = seen_fast(p + int2(round(o)), max_p, inv_size, tan_x) - c;
-                float vv = dot(v, v);
-                float over = dot(v, n) - bias;
-                sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_r2);
-                dir = float2(dir.x * CA - dir.y * SA, dir.x * SA + dir.y * CA);
+        if (strength > 0.0 && c.z < 400.0) {
+            uint half_w = (width + 1u) >> 1;
+            uint half_h = (height + 1u) >> 1;
+            float2 hg = float2(p) * 0.5;
+            int2 h0 = int2(floor(hg));
+            float2 hf = hg - float2(h0);
+            float ao_sum = 0.0, ao_w = 0.0;
+            [unroll] for (int k = 0; k < 4; k++) {
+                int2 hq = clamp(h0 + int2(k & 1, k >> 1), int2(0, 0), int2(int(half_w) - 1, int(half_h) - 1));
+                uint packed = ao_half[uint(hq.y) * half_w + uint(hq.x)];
+                float o_k = f16tof32(packed & 0xffffu);
+                float z_k = f16tof32(packed >> 16);
+                float2 b = float2((k & 1) ? hf.x : (1.0 - hf.x), (k >> 1) ? hf.y : (1.0 - hf.y));
+                float w = (b.x * b.y + 1e-3) / (0.015 + abs(z_k - c.z) / max(c.z, 0.1));
+                ao_sum += w * o_k;
+                ao_w += w;
             }
-            open = saturate(1.0 - strength * 2.0 * sum / N);
+            open = ao_w > 0.0 ? saturate(ao_sum / ao_w) : 1.0;
         }
     }
     float3 found;
@@ -1635,12 +1721,13 @@ void raise(uint3 at : SV_DispatchThreadID) {
         float2 f = g - float2(g0);
         float4 sr = 0, sg = 0, sb = 0;
         float sum = 0;
-        for (int k = 0; k < 4; k++) {
+        [unroll] for (int k = 0; k < 4; k++) {
             int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
-            float z = seen_z(int2((float2(q) + 0.5) * size / float2(PX, PY)), max_p);
+            uint qi = uint(q.y * PX + q.x);
+            float z = points[POINT_Z_OFF + qi].x;
             float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
             float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
-            uint at0 = (q.y * PX + q.x) * 3;
+            uint at0 = qi * 3u;
             sr += w * points[at0];
             sg += w * points[at0 + 1];
             sb += w * points[at0 + 2];
@@ -1705,7 +1792,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 2 + CELLS + 1) * 16;
-const POINT_BYTES: u64 = 160 * 90 * 48;
+const POINT_BYTES: u64 = 160 * 90 * 64;
 
 struct Pass {
     root: ID3D12RootSignature,
@@ -1715,6 +1802,9 @@ struct Pass {
     gather: ID3D12PipelineState,
     /// Optional stencil-aware `(root, place_stencil, gather_stencil)` passes.
     stencil: Option<(ID3D12RootSignature, ID3D12PipelineState, ID3D12PipelineState)>,
+    ao_root: ID3D12RootSignature,
+    ao_half: ID3D12PipelineState,
+    raise_root: ID3D12RootSignature,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     alpha: ID3D12PipelineState,
@@ -1723,6 +1813,8 @@ struct Pass {
     bound: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
+    /// Lazily allocated packed half-res `(open, z)` buffer for `ao_half_pass`.
+    ao_buf: std::sync::Mutex<Option<(u64, ID3D12Resource)>>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -1751,7 +1843,32 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
-    let raise = pipeline("RAISE", s!("raise"))?;
+    let (ao_root, ao_half) = {
+        let code = crate::host::compile(&format!("#define AO_HALF\n{clean}{SOURCE}"), s!("ao_half_pass"), s!("cs_5_1"))?;
+        // SAFETY: the root signature is embedded in the compiled shader; plain creations.
+        unsafe {
+            let ao_root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
+            let ao_pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&ao_root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            })?;
+            (ao_root, ao_pso)
+        }
+    };
+    let (raise_root, raise) = {
+        let code = crate::host::compile(&format!("#define RAISE\n{clean}{SOURCE}"), s!("raise"), s!("cs_5_1"))?;
+        // SAFETY: the root signature is embedded in the compiled shader; plain creations.
+        unsafe {
+            let raise_root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
+            let raise_pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&raise_root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            })?;
+            (raise_root, raise_pso)
+        }
+    };
     let air = pipeline("AIR", s!("clear_air"))?;
     let alpha = pipeline("ALPHA", s!("bound_alpha"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
@@ -1811,6 +1928,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         place,
         gather,
         stencil,
+        ao_root,
+        ao_half,
+        raise_root,
         raise,
         air,
         alpha,
@@ -1818,7 +1938,36 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         bound,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
+        ao_buf: std::sync::Mutex::new(None),
     })
+}
+
+fn ao_half_bytes(depth_w: u32, depth_h: u32) -> u64 {
+    let half_w = u64::from(depth_w.div_ceil(2));
+    let half_h = u64::from(depth_h.div_ceil(2));
+    (half_w * half_h * 4).div_ceil(65536) * 65536
+}
+
+fn ensure_ao_buf(pass: &Pass, bytes: u64) -> Option<ID3D12Resource> {
+    if bytes == 0 {
+        return None;
+    }
+    if let Ok(guard) = pass.ao_buf.lock()
+        && let Some((cap, ref res)) = *guard
+        && cap >= bytes
+    {
+        return Some(res.clone());
+    }
+    let created = host()?.uav_buffer(crate::hostmem::Pool::Bind, bytes)?;
+    if let Ok(mut guard) = pass.ao_buf.lock() {
+        if let Some((cap, ref res)) = *guard
+            && cap >= bytes
+        {
+            return Some(res.clone());
+        }
+        *guard = Some((bytes, created.clone()));
+    }
+    Some(created)
 }
 
 fn pass() -> Option<&'static Pass> {
@@ -2592,6 +2741,29 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         }
     }
     words[20] = u32::from(est_only);
+    crate::cardzones::own(
+        list,
+        match role {
+            Role::Radiance => "layer: ambient keep",
+            Role::Air => "layer: ambient air",
+            Role::Alpha => "layer: ambient alpha",
+            Role::Resolve => {
+                if constant == 0.0 {
+                    "layer: ambient place"
+                } else {
+                    "layer: ambient raise"
+                }
+            }
+            Role::Miss => {
+                if miss_needs_gather(set(), GATHERED_FRAME.load(Ordering::Relaxed), crate::queue::presented()) {
+                    "layer: ambient place"
+                } else {
+                    "layer: ambient reflect"
+                }
+            }
+            Role::LightRecords => "layer: ambient records",
+        },
+    );
     crate::barriers::compute_uav_sync(list);
     // SAFETY: `pass.cells` and `pass.points` are live process-lifetime UAV buffers.
     let (cells_va, points_va) = unsafe {
@@ -2608,12 +2780,17 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         Role::Radiance => {
             rec.set_pipeline_state(&pass.keep);
             rec.dispatch(8, 9, 1);
-            crate::barriers::compute_uav_sync(list);
+            rec.buffer_barrier(
+                &pass.cells,
+                crate::barriers::SYNC_COMPUTE_SHADING,
+                crate::barriers::SYNC_COMPUTE_SHADING,
+                crate::barriers::ACCESS_UNORDERED_ACCESS,
+                crate::barriers::ACCESS_UNORDERED_ACCESS,
+            );
             rec.refresh();
+            crate::cardzones::own(list, "layer: ambient mean");
             rec.set_pipeline_state(&pass.mean);
             rec.dispatch(1, 1, 1);
-            crate::barriers::compute_uav_sync(list);
-            rec.refresh();
             if let Some(m) = meter() {
                 list.keep(&m.buffer);
                 rec.buffer_barrier(
@@ -2633,6 +2810,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     crate::barriers::ACCESS_UNORDERED_ACCESS,
                 );
                 METERED_FRAME.store(crate::queue::presented(), Ordering::Relaxed);
+            } else {
+                rec.buffer_barrier(
+                    &pass.cells,
+                    crate::barriers::SYNC_COMPUTE_SHADING,
+                    crate::barriers::SYNC_COMPUTE_SHADING,
+                    crate::barriers::ACCESS_UNORDERED_ACCESS,
+                    crate::barriers::ACCESS_UNORDERED_ACCESS,
+                );
             }
             KEPT.store(true, Ordering::Relaxed);
         }
@@ -2655,6 +2840,28 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             crate::barriers::compute_uav_sync(list);
         }
         Role::Resolve => {
+            let ao_res = (strength > 0.0)
+                .then(|| ensure_ao_buf(pass, ao_half_bytes(views.depth_size[0], views.depth_size[1])))
+                .flatten();
+            let ao_va = if let Some(ref res) = ao_res {
+                list.keep(res);
+                // SAFETY: `res` is kept alive on `list` for the duration of GPU execution.
+                Some(unsafe { res.GetGPUVirtualAddress() })
+            } else {
+                words[2] = 0.0f32.to_bits();
+                None
+            };
+            let dispatch_ao = |rec: &crate::host::cmd_sink::ListRecorder<'_>, ao_va: u64, words: &[u32; WORDS]| {
+                let half_w = views.depth_size[0].div_ceil(2);
+                let half_h = views.depth_size[1].div_ceil(2);
+                crate::cardzones::own(list, "layer: ambient ao_half");
+                rec.set_compute_root_signature(&pass.ao_root);
+                rec.set_compute_root_32bit_constants(0, words, 0);
+                rec.set_compute_root_descriptor_table(1, views.depth);
+                rec.set_compute_root_uav(2, ao_va);
+                rec.set_pipeline_state(&pass.ao_half);
+                rec.dispatch(half_w.div_ceil(8), half_h.div_ceil(8), 1);
+            };
             if constant == 0.0 {
                 if let (Some(stencil), Some((st_root, place_st, gather_st))) =
                     (views.stencil, pass.stencil.as_ref())
@@ -2668,32 +2875,93 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     rec.set_compute_root_uav(5, points_va);
                     rec.set_pipeline_state(place_st);
                     rec.dispatch(8, 9, 1);
-                    crate::barriers::compute_uav_sync(list);
+                    rec.buffer_barrier(
+                        &pass.cells,
+                        crate::barriers::SYNC_COMPUTE_SHADING,
+                        crate::barriers::SYNC_COMPUTE_SHADING,
+                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                    );
                     rec.refresh();
+                    crate::cardzones::own(list, "layer: ambient gather");
                     rec.set_pipeline_state(gather_st);
                     rec.dispatch(20, 12, 1);
-                    crate::barriers::compute_uav_sync(list);
+                    if let Some(va) = ao_va {
+                        dispatch_ao(&rec, va, &words);
+                    }
+                    rec.buffer_barrier(
+                        &pass.points,
+                        crate::barriers::SYNC_COMPUTE_SHADING,
+                        crate::barriers::SYNC_COMPUTE_SHADING,
+                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                    );
+                    if let Some(ref res) = ao_res {
+                        rec.buffer_barrier(
+                            res,
+                            crate::barriers::SYNC_COMPUTE_SHADING,
+                            crate::barriers::SYNC_COMPUTE_SHADING,
+                            crate::barriers::ACCESS_UNORDERED_ACCESS,
+                            crate::barriers::ACCESS_UNORDERED_ACCESS,
+                        );
+                    }
                     rec.refresh();
-                    // Rebind the main root signature before `raise`.
-                    rec.set_compute_root_signature(&pass.root);
-                    rec.set_compute_root_32bit_constants(0, &words, 0);
-                    rec.set_compute_root_descriptor_table(1, views.depth);
-                    rec.set_compute_root_descriptor_table(2, views.image);
-                    rec.set_compute_root_uav(3, cells_va);
-                    rec.set_compute_root_uav(4, points_va);
                 } else {
                     rec.set_pipeline_state(&pass.place);
                     rec.dispatch(8, 9, 1);
-                    crate::barriers::compute_uav_sync(list);
+                    rec.buffer_barrier(
+                        &pass.cells,
+                        crate::barriers::SYNC_COMPUTE_SHADING,
+                        crate::barriers::SYNC_COMPUTE_SHADING,
+                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                    );
                     rec.refresh();
+                    crate::cardzones::own(list, "layer: ambient gather");
                     rec.set_pipeline_state(&pass.gather);
                     rec.dispatch(20, 12, 1);
-                    crate::barriers::compute_uav_sync(list);
+                    if let Some(va) = ao_va {
+                        dispatch_ao(&rec, va, &words);
+                    }
+                    rec.buffer_barrier(
+                        &pass.points,
+                        crate::barriers::SYNC_COMPUTE_SHADING,
+                        crate::barriers::SYNC_COMPUTE_SHADING,
+                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                    );
+                    if let Some(ref res) = ao_res {
+                        rec.buffer_barrier(
+                            res,
+                            crate::barriers::SYNC_COMPUTE_SHADING,
+                            crate::barriers::SYNC_COMPUTE_SHADING,
+                            crate::barriers::ACCESS_UNORDERED_ACCESS,
+                            crate::barriers::ACCESS_UNORDERED_ACCESS,
+                        );
+                    }
                     rec.refresh();
                 }
                 GATHERED.store(true, Ordering::Relaxed);
                 GATHERED_FRAME.store(crate::queue::presented(), Ordering::Relaxed);
+            } else if let Some(ref res) = ao_res {
+                dispatch_ao(&rec, ao_va.unwrap(), &words);
+                rec.buffer_barrier(
+                    res,
+                    crate::barriers::SYNC_COMPUTE_SHADING,
+                    crate::barriers::SYNC_COMPUTE_SHADING,
+                    crate::barriers::ACCESS_UNORDERED_ACCESS,
+                    crate::barriers::ACCESS_UNORDERED_ACCESS,
+                );
+                rec.refresh();
             }
+            crate::cardzones::own(list, "layer: ambient raise");
+            rec.set_compute_root_signature(&pass.raise_root);
+            rec.set_compute_root_32bit_constants(0, &words, 0);
+            rec.set_compute_root_descriptor_table(1, views.depth);
+            rec.set_compute_root_descriptor_table(2, views.image);
+            rec.set_compute_root_uav(3, cells_va);
+            rec.set_compute_root_uav(4, points_va);
+            rec.set_compute_root_uav(5, ao_va.unwrap_or(points_va));
             rec.set_pipeline_state(&pass.raise);
             rec.dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             crate::barriers::compute_uav_sync(list);
@@ -2713,6 +2981,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 rec.dispatch(8, 9, 1);
                 crate::barriers::compute_uav_sync(list);
                 rec.refresh();
+                crate::cardzones::own(list, "layer: ambient gather");
                 rec.set_pipeline_state(&pass.gather);
                 rec.dispatch(20, 12, 1);
                 crate::barriers::compute_uav_sync(list);
@@ -2720,6 +2989,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 GATHERED.store(true, Ordering::Relaxed);
                 GATHERED_FRAME.store(frame, Ordering::Relaxed);
             }
+            crate::cardzones::own(list, "layer: ambient reflect");
             rec.set_pipeline_state(&pass.reflect);
             rec.dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             crate::barriers::compute_uav_sync(list);
@@ -2873,6 +3143,14 @@ mod tests {
         assert_eq!(parse_specular("0.6, 0.25"), Some(Specular { share: 0.6, sky: 0.25 }));
         assert_eq!(parse_specular("0.6,7"), Some(Specular { share: 0.6, sky: 1.0 }));
         assert_eq!(parse_specular("0.6,x"), Some(Specular { share: 0.6, sky: 0.0 }));
+    }
+
+    #[test]
+    fn ao_half_bytes_aligns_to_64k() {
+        assert_eq!(ao_half_bytes(2560, 1440), 3_735_552);
+        assert_eq!(ao_half_bytes(1920, 1080), 2_097_152);
+        assert_eq!(ao_half_bytes(1280, 720), 983_040);
+        assert_eq!(ao_half_bytes(0, 100), 0);
     }
 
     #[test]
@@ -3465,6 +3743,7 @@ mod tests {
             ("#define PLACE_STENCIL\n", s!("place_stencil")),
             ("#define GATHER\n", s!("gather")),
             ("#define GATHER_STENCIL\n", s!("gather_stencil")),
+            ("#define AO_HALF\n", s!("ao_half_pass")),
             ("#define RAISE\n", s!("raise")),
             ("#define AIR\n", s!("clear_air")),
             ("#define ALPHA\n", s!("bound_alpha")),
@@ -4389,6 +4668,7 @@ mod tests {
                 list.SetComputeRootDescriptorTable(2, gpu2);
                 list.SetComputeRootUnorderedAccessView(3, cells.GetGPUVirtualAddress());
                 list.SetComputeRootUnorderedAccessView(4, points.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(5, points.GetGPUVirtualAddress());
                 list.SetPipelineState(&raise_pso.1);
                 list.Dispatch(1, 1, 1);
 

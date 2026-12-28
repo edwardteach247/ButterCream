@@ -1424,6 +1424,10 @@ fn is_direct_larp_list(ptr: u64) -> Option<crate::list::DirectListHooks> {
     (vt == hooks.vtable_std || vt == hooks.vtable_newer).then_some(hooks)
 }
 
+/// Hoisted static retail `1.0.2.1` `grcContext` layout so hot native flush paths
+/// never reconstruct `FlushLayout` (~500 B) on the stack per draw/dispatch (`devpc-lead` ETW `-0.62%` CPU).
+static RETAIL_LAYOUT: FlushLayout = FlushLayout::retail_1_0_2_1();
+
 /// Resolves RAGE's guest `program` (`draw_program` or `compute_program`) and
 /// active `ID3D12PipelineState*` into canonical 64-bit `shader_hash`es keyed to
 /// `DirectManifestCache` (never passing raw guest `program` pointers as hashes).
@@ -1433,7 +1437,7 @@ fn resolve_program_shader_hashes(
     compute: bool,
     narrow: bool,
 ) -> Option<ProgramShaderHashes> {
-    let layout = FlushLayout::retail_1_0_2_1();
+    let layout = &RETAIL_LAYOUT;
     let pso_ptr = unsafe {
         if compute {
             let from_prog = (program as *const u8)
@@ -1507,7 +1511,7 @@ fn observe_post_draw_state_hot(ctx: u64) {
     if direct_manifest::registered_manifest_count() == 0 {
         return;
     }
-    let layout = FlushLayout::retail_1_0_2_1();
+    let layout = &RETAIL_LAYOUT;
     // SAFETY: `ctx` is a live `grcContext` just returned from `GrcFlushDrawState`.
     let program = unsafe {
         (ctx as *const u8)
@@ -1809,7 +1813,7 @@ fn try_native_draw_bindings_with(
     hooks: crate::list::DirectListHooks,
     counters: &GrcFlushCounters,
 ) -> bool {
-    let layout = FlushLayout::retail_1_0_2_1();
+    let layout = &RETAIL_LAYOUT;
     let d = &layout.draw;
     let o = &layout.objects;
     let m = &layout.masks;
@@ -1890,7 +1894,7 @@ fn try_native_draw_bindings_with(
             scratch.reset_on_signature_change();
         }
         decode_draw_bindings_fast(
-            &layout,
+            layout,
             &mut live_ctx,
             &mut fast_sink,
             &mut engine,
@@ -1933,7 +1937,7 @@ fn try_native_draw_bindings_hot(ctx: u64, dirty: u64) -> bool {
     if direct_manifest::registered_manifest_count() == 0 {
         return false;
     }
-    let layout = FlushLayout::retail_1_0_2_1();
+    let layout = &RETAIL_LAYOUT;
     // SAFETY: `ctx` is a live `grcContext` pointer; `draw.list` sits at `+0x127C8`.
     let cmd_list = unsafe {
         (ctx as *const u8)
@@ -1959,7 +1963,7 @@ fn try_native_compute_with(
     pre_bind: Option<ComputePreBindFn>,
     counters: &GrcFlushCounters,
 ) -> bool {
-    let layout = FlushLayout::retail_1_0_2_1();
+    let layout = &RETAIL_LAYOUT;
     let d = &layout.draw;
     let n = &layout.narrow;
     let o = &layout.objects;
@@ -2210,7 +2214,7 @@ fn try_native_compute_hot(ctx: u64, narrow: bool) -> bool {
     if direct_manifest::registered_manifest_count() == 0 {
         return false;
     }
-    let layout = FlushLayout::retail_1_0_2_1();
+    let layout = &RETAIL_LAYOUT;
     let (list_off, slot) = if narrow {
         (layout.narrow.list, 1)
     } else {

@@ -487,7 +487,7 @@ pub(super) fn view_pass_catchup_enabled() -> bool {
 
 /// Persistent per-heap buffer view mirror state shared between `run_heap_pass_core`
 /// and `State::heap_catch_up`.
-pub(super) static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
+pub(super) static HEAP_PICKS: std::sync::Mutex<Option<crate::host::FastMap<usize, Picks>>> =
     std::sync::Mutex::new(None);
 /// Fast lock-free flag: true only when at least one mixed GPU/CPU gathered
 /// shadow (`W9C-6`) currently lives in `HEAP_PICKS`.
@@ -827,6 +827,7 @@ fn heap_catch_up_for_submit(
 ) -> Option<usize> {
     #[derive(Default)]
     struct CatchUpScratch {
+        slots: Vec<u32>,
         results: Vec<SlotMirror>,
         asks: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
         seen_only_held: crate::host::FastSet<usize>,
@@ -838,6 +839,10 @@ fn heap_catch_up_for_submit(
     struct ScratchGuard(CatchUpScratch);
     impl Drop for ScratchGuard {
         fn drop(&mut self) {
+            self.0.slots.clear();
+            if self.0.slots.capacity() > 16_384 {
+                self.0.slots.shrink_to(2048);
+            }
             self.0.results.clear();
             if self.0.results.capacity() > 16_384 {
                 self.0.results.shrink_to(2048);
@@ -861,9 +866,11 @@ fn heap_catch_up_for_submit(
 
     let _zone = larp_tracy::zone_fine!("heap_wait: catch_up");
     let t0 = std::time::Instant::now();
-    let slots = if known_initialized {
+    let mut guard = ScratchGuard(CATCHUP_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut())));
+    let CatchUpScratch { slots, results, asks, seen_only_held } = &mut guard.0;
+    if known_initialized {
         let _drain_zone = larp_tracy::zone_fine!("heap_catchup: drain");
-        host.buffer_changes()
+        host.buffer_changes_into(slots);
     } else {
         let _drain_zone = larp_tracy::zone_fine!("heap_catchup: drain");
         let kept = larp_tracy::lock_mutex(&HEAP_PICKS, larp_tracy::location!("lock wait: HEAP_PICKS"));
@@ -873,8 +880,8 @@ fn heap_catch_up_for_submit(
         if picks.passes == 0 {
             return None;
         }
-        host.buffer_changes()
-    };
+        host.buffer_changes_into(slots);
+    }
     let t_after_drain = std::time::Instant::now();
     HEAP_CATCHUP_DRAIN_US.fetch_add(t_after_drain.saturating_duration_since(t0).as_micros() as u64, Ordering::Relaxed);
     HEAP_CATCHUP_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -884,20 +891,18 @@ fn heap_catch_up_for_submit(
     }
     HEAP_CATCHUP_SLOTS.fetch_add(slots.len() as u64, Ordering::Relaxed);
 
-    let mut guard = ScratchGuard(CATCHUP_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut())));
-    let CatchUpScratch { results, asks, seen_only_held } = &mut guard.0;
     results.clear();
     {
         let _mirror_zone = larp_tracy::zone_fine!("heap_catchup: mirror");
         if slots.len() >= HEAP_PASS_PAR_MIN_SLOTS && heap_pass_parallel_enabled() {
             HEAP_CATCHUP_PAR.fetch_add(1, Ordering::Relaxed);
             results.resize_with(slots.len(), || SlotMirror::Replace { picked: None, retry: false });
-            HeapMirrorPool::get().run(heap, host, &slots, results);
+            HeapMirrorPool::get().run(heap, host, slots, results);
         } else {
             results.reserve(slots.len());
             let _walk = crate::descriptor::host::HeapPassWalk::enter();
             let _retire_batch = crate::descriptor::host::batch_retire_guard();
-            for &index in &slots {
+            for &index in slots.iter() {
                 results.push(mirror_heap_slot(heap, host, index));
             }
         }

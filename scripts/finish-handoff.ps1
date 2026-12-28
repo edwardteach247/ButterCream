@@ -1044,6 +1044,34 @@ try {
         exit 0
     }
 
+    $gateCheckBadges = New-Object System.Collections.Generic.List[string]
+
+    # Automated pre-release VIper freshness gate (R-2; fail-fast before tests/build/bench, fail-closed on Tier 3 unless -SkipViperFreshnessCheck)
+    if (-not $SkipViperFreshnessCheck) {
+        $effectiveViperRoot = if (-not [string]::IsNullOrWhiteSpace($ViperRootDir)) {
+            $ViperRootDir
+        } elseif ($env:LARP_VIPER_ROOT) {
+            $env:LARP_VIPER_ROOT
+        } else {
+            $workspaceRoot
+        }
+        $viperGate = Test-ViperFreshnessGate -RootDir $effectiveViperRoot
+        foreach ($vw in $viperGate.Warnings) {
+            Write-Warning "[R-2 VIper freshness] $vw"
+        }
+        if (-not $viperGate.Ok) {
+            $errText = $viperGate.Errors -join "; "
+            if ($Tier -eq 3) {
+                throw "Pre-release VIper freshness gate (R-2) FAILED (Tier 3 fail-closed): $errText (pass -SkipViperFreshnessCheck to override)."
+            }
+            Write-Warning "[R-2 VIper freshness] $errText"
+        } else {
+            $vBadge = if ($viperGate.Installed) { "VIper=OK(v$($viperGate.CoreVersion))" } else { "VIper=absent(OK)" }
+            $gateCheckBadges.Add($vBadge)
+            Write-Host "  [R-2] VIper freshness gate PASS ($vBadge, warnings=$($viperGate.Warnings.Count))" -ForegroundColor Green
+        }
+    }
+
     # [1/6] Full workspace tests & clippy
     if (-not $SkipTests) {
         Write-Host "[1/6] Running full workspace unit tests..." -ForegroundColor Cyan
@@ -1120,7 +1148,6 @@ try {
     $deltaMarkdown = ""
     $releaseExePath = Join-Path $repoRoot "target\release\larp.exe"
     $singleBinarySha = Get-FileSha256Short $releaseExePath
-    $gateCheckBadges = New-Object System.Collections.Generic.List[string]
     $profilerTour = if ($Tier -eq 3) { & $combinedTourHelper -OutPath (Join-Path $BenchOutRoot "explosion_highway.txt") } else { "explosion" }
 
     if (-not $SkipBench) {
@@ -1517,32 +1544,6 @@ try {
         $vgFinal = Assert-VisualGuardLedgerClean -LedgerPath $visualGuardLedger
         if ($vgFinal.LedgerExists -and -not ($gateCheckBadges -contains "VG_PENDING=0")) {
             $gateCheckBadges.Add("VG_PENDING=0")
-        }
-    }
-
-    # Automated pre-release VIper freshness gate (R-2; fail-closed on Tier 3 unless -SkipViperFreshnessCheck)
-    if (-not $SkipViperFreshnessCheck) {
-        $effectiveViperRoot = if (-not [string]::IsNullOrWhiteSpace($ViperRootDir)) {
-            $ViperRootDir
-        } elseif ($env:LARP_VIPER_ROOT) {
-            $env:LARP_VIPER_ROOT
-        } else {
-            $workspaceRoot
-        }
-        $viperGate = Test-ViperFreshnessGate -RootDir $effectiveViperRoot
-        foreach ($vw in $viperGate.Warnings) {
-            Write-Warning "[R-2 VIper freshness] $vw"
-        }
-        if (-not $viperGate.Ok) {
-            $errText = $viperGate.Errors -join "; "
-            if ($Tier -eq 3) {
-                throw "Pre-release VIper freshness gate (R-2) FAILED (Tier 3 fail-closed): $errText (pass -SkipViperFreshnessCheck to override)."
-            }
-            Write-Warning "[R-2 VIper freshness] $errText"
-        } else {
-            $vBadge = if ($viperGate.Installed) { "VIper=OK(v$($viperGate.CoreVersion))" } else { "VIper=absent(OK)" }
-            $gateCheckBadges.Add($vBadge)
-            Write-Host "  [R-2] VIper freshness gate PASS ($vBadge, warnings=$($viperGate.Warnings.Count))" -ForegroundColor Green
         }
     }
 
