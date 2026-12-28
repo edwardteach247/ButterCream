@@ -563,7 +563,49 @@ const fn expect_sliced_followup(bidx: usize, last_b1_sliced: bool) -> bool {
     bidx == 0 && last_b1_sliced
 }
 
-/// Emits a zero-RFO-bounce TTAS spinlock + `movzx eax, word ptr [bss_647a]` stub (`NS3-4.2`)
+/// Emits a true read-first TTAS spinlock acquire (`cmp byte ptr [lock], 0` before any
+/// RFO `xchg`) using either `r10b` (`use_r10 = true`) or `al` (`use_r10 = false`),
+/// eliminating unconditional cache-line invalidation against the active lock holder.
+fn emit_ttas_acquire(cw: &mut CodeWriter, lock_addr: usize, use_r10: bool) -> anyhow::Result<()> {
+    let d_init = cw.rel32_to(lock_addr, 7)?;
+    cw.emit(&[0x80, 0x3D]);
+    cw.emit(&d_init.to_le_bytes());
+    cw.emit(&[0x00]); // cmp byte ptr [lock], 0
+    let jne_spin_init = cw.buf.len();
+    cw.emit(&[0x75, 0x00]); // jne .spin_read
+
+    let try_pc = cw.pc();
+    if use_r10 {
+        cw.emit(&[0x41, 0xB2, 0x01]); // mov r10b, 1
+        cw.emit_rel32_at(&[0x44, 0x86, 0x15], lock_addr)?; // xchg [lock], r10b
+        cw.emit(&[0x45, 0x84, 0xD2]); // test r10b, r10b
+    } else {
+        cw.emit(&[0xB0, 0x01]); // mov al, 1
+        cw.emit_rel32_at(&[0x86, 0x05], lock_addr)?; // xchg [lock], al
+        cw.emit(&[0x84, 0xC0]); // test al, al
+    }
+    let jz_got = cw.buf.len();
+    cw.emit(&[0x74, 0x00]); // jz .got
+
+    let spin_read = cw.pc();
+    let spin_off = cw.buf.len();
+    cw.buf[jne_spin_init + 1] = (spin_off - (jne_spin_init + 2)) as u8;
+    cw.emit(&[0xF3, 0x90]); // pause
+    let d_cmp = cw.rel32_to(lock_addr, 7)?;
+    cw.emit(&[0x80, 0x3D]);
+    cw.emit(&d_cmp.to_le_bytes());
+    cw.emit(&[0x00]); // cmp byte ptr [lock], 0
+    let jne_spin = spin_read as isize - (cw.pc() as isize + 2);
+    cw.emit(&[0x75, jne_spin as i8 as u8]); // jne .spin_read
+    let jmp_try = try_pc as isize - (cw.pc() as isize + 2);
+    cw.emit(&[0xEB, jmp_try as i8 as u8]); // jmp .try_xchg
+
+    let got_off = cw.buf.len();
+    cw.buf[jz_got + 1] = (got_off - (jz_got + 2)) as u8;
+    Ok(())
+}
+
+/// Emits a zero-RFO-bounce read-first TTAS spinlock + `movzx eax, word ptr [bss_647a]` stub (`NS3-4.2`)
 /// replacing the contended `xchg` TAS loop on `OFF_LOCK_647A`.
 fn emit_647a_ttas_lock_and_load(
     cw: &mut CodeWriter,
@@ -572,24 +614,7 @@ fn emit_647a_ttas_lock_and_load(
 ) -> anyhow::Result<usize> {
     cw.align(16);
     let entry = cw.pc();
-    let try_pc = cw.pc();
-    cw.emit(&[0xB0, 0x01]); // mov al, 1
-    cw.emit_rel32_at(&[0x86, 0x05], lock_647a)?; // xchg [lock_647a], al
-    cw.emit(&[0x84, 0xC0]); // test al, al
-    let jz_got = cw.buf.len();
-    cw.emit(&[0x74, 0x00]); // jz .got
-    let spin_read = cw.pc();
-    cw.emit(&[0xF3, 0x90]); // pause
-    let d_cmp = cw.rel32_to(lock_647a, 7)?;
-    cw.emit(&[0x80, 0x3D]);
-    cw.emit(&d_cmp.to_le_bytes());
-    cw.emit(&[0x00]); // cmp byte ptr [lock_647a], 0
-    let jne_spin = spin_read as isize - (cw.pc() as isize + 2);
-    cw.emit(&[0x75, jne_spin as i8 as u8]); // jne .spin_read
-    let jmp_try = try_pc as isize - (cw.pc() as isize + 2);
-    cw.emit(&[0xEB, jmp_try as i8 as u8]); // jmp .try
-    let got_off = cw.buf.len();
-    cw.buf[jz_got + 1] = (got_off - (jz_got + 2)) as u8;
+    emit_ttas_acquire(cw, lock_647a, false)?;
     cw.emit_rel32_at(&[0x0F, 0xB7, 0x05], bss_647a)?; // movzx eax, word ptr [bss_647a]
     cw.emit(&[0xC3]);
     Ok(entry)
@@ -810,25 +835,8 @@ fn emit_spinlock_call_wrapper(
         cw.emit_rel32_at(&[0xFF, 0x25], ret_save_addr)?;
         return Ok(entry);
     }
-    // TTAS (Test-and-Test-and-Set) spinlock: zero RFO cache-line ping-pong on Zen 4 while waiting!
-    let try_pc = cw.pc();
-    cw.emit(&[0x41, 0xB2, 0x01]); // mov r10b, 1
-    cw.emit_rel32_at(&[0x44, 0x86, 0x15], lock_addr)?; // xchg [lock], r10b
-    cw.emit(&[0x45, 0x84, 0xD2]); // test r10b, r10b
-    let jz_got = cw.buf.len();
-    cw.emit(&[0x74, 0x00]); // jz .got
-    let spin_read = cw.pc();
-    cw.emit(&[0xF3, 0x90]); // pause
-    let d_cmp = cw.rel32_to(lock_addr, 7)?;
-    cw.emit(&[0x80, 0x3D]);
-    cw.emit(&d_cmp.to_le_bytes());
-    cw.emit(&[0x00]); // cmp byte ptr [lock], 0
-    let jne_spin = spin_read as isize - (cw.pc() as isize + 2);
-    cw.emit(&[0x75, jne_spin as i8 as u8]); // jne .spin_read
-    let jmp_try = try_pc as isize - (cw.pc() as isize + 2);
-    cw.emit(&[0xEB, jmp_try as i8 as u8]); // jmp .try
-    let got_off = cw.buf.len();
-    cw.buf[jz_got + 1] = (got_off - (jz_got + 2)) as u8;
+    // Read-first TTAS spinlock: zero RFO cache-line ping-pong on Zen 4 while waiting!
+    emit_ttas_acquire(cw, lock_addr, true)?;
     if let Some(sa) = seq_addr {
         cw.emit_rel32_at(&[0xFF, 0x05], sa)?; // inc dword ptr [seq] (now odd!)
     }
@@ -1183,24 +1191,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
     cw.align(16);
     let stub_d894_lock_and_load = cw.pc();
     {
-        let try_pc = cw.pc();
-        cw.emit(&[0xB0, 0x01]);
-        cw.emit_rel32_at(&[0x86, 0x05], lock_d894)?;
-        cw.emit(&[0x84, 0xC0]);
-        let jz_got = cw.buf.len();
-        cw.emit(&[0x74, 0x00]);
-        let spin_read = cw.pc();
-        cw.emit(&[0xF3, 0x90]);
-        let d_cmp = cw.rel32_to(lock_d894, 7)?;
-        cw.emit(&[0x80, 0x3D]);
-        cw.emit(&d_cmp.to_le_bytes());
-        cw.emit(&[0x00]);
-        let jne_spin = spin_read as isize - (cw.pc() as isize + 2);
-        cw.emit(&[0x75, jne_spin as i8 as u8]);
-        let jmp_try = try_pc as isize - (cw.pc() as isize + 2);
-        cw.emit(&[0xEB, jmp_try as i8 as u8]);
-        let got_off = cw.buf.len();
-        cw.buf[jz_got + 1] = (got_off - (jz_got + 2)) as u8;
+        emit_ttas_acquire(&mut cw, lock_d894, false)?;
         cw.emit_rel32_at(&[0x8B, 0x05], base + BSS_D894)?;
         cw.emit(&[0xC3]);
     }
@@ -1385,7 +1376,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
             (base + FN_BUCKET_APPEND, wrap_bucket_append),
         ];
 
-        // ---- Register-preserving TTAS inline lock helper (preserves ALL GPRs incl. r10!) ----
+        // ---- Register-preserving read-first TTAS inline lock helper (preserves ALL GPRs incl. r10!) ----
         let emit_inline_lock = |cw: &mut CodeWriter,
                                 lock_addr: usize,
                                 seq_addr: Option<usize>,
@@ -1393,32 +1384,34 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
                                 prof_slot: Option<u32>|
          -> anyhow::Result<()> {
             cw.emit(&[0x41, 0x52]); // push r10
-            let try_pc = cw.pc();
-            cw.emit(&[0x41, 0xB2, 0x01]); // mov r10b, 1
-            cw.emit_rel32_at(&[0x44, 0x86, 0x15], lock_addr)?; // xchg [lock], r10b
-            cw.emit(&[0x45, 0x84, 0xD2]); // test r10b, r10b
-            let jz_got = cw.buf.len();
-            cw.emit(&[0x74, 0x00]);
-            let spin_read = cw.pc();
-            cw.emit(&[0xF3, 0x90]); // pause
             if prof_lock {
+                let try_pc = cw.pc();
+                cw.emit(&[0x41, 0xB2, 0x01]); // mov r10b, 1
+                cw.emit_rel32_at(&[0x44, 0x86, 0x15], lock_addr)?; // xchg [lock], r10b
+                cw.emit(&[0x45, 0x84, 0xD2]); // test r10b, r10b
+                let jz_got = cw.buf.len();
+                cw.emit(&[0x74, 0x00]);
+                let spin_read = cw.pc();
+                cw.emit(&[0xF3, 0x90]); // pause
                 if let Some(slot) = prof_slot {
                     let sp_addr = (&raw const PROF_SPINS[slot as usize]) as usize;
                     cw.emit(&[0x49, 0xBA]);
                     cw.emit_u64(sp_addr as u64);
                     cw.emit(&[0xF0, 0x49, 0xFF, 0x02]);
                 }
+                let d_cmp = cw.rel32_to(lock_addr, 7)?;
+                cw.emit(&[0x80, 0x3D]);
+                cw.emit(&d_cmp.to_le_bytes());
+                cw.emit(&[0x00]);
+                let jne_spin = spin_read as isize - (cw.pc() as isize + 2);
+                cw.emit(&[0x75, jne_spin as i8 as u8]);
+                let jmp_try = try_pc as isize - (cw.pc() as isize + 2);
+                cw.emit(&[0xEB, jmp_try as i8 as u8]);
+                let got_off = cw.buf.len();
+                cw.buf[jz_got + 1] = (got_off - (jz_got + 2)) as u8;
+            } else {
+                emit_ttas_acquire(cw, lock_addr, true)?;
             }
-            let d_cmp = cw.rel32_to(lock_addr, 7)?;
-            cw.emit(&[0x80, 0x3D]);
-            cw.emit(&d_cmp.to_le_bytes());
-            cw.emit(&[0x00]);
-            let jne_spin = spin_read as isize - (cw.pc() as isize + 2);
-            cw.emit(&[0x75, jne_spin as i8 as u8]);
-            let jmp_try = try_pc as isize - (cw.pc() as isize + 2);
-            cw.emit(&[0xEB, jmp_try as i8 as u8]);
-            let got_off = cw.buf.len();
-            cw.buf[jz_got + 1] = (got_off - (jz_got + 2)) as u8;
             if let Some(sa) = seq_addr {
                 cw.emit_rel32_at(&[0xFF, 0x05], sa)?; // inc dword ptr [seq] (now odd!)
             }
@@ -2537,6 +2530,13 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
     } else {
         3
     };
+    #[cfg(feature = "tracy")]
+    let _bzone = match bidx {
+        0 => larp_tracy::zone!("p78: b0"),
+        1 => larp_tracy::zone!("p78: b1"),
+        2 => larp_tracy::zone!("p78: b2"),
+        _ => larp_tracy::zone!("p78: b3"),
+    };
 
     let upstream_on = upstream_soa_enabled();
     let bypass_on = upstream_bypass_enabled();
@@ -2659,6 +2659,8 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
     };
 
     if !can_parallelize_bucket(total, MIN_SLICE_ITEMS) {
+        #[cfg(feature = "tracy")]
+        let _sz = larp_tracy::zone!("p78: small_serial");
         PARALLEL_SMALL_SKIPPED.fetch_add(1, Ordering::Relaxed);
         let orig: extern "system" fn(usize) -> u64 =
             unsafe { std::mem::transmute(resolve_p78_rt_vis(base)) };
@@ -2688,31 +2690,35 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         return r;
     }
 
-    unsafe { ensure_scratch_seeded(base) };
-    // Pre-grow double-buffered SwissTables A (`title+0x840D870`) and B (`title+0x840D850`) on Worker 0
-    // BEFORE waking Workers 1..3 so `groups` pointers never reallocate during unlocked inline probes!
-    unsafe {
-        let rehash_a: extern "win64" fn(*mut u8, u32) = std::mem::transmute(base + FN_SWISS_A_REHASH);
-        let rehash_b: extern "win64" fn(*mut u8, u32) = std::mem::transmute(base + FN_SWISS_B_REHASH);
-        for &(arr_rva, rehash_fn) in &[(BSS_SWISS_A_ARRAY, rehash_a), (BSS_SWISS_B_ARRAY, rehash_b)] {
-            for slot in 0..2usize {
-                let tbl = (base + arr_rva + slot * 16) as *mut u8;
-                let gc = (tbl as *const u32).read();
-                let len = (tbl.add(4) as *const u32).read();
-                let thresh = (((u64::from(gc.wrapping_mul(0x570))).wrapping_mul(0x51eb_851f)) >> 37) as u32;
-                if gc == 0 || len.saturating_add(512) >= thresh {
-                    let want = len.saturating_add(1024).max(256);
-                    rehash_fn(tbl, want);
+    {
+        #[cfg(feature = "tracy")]
+        let _pg = larp_tracy::zone!("p78: pre_grow");
+        unsafe { ensure_scratch_seeded(base) };
+        // Pre-grow double-buffered SwissTables A (`title+0x840D870`) and B (`title+0x840D850`) on Worker 0
+        // BEFORE waking Workers 1..3 so `groups` pointers never reallocate during unlocked inline probes!
+        unsafe {
+            let rehash_a: extern "win64" fn(*mut u8, u32) = std::mem::transmute(base + FN_SWISS_A_REHASH);
+            let rehash_b: extern "win64" fn(*mut u8, u32) = std::mem::transmute(base + FN_SWISS_B_REHASH);
+            for &(arr_rva, rehash_fn) in &[(BSS_SWISS_A_ARRAY, rehash_a), (BSS_SWISS_B_ARRAY, rehash_b)] {
+                for slot in 0..2usize {
+                    let tbl = (base + arr_rva + slot * 16) as *mut u8;
+                    let gc = (tbl as *const u32).read();
+                    let len = (tbl.add(4) as *const u32).read();
+                    let thresh = (((u64::from(gc.wrapping_mul(0x570))).wrapping_mul(0x51eb_851f)) >> 37) as u32;
+                    if gc == 0 || len.saturating_add(512) >= thresh {
+                        let want = len.saturating_add(1024).max(256);
+                        rehash_fn(tbl, want);
+                    }
                 }
             }
-        }
-        // Also pre-grow `title+0x840DCB0` (`cap` at `title+0x840DCA8`, `len` at `title+0x840DCAC`) so `title+0x0291A00`
-        // never reallocates `title+0x840DCB0` while `title+0x4E93BD0` reads it under separate `LOCK_BUCKET`!
-        let dcb0_cap = ((base + BSS_DCB0_CAP) as *const u32).read();
-        let dcb0_len = ((base + BSS_DCB0_LEN) as *const u32).read();
-        if dcb0_cap < dcb0_len.saturating_add(1024) {
-            let grow_dcb0: extern "win64" fn(u32) = std::mem::transmute(base + FN_DCB0_GROW);
-            grow_dcb0(dcb0_len.saturating_add(2048).max(2048));
+            // Also pre-grow `title+0x840DCB0` (`cap` at `title+0x840DCA8`, `len` at `title+0x840DCAC`) so `title+0x0291A00`
+            // never reallocates `title+0x840DCB0` while `title+0x4E93BD0` reads it under separate `LOCK_BUCKET`!
+            let dcb0_cap = ((base + BSS_DCB0_CAP) as *const u32).read();
+            let dcb0_len = ((base + BSS_DCB0_LEN) as *const u32).read();
+            if dcb0_cap < dcb0_len.saturating_add(1024) {
+                let grow_dcb0: extern "win64" fn(u32) = std::mem::transmute(base + FN_DCB0_GROW);
+                grow_dcb0(dcb0_len.saturating_add(2048).max(2048));
+            }
         }
     }
     spawn_workers();
@@ -2726,6 +2732,8 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
     let Some((d918_slice_cap, c647e_starts, c644c_starts)) =
         (unsafe { setup_worker_partitions(base, cap_d918, cap_647e, cap_644c) })
     else {
+        #[cfg(feature = "tracy")]
+        let _tf = larp_tracy::zone!("p78: tight_fallback");
         PARALLEL_TIGHT_FALLBACKS.fetch_add(1, Ordering::Relaxed);
         let orig: extern "system" fn(usize) -> u64 =
             unsafe { std::mem::transmute(resolve_p78_rt_vis(base)) };
@@ -2795,9 +2803,13 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
     }
 
     let wt0 = if prof { crate::subrender_order::rdtsc_now() } else { 0 };
-    let w0_entry: extern "win64" fn(usize) =
-        unsafe { std::mem::transmute(WORKER_ENTRIES[0].load(Ordering::Acquire)) };
-    w0_entry(bucket);
+    {
+        #[cfg(feature = "tracy")]
+        let _w0z = larp_tracy::zone!("p78: w0_slice");
+        let w0_entry: extern "win64" fn(usize) =
+            unsafe { std::mem::transmute(WORKER_ENTRIES[0].load(Ordering::Acquire)) };
+        w0_entry(bucket);
+    }
     if prof {
         PROF_WORKER_TSC[0].fetch_add(
             crate::subrender_order::rdtsc_now().wrapping_sub(wt0),
@@ -2808,8 +2820,12 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
     p78_w0_join_b0_slices();
     B0_SLICED_ACTIVE.store(false, Ordering::Release);
 
-    unsafe {
-        merge_worker_partitions(base, d918_slice_cap, &c647e_starts, &c644c_starts);
+    {
+        #[cfg(feature = "tracy")]
+        let _mz = larp_tracy::zone!("p78: merge_partitions");
+        unsafe {
+            merge_worker_partitions(base, d918_slice_cap, &c647e_starts, &c644c_starts);
+        }
     }
     if want_cursors {
         finish_upstream_bucket_exit(
@@ -2859,6 +2875,8 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
             let w3 = crate::subrender_order::tsc_delta_us(PROF_WORKER_TSC[3].load(Ordering::Relaxed) / n_disp);
             tracing::info!(
                 dispatches = n_disp,
+                small_skip = PARALLEL_SMALL_SKIPPED.load(Ordering::Relaxed),
+                tight_fb = PARALLEL_TIGHT_FALLBACKS.load(Ordering::Relaxed),
                 total,
                 dt_us = dt,
                 w_us = format_args!("{w0}/{w1}/{w2}/{w3}"),
@@ -2893,12 +2911,60 @@ mod tests {
         let mut dec = Decoder::with_ip(64, &cw.buf, base as u64, DecoderOptions::NONE);
         let mut instr = Instruction::default();
         let mut count = 0usize;
+        let mut saw_cmp_before_xchg = false;
+        let mut saw_xchg = false;
         while dec.can_decode() {
             dec.decode_out(&mut instr);
             assert!(!instr.is_invalid(), "invalid insn in spinlock wrapper at {:#x}", instr.ip());
+            if instr.mnemonic() == iced_x86::Mnemonic::Cmp && !saw_xchg {
+                saw_cmp_before_xchg = true;
+            } else if instr.mnemonic() == iced_x86::Mnemonic::Xchg {
+                saw_xchg = true;
+            }
             count += 1;
         }
-        assert!(count >= 12, "expected >= 12 insns in seqlocked TTAS spinlock wrapper, got {count}");
+        assert!(count >= 14, "expected >= 14 insns in read-first TTAS seqlocked wrapper, got {count}");
+        assert!(saw_cmp_before_xchg && saw_xchg, "expected read-first cmp before xchg");
+    }
+
+    #[test]
+    fn ttas_647a_stub_executes_uncontended_and_contended() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        } as usize;
+        assert_ne!(page, 0);
+        let lock_addr = page + 0x800;
+        let val_addr = page + 0x804;
+        let mut cw = CodeWriter::new(page, 0x400);
+        let entry = emit_647a_ttas_lock_and_load(&mut cw, lock_addr, val_addr).unwrap();
+        assert_eq!(entry, page);
+        unsafe {
+            std::ptr::copy_nonoverlapping(cw.buf.as_ptr(), page as *mut u8, cw.buf.len());
+            FlushInstructionCache(GetCurrentProcess(), page as *const c_void, cw.buf.len());
+            (lock_addr as *mut u8).write(0);
+            (val_addr as *mut u16).write(0x1234);
+        }
+        let f: extern "win64" fn() -> u16 = unsafe { std::mem::transmute(entry) };
+        assert_eq!(f(), 0x1234);
+        assert_eq!(unsafe { (lock_addr as *const u8).read() }, 1);
+
+        // Contended: background thread holds lock briefly, then updates value and releases.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            unsafe {
+                (val_addr as *mut u16).write(0x5678);
+                (*(lock_addr as *const AtomicBool)).store(false, Ordering::Release);
+            }
+        });
+        assert_eq!(f(), 0x5678);
+        assert_eq!(unsafe { (lock_addr as *const u8).read() }, 1);
+        releaser.join().unwrap();
+        unsafe {
+            let _ = VirtualFree(page as *mut c_void, 0, MEM_RELEASE);
+        }
     }
 
     #[test]
