@@ -41,3 +41,4 @@ pub mod apps;
 pub mod gpu;
 pub mod hle;
 pub mod recomp;
+pub mod w24;

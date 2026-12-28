@@ -1297,19 +1297,23 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                         dering_src_state = sanitize::REST;
                     }
                 }
+                let mv_area = if ctx_flags & DISPLAY_RESOLUTION_MV != 0 {
+                    title.upscale
+                } else {
+                    title.render
+                };
+                let mut sanitized_mv: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> = None;
+                let mut edge_mv_state = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES(
+                    legacy_state(d.resources[MOTION_VECTORS].state) as i32,
+                );
                 if let Some(mv_tex) = host[MOTION_VECTORS] {
-                    let mv_area = if ctx_flags & DISPLAY_RESOLUTION_MV != 0 {
-                        title.upscale
-                    } else {
-                        title.render
-                    };
-                    let src_state = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES(
-                        legacy_state(d.resources[MOTION_VECTORS].state) as i32,
-                    );
+                    let src_state = edge_mv_state;
                     if let Some(sanitize::Output::Copy(clean_mv)) =
                         sanitize::record(list, mv_tex, src_state, sanitize::Kind::Vectors, mv_area)
                     {
                         d.resources[MOTION_VECTORS] = ffx::resource(&clean_mv, ffx::STATE_PIXEL_COMPUTE_READ);
+                        sanitized_mv = Some(clean_mv);
+                        edge_mv_state = sanitize::REST;
                     }
                 }
                 crate::cardzones::own(list, "layer: FidelityFX upscaler (FSR/DittoSR)");
@@ -1369,17 +1373,18 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 if r == ffx::OK
                     && runtime.library == ffx::Library::Amd
                     && running_amd_major() == 3
-                    && title.render != title.upscale
                     && let Some(out_tex) = host[OUTPUT]
                 {
                     let dering_src = denoised_colour
                         .as_ref()
                         .or(sanitized_color.as_ref())
                         .or(host[0]);
-                    if let Some(src_tex) = dering_src {
-                        let out_state = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES(
-                            legacy_state(d.resources[OUTPUT].state) as i32,
-                        );
+                    let out_state = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES(
+                        legacy_state(d.resources[OUTPUT].state) as i32,
+                    );
+                    if title.render != title.upscale
+                        && let Some(src_tex) = dering_src
+                    {
                         dering::record(
                             list,
                             src_tex,
@@ -1388,6 +1393,22 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                             out_state,
                             title.render,
                             title.upscale,
+                        );
+                    }
+                    let edge_mv = sanitized_mv.as_ref().or(host[MOTION_VECTORS]);
+                    if let (Some(src_tex), Some(mv_tex)) = (dering_src, edge_mv) {
+                        edge_guard::record(
+                            list,
+                            src_tex,
+                            dering_src_state,
+                            mv_tex,
+                            edge_mv_state,
+                            out_tex,
+                            out_state,
+                            title.render,
+                            title.upscale,
+                            mv_area,
+                            title.vectors_scale,
                         );
                     }
                 }
@@ -2817,6 +2838,633 @@ void larp_fsr_dering(
             if let Err(e) = crate::host::compile(SOURCE, s!("larp_fsr_dering"), s!("cs_5_1")) {
                 panic!("FSR dering compile failed: {e}");
             }
+        }
+    }
+}
+
+/// FSR 3.1 inward-expansion screen-edge guard (`KnGuardEdge`) and vehicle
+/// stencil seed-recovery shader (`KnHeld` + `KnRecover`), ported from
+/// `76-kestrel-next d5d7222` (`native-lab/kn_edge.hlsl`, `kn_seed.hlsl`) as
+/// embedded runtime FXC `cs_5_1` with zero `.dxil`, zero `dxc.exe`, and zero
+/// SM6 `isfinite()` calls (bitwise IEEE-754 exponent check).
+///
+/// `KnGuardEdge` runs default-ON post-dispatch on AMD FSR 3.x (in-place UAV on
+/// the upscaled output, zero extra VRAM). `SEED_RECOVER_HLSL` is compiled and
+/// validated here for `fgcar::mask` integration (vehicle stencil is not bound
+/// in `fsr::dispatch`).
+pub mod edge_guard {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::core::{Interface, s};
+
+    use super::sanitize;
+
+    const RING_SLOTS: u32 = 32;
+    const SLOT_DESCRIPTORS: u32 = 4;
+    const EDGE_VIEWS: u32 = RING_SLOTS * SLOT_DESCRIPTORS;
+    const CONSTANTS: u32 = 10;
+    const CARD_EDGE_GUARD: &str = "layer: FSR edge guard";
+
+    /// Embedded FXC `cs_5_1` shader implementing `KnGuardEdge` (`0.245 * size`
+    /// inward-expansion edge fade toward the current hudless scene).
+    pub const EDGE_GUARD_HLSL: &str = r#"
+Texture2D<float4> CurrScene : register(t0);
+Texture2D<float2> MotionVecs : register(t1);
+RWTexture2D<float4> Output : register(u0);
+
+cbuffer EdgeParams : register(b0) {
+    uint src_w;
+    uint src_h;
+    uint out_w;
+    uint out_h;
+    uint mv_w;
+    uint mv_h;
+    float mv_scale_x;
+    float mv_scale_y;
+    uint has_field;
+    uint pad0;
+};
+
+bool bc_finite1(float v) {
+    return (asuint(v) & 0x7FFFFFFFu) < 0x7F800000u;
+}
+
+bool bc_finite2(float2 v) {
+    uint2 b = asuint(v);
+    return (b.x & 0x7FFFFFFFu) < 0x7F800000u && (b.y & 0x7FFFFFFFu) < 0x7F800000u;
+}
+
+bool bc_finite3(float3 v) {
+    uint3 b = asuint(v);
+    return (b.x & 0x7FFFFFFFu) < 0x7F800000u
+        && (b.y & 0x7FFFFFFFu) < 0x7F800000u
+        && (b.z & 0x7FFFFFFFu) < 0x7F800000u;
+}
+
+float bc_peak(float3 v) {
+    return max(v.x, max(v.y, v.z));
+}
+
+float2 LoadHalfMvUv(float2 uv) {
+    int2 mv_lim = int2(int(mv_w) - 1, int(mv_h) - 1);
+    int2 mv_p = clamp(int2(floor(uv * float2(mv_w, mv_h))), int2(0, 0), mv_lim);
+    float2 raw_mv = MotionVecs.Load(int3(mv_p, 0)).xy;
+    float2 mv_scale = float2(mv_scale_x, mv_scale_y);
+    if (!bc_finite2(raw_mv) || !bc_finite2(mv_scale)) {
+        return float2(0.0f, 0.0f);
+    }
+    return 0.5f * raw_mv * mv_scale / float2(mv_w, mv_h);
+}
+
+bool KnGuardEdge(uint2 pixel, float2 uv, float2 field_px) {
+    const float2 size = float2(out_w, out_h);
+    const float2 margin = min(uv, 1.0f - uv) * size;
+    const float2 limit = size * 0.245f;
+    if (all(margin >= limit))
+        return false;
+    const float2 flow = LoadHalfMvUv(uv);
+    const float2 stepPx = abs(flow * size);
+    if (!bc_finite2(stepPx) || any(stepPx > size))
+        return false;
+    const float2 amount = smoothstep(float2(0.7f, 0.7f), float2(3.0f, 3.0f), stepPx);
+    const float2 inward = -flow * sign(uv - 0.5f);
+    const float2 stretch = smoothstep(float2(0.008f, 0.008f), float2(0.11f, 0.11f), inward);
+    const float2 pad = min(size * 0.068f, stepPx * stretch * 0.50f);
+    const float taper_hi = clamp(size.y * 0.047f, 12.0f, 112.0f);
+    const float2 taper = clamp(stepPx, float2(2.0f, 2.0f), float2(taper_hi, taper_hi));
+    const float2 outside = 1.0f - smoothstep(float2(0.0f, 0.0f), taper, margin - stepPx - pad);
+    const float2 coverage = outside * amount * (1.0f - smoothstep(0.79f * limit, limit, margin));
+    const float weight = max(coverage.x, coverage.y);
+    if (!bc_finite1(weight) || weight < 1.0f / 512.0f)
+        return false;
+    if (has_field != 0u && any(abs(field_px) > 0.40f))
+        return false;
+    int2 src_lim = int2(int(src_w) - 1, int(src_h) - 1);
+    int2 src_p = clamp(int2(floor(uv * float2(src_w, src_h))), int2(0, 0), src_lim);
+    const float4 raw = Output[pixel];
+    const float3 now = CurrScene.Load(int3(src_p, 0)).rgb;
+    if (!bc_finite3(raw.rgb) || !bc_finite3(now))
+        return false;
+    const float3 result = lerp(raw.rgb, now, weight);
+    if (bc_peak(abs(result - raw.rgb)) > 0.5f / 255.0f) {
+        Output[pixel] = float4(result, raw.a);
+    }
+    return true;
+}
+
+[numthreads(8, 8, 1)]
+void larp_fsr_edge_guard(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= out_w || id.y >= out_h || src_w == 0u || src_h == 0u || mv_w == 0u || mv_h == 0u)
+        return;
+    float2 uv = (float2(id.xy) + 0.5f) / float2(out_w, out_h);
+    KnGuardEdge(id.xy, uv, float2(0.0f, 0.0f));
+}
+"#;
+
+    /// Embedded FXC `cs_5_1` shader implementing `KnHeld` and `KnRecover`
+    /// vehicle stencil seed recovery (`76-kestrel-next d5d7222`,
+    /// `native-lab/kn_seed.hlsl`) with bitwise finite checks.
+    pub const SEED_RECOVER_HLSL: &str = r#"
+Texture2D<uint2> Stencil : register(t0);
+Texture2D<float2> Motion : register(t1);
+Texture2D<float> Depth : register(t2);
+Texture2D<uint> MarkBefore : register(t3);
+RWTexture2D<uint> SeedMaskOut : register(u0);
+
+cbuffer SeedParams : register(b0) {
+    uint2 RenderSize;
+    uint2 VectorsSize;
+    float2 MotionScale;
+    uint SeedMask;
+    uint SeedValue;
+    uint DepthInverted;
+    uint BeforeValid;
+    float StillPx;
+    float HeldPx;
+    float AnchorReach;
+    float JumpRatio;
+    float Zoom;
+};
+
+bool bc_finite2(float2 v) {
+    uint2 b = asuint(v);
+    return (b.x & 0x7FFFFFFFu) < 0x7F800000u && (b.y & 0x7FFFFFFFu) < 0x7F800000u;
+}
+
+float ZoomPx(int2 p) {
+    return length(float2(p) + 0.5f - 0.5f * float2(RenderSize)) * abs(1.0f - 1.0f / max(Zoom, 0.5f));
+}
+
+float FromAnchor(uint2 p) {
+    return length(float2(p) + 0.5f - float2(0.5f, 0.75f) * float2(RenderSize));
+}
+
+bool Body(int2 p) {
+    return (Stencil.Load(int3(p, 0)).g & SeedMask) == SeedValue;
+}
+
+float Nearness(int2 p) {
+    const float z = Depth.Load(int3(p, 0));
+    return max(DepthInverted != 0u ? z : 1.0f - z, 1e-12f);
+}
+
+bool Joined(float a, float b) {
+    return max(a, b) <= min(a, b) * JumpRatio;
+}
+
+float2 MotionVectorPx(int2 p) {
+    const float2 toVectors = float2(VectorsSize) / float2(RenderSize);
+    const uint2 v = min(uint2((float2(max(p, int2(0, 0))) + 0.5f) * toVectors), VectorsSize - 1u);
+    return Motion.Load(int3(v, 0)).xy * MotionScale / toVectors;
+}
+
+float KnHeld() {
+    return max(HeldPx, min(52.0f, 0.0375f * float(RenderSize.y)));
+}
+
+bool Held(int2 p, float2 mv) {
+    if (BeforeValid == 0u || length(mv) > KnHeld() + ZoomPx(p))
+        return false;
+    const int2 q = p + int2(round(mv));
+    return (all(q >= 0) && all(q < int2(RenderSize)) && MarkBefore.Load(int3(q, 0)) == 1u)
+        || MarkBefore.Load(int3(p, 0)) == 1u;
+}
+
+bool KnRecover(int2 p, float2 mv) {
+    const float h = float(RenderSize.y);
+    if (FromAnchor(uint2(p)) > 0.105f * h || length(mv) > KnHeld())
+        return false;
+    const int dx = max(2, int(round(0.026f * h)));
+    const int2 left = p - int2(dx, 0);
+    const int2 right = p + int2(dx, 0);
+    const int2 road = p + int2(0, max(4, int(round(0.18f * h))));
+    if (left.x < 0 || right.x >= int(RenderSize.x) || road.y >= int(RenderSize.y))
+        return false;
+    if (!Body(left) || !Body(right) || Body(road))
+        return false;
+    const float nearZ = Nearness(p);
+    if (!Joined(nearZ, Nearness(left)) || !Joined(nearZ, Nearness(right)))
+        return false;
+    const float2 drift = MotionVectorPx(road);
+    const float2 mvLeft = MotionVectorPx(left);
+    const float2 mvRight = MotionVectorPx(right);
+    const float tolerance = max(2.0f, h * 0.004f);
+    return bc_finite2(drift) && bc_finite2(mvLeft) && bc_finite2(mvRight)
+        && length(drift) > max(2.0f, 1.4f * length(mv))
+        && length(drift - mv) > 0.7f * length(drift)
+        && length(mvLeft - mv) < tolerance
+        && length(mvRight - mv) < tolerance;
+}
+
+bool Candidate(uint2 p) {
+    if (FromAnchor(p) > AnchorReach * float(RenderSize.y) || !Body(int2(p)))
+        return false;
+    const float2 mv = MotionVectorPx(int2(p));
+    if (!bc_finite2(mv))
+        return false;
+    if (length(mv) <= StillPx + ZoomPx(int2(p)) || Held(int2(p), mv))
+        return true;
+    return KnRecover(int2(p), mv);
+}
+
+[numthreads(8, 8, 1)]
+void larp_fsr_seed_recover(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= RenderSize) || any(VectorsSize == 0u))
+        return;
+    SeedMaskOut[id.xy] = Candidate(id.xy) ? 1u : 0u;
+}
+"#;
+
+    static PASSES: AtomicU64 = AtomicU64::new(0);
+
+    fn edge_constants(
+        render: [u32; 2],
+        src_tex: [u32; 2],
+        upscale: [u32; 2],
+        out_tex: [u32; 2],
+        mv_area: [u32; 2],
+        mv_tex: [u32; 2],
+        mv_scale: [f32; 2],
+    ) -> Option<([u32; CONSTANTS as usize], [u32; 2])> {
+        let src_w = render[0].min(src_tex[0]);
+        let src_h = render[1].min(src_tex[1]);
+        let out_w = upscale[0].min(out_tex[0]);
+        let out_h = upscale[1].min(out_tex[1]);
+        let mv_w = mv_area[0].min(mv_tex[0]);
+        let mv_h = mv_area[1].min(mv_tex[1]);
+        if src_w == 0
+            || src_h == 0
+            || out_w == 0
+            || out_h == 0
+            || mv_w == 0
+            || mv_h == 0
+            || !mv_scale[0].is_finite()
+            || !mv_scale[1].is_finite()
+        {
+            return None;
+        }
+        let groups = [out_w.div_ceil(sanitize::GROUP), out_h.div_ceil(sanitize::GROUP)];
+        Some((
+            [
+                src_w,
+                src_h,
+                out_w,
+                out_h,
+                mv_w,
+                mv_h,
+                mv_scale[0].to_bits(),
+                mv_scale[1].to_bits(),
+                0,
+                0,
+            ],
+            groups,
+        ))
+    }
+
+    fn ranges() -> [D3D12_DESCRIPTOR_RANGE; 2] {
+        [
+            D3D12_DESCRIPTOR_RANGE {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                NumDescriptors: 2,
+                BaseShaderRegister: 0,
+                RegisterSpace: 0,
+                OffsetInDescriptorsFromTableStart: 0,
+            },
+            D3D12_DESCRIPTOR_RANGE {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                NumDescriptors: 1,
+                BaseShaderRegister: 0,
+                RegisterSpace: 0,
+                OffsetInDescriptorsFromTableStart: 2,
+            },
+        ]
+    }
+
+    fn params(ranges: &[D3D12_DESCRIPTOR_RANGE; 2]) -> [D3D12_ROOT_PARAMETER; 2] {
+        [
+            crate::host::root_param_constants(0, CONSTANTS),
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: ranges.len() as u32,
+                        pDescriptorRanges: ranges.as_ptr(),
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ]
+    }
+
+    fn uav_load_store_supported(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+        // SAFETY: plain query into a struct of its own size on a live device.
+        let ok = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut support).cast(),
+                std::mem::size_of_val(&support) as u32,
+            )
+        };
+        ok.is_ok()
+            && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
+            && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
+            && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0 != 0
+    }
+
+    struct EdgePipeline {
+        views: ID3D12DescriptorHeap,
+        cpu: usize,
+        gpu: u64,
+        step: u32,
+        next: AtomicU32,
+        root: ID3D12RootSignature,
+        pipeline: ID3D12PipelineState,
+    }
+
+    // SAFETY: D3D12 descriptor heap, root signature, and compute PSO are free-threaded.
+    unsafe impl Send for EdgePipeline {}
+    // SAFETY: as above.
+    unsafe impl Sync for EdgePipeline {}
+
+    impl EdgePipeline {
+        fn new(device: &ID3D12Device) -> Result<Self, String> {
+            let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            let code = crate::host::compile(EDGE_GUARD_HLSL, s!("larp_fsr_edge_guard"), s!("cs_5_1"))
+                .map_err(|e| format!("compile failed: {e}"))?;
+            let ranges = ranges();
+            let root = crate::host::root_signature_from_params(device, &params(&ranges))
+                .map_err(|e| format!("root signature failed: {e}"))?;
+            // SAFETY: live device, host-serialized root signature, and compiled CS bytecode.
+            unsafe {
+                let pipeline: ID3D12PipelineState = device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: code.as_ptr().cast(),
+                            BytecodeLength: code.len(),
+                        },
+                        ..Default::default()
+                    })
+                    .map_err(|e| format!("PSO failed: {e}"))?;
+                let views: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: kind,
+                        NumDescriptors: EDGE_VIEWS,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .map_err(|e| format!("heap failed: {e}"))?;
+                Ok(Self {
+                    cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
+                    gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
+                    step: device.GetDescriptorHandleIncrementSize(kind),
+                    views,
+                    next: AtomicU32::new(0),
+                    root,
+                    pipeline,
+                })
+            }
+        }
+    }
+
+    fn pipeline(device: &ID3D12Device) -> Option<&'static EdgePipeline> {
+        static PIPELINE: OnceLock<Option<EdgePipeline>> = OnceLock::new();
+        PIPELINE
+            .get_or_init(|| match EdgePipeline::new(device) {
+                Ok(p) => Some(p),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "upscaler (FSR): edge guard pipeline unavailable; leaving FSR output untouched"
+                    );
+                    None
+                }
+            })
+            .as_ref()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record(
+        list: &crate::host::HostList,
+        src_tex: &ID3D12Resource,
+        src_state: D3D12_RESOURCE_STATES,
+        mv_tex: &ID3D12Resource,
+        mv_state: D3D12_RESOURCE_STATES,
+        out_tex: &ID3D12Resource,
+        out_state: D3D12_RESOURCE_STATES,
+        render: [u32; 2],
+        upscale: [u32; 2],
+        mv_area: [u32; 2],
+        mv_scale: [f32; 2],
+    ) {
+        if src_tex.as_raw() == out_tex.as_raw()
+            || mv_tex.as_raw() == out_tex.as_raw()
+            || src_tex.as_raw() == mv_tex.as_raw()
+        {
+            return;
+        }
+        // SAFETY: live D3D12 resources.
+        let (src_desc, mv_desc, out_desc) = unsafe { (src_tex.GetDesc(), mv_tex.GetDesc(), out_tex.GetDesc()) };
+        for desc in [src_desc, mv_desc, out_desc] {
+            if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                || desc.DepthOrArraySize != 1
+                || desc.SampleDesc.Count != 1
+                || desc.Width == 0
+                || desc.Width > u64::from(u32::MAX)
+                || desc.Height == 0
+            {
+                return;
+            }
+        }
+        if (src_desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != D3D12_RESOURCE_FLAG_NONE
+            || (mv_desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != D3D12_RESOURCE_FLAG_NONE
+            || (out_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == D3D12_RESOURCE_FLAG_NONE
+        {
+            return;
+        }
+        let Some(src_fmt) = sanitize::float_format(src_desc.Format) else { return };
+        let Some(mv_fmt) = sanitize::float_format(mv_desc.Format) else { return };
+        let Some(out_fmt) = sanitize::float_format(out_desc.Format) else { return };
+        let Some((constants, groups)) = edge_constants(
+            render,
+            [src_desc.Width as u32, src_desc.Height],
+            upscale,
+            [out_desc.Width as u32, out_desc.Height],
+            mv_area,
+            [mv_desc.Width as u32, mv_desc.Height],
+            mv_scale,
+        ) else {
+            return;
+        };
+        let Some(host) = crate::host::host() else { return };
+        let device = &host.device;
+        if !uav_load_store_supported(device, out_fmt) {
+            return;
+        }
+        let Some(pipe) = pipeline(device) else { return };
+        let base = (pipe.next.fetch_add(1, Relaxed) % RING_SLOTS) * SLOT_DESCRIPTORS;
+        let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pipe.cpu + ((base + at) * pipe.step) as usize };
+        let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pipe.gpu + u64::from(base * pipe.step) };
+        let srv_desc = |fmt| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+            },
+        };
+        let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: out_fmt,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+            },
+        };
+        let ua = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let srv_read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let needs_src = (src_state.0 & srv_read.0) == 0;
+        let needs_mv = (mv_state.0 & srv_read.0) == 0;
+        let needs_out = (out_state.0 & ua.0) == 0;
+        let mut pre = [(src_tex, src_state, srv_read); 3];
+        let mut post = [(src_tex, srv_read, src_state); 3];
+        let mut count = 0usize;
+        if needs_src {
+            pre[count] = (src_tex, src_state, srv_read);
+            post[count] = (src_tex, srv_read, src_state);
+            count += 1;
+        }
+        if needs_mv {
+            pre[count] = (mv_tex, mv_state, srv_read);
+            post[count] = (mv_tex, srv_read, mv_state);
+            count += 1;
+        }
+        if needs_out {
+            pre[count] = (out_tex, out_state, ua);
+            post[count] = (out_tex, ua, out_state);
+            count += 1;
+        }
+        list.keep(src_tex);
+        list.keep(mv_tex);
+        list.keep(out_tex);
+        list.keep(&pipe.views);
+        crate::cardzones::own(list, CARD_EDGE_GUARD);
+        // SAFETY: live device, open host list, ring descriptor slots, valid enhanced barriers.
+        unsafe {
+            device.CreateShaderResourceView(Some(src_tex), Some(&srv_desc(src_fmt)), cpu(0));
+            device.CreateShaderResourceView(Some(mv_tex), Some(&srv_desc(mv_fmt)), cpu(1));
+            device.CreateUnorderedAccessView(Some(out_tex), None::<&ID3D12Resource>, Some(&uav_desc), cpu(2));
+            if count > 0 {
+                crate::barriers::record_state_transitions7(&list.list7, &pre[..count]);
+            }
+            if !needs_out {
+                crate::barriers::uav_enhanced7(&list.list7, None, crate::barriers::SYNC_ALL_SHADING);
+            }
+            let l = &list.list;
+            l.SetDescriptorHeaps(&[Some(pipe.views.clone())]);
+            l.SetComputeRootSignature(&pipe.root);
+            l.SetPipelineState(&pipe.pipeline);
+            l.SetComputeRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
+            l.SetComputeRootDescriptorTable(1, gpu);
+            l.Dispatch(groups[0], groups[1], 1);
+            if count > 0 {
+                crate::barriers::record_state_transitions7(&list.list7, &post[..count]);
+            }
+            if !needs_out {
+                crate::barriers::uav_enhanced7(&list.list7, None, crate::barriers::SYNC_ALL_SHADING);
+            }
+        }
+        if PASSES.fetch_add(1, Relaxed) == 0 {
+            tracing::info!(
+                src_w = constants[0],
+                src_h = constants[1],
+                out_w = constants[2],
+                out_h = constants[3],
+                mv_w = constants[4],
+                mv_h = constants[5],
+                "upscaler (FSR): FSR 3.1 KnGuardEdge inward-expansion edge fade active (first frame)"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn edge_constants_validate_extents_and_finite_mv_scale() {
+            assert_eq!(
+                edge_constants([0, 720], [1280, 720], [1920, 1080], [1920, 1080], [1280, 720], [1280, 720], [1.0, 1.0]),
+                None
+            );
+            assert_eq!(
+                edge_constants(
+                    [1280, 720],
+                    [1280, 720],
+                    [1920, 1080],
+                    [1920, 1080],
+                    [1280, 720],
+                    [1280, 720],
+                    [f32::NAN, 1.0]
+                ),
+                None
+            );
+            let (c, g) = edge_constants(
+                [1280, 720],
+                [1600, 900],
+                [1920, 1080],
+                [2560, 1440],
+                [1280, 720],
+                [1600, 900],
+                [1.5, -2.0],
+            )
+            .unwrap();
+            assert_eq!(&c[..6], &[1280, 720, 1920, 1080, 1280, 720]);
+            assert_eq!(c[6], 1.5f32.to_bits());
+            assert_eq!(c[7], (-2.0f32).to_bits());
+            assert_eq!(g, [240, 135]);
+        }
+
+        #[test]
+        fn fsr_edge_guard_and_seed_recover_shaders_compile_without_isfinite() {
+            for (src, entry, must_contain) in [
+                (
+                    EDGE_GUARD_HLSL,
+                    s!("larp_fsr_edge_guard"),
+                    &["0.245f", "0.068f", "0.047f", "0.79f", "0.40f", "0x7F800000u", "KnGuardEdge", "larp_fsr_edge_guard"][..],
+                ),
+                (
+                    SEED_RECOVER_HLSL,
+                    s!("larp_fsr_seed_recover"),
+                    &["0.0375f", "52.0f", "0.105f", "0.026f", "0.18f", "0x7F800000u", "KnHeld", "KnRecover", "larp_fsr_seed_recover"][..],
+                ),
+            ] {
+                let code: String = src
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("//"))
+                    .collect();
+                assert!(!code.contains("[RootSignature("));
+                assert!(!code.contains("isfinite("));
+                assert!(!code.contains("isnan("));
+                assert!(!code.contains("isinf("));
+                for needle in must_contain {
+                    assert!(code.contains(needle), "missing {needle:?} in {src}");
+                }
+                if let Err(e) = crate::host::compile(src, entry, s!("cs_5_1")) {
+                    panic!("FSR edge/seed HLSL compile failed: {e}");
+                }
+            }
+            let ranges = ranges();
+            assert_eq!(ranges[0].NumDescriptors, 2);
+            assert_eq!(ranges[0].OffsetInDescriptorsFromTableStart, 0);
+            assert_eq!(ranges[1].NumDescriptors, 1);
+            assert_eq!(ranges[1].OffsetInDescriptorsFromTableStart, 2);
+            let params = params(&ranges);
+            assert_eq!(params[0].ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+            assert_eq!(params[1].ParameterType, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE);
         }
     }
 }

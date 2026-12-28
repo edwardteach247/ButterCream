@@ -39,6 +39,10 @@ pub enum UiMode {
 
 /// Drag past this (squared pixels) before the map pans.
 const DRAG_THRESHOLD_SQ: i32 = 16;
+// `WM_MOUSEMOVE` carries the button state at the time of the move.
+const MK_LBUTTON: usize = 0x0001;
+const MK_RBUTTON: usize = 0x0002;
+const MK_MBUTTON: usize = 0x0010;
 /// Client-pixel motion squared required on the open map before mouse takes over the map cursor
 /// (ignores stationary/synthetic `WM_MOUSEMOVE` messages when a gamepad user opens the map).
 const MAP_CURSOR_ACTIVATE_SQ: i32 = 4;
@@ -137,6 +141,38 @@ pub struct DragStep {
     pub dy_px: i32,
 }
 
+/// The right button's drag on the map (`109-jf b5f1497`): degrees to turn since
+/// last taken, and tilt while held (`-1`, `0`, or `1`; down positive).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Turn {
+    pub degrees: f32,
+    pub tilt: f32,
+}
+
+/// A drag as long as the picture is high turns the map this far.
+const TURN_DEGREES: f32 = 200.0;
+/// Vertical share of picture height required before tilting the map.
+const TILT_AFTER: f32 = 0.08;
+
+static TURN: Mutex<Turn> = Mutex::new(Turn { degrees: 0.0, tilt: 0.0 });
+
+/// Returns turn degrees accumulated since last call while preserving active tilt until button up.
+pub fn take_turn() -> Turn {
+    let mut turn = lock(&TURN);
+    Turn { degrees: std::mem::take(&mut turn.degrees), tilt: turn.tilt }
+}
+
+/// Applies a right-button drag step of `dx` px (currently `down` px below press origin) on a `height`-px picture.
+fn turned(was: Turn, dx: i32, down: i32, height: i32) -> Turn {
+    let height = height.max(1) as f32;
+    let down = down as f32 / height;
+    Turn {
+        // Matches right-stick convention: dragging right lowers heading.
+        degrees: was.degrees - dx as f32 / height * TURN_DEGREES,
+        tilt: if down.abs() >= TILT_AFTER { down.signum() } else { 0.0 },
+    }
+}
+
 static CURSOR_X: AtomicU32 = AtomicU32::new(0x3f00_0000);
 static CURSOR_Y: AtomicU32 = AtomicU32::new(0x3f00_0000);
 static HOVER_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -182,6 +218,7 @@ pub fn take_drag() -> Option<DragStep> {
 fn clear_map_inputs() {
     ZOOM_WHEEL.store(0, Ordering::Relaxed);
     *lock(&DRAG) = None;
+    *lock(&TURN) = Turn::default();
 }
 
 /// Real host gamepad input arrived: yield the map cursor back to the controller
@@ -196,6 +233,7 @@ pub(crate) fn on_pad_activity() {
     let mode = ui.mode;
     *ui = Ui { mode, ..Default::default() };
     *lock(&DRAG) = None;
+    *lock(&TURN) = Turn::default();
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -232,6 +270,12 @@ impl Held {
         self.last_norm = norm;
         Some(((at.0 - from.0.0, at.1 - from.0.1), from.1))
     }
+
+    /// Ends the hold; returns `true` only when released without having dragged.
+    fn release(&mut self) -> bool {
+        let was = std::mem::take(self);
+        was.down && !was.dragged
+    }
 }
 
 #[derive(Debug, Default)]
@@ -241,6 +285,8 @@ struct Ui {
     lmb: Held,
     mmb: Held,
     rmb: bool,
+    /// Right button on the map: click sends back (B), drag turns and tilts the map.
+    map_rmb: Held,
     xb1: bool,
     xb2: bool,
     pulses: Vec<(u32, Instant)>,
@@ -257,6 +303,7 @@ static UI: Mutex<Ui> = Mutex::new(Ui {
     lmb: Held { down: false, origin: (0, 0), last: (0, 0), origin_norm: [0.5; 2], last_norm: [0.5; 2], dragged: false },
     mmb: Held { down: false, origin: (0, 0), last: (0, 0), origin_norm: [0.5; 2], last_norm: [0.5; 2], dragged: false },
     rmb: false,
+    map_rmb: Held { down: false, origin: (0, 0), last: (0, 0), origin_norm: [0.5; 2], last_norm: [0.5; 2], dragged: false },
     xb1: false,
     xb2: false,
     pulses: Vec::new(),
@@ -267,6 +314,18 @@ static UI: Mutex<Ui> = Mutex::new(Ui {
 });
 
 impl Ui {
+    fn map_move_buttons(&mut self, wparam: usize) {
+        if wparam & MK_LBUTTON == 0 {
+            self.lmb = Held::default();
+        }
+        if wparam & MK_MBUTTON == 0 {
+            self.mmb = Held::default();
+        }
+        if wparam & MK_RBUTTON == 0 {
+            self.map_rmb = Held::default();
+            *lock(&TURN) = Turn::default();
+        }
+    }
     fn note_move_xy(&mut self, x: i32, y: i32) -> bool {
         match self.last_xy {
             None => {
@@ -417,9 +476,10 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
     match message {
         wm::WM_MOUSEMOVE => {
             if map {
+                ui.map_move_buttons(wparam);
                 let already_active = map_cursor_active();
                 let moved_enough = ui.note_move_xy(at.0, at.1);
-                if !already_active && !moved_enough && !ui.lmb.down && !ui.mmb.down {
+                if !already_active && !moved_enough && !ui.lmb.down && !ui.mmb.down && !ui.map_rmb.down {
                     return false;
                 }
                 if size.is_some() {
@@ -437,6 +497,12 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
                         }
                         None => *drag = Some(DragStep { prev_norm: prev, cur_norm: norm, dx_px: dx, dy_px: dy }),
                     }
+                }
+                if let Some(((dx, _), _)) = ui.map_rmb.moved(at, norm)
+                    && let Some((_, height)) = size
+                {
+                    let mut turn = lock(&TURN);
+                    *turn = turned(*turn, dx, at.1 - ui.map_rmb.origin.1, height);
                 }
             } else if size.is_some() {
                 place(norm);
@@ -473,12 +539,23 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
         wm::WM_MBUTTONDOWN | wm::WM_MBUTTONUP => {}
         wm::WM_RBUTTONDOWN => {
             if map {
+                // Back (B) is emitted on release only if not dragged.
+                place(norm);
+                ui.last_xy = Some(at);
                 set_map_cursor_active(true);
+                ui.map_rmb.press(at, norm);
+            } else {
+                ui.rmb = true;
+                ui.pulse(B);
             }
-            ui.rmb = true;
-            ui.pulse(B);
         }
-        wm::WM_RBUTTONUP => ui.rmb = false,
+        wm::WM_RBUTTONUP => {
+            ui.rmb = false;
+            if ui.map_rmb.release() && map {
+                ui.pulse(B);
+            }
+            lock(&TURN).tilt = 0.0;
+        }
         wm::WM_XBUTTONDOWN | wm::WM_XBUTTONUP => {
             let down = message == wm::WM_XBUTTONDOWN;
             let (held, button) =
@@ -522,6 +599,8 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
     }
     if !held(2) {
         ui.rmb = false;
+        ui.map_rmb = Held::default();
+        lock(&TURN).tilt = 0.0;
     }
     if !held(4) {
         ui.mmb = Held::default();
@@ -634,5 +713,25 @@ mod tests {
         assert!(should_skip_cross_thread_walk(false));
         assert!(!should_skip_cross_thread_walk(true));
         set_frame_hooked(false);
+    }
+
+    #[test]
+    fn a_right_drag_turns_the_map_and_tilts_it_only_well_up_or_down() {
+        let turn = turned(Turn::default(), 108, 20, 1080);
+        assert!((turn.degrees + TURN_DEGREES / 10.0).abs() < 0.01 && turn.tilt == 0.0, "{turn:?}");
+        assert!((turned(turn, 108, 20, 1080).degrees + TURN_DEGREES / 5.0).abs() < 0.01);
+        assert_eq!(turned(Turn::default(), 0, 200, 1080).tilt, 1.0);
+        assert_eq!(turned(Turn::default(), 0, -200, 1080).tilt, -1.0);
+    }
+
+    #[test]
+    fn a_right_click_on_the_map_is_back_and_a_right_drag_is_not() {
+        let mut ui = Ui { mode: UiMode::Map, ..Default::default() };
+        ui.map_rmb.press((100, 100), [0.5; 2]);
+        assert!(ui.map_rmb.moved((101, 101), [0.5; 2]).is_none());
+        assert!(ui.map_rmb.release());
+        ui.map_rmb.press((100, 100), [0.5; 2]);
+        assert!(ui.map_rmb.moved((140, 100), [0.6; 2]).is_some());
+        assert!(!ui.map_rmb.release());
     }
 }
