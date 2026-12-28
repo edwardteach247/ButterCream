@@ -3748,6 +3748,17 @@ impl Seen {
         }
     }
 
+    /// Prefetches the `SeenSlot` cache line for `n` without allocating a page.
+    #[inline(always)]
+    fn prefetch_slot(&self, n: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(Some(page)) = self.pages.get(n >> SEEN_PAGE_SHIFT) {
+            prefetch_t0(&page[n & SEEN_PAGE_MASK]);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = n;
+    }
+
     #[inline(always)]
     fn slot_mut(&mut self, n: usize) -> &mut SeenSlot {
         let p = n >> SEEN_PAGE_SHIFT;
@@ -3834,12 +3845,6 @@ impl Seen {
     #[cfg(feature = "diagnostics")]
     #[inline(always)]
     fn is_named(&self, n: usize) -> bool {
-        (self.slot(n).live_gen & LIVE_EPOCH_MASK) == self.live_epoch
-    }
-
-    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
-    #[inline(always)]
-    fn is_named_fast(&self, n: usize) -> bool {
         (self.slot(n).live_gen & LIVE_EPOCH_MASK) == self.live_epoch
     }
 
@@ -8460,6 +8465,9 @@ impl State {
         heap_bounds: &mut Option<DirectHeapBounds>,
     ) -> Option<u64> {
         let (heap_key, slot_va) = self.direct_slot_va(compute, d, heap_bounds)?;
+        if slot_va != 0 && slot_va != u64::MAX {
+            prefetch_t0(slot_va as *const u8);
+        }
         let end_flags = d.end | if cbv { DIRECT_CBV_KEY } else { 0 };
         let probe = self.direct.prefetch_handle_miss_probe(slot_va, end_flags);
         let (rec_i, rec_gen) = crate::descriptor::view_head(slot_va)?;
@@ -14291,14 +14299,23 @@ impl State {
         let stage_ctx = (n_entries > 0).then(|| stage_ctx_ref(req.stage_ctx_cache, req.now.moved));
         #[cfg(not(feature = "diagnostics"))]
         let prefetch_next_tls = ctx.staged_here && is_transient && all_in_heap;
-        #[cfg(not(feature = "diagnostics"))]
-        let prefetch_req_table = !looked_reused && all_in_heap;
+        let prefetch_req_table = !looked_reused && req.in_heap > 0 && req.table != 0;
         #[cfg(not(feature = "diagnostics"))]
         let mut prefetched_idx: usize = usize::MAX;
         #[cfg(not(feature = "diagnostics"))]
         let mut prefetched_rec = std::mem::MaybeUninit::<[u64; 4]>::uninit();
         #[cfg(not(feature = "diagnostics"))]
         let mut prefetched_tls: Option<(crate::descriptor::stage::Quick, *const crate::descriptor::stage::Kept)> = None;
+        if prefetch_req_table {
+            let prime = n_entries.min(4);
+            for j in 0..prime {
+                // SAFETY: `j < prime <= n_entries == built.entries.len()`.
+                let next_k = unsafe { (*entries_ptr.add(j)) & tablefill::INDEX };
+                if all_in_heap || next_k < req.in_heap {
+                    prefetch_t0((req.table + u64::from(next_k) * 32) as *const u8);
+                }
+            }
+        }
         // Hold one re-entrant `TableGuard` across the entry loop so inner
         // `list_entry` / `quick_lookup_ctx` misses reuse `depth > 0` without
         // repeating epoch loads, slot stores, or `SeqCst` compiler fences.
@@ -14306,17 +14323,12 @@ impl State {
         let _table_guard = (opt_on && n_entries > 0 && ctx.staged_here)
             .then(crate::descriptor::stage::TableGuard::enter_hoisted);
         for i in 0..n_entries {
-            #[cfg(not(feature = "diagnostics"))]
             if prefetch_req_table && i + 4 < n_entries {
-                // SAFETY: `i + 4 < n_entries == built.entries.len()` and `all_in_heap` guarantees `next_k < req.in_heap`.
+                // SAFETY: `i + 4 < n_entries == built.entries.len()`.
                 let next_k = unsafe { (*entries_ptr.add(i + 4)) & tablefill::INDEX };
-                prefetch_t0((req.table + u64::from(next_k) * 32) as *const u8);
-            }
-            #[cfg(feature = "diagnostics")]
-            if !looked_reused && all_in_heap && i + 4 < n_entries {
-                // SAFETY: `i + 4 < n_entries == built.entries.len()` and `all_in_heap` guarantees `next_k < req.in_heap`.
-                let next_k = unsafe { (*entries_ptr.add(i + 4)) & tablefill::INDEX };
-                prefetch_t0((req.table + u64::from(next_k) * 32) as *const u8);
+                if all_in_heap || next_k < req.in_heap {
+                    prefetch_t0((req.table + u64::from(next_k) * 32) as *const u8);
+                }
             }
             // SAFETY: `i < n_entries == built.entries.len()`.
             let e = unsafe { *entries_ptr.add(i) };
@@ -14564,9 +14576,8 @@ impl State {
                                     let next_tls = if let Some((next_n, next_q, next_kept)) =
                                         stage_ctx.tls_peek_kept_for_raw(w0, w1, w3_lo)
                                     {
-                                        if !self.seen.is_named_fast(next_n) {
-                                            crate::descriptor::stage::prefetch_kept(next_kept);
-                                        }
+                                        self.seen.prefetch_slot(next_n);
+                                        crate::descriptor::stage::prefetch_kept(next_kept);
                                         Some((next_q, next_kept))
                                     } else {
                                         None
@@ -17020,6 +17031,9 @@ impl State {
                 }
             }
             let numbered = stage_ctx.numbered(q.index);
+            if let Some(n) = numbered {
+                self.seen.prefetch_slot(n);
+            }
             // Hoist `!read` fast exit before `prefetch_kept`, `slot_mut`, and
             // `finish_take_hint_fast`: reads `Seen` without allocating a page or
             // dirtying cache lines when `!named`.

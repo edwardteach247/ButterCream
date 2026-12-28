@@ -1564,6 +1564,7 @@ core::arch::global_asm!(
     "mov eax, ecx",
     "lea rcx, [rax + 2*rax]",
     "lea r10, [r10 + 8*rcx]",
+    "prefetcht0 byte ptr [r10]",
     "movzx eax, byte ptr [r10 + 0x14]",
     "test al, 1",
     "jz 3f",
