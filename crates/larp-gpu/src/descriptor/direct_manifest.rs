@@ -299,12 +299,15 @@ pub fn direct_sm66_bindless_env_enabled() -> bool {
     on
 }
 
-/// Returns whether `LARP_DIRECT_SM66_BINDLESS` is active on the live host GPU
-/// (Step B default-ON on SM 6.6 + Binding Tier 3 GPUs; fail-closed OFF if `!sm66`
-/// or `LARP_DIRECT_SM66_BINDLESS=0`).
+/// Returns whether `LARP_DIRECT_SM66_BINDLESS` is active on the live host GPU:
+/// requires the env kill-switch not to be disabled (`!= 0`), shaders to actually
+/// be emitted with SM 6.6 direct bindless (`larp_shader::emit::direct_sm66_bindless()`,
+/// which defaults `false`), AND SM 6.6 + Binding Tier 3 hardware capability.
 #[inline(always)]
 pub fn direct_sm66_bindless_enabled() -> bool {
-    direct_sm66_bindless_env_enabled() && sm66_capable()
+    direct_sm66_bindless_env_enabled()
+        && larp_shader::emit::direct_sm66_bindless()
+        && sm66_capable()
 }
 
 #[inline(always)]
