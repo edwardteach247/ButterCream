@@ -39,8 +39,10 @@ const BUILD_1021: &str = "b99f876b74d4a77f";
 
 // Workers `0..active` dynamically steal chunks of each bucket (`0` = caller, `1..active` =
 // persistent OS threads `larp-p78-1..`). Compiled capacity supports up to `MAX_WORKERS = 8`:
-// - Default `6` (`DEFAULT_HIGH_CORE_WORKERS`) on `>= 16` logical-thread CPUs (e.g. 8C/16T
-//   `7700X`, 16C/24T `14650HX`, X3D) — kept conservative until paired A/B proves `8` wins.
+// - Default `8` (`DEFAULT_HIGH_CORE_WORKERS`) on `>= 16` logical-thread CPUs (e.g. 8C/16T
+//   `7700X`, 16C/24T `14650HX`, X3D) — paired A/B on `7700X` with `768`-slot wide `d918` slabs
+//   and `CHUNK=48` cut `dt_us` `-24%` (`860..1002 -> 700..710`), `w1..w7 <= 0.50 ms`, `fallback_6w=0`.
+// - Mid-tier budget fallback `6` (`MID_FALLBACK_WORKERS`) when staging headroom cannot grant 8 slabs.
 // - Default `4` (`FALLBACK_WORKERS`) on `< 16` logical-thread CPUs (e.g. 4C/8T, 6C/12T).
 // - Optional env override `LARP_P78_WORKERS=4..=8` (or `=1` serial kill-switch).
 // - Optional env override `LARP_P78_CHUNK=16..=96` (default `48`), clamped to keep
@@ -57,7 +59,8 @@ const BUILD_1021: &str = "b99f876b74d4a77f";
 //   `inc dword ptr [b1+0x110]` while `title+0x3262946..title+0x3262970` compares `[b1+0x110]` against
 //   `[b1+0x330]`.
 const MAX_WORKERS: usize = 8;
-const DEFAULT_HIGH_CORE_WORKERS: usize = 6;
+const DEFAULT_HIGH_CORE_WORKERS: usize = 8;
+const MID_FALLBACK_WORKERS: usize = 6;
 const FALLBACK_WORKERS: usize = 4;
 const HIGH_CORE_THREADS_THRESHOLD: usize = 16;
 const DISPATCH_SEQ_MASK: u32 = 0x0FFF_FFFF;
@@ -457,8 +460,8 @@ unsafe fn set_mxcsr(v: u32) {
 /// Resolves the target p78 slice-worker count from logical thread count and
 /// optional `LARP_P78_WORKERS` override (`1` = serial kill-switch, `4..=8` =
 /// active pool size; values outside `4..=8` clamp to `4..=8`; unset/invalid
-/// defaults to `6` (`DEFAULT_HIGH_CORE_WORKERS`) on `>= 16` logical threads,
-/// else `4`, keeping auto-count conservative until paired A/B proves `8` wins).
+/// defaults to `8` (`DEFAULT_HIGH_CORE_WORKERS`) on `>= 16` logical threads,
+/// else `4`, with per-frame `8 -> 6 -> 4 -> serial` staging budget fallback).
 fn resolve_configured_workers(logical_threads: usize, raw_env: Option<&str>) -> usize {
     if let Some(raw) = raw_env
         && let Ok(n) = raw.trim().parse::<usize>()
@@ -531,7 +534,7 @@ const fn next_dispatch_seq(prev_word: u32) -> u32 {
 /// preserving `2x` `D918_REFILL_HEADROOM` (`384`) per worker.
 #[inline]
 const fn d918_slab_for_workers(active_workers: usize) -> u32 {
-    if active_workers > DEFAULT_HIGH_CORE_WORKERS {
+    if active_workers > MID_FALLBACK_WORKERS {
         D918_SLAB_SIZE_WIDE
     } else {
         D918_SLAB_SIZE
@@ -558,14 +561,14 @@ const fn choose_active_workers_for_budget(
     {
         return Some(configured);
     }
-    let mid = DEFAULT_HIGH_CORE_WORKERS as u32;
-    let mid_d918 = d918_slab_for_workers(DEFAULT_HIGH_CORE_WORKERS);
-    if configured > DEFAULT_HIGH_CORE_WORKERS
+    let mid = MID_FALLBACK_WORKERS as u32;
+    let mid_d918 = d918_slab_for_workers(MID_FALLBACK_WORKERS);
+    if configured > MID_FALLBACK_WORKERS
         && avail_d918 >= mid * mid_d918
         && avail_647e >= mid * 256
         && (cap_644c == 0 || avail_644c >= mid * 32)
     {
-        return Some(DEFAULT_HIGH_CORE_WORKERS);
+        return Some(MID_FALLBACK_WORKERS);
     }
     let fb = FALLBACK_WORKERS as u32;
     let fb_d918 = d918_slab_for_workers(FALLBACK_WORKERS);
@@ -3120,7 +3123,7 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         return r;
     };
 
-    if target_workers > DEFAULT_HIGH_CORE_WORKERS && active_workers == DEFAULT_HIGH_CORE_WORKERS {
+    if target_workers > MID_FALLBACK_WORKERS && active_workers == MID_FALLBACK_WORKERS {
         PARALLEL_FALLBACK_6W.fetch_add(1, Ordering::Relaxed);
     } else if target_workers > FALLBACK_WORKERS && active_workers == FALLBACK_WORKERS {
         PARALLEL_FALLBACK_4W.fetch_add(1, Ordering::Relaxed);
@@ -3550,20 +3553,21 @@ mod tests {
     #[test]
     fn worker_count_scales_to_8_and_rel32_span_check() {
         assert_eq!(MAX_WORKERS, 8);
-        assert_eq!(DEFAULT_HIGH_CORE_WORKERS, 6);
+        assert_eq!(DEFAULT_HIGH_CORE_WORKERS, 8);
+        assert_eq!(MID_FALLBACK_WORKERS, 6);
         assert_eq!(FALLBACK_WORKERS, 4);
         assert_eq!(CODE_SLAB_BYTES, 0x14_0000);
         assert_eq!(SHARED_DATA_OFF, 8 * WORKER_DATA_STRIDE);
         assert_eq!(DATA_SLAB_BYTES, 8 * WORKER_DATA_STRIDE + SHARED_DATA_BYTES);
 
-        // Runtime policy: >= 16 logical threads => 6 (conservative default until A/B proves 8),
+        // Runtime policy: >= 16 logical threads => 8 (proven -24% dt_us with 768-slot wide slabs),
         // < 16 => 4, explicit env overrides 4..=8 honored.
         assert_eq!(resolve_configured_workers(8, None), 4);
         assert_eq!(resolve_configured_workers(12, None), 4);
         assert_eq!(resolve_configured_workers(15, None), 4);
-        assert_eq!(resolve_configured_workers(16, None), 6);
-        assert_eq!(resolve_configured_workers(24, None), 6);
-        assert_eq!(resolve_configured_workers(32, None), 6);
+        assert_eq!(resolve_configured_workers(16, None), 8);
+        assert_eq!(resolve_configured_workers(24, None), 8);
+        assert_eq!(resolve_configured_workers(32, None), 8);
         assert_eq!(resolve_configured_workers(16, Some("1")), 1);
         assert_eq!(resolve_configured_workers(16, Some(" 4 ")), 4);
         assert_eq!(resolve_configured_workers(8, Some("5")), 5);
@@ -3572,7 +3576,7 @@ mod tests {
         assert_eq!(resolve_configured_workers(16, Some("8")), 8);
         assert_eq!(resolve_configured_workers(16, Some("2")), 4);
         assert_eq!(resolve_configured_workers(16, Some("12")), 8);
-        assert_eq!(resolve_configured_workers(16, Some("bogus")), 6);
+        assert_eq!(resolve_configured_workers(16, Some("bogus")), 8);
         assert_eq!(resolve_configured_workers(12, Some("0")), 4);
 
         // Dispatch word packing + 28-bit wrap skipping 0.
@@ -3835,7 +3839,7 @@ mod tests {
 
         // Verify disjoint, contiguous initial `d918` slabs and exact-ceiling `647e`/`644c`
         // partitions for 4, 6, and 8 active workers (zero overlap with dynamic refill pool).
-        for active in [FALLBACK_WORKERS, DEFAULT_HIGH_CORE_WORKERS, MAX_WORKERS] {
+        for active in [FALLBACK_WORKERS, MID_FALLBACK_WORKERS, MAX_WORKERS] {
             let slab = d918_slab_for_workers(active);
             let (ds, de, dnext) = compute_d918_initial_ranges(active, 292, 8192, slab);
             assert_eq!(ds[0], 292);
