@@ -3,7 +3,7 @@
 //! what a hook learns goes to the graphics side.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use larp_loader::larp_titledb::rvadb::{self, resolve_rva};
 
@@ -563,6 +563,107 @@ const SETTINGS_CAVE_LEN: usize = 59;
 /// into `SETTINGS_CAVE` (`+0x55ff285`) so `ultrawide_output`, `ui_pool_for_resolution`,
 /// and `ensure_two_plane_ui_for_default_4k` never double-patch the site.
 static SETTINGS_COPY_INSTALLED: AtomicBool = AtomicBool::new(false);
+/// Shared UI-recreate pulse consumed once by `HudRecreateUiCompare` (`0x0248_D829`).
+static LIVE_RECREATE_UI: AtomicU8 = AtomicU8::new(0);
+static RECREATE_UI_INSTALLED: AtomicBool = AtomicBool::new(false);
+static UI_POOL_DYNAMIC_INSTALLED: AtomicBool = AtomicBool::new(false);
+static LIVE_UI_POOL_PTR: AtomicUsize = AtomicUsize::new(0);
+static LIVE_OUTPUT_PTR: AtomicUsize = AtomicUsize::new(0);
+static LIVE_OUTPUT_BASE: AtomicUsize = AtomicUsize::new(0);
+static LIVE_OUTPUT_SERIES_S: AtomicBool = AtomicBool::new(false);
+static LISTENERS_READY_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Safe `ReadProcessMemory` read of a `u64` inside this process (zero fault risk).
+fn peek_u64(addr: usize) -> Option<u64> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if addr < 0x1_0000 {
+        return None;
+    }
+    let mut out = 0u64;
+    let mut done = 0usize;
+    // SAFETY: `ReadProcessMemory` validates readability without faulting.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            addr as *const core::ffi::c_void,
+            (&mut out as *mut u64).cast(),
+            core::mem::size_of::<u64>(),
+            &mut done,
+        )
+    };
+    (ok != 0 && done == core::mem::size_of::<u64>()).then_some(out)
+}
+
+/// Retail 1.0.2.1 boot-init DAG and frame-reset listener singletons checked before
+/// raising `g_frame_reset_request` (prevents the `+0x577d480` / `+0x2a615de` NULL deref
+/// when changing `upscaler`, `upscaler_mode`, or `resolution` live).
+fn reset_listeners_ready() -> bool {
+    const SETTINGS_LISTENER_SINGLETON: usize = 0x07b9_7610;
+    const RADAR_TXD_SINGLETON: usize = 0x0861_5fe8;
+    const RESET_LISTENER_35_SINGLETON: usize = 0x07bc_7e78;
+    const BOOT_INIT_DAG: usize = 0x0984_4898;
+    if LISTENERS_READY_DONE.load(Ordering::Acquire) {
+        return true;
+    }
+    let base = LIVE_OUTPUT_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    let ready = peek_u64(base + SETTINGS_LISTENER_SINGLETON).is_some_and(|p| p >= 0x1_0000)
+        && peek_u64(base + RESET_LISTENER_35_SINGLETON).is_some_and(|p| p >= 0x1_0000)
+        && peek_u64(base + BOOT_INIT_DAG) == Some(0)
+        && peek_u64(base + RADAR_TXD_SINGLETON)
+            .filter(|&p| p >= 0x1_0000)
+            .is_some_and(|render_ptr| {
+                peek_u64(render_ptr as usize + 0xc68).is_some_and(|p| p >= 0x1_0000)
+                    && peek_u64(render_ptr as usize + 0xc78).is_some_and(|p| p >= 0x1_0000)
+            });
+    if ready {
+        LISTENERS_READY_DONE.store(true, Ordering::Release);
+        tracing::info!("settings: boot frame-reset listener singletons ready; live res/upscaler resets unlocked");
+    }
+    ready
+}
+
+/// Requests that the next frame reset rebuild the title's UI pool and surfaces.
+pub(crate) fn pulse_recreate_ui() {
+    LIVE_RECREATE_UI.store(1, Ordering::Release);
+}
+
+/// Preserves the game's UI legacy-flag comparison unless `request` was pulsed to `1`.
+fn recreate_ui_compare_stub(request: usize, title_flag: usize) -> Vec<u8> {
+    let mut code = vec![0x52, 0x50, 0x48, 0xba]; // push rdx; push rax; mov rdx, request
+    code.extend_from_slice(&(request as u64).to_le_bytes());
+    code.extend_from_slice(&[0x31, 0xc0, 0x86, 0x02, 0x84, 0xc0, 0x58, 0x75, 0x0e]);
+    // xor eax,eax; xchg [rdx],al; test al,al; pop rax; jnz force
+    code.extend_from_slice(&[0x48, 0xba]); // mov rdx, title_flag
+    code.extend_from_slice(&(title_flag as u64).to_le_bytes());
+    code.extend_from_slice(&[0x38, 0x02, 0x5a, 0xc3]); // cmp [rdx],al; pop rdx; ret
+    code.extend_from_slice(&[0x5a, 0xc3]); // force: pop rdx; ret (ZF = 0)
+    code
+}
+
+/// Installs the shared `HudRecreateUiCompare` (`0x0248_D829`) stub at most once.
+pub(crate) fn install_recreate_ui_compare_stub(blake3_hex: &str, base: usize) -> anyhow::Result<bool> {
+    anyhow::ensure!(blake3_hex == RETAIL_BUILD, "unsupported build for live UI recreate stub");
+    if RECREATE_UI_INSTALLED.load(Ordering::Acquire) {
+        return Ok(true);
+    }
+    let db = larp_loader::larp_titledb::TitleDb::retail_1_0_2_1();
+    let compare = db
+        .resolve(base, larp_loader::larp_titledb::SymbolId::HudRecreateUiCompare)
+        .ok_or_else(|| anyhow::anyhow!("HUD compare site missing from TitleDb"))?;
+    let legacy_flag = db
+        .resolve(base, larp_loader::larp_titledb::SymbolId::HudLegacyUiFlag)
+        .ok_or_else(|| anyhow::anyhow!("HUD legacy UI flag missing from TitleDb"))?;
+    let expected = [0x38, 0x05, 0xc5, 0x60, 0x4b, 0x08];
+    let stub = recreate_ui_compare_stub(&LIVE_RECREATE_UI as *const AtomicU8 as usize, legacy_flag);
+    // SAFETY: verified retail image; called before title threads start.
+    unsafe { larp_loader::call_stub(compare, &expected, &stub) }?;
+    RECREATE_UI_INSTALLED.store(true, Ordering::Release);
+    Ok(true)
+}
 
 /// Cave stub that enables RAGE's 2-plane UI switch (`[rsi+0x638] = 1`) and
 /// UI plane size (`[rsi+0x63C/+0x640] = legacy`) on every settings store while
@@ -663,9 +764,21 @@ fn install_two_plane_ui_cave(
 }
 
 /// Our code for the cave: the copy's store (as `vmovdqu`, the same store),
-/// then the three settings as Series S has them, with `output` as the output,
-/// and the jump back after the patched site.
+/// then the three settings as Series S has them, with `output` (or mutable
+/// `output_stage` when provided) as the output, and the jump back after the
+/// patched site.
+#[cfg(test)]
 fn settings_cave_bytes(base: usize, output: (u32, u32), legacy: (u32, u32), stage: Option<usize>) -> anyhow::Result<Vec<u8>> {
+    settings_cave_bytes_live(base, output, legacy, stage, None)
+}
+
+fn settings_cave_bytes_live(
+    base: usize,
+    output: (u32, u32),
+    legacy: (u32, u32),
+    stage: Option<usize>,
+    output_stage: Option<usize>,
+) -> anyhow::Result<Vec<u8>> {
     let pair = |w: u32, h: u32| (u64::from(h) << 32 | u64::from(w)).to_le_bytes();
     let mut cave = Vec::with_capacity(SETTINGS_CAVE_LEN);
     cave.extend_from_slice(&[0xc5, 0xfe, 0x7f, 0x86, 0x38, 0x06, 0, 0]); // vmovdqu [rsi+0x638], ymm0
@@ -682,8 +795,15 @@ fn settings_cave_bytes(base: usize, output: (u32, u32), legacy: (u32, u32), stag
         cave.extend_from_slice(&pair(legacy.0, legacy.1));
     }
     cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x3c, 0x06, 0, 0]); // mov [rsi+0x63c], rax
-    cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, output size
-    cave.extend_from_slice(&pair(output.0, output.1));
+    if let Some(out_stage) = output_stage {
+        cave.extend_from_slice(&[0x48, 0x8b, 0x05]); // mov rax, [rip + disp32]
+        let next = base + SETTINGS_CAVE as usize + cave.len() + 4;
+        let displacement = i32::try_from(out_stage as i64 - next as i64)?;
+        cave.extend_from_slice(&displacement.to_le_bytes());
+    } else {
+        cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, output size
+        cave.extend_from_slice(&pair(output.0, output.1));
+    }
     cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x54, 0x06, 0, 0]); // mov [rsi+0x654], rax
     cave.extend_from_slice(&[0xc5, 0xf8, 0x77]); // vzeroupper
     let back = i64::from(SETTINGS_COPY) + SETTINGS_COPY_LEN as i64 - (i64::from(SETTINGS_CAVE) + cave.len() as i64 + 5);
@@ -702,13 +822,121 @@ fn settings_copy_bytes() -> anyhow::Result<[u8; SETTINGS_COPY_LEN]> {
     Ok(site)
 }
 
-/// Replace the allocator's `mov ecx, immediate` with a read of a mutable
-/// size. The call stub preserves flags and has the same net stack effect.
-fn ui_pool_load_stub(address: usize) -> Vec<u8> {
-    let mut code = vec![0x48, 0xb9]; // mov rcx, address
+/// Replace the allocator's `mov ecx, immediate` (Series X) or `mov eax, immediate`
+/// (Series S) with a read of a mutable size. Preserves flags and stack depth.
+fn ui_pool_load_stub(address: usize, series_s: bool) -> Vec<u8> {
+    let mut code = vec![0x48, if series_s { 0xb8 } else { 0xb9 }]; // mov rax/rcx, address
     code.extend_from_slice(&(address as u64).to_le_bytes());
-    code.extend_from_slice(&[0x8b, 0x09, 0xc3]); // mov ecx, [rcx]; ret
+    code.extend_from_slice(if series_s {
+        &[0x8b, 0x00, 0xc3] // mov eax, [rax]; ret
+    } else {
+        &[0x8b, 0x09, 0xc3] // mov ecx, [rcx]; ret
+    });
     code
+}
+
+/// Installs the dynamic `UI_POOL_X`/`UI_POOL_S` load stub and relaxes the
+/// `<= 2 MiB` slack check at most once, initialized to `initial_bytes`.
+fn install_live_ui_pool_stub(base: usize, series_s: bool, initial_bytes: u32) -> anyhow::Result<()> {
+    if UI_POOL_DYNAMIC_INSTALLED.load(Ordering::Acquire) {
+        let ptr = LIVE_UI_POOL_PTR.load(Ordering::Acquire);
+        if ptr != 0 {
+            // SAFETY: aligned writable `AtomicU32` kept alive for the process lifetime.
+            unsafe { (*(ptr as *const std::sync::atomic::AtomicU32)).fetch_max(initial_bytes, Ordering::AcqRel) };
+        }
+        return Ok(());
+    }
+    let (pool, stock_pool) = if series_s {
+        (resolve_rva(base, rvadb::apps::ULTRAWIDE_UI_POOL_SERIES_S_RVA), [0xb8, 0, 0, 0x20, 5])
+    } else {
+        (resolve_rva(base, rvadb::apps::ULTRAWIDE_UI_POOL_SERIES_X_RVA), [0xb9, 0, 0, 0, 4])
+    };
+    let check = resolve_rva(base, rvadb::apps::ULTRAWIDE_UI_POOL_SIZE_CHECK_RVA);
+    let stock_check = [0x76, 0x01];
+    let oversized_ok = [0xeb, 0x01];
+    let ptr = match crate::hud_virtual::pool_address() {
+        Some(addr) => addr,
+        None => larp_loader::near_data(base, 8)?,
+    };
+    // SAFETY: verified retail build; called before title threads start.
+    unsafe {
+        let cur_check = (check as *const [u8; 2]).read_unaligned();
+        anyhow::ensure!(
+            cur_check == stock_check || cur_check == oversized_ok,
+            "unexpected UI pool size check"
+        );
+        (ptr as *mut std::sync::atomic::AtomicU32)
+            .write(std::sync::atomic::AtomicU32::new(initial_bytes));
+        larp_loader::call_stub(pool, &stock_pool, &ui_pool_load_stub(ptr, series_s))?;
+        if cur_check == stock_check {
+            larp_loader::patch(check, &stock_check, &oversized_ok)?;
+        }
+    }
+    LIVE_UI_POOL_PTR.store(ptr, Ordering::Release);
+    UI_POOL_DYNAMIC_INSTALLED.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// Computes the UI pool floor required for a live output resolution `(w, h)`.
+fn live_ui_pool_bytes(w: u32, h: u32) -> u32 {
+    let series_s = LIVE_OUTPUT_SERIES_S.load(Ordering::Acquire);
+    let low_preset = larp_hle::settings::low_preset();
+    let two_plane_active = !series_s && two_plane_ui_pool_needed((w, h));
+    let uw_budget = crate::letterbox::approved_uw_map_budget().map_or(0, |(_, b)| b);
+    effective_ui_pool_bytes_for_mode(series_s, low_preset, two_plane_active, (w, h)).max(uw_budget)
+}
+
+/// Prepares the title's UI pool, output cave, and UI-recreate pulse before
+/// `SettingsManager::set` triggers a frame reset for a new output resolution.
+fn prepare_live_output(w: u32, h: u32) {
+    let pool_needed = live_ui_pool_bytes(w, h);
+    let pool_ptr = LIVE_UI_POOL_PTR.load(Ordering::Acquire);
+    if pool_ptr != 0 {
+        // SAFETY: aligned writable `AtomicU32` kept alive for the process lifetime.
+        unsafe { (*(pool_ptr as *const std::sync::atomic::AtomicU32)).fetch_max(pool_needed, Ordering::AcqRel) };
+    }
+    let out_ptr = LIVE_OUTPUT_PTR.load(Ordering::Acquire);
+    if out_ptr != 0 {
+        let packed = u64::from(w) | (u64::from(h) << 32);
+        // SAFETY: aligned writable `AtomicU64` kept alive for the process lifetime.
+        unsafe { (*(out_ptr as *const std::sync::atomic::AtomicU64)).store(packed, Ordering::Release) };
+    }
+    pulse_recreate_ui();
+    tracing::info!(width = w, height = h, pool_mb = pool_needed >> 20, "resolution: prepared UI pool & recreate pulse for live frame reset");
+}
+
+/// Ensures dynamic UI pool and output-cave state stay synced when a frame reset
+/// commits a new output resolution `(w, h)`.
+fn applied_live_output(w: u32, h: u32) {
+    prepare_live_output(w, h);
+}
+
+/// Installs the live output-resolution UI pool stub, `HudRecreateUiCompare` pulse
+/// stub, and retail listener-readiness gate on retail build 1.0.2.1.
+pub fn install_live_output(blake3_hex: &str, base: usize, series_s: bool, image_size: usize) {
+    LIVE_OUTPUT_BASE.store(base, Ordering::Release);
+    LIVE_OUTPUT_SERIES_S.store(series_s, Ordering::Release);
+    if blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    larp_hle::dlss::set_reset_listeners_ready(reset_listeners_ready);
+    const UI_POOL_END: usize = 0x0247_AD4A + 5;
+    const UI_POOL_CHECK_END: usize = 0x0247_AF2B + 2;
+    if UI_POOL_END > image_size || UI_POOL_CHECK_END > image_size {
+        tracing::warn!("resolution: live UI pool patch bounds exceed mapped image size {image_size:#x}");
+        return;
+    }
+    let stock_bytes = if series_s { UI_POOL_FLOOR_SERIES_S_LOW } else { 0x0400_0000 };
+    if let Err(e) = install_live_ui_pool_stub(base, series_s, stock_bytes) {
+        tracing::warn!("resolution: live UI pool stub not installed ({e}); resolution stays restart-only");
+        return;
+    }
+    if let Err(e) = install_recreate_ui_compare_stub(blake3_hex, base) {
+        tracing::warn!("resolution: live UI recreate stub not installed ({e}); resolution stays restart-only");
+        return;
+    }
+    larp_hle::settings::set_live_output_hooks(prepare_live_output, applied_live_output);
+    tracing::info!("resolution: live F10 resolution switching enabled (dynamic UI pool + recreate stub + listener gate)");
 }
 
 /// Darner's native output profile (GPL-3.0-or-later). Verify the mode, scale
@@ -734,34 +962,27 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
         let cave = base + SETTINGS_CAVE as usize;
         let stock_copy = (copy as *const [u8; SETTINGS_COPY_LEN]).read_unaligned();
         anyhow::ensure!(blake3::hash(&stock_copy).to_hex().as_str() == STOCK_SETTINGS_COPY, "unexpected settings copy");
-        let code = settings_cave_bytes(base, output, legacy, crate::hud_virtual::stage_address())?;
+        let out_stage = larp_loader::near_data(base, 8)?;
+        let out_packed = u64::from(output.0) | (u64::from(output.1) << 32);
+        // SAFETY: fresh aligned writable 8-byte allocation kept alive for the process lifetime.
+        (out_stage as *mut std::sync::atomic::AtomicU64)
+            .write(std::sync::atomic::AtomicU64::new(out_packed));
+        let code = settings_cave_bytes_live(base, output, legacy, crate::hud_virtual::stage_address(), Some(out_stage))?;
         let jump = settings_copy_bytes()?;
         anyhow::ensure!((cave as *const [u8; SETTINGS_CAVE_LEN]).read_unaligned() == [0xcc; SETTINGS_CAVE_LEN], "unexpected settings padding");
         let mut new_mode = stock_mode;
         new_mode[..4].copy_from_slice(&output.0.to_le_bytes());
         new_mode[4..8].copy_from_slice(&output.1.to_le_bytes());
-        let mut new_pool = stock_pool;
-        new_pool[1..].copy_from_slice(&ui_pool_bytes_for_layout(legacy, output).to_le_bytes());
         larp_loader::patch(cave, &[0xcc; SETTINGS_CAVE_LEN][..code.len()], &code)?;
         larp_loader::patch(copy, &stock_copy, &jump)?;
         SETTINGS_COPY_INSTALLED.store(true, Ordering::Release);
+        LIVE_OUTPUT_PTR.store(out_stage, Ordering::Release);
         larp_loader::patch(mode, &stock_mode, &new_mode)?;
         larp_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes())?;
-        if let Some(address) = crate::hud_virtual::pool_address() {
-            // A live resize may temporarily need the previous layout's pool.
-            // The title's assert assumes the pool is within 2 MiB of the
-            // exact current allocation, which is not true if it has grown.
-            let check = resolve_rva(base, rvadb::apps::ULTRAWIDE_UI_POOL_SIZE_CHECK_RVA);
-            let stock_check = [0x76, 0x01];
-            let oversized_ok = [0xeb, 0x01];
-            anyhow::ensure!((check as *const [u8; 2]).read_unaligned() == stock_check, "unexpected UI pool size check");
-            // SAFETY: the aligned writable word belongs to our HUD storage;
-            // the stub is installed before title threads start.
-            (address as *mut std::sync::atomic::AtomicU32)
-                .write(std::sync::atomic::AtomicU32::new(ui_pool_bytes_for_layout(legacy, output)));
-            larp_loader::call_stub(pool, &stock_pool, &ui_pool_load_stub(address))?;
-            larp_loader::patch(check, &stock_check, &oversized_ok)?;
-        } else {
+        let initial_pool = ui_pool_bytes_for_layout(legacy, output);
+        if install_live_ui_pool_stub(base, series_s, initial_pool).is_err() {
+            let mut new_pool = stock_pool;
+            new_pool[1..].copy_from_slice(&initial_pool.to_le_bytes());
             larp_loader::patch(pool, &stock_pool, &new_pool)?;
         }
     }
@@ -1000,20 +1221,14 @@ fn ui_pool_for_resolution_with_size(
         larp_hle::dlss::render_pools_ready(w, h);
         return;
     }
-    let relax_slack_check = || {
-        // When the pool is kept above `base_pool` (e.g. 82 MiB floor at 4K with
-        // legacy UI plane off, or 128 MiB 2-plane pool), relax the <=2 MiB slack
-        // assert so the extra room does not trip `+0x247AF2D`.
+    if series_s && pool == UI_POOL_FLOOR_SERIES_S_LOW {
+        // Stock `UI_POOL_S` is already 0x0520_0000 (82 MiB); preserve it without shrinking to 64 MiB.
         if floored || two_plane_active {
             // SAFETY: verified retail build hash and exact 2-byte opcode (`jbe +1` -> `jmp +1`).
             if let Err(e) = unsafe { larp_loader::patch(base + UI_POOL_CHECK, &[0x76, 0x01], &[0xeb, 0x01]) } {
                 tracing::warn!("hook: UI pool slack check at title+{UI_POOL_CHECK:#x} not patched: {e}");
             }
         }
-    };
-    if series_s && pool == UI_POOL_FLOOR_SERIES_S_LOW {
-        // Stock `UI_POOL_S` is already 0x0520_0000 (82 MiB); preserve it without shrinking to 64 MiB.
-        relax_slack_check();
         larp_hle::dlss::render_pools_ready(w, h);
         tracing::info!(
             width = w,
@@ -1023,24 +1238,11 @@ fn ui_pool_for_resolution_with_size(
         );
         return;
     }
-    let bytes = pool.to_le_bytes();
-    let (rva, expected, replacement) = if series_s {
-        (
-            UI_POOL_S,
-            [0xB8, 0x00, 0x00, 0x20, 0x05],
-            [0xB8, bytes[0], bytes[1], bytes[2], bytes[3]],
-        )
-    } else {
-        (
-            UI_POOL_X,
-            [0xB9, 0x00, 0x00, 0x00, 0x04],
-            [0xB9, bytes[0], bytes[1], bytes[2], bytes[3]],
-        )
-    };
-    // SAFETY: verified retail build hash and exact stock opcode bytes before patching.
-    match unsafe { larp_loader::patch(base + rva, &expected, &replacement) } {
+    let rva = if series_s { UI_POOL_S } else { UI_POOL_X };
+    // Patch through the shared mutable UI-pool load stub so live resolution changes
+    // can grow the UI pool without restarting (`install_live_output` reuses it).
+    match install_live_ui_pool_stub(base, series_s, pool) {
         Ok(()) => {
-            relax_slack_check();
             if two_plane_active {
                 // Fail-closed: only force `+0x638 = 1` after the 2-plane UI pool patch succeeds.
                 if install_two_plane_ui_cave(blake3_hex, base, (3840, 2160), image_size)
@@ -1055,7 +1257,7 @@ fn ui_pool_for_resolution_with_size(
                 height = h,
                 pool_mb = pool >> 20,
                 floored,
-                "hook: UI memory pool patched for custom resolution"
+                "hook: UI memory pool patched for custom resolution (live-resizable)"
             );
             println!(
                 "resolution     UI memory pool adjusted to {} MiB for {w}x{h}",
@@ -1071,6 +1273,44 @@ fn ui_pool_for_resolution_with_size(
 #[cfg(test)]
 mod ui_pool_tests {
     use super::{SETTINGS_CAVE, settings_cave_bytes, ui_pool_bytes_for, ui_pool_bytes_for_layout};
+
+    #[test]
+    fn settings_copy_reads_live_output_and_ui_pool_stub_matches_console_reg() {
+        use larp_loader::larp_titledb::rvadb::{self, RETAIL_1_0_2_1_IMAGE_BASE, resolve_rva};
+
+        let base = RETAIL_1_0_2_1_IMAGE_BASE;
+        let hud_stage = resolve_rva(base, rvadb::apps::TEST_SETTINGS_STAGE_OFFSET);
+        let out_stage = hud_stage + 16;
+        let cave = super::settings_cave_bytes_live(
+            base,
+            (3440, 1440),
+            (5160, 2160),
+            Some(hud_stage),
+            Some(out_stage),
+        )
+        .unwrap();
+        assert!(cave.len() <= super::SETTINGS_CAVE_LEN);
+        let loads: Vec<usize> = cave
+            .windows(3)
+            .enumerate()
+            .filter_map(|(i, b)| (b == [0x48, 0x8b, 0x05]).then_some(i))
+            .collect();
+        assert_eq!(loads.len(), 2);
+        let target_at = |i: usize| {
+            let disp = i32::from_le_bytes(cave[i + 3..i + 7].try_into().unwrap());
+            (base + SETTINGS_CAVE as usize + i + 7).checked_add_signed(disp as isize)
+        };
+        assert_eq!(target_at(loads[0]), Some(hud_stage));
+        assert_eq!(target_at(loads[1]), Some(out_stage));
+
+        let stub_x = super::ui_pool_load_stub(0x1_4000_0000, false);
+        assert_eq!(&stub_x[0..2], &[0x48, 0xb9]); // mov rcx, imm64
+        assert_eq!(&stub_x[10..], &[0x8b, 0x09, 0xc3]); // mov ecx, [rcx]; ret
+
+        let stub_s = super::ui_pool_load_stub(0x1_4000_0000, true);
+        assert_eq!(&stub_s[0..2], &[0x48, 0xb8]); // mov rax, imm64
+        assert_eq!(&stub_s[10..], &[0x8b, 0x00, 0xc3]); // mov eax, [rax]; ret
+    }
 
     #[test]
     fn settings_copy_reads_the_shared_hud_size() {

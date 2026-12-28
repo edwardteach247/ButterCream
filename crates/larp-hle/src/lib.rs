@@ -141,6 +141,7 @@ pub use larp_gpu::pipeline::{
 };
 pub use larp_gpu::postfx;
 pub use larp_gpu::texture_override;
+pub use larp_gpu::set_present_size;
 pub use larp_gpu::wcheap;
 pub use larp_gpu::{
     NvHeapTarget, note_nv_shader_heap, pipeline_lock_digest, pipeline_sources_digest,
