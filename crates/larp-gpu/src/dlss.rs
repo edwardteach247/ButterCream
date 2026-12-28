@@ -636,12 +636,40 @@ pub fn external_active() -> bool {
     wanted() && NOT_USED.get().is_none() && upscaler_of(asked_for()) != OWN
 }
 
+/// Monotonic reset epoch bumped by [`resetting`] so every live [`Context`]'s
+/// `rrhold::Hold` clears lazily on next lock acquisition without a cross-thread
+/// lock-order cycle or global context pointers.
+static RR_HOLD_RESET_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn bump_rr_hold_reset() -> u64 {
+    RR_HOLD_RESET_GEN
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        .wrapping_add(1)
+}
+
+fn lock_hold_synced<'a>(
+    hold: &'a Mutex<crate::rrhold::Hold>,
+    seen: &AtomicU64,
+    epoch: &AtomicU64,
+) -> std::sync::MutexGuard<'a, crate::rrhold::Hold> {
+    let mut guard = hold.lock().unwrap_or_else(|e| e.into_inner());
+    let current = epoch.load(std::sync::atomic::Ordering::Acquire);
+    if seen.load(std::sync::atomic::Ordering::Relaxed) != current {
+        *guard = crate::rrhold::Hold::default();
+        seen.store(current, std::sync::atomic::Ordering::Release);
+    }
+    guard
+}
+
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::mips::frame_reset();
     crate::slotfree::frame_reset();
     crate::rrraw::frame_reset();
+    crate::rrdecode::reset();
+    crate::rrspec::reset();
+    bump_rr_hold_reset();
     let asked = asked_for();
     if matches!(upscaler_of(asked), DLSS | DLSS_RR) {
         crate::rr::reset_guides(None);
@@ -2604,6 +2632,8 @@ struct Context {
     rr: bool,
     /// Ray reconstruction's run of frames without guides/camera (`crate::rrhold`).
     hold: Mutex<crate::rrhold::Hold>,
+    /// Last [`RR_HOLD_RESET_GEN`] epoch observed under `hold`.
+    hold_reset_gen: AtomicU64,
     /// Replaced features retained per-context for fast SR<->RR return (`crate::rrhold`).
     kept: Mutex<Vec<Arc<Feature>>>,
     /// Dispatches so far, those the title's list or inputs were missing for
@@ -2769,6 +2799,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         xess,
         rr: upscaler == DLSS_RR,
         hold: Mutex::default(),
+        hold_reset_gen: AtomicU64::new(RR_HOLD_RESET_GEN.load(std::sync::atomic::Ordering::Acquire)),
         kept: Mutex::new(Vec::new()),
         dispatches: AtomicU64::new(0),
         last_dispatch_us: AtomicU64::new(0),
@@ -3709,7 +3740,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let rr_inputs = ctx.rr.then(|| rr_inputs(render, planes, fov, depth_inverted));
         let held = match &rr_inputs {
             Some(Ok(_)) => {
-                ctx.hold.lock().unwrap_or_else(|e| e.into_inner()).found();
+                lock_hold_synced(&ctx.hold, &ctx.hold_reset_gen, &RR_HOLD_RESET_GEN).found();
                 None
             }
             Some(Err(why)) => hold_frame(ctx, why, render, upscale, effective_auto_exposure(sr_auto_exposure, true)),
@@ -4259,7 +4290,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     });
                 }
                 if guides.is_some() {
-                    ctx.hold.lock().unwrap_or_else(|e| e.into_inner()).evaluated();
+                    lock_hold_synced(&ctx.hold, &ctx.hold_reset_gen, &RR_HOLD_RESET_GEN).evaluated();
                 }
                 if rr {
                     RR_LIVE_STATE.store(if reset { 1 } else { 2 }, Relaxed);
@@ -4411,10 +4442,7 @@ fn hold_frame(
     let last = (runs && !RR_BROKEN.load(Relaxed))
         .then(|| crate::rrdecode::last(render))
         .flatten();
-    let missed = ctx
-        .hold
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let missed = lock_hold_synced(&ctx.hold, &ctx.hold_reset_gen, &RR_HOLD_RESET_GEN)
         .missed(last.is_some(), crate::rrhold::hold_on());
     match missed {
         crate::rrhold::Missed::Absorbed(in_row) => {
@@ -5348,5 +5376,33 @@ mod jitter_sign_tests {
         assert_eq!(b.Flags, D3D12_TEXTURE_BARRIER_FLAG_NONE);
         let stored_ptr: *mut std::ffi::c_void = unsafe { std::mem::transmute_copy(&b.pResource) };
         assert_eq!(stored_ptr, p_a);
+    }
+
+    #[test]
+    fn ns3_w89c_rr_hold_reset_epoch_clears_stale_hold() {
+        use super::{AtomicU64, Mutex, lock_hold_synced};
+
+        let epoch = AtomicU64::new(0);
+        let seen = AtomicU64::new(0);
+        let hold = Mutex::new(crate::rrhold::Hold::default());
+        {
+            let mut h = lock_hold_synced(&hold, &seen, &epoch);
+            h.found();
+            h.evaluated();
+            assert_eq!(h.missed(true, true), crate::rrhold::Missed::Absorbed(1));
+        }
+        epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        {
+            let mut h = lock_hold_synced(&hold, &seen, &epoch);
+            assert_eq!(h.missed(true, true), crate::rrhold::Missed::Switched(0));
+        }
+        // Same epoch preserves active hold state.
+        {
+            let mut h = lock_hold_synced(&hold, &seen, &epoch);
+            h.found();
+            h.evaluated();
+            assert_eq!(h.missed(true, true), crate::rrhold::Missed::Absorbed(1));
+        }
+        assert_eq!(seen.load(std::sync::atomic::Ordering::Acquire), 1);
     }
 }
