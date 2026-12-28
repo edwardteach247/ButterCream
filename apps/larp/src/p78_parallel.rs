@@ -37,24 +37,26 @@ use windows_sys::Win32::System::Threading::{
 /// Build 1.0.2.1 BLAKE3 prefix (same build guard as `subrender_lpt.rs`).
 const BUILD_1021: &str = "b99f876b74d4a77f";
 
-// Workers `0..4` dynamically steal chunks of each bucket (`0` = caller, `1..3` = persistent OS
-// threads `larp-p78-1..3`).
+// Workers `0..active` dynamically steal chunks of each bucket (`0` = caller, `1..active` =
+// persistent OS threads `larp-p78-1..`). Compiled capacity supports up to `MAX_WORKERS = 6`:
+// - Default `6` on `>= 16` logical-thread CPUs (e.g. 8C/16T `7700X`, 16C/24T `14650HX`, X3D).
+// - Default `4` (`FALLBACK_WORKERS`) on `< 16` logical-thread CPUs (e.g. 4C/8T, 6C/12T).
+// - Optional env override `LARP_P78_WORKERS=4..=6` (or `=1` serial kill-switch).
+// - Per-frame graceful `d918` / `647e` / `644c` budget fallback `6 -> 4 -> serial` when
+//   remaining staging capacity cannot grant every worker a full `D918_SLAB_SIZE` slab.
 //
-// A 5th bucket-overlap worker (`larp-p78-4`) was removed because `buckets[0] + 0xE0` always
-// points to `&buckets[1]` (`b0 + 0x460`, confirmed across all runs: `nb=3`, `c0=b0+0x460`,
-// `c1=0`, `c2=0`), so the `b0_child == 0` guard never dispatched work to it. Overlapping `b1`
-// concurrently with `b0` is unsafe:
+// Bucket-overlap (`b0` concurrent with `b1`) remains unsafe and disabled:
 // - `title+0x4E93BD0` (`FN_BUCKET_APPEND`, `title+0x4E93C39` -> `title+0x4E940B5`) recursively appends
 //   forwarded instances from `b0` into `b0->+0xE0` (`b1`), so `b1`'s epilogue (`title+0x3265E57`,
-//   scanning `b1+0x38[0..b1+0x10C]` outside `LOCK_BUCKET`) would race with `W0..W3`'s appends.
+//   scanning `b1+0x38[0..b1+0x10C]` outside `LOCK_BUCKET`) would race with slice workers' appends.
 // - `title+0x06A8870` (`R_H1`, `title+0x06AB0FB..title+0x06AB112`) executes an unlocked
 //   `inc dword ptr [b1+0x110]` while `title+0x3262946..title+0x3262970` compares `[b1+0x110]` against
 //   `[b1+0x330]`.
-// Overlapping `b2` alone (`0.03–0.09 ms/f`) does not justify an extra `ABOVE_NORMAL` thread,
-// 2 MiB stack, 128 KiB `DATA_SLAB`, ~98 KiB `CODE_SLAB`, per-dispatch futex wake, and 20% slice
-// of the `d918`/`647e`/`644c` budgets; `b1` is already 4-way sliced when `total >= MIN_SLICE_ITEMS`.
-const NUM_WORKERS: usize = 4;
-const EXPECTED_SLICE_WORKERS: u32 = (NUM_WORKERS - 1) as u32;
+const MAX_WORKERS: usize = 6;
+const FALLBACK_WORKERS: usize = 4;
+const HIGH_CORE_THREADS_THRESHOLD: usize = 16;
+const DISPATCH_SEQ_MASK: u32 = 0x0FFF_FFFF;
+const DISPATCH_ACTIVE_MASK: u32 = 0x0F;
 // Keep workers in userspace across the ~80 us `b0 -> b1` gap (`FOLLOWUP`) and
 // slice join instead of paying kernel `WaitOnAddress` / `WakeByAddress*`
 // round-trips (`NS3-4.2`), while parking promptly after the final bucket (`IDLE`)
@@ -219,8 +221,8 @@ const OFF_SEQ_A_TMP: usize = 0x1_5044; // u32 seqlock snapshot for SwissTable A 
 const OFF_SEQ_B_TMP: usize = 0x1_5048; // u32 seqlock snapshot for SwissTable B probe
 const OFF_RET_9CD0_A567: usize = 0x1_5050; // u64 return save for R12 0x0326_A567 acquire+reprobe
 
-// Shared data region at the end of `DATA_SLAB` (offset `NUM_WORKERS * WORKER_DATA_STRIDE`, 64B cacheline-separated!).
-const SHARED_DATA_OFF: usize = NUM_WORKERS * WORKER_DATA_STRIDE;
+// Shared data region at the end of `DATA_SLAB` (offset `MAX_WORKERS * WORKER_DATA_STRIDE`, 64B cacheline-separated!).
+const SHARED_DATA_OFF: usize = MAX_WORKERS * WORKER_DATA_STRIDE;
 const OFF_LOCK_BUCKET: usize = 0x0000; // u8 dedicated spinlock for title+0x4E93BD0 ONLY
 const OFF_LOCK_SWISS_B: usize = 0x0040; // u8 spinlock for SwissTable B (`title+0x840D850`)
 const OFF_SEQ_SWISS_B: usize = 0x0044; // u32 seqlock counter (odd = write in progress, even = clean)
@@ -238,8 +240,8 @@ const OFF_CHUNK_TOTAL: usize = 0x01C4; // u32 total entities in current sliced b
 const OFF_D918_NEXT: usize = 0x0200; // u32 atomic next-slab cursor for `d918` material staging
 const OFF_D918_GLOBAL_CAP: usize = 0x0204; // u32 global ceiling for sliced-worker `d918` slabs
 
-const DATA_SLAB_BYTES: usize = SHARED_DATA_OFF + 0x1000; // 516 KiB (4 * 128 KiB + 4 KiB)
-const CODE_SLAB_BYTES: usize = 0xC_0000; // 768 KiB (4 * ~98 KiB + 3-domain wrappers & seqlock stubs)
+const DATA_SLAB_BYTES: usize = SHARED_DATA_OFF + 0x1000; // 772 KiB (6 * 128 KiB + 4 KiB)
+const CODE_SLAB_BYTES: usize = 0x10_0000; // 1 MiB (6 * ~98.5 KiB + 3-domain wrappers & seqlock stubs)
 /// Conservative span covering the entire build 1.0.2.1 PE image (`SizeOfImage = 0xB06_D000`)
 /// for RIP-relative `disp32` reach verification when placing `CODE_SLAB` in `stub_slab`.
 const IMAGE_REL32_SPAN: usize = 0x1000_0000;
@@ -247,10 +249,15 @@ const IMAGE_REL32_SPAN: usize = 0x1000_0000;
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static DATA_SLAB: AtomicUsize = AtomicUsize::new(0);
 static SCRATCH_SEEDED: AtomicBool = AtomicBool::new(false);
-static WORKER_ENTRIES: [AtomicUsize; NUM_WORKERS] = [const { AtomicUsize::new(0) }; NUM_WORKERS];
+static WORKER_ENTRIES: [AtomicUsize; MAX_WORKERS] = [const { AtomicUsize::new(0) }; MAX_WORKERS];
 
-// Dispatch coordination between Worker 0 (main p78 thread) and persistent workers 1..3.
+// Dispatch coordination between Worker 0 (main p78 thread) and persistent workers 1..configured.
+// `DISPATCH_EPOCH` packs `(seq << 4) | (active_workers & 0xF)` in a single `AtomicU32` so
+// inactive workers (`w >= active_workers` on a `6 -> 4` fallback frame) can never observe a
+// mismatched `active_workers` from a subsequent frame and double-run a slice.
 static DISPATCH_EPOCH: AtomicU32 = AtomicU32::new(0);
+static EXPECTED_SLICE_WORKERS: AtomicU32 = AtomicU32::new((FALLBACK_WORKERS - 1) as u32);
+static LAST_ACTIVE_WORKERS: AtomicU32 = AtomicU32::new(0);
 static B0_SLICES_DONE: AtomicU32 = AtomicU32::new(0);
 static B0_SLICED_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WORKERS_PARKED: AtomicU32 = AtomicU32::new(0);
@@ -266,6 +273,7 @@ static WARN_TIGHT_ONCE: AtomicBool = AtomicBool::new(false);
 static PARALLEL_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 static PARALLEL_SMALL_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static PARALLEL_TIGHT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static PARALLEL_FALLBACK_4W: AtomicU64 = AtomicU64::new(0);
 
 /// Pure gate recording why a bucket chose single-threaded vs 4-way execution (`NS3-4.2`).
 #[inline]
@@ -294,9 +302,9 @@ static PROF_CALLS: [AtomicU64; PROF_SLOTS] = [const { AtomicU64::new(0) }; PROF_
 static PROF_HOLD_TSC: [AtomicU64; PROF_SLOTS] = [const { AtomicU64::new(0) }; PROF_SLOTS];
 static PROF_WAIT_TSC: [AtomicU64; PROF_SLOTS] = [const { AtomicU64::new(0) }; PROF_SLOTS];
 static PROF_SPINS: [AtomicU64; PROF_SLOTS] = [const { AtomicU64::new(0) }; PROF_SLOTS];
-static PROF_WORKER_TSC: [AtomicU64; NUM_WORKERS] = [const { AtomicU64::new(0) }; NUM_WORKERS];
-static PROF_DOM_ENTERS: [[AtomicU64; NUM_WORKERS]; 4] =
-    [const { [const { AtomicU64::new(0) }; NUM_WORKERS] }; 4];
+static PROF_WORKER_TSC: [AtomicU64; MAX_WORKERS] = [const { AtomicU64::new(0) }; MAX_WORKERS];
+static PROF_DOM_ENTERS: [[AtomicU64; MAX_WORKERS]; 4] =
+    [const { [const { AtomicU64::new(0) }; MAX_WORKERS] }; 4];
 
 fn domain_lock_seq(dom: u32) -> (usize, Option<usize>) {
     match dom {
@@ -332,14 +340,14 @@ extern "win64" fn p78_prof_lock_enter(slot_dom: u32, w: u32) {
     let s = (slot as usize).min(PROF_SLOTS - 1);
     PROF_CALLS[s].fetch_add(1, Ordering::Relaxed);
     PROF_WAIT_TSC[s].fetch_add(t1.wrapping_sub(t0), Ordering::Relaxed);
-    PROF_DOM_ENTERS[dom as usize][(w as usize).min(NUM_WORKERS - 1)].store(t1, Ordering::Relaxed);
+    PROF_DOM_ENTERS[dom as usize][(w as usize).min(MAX_WORKERS - 1)].store(t1, Ordering::Relaxed);
 }
 
 extern "win64" fn p78_prof_lock_exit(slot_dom: u32, w: u32) {
     let slot = slot_dom & 0xFFFF;
     let dom = (slot_dom >> 16) & 3;
     let t2 = crate::subrender_order::rdtsc_now();
-    let wi = (w as usize).min(NUM_WORKERS - 1);
+    let wi = (w as usize).min(MAX_WORKERS - 1);
     let (lock_off, seq_off) = domain_lock_seq(dom);
     let t1 = PROF_DOM_ENTERS[dom as usize][wi].load(Ordering::Relaxed);
     let s = (slot as usize).min(PROF_SLOTS - 1);
@@ -415,13 +423,127 @@ unsafe fn set_mxcsr(v: u32) {
     }
 }
 
+/// Resolves the target p78 slice-worker count from logical thread count and
+/// optional `LARP_P78_WORKERS` override (`1` = serial kill-switch, `4..=6` =
+/// active pool size; values outside `4..=6` clamp to `4..=6`; unset/invalid
+/// defaults to `6` on `>= 16` logical threads, else `4`).
+fn resolve_configured_workers(logical_threads: usize, raw_env: Option<&str>) -> usize {
+    if let Some(raw) = raw_env
+        && let Ok(n) = raw.trim().parse::<usize>()
+    {
+        if n == 1 {
+            return 1;
+        }
+        if n >= 2 {
+            return n.clamp(FALLBACK_WORKERS, MAX_WORKERS);
+        }
+    }
+    if logical_threads >= HIGH_CORE_THREADS_THRESHOLD {
+        MAX_WORKERS
+    } else {
+        FALLBACK_WORKERS
+    }
+}
+
+fn configured_workers() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(FALLBACK_WORKERS);
+        let raw = std::env::var("LARP_P78_WORKERS").ok();
+        resolve_configured_workers(threads, raw.as_deref())
+    })
+}
+
+#[inline]
+const fn pack_dispatch_word(seq: u32, active_workers: usize) -> u32 {
+    (seq << 4) | ((active_workers as u32) & DISPATCH_ACTIVE_MASK)
+}
+
+#[inline]
+const fn unpack_dispatch_active(word: u32) -> usize {
+    (word & DISPATCH_ACTIVE_MASK) as usize
+}
+
+#[inline]
+const fn next_dispatch_seq(prev_word: u32) -> u32 {
+    let next = ((prev_word >> 4).wrapping_add(1)) & DISPATCH_SEQ_MASK;
+    if next == 0 { 1 } else { next }
+}
+
+/// Selects the active slice-worker count for one bucket dispatch, falling back
+/// gracefully `6 -> 4 -> None (serial)` when staging headroom is tighter than
+/// `configured_workers * D918_SLAB_SIZE` (or `647e` / `644c` floors).
+#[inline]
+const fn choose_active_workers_for_budget(
+    configured: usize,
+    avail_d918: u32,
+    avail_647e: u32,
+    cap_644c: u32,
+    avail_644c: u32,
+) -> Option<usize> {
+    let c = configured as u32;
+    if configured >= 2
+        && avail_d918 >= c * D918_SLAB_SIZE
+        && avail_647e >= c * 256
+        && (cap_644c == 0 || avail_644c >= c * 32)
+    {
+        return Some(configured);
+    }
+    let fb = FALLBACK_WORKERS as u32;
+    if configured > FALLBACK_WORKERS
+        && avail_d918 >= fb * D918_SLAB_SIZE
+        && avail_647e >= fb * 256
+        && (cap_644c == 0 || avail_644c >= fb * 32)
+    {
+        return Some(FALLBACK_WORKERS);
+    }
+    None
+}
+
+/// Computes disjoint contiguous `[start, end)` partition ranges for `647e` and
+/// `644c` across `active_workers` (`<= MAX_WORKERS`), giving the final active
+/// worker any integer-division remainder up to exact ceiling.
+#[inline]
+fn compute_partition_ranges(
+    active_workers: usize,
+    cur_647e: u16,
+    cap_647e: u32,
+    cur_644c: u32,
+    cap_644c: u32,
+) -> ([u16; MAX_WORKERS], [u32; MAX_WORKERS], [u32; MAX_WORKERS], [u32; MAX_WORKERS]) {
+    let div = active_workers.max(1) as u32;
+    let avail_647e = cap_647e.saturating_sub(u32::from(cur_647e));
+    let avail_644c = cap_644c.saturating_sub(cur_644c);
+    let stride_647e = avail_647e / div;
+    let stride_644c = avail_644c / div;
+
+    let mut e_starts = [0u16; MAX_WORKERS];
+    let mut e_ends = [0u32; MAX_WORKERS];
+    let mut c_starts = [0u32; MAX_WORKERS];
+    let mut c_ends = [0u32; MAX_WORKERS];
+    for w in 0..active_workers.min(MAX_WORKERS) {
+        let wu = w as u32;
+        let es = u32::from(cur_647e) + wu * stride_647e;
+        let ee = if w + 1 == active_workers { cap_647e } else { es + stride_647e };
+        let cs = cur_644c + wu * stride_644c;
+        let ce = if w + 1 == active_workers { cap_644c } else { cs + stride_644c };
+        e_starts[w] = es as u16;
+        e_ends[w] = ee;
+        c_starts[w] = cs;
+        c_ends[w] = ce;
+    }
+    (e_starts, e_ends, c_starts, c_ends)
+}
+
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         !matches!(
             std::env::var("LARP_P78_PARALLEL").ok().as_deref().map(str::trim),
             Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO")
-        )
+        ) && configured_workers() >= 2
     })
 }
 
@@ -546,7 +668,7 @@ extern "win64" fn p78_w0_join_b0_slices() {
     let _zone = larp_tracy::zone!("p78: join_b0_slices");
     wait_u32_at_least(
         &B0_SLICES_DONE,
-        EXPECTED_SLICE_WORKERS,
+        EXPECTED_SLICE_WORKERS.load(Ordering::Acquire),
         JOIN_SPIN_ITERS,
         Some(&W0_JOIN_PARKED),
     );
@@ -554,8 +676,8 @@ extern "win64" fn p78_w0_join_b0_slices() {
 }
 
 /// Adaptive hysteresis tracking whether `buckets[1]` met `MIN_SLICE_ITEMS` on the prior frame.
-/// Prevents 3 `ABOVE_NORMAL` `larp-p78-1..3` workers from spinning 6,144 `pause` iterations
-/// (~150 us × 3 P-cores) after `b0` when `b1` runs unsliced (`total < MIN_SLICE_ITEMS`).
+/// Prevents `ABOVE_NORMAL` `larp-p78-*` workers from spinning 6,144 `pause` iterations
+/// (~150 us per worker) after `b0` when `b1` runs unsliced (`total < MIN_SLICE_ITEMS`).
 static LAST_B1_WAS_SLICED: AtomicBool = AtomicBool::new(false);
 
 #[inline]
@@ -1182,8 +1304,8 @@ fn clone_and_relocate_region(
     Ok(dst)
 }
 
-/// Builds all 4 per-worker cloned code instances & shared atomic/lock stubs in `CODE_SLAB`.
-fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
+/// Builds all `MAX_WORKERS` (6) per-worker cloned code instances & shared atomic/lock stubs in `CODE_SLAB`.
+fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
     let db = TitleDb::retail_1_0_2_1();
     let swiss_cur_idx = db
         .resolve(base, SymbolId::P78SwissCurIdx)
@@ -1307,10 +1429,10 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
     let lock_swiss_a = shared_data_addr(OFF_LOCK_SWISS_A);
     let seq_swiss_a = shared_data_addr(OFF_SEQ_SWISS_A);
     let lock_items = shared_data_addr(OFF_LOCK_ITEMS);
-    let mut entries = [0usize; NUM_WORKERS];
+    let mut entries = [0usize; MAX_WORKERS];
 
     // ---- Per-worker clones & per-worker stubs ----
-    for w in 0..NUM_WORKERS {
+    for w in 0..MAX_WORKERS {
         let ret_swiss_a = worker_data_addr(w, OFF_RET_SWISS_A);
         let ret_swiss_b = worker_data_addr(w, OFF_RET_SWISS_B);
         let ret_items = worker_data_addr(w, OFF_RET_ITEMS);
@@ -2302,11 +2424,13 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
     tracing::info!(
         code_bytes = cw.buf.len(),
         data_bytes = DATA_SLAB_BYTES,
+        max_workers = MAX_WORKERS,
+        configured_workers = configured_workers(),
         regions = NUM_REGIONS,
         from_stub_slab = code_from_stub_slab,
         code_slab = format_args!("{code_slab:#x}"),
         data_slab = format_args!("{data_slab:#x}"),
-        "p78_parallel: built 4 cloned RT visibility instances (title+0x3261FD0 + 19 helper regions)"
+        "p78_parallel: built 6 cloned RT visibility instances (title+0x3261FD0 + 19 helper regions)"
     );
     Ok(entries)
 }
@@ -2321,7 +2445,7 @@ unsafe fn ensure_scratch_seeded(base: usize) {
         return;
     }
     let src = (base + BSS_SCRATCH_START) as *const u8;
-    for w in 0..NUM_WORKERS {
+    for w in 0..MAX_WORKERS {
         let dst = worker_data_addr(w, OFF_SCRATCH) as *mut u8;
         unsafe {
             std::ptr::copy_nonoverlapping(src, dst, BSS_SCRATCH_LEN);
@@ -2330,10 +2454,10 @@ unsafe fn ensure_scratch_seeded(base: usize) {
     SCRATCH_SEEDED.store(true, Ordering::Release);
 }
 
-fn spawn_workers() {
+fn spawn_workers(target_workers: usize) {
     static SPAWNED: OnceLock<()> = OnceLock::new();
     SPAWNED.get_or_init(|| {
-        for w in 1..NUM_WORKERS {
+        for w in 1..target_workers.min(MAX_WORKERS) {
             let name = format!("larp-p78-{w}");
             let _ = std::thread::Builder::new()
                 .name(name)
@@ -2355,30 +2479,31 @@ fn worker_loop(w: usize) {
     larp_loader::init_title_tls_current_thread();
     let entry: extern "win64" fn(usize) =
         unsafe { std::mem::transmute(WORKER_ENTRIES[w].load(Ordering::Acquire)) };
-    let mut last_epoch = 0u32;
+    let mut last_word = 0u32;
+    let mut last_was_active = false;
 
     loop {
         let mut cur = DISPATCH_EPOCH.load(Ordering::Acquire);
-        if cur == last_epoch {
+        if cur == last_word {
             let spin_iters = worker_wait_spin_budget(
-                DISPATCH_EXPECT_FOLLOWUP.load(Ordering::Relaxed),
+                last_was_active && DISPATCH_EXPECT_FOLLOWUP.load(Ordering::Relaxed),
             );
             for _ in 0..spin_iters {
                 std::hint::spin_loop();
                 cur = DISPATCH_EPOCH.load(Ordering::Acquire);
-                if cur != last_epoch {
+                if cur != last_word {
                     break;
                 }
             }
         }
-        if cur == last_epoch {
+        if cur == last_word {
             WORKERS_PARKED.fetch_add(1, Ordering::SeqCst);
             cur = DISPATCH_EPOCH.load(Ordering::SeqCst);
-            while cur == last_epoch {
+            while cur == last_word {
                 unsafe {
                     let _ = larp_hle::wait_on_address(
                         (&raw const DISPATCH_EPOCH).cast::<c_void>(),
-                        (&raw const last_epoch).cast::<c_void>(),
+                        (&raw const last_word).cast::<c_void>(),
                         4,
                         50,
                     );
@@ -2387,7 +2512,16 @@ fn worker_loop(w: usize) {
             }
             WORKERS_PARKED.fetch_sub(1, Ordering::Release);
         }
-        last_epoch = cur;
+        last_word = cur;
+        let active = unpack_dispatch_active(cur);
+        if w >= active {
+            // Frame fell back below this worker's slot (e.g. `6 -> 4` on tight `d918` budget);
+            // skip without touching `B0_SLICES_DONE` and park promptly.
+            last_was_active = false;
+            continue;
+        }
+        last_was_active = true;
+        let expected = active.saturating_sub(1) as u32;
 
         unsafe {
             set_mxcsr(DISPATCH_MXCSR.load(Ordering::Relaxed));
@@ -2412,7 +2546,7 @@ fn worker_loop(w: usize) {
             }
             // `SeqCst` pairs with `W0_JOIN_PARKED.store(true, SeqCst)` so `WakeByAddressSingle`
             // is skipped completely when `W0` is still working or spinning in userspace.
-            if B0_SLICES_DONE.fetch_add(1, Ordering::SeqCst) + 1 >= EXPECTED_SLICE_WORKERS
+            if B0_SLICES_DONE.fetch_add(1, Ordering::SeqCst) + 1 >= expected
                 && W0_JOIN_PARKED.load(Ordering::SeqCst)
             {
                 unsafe {
@@ -2479,8 +2613,12 @@ pub fn install(blake3_hex: &str, base: usize) -> bool {
                 )
             } {
                 Ok(()) => {
+                    let workers = configured_workers();
                     tracing::info!(
-                        "p78_parallel: installed V3-2.1 4-way dynamic chunk slicing + 4-ahead prefetch at 0x016E_FAB6"
+                        workers,
+                        max_workers = MAX_WORKERS,
+                        fallback_workers = FALLBACK_WORKERS,
+                        "p78_parallel: installed V3-2.1 {workers}-way dynamic chunk slicing + 4-ahead prefetch at 0x016E_FAB6"
                     );
                     true
                 }
@@ -2500,10 +2638,11 @@ pub fn install(blake3_hex: &str, base: usize) -> bool {
 #[inline]
 unsafe fn setup_worker_partitions(
     base: usize,
+    configured: usize,
     cap_d918: u32,
     cap_647e: u32,
     cap_644c: u32,
-) -> Option<(u32, [u16; NUM_WORKERS], [u32; NUM_WORKERS])> {
+) -> Option<(usize, u32, [u16; MAX_WORKERS], [u32; MAX_WORKERS])> {
     let cur_d918 = unsafe { ((base + BSS_D918) as *const u16).read() };
     let cur_647e = unsafe { ((base + BSS_647E) as *const u16).read() };
     let cur_644c = unsafe { ((base + BSS_644C) as *const u32).read() };
@@ -2512,62 +2651,51 @@ unsafe fn setup_worker_partitions(
     let avail_647e = cap_647e.saturating_sub(u32::from(cur_647e));
     let avail_644c = cap_644c.saturating_sub(cur_644c);
 
-    let div = NUM_WORKERS as u32;
-    if avail_d918 < div * D918_SLAB_SIZE
-        || avail_647e < div * 256
-        || (cap_644c > 0 && avail_644c < div * 32)
-    {
-        return None;
-    }
+    let active_workers = choose_active_workers_for_budget(
+        configured,
+        avail_d918,
+        avail_647e,
+        cap_644c,
+        avail_644c,
+    )?;
 
-    // All 4 slice workers dynamically pull tapered CAS-clamped `d918` slabs on chunk boundaries.
+    // Active slice workers dynamically pull tapered CAS-clamped `d918` slabs on chunk boundaries.
     let d918_slice_cap = cap_d918.min(u32::from(u16::MAX));
     unsafe {
         (shared_data_addr(OFF_D918_NEXT) as *mut u32).write(u32::from(cur_d918));
         (shared_data_addr(OFF_D918_GLOBAL_CAP) as *mut u32).write(d918_slice_cap);
     }
 
-    let stride_647e = avail_647e / div;
-    let stride_644c = avail_644c / div;
+    let (c647e_starts, c647e_ends, c644c_starts, c644c_ends) =
+        compute_partition_ranges(active_workers, cur_647e, cap_647e, cur_644c, cap_644c);
 
-    let mut c647e_starts = [0u16; NUM_WORKERS];
-    let mut c644c_starts = [0u32; NUM_WORKERS];
-
-    for w in 0..NUM_WORKERS {
-        let wu = w as u32;
-        let es = u32::from(cur_647e) + wu * stride_647e;
-        let ee = if w + 1 == NUM_WORKERS { cap_647e } else { es + stride_647e };
-        let cs = cur_644c + wu * stride_644c;
-        let ce = if w + 1 == NUM_WORKERS { cap_644c } else { cs + stride_644c };
-
-        c647e_starts[w] = es as u16;
-        c644c_starts[w] = cs;
-
+    for w in 0..active_workers {
         unsafe {
             (worker_data_addr(w, OFF_D918) as *mut u16).write(0);
             (worker_data_addr(w, OFF_D918_CAP) as *mut u32).write(0);
-            (worker_data_addr(w, OFF_647E) as *mut u16).write(es as u16);
-            (worker_data_addr(w, OFF_647E_CAP) as *mut u32).write(ee);
-            (worker_data_addr(w, OFF_644C) as *mut u32).write(cs);
-            (worker_data_addr(w, OFF_644C_CAP) as *mut u32).write(ce);
+            (worker_data_addr(w, OFF_647E) as *mut u16).write(c647e_starts[w]);
+            (worker_data_addr(w, OFF_647E_CAP) as *mut u32).write(c647e_ends[w]);
+            (worker_data_addr(w, OFF_644C) as *mut u32).write(c644c_starts[w]);
+            (worker_data_addr(w, OFF_644C_CAP) as *mut u32).write(c644c_ends[w]);
         }
     }
-    Some((d918_slice_cap, c647e_starts, c644c_starts))
+    Some((active_workers, d918_slice_cap, c647e_starts, c644c_starts))
 }
 
 #[inline]
 unsafe fn merge_worker_partitions(
     base: usize,
+    active_workers: usize,
     d918_slice_cap: u32,
-    c647e_starts: &[u16; NUM_WORKERS],
-    c644c_starts: &[u32; NUM_WORKERS],
+    c647e_starts: &[u16; MAX_WORKERS],
+    c644c_starts: &[u32; MAX_WORKERS],
 ) {
     let mut max_d918 = unsafe { ((base + BSS_D918) as *const u16).read() };
     let mut max_647e = unsafe { ((base + BSS_647E) as *const u16).read() };
     let mut max_644c = unsafe { ((base + BSS_644C) as *const u32).read() };
 
     let next_d918 = unsafe { (shared_data_addr(OFF_D918_NEXT) as *const u32).read() };
-    for w in 0..NUM_WORKERS {
+    for w in 0..active_workers {
         unsafe {
             let d = (worker_data_addr(w, OFF_D918) as *const u16).read();
             let d_clamped = u32::from(d).min(d918_slice_cap) as u16;
@@ -2801,7 +2929,8 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
             }
         }
     }
-    spawn_workers();
+    let target_workers = configured_workers();
+    spawn_workers(target_workers);
 
     let (cap_d918, cap_647e, cap_644c) = unsafe {
         let f_d918: extern "win64" fn() -> u32 = std::mem::transmute(base + FN_D918_CAP);
@@ -2809,8 +2938,8 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         (f_d918(), f_647e(), ((base + BSS_6448) as *const u32).read())
     };
 
-    let Some((d918_slice_cap, c647e_starts, c644c_starts)) =
-        (unsafe { setup_worker_partitions(base, cap_d918, cap_647e, cap_644c) })
+    let Some((active_workers, d918_slice_cap, c647e_starts, c644c_starts)) =
+        (unsafe { setup_worker_partitions(base, target_workers, cap_d918, cap_647e, cap_644c) })
     else {
         #[cfg(feature = "tracy")]
         let _tf = larp_tracy::zone!("p78: tight_fallback");
@@ -2843,6 +2972,11 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         return r;
     };
 
+    if target_workers > FALLBACK_WORKERS && active_workers == FALLBACK_WORKERS {
+        PARALLEL_FALLBACK_4W.fetch_add(1, Ordering::Relaxed);
+    }
+    LAST_ACTIVE_WORKERS.store(active_workers as u32, Ordering::Relaxed);
+
     unsafe {
         (shared_data_addr(OFF_CHUNK_NEXT) as *mut u32).write(0);
         (shared_data_addr(OFF_CHUNK_TOTAL) as *mut u32).write(total);
@@ -2859,11 +2993,13 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         DISPATCH_MXCSR.store(get_mxcsr(), Ordering::Relaxed);
     }
 
-    let next_epoch = DISPATCH_EPOCH.load(Ordering::Relaxed).wrapping_add(1).max(1);
+    let next_seq = next_dispatch_seq(DISPATCH_EPOCH.load(Ordering::Relaxed));
+    let next_word = pack_dispatch_word(next_seq, active_workers);
     unsafe {
-        (shared_data_addr(OFF_TARGET_EPOCH) as *mut u32).write(next_epoch);
+        (shared_data_addr(OFF_TARGET_EPOCH) as *mut u32).write(next_seq);
         (shared_data_addr(OFF_PROLOGUE_EPOCH) as *mut u32).write(0);
     }
+    EXPECTED_SLICE_WORKERS.store((active_workers - 1) as u32, Ordering::Relaxed);
     B0_SLICES_DONE.store(0, Ordering::Relaxed);
     B0_SLICED_ACTIVE.store(true, Ordering::Release);
     DISPATCH_EXPECT_FOLLOWUP.store(
@@ -2873,9 +3009,9 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
     DISPATCH_BUCKET_B0.store(bucket, Ordering::Release);
 
     // `SeqCst` pairs with `WORKERS_PARKED.fetch_add(1, SeqCst)` in `worker_loop` so
-    // `WakeByAddressAll` is skipped completely whenever all 3 workers are already spinning
-    // in userspace (e.g. across the ~80 us `b0 -> b1` gap).
-    DISPATCH_EPOCH.store(next_epoch, Ordering::SeqCst);
+    // `WakeByAddressAll` is skipped completely whenever all spawned workers are already
+    // spinning in userspace (e.g. across the ~80 us `b0 -> b1` gap).
+    DISPATCH_EPOCH.store(next_word, Ordering::SeqCst);
     if WORKERS_PARKED.load(Ordering::SeqCst) != 0 {
         unsafe {
             WakeByAddressAll((&raw const DISPATCH_EPOCH).cast::<c_void>());
@@ -2904,7 +3040,7 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         #[cfg(feature = "tracy")]
         let _mz = larp_tracy::zone!("p78: merge_partitions");
         unsafe {
-            merge_worker_partitions(base, d918_slice_cap, &c647e_starts, &c644c_starts);
+            merge_worker_partitions(base, active_workers, d918_slice_cap, &c647e_starts, &c644c_starts);
         }
     }
     if want_cursors {
@@ -2949,17 +3085,27 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
                     }
                 }
             }
-            let w0 = crate::subrender_order::tsc_delta_us(PROF_WORKER_TSC[0].load(Ordering::Relaxed) / n_disp);
-            let w1 = crate::subrender_order::tsc_delta_us(PROF_WORKER_TSC[1].load(Ordering::Relaxed) / n_disp);
-            let w2 = crate::subrender_order::tsc_delta_us(PROF_WORKER_TSC[2].load(Ordering::Relaxed) / n_disp);
-            let w3 = crate::subrender_order::tsc_delta_us(PROF_WORKER_TSC[3].load(Ordering::Relaxed) / n_disp);
+            let mut w_us_str = String::new();
+            for wi in 0..target_workers {
+                use std::fmt::Write;
+                if wi > 0 {
+                    w_us_str.push('/');
+                }
+                let wu = crate::subrender_order::tsc_delta_us(
+                    PROF_WORKER_TSC[wi].load(Ordering::Relaxed) / n_disp,
+                );
+                let _ = write!(w_us_str, "{wu}");
+            }
             tracing::info!(
                 dispatches = n_disp,
+                workers = target_workers,
+                last_active = LAST_ACTIVE_WORKERS.load(Ordering::Relaxed),
+                fallback_4w = PARALLEL_FALLBACK_4W.load(Ordering::Relaxed),
                 small_skip = PARALLEL_SMALL_SKIPPED.load(Ordering::Relaxed),
                 tight_fb = PARALLEL_TIGHT_FALLBACKS.load(Ordering::Relaxed),
                 total,
                 dt_us = dt,
-                w_us = format_args!("{w0}/{w1}/{w2}/{w3}"),
+                w_us = %w_us_str,
                 locks = %top,
                 "p78_parallel: lock anatomy (LARP_P78_PROFILE=1)"
             );
@@ -3243,9 +3389,38 @@ mod tests {
     }
 
     #[test]
-    fn worker_count_excludes_dead_w4_and_rel32_span_check() {
-        assert_eq!(NUM_WORKERS, 4);
-        assert_eq!(EXPECTED_SLICE_WORKERS, 3);
+    fn worker_count_scales_to_6_and_rel32_span_check() {
+        assert_eq!(MAX_WORKERS, 6);
+        assert_eq!(FALLBACK_WORKERS, 4);
+        assert_eq!(CODE_SLAB_BYTES, 0x10_0000);
+        assert_eq!(SHARED_DATA_OFF, 6 * WORKER_DATA_STRIDE);
+        assert_eq!(DATA_SLAB_BYTES, 6 * WORKER_DATA_STRIDE + 0x1000);
+
+        // Runtime policy: >= 16 logical threads => 6, < 16 => 4, explicit env overrides honored.
+        assert_eq!(resolve_configured_workers(8, None), 4);
+        assert_eq!(resolve_configured_workers(12, None), 4);
+        assert_eq!(resolve_configured_workers(15, None), 4);
+        assert_eq!(resolve_configured_workers(16, None), 6);
+        assert_eq!(resolve_configured_workers(24, None), 6);
+        assert_eq!(resolve_configured_workers(32, None), 6);
+        assert_eq!(resolve_configured_workers(16, Some("1")), 1);
+        assert_eq!(resolve_configured_workers(16, Some(" 4 ")), 4);
+        assert_eq!(resolve_configured_workers(8, Some("5")), 5);
+        assert_eq!(resolve_configured_workers(8, Some("6")), 6);
+        assert_eq!(resolve_configured_workers(16, Some("2")), 4);
+        assert_eq!(resolve_configured_workers(16, Some("9")), 6);
+        assert_eq!(resolve_configured_workers(16, Some("bogus")), 6);
+        assert_eq!(resolve_configured_workers(12, Some("0")), 4);
+
+        // Dispatch word packing + 28-bit wrap skipping 0.
+        assert_eq!(next_dispatch_seq(0), 1);
+        let w6 = pack_dispatch_word(1, 6);
+        assert_eq!(unpack_dispatch_active(w6), 6);
+        assert_eq!(next_dispatch_seq(w6), 2);
+        let w_max = pack_dispatch_word(DISPATCH_SEQ_MASK, 4);
+        assert_eq!(unpack_dispatch_active(w_max), 4);
+        assert_eq!(next_dispatch_seq(w_max), 1);
+
         let base = 0x1_4000_0000usize;
         let stub = base.wrapping_add(0x0B20_0000);
         let data_below = (base + NEAR_DATA_HINT_OFF) - 0x4000_0000;
@@ -3253,6 +3428,147 @@ mod tests {
         assert!(span_within_rel32(stub, CODE_SLAB_BYTES, base, IMAGE_REL32_SPAN));
         assert!(!span_within_rel32(stub, CODE_SLAB_BYTES, stub + 0x8000_0000, DATA_SLAB_BYTES));
         assert!(!span_within_rel32(usize::MAX - 8, 64, base, DATA_SLAB_BYTES));
+    }
+
+    #[test]
+    fn d918_budget_fallback_6_to_4_to_serial_and_partition_parity() {
+        // 6-worker configured: 6144 -> 6, 5000 -> graceful 4 (NOT serial!), 4096 -> 4, 4095 -> None.
+        assert_eq!(choose_active_workers_for_budget(6, 6144, 6 * 256, 1024, 6 * 32), Some(6));
+        assert_eq!(choose_active_workers_for_budget(6, 5000, 6 * 256, 1024, 6 * 32), Some(4));
+        assert_eq!(choose_active_workers_for_budget(6, 4096, 6 * 256, 1024, 6 * 32), Some(4));
+        assert_eq!(choose_active_workers_for_budget(6, 4095, 6 * 256, 1024, 6 * 32), None);
+        // Tight `647e` or `644c` for 6 falls back to 4 before serial.
+        assert_eq!(choose_active_workers_for_budget(6, 16384, 5 * 256, 0, 0), Some(4));
+        assert_eq!(choose_active_workers_for_budget(6, 16384, 3 * 256, 0, 0), None);
+        assert_eq!(choose_active_workers_for_budget(6, 16384, 4096, 512, 5 * 32), Some(4));
+        assert_eq!(choose_active_workers_for_budget(6, 16384, 4096, 512, 3 * 32), None);
+        // 5-worker configured falls back to 4 at 4500; 4-worker configured stays 4 at 5000.
+        assert_eq!(choose_active_workers_for_budget(5, 5120, 4096, 0, 0), Some(5));
+        assert_eq!(choose_active_workers_for_budget(5, 4500, 4096, 0, 0), Some(4));
+        assert_eq!(choose_active_workers_for_budget(4, 5000, 4096, 0, 0), Some(4));
+        assert_eq!(choose_active_workers_for_budget(4, 4095, 4096, 0, 0), None);
+
+        // Verify disjoint, contiguous, exact-ceiling partitions for both 4 and 6 active workers.
+        for active in [FALLBACK_WORKERS, MAX_WORKERS] {
+            let (es, ee, cs, ce) = compute_partition_ranges(active, 17, 4099, 101, 2003);
+            assert_eq!(es[0], 17);
+            assert_eq!(cs[0], 101);
+            for w in 0..active {
+                assert!(ee[w] > u32::from(es[w]));
+                assert!(ce[w] > cs[w]);
+                if w + 1 < active {
+                    assert_eq!(ee[w], u32::from(es[w + 1]));
+                    assert_eq!(ce[w], cs[w + 1]);
+                } else {
+                    assert_eq!(ee[w], 4099);
+                    assert_eq!(ce[w], 2003);
+                }
+            }
+            for w in active..MAX_WORKERS {
+                assert_eq!(es[w], 0);
+                assert_eq!(ee[w], 0);
+                assert_eq!(cs[w], 0);
+                assert_eq!(ce[w], 0);
+            }
+        }
+    }
+
+    #[test]
+    fn six_worker_code_slab_and_data_slab_fit_and_decode_all_6_instances() {
+        let base = 0x1_4000_0000usize;
+        let fake_data = base + 0x0400_0000;
+        let code_slab = base + 0x0B20_0000;
+        assert!(span_within_rel32(code_slab, CODE_SLAB_BYTES, fake_data, DATA_SLAB_BYTES));
+        assert!(span_within_rel32(code_slab, CODE_SLAB_BYTES, base, IMAGE_REL32_SPAN));
+
+        let mut cw = CodeWriter::new(code_slab, CODE_SLAB_BYTES);
+        let shared = fake_data + SHARED_DATA_OFF;
+        let mut stub_spans: Vec<(usize, usize)> = Vec::new();
+        let mut entries = [0usize; MAX_WORKERS];
+
+        for w in 0..MAX_WORKERS {
+            let wd = fake_data + w * WORKER_DATA_STRIDE;
+            // Reserve aligned space matching every exact `REGIONS` length (0x90 nop + RIP-rel scratch + ret).
+            for (ri, &(rs, re)) in REGIONS.iter().enumerate() {
+                cw.align(16);
+                let len = re - rs;
+                let r_va = cw.pc();
+                if ri == 0 {
+                    entries[w] = r_va;
+                }
+                let mut src = vec![0x90u8; len];
+                let scratch_va = base + BSS_SCRATCH_START + w * 4;
+                let d = (scratch_va as i64 - (base + rs + 6) as i64) as i32;
+                src[0..2].copy_from_slice(&[0x8B, 0x05]);
+                src[2..6].copy_from_slice(&d.to_le_bytes());
+                src[len - 1] = 0xC3;
+                let clones = [r_va; NUM_REGIONS];
+                let prev = DATA_SLAB.swap(fake_data, Ordering::AcqRel);
+                let cloned = clone_and_relocate_region(&src, base + rs, r_va, base, w, &clones, &[]).unwrap();
+                DATA_SLAB.store(prev, Ordering::Release);
+                assert_eq!(cloned.len(), len);
+                cw.emit(&cloned);
+            }
+
+            // Emit representative per-worker TTAS wrappers + `d918` refill + `647a` stub and decode all.
+            let s0 = cw.buf.len();
+            let _ = emit_spinlock_call_wrapper(
+                &mut cw,
+                shared + OFF_LOCK_BUCKET,
+                None,
+                None,
+                wd + OFF_RET_BUCKET,
+                base + FN_BUCKET_APPEND,
+                None,
+            )
+            .unwrap();
+            let _ = emit_spinlock_call_wrapper(
+                &mut cw,
+                shared + OFF_LOCK_SWISS_A,
+                Some(shared + OFF_SEQ_SWISS_A),
+                Some(wd + OFF_HOLDS_SWISS_A),
+                wd + OFF_RET_SWISS_A,
+                entries[w],
+                None,
+            )
+            .unwrap();
+            let _ = emit_d918_refill_fn(
+                &mut cw,
+                shared + OFF_D918_NEXT,
+                shared + OFF_D918_GLOBAL_CAP,
+                wd + OFF_D918,
+                wd + OFF_D918_CAP,
+            )
+            .unwrap();
+            let _ = emit_647a_ttas_lock_and_load(
+                &mut cw,
+                shared + OFF_LOCK_647A,
+                base + BSS_647A,
+            )
+            .unwrap();
+            stub_spans.push((s0, cw.buf.len()));
+        }
+
+        // Exact 6-worker footprint leaves huge headroom inside 1 MiB `CODE_SLAB_BYTES`.
+        assert!(
+            cw.buf.len() + 6 * 4096 < CODE_SLAB_BYTES,
+            "6-worker code slab too tight: {} bytes vs {CODE_SLAB_BYTES}",
+            cw.buf.len()
+        );
+        for w in 1..MAX_WORKERS {
+            assert!(entries[w] > entries[w - 1]);
+            assert!((entries[w] - entries[w - 1]) >= 0x1_0000);
+        }
+        for (wi, &(s0, s1)) in stub_spans.iter().enumerate() {
+            let mut dec = Decoder::with_ip(64, &cw.buf[s0..s1], (code_slab + s0) as u64, DecoderOptions::NONE);
+            let mut decoded = 0usize;
+            while dec.can_decode() {
+                let ins = dec.decode();
+                assert!(!ins.is_invalid(), "worker {wi} invalid stub insn at {:#x}", ins.ip());
+                decoded += 1;
+            }
+            assert!(decoded >= 50, "worker {wi} decoded too few stub insns: {decoded}");
+        }
     }
 
     #[test]
@@ -3264,9 +3580,9 @@ mod tests {
         let parked_workers = Arc::new(AtomicU32::new(0));
         let join_parked = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
-        let start = Arc::new(Barrier::new(NUM_WORKERS));
+        let start = Arc::new(Barrier::new(MAX_WORKERS));
         let mut handles = Vec::new();
-        for _ in 1..NUM_WORKERS {
+        for w in 1..MAX_WORKERS {
             let epoch = Arc::clone(&epoch);
             let done = Arc::clone(&done);
             let parked_workers = Arc::clone(&parked_workers);
@@ -3291,7 +3607,13 @@ mod tests {
                         break;
                     }
                     seen = cur;
-                    if done.fetch_add(1, Ordering::SeqCst) + 1 >= EXPECTED_SLICE_WORKERS
+                    let active = unpack_dispatch_active(cur);
+                    if w >= active {
+                        // Must NOT participate or bump `done` on fallback `6 -> 4` frames.
+                        continue;
+                    }
+                    let expected = (active - 1) as u32;
+                    if done.fetch_add(1, Ordering::SeqCst) + 1 >= expected
                         && join_parked.load(Ordering::SeqCst)
                     {
                         unsafe {
@@ -3302,9 +3624,15 @@ mod tests {
             }));
         }
         start.wait();
+        let mut prev_word = 0u32;
         for round in 1..=256u32 {
+            // Dynamically alternate between `6` and `4` active workers across frames.
+            let active = if round % 3 == 0 { FALLBACK_WORKERS } else { MAX_WORKERS };
+            let expected = (active - 1) as u32;
+            let next_word = pack_dispatch_word(next_dispatch_seq(prev_word), active);
+            prev_word = next_word;
             done.store(0, Ordering::Relaxed);
-            epoch.store(round, Ordering::SeqCst);
+            epoch.store(next_word, Ordering::SeqCst);
             if parked_workers.load(Ordering::SeqCst) != 0 {
                 unsafe {
                     WakeByAddressAll(Arc::as_ptr(&epoch).cast::<c_void>());
@@ -3313,14 +3641,14 @@ mod tests {
             // Alternate `0` (immediate `WaitOnAddress` w/ `join_parked`) and `JOIN_SPIN_ITERS`.
             wait_u32_at_least(
                 &done,
-                EXPECTED_SLICE_WORKERS,
+                expected,
                 if round & 1 == 0 { 0 } else { JOIN_SPIN_ITERS },
                 Some(&join_parked),
             );
-            assert_eq!(done.load(Ordering::Acquire), EXPECTED_SLICE_WORKERS);
+            assert_eq!(done.load(Ordering::Acquire), expected, "round {round} active={active}");
         }
         stop.store(true, Ordering::Release);
-        epoch.store(257, Ordering::SeqCst);
+        epoch.store(pack_dispatch_word(next_dispatch_seq(prev_word), MAX_WORKERS), Ordering::SeqCst);
         if parked_workers.load(Ordering::SeqCst) != 0 {
             unsafe {
                 WakeByAddressAll(Arc::as_ptr(&epoch).cast::<c_void>());
@@ -3577,10 +3905,10 @@ mod tests {
         let next_addr = page + 0x1000;
         let gcap_addr = page + 0x1004;
         let mut cw = CodeWriter::new(page, 0x1000);
-        let mut entries = [0usize; NUM_WORKERS];
-        let mut w_cur_addrs = [0usize; NUM_WORKERS];
-        let mut w_cap_addrs = [0usize; NUM_WORKERS];
-        for w in 0..NUM_WORKERS {
+        let mut entries = [0usize; MAX_WORKERS];
+        let mut w_cur_addrs = [0usize; MAX_WORKERS];
+        let mut w_cap_addrs = [0usize; MAX_WORKERS];
+        for w in 0..MAX_WORKERS {
             w_cur_addrs[w] = page + 0x1100 + w * 64;
             w_cap_addrs[w] = page + 0x1104 + w * 64;
             entries[w] = emit_d918_refill_fn(
@@ -3601,17 +3929,17 @@ mod tests {
             unsafe {
                 (next_addr as *mut u32).write(start_next);
                 (gcap_addr as *mut u32).write(CAP as u32);
-                for w in 0..NUM_WORKERS {
+                for w in 0..MAX_WORKERS {
                     (w_cur_addrs[w] as *mut u16).write(0);
                     (w_cap_addrs[w] as *mut u32).write(0);
                 }
             }
             let claimed: Arc<Vec<AtomicU8>> =
                 Arc::new((0..CAP).map(|_| AtomicU8::new(0)).collect());
-            let barrier = Arc::new(Barrier::new(NUM_WORKERS));
-            let mut handles = Vec::with_capacity(NUM_WORKERS);
+            let barrier = Arc::new(Barrier::new(MAX_WORKERS));
+            let mut handles = Vec::with_capacity(MAX_WORKERS);
 
-            for w in 0..NUM_WORKERS {
+            for w in 0..MAX_WORKERS {
                 let entry = entries[w];
                 let cur_a = w_cur_addrs[w];
                 let cap_a = w_cap_addrs[w];
@@ -5700,7 +6028,8 @@ mod upstream_soa_tests {
 
         // `p78_w0_join_b0_slices` clears `B0_SLICED_ACTIVE` once workers are done so the
         // post-`w0_entry` defensive join is an immediate idempotent no-op.
-        B0_SLICES_DONE.store(EXPECTED_SLICE_WORKERS, Ordering::Release);
+        EXPECTED_SLICE_WORKERS.store((MAX_WORKERS - 1) as u32, Ordering::Release);
+        B0_SLICES_DONE.store((MAX_WORKERS - 1) as u32, Ordering::Release);
         B0_SLICED_ACTIVE.store(true, Ordering::Release);
         p78_w0_join_b0_slices();
         assert!(!B0_SLICED_ACTIVE.load(Ordering::Acquire));
