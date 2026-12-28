@@ -3908,10 +3908,108 @@ mod lasting_diff {
     #[repr(align(64))]
     struct AlignedChunk([u8; CHUNK_BYTES]);
 
+    /// 64-byte-aligned owned byte buffer for `LASTING` diff shadows so
+    /// `larp_diff_scan_avx512` executes `vmovdqa64` / aligned `vpxorq` loads
+    /// without 16B-to-64B cache-line split penalties.
+    pub(super) struct AlignedBuf64 {
+        ptr: std::ptr::NonNull<u8>,
+        len: usize,
+    }
+
+    // SAFETY: `AlignedBuf64` uniquely owns its heap allocation of `len` bytes
+    // with no interior mutability (same thread-safety contract as `Box<[u8]>`).
+    unsafe impl Send for AlignedBuf64 {}
+    unsafe impl Sync for AlignedBuf64 {}
+
+    impl AlignedBuf64 {
+        pub(super) const ALIGN: usize = 64;
+
+        pub(super) const fn empty() -> Self {
+            Self {
+                ptr: std::ptr::NonNull::dangling(),
+                len: 0,
+            }
+        }
+
+        pub(super) fn zeroed(len: usize) -> Self {
+            if len == 0 {
+                return Self::empty();
+            }
+            let layout = std::alloc::Layout::from_size_align(len, Self::ALIGN)
+                .expect("AlignedBuf64 layout overflow");
+            // SAFETY: `len > 0` and `Self::ALIGN` is a non-zero power of two.
+            let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+            let Some(ptr) = std::ptr::NonNull::new(raw) else {
+                std::alloc::handle_alloc_error(layout);
+            };
+            Self { ptr, len }
+        }
+
+        #[cfg(test)]
+        pub(super) fn from_slice(src: &[u8]) -> Self {
+            let mut buf = Self::zeroed(src.len());
+            buf.copy_from_slice(src);
+            buf
+        }
+
+        #[cfg(test)]
+        pub(super) fn filled(val: u8, len: usize) -> Self {
+            let mut buf = Self::zeroed(len);
+            buf.fill(val);
+            buf
+        }
+
+        #[inline(always)]
+        pub(super) fn len(&self) -> usize {
+            self.len
+        }
+
+        #[inline(always)]
+        pub(super) fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+    }
+
+    impl Drop for AlignedBuf64 {
+        fn drop(&mut self) {
+            if self.len != 0 {
+                let layout = std::alloc::Layout::from_size_align(self.len, Self::ALIGN)
+                    .expect("AlignedBuf64 drop layout");
+                // SAFETY: `self.ptr` was allocated via `alloc_zeroed(layout)` with
+                // identical `self.len` and `Self::ALIGN`.
+                unsafe { std::alloc::dealloc(self.ptr.as_ptr(), layout) };
+            }
+        }
+    }
+
+    impl std::ops::Deref for AlignedBuf64 {
+        type Target = [u8];
+
+        #[inline(always)]
+        fn deref(&self) -> &[u8] {
+            if self.len == 0 {
+                return &[];
+            }
+            // SAFETY: `self.ptr` points to `self.len` initialized bytes for `&self`.
+            unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        }
+    }
+
+    impl std::ops::DerefMut for AlignedBuf64 {
+        #[inline(always)]
+        fn deref_mut(&mut self) -> &mut [u8] {
+            if self.len == 0 {
+                return &mut [];
+            }
+            // SAFETY: `self.ptr` points to `self.len` uniquely owned initialized bytes.
+            unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+        }
+    }
+
     struct Slot {
         from: usize,
         to: usize,
-        shadow: Vec<u8>,
+        shadow: AlignedBuf64,
         /// Per-`4 KiB`-page forced-send bitset (`384 B` for `12.28 MiB` `LASTING`).
         /// Partial overlapping writes set only their touched pages instead of wiping
         /// the entire shadow buffer, preserving `B -> A` soundness while keeping the
@@ -3976,7 +4074,7 @@ mod lasting_diff {
                     let ov_b = to.min(s.to) - s.from;
                     let slen = s.shadow.len();
                     if ov_b.saturating_sub(ov_a) >= (slen / 4) * 3 {
-                        s.shadow = Vec::new();
+                        s.shadow = AlignedBuf64::empty();
                         s.forced_pages.clear();
                         s.consecutive_collapses = 0;
                         bounds_changed = true;
@@ -4015,7 +4113,7 @@ mod lasting_diff {
                     && s.from < to
                     && s.to > from
                 {
-                    s.shadow = Vec::new();
+                    s.shadow = AlignedBuf64::empty();
                     s.forced_pages.clear();
                     s.consecutive_collapses = 0;
                     changed = true;
@@ -4082,7 +4180,7 @@ mod lasting_diff {
                 .map_or(0, |(i, _)| i)
         }
 
-        fn insert_seed(&mut self, from: usize, to: usize, seed: Vec<u8>) -> u64 {
+        fn insert_seed(&mut self, from: usize, to: usize, seed: AlignedBuf64) -> u64 {
             let mut evicts = 0u64;
             let need = seed.len();
             let _ = self.invalidate_overlap_except(from, to);
@@ -4190,7 +4288,7 @@ mod lasting_diff {
 
     pub(super) struct DiffPlan {
         pub(super) spans: Vec<(usize, usize)>,
-        pub(super) full_seed: Option<Vec<u8>>,
+        pub(super) full_seed: Option<AlignedBuf64>,
         pub(super) line_updates: Vec<(usize, [u8; LINE_BYTES])>,
         pub(super) tail_update: Option<(usize, Vec<u8>)>,
         pub(super) forced_snap: Vec<u64>,
@@ -4932,7 +5030,7 @@ mod lasting_diff {
         })
     }
 
-    pub(super) fn apply_plan_to_shadow(shadow: &mut Vec<u8>, plan: &mut DiffPlan) {
+    pub(super) fn apply_plan_to_shadow(shadow: &mut AlignedBuf64, plan: &mut DiffPlan) {
         if let Some(seed) = plan.full_seed.take() {
             *shadow = seed;
             return;
@@ -5044,7 +5142,7 @@ mod lasting_diff {
             Lookup::Diff(Some(mut plan)) => {
                 // If `dirty_bytes` exceeded 75%, rebuild a full seed snapshot after commit.
                 if plan.collapsed {
-                    let mut seed = vec![0u8; len];
+                    let mut seed = AlignedBuf64::zeroed(len);
                     let mut ok = true;
                     let mut off = 0usize;
                     while off < len {
@@ -5067,7 +5165,7 @@ mod lasting_diff {
         }
         // Cold seed (or range resized/relocated): snapshot once, commit only after queue succeeds.
         let t0 = std::time::Instant::now();
-        let mut seed = vec![0u8; len];
+        let mut seed = AlignedBuf64::zeroed(len);
         let mut off = 0usize;
         while off < len {
             let step = (len - off).min(CHUNK_BYTES);
@@ -5126,7 +5224,7 @@ mod lasting_diff {
                         slot.consecutive_collapses = slot.consecutive_collapses.saturating_add(1);
                         if slot.consecutive_collapses >= COLLAPSE_THRESHOLD {
                             // Drop shadow bytes and bypass diffing briefly for genuinely dynamic buffers.
-                            slot.shadow = Vec::new();
+                            slot.shadow = AlignedBuf64::empty();
                             slot.forced_pages.clear();
                             slot.skip_until = tick.wrapping_add(BYPASS_CALLS);
                             slot.consecutive_collapses = 0;
@@ -5241,7 +5339,7 @@ mod lasting_diff {
         let hot_from = 0x1000_0000usize;
         let hot_len = 8 << 20;
         cache.tick = 1;
-        assert_eq!(cache.insert_seed(hot_from, hot_from + hot_len, vec![1u8; hot_len]), 0);
+        assert_eq!(cache.insert_seed(hot_from, hot_from + hot_len, AlignedBuf64::filled(1u8, hot_len)), 0);
         if let Some(s) = cache.slots[0].as_mut() {
             s.hits = 50;
             s.last_used = 1;
@@ -5250,7 +5348,7 @@ mod lasting_diff {
         for k in 1..=24usize {
             cache.tick += 1;
             let a = hot_from + k * (16 << 20);
-            let _ = cache.insert_seed(a, a + hot_len, vec![k as u8; hot_len]);
+            let _ = cache.insert_seed(a, a + hot_len, AlignedBuf64::filled(k as u8, hot_len));
         }
         assert!(cache.total_shadow_bytes() <= MAX_SHADOW_BYTES);
         assert!(
@@ -5268,7 +5366,7 @@ mod lasting_diff {
 
         // 1. Seed slot with bytes A.
         cache.tick = 1;
-        assert_eq!(cache.insert_seed(base, end, vec![0xAAu8; len]), 0);
+        assert_eq!(cache.insert_seed(base, end, AlignedBuf64::filled(0xAAu8, len)), 0);
         assert_eq!(cache.active_bounds(), (base, end, 1));
 
         // 2. Non-overlapping write MUST leave slot and forced_pages intact.
@@ -5329,10 +5427,10 @@ mod lasting_diff {
 
         // 6. Overlapping resized seed invalidates the narrower slot so it cannot go stale.
         cache.tick = 2;
-        assert_eq!(cache.insert_seed(base, end, vec![0xAAu8; len]), 0);
+        assert_eq!(cache.insert_seed(base, end, AlignedBuf64::filled(0xAAu8, len)), 0);
         assert_eq!(cache.active_bounds(), (base, end, 1));
         cache.tick = 3;
-        let _ = cache.insert_seed(base, end + 4096, vec![0xBBu8; len + 4096]);
+        let _ = cache.insert_seed(base, end + 4096, AlignedBuf64::filled(0xBBu8, len + 4096));
         let narrow_shadow_empty = cache
             .slots
             .iter()
@@ -5345,7 +5443,7 @@ mod lasting_diff {
         cache.slots[0] = Some(Slot {
             from: base,
             to: end,
-            shadow: vec![0xCCu8; 64],
+            shadow: AlignedBuf64::filled(0xCCu8, 64),
             forced_pages: Vec::new(),
             last_used: 10,
             hits: 5,
@@ -5371,6 +5469,31 @@ mod lasting_diff {
         let inf = cache.in_flight.as_ref().unwrap();
         assert!(!inf.full_inv);
         assert_eq!(inf.inv_ranges, vec![(base + 128, base + 256)]);
+    }
+
+    #[cfg(test)]
+    pub(super) fn aligned_buf64_check() {
+        let mut empty = AlignedBuf64::empty();
+        assert_eq!(empty.len(), 0);
+        assert!(empty.is_empty());
+        assert!((&*empty).is_empty());
+        assert!((&mut *empty).is_empty());
+        drop(empty);
+
+        let z0 = AlignedBuf64::zeroed(0);
+        assert!(z0.is_empty());
+        drop(z0);
+
+        for &len in &[1usize, 63, 64, 65, 4096, 32 * 1024 + 19] {
+            let mut b = AlignedBuf64::zeroed(len);
+            assert_eq!(b.len(), len);
+            assert_eq!(b.as_ptr() as usize & 63, 0, "AlignedBuf64 not 64B-aligned for len={len}");
+            assert!(b.iter().all(|&v| v == 0));
+            b[0] = 0x5A;
+            b[len - 1] = 0xA5;
+            assert_eq!(b[0], 0x5A);
+            assert_eq!(b[len - 1], 0xA5);
+        }
     }
 }
 
@@ -7226,7 +7349,7 @@ mod tests {
         let base = 0x2000_0000usize;
         let len = 32 * 1024 + 19; // unaligned tail (19 B)
         let mut src = vec![0x11u8; len];
-        let mut shadow = src.clone();
+        let mut shadow = lasting_diff::AlignedBuf64::from_slice(&src);
 
         // Clean pass yields zero spans and zero updates.
         let clean = lasting_diff::diff_against_shadow(base, base + len, &shadow, true, |at, dst| {
@@ -7264,7 +7387,7 @@ mod tests {
         );
         let mut dirty = dirty;
         lasting_diff::apply_plan_to_shadow(&mut shadow, &mut dirty);
-        assert_eq!(shadow, src);
+        assert_eq!(&*shadow, src.as_slice());
 
         // Next pass is clean again.
         let after = lasting_diff::diff_against_shadow(base, base + len, &shadow, true, |at, dst| {
@@ -7323,7 +7446,7 @@ mod tests {
         }
         let len = 32 * 1024 + 128 + 19; // partial final 4K page + unaligned 19B tail
         let mut src = vec![0x22u8; len];
-        let shadow = vec![0x22u8; len];
+        let shadow = lasting_diff::AlignedBuf64::filled(0x22u8, len);
         let base = src.as_ptr() as usize;
         // Dirty lines across block, word (64-line = 4K), partial-page, and tail boundaries.
         src[10] = 0xAA;
@@ -7353,9 +7476,9 @@ mod tests {
         assert_eq!(direct.tail_update, chunk.tail_update);
         assert_eq!(direct.collapsed, chunk.collapsed);
         // Apply and verify exact convergence.
-        let mut sh2 = shadow.clone();
+        let mut sh2 = lasting_diff::AlignedBuf64::from_slice(&shadow);
         lasting_diff::apply_plan_to_shadow(&mut sh2, &mut direct);
-        assert_eq!(sh2, src);
+        assert_eq!(&*sh2, src.as_slice());
     }
 
     #[test]
@@ -7368,7 +7491,7 @@ mod tests {
         let len = 32 * 1024 + 13; // 8 full 4 KiB pages + unaligned 13 B tail
         let mut live = vec![0x33u8; len];
         let mut gpu_mirror = vec![0x00u8; len];
-        let mut shadow = live.clone();
+        let mut shadow = lasting_diff::AlignedBuf64::from_slice(&live);
         let base = live.as_ptr() as usize;
 
         // 1. Cold seed copies 100% into GPU mirror.
@@ -7465,7 +7588,12 @@ mod tests {
         assert_eq!(gpu_mirror[5 * 4096 + 16], 0x33, "forced page restored B -> A byte");
         assert!(forced_copied < len, "untouched pages remained skipped");
         lasting_diff::apply_plan_to_shadow(&mut shadow, &mut overlap);
-        assert_eq!(shadow, live);
+        assert_eq!(&*shadow, live.as_slice());
+    }
+
+    #[test]
+    fn lasting_diff_aligned_buf64_alignment_and_zero_len() {
+        lasting_diff::aligned_buf64_check();
     }
 
     #[test]
