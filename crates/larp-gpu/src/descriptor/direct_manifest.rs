@@ -8,8 +8,15 @@
 //! default runs pay one relaxed load.
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
+
+use super::stage::KeyHasher;
+
+/// Fast non-SipHash `u64` map (`KeyHasher`) eliminating `RandomState`/SipHash overhead
+/// on hot `DirectManifestCache` / `ProgramHashCache` lookups (`devpc-lead` ETW `-1.04%` CPU).
+type FastU64Map<V> = HashMap<u64, V, BuildHasherDefault<KeyHasher>>;
 
 use larp_bindless::{
     DirectBindingCounts, DirectFallbackReason, DirectManifestPlan, DirectResolvedBinding,
@@ -135,8 +142,8 @@ impl ProgramShaderHashes {
 /// Sharded `program_ptr -> ProgramShaderHashes` & `(pso_ptr, epoch) -> ProgramShaderHashes`
 /// resolver cache eliminating per-draw `grcProgram` pointer vs `shader_hash` mismatches.
 pub struct ProgramHashCache {
-    by_program: Box<[RwLock<HashMap<u64, ProgramShaderHashes>>]>,
-    by_pso: Box<[RwLock<HashMap<u64, (u64, ProgramShaderHashes)>>]>,
+    by_program: Box<[RwLock<FastU64Map<ProgramShaderHashes>>]>,
+    by_pso: Box<[RwLock<FastU64Map<(u64, ProgramShaderHashes)>>]>,
     program_entries: AtomicU64,
     pso_entries: AtomicU64,
 }
@@ -151,10 +158,10 @@ impl ProgramHashCache {
     pub fn new() -> Self {
         Self {
             by_program: (0..DIRECT_MANIFEST_SHARDS)
-                .map(|_| RwLock::new(HashMap::new()))
+                .map(|_| RwLock::new(FastU64Map::default()))
                 .collect(),
             by_pso: (0..DIRECT_MANIFEST_SHARDS)
-                .map(|_| RwLock::new(HashMap::new()))
+                .map(|_| RwLock::new(FastU64Map::default()))
                 .collect(),
             program_entries: AtomicU64::new(0),
             pso_entries: AtomicU64::new(0),
@@ -319,7 +326,7 @@ fn shard_index(shader_hash: u64) -> usize {
 
 /// Sharded `ShaderHash -> Arc<DirectManifestRecord>` cache.
 pub struct DirectManifestCache {
-    shards: Box<[RwLock<HashMap<u64, Arc<DirectManifestRecord>>>]>,
+    shards: Box<[RwLock<FastU64Map<Arc<DirectManifestRecord>>>]>,
     registered_count: AtomicU64,
 }
 
@@ -333,7 +340,7 @@ impl DirectManifestCache {
     pub fn new() -> Self {
         Self {
             shards: (0..DIRECT_MANIFEST_SHARDS)
-                .map(|_| RwLock::new(HashMap::new()))
+                .map(|_| RwLock::new(FastU64Map::default()))
                 .collect(),
             registered_count: AtomicU64::new(0),
         }
