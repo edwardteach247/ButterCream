@@ -7854,6 +7854,11 @@ impl State {
         if kind == USER_GROUP_BASE {
             return 0;
         }
+        // Safe default (1 title group per host group) for indirect dispatches
+        // and between direct dispatches (`WL3-D1.1` / `NS3-7.3`).
+        if kind == crate::pipeline::host::USER_PACKED_GROUPS_ROOT {
+            return crate::pipeline::host::PACKED_ONE;
+        }
         // Added to the row of every other user-data read on NVIDIA (`USER_ZERO`).
         if kind == USER_ZERO {
             return 0;
@@ -10546,6 +10551,22 @@ impl State {
             // Programs with `USER_GROUP_BASE` split cleanly across `(z, y, x)`
             // via nested `parts()` loops below (`V6-A7`, ref `11-larp-rtx fc6d006a`).
             requested
+        } else if let Some(pg) = p.packed_groups.filter(|_| p.ser.is_none()) {
+            let axis = pg.axis as usize;
+            let axis_limit = if axis == 0 && requested[1] == 1 && requested[2] == 1 {
+                max_1d_x
+            } else {
+                crate::indirect::PART
+            };
+            if requested[axis] <= crate::pipeline::host::PACKED_ONE
+                && pg.host_groups(requested[axis]) <= axis_limit
+            {
+                let mut capped = direct_groups(requested, false, max_1d_x);
+                capped[axis] = requested[axis];
+                capped
+            } else {
+                direct_groups(requested, false, max_1d_x)
+            }
         } else {
             direct_groups(requested, false, max_1d_x)
         };
@@ -10630,7 +10651,31 @@ impl State {
                 }
                 // SAFETY: an open list with everything set.
                 _ => {
-                    unsafe { list.list.Dispatch(dx, dy, dz) };
+                    let ([pdx, pdy, pdz], pword) = crate::pipeline::host::scale_packed_dispatch(
+                        p.packed_groups,
+                        [dx, dy, dz],
+                        max_x,
+                        crate::indirect::PART,
+                    );
+                    if let Some(pg) = p.packed_groups
+                        && pword != crate::pipeline::host::PACKED_ONE
+                    {
+                        // SAFETY: an open list with everything set; `pg.param` and `pg.dword`
+                        // are the pipeline's `USER_PACKED_GROUPS` root word. Restore `PACKED_ONE`
+                        // right after dispatch so subsequent indirect dispatches fail closed.
+                        unsafe {
+                            list.list.SetComputeRoot32BitConstant(pg.param, pword, pg.dword);
+                            list.list.Dispatch(pdx, pdy, pdz);
+                            list.list.SetComputeRoot32BitConstant(
+                                pg.param,
+                                crate::pipeline::host::PACKED_ONE,
+                                pg.dword,
+                            );
+                        }
+                        self.sent.forget(true, pg.param);
+                    } else {
+                        unsafe { list.list.Dispatch(dx, dy, dz) };
+                    }
                 }
             }
         }

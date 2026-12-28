@@ -764,9 +764,6 @@ fn maybe_log_stage0_stats() {
     let store_direct_body_unaligned_off = STORE_DIRECT_BODY_UNALIGNED_OFF.load(Ordering::Relaxed);
     let store_direct_body_unaligned_dst = STORE_DIRECT_BODY_UNALIGNED_DST.load(Ordering::Relaxed);
     let tls_read_buf_hits = TLS_READ_BUF_HITS.load(Ordering::Relaxed);
-    let stream_prewarm_chunks = STREAM_PREWARM_CHUNKS.load(Ordering::Relaxed);
-    let stream_prewarm_hashes = STREAM_PREWARM_HASHES.load(Ordering::Relaxed);
-    let stream_prewarm_queued = STREAM_PREWARM_QUEUED.load(Ordering::Relaxed);
     let bcpack_nested_inline = BCPACK_NESTED_INLINE.load(Ordering::Relaxed);
     let bcpack_saturated_inline = BCPACK_SATURATED_INLINE.load(Ordering::Relaxed);
     if large_reqs == 0
@@ -774,7 +771,6 @@ fn maybe_log_stage0_stats() {
         && unified_batches == 0
         && bcpack_nested_inline == 0
         && bcpack_saturated_inline == 0
-        && stream_prewarm_chunks == 0
         && uninit_allocs == 0
         && shared_pool_hits == 0
         && shared_pool_returns == 0
@@ -870,9 +866,6 @@ fn maybe_log_stage0_stats() {
         bcpack_pool_batches = pool_batches,
         bcpack_pool_jobs = PAR_BCPACK_POOL_JOBS.load(Ordering::Relaxed),
         bcpack_par_fallbacks = PAR_BCPACK_FALLBACKS.load(Ordering::Relaxed),
-        stream_prewarm_chunks,
-        stream_prewarm_hashes,
-        stream_prewarm_queued,
         barrier_prio = barrier_prio_enabled(),
         class3_fifo_picks,
         barrier_overrides = notice::barrier_override_count(),
@@ -3278,143 +3271,6 @@ static BCPACK_SATURATED_INLINE: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_UNIFIED_BCPACK_HELPERS: AtomicUsize = AtomicUsize::new(0);
 static DETILE_SLICES: AtomicU64 = AtomicU64::new(0);
 
-/// Stage 0 counters and callback override for FN2-GFX.4 stream-ahead PSO prewarm.
-static STREAM_PREWARM_CHUNKS: AtomicU64 = AtomicU64::new(0);
-static STREAM_PREWARM_HASHES: AtomicU64 = AtomicU64::new(0);
-static STREAM_PREWARM_QUEUED: AtomicU64 = AtomicU64::new(0);
-static PREWARM_CALLBACK: OnceLock<fn(&[u64]) -> usize> = OnceLock::new();
-
-const MIN_PREWARM_SCAN_BYTES: usize = 64;
-const MAX_PREWARM_SCAN_BYTES: usize = 16 * 1024 * 1024;
-const MAX_PREWARM_COPY_BYTES: usize = 2 * 1024 * 1024;
-const PREWARM_HINT_BYTES: usize = 16 * 1024;
-const MAX_PREWARM_HASHES_PER_CHUNK: usize = 64;
-const PREWARM_QUEUE_CAP: usize = 16;
-
-/// Registers an optional override callback for stream-ahead PSO prewarming.
-/// When unset, `dstorage` dispatches directly to
-/// `larp_gpu::pipeline::prewarm_for_hashes` (default ON).
-pub fn set_prewarm_callback(cb: fn(&[u64]) -> usize) {
-    let _ = PREWARM_CALLBACK.set(cb);
-}
-
-fn stream_prewarm_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_STREAM_PREWARM").ok().as_deref().map(str::trim),
-            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
-        )
-    })
-}
-
-fn has_shader_signature_hint(head: &[u8]) -> bool {
-    if head.len() < 4 {
-        return false;
-    }
-    if matches!(&head[..4], b"DXBC" | b"RSC7" | b"RSC8")
-        || head.starts_with(b"VICPSHD1")
-    {
-        return true;
-    }
-    head.windows(4).any(|w| w == b"DXBC")
-}
-
-/// Scans a bounded chunk slice for valid `DXBC` shader containers and computes
-/// their 64-bit `created-shaders.bin` short hashes (first 8 bytes BE of BLAKE3).
-fn scan_chunk_for_shader_hashes(bytes: &[u8], out: &mut Vec<u64>) {
-    out.clear();
-    let limit = bytes.len().min(MAX_PREWARM_COPY_BYTES);
-    let mut pos = 0usize;
-    while pos + 32 <= limit && out.len() < MAX_PREWARM_HASHES_PER_CHUNK {
-        if &bytes[pos..pos + 4] == b"DXBC" {
-            let total_size = u32::from_le_bytes([
-                bytes[pos + 24],
-                bytes[pos + 25],
-                bytes[pos + 26],
-                bytes[pos + 27],
-            ]) as usize;
-            if total_size >= 32
-                && let Some(end) = pos.checked_add(total_size)
-                && end <= limit
-            {
-                let digest = blake3::hash(&bytes[pos..end]);
-                let short = u64::from_be_bytes(digest.as_bytes()[..8].try_into().unwrap());
-                out.push(short);
-                pos = end;
-                continue;
-            }
-        }
-        pos += 1;
-    }
-    out.sort_unstable();
-    out.dedup();
-}
-
-fn dispatch_prewarm_scan(bytes: &[u8], callback: impl FnOnce(&[u64]) -> usize) -> usize {
-    let mut hashes = Vec::new();
-    scan_chunk_for_shader_hashes(bytes, &mut hashes);
-    if hashes.is_empty() {
-        return 0;
-    }
-    STREAM_PREWARM_CHUNKS.fetch_add(1, Ordering::Relaxed);
-    STREAM_PREWARM_HASHES.fetch_add(hashes.len() as u64, Ordering::Relaxed);
-    let queued = callback(&hashes);
-    if queued > 0 {
-        STREAM_PREWARM_QUEUED.fetch_add(queued as u64, Ordering::Relaxed);
-    }
-    queued
-}
-
-fn enqueue_stream_prewarm_bytes(chunk: Vec<u8>) {
-    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<Vec<u8>>>> = OnceLock::new();
-    let Some(tx) = TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(PREWARM_QUEUE_CAP);
-        let spawned = std::thread::Builder::new()
-            .name("dstorage-prewarm".into())
-            .spawn(move || {
-                below_normal();
-                while let Ok(buf) = rx.recv() {
-                    let cb = PREWARM_CALLBACK
-                        .get()
-                        .copied()
-                        .unwrap_or(larp_gpu::pipeline::prewarm_for_hashes);
-                    let _ = dispatch_prewarm_scan(&buf, cb);
-                }
-            });
-        spawned.ok().map(|_| tx)
-    }) else {
-        return;
-    };
-    let _ = tx.try_send(chunk);
-}
-
-fn maybe_enqueue_stream_prewarm(job: &Job) {
-    if !stream_prewarm_enabled() {
-        return;
-    }
-    let req = &job.request;
-    if (req.options & (PAGE_DESTINATION | BCPACK)) != 0
-        || req.destination.is_null()
-        || !matches!(job.into.as_ref(), Some(Destination::Title))
-    {
-        return;
-    }
-    let size = req.destination_size as usize;
-    if !(MIN_PREWARM_SCAN_BYTES..=MAX_PREWARM_SCAN_BYTES).contains(&size) {
-        return;
-    }
-    // SAFETY: called immediately after `execute_batch_slot` succeeds and BEFORE
-    // `lanes.finish_into` wakes the title status address, so `destination[..size]`
-    // holds our completed write without holding `scheduler.lock()`.
-    let bytes = unsafe { std::slice::from_raw_parts(req.destination.cast::<u8>(), size) };
-    let hint_len = size.min(PREWARM_HINT_BYTES);
-    if !has_shader_signature_hint(&bytes[..hint_len]) {
-        return;
-    }
-    let copy_len = size.min(MAX_PREWARM_COPY_BYTES);
-    enqueue_stream_prewarm_bytes(bytes[..copy_len].to_vec());
-}
 static INFLATE_BACKOFF_YIELDS: AtomicU64 = AtomicU64::new(0);
 static INFLATE_BACKOFF_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static LAST_PENDING_READS: AtomicUsize = AtomicUsize::new(0);
@@ -5909,9 +5765,6 @@ fn work(
                 let into = job.into.take().unwrap();
                 to_detile.push((job, into, result));
             } else {
-                if result.is_ok() {
-                    maybe_enqueue_stream_prewarm(&job);
-                }
                 if let Some(into) = job.into.take() {
                     larp_gpu::mips::landed(into, result.is_ok());
                 }
@@ -12463,57 +12316,6 @@ mod queue_tests {
         assert_eq!(sat_out, vec![Some(12), Some(22), Some(32)]);
         assert!(BCPACK_SATURATED_INLINE.load(Ordering::Relaxed) > before_saturated);
         assert_eq!(SAT_ACTIVE.load(Ordering::Relaxed), 2);
-    }
-
-    #[test]
-    fn stream_prewarm_scanner_extracts_dxbc_hashes_and_dispatches_callback() {
-        let make_dxbc = |payload: &[u8]| -> Vec<u8> {
-            let total = 32 + payload.len();
-            let mut out = vec![0u8; total];
-            out[0..4].copy_from_slice(b"DXBC");
-            out[24..28].copy_from_slice(&(total as u32).to_le_bytes());
-            out[32..].copy_from_slice(payload);
-            out
-        };
-        let d1 = make_dxbc(b"shader-one-body-bytes");
-        let d2 = make_dxbc(b"shader-two-body-bytes");
-        let h1 = u64::from_be_bytes(blake3::hash(&d1).as_bytes()[..8].try_into().unwrap());
-        let h2 = u64::from_be_bytes(blake3::hash(&d2).as_bytes()[..8].try_into().unwrap());
-        let mut expected = vec![h1, h2];
-        expected.sort_unstable();
-
-        // Embed both DXBC containers (plus duplicate d1 and a truncated fake header) in a chunk.
-        let mut chunk = vec![0u8; 12];
-        chunk.extend_from_slice(&d1);
-        chunk.extend_from_slice(b"pad!");
-        chunk.extend_from_slice(&d2);
-        chunk.extend_from_slice(&d1);
-        chunk.extend_from_slice(b"DXBCbroken");
-        assert!(has_shader_signature_hint(&chunk));
-
-        let before_chunks = STREAM_PREWARM_CHUNKS.load(Ordering::Relaxed);
-        let before_hashes = STREAM_PREWARM_HASHES.load(Ordering::Relaxed);
-        let before_queued = STREAM_PREWARM_QUEUED.load(Ordering::Relaxed);
-        let mut seen = Vec::new();
-        let queued = dispatch_prewarm_scan(&chunk, |hashes| {
-            seen.extend_from_slice(hashes);
-            hashes.len()
-        });
-        assert_eq!(queued, 2);
-        assert_eq!(seen, expected);
-        assert_eq!(STREAM_PREWARM_CHUNKS.load(Ordering::Relaxed), before_chunks + 1);
-        assert_eq!(STREAM_PREWARM_HASHES.load(Ordering::Relaxed), before_hashes + 2);
-        assert_eq!(STREAM_PREWARM_QUEUED.load(Ordering::Relaxed), before_queued + 2);
-
-        // Non-matching chunk yields zero hashes and zero dispatches.
-        assert!(!has_shader_signature_hint(&vec![0x55u8; 128]));
-        assert_eq!(dispatch_prewarm_scan(&vec![0x55u8; 128], |_| panic!("must not call")), 0);
-
-        // Widened `PREWARM_HINT_BYTES` (16 KiB) detects DXBC containers after a 4 KiB header.
-        assert_eq!(PREWARM_HINT_BYTES, 16 * 1024);
-        let mut padded = vec![0u8; 4096];
-        padded.extend_from_slice(&d1);
-        assert!(has_shader_signature_hint(&padded[..padded.len().min(PREWARM_HINT_BYTES)]));
     }
 
     #[test]

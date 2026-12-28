@@ -2573,44 +2573,11 @@ impl HookMode {
     }
 }
 
-/// Outcome of a single [`ShadowVerifier`] check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShadowOutcome {
-    Match,
-    Mismatch,
-    Skipped,
-}
-
-/// Shadow-verification contract for engine replacement hooks (`--verify` parity).
-pub trait ShadowVerifier: Send + Sync {
-    type Input;
-    type Output;
-
-    fn symbol(&self) -> SymbolId;
-    fn run_original(&self, input: &Self::Input) -> Self::Output;
-    fn run_replacement(&self, input: &Self::Input) -> Self::Output;
-    fn outputs_match(&self, original: &Self::Output, replacement: &Self::Output) -> bool;
-
-    /// Optional hook invoked whenever `VerifyShadow` detects a divergence.
-    fn on_mismatch(
-        &self,
-        _input: &Self::Input,
-        _original: &Self::Output,
-        _replacement: &Self::Output,
-    ) {
-    }
-}
-
-/// Atomic Stage 0 telemetry counters for [`TitleDb`] and [`ShadowVerifier`].
+/// Atomic Stage 0 telemetry counters for [`TitleDb`].
 #[derive(Debug, Default)]
 pub struct TitleDbStats {
     pub prologue_ok: AtomicU64,
     pub prologue_fail: AtomicU64,
-    pub calls_off: AtomicU64,
-    pub calls_replace: AtomicU64,
-    pub calls_probe: AtomicU64,
-    pub verify_calls: AtomicU64,
-    pub verify_mismatches: AtomicU64,
 }
 
 /// Copyable snapshot of [`TitleDbStats`].
@@ -2618,11 +2585,6 @@ pub struct TitleDbStats {
 pub struct TitleDbStatsSnapshot {
     pub prologue_ok: u64,
     pub prologue_fail: u64,
-    pub calls_off: u64,
-    pub calls_replace: u64,
-    pub calls_probe: u64,
-    pub verify_calls: u64,
-    pub verify_mismatches: u64,
 }
 
 impl TitleDbStats {
@@ -2630,49 +2592,6 @@ impl TitleDbStats {
         Self {
             prologue_ok: AtomicU64::new(0),
             prologue_fail: AtomicU64::new(0),
-            calls_off: AtomicU64::new(0),
-            calls_replace: AtomicU64::new(0),
-            calls_probe: AtomicU64::new(0),
-            verify_calls: AtomicU64::new(0),
-            verify_mismatches: AtomicU64::new(0),
-        }
-    }
-
-    /// Runs `verifier` according to `mode`, updating call/mismatch counters.
-    ///
-    /// In [`HookMode::VerifyShadow`], both implementations execute and the
-    /// **original** output is always returned so verification fails closed.
-    pub fn execute_with_mode<V: ShadowVerifier>(
-        &self,
-        mode: HookMode,
-        verifier: &V,
-        input: &V::Input,
-    ) -> (V::Output, ShadowOutcome) {
-        match mode {
-            HookMode::Off => {
-                self.calls_off.fetch_add(1, Ordering::Relaxed);
-                (verifier.run_original(input), ShadowOutcome::Skipped)
-            }
-            HookMode::Replace => {
-                self.calls_replace.fetch_add(1, Ordering::Relaxed);
-                (verifier.run_replacement(input), ShadowOutcome::Skipped)
-            }
-            HookMode::Probe => {
-                self.calls_probe.fetch_add(1, Ordering::Relaxed);
-                (verifier.run_original(input), ShadowOutcome::Skipped)
-            }
-            HookMode::VerifyShadow => {
-                self.verify_calls.fetch_add(1, Ordering::Relaxed);
-                let orig = verifier.run_original(input);
-                let repl = verifier.run_replacement(input);
-                if verifier.outputs_match(&orig, &repl) {
-                    (orig, ShadowOutcome::Match)
-                } else {
-                    self.verify_mismatches.fetch_add(1, Ordering::Relaxed);
-                    verifier.on_mismatch(input, &orig, &repl);
-                    (orig, ShadowOutcome::Mismatch)
-                }
-            }
         }
     }
 
@@ -2680,11 +2599,6 @@ impl TitleDbStats {
         TitleDbStatsSnapshot {
             prologue_ok: self.prologue_ok.load(Ordering::Relaxed),
             prologue_fail: self.prologue_fail.load(Ordering::Relaxed),
-            calls_off: self.calls_off.load(Ordering::Relaxed),
-            calls_replace: self.calls_replace.load(Ordering::Relaxed),
-            calls_probe: self.calls_probe.load(Ordering::Relaxed),
-            verify_calls: self.verify_calls.load(Ordering::Relaxed),
-            verify_mismatches: self.verify_mismatches.load(Ordering::Relaxed),
         }
     }
 
@@ -2696,11 +2610,6 @@ impl TitleDbStats {
             context,
             prologue_ok = s.prologue_ok,
             prologue_fail = s.prologue_fail,
-            calls_off = s.calls_off,
-            calls_replace = s.calls_replace,
-            calls_probe = s.calls_probe,
-            verify_calls = s.verify_calls,
-            verify_mismatches = s.verify_mismatches,
             "titledb stage0 snapshot"
         );
         s
@@ -2710,7 +2619,6 @@ impl TitleDbStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn retail_db_has_unique_ids_and_rvas_and_known_entries() {
@@ -2838,51 +2746,6 @@ mod tests {
             verify_prologue_bytes("tls_bad", &bad_tls, MASK, None),
             Err(TitleDbError::TlsMismatch { offset: 2, .. })
         ));
-    }
-
-    #[test]
-    fn shadow_verifier_modes_and_stats() {
-        struct AddVerifier {
-            delta: i32,
-            mismatches: AtomicUsize,
-        }
-        impl ShadowVerifier for AddVerifier {
-            type Input = i32;
-            type Output = i32;
-            fn symbol(&self) -> SymbolId {
-                SymbolId::CullAreaFar
-            }
-            fn run_original(&self, input: &i32) -> i32 {
-                input + 10
-            }
-            fn run_replacement(&self, input: &i32) -> i32 {
-                input + 10 + self.delta
-            }
-            fn outputs_match(&self, original: &i32, replacement: &i32) -> bool {
-                original == replacement
-            }
-            fn on_mismatch(&self, _input: &i32, _original: &i32, _replacement: &i32) {
-                self.mismatches.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        let stats = TitleDbStats::new();
-        let matching = AddVerifier { delta: 0, mismatches: AtomicUsize::new(0) };
-        let diverging = AddVerifier { delta: 1, mismatches: AtomicUsize::new(0) };
-
-        assert_eq!(stats.execute_with_mode(HookMode::Off, &diverging, &5), (15, ShadowOutcome::Skipped));
-        assert_eq!(stats.execute_with_mode(HookMode::Replace, &diverging, &5), (16, ShadowOutcome::Skipped));
-        assert_eq!(stats.execute_with_mode(HookMode::Probe, &diverging, &5), (15, ShadowOutcome::Skipped));
-        assert_eq!(stats.execute_with_mode(HookMode::VerifyShadow, &matching, &5), (15, ShadowOutcome::Match));
-        assert_eq!(stats.execute_with_mode(HookMode::VerifyShadow, &diverging, &5), (15, ShadowOutcome::Mismatch));
-        assert_eq!(diverging.mismatches.load(Ordering::Relaxed), 1);
-
-        let snap = stats.log_snapshot("unit-test");
-        assert_eq!(snap.calls_off, 1);
-        assert_eq!(snap.calls_replace, 1);
-        assert_eq!(snap.calls_probe, 1);
-        assert_eq!(snap.verify_calls, 2);
-        assert_eq!(snap.verify_mismatches, 1);
     }
 
     #[test]
