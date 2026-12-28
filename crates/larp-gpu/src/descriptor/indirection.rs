@@ -367,16 +367,42 @@ impl IndirectionTable {
     /// Bounded variant of [`Self::drain_quarantine`] so on-saturation callers
     /// (which may hold a `made_locks` stripe) never reclaim a massive post-pause
     /// backlog in one burst.
+    #[cfg(test)]
     pub(crate) fn drain_quarantine_capped(
         &self,
         landed_frame: u64,
         max_reclaim: usize,
         mut on_reclaim: impl FnMut(u32),
     ) -> u32 {
+        self.drain_quarantine_capped_batch(landed_frame, max_reclaim, |batch| {
+            for &phys in batch {
+                on_reclaim(phys);
+            }
+        })
+    }
+
+    /// Batched variant of [`Self::drain_quarantine_capped`] allowing callers to
+    /// issue a single `ID3D12Device::CopyDescriptors` call across all reclaimed
+    /// physical slots before returning them to the lock-free freelist.
+    pub(crate) fn drain_quarantine_capped_batch(
+        &self,
+        landed_frame: u64,
+        max_reclaim: usize,
+        mut on_batch: impl FnMut(&[u32]),
+    ) -> u32 {
         if max_reclaim == 0 || !self.has_drainable_quarantine(landed_frame) {
             return 0;
         }
-        let mut ready = Vec::new();
+        thread_local! {
+            static READY_SCRATCH: std::cell::RefCell<Vec<u32>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut ready = READY_SCRATCH.with(|c| {
+            c.try_borrow_mut()
+                .map(|mut v| std::mem::take(&mut *v))
+                .unwrap_or_default()
+        });
+        ready.clear();
         {
             let mut q = self.quarantine.lock().unwrap_or_else(|e| e.into_inner());
             while ready.len() < max_reclaim
@@ -396,11 +422,23 @@ impl IndirectionTable {
             }
         }
         let count = ready.len() as u32;
-        for phys in ready {
-            on_reclaim(phys);
-            self.live_phys.fetch_sub(1, Ordering::Relaxed);
-            self.push_shard(&self.shards[(phys as usize) & (FREELIST_SHARDS - 1)], phys);
+        if !ready.is_empty() {
+            on_batch(&ready);
+            for phys in ready.drain(..) {
+                self.live_phys.fetch_sub(1, Ordering::Relaxed);
+                self.push_shard(&self.shards[(phys as usize) & (FREELIST_SHARDS - 1)], phys);
+            }
         }
+        if ready.capacity() > 16_384 {
+            ready.shrink_to(2048);
+        }
+        let _ = READY_SCRATCH.try_with(|c| {
+            if let Ok(mut slot) = c.try_borrow_mut()
+                && slot.capacity() < ready.capacity()
+            {
+                *slot = ready;
+            }
+        });
         count
     }
 
@@ -932,6 +970,30 @@ mod tests {
         assert_eq!(reused, p0);
         tbl.publish(201, reused);
         assert_eq!(tbl.read_gpu_entry(201), p0);
+    }
+
+    #[test]
+    fn drain_quarantine_capped_batch_reclaims_in_order_and_respects_cap() {
+        let tbl = IndirectionTable::new_mock(64, 4, 999);
+        let mut slots = Vec::new();
+        for v in 0..4u32 {
+            let (p, fresh) = tbl.alloc_phys(v).unwrap();
+            assert!(fresh);
+            tbl.publish(v, p);
+            slots.push(p);
+            assert_eq!(tbl.retire(v, 10 + u64::from(v)), Some(p));
+        }
+        let mut batches = Vec::new();
+        // Frame 12 lands retirees from frames 10 and 11 (retire_frame 11 and 12).
+        let n1 = tbl.drain_quarantine_capped_batch(12, 1, |b| batches.push(b.to_vec()));
+        assert_eq!(n1, 1);
+        assert_eq!(batches, vec![vec![slots[0]]]);
+        assert!(tbl.has_drainable_quarantine(12));
+        let n2 = tbl.drain_quarantine_capped_batch(14, 8, |b| batches.push(b.to_vec()));
+        assert_eq!(n2, 3);
+        assert_eq!(batches[1], vec![slots[1], slots[2], slots[3]]);
+        assert_eq!(tbl.quarantine_len(), 0);
+        assert!(!tbl.has_drainable_quarantine(100));
     }
 
     #[test]

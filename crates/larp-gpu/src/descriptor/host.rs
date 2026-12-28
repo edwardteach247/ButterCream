@@ -3996,24 +3996,79 @@ impl HostHeap {
             return 0;
         }
         let _retire_batch = batch_retire_guard();
-        ind.drain_quarantine_capped(landed_frame, max_reclaim, |phys| {
-            self.keep(phys, None);
+        let device = if self.sampler {
+            None
+        } else {
+            host().map(|h| &h.device)
+        };
+        ind.drain_quarantine_capped_batch(landed_frame, max_reclaim, |batch| {
+            // Write identical null descriptors (`copy_null_srv_batch` / `null_sampler`)
+            // and clear shift/stride/null_kind unconditionally in Release and Debug before
+            // dropping COM refs so no GPU wave or driver can observe a dangling descriptor.
             if self.sampler {
-                self.null_sampler(phys);
+                for &phys in batch {
+                    self.null_sampler(phys);
+                }
+            } else if let Some(dev) = device {
+                if batch.len() == 1 {
+                    let at = self.cpu(batch[0]);
+                    copy_null_srv_batch(dev, std::slice::from_ref(&at));
+                    #[cfg(feature = "diagnostics")]
+                    crate::shows::wrote(at, None, "null");
+                } else {
+                    thread_local! {
+                        static DST_SCRATCH: std::cell::RefCell<Vec<D3D12_CPU_DESCRIPTOR_HANDLE>> =
+                            const { std::cell::RefCell::new(Vec::new()) };
+                    }
+                    let mut handles = DST_SCRATCH.with(|c| {
+                        c.try_borrow_mut()
+                            .map(|mut v| std::mem::take(&mut *v))
+                            .unwrap_or_default()
+                    });
+                    handles.clear();
+                    handles.reserve(batch.len());
+                    for &phys in batch {
+                        handles.push(self.cpu(phys));
+                    }
+                    copy_null_srv_batch(dev, &handles);
+                    #[cfg(feature = "diagnostics")]
+                    for &at in &handles {
+                        crate::shows::wrote(at, None, "null");
+                    }
+                    handles.clear();
+                    if handles.capacity() > 16_384 {
+                        handles.shrink_to(2048);
+                    }
+                    let _ = DST_SCRATCH.try_with(|c| {
+                        if let Ok(mut slot) = c.try_borrow_mut()
+                            && slot.capacity() < handles.capacity()
+                        {
+                            *slot = handles;
+                        }
+                    });
+                }
             } else {
-                null_view(self.cpu(phys));
+                for &phys in batch {
+                    null_view(self.cpu(phys));
+                }
             }
-            // `phys` is unmapped while quarantined, so skipping WC `strides[phys]=0`
-            // here is safe because `fresh_phys` publish always passes `strides_held[phys]`
-            // (including `Some(0)`) to `patcher.hlsl` (`PATCH_FLAG_META_AT_PHYS`).
-            self.set_shift(phys, 0);
-            self.write_stride_lockfree_phys(phys, 0);
-            self.null_kind[phys as usize].store(
-                if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
-                std::sync::atomic::Ordering::Release,
-            );
-            #[cfg(feature = "diagnostics")]
-            self.set_null_why(phys, 0);
+            let next_null_kind = if self.sampler {
+                NULL_KIND_OTHER
+            } else {
+                NULL_KIND_DEFAULT_SRV
+            };
+            for &phys in batch {
+                self.keep(phys, None);
+                self.set_shift(phys, 0);
+                self.write_stride_lockfree_phys(phys, 0);
+                store_u8_if_changed(
+                    &self.null_kind[phys as usize],
+                    next_null_kind,
+                    std::sync::atomic::Ordering::Release,
+                );
+                #[cfg(feature = "diagnostics")]
+                self.set_null_why(phys, 0);
+            }
         })
     }
 
