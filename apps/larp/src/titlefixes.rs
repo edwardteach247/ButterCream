@@ -874,7 +874,7 @@ mod frame_number_dither {
 
     use larp_loader::larp_titledb::rvadb::{resolve_rva, w24::frame_number as rva};
 
-    use super::{RETAIL_BUILD, matches_rva};
+    use super::RETAIL_BUILD;
 
     static ORIG_FN: AtomicUsize = AtomicUsize::new(0);
     static G_TAA_PTR: AtomicUsize = AtomicUsize::new(0);
@@ -907,22 +907,68 @@ mod frame_number_dither {
         orig()
     }
 
+    #[inline]
+    pub(super) fn matches_cmp_g_taa(
+        insn_addr: usize,
+        bytes: &[u8; 7],
+        expected_g_taa_addr: usize,
+    ) -> bool {
+        if bytes[0] != rva::FN_CMP_TAA_ORIG[0]
+            || bytes[1] != rva::FN_CMP_TAA_ORIG[1]
+            || bytes[6] != rva::FN_CMP_TAA_ORIG[6]
+        {
+            return false;
+        }
+        let disp = i32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) as isize;
+        insn_addr.wrapping_add(7).wrapping_add_signed(disp) == expected_g_taa_addr
+    }
+
     pub(super) fn install(blake3_hex: &str, base: usize, image_size: usize) -> bool {
         if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) || base == 0 {
             return false;
         }
+        let raw_target = resolve_rva(base, rva::FN_RVA);
+        let g_taa_addr = resolve_rva(base, rva::G_TAA_RVA);
+        let probe_len = rva::FN_ENTRY.len() + rva::FN_CMP_TAA_ORIG.len();
         // SAFETY: mapped retail image of `image_size` bytes before title threads start.
+        let (target, bolt_followed) = match unsafe {
+            larp_loader::larp_titledb::TitleDb::follow_bolt_trampoline(
+                base,
+                image_size,
+                raw_target,
+                probe_len,
+            )
+        } {
+            Some(dest) => (dest, true),
+            None => (raw_target, false),
+        };
+        let target_rva = match target.checked_sub(base) {
+            Some(r) if r.checked_add(probe_len).is_some_and(|end| end <= image_size) => r,
+            _ => {
+                tracing::warn!("frame_number_dither: skipped (target out of image bounds)");
+                return false;
+            }
+        };
+        // SAFETY: `[target, target + probe_len)` is verified inside `[base, base + image_size)`.
         let ok = unsafe {
-            matches_rva(base, image_size, rva::FN_RVA, &rva::FN_ENTRY)
-                && matches_rva(base, image_size, rva::FN_CMP_TAA_RVA, &rva::FN_CMP_TAA_ORIG)
+            let entry = std::slice::from_raw_parts(target as *const u8, rva::FN_ENTRY.len());
+            let cmp_bytes: [u8; 7] =
+                std::slice::from_raw_parts((target + rva::FN_ENTRY.len()) as *const u8, 7)
+                    .try_into()
+                    .unwrap_or([0; 7]);
+            let cmp_ok = if bolt_followed {
+                matches_cmp_g_taa(target + rva::FN_ENTRY.len(), &cmp_bytes, g_taa_addr)
+            } else {
+                cmp_bytes == rva::FN_CMP_TAA_ORIG
+            };
+            entry == rva::FN_ENTRY && cmp_ok && target_rva + probe_len <= image_size
         };
         if !ok {
             tracing::warn!("frame_number_dither: skipped (fail-closed retail byte mismatch)");
             return false;
         }
-        G_TAA_PTR.store(resolve_rva(base, rva::G_TAA_RVA), Ordering::Release);
+        G_TAA_PTR.store(g_taa_addr, Ordering::Release);
         G_FRAME_INDEX_PTR.store(resolve_rva(base, rva::G_FRAME_INDEX_RVA), Ordering::Release);
-        let target = resolve_rva(base, rva::FN_RVA);
         // SAFETY: verified 5-byte entry prologue with zero RIP-relative bytes; single-threaded pre-launch.
         match unsafe {
             larp_loader::detour(
@@ -935,6 +981,7 @@ mod frame_number_dither {
         } {
             Ok(()) => {
                 tracing::info!(
+                    bolt_followed,
                     "frame_number_dither: advancing shader frame number mod 576 under external upscalers"
                 );
                 true
@@ -957,6 +1004,24 @@ mod frame_number_dither {
             assert_eq!(dither_frame_from_index(575), 575);
             assert_eq!(dither_frame_from_index(576), 0);
             assert_eq!(dither_frame_from_index(577), 1);
+        }
+
+        #[test]
+        fn cmp_g_taa_matcher_accepts_retail_and_bolt_relocated_rip_disp() {
+            let base = 0x1_4000_0000usize;
+            let g_taa = base + rva::G_TAA_RVA;
+            assert!(matches_cmp_g_taa(
+                base + rva::FN_CMP_TAA_RVA,
+                &rva::FN_CMP_TAA_ORIG,
+                g_taa
+            ));
+            let bolt_insn = base + 0x0B40_1234;
+            let disp = (g_taa as isize - (bolt_insn + 7) as isize) as i32;
+            let mut relocated = rva::FN_CMP_TAA_ORIG;
+            relocated[2..6].copy_from_slice(&disp.to_le_bytes());
+            assert!(matches_cmp_g_taa(bolt_insn, &relocated, g_taa));
+            relocated[6] = 2;
+            assert!(!matches_cmp_g_taa(bolt_insn, &relocated, g_taa));
         }
 
         #[test]
