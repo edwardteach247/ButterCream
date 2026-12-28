@@ -2923,6 +2923,11 @@ impl Presenting {
         self.retiring.push((self.sent, thing));
     }
 
+    /// Keeps `thing` until `self.sent + delay_frames` completes on our fence.
+    fn retire_after(&mut self, delay_frames: u64, thing: Box<dyn std::any::Any + Send>) {
+        self.retiring.push((self.sent.saturating_add(delay_frames), thing));
+    }
+
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented under [`SCREEN`].
     fn show(&mut self, host: &Host, shown: Shown, mut reflex: Option<&mut Presentation<'_>>) {
@@ -3198,8 +3203,76 @@ impl Presenting {
     }
 }
 
+/// Retires a replaced frame-generation feature. FFX contexts (`Fsr`/`Ditto`)
+/// are always retained for `DESTROY_DELAY_FRAMES` (+2 frames) and destroyed
+/// via `fsrfg::Context::drop` -> `host::retire`, never synchronously dropped
+/// while GPU work may still reference them (`134-doomsday 544be6a7b`, `#33`).
+fn retire_feature(p: &mut Presenting, old: Arc<Feature>, drop_if_unique: bool) {
+    match &old.of {
+        Of::Fsr(_) => p.retire_after(crate::fsrfg::DESTROY_DELAY_FRAMES, Box::new(old)),
+        Of::Ngx(_) | Of::Mvfg(_) => {
+            if drop_if_unique && Arc::strong_count(&old) == 1 {
+                drop(old);
+            } else {
+                p.retire(Box::new(old));
+            }
+        }
+    }
+}
+
+/// Creates an FSR or DittoSR context without holding [`PRESENTING`] so
+/// `pacer()` keeps pacing frames across `preflight_device` + `api.create`.
+fn make_fsr_feature(made: Made) -> Option<Feature> {
+    let _zone = larp_tracy::zone!("frame generation: make the FSR feature");
+    let (picture, render) = (made.picture, made.render);
+    let memory = |when| {
+        if let Some(host) = crate::host::host() {
+            host.log_video_memory(when);
+        }
+    };
+    memory("right before the frame generation feature is made");
+    let context = match crate::fsrfg::Context::make(
+        made.generator.library(),
+        [picture.0, picture.1],
+        DXGI_FORMAT(picture.2),
+        render,
+        made.flags,
+    ) {
+        Ok(context) => context,
+        Err(why) => {
+            tracing::error!(
+                picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
+                render = format_args!("{}x{}", render[0], render[1]),
+                flags = format_args!("{:#x}", made.flags),
+                "{} frame generation: {why}; the title's frames are presented as they are",
+                made.generator.name()
+            );
+            memory("right after the frame generation feature is made");
+            return None;
+        }
+    };
+    memory("right after the frame generation feature is made");
+    FEATURES[made.generator.index()].fetch_add(1, Relaxed);
+    if made.generator == Generator::Fsr {
+        *held(&FSR_RUNS) = Some(context.provider.clone());
+    }
+    tracing::info!(
+        picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
+        render = format_args!("{}x{}", render[0], render[1]),
+        flags = format_args!("{:#x}", made.flags),
+        version = %context.provider,
+        card_memory_mb = context.memory / (1 << 20),
+        "{} frame generation: context made",
+        made.generator.name()
+    );
+    Some(Feature { of: Of::Fsr(context), made_for: made })
+}
+
 /// Makes the feature `made` names (NGX's on `list`).
 fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature> {
+    if matches!(made.generator, Generator::Fsr | Generator::Ditto) {
+        return make_fsr_feature(made);
+    }
     let _zone = larp_tracy::zone!("frame generation: make the feature");
     let (picture, render) = (made.picture, made.render);
     // (What the feature takes of the card is in no pool of the account:
@@ -3212,25 +3285,7 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
     memory("right before the frame generation feature is made");
     let of = match made.generator {
         Generator::Dlss => make_ngx(list, picture, render).map(Of::Ngx),
-        generator @ (Generator::Fsr | Generator::Ditto) => match crate::fsrfg::Context::make(
-            generator.library(),
-            [picture.0, picture.1],
-            DXGI_FORMAT(picture.2),
-            render,
-            made.flags,
-        ) {
-            Ok(context) => Some(Of::Fsr(context)),
-            Err(why) => {
-                tracing::error!(
-                    picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
-                    render = format_args!("{}x{}", render[0], render[1]),
-                    flags = format_args!("{:#x}", made.flags),
-                    "{} frame generation: {why}; the title's frames are presented as they are",
-                    generator.name()
-                );
-                None
-            }
-        },
+        Generator::Fsr | Generator::Ditto => return None,
         Generator::Mvfg => match crate::mvfg::Context::make([picture.0, picture.1], DXGI_FORMAT(picture.2), render) {
             Ok(context) => Some(Of::Mvfg(context)),
             Err(why) => {
@@ -3254,20 +3309,7 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
             generated_each = generated_each(),
             "DLSS frame generation: feature made"
         ),
-        Of::Fsr(context) => {
-            if made.generator == Generator::Fsr {
-                *held(&FSR_RUNS) = Some(context.provider.clone());
-            }
-            tracing::info!(
-                picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
-                render = format_args!("{}x{}", render[0], render[1]),
-                flags = format_args!("{:#x}", made.flags),
-                version = %context.provider,
-                card_memory_mb = context.memory / (1 << 20),
-                "{} frame generation: context made",
-                made.generator.name()
-            );
-        }
+        Of::Fsr(_) => {}
         // MVFG can allocate scaled depth on its first generation; report memory after recording (`#6863`).
         Of::Mvfg(_) => {}
     }
@@ -4133,6 +4175,7 @@ fn give_up(generator: Generator, why: std::fmt::Arguments) {
 /// generation advances so even same-size replacement upscaler contexts reset FG
 /// history (`50-larp-nerr 0e8c2d3`).
 pub(crate) fn forget_inputs() {
+    crate::fsrfg::bump_lifecycle_gen();
     held(&PENDING).clear();
     PENDING_ANY.store(false, Relaxed);
     *held(&SUBMITTED) = None;
@@ -4426,7 +4469,8 @@ pub(crate) fn present_with_descs(
     if feature.is_none() && p.feature.is_some() {
         // Reclaim completed retiring work and drop the replaced FG context
         // before allocating its replacement so old and new contexts do not
-        // overlap in VRAM.
+        // overlap in VRAM. FFX contexts defer destruction +2 frames so no
+        // in-flight GPU work references a freed handle (`#33`).
         // SAFETY: our fence; never reclaim retiring objects or drop the
         // replaced FG context on `u64::MAX` device loss.
         let finished = unsafe { p.fence.GetCompletedValue() };
@@ -4434,15 +4478,63 @@ pub(crate) fn present_with_descs(
             p.retiring.retain(|(value, _)| *value > finished);
             if let Some(old) = p.feature.take() {
                 set_precreate_active(None);
-                if Arc::strong_count(&old) == 1 {
-                    drop(old);
-                } else {
-                    p.retire(Box::new(old));
-                }
+                retire_feature(p, old, true);
             }
         }
     }
-    let mut made = None;
+    // Create FSR/DittoSR contexts off-lock so `pacer()` keeps pacing frames
+    // across `preflight_device` + `api.create`, gated by `lifecycle_gen`.
+    let offlock_fsr_made = if feature.is_none()
+        && p.feature.is_none()
+        && matches!(generator, Generator::Fsr | Generator::Ditto)
+    {
+        let create_gen = crate::fsrfg::lifecycle_gen();
+        drop(presenting);
+        let created = make_fsr_feature(wanted).map(Arc::new);
+        presenting = held(&PRESENTING);
+        let Some(p_after) = presenting.as_mut() else {
+            return false;
+        };
+        let slot_matches = p_after.feature.is_none()
+            && p_after.refused != Some(wanted)
+            && p_after.window == (window, format)
+            && p_after
+                .pictures
+                .as_ref()
+                .is_some_and(|pic| pic.made_for == picture && pic.generated.len() == each as usize);
+        if !crate::fsrfg::can_commit_created(
+            create_gen,
+            crate::fsrfg::lifecycle_gen(),
+            self::wanted() == (generator, each),
+            slot_matches,
+        ) {
+            drop(created);
+            return aside(p_after, &STEPPED_ASIDE);
+        }
+        Some(created)
+    } else {
+        None
+    };
+    let Some(p) = presenting.as_mut() else {
+        return false;
+    };
+    let pictures = if offlock_fsr_made.is_some() {
+        match p
+            .pictures
+            .clone()
+            .filter(|pic| pic.made_for == picture && pic.generated.len() == each as usize)
+        {
+            Some(pic) => pic,
+            None => return aside(p, &STEPPED_ASIDE),
+        }
+    } else {
+        pictures
+    };
+    let mut made: Option<Option<Arc<Feature>>> = None;
+    if let Some(created) = offlock_fsr_made {
+        feature = created.clone();
+        made = Some(created);
+    }
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
     let mut eval_invalid_param = false;
@@ -4465,7 +4557,7 @@ pub(crate) fn present_with_descs(
     let mut tables_taken = 0u32;
     let mut tables_full = false;
     let ran = p.run(host, |list| {
-        if feature.is_none() {
+        if feature.is_none() && made.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
         }
@@ -4805,7 +4897,7 @@ pub(crate) fn present_with_descs(
             }
             let made_for = new.made_for;
             if let Some(old) = p.feature.replace(new) {
-                p.retire(Box::new(old));
+                retire_feature(p, old, false);
             }
             set_precreate_active(Some(made_for));
         }
@@ -4827,7 +4919,7 @@ pub(crate) fn present_with_descs(
                 p.platform_remade = true;
                 if let Some(old) = p.feature.take() {
                     set_precreate_active(None);
-                    p.retire(Box::new(old));
+                    retire_feature(p, old, false);
                 }
                 p.refused = None;
                 PLATFORM_REMADE.fetch_add(1, Relaxed);
