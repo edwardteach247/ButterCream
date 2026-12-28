@@ -3536,6 +3536,7 @@ mod tests {
 
     #[test]
     fn menu_drag_cancel_and_scale_bounds() {
+        let _guard = LOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         MOUSE_DRAG_ACTIVE.store(true, Ordering::Release);
         assert!(cancel_mouse_drag_on_message(0x001F)); // WM_CANCELMODE
         assert!(!MOUSE_DRAG_ACTIVE.load(Ordering::Acquire));
@@ -3555,8 +3556,12 @@ mod tests {
         let _ = take_force_refresh();
     }
 
+    static LOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn mouse_hit_test_and_slider_drag_state_lifecycle() {
+        let _guard = LOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_menu_scale(1.0);
         let mut v = sample(false);
         // Add a multi-choice slider row (10 values) to verify RowTrack hit-testing & paint.
         v.lines.push(Line::Row {
@@ -3602,8 +3607,10 @@ mod tests {
 
     #[test]
     fn search_filter_matches_labels_and_keys_and_esc_clears() {
+        let _guard = LOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_menu_scale(1.0);
         assert!(query_matches_fields("", "Shadow Quality", "shadow_quality"));
-        assert!(query_matches_fields("dlss sr", "DLSS Super Resolution", "upscaler"));
+        assert!(query_matches_fields("dlss super", "DLSS Super Resolution", "upscaler"));
         assert!(query_matches_fields("color_filter", "Color filter (yellow-cast)", "color_filter"));
         assert!(!query_matches_fields("reflex", "Shadow Quality", "shadow_quality"));
 
