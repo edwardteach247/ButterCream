@@ -5123,101 +5123,11 @@ fn take_stale_live<T>(
     kept.take()
 }
 
-/// `W23C-4(b)` (`02-larpcity #1319`): idle age and per-second cap for retiring
-/// stale 4 MiB RT live-table pages on any over-target GPU.
-const LIVE_CHUNK_IDLE_RETIRE_MS: u64 = 5_000;
-const LIVE_CHUNK_MAX_RETIRE_PER_SEC: usize = 16;
-
-struct LiveChunkIdleState {
-    last_lookup_ms: std::collections::BTreeMap<u64, u64>,
-    last_retire_sec_ms: u64,
-    retired_this_sec: usize,
-}
-
-impl LiveChunkIdleState {
-    const fn new() -> Self {
-        Self {
-            last_lookup_ms: std::collections::BTreeMap::new(),
-            last_retire_sec_ms: 0,
-            retired_this_sec: 0,
-        }
-    }
-}
-
-static LIVE_CHUNK_IDLE: Mutex<LiveChunkIdleState> = Mutex::new(LiveChunkIdleState::new());
-
-/// Selects up to `max_retire` chunk keys whose `last_lookup_ms` is at least
-/// `idle_ms` older than `now_ms`, oldest first (`W23C-4(b)`, `#1319`).
-fn select_stale_live_chunks(
-    ages: &std::collections::BTreeMap<u64, u64>,
-    now_ms: u64,
-    idle_ms: u64,
-    max_retire: usize,
-) -> Vec<u64> {
-    if max_retire == 0 {
-        return Vec::new();
-    }
-    let mut stale: Vec<(u64, u64)> = ages
-        .iter()
-        .filter(|&(_, &last)| now_ms.saturating_sub(last) >= idle_ms)
-        .map(|(&k, &last)| (last, k))
-        .collect();
-    stale.sort_unstable();
-    stale.into_iter().take(max_retire).map(|(_, k)| k).collect()
-}
-
-/// Retires up to 16 stale 4 MiB `LIVE_CHUNKS` pages per second after 5 s idle
-/// on any GPU above its VRAM target (`W23C-4(b)`, `02-larpcity #1319`).
-fn retire_stale_live_chunks(now_ms: u64, over_target: bool) {
-    if !over_target {
-        return;
-    }
-    let keys_to_drop = {
-        let Ok(mut idle) = LIVE_CHUNK_IDLE.try_lock() else { return };
-        if now_ms.saturating_sub(idle.last_retire_sec_ms) >= 1_000 {
-            idle.last_retire_sec_ms = now_ms;
-            idle.retired_this_sec = 0;
-        }
-        let budget = LIVE_CHUNK_MAX_RETIRE_PER_SEC.saturating_sub(idle.retired_this_sec);
-        if budget == 0 {
-            return;
-        }
-        let Ok(chunks) = LIVE_CHUNKS.try_lock() else { return };
-        if chunks.is_empty() {
-            idle.last_lookup_ms.clear();
-            return;
-        }
-        for &k in chunks.keys() {
-            idle.last_lookup_ms.entry(k).or_insert(now_ms);
-        }
-        idle.last_lookup_ms.retain(|k, _| chunks.contains_key(k));
-        let keys = select_stale_live_chunks(&idle.last_lookup_ms, now_ms, LIVE_CHUNK_IDLE_RETIRE_MS, budget);
-        for &k in &keys {
-            idle.last_lookup_ms.remove(&k);
-        }
-        idle.retired_this_sec = idle.retired_this_sec.saturating_add(keys.len());
-        keys
-    };
-    if keys_to_drop.is_empty() {
-        return;
-    }
-    let mut evicted = Vec::with_capacity(keys_to_drop.len());
-    {
-        let mut chunks = LIVE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
-        for k in keys_to_drop {
-            if let Some(c) = chunks.remove(&k) {
-                evicted.push(c);
-            }
-        }
-    }
-    if !evicted.is_empty() {
-        tracing::info!(
-            pages = evicted.len(),
-            "host ray tracing: retired stale 4 MiB live-table pages under VRAM pressure (W23C-4b)"
-        );
-        crate::host::retire_as(crate::host::Retiring::RtStructure, 0, evicted);
-    }
-}
+/// Removed `W23C-4(b)` (`retire_stale_live_chunks`): `LIVE_CHUNK_IDLE.last_lookup_ms` was
+/// never updated on lookup and `chunks.remove` dropped live `MAP` buckets without marking
+/// `DIRTY_BUCKETS`, silently omitting active BLASes from `live_chunked()` (`2,965` chunks/tour
+/// on `8 GB` `4K`). Dead buckets are removed strictly by `mark_bottom_dirty` +
+/// `update_dirty_live_pages` (`make(b) == None`).
 
 /// Retires a stale cached [`Live`] snapshot outside `LIVE`'s lock once per host sweep
 /// (`W11C-7j`, `01-vodka 658fe2e`). Standing top levels and recordings retain their own `Arc`s.
@@ -5230,7 +5140,6 @@ pub(crate) fn trim_live_tables() {
     if let Ok(mut cache) = LIVE_HASH_CACHE.try_lock() {
         cache.last_gpu = None;
     }
-    retire_stale_live_chunks(crate::host::now_ms(), crate::cardmem::over_target());
 }
 
 /// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
@@ -21799,18 +21708,13 @@ mod live_parts_tests {
         // W22A-13(b): POSITIONS FXC shader supports zero-fill without SM6 isfinite().
         assert!(super::POSITIONS.contains("zero_fill ? uint3(0u, 0u, 0u)"));
         assert!(!super::POSITIONS.contains("isfinite("));
-        // W23C-4(b): select at most 16 stale 4 MiB live-table pages oldest-first after 5 s idle.
-        let mut ages = std::collections::BTreeMap::new();
-        for i in 0u64..20 {
-            ages.insert(i, 1_000 + i * 10);
-        }
-        ages.insert(99, 5_500);
-        assert!(super::select_stale_live_chunks(&ages, 5_999, super::LIVE_CHUNK_IDLE_RETIRE_MS, 16).is_empty());
-        let picked = super::select_stale_live_chunks(&ages, 7_000, super::LIVE_CHUNK_IDLE_RETIRE_MS, 16);
-        assert_eq!(picked.len(), 16);
-        assert_eq!(picked[0], 0);
-        assert_eq!(picked[15], 15);
-        assert!(!picked.contains(&99));
+        // Dead `LIVE_CHUNKS` buckets are removed strictly when `MAP` marks them dirty
+        // and `make(b)` returns `None`, never by timer eviction (`W23C-4b` fix).
+        let mut live_buckets = std::collections::BTreeMap::from([(1u64, 10u32), (2u64, 20u32)]);
+        let (updated, skipped) = super::update_dirty_live_pages(&mut live_buckets, [2u64], |_| None);
+        assert_eq!((updated, skipped), (1, 1));
+        assert_eq!(live_buckets.get(&1), Some(&10));
+        assert!(!live_buckets.contains_key(&2));
         assert!(!structure_updatable(0x01, true));
         assert!(!structure_updatable(0x21, true));
         assert!(!structure_updatable(0x00, false));
