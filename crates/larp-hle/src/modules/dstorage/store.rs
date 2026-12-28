@@ -880,19 +880,33 @@ fn fail_open(store: &Store) {
 /// tables; the fast path's sources too while it is on, `super::bcpack_fast`),
 /// which fix an entry's bytes. A change to what a key means or to the stages
 /// before the decoder (`super::unpacked_source`) raises [`FORMAT`].
+fn hash_identity(parts: &[&[u8]]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&FORMAT.to_le_bytes());
+    for (i, part) in parts.iter().enumerate() {
+        if i == 1 {
+            // Index 1 is binary `bcpack-tables.bin` (`BUILTIN`); preserve raw bytes verbatim.
+            hash.update(&(part.len() as u64).to_le_bytes());
+            hash.update(part);
+        } else {
+            // Strip CR on Rust source slices so CRLF/LF Git checkouts cannot wipe the 8 GiB store.
+            let norm_len = part.iter().filter(|&&b| b != b'\r').count() as u64;
+            hash.update(&norm_len.to_le_bytes());
+            for chunk in part.split(|&b| b == b'\r') {
+                hash.update(chunk);
+            }
+        }
+    }
+    *hash.finalize().as_bytes()
+}
+
 fn identity() -> [u8; 32] {
     let parts: &[&[u8]] = if super::bcpack_fast() {
         &larp_formats::bcpack::FAST_IDENTITY
     } else {
         &larp_formats::bcpack::IDENTITY
     };
-    let mut hash = blake3::Hasher::new();
-    hash.update(&FORMAT.to_le_bytes());
-    for part in parts {
-        hash.update(&(part.len() as u64).to_le_bytes());
-        hash.update(part);
-    }
-    *hash.finalize().as_bytes()
+    hash_identity(parts)
 }
 
 /// The open data and index files, where the next record goes, and the
@@ -3580,5 +3594,16 @@ mod tests {
             assert_eq!(get(&store2, &f, 0x40000, n as u32).as_ref(), Some(&d2));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hash_identity_normalizes_crlf_sources_and_preserves_binary_tables() {
+        let lf: &[&[u8]] = &[b"line1\nline2\n", b"\x00\x0d\x0a\xff", b"fast\npath\n"];
+        let crlf: &[&[u8]] = &[b"line1\r\nline2\r\n", b"\x00\x0d\x0a\xff", b"fast\r\npath\r\n"];
+        assert_eq!(hash_identity(lf), hash_identity(crlf));
+
+        // Index 1 is binary `bcpack-tables.bin`: changing a raw `0x0d` byte MUST change the hash.
+        let bin_no_cr: &[&[u8]] = &[b"line1\nline2\n", b"\x00\x0a\xff", b"fast\npath\n"];
+        assert_ne!(hash_identity(lf), hash_identity(bin_no_cr));
     }
 }

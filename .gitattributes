@@ -3,3 +3,6 @@
 crates/larp-shader/src/**/*.rs text eol=lf
 crates/larp-shader/src/emit/replay.txt text eol=lf
 crates/larp-gpu/src/shader_cache.rs text eol=lf
+# The decoded direct-storage cache hashes bcpack sources verbatim (bcpack::IDENTITY / FAST_IDENTITY).
+crates/larp-formats/src/bcpack.rs text eol=lf
+crates/larp-formats/src/bcpack/*.rs text eol=lf
