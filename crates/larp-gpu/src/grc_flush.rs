@@ -2640,9 +2640,11 @@ mod tests {
             execute_indirect_gfx_buf: 0,
         };
 
+        let _ = rec();
         let l = FlushLayout::retail_1_0_2_1();
         let mut ctx = vec![0u8; 0x48000];
         let mut draw_prog = vec![0u8; 0x140];
+        let mut unresolved_prog = vec![0u8; 0x1C0];
         let mut cmp_prog = vec![0u8; 0x140];
         let mut non_empty_desc = [0u8; 16];
         non_empty_desc[8] = 4; // count != 0
@@ -2678,6 +2680,8 @@ mod tests {
         let dirty = l.masks.table_change | l.masks.root_read | l.masks.root_write | l.masks.root_constants;
 
         // 1. Unresolved program fails closed WITHOUT incrementing global `direct_manifest_misses`.
+        unresolved_prog[..0x140].copy_from_slice(&draw_prog);
+        put64(&mut ctx, l.draw.draw_program, unresolved_prog.as_ptr() as u64);
         let misses_before = GLOBAL_COUNTERS.direct_manifest_misses.load(Ordering::Relaxed);
         assert!(!try_native_draw_bindings_with(
             ctx.as_mut_ptr() as u64,
@@ -2689,6 +2693,7 @@ mod tests {
             GLOBAL_COUNTERS.direct_manifest_misses.load(Ordering::Relaxed),
             misses_before
         );
+        put64(&mut ctx, l.draw.draw_program, draw_prog_ptr);
 
         // 2. Register real PS manifest + `program -> shader_hash` mapping -> native bypass succeeds!
         let ps_hash = 0x5151_5151_0000_0001_u64;
@@ -3007,7 +3012,7 @@ mod tests {
     fn dirty_transient_table_bails_before_manifest_lookup_and_empty_roots_skip_scan() {
         let l = FlushLayout::retail_1_0_2_1();
         let mut ctx = vec![0u8; 0x48000];
-        let mut draw_prog = vec![0u8; 0x140];
+        let mut draw_prog = vec![0u8; 0x160];
         let mut desc = [0u8; 16];
         desc[8] = 2; // non-empty transient table
         draw_prog[l.objects.draw_program.roots..l.objects.draw_program.roots + 4]

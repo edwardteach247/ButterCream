@@ -5558,6 +5558,8 @@ mod tests {
         {
             let mut guard = VERTEX_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
             let reg = guard.get_or_insert_with(VertexRegistry::new);
+            reg.pending_set.clear();
+            reg.pending_rebuilds.clear();
             reg.map.insert(va, mk_src(7));
             reg.pending_set.insert(va);
             reg.pending_rebuilds.push_back(va);

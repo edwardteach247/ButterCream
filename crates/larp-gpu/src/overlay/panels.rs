@@ -724,7 +724,7 @@ mod tests {
         let p = OverlayPalette::BUTTERCREAM;
         let vram_at = |pct: f64| -> Option<[[u64; 4]; 2]> {
             let budget = 10 * gib;
-            let used = ((budget as f64) * (pct / 100.0)).round() as u64;
+            let used = ((budget as f64) * (pct / 100.0)).floor() as u64;
             Some([[budget, used, 0, 0], [16 * gib, 0, 0, 0]])
         };
         assert!(detect_vram_pressure(None).is_none());
