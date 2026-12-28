@@ -591,7 +591,10 @@ pub fn record_draw92_copy(at: usize, bytes: usize) {
     }
     let copied = CONTIGUOUS_WINDOW
         .get()
-        .is_some_and(|win| win.clwb_copy(at, bytes));
+        .is_some_and(|win| {
+            lasting_diff::invalidate_overlap(at, end);
+            win.clwb_copy(at, bytes)
+        });
     space::record_draw92_op_tls(false, if copied { bytes as u64 } else { 0 });
 }
 
@@ -656,6 +659,9 @@ impl turns::CardSink for ContiguousCardSink<'_> {
     }
 
     fn copy_whole_fh(&self, at: usize, bytes: usize) {
+        if let Some(end) = at.checked_add(bytes) {
+            lasting_diff::invalidate_overlap(at, end);
+        }
         let copied = self.0.whole_copy(at, bytes);
         if copied != 0 {
             space::record_whole_fh_bytes(copied as u64);
@@ -3668,7 +3674,12 @@ fn contiguous_write_upper(from: usize, to: usize, event: Event) {
     let Some(win) = CONTIGUOUS_WINDOW.get() else {
         return;
     };
-    route_contiguous_upper(from, to, event, CONTIGUOUS_TURNS.get(), |a, n| win.clwb_copy(a, n));
+    route_contiguous_upper(from, to, event, CONTIGUOUS_TURNS.get(), |a, n| {
+        if let Some(end) = a.checked_add(n) {
+            lasting_diff::invalidate_overlap(a, end);
+        }
+        win.clwb_copy(a, n)
+    });
 }
 
 pub fn written(address: usize, len: usize, event: Event) {
@@ -3697,7 +3708,6 @@ pub fn written(address: usize, len: usize, event: Event) {
         written_fallback(address, end, len, start, stop, direct, event);
         return;
     }
-    lasting_diff::invalidate_overlap(from, to);
     if CONTIGUOUS_ACTIVE.load(Ordering::Acquire) {
         let rebar_end = CONTIGUOUS_REBAR_END.load(Ordering::Acquire);
         let (rebar_span, upper_span) = classify_rebar_split_range(from, to, rebar_end);
@@ -3705,16 +3715,20 @@ pub fn written(address: usize, len: usize, event: Event) {
             // Skip `Event::Flip` only when `Turns` still owns and grows an
             // un-taken FH1–FH3 snapshot covering `[ua, ub)`, and skip
             // `Event::WriteBack` slices already copied by `Turns::job_with_spans()`
-            // inside `hook_frame_done()` on this thread.
+            // inside `hook_frame_done()` on this thread. `contiguous_write_upper`
+            // invalidates `lasting_diff` strictly for uncovered spans that actually
+            // call `clwb_copy`, preventing `13c615be`-style shadow self-wipe.
             contiguous_write_upper(ua, ub, event);
         }
         if let Some((la, lb)) = rebar_span {
+            lasting_diff::invalidate_overlap(la, lb);
             // Single-Truth `[0, 120 MiB)` direct streaming (`vmovntdq` / coalesced WC,
             // zero `safecopy`, zero per-call `_mm_sfence()`).
             contiguous_write_rebar(la, lb, event);
         }
         return;
     }
+    lasting_diff::invalidate_overlap(from, to);
     // Reserve `prefetchnta` for `>= 4096 B` single-pass streaming transfers;
     // use `prefetcht0` for `256..4096 B` shared frame-heap lines so reusable
     // structures stay warm in L2/L3. Tiny announcements (`< 256 B`, e.g. 92 B
@@ -7583,6 +7597,43 @@ mod tests {
             });
         }
         assert_eq!(routed_runs, vec![(64, 92), (g + 64, 92), (2 * g + 64, 92), (3 * g + 64, 92)]);
+
+        // 9. `NS3-2.1` shadow-preservation invariant: `contiguous_write_upper` invalidates
+        //    `lasting_diff` strictly inside the `copy_span` callback so covered `FRAME_DONE`
+        //    `LASTING` `WriteBack`s never self-wipe the shadow, while uncovered/partial writes do.
+        let mut invalidated: Vec<(usize, usize)> = Vec::new();
+        {
+            let _g = FrameDoneGuard(FRAME_DONE_COPIED.get());
+            FRAME_DONE_COPIED.set(Some([
+                (FH1, FH1 + 0x2000),
+                (FH2, FH2 + 0x800),
+                (FH3, FH3 + 0x400),
+                (LASTING.0, LASTING.0 + LASTING.1),
+            ]));
+            route_contiguous_upper(LASTING.0, LASTING.0 + LASTING.1, Event::WriteBack, Some(&t), |a, n| {
+                invalidated.push((a, a + n));
+                true
+            });
+            assert!(invalidated.is_empty(), "covered LASTING WriteBack must never invalidate shadow");
+
+            route_contiguous_upper(
+                LASTING.0 + 0x1000,
+                LASTING.0 + LASTING.1 + 0x400,
+                Event::WriteBack,
+                Some(&t),
+                |a, n| {
+                    invalidated.push((a, a + n));
+                    true
+                },
+            );
+            assert_eq!(invalidated, vec![(LASTING.0 + LASTING.1, LASTING.0 + LASTING.1 + 0x400)]);
+        }
+        invalidated.clear();
+        route_contiguous_upper(LASTING.0 + 0x100, LASTING.0 + 0x200, Event::WriteBack, Some(&t), |a, n| {
+            invalidated.push((a, a + n));
+            true
+        });
+        assert_eq!(invalidated, vec![(LASTING.0 + 0x100, LASTING.0 + 0x200)]);
     }
 
     #[test]
