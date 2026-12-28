@@ -147,16 +147,22 @@ fn take_waitable_consumed() -> bool {
     WAITABLE_CONSUMED_THIS_FRAME.swap(false, AcqRel)
 }
 
-/// Returns `true` when Mode C (`TwoStageFlatLimiter`) has live hardware GPU
-/// timing showing the GPU is missing the active FPS cap by >12.5%
-/// (`gpu_tail_ema_us > cap_period_us * 9 / 8`). In that GPU-bound cap-miss regime,
-/// stalling frame-start on depth-1 `WAITABLE_HANDLE` drains the GPU pipeline
-/// between frames (`5060-lead` Cycle 17/19/21: `-1.3..1.6 FPS`, `+2.56 ms/f`
-/// `msbp_med`, `+78%` `CardWait`); releasing it keeps depth-2 overlap while
-/// preserving depth-1 backpressure whenever actually hitting the cap.
+/// Returns `true` when Mode C (`TwoStageFlatLimiter`) has **true** hardware GPU
+/// timing (`!gpu_time_from_wall_span`, e.g. Reflex NVAPI) showing the GPU is
+/// missing the active FPS cap by >12.5% (`gpu_tail_ema_us > cap_period_us * 9 / 8`).
+/// In that GPU-bound cap-miss regime, stalling frame-start on depth-1
+/// `WAITABLE_HANDLE` drains the GPU pipeline between frames (`5060-lead` Cycle
+/// 17/19/21: `-1.3..1.6 FPS`, `+2.56 ms/f` `msbp_med`, `+78%` `CardWait`);
+/// releasing it keeps depth-2 overlap while preserving depth-1 backpressure
+/// whenever actually hitting the cap. Coarse `gpu_timer` wall-span timestamps
+/// include mid-frame CPU idle bubbles & between-list gaps, so they are rejected.
 #[inline]
-pub(crate) const fn is_mode_c_gpu_bound_below_cap(cap_fps: u32, gpu_tail_ema_us: u64) -> bool {
-    if cap_fps == 0 || gpu_tail_ema_us == 0 {
+pub(crate) const fn is_mode_c_gpu_bound_below_cap(
+    cap_fps: u32,
+    gpu_tail_ema_us: u64,
+    gpu_time_from_wall_span: bool,
+) -> bool {
+    if cap_fps == 0 || gpu_tail_ema_us == 0 || gpu_time_from_wall_span {
         return false;
     }
     let cap_period_us = 1_000_000u64 / (cap_fps as u64);
@@ -198,6 +204,7 @@ pub(crate) fn should_wait_waitable_at_frame_start() -> bool {
         && is_mode_c_gpu_bound_below_cap(
             crate::frame::cadence_engine::effective_cap_u32(),
             gpu_tail_ema_us(),
+            PACER.gpu_time_from_wall_span.load(Acquire),
         );
     waitable_at_frame_start_state(
         pacer_on,
@@ -853,8 +860,9 @@ impl PresentPacer {
     }
 
     /// Updates `gpu_tail_ema_us` from `gpu_timer`'s coarse `begin_list -> pre_Present_list`
-    /// wall-span timestamps (used on non-Reflex runs for Mode C cap-miss release and
-    /// telemetry without letting mid-frame idle inflation drive uncapped Mode B sleeps).
+    /// wall-span timestamps (telemetry & `is_actively_pacing` only; rejected by both
+    /// uncapped Mode B sleeps and Mode C depth-1 cap-miss release so mid-frame CPU idle
+    /// inflation cannot masquerade as true GPU execution time).
     pub(crate) fn note_gpu_timer_us_on(&self, gpu_us: u64) {
         self.record_gpu_sample_on(gpu_us, true);
     }
@@ -1043,8 +1051,8 @@ pub(crate) fn note_hw_gpu_us(gpu_us: u64) {
 }
 
 /// Updates `gpu_tail_ema_us` from non-Reflex `gpu_timer` queue wall-span
-/// timestamps (`begin_list -> pre_Present_list`). Keeps Mode C cap-miss
-/// detection and telemetry live without starving uncapped Mode B (`maxfps`).
+/// timestamps (`begin_list -> pre_Present_list`). Telemetry only — rejected by
+/// both uncapped Mode B sleeps and Mode C waitable cap-miss release.
 pub(crate) fn note_gpu_timer_us(gpu_us: u64) {
     if !enabled() {
         return;
@@ -1738,14 +1746,16 @@ mod tests {
         // - Mode A / Mode D (`!pacer_owns && !is_two_stage`): untouched!
         assert!(!waitable_at_frame_start_state(true, false, true, false, false));
 
-        // Mode C GPU-bound cap-miss predicate (> 1.125x cap period):
-        assert!(!is_mode_c_gpu_bound_below_cap(0, 30_000));
-        assert!(!is_mode_c_gpu_bound_below_cap(144, 0));
-        assert!(!is_mode_c_gpu_bound_below_cap(144, 6_944)); // right on 144 Hz cap
-        assert!(!is_mode_c_gpu_bound_below_cap(144, 7_800)); // inside 12.5% hysteresis band
-        assert!(is_mode_c_gpu_bound_below_cap(144, 22_000)); // 45 FPS GPU-bound under 144 Hz cap
-        assert!(!is_mode_c_gpu_bound_below_cap(60, 12_000)); // 60 FPS cap with headroom
-        assert!(is_mode_c_gpu_bound_below_cap(60, 22_000));  // 45 FPS GPU-bound under 60 FPS cap
+        // Mode C GPU-bound cap-miss predicate (> 1.125x cap period, true HW timestamps only):
+        assert!(!is_mode_c_gpu_bound_below_cap(0, 30_000, false));
+        assert!(!is_mode_c_gpu_bound_below_cap(144, 0, false));
+        assert!(!is_mode_c_gpu_bound_below_cap(144, 6_944, false)); // right on 144 Hz cap
+        assert!(!is_mode_c_gpu_bound_below_cap(144, 7_800, false)); // inside 12.5% hysteresis band
+        assert!(is_mode_c_gpu_bound_below_cap(144, 22_000, false)); // 45 FPS GPU-bound under 144 Hz cap
+        assert!(!is_mode_c_gpu_bound_below_cap(60, 12_000, false)); // 60 FPS cap with headroom
+        assert!(is_mode_c_gpu_bound_below_cap(60, 22_000, false));  // 45 FPS GPU-bound under 60 FPS cap
+        assert!(!is_mode_c_gpu_bound_below_cap(144, 22_000, true)); // wall-span rejected
+        assert!(!is_mode_c_gpu_bound_below_cap(60, 22_000, true));  // wall-span rejected
     }
 
     #[test]
@@ -1787,7 +1797,11 @@ mod tests {
             true,
         );
         assert_eq!(d_maxfps.sleep_us, 0, "uncapped non-Reflex wall-span must never sleep");
-        assert!(is_mode_c_gpu_bound_below_cap(144, pacer.gpu_tail_ema_us.load(Acquire)));
+        assert!(!is_mode_c_gpu_bound_below_cap(
+            144,
+            pacer.gpu_tail_ema_us.load(Acquire),
+            pacer.gpu_time_from_wall_span.load(Acquire),
+        ));
         let snap = pacer.take_snapshot();
         assert!(snap.gpu_time_from_wall_span);
         assert_eq!(snap.starvation_skips, 1);
@@ -1853,5 +1867,54 @@ mod tests {
             false,
         );
         assert!(d_after.sleep_us > 0, "GPU-bound Mode B latency control resumes after cooldown");
+    }
+
+    #[test]
+    fn mode_c_rejects_wall_span_samples_and_trusts_true_hw_timestamps() {
+        let pacer = PresentPacer::new();
+        // Inflated `gpu_timer` wall-span sample (e.g. CPU idle bubble inside begin->end):
+        // Mode C must keep depth-1 waitable backpressure instead of releasing it.
+        pacer.note_gpu_timer_us_on(22_000);
+        assert!(pacer.gpu_time_from_wall_span.load(Acquire));
+        assert!(!is_mode_c_gpu_bound_below_cap(
+            144,
+            pacer.gpu_tail_ema_us.load(Acquire),
+            pacer.gpu_time_from_wall_span.load(Acquire),
+        ));
+        assert!(waitable_at_frame_start_state(
+            true,
+            false,
+            true,
+            true,
+            is_mode_c_gpu_bound_below_cap(
+                144,
+                pacer.gpu_tail_ema_us.load(Acquire),
+                pacer.gpu_time_from_wall_span.load(Acquire),
+            ),
+        ));
+
+        // True Reflex/HW GPU timestamp clears wall-span flag and re-seeds EMA:
+        // GPU-bound below cap releases depth-1 waitable, while under-cap keeps it.
+        pacer.note_hw_gpu_us_on(22_000);
+        assert!(!pacer.gpu_time_from_wall_span.load(Acquire));
+        assert!(is_mode_c_gpu_bound_below_cap(
+            144,
+            pacer.gpu_tail_ema_us.load(Acquire),
+            pacer.gpu_time_from_wall_span.load(Acquire),
+        ));
+        assert!(!is_mode_c_gpu_bound_below_cap(
+            60,
+            12_000,
+            pacer.gpu_time_from_wall_span.load(Acquire),
+        ));
+
+        // Falling back to coarse wall-span re-engages the guard immediately.
+        pacer.note_gpu_timer_us_on(22_000);
+        assert!(pacer.gpu_time_from_wall_span.load(Acquire));
+        assert!(!is_mode_c_gpu_bound_below_cap(
+            144,
+            pacer.gpu_tail_ema_us.load(Acquire),
+            pacer.gpu_time_from_wall_span.load(Acquire),
+        ));
     }
 }

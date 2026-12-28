@@ -447,9 +447,11 @@ fn parse_apu_mmcss(apu: Option<&str>, audio: Option<&str>) -> bool {
 }
 
 /// Sets priority and affinity for the calling APU coprocessor thread:
-/// pinned via `LARP_AUDIO_CORES=fast|primary|all` (`W19Q-2F`) at
-/// `THREAD_PRIORITY_ABOVE_NORMAL` so Opus/SRC completes well inside the
-/// `5.3 ms` block deadline. Opt in to MMCSS `"Pro Audio"` with `LARP_APU_MMCSS=1`
+/// pinned via `LARP_AUDIO_CORES=auto|eco|fast|primary|all` (`W19Q-2F`, defaulting
+/// to hybrid E-cores when `>= 4` background E-core LPs exist so `ABOVE_NORMAL`
+/// Opus/SRC workers hit the `5.3 ms` block deadline without preempting P-core
+/// game/recording threads; stays `ABOVE_NORMAL` on `<= 12T` non-hybrid CPUs
+/// alongside GH `#78`). Opt in to MMCSS `"Pro Audio"` with `LARP_APU_MMCSS=1`
 /// (or Launcher Workbench alias `LARP_AUDIO_MMCSS=1`).
 fn register_pro_audio_mmcss() {
     #[cfg(windows)]

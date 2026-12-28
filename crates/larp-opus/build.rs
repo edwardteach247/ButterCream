@@ -4,9 +4,25 @@
 //! no OSCE): the CELT, SILK and Opus sources its `*_sources.mk` name, the x86 fast paths with run-time detection
 //! (`OPUS_HAVE_RTCD`, `CPU_INFO_BY_C`): SSE and SSE2 presumed on x86-64 as its CMake does, SSE4.1 and AVX2 asked of
 //! the processor at the decoder's making, the AVX2 files compiled with their own flags (MSVC `/arch:AVX2`, else
-//! `-mavx2 -mfma -mavx`), so one binary suits every x86-64 processor. Other targets: the plain C build.
+//! `-mavx2 -mfma -mavx`). On `x86_64-pc-windows-msvc`, workspace `.cargo/config.toml` already targets `x86-64-v3`,
+//! so `clang-cl` (`LARP_OPUS_CC` override, else `clang-cl` on `PATH`, else default `cl.exe`) and `/arch:AVX2` +
+//! `/Ob3` + `/Gw` + `/Gy` are enabled across all Opus TUs (matching `crates/larp-deflate/build.rs`). Other targets:
+//! the plain C build.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn clang() -> Option<PathBuf> {
+    if let Some(named) = std::env::var_os("LARP_OPUS_CC") {
+        let p = PathBuf::from(named);
+        return (!p.as_os_str().is_empty()).then_some(p);
+    }
+    Command::new("clang-cl")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+        .then(|| PathBuf::from("clang-cl"))
+}
 
 /// A make line's continuation mark.
 const BACKSLASH: char = 92 as char;
@@ -51,6 +67,7 @@ fn main() {
         manifest_dir.join("..").join("..").join("third-party").join("opus-1.5.2")
     });
     println!("cargo:rerun-if-env-changed=LARP_OPUS_SRC");
+    println!("cargo:rerun-if-env-changed=LARP_OPUS_CC");
     println!("cargo:rerun-if-changed={}", root.display());
     if !root.join("include").join("opus.h").exists() {
         panic!("libopus: no sources at {} (set LARP_OPUS_SRC)", root.display());
@@ -92,7 +109,11 @@ fn main() {
         let s = p.display().to_string();
         s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
     };
+    let cc = msvc.then(clang).flatten();
     let setup = |b: &mut cc::Build| {
+        if let Some(cc) = &cc {
+            b.compiler(cc);
+        }
         b.include(root.join("include"))
             .include(&root)
             .include(root.join("celt"))
@@ -134,6 +155,23 @@ fn main() {
         if !release {
             b.define("ENABLE_HARDENING", None);
         }
+        if x86 && msvc {
+            // Workspace `.cargo/config.toml` sets `target-cpu=x86-64-v3` on Windows x64 MSVC,
+            // so AVX2/BMI2/FMA is available across all Opus TUs (incl. SILK & resampler).
+            // Mirror `crates/larp-deflate/build.rs` with `/arch:AVX2` + `/Ob3` + `/Gw` + `/Gy`,
+            // keeping reference float math in release builds.
+            b.flag("/arch:AVX2")
+                .flag_if_supported("/Ob3")
+                .flag_if_supported("/Gw")
+                .flag_if_supported("/Gy");
+            if release {
+                if b.get_compiler().is_like_clang_cl() {
+                    b.flag("/clang:-ffp-contract=off");
+                } else {
+                    b.flag("/fp:precise");
+                }
+            }
+        }
         if x86 {
             b.define("OPUS_HAVE_RTCD", None)
                 .define("CPU_INFO_BY_C", None)
@@ -159,16 +197,7 @@ fn main() {
     if !avx2.is_empty() {
         let mut b = cc::Build::new();
         setup(&mut b);
-        if msvc {
-            b.flag("/arch:AVX2");
-            if release {
-                if b.get_compiler().is_like_clang_cl() {
-                    b.flag("/clang:-ffp-contract=off");
-                } else {
-                    b.flag("/fp:precise");
-                }
-            }
-        } else {
+        if !msvc {
             b.flag("-mavx2").flag("-mfma").flag("-mavx");
         }
         b.files(&avx2).compile("larp_opus_avx2");

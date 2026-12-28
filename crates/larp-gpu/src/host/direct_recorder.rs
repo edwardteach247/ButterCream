@@ -275,6 +275,17 @@ pub(crate) fn is_list_baphomet_loose(list_id: u64) -> bool {
     (baphomet_flags_get(list_id) & BAPH_BIT_LOOSE_SPLIT) != 0
 }
 
+/// Reads both Baphomet hint bits `(unawaited_label, loose_split)` in a single
+/// 4-way set-associative `Acquire` scan of `BAPHOMET_TABLE`.
+#[inline(always)]
+pub(crate) fn baphomet_flags_for(list_id: u64) -> (bool, bool) {
+    let bits = baphomet_flags_get(list_id);
+    (
+        (bits & BAPH_BIT_UNAWAITED_LABEL) != 0,
+        (bits & BAPH_BIT_LOOSE_SPLIT) != 0,
+    )
+}
+
 /// Baphomet Patch (`SymbolId::BAPHOMET_ROTATE`): marks the recording thread
 /// `loose = true` so `DirectSegmentedRecorder` absorbs intra-segment token rotations.
 #[inline(always)]
@@ -646,9 +657,11 @@ mod tests {
         assert!(!has_pending_baphomet_tls());
         assert!(is_list_baphomet_loose(list_id));
         assert!(is_list_baphomet_unawaited(list_id));
+        assert_eq!(baphomet_flags_for(list_id), (true, true));
         baphomet_flags_remove(list_id);
         assert!(!is_list_baphomet_loose(list_id));
         assert!(!is_list_baphomet_unawaited(list_id));
+        assert_eq!(baphomet_flags_for(list_id), (false, false));
         let after = stats();
         assert!(after.baphomet_loose_splits >= before.baphomet_loose_splits + 1);
         assert!(after.baphomet_inline_labels >= before.baphomet_inline_labels + 1);
@@ -710,5 +723,25 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn baphomet_flags_for_matches_individual_getters_in_single_scan() {
+        let id = 0xB4F0_00F0u64;
+        baphomet_flags_remove(id);
+        assert_eq!(baphomet_flags_for(id), (false, false));
+        baphomet_flags_insert(id, BAPH_BIT_UNAWAITED_LABEL);
+        assert_eq!(baphomet_flags_for(id), (true, false));
+        assert_eq!(
+            baphomet_flags_for(id),
+            (is_list_baphomet_unawaited(id), is_list_baphomet_loose(id))
+        );
+        baphomet_flags_remove(id);
+        baphomet_flags_insert(id, BAPH_BIT_LOOSE_SPLIT);
+        assert_eq!(baphomet_flags_for(id), (false, true));
+        baphomet_flags_insert(id, BAPH_BIT_UNAWAITED_LABEL);
+        assert_eq!(baphomet_flags_for(id), (true, true));
+        baphomet_flags_remove(id);
+        assert_eq!(baphomet_flags_for(id), (false, false));
     }
 }
