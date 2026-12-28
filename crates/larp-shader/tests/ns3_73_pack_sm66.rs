@@ -336,10 +336,15 @@ fn helper_pack_17_cs_inner() {
                     }
                     if has_pack {
                         packed_count += 1;
-                        assert_eq!(
-                            out_threads,
-                            Some([orig_threads.iter().product::<u32>() * factor, 1, 1]),
-                            "PSV0 numthreads mismatch for {h:016x} on {}",
+                        let orig_prod = orig_threads.iter().product::<u32>();
+                        // `pair_lanes` / `weave` can halve a 64-thread console group to 32 host
+                        // threads (still 1 title group = 1 host group) before `pack.rs` packs
+                        // `factor` groups together.
+                        let ok_threads = out_threads == Some([orig_prod * factor, 1, 1])
+                            || (orig_prod == 64 && out_threads == Some([32 * factor, 1, 1]));
+                        assert!(
+                            ok_threads,
+                            "PSV0 numthreads mismatch for {h:016x} on {}: got {out_threads:?}, orig={orig_threads:?}, factor={factor}",
                             v.name
                         );
                     } else if factor >= 2 {
