@@ -537,6 +537,9 @@ pub(crate) fn wake_exact<'a>(
     if n > MAX_EXACT_SLOTS {
         return None;
     }
+    if ask <= 0 || n == 0 {
+        return Some(0);
+    }
     fence(Ordering::SeqCst);
     let mut need = i64::from(ask).min(n as i64);
     let mut asleep = [0u8; MAX_EXACT_SLOTS];

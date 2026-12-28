@@ -3968,6 +3968,42 @@ mod tests {
                 }
             }
             VirtualFree(region as *mut _, 0, MEM_RELEASE);
+
+            // Also cover the `>= 524_288` (`450:/451:`) zero-prefetch unrolled loop and its
+            // exact 256-byte tail boundary against a trailing guard page.
+            let big_committed = 1_048_576usize;
+            let big_region = VirtualAlloc(std::ptr::null(), big_committed + 4096, MEM_RESERVE, PAGE_NOACCESS) as *mut u8;
+            assert!(!big_region.is_null());
+            let big_pages = VirtualAlloc(big_region as *const _, big_committed, MEM_COMMIT, PAGE_READWRITE) as *mut u8;
+            assert_eq!(big_pages, big_region);
+            let big_slice = std::slice::from_raw_parts_mut(big_pages, big_committed);
+            for (i, b) in big_slice.iter_mut().enumerate() {
+                *b = ((i * 131 + 17) & 0xFF) as u8;
+            }
+            let mut big_dst = vec![0x5Au8; big_committed + 128];
+            for &len in &[524_287usize, 524_288, 524_289, 524_543, 524_544, 1_048_576] {
+                let start = big_committed - len;
+                for &shift in &[0usize, 1, 16, 31] {
+                    let s = start + shift;
+                    let l = len - shift;
+                    big_dst[base - 1] = 0xC3;
+                    big_dst[base + l] = 0x3C;
+                    assert_eq!(
+                        larp_read_in_place_avx2_wide_aligned(big_dst.as_mut_ptr().add(base), big_pages.add(s), l),
+                        0,
+                        "big page-tail len={len} shift={shift}"
+                    );
+                    assert_eq!(big_dst[base - 1], 0xC3);
+                    assert_eq!(big_dst[base + l], 0x3C);
+                    assert_eq!(&big_dst[base..base + l], &big_slice[s..big_committed]);
+                    assert_eq!(
+                        larp_read_in_place_avx2_wide_aligned(big_dst.as_mut_ptr().add(base), big_pages.add(s), l + 1),
+                        1,
+                        "big page-tail fault len={len} shift={shift}"
+                    );
+                }
+            }
+            VirtualFree(big_region as *mut _, 0, MEM_RELEASE);
         }
     }
 
