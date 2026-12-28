@@ -2101,15 +2101,18 @@ struct File {
 }
 
 #[inline]
-const fn unbuffered_min_bytes_for(mode: UnbufferedMode, hdd: bool, use_ioring: bool) -> usize {
+const fn unbuffered_min_bytes_for(mode: UnbufferedMode, hdd: bool, _use_ioring: bool) -> usize {
     match mode {
         UnbufferedMode::On => 1,
-        // On Win10 (`!use_ioring`) SSDs, route all archive reads through
-        // `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` (`tls_read_buf_hits`),
-        // eliminating mixed buffered+unbuffered NTFS contention, OS page-cache
-        // churn, and `ReOpenFile` pool pressure (`c89-unbuf1`: -24.7% dsw,
-        // `reader_reopens=0`; `c89-combo-b1`: -53.3% dsw, `PM >=100ms -14.1%`).
-        UnbufferedMode::Auto if !hdd && !use_ioring => 1,
+        // On all Windows SSDs (Win10 `!IoRing` and Win11 `IoRing` v3, paired with
+        // `11df8750` per-worker `<=128 KiB` `small_aligned_bufs`), route all archive
+        // reads through `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED`, eliminating
+        // mixed buffered+unbuffered NTFS contention and OS page-cache churn:
+        // - 4C/8T Win10 `Laptop-970M`: `-58.1%` dsw (`59.5 -> 25.0..25.6 s`), `>=100: 993..1039 -> 927..952`
+        // - 6C/12T Win11 `pc-6700xt` `4K`: `PM 27.17 -> 28.65 (+5.45%)`, `>=100: 192 -> 13` (w/ `11df8750`)
+        // - 8C/16T Win11 `dev-pc` `4K`: `BU1 30.88`, `0.1% +8.5%`, `worst -14.3%`, `ge100=0`, `decode -30.1%`
+        // HDDs and explicit `LARP_DSTORAGE_UNBUFFERED=0` keep `UNBUFFERED_MIN_BYTES`.
+        UnbufferedMode::Auto if !hdd => 1,
         UnbufferedMode::Auto | UnbufferedMode::Off => UNBUFFERED_MIN_BYTES,
     }
 }
@@ -3760,19 +3763,16 @@ fn bulk_want_below_normal(
     !holding_input && !burst_boost_enabled_for(mode, holding_input, frame, world_drawn, pending)
 }
 
-/// On `<= 12T` CPUs (post-`Win32SyncReaderPool` / `READER_OPEN_LIMIT=512`),
-/// keeping bulk workers at `THREAD_PRIORITY_NORMAL` avoids `BELOW_NORMAL`
-/// preemption stalls AND per-batch `SetThreadPriority` toggles (`4C/8T` Win10
-/// `Laptop-970M` `c89-boost` 2x2: `-60.4%` dsw, `c89-combo-b1`: `Overall 9.9/11.6`,
-/// `PM >=100ms -14.1%`, `create_tex -35.3%`; `6C/12T` Win11 `pc-6700xt`:
-/// `bulk_prio_boosts 20,445 -> 0`, `p99 -5.42 ms`, `PM +0.23`, `DropPSO 96 -> 3`).
-/// `13T+` hosts keep dynamic `LARP_DSTORAGE_BULK_PRIO` gating so CPU ceilings
-/// stay untouched until measured.
-const BULK_STAY_NORMAL_MAX_CPUS: usize = 12;
-
+/// Post-`Win32SyncReaderPool` / `READER_OPEN_LIMIT=512`, keeping bulk workers at
+/// `THREAD_PRIORITY_NORMAL` avoids `BELOW_NORMAL` preemption stalls AND eliminates
+/// `19k..20k+` per-batch `SetThreadPriority` toggles across all tested CPU tiers:
+/// - `4C/8T` Win10 `Laptop-970M`: `-60.4%` dsw, `PM >=100ms -14.1%`
+/// - `6C/12T` Win11 `pc-6700xt`: `bulk_prio_boosts 20,445 -> 0`, `p99 -5.42 ms`, `PM +0.23`, `DropPSO 96 -> 3`
+/// - `8C/16T` Win11 `dev-pc` `4K`: `bulk_prio_boosts 19,381 -> 0`, `0.1% +8.5%`, `worst -14.3%`, `decode -30.1%`
+/// `LARP_DSTORAGE_BULK_PRIO=0` and `LARP_DSTORAGE_BOOST=0` remain kill-switches.
 #[inline]
-const fn bulk_stays_normal_for_tier(usable_cpus: usize) -> bool {
-    usable_cpus <= BULK_STAY_NORMAL_MAX_CPUS
+const fn bulk_stays_normal_for_tier(_usable_cpus: usize) -> bool {
+    true
 }
 
 #[inline(always)]
@@ -10070,11 +10070,13 @@ mod queue_tests {
         let f_hdd = File::new_with_mode(path_str.clone(), open_std(), Some(true), None, UnbufferedMode::Auto);
         assert!(f_hdd.unbuffered.is_none());
 
-        // `Auto` on SSD with `use_ioring = true` keeps the 64 KiB threshold;
-        // on Win10 (`use_ioring = false`) SSDs, routes all non-empty sizes through unbuffered (min_bytes = 1).
+        // `Auto` on all Windows SSDs (`use_ioring = true` and `false`) routes all
+        // non-empty sizes through unbuffered (min_bytes = 1).
         let f_auto = File::new_with_mode(path_str.clone(), open_std(), Some(false), None, UnbufferedMode::Auto);
         assert!(f_auto.unbuffered.is_some());
-        assert!(f_auto.active_unbuffered(UNBUFFERED_MIN_BYTES - 1).is_none());
+        assert_eq!(f_auto.unbuffered_min_bytes, 1);
+        assert!(f_auto.active_unbuffered(1).is_some());
+        assert!(f_auto.active_unbuffered(UNBUFFERED_MIN_BYTES - 1).is_some());
         assert!(f_auto.active_unbuffered(UNBUFFERED_MIN_BYTES).is_some());
         assert!(f_auto.probe_unbuffered());
         assert!(f_auto.is_unbuffered_probed());
@@ -10082,7 +10084,10 @@ mod queue_tests {
             File::new_with_mode_io(path_str.clone(), open_std(), Some(false), None, UnbufferedMode::Auto, false);
         assert_eq!(f_auto_win10.unbuffered_min_bytes, 1);
         assert!(f_auto_win10.active_unbuffered(1).is_some());
+        assert_eq!(unbuffered_min_bytes_for(UnbufferedMode::Auto, false, true), 1);
+        assert_eq!(unbuffered_min_bytes_for(UnbufferedMode::Auto, true, true), UNBUFFERED_MIN_BYTES);
         assert_eq!(unbuffered_min_bytes_for(UnbufferedMode::Auto, true, false), UNBUFFERED_MIN_BYTES);
+        assert_eq!(unbuffered_min_bytes_for(UnbufferedMode::Off, false, true), UNBUFFERED_MIN_BYTES);
         assert_eq!(unbuffered_min_bytes_for(UnbufferedMode::Off, false, false), UNBUFFERED_MIN_BYTES);
 
         // `On` routes all non-empty sizes through unbuffered (min_bytes = 1).
@@ -10842,53 +10847,22 @@ mod queue_tests {
         // Settled gameplay (>= 5 s): drops cleanly to BELOW_NORMAL so 1% lows never regress.
         assert!(bulk_want_below_normal(1, false, 500, Some(WORLD_LOAD_SETTLE), 64));
 
-        // Dynamic `LARP_DSTORAGE_BULK_PRIO` gameplay boost (`W23C-5(c)` + `c89-boost`):
-        // - `<= 12T` CPUs (4C/8T Win10 `Laptop-970M`, 6C/12T Win11 `pc-6700xt`) stay NORMAL
+        // Dynamic `LARP_DSTORAGE_BULK_PRIO` gameplay boost (`c89-boost` + `pw4k-ds-4way`):
+        // - all CPU tiers (4C/8T Win10, 6C/12T Win11, 8C/16T Win11, 17T+) stay NORMAL
         //   with zero per-batch `SetThreadPriority` toggles (`bulk_prio_boosts = 0`)
-        // - boosts on large class=3 zlib regardless of core count or queue depth on `13T+`
-        // - boosts on deep backlog (`>= 32`) on `13..=16` logical-CPU hosts (e.g. 8C/16T)
-        // - stays BELOW_NORMAL on 16T light/non-RT streaming (< 32 pending) and 17T+ ordinary backlogs
         // - kill-switch (`bulk_prio_on = false`) and `LARP_DSTORAGE_BOOST=0` disable unconditionally.
+        for cpus in [8usize, 12, 13, 16, 17, 24, 32] {
+            assert_eq!(
+                bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 0, true, false, cpus),
+                (false, false, false)
+            );
+            assert_eq!(
+                bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, true, cpus),
+                (false, false, false)
+            );
+        }
         assert_eq!(
-            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 0, true, true, 16),
-            (false, true, false)
-        );
-        assert_eq!(
-            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, false, 12),
-            (false, false, false)
-        );
-        assert_eq!(
-            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, false, 8),
-            (false, false, false)
-        );
-        assert_eq!(
-            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 0, true, false, 8),
-            (false, false, false)
-        );
-        assert_eq!(
-            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 31, true, false, 12),
-            (false, false, false)
-        );
-        // 13-16T starvation guard (`W23C-5(c)`, e.g. Ryzen 7 7700X 16T & 6P+4E 16T):
-        assert_eq!(
-            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 31, true, false, 16),
-            (true, false, false)
-        );
-        assert_eq!(
-            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 32, true, false, 13),
-            (false, false, true)
-        );
-        assert_eq!(
-            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, false, 16),
-            (false, false, true)
-        );
-        // 17T+ / 24T hybrid ordinary backlog stays BELOW_NORMAL (RT zlib still boosts):
-        assert_eq!(
-            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, false, 17),
-            (true, false, false)
-        );
-        assert_eq!(
-            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, false, 24),
+            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, false, true, 16),
             (true, false, false)
         );
         assert_eq!(
@@ -12419,7 +12393,7 @@ mod queue_tests {
             file,
             Some(false),
             None,
-            UnbufferedMode::Auto,
+            UnbufferedMode::Off,
         );
         let before = NON_IORING_SMALL_SYNC_READS.load(Ordering::Relaxed);
         let mut small = vec![0u8; 0x3000];
