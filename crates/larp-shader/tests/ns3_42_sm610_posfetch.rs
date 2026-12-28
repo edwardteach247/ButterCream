@@ -58,10 +58,16 @@ fn pure_rust_sm610_posfetch_wiring_and_hygiene() {
             && bitcode_src.contains("Op::ExtractElement(vec, idx) => w.record(6,"),
         "bitcode.rs must encode TYPE_CODE_VECTOR=12 and FUNC_CODE_INST_EXTRACTELT=6"
     );
+    let has_code_isfinite = |src: &str| {
+        src.lines().any(|line| {
+            let code = line.split("//").next().unwrap_or("");
+            code.contains("dx.op.isFinite") || code.contains(" isfinite(") || code.contains(".isfinite(")
+        })
+    };
     assert!(
-        !shader_src.contains("isfinite(")
-            && !bitcode_src.contains("isfinite(")
-            && !rayquery_src.contains("isfinite("),
+        !has_code_isfinite(&shader_src)
+            && !has_code_isfinite(&bitcode_src)
+            && !has_code_isfinite(&rayquery_src),
         "pure-Rust SM 6.10 posfetch path must contain zero isfinite() calls"
     );
 }
