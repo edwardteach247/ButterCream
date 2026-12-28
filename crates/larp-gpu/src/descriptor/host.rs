@@ -1121,11 +1121,11 @@ impl ChangedSlots {
             .any(|w| w.load(std::sync::atomic::Ordering::Acquire) != 0)
     }
 
-    fn drain(&self) -> Vec<u32> {
+    fn drain_into(&self, out: &mut Vec<u32>) {
         use std::sync::atomic::Ordering::{AcqRel, Acquire, Release, SeqCst};
         ANY_BUFFER_CHANGES.store(false, Release);
         std::sync::atomic::fence(SeqCst);
-        let mut out = Vec::new();
+        out.clear();
         for (sw, summary_word) in self.summary.iter().enumerate() {
             if summary_word.load(Acquire) == 0 {
                 continue;
@@ -1145,6 +1145,12 @@ impl ChangedSlots {
                 }
             }
         }
+    }
+
+    #[allow(dead_code)]
+    fn drain(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        self.drain_into(&mut out);
         out
     }
 
@@ -4302,7 +4308,7 @@ impl HostHeap {
     /// [`quarantine_cap`] slots per pass (bypassed under slot pressure or
     /// `LARP_QUARANTINE_CAP=0`) and keeps `ANY_BUFFER_CHANGES` armed when a
     /// landed quarantine backlog remains for the next pass.
-    pub(crate) fn buffer_changes(&self) -> Vec<u32> {
+    pub(crate) fn buffer_changes_into(&self, out: &mut Vec<u32>) {
         let landed = crate::host::last_landed_frame();
         let _ = crate::grc_flush::bindless_maybe_advance_frame(landed);
         let more_quarantine = if self.indirection.is_some() {
@@ -4310,10 +4316,15 @@ impl HostHeap {
         } else {
             false
         };
-        let out = self.changed.drain();
+        self.changed.drain_into(out);
         if more_quarantine {
             ANY_BUFFER_CHANGES.store(true, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    pub(crate) fn buffer_changes(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        self.buffer_changes_into(&mut out);
         out
     }
 
@@ -6157,7 +6168,8 @@ fn view_object_addr(view: &View) -> u64 {
         }
     }
 
-    #[cold]
+    // Intentionally NOT `#[cold]`: `Again::Pick` runs ~3.14M times/tour on the submit
+    // thread (`heap_catch_up_for_submit`). Keep `#[inline(never)]` so `By::Write` stays compact.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn make_from_again_cold<'a, 's>(
