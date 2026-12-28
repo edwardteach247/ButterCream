@@ -1,6 +1,5 @@
 //! The output mode and the sizes of the display planes composited into it
 //! are independent. In particular a 1080p scene can carry a 4K UI plane.
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 type Size = (u32, u32);
@@ -38,18 +37,8 @@ pub(crate) fn fits(max_w: u32, max_h: u32) -> bool {
     selected().is_some_and(|(w, h)| w <= max_w && h <= max_h)
 }
 
-fn present_size_max() -> bool {
-    static MAX: OnceLock<bool> = OnceLock::new();
-    *MAX.get_or_init(|| {
-        std::env::var("LARP_PRESENT_SIZE")
-            .ok()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("max"))
-    })
-}
-
 pub(crate) fn for_planes(scene: Size, overlays: impl Iterator<Item = Size>) -> Size {
-    let selected = if present_size_max() { None } else { selected() };
-    resolve(selected, scene, overlays)
+    resolve(selected(), scene, overlays)
 }
 
 fn resolve(selected: Option<Size>, scene: Size, overlays: impl Iterator<Item = Size>) -> Size {
