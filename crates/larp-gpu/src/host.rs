@@ -46076,6 +46076,22 @@ impl Host {
         if let Some(early) = try_early_out_async_overlap(ctx, has_virtual_barriers || !runs.is_empty()) {
             return early;
         }
+        // `Host::submit` only reads `decision.route_submission_to_compute`, which can
+        // never become true on `GRAPHICS` unless every run is a clean compute list
+        // (`all_clean_compute_runs` in `plan_submission_async_overlap`). Short-circuit
+        // before snapshotting `HostList` runs, locking `CROSS_LIST_STATE`, or calling
+        // `shadow::existing_copies_with` on mixed/DIRECT graphics submissions.
+        if ctx.is_graphics
+            && (runs.is_empty()
+                || runs.iter().any(|r| {
+                    !r.is_compute_list()
+                        || r.has_rt_boundary.load(Ordering::Relaxed)
+                        || r.has_queue_job.load(Ordering::Relaxed)
+                        || r.has_any_backs()
+                }))
+        {
+            return crate::barriers::graph::AsyncSubmitDecision::default();
+        }
         let run_meta: Vec<AsyncSubmitRunMeta> = runs
             .iter()
             .map(|r| AsyncSubmitRunMeta {

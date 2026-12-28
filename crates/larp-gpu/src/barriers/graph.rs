@@ -5631,33 +5631,6 @@ pub(crate) fn plan_submission_async_overlap(
         .iter()
         .any(|p| matches!(p.kind, PassKind::ComputePass | PassKind::RtBuildPass));
     if !has_compute_pass {
-        // Preserve `enable_aliasing` VRAM savings (`240..308 MB` on desktop Blackwell)
-        // strictly when >=2 distinct pooled transient resources exist across >=2 passes,
-        // skipping clustering/async/split overhead and emitting 0 fake bridge lists!
-        if dag.passes.len() >= 2 && dag_has_aliasable_pooled_pair(dag) {
-            let fg = lower_dag_to_frame_graph_with_opts(
-                dag,
-                #[cfg(test)]
-                None,
-                false,
-            );
-            let alias_cfg = rg::ScheduleConfig {
-                enable_sync_split: false,
-                enable_clustering: false,
-                enable_async_compute: false,
-                enable_aliasing: true,
-                dlss_rr_active: false,
-                unified_tier2_heap: true,
-                async_cost_model: rg::AsyncCostModel::default(),
-            };
-            if let Ok(sched) = fg.compile(&alias_cfg) {
-                count(C_RG_PASS_GRAPH_PASSES, dag.passes.len() as u64);
-                count(C_RG_SCHEDULES_EXECUTED, 1);
-                if sched.metrics.alias_vram_saved_bytes > 0 {
-                    count(C_RG_ALIAS_VRAM_SAVED_BYTES, sched.metrics.alias_vram_saved_bytes);
-                }
-            }
-        }
         return fast_reject(AsyncFallbackReason::NoComputePasses);
     }
 
@@ -6261,6 +6234,7 @@ fn lower_merged_batches_to_frame_graph(
 /// Fast zero-alloc check whether `dag` contains at least 2 distinct pooled
 /// transient resources eligible for interval aliasing (`NS3-3.2`).
 #[inline]
+#[cfg(test)]
 fn dag_has_aliasable_pooled_pair(dag: &RenderGraphDag) -> bool {
     let mut first_res: usize = 0;
     for acc in &dag.accesses {
@@ -11029,8 +11003,8 @@ mod tests {
         assert_eq!(after.rg_bridge_lists_emitted, before.rg_bridge_lists_emitted);
         assert_eq!(after.rg_async_windows_executed, before.rg_async_windows_executed);
 
-        // Graphics-only submission WITH >=2 disjoint pooled transient RTs keeps `enable_aliasing`
-        // live (preserving 240..308 MB alias savings) while still emitting 0 fake bridge lists!
+        // Graphics-only submission WITH >=2 disjoint pooled transient RTs must NOT waste
+        // CPU compiling a discarded `FrameGraph` schedule that never aliases real VRAM.
         let mut pooled_gfx_dag = RenderGraphDag::default();
         pooled_gfx_dag.add_pass(
             PassKind::RenderPass,
@@ -11063,7 +11037,8 @@ mod tests {
         );
         let after_p = schedule_stage0_counters();
         assert!(!dec_p.route_submission_to_compute);
-        assert!(after_p.rg_schedules_executed >= before_p.rg_schedules_executed + 1);
+        assert_eq!(dec_p.fallback_reasons, vec![AsyncFallbackReason::NoComputePasses]);
+        assert_eq!(after_p.rg_schedules_executed, before_p.rg_schedules_executed);
         assert_eq!(after_p.rg_bridge_lists_emitted, before_p.rg_bridge_lists_emitted);
         assert_eq!(after_p.rg_sync_splits_emitted, before_p.rg_sync_splits_emitted);
     }
