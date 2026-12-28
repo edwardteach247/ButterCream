@@ -1371,6 +1371,75 @@ pub(crate) fn taken_in(from: usize, to: usize) -> Vec<(usize, usize)> {
     taken_in_slow(from, to)
 }
 
+/// The parts of `[at, at + len)` inside taken buffers, as `(start, end)`,
+/// lowest first. Lock-free and allocation-free when no taken buffer meets
+/// `[at, at + len)` (`18-larpcity-neo 5745f291`).
+pub(crate) fn taken_parts(at: usize, len: usize) -> Vec<(usize, usize)> {
+    if len == 0 || !ANY_TAKEN.load(Acquire) {
+        return Vec::new();
+    }
+    let end = at.saturating_add(len);
+    if end <= at {
+        return Vec::new();
+    }
+    let (taken_min, taken_max) = taken_bounds_snapshot();
+    if end <= taken_min || at >= taken_max || taken_pages_empty(at, end) {
+        return Vec::new();
+    }
+    let mut out = taken_in_slow(at, end);
+    out.reverse();
+    debug_assert!(out.windows(2).all(|w| w[0].1 <= w[1].0));
+    out
+}
+
+/// Held shared by copy merges ([`TakesHeld`]), exclusively by [`take`].
+/// Lock order: `TAKES_GATE` is ALWAYS acquired before `OWNED` (and before
+/// `TAKEN_FRAME`). Never call [`take`] while holding [`TakesHeld`] on the
+/// same thread.
+static TAKES_GATE: RwLock<()> = RwLock::new(());
+thread_local! {
+    static TAKES_HELD_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static TAKES_HELD_GUARD: std::cell::RefCell<Option<std::sync::RwLockReadGuard<'static, ()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII guard preventing [`take`] from running between a copy merge's
+/// [`taken_parts`] check and its stores into title memory
+/// (`18-larpcity-neo 410f1bd9`). Nested holds on one thread are coalesced so a
+/// waiting writer cannot deadlock a reentrant SRWLock reader.
+pub(crate) struct TakesHeld(std::marker::PhantomData<*const ()>);
+
+impl TakesHeld {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        TAKES_HELD_DEPTH.with(|depth| {
+            let cur = depth.get();
+            if cur == 0 {
+                let guard = TAKES_GATE.read().unwrap_or_else(|e| e.into_inner());
+                TAKES_HELD_GUARD.with(|slot| {
+                    *slot.borrow_mut() = Some(guard);
+                });
+            }
+            depth.set(cur.checked_add(1).expect("TakesHeld depth overflow"));
+        });
+        Self(std::marker::PhantomData)
+    }
+}
+
+impl Drop for TakesHeld {
+    #[inline]
+    fn drop(&mut self) {
+        TAKES_HELD_DEPTH.with(|depth| {
+            let next = depth.get().saturating_sub(1);
+            depth.set(next);
+            if next == 0 {
+                let guard = TAKES_HELD_GUARD.with(|slot| slot.borrow_mut().take());
+                drop(guard);
+            }
+        });
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn taken_in_slow(from: usize, to: usize) -> Vec<(usize, usize)> {
@@ -1468,9 +1537,15 @@ pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
 
 /// The buffer at `[start, start + len)` of the write-combined heap is the
 /// GPU's from now on (`crate::wcheap`). False, and nothing changes, if any
-/// of it is the GPU's already.
+/// of it is the GPU's already. Waits while any [`TakesHeld`] is active.
 pub(crate) fn take(start: usize, len: usize) -> bool {
     let Some(end) = start.checked_add(len).filter(|_| len > 0) else { return false };
+    debug_assert_eq!(
+        TAKES_HELD_DEPTH.with(std::cell::Cell::get),
+        0,
+        "regions::take must never be called while TakesHeld is held on the same thread"
+    );
+    let _takes_gate = TAKES_GATE.write().unwrap_or_else(|e| e.into_inner());
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     if meeting(&owned, start, end).next().is_some() {
         return false;
@@ -3739,5 +3814,70 @@ mod tests {
         assert!(!forget_freed(&mut list2, 0x1000, 0x2000));
         let kept2: Vec<(usize, usize)> = list2.iter().map(|r| (r.base, r.len)).collect();
         assert_eq!(kept2, vec![(0x1000, 0x2000)]);
+    }
+
+    #[test]
+    fn taken_parts_returns_sorted_clipped_disjoint_subranges() {
+        const BASE: usize = 0x7e00_0500_0000;
+        assert!(taken_parts(BASE, 0).is_empty());
+        assert!(taken_parts(usize::MAX, 16).is_empty());
+        assert!(take(BASE + 0x100, 0x100));
+        assert!(take(BASE + 0x300, 0x080));
+        // Disjoint ranges.
+        assert!(taken_parts(BASE, 0x100).is_empty());
+        assert!(taken_parts(BASE + 0x200, 0x100).is_empty());
+        assert!(taken_parts(BASE + 0x380, 0x100).is_empty());
+        // Full overlap (query inside taken buffer).
+        assert_eq!(taken_parts(BASE + 0x120, 0x40), vec![(BASE + 0x120, BASE + 0x160)]);
+        // Partial left overlap.
+        assert_eq!(taken_parts(BASE + 0x080, 0x100), vec![(BASE + 0x100, BASE + 0x180)]);
+        // Partial right overlap.
+        assert_eq!(taken_parts(BASE + 0x180, 0x100), vec![(BASE + 0x180, BASE + 0x200)]);
+        // Middle split (taken buffer strictly inside query).
+        assert_eq!(taken_parts(BASE + 0x2c0, 0x100), vec![(BASE + 0x300, BASE + 0x380)]);
+        // Multiple taken buffers returned strictly ascending.
+        assert_eq!(
+            taken_parts(BASE + 0x080, 0x400),
+            vec![(BASE + 0x100, BASE + 0x200), (BASE + 0x300, BASE + 0x380)]
+        );
+        assert!(untake(BASE + 0x100).is_some());
+        assert!(untake(BASE + 0x300).is_some());
+        assert!(taken_parts(BASE + 0x080, 0x400).is_empty());
+    }
+
+    #[test]
+    fn takes_held_blocks_concurrent_take_and_coalesces_nesting() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        const ADDR: usize = 0x7e00_0600_0000;
+        let entered = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let ok = Arc::new(AtomicBool::new(false));
+
+        let outer = TakesHeld::new();
+        let inner = TakesHeld::new();
+        let (entered_t, done_t, ok_t) = (Arc::clone(&entered), Arc::clone(&done), Arc::clone(&ok));
+        let handle = std::thread::spawn(move || {
+            entered_t.store(true, Ordering::Release);
+            let taken = take(ADDR, 0x80);
+            ok_t.store(taken, Ordering::Release);
+            done_t.store(true, Ordering::Release);
+        });
+        while !entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(!done.load(Ordering::Acquire), "take must wait while nested TakesHeld is held");
+        drop(inner);
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(!done.load(Ordering::Acquire), "take must wait until outer TakesHeld drops");
+        drop(outer);
+        handle.join().unwrap();
+        assert!(done.load(Ordering::Acquire));
+        assert!(ok.load(Ordering::Acquire));
+        assert_eq!(taken_parts(ADDR, 0x80), vec![(ADDR, ADDR + 0x80)]);
+        assert!(untake(ADDR).is_some());
     }
 }
