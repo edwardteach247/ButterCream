@@ -2128,9 +2128,26 @@ fn take_paced_inner(non_blocking: bool) -> Option<Vec<Op>> {
     };
     let sub_budget = mips_sub_budget();
     if sub_budget == 0 || crate::hitch::world_frames_drawn() < 10 {
-        HAS_URGENT_OPS.store(false, Ordering::Release);
-        OPS_PENDING.store(false, Ordering::Release);
-        let ops = std::mem::take(&mut *queued);
+        let cut = if sub_budget == 0 {
+            queued.len()
+        } else {
+            cap_cut_for_gpu_detile(
+                queued.len(),
+                |i| match &queued[i] {
+                    Op::GpuDetile { batch, .. } => batch.dst_total,
+                    _ => 0,
+                },
+                crate::gpu_detile::scratch_pack_budget_bytes(),
+            )
+        };
+        let ops = if cut >= queued.len() {
+            HAS_URGENT_OPS.store(false, Ordering::Release);
+            OPS_PENDING.store(false, Ordering::Release);
+            std::mem::take(&mut *queued)
+        } else {
+            OPS_PENDING.store(true, Ordering::Release);
+            queued.drain(..cut).collect()
+        };
         drop(queued);
         prepare_burst(&ops);
         return Some(ops);

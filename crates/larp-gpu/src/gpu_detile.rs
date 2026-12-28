@@ -32,9 +32,9 @@ const POOL_BUDGET_HIGH_BYTES: u64 = 128 * 1024 * 1024;
 /// Maximum number of retained staging buffers in `SCRATCH_POOL` so tiny slices
 /// never poison the pool and force repeated synchronous `CreateCommittedResource` calls.
 const MAX_POOL_ENTRIES: usize = 8;
-/// Minimum remaining VRAM headroom (`768 MiB`) below DXGI budget (and strictly below
-/// `cardmem::Figures::target()`) before GPU compute detile allocates/uses VRAM staging
-/// buffers instead of falling back to zero-VRAM CPU detile + `COPY_STREAM` DMA.
+/// Minimum remaining VRAM headroom (`768 MiB` cap, scaling down to `budget / 16`
+/// with a `256 MiB` floor) below DXGI budget before GPU compute detile allocates/uses
+/// VRAM staging buffers instead of falling back to zero-VRAM CPU detile + `COPY_STREAM` DMA.
 const MIN_VRAM_HEADROOM_BYTES: u64 = 768 << 20;
 
 /// Flushes CPU write-combined (WC) store buffers on the calling core so upload
@@ -896,15 +896,18 @@ fn min_vram_headroom_bytes(budget: u64) -> u64 {
     MIN_VRAM_HEADROOM_BYTES.min((budget / 16).max(256 << 20))
 }
 
-/// Pure VRAM headroom gate: rejects GPU detile staging when local VRAM usage
-/// is at/above `target` or has less than [`min_vram_headroom_bytes`] remaining
-/// under `budget`, falling back cleanly to zero-VRAM CPU detile + `COPY_STREAM` DMA.
+/// Pure VRAM headroom gate: falls back cleanly to zero-VRAM CPU detile + `COPY_STREAM` DMA
+/// once fewer than [`min_vram_headroom_bytes`] remain under `budget` (`436 MiB` on `8 GB`,
+/// `256 MiB` floor on `3 GB`, `656–768 MiB` on `>= 12 GB`). Intentionally decoupled from
+/// `cardmem::Figures::target()` (`budget - budget/10` eviction line on `6..12 GiB`) so a
+/// `<= 64 MiB` pooled scratch buffer is not forced onto CPU detile while `~550–700 MiB`
+/// remain below DXGI budget.
 #[inline]
-fn vram_headroom_allows(used: u64, budget: u64, target: u64) -> bool {
+fn vram_headroom_allows(used: u64, budget: u64) -> bool {
     if budget == 0 {
         return true;
     }
-    used < target && budget.saturating_sub(used) >= min_vram_headroom_bytes(budget)
+    budget.saturating_sub(used) >= min_vram_headroom_bytes(budget)
 }
 
 /// Whether `layout` and the batch sizes are eligible for GPU compute detiling.
@@ -939,7 +942,7 @@ pub(crate) fn eligible(
         return false;
     }
     if let Some(fig) = crate::cardmem::figures()
-        && !vram_headroom_allows(fig.used, fig.budget, fig.target())
+        && !vram_headroom_allows(fig.used, fig.budget)
     {
         VRAM_PRESSURE_FALLBACKS.fetch_add(1, Relaxed);
         return false;
@@ -2355,17 +2358,18 @@ mod tests {
     #[test]
     fn vram_headroom_gate_protects_budget_cliff() {
         let budget = 10_500 << 20;
-        let target = 9_450 << 20;
-        assert!(vram_headroom_allows(8_000 << 20, budget, target));
-        assert!(!vram_headroom_allows(9_450 << 20, budget, target));
-        assert!(!vram_headroom_allows(9_900 << 20, budget, 10_000 << 20)); // 600 MiB < budget/16 (656 MiB)
-        assert!(vram_headroom_allows(0, 0, 0));
-        // 8 GB DXGI budget (~6,978 MiB): budget/16 = 436 MiB (not hardcoded 768 MiB).
-        let b8 = 6_978 << 20;
-        let t8 = 6_542 << 20;
-        assert_eq!(min_vram_headroom_bytes(b8), b8 / 16);
-        assert!(vram_headroom_allows(6_300 << 20, b8, t8));
-        assert!(!vram_headroom_allows(6_542 << 20, b8, t8));
+        assert!(vram_headroom_allows(8_000 << 20, budget));
+        assert!(vram_headroom_allows(9_450 << 20, budget)); // 1,050 MiB > budget/16 (656 MiB)
+        assert!(!vram_headroom_allows(9_900 << 20, budget)); // 600 MiB < budget/16 (656 MiB)
+        assert!(vram_headroom_allows(0, 0));
+        // 8 GB DXGI budget (~6,983 MiB): budget/16 = 436 MiB -> allows 6,285..6,546 MiB
+        // (above `cardmem::target()` budget/10 line) while blocking at/above 6,547 MiB.
+        let b8 = 6_983 << 20;
+        let min8 = b8 / 16;
+        assert_eq!(min_vram_headroom_bytes(b8), min8);
+        assert!(vram_headroom_allows(6_300 << 20, b8));
+        assert!(vram_headroom_allows(b8 - min8, b8));
+        assert!(!vram_headroom_allows(b8 - min8 + 1, b8));
         // 3 GB card: floor stays at 256 MiB.
         assert_eq!(min_vram_headroom_bytes(3_072 << 20), 256 << 20);
         // 12+ GB card: capped at 768 MiB.
