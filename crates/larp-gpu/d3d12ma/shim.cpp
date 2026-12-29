@@ -749,6 +749,18 @@ extern "C" UINT64 larp_d3d12ma_alloc_bytes(Heaps* heaps, ID3D12Device* device, c
 // `larp_d3d12ma_texture`'s, without the 4. When `late_grow` is non-null, existing heaps are tried
 // first with `ALLOCATION_FLAG_NEVER_ALLOCATE` and `late_grow(block)` is queried only if a new heap
 // block is actually needed (eliminating per-texture `cardmem::may_grow` lock traffic).
+// Non-RT/DS textures routed to `LARGE_NON_RT_POOL` (p10) satisfy
+// `size > heaps->block`. Whenever `size + heaps->block >= heaps->large_block`,
+// NO second p10 texture can ever share that block (`size + other > large_block`),
+// so pooling strictly wastes `large_block - size` bytes of unpairable slack.
+// Route those (and >large_block) directly to exact-size `CREATE_NOT_ZEROED`
+// dedicated allocations. Never touches `p1` (<= block), avoiding `how=6` churn.
+static inline bool prefer_dedicated_non_rt(const Heaps* heaps, int target, UINT64 size) noexcept {
+    if (target || heaps->block == 0) return false;
+    if (size > heaps->large_block) return true;
+    return size > heaps->block && heaps->large_block <= size + heaps->block;
+}
+
 static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
                      const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, BOOL grow,
                      LarpMayGrowFn late_grow, ID3D12Resource** texture, UINT64* out_heap, UINT32* how) {
@@ -759,10 +771,12 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     D3D12MA::Allocation* allocation = nullptr;
     HRESULT hr;
     int pool_idx = -1;
-    if (info->SizeInBytes > heaps->large_block || (desc->SampleDesc.Count > 1 && !target)) {
+    if (prefer_dedicated_non_rt(heaps, target, info->SizeInBytes) ||
+        info->SizeInBytes > heaps->large_block ||
+        (desc->SampleDesc.Count > 1 && !target)) {
         D3D12MA::ALLOCATION_DESC own = {};
         own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
-        own.ExtraHeapFlags = holds(target);
+        own.ExtraHeapFlags = target ? holds(target) : (holds(target) | D3D12MA_RECOMMENDED_HEAP_FLAGS);
         own.Flags = D3D12MA::ALLOCATION_FLAG_COMMITTED;
         own.pPrivateData = encode_pool_idx(-1);
         hr = heaps->allocator->AllocateMemory(&own, info, &allocation);
@@ -863,8 +877,12 @@ static HRESULT alloc_with(
         on_small = true;
     }
     const int target = (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
-    if (info.SizeInBytes > heaps->large_block || (desc.SampleDesc.Count > 1 && !target)) {
-        return E_OUTOFMEMORY;
+    if (prefer_dedicated_non_rt(heaps, target, info.SizeInBytes) ||
+        info.SizeInBytes > heaps->large_block ||
+        (desc.SampleDesc.Count > 1 && !target)) {
+        // Return S_FALSE (not E_OUTOFMEMORY) so `texheap::place_texture2` falls back
+        // directly to `CreateCommittedResource3` without firing fake `reclaim_emergency`.
+        return S_FALSE;
     }
     const PoolGroup group = pick_pool_group(heaps, on_small, target, info.SizeInBytes, desc.SampleDesc.Count);
     D3D12MA::Allocation* allocation = nullptr;
