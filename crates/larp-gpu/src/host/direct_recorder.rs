@@ -23,7 +23,7 @@ use std::time::Instant;
 use larp_d3d12_exec::cadence::parse_default_on;
 use larp_d3d12_exec::{
     BatchSplitReason, DEFAULT_MAX_IDLE_SEGMENTS_PER_KIND, DEFAULT_MAX_LOGICAL_PER_SEGMENT,
-    SegmentBoundaryInput, SegmentPlanState, SegmentPool, SegmentQueueKind,
+    PooledSegment, SegmentBoundaryInput, SegmentPlanState, SegmentPool, SegmentQueueKind,
 };
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandList, ID3D12Device, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7,
@@ -66,6 +66,72 @@ thread_local! {
     /// (`~60` headers = `3,840 B`, `< 16 KiB` per frame, zero per-list heap allocs).
     static SUBMIT_PLANNER: RefCell<SegmentPlanState> =
         RefCell::new(SegmentPlanState::new(DEFAULT_MAX_LOGICAL_PER_SEGMENT));
+    /// Reusable per-submit-thread scratch buffers for `record_prelude_segments_batch`
+    /// (`2..=5` inline preludes per submission; zero heap allocations after warm-up).
+    static BATCH_PRELUDE_SCRATCH: RefCell<BatchPreludeScratch> =
+        const { RefCell::new(BatchPreludeScratch::new()) };
+}
+
+struct BatchPreludeScratch {
+    acquired: Vec<windows::core::Result<PooledSegment>>,
+    closed: Vec<PooledSegment>,
+    outcomes: Vec<(usize, windows::core::Result<ID3D12CommandList>)>,
+}
+
+impl BatchPreludeScratch {
+    const fn new() -> Self {
+        Self {
+            acquired: Vec::new(),
+            closed: Vec::new(),
+            outcomes: Vec::new(),
+        }
+    }
+
+    /// Retires all closed segments behind `submission` under one `SEGMENT_POOL` lock
+    /// and accumulates matching Stage 0 counters once.
+    fn retire_closed(&mut self, submission: u64) {
+        if self.closed.is_empty() {
+            return;
+        }
+        let ok_count = self.closed.len() as u64;
+        let mut logical_total = 0u64;
+        {
+            let mut pool = SEGMENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            for seg in self.closed.drain(..) {
+                logical_total += u64::from(seg.summary.logical_lists);
+                pool.retire_closed(seg, submission);
+            }
+        }
+        STATS_PLANNER_CLOSES.fetch_add(ok_count, Ordering::Relaxed);
+        STATS_LOGICAL_ABSORBED.fetch_add(logical_total, Ordering::Relaxed);
+        STATS_PASS_SUMMARIES.fetch_add(ok_count, Ordering::Relaxed);
+        STATS_PRELUDE_SEGMENTS.fetch_add(ok_count, Ordering::Relaxed);
+    }
+}
+
+struct BatchPreludeGuard {
+    scratch: BatchPreludeScratch,
+    submission: u64,
+}
+
+impl Drop for BatchPreludeGuard {
+    fn drop(&mut self) {
+        // Drop any unclosed `Open` segments first (never return them to the pool).
+        self.scratch.acquired.clear();
+        // Retire any already-`Closed` segments even on unwind so none leak or lose stats.
+        self.scratch.retire_closed(self.submission);
+        self.scratch.outcomes.clear();
+        let taken = BatchPreludeScratch {
+            acquired: std::mem::take(&mut self.scratch.acquired),
+            closed: std::mem::take(&mut self.scratch.closed),
+            outcomes: std::mem::take(&mut self.scratch.outcomes),
+        };
+        let _ = BATCH_PRELUDE_SCRATCH.try_with(|c| {
+            if let Ok(mut slot) = c.try_borrow_mut() {
+                *slot = taken;
+            }
+        });
+    }
 }
 
 /// Hard break reasons for same-thread physical open-`HostList` continuation.
@@ -120,6 +186,31 @@ pub(crate) enum ContDecision {
         reason: ContBreakReason,
         next: Option<ContSlot>,
     },
+}
+
+/// Pure check for whether a graphics list still carries un-hoisted
+/// prelude/bridge work when evaluated for same-thread continuation:
+/// - `has_remaining_card_fills`: `has_card_fills` still set after `prelude_fills` drained it.
+/// - `has_mdei_pre && !mdei_already_hoisted`: un-hoisted MDEI gather (lists with
+///   `i < mdei_hoisted_through` were already hoisted into an earlier standalone prelude).
+/// - `has_read_bridges && !standalone_prelude`: non-empty depth-read bridges that were not
+///   already emitted onto a standalone prelude ahead of this list.
+/// - `has_writes && raw_ends_at_write`: ignore deferred CPU-only writes when the list does
+///   not end at a bottom-of-pipe fence-value write.
+#[inline]
+pub(crate) const fn has_unhoisted_aux_work(
+    has_remaining_card_fills: bool,
+    has_mdei_pre: bool,
+    mdei_already_hoisted: bool,
+    has_read_bridges: bool,
+    standalone_prelude: bool,
+    has_writes: bool,
+    raw_ends_at_write: bool,
+) -> bool {
+    has_remaining_card_fills
+        || (has_mdei_pre && !mdei_already_hoisted)
+        || (has_read_bridges && !standalone_prelude)
+        || (has_writes && raw_ends_at_write)
 }
 
 /// Evaluates whether `input` could physically continue onto the same open
@@ -292,6 +383,16 @@ pub(crate) fn record_real_title_close() {
     STATS_REAL_TITLE_CLOSES.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Records real physical `ID3D12GraphicsCommandList::Close()` calls for
+/// non-`SegmentPool` prelude lists (such as the `pending.len() >= 6` parallel
+/// prelude path), keeping `real_physical_closes = real_title_closes + prelude_segments`.
+#[inline(always)]
+pub(crate) fn record_prelude_segments(count: u64) {
+    if count > 0 {
+        STATS_PRELUDE_SEGMENTS.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
 #[inline(always)]
 pub(crate) fn record_cont_break(reason: ContBreakReason) {
     STATS_CONT_BREAKS[reason as usize].fetch_add(1, Ordering::Relaxed);
@@ -354,6 +455,96 @@ pub(crate) fn record_prelude_segment(
     STATS_PASS_SUMMARIES.fetch_add(1, Ordering::Relaxed);
     STATS_PRELUDE_SEGMENTS.fetch_add(1, Ordering::Relaxed);
     Ok(cmd)
+}
+
+/// Acquires `count` pooled open segments under one `SEGMENT_POOL` lock, records
+/// and closes each segment off-lock in strict index order `0..count`, retires
+/// all successfully closed segments under one `SEGMENT_POOL` lock (with a
+/// `Drop` guard ensuring unclosed segments are dropped and closed segments are
+/// retired even on unwind), and then delivers each per-index result via `finish`.
+pub(crate) fn record_prelude_segments_batch(
+    device: &ID3D12Device,
+    alloc_kind: usize,
+    submission: u64,
+    count: usize,
+    logical_lists: u32,
+    mut record: impl FnMut(
+        usize,
+        &ID3D12GraphicsCommandList,
+        &ID3D12GraphicsCommandList7,
+        Option<&ID3D12GraphicsCommandList10>,
+    ),
+    mut finish: impl FnMut(usize, windows::core::Result<ID3D12CommandList>),
+) {
+    if count == 0 {
+        return;
+    }
+    let queue_kind = queue_kind_for_alloc(alloc_kind);
+    let scratch = BATCH_PRELUDE_SCRATCH
+        .try_with(|c| {
+            c.try_borrow_mut()
+                .map(|mut s| std::mem::replace(&mut *s, BatchPreludeScratch::new()))
+                .unwrap_or_else(|_| BatchPreludeScratch::new())
+        })
+        .unwrap_or_else(|_| BatchPreludeScratch::new());
+    let mut guard = BatchPreludeGuard { scratch, submission };
+    let s = &mut guard.scratch;
+    s.acquired.clear();
+    s.closed.clear();
+    s.outcomes.clear();
+    s.acquired.reserve(count);
+    s.closed.reserve(count);
+    s.outcomes.reserve(count);
+
+    let mut acquired_ok = 0u64;
+    let total_reused_qi = {
+        let mut pool = SEGMENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let before_qi = pool.stats().qi_elided;
+        for _ in 0..count {
+            let res = pool.acquire_open(device, queue_kind);
+            if res.is_ok() {
+                acquired_ok += 1;
+            }
+            s.acquired.push(res);
+        }
+        pool.stats().qi_elided.saturating_sub(before_qi)
+    };
+    if acquired_ok > 0 {
+        // Cached `list7` + `list10` eliminate 2 additional per-prelude `cast()` calls.
+        STATS_QI_ELIDED.fetch_add(
+            total_reused_qi.saturating_add(acquired_ok.saturating_mul(2)),
+            Ordering::Relaxed,
+        );
+    }
+
+    let logical = logical_lists.max(1);
+    for (idx, seg_res) in s.acquired.drain(..).enumerate() {
+        match seg_res {
+            Ok(mut seg) => {
+                record(idx, &seg.list, &seg.list7, seg.cached_list10());
+                seg.summary.logical_lists = logical;
+                seg.summary.split_reason = BatchSplitReason::EndOfFrame as u8;
+                // Close before retiring so a failed `Close()` never puts an unclosed
+                // segment into the retirement queue or idle pool.
+                match seg.close_into() {
+                    Ok(cmd) => {
+                        s.closed.push(seg);
+                        s.outcomes.push((idx, Ok(cmd)));
+                    }
+                    Err(e) => {
+                        // `seg` is unclosed; drop it without retiring.
+                        s.outcomes.push((idx, Err(e)));
+                    }
+                }
+            }
+            Err(e) => s.outcomes.push((idx, Err(e))),
+        }
+    }
+
+    s.retire_closed(submission);
+    for (idx, res) in s.outcomes.drain(..) {
+        finish(idx, res);
+    }
 }
 
 /// Resets the calling submit thread's flat [`PassSummary`] planner at the start
@@ -682,5 +873,31 @@ mod tests {
             classify_cont_step(Some(at_draw_cap), &base),
             ContDecision::Break { reason: ContBreakReason::Cap, next: Some(_) }
         ));
+    }
+
+    #[test]
+    fn has_unhoisted_aux_work_ignores_cleared_hoisted_empty_and_cpu_writes() {
+        // Clean list with no remaining aux work.
+        assert!(!has_unhoisted_aux_work(false, false, false, false, false, false, false));
+        // Already-hoisted MDEI, emitted read bridges, and CPU-only deferred writes do not break.
+        assert!(!has_unhoisted_aux_work(false, true, true, true, true, true, false));
+        // Each genuinely un-hoisted aux condition still breaks.
+        assert!(has_unhoisted_aux_work(true, false, false, false, false, false, false));
+        assert!(has_unhoisted_aux_work(false, true, false, false, false, false, false));
+        assert!(has_unhoisted_aux_work(false, false, false, true, false, false, false));
+        assert!(has_unhoisted_aux_work(false, false, false, false, false, true, true));
+    }
+
+    #[test]
+    fn record_prelude_segments_updates_real_physical_closes() {
+        let before = stats();
+        record_prelude_segments(0);
+        record_prelude_segments(7);
+        let after = stats();
+        assert!(after.prelude_segments >= before.prelude_segments + 7);
+        assert_eq!(
+            after.real_physical_closes,
+            after.real_title_closes.saturating_add(after.prelude_segments)
+        );
     }
 }
