@@ -120,12 +120,12 @@ fn parse_env_tile_heap_mb(val: Option<&str>) -> Option<u64> {
 const TIGHT_DXR_VRAM_MAX_BYTES: u64 = 8_704 << 20;
 const TIGHT_DXR_TILE_HEAP: u64 = 8 << 20;
 /// On tight `<= 8.5 GiB` GPUs:
-/// - DXR GPUs shrink `CardPinned` (max common slab `DECODE_SLAB = 2 MiB`) `16 -> 4 -> 2 MiB`
-///   (`cyc88-pin2m`: `Mem -205/-261 MiB`, `pinned 207->157 MB`, `urgent trims -53.5%`, `0` stalls),
-///   and `CardTilesFixed` (`POOL_CHUNK = 256 KiB`, `BLOCK_CHUNK = 64 KiB`) `4 -> 1 MiB`.
+/// - DXR GPUs keep `CardPinned` (max common slab `DECODE_SLAB = 2 MiB`) at `4 MiB` (shrunk from `16 MiB`;
+///   `2 MiB` doubled heap churn under `4K PortWatch` VRAM pressure: `26 / 1.3s -> 157 / 7.6s` in `sbd0`,
+///   `267 / 13.7s` in `base-r2`, `BNT-068`), and `CardTilesFixed` (`POOL_CHUNK = 256 KiB`, `BLOCK_CHUNK = 64 KiB`) `4 -> 1 MiB`.
 /// - Non-DXR GPUs (8 GB Pascal) shrink `CardPinned` `32 -> 4 MiB` (`cyc85-tv-nondxr`:
 ///   `pinned 4/256 -> 1/128 MB [99.2% packed]`, `Mem max -578 MiB`, `PM_G -13.6%`, `>=100ms -51.4%`).
-const TIGHT_DXR_PINNED_HEAP: u64 = 2 << 20;
+const TIGHT_DXR_PINNED_HEAP: u64 = 4 << 20;
 const TIGHT_NON_DXR_PINNED_HEAP: u64 = 4 << 20;
 const TIGHT_DXR_RT_TILE_HEAP: u64 = 1 << 20;
 
@@ -3315,7 +3315,7 @@ mod tests {
         assert!(!rtx_8g.ultra_low_vram);
         assert!(rtx_8g.tight_dxr_vram);
         assert_eq!(rtx_8g.card_heap_bytes, 16 << 20);
-        assert_eq!(rtx_8g.pinned_heap_bytes, 2 << 20);
+        assert_eq!(rtx_8g.pinned_heap_bytes, 4 << 20);
         assert_eq!(rtx_8g.geom_heap_bytes, 8 << 20);
         assert_eq!(rtx_8g.textiles_heap_bytes, 8 << 20);
         assert_eq!(rtx_8g.rt_tile_heap_bytes, 1 << 20);
@@ -3331,7 +3331,7 @@ mod tests {
                 rtx_8g.textiles_heap_bytes,
                 rtx_8g.fine_textiles_heap_bytes,
             ),
-            2 << 20
+            4 << 20
         );
         assert_eq!(
             heap_size_for_tier_v2(

@@ -4162,7 +4162,9 @@ pub(crate) mod shared_depth {
         twin_heaps: HashMap<u64, TwinBatch>,
         next_batch_id: u64,
         refused: std::collections::HashSet<usize>,
-        pre_layout_deferred: usize,
+        /// Unique addresses deferred before `poolheap::has_laid_out()` flips true.
+        /// Kept separate from `refused` so they rejoin `pending_addrs` once layout completes (`BNT-068`).
+        pre_layout_deferred: std::collections::HashSet<usize>,
     }
 
     /// Cap on individual shared-depth addresses committed during the brief
@@ -4313,6 +4315,7 @@ pub(crate) mod shared_depth {
                         }
                     }
                     st.refused.remove(&address);
+                    st.pre_layout_deferred.remove(&address);
                 }
             }
         }
@@ -4352,12 +4355,11 @@ pub(crate) mod shared_depth {
         // priorities are disabled (e.g. 3 GB Maxwell), allocating 146 MiB of
         // shadow-cache heaps before the 608 MiB hot RT alias pool shifts WDDM
         // placement and regresses steady-state FPS (~-8..-10%, -1.2..-1.6W).
-        if should_defer_before_layout(crate::poolheap::has_laid_out(), st.pre_layout_deferred) {
-            st.pre_layout_deferred += 1;
-            st.refused.insert(address);
-            let deferred = st.pre_layout_deferred;
+        if should_defer_before_layout(crate::poolheap::has_laid_out(), st.pre_layout_deferred.len()) {
+            let is_new = st.pre_layout_deferred.insert(address);
+            let deferred = st.pre_layout_deferred.len();
             let registered = st.by_addr.len();
-            if deferred == 1 || deferred == PRE_LAYOUT_COMMIT_LIMIT {
+            if is_new && (deferred == 1 || deferred == PRE_LAYOUT_COMMIT_LIMIT) {
                 tracing::info!(
                     address = format_args!("{address:#x}"),
                     deferred,
