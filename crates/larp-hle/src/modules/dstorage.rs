@@ -2911,33 +2911,13 @@ fn storage_opt_in(value: Option<&str>) -> bool {
     })
 }
 
-fn storage_default_on(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    })
-}
-
-fn barrier_prio_from_env(value: Option<&str>) -> bool {
-    storage_default_on(value)
-}
-
-fn barrier_prio_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = barrier_prio_from_env(std::env::var("LARP_DSTORAGE_BARRIER_PRIO").ok().as_deref());
-        if !on {
-            tracing::info!("dstorage: polled realtime barrier override disabled (LARP_DSTORAGE_BARRIER_PRIO=0)");
-        }
-        on
-    })
+#[inline(always)]
+const fn barrier_prio_enabled() -> bool {
+    true
 }
 
 fn shield_from_env(get: impl Fn(&str) -> Option<String>) -> bool {
-    storage_default_on(get("LARP_DSTORAGE_SHIELD").as_deref())
-        && get("LARP_DSTORAGE_PRIORITY").is_none()
+    get("LARP_DSTORAGE_PRIORITY").is_none()
         && !matches!(
             get("LARP_AUDIO_PRIORITY").as_deref().map(str::trim),
             Some("0" | "off")
@@ -2948,7 +2928,7 @@ fn shield_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = shield_from_env(|key| std::env::var(key).ok());
-        tracing::info!(on, "dstorage: primary reader priority shield (LARP_DSTORAGE_SHIELD)");
+        tracing::info!(on, "dstorage: primary reader priority shield");
         on
     })
 }
@@ -3665,16 +3645,11 @@ fn is_bulk_request(r: &Request) -> bool {
 
 /// Whether bulk DirectStorage workers temporarily boost to `THREAD_PRIORITY_NORMAL`
 /// while `>= BURST_BOOST_PENDING` reads back up during area loads.
-/// V3-2.7: disabled during active gameplay (`frame >= 180 && !holding_input()`) so
-/// bulk `libdeflate` workers never preempt recording threads (`LARP_DSTORAGE_BOOST=1`
-/// forces always-on, `=0` disables even during boot).
-fn burst_boost_mode() -> u8 {
-    static MODE: OnceLock<u8> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("LARP_DSTORAGE_BOOST").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "off" | "false" | "no") => 0,
-        Some("1" | "on" | "true" | "yes" | "always") => 2,
-        _ => 1, // boot/load-screen only (default)
-    })
+/// V3-2.7 / NS3-4.4: baked to mode `1` (boot/load-screen only; `LARP_DSTORAGE_BOOST`
+/// BurnIn(8.0) retired).
+#[inline(always)]
+const fn burst_boost_mode() -> u8 {
+    1
 }
 
 #[inline(always)]
@@ -11708,17 +11683,13 @@ mod queue_tests {
     #[test]
     fn first_poll_and_barrier_override_kill_switch_and_env_guards() {
         for off in ["0", "off", "FALSE", "no"] {
-            assert!(!barrier_prio_from_env(Some(off)));
             assert!(!storage_opt_in(Some(off)));
         }
-        assert!(barrier_prio_from_env(None));
-        assert!(barrier_prio_from_env(Some("1")));
         assert!(!storage_opt_in(None));
         assert!(storage_opt_in(Some("1")));
         assert!(storage_opt_in(Some("ON")));
 
         assert!(shield_from_env(|_| None));
-        assert!(!shield_from_env(|k| (k == "LARP_DSTORAGE_SHIELD").then(|| "0".into())));
         assert!(!shield_from_env(|k| (k == "LARP_DSTORAGE_PRIORITY").then(|| "normal".into())));
         assert!(!shield_from_env(|k| (k == "LARP_AUDIO_PRIORITY").then(|| "off".into())));
 

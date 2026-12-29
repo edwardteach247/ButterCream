@@ -21,7 +21,8 @@
 //! Also doubles the three retail 1.0.2.1 worker-thread object pools
 //! (`192`, `544`, and `224` bytes; prevents the `0x1FFFE` empty free-list
 //! `int3` assertion at `title+0x5248f91`), capped at `0x1FFF0`, with
-//! 10-second `used/peak/room` telemetry (`LARP_POOL_ROOM`, default ON;
+//! 10-second `used/peak/room` telemetry (worker-pool doubling baked ON;
+//! `LARP_POOL_ROOM` BurnIn(8.0) retired in NS3-4.4)
 //! offsets and pool hashes attributed to `46-ravana ab3d2b8c`).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -421,7 +422,6 @@ fn install_record_pools(blake3_hex: &str, base: usize) {
 
 /// Retail 1.0.2.1 executable BLAKE3 for the worker-thread object pool hooks.
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-const WORKER_POOL_ENV: &str = "LARP_POOL_ROOM";
 const WORKER_LOOKUP_RVA: usize = 0x50C_EF40;
 const WORKER_LOOKUP_PROLOGUE: [u8; 6] = [0x85, 0xD2, 0x74, 0x2A, 0x41, 0x89];
 /// Strict ceiling under the 17-bit `0x1FFFE` empty free-list sentinel.
@@ -440,7 +440,7 @@ struct WorkerPoolSpec {
     stride: u32,
 }
 
-/// Retail lock-free object pools doubled under `LARP_POOL_ROOM` (first 3 attributed to
+/// Retail lock-free object pools doubled unconditionally (first 3 attributed to
 /// `46-ravana ab3d2b8c`; 4th `0x77e92dfa` 48-byte pointer-set node pool fixes GH #12
 /// `0x80000003` at `title+0x3e42d40`, 18-bit index packing `<= 0x3_FFE0`, 0 fixed-size
 /// companion arrays).
@@ -457,12 +457,6 @@ static WORKER_GROWN: AtomicBool = AtomicBool::new(false);
 static WORKER_ASKED: [AtomicU32; WORKER_POOLS.len()] = [const { AtomicU32::new(0) }; WORKER_POOLS.len()];
 static WORKER_PEAKS: [AtomicU32; WORKER_POOLS.len()] = [const { AtomicU32::new(0) }; WORKER_POOLS.len()];
 static WORKER_TELEMETRY_STARTED: AtomicBool = AtomicBool::new(false);
-
-fn parse_pool_room_enabled(value: Option<&str>) -> bool {
-    !value.is_some_and(|raw| {
-        matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-    })
-}
 
 /// Doubles `asked`, capped at `WORKER_POOL_CAP`, without ever shrinking an
 /// already-larger requested capacity.
@@ -500,7 +494,7 @@ extern "system" fn hook_worker_pool_size(buckets: usize, count: u32, hash: u32, 
         stride = WORKER_POOLS[idx].stride,
         asked,
         room,
-        "poolfix: expanded worker-thread object pool ({WORKER_POOL_ENV})"
+        "poolfix: expanded worker-thread object pool"
     );
     room
 }
@@ -612,7 +606,7 @@ fn spawn_worker_pool_telemetry() {
                     give_back_drained = GIVE_BACK_GUARD.drained.load(Ordering::Relaxed),
                     give_back_dropped = GIVE_BACK_GUARD.dropped.load(Ordering::Relaxed),
                     give_back_peak_waiting = GIVE_BACK_GUARD.peak_waiting.load(Ordering::Relaxed),
-                    "poolfix: worker-thread object pools used/peak/room ({WORKER_POOL_ENV})"
+                    "poolfix: worker-thread object pools used/peak/room"
                 );
                 if ARENA4_ENABLED.load(Ordering::Acquire) {
                     if ARENA4_LAZY_ENABLED.load(Ordering::Acquire) {
@@ -652,20 +646,13 @@ fn install_worker_pools(blake3_hex: &str, base: usize) {
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
         return;
     }
-    let raw = std::env::var(WORKER_POOL_ENV).ok();
-    let enabled = parse_pool_room_enabled(raw.as_deref());
     WORKER_BASE.store(base, Ordering::Release);
-    if !enabled {
-        tracing::info!("poolfix: worker-thread pool growth disabled ({WORKER_POOL_ENV}=0/off); telemetry remains active");
-        spawn_worker_pool_telemetry();
-        return;
-    }
     let mut prologue = [0u8; WORKER_LOOKUP_PROLOGUE.len()];
     if !read_process_bytes(base.wrapping_add(WORKER_LOOKUP_RVA), &mut prologue)
         || prologue != WORKER_LOOKUP_PROLOGUE
     {
         tracing::warn!(
-            "poolfix: worker pool lookup at title+{WORKER_LOOKUP_RVA:#x} bytes mismatch; left stock ({WORKER_POOL_ENV})"
+            "poolfix: worker pool lookup at title+{WORKER_LOOKUP_RVA:#x} bytes mismatch; left stock"
         );
         spawn_worker_pool_telemetry();
         return;
@@ -679,7 +666,7 @@ fn install_worker_pools(blake3_hex: &str, base: usize) {
             tracing::warn!(
                 hash = format_args!("{:#010x}", spec.hash),
                 rva = format_args!("{:#x}", spec.mov_r8d_rva),
-                "poolfix: worker pool mov r8d hash mismatch; left all {total_pools} pools stock ({WORKER_POOL_ENV})"
+                "poolfix: worker pool mov r8d hash mismatch; left all {total_pools} pools stock"
             );
             spawn_worker_pool_telemetry();
             return;
@@ -692,7 +679,7 @@ fn install_worker_pools(blake3_hex: &str, base: usize) {
             tracing::warn!(
                 hash = format_args!("{:#010x}", spec.hash),
                 rva = format_args!("{:#x}", spec.call_rva),
-                "poolfix: worker pool call site mismatch; left all {total_pools} pools stock ({WORKER_POOL_ENV})"
+                "poolfix: worker pool call site mismatch; left all {total_pools} pools stock"
             );
             spawn_worker_pool_telemetry();
             return;
@@ -1547,13 +1534,6 @@ mod tests {
 
     #[test]
     fn worker_pool_sizing_and_call_encoding() {
-        assert!(parse_pool_room_enabled(None));
-        assert!(parse_pool_room_enabled(Some("")));
-        assert!(parse_pool_room_enabled(Some("1")));
-        assert!(parse_pool_room_enabled(Some("on")));
-        for off in ["0", "off", "FALSE", " no "] {
-            assert!(!parse_pool_room_enabled(Some(off)), "{off:?}");
-        }
         assert_eq!(worker_pool_target(0), 0);
         assert_eq!(worker_pool_target(1), 2);
         assert_eq!(worker_pool_target(20_000), 40_000);
