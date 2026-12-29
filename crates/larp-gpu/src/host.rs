@@ -10091,6 +10091,10 @@ pub(crate) struct HostList {
     /// Per-list active shader stage mask (`crate::barriers::STAGE_*`), initialized
     /// to `STAGE_ALL` on creation & reset so barriers never under-sync prior lists.
     stage_state: std::sync::atomic::AtomicU8,
+    /// True once any non-compute GPU command (draw, clear, copy, resolve, RT/DSV/resolve
+    /// use, query, plane pass, or all-stage/foreign pass) ran on this recording.
+    /// Packed into the 3-byte padding gap before `cs_epoch` (0B `HostList` growth).
+    has_non_compute_work: std::sync::atomic::AtomicBool,
     /// Per-list barrier stage epochs & per-resource tracker for Phase 15B
     /// (`LARP_EXACT_BARRIER_SYNC=1`).
     cs_epoch: std::sync::atomic::AtomicU32,
@@ -20582,6 +20586,7 @@ impl Host {
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
                 stage_state: std::sync::atomic::AtomicU8::new(crate::barriers::STAGE_ALL),
+                has_non_compute_work: std::sync::atomic::AtomicBool::new(false),
                 cs_epoch: std::sync::atomic::AtomicU32::new(0),
                 gfx_read_epoch: std::sync::atomic::AtomicU32::new(0),
                 gfx_uav_epoch: std::sync::atomic::AtomicU32::new(0),
@@ -30552,7 +30557,9 @@ impl Host {
                 }
                 if let Some(all_batches) = vb_batches.as_deref_mut() {
                     let batches = std::mem::take(&mut all_batches[next_vb]);
-                    if !batches.is_empty() {
+                    if !batches.is_empty()
+                        && crate::barriers::batches_have_effective_barriers(&batches)
+                    {
                         cont_prev = None;
                         queue_barriers(prelude, batches);
                     }
@@ -30884,7 +30891,9 @@ impl Host {
             }
             if let Some(all_batches) = vb_batches.as_deref_mut() {
                 let batches = std::mem::take(&mut all_batches[next_vb]);
-                if !batches.is_empty() {
+                if !batches.is_empty()
+                    && crate::barriers::batches_have_effective_barriers(&batches)
+                {
                     queue_barriers(prelude, batches);
                 }
             }
@@ -33014,6 +33023,7 @@ impl HostList {
         }
         *self.gpu_work.get_mut() = GPU_EMPTY;
         *self.stage_state.get_mut() = crate::barriers::STAGE_ALL;
+        *self.has_non_compute_work.get_mut() = false;
         *self.cs_epoch.get_mut() = 0;
         *self.gfx_read_epoch.get_mut() = 0;
         *self.gfx_uav_epoch.get_mut() = 0;
@@ -33190,6 +33200,27 @@ impl HostList {
     #[inline]
     pub(crate) fn is_compute_list(&self) -> bool {
         self.alloc_kind == crate::allocators::COMPUTE
+    }
+
+    /// True when this list recorded at least one compute dispatch (`cs_epoch > 0`)
+    /// and zero graphics draws, RT/DSV/resolve uses, clears, copies, queries, plane
+    /// passes, all-stage/foreign passes, RT boundaries, queue jobs, hudless snapshots,
+    /// or readbacks. Independent of `alloc_kind` so pure-compute `DIRECT` lists are
+    /// accurately classified as `PassKind::ComputePass` in `RenderGraphDag`, while
+    /// `plan_submission_async_overlap` still fail-closes on `DirectListType`.
+    #[inline]
+    pub(crate) fn is_pure_compute_work(&self) -> bool {
+        self.cs_epoch.load(Ordering::Relaxed) > 0
+            && !self.has_non_compute_work.load(Ordering::Relaxed)
+            && self.gfx_read_epoch.load(Ordering::Relaxed) == 0
+            && self.gfx_uav_epoch.load(Ordering::Relaxed) == 0
+            && self.all_stages_gen.load(Ordering::Relaxed) == 1
+            && !self.rt_read.load(Ordering::Relaxed)
+            && !self.rt_write.load(Ordering::Relaxed)
+            && !self.has_rt_boundary.load(Ordering::Relaxed)
+            && !self.has_queue_job.load(Ordering::Relaxed)
+            && self.hudless.load(Ordering::Relaxed) == 0
+            && !self.has_any_backs()
     }
 
     /// Marks that an Intel Arc mesh pipeline is active on this list (`crate::mesh_rest`).
@@ -33512,6 +33543,7 @@ impl HostList {
         }
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
         self.stage_state.store(crate::barriers::STAGE_ALL, Ordering::Relaxed);
+        self.has_non_compute_work.store(false, Ordering::Relaxed);
         self.cs_epoch.store(0, Ordering::Relaxed);
         self.gfx_read_epoch.store(0, Ordering::Relaxed);
         self.gfx_uav_epoch.store(0, Ordering::Relaxed);
@@ -33735,6 +33767,10 @@ impl HostList {
         }
         if write && copy.vrs_watched() {
             copy.bump_write_epoch();
+        }
+        const GFX_ONLY_USE_STATES: u32 = 0x4 | 0x10 | 0x20 | 0x1000 | 0x2000;
+        if (wanted & GFX_ONLY_USE_STATES) != 0 {
+            self.has_non_compute_work.store(true, Ordering::Relaxed);
         }
         self.note_gpu_commands(|| !write);
         let key = std::sync::Arc::as_ptr(copy) as usize;
@@ -35293,12 +35329,14 @@ impl HostList {
 
     #[inline(always)]
     pub(crate) fn mark_gpu_clear_work(&self) {
+        self.has_non_compute_work.store(true, Ordering::Relaxed);
         self.clear_last_global_barrier();
         self.note_gpu_commands(|| false);
     }
 
     #[inline(always)]
     pub(crate) fn mark_gpu_work(&self) {
+        self.has_non_compute_work.store(true, Ordering::Relaxed);
         self.taint_non_rt_pending_discards_if_active();
         self.clear_last_global_barrier();
         self.note_gpu_commands(|| false);
@@ -35327,6 +35365,7 @@ impl HostList {
     /// once instead of 3x per draw / indirect draw.
     #[inline(always)]
     pub(crate) fn note_draw_work(&self, writes_uav: bool) {
+        self.has_non_compute_work.store(true, Ordering::Relaxed);
         self.ensure_live_stamp();
         self.taint_non_rt_pending_discards_if_active();
         self.clear_last_global_barrier();
@@ -35370,6 +35409,7 @@ impl HostList {
 
     #[inline(always)]
     pub(crate) fn note_gfx_stage(&self, writes_uav: bool) {
+        self.has_non_compute_work.store(true, Ordering::Relaxed);
         self.clear_last_global_barrier();
         let next_read = self.gfx_read_epoch.load(Ordering::Relaxed).wrapping_add(1);
         self.gfx_read_epoch.store(next_read, Ordering::Relaxed);
@@ -35386,6 +35426,7 @@ impl HostList {
 
     #[inline(always)]
     pub(crate) fn note_all_stages(&self) {
+        self.has_non_compute_work.store(true, Ordering::Relaxed);
         self.clear_last_global_barrier();
         self.stage_state.store(crate::barriers::STAGE_ALL, Ordering::Relaxed);
         let next_gen = self.all_stages_gen.load(Ordering::Relaxed).wrapping_add(1);
@@ -35447,6 +35488,7 @@ impl HostList {
     }
 
     pub(crate) fn invalidate_twin_contents(&self) {
+        self.has_non_compute_work.store(true, Ordering::Relaxed);
         if self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED {
             self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
         }
@@ -40692,7 +40734,6 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
                                 (windows::core::HRESULT(0), 1)
                             } else {
                                 // FN2-DSP.1 Mode C: pre-Present gate right before acquiring graphics queue & Present().
-                                crate::framecap::pace_loading();
                                 crate::frame::cadence_engine::pre_present_gate();
                                 let _screen = crate::dlssfg::screen();
                                 let _qlock = lock_graphics_queue();
@@ -43012,7 +43053,6 @@ impl Host {
                 if streamline || xefg_live {
                     crate::framecap::pace(true, true);
                 } else {
-                    crate::framecap::pace_loading();
                     crate::frame::cadence_engine::pre_present_gate();
                 }
                 if xefg_live {
@@ -46894,12 +46934,16 @@ impl Host {
         if ctx.is_graphics {
             let mut has_compute = false;
             let mut has_direct = false;
+            let mut has_direct_compute_only = false;
             let mut has_rt_job_back = false;
             for r in runs {
                 if r.is_compute_list() {
                     has_compute = true;
                 } else {
                     has_direct = true;
+                    if !has_direct_compute_only && r.is_pure_compute_work() {
+                        has_direct_compute_only = true;
+                    }
                 }
                 if r.has_rt_boundary.load(Ordering::Relaxed)
                     || r.has_queue_job.load(Ordering::Relaxed)
@@ -46913,7 +46957,7 @@ impl Host {
             }
             if let Some(reason) = crate::barriers::graph::classify_graphics_early_fallback(
                 runs.len(),
-                has_compute,
+                has_compute || has_direct_compute_only,
                 has_direct,
                 has_rt_job_back,
             ) {
@@ -47110,6 +47154,7 @@ impl Host {
                 sync_after,
                 has_discard,
                 is_compute_list: run_meta[idx].is_compute_list,
+                is_pure_compute: r.is_pure_compute_work(),
                 has_gpu_work: run_meta[idx].has_gpu_commands,
                 textures,
                 buffers,

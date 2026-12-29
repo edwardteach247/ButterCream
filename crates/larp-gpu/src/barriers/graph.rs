@@ -3017,15 +3017,22 @@ fn apply_split_hoists_with(
 }
 
 /// Conservative check returning `false` only when `batch` is guaranteed to emit
-/// zero D3D12 `Barrier()` calls (empty, or with `graph_on`, zero globals and only
-/// pure non-split RAR buffer/texture entries that [`optimize_batch_for_opts`] drops).
+/// zero D3D12 `Barrier()` calls (empty, or with `graph_on`, only `SYNC_NONE`
+/// globals that [`optimize_globals_inner`] drops and pure non-split RAR
+/// buffer/texture entries that [`optimize_batch_for_opts`] drops).
 #[inline]
 fn batch_has_effective_barriers(batch: &Batch, graph_on: bool) -> bool {
-    if !batch.globals.is_empty() {
-        return true;
-    }
     if !graph_on {
-        return !batch.buffers.is_empty() || !batch.textures.is_empty();
+        return !batch.globals.is_empty()
+            || !batch.buffers.is_empty()
+            || !batch.textures.is_empty();
+    }
+    if batch
+        .globals
+        .iter()
+        .any(|g| g.sync[0] != SYNC_NONE && g.sync[1] != SYNC_NONE)
+    {
+        return true;
     }
     if batch.buffers.iter().any(|b| {
         has_split(b.sync)
@@ -3065,6 +3072,9 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
         rs.clear_merged();
         for batch in batches {
             if !batch_has_effective_barriers(batch, true) {
+                if !batch.globals.is_empty() {
+                    count(C_GLOBALS_MERGED, batch.globals.len() as u64);
+                }
                 if !batch.buffers.is_empty() {
                     count(C_BUFFERS_RAR, batch.buffers.len() as u64);
                 }
@@ -5048,6 +5058,9 @@ pub(crate) struct RunSnapshot {
     pub(crate) sync_after: u32,
     pub(crate) has_discard: bool,
     pub(crate) is_compute_list: bool,
+    /// True when a `HostList` recorded compute dispatches and zero non-compute ops
+    /// (independent of `is_compute_list` / command-list queue type).
+    pub(crate) is_pure_compute: bool,
     pub(crate) has_gpu_work: bool,
     pub(crate) textures: Vec<(*mut core::ffi::c_void, [u32; 6], bool, bool)>,
     pub(crate) buffers: Vec<RunBufferAccessSnap>,
@@ -5292,7 +5305,11 @@ pub(crate) fn build_dag_from_run_snapshots(
                 kind,
             });
         }
-        let kind = if snap.is_compute_list && snap.has_gpu_work && !snap.has_discard {
+        let kind = if (snap.is_compute_list || snap.is_pure_compute)
+            && snap.has_gpu_work
+            && !snap.has_discard
+            && (snap.sync_after & (SPLIT_GFX_ONLY_AFTER | SYNC_RAYTRACING)) == 0
+        {
             PassKind::ComputePass
         } else if snap.has_discard && snap.sync_after == 0 {
             PassKind::BarrierPass
@@ -10916,6 +10933,7 @@ mod tests {
                 sync_after: SYNC_COMPUTE_SHADING,
                 has_discard: false,
                 is_compute_list: true,
+                is_pure_compute: true,
                 has_gpu_work: true,
                 textures: Vec::new(),
                 buffers: vec![RunBufferAccessSnap {
@@ -10929,6 +10947,7 @@ mod tests {
                 sync_after: SYNC_BUILD_RTAS,
                 has_discard: false,
                 is_compute_list: true,
+                is_pure_compute: true,
                 has_gpu_work: true,
                 textures: Vec::new(),
                 buffers: vec![RunBufferAccessSnap {
@@ -11521,5 +11540,106 @@ mod tests {
             classify_graphics_early_fallback(4, false, true, true),
             Some(AsyncFallbackReason::NoComputePasses)
         );
+    }
+
+    #[test]
+    fn batch_has_effective_barriers_filters_sync_none_globals() {
+        let none_before = Global { sync: [SYNC_NONE, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] };
+        let none_after = Global { sync: [SYNC_ALL, SYNC_NONE], access: [ACCESS_COMMON, ACCESS_COMMON] };
+        let only_none = Batch::new(&[none_before, none_after], &[], &[]);
+        assert!(!batch_has_effective_barriers(&only_none, true));
+        assert!(batch_has_effective_barriers(&only_none, false));
+        let with_full = Batch::new(&[none_before, FULL], &[], &[]);
+        assert!(batch_has_effective_barriers(&with_full, true));
+    }
+
+    #[test]
+    fn direct_pure_compute_snapshot_classifies_compute_but_fail_closes_direct_list_type() {
+        let span_of = |raw: *mut core::ffi::c_void| {
+            Some((7, raw as usize as u64, raw as usize as u64 + 256))
+        };
+        let direct_meta = AsyncSubmitRunMeta {
+            is_compute_list: false,
+            has_rt_boundary: false,
+            has_queue_job: false,
+            has_backs: false,
+            has_discard: false,
+            has_gpu_commands: true,
+            is_barrier_only: false,
+        };
+        let ctx = AsyncSubmitContext {
+            late: true,
+            own: false,
+            is_graphics: true,
+            one_queue: false,
+            compute_queue_enabled: true,
+            has_virtual_barriers: false,
+        };
+        let snaps = [
+            RunSnapshot {
+                is_compute_list: false,
+                is_pure_compute: true,
+                has_gpu_work: true,
+                sync_after: SYNC_COMPUTE_SHADING,
+                buffers: vec![RunBufferAccessSnap {
+                    raw: 0x300 as *mut core::ffi::c_void,
+                    offset: 0,
+                    size: 64,
+                    readonly: false,
+                }],
+                ..Default::default()
+            },
+            RunSnapshot {
+                is_compute_list: false,
+                is_pure_compute: true,
+                has_gpu_work: true,
+                sync_after: 0,
+                buffers: vec![RunBufferAccessSnap {
+                    raw: 0x500 as *mut core::ffi::c_void,
+                    offset: 0,
+                    size: 64,
+                    readonly: false,
+                }],
+                ..Default::default()
+            },
+        ];
+        let dag = build_dag_from_run_snapshots(&snaps, &span_of);
+        assert_eq!(dag.passes[0].kind, PassKind::ComputePass);
+        assert_eq!(dag.passes[1].kind, PassKind::ComputePass);
+        assert_eq!(dag.passes[0].list_kind, 1);
+        assert_eq!(dag.passes[1].list_kind, 1);
+        let dec = plan_submission_async_overlap_with(ctx, &dag, &[direct_meta, direct_meta], 2, false);
+        assert!(!dec.route_submission_to_compute);
+        assert_eq!(dec.routed_async, 0);
+        assert_eq!(dec.fallback_reasons, vec![AsyncFallbackReason::DirectListType]);
+
+        // Graphics/raytracing sync or discard must stay out of ComputePass.
+        let non_cmp = [
+            RunSnapshot {
+                is_compute_list: false,
+                is_pure_compute: true,
+                has_gpu_work: true,
+                sync_after: SYNC_RENDER_TARGET,
+                ..Default::default()
+            },
+            RunSnapshot {
+                is_compute_list: false,
+                is_pure_compute: true,
+                has_gpu_work: true,
+                sync_after: SYNC_RAYTRACING,
+                ..Default::default()
+            },
+            RunSnapshot {
+                is_compute_list: false,
+                is_pure_compute: true,
+                has_gpu_work: true,
+                has_discard: true,
+                ..Default::default()
+            },
+        ];
+        let non_cmp_dag = build_dag_from_run_snapshots(&non_cmp, &span_of);
+        assert_ne!(non_cmp_dag.passes[0].kind, PassKind::ComputePass);
+        assert_ne!(non_cmp_dag.passes[1].kind, PassKind::ComputePass);
+        assert_ne!(non_cmp_dag.passes[2].kind, PassKind::ComputePass);
     }
 }

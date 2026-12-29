@@ -4960,7 +4960,7 @@ const fn should_use_fast_buf_path(
     has_list: bool,
     has_virtual_held: bool,
 ) -> bool {
-    fast_buf_group && (has_list || has_virtual_held)
+    fast_buf_group & (has_list | has_virtual_held)
 }
 
 #[inline]
@@ -5874,12 +5874,17 @@ fn read_into_with_full_impl(
         let fast_buf_group = (bflags & (BF_SCOPED_BUFFER | BF_SCOPED_MULTI | BF_WAR_NO_ACCESS))
             == (BF_SCOPED_BUFFER | BF_SCOPED_MULTI);
         #[cfg(not(feature = "diagnostics"))]
-        if count == 1
-            && groups[0].kind == GROUP_BUFFER
-            && groups[0].count == 1
-            && !groups[0].records.is_null()
-            && should_use_fast_buf_path(fast_buf_group, list.is_some(), virtual_held.is_some())
-        {
+        let single_fast = if count == 1 {
+            let g0 = &groups[0];
+            (g0.kind == GROUP_BUFFER)
+                & (g0.count == 1)
+                & !g0.records.is_null()
+                & should_use_fast_buf_path(fast_buf_group, list.is_some(), virtual_held.is_some())
+        } else {
+            false
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        if single_fast {
             let _zb = larp_tracy::zone_fine!("barrier: read_buf");
             let t_g = sub_ns.as_ref().map(|_| std::time::Instant::now());
             // SAFETY: validated single-record buffer group.
