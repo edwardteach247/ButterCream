@@ -3146,6 +3146,26 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
     }
 }
 
+/// Tracks whether `menumouse` is currently holding `UiMode::Map` RMB orbit/tilt state.
+static MAP_TURN_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Converts a `menumouse::Turn` (heading delta degrees + tilt `-1..=1`, down positive)
+/// into GameInput right-stick deflection `(rx, ry)` clearing the map's ~0.24 deadzone.
+fn map_turn_to_stick(turn: super::menumouse::Turn) -> (f32, f32) {
+    let rx = if turn.degrees.is_finite() && turn.degrees.abs() > 1e-4 {
+        let norm = (-turn.degrees / 8.0).clamp(-1.0, 1.0);
+        norm.signum() * (0.28 + 0.72 * norm.abs())
+    } else {
+        0.0
+    };
+    let ry = if turn.tilt.is_finite() && turn.tilt != 0.0 {
+        (-turn.tilt).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    (rx, ry)
+}
+
 /// World-map mouse routing (`30-port-gellhorn fc1aacad`): only genuine mouse
 /// input (raw input motion, button press/release, or wheel) releases cursor
 /// capture on the world map, so a controller player opening the map never sees
@@ -3390,7 +3410,35 @@ pub fn handle_window_message(
         }
         if route.to_map {
             if !CAPTURED.load(Ordering::Relaxed) {
-                crate::mapmouse::on_message(generation, hwnd, message, wparam, lparam);
+                // Track RMB drag-to-turn/tilt via `menumouse` (`109-jf b5f1497`) on the
+                // non-native `mouse::pad()` path so a right-drag orbits/tilts the map while
+                // a non-drag right-click still emits `B` on release. When `larp-native` is
+                // active, leave RMB directly to `mapmouse` so back-clicks are never swallowed.
+                let mut skip_mapmouse = false;
+                if !crate::native::enabled() {
+                    MAP_TURN_ACTIVE.store(true, Ordering::Relaxed);
+                    if matches!(message, wm::WM_RBUTTONDOWN | wm::WM_RBUTTONUP) {
+                        skip_mapmouse = super::menumouse::window_message(
+                            super::menumouse::UiMode::Map,
+                            hwnd,
+                            message,
+                            wparam,
+                            lparam,
+                        );
+                    } else if message == wm::WM_MOUSEMOVE {
+                        let _ = super::menumouse::window_message(
+                            super::menumouse::UiMode::Map,
+                            hwnd,
+                            message,
+                            wparam,
+                            lparam,
+                        );
+                        skip_mapmouse = (wparam & 0x0002) != 0;
+                    }
+                }
+                if !skip_mapmouse {
+                    crate::mapmouse::on_message(generation, hwnd, message, wparam, lparam);
+                }
             }
             return false;
         }
@@ -3410,6 +3458,15 @@ pub fn handle_window_message(
     // Non-map UI menu mouse (`01-vodka` `menumouse`): click/wheel navigation on pause/shop/frontend
     // menus, strictly excluded from world map (`crate::mapmouse`) and F10 menu.
     if map_generation.is_none() && !REBIND_CAPTURING.load(Ordering::Relaxed) {
+        if MAP_TURN_ACTIVE.load(Ordering::Relaxed) && MAP_TURN_ACTIVE.swap(false, Ordering::Relaxed) {
+            let _ = super::menumouse::window_message(
+                super::menumouse::UiMode::None,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+            );
+        }
         let ui_mode = super::menumouse::current_mode();
         if ui_mode == super::menumouse::UiMode::Menu {
             if CAPTURED.load(Ordering::Relaxed) {
@@ -5318,9 +5375,29 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         right_trigger = 1.0;
     }
 
-    // Non-map menu mouse (`01-vodka` `menumouse`): merge click/wheel pad buttons on pause/shop menus.
+    // Non-map menu mouse (`01-vodka` `menumouse`) and world-map RMB orbit/tilt (`109-jf b5f1497`):
+    // merge click/wheel pad buttons on pause/shop menus, and right-drag turn/tilt (plus non-drag
+    // right-click B) on the world map.
     let ui_mode = super::menumouse::current_mode();
-    if ui_mode == super::menumouse::UiMode::Menu {
+    let active_ui_mode = if map_open && !crate::native::enabled() {
+        MAP_TURN_ACTIVE.store(true, Ordering::Relaxed);
+        super::menumouse::UiMode::Map
+    } else {
+        if MAP_TURN_ACTIVE.load(Ordering::Relaxed) && MAP_TURN_ACTIVE.swap(false, Ordering::Relaxed) {
+            let _ = super::menumouse::window_message(
+                super::menumouse::UiMode::None,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+            );
+        }
+        ui_mode
+    };
+    let map_turn = if matches!(
+        active_ui_mode,
+        super::menumouse::UiMode::Menu | super::menumouse::UiMode::Map
+    ) {
         #[cfg(windows)]
         let held_vk_bits = {
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
@@ -5335,11 +5412,18 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         };
         #[cfg(not(windows))]
         let held_vk_bits = 0u32;
-        let mp = super::menumouse::pad(ui_mode, held_vk_bits);
+        let mp = super::menumouse::pad(active_ui_mode, held_vk_bits);
         buttons |= mp.buttons;
         left_trigger = left_trigger.max(mp.left_trigger);
         right_trigger = right_trigger.max(mp.right_trigger);
-    }
+        if active_ui_mode == super::menumouse::UiMode::Map {
+            map_turn_to_stick(super::menumouse::take_turn())
+        } else {
+            (0.0, 0.0)
+        }
+    } else {
+        (0.0, 0.0)
+    };
 
     let (dx_i, dy_i) = take_raw_motion();
     let dx = dx_i as f32;
@@ -5361,7 +5445,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
     // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, minigames,
     // and while holding `right_stick_mouse` (Alt) it stays here.
-    let (mut rx, mut ry) = if minigame_active {
+    let (mut rx, mut ry) = if map_open && map_turn != (0.0, 0.0) {
+        map_turn
+    } else if minigame_active {
         let mut pos = DRAG_RS.lock().unwrap_or_else(|e| e.into_inner());
         let cur = pos.unwrap_or((0.0, 0.0));
         let next = drag_step(cur, dx, dy, DRAG_RANGE_COUNTS / sens.sqrt(), invert_y);
@@ -5970,6 +6056,22 @@ mod tests {
         let mut latch = RadioLatchState::Idle;
         assert!(!advance_radio_latch(&mut latch, true, true, switch_key_held(&b, &[right], 0)));
         assert!(!advance_radio_latch(&mut latch, true, true, false));
+    }
+
+    #[test]
+    fn map_turn_to_stick_clears_deadzone_and_preserves_sign() {
+        assert_eq!(map_turn_to_stick(super::super::menumouse::Turn::default()), (0.0, 0.0));
+        // Dragging right produces negative degrees -> positive right_x above ~0.24 deadzone.
+        let (rx_r, ry_r) = map_turn_to_stick(super::super::menumouse::Turn { degrees: -4.0, tilt: 0.0 });
+        assert!(rx_r > 0.6 && rx_r < 0.7 && ry_r == 0.0, "got ({rx_r}, {ry_r})");
+        // Dragging left -> negative right_x.
+        let (rx_l, _) = map_turn_to_stick(super::super::menumouse::Turn { degrees: 20.0, tilt: 0.0 });
+        assert_eq!(rx_l, -1.0);
+        // Tilt down (+1.0 title convention) -> negative GameInput right_y (-1.0); up -> +1.0.
+        assert_eq!(map_turn_to_stick(super::super::menumouse::Turn { degrees: 0.0, tilt: 1.0 }), (0.0, -1.0));
+        assert_eq!(map_turn_to_stick(super::super::menumouse::Turn { degrees: 0.0, tilt: -1.0 }), (0.0, 1.0));
+        // Non-finite values fail closed to 0.0.
+        assert_eq!(map_turn_to_stick(super::super::menumouse::Turn { degrees: f32::NAN, tilt: f32::INFINITY }), (0.0, 0.0));
     }
 
     #[cfg(windows)]

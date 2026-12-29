@@ -82,6 +82,7 @@ pub fn install(hash: &str, base: usize) {
             crate::prompt_rebind::install(base);
             crate::photo::install(base);
             crate::wheel_keys::install(base);
+            crate::nitrous::install(base);
         }
         Err(e) => tracing::warn!(error = %e, "native input: input update not hooked; off"),
     }
@@ -375,6 +376,7 @@ unsafe extern "C" fn input_update(_regs: *mut larp_loader::callhook::Regs) {
         crate::wheel_keys::step();
         crate::wardrobe::step();
         feed_wheel();
+        feed_glide();
         feed_axes();
         feed_lean();
         feed_shop_tabs();
@@ -576,6 +578,20 @@ const MOVE_X: u32 = 0x2000;
 const MOVE_Y: u32 = 0x2001;
 static MOVE_STATE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
+/// How far each movement key is down (up, down, left, right; 0 or 1, or an analog keyboard's travel), and whether that
+/// is an analog keyboard's.
+fn movement_keys(front: bool) -> ([f32; 4], bool) {
+    // SAFETY: plain queries.
+    let held = |vk: u32| front && !crate::vehicle_menu::took(vk) && unsafe { GetAsyncKeyState(vk as i32) } < 0;
+    // LAB (issue #26): an analog keyboard's travel on the movement keys; false unless the LAB setting is on.
+    let analog = front && crate::analog_sdk::available();
+    let key = |vk: u32| {
+        let pressed = f32::from(u8::from(held(vk)));
+        if analog && !crate::vehicle_menu::took(vk) { crate::analog_sdk::travel(vk).unwrap_or(pressed) } else { pressed }
+    };
+    (native_live::read(|live| [0, 1, 2, 3].map(|n| live.moves[n].iter().map(|&vk| key(vk)).fold(0.0, f32::max))), analog)
+}
+
 /// Each frame: the movement keys as the stick, x = right - left, y = down - up
 /// (this game's stick Y is + down: W as +1 walked backwards),
 /// sent through the KBM device's set-source as analog values (flags 3), while
@@ -585,15 +601,7 @@ fn feed_movement() {
     // SAFETY: the game's own function at its address in this build.
     let set: extern "win64" fn(usize, *mut f32, u32, *const u32, f32) = unsafe { std::mem::transmute(base + KBM_SET_SOURCE) };
     let front = our_window_in_front();
-    // SAFETY: plain queries.
-    let held = |vk: u32| front && !crate::vehicle_menu::took(vk) && unsafe { GetAsyncKeyState(vk as i32) } < 0;
-    // LAB (issue #26): an analog keyboard's travel on the movement keys; false unless the LAB setting is on.
-    let analog = front && crate::analog_sdk::available();
-    let key = |vk: u32| {
-        let pressed = f32::from(u8::from(held(vk)));
-        if analog && !crate::vehicle_menu::took(vk) { crate::analog_sdk::travel(vk).unwrap_or(pressed) } else { pressed }
-    };
-    let [up, down, left, right] = native_live::read(|live| [0, 1, 2, 3].map(|n| live.moves[n].iter().map(|&vk| key(vk)).fold(0.0, f32::max)));
+    let ([up, down, left, right], analog) = movement_keys(front);
     larp_hle::native::set_analog_movement(analog.then_some([up, down, left, right]));
     let mut values = [right - left, down - up];
     // On a shop's camera screen W / S are the D-pad's up / down by default (`ShopListUp` / `ShopListDown`,
@@ -711,6 +719,68 @@ fn feed_dial(counts: Option<(i32, i32)>) {
     }
 }
 
+/// Left sticks that want an angle, X and Y of each: the movement keys move them ([`crate::native_glide`]). On sources of
+/// their own: the snap gun's are on all the time on foot (live), beside the walk, which must not glide.
+/// The first pair is the snap gun's; the others (the hotwire's left ring, prying) are on in their minigames only.
+fn glide_axes() -> &'static [u32; 6] {
+    static A: OnceLock<[u32; 6]> = OnceLock::new();
+    A.get_or_init(|| {
+        [
+            "INPUT_SNAPGUN_LR",
+            "INPUT_SNAPGUN_UD",
+            "INPUT_LOCKPICK_LEFT_LR",
+            "INPUT_LOCKPICK_LEFT_UD",
+            "INPUT_MINIGAME_ROTATE_LEFT_STICK_X",
+            "INPUT_MINIGAME_ROTATE_LEFT_STICK_Y",
+        ]
+        .map(action_hash)
+    })
+}
+
+/// Per pair: whether it is on (from the mapping scan), and the stick fed to it.
+static GLIDE_ACTIVE: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+static GLIDE_FED: [[AtomicU32; 2]; 3] = [const { [const { AtomicU32::new(0) }; 2] }; 3];
+/// The walk is on beside them (from the mapping scan).
+static GLIDE_WALK: AtomicBool = AtomicBool::new(false);
+
+/// Each frame, before [`feed_axes`].
+fn feed_glide() {
+    use crate::native_glide::Glide;
+    static GLIDES: std::sync::Mutex<([Glide; 3], bool)> = std::sync::Mutex::new(([const { Glide::new() }; 3], false));
+    let mut state = GLIDES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (glides, walked) = &mut *state;
+    let front = our_window_in_front();
+    let ([up, down, left, right], analog) = movement_keys(front);
+    let keys = [right - left, down - up];
+    // A controller's left stick, with no key held, has it back.
+    let pad = keys == [0.0; 2] && larp_hle::native::pad_sticks()[..2].iter().any(|&v| v != 0.0);
+    // The walk going off or on: what the keys did in it is no start for a minigame.
+    let walk = GLIDE_WALK.load(Ordering::Relaxed);
+    let turned = std::mem::replace(walked, walk) != walk;
+    let now = std::time::Instant::now();
+    for (n, glide) in glides.iter_mut().enumerate() {
+        let value = if !front || pad || turned || !GLIDE_ACTIVE[n].load(Ordering::Relaxed) {
+            glide.reset();
+            [0.0; 2]
+        } else if analog {
+            // An analog keyboard is a stick already.
+            glide.reset();
+            keys
+        } else {
+            glide.step(keys, now)
+        };
+        for (slot, v) in GLIDE_FED[n].iter().zip(value) {
+            slot.store(v.to_bits(), Ordering::Relaxed);
+        }
+    }
+}
+
+/// The glide's value for the action `hash`, if it is one of its axes.
+fn glide_value(hash: u32) -> Option<f32> {
+    let at = glide_axes().iter().position(|&h| h == hash)?;
+    Some(f32::from_bits(GLIDE_FED[at / 2][at % 2].load(Ordering::Relaxed)))
+}
+
 /// Which of the turned stick's axes `source` is (0 X, 1 Y), if one.
 pub(crate) fn dial_axis(source: u32) -> Option<usize> {
     let (hash, _) = *axis_bindings().iter().find(|a| a.1 == source)?;
@@ -776,7 +846,10 @@ pub(crate) fn pictured_stick(source: u32) -> u32 {
         MOVE_Y => LEFT_Y,
         WHEEL_X | LOOK_X => RIGHT_X,
         WHEEL_Y | LOOK_Y => RIGHT_Y,
-        _ => source,
+        _ => match axis_bindings().iter().find(|a| a.1 == source).and_then(|a| glide_axes().iter().position(|&h| h == a.0)) {
+            Some(at) => [LEFT_X, LEFT_Y][at % 2],
+            None => source,
+        },
     }
 }
 
@@ -805,6 +878,15 @@ fn gym_hashes() -> &'static [u32; 3] {
 
 /// The car scene that wants the gas held part way ([`crate::native_rev`]): from the mapping scan.
 static REV_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// The grinder cuts a container's lock ([`crate::native_grind`]): from the mapping scan.
+static GRIND_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// The right trigger's button is held part way in one of these scenes: the depth is the pretend pad's,
+/// its own sources stay up.
+fn trigger_by_mouse() -> bool {
+    REV_ACTIVE.load(Ordering::Relaxed) || GRIND_ACTIVE.load(Ordering::Relaxed)
+}
 
 /// The scene's gas is on with none of driving's brake and steering ([`crate::native_rev`]).
 fn rev_on(on: impl Fn(u32) -> bool) -> bool {
@@ -1071,7 +1153,7 @@ fn axis_bindings() -> &'static [(u32, u32)] {
                 hashes.push(hash);
             }
         }
-        for hash in pool_axes().iter().map(|a| a.0).chain(*dial_axes()) {
+        for hash in pool_axes().iter().map(|a| a.0).chain(*dial_axes()).chain(*glide_axes()) {
             if hashes.len() < AXIS_MAX && !hashes.contains(&hash) {
                 hashes.push(hash);
             }
@@ -1134,6 +1216,9 @@ fn feed_axes() {
         }
         if value == 0.0 && let Some(axis) = dial_axes().iter().position(|&h| h == hash) {
             value = f32::from_bits(DIAL_FED[axis].load(Ordering::Relaxed));
+        }
+        if value == 0.0 && let Some(glide) = glide_value(hash) {
+            value = glide;
         }
         if value == 0.0 && front && let Some(mouse) = crate::native_steer::axis(hash) {
             value = mouse;
@@ -1443,6 +1528,8 @@ fn feed_mouse_buttons() {
         down &= !(vk == 0x01 && stroke_aiming());
         // The gym's set: the left mouse does nothing and the right one is the set only (both triggers' depth).
         down &= !(vk <= 0x02 && GYM_ACTIVE.load(Ordering::Relaxed));
+        // The grinder's trigger is held part way: the button is the pretend pad's only.
+        down &= !(GRIND_ACTIVE.load(Ordering::Relaxed) && native_live::read(|live| live.buttons.get(&RT_SOURCE).is_some_and(|keys| keys.contains(&(vk as u32)))));
         down &= !crate::vehicle_menu::took(vk as u32);
         down &= !crate::phone_overlay::takes(vk as u32);
         down &= !native_live::read(|live| crate::native_steer::masked(live, vk as u32) || crate::nitrous::masked(live, vk as u32));
@@ -1830,6 +1917,13 @@ fn bind_keyboard() {
     if DIAL_ACTIVE.swap(dial, Ordering::Relaxed) != dial {
         tracing::info!(on = dial, "native input: turned left stick (the mouse in an arc, or the movement keys)");
     }
+    for (n, on) in GLIDE_ACTIVE.iter().enumerate() {
+        let now = glide_axes()[n * 2..][..2].iter().any(|h| active.contains(h));
+        if on.swap(now, Ordering::Relaxed) != now && n > 0 {
+            tracing::info!(on = now, "native input: the movement keys move a minigame's left stick, which stays where they leave it");
+        }
+    }
+    GLIDE_WALK.store(active.contains(&action_hash("INPUT_MOVE_LR")), Ordering::Relaxed);
     let script_menu = script_menu_hashes().iter().any(|h| active.contains(h));
     SCRIPT_MENU.store(script_menu, Ordering::Relaxed);
     let gym = !script_menu && gym_hashes().iter().all(|h| active.contains(h));
@@ -1843,6 +1937,10 @@ fn bind_keyboard() {
     let rev = rev_on(|h| active.contains(&h));
     if REV_ACTIVE.swap(rev, Ordering::Relaxed) != rev {
         tracing::info!(on = rev, "native input: car scene gas (the gas key held, the mouse is how far down)");
+    }
+    let grind = crate::native_grind::grinds(|a| active.contains(&action_hash(&format!("INPUT_{a}"))));
+    if GRIND_ACTIVE.swap(grind, Ordering::Relaxed) != grind {
+        tracing::info!(on = grind, "native input: grinder (the attack button held, the mouse is how far down)");
     }
     GOLF_ACTIVE.store(golf_on(|h| active.contains(&h)), Ordering::Relaxed);
     crate::native_steer::set_drone(crate::native_steer::drone_on(|h| active.contains(&h)));
@@ -3048,16 +3146,30 @@ fn feed_wheel() {
             None
         }
     };
-    larp_hle::native::set_gas(gas.map(crate::native_rev::trigger));
+    // The grinder ([`crate::native_grind`]): the attack button held, the mouse's vertical is how far down.
+    // No custom bar overlay: the title's own ring shows the pressure (`109-jf 7b20341`).
+    static GRIND: std::sync::Mutex<crate::native_grind::Grind> = std::sync::Mutex::new(crate::native_grind::Grind::new());
+    let grind = {
+        let mut g = GRIND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if GRIND_ACTIVE.load(Ordering::Relaxed) && !gym {
+            let held = larp_hle::native::mouse_captured() && button_held(RT_SOURCE);
+            let dy = if held { larp_hle::native::mouse_delta().1 } else { 0 };
+            g.step(held, dy)
+        } else {
+            g.reset();
+            None
+        }
+    };
+    larp_hle::native::set_gas(gas.map(crate::native_rev::trigger).or(grind));
     if gas.is_some() {
         gym_bar(gas, true);
     } else if !gym {
         gym_bar(None, false);
     }
-    let rev = gas.is_some();
+    let rev = gas.is_some() || grind.is_some();
     // The shutter wants a whole analog trigger: the key's all-or-nothing did not take a photo. On foot's fire too
-    // ([`foot_fire_actions`]), but not where the left mouse is something else (driving, a gym set, pool, the car scene).
-    let foot_fire = FOOT_FIRE_ACTIVE.load(Ordering::Relaxed) && !DRIVING.load(Ordering::Relaxed) && !GYM_ACTIVE.load(Ordering::Relaxed) && !stroke_aiming() && !REV_ACTIVE.load(Ordering::Relaxed);
+    // ([`foot_fire_actions`]), but not where the left mouse is something else (driving, a gym set, pool, the car scene, grinder).
+    let foot_fire = FOOT_FIRE_ACTIVE.load(Ordering::Relaxed) && !DRIVING.load(Ordering::Relaxed) && !GYM_ACTIVE.load(Ordering::Relaxed) && !stroke_aiming() && !trigger_by_mouse();
     larp_hle::native::set_right_trigger((viewfinder() || foot_fire) && button_held(RT_SOURCE));
     // Fishing's reel is read from the aim button's press on, but the line is only out after the
     // cast (the attack button let go, within that hold): until then the mouse aims the cast.
@@ -3587,8 +3699,8 @@ fn feed_combos() {
             if gym_up && trigger {
                 value = 0.0;
             }
-            // The car scene's gas: the key's stays 0, the depth is the pretend pad's right trigger ([`crate::native_rev`]).
-            if standin.button == RT_SOURCE && REV_ACTIVE.load(Ordering::Relaxed) {
+            // The car scene's gas / grinder: the key's stays 0, the depth is the pretend pad's right trigger.
+            if standin.button == RT_SOURCE && trigger_by_mouse() {
                 value = 0.0;
             }
             let mut state = f32::from_bits(VALUE_FED[n].load(Ordering::Relaxed));
@@ -3661,8 +3773,8 @@ fn feed_action_buttons() {
             // Pool's aim: the fire button (left mouse) does not accept anything.
             if pool_aiming && is_accept_action(standin.action) {
                 (down, value) = (false, 0.0);
-            } else if standin.button == RT_SOURCE && REV_ACTIVE.load(Ordering::Relaxed) {
-                // The car scene's gas: all or nothing from the key, the depth is the pretend pad's ([`crate::native_rev`]).
+            } else if standin.button == RT_SOURCE && trigger_by_mouse() {
+                // The car scene's gas / grinder: all or nothing from the key, the depth is the pretend pad's.
                 (down, value) = (false, 0.0);
             } else if gym_up && trigger {
                 // The gym's set: these are KBM mouse-button sources, read all or nothing (a 0.1 depth pulled the

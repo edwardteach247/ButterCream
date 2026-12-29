@@ -2842,16 +2842,16 @@ void larp_fsr_dering(
     }
 }
 
-/// FSR 3.1 inward-expansion screen-edge guard (`KnGuardEdge`) and vehicle
-/// stencil seed-recovery shader (`KnHeld` + `KnRecover`), ported from
-/// `76-kestrel-next d5d7222` (`native-lab/kn_edge.hlsl`, `kn_seed.hlsl`) as
-/// embedded runtime FXC `cs_5_1` with zero `.dxil`, zero `dxc.exe`, and zero
-/// SM6 `isfinite()` calls (bitwise IEEE-754 exponent check).
+/// FSR 3.1 inward-expansion screen-edge guard (`KnGuardEdge`), ported from
+/// `76-kestrel-next d5d7222` (`native-lab/kn_edge.hlsl`) as embedded runtime
+/// FXC `cs_5_1` with zero `.dxil`, zero `dxc.exe`, and zero SM6 `isfinite()`
+/// calls (bitwise IEEE-754 exponent check).
 ///
 /// `KnGuardEdge` runs default-ON post-dispatch on AMD FSR 3.x (in-place UAV on
-/// the upscaled output, zero extra VRAM). `SEED_RECOVER_HLSL` is compiled and
-/// validated here for `fgcar::mask` integration (vehicle stencil is not bound
-/// in `fsr::dispatch`).
+/// the upscaled output, zero extra VRAM). `KnHeld` + `KnRecover` vehicle
+/// stencil seed recovery (`native-lab/kn_seed.hlsl`) is wired live in
+/// `crate::fgcar::mask` (`mask.hlsl`), where vehicle stencil and `MarkBefore`
+/// are bound.
 pub mod edge_guard {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -2961,120 +2961,6 @@ void larp_fsr_edge_guard(uint3 id : SV_DispatchThreadID) {
         return;
     float2 uv = (float2(id.xy) + 0.5f) / float2(out_w, out_h);
     KnGuardEdge(id.xy, uv, float2(0.0f, 0.0f));
-}
-"#;
-
-    /// Embedded FXC `cs_5_1` shader implementing `KnHeld` and `KnRecover`
-    /// vehicle stencil seed recovery (`76-kestrel-next d5d7222`,
-    /// `native-lab/kn_seed.hlsl`) with bitwise finite checks.
-    pub const SEED_RECOVER_HLSL: &str = r#"
-Texture2D<uint2> Stencil : register(t0);
-Texture2D<float2> Motion : register(t1);
-Texture2D<float> Depth : register(t2);
-Texture2D<uint> MarkBefore : register(t3);
-RWTexture2D<uint> SeedMaskOut : register(u0);
-
-cbuffer SeedParams : register(b0) {
-    uint2 RenderSize;
-    uint2 VectorsSize;
-    float2 MotionScale;
-    uint SeedMask;
-    uint SeedValue;
-    uint DepthInverted;
-    uint BeforeValid;
-    float StillPx;
-    float HeldPx;
-    float AnchorReach;
-    float JumpRatio;
-    float Zoom;
-};
-
-bool bc_finite2(float2 v) {
-    uint2 b = asuint(v);
-    return (b.x & 0x7FFFFFFFu) < 0x7F800000u && (b.y & 0x7FFFFFFFu) < 0x7F800000u;
-}
-
-float ZoomPx(int2 p) {
-    return length(float2(p) + 0.5f - 0.5f * float2(RenderSize)) * abs(1.0f - 1.0f / max(Zoom, 0.5f));
-}
-
-float FromAnchor(uint2 p) {
-    return length(float2(p) + 0.5f - float2(0.5f, 0.75f) * float2(RenderSize));
-}
-
-bool Body(int2 p) {
-    return (Stencil.Load(int3(p, 0)).g & SeedMask) == SeedValue;
-}
-
-float Nearness(int2 p) {
-    const float z = Depth.Load(int3(p, 0));
-    return max(DepthInverted != 0u ? z : 1.0f - z, 1e-12f);
-}
-
-bool Joined(float a, float b) {
-    return max(a, b) <= min(a, b) * JumpRatio;
-}
-
-float2 MotionVectorPx(int2 p) {
-    const float2 toVectors = float2(VectorsSize) / float2(RenderSize);
-    const uint2 v = min(uint2((float2(max(p, int2(0, 0))) + 0.5f) * toVectors), VectorsSize - 1u);
-    return Motion.Load(int3(v, 0)).xy * MotionScale / toVectors;
-}
-
-float KnHeld() {
-    return max(HeldPx, min(52.0f, 0.0375f * float(RenderSize.y)));
-}
-
-bool Held(int2 p, float2 mv) {
-    if (BeforeValid == 0u || length(mv) > KnHeld() + ZoomPx(p))
-        return false;
-    const int2 q = p + int2(round(mv));
-    return (all(q >= 0) && all(q < int2(RenderSize)) && MarkBefore.Load(int3(q, 0)) == 1u)
-        || MarkBefore.Load(int3(p, 0)) == 1u;
-}
-
-bool KnRecover(int2 p, float2 mv) {
-    const float h = float(RenderSize.y);
-    if (FromAnchor(uint2(p)) > 0.105f * h || length(mv) > KnHeld())
-        return false;
-    const int dx = max(2, int(round(0.026f * h)));
-    const int2 left = p - int2(dx, 0);
-    const int2 right = p + int2(dx, 0);
-    const int2 road = p + int2(0, max(4, int(round(0.18f * h))));
-    if (left.x < 0 || right.x >= int(RenderSize.x) || road.y >= int(RenderSize.y))
-        return false;
-    if (!Body(left) || !Body(right) || Body(road))
-        return false;
-    const float nearZ = Nearness(p);
-    if (!Joined(nearZ, Nearness(left)) || !Joined(nearZ, Nearness(right)))
-        return false;
-    const float2 drift = MotionVectorPx(road);
-    const float2 mvLeft = MotionVectorPx(left);
-    const float2 mvRight = MotionVectorPx(right);
-    const float tolerance = max(2.0f, h * 0.004f);
-    return bc_finite2(drift) && bc_finite2(mvLeft) && bc_finite2(mvRight)
-        && length(drift) > max(2.0f, 1.4f * length(mv))
-        && length(drift - mv) > 0.7f * length(drift)
-        && length(mvLeft - mv) < tolerance
-        && length(mvRight - mv) < tolerance;
-}
-
-bool Candidate(uint2 p) {
-    if (FromAnchor(p) > AnchorReach * float(RenderSize.y) || !Body(int2(p)))
-        return false;
-    const float2 mv = MotionVectorPx(int2(p));
-    if (!bc_finite2(mv))
-        return false;
-    if (length(mv) <= StillPx + ZoomPx(int2(p)) || Held(int2(p), mv))
-        return true;
-    return KnRecover(int2(p), mv);
-}
-
-[numthreads(8, 8, 1)]
-void larp_fsr_seed_recover(uint3 id : SV_DispatchThreadID) {
-    if (any(id.xy >= RenderSize) || any(VectorsSize == 0u))
-        return;
-    SeedMaskOut[id.xy] = Candidate(id.xy) ? 1u : 0u;
 }
 "#;
 
@@ -3429,33 +3315,54 @@ void larp_fsr_seed_recover(uint3 id : SV_DispatchThreadID) {
         }
 
         #[test]
-        fn fsr_edge_guard_and_seed_recover_shaders_compile_without_isfinite() {
-            for (src, entry, must_contain) in [
-                (
-                    EDGE_GUARD_HLSL,
-                    s!("larp_fsr_edge_guard"),
-                    &["0.245f", "0.068f", "0.047f", "0.79f", "0.40f", "0x7F800000u", "KnGuardEdge", "larp_fsr_edge_guard"][..],
-                ),
-                (
-                    SEED_RECOVER_HLSL,
-                    s!("larp_fsr_seed_recover"),
-                    &["0.0375f", "52.0f", "0.105f", "0.026f", "0.18f", "0x7F800000u", "KnHeld", "KnRecover", "larp_fsr_seed_recover"][..],
-                ),
+        fn fsr_edge_guard_compiles_and_fgcar_seed_recover_is_live_without_isfinite() {
+            let edge_code: String = EDGE_GUARD_HLSL
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect();
+            assert!(!edge_code.contains("[RootSignature("));
+            assert!(!edge_code.contains("isfinite("));
+            assert!(!edge_code.contains("isnan("));
+            assert!(!edge_code.contains("isinf("));
+            for needle in [
+                "0.245f",
+                "0.068f",
+                "0.047f",
+                "0.79f",
+                "0.40f",
+                "0x7F800000u",
+                "KnGuardEdge",
+                "larp_fsr_edge_guard",
             ] {
-                let code: String = src
-                    .lines()
-                    .filter(|l| !l.trim_start().starts_with("//"))
-                    .collect();
-                assert!(!code.contains("[RootSignature("));
-                assert!(!code.contains("isfinite("));
-                assert!(!code.contains("isnan("));
-                assert!(!code.contains("isinf("));
-                for needle in must_contain {
-                    assert!(code.contains(needle), "missing {needle:?} in {src}");
-                }
-                if let Err(e) = crate::host::compile(src, entry, s!("cs_5_1")) {
-                    panic!("FSR edge/seed HLSL compile failed: {e}");
-                }
+                assert!(edge_code.contains(needle), "missing {needle:?} in EDGE_GUARD_HLSL");
+            }
+            if let Err(e) = crate::host::compile(EDGE_GUARD_HLSL, s!("larp_fsr_edge_guard"), s!("cs_5_1")) {
+                panic!("FSR edge guard HLSL compile failed: {e}");
+            }
+            // Seed recovery (`KnHeld` + `KnRecover`) lives directly in `fgcar::mask`
+            // (all 8 passes compiled in `fgcar::mask::tests`).
+            let seed_code: String = crate::fgcar::mask::SOURCE
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect();
+            assert!(!seed_code.contains("[RootSignature("));
+            assert!(!seed_code.contains("isfinite("));
+            assert!(!seed_code.contains("isnan("));
+            assert!(!seed_code.contains("isinf("));
+            for needle in [
+                "HeldPx",
+                "0.0375f",
+                "52.0f",
+                "0.105f",
+                "0.026f",
+                "0.18f",
+                "0x7F800000u",
+                "KnHeld",
+                "KnRecover",
+                "Candidate",
+                "MarkBefore.Load",
+            ] {
+                assert!(seed_code.contains(needle), "missing {needle:?} in fgcar::mask::SOURCE");
             }
             let ranges = ranges();
             assert_eq!(ranges[0].NumDescriptors, 2);
