@@ -139,6 +139,9 @@ pub fn prefree_evictions() -> u64 {
     DSP_PREFREE_EVICTIONS.load(Ordering::Relaxed)
 }
 
+/// Stage 0 counter: zero-gain reverb blocks that pushed FFT history while skipping MAC+IFFT (`NS3-9.4`).
+static DSP_ZERO_GAIN_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
 /// Upper bound on cached IR spectra per shard set so synthetic per-call
 /// responses cannot grow memory without bound (the title uses ~50 distinct IRs).
 const IR_CACHE_LIMIT: usize = 256;
@@ -336,9 +339,22 @@ impl ConvolutionState {
                 self.out_buf[start..end].fill(0.0);
                 continue;
             }
-            // Hardware-equivalent gain = 2.0 (matches IFFT_SCALE = 2.0 / FFT_SIZE).
-            conv.process(&self.in_buf[start..end], &mut self.out_buf[start..end], 2.0);
-            Self::apply_gain_ramp(&mut self.out_buf[start..end], gains, block);
+            let zero_gain = gains[0] == 0.0 && gains[1] == 0.0;
+            // Hardware-equivalent gain = 2.0 (matches IFFT_SCALE = 2.0 / FFT_SIZE);
+            // passing 0.0 pushes the input FFT into the history ring while skipping MAC+IFFT (`20-tequila 0cdb91ee`).
+            conv.process(
+                &self.in_buf[start..end],
+                &mut self.out_buf[start..end],
+                if zero_gain { 0.0 } else { 2.0 },
+            );
+            if zero_gain {
+                let n = DSP_ZERO_GAIN_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 {
+                    tracing::info!(dsp_zero_gain_skipped = n, "audio DSP: zero-gain reverb MAC+IFFT skip active (NS3-9.4)");
+                }
+            } else {
+                Self::apply_gain_ramp(&mut self.out_buf[start..end], gains, block);
+            }
         }
         if !self.out_buf[..total].iter().all(|x| x.is_finite()) {
             self.out_buf[..total].fill(0.0);

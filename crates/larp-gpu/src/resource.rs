@@ -5847,6 +5847,7 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
         unsafe { out.write(data) };
         // A texture's map opens (its Unmap is the event, `crate::texevents`).
         if resource(this).desc.dimension != BUFFER {
+            crate::copyback::buffers::mark_cpu_address_known(this as usize);
             crate::texevents::object_mapped(this);
         }
         // A read lock of a texture the GPU writes: answered with its

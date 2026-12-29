@@ -42299,12 +42299,14 @@ impl Host {
                 }
             }
         }
+        let fg_buffer_drop = crate::slfg::needs_fg_buffer_drop();
         let buffers_changed = presenter
             .as_ref()
             .is_some_and(|p| (p.width, p.height, p.format) != (width, height, format));
         let xefg_policy_active = crate::xefg::presents();
         let xess_allow_tear = xess_allow_tearing_enabled();
         let check_policy = buffers_changed
+            || fg_buffer_drop
             || MONITOR_CHANGED.swap(false, Ordering::Relaxed)
             || frame.is_multiple_of(64)
             || presenter
@@ -42314,7 +42316,12 @@ impl Host {
             // Do not request tearing while on DirectComposition fallback so we avoid a 64-frame recreate loop.
             let policy_allow = allow_tearing_with_xess(p.allow_tearing && p.dcomp.is_none(), xefg_policy_active, xess_allow_tear);
             let policy = SwapChainPolicy::new((width, height), monitor_pixel_size(p.hwnd), policy_allow);
-            match policy.resize_action(p.tearing, buffers_changed) {
+            let action = if fg_buffer_drop {
+                ResizeAction::Recreate
+            } else {
+                policy.resize_action(p.tearing, buffers_changed)
+            };
+            match action {
                 ResizeAction::Recreate => {
                     let target_hwnd = p.hwnd;
                     let was_fallback = p.fallback;
@@ -43484,6 +43491,21 @@ impl Host {
                 // Skodar: what Streamline's swap chain made of the present.
                 crate::dlssfg::skodar_presented(&p.swap_chain, result.is_ok());
                 presentq::after_present(self);
+                {
+                    let to = presentq::tail_overlap();
+                    let inputs = presentq::TailOverlapInputs::from_live_state(
+                        0,
+                        false,
+                        false,
+                        streamline,
+                        !streamline && crate::dlssfg::skodar_asked(),
+                    );
+                    let _ = to.evaluate_frame(inputs);
+                    let _ = to.drain_retired_twins(FINISHED.load(Ordering::Acquire));
+                    if frame > 0 && frame.is_multiple_of(600) {
+                        tracing::info!(frame, "{}", to.format_telemetry_line());
+                    }
+                }
                 crate::watchdog::mark(crate::watchdog::PRESENT, crate::watchdog::IDLE);
                 crate::watchdog::presented(frame);
                 record_flight_present_end(streamline, xefg_live, false, sl_tagged || xefg_live);
@@ -43521,7 +43543,8 @@ impl Host {
         let guard = crate::dlssfg::before_resize_guarded()?;
         let released = discard_deferred_frame(crate::slfg::resizing(), crate::dlssfg::for_streamline);
         if released {
-            presentq::idle(self);
+            let _ = presentq::tail_overlap()
+                .on_resize_or_format_change(self, FINISHED.load(Ordering::Acquire));
             Some(guard)
         } else {
             None
@@ -43537,7 +43560,8 @@ impl Host {
         })
         .is_some();
         if ok && released {
-            presentq::idle(self);
+            let _ = presentq::tail_overlap()
+                .on_resize_or_format_change(self, FINISHED.load(Ordering::Acquire));
             true
         } else {
             false

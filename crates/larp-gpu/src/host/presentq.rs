@@ -1001,6 +1001,12 @@ impl TailOverlapRuntime {
     }
 }
 
+/// Process-wide Optimus-safe cross-frame tail overlap runtime singleton (`NS3-9.2`).
+pub(crate) fn tail_overlap() -> &'static TailOverlapRuntime {
+    static RT: OnceLock<TailOverlapRuntime> = OnceLock::new();
+    RT.get_or_init(|| TailOverlapRuntime::new(cached_hybrid_present_risk()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
