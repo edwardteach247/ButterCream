@@ -300,9 +300,16 @@ fn can(generator: Generator) -> bool {
 pub(crate) const BIDIRECTIONAL_DISTORTION_FIELD_ID: u32 = 50;
 
 /// `W16A-11 #7` (`01-vodka fabbe24`, #4814): only temporary pauses keep DLSS-G resources.
-#[allow(dead_code)]
 pub(crate) fn retain_when_off(next: Option<Generator>) -> bool {
     next == Some(Generator::Skodar)
+}
+
+/// Releases off-state FG caches unless `next` is a temporary pause eligible
+/// under [`retain_when_off`] AND the adapter has `>= 10 GiB` dedicated VRAM
+/// (`SMALL_CARD_MB`), preserving `< 10 GiB` (and unknown-VRAM) reclaim.
+#[inline]
+pub(crate) fn should_release_off_resources(next: Option<Generator>, own_mb: u32) -> bool {
+    !(retain_when_off(next) && own_mb >= SMALL_CARD_MB)
 }
 
 /// Whether Streamline/DLSS frame generation is requested (`W16A-11 #12`, #4897).
@@ -4271,6 +4278,7 @@ fn switch(
     window: ([u32; 2], DXGI_FORMAT),
     (generator, wanted): (Generator, u32),
 ) -> Option<MutexGuard<'static, Option<Presenting>>> {
+    let paused_before = PAUSED_EACH.load(Relaxed) != 0;
     let current = match PAUSED_EACH.load(Relaxed) {
         0 => generated_each(),
         held => held,
@@ -4301,10 +4309,13 @@ fn switch(
             }
         }
         if wanted == 0 {
-            clear_precreated();
-            *held(&SKODAR_HUDLESS) = None;
-            if !crate::slfg::live() {
-                *held(&SL_HUDLESS_SCRATCH) = None;
+            let next = (asked() != 0 && paused_before).then_some(generator);
+            if should_release_off_resources(next, crate::vendor::own_mb()) {
+                clear_precreated();
+                *held(&SKODAR_HUDLESS) = None;
+                if !crate::slfg::live() {
+                    *held(&SL_HUDLESS_SCRATCH) = None;
+                }
             }
             return None;
         }
@@ -5404,6 +5415,13 @@ fn present_skodar(
     let resumed = earlier.is_none();
     *earlier = (on && active).then_some(camera.and(view));
     drop(earlier);
+    if count == 0 {
+        let next = (wanted > 0 && plain).then_some(Generator::Skodar);
+        if should_release_off_resources(next, crate::vendor::own_mb()) {
+            *held(&SKODAR_HUDLESS) = None;
+            release_stopped_skodar_side();
+        }
+    }
     if on && active && anew {
         RESETS.fetch_add(1, Relaxed);
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -7127,7 +7145,10 @@ mod fg_mv_and_generation_tests {
 
     #[test]
     fn pacer_timer_and_spin_bounds() {
-        use super::{Duration, Instant, PacerTimer, Generator, parse_fg_spin_us, retain_when_off};
+        use super::{
+            Duration, Generator, Instant, PacerTimer, SMALL_CARD_MB, parse_fg_spin_us,
+            retain_when_off, should_release_off_resources,
+        };
         assert_eq!(parse_fg_spin_us(None), 750);
         assert_eq!(parse_fg_spin_us(Some("bad")), 750);
         assert_eq!(parse_fg_spin_us(Some("0")), 0);
@@ -7136,6 +7157,12 @@ mod fg_mv_and_generation_tests {
         assert!(retain_when_off(Some(Generator::Skodar)));
         assert!(!retain_when_off(Some(Generator::Fsr)));
         assert!(!retain_when_off(None));
+        assert!(!should_release_off_resources(Some(Generator::Skodar), SMALL_CARD_MB));
+        assert!(!should_release_off_resources(Some(Generator::Skodar), 16 * 1024));
+        assert!(should_release_off_resources(Some(Generator::Skodar), SMALL_CARD_MB - 1));
+        assert!(should_release_off_resources(Some(Generator::Skodar), 0));
+        assert!(should_release_off_resources(Some(Generator::Fsr), 16 * 1024));
+        assert!(should_release_off_resources(None, 16 * 1024));
         if let Some(timer) = PacerTimer::new() {
             timer.wake();
             let far = Instant::now() + Duration::from_secs(5);

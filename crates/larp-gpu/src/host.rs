@@ -6328,6 +6328,38 @@ pub(crate) fn submitting_now() -> String {
     )
 }
 
+/// Attempts to lock `mutex` within `budget` using bounded spin/yield/sleep
+/// backoff so TDR/device-removal reporting waits out transient contention
+/// without risking deadlock. Recovers poisoned locks so crash context remains
+/// available.
+fn lock_briefly<T>(
+    mutex: &Mutex<T>,
+    budget: std::time::Duration,
+) -> Option<std::sync::MutexGuard<'_, T>> {
+    let deadline = std::time::Instant::now() + budget;
+    let mut spins = 0u32;
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return None;
+                }
+                spins = spins.saturating_add(1);
+                if spins <= 32 {
+                    std::hint::spin_loop();
+                } else if spins <= 64 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1).min(deadline - now));
+                }
+            }
+        }
+    }
+}
+
 /// What was going on when the host device went: whether a submission was
 /// on the card, the pipeline creations running,
 /// and the trail.
@@ -6360,7 +6392,7 @@ pub(crate) fn removal_context() -> String {
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
-    if let Ok(trail) = TRAIL.try_lock() {
+    if let Some(trail) = lock_briefly(&TRAIL, std::time::Duration::from_millis(50)) {
         let _ = write!(text, "; the last {} things done, newest last:", trail.len());
         for (at, thread, what) in trail.iter() {
             let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", ms(*at));
@@ -6397,6 +6429,60 @@ const DXGI_DEVICE_RESET: u32 = 0x887A_0007;
 #[cfg(test)]
 fn may_be_timeout(reason: Option<u32>) -> bool {
     reason.is_none_or(|r| matches!(r, DXGI_DEVICE_HUNG | DXGI_DEVICE_RESET))
+}
+
+#[cfg(test)]
+mod removal_context_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use super::lock_briefly;
+
+    #[test]
+    fn lock_briefly_acquires_uncontended_and_after_transient_hold() {
+        let mutex = Arc::new(Mutex::new(7u32));
+        {
+            let guard = lock_briefly(&mutex, Duration::from_millis(50)).expect("uncontended lock");
+            assert_eq!(*guard, 7);
+        }
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder_mutex = Arc::clone(&mutex);
+        let holder = std::thread::spawn(move || {
+            let held = holder_mutex.lock().unwrap();
+            let _ = locked_tx.send(());
+            std::thread::sleep(Duration::from_millis(10));
+            drop(held);
+        });
+        locked_rx.recv().unwrap();
+        let got = lock_briefly(&mutex, Duration::from_millis(150))
+            .expect("acquired after transient hold");
+        assert_eq!(*got, 7);
+        drop(got);
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn lock_briefly_times_out_bounded_and_recovers_poisoned() {
+        let mutex = Arc::new(Mutex::new(9u32));
+        let guard = mutex.lock().unwrap();
+        let start = Instant::now();
+        assert!(lock_briefly(&mutex, Duration::from_millis(15)).is_none());
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(12), "elapsed={elapsed:?}");
+        assert!(elapsed < Duration::from_millis(500), "elapsed={elapsed:?}");
+        drop(guard);
+
+        let poisoned = Arc::new(Mutex::new(11u32));
+        let p2 = Arc::clone(&poisoned);
+        let _ = std::thread::spawn(move || {
+            let mut g = p2.lock().unwrap();
+            *g = 42;
+            panic!("intentional poison");
+        })
+        .join();
+        let recovered = lock_briefly(&poisoned, Duration::from_millis(50)).expect("recovers poisoned");
+        assert_eq!(*recovered, 42);
+    }
 }
 
 /// NVIDIA Windows driver shader-heap profile classification (`02-larpcity 390b460b` `#130`),
@@ -20899,6 +20985,11 @@ impl Host {
         if pending.is_empty() {
             return;
         }
+        let mut kind_counts = [0u64; 7];
+        for (_, work) in pending.iter() {
+            count_prelude_kinds(work, &mut kind_counts);
+        }
+        direct_recorder::record_prelude_kinds(&kind_counts);
         if pending.len() == 1 {
             let (slot, mut work) = pending.pop().unwrap();
             if direct_recorder::enabled() {
@@ -28071,9 +28162,10 @@ impl Host {
         crate::queues::sent(queue, false);
         let last = self.signal_with(submitted, queue, record_for_copy)?;
         if active_ends < ends.len() {
+            let folded = (ends.len() - active_ends) as u64;
             marks.resize(ends.len(), last);
-            COALESCE_STATS[CS_TRAILING_SIGNALS]
-                .fetch_add((ends.len() - active_ends) as u64, Ordering::Relaxed);
+            COALESCE_STATS[CS_TRAILING_SIGNALS].fetch_add(folded, Ordering::Relaxed);
+            direct_recorder::record_trailing_signals(folded);
         }
         for (_, job) in jobs {
             job(&self.queues[queue]);
@@ -30927,6 +31019,32 @@ impl Host {
             );
             if merged > 0 {
                 COALESCE_STATS[CS_ADJACENT_PRELUDES].fetch_add(merged as u64, Ordering::Relaxed);
+                direct_recorder::record_prelude_coalesced(merged as u64);
+            }
+        }
+        if allow_prelude_coalesce
+            && (!prelude.is_empty() || pending_solo.is_some())
+            && can_coalesce_trailing_prelude_into_pending(
+                pending_preludes.last().map(|&(slot, _)| slot),
+                lists.len(),
+                lists.last().is_some_and(Option::is_none),
+                ends,
+                rt_at.iter().map(|&(p, _)| p),
+                jobs.iter().map(|&(p, _)| p),
+            )
+        {
+            materialize_solo(&mut pending_solo, prelude);
+            if !prelude.is_empty() && !prelude_work_is_effective(prelude) {
+                prelude.clear();
+                direct_recorder::record_prelude_noop_skipped(1);
+            }
+            if !prelude.is_empty() {
+                let spare = free_prelude_vecs.pop().unwrap_or_default();
+                let tail_work = std::mem::replace(prelude, spare);
+                let recycled = merge_prelude_work(&mut pending_preludes.last_mut().unwrap().1, tail_work);
+                recycle_prelude_vec(recycled, free_prelude_vecs);
+                COALESCE_STATS[CS_ADJACENT_PRELUDES].fetch_add(1, Ordering::Relaxed);
+                direct_recorder::record_prelude_coalesced(1);
             }
         }
         let defer_preludes_for_prebatch = late
@@ -31159,6 +31277,10 @@ impl Host {
                 {
                     let (_, mut work) = pending_preludes.remove(0);
                     let work_n = work.len() as u32;
+                    let mut kind_counts = [0u64; 7];
+                    count_prelude_kinds(&work, &mut kind_counts);
+                    direct_recorder::record_prelude_kinds(&kind_counts);
+                    direct_recorder::record_prelude_coalesced(1);
                     let pre_cmd = pre.open_cmd();
                     if late
                         && is_graphics
@@ -31222,6 +31344,7 @@ impl Host {
                     recycle_prelude_vec(work, free_prelude_vecs);
                     crate::allocators::skipped();
                     COALESCE_STATS[CS_TAIL_PREBATCH].fetch_add(1, Ordering::Relaxed);
+                    direct_recorder::record_tail_prebatch(1);
                     tail = None;
                 }
             }
@@ -47273,6 +47396,21 @@ enum PreludeWork<T> {
     MdeiGather(Vec<std::sync::Arc<Vec<crate::indirect::MdeiDispatchBatch>>>),
 }
 
+fn count_prelude_kinds<T>(work: &[PreludeWork<T>], counts: &mut [u64; 7]) {
+    for item in work {
+        let idx = match item {
+            PreludeWork::Sync => 0,
+            PreludeWork::Fills(_) => 1,
+            PreludeWork::FedScatter(_) => 2,
+            PreludeWork::ReadBridges(_) => 3,
+            PreludeWork::TitleBarriers(_) => 4,
+            PreludeWork::VirtSideEffects(_) => 5,
+            PreludeWork::MdeiGather(_) => 6,
+        };
+        counts[idx] += 1;
+    }
+}
+
 /// Conservative check returning `false` only when `record_prelude` is guaranteed
 /// to emit zero D3D12 commands (empty items or pure-RAR `TitleBarriers` under
 /// `LARP_BARRIER_GRAPH=1`), avoiding empty prelude `Reset()`/`Close()`/`ExecuteCommandLists`.
@@ -47574,6 +47712,54 @@ fn coalesce_adjacent_preludes<T, L, R, J>(
         }
     }
     removed.len()
+}
+
+/// Pure gate deciding whether trailing `prelude` (or a materialized trailing
+/// `pending_solo`) can legally fold into the final `pending_preludes` slot
+/// without crossing any fence mark (`ends`), RT boundary (`rt_at`), or
+/// `QueueJob` cut (`jobs`) at `lists_len`. Does not shift any slot indices.
+#[inline]
+fn can_coalesce_trailing_prelude_into_pending(
+    last_pending_slot: Option<usize>,
+    lists_len: usize,
+    last_list_is_none: bool,
+    ends: &[usize],
+    rt_positions: impl IntoIterator<Item = usize>,
+    job_positions: impl IntoIterator<Item = usize>,
+) -> bool {
+    let Some(slot) = last_pending_slot else {
+        return false;
+    };
+    slot + 1 == lists_len
+        && last_list_is_none
+        && !ends.contains(&lists_len)
+        && rt_positions.into_iter().all(|p| p != lists_len)
+        && job_positions.into_iter().all(|p| p != lists_len)
+}
+
+#[cfg(test)]
+mod prelude_coalesce_tests {
+    use super::{can_coalesce_trailing_prelude_into_pending, count_prelude_kinds, merge_prelude_work, PreludeWork};
+
+    #[test]
+    fn trailing_prelude_coalesce_gate_enforces_adjacency_and_cuts() {
+        assert!(can_coalesce_trailing_prelude_into_pending(Some(2), 3, true, &[1], [2], [0]));
+        assert!(!can_coalesce_trailing_prelude_into_pending(None, 3, true, &[], [], []));
+        assert!(!can_coalesce_trailing_prelude_into_pending(Some(1), 3, true, &[], [], []));
+        assert!(!can_coalesce_trailing_prelude_into_pending(Some(2), 3, false, &[], [], []));
+        assert!(!can_coalesce_trailing_prelude_into_pending(Some(2), 3, true, &[3], [], []));
+        assert!(!can_coalesce_trailing_prelude_into_pending(Some(2), 3, true, &[], [3], []));
+        assert!(!can_coalesce_trailing_prelude_into_pending(Some(2), 3, true, &[], [], [3]));
+
+        let mut dst = vec![PreludeWork::Fills(vec![1u32])];
+        let src = vec![PreludeWork::Fills(vec![2u32]), PreludeWork::Sync];
+        let recycled = merge_prelude_work(&mut dst, src);
+        assert!(recycled.is_empty());
+        let mut counts = [0u64; 7];
+        count_prelude_kinds(&dst, &mut counts);
+        assert_eq!(counts, [1, 1, 0, 0, 0, 0, 0]);
+        assert!(matches!(dst.as_slice(), [PreludeWork::Fills(v), PreludeWork::Sync] if v == &[1, 2]));
+    }
 }
 
 /// Returns the prefix length of `ends` that must execute inside `send_groups_with`'s
