@@ -50,8 +50,9 @@ use crate::host::{Host, HostList, SubmissionTail};
 use crate::resource::HostTexture;
 
 pub mod buffers;
-mod exposure;
+pub(crate) mod exposure;
 pub(crate) mod readbacks;
+pub(crate) mod shelf;
 
 macro_rules! once {
     ($($arg:tt)*) => {{
@@ -68,8 +69,17 @@ pub(crate) fn writes(state: u32) -> bool {
 }
 
 /// A copy into a texture's readback buffer. Both the readback buffer and source
-/// texture live until [`ran`]. Frame and exposure write sequence are set after recording.
-pub(crate) struct Back(Arc<buffers::Kept>, Arc<HostTexture>, u64, u64);
+/// texture live until [`ran`]. Frame and exposure write sequence are set after
+/// recording; `Option<Arc<shelf::Room>>` retains a compute-queue staging slice
+/// alongside the async `COPY` drain queue so `Room::drop` never frees the slot
+/// before the drain fence retires.
+pub(crate) struct Back(
+    Arc<buffers::Kept>,
+    Arc<HostTexture>,
+    u64,
+    u64,
+    Option<Arc<shelf::Room>>,
+);
 
 // Placeholder only: frame zero is valid too. `buffers::sent` overwrites it before deferral.
 pub(super) const UNSENT: u64 = 0;
@@ -572,7 +582,7 @@ pub(crate) fn behind<'a>(
     let frame = crate::frame::current();
     // Every host texture copied, once.
     let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
-    for Back(_, copy, _, _) in &kept {
+    for Back(_, copy, _, _, _) in &kept {
         if !sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
             sources.push(copy);
         }
@@ -595,10 +605,20 @@ pub(crate) fn behind<'a>(
     let list = tail.list();
     // The textures are live (the runs and the work hold them).
     record_copy_barriers(list, &buffer_copies, &to);
-    buffers::record(list, &mut kept, number);
+    let compute_shelf = last.is_compute_list();
+    let shelf_drains = buffers::record(host, list, &mut kept, number, compute_shelf, frame);
     readbacks::record_raw(list, &buffer_copies);
     record_post_read_barriers(list, &buffer_copies, &from);
     tail.finish_mark();
+    if !shelf_drains.is_empty() {
+        last.after_signal(move |qf| {
+            if let Some(h) = crate::host::host()
+                && let Some(cmp_fence) = h.queue_fence(qf.queue)
+            {
+                shelf::submit_drains(&h.device, cmp_fence, qf.value, shelf_drains);
+            }
+        });
+    }
     readbacks::recorded(last, buffer_copies, frame);
     textures_recorded(last, kept, frame);
 }
@@ -615,10 +635,11 @@ pub(crate) fn signalled(number: u64, queue: usize, fence: u64) {
     buffers::signalled(number, queue, fence);
 }
 
-/// After the submission completes, count each copy and drop its references
-/// to the source texture and readback buffer.
+/// After the submission completes, reap finished shelf drains, count each copy,
+/// and drop its references to the source texture, readback buffer, and shelf room.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, _source, sent, seq) in backs {
+    shelf::reap_completed();
+    for Back(k, _source, sent, seq, _room) in backs {
         buffers::ran(&k, sent, seq);
     }
 }
@@ -724,11 +745,12 @@ pub(crate) fn report(frames: f64) {
         ever[WATER_READS],
     );
     tracing::debug!(
-        "  copyback enhanced barriers: pre-read calls {} ({} bufs, 0 global), post-read calls {} ({} bufs)",
+        "  copyback enhanced barriers: pre-read calls {} ({} bufs, 0 global), post-read calls {} ({} bufs); {}",
         PRE_READ_BARRIERS.load(Relaxed),
         PRE_READ_RESOURCES.load(Relaxed),
         POST_READ_BARRIERS.load(Relaxed),
         POST_READ_RESOURCES.load(Relaxed),
+        shelf::shelf().format_line(),
     );
 }
 

@@ -20699,6 +20699,12 @@ impl Host {
         crate::hostcaps::of(&self.device).mesh
     }
 
+    /// Fence corresponding to host queue index (`GRAPHICS` / `COMPUTE`).
+    #[inline]
+    pub(crate) fn queue_fence(&self, queue: usize) -> Option<&ID3D12Fence> {
+        self.fences.get(queue)
+    }
+
     /// The host device as `ID3D12Device10` if it reports relaxed format
     /// casting (`D3D12_OPTIONS12.RelaxedFormatCastingSupported`): what makes
     /// a texture castable to formats outside its family
@@ -32127,6 +32133,48 @@ impl Host {
             } else {
                 u64::MAX
             };
+            let to = presentq::tail_overlap();
+            if to.is_eligible() {
+                let mut ov_touch = larp_rendergraph::overlap::Touch::default();
+                for l in runs {
+                    if l.has_named.load(Ordering::Relaxed) {
+                        let named = l.named.lock();
+                        for (&key, n) in named.iter() {
+                            if n.write {
+                                ov_touch.record_write_tex(key as u64);
+                            } else {
+                                ov_touch.record_read_tex(
+                                    key as u64,
+                                    larp_rendergraph::overlap::ReadKind::View(0),
+                                );
+                            }
+                        }
+                    }
+                    if l.rt_read.load(Ordering::Relaxed) || l.rt_write.load(Ordering::Relaxed) {
+                        ov_touch.ray_structures_touched = true;
+                    }
+                    if l.has_raw_backs.load(Ordering::Relaxed)
+                        || l.has_readback_objs.load(Ordering::Relaxed)
+                    {
+                        ov_touch.asks_clock_or_query = true;
+                    }
+                }
+                let _ = to.check_next_list(&ov_touch);
+                if !ov_touch.twin_overrides.is_empty() {
+                    let _ = to.sorts_out_list(
+                        &mut ov_touch,
+                        larp_rendergraph::overlap::ListSide::After,
+                    );
+                }
+                if queue == crate::queues::COMPUTE
+                    || runs.last().is_some_and(|r| r.is_compute_list())
+                {
+                    if !to.has_active_end() {
+                        to.begin_end(&[]);
+                    }
+                    to.add_tail_list(&ov_touch);
+                }
+            }
             crate::submitzones::to(crate::submitzones::Place::Execute);
             crate::watchdog::mark(crate::watchdog::SUBMIT, crate::watchdog::SUBMIT_EXEC);
             let signalled = crate::submitzones::host(|| {
@@ -42619,6 +42667,7 @@ impl Host {
             };
             match action {
                 ResizeAction::Recreate => {
+                    let _resize_guard = presentq::ResizeInFlightGuard::enter();
                     let target_hwnd = p.hwnd;
                     let was_fallback = p.fallback;
                     tracing::info!(
@@ -42656,6 +42705,7 @@ impl Host {
                     }
                 }
                 ResizeAction::Resize => {
+                    let _resize_guard = presentq::ResizeInFlightGuard::enter();
                     const RESIZE_BURST_WINDOW_MS: u64 = 5_000;
                     const RESIZE_BURST_LIMIT: u32 = 8;
                     static RESIZE_BURST: Mutex<(u64, u32)> = Mutex::new((0, 0));
@@ -43692,17 +43742,41 @@ impl Host {
             }
             {
                 let to = presentq::tail_overlap();
+                let camera_cut = crate::rr::take_camera_cut();
+                if camera_cut {
+                    let _ = to.on_camera_cut();
+                }
+                let resizing = crate::slfg::resizing() || presentq::resizing_in_flight();
                 let inputs = presentq::TailOverlapInputs::from_live_state(
-                    0,
-                    false,
-                    false,
+                    to.steady_frames(),
+                    camera_cut,
+                    resizing,
                     streamline,
                     !streamline && crate::dlssfg::skodar_asked(),
                 );
-                let _ = to.evaluate_frame(inputs);
+                let elig = to.evaluate_frame(inputs);
+                if elig.eligible {
+                    let _ = to.arm_exposure_for_end();
+                    if to.has_active_end() {
+                        let mut present_reads = Vec::with_capacity(1 + over.len());
+                        present_reads.push(std::ptr::from_ref(shown) as usize as u64);
+                        for plane in &over {
+                            present_reads.push(std::ptr::from_ref(plane.0) as usize as u64);
+                        }
+                        let _ = to.finalize_end(&present_reads);
+                    }
+                } else {
+                    to.cancel_active_end();
+                    to.settle_exposure_if_pending();
+                }
                 let _ = to.drain_retired_twins(FINISHED.load(Ordering::Acquire));
+                crate::copyback::shelf::reap_completed();
                 if frame == 120 || (frame > 0 && frame.is_multiple_of(600)) {
                     tracing::info!(frame, "{}", to.format_telemetry_line());
+                    let (went, full, twice, _) = crate::copyback::shelf::shelf().stats();
+                    if went + full + twice > 0 {
+                        tracing::info!(frame, "{}", crate::copyback::shelf::shelf().format_line());
+                    }
                 }
             }
             if let Some(on_present) = async_post
@@ -43869,6 +43943,7 @@ impl Host {
         if let Some(p) = presenter.as_ref() {
             if prepared {
                 release_old_swap_chain_buffers(p);
+                let _ = presentq::tail_overlap().drain_retired_after_idle();
             }
             window_destroyed(p.hwnd.0);
         }

@@ -3893,6 +3893,61 @@ pub(crate) enum StagedFast<'a> {
     },
 }
 
+/// Zero-overhead logical `TwinPlan` slot-remap gate (`NS3-9.2`).
+/// Lives outside `Kept` so CL0/CL1 layout and cache footprint remain untouched
+/// when no logical twins are active (single predicted-not-taken branch).
+static TWIN_REMAP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TWIN_SLOT_REMAP: std::sync::LazyLock<std::sync::RwLock<HashMap<u32, u32>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
+
+/// Registers or updates a logical `TwinPlan` heap-slot remap (`src_slot -> twin_slot`).
+pub(crate) fn set_twin_slot_remap(src_slot: u32, twin_slot: u32) {
+    let mut map = TWIN_SLOT_REMAP.write().unwrap_or_else(|e| e.into_inner());
+    map.insert(src_slot, twin_slot);
+    TWIN_REMAP_ACTIVE.store(true, Release);
+}
+
+/// Removes any logical `TwinPlan` remap targeting `twin_slot`, restoring the live slot.
+pub(crate) fn clear_twin_slot_remaps_matching(twin_slot: u32) {
+    if !TWIN_REMAP_ACTIVE.load(Acquire) {
+        return;
+    }
+    let mut map = TWIN_SLOT_REMAP.write().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, &mut dst| dst != twin_slot);
+    if map.is_empty() {
+        TWIN_REMAP_ACTIVE.store(false, Release);
+    }
+}
+
+/// Clears all logical `TwinPlan` slot remaps (resize / camera cut / teardown).
+pub(crate) fn clear_all_twin_slot_remaps() {
+    if !TWIN_REMAP_ACTIVE.load(Acquire) {
+        return;
+    }
+    let mut map = TWIN_SLOT_REMAP.write().unwrap_or_else(|e| e.into_inner());
+    map.clear();
+    TWIN_REMAP_ACTIVE.store(false, Release);
+}
+
+#[inline(always)]
+pub(crate) fn remap_twin_slot(index: u32) -> u32 {
+    if !TWIN_REMAP_ACTIVE.load(Relaxed) {
+        return index;
+    }
+    remap_twin_slot_slow(index)
+}
+
+#[cold]
+#[inline(never)]
+fn remap_twin_slot_slow(index: u32) -> u32 {
+    TWIN_SLOT_REMAP
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&index)
+        .copied()
+        .unwrap_or(index)
+}
+
 impl Taken {
     fn kept(kept: &Arc<Kept>, found: Found, made: bool, domain: u8) -> Self {
         Taken { shows: Shows::Kept(Arc::as_ptr(kept)), found, made, domain }
@@ -4011,6 +4066,14 @@ impl Taken {
             Shows::Kept(k) => live_ref(*k).index,
             Shows::Framed(f) => live_ref(*f).index,
         }
+    }
+
+    /// Logical heap-slot index after applying any active `TwinPlan` remap (`NS3-9.2`).
+    /// Keeps [`Self::index`] invariant for raw cache `debug_assert_eq!` checks while
+    /// adding zero cache misses on `Kept` CL0/CL1 when `TwinPlan` is empty.
+    #[inline(always)]
+    pub(crate) fn logical_index(&self) -> u32 {
+        remap_twin_slot(self.index())
     }
 
     #[inline(always)]
@@ -7745,5 +7808,31 @@ mod ranged_tests {
         assert!(!super::should_abandon_closed_list(false, meta, 99_999, 99_999, true));
         let pinned = super::ClosedListMeta { pinned: true, ..meta };
         assert!(!super::should_abandon_closed_list(true, pinned, 99_999, 99_999, true));
+    }
+
+    #[test]
+    fn twin_slot_remap_hook_zero_cost_when_empty_and_restores_cleanly() {
+        super::clear_all_twin_slot_remaps();
+        assert!(!super::TWIN_REMAP_ACTIVE.load(super::Acquire));
+        assert_eq!(super::remap_twin_slot(42), 42);
+
+        super::set_twin_slot_remap(42, 900);
+        super::set_twin_slot_remap(43, 900);
+        super::set_twin_slot_remap(44, 901);
+        assert!(super::TWIN_REMAP_ACTIVE.load(super::Acquire));
+        assert_eq!(super::remap_twin_slot(42), 900);
+        assert_eq!(super::remap_twin_slot(43), 900);
+        assert_eq!(super::remap_twin_slot(44), 901);
+        assert_eq!(super::remap_twin_slot(99), 99);
+
+        super::clear_twin_slot_remaps_matching(900);
+        assert_eq!(super::remap_twin_slot(42), 42);
+        assert_eq!(super::remap_twin_slot(43), 43);
+        assert_eq!(super::remap_twin_slot(44), 901);
+        assert!(super::TWIN_REMAP_ACTIVE.load(super::Acquire));
+
+        super::clear_all_twin_slot_remaps();
+        assert_eq!(super::remap_twin_slot(44), 44);
+        assert!(!super::TWIN_REMAP_ACTIVE.load(super::Acquire));
     }
 }

@@ -369,7 +369,6 @@ fn report() {
 
 /// True when `shader_hash` is the 16-byte end-of-frame exposure measurement pass.
 #[inline]
-#[allow(dead_code)] // Wired into host.rs/queues.rs post-W19.
 pub(crate) fn is_exposure_measure_shader(shader_hash: u64) -> bool {
     shader_hash == EXPOSURE_MEASURE_SHADER_HASH
 }
@@ -378,7 +377,6 @@ pub(crate) fn is_exposure_measure_shader(shader_hash: u64) -> bool {
 /// When cross-frame tail overlap is active and `!camera_cut`, writes route through
 /// a 256-byte owned UAV buffer and settle into the title's 16-byte slot right before
 /// the next frame's tail begins; cuts and inactive overlap fall back directly.
-#[allow(dead_code)] // Wired into host.rs/queues.rs post-W19.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DeferredExposure {
     inner: ExposureDefer,
@@ -388,7 +386,6 @@ pub(crate) struct DeferredExposure {
     pending_copies: u64,
 }
 
-#[allow(dead_code)] // Wired into host.rs/queues.rs post-W19.
 impl DeferredExposure {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -470,7 +467,6 @@ impl DeferredExposure {
 }
 
 /// Allocates the 256-byte default-heap UAV buffer used for deferred 16-byte exposure writes.
-#[allow(dead_code)] // Wired into host.rs/queues.rs post-W19.
 pub(crate) fn create_owned_exposure_buffer(device: &ID3D12Device) -> windows::core::Result<ID3D12Resource> {
     let device10: ID3D12Device10 = device.cast()?;
     let heap = D3D12_HEAP_PROPERTIES {
@@ -506,7 +502,6 @@ pub(crate) fn create_owned_exposure_buffer(device: &ID3D12Device) -> windows::co
 }
 
 /// Creates a raw `R32_TYPELESS` UAV covering the 16-byte deferred exposure payload.
-#[allow(dead_code)] // Wired into host.rs/queues.rs post-W19.
 pub(crate) fn write_owned_exposure_uav(
     device: &ID3D12Device,
     owned: &ID3D12Resource,
@@ -526,6 +521,99 @@ pub(crate) fn write_owned_exposure_uav(
     };
     // SAFETY: `owned` is a live 256 B UAV buffer and `dest_descriptor` is an unsubmitted host slot.
     unsafe { device.CreateUnorderedAccessView(owned, None, Some(&desc), dest_descriptor) };
+}
+
+/// Flushes a staged 16-byte deferred exposure payload from `owned` into `dest`
+/// at `dest_offset`, bracketing with legal per-buffer Enhanced Barriers on both
+/// `DIRECT` and `COMPUTE` command lists (`D3D12_BARRIER_SYNC_COMPUTE_SHADING`
+/// when `compute_list == true`, never `ALL_SHADING` on compute lists).
+pub(crate) fn record_deferred_exposure_copy(
+    list: &ID3D12GraphicsCommandList,
+    owned: &ID3D12Resource,
+    dest: &ID3D12Resource,
+    dest_offset: u64,
+    bytes: u64,
+    compute_list: bool,
+) {
+    if bytes == 0 {
+        return;
+    }
+    let sync_shader = if compute_list {
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING
+    } else {
+        D3D12_BARRIER_SYNC_ALL_SHADING
+    };
+    if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+        // SAFETY: `owned` and `dest` are live buffers; `ManuallyDrop` inside
+        // `D3D12_BUFFER_BARRIER::pResource` suppresses extra Drop/Release.
+        let pre = [
+            D3D12_BUFFER_BARRIER {
+                SyncBefore: sync_shader,
+                SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                pResource: unsafe { std::mem::transmute_copy(owned) },
+                Offset: 0,
+                Size: u64::MAX,
+            },
+            D3D12_BUFFER_BARRIER {
+                SyncBefore: sync_shader | D3D12_BARRIER_SYNC_COPY,
+                SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                    | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                    | D3D12_BARRIER_ACCESS_COPY_DEST,
+                AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
+                pResource: unsafe { std::mem::transmute_copy(dest) },
+                Offset: 0,
+                Size: u64::MAX,
+            },
+        ];
+        let pre_group = [D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: pre.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: pre.as_ptr(),
+            },
+        }];
+        let post = [
+            D3D12_BUFFER_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                AccessBefore: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                pResource: unsafe { std::mem::transmute_copy(owned) },
+                Offset: 0,
+                Size: u64::MAX,
+            },
+            D3D12_BUFFER_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                SyncAfter: sync_shader | D3D12_BARRIER_SYNC_COPY,
+                AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+                AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                    | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                    | D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                pResource: unsafe { std::mem::transmute_copy(dest) },
+                Offset: 0,
+                Size: u64::MAX,
+            },
+        ];
+        let post_group = [D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: post.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: post.as_ptr(),
+            },
+        }];
+        // SAFETY: `list7` is open; `owned` is 256 B >= `bytes` and `dest` covers `dest_offset..dest_offset + bytes`.
+        unsafe {
+            list7.Barrier(&pre_group);
+            list.CopyBufferRegion(dest, dest_offset, owned, 0, bytes);
+            list7.Barrier(&post_group);
+        }
+    } else {
+        // SAFETY: fallback copy when ID3D12GraphicsCommandList7 is unavailable.
+        unsafe { list.CopyBufferRegion(dest, dest_offset, owned, 0, bytes) };
+    }
 }
 
 #[cfg(test)]

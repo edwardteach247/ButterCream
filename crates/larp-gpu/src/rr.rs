@@ -761,6 +761,16 @@ pub(crate) fn eval_succeeded() {
     USED.fetch_add(1, Relaxed);
 }
 
+static CAMERA_CUT_PENDING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn camera_cut_pending() -> bool {
+    CAMERA_CUT_PENDING.load(Acquire)
+}
+
+pub(crate) fn take_camera_cut() -> bool {
+    CAMERA_CUT_PENDING.swap(false, AcqRel)
+}
+
 pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     gbuffer::reset(keep_frame);
     sources::reset(keep_frame);
@@ -768,6 +778,7 @@ pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
     let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
     if keep_frame.is_none() {
+        CAMERA_CUT_PENDING.store(true, Release);
         hit::invalidate();
         crate::rrraw::clear();
     }

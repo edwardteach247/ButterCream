@@ -9773,6 +9773,46 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             crate::nullviews::clear();
+            if compute
+                && stage.shader.hash.len() == 16
+                && stage.shader.hash.eq_ignore_ascii_case("3fe821a8916a4564")
+                && u64::from_str_radix(&stage.shader.hash, 16)
+                    .ok()
+                    .is_some_and(crate::copyback::exposure::is_exposure_measure_shader)
+            {
+                let to = crate::host::presentq::tail_overlap();
+                if to.has_pending_exposure_copy() {
+                    let _ = to.flush_pending_exposure_copy(list);
+                }
+                if let Some(slot_va) = address
+                    && let Some(host_ctx) = crate::host::host()
+                    && matches!(
+                        to.plan_exposure_write(slot_va),
+                        larp_rendergraph::overlap::ExposureWritePlan::RedirectToOwned { .. }
+                    )
+                    && let Some(owned) = to.get_or_create_owned_exposure_buffer(&host_ctx.device)
+                {
+                    let heap = match self.heaps[0] {
+                        0 => None,
+                        h => Some(crate::descriptor::heap(h as This)),
+                    };
+                    if let Some((heap, host_heap)) = heap.and_then(|h| Some((h, h.host()?)))
+                        && let Some(index) = self.single(heap.key(), host_heap)
+                    {
+                        crate::copyback::exposure::write_owned_exposure_uav(
+                            &host_ctx.device,
+                            owned,
+                            host_heap.cpu(index),
+                        );
+                        let handle = host_heap.gpu_handle(index);
+                        // SAFETY: an open list; dynamic slot is in the bound view heap.
+                        unsafe { self.sent.set(list, true, param, Arg::Table, handle.ptr) };
+                        #[cfg(feature = "diagnostics")]
+                        crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
+                        continue;
+                    }
+                }
+            }
             if !self.root_uav(list, address, param, compute, writes) {
                 return false;
             }
@@ -10831,6 +10871,9 @@ impl State {
             for stage in &p.stages {
                 crate::barriers::exposure_wait(list, &stage.shader.hash);
             }
+        }
+        if crate::host::presentq::tail_overlap().has_pending_exposure_copy() {
+            let _ = crate::host::presentq::tail_overlap().flush_pending_exposure_copy(list);
         }
         let cull_chain = cull_wait_chain_fast() && is_cull_chain_pipeline(p);
         if cull_chain {
@@ -17294,7 +17337,7 @@ impl State {
             drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(kind == ResourceType::Cbv));
         }
         let entry = Entry {
-            word: taken.index(),
+            word: taken.logical_index(),
             owed: ready.is_none(),
             lasts: ready.unwrap_or(Lasts::Counts),
             own: Own::None,
@@ -17803,7 +17846,7 @@ impl State {
             if read {
                 taken.prefetch_target();
             }
-            let index = taken.index();
+            let index = taken.logical_index();
             let (n, was_named) = if known_seen.2 != 0 && index == known_seen.0 {
                 (Some(known_seen.1), known_seen.2 == 2)
             } else if let Some(n) = stage_ctx.numbered(index) {
@@ -20272,7 +20315,7 @@ impl State {
                 && let crate::descriptor::stage::Got::Staged(taken) =
                     crate::descriptor::stage::take(&rec, self.live.as_live())
             {
-                let handle = host.gpu_handle(taken.index());
+                let handle = host.gpu_handle(taken.logical_index());
                 if handle.ptr != 0 {
                     return Some(handle);
                 }

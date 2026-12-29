@@ -66,7 +66,7 @@
 //! reads, which names it.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -187,6 +187,14 @@ pub(crate) struct Kept {
     size: u64,
     /// The host texture's subresource 0 in the buffer, at offset 0.
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    /// Valid unpadded byte width per row (`GetCopyableFootprints::pRowSizeInBytes`)
+    /// and row count for row-tight `copyback::shelf` drains.
+    row_bytes: u32,
+    rows: u32,
+    /// Last frame tag (`frame.wrapping_add(1)`, 0 = never) in which this target was copied.
+    shelf_frame: AtomicU64,
+    /// Set once a texture is written >1x in the same frame; keeps it inline permanently.
+    shelf_twice: AtomicBool,
     /// The frames the copies in the air were sent in, oldest first.
     in_air: Mutex<VecDeque<u64>>,
     /// The frame the last copy that has run was sent in, plus one (0:
@@ -350,11 +358,11 @@ pub(super) fn through(
     }
     let mut pairs: Vec<(Arc<Kept>, Arc<HostTexture>)> = work
         .into_iter()
-        .map(|super::Back(k, copy, _, _)| (k, copy))
+        .map(|super::Back(k, copy, _, _, _)| (k, copy))
         .collect();
     through_parts(&parts, &mut pairs)
         .into_iter()
-        .map(|(k, copy)| super::Back(k, copy, super::UNSENT, 0))
+        .map(|(k, copy)| super::Back(k, copy, super::UNSENT, 0, None))
         .collect()
 }
 
@@ -522,6 +530,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     }
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut rows = 0u32;
+    let mut row_bytes = 0u64;
     let mut total = 0u64;
     // SAFETY: outputs for one subresource.
     unsafe {
@@ -532,7 +541,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
             0,
             Some(&raw mut footprint),
             Some(&raw mut rows),
-            None,
+            Some(&raw mut row_bytes),
             Some(&raw mut total),
         )
     };
@@ -593,6 +602,10 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         data: block.data,
         size: block.size,
         footprint,
+        row_bytes: row_bytes.min(u64::from(u32::MAX)) as u32,
+        rows,
+        shelf_frame: AtomicU64::new(0),
+        shelf_twice: AtomicBool::new(false),
         in_air: Mutex::default(),
         ran_sent: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
@@ -705,9 +718,9 @@ pub(super) fn written(
         for run in runs {
             run.visit_wrote(|resource, copy| {
                 if let Some(k) = kepts.by_resource.get(&resource)
-                    && !work.iter().any(|super::Back(w, _, _, _)| Arc::ptr_eq(w, k))
+                    && !work.iter().any(|super::Back(w, _, _, _, _)| Arc::ptr_eq(w, k))
                 {
-                    work.push(super::Back(k.clone(), copy.clone(), super::UNSENT, 0));
+                    work.push(super::Back(k.clone(), copy.clone(), super::UNSENT, 0, None));
                 }
             });
         }
@@ -719,29 +732,81 @@ pub(super) fn written(
             (
                 f.case,
                 copy.flags(),
-                work.iter().any(|super::Back(w, _, _, _)| Arc::ptr_eq(w, f)),
+                work.iter().any(|super::Back(w, _, _, _, _)| Arc::ptr_eq(w, f)),
             )
         });
-        first.retain(|(f, _)| !work.iter().any(|super::Back(w, _, _, _)| Arc::ptr_eq(w, f)));
+        first.retain(|(f, _)| !work.iter().any(|super::Back(w, _, _, _, _)| Arc::ptr_eq(w, f)));
         add(FIRST_COPIES, first.len() as u64);
         work.extend(
             first
                 .into_iter()
-                .map(|(k, copy)| super::Back(k, copy, super::UNSENT, 0)),
+                .map(|(k, copy)| super::Back(k, copy, super::UNSENT, 0, None)),
         );
     }
     through(runs, vb_meta, work)
 }
 
-/// Records the copies of `work` ([`written`]) into `list`: each host
-/// texture's subresource 0 into its buffer. The textures are in the copy
-/// source state (`super::behind`'s barriers).
+/// Records the copies of `work` ([`written`]) into `list`: each host texture's
+/// subresource 0 into either the lazy 16 MiB `DEFAULT` shelf (when on a compute
+/// list with `k.expo.is_none()` and not written >1x in `frame`) or directly into
+/// its readback buffer. Returns post-signal `COPY` drain descriptors for any
+/// shelf-staged entries.
 pub(super) fn record(
+    host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
     work: &mut [super::Back],
     number: u64,
-) {
-    for super::Back(k, copy, _, seq_out) in work {
+    compute_shelf: bool,
+    frame: u64,
+) -> Vec<super::shelf::Drain> {
+    let mut drains = Vec::new();
+    let frame_tag = frame.wrapping_add(1);
+    for super::Back(k, copy, _, seq_out, room_out) in work {
+        if compute_shelf && k.expo.is_none() {
+            if k.shelf_twice.load(Relaxed) {
+                super::shelf::shelf().note_twice();
+            } else if k.shelf_frame.swap(frame_tag, Relaxed) == frame_tag {
+                k.shelf_twice.store(true, Relaxed);
+                super::shelf::shelf().note_twice();
+            } else if let Some((room, shelf_buf, shelf_off)) =
+                super::shelf::shelf().take(&host.device, k.size)
+            {
+                let mut footprint = k.footprint;
+                footprint.Offset = shelf_off;
+                *seq_out = 0;
+                *room_out = Some(Arc::clone(&room));
+                // SAFETY: open compute list; `shelf_buf` and `copy.texture` are live and
+                // `shelf_off` is 512 B aligned with `k.size` bytes reserved exclusively.
+                unsafe {
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(shelf_buf),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                    };
+                    let src = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&copy.texture),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                }
+                drains.push(super::shelf::Drain::new(
+                    shelf_buf.clone(),
+                    shelf_off,
+                    k.buffer.clone(),
+                    0,
+                    k.footprint.Footprint.RowPitch,
+                    k.row_bytes,
+                    k.rows,
+                    k.footprint.Footprint.Depth.max(1),
+                    k.size,
+                    room,
+                ));
+                continue;
+            }
+        } else if !compute_shelf {
+            k.shelf_frame.store(frame_tag, Relaxed);
+        }
         let mut footprint = k.footprint;
         let (seq, offset) = k.expo.as_ref().map_or((0, 0), |e| e.recorded(number));
         footprint.Offset += offset;
@@ -761,11 +826,12 @@ pub(super) fn record(
             list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
         }
     }
+    drains
 }
 
 /// The copies of `work` were recorded behind a submission sent in `frame`.
 pub(super) fn sent(work: &mut [super::Back], frame: u64) {
-    for super::Back(k, _, sent, _) in work {
+    for super::Back(k, _, sent, _, _) in work {
         *sent = frame;
         add(COPIES_BY + k.case as usize, 1);
         add(COPY_BYTES_BY + k.case as usize, k.size);
@@ -778,7 +844,7 @@ pub(super) fn sent(work: &mut [super::Back], frame: u64) {
 pub(super) fn not_recorded(work: &[super::Back]) {
     add(NOT_RECORDED, work.len() as u64);
     let mut kepts = kept_mut();
-    for super::Back(k, copy, _, _) in work {
+    for super::Back(k, copy, _, _, _) in work {
         if kepts.by_resource.values().any(|live| Arc::ptr_eq(live, k)) && !kepts.first.iter().any(|(f, _)| Arc::ptr_eq(f, k)) {
             kepts.first.push((k.clone(), copy.clone()));
         }
