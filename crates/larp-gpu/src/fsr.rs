@@ -2527,9 +2527,15 @@ void larp_fsr_dering(
     uint total = tile_w * tile_h;
     int2 lim = int2(int(src_w) - 1, int(src_h) - 1);
     bool in_out = id.x < out_w && id.y < out_h;
+    float2 out_size = float2(out_w, out_h);
+    float2 limit = out_size * 0.245f;
+    float2 g_min_uv = (float2(gid.xy * 16u) + 0.5f) / out_size;
+    float2 g_max_uv = (float2(gid.xy * 16u + 15u) + 0.5f) / out_size;
+    bool group_near_edge = mv_w != 0u && any(min(g_min_uv, 1.0f - g_max_uv) * out_size < limit);
     // Load the exact render-res tile covering this 16x16 output group (<=18x18 for <=1.0x
     // upscale; 13x13=169 single-pass loads at Quality 2/3x -> 2.36x fewer src.Load taps
-    // and 4x fewer groups/barriers vs 8x8).
+    // and 4x fewer groups/barriers vs 8x8). Keep mv_tex out of LDS so the group barrier
+    // never stalls waiting on motion vectors.
     for (uint k = gi; k < total; k += 256u) {
         uint ty = k / tile_w;
         uint tx = k - ty * tile_w;
@@ -2565,11 +2571,6 @@ void larp_fsr_dering(
     }
     bool need_dering = any_ok && max_l > min_l * 4.0 + 0.25;
     float edge_weight = 0.0;
-    float2 out_size = float2(out_w, out_h);
-    float2 limit = out_size * 0.245f;
-    float2 g_min_uv = (float2(gid.xy * 16u) + 0.5f) / out_size;
-    float2 g_max_uv = (float2(gid.xy * 16u + 15u) + 0.5f) / out_size;
-    bool group_near_edge = mv_w != 0u && any(min(g_min_uv, 1.0f - g_max_uv) * out_size < limit);
     float2 uv = (float2(id.xy) + 0.5f) / out_size;
     if (group_near_edge) {
         float2 margin = min(uv, 1.0f - uv) * out_size;
@@ -2578,22 +2579,23 @@ void larp_fsr_dering(
             int2 mv_p = clamp(int2(floor(uv * float2(mv_w, mv_h))), int2(0, 0), mv_lim);
             float2 raw_mv = mv_tex.Load(int3(mv_p, 0)).xy;
             float2 mv_scale = float2(mv_scale_x, mv_scale_y);
-            float2 flow = (!is_nonfinite2(raw_mv) && !is_nonfinite2(mv_scale))
-                ? (0.5f * raw_mv * mv_scale / float2(mv_w, mv_h))
-                : float2(0.0f, 0.0f);
-            float2 stepPx = abs(flow * out_size);
-            if (!is_nonfinite2(stepPx) && all(stepPx <= out_size)) {
-                float2 amount = smoothstep(float2(0.7f, 0.7f), float2(3.0f, 3.0f), stepPx);
-                float2 inward = -flow * sign(uv - 0.5f);
-                float2 stretch = smoothstep(float2(0.008f, 0.008f), float2(0.11f, 0.11f), inward);
-                float2 pad = min(out_size * 0.068f, stepPx * stretch * 0.50f);
-                float taper_hi = clamp(out_size.y * 0.047f, 12.0f, 112.0f);
-                float2 taper = clamp(stepPx, float2(2.0f, 2.0f), float2(taper_hi, taper_hi));
-                float2 outside = 1.0f - smoothstep(float2(0.0f, 0.0f), taper, margin - stepPx - pad);
-                float2 coverage = outside * amount * (1.0f - smoothstep(0.79f * limit, limit, margin));
-                float w = max(coverage.x, coverage.y);
-                if (!is_nonfinite1(w) && w >= 1.0f / 512.0f) {
-                    edge_weight = w;
+            if (!is_nonfinite2(raw_mv) && !is_nonfinite2(mv_scale)) {
+                float2 flow = 0.5f * raw_mv * mv_scale / float2(mv_w, mv_h);
+                float2 stepPx = abs(flow * out_size);
+                // Early-out stationary/sub-0.7px pixels before 3 smoothsteps + sign/pad math.
+                if (!is_nonfinite2(stepPx) && any(stepPx > 0.7f) && all(stepPx <= out_size)) {
+                    float2 amount = smoothstep(float2(0.7f, 0.7f), float2(3.0f, 3.0f), stepPx);
+                    float2 inward = -flow * sign(uv - 0.5f);
+                    float2 stretch = smoothstep(float2(0.008f, 0.008f), float2(0.11f, 0.11f), inward);
+                    float2 pad = min(out_size * 0.068f, stepPx * stretch * 0.50f);
+                    float taper_hi = clamp(out_size.y * 0.047f, 12.0f, 112.0f);
+                    float2 taper = clamp(stepPx, float2(2.0f, 2.0f), float2(taper_hi, taper_hi));
+                    float2 outside = 1.0f - smoothstep(float2(0.0f, 0.0f), taper, margin - stepPx - pad);
+                    float2 coverage = outside * amount * (1.0f - smoothstep(0.79f * limit, limit, margin));
+                    float w = max(coverage.x, coverage.y);
+                    if (!is_nonfinite1(w) && w >= 1.0f / 512.0f) {
+                        edge_weight = w;
+                    }
                 }
             }
         }
