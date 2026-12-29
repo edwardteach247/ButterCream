@@ -1424,7 +1424,16 @@ pub(crate) fn tag(
     } else {
         want_mult.saturating_sub(1).min(r.most)
     };
-    if wanted_interp > 0 && wanted_interp != r.interpolated {
+    if should_pause_before_set_interpolated(wanted_interp, r.interpolated) {
+        // Pause before changing the interpolated count so the next tagged frame resets history cleanly (`20-tequila ef01cace`).
+        set_enabled(api, r, false);
+        let pauses = INTERP_PAUSES.fetch_add(1, Relaxed) + 1;
+        tracing::info!(
+            xefg_interp_pauses = pauses,
+            from = r.interpolated,
+            to = wanted_interp,
+            "XeSS frame generation: paused before changing interpolation count (xefg_interp_pauses)"
+        );
         // SAFETY: live XeFG handle under presenter lock.
         if unsafe { (api.set_interpolated)(r.fg, wanted_interp) } == SUCCESS {
             r.interpolated = wanted_interp;
@@ -1613,6 +1622,25 @@ fn report() {
     );
 }
 
+static INTERP_PAUSES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn should_pause_before_set_interpolated(wanted_interp: u32, current_interp: u32) -> bool {
+    wanted_interp > 0 && wanted_interp != current_interp
+}
+
+/// Evaluates `last_status` return code and `frame_gen_result` while enabled
+/// (`NS3-9.1` / `20-tequila ef01cace`).
+fn present_outcome(enabled: bool, status_code: i32, status: &PresentStatus) -> Result<u32, String> {
+    if status_code != SUCCESS {
+        return Err(format!("last_status query failed ({status_code})"));
+    }
+    if enabled && status.frame_gen_result < 0 {
+        return Err(format!("generating failed ({})", status.frame_gen_result));
+    }
+    Ok(status.frames_presented.saturating_sub(1))
+}
+
 fn set_enabled(api: &Api, r: &mut Running, on: bool) {
     if r.enabled != on {
         // SAFETY: live XeFG handle.
@@ -1687,6 +1715,7 @@ pub(crate) fn after_present() {
         r.tagged_streak = 0;
     }
     let first_generated = record_present(&SHOWN_EACH, &GENERATED, r.enabled, status_code, &status);
+    let outcome = present_outcome(r.enabled, status_code, &status);
     if status_code != SUCCESS {
         static SAID_QUERY_FAIL: AtomicU64 = AtomicU64::new(0);
         let n = SAID_QUERY_FAIL.fetch_add(1, Relaxed);
@@ -1694,6 +1723,7 @@ pub(crate) fn after_present() {
             tracing::warn!(
                 code = status_code,
                 count = n + 1,
+                error = outcome.as_ref().err().map_or("", String::as_str),
                 "XeSS frame generation: last_status query failed; clearing observed state"
             );
         }
@@ -1733,7 +1763,7 @@ pub(crate) fn after_present() {
     LAST_ENABLED.store(status.is_frame_gen_enabled, Relaxed);
     report();
     if r.enabled {
-        let healthy = status.frame_gen_result >= 0 && (!r.tagged || status.frames_presented > 0);
+        let healthy = outcome.is_ok() && (!r.tagged || status.frames_presented > 0);
         if !healthy {
             static SAID_FAIL: AtomicU64 = AtomicU64::new(0);
             let n = SAID_FAIL.fetch_add(1, Relaxed);
@@ -2063,5 +2093,18 @@ mod tests {
             MaxDepth: 1.0,
         };
         assert_eq!(content_rect(Some(vp_oob), [1920, 1080]), ([0, 1079], [1920, 1]));
+    }
+
+    #[test]
+    fn xefg_pauses_before_live_interpolation_change_and_checks_present_outcome() {
+        assert!(should_pause_before_set_interpolated(2, 1));
+        assert!(!should_pause_before_set_interpolated(1, 1));
+        assert!(!should_pause_before_set_interpolated(0, 1));
+        let ok = PresentStatus { frames_presented: 2, frame_gen_result: 0, is_frame_gen_enabled: 1 };
+        let bad = PresentStatus { frames_presented: 2, frame_gen_result: -19, is_frame_gen_enabled: 1 };
+        assert_eq!(present_outcome(true, SUCCESS, &ok), Ok(1));
+        assert!(present_outcome(true, -5, &ok).is_err());
+        assert!(present_outcome(true, SUCCESS, &bad).is_err());
+        assert_eq!(present_outcome(false, SUCCESS, &bad), Ok(1));
     }
 }

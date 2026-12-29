@@ -1247,9 +1247,37 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<(u64
 }
 
 /// The title's upscaler dispatch was answered on `list`, the host side of
+static SANITIZED_MOTION_COPIES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn sanitized_motion_matches(clean: &ID3D12Resource, target: &ID3D12Resource) -> bool {
+    // SAFETY: plain COM GetDesc on live D3D12 resources.
+    let (cd, td) = unsafe { (clean.GetDesc(), target.GetDesc()) };
+    cd.Width == td.Width && cd.Height == td.Height && cd.Format == td.Format
+}
+
+#[inline]
+fn motion_copy_barrier_states() -> (D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES) {
+    (
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+    )
+}
+
 /// `title_list`: the frame's depth and motion vectors are copied where the
-/// dispatch stands, and its camera is read.
+/// dispatch stands, and its camera is read. When `sanitized_vectors` is `Some`
+/// (produced by `dlss::sanitize` in `NON_PIXEL_SHADER_RESOURCE` state with
+/// matching size/format), copy that sanitized motion buffer for FG / XeFG.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    dispatched_with_sanitized_vectors(list, title_list, d, None);
+}
+
+pub(crate) fn dispatched_with_sanitized_vectors(
+    list: &HostList,
+    title_list: This,
+    d: &Dispatched,
+    sanitized_vectors: Option<&ID3D12Resource>,
+) {
     // Streamline's frame generation (`crate::slfg` or `crate::skodar`) or Intel XeFG tags the same copies.
     let sl_active = crate::slfg::live() && (dlss_chosen() || crate::slfg::generating() != 0);
     let streamline = sl_active || (skodar_asked() && crate::skodar::ready());
@@ -1264,17 +1292,40 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     };
     let (depth, vectors) = (&depth_copy.texture, &vectors_copy.texture);
     let Some((generation, copies)) = input_copies(depth, vectors) else { return };
+    let clean_mv = sanitized_vectors.filter(|clean| sanitized_motion_matches(clean, &copies.vectors));
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
-    crate::list::uses(list, d.vectors, COPY_SOURCE);
+    if clean_mv.is_none() {
+        crate::list::uses(list, d.vectors, COPY_SOURCE);
+    }
     // Bracket title depth/vectors to COPY_SOURCE when resting in exact
     // `LAYOUT_SHADER_RESOURCE` (`V3-4.4` `LARP_EXACT_SRV_LAYOUT=1`), and keep
     // our private FG copies in `INPUT_REST`.
     crate::barriers::loom_work(list);
     let (there, back) = crate::barriers::bracket_layer_copy(list, &depth_copy, None);
-    let (v_there, v_back) = crate::barriers::bracket_layer_copy(list, &vectors_copy, None);
     // SAFETY: live open command list; query queue type once for Enhanced Barrier sync masks.
     let list_type = unsafe { list.list7.GetType() };
+    let (v_there, v_back) = if let Some(clean) = clean_mv {
+        let (rest, copy_src) = motion_copy_barrier_states();
+        (
+            vec![crate::barriers::state_transition_texture(clean, rest, copy_src, list_type)],
+            vec![crate::barriers::state_transition_texture(clean, copy_src, rest, list_type)],
+        )
+    } else {
+        let (vt, vb) = crate::barriers::bracket_layer_copy(list, &vectors_copy, None);
+        (vt.to_vec(), vb.to_vec())
+    };
+    let src_vectors = clean_mv.unwrap_or(vectors);
+    if let Some(clean) = clean_mv {
+        list.keep(clean);
+        let n = SANITIZED_MOTION_COPIES.fetch_add(1, Relaxed) + 1;
+        if n == 1 || n.is_multiple_of(1000) {
+            tracing::info!(
+                fg_sanitized_motion_copies = n,
+                "frame generation: copying sanitized DLSS motion vectors (fg_sanitized_motion_copies)"
+            );
+        }
+    }
     let copies_in = [
         crate::barriers::state_transition_texture(
             &copies.depth,
@@ -1324,7 +1375,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // SAFETY: live resources transitioned to COPY_DEST / COPY_SOURCE above.
     unsafe {
         list.list.CopyResource(&copies.depth, depth);
-        list.list.CopyResource(&copies.vectors, vectors);
+        list.list.CopyResource(&copies.vectors, src_vectors);
     }
     let post_total = copies_out.len() + back.len() + v_back.len();
     if post_total <= 8 {
@@ -7569,5 +7620,19 @@ mod mvfg_pressure_tests {
         assert!(!aside_retirement_pressure(None));
         assert!(!aside_retirement_pressure(Some(crate::cardmem::Figures { used: f.target(), ..f })));
         assert!(aside_retirement_pressure(Some(crate::cardmem::Figures { used: f.target() + 1, ..f })));
+    }
+
+    #[test]
+    fn sanitized_motion_copy_brackets_srv_to_copy_source() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        };
+        assert_eq!(
+            super::motion_copy_barrier_states(),
+            (
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )
+        );
     }
 }

@@ -848,6 +848,31 @@ pub(crate) fn shed_guides_if_pressured(headroom: Option<u64>) -> bool {
     }
 }
 
+static RR_DETACHED_GUIDES: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `true` when cached RR guides should be detached immediately:
+/// always after leaving DLSS (no context can reuse them), or under VRAM
+/// pressure while RR is not actively evaluating (`NS3-9.1` / `20-tequila a02f74d5`).
+#[inline]
+pub(crate) fn should_detach_guides(dlss_active: bool, rr_active: bool, short: bool) -> bool {
+    !dlss_active || (short && !(dlss_active && rr_active))
+}
+
+/// Immediately releases cached RR guide targets when leaving DLSS without
+/// disturbing references held by in-flight command lists.
+pub(crate) fn detach_guides_if_left_dlss(dlss_active: bool) {
+    if should_detach_guides(dlss_active, false, false) {
+        release_guides();
+        let n = RR_DETACHED_GUIDES.fetch_add(1, Relaxed) + 1;
+        if n <= 8 || n.is_multiple_of(64) {
+            tracing::info!(
+                rr_guides_detached = n,
+                "Ray Reconstruction: detached cached guide resources after leaving DLSS (rr_guides_detached)"
+            );
+        }
+    }
+}
+
 pub(crate) fn release_guides() {
     reset_guides(None);
     convert::release_targets();
@@ -1465,6 +1490,15 @@ pub mod reflection_bypass {
                 clear_tile_aliases(base);
             }
             assert_eq!(memory, [0, 2, 3, 9, 4, 0, 0, 9, 1, 0, 2, 9, 0, 5, 6, 9]);
+        }
+
+        #[test]
+        fn detach_guides_immediately_on_dlss_exit_or_idle_pressure() {
+            assert!(crate::rr::should_detach_guides(false, true, false));
+            assert!(crate::rr::should_detach_guides(false, false, false));
+            assert!(crate::rr::should_detach_guides(true, false, true));
+            assert!(!crate::rr::should_detach_guides(true, true, true));
+            assert!(!crate::rr::should_detach_guides(true, false, false));
         }
     }
 }

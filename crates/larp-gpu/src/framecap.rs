@@ -181,12 +181,34 @@ fn frame_interval_for(effective_cap: f64, shown: u32, backoff_us: u32, smooth_us
     base.max(smooth_us)
 }
 
+#[inline]
+fn pause_unlocked_interval_us(
+    title_us: u32,
+    effective_cap: f64,
+    shown: u32,
+    backoff_us: u32,
+    smooth_us: u32,
+    paused: bool,
+) -> u32 {
+    let base = frame_interval_for(effective_cap, shown, backoff_us, smooth_us);
+    if base > 0 {
+        return base;
+    }
+    let unlocked = crate::frame::on_pause_or_map(title_us, effective_cap, paused);
+    if unlocked != title_us { unlocked } else { 0 }
+}
+
 fn frame_interval_us() -> u32 {
-    frame_interval_for(
-        effective_cap_fps(),
+    let cap = effective_cap_fps();
+    let title_us = crate::frame::clock_interval().as_micros().min(u128::from(u32::MAX)) as u32;
+    let paused = cap > 30.0 && title_us.abs_diff(33_333) <= 2 && crate::frame::pause_or_map_active();
+    pause_unlocked_interval_us(
+        title_us,
+        cap,
         shown_each(),
         crate::pacing::headroom_backoff_us(),
         SMOOTH_US.load(Relaxed),
+        paused,
     )
 }
 
@@ -426,5 +448,13 @@ mod tests {
             let us = frame_interval_us();
             assert!((6_944..=7_444).contains(&us), "expected 144 FPS interval (+0..=500 us backoff), got {us}");
         }
+    }
+
+    #[test]
+    fn pause_unlocked_interval_honors_player_cap_without_limiting_uncapped_gameplay() {
+        assert_eq!(pause_unlocked_interval_us(33_333, 0.0, 1, 0, 0, true), 0);
+        assert_eq!(pause_unlocked_interval_us(33_333, 1000.0, 1, 0, 0, true), 16_667);
+        assert_eq!(pause_unlocked_interval_us(33_333, 1000.0, 1, 0, 0, false), 0);
+        assert_eq!(pause_unlocked_interval_us(33_333, 144.0, 1, 0, 0, true), 6_944);
     }
 }

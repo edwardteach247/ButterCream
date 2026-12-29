@@ -2165,6 +2165,51 @@ pub fn forget_app_nvph() -> u64 {
     removed
 }
 
+/// Below this pipeline cache size (`512 MiB`), Windows `D3DSCache` ratio is too
+/// noisy to judge truncation (`NS3-9.1` / `20-tequila ea419880`).
+const MIN_CODE_FOR_CACHE_RATIO: u64 = 512 << 20;
+
+static D3DSCACHE_TRUNCATED: AtomicBool = AtomicBool::new(false);
+static D3DSCACHE_TRUNCATION_HITS: AtomicU64 = AtomicU64::new(0);
+static D3DSCACHE_ID: Mutex<Option<(u64, u64, u64)>> = Mutex::new(None);
+
+/// Returns `true` when Windows' `D3DSCache` file is healthy relative to our
+/// compiled pipeline code cache (`code_bytes < 512 MiB || cache_bytes >= code_bytes / 4`).
+pub(crate) fn d3dscache_healthy(cache_bytes: u64, code_bytes: u64) -> bool {
+    code_bytes < MIN_CODE_FOR_CACHE_RATIO || cache_bytes >= code_bytes / 4
+}
+
+/// True when the active `D3DSCache` file was detected as truncated relative to
+/// the local pipeline code cache; callers keep the driver's own shader cache enabled.
+pub(crate) fn d3dscache_truncated() -> bool {
+    D3DSCACHE_TRUNCATED.load(Ordering::Acquire)
+}
+
+/// Stable `(bucket_hash, file_hash, creation_time)` tuple identifying this
+/// executable's active Windows `D3DSCache` file for once-per-cache stale tracking.
+pub(crate) fn d3dscache_identity() -> Option<(u64, u64, u64)> {
+    *D3DSCACHE_ID.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn cache_code_bytes_in(dir: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    for name in ["created-pipelines.bin", "created-shaders.bin", "pipelines.bin"] {
+        if let Ok(m) = std::fs::metadata(dir.join(name)) {
+            total = total.saturating_add(m.len());
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(dir.join("lib")) {
+        for entry in rd.flatten() {
+            if let Ok(m) = entry.metadata()
+                && m.is_file()
+            {
+                total = total.saturating_add(m.len());
+            }
+        }
+    }
+    total
+}
+
 fn bucket_hash_u64(bucket: &str) -> u64 {
     let h = blake3::hash(bucket.as_bytes());
     u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap_or_default())
@@ -2217,13 +2262,28 @@ pub(crate) fn spawn_d3dscache_readahead() {
                 );
                 return;
             };
-            // Initialize B4 per-key D3DSCache warmth tracking scoped to this
-            // executable's bucket + file creation timestamp.
+            // Initialize B4 per-key D3DSCache warmth tracking + NS3-9.1 cache
+            // identity & truncation guard (`20-tequila ea419880`).
             if let Ok(meta) = std::fs::metadata(&path) {
-                crate::pipeline::opening::init_d3dscache_warm(
-                    bucket_hash_u64(&bucket),
-                    meta.creation_time(),
-                );
+                let bucket_hash = bucket_hash_u64(&bucket);
+                let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let file_hash = bucket_hash_u64(file_name);
+                let made = meta.creation_time();
+                *D3DSCACHE_ID.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((bucket_hash, file_hash, made));
+                let code_bytes = crate::pipeline::blobs::dir()
+                    .map_or(0, |dir| cache_code_bytes_in(dir));
+                if !d3dscache_healthy(file_len, code_bytes) {
+                    D3DSCACHE_TRUNCATED.store(true, Ordering::Release);
+                    let hits = D3DSCACHE_TRUNCATION_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+                    tracing::warn!(
+                        d3dscache_truncation_hits = hits,
+                        d3dscache_mib = file_len >> 20,
+                        code_mib = code_bytes >> 20,
+                        "drivercache: Windows D3DSCache appears truncated (< code_bytes/4); keeping driver shader cache active (d3dscache_truncation_hits)"
+                    );
+                }
+                crate::pipeline::opening::init_d3dscache_warm(bucket_hash, made);
             }
             if !do_readahead {
                 return;
@@ -2985,5 +3045,17 @@ mod tests {
         assert_eq!(interrupted_retry_period(base, LOOKS, 4, false), Duration::from_secs(IDLE_POLL_SECS));
         assert_eq!(interrupted_retry_period(base, LOOKS, 1, true), Duration::from_secs(15));
         assert_eq!(interrupted_retry_period(base, LOOKS, 5, true), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn d3dscache_ratio_guard_detects_truncation_only_above_512_mib() {
+        const MIB: u64 = 1 << 20;
+        assert!(d3dscache_healthy(0, 0));
+        assert!(d3dscache_healthy(10 * MIB, 511 * MIB));
+        assert!(!d3dscache_healthy(298 * MIB, 3715 * MIB));
+        assert!(d3dscache_healthy(1500 * MIB, 3715 * MIB));
+        let code = 4000 * MIB;
+        assert!(d3dscache_healthy(code / 4, code));
+        assert!(!d3dscache_healthy(code / 4 - 1, code));
     }
 }

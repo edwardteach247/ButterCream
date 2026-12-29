@@ -332,13 +332,87 @@ pub(crate) fn vsync_supported() -> bool {
     VSYNC_SUPPORTED.load(Relaxed)
 }
 
-/// The back buffers of a swap chain Streamline owns (default `2` to preserve
-/// RTX 50 hardware flip metering, `15-larpception dc70259`).
-pub(crate) fn buffers() -> u32 {
+/// Actual back-buffer count of the active Streamline proxy swap chain (`0` when not proxied).
+static PROXIED_BACK_BUFFERS: AtomicU32 = AtomicU32::new(0);
+/// Set once when FG turns on against a 3-buffer resting Streamline swap chain so the
+/// host presenter can drop back to 2 buffers (RTX 50 flip metering).
+static FG_DROP_NEEDED: AtomicBool = AtomicBool::new(false);
+static FG_DROP_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn parse_explicit_sl_buffers(raw: Option<&str>) -> Option<u32> {
+    raw.and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (2..=8).contains(n))
+}
+
+fn buffers_for(explicit: Option<&str>, swap_said: Option<&str>, fg_on: bool) -> u32 {
+    if let Some(n) = parse_explicit_sl_buffers(explicit) {
+        return n;
+    }
+    if fg_on {
+        return 2;
+    }
+    swap_said
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .map_or(3, |n| n.clamp(2, 4) as u32)
+}
+
+fn swapchain_needs_fg_drop(current_count: u32, fg_on: bool, explicit: Option<&str>) -> bool {
+    fg_on && current_count > buffers_for(explicit, None, true)
+}
+
+/// True when Streamline is currently proxying a `>2`-buffer resting swap chain
+/// and FG has been requested (host presenter may recreate with `2` buffers).
+#[allow(dead_code)]
+pub(crate) fn needs_fg_buffer_drop() -> bool {
+    FG_DROP_NEEDED.load(Acquire)
+}
+
+fn swap_buffers_env() -> Option<String> {
+    ["LARP_SWAP_BUFFERS", "LARP_SWAPCHAIN_BUFFERS"]
+        .into_iter()
+        .find_map(|name| std::env::var(name).ok())
+}
+
+fn explicit_sl_buffers_env() -> Option<String> {
+    std::env::var("LARP_SL_BUFFERS").ok()
+}
+
+fn buffers_for_fg() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| buffers_for(explicit_sl_buffers_env().as_deref(), None, true))
+}
+
+fn buffers_resting() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("LARP_SL_BUFFERS").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (2..=8).contains(n)).unwrap_or(2)
+        buffers_for(
+            explicit_sl_buffers_env().as_deref(),
+            swap_buffers_env().as_deref(),
+            false,
+        )
     })
+}
+
+fn fg_active_for_buffers() -> bool {
+    crate::dlssfg::asked_count() > 0 || generating() != 0
+}
+
+fn options_buffers_for_switch(actual_proxied: u32, fg_on: bool) -> (u32, bool) {
+    let target = if fg_on { buffers_for_fg() } else { buffers_resting() };
+    let drop_needed = actual_proxied != 0 && fg_on && actual_proxied > target;
+    let passed = if actual_proxied != 0 { actual_proxied } else { target };
+    (passed, drop_needed)
+}
+
+/// The back buffers of a swap chain Streamline owns: `3` while FG is off to
+/// eliminate present-queue stalls (`NS3-9.1` / `20-tequila 3419dd96`), dropping
+/// to `2` when FG is active to preserve RTX 50 hardware flip metering.
+/// `LARP_SL_BUFFERS` always overrides.
+pub(crate) fn buffers() -> u32 {
+    if fg_active_for_buffers() {
+        buffers_for_fg()
+    } else {
+        buffers_resting()
+    }
 }
 
 /// The folder Streamline is loaded from: `LARP_STREAMLINE_DIR`, else the
@@ -1048,8 +1122,19 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
     reset_input_off_trim();
     SWAP_CHAIN_PROXIED.store(proxied, Release);
     if proxied {
-        tracing::info!(buffers = buffers(), "Streamline: our swap chain is Streamline's proxy; DLSS Frame Generation runs on its presents");
+        let count = buffers();
+        PROXIED_BACK_BUFFERS.store(count, Release);
+        if count <= buffers_for_fg() {
+            FG_DROP_NEEDED.store(false, Release);
+        }
+        tracing::info!(
+            buffers = count,
+            fg_active = fg_active_for_buffers(),
+            "Streamline: our swap chain is Streamline's proxy; DLSS Frame Generation runs on its presents"
+        );
     } else {
+        PROXIED_BACK_BUFFERS.store(0, Release);
+        FG_DROP_NEEDED.store(false, Release);
         FG_READY.store(false, Release);
         tracing::warn!(
             error = error.map(|e| e.to_string()).unwrap_or_default(),
@@ -1941,9 +2026,19 @@ fn switch(
     let restart = (std::mem::take(&mut state.restart) || std::mem::take(&mut state.rearm_pending)) && state.on;
     let on = on && wanted != 0 && !restart;
     let format_u32 = format.0 as u32;
+    let (option_buffers, drop_needed) = options_buffers_for_switch(PROXIED_BACK_BUFFERS.load(Acquire), on);
+    if drop_needed && !FG_DROP_NEEDED.swap(true, Release) {
+        let drops = FG_DROP_COUNT.fetch_add(1, Relaxed) + 1;
+        tracing::warn!(
+            slfg_fg_drop_requests = drops,
+            proxied_buffers = option_buffers,
+            target_buffers = buffers_for_fg(),
+            "Streamline: FG activated on a >2-buffer resting swap chain; requesting host recreate to 2 buffers (slfg_fg_drop_requests)"
+        );
+    }
     if on && state.most == 0 {
         let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
-        options.num_back_buffers = buffers();
+        options.num_back_buffers = option_buffers;
         options.color_width = size[0];
         options.color_height = size[1];
         options.color_buffer_format = format_u32;
@@ -2013,7 +2108,7 @@ fn switch(
     } else {
         abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF
     };
-    options.num_back_buffers = buffers();
+    options.num_back_buffers = option_buffers;
     options.color_width = size[0];
     options.color_height = size[1];
     options.color_buffer_format = format_u32;
@@ -3045,5 +3140,28 @@ mod slfg_stability_tests {
         assert!(!default_backend_streamline_with_fg(true, true, None, Some("0")));
         assert!(default_backend_streamline_with_fg(true, true, None, Some("2x")));
         assert!(default_backend_streamline_with_fg(true, true, Some("sl"), None));
+    }
+
+    #[test]
+    fn streamline_uses_three_buffers_with_fg_off_and_drops_to_two_for_fg() {
+        // Default resting (FG off) uses 3; FG active uses 2 for RTX 50 flip metering.
+        assert_eq!(buffers_for(None, None, false), 3);
+        assert_eq!(buffers_for(None, None, true), 2);
+        // `LARP_SWAP_BUFFERS` / `LARP_SWAPCHAIN_BUFFERS` shapes resting count within 2..=4.
+        assert_eq!(buffers_for(None, Some("4"), false), 4);
+        assert_eq!(buffers_for(None, Some("1"), false), 2);
+        assert_eq!(buffers_for(None, Some("9"), false), 4);
+        // `LARP_SL_BUFFERS` always wins (2..=8).
+        assert_eq!(buffers_for(Some("4"), Some("3"), false), 4);
+        assert_eq!(buffers_for(Some("4"), Some("3"), true), 4);
+        // Drop-to-2 fires only when `count > 2 && fg_on` (unless `LARP_SL_BUFFERS` overrides).
+        assert!(swapchain_needs_fg_drop(3, true, None));
+        assert!(!swapchain_needs_fg_drop(3, false, None));
+        assert!(!swapchain_needs_fg_drop(2, true, None));
+        assert!(!swapchain_needs_fg_drop(4, true, Some("4")));
+        // Switch passes actual proxied buffer count until host recreates.
+        assert_eq!(options_buffers_for_switch(3, true), (3, true));
+        assert_eq!(options_buffers_for_switch(2, true), (2, false));
+        assert_eq!(options_buffers_for_switch(3, false), (3, false));
     }
 }
