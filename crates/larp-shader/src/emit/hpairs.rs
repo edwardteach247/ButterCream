@@ -296,7 +296,6 @@ pub(super) fn packed(io: &StageIo, console: &[SigElement], level: Level) -> Vec<
     let mut out = Vec::new();
     for (a, mut of) in super::lower::packed_layout(console, &packs) {
         let b = packs.iter().find(|p| p.0 == a).and_then(|p| p.1);
-        let own_a = |r: Option<u32>| r == Some(u32::from(a));
         let own = |r: Option<u32>| {
             r.is_some_and(|r| r == u32::from(a) || b.is_some_and(|b| r == u32::from(b)))
         };
@@ -324,123 +323,27 @@ pub(super) fn packed(io: &StageIo, console: &[SigElement], level: Level) -> Vec<
                 .iter()
                 .all(|&i| is_packable_half(&console[i]) && own(console[i].row))
             && interp_parity_ok(&elements)
-            && (0..console.len())
-                .all(|i| !own(console[i].row) || console[i].kind == 28 || elements.contains(&i));
-        let (chosen_elements, dwords, was_split) = if whole {
-            let has_bary_sibling = (0..console.len())
-                .any(|i| own(console[i].row) && console[i].kind == 28);
-            let dwords = of
-                .iter()
-                .map(|&(d, _, _, cols)| d + cols.div_ceil(2))
-                .max()
-                .unwrap_or(0);
-            (elements, dwords, has_bary_sibling)
-        } else if b.is_some() {
-            // Mixed `(a, Some(b))` pair: split pure `f16` row `a` when partner `b` holds
-            // non-half elements, keeping `b` untouched so `lower.rs`'s `pairs[&a]` stays exact.
-            let a_elems: Vec<usize> = of
-                .iter()
-                .filter(|&&(_, r, _, _)| r == a)
-                .filter_map(|&(_, r, col, _)| at(r, col))
-                .collect();
-            let a_clean = !a_elems.is_empty()
-                && a_elems.iter().all(|&i| is_packable_half(&console[i]))
-                && interp_parity_ok(&a_elems)
-                && (0..console.len())
-                    .all(|i| !own_a(console[i].row) || console[i].kind == 28 || a_elems.contains(&i));
-            if !a_clean {
-                continue;
-            }
-            let dwords = a_elems
-                .iter()
-                .map(|&i| console[i].cols.div_ceil(2))
-                .sum::<u8>()
-                .min(4);
-            (a_elems, dwords, true)
-        } else {
+            && (0..console.len()).all(|i| !own(console[i].row) || elements.contains(&i));
+        if !whole {
+            // Do NOT partially pack row `a` when partner row `b` holds non-half elements:
+            // GFX10 `pack2` encodes both `a` and `b` under the same `attribute.row == a`
+            // (see `lower.rs` `pairs.get(&attribute.row)`), so dropping `b`'s halves from
+            // `Packed` causes `v_interp_*_f16` on `b` to fail with
+            // "a packed input half no element holds".
             continue;
-        };
-        if was_split {
-            // Ensure a free row within the 32-row output budget exists if `a` shares a row
-            // with `SV_Barycentrics` (or any surviving non-packed element).
-            let collides = (0..console.len())
-                .any(|i| !chosen_elements.contains(&i) && console[i].row == Some(u32::from(a)));
-            if collides {
-                let next_free = console
-                    .iter()
-                    .filter_map(|e| e.row)
-                    .map(|r| r + 1)
-                    .max()
-                    .unwrap_or(0);
-                if next_free >= 32 {
-                    continue;
-                }
-            }
-            super::mesh_link::mesh_stage_compact::note_hpairs_mixed_split(1);
         }
+        let dwords = of
+            .iter()
+            .map(|&(d, _, _, cols)| d + cols.div_ceil(2))
+            .max()
+            .unwrap_or(0);
         out.push(Packed {
             row: a,
             dwords,
-            elements: chosen_elements,
+            elements,
         });
     }
     out
-}
-
-/// Splits individual generic `f16` elements sharing a register row with non-`f16`
-/// elements into dedicated packed-half rows (`20-tequila 16649004`), enforcing
-/// `SV_Barycentrics` exclusion, interpolation-mode parity, and the 32-row output budget.
-/// Returns the number of elements split.
-#[allow(dead_code)]
-pub(super) fn split_mixed_half_elements(console: &mut [SigElement]) -> u32 {
-    let packable = |e: &SigElement| {
-        e.half && e.kind == 0 && e.comp == 9 && e.row.is_some() && !matches!(e.interp, 6 | 7)
-    };
-    let mut free = console
-        .iter()
-        .filter_map(|e| e.row)
-        .map(|r| r + 1)
-        .max()
-        .unwrap_or(0);
-    let mut mixed: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    for e in console.iter() {
-        if e.kind != 28 && !packable(e) && let Some(r) = e.row {
-            mixed.insert(r);
-        }
-    }
-    let mut split_count = 0u32;
-    let mut interp_by_row: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
-    for e in console.iter_mut() {
-        if !packable(e) {
-            continue;
-        }
-        let Some(r) = e.row else { continue };
-        let interp_flag = e.interp != 0;
-        let parity_ok = *interp_by_row.entry(r).or_insert(interp_flag) == interp_flag;
-        if !parity_ok {
-            continue;
-        }
-        if mixed.contains(&r) {
-            if free >= 32 {
-                // Fail closed when splitting would exceed D3D12's 32-row limit.
-                continue;
-            }
-            e.row = Some(free);
-            e.col = 0;
-            free += 1;
-            split_count += 1;
-        }
-        e.usage = (0..e.cols)
-            .filter(|c| (e.usage >> c) & 1 != 0)
-            .fold(0, |all, c| all | (1 << (c / 2)));
-        e.cols = e.cols.div_ceil(2);
-        e.comp = 5;
-        e.interp = u8::from(interp_flag);
-    }
-    if split_count != 0 {
-        super::mesh_link::mesh_stage_compact::note_hpairs_mixed_split(u64::from(split_count));
-    }
-    split_count
 }
 
 /// A pixel program's 16-bit inputs that no read of its stage data reaches.
@@ -606,15 +509,44 @@ mod tests {
     }
 
     #[test]
-    fn mixed_half_row_split_respects_bary_interp_and_32_row_budget() {
-        let mut sig = vec![
+    fn mixed_partner_pair_does_not_partially_pack_row_a() {
+        use crate::native::{PsInput, Usage};
+        let io = StageIo::Ps {
+            inputs: vec![
+                PsInput {
+                    usage: Usage::Generic,
+                    row: 0,
+                    mask: 0b11,
+                    attr: 0,
+                    flat: false,
+                    fp16: true,
+                    pack2: true,
+                    row2: 1,
+                },
+                PsInput {
+                    usage: Usage::Generic,
+                    row: 1,
+                    mask: 0b11,
+                    attr: 1,
+                    flat: false,
+                    fp16: false,
+                    pack2: false,
+                    row2: 0,
+                },
+            ],
+            input_addr: 0,
+            db_shader_control: 0,
+            cb_shader_mask: 0,
+            patches: Vec::new(),
+        };
+        let console = vec![
             SigElement {
                 name: "TEXCOORD".into(),
                 index: 0,
                 kind: 0,
                 comp: 9,
                 interp: 2,
-                row: Some(2),
+                row: Some(0),
                 col: 0,
                 cols: 2,
                 usage: 0b11,
@@ -626,11 +558,45 @@ mod tests {
                 kind: 0,
                 comp: 9,
                 interp: 2,
-                row: Some(2),
-                col: 2,
+                row: Some(1),
+                col: 0,
                 cols: 2,
                 usage: 0b11,
                 half: false,
+            },
+        ];
+        // Partner row 1 is non-half, so row 0 must NOT be partially packed without row 1.
+        assert!(packed(&io, &console, Level::On).is_empty());
+
+        // Whole f16 row alongside system-value SV_Barycentrics (`row: None`) IS safely packed.
+        let io_bary = StageIo::Ps {
+            inputs: vec![PsInput {
+                usage: Usage::Generic,
+                row: 2,
+                mask: 0b11,
+                attr: 2,
+                flat: false,
+                fp16: true,
+                pack2: true,
+                row2: 2,
+            }],
+            input_addr: 0,
+            db_shader_control: 0,
+            cb_shader_mask: 0,
+            patches: Vec::new(),
+        };
+        let console_bary = vec![
+            SigElement {
+                name: "TEXCOORD".into(),
+                index: 0,
+                kind: 0,
+                comp: 9,
+                interp: 2,
+                row: Some(2),
+                col: 0,
+                cols: 2,
+                usage: 0b11,
+                half: true,
             },
             SigElement {
                 name: "SV_Barycentrics".into(),
@@ -638,65 +604,33 @@ mod tests {
                 kind: 28,
                 comp: 9,
                 interp: 2,
-                row: Some(2),
+                row: None,
                 col: 0,
                 cols: 3,
                 usage: 0b111,
                 half: false,
             },
         ];
-        let before = super::super::mesh_link::mesh_stage_compact::counters().hpairs_mixed_split;
-        assert_eq!(split_mixed_half_elements(&mut sig), 1);
-        assert_eq!(sig[0].row, Some(3), "split f16 gets fresh row");
-        assert_eq!((sig[0].col, sig[0].cols, sig[0].comp, sig[0].interp), (0, 1, 5, 1));
-        assert_eq!((sig[1].row, sig[1].col, sig[1].cols, sig[1].comp), (Some(2), 2, 2, 9));
-        assert!(
-            super::super::mesh_link::mesh_stage_compact::counters().hpairs_mixed_split > before
-        );
-
-        // Exceeding the 32-row budget fails closed without splitting.
-        let mut full_budget = vec![
-            SigElement {
-                name: "TEXCOORD".into(),
-                index: 0,
-                kind: 0,
-                comp: 9,
-                interp: 2,
-                row: Some(31),
-                col: 0,
-                cols: 2,
-                usage: 0b11,
-                half: true,
-            },
-            SigElement {
-                name: "TEXCOORD".into(),
-                index: 1,
-                kind: 0,
-                comp: 9,
-                interp: 2,
-                row: Some(31),
-                col: 2,
-                cols: 2,
-                usage: 0b11,
-                half: false,
-            },
-        ];
-        assert_eq!(split_mixed_half_elements(&mut full_budget), 0);
-        assert_eq!(full_budget[0].row, Some(31));
+        let p = packed(&io_bary, &console_bary, Level::On);
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].row, p[0].dwords), (2, 1));
+        let (host, _) = host_signature(&console_bary, &p, &[]);
+        let kept = host.iter().find(|e| e.kind == 0 && e.comp == 5).unwrap();
+        assert_eq!(kept.row, Some(2));
 
         // Sample-frequency `interp == 6` is never packed.
-        let mut sample_half = vec![SigElement {
+        let console_sample = vec![SigElement {
             name: "TEXCOORD".into(),
             index: 0,
             kind: 0,
             comp: 9,
             interp: 6,
-            row: Some(4),
+            row: Some(2),
             col: 0,
             cols: 2,
             usage: 0b11,
             half: true,
         }];
-        assert_eq!(split_mixed_half_elements(&mut sample_half), 0);
+        assert!(packed(&io_bary, &console_sample, Level::On).is_empty());
     }
 }
