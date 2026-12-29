@@ -1489,12 +1489,14 @@ fn is_heaps_vram_short() -> bool {
 }
 
 /// Bounded recycle-only retention cap for already-allocated empty heaps on
-/// `4.5..=8.5 GiB` (`tight_vram && !ultra_low_vram`) cards while below hard
-/// DXGI budget or within the non-OOM `2_000 ms` over-budget grace window.
-/// Caps worst-case empty retention to `<= 28 MiB` (`16 + 8 + 4 MiB`), retiring
-/// after `IDLE_MS` (2.5 s) or immediately on `is_oom`, `CommitPressure::Critical`,
-/// `device_lost`, unfocused, or `over_budget_ms >= 2_000`. `3 GB` Maxwell
-/// (`ultra_low_vram`) and `> 8.5 GiB` GPUs stay untouched (`0`).
+/// `4.5..=8.5 GiB` (`tier.tight_vram && !ultra_low_vram`) cards and `> 8.5 GiB`
+/// cards hovering at `>= 88%` target (`tight_card_vram`, e.g. 16 GB 4K HW-RT
+/// `BNT-084`) while below hard DXGI budget or within the non-OOM `2_000 ms`
+/// over-budget grace window. Caps worst-case empty retention to `<= 28 MiB`
+/// (`16 + 8 + 4 MiB`) on 8 GB and `<= 68 MiB` (`32 + 32 + 4 MiB`) on `12..16 GB`,
+/// retiring after `IDLE_MS` (2.5 s) or immediately on `is_oom`,
+/// `CommitPressure::Critical`, `device_lost`, unfocused, or `over_budget_ms >= 2_000`.
+/// `3 GB` Maxwell (`ultra_low_vram`) and calm `< 88%` `> 8.5 GiB` GPUs stay at `0`.
 #[inline]
 const fn burst_recycle_cap_for(
     kind: usize,
@@ -2336,7 +2338,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             kind,
             hs,
             tier.ultra_low_vram,
-            tier.tight_vram,
+            tier.tight_vram || tight,
             focused,
             !settling && recycle_budget_ok,
         );
@@ -2421,15 +2423,15 @@ pub(crate) fn trim_idle(now: u64) {
             kind == Kind::CardTransient as usize && card_transient_has_headroom(hs),
         );
         let pc_pressure = !is_card_idx(kind) && (pc_limit == 0 || (card_over_target && matches!(kind, 2 | 3)));
+        let tight = tight_card_vram(kind);
         let burst_cap = burst_recycle_cap_for(
             kind,
             hs,
             tier.ultra_low_vram,
-            tier.tight_vram,
+            tier.tight_vram || tight,
             focused,
             !urgent_trim && !settling && recycle_budget_ok,
         );
-        let tight = tight_card_vram(kind);
         let calm = !card_pressure && !tight && calm_card_vram(kind);
         let idle_class = if calm {
             IdleClass::CalmCard
@@ -3910,6 +3912,10 @@ mod tests {
         assert_eq!(burst_recycle_cap_for(Kind::CardPinned as usize, 4 * mib, false, true, true, true), 2);
         assert_eq!(burst_recycle_cap_for(Kind::CardPinned as usize, 8 * mib, false, true, true, true), 1);
         assert_eq!(burst_recycle_cap_for(Kind::CardTilesFixed as usize, 1 * mib, false, true, true, true), 4);
+        assert_eq!(burst_recycle_cap_for(Kind::CardTilesFixed as usize, 4 * mib, false, true, true, true), 1);
+        // Tight >8.5 GiB (16 GB 4K HW-RT >=88% target, <=budget, BNT-084) keeps 1 each (<=68 MiB).
+        assert_eq!(burst_recycle_cap_for(Kind::CardTransient as usize, 32 * mib, false, true, true, true), 1);
+        assert_eq!(burst_recycle_cap_for(Kind::CardPinned as usize, 32 * mib, false, true, true, true), 1);
         assert_eq!(burst_recycle_cap_for(Kind::CardTilesFixed as usize, 4 * mib, false, true, true, true), 1);
         assert_eq!(burst_recycle_cap_for(Kind::Card as usize, 16 * mib, false, true, true, true), 0);
         assert_eq!(burst_recycle_cap_for(Kind::CardGeometry as usize, 8 * mib, false, true, true, true), 0);
