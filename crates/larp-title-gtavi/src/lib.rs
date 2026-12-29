@@ -187,7 +187,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use larp_title_api::{DefaultScarlettProfile, parse_blake3_hex};
+    use larp_title_api::{DefaultScarlettProfile, parse_blake3_hex, verify_retail_file_blake3};
 
     fn synthetic_scarlett_pe64(pe_timestamp: u32, size_of_image: u32) -> Vec<u8> {
         let mut buf = vec![0u8; 0x400];
@@ -332,5 +332,79 @@ mod tests {
         assert_eq!(report.installed, 0);
         assert_eq!(report.skipped_mismatch, gtavi.titledb().entries().len());
         assert_eq!(report.failed, 0);
+    }
+
+    #[test]
+    fn resolve_or_default_wires_gtavi_and_preserves_readonly_non_gtavi_scarlett() {
+        let registry = TitleRegistry::with_defaults();
+
+        // Retail GTA VI 1.0.2.1 resolves to GtaViRetailProfile (matched_known_title == true).
+        let retail_pe = synthetic_scarlett_pe64(0x7952_987A, 0x2000);
+        let retail_info = ImageInfo::parse(&retail_pe).expect("parse retail stub PE64");
+        let retail_digest =
+            parse_blake3_hex(larp_titledb::RETAIL_1_0_2_1_BLAKE3).expect("valid retail digest");
+        let retail_id =
+            ImageIdentity::from_image_info("game_scarlett_master.exe", &retail_info, retail_digest);
+        let (retail_profile, retail_match) =
+            registry.resolve_or_default(&retail_info, &retail_id);
+        let retail_matched_known =
+            !retail_profile.is_fallback() && retail_match.confidence != MatchConfidence::Fallback;
+        assert!(retail_matched_known);
+        assert_eq!(retail_profile.id(), GtaViRetailProfile::PROFILE_ID);
+        assert_eq!(retail_match.build_label, BuildId::RETAIL_1_0_2_1.version);
+
+        // Synthetic non-GTA-VI Scarlett PE32+ resolves to DefaultScarlettProfile with
+        // zero hooks, zero GTA VI RVAs executed, and untouched on-disk bytes (§7.0).
+        let other_pe = synthetic_scarlett_pe64(0x6900_CAFE, 0x2000);
+        let (other_info, other_id) =
+            ImageIdentity::from_pe_bytes("synthetic_other_scarlett.exe", &other_pe)
+                .expect("parse synthetic non-GTA-VI Scarlett PE64");
+        let (other_profile, other_match) = registry.resolve_or_default(&other_info, &other_id);
+        let other_matched_known =
+            !other_profile.is_fallback() && other_match.confidence != MatchConfidence::Fallback;
+        assert!(!other_matched_known);
+        assert_eq!(other_profile.id(), DefaultScarlettProfile::PROFILE_ID);
+        assert_eq!(other_match.confidence, MatchConfidence::Fallback);
+
+        let retail_dir =
+            std::env::temp_dir().join(format!("larp-gtavi-ro-retail-{}", std::process::id()));
+        let cache_dir =
+            std::env::temp_dir().join(format!("larp-gtavi-ro-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&retail_dir);
+        std::fs::create_dir_all(&retail_dir).expect("create temp retail dir");
+        let retail_path = retail_dir.join("synthetic_other_scarlett.exe");
+        std::fs::write(&retail_path, &other_pe).expect("write temp retail PE");
+
+        verify_retail_file_blake3(&retail_path, other_id.source_blake3)
+            .expect("initial read-only BLAKE3 verification must succeed");
+        let cow_ctx = unsafe {
+            TitleContext::with_mapped_image(
+                &other_id,
+                &retail_path,
+                &cache_dir,
+                other_pe.as_ptr() as usize,
+                other_pe.len(),
+                true,
+            )
+        }
+        .expect("valid COW context for synthetic Scarlett PE");
+        let report = other_profile
+            .install_memory_hooks(&cow_ctx)
+            .expect("default fallback hooks must succeed as no-op");
+        assert_eq!(report, HookInstallReport::empty());
+        let mut policy = HostPolicy {
+            frame_ahead_cap: 3,
+            allow_async_compute: true,
+            audio_slots_floor: 8,
+            render_sim_decouple: true,
+            prefer_direct_sm66_bindless: false,
+            allow_cross_frame_overlap: true,
+        };
+        other_profile.configure_hle_quirks(&mut policy);
+        assert_eq!(policy, HostPolicy::stock());
+        assert_eq!(other_profile.shader_patch_provider().scoped_rule_count(), 0);
+        verify_retail_file_blake3(&retail_path, other_id.source_blake3)
+            .expect("retail PE must remain byte-identical on disk (§7.0)");
+        let _ = std::fs::remove_dir_all(&retail_dir);
     }
 }

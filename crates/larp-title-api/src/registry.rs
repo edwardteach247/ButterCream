@@ -78,6 +78,28 @@ impl TitleRegistry {
             .map(|m| (self.fallback.as_ref(), m))
     }
 
+    /// Matches a parsed PE32+ executable against concrete cartridges first,
+    /// falling back unconditionally to [`Self::fallback`] when no concrete
+    /// cartridge (or even `fallback.match_executable`) accepts the image.
+    pub fn resolve_or_default<'a>(
+        &'a self,
+        info: &ImageInfo,
+        identity: &ImageIdentity,
+    ) -> (&'a dyn TitleProfile, TitleMatch) {
+        if let Some(hit) = self.match_executable(info, identity) {
+            return hit;
+        }
+        (
+            self.fallback.as_ref(),
+            TitleMatch {
+                profile_id: self.fallback.id(),
+                title_name: DefaultScarlettProfile::TITLE_NAME,
+                build_label: DefaultScarlettProfile::BUILD_LABEL,
+                confidence: MatchConfidence::Fallback,
+            },
+        )
+    }
+
     /// Convenience helper parsing PE32+ bytes, computing BLAKE3, and matching.
     pub fn match_bytes(
         &self,
@@ -172,5 +194,14 @@ mod tests {
         assert_eq!(fb_profile.id(), DefaultScarlettProfile::PROFILE_ID);
         assert_eq!(fb_match.confidence, MatchConfidence::Fallback);
         assert!(fb_profile.is_fallback());
+
+        let win32 = synthetic_pe64(1, 0x2000, larp_pe::layout::subsystem::WINDOWS_GUI, 0x0022);
+        let (win32_info, win32_id) =
+            ImageIdentity::from_pe_bytes("plain.exe", &win32).expect("parse plain PE64");
+        assert!(reg.match_executable(&win32_info, &win32_id).is_none());
+        let (def_profile, def_match) = reg.resolve_or_default(&win32_info, &win32_id);
+        assert_eq!(def_profile.id(), DefaultScarlettProfile::PROFILE_ID);
+        assert_eq!(def_match.confidence, MatchConfidence::Fallback);
+        assert!(def_profile.is_fallback());
     }
 }

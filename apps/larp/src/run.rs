@@ -149,7 +149,54 @@ pub fn run(
     };
     prepared.original_hash = source_hash;
     let hash = prepared.original_hash.to_hex();
-    let build = larp_game::identify(&hash);
+    // §7.0 Retail Binary Immutability Contract: verify cache output paths stay
+    // strictly separated from the read-only retail PE and preserve source_blake3.
+    larp_title_api::immutability::ensure_artifact_dir_distinct(exe, &images)
+        .context("retail PE immutability guard rejected cache images directory")?;
+    let prepared_artifact_path = images.join(prepared.file_name());
+    larp_title_api::immutability::ensure_artifact_path_safe(exe, &prepared_artifact_path)
+        .context("retail PE immutability guard rejected prepared image path")?;
+    larp_title_api::immutability::verify_source_blake3(
+        *source_hash.as_bytes(),
+        *prepared.original_hash.as_bytes(),
+    )
+    .context("retail PE source_blake3 mismatch")?;
+    let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
+    #[cfg(windows)]
+    let identity_size_of_image = retail_size_of_image.unwrap_or(prepared.info.size_of_image);
+    #[cfg(not(windows))]
+    let identity_size_of_image = prepared.info.size_of_image;
+    let image_identity = larp_title_api::ImageIdentity::new(
+        prepared.info.timestamp,
+        identity_size_of_image,
+        *source_hash.as_bytes(),
+        exe_name.as_ref(),
+    );
+    let title_registry = larp_title_gtavi::default_registry();
+    let resolved_cartridge =
+        resolve_title_cartridge(&title_registry, &prepared.info, &image_identity);
+    let active_profile = resolved_cartridge.profile;
+    let active_match = resolved_cartridge.matched;
+    let matched_known_title = resolved_cartridge.matched_known_title;
+    let cartridge_kind = resolved_cartridge.cartridge_kind;
+    let mut title_host_policy = larp_title_api::HostPolicy::stock();
+    active_profile.configure_hle_quirks(&mut title_host_policy);
+    tracing::info!(
+        title_profile_id = active_profile.id(),
+        cartridge_kind,
+        matched_known_title,
+        retail_pe_immutable = true,
+        build_label = active_match.build_label,
+        confidence = ?active_match.confidence,
+        shader_patch_provider = active_profile.shader_patch_provider().provider_id(),
+        frame_ahead_cap = title_host_policy.frame_ahead_cap,
+        "NS4-5 title_cartridge_stage0"
+    );
+    let build = if matched_known_title {
+        larp_game::identify(&hash)
+    } else {
+        None
+    };
     match build {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
@@ -249,12 +296,16 @@ pub fn run(
     };
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`) or during long layer waits (`stallfeed`).
-    if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
-        larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
-        larp_hle::stallfeed::our_waits_from(larp_hle::stallfeed::layer_waits);
-        larp_hle::stallfeed::start(heartbeat);
+    if matched_known_title {
+        if let Some(heartbeat) =
+            larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash)
+        {
+            larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
+            larp_hle::stallfeed::our_waits_from(larp_hle::stallfeed::layer_waits);
+            larp_hle::stallfeed::start(heartbeat);
+        }
+        quiet_title_watchdog(image.base(), &prepared.original_hash);
     }
-    quiet_title_watchdog(image.base(), &prepared.original_hash);
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -281,15 +332,26 @@ pub fn run(
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let mut title = larp_hle::runtime::Title::from_manifest(&manifest);
     if title.id == 0 {
-        title.id = 0x7952_987A;
-        if title.storage_bytes == 0 {
-            title.storage_bytes = 2048 << 20;
+        if matched_known_title {
+            title.id = 0x7952_987A;
+            if title.storage_bytes == 0 {
+                title.storage_bytes = 2048 << 20;
+            }
+            tracing::warn!(
+                title_id = format_args!("{:08X}", title.id),
+                storage_mb = title.storage_bytes >> 20,
+                "MicrosoftGame.config missing or empty; using retail defaults"
+            );
+        } else {
+            if title.storage_bytes == 0 {
+                title.storage_bytes = 2048 << 20;
+            }
+            tracing::warn!(
+                title_id = format_args!("{:08X}", title.id),
+                storage_mb = title.storage_bytes >> 20,
+                "MicrosoftGame.config missing or empty; leaving generic Scarlett title_id=0"
+            );
         }
-        tracing::warn!(
-            title_id = format_args!("{:08X}", title.id),
-            storage_mb = title.storage_bytes >> 20,
-            "MicrosoftGame.config missing or empty; using retail defaults"
-        );
     }
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
     larp_hle::settings::mend_async_compute_xml(&storage, title_dir);
@@ -350,7 +412,6 @@ pub fn run(
     for (name, dll) in &dlls {
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
-    let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
     if !execute {
         println!("not executing (pass --execute to start the title)");
@@ -366,7 +427,7 @@ pub fn run(
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts (no prompt hook placed)
-    {
+    if matched_known_title {
         use larp_game::prompts::{PromptMode, Style};
         let prompts_env = std::env::var("LARP_PROMPTS").ok();
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
@@ -437,45 +498,47 @@ pub fn run(
         }
         Ok(cache.as_deref().unwrap())
     }
-    if let Some(res) = larp_hle::settings::requested_resolution() {
-        let series_s = matches!(console, Console::SeriesS);
-        if !larp_game::settings::title_lists(res.0, res.1) {
-            let want_virtual_hud =
-                std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1");
-            if want_virtual_hud && series_s {
-                // `W11A++-16` (`L7-slaktarnvi fc59215`): warn and fall back to
-                // centered HUD instead of aborting on Series S + ultrawide.
-                tracing::warn!(
-                    width = res.0,
-                    height = res.1,
-                    "ultrawide HUD: LARP_EXPERIMENTAL_VIRTUAL_HUD requires Series X; falling back to centered HUD"
-                );
-                println!("resolution     ultrawide HUD: needs Series X profile; falling back to centered HUD");
-            }
-            let legacy = if want_virtual_hud && !series_s {
-                let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
-                    .context("HUD dimensions exceed supported texture limits")?;
-                let orig_bytes = load_verified_original(&mut original_cache, exe, source_hash)?;
-                crate::hud_virtual::install(image.base(), &hash, orig_bytes, res)?;
-                size
+    if matched_known_title {
+        if let Some(res) = larp_hle::settings::requested_resolution() {
+            let series_s = matches!(console, Console::SeriesS);
+            if !larp_game::settings::title_lists(res.0, res.1) {
+                let want_virtual_hud =
+                    std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1");
+                if want_virtual_hud && series_s {
+                    // `W11A++-16` (`L7-slaktarnvi fc59215`): warn and fall back to
+                    // centered HUD instead of aborting on Series S + ultrawide.
+                    tracing::warn!(
+                        width = res.0,
+                        height = res.1,
+                        "ultrawide HUD: LARP_EXPERIMENTAL_VIRTUAL_HUD requires Series X; falling back to centered HUD"
+                    );
+                    println!("resolution     ultrawide HUD: needs Series X profile; falling back to centered HUD");
+                }
+                let legacy = if want_virtual_hud && !series_s {
+                    let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
+                        .context("HUD dimensions exceed supported texture limits")?;
+                    let orig_bytes = load_verified_original(&mut original_cache, exe, source_hash)?;
+                    crate::hud_virtual::install(image.base(), &hash, orig_bytes, res)?;
+                    size
+                } else {
+                    (3840, 2160)
+                };
+                // SAFETY: the mapped image is live and no title thread has started.
+                unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy)? };
+                let _ = larp_core::NATIVE_OUTPUT.set(res);
+                println!("resolution     native SDR display mode {}x{}", res.0, res.1);
             } else {
-                (3840, 2160)
-            };
-            // SAFETY: the mapped image is live and no title thread has started.
-            unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy)? };
-            let _ = larp_core::NATIVE_OUTPUT.set(res);
-            println!("resolution     native SDR display mode {}x{}", res.0, res.1);
-        } else {
-            crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
+                crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
+            }
+        } else if matches!(console, Console::SeriesS) {
+            // Stock Series S default (1920x1080) requires no pool enlargement for DLAA.
+            larp_hle::dlss::render_pools_ready(1920, 1080);
+        } else if larp_hle::settings::low_preset() {
+            // Series X default 4K with Low preset: enforce the 82 MiB UI pool floor (W10D-2).
+            crate::hooks::ui_pool_for_resolution(&hash, image.base(), false, (3840, 2160));
         }
-    } else if matches!(console, Console::SeriesS) {
-        // Stock Series S default (1920x1080) requires no pool enlargement for DLAA.
-        larp_hle::dlss::render_pools_ready(1920, 1080);
-    } else if larp_hle::settings::low_preset() {
-        // Series X default 4K with Low preset: enforce the 82 MiB UI pool floor (W10D-2).
-        crate::hooks::ui_pool_for_resolution(&hash, image.base(), false, (3840, 2160));
     }
-    let original_for_bench = if want_bench {
+    let original_for_bench = if matched_known_title && want_bench {
         let _ = load_verified_original(&mut original_cache, exe, source_hash)?;
         original_cache.take()
     } else {
@@ -483,24 +546,26 @@ pub fn run(
         None
     };
     larp_loader::report_crashes();
-    larp_loader::report_fixup_misses(image.base(), &source_hash);
-    if larp_loader::enable_parachute_guard(&hash, image.base()) {
-        if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|v| v == "1") {
-            tracing::info!("parachute mission guard armed (LARP_PARACHUTE_GUARD=1)");
+    if matched_known_title {
+        larp_loader::report_fixup_misses(image.base(), &source_hash);
+        if larp_loader::enable_parachute_guard(&hash, image.base()) {
+            if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|v| v == "1") {
+                tracing::info!("parachute mission guard armed (LARP_PARACHUTE_GUARD=1)");
+            }
+        } else if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|v| v == "1") {
+            tracing::warn!("parachute mission guard unavailable for this title image");
         }
-    } else if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|v| v == "1") {
-        tracing::warn!("parachute mission guard unavailable for this title image");
+        // On unless 0. The handler only counts; the stall observer's thread asks for what to log.
+        if std::env::var("LARP_SCRIPT_GUARD").is_ok_and(|value| value.trim() == "0") {
+            tracing::info!("script guard off (LARP_SCRIPT_GUARD=0)");
+        } else if larp_loader::enable_script_guard(&hash, image.base()) {
+            larp_hle::modules::d3d12x::notices_from(larp_loader::script_guard_notice);
+            tracing::info!("script guard on (handle-release +0x3de5030, entity-search +0x4aad563)");
+        } else {
+            tracing::info!("script guard off: not the title image it knows");
+        }
+        larp_loader::report_script_faults(&hash, image.base(), || None);
     }
-    // On unless 0. The handler only counts; the stall observer's thread asks for what to log.
-    if std::env::var("LARP_SCRIPT_GUARD").is_ok_and(|value| value.trim() == "0") {
-        tracing::info!("script guard off (LARP_SCRIPT_GUARD=0)");
-    } else if larp_loader::enable_script_guard(&hash, image.base()) {
-        larp_hle::modules::d3d12x::notices_from(larp_loader::script_guard_notice);
-        tracing::info!("script guard on (handle-release +0x3de5030, entity-search +0x4aad563)");
-    } else {
-        tracing::info!("script guard off: not the title image it knows");
-    }
-    larp_loader::report_script_faults(&hash, image.base(), || None);
     // Prevent Windows D3DSCache.dll from NTFS-compressing newly written shader
     // cache files in this process (`W15A-1`, 95-butucas-build f053dc1).
     larp_hle::driver_store::keep_plain();
@@ -538,27 +603,58 @@ pub fn run(
     diagnostics();
     larp_core::phase::init();
     larp_core::flight::init();
-    // FN2-ARC.1: verify built-in retail 1.0.2.1 TitleDb symbol prologues against
-    // untouched title bytes before any hook patches `.text`, emitting Stage 0 telemetry.
+    // Title-agnostic runtime callbacks stay active for every Scarlett PE32+ cartridge.
+    larp_hle::pager::stops_with(larp_loader::stream_stop_passed);
+    larp_loader::describe_arena_with(larp_hle::pager::describe_arena);
+    larp_hle::register_drag_cancel_hook(larp_hle::settings::cancel_mouse_drag_on_message);
+    larp_hle::register_menu_input_hook(larp_hle::settings::handle_menu_window_message);
+    larp_hle::register_display_mode_sync_hook(larp_hle::settings::on_display_mode_changed);
+    crate::mips::set_world_mip_bias_probe(larp_hle::world_mip_bias);
+    // NS4-5 Option B cartridge hook seam: verify/install through the active
+    // `TitleProfile` on the copy-on-write RAM image (`retail_pe_immutable=true`).
     {
-        let db = larp_loader::larp_titledb::TitleDb::retail_1_0_2_1();
         let img_size = larp_loader::mapped_image_size(image.base())
             .unwrap_or(image.info().size_of_image as usize);
-        if hash.eq_ignore_ascii_case(db.build().blake3_hex) {
-            for entry in db.entries() {
-                let len = entry.mask_byte_len();
-                if len == 0 || (entry.rva as usize).saturating_add(len) > img_size {
-                    continue;
-                }
-                // SAFETY: `entry.rva + len <= img_size` inside mapped readable title image.
-                if let Err(err) = unsafe { db.verify_prologue_in_image(image.base(), img_size, entry) } {
-                    tracing::warn!(symbol = entry.name, rva = format_args!("{:#x}", entry.rva), %err, "titledb: prologue mismatch");
-                }
+        // SAFETY: `image` is our mapped copy-on-write guest image (`MEM_PRIVATE`
+        // or hash-stamped cache DLL copy, never a shared writable retail PE mapping)
+        // and stays live for the entire lifetime of `title_ctx`.
+        let title_ctx = unsafe {
+            larp_title_api::TitleContext::with_mapped_image(
+                &image_identity,
+                exe,
+                &images,
+                image.base(),
+                img_size,
+                true,
+            )
+        }
+        .context("building TitleContext for active cartridge")?;
+        let hook_report = active_profile
+            .install_memory_hooks(&title_ctx)
+            .context("active TitleProfile hook verification failed")?;
+        for note in &hook_report.notes {
+            if note.starts_with("mismatch ") || note.starts_with("out of bounds:") {
+                tracing::warn!(
+                    title_profile_id = active_profile.id(),
+                    note = %note,
+                    "title_cartridge: hook verification note"
+                );
+            } else {
+                tracing::info!(
+                    title_profile_id = active_profile.id(),
+                    note = %note,
+                    "title_cartridge: hook verification summary"
+                );
             }
-            db.stats().log_snapshot("startup");
+        }
+        if matched_known_title {
+            larp_loader::larp_titledb::TitleDb::retail_1_0_2_1()
+                .stats()
+                .log_snapshot("startup");
             larp_loader::log_relay_stats("startup");
         }
     }
+    if matched_known_title {
     // Cutscene letterbox bar removal (`title+0x1914942`, auto on ultrawide >16:9 or `LARP_NO_LETTERBOX=1`).
     crate::letterbox::install(&hash, image.base(), image.info().size_of_image as usize);
     // Dynamic UI pool load stub + `HudRecreateUiCompare` pulse + retail listener-readiness gate
@@ -917,12 +1013,6 @@ pub fn run(
     larp_hle::mousehook::set_turn_callback(crate::hooks::note_mouse_camera_turn_u32);
     // Wire frontend/pause probe into stream pager for bounded pause-menu / map-tile loan (`38-neon-tequila 1fcbf04`).
     larp_hle::pager::set_paused_probe(larp_hle::mousehook::is_paused_or_frontend);
-    larp_hle::pager::stops_with(larp_loader::stream_stop_passed);
-    larp_loader::describe_arena_with(larp_hle::pager::describe_arena);
-    larp_hle::register_drag_cancel_hook(larp_hle::settings::cancel_mouse_drag_on_message);
-    larp_hle::register_menu_input_hook(larp_hle::settings::handle_menu_window_message);
-    larp_hle::register_display_mode_sync_hook(larp_hle::settings::on_display_mode_changed);
-    crate::mips::set_world_mip_bias_probe(larp_hle::world_mip_bias);
     if build.is_some()
         && let Some(watch_addr) = larp_loader::larp_titledb::TitleDb::retail_1_0_2_1()
             .resolve(image.base(), larp_loader::larp_titledb::SymbolId::PagerWatch)
@@ -968,9 +1058,18 @@ pub fn run(
     // SysDependency worker WaitOnAddress futex + Dekker exact wake + linked-pool recheck
     // (installed AFTER joinwake verifies 0x4da4240 bytes; `LARP_JOB_FUTEX=0` disables).
     crate::hooks::install_sysdep_futex(&hash, image.base());
+    } else {
+        larp_hle::rrraw::decline();
+        tracing::info!(
+            title_profile_id = active_profile.id(),
+            cartridge_kind,
+            "NS4-5 DefaultScarlettProfile active: skipped GTA-VI-only hooks and TitleDb RVAs"
+        );
+    }
     // Atomic `clzero` loop & `monitorx`/`mwaitx` patching on Intel CPUs (`LARP_PATCH_CLZERO`/`LARP_PATCH_WAITS`).
     #[cfg(windows)]
     larp_loader::patches_start(image.base());
+    if matched_known_title {
     if let Some(original_exe) = original_for_bench {
         crate::viper_load::install(&image, &original_exe, bench_res)?;
         drop(original_exe);
@@ -1044,6 +1143,7 @@ pub fn run(
         }
         #[cfg(target_arch = "x86_64")]
         let _ = crate::p78_parallel::install(&hash, image.base());
+    }
     }
     let late = LateDlls {
         host: resolver.host.clone(),
@@ -1459,6 +1559,157 @@ fn pick_prompt_style(
         Style::Xbox
     } else {
         Style::KeyCaps
+    }
+}
+
+struct ResolvedCartridge<'a> {
+    profile: &'a dyn larp_title_api::TitleProfile,
+    matched: larp_title_api::TitleMatch,
+    matched_known_title: bool,
+    cartridge_kind: &'static str,
+}
+
+fn resolve_title_cartridge<'a>(
+    registry: &'a larp_title_api::TitleRegistry,
+    info: &larp_pe::ImageInfo,
+    identity: &larp_title_api::ImageIdentity,
+) -> ResolvedCartridge<'a> {
+    let (profile, matched) = registry.resolve_or_default(info, identity);
+    let matched_known_title =
+        !profile.is_fallback() && matched.confidence != larp_title_api::MatchConfidence::Fallback;
+    let cartridge_kind = if matched_known_title
+        && profile.id() == larp_title_gtavi::GtaViRetailProfile::PROFILE_ID
+        && matched.build_label == "1.0.2.1"
+    {
+        "gtavi-1.0.2.1"
+    } else if matched_known_title {
+        profile.id()
+    } else {
+        larp_title_api::DefaultScarlettProfile::PROFILE_ID
+    };
+    ResolvedCartridge {
+        profile,
+        matched,
+        matched_known_title,
+        cartridge_kind,
+    }
+}
+
+#[cfg(test)]
+mod title_cartridge_tests {
+    use super::resolve_title_cartridge;
+    use larp_title_api::{
+        DefaultScarlettProfile, HookInstallReport, HostPolicy, ImageIdentity, MatchConfidence,
+        TitleContext, TitleRegistry, parse_blake3_hex, verify_retail_file_blake3,
+    };
+    use larp_title_gtavi::GtaViRetailProfile;
+
+    fn synthetic_scarlett_pe64(pe_timestamp: u32, size_of_image: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x400];
+        let e_lfanew: usize = 0x80;
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3C..0x40].copy_from_slice(&(e_lfanew as u32).to_le_bytes());
+        buf[e_lfanew..e_lfanew + 4].copy_from_slice(b"PE\0\0");
+
+        let fh = e_lfanew + 4;
+        buf[fh..fh + 2].copy_from_slice(&larp_pe::MACHINE_AMD64.to_le_bytes());
+        buf[fh + 2..fh + 4].copy_from_slice(&1u16.to_le_bytes());
+        buf[fh + 4..fh + 8].copy_from_slice(&pe_timestamp.to_le_bytes());
+        buf[fh + 16..fh + 18].copy_from_slice(&0xF0u16.to_le_bytes());
+        buf[fh + 18..fh + 20].copy_from_slice(&0x0022u16.to_le_bytes());
+
+        let opt = fh + 20;
+        buf[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+        buf[opt + 4..opt + 8].copy_from_slice(&0x200u32.to_le_bytes());
+        buf[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[opt + 20..opt + 24].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[opt + 24..opt + 32].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        buf[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes());
+        buf[opt + 40..opt + 42].copy_from_slice(&10u16.to_le_bytes());
+        buf[opt + 48..opt + 50].copy_from_slice(&10u16.to_le_bytes());
+        buf[opt + 56..opt + 60].copy_from_slice(&size_of_image.to_le_bytes());
+        buf[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes());
+        buf[opt + 68..opt + 70].copy_from_slice(&larp_pe::layout::subsystem::XBOX.to_le_bytes());
+        buf[opt + 70..opt + 72].copy_from_slice(&0x0160u16.to_le_bytes());
+        buf[opt + 72..opt + 80].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        buf[opt + 80..opt + 88].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[opt + 88..opt + 96].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        buf[opt + 96..opt + 104].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+
+        let sec = opt + 0xF0;
+        buf[sec..sec + 8].copy_from_slice(b".text\0\0\0");
+        buf[sec + 8..sec + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        buf[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        buf[sec + 36..sec + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+        buf[0x200] = 0xC3;
+        buf
+    }
+
+    #[test]
+    fn resolves_gtavi_1021_and_falls_back_cleanly_for_other_scarlett_pe() {
+        let registry: TitleRegistry = larp_title_gtavi::default_registry();
+
+        let retail_pe = synthetic_scarlett_pe64(0x7952_987A, 0x2000);
+        let retail_info = larp_pe::ImageInfo::parse(&retail_pe).expect("parse retail stub");
+        let retail_digest = parse_blake3_hex(larp_loader::larp_titledb::RETAIL_1_0_2_1_BLAKE3)
+            .expect("valid retail BLAKE3 digest");
+        let retail_id =
+            ImageIdentity::from_image_info("game_scarlett_master.exe", &retail_info, retail_digest);
+        let resolved_gtavi = resolve_title_cartridge(&registry, &retail_info, &retail_id);
+        assert!(resolved_gtavi.matched_known_title);
+        assert_eq!(resolved_gtavi.profile.id(), GtaViRetailProfile::PROFILE_ID);
+        assert_eq!(resolved_gtavi.cartridge_kind, "gtavi-1.0.2.1");
+        assert_eq!(resolved_gtavi.matched.confidence, MatchConfidence::ExactDigest);
+        assert!(!resolved_gtavi.profile.is_fallback());
+
+        let other_pe = synthetic_scarlett_pe64(0x6912_3456, 0x2000);
+        let (other_info, other_id) =
+            ImageIdentity::from_pe_bytes("synthetic_non_gtavi.exe", &other_pe)
+                .expect("parse synthetic non-GTA-VI Scarlett PE64");
+        let resolved_other = resolve_title_cartridge(&registry, &other_info, &other_id);
+        assert!(!resolved_other.matched_known_title);
+        assert_eq!(resolved_other.profile.id(), DefaultScarlettProfile::PROFILE_ID);
+        assert_eq!(resolved_other.cartridge_kind, "default-scarlett");
+        assert_eq!(resolved_other.matched.confidence, MatchConfidence::Fallback);
+        assert!(resolved_other.profile.is_fallback());
+
+        let retail_dir =
+            std::env::temp_dir().join(format!("larp-run-ro-retail-{}", std::process::id()));
+        let cache_dir =
+            std::env::temp_dir().join(format!("larp-run-ro-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&retail_dir);
+        std::fs::create_dir_all(&retail_dir).expect("create temp retail dir");
+        let retail_path = retail_dir.join("synthetic_non_gtavi.exe");
+        std::fs::write(&retail_path, &other_pe).expect("write temp synthetic PE");
+
+        verify_retail_file_blake3(&retail_path, other_id.source_blake3)
+            .expect("initial read-only BLAKE3 verification must pass");
+        let ctx = unsafe {
+            TitleContext::with_mapped_image(
+                &other_id,
+                &retail_path,
+                &cache_dir,
+                other_pe.as_ptr() as usize,
+                other_pe.len(),
+                true,
+            )
+        }
+        .expect("valid COW TitleContext");
+        let report = resolved_other
+            .profile
+            .install_memory_hooks(&ctx)
+            .expect("fallback hook install must be a clean no-op");
+        assert_eq!(report, HookInstallReport::empty());
+        let mut policy = HostPolicy::stock();
+        resolved_other.profile.configure_hle_quirks(&mut policy);
+        assert_eq!(policy, HostPolicy::stock());
+        verify_retail_file_blake3(&retail_path, other_id.source_blake3)
+            .expect("synthetic retail PE must remain immutable on disk (§7.0)");
+        let _ = std::fs::remove_dir_all(&retail_dir);
     }
 }
 

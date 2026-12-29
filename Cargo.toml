@@ -29,6 +29,7 @@ larp-recomp = { path = "crates/larp-recomp" }
 larp-bolt = { path = "crates/larp-bolt" }
 larp-titledb = { path = "crates/larp-titledb" }
 larp-title-api = { path = "crates/larp-title-api" }
+larp-title-gtavi = { path = "crates/larp-title-gtavi" }
 larp-rendergraph = { path = "crates/larp-rendergraph" }
 larp-bindless = { path = "crates/larp-bindless" }
 larp-vram = { path = "crates/larp-vram" }

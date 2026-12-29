@@ -15,6 +15,8 @@ larp-hle.workspace = true
 larp-shader = { workspace = true, features = ["host"] }
 larp-game.workspace = true
 larp-native.workspace = true
+larp-title-api.workspace = true
+larp-title-gtavi.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 iced-x86.workspace = true
