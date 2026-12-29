@@ -4,6 +4,352 @@
 
 pub mod ahead;
 
+// ---------------------------------------------------------------------------
+// 5-queue causal vector clock for cross-queue fence wait elision (`A-23`,
+// `BNT-034`, clean-room adaptation of `50-larp-nerr f971a34ae`).
+//
+// Maps the host's 5 monotonic fence timelines:
+//   0: GRAPHICS (`Host::fences[GRAPHICS]`)
+//   1: COMPUTE  (`Host::fences[COMPUTE]`)
+//   2: COPY     (`Host::copy_fence`)
+//   3: STREAM   (`Host::stream_copy_fence`)
+//   4: UPLOAD   (`Host::upload_fence`)
+//
+// Safety invariants:
+// - `u64::MAX` (`GetCompletedValue()` device-removed sentinel) is ALWAYS rejected
+//   and never treated as completion or recorded as a monotonic observation.
+// - Any strictly decreasing signal or completed value permanently latches
+//   `ever_fell = true`, clears all cached clocks/snapshots, and disables elision.
+// - Each `record_wait` merges ONLY the snapshot whose signalled value is `<=`
+//   the waited value, never a newer tail clock from the source queue.
+// - Leaf mutex only: never acquires any other lock while held.
+
+pub(crate) const CAUSAL_QUEUES: usize = 5;
+pub(crate) const CAUSAL_GFX: usize = 0;
+pub(crate) const CAUSAL_CMP: usize = 1;
+pub(crate) const CAUSAL_COPY: usize = 2;
+pub(crate) const CAUSAL_STREAM: usize = 3;
+pub(crate) const CAUSAL_UPLOAD: usize = 4;
+
+const _: () = assert!(CAUSAL_GFX == crate::queues::GRAPHICS);
+const _: () = assert!(CAUSAL_CMP == crate::queues::COMPUTE);
+
+const CAUSAL_SNAPSHOTS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CausalElideReason {
+    ZeroOrSelf,
+    KnownOrDuplicate,
+    Transitive,
+    Completed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CausalWaitPlan {
+    Elided(CausalElideReason),
+    Wait,
+}
+
+struct CausalState {
+    ever_fell: bool,
+    last_signal: [u64; CAUSAL_QUEUES],
+    last_completed: [u64; CAUSAL_QUEUES],
+    direct_waited: [[u64; CAUSAL_QUEUES]; CAUSAL_QUEUES],
+    clock: [[u64; CAUSAL_QUEUES]; CAUSAL_QUEUES],
+    snapshots: [[(u64, [u64; CAUSAL_QUEUES]); CAUSAL_SNAPSHOTS]; CAUSAL_QUEUES],
+    snap_next: [u8; CAUSAL_QUEUES],
+}
+
+impl CausalState {
+    const fn new() -> Self {
+        Self {
+            ever_fell: false,
+            last_signal: [0; CAUSAL_QUEUES],
+            last_completed: [0; CAUSAL_QUEUES],
+            direct_waited: [[0; CAUSAL_QUEUES]; CAUSAL_QUEUES],
+            clock: [[0; CAUSAL_QUEUES]; CAUSAL_QUEUES],
+            snapshots: [[(0, [0; CAUSAL_QUEUES]); CAUSAL_SNAPSHOTS]; CAUSAL_QUEUES],
+            snap_next: [0; CAUSAL_QUEUES],
+        }
+    }
+
+    fn trip_non_monotonic(&mut self) {
+        self.ever_fell = true;
+        self.direct_waited = [[0; CAUSAL_QUEUES]; CAUSAL_QUEUES];
+        self.clock = [[0; CAUSAL_QUEUES]; CAUSAL_QUEUES];
+        self.snapshots = [[(0, [0; CAUSAL_QUEUES]); CAUSAL_SNAPSHOTS]; CAUSAL_QUEUES];
+        self.snap_next = [0; CAUSAL_QUEUES];
+    }
+
+    fn merge_snapshot_at_most(&mut self, to: usize, from: usize, bound: u64) {
+        let mut best_val = 0u64;
+        let mut best_vc = [0u64; CAUSAL_QUEUES];
+        for &(s_val, s_vc) in &self.snapshots[from] {
+            if s_val != 0 && s_val <= bound && s_val >= best_val {
+                best_val = s_val;
+                best_vc = s_vc;
+            }
+        }
+        if best_val != 0 {
+            for (dst, src) in self.clock[to].iter_mut().zip(best_vc) {
+                if src > *dst {
+                    *dst = src;
+                }
+            }
+        }
+    }
+
+    fn observe_completed(&mut self, from: usize, completed: u64) -> Option<u64> {
+        if completed == u64::MAX {
+            return None;
+        }
+        if completed < self.last_completed[from] {
+            self.trip_non_monotonic();
+            return None;
+        }
+        self.last_completed[from] = completed;
+        Some(completed)
+    }
+}
+
+pub(crate) struct QueueCausalClock {
+    state: Mutex<CausalState>,
+    ever_fell: AtomicBool,
+    /// Stage 0 counters indexed by [`CausalElideReason`] discriminant:
+    /// `[zero_or_self, known_or_dup, transitive, completed]`.
+    elided_waits: [AtomicU64; 4],
+}
+
+impl QueueCausalClock {
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: Mutex::new(CausalState::new()),
+            ever_fell: AtomicBool::new(false),
+            elided_waits: [const { AtomicU64::new(0) }; 4],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ever_fell(&self) -> bool {
+        self.ever_fell.load(Ordering::Acquire)
+    }
+
+    /// Snapshots `queue`'s causal vector clock right after `queue.Signal(fence, value)` succeeds.
+    /// Rejects non-monotonic decreases by permanently disabling causal elision.
+    pub(crate) fn record_signal(&self, queue: usize, value: u64) {
+        if queue >= CAUSAL_QUEUES || value == 0 || self.ever_fell() {
+            return;
+        }
+        let mut s = lock(&self.state);
+        if s.ever_fell {
+            return;
+        }
+        if value < s.last_signal[queue] {
+            s.trip_non_monotonic();
+            self.ever_fell.store(true, Ordering::Release);
+            drop(s);
+            tracing::warn!(
+                queue,
+                value,
+                "causal clock: non-monotonic fence signal observed; permanently disabling wait elision"
+            );
+            return;
+        }
+        if value == s.last_signal[queue] {
+            // Do not overwrite an existing value's snapshot with a newer causal tail.
+            return;
+        }
+        s.last_signal[queue] = value;
+        s.clock[queue][queue] = value;
+        let vc = s.clock[queue];
+        let slot = usize::from(s.snap_next[queue]) % CAUSAL_SNAPSHOTS;
+        s.snapshots[queue][slot] = (value, vc);
+        s.snap_next[queue] = ((slot + 1) % CAUSAL_SNAPSHOTS) as u8;
+    }
+
+    /// Records a real `queue_wait(to, from, value)` issued on `to` after it succeeds.
+    pub(crate) fn record_wait(&self, to: usize, from: usize, value: u64) {
+        if to >= CAUSAL_QUEUES || from >= CAUSAL_QUEUES || value == 0 || to == from || self.ever_fell() {
+            return;
+        }
+        let mut s = lock(&self.state);
+        if s.ever_fell {
+            return;
+        }
+        if value > s.direct_waited[to][from] {
+            s.direct_waited[to][from] = value;
+        }
+        if value > s.clock[to][from] {
+            s.clock[to][from] = value;
+        }
+        s.merge_snapshot_at_most(to, from, value);
+    }
+
+    /// Records a wait placed on a physical queue shared by two logical timelines
+    /// (`stream_copy_queue` serves both `CAUSAL_STREAM` and `CAUSAL_UPLOAD`).
+    pub(crate) fn record_wait_pair(&self, to_a: usize, to_b: usize, from: usize, value: u64) {
+        if to_a >= CAUSAL_QUEUES
+            || to_b >= CAUSAL_QUEUES
+            || from >= CAUSAL_QUEUES
+            || value == 0
+            || self.ever_fell()
+        {
+            return;
+        }
+        let mut s = lock(&self.state);
+        if s.ever_fell {
+            return;
+        }
+        for to in [to_a, to_b] {
+            if to == from {
+                continue;
+            }
+            if value > s.direct_waited[to][from] {
+                s.direct_waited[to][from] = value;
+            }
+            if value > s.clock[to][from] {
+                s.clock[to][from] = value;
+            }
+            s.merge_snapshot_at_most(to, from, value);
+        }
+    }
+
+    /// Records a newly observed valid GPU completed value (`!= u64::MAX`) on `from`
+    /// satisfying `>= target` (e.g. after a copy-fence linger hit).
+    pub(crate) fn record_completed(&self, to: usize, from: usize, completed: u64, target: u64) {
+        if to >= CAUSAL_QUEUES || from >= CAUSAL_QUEUES || completed == u64::MAX || self.ever_fell() {
+            return;
+        }
+        let mut tripped = false;
+        {
+            let mut s = lock(&self.state);
+            if s.ever_fell {
+                return;
+            }
+            let Some(valid) = s.observe_completed(from, completed) else {
+                if s.ever_fell {
+                    self.ever_fell.store(true, Ordering::Release);
+                    tripped = true;
+                }
+                drop(s);
+                if tripped {
+                    tracing::warn!(
+                        from,
+                        completed,
+                        "causal clock: non-monotonic completed value observed; permanently disabling wait elision"
+                    );
+                }
+                return;
+            };
+            if valid >= target && to != from {
+                if valid > s.direct_waited[to][from] {
+                    s.direct_waited[to][from] = valid;
+                }
+                if valid > s.clock[to][from] {
+                    s.clock[to][from] = valid;
+                }
+                s.merge_snapshot_at_most(to, from, valid);
+            }
+        }
+        if tripped {
+            tracing::warn!(
+                from,
+                completed,
+                "causal clock: non-monotonic completed value observed; permanently disabling wait elision"
+            );
+        }
+    }
+
+    /// Evaluates whether `to.Wait(from, value)` can be safely elided.
+    ///
+    /// Pass the RAW `ID3D12Fence::GetCompletedValue()` result in `raw_completed`;
+    /// `u64::MAX` is strictly rejected. Under `debug == true` (D3D12 Debug Layer)
+    /// or once `ever_fell == true`, always returns [`CausalWaitPlan::Wait`].
+    pub(crate) fn plan_wait(
+        &self,
+        to: usize,
+        from: usize,
+        value: u64,
+        raw_completed: u64,
+        debug: bool,
+    ) -> CausalWaitPlan {
+        if debug || to >= CAUSAL_QUEUES || from >= CAUSAL_QUEUES || self.ever_fell() {
+            return CausalWaitPlan::Wait;
+        }
+        let mut fell_now = false;
+        let reason = {
+            let mut s = lock(&self.state);
+            if s.ever_fell {
+                return CausalWaitPlan::Wait;
+            }
+            if value == 0 || to == from {
+                Some(CausalElideReason::ZeroOrSelf)
+            } else if s.direct_waited[to][from] >= value {
+                Some(CausalElideReason::KnownOrDuplicate)
+            } else if s.clock[to][from] >= value {
+                Some(CausalElideReason::Transitive)
+            } else {
+                match s.observe_completed(from, raw_completed) {
+                    Some(valid) if valid >= value => {
+                        if valid > s.direct_waited[to][from] {
+                            s.direct_waited[to][from] = valid;
+                        }
+                        if valid > s.clock[to][from] {
+                            s.clock[to][from] = valid;
+                        }
+                        s.merge_snapshot_at_most(to, from, valid);
+                        Some(CausalElideReason::Completed)
+                    }
+                    None if s.ever_fell => {
+                        self.ever_fell.store(true, Ordering::Release);
+                        fell_now = true;
+                        None
+                    }
+                    _ => None,
+                }
+            }
+        };
+        if fell_now {
+            tracing::warn!(
+                from,
+                raw_completed,
+                "causal clock: non-monotonic completed value observed; permanently disabling wait elision"
+            );
+            return CausalWaitPlan::Wait;
+        }
+        let Some(reason) = reason else {
+            return CausalWaitPlan::Wait;
+        };
+        let total = self.record_elided(reason);
+        if total == 1 || total.is_multiple_of(4096) {
+            tracing::info!(
+                elided_waits = total,
+                ?reason,
+                to,
+                from,
+                value,
+                "causal clock: elided redundant cross-queue Wait (Stage 0)"
+            );
+        }
+        CausalWaitPlan::Elided(reason)
+    }
+
+    #[inline]
+    fn record_elided(&self, reason: CausalElideReason) -> u64 {
+        let idx = reason as usize;
+        self.elided_waits[idx].fetch_add(1, Ordering::Relaxed);
+        self.elided_waits[0].load(Ordering::Relaxed)
+            + self.elided_waits[1].load(Ordering::Relaxed)
+            + self.elided_waits[2].load(Ordering::Relaxed)
+            + self.elided_waits[3].load(Ordering::Relaxed)
+    }
+
+    /// Swaps and returns `[zero_or_self, known_or_dup, transitive, completed]`.
+    pub(crate) fn take_elided_waits(&self) -> [u64; 4] {
+        std::array::from_fn(|i| self.elided_waits[i].swap(0, Ordering::Relaxed))
+    }
+}
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -3398,6 +3744,149 @@ mod coalesce_tests {
                 ("compute_pass2", [42, 0]),
                 ("direct_pass3", [0, 0]),
             ]
+        );
+    }
+
+    #[test]
+    fn causal_clock_elides_transitive_waits_and_isolates_snapshots() {
+        use super::{
+            CAUSAL_CMP, CAUSAL_COPY, CAUSAL_GFX, CAUSAL_STREAM, CAUSAL_UPLOAD,
+            CausalElideReason, CausalWaitPlan, QueueCausalClock,
+        };
+        let clock = QueueCausalClock::new();
+
+        // Zero and self waits elide when not in debug mode.
+        assert_eq!(
+            clock.plan_wait(CAUSAL_GFX, CAUSAL_CMP, 0, 0, false),
+            CausalWaitPlan::Elided(CausalElideReason::ZeroOrSelf)
+        );
+        assert_eq!(
+            clock.plan_wait(CAUSAL_CMP, CAUSAL_CMP, 5, 0, false),
+            CausalWaitPlan::Elided(CausalElideReason::ZeroOrSelf)
+        );
+        assert_eq!(
+            clock.plan_wait(CAUSAL_GFX, CAUSAL_CMP, 0, 0, true),
+            CausalWaitPlan::Wait
+        );
+
+        // CMP signals 10 (no GFX dep).
+        clock.record_signal(CAUSAL_CMP, 10);
+        // GFX signals 20; CMP waits on GFX 20 and signals 11.
+        clock.record_signal(CAUSAL_GFX, 20);
+        clock.record_wait(CAUSAL_CMP, CAUSAL_GFX, 20);
+        clock.record_signal(CAUSAL_CMP, 11);
+
+        // COPY waits on CMP 10 (NOT 11!) and signals 5.
+        assert_eq!(clock.plan_wait(CAUSAL_COPY, CAUSAL_CMP, 10, 0, false), CausalWaitPlan::Wait);
+        clock.record_wait(CAUSAL_COPY, CAUSAL_CMP, 10);
+        clock.record_signal(CAUSAL_COPY, 5);
+
+        // STREAM waits on COPY 5 -> inherits CMP 10 transitively, NOT GFX 20 (snapshot isolation)!
+        clock.record_wait(CAUSAL_STREAM, CAUSAL_COPY, 5);
+        assert_eq!(
+            clock.plan_wait(CAUSAL_STREAM, CAUSAL_CMP, 10, 0, false),
+            CausalWaitPlan::Elided(CausalElideReason::Transitive)
+        );
+        assert_eq!(
+            clock.plan_wait(CAUSAL_STREAM, CAUSAL_CMP, 11, 0, false),
+            CausalWaitPlan::Wait
+        );
+        assert_eq!(
+            clock.plan_wait(CAUSAL_STREAM, CAUSAL_GFX, 20, 0, false),
+            CausalWaitPlan::Wait
+        );
+
+        // UPLOAD shares physical queue waits via record_wait_pair and observes CMP 10 transitively.
+        clock.record_wait_pair(CAUSAL_STREAM, CAUSAL_UPLOAD, CAUSAL_COPY, 5);
+        assert_eq!(
+            clock.plan_wait(CAUSAL_UPLOAD, CAUSAL_CMP, 10, 0, false),
+            CausalWaitPlan::Elided(CausalElideReason::Transitive)
+        );
+        // Duplicate wait on direct COPY 5 elides as KnownOrDuplicate.
+        assert_eq!(
+            clock.plan_wait(CAUSAL_UPLOAD, CAUSAL_COPY, 5, 0, false),
+            CausalWaitPlan::Elided(CausalElideReason::KnownOrDuplicate)
+        );
+        // Completed value advances direct_waited and merges snapshot <= completed.
+        assert_eq!(
+            clock.plan_wait(CAUSAL_GFX, CAUSAL_COPY, 5, 5, false),
+            CausalWaitPlan::Elided(CausalElideReason::Completed)
+        );
+        assert_eq!(
+            clock.plan_wait(CAUSAL_GFX, CAUSAL_CMP, 10, 0, false),
+            CausalWaitPlan::Elided(CausalElideReason::Transitive)
+        );
+        assert_eq!(
+            clock.plan_wait(CAUSAL_GFX, CAUSAL_CMP, 11, 0, false),
+            CausalWaitPlan::Wait
+        );
+        assert_eq!(clock.take_elided_waits(), [2, 1, 3, 1]);
+    }
+
+    #[test]
+    fn causal_clock_rejects_u64_max_and_disables_permanently_on_decrease() {
+        use super::{CAUSAL_CMP, CAUSAL_COPY, CAUSAL_GFX, CausalElideReason, CausalWaitPlan, QueueCausalClock};
+        let clock = QueueCausalClock::new();
+
+        // u64::MAX (device-removed sentinel) must NEVER elide or trip monotonicity.
+        assert_eq!(
+            clock.plan_wait(CAUSAL_GFX, CAUSAL_COPY, 7, u64::MAX, false),
+            CausalWaitPlan::Wait
+        );
+        assert!(!clock.ever_fell());
+        clock.record_completed(CAUSAL_GFX, CAUSAL_COPY, u64::MAX, 7);
+        assert!(!clock.ever_fell());
+        assert_eq!(
+            clock.plan_wait(CAUSAL_GFX, CAUSAL_COPY, 7, 0, false),
+            CausalWaitPlan::Wait
+        );
+        // Valid completed value still works after u64::MAX was rejected.
+        assert_eq!(
+            clock.plan_wait(CAUSAL_GFX, CAUSAL_COPY, 7, 8, false),
+            CausalWaitPlan::Elided(CausalElideReason::Completed)
+        );
+
+        // Non-monotonic completed value (8 -> 7) permanently disables all elision.
+        assert_eq!(
+            clock.plan_wait(CAUSAL_GFX, CAUSAL_COPY, 9, 7, false),
+            CausalWaitPlan::Wait
+        );
+        assert!(clock.ever_fell());
+        assert_eq!(
+            clock.plan_wait(CAUSAL_GFX, CAUSAL_COPY, 1, 100, false),
+            CausalWaitPlan::Wait
+        );
+        assert_eq!(
+            clock.plan_wait(CAUSAL_GFX, CAUSAL_GFX, 1, 0, false),
+            CausalWaitPlan::Wait
+        );
+
+        // Non-monotonic signal also permanently disables all elision.
+        let clock2 = QueueCausalClock::new();
+        clock2.record_signal(CAUSAL_CMP, 10);
+        clock2.record_wait(CAUSAL_GFX, CAUSAL_CMP, 10);
+        assert_eq!(
+            clock2.plan_wait(CAUSAL_GFX, CAUSAL_CMP, 10, 0, false),
+            CausalWaitPlan::Elided(CausalElideReason::KnownOrDuplicate)
+        );
+        clock2.record_signal(CAUSAL_CMP, 9);
+        assert!(clock2.ever_fell());
+        assert_eq!(
+            clock2.plan_wait(CAUSAL_GFX, CAUSAL_CMP, 10, 100, false),
+            CausalWaitPlan::Wait
+        );
+
+        // Equal-value duplicate signal does not poison earlier snapshot with a later tail dep.
+        let clock3 = QueueCausalClock::new();
+        clock3.record_signal(CAUSAL_CMP, 5);
+        clock3.record_signal(CAUSAL_GFX, 99);
+        clock3.record_wait(CAUSAL_CMP, CAUSAL_GFX, 99);
+        clock3.record_signal(CAUSAL_CMP, 5);
+        assert!(!clock3.ever_fell());
+        clock3.record_wait(CAUSAL_COPY, CAUSAL_CMP, 5);
+        assert_eq!(
+            clock3.plan_wait(CAUSAL_COPY, CAUSAL_GFX, 99, 0, false),
+            CausalWaitPlan::Wait
         );
     }
 }

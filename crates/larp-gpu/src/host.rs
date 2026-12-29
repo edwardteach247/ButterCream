@@ -627,6 +627,9 @@ pub(crate) struct Host {
     /// Lock-free atomic mirror of `waited` (updated under `waited` lock) for
     /// fast `flies_above` / `flights_lazy` short-circuiting.
     waited_atomic: [std::sync::atomic::AtomicU64; 2],
+    /// 5-queue causal vector clock (`GRAPHICS`, `COMPUTE`, `COPY`, `STREAM`, `UPLOAD`)
+    /// for cross-queue `ID3D12CommandQueue::Wait` elision (`A-23` / `BNT-034`).
+    causal_clock: crate::queue::QueueCausalClock,
     /// Per host queue, the other queue's fence value the title's waits put
     /// its work behind, the highest so far ([`Host::title_ordered`]).
     ordered: [std::sync::atomic::AtomicU64; 2],
@@ -2085,6 +2088,47 @@ fn copy_submit_worker(is_stream_worker: bool) {
                 return;
             }
             first_list = Some((lease, cmd));
+        } else if opt
+            && runs.len() > 1
+            && copies_kept_apart_enabled(copy_enhanced_barrier)
+            && let Some(mut pieces) = {
+                let slice = match &compacted {
+                    Some((heap_start, c)) => &c[..*heap_start],
+                    None => copies,
+                };
+                copy_pieces(slice, direct_heap_tail)
+            }
+        {
+            let (lease, cmd) = ready_slot.take().unwrap_or_else(|| open_copy_cmd(closed_pool));
+            let mut local = [0u64; 2 * COPY_CLASSES];
+            // SAFETY: open copy list on `larp-copy-submit`'s thread-affine COPY allocator;
+            // `pieces` are pairwise disjoint and no copy reads any destination buffer.
+            let sent = unsafe {
+                (|| -> windows::core::Result<()> {
+                    emit_disjoint_pieces(&cmd.list, &mut pieces, &mut local);
+                    if !direct_heap_tail.is_empty() {
+                        emit_direct(&cmd.list, direct_heap_tail, &mut local);
+                    }
+                    cmd.list.Close()?;
+                    lease.closed();
+                    crate::heapfeed::flush_wc();
+                    queue_execute(target_queue, &[Some(cmd.list.clone().into())]);
+                    Ok(())
+                })()
+            };
+            if let Err(e) = sent {
+                fail(format_args!("copies could not be sent on the copy queue ({e})"));
+            }
+            closed_pool.push(cmd);
+            job_leases.push(lease);
+            for (idx, val) in local.into_iter().enumerate() {
+                if val != 0 {
+                    COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+                }
+            }
+            COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+            record_copy_apart_merged(runs.len());
+            return;
         }
         for (r_idx, run) in runs.iter_mut().enumerate() {
             let (lease, cmd) = first_list
@@ -2196,6 +2240,7 @@ fn copy_submit_worker(is_stream_worker: bool) {
                         } {
                             fail(format_args!("the copy queue could not wait for graphics geometry readers ({e})"));
                         }
+                        host.causal_clock.record_wait(crate::queue::CAUSAL_COPY, crate::queue::CAUSAL_GFX, wait_gfx_fence);
                     }
                 }
                 if wait_cmp_fence > host.copy_cmp_waited.load(Ordering::Relaxed) {
@@ -2212,6 +2257,7 @@ fn copy_submit_worker(is_stream_worker: bool) {
                         } {
                             fail(format_args!("the copy queue could not wait for compute geometry readers ({e})"));
                         }
+                        host.causal_clock.record_wait(crate::queue::CAUSAL_COPY, crate::queue::CAUSAL_CMP, wait_cmp_fence);
                     }
                 }
                 if wait_stream_fence > host.copy_stream_waited.load(Ordering::Relaxed) {
@@ -2231,6 +2277,7 @@ fn copy_submit_worker(is_stream_worker: bool) {
                         } {
                             fail(format_args!("the copy queue could not wait for stream copy queue ({e})"));
                         }
+                        host.causal_clock.record_wait(crate::queue::CAUSAL_COPY, crate::queue::CAUSAL_STREAM, wait_stream_fence);
                     }
                 }
                 crate::sparse::update_ops(&host.copy_queue, &mut ops);
@@ -2238,6 +2285,7 @@ fn copy_submit_worker(is_stream_worker: bool) {
                 if let Err(e) = unsafe { queue_signal(&host.copy_queue, &host.copy_fence, signal_copy_val) } {
                     fail(format_args!("the copy queue's fence could not be signalled ({e})"));
                 }
+                host.causal_clock.record_signal(crate::queue::CAUSAL_COPY, signal_copy_val);
                 if wait_cmp_fence > 0 {
                     host.record_copy_compute_dep(signal_copy_val, wait_cmp_fence);
                 }
@@ -2274,6 +2322,7 @@ fn copy_submit_worker(is_stream_worker: bool) {
                 if let Err(e) = unsafe { queue_signal(&host.stream_copy_queue, &host.stream_copy_fence, signal_stream_val) } {
                     fail(format_args!("the stream copy queue's fence could not be signalled ({e})"));
                 }
+                host.causal_clock.record_signal(crate::queue::CAUSAL_STREAM, signal_stream_val);
                 host.stream_copy_sent.store(signal_stream_val, Ordering::Release);
                 COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
                 host.stream_copy_submitted.store(signal_stream_val, Ordering::SeqCst);
@@ -2314,6 +2363,12 @@ fn copy_submit_worker(is_stream_worker: bool) {
                         if let Err(e) = unsafe { queue_wait(target_queue, &host.fences[q], target) } {
                             fail(format_args!("the stream copy queue could not wait for host RT writes ({e})"));
                         }
+                        host.causal_clock.record_wait_pair(
+                            crate::queue::CAUSAL_STREAM,
+                            crate::queue::CAUSAL_UPLOAD,
+                            q,
+                            target,
+                        );
                     }
                 }
                 if let Some((bf, bv)) = wait_buildq
@@ -2391,25 +2446,61 @@ fn copy_submit_worker(is_stream_worker: bool) {
                 }
                 let debug_waits = d3d12_debug();
                 if !use_stream {
-                    for (fence, value) in host.fences.iter().zip(reader_waits) {
-                        // SAFETY: live queue and fences; each value was signalled by an earlier submission.
-                        if value != 0
-                            && should_emit_queue_wait(debug_waits, fence_completed_value(fence), value)
-                            && let Err(e) = unsafe { queue_wait(&host.copy_queue, fence, value) }
-                        {
-                            fail(format_args!(
-                                "copy queue could not wait for buffer/directory readers ({e})"
-                            ));
+                    for (q, value) in reader_waits.into_iter().enumerate() {
+                        if value == 0 {
+                            continue;
+                        }
+                        // SAFETY: plain read-only fence query; `plan_wait` rejects `u64::MAX`.
+                        let raw_completed = unsafe { host.fences[q].GetCompletedValue() };
+                        if matches!(
+                            host.causal_clock.plan_wait(
+                                crate::queue::CAUSAL_COPY,
+                                q,
+                                value,
+                                raw_completed,
+                                debug_waits,
+                            ),
+                            crate::queue::CausalWaitPlan::Wait
+                        ) {
+                            // SAFETY: live queue and fences; each value was signalled by an earlier submission.
+                            if let Err(e) = unsafe { queue_wait(&host.copy_queue, &host.fences[q], value) } {
+                                fail(format_args!(
+                                    "copy queue could not wait for buffer/directory readers ({e})"
+                                ));
+                            }
+                            host.causal_clock.record_wait(crate::queue::CAUSAL_COPY, q, value);
                         }
                     }
                 }
                 for (q, target) in ahead_waits.into_iter().enumerate() {
-                    // SAFETY: our copy queue and host queue's fence at an already-signalled Frame N-1 value.
-                    if target != 0
-                        && should_emit_queue_wait(debug_waits, fence_completed_value(&host.fences[q]), target)
-                        && let Err(e) = unsafe { queue_wait(target_queue, &host.fences[q], target) }
-                    {
-                        fail(format_args!("copy queue could not wait for host queue ({e})"));
+                    if target == 0 {
+                        continue;
+                    }
+                    let dst_causal = if use_stream {
+                        crate::queue::CAUSAL_STREAM
+                    } else {
+                        crate::queue::CAUSAL_COPY
+                    };
+                    // SAFETY: plain read-only fence query; `plan_wait` rejects `u64::MAX`.
+                    let raw_completed = unsafe { host.fences[q].GetCompletedValue() };
+                    if matches!(
+                        host.causal_clock.plan_wait(dst_causal, q, target, raw_completed, debug_waits),
+                        crate::queue::CausalWaitPlan::Wait
+                    ) {
+                        // SAFETY: our copy queue and host queue's fence at an already-signalled Frame N-1 value.
+                        if let Err(e) = unsafe { queue_wait(target_queue, &host.fences[q], target) } {
+                            fail(format_args!("copy queue could not wait for host queue ({e})"));
+                        }
+                        if use_stream {
+                            host.causal_clock.record_wait_pair(
+                                crate::queue::CAUSAL_STREAM,
+                                crate::queue::CAUSAL_UPLOAD,
+                                q,
+                                target,
+                            );
+                        } else {
+                            host.causal_clock.record_wait(crate::queue::CAUSAL_COPY, q, target);
+                        }
                     }
                 }
                 let wait_tiles_copy = || {
@@ -2511,7 +2602,18 @@ fn copy_submit_worker(is_stream_worker: bool) {
                     {
                         host.wait_copy_submitted(wait_copy_fence, 0, 0, 0);
                         host.stream_geo_tiles_waited.store(wait_copy_fence, Ordering::Relaxed);
-                        if should_emit_queue_wait(debug_waits, fence_completed_value(&host.copy_fence), wait_copy_fence) {
+                        // SAFETY: plain read-only fence query; `plan_wait` rejects `u64::MAX`.
+                        let raw_completed = unsafe { host.copy_fence.GetCompletedValue() };
+                        if matches!(
+                            host.causal_clock.plan_wait(
+                                crate::queue::CAUSAL_STREAM,
+                                crate::queue::CAUSAL_COPY,
+                                wait_copy_fence,
+                                raw_completed,
+                                debug_waits,
+                            ),
+                            crate::queue::CausalWaitPlan::Wait
+                        ) {
                             // SAFETY: explicit Wait on `copy_fence` already submitted on `larp-copy-frame`.
                             if let Err(e) = unsafe {
                                 queue_wait(target_queue, &host.copy_fence, wait_copy_fence)
@@ -2520,6 +2622,12 @@ fn copy_submit_worker(is_stream_worker: bool) {
                                     "the stream copy queue could not wait for geometry tile mappings ({e})"
                                 ));
                             }
+                            host.causal_clock.record_wait_pair(
+                                crate::queue::CAUSAL_STREAM,
+                                crate::queue::CAUSAL_UPLOAD,
+                                crate::queue::CAUSAL_COPY,
+                                wait_copy_fence,
+                            );
                         }
                     }
                     let mut refs: Vec<CopyRef<'_>> = Vec::with_capacity(
@@ -2585,6 +2693,7 @@ fn copy_submit_worker(is_stream_worker: bool) {
                     if let Err(e) = unsafe { queue_signal(&host.stream_copy_queue, &host.stream_copy_fence, signal_val) } {
                         fail(format_args!("the stream copy queue's fence could not be signalled ({e})"));
                     }
+                    host.causal_clock.record_signal(crate::queue::CAUSAL_STREAM, signal_val);
                     host.stream_copy_sent.store(signal_val, Ordering::Release);
                     COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
                     host.stream_copy_submitted.store(signal_val, Ordering::SeqCst);
@@ -2639,6 +2748,7 @@ fn copy_submit_worker(is_stream_worker: bool) {
                     if let Err(e) = unsafe { queue_signal(&host.copy_queue, &host.copy_fence, signal_val) } {
                         fail(format_args!("the copy queue's fence could not be signalled ({e})"));
                     }
+                    host.causal_clock.record_signal(crate::queue::CAUSAL_COPY, signal_val);
                     let dep = std::mem::take(&mut pending_cmp_dep);
                     if dep > 0 {
                         host.record_copy_compute_dep(signal_val, dep);
@@ -2701,6 +2811,7 @@ fn copy_submit_worker(is_stream_worker: bool) {
                     } {
                         fail(format_args!("the copy queue could not wait for graphics before texture upload ({e})"));
                     }
+                    host.causal_clock.record_wait(crate::queue::CAUSAL_COPY, crate::queue::CAUSAL_GFX, wait_gfx_fence);
                 }
                 let cmd_list: ID3D12CommandList = list.clone().into();
                 // SAFETY: closed COPY command list; buffers/textures stay alive in
@@ -2713,6 +2824,7 @@ fn copy_submit_worker(is_stream_worker: bool) {
                 if let Err(e) = ran {
                     fail(format_args!("async COPY DMA object first_feed submit failed ({e})"));
                 }
+                host.causal_clock.record_signal(crate::queue::CAUSAL_COPY, signal_copy_val);
                 READY_COPY_LISTS
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -2749,6 +2861,7 @@ fn copy_submit_worker(is_stream_worker: bool) {
                 if let Err(e) = unsafe { queue_signal(&host.stream_copy_queue, &host.upload_fence, signal_upload_val) } {
                     fail(format_args!("async virtual mip tile map fence signal failed ({e})"));
                 }
+                host.causal_clock.record_signal(crate::queue::CAUSAL_UPLOAD, signal_upload_val);
                 host.upload_sent.store(signal_upload_val, Ordering::Release);
                 COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
                 host.upload_submitted.store(signal_upload_val, Ordering::SeqCst);
@@ -2794,6 +2907,12 @@ fn copy_submit_worker(is_stream_worker: bool) {
                     } {
                         fail(format_args!("the stream copy queue could not wait for graphics ({e})"));
                     }
+                    host.causal_clock.record_wait_pair(
+                        crate::queue::CAUSAL_STREAM,
+                        crate::queue::CAUSAL_UPLOAD,
+                        crate::queue::CAUSAL_GFX,
+                        wait_gfx_fence,
+                    );
                 }
                 // FN2-MEM.2 (`LARP_COPY_STREAM_MAX_FLYING`, default 3): bound concurrent
                 // in-flight background texture DMA uploads on `larp-copy-stream` and reap
@@ -2840,6 +2959,7 @@ fn copy_submit_worker(is_stream_worker: bool) {
                 if let Err(e) = ran {
                     fail(format_args!("async COPY DMA texture upload submit failed ({e})"));
                 }
+                host.causal_clock.record_signal(crate::queue::CAUSAL_UPLOAD, signal_upload_val);
                 if is_stream_worker && crate::mips::copy_stream_max_flying() > 0 {
                     stream_upload_ring.push_back(signal_upload_val);
                 }
@@ -3145,12 +3265,73 @@ const CT_TRAILING_SKIPPED: usize = 9;
 /// - `COPY_WAIT_STAGED_DIR_TRACKED`: `StagedDirectory` copy fences registered into `CopyFenceTracker`.
 /// - `PIECES_ORDER_STATS`: `[ordered_emitted, skipped_disjoint]` under `pieces_copy_ordered_mode`.
 /// - `COPY_TRANSITIVE_CMP_ELIDED`: `GRAPHICS -> COMPUTE` waits elided transitively via `copy_fence`.
+/// - `COPY_APART_MERGED` / `COPY_APART_SAVED_LISTS`: overlapping-write sends coalesced to 1 list (`S-07`).
+/// - `COPY_LINGER_SAVED`: busy-queue WDDM `Wait`s avoided by 100 us copy-fence linger (`S-07`).
 static COPY_WAIT_STAGED_DIR_TRACKED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static PIECES_ORDER_STATS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 static COPY_TRANSITIVE_CMP_ELIDED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static COPY_APART_MERGED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static COPY_APART_SAVED_LISTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static COPY_LINGER_SAVED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Busy-queue linger cap before emitting a WDDM `ID3D12CommandQueue::Wait` on
+/// a copy fence on native AMD Windows (`02-larpcity #1598`, `BNT-034`).
+const COPIES_NEARLY: std::time::Duration = std::time::Duration::from_micros(100);
+
+/// Bucket-3 gate for overlapping-write coalescing (`S-07` / `02-larpcity #1599`):
+/// active only when Enhanced Barriers cannot separate runs inside one COPY list.
+#[inline]
+const fn copies_kept_apart_enabled(copy_enhanced_barrier: bool) -> bool {
+    !copy_enhanced_barrier
+}
+
+/// Bucket-3 gate for 100 us busy-queue copy-fence lingering (`S-07` / `02-larpcity #1598`):
+/// active strictly on native AMD Windows without COPY-queue Enhanced Barriers.
+#[inline]
+const fn copy_linger_enabled(is_amd: bool, wine: bool, copy_enhanced_barrier: bool) -> bool {
+    is_amd && !wine && !copy_enhanced_barrier
+}
+
+/// Polls `read()` up to `most` (spinning without sleeping to avoid Windows timer-tick
+/// overshoot). Returns `Some(val)` once `val != u64::MAX && val >= target`, or `None`
+/// on timeout or `u64::MAX` device loss.
+fn lingered_value(most: std::time::Duration, mut read: impl FnMut() -> u64, target: u64) -> Option<u64> {
+    let began = std::time::Instant::now();
+    loop {
+        let v = read();
+        if v == u64::MAX {
+            return None;
+        }
+        if v >= target {
+            return Some(v);
+        }
+        if began.elapsed() >= most {
+            return None;
+        }
+        for _ in 0..64 {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+fn record_copy_apart_merged(runs_len: usize) {
+    let saved = runs_len.saturating_sub(1) as u64;
+    let n = COPY_APART_MERGED.fetch_add(1, Ordering::Relaxed) + 1;
+    COPY_APART_SAVED_LISTS.fetch_add(saved, Ordering::Relaxed);
+    if n == 1 || n.is_multiple_of(4096) {
+        tracing::info!(
+            copy_apart_merged = n,
+            runs_collapsed = runs_len,
+            "copy queue: coalesced overlapping-write runs into 1 command list (Stage 0)"
+        );
+    }
+}
 
 /// Since the last frame line: per [`CopyClass`], the copies the copy queue
 /// was sent and their bytes; then its lists (each an `ExecuteCommandLists`
@@ -3337,6 +3518,277 @@ fn copy_runs(copies: &[CopyRef<'_>]) -> Vec<Vec<usize>> {
         let c = &copies[i];
         (c.to.as_raw() as usize, c.at, c.len)
     })
+}
+
+/// Fast single-buffer overlapping-write partitioner (`18-larpcity-neo #196`,
+/// clean-room Rust): detects pre-sorted inputs in one pass, uses a bounded
+/// varying-byte counting radix sort for unordered `>= 384`-copy dword-aligned
+/// batches, skips fragment allocation for isolated writes, and bails to
+/// [`copies_apart_spans`] for multi-buffer, unaligned, `> u32::MAX`, or
+/// `>= 16`-wide overlapping components.
+fn copies_apart_single_buf(copies: &[(usize, u64, u64)]) -> Option<Vec<(usize, u64, u64)>> {
+    if copies.len() < 2 || copies.len() >= (u32::MAX as usize / 2) {
+        return None;
+    }
+    let first_to = copies[0].0;
+    let mut order: Vec<(u32, u32)> = Vec::with_capacity(copies.len());
+    let mut first_begin = 0u32;
+    let mut different = 0u32;
+    let mut ordered = true;
+    for (i, &(to, at, len)) in copies.iter().enumerate() {
+        if to != first_to || at > u32::MAX as u64 || (at & 3) != 0 || at.checked_add(len).is_none() {
+            return None;
+        }
+        if len == 0 {
+            continue;
+        }
+        let begin = at as u32;
+        if let Some(&(prev, _)) = order.last() {
+            ordered &= prev <= begin;
+            different |= first_begin ^ begin;
+        } else {
+            first_begin = begin;
+        }
+        order.push((begin, i as u32));
+    }
+    let n = order.len();
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    if n == 1 {
+        let idx = order[0].1 as usize;
+        return Some(vec![(idx, 0, copies[idx].2)]);
+    }
+    if !ordered && n >= 384 {
+        let mut temp = vec![(0u32, 0u32); n];
+        for shift in [2u32, 10, 18, 26] {
+            if ((different >> shift) & 0xFF) == 0 {
+                continue;
+            }
+            let mut cursor = [0usize; 256];
+            for &e in &order {
+                cursor[((e.0 >> shift) & 0xFF) as usize] += 1;
+            }
+            let mut total = 0usize;
+            for c in &mut cursor {
+                let step = *c;
+                *c = total;
+                total += step;
+            }
+            for &e in &order {
+                let bucket = ((e.0 >> shift) & 0xFF) as usize;
+                temp[cursor[bucket]] = e;
+                cursor[bucket] += 1;
+            }
+            std::mem::swap(&mut order, &mut temp);
+        }
+    } else if !ordered {
+        order.sort_unstable_by_key(|&(begin, idx)| (begin, idx));
+    }
+    const WHOLE: u32 = u32::MAX;
+    let mut head = vec![0u32; copies.len()];
+    let mut tail = vec![0u32; copies.len()];
+    let mut parts: Vec<(u64, u64, u32)> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let first_idx = order[i].1 as usize;
+        let mut end = copies[first_idx].1 + copies[first_idx].2;
+        let mut j = i + 1;
+        while j < n && u64::from(order[j].0) < end {
+            let idx = order[j].1 as usize;
+            let c_end = copies[idx].1 + copies[idx].2;
+            if c_end > end {
+                end = c_end;
+            }
+            j += 1;
+        }
+        if j == i + 1 {
+            head[first_idx] = WHOLE;
+            i = j;
+            continue;
+        }
+        if j - i >= 16 {
+            return None;
+        }
+        let mut pos = u64::from(order[i].0);
+        while pos < end {
+            let mut next = end;
+            let mut best: Option<usize> = None;
+            for &(_, idx_u32) in &order[i..j] {
+                let idx = idx_u32 as usize;
+                let (_, at, len) = copies[idx];
+                let c_end = at + len;
+                if at <= pos && c_end > pos {
+                    if best.is_none_or(|b| idx > b) {
+                        best = Some(idx);
+                    }
+                    if c_end < next {
+                        next = c_end;
+                    }
+                } else if at > pos && at < next {
+                    next = at;
+                }
+            }
+            if let Some(winner) = best {
+                let skip = pos - copies[winner].1;
+                let piece_len = next - pos;
+                let id = (parts.len() + 1) as u32;
+                parts.push((skip, piece_len, 0));
+                if head[winner] == 0 {
+                    head[winner] = id;
+                } else {
+                    parts[(tail[winner] - 1) as usize].2 = id;
+                }
+                tail[winner] = id;
+            }
+            pos = next;
+        }
+        i = j;
+    }
+    let mut out = Vec::with_capacity(n);
+    for (i, &(_, _, len)) in copies.iter().enumerate() {
+        let mut h = head[i];
+        if h == WHOLE {
+            out.push((i, 0, len));
+        } else {
+            while h != 0 {
+                let (skip, piece_len, next) = parts[(h - 1) as usize];
+                out.push((i, skip, piece_len));
+                h = next;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// General reverse-order overlapping-write partitioner (`02-larpcity #1599`,
+/// adapted from `cokko22`'s Heatwave, `GPL-3.0-or-later`).
+fn copies_apart_spans(copies: &[(usize, u64, u64)]) -> Option<Vec<(usize, u64, u64)>> {
+    let mut later: FastMap<usize, Spans> = FastMap::default();
+    let mut scratch = Vec::new();
+    let mut out = Vec::with_capacity(copies.len());
+    for (i, &(to, at, len)) in copies.iter().enumerate().rev() {
+        let end = at.checked_add(len)?;
+        let spans = later.entry(to).or_default();
+        let mut to_go = end;
+        while to_go > at {
+            match spans.0.range(..to_go).next_back() {
+                Some((&from, &till)) if till > at => {
+                    if till < to_go {
+                        out.push((i, till - at, to_go - till));
+                    }
+                    to_go = from.max(at);
+                }
+                _ => {
+                    out.push((i, 0, to_go - at));
+                    break;
+                }
+            }
+        }
+        if end > at {
+            spans.add(at, end, &mut scratch);
+        }
+    }
+    out.reverse();
+    Some(out)
+}
+
+/// Trims overwritten earlier byte spans so overlapping writes produce strictly
+/// disjoint `(copy_index, byte_skip_into_copy, piece_len)` pieces in ascending
+/// `copy_index` (and `byte_skip`) order. Returns `None` on `u64` offset overflow.
+fn copies_apart(copies: &[(usize, u64, u64)]) -> Option<Vec<(usize, u64, u64)>> {
+    if let Some(fast) = copies_apart_single_buf(copies) {
+        return Some(fast);
+    }
+    copies_apart_spans(copies)
+}
+
+/// Converts `copies` into pairwise-disjoint [`CopyRef`] pieces suitable for a
+/// single COPY command list without Enhanced Barriers. Returns `None` if any
+/// copy (or `extra_reads`) reads a buffer written by `copies`, or if any range
+/// overflows `u64`.
+fn copy_pieces<'a>(copies: &[CopyRef<'a>], extra_reads: &[CopyRef<'a>]) -> Option<Vec<CopyRef<'a>>> {
+    let mut whole: Vec<(usize, u64, u64)> = Vec::with_capacity(copies.len());
+    let mut written: Vec<usize> = Vec::with_capacity(copies.len());
+    for c in copies {
+        if c.offset.checked_add(c.len).is_none() {
+            return None;
+        }
+        let to = c.to.as_raw() as usize;
+        whole.push((to, c.at, c.len));
+        written.push(to);
+    }
+    written.sort_unstable();
+    written.dedup();
+    if copies
+        .iter()
+        .chain(extra_reads.iter())
+        .any(|c| written.binary_search(&(c.from.as_raw() as usize)).is_ok())
+    {
+        return None;
+    }
+    let pieces = copies_apart(&whole)?;
+    if pieces.is_empty() {
+        return None;
+    }
+    Some(
+        pieces
+            .into_iter()
+            .map(|(i, skip, len)| {
+                let copy = copies[i];
+                CopyRef {
+                    at: copy.at + skip,
+                    offset: copy.offset + skip,
+                    len,
+                    ..copy
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Sorts pairwise-disjoint `pieces` by `(to, from, at)`, merges contiguous
+/// regions sharing `(class, to, from)`, and emits `CopyBufferRegion`s onto `list`.
+///
+/// SAFETY: `list` must be open on the caller's thread-affine COPY allocator,
+/// `pieces` must be pairwise disjoint on destination byte ranges, and no piece
+/// may read a buffer written by another piece.
+unsafe fn emit_disjoint_pieces(
+    list: &ID3D12GraphicsCommandList,
+    pieces: &mut [CopyRef<'_>],
+    local: &mut [u64; 2 * COPY_CLASSES],
+) {
+    if pieces.len() > 2 {
+        pieces.sort_unstable_by_key(|c| (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at));
+    }
+    let mut i = 0;
+    while i < pieces.len() {
+        let first = &pieces[i];
+        let mut len = first.len;
+        let to_raw = first.to.as_raw();
+        let from_raw = first.from.as_raw();
+        while i + 1 < pieces.len() {
+            let next = &pieces[i + 1];
+            if next.class as usize == first.class as usize
+                && next.to.as_raw() == to_raw
+                && next.from.as_raw() == from_raw
+                && first.at.checked_add(len) == Some(next.at)
+                && first.offset.checked_add(len) == Some(next.offset)
+            {
+                len += next.len;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        // SAFETY: caller upholds live buffers and open COPY command list.
+        unsafe {
+            list.CopyBufferRegion(first.to, first.at, first.from, first.offset, len);
+        }
+        local[2 * first.class as usize] += 1;
+        local[2 * first.class as usize + 1] += len;
+        i += 1;
+    }
 }
 
 /// `LARP_HEAP_COPY_COMPACT` (default ON; `0`/`off` disables): merges/shadows
@@ -3669,6 +4121,12 @@ pub(crate) fn copy_line(frames: f64) {
     let pieces_order = PIECES_ORDER_STATS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let transitive_cmp = COPY_TRANSITIVE_CMP_ELIDED.swap(0, Ordering::Relaxed);
     let staged_tracked = COPY_WAIT_STAGED_DIR_TRACKED.swap(0, Ordering::Relaxed);
+    let apart_merged = COPY_APART_MERGED.swap(0, Ordering::Relaxed);
+    let apart_saved = COPY_APART_SAVED_LISTS.swap(0, Ordering::Relaxed);
+    let linger_saved = COPY_LINGER_SAVED.swap(0, Ordering::Relaxed);
+    let elided_waits = host_if_initialized()
+        .map(|h| h.causal_clock.take_elided_waits())
+        .unwrap_or([0; 4]);
     #[cfg(feature = "diagnostics")]
     let tiers = COPY_TIER_STATS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     #[cfg(feature = "diagnostics")]
@@ -3681,6 +4139,9 @@ pub(crate) fn copy_line(frames: f64) {
         && pieces_order == [0, 0]
         && transitive_cmp == 0
         && staged_tracked == 0
+        && apart_merged == 0
+        && linger_saved == 0
+        && elided_waits == [0; 4]
         && !any_tiers
     {
         return;
@@ -3722,13 +4183,28 @@ pub(crate) fn copy_line(frames: f64) {
         n(up_waits[0]),
         n(up_waits[1]),
     );
-    if pieces_order != [0, 0] || transitive_cmp > 0 || staged_tracked > 0 {
+    if pieces_order != [0, 0]
+        || transitive_cmp > 0
+        || staged_tracked > 0
+        || apart_merged > 0
+        || linger_saved > 0
+        || elided_waits != [0; 4]
+    {
         tracing::debug!(
-            "copy order per frame: pieces_ordered {:.1}, skipped_disjoint {:.1}, transitive_cmp_elided {:.1}, staged_dir_tracked {:.1}",
+            "copy order per frame: pieces_ordered {:.1}, skipped_disjoint {:.1}, transitive_cmp_elided {:.1}, \
+             staged_dir_tracked {:.1}, apart_merged {:.1} (saved_lists {:.1}), linger_saved {:.1}, \
+             causal_elided zero_self={:.1} dup={:.1} trans={:.1} done={:.1}",
             n(pieces_order[0]),
             n(pieces_order[1]),
             n(transitive_cmp),
             n(staged_tracked),
+            n(apart_merged),
+            n(apart_saved),
+            n(linger_saved),
+            n(elided_waits[0]),
+            n(elided_waits[1]),
+            n(elided_waits[2]),
+            n(elided_waits[3]),
         );
     }
     #[cfg(feature = "diagnostics")]
@@ -5681,13 +6157,6 @@ fn ensure_reaper_started() -> bool {
             .name("larp-reaper".into())
             .spawn(|| {
                 bulk_thread("reaper");
-                #[cfg(windows)]
-                unsafe {
-                    use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                    };
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
                 let mut empty_polls = 0u32;
                 loop {
                     let batch = {
@@ -8611,6 +9080,7 @@ fn create() -> windows::core::Result<Host> {
             signalled_for_copy: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             waited: Mutex::new([0; 2]),
             waited_atomic: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+            causal_clock: crate::queue::QueueCausalClock::new(),
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             scoped_sends: ScopedSendTracker::new(),
             copy_queue,
@@ -23511,8 +23981,9 @@ impl Host {
                 }
             }
         };
+        let copy_enhanced_barrier = copy_enhanced_barrier_enabled(self.is_amd());
         let mut first_list: Option<CopySmall> = None;
-        if opt && copy_enhanced_barrier_enabled(self.is_amd()) && runs.len() > 1 {
+        if opt && copy_enhanced_barrier && runs.len() > 1 {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -23564,6 +24035,48 @@ impl Host {
             }
             // Reuse the already-open base list for the first fallback run.
             first_list = Some((lease, list));
+        } else if opt
+            && runs.len() > 1
+            && copies_kept_apart_enabled(copy_enhanced_barrier)
+            && let Some(mut pieces) = {
+                let slice = match &compacted {
+                    Some((heap_start, c)) => &c[..*heap_start],
+                    None => copies,
+                };
+                copy_pieces(slice, direct_heap_tail)
+            }
+        {
+            let Some((lease, list)) = self.copy_list() else {
+                fail(format_args!("no list for the copy queue"));
+            };
+            let mut local = [0u64; 2 * COPY_CLASSES];
+            // SAFETY: open copy list; `pieces` are pairwise disjoint and no copy
+            // reads any destination buffer; caller keeps buffers live until `number` finishes.
+            let sent = unsafe {
+                crate::submitzones::host(|| -> windows::core::Result<()> {
+                    emit_disjoint_pieces(&list, &mut pieces, &mut local);
+                    if !direct_heap_tail.is_empty() {
+                        emit_direct(&list, direct_heap_tail, &mut local);
+                    }
+                    list.Close()?;
+                    crate::heapfeed::flush_wc();
+                    queue_execute(target_queue, &[Some(list.clone().into())]);
+                    Ok(())
+                })
+            };
+            if let Err(e) = sent {
+                fail(format_args!("copies could not be sent on the copy queue ({e})"));
+            }
+            keep_copy(number, (lease, list));
+            for (idx, val) in local.into_iter().enumerate() {
+                if val != 0 {
+                    COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+                }
+            }
+            COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+            unsignalled.store(true, Ordering::Relaxed);
+            record_copy_apart_merged(runs.len());
+            return;
         }
         for (r_idx, run) in runs.iter_mut().enumerate() {
             let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
@@ -23620,6 +24133,7 @@ impl Host {
             if let Err(e) = unsafe { queue_signal(&self.copy_queue, &self.copy_fence, value) } {
                 fail(format_args!("the copy queue's fence could not be signalled ({e})"));
             }
+            self.causal_clock.record_signal(crate::queue::CAUSAL_COPY, value);
             self.copy_sent.store(value, Ordering::Release);
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
             value
@@ -23640,6 +24154,7 @@ impl Host {
             if let Err(e) = unsafe { queue_signal(&self.stream_copy_queue, &self.stream_copy_fence, value) } {
                 fail(format_args!("the stream copy queue's fence could not be signalled ({e})"));
             }
+            self.causal_clock.record_signal(crate::queue::CAUSAL_STREAM, value);
             self.stream_copy_sent.store(value, Ordering::Release);
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
             value
@@ -23723,27 +24238,83 @@ impl Host {
         }
     }
 
+    fn should_wait_copy_fence(
+        &self,
+        queue: usize,
+        src_causal: usize,
+        fence: &ID3D12Fence,
+        value: u64,
+        submitted: u64,
+        debug_waits: bool,
+        linger_allowed: bool,
+    ) -> bool {
+        // SAFETY: plain read-only fence query; `plan_wait` rejects `u64::MAX`.
+        let raw_completed = unsafe { fence.GetCompletedValue() };
+        if matches!(
+            self.causal_clock.plan_wait(queue, src_causal, value, raw_completed, debug_waits),
+            crate::queue::CausalWaitPlan::Elided(_)
+        ) {
+            return false;
+        }
+        if linger_allowed
+            && !debug_waits
+            && QUEUE_RINGS[queue].len() > 0
+            && submitted >= value
+            && let Some(done) = lingered_value(
+                COPIES_NEARLY,
+                // SAFETY: plain read-only fence query on live fence.
+                || unsafe { fence.GetCompletedValue() },
+                value,
+            )
+        {
+            self.causal_clock.record_completed(queue, src_causal, done, value);
+            let n = COPY_LINGER_SAVED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n.is_multiple_of(4096) {
+                tracing::info!(
+                    copy_linger_saved = n,
+                    queue,
+                    src_causal,
+                    value,
+                    "copy queue: lingered <=100 us on busy queue and skipped WDDM Wait (Stage 0)"
+                );
+            }
+            return false;
+        }
+        true
+    }
+
     fn behind_copies(&self, queue: usize) {
         let _ = self.behind_copies_up_to(queue, u64::MAX, u64::MAX);
     }
 
     fn behind_copies_up_to(&self, queue: usize, max_copy_val: u64, max_stream_val: u64) -> bool {
         let mut ahead_waited = false;
+        let debug_waits = d3d12_debug();
         if crate::queue::ahead::on() {
             let completed = ahead_completed();
             if let Some(target) = crate::queue::ahead::queue_barrier(queue, completed) {
                 let other = crate::queues::other(queue);
-                self.queue_op(queue);
-                // SAFETY: our host queue and the other host queue's fence at an already-signalled value.
-                if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.fences[other], target) } {
-                    fail(format_args!("host queue could not wait for other host queue ({e})"));
+                // SAFETY: plain read-only fence query; `plan_wait` rejects `u64::MAX`.
+                let raw_completed = unsafe { self.fences[other].GetCompletedValue() };
+                if matches!(
+                    self.causal_clock.plan_wait(queue, other, target, raw_completed, debug_waits),
+                    crate::queue::CausalWaitPlan::Wait
+                ) {
+                    self.queue_op(queue);
+                    // SAFETY: our host queue and the other host queue's fence at an already-signalled value.
+                    if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.fences[other], target) } {
+                        fail(format_args!("host queue could not wait for other host queue ({e})"));
+                    }
+                    self.causal_clock.record_wait(queue, other, target);
+                    ahead_waited = true;
                 }
-                ahead_waited = true;
             }
         }
         let mut waited_copy = false;
         let mut waited_stream = false;
-        let debug_waits = d3d12_debug();
+        let is_amd = self.is_amd();
+        let linger_allowed =
+            copy_linger_enabled(is_amd, on_wine(), copy_enhanced_barrier_enabled(is_amd));
         if async_copy_submit_on() {
             let (value, s_val) = clamp_queued_copy_targets(
                 self.copy_queued.load(Ordering::Acquire),
@@ -23764,27 +24335,47 @@ impl Host {
                     );
                 }
                 if need_copy {
+                    let submitted = self.copy_submitted.load(Ordering::Acquire);
                     self.copy_waited[queue].store(value, Ordering::Relaxed);
                     COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-                    if should_emit_queue_wait(debug_waits, fence_completed_value(&self.copy_fence), value) {
+                    if self.should_wait_copy_fence(
+                        queue,
+                        crate::queue::CAUSAL_COPY,
+                        &self.copy_fence,
+                        value,
+                        submitted,
+                        debug_waits,
+                        linger_allowed,
+                    ) {
                         self.queue_op(queue);
                         // SAFETY: our queue and the copy queue's fence.
                         if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.copy_fence, value) } {
                             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
                         }
+                        self.causal_clock.record_wait(queue, crate::queue::CAUSAL_COPY, value);
                         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
                         waited_copy = true;
                     }
                 }
                 if need_stream {
+                    let submitted = self.stream_copy_submitted.load(Ordering::Acquire);
                     self.stream_copy_waited[queue].store(s_val, Ordering::Relaxed);
                     COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-                    if should_emit_queue_wait(debug_waits, fence_completed_value(&self.stream_copy_fence), s_val) {
+                    if self.should_wait_copy_fence(
+                        queue,
+                        crate::queue::CAUSAL_STREAM,
+                        &self.stream_copy_fence,
+                        s_val,
+                        submitted,
+                        debug_waits,
+                        linger_allowed,
+                    ) {
                         self.queue_op(queue);
                         // SAFETY: our queue and the stream copy queue's fence.
                         if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.stream_copy_fence, s_val) } {
                             fail(format_args!("a host queue could not be told to wait for the stream copy queue ({e})"));
                         }
+                        self.causal_clock.record_wait(queue, crate::queue::CAUSAL_STREAM, s_val);
                         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
                         waited_stream = true;
                     }
@@ -23807,13 +24398,22 @@ impl Host {
             if value > self.copy_waited[queue].load(Ordering::Relaxed) {
                 self.copy_waited[queue].store(value, Ordering::Relaxed);
                 COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-                if should_emit_queue_wait(debug_waits, fence_completed_value(&self.copy_fence), value) {
+                if self.should_wait_copy_fence(
+                    queue,
+                    crate::queue::CAUSAL_COPY,
+                    &self.copy_fence,
+                    value,
+                    value,
+                    debug_waits,
+                    linger_allowed,
+                ) {
                     self.queue_op(queue);
                     // SAFETY: our queue and the copy queue's fence, at a value whose
                     // signal is on the copy queue.
                     if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.copy_fence, value) } {
                         fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
                     }
+                    self.causal_clock.record_wait(queue, crate::queue::CAUSAL_COPY, value);
                     COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
                     waited_copy = true;
                 }
@@ -23824,11 +24424,20 @@ impl Host {
                 if s_val > self.stream_copy_waited[queue].load(Ordering::Relaxed) {
                     self.stream_copy_waited[queue].store(s_val, Ordering::Relaxed);
                     COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-                    if should_emit_queue_wait(debug_waits, fence_completed_value(&self.stream_copy_fence), s_val) {
+                    if self.should_wait_copy_fence(
+                        queue,
+                        crate::queue::CAUSAL_STREAM,
+                        &self.stream_copy_fence,
+                        s_val,
+                        s_val,
+                        debug_waits,
+                        linger_allowed,
+                    ) {
                         self.queue_op(queue);
                         if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.stream_copy_fence, s_val) } {
                             fail(format_args!("a host queue could not be told to wait for the stream copy queue ({e})"));
                         }
+                        self.causal_clock.record_wait(queue, crate::queue::CAUSAL_STREAM, s_val);
                         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
                         waited_stream = true;
                     }
@@ -23922,6 +24531,12 @@ impl Host {
             } {
                 fail(format_args!("sync COPY DMA texture upload could not wait for graphics ({e})"));
             }
+            self.causal_clock.record_wait_pair(
+                crate::queue::CAUSAL_STREAM,
+                crate::queue::CAUSAL_UPLOAD,
+                crate::queue::CAUSAL_GFX,
+                wait_gfx_fence,
+            );
         }
         let cmd_list: ID3D12CommandList = list.clone().into();
         // SAFETY: closed COPY command list; source buffers and textures stay alive via
@@ -23934,6 +24549,7 @@ impl Host {
         if let Err(e) = ran {
             fail(format_args!("sync COPY DMA texture upload submit failed ({e})"));
         }
+        self.causal_clock.record_signal(crate::queue::CAUSAL_UPLOAD, next_val);
         self.upload_sent.store(next_val, Ordering::Release);
         keep_copy(number, (lease, list));
         retire_release(bytes, payload);
@@ -23983,7 +24599,18 @@ impl Host {
             self.wait_copy_submitted(0, 0, 0, target);
         }
         self.upload_waited[queue].store(target, Ordering::Relaxed);
-        if !should_emit_queue_wait(d3d12_debug(), fence_completed_value(&self.upload_fence), target) {
+        // SAFETY: plain read-only fence query; `plan_wait` rejects `u64::MAX`.
+        let raw_completed = unsafe { self.upload_fence.GetCompletedValue() };
+        if matches!(
+            self.causal_clock.plan_wait(
+                queue,
+                crate::queue::CAUSAL_UPLOAD,
+                target,
+                raw_completed,
+                d3d12_debug(),
+            ),
+            crate::queue::CausalWaitPlan::Elided(_)
+        ) {
             UPLOAD_WAITS[1].fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -23992,6 +24619,7 @@ impl Host {
         if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.upload_fence, target) } {
             fail(format_args!("a host queue could not wait for the async upload queue ({e})"));
         }
+        self.causal_clock.record_wait(queue, crate::queue::CAUSAL_UPLOAD, target);
         UPLOAD_WAITS[0].fetch_add(1, Ordering::Relaxed);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_UPLOAD);
         if self.stream_waited_on_tiles.swap(false, Ordering::Relaxed) {
@@ -28191,16 +28819,31 @@ impl Host {
     /// lock of [`Host::waited`], so that whatever any thread sends to the
     /// queue after it returns is behind the wait.
     fn order(&self, queue: usize, value: u64, why: usize) -> bool {
+        let other = crate::queues::other(queue);
         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
-        if value <= waited[queue] || (!d3d12_debug() && fence_reached(&self.fences[crate::queues::other(queue)], value)) {
+        if value <= waited[queue] {
+            return false;
+        }
+        let debug = d3d12_debug();
+        // SAFETY: plain read-only fence query; `plan_wait` rejects `u64::MAX`.
+        let raw_completed = unsafe { self.fences[other].GetCompletedValue() };
+        if matches!(
+            self.causal_clock.plan_wait(queue, other, value, raw_completed, debug),
+            crate::queue::CausalWaitPlan::Elided(_)
+        ) {
+            if !debug && !self.causal_clock.ever_fell() {
+                waited[queue] = value;
+                self.waited_atomic[queue].store(value, Ordering::Release);
+            }
             return false;
         }
         self.queue_op(queue);
         // SAFETY: our queue and the other queue's fence, at a value whose
         // signal is on that queue.
-        if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.fences[crate::queues::other(queue)], value) } {
+        if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.fences[other], value) } {
             fail(format_args!("a host queue could not be told to wait for the other ({e})"));
         }
+        self.causal_clock.record_wait(queue, other, value);
         waited[queue] = value;
         self.waited_atomic[queue].store(value, Ordering::Release);
         crate::queues::waited(queue, why);
@@ -28279,6 +28922,7 @@ impl Host {
         let _qlock = if queue == crate::queues::GRAPHICS { lock_graphics_queue() } else { None };
         // SAFETY: our queue and its fence.
         unsafe { queue_signal(&self.queues[queue], &self.fences[queue], value) }?;
+        self.causal_clock.record_signal(queue, value);
         if record_for_copy {
             self.signalled_for_copy[queue].store(value, Ordering::Release);
         }
@@ -28375,12 +29019,49 @@ impl Host {
             return Ok(());
         }
         let behind = |submitted: &mut [u64; 2], to: usize, from: usize, fresh: bool| -> windows::core::Result<()> {
-            let value = if fresh { self.signal(submitted, from)? } else { self.signalled[from].load(Ordering::Acquire) };
+            let value = if fresh {
+                self.signal(submitted, from)?
+            } else {
+                self.signalled[from].load(Ordering::Acquire)
+            };
+            // SAFETY: plain read-only fence query; `plan_wait` rejects `u64::MAX`.
+            let raw_completed = unsafe { self.fences[from].GetCompletedValue() };
+            let debug = d3d12_debug();
+            if let crate::queue::CausalWaitPlan::Elided(reason) =
+                self.causal_clock.plan_wait(to, from, value, raw_completed, debug)
+            {
+                if !debug
+                    && !self.causal_clock.ever_fell()
+                    && value > 0
+                    && matches!(
+                        reason,
+                        crate::queue::CausalElideReason::Transitive
+                            | crate::queue::CausalElideReason::Completed
+                    )
+                {
+                    let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
+                    if value > waited[to] {
+                        waited[to] = value;
+                        self.waited_atomic[to].store(value, Ordering::Release);
+                    }
+                }
+                return Ok(());
+            }
             self.queue_op(to);
             // SAFETY: our queue and already-signalled fence value on `from`.
-            if let Err(e) = unsafe { self.queues[to].Wait(&self.fences[from], value) } {
-                crate::queues::guard(crate::queues::EARLY_USE);
-                tracing::warn!(error = %e, "host queues: cross-queue fence wait failed during compute split");
+            match unsafe { queue_wait(&self.queues[to], &self.fences[from], value) } {
+                Ok(()) => {
+                    self.causal_clock.record_wait(to, from, value);
+                    let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
+                    if value > waited[to] {
+                        waited[to] = value;
+                        self.waited_atomic[to].store(value, Ordering::Release);
+                    }
+                }
+                Err(e) => {
+                    crate::queues::guard(crate::queues::EARLY_USE);
+                    tracing::warn!(error = %e, "host queues: cross-queue fence wait failed during compute split");
+                }
             }
             Ok(())
         };
@@ -30197,6 +30878,9 @@ impl Host {
             let caller = queue_signal(queue, fence, value);
             let host = queue_signal(queue, &self.fences[graphics], mark)
                 .or_else(|_| queue_signal(queue, &self.fences[graphics], mark));
+            if host.is_ok() {
+                self.causal_clock.record_signal(crate::queue::CAUSAL_GFX, mark);
+            }
             (caller, host)
         };
         drop(turn);
@@ -32793,6 +33477,9 @@ impl Host {
         if crate::host::late() {
             crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
         }
+        // Restore the submit-active latch strictly before releasing `submitted`
+        // so concurrent submits cannot permanently latch `WORKING[1]` ON (`A-03` / `BNT-088`).
+        working(was_working);
         // What waited for this submission goes once the submission lock is
         // let go (the drops need no lock of ours, and no other submission
         // need wait for them), and still before the caller hears that the
@@ -32813,7 +33500,6 @@ impl Host {
             }
         }
         bury(this_submission);
-        working(was_working);
     }
 
     /// Device-removed report matching against all flights still in the line (`#566`).
@@ -49733,5 +50419,187 @@ mod presents_ahead_tests {
         assert!(p.flying.is_empty());
         assert_eq!(p.front_sub(), u64::MAX);
         assert_eq!(p.land.0, 3);
+    }
+}
+
+#[cfg(test)]
+mod copy_apart_and_linger_tests {
+    use super::{
+        COPIES_NEARLY, copies_apart, copies_apart_single_buf, copies_apart_spans,
+        copies_kept_apart_enabled, copy_linger_enabled, copy_runs_core, lingered_value,
+    };
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    fn assert_equivalent(case: &[(usize, u64, u64)], pieces: &[(usize, u64, u64)], label: &str) {
+        let mut whole = HashMap::new();
+        for (i, &(to, at, len)) in case.iter().enumerate() {
+            for k in 0..len {
+                whole.insert((to, at + k), (i, k));
+            }
+        }
+        let mut apart = HashMap::new();
+        for &(i, skip, len) in pieces {
+            let (to, at, all) = case[i];
+            assert!(len > 0 && skip + len <= all, "{label}: piece outside copy");
+            for k in skip..skip + len {
+                assert!(
+                    apart.insert((to, at + k), (i, k)).is_none(),
+                    "{label}: byte ({to}, {}) written twice",
+                    at + k
+                );
+            }
+        }
+        assert_eq!(apart, whole, "{label}: final bytes differ");
+        assert!(
+            pieces.windows(2).all(|p| p[0].0 < p[1].0 || (p[0].0 == p[1].0 && p[0].1 < p[1].1)),
+            "{label}: pieces not in ascending (copy, skip) order"
+        );
+        let sent: Vec<_> = pieces
+            .iter()
+            .map(|&(i, skip, len)| (case[i].0, case[i].1 + skip, len))
+            .collect();
+        assert!(
+            copy_runs_core(sent.len(), |i| sent[i]).len() <= 1,
+            "{label}: disjoint pieces must collapse into <= 1 run"
+        );
+    }
+
+    #[test]
+    fn copies_apart_matches_ground_truth_and_single_run_fuzz() {
+        let simple = [(1, 0, 10), (1, 3, 4)];
+        let pieces = copies_apart(&simple).unwrap();
+        assert_eq!(pieces, [(0, 0, 3), (0, 7, 3), (1, 0, 4)]);
+        assert_eq!(copy_runs_core(2, |i| simple[i]).len(), 2);
+        assert_equivalent(&simple, &pieces, "simple");
+
+        let shadow = [(1, 2, 4), (2, 2, 4), (1, 0, 8), (1, 9, 0)];
+        let shadow_pieces = copies_apart(&shadow).unwrap();
+        assert_eq!(shadow_pieces, [(1, 0, 4), (2, 0, 8)]);
+        assert_equivalent(&shadow, &shadow_pieces, "shadow");
+
+        assert!(copies_apart(&[(1, u64::MAX - 2, 10)]).is_none());
+
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..4000 {
+            let n = (next() % 40) as usize;
+            let (buffers, most) = (1 + next() % 4, 1 + next() % 96);
+            let case: Vec<(usize, u64, u64)> = (0..n)
+                .map(|_| ((next() % buffers) as usize, next() % most, next() % 24))
+                .collect();
+            let pieces = copies_apart(&case).unwrap();
+            assert_equivalent(&case, &pieces, &format!("round {round}"));
+        }
+    }
+
+    #[test]
+    fn copies_apart_single_buf_radix_isolated_and_fallbacks() {
+        // Unordered >= 384 dword-aligned copies trigger bounded varying-byte radix sort.
+        let mut unordered: Vec<(usize, u64, u64)> = (0..512u64)
+            .map(|i| {
+                let off = ((i * 37) % 512) * 8;
+                let len = if i % 19 == 0 { 0 } else if i % 13 == 0 { 16 } else { 4 };
+                (7, off, len)
+            })
+            .collect();
+        let fast = copies_apart_single_buf(&unordered).expect("radix fast path");
+        let slow = copies_apart_spans(&unordered).expect("spans ref");
+        assert_eq!(fast, slow);
+        assert_equivalent(&unordered, &fast, "radix-unordered");
+
+        // Pre-sorted dword-aligned copies bypass sorting.
+        unordered.sort_by_key(|&(_, at, _)| at);
+        let sorted_fast = copies_apart_single_buf(&unordered).expect("sorted fast path");
+        let sorted_slow = copies_apart_spans(&unordered).expect("sorted spans ref");
+        assert_eq!(sorted_fast, sorted_slow);
+        assert_equivalent(&unordered, &sorted_fast, "sorted-single-buf");
+
+        // >= 16 overlapping writes in one connected component bail cleanly to spans.
+        let dense: Vec<(usize, u64, u64)> = (0..20u64).map(|i| (3, i * 4, 128)).collect();
+        assert!(copies_apart_single_buf(&dense).is_none());
+        let dense_pieces = copies_apart(&dense).unwrap();
+        assert_equivalent(&dense, &dense_pieces, "dense-fallback");
+    }
+
+    #[test]
+    fn copy_apart_and_linger_are_bucket3_gated_off_nvidia() {
+        assert!(!copies_kept_apart_enabled(true));
+        assert!(copies_kept_apart_enabled(false));
+
+        assert!(copy_linger_enabled(true, false, false));
+        assert!(!copy_linger_enabled(false, false, false));
+        assert!(!copy_linger_enabled(true, true, false));
+        assert!(!copy_linger_enabled(true, false, true));
+        assert_eq!(COPIES_NEARLY, Duration::from_micros(100));
+    }
+
+    #[test]
+    fn lingered_value_handles_hits_timeouts_and_u64_max() {
+        let mut looks = 0u64;
+        assert_eq!(
+            lingered_value(
+                Duration::from_secs(5),
+                || {
+                    looks += 1;
+                    if looks == 3 { 12 } else { 4 }
+                },
+                10,
+            ),
+            Some(12)
+        );
+        assert_eq!(looks, 3);
+
+        // Device-removed sentinel rejects immediately on first poll.
+        let mut looks = 0u64;
+        assert_eq!(
+            lingered_value(
+                Duration::from_secs(5),
+                || {
+                    looks += 1;
+                    u64::MAX
+                },
+                1,
+            ),
+            None
+        );
+        assert_eq!(looks, 1);
+
+        // Timeout returns None after multiple polls.
+        let began = Instant::now();
+        let mut looks = 0u64;
+        assert_eq!(
+            lingered_value(
+                Duration::from_millis(2),
+                || {
+                    looks += 1;
+                    0
+                },
+                5,
+            ),
+            None
+        );
+        assert!(began.elapsed() >= Duration::from_millis(2));
+        assert!(looks > 1);
+
+        // Zero duration polls once.
+        let mut looks = 0u64;
+        assert_eq!(
+            lingered_value(
+                Duration::ZERO,
+                || {
+                    looks += 1;
+                    0
+                },
+                5,
+            ),
+            None
+        );
+        assert_eq!(looks, 1);
     }
 }
