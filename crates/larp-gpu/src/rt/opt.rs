@@ -1,6 +1,5 @@
 //! Clean-room ray-tracing CPU & lock fast paths (`W14C-10`, clean-room from
-//! `83-vividia 8289d27`, gated by `LARP_RT_OPT_TRIO`, default ON unless
-//! `0|off|false|no`).
+//! `83-vividia 8289d27`, always on).
 //!
 //! ButterCream already ships `prebuild_cache_get` / `prebuild_cache_put` in
 //! `rt.rs`, so this module provides the remaining three orthogonal fast paths:
@@ -18,7 +17,6 @@
 //!    alternating shaders never thrash the global lock.
 
 use std::cell::RefCell;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) const SAID_BOUND: usize = 0;
@@ -30,27 +28,6 @@ const MAX_WINDOW_LEN: usize = 64;
 static KEPT_HITS: AtomicU64 = AtomicU64::new(0);
 static ONE_READ_HITS: AtomicU64 = AtomicU64::new(0);
 static SAID_LOCAL_HITS: AtomicU64 = AtomicU64::new(0);
-
-#[inline]
-pub(super) fn parse_enabled(raw: Option<&str>) -> bool {
-    !matches!(
-        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "off" | "false" | "no")
-    )
-}
-
-/// Returns whether the clean-room RT opt trio is enabled (`LARP_RT_OPT_TRIO`, default ON).
-#[inline]
-pub(super) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_enabled(std::env::var("LARP_RT_OPT_TRIO").ok().as_deref());
-        if !on {
-            tracing::info!("host ray tracing: LARP_RT_OPT_TRIO=0 (kept_place / one_read / said_local off)");
-        }
-        on
-    })
-}
 
 /// Notes a `KEPT_PLACE` hit where a standing placement satisfied `(dest, need)` without
 /// locking the title BVH arena.
@@ -109,9 +86,9 @@ impl Drop for WindowGuard {
 }
 
 /// Opens a contiguous VEH-safe read window over `[at, at + len)` (`len <= 64`).
-/// Falls back cleanly to a no-op guard when disabled or unreadable.
+/// Falls back cleanly to a no-op guard when unreadable.
 pub(super) fn open_window(at: u64, len: usize) -> WindowGuard {
-    if !enabled() || at == 0 || len == 0 || len > MAX_WINDOW_LEN {
+    if at == 0 || len == 0 || len > MAX_WINDOW_LEN {
         return WindowGuard { prev: Window::EMPTY, active: false };
     }
     let mut next = Window::EMPTY;
@@ -133,7 +110,7 @@ pub(super) fn open_window(at: u64, len: usize) -> WindowGuard {
 /// Attempts to satisfy a typed read at `at` from the active thread-local contiguous window.
 #[inline]
 pub(super) fn read_windowed<T: Copy>(at: u64) -> Option<T> {
-    if !enabled() || at == 0 {
+    if at == 0 {
         return None;
     }
     let got = WINDOW.with(|w| w.borrow().get::<T>(at));
@@ -158,7 +135,7 @@ pub(super) fn hash_name(name: &str) -> u64 {
 /// (`SAID_BOUND` or `SAID_UNBUILT`). Returns `true` on a local hit.
 #[inline]
 pub(super) fn said_local_hit(channel: usize, digest: u64) -> bool {
-    if !enabled() || channel >= 2 || digest == 0 {
+    if channel >= 2 || digest == 0 {
         return false;
     }
     let hit = SAID_RINGS.with(|r| r.borrow()[channel].contains(&digest));
@@ -171,7 +148,7 @@ pub(super) fn said_local_hit(channel: usize, digest: u64) -> bool {
 /// Records `digest` into the thread-local 16-entry ring for `channel`.
 #[inline]
 pub(super) fn record_said_local(channel: usize, digest: u64) {
-    if !enabled() || channel >= 2 || digest == 0 {
+    if channel >= 2 || digest == 0 {
         return;
     }
     let slot = (digest as usize) & (SAID_RING_LEN - 1);
@@ -193,17 +170,6 @@ pub(super) fn counters() -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn env_flag_defaults_on_and_honors_off_values() {
-        assert!(parse_enabled(None));
-        assert!(parse_enabled(Some("")));
-        assert!(parse_enabled(Some("1")));
-        assert!(!parse_enabled(Some("0")));
-        assert!(!parse_enabled(Some("off")));
-        assert!(!parse_enabled(Some("FALSE")));
-        assert!(!parse_enabled(Some("no")));
-    }
 
     #[test]
     fn window_reads_subfields_and_rejects_out_of_bounds() {

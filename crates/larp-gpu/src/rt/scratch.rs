@@ -1,5 +1,5 @@
-//! Per-thread scratch vector reuse for `rt::record_jobs` (`LARP_RT_RECORD_SCRATCH`,
-//! default ON; `0`/`off`/`false`/`no` disables; `W9C+-3` / `57-larp-more-better v0.6.1`).
+//! Per-thread scratch vector reuse for `rt::record_jobs` (`W9C+-3` /
+//! `57-larp-more-better v0.6.1`, always on).
 //!
 //! Lifetimes: `ScratchGuard` drops all vectors in reverse order before returning
 //! their heap allocations to TLS, guaranteeing that no `ID3D12Resource`, `Arc<Holds>`,
@@ -9,22 +9,13 @@
 
 use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::{BatchWrites, CachedDecodes, DecodeKey, Holds, Lease, PostBuild, Range, RecycledRtIo, Structure};
 use super::megakernel::{DecodeSpec, PositionSpec, TriangleSpec};
 use crate::sparse::Span;
-
-/// Whether `LARP_RT_RECORD_SCRATCH` is enabled (on by default; `0`/`off`/`false`/`no` disables).
-pub(super) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_RT_RECORD_SCRATCH")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    })
-}
 
 /// `(job_index, instance_descs_gpu_va, holds, ranges)`.
 pub(super) type Table = (usize, u64, Arc<Holds>, Arc<Vec<Arc<Range>>>);
@@ -121,24 +112,19 @@ impl Drop for Guard {
         lists.descs.clear();
         lists.tables.clear();
         lists.written.clear();
-        if on() {
-            let _ = KEPT.try_with(|k| {
-                if let Ok(mut g) = k.try_borrow_mut() {
-                    *g = lists;
-                }
-            });
-        }
+        let _ = KEPT.try_with(|k| {
+            if let Ok(mut g) = k.try_borrow_mut() {
+                *g = lists;
+            }
+        });
     }
 }
 
-/// Takes this thread's cached lists from its last call (or fresh ones if off / re-entrant).
+/// Takes this thread's cached lists from its last call (or fresh ones if re-entrant).
 pub(super) fn take() -> Guard {
-    let lists = if !on() {
-        Lists::default()
-    } else {
-        KEPT.try_with(|k| k.try_borrow_mut().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default())
-            .unwrap_or_default()
-    };
+    let lists = KEPT
+        .try_with(|k| k.try_borrow_mut().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default())
+        .unwrap_or_default();
     Guard(Some(lists))
 }
 
@@ -271,9 +257,7 @@ mod tests {
         {
             let g = take();
             assert!(g.scratch_at.is_empty());
-            if on() {
-                assert!(g.descs.capacity() >= 32);
-            }
+            assert!(g.descs.capacity() >= 32);
         }
     }
 
