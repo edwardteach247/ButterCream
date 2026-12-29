@@ -7,32 +7,13 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, GetThreadDescription, GetThreadTimes,
+    GetCurrentProcess, GetProcessTimes, GetThreadDescription, GetThreadTimes,
     OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
 };
 
 const SHOWN: usize = 3;
-const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
-
-#[repr(C)]
-struct ThreadEntry32 {
-    dw_size: u32,
-    cnt_usage: u32,
-    th32_thread_id: u32,
-    th32_owner_process_id: u32,
-    tp_base_pri: i32,
-    tp_delta_pri: i32,
-    dw_flags: u32,
-}
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> HANDLE;
-    fn Thread32First(snapshot: HANDLE, entry: *mut ThreadEntry32) -> i32;
-    fn Thread32Next(snapshot: HANDLE, entry: *mut ThreadEntry32) -> i32;
-}
 
 #[derive(Clone)]
 pub(crate) struct Busy {
@@ -282,8 +263,8 @@ impl Drop for Sampler {
 impl Sampler {
     fn sample(&mut self) -> Option<Figures> {
         let now = Instant::now();
-        // Only run full-system `CreateToolhelp32Snapshot` once every 5 seconds
-        // (5x less kernel process-list lock pressure); read cached `HANDLE`s in between.
+        // Refresh live thread handles via process-scoped `NtGetNextThread` every 5 seconds;
+        // read cached `HANDLE`s in between.
         let need_enum = self
             .last_enum
             .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5));
@@ -355,36 +336,26 @@ fn label(id: u32, submitter: u32) -> String {
 }
 
 fn refresh_thread_handles(handles: &mut HashMap<u32, usize>) {
-    let mut seen = std::collections::HashSet::with_capacity(handles.len().max(64));
-    // SAFETY: standard Toolhelp32 snapshot closed before return.
-    unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if snapshot == INVALID_HANDLE_VALUE {
-            return;
-        }
-        let me = GetCurrentProcessId();
-        let mut entry: ThreadEntry32 = std::mem::zeroed();
-        entry.dw_size = size_of::<ThreadEntry32>() as u32;
-        let mut more = Thread32First(snapshot, &mut entry) != 0;
-        while more {
-            if entry.th32_owner_process_id == me {
-                let tid = entry.th32_thread_id;
-                seen.insert(tid);
-                if let std::collections::hash_map::Entry::Vacant(slot) = handles.entry(tid) {
-                    let handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid);
-                    if !handle.is_null() {
-                        slot.insert(handle as usize);
-                    }
-                }
+    let tids = larp_loader::process_thread_ids();
+    if tids.is_empty() {
+        return;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(tids.len().max(handles.len()));
+    for tid in tids {
+        seen.insert(tid);
+        if let std::collections::hash_map::Entry::Vacant(slot) = handles.entry(tid) {
+            // SAFETY: opens a thread of our own process; closed on removal or `Drop`.
+            let handle = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid) };
+            if !handle.is_null() {
+                slot.insert(handle as usize);
             }
-            more = Thread32Next(snapshot, &mut entry) != 0;
         }
-        CloseHandle(snapshot);
     }
     handles.retain(|tid, raw| {
         if seen.contains(tid) {
             true
         } else {
+            // SAFETY: owned handle opened above and no longer live in this process.
             unsafe { CloseHandle(*raw as HANDLE) };
             false
         }

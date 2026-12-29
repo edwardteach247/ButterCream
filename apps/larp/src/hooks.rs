@@ -208,6 +208,40 @@ fn pack_sysdep_wait_cfg(is_hybrid: bool, in_run_phases: bool, iters: u32) -> u32
     iters
 }
 
+/// Repairs the cross-pool lost-wakeup window at `SYSDEP_JOB_WAKE_RVA` (`+0x221C381`,
+/// 51 B in-place, `S-04`, `BNT-031` / `BNT-073`) by executing `xor eax, eax; xchg [rsi+0x10], eax`
+/// before checking either the helped pool (`[rdi+0x30]`) or the own pool (`rdi`).
+/// Ends at `+0x221C3B4`, 5 bytes before [`rvadb::apps::SYSDEP_WORKER_WAIT_CALL_RVA`].
+///
+/// Adapted from `02-larpcity 2094185ad` (`PengVIn` `job_workers.rs`, GPL-3.0-or-later).
+/// Default-ON on retail `1.0.2.1` (zero new env flags).
+pub fn install_job_wake(blake3_hex: &str, base: usize) {
+    if larp_game::hooks::hooks(blake3_hex).is_none() {
+        return;
+    }
+    let addr = resolve_rva(base, rvadb::apps::SYSDEP_JOB_WAKE_RVA);
+    // SAFETY: retail 1.0.2.1 image mapped, no title threads run yet; `patch` verifies
+    // all 51 original bytes before writing whole instructions of identical length.
+    match unsafe {
+        larp_loader::patch(
+            addr,
+            &rvadb::apps::SYSDEP_JOB_WAKE_OLD,
+            &rvadb::apps::SYSDEP_JOB_WAKE_NEW,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            rva = format_args!("{:#x}", rvadb::apps::SYSDEP_JOB_WAKE_RVA),
+            bytes = rvadb::apps::SYSDEP_JOB_WAKE_NEW.len(),
+            "job wake: installed lost-wakeup repair (mark asleep before helped+own pool checks)"
+        ),
+        Err(e) => tracing::warn!(
+            rva = format_args!("{:#x}", rvadb::apps::SYSDEP_JOB_WAKE_RVA),
+            error = %e,
+            "job wake: retail bytes mismatch; left title code untouched"
+        ),
+    }
+}
+
 /// Installs the `SysDependency` `WaitOnAddress` futex + Dekker exact wake + linked-pool
 /// recheck on retail build 1.0.2.1 (`LARP_JOB_FUTEX=0` disables).
 /// Must be called AFTER `joinwake::install` (which verifies `0x4da4240` bytes first).
@@ -1395,6 +1429,138 @@ mod ui_pool_tests {
         assert_eq!(super::pack_sysdep_wait_cfg(false, true, 0), super::SYSDEP_CFG_DYNAMIC);
         assert_eq!(super::pack_sysdep_wait_cfg(false, false, 64), 64);
         assert_eq!(super::pack_sysdep_wait_cfg(false, false, 16), 16);
+    }
+
+    #[test]
+    fn sysdep_job_wake_patch_is_disjoint_valid_and_eliminates_lost_wakeup() {
+        use larp_loader::larp_titledb::rvadb::apps::{
+            SYSDEP_JOB_WAKE_NEW, SYSDEP_JOB_WAKE_OLD, SYSDEP_JOB_WAKE_RVA,
+            SYSDEP_JOB_WAKE_TAKE_RVA, SYSDEP_WAKE_WORKERS_RVA, SYSDEP_WORKER_WAIT_CALL_RVA,
+        };
+
+        let old = &SYSDEP_JOB_WAKE_OLD;
+        let new = &SYSDEP_JOB_WAKE_NEW;
+        assert_eq!(old.len(), 51);
+        assert_eq!(new.len(), 51);
+        assert!(larp_loader::whole_instructions(old));
+        assert!(larp_loader::whole_instructions(new));
+
+        // Disjoint from `sysdep_worker_wait` (5-byte gap before `0x0221_C3B9`) and wake detour.
+        let end = SYSDEP_JOB_WAKE_RVA + old.len();
+        assert_eq!(end, 0x0221_C3B4);
+        assert_eq!(end + 5, SYSDEP_WORKER_WAIT_CALL_RVA);
+        assert!(
+            end <= SYSDEP_WAKE_WORKERS_RVA
+                || SYSDEP_JOB_WAKE_RVA >= SYSDEP_WAKE_WORKERS_RVA + 16
+        );
+
+        let target_at = |code: &[u8], rel_end: usize| {
+            let disp = i32::from_le_bytes(code[rel_end - 4..rel_end].try_into().unwrap());
+            (SYSDEP_JOB_WAKE_RVA + rel_end).wrapping_add_signed(disp as isize)
+        };
+
+        // Both call targets in OLD and NEW resolve to `Job_PoolPop` (`0x04D9_D9F0`).
+        assert_eq!(old[9], 0xE8);
+        assert_eq!(target_at(old, 14), SYSDEP_JOB_WAKE_TAKE_RVA);
+        assert_eq!(old[31], 0xE8);
+        assert_eq!(target_at(old, 36), SYSDEP_JOB_WAKE_TAKE_RVA);
+        assert_eq!(new[14], 0xE8);
+        assert_eq!(target_at(new, 19), SYSDEP_JOB_WAKE_TAKE_RVA);
+        assert_eq!(new[31], 0xE8);
+        assert_eq!(target_at(new, 36), SYSDEP_JOB_WAKE_TAKE_RVA);
+
+        // Mark-asleep comes first in NEW; helped-pool skip lands on `mov rcx, rdi` (`+0x1C`),
+        // helped-pool hit jumps to `mov rbx, rax; mov [rsi+0x10], 1` (`+0x29`),
+        // and own-pool empty `je` lands on `SYSDEP_WORKER_WAIT_CALL_RVA`.
+        const MARK: [u8; 5] = [0x31, 0xC0, 0x87, 0x46, 0x10];
+        const HELPED: [u8; 4] = [0x48, 0x8B, 0x4F, 0x30];
+        const OWN: [u8; 3] = [0x48, 0x89, 0xF9];
+        const AWAKE_AGAIN: [u8; 10] =
+            [0x48, 0x89, 0xC3, 0xC7, 0x46, 0x10, 0x01, 0x00, 0x00, 0x00];
+        assert_eq!(&old[23..28], &MARK);
+        assert_eq!(&new[0..5], &MARK);
+        assert_eq!(&new[5..14], &old[0..9]);
+        assert_eq!(14 + new[13] as usize, 28);
+        assert_eq!(&new[28..31], &OWN);
+        assert_eq!(&new[22..24], &[0x0F, 0x85]);
+        assert_eq!(target_at(new, 28) - SYSDEP_JOB_WAKE_RVA, 41);
+        assert_eq!(&new[41..51], &AWAKE_AGAIN);
+        assert_eq!(&new[28..], &old[28..]);
+        assert_eq!(SYSDEP_JOB_WAKE_RVA + 41 + new[40] as usize, SYSDEP_WORKER_WAIT_CALL_RVA);
+
+        // Exhaustive interleaving check against a helped-pool job giver.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Step {
+            LookHelped,
+            MarkAsleep,
+            LookOwn,
+        }
+        #[derive(Clone, Copy)]
+        struct Shared {
+            job: bool,
+            awake: bool,
+            event: bool,
+        }
+        fn find_one(code: &[u8], pat: &[u8]) -> usize {
+            let mut it = code
+                .windows(pat.len())
+                .enumerate()
+                .filter_map(|(i, w)| (w == pat).then_some(i));
+            let pos = it.next().expect("pattern present");
+            assert!(it.next().is_none(), "pattern unique");
+            pos
+        }
+        fn step_order(code: &[u8]) -> [Step; 3] {
+            let mut s = [
+                (find_one(code, &HELPED), Step::LookHelped),
+                (find_one(code, &MARK), Step::MarkAsleep),
+                (find_one(code, &OWN), Step::LookOwn),
+            ];
+            s.sort_by_key(|&(i, _)| i);
+            s.map(|(_, st)| st)
+        }
+        fn run(steps: [Step; 3], st: Shared, giver: usize, next: usize, missed: &mut bool) {
+            if giver < 3 {
+                let mut g = st;
+                let g_next = match giver {
+                    0 => {
+                        g.job = true;
+                        1
+                    }
+                    1 if g.awake => 3,
+                    1 => {
+                        g.awake = true;
+                        2
+                    }
+                    _ => {
+                        g.event = true;
+                        3
+                    }
+                };
+                run(steps, g, g_next, next, missed);
+            }
+            let Some(&step) = steps.get(next) else {
+                if giver >= 3 && st.job && !st.event {
+                    *missed = true;
+                }
+                return;
+            };
+            let mut w = st;
+            match step {
+                Step::LookHelped if w.job => return,
+                Step::LookHelped | Step::LookOwn => {}
+                Step::MarkAsleep => w.awake = false,
+            }
+            run(steps, w, giver, next + 1, missed);
+        }
+
+        let init = Shared { job: false, awake: true, event: false };
+        let mut old_missed = false;
+        let mut new_missed = false;
+        run(step_order(old), init, 0, 0, &mut old_missed);
+        run(step_order(new), init, 0, 0, &mut new_missed);
+        assert!(old_missed, "retail order must exhibit the lost-wakeup interleaving");
+        assert!(!new_missed, "repaired order must have zero lost-wakeup interleavings");
     }
 }
 

@@ -14,7 +14,7 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// Stage 0 counter: total `CreateToolhelp32Snapshot` invocations inside `bgthreads::read()`.
+/// Stage 0 counter: total thread-enumeration invocations inside `bgthreads::read()`.
 static SNAPSHOT_CALLS: AtomicU64 = AtomicU64::new(0);
 
 fn parse_override(raw: Option<&OsStr>) -> Option<bool> {
@@ -127,62 +127,41 @@ fn busy_since(before: &[(u32, u64)], after: &[(u32, u64)]) -> (usize, u64) {
 }
 
 fn read() -> Vec<(u32, u64)> {
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE, LocalFree};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-    };
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, LocalFree};
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, GetThreadDescription, GetThreadTimes, OpenThread,
-        THREAD_QUERY_LIMITED_INFORMATION,
+        GetThreadDescription, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
     };
     SNAPSHOT_CALLS.fetch_add(1, Ordering::Relaxed);
     let ft = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
     let mut found = Vec::new();
-    // SAFETY: plain read-only queries of this process's own threads; every handle is closed.
-    unsafe {
-        let pid = GetCurrentProcessId();
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return found;
-        }
-        let mut entry = THREADENTRY32 {
-            dwSize: size_of::<THREADENTRY32>() as u32,
-            ..std::mem::zeroed()
-        };
-        if Thread32First(snap, &mut entry) != 0 {
-            loop {
-                if entry.th32OwnerProcessID == pid {
-                    let h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, entry.th32ThreadID);
-                    if !h.is_null() {
-                        let mut desc: *mut u16 = std::ptr::null_mut();
-                        if GetThreadDescription(h, &mut desc) >= 0 && !desc.is_null() {
-                            let mut len = 0usize;
-                            while len < 128 && *desc.add(len) != 0 {
-                                len += 1;
-                            }
-                            let name = String::from_utf16_lossy(std::slice::from_raw_parts(desc, len));
-                            LocalFree(desc.cast());
-                            if is_d3d_bg_thread_name(&name) {
-                                let (mut c, mut e, mut k, mut u) = (
-                                    FILETIME::default(),
-                                    FILETIME::default(),
-                                    FILETIME::default(),
-                                    FILETIME::default(),
-                                );
-                                if GetThreadTimes(h, &mut c, &mut e, &mut k, &mut u) != 0 {
-                                    found.push((entry.th32ThreadID, ft(k).saturating_add(ft(u))));
-                                }
-                            }
+    for tid in larp_loader::process_thread_ids() {
+        // SAFETY: plain read-only queries of this process's own threads; every handle is closed.
+        unsafe {
+            let h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid);
+            if !h.is_null() {
+                let mut desc: *mut u16 = std::ptr::null_mut();
+                if GetThreadDescription(h, &mut desc) >= 0 && !desc.is_null() {
+                    let mut len = 0usize;
+                    while len < 128 && *desc.add(len) != 0 {
+                        len += 1;
+                    }
+                    let name = String::from_utf16_lossy(std::slice::from_raw_parts(desc, len));
+                    LocalFree(desc.cast());
+                    if is_d3d_bg_thread_name(&name) {
+                        let (mut c, mut e, mut k, mut u) = (
+                            FILETIME::default(),
+                            FILETIME::default(),
+                            FILETIME::default(),
+                            FILETIME::default(),
+                        );
+                        if GetThreadTimes(h, &mut c, &mut e, &mut k, &mut u) != 0 {
+                            found.push((tid, ft(k).saturating_add(ft(u))));
                         }
-                        CloseHandle(h);
                     }
                 }
-                if Thread32Next(snap, &mut entry) == 0 {
-                    break;
-                }
+                CloseHandle(h);
             }
         }
-        CloseHandle(snap);
     }
     found
 }

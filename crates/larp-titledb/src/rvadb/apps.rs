@@ -6,6 +6,29 @@
 
 /// `SysDependency::WakeWorkers(pool, count)` (`LARP_JOB_FUTEX`).
 pub const SYSDEP_WAKE_WORKERS_RVA: usize = 0x04DA_4240;
+/// `SysDependency` job-worker sleep-order repair (`S-04`, `BNT-031` / `BNT-073`,
+/// adapted from `02-larpcity 2094185ad` / `PengVIn` `job_workers.rs`, GPL-3.0-or-later).
+/// Ends at `0x0221_C3B4`, 5 bytes before [`SYSDEP_WORKER_WAIT_CALL_RVA`] (`0x0221_C3B9`).
+pub const SYSDEP_JOB_WAKE_RVA: usize = 0x0221_C381;
+/// Original retail `1.0.2.1` 51-byte sequence at [`SYSDEP_JOB_WAKE_RVA`]:
+/// checks `[rdi+0x30]` (helped pool) before `xor eax, eax; xchg [rsi+0x10], eax`.
+pub const SYSDEP_JOB_WAKE_OLD: [u8; 51] = [
+    0x48, 0x8B, 0x4F, 0x30, 0x48, 0x85, 0xC9, 0x74, 0x0E, 0xE8, 0x61, 0x16, 0xB8, 0x02, 0x48,
+    0x85, 0xC0, 0x0F, 0x85, 0xD2, 0xFE, 0xFF, 0xFF, 0x31, 0xC0, 0x87, 0x46, 0x10, 0x48, 0x89,
+    0xF9, 0xE8, 0x4B, 0x16, 0xB8, 0x02, 0x48, 0x85, 0xC0, 0x74, 0x0F, 0x48, 0x89, 0xC3, 0xC7,
+    0x46, 0x10, 0x01, 0x00, 0x00, 0x00,
+];
+/// Repaired 51-byte sequence at [`SYSDEP_JOB_WAKE_RVA`]:
+/// moves `xor eax, eax; xchg [rsi+0x10], eax` ahead of both helped-pool and own-pool
+/// checks; a helped-pool hit branches to `+0x29` (`mov rbx, rax; mov [rsi+0x10], 1`).
+pub const SYSDEP_JOB_WAKE_NEW: [u8; 51] = [
+    0x31, 0xC0, 0x87, 0x46, 0x10, 0x48, 0x8B, 0x4F, 0x30, 0x48, 0x85, 0xC9, 0x74, 0x0E, 0xE8,
+    0x5C, 0x16, 0xB8, 0x02, 0x48, 0x85, 0xC0, 0x0F, 0x85, 0x0D, 0x00, 0x00, 0x00, 0x48, 0x89,
+    0xF9, 0xE8, 0x4B, 0x16, 0xB8, 0x02, 0x48, 0x85, 0xC0, 0x74, 0x0F, 0x48, 0x89, 0xC3, 0xC7,
+    0x46, 0x10, 0x01, 0x00, 0x00, 0x00,
+];
+/// `Job_PoolPop(pool)` target called by both checks in [`SYSDEP_JOB_WAKE_OLD`] / [`SYSDEP_JOB_WAKE_NEW`].
+pub const SYSDEP_JOB_WAKE_TAKE_RVA: usize = 0x04D9_D9F0;
 /// `SysDependency` worker wait `call` site (`LARP_JOB_FUTEX`).
 pub const SYSDEP_WORKER_WAIT_CALL_RVA: usize = 0x0221_C3B9;
 
@@ -198,6 +221,9 @@ mod tests {
     #[test]
     fn retail_apps_rvas_match_preferred_vas() {
         assert_eq!(retail_va(SYSDEP_WAKE_WORKERS_RVA), 0x1_44DA_4240);
+        assert_eq!(retail_va(SYSDEP_JOB_WAKE_RVA), 0x1_4221_C381);
+        assert_eq!(retail_va(SYSDEP_JOB_WAKE_TAKE_RVA), 0x1_44D9_D9F0);
+        assert_eq!(SYSDEP_JOB_WAKE_RVA + SYSDEP_JOB_WAKE_OLD.len() + 5, SYSDEP_WORKER_WAIT_CALL_RVA);
         assert_eq!(retail_va(SYSDEP_WORKER_WAIT_CALL_RVA), 0x1_4221_C3B9);
         assert_eq!(retail_va(ULTRAWIDE_SDR_MODE_RVA), 0x1_4615_C100);
         assert_eq!(retail_va(XMEM_READBACK_ITEM_ALLOC_DEST_RVA), 0x1_4097_99E0);

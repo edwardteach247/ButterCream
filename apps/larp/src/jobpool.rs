@@ -1077,57 +1077,11 @@ pub mod chase_lev {
         live_process_thread_count()
     }
 
-    /// Counts live OS threads belonging to the current process via ToolHelp32
-    /// without adding extra Cargo features (`kernel32.dll`). Gated behind
-    /// `cfg!(feature = "diagnostics")` or `LARP_THREAD_DIAG=1` so release
-    /// builds never enumerate all OS threads every 5 seconds.
+    /// Counts live OS threads belonging to the current process via process-scoped
+    /// `NtGetNextThread` (`larp_loader::process_thread_ids`). Gated behind
+    /// `cfg!(feature = "diagnostics")` or `LARP_THREAD_DIAG=1`.
     fn live_process_thread_count() -> usize {
-        #[repr(C)]
-        struct ThreadEntry32 {
-            dw_size: u32,
-            cnt_usage: u32,
-            th32_thread_id: u32,
-            th32_owner_process_id: u32,
-            tp_base_pri: i32,
-            tp_delta_pri: i32,
-            dw_flags: u32,
-        }
-        const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
-        unsafe extern "system" {
-            fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut core::ffi::c_void;
-            fn Thread32First(h_snapshot: *mut core::ffi::c_void, lpte: *mut ThreadEntry32) -> i32;
-            fn Thread32Next(h_snapshot: *mut core::ffi::c_void, lpte: *mut ThreadEntry32) -> i32;
-        }
-        // SAFETY: standard ToolHelp snapshot over the current process; handle closed below.
-        unsafe {
-            let pid = windows_sys::Win32::System::Threading::GetCurrentProcessId();
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            if snap.is_null() || snap == (-1isize as *mut core::ffi::c_void) {
-                return 0;
-            }
-            let mut entry = ThreadEntry32 {
-                dw_size: std::mem::size_of::<ThreadEntry32>() as u32,
-                cnt_usage: 0,
-                th32_thread_id: 0,
-                th32_owner_process_id: 0,
-                tp_base_pri: 0,
-                tp_delta_pri: 0,
-                dw_flags: 0,
-            };
-            let mut count = 0usize;
-            if Thread32First(snap, &mut entry) != 0 {
-                loop {
-                    if entry.th32_owner_process_id == pid {
-                        count += 1;
-                    }
-                    if Thread32Next(snap, &mut entry) == 0 {
-                        break;
-                    }
-                }
-            }
-            let _ = windows_sys::Win32::Foundation::CloseHandle(snap);
-            count
-        }
+        larp_loader::process_thread_ids().len()
     }
 
     /// Registers the unified Frame/Background Chase-Lev pools and shared timer
@@ -1203,8 +1157,12 @@ pub mod chase_lev {
                             + pools.background.spin_wake_hits_count();
                         let live_os_threads =
                             live_process_thread_count_if(thread_diag_enabled());
+                        let (thread_enum_nt, thread_enum_fallback) =
+                            larp_loader::thread_enum_counts();
                         tracing::info!(
                             live_os_threads,
+                            thread_enum_nt,
+                            thread_enum_fallback,
                             os_threads_avoided,
                             pool_workers,
                             fg_workers,
@@ -1253,8 +1211,11 @@ pub mod chase_lev {
             let jobpool_waitonaddress_wakes = super::look::waitonaddress_wakes();
             let jobpool_spinlook_refused_low_lp = super::look::spinlook_refused_low_lp();
             let live_os_threads = live_process_thread_count_if(thread_diag_enabled());
+            let (thread_enum_nt, thread_enum_fallback) = larp_loader::thread_enum_counts();
             tracing::info!(
                 live_os_threads,
+                thread_enum_nt,
+                thread_enum_fallback,
                 frame_workers = fg_workers,
                 bg_workers,
                 xasync_active,
@@ -1264,7 +1225,7 @@ pub mod chase_lev {
                 jobpool_wait_mode,
                 jobpool_waitonaddress_wakes,
                 jobpool_spinlook_refused_low_lp,
-                "cpu_policy: live_os_threads={live_os_threads} frame_workers={fg_workers} bg_workers={bg_workers} xasync_pool={xasync_active}/{xasync_max} recorder_lift={recorder_lift} jobpool_wait_mode={jobpool_wait_mode} jobpool_waitonaddress_wakes={jobpool_waitonaddress_wakes} jobpool_spinlook_refused_low_lp={jobpool_spinlook_refused_low_lp}"
+                "cpu_policy: live_os_threads={live_os_threads} thread_enum_nt={thread_enum_nt} thread_enum_fallback={thread_enum_fallback} frame_workers={fg_workers} bg_workers={bg_workers} xasync_pool={xasync_active}/{xasync_max} recorder_lift={recorder_lift} jobpool_wait_mode={jobpool_wait_mode} jobpool_waitonaddress_wakes={jobpool_waitonaddress_wakes} jobpool_spinlook_refused_low_lp={jobpool_spinlook_refused_low_lp}"
             );
         });
     }

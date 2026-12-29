@@ -1,6 +1,7 @@
 //! The processor's side of a profile capture: every thread of the process
-//! read at the capture's start and at its end ([`snapshot`]: a Toolhelp
-//! snapshot of the threads; each one's cycles, `QueryThreadCycleTime`, and
+//! read at the capture's start and at its end ([`snapshot`]: process-scoped
+//! `NtGetNextThread` enumeration via `larp_loader::process_thread_ids`; each
+//! one's cycles, `QueryThreadCycleTime`, and
 //! user and kernel time, `GetThreadTimes`; its name,
 //! `GetThreadDescription`; and the module its start address is in), then
 //! compared ([`compare`]) and put in groups ([`group`]).
@@ -16,17 +17,14 @@
 use std::time::Instant;
 
 use windows_sys::Wdk::System::Threading::{NtQueryInformationThread, ThreadQuerySetWin32StartAddress};
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HMODULE, INVALID_HANDLE_VALUE, LocalFree};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HMODULE, LocalFree};
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
     GetModuleHandleExW,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetThreadDescription, GetThreadTimes, OpenThread, THREAD_QUERY_INFORMATION,
+    GetThreadDescription, GetThreadTimes, OpenThread, THREAD_QUERY_INFORMATION,
 };
 use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 
@@ -102,26 +100,7 @@ pub(crate) fn snapshot(starts: bool) -> Snapshot {
     unsafe { GetSystemTimeAsFileTime(&mut now) };
     let before = tsc();
     let mut snapshot = Snapshot { threads: Vec::new(), unread: Vec::new(), tsc: 0, system: ticks(now), at };
-    // SAFETY: plain queries; the snapshot is closed below.
-    let (process, list) = unsafe { (GetCurrentProcessId(), CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)) };
-    if list == INVALID_HANDLE_VALUE || list.is_null() {
-        return snapshot;
-    }
-    let mut ids = Vec::new();
-    // SAFETY: zeroed is a valid THREADENTRY32; its size is set before use.
-    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
-    entry.dwSize = size_of::<THREADENTRY32>() as u32;
-    // SAFETY: an open snapshot and a sized entry.
-    let mut more = unsafe { Thread32First(list, &mut entry) } != 0;
-    while more {
-        if entry.th32OwnerProcessID == process {
-            ids.push(entry.th32ThreadID);
-        }
-        // SAFETY: as above.
-        more = unsafe { Thread32Next(list, &mut entry) } != 0;
-    }
-    // SAFETY: opened above.
-    unsafe { CloseHandle(list) };
+    let ids = larp_loader::process_thread_ids();
     for id in ids {
         match read(id, starts) {
             Some(thread) => snapshot.threads.push(thread),

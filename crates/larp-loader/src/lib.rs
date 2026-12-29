@@ -98,7 +98,9 @@ pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for
 pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
-pub use threads::disable_thread_calls;
+pub use threads::{
+    disable_thread_calls, for_each_process_thread_id, process_thread_ids, thread_enum_counts,
+};
 pub use thunks::UnimplementedPolicy;
 pub use tls::{
     current_title_tls_block, direct_tls_block_offset,

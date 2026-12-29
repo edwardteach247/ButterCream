@@ -426,6 +426,127 @@ fn collect_targets_snapshot(
     }
 }
 
+fn collect_process_thread_ids_nt(nt_next: NtGetNextThreadFn, ids: &mut Vec<u32>) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetThreadId, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SYNCHRONIZE,
+        WaitForSingleObject,
+    };
+    const ACCESS: u32 = THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE;
+    ids.clear();
+    // SAFETY: pseudo-handle of the current process.
+    let process = unsafe { GetCurrentProcess() };
+    let mut cur: HANDLE = std::ptr::null_mut();
+    loop {
+        let mut next: HANDLE = std::ptr::null_mut();
+        // SAFETY: `cur` is null (start) or an open handle returned by the
+        // previous `NtGetNextThread` call; `cur` is closed unconditionally below.
+        let (status, ended) = unsafe {
+            let status = nt_next(process, cur, ACCESS, 0, 0, &mut next);
+            let ended =
+                status != 0 && !cur.is_null() && WaitForSingleObject(cur, 0) != WAIT_TIMEOUT;
+            if !cur.is_null() {
+                CloseHandle(cur);
+            }
+            (status, ended)
+        };
+        if status != 0 {
+            if !next.is_null() {
+                // SAFETY: defensive close if a non-zero status unexpectedly wrote `next`.
+                unsafe { CloseHandle(next) };
+            }
+            return status == STATUS_NO_MORE_ENTRIES && !ended;
+        }
+        if next.is_null() {
+            return false;
+        }
+        // SAFETY: `next` is an open handle with `THREAD_QUERY_LIMITED_INFORMATION`.
+        let id = unsafe { GetThreadId(next) };
+        if id != 0 {
+            ids.push(id);
+        }
+        cur = next;
+    }
+}
+
+fn collect_process_thread_ids_snapshot(ids: &mut Vec<u32>) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    ids.clear();
+    // SAFETY: fallback ToolHelp snapshot when `NtGetNextThread` is unavailable
+    // (e.g. legacy Wine) or every retry was cut short by thread exit.
+    unsafe {
+        let pid = GetCurrentProcessId();
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+            return;
+        }
+        let mut entry = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..std::mem::zeroed()
+        };
+        if Thread32First(snapshot, &mut entry) != 0 {
+            loop {
+                if entry.th32OwnerProcessID == pid {
+                    ids.push(entry.th32ThreadID);
+                }
+                if Thread32Next(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot);
+    }
+}
+
+fn cached_nt_get_next_thread() -> Option<NtGetNextThreadFn> {
+    static FN: std::sync::OnceLock<Option<NtGetNextThreadFn>> = std::sync::OnceLock::new();
+    *FN.get_or_init(|| resolve_nt_get_next_thread(ntdll_module()))
+}
+
+static NT_ENUM_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TOOLHELP_FALLBACK_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Returns `(nt_get_next_thread_calls, toolhelp_fallback_calls)` for runtime
+/// process thread enumeration (`S-02`).
+pub fn thread_enum_counts() -> (u64, u64) {
+    (
+        NT_ENUM_CALLS.load(Ordering::Relaxed),
+        TOOLHELP_FALLBACK_CALLS.load(Ordering::Relaxed),
+    )
+}
+
+/// Returns all live thread IDs belonging to the current process via
+/// `NtGetNextThread`, avoiding system-wide `CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)`
+/// VAD-lock stalls (`S-02`). Retries up to 20 times if an anchor thread exits
+/// mid-walk, falling back to ToolHelp strictly if `NtGetNextThread` is unavailable
+/// or every retry was cut short.
+pub fn process_thread_ids() -> Vec<u32> {
+    const MAX_TRIES: usize = 20;
+    let mut ids = Vec::with_capacity(256);
+    if let Some(nt_next) = cached_nt_get_next_thread() {
+        NT_ENUM_CALLS.fetch_add(1, Ordering::Relaxed);
+        for _ in 0..MAX_TRIES {
+            if collect_process_thread_ids_nt(nt_next, &mut ids) {
+                return ids;
+            }
+        }
+    }
+    TOOLHELP_FALLBACK_CALLS.fetch_add(1, Ordering::Relaxed);
+    collect_process_thread_ids_snapshot(&mut ids);
+    ids
+}
+
+/// Calls `f` once for each live thread ID belonging to the current process.
+pub fn for_each_process_thread_id(mut f: impl FnMut(u32)) {
+    for tid in process_thread_ids() {
+        f(tid);
+    }
+}
+
 /// Ends every thread of the process but this one and those in `keep` (and
 /// the ones started while doing so), as `ExitProcess` does first; except
 /// the system's thread-pool workers, which `TerminateThread` refuses (the
@@ -772,5 +893,69 @@ mod tests {
         assert!(saw_me);
         assert!(saw_worker);
         assert_eq!(worker_in_ntdll, Some(false));
+    }
+
+    #[test]
+    fn process_thread_ids_enumerates_current_and_worker_without_handle_leaks() {
+        use std::collections::HashSet;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentThreadId, GetProcessHandleCount,
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_id = Arc::new(AtomicU32::new(0));
+        let worker = {
+            let stop = Arc::clone(&stop);
+            let worker_id = Arc::clone(&worker_id);
+            std::thread::spawn(move || {
+                // SAFETY: plain query of current thread id.
+                worker_id.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+                while !stop.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            })
+        };
+        while worker_id.load(Ordering::Acquire) == 0 {
+            std::thread::yield_now();
+        }
+        // SAFETY: plain queries of current process and thread.
+        let (me, process) = unsafe { (GetCurrentThreadId(), GetCurrentProcess()) };
+        let target_tid = worker_id.load(Ordering::Acquire);
+
+        // Warm once-lock before checking handle count delta.
+        let _ = process_thread_ids();
+        let (nt_before, fb_before) = thread_enum_counts();
+        let mut handles_before = 0u32;
+        assert_ne!(unsafe { GetProcessHandleCount(process, &mut handles_before) }, 0);
+
+        let mut saw_via_callback = false;
+        for_each_process_thread_id(|tid| {
+            if tid == me {
+                saw_via_callback = true;
+            }
+        });
+        assert!(saw_via_callback);
+
+        for _ in 0..64 {
+            let ids = process_thread_ids();
+            let unique: HashSet<u32> = ids.iter().copied().collect();
+            assert_eq!(unique.len(), ids.len(), "duplicate TIDs in process_thread_ids");
+            assert!(unique.contains(&me), "missing current TID {me}");
+            assert!(unique.contains(&target_tid), "missing worker TID {target_tid}");
+        }
+
+        let mut handles_after = 0u32;
+        assert_ne!(unsafe { GetProcessHandleCount(process, &mut handles_after) }, 0);
+        let (nt_after, fb_after) = thread_enum_counts();
+
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+
+        assert!(nt_after >= nt_before + 65);
+        assert_eq!(fb_after, fb_before, "unexpected ToolHelp fallback on Windows");
+        assert!(
+            handles_after <= handles_before + 16,
+            "handle count grew across 65 enumerations: {handles_before} -> {handles_after}"
+        );
     }
 }

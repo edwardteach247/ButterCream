@@ -17,12 +17,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId,
+    GetCurrentProcess, GetCurrentThread, GetCurrentThreadId,
     GetProcessAffinityMask, GetThreadDescription, GetThreadPriority, OpenThread,
     SetThreadAffinityMask, SetThreadInformation, SetThreadPriority,
     THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
@@ -336,7 +333,7 @@ fn scan_and_apply(
     let want_eco = !boosted && eco_qos;
     let mut live_tids = Vec::new();
     let mut newly_found = 0usize;
-    for tid in process_thread_ids() {
+    for tid in larp_loader::process_thread_ids() {
         if tid == me {
             continue;
         }
@@ -379,32 +376,6 @@ fn scan_and_apply(
     }
     *TRACKED_TIDS.lock().unwrap_or_else(|e| e.into_inner()) = live_tids;
     newly_found
-}
-
-fn process_thread_ids() -> Vec<u32> {
-    let mut ids = Vec::new();
-    // SAFETY: ToolHelp snapshot of threads in this process.
-    let pid = unsafe { GetCurrentProcessId() };
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-        return ids;
-    }
-    let mut entry = THREADENTRY32 {
-        dwSize: size_of::<THREADENTRY32>() as u32,
-        ..unsafe { std::mem::zeroed() }
-    };
-    if unsafe { Thread32First(snap, &mut entry) } != 0 {
-        loop {
-            if entry.th32OwnerProcessID == pid {
-                ids.push(entry.th32ThreadID);
-            }
-            if unsafe { Thread32Next(snap, &mut entry) } == 0 {
-                break;
-            }
-        }
-    }
-    unsafe { CloseHandle(snap) };
-    ids
 }
 
 fn thread_name(handle: HANDLE) -> String {

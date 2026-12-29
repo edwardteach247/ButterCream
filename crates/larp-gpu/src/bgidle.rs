@@ -14,11 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree, STILL_ACTIVE};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, GetExitCodeThread,
+    GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, GetExitCodeThread,
     GetProcessAffinityMask, GetThreadDescription, GetThreadPriority, OpenThread, SetThreadAffinityMask,
     SetThreadInformation, SetThreadPriority, SetThreadPriorityBoost, THREAD_POWER_THROTTLING_CURRENT_VERSION,
     THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_IDLE,
@@ -27,7 +24,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 /// Seconds after the device was made at which new threads are looked for via
-/// `CreateToolhelp32Snapshot` (and every `60 s` thereafter).
+/// `NtGetNextThread` (and every `60 s` thereafter).
 const PASSES_S: [u64; 15] = [0, 2, 5, 10, 20, 30, 45, 60, 90, 120, 180, 240, 300, 420, 600];
 
 /// Snapshot discovery cadence once [`PASSES_S`] finishes.
@@ -538,32 +535,6 @@ fn summary_of(tracked: &[Tracked]) -> String {
     format_summary(tracked.iter().map(|t| (t.name.as_str(), t.module.as_str())))
 }
 
-fn thread_ids() -> Vec<u32> {
-    let mut ids = Vec::new();
-    // SAFETY: standard ToolHelp thread snapshot of the current process.
-    let pid = unsafe { GetCurrentProcessId() };
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-        return ids;
-    }
-    let mut entry = THREADENTRY32 {
-        dwSize: size_of::<THREADENTRY32>() as u32,
-        ..unsafe { std::mem::zeroed() }
-    };
-    if unsafe { Thread32First(snap, &mut entry) } != 0 {
-        loop {
-            if entry.th32OwnerProcessID == pid {
-                ids.push(entry.th32ThreadID);
-            }
-            if unsafe { Thread32Next(snap, &mut entry) } == 0 {
-                break;
-            }
-        }
-    }
-    unsafe { CloseHandle(snap) };
-    ids
-}
-
 fn thread_name(handle: HANDLE) -> String {
     let mut ptr: *mut u16 = std::ptr::null_mut();
     // SAFETY: `GetThreadDescription` allocates a NUL-terminated UTF-16 buffer freed via `LocalFree`.
@@ -586,7 +557,7 @@ fn scan(wanted: Wanted, tracked: &mut Vec<Tracked>, affinity_mask: Option<usize>
     // SAFETY: plain query.
     let me = unsafe { GetCurrentThreadId() };
     let fg_active = streamline_fg_active();
-    for id in thread_ids() {
+    for id in larp_loader::process_thread_ids() {
         if id == me || tracked.iter().any(|t| t.tid == id) {
             continue;
         }

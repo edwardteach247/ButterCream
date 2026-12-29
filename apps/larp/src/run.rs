@@ -935,6 +935,9 @@ pub fn run(
     // Task-graph join worker wake (`LARP_JOIN_WAKE`, default ON; 0/off disables).
     // SAFETY: mapped title image; no title thread runs yet; hash & all sites byte-checked.
     unsafe { larp_hle::joinwake::install(&hash, image.base()) };
+    // Job-worker sleep-order repair (`+0x221C381`, 51 B in-place, `S-04` / `BNT-031` / `BNT-073`):
+    // mark asleep before both helped-pool and own-pool checks (disjoint from `+0x221C3B9`).
+    crate::hooks::install_job_wake(&hash, image.base());
     // SysDependency worker WaitOnAddress futex + Dekker exact wake + linked-pool recheck
     // (installed AFTER joinwake verifies 0x4da4240 bytes; `LARP_JOB_FUTEX=0` disables).
     crate::hooks::install_sysdep_futex(&hash, image.base());
