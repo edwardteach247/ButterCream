@@ -2135,6 +2135,18 @@ impl Texture {
         (self.sync, self.access, self.layout, self.resource, self.sub, self.flags)
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_layout_test(from: u32, to: u32) -> Self {
+        Self {
+            sync: [0, 0],
+            access: [0, 0],
+            layout: [from, to],
+            resource: core::ptr::null_mut(),
+            sub: WHOLE,
+            flags: 0,
+        }
+    }
+
     #[inline(always)]
     fn discards_contents(&self) -> bool {
         ((self.flags & BARRIER_FLAG_DISCARD) != 0)

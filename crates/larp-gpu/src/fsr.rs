@@ -3700,14 +3700,7 @@ mod fsr_bridge_and_version_tests {
         use crate::barriers::{
             LAYOUT_COMMON, LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE, Texture,
         };
-        let bridge_tex = |from, to| Texture {
-            sync: [0, 0],
-            access: [0, 0],
-            layout: [from, to],
-            resource: std::ptr::null_mut(),
-            sub: WHOLE,
-            flags: 0,
-        };
+        let bridge_tex = |from, to| Texture::for_layout_test(from, to);
 
         // Bridged-only path (f10 color + f34 motion vectors): flush queued Loom
         // transitions before `common_bridge`, and never emit empty move batches.
@@ -3716,27 +3709,27 @@ mod fsr_bridge_and_version_tests {
         bridged_only.post_common.push(bridge_tex(LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE));
         bridged_only.pre_common.push(bridge_tex(LAYOUT_UNORDERED_ACCESS, LAYOUT_COMMON));
         bridged_only.post_common.push(bridge_tex(LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS));
-        let mut log: Vec<&'static str> = Vec::new();
+        let log: std::cell::RefCell<Vec<&'static str>> = std::cell::RefCell::new(Vec::new());
         bridged_only.record_pre_with(
-            || log.push("loom_work"),
+            || log.borrow_mut().push("loom_work"),
             |texs| {
                 assert_eq!(texs.len(), 2);
                 assert_eq!(texs[0].layout, [LAYOUT_SHADER_RESOURCE, LAYOUT_COMMON]);
                 assert_eq!(texs[1].layout, [LAYOUT_UNORDERED_ACCESS, LAYOUT_COMMON]);
-                log.push("pre_common");
+                log.borrow_mut().push("pre_common");
             },
-            |_| log.push("pre_moves"),
+            |_| log.borrow_mut().push("pre_moves"),
         );
         bridged_only.record_post_with(
             |texs| {
                 assert_eq!(texs.len(), 2);
                 assert_eq!(texs[0].layout, [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE]);
                 assert_eq!(texs[1].layout, [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS]);
-                log.push("post_common");
+                log.borrow_mut().push("post_common");
             },
-            |_| log.push("post_moves"),
+            |_| log.borrow_mut().push("post_moves"),
         );
-        assert_eq!(log, ["loom_work", "pre_common", "post_common"]);
+        assert_eq!(*log.borrow(), ["loom_work", "pre_common", "post_common"]);
 
         // Mixed bridged + moved path: `pre_moves` flushes through Loom before
         // foreign dispatch, and `post_common` runs before `post_moves`.
@@ -3744,34 +3737,34 @@ mod fsr_bridge_and_version_tests {
         mixed.pre_common.push(bridge_tex(LAYOUT_RENDER_TARGET, LAYOUT_COMMON));
         mixed.post_common.push(bridge_tex(LAYOUT_COMMON, LAYOUT_RENDER_TARGET));
         mixed.push_move(4, 0x4000, 0x8, 0x40);
-        let mut mixed_log: Vec<&'static str> = Vec::new();
+        let mixed_log: std::cell::RefCell<Vec<&'static str>> = std::cell::RefCell::new(Vec::new());
         mixed.record_pre_with(
-            || mixed_log.push("loom_work"),
+            || mixed_log.borrow_mut().push("loom_work"),
             |texs| {
                 assert_eq!(texs.len(), 1);
                 assert_eq!(texs[0].layout, [LAYOUT_RENDER_TARGET, LAYOUT_COMMON]);
-                mixed_log.push("pre_common");
+                mixed_log.borrow_mut().push("pre_common");
             },
             |moves| {
                 assert_eq!(moves.len(), 1);
                 assert_eq!((moves[0].before, moves[0].after), (0x8, 0x40));
-                mixed_log.push("pre_moves");
+                mixed_log.borrow_mut().push("pre_moves");
             },
         );
         mixed.record_post_with(
             |texs| {
                 assert_eq!(texs.len(), 1);
                 assert_eq!(texs[0].layout, [LAYOUT_COMMON, LAYOUT_RENDER_TARGET]);
-                mixed_log.push("post_common");
+                mixed_log.borrow_mut().push("post_common");
             },
             |moves| {
                 assert_eq!(moves.len(), 1);
                 assert_eq!((moves[0].before, moves[0].after), (0x40, 0x8));
-                mixed_log.push("post_moves");
+                mixed_log.borrow_mut().push("post_moves");
             },
         );
         assert_eq!(
-            mixed_log,
+            *mixed_log.borrow(),
             ["loom_work", "pre_common", "pre_moves", "loom_work", "post_common", "post_moves"]
         );
     }

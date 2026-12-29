@@ -1028,7 +1028,7 @@ impl TailOverlapRuntime {
         let Some(owned) = self.owned_exposure.get().and_then(Option::as_ref) else {
             return false;
         };
-        let Some(shadow) = crate::shadow::find(plan.dest_va, plan.bytes as usize) else {
+        let Some(shadow) = crate::shadow::find(plan.dest_va, plan.bytes) else {
             return false;
         };
         if shadow.left(plan.dest_va) < plan.bytes {

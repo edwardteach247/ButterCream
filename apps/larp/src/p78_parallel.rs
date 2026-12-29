@@ -5399,7 +5399,8 @@ mod tests {
 
         // Forwarding cycle (`b0 -> b0`) falls back cleanly to `stock_append_fn`.
         let fb_before = TEST_STOCK_FALLBACK_CALLS.load(Ordering::Relaxed);
-        b0.write_usize(0xE0, b0.as_mut_ptr() as usize);
+        let b0_self = b0.as_mut_ptr() as usize;
+        b0.write_usize(0xE0, b0_self);
         d0[0x12E..0x130].copy_from_slice(&0x0012u16.to_le_bytes());
         let cyc_ret = unsafe {
             bucket_append_impl::<false>(
