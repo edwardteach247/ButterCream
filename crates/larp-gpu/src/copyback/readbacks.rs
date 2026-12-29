@@ -170,7 +170,17 @@ pub(crate) const PROMOTE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// promotion (`1` = promote immediately on first GPU write, zero multi-frame
 /// legacy CPU snapshot diff warmup).
 pub(crate) const PROMOTE_AFTER_WRITES: u64 = 1;
+/// Particle emitter bounds (`20-tequila` `rings.rs`: `count=512, stride&0xfff=28, bind=0x88`,
+/// shader `660814153af43185`) byte size (`512 * 28 = 14_336` B, strictly within
+/// [`PROMOTE_MAX_BYTES`] and promoted on write #1).
+pub(crate) const PARTICLE_EMITTER_BOUNDS_BYTES: usize = 512 * 28;
 pub(crate) use larp_vram::{OVERFLOW_SLOT, ReadbackRing, RingTotals};
+
+/// Matches `20-tequila` `rings.rs::alone(count, stride, bind)` for particle emitter bounds.
+#[inline]
+pub(crate) const fn is_particle_emitter_bounds_shape(count: u32, stride: u16, bind: u16) -> bool {
+    count == 512 && (stride & 0x0fff) == 28 && bind == 0x88
+}
 
 /// A readback object.
 pub(crate) struct Readback {
@@ -541,12 +551,20 @@ const PROMOTED_BYTES: usize = 51;
 const DEMOTED_CONFLICTS: usize = 52;
 const HASH_SCANS_SKIPPED: usize = 53;
 const DIRECT_LANDINGS: usize = 54;
-const N: usize = 55;
+const PROMOTED_PARTICLE_BOUNDS: usize = 55;
+const N: usize = 56;
 
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 fn add(i: usize, n: u64) {
     EVER[i].fetch_add(n, Relaxed);
+}
+
+/// Always-on Stage 0 hit counter for promoted `512 * 28 = 14_336`-byte particle
+/// emitter bounds buffers (`rings.rs` audit).
+#[allow(dead_code)]
+pub(crate) fn promoted_particle_bounds_hits() -> u64 {
+    EVER[PROMOTED_PARTICLE_BOUNDS].load(Relaxed)
 }
 
 /// Snapshot of always-on `NS3-2.4` readback fast-path counters:
@@ -723,6 +741,9 @@ pub(crate) fn try_promote_ring_write(shadow: &Arc<Shadow>, write_len: usize) -> 
     ANY_PROMOTED.store(true, Ordering::Release);
     add(PROMOTED_BUFFERS, 1);
     add(PROMOTED_BYTES, len as u64);
+    if len == PARTICLE_EMITTER_BOUNDS_BYTES {
+        add(PROMOTED_PARTICLE_BOUNDS, 1);
+    }
     tracing::debug!(
         shadow_id = id,
         start = format_args!("{start:#x}"),
@@ -1931,6 +1952,19 @@ mod fast_hash_tests {
             PROMOTE_MAX_BYTES + 1,
             64,
             PROMOTE_AFTER_WRITES,
+            false
+        ));
+        // Particle emitter bounds (`rings.rs`: 512 * 28 = 14_336 B, bind 0x88) promotes on write #1.
+        assert!(super::is_particle_emitter_bounds_shape(512, 28, 0x88));
+        assert!(super::is_particle_emitter_bounds_shape(512, 28 | 0x3000, 0x88));
+        assert!(!super::is_particle_emitter_bounds_shape(512, 32, 0x88));
+        assert!(!super::is_particle_emitter_bounds_shape(256, 28, 0x88));
+        assert!(!super::is_particle_emitter_bounds_shape(512, 28, 0x80));
+        assert!(should_promote_candidate(
+            true,
+            super::PARTICLE_EMITTER_BOUNDS_BYTES,
+            28,
+            1,
             false
         ));
     }

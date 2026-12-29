@@ -66,7 +66,7 @@
 //! reads, which names it.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -227,6 +227,142 @@ struct Kepts {
 
 static KEPT: LazyLock<RwLock<Kepts>> = LazyLock::new(RwLock::default);
 static EXPOS: Mutex<Vec<Arc<Kept>>> = Mutex::new(Vec::new());
+
+/// Per-texture CPU-address visibility tracking (`NS3-9.4` / `20-tequila` `asked.rs`).
+/// Default (absent entry) treats every texture as address-known so copies are
+/// never elided unless [`mark_cpu_address_unknown`] was explicitly recorded by
+/// the texture factory hook (`NS3-9.5` call sites `0x34_BFFC` / `0x131_A288`).
+const ASKED_WARMUP_COPIES: u64 = 64;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AskedState {
+    unknown: bool,
+    copies_seen: u64,
+    elided_any: bool,
+}
+
+impl AskedState {
+    fn mark_unknown(&mut self) {
+        if !self.unknown {
+            *self = Self {
+                unknown: true,
+                copies_seen: 0,
+                elided_any: false,
+            };
+        }
+    }
+
+    /// Clears `unknown` immediately and returns `true` if at least one copy was
+    /// previously elided (requiring a catch-up copy on the next frame end).
+    fn mark_known(&mut self) -> bool {
+        let needs_resync = self.elided_any;
+        self.unknown = false;
+        self.copies_seen = 0;
+        self.elided_any = false;
+        needs_resync
+    }
+
+    /// Advances the warmup counter and returns `true` once strictly more than
+    /// [`ASKED_WARMUP_COPIES`] copies have passed with the CPU address unknown.
+    fn should_elide(&mut self) -> bool {
+        if !self.unknown {
+            return false;
+        }
+        self.copies_seen = self.copies_seen.saturating_add(1);
+        if self.copies_seen > ASKED_WARMUP_COPIES {
+            self.elided_any = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+static ASKED_STATE: LazyLock<RwLock<HashMap<usize, AskedState>>> = LazyLock::new(RwLock::default);
+static ANY_ASKED_UNKNOWN: AtomicBool = AtomicBool::new(false);
+static ASKED_ELIDED_COPIES: AtomicU64 = AtomicU64::new(0);
+static ASKED_ELIDED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Stage 0 counters: `(asked_elided_copies, asked_elided_bytes)`.
+pub(crate) fn asked_elided_totals() -> (u64, u64) {
+    (
+        ASKED_ELIDED_COPIES.load(Relaxed),
+        ASKED_ELIDED_BYTES.load(Relaxed),
+    )
+}
+
+/// Marks API texture resource `tex_obj` (title texture `+0x20`, matching
+/// `by_resource` keys) as having no CPU address handed to the title.
+/// Copies continue for [`ASKED_WARMUP_COPIES`] submissions before elision starts.
+/// Intended for `NS3-9.5` call-site hooks (`0x34_BFFC`, `0x131_A288`).
+pub fn mark_cpu_address_unknown(tex_obj: usize) {
+    if tex_obj == 0 {
+        return;
+    }
+    let mut map = ASKED_STATE.write().unwrap_or_else(|e| e.into_inner());
+    map.entry(tex_obj).or_default().mark_unknown();
+    ANY_ASKED_UNKNOWN.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Clears `cpu_address_unknown` immediately for `tex_obj` (title asked via
+/// `tex_cpu_address_of_q` / `tex_lock` / alias share / caller-supplied memory).
+/// If any readback copy was previously elided and `tex_obj` is live, queues it
+/// for a catch-up copy at the next submission boundary.
+pub fn mark_cpu_address_known(tex_obj: usize) {
+    if tex_obj == 0 || !ANY_ASKED_UNKNOWN.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let needs_resync = {
+        let mut map = ASKED_STATE.write().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = map.get_mut(&tex_obj) else {
+            return;
+        };
+        let resync = state.mark_known();
+        if !state.unknown {
+            map.remove(&tex_obj);
+        }
+        if map.is_empty() {
+            ANY_ASKED_UNKNOWN.store(false, std::sync::atomic::Ordering::Release);
+        }
+        resync
+    };
+    if needs_resync {
+        let kept_live = kept().by_resource.get(&tex_obj).cloned();
+        if let Some(k) = kept_live
+            && let Some(copy) = crate::resource::host_copy_made(tex_obj as crate::object::This)
+        {
+            let mut kepts = kept_mut();
+            if !kepts.first.iter().any(|(f, _)| Arc::ptr_eq(f, &k)) {
+                kepts.first.push((k, copy));
+            }
+        }
+    }
+}
+
+fn asked_should_elide(tex_obj: usize, size: u64) -> bool {
+    if !ANY_ASKED_UNKNOWN.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let mut map = ASKED_STATE.write().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = map.get_mut(&tex_obj) else {
+        return false;
+    };
+    if !state.should_elide() {
+        return false;
+    }
+    drop(map);
+    let copies = ASKED_ELIDED_COPIES.fetch_add(1, Relaxed) + 1;
+    let bytes = ASKED_ELIDED_BYTES.fetch_add(size, Relaxed) + size;
+    if copies == 1 {
+        tracing::info!(
+            tex_obj,
+            elided_copies = copies,
+            elided_bytes = bytes,
+            "copyback: asked readback elision active (first elided copy after 64-copy grace)"
+        );
+    }
+    true
+}
 
 fn kept() -> std::sync::RwLockReadGuard<'static, Kepts> {
     KEPT.read().unwrap_or_else(|e| e.into_inner())
@@ -400,6 +536,7 @@ fn add(i: usize, n: u64) {
 /// `Err` says why there is none: the texture is no resource of ours,
 /// depth or multisampled, at a handle, or has no host copy or buffer.
 pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str> {
+    mark_cpu_address_known(resource);
     add(ASKED + case as usize, 1);
     if let Some(k) = kept().by_resource.get(&resource) {
         add(AGAIN, 1);
@@ -634,6 +771,13 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
 
 /// The title released `resource`: its buffer goes ([`release`]).
 pub(crate) fn forget(resource: usize) {
+    if ANY_ASKED_UNKNOWN.load(std::sync::atomic::Ordering::Acquire) {
+        let mut map = ASKED_STATE.write().unwrap_or_else(|e| e.into_inner());
+        map.remove(&resource);
+        if map.is_empty() {
+            ANY_ASKED_UNKNOWN.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
     if EVER[WATER_FALLBACKS].load(Relaxed) != 0 && kept().water.contains_key(&resource) {
         kept_mut().water.remove(&resource);
     }
@@ -705,6 +849,7 @@ pub(super) fn written(
         for run in runs {
             run.visit_wrote(|resource, copy| {
                 if let Some(k) = kepts.by_resource.get(&resource)
+                    && !asked_should_elide(resource, k.size)
                     && !work.iter().any(|super::Back(w, _, _, _)| Arc::ptr_eq(w, k))
                 {
                     work.push(super::Back(k.clone(), copy.clone(), super::UNSENT, 0));
@@ -1076,6 +1221,10 @@ pub(super) fn report(frames: f64) {
         ever[READ_LATE + 1],
         ever[READ_LATE + 4],
     );
+    let (elided_copies, elided_bytes) = asked_elided_totals();
+    tracing::debug!(
+        "  readback buffers asked-elision: elided_copies {elided_copies}, elided_bytes {elided_bytes}"
+    );
 }
 
 #[cfg(test)]
@@ -1147,5 +1296,51 @@ mod water_fallback_tests {
         assert_eq!(others, [read]);
         assert_eq!(take_first(&mut others, true, |x| (x.0, x.1, true)), [read]);
         assert!(others.is_empty());
+    }
+
+    #[test]
+    fn asked_state_waits_64_copies_then_elides_and_resets_immediately_when_known() {
+        use super::{ASKED_WARMUP_COPIES, AskedState, mark_cpu_address_known, mark_cpu_address_unknown, asked_should_elide, asked_elided_totals};
+
+        // Default (address known) never elides.
+        let mut known = AskedState::default();
+        assert!(!known.should_elide());
+        assert!(!known.elided_any);
+
+        // Unknown texture keeps copying through copy 64, elides starting at copy 65.
+        let mut st = AskedState::default();
+        st.mark_unknown();
+        for copy in 1..=ASKED_WARMUP_COPIES {
+            assert!(!st.should_elide(), "copy {copy} must stay within warmup grace");
+            assert!(!st.elided_any);
+        }
+        assert!(st.should_elide(), "copy 65 must elide");
+        assert!(st.elided_any);
+        assert!(st.should_elide(), "copy 66 must keep eliding");
+
+        // Re-marking unknown while already unknown must not restart the grace window.
+        st.mark_unknown();
+        assert!(st.should_elide());
+
+        // Knowing the CPU address clears immediately and requests a catch-up copy.
+        assert!(st.mark_known());
+        assert!(!st.unknown && !st.elided_any && st.copies_seen == 0);
+        assert!(!st.should_elide());
+        assert!(!st.mark_known(), "second known call does not re-request resync");
+
+        // End-to-end public hook + Stage 0 counters (unique synthetic object ID).
+        let tex_obj = 0xDEAD_BEEF_9401usize;
+        mark_cpu_address_unknown(0); // zero ignored
+        let (c0, b0) = asked_elided_totals();
+        mark_cpu_address_unknown(tex_obj);
+        for _ in 0..ASKED_WARMUP_COPIES {
+            assert!(!asked_should_elide(tex_obj, 4096));
+        }
+        assert!(asked_should_elide(tex_obj, 4096));
+        let (c1, b1) = asked_elided_totals();
+        assert!(c1 >= c0 + 1);
+        assert!(b1 >= b0 + 4096);
+        mark_cpu_address_known(tex_obj);
+        assert!(!asked_should_elide(tex_obj, 4096));
     }
 }

@@ -441,8 +441,9 @@ fn classify(movie: *mut Movie) -> SkipState {
         return entry.state;
     }
     let mut movies = movies();
-    let movies = movies.get_or_insert_with(HashMap::new);
-    movies
+    let movies_map = movies.get_or_insert_with(HashMap::new);
+    let mut opened_log = None;
+    let state = movies_map
         .entry(movie as usize)
         .or_insert_with(|| {
             // SAFETY: the title passes the handle the DLL opened; it points at
@@ -457,14 +458,7 @@ fn classify(movie: *mut Movie) -> SkipState {
                 !looping || mode == Mode::All as u8
             };
             let skip = m.frames > 0 && wanted;
-            tracing::info!(
-                width = m.width,
-                height = m.height,
-                frames = m.frames,
-                looping,
-                skip,
-                "Bink movie"
-            );
+            opened_log = Some((m.width, m.height, m.frames, looping, skip));
             MovieEntry {
                 state: if skip { SkipState::PendingPrime } else { SkipState::Play },
                 looping,
@@ -472,7 +466,14 @@ fn classify(movie: *mut Movie) -> SkipState {
                 next_tick: None,
             }
         })
-        .state
+        .state;
+    // Release `MOVIES` write lock before formatting/writing the newly-opened film log
+    // (`20-tequila 0cdb91ee`) so concurrent movie calls never stall on log I/O.
+    drop(movies);
+    if let Some((width, height, frames, looping, skip)) = opened_log {
+        tracing::info!(width, height, frames, looping, skip, "Bink movie");
+    }
+    state
 }
 
 fn set_movie_state(movie: *mut Movie, next: SkipState) {
@@ -992,5 +993,17 @@ mod tests {
             bad_pitch.planes[0][0].pitch = 8;
             assert!(black_fill_planes(&*m, &bad_pitch).is_none());
         }
+    }
+
+    #[test]
+    fn classify_inserts_movie_and_leaves_lock_uncontended() {
+        let mut m = movie(42, WILL_LOOP);
+        let ptr: *mut Movie = &mut *m;
+        let state1 = classify(ptr);
+        let state2 = classify(ptr);
+        assert_eq!(state1, state2);
+        // After classify returns, write lock must be immediately released.
+        let mut guard = MOVIES.try_write().expect("MOVIES lock must be released after classify");
+        assert!(guard.as_mut().unwrap().remove(&(ptr as usize)).is_some());
     }
 }
