@@ -2295,8 +2295,20 @@ pub(crate) fn probe_view_limit() {
              slots and {STAGED} staged views follow"
         );
         larp_shader::emit::set_view_title_limit(end);
-        larp_shader::emit::set_indirection_table(super::indirection::indirection_table_enabled());
-        larp_shader::emit::set_direct_sm66_bindless(crate::grc_flush::direct_manifest::sm66_capable());
+        let indirection_on = super::indirection::indirection_table_enabled();
+        let direct_sm66_on = crate::grc_flush::direct_sm66_native_predicate(
+            matches!(
+                crate::grc_flush::boot_flush_mode(),
+                crate::grc_flush::FlushMode::Native
+            ),
+            crate::grc_flush::direct_manifest::direct_sm66_bindless_env_enabled(),
+            crate::grc_flush::direct_manifest::user_data_dense_env_enabled(),
+            larp_shader::emit::direct_sm66_bindless(),
+            indirection_on,
+            crate::grc_flush::direct_manifest::sm66_capable(),
+        );
+        larp_shader::emit::set_indirection_table(indirection_on);
+        larp_shader::emit::set_direct_sm66_bindless(direct_sm66_on);
     });
 }
 

@@ -133,21 +133,18 @@ fn direct_sm66_native_enabled_slow() -> bool {
     let direct_env = direct_manifest::direct_sm66_bindless_env_enabled();
     let dense_env = direct_manifest::user_data_dense_env_enabled();
     let shader_direct = larp_shader::emit::direct_sm66_bindless();
-    let indirection_on = crate::descriptor::indirection::indirection_table_enabled();
-    let sm66_known = if boot_native && direct_env && dense_env && shader_direct && !indirection_on {
-        direct_manifest::sm66_capability_known()
-    } else {
-        None
-    };
+    let indirection_env_on = crate::descriptor::indirection::indirection_table_env_enabled();
+    let sm66_known = direct_manifest::sm66_capability_known();
     let next = eval_direct_sm66_native_gate(
         boot_native,
         direct_env,
         dense_env,
         shader_direct,
-        indirection_on,
+        indirection_env_on,
         sm66_known,
     );
     if next != NATIVE_GATE_UNINIT {
+        let indirection_on = crate::descriptor::indirection::indirection_table_enabled();
         static LOG_ONCE: std::sync::Once = std::sync::Once::new();
         LOG_ONCE.call_once(|| {
             tracing::info!(
@@ -157,8 +154,9 @@ fn direct_sm66_native_enabled_slow() -> bool {
                 direct_env,
                 dense_env,
                 shader_direct,
+                indirection_env_on,
                 indirection_on,
-                sm66_capable = sm66_known.unwrap_or(false),
+                sm66_capable = ?sm66_known,
                 "grc_flush: resolved direct SM 6.6 native bypass gate (no half-bypass)"
             );
         });
@@ -180,7 +178,7 @@ pub fn step_b_env_enabled() -> bool {
         && direct_manifest::direct_sm66_bindless_env_enabled()
         && direct_manifest::user_data_dense_env_enabled()
         && larp_shader::emit::direct_sm66_bindless()
-        && !crate::descriptor::indirection::indirection_table_enabled()
+        && !crate::descriptor::indirection::indirection_table_env_enabled()
 }
 
 /// Returns `true` iff all Step B switches are active, shaders actually emit
@@ -2992,6 +2990,85 @@ mod tests {
         assert!(!eval_native_bypass_active(true, true, 10));
         assert!(!eval_native_bypass_active(true, false, 0));
         assert!(eval_native_bypass_active(true, false, 1));
+
+        // Cross-check `BNT-061` lockstep between `grc_flush` and `descriptor::indirection`:
+        // (a) `LARP_VERIFY_FLUSH=1` + `LARP_INDIRECTION_TABLE=0` + `LARP_DIRECT_SM66_BINDLESS=1`
+        // keeps `indirection_enabled = true` and `NATIVE_GATE_OFF` (zero half-bypass).
+        let verify_act = resolve_step_b_activation(Some("1"), None, Some("1"), None, true);
+        let verify_boot_native = matches!(verify_act.flush_mode, FlushMode::Native);
+        assert!(!verify_boot_native);
+        assert_eq!(
+            crate::descriptor::indirection::eval_indirection_table_enabled(
+                false,
+                verify_boot_native,
+                verify_act.direct_sm66_bindless,
+                verify_act.user_data_dense,
+                true,
+                Some(true),
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            eval_direct_sm66_native_gate(
+                verify_boot_native,
+                verify_act.direct_sm66_bindless,
+                verify_act.user_data_dense,
+                true,
+                false,
+                Some(true),
+            ),
+            NATIVE_GATE_OFF
+        );
+        // (b) `FlushMode::Native` + all SM 6.6 flags + `sm66_capable=true` allows disabling
+        // indirection AND enables `NATIVE_GATE_ON`.
+        let native_act = resolve_step_b_activation(None, None, Some("1"), Some("1"), true);
+        let native_boot_native = matches!(native_act.flush_mode, FlushMode::Native);
+        assert!(native_boot_native);
+        assert_eq!(
+            crate::descriptor::indirection::eval_indirection_table_enabled(
+                false,
+                native_boot_native,
+                native_act.direct_sm66_bindless,
+                native_act.user_data_dense,
+                true,
+                Some(true),
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            eval_direct_sm66_native_gate(
+                native_boot_native,
+                native_act.direct_sm66_bindless,
+                native_act.user_data_dense,
+                true,
+                false,
+                Some(true),
+            ),
+            NATIVE_GATE_ON
+        );
+        // (c) `sm66_capable=false` forces `indirection_enabled = true` and `NATIVE_GATE_OFF`.
+        assert_eq!(
+            crate::descriptor::indirection::eval_indirection_table_enabled(
+                false,
+                native_boot_native,
+                native_act.direct_sm66_bindless,
+                native_act.user_data_dense,
+                true,
+                Some(false),
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            eval_direct_sm66_native_gate(
+                native_boot_native,
+                native_act.direct_sm66_bindless,
+                native_act.user_data_dense,
+                true,
+                false,
+                Some(false),
+            ),
+            NATIVE_GATE_OFF
+        );
 
         // Verify live default-env entry points do 0 manifest lookups and 0 hash churn.
         let mut fake_ctx = vec![0u8; 0x48000];

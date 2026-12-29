@@ -24,12 +24,23 @@ const FREE_EMPTY: u32 = u32::MAX;
 /// Number of cache-line-padded freelist shards (`virt & 15`).
 const FREELIST_SHARDS: usize = 16;
 
-/// `LARP_INDIRECTION_TABLE` (default ON since Wave C `V4-C3`; set `0`/`off` to
-/// fall back to direct `ResourceDescriptorHeap[virt]` indexing). Eliminates the
-/// 474,562 truncated NVIDIA slots above `PORTABLE_VIEWS` while saving ~354 MiB
-/// VRAM and ~568 MB private commit.
+/// Parses `LARP_INDIRECTION_TABLE` env only (`0`/`off`/`false`/`no` requests
+/// disabling; default ON since Wave C `V4-C3`).
+#[inline]
+fn parse_indirection_table_env(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| {
+        let v = v.trim();
+        v.eq_ignore_ascii_case("0")
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+    })
+}
+
+/// Env-only `LARP_INDIRECTION_TABLE` switch (safe before `D3D12CreateDevice`,
+/// zero dependency on `grc_flush` or `hostcaps` to avoid circular init).
 #[inline(always)]
-pub(crate) fn indirection_table_enabled() -> bool {
+pub(crate) fn indirection_table_env_enabled() -> bool {
     static STATE: AtomicU8 = AtomicU8::new(0);
     let s = STATE.load(Ordering::Relaxed);
     if s != 0 {
@@ -39,21 +50,125 @@ pub(crate) fn indirection_table_enabled() -> bool {
     fn init() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            let on = !std::env::var("LARP_INDIRECTION_TABLE").is_ok_and(|v| {
-                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-            });
-            if on {
-                tracing::info!(
-                    virtual_max = VIRTUAL_VIEWS_MAX,
-                    "views: 4.75 MiB IndirectionTable enabled (default ON; LARP_INDIRECTION_TABLE=0 disables)"
-                );
-            }
-            on
+            parse_indirection_table_env(std::env::var("LARP_INDIRECTION_TABLE").ok().as_deref())
         })
     }
     let on = init();
     STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
     on
+}
+
+/// Pure lockstep predicate preventing half-bypass `0x887A0006` TDRs (`BNT-061`).
+/// `LARP_INDIRECTION_TABLE=0` may disable [`IndirectionTable`] ONLY when
+/// [`crate::grc_flush::direct_sm66_native_predicate`] holds on SM 6.6 + Binding
+/// Tier 3 hardware. Returns `None` while SM 6.6 capability is unknown (`None`)
+/// and all static gates are armed so callers fail closed (`true`) without
+/// prematurely latching `false` or blocking `grc_flush` boot evaluation.
+#[inline(always)]
+pub(crate) const fn eval_indirection_table_enabled(
+    env_enabled: bool,
+    boot_native: bool,
+    direct_env: bool,
+    dense_env: bool,
+    shader_direct: bool,
+    sm66_known: Option<bool>,
+) -> Option<bool> {
+    match sm66_known {
+        Some(sm66) => Some(!crate::grc_flush::direct_sm66_native_predicate(
+            boot_native,
+            direct_env,
+            dense_env,
+            shader_direct,
+            env_enabled,
+            sm66,
+        )),
+        None if env_enabled || !(boot_native && direct_env && dense_env && shader_direct) => {
+            Some(true)
+        }
+        None => None,
+    }
+}
+
+/// `LARP_INDIRECTION_TABLE` (default ON since Wave C `V4-C3`; set `0`/`off` to
+/// disable ONLY when paired with full SM 6.6 direct bindless + native
+/// `grcContext::Flush` on SM 6.6 + Binding Tier 3 hardware). Eliminates the
+/// 474,562 truncated NVIDIA slots above `PORTABLE_VIEWS` while saving ~354 MiB
+/// VRAM and ~568 MB private commit, and prevents half-bypass `0x887A0006` TDRs (`BNT-061`).
+#[inline(always)]
+pub(crate) fn indirection_table_enabled() -> bool {
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    fn resolve() -> Option<bool> {
+        let env_enabled = indirection_table_env_enabled();
+        if env_enabled {
+            static LOG_DEFAULT: std::sync::Once = std::sync::Once::new();
+            LOG_DEFAULT.call_once(|| {
+                tracing::info!(
+                    virtual_max = VIRTUAL_VIEWS_MAX,
+                    "views: 4.75 MiB IndirectionTable enabled (default ON; LARP_INDIRECTION_TABLE=0 disables only with paired SM 6.6 native bypass)"
+                );
+            });
+            return Some(true);
+        }
+        let boot_native = matches!(
+            crate::grc_flush::boot_flush_mode(),
+            crate::grc_flush::FlushMode::Native
+        );
+        let direct_env = crate::grc_flush::direct_manifest::direct_sm66_bindless_env_enabled();
+        let dense_env = crate::grc_flush::direct_manifest::user_data_dense_env_enabled();
+        let shader_direct = larp_shader::emit::direct_sm66_bindless();
+        let sm66_known = crate::grc_flush::direct_manifest::sm66_capability_known();
+        let resolved = eval_indirection_table_enabled(
+            env_enabled,
+            boot_native,
+            direct_env,
+            dense_env,
+            shader_direct,
+            sm66_known,
+        );
+        if let Some(on) = resolved {
+            static LOG_ONCE: std::sync::Once = std::sync::Once::new();
+            LOG_ONCE.call_once(|| {
+                if on {
+                    tracing::warn!(
+                        virtual_max = VIRTUAL_VIEWS_MAX,
+                        boot_native,
+                        direct_env,
+                        dense_env,
+                        shader_direct,
+                        sm66_capable = ?sm66_known,
+                        "views: overriding LARP_INDIRECTION_TABLE=0 back ON (paired SM 6.6 native bypass inactive; prevents half-bypass TDR)"
+                    );
+                } else {
+                    tracing::info!(
+                        boot_native,
+                        direct_env,
+                        dense_env,
+                        shader_direct,
+                        sm66_capable = ?sm66_known,
+                        "views: IndirectionTable disabled for paired SM 6.6 native bypass"
+                    );
+                }
+            });
+        }
+        resolved
+    }
+    match resolve() {
+        Some(on) => {
+            // Keep the process-global latch clean under `#[cfg(test)]` where
+            // `TEST_DIRECT_SM66_BINDLESS` is a per-thread override.
+            #[cfg(not(test))]
+            STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+        // Fail closed (keep indirection ON) while SM 6.6 capability is unknown,
+        // without latching `STATE` so device init can still disable it cleanly.
+        None => true,
+    }
 }
 
 #[repr(align(64))]
@@ -1309,5 +1424,58 @@ mod tests {
         assert_eq!(backing_heap_name(true, false), "NVAPI CVV");
         assert_eq!(backing_heap_name(false, true), "UPLOAD (system-RAM fallback)");
         assert_eq!(backing_heap_name(false, false), "UPLOAD (system-RAM fallback)");
+    }
+
+    #[test]
+    fn indirection_gate_blocks_half_bypass_and_allows_paired_sm66_native() {
+        assert!(parse_indirection_table_env(None));
+        assert!(parse_indirection_table_env(Some("1")));
+        assert!(!parse_indirection_table_env(Some("0")));
+        assert!(!parse_indirection_table_env(Some(" OFF ")));
+        assert!(!parse_indirection_table_env(Some("false")));
+        assert!(!parse_indirection_table_env(Some("No")));
+
+        // (a) `LARP_VERIFY_FLUSH=1` (`boot_native=false`) + `LARP_INDIRECTION_TABLE=0`
+        // + `LARP_DIRECT_SM66_BINDLESS=1` forces `indirection_enabled = true`.
+        assert_eq!(
+            eval_indirection_table_enabled(false, false, true, true, true, Some(true)),
+            Some(true)
+        );
+        assert_eq!(
+            eval_indirection_table_enabled(false, false, true, true, true, None),
+            Some(true)
+        );
+        // Any missing paired SM 6.6 gate keeps indirection ON.
+        assert_eq!(
+            eval_indirection_table_enabled(false, true, false, true, true, Some(true)),
+            Some(true)
+        );
+        assert_eq!(
+            eval_indirection_table_enabled(false, true, true, false, true, Some(true)),
+            Some(true)
+        );
+        assert_eq!(
+            eval_indirection_table_enabled(false, true, true, true, false, Some(true)),
+            Some(true)
+        );
+        assert_eq!(
+            eval_indirection_table_enabled(true, true, true, true, true, Some(true)),
+            Some(true)
+        );
+        // Unknown SM 6.6 capability with all static gates armed stays undecided (`None`).
+        assert_eq!(
+            eval_indirection_table_enabled(false, true, true, true, true, None),
+            None
+        );
+        // (b) `FlushMode::Native` + all SM 6.6 flags + `sm66_capable=true` allows disabling.
+        assert_eq!(
+            eval_indirection_table_enabled(false, true, true, true, true, Some(true)),
+            Some(false)
+        );
+        // (c) `sm66_capable=false` forces `indirection_enabled = true`.
+        assert_eq!(
+            eval_indirection_table_enabled(false, true, true, true, true, Some(false)),
+            Some(true)
+        );
     }
 }
