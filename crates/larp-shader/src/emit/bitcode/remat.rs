@@ -30,7 +30,6 @@
 //! each copied `and` / `or` the other one (the must-fail control of the device
 //! differential).
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::opt::{Effect, FxHashSet};
@@ -117,7 +116,38 @@ impl Module {
                 home[i as usize] = b;
             }
         }
-        let mut reads: Vec<Vec<At>> = vec![Vec::new(); n];
+        let mut read_counts = vec![0u32; n];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.phis {
+                if let Op::Phi(inc) = &self.insts[i as usize].op {
+                    for &(v, _) in inc {
+                        if let V::Inst(x) = v {
+                            read_counts[x as usize] += 1;
+                        }
+                    }
+                }
+            }
+            for &i in &blk.body {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(x) = v {
+                        read_counts[x as usize] += 1;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(x), ..)) = blk.term {
+                read_counts[x as usize] += 1;
+            }
+        }
+        let mut read_off = vec![0u32; n + 1];
+        for i in 0..n {
+            read_off[i + 1] = read_off[i] + read_counts[i];
+        }
+        let total_reads = read_off[n] as usize;
+        let mut reads = vec![At { block: 0, pos: 0 }; total_reads];
+        let mut cursor = read_off[..n].to_vec();
         for (b, blk) in self.blocks.iter().enumerate() {
             if !reached[b] {
                 continue;
@@ -126,7 +156,9 @@ impl Module {
                 if let Op::Phi(inc) = &self.insts[i as usize].op {
                     for &(v, p) in inc {
                         if let V::Inst(x) = v {
-                            reads[x as usize].push(At { block: p, pos: self.blocks[p].body.len() });
+                            let idx = cursor[x as usize] as usize;
+                            reads[idx] = At { block: p, pos: self.blocks[p].body.len() };
+                            cursor[x as usize] += 1;
                         }
                     }
                 }
@@ -134,25 +166,54 @@ impl Module {
             for (pos, &i) in blk.body.iter().enumerate() {
                 for_each_operand(&self.insts[i as usize].op, |v| {
                     if let V::Inst(x) = v {
-                        reads[x as usize].push(At { block: b, pos });
+                        let idx = cursor[x as usize] as usize;
+                        reads[idx] = At { block: b, pos };
+                        cursor[x as usize] += 1;
                     }
                 });
             }
             if let Some(Term::CondBr(V::Inst(x), ..)) = blk.term {
-                reads[x as usize].push(At { block: b, pos: blk.body.len() });
+                let idx = cursor[x as usize] as usize;
+                reads[idx] = At { block: b, pos: blk.body.len() };
+                cursor[x as usize] += 1;
             }
         }
+        let reads_of = |x: u32| -> &[At] {
+            let s = read_off[x as usize] as usize;
+            let e = read_off[x as usize + 1] as usize;
+            &reads[s..e]
+        };
         // Blocks each value is read in (live there anyway).
-        let read_in = |x: u32, b: usize| reads[x as usize].iter().any(|a| a.block == b);
+        let read_in = |x: u32, b: usize| reads_of(x).iter().any(|a| a.block == b);
         // Copies to make: (block, position, new instruction), and the copy of each
         // (block, original).
-        let mut copies: HashMap<(usize, u32), u32> = HashMap::new();
+        let mut copies: FxHashMap<(usize, u32), u32> = FxHashMap::default();
         let mut inserts: Vec<(usize, usize, u32)> = Vec::new();
         let mut new_insts: Vec<Inst> = Vec::new();
         let candidates: Vec<u32> = (0..n as u32)
             .filter(|&i| home[i as usize] != usize::MAX && self.remat_form(i, forms))
-            .filter(|&i| reads[i as usize].iter().any(|a| a.block != home[i as usize]))
+            .filter(|&i| reads_of(i).iter().any(|a| a.block != home[i as usize]))
             .collect();
+        // Zero-alloc inline operand buffer for rematerialized ops (`remat_form` has <= 3 operands).
+        #[inline]
+        fn collect_ops(op: &Op, buf: &mut [V; 4]) -> (usize, Option<Vec<V>>) {
+            let mut count = 0usize;
+            let mut overflow: Option<Vec<V>> = None;
+            for_each_operand(op, |v| {
+                if let Some(vec) = &mut overflow {
+                    vec.push(v);
+                } else if count < 4 {
+                    buf[count] = v;
+                } else {
+                    let mut vec = Vec::with_capacity(8);
+                    vec.extend_from_slice(&buf[..4]);
+                    vec.push(v);
+                    overflow = Some(vec);
+                }
+                count += 1;
+            });
+            (count, overflow)
+        }
         // The value of `x` for a copy made in block `b` at `pos`, copying `x` too when it is
         // of a form; None when it is not live there and cannot be copied.
         #[allow(clippy::too_many_arguments)]
@@ -165,7 +226,7 @@ impl Module {
             depth: u32,
             home: &[usize],
             read_in: &dyn Fn(u32, usize) -> bool,
-            copies: &mut HashMap<(usize, u32), u32>,
+            copies: &mut FxHashMap<(usize, u32), u32>,
             inserts: &mut Vec<(usize, usize, u32)>,
             new_insts: &mut Vec<Inst>,
             plant: bool,
@@ -183,24 +244,26 @@ impl Module {
                 return None;
             }
             let mut op = m.insts[i as usize].op.clone();
-            let mut ok = true;
-            let mut operands = Vec::new();
-            for_each_operand(&op, |v| operands.push(v));
-            let mut mapped = Vec::with_capacity(operands.len());
-            for v in operands {
-                match value_in(m, forms, v, b, pos, depth - 1, home, read_in, copies, inserts, new_insts, plant) {
-                    Some(w) => mapped.push(w),
-                    None => {
-                        ok = false;
-                        break;
-                    }
+            let mut raw = [V::Const(0); 4];
+            let (count, overflow) = collect_ops(&op, &mut raw);
+            let mut mapped_inline = [V::Const(0); 4];
+            let mut mapped_heap = overflow.as_ref().map(|v| Vec::with_capacity(v.len()));
+            let src_slice: &[V] = overflow.as_deref().unwrap_or(&raw[..count]);
+            for (idx, &v) in src_slice.iter().enumerate() {
+                let w = value_in(m, forms, v, b, pos, depth - 1, home, read_in, copies, inserts, new_insts, plant)?;
+                if let Some(vec) = &mut mapped_heap {
+                    vec.push(w);
+                } else {
+                    mapped_inline[idx] = w;
                 }
             }
-            if !ok {
-                return None;
-            }
-            let mut it = mapped.into_iter();
-            super::opt::map_operands(&mut op, |_| it.next().expect("one value an operand"));
+            let mapped_slice: &[V] = mapped_heap.as_deref().unwrap_or(&mapped_inline[..count]);
+            let mut idx = 0usize;
+            super::opt::map_operands(&mut op, |_| {
+                let w = mapped_slice[idx];
+                idx += 1;
+                w
+            });
             // (the plant flips top-level copies only: see below)
             let _ = plant;
             let id = (m.insts.len() + new_insts.len()) as u32;
@@ -214,7 +277,7 @@ impl Module {
         for &i in &candidates {
             done.seen += 1;
             let mut blocks: Vec<(usize, usize)> = Vec::new();
-            for a in &reads[i as usize] {
+            for a in reads_of(i) {
                 if a.block == home[i as usize] {
                     continue;
                 }
@@ -229,22 +292,27 @@ impl Module {
                     continue;
                 }
                 // The operands: live in `b`, or copied there.
-                let mut operands = Vec::new();
-                for_each_operand(&self.insts[i as usize].op, |v| operands.push(v));
+                let mut raw = [V::Const(0); 4];
+                let (count, overflow) = collect_ops(&self.insts[i as usize].op, &mut raw);
+                let src_slice: &[V] = overflow.as_deref().unwrap_or(&raw[..count]);
                 let mark = (inserts.len(), new_insts.len());
-                let mut mapped = Vec::new();
-                for v in operands {
+                let mut mapped_inline = [V::Const(0); 4];
+                let mut mapped_heap = overflow.as_ref().map(|v| Vec::with_capacity(v.len()));
+                let mut mapped_len = 0usize;
+                for (idx, &v) in src_slice.iter().enumerate() {
                     match value_in(self, forms, v, b, pos, DEPTH, &home, &read_in, &mut copies, &mut inserts, &mut new_insts, plant) {
-                        Some(w) => mapped.push(w),
+                        Some(w) => {
+                            if let Some(vec) = &mut mapped_heap {
+                                vec.push(w);
+                            } else {
+                                mapped_inline[idx] = w;
+                            }
+                            mapped_len += 1;
+                        }
                         None => break,
                     }
                 }
-                let complete = {
-                    let mut count = 0;
-                    for_each_operand(&self.insts[i as usize].op, |_| count += 1);
-                    mapped.len() == count
-                };
-                if !complete {
+                if mapped_len != count {
                     // Undo the operand copies this attempt made (they would be unread).
                     for (_, _, id) in inserts.drain(mark.0..) {
                         copies.retain(|_, c| *c != id);
@@ -254,8 +322,13 @@ impl Module {
                     continue;
                 }
                 let mut op = self.insts[i as usize].op.clone();
-                let mut it = mapped.into_iter();
-                super::opt::map_operands(&mut op, |_| it.next().expect("one value an operand"));
+                let mapped_slice: &[V] = mapped_heap.as_deref().unwrap_or(&mapped_inline[..count]);
+                let mut idx = 0usize;
+                super::opt::map_operands(&mut op, |_| {
+                    let w = mapped_slice[idx];
+                    idx += 1;
+                    w
+                });
                 // The plant (tests only) makes a copy wrong only where the block reads it as data:
                 // a flipped compare the block branches on can turn a loop's exit into no exit and
                 // hang the card instead of showing a difference.
@@ -284,11 +357,15 @@ impl Module {
         self.insts.extend(new_insts);
         // Reads in each block take the block's copy (body, terminator, and phis of the
         // successors reading from it).
-        let mut by_block: HashMap<usize, HashMap<u32, u32>> = HashMap::new();
+        let mut by_block: FxHashMap<usize, FxHashMap<u32, u32>> = FxHashMap::default();
         for (i, b, c) in retarget {
             by_block.entry(b).or_default().insert(i, c);
         }
-        for (&b, map) in &by_block {
+        // Keep deterministic block iteration order for byte-identical DXIL.
+        let mut sorted_blocks: Vec<usize> = by_block.keys().copied().collect();
+        sorted_blocks.sort_unstable();
+        for b in sorted_blocks {
+            let map = &by_block[&b];
             let body = self.blocks[b].body.clone();
             for &u in &body {
                 if map.values().any(|&c| c == u) {
@@ -325,11 +402,14 @@ impl Module {
         // (an operand's copy before its reader's). Every operand of a copy is made in a
         // block that dominates the reading one (it dominates the original, which dominates
         // the read) or is an earlier copy, so each is defined before it is read.
-        let mut per_block: HashMap<usize, Vec<(usize, u32)>> = HashMap::new();
+        let mut per_block: FxHashMap<usize, Vec<(usize, u32)>> = FxHashMap::default();
         for (b, pos, id) in inserts {
             per_block.entry(b).or_default().push((pos, id));
         }
-        for (b, mut list) in per_block {
+        let mut sorted_insert_blocks: Vec<usize> = per_block.keys().copied().collect();
+        sorted_insert_blocks.sort_unstable();
+        for b in sorted_insert_blocks {
+            let mut list = per_block.remove(&b).expect("block present");
             list.sort_by_key(|&(pos, _)| pos); // stable: creation order within a position
             let old = std::mem::take(&mut self.blocks[b].body);
             let mut body = Vec::with_capacity(old.len() + list.len());

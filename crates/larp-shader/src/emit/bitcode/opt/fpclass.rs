@@ -1484,6 +1484,60 @@ impl Module {
         let sensitive = self.compute_zero_sign_sensitive(&funcs);
         let tree = self.dominator_tree();
         let n = self.insts.len();
+        // Flat CSR index of whether every reached use of an instruction floors NaN -> >= +0.0
+        // (`FMax(x, k >= +0.0)` or `Saturate(x)`), for `A-40` floored-reader legacy_mul collapse.
+        let mut use_count = vec![0u32; n];
+        let mut floored_count = vec![0u32; n];
+        let is_floor_use = |inst_id: u32, operand: V| -> bool {
+            let Op::Call(fn_id, ref args) = self.insts[inst_id as usize].op else {
+                return false;
+            };
+            match funcs[fn_id as usize] {
+                FloatFn::Unary => {
+                    args.len() == 2
+                        && self.int_k(args[0]) == Some((32, 7)) // Saturate
+                        && args[1] == operand
+                }
+                FloatFn::Binary => {
+                    if args.len() != 3 || self.int_k(args[0]) != Some((32, 35)) {
+                        return false;
+                    }
+                    let ok_floor = |k: V| {
+                        self.float_k(k)
+                            .is_some_and(|v| v.to_bits() == 0 || (v.is_finite() && v > 0.0))
+                    };
+                    (args[1] == operand && ok_floor(args[2]))
+                        || (args[2] == operand && ok_floor(args[1]))
+                }
+                _ => false,
+            }
+        };
+        for &b in &tree.order {
+            for &p in &self.blocks[b].phis {
+                for_each_operand(&self.insts[p as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        use_count[u as usize] = use_count[u as usize].saturating_add(1);
+                    }
+                });
+            }
+            for &id in &self.blocks[b].body {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        use_count[u as usize] = use_count[u as usize].saturating_add(1);
+                        if is_floor_use(id, v) {
+                            floored_count[u as usize] = floored_count[u as usize].saturating_add(1);
+                        }
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(u), ..)) = self.blocks[b].term {
+                use_count[u as usize] = use_count[u as usize].saturating_add(1);
+            }
+        }
+        let all_users_floor = |id: u32| -> bool {
+            let uc = use_count[id as usize];
+            uc > 0 && uc == floored_count[id as usize]
+        };
         let mut infos: Vec<Option<FpInfo>> = vec![None; n];
         let mut repl: Vec<Option<V>> = vec![None; n];
         let mut changed = false;
@@ -1516,13 +1570,25 @@ impl Module {
                                 }
                             }
                         }
+                        None if !sensitive[i as usize]
+                            && (ca | cb) & fpc::DEN == 0
+                            && all_users_floor(i) =>
+                        {
+                            repl[i as usize] = Some(m);
+                            changed = true;
+                            continue;
+                        }
                         None => {}
                     }
                 }
                 // 2. 1-operand legacy multiply (left after M3 or lowered with 1 guard).
                 else if let Some((m, x, y)) = self.legacy_mul_single_parts(i) {
                     let (cx, cy) = (self.fp_info(&infos, x).class, self.fp_info(&infos, y).class);
-                    if legacy_mul_single_plain(cx, cy, sensitive[i as usize]) {
+                    if legacy_mul_single_plain(cx, cy, sensitive[i as usize])
+                        || (!sensitive[i as usize]
+                            && (cx | cy) & fpc::DEN == 0
+                            && all_users_floor(i))
+                    {
                         repl[i as usize] = Some(m);
                         changed = true;
                         continue;
@@ -1572,21 +1638,55 @@ impl Module {
                         continue;
                     }
                 }
-                // 7. `fcmp oeq x, 0.0` where `x` is strictly `NONZERO`.
-                else if let Op::Cmp(pred::OEQ, a, b) = self.insts[i as usize].op {
-                    let non_zero = if self.float_k(b).map(f32::to_bits) == Some(0) {
+                // 7. `fcmp oeq/one x, ±0.0`: impossible zero test or `select(c, nz_norm, ±0.0)`
+                //    collapse (`A-40`: `select(c, nz, 0.0) == 0.0 -> !c`).
+                else if let Op::Cmp(p @ (pred::OEQ | pred::ONE), a, b) = self.insts[i as usize].op {
+                    let is_any_zero = |x: V| self.float_k(x).is_some_and(|k| k == 0.0);
+                    let tested = if is_any_zero(b) {
                         Some(a)
-                    } else if self.float_k(a).map(f32::to_bits) == Some(0) {
+                    } else if is_any_zero(a) {
                         Some(b)
                     } else {
                         None
                     };
-                    if let Some(v) = non_zero
-                        && self.fp_info(&infos, v).class & !fpc::NONZERO == 0
-                    {
-                        repl[i as usize] = Some(self.bool(false));
-                        changed = true;
-                        continue;
+                    if let Some(v) = tested {
+                        let vc = self.fp_info(&infos, v).class;
+                        if p == pred::OEQ && vc & !fpc::NONZERO == 0 {
+                            repl[i as usize] = Some(self.bool(false));
+                            changed = true;
+                            continue;
+                        }
+                        if let V::Inst(si) = v
+                            && let Op::Select(c, t, f) = self.insts[si as usize].op
+                        {
+                            let allow_mask = if p == pred::OEQ {
+                                fpc::NONZERO
+                            } else {
+                                fpc::NONZERO & !fpc::NAN
+                            };
+                            let nz = |x: V| self.fp_info(&infos, x).class & !allow_mask == 0;
+                            if nz(t) && is_any_zero(f) {
+                                if p == pred::OEQ {
+                                    let t_k = self.bool(true);
+                                    self.insts[i as usize].op = Op::Bin(Bin::Xor, c, t_k);
+                                    changed = true;
+                                } else {
+                                    repl[i as usize] = Some(c);
+                                    changed = true;
+                                    continue;
+                                }
+                            } else if is_any_zero(t) && nz(f) {
+                                if p == pred::OEQ {
+                                    repl[i as usize] = Some(c);
+                                    changed = true;
+                                    continue;
+                                } else {
+                                    let t_k = self.bool(true);
+                                    self.insts[i as usize].op = Op::Bin(Bin::Xor, c, t_k);
+                                    changed = true;
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -2107,6 +2207,77 @@ mod fpclass_tests {
         if let Ok(p) = std::env::var("LOADS_AUDIT_OUT") {
             let lines: Vec<String> = rows.iter().map(|(h, s, ok)| format!("{h} {s:?} {ok}")).collect();
             std::fs::write(p, lines.join("\n")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a40_floored_reader_and_select_zero_test_simplify() {
+        use crate::emit::shader::Shader;
+
+        // 1. Floored-reader legacy_mul collapse when operands have no denorms and user is Saturate.
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let (f32t, i32t, voidt) = (s.t.f32, s.t.i32, s.t.void);
+            let z_f = s.m.f32(0.0f32.to_bits());
+            let srv = s.root_srv_handle(0);
+            let (k0, undef, mask, align) = (s.m.i32(0), s.m.undef(i32t), s.m.i8(3), s.m.i32(4));
+            let res_ty = s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+            let ld = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ty, 139, &[srv, k0, undef, mask, align]);
+            let raw_a = s.m.extract(b, ld, 0);
+            let raw_b = s.m.extract(b, ld, 1);
+            // `a` is `PZERO | PNORM | NNORM` (NO_DEN) and `b_val` is `PZERO | PINF` (NO_DEN).
+            // `legacy_mul_rewrite_ex` returns `None`, so only the floored `Saturate` rule drops `leg`.
+            let a = s.m.cast(b, Cast::SiToFp, raw_a, f32t);
+            let cond = s.m.cmp(b, pred::NE, raw_b, k0);
+            let inf_f = s.m.f32(f32::INFINITY.to_bits());
+            let b_val = s.m.select(b, cond, inf_f, z_f);
+            let za = s.m.cmp(b, pred::OEQ, a, z_f);
+            let zb = s.m.cmp(b, pred::OEQ, b_val, z_f);
+            let z = s.m.bin(b, Bin::Or, za, zb);
+            let prod = s.m.bin(b, Bin::Mul, a, b_val);
+            let leg = s.m.select(b, z, z_f, prod);
+            let sat = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[leg]);
+            let bits = s.m.cast(b, Cast::Bitcast, sat, i32t);
+            let uav = s.root_uav_handle(0);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[uav, k0, undef, bits, bits, bits, bits, mask, align]);
+            s.m.terminate(b, Term::Ret);
+            let V::Inst(leg_id) = leg else { unreachable!() };
+            assert!(s.m.fold_fp_classes());
+            assert!(s.m.verify().is_ok());
+            assert!(
+                !s.m.blocks[b].body.contains(&leg_id),
+                "floored Saturate consumer must eliminate NO_DEN legacy_mul guard"
+            );
+        }
+
+        // 2. `fcmp oeq(select(c, nz_norm, ±0.0), 0.0) -> xor(c, true)` and `one -> c`.
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let (f32t, i32t, voidt) = (s.t.f32, s.t.i32, s.t.void);
+            let z_f = s.m.f32(0.0f32.to_bits());
+            let one_f = s.m.f32(1.0f32.to_bits());
+            let srv = s.root_srv_handle(0);
+            let (k0, undef, mask, align) = (s.m.i32(0), s.m.undef(i32t), s.m.i8(1), s.m.i32(4));
+            let res_ty = s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+            let ld = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ty, 139, &[srv, k0, undef, mask, align]);
+            let x = s.m.extract(b, ld, 0);
+            let cond = s.m.cmp(b, pred::NE, x, k0);
+            let sel = s.m.select(b, cond, one_f, z_f);
+            let eq0 = s.m.cmp(b, pred::OEQ, sel, z_f);
+            let ne0 = s.m.cmp(b, pred::ONE, sel, z_f);
+            let eq_i = s.m.cast(b, Cast::ZExt, eq0, i32t);
+            let ne_i = s.m.cast(b, Cast::ZExt, ne0, i32t);
+            let uav = s.root_uav_handle(0);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[uav, k0, undef, eq_i, ne_i, eq_i, ne_i, mask, align]);
+            s.m.terminate(b, Term::Ret);
+            let V::Inst(eq_id) = eq0 else { unreachable!() };
+            let V::Inst(ne_id) = ne0 else { unreachable!() };
+            assert!(s.m.fold_fp_classes());
+            assert!(s.m.verify().is_ok());
+            assert!(matches!(s.m.insts[eq_id as usize].op, Op::Bin(Bin::Xor, c, _) if c == cond));
+            assert!(!s.m.blocks[b].body.contains(&ne_id));
         }
     }
 }

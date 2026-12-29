@@ -9,6 +9,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
+pub(crate) mod bary_compact;
 pub(crate) mod bases;
 mod d2;
 mod dag_collapse;
@@ -22,6 +23,7 @@ mod legacy;
 mod loops;
 mod mesh_fold;
 pub(crate) mod mesh_once;
+pub(crate) mod one_row;
 pub mod opt;
 pub(crate) mod pack;
 mod pairs;

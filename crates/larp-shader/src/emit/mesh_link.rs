@@ -182,7 +182,11 @@ fn inspect_pixel_consumer(dxil: &[u8]) -> Result<(Vec<SigElement>, bool), Shader
         None if in_count == 0 => Vec::new(),
         None => return Err(ShaderError::Malformed("missing pixel ISG1")),
     };
-    let _ = mesh_stage_compact::scan_pixel_bary_usage(dxil, &mut inputs);
+    if super::bitcode::bary_compact::pixel_uses_barycentrics(dxil) {
+        let _ = super::bitcode::bary_compact::scan_pixel_bary_usage_ex(dxil, &mut inputs);
+    } else {
+        let _ = mesh_stage_compact::scan_pixel_bary_usage(dxil, &mut inputs);
+    }
     inputs.retain(|e| is_unknown_dynamic(e) || mesh_stage_compact::is_live_pixel_input(e));
     let outputs = match c.part(FourCC::OSG1) {
         Some(_) => fields(&c, FourCC::OSG1)?,
@@ -236,6 +240,15 @@ pub fn mesh(source: &[u8], pixel: Option<&[u8]>) -> Result<HostShader, ShaderErr
 /// atomically across BOTH containers (failing closed to originals on refusal).
 pub fn link_pair(mesh_source: &[u8], pixel_dxil: &[u8]) -> Result<(HostShader, Vec<u8>), ShaderError> {
     let mut ms = mesh(mesh_source, Some(pixel_dxil))?;
+    if super::bitcode::bary_compact::pixel_uses_barycentrics(pixel_dxil) {
+        return match super::bitcode::bary_compact::compact_bary_pair_dxil(&ms.dxil, pixel_dxil) {
+            Ok((new_ms, new_ps, _)) => {
+                ms.dxil = new_ms;
+                Ok((ms, new_ps))
+            }
+            Err(_) => Ok((ms, pixel_dxil.to_vec())),
+        };
+    }
     match mesh_stage_compact::compact_pair_dxil(&ms.dxil, Some(pixel_dxil)) {
         Ok((new_ms, Some(new_ps), _)) => {
             ms.dxil = new_ms;

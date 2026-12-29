@@ -58,6 +58,7 @@ mod bounded_loops;
 mod cbv_remat;
 mod closing_count;
 mod even_meetings;
+mod exchange_trades;
 mod field_rows;
 mod flm3;
 mod flm_bounds;
@@ -83,6 +84,7 @@ pub(crate) mod scene;
 pub(in crate::emit) mod ser_hint;
 mod signs;
 pub(in crate::emit) mod sm120_picks;
+mod t252_hoist;
 mod table_addr;
 mod trial;
 mod two_wave;
@@ -826,6 +828,8 @@ pub(crate) struct Usage {
     pub native_16bit: bool,
     /// A `dx.op.discard`.
     pub discard: bool,
+    /// A `dx.op.discard` not proven to be solely a synthetic loop-limit safety abort.
+    pub real_discard: bool,
     /// A write through an unordered view: a store, an atomic, a counter
     /// update or sampler feedback.
     pub uav_writes: bool,
@@ -2850,6 +2854,12 @@ impl Module {
                 p.run(self, "merge", |m| m.merge_cached(passes, cfg, &mut cfg_cache));
             }
         }
+        if passes & (REUSE | LICM) != 0 && !self.blocks.is_empty()
+            && p.run(self, "hoist_sibling_t252_loads", Self::hoist_sibling_t252_loads)
+        {
+            cfg_cache.invalidate_values();
+            p.run(self, "drop_dead", |m| m.drop_dead_cached(&mut cfg_cache));
+        }
         if passes & FIXED != 0 && cfg.descriptors != DescMode::None && !self.blocks.is_empty() {
             if passes & REUSE != 0
                 && p.run(self, "reuse_descriptors", super::reuse::descriptors)
@@ -3346,6 +3356,17 @@ impl Module {
             && !self.blocks.is_empty()
         {
             p.run(self, "trim_wave32_lds", |m| m.trim_wave32_lds(ctx));
+        }
+        if passes & BARRIER != 0
+            && ctx.is_compute
+            && ctx.host_wave <= 32
+            && crate::emit::lower::host_max_wave() <= 32
+            && !self.lane_pairs
+            && !self.blocks.is_empty()
+        {
+            p.run(self, "optimize_wave32_exchange_trades", |m| {
+                m.optimize_wave32_exchange_trades(ctx)
+            });
         }
         // W16B-3 + W23D-4(c) (`02-larpcity 29ac8439d` `#1433`, GPL-3.0-or-later):
         // structural road-normal gradient hoist on Wave32 pixel shaders (keeping
@@ -12577,6 +12598,17 @@ impl Module {
         let mut uniform = (passes & IDIOMS != 0).then(|| vec![false; self.insts.len()]);
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
+        let mut strict_bits: Vec<bool> = if self.strict_insts.is_empty() {
+            Vec::new()
+        } else {
+            let mut bits = vec![false; self.insts.len()];
+            for &id in &self.strict_insts {
+                if let Some(slot) = bits.get_mut(id as usize) {
+                    *slot = true;
+                }
+            }
+            bits
+        };
         // another with one value).
         if passes & FOLD != 0 {
             let mut again = true;
@@ -12614,6 +12646,15 @@ impl Module {
                                 && let Some(dst) = index_kinds.get_mut(i as usize)
                             {
                                 *dst |= pk;
+                            }
+                            if !strict_bits.is_empty()
+                                && strict_bits.get(p as usize).copied().unwrap_or(false)
+                                && let V::Inst(i) = v
+                                && let Some(dst) = strict_bits.get_mut(i as usize)
+                                && !*dst
+                            {
+                                *dst = true;
+                                self.strict_insts.push(i);
                             }
                             repl[p as usize] = Some(v);
                             again = true;
@@ -12825,6 +12866,14 @@ impl Module {
                         {
                             if let V::Inst(f) = first {
                                 index_kinds[f as usize] |= index_kinds[i as usize];
+                                if !strict_bits.is_empty()
+                                    && strict_bits.get(i as usize).copied().unwrap_or(false)
+                                    && let Some(dst) = strict_bits.get_mut(f as usize)
+                                    && !*dst
+                                {
+                                    *dst = true;
+                                    self.strict_insts.push(f);
+                                }
                             }
                             repl[i as usize] = Some(first);
                             changed = true;
@@ -12835,6 +12884,14 @@ impl Module {
                             Lookup::Hit(first) if !kinds_apart(&index_kinds, i, first) => {
                                 if let V::Inst(f) = first {
                                     index_kinds[f as usize] |= index_kinds[i as usize];
+                                    if !strict_bits.is_empty()
+                                        && strict_bits.get(i as usize).copied().unwrap_or(false)
+                                        && let Some(dst) = strict_bits.get_mut(f as usize)
+                                        && !*dst
+                                    {
+                                        *dst = true;
+                                        self.strict_insts.push(f);
+                                    }
                                 }
                                 repl[i as usize] = Some(first);
                                 changed = true;
@@ -12861,6 +12918,14 @@ impl Module {
                         if !kinds_apart(&index_kinds, i, first) {
                             if let V::Inst(f) = first {
                                 index_kinds[f as usize] |= index_kinds[i as usize];
+                                if !strict_bits.is_empty()
+                                    && strict_bits.get(i as usize).copied().unwrap_or(false)
+                                    && let Some(dst) = strict_bits.get_mut(f as usize)
+                                    && !*dst
+                                {
+                                    *dst = true;
+                                    self.strict_insts.push(f);
+                                }
                             }
                             repl[i as usize] = Some(first);
                             changed = true;
@@ -12886,6 +12951,14 @@ impl Module {
                     {
                         if let V::Inst(f) = first {
                             index_kinds[f as usize] |= index_kinds[i as usize];
+                            if !strict_bits.is_empty()
+                                && strict_bits.get(i as usize).copied().unwrap_or(false)
+                                && let Some(dst) = strict_bits.get_mut(f as usize)
+                                && !*dst
+                            {
+                                *dst = true;
+                                self.strict_insts.push(f);
+                            }
                         }
                         repl[i as usize] = Some(first);
                         changed = true;
@@ -13331,6 +13404,10 @@ impl Module {
             }
         }
         if dropped {
+            if !self.strict_insts.is_empty() {
+                self.strict_insts
+                    .retain(|&id| (id as usize) < live.len() && live[id as usize]);
+            }
             cache.invalidate_values();
         }
         dropped
@@ -18932,7 +19009,9 @@ impl Module {
                 _ => None,
             }
         };
-        for (_, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+        let mut discard_blocks: Vec<usize> = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+            let mut blk_has_discard = false;
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
@@ -18959,7 +19038,10 @@ impl Module {
                         u.atomic64 = true;
                         u.uav_writes = true;
                     }
-                    UsageCall::Discard => u.discard = true,
+                    UsageCall::Discard => {
+                        u.discard = true;
+                        blk_has_discard = true;
+                    }
                     UsageCall::UavWrite => u.uav_writes = true,
                     UsageCall::Coverage => u.coverage_in = true,
                     UsageCall::TypedLoad => {
@@ -18969,6 +19051,62 @@ impl Module {
                     }
                     UsageCall::Other => {}
                 }
+            }
+            if blk_has_discard {
+                discard_blocks.push(b);
+            }
+        }
+        // `WL-S04`: distinguish real shader kills from synthetic loop-limit TDR-safety
+        // `abort_block` (`[dx.op.discard(82, true)]; ret`) whose every reached predecessor
+        // branches on a `loop_limit_guards` comparison with matching stop polarity.
+        if u.discard {
+            if self.loop_limit_guards.is_empty() {
+                u.real_discard = true;
+            } else {
+                let guards: FxHashSet<u32> = self.loop_limit_guards.iter().copied().collect();
+                let mut preds: Vec<Vec<usize>> = vec![Vec::new(); self.blocks.len()];
+                for (p, blk) in self.blocks.iter().enumerate() {
+                    if !reached[p] {
+                        continue;
+                    }
+                    for &s in successors(blk.term).iter() {
+                        if s < preds.len() {
+                            preds[s].push(p);
+                        }
+                    }
+                }
+                let is_loop_abort = |b: usize| -> bool {
+                    let blk = &self.blocks[b];
+                    if !blk.phis.is_empty()
+                        || !matches!(blk.term, Some(Term::Ret))
+                        || blk.body.len() != 1
+                    {
+                        return false;
+                    }
+                    let id = blk.body[0];
+                    let Op::Call(f, args) = &self.insts[id as usize].op else {
+                        return false;
+                    };
+                    if call_kind[*f as usize] != UsageCall::Discard
+                        || args.len() != 2
+                        || self.int_k(args[0]) != Some((32, 82))
+                        || self.int_k(args[1]) != Some((1, 1))
+                    {
+                        return false;
+                    }
+                    !preds[b].is_empty()
+                        && preds[b].iter().all(|&p| match self.blocks[p].term {
+                            Some(Term::CondBr(V::Inst(cid), t, f)) if guards.contains(&cid) => {
+                                match self.insts[cid as usize].op {
+                                    Op::Cmp(pred::IULT, ..) => f == b && t != b,
+                                    Op::Cmp(pred::IUGE, ..) => t == b && f != b,
+                                    _ => false,
+                                }
+                            }
+                            _ => false,
+                        })
+                };
+                u.real_discard = discard_blocks.iter().any(|&b| !is_loop_abort(b));
             }
         }
         u

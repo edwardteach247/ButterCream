@@ -1757,6 +1757,18 @@ impl Shader {
                 self.threads = Some(host);
                 self.m.verify_after("widen_thread_groups");
             }
+            // After cleanup so dead wave/quad/LDS uses no longer block 2D/3D -> 1D linearization.
+            if is_compute
+                && self.wave_size.is_none()
+                && super::lower::host_amd()
+                && !super::on_wine()
+                && let Some(threads) = self.threads
+                && self.m.one_row(threads)
+            {
+                self.threads = Some([threads.iter().product::<u32>(), 1, 1]);
+                self.m.set_threads(self.threads);
+                self.m.verify_after("one_row");
+            }
             let used = self.m.usage();
             self.post_dce_wave_ops = pre_skip_wave_ops.unwrap_or(used.wave_ops);
             let recover = recover_early_depth && self.can_recover_early_depth(&used);
@@ -1784,6 +1796,18 @@ impl Shader {
                 self.flags |= flags::EARLY_DEPTH;
             }
         } else {
+            // After cleanup so dead wave/quad/LDS uses no longer block 2D/3D -> 1D linearization.
+            if is_compute
+                && self.wave_size.is_none()
+                && super::lower::host_amd()
+                && !super::on_wine()
+                && let Some(threads) = self.threads
+                && self.m.one_row(threads)
+            {
+                self.threads = Some([threads.iter().product::<u32>(), 1, 1]);
+                self.m.set_threads(self.threads);
+                self.m.verify_after("one_row");
+            }
             let used = self.m.usage();
             self.post_dce_wave_ops = used.wave_ops;
             if used.native_16bit {
@@ -1909,16 +1933,18 @@ impl Shader {
     }
 
     /// Whether a pixel program the console tests late (`DB_SHADER_CONTROL` without
-    /// `DEPTH_BEFORE_SHADER`) can safely declare `ForceEarlyDepthStencil` (`12-funk-larp 0ea0850e`).
-    /// Rejects discard, quad mask, console kill/export flags, UAV/ROV writes, depth/stencil/coverage
-    /// exports, input coverage reads, and wave/quad ops (protecting lane membership).
+    /// `DEPTH_BEFORE_SHADER`) can safely declare `ForceEarlyDepthStencil` (`12-funk-larp 0ea0850e`,
+    /// `WL-S04` `09-darner 7d588130`).
+    /// Rejects real shader kills (while permitting synthetic `loop_limit_guards` safety aborts),
+    /// quad mask, console kill/export flags, UAV/ROV writes, depth/stencil/coverage exports,
+    /// input coverage reads, and wave/quad ops (protecting lane membership).
     fn can_recover_early_depth(&self, used: &super::bitcode::opt::Usage) -> bool {
         self.pixel
             && self.mesh.is_none()
             && self.geometry.is_none()
             && !self.quad_mask
             && !self.console_late_only
-            && !used.discard
+            && !used.real_discard
             && !used.uav_writes
             && !used.rovs
             && !used.coverage_in
@@ -3272,6 +3298,62 @@ mod tests {
                 !recovered(true, true, |s| s.console_late_only = true, |_, _, x| x, None),
                 "console kill/export"
             );
+        }
+
+        #[test]
+        fn loop_limit_safety_discard_recovers_early_depth_but_unguarded_or_mixed_rejects_it() {
+            let build = |mark_guard: bool, mix_real_pred: bool| -> bool {
+                let mut s = Shader::new(true);
+                s.inputs.push(SigElement {
+                    name: "TEXCOORD".into(),
+                    index: 0,
+                    kind: 0,
+                    comp: 4,
+                    interp: 1,
+                    row: Some(0),
+                    col: 0,
+                    cols: 1,
+                    usage: 1,
+                    half: false,
+                });
+                s.outputs.push(target(16, 0));
+                let entry = s.entry;
+                let hdr = s.m.new_block();
+                let latch = s.m.new_block();
+                let abort = s.m.new_block();
+                let exit = s.m.new_block();
+                let (zero, one, lim, col) = (s.m.i32(0), s.m.i32(1), s.m.i32(8), s.m.i8(0));
+                let voidt = s.t.void;
+                let undef = s.m.undef(s.t.i32);
+                let x = s.op(entry, "loadInput.i32", Attr::ReadNone, s.t.i32, 4, &[zero, zero, col, undef]);
+                if mix_real_pred {
+                    let real_kill = s.m.cmp(entry, pred::EQ, x, zero);
+                    s.m.terminate(entry, Term::CondBr(real_kill, abort, hdr));
+                } else {
+                    s.m.terminate(entry, Term::Br(hdr));
+                }
+                let cnt = s.m.phi(hdr, s.t.i32);
+                let next = s.m.bin(hdr, Bin::Add, cnt, one);
+                let ok = s.m.cmp(hdr, pred::IULT, next, lim);
+                if mark_guard {
+                    s.m.mark_loop_limit_guard(ok);
+                }
+                s.m.set_phi(cnt, vec![(zero, entry), (next, latch)]);
+                s.m.terminate(hdr, Term::CondBr(ok, latch, abort));
+                let done = s.m.cmp(latch, pred::EQ, next, x);
+                s.m.terminate(latch, Term::CondBr(done, exit, hdr));
+                let t = s.m.bool(true);
+                s.op(abort, "discard", Attr::NoUnwind, voidt, 82, &[t]);
+                s.m.terminate(abort, Term::Ret);
+                s.op(exit, "storeOutput.i32", Attr::NoUnwind, voidt, 5, &[zero, zero, col, next]);
+                s.m.terminate(exit, Term::Ret);
+                assert!(s.m.verify().is_ok());
+                s.prepare_with(true);
+                s.flags & flags::EARLY_DEPTH != 0
+            };
+            assert!(build(true, false), "pure loop-limit abort block must recover EARLY_DEPTH");
+            assert!(!build(false, false), "unguarded discard(true); ret must stay late-Z");
+            assert!(!build(true, true), "abort block shared with a real kill must stay late-Z");
         }
 
         #[test]
