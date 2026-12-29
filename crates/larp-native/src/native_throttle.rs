@@ -40,8 +40,7 @@ pub fn resolve_throttle(gas_raw: f32, brake_raw: f32, speed_mps: f32) -> Throttl
     let clamp01 = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
     let gas = clamp01(gas_raw);
     let brake = clamp01(brake_raw);
-    let stationary = speed_mps.is_finite() && speed_mps.abs() <= BURNOUT_STATIONARY_MPS;
-    if gas > 0.0 && brake > 0.0 && stationary {
+    if keyboard_burnout(gas > 0.0, brake > 0.0, speed_mps) {
         BURNOUT_HOLDS.fetch_add(1, Ordering::Relaxed);
         ThrottleResult {
             gas,

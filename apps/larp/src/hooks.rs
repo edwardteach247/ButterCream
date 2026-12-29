@@ -1001,6 +1001,7 @@ pub const LETTERBOX_BLEND_RVA: usize = crate::letterbox::LETTERBOX_BLEND_RVA;
 
 /// Effective UI memory pool size for `(w, h)`, enforcing `>= 82 MiB` when
 /// Series S or Low presets run on 4K output.
+#[cfg(test)]
 pub(crate) fn effective_ui_pool_bytes(series_s: bool, low_preset: bool, (w, h): (u32, u32)) -> u32 {
     effective_ui_pool_bytes_for_mode(series_s, low_preset, false, (w, h))
 }

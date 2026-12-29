@@ -1765,16 +1765,8 @@ unsafe fn rain_tick(t: &At) {
 // Installation
 // ---------------------------------------------------------------------------
 
-fn parse_disabled(raw: Option<&str>) -> bool {
-    raw.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-}
-
 fn parse_enabled(raw: Option<&str>) -> bool {
     raw.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-}
-
-fn env_disabled(var: &str) -> bool {
-    parse_disabled(std::env::var(var).ok().as_deref())
 }
 
 fn env_enabled(var: &str) -> bool {
@@ -2040,10 +2032,6 @@ mod tests {
         assert!(parse_enabled(Some("on")));
         assert!(parse_enabled(Some("true")));
         assert!(parse_enabled(Some("YES")));
-        assert!(!parse_disabled(None));
-        assert!(parse_disabled(Some("0")));
-        assert!(parse_disabled(Some("off")));
-        assert!(parse_disabled(Some("NO")));
     }
 
     #[test]

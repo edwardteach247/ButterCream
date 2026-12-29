@@ -2271,6 +2271,7 @@ impl ShardRun {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn exited(&mut self, exit: Exit) -> Exited {
         self.exited_with_options(exit, false)
     }

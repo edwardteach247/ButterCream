@@ -790,7 +790,10 @@ pub fn run(
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     crate::w22_fixes::install(&hash, image.base(), image.info().size_of_image as usize);
-    dlss(&hash, &image)?;
+    // Hold `[8 GiB + 16 MiB, 128 GiB)` on AMD GPUs across the first lazy host
+    // D3D12 device init triggered inside `dlss`/`fsr`/`xess` prepare (before
+    // `spawn_main` and `d3d12x::create_device`; clean-room `L16 0404e9e`).
+    larp_hle::modules::d3d12x::with_high_va_init_guard(|| dlss(&hash, &image))?;
     if std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1")
         && crate::hud_virtual::stage_address().is_some()
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)

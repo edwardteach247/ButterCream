@@ -28,6 +28,7 @@ pub(crate) struct Migration {
 
 /// Changed defaults that are not asked about: the keys the player sees stay the same.
 /// `INPUT_PHONE`: `Mouse3` to `none, Mouse3`, the controller's D-pad Up (the Up arrow) no longer opens the phone.
+#[cfg(test)]
 const NOT_ASKED: &[&str] = &["INPUT_PHONE"];
 
 /// Every change of a default on a line that a file of an earlier release has, oldest first.
