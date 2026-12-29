@@ -26,32 +26,55 @@ pub(crate) const COMPUTE: u8 = 1;
 /// set `0`/`off` to force inline on the title queue.
 static MODE_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
 
+/// Pure policy helper for `LARP_RT_BUILD_QUEUE`: explicit env overrides always
+/// win; default ON (`COMPUTE`) when late submissions are active, except default
+/// `OFF` (inline on `DIRECT`) on native Windows AMD RDNA 2 where `buildq` hits
+/// cross-queue `id=1047` write-write races on structure memory (`op 31`
+/// `DEVICE_HUNG`) and ran slower / higher p99 than inline submission.
+fn buildq_mode_for(raw: &str, late: bool, native_rdna2: bool) -> (u8, bool) {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" => (OFF, false),
+        "compute" | "1" | "on" if late => (COMPUTE, false),
+        "compute" | "1" | "on" => (OFF, true),
+        "" if late && !native_rdna2 => (COMPUTE, false),
+        "" => (OFF, false),
+        _ => (OFF, false),
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn mode_init() -> u8 {
-    static MODE: OnceLock<u8> = OnceLock::new();
-    let m = *MODE.get_or_init(|| {
-        let text = std::env::var("LARP_RT_BUILD_QUEUE").unwrap_or_default();
-        let trimmed = text.trim();
-        let m = match trimmed.to_ascii_lowercase().as_str() {
-            "0" | "off" | "false" => OFF,
-            "" | "compute" | "1" | "on" if crate::host::late() => COMPUTE,
-            "" | "compute" | "1" | "on" => {
-                if !trimmed.is_empty() {
-                    tracing::warn!("LARP_RT_BUILD_QUEUE=compute requires late submissions (LARP_GPU_TIMING unset); disabled");
-                }
-                OFF
-            }
-            other => {
-                tracing::warn!(value = other, "LARP_RT_BUILD_QUEUE: off or compute; anything else is off");
-                OFF
-            }
+    let text = std::env::var("LARP_RT_BUILD_QUEUE").unwrap_or_default();
+    let trimmed = text.trim();
+    let late = crate::host::late();
+    let explicit = !trimmed.is_empty();
+    let native_rdna2 = if explicit {
+        false
+    } else {
+        let Some(host) = crate::host::host_if_initialized() else {
+            // Defer caching until the host device exists so RDNA 2 detection is exact.
+            return OFF;
         };
-        if m == COMPUTE {
-            tracing::info!("LARP_RT_BUILD_QUEUE=compute: movable BLAS builds routed to a dedicated compute queue (default ON; 0/off disables)");
-        }
-        m
-    });
+        host.is_amd_rdna2() && !crate::host::on_wine()
+    };
+    let (m, need_late_warn) = buildq_mode_for(trimmed, late, native_rdna2);
+    if need_late_warn {
+        tracing::warn!("LARP_RT_BUILD_QUEUE=compute requires late submissions (LARP_GPU_TIMING unset); disabled");
+    } else if explicit
+        && !matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "compute" | "1" | "on"
+        )
+    {
+        tracing::warn!(value = trimmed, "LARP_RT_BUILD_QUEUE: off or compute; anything else is off");
+    }
+    if m == COMPUTE {
+        tracing::info!("LARP_RT_BUILD_QUEUE=compute: movable BLAS builds routed to a dedicated compute queue (default ON; 0/off disables)");
+    } else if native_rdna2 && late {
+        tracing::info!("LARP_RT_BUILD_QUEUE: default OFF on native Windows AMD RDNA 2 (LARP_RT_BUILD_QUEUE=compute overrides)");
+    }
     MODE_CACHE.store(m, Ordering::Release);
     m
 }
@@ -2109,5 +2132,17 @@ mod tests {
             ..Boundary::default()
         };
         assert_eq!(classify_rt_work(false, true, true, &[(0, launch_b)]), (true, true));
+    }
+
+    #[test]
+    fn buildq_mode_policy_matrix() {
+        assert_eq!(buildq_mode_for("", true, false), (COMPUTE, false));
+        assert_eq!(buildq_mode_for("", true, true), (OFF, false));
+        assert_eq!(buildq_mode_for("", false, false), (OFF, false));
+        assert_eq!(buildq_mode_for("compute", true, true), (COMPUTE, false));
+        assert_eq!(buildq_mode_for("1", true, true), (COMPUTE, false));
+        assert_eq!(buildq_mode_for("0", true, false), (OFF, false));
+        assert_eq!(buildq_mode_for("compute", false, false), (OFF, true));
+        assert_eq!(buildq_mode_for("bogus", true, false), (OFF, false));
     }
 }

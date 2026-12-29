@@ -2813,7 +2813,9 @@ fn record_passes(
 // Phase 18B: Prelude-Hoisted Zero-Switch Multi-Draw ExecuteIndirect (MDEI)
 // ============================================================================
 
-/// Default ON (`LARP_MDEI=0` disables): compacts consecutive same-PSO
+/// Default ON (`LARP_MDEI=0` disables; default OFF on native Windows AMD RDNA 2
+/// where `ExecuteIndirect` MDEI triggers `0x887A0006` / GPU page faults under HW RT
+/// and ran slower than direct submission on RX 6700 XT): compacts consecutive same-PSO
 /// `ExecuteIndirect(max=1)` calls that vary only in root constants (`b0`) and/or
 /// Root SRVs (`t2`/`t3`) into batched root-argument `ExecuteIndirect(N)` calls,
 /// hoisting the GPU argument gather into `Host::submit`'s coalesced prelude so
@@ -2829,19 +2831,27 @@ pub(crate) fn mdei_enabled() -> bool {
     #[cold]
     #[inline(never)]
     fn init() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on = *ON.get_or_init(|| {
-            let on = !std::env::var("LARP_MDEI").is_ok_and(|v| {
-                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-            });
-            tracing::info!(
-                on,
-                min_run = mdei_min_run(),
-                compute = mdei_compute_enabled(),
-                "indirect: prelude-hoisted Multi-Draw ExecuteIndirect compaction (LARP_MDEI)"
-            );
-            on
+        let explicit = std::env::var("LARP_MDEI").ok().and_then(|v| {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "on" | "true" | "yes" => Some(true),
+                "0" | "off" | "false" | "no" => Some(false),
+                _ => None,
+            }
         });
+        let on = if let Some(asked) = explicit {
+            asked
+        } else {
+            let Some(host) = crate::host::host_if_initialized() else {
+                return false;
+            };
+            !(host.is_amd_rdna2() && !crate::host::on_wine())
+        };
+        tracing::info!(
+            on,
+            min_run = mdei_min_run(),
+            compute = mdei_compute_enabled(),
+            "indirect: prelude-hoisted Multi-Draw ExecuteIndirect compaction (LARP_MDEI)"
+        );
         STATE.store(if on { 2 } else { 1 }, Relaxed);
         on
     }

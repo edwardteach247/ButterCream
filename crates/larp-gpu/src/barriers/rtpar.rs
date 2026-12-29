@@ -70,8 +70,20 @@ pub(crate) fn super_batch_on() -> bool {
 }
 
 #[inline]
+const fn super_batch_cap_reached_with(held_builds: usize, top: bool, sb_on: bool, cap: usize) -> bool {
+    sb_on && !top && cap > 0 && held_builds >= cap
+}
+
+#[cfg(test)]
+#[inline]
 const fn super_batch_cap_reached(held_builds: usize, top: bool, sb_on: bool) -> bool {
-    sb_on && !top && held_builds >= SUPER_BATCH_MAX_BUILDS
+    super_batch_cap_reached_with(held_builds, top, sb_on, SUPER_BATCH_MAX_BUILDS)
+}
+
+#[inline]
+fn effective_super_batch_max() -> usize {
+    let hw_cap = crate::rt::rt_max_concurrent_builds() as usize;
+    if hw_cap > 0 { hw_cap.min(SUPER_BATCH_MAX_BUILDS) } else { SUPER_BATCH_MAX_BUILDS }
 }
 
 /// A host list's held post-build RT barrier state.
@@ -504,13 +516,14 @@ pub(crate) fn prepare(list: &HostList, ranges: &[(u64, u64)], top: bool) -> Prep
     let s = &list.loom.rt;
     let use_sorted = sorted_rt();
     let sb_on = super_batch_on();
+    let sb_cap = if sb_on && !top { effective_super_batch_max() } else { SUPER_BATCH_MAX_BUILDS };
     let (prep, settle_info) = if s.held.load(Acquire) {
         let mut h = s.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !s.held.load(Relaxed) {
             (Prep::First, None)
         } else {
             let mut prep = decide(Some((h.top, &h.ranges)), top, ranges, use_sorted);
-            if prep == Prep::Overlap && super_batch_cap_reached(h.super_batch_builds, top, sb_on) {
+            if prep == Prep::Overlap && super_batch_cap_reached_with(h.super_batch_builds, top, sb_on, sb_cap) {
                 C[C_SB_FLUSH_CAP].fetch_add(1, Relaxed);
                 prep = Prep::Ranges;
             }
@@ -550,7 +563,7 @@ pub(crate) fn prepare(list: &HostList, ranges: &[(u64, u64)], top: bool) -> Prep
     if let Some((held_top, syncs, has_writes, has_post_copy, has_copy_rtas)) = settle_info {
         let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
         let next_is_tlas_build_only = prep == Prep::Level && !held_top && top;
-        let g = settled_global_for(
+        let mut g = settled_global_for(
             syncs,
             held_top,
             is_compute,
@@ -561,6 +574,12 @@ pub(crate) fn prepare(list: &HostList, ranges: &[(u64, u64)], top: bool) -> Prep
             has_post_copy,
             has_copy_rtas,
         );
+        // Overlapping build-after-build (`Prep::Ranges`) reuses destination/scratch VA
+        // in place and needs `ACCESS_RTAS_WRITE` in `access[1]` for a legal WAW barrier
+        // (matching `prepare_copy`).
+        if prep == Prep::Ranges && g.access[1] != super::ACCESS_COMMON && g.access[1] != super::ACCESS_NO_ACCESS {
+            g.access[1] |= ACCESS_RTAS_WRITE;
+        }
         super::record_for_list(list, &[g], &[], &[]);
         C[C_SETTLED].fetch_add(1, Relaxed);
     }
@@ -583,6 +602,7 @@ pub(crate) fn prepare_copy(
     let s = &list.loom.rt;
     let use_sorted = sorted_rt();
     let sb_on = super_batch_on();
+    let sb_cap = if sb_on && !top { effective_super_batch_max() } else { SUPER_BATCH_MAX_BUILDS };
     let check = [source_range, dest_range];
     let (prep, settle_info) = if s.held.load(Acquire) {
         let mut h = s.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -590,7 +610,7 @@ pub(crate) fn prepare_copy(
             (Prep::First, None)
         } else {
             let mut prep = decide(Some((h.top, &h.ranges)), top, &check, use_sorted);
-            if prep == Prep::Overlap && super_batch_cap_reached(h.super_batch_builds, top, sb_on) {
+            if prep == Prep::Overlap && super_batch_cap_reached_with(h.super_batch_builds, top, sb_on, sb_cap) {
                 C[C_SB_FLUSH_CAP].fetch_add(1, Relaxed);
                 prep = Prep::Ranges;
             }
@@ -1170,11 +1190,14 @@ mod tests {
         assert_eq!(sim.push((0x3000_8000, 0x3000_9000), (0x4000_2000, 0x4000_3000), 3, false), Step::FlushScratch);
         assert_eq!(sim.flushes, 4);
 
-        // Cap check helper enforces SUPER_BATCH_MAX_BUILDS strictly for BLAS when enabled.
+        // Cap check helper enforces SUPER_BATCH_MAX_BUILDS (and RDNA2/custom per-HW caps) strictly for BLAS when enabled.
         assert!(!super_batch_cap_reached(SUPER_BATCH_MAX_BUILDS - 1, false, true));
         assert!(super_batch_cap_reached(SUPER_BATCH_MAX_BUILDS, false, true));
         assert!(!super_batch_cap_reached(SUPER_BATCH_MAX_BUILDS, true, true));
         assert!(!super_batch_cap_reached(SUPER_BATCH_MAX_BUILDS, false, false));
+        assert!(!super_batch_cap_reached_with(3, false, true, 4));
+        assert!(super_batch_cap_reached_with(4, false, true, 4));
+        assert!(!super_batch_cap_reached_with(4, true, true, 4));
 
         // Kill switch disables absorption (every build flushes immediately).
         sim.settle_trailing();

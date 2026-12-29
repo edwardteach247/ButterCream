@@ -30646,7 +30646,13 @@ impl Host {
             }
             crate::submitzones::to(crate::submitzones::Place::Blocked);
             if !late {
-                self.settle_guard(&mut submitted_guard, WHY_SYNC);
+                // Keep `self.submitted` held while draining all in-flight flights for a
+                // synchronous submission (`!late`): dropping it via `settle_guard` lets
+                // concurrent 60 FPS `late=true` / `execute_present_copy` submissions
+                // continually refill `QUEUE_RINGS` and starve `total_in_flight_flights() == 0`
+                // indefinitely (observed on AMD RX 6950 XT under `LARP_HW_RT=1`).
+                // `relay_worker` never takes `self.submitted`.
+                self.settle_unlocked(WHY_SYNC);
                 break;
             } else if let Some(why) = late_blocked(runs) {
                 if why == WHY_READ {

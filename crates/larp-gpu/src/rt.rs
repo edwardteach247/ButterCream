@@ -373,10 +373,11 @@ fn made() -> Option<&'static Ready> {
 }
 
 /// Whether hardware ray tracing is enabled (`LARP_HW_RT` override, or default
-/// OFF on AMD RX 6000 / RDNA 2 cards where RT reliably loses device in 12-55 s,
-/// `09-darner 8e1206e1`).
-fn hw_rt_enabled_for(asked: Option<bool>, rdna2: bool) -> bool {
-    asked.unwrap_or(!rdna2)
+/// ON including AMD RX 6000 / RDNA 2 after fixing `WHY_SYNC` settle starvation,
+/// `rtpar` `Prep::Ranges` WAW + RDNA2 4-build cap, and gating `LARP_MDEI` and
+/// `LARP_RT_BUILD_QUEUE` off on native Windows RDNA 2).
+fn hw_rt_enabled_for(asked: Option<bool>, _rdna2: bool) -> bool {
+    asked.unwrap_or(true)
 }
 
 fn parse_hw_rt_env() -> Option<bool> {
@@ -602,7 +603,7 @@ fn barrier_after_copies() -> bool {
     })
 }
 
-fn rt_max_concurrent_builds() -> u32 {
+pub(crate) fn rt_max_concurrent_builds() -> u32 {
     static LIMIT: OnceLock<u32> = OnceLock::new();
     *LIMIT.get_or_init(|| {
         let rdna2 = host().is_some_and(|h| h.is_amd_rdna2());
@@ -7761,7 +7762,6 @@ fn seed_top(
     keep_span(&list, &span);
     list.close();
     host.execute(&[&list]);
-    crate::host::settle_for_fence();
     Some(Seed { span, producer: Arc::default() })
 }
 
@@ -23630,9 +23630,9 @@ mod live_parts_tests {
     #[test]
     fn hw_rt_enabled_policy_matrix() {
         use crate::rt::{hw_rt_enabled_for, hw_rt_expected_off_for};
-        // Default ON except AMD RDNA 2; explicit env overrides always win.
+        // Default ON (including AMD RDNA 2); explicit env overrides always win.
         assert!(hw_rt_enabled_for(None, false));
-        assert!(!hw_rt_enabled_for(None, true));
+        assert!(hw_rt_enabled_for(None, true));
         assert!(hw_rt_enabled_for(Some(true), true));
         assert!(!hw_rt_enabled_for(Some(false), false));
 
