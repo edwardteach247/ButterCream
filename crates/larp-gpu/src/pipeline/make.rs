@@ -6551,6 +6551,7 @@ impl WarmKind {
     }
 }
 
+#[cfg(test)]
 fn warm_kind(loaded: u64, skipped: u64, compiled: u64) -> WarmKind {
     warm_kind_with_slow(loaded, skipped, compiled, 0)
 }
@@ -6758,6 +6759,7 @@ fn progress() {
                     skipped = report.skipped,
                     compiled = report.compiled,
                     slow_lib_loads = report.slow_lib_loads,
+                    lib_refused = super::blobs::LIB_REFUSED.load(Ordering::Relaxed),
                     d3dscache_warm_keys = super::opening::d3dscache_warm_count(),
                     kind = report.kind.as_str(),
                     "{}",
@@ -6782,6 +6784,7 @@ fn progress() {
                             made,
                             loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                             slow_lib_loads = super::blobs::SLOW_LIB_LOADS.load(Ordering::Relaxed),
+                            lib_refused = super::blobs::LIB_REFUSED.load(Ordering::Relaxed),
                             d3dscache_warm_keys = super::opening::d3dscache_warm_count(),
                             skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                             created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),

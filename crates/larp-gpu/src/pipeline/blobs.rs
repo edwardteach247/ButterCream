@@ -880,10 +880,15 @@ struct LibShardVault {
     active: [Mutex<Option<ActiveLibShard>>; LIB_ACTIVE_BUCKETS],
     /// Set of keys already stored in the active or in-flight sealing shards (avoids duplicate stores).
     claimed: [RwLock<crate::host::FastSet<[u8; 16]>>; PACK_INDEX_SHARDS],
+    /// Keys whose sealed shard entry was refused by the driver in this session;
+    /// `store_pso` bypasses `contains` / `claimed` so a fresh PSO is written into
+    /// a newer shard that supersedes the stale entry on seal and next boot.
+    refused: [RwLock<crate::host::FastSet<[u8; 16]>>; PACK_INDEX_SHARDS],
     /// Ensures `prune_stale_shards` advances `shard-epochs.bin` at most once per process.
     epochs_pruned: AtomicBool,
     lib_hits: AtomicU64,
     lib_misses: AtomicU64,
+    lib_refused: AtomicU64,
     slow_lib_loads: AtomicU64,
     lib_stored: AtomicU64,
     lib_sealed: AtomicU64,
@@ -998,9 +1003,11 @@ impl LibShardVault {
             next_id: AtomicU64::new(max_id),
             active: std::array::from_fn(|_| Mutex::new(None)),
             claimed: std::array::from_fn(|_| RwLock::new(crate::host::FastSet::default())),
+            refused: std::array::from_fn(|_| RwLock::new(crate::host::FastSet::default())),
             epochs_pruned: AtomicBool::new(false),
             lib_hits: AtomicU64::new(0),
             lib_misses: AtomicU64::new(0),
+            lib_refused: AtomicU64::new(0),
             slow_lib_loads: AtomicU64::new(0),
             lib_stored: AtomicU64::new(0),
             lib_sealed: AtomicU64::new(0),
@@ -1271,6 +1278,106 @@ impl LibShardVault {
         (total_shards, mapped_shards, mapped_bytes)
     }
 
+    fn record_lib_refusal(&self, key: [u8; 16], name: &str, shard_id: u64, err: &windows::core::Error) {
+        if device_lost(err.code()) || compiler_fault_caught() {
+            return;
+        }
+        self.record_lib_refusal_code(key, name, shard_id, err.code().0, err);
+    }
+
+    fn record_lib_refusal_code(
+        &self,
+        key: [u8; 16],
+        name: &str,
+        shard_id: u64,
+        code: i32,
+        detail: &dyn std::fmt::Display,
+    ) {
+        let s = (key[0] as usize) & (PACK_INDEX_SHARDS - 1);
+        let first_for_key = self.refused[s].write().unwrap_or_else(|e| e.into_inner()).insert(key);
+        self.lib_refused.fetch_add(1, Release);
+        LIB_REFUSED.fetch_add(1, Relaxed);
+        {
+            let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+            *refused.entry(code).or_default() += 1;
+        }
+        static LIB_REFUSED_WARNS: AtomicU64 = AtomicU64::new(0);
+        if first_for_key && LIB_REFUSED_WARNS.fetch_add(1, Relaxed) < MAX_LIB_REFUSAL_WARNS {
+            tracing::warn!(
+                name,
+                shard_id,
+                hresult = %format_args!("{:#010x}", code as u32),
+                error = %detail,
+                "pipeline library: driver refused cached pipeline from sealed shard; scheduling replacement"
+            );
+        }
+    }
+
+    fn claim_store_slot(&self, key: [u8; 16]) -> Option<bool> {
+        let s = (key[0] as usize) & (PACK_INDEX_SHARDS - 1);
+        let replacing = if self.lib_refused.load(Acquire) == 0 {
+            false
+        } else {
+            self.refused[s].write().unwrap_or_else(|e| e.into_inner()).remove(&key)
+        };
+        if !replacing && self.contains(&key) {
+            return None;
+        }
+        let mut claimed = self.claimed[s].write().unwrap_or_else(|e| e.into_inner());
+        if replacing {
+            claimed.insert(key);
+            Some(true)
+        } else if claimed.insert(key) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn restore_refused(&self, key: [u8; 16]) {
+        let s = (key[0] as usize) & (PACK_INDEX_SHARDS - 1);
+        self.refused[s].write().unwrap_or_else(|e| e.into_inner()).insert(key);
+    }
+
+    fn register_sealed_slot(&self, id: u64, lib_path: PathBuf, idx_path: PathBuf, len: usize, keys: Vec<[u8; 16]>) {
+        // Register the newly sealed shard in the index (lazy-mapped on next hit,
+        // marked 100% live for this session so epoch/sparse GC never prunes freshly sealed PSOs).
+        let key_count = u32::try_from(keys.len()).unwrap_or(u32::MAX);
+        let shard_idx = {
+            let mut sealed = self.sealed.write().unwrap_or_else(|e| e.into_inner());
+            let idx = sealed.len() as u32;
+            sealed.push(Arc::new(ShardSlot {
+                id,
+                path: lib_path,
+                idx_path,
+                len,
+                key_count,
+                loaded: RwLock::new(None),
+                failed: AtomicBool::new(false),
+                hits_this_session: AtomicU32::new(key_count),
+                last_used_frame: AtomicU64::new(crate::frame::current()),
+            }));
+            idx
+        };
+        // Hold `sealed` read lock while updating `index` (all other callers drop `index[s]`
+        // before reading `sealed`, keeping lock order strictly `sealed` -> `index[s]`) so
+        // newer `slot.id` replacement shards strictly win even under concurrent seals.
+        let sealed = self.sealed.read().unwrap_or_else(|e| e.into_inner());
+        for k in keys {
+            let s = (k[0] as usize) & (PACK_INDEX_SHARDS - 1);
+            let mut map = self.index[s].write().unwrap_or_else(|e| e.into_inner());
+            let should_replace = match map.get(&k).copied() {
+                None => true,
+                Some(prev_idx) => sealed
+                    .get(prev_idx as usize)
+                    .is_none_or(|prev| prev.failed.load(Acquire) || id >= prev.id),
+            };
+            if should_replace {
+                map.insert(k, shard_idx);
+            }
+        }
+    }
+
     fn try_load_if_loaded(
         &self,
         key: &[u8; 16],
@@ -1292,7 +1399,10 @@ impl LibShardVault {
                 self.lib_hits.fetch_add(1, Relaxed);
                 Some(pso)
             }
-            Err(_) => None,
+            Err(err) => {
+                self.record_lib_refusal(*key, name, slot.id, &err);
+                None
+            }
         }
     }
 
@@ -1316,8 +1426,9 @@ impl LibShardVault {
                 self.lib_hits.fetch_add(1, Relaxed);
                 Some(pso)
             }
-            Err(_) => {
+            Err(err) => {
                 self.lib_misses.fetch_add(1, Relaxed);
+                self.record_lib_refusal(*key, name, slot.id, &err);
                 None
             }
         }
@@ -1455,27 +1566,31 @@ impl LibShardVault {
         if pix_loaded() {
             return false;
         }
-        let s = (key[0] as usize) & (PACK_INDEX_SHARDS - 1);
-        if self.contains(&key) {
-            return true;
-        }
-        {
-            let mut claimed = self.claimed[s].write().unwrap_or_else(|e| e.into_inner());
-            if !claimed.insert(key) {
-                return true;
-            }
-        }
         let Some(wname) = encode_wide_key(name) else { return false };
+        let Some(replacing) = self.claim_store_slot(key) else { return true };
         let b = bucket & (LIB_ACTIVE_BUCKETS - 1);
         let mut ok = false;
         let to_seal: Option<ActiveLibShard> = {
             let mut active = self.active[b].lock().unwrap_or_else(|e| e.into_inner());
             if active.is_none() {
-                let Some(host) = crate::host::host() else { return false };
+                let Some(host) = crate::host::host() else {
+                    if replacing {
+                        self.restore_refused(key);
+                    }
+                    return false;
+                };
                 use windows::core::Interface;
-                let Ok(device1) = host.device.cast::<ID3D12Device1>() else { return false };
+                let Ok(device1) = host.device.cast::<ID3D12Device1>() else {
+                    if replacing {
+                        self.restore_refused(key);
+                    }
+                    return false;
+                };
                 // SAFETY: empty initial blob creates a new mutable pipeline library.
                 let Ok(lib) = (unsafe { device1.CreatePipelineLibrary::<ID3D12PipelineLibrary1>(&[]) }) else {
+                    if replacing {
+                        self.restore_refused(key);
+                    }
                     return false;
                 };
                 *active = Some(ActiveLibShard {
@@ -1483,25 +1598,38 @@ impl LibShardVault {
                     keys: crate::host::FastSet::default(),
                 });
             }
-            let Some(cur) = active.as_mut() else { return false };
-            // SAFETY: valid null-terminated UTF-16 key and live PSO from the same device.
-            let stored = unsafe { cur.lib.StorePipeline(windows::core::PCWSTR(wname.as_ptr()), pso) };
-            if stored.is_ok() {
-                cur.keys.insert(key);
-                self.lib_stored.fetch_add(1, Relaxed);
+            let Some(cur) = active.as_mut() else {
+                if replacing {
+                    self.restore_refused(key);
+                }
+                return false;
+            };
+            if cur.keys.contains(&key) {
                 ok = true;
-            }
-            let over_count = cur.keys.len() >= LIB_SHARD_SEAL_COUNT;
-            let over_bytes = !over_count
-                && cur.keys.len().is_multiple_of(64)
-                // SAFETY: live pipeline library query.
-                && unsafe { cur.lib.GetSerializedSize() } >= LIB_SHARD_MAX_BYTES;
-            if over_count || over_bytes {
-                active.take()
-            } else {
                 None
+            } else {
+                // SAFETY: valid null-terminated UTF-16 key and live PSO from the same device.
+                let stored = unsafe { cur.lib.StorePipeline(windows::core::PCWSTR(wname.as_ptr()), pso) };
+                if stored.is_ok() {
+                    cur.keys.insert(key);
+                    self.lib_stored.fetch_add(1, Relaxed);
+                    ok = true;
+                }
+                let over_count = cur.keys.len() >= LIB_SHARD_SEAL_COUNT;
+                let over_bytes = !over_count
+                    && cur.keys.len().is_multiple_of(64)
+                    // SAFETY: live pipeline library query.
+                    && unsafe { cur.lib.GetSerializedSize() } >= LIB_SHARD_MAX_BYTES;
+                if over_count || over_bytes {
+                    active.take()
+                } else {
+                    None
+                }
             }
         };
+        if !ok && replacing {
+            self.restore_refused(key);
+        }
         if let Some(shard) = to_seal {
             self.enqueue_seal(shard);
         }
@@ -1617,29 +1745,7 @@ impl LibShardVault {
         }
         self.lib_sealed.fetch_add(1, Relaxed);
 
-        // Register the newly sealed shard in the index (lazy-mapped on next hit,
-        // marked 100% live for this session so epoch/sparse GC never prunes freshly sealed PSOs).
-        let key_count = u32::try_from(keys.len()).unwrap_or(u32::MAX);
-        let shard_idx = {
-            let mut sealed = self.sealed.write().unwrap_or_else(|e| e.into_inner());
-            let idx = sealed.len() as u32;
-            sealed.push(Arc::new(ShardSlot {
-                id,
-                path: lib_path,
-                idx_path,
-                len: size,
-                key_count,
-                loaded: RwLock::new(None),
-                failed: AtomicBool::new(false),
-                hits_this_session: AtomicU32::new(key_count),
-                last_used_frame: AtomicU64::new(crate::frame::current()),
-            }));
-            idx
-        };
-        for k in keys {
-            let s = (k[0] as usize) & (PACK_INDEX_SHARDS - 1);
-            self.index[s].write().unwrap_or_else(|e| e.into_inner()).insert(k, shard_idx);
-        }
+        self.register_sealed_slot(id, lib_path, idx_path, size, keys);
     }
 }
 
@@ -3822,6 +3928,10 @@ pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 /// `ID3D12PipelineLibrary1::Load*` calls taking `>= SLOW_LIB_LOAD_MS` (AMD cold
 /// `D3DSCache` synchronous driver compile returning `Ok`).
 pub(crate) static SLOW_LIB_LOADS: AtomicU64 = AtomicU64::new(0);
+/// `ID3D12PipelineLibrary1::Load*` driver refusals (excluding `device_lost` /
+/// `compiler_fault_caught`).
+pub(crate) static LIB_REFUSED: AtomicU64 = AtomicU64::new(0);
+const MAX_LIB_REFUSAL_WARNS: u64 = 8;
 pub(super) const SLOW_LIB_LOAD_MS: u64 = 25;
 
 #[inline]
@@ -4834,7 +4944,7 @@ pub(crate) fn pipeline_with_lib(
             && let Ok(blob) = cached_blob(&pso)
             && !blob.is_empty()
         {
-            keep(s, name, blob, false);
+            keep(s, name, blob, true);
         }
         return Ok(pso);
     }
@@ -4959,14 +5069,15 @@ fn pipeline_in_mode<T>(
                 }
                 Err(e) if device_lost(e.code()) || compiler_fault_caught() => return Err(e),
                 Err(e) => {
-                    let first = {
+                    {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-                        let first = refused.is_empty();
                         *refused.entry(e.code().0).or_default() += 1;
-                        first
-                    };
-                    if first {
-                        tracing::debug!(
+                    }
+                    static WARNED_BLOB_REFUSAL: AtomicBool = AtomicBool::new(false);
+                    if !WARNED_BLOB_REFUSAL.swap(true, Relaxed) {
+                        tracing::warn!(
+                            name,
+                            hresult = %format_args!("{:#010x}", e.code().0 as u32),
                             error = %e,
                             "pipeline blobs: the host refused a cached blob (another driver, adapter or vkd3d-proton \
                              build, or a damaged blob), the pipeline is made without it and its entry replaced; the \
@@ -5540,13 +5651,15 @@ pub(super) fn finish_warm(path: PathBuf, stamp: String) {
         vault.flush_active(1);
         let hits = vault.lib_hits.load(Relaxed);
         let misses = vault.lib_misses.load(Relaxed);
+        let refused = vault.lib_refused.load(Relaxed);
         let stored = vault.lib_stored.load(Relaxed);
         let sealed = vault.lib_sealed.load(Relaxed);
-        if hits > 0 || stored > 0 || sealed > 0 {
+        if hits > 0 || refused > 0 || stored > 0 || sealed > 0 {
             let (total_shards, mapped_shards, mapped_bytes) = vault.mapped_summary();
             tracing::info!(
                 lib_hits = hits,
                 lib_misses = misses,
+                lib_refused = refused,
                 lib_stored = stored,
                 lib_sealed = sealed,
                 total_shards,
@@ -5646,13 +5759,15 @@ pub(crate) fn end() {
         vault.flush_active(1);
         let hits = vault.lib_hits.load(Relaxed);
         let misses = vault.lib_misses.load(Relaxed);
+        let refused = vault.lib_refused.load(Relaxed);
         let stored = vault.lib_stored.load(Relaxed);
         let sealed = vault.lib_sealed.load(Relaxed);
-        if hits > 0 || stored > 0 || sealed > 0 {
+        if hits > 0 || refused > 0 || stored > 0 || sealed > 0 {
             let (total_shards, mapped_shards, mapped_bytes) = vault.mapped_summary();
             tracing::info!(
                 lib_hits = hits,
                 lib_misses = misses,
+                lib_refused = refused,
                 lib_stored = stored,
                 lib_sealed = sealed,
                 total_shards,
@@ -5808,13 +5923,15 @@ pub(super) fn finish_offline_writes() -> Result<(), &'static str> {
         vault.flush_active(1);
         let hits = vault.lib_hits.load(Relaxed);
         let misses = vault.lib_misses.load(Relaxed);
+        let refused = vault.lib_refused.load(Relaxed);
         let stored = vault.lib_stored.load(Relaxed);
         let sealed = vault.lib_sealed.load(Relaxed);
-        if hits > 0 || stored > 0 || sealed > 0 {
+        if hits > 0 || refused > 0 || stored > 0 || sealed > 0 {
             let (total_shards, mapped_shards, mapped_bytes) = vault.mapped_summary();
             tracing::info!(
                 lib_hits = hits,
                 lib_misses = misses,
+                lib_refused = refused,
                 lib_stored = stored,
                 lib_sealed = sealed,
                 total_shards,
@@ -5895,13 +6012,14 @@ fn say(at: &str) {
     let cache_gc_indexed = crate::cache_gc::indexed_binary_count();
     let (recent_runs_in, recent_runs_kept, recent_runs_dropped, recent_run_id) =
         super::recent::stats();
-    let (lib_hits, lib_misses, slow_lib_loads, lib_stored, lib_sealed) = store()
+    let (lib_hits, lib_misses, lib_refused, slow_lib_loads, lib_stored, lib_sealed) = store()
         .and_then(|s| s.lib_vault.get())
         .and_then(|v| v.as_ref())
-        .map_or((0, 0, 0, 0, 0), |v| {
+        .map_or((0, 0, 0, 0, 0, 0), |v| {
             (
                 v.lib_hits.load(Relaxed),
                 v.lib_misses.load(Relaxed),
+                v.lib_refused.load(Relaxed),
                 v.slow_lib_loads.load(Relaxed),
                 v.lib_stored.load(Relaxed),
                 v.lib_sealed.load(Relaxed),
@@ -5917,6 +6035,7 @@ fn say(at: &str) {
         warming_root_sig_skipped,
         lib_hits,
         lib_misses,
+        lib_refused,
         slow_lib_loads,
         lib_stored,
         lib_sealed,
@@ -8006,5 +8125,85 @@ mod w11_blobs_tests {
         assert!(!is_slow_lib_load(std::time::Duration::from_millis(SLOW_LIB_LOAD_MS - 1)));
         assert!(is_slow_lib_load(std::time::Duration::from_millis(SLOW_LIB_LOAD_MS)));
         assert!(is_slow_lib_load(std::time::Duration::from_millis(SLOW_LIB_LOAD_MS + 1)));
+    }
+
+    #[test]
+    fn lib_shard_refused_key_bypasses_dedup_and_newer_shard_wins() {
+        let dir = temp_dir("lib-shard-refused-replace");
+        let k_refused = [0xA1u8; 16];
+        let k_clean = [0xB2u8; 16];
+        let k_new = [0xC3u8; 16];
+        let (lib1, idx1) = write_test_shard(&dir, 1, &[k_refused, k_clean], b"old-shard");
+        let vault = LibShardVault::open_indexed(dir.clone(), false);
+        assert_eq!(vault.shard_of(&k_refused), Some(0));
+        assert_eq!(vault.shard_of(&k_clean), Some(0));
+        assert_eq!(vault.lib_refused.load(Relaxed), 0);
+
+        // (c) Non-refused sealed key and duplicate active claim still deduplicate cleanly.
+        assert_eq!(vault.claim_store_slot(k_refused), None);
+        assert_eq!(vault.claim_store_slot(k_clean), None);
+        assert_eq!(vault.claim_store_slot(k_new), Some(false));
+        assert_eq!(vault.claim_store_slot(k_new), None);
+
+        // (d) Refusal increments vault + global lib_refused and records HRESULT in REFUSED.
+        let global_before = LIB_REFUSED.load(Relaxed);
+        let code = 0x80070057u32 as i32; // E_INVALIDARG
+        let refused_code_before = REFUSED.lock().unwrap().get(&code).copied().unwrap_or(0);
+        vault.record_lib_refusal_code(k_refused, "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", 1, code, &"E_INVALIDARG");
+        assert_eq!(vault.lib_refused.load(Relaxed), 1);
+        assert!(LIB_REFUSED.load(Relaxed) >= global_before + 1);
+        assert!(REFUSED.lock().unwrap().get(&code).copied().unwrap_or(0) >= refused_code_before + 1);
+
+        // (a) Refused key bypasses both contains(&key) and claimed[s], and restore_refused
+        // keeps it replaceable if active-shard storage fails.
+        let s_ref = (k_refused[0] as usize) & (PACK_INDEX_SHARDS - 1);
+        vault.claimed[s_ref].write().unwrap().insert(k_refused);
+        assert_eq!(vault.claim_store_slot(k_refused), Some(true));
+        // Once claimed for replacement, a second concurrent non-refused store dedups.
+        assert_eq!(vault.claim_store_slot(k_refused), None);
+        // Failed active store restores refusal flag so a later attempt retries.
+        vault.restore_refused(k_refused);
+        assert_eq!(vault.claim_store_slot(k_refused), Some(true));
+        // A non-refused key remains deduplicated.
+        assert_eq!(vault.claim_store_slot(k_clean), None);
+
+        // Sealing replacement shard with higher id updates index to newer shard.
+        let (lib5, idx5) = write_test_shard(&dir, 5, &[k_refused], b"new-shard-5");
+        vault.register_sealed_slot(5, lib5.clone(), idx5.clone(), 11, vec![k_refused]);
+        assert_eq!(vault.shard_of(&k_refused), Some(1));
+        assert_eq!(vault.sealed.read().unwrap()[1].id, 5);
+        assert_eq!(vault.shard_of(&k_clean), Some(0));
+
+        // Out-of-order registration of an older id must not clobber the newer shard id.
+        let (lib3, idx3) = write_test_shard(&dir, 3, &[k_refused], b"stale-shard-3");
+        vault.register_sealed_slot(3, lib3, idx3, 13, vec![k_refused]);
+        assert_eq!(vault.shard_of(&k_refused), Some(1));
+        assert_eq!(vault.sealed.read().unwrap()[1].id, 5);
+
+        // (b) Reopening loads shards in ascending id order (1, 3, 5), so shard 5 wins.
+        drop(vault);
+        let _ = (lib1, idx1, lib5, idx5);
+        let reopened = LibShardVault::open_indexed(dir.clone(), false);
+        let ref_idx = reopened.shard_of(&k_refused).expect("refused key should be indexed") as usize;
+        assert_eq!(reopened.sealed.read().unwrap()[ref_idx].id, 5);
+        let clean_idx = reopened.shard_of(&k_clean).expect("clean key should be indexed") as usize;
+        assert_eq!(reopened.sealed.read().unwrap()[clean_idx].id, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lib_shard_refusal_counter_tracks_repeated_refusals_across_keys() {
+        let dir = temp_dir("lib-shard-refused-count");
+        let k1 = [0x12u8; 16];
+        let k2 = [0x34u8; 16];
+        let _ = write_test_shard(&dir, 1, &[k1, k2], b"shard-data");
+        let vault = LibShardVault::open_indexed(dir.clone(), false);
+        let code = 0x80004005u32 as i32; // E_FAIL
+        vault.record_lib_refusal_code(k1, "1212", 1, code, &"E_FAIL");
+        vault.record_lib_refusal_code(k1, "1212", 1, code, &"E_FAIL");
+        vault.record_lib_refusal_code(k2, "3434", 1, code, &"E_FAIL");
+        assert_eq!(vault.lib_refused.load(Relaxed), 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
