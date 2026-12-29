@@ -47,6 +47,8 @@ pub(crate) enum Priority {
     Critical,
     /// Hot UAV surfaces (always `>= HIGH`).
     Elevated,
+    /// Default WDDM priority (used to restore demoted heaps without pinning them above streamed textures).
+    Normal,
     /// Cold upload/readback buffers.
     Low,
     /// Minimum guaranteed residency priority.
@@ -61,6 +63,7 @@ impl Priority {
         match self {
             Self::Critical => PRIORITY_CRITICAL,
             Self::Elevated => D3D12_RESIDENCY_PRIORITY_HIGH,
+            Self::Normal => D3D12_RESIDENCY_PRIORITY_NORMAL,
             Self::Low => D3D12_RESIDENCY_PRIORITY_LOW,
             Self::Minimum | Self::Last => D3D12_RESIDENCY_PRIORITY_MINIMUM,
         }
@@ -974,10 +977,14 @@ fn flag_on(value: Option<&str>) -> bool {
     })
 }
 
-/// Dedicated VRAM threshold (12.5 GiB): cards at or below this default
-/// `LARP_RESIDENCY_PRIORITY` off because raising RT/depth/UAV residency
-/// priority under tight VRAM pressure can evict streamed textures and slow
-/// frames (`05-larp-dilih`). Explicit `LARP_RESIDENCY_PRIORITY=1` overrides.
+/// Dedicated VRAM lower exemption (4 GiB) and upper cutoff (12.5 GiB): cards
+/// strictly inside `4,097..=12,800 MiB` default `LARP_RESIDENCY_PRIORITY` off
+/// (`05-larp-dilih`). Ultra-low-VRAM cards (`<= 4,096 MiB`, e.g. 3 GB Maxwell)
+/// default ON because raising hot RT/DSV/FG/slab priorities above streamed
+/// textures beat default across all regimes (`OFF`: `+6.4% PM`, `5/5` quintiles,
+/// `h4 -12.0%`; `1,282`/`1,536` `+0.36..+0.98 PM`; `vg12 3/3 PASS`). Explicit
+/// `LARP_RESIDENCY_PRIORITY=0|1` overrides.
+const RESIDENCY_LOW_EXEMPT_MB: u32 = 4_096;
 const SMALL_CARD_MB: u32 = 12_800;
 
 /// Dedicated VRAM lower exemption (4 GiB) and upper cutoff (9 GiB): cards
@@ -1010,7 +1017,7 @@ fn on_by_card_threshold(asked: Option<&str>, own_mb: u32, threshold_mb: u32) -> 
 }
 
 fn on_by_card(asked: Option<&str>, own_mb: u32) -> bool {
-    on_by_card_threshold(asked, own_mb, SMALL_CARD_MB)
+    on_by_card_band(asked, own_mb, RESIDENCY_LOW_EXEMPT_MB, SMALL_CARD_MB)
 }
 
 fn env_flag() -> Option<&'static str> {
@@ -1033,6 +1040,7 @@ pub(crate) fn enabled() -> bool {
         tracing::info!(
             on,
             own_mb,
+            low_exempt_mb = RESIDENCY_LOW_EXEMPT_MB,
             threshold_mb = SMALL_CARD_MB,
             "residency: card memory priorities by kind (LARP_RESIDENCY_PRIORITY)"
         );
@@ -1040,8 +1048,18 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
+fn prioritize_committed_for(
+    budget: Option<u64>,
+    sharing: impl FnOnce() -> bool,
+    own_mb: u32,
+) -> bool {
+    let ultra_low = own_mb > 0 && own_mb <= RESIDENCY_LOW_EXEMPT_MB;
+    budget.is_some_and(|b| b != 0) && (ultra_low || !sharing())
+}
+
+#[cfg(test)]
 fn prioritize_committed(budget: Option<u64>, sharing: impl FnOnce() -> bool) -> bool {
-    budget.is_some_and(|b| b != 0) && !sharing()
+    prioritize_committed_for(budget, sharing, 12_288)
 }
 
 fn texture_tier(flags: u32) -> Option<Priority> {
@@ -1063,8 +1081,12 @@ fn texture_tier(flags: u32) -> Option<Priority> {
 /// change priority independently of the heap backing (`01-vodka 05c43d6b`).
 pub(crate) fn for_texture_flags(flags: u32) -> Option<Priority> {
     let tier = texture_tier(flags)?;
-    prioritize_committed(crate::cardmem::figures().map(|f| f.budget), crate::cardmem::share_pool)
-        .then_some(tier)
+    prioritize_committed_for(
+        crate::cardmem::figures().map(|f| f.budget),
+        crate::cardmem::share_pool,
+        crate::vendor::own_mb(),
+    )
+    .then_some(tier)
 }
 
 /// Sets the priority of a committed resource (never a placed one: set its heap's).
@@ -1249,10 +1271,14 @@ mod tests {
             assert!(!flag_on(Some(off)), "{off:?}");
         }
         assert!(super::on_by_card(None, 0));
+        assert!(super::on_by_card(None, 3_017));
+        assert!(super::on_by_card(None, 4_096));
+        assert!(!super::on_by_card(None, 4_097));
         assert!(super::on_by_card(None, 16_384));
         assert!(!super::on_by_card(None, 12_288));
         assert!(!super::on_by_card(None, 8_192));
         assert!(super::on_by_card(Some("1"), 8_192));
+        assert!(!super::on_by_card(Some("0"), 3_017));
         assert!(!super::on_by_card(Some("0"), 24_576));
         assert!(super::on_by_card_band(
             None,
@@ -1355,6 +1381,7 @@ mod tests {
         ]
         .map(|p| p.0 as u32);
         assert!(min == last && last < low && low < normal && normal < high);
+        assert_eq!(Priority::Normal.raw().0 as u32, normal);
         assert!(elevated >= high && critical > elevated && critical < max);
         // W20A-7: +10 MiB steps keep >= HIGH surfaces monotonic and bounded under MAXIMUM.
         let base_uav = super::stepped_priority(Priority::Elevated, 0).0 as u32;
@@ -1409,6 +1436,11 @@ mod tests {
             assert!(prioritize_committed(Some(budget), || false));
             assert!(!prioritize_committed(Some(budget), || true));
         }
+        // Ultra-low-VRAM (`<= 4,096 MiB`) still prioritizes hot committed RT/DSV/UAV textures
+        // even when `share_pool()` is active.
+        assert!(super::prioritize_committed_for(Some(2_497 << 20), || true, 3_017));
+        assert!(super::prioritize_committed_for(Some(2_497 << 20), || true, 4_096));
+        assert!(!super::prioritize_committed_for(Some(2_497 << 20), || true, 4_097));
     }
 
     #[test]

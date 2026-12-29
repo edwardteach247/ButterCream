@@ -1538,10 +1538,11 @@ fn start_warmer() {
                         let desc = heap_desc(kind);
                         // Runs off the critical path (POOLS not held), pre-warming WDDM residency
                         // via `EnqueueMakeResident` before entering the spare pool.
+                        let prio = residency_priority(kind);
                         let heap = match crate::residency::create_resident_heap(
                             &host.device,
                             &desc,
-                            Some(residency_priority(kind)),
+                            (prio != crate::residency::Priority::Normal).then_some(prio),
                         ) {
                             Ok(h) => h,
                             Err(e) => {
@@ -1821,7 +1822,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if let Some(r) = admission_res {
         r.commit();
     }
-    crate::residency::set_heap(device, &heap, residency_priority(kind));
+    let prio = residency_priority(kind);
+    if prio != crate::residency::Priority::Normal {
+        crate::residency::set_heap(device, &heap, prio);
+    }
     crate::made::at("heap of placed buffers", hs);
     crate::hostmem::heap_of_pieces(kind.place(), hs);
     crate::host::name(&heap, || "a heap of placed buffers".into());
@@ -2456,8 +2460,12 @@ pub(crate) fn trim_empty_critical_pc() -> (usize, u64) {
     (count, total_bytes)
 }
 
-fn residency_priority(kind: Kind) -> crate::residency::Priority {
+fn residency_priority_for(kind: Kind, own_mb: u32) -> crate::residency::Priority {
     match kind {
+        // On `<= 4 GiB` GPUs (`3 GB` Maxwell), `CardGeometry` (`~430..550 MiB`)
+        // competes directly with streamed textures; leaving it at `NORMAL` keeps
+        // `Critical` reserved for hot RTs, alias pool, FG, and pinned card heaps.
+        Kind::CardGeometry if own_mb > 0 && own_mb <= 4_096 => crate::residency::Priority::Normal,
         Kind::Card
         | Kind::CardGeometry
         | Kind::CardTransient
@@ -2470,6 +2478,10 @@ fn residency_priority(kind: Kind) -> crate::residency::Priority {
         Kind::CardUpload => crate::residency::Priority::Elevated,
         Kind::Upload | Kind::ReadBack | Kind::Shared => crate::residency::Priority::Low,
     }
+}
+
+fn residency_priority(kind: Kind) -> crate::residency::Priority {
+    residency_priority_for(kind, crate::vendor::own_mb())
 }
 
 /// Re-applies high residency priority to all live card heaps after a VRAM spill
@@ -3721,6 +3733,22 @@ mod tests {
         );
         assert_eq!(
             residency_priority(Kind::CardTexTilesFine),
+            crate::residency::Priority::Critical
+        );
+        assert_eq!(
+            residency_priority_for(Kind::CardGeometry, 3_017),
+            crate::residency::Priority::Normal
+        );
+        assert_eq!(
+            residency_priority_for(Kind::CardGeometry, 4_096),
+            crate::residency::Priority::Normal
+        );
+        assert_eq!(
+            residency_priority_for(Kind::CardGeometry, 8_192),
+            crate::residency::Priority::Critical
+        );
+        assert_eq!(
+            residency_priority_for(Kind::Card, 3_017),
             crate::residency::Priority::Critical
         );
         assert_eq!(
