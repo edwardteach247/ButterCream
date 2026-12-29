@@ -163,6 +163,15 @@ pub(super) fn resolve_buffer_pick(
     (Some(Picked { window, copy, watch, entry: installed.entry }), retry)
 }
 
+#[inline(always)]
+fn prefetch_heap_mirror_slot(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    index: u32,
+) {
+    host.prefetch_pick_slot(index, heap.handle(index).unwrap_or(0));
+}
+
 pub(super) fn mirror_heap_slot(
     heap: &crate::descriptor::Heap,
     host: &crate::descriptor::host::HostHeap,
@@ -197,7 +206,18 @@ pub(super) fn process_heap_mirror_chunks(job: &HeapMirrorJob) {
             break;
         }
         let end = (start + chunk).min(len);
+        let prime_end = end.min(start + 4);
+        for j in start..prime_end {
+            // SAFETY: `j < prime_end <= end <= len`.
+            let next_idx = unsafe { *job.slots_ptr.add(j) };
+            prefetch_heap_mirror_slot(heap, host, next_idx);
+        }
         for k in start..end {
+            if k + 4 < end {
+                // SAFETY: `k + 4 < end <= len`.
+                let next_idx = unsafe { *job.slots_ptr.add(k + 4) };
+                prefetch_heap_mirror_slot(heap, host, next_idx);
+            }
             // SAFETY: `k < len`; every `k` is owned exclusively by this chunk.
             let index = unsafe { *job.slots_ptr.add(k) };
             let picked = mirror_heap_slot(heap, host, index);
@@ -944,7 +964,14 @@ fn heap_catch_up_for_submit(
             results.reserve(slots.len());
             let _walk = crate::descriptor::host::HeapPassWalk::enter();
             let _retire_batch = crate::descriptor::host::batch_retire_guard();
-            for &index in slots.iter() {
+            let prime = slots.len().min(4);
+            for &next_idx in &slots[..prime] {
+                prefetch_heap_mirror_slot(heap, host, next_idx);
+            }
+            for (pos, &index) in slots.iter().enumerate() {
+                if let Some(&next_idx) = slots.get(pos + 4) {
+                    prefetch_heap_mirror_slot(heap, host, next_idx);
+                }
                 results.push(mirror_heap_slot(heap, host, index));
             }
         }
@@ -2357,14 +2384,30 @@ impl Picks {
 
     /// Replaces `slot`'s picked record, skipping all index mutations and
     /// `spans_cache` invalidation when the new record is identical to the old,
-    /// and avoiding redundant `entry`/`watch` remove+insert when unchanged.
+    /// avoiding redundant `entry`/`watch` remove+insert when unchanged, and
+    /// collapsing `slot_get` + repeated `slot_entry_mut` two-level page walks
+    /// into a single lookup + one optional pos writeback.
     pub(super) fn replace(&mut self, slot: u32, next: Option<Picked>) -> bool {
-        match (self.slot_get(slot), &next) {
+        enum ReplaceAction {
+            Put(Picked),
+            Take,
+            Update {
+                was: Picked,
+                was_entry_pos: u32,
+                was_watch_pos: [u32; 2],
+                was_window_pos: u32,
+                cur_entry: Option<u32>,
+                cur_watch: (u64, u64),
+                cur_window: bool,
+                same_copy: bool,
+                same_shadow_range: Option<(bool, usize, u64, u64, u64, u64)>,
+                new_copy: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+            },
+        }
+        let action = match (self.slot_entry_mut(slot), next) {
             (None, None) => return true,
-            (Some(old), Some(new)) if picked_eq(old, new) => return true,
-            (Some(_), Some(_)) => {
-                let new = next.unwrap();
-                let cell = self.slot_entry_mut(slot).unwrap();
+            (Some(cell), Some(new)) if picked_eq(&cell.picked, &new) => return true,
+            (Some(cell), Some(new)) => {
                 let was_entry_pos = cell.entry_pos;
                 let was_watch_pos = cell.watch_pos;
                 let was_window_pos = cell.window_pos;
@@ -2397,13 +2440,53 @@ impl Picks {
                 } else {
                     None
                 };
+                ReplaceAction::Update {
+                    was,
+                    was_entry_pos,
+                    was_watch_pos,
+                    was_window_pos,
+                    cur_entry,
+                    cur_watch,
+                    cur_window,
+                    same_copy,
+                    same_shadow_range,
+                    new_copy,
+                }
+            }
+            (None, Some(new)) => ReplaceAction::Put(new),
+            (Some(_), None) => ReplaceAction::Take,
+        };
+        match action {
+            ReplaceAction::Put(new) => {
+                self.put(slot, new);
+            }
+            ReplaceAction::Take => {
+                if let Some(was) = self.take(slot)
+                    && let Some((shadow, _, _)) = was.copy
+                {
+                    self.retire_shadow(shadow);
+                }
+            }
+            ReplaceAction::Update {
+                was,
+                was_entry_pos,
+                was_watch_pos,
+                was_window_pos,
+                cur_entry,
+                cur_watch,
+                cur_window,
+                same_copy,
+                same_shadow_range,
+                new_copy,
+            } => {
+                let mut new_entry_pos = None;
                 if was.entry != cur_entry {
                     if let Some(entry) = was.entry {
                         self.remove_entry(entry, slot, was_entry_pos);
                     }
-                    let new_entry_pos = cur_entry.map_or(0, |entry| self.insert_entry(entry, slot));
-                    self.slot_entry_mut(slot).unwrap().entry_pos = new_entry_pos;
+                    new_entry_pos = Some(cur_entry.map_or(0, |entry| self.insert_entry(entry, slot)));
                 }
+                let mut new_watch_pos = None;
                 if was.watch != cur_watch {
                     // Fast path: when both old and new watches lie in the same single 4 MiB
                     // bucket, update the bucket entry in place (avoids `swap_remove` and the
@@ -2423,18 +2506,30 @@ impl Picks {
                     };
                     if !updated_in_place {
                         self.remove_watch(slot, was.watch, was_watch_pos);
-                        let new_watch_pos = self.insert_watch(slot, cur_watch);
-                        self.slot_entry_mut(slot).unwrap().watch_pos = new_watch_pos;
+                        new_watch_pos = Some(self.insert_watch(slot, cur_watch));
                     }
                 }
+                let mut new_window_pos = None;
                 let old_win = was.window.then(|| crate::shadow::window_watch(was.watch));
                 let new_win = cur_window.then(|| crate::shadow::window_watch(cur_watch));
                 if old_win != new_win {
                     if let Some(win) = old_win {
                         self.remove_window(win, slot, was_window_pos);
                     }
-                    let new_window_pos = new_win.map_or(0, |win| self.insert_window(win, slot));
-                    self.slot_entry_mut(slot).unwrap().window_pos = new_window_pos;
+                    new_window_pos = Some(new_win.map_or(0, |win| self.insert_window(win, slot)));
+                }
+                if (new_entry_pos.is_some() || new_watch_pos.is_some() || new_window_pos.is_some())
+                    && let Some(cell) = self.slot_entry_mut(slot)
+                {
+                    if let Some(pos) = new_entry_pos {
+                        cell.entry_pos = pos;
+                    }
+                    if let Some(pos) = new_watch_pos {
+                        cell.watch_pos = pos;
+                    }
+                    if let Some(pos) = new_window_pos {
+                        cell.window_pos = pos;
+                    }
                 }
                 if let Some((needs_update, key, old_f, old_t, new_f, new_t)) = same_shadow_range {
                     if needs_update {
@@ -2459,17 +2554,7 @@ impl Picks {
                         self.insert_span(&shadow, from, to);
                     }
                 }
-                return false;
             }
-            _ => {}
-        }
-        if let Some(was) = self.take(slot)
-            && let Some((shadow, _, _)) = was.copy
-        {
-            self.retire_shadow(shadow);
-        }
-        if let Some(new) = next {
-            self.put(slot, new);
         }
         false
     }
@@ -3031,5 +3116,63 @@ mod tests {
         assert_eq!(n_empty, 0);
         assert_eq!(taken_empty, [None, None]);
         assert_eq!(slots, [Some((12, 11, "future")), None]);
+    }
+
+    #[test]
+    fn picks_replace_preserves_intrusive_indices_across_all_transitions() {
+        let mut picks = Picks::default();
+        let mk = |entry, watch, window| Picked {
+            copy: None,
+            watch,
+            window,
+            entry,
+        };
+        // None -> None is a no-op returning unchanged=true.
+        assert!(picks.replace(10, None));
+        assert!(picks.slot_get(10).is_none());
+
+        // Populate two slots sharing an entry, 4 MiB watch bucket, and loose window.
+        let w0 = (0x1000_0000, 0x1000_1000);
+        let win0 = crate::shadow::window_watch(w0);
+        assert!(!picks.replace(10, Some(mk(Some(7), w0, true))));
+        assert!(!picks.replace(20, Some(mk(Some(7), w0, true))));
+        assert_eq!(picks.by_entry[&7].contains(10), true);
+        assert_eq!(picks.by_entry[&7].contains(20), true);
+        assert_eq!(picks.by_window[&win0], vec![10, 20]);
+
+        // Some -> Some(eq) returns unchanged=true without moving indices.
+        assert!(picks.replace(10, Some(mk(Some(7), w0, true))));
+
+        // Some -> Some changing entry + cross-bucket watch + window triggers
+        // swap_remove on slot 10 and must keep slot 20's intrusive positions valid.
+        let w1 = (0x2000_0000, 0x2000_2000);
+        let win1 = crate::shadow::window_watch(w1);
+        assert!(!picks.replace(10, Some(mk(Some(9), w1, true))));
+        assert!(picks.by_entry[&7].contains(20));
+        assert!(!picks.by_entry[&7].contains(10));
+        assert!(picks.by_entry[&9].contains(10));
+        assert_eq!(picks.by_window[&win0], vec![20]);
+        assert_eq!(picks.by_window[&win1], vec![10]);
+
+        // Slot 10 same-bucket watch update hits the in-place fast path and keeps pos intact.
+        let w1b = (0x2000_0100, 0x2000_2100);
+        assert!(!picks.replace(10, Some(mk(Some(9), w1b, true))));
+        let b1 = w1b.0 >> SMALL_WATCH_SHIFT;
+        let p10 = picks.slot_entry_mut(10).unwrap().watch_pos[0] as usize;
+        assert_eq!(picks.by_watch_small[&b1][p10], (w1b.0, w1b.1, 10));
+
+        // Slot 20 must still cleanly remove itself using its updated intrusive indices.
+        assert!(!picks.replace(20, None));
+        assert!(picks.slot_get(20).is_none());
+        assert!(!picks.by_entry.contains_key(&7));
+        assert!(!picks.by_window.contains_key(&win0));
+
+        // Slot 10 transitions to window=false and then None cleanly.
+        assert!(!picks.replace(10, Some(mk(None, w1b, false))));
+        assert!(!picks.by_entry.contains_key(&9));
+        assert!(!picks.by_window.contains_key(&win1));
+        assert!(!picks.replace(10, None));
+        assert!(picks.by_watch_small.is_empty());
+        assert!(picks.by_window_buckets.is_empty());
     }
 }

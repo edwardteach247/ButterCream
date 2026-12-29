@@ -5934,6 +5934,54 @@ fn view_object_addr(view: &View) -> u64 {
         let _ = index;
     }
 
+    /// Prefetches `indirection[index]`, `made[index]`, `buffer_held[word]`,
+    /// `is_registry_tex[word]`, `is_buffer[word]`, `handle`, and `STRIPE[handle]`
+    /// ahead of `mirror_heap_slot` (`heap_catch_up_for_submit` / `HeapMirrorPool`).
+    #[inline(always)]
+    pub(crate) fn prefetch_pick_slot(&self, index: u32, handle: u64) {
+        if let Some(ind) = self.indirection.as_ref() {
+            ind.prefetch_lookup(index);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if (index as usize) < self.made.len() {
+            let word = (index as usize) >> 6;
+            // SAFETY: `_mm_prefetch` is a non-faulting hint; `index < self.made.len()`.
+            unsafe {
+                std::arch::x86_64::_mm_prefetch(
+                    self.made.as_ptr().add(index as usize).cast::<i8>(),
+                    std::arch::x86_64::_MM_HINT_T0,
+                );
+                if let Some(w) = self.buffer_held.get(word) {
+                    std::arch::x86_64::_mm_prefetch(
+                        std::ptr::from_ref(w).cast::<i8>(),
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+                if let Some(w) = self.is_registry_tex.get(word) {
+                    std::arch::x86_64::_mm_prefetch(
+                        std::ptr::from_ref(w).cast::<i8>(),
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+                if let Some(w) = self.is_buffer.get(word) {
+                    std::arch::x86_64::_mm_prefetch(
+                        std::ptr::from_ref(w).cast::<i8>(),
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+                if handle != 0 {
+                    std::arch::x86_64::_mm_prefetch(
+                        handle as *const i8,
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                    super::prefetch_stripe(handle);
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (index, handle);
+    }
+
     /// Lock-free fast-return for `mirror_by_discard` (`CopyDescriptors` / write
     /// callers): skip `make_from_with`'s large stack frame and `stripe.lock()`
     /// when this non-registry slot already holds the exact live key, is

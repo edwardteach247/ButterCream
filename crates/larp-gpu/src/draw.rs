@@ -231,15 +231,18 @@ fn prefetch_t0<T>(ptr: *const T) {
     let _ = ptr;
 }
 
-/// Prefetches `Built` cache lines 0 (`made..shift_epoch`) and 1 (`chunk..has_bytes`).
+/// Prefetches `Built` cache lines 0 (`made..shift_epoch`), 1 (`chunk..has_bytes`),
+/// and 2 (`counts`, `owing_lo`, `owing_hi`).
 #[cfg(any(not(feature = "diagnostics"), test))]
 #[inline(always)]
 fn prefetch_built_cl0_cl1(b: &Built) {
     let p: *const Built = b;
     prefetch_t0(p);
     // `Built` is `#[repr(C, align(64))]` with CL1 (`chunk`, `offset`, `word_len`,
-    // `mirror_epoch`, `mirror_first`, `mirror_count`, `has_bytes`) at byte offset 64.
+    // `mirror_epoch`, `mirror_first`, `mirror_count`, `has_bytes`) at byte offset 64
+    // and CL2 (`counts`, `owing_lo`, `owing_hi`) at byte offset 128.
     prefetch_t0(p.cast::<u8>().wrapping_add(64));
+    prefetch_t0(p.cast::<u8>().wrapping_add(128));
 }
 
 #[inline(never)]
@@ -8467,11 +8470,12 @@ impl State {
         let (heap_key, slot_va) = self.direct_slot_va(compute, d, heap_bounds)?;
         if slot_va != 0 && slot_va != u64::MAX {
             prefetch_t0(slot_va as *const u8);
+            crate::descriptor::prefetch_stripe(slot_va);
         }
         let end_flags = d.end | if cbv { DIRECT_CBV_KEY } else { 0 };
         let probe = self.direct.prefetch_handle_miss_probe(slot_va, end_flags);
-        let (rec_i, rec_gen) = crate::descriptor::view_head(slot_va)?;
         let refresh_key = list.refresh_key();
+        let (rec_i, rec_gen) = crate::descriptor::view_head(slot_va)?;
         let set = match self.direct.get_handle_with_probe(
             refresh_key,
             heap_key as u64,
@@ -9383,6 +9387,7 @@ impl State {
                 && let Some((_, next_va)) = self.direct_slot_va(compute, nd, &mut dc_heap_bounds)
             {
                 prefetch_t0(next_va as *const u8);
+                crate::descriptor::prefetch_stripe(next_va);
                 self.direct.prefetch_handle_miss(next_va, nd.end | DIRECT_CBV_KEY);
             }
             if larp_shader::emit::is_direct_constant_slot(slot) {
@@ -13220,6 +13225,12 @@ impl State {
                 prefetch_t0(s0 as *const SlotTable);
             }
         }
+        if let Some(tp1) = tables.get(1) {
+            prefetch_t0(tp1 as *const crate::pipeline::host::TablePlan);
+            if let Some(s1) = self.table_slots[c].get(usize::from(tp1.slot)) {
+                prefetch_t0(s1 as *const SlotTable);
+            }
+        }
         let list_id = list.id();
         let live_serial = self.live.serial();
         // The counts the lists stand under, before any record's slot is
@@ -13289,19 +13300,37 @@ impl State {
             let part = self.part;
             let scratch_lists = &mut self.scratch.lists;
             let scratch_made = &mut self.scratch.made;
+            // `s0` was prefetched before `stage_counts`/`heap.bounds()`/`dirty_ring.epoch()`;
+            // now pull `Built` CL0+CL1+CL2 ahead of iteration 0.
+            if let Some(tp0) = tables.first()
+                && let Some(s0) = table_slots.get(usize::from(tp0.slot))
+                && s0.state_gen == slot_gen
+            {
+                match s0.described {
+                    Described::Transient(_) => prefetch_built_cl0_cl1(&s0.built),
+                    Described::Persistent(i) => persistent.prefetch(i),
+                    Described::None => {}
+                }
+            }
             while tp_idx < tables.len() {
                 let table_plan = &tables[tp_idx];
-                if let Some(next_tp) = tables.get(tp_idx + 1) {
-                    prefetch_t0(next_tp as *const crate::pipeline::host::TablePlan);
-                    if let Some(ns) = table_slots.get(usize::from(next_tp.slot)) {
-                        prefetch_t0(ns as *const SlotTable);
-                        if ns.state_gen == slot_gen {
-                            match ns.described {
-                                Described::Transient(_) => prefetch_built_cl0_cl1(&ns.built),
-                                Described::Persistent(i) => persistent.prefetch(i),
-                                Described::None => {}
-                            }
-                        }
+                // 2-stage lookahead: bring `TablePlan`+`SlotTable` at +2, and
+                // `Box<Built>` CL0+CL1+CL2 at +1 (whose `SlotTable` was warmed
+                // by the previous step or function entry).
+                if let Some(tp2) = tables.get(tp_idx + 2) {
+                    prefetch_t0(tp2 as *const crate::pipeline::host::TablePlan);
+                    if let Some(s2) = table_slots.get(usize::from(tp2.slot)) {
+                        prefetch_t0(s2 as *const SlotTable);
+                    }
+                }
+                if let Some(next_tp) = tables.get(tp_idx + 1)
+                    && let Some(ns) = table_slots.get(usize::from(next_tp.slot))
+                    && ns.state_gen == slot_gen
+                {
+                    match ns.described {
+                        Described::Transient(_) => prefetch_built_cl0_cl1(&ns.built),
+                        Described::Persistent(i) => persistent.prefetch(i),
+                        Described::None => {}
                     }
                 }
                 let slot = table_plan.slot;
@@ -13326,8 +13355,8 @@ impl State {
                 let (at, b, writes) = match described {
                     Described::Transient(_) => (At::Slot(slot), &*slot_entry.built, 0),
                     Described::Persistent(i) => {
-                        let writes = crate::tablefill::writes(i);
                         let Some(b) = persistent.get(i) else {
+                            let writes = crate::tablefill::writes(i);
                             fast_break = FastBreak::StandMiss {
                                 at: At::Persistent(i),
                                 described,
@@ -13337,25 +13366,26 @@ impl State {
                             };
                             break;
                         };
-                        (At::Persistent(i), b, writes)
+                        (At::Persistent(i), b, crate::tablefill::writes(i))
                     }
                     Described::None => {
                         fast_break = FastBreak::Undescribed { slot, table };
                         break;
                     }
                 };
-                let core_standing = b.made
+                let base_standing = b.made
                     && b.part == part
                     && b.list == list_id
                     && b.live == live_serial
                     && b.heap == heap_key
                     && b.writes == writes
-                    && (!pack_t252 || !b.has_dynamic_slots || b.shift_epoch == now_shift_epoch)
-                    && Self::standing_invalidation_fresh(b, now);
-                if !core_standing {
+                    && (!pack_t252 || !b.has_dynamic_slots || b.shift_epoch == now_shift_epoch);
+                if !base_standing {
                     fast_break = FastBreak::StandMiss { at, described, first, table, writes };
                     break;
                 }
+                // Check CL0/CL1 shape gates before touching CL2 `b.counts` in
+                // `standing_invalidation_fresh` so `NeedFullCheck` exits skip CL2.
                 let simple_shape = b.owed == 0
                     && !b.has_packed_shift
                     && !b.has_bytes
@@ -13367,6 +13397,10 @@ impl State {
                         <= b.word_len;
                 if !simple_shape {
                     fast_break = FastBreak::NeedFullCheck { at, described, first, table, writes };
+                    break;
+                }
+                if !Self::standing_invalidation_fresh(b, now) {
+                    fast_break = FastBreak::StandMiss { at, described, first, table, writes };
                     break;
                 }
                 let mirror_ok = match b.mirror_fresh_fast(first, mirror_epoch) {
@@ -14485,7 +14519,11 @@ impl State {
                 // SAFETY: `j < prime <= n_entries == built.entries.len()`.
                 let next_k = unsafe { (*entries_ptr.add(j)) & tablefill::INDEX };
                 if all_in_heap || next_k < req.in_heap {
-                    prefetch_t0((req.table + u64::from(next_k) * 32) as *const u8);
+                    let next_h = req.table + u64::from(next_k) * 32;
+                    prefetch_t0(next_h as *const u8);
+                    if !is_transient {
+                        crate::descriptor::prefetch_stripe(next_h);
+                    }
                 }
             }
         }
@@ -14500,7 +14538,11 @@ impl State {
                 // SAFETY: `i + 4 < n_entries == built.entries.len()`.
                 let next_k = unsafe { (*entries_ptr.add(i + 4)) & tablefill::INDEX };
                 if all_in_heap || next_k < req.in_heap {
-                    prefetch_t0((req.table + u64::from(next_k) * 32) as *const u8);
+                    let next_h = req.table + u64::from(next_k) * 32;
+                    prefetch_t0(next_h as *const u8);
+                    if !is_transient {
+                        crate::descriptor::prefetch_stripe(next_h);
+                    }
                 }
             }
             // SAFETY: `i < n_entries == built.entries.len()`.
@@ -14737,15 +14779,21 @@ impl State {
                                 let next_k = unsafe { (*entries_ptr.add(i + 1)) & tablefill::INDEX };
                                 if req.reads.has_fast(reads_single, reads_bits0, next_k) {
                                     // SAFETY: when `looked_reused`, `built.records[i + 1]` holds the exact
-                                    // `prepare_with_prefetch` snapshot sequentially in L1D; otherwise `all_in_heap`
-                                    // guarantees 32 readable bytes in the immutable transient table (prefetched at `i + 4`).
-                                    let next_rec = if looked_reused {
-                                        unsafe { (*records_ptr.add(i + 1)).0 }
+                                    // 32B-aligned `prepare_with_prefetch` snapshot in L1D — read only the
+                                    // 3 scalars needed for TLS peek instead of copying all 32 bytes.
+                                    // Otherwise `all_in_heap` guarantees 32 readable bytes in the immutable
+                                    // transient table (prefetched at `i + 4`).
+                                    let (w0, w1, w3_lo) = if looked_reused {
+                                        unsafe {
+                                            let rp = std::ptr::addr_of!((*records_ptr.add(i + 1)).0).cast::<u64>();
+                                            (rp.read(), rp.add(1).read(), rp.add(3).read() as u32)
+                                        }
                                     } else {
                                         let next_ptr = (req.table + u64::from(next_k) * 32) as *const [u64; 4];
-                                        unsafe { next_ptr.read_unaligned() }
+                                        let next_rec = unsafe { next_ptr.read_unaligned() };
+                                        prefetched_rec.write(next_rec);
+                                        (next_rec[0], next_rec[1], next_rec[3] as u32)
                                     };
-                                    let (w0, w1, w3_lo) = (next_rec[0], next_rec[1], next_rec[3] as u32);
                                     let next_tls = if let Some((next_n, next_q, next_kept)) =
                                         stage_ctx.tls_peek_kept_for_raw(w0, w1, w3_lo)
                                     {
@@ -14756,9 +14804,6 @@ impl State {
                                         None
                                     };
                                     prefetched_idx = i + 1;
-                                    if !looked_reused {
-                                        prefetched_rec.write(next_rec);
-                                    }
                                     prefetched_tls = next_tls;
                                 }
                             }
