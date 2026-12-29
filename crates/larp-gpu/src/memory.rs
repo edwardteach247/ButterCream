@@ -112,7 +112,7 @@ struct Memory {
     /// The frame now, for `Numbered::used`.
     now: u64,
     /// Pages asked for this frame that are not the title's memory.
-    refused: std::collections::HashSet<u64>,
+    refused: crate::host::FastSet<u64>,
     /// Unmappable fault pages already reported at WARN (capped to bound memory).
     refused_logged: std::collections::HashSet<u64>,
 }
@@ -229,7 +229,6 @@ static MEMORY_FIRST_FAULT_LOGGED: std::sync::atomic::AtomicBool = std::sync::ato
 
 const HINT_BUCKETS: usize = 16_384; // 1 MiB folded buckets (address >> 20)
 const HINT_RETIRED: usize = 1_024; // retirement generation slots per hashed 64 KiB page
-#[cfg(test)]
 const HINT_MAX_SPAN_BUCKETS: u64 = 64;
 const RECENT_SETS: usize = 16;
 const RECENT_SLOTS: usize = 4;
@@ -272,6 +271,7 @@ impl Hints {
         &self.starts[bucket_index(region_1m)]
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     fn bucket_empty(&self, address: u64) -> bool {
         self.bucket(address >> 20)
@@ -279,7 +279,14 @@ impl Hints {
             == 0
     }
 
-    #[cfg(test)]
+    #[inline]
+    fn page_bucket_empty(&self, page: u64) -> bool {
+        // 1 MiB = 16 * 64 KiB pages (`page >> 4 == (page * PAGE) >> 20`).
+        self.bucket(page >> 4)
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+    }
+
     #[inline]
     fn span_empty(&self, address: u64, len: u64) -> bool {
         if len == 0 {
@@ -315,6 +322,12 @@ impl Hints {
     }
 
     #[inline]
+    fn revoke_page(&self, page: u64) {
+        self.generation(page)
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline]
     fn recent_hit(&self, page: u64, page_gen: u64, frame: u64) -> bool {
         RECENT_PAGES.with(|sets| {
             let set = &sets[(page_hash(page) >> 60) as usize];
@@ -336,13 +349,25 @@ impl Hints {
     fn record_recent(&self, page: u64, page_gen: u64, frame: u64) {
         RECENT_PAGES.with(|sets| {
             let set = &sets[(page_hash(page) >> 60) as usize];
-            let next = set.next.get();
-            set.slots[next].set(Some(RecentPage {
+            let entry = Some(RecentPage {
                 id: self.id,
                 page,
                 generation: page_gen,
                 frame,
-            }));
+            });
+            // Refresh an existing entry for the same `(id, page)` in place so
+            // frame-to-frame refreshes do not duplicate one page across all 4 slots.
+            for slot in &set.slots {
+                if let Some(hit) = slot.get()
+                    && hit.id == self.id
+                    && hit.page == page
+                {
+                    slot.set(entry);
+                    return;
+                }
+            }
+            let next = set.next.get();
+            set.slots[next].set(entry);
             set.next.set((next + 1) % RECENT_SLOTS);
         });
     }
@@ -714,7 +739,7 @@ impl Memory {
             MEMORY_RECENT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(());
         }
-        if self.hints.bucket_empty(page * PAGE) {
+        if self.hints.page_bucket_empty(page) {
             MEMORY_BUCKET_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         } else {
             let n = self.copy_number(page);
@@ -788,7 +813,15 @@ impl Memory {
                     let (first, len) = shadow.span();
                     section.map_or((first, len), |(at, n)| (first + at, n))
                 };
-                for (page, off) in whole_copy_fills(first, len, |page| self.copy_number(page) != 0) {
+                let span_empty = self.hints.span_empty(first, len);
+                let fills = if span_empty {
+                    whole_copy_fills(first, len, |_| false)
+                } else {
+                    whole_copy_fills(first, len, |p| {
+                        !self.hints.page_bucket_empty(p) && self.copy_number(p) != 0
+                    })
+                };
+                for (page, off) in fills {
                     self.fill(
                         page,
                         CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
@@ -859,6 +892,8 @@ impl Memory {
             self.hints.insert_page(page);
         } else if prev != 0 && n == 0 {
             self.hints.remove_page(page);
+        } else if prev != 0 && prev != n {
+            self.hints.revoke_page(page);
         }
         if self.directory.is_none() {
             self.staged_offsets[page_idx] = offset;
@@ -1010,7 +1045,11 @@ impl Memory {
         let (retry, hits, hit_bytes) = drain_prereg_slabs(
             drained,
             live_copies,
-            |start| this.borrow().copy_number(start / PAGE) != 0,
+            |start| {
+                let m = this.borrow();
+                let page = start / PAGE;
+                !m.hints.page_bucket_empty(page) && m.copy_number(page) != 0
+            },
             |start| {
                 let mut m = this.borrow_mut();
                 let handed_before = m.handed;
@@ -1975,6 +2014,97 @@ mod tests {
 
         unregister_slab(slab);
         assert!(prereg_bucket_empty(slab));
+    }
+
+    #[test]
+    fn hints_recent_ring_updates_in_place_across_frames_without_self_eviction() {
+        let hints = Hints::new();
+        // Find 5 distinct pages that hash into the exact same TLS set (top 4 bits of `page_hash`).
+        let target_set = (page_hash(0x100) >> 60) as usize;
+        let same_set: Vec<u64> = (0x100u64..0x2000)
+            .filter(|&p| (page_hash(p) >> 60) as usize == target_set)
+            .take(5)
+            .collect();
+        assert_eq!(same_set.len(), 5);
+        for &p in &same_set {
+            hints.insert_page(p);
+        }
+        let gens: Vec<u64> = same_set
+            .iter()
+            .map(|&p| hints.generation(p).load(std::sync::atomic::Ordering::Acquire))
+            .collect();
+
+        // Populate all 4 ring slots with pages 0..4 on frame 100.
+        for i in 0..4 {
+            hints.record_recent(same_set[i], gens[i], 100);
+        }
+        for i in 0..4 {
+            assert!(hints.recent_hit(same_set[i], gens[i], 100), "slot {i} should hit on frame 100");
+        }
+
+        // Refreshing page 0 across 6 consecutive frames must update its own slot in place
+        // and NEVER evict pages 1, 2, or 3 from the 4-slot ring.
+        for frame in 101..=106 {
+            assert!(!hints.recent_hit(same_set[0], gens[0], frame));
+            hints.record_recent(same_set[0], gens[0], frame);
+            assert!(hints.recent_hit(same_set[0], gens[0], frame));
+        }
+        for i in 1..4 {
+            assert!(
+                hints.recent_hit(same_set[i], gens[i], 100),
+                "sibling page {i} must remain intact after refreshing page 0 across frames"
+            );
+        }
+
+        // A 5th distinct page in the same set replaces round-robin slot 0 (page 0),
+        // leaving siblings 1..3 intact.
+        hints.record_recent(same_set[4], gens[4], 106);
+        assert!(hints.recent_hit(same_set[4], gens[4], 106));
+        assert!(!hints.recent_hit(same_set[0], gens[0], 106));
+        for i in 1..4 {
+            assert!(hints.recent_hit(same_set[i], gens[i], 100));
+        }
+
+        // `revoke_page` invalidates a cached slot without changing the 1 MiB bucket count.
+        assert!(!hints.page_bucket_empty(same_set[4]));
+        hints.revoke_page(same_set[4]);
+        assert!(!hints.page_bucket_empty(same_set[4]));
+        let new_gen = hints.generation(same_set[4]).load(std::sync::atomic::Ordering::Acquire);
+        assert_ne!(new_gen, gens[4]);
+        assert!(!hints.recent_hit(same_set[4], new_gen, 106));
+
+        for &p in &same_set {
+            hints.remove_page(p);
+        }
+        for &p in &same_set {
+            assert!(hints.page_bucket_empty(p));
+        }
+    }
+
+    #[test]
+    fn hints_span_empty_accelerates_whole_copy_fills() {
+        let hints = Hints::new();
+        let base = 4 * CELL; // 16 MiB aligned
+        assert!(hints.span_empty(base, CELL));
+        let empty_fills = whole_copy_fills(base, CELL, |_| false);
+        assert_eq!(empty_fills.len(), (CELL / PAGE) as usize);
+
+        // Once one page inside the 4 MiB cell is inserted, span_empty turns false and
+        // page_bucket_empty pinpoints only its 1 MiB sub-bucket.
+        let occupied_page = (base + (2 << 20)) / PAGE;
+        hints.insert_page(occupied_page);
+        assert!(!hints.span_empty(base, CELL));
+        assert!(hints.page_bucket_empty(base / PAGE));
+        assert!(!hints.page_bucket_empty(occupied_page));
+
+        let partial = whole_copy_fills(base, CELL, |p| {
+            !hints.page_bucket_empty(p) && p == occupied_page
+        });
+        assert_eq!(partial.len(), (CELL / PAGE) as usize - 1);
+        assert!(!partial.iter().any(|&(p, _)| p == occupied_page));
+
+        hints.remove_page(occupied_page);
+        assert!(hints.span_empty(base, CELL));
     }
 }
 

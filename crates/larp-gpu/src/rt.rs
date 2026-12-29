@@ -2014,6 +2014,10 @@ static C_SCRATCH_LOST_WITH: AtomicU64 = AtomicU64::new(0);
 /// `NS3-8.1 #10` (`09-darner 0ad8d89e`): temporary CPU->upload copies for streamed RT inputs
 /// whose shadow copy was absent (avoids permanently opening the page in title-memory mode).
 static C_COPY_FOR_NOW: AtomicU64 = AtomicU64::new(0);
+/// `WL-B07` (clean-room): TLAS-in-TLAS instance references skipped (self-ref or known `s.top`),
+/// and BLAS `PERFORM_UPDATE` requests rejected by exact `GeomShape` equality despite matching `geom_sig`.
+static C_SKIPPED_TLAS_IN_TLAS: AtomicU64 = AtomicU64::new(0);
+static C_BLAS_SHAPE_MISMATCH: AtomicU64 = AtomicU64::new(0);
 static NEXT_BUILD_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// Whether overlapping `CopyRaytracingAccelerationStructure` calls are staged
@@ -2189,6 +2193,9 @@ struct Structure {
     /// Stable signature of the geometry/instance layout used when this structure was built,
     /// checked before permitting an in-place `PERFORM_UPDATE`.
     geom_sig: u64,
+    /// Exact geometry topology shapes for updatable BLASes (`WL-B07`, clean-room);
+    /// empty for TLASes and non-updatable structures (zero heap allocation).
+    geom_shapes: Box<[GeomShape]>,
     /// A top level: the bottom levels alive when it was built (what its instances may name).
     holds: Option<Arc<Holds>>,
     /// A bottom level's copy of its positions, a top level's instance
@@ -8875,7 +8882,14 @@ impl Job {
         let current = if self.flags & 0x20 == 0 || self.forbids_update() {
             None
         } else if let Some(prior) = prior {
-            (!prior.refused).then_some(BuildSource {
+            let same_shape = self.top
+                || blas_jobs_shapes_equal(
+                    &prior.geometries,
+                    &prior.transforms,
+                    &self.geometries,
+                    &self.transforms,
+                );
+            (!prior.refused && same_shape).then_some(BuildSource {
                 layout: (
                     prior.top,
                     structure_updatable(prior.flags, !prior.positions.is_empty()),
@@ -10550,6 +10564,7 @@ fn reuse(dest: u64, hit: cache::Hit, rehydrate_fp: Option<RehydrateFingerprint>)
                 updatable: false,
                 build_flags: 0,
                 geom_sig: 0,
+                geom_shapes: Box::new([]),
                 holds: None,
                 range: range.map(RangeOwner::new),
                 ranges: None,
@@ -10797,6 +10812,7 @@ fn record_copy(
     let from = m.get(&source).expect("verified source under MAP above");
     let (from_gpu, from_size, top, holds) = (from.gpu, from.size, from.top, from.holds.clone());
     let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
+    let geom_shapes = from.geom_shapes.clone();
     let omm_arrays = from.omm_arrays.clone();
     let omms = from.omms.clone();
     // A compacted structure takes updates as its source did (D3D12 keeps in it what an
@@ -11053,6 +11069,7 @@ fn record_copy(
             updatable,
             build_flags,
             geom_sig,
+            geom_shapes,
             holds,
             range,
             ranges,
@@ -16103,7 +16120,18 @@ fn record_jobs(
                         C[C_DECODED].fetch_add(n, Ordering::Relaxed);
                     }
                 } else {
+                    {
+                        let sc_ref = &mut *sc;
+                        let job_decoded = &sc_ref.job_decoded;
+                        sort_unpack_indices_by_pso(&mut sc_ref.populate_indices, |&k| {
+                            job_decoded[k]
+                                .as_ref()
+                                .and_then(|c| c.entries.as_slice().iter().find(|e| e.triangles > 0))
+                                .map_or((u32::MAX, u64::MAX), |e| (decode_mode(e.swap, e.src_bytes), e.source))
+                        });
+                    }
                     ready.decode.bind(l);
+                    let mut last_src = u64::MAX;
                     for &k in &sc.populate_indices {
                         if let Some(cached) = &sc.job_decoded[k] {
                             for entry in cached.entries.as_slice() {
@@ -16120,7 +16148,10 @@ fn record_jobs(
                                         entry.limit,
                                     ];
                                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                                    l.list.SetComputeRootShaderResourceView(1, entry.source);
+                                    if entry.source != last_src {
+                                        l.list.SetComputeRootShaderResourceView(1, entry.source);
+                                        last_src = entry.source;
+                                    }
                                     l.list.SetComputeRootUnorderedAccessView(2, entry.gpu);
                                     l.list.Dispatch(entry.triangles.div_ceil(2).div_ceil(64), 1, 1);
                                 }
@@ -16479,9 +16510,47 @@ fn record_jobs(
     let mut gpu_instance_tables = 0usize;
     let mut seen_arrays: Vec<u64> = Vec::new();
     let mut cached_live: Option<Arc<Live>> = None;
+    let mut skip_tlas_in_tlas: Vec<usize> = Vec::new();
+    let mut instances_bound = false;
     for (k, job) in jobs.iter_mut().enumerate() {
         if job.refused {
             continue;
+        }
+        // `WL-B07` (clean-room): filter self-referencing and known TLAS-in-TLAS
+        // instance addresses before `live.holds_for` so nested TLAS entries never
+        // force a `full_holds()` fallback, and skip pure TLAS-in-TLAS builds.
+        if job.top
+            && job.count > 0
+            && job.referenced_blas.as_ref().is_some_and(|a| !a.is_empty())
+        {
+            let dest = job.dest;
+            let (skipped, only_tlas) = {
+                let m = map_read();
+                let addrs = job.referenced_blas.as_mut().expect("checked non-empty");
+                filter_tlas_in_tlas_refs(dest, addrs, |addr| {
+                    m.as_ref().is_some_and(|map| map.get(&addr).is_some_and(|s| s.top))
+                })
+            };
+            if skipped > 0 {
+                C_SKIPPED_TLAS_IN_TLAS.fetch_add(skipped as u64, Ordering::Relaxed);
+                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::debug!(
+                        tlas = format_args!("{dest:#x}"),
+                        skipped,
+                        only_tlas,
+                        "host ray tracing: skipped TLAS-in-TLAS instance reference(s) (WL-B07)"
+                    );
+                }
+                if only_tlas {
+                    job.scene_snapshot = None;
+                    if let Some(buf) = job.referenced_blas.take() {
+                        put_ref_blas_buf(buf);
+                    }
+                    skip_tlas_in_tlas.push(k);
+                    continue;
+                }
+            }
         }
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -16739,7 +16808,10 @@ fn record_jobs(
             }
             recycle.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         }
-        ready.copies.instances.bind(l);
+        if !instances_bound {
+            ready.copies.instances.bind(l);
+            instances_bound = true;
+        }
         l.note_rt_write();
         if compute
             && let Some(dl) = defer_list
@@ -17043,6 +17115,9 @@ fn record_jobs(
                 prefetch_t0(next_addr);
                 prefetch_t0(next_addr + 64);
                 prefetch_t0(next_addr + 128);
+            }
+            if !skip_tlas_in_tlas.is_empty() && skip_tlas_in_tlas.contains(&k) {
+                continue;
             }
             if job.refused {
                 let bm = batch_map.get_or_insert_with(map);
@@ -17365,8 +17440,22 @@ fn record_jobs(
                     let current = m_guard.as_ref().and_then(|m| m.get(&job.dest));
                     let source = current
                         .filter(|s| {
-                            structure_refit_ready(&s.abandoned)
-                                && (!job.leased || s.size >= info.ResultDataMaxSizeInBytes)
+                            if !structure_refit_ready(&s.abandoned)
+                                || (job.leased && s.size < info.ResultDataMaxSizeInBytes)
+                            {
+                                return false;
+                            }
+                            if !job.top
+                                && (job.flags & 0x20 != 0)
+                                && s.updatable
+                                && !blas_update_shapes_equal(&s.geom_shapes, &job.geometries, &job.transforms)
+                            {
+                                if s.geom_sig == job.geom_sig {
+                                    C_BLAS_SHAPE_MISMATCH.fetch_add(1, Ordering::Relaxed);
+                                }
+                                return false;
+                            }
+                            true
                         })
                         .map(BuildSource::from);
                     let plan = job.plan(source, gpu);
@@ -17687,6 +17776,11 @@ fn record_jobs(
                 updatable: structure_updatable(flags, !job.positions.is_empty()),
                 build_flags: flags & !0x20,
                 geom_sig: job.geom_sig,
+                geom_shapes: if !job.top && structure_updatable(flags, !job.positions.is_empty()) {
+                    job_geom_shapes(&job.geometries, &job.transforms)
+                } else {
+                    Box::new([])
+                },
                 holds,
                 range,
                 ranges,
@@ -19499,6 +19593,13 @@ fn write_copies(
             )
         });
     } else {
+        sort_unpack_indices_by_pso(writes, |&(k, _)| {
+            jobs[k].geometries.first().map_or((i32::MAX, u64::MAX), |d| {
+                // SAFETY: triangle descriptions (`geometry` makes only those).
+                let t = unsafe { d.Anonymous.Triangles };
+                (t.VertexFormat.0, t.VertexBuffer.StartAddress)
+            })
+        });
         copies.triangles.bind(l);
         let mut last_vb = u64::MAX;
         let mut last_ib = u64::MAX;
@@ -19975,6 +20076,143 @@ fn batch_needs_barrier(
 ) -> bool {
     let (mut top, mut bottom) = (false, false);
     batch_overlap_kind(active_scratch, active_dest, &mut top, &mut bottom, scratch, dest, false).any()
+}
+
+/// Exact per-geometry topology snapshot for collision-free BLAS `PERFORM_UPDATE`
+/// shape equality checks (`WL-B07`, clean-room).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GeomShape {
+    geom_type: i32,
+    flags: i32,
+    vertex_format: i32,
+    vertex_count: u32,
+    index_format: i32,
+    index_count: u32,
+    has_tf: bool,
+    aabb_count: u64,
+}
+
+#[inline]
+fn geom_shape_of(d: &D3D12_RAYTRACING_GEOMETRY_DESC, has_tf: bool) -> GeomShape {
+    if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+        // SAFETY: `d.Type` is `D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES`.
+        let t = unsafe { d.Anonymous.Triangles };
+        GeomShape {
+            geom_type: d.Type.0,
+            flags: d.Flags.0,
+            vertex_format: t.VertexFormat.0,
+            vertex_count: t.VertexCount,
+            index_format: t.IndexFormat.0,
+            index_count: t.IndexCount,
+            has_tf,
+            aabb_count: 0,
+        }
+    } else if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS {
+        // SAFETY: `d.Type` is `D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS`.
+        let a = unsafe { d.Anonymous.AABBs };
+        GeomShape {
+            geom_type: d.Type.0,
+            flags: d.Flags.0,
+            vertex_format: 0,
+            vertex_count: 0,
+            index_format: 0,
+            index_count: 0,
+            has_tf: false,
+            aabb_count: a.AABBCount,
+        }
+    } else {
+        GeomShape {
+            geom_type: d.Type.0,
+            flags: d.Flags.0,
+            vertex_format: 0,
+            vertex_count: 0,
+            index_format: 0,
+            index_count: 0,
+            has_tf: false,
+            aabb_count: 0,
+        }
+    }
+}
+
+#[inline]
+fn has_geometry_transform(
+    d: &D3D12_RAYTRACING_GEOMETRY_DESC,
+    g: usize,
+    transforms: &[(usize, u64, [u32; 12])],
+) -> bool {
+    d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES
+        // SAFETY: `d.Type` checked immediately above.
+        && (unsafe { d.Anonymous.Triangles.Transform3x4 != 0 }
+            || (!transforms.is_empty() && transforms.iter().any(|tf| tf.0 == g)))
+}
+
+fn job_geom_shapes(
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    transforms: &[(usize, u64, [u32; 12])],
+) -> Box<[GeomShape]> {
+    if geometries.is_empty() {
+        return Box::new([]);
+    }
+    geometries
+        .iter()
+        .enumerate()
+        .map(|(g, d)| geom_shape_of(d, has_geometry_transform(d, g, transforms)))
+        .collect()
+}
+
+fn blas_update_shapes_equal(
+    existing: &[GeomShape],
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    transforms: &[(usize, u64, [u32; 12])],
+) -> bool {
+    if existing.len() != geometries.len() {
+        return false;
+    }
+    existing.iter().zip(geometries.iter().enumerate()).all(|(&prev, (g, d))| {
+        prev == geom_shape_of(d, has_geometry_transform(d, g, transforms))
+    })
+}
+
+fn blas_jobs_shapes_equal(
+    a_geoms: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    a_tfs: &[(usize, u64, [u32; 12])],
+    b_geoms: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    b_tfs: &[(usize, u64, [u32; 12])],
+) -> bool {
+    if a_geoms.len() != b_geoms.len() {
+        return false;
+    }
+    a_geoms
+        .iter()
+        .enumerate()
+        .zip(b_geoms.iter().enumerate())
+        .all(|((ga, da), (gb, db))| {
+            geom_shape_of(da, has_geometry_transform(da, ga, a_tfs))
+                == geom_shape_of(db, has_geometry_transform(db, gb, b_tfs))
+        })
+}
+
+/// Filters self-referencing (`addr == dest`) and known top-level (`is_top(addr)`)
+/// entries out of a TLAS's `referenced_blas` list (`WL-B07`, clean-room).
+/// Returns `(skipped_count, only_tlas_refs)`.
+fn filter_tlas_in_tlas_refs(
+    dest: u64,
+    refs: &mut Vec<u64>,
+    mut is_top: impl FnMut(u64) -> bool,
+) -> (usize, bool) {
+    let before = refs.len();
+    refs.retain(|&addr| addr != dest && !is_top(addr));
+    let skipped = before - refs.len();
+    (skipped, skipped > 0 && refs.is_empty())
+}
+
+/// Stably sorts unpack/copy job indices by PSO/format key when more than one item
+/// is queued, leaving single-item batches untouched (`WL-B07`, clean-room).
+#[inline]
+fn sort_unpack_indices_by_pso<T, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K) {
+    if items.len() > 1 {
+        items.sort_by_key(key);
+    }
 }
 
 #[inline]
@@ -21753,7 +21991,7 @@ pub(crate) fn report(frames: f64) {
     let (rt_live_pages_updated, rt_live_pages_skipped_clean) = live_page_stats();
     let (rt_live_table_dirty_pages, rt_live_table_full_rebuilds) = live_table_page_stats();
     tracing::debug!(
-        "  host ray tracing, OMM/Tier-0 & hygiene (since start): {}; {}; skipped_bottoms={} tlas_guard_barriers={} late_rows={} unresolved_rows={} build_batch_barriers={} rt_live_pages_updated={} rt_live_pages_skipped_clean={} rt_live_table_dirty_pages={} rt_live_table_full_rebuilds={}",
+        "  host ray tracing, OMM/Tier-0 & hygiene (since start): {}; {}; skipped_bottoms={} tlas_guard_barriers={} late_rows={} unresolved_rows={} build_batch_barriers={} skipped_tlas_in_tlas={} blas_shape_mismatch={} rt_live_pages_updated={} rt_live_pages_skipped_clean={} rt_live_table_dirty_pages={} rt_live_table_full_rebuilds={}",
         omm::summary(),
         megakernel::summary(),
         SKIPPED_BOTTOMS.load(Ordering::Relaxed),
@@ -21761,6 +21999,8 @@ pub(crate) fn report(frames: f64) {
         C_LATE_ROWS.load(Ordering::Relaxed),
         C_UNRESOLVED_ROWS.load(Ordering::Relaxed),
         C_BUILD_BATCH_BARRIERS.load(Ordering::Relaxed),
+        C_SKIPPED_TLAS_IN_TLAS.load(Ordering::Relaxed),
+        C_BLAS_SHAPE_MISMATCH.load(Ordering::Relaxed),
         rt_live_pages_updated,
         rt_live_pages_skipped_clean,
         rt_live_table_dirty_pages,
@@ -25200,5 +25440,109 @@ mod live_parts_tests {
         let k_after = take_built_keyed_buf();
         assert!(k_after.capacity() <= BUILT_KEYED_MAX_CAP);
         put_built_keyed_buf(k_after);
+    }
+
+    #[test]
+    fn wlb07_skips_tlas_in_tlas_sorts_unpack_and_checks_exact_blas_shape() {
+        use super::{
+            D3D12_RAYTRACING_GEOMETRY_AABBS_DESC, D3D12_RAYTRACING_GEOMETRY_DESC,
+            D3D12_RAYTRACING_GEOMETRY_DESC_0, D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+            D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE, D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC,
+            D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
+            D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT,
+            DXGI_FORMAT_R32G32B32_FLOAT, blas_jobs_shapes_equal, blas_update_shapes_equal,
+            filter_tlas_in_tlas_refs, job_geom_shapes, sort_unpack_indices_by_pso,
+        };
+
+        // 1. TLAS-in-TLAS filtering: strips self-ref and known top-level structures,
+        //    distinguishing mixed (partial strip) from pure TLAS-in-TLAS (skip build).
+        let tlas_self = 0x1000_0000u64;
+        let tlas_other = 0x2000_0000u64;
+        let blas_ok = 0x3000_0000u64;
+        let mut mixed = vec![blas_ok, tlas_self, tlas_other];
+        assert_eq!(
+            filter_tlas_in_tlas_refs(tlas_self, &mut mixed, |a| a == tlas_other),
+            (2, false)
+        );
+        assert_eq!(mixed, vec![blas_ok]);
+
+        let mut pure_nested = vec![tlas_self, tlas_other];
+        assert_eq!(
+            filter_tlas_in_tlas_refs(tlas_self, &mut pure_nested, |a| a == tlas_other),
+            (2, true)
+        );
+        assert!(pure_nested.is_empty());
+
+        let mut clean = vec![blas_ok];
+        assert_eq!(
+            filter_tlas_in_tlas_refs(tlas_self, &mut clean, |a| a == tlas_other),
+            (0, false)
+        );
+        assert_eq!(clean, vec![blas_ok]);
+
+        // 2. PSO-sorted unpack ordering groups identical (mode, source) runs stably.
+        let mut unpack = vec![(2u32, 0x30u64), (0, 0x20), (2, 0x10), (0, 0x10), (1, 0x05)];
+        sort_unpack_indices_by_pso(&mut unpack, |&x| x);
+        assert_eq!(unpack, vec![(0, 0x10), (0, 0x20), (1, 0x05), (2, 0x10), (2, 0x30)]);
+        let mut single = vec![(9u32, 0x99u64)];
+        sort_unpack_indices_by_pso(&mut single, |&x| x);
+        assert_eq!(single, vec![(9, 0x99)]);
+
+        // 3. Exact BLAS update shape equality check catches type, flag, format, count,
+        //    pending-transform presence, and AABB count mismatches independently of hashes.
+        let tri = |vcount, icount, ifmt, tf, flags| D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: flags,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: tf,
+                    IndexFormat: ifmt,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: icount,
+                    VertexCount: vcount,
+                    IndexBuffer: 0,
+                    VertexBuffer: Default::default(),
+                },
+            },
+        };
+        let aabb = |count| D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                AABBs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
+                    AABBCount: count,
+                    AABBs: Default::default(),
+                },
+            },
+        };
+        let base = [tri(120, 360, DXGI_FORMAT_R16_UINT, 0, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE)];
+        let pending_tf = [(0usize, 0x5000u64, [0u32; 12])];
+        let base_shapes = job_geom_shapes(&base, &pending_tf);
+        assert!(blas_update_shapes_equal(&base_shapes, &base, &pending_tf));
+        // Inline Transform3x4 != 0 matches a pending CPU-uploaded transform on the same slot.
+        let inline_tf = [tri(120, 360, DXGI_FORMAT_R16_UINT, 0x8000, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE)];
+        assert!(blas_update_shapes_equal(&base_shapes, &inline_tf, &[]));
+        assert!(blas_jobs_shapes_equal(&base, &pending_tf, &inline_tf, &[]));
+        // Any topology mismatch forces rebuild.
+        assert!(!blas_update_shapes_equal(&base_shapes, &base, &[]));
+        assert!(!blas_update_shapes_equal(
+            &base_shapes,
+            &[tri(121, 360, DXGI_FORMAT_R16_UINT, 0x8000, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE)],
+            &[],
+        ));
+        assert!(!blas_update_shapes_equal(
+            &base_shapes,
+            &[tri(120, 360, DXGI_FORMAT_R32_UINT, 0x8000, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE)],
+            &[],
+        ));
+        assert!(!blas_update_shapes_equal(
+            &base_shapes,
+            &[tri(120, 360, DXGI_FORMAT_R16_UINT, 0x8000, D3D12_RAYTRACING_GEOMETRY_FLAG_NONE)],
+            &[],
+        ));
+        assert!(!blas_update_shapes_equal(&base_shapes, &[aabb(4)], &[]));
+        let aabb_shapes = job_geom_shapes(&[aabb(4)], &[]);
+        assert!(blas_update_shapes_equal(&aabb_shapes, &[aabb(4)], &[]));
+        assert!(!blas_update_shapes_equal(&aabb_shapes, &[aabb(5)], &[]));
     }
 }

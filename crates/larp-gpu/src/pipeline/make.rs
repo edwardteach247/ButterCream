@@ -168,6 +168,30 @@ pub(super) fn memory_headroom() -> Option<(u64, u64)> {
     Some((m.ullAvailPageFile, m.ullAvailPhys))
 }
 
+/// Samples growable commit headroom (`ullAvailPageFile` + capped page-file growth,
+/// respecting `LARP_SIM_COMMIT_MB`) alongside real available physical RAM in one
+/// `GlobalMemoryStatusEx` call (`A-09`, `02-larpcity #1661`).
+fn sample_compile_room_bytes() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return None;
+    }
+    let grow = if commit_growth_on() {
+        page_file_growth(m.ullTotalPhys, m.ullTotalPageFile)
+    } else {
+        0
+    };
+    let mut commit = m.ullAvailPageFile.saturating_add(grow);
+    if let Some(cap) = crate::commit_pressure::sim_commit_cap_bytes() {
+        commit = commit.min(cap);
+    }
+    Some((commit, m.ullAvailPhys))
+}
+
 /// Continuous RAM-scaled cap for background `in_play` pipeline workers during
 /// live gameplay (reserves ~8 GiB for OS + game world and budgets ~2.5 GiB per
 /// in-play background compiler, clamped `2..=24`). Explicit `LARP_PIPELINE_WORKERS`
@@ -1195,18 +1219,28 @@ impl Pending {
         let host = || {
             // Pre-translate shaders BEFORE entering `drivercomp::admit` so no thread
             // holds a driver compilation slot while waiting on another thread's translation.
+            // On uncached compiles (`!cached_on_disk`), pin deduplicated `Arc<[u8]>` stage
+            // DXIL buffers via `STAGE_DXIL_INTERNER` (`WL-A07`) so concurrent workers
+            // compiling sibling/evicted stages share one RAM copy.
             let is_quad = self.base.is_some();
             let mesh_emul = crate::legacy::compat().mesh_emul;
             let replay_opt = warm_replay_opt_enabled();
             let hold_translate_t0 = HOLD.load(Ordering::Relaxed).then(Instant::now);
+            let mut stage_dxil_pins: Vec<Arc<[u8]>> = Vec::new();
             for s in &self.shaders {
                 if should_skip_pretranslate_stage(s.stage, mesh_emul, replay_opt) {
                     continue;
                 }
-                if is_quad && s.stage == "pixel" {
-                    let _ = s.quad_translated();
+                let translated = if is_quad && s.stage == "pixel" {
+                    s.quad_translated()
                 } else {
-                    let _ = s.translated();
+                    s.translated()
+                };
+                if !cached_on_disk
+                    && let Some(t) = translated
+                    && let Some(pin) = intern_stage_dxil_from_translated(t)
+                {
+                    stage_dxil_pins.push(pin);
                 }
             }
             if let Some(t0) = hold_translate_t0 {
@@ -1238,6 +1272,7 @@ impl Pending {
                     made
                 }
             });
+            drop(stage_dxil_pins);
             if let Some(t0) = hold_host_t0 {
                 HOLD_HOST_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
@@ -1821,6 +1856,12 @@ pub(crate) fn ab_ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// `prewarm_for_hashes` so shared uber-shaders never flood compile workers.
 const MAX_STREAM_PREWARM_PER_HASH: usize = 32;
 const MAX_STREAM_PREWARM_PER_CALL: usize = 64;
+/// Adaptive demand-load sibling PSO lookahead window (`WL-A07`, clean-room):
+/// 64 on tight-RAM/VRAM hosts, scaling to 128 on roomy systems to absorb
+/// interior shader-family bursts without stall spikes.
+const DEMAND_LOOKAHEAD_MIN: usize = 64;
+const DEMAND_LOOKAHEAD_MAX: usize = 128;
+const DEMAND_LOOKAHEAD_ROOMY_RAM: u64 = 8 << 30;
 /// Bounded cap on extra resident graphics PSOs promoted by predictive stream-ahead
 /// prewarming so roaming across the entire map never overflows VRAM or driver heaps.
 const STREAM_PREWARM_RESIDENT_CAP: u64 = 1_024;
@@ -1833,6 +1874,24 @@ static STREAM_PREWARM_MATERIALIZED: AtomicU64 = AtomicU64::new(0);
 static STREAM_PREWARM_RESIDENT: AtomicU64 = AtomicU64::new(0);
 static STREAM_PREWARM_SKIPPED_BUDGET: AtomicU64 = AtomicU64::new(0);
 static STREAM_PREWARM_LAST_LOG: AtomicU64 = AtomicU64::new(0);
+static DEMAND_SIBLINGS_PRELOADED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn demand_sibling_lookahead_for(avail_ram: Option<u64>, tight_vram: bool) -> usize {
+    if !tight_vram && avail_ram.is_none_or(|avail| avail >= DEMAND_LOOKAHEAD_ROOMY_RAM) {
+        DEMAND_LOOKAHEAD_MAX
+    } else {
+        DEMAND_LOOKAHEAD_MIN
+    }
+}
+
+fn demand_sibling_lookahead() -> usize {
+    demand_sibling_lookahead_for(
+        crate::host::available_physical_ram(),
+        crate::cardmem::mid_or_low_vram()
+            || nv_shader_heap_mb().is_some_and(|mb| mb <= NV_SHADER_HEAP_COMPACT_MAX_MB),
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StreamPrewarmAction {
@@ -2350,15 +2409,12 @@ fn prewarm_cached_siblings_for_hashes(hashes: &[u64]) -> usize {
     {
         return 0;
     }
+    let lookahead = demand_sibling_lookahead();
+    let per_hash = (lookahead / 2).max(MAX_STREAM_PREWARM_PER_HASH);
     let rev = stream_reverse_index();
     let candidate_keys = {
         let mut guard = rev.write().unwrap_or_else(|e| e.into_inner());
-        guard.collect_candidates(
-            hashes,
-            MAX_STREAM_PREWARM_PER_HASH,
-            MAX_STREAM_PREWARM_PER_CALL,
-            |_| false,
-        )
+        guard.collect_candidates(hashes, per_hash, lookahead, |_| false)
     };
     if candidate_keys.is_empty() {
         return 0;
@@ -3662,12 +3718,13 @@ fn claim(p: &Pending) -> bool {
     if guarded_title_wait() {
         return false;
     }
-    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
     if state != QUEUED && state != BASE && state != REQUESTED {
         return false;
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
+    queue.compile_starts = queue.compile_starts.saturating_add(1);
     true
 }
 
@@ -3680,7 +3737,7 @@ fn claim_for_sync_wait(p: &Pending) -> bool {
     if guarded_title_wait() {
         return false;
     }
-    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if p.made.get().is_some() {
         return false;
     }
@@ -3689,6 +3746,7 @@ fn claim_for_sync_wait(p: &Pending) -> bool {
         return false;
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
+    queue.compile_starts = queue.compile_starts.saturating_add(1);
     if state == NOT_QUEUED {
         if p.computes() {
             WAITING_COMPUTES.fetch_add(1, Ordering::Relaxed);
@@ -3743,12 +3801,14 @@ fn run_make(p: &Pending, active: &AtomicU64) -> bool {
     active.fetch_add(1, Ordering::Relaxed);
     let _scope = Scope(p, active);
     let made_before = super::blobs::MADE.load(Ordering::Relaxed);
+    let make_t0 = Instant::now();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.make()));
-    if super::blobs::MADE.load(Ordering::Relaxed) > made_before
-        && !HOLD.load(Ordering::Acquire)
-        && !AT_PHASES.load(Ordering::Acquire)
-    {
-        crate::drivercache::note_cold_compile();
+    if super::blobs::MADE.load(Ordering::Relaxed) > made_before {
+        let elapsed_ns = u64::try_from(make_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        NEW_COMPILE_WORK_NS.fetch_add(elapsed_ns, Ordering::Relaxed);
+        if !HOLD.load(Ordering::Acquire) && !AT_PHASES.load(Ordering::Acquire) {
+            crate::drivercache::note_cold_compile();
+        }
     }
     if let Err(payload) = result {
         let msg = panic_message(payload);
@@ -3979,6 +4039,9 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     };
     if inserted {
         record_stream_reverse_index(&p);
+        if !p.computes() && p.graphics.is_some() {
+            family_index::record(&p);
+        }
     }
     p
 }
@@ -5077,8 +5140,13 @@ fn start_bg_compute_warm() {
 fn finish_warm_hold() {
     let ended = *HOLD_ENDED.get_or_init(Instant::now);
     preload_cache_end();
-    HOLD.store(false, Ordering::Release);
-    wake_workers_after_hold();
+    {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        HOLD.store(false, Ordering::Release);
+        queue.lending.menu = None;
+    }
+    AVAILABLE.notify_all();
+    REQUESTED_AVAIL.notify_all();
     if !WARM_HOLD_ENDED_FIRED.swap(true, Ordering::AcqRel) {
         let hold_ms = HOLD_BEGAN.get().map_or(0, |t| ended.saturating_duration_since(*t).as_millis() as u64);
         let (shards_premapped, load_slot_calls, load_slot_ms) = super::blobs::premap_and_load_slot_stats();
@@ -5320,7 +5388,17 @@ fn start_post_warm_prebind() {
 /// variant is handled by [`ready`], including its usual cache lookup.
 fn listed() {
     let _ = HOLD_BEGAN.set(Instant::now());
-    HOLD.store(waits() && warm::mode() != warm::WarmMode::Off, Ordering::Relaxed);
+    let holding = waits() && warm::mode() != warm::WarmMode::Off;
+    {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        HOLD.store(holding, Ordering::Release);
+        if holding {
+            queue.lending.menu = Some(Instant::now());
+        }
+    }
+    if holding {
+        AVAILABLE.notify_all();
+    }
     super::blobs::prewarm_disk_index();
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(move || {
         let began = Instant::now();
@@ -6034,14 +6112,36 @@ fn compile_memory_wait(pool_idx: usize, total_workers: usize) {
     }
 }
 
+/// Clean-room pure predicate determining whether startup burst workers stay active
+/// (`A-09`, `02-larpcity #1578`): active during offline precompile, startup hold,
+/// render-phase wait, or while `PHASES_HOOKED && !PHASES_DONE && !WORLD_ENTERED`
+/// so cold menu-to-world batches stay at burst concurrency until phases finish.
+#[inline]
+fn burst_workers_active(
+    offline: bool,
+    hold: bool,
+    at_phases: bool,
+    phases_hooked: bool,
+    phases_done: bool,
+    world_entered: bool,
+) -> bool {
+    offline || hold || at_phases || (phases_hooked && !phases_done && !world_entered)
+}
+
 /// True whenever pipeline workers should use 100% available CPU resources at
 /// `NORMAL` priority (zero E-core offload): offline `larp precompile`,
-/// user-locked-out boot hold (`HOLD`), or render-phase hold (`AT_PHASES`).
+/// user-locked-out boot hold (`HOLD`), render-phase hold (`AT_PHASES`), or
+/// hooked pre-world phase build (`PHASES_HOOKED && !PHASES_DONE`).
 #[inline]
 pub(super) fn full_compile_burst() -> bool {
-    OFFLINE_PRECOMPILE.load(Ordering::Relaxed)
-        || HOLD.load(Ordering::Relaxed)
-        || AT_PHASES.load(Ordering::Relaxed)
+    burst_workers_active(
+        OFFLINE_PRECOMPILE.load(Ordering::Relaxed),
+        HOLD.load(Ordering::Relaxed),
+        AT_PHASES.load(Ordering::Relaxed),
+        PHASES_HOOKED.load(Ordering::Acquire),
+        PHASES_DONE.load(Ordering::Acquire),
+        WORLD_ENTERED.load(Ordering::Acquire),
+    )
 }
 
 /// True while startup hold, phase warmup, or offline precompile is running.
@@ -6210,9 +6310,224 @@ fn shed_dxil_enabled() -> bool {
     })
 }
 
-/// Clean-room bounded VS-digest pipeline family index (`90-blackwall-core 33c4125`,
-/// `W14C-12`): files up to 64 sibling graphics PSOs per vertex shader digest so
-/// the first accepted `REQUESTED` submit pre-requests cached-blob siblings.
+/// Clean-room content-addressed `Arc<[u8]>` stage-DXIL interner (`WL-A07`):
+/// deduplicates identical stage DXIL payloads across concurrent workers and
+/// shared/evicted reloads using weak references (0 bytes retained once all
+/// active compiles drop their pins).
+struct StageDxilInterner {
+    entries: Mutex<crate::host::FastMap<[u8; 32], std::sync::Weak<[u8]>>>,
+    sweep_at: AtomicUsize,
+}
+
+static STAGE_DXIL_INTERNER: OnceLock<StageDxilInterner> = OnceLock::new();
+static STAGE_DXIL_INTERN_HITS: AtomicU64 = AtomicU64::new(0);
+static STAGE_DXIL_INTERN_MISSES: AtomicU64 = AtomicU64::new(0);
+static STAGE_DXIL_BYTES_SAVED: AtomicU64 = AtomicU64::new(0);
+
+impl StageDxilInterner {
+    const INITIAL_SWEEP_AT: usize = 512;
+
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(crate::host::FastMap::default()),
+            sweep_at: AtomicUsize::new(Self::INITIAL_SWEEP_AT),
+        }
+    }
+
+    fn intern_arc(&self, bytes: Arc<[u8]>) -> (Arc<[u8]>, bool) {
+        if bytes.is_empty() {
+            return (bytes, false);
+        }
+        let digest = *blake3::hash(&bytes).as_bytes();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&digest).and_then(std::sync::Weak::upgrade)
+            && existing.as_ref() == bytes.as_ref()
+        {
+            STAGE_DXIL_INTERN_HITS.fetch_add(1, Ordering::Relaxed);
+            STAGE_DXIL_BYTES_SAVED.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            return (existing, true);
+        }
+        if map.len() >= self.sweep_at.load(Ordering::Relaxed) {
+            map.retain(|_, w| w.strong_count() > 0);
+            let next = (map.len().saturating_mul(2)).max(Self::INITIAL_SWEEP_AT);
+            self.sweep_at.store(next, Ordering::Relaxed);
+        }
+        map.insert(digest, Arc::downgrade(&bytes));
+        STAGE_DXIL_INTERN_MISSES.fetch_add(1, Ordering::Relaxed);
+        (bytes, false)
+    }
+
+    #[cfg(test)]
+    fn intern_bytes(&self, bytes: &[u8]) -> (Arc<[u8]>, bool) {
+        if bytes.is_empty() {
+            return (Arc::from([] as [u8; 0]), false);
+        }
+        let digest = *blake3::hash(bytes).as_bytes();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&digest).and_then(std::sync::Weak::upgrade)
+            && existing.as_ref() == bytes
+        {
+            STAGE_DXIL_INTERN_HITS.fetch_add(1, Ordering::Relaxed);
+            STAGE_DXIL_BYTES_SAVED.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            return (existing, true);
+        }
+        let arc: Arc<[u8]> = Arc::from(bytes);
+        map.insert(digest, Arc::downgrade(&arc));
+        STAGE_DXIL_INTERN_MISSES.fetch_add(1, Ordering::Relaxed);
+        (arc, false)
+    }
+
+    fn sweep_dead(&self) -> usize {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let before = map.len();
+        map.retain(|_, w| w.strong_count() > 0);
+        let next = (map.len().saturating_mul(2)).max(Self::INITIAL_SWEEP_AT);
+        self.sweep_at.store(next, Ordering::Relaxed);
+        before.saturating_sub(map.len())
+    }
+}
+
+fn stage_dxil_interner() -> &'static StageDxilInterner {
+    STAGE_DXIL_INTERNER.get_or_init(StageDxilInterner::new)
+}
+
+/// Interns a shared `Arc<[u8]>` stage DXIL buffer, deduplicating identical
+/// payloads across concurrent compiles (`WL-A07`).
+#[allow(dead_code)]
+pub(super) fn intern_stage_dxil(bytes: Arc<[u8]>) -> Arc<[u8]> {
+    stage_dxil_interner().intern_arc(bytes).0
+}
+
+fn intern_stage_dxil_from_translated(t: &super::Translated) -> Option<Arc<[u8]>> {
+    match t.dxil() {
+        crate::memman::Code::Shared(arc) if !arc.is_empty() => Some(stage_dxil_interner().intern_arc(arc).0),
+        _ => None,
+    }
+}
+
+fn stage_dxil_intern_stats() -> (u64, u64, u64) {
+    (
+        STAGE_DXIL_INTERN_HITS.load(Ordering::Relaxed),
+        STAGE_DXIL_INTERN_MISSES.load(Ordering::Relaxed),
+        STAGE_DXIL_BYTES_SAVED.load(Ordering::Relaxed),
+    )
+}
+
+/// Clean-room mid-session cache checkpointing (`WL-A07`): persists newly compiled
+/// lists/manifest/shader-cache mid-session once `>= 10 s` of fresh compile work
+/// accumulated, `>= 2 min` elapsed since session start / last checkpoint, and
+/// `>= 1.5 GiB` of physical RAM remain free so crashes/TDRs never lose progress.
+const CHECKPOINT_MIN_WORK: Duration = Duration::from_secs(10);
+const CHECKPOINT_MIN_INTERVAL: Duration = Duration::from_secs(120);
+const CHECKPOINT_MIN_FREE_RAM: u64 = 1536 << 20;
+
+static NEW_COMPILE_WORK_NS: AtomicU64 = AtomicU64::new(0);
+static CHECKPOINTS_SAVED: AtomicU64 = AtomicU64::new(0);
+
+#[allow(clippy::too_many_arguments)]
+fn checkpoint_due(
+    offline: bool,
+    hold: bool,
+    at_phases: bool,
+    exiting: bool,
+    in_flight: bool,
+    elapsed_since_last: Duration,
+    new_work_ns: u64,
+    avail_phys_ram: Option<u64>,
+) -> bool {
+    !offline
+        && !hold
+        && !at_phases
+        && !exiting
+        && !in_flight
+        && elapsed_since_last >= CHECKPOINT_MIN_INTERVAL
+        && new_work_ns >= CHECKPOINT_MIN_WORK.as_nanos() as u64
+        && avail_phys_ram.is_some_and(|avail| avail >= CHECKPOINT_MIN_FREE_RAM)
+}
+
+struct SessionCheckpoint {
+    last_at: Instant,
+    work_ns_at_last: u64,
+    in_flight: Arc<AtomicBool>,
+}
+
+impl SessionCheckpoint {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_at: now,
+            work_ns_at_last: NEW_COMPILE_WORK_NS.load(Ordering::Relaxed),
+            in_flight: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn maybe_spawn(&mut self, now: Instant) -> bool {
+        let total_work = NEW_COMPILE_WORK_NS.load(Ordering::Relaxed);
+        let new_work = total_work.saturating_sub(self.work_ns_at_last);
+        let avail_ram = crate::host::available_physical_ram();
+        if !checkpoint_due(
+            OFFLINE_PRECOMPILE.load(Ordering::Relaxed),
+            HOLD.load(Ordering::Relaxed),
+            AT_PHASES.load(Ordering::Relaxed),
+            super::exiting(),
+            self.in_flight.load(Ordering::Acquire),
+            now.saturating_duration_since(self.last_at),
+            new_work,
+            avail_ram,
+        ) {
+            return false;
+        }
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        self.last_at = now;
+        self.work_ns_at_last = total_work;
+        let flag = Arc::clone(&self.in_flight);
+        let avail_mb = avail_ram.unwrap_or(0) >> 20;
+        let new_work_s = new_work / 1_000_000_000;
+        let spawned = std::thread::Builder::new()
+            .name("larp-cache-checkpoint".into())
+            .spawn(move || {
+                struct DoneGuard(Arc<AtomicBool>);
+                impl Drop for DoneGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _done = DoneGuard(flag);
+                // SAFETY: plain priority call on this background checkpoint thread.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                if super::exiting() {
+                    return;
+                }
+                crate::shader_cache::flush();
+                super::blobs::save_created();
+                let saved = CHECKPOINTS_SAVED.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::info!(
+                    checkpoints = saved,
+                    new_work_s,
+                    avail_ram_mb = avail_mb,
+                    "pipelines: mid-session cache checkpoint flushed"
+                );
+            });
+        if spawned.is_err() {
+            self.in_flight.store(false, Ordering::Release);
+            return false;
+        }
+        true
+    }
+}
+
+/// Clean-room bounded geometry+pixel digest pipeline family index (`WL-A07`):
+/// files up to 128 sibling graphics PSOs per primary geometry (`mesh` or `vertex`)
+/// and pixel shader digest so the first accepted `REQUESTED` submit demand-loads
+/// 64–128 cached-blob siblings into `p.made` ahead of interior draw stalls.
 mod family_index {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock, Weak};
@@ -6220,10 +6535,11 @@ mod family_index {
     use super::{Pending, Shader};
     use crate::host::FastMap;
 
-    pub(super) const MAX_SIBLINGS: usize = 64;
+    pub(super) const MAX_SIBLINGS: usize = super::DEMAND_LOOKAHEAD_MAX;
 
     pub(super) struct FamilyIndex {
         by_vs: FastMap<u64, FamilyBucket>,
+        by_pixel: FastMap<u64, FamilyBucket>,
         max_siblings: usize,
         pub(super) hits: u64,
         pub(super) cap_spilled: u64,
@@ -6238,17 +6554,24 @@ mod family_index {
         pub(super) fn new(max_siblings: usize) -> Self {
             Self {
                 by_vs: FastMap::default(),
+                by_pixel: FastMap::default(),
                 max_siblings,
                 hits: 0,
                 cap_spilled: 0,
             }
         }
 
-        pub(super) fn record(&mut self, vs_hash: u64, p: &std::sync::Arc<Pending>) -> bool {
-            if vs_hash == 0 {
+        fn insert_into(
+            map: &mut FastMap<u64, FamilyBucket>,
+            max_siblings: usize,
+            cap_spilled: &mut u64,
+            hash: u64,
+            p: &std::sync::Arc<Pending>,
+        ) -> bool {
+            if hash == 0 {
                 return false;
             }
-            let bucket = self.by_vs.entry(vs_hash).or_insert_with(|| FamilyBucket {
+            let bucket = map.entry(hash).or_insert_with(|| FamilyBucket {
                 entries: Vec::new(),
                 prefetched: false,
             });
@@ -6256,34 +6579,86 @@ mod family_index {
             if bucket.entries.iter().any(|w| w.as_ptr() == target) {
                 return false;
             }
-            if bucket.entries.len() >= self.max_siblings {
-                self.cap_spilled += 1;
+            if bucket.entries.len() >= max_siblings {
+                *cap_spilled += 1;
                 return false;
             }
             bucket.entries.push(std::sync::Arc::downgrade(p));
             true
         }
 
+        pub(super) fn record(&mut self, vs_hash: u64, p: &std::sync::Arc<Pending>) -> bool {
+            Self::insert_into(&mut self.by_vs, self.max_siblings, &mut self.cap_spilled, vs_hash, p)
+        }
+
+        pub(super) fn record_pipeline(
+            &mut self,
+            geom_hash: u64,
+            pixel_hash: u64,
+            p: &std::sync::Arc<Pending>,
+        ) -> bool {
+            let a = Self::insert_into(
+                &mut self.by_vs,
+                self.max_siblings,
+                &mut self.cap_spilled,
+                geom_hash,
+                p,
+            );
+            let b = Self::insert_into(
+                &mut self.by_pixel,
+                self.max_siblings,
+                &mut self.cap_spilled,
+                pixel_hash,
+                p,
+            );
+            a || b
+        }
+
         pub(super) fn take_siblings(&mut self, vs_hash: u64, trigger: &Pending) -> Vec<std::sync::Arc<Pending>> {
-            if vs_hash == 0 {
+            self.take_siblings_for_pipeline(vs_hash, 0, trigger, self.max_siblings)
+        }
+
+        pub(super) fn take_siblings_for_pipeline(
+            &mut self,
+            geom_hash: u64,
+            pixel_hash: u64,
+            trigger: &Pending,
+            limit: usize,
+        ) -> Vec<std::sync::Arc<Pending>> {
+            if limit == 0 || (geom_hash == 0 && pixel_hash == 0) {
                 return Vec::new();
             }
-            let Some(bucket) = self.by_vs.get_mut(&vs_hash) else {
-                return Vec::new();
-            };
-            if bucket.prefetched {
-                return Vec::new();
-            }
-            bucket.prefetched = true;
-            self.hits += 1;
             let trigger_ptr = std::ptr::from_ref(trigger);
-            let mut out = Vec::with_capacity(bucket.entries.len());
-            for weak in &bucket.entries {
-                if let Some(sib) = weak.upgrade()
-                    && !std::ptr::eq(std::sync::Arc::as_ptr(&sib), trigger_ptr)
-                {
-                    out.push(sib);
+            let mut out = Vec::with_capacity(limit.min(self.max_siblings));
+            let mut seen = crate::host::FastSet::default();
+            seen.insert(trigger_ptr as usize);
+            let mut drain_bucket = |bucket: &mut FamilyBucket, hits: &mut u64| {
+                if bucket.prefetched || out.len() >= limit {
+                    return;
                 }
+                bucket.prefetched = true;
+                *hits += 1;
+                for weak in &bucket.entries {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    if let Some(sib) = weak.upgrade()
+                        && seen.insert(std::sync::Arc::as_ptr(&sib) as usize)
+                    {
+                        out.push(sib);
+                    }
+                }
+            };
+            if geom_hash != 0
+                && let Some(bucket) = self.by_vs.get_mut(&geom_hash)
+            {
+                drain_bucket(bucket, &mut self.hits);
+            }
+            if pixel_hash != 0
+                && out.len() < limit
+                && let Some(bucket) = self.by_pixel.get_mut(&pixel_hash)
+            {
+                drain_bucket(bucket, &mut self.hits);
             }
             out
         }
@@ -6293,44 +6668,65 @@ mod family_index {
     static FAMILY_QUEUED: AtomicU64 = AtomicU64::new(0);
     static FAMILY_REFUSED: AtomicU64 = AtomicU64::new(0);
 
-    pub(super) fn vertex_hash(shaders: &[std::sync::Arc<Shader>]) -> u64 {
-        shaders
-            .iter()
-            .find(|s| s.stage == "vertex")
-            .and_then(|s| u64::from_str_radix(&s.hash, 16).ok())
-            .unwrap_or(0)
+    pub(super) fn stage_keys(shaders: &[std::sync::Arc<Shader>]) -> (u64, u64) {
+        let mut geom = 0u64;
+        let mut pixel = 0u64;
+        for s in shaders {
+            if geom == 0 && matches!(s.stage, "mesh" | "vertex") {
+                geom = u64::from_str_radix(&s.hash, 16).unwrap_or(0);
+            } else if pixel == 0 && s.stage == "pixel" {
+                pixel = u64::from_str_radix(&s.hash, 16).unwrap_or(0);
+            }
+        }
+        (geom, pixel)
     }
 
     pub(super) fn record(p: &std::sync::Arc<Pending>) {
-        let vs = vertex_hash(&p.shaders);
-        if vs == 0 {
+        let (geom, pixel) = stage_keys(&p.shaders);
+        if geom == 0 && pixel == 0 {
             return;
         }
         let idx = INDEX.get_or_init(|| Mutex::new(FamilyIndex::new(MAX_SIBLINGS)));
-        idx.lock().unwrap_or_else(|e| e.into_inner()).record(vs, p);
+        idx.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_pipeline(geom, pixel, p);
     }
 
     pub(super) fn on_requested(p: &Pending) {
         if super::OFFLINE_PRECOMPILE.load(Ordering::Relaxed)
-            || crate::host::available_physical_ram().is_some_and(|avail| avail < 3 << 30)
+            || super::HOLD.load(Ordering::Acquire)
+            || super::AT_PHASES.load(Ordering::Acquire)
+            || !super::stream_prewarm_can_keep_resident()
         {
             return;
         }
-        let vs = vertex_hash(&p.shaders);
-        if vs == 0 {
+        let (geom, pixel) = stage_keys(&p.shaders);
+        if geom == 0 && pixel == 0 {
             return;
         }
         let Some(idx) = INDEX.get() else {
             return;
         };
-        let siblings = idx.lock().unwrap_or_else(|e| e.into_inner()).take_siblings(vs, p);
+        let limit = super::demand_sibling_lookahead();
+        let siblings = idx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_siblings_for_pipeline(geom, pixel, p, limit);
         if siblings.is_empty() {
             return;
         }
         let (queued, refused) = super::queue_family_siblings(&siblings);
         if queued > 0 {
             let total = FAMILY_QUEUED.fetch_add(queued, Ordering::Relaxed) + queued;
-            tracing::trace!(vs = format_args!("{vs:016x}"), queued, refused, total, "pipelines: family sibling prefetch");
+            tracing::trace!(
+                geom = format_args!("{geom:016x}"),
+                pixel = format_args!("{pixel:016x}"),
+                lookahead = limit,
+                queued,
+                refused,
+                total,
+                "pipelines: demand-load family sibling lookahead queued"
+            );
         }
         if refused > 0 {
             FAMILY_REFUSED.fetch_add(refused, Ordering::Relaxed);
@@ -6479,12 +6875,17 @@ fn rest_too_long(pace: &mut let_go::Pace, stood: Duration) -> Option<Duration> {
 /// returns at once; in a first run the title stands on its loading screen
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
+    let should_wait = waits();
+    if should_wait {
+        AT_PHASES.store(true, Ordering::Release);
+        title_waits_lending(|l| l.loading = true);
+    }
     PHASES_DONE.store(true, Ordering::Release);
     if !WORLD_ENTERED.swap(true, Ordering::AcqRel) {
         note_world_entered_for_tdr();
         wake_workers_after_hold();
     }
-    if !waits() {
+    if !should_wait {
         return;
     }
     let began = Instant::now();
@@ -6492,7 +6893,6 @@ pub fn wait_until_all_made() {
     let mut pace = (!OFFLINE_PRECOMPILE.load(Ordering::Relaxed)).then(let_go::Pace::default);
     let mut rest_let_go: Option<Duration> = None;
     feeder();
-    AT_PHASES.store(true, Ordering::Relaxed);
     let mut last = (FINISHED.load(Ordering::Relaxed), Instant::now());
     while WAITING.load(Ordering::Relaxed) > 0 && !STUCK.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(50));
@@ -6518,7 +6918,13 @@ pub fn wait_until_all_made() {
             break;
         }
     }
-    AT_PHASES.store(false, Ordering::Relaxed);
+    {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        AT_PHASES.store(false, Ordering::Release);
+        queue.lending.menu = None;
+        queue.lending.loading = false;
+    }
+    AVAILABLE.notify_all();
     if let Some(rest) = rest_let_go {
         if HOLD.load(Ordering::Acquire) {
             finish_warm_hold();
@@ -6918,6 +7324,12 @@ fn progress() {
         let mut last_pause_evict: Option<Instant> = None;
         let mut start_screen_said = 0u64;
         let mut wake_seq = 0u64;
+        // `A-09` (`02-larpcity #1661`): `workers()` takes the initial reading;
+        // progress refreshes it at 4 Hz (`250 ms`) strictly while `WAITING > 0`.
+        let mut memory_read = true;
+        let mut last_memory_sample = Instant::now();
+        let mut lending_was_active = false;
+        let mut checkpoint = SessionCheckpoint::new(Instant::now());
         loop {
             if let Some(ready) = HOLD_ENDED.get().filter(|_| !PHASES_DONE.load(Ordering::Relaxed))
                 && let Some(minutes) =
@@ -6941,6 +7353,7 @@ fn progress() {
                     } else {
                         maybe_evict_periodic_idle();
                     }
+                    let _ = checkpoint.maybe_spawn(now);
                 }
             }
             let poll = if shown.is_some() || WAITING.load(Ordering::Relaxed) > 0 {
@@ -6959,6 +7372,31 @@ fn progress() {
                 }
             }
             let waiting = WAITING.load(Ordering::Relaxed);
+            if crate::commit_pressure::enabled() {
+                if waiting > 0 {
+                    if !memory_read || last_memory_sample.elapsed() >= MEMORY_SAMPLE_INTERVAL {
+                        note_compile_memory();
+                        last_memory_sample = Instant::now();
+                        memory_read = true;
+                    }
+                } else if std::mem::take(&mut memory_read) {
+                    // Stale once the queue drains; wait for a fresh reading before bursting again.
+                    set_compile_memory_in(&QUEUE, &AVAILABLE, CompileMemory::Unread);
+                }
+            }
+            if waiting > 0 {
+                let lending_now = QUEUE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .lending
+                    .lends(Instant::now());
+                if lending_now && !lending_was_active {
+                    AVAILABLE.notify_all();
+                }
+                lending_was_active = lending_now;
+            } else {
+                lending_was_active = false;
+            }
             let finished_now = FINISHED.load(Ordering::Relaxed);
             if crate::drivercache::d3dscache_truncated() {
                 preload_cache_end();
@@ -7582,6 +8020,187 @@ const MAKING: u8 = 4;
 /// uncompiled shaders no other worker is compiling (`LarpCity #4434`).
 const GRAPHICS_SCAN: usize = 256;
 
+/// Compile permits reserved for live draws during startup burst unless the title
+/// waits calmly at its menu (`>= 30 s`) or loading screen (`02-larpcity #1578`).
+const URGENT_RESERVE: usize = 2;
+const RESERVE_CALM: Duration = Duration::from_secs(30);
+/// 4 Hz `GlobalMemoryStatusEx` polling cadence while `WAITING > 0` (`02-larpcity #1661`).
+const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+
+/// When queued work may borrow the [`URGENT_RESERVE`] slots during startup menu
+/// or render-phase loading (`A-09`, `02-larpcity #1578`).
+#[derive(Clone, Copy, Debug, Default)]
+struct ReserveLending {
+    menu: Option<Instant>,
+    loading: bool,
+    asked: Option<Instant>,
+}
+
+impl ReserveLending {
+    const fn new() -> Self {
+        Self { menu: None, loading: false, asked: None }
+    }
+
+    fn lends(&self, now: Instant) -> bool {
+        let calm = |since: Instant| now.saturating_duration_since(since) >= RESERVE_CALM;
+        (self.loading || self.menu.is_some_and(calm)) && self.asked.is_none_or(calm)
+    }
+}
+
+fn title_waits_lending(change: impl FnOnce(&mut ReserveLending)) {
+    change(&mut QUEUE.lock().unwrap_or_else(|e| e.into_inner()).lending);
+    AVAILABLE.notify_all();
+}
+
+#[inline]
+fn urgent_reserve(total: usize) -> usize {
+    URGENT_RESERVE.min(total.saturating_sub(1))
+}
+
+/// Memory state gating queued background compiles (`A-09`, `02-larpcity #1661`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompileMemory {
+    /// Commit pressure check disabled (`LARP_COMMIT_PRESSURE=0`, Wine): hold nothing back.
+    Off,
+    /// Queue was empty since the last reading: run 1 background compile until fresh sample.
+    Unread,
+    /// `GlobalMemoryStatusEx` failed: hold nothing back, other caps still apply.
+    Untold,
+    Read(CompileRoom),
+}
+
+/// Live OS memory available for queued compiles (`A-09`, `02-larpcity #1661`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CompileRoom {
+    /// Growable commit headroom (`ullAvailPageFile` + capped page-file growth).
+    commit: u64,
+    /// Real available physical RAM (`ullAvailPhys`).
+    physical: u64,
+    /// Peak memory weight of one driver compile (`2 GiB` Intel, `600 MiB` others).
+    each: u64,
+}
+
+impl CompileRoom {
+    /// Reserved growable commit for the title and OS (`3 GiB`).
+    const KEPT_COMMIT: u64 = 3 << 30;
+    /// Reserved physical RAM below which concurrent compiles thrash (`1 GiB`).
+    const KEPT_PHYSICAL: u64 = 1 << 30;
+
+    /// Whether one more queued compile fits beside `running` active compiles, of
+    /// which `begun` started after the last memory sample. Compiles started after
+    /// the sample are counted whole against commit and physical RAM; compiles
+    /// already active at the sample have up to half their peak commit left to come.
+    fn fits(self, running: usize, begun: usize) -> bool {
+        let begun = begun.min(running) as u64;
+        let before = (running as u64).saturating_sub(begun);
+        let to_come = self
+            .each
+            .saturating_mul(begun.saturating_add(1))
+            .saturating_add((self.each / 2).saturating_mul(before));
+        let phys_need = Self::KEPT_PHYSICAL.saturating_add(self.each.saturating_mul(begun));
+        let commit_need = Self::KEPT_COMMIT.saturating_add(to_come);
+        self.physical >= phys_need && self.commit >= commit_need
+    }
+}
+
+fn compile_peak_bytes(vendor: Option<u32>) -> u64 {
+    if vendor == Some(crate::vendor::INTEL) {
+        2 << 30
+    } else {
+        600 << 20
+    }
+}
+
+fn note_compile_memory() {
+    let vendor = crate::host::host().and_then(|h| h.adapter_vendor());
+    let read = || {
+        sample_compile_room_bytes().map_or(CompileMemory::Untold, |(commit, physical)| {
+            CompileMemory::Read(CompileRoom {
+                commit,
+                physical,
+                each: compile_peak_bytes(vendor),
+            })
+        })
+    };
+    if let Some(CompileMemory::Read(short)) = read_compile_memory_in(&QUEUE, &AVAILABLE, read) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                commit_left_mib = short.commit >> 20,
+                physical_free_mib = short.physical >> 20,
+                each_mib = short.each >> 20,
+                "host pipelines: low commit/physical RAM; pacing queued compiles to 3 GiB commit + 1 GiB RAM reserve while draws proceed (said once)"
+            );
+        });
+    }
+}
+
+/// Reads OS memory strictly outside `queue`'s lock, capturing `compile_starts`
+/// before the call so any compile starting concurrently counts whole against
+/// the newly published reading (`02-larpcity #1661`).
+fn read_compile_memory_in(
+    queue: &Mutex<Queue>,
+    available: &Condvar,
+    read: impl FnOnce() -> CompileMemory,
+) -> Option<CompileMemory> {
+    let lock = || queue.lock().unwrap_or_else(|e| e.into_inner());
+    let starts = lock().compile_starts;
+    let memory = read();
+    let short = {
+        let mut q = lock();
+        let last = std::mem::replace(&mut q.compile_memory, memory);
+        q.compile_starts_at_reading = starts;
+        q.compile_memory_short.replace(false).then_some(last)
+    };
+    if short.is_some() {
+        available.notify_all();
+    }
+    short
+}
+
+fn set_compile_memory_in(
+    queue: &Mutex<Queue>,
+    available: &Condvar,
+    memory: CompileMemory,
+) -> Option<CompileMemory> {
+    read_compile_memory_in(queue, available, || memory)
+}
+
+/// Computes the allowed concurrent background compiles for `total` workers under
+/// `pressure`, borrowing [`URGENT_RESERVE`] slots during burst menu/loading calm.
+fn bg_limit_for(
+    total: usize,
+    burst: bool,
+    offline: bool,
+    pressure: crate::commit_pressure::CommitPressure,
+    lending: &ReserveLending,
+    now: Instant,
+) -> usize {
+    use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+    let total = total.max(1);
+    if offline {
+        return match pressure {
+            Normal => total,
+            Tight => total.div_ceil(2),
+            Critical => total.min(1),
+        };
+    }
+    let share = if burst {
+        if pressure == Normal && lending.lends(now) {
+            total
+        } else {
+            total.saturating_sub(urgent_reserve(total)).max(1)
+        }
+    } else {
+        total
+    };
+    match pressure {
+        Normal => share,
+        Tight => share.div_ceil(2),
+        Critical => share.min(1),
+    }
+}
+
 struct Queue {
     started: std::collections::BTreeSet<usize>,
     compiling: Vec<(usize, usize)>,
@@ -7593,6 +8212,18 @@ struct Queue {
     measured: measured::Lane,
     /// Background workers currently holding a popped job (`W16C-4` `e39f04ebd`).
     bg_workers: std::collections::BTreeSet<usize>,
+    /// Workers currently executing a `REQUESTED` live-draw/urgent job (`A-09`).
+    req_workers: std::collections::BTreeSet<usize>,
+    /// Menu / loading-screen urgent-reserve lending state (`A-09`, `#1578`).
+    lending: ReserveLending,
+    /// Latest 4 Hz commit + physical RAM reading (`A-09`, `#1661`).
+    compile_memory: CompileMemory,
+    /// Monotonic count of compiles started across workers and title threads.
+    compile_starts: u64,
+    /// [`Self::compile_starts`] sampled before [`Self::compile_memory`] was read.
+    compile_starts_at_reading: u64,
+    /// Set when queued background work was held back by [`Self::has_compile_room`].
+    compile_memory_short: std::cell::Cell<bool>,
 }
 
 /// Background compile concurrency allowed under OS commit pressure (`02-larpcity e39f04ebd`, #710).
@@ -7633,18 +8264,56 @@ impl Queue {
             requested: VecDeque::new(),
             measured: measured::Lane::new(),
             bg_workers: std::collections::BTreeSet::new(),
+            req_workers: std::collections::BTreeSet::new(),
+            lending: ReserveLending::new(),
+            compile_memory: CompileMemory::Off,
+            compile_starts: 0,
+            compile_starts_at_reading: 0,
+            compile_memory_short: std::cell::Cell::new(false),
         }
     }
 
-    /// Releases `worker`'s `compiling` and `bg_workers` slots. Returns `true`
-    /// iff a background slot was freed while background work (`base`/`queued`/
-    /// `measured`) is still waiting, so callers wake `AVAILABLE` and never
-    /// strand sleeping in-play workers (`bg_workers=0, queued_len>0`).
+    fn compile_begun(&self) -> usize {
+        usize::try_from(self.compile_starts.saturating_sub(self.compile_starts_at_reading))
+            .unwrap_or(usize::MAX)
+    }
+
+    fn active_compiles(&self, inline_active: usize) -> usize {
+        self.bg_workers
+            .len()
+            .saturating_add(self.req_workers.len())
+            .saturating_add(inline_active)
+    }
+
+    /// Whether another queued background compile fits within the 4 Hz commit +
+    /// physical RAM headroom. One background compile always runs so the queue
+    /// drains on any PC, and `REQUESTED` live asks are never held back.
+    fn has_compile_room(&self, inline_active: usize) -> bool {
+        let fits = self.bg_workers.is_empty()
+            || match self.compile_memory {
+                CompileMemory::Off | CompileMemory::Untold => true,
+                CompileMemory::Unread => false,
+                CompileMemory::Read(room) => {
+                    room.fits(self.active_compiles(inline_active), self.compile_begun())
+                }
+            };
+        if !fits {
+            self.compile_memory_short.set(true);
+        }
+        fits
+    }
+
+    /// Releases `worker`'s `compiling`, `bg_workers`, and `req_workers` slots.
+    /// Returns `true` iff freeing this slot can unblock waiting background work
+    /// so callers wake `AVAILABLE` without spurious wakeups.
     fn done(&mut self, worker: usize) -> bool {
         self.compiling.retain(|&(w, _)| w != worker);
         let freed_bg = self.bg_workers.remove(&worker);
-        freed_bg
-            && (!self.base.is_empty() || !self.queued.is_empty() || !self.measured.is_empty())
+        let freed_req = self.req_workers.remove(&worker);
+        let has_bg_work =
+            !self.base.is_empty() || !self.queued.is_empty() || !self.measured.is_empty();
+        let wakes_memory_waiter = freed_req && self.compile_memory_short.get();
+        (freed_bg || wakes_memory_waiter) && has_bg_work
     }
 
     /// Queues a pipeline, or promotes a queued one to a higher priority lane.
@@ -7660,6 +8329,7 @@ impl Queue {
         match priority {
             REQUESTED => {
                 p.urgent.store(false, Ordering::Release);
+                self.lending.asked = Some(Instant::now());
                 self.requested.push_back(p.clone());
             }
             BASE => self.base.push_back(p.clone()),
@@ -7711,6 +8381,7 @@ impl Queue {
         if prev == MAKING {
             return (false, false, false);
         }
+        self.lending.asked = Some(Instant::now());
         if prev == REQUESTED {
             let preempted = self.promote_urgent(p);
             return (preempted, false, preempted);
@@ -7797,6 +8468,38 @@ impl Queue {
         worker: usize,
         allow_background: bool,
     ) -> Option<(Arc<Pending>, bool)> {
+        let burst = full_compile_burst();
+        let offline = OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
+        let in_play = IN_PLAY_WORKERS.load(Ordering::Relaxed).max(2);
+        let total = if burst {
+            STARTUP_WORKERS.load(Ordering::Relaxed).max(in_play)
+        } else {
+            in_play
+        };
+        self.pop_with_policy_for(
+            worker,
+            allow_background,
+            total,
+            burst,
+            offline,
+            crate::commit_pressure::current(),
+            HERE_NOW.load(Ordering::Relaxed) as usize,
+            Instant::now(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pop_with_policy_for(
+        &mut self,
+        worker: usize,
+        allow_background: bool,
+        total_workers: usize,
+        burst: bool,
+        offline: bool,
+        pressure: crate::commit_pressure::CommitPressure,
+        inline_active: usize,
+        now: Instant,
+    ) -> Option<(Arc<Pending>, bool)> {
         self.done(worker);
         // Drop stale entries from front of `requested`.
         while self
@@ -7816,14 +8519,16 @@ impl Queue {
                 record_urgent_preempt();
             }
             self.note_started(worker, &p);
+            self.req_workers.insert(worker);
+            self.compile_starts = self.compile_starts.saturating_add(1);
             p.queue_state.store(MAKING, Ordering::Relaxed);
             return Some((p, true));
         }
         if !allow_background || GUARD_CAUGHT.load(Ordering::Relaxed) >= GUARD_PAUSE_AT {
             return None;
         }
-        let max_bg = IN_PLAY_WORKERS.load(Ordering::Relaxed).max(2);
-        if !bg_admitted(crate::commit_pressure::current(), self.bg_workers.len(), max_bg) {
+        let bg_cap = bg_limit_for(total_workers, burst, offline, pressure, &self.lending, now);
+        if self.bg_workers.len() >= bg_cap || !self.has_compile_room(inline_active) {
             return None;
         }
         if let Some(p) = std::iter::from_fn(|| self.base.pop_front())
@@ -7831,12 +8536,14 @@ impl Queue {
         {
             self.note_started(worker, &p);
             self.bg_workers.insert(worker);
+            self.compile_starts = self.compile_starts.saturating_add(1);
             p.queue_state.store(MAKING, Ordering::Relaxed);
             return Some((p, false));
         }
         let p = self.pop_ranked()?;
         self.note_started(worker, &p);
         self.bg_workers.insert(worker);
+        self.compile_starts = self.compile_starts.saturating_add(1);
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some((p, false))
     }
@@ -7979,11 +8686,14 @@ fn start(p: &Arc<Pending>, priority: u8) -> bool {
 }
 
 /// Queues cached-blob sibling PSOs discovered by [`family_index`] without
-/// recursing into [`family_index::on_requested`]. Returns `(queued, refused)`.
+/// recursing into [`family_index::on_requested`]. Promotes `keep_resident` within
+/// [`STREAM_PREWARM_RESIDENT_CAP`] so `urgent-blob` workers actually demand-load
+/// each sibling into `p.made` instead of hitting `manifest_skip` (`WL-A07`).
+/// Returns `(queued, refused)`.
 fn queue_family_siblings(siblings: &[Arc<Pending>]) -> (u64, u64) {
     let mut queued = 0u64;
     let mut refused = 0u64;
-    let mut eligible: Vec<Arc<Pending>> = Vec::new();
+    let mut eligible: Vec<(Arc<Pending>, bool)> = Vec::new();
     for sib in siblings {
         if sib.made.get().is_some()
             || sib.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
@@ -7995,14 +8705,25 @@ fn queue_family_siblings(siblings: &[Arc<Pending>]) -> (u64, u64) {
             refused += 1;
             continue;
         }
-        eligible.push(Arc::clone(sib));
+        let mut reserved_resident = false;
+        if !sib.computes() && !sib.keep_resident.load(Ordering::Relaxed) {
+            if !stream_prewarm_can_keep_resident() || !try_reserve_stream_prewarm_resident() {
+                STREAM_PREWARM_SKIPPED_BUDGET.fetch_add(1, Ordering::Relaxed);
+                refused += 1;
+                continue;
+            }
+            sib.keep_resident.store(true, Ordering::Relaxed);
+            reserved_resident = true;
+        }
+        sib.deferred.store(false, Ordering::Relaxed);
+        eligible.push((Arc::clone(sib), reserved_resident));
     }
     if eligible.is_empty() {
         return (0, refused);
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let mut comp_queued = 0u64;
-    for sib in &eligible {
+    for (sib, reserved_resident) in &eligible {
         if let Some(true) = queue.push(sib, REQUESTED) {
             queued += 1;
             if sib.computes() {
@@ -8010,6 +8731,10 @@ fn queue_family_siblings(siblings: &[Arc<Pending>]) -> (u64, u64) {
             }
             WARMED_QUEUED.fetch_add(1, Ordering::Relaxed);
         } else {
+            if *reserved_resident && sib.keep_resident.swap(false, Ordering::Relaxed) {
+                let _ = STREAM_PREWARM_RESIDENT
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_sub(1));
+            }
             refused += 1;
         }
     }
@@ -8017,6 +8742,7 @@ fn queue_family_siblings(siblings: &[Arc<Pending>]) -> (u64, u64) {
         if comp_queued > 0 {
             WAITING_COMPUTES.fetch_add(comp_queued, Ordering::Relaxed);
         }
+        DEMAND_SIBLINGS_PRELOADED.fetch_add(queued, Ordering::Relaxed);
         let prev = WAITING.fetch_add(queued, Ordering::Relaxed);
         PEAK.fetch_max(prev + queued, Ordering::Relaxed);
         URGENT_BLOB.notify_all();
@@ -8309,15 +9035,39 @@ fn default_worker_count(
     }
 }
 
+/// Shared GPU memory reserve on unified-memory (UMA) hosts (`16 GiB`, `02-larpcity #1578`).
+const UMA_GPU_RAM_RESERVE_MIB: u64 = 16 * 1024;
+/// Strictly above `32 GiB` (`32 * 1024 MiB`), UMA hosts scale steady workers up to
+/// `logical / 2` within remaining RAM after reserving 16 GiB for shared GPU memory;
+/// `<= 32 GiB` handhelds/APUs stay safely capped at `(logical / 4).clamp(2, 4)`.
+fn apply_uma_worker_cap(base: usize, logical: usize, ram_mib: Option<u64>, uma: bool) -> usize {
+    if !uma {
+        return base;
+    }
+    let uma_mem = match ram_mib {
+        Some(mib) => memory_cap_mib(Some(mib.saturating_sub(UMA_GPU_RAM_RESERVE_MIB))),
+        None => 4,
+    };
+    let uma_cpu = if ram_mib.is_some_and(|mib| mib > 32 * 1024) {
+        (logical / 2).clamp(2, 24)
+    } else {
+        (logical / 4).clamp(2, 4)
+    };
+    base.min(uma_cpu).min(uma_mem).max(2)
+}
+
 /// How many workers make pipelines: from `cpus::threads(Pool::Pipelines)`
-/// (honoring `LARP_THREADS_AUTO=0`), capped by RAM, AMD stability limits
-/// (2..=6 on AMD, or 4 on native Windows RDNA 4), and legacy `!mesh` compact
-/// shader heaps (3 to prevent `nvgpucomp64` `0x8007000E` `MeshCorner` OOMs),
-/// overridable via `LARP_PIPELINE_WORKERS` / `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`.
+/// (honoring `LARP_THREADS_AUTO=0`), capped by RAM, UMA shared-memory reserve
+/// (scaling cleanly above 32 GiB UMA), AMD stability limits (2..=6 on AMD, or
+/// 4 on native Windows RDNA 4), and legacy `!mesh` compact shader heaps (3 to
+/// prevent `nvgpucomp64` `0x8007000E` `MeshCorner` OOMs), overridable via
+/// `LARP_PIPELINE_WORKERS` / `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`.
 fn worker_count() -> usize {
     let logical = crate::cpus::usable();
     let pool_threads = crate::cpus::threads(crate::cpus::Pool::Pipelines);
     let vendor = crate::host::host().and_then(|h| h.adapter_vendor());
+    let uma = crate::host::is_uma_if_ready()
+        || crate::host::host().and_then(|h| h.uma_classification()).unwrap_or(false);
     let windows_amd_rdna4 = is_windows_amd_rdna4();
     let legacy_compact = legacy_compact_compile_cap();
     let env_val = std::env::var("LARP_PIPELINE_WORKERS")
@@ -8326,13 +9076,18 @@ fn worker_count() -> usize {
         .ok();
     let ram_mib = crate::host::total_physical_ram().map(|b| b >> 20);
     let ram_cap = memory_cap_mib(ram_mib);
-    let default_workers = default_worker_count_for(
-        pool_threads,
+    let default_workers = apply_uma_worker_cap(
+        default_worker_count_for(
+            pool_threads,
+            logical,
+            ram_cap,
+            windows_amd_rdna4,
+            vendor,
+            legacy_compact,
+        ),
         logical,
-        ram_cap,
-        windows_amd_rdna4,
-        vendor,
-        legacy_compact,
+        ram_mib,
+        uma,
     );
     let workers = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("low") => (logical / 4).max(1),
@@ -8348,6 +9103,7 @@ fn worker_count() -> usize {
         threads_auto = crate::cpus::auto(),
         ram_gib = ram_mib.map(|m| m >> 10),
         ram_cap,
+        uma,
         vendor,
         windows_amd_rdna4,
         "host pipeline workers: started"
@@ -8556,6 +9312,7 @@ fn apply_cautious_workers(
 }
 
 static IN_PLAY_WORKERS: AtomicUsize = AtomicUsize::new(2);
+static STARTUP_WORKERS: AtomicUsize = AtomicUsize::new(2);
 
 fn explicit_workers_set() -> bool {
     static SET: OnceLock<bool> = OnceLock::new();
@@ -8601,6 +9358,10 @@ fn workers() -> bool {
             );
         }
         IN_PLAY_WORKERS.store(in_play, Ordering::Relaxed);
+        STARTUP_WORKERS.store(startup, Ordering::Relaxed);
+        if crate::commit_pressure::enabled() {
+            note_compile_memory();
+        }
         let legacy_compact = legacy_compact_compile_cap();
         let legacy_warm_boost = legacy_warm_boost_enabled();
         let warm_replay_opt = warm_replay_opt_enabled();
@@ -8876,6 +9637,9 @@ fn spawn_urgent_requested_worker(idx: usize) {
                 .then(super::drivercomp::boost_guard);
             let _compile = Compile::begin(slot, &p);
             let _ = run_make(&p, &BUSY);
+            if QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot) {
+                AVAILABLE.notify_all();
+            }
         }
     });
     if let Err(e) = spawned {
@@ -8934,11 +9698,17 @@ fn maybe_evict_disk_backed() {
     if !FIRST_EVICT_DONE.swap(true, Ordering::AcqRel) {
         LAST_IDLE_EVICT_MS.store(crate::host::now_ms().max(1), Ordering::Release);
         spawn_evict_idle_disk_backed(0);
+        if let Some(interner) = STAGE_DXIL_INTERNER.get() {
+            let _ = interner.sweep_dead();
+        }
         crate::drivercache::trigger_early_trim();
         return;
     }
     if try_claim_idle_evict(crate::host::now_ms()) {
         spawn_evict_idle_disk_backed(super::SHADER_IDLE_EVICT_S);
+        if let Some(interner) = STAGE_DXIL_INTERNER.get() {
+            let _ = interner.sweep_dead();
+        }
     }
 }
 
@@ -8948,6 +9718,9 @@ fn maybe_evict_periodic_idle() {
     }
     if try_claim_idle_evict(crate::host::now_ms()) {
         spawn_evict_idle_disk_backed(super::SHADER_IDLE_EVICT_S);
+        if let Some(interner) = STAGE_DXIL_INTERNER.get() {
+            let _ = interner.sweep_dead();
+        }
     }
 }
 
@@ -8958,6 +9731,7 @@ fn say_drained() {
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
         let (sp_draws, sp_hashes, sp_queued, sp_materialized, sp_resident, sp_skipped_budget) =
             stream_prewarm_stats_full();
+        let (dxil_intern_hits, dxil_intern_misses, dxil_intern_bytes_saved) = stage_dxil_intern_stats();
         tracing::info!(
             driver_loaded = LOADED.load(Ordering::Relaxed),
             compiled_new = MADE.load(Ordering::Relaxed),
@@ -8968,6 +9742,11 @@ fn say_drained() {
             stream_prewarm_materialized = sp_materialized,
             stream_prewarm_resident = sp_resident,
             stream_prewarm_skipped_budget = sp_skipped_budget,
+            demand_siblings_preloaded = DEMAND_SIBLINGS_PRELOADED.load(Ordering::Relaxed),
+            checkpoints_saved = CHECKPOINTS_SAVED.load(Ordering::Relaxed),
+            stage_dxil_intern_hits = dxil_intern_hits,
+            stage_dxil_intern_misses = dxil_intern_misses,
+            stage_dxil_intern_saved_kb = dxil_intern_bytes_saved >> 10,
             "pipeline queue drained (session totals)"
         );
         tracing::debug!(
@@ -12121,5 +12900,297 @@ mod tests {
         assert!(!grave_ready_to_bury(10, 10 + GRAVE_FRAMES - 1, t0, t0 + GRAVE_MIN_AGE));
         assert!(!grave_ready_to_bury(10, 10 + GRAVE_FRAMES, t0, t0 + Duration::from_secs(4)));
         assert!(grave_ready_to_bury(10, 10 + GRAVE_FRAMES, t0, t0 + GRAVE_MIN_AGE));
+    }
+
+    #[test]
+    fn a09_compile_room_enforces_commit_physical_reserves_and_in_flight_weights() {
+        const GIB: u64 = 1 << 30;
+        let intel = compile_peak_bytes(Some(crate::vendor::INTEL));
+        let other = compile_peak_bytes(Some(crate::vendor::NVIDIA));
+        assert_eq!((intel, other), (2 * GIB, 600 << 20));
+
+        for (commit, physical, each, running, begun, fits) in [
+            // 12 concurrent compiles on 32 GiB with 13 GiB free.
+            (13 * GIB, 13 * GIB, other, 11, 0, true),
+            (13 * GIB, 13 * GIB, other, 11, 11, true),
+            // 4 at once on 16 GiB with 5 GiB commit left, not with 4 GiB.
+            (5 * GIB, 2 * GIB, other, 3, 0, true),
+            (4 * GIB, 2 * GIB, other, 3, 0, false),
+            (4 * GIB, 2 * GIB, other, 0, 0, true),
+            // Compiles begun since last reading count whole against commit and physical RAM.
+            (5 * GIB, 8 * GIB, other, 3, 3, false),
+            (5 * GIB, 8 * GIB, other, 3, 1, true),
+            // Begun count is clamped to still-running count.
+            (5 * GIB, 8 * GIB, other, 1, 3, true),
+            // Physical RAM reserve (1 GiB) cannot be bypassed by huge page-file growth.
+            (40 * GIB, GIB - 1, other, 0, 0, false),
+            (40 * GIB, GIB + (100 << 20), other, 1, 1, false),
+            // Intel 2 GiB compile weight.
+            (7 * GIB, 4 * GIB, intel, 2, 0, true),
+            (7 * GIB, 4 * GIB, intel, 3, 0, false),
+            // Overflow safety.
+            (0, 0, other, usize::MAX >> 40, 0, false),
+        ] {
+            let room = CompileRoom { commit, physical, each };
+            assert_eq!(room.fits(running, begun), fits, "{room:?} running={running} begun={begun}");
+        }
+    }
+
+    #[test]
+    fn a09_queue_memory_admission_runs_one_when_short_never_blocks_requests_and_wakes() {
+        use crate::commit_pressure::CommitPressure::Normal;
+        const GIB: u64 = 1 << 30;
+        let roomy = CompileRoom { commit: 20 * GIB, physical: 8 * GIB, each: 600 << 20 };
+        let short = CompileRoom { commit: 0, physical: 0, each: 600 << 20 };
+        let queue = Mutex::new(Queue::new());
+        let available = Condvar::new();
+        let jobs = ["a", "b", "c"].map(|k| Arc::new(Pending::new(vec![test_shader("compute", k)], None)));
+        {
+            let mut q = queue.lock().unwrap();
+            for p in &jobs {
+                assert_eq!(q.push(p, QUEUED), Some(true));
+            }
+        }
+        let now = Instant::now();
+        // Unread allows exactly 1 queued compile until the first reading arrives.
+        assert_eq!(set_compile_memory_in(&queue, &available, CompileMemory::Unread), None);
+        assert!(queue.lock().unwrap().pop_with_policy_for(0, true, 6, false, false, Normal, 0, now).is_some());
+        assert!(queue.lock().unwrap().pop_with_policy_for(1, true, 6, false, false, Normal, 0, now).is_none());
+        // Urgent live REQUESTED work is never held back by tight/unread compile memory.
+        let urgent = Arc::new(Pending::new(vec![test_shader("pixel", "urgent_draw")], None));
+        queue.lock().unwrap().push_urgent(&urgent);
+        let (popped_req, is_req) = queue
+            .lock()
+            .unwrap()
+            .pop_with_policy_for(1, true, 6, false, false, Normal, 0, now)
+            .expect("REQUESTED bypasses compile memory gate");
+        assert!(is_req && Arc::ptr_eq(&popped_req, &urgent));
+        // Updating with a roomy reading returns the previous holding state once and admits worker 2.
+        assert_eq!(
+            set_compile_memory_in(&queue, &available, CompileMemory::Read(roomy)),
+            Some(CompileMemory::Unread)
+        );
+        assert_eq!(set_compile_memory_in(&queue, &available, CompileMemory::Read(roomy)), None);
+        assert!(queue.lock().unwrap().pop_with_policy_for(2, true, 6, false, false, Normal, 0, now).is_some());
+        // Even under 0 commit/RAM, completing all active compiles still lets the last item drain.
+        set_compile_memory_in(&queue, &available, CompileMemory::Read(short));
+        {
+            let mut q = queue.lock().unwrap();
+            for w in 0..3 {
+                q.done(w);
+            }
+            assert!(q.pop_with_policy_for(0, true, 6, false, false, Normal, 0, now).is_some());
+        }
+    }
+
+    #[test]
+    fn a09_compile_started_during_unlocked_memory_read_counts_whole_after_publish() {
+        const GIB: u64 = 1 << 30;
+        let queue = Mutex::new(Queue::new());
+        let available = Condvar::new();
+        let tight_5g = CompileRoom { commit: 5 * GIB, physical: 8 * GIB, each: 600 << 20 };
+        let jobs = ["d0", "d1", "d2", "d3"]
+            .map(|k| Arc::new(Pending::new(vec![test_shader("compute", k)], None)));
+        {
+            let mut q = queue.lock().unwrap();
+            for p in &jobs {
+                q.push(p, QUEUED);
+            }
+        }
+        let now = Instant::now();
+        // While `read` runs without the queue lock, 3 compiles begin -> all 3 must count whole.
+        read_compile_memory_in(&queue, &available, || {
+            let mut q = queue.try_lock().expect("queue must be unlocked while OS memory is queried");
+            for w in 0..3 {
+                assert!(
+                    q.pop_with_policy_for(
+                        w,
+                        true,
+                        12,
+                        false,
+                        false,
+                        crate::commit_pressure::CommitPressure::Normal,
+                        0,
+                        now,
+                    )
+                    .is_some()
+                );
+            }
+            CompileMemory::Read(tight_5g)
+        });
+        let mut q = queue.lock().unwrap();
+        assert_eq!((q.active_compiles(0), q.compile_begun()), (3, 3));
+        // 5 GiB - 3 GiB reserve = 2 GiB -> 4 * 600 MiB = 2.4 GiB does NOT fit.
+        assert!(
+            q.pop_with_policy_for(
+                3,
+                true,
+                12,
+                false,
+                false,
+                crate::commit_pressure::CommitPressure::Normal,
+                0,
+                now,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a09_urgent_reserve_lending_and_uma_32gib_scaling() {
+        use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+        let t0 = Instant::now();
+        let almost = t0 + RESERVE_CALM - Duration::from_millis(1);
+        let calm = t0 + RESERVE_CALM;
+
+        // ReserveLending rules: never in play; menu waits 30 s; loading lends immediately; ask revokes 30 s.
+        assert!(!ReserveLending::new().lends(calm));
+        let menu = ReserveLending { menu: Some(t0), loading: false, asked: None };
+        assert!(!menu.lends(t0));
+        assert!(!menu.lends(almost));
+        assert!(menu.lends(calm));
+        let loading = ReserveLending { menu: None, loading: true, asked: None };
+        assert!(loading.lends(t0));
+        let asked_loading = ReserveLending { menu: None, loading: true, asked: Some(calm) };
+        assert!(!asked_loading.lends(calm));
+        assert!(!asked_loading.lends(calm + RESERVE_CALM - Duration::from_millis(1)));
+        assert!(asked_loading.lends(calm + RESERVE_CALM));
+
+        // Burst slot budget: reserves 2 slots while uncalm, lends all 12 when calm + Normal, revokes on Tight/Critical.
+        assert_eq!(bg_limit_for(12, true, false, Normal, &menu, t0), 10);
+        assert_eq!(bg_limit_for(12, true, false, Normal, &menu, calm), 12);
+        assert_eq!(bg_limit_for(12, true, false, Normal, &loading, t0), 12);
+        assert_eq!(bg_limit_for(12, true, false, Tight, &loading, t0), 5);
+        assert_eq!(bg_limit_for(12, true, false, Critical, &loading, t0), 1);
+        assert_eq!(bg_limit_for(4, true, false, Normal, &menu, t0), 2);
+        assert_eq!(bg_limit_for(4, true, false, Normal, &loading, t0), 4);
+        assert_eq!(bg_limit_for(12, true, true, Normal, &ReserveLending::new(), t0), 12);
+
+        // UMA >32 GiB scaling vs <=32 GiB handheld/APU cap.
+        const GIB_MIB: u64 = 1024;
+        assert_eq!(apply_uma_worker_cap(12, 24, Some(32 * GIB_MIB), false), 12); // discrete untouched
+        assert_eq!(apply_uma_worker_cap(12, 16, Some(16 * GIB_MIB), true), 2); // 16 GiB UMA handheld
+        assert_eq!(apply_uma_worker_cap(12, 16, Some(32 * GIB_MIB), true), 3); // 32 GiB UMA stays <=4
+        assert_eq!(apply_uma_worker_cap(12, 24, Some(48 * GIB_MIB), true), 9); // 48 GiB UMA scales >4!
+        assert_eq!(apply_uma_worker_cap(16, 32, Some(64 * GIB_MIB), true), 16); // 64 GiB UMA scales cleanly!
+
+        // Burst worker lifecycle while PHASES_HOOKED && !PHASES_DONE && !WORLD_ENTERED.
+        assert!(burst_workers_active(false, false, false, true, false, false));
+        assert!(!burst_workers_active(false, false, false, true, true, false));
+        assert!(!burst_workers_active(false, false, false, true, false, true));
+    }
+
+    #[test]
+    fn wla07_demand_sibling_lookahead_covers_mesh_pixel_and_64_to_128_scaling() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(demand_sibling_lookahead_for(Some(16 * GIB), false), 128);
+        assert_eq!(demand_sibling_lookahead_for(Some(4 * GIB), false), 64);
+        assert_eq!(demand_sibling_lookahead_for(Some(16 * GIB), true), 64);
+
+        let mut idx = family_index::FamilyIndex::new(family_index::MAX_SIBLINGS);
+        let ms = test_shader("mesh", "1111222233334444");
+        let ps_shared = test_shader("pixel", "aaaa5555bbbb6666");
+        let trigger = Arc::new(Pending::new(vec![ms.clone(), ps_shared.clone()], None));
+        let (g_key, p_key) = family_index::stage_keys(&trigger.shaders);
+        assert_ne!(g_key, 0);
+        assert_ne!(p_key, 0);
+        assert!(idx.record_pipeline(g_key, p_key, &trigger));
+
+        let mut keep = vec![trigger.clone()];
+        // 40 mesh-stage siblings (same mesh shader, distinct pixel shaders).
+        for i in 0..40 {
+            let sib = Arc::new(Pending::new(
+                vec![ms.clone(), test_shader("pixel", &format!("00000000000000{i:02x}"))],
+                None,
+            ));
+            let (sg, sp) = family_index::stage_keys(&sib.shaders);
+            assert!(idx.record_pipeline(sg, sp, &sib));
+            keep.push(sib);
+        }
+        // 50 pixel-stage siblings (distinct mesh shaders, same interior material pixel shader).
+        for i in 0..50 {
+            let sib = Arc::new(Pending::new(
+                vec![
+                    test_shader("mesh", &format!("ff000000000000{i:02x}")),
+                    ps_shared.clone(),
+                ],
+                None,
+            ));
+            let (sg, sp) = family_index::stage_keys(&sib.shaders);
+            assert!(idx.record_pipeline(sg, sp, &sib));
+            keep.push(sib);
+        }
+
+        // Roomy lookahead (128) collects all 90 deduplicated mesh + pixel siblings in one shot.
+        let taken = idx.take_siblings_for_pipeline(g_key, p_key, &trigger, DEMAND_LOOKAHEAD_MAX);
+        assert_eq!(taken.len(), 90);
+        assert!(taken.iter().all(|s| !Arc::ptr_eq(s, &trigger)));
+        assert!(idx.take_siblings_for_pipeline(g_key, p_key, &trigger, DEMAND_LOOKAHEAD_MAX).is_empty());
+
+        // Tight lookahead (64) caps returned batch at 64.
+        let mut idx_tight = family_index::FamilyIndex::new(family_index::MAX_SIBLINGS);
+        let trig2 = Arc::new(Pending::new(vec![ms.clone(), ps_shared.clone()], None));
+        idx_tight.record_pipeline(g_key, p_key, &trig2);
+        for sib in &keep[1..] {
+            let (sg, sp) = family_index::stage_keys(&sib.shaders);
+            idx_tight.record_pipeline(sg, sp, sib);
+        }
+        let taken64 = idx_tight.take_siblings_for_pipeline(g_key, p_key, &trig2, DEMAND_LOOKAHEAD_MIN);
+        assert_eq!(taken64.len(), 64);
+    }
+
+    #[test]
+    fn wla07_mid_session_checkpoint_gating_and_stage_dxil_interner() {
+        const MIB: u64 = 1 << 20;
+        let min_work = CHECKPOINT_MIN_WORK.as_nanos() as u64;
+        // All 3 thresholds satisfied (>= 10 s work, >= 2 min interval, >= 1.5 GiB RAM) -> true.
+        assert!(checkpoint_due(
+            false,
+            false,
+            false,
+            false,
+            false,
+            Duration::from_secs(120),
+            min_work,
+            Some(1536 * MIB),
+        ));
+        // Failing any single threshold -> false.
+        assert!(!checkpoint_due(false, false, false, false, false, Duration::from_secs(119), min_work, Some(2048 * MIB)));
+        assert!(!checkpoint_due(false, false, false, false, false, Duration::from_secs(120), min_work - 1, Some(2048 * MIB)));
+        assert!(!checkpoint_due(false, false, false, false, false, Duration::from_secs(120), min_work, Some(1535 * MIB)));
+        assert!(!checkpoint_due(false, false, false, false, false, Duration::from_secs(120), min_work, None));
+        assert!(!checkpoint_due(true, false, false, false, false, Duration::from_secs(180), min_work * 2, Some(4096 * MIB)));
+        assert!(!checkpoint_due(false, true, false, false, false, Duration::from_secs(180), min_work * 2, Some(4096 * MIB)));
+        assert!(!checkpoint_due(false, false, true, false, false, Duration::from_secs(180), min_work * 2, Some(4096 * MIB)));
+        assert!(!checkpoint_due(false, false, false, true, false, Duration::from_secs(180), min_work * 2, Some(4096 * MIB)));
+        assert!(!checkpoint_due(false, false, false, false, true, Duration::from_secs(180), min_work * 2, Some(4096 * MIB)));
+
+        // Stage DXIL interner shares one Arc<[u8]> across identical payloads and auto-sweeps on drop.
+        let interner = StageDxilInterner::new();
+        let payload = vec![0x44, 0x58, 0x42, 0x43, 1, 2, 3, 4, 5, 6, 7, 8];
+        let a: Arc<[u8]> = Arc::from(payload.clone());
+        let b: Arc<[u8]> = Arc::from(payload.clone());
+        assert!(!Arc::ptr_eq(&a, &b));
+        let (a_int, a_hit) = interner.intern_arc(a);
+        assert!(!a_hit);
+        let (b_int, b_hit) = interner.intern_arc(b);
+        assert!(b_hit);
+        assert!(Arc::ptr_eq(&a_int, &b_int));
+        let (c_int, c_hit) = interner.intern_bytes(&payload);
+        assert!(c_hit);
+        assert!(Arc::ptr_eq(&a_int, &c_int));
+
+        let other = vec![0xAAu8; 16];
+        let (o_int, o_hit) = interner.intern_bytes(&other);
+        assert!(!o_hit);
+        assert!(!Arc::ptr_eq(&a_int, &o_int));
+
+        drop(a_int);
+        drop(b_int);
+        drop(c_int);
+        drop(o_int);
+        assert_eq!(interner.sweep_dead(), 2);
+        let (_, after_drop_hit) = interner.intern_bytes(&payload);
+        assert!(!after_drop_hit);
     }
 }
