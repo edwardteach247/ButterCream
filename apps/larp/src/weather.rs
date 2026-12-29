@@ -95,7 +95,7 @@ struct WatchdogState {
     prev_active_presets: u32,
     mission_ended_at: Option<Instant>,
     last_save_at: Option<Instant>,
-    last_clock_sec_key: i32,
+    last_clock_sec_key: Option<i32>,
     last_clock_adv_at: Option<Instant>,
     last_tick_at: Option<Instant>,
     lock_accum_sec: f32,
@@ -111,13 +111,32 @@ impl Default for WatchdogState {
             prev_active_presets: 0,
             mission_ended_at: None,
             last_save_at: None,
-            last_clock_sec_key: -1,
+            last_clock_sec_key: None,
             last_clock_adv_at: None,
             last_tick_at: None,
             lock_accum_sec: 0.0,
             tracked_lock_type: -2,
             tracked_frozen: 0,
         }
+    }
+}
+
+impl WatchdogState {
+    /// Records the current displayed second-of-day (`0..=86_399`) and returns
+    /// whether the game clock advanced within [`CLOCK_RUNNING_WINDOW`].
+    /// The first sample establishes a baseline without marking the clock running;
+    /// any subsequent change (including midnight wrap `86_399 -> 0`) refreshes
+    /// the running window (`WL-B15`, `126-suspect 4239c23`).
+    fn observe_clock(&mut self, sec_key: i32, now: Instant) -> bool {
+        if self
+            .last_clock_sec_key
+            .replace(sec_key)
+            .is_some_and(|prev| prev != sec_key)
+        {
+            self.last_clock_adv_at = Some(now);
+        }
+        self.last_clock_adv_at
+            .is_some_and(|t0| now.saturating_duration_since(t0) < CLOCK_RUNNING_WINDOW)
     }
 }
 
@@ -1261,16 +1280,10 @@ extern "system" fn hook_update_dynamic() {
                 .unwrap_or(0.0);
             wd.last_tick_at = Some(now);
 
-            let sec_key = clk.hour * 3600 + clk.minute * 60 + clk.second;
-            if sec_key != wd.last_clock_sec_key {
-                wd.last_clock_sec_key = sec_key;
-                wd.last_clock_adv_at = Some(now);
-            }
             // Rely solely on game-clock motion: `g.clock_paused_flag` (`bCheatHasBeenActivated`)
             // latches non-zero for the session after any cheat and would freeze this watchdog.
-            let clock_running = wd
-                .last_clock_adv_at
-                .is_some_and(|t0| now.saturating_duration_since(t0) < CLOCK_RUNNING_WINDOW);
+            let sec_key = clk.hour * 3600 + clk.minute * 60 + clk.second;
+            let clock_running = wd.observe_clock(sec_key, now);
 
             if (wd.prev_on_mission != 0 && on_mission == 0)
                 || (wd.prev_active_presets > 0 && active_presets == 0)
@@ -2176,5 +2189,24 @@ mod tests {
         assert!(detect_cloudless_shower_preset(&diag));
         diag.preset_rain = Some(0.0);
         assert!(!detect_cloudless_shower_preset(&diag), "dry preset should not trigger");
+    }
+
+    #[test]
+    fn watchdog_clock_baseline_and_midnight_wrap_use_option_sec_key() {
+        let mut wd = WatchdogState::default();
+        assert_eq!(wd.last_clock_sec_key, None);
+        let start = Instant::now();
+        let midnight = start + Duration::from_secs(2);
+        let window_end = midnight + CLOCK_RUNNING_WINDOW;
+
+        // First observation sets baseline cleanly without falsely marking clock running.
+        assert!(!wd.observe_clock(86_399, start));
+        assert!(!wd.observe_clock(86_399, start + Duration::from_secs(1)));
+        // Midnight wrap (86_399 -> 0) counts as forward clock motion.
+        assert!(wd.observe_clock(0, midnight));
+        assert!(wd.observe_clock(0, window_end - Duration::from_millis(1)));
+        assert!(!wd.observe_clock(0, window_end));
+        // Subsequent advance refreshes the running window.
+        assert!(wd.observe_clock(1, window_end + Duration::from_secs(1)));
     }
 }

@@ -11,6 +11,10 @@ use std::sync::{Mutex, OnceLock};
 
 use larp_hle::settings::full_size_reflections_state as fsr_refl;
 use larp_loader::callhook::{self, Regs};
+use larp_loader::larp_titledb::rvadb::{
+    resolve_rva,
+    wl7_safety::gi_ultra_mirror_cells as ultra_cells,
+};
 
 const RETAIL: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const DENOISE: usize = 0x06B4_DF28; // u8
@@ -143,9 +147,58 @@ fn env_disables_rt() -> bool {
     is_off("LARP_HW_RT") || is_off("LARP_RAY_TRACING") || is_on("LARP_NO_RT")
 }
 
+/// Outcome of applying the `WL-A04` (`09-darner 171b59a8`) GI Ultra sunlit-room
+/// mirror cell-width fix (`32 -> 16` at `ultra_cells::ULTRA_CELL_WIDTH_RVA`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UltraMirrorCellsOutcome {
+    Fixed,
+    AlreadyFixed,
+    PreservedModOverride(u32),
+    Skipped,
+}
+
+/// Repairs GI Ultra's bounced-light cell width from `32` to `16` (matching
+/// Low/Medium/High) so sunlit-room mirrors do not turn pink/blue (`WL-A04`,
+/// `09-darner 171b59a8`), while leaving any mod override untouched.
+///
+/// # Safety
+/// `base` is the mapped retail `1.0.2.1` image of `size` bytes, writable in `.data`,
+/// and no title thread has started yet.
+unsafe fn repair_ultra_mirror_cells(base: usize, size: usize) -> UltraMirrorCellsOutcome {
+    let fits = ultra_cells::PRESET_CELL_WIDTH_RVAS
+        .iter()
+        .all(|&rva| rva.checked_add(size_of::<u32>()).is_some_and(|end| end <= size));
+    if !fits {
+        return UltraMirrorCellsOutcome::Skipped;
+    }
+    // Verify Low/Medium/High rows all hold stock `16` before touching Ultra.
+    for &rva in &ultra_cells::PRESET_CELL_WIDTH_RVAS[..3] {
+        // SAFETY: bounds checked against `size` above on mapped `.data`.
+        let val = unsafe { (resolve_rva(base, rva) as *const u32).read_volatile() };
+        if val != ultra_cells::FIXED_CELL_WIDTH {
+            return UltraMirrorCellsOutcome::Skipped;
+        }
+    }
+    let ultra_ptr = resolve_rva(base, ultra_cells::ULTRA_CELL_WIDTH_RVA) as *mut u32;
+    // SAFETY: bounds checked against `size` above on writable mapped `.data`.
+    let current = unsafe { ultra_ptr.read_volatile() };
+    if current == ultra_cells::FIXED_CELL_WIDTH {
+        return UltraMirrorCellsOutcome::AlreadyFixed;
+    }
+    if current != ultra_cells::STOCK_ULTRA_CELL_WIDTH {
+        return UltraMirrorCellsOutcome::PreservedModOverride(current);
+    }
+    // SAFETY: single-threaded pre-launch `.data` update verified against stock `32`.
+    unsafe { ultra_ptr.write_volatile(ultra_cells::FIXED_CELL_WIDTH) };
+    UltraMirrorCellsOutcome::Fixed
+}
+
 /// Installs retail reflection reset/teardown hooks for `LARP_RR_REFLECTION_BYPASS`
 /// and coordinates opt-in `full_size_reflections` (GI High layer-0 car paint,
 /// shifts `1,1,1 -> 0,1,1`) so both share a single `+0x1EEA9E0` / `+0x358D170` hook pair.
+/// Also applies the `WL-A04` GI Ultra sunlit-room mirror cell-width fix (`32 -> 16`)
+/// unconditionally on retail `1.0.2.1` regardless of RR/Beer mode while preserving
+/// any mod override.
 ///
 /// When `larp_hle::beer::armed()` is true, `beer.rs` owns `0x06B4_D980`, `0x06B4_E030`,
 /// and `0x06B4_DF58`, so `LARP_RR_REFLECTION_BYPASS` and `car_paint_full` patching are
@@ -156,6 +209,24 @@ fn env_disables_rt() -> bool {
 /// The original image with this hash is mapped writable in `.data` for the
 /// lifetime of the settings hook. No title thread has started yet.
 pub unsafe fn install(hash: &str, base: usize, size: usize, settings_hooked: bool) {
+    if hash == RETAIL && size >= REQUIRED_SIZE {
+        // SAFETY: verified retail 1.0.2.1 image mapped writable in `.data`, pre-launch.
+        match unsafe { repair_ultra_mirror_cells(base, size) } {
+            UltraMirrorCellsOutcome::Fixed => tracing::info!(
+                from = ultra_cells::STOCK_ULTRA_CELL_WIDTH,
+                to = ultra_cells::FIXED_CELL_WIDTH,
+                "reflections: GI Ultra bounced-light cell width patched 32 -> 16 (WL-A04)"
+            ),
+            UltraMirrorCellsOutcome::AlreadyFixed => {}
+            UltraMirrorCellsOutcome::PreservedModOverride(val) => tracing::info!(
+                val,
+                "reflections: preserved mod override on GI Ultra bounced-light cell width (WL-A04)"
+            ),
+            UltraMirrorCellsOutcome::Skipped => tracing::warn!(
+                "reflections: GI Ultra bounced-light cell width table differed from retail; skipped (WL-A04)"
+            ),
+        }
+    }
     let rt_disabled = env_disables_rt();
     let rr_raw_armed = larp_hle::beer::armed();
     if rr_raw_armed {
@@ -973,5 +1044,51 @@ mod tests {
         assert!(!ssr_bypass_effective(&idle, false), "stays restored past 300");
         assert!(ssr_bypass_effective(&idle, true), "active RR resets idle streak");
         assert!(ssr_bypass_effective(&idle, false));
+    }
+
+    #[test]
+    fn gi_ultra_mirror_cells_patched_32_to_16_and_preserves_mod_overrides() {
+        let span = ultra_cells::ULTRA_CELL_WIDTH_RVA - ultra_cells::PRESETS_TABLE_RVA + 16;
+        let mut memory = vec![0u8; span];
+        let base = memory.as_mut_ptr() as usize;
+        let base = base.wrapping_sub(ultra_cells::PRESETS_TABLE_RVA);
+        let image_size = ultra_cells::ULTRA_CELL_WIDTH_RVA + 16;
+        let read_all = |b: usize| {
+            ultra_cells::PRESET_CELL_WIDTH_RVAS
+                .map(|rva| unsafe { (resolve_rva(b, rva) as *const u32).read() })
+        };
+        let write_tier = |b: usize, tier: usize, val: u32| unsafe {
+            (resolve_rva(b, ultra_cells::PRESET_CELL_WIDTH_RVAS[tier]) as *mut u32).write(val);
+        };
+
+        for (tier, val) in [16u32, 16, 16, 32].into_iter().enumerate() {
+            write_tier(base, tier, val);
+        }
+        // Stock Ultra 32 -> 16, idempotent on second call.
+        assert_eq!(unsafe { repair_ultra_mirror_cells(base, image_size) }, UltraMirrorCellsOutcome::Fixed);
+        assert_eq!(read_all(base), [16, 16, 16, 16]);
+        assert_eq!(
+            unsafe { repair_ultra_mirror_cells(base, image_size) },
+            UltraMirrorCellsOutcome::AlreadyFixed
+        );
+
+        // Mod override (e.g. 24) stays untouched.
+        write_tier(base, 3, 24);
+        assert_eq!(
+            unsafe { repair_ultra_mirror_cells(base, image_size) },
+            UltraMirrorCellsOutcome::PreservedModOverride(24)
+        );
+        assert_eq!(read_all(base), [16, 16, 16, 24]);
+
+        // Unexpected non-16 lower tier or short image fails closed.
+        write_tier(base, 3, 32);
+        write_tier(base, 1, 8);
+        assert_eq!(unsafe { repair_ultra_mirror_cells(base, image_size) }, UltraMirrorCellsOutcome::Skipped);
+        assert_eq!(read_all(base)[3], 32);
+        write_tier(base, 1, 16);
+        assert_eq!(
+            unsafe { repair_ultra_mirror_cells(base, ultra_cells::ULTRA_CELL_WIDTH_RVA) },
+            UltraMirrorCellsOutcome::Skipped
+        );
     }
 }

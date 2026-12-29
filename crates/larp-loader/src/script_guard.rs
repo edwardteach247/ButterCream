@@ -19,7 +19,7 @@
 
 use std::cell::Cell;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
@@ -28,6 +28,11 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::script_report::{LOAD_RVA, TITLE_HASH, read, script, word};
 use larp_titledb::fn2_p07::{SCRIPT_AFTER_LIST_RVA, SCRIPT_LIST_READ_RVA};
+use larp_titledb::rvadb::resolve_rva;
+use larp_titledb::rvadb::wl7_safety::veh_gone::{
+    GONE_OBJECT_SITES, GoneObjectRow, STAND_IN_READ_SITES, STAND_IN_ZEROS_BYTES, StandInKind,
+    StandInReadRow,
+};
 use larp_titledb::w22_b2::{EMPTY_READ_SITES, EMPTY_SEARCH_SITES, EmptyReadKind, EmptyReadReg};
 use larp_titledb::{SymbolId, TitleDb};
 
@@ -83,6 +88,12 @@ const GIVEN_UP: usize = 4;
 /// Arms the recovery for the known image. Call before running title code, with the original title hash and
 /// mapped base.
 pub fn enable_script_guard(hash: &str, base: usize) -> bool {
+    // Read `LARP_EMPTY_READS` once outside VEH so the exception handler never touches
+    // the Windows PEB environment lock or heap allocator.
+    EMPTY_READS_DISABLED.store(
+        std::env::var_os("LARP_EMPTY_READS").is_some_and(|v| v == "0"),
+        Ordering::Relaxed,
+    );
     let on = hash == TITLE_HASH && base != 0 && load_code(base) && search_code(base);
     GUARDED_BASE.store(if on { base } else { 0 }, Ordering::Relaxed);
     on
@@ -148,11 +159,12 @@ impl fmt::Display for Counts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let [first, second, searches, list_reads, given_up] = self.0;
         let empty = empty_read_count();
+        let gone = gone_object_count();
         write!(
             f,
             "script guard: handles of a missing object skipped {first} and {second} times, entity searches without \
              a model answered {searches} times, null list reads answered {list_reads} times, empty reads answered \
-             {empty} times, repeats given up {given_up}"
+             {empty} times, gone-object reads answered {gone} times, repeats given up {given_up}"
         )
     }
 }
@@ -165,8 +177,9 @@ pub(crate) fn empty_read_note() -> Option<String> {
     })
 }
 
-/// Parameterized `#1415` empty-read table materialized from `larp_titledb::w22_b2::EMPTY_READ_SITES`
-/// so zero raw retail RVAs live in `larp-loader`.
+/// Parameterized `#1415` / `WL-B06` empty-read table materialized from
+/// `larp_titledb::w22_b2::EMPTY_READ_SITES` and sorted ascending by `rva` at
+/// compile time for O(log n) lock-free binary search inside VEH.
 const EMPTY_SITES: [EmptyReadSite; EMPTY_READ_SITES.len()] = {
     let mut out = [EmptyReadSite {
         rva: 0,
@@ -190,6 +203,17 @@ const EMPTY_SITES: [EmptyReadSite; EMPTY_READ_SITES.len()] = {
         out[i] = EmptyReadSite { rva: row.rva, code: row.code, action };
         i += 1;
     }
+    let mut k = 1;
+    while k < out.len() {
+        let key = out[k];
+        let mut j = k;
+        while j > 0 && out[j - 1].rva > key.rva {
+            out[j] = out[j - 1];
+            j -= 1;
+        }
+        out[j] = key;
+        k += 1;
+    }
     out
 };
 
@@ -212,6 +236,8 @@ pub fn script_guard_notice() -> Option<String> {
 }
 
 /// For the exception handler: `true` if `ctx` now goes on past the fault. `false` leaves everything as it was.
+///
+/// INVARIANT: ZERO mutex locks, ZERO heap allocations, ZERO env lookups, and ZERO tracing/logging.
 pub(crate) fn recover(fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
     let base = GUARDED_BASE.load(Ordering::Relaxed);
     if base == 0 {
@@ -223,6 +249,8 @@ pub(crate) fn recover(fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
     }
     answer_empty_read(base, &EMPTY_SITES, fault, ctx)
         || answer_empty_search(base, fault, ctx)
+        || answer_gone_object(base, GONE_OBJECT_SITES, fault, ctx)
+        || answer_stand_in(base, STAND_IN_READ_SITES, fault, ctx)
 }
 
 /// Which of [`COUNTS`] the fault counts as. `ctx` is changed only for an answer.
@@ -772,6 +800,173 @@ mod tests {
         assert_eq!(ctx_c2.EFlags & (1 << 6), 0); // !ZF
         assert_eq!(ctx_c2.EFlags & 1, 0); // !CF
     }
+
+    #[test]
+    fn veh_site_tables_are_sorted_deduped_disjoint_and_decodable() {
+        use std::collections::BTreeSet;
+        use iced_x86::{Decoder, DecoderOptions, Register};
+
+        assert_eq!(EMPTY_SITES.len(), 49);
+        assert_eq!(EMPTY_SEARCH_SITES.len(), 5);
+        assert_eq!(GONE_OBJECT_SITES.len(), 7);
+        assert_eq!(STAND_IN_READ_SITES.len(), 9);
+
+        for pair in EMPTY_SITES.windows(2) {
+            assert!(pair[0].rva < pair[1].rva, "EMPTY_SITES unsorted/dup: {:#x} >= {:#x}", pair[0].rva, pair[1].rva);
+        }
+        for pair in GONE_OBJECT_SITES.windows(2) {
+            assert!(pair[0].at < pair[1].at, "GONE_OBJECT_SITES unsorted/dup: {:#x} >= {:#x}", pair[0].at, pair[1].at);
+        }
+        for pair in STAND_IN_READ_SITES.windows(2) {
+            assert!(pair[0].at < pair[1].at, "STAND_IN_READ_SITES unsorted/dup: {:#x} >= {:#x}", pair[0].at, pair[1].at);
+        }
+
+        let mut all = BTreeSet::new();
+        for s in &EMPTY_SITES {
+            assert!(all.insert(s.rva), "duplicate empty-read rva {:#x}", s.rva);
+            let i = Decoder::new(64, s.code, DecoderOptions::NONE).decode();
+            assert!(!i.is_invalid() && i.len() == s.code.len(), "bad empty-read insn {:#x}", s.rva);
+        }
+        for s in EMPTY_SEARCH_SITES {
+            assert!(all.insert(s.at), "duplicate empty-search rva {:#x}", s.at);
+            let i = Decoder::new(64, s.code, DecoderOptions::NONE).decode();
+            assert!(!i.is_invalid() && i.len() <= s.code.len(), "bad empty-search insn {:#x}", s.at);
+        }
+        for g in GONE_OBJECT_SITES {
+            assert!(all.insert(g.at), "duplicate gone-object rva {:#x}", g.at);
+            for bytes in [Some(g.code), Some(g.end_code), g.or_else.map(|(_, c)| c)].into_iter().flatten() {
+                let i = Decoder::new(64, bytes, DecoderOptions::NONE).decode();
+                assert!(!i.is_invalid() && i.len() <= bytes.len(), "bad gone-object insn {:#x}", g.at);
+            }
+        }
+        for v in STAND_IN_READ_SITES {
+            assert!(all.insert(v.at), "duplicate stand-in rva {:#x}", v.at);
+            let i = Decoder::new(64, v.code, DecoderOptions::NONE).decode();
+            assert!(!i.is_invalid() && i.len() == v.code.len(), "bad stand-in insn {:#x}", v.at);
+            assert_eq!(i.memory_base(), Register::RAX, "stand-in {:#x} must read through rax", v.at);
+            assert_eq!(i.memory_displacement64() as usize, v.field, "stand-in {:#x} field mismatch", v.at);
+        }
+        assert_eq!(all.len(), 49 + 5 + 7 + 9);
+    }
+
+    #[test]
+    fn gone_object_sites_route_to_expected_end_and_fail_closed() {
+        const SITE_A: usize = 0x20;
+        const END_A: usize = 0x40;
+        const ALT_A: usize = 0x60;
+        const SITE_B: usize = 0x80;
+        const END_B: usize = 0xA0;
+        const CODE_A: [u8; 7] = [0x80, 0xBA, 0x56, 0x01, 0x00, 0x00, 0x03];
+        const END_CODE_A: [u8; 5] = [0xE8, 0x17, 0x01, 0x00, 0x00];
+        const ALT_CODE_A: [u8; 4] = [0x90, 0x48, 0x83, 0xC4];
+        const CODE_B: [u8; 4] = [0x48, 0x8B, 0x58, 0x08];
+        const END_CODE_B: [u8; 4] = [0x48, 0x83, 0xC4, 0x28];
+
+        let mut img = vec![0u8; 0x100];
+        img[SITE_A..SITE_A + CODE_A.len()].copy_from_slice(&CODE_A);
+        img[END_A..END_A + END_CODE_A.len()].copy_from_slice(&END_CODE_A);
+        img[ALT_A..ALT_A + ALT_CODE_A.len()].copy_from_slice(&ALT_CODE_A);
+        img[SITE_B..SITE_B + CODE_B.len()].copy_from_slice(&CODE_B);
+        img[END_B..END_B + END_CODE_B.len()].copy_from_slice(&END_CODE_B);
+        let base = img.as_ptr() as usize;
+
+        let sites = [
+            GoneObjectRow {
+                at: SITE_A,
+                code: &CODE_A,
+                reads: &[0x156],
+                end: END_A,
+                end_code: &END_CODE_A,
+                or_else: Some((ALT_A, &ALT_CODE_A)),
+            },
+            GoneObjectRow {
+                at: SITE_B,
+                code: &CODE_B,
+                reads: &[0x08, 0x0A],
+                end: END_B,
+                end_code: &END_CODE_B,
+                or_else: None,
+            },
+        ];
+
+        // eax == 0 -> primary end; eax != 0 -> or_else continuation.
+        let (rec, mut ctx) = fault(resolve_rva(base, SITE_A), 0x156);
+        ctx.Rax = 0;
+        assert!(answer_gone_object(base, &sites, &rec, &mut ctx));
+        assert_eq!(ctx.Rip as usize, resolve_rva(base, END_A));
+
+        let (rec, mut ctx) = fault(resolve_rva(base, SITE_A), 0x156);
+        ctx.Rax = 1;
+        assert!(answer_gone_object(base, &sites, &rec, &mut ctx));
+        assert_eq!(ctx.Rip as usize, resolve_rva(base, ALT_A));
+
+        // Multi-address site accepts 0x8 and 0xA, rejects 0x18 and writes.
+        for addr in [0x08, 0x0A] {
+            let (rec, mut ctx) = fault(resolve_rva(base, SITE_B), addr);
+            assert!(answer_gone_object(base, &sites, &rec, &mut ctx));
+            assert_eq!(ctx.Rip as usize, resolve_rva(base, END_B));
+        }
+        let (rec_bad, mut ctx_bad) = fault(resolve_rva(base, SITE_B), 0x18);
+        assert!(!answer_gone_object(base, &sites, &rec_bad, &mut ctx_bad));
+
+        // Mutated continuation bytes fail closed.
+        img[END_B] ^= 1;
+        let (rec_mut, mut ctx_mut) = fault(resolve_rva(base, SITE_B), 0x08);
+        assert!(!answer_gone_object(base, &sites, &rec_mut, &mut ctx_mut));
+    }
+
+    #[test]
+    fn stand_in_sites_redirect_rax_without_advancing_rip() {
+        const SITE_ZERO: usize = 0x20;
+        const SITE_BOX: usize = 0x40;
+        const CODE_ZERO: [u8; 6] = [0x8A, 0x80, 0x5D, 0x0E, 0x00, 0x00];
+        const CODE_BOX: [u8; 4] = [0xC5, 0xF8, 0x28, 0x08];
+
+        let mut img = vec![0u8; 0x80];
+        img[SITE_ZERO..SITE_ZERO + CODE_ZERO.len()].copy_from_slice(&CODE_ZERO);
+        img[SITE_BOX..SITE_BOX + CODE_BOX.len()].copy_from_slice(&CODE_BOX);
+        let base = img.as_ptr() as usize;
+
+        let sites = [
+            StandInReadRow {
+                at: SITE_ZERO,
+                code: &CODE_ZERO,
+                holds: 0,
+                field: 0x0E5D,
+                kind: StandInKind::Zeros,
+            },
+            StandInReadRow {
+                at: SITE_BOX,
+                code: &CODE_BOX,
+                holds: 0x70,
+                field: 0,
+                kind: StandInKind::EmptyBox,
+            },
+        ];
+
+        let (rec, mut ctx) = fault(resolve_rva(base, SITE_ZERO), 0x0E5D);
+        ctx.Rax = 0;
+        assert!(answer_stand_in(base, &sites, &rec, &mut ctx));
+        assert_eq!(ctx.Rip as usize, resolve_rva(base, SITE_ZERO));
+        assert_ne!((ctx.Rax as usize) + 0x0E5D, 0);
+        // SAFETY: `ctx.Rax` points to our static `STAND_IN_ZEROS` buffer.
+        assert_eq!(unsafe { (((ctx.Rax as usize) + 0x0E5D) as *const u8).read() }, 0);
+
+        // Wrong `rax` value is rejected.
+        let (rec_wrong, mut ctx_wrong) = fault(resolve_rva(base, SITE_ZERO), 0x0E5D);
+        ctx_wrong.Rax = 8;
+        assert!(!answer_stand_in(base, &sites, &rec_wrong, &mut ctx_wrong));
+
+        // EmptyBox stand-in is 16-byte aligned and has `min > max`.
+        let (rec_box, mut ctx_box) = fault(resolve_rva(base, SITE_BOX), 0x70);
+        ctx_box.Rax = 0x70;
+        assert!(answer_stand_in(base, &sites, &rec_box, &mut ctx_box));
+        assert_eq!(ctx_box.Rip as usize, resolve_rva(base, SITE_BOX));
+        assert_eq!(ctx_box.Rax % 16, 0);
+        // SAFETY: `ctx_box.Rax` points to `STAND_IN_EMPTY_BOX`.
+        let box_vals = unsafe { std::slice::from_raw_parts(ctx_box.Rax as *const f32, 8) };
+        assert!((0..3).all(|k| box_vals[k] > box_vals[k + 4]));
+    }
 }
 
 /// Windows leaves `[0, 0x10000)` unmapped; only faults below this bound are
@@ -803,10 +998,39 @@ pub struct EmptyReadSite {
 }
 
 static EMPTY_READ_COUNT: AtomicU64 = AtomicU64::new(0);
+static GONE_OBJECT_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Cached once in [`enable_script_guard`] so VEH never calls `std::env::var_os`.
+static EMPTY_READS_DISABLED: AtomicBool = AtomicBool::new(false);
 
-/// Total script empty reads answered across the process.
+/// Aligned read-only stand-in backing memory for `#1633` null-read retries.
+#[repr(C, align(64))]
+struct StandInBuf<const N: usize>([f32; N]);
+
+static STAND_IN_ZEROS: StandInBuf<{ STAND_IN_ZEROS_BYTES / 4 }> =
+    StandInBuf([0.0; STAND_IN_ZEROS_BYTES / 4]);
+static STAND_IN_EMPTY_BOX: StandInBuf<16> = StandInBuf([
+    1.0, 1.0, 1.0, 0.0,
+    -1.0, -1.0, -1.0, 0.0,
+    0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0,
+]);
+
+/// Total script empty reads, empty searches, and gone-object reads answered across the process.
 pub fn empty_read_count() -> u64 {
     EMPTY_READ_COUNT.load(Ordering::Relaxed)
+}
+
+/// Total `#1633` gone-object and stand-in null reads answered across the process.
+pub fn gone_object_count() -> u64 {
+    GONE_OBJECT_COUNT.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn stand_in_addr(kind: StandInKind) -> usize {
+    match kind {
+        StandInKind::Zeros => (&raw const STAND_IN_ZEROS) as usize,
+        StandInKind::EmptyBox => (&raw const STAND_IN_EMPTY_BOX) as usize,
+    }
 }
 
 fn reg_get(ctx: &CONTEXT, reg: EmptyReg) -> u64 {
@@ -826,17 +1050,20 @@ fn reg_zero(ctx: &mut CONTEXT, reg: EmptyReg) {
 }
 
 /// Answers a verified read-through-null access violation below [`EMPTY_READ_LIMIT`]
-/// from a `larp-titledb`-supplied table (`02-larpcity 797c7e0f5 #1415`).
+/// from a `larp-titledb`-supplied table sorted ascending by `rva`
+/// (`02-larpcity 797c7e0f5 #1415` / `WL-B06`).
 /// Rejects writes, execute faults, faults `>= 0x10000`, and mismatched code bytes.
+/// Lock-free, allocation-free, and log-free for VEH safety.
 pub fn answer_empty_read(
     base: usize,
     sites: &[EmptyReadSite],
     fault: &EXCEPTION_RECORD,
     ctx: &mut CONTEXT,
 ) -> bool {
-    if fault.ExceptionCode != EXCEPTION_ACCESS_VIOLATION
+    if EMPTY_READS_DISABLED.load(Ordering::Relaxed)
+        || fault.ExceptionCode != EXCEPTION_ACCESS_VIOLATION
         || fault.ExceptionFlags != 0
-        || fault.NumberParameters != 2
+        || fault.NumberParameters < 2
         || fault.ExceptionInformation[0] != 0
         || fault.ExceptionInformation[1] >= EMPTY_READ_LIMIT
         || fault.ExceptionAddress as usize != ctx.Rip as usize
@@ -844,32 +1071,12 @@ pub fn answer_empty_read(
         return false;
     }
     let rva = (ctx.Rip as usize).wrapping_sub(base);
-    let Some(site) = sites.iter().find(|s| s.rva == rva) else {
+    let Ok(idx) = sites.binary_search_by_key(&rva, |s| s.rva) else {
         return false;
     };
-    if std::env::var_os("LARP_EMPTY_READS").is_some_and(|v| v == "0") {
-        return false;
-    }
+    let site = &sites[idx];
     let len = site.code.len();
-    if len == 0 || len > 15 {
-        return false;
-    }
-    let mut live = [0u8; 15];
-    let mut copied = 0;
-    let Some(addr) = base.checked_add(rva) else {
-        return false;
-    };
-    // SAFETY: OS validates readability of the faulted instruction bytes via `ReadProcessMemory`.
-    let ok = unsafe {
-        windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
-            GetCurrentProcess(),
-            addr as *const _,
-            live.as_mut_ptr().cast(),
-            len,
-            &mut copied,
-        )
-    };
-    if ok == 0 || copied != len || &live[..len] != site.code {
+    if len == 0 || len > 15 || !verify_live_bytes(base, rva, site.code) {
         return false;
     }
     match site.action {
@@ -899,10 +1106,12 @@ pub fn answer_empty_read(
 /// Answers the 5 verified empty-result searches from `02-larpcity #1415`
 /// (`EMPTY_SEARCH_SITES` in `larp-titledb::w22_b2`) by jumping to each
 /// function's own "nothing found" epilogue after verifying live code bytes.
+/// Lock-free, allocation-free, and log-free for VEH safety.
 fn answer_empty_search(base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
-    if fault.ExceptionCode != EXCEPTION_ACCESS_VIOLATION
+    if EMPTY_READS_DISABLED.load(Ordering::Relaxed)
+        || fault.ExceptionCode != EXCEPTION_ACCESS_VIOLATION
         || fault.ExceptionFlags != 0
-        || fault.NumberParameters != 2
+        || fault.NumberParameters < 2
         || fault.ExceptionInformation[0] != 0
         || fault.ExceptionInformation[1] >= EMPTY_READ_LIMIT
         || fault.ExceptionAddress as usize != ctx.Rip as usize
@@ -913,9 +1122,7 @@ fn answer_empty_search(base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT)
     let Some(site) = EMPTY_SEARCH_SITES.iter().find(|s| s.at == rva) else {
         return false;
     };
-    if fault.ExceptionInformation[1] != site.field
-        || std::env::var_os("LARP_EMPTY_READS").is_some_and(|v| v == "0")
-    {
+    if fault.ExceptionInformation[1] != site.field {
         return false;
     }
     if !verify_live_bytes(base, site.at, site.code)
@@ -932,8 +1139,92 @@ fn answer_empty_search(base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT)
             return false;
         }
     }
-    ctx.Rip = (base + site.end) as u64;
+    ctx.Rip = resolve_rva(base, site.end) as u64;
     EMPTY_READ_COUNT.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Answers the 7 verified gone-object reads from `02-larpcity 3a4cf54bd #1633`
+/// (`sites` sorted ascending by `at`) by jumping to the verified skip continuation.
+/// Lock-free, allocation-free, and log-free for VEH safety.
+pub fn answer_gone_object(
+    base: usize,
+    sites: &[GoneObjectRow],
+    fault: &EXCEPTION_RECORD,
+    ctx: &mut CONTEXT,
+) -> bool {
+    if EMPTY_READS_DISABLED.load(Ordering::Relaxed)
+        || fault.ExceptionCode != EXCEPTION_ACCESS_VIOLATION
+        || fault.ExceptionFlags != 0
+        || fault.NumberParameters < 2
+        || fault.ExceptionInformation[0] != 0
+        || fault.ExceptionInformation[1] >= EMPTY_READ_LIMIT
+        || fault.ExceptionAddress as usize != ctx.Rip as usize
+    {
+        return false;
+    }
+    let address = fault.ExceptionInformation[1];
+    let rva = (ctx.Rip as usize).wrapping_sub(base);
+    let Ok(idx) = sites.binary_search_by_key(&rva, |s| s.at) else {
+        return false;
+    };
+    let site = &sites[idx];
+    if !site.reads.contains(&address)
+        || !verify_live_bytes(base, site.at, site.code)
+        || !verify_live_bytes(base, site.end, site.end_code)
+    {
+        return false;
+    }
+    let target_end = match site.or_else {
+        Some((alt_end, alt_code)) => {
+            if !verify_live_bytes(base, alt_end, alt_code) {
+                return false;
+            }
+            if (ctx.Rax as u32) != 0 { alt_end } else { site.end }
+        }
+        None => site.end,
+    };
+    ctx.Rip = resolve_rva(base, target_end) as u64;
+    EMPTY_READ_COUNT.fetch_add(1, Ordering::Relaxed);
+    GONE_OBJECT_COUNT.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Answers the 9 verified stand-in null reads from `02-larpcity 3a4cf54bd #1633`
+/// (`sites` sorted ascending by `at`) by pointing `rax` at an aligned read-only
+/// zero or empty-box stand-in so the faulting read retries cleanly.
+/// Lock-free, allocation-free, and log-free for VEH safety.
+pub fn answer_stand_in(
+    base: usize,
+    sites: &[StandInReadRow],
+    fault: &EXCEPTION_RECORD,
+    ctx: &mut CONTEXT,
+) -> bool {
+    if EMPTY_READS_DISABLED.load(Ordering::Relaxed)
+        || fault.ExceptionCode != EXCEPTION_ACCESS_VIOLATION
+        || fault.ExceptionFlags != 0
+        || fault.NumberParameters < 2
+        || fault.ExceptionInformation[0] != 0
+        || fault.ExceptionInformation[1] >= EMPTY_READ_LIMIT
+        || fault.ExceptionAddress as usize != ctx.Rip as usize
+    {
+        return false;
+    }
+    let address = fault.ExceptionInformation[1];
+    let rva = (ctx.Rip as usize).wrapping_sub(base);
+    let Ok(idx) = sites.binary_search_by_key(&rva, |s| s.at) else {
+        return false;
+    };
+    let site = &sites[idx];
+    if (ctx.Rax as usize) != site.holds
+        || address != site.holds.wrapping_add(site.field)
+        || !verify_live_bytes(base, site.at, site.code)
+    {
+        return false;
+    }
+    ctx.Rax = stand_in_addr(site.kind) as u64;
+    EMPTY_READ_COUNT.fetch_add(1, Ordering::Relaxed);
+    GONE_OBJECT_COUNT.fetch_add(1, Ordering::Relaxed);
     true
 }
 
