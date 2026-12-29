@@ -17,9 +17,14 @@ use windows::core::GUID;
 pub(crate) const FULL: (u64, u32) = (3840, 2160);
 pub(crate) const HALF: (u64, u32) = (1920, 1080);
 const FORMAT: u32 = 28;
+/// `DXGI_FORMAT_R8G8B8A8_UNORM_SRGB` (29) render-target-only (`0x1`): the
+/// title's 4K Bink intro video output target (`31.6 MiB` -> `7.9 MiB`,
+/// `-23.7 MiB` VRAM for the run on `<= 1080p` displays).
+const FORMAT_R8G8B8A8_UNORM_SRGB: u32 = 29;
 /// `DXGI_FORMAT_R32G8X24_TYPELESS` (19) and `DXGI_FORMAT_D32_FLOAT_S8X24_UINT` (20) (`WL3-A6`, clean-room).
 const FORMAT_R32G8X24_TYPELESS: u32 = 19;
 const FORMAT_D32_FLOAT_S8X24_UINT: u32 = 20;
+const TARGET_ONLY: u32 = 1;
 const DEPTH_STENCIL_ONLY: u32 = 2;
 const TARGET_UNORDERED: u32 = 5;
 const MARK: GUID = GUID::from_u128(0x5d2c_8a71_3e46_4b09_a1f7_c03b_96e4_2d58);
@@ -100,6 +105,11 @@ pub(crate) fn wanted(
     custom_layout: bool,
 ) -> bool {
     let color_ui = at == 0 && format == FORMAT && flags & 7 == TARGET_UNORDERED;
+    // The 4K RGBA8_SRGB RT-only target spawned with the 4K Bink intro stays
+    // resident for the whole process (~31.6 MiB). Matching regardless of `at`
+    // keeps `host_texture` and `poolheap::member` identical if placed outside
+    // or inside a pool (neither UAV nor DSV flags are set).
+    let video_srgb_ui = format == FORMAT_R8G8B8A8_UNORM_SRGB && flags & 7 == TARGET_ONLY;
     // The title places both 4K UI `D32_S8X24` DSVs at non-zero guest addresses
     // (one standalone outside the alias pool and one inside `poolheap`);
     // halving them identically in `poolheap::member` and `host_texture` avoids
@@ -107,7 +117,7 @@ pub(crate) fn wanted(
     let depth_ui = matches!(format, FORMAT_R32G8X24_TYPELESS | FORMAT_D32_FLOAT_S8X24_UINT)
         && flags & 7 == DEPTH_STENCIL_ONLY;
     (width, height) == FULL
-        && (color_ui || depth_ui)
+        && (color_ui || video_srgb_ui || depth_ui)
         && mips == 1
         && shares
         && fits
@@ -158,7 +168,7 @@ pub(crate) fn halved(texture: &ID3D12Resource) {
     }
     ANY.store(true, Ordering::Release);
     let count = HALVED_TARGETS.fetch_add(1, Ordering::Relaxed) + 1;
-    if count <= 4 {
+    if count <= 8 {
         // SAFETY: live D3D12 resource.
         let desc = unsafe { texture.GetDesc() };
         tracing::info!(
@@ -168,7 +178,7 @@ pub(crate) fn halved(texture: &ID3D12Resource) {
             fmt = desc.Format.0,
             flags = desc.Flags.0,
             mips = desc.MipLevels,
-            "interface targets: host copies made 1920x1080 (color + D32_S8X24 DSV) for a card sharing its alias pool and a <= 1080p output (ultra_low_vram auto or LARP_UI_HALF=1; LARP_UI_HALF=0 disables)"
+            "interface targets: host copies made 1920x1080 (color + sRGB RT + D32_S8X24 DSV) for a card sharing its alias pool and a <= 1080p output (ultra_low_vram auto or LARP_UI_HALF=1; LARP_UI_HALF=0 disables)"
         );
     }
 }
@@ -260,6 +270,16 @@ mod tests {
         assert!(!ui(0, true, false, false));
         assert!(!ui(0, true, true, true));
         assert!(!ui(0x1518000000, true, true, false));
+        assert!(wanted(3840, 2160, 29, 1, 1, 0, true, true, false), "4K RGBA8_SRGB RT-only video target");
+        assert!(
+            wanted(3840, 2160, 29, 1, 1, 0x9d9df0000, true, true, false),
+            "standalone/placed 4K RGBA8_SRGB RT-only video target matches poolheap::member"
+        );
+        assert!(!wanted(3840, 2160, 29, 5, 1, 0, true, true, false), "4K RGBA8_SRGB RT+UAV must not halve");
+        assert!(!wanted(3840, 2160, 29, 1, 2, 0, true, true, false), "mipmapped 4K RGBA8_SRGB must not halve");
+        assert!(!wanted(3840, 2160, 29, 1, 1, 0, false, true, false));
+        assert!(!wanted(3840, 2160, 29, 1, 1, 0, true, false, false));
+        assert!(!wanted(3840, 2160, 29, 1, 1, 0, true, true, true));
         assert!(!wanted(3840, 2160, 28, 1, 1, 0, true, true, false));
         assert!(!wanted(3840, 2160, 28, 5, 2, 0, true, true, false));
         assert!(!wanted(1920, 1080, 28, 5, 1, 0, true, true, false));
