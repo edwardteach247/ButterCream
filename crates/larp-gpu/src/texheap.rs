@@ -4349,7 +4349,7 @@ pub(crate) fn drain_spares_now(keep: usize) -> u64 {
         }
         return 0;
     };
-    let (to_drop, dropped_bytes, floor_saved, small_floor, arm_cooldown) = {
+    let (to_drop, dropped_bytes, floor_saved, small_floor) = {
         let Ok(mut st) = pool.state.try_lock() else {
             if is_oom {
                 let _ = flush_deferred_drops_now();
@@ -4416,7 +4416,7 @@ pub(crate) fn drain_spares_now(keep: usize) -> u64 {
                 Some(cur.saturating_sub(dropped_bytes))
             });
         }
-        (to_drop, dropped_bytes, floor_saved, small_floor, arm_cooldown)
+        (to_drop, dropped_bytes, floor_saved, small_floor)
     };
     if floor_saved {
         record_spare_floor_kept("drain_spares_now", small_floor);
