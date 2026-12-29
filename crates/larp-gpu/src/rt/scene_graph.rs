@@ -219,6 +219,10 @@ unsafe fn first_diff_aligned_avx2(a: &[AlignedDesc], b: &[AlignedDesc]) -> usize
             if i + 8 < count {
                 _mm_prefetch::<_MM_HINT_T0>(ap.add(i + 8).cast::<i8>());
                 _mm_prefetch::<_MM_HINT_T0>(bp.add(i + 8).cast::<i8>());
+                if i + 10 < count {
+                    _mm_prefetch::<_MM_HINT_T0>(ap.add(i + 10).cast::<i8>());
+                    _mm_prefetch::<_MM_HINT_T0>(bp.add(i + 10).cast::<i8>());
+                }
             }
             let d0 = desc_diff_bits_avx2_aligned(&*ap.add(i), &*bp.add(i));
             let d1 = desc_diff_bits_avx2_aligned(&*ap.add(i + 1), &*bp.add(i + 1));
@@ -272,6 +276,118 @@ fn first_diff_aligned(a: &[AlignedDesc], b: &[AlignedDesc], use_avx2: bool) -> u
     }
     let _ = use_avx2;
     first_diff_aligned_scalar(a, b)
+}
+
+/// 4x-unrolled, `prefetcht0`-pipelined diff collector for `sync_guest_and_pack` Fast Path 3.
+/// Scans `start..min(a.len(), b.len())`, pushing differing indices into `out`. Returns `false`
+/// immediately if any differing slot changed `guest_blas_va` (dwords 14..16) or if more than
+/// `max_dirty` slots differ.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn collect_diff_aligned_same_blas_avx2(
+    a: &[AlignedDesc],
+    b: &[AlignedDesc],
+    start: usize,
+    max_dirty: usize,
+    out: &mut Vec<usize>,
+) -> bool {
+    use core::arch::x86_64::{
+        _MM_HINT_T0, _mm_prefetch, _mm256_or_si256, _mm256_testz_si256,
+    };
+    let count = a.len().min(b.len());
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut i = start;
+    while i + 4 <= count {
+        // SAFETY: `i + 4 <= count`; `prefetcht0` is a non-faulting hint covering
+        // adjacent 64 B cache-line pairs (`+8/+9` and `+10/+11`).
+        unsafe {
+            if i + 8 < count {
+                _mm_prefetch::<_MM_HINT_T0>(ap.add(i + 8).cast::<i8>());
+                _mm_prefetch::<_MM_HINT_T0>(bp.add(i + 8).cast::<i8>());
+                if i + 10 < count {
+                    _mm_prefetch::<_MM_HINT_T0>(ap.add(i + 10).cast::<i8>());
+                    _mm_prefetch::<_MM_HINT_T0>(bp.add(i + 10).cast::<i8>());
+                }
+            }
+            let d0 = desc_diff_bits_avx2_aligned(&*ap.add(i), &*bp.add(i));
+            let d1 = desc_diff_bits_avx2_aligned(&*ap.add(i + 1), &*bp.add(i + 1));
+            let d2 = desc_diff_bits_avx2_aligned(&*ap.add(i + 2), &*bp.add(i + 2));
+            let d3 = desc_diff_bits_avx2_aligned(&*ap.add(i + 3), &*bp.add(i + 3));
+            let acc = _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3));
+            if _mm256_testz_si256(acc, acc) == 0 {
+                for (off, dv) in [(0usize, d0), (1, d1), (2, d2), (3, d3)] {
+                    if _mm256_testz_si256(dv, dv) == 0 {
+                        let idx = i + off;
+                        let av = &*ap.add(idx);
+                        let bv = &*bp.add(idx);
+                        if av.0[14] != bv.0[14] || av.0[15] != bv.0[15] || out.len() >= max_dirty {
+                            return false;
+                        }
+                        out.push(idx);
+                    }
+                }
+            }
+        }
+        i += 4;
+    }
+    while i < count {
+        // SAFETY: `i < count`.
+        unsafe {
+            let av = &*ap.add(i);
+            let bv = &*bp.add(i);
+            if !desc_eq_64_avx2_aligned(av, bv) {
+                if av.0[14] != bv.0[14] || av.0[15] != bv.0[15] || out.len() >= max_dirty {
+                    return false;
+                }
+                out.push(i);
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline]
+fn collect_diff_aligned_same_blas_scalar(
+    a: &[AlignedDesc],
+    b: &[AlignedDesc],
+    start: usize,
+    max_dirty: usize,
+    out: &mut Vec<usize>,
+) -> bool {
+    let count = a.len().min(b.len());
+    for i in start..count {
+        let av = &a[i];
+        let bv = &b[i];
+        if !desc_eq_64_scalar(&av.0, &bv.0) {
+            if av.0[14] != bv.0[14] || av.0[15] != bv.0[15] || out.len() >= max_dirty {
+                return false;
+            }
+            out.push(i);
+        }
+    }
+    true
+}
+
+#[inline(always)]
+fn collect_diff_aligned_same_blas(
+    a: &[AlignedDesc],
+    b: &[AlignedDesc],
+    start: usize,
+    max_dirty: usize,
+    out: &mut Vec<usize>,
+    use_avx2: bool,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        // SAFETY: caller obtained `use_avx2` from `has_avx2()`.
+        return unsafe {
+            collect_diff_aligned_same_blas_avx2(a, b, start, max_dirty, out)
+        };
+    }
+    let _ = use_avx2;
+    collect_diff_aligned_same_blas_scalar(a, b, start, max_dirty, out)
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]
@@ -6866,27 +6982,40 @@ impl PartitionedRtSceneRegistry {
             let max_inplace = (count / 8).clamp(16, 1024);
             let mut dirty_slots = std::mem::take(&mut emit.dirty_slots);
             dirty_slots.clear();
-            let mut in_place_ok = true;
-            for i in first_diff..count {
-                if desc_eq_aligned_fast(&emit.raw_guest[i], &guest[i], use_avx2) {
-                    continue;
+            let mut in_place_ok = collect_diff_aligned_same_blas(
+                &emit.raw_guest,
+                guest,
+                first_diff,
+                max_inplace,
+                &mut dirty_slots,
+                use_avx2,
+            );
+            if in_place_ok {
+                // Verify all dirty entities remain alive with matching `guest_blas_va`
+                // before mutating any slot (zero partial writes on bailout, and only
+                // dereferences `emit.entities` for the dirty subset instead of every slot).
+                let dirty_len = dirty_slots.len();
+                for dpos in 0..dirty_len {
+                    if dpos + 4 < dirty_len {
+                        let pf_ent = emit.slot_entity[dirty_slots[dpos + 4]] as usize;
+                        if pf_ent < emit.entities.len() {
+                            // SAFETY: bounds checked above; `prefetcht0` is a non-faulting hint.
+                            unsafe { prefetch_ro(emit.entities.as_ptr().add(pf_ent)) };
+                        }
+                    }
+                    let i = dirty_slots[dpos];
+                    let ent_idx = emit.slot_entity[i];
+                    if (ent_idx as usize) >= emit.entities.len() {
+                        in_place_ok = false;
+                        break;
+                    }
+                    let ent = &emit.entities[ent_idx as usize];
+                    let new_blas_va = u64_from_pair(guest[i].0[14], guest[i].0[15]);
+                    if ent.alive == 0 || ent.guest_blas_va != new_blas_va {
+                        in_place_ok = false;
+                        break;
+                    }
                 }
-                let ent_idx = emit.slot_entity[i];
-                if (ent_idx as usize) >= emit.entities.len() {
-                    in_place_ok = false;
-                    break;
-                }
-                let ent = &emit.entities[ent_idx as usize];
-                let new_blas_va = u64_from_pair(guest[i].0[14], guest[i].0[15]);
-                if ent.alive == 0 || ent.guest_blas_va != new_blas_va {
-                    in_place_ok = false;
-                    break;
-                }
-                if dirty_slots.len() >= max_inplace {
-                    in_place_ok = false;
-                    break;
-                }
-                dirty_slots.push(i);
             }
             if in_place_ok {
                 let static_before = emit.static_count;
@@ -6923,7 +7052,12 @@ impl PartitionedRtSceneRegistry {
                         continue;
                     }
                     let guest_blas_va = u64_from_pair(g.0[14], g.0[15]);
-                    let (hva, coff, ms) = resolve_guest_blas(blas, guest_blas_va);
+                    let (hva, coff, ms) = if !blas_changed {
+                        let ent = &emit.entities[ent_idx as usize];
+                        (ent.host_va, ent.copy_offset, ent.missed)
+                    } else {
+                        resolve_guest_blas(blas, guest_blas_va)
+                    };
                     let (packed, packed_coff, non_fin) =
                         pack_guest_desc_flat(g, hva, coff, ms, use_avx2);
                     if emit.demote_entity(ent_idx, epoch) {
@@ -7080,6 +7214,30 @@ impl PartitionedRtSceneRegistry {
             blas_unchanged_hits += 1;
         }
         for i in prefix..count {
+            if i + 8 < count {
+                // SAFETY: `i + 8 < count == guest.len()`.
+                unsafe {
+                    prefetch_ro(guest.as_ptr().add(i + 8));
+                    if i + 8 < old_len {
+                        prefetch_ro(emit.slot_entity.as_ptr().add(i + 8));
+                    }
+                }
+            }
+            if i + 4 < old_len {
+                let pf_ent = emit.slot_entity[i + 4] as usize;
+                if pf_ent < emit.entities.len() {
+                    // SAFETY: `pf_ent` is in bounds; prefetch header line and `raw_desc` line.
+                    unsafe {
+                        let pf_ptr = emit.entities.as_ptr().add(pf_ent);
+                        prefetch_ro(pf_ptr);
+                        prefetch_ro(
+                            pf_ptr
+                                .cast::<u8>()
+                                .add(std::mem::offset_of!(P78EntityState, raw_desc)),
+                        );
+                    }
+                }
+            }
             let g = &guest[i];
             if i < old_len {
                 let ent_idx = emit.slot_entity[i];
@@ -10868,5 +11026,158 @@ mod tests {
                 assert_eq!(ent.phys_hash, phys_struct_hash(&ent.raw_desc));
             }
         }
+    }
+
+    #[test]
+    fn w16_collect_diff_aligned_same_blas_parity_limits_and_cached_blas_reuse() {
+        let base_inst = |i: usize, tx: f32, gva: u64| -> AlignedDesc {
+            AlignedDesc(make_instance(
+                [1.0, 0.0, 0.0, tx, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0, 1.0, 3.0],
+                i as u32,
+                0xFF,
+                0x05,
+                0x01,
+                gva,
+            ))
+        };
+
+        // Verify AVX2 == scalar across lengths 0..=15, varied start offsets, and tail positions.
+        for len in 0..=15usize {
+            let a: Vec<AlignedDesc> = (0..len)
+                .map(|i| base_inst(i, i as f32, 0x1000_0000 + (i as u64) * 0x1000))
+                .collect();
+            let mut b = a.clone();
+            for idx in [0usize, 3, 4, 7, 11, 14] {
+                if idx < len {
+                    b[idx].0[3] = (100.0 + idx as f32).to_bits();
+                }
+            }
+            for start in 0..=len {
+                let mut out_sc = Vec::new();
+                let ok_sc = collect_diff_aligned_same_blas_scalar(&a, &b, start, 16, &mut out_sc);
+                assert!(ok_sc);
+                let mut out_fast = Vec::new();
+                let ok_fast = collect_diff_aligned_same_blas(
+                    &a,
+                    &b,
+                    start,
+                    16,
+                    &mut out_fast,
+                    has_avx2(),
+                );
+                assert_eq!(ok_fast, ok_sc);
+                assert_eq!(out_fast, out_sc, "len={len} start={start}");
+                #[cfg(target_arch = "x86_64")]
+                if has_avx2() {
+                    let mut out_avx = Vec::new();
+                    let ok_avx = unsafe {
+                        collect_diff_aligned_same_blas_avx2(&a, &b, start, 16, &mut out_avx)
+                    };
+                    assert_eq!(ok_avx, ok_sc);
+                    assert_eq!(out_avx, out_sc, "avx2 len={len} start={start}");
+                }
+            }
+        }
+
+        // Verify `max_dirty` cutoff and BLAS-VA change rejection on words 14 and 15.
+        let a: Vec<AlignedDesc> = (0..12usize)
+            .map(|i| base_inst(i, i as f32, 0x2000_0000 + (i as u64) * 0x1000))
+            .collect();
+        let mut b_many = a.clone();
+        b_many[1].0[3] = 50.0f32.to_bits();
+        b_many[5].0[3] = 51.0f32.to_bits();
+        b_many[9].0[3] = 52.0f32.to_bits();
+        let mut out = Vec::new();
+        assert!(!collect_diff_aligned_same_blas(&a, &b_many, 1, 2, &mut out, has_avx2()));
+        out.clear();
+        assert!(collect_diff_aligned_same_blas(&a, &b_many, 1, 3, &mut out, has_avx2()));
+        assert_eq!(out, vec![1, 5, 9]);
+
+        let mut b_blas_lo = a.clone();
+        b_blas_lo[8].0[14] ^= 0x1000;
+        out.clear();
+        assert!(!collect_diff_aligned_same_blas(&a, &b_blas_lo, 0, 16, &mut out, has_avx2()));
+
+        let mut b_blas_hi = a.clone();
+        b_blas_hi[11].0[15] ^= 1;
+        out.clear();
+        assert!(!collect_diff_aligned_same_blas(&a, &b_blas_hi, 0, 16, &mut out, has_avx2()));
+
+        // Verify Fast Path 3 in-place dynamic update with `!blas_changed` reuses cached BLAS
+        // metadata bit-exact against `reference_pack_uncached` and handles bailout cleanly.
+        let n = 32usize;
+        let mut table = Vec::with_capacity(n * 2);
+        let mut offsets = Vec::with_capacity(n);
+        for i in 0..n {
+            table.push(0x4000_0000u64 + (i as u64) * 0x1000);
+            table.push(0x8000_0000u64 + (i as u64) * 0x1000);
+            offsets.push(100 + i as u32);
+        }
+        let mut blas = BlasIndex::default();
+        blas.sync(1, &table, &offsets);
+        let frame0: Vec<AlignedDesc> = (0..n)
+            .map(|i| base_inst(i, i as f32 * 2.0, 0x4000_0000 + (i as u64) * 0x1000))
+            .collect();
+        let mut reg = PartitionedRtSceneRegistry::default();
+        let mut emit = P78TlasEmitState::default();
+        for _ in 0..=STATIC_PROMOTE_FRAMES {
+            let _ = reg.sync_guest_and_pack(
+                &mut emit,
+                &frame0,
+                &blas,
+                1,
+                table.as_ptr() as usize,
+                table.len(),
+                offsets.len(),
+                true,
+            );
+        }
+        assert_eq!(reg.static_count(), n);
+
+        // Mutate 2 slots (rotation/translation changed, BLAS unchanged).
+        let mut frame1 = frame0.clone();
+        frame1[2].0[3] = 77.5f32.to_bits();
+        frame1[19].0[0] = 2.0f32.to_bits();
+        let (st1, d1) = reg.sync_guest_and_pack(
+            &mut emit,
+            &frame1,
+            &blas,
+            1,
+            table.as_ptr() as usize,
+            table.len(),
+            offsets.len(),
+            true,
+        );
+        assert_eq!(d1, 2);
+        assert_eq!(st1.full_updates, 2);
+        assert_eq!(reg.static_count(), n - 2);
+        assert_eq!(reg.dynamic_count(), 2);
+        let raw1: Vec<[u32; 16]> = frame1.iter().map(|d| d.0).collect();
+        let (ref_d1, ref_c1, ref_m1) = reference_pack_uncached(&raw1, &table, &offsets, true);
+        assert_eq!(emit.packed_descs.iter().map(|d| d.0).collect::<Vec<_>>(), ref_d1);
+        assert_eq!(emit.copy_offsets, ref_c1);
+        assert_eq!(st1.misses, ref_m1);
+
+        // Now mutate slot 5's BLAS VA -> Fast Path 3 must bail cleanly with zero partial writes
+        // and produce bit-exact output through the delta path.
+        let mut frame2 = frame1.clone();
+        frame2[5].0[14] = table[0] as u32;
+        frame2[5].0[15] = (table[0] >> 32) as u32;
+        let (st2, d2) = reg.sync_guest_and_pack(
+            &mut emit,
+            &frame2,
+            &blas,
+            1,
+            table.as_ptr() as usize,
+            table.len(),
+            offsets.len(),
+            true,
+        );
+        assert!(d2 >= 1);
+        let raw2: Vec<[u32; 16]> = frame2.iter().map(|d| d.0).collect();
+        let (ref_d2, ref_c2, ref_m2) = reference_pack_uncached(&raw2, &table, &offsets, true);
+        assert_eq!(emit.packed_descs.iter().map(|d| d.0).collect::<Vec<_>>(), ref_d2);
+        assert_eq!(emit.copy_offsets, ref_c2);
+        assert_eq!(st2.misses, ref_m2);
     }
 }
