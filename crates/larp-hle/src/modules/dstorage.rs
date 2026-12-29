@@ -2922,9 +2922,13 @@ impl DriveWaitGuard {
             GetThreadPriority(this) == THREAD_PRIORITY_NORMAL
                 && SetThreadPriority(this, THREAD_PRIORITY_ABOVE_NORMAL) != 0
         };
-        raised.then_some(Self {
-            _not_send: std::marker::PhantomData,
-        })
+        if raised {
+            Some(Self {
+                _not_send: std::marker::PhantomData,
+            })
+        } else {
+            None
+        }
     }
 }
 
