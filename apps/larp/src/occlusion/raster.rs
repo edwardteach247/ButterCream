@@ -82,13 +82,36 @@ pub fn set_cutters(cutters: [Cut; 5]) {
     let _ = CUTTERS.set(cutters);
 }
 
-/// Whether this processor can run the functions below.
+/// Whether this processor can run the AVX-512 functions below.
 pub fn supported() -> bool {
     is_x86_feature_detected!("avx512f")
         && is_x86_feature_detected!("avx512dq")
         && is_x86_feature_detected!("avx512bw")
         && is_x86_feature_detected!("avx512vl")
         && is_x86_feature_detected!("fma")
+}
+
+/// Whether this processor can run the bit-exact AVX2+FMA occlusion tier.
+pub fn supported_avx2() -> bool {
+    is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+}
+
+/// Widest SIMD occlusion tier supported by the current CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tier {
+    Avx512,
+    Avx2Fma,
+}
+
+/// Selects the widest supported SIMD tier (`avx512 -> avx2+fma -> None`).
+pub fn detect_tier() -> Option<Tier> {
+    if supported() {
+        Some(Tier::Avx512)
+    } else if supported_avx2() {
+        Some(Tier::Avx2Fma)
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1471,5 +1494,907 @@ unsafe fn block_e(entry: *const Large, i: usize, block: usize) -> [__m512; 2] {
             _mm512_fnmadd_ps(b, columns[0], e),
             _mm512_fnmadd_ps(b, columns[1], e),
         ]
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Bit-exact AVX2+FMA tier (Zen 3, Intel 10th-14th gen, and other non-AVX-512 x86-64 CPUs)
+// Clean-room layout adapted from `84-victory-ma @ 5202b23f6` (`occlusion_recomp.rs`, GPL-3.0-or-later),
+// with full pure-Rust `CUTTERS` clipping, exact `_CMP_*_OQ` predicates, sparse touched-tile writes,
+// and signed `count <= 0` handling so every bit matches `reference.rs`.
+// ---------------------------------------------------------------------------------------------------------------------
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn dup_128_avx2(v: __m128) -> __m256 {
+    _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(v), v)
+}
+
+/// Exact 2-step Newton-Raphson reciprocal matching `rcpps` + two FMA steps.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn rcp_nr2_avx2(x: __m128, one: __m128) -> __m128 {
+    let mut r = _mm_rcp_ps(x);
+    for _ in 0..2 {
+        let error = _mm_fmsub_ps(r, x, one);
+        r = _mm_fnmadd_ps(error, r, r);
+    }
+    r
+}
+
+/// Transforms up to `count` (`<= MAX_VERTICES`) vertices into clip space (exact FMA row order).
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn transform_clip_avx2(
+    mat_ptr: *const u8,
+    verts: *const [f32; 4],
+    count: usize,
+    out: *mut __m128,
+) {
+    let (r0, r1, r2, r3) = unsafe {
+        (
+            _mm_loadu_ps(mat_ptr.cast()),
+            _mm_loadu_ps(mat_ptr.add(0x10).cast()),
+            _mm_loadu_ps(mat_ptr.add(0x20).cast()),
+            _mm_loadu_ps(mat_ptr.add(0x30).cast()),
+        )
+    };
+    for i in 0..count {
+        let vp = unsafe { verts.add(i).cast::<f32>() };
+        let x = unsafe { _mm_broadcast_ss(&*vp) };
+        let y = unsafe { _mm_broadcast_ss(&*vp.add(1)) };
+        let z = unsafe { _mm_broadcast_ss(&*vp.add(2)) };
+        let p = _mm_fmadd_ps(z, r2, _mm_fmadd_ps(y, r1, _mm_fmadd_ps(x, r0, r3)));
+        unsafe { out.add(i).write(p) };
+    }
+}
+
+/// Projects 4 clip-space vectors to screen space in one 4-lane `rcpps` + 2x NR pass.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn project_four_avx2(
+    p: [__m128; 4],
+    z_scale: __m128,
+    offset: __m128,
+    add_offset: bool,
+    one: __m128,
+) -> [__m128; 4] {
+    let w01 = _mm_unpackhi_ps(p[0], p[1]);
+    let w23 = _mm_unpackhi_ps(p[2], p[3]);
+    let ws = _mm_movehl_ps(w23, w01);
+    let inv_ws = rcp_nr2_avx2(ws, one);
+    let iws = [
+        _mm_shuffle_ps::<0x00>(inv_ws, inv_ws),
+        _mm_shuffle_ps::<0x55>(inv_ws, inv_ws),
+        _mm_shuffle_ps::<0xaa>(inv_ws, inv_ws),
+        _mm_shuffle_ps::<0xff>(inv_ws, inv_ws),
+    ];
+    let mut out = [p[0]; 4];
+    for k in 0..4 {
+        let v = _mm_blend_ps::<0x04>(_mm_mul_ps(iws[k], p[k]), _mm_mul_ps(p[k], z_scale));
+        out[k] = if add_offset { _mm_add_ps(v, offset) } else { v };
+    }
+    out
+}
+
+/// Transforms and projects up to `count` (`<= MAX_VERTICES`) plain-mesh vertices, 4 at a time.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn transform_project_avx2(
+    mat_ptr: *const u8,
+    z_scale: f32,
+    verts: *const [f32; 4],
+    count: usize,
+    out: *mut __m128,
+) {
+    let (r0, r1, r2, r3) = unsafe {
+        (
+            _mm_loadu_ps(mat_ptr.cast()),
+            _mm_loadu_ps(mat_ptr.add(0x10).cast()),
+            _mm_loadu_ps(mat_ptr.add(0x20).cast()),
+            _mm_loadu_ps(mat_ptr.add(0x30).cast()),
+        )
+    };
+    let z_scale = _mm_set1_ps(z_scale);
+    let one = _mm_set1_ps(1.0);
+    let zero = _mm_setzero_ps();
+
+    let mut i = 0usize;
+    while i + 4 <= count {
+        let mut p = [zero; 4];
+        for k in 0..4 {
+            let vp = unsafe { verts.add(i + k).cast::<f32>() };
+            let x = unsafe { _mm_broadcast_ss(&*vp) };
+            let y = unsafe { _mm_broadcast_ss(&*vp.add(1)) };
+            let z = unsafe { _mm_broadcast_ss(&*vp.add(2)) };
+            p[k] = _mm_fmadd_ps(z, r2, _mm_fmadd_ps(y, r1, _mm_fmadd_ps(x, r0, r3)));
+        }
+        let proj = project_four_avx2(p, z_scale, zero, false, one);
+        for k in 0..4 {
+            unsafe { out.add(i + k).write(proj[k]) };
+        }
+        i += 4;
+    }
+    while i < count {
+        let vp = unsafe { verts.add(i).cast::<f32>() };
+        let x = unsafe { _mm_broadcast_ss(&*vp) };
+        let y = unsafe { _mm_broadcast_ss(&*vp.add(1)) };
+        let z = unsafe { _mm_broadcast_ss(&*vp.add(2)) };
+        let p = _mm_fmadd_ps(z, r2, _mm_fmadd_ps(y, r1, _mm_fmadd_ps(x, r0, r3)));
+        let w = _mm_shuffle_ps::<0xff>(p, p);
+        let iw = rcp_nr2_avx2(w, one);
+        let proj = _mm_blend_ps::<0x04>(_mm_mul_ps(iw, p), _mm_mul_ps(p, z_scale));
+        unsafe { out.add(i).write(proj) };
+        i += 1;
+    }
+}
+
+/// View-frustum outcode matching `reference.rs`: 1 left, 2 right, 4 top, 8 bottom, 16 near.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn outcode_avx2(p: __m128) -> i32 {
+    let w = _mm_shuffle_ps::<0xff>(p, p);
+    let neg_w = _mm_xor_ps(w, _mm_set1_ps(-0.0));
+    let lo_rhs = _mm_blend_ps::<0x04>(neg_w, _mm_set1_ps(f32::from_bits(0x38d1_b717)));
+    let lo = _mm_movemask_ps(_mm_cmp_ps::<_CMP_LE_OQ>(p, lo_rhs));
+    let hi_lhs = _mm_mul_ps(w, _mm_setr_ps(129.0, 73.0, 0.0, 0.0));
+    let hi = _mm_movemask_ps(_mm_cmp_ps::<_CMP_LE_OQ>(hi_lhs, p));
+    (lo & 1) | ((hi & 1) << 1) | ((lo & 2) << 1) | ((hi & 2) << 2) | ((lo & 4) << 2)
+}
+
+/// Clip-space front-facing test matching `reference.rs` FMA term order.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn clip_facing_avx2(a: __m128, b: __m128, c: __m128) -> bool {
+    let a_yx = _mm_shuffle_ps::<0x01>(a, a);
+    let a_ww = _mm_shuffle_ps::<0xff>(a, a);
+    let b_yx = _mm_shuffle_ps::<0x01>(b, b);
+    let b_ww = _mm_shuffle_ps::<0xff>(b, b);
+    let c_yx = _mm_shuffle_ps::<0x01>(c, c);
+    let c_ww = _mm_shuffle_ps::<0xff>(c, c);
+    let sum = _mm_mul_ps(_mm_mul_ps(b, c_yx), a_ww);
+    let sum = _mm_fmadd_ps(a, _mm_mul_ps(c_ww, b_yx), sum);
+    let sum = _mm_fmadd_ps(a_yx, _mm_mul_ps(b_ww, c), sum);
+    let n_lane = _mm_shuffle_ps::<0x01>(sum, sum);
+    (_mm_movemask_ps(_mm_cmp_ps::<_CMP_LT_OQ>(sum, n_lane)) & 1) != 0
+}
+
+/// Bit-exact AVX2+FMA tiny-triangle sample-coverage test over the 2 x 4 cell block.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn covers_a_sample_avx2(c: __m128, a: __m128, b: __m128, bbox: __m128) -> bool {
+    let two = _mm_set1_ps(2.0);
+    let diff = _mm_sub_ps(_mm_shuffle_ps::<0xfe>(bbox, bbox), bbox);
+    let cmp = _mm_cmp_ps::<_CMP_LE_OQ>(diff, two);
+    if (!_mm_movemask_ps(cmp) & 3) != 0 {
+        return true;
+    }
+
+    let sub_x = _mm_set_ps(0.5, 0.0, 0.5, 0.0);
+    let sub_y = _mm_set_ps(0.5, 0.5, 0.0, 0.0);
+    let sign = _mm_set1_ps(-0.0);
+    let sign256 = _mm256_set1_ps(-0.0);
+
+    let a0 = _mm_shuffle_ps::<0x00>(a, a);
+    let a1 = _mm_shuffle_ps::<0x55>(a, a);
+    let a2 = _mm_shuffle_ps::<0xaa>(a, a);
+    let b0 = _mm_shuffle_ps::<0x00>(b, b);
+    let b1 = _mm_shuffle_ps::<0x55>(b, b);
+    let b2 = _mm_shuffle_ps::<0xaa>(b, b);
+
+    let off0 = dup_128_avx2(_mm_fnmadd_ps(sub_x, b0, _mm_mul_ps(a0, sub_y)));
+    let off1 = dup_128_avx2(_mm_fnmadd_ps(sub_x, b1, _mm_mul_ps(a1, sub_y)));
+    let off2 = dup_128_avx2(_mm_fnmadd_ps(sub_x, b2, _mm_mul_ps(a2, sub_y)));
+
+    let neg_b = dup_128_avx2(_mm_xor_ps(b, sign));
+    let bx = _mm_shuffle_ps::<0x00>(bbox, bbox);
+    let by = _mm_shuffle_ps::<0xaa>(bbox, bbox);
+    let base = dup_128_avx2(_mm_fnmadd_ps(b, bx, _mm_fmadd_ps(by, a, c)));
+    let q01 = _mm256_fmadd_ps(
+        neg_b,
+        _mm256_set_ps(1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0),
+        base,
+    );
+    let e0 = _mm256_shuffle_ps::<0x00>(q01, q01);
+    let e1 = _mm256_shuffle_ps::<0x55>(q01, q01);
+    let e2 = _mm256_shuffle_ps::<0xaa>(q01, q01);
+
+    let mut t0 = _mm256_xor_ps(off0, sign256);
+    let mut t1 = _mm256_xor_ps(off1, sign256);
+    let mut t2 = _mm256_xor_ps(off2, sign256);
+    let m0 = _mm256_cmp_ps::<_CMP_LT_OQ>(t0, e0);
+    let m1 = _mm256_cmp_ps::<_CMP_LT_OQ>(t1, e1);
+    let m2 = _mm256_cmp_ps::<_CMP_LT_OQ>(t2, e2);
+    if _mm256_testz_ps(_mm256_and_ps(m1, m2), m0) == 0 {
+        return true;
+    }
+
+    let neg_a = _mm_xor_ps(a, sign);
+    let da0 = _mm256_broadcastss_ps(neg_a);
+    let da1 = _mm256_broadcastss_ps(_mm_shuffle_ps::<0x55>(neg_a, neg_a));
+    let da2 = _mm256_broadcastss_ps(_mm_shuffle_ps::<0xaa>(neg_a, neg_a));
+
+    t0 = _mm256_sub_ps(da0, off0);
+    t1 = _mm256_sub_ps(da1, off1);
+    t2 = _mm256_sub_ps(da2, off2);
+    for row in 1..4usize {
+        let m0 = _mm256_cmp_ps::<_CMP_LT_OQ>(t0, e0);
+        let m1 = _mm256_cmp_ps::<_CMP_LT_OQ>(t1, e1);
+        let m2 = _mm256_cmp_ps::<_CMP_LT_OQ>(t2, e2);
+        if _mm256_testz_ps(_mm256_and_ps(m1, m2), m0) == 0 {
+            return true;
+        }
+        if row < 3 {
+            t0 = _mm256_add_ps(t0, da0);
+            t1 = _mm256_add_ps(t1, da1);
+            t2 = _mm256_add_ps(t2, da2);
+        }
+    }
+    false
+}
+
+/// Bit-exact AVX2+FMA setup and 4x3 tile binning for one triangle.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn setup_and_bin_one_avx2(
+    graph: *mut u8,
+    number: i32,
+    v0: __m128,
+    v1: __m128,
+    v2: __m128,
+    z_limit: f32,
+    flags: u32,
+) -> bool {
+    let zero = _mm_setzero_ps();
+    let t0 = _mm_unpacklo_ps(v0, v2);
+    let t1 = _mm_unpacklo_ps(v1, zero);
+    let xs = _mm_unpacklo_ps(t0, t1);
+    let ys = _mm_unpackhi_ps(t0, t1);
+
+    let dx = _mm_sub_ps(xs, _mm_shuffle_ps::<0xc9>(xs, xs));
+    let dy = _mm_sub_ps(ys, _mm_shuffle_ps::<0xc9>(ys, ys));
+
+    let dx0 = _mm_shuffle_ps::<0x00>(dx, dx);
+    let dy0 = _mm_shuffle_ps::<0x00>(dy, dy);
+    let dx2 = _mm_shuffle_ps::<0xaa>(dx, dx);
+    let dy2 = _mm_shuffle_ps::<0xaa>(dy, dy);
+    let area = _mm_fmsub_ps(dx0, dy2, _mm_mul_ps(dy0, dx2));
+    if (_mm_movemask_ps(_mm_cmp_ps::<_CMP_GT_OQ>(area, zero)) & 1) == 0 {
+        return false;
+    }
+
+    const DOWN: i32 = _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC;
+    const TRUNCATE: i32 = _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC;
+    let floor_min = _mm_round_ps::<DOWN>(_mm_min_ps(_mm_min_ps(v0, v1), v2));
+    let vmax = _mm_max_ps(_mm_max_ps(v0, v1), v2);
+    let extent = _mm_sub_ps(vmax, floor_min);
+    let size = _mm_cvtss_f32(_mm_max_ss(extent, _mm_movehdup_ps(extent)));
+    let is_small = size <= 4.0;
+    let is_tiny = size <= 2.0;
+
+    if is_tiny {
+        if flags & 1 != 0 {
+            let z0 = _mm_cvtss_f32(_mm_shuffle_ps::<0xaa>(v0, v0));
+            let z1 = _mm_cvtss_f32(_mm_shuffle_ps::<0xaa>(v1, v1));
+            let z2 = _mm_cvtss_f32(_mm_shuffle_ps::<0xaa>(v2, v2));
+            if z0 > z_limit && z1 > z_limit && z2 > z_limit {
+                return false;
+            }
+        }
+        if flags & 2 != 0 {
+            let half = _mm_set1_ps(0.5);
+            let r0 = _mm_round_ps::<TRUNCATE>(_mm_add_ps(v0, half));
+            let r1 = _mm_round_ps::<TRUNCATE>(_mm_add_ps(v1, half));
+            if (!_mm_movemask_ps(_mm_cmp_ps::<_CMP_EQ_OQ>(r0, r1)) & 3) == 0 {
+                let r2 = _mm_round_ps::<TRUNCATE>(_mm_add_ps(v2, half));
+                if (!_mm_movemask_ps(_mm_cmp_ps::<_CMP_EQ_OQ>(r2, r1)) & 3) == 0 {
+                    return false;
+                }
+            }
+        }
+    }
+
+    let one = _mm_set1_ps(1.0);
+    let sign = _mm_set1_ps(-0.0);
+
+    let zs = _mm_unpacklo_ps(_mm_unpackhi_ps(v0, v2), _mm_unpackhi_ps(v1, zero));
+    let inv_z = rcp_nr2_avx2(zs, one);
+    let dz = _mm_sub_ps(inv_z, _mm_shuffle_ps::<0xc9>(inv_z, inv_z));
+    let dz0 = _mm_shuffle_ps::<0x00>(dz, dz);
+    let dz2 = _mm_shuffle_ps::<0xaa>(dz, dz);
+
+    let inv_area = rcp_nr2_avx2(area, one);
+    let dz_dx = _mm_mul_ps(inv_area, _mm_fmsub_ps(dy0, dz2, _mm_mul_ps(dy2, dz0)));
+    let dz_dy = _mm_mul_ps(inv_area, _mm_fmsub_ps(dx2, dz0, _mm_mul_ps(dz2, dx0)));
+    let z_base = _mm_fmadd_ps(
+        dz_dy,
+        _mm_shuffle_ps::<0x55>(v0, v0),
+        _mm_fmadd_ps(dz_dx, _mm_shuffle_ps::<0x00>(v0, v0), _mm_shuffle_ps::<0x00>(inv_z, inv_z)),
+    );
+
+    let edge_c = _mm_fnmadd_ps(ys, dx, _mm_mul_ps(dy, xs));
+    let tri_c = _mm_insert_ps::<0x30>(edge_c, z_base);
+    let tri_a = _mm_blend_ps::<0x08>(dx, _mm_xor_ps(sign, _mm_shuffle_ps::<0x00>(dz_dy, dz_dy)));
+    let tri_b = _mm_insert_ps::<0x30>(dy, dz_dx);
+    let tri_bbox = _mm_unpacklo_ps(floor_min, vmax);
+
+    if is_tiny && (flags & 4 != 0) && !covers_a_sample_avx2(tri_c, tri_a, tri_b, tri_bbox) {
+        return false;
+    }
+
+    let c32 = _mm_set1_ps(32.0);
+    let c24 = _mm_set1_ps(24.0);
+    let corner_x = _mm_and_ps(_mm_cmp_ps::<_CMP_LT_OQ>(tri_b, zero), c32);
+    let corner_y = _mm_andnot_ps(_mm_cmp_ps::<_CMP_LT_OQ>(tri_a, zero), c24);
+    let step_y24 = _mm_mul_ps(tri_a, c24);
+    let lhs0 = _mm_fmsub_ps(tri_b, corner_x, _mm_mul_ps(tri_a, corner_y));
+    let lhs1 = _mm_sub_ps(lhs0, step_y24);
+    let lhs2 = _mm_sub_ps(lhs1, step_y24);
+
+    let col_x_lo = _mm_set_ps(96.0, 64.0, 32.0, 0.0);
+    let col_x_hi = _mm_set_ps(128.0, 96.0, 64.0, 32.0);
+    let rhs0 = _mm_fnmadd_ps(col_x_lo, _mm_shuffle_ps::<0x00>(tri_b, tri_b), _mm_shuffle_ps::<0x00>(tri_c, tri_c));
+    let rhs1 = _mm_fnmadd_ps(col_x_lo, _mm_shuffle_ps::<0x55>(tri_b, tri_b), _mm_shuffle_ps::<0x55>(tri_c, tri_c));
+    let rhs2 = _mm_fnmadd_ps(col_x_lo, _mm_shuffle_ps::<0xaa>(tri_b, tri_b), _mm_shuffle_ps::<0xaa>(tri_c, tri_c));
+
+    let col_ok = _mm_and_ps(
+        _mm_cmp_ps::<_CMP_LT_OQ>(col_x_lo, _mm_shuffle_ps::<0x00>(vmax, vmax)),
+        _mm_cmp_ps::<_CMP_LT_OQ>(_mm_shuffle_ps::<0x00>(floor_min, floor_min), col_x_hi),
+    );
+    let min_y = _mm_shuffle_ps::<0x55>(floor_min, floor_min);
+    let max_y = _mm_shuffle_ps::<0x55>(vmax, vmax);
+
+    let mut touched = 0i32;
+    for (shift, lo, hi, lhs) in [(0, 0.0f32, 24.0f32, lhs0), (4, 24.0, 48.0, lhs1), (8, 48.0, 72.0, lhs2)] {
+        let r_ok = _mm_and_ps(
+            _mm_cmp_ps::<_CMP_LT_OQ>(_mm_set1_ps(lo), max_y),
+            _mm_cmp_ps::<_CMP_LT_OQ>(min_y, _mm_set1_ps(hi)),
+        );
+        let e_ok = _mm_and_ps(
+            _mm_and_ps(
+                _mm_cmp_ps::<_CMP_LT_OQ>(_mm_shuffle_ps::<0x00>(lhs, lhs), rhs0),
+                _mm_cmp_ps::<_CMP_LT_OQ>(_mm_shuffle_ps::<0x55>(lhs, lhs), rhs1),
+            ),
+            _mm_cmp_ps::<_CMP_LT_OQ>(_mm_shuffle_ps::<0xaa>(lhs, lhs), rhs2),
+        );
+        touched |= (_mm_movemask_ps(_mm_and_ps(_mm_and_ps(e_ok, col_ok), r_ok)) & 0x0f) << shift;
+    }
+    if touched == 0 {
+        return false;
+    }
+
+    unsafe {
+        let dst = graph.add(graph::RECORDS + 64 * number as usize).cast::<f32>();
+        _mm_storeu_ps(dst, tri_c);
+        _mm_storeu_ps(dst.add(4), tri_a);
+        _mm_storeu_ps(dst.add(8), tri_b);
+        _mm_storeu_ps(dst.add(12), tri_bbox);
+
+        let (counts_off, step) = if is_small {
+            (graph::SMALL_NEXT, -1i32)
+        } else {
+            (graph::LARGE_COUNT, 1i32)
+        };
+        let counts_ptr = graph.add(counts_off).cast::<i32>();
+        let tri_id = number as u16;
+        while touched != 0 {
+            let t = touched.trailing_zeros() as usize;
+            touched &= touched - 1;
+            let counter = counts_ptr.add(t);
+            let slot = counter.read_unaligned();
+            counter.write_unaligned(slot + step);
+            let list = graph.add(graph::LISTS + graph::LIST_SIZE * t).cast::<u16>();
+            list.offset(slot as isize).write_unaligned(tri_id);
+        }
+    }
+    true
+}
+
+/// Bit-exact AVX2+FMA clipped-mesh cutter dispatch and projection.
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn draw_crossing_avx2(
+    graph: *mut u8,
+    base: i32,
+    mut emitted: i32,
+    queued: i32,
+    crossed: i32,
+) -> i32 {
+    const LOW: [f32; 4] = [-1.0, -1.0, 0.001, -1.0];
+    const HIGH: [f32; 4] = [129.0, 73.0, 0.0, 129.0];
+    const PLANES: [(i32, &[f32; 4]); 5] =
+        [(16, &LOW), (1, &LOW), (2, &HIGH), (4, &LOW), (8, &HIGH)];
+    let cutters = CUTTERS
+        .get()
+        .expect("a mesh crosses the edge of the view before set_cutters was called");
+    let z_scale = _mm_set1_ps(unsafe { read(graph, graph::Z_SCALE) });
+    let offset = unsafe { _mm_loadu_ps(graph.add(graph::OFFSET).cast::<f32>()) };
+    let z_limit: f32 = unsafe { read(graph, graph::Z_LIMIT) };
+    let flags: u32 = unsafe { read(graph, graph::FLAGS) };
+    let mut src: *mut [f32; 4] = unsafe { read(graph, graph::CLIP_A) };
+    let mut dst: *mut [f32; 4] = unsafe { read(graph, graph::CLIP_B) };
+    let mut points = queued;
+    for (cut, (bit, plane)) in cutters.iter().zip(PLANES) {
+        if crossed & bit != 0 {
+            points = unsafe { cut(src, points, dst, plane) };
+            (src, dst) = (dst, src);
+        }
+    }
+    let one = _mm_set1_ps(1.0);
+    let triangles = points.max(0) as usize / 3;
+    for k in 0..triangles {
+        if base + emitted >= MAX_TRIANGLES {
+            break;
+        }
+        let mut p = [one; 4];
+        for corner in 0..3 {
+            p[corner] = unsafe { _mm_loadu_ps(src.add(3 * k + corner).cast::<f32>()) };
+        }
+        let proj = project_four_avx2(p, z_scale, offset, true, one);
+        if unsafe { setup_and_bin_one_avx2(graph, base + emitted, proj[0], proj[1], proj[2], z_limit, flags) } {
+            emitted += 1;
+        }
+    }
+    emitted
+}
+
+/// Bit-exact AVX2+FMA replacement for [`mesh`] on non-AVX-512 CPUs.
+///
+/// # Safety
+///
+/// - The processor must satisfy [`supported_avx2`].
+/// - Memory and alignment contracts match [`mesh`].
+#[target_feature(enable = "avx2,fma")]
+pub unsafe extern "win64" fn mesh_avx2(
+    graph: *mut u8,
+    verts: *const [f32; 4],
+    indices: *const u8,
+    index_count: i32,
+    vert_count: i32,
+    clip: u8,
+) {
+    let base: i32 = unsafe { read(graph, graph::TRI_COUNT) };
+    if base > MAX_TRIANGLES - 3 || index_count <= 0 {
+        return;
+    }
+    let vert_count = vert_count.clamp(0, MAX_VERTICES as i32) as usize;
+    let tri_count = (index_count as usize).div_ceil(3);
+    let z_scale_f: f32 = unsafe { read(graph, graph::Z_SCALE) };
+    let z_limit: f32 = unsafe { read(graph, graph::Z_LIMIT) };
+    let flags: u32 = unsafe { read(graph, graph::FLAGS) };
+    let mat_ptr = unsafe { graph.add(graph::MATRIX) };
+    let mut emitted = 0i32;
+
+    if clip == 0 {
+        let mut screen = MaybeUninit::<[__m128; MAX_VERTICES]>::uninit();
+        let screen_ptr = screen.as_mut_ptr().cast::<__m128>();
+        unsafe { transform_project_avx2(mat_ptr, z_scale_f, verts, vert_count, screen_ptr) };
+        for k in 0..tri_count {
+            let (i0, i1, i2) = unsafe {
+                (
+                    indices.add(3 * k).read() as usize,
+                    indices.add(3 * k + 1).read() as usize,
+                    indices.add(3 * k + 2).read() as usize,
+                )
+            };
+            let (v0, v1, v2) =
+                unsafe { (screen_ptr.add(i0).read(), screen_ptr.add(i1).read(), screen_ptr.add(i2).read()) };
+            if unsafe { setup_and_bin_one_avx2(graph, base + emitted, v0, v1, v2, z_limit, flags) } {
+                emitted += 1;
+            }
+            if base + emitted >= MAX_TRIANGLES {
+                break;
+            }
+        }
+    } else {
+        let mut clip_verts = MaybeUninit::<[__m128; MAX_VERTICES]>::uninit();
+        let clip_ptr = clip_verts.as_mut_ptr().cast::<__m128>();
+        let mut codes = MaybeUninit::<[i32; MAX_VERTICES]>::uninit();
+        let code_ptr = codes.as_mut_ptr().cast::<i32>();
+        unsafe { transform_clip_avx2(mat_ptr, verts, vert_count, clip_ptr) };
+        for v in 0..vert_count {
+            let p = unsafe { clip_ptr.add(v).read() };
+            unsafe { code_ptr.add(v).write(outcode_avx2(p)) };
+        }
+        let z_scale = _mm_set1_ps(z_scale_f);
+        let offset = unsafe { _mm_loadu_ps(graph.add(graph::OFFSET).cast::<f32>()) };
+        let clip_a: *mut [f32; 4] = unsafe { read(graph, graph::CLIP_A) };
+        let one = _mm_set1_ps(1.0);
+        let mut queued = 0i32;
+        let mut crossed = 0i32;
+        for k in 0..tri_count {
+            let (i0, i1, i2) = unsafe {
+                (
+                    indices.add(3 * k).read() as usize,
+                    indices.add(3 * k + 1).read() as usize,
+                    indices.add(3 * k + 2).read() as usize,
+                )
+            };
+            let (c0, c1, c2) =
+                unsafe { (code_ptr.add(i0).read(), code_ptr.add(i1).read(), code_ptr.add(i2).read()) };
+            if c0 & c1 & c2 != 0 {
+                continue;
+            }
+            let (a, b, c) =
+                unsafe { (clip_ptr.add(i0).read(), clip_ptr.add(i1).read(), clip_ptr.add(i2).read()) };
+            if !clip_facing_avx2(a, b, c) {
+                continue;
+            }
+            let any = c0 | c1 | c2;
+            if any == 0 {
+                if base + emitted >= MAX_TRIANGLES {
+                    continue;
+                }
+                let proj = project_four_avx2([a, b, c, one], z_scale, offset, true, one);
+                if unsafe {
+                    setup_and_bin_one_avx2(graph, base + emitted, proj[0], proj[1], proj[2], z_limit, flags)
+                } {
+                    emitted += 1;
+                }
+            } else {
+                if queued <= MAX_QUEUED {
+                    unsafe {
+                        _mm_storeu_ps(clip_a.add(queued as usize).cast::<f32>(), a);
+                        _mm_storeu_ps(clip_a.add(queued as usize + 1).cast::<f32>(), b);
+                        _mm_storeu_ps(clip_a.add(queued as usize + 2).cast::<f32>(), c);
+                    }
+                    queued += 3;
+                }
+                crossed |= any;
+            }
+        }
+        if queued != 0 {
+            emitted = unsafe { draw_crossing_avx2(graph, base, emitted, queued, crossed) };
+        }
+    }
+
+    unsafe {
+        graph
+            .add(graph::TRI_COUNT)
+            .cast::<i32>()
+            .write_unaligned(base + emitted);
+    }
+}
+
+/// Bit-exact AVX2+FMA replacement for [`raster_small`] on non-AVX-512 CPUs.
+///
+/// # Safety
+///
+/// - The processor must satisfy [`supported_avx2`].
+/// - Memory and count contracts match [`raster_small`] (`count` is treated as signed).
+#[target_feature(enable = "avx2,fma")]
+pub unsafe extern "win64" fn raster_small_avx2(
+    list: *const u16,
+    count: u32,
+    records: *const u8,
+    depth: *mut f32,
+    origin: *const [f32; 4],
+) {
+    let entries = (count as i32).max(0) as usize;
+    if entries == 0 {
+        return;
+    }
+    let orig = unsafe { _mm_loadu_ps(origin.cast()) };
+    let tile_xy = _mm_permute_ps::<0x50>(orig); // [ox, ox, oy, oy]
+    let tile_xy_max = _mm_add_ps(tile_xy, _mm_set_ps(20.0, 20.0, 28.0, 28.0));
+
+    let sub_x = _mm_set_ps(0.5, 0.0, 0.5, 0.0);
+    let sub_y = _mm_set_ps(0.5, 0.5, 0.0, 0.0);
+    let sign = _mm_set1_ps(-0.0);
+    let sign256 = _mm256_set1_ps(-0.0);
+    let q01_mul = _mm256_set_ps(1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0);
+    let q23_mul = _mm256_set_ps(3.0, 3.0, 3.0, 3.0, 2.0, 2.0, 2.0, 2.0);
+
+    for i in 0..entries {
+        let tri_idx = unsafe { list.add(i).read_unaligned() as usize };
+        let tp = unsafe { records.add(tri_idx << 6).cast::<f32>() };
+        let (c, a, b, bbox) = unsafe {
+            (
+                _mm_loadu_ps(tp),
+                _mm_loadu_ps(tp.add(4)),
+                _mm_loadu_ps(tp.add(8)),
+                _mm_loadu_ps(tp.add(12)),
+            )
+        };
+
+        let off0 = dup_128_avx2(_mm_fnmadd_ps(sub_x, _mm_shuffle_ps::<0x00>(b, b), _mm_mul_ps(sub_y, _mm_shuffle_ps::<0x00>(a, a))));
+        let off1 = dup_128_avx2(_mm_fnmadd_ps(sub_x, _mm_shuffle_ps::<0x55>(b, b), _mm_mul_ps(sub_y, _mm_shuffle_ps::<0x55>(a, a))));
+        let off2 = dup_128_avx2(_mm_fnmadd_ps(sub_x, _mm_shuffle_ps::<0xaa>(b, b), _mm_mul_ps(sub_y, _mm_shuffle_ps::<0xaa>(a, a))));
+        let offz = dup_128_avx2(_mm_fnmadd_ps(sub_x, _mm_shuffle_ps::<0xff>(b, b), _mm_mul_ps(sub_y, _mm_shuffle_ps::<0xff>(a, a))));
+
+        let clamped = _mm_min_ps(_mm_max_ps(bbox, tile_xy), tile_xy_max);
+        let offs_i = _mm_cvttps_epi32(_mm_sub_ps(clamped, tile_xy));
+        let x_off = _mm_cvtsi128_si32(offs_i) as usize;
+        let y_off = _mm_extract_epi32::<2>(offs_i) as usize;
+        let row0_ptr = unsafe { depth.add(ROW * y_off + 4 * x_off) };
+
+        let bx = _mm_shuffle_ps::<0x00>(clamped, clamped);
+        let by = _mm_shuffle_ps::<0xaa>(clamped, clamped);
+        let base = dup_128_avx2(_mm_fnmadd_ps(b, bx, _mm_fmadd_ps(by, a, c)));
+        let neg_b = dup_128_avx2(_mm_xor_ps(sign, b));
+        let q01 = _mm256_fmadd_ps(neg_b, q01_mul, base);
+        let q23 = _mm256_fmadd_ps(neg_b, q23_mul, base);
+
+        let (e0_lo, e1_lo) = (_mm256_shuffle_ps::<0x00>(q01, q01), _mm256_shuffle_ps::<0x55>(q01, q01));
+        let (e2_lo, zz_lo) = (_mm256_shuffle_ps::<0xaa>(q01, q01), _mm256_shuffle_ps::<0xff>(q01, q01));
+        let (e0_hi, e1_hi) = (_mm256_shuffle_ps::<0x00>(q23, q23), _mm256_shuffle_ps::<0x55>(q23, q23));
+        let (e2_hi, zz_hi) = (_mm256_shuffle_ps::<0xaa>(q23, q23), _mm256_shuffle_ps::<0xff>(q23, q23));
+
+        // Row 0.
+        {
+            let t0 = _mm256_xor_ps(sign256, off0);
+            let t1 = _mm256_xor_ps(sign256, off1);
+            let t2 = _mm256_xor_ps(sign256, off2);
+            let m_lo = _mm256_and_ps(
+                _mm256_cmp_ps::<_CMP_LT_OQ>(t0, e0_lo),
+                _mm256_and_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(t1, e1_lo), _mm256_cmp_ps::<_CMP_LT_OQ>(t2, e2_lo)),
+            );
+            let m_hi = _mm256_and_ps(
+                _mm256_cmp_ps::<_CMP_LT_OQ>(t0, e0_hi),
+                _mm256_and_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(t1, e1_hi), _mm256_cmp_ps::<_CMP_LT_OQ>(t2, e2_hi)),
+            );
+            let d_lo = _mm256_and_ps(_mm256_add_ps(zz_lo, offz), m_lo);
+            let d_hi = _mm256_and_ps(_mm256_add_ps(zz_hi, offz), m_hi);
+            unsafe {
+                let o_lo = _mm256_loadu_ps(row0_ptr);
+                let o_hi = _mm256_loadu_ps(row0_ptr.add(8));
+                _mm256_storeu_ps(row0_ptr, _mm256_max_ps(o_lo, d_lo));
+                _mm256_storeu_ps(row0_ptr.add(8), _mm256_max_ps(o_hi, d_hi));
+            }
+        }
+
+        let neg_a = _mm_xor_ps(sign, a);
+        let da0 = _mm256_broadcastss_ps(neg_a);
+        let da1 = _mm256_broadcastss_ps(_mm_shuffle_ps::<0x55>(neg_a, neg_a));
+        let da2 = _mm256_broadcastss_ps(_mm_shuffle_ps::<0xaa>(neg_a, neg_a));
+        let da3 = _mm256_broadcastss_ps(_mm_shuffle_ps::<0xff>(neg_a, neg_a));
+
+        let mut t0 = _mm256_sub_ps(da0, off0);
+        let mut t1 = _mm256_sub_ps(da1, off1);
+        let mut t2 = _mm256_sub_ps(da2, off2);
+        let mut tz = _mm256_sub_ps(da3, offz);
+
+        for row in 1..4usize {
+            let m_lo = _mm256_and_ps(
+                _mm256_cmp_ps::<_CMP_LT_OQ>(t0, e0_lo),
+                _mm256_and_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(t1, e1_lo), _mm256_cmp_ps::<_CMP_LT_OQ>(t2, e2_lo)),
+            );
+            let m_hi = _mm256_and_ps(
+                _mm256_cmp_ps::<_CMP_LT_OQ>(t0, e0_hi),
+                _mm256_and_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(t1, e1_hi), _mm256_cmp_ps::<_CMP_LT_OQ>(t2, e2_hi)),
+            );
+            let d_lo = _mm256_and_ps(m_lo, _mm256_sub_ps(zz_lo, tz));
+            let d_hi = _mm256_and_ps(m_hi, _mm256_sub_ps(zz_hi, tz));
+            unsafe {
+                let p = row0_ptr.add(row * ROW);
+                let o_lo = _mm256_loadu_ps(p);
+                let o_hi = _mm256_loadu_ps(p.add(8));
+                _mm256_storeu_ps(p, _mm256_max_ps(o_lo, d_lo));
+                _mm256_storeu_ps(p.add(8), _mm256_max_ps(o_hi, d_hi));
+            }
+            if row < 3 {
+                t0 = _mm256_add_ps(t0, da0);
+                t1 = _mm256_add_ps(t1, da1);
+                t2 = _mm256_add_ps(t2, da2);
+                tz = _mm256_add_ps(tz, da3);
+            }
+        }
+    }
+}
+
+/// Bit-exact AVX2+FMA replacement for [`raster_large`] on non-AVX-512 CPUs.
+///
+/// # Safety
+///
+/// - The processor must satisfy [`supported_avx2`].
+/// - Memory and count contracts match [`raster_large`].
+#[target_feature(enable = "avx2,fma")]
+pub unsafe extern "win64" fn raster_large_avx2(
+    list: *const u16,
+    count: i32,
+    records: *const u8,
+    depth: *mut f32,
+    origin: *const [f32; 4],
+) {
+    if count <= 0 {
+        return;
+    }
+    let orig = unsafe { _mm_loadu_ps(origin.cast()) };
+    let tile_x = _mm_shuffle_ps::<0x00>(orig, orig);
+    let tile_y = _mm_shuffle_ps::<0x55>(orig, orig);
+
+    let sub_x_base = _mm_add_ps(tile_x, _mm_set_ps(0.5, 0.0, 0.5, 0.0));
+    let sub_y_neg = _mm_sub_ps(_mm_set_ps(-0.5, -0.5, -0.0, -0.0), tile_y);
+
+    let sub_x_lo = _mm_add_ps(tile_x, _mm_set_ps(24.0, 16.0, 8.0, 0.0));
+    let sub_x_hi = _mm_add_ps(tile_x, _mm_set_ps(32.0, 24.0, 16.0, 8.0));
+    let sub_y_lo = _mm_add_ps(tile_y, _mm_set_ps(18.0, 12.0, 6.0, 0.0));
+    let sub_y_hi = _mm_add_ps(tile_y, _mm_set_ps(24.0, 18.0, 12.0, 6.0));
+
+    let sign = _mm_set1_ps(-0.0);
+    let eight = _mm_set1_ps(8.0);
+    let six = _mm_set1_ps(6.0);
+    let col_offs256 = _mm256_set_ps(24.0, 16.0, 8.0, 0.0, 24.0, 16.0, 8.0, 0.0);
+    let r01_mul = _mm256_set_ps(-1.0, -1.0, -1.0, -1.0, -0.0, -0.0, -0.0, -0.0);
+    let r23_mul = _mm256_set_ps(-3.0, -3.0, -3.0, -3.0, -2.0, -2.0, -2.0, -2.0);
+    let q01_mul = _mm256_set_ps(1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0);
+    let q23_mul = _mm256_set_ps(3.0, 3.0, 3.0, 3.0, 2.0, 2.0, 2.0, 2.0);
+    let q45_mul = _mm256_set_ps(5.0, 5.0, 5.0, 5.0, 4.0, 4.0, 4.0, 4.0);
+    let q67_mul = _mm256_set_ps(7.0, 7.0, 7.0, 7.0, 6.0, 6.0, 6.0, 6.0);
+
+    for i in 0..(count as usize) {
+        let tri_idx = unsafe { list.add(i).read_unaligned() as usize };
+        let tp = unsafe { records.add(tri_idx << 6).cast::<f32>() };
+        let (c, a, b, bbox) = unsafe {
+            (
+                _mm_loadu_ps(tp),
+                _mm_loadu_ps(tp.add(4)),
+                _mm_loadu_ps(tp.add(8)),
+                _mm_loadu_ps(tp.add(12)),
+            )
+        };
+
+        let min_x = _mm_shuffle_ps::<0x00>(bbox, bbox);
+        let max_x = _mm_shuffle_ps::<0x55>(bbox, bbox);
+        let min_y = _mm_shuffle_ps::<0xaa>(bbox, bbox);
+        let max_y = _mm_shuffle_ps::<0xff>(bbox, bbox);
+
+        let col_ok4 = (_mm_movemask_ps(_mm_and_ps(
+            _mm_cmp_ps::<_CMP_LT_OQ>(min_x, sub_x_hi),
+            _mm_cmp_ps::<_CMP_LT_OQ>(sub_x_lo, max_x),
+        )) & 0x0f) as u16;
+        let row_ok4 = _mm_movemask_ps(_mm_and_ps(
+            _mm_cmp_ps::<_CMP_LT_OQ>(min_y, sub_y_hi),
+            _mm_cmp_ps::<_CMP_LT_OQ>(sub_y_lo, max_y),
+        )) & 0x0f;
+        let bbox_mask16 = (col_ok4 | (col_ok4 << 4) | (col_ok4 << 8) | (col_ok4 << 12))
+            & ((if row_ok4 & 1 != 0 { 0x000f_u16 } else { 0 })
+                | (if row_ok4 & 2 != 0 { 0x00f0_u16 } else { 0 })
+                | (if row_ok4 & 4 != 0 { 0x0f00_u16 } else { 0 })
+                | (if row_ok4 & 8 != 0 { 0xf000_u16 } else { 0 }));
+        if bbox_mask16 == 0 {
+            continue;
+        }
+
+        let neg_b = _mm_xor_ps(sign, b);
+        let neg_a = _mm_xor_ps(sign, a);
+        let corner_x = _mm_and_ps(_mm_cmp_ps::<_CMP_LT_OQ>(b, neg_b), eight);
+        let corner_y = _mm_andnot_ps(_mm_cmp_ps::<_CMP_LT_OQ>(a, neg_a), six);
+
+        let mut corner_e = _mm_mul_ps(b, tile_x);
+        corner_e = _mm_fnmadd_ps(a, tile_y, corner_e);
+        corner_e = _mm_fnmadd_ps(a, corner_y, corner_e);
+        corner_e = _mm_fmadd_ps(b, corner_x, corner_e);
+
+        let step6a = dup_128_avx2(_mm_mul_ps(six, a));
+        let ce256 = dup_128_avx2(corner_e);
+        let rows01 = _mm256_fmadd_ps(step6a, r01_mul, ce256);
+        let rows23 = _mm256_fmadd_ps(step6a, r23_mul, ce256);
+
+        let rhs0 = _mm256_fmadd_ps(col_offs256, _mm256_broadcastss_ps(neg_b), _mm256_broadcastss_ps(c));
+        let rhs1 = _mm256_fmadd_ps(
+            col_offs256,
+            _mm256_broadcastss_ps(_mm_shuffle_ps::<0x55>(neg_b, neg_b)),
+            _mm256_broadcastss_ps(_mm_shuffle_ps::<0x55>(c, c)),
+        );
+        let rhs2 = _mm256_fmadd_ps(
+            col_offs256,
+            _mm256_broadcastss_ps(_mm_shuffle_ps::<0xaa>(neg_b, neg_b)),
+            _mm256_broadcastss_ps(_mm_shuffle_ps::<0xaa>(c, c)),
+        );
+
+        let hit01 = _mm256_movemask_ps(_mm256_and_ps(
+            _mm256_and_ps(
+                _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_shuffle_ps::<0x00>(rows01, rows01), rhs0),
+                _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_shuffle_ps::<0x55>(rows01, rows01), rhs1),
+            ),
+            _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_shuffle_ps::<0xaa>(rows01, rows01), rhs2),
+        )) as u16;
+        let hit23 = _mm256_movemask_ps(_mm256_and_ps(
+            _mm256_and_ps(
+                _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_shuffle_ps::<0x00>(rows23, rows23), rhs0),
+                _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_shuffle_ps::<0x55>(rows23, rows23), rhs1),
+            ),
+            _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_shuffle_ps::<0xaa>(rows23, rows23), rhs2),
+        )) as u16;
+
+        let mut active_mask = (hit01 | (hit23 << 8)) & bbox_mask16;
+        if active_mask == 0 {
+            continue;
+        }
+
+        let r0_e0 = _mm_fmadd_ps(sub_y_neg, _mm_shuffle_ps::<0x00>(a, a), _mm_mul_ps(sub_x_base, _mm_shuffle_ps::<0x00>(b, b)));
+        let r0_e1 = _mm_fmadd_ps(sub_y_neg, _mm_shuffle_ps::<0x55>(a, a), _mm_mul_ps(sub_x_base, _mm_shuffle_ps::<0x55>(b, b)));
+        let r0_e2 = _mm_fmadd_ps(sub_y_neg, _mm_shuffle_ps::<0xaa>(a, a), _mm_mul_ps(sub_x_base, _mm_shuffle_ps::<0xaa>(b, b)));
+        let r0_zz = _mm_fmadd_ps(sub_y_neg, _mm_shuffle_ps::<0xff>(a, a), _mm_mul_ps(sub_x_base, _mm_shuffle_ps::<0xff>(b, b)));
+
+        let da0 = _mm_shuffle_ps::<0x00>(neg_a, neg_a);
+        let da1 = _mm_shuffle_ps::<0x55>(neg_a, neg_a);
+        let da2 = _mm_shuffle_ps::<0xaa>(neg_a, neg_a);
+        let da3 = _mm_shuffle_ps::<0xff>(neg_a, neg_a);
+        let neg_b256 = dup_128_avx2(neg_b);
+
+        while active_mask != 0 {
+            let sub = active_mask.trailing_zeros() as usize;
+            active_mask &= active_mask - 1;
+            let sx = sub & 3;
+            let sy = sub >> 2;
+
+            let sub_ox = _mm_set1_ps((sx * BLOCK_COLUMNS) as f32);
+            let sub_oy = _mm_set1_ps((sy * BLOCK_ROWS) as f32);
+            let sub_base = dup_128_avx2(_mm_fnmadd_ps(sub_ox, b, _mm_fmadd_ps(a, sub_oy, c)));
+
+            let q01 = _mm256_fmadd_ps(neg_b256, q01_mul, sub_base);
+            let q23 = _mm256_fmadd_ps(neg_b256, q23_mul, sub_base);
+            let q45 = _mm256_fmadd_ps(neg_b256, q45_mul, sub_base);
+            let q67 = _mm256_fmadd_ps(neg_b256, q67_mul, sub_base);
+
+            let (e0_0, e1_0, e2_0, zz_0) = (
+                _mm256_shuffle_ps::<0x00>(q01, q01),
+                _mm256_shuffle_ps::<0x55>(q01, q01),
+                _mm256_shuffle_ps::<0xaa>(q01, q01),
+                _mm256_shuffle_ps::<0xff>(q01, q01),
+            );
+            let (e0_1, e1_1, e2_1, zz_1) = (
+                _mm256_shuffle_ps::<0x00>(q23, q23),
+                _mm256_shuffle_ps::<0x55>(q23, q23),
+                _mm256_shuffle_ps::<0xaa>(q23, q23),
+                _mm256_shuffle_ps::<0xff>(q23, q23),
+            );
+            let (e0_2, e1_2, e2_2, zz_2) = (
+                _mm256_shuffle_ps::<0x00>(q45, q45),
+                _mm256_shuffle_ps::<0x55>(q45, q45),
+                _mm256_shuffle_ps::<0xaa>(q45, q45),
+                _mm256_shuffle_ps::<0xff>(q45, q45),
+            );
+            let (e0_3, e1_3, e2_3, zz_3) = (
+                _mm256_shuffle_ps::<0x00>(q67, q67),
+                _mm256_shuffle_ps::<0x55>(q67, q67),
+                _mm256_shuffle_ps::<0xaa>(q67, q67),
+                _mm256_shuffle_ps::<0xff>(q67, q67),
+            );
+
+            let sub_ptr = unsafe { depth.add(sy * ROW * BLOCK_ROWS + sx * 4 * BLOCK_COLUMNS) };
+            let mut cur_e0 = r0_e0;
+            let mut cur_e1 = r0_e1;
+            let mut cur_e2 = r0_e2;
+            let mut cur_zz = r0_zz;
+
+            for row in 0..BLOCK_ROWS {
+                let re0 = dup_128_avx2(cur_e0);
+                let re1 = dup_128_avx2(cur_e1);
+                let re2 = dup_128_avx2(cur_e2);
+                let rzz = dup_128_avx2(cur_zz);
+                let row_ptr = unsafe { sub_ptr.add(row * ROW) };
+
+                for (off, e0, e1, e2, zz) in [
+                    (0usize, e0_0, e1_0, e2_0, zz_0),
+                    (8, e0_1, e1_1, e2_1, zz_1),
+                    (16, e0_2, e1_2, e2_2, zz_2),
+                    (24, e0_3, e1_3, e2_3, zz_3),
+                ] {
+                    let m = _mm256_and_ps(
+                        _mm256_and_ps(
+                            _mm256_cmp_ps::<_CMP_LT_OQ>(re0, e0),
+                            _mm256_cmp_ps::<_CMP_LT_OQ>(re1, e1),
+                        ),
+                        _mm256_cmp_ps::<_CMP_LT_OQ>(re2, e2),
+                    );
+                    let d = _mm256_and_ps(m, _mm256_sub_ps(zz, rzz));
+                    unsafe {
+                        let p = row_ptr.add(off);
+                        let old = _mm256_loadu_ps(p);
+                        _mm256_storeu_ps(p, _mm256_max_ps(old, d));
+                    }
+                }
+                if row + 1 < BLOCK_ROWS {
+                    cur_e0 = _mm_add_ps(cur_e0, da0);
+                    cur_e1 = _mm_add_ps(cur_e1, da1);
+                    cur_e2 = _mm_add_ps(cur_e2, da2);
+                    cur_zz = _mm_add_ps(cur_zz, da3);
+                }
+            }
+        }
     }
 }

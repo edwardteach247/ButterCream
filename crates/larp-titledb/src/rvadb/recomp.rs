@@ -318,3 +318,10 @@ pub mod sync {
     pub const MPMC_DRAIN_ITEM_RVA: usize = 0x0000_4330;
     pub const MURMUR3_PTR_CS_RVA: usize = 0x098C_1878;
 }
+
+/// Retail `1.0.2.1` RVAs used by `larp-recomp::title_jobs`.
+pub mod title_jobs {
+    pub const FIND_KEY_INDEX_RVA: usize = 0x0004_7DC0;
+    pub const EMPTY_BUCKET_TABLE_RVA: usize = 0x055A_E100;
+    pub const RELEASE_DEPENDANTS_RVA: usize = 0x04E5_3AD0;
+}

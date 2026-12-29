@@ -6,16 +6,20 @@
 //!
 //! - `find` (`+0x0047dc0`, 283 call sites): open-addressed key lookup / run index.
 //! - `empty` (`+0x55ae100`): AVX2 16-buckets-at-once bucket table empty onto free list.
-//! - `release` (`+0x4e53ad0`): AVX2 256-jobs-at-a-time 7-plane job-graph dependant release.
+//! - `release` (`+0x4e53ad0`): runtime-dispatched AVX-512 (64 B/step + 32 B tail) or
+//!   AVX2 (32 B/step) 7-plane job-graph dependant release with zero-borrow skip,
+//!   early borrow-clear stop, and dirty plane-7 store skip.
 //!
-//! Every entry checks exact retail 1.0.2.1 prologue bytes before patching; AVX2
-//! replacements are additionally gated on runtime `is_x86_feature_detected!("avx2")`.
+//! Every entry checks exact retail 1.0.2.1 prologue bytes before patching; SIMD
+//! replacements are additionally gated on runtime CPUID detection.
+
+use larp_titledb::rvadb::recomp::title_jobs as rvadb;
 
 use super::{FunctionTarget, RecompStatus};
 
-pub const FIND_KEY_INDEX_RVA: usize = 0x004_7dc0;
-pub const EMPTY_BUCKET_TABLE_RVA: usize = 0x55a_e100;
-pub const RELEASE_DEPENDANTS_RVA: usize = 0x4e5_3ad0;
+pub const FIND_KEY_INDEX_RVA: usize = rvadb::FIND_KEY_INDEX_RVA;
+pub const EMPTY_BUCKET_TABLE_RVA: usize = rvadb::EMPTY_BUCKET_TABLE_RVA;
+pub const RELEASE_DEPENDANTS_RVA: usize = rvadb::RELEASE_DEPENDANTS_RVA;
 
 pub(crate) const EMPTY_BUCKET_TABLE_PROLOGUE: &[u8] =
     &[0x56, 0x48, 0x8b, 0x81, 0x10, 0x00, 0x0f, 0x00];
@@ -231,8 +235,10 @@ pub(crate) unsafe extern "system" fn empty_bucket_table_avx2(owner: usize) -> us
 }
 
 // -----------------------------------------------------------------------------
-// 3. Job-graph dependants' release (`+0x4e53ad0`, AVX2 256 jobs/step)
+// 3. Job-graph dependants' release (`+0x4e53ad0`, AVX-512 64 B/step or AVX2 32 B/step)
 // -----------------------------------------------------------------------------
+// Zero-borrow skip, early borrow-clear stop, dirty plane-7 skip, and AVX-512
+// 64 B/step + 32 B tail adapted from `L8-pengvin-rdna1 @ 15ce40ed8` (`GPL-3.0-or-later`).
 
 const JG_ROWS_AT: usize = 0x1aa0;
 const JG_PLANES_AT: usize = 0x310;
@@ -241,6 +247,8 @@ const JG_COUNT_PLANES: usize = 7;
 const JG_RELEASED_AT: usize = 0x1850;
 const JG_WIDE: usize = 32;
 const JG_HALF: usize = 16;
+const JG_AVX512_WIDE: usize = 64;
+const JG_AVX512_BODY: usize = 512; // JG_PLANE_BYTES (0x220 = 544) = 8 * 64 + 32
 
 #[inline(always)]
 fn job_index(job: u32) -> usize {
@@ -254,12 +262,14 @@ unsafe fn lower_chunk<const HALVED: bool>(row: usize, planes: usize) {
     use std::arch::x86_64::{
         __m256i, _mm_loadu_si128, _mm_storeu_si128, _mm256_andnot_si256,
         _mm256_castsi256_si128, _mm256_loadu_si256, _mm256_or_si256, _mm256_setzero_si256,
-        _mm256_storeu_si256, _mm256_xor_si256, _mm256_zextsi128_si256,
+        _mm256_storeu_si256, _mm256_testz_si256, _mm256_xor_si256, _mm256_zextsi128_si256,
     };
     let load = |addr: usize| -> __m256i {
         if HALVED {
             // SAFETY: caller guarantees 16 readable bytes at `addr`.
-            _mm256_zextsi128_si256(unsafe { _mm_loadu_si128(std::ptr::with_exposed_provenance(addr)) })
+            _mm256_zextsi128_si256(unsafe {
+                _mm_loadu_si128(std::ptr::with_exposed_provenance(addr))
+            })
         } else {
             // SAFETY: caller guarantees 32 readable bytes at `addr`.
             unsafe { _mm256_loadu_si256(std::ptr::with_exposed_provenance(addr)) }
@@ -282,15 +292,32 @@ unsafe fn lower_chunk<const HALVED: bool>(row: usize, planes: usize) {
 
     let mut borrow = load(row);
     let mut waiting = _mm256_setzero_si256();
-    for bit in 0..JG_COUNT_PLANES {
-        let addr = planes + bit * JG_PLANE_BYTES;
-        let bits = load(addr);
-        let next = _mm256_xor_si256(bits, borrow);
-        borrow = _mm256_andnot_si256(bits, borrow);
-        waiting = _mm256_or_si256(waiting, next);
-        store(addr, next);
+    if _mm256_testz_si256(borrow, borrow) != 0 {
+        // Zero-borrow fast path: skip all 7 RMW stores; still OR planes 0..7 so
+        // plane 7 is checked without dirtying its cache line when already consistent.
+        for bit in 0..JG_COUNT_PLANES {
+            waiting = _mm256_or_si256(waiting, load(planes + bit * JG_PLANE_BYTES));
+        }
+    } else {
+        for bit in 0..JG_COUNT_PLANES {
+            let addr = planes + bit * JG_PLANE_BYTES;
+            let bits = load(addr);
+            if _mm256_testz_si256(borrow, borrow) == 0 {
+                let next = _mm256_xor_si256(bits, borrow);
+                borrow = _mm256_andnot_si256(bits, borrow);
+                waiting = _mm256_or_si256(waiting, next);
+                store(addr, next);
+            } else {
+                waiting = _mm256_or_si256(waiting, bits);
+            }
+        }
     }
-    store(planes + JG_COUNT_PLANES * JG_PLANE_BYTES, waiting);
+    let p7 = planes + JG_COUNT_PLANES * JG_PLANE_BYTES;
+    let old_p7 = load(p7);
+    let diff = _mm256_xor_si256(waiting, old_p7);
+    if _mm256_testz_si256(diff, diff) == 0 {
+        store(p7, waiting);
+    }
 }
 
 /// Replacement for `release(graph, job)` (`+0x4e53ad0`), decrementing all 7
@@ -319,6 +346,65 @@ pub(crate) unsafe extern "system" fn release_dependants_avx2(graph: usize, job: 
     unsafe { write_u8(graph + JG_RELEASED_AT, 1) };
 }
 
+/// Replacement for `release(graph, job)` (`+0x4e53ad0`), decrementing all 7
+/// bit-sliced count planes modulo 128 in 512-job (64 B) AVX-512F chunks plus a
+/// 32-byte AVX2 tail, with zero-borrow skip, early borrow-clear stop, and dirty
+/// plane-7 store skip.
+///
+/// # Safety
+/// Requires AVX-512F + AVX2 support and exclusive access to `graph`'s planes for the call.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2")]
+pub(crate) unsafe extern "system" fn release_dependants_avx512(graph: usize, job: u32) {
+    use std::arch::x86_64::{
+        _mm512_andnot_si512, _mm512_cmpneq_epi64_mask, _mm512_loadu_si512, _mm512_or_si512,
+        _mm512_setzero_si512, _mm512_storeu_si512, _mm512_test_epi64_mask, _mm512_xor_si512,
+    };
+    let rows = unsafe { read_usize(graph + JG_ROWS_AT) };
+    let row = rows.wrapping_add(job_index(job) * JG_PLANE_BYTES);
+    let planes = graph + JG_PLANES_AT;
+
+    // `JG_PLANE_BYTES` = 0x220 = 544 = 8 * 64 + 32.
+    for at in (0..JG_AVX512_BODY).step_by(JG_AVX512_WIDE) {
+        let mut borrow =
+            unsafe { _mm512_loadu_si512(std::ptr::with_exposed_provenance(row.wrapping_add(at))) };
+        let mut waiting = _mm512_setzero_si512();
+        if _mm512_test_epi64_mask(borrow, borrow) == 0 {
+            for bit in 0..JG_COUNT_PLANES {
+                let addr = planes + bit * JG_PLANE_BYTES + at;
+                let old = unsafe { _mm512_loadu_si512(std::ptr::with_exposed_provenance(addr)) };
+                waiting = _mm512_or_si512(waiting, old);
+            }
+        } else {
+            for bit in 0..JG_COUNT_PLANES {
+                let addr = planes + bit * JG_PLANE_BYTES + at;
+                let old = unsafe { _mm512_loadu_si512(std::ptr::with_exposed_provenance(addr)) };
+                if _mm512_test_epi64_mask(borrow, borrow) != 0 {
+                    let next = _mm512_xor_si512(old, borrow);
+                    borrow = _mm512_andnot_si512(old, borrow);
+                    waiting = _mm512_or_si512(waiting, next);
+                    unsafe {
+                        _mm512_storeu_si512(std::ptr::with_exposed_provenance_mut(addr), next);
+                    }
+                } else {
+                    waiting = _mm512_or_si512(waiting, old);
+                }
+            }
+        }
+        let p7 = planes + JG_COUNT_PLANES * JG_PLANE_BYTES + at;
+        let old_p7 = unsafe { _mm512_loadu_si512(std::ptr::with_exposed_provenance(p7)) };
+        if _mm512_cmpneq_epi64_mask(waiting, old_p7) != 0 {
+            unsafe {
+                _mm512_storeu_si512(std::ptr::with_exposed_provenance_mut(p7), waiting);
+            }
+        }
+    }
+
+    // Remaining 32-byte tail at offset 512.
+    unsafe { lower_chunk::<false>(row.wrapping_add(JG_AVX512_BODY), planes + JG_AVX512_BODY) };
+    unsafe { write_u8(graph + JG_RELEASED_AT, 1) };
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     // Note: `FIND_KEY_INDEX_RVA` (`+0x0047dc0`) is already surgically recompiled
@@ -333,12 +419,21 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             prologue: EMPTY_BUCKET_TABLE_PROLOGUE,
             replacement: empty_bucket_table_avx2 as *const () as usize,
         });
-        targets.push(FunctionTarget {
-            name: "TITLE_ReleaseDependantsAvx2",
-            offset: RELEASE_DEPENDANTS_RVA,
-            prologue: RELEASE_DEPENDANTS_PROLOGUE,
-            replacement: release_dependants_avx2 as *const () as usize,
-        });
+        if is_x86_feature_detected!("avx512f") {
+            targets.push(FunctionTarget {
+                name: "TITLE_ReleaseDependantsAvx512",
+                offset: RELEASE_DEPENDANTS_RVA,
+                prologue: RELEASE_DEPENDANTS_PROLOGUE,
+                replacement: release_dependants_avx512 as *const () as usize,
+            });
+        } else {
+            targets.push(FunctionTarget {
+                name: "TITLE_ReleaseDependantsAvx2",
+                offset: RELEASE_DEPENDANTS_RVA,
+                prologue: RELEASE_DEPENDANTS_PROLOGUE,
+                replacement: release_dependants_avx2 as *const () as usize,
+            });
+        }
     } else {
         tracing::info!("surgical recomp [title_jobs]: AVX2 absent; keeping stock empty/release");
     }
@@ -539,78 +634,189 @@ mod tests {
     }
 
     #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn release_dependants_avx2_matches_scalar_both_alignments() {
-        if !is_x86_feature_detected!("avx2") {
-            return;
-        }
-        #[repr(align(32))]
-        struct Buf([u8; 0x2000]);
-        let mut seed = 0xcafe_babe_9876_5432u64;
-        for &offset in &[0usize, 16usize] {
-            let mut graph_buf = Buf([0u8; 0x2000]);
-            let graph = unsafe { graph_buf.0.as_mut_ptr().add(offset) } as usize;
-            let mut rows = vec![0u8; JG_PLANE_BYTES * 3];
-            for b in &mut rows {
-                *b = next_u64(&mut seed) as u8;
-            }
-            let mut expected = vec![0u8; 8 * JG_PLANE_BYTES];
-            for b in &mut expected {
-                *b = next_u64(&mut seed) as u8;
-            }
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    expected.as_ptr(),
-                    std::ptr::with_exposed_provenance_mut(graph + JG_PLANES_AT),
-                    expected.len(),
-                );
-                write_usize(graph + JG_ROWS_AT, rows.as_ptr() as usize);
-                write_u8(graph + JG_RELEASED_AT, 0);
-
-                // Scalar reference for job 2.
-                let row = &rows[(2 * JG_PLANE_BYTES)..(3 * JG_PLANE_BYTES)];
-                for byte_i in 0..JG_PLANE_BYTES {
-                    for bit_i in 0..8u8 {
-                        let mask = 1u8 << bit_i;
-                        if row[byte_i] & mask != 0 {
-                            let mut val = 0u8;
-                            for p in 0..JG_COUNT_PLANES {
-                                if expected[p * JG_PLANE_BYTES + byte_i] & mask != 0 {
-                                    val |= 1u8 << p;
-                                }
-                            }
-                            val = val.wrapping_sub(1) & 0x7f;
-                            for p in 0..JG_COUNT_PLANES {
-                                let dst = &mut expected[p * JG_PLANE_BYTES + byte_i];
-                                if (val >> p) & 1 != 0 {
-                                    *dst |= mask;
-                                } else {
-                                    *dst &= !mask;
-                                }
-                            }
+    fn scalar_release_reference(planes: &mut [u8], row: &[u8]) {
+        for byte_i in 0..JG_PLANE_BYTES {
+            for bit_i in 0..8u8 {
+                let mask = 1u8 << bit_i;
+                if row[byte_i] & mask != 0 {
+                    let mut val = 0u8;
+                    for p in 0..JG_COUNT_PLANES {
+                        if planes[p * JG_PLANE_BYTES + byte_i] & mask != 0 {
+                            val |= 1u8 << p;
                         }
-                        let mut any = false;
-                        for p in 0..JG_COUNT_PLANES {
-                            if expected[p * JG_PLANE_BYTES + byte_i] & mask != 0 {
-                                any = true;
-                            }
-                        }
-                        let dst = &mut expected[JG_COUNT_PLANES * JG_PLANE_BYTES + byte_i];
-                        if any {
+                    }
+                    val = val.wrapping_sub(1) & 0x7f;
+                    for p in 0..JG_COUNT_PLANES {
+                        let dst = &mut planes[p * JG_PLANE_BYTES + byte_i];
+                        if (val >> p) & 1 != 0 {
                             *dst |= mask;
                         } else {
                             *dst &= !mask;
                         }
                     }
                 }
+                let mut any = false;
+                for p in 0..JG_COUNT_PLANES {
+                    if planes[p * JG_PLANE_BYTES + byte_i] & mask != 0 {
+                        any = true;
+                    }
+                }
+                let dst = &mut planes[JG_COUNT_PLANES * JG_PLANE_BYTES + byte_i];
+                if any {
+                    *dst |= mask;
+                } else {
+                    *dst &= !mask;
+                }
+            }
+        }
+    }
 
-                release_dependants_avx2(graph, 2);
-                let got = std::slice::from_raw_parts(
-                    std::ptr::with_exposed_provenance::<u8>(graph + JG_PLANES_AT),
-                    expected.len(),
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn release_dependants_avx512_and_avx2_match_scalar_all_cases() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let has_avx512 = is_x86_feature_detected!("avx512f");
+        #[repr(align(64))]
+        struct Buf([u8; 0x2000]);
+
+        let fill_row = |seed: &mut u64, case: &str| -> Vec<u8> {
+            let mut rows = vec![0u8; JG_PLANE_BYTES * 3];
+            let dst = &mut rows[(2 * JG_PLANE_BYTES)..(3 * JG_PLANE_BYTES)];
+            match case {
+                "zero" => {}
+                "sparse" => {
+                    dst[0] = 0x01;
+                    dst[15] = 0x80;
+                    dst[63] = 0x04;
+                    dst[128] = 0x10;
+                    dst[255] = 0x20;
+                    dst[511] = 0x40;
+                    dst[512] = 0x02;
+                    dst[JG_PLANE_BYTES - 1] = 0x81;
+                }
+                "borrow_wrap" => dst.fill(0xff),
+                _ => {
+                    for b in dst.iter_mut() {
+                        *b = next_u64(seed) as u8;
+                    }
+                }
+            }
+            rows
+        };
+
+        let fill_planes = |seed: &mut u64, case: &str| -> Vec<u8> {
+            let mut p = vec![0u8; 8 * JG_PLANE_BYTES];
+            match case {
+                "borrow_wrap" => {
+                    // Mix 0 (wraps to 0x7f), 1 (clears p7), 2 (borrow stops at bit 1),
+                    // 0x40 (borrow propagates to bit 6), and 0x7f (decrements to 0x7e).
+                    for byte_i in 0..JG_PLANE_BYTES {
+                        let count = match byte_i % 5 {
+                            0 => 0u8,
+                            1 => 1u8,
+                            2 => 2u8,
+                            3 => 0x40u8,
+                            _ => 0x7fu8,
+                        };
+                        for bit in 0..JG_COUNT_PLANES {
+                            if (count >> bit) & 1 != 0 {
+                                p[bit * JG_PLANE_BYTES + byte_i] = 0xff;
+                            }
+                        }
+                        p[JG_COUNT_PLANES * JG_PLANE_BYTES + byte_i] =
+                            if count != 0 { 0xff } else { 0x00 };
+                    }
+                }
+                "zero" => {
+                    // Deliberately stale plane 7 on half the bytes, consistent on the rest.
+                    for b in p[..(JG_COUNT_PLANES * JG_PLANE_BYTES)].iter_mut() {
+                        *b = next_u64(seed) as u8;
+                    }
+                    for byte_i in 0..JG_PLANE_BYTES {
+                        let mut any = 0u8;
+                        for bit in 0..JG_COUNT_PLANES {
+                            any |= p[bit * JG_PLANE_BYTES + byte_i];
+                        }
+                        p[JG_COUNT_PLANES * JG_PLANE_BYTES + byte_i] = if byte_i & 1 == 0 {
+                            any
+                        } else {
+                            !any
+                        };
+                    }
+                }
+                _ => {
+                    for b in &mut p {
+                        *b = next_u64(seed) as u8;
+                    }
+                }
+            }
+            p
+        };
+
+        let mut seed = 0xcafe_babe_9876_5432u64;
+        for &case in &["zero", "sparse", "dense", "borrow_wrap"] {
+            for &offset in &[0usize, 8usize, 16usize] {
+                let rows = fill_row(&mut seed, case);
+                let initial = fill_planes(&mut seed, case);
+                let mut expected = initial.clone();
+                scalar_release_reference(
+                    &mut expected,
+                    &rows[(2 * JG_PLANE_BYTES)..(3 * JG_PLANE_BYTES)],
                 );
-                assert_eq!(got, expected.as_slice(), "offset={offset}");
-                assert_eq!(std::ptr::with_exposed_provenance::<u8>(graph + JG_RELEASED_AT).read(), 1);
+
+                // AVX2 path.
+                let mut graph_buf = Buf([0u8; 0x2000]);
+                let graph = unsafe { graph_buf.0.as_mut_ptr().add(offset) } as usize;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        initial.as_ptr(),
+                        std::ptr::with_exposed_provenance_mut(graph + JG_PLANES_AT),
+                        initial.len(),
+                    );
+                    write_usize(graph + JG_ROWS_AT, rows.as_ptr() as usize);
+                    write_u8(graph + JG_RELEASED_AT, 0);
+                    release_dependants_avx2(graph, 2);
+                    let got = std::slice::from_raw_parts(
+                        std::ptr::with_exposed_provenance::<u8>(graph + JG_PLANES_AT),
+                        expected.len(),
+                    );
+                    assert_eq!(got, expected.as_slice(), "avx2 case={case} offset={offset}");
+                    assert_eq!(
+                        std::ptr::with_exposed_provenance::<u8>(graph + JG_RELEASED_AT).read(),
+                        1
+                    );
+                }
+
+                // AVX-512 path (when supported by this CPU).
+                if has_avx512 {
+                    let mut graph_buf = Buf([0u8; 0x2000]);
+                    let graph = unsafe { graph_buf.0.as_mut_ptr().add(offset) } as usize;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            initial.as_ptr(),
+                            std::ptr::with_exposed_provenance_mut(graph + JG_PLANES_AT),
+                            initial.len(),
+                        );
+                        write_usize(graph + JG_ROWS_AT, rows.as_ptr() as usize);
+                        write_u8(graph + JG_RELEASED_AT, 0);
+                        release_dependants_avx512(graph, 2);
+                        let got = std::slice::from_raw_parts(
+                            std::ptr::with_exposed_provenance::<u8>(graph + JG_PLANES_AT),
+                            expected.len(),
+                        );
+                        assert_eq!(
+                            got,
+                            expected.as_slice(),
+                            "avx512 case={case} offset={offset}"
+                        );
+                        assert_eq!(
+                            std::ptr::with_exposed_provenance::<u8>(graph + JG_RELEASED_AT).read(),
+                            1
+                        );
+                    }
+                }
             }
         }
     }

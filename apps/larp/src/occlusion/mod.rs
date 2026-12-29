@@ -1,7 +1,7 @@
-//! Bit-exact AVX-512 software occlusion rasterizer (`119-tempo 9618f24` + `032aa28`,
-//! `GPL-3.0-or-later`), strictly runtime-gated on `is_x86_feature_detected!("avx512f")`
-//! (+ `avx512dq`, `avx512bw`, `avx512vl`, `fma`). Zero env flags, zero raw RVAs:
-//! retail `1.0.2.1` RVAs come from `larp-titledb` via [`OcclusionSpec`].
+//! Bit-exact SIMD software occlusion rasterizer (`119-tempo 9618f24` + `032aa28`
+//! AVX-512 tier, `84-victory-ma @ 5202b23f6` AVX2+FMA tier, `GPL-3.0-or-later`),
+//! strictly runtime-dispatched (`avx512 -> avx2+fma -> stock`). Zero env flags,
+//! zero raw RVAs: retail `1.0.2.1` RVAs come from `larp-titledb` via [`OcclusionSpec`].
 
 pub mod raster;
 #[cfg(test)]
@@ -22,8 +22,9 @@ pub struct OcclusionSpec {
 
 static TITLE: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 
-/// Installs the AVX-512 occlusion detours using RVAs supplied by `larp-titledb`.
-/// Falls back cleanly (leaving the title functions untouched) on CPUs without AVX-512.
+/// Installs the widest supported SIMD occlusion detours (`avx512 -> avx2+fma -> stock`)
+/// using RVAs supplied by `larp-titledb`. Falls back cleanly (leaving the title functions
+/// untouched) on CPUs without AVX-512 or AVX2+FMA.
 ///
 /// Follows any 5-byte `0xE9 rel32` BOLT `.texthot` trampoline inside
 /// `[base, base + image_len)` so cached BOLT guest PEs detour the relocated hot
@@ -34,10 +35,10 @@ static TITLE: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 /// The title image is mapped at `[base, base + image_len)` and no title threads
 /// are executing yet.
 pub unsafe fn install(spec: &OcclusionSpec, base: usize, image_len: usize) -> Result<(), String> {
-    if !raster::supported() {
-        tracing::info!("hook: software occlusion stays on title code (no AVX-512)");
+    let Some(tier) = raster::detect_tier() else {
+        tracing::info!("hook: software occlusion stays on title code (no AVX-512 or AVX2+FMA)");
         return Ok(());
-    }
+    };
     // SAFETY: caller guarantees mapped image matching `spec` with signature `raster::Cut`.
     raster::set_cutters(spec.cutters.map(|rva| unsafe {
         let raw = base.wrapping_add(rva);
@@ -47,11 +48,18 @@ pub unsafe fn install(spec: &OcclusionSpec, base: usize, image_len: usize) -> Re
         .unwrap_or(raw);
         std::mem::transmute::<usize, raster::Cut>(resolved)
     }));
-    let hooks = [
-        (&spec.mesh, raster::mesh as *const () as usize),
-        (&spec.small, raster::raster_small as *const () as usize),
-        (&spec.large, raster::raster_large as *const () as usize),
-    ];
+    let hooks = match tier {
+        raster::Tier::Avx512 => [
+            (&spec.mesh, raster::mesh as *const () as usize),
+            (&spec.small, raster::raster_small as *const () as usize),
+            (&spec.large, raster::raster_large as *const () as usize),
+        ],
+        raster::Tier::Avx2Fma => [
+            (&spec.mesh, raster::mesh_avx2 as *const () as usize),
+            (&spec.small, raster::raster_small_avx2 as *const () as usize),
+            (&spec.large, raster::raster_large_avx2 as *const () as usize),
+        ],
+    };
     let mut bolt_trampolines = 0u32;
     for ((function, hook), title) in hooks.into_iter().zip(&TITLE) {
         let raw_target = base
@@ -85,8 +93,9 @@ pub unsafe fn install(spec: &OcclusionSpec, base: usize, image_len: usize) -> Re
         }
     }
     tracing::info!(
+        ?tier,
         bolt_trampolines,
-        "hook: software occlusion accelerated with bit-exact AVX-512"
+        "hook: software occlusion accelerated with bit-exact SIMD"
     );
     Ok(())
 }
@@ -297,6 +306,15 @@ mod tests {
         }
 
         fn run(&mut self, fast: bool, mesh: &Mesh, verts: *const [f32; 4], indices: *const u8) {
+            self.run_mode(
+                if fast { Mode::Avx512 } else { Mode::Ref },
+                mesh,
+                verts,
+                indices,
+            );
+        }
+
+        fn run_mode(&mut self, mode: Mode, mesh: &Mesh, verts: *const [f32; 4], indices: *const u8) {
             let (a, b) = (self.clip_a.as_mut_ptr(), self.clip_b.as_mut_ptr());
             self.set(graph::CLIP_A, a);
             self.set(graph::CLIP_B, b);
@@ -304,17 +322,24 @@ mod tests {
             let (index_count, vert_count) = (mesh.index_count, mesh.verts.len() as i32);
             // SAFETY: the graph, the buffers and the counts belong together.
             unsafe {
-                if fast {
-                    occlusion::mesh(
+                match mode {
+                    Mode::Avx512 => occlusion::mesh(
                         self.ptr(),
                         verts,
                         indices,
                         index_count,
                         vert_count,
                         mesh.clip,
-                    );
-                } else {
-                    reference::mesh(
+                    ),
+                    Mode::Avx2 => occlusion::mesh_avx2(
+                        self.ptr(),
+                        verts,
+                        indices,
+                        index_count,
+                        vert_count,
+                        mesh.clip,
+                    ),
+                    Mode::Ref => reference::mesh(
                         self.ptr(),
                         verts,
                         indices,
@@ -322,12 +347,19 @@ mod tests {
                         vert_count,
                         mesh.clip,
                         &CUTTERS,
-                    );
+                    ),
                 }
             }
             self.set(graph::CLIP_A, 0u64);
             self.set(graph::CLIP_B, 0u64);
         }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Ref,
+        Avx512,
+        Avx2,
     }
 
     /// Equal bits, or both not a number (which one of several NaNs an operation passes on is the compiler's choice).
@@ -515,6 +547,15 @@ mod tests {
         supported
     }
 
+    fn ready_avx2() -> bool {
+        occlusion::set_cutters(CUTTERS);
+        let supported = occlusion::supported_avx2();
+        if !supported {
+            eprintln!("skipped: this processor has no AVX2+FMA");
+        }
+        supported
+    }
+
     /// How often each part of the behaviour was seen, so that a generator that misses one fails the test.
     #[derive(Default, Debug)]
     struct Seen {
@@ -529,6 +570,10 @@ mod tests {
     }
 
     fn compare_meshes(kind: Kind, seed: u64, seen: &mut Seen) {
+        compare_meshes_mode(Mode::Avx512, kind, seed, seen);
+    }
+
+    fn compare_meshes_mode(mode: Mode, kind: Kind, seed: u64, seen: &mut Seen) {
         let verts_at = Fenced::new(300 * 16);
         let indices_at = Fenced::new(1600);
         for round in 0..rounds() {
@@ -545,9 +590,9 @@ mod tests {
                 CUTS.take();
                 let subnormals_off = r.chance(3);
                 let mut run = || {
-                    slow.run(false, &mesh, verts, indices);
+                    slow.run_mode(Mode::Ref, &mesh, verts, indices);
                     let slow_cuts = CUTS.take();
-                    fast.run(true, &mesh, verts, indices);
+                    fast.run_mode(mode, &mesh, verts, indices);
                     assert_eq!(CUTS.take(), slow_cuts, "{kind:?} {round}.{part}: the cuts");
                     seen.cut += usize::from(!slow_cuts.is_empty());
                     seen.queue_full += usize::from(slow_cuts.first().is_some_and(|cut| cut.1 > 0x2f4));
@@ -642,6 +687,17 @@ mod tests {
         r: &mut Random,
         what: &str,
     ) -> usize {
+        compare_rasters_mode(Mode::Avx512, list, records, tile, r, what)
+    }
+
+    fn compare_rasters_mode(
+        mode: Mode,
+        list: &[u16],
+        records: *const u8,
+        tile: usize,
+        r: &mut Random,
+        what: &str,
+    ) -> usize {
         let origin = [
             32.0 * (tile % 4) as f32,
             24.0 * (tile / 4) as f32,
@@ -659,12 +715,36 @@ mod tests {
             let (list_at, count) = (list.as_ptr(), list.len());
             // SAFETY: the list names records that exist; the buffers hold a tile.
             let run = || unsafe {
-                if large {
-                    reference::raster_large(list_at, count as i32, records, slow_at, &origin);
-                    occlusion::raster_large(list_at, count as i32, records, fast_at, &origin);
-                } else {
-                    reference::raster_small(list_at, count as u32, records, slow_at, &origin);
-                    occlusion::raster_small(list_at, count as u32, records, fast_at, &origin);
+                match (large, mode) {
+                    (true, Mode::Avx512) => {
+                        reference::raster_large(list_at, count as i32, records, slow_at, &origin);
+                        occlusion::raster_large(list_at, count as i32, records, fast_at, &origin);
+                    }
+                    (false, Mode::Avx512) => {
+                        reference::raster_small(list_at, count as u32, records, slow_at, &origin);
+                        occlusion::raster_small(list_at, count as u32, records, fast_at, &origin);
+                    }
+                    (true, Mode::Avx2) => {
+                        reference::raster_large(list_at, count as i32, records, slow_at, &origin);
+                        occlusion::raster_large_avx2(
+                            list_at,
+                            count as i32,
+                            records,
+                            fast_at,
+                            &origin,
+                        );
+                    }
+                    (false, Mode::Avx2) => {
+                        reference::raster_small(list_at, count as u32, records, slow_at, &origin);
+                        occlusion::raster_small_avx2(
+                            list_at,
+                            count as u32,
+                            records,
+                            fast_at,
+                            &origin,
+                        );
+                    }
+                    (_, Mode::Ref) => unreachable!(),
                 }
             };
             if r.chance(3) {
@@ -788,6 +868,296 @@ mod tests {
                 occlusion::raster_small(list, 0, records, depth, &origin);
                 occlusion::raster_large(list, 0, records, depth, &origin);
                 occlusion::raster_large(list, -4, records, depth, &origin);
+            }
+        }
+        if ready_avx2() {
+            // SAFETY: nothing is read or written (negative count cast to u32 must no-op).
+            unsafe {
+                let origin = [0.0; 4];
+                let (list, records, depth) = (std::ptr::null(), std::ptr::null(), std::ptr::null_mut());
+                occlusion::raster_small_avx2(list, 0, records, depth, &origin);
+                occlusion::raster_small_avx2(list, (-4i32) as u32, records, depth, &origin);
+                occlusion::raster_large_avx2(list, 0, records, depth, &origin);
+                occlusion::raster_large_avx2(list, -4, records, depth, &origin);
+            }
+        }
+    }
+
+    #[test]
+    fn detect_tier_follows_avx512_then_avx2_fma_order() {
+        let expected = if occlusion::supported() {
+            Some(occlusion::Tier::Avx512)
+        } else if occlusion::supported_avx2() {
+            Some(occlusion::Tier::Avx2Fma)
+        } else {
+            None
+        };
+        assert_eq!(occlusion::detect_tier(), expected);
+    }
+
+    #[test]
+    fn avx2_meshes_of_ordinary_vertices() {
+        if ready_avx2() {
+            let mut seen = Seen::default();
+            compare_meshes_mode(Mode::Avx2, Kind::Plain, 1, &mut seen);
+            println!("{seen:?}");
+            assert!(
+                seen.small > 10_000 && seen.large > 10_000 && seen.full > 20 && seen.queue_full > 5,
+                "{seen:?}"
+            );
+            assert!(
+                seen.cut_kinds & 0b1111 == 0b1111 && seen.rejected_all > 20,
+                "{seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn avx2_meshes_on_half_cells() {
+        if ready_avx2() {
+            let mut seen = Seen::default();
+            compare_meshes_mode(Mode::Avx2, Kind::Snapped, 1_000_000, &mut seen);
+            println!("{seen:?}");
+            assert!(
+                seen.small > 10_000 && seen.large > 10_000 && seen.cut > 100,
+                "{seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn avx2_meshes_with_vertices_behind_and_at_infinity() {
+        if ready_avx2() {
+            let mut seen = Seen::default();
+            compare_meshes_mode(Mode::Avx2, Kind::Wild, 2_000_000, &mut seen);
+            println!("{seen:?}");
+            assert!(seen.cut > 100 && seen.cut_kinds == 0b11111, "{seen:?}");
+            assert!(seen.enormous as u64 > rounds() / 600, "{seen:?}");
+        }
+    }
+
+    #[test]
+    fn avx2_rasters_of_meshes() {
+        if !ready_avx2() {
+            return;
+        }
+        let mut changed = 0;
+        for round in 0..rounds() / 3 {
+            let mut r = Random::new(3_000_000 + round);
+            let kind = r.pick(&[Kind::Plain, Kind::Snapped, Kind::Wild]);
+            let mut g = Graph::new();
+            put_view(&mut g, &mut r, kind);
+            g.set(graph::TRI_COUNT, 0);
+            for t in 0..12 {
+                g.set(graph::LARGE_COUNT + 4 * t, 0);
+                g.set(graph::SMALL_NEXT + 4 * t, 0x6ff);
+            }
+            for _ in 0..r.int(1, 3) {
+                let mesh = random_mesh(&mut r, kind);
+                g.run(false, &mesh, mesh.verts.as_ptr(), mesh.indices.as_ptr());
+            }
+            for tile in 0..12 {
+                let list: [u16; 0x700] = g.get(graph::LISTS + graph::LIST_SIZE * tile);
+                let large: i32 = g.get(graph::LARGE_COUNT + 4 * tile);
+                let small: i32 = g.get(graph::SMALL_NEXT + 4 * tile);
+                // SAFETY: the records follow the lists in the block.
+                let records = unsafe { g.ptr().add(graph::RECORDS) };
+                for list in [&list[..large as usize], &list[(small + 1) as usize..]] {
+                    let list = &list[..list.len().min(100)];
+                    changed += compare_rasters_mode(
+                        Mode::Avx2,
+                        list,
+                        records,
+                        tile,
+                        &mut r,
+                        &format!("avx2 {kind:?} {round}"),
+                    );
+                }
+            }
+        }
+        assert!(changed > 1_000_000, "{changed}");
+    }
+
+    #[test]
+    fn avx2_rasters_of_random_records() {
+        if !ready_avx2() {
+            return;
+        }
+        for round in 0..rounds() {
+            let mut r = Random::new(4_000_000 + round);
+            let tile = r.int(0, 11) as usize;
+            let scale = r.pick(&[0.5, 3.0, 40.0]);
+            let snap = r.chance(2);
+            let records: Vec<[f32; 16]> = (0..40)
+                .map(|_| {
+                    let mut record = [0.0; 16].map(|_: f32| r.float(-scale, scale));
+                    for value in &mut record[..3] {
+                        *value = r.float(-40.0 * scale, 60.0 * scale);
+                    }
+                    for (i, value) in record[12..].iter_mut().enumerate() {
+                        let from = if i < 2 {
+                            32 * (tile % 4)
+                        } else {
+                            24 * (tile / 4)
+                        } as f32;
+                        *value = from + r.float(-8.0, 40.0);
+                    }
+                    if snap {
+                        record = record.map(|v| (2.0 * v).round() / 2.0);
+                    }
+                    if r.chance(10) {
+                        record[r.int(0, 15) as usize] = r.pick(&[
+                            f32::NAN,
+                            f32::INFINITY,
+                            -f32::INFINITY,
+                            1e38,
+                            -1e18,
+                            0.0,
+                            -0.0,
+                        ]);
+                    }
+                    record
+                })
+                .collect();
+            let list: Vec<u16> = (0..r.int(0, 30)).map(|_| r.int(0, 39) as u16).collect();
+            compare_rasters_mode(
+                Mode::Avx2,
+                &list,
+                records.as_ptr().cast(),
+                tile,
+                &mut r,
+                &format!("avx2 random {round}"),
+            );
+        }
+    }
+
+    #[test]
+    fn avx2_edge_cases_degenerate_clip_ties_and_tiles() {
+        if !ready_avx2() {
+            return;
+        }
+        let identity_view = |g: &mut Graph| {
+            g.set(
+                graph::MATRIX,
+                [
+                    [1.0f32, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+            );
+            g.set(graph::Z_SCALE, 1.0f32);
+            g.set(graph::Z_LIMIT, 10.0f32);
+            g.set(graph::FLAGS, 7u32);
+            g.set(graph::OFFSET, [0.0f32; 4]);
+            g.set(graph::TRI_COUNT, 0i32);
+            for t in 0..12 {
+                g.set(graph::LARGE_COUNT + 4 * t, 0i32);
+                g.set(graph::SMALL_NEXT + 4 * t, 0x6ffi32);
+            }
+        };
+
+        // Degenerate (collinear, duplicate, zero-w), tile-boundary, and clip-plane triangles.
+        let verts = vec![
+            // 0..2: degenerate collinear
+            [10.0, 10.0, 2.0, 0.0],
+            [20.0, 10.0, 2.0, 0.0],
+            [30.0, 10.0, 2.0, 0.0],
+            // 3..5: spans exact tile boundaries x=32,64,96 and y=24,48
+            [31.5, 23.5, 2.0, 0.0],
+            [96.5, 23.5, 2.0, 0.0],
+            [64.0, 48.5, 2.0, 0.0],
+            // 6..8: w == 0 (invalid)
+            [10.0, 10.0, 2.0, 0.0],
+            [12.0, 10.0, 2.0, 0.0],
+            [10.0, 12.0, 2.0, 0.0],
+            // 9..11: crosses near + left clip planes
+            [-20.0, 10.0, -1.0, 0.0],
+            [40.0, 10.0, 4.0, 0.0],
+            [20.0, 40.0, 4.0, 0.0],
+            // 12..14: crosses right, top, and bottom clip planes
+            [140.0, -10.0, 2.0, 0.0],
+            [110.0, 85.0, 2.0, 0.0],
+            [80.0, 40.0, 2.0, 0.0],
+        ];
+        // Note: with identity matrix, clip.w is taken from row 3 col 3 = 1.0 (since vertex w is ignored).
+        let indices = vec![0u8, 1, 2, 0, 0, 1, 3, 4, 5, 3, 5, 4, 9, 10, 11, 12, 13, 14];
+        for clip in [0u8, 1u8] {
+            let mesh = Mesh {
+                verts: verts.clone(),
+                indices: indices.clone(),
+                index_count: indices.len() as i32,
+                clip,
+            };
+            let mut slow = Graph::new();
+            let mut fast = Graph::new();
+            identity_view(&mut slow);
+            identity_view(&mut fast);
+            CUTS.take();
+            slow.run_mode(Mode::Ref, &mesh, mesh.verts.as_ptr(), mesh.indices.as_ptr());
+            let slow_cuts = CUTS.take();
+            fast.run_mode(Mode::Avx2, &mesh, mesh.verts.as_ptr(), mesh.indices.as_ptr());
+            assert_eq!(CUTS.take(), slow_cuts, "edge-case cuts clip={clip}");
+            assert_same_graph(&fast, &slow, &format!("edge-case clip={clip}"));
+        }
+
+        // Depth ties (-0.0 vs +0.0, equal depth, NaN in existing tile, border clamp 28/20).
+        let rec_tie: [f32; 16] = [
+            100.0, 100.0, 100.0, 0.5, // C (depth plane = 0.5)
+            0.0, 0.0, 0.0, 0.0,       // A
+            0.0, 0.0, 0.0, 0.0,       // B
+            124.0, 128.0, 68.0, 72.0, // clamped to last 4x4 block in tile 11 (ox=96, oy=48)
+        ];
+        let origin = [96.0f32, 48.0, 0.0, 0.0];
+        let mut before = vec![0.5f32; TILE_FLOATS + 2 * GUARD_WORDS];
+        let corner = GUARD_WORDS + 128 * 20 + 4 * 28; // cell (28, 20) touched by both paths
+        before[corner] = -0.0;
+        before[corner + 1] = 0.0;
+        before[corner + 2] = f32::NAN;
+        before[corner + 3] = f32::INFINITY;
+        let list = [0u16, 0u16];
+        for large in [false, true] {
+            let (mut slow, mut fast) = (before.clone(), before.clone());
+            unsafe {
+                if large {
+                    reference::raster_large(
+                        list.as_ptr(),
+                        list.len() as i32,
+                        rec_tie.as_ptr().cast(),
+                        slow[GUARD_WORDS..].as_mut_ptr(),
+                        &origin,
+                    );
+                    occlusion::raster_large_avx2(
+                        list.as_ptr(),
+                        list.len() as i32,
+                        rec_tie.as_ptr().cast(),
+                        fast[GUARD_WORDS..].as_mut_ptr(),
+                        &origin,
+                    );
+                } else {
+                    reference::raster_small(
+                        list.as_ptr(),
+                        list.len() as u32,
+                        rec_tie.as_ptr().cast(),
+                        slow[GUARD_WORDS..].as_mut_ptr(),
+                        &origin,
+                    );
+                    occlusion::raster_small_avx2(
+                        list.as_ptr(),
+                        list.len() as u32,
+                        rec_tie.as_ptr().cast(),
+                        fast[GUARD_WORDS..].as_mut_ptr(),
+                        &origin,
+                    );
+                }
+            }
+            for (i, (a, b)) in fast.iter().zip(&slow).enumerate() {
+                assert!(
+                    same(*a, *b),
+                    "depth-tie large={large} idx={i}: {a:#x} vs {b:#x}",
+                    a = a.to_bits(),
+                    b = b.to_bits()
+                );
             }
         }
     }
