@@ -7245,7 +7245,8 @@ mod fg_mv_and_generation_tests {
         // Sustained menu/map (<200 draws) pauses on frame 30.
         assert!(go(&mut w, 29, &[60]).iter().all(|is| *is));
         assert!(go(&mut w, 100, &[60]).iter().all(|is| !is));
-        assert!(go(&mut w, 1000, &[190, 210]).iter().all(|is| !is));
+        // Ends on 190 (< 200) so `other` resets to 0 before the 29+1 exit-to-world check.
+        assert!(go(&mut w, 999, &[190, 210]).iter().all(|is| !is));
         // Exiting back to world requires 30 steady frames >= 200 draws.
         assert!(go(&mut w, 29, &[4000]).iter().all(|is| !is));
         assert!(go(&mut w, 1, &[4000])[0]);

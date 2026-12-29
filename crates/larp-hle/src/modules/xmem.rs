@@ -5689,7 +5689,7 @@ impl Drop for HighVaInitGuard {
             (self.release)(base);
         }
         #[cfg(all(windows, target_pointer_width = "64"))]
-        if self.release as usize == win32_release_high_va as usize {
+        if (self.release as *const ()) as usize == (win32_release_high_va as *const ()) as usize {
             tracing::info!(
                 released_chunks,
                 released_mib = released_bytes / MIB,
