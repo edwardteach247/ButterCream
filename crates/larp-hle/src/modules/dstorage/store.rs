@@ -1874,22 +1874,79 @@ fn load_with_options(
                 },
             )
         });
-    store.zlib_bytes.store(zlib_bytes, Relaxed);
-    store.small_zlib_bytes.store(small_zlib_bytes, Relaxed);
-    ENTRIES.store(map.len() as u64, Relaxed);
+    store.index.replace_all(map);
+    // Enforce `small_zlib_cap` and `zlib_cap` in ring-oldest order on replay too:
+    // cap-driven evictions throttle `rewrite_index` to every `64 MiB` (and crashes can
+    // skip a rewrite), so replaying `index.bin` can temporarily restore evicted entries.
+    let mut cur_zlib = zlib_bytes;
+    let mut cur_small = small_zlib_bytes;
+    let mut replayed_cap_evicted = 0u64;
+    if cur_small > store.small_zlib_cap {
+        let (_, ev_c, ev_z, ev_s) = store.index.evict_oldest_plain_zlib(
+            &mut files.by_off,
+            files.head,
+            files.head,
+            0,
+            true,
+            cur_zlib,
+            cur_small,
+            store.zlib_cap,
+            store.small_zlib_cap,
+        );
+        replayed_cap_evicted = replayed_cap_evicted.saturating_add(ev_c);
+        cur_zlib = cur_zlib.saturating_sub(ev_z);
+        cur_small = cur_small.saturating_sub(ev_s);
+    }
+    if cur_zlib > store.zlib_cap {
+        let (_, ev_c, ev_z, ev_s) = store.index.evict_oldest_plain_zlib(
+            &mut files.by_off,
+            files.head,
+            files.head,
+            0,
+            false,
+            cur_zlib,
+            cur_small,
+            store.zlib_cap,
+            store.small_zlib_cap,
+        );
+        replayed_cap_evicted = replayed_cap_evicted.saturating_add(ev_c);
+        cur_zlib = cur_zlib.saturating_sub(ev_z);
+        cur_small = cur_small.saturating_sub(ev_s);
+    }
+    if cur_small > store.small_zlib_cap {
+        let (_, ev_c, ev_z, ev_s) = store.index.evict_oldest_plain_zlib(
+            &mut files.by_off,
+            files.head,
+            files.head,
+            0,
+            true,
+            cur_zlib,
+            cur_small,
+            store.zlib_cap,
+            store.small_zlib_cap,
+        );
+        replayed_cap_evicted = replayed_cap_evicted.saturating_add(ev_c);
+        cur_zlib = cur_zlib.saturating_sub(ev_z);
+        cur_small = cur_small.saturating_sub(ev_s);
+    }
+    let live_entries = store.index.len();
+    store.zlib_bytes.store(cur_zlib, Relaxed);
+    store.small_zlib_bytes.store(cur_small, Relaxed);
+    ENTRIES.store(live_entries as u64, Relaxed);
     DATA_END.store(files.data_len, Relaxed);
     tracing::info!(
         dir = %dir.display(),
-        entries = map.len(),
+        entries = live_entries,
         mb = files.data_len >> 20,
         cap_gb = store.cap >> 30,
-        zlib_mb = zlib_bytes >> 20,
+        zlib_mb = cur_zlib >> 20,
         zlib_cap_mb = store.zlib_cap >> 20,
-        small_zlib_mb = small_zlib_bytes >> 20,
+        small_zlib_mb = cur_small >> 20,
         small_zlib_cap_mb = store.small_zlib_cap >> 20,
         zlib_min_kb = zlib_min_bytes >> 10,
         skipped_small_zlib,
         skipped_unaligned_nobuf,
+        replayed_cap_evicted,
         bad_records = bad,
         torn_index_bytes = index_len - files.index_end,
         unindexed_data_bytes = data_len - files.data_len,
@@ -1898,7 +1955,6 @@ fn load_with_options(
     let (nobuf_data, active_nobuf) = reopen_nobuf_data(&dir.join("data.bin"), files.data, nobuf_sector)?;
     files.data = nobuf_data;
     files.nobuf_sector = active_nobuf;
-    store.index.replace_all(map);
     Ok(files)
 }
 

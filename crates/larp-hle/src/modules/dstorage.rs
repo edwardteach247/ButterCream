@@ -12646,6 +12646,10 @@ mod queue_tests {
 
     #[test]
     fn tls_unbuf_read_buf_reuses_uninit_4mib_without_zeroing() {
+        let _cap_guard = LARGE_UNBUF_CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_pool = shared_aligned_pool().config();
+        let prev_max_16m = shared_aligned_pool().max_16m_slots.load(Ordering::Acquire);
+        shared_aligned_pool().configure(SHARED_POOL_MAX_BYTES_MID, MID_UNBUFFERED_SCRATCH_CAP);
         let _ = release_unbuf_scratch();
         let hits_before = TLS_READ_BUF_HITS.load(Ordering::Relaxed);
         let (first_ptr, first_cap) = with_tls_read_buf(64 << 10, UNBUFFERED_MIN_SECTOR, |b| {
@@ -12680,6 +12684,7 @@ mod queue_tests {
 
         let released = release_unbuf_scratch();
         assert!(released >= upgrade_len);
+        shared_aligned_pool().configure_with_16m_cap(prev_pool.0, prev_pool.1, prev_max_16m);
     }
 
     #[test]
@@ -12792,12 +12797,14 @@ mod queue_tests {
         assert_eq!(bs.aligned_bufs.len(), 1);
         assert_eq!(shared_aligned_pool().total_bytes(), 0);
 
-        // `release_idle()` moves reusable `aligned_bufs` into `shared_aligned_pool()`.
+        // `release_idle()` moves reusable `aligned_bufs` into `shared_aligned_pool()`,
+        // and the next `take_aligned()` reclaims the exact same allocation from the pool.
         assert_eq!(bs.release_idle(), 8 << 20);
         assert!(!bs.holding());
         assert_eq!(shared_aligned_pool().total_bytes(), 8 << 20);
-        let reused = shared_aligned_pool().take(6 << 20, 4096, 8 << 20).unwrap();
+        let reused = bs.take_aligned(6 << 20, 4096).unwrap();
         assert_eq!(reused.as_ptr(), b_ptr);
+        assert_eq!(shared_aligned_pool().total_bytes(), 0);
 
         // `trim_at()` also returns trimmed reusable aligned buffers to `shared_aligned_pool()`.
         bs.give_aligned(reused, 6 << 20);
