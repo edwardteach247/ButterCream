@@ -2765,11 +2765,15 @@ fn packed_apart_fits(extra: u64, figures: Option<crate::cardmem::Figures>) -> bo
 }
 
 /// Checks `R11G11B10_FLOAT` isolation headroom. When `pack_best` (`LARP_ALIAS_PACK_BEST`)
-/// is active, reserves `512 MiB` safety headroom on cards with `>= 9.5 GiB` budget
-/// (avoiding the `1.5..3.0 GiB` slack cliff that silently drops `R11G11B10_FLOAT`
-/// isolation on `12 GB` GPUs during `When::Reset`, causing neon/rainbow GI & specular
-/// tints) while keeping `apart_slack(f)` (`3 GiB`) on genuinely tight `< 9.5 GiB` cards.
+/// is active:
+/// - `<= 8.5 GiB` cards (`8_704 MiB`, matching `heaps::TIGHT_DXR_VRAM_MAX_BYTES`) always fall
+///   back to half-size RT+UAV isolation (`is_half_packed_target`, ~29 MiB) plus the shoreline
+///   pair rule, saving ~268 MiB of non-evictable alias heap even when boot-time `f.used` is low.
+/// - `8.5..9.5 GiB` cards keep `apart_slack(f)` (`3 GiB`).
+/// - `>= 9.5 GiB` cards reserve `512 MiB` safety headroom (avoiding the `1.5..3.0 GiB` slack
+///   cliff during `When::Reset` on `12 GB` GPUs).
 const PACKED_APART_SAFETY_SLACK: u64 = 512 << 20;
+const PACKED_APART_FULL_MIN_BUDGET: u64 = 8_704 << 20; // 8.5 GiB
 const PACKED_APART_LOW_UNDER: u64 = 9_728 << 20; // 9.5 GiB
 
 fn packed_apart_fits_for(
@@ -2780,6 +2784,9 @@ fn packed_apart_fits_for(
     figures
         .map(|f| {
             let cap = if f.system != 0 { f.system } else { f.budget };
+            if pack_best && cap <= PACKED_APART_FULL_MIN_BUDGET {
+                return false;
+            }
             let slack = if !pack_best {
                 0
             } else if cap >= PACKED_APART_LOW_UNDER {
@@ -2787,9 +2794,9 @@ fn packed_apart_fits_for(
             } else {
                 crate::cardmem::apart_slack(f)
             };
-            cap.saturating_sub(f.used).saturating_sub(slack)
+            cap.saturating_sub(f.used).saturating_sub(slack) > extra
         })
-        .is_some_and(|r| r > extra)
+        .unwrap_or(false)
 }
 
 fn is_packed_float(desc: &D3D12_RESOURCE_DESC) -> bool {
@@ -5636,13 +5643,42 @@ mod tests {
             }),
             true,
         ));
-        // Genuine 8 GB card keeps the conservative slack and falls back to half-size only.
+        // Genuine 8 GB card falls back to half-size only even at low boot-time `used`
+        // (saving ~268 MiB non-evictable alias heap on 8 GB 4K).
         assert!(!packed_apart_fits_for(
             191 * MIB,
             Some(Figures {
                 budget: 7_200 * MIB,
                 system: 7_200 * MIB,
                 used: 5_500 * MIB,
+            }),
+            true,
+        ));
+        assert!(!packed_apart_fits_for(
+            268 * MIB,
+            Some(Figures {
+                budget: 7_131 * MIB,
+                system: 7_131 * MIB,
+                used: 1_977 * MIB,
+            }),
+            true,
+        ));
+        // Exact 8.5 GiB boundary still falls back; >8.5 GiB keeps `APART_SLACK_SMALL`.
+        assert!(!packed_apart_fits_for(
+            191 * MIB,
+            Some(Figures {
+                budget: 8_704 * MIB,
+                system: 8_704 * MIB,
+                used: 1_000 * MIB,
+            }),
+            true,
+        ));
+        assert!(packed_apart_fits_for(
+            191 * MIB,
+            Some(Figures {
+                budget: 9_200 * MIB,
+                system: 9_200 * MIB,
+                used: 1_977 * MIB,
             }),
             true,
         ));
