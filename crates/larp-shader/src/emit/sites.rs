@@ -1696,8 +1696,7 @@ pub(crate) fn plan(hash: u64, native: &crate::NativeProgram, p: &Program) -> Opt
                 let res = crate::resource::track(p, &native.layout, native.stage, Some(&st))
                     .ok()
                     .unwrap_or_default();
-                let mut lifted_raw = bvh_lift::discover_lifted_sites(p, &st, &res);
-                bvh_lift::apply_opaque_safe_flag_overrides(hash, &mut lifted_raw);
+                let lifted_raw = bvh_lift::discover_lifted_sites(p, &st, &res);
                 let lifted: Vec<Site> = lifted_raw.into_iter().map(|l| l.site).collect();
                 let report = bvh_lift::parity_report(entry.sites, &lifted);
                 let status = if lifted.is_empty() {
@@ -1734,8 +1733,7 @@ pub(crate) fn plan(hash: u64, native: &crate::NativeProgram, p: &Program) -> Opt
     let res = crate::resource::track(p, &native.layout, native.stage, Some(&st))
         .ok()
         .unwrap_or_default();
-    let mut lifted = bvh_lift::discover_lifted_sites(p, &st, &res);
-    bvh_lift::apply_opaque_safe_flag_overrides(hash, &mut lifted);
+    let lifted = bvh_lift::discover_lifted_sites(p, &st, &res);
     if lifted.is_empty() {
         return None;
     }
@@ -8802,5 +8800,43 @@ mod tests {
             .iter()
             .flat_map(|b| &b.insts)
             .all(|inst| Synthetic::of(&inst.machine).is_none_or(|syn| syn.kind != Kind::Candidate)));
+    }
+
+    #[test]
+    fn gi_no_cull_probe_sites_preserve_force_non_opaque() {
+        // GH #88 regression guard: ScreenProbes & IrradianceCache no-cull gather shaders
+        // (`3592426e3e9142d8`, `36f04a4ed0ad1d9b`, `b58eb3ca6ee46427`) run a Proceed() body
+        // that rejects single-sided back faces (`!(flags & 256)`) and records nearest-backface /
+        // decal t registers used post-X to invalidate behind-wall/seam probe hits. Stripping
+        // FORCE_NON_OPAQUE lets DXR 1.1 auto-commit BLAS GEOMETRY_FLAG_OPAQUE back faces without
+        // invoking Proceed(), leaking exterior daylight into dark interiors.
+        let cases: &[(u64, u32, usize)] = &[
+            (0x3592_426e_3e91_42d8, 0x58, 7),
+            (0x36f0_4a4e_d0ad_1d9b, 0x48, 3),
+            (0xb58e_b3ca_6ee4_6427, 0x58, 7),
+        ];
+        for &(hash, mask, expected_count) in cases {
+            let entry = table()
+                .iter()
+                .find(|e| e.hash == hash)
+                .unwrap_or_else(|| panic!("missing table entry {hash:016x}"));
+            let matching: Vec<&Site> = entry
+                .sites
+                .iter()
+                .filter(|s| s.mask == mask && s.body.is_some())
+                .collect();
+            assert_eq!(
+                matching.len(),
+                expected_count,
+                "{hash:016x} mask={mask:#x} site count mismatch"
+            );
+            for (idx, site) in matching.iter().enumerate() {
+                assert_eq!(
+                    site.flags, FORCE_NON_OPAQUE,
+                    "{hash:016x} site {idx} (entry={:#x}) must preserve FORCE_NON_OPAQUE",
+                    site.entry
+                );
+            }
+        }
     }
 }

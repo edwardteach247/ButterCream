@@ -5,7 +5,7 @@
 //! 64-site extensions (`HEAP_VIEW`, `RAY_SGPR`, `MASK_SGPR`, `lane_flags`, `Meaning::{Facing,
 //! Offset, Stack}`, `Body::scalars`, and `PoolQuery` extended matrix/triangle-corner fields)
 //! ported from `57-larp-more-better` v0.8.1 / `larp-frontier` (`GPL-3.0-or-later`), keeping
-//! ButterCream's `WL-D1` `+Inf` `TMax` clamp, `V7-A3` hit-guarded getters, `LARP_RQ_HONOR_OPAQUE`,
+//! ButterCream's `WL-D1` `+Inf` `TMax` clamp, `V7-A3` hit-guarded getters,
 //! `LARP_RQ_PROCEED_CAP`, shared opaque RQ handle, `bvh_lift` dynamic SSA, and `NM-0c` synthetic misses.
 //!
 //! The query of a site without a candidate body, under the instruction's lane guard:
@@ -382,27 +382,6 @@ fn ray_flags(flags: u32, skip_procedural: bool) -> u32 {
     } else {
         flags & !RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES
     }
-}
-
-/// `LARP_RQ_HONOR_OPAQUE` (default ON; `=0` burn-in kill-switch):
-/// strips `RAY_FLAG_FORCE_NON_OPAQUE` (`0x2`) on `b58eb3ca6ee46427` sites `1..6, 8`
-/// (`mask == 0x58`) so DXR 1.1 hardware honors BLAS `GEOMETRY_FLAG_OPAQUE`
-/// (`LARP_RT_LEAF_OPAQUE`). Alpha-cutout foliage remains non-opaque in the BLAS
-/// and still enters the candidate loop. Verified Wave 10C: `-72.2%` candidates,
-/// `-31.7%` (`-1.21 ms/dispatch`) on `b58eb3ca`, `visual-guard ab -Hudless` clean,
-/// `A-B-A-B` `PresentMon 1440p`: `1% Low +2.05`, `p99 -4.13 ms` (non-overlapping).
-fn rq_honor_opaque_b58e() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_RQ_HONOR_OPAQUE")
-                .ok()
-                .as_deref()
-                .map(|v| v.trim().to_ascii_lowercase())
-                .as_deref(),
-            Some("0" | "off" | "false" | "no")
-        )
-    })
 }
 
 /// Iteration cap on opaque `RayQuery::Proceed` loops (`S4`, ReVIctory):
@@ -805,14 +784,7 @@ impl<'a> Lower<'a> {
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
-        let raw_flags = if rq_honor_opaque_b58e()
-            && super::super::by_hash::current_hash() == 0xb58e_b3ca_6ee4_6427
-            && site.mask == 0x58
-        {
-            flags_static & !0x2
-        } else {
-            flags_static
-        };
+        let raw_flags = flags_static;
         let alloc_flags = self.s.m.i32(alloc_ray_flags(raw_flags, skip_proc, false));
         let rq = if self.ray_queries.is_empty() {
             self.shared_ray_query()
@@ -1150,14 +1122,7 @@ impl<'a> Lower<'a> {
             );
         }
         let c = self.cur;
-        let raw_flags = if rq_honor_opaque_b58e()
-            && super::super::by_hash::current_hash() == 0xb58e_b3ca_6ee4_6427
-            && site.mask == 0x58
-        {
-            flags_static & !0x2
-        } else {
-            flags_static
-        };
+        let raw_flags = flags_static;
         let alloc_flags = self.s.m.i32(alloc_ray_flags(raw_flags, skip_proc, false));
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[alloc_flags]);
         let (mut valid, tmin, tmax) = self.ray_valid(tmin, clamp_tmin, tmax, origin, direction);

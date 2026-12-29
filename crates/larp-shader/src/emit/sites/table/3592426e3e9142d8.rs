@@ -44,10 +44,11 @@ Entry {
             ray: [20, 30, 32, 35, 29, 31, 33],
             view: 0x34c,
             roots: &[0x8d8],
-            // FN2-SHD.2: identical candidate body to b58eb3ca6ee46427 (Wave 10C proven opaque-safe);
-            // strip FORCE_NON_OPAQUE (0x2) on mask=0x58 sites 1..6, 8 so hardware honors
-            // BLAS GEOMETRY_FLAG_OPAQUE while non-opaque foliage still runs the Proceed() body.
-            flags: 0,
+            // Keep console FORCE_NON_OPAQUE (0x2) on no-cull mask=0x58 sites 1..6 & 8:
+            // the Proceed() candidate body rejects single-sided back faces (`!(flags & 256)`)
+            // and records nearest-backface/decal t registers used post-X to invalidate
+            // behind-wall/seam probe hits (GH #88 daylight leak when auto-committed by HW).
+            flags: FORCE_NON_OPAQUE,
             lane_flags: None,
             mask: 0x58,
             tmin: Tmin::Const(0.0),
@@ -110,7 +111,7 @@ Entry {
             ray: [20, 26, 28, 31, 25, 27, 29],
             view: 0x344,
             roots: &[0xb38],
-            flags: 0,
+            flags: FORCE_NON_OPAQUE,
             lane_flags: None,
             mask: 0x58,
             tmin: Tmin::Const(0.0),
@@ -170,7 +171,7 @@ Entry {
             ray: [17, 32, 34, 41, 31, 33, 35],
             view: 0x344,
             roots: &[0x2ab4],
-            flags: 0,
+            flags: FORCE_NON_OPAQUE,
             lane_flags: None,
             mask: 0x58,
             tmin: Tmin::Const(0.0),
@@ -230,7 +231,7 @@ Entry {
             ray: [36, 40, 43, 46, 39, 41, 45],
             view: 0x34c,
             roots: &[0x39a8],
-            flags: 0,
+            flags: FORCE_NON_OPAQUE,
             lane_flags: None,
             mask: 0x58,
             tmin: Tmin::Const(0.0),
@@ -293,7 +294,7 @@ Entry {
             ray: [28, 33, 36, 39, 32, 35, 37],
             view: 0x34c,
             roots: &[0xd48],
-            flags: 0,
+            flags: FORCE_NON_OPAQUE,
             lane_flags: None,
             mask: 0x58,
             tmin: Tmin::Const(0.0),
@@ -356,7 +357,7 @@ Entry {
             ray: [17, 36, 38, 39, 40, 41, 42],
             view: 0x344,
             roots: &[0x45d4],
-            flags: 0,
+            flags: FORCE_NON_OPAQUE,
             lane_flags: None,
             mask: 0x58,
             tmin: Tmin::Const(0.0),
@@ -450,7 +451,7 @@ Entry {
             ray: [29, 34, 35, 36, 37, 38, 39],
             view: 0x344,
             roots: &[0x51d8],
-            flags: 0,
+            flags: FORCE_NON_OPAQUE,
             lane_flags: None,
             mask: 0x58,
             tmin: Tmin::Const(0.0),

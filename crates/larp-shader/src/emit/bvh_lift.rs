@@ -441,25 +441,6 @@ fn is_exec_restore_mov(inst: &Inst, wave64: bool) -> bool {
         && (!wave64 || inst.read(Reg::S(EXEC + 1)).is_none())
 }
 
-/// Preserves proven opaque-safe `FORCE_NON_OPAQUE` stripping overrides (`FN2-SHD.1` on
-/// `36f04a4ed0ad1d9b` `mask=0x48` sites 1..3 and `FN2-SHD.2` on `3592426e3e9142d8` `mask=0x58`
-/// sites 1..6 & 8) so autonomous `bvh_lift` keeps hardware BLAS `GEOMETRY_FLAG_OPAQUE` skipping
-/// when `sites/table/*.rs` is gated behind `#[cfg(test)]`.
-pub(crate) fn apply_opaque_safe_flag_overrides(hash: u64, lifted: &mut [LiftedSite]) {
-    let target_mask = match hash {
-        0x36f0_4a4e_d0ad_1d9b => 0x48,
-        0x3592_426e_3e91_42d8 => 0x58,
-        _ => return,
-    };
-    for ls in lifted {
-        if ls.site.flags == FORCE_NON_OPAQUE && ls.site.mask == target_mask {
-            ls.site.flags = 0;
-            ls.ssa.flags = SsaU32::Const(0);
-            ls.ssa.flags_static = 0;
-        }
-    }
-}
-
 /// Automatically discovers RDNA2 BVH4 inline ray-traversal loops inside `p` (wave32 and
 /// wave64) and returns full [`LiftedSite`] records including dynamic SSA `flags`/`mask`/`tmin`
 /// descriptors, multi-block candidate bodies, and paired-site provenance links.
@@ -10460,8 +10441,7 @@ mod tests {
             let cfg = Cfg::build(&p);
             let defs = DefMap::build(&p);
 
-            let mut lifted = discover_lifted_sites(&p, &st, &res);
-            apply_opaque_safe_flag_overrides(hash, &mut lifted);
+            let lifted = discover_lifted_sites(&p, &st, &res);
             if !lifted.is_empty() {
                 shaders_with_lifts += 1;
             }
