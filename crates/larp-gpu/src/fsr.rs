@@ -2462,6 +2462,7 @@ mod dering {
 
     use super::sanitize;
 
+    const DERING_GROUP: u32 = 16;
     const DERING_VIEWS: u32 = 64;
     const CONSTANTS: u32 = 4;
     const CARD_DERING: &str = "layer: FSR dering";
@@ -2476,7 +2477,7 @@ cbuffer Extent : register(b0) {
     uint out_h;
 };
 
-groupshared float4 src_tile[10][10];
+groupshared float4 src_tile[18][18];
 
 bool is_nonfinite_rgb(float3 rgb) {
     uint3 b = asuint(rgb);
@@ -2487,21 +2488,27 @@ float luma709(float3 c) {
     return dot(max(c, 0.0.xxx), float3(0.2126, 0.7152, 0.0722));
 }
 
-[numthreads(8, 8, 1)]
+[numthreads(16, 16, 1)]
 void larp_fsr_dering(
     uint3 id : SV_DispatchThreadID,
     uint3 gid : SV_GroupID,
     uint gi : SV_GroupIndex
 ) {
     float2 ratio = float2(src_w, src_h) / float2(out_w, out_h);
-    int2 origin = int2(floor((float2(gid.xy * 8u) + 0.5) * ratio)) - int2(1, 1);
+    int2 min_c = int2(floor((float2(gid.xy * 16u) + 0.5) * ratio));
+    int2 max_c = int2(floor((float2(gid.xy * 16u + 15u) + 0.5) * ratio));
+    int2 origin = min_c - int2(1, 1);
+    uint tile_w = uint(clamp(max_c.x - min_c.x + 3, 3, 18));
+    uint tile_h = uint(clamp(max_c.y - min_c.y + 3, 3, 18));
+    uint total = tile_w * tile_h;
     int2 lim = int2(int(src_w) - 1, int(src_h) - 1);
     bool in_out = id.x < out_w && id.y < out_h;
-    // Load the 10x10 render-res tile covering any <=1.0x upscale 8x8 output group
-    // (cuts src.Load taps from 576 -> 100 and precomputes non-finite + luma709 once).
-    for (uint k = gi; k < 100u; k += 64u) {
-        uint ty = k / 10u;
-        uint tx = k - ty * 10u;
+    // Load the exact render-res tile covering this 16x16 output group (<=18x18 for <=1.0x
+    // upscale; 13x13=169 single-pass loads at Quality 2/3x -> 2.36x fewer src.Load taps
+    // and 4x fewer groups/barriers vs 8x8).
+    for (uint k = gi; k < total; k += 256u) {
+        uint ty = k / tile_w;
+        uint tx = k - ty * tile_w;
         int2 q = clamp(origin + int2(int(tx), int(ty)), int2(0, 0), lim);
         float3 s = src.Load(int3(q, 0)).xyz;
         if (is_nonfinite_rgb(s)) {
@@ -2514,7 +2521,7 @@ void larp_fsr_dering(
     GroupMemoryBarrierWithGroupSync();
     if (!in_out) return;
     int2 center = int2(floor((float2(id.xy) + 0.5) * ratio));
-    int2 base_l = clamp(center - origin, int2(1, 1), int2(8, 8));
+    int2 base_l = clamp(center - origin, int2(1, 1), int2(int(tile_w) - 2, int(tile_h) - 2));
     float3 nb_min = float3(1e30, 1e30, 1e30);
     float min_l = 1e30;
     float max_l = 0.0;
@@ -2558,7 +2565,7 @@ void larp_fsr_dering(
         if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 || src_w > out_w || src_h > out_h {
             return None;
         }
-        let groups = [out_w.div_ceil(sanitize::GROUP), out_h.div_ceil(sanitize::GROUP)];
+        let groups = [out_w.div_ceil(DERING_GROUP), out_h.div_ceil(DERING_GROUP)];
         Some(([src_w, src_h, out_w, out_h], groups))
     }
 
@@ -2817,7 +2824,7 @@ void larp_fsr_dering(
             assert_eq!(dering_constants([1920, 1080], [1920, 1080], [1280, 720], [1280, 720]), None);
             let (c, g) = dering_constants([1280, 720], [1600, 900], [2560, 1440], [1920, 1080]).unwrap();
             assert_eq!(c, [1280, 720, 1920, 1080]);
-            assert_eq!(g, [240, 135]);
+            assert_eq!(g, [120, 68]);
         }
 
         #[test]
