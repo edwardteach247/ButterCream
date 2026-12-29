@@ -23,7 +23,8 @@
     0x0a5ecfee6b79e13b, // CS_GenerateShadowMasks_HairOnly
     0xbc76c37f9fa3672b, // CS_GenerateShadowMasks
     0x12b0005a30bc18a9, // CS_GenerateShadowMasks_Raytraced
-    0x888af37a584acf98, // CS_GenerateShadowMasks (Wave32 8x8 tile variant)
+    0x888af37a584acf98, // CS_GenerateShadowMasksHairOnly_SampleHairScreenSpace
+    0x2889c21328c69e58, // CS_GenerateShadowMasks_SampleHairScreenSpace (`A-02`, `02-larpcity #1590`)
     0x2cc4c197ee29e291, // CS_Tiling_Generate_Opaque
     // - CS_DensityShadowMapMips: three reductions through LDS, each under an EXEC that a
     //   `v_cmpx_eq_u32` on the lane's coordinate bits narrows in front of an `s_cbranch_execz`
@@ -70,4 +71,83 @@
     // after the two visibility sums, only thread 0 holds an address; idle lanes hold squared
     // visibility bits in the address register.
     0x4e81_6e1e_f600_ddcf,
+    // `A-02` (`02-larpcity f99ccdaf0` #1592, after `09-darner 959e7db382`, GPL-3.0-or-later):
+    // 23 more Wave32 LDS-meeting programs where idle lanes outside EXEC carry float/coord bits
+    // into `ds_read`; route idle lanes to dword 0 (result discarded).
+    0x070a_5e1b_3f1b_d670, // CS_AmbientMapSkyCB32
+    0x9b0e_0aa2_2013_6c9b, // CS_AmbientMapSkyCB16
+    0x407d_9e8a_4dae_72e5, // CS_AmbientMapSkyClassified64
+    0x1e39_de85_388c_6540, // CS_GenerateNonPowerOfTwoAlongXMips
+    0xb208_a056_b297_b48d, // CS_GenerateNonPowerOfTwoAlongXYMips
+    0x95ef_e597_345a_9e17, // CS_ReduceSumTechnique
+    0x24a8_3bd1_f400_880f, // CS_ReduceProductTechnique
+    0xc41e_e784_53b1_eed8, // CS_ReduceMeanTechnique
+    0x6b1e_c09d_ad51_d662, // CS_ReduceStdTechnique
+    0x3931_481a_3e2f_f49f, // CS_ReduceArgMaxTechnique
+    0x7031_554d_409c_394f, // CS_ReduceArgMinTechnique
+    0x3eed_5349_5087_63fb, // CS_DotOperation
+    0x38a6_5783_327c_30b6, // CS_BiasedDotOperation
+    0x4031_c6c0_5fa7_ec48, // CS_TemporalResolveOpaque_FrameStatistics
+    0x0ffd_3b91_1e35_e7d0, // CS_TemporalResolve1_Opaque_FrameStatistics
+    0x3c9d_23fa_83d6_3d43, // CS_TemporalResolveOpaque2
+    0x1127_6d0c_8bbe_180a, // CS_RayPrePass_Water_SSR
+    0x2da4_beb3_8650_9b77, // CS_AlphTransmissionPrefilterMip
+    0x5c62_24a6_bc3a_4066, // CS_AlphaTransmissionDepthTileGenerationMip1
+    0x5787_51e8_c166_1b17, // CS_Lightning_PointSelection
+    0x98fe_f92f_7a6d_825e, // CS_SpawnLiquidTrail_SampleDecalRaycastTriangleTest_Nodes
+    0x105a_79da_d3c5_dfbf, // CS_AccelerationVolume
+    0x926c_46ba_b3b8_6bd6, // CS_TransmissionVolumetricsSubmerged
+    // `WL-A01` (owner-approved `WL7`, `09-darner 2a0fab53` / `Mandy 9ed213056` by OreoFR,
+    // GPL-3.0-or-later): 50 additional net-new programs (`0x06cf47dbd76827cd` already above)
+    // covering group sums/mips, reflection resolves, screen probes, and particle makers.
+    0x0494_59e0_c78e_0d50,
+    0x04e3_6794_ef6f_df63,
+    0x0687_86c4_b7e0_4851,
+    0x0a5d_4f90_47b3_dce4,
+    0x1069_ceb5_74bc_92ca,
+    0x17e7_3620_4a05_a105,
+    0x18d9_57e6_2926_ed3e,
+    0x1963_cfb4_71a3_cf19,
+    0x2bed_88a0_3a2f_5558,
+    0x34d8_8edf_583f_3778,
+    0x369c_be90_6ea7_2764,
+    0x3999_8898_c908_89b2,
+    0x407e_ca66_9212_d400,
+    0x441c_0b39_40dd_fa2d,
+    0x4e9b_58cc_637d_9272,
+    0x5053_352a_c437_0ca1,
+    0x57f1_b81d_e55c_2842,
+    0x5e3d_d99e_0f06_7aee,
+    0x6547_aeee_f562_cc81,
+    0x7805_46be_ec57_8f2c,
+    0x7842_e2ce_8ccd_9280,
+    0x9662_5151_12a3_f961,
+    0x9fe7_1156_6bec_0d0a,
+    0xa09f_0c1f_ae2b_5ca3,
+    0xa40a_e275_9463_1121,
+    0xa4cb_3ce5_27ad_8569,
+    0xae0d_eeaf_e219_c15c,
+    0xaeac_9d88_0daf_f3ba,
+    0xc042_a10e_d342_8758,
+    0xc907_4ed5_3445_fd20,
+    0xcd5a_af9c_a7c2_d8ee,
+    0xcdaa_46da_629c_a631,
+    0xcf76_6305_7382_2d04,
+    0xd24a_d002_f525_0958,
+    0xd2ac_c0ba_d489_16d2,
+    0xd44a_a899_b31c_6491,
+    0xd894_b34b_8007_0ea1,
+    0xd89f_f746_914b_8cf7,
+    0xdd4e_462e_22e1_7379,
+    0xe328_f21c_870d_6a84,
+    0xe451_7260_2f62_80b6,
+    0xe52a_6557_e730_c889,
+    0xe5d3_e62b_d4df_c1fb,
+    0xe724_89e9_4f2e_167a,
+    0xedb8_e662_37fc_38e6,
+    0xf38f_8343_9083_b9ef,
+    0xfcbb_2e25_040a_325b,
+    0xfcd8_b294_ee41_c57f,
+    0xfd83_93c7_f4e0_e3da,
+    0xffa3_a764_5374_474b,
 ]

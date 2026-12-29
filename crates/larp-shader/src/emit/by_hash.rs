@@ -48,6 +48,8 @@ pub(crate) mod contact_shadows;
 pub(crate) mod hair_rdna;
 #[path = "by_hash/haze_blur.rs"]
 pub(crate) mod haze_blur;
+#[path = "by_hash/lens.rs"]
+pub(crate) mod lens;
 #[path = "by_hash/probe_places.rs"]
 pub(crate) mod probe_places;
 #[path = "by_hash/probe_temporal_32f.rs"]
@@ -58,6 +60,8 @@ pub(crate) mod reflected_leaves;
 pub(crate) mod shadow_mip_fuse;
 #[path = "by_hash/shadow_smoothing.rs"]
 pub(crate) mod shadow_smoothing;
+#[path = "by_hash/sun_cull.rs"]
+pub(crate) mod sun_cull;
 #[path = "by_hash/pengvin_rdna2.rs"]
 pub(crate) mod pengvin_rdna2; // W22D-5 non-Hufflez RDNA2 bytecode patches
 #[path = "by_hash/pyramid_4x3.rs"]
@@ -418,9 +422,11 @@ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 const FOG_TILE_BOUNDS: &[Code] = include!("by_hash/fog_tile_bounds.rs");
 const FOG_TILE_GUARD: &[u32] = include!("by_hash/fog_tile_guard.rs");
 
-/// Sun-shadow tile pack fix (Whiskey; baked unconditionally in NS3-4.4, tombstone for
-/// `LARP_SUN_TILE_PACK`): narrows upper sun-shadow tile field `s20` to 4 bits before
-/// packing into `R8_UINT` (`2f03a2df10503cef`).
+/// Sun-shadow tile pack fix (Whiskey + `S-20` `03-gimzzy 1da7d9c7` / `clemthohere` in NEAT,
+/// GPL-3.0-or-later; baked unconditionally, tombstone for `LARP_SUN_TILE_PACK`): narrows the
+/// upper 4-bit sun-shadow tile field before packing into `R8_UINT` for both
+/// `CS_DepthProcessingHBO` (`2f03a2df10503cef`) and non-HBO `CS_DepthProcessing`
+/// (`6298cb5bfeb38e94`, eliminating 16x16 dark squares on sunlit ground).
 const SUN_TILE_PACK: &[Code] = &[
     Code {
         len: 7424,
@@ -437,6 +443,23 @@ const SUN_TILE_PACK: &[Code] = &[
         from: 0x1354,
         to: 0x1358,
         words: &[0x98AE_0809], // s_lshl4_add_u32 s46, s9, s8
+    },
+    // Non-HBO `CS_DepthProcessing` (`6298cb5bfeb38e94`, `S-20`, `clemthohere` / NEAT).
+    Code {
+        len: 5376,
+        fnv: 0xef59_5edc_73bc_edba,
+        every_host: true,
+        from: 0xc6c,
+        to: 0xc70,
+        words: &[0x870B_8F10], // s_and_b32 s11, s16, 15 (was s_lshl_b32 s11, s16, 4)
+    },
+    Code {
+        len: 5376,
+        fnv: 0xef59_5edc_73bc_edba,
+        every_host: true,
+        from: 0xca4,
+        to: 0xca8,
+        words: &[0x98AC_0A0B], // s_lshl4_add_u32 s44, s11, s10 (was s_or_b32 s44, s10, s11)
     },
 ];
 
@@ -767,6 +790,7 @@ fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
         .chain(probe_places::RULES)
         .chain(reflected_leaves::RULES)
         .chain(contact_shadows::RULES)
+        .chain(sun_cull::RULES)
         .chain(amd)
         .chain(opt_in)
         .chain(w3_raster_class_bars::RULES)
@@ -814,6 +838,7 @@ pub(crate) fn replace_code(code: &mut Vec<u8>) {
         probe_places::note_hit(rule.fnv);
         reflected_leaves::note_hit(rule.fnv);
         contact_shadows::note_hit(rule.fnv);
+        sun_cull::note_hit(rule.fnv);
         if rule.to > code.len() {
             code.resize(rule.to, 0);
         }
@@ -2882,15 +2907,13 @@ mod w12d3_by_hash_tests {
             .filter(|r| r.len == ALPHA_LEN && r.fnv == ALPHA_FNV)
             .collect();
         let offs: Vec<usize> = rules.iter().map(|r| r.from).collect();
-        assert_eq!(offs, [0x180, 0x904, 0x928, 0x224c, 0x2320]);
+        assert_eq!(offs, [0x180, 0x904, 0x928]);
+        assert!(
+            !offs.contains(&0x224c) && !offs.contains(&0x2320),
+            "WL-S01: unclamped-history rules 0x224c/0x2320 must stay removed"
+        );
 
-        let expected_names = [
-            "v_cmp_gt_u32",
-            "v_add_nc_u32",
-            "v_cmp_lt_u32",
-            "s_mov_b64",
-            "v_cndmask_b32",
-        ];
+        let expected_names = ["v_cmp_gt_u32", "v_add_nc_u32", "v_cmp_lt_u32"];
         for (rule, want_name) in rules.iter().zip(expected_names) {
             assert!(rule.every_host);
             assert_eq!(rule.words.len() * 4, rule.to - rule.from);
@@ -3257,6 +3280,7 @@ mod wide_tiles_audit {
                 .chain(SHADOW_ATLAS_LINEAR)
                 .chain(FOG_TILE_BOUNDS)
                 .chain(SUN_TILE_PACK)
+                .chain(sun_cull::RULES)
                 .chain(GI_ULTRA_PROBES)
                 .chain(NO_VIGNETTE)
                 .chain(WIDE_TILES[..i].iter().map(|t| &t.code))
@@ -3753,5 +3777,131 @@ mod w81b_scoped_tests {
         }
         super::super::lower::TEST_INTEL_XE_HPG.set(prev_xe);
         super::super::lower::TEST_INTEL_WAVE_NONE.set(prev_wn);
+    }
+
+    #[test]
+    fn sun_tile_pack_covers_both_hbo_and_non_hbo_depth_processing() {
+        let edits = |len: usize, fnv: u64| -> Vec<(usize, usize, u32)> {
+            code_rules_for(len, fnv)
+                .map(|r| {
+                    assert!(r.every_host);
+                    assert_eq!(r.words.len() * 4, r.to - r.from);
+                    (r.from, r.to, r.words[0])
+                })
+                .collect()
+        };
+        let hbo = edits(7424, 0x7c6d_ae8c_1b0c_607b);
+        let plain = edits(5376, 0xef59_5edc_73bc_edba);
+        assert_eq!(hbo, [(0x1330, 0x1334, 0x8709_8F14), (0x1354, 0x1358, 0x98AE_0809)]);
+        assert_eq!(plain, [(0xc6c, 0xc70, 0x870B_8F10), (0xca4, 0xca8, 0x98AC_0A0B)]);
+
+        let text = |word: u32| {
+            let bytes: Vec<u8> = [word, 0xBF81_0000]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect();
+            crate::gfx10::decode(&bytes).unwrap()[0].text(true)
+        };
+        assert_eq!(
+            [0x8F0B_8410, plain[0].2, 0x882C_0B0A, plain[1].2].map(text),
+            [
+                "s_lshl_b32 s11, s16, 4",
+                "s_and_b32 s11, s16, 15",
+                "s_or_b32 s44, s10, s11",
+                "s_lshl4_add_u32 s44, s11, s10",
+            ]
+        );
+    }
+
+    #[test]
+    fn w29_by_hash_wl_rules_decode_and_have_no_offset_collisions() {
+        // A-02: 2889c21328c69e58 uses WaveWide + IDLE_LDS_READS; +24 (A-02) & +50 (WL-A01) unique.
+        assert_eq!(rule_of(0x2889_c213_28c6_9e58), Some(Rule::WaveWide));
+        assert!(idle_lds_reads_of(0x2889_c213_28c6_9e58));
+        assert!(idle_lds_reads_of(0x070a_5e1b_3f1b_d670)); // A-02 first
+        assert!(idle_lds_reads_of(0x926c_46ba_b3b8_6bd6)); // A-02 last
+        assert!(idle_lds_reads_of(0x0494_59e0_c78e_0d50)); // WL-A01 first
+        assert!(idle_lds_reads_of(0xffa3_a764_5374_474b)); // WL-A01 last
+        assert_eq!(IDLE_LDS_READS.len(), 109);
+
+        // WL-A03: ps_light_proxy_conservative (5ad3a82b1c3cc63a) true-size tile edges.
+        let proxy: Vec<&Code> = code_rules_for(47232, 0xe7e7_54db_dba2_9163).collect();
+        assert_eq!(proxy.len(), 1);
+        assert!(proxy[0].every_host);
+        assert_eq!((proxy[0].from, proxy[0].to), (0x0, 0xf4));
+        assert_eq!(proxy[0].words.len() * 4, 0xf4);
+        let proxy_bytes: Vec<u8> = proxy[0]
+            .words
+            .iter()
+            .copied()
+            .chain([0xBF81_0000])
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let proxy_insns = crate::gfx10::decode(&proxy_bytes).expect("WL-A03 must decode");
+        assert_eq!(proxy_insns.last().and_then(|i| i.name()), Some("s_endpgm"));
+
+        // WL-A02: 6 Wave32-only distant-tree s_barrier shaders (12 Code rules, AMD Wave64 off).
+        let trees = [
+            (21376usize, 0x0d55_91d8_3a5a_8bcbu64, 0x4ee8usize, 0x4f30usize),
+            (11136, 0x0454_e1ad_b35e_9aac, 0x26c8, 0x2710),
+            (8832, 0x3038_4946_b5c4_c819, 0x1e74, 0x1eb0),
+            (8832, 0x9b23_a084_7bc3_2624, 0x1e74, 0x1eb0),
+            (19584, 0x3f88_2082_9385_7e16, 0x4808, 0x4850),
+            (19584, 0xf37f_3f88_02d6_64ce, 0x4800, 0x4848),
+        ];
+        super::super::lower::with_forced_wave32(|| {
+            for (len, fnv, first, second) in trees {
+                let rules: Vec<&Code> = code_rules_for(len, fnv).collect();
+                assert_eq!(rules.len(), 2, "{fnv:#018x}");
+                assert!(!rules[0].every_host && !rules[1].every_host);
+                assert_eq!((rules[0].from, rules[1].from), (first, second));
+                for r in rules {
+                    assert_eq!(r.words.len() * 4, r.to - r.from);
+                    assert_eq!(r.words[0], 0xBF8A_0000); // s_barrier
+                    // Verify instruction stream decodes cleanly when branch target lands at endpgm.
+                    let mut buf: Vec<u8> = std::iter::repeat(S_NOP.to_le_bytes())
+                        .take(r.len / 4)
+                        .flatten()
+                        .collect();
+                    for (at, &w) in (r.from..r.to).step_by(4).zip(r.words) {
+                        buf[at..at + 4].copy_from_slice(&w.to_le_bytes());
+                    }
+                    buf[r.to..r.to + 4].copy_from_slice(&0xBF81_0000u32.to_le_bytes());
+                    let dec = crate::gfx10::decode(&buf[r.from..]).expect("WL-A02 must decode");
+                    assert_eq!(dec[0].name(), Some("s_barrier"));
+                }
+            }
+        });
+
+        // Pairwise offset-disjoint check across all unconditional & scoped Code tables.
+        let all_rules: Vec<&Code> = CODE
+            .iter()
+            .chain(REFLECTION_CACHE)
+            .chain(SHADOW_ATLAS_LINEAR)
+            .chain(FOG_TILE_BOUNDS)
+            .chain(SUN_TILE_PACK)
+            .chain(GI_ULTRA_PROBES)
+            .chain(probe_places::RULES)
+            .chain(reflected_leaves::RULES)
+            .chain(contact_shadows::RULES)
+            .chain(sun_cull::RULES)
+            .collect();
+        for (i, a) in all_rules.iter().enumerate() {
+            assert!(a.from < a.to && a.from % 4 == 0 && a.to % 4 == 0);
+            for b in &all_rules[i + 1..] {
+                if (a.len, a.fnv) == (b.len, b.fnv) {
+                    assert!(
+                        a.to <= b.from || b.to <= a.from,
+                        "offset collision on ({}, {:#018x}): {:#x}..{:#x} vs {:#x}..{:#x}",
+                        a.len,
+                        a.fnv,
+                        a.from,
+                        a.to,
+                        b.from,
+                        b.to
+                    );
+                }
+            }
+        }
     }
 }

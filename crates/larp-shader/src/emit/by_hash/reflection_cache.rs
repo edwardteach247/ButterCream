@@ -25,8 +25,8 @@
 // (`v_cmpx_gt_u32 exec, 0xffffffc0, index`) lets them go after one pass, ours in the pass of
 // index 128 and up.
 //
-// Disjoint from `34992f2b`'s five resolution-independent fixes in `by_hash/code.rs`
-// (`0x180`, `0x904`, `0x928`, `0x224c`, `0x2320`).
+// Disjoint from `34992f2b`'s three resolution-independent sparse-tile parity fixes in
+// `by_hash/code.rs` (`0x180`, `0x904`, `0x928`).
 //
 // Ported from `02-larpcity` `00ef22507` (#1451, GPL-3.0-or-later): the first two programs' rules
 // are zeldapkmn's (backported by MarkPorohnja), the other three's the Coroq contributors'.

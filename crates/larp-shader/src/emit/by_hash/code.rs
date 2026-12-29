@@ -1318,33 +1318,12 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     Code { len: 448, fnv: 0x75cb_95ef_e872_bb60, every_host: true, from: 0xd0, to: 0xd8,
         words: &[0x7E16_0280],
     },
-    // TemporalResolve1_Alpha (`34992f2b65a789a5`, CoinTosser CT-A6, GPL-3.0-or-later):
-    // Narrow glass panes whose half-res pick misses the pane have no ray of their own; holding
-    // their 98% history to the surrounding neighborhood box pulled in neighboring pane colors
-    // and flashed dark for 1..few frames. Hold history to neighborhood clamp ONLY when the
-    // pixel traced its own ray (`s2 != 0`; `vcc` is dead between `0x224c` and `0x235c`).
-    Code {
-        len: 9728,
-        fnv: 0x4a91_3b36_d8c4_f41d,
-        from: 0x224c,
-        to: 0x2250,
-        every_host: true,
-        words: &[
-            0xBEEA_0402, // 224c s_mov_b64 vcc, s2 (replaces unused s_waitcnt)
-        ],
-    },
-    Code {
-        len: 9728,
-        fnv: 0x4a91_3b36_d8c4_f41d,
-        from: 0x2320,
-        to: 0x232c,
-        every_host: true,
-        words: &[
-            0x0224_0B12, // 2320 v_cndmask_b32 v18, v18, v5
-            0x0226_2D13, // 2324 v_cndmask_b32 v19, v19, v22
-            0x0228_0F14, // 2328 v_cndmask_b32 v20, v20, v7
-        ],
-    },
+    // Tombstone (`P0 WL-S01`, owner-approved `WL7`, after `09-darner 44476212` &
+    // `132-hustler-amd 4af9280`): the `34992f2b65a789a5` (`fnv: 0x4a91_3b36_d8c4_f41d`)
+    // unclamped-history rules at `0x224c` (`s_mov_b64 vcc, s2`) and `0x2320..0x232c`
+    // (`v_cndmask_b32`) were removed after both upstream forks proved they leave dotted
+    // upright dark trails on moving glass / car windows. The three clean sparse-tile parity
+    // rules at `0x180`, `0x904`, `0x928` above remain active.
     // CS_GenerateMaterialMasks (`f0c91b4d2578f5bf`, larp-more-better PR #552 by Bionov via
     // CoinTosser CT-A5, GPL-3.0-or-later): replaces 9 `frame & 7` roughness-fade noise reads
     // (which phase-locked to the 8-frame upscaler jitter cycle as static grain on half-rough
@@ -1417,6 +1396,247 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         from: 0x184,
         to: 0x188,
         words: &[],
+    },
+    // Light grid (`ps_light_proxy_conservative`, `5ad3a82b1c3cc63a`, `WL-A03`, owner-approved
+    // `WL7`, ported from `09-darner 7ff8c26d`, GPL-3.0-or-later): vertex shaders place light
+    // outlines by the view's true pixel size (`width / (tiles * 32)`), while this pixel shader
+    // divided by whole tile counts (`x / tiles`), shifting tile culling up to 3/4 tile on
+    // non-32-aligned resolutions (1080p/960p/DLSS) and dropping lights on glass/fog edges.
+    // Recomputes tile edges from `32 / width` and `32 / height` with output clamp.
+    Code {
+        len: 47232,
+        fnv: 0xe7e7_54db_dba2_9163,
+        from: 0x0,
+        to: 0xf4,
+        every_host: true,
+        words: &[
+            0xBFA0_0003, // +0x00 s_inst_prefetch 0x0003
+            0xBEB0_0309, // +0x04 s_mov_b32 s48, s9
+            0xBEB1_0380, // +0x08 s_mov_b32 s49, 0
+            0xBE89_0380, // +0x0c s_mov_b32 s9, 0
+            0xF408_0818, 0xFA00_0000, // +0x10 s_load_dwordx4 s[32:35], s[48:49], null
+            0xF408_0418, 0xFA00_0060, // +0x18 s_load_dwordx4 s[16:19], s[48:49], 0x000060
+            0xF408_0704, 0xFA00_00A0, // +0x20 s_load_dwordx4 s[28:31], s[8:9], 0x0000a0
+            0xF40C_0004, 0xFA00_0140, // +0x28 s_load_dwordx8 s[0:7], s[8:9], 0x000140
+            0xF408_0A04, 0xFA00_0040, // +0x30 s_load_dwordx4 s[40:43], s[8:9], 0x000040
+            0xF408_0504, 0xFA00_0080, // +0x38 s_load_dwordx4 s[20:23], s[8:9], 0x000080
+            0x7E00_0F02, // +0x40 v_cvt_u32_f32 v0, v2
+            0xBEFC_030A, // +0x44 s_mov_b32 m0, s10
+            0x7E04_02FF, 0x0000_0400, // +0x48 v_mov_b32 v2, lit(0x00000400)
+            0xC8A2_0002, // +0x50 v_interp_mov_f32 v40, p0, attr0.x
+            0x7E02_0F03, // +0x54 v_cvt_u32_f32 v1, v3
+            0x7E0C_0D00, // +0x58 v_cvt_f32_u32 v6, v0
+            0xBE8A_047E, // +0x5c s_mov_b64 s[10:11], exec
+            0x7E08_0D01, // +0x60 v_cvt_f32_u32 v4, v1
+            0x060A_0CF2, // +0x64 v_add_f32 v5, 1.0, v6
+            0x0616_08F2, // +0x68 v_add_f32 v11, 1.0, v4
+            0xBF8C_C07F, // +0x6c s_waitcnt lgkmcnt(0)
+            0xF428_0308, 0xFA00_0028, // +0x70 s_buffer_load_dwordx4 s[12:15], s[16:19], 0x000028
+            0xF428_0908, 0xFA00_0010, // +0x78 s_buffer_load_dwordx4 s[36:39], s[16:19], 0x000010
+            0xF424_0B08, 0xFA00_0044, // +0x80 s_buffer_load_dwordx2 s[44:45], s[16:19], 0x000044 (view width/height)
+            0xF428_0408, 0xFA00_001C, // +0x88 s_buffer_load_dwordx4 s[16:19], s[16:19], 0x00001c
+            0xE000_2000, 0x800A_1A02, // +0x90 buffer_load_format_x v26, v2, s[40:43], 0 idxen
+            0xF428_060A, 0xFA00_050C, // +0x98 s_buffer_load_dwordx4 s[24:27], s[20:23], 0x00050c
+            0xF000_1308, 0x0000_1000, // +0xa0 image_load v[16:17], v[0:1], s[0:7] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm
+            0xBF8C_C07F, // +0xa8 s_waitcnt lgkmcnt(0)
+            0x7E0E_562C, // +0xac v_rcp_iflag_f32 v7, s44 (1 / width)
+            0x7E04_562D, // +0xb0 v_rcp_iflag_f32 v2, s45 (1 / height)
+            0x7E48_0C1A, // +0xb4 v_cvt_f32_u32 v36, s26
+            0x0E0E_0EFF, 0x4200_0000, // +0xb8 v_mul_legacy_f32 v7, 32.0, v7
+            0x0E04_04FF, 0x4200_0000, // +0xc0 v_mul_legacy_f32 v2, 32.0, v2
+            0x7E3A_5724, // +0xc8 v_rcp_iflag_f32 v29, v36
+            0x0E58_0F06, // +0xcc v_mul_legacy_f32 v44, v6, v7
+            0xD507_802A, 0x0002_0F05, // +0xd0 v_mul_legacy_f32 v42, v5, v7 clamp
+            0xE030_200C, 0x8008_0728, // +0xd8 buffer_load_dword v7, v40, s[32:35], 0 idxen offset:12
+            0x0E56_0504, // +0xe0 v_mul_legacy_f32 v43, v4, v2
+            0xD507_8029, 0x0002_050B, // +0xe4 v_mul_legacy_f32 v41, v11, v2 clamp
+            0xE034_2080, 0x8008_2628, // +0xec buffer_load_dwordx2 v[38:39], v40, s[32:35], 0 idxen offset:128
+        ],
+    },
+    // Distant trees and foliage batching (`WL-A02`, owner-approved `WL7`, ported from
+    // `09-darner ae9378c5` after `manupa14` / `larp-more-better` PR #571 & `Visix 264fcd5`,
+    // GPL-3.0-or-later): on Wave32 hosts (`every_host: false`), add `s_barrier` so both 32-lane
+    // halves finish `buffer_atomic_add` before lane 0 decrements the group counter and packs
+    // draw counts (fixes 1-frame vanishing distant trees/plants; AMD Wave64 untouched).
+    // 1c4b3c0547e3e6fa
+    Code {
+        len: 21376,
+        fnv: 0x0d55_91d8_3a5a_8bcb,
+        from: 0x4ee8,
+        to: 0x4f1c,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE86_2400, // s_and_saveexec_b64 s[6:7], s[0:1]
+            0xBF88_000C, // s_cbranch_execz to +0x3c
+            0xF408_0002, // s_load_dwordx4 s[0:3], s[4:5], 0x001720
+            0xFA00_1720,
+            0x8108_1F1B, // s_add_i32 s8, s27, s31
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9308_9408, // s_mul_i32 s8, s8, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8108_5108, // s_add_i32 s8, s8, s81
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[0:3], s8 glc
+            0x0800_0100,
+        ],
+    },
+    Code {
+        len: 21376,
+        fnv: 0x0d55_91d8_3a5a_8bcb,
+        from: 0x4f30,
+        to: 0x4f34,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // 651c3e09492461e5 (imposters only)
+    Code {
+        len: 11136,
+        fnv: 0x0454_e1ad_b35e_9aac,
+        from: 0x26c8,
+        to: 0x26fc,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE86_2400, // s_and_saveexec_b64 s[6:7], s[0:1]
+            0xBF88_000C, // s_cbranch_execz to +0x3c
+            0xF408_0002, // s_load_dwordx4 s[0:3], s[4:5], 0x001720
+            0xFA00_1720,
+            0x8108_2723, // s_add_i32 s8, s35, s39
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9308_9408, // s_mul_i32 s8, s8, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8108_4A08, // s_add_i32 s8, s8, s74
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[0:3], s8 glc
+            0x0800_0100,
+        ],
+    },
+    Code {
+        len: 11136,
+        fnv: 0x0454_e1ad_b35e_9aac,
+        from: 0x2710,
+        to: 0x2714,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // 038bdace6570bb21 (reflections)
+    Code {
+        len: 8832,
+        fnv: 0x3038_4946_b5c4_c819,
+        from: 0x1e74,
+        to: 0x1e9c,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE80_2400, // s_and_saveexec_b64 s[0:1], s[0:1]
+            0xBF88_0009, // s_cbranch_execz to +0x30
+            0x8102_563B, // s_add_i32 s2, s59, s86
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9302_9402, // s_mul_i32 s2, s2, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8102_4002, // s_add_i32 s2, s2, s64
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[12:15], s2 glc
+            0x0203_0100,
+        ],
+    },
+    Code {
+        len: 8832,
+        fnv: 0x3038_4946_b5c4_c819,
+        from: 0x1eb0,
+        to: 0x1eb4,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // 508bd37c5156bbe2 (no-cull variant)
+    Code {
+        len: 8832,
+        fnv: 0x9b23_a084_7bc3_2624,
+        from: 0x1e74,
+        to: 0x1e9c,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE80_2400, // s_and_saveexec_b64 s[0:1], s[0:1]
+            0xBF88_0009, // s_cbranch_execz to +0x30
+            0x8102_563B, // s_add_i32 s2, s59, s86
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9302_9402, // s_mul_i32 s2, s2, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8102_4002, // s_add_i32 s2, s2, s64
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[12:15], s2 glc
+            0x0203_0100,
+        ],
+    },
+    Code {
+        len: 8832,
+        fnv: 0x9b23_a084_7bc3_2624,
+        from: 0x1eb0,
+        to: 0x1eb4,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // a80875c42562d595 (per-plant check A)
+    Code {
+        len: 19584,
+        fnv: 0x3f88_2082_9385_7e16,
+        from: 0x4808,
+        to: 0x483c,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE86_2400, // s_and_saveexec_b64 s[6:7], s[0:1]
+            0xBF88_000C, // s_cbranch_execz to +0x3c
+            0xF408_0002, // s_load_dwordx4 s[0:3], s[4:5], 0x001720
+            0xFA00_1720,
+            0x8108_1F1B, // s_add_i32 s8, s27, s31
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9308_9408, // s_mul_i32 s8, s8, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8108_5308, // s_add_i32 s8, s8, s83
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[0:3], s8 glc
+            0x0800_0100,
+        ],
+    },
+    Code {
+        len: 19584,
+        fnv: 0x3f88_2082_9385_7e16,
+        from: 0x4850,
+        to: 0x4854,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // 67988243e32ad516 (per-plant check B)
+    Code {
+        len: 19584,
+        fnv: 0xf37f_3f88_02d6_64ce,
+        from: 0x4800,
+        to: 0x4834,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE86_2400, // s_and_saveexec_b64 s[6:7], s[0:1]
+            0xBF88_000C, // s_cbranch_execz to +0x3c
+            0xF408_0002, // s_load_dwordx4 s[0:3], s[4:5], 0x001720
+            0xFA00_1720,
+            0x8108_1F1B, // s_add_i32 s8, s27, s31
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9308_9408, // s_mul_i32 s8, s8, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8108_5308, // s_add_i32 s8, s8, s83
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[0:3], s8 glc
+            0x0800_0100,
+        ],
+    },
+    Code {
+        len: 19584,
+        fnv: 0xf37f_3f88_02d6_64ce,
+        from: 0x4848,
+        to: 0x484c,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
     },
     // Note: the `28-vodka-gtx10` `5c29a39` `L^1.5/512` emissive override for
     // `909d7b7af414d9e0` (`PS_DeferredTextured`, `fnv: 0x9d88_3fda_e7bb_eed0`) was

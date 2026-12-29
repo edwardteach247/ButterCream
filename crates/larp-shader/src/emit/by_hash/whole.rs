@@ -62,9 +62,12 @@
     // CS_GenerateShadowMasks_HairOnly (0a5ecfee6b79e13b) at other offsets.
     (0xbc76_c37f_9fa3_672b, Rule::WaveWide),
     (0x12b0_005a_30bc_18a9, Rule::WaveWide),
-    // CS_GenerateShadowMasks variant (8 x 8 tile, Wave64-on-Wave32): keep both host waves
-    // unified on NVIDIA & RDNA Wave32 so lanes 32..63 never wrap/corrupt lanes 0..31.
+    // CS_GenerateShadowMasksHairOnly_SampleHairScreenSpace &
+    // CS_GenerateShadowMasks_SampleHairScreenSpace (`A-02`, `02-larpcity 43c308137` #1590,
+    // after `09-darner 30d2ac9764`): keep tile skips and whole-wave 8x8 reductions unified
+    // on Wave32 hosts just like their three non-SampleHair siblings above.
     (0x888a_f37a_584a_cf98, Rule::WaveWide),
+    (0x2889_c213_28c6_9e58, Rule::WaveWide),
     // CS_DenoiseSpatialSeparableY (8 x 8 tile, 64-lane LDS ballot + first-lane uniformity
     // in c17_..c19_ before setting bit 14 of table0+0x780 for tl_pbr_sun's 12-tap blur;
     // `46-ravana` `ruled.rs:89` `WAVE_FIRST`, GPL-3.0-or-later): keep both Wave32 halves
@@ -272,7 +275,6 @@
     (0x9d1d_228b_02e5_6a96, Rule::LanePairs),
     (0xa929_1095_52ce_1e84, Rule::LanePairs),
     (0x0c02_8454_b585_43f0, Rule::LanePairs),
-    (0x2889_c213_28c6_9e58, Rule::LanePairs),
     (0xa64f_464c_720e_baed, Rule::LanePairs),
     (0x5567_9a05_4764_9d0b, Rule::LanePairs),
     (0x89d0_8e56_1897_d4e5, Rule::LanePairs),
