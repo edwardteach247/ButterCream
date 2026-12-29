@@ -545,9 +545,52 @@ impl DeferredExposure {
         self.last_flush_fence = Some((queue, fence));
     }
 
+    /// Exposes the underlying [`ExposureDefer`] state machine for `CrossFrameSplitter`.
+    #[inline]
+    pub(crate) fn defer_mut(&mut self) -> &mut ExposureDefer {
+        &mut self.inner
+    }
+
+    /// Synchronizes Stage 0 counters and staged metadata with outputs produced by
+    /// `CrossFrameSplitter::plan_submit`, avoiding double-counting against `ExposureDefer`.
+    pub(crate) fn sync_after_split_plan(
+        &mut self,
+        before_tail_copy: Option<ExposureCopyPlan>,
+        write_plan: Option<ExposureWritePlan>,
+    ) -> Option<ExposureFlushJob> {
+        let job = self.build_flush_job(before_tail_copy);
+        match write_plan {
+            Some(ExposureWritePlan::RedirectToOwned { dest_va, .. }) => {
+                self.deferred_writes = self.deferred_writes.saturating_add(1);
+                self.staged_owned_offset = 0;
+                self.staged_producer_fence = None;
+                self.last_redirected_va = Some(dest_va);
+            }
+            Some(ExposureWritePlan::WriteDirect { bypassed_due_to_cut_or_warmup, .. }) => {
+                self.direct_writes = self.direct_writes.saturating_add(1);
+                self.staged_producer_fence = None;
+                self.staged_owned_offset = 0;
+                self.last_redirected_va = None;
+                if bypassed_due_to_cut_or_warmup {
+                    self.cut_bypasses = self.cut_bypasses.saturating_add(1);
+                }
+            }
+            None => {
+                if !self.inner.is_pending() {
+                    self.last_redirected_va = None;
+                }
+            }
+        }
+        job
+    }
+
     /// Rolls back a planned redirect if buffer or descriptor allocation failed before
     /// binding the owned UAV, preventing a phantom pending copy from overwriting live exposure.
+    /// Idempotent no-op when no redirect is currently pending.
     pub(crate) fn revert_failed_redirect(&mut self, slot_va: u64) {
+        if !self.inner.is_pending() {
+            return;
+        }
         let _ = self.inner.record_direct_write(slot_va);
         self.staged_producer_fence = None;
         self.staged_owned_offset = 0;
@@ -930,6 +973,8 @@ mod tests {
         assert!(d.is_pending());
         d.revert_failed_redirect(0xB000);
         assert!(!d.is_pending());
+        // Second rollback must be an idempotent no-op.
+        d.revert_failed_redirect(0xB000);
         assert_eq!(d.settle_synced(), None);
 
         // Re-arm, redirect slot 1, then camera cut must flush with producer fence and bypass.
@@ -961,5 +1006,26 @@ mod tests {
                 reverted_redirects: 1,
             }
         );
+
+        // `sync_after_split_plan` tracks split-driven before_end + write_plan cleanly.
+        let _ = d.defer_mut().before_end(true, false, RR_STEADY_WARMUP_FRAMES + 3);
+        let wp = d
+            .defer_mut()
+            .plan_write(0xA000, false, RR_STEADY_WARMUP_FRAMES + 3);
+        assert!(matches!(wp, ExposureWritePlan::RedirectToOwned { target_slot: 1, dest_va: 0xA000, .. }));
+        assert_eq!(d.sync_after_split_plan(None, Some(wp)), None);
+        d.note_redirect_submitted(1, 123);
+        let flush_plan = d.defer_mut().settle();
+        let job = d.sync_after_split_plan(flush_plan, None);
+        assert_eq!(
+            job,
+            Some(ExposureFlushJob {
+                plan: ExposureCopyPlan { dest_slot: 1, dest_va: 0xA000, bytes: 16 },
+                owned_offset: 0,
+                producer_fence: Some((1, 123)),
+            })
+        );
+        assert_eq!(d.sync_stats().deferred_writes, 4);
+        assert_eq!(d.sync_stats().pending_copies, 3);
     }
 }

@@ -3893,40 +3893,307 @@ pub(crate) enum StagedFast<'a> {
     },
 }
 
-/// Zero-overhead logical `TwinPlan` slot-remap gate (`NS3-9.2`).
+/// Zero-overhead `TwinPlan`-backed slot-remap registry (`NS3-9.2`).
 /// Lives outside `Kept` so CL0/CL1 layout and cache footprint remain untouched
 /// when no logical twins are active (single predicted-not-taken branch).
+/// Enforces `MANY=16` / `ROOM=128 MiB` / `WIDE=16 MiB`, `RAYS`-exclusive depth
+/// plane0-only, `late=true` restricted to `1x1x1x1` mip1, and strict off-lock
+/// payload drop (`PublishedTwin::drop` NEVER drops a `Twin` under the write lock).
 static TWIN_REMAP_ACTIVE: AtomicBool = AtomicBool::new(false);
-static TWIN_SLOT_REMAP: std::sync::LazyLock<std::sync::RwLock<HashMap<u32, u32>>> =
-    std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
+static TWIN_REGISTRY: std::sync::LazyLock<std::sync::RwLock<TwinRegistry>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(TwinRegistry::new()));
 
-/// Registers or updates a logical `TwinPlan` heap-slot remap (`src_slot -> twin_slot`).
-pub(crate) fn set_twin_slot_remap(src_slot: u32, twin_slot: u32) {
-    let mut map = TWIN_SLOT_REMAP.write().unwrap_or_else(|e| e.into_inner());
-    map.insert(src_slot, twin_slot);
-    TWIN_REMAP_ACTIVE.store(true, Release);
+struct SlotTwinPayload(Box<dyn std::any::Any + Send + Sync>);
+
+struct SlotTwinMeta {
+    generation: u64,
+    twin_heap_slot: u32,
+    src_slots: Vec<u32>,
+    payload: Option<SlotTwinPayload>,
 }
 
-/// Removes any logical `TwinPlan` remap targeting `twin_slot`, restoring the live slot.
+struct RetiredSlotTwin {
+    retired_at_fence: u64,
+    payload: Option<SlotTwinPayload>,
+}
+
+struct TwinRegistry {
+    plan: larp_rendergraph::overlap::TwinPlan,
+    slot_map: HashMap<u32, u32>,
+    by_tex: HashMap<u64, SlotTwinMeta>,
+    retired_payloads: Vec<RetiredSlotTwin>,
+}
+
+impl TwinRegistry {
+    fn new() -> Self {
+        Self {
+            plan: larp_rendergraph::overlap::TwinPlan::new(),
+            slot_map: HashMap::new(),
+            by_tex: HashMap::new(),
+            retired_payloads: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn sync_active_flag(&self) {
+        TWIN_REMAP_ACTIVE.store(!self.slot_map.is_empty(), Release);
+    }
+
+    fn insert_slot_capped(&mut self, src_slot: u32, twin_slot: u32) -> bool {
+        if !self.slot_map.values().any(|&dst| dst == twin_slot) {
+            let mut distinct = [0u32; larp_rendergraph::overlap::TWIN_MAX_COUNT];
+            let mut count = 0usize;
+            for (&k, &dst) in &self.slot_map {
+                if k == src_slot {
+                    continue;
+                }
+                if !distinct[..count].contains(&dst) {
+                    if count >= larp_rendergraph::overlap::TWIN_MAX_COUNT {
+                        return false;
+                    }
+                    distinct[count] = dst;
+                    count += 1;
+                }
+            }
+            if count >= larp_rendergraph::overlap::TWIN_MAX_COUNT {
+                return false;
+            }
+        }
+        self.slot_map.insert(src_slot, twin_slot);
+        true
+    }
+
+    fn remove_meta_locked(&mut self, tex_id: u64, expected_gen: Option<u64>) -> Option<SlotTwinPayload> {
+        if let Some(want_gen) = expected_gen
+            && !self.by_tex.get(&tex_id).is_some_and(|m| m.generation == want_gen)
+        {
+            return None;
+        }
+        let meta = self.by_tex.remove(&tex_id)?;
+        for s in meta.src_slots {
+            if self.slot_map.get(&s).copied() == Some(meta.twin_heap_slot) {
+                self.slot_map.remove(&s);
+            }
+        }
+        self.sync_active_flag();
+        meta.payload
+    }
+}
+
+/// RAII handle owning a published `TwinPlan` descriptor-slot registration.
+/// Dropping `PublishedTwin` unpublishes its slot remaps and retires the `TwinPlan`
+/// entry under `TWIN_REGISTRY.write()`, releases the write lock, and ONLY THEN
+/// drops any attached `Twin` payload strictly off-lock.
+pub(crate) struct PublishedTwin {
+    tex_id: u64,
+    generation: u64,
+}
+
+impl Drop for PublishedTwin {
+    fn drop(&mut self) {
+        let dropped_payload = {
+            let mut reg = TWIN_REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+            let payload = reg.remove_meta_locked(self.tex_id, Some(self.generation));
+            if payload.is_some() {
+                let _ = reg.plan.retire_after_fence(self.tex_id, 0);
+                let _ = reg.plan.drain_completed(0);
+            }
+            payload
+        };
+        drop(dropped_payload);
+    }
+}
+
+/// Registers a `TwinPlan`-validated descriptor remap (`src_slots -> twin_heap_slot`)
+/// carrying an arbitrary `Send + Sync` payload (e.g. `ID3D12Resource`).
+/// Enforces `MANY=16`, `ROOM=128 MiB`, `WIDE=16 MiB`, `RAYS`-exclusive depth
+/// plane0-only, and `late=true` `1x1x1x1` mip1. Never drops a rejected or unused
+/// payload while holding the registry write lock.
+pub(crate) fn register_twin_remap_with_payload<T: std::any::Any + Send + Sync + 'static>(
+    spec: larp_rendergraph::overlap::TwinSpec,
+    src_slots: &[u32],
+    twin_heap_slot: u32,
+    payload: T,
+) -> Result<(larp_rendergraph::overlap::TwinEntry, PublishedTwin), larp_rendergraph::overlap::TwinRejectReason> {
+    let boxed = SlotTwinPayload(Box::new(payload));
+    let outcome = {
+        let mut reg = TWIN_REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+        match reg.plan.register(spec) {
+            Ok(entry) => {
+                let unused_payload = if let Some(meta) = reg.by_tex.get_mut(&spec.tex_id) {
+                    meta.generation = entry.generation;
+                    meta.twin_heap_slot = twin_heap_slot;
+                    for &s in src_slots {
+                        if !meta.src_slots.contains(&s) {
+                            meta.src_slots.push(s);
+                        }
+                    }
+                    // Keep the existing live GPU payload intact when attaching a second reader.
+                    if meta.payload.is_some() {
+                        Some(boxed)
+                    } else {
+                        meta.payload = Some(boxed);
+                        None
+                    }
+                } else {
+                    reg.by_tex.insert(
+                        spec.tex_id,
+                        SlotTwinMeta {
+                            generation: entry.generation,
+                            twin_heap_slot,
+                            src_slots: src_slots.to_vec(),
+                            payload: Some(boxed),
+                        },
+                    );
+                    None
+                };
+                for &s in src_slots {
+                    let _ = reg.insert_slot_capped(s, twin_heap_slot);
+                }
+                reg.sync_active_flag();
+                Ok((entry, unused_payload))
+            }
+            Err(reason) => Err((reason, boxed)),
+        }
+    };
+    match outcome {
+        Ok((entry, unused_payload)) => {
+            drop(unused_payload);
+            Ok((
+                entry,
+                PublishedTwin {
+                    tex_id: spec.tex_id,
+                    generation: entry.generation,
+                },
+            ))
+        }
+        Err((reason, rejected_payload)) => {
+            drop(rejected_payload);
+            Err(reason)
+        }
+    }
+}
+
+/// Immediately unpublishes `tex_id`'s slot remaps and parks its payload until
+/// `drain_retired_twin_remaps(completed_fence)` reaches `retired_at_fence` (dropping
+/// strictly off-lock).
+pub(crate) fn retire_twin_remap_after_fence(
+    tex_id: u64,
+    retired_at_fence: u64,
+) -> Option<larp_rendergraph::overlap::RetiredTwin> {
+    let mut reg = TWIN_REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+    let payload = reg.remove_meta_locked(tex_id, None);
+    let retired = reg.plan.retire_after_fence(tex_id, retired_at_fence);
+    if payload.is_some() {
+        reg.retired_payloads.push(RetiredSlotTwin {
+            retired_at_fence,
+            payload,
+        });
+    }
+    reg.sync_active_flag();
+    retired
+}
+
+/// Unpublishes all active twin slot remaps and parks every payload behind
+/// `retired_at_fence` without dropping any payload under the write lock.
+pub(crate) fn retire_all_twin_remaps_after_fence(retired_at_fence: u64) -> usize {
+    let mut reg = TWIN_REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+    reg.slot_map.clear();
+    let metas: Vec<SlotTwinMeta> = reg.by_tex.drain().map(|(_, m)| m).collect();
+    for meta in metas {
+        if meta.payload.is_some() {
+            reg.retired_payloads.push(RetiredSlotTwin {
+                retired_at_fence,
+                payload: meta.payload,
+            });
+        }
+    }
+    reg.plan.clear_blacklist();
+    let count = reg.plan.retire_all_after_fence(retired_at_fence);
+    reg.sync_active_flag();
+    count
+}
+
+/// Extracts and drops all retired twin payloads whose fence has completed
+/// (`retired_at_fence <= completed_fence`) strictly outside the registry write lock.
+pub(crate) fn drain_retired_twin_remaps(completed_fence: u64) -> usize {
+    let ready_payloads = {
+        let mut reg = TWIN_REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+        let _ = reg.plan.drain_completed(completed_fence);
+        let mut ready = Vec::new();
+        let mut i = 0usize;
+        while i < reg.retired_payloads.len() {
+            if reg.retired_payloads[i].retired_at_fence <= completed_fence {
+                if let Some(p) = reg.retired_payloads.swap_remove(i).payload {
+                    ready.push(p);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        ready
+    };
+    let count = ready_payloads.len();
+    drop(ready_payloads);
+    count
+}
+
+/// Extracts and drops all retired twin payloads after a full GPU idle drain,
+/// strictly outside the registry write lock.
+pub(crate) fn drain_all_retired_twin_remaps_after_idle() -> usize {
+    let ready_payloads = {
+        let mut reg = TWIN_REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+        let _ = reg.plan.drain_completed(u64::MAX);
+        reg.retired_payloads
+            .drain(..)
+            .filter_map(|r| r.payload)
+            .collect::<Vec<_>>()
+    };
+    let count = ready_payloads.len();
+    drop(ready_payloads);
+    count
+}
+
+/// Registers or updates a batch of logical `TwinPlan` heap-slot remaps under one
+/// write lock (capped at `TWIN_MAX_COUNT = 16` distinct target twin slots).
+pub(crate) fn apply_twin_slot_remaps(pairs: &[(u32, u32)]) {
+    if pairs.is_empty() {
+        return;
+    }
+    let mut reg = TWIN_REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+    for &(src_slot, twin_slot) in pairs {
+        let _ = reg.insert_slot_capped(src_slot, twin_slot);
+    }
+    reg.sync_active_flag();
+}
+
+/// Registers or updates a logical `TwinPlan` heap-slot remap (`src_slot -> twin_slot`),
+/// capped at `TWIN_MAX_COUNT = 16` distinct target twin slots.
+#[cfg(test)]
+pub(crate) fn set_twin_slot_remap(src_slot: u32, twin_slot: u32) {
+    apply_twin_slot_remaps(&[(src_slot, twin_slot)]);
+}
+
+/// Removes any logical `TwinPlan` remap targeting `twin_slot`, restoring the live slot
+/// without retiring live `PublishedTwin` GPU resources.
 pub(crate) fn clear_twin_slot_remaps_matching(twin_slot: u32) {
     if !TWIN_REMAP_ACTIVE.load(Acquire) {
         return;
     }
-    let mut map = TWIN_SLOT_REMAP.write().unwrap_or_else(|e| e.into_inner());
-    map.retain(|_, &mut dst| dst != twin_slot);
-    if map.is_empty() {
-        TWIN_REMAP_ACTIVE.store(false, Release);
-    }
+    let mut reg = TWIN_REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+    reg.slot_map.retain(|_, &mut dst| dst != twin_slot);
+    reg.sync_active_flag();
 }
 
-/// Clears all logical `TwinPlan` slot remaps (resize / camera cut / teardown).
+/// Clears all active logical `TwinPlan` slot remaps (camera cut / teardown) without
+/// prematurely dropping live `PublishedTwin` GPU resources.
 pub(crate) fn clear_all_twin_slot_remaps() {
     if !TWIN_REMAP_ACTIVE.load(Acquire) {
         return;
     }
-    let mut map = TWIN_SLOT_REMAP.write().unwrap_or_else(|e| e.into_inner());
-    map.clear();
-    TWIN_REMAP_ACTIVE.store(false, Release);
+    let mut reg = TWIN_REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+    reg.slot_map.clear();
+    reg.sync_active_flag();
 }
 
 #[inline(always)]
@@ -3940,9 +4207,10 @@ pub(crate) fn remap_twin_slot(index: u32) -> u32 {
 #[cold]
 #[inline(never)]
 fn remap_twin_slot_slow(index: u32) -> u32 {
-    TWIN_SLOT_REMAP
+    TWIN_REGISTRY
         .read()
         .unwrap_or_else(|e| e.into_inner())
+        .slot_map
         .get(&index)
         .copied()
         .unwrap_or(index)
@@ -7812,6 +8080,9 @@ mod ranged_tests {
 
     #[test]
     fn twin_slot_remap_hook_zero_cost_when_empty_and_restores_cleanly() {
+        let _guard = TWIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = super::retire_all_twin_remaps_after_fence(0);
+        let _ = super::drain_all_retired_twin_remaps_after_idle();
         super::clear_all_twin_slot_remaps();
         assert!(!super::TWIN_REMAP_ACTIVE.load(super::Acquire));
         assert_eq!(super::remap_twin_slot(42), 42);
@@ -7833,6 +8104,198 @@ mod ranged_tests {
 
         super::clear_all_twin_slot_remaps();
         assert_eq!(super::remap_twin_slot(44), 44);
+        assert!(!super::TWIN_REMAP_ACTIVE.load(super::Acquire));
+    }
+
+    static TWIN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn twin_plan_registry_enforces_caps_plane0_late_and_off_lock_published_drop() {
+        use larp_rendergraph::overlap::{
+            RAYS_READER_ID, TWIN_MAX_COUNT, TWIN_MAX_SINGLE_BYTES, TWIN_ROOM_BYTES,
+            TwinRejectReason, TwinSpec,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+        let _guard = TWIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = super::retire_all_twin_remaps_after_fence(0);
+        let _ = super::drain_all_retired_twin_remaps_after_idle();
+
+        struct DropProbe {
+            dropped: Arc<AtomicBool>,
+            saw_lock_free: Arc<AtomicBool>,
+        }
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.saw_lock_free
+                    .store(super::TWIN_REGISTRY.try_write().is_ok(), Relaxed);
+                self.dropped.store(true, Relaxed);
+            }
+        }
+        let mk_probe = || {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let saw_lock_free = Arc::new(AtomicBool::new(false));
+            (DropProbe { dropped: dropped.clone(), saw_lock_free: saw_lock_free.clone() }, dropped, saw_lock_free)
+        };
+        let depth_spec = |tex_id: u64, bytes: u64, prog: u64| TwinSpec {
+            tex_id,
+            byte_size: bytes,
+            width: 1280,
+            height: 720,
+            depth_or_array: 1,
+            mip_levels: 1,
+            sample_count: 1,
+            is_buffer: false,
+            is_depth: true,
+            total_planes: 2,
+            late: false,
+            reader_program: prog,
+        };
+
+        // WIDE > 16 MiB rejected and rejected payload dropped strictly off-lock.
+        let (p_rej, d_rej, f_rej) = mk_probe();
+        assert_eq!(
+            super::register_twin_remap_with_payload(
+                depth_spec(1, TWIN_MAX_SINGLE_BYTES + 1, RAYS_READER_ID),
+                &[10],
+                500,
+                p_rej
+            )
+            .err(),
+            Some(TwinRejectReason::ExceedsSingleSizeCap)
+        );
+        assert!(d_rej.load(Relaxed) && f_rej.load(Relaxed));
+
+        // late=true non-1x1x1x1 rejected; 1x1x1x1 mip1 accepted.
+        let (p_late_bad, d_late_bad, f_late_bad) = mk_probe();
+        let bad_late = TwinSpec {
+            width: 2,
+            height: 1,
+            depth_or_array: 1,
+            mip_levels: 1,
+            late: true,
+            is_depth: false,
+            total_planes: 1,
+            ..depth_spec(2, 256, 0x77)
+        };
+        assert_eq!(
+            super::register_twin_remap_with_payload(bad_late, &[11], 501, p_late_bad).err(),
+            Some(TwinRejectReason::LateNotSingleTexel)
+        );
+        assert!(d_late_bad.load(Relaxed) && f_late_bad.load(Relaxed));
+
+        let (p_late_ok, d_late_ok, f_late_ok) = mk_probe();
+        let ok_late = TwinSpec { width: 1, ..bad_late };
+        let (late_entry, late_pub) =
+            super::register_twin_remap_with_payload(ok_late, &[12], 502, p_late_ok).unwrap();
+        assert!(late_entry.late);
+        assert_eq!(super::remap_twin_slot(12), 502);
+        drop(late_pub);
+        assert!(d_late_ok.load(Relaxed) && f_late_ok.load(Relaxed));
+        assert_eq!(super::remap_twin_slot(12), 12);
+
+        // RAYS-exclusive depth target copies plane0 only; adding another reader widens planes.
+        let (p_ray, d_ray, f_ray) = mk_probe();
+        let (e_ray, pub_ray) =
+            super::register_twin_remap_with_payload(depth_spec(10, 4 << 20, RAYS_READER_ID), &[20], 600, p_ray)
+                .unwrap();
+        assert!(e_ray.rays_exclusive && e_ray.depth_plane0_only && e_ray.planes_to_copy == 1);
+        let (p_extra, d_extra, f_extra) = mk_probe();
+        let (e_wide, pub_wide) =
+            super::register_twin_remap_with_payload(depth_spec(10, 4 << 20, 0x999), &[21], 600, p_extra)
+                .unwrap();
+        assert!(!e_wide.rays_exclusive && !e_wide.depth_plane0_only && e_wide.planes_to_copy == 2);
+        assert!(d_extra.load(Relaxed) && f_extra.load(Relaxed));
+        assert!(!d_ray.load(Relaxed)); // original live GPU payload kept intact!
+        assert_eq!(super::remap_twin_slot(20), 600);
+        assert_eq!(super::remap_twin_slot(21), 600);
+        // Stale gen handle is a safe no-op; current handle unpublishes & drops off-lock.
+        drop(pub_ray);
+        assert!(!d_ray.load(Relaxed));
+        assert_eq!(super::remap_twin_slot(20), 600);
+        drop(pub_wide);
+        assert!(d_ray.load(Relaxed) && f_ray.load(Relaxed));
+        assert_eq!(super::remap_twin_slot(20), 20);
+        assert_eq!(super::remap_twin_slot(21), 21);
+
+        // ROOM = 128 MiB cap (8 x 16 MiB fits, 9th rejected).
+        let mut pubs = Vec::new();
+        for i in 0..(TWIN_ROOM_BYTES / TWIN_MAX_SINGLE_BYTES) {
+            let (p, _, _) = mk_probe();
+            let (_, h) = super::register_twin_remap_with_payload(
+                depth_spec(100 + i, TWIN_MAX_SINGLE_BYTES, RAYS_READER_ID),
+                &[100 + i as u32],
+                700 + i as u32,
+                p,
+            )
+            .unwrap();
+            pubs.push(h);
+        }
+        let (p_room, d_room, f_room) = mk_probe();
+        assert_eq!(
+            super::register_twin_remap_with_payload(
+                depth_spec(200, 4096, RAYS_READER_ID),
+                &[200],
+                800,
+                p_room
+            )
+            .err(),
+            Some(TwinRejectReason::ExceedsRoomBudget)
+        );
+        assert!(d_room.load(Relaxed) && f_room.load(Relaxed));
+        drop(pubs);
+
+        // MANY = 16 count cap + fence-gated off-lock retirement.
+        let mut pubs16 = Vec::new();
+        let mut dropped16 = Vec::new();
+        let mut lock_free16 = Vec::new();
+        for i in 0..TWIN_MAX_COUNT as u64 {
+            let (p, d, f) = mk_probe();
+            let (_, h) = super::register_twin_remap_with_payload(
+                depth_spec(300 + i, 4096, RAYS_READER_ID),
+                &[300 + i as u32],
+                900 + i as u32,
+                p,
+            )
+            .unwrap();
+            pubs16.push(h);
+            dropped16.push(d);
+            lock_free16.push(f);
+        }
+        let (p_cnt, d_cnt, f_cnt) = mk_probe();
+        assert_eq!(
+            super::register_twin_remap_with_payload(
+                depth_spec(400, 4096, RAYS_READER_ID),
+                &[400],
+                950,
+                p_cnt
+            )
+            .err(),
+            Some(TwinRejectReason::ExceedsCountCap)
+        );
+        assert!(d_cnt.load(Relaxed) && f_cnt.load(Relaxed));
+
+        // Direct cap guard ignores a 17th distinct target slot.
+        super::set_twin_slot_remap(500, 999);
+        assert_eq!(super::remap_twin_slot(500), 500);
+
+        // Retire tex 300 at fence 42: unpublishes immediately, waits for drain_retired_twin_remaps(42).
+        assert!(super::retire_twin_remap_after_fence(300, 42).is_some());
+        assert_eq!(super::remap_twin_slot(300), 300);
+        assert!(!dropped16[0].load(Relaxed));
+        assert_eq!(super::drain_retired_twin_remaps(41), 0);
+        assert!(!dropped16[0].load(Relaxed));
+        assert_eq!(super::drain_retired_twin_remaps(42), 1);
+        assert!(dropped16[0].load(Relaxed) && lock_free16[0].load(Relaxed));
+
+        // Retire remaining 15 behind fence 99 and drain after idle off-lock.
+        assert_eq!(super::retire_all_twin_remaps_after_fence(99), TWIN_MAX_COUNT - 1);
+        drop(pubs16);
+        assert_eq!(super::drain_all_retired_twin_remaps_after_idle(), TWIN_MAX_COUNT - 1);
+        for i in 0..TWIN_MAX_COUNT {
+            assert!(dropped16[i].load(Relaxed) && lock_free16[i].load(Relaxed));
+        }
         assert!(!super::TWIN_REMAP_ACTIVE.load(super::Acquire));
     }
 }

@@ -1820,6 +1820,7 @@ pub struct CrossFrameSplitter {
     in_tail: bool,
     tail_routed_any: bool,
     rr_compute_routed: bool,
+    tail_rejoined: bool,
     tail_in_flight: bool,
     last_end_fence: u64,
     active_rr_fence: u64,
@@ -1834,6 +1835,7 @@ impl CrossFrameSplitter {
             in_tail: false,
             tail_routed_any: false,
             rr_compute_routed: false,
+            tail_rejoined: false,
             tail_in_flight: false,
             last_end_fence: 0,
             active_rr_fence: 0,
@@ -1947,7 +1949,14 @@ impl CrossFrameSplitter {
         }
 
         // Phase 1: Start Frame N's overlapped tail at the Ray Reconstruction compute pass.
-        if !self.in_tail && desc.is_rr_compute && !desc.has_rt_boundary && !desc.is_unsaid {
+        // Require `desc.is_compute` (matching `SplitBatchPartition::plan`) so a `DIRECT`
+        // command list can never be routed onto `SplitQueueRoute::RrCompute` (D3D12 `WRONG_TYPE`).
+        if !self.in_tail
+            && desc.is_compute
+            && desc.is_rr_compute
+            && !desc.has_rt_boundary
+            && !desc.is_unsaid
+        {
             // Drain any unwaited Frame N-1 tail before opening Frame N's tail.
             if self.tail_in_flight && self.last_end_fence != 0 && !self.engine_waited_tail {
                 plan.wait_tail_fence = Some(self.last_end_fence);
@@ -1997,6 +2006,7 @@ impl CrossFrameSplitter {
             self.in_tail = true;
             self.tail_routed_any = true;
             self.rr_compute_routed = true;
+            self.tail_rejoined = false;
             self.tail_waited_rr_fence = 0;
 
             plan.route = SplitQueueRoute::RrCompute;
@@ -2008,7 +2018,8 @@ impl CrossFrameSplitter {
         // Phase 2: Inside Frame N's active tail (post-RR post-FX / UI / plain copies).
         if self.in_tail {
             // Hoist pure non-conflicting copy lists ahead of the tail onto EngineGraphics.
-            if !is_compute_queue
+            if !self.tail_rejoined
+                && !is_compute_queue
                 && !desc.is_postfx_or_ui_tail
                 && !desc.has_rt_boundary
                 && ledger.leaves_alone(&desc.touch)
@@ -2042,8 +2053,13 @@ impl CrossFrameSplitter {
             }
 
             // Lists with RT boundaries or CPU write-backs serialize cleanly on EngineGraphics
-            // after waiting for the RR compute fence; pure post-FX/UI lists run on TailGraphics.
-            if desc.has_rt_boundary || desc.has_cpu_readback {
+            // after waiting for the RR compute fence and latch `tail_rejoined` so later
+            // lists stay on EngineGraphics instead of ping-ponging back to TailGraphics.
+            if self.tail_rejoined || desc.has_rt_boundary || desc.has_cpu_readback {
+                if !self.tail_rejoined {
+                    self.tail_rejoined = true;
+                    counters.ends_serialized = counters.ends_serialized.saturating_add(1);
+                }
                 if self.active_rr_fence > self.tail_waited_rr_fence {
                     plan.wait_rr_done_fence = Some(self.active_rr_fence);
                     self.tail_waited_rr_fence = self.active_rr_fence;
@@ -2105,6 +2121,18 @@ impl CrossFrameSplitter {
                 plan.decision = Some(decision);
             }
 
+            if desc.exposure_write_va != 0 {
+                let wp = exposure.plan_write(desc.exposure_write_va, false, rr_steady_frames);
+                if matches!(wp, ExposureWritePlan::RedirectToOwned { .. }) {
+                    desc.touch.clear_deferred_exposure_va(desc.exposure_write_va);
+                    desc.touch.wrote_exposure = false;
+                    counters.exposure_deferred = counters.exposure_deferred.saturating_add(1);
+                } else if matches!(wp, ExposureWritePlan::WriteDirect { bypassed_due_to_cut_or_warmup: true, .. }) {
+                    counters.exposure_cut_bypasses = counters.exposure_cut_bypasses.saturating_add(1);
+                }
+                plan.exposure_write_plan = Some(wp);
+            }
+
             ledger.record_post_end_write(&desc.touch);
             plan.route = if is_compute_queue {
                 SplitQueueRoute::RrCompute
@@ -2149,6 +2177,7 @@ impl CrossFrameSplitter {
             self.in_tail = false;
             self.tail_routed_any = false;
             self.rr_compute_routed = false;
+            self.tail_rejoined = false;
             return TailFinalizeResult {
                 overlapped: false,
                 tail_fence: 0,
@@ -2162,6 +2191,7 @@ impl CrossFrameSplitter {
         self.in_tail = false;
         self.tail_routed_any = false;
         self.rr_compute_routed = false;
+        self.tail_rejoined = false;
         self.tail_in_flight = true;
         self.last_end_fence = tail_fence;
         self.engine_waited_tail = false;
@@ -2194,6 +2224,7 @@ impl CrossFrameSplitter {
         self.in_tail = false;
         self.tail_routed_any = false;
         self.rr_compute_routed = false;
+        self.tail_rejoined = false;
         self.tail_in_flight = false;
         self.engine_waited_tail = true;
         self.compute_waited_tail = true;
@@ -2218,6 +2249,7 @@ impl CrossFrameSplitter {
         self.in_tail = false;
         self.tail_routed_any = false;
         self.rr_compute_routed = false;
+        self.tail_rejoined = false;
         self.tail_in_flight = false;
         self.engine_waited_tail = true;
         self.compute_waited_tail = true;
@@ -2932,5 +2964,106 @@ mod tests {
         assert_eq!(exp_copy, Some(ExposureCopyPlan { dest_slot: 1, dest_va: 0x1000, bytes: 16 }));
         assert!(!splitter.tail_in_flight());
         assert!(!exposure.is_pending());
+    }
+
+    #[test]
+    fn cross_frame_splitter_rejects_direct_rr_from_compute_and_latches_mid_tail_rejoin() {
+        let mut splitter = CrossFrameSplitter::new();
+        let mut ledger = EndLedger::new();
+        let mut twins = TwinPlan::new();
+        let mut exposure = ExposureDefer::new();
+        let mut counters = OverlapCounters::default();
+
+        // A DIRECT command list flagged `is_rr_compute` must NEVER route to `RrCompute`.
+        let mut direct_rr = SubmitListDesc {
+            is_compute: false,
+            is_rr_compute: true,
+            ..Default::default()
+        };
+        let p0 = splitter.plan_submit(
+            true,
+            true,
+            false,
+            RR_STEADY_WARMUP_FRAMES,
+            false,
+            0,
+            &mut direct_rr,
+            &mut ledger,
+            &mut twins,
+            &mut exposure,
+            &mut counters,
+        );
+        assert_eq!(p0.route, SplitQueueRoute::EngineGraphics);
+        assert!(!p0.fork_gfx_to_rr);
+        assert!(!splitter.in_tail());
+
+        // Start a genuine COMPUTE RR tail, then inject a mid-tail RT boundary:
+        // must rejoin EngineGraphics after waiting on RR fence and stay there.
+        let mut cmp_rr = SubmitListDesc {
+            is_compute: true,
+            is_rr_compute: true,
+            ..Default::default()
+        };
+        let p1 = splitter.plan_submit(
+            true,
+            true,
+            true,
+            RR_STEADY_WARMUP_FRAMES,
+            false,
+            0,
+            &mut cmp_rr,
+            &mut ledger,
+            &mut twins,
+            &mut exposure,
+            &mut counters,
+        );
+        assert_eq!(p1.route, SplitQueueRoute::RrCompute);
+        splitter.record_rr_fence(25);
+
+        let mut rt_mid = SubmitListDesc {
+            has_rt_boundary: true,
+            ..Default::default()
+        };
+        let p2 = splitter.plan_submit(
+            true,
+            true,
+            false,
+            RR_STEADY_WARMUP_FRAMES,
+            false,
+            0,
+            &mut rt_mid,
+            &mut ledger,
+            &mut twins,
+            &mut exposure,
+            &mut counters,
+        );
+        assert_eq!(p2.route, SplitQueueRoute::EngineGraphics);
+        assert_eq!(p2.wait_rr_done_fence, Some(25));
+        assert_eq!(counters.ends_serialized, 1);
+
+        // Following post-FX list must NOT jump back onto TailGraphics.
+        let mut post_after_rt = SubmitListDesc {
+            is_postfx_or_ui_tail: true,
+            ..Default::default()
+        };
+        let p3 = splitter.plan_submit(
+            true,
+            true,
+            false,
+            RR_STEADY_WARMUP_FRAMES,
+            false,
+            0,
+            &mut post_after_rt,
+            &mut ledger,
+            &mut twins,
+            &mut exposure,
+            &mut counters,
+        );
+        assert_eq!(p3.route, SplitQueueRoute::EngineGraphics);
+        assert!(!p3.hoist_copy_ahead);
+        assert_eq!(counters.ends_serialized, 1);
+
+        let fin = splitter.finalize_tail(88, &[], &mut ledger, &mut counters);
+        assert!(!fin.is_apart);
     }
 }
