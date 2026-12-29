@@ -4768,42 +4768,6 @@ pub(crate) const fn pass_gather_prepass_hoist_allowed(
     !pass_has_drawn || (scoped_hazard_on && prepass_pending)
 }
 
-fn parse_mdei_scoped_hazard(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-    })
-}
-
-/// Kill-switch (`LARP_MDEI_SCOPED_HAZARD`, default ON; `=0` reverts to blanket
-/// `pass_has_drawn` rejection).
-#[inline(always)]
-pub(crate) fn mdei_scoped_hazard_enabled() -> bool {
-    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    let s = STATE.load(Relaxed);
-    if s != 0 {
-        return s == 2;
-    }
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on = *ON.get_or_init(|| {
-            let on = parse_mdei_scoped_hazard(
-                std::env::var("LARP_MDEI_SCOPED_HAZARD").ok().as_deref(),
-            );
-            tracing::info!(
-                on,
-                "indirect: resource-scoped MDEI hazard hoisting (LARP_MDEI_SCOPED_HAZARD, FN2-GFX.2)"
-            );
-            on
-        });
-        STATE.store(if on { 2 } else { 1 }, Relaxed);
-        on
-    }
-    init()
-}
-
 /// Byte-range UAV/buffer write emitted by an earlier draw inside the same render pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ScopedBufferWrite {
@@ -6700,8 +6664,6 @@ mod tests {
             batch.hoist_prepass_over_dag(desc, Some(0x4000), &disjoint_writes, false),
             Err(PassGatherReject::MidPassWrite)
         );
-        assert!(!parse_mdei_scoped_hazard(Some("0")));
-        assert!(parse_mdei_scoped_hazard(None));
 
         // Scoped hazard ON rescues the run past disjoint UAV & disjoint byte range!
         let before = mdei_resource_scoped_saved();

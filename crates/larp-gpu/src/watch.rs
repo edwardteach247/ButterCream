@@ -3939,28 +3939,14 @@ fn open_blocks_slice(to_open: &[usize]) {
 }
 
 /// Maximum blocks (64 KiB each) passed to a single `VirtualProtect` call
-/// (`LARP_VP_CHUNK_KB`, default 256 KiB = 4 blocks; `0` disables chunking).
+/// (settled at 256 KiB = 4 blocks; retired `LARP_VP_CHUNK_KB`).
 /// Keeps individual calls below Windows 11 24H2's large-range TLB-shootdown cliff.
-#[inline]
-fn vp_chunk_blocks() -> usize {
-    static BLOCKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *BLOCKS.get_or_init(|| {
-        let kb = std::env::var("LARP_VP_CHUNK_KB")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(256);
-        if kb == 0 {
-            usize::MAX
-        } else {
-            ((kb * 1024) / BLOCK).max(1)
-        }
-    })
-}
+const VP_CHUNK_BLOCKS: usize = (256 * 1024) / BLOCK;
 
-/// Sets blocks `[from, to)`'s protection in `<= vp_chunk_blocks()` chunks; true if every chunk succeeded.
+/// Sets blocks `[from, to)`'s protection in `<= VP_CHUNK_BLOCKS` chunks; true if every chunk succeeded.
 fn set_blocks(from: usize, to: usize, protection: u32) -> bool {
     use windows_sys::Win32::System::Memory::VirtualProtect;
-    let chunk = vp_chunk_blocks();
+    let chunk = VP_CHUNK_BLOCKS;
     let mut cur = from;
     while cur < to {
         let end = cur.saturating_add(chunk).min(to);

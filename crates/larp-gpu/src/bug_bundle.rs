@@ -330,6 +330,8 @@ impl Arm {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn wait_for_shot(arm: &Arm, request: u64, rx: &Receiver<Shot>, patience: Duration) -> Shot {
     if let Ok(shot) = rx.recv_timeout(patience) {
         return shot;
@@ -348,6 +350,8 @@ struct Picture {
     png: Vec<u8>,
 }
 
+#[cold]
+#[inline(never)]
 fn picture(shot: Shot) -> Result<Picture, String> {
     let Shot::Frame { buffer, footprint } = shot else {
         let Shot::Missing(why) = shot else { unreachable!() };
@@ -357,6 +361,8 @@ fn picture(shot: Shot) -> Result<Picture, String> {
     Ok(Picture { size, from, png })
 }
 
+#[cold]
+#[inline(never)]
 fn make(request: u64, rx: &Receiver<Shot>) -> BundleNotice {
     let shot = picture(wait_for_shot(&ARM, request, rx, WATCHDOG));
     let when = SystemTime::now()
@@ -395,6 +401,8 @@ fn make(request: u64, rx: &Receiver<Shot>) -> BundleNotice {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn build_zip(
     when: u64,
     shot: &Result<Picture, String>,
@@ -424,6 +432,8 @@ fn build_zip(
     zip.finish(when)
 }
 
+#[cold]
+#[inline(never)]
 fn collect_files(zip: &mut Zip, places: &Places, scrub: &Scrub, look: &Look) {
     let mut seen_logs: Vec<PathBuf> = Vec::new();
     for (entry_name, candidates) in places.logs(look) {
@@ -494,6 +504,8 @@ fn collect_files(zip: &mut Zip, places: &Places, scrub: &Scrub, look: &Look) {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn fitted_summary(zip: &Zip, vars: usize, build: impl Fn(usize) -> String) -> Entry {
     let mut kept = vars;
     loop {
@@ -511,6 +523,8 @@ fn fitted_summary(zip: &Zip, vars: usize, build: impl Fn(usize) -> String) -> En
     }
 }
 
+#[cold]
+#[inline(never)]
 fn summary(
     when: u64,
     shot: &Result<Picture, String>,
@@ -1586,6 +1600,8 @@ fn publish(tmp: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::rename(tmp, dst)
 }
 
+#[cold]
+#[inline(never)]
 fn write_atomic(dir: &Path, secs: u64, bytes: &[u8], look: &Look) -> std::io::Result<PathBuf> {
     larp_core::ensure_outside_repo(dir).map_err(std::io::Error::other)?;
     make_plain_dir(dir, look)?;

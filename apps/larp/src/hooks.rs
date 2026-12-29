@@ -5690,13 +5690,13 @@ pub fn vtable_guard(blake3_hex: &str, base: usize, image_size: usize) {
 }
 
 /// Keeps the quarter-size scene copy bound for underwater glass pass type `0xB`
-/// (`W14A-15`, `46-ravana` `ad9fa16d`, GPL-3.0-or-later). Opt out: `LARP_GLASS_UNDER_WATER=0`.
+/// (`W14A-15`, `46-ravana` `ad9fa16d`, GPL-3.0-or-later; settled default-ON, retired `LARP_GLASS_UNDER_WATER`).
 pub fn underwater_glass(blake3_hex: &str, base: usize) {
     const TEST: usize = 0x20_5046;
     const TEST_CODE: [u8; 8] = [0x89, 0xF0, 0x83, 0xC8, 0x20, 0x83, 0xF8, 0x2B];
     const JUMP_CODE: [u8; 6] = [0x0F, 0x84, 0xEA, 0x02, 0x00, 0x00];
     const FLAG_READ: [u8; 8] = [0x8D, 0x46, 0xF5, 0x24, 0xDF, 0x40, 0x08, 0xF8];
-    if blake3_hex != RETAIL_BUILD || !env_on_unless_zero("LARP_GLASS_UNDER_WATER") {
+    if blake3_hex != RETAIL_BUILD {
         return;
     }
     // SAFETY: verified retail 1.0.2.1 image mapped at `base`.
@@ -5715,7 +5715,7 @@ pub fn underwater_glass(blake3_hex: &str, base: usize) {
     match unsafe { larp_loader::patch(base + TEST, &TEST_CODE, &FLAG_READ) } {
         Ok(()) => tracing::info!(
             site = format_args!("{TEST:#x}"),
-            "hook: underwater glass keeps scene copy bound (LARP_GLASS_UNDER_WATER=0 disables)"
+            "hook: underwater glass keeps scene copy bound"
         ),
         Err(e) => tracing::warn!(error = %e, "hook: underwater glass patch failed"),
     }
@@ -5723,7 +5723,7 @@ pub fn underwater_glass(blake3_hex: &str, base: usize) {
 
 /// Preserves auto-exposure reset counter `+0x7659800` around the phone modifier
 /// (`0x89FC4A95`) so opening/closing the phone keeps easing exposure (`W14A-15`,
-/// `46-ravana` `487e20d1`, GPL-3.0-or-later). Opt out: `LARP_PHONE_EXPOSURE=0`.
+/// `46-ravana` `487e20d1`, GPL-3.0-or-later; settled default-ON, retired `LARP_PHONE_EXPOSURE`).
 pub fn phone_exposure(blake3_hex: &str, base: usize) {
     const SET: usize = 0x3C2_3680;
     const SET_CODE: [u8; 48] = [
@@ -5790,7 +5790,7 @@ pub fn phone_exposure(blake3_hex: &str, base: usize) {
         ans
     }
 
-    if blake3_hex != RETAIL_BUILD || !env_on_unless_zero("LARP_PHONE_EXPOSURE") {
+    if blake3_hex != RETAIL_BUILD {
         return;
     }
     let sites: [(usize, &[u8]); 5] = [
@@ -5832,7 +5832,7 @@ pub fn phone_exposure(blake3_hex: &str, base: usize) {
         tracing::warn!(error = %e, "hook: phone exposure CLEAR detour failed");
         return;
     }
-    tracing::info!("hook: phone modifier keeps auto-exposure easing (LARP_PHONE_EXPOSURE=0 disables)");
+    tracing::info!("hook: phone modifier keeps auto-exposure easing");
 }
 
 /// Delays saved settings pending-apply (`+0xCAB420`/`+0xCAB468`/`+0x2246720`)

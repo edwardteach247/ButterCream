@@ -627,20 +627,12 @@ fn frame_ms(role: Role) -> f32 {
 /// Baked-in strength and radius (in metres) of the creases' shade.
 const AMBIENT_SHADE: [f32; 2] = [1.0, 0.6];
 
-fn parse_chroma_scrub(raw: Option<&str>) -> bool {
-    raw.map(str::trim) != Some("0")
-}
-
-/// Red probe-garbage scrub (default on; `LARP_AMBIENT_RED_SCRUB=0` disables):
+/// Red probe-garbage scrub (settled default-ON, retired `LARP_AMBIENT_RED_SCRUB`):
 /// drops probe light that is almost only red (red above four times green and
 /// blue), which the other rules let through and the night exposure turns into
 /// red specks on foliage with RT off. Warm lamps (sodium, tungsten) keep
 /// their green and pass.
-fn red_scrub() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_chroma_scrub(std::env::var("LARP_AMBIENT_RED_SCRUB").ok().as_deref()))
-}
-
+///
 /// The scrub word the shaders read: bit 0 the chroma scrub (always on), bit 1
 /// the red one (reflections), bit 2 the red one on bounce light too: always for
 /// the light of transparent surfaces (`glass`, the Alpha role: frosted glass
@@ -649,9 +641,8 @@ fn red_scrub() -> bool {
 /// stencil): indoors the lamps' warm bounce on solid surfaces is kept, as
 /// dropping it left doors, beds and frames cold and frosty.
 fn scrub_bits(glass: bool) -> u32 {
-    let red = red_scrub();
-    let bounce = red && (glass || indoor_weight(0.9, 0.6) <= 0.0);
-    scrub_word(true, red, bounce)
+    let bounce = glass || indoor_weight(0.9, 0.6) <= 0.0;
+    scrub_word(true, true, bounce)
 }
 
 fn scrub_word(chroma: bool, red: bool, red_bounce: bool) -> u32 {
@@ -2151,17 +2142,6 @@ static GATHERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// run on the current frame.
 static GATHERED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
-fn parse_bound(set: Option<&str>) -> bool {
-    set.map(str::trim) != Some("0")
-}
-
-/// Enables the reflections fallback when a miss dispatch has no scene depth
-/// (default on; `LARP_AMBIENT_SPECULAR_BOUND=0` disables).
-fn bound_asked() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_bound(std::env::var("LARP_AMBIENT_SPECULAR_BOUND").ok().as_deref()))
-}
-
 /// What the passes read and write, as views in the heap the list has set.
 pub(crate) struct Views {
     /// The image the title's program just wrote.
@@ -2269,7 +2249,7 @@ pub(crate) fn note_miss(note: MissNote) {
          {} frames, {} dispatches of CS_RayMiss followed (surfaces: {}), each by an estimate along \
          the reflected direction put in right after it (before CS_ResolveScreenSpace); {} of water or the alpha layer \
          and {} before a frame's light was kept left as the title had them; {} without depth \
-         given room ambient instead (LARP_AMBIENT_SPECULAR_BOUND=0 disables: now {})",
+         given room ambient instead",
         now.duration_since(since).as_secs_f32(),
         s.frames.swap(0, Relaxed),
         s.ran.swap(0, Relaxed),
@@ -2277,7 +2257,6 @@ pub(crate) fn note_miss(note: MissNote) {
         s.water.swap(0, Relaxed),
         s.not_ready.swap(0, Relaxed),
         s.bound.swap(0, Relaxed),
-        if bound_asked() { "on" } else { "off" },
     );
 }
 
@@ -2378,7 +2357,7 @@ fn role_decision_with_outdoor(
 }
 
 /// Reflections fallback after a miss dispatch that bound the reflection output
-/// image without a usable scene depth (default on; `LARP_AMBIENT_SPECULAR_BOUND=0` disables).
+/// image without a usable scene depth (settled default-ON, retired `LARP_AMBIENT_SPECULAR_BOUND`).
 pub(crate) fn without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE, size: [u32; 2]) -> bool {
     use std::sync::atomic::Ordering;
     if crate::rt::active() {
@@ -2387,7 +2366,7 @@ pub(crate) fn without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE,
     let Some(Specular { share, sky }) = specular() else {
         return false;
     };
-    if !bound_asked() || !KEPT.load(Ordering::Relaxed) {
+    if !KEPT.load(Ordering::Relaxed) {
         return false;
     }
     let enabled = outdoor_parity();
@@ -2422,7 +2401,7 @@ pub(crate) fn without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE,
             size = ?size,
             share,
             sky,
-            "a stand-in for reflections without the scene's depth (LARP_AMBIENT_SPECULAR_BOUND=0 disables)"
+            "a stand-in for reflections without the scene's depth"
         );
     });
     list.keep(&pass.cells);
@@ -3628,29 +3607,11 @@ mod tests {
     }
 
     #[test]
-    fn bound_fallback_defaults_on_with_zero_kill_switch() {
-        assert!(parse_bound(None));
-        assert!(parse_bound(Some("")));
-        assert!(parse_bound(Some("1")));
-        assert!(!parse_bound(Some("0")));
-        assert!(!parse_bound(Some(" 0 ")));
-    }
-
-    #[test]
     fn red_scrub_word_bits() {
         assert_eq!(scrub_word(true, false, true), 0b001);
         assert_eq!(scrub_word(true, true, false), 0b011);
         assert_eq!(scrub_word(true, true, true), 0b111);
         assert_eq!(scrub_word(false, true, true), 0b110);
-    }
-
-    #[test]
-    fn chroma_scrub_default_on_with_zero_kill_switch() {
-        assert!(parse_chroma_scrub(None));
-        assert!(parse_chroma_scrub(Some("")));
-        assert!(parse_chroma_scrub(Some("1")));
-        assert!(!parse_chroma_scrub(Some("0")));
-        assert!(!parse_chroma_scrub(Some(" 0 ")));
     }
 
     #[test]

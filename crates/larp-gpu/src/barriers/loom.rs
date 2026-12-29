@@ -1276,7 +1276,7 @@ impl Pending {
             super::deep::subsume(&mut self.globals);
         }
         if !self.is_empty() {
-            if super::graph::on() && super::graph::rg_cross_list_on() {
+            if super::graph::on() {
                 super::graph::handoff_inline_textures(
                     is_compute,
                     &self.globals,

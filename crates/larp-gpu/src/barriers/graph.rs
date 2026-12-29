@@ -324,33 +324,6 @@ pub(super) fn render_graph_split_on() -> bool {
     on
 }
 
-/// Whether `LARP_RG_CROSS_LIST` is enabled (default ON; `0`/`off`/`false`/`no`
-/// disables cross-batch/cross-list `CrossListResourceState` persistence for A/B).
-#[inline(always)]
-pub(super) fn rg_cross_list_on() -> bool {
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    let s = STATE.load(Relaxed);
-    if s != 0 {
-        return s == 2;
-    }
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| {
-            let on = parse_env_default_on(std::env::var("LARP_RG_CROSS_LIST").ok().as_deref());
-            tracing::info!(
-                on,
-                "barriers: persistent cross-list resource state narrowing (LARP_RG_CROSS_LIST, V7-E2)"
-            );
-            on
-        })
-    }
-    let on = init();
-    STATE.store(if on { 2 } else { 1 }, Relaxed);
-    on
-}
-
 /// Whether `LARP_RG_ASYNC_OVERLAP` is enabled (default ON with `=0`/`off`/`false`/`no`
 /// burn-in kill-switch; also honors `LARP_ASYNC_COMPUTE=0` as a global kill-switch).
 /// Enables dependency-driven async-compute overlap window classification & pass
@@ -2289,7 +2262,7 @@ pub(super) fn handoff_inline_textures(
         | ACCESS_COPY_DEST
         | ACCESS_RESOLVE_DEST;
 
-    if !on() || !rg_cross_list_on() || (globals.is_empty() && textures.is_empty()) {
+    if !on() || (globals.is_empty() && textures.is_empty()) {
         return;
     }
     if textures.is_empty() {
@@ -2730,13 +2703,6 @@ impl CrossListResourceState {
         (frame == 0 || rec_frame + 1 >= frame).then_some(span).flatten()
     }
 
-    /// Clears tracked handoff state (e.g. after a global `FULL` barrier, queue switch,
-    /// or when `LARP_RG_CROSS_LIST=0`).
-    pub(crate) fn clear_entries(&mut self) {
-        self.entries.clear();
-        self.generation = self.generation.wrapping_add(1).max(1);
-    }
-
     /// Narrows cold `SYNC_ALL` `sync[0]` on textures inside the same frame/queue when
     /// prior state matches exact `(layout, access)` (or concrete single-purpose write
     /// layout with `ACCESS_COMMON`), `prev.access_after` is an exclusive single-producer
@@ -3099,19 +3065,14 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
                 == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
         let frame = crate::frame::current();
         let (hoisted, blocked, cross_narrowed, planned_passes) = {
-            let cross_on = rg_cross_list_on();
             let epoch = CROSS_LIST_EPOCH.load(Acquire);
             let mut guard = CROSS_LIST_STATE.lock().unwrap_or_else(|e| e.into_inner());
             let xstate = guard.get_or_insert_with(CrossListResourceState::default);
             // V7-E2: persist exact per-resource state across `record_batches()` calls
-            // within the same frame/queue when `LARP_RG_CROSS_LIST` is enabled, invalidating
-            // cleanly on frame advance, queue switch, epoch bump, resource destroy/recreate,
-            // or explicit global `SYNC_ALL`.
-            if cross_on {
-                xstate.sync_epoch(epoch);
-            } else {
-                xstate.clear_entries();
-            }
+            // within the same frame/queue (settled default-ON; retired `LARP_RG_CROSS_LIST`),
+            // invalidating cleanly on frame advance, queue switch, epoch bump, resource
+            // destroy/recreate, or explicit global `SYNC_ALL`.
+            xstate.sync_epoch(epoch);
             let mut narrow_sum = 0u64;
             for m in &mut rs.merged[..rs.merged_len] {
                 narrow_sum += xstate.handoff_batch(

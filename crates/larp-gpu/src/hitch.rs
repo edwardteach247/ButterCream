@@ -127,40 +127,53 @@ struct Config {
 static CFG: OnceLock<Config> = OnceLock::new();
 static ENABLED_CACHE: AtomicU64 = AtomicU64::new(u64::MAX);
 
+#[cold]
+#[inline(never)]
 fn env_u64(name: &str) -> Option<u64> {
     std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok())
 }
 
+#[cold]
+#[inline(never)]
+fn init_config() -> Config {
+    let hitch_ms = env_u64("LARP_HITCH_MS").unwrap_or(0);
+    let slow_ms = env_u64("LARP_SLOW_CALL_MS").unwrap_or_else(|| {
+        if hitch_ms > 0 { (hitch_ms / 2).max(15) } else { 0 }
+    });
+    let slow_submit_ms = env_u64("LARP_SLOW_SUBMIT_MS").unwrap_or_else(|| {
+        if hitch_ms > 0 { 15 } else { 0 }
+    });
+    let mid_ms = env_u64("LARP_MID_HITCH_MS").unwrap_or_else(|| {
+        if hitch_ms > 0 { 250 } else { 0 }
+    });
+    let on = u64::from(hitch_ms > 0 || slow_ms > 0 || slow_submit_ms > 0 || mid_ms > 0);
+    ENABLED_CACHE.store(on, Relaxed);
+    if on != 0 {
+        tracing::info!(
+            hitch_ms,
+            slow_call_ms = slow_ms,
+            slow_submit_ms,
+            mid_hitch_ms = mid_ms,
+            "hitch diagnostics active (LARP_HITCH_MS / LARP_SLOW_SUBMIT_MS)"
+        );
+    }
+    Config {
+        hitch_us: hitch_ms.saturating_mul(1000),
+        slow_call_us: slow_ms.saturating_mul(1000),
+        slow_submit_us: slow_submit_ms.saturating_mul(1000),
+        mid_hitch_ms: mid_ms,
+    }
+}
+
 fn config() -> &'static Config {
-    CFG.get_or_init(|| {
-        let hitch_ms = env_u64("LARP_HITCH_MS").unwrap_or(0);
-        let slow_ms = env_u64("LARP_SLOW_CALL_MS").unwrap_or_else(|| {
-            if hitch_ms > 0 { (hitch_ms / 2).max(15) } else { 0 }
-        });
-        let slow_submit_ms = env_u64("LARP_SLOW_SUBMIT_MS").unwrap_or_else(|| {
-            if hitch_ms > 0 { 15 } else { 0 }
-        });
-        let mid_ms = env_u64("LARP_MID_HITCH_MS").unwrap_or_else(|| {
-            if hitch_ms > 0 { 250 } else { 0 }
-        });
-        let on = u64::from(hitch_ms > 0 || slow_ms > 0 || slow_submit_ms > 0 || mid_ms > 0);
-        ENABLED_CACHE.store(on, Relaxed);
-        if on != 0 {
-            tracing::info!(
-                hitch_ms,
-                slow_call_ms = slow_ms,
-                slow_submit_ms,
-                mid_hitch_ms = mid_ms,
-                "hitch diagnostics active (LARP_HITCH_MS / LARP_SLOW_SUBMIT_MS)"
-            );
-        }
-        Config {
-            hitch_us: hitch_ms.saturating_mul(1000),
-            slow_call_us: slow_ms.saturating_mul(1000),
-            slow_submit_us: slow_submit_ms.saturating_mul(1000),
-            mid_hitch_ms: mid_ms,
-        }
-    })
+    CFG.get_or_init(init_config)
+}
+
+#[cold]
+#[inline(never)]
+fn enabled_cold() -> bool {
+    let c = config();
+    c.hitch_us > 0 || c.slow_call_us > 0 || c.slow_submit_us > 0 || c.mid_hitch_ms > 0
 }
 
 /// Fast-path check: zero env reads after first call.
@@ -170,8 +183,7 @@ pub fn enabled() -> bool {
     if cached != u64::MAX {
         return cached != 0;
     }
-    let c = config();
-    c.hitch_us > 0 || c.slow_call_us > 0 || c.slow_submit_us > 0 || c.mid_hitch_ms > 0
+    enabled_cold()
 }
 
 static START: OnceLock<(Instant, u64)> = OnceLock::new();
@@ -222,6 +234,8 @@ pub(crate) fn world_frames_drawn() -> u64 {
 static SLOW_LOG_SEC: AtomicU64 = AtomicU64::new(0);
 static SLOW_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
 
+#[cold]
+#[inline(never)]
 fn allow_slow_log() -> bool {
     let sec = elapsed_ms() / 1000;
     let prev = SLOW_LOG_SEC.load(Relaxed);
@@ -243,6 +257,8 @@ fn current_tid() -> u32 {
 }
 
 /// Logs an immediate slow-call warning when `us >= LARP_SLOW_CALL_MS`.
+#[cold]
+#[inline(never)]
 pub fn slow_event(what: &str, us: u64, arg: u64) {
     if !enabled() {
         return;
@@ -291,6 +307,32 @@ pub(crate) fn record_place(place: Place, us: u64) {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn log_slow_submit(us: u64, stages: &[u64; PLACE_COUNT]) {
+    let mut ranked: Vec<(usize, u64)> = stages
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, v)| v >= 100)
+        .collect();
+    ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    let summary = ranked
+        .iter()
+        .take(8)
+        .map(|&(idx, v)| format!("{}={:.1}ms", PLACE_NAMES[idx], v as f64 / 1000.0))
+        .collect::<Vec<_>>()
+        .join(",");
+    tracing::warn!(
+        target: "larp_gpu::hitch",
+        "slow_submit ms={:.1} frame={} tid={} stages=[{}]",
+        us as f64 / 1000.0,
+        crate::frame::current(),
+        current_tid(),
+        summary,
+    );
+}
+
 /// Records one `Host::submit` call duration and logs a per-stage breakdown
 /// when `us >= LARP_SLOW_SUBMIT_MS` (Wave A.3 / OBS #3).
 #[inline]
@@ -310,27 +352,7 @@ pub(crate) fn record_submit(us: u64, stages: Option<&[u64; PLACE_COUNT]>) {
         && allow_slow_log()
         && let Some(stages) = stages
     {
-        let mut ranked: Vec<(usize, u64)> = stages
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|&(_, v)| v >= 100)
-            .collect();
-        ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-        let summary = ranked
-            .iter()
-            .take(8)
-            .map(|&(idx, v)| format!("{}={:.1}ms", PLACE_NAMES[idx], v as f64 / 1000.0))
-            .collect::<Vec<_>>()
-            .join(",");
-        tracing::warn!(
-            target: "larp_gpu::hitch",
-            "slow_submit ms={:.1} frame={} tid={} stages=[{}]",
-            us as f64 / 1000.0,
-            crate::frame::current(),
-            current_tid(),
-            summary,
-        );
+        log_slow_submit(us, stages);
     }
 }
 
@@ -467,6 +489,8 @@ pub fn record_fg_lock(us: u64, arg: u64) {
     record_extra(Extra::FgLock, us, arg);
 }
 
+#[cold]
+#[inline(never)]
 fn format_split_note(prep_send_us: u64, fg_lock_us: u64) -> String {
     if prep_send_us == 0 && fg_lock_us == 0 {
         return String::new();
@@ -533,6 +557,8 @@ pub fn last_frame_work() -> (u64, u64, u64, u64) {
     )
 }
 
+#[cold]
+#[inline(never)]
 fn format_dstorage_breakdown(
     phases: [u64; 4],
     max_wait_us: u64,
@@ -552,6 +578,8 @@ fn format_dstorage_breakdown(
     ))
 }
 
+#[cold]
+#[inline(never)]
 fn format_frame_work(work: (u64, u64, u64, u64)) -> Option<String> {
     if work == (0, 0, 0, 0) {
         return None;
@@ -565,6 +593,8 @@ fn format_frame_work(work: (u64, u64, u64, u64)) -> Option<String> {
     ))
 }
 
+#[cold]
+#[inline(never)]
 fn settle_why_name(why: usize) -> &'static str {
     match why {
         2 => "settle:sync",
@@ -578,6 +608,8 @@ fn settle_why_name(why: usize) -> &'static str {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn format_why_mask(mask: u64) -> String {
     if mask == 0 {
         return "-".into();
@@ -604,6 +636,8 @@ fn format_why_mask(mask: u64) -> String {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn start_mid_hitch_watcher() {
     static ONCE: Once = Once::new();
     let mid_ms = config().mid_hitch_ms;
@@ -647,6 +681,8 @@ fn start_mid_hitch_watcher() {
 static CSV_TX: OnceLock<Option<Sender<Vec<(u64, u32, u64)>>>> = OnceLock::new();
 static CSV_BUF_STARTED: AtomicBool = AtomicBool::new(false);
 
+#[cold]
+#[inline(never)]
 fn csv_sender() -> Option<&'static Sender<Vec<(u64, u32, u64)>>> {
     CSV_TX
         .get_or_init(|| {
@@ -707,6 +743,17 @@ pub(crate) fn frame_end(dt_us: u32) -> (u64, u64) {
     if !enabled() {
         return (now_unix_ms, draws_delta);
     }
+    frame_end_diag(dt_us, now_unix_ms, draws_delta, work)
+}
+
+#[cold]
+#[inline(never)]
+fn frame_end_diag(
+    dt_us: u32,
+    now_unix_ms: u64,
+    draws_delta: u64,
+    work: (u64, u64, u64, u64),
+) -> (u64, u64) {
     start_mid_hitch_watcher();
 
     // Always drain per-frame counters so the next frame starts clean.
@@ -855,6 +902,8 @@ pub(crate) fn frame_end(dt_us: u32) -> (u64, u64) {
 
 /// Logs a machine-parseable 5-second true frame-time percentile line (always on)
 /// and forwards exact frame samples to `LARP_FRAME_TIMES_FILE` if configured.
+#[cold]
+#[inline(never)]
 pub(crate) fn report_intervals(samples: &[(u64, u32, u64)]) {
     if samples.len() >= 2 {
         let mut us: Vec<u32> = samples.iter().map(|s| s.1).collect();
@@ -954,6 +1003,8 @@ impl HitchAttrState {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn format_hitch_attribution(
     frame: u64,
     dt_us: u64,
@@ -992,6 +1043,8 @@ pub(crate) fn hitch_attr_emitted() -> u64 {
 
 /// Triggers an immediate empty flush batch on the frame-time CSV writer thread
 /// (used right before clean auto-exit on benchmark tour completion).
+#[cold]
+#[inline(never)]
 pub(crate) fn flush_csv_now() {
     if let Some(tx) = CSV_TX.get().and_then(Option::as_ref) {
         let _ = tx.send(Vec::new());

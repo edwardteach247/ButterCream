@@ -67,11 +67,6 @@ pub(super) fn summary() -> String {
     )
 }
 
-#[inline]
-pub(super) fn parse_enabled(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BindlessMode {
     Off,
@@ -118,20 +113,6 @@ fn bindless_allowed_on_list(l: &HostList) -> bool {
         BindlessMode::ComputeOnly => l.is_compute_list(),
         BindlessMode::All => true,
     }
-}
-
-/// `LARP_RT_MEGAKERNEL` (default ON; `0`/`off`/`false`/`no` falls back to per-geometry dispatches).
-#[inline]
-pub(super) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let raw = std::env::var("LARP_RT_MEGAKERNEL").ok();
-        let on = parse_enabled(raw.as_deref());
-        if !on {
-            tracing::info!("LARP_RT_MEGAKERNEL=0: using legacy per-geometry RT decode/positions/triangles dispatches");
-        }
-        on
-    })
 }
 
 /// Computes `(root_base, byte_bias)` for a GPU virtual address `addr` inside an underlying
@@ -1037,9 +1018,6 @@ const MEGA_TRIANGLES_ROOT: RootShape = RootShape { constants: 4, srvs: 4, uavs: 
 
 impl Megakernels {
     pub(super) fn make(device: &ID3D12Device) -> Option<Self> {
-        if !enabled() {
-            return None;
-        }
         let decode = make_pass(device, "megakernel packed indices", DECODE_MEGA_DXIL, &MEGA_DECODE_ROOT)?;
         let positions = make_pass(device, "megakernel quantised positions", POSITIONS_MEGA_DXIL, &MEGA_DECODE_ROOT)?;
         let triangles = make_pass(device, "megakernel triangle positions", TRIANGLES_MEGA_DXIL, &MEGA_TRIANGLES_ROOT)?;
@@ -1047,7 +1025,7 @@ impl Megakernels {
         tracing::info!(
             profile = "cs_6_6 (precompiled DXIL)",
             bindless = bindless.is_some(),
-            "rt megakernel: batched DECODE/POSITIONS/TRIANGLES passes active (LARP_RT_MEGAKERNEL=0 disables)"
+            "rt megakernel: batched DECODE/POSITIONS/TRIANGLES passes active"
         );
         Some(Self { decode, positions, triangles, bindless, device: device.clone() })
     }
@@ -2057,18 +2035,6 @@ mod tests {
             }
         }
         lo
-    }
-
-    #[test]
-    fn env_parsing_defaults_on() {
-        assert!(parse_enabled(None));
-        assert!(parse_enabled(Some("")));
-        assert!(parse_enabled(Some("1")));
-        assert!(parse_enabled(Some("on")));
-        assert!(!parse_enabled(Some("0")));
-        assert!(!parse_enabled(Some("off")));
-        assert!(!parse_enabled(Some("FALSE")));
-        assert!(!parse_enabled(Some("no")));
     }
 
     #[test]

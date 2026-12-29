@@ -43,6 +43,8 @@ fn unpack(raw: u64) -> (u16, u64) {
     ((raw >> 48) as u16, raw & ((1u64 << 48) - 1))
 }
 
+#[cold]
+#[inline(never)]
 fn phase_name(phase: u16) -> &'static str {
     match phase {
         IDLE => "idle",
@@ -68,21 +70,29 @@ pub(crate) fn presented(frame: u64) {
     start();
 }
 
-fn start() {
-    static STARTED: Once = Once::new();
-    STARTED.call_once(|| {
-        let _ = std::thread::Builder::new()
-            .name("buttercream-watchdog".into())
-            .spawn(monitor);
-    });
+#[cold]
+#[inline(never)]
+fn spawn_monitor() {
+    let _ = std::thread::Builder::new()
+        .name("buttercream-watchdog".into())
+        .spawn(monitor);
 }
 
+fn start() {
+    static STARTED: Once = Once::new();
+    STARTED.call_once(spawn_monitor);
+}
+
+#[cold]
+#[inline(never)]
 fn slot_desc(slot: usize, now: u64) -> String {
     let (phase, at) = unpack(SLOTS[slot].load(Ordering::Relaxed));
     let age = if at == 0 { 0 } else { now.saturating_sub(at) };
     format!("{} ({age}ms)", phase_name(phase))
 }
 
+#[cold]
+#[inline(never)]
 fn monitor() {
     let mut last_warn_ms = 0u64;
     loop {

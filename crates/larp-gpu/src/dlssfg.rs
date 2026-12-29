@@ -2177,7 +2177,7 @@ fn late_pacer_skips_only_superseded_generated_pictures() {
 }
 
 /// Dedicated high-priority compute queue for FSR 3.1 FG + `mvfg::border`
-/// (`GELLHORN_FG_BESIDE`, `30-port-gellhorn` `3fc50bf`, GPL-3.0).
+/// (`30-port-gellhorn` `3fc50bf`, GPL-3.0; settled default-ON, retired `GELLHORN_FG_BESIDE`).
 struct Beside {
     queue: ID3D12CommandQueue,
     lists: Vec<OwnList>,
@@ -2186,17 +2186,9 @@ struct Beside {
 
 static NO_BESIDE: AtomicBool = AtomicBool::new(false);
 
+#[inline]
 fn beside_on() -> bool {
-    if NO_BESIDE.load(Relaxed) {
-        return false;
-    }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("GELLHORN_FG_BESIDE").ok().as_deref().map(str::trim),
-            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
-        )
-    })
+    !NO_BESIDE.load(Relaxed)
 }
 
 struct StackTransitions<'a> {

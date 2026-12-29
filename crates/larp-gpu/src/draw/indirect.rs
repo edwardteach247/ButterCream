@@ -145,7 +145,7 @@ fn indirect_flags() -> u16 {
             crate::indirect::mdei_compute_enabled(),
             crate::indirect::mdei_quad_whole_enabled(),
             crate::indirect::mdei_quad_pixels_enabled(),
-            crate::indirect::mdei_scoped_hazard_enabled(),
+            true, // settled default-ON (retired LARP_MDEI_SCOPED_HAZARD)
             crate::indirect::amd_mesh_mdei_enabled(),
             crate::barriers::exposure_wait_active(),
             precise_gfx_uav_stage(),
