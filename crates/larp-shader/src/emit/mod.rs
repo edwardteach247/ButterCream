@@ -148,6 +148,7 @@ pub mod rect_vs;
 pub mod replay;
 mod sampler;
 mod shader;
+pub(super) mod shadow_lit;
 pub(super) mod smh_time_reparam;
 mod store_provenance;
 pub use store_provenance::{StoreKind, StoreProvenance};
@@ -185,6 +186,7 @@ pub use bitcode::opt::ser_hint::{
     ser_hint_plan_for, ser_hint_stage0_stats,
 };
 pub use lower::intel_wave_none_applied;
+pub use lower::thirds::has_thirds;
 
 /// Backend-agnostic target GPU capability descriptor governing pure-Rust Mid-IR lowering
 /// (`NS3-5.1` Wave 2: folds `shaders/replace/intel/`, `shaders/replace/6_9/`, and
@@ -1328,6 +1330,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     // reads it: every form and retry below starts from this program (as Darner's
     // `translate_plain`).
     postfx::apply(&mut native);
+    by_hash::lens::apply(&c, &mut native);
     let p = crate::spill::build(&native)?;
     let attempt = || {
         // Host ray queries in place of listed structure walks ([`sites`]); as before if that

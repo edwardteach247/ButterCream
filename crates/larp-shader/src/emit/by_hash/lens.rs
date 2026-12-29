@@ -51,14 +51,12 @@ fn word(code: &[u8], at: usize) -> Option<u32> {
 
 /// Applies the ultrawide lens clamp to `native` when `c` is `PS_LensDistortion`; returns whether
 /// it modified `native`.
-#[allow(dead_code)] // Wired by integrator in `emit/mod.rs::translate`.
 pub(crate) fn apply(c: &Container, native: &mut NativeProgram) -> bool {
     super::hash(c) == PROGRAM && native.stage == HwStage::Ps && put_in(native)
 }
 
 /// Whether container `hash` is `PS_LensDistortion` (`9932994fa054f8b4`).
 #[inline]
-#[allow(dead_code)] // Wired by integrator in `emit/by_hash.rs::scoped_gates_eval`.
 pub(crate) fn has_wide_lens(hash: u64) -> bool {
     hash == PROGRAM
 }

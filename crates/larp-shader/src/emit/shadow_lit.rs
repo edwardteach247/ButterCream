@@ -47,12 +47,10 @@ use super::bitcode::{Bin, V, pred};
 use super::shader::Shader;
 
 /// Table offset, in dwords, of the lighting-read shadow atlas in the tracers (`+0x260`).
-#[allow(dead_code)] // Wired by integrator in `emit/lower.rs`.
 pub(super) const LIT_ATLAS_DWORD: u32 = 0x260 / 4;
 
 /// Fail-closed `[stores_to_lit_atlas, packs, unpacks]` counts for the 7 shaders in
 /// `by_hash::SHADOW_ATLAS_LINEAR_IR` (`stores == 0` identifies the two denoisers).
-#[allow(dead_code)] // Wired by integrator in `emit/lower.rs`.
 pub(super) const SHADOW_LIT_COUNTS: &[(u64, [u8; 3])] = &[
     (0x002e_93a6_cc2a_a355, [2, 2, 2]),
     (0x07c9_3bfb_77fe_cebb, [1, 1, 1]),
@@ -68,7 +66,6 @@ const ONE: u32 = 63;
 
 /// Converts ButterCream's linear packed shadow-atlas byte `p = (q << 2) | class` into the
 /// lighting atlas byte `b ≈ round(255 * (q / 63))` with class encoded in `b`'s low bits.
-#[allow(dead_code)] // Wired by integrator in `emit/lower.rs`.
 pub(super) fn lit_byte(s: &mut Shader, c: usize, p: V) -> V {
     let [k1, k2, k3, k63, k255] = [1, 2, 3, 63, 255].map(|x| s.m.i32(x));
     let q = s.m.bin(c, Bin::LShr, p, k2);
@@ -104,7 +101,6 @@ pub(super) fn lit_byte(s: &mut Shader, c: usize, p: V) -> V {
 
 /// Converts a lighting-atlas history byte `b` back into ButterCream's linear packed byte
 /// `(q << 2) | class` using pure integer arithmetic (zero `sqrt`, zero float casts).
-#[allow(dead_code)] // Wired by integrator in `emit/lower.rs`.
 pub(super) fn packed_byte(s: &mut Shader, c: usize, b: V) -> V {
     let [k0, k1, k2, k3, k63, k127, k247, k255] =
         [0, 1, 2, 3, 63, 127, 247, 255].map(|x| s.m.i32(x));

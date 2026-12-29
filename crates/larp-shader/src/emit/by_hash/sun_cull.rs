@@ -79,7 +79,6 @@ pub(crate) fn matches_key(len: usize, fnv: u64) -> bool {
 
 /// True when `program` matches sun soft-shadow shader `9991e29feaa26e3e`.
 #[inline]
-#[allow(dead_code)]
 pub(crate) fn matches_program(program: Option<&crate::NativeProgram>) -> bool {
     program.is_some_and(|p| matches_key(p.code.len(), super::code_key(&p.code)))
 }

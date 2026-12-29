@@ -2970,9 +2970,19 @@ struct PendingSlotWord {
     args: PendingSlotWordArgs,
 }
 
+/// Where [`super::shadow_lit`] converts the linear shadow-atlas byte (`S-24`, `NS3-8.3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShadowLit {
+    /// At the pack: the denoiser writes the lighting atlas alone.
+    Denoiser,
+    /// At stores into the lighting atlas (`LIT_ATLAS_DWORD`), and back at history reads.
+    Tracer,
+}
+
 pub(super) struct Lower<'a> {
     raw: rr_raw::Sites,
     atlas: atlas::Parts,
+    shadow_lit: Option<ShadowLit>,
     pub(super) s: Shader,
     pub(super) x: &'a Parts<'a>,
     shared: &'a Shared<'a>,
@@ -11023,7 +11033,7 @@ impl<'a> Lower<'a> {
             0
         };
         let high_scalar_pressure = ir_high_scalar_pressure(vgprs, lds_bytes, max_loop_vphis);
-        Lower {
+        let mut out = Lower {
             raw: rr_raw::Sites::current(),
             s,
             x,
@@ -11256,6 +11266,60 @@ impl<'a> Lower<'a> {
             } else {
                 Default::default()
             },
+            shadow_lit: None,
+        };
+        out.shadow_lit = out.shadow_lit_kind();
+        out
+    }
+
+    /// Whether the image store at `site` writes the shadow atlas the lighting reads, in a tracer (`S-24`).
+    fn lit_atlas_store(&self, inst: &Inst, site: (usize, usize)) -> bool {
+        inst.name() == "image_store"
+            && matches!(&inst.fields, Fields::Image { d16: false, dmask: 0xF, .. })
+            && self
+                .descriptors
+                .get(&(site, false))
+                .and_then(|src| self.table_place(src))
+                .is_some_and(|(_, dword)| dword == super::shadow_lit::LIT_ATLAS_DWORD)
+    }
+
+    /// All or nothing (`S-24`): one store or read left on the other byte would light tiles wrong.
+    fn shadow_lit_kind(&self) -> Option<ShadowLit> {
+        if self.atlas.is_empty() {
+            return None;
+        }
+        let hash = super::by_hash::current_hash();
+        let want = super::shadow_lit::SHADOW_LIT_COUNTS
+            .iter()
+            .find(|&&(h, _)| h == hash)
+            .map(|&(_, want)| want)?;
+        let mut found = [0u8; 3];
+        for (b, block) in self.x.p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                found[0] += u8::from(want[0] != 0 && self.lit_atlas_store(inst, (b, i)));
+                found[1] += u8::from(self.atlas.get(&(b, i)) == Some(&atlas::Part::Byte));
+                found[2] += u8::from(self.atlas.get(&(b, i)) == Some(&atlas::Part::Value));
+            }
+        }
+        if found != want {
+            eprintln!(
+                "SHADOW-LIT {hash:016x}: not applied: stores, packs, reads {found:?}, expected {want:?}"
+            );
+            return None;
+        }
+        Some(if want[0] == 0 {
+            ShadowLit::Denoiser
+        } else {
+            ShadowLit::Tracer
+        })
+    }
+
+    /// Converts a lighting-atlas history byte back into ButterCream's packed byte on tracers (`S-24`).
+    fn history_byte(&mut self, b: V) -> V {
+        if self.shadow_lit == Some(ShadowLit::Tracer) {
+            super::shadow_lit::packed_byte(&mut self.s, self.cur, b)
+        } else {
+            b
         }
     }
 
@@ -26070,6 +26134,7 @@ impl<'a> Lower<'a> {
                 if name == "v_and_b32"
                     && self.atlas.get(&(self.cur_ir, self.cur_inst)) == Some(&atlas::Part::Value)
                 {
+                    let b = self.history_byte(b);
                     return Ok(atlas::value(&mut self.s, c, b));
                 }
                 let (op, a, b) = match name {
@@ -26113,7 +26178,12 @@ impl<'a> Lower<'a> {
                             && self.atlas.get(&(self.cur_ir, self.cur_inst))
                                 == Some(&atlas::Part::Byte)
                         {
-                            return Ok(atlas::byte(&mut self.s, c, a, d));
+                            let packed = atlas::byte(&mut self.s, c, a, d);
+                            return Ok(if self.shadow_lit == Some(ShadowLit::Denoiser) {
+                                super::shadow_lit::lit_byte(&mut self.s, c, packed)
+                            } else {
+                                packed
+                            });
                         }
                         let b = m31(self, b);
                         let t = self.s.m.bin(c, Bin::Shl, a, b);
@@ -26163,6 +26233,7 @@ impl<'a> Lower<'a> {
                 if name == "v_bfe_u32"
                     && self.atlas.get(&(self.cur_ir, self.cur_inst)) == Some(&atlas::Part::Class)
                 {
+                    let a = self.history_byte(a);
                     return Ok(atlas::class(&mut self.s, c, a));
                 }
                 self.v_bfe(a, off, w, name == "v_bfe_i32")
@@ -27376,12 +27447,17 @@ impl<'a> Lower<'a> {
             };
             let int_store =
                 !*d16 && (uint_image || self.image_store_written_as_int(inst, (b, i)));
+            let lit = self.shadow_lit == Some(ShadowLit::Tracer) && self.lit_atlas_store(inst, site);
             let mut vals = Vec::new();
             for k in 0..4u8 {
                 // d16: two f16 channels per VGPR, low half first.
                 let r = if *d16 { k / 2 } else { k };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
-                if *d16 {
+                if lit {
+                    let x = self.i32_of(v)?;
+                    let x = super::shadow_lit::lit_byte(&mut self.s, self.cur, x);
+                    vals.push(if int_store { x } else { self.as_float(x) });
+                } else if *d16 {
                     let mut x = self.i32_of(v)?;
                     if k % 2 == 1 {
                         let k16 = self.s.m.i32(16);

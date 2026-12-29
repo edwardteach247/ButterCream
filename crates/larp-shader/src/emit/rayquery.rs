@@ -415,9 +415,8 @@ fn nvapi_op98_triangle_positions(
     let opcode = s.m.i32(NVAPI_OP98_OPCODE);
     for (offset, value) in [(0, opcode), (76, flags)] {
         let offset = s.m.i32(offset);
-        // NOTE: `shader.rs` integrator wire-up should route this store through unclamped
-        // `dx_op` so `LARP_BUFFER_BOUND_CLAMP=1` never alters the counter token.
-        s.op(
+        // Unclamped `dx_op` ensures `LARP_BUFFER_BOUND_CLAMP=1` never alters the counter token.
+        s.dx_op(
             block,
             "rawBufferStore.i32",
             Attr::NoUnwind,

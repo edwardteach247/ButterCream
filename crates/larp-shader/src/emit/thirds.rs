@@ -59,7 +59,6 @@ pub(crate) fn place_for(hash: u64) -> Option<usize> {
 }
 
 /// Whether `hash` is one of the 31 ray-list writer/reader programs covered by `WL-S02`.
-#[allow(dead_code)] // Re-exported via `emit/mod.rs` by integrator for scoped cache keys.
 pub fn has_thirds(hash: u64) -> bool {
     place_for(hash).is_some()
 }

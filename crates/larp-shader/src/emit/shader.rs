@@ -567,6 +567,9 @@ pub(crate) struct Shader {
     /// `legacy::mesh_expand` scratch buffers; empty on 100% of native shaders).
     extra_srvs: Vec<(u32, u8, V)>,
     extra_uavs: Vec<(u32, u8, V)>,
+    /// Lazy `(counter_handle, store_handle)` pair for NVIDIA NVAPI extension
+    /// `RWStructuredBuffer<NvMagic>` at `u127, space99` (`S-19`).
+    nvapi_handles: Option<(V, V)>,
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
@@ -694,6 +697,7 @@ impl Shader {
             root_uavs: Vec::new(),
             extra_srvs: Vec::new(),
             extra_uavs: Vec::new(),
+            nvapi_handles: None,
             flags: 0,
             ordered_views: false,
             force_nonuniform: super::lower::heap_nonuniform_here(),
@@ -914,6 +918,21 @@ impl Shader {
             }
             _ => args,
         };
+        self.dx_op(block, name, attr, ret, opcode, args)
+    }
+
+    /// Calls `dx.op.<name>` directly without clamping buffer byte offsets
+    /// (required by NVIDIA NVAPI `op98` where the unmodified `bufferUpdateCounter`
+    /// token is passed as the raw store index, `S-19`).
+    pub fn dx_op(
+        &mut self,
+        block: usize,
+        name: &str,
+        attr: Attr,
+        ret: Ty,
+        opcode: u32,
+        args: &[V],
+    ) -> V {
         let f = if let Some(f) = self.m.existing_dx_op(name, ret, self.t.i32, args) {
             f
         } else {
@@ -1155,6 +1174,33 @@ impl Shader {
         self.flags |= flags::RAW_BUFFERS;
         self.extra_uavs.push((space, slot, h));
         h
+    }
+
+    /// Lazy `(counter_handle, store_handle)` pair for NVIDIA NVAPI extension
+    /// `RWStructuredBuffer<NvMagic>` at `u127, space99` (`S-19`).
+    #[allow(dead_code)] // Wired by `S-19` `Cache: SCOPED` runtime activation in `rayquery.rs`.
+    pub(super) fn nvapi_handles(&mut self) -> (V, V) {
+        if let Some(handles) = self.nvapi_handles {
+            return handles;
+        }
+        let reg = self.m.i32(super::sites::NVAPI_REGISTER);
+        let bind = [reg, reg, self.m.i32(super::sites::NVAPI_SPACE), self.m.i8(1)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let uniform = self.m.bool(false);
+        let h = self.op(
+            self.entry,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, reg, uniform],
+        );
+        // RWStructuredBuffer, log2(alignment)=2, stride 256. Only the
+        // IncrementCounter annotation carries the HasCounter property.
+        let counter = self.annotate(self.entry, h, 0x920c, 256);
+        let stores = self.annotate(self.entry, h, 0x120c, 256);
+        self.nvapi_handles = Some((counter, stores));
+        (counter, stores)
     }
 
     /// The handle of immediate sampler `n` (a comparison sampler when its
@@ -1960,7 +2006,7 @@ impl Shader {
         // address), as DXIL / DXC requires (`65-sixmoon cb3acd4` / `VIctory-7900XTX 9a6c829`,
         // `W12D-5d`).
         let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
-        if !self.root_uavs.is_empty() && !self.pixel && !compute {
+        if (!self.root_uavs.is_empty() || self.nvapi_handles.is_some()) && !self.pixel && !compute {
             self.flags |= flags::UAVS_EVERY_STAGE;
         }
         let mut resources = None;
@@ -1977,6 +2023,7 @@ impl Shader {
             || !self.root_uavs.is_empty()
             || !self.extra_srvs.is_empty()
             || !self.extra_uavs.is_empty()
+            || self.nvapi_handles.is_some()
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -2133,7 +2180,10 @@ impl Shader {
                 srvs = Some(self.m.md_node(list));
             }
             let mut uavs = None;
-            if !self.root_uavs.is_empty() || !self.extra_uavs.is_empty() {
+            if !self.root_uavs.is_empty()
+                || !self.extra_uavs.is_empty()
+                || self.nvapi_handles.is_some()
+            {
                 let ty = self
                     .m
                     .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
@@ -2192,6 +2242,39 @@ impl Shader {
                         register: u32::from(slot),
                         upper: u32::from(slot),
                         dxil_kind: 11,
+                    });
+                }
+                if self.nvapi_handles.is_some() {
+                    let data = self.m.array(64, self.t.i32);
+                    let element = self.m.named_struct("NvMagic", vec![data]);
+                    let buffer = self
+                        .m
+                        .named_struct("class.RWStructuredBuffer<NvMagic>", vec![element]);
+                    let ptr = self.m.ptr(buffer);
+                    let undef = self.m.undef(ptr);
+                    let counter = self.m.bool(true);
+                    let extra = vec![Some(i32c(&mut self, 1)), Some(i32c(&mut self, 256))];
+                    let extra = self.m.md_node(extra);
+                    let ops = vec![
+                        Some(i32c(&mut self, uav_id)),
+                        Some(self.m.md_value(undef)),
+                        Some(empty),
+                        Some(i32c(&mut self, super::sites::NVAPI_SPACE)),
+                        Some(i32c(&mut self, super::sites::NVAPI_REGISTER)),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 12)),
+                        Some(no),
+                        Some(self.m.md_value(counter)),
+                        Some(no),
+                        Some(extra),
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 9,
+                        space: super::sites::NVAPI_SPACE,
+                        register: super::sites::NVAPI_REGISTER,
+                        upper: super::sites::NVAPI_REGISTER,
+                        dxil_kind: 12,
                     });
                 }
                 uavs = Some(self.m.md_node(list));
