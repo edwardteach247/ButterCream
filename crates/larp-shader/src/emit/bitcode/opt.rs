@@ -31805,4 +31805,102 @@ mod ns3_shd_c_tests {
             assert_eq!(words_read(&s.m, b, ballot), [0, 1]);
         }
     }
+
+    #[test]
+    fn c7feccae_preserves_guarded_sample_level_branch() {
+        use super::super::super::by_hash;
+        use super::super::super::shader::Shader;
+
+        const C7FECCAE: u64 = 0xc7feccae4e01e454;
+        assert!(
+            !hoist_loops_for(None, C7FECCAE),
+            "c7feccae must remain in FOLDED_PROGRAMS_LICM_SKIP"
+        );
+        let mut s = Shader::new(false);
+        s.threads = Some([8, 8, 1]);
+        let (b, f32t, i32t) = (s.entry, s.t.f32, s.t.i32);
+        let ptr = s.m.global("out", f32t, 3);
+        let (k0, k3, k0_i8, k_false) = (s.m.i32(0), s.m.i32(3), s.m.i8(0), s.m.bool(false));
+        let bind_tex = s.m.aggregate(s.t.bind, &[k0, k0, k0, k0_i8]);
+        let bind_smp = s.m.aggregate(s.t.bind, &[k3, k0, k0, k0_i8]);
+        let h_tex = s.op(
+            b,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            s.t.handle,
+            217,
+            &[k0, bind_tex, k0, k_false],
+        );
+        let h_smp = s.op(
+            b,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            s.t.handle,
+            217,
+            &[k0, bind_smp, k0, k_false],
+        );
+        let tid = s.op(b, "threadIdInGroup.i32", Attr::ReadNone, i32t, 95, &[k0]);
+        let edge = s.m.cast(b, Cast::UiToFp, tid, f32t);
+        let one = s.m.f32(1.0f32.to_bits());
+        let zero = s.m.f32(0.0f32.to_bits());
+        let cond = s.m.cmp(b, pred::OLE, edge, one);
+        let then_b = s.m.new_block();
+        let else_b = s.m.new_block();
+        let join_b = s.m.new_block();
+        s.m.terminate(b, Term::CondBr(cond, then_b, else_b));
+
+        let undef_f = s.m.undef(f32t);
+        let zero_i = s.m.i32(0);
+        let sample = s.op(
+            then_b,
+            "sampleLevel.f32",
+            Attr::ReadOnly,
+            s.t.res_ret,
+            62,
+            &[h_tex, h_smp, edge, edge, undef_f, undef_f, zero_i, zero_i, zero_i, one],
+        );
+        let cover = s.m.extract(then_b, sample, 0);
+        s.m.terminate(then_b, Term::Br(join_b));
+        s.m.terminate(else_b, Term::Br(join_b));
+        let phi = s.m.phi(join_b, f32t);
+        s.m.set_phi(phi, vec![(cover, then_b), (zero, else_b)]);
+        s.m.store(join_b, ptr, phi);
+        s.m.terminate(join_b, Term::Ret);
+
+        let ctx = OptContext {
+            is_compute: true,
+            is_mesh: false,
+            pixel_stage: false,
+            threads: Some([8, 8, 1]),
+            wave_size: None,
+            host_wave: 32,
+            title_lds_dwords: 0,
+            total_lds_dwords: 0,
+        };
+        let _h = by_hash::enter_hash(C7FECCAE);
+        let _ = s.m.optimise_with(MODULE, &ctx);
+        drop(_h);
+        assert!(s.m.verify().is_ok());
+        assert!(
+            matches!(s.m.term(b), Some(Term::CondBr(..))),
+            "c7feccae cloudShadow branch must remain a CondBr (never flattened to Select)"
+        );
+        let sample_blocks: Vec<usize> = s
+            .m
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, blk)| {
+                blk.body
+                    .iter()
+                    .any(|&id| s.m.call_args(V::Inst(id), "dx.op.sampleLevel.f32").is_some())
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        assert_eq!(
+            sample_blocks,
+            vec![then_b],
+            "sampleLevel must stay strictly inside the guarded then-block"
+        );
+    }
 }

@@ -296,6 +296,7 @@ pub(super) fn packed(io: &StageIo, console: &[SigElement], level: Level) -> Vec<
     let mut out = Vec::new();
     for (a, mut of) in super::lower::packed_layout(console, &packs) {
         let b = packs.iter().find(|p| p.0 == a).and_then(|p| p.1);
+        let own_a = |r: Option<u32>| r == Some(u32::from(a));
         let own = |r: Option<u32>| {
             r.is_some_and(|r| r == u32::from(a) || b.is_some_and(|b| r == u32::from(b)))
         };
@@ -307,25 +308,139 @@ pub(super) fn packed(io: &StageIo, console: &[SigElement], level: Level) -> Vec<
         else {
             continue;
         };
+        // Ignore `SV_Barycentrics` (`kind == 28`) when testing for non-half row sharing.
+        let is_packable_half = |e: &SigElement| {
+            e.half && e.kind == 0 && e.comp == 9 && !matches!(e.interp, 6 | 7)
+        };
+        let interp_parity_ok = |idxs: &[usize]| {
+            let Some(&first) = idxs.first() else {
+                return false;
+            };
+            let want = console[first].interp != 0;
+            idxs.iter().all(|&i| (console[i].interp != 0) == want)
+        };
         let whole = !elements.is_empty()
             && elements
                 .iter()
-                .all(|&i| console[i].half && console[i].kind == 0 && own(console[i].row))
-            && (0..console.len()).all(|i| !own(console[i].row) || elements.contains(&i));
-        if whole {
+                .all(|&i| is_packable_half(&console[i]) && own(console[i].row))
+            && interp_parity_ok(&elements)
+            && (0..console.len())
+                .all(|i| !own(console[i].row) || console[i].kind == 28 || elements.contains(&i));
+        let (chosen_elements, dwords, was_split) = if whole {
+            let has_bary_sibling = (0..console.len())
+                .any(|i| own(console[i].row) && console[i].kind == 28);
             let dwords = of
                 .iter()
                 .map(|&(d, _, _, cols)| d + cols.div_ceil(2))
                 .max()
                 .unwrap_or(0);
-            out.push(Packed {
-                row: a,
-                dwords,
-                elements,
-            });
+            (elements, dwords, has_bary_sibling)
+        } else if b.is_some() {
+            // Mixed `(a, Some(b))` pair: split pure `f16` row `a` when partner `b` holds
+            // non-half elements, keeping `b` untouched so `lower.rs`'s `pairs[&a]` stays exact.
+            let a_elems: Vec<usize> = of
+                .iter()
+                .filter(|&&(_, r, _, _)| r == a)
+                .filter_map(|&(_, r, col, _)| at(r, col))
+                .collect();
+            let a_clean = !a_elems.is_empty()
+                && a_elems.iter().all(|&i| is_packable_half(&console[i]))
+                && interp_parity_ok(&a_elems)
+                && (0..console.len())
+                    .all(|i| !own_a(console[i].row) || console[i].kind == 28 || a_elems.contains(&i));
+            if !a_clean {
+                continue;
+            }
+            let dwords = a_elems
+                .iter()
+                .map(|&i| console[i].cols.div_ceil(2))
+                .sum::<u8>()
+                .min(4);
+            (a_elems, dwords, true)
+        } else {
+            continue;
+        };
+        if was_split {
+            // Ensure a free row within the 32-row output budget exists if `a` shares a row
+            // with `SV_Barycentrics` (or any surviving non-packed element).
+            let collides = (0..console.len())
+                .any(|i| !chosen_elements.contains(&i) && console[i].row == Some(u32::from(a)));
+            if collides {
+                let next_free = console
+                    .iter()
+                    .filter_map(|e| e.row)
+                    .map(|r| r + 1)
+                    .max()
+                    .unwrap_or(0);
+                if next_free >= 32 {
+                    continue;
+                }
+            }
+            super::mesh_link::mesh_stage_compact::note_hpairs_mixed_split(1);
         }
+        out.push(Packed {
+            row: a,
+            dwords,
+            elements: chosen_elements,
+        });
     }
     out
+}
+
+/// Splits individual generic `f16` elements sharing a register row with non-`f16`
+/// elements into dedicated packed-half rows (`20-tequila 16649004`), enforcing
+/// `SV_Barycentrics` exclusion, interpolation-mode parity, and the 32-row output budget.
+/// Returns the number of elements split.
+#[allow(dead_code)]
+pub(super) fn split_mixed_half_elements(console: &mut [SigElement]) -> u32 {
+    let packable = |e: &SigElement| {
+        e.half && e.kind == 0 && e.comp == 9 && e.row.is_some() && !matches!(e.interp, 6 | 7)
+    };
+    let mut free = console
+        .iter()
+        .filter_map(|e| e.row)
+        .map(|r| r + 1)
+        .max()
+        .unwrap_or(0);
+    let mut mixed: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    for e in console.iter() {
+        if e.kind != 28 && !packable(e) && let Some(r) = e.row {
+            mixed.insert(r);
+        }
+    }
+    let mut split_count = 0u32;
+    let mut interp_by_row: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
+    for e in console.iter_mut() {
+        if !packable(e) {
+            continue;
+        }
+        let Some(r) = e.row else { continue };
+        let interp_flag = e.interp != 0;
+        let parity_ok = *interp_by_row.entry(r).or_insert(interp_flag) == interp_flag;
+        if !parity_ok {
+            continue;
+        }
+        if mixed.contains(&r) {
+            if free >= 32 {
+                // Fail closed when splitting would exceed D3D12's 32-row limit.
+                continue;
+            }
+            e.row = Some(free);
+            e.col = 0;
+            free += 1;
+            split_count += 1;
+        }
+        e.usage = (0..e.cols)
+            .filter(|c| (e.usage >> c) & 1 != 0)
+            .fold(0, |all, c| all | (1 << (c / 2)));
+        e.cols = e.cols.div_ceil(2);
+        e.comp = 5;
+        e.interp = u8::from(interp_flag);
+    }
+    if split_count != 0 {
+        super::mesh_link::mesh_stage_compact::note_hpairs_mixed_split(u64::from(split_count));
+    }
+    split_count
 }
 
 /// A pixel program's 16-bit inputs that no read of its stage data reaches.
@@ -368,8 +483,22 @@ pub(super) fn host_signature(
         .map(|i| console[i].clone())
         .collect();
     let mut at = HashMap::new();
+    let mut next_free = console
+        .iter()
+        .filter_map(|e| e.row)
+        .map(|r| r + 1)
+        .max()
+        .unwrap_or(0);
     for p in packed {
         let lead = &console[p.elements[0]];
+        let collides = out.iter().any(|e| e.row == Some(u32::from(p.row)));
+        let host_row = if collides && next_free < 32 {
+            let r = next_free;
+            next_free += 1;
+            r
+        } else {
+            u32::from(p.row)
+        };
         at.insert(p.row, (out.len(), p.dwords));
         out.push(SigElement {
             name: lead.name.clone(),
@@ -377,7 +506,7 @@ pub(super) fn host_signature(
             kind: 0,
             comp: 5,
             interp: 1,
-            row: Some(u32::from(p.row)),
+            row: Some(host_row),
             col: 0,
             cols: p.dwords,
             usage: 0,
@@ -474,5 +603,100 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mixed_half_row_split_respects_bary_interp_and_32_row_budget() {
+        let mut sig = vec![
+            SigElement {
+                name: "TEXCOORD".into(),
+                index: 0,
+                kind: 0,
+                comp: 9,
+                interp: 2,
+                row: Some(2),
+                col: 0,
+                cols: 2,
+                usage: 0b11,
+                half: true,
+            },
+            SigElement {
+                name: "TEXCOORD".into(),
+                index: 1,
+                kind: 0,
+                comp: 9,
+                interp: 2,
+                row: Some(2),
+                col: 2,
+                cols: 2,
+                usage: 0b11,
+                half: false,
+            },
+            SigElement {
+                name: "SV_Barycentrics".into(),
+                index: 0,
+                kind: 28,
+                comp: 9,
+                interp: 2,
+                row: Some(2),
+                col: 0,
+                cols: 3,
+                usage: 0b111,
+                half: false,
+            },
+        ];
+        let before = super::super::mesh_link::mesh_stage_compact::counters().hpairs_mixed_split;
+        assert_eq!(split_mixed_half_elements(&mut sig), 1);
+        assert_eq!(sig[0].row, Some(3), "split f16 gets fresh row");
+        assert_eq!((sig[0].col, sig[0].cols, sig[0].comp, sig[0].interp), (0, 1, 5, 1));
+        assert_eq!((sig[1].row, sig[1].col, sig[1].cols, sig[1].comp), (Some(2), 2, 2, 9));
+        assert!(
+            super::super::mesh_link::mesh_stage_compact::counters().hpairs_mixed_split > before
+        );
+
+        // Exceeding the 32-row budget fails closed without splitting.
+        let mut full_budget = vec![
+            SigElement {
+                name: "TEXCOORD".into(),
+                index: 0,
+                kind: 0,
+                comp: 9,
+                interp: 2,
+                row: Some(31),
+                col: 0,
+                cols: 2,
+                usage: 0b11,
+                half: true,
+            },
+            SigElement {
+                name: "TEXCOORD".into(),
+                index: 1,
+                kind: 0,
+                comp: 9,
+                interp: 2,
+                row: Some(31),
+                col: 2,
+                cols: 2,
+                usage: 0b11,
+                half: false,
+            },
+        ];
+        assert_eq!(split_mixed_half_elements(&mut full_budget), 0);
+        assert_eq!(full_budget[0].row, Some(31));
+
+        // Sample-frequency `interp == 6` is never packed.
+        let mut sample_half = vec![SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 6,
+            row: Some(4),
+            col: 0,
+            cols: 2,
+            usage: 0b11,
+            half: true,
+        }];
+        assert_eq!(split_mixed_half_elements(&mut sample_half), 0);
     }
 }

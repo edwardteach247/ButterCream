@@ -191,6 +191,48 @@ fn should_link_mesh_with_switch(
         && should_link_mesh(ms_link_mesh, ms_replaced, any_unpacked, ms_lean, pixel_lean_unreplaced)
 }
 
+/// Safe `NS3-9.3` widening of `should_link_mesh`:
+/// - Allows synthetic `quad_stage` pixel shaders (`quad_mask_ps` reads ONLY `SV_Position`,
+///   which `mesh_link` preserves untouched, with fail-closed `create(None)` fallback on mismatch).
+/// - Allows `first_unpacked` paired with a replaced pixel shader (as long as `!pixel_unpacked`,
+///   so `linked_pixel` never emits `attributeAtVertex(2)` on non-triangle topologies and
+///   `mesh_link::mesh` retries unpacked if signatures disagree).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn should_link_mesh_compat(
+    ms_link_mesh: bool,
+    ms_replaced: bool,
+    first_unpacked: bool,
+    pixel_unpacked: bool,
+    ms_lean: bool,
+    pixel_lean_unreplaced: bool,
+    pixel_replaced: bool,
+    enabled: bool,
+) -> bool {
+    let unpacked_ok = !pixel_unpacked && (!first_unpacked || pixel_replaced);
+    enabled && ms_link_mesh && !ms_replaced && unpacked_ok && !ms_lean && !pixel_lean_unreplaced
+}
+
+#[cfg(test)]
+mod should_link_mesh_tests {
+    use super::should_link_mesh_compat;
+
+    #[test]
+    fn should_link_mesh_widens_quad_stage_and_replaced_unpacked_safely() {
+        assert!(should_link_mesh_compat(true, false, false, false, false, false, false, true));
+        // `quad_stage` no longer disables depth-only linking (`quad_mask_ps` reads SV_Position only).
+        // `first_unpacked` with replaced pixel is allowed; `pixel_unpacked` stays fail-closed.
+        assert!(should_link_mesh_compat(true, false, true, false, false, false, true, true));
+        assert!(!should_link_mesh_compat(true, false, true, false, false, false, false, true));
+        assert!(!should_link_mesh_compat(true, false, false, true, false, false, true, true));
+        assert!(!should_link_mesh_compat(true, false, true, true, false, false, true, true));
+        assert!(!should_link_mesh_compat(true, true, false, false, false, false, false, true));
+        assert!(!should_link_mesh_compat(true, false, false, false, true, false, false, true));
+        assert!(!should_link_mesh_compat(true, false, false, false, false, true, false, true));
+        assert!(!should_link_mesh_compat(true, false, false, false, false, false, false, false));
+    }
+}
+
 fn select_mesh_pixel_link<'a>(
     pixel: Option<(&'a Shader, &'a Translated, &'a [u8])>,
     quad: bool,
@@ -5072,13 +5114,18 @@ impl HostPipeline {
                 );
             }
             let pixel_lean_unreplaced = pixel_t.is_some_and(|(_, t)| !t.replaced && lean.of(1));
-            let linked = if should_link_mesh_with_switch(
+            let first_unpacked = stages.first().is_some_and(|&(_, _, _, u)| u);
+            let pixel_unpacked = pixel_stage.is_some_and(|(_, _, _, u)| u);
+            let pixel_replaced = pixel_t.is_some_and(|(_, t)| t.replaced);
+            let _ = (any_unpacked, quad_stage.is_some());
+            let linked = if should_link_mesh_compat(
                 ms.link_mesh,
                 ms.replaced,
-                any_unpacked,
+                first_unpacked,
+                pixel_unpacked,
                 lean.of(0),
                 pixel_lean_unreplaced,
-                quad_stage.is_some(),
+                pixel_replaced,
                 mesh_link_enabled(),
             ) {
                 let pixel_bytes = stage_codes

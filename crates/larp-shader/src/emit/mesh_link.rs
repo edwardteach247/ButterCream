@@ -16,8 +16,8 @@ use std::cell::RefCell;
 pub mod mesh_stage_compact;
 
 /// Occupancy target for non-full mesh shaders: pruning unused generic rows
-/// whenever output storage exceeds `8 KiB` lets depth/shadow/trimmed shaders
-/// drop down to `>1` threadgroup per SM instead of staying bloated up to 32 KiB.
+/// whenever output storage exceeds `8 KiB` (primitive fallback) or when NVIDIA
+/// SM shared-memory occupancy drops below 8 concurrent groups per cluster pair.
 pub const MESH_OCCUPANCY_TARGET_BYTES: u64 = 8 * 1024;
 
 /// Clean-room 4-tier mesh output row pruning classification (`W18D-4`).
@@ -84,8 +84,10 @@ pub fn exceeds_output_limit(dxil: &[u8]) -> Result<bool, ShaderError> {
 }
 
 /// Inspect the final PC declaration, including primitive attributes and
-/// occupancy headroom. Returns `true` when outputs exceed the 32 KiB hard limit
-/// **or** exceed [`MESH_OCCUPANCY_TARGET_BYTES`] while carrying prunable generic rows.
+/// NVIDIA SM shared-memory occupancy (`49152 / (vertices * components * 4 + primitives * 3)`).
+/// Returns `true` when outputs exceed the 32 KiB hard limit, when pruning generic
+/// vertex rows can raise occupancy from `< 8` groups/SM cluster pair, or when
+/// prunable primitive rows push output bytes above [`MESH_OCCUPANCY_TARGET_BYTES`].
 pub fn needs_link(dxil: &[u8]) -> Result<bool, ShaderError> {
     let c = Container::parse(dxil)?;
     let (vertices, primitives) = mesh_psv_info(&c)?;
@@ -98,14 +100,34 @@ pub fn needs_link(dxil: &[u8]) -> Result<bool, ShaderError> {
     if bytes > MESH_OUTPUT_LIMIT {
         return Ok(true);
     }
-    let has_generic_rows = outputs.iter().chain(&prims).any(generic);
-    Ok(has_generic_rows && bytes > MESH_OCCUPANCY_TARGET_BYTES)
+    let has_generic_out = outputs.iter().any(generic);
+    let has_generic_prim = prims.iter().any(generic);
+    if !has_generic_out && !has_generic_prim {
+        return Ok(false);
+    }
+    if has_generic_out {
+        let all_v_cols: u32 = outputs.iter().map(|e| u32::from(e.cols)).sum();
+        let sys_v_cols: u32 = outputs
+            .iter()
+            .filter(|e| !generic(e))
+            .map(|e| u32::from(e.cols))
+            .sum();
+        let groups_now = mesh_stage_compact::nv_occupancy_groups(vertices, primitives, all_v_cols);
+        let groups_best = mesh_stage_compact::nv_occupancy_groups(vertices, primitives, sys_v_cols);
+        if groups_now < mesh_stage_compact::NV_MESH_OCCUPANCY_ENOUGH_GROUPS
+            && groups_best > groups_now
+        {
+            return Ok(true);
+        }
+    }
+    Ok(has_generic_prim && bytes > MESH_OCCUPANCY_TARGET_BYTES)
 }
 
 #[derive(Clone)]
 struct MeshLinkRequest {
     inputs: Vec<SigElement>,
     pixel_writes_color: bool,
+    has_pixel: bool,
     /// When `true` (used by `mesh()`), an unpruned mesh that already fits in
     /// `MESH_OUTPUT_LIMIT` fails closed without pruning on dynamic/unknown signatures.
     fail_closed_under_limit: bool,
@@ -156,10 +178,11 @@ fn inspect_pixel_consumer(dxil: &[u8]) -> Result<(Vec<SigElement>, bool), Shader
     let in_count = usize::from(*p.get(32).ok_or(ShaderError::Malformed("truncated pixel PSV"))?);
     let out_count = usize::from(*p.get(33).ok_or(ShaderError::Malformed("truncated pixel PSV"))?);
     let mut inputs = match c.part(FourCC::ISG1) {
-        Some(part) => mesh_stage_compact::parse_sig_with_usage(part.data, true)?,
+        Some(_) => mesh_stage_compact::parse_sig_with_psv_interp(&c, FourCC::ISG1, true, 0)?,
         None if in_count == 0 => Vec::new(),
         None => return Err(ShaderError::Malformed("missing pixel ISG1")),
     };
+    let _ = mesh_stage_compact::scan_pixel_bary_usage(dxil, &mut inputs);
     inputs.retain(|e| is_unknown_dynamic(e) || mesh_stage_compact::is_live_pixel_input(e));
     let outputs = match c.part(FourCC::OSG1) {
         Some(_) => fields(&c, FourCC::OSG1)?,
@@ -174,18 +197,31 @@ fn inspect_pixel_consumer(dxil: &[u8]) -> Result<(Vec<SigElement>, bool), Shader
 
 /// The consumer is the translated pixel program, or `None` for depth-only (`DepthOnly`).
 pub fn mesh(source: &[u8], pixel: Option<&[u8]>) -> Result<HostShader, ShaderError> {
+    let has_pixel = pixel.is_some();
     let (inputs, pixel_writes_color) = match pixel {
         None => (Vec::new(), false),
         Some(dxil) => inspect_pixel_consumer(dxil)?,
     };
-    let ms = scoped(
-        Link::Mesh(MeshLinkRequest {
-            inputs,
-            pixel_writes_color,
-            fail_closed_under_limit: true,
-        }),
-        || super::translate(source),
-    )?;
+    let run = |inputs: Vec<SigElement>| {
+        scoped(
+            Link::Mesh(MeshLinkRequest {
+                inputs,
+                pixel_writes_color,
+                has_pixel,
+                fail_closed_under_limit: true,
+            }),
+            || super::translate(source),
+        )
+    };
+    let mut ms = run(inputs.clone())?;
+    // When `LARP_HALF_PAIRS` is active against an unpacked replaced pixel DXIL, retry
+    // unpacked once if packed translation fails the output budget or misses compatibility.
+    if has_pixel
+        && super::hpairs::current() == super::hpairs::Level::On
+        && (ms.stage != HwStage::Ms || exceeds_output_limit(&ms.dxil)?)
+    {
+        ms = super::hpairs::with_level(super::hpairs::Level::Off, || run(inputs))?;
+    }
     if ms.stage != HwStage::Ms || exceeds_output_limit(&ms.dxil)? {
         return Err(ShaderError::Unsupported {
             offset: 0,
@@ -193,6 +229,24 @@ pub fn mesh(source: &[u8], pixel: Option<&[u8]>) -> Result<HostShader, ShaderErr
         });
     }
     Ok(ms)
+}
+
+/// Translates and compacts a paired `(mesh_source, pixel_dxil)`, applying real
+/// column narrowing, dense row compaction, and same-qualifier sub-vec4 packing
+/// atomically across BOTH containers (failing closed to originals on refusal).
+pub fn link_pair(mesh_source: &[u8], pixel_dxil: &[u8]) -> Result<(HostShader, Vec<u8>), ShaderError> {
+    let mut ms = mesh(mesh_source, Some(pixel_dxil))?;
+    match mesh_stage_compact::compact_pair_dxil(&ms.dxil, Some(pixel_dxil)) {
+        Ok((new_ms, Some(new_ps), _)) => {
+            ms.dxil = new_ms;
+            Ok((ms, new_ps))
+        }
+        Ok((new_ms, None, _)) => {
+            ms.dxil = new_ms;
+            Ok((ms, pixel_dxil.to_vec()))
+        }
+        Err(_) => Ok((ms, pixel_dxil.to_vec())),
+    }
 }
 
 fn is_system_name(name: &str) -> bool {
@@ -365,14 +419,8 @@ pub(super) fn apply(s: &mut Shader) -> Result<(), &'static str> {
             };
             let raw_bytes =
                 mesh_output_bytes(&s.outputs, &s.prims, mesh.max_vertices, mesh.max_primitives);
-            let compact_stats = mesh_stage_compact::plan_pair_compaction(
-                &s.outputs,
-                &s.prims,
-                &req.inputs,
-                mesh.max_vertices,
-                mesh.max_primitives,
-            )
-            .ok();
+            let raw_out_rows = s.outputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
+            let raw_prim_rows = s.prims.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
             let out_ids = retain_signature(&mut s.outputs, &plan.keep_out);
             let out_changed = s.outputs.len() != out_ids.len();
             if out_changed {
@@ -386,16 +434,27 @@ pub(super) fn apply(s: &mut Shader) -> Result<(), &'static str> {
                     s.m.remap_primitive_interface(&prim_ids)?;
                 }
             }
+            // Depth-only pipelines have no pixel consumer, so dense row-hole compaction
+            // runs safely right here without risking any PS signature mismatch.
+            if !req.has_pixel {
+                let _ = mesh_stage_compact::compact_mesh_ir_rows(s, &plan.keep_out, &plan.keep_prim);
+            } else {
+                let new_out_rows = s.outputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
+                let new_prim_rows = s.prims.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
+                let rows_trimmed = u64::from(raw_out_rows.saturating_sub(new_out_rows))
+                    + u64::from(raw_prim_rows.saturating_sub(new_prim_rows));
+                let raw_v_cols = mesh_output_bytes(
+                    &s.outputs,
+                    &[],
+                    mesh.max_vertices,
+                    mesh.max_primitives,
+                );
+                let _ = raw_v_cols;
+                mesh_stage_compact::note_compaction_applied(rows_trimmed, 0, 0);
+            }
             let pruned_bytes =
                 mesh_output_bytes(&s.outputs, &s.prims, mesh.max_vertices, mesh.max_primitives);
-            mesh_stage_compact::note_link_stats(
-                raw_bytes,
-                pruned_bytes,
-                out_changed
-                    || prim_changed
-                    || compact_stats.as_ref().is_some_and(|p| p.rows_compacted > 0),
-                compact_stats.as_ref().is_some_and(|p| p.channels_trimmed > 0),
-            );
+            mesh_stage_compact::note_link_stats(raw_bytes, pruned_bytes, out_changed || prim_changed, false);
             super::dxc_opt::note_mesh_rows_pruned(plan.rows_pruned);
             Ok(())
         }
@@ -563,6 +622,7 @@ mod tests {
             Link::Mesh(MeshLinkRequest {
                 inputs: vec![field(1), p_in],
                 pixel_writes_color: true,
+                has_pixel: true,
                 fail_closed_under_limit: false,
             }),
             || apply(&mut s).unwrap(),
@@ -597,6 +657,7 @@ mod tests {
             Link::Mesh(MeshLinkRequest {
                 inputs: vec![],
                 pixel_writes_color: false,
+                has_pixel: false,
                 fail_closed_under_limit: false,
             }),
             || apply(&mut s_written).unwrap(),
@@ -615,6 +676,7 @@ mod tests {
                 Link::Mesh(MeshLinkRequest {
                     inputs: vec![],
                     pixel_writes_color: false,
+                    has_pixel: false,
                     fail_closed_under_limit: false,
                 }),
                 || apply(&mut Shader::new(true)),
@@ -844,6 +906,7 @@ mod tests {
             Link::Mesh(MeshLinkRequest {
                 inputs: vec![dyn_in],
                 pixel_writes_color: true,
+                has_pixel: true,
                 fail_closed_under_limit: true,
             }),
             || apply(&mut s_fc).unwrap(),
@@ -857,6 +920,7 @@ mod tests {
             Link::Mesh(MeshLinkRequest {
                 inputs: vec![field(1)],
                 pixel_writes_color: false,
+                has_pixel: true,
                 fail_closed_under_limit: true,
             }),
             || apply(&mut s_fc).unwrap(),
@@ -864,5 +928,19 @@ mod tests {
         assert_eq!(s_fc.outputs.len(), 2);
         assert_eq!(s_fc.prims.len(), 1);
         assert_eq!(tls_phase4_stats().mesh_rows_pruned, before_pruned + 4);
+
+        // NV occupancy cliff: 128v/128p/14c (7,168 B < 8 KiB) has only 6 groups (< 8) -> needs_link!
+        let c14 = vec![
+            sv_pos.clone(),
+            field(1),
+            field(2),
+            SigElement { cols: 2, ..field(3) },
+        ];
+        let ms_6grp = build_mesh_dxil(&c14, &[sv_cull.clone()], 128, 128);
+        assert!(needs_link(&ms_6grp).unwrap(), "6 groups/SM must trigger needs_link");
+        // 128v/128p/8c has 10 groups (>= 8) -> no over-linking!
+        let c8 = vec![sv_pos, field(1)];
+        let ms_10grp = build_mesh_dxil(&c8, &[sv_cull], 128, 128);
+        assert!(!needs_link(&ms_10grp).unwrap(), "10 groups/SM must skip needs_link");
     }
 }
