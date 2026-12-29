@@ -516,6 +516,7 @@ fn create_uav_buffer(device: &ID3D12Device, bytes: u64, label: &str) -> windows:
         )?;
     }
     let res = out.ok_or_else(windows::core::Error::empty)?;
+    crate::hostmem::committed(crate::hostmem::Pool::Bind, &heap, &res);
     crate::host::name(&res, || label.to_owned());
     Ok(res)
 }
