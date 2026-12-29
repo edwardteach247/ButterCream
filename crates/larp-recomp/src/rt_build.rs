@@ -344,6 +344,24 @@ impl<'a> RtBuildPsoGroupBatcher<'a> {
     }
 }
 
+#[inline(always)]
+fn select_tail_slice<'a>(
+    rest: &'a [RtBuildDispatchItem],
+    tail: &'a mut Vec<RtBuildDispatchItem>,
+) -> &'a [RtBuildDispatchItem] {
+    if !rest.iter().any(|it| it.groups_x == 0) {
+        return rest;
+    }
+    tail.clear();
+    tail.reserve(rest.len());
+    for &it in rest {
+        if it.groups_x != 0 {
+            tail.push(it);
+        }
+    }
+    tail.as_slice()
+}
+
 #[inline]
 unsafe fn emit_anchored_run(
     base: usize,
@@ -386,13 +404,8 @@ unsafe fn emit_anchored_run(
         );
         vtbl_fn::<Vt160>(ctx, 0x160)(ctx, anchor.groups_x, 1, 1);
 
-        tail.clear();
-        for &it in &items[first_nz + 1..] {
-            if it.groups_x != 0 {
-                tail.push(it);
-            }
-        }
-        if tail.is_empty() {
+        let tail_slice = select_tail_slice(&items[first_nz + 1..], tail);
+        if tail_slice.is_empty() {
             if first_nz != items.len() - 1 {
                 vtbl_fn::<Vt70>(ctx, 0x70)(
                     ctx,
@@ -404,11 +417,11 @@ unsafe fn emit_anchored_run(
             }
             return;
         }
-        if should_attempt_indirect_batch(tail.len())
+        if should_attempt_indirect_batch(tail_slice.len())
             && let Some(cb) = batch_cb
             && let Some((inner, cmd_list, ridx, num_consts, root_consts_off)) =
                 resolve_ctx_dispatch_info(base, ctx)
-            && cb(cmd_list, pso, ridx, num_consts, tail.as_ptr(), tail.len()) != 0
+            && cb(cmd_list, pso, ridx, num_consts, tail_slice.as_ptr(), tail_slice.len()) != 0
         {
             // Keep title context's root-constant shadow buffer and dirty bit in
             // lockstep with the final item of the batch (including trailing gx==0).
@@ -420,7 +433,7 @@ unsafe fn emit_anchored_run(
             dirty.write(dirty.read() | CTX_DIRTY_ROOT_CONSTS_BIT);
             return;
         }
-        for &it in tail.iter() {
+        for &it in tail_slice {
             vtbl_fn::<Vt70>(ctx, 0x70)(ctx, it.consts[0], it.consts[1], it.consts[2], it.consts[3]);
             vtbl_fn::<Vt160>(ctx, 0x160)(ctx, it.groups_x, 1, 1);
         }
@@ -484,8 +497,12 @@ fn prefetch_t0(ptr: *const u8) {
 }
 
 const SWISS_GROUP_BYTES: usize = 0x790;
+const SWISS_ENTRY_BYTES: usize = 0x78;
+const LOOP1_PIPE: usize = 4;
 const LOOP5_REC_STRIDE: usize = 0x44;
 const LOOP5_PIPE: usize = 8;
+
+const _: () = assert!(0x10 + 16 * SWISS_ENTRY_BYTES == SWISS_GROUP_BYTES);
 
 /// Exact Murmur3 `fmix64` matching `crate::lookup::rt_swiss_fmix64`.
 #[inline(always)]
@@ -496,6 +513,33 @@ fn swiss_fmix64(mut k: u64) -> u64 {
     k = k.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
     k ^= k >> 33;
     k
+}
+
+/// Inline read-only SwissTable home-group probe using a pre-hashed `(grp_ptr, tag)`.
+///
+/// Returns `Some(val_ptr)` strictly on an exact occupied tag+key hit in the home group,
+/// bypassing `RT_SWISS_CACHE` TLS lookup, table header reloads, duplicate `fmix64` hashing,
+/// and `rehash` fn-pointer setup. Returns `None` on any miss/collision so the caller falls
+/// through to `crate::lookup::rt_swisstable_find_or_insert_direct`.
+#[inline(always)]
+unsafe fn swiss_probe_home_group(grp_ptr: *const u8, tag: u8, key: u64) -> Option<*mut u8> {
+    use core::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+    };
+    unsafe {
+        let ctrl = _mm_loadu_si128(grp_ptr.cast::<__m128i>());
+        let eq = _mm_cmpeq_epi8(ctrl, _mm_set1_epi8(tag as i8));
+        let mut match_mask = (_mm_movemask_epi8(eq) as u32) & 0xFFFF;
+        while match_mask != 0 {
+            let lane = match_mask.trailing_zeros() as usize;
+            let entry = grp_ptr.add(0x10 + lane * SWISS_ENTRY_BYTES);
+            if (entry as *const u64).read() == key {
+                return Some(entry.add(8).cast_mut());
+            }
+            match_mask &= match_mask - 1;
+        }
+        None
+    }
 }
 
 /// Non-faulting prefetch of the target SwissTable group control line (`0x790` stride).
@@ -559,6 +603,10 @@ unsafe fn loop5_collect_pipelined(
         }
     }
 
+    out.reserve(count5);
+    let base_out = out.as_mut_ptr();
+    let mut out_len = out.len();
+
     for i in 0..count5 {
         unsafe {
             let s0 = i + LOOP5_PIPE;
@@ -604,12 +652,15 @@ unsafe fn loop5_collect_pipelined(
                 *(rec.add(0x38) as *const u32),
                 *(rec.add(0x40) as *const u32),
             );
-            out.push(RtBuildDispatchItem {
+            base_out.add(out_len).write(RtBuildDispatchItem {
                 consts: [edx, r8d, r9d, a5_u32],
                 groups_x: gx,
             });
+            out_len += 1;
         }
     }
+    // SAFETY: `out.reserve(count5)` ensured capacity for all `<= count5` emitted items.
+    unsafe { out.set_len(out_len) };
 }
 
 #[inline]
@@ -1070,37 +1121,83 @@ unsafe fn build_b_impl(
             let (mut gc_a, mut grp_a) = load_swiss_header(tbl_a);
             let (mut gc_b, mut grp_b) = load_swiss_header(tbl_b);
 
+            let memo_ptr = scratch.memo.as_mut_ptr();
+            let mut ring_grp = [std::ptr::null::<u8>(); LOOP1_PIPE];
+            let mut ring_tag = [0u8; LOOP1_PIPE];
+            let prime_l1 = |p: usize,
+                            gc_a: u32,
+                            grp_a: *const u8,
+                            gc_b: u32,
+                            grp_b: *const u8,
+                            rg: &mut [*const u8; LOOP1_PIPE],
+                            rt: &mut [u8; LOOP1_PIPE]| {
+                let slot = p & (LOOP1_PIPE - 1);
+                if p < count1 {
+                    let pf_it = items1.add(p * 16);
+                    let pf_key = *(pf_it as *const u64);
+                    let (gc, grp) = if pf_it.add(8).read() == 1 {
+                        (gc_a, grp_a)
+                    } else {
+                        (gc_b, grp_b)
+                    };
+                    if gc != 0 && (grp as usize) >= 0x10000 {
+                        let h = swiss_fmix64(pf_key);
+                        let g = ((h as u32) >> 7) & (gc - 1);
+                        let gp = grp.add((g as usize) * SWISS_GROUP_BYTES);
+                        prefetch_t0(gp);
+                        rg[slot] = gp;
+                        rt[slot] = (h as u8) & 0x7F;
+                    } else {
+                        rg[slot] = std::ptr::null();
+                        rt[slot] = 0;
+                    }
+                } else {
+                    rg[slot] = std::ptr::null();
+                    rt[slot] = 0;
+                }
+            };
+            for p in 0..count1.min(LOOP1_PIPE) {
+                prime_l1(p, gc_a, grp_a, gc_b, grp_b, &mut ring_grp, &mut ring_tag);
+            }
+
             for i in 0..count1 {
                 if (i & 3) == 0 && i + 8 < count1 {
                     prefetch_t0(items1.add((i + 8) * 16));
                 }
-                if i + 4 < count1 {
-                    let pf_it = items1.add((i + 4) * 16);
-                    let pf_key = *(pf_it as *const u64);
-                    if pf_it.add(8).read() == 1 {
-                        prefetch_swiss_group(gc_a, grp_a, pf_key);
-                    } else {
-                        prefetch_swiss_group(gc_b, grp_b, pf_key);
-                    }
-                }
+                let slot = i & (LOOP1_PIPE - 1);
+                let pf_grp = ring_grp[slot];
+                let pf_tag = ring_tag[slot];
+                prime_l1(i + LOOP1_PIPE, gc_a, grp_a, gc_b, grp_b, &mut ring_grp, &mut ring_tag);
+
                 let item = items1.add(i * 16);
                 let flag = item.add(8).read();
                 let key = *(item as *const u64);
                 let is_a = flag == 1;
                 let (tbl, cur_grp) = if is_a { (tbl_a, grp_a) } else { (tbl_b, grp_b) };
-                let (groups, r12) =
-                    crate::lookup::rt_swisstable_find_or_insert_direct(base, tbl, is_a, key);
-                if groups as *const u8 != cur_grp {
-                    let hdr = load_swiss_header(tbl);
-                    if is_a {
-                        gc_a = hdr.0;
-                        grp_a = hdr.1;
-                    } else {
-                        gc_b = hdr.0;
-                        grp_b = hdr.1;
+                let (groups_usize, r12) = if !pf_grp.is_null()
+                    && let Some(val) = swiss_probe_home_group(pf_grp, pf_tag, key)
+                {
+                    (cur_grp as usize, val)
+                } else {
+                    let (groups, val) =
+                        crate::lookup::rt_swisstable_find_or_insert_direct(base, tbl, is_a, key);
+                    if groups as *const u8 != cur_grp {
+                        let hdr = load_swiss_header(tbl);
+                        if is_a {
+                            gc_a = hdr.0;
+                            grp_a = hdr.1;
+                        } else {
+                            gc_b = hdr.0;
+                            grp_b = hdr.1;
+                        }
+                        for p in (i + 1)..count1.min(i + 1 + LOOP1_PIPE) {
+                            prime_l1(p, gc_a, grp_a, gc_b, grp_b, &mut ring_grp, &mut ring_tag);
+                        }
                     }
-                }
-                scratch.memo.push(MemoEntry { groups: groups as usize, val: r12, key });
+                    (groups as usize, val)
+                };
+                // SAFETY: `scratch.memo.reserve(count1)` guarantees capacity for all `0..count1` writes.
+                memo_ptr.add(i).write(MemoEntry { groups: groups_usize, val: r12, key });
 
                 let p58 = *(r12.add(0x58) as *const *const u8);
                 if p58.is_null() {
@@ -1113,17 +1210,20 @@ unsafe fn build_b_impl(
 
                 let (flag_a, flag_b, ran_slow) = if kind0.wrapping_sub(1) < 2 {
                     let mut found = 0u8;
+                    let mut cur58 = p58;
                     let mut p28 = *(r12.add(0x28) as *const *const u8);
+                    let mut limit = (*(p28.add(0x18) as *const u32) & 0x7FFF_FFFF) as usize;
                     let mut k = 0usize;
-                    while k < (*(p28.add(0x18) as *const u32) & 0x7FFF_FFFF) as usize {
-                        let cur58 = *(r12.add(0x58) as *const *const u8);
+                    while k < limit {
                         let id = *(cur58.add(0x38 + k * 0x48) as *const u32) & 0x3FFF_FFFF;
                         if id != 0 {
                             if call_04e3_e340(id) != 0 {
                                 found = 1;
                                 break;
                             }
+                            cur58 = *(r12.add(0x58) as *const *const u8);
                             p28 = *(r12.add(0x28) as *const *const u8);
+                            limit = (*(p28.add(0x18) as *const u32) & 0x7FFF_FFFF) as usize;
                         }
                         k += 1;
                     }
@@ -1133,22 +1233,27 @@ unsafe fn build_b_impl(
                     type Vt128 = unsafe extern "win64" fn(*const u8) -> *const u8;
                     let di = vtbl_fn::<Vt128>(sub, 0x128)(sub);
                     let mut found = 0u8;
+                    let mut cur58 = p58;
                     let mut p28 = *(r12.add(0x28) as *const *const u8);
+                    let mut limit_k = (*(p28.add(0x18) as *const u32) & 0x7FFF_FFFF) as usize;
+                    let mut di_limit = u32::from(*(di.add(0x118) as *const u16));
+                    let mut di_arr = *(di.add(0x110) as *const *const u32);
                     let mut k = 0usize;
-                    while k < (*(p28.add(0x18) as *const u32) & 0x7FFF_FFFF) as usize {
-                        let cur58 = *(r12.add(0x58) as *const *const u8);
+                    while k < limit_k {
                         // `bextr ecx, dword ptr [cur58 + 0x30 + k*0x48], 0x811` (start=17, len=8).
                         let idx = (*(cur58.add(0x30 + k * 0x48) as *const u32) >> 17) & 0xFF;
-                        let limit = u32::from(*(di.add(0x118) as *const u16));
-                        if idx < limit {
-                            let arr = *(di.add(0x110) as *const *const u32);
-                            let id = arr.add(idx as usize).read();
+                        if idx < di_limit {
+                            let id = di_arr.add(idx as usize).read();
                             if id != 0 {
                                 if call_04e3_e340(id) != 0 {
                                     found = 1;
                                     break;
                                 }
+                                cur58 = *(r12.add(0x58) as *const *const u8);
                                 p28 = *(r12.add(0x28) as *const *const u8);
+                                limit_k = (*(p28.add(0x18) as *const u32) & 0x7FFF_FFFF) as usize;
+                                di_limit = u32::from(*(di.add(0x118) as *const u16));
+                                di_arr = *(di.add(0x110) as *const *const u32);
                             }
                         }
                         k += 1;
@@ -1207,6 +1312,9 @@ unsafe fn build_b_impl(
                     tbl_b = swiss_table_ptr(base, tidx as usize, 0);
                     (gc_a, grp_a) = load_swiss_header(tbl_a);
                     (gc_b, grp_b) = load_swiss_header(tbl_b);
+                    for p in (i + 1)..count1.min(i + 1 + LOOP1_PIPE) {
+                        prime_l1(p, gc_a, grp_a, gc_b, grp_b, &mut ring_grp, &mut ring_tag);
+                    }
                     d8e1 = *((base + RVA_FLAG_D8E1) as *const u8) != 0;
                     ((*(r12 as *const u32)) & 0xF, *(r12.add(0x58) as *const *const u8))
                 } else {
@@ -1254,6 +1362,8 @@ unsafe fn build_b_impl(
                     prefix_sum = prefix_sum.wrapping_add(step & 0x7FFF_FFFF);
                 }
             }
+            // SAFETY: every index `0..count1` was initialized before the `p58.is_null()` skip.
+            scratch.memo.set_len(count1);
             batcher.flush(|run_pso, run_items, run_tail| {
                 emit_anchored_run(base, ctx, run_pso, run_items, run_tail, batch_cb);
             });
@@ -1499,7 +1609,10 @@ unsafe fn build_b_impl(
         // --- Loop 4 (RVA 0x0326_1B92..0x0326_1CE2) ---
         emit_stage(STAGE_L4);
         let pso4 = PsoTable::load(base, RVA_PSO_L4_OBJ, RVA_PSO_L4_IDX).lookup(0, 5);
-        vtbl_fn::<VtSetPso>(ctx, 0x60)(ctx, pso4);
+        let cur_pso4 = *(*(ctx.add(8) as *const *const usize)).add(2);
+        if cur_pso4 != pso4 {
+            vtbl_fn::<VtSetPso>(ctx, 0x60)(ctx, pso4);
+        }
         let n4 = *(a5.add(8) as *const u32) as usize;
         if n4 != 0 {
             let arr4 = *(a5 as *const *const u8);
@@ -1512,6 +1625,9 @@ unsafe fn build_b_impl(
             let vt_88 = vtbl_fn::<Vt88>(ctx, 0x88);
             let vt_160 = vtbl_fn::<Vt160>(ctx, 0x160);
             for i4 in 0..n4 {
+                if (i4 & 1) == 0 && i4 + 4 < n4 {
+                    prefetch_t0(arr4.add((i4 + 4) * 0x18));
+                }
                 let e = arr4.add(i4 * 0x18);
                 let r0 = *(e as *const usize);
                 if mode12 {
@@ -1533,7 +1649,10 @@ unsafe fn build_b_impl(
             emit_stage(STAGE_L5);
             call_marker_begin(*(ctx.add(8) as *const *mut u8), 0);
             let pso5 = PsoTable::load(base, RVA_PSO_L5_OBJ, RVA_PSO_L5_IDX).lookup(0, 5);
-            vtbl_fn::<VtSetPso>(ctx, 0x60)(ctx, pso5);
+            let cur_pso5 = *(*(ctx.add(8) as *const *const usize)).add(2);
+            if cur_pso5 != pso5 {
+                vtbl_fn::<VtSetPso>(ctx, 0x60)(ctx, pso5);
+            }
             if is_mode_1_or_2(ctx) {
                 vtbl_fn::<Vt1B0>(ctx, 0x1F0)(ctx, *((base + RVA_840_63A8) as *const usize), 5);
                 vtbl_fn::<Vt1B0>(ctx, 0x1B0)(ctx, *((base + RVA_8D7_A9D0) as *const usize), 3);
@@ -1911,5 +2030,52 @@ mod tests {
         h = h.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
         h ^= h >> 33;
         assert_eq!(got, h);
+    }
+
+    #[test]
+    fn swiss_probe_home_group_matches_occupied_keys_and_handles_collisions() {
+        let mut grp = vec![0x80u8; SWISS_GROUP_BYTES + 3];
+        let base = &mut grp[3..3 + SWISS_GROUP_BYTES]; // intentionally unaligned
+        let put = |buf: &mut [u8], lane: usize, tag: u8, key: u64| {
+            buf[lane] = tag;
+            let off = 0x10 + lane * SWISS_ENTRY_BYTES;
+            buf[off..off + 8].copy_from_slice(&key.to_le_bytes());
+        };
+        put(base, 0, 0x12, 0xAAAA_0000_0000_0001);
+        put(base, 7, 0x12, 0xAAAA_0000_0000_0007); // colliding tag in lane 7
+        put(base, 15, 0x7F, 0xBBBB_0000_0000_0015);
+
+        unsafe {
+            assert_eq!(
+                swiss_probe_home_group(base.as_ptr(), 0x12, 0xAAAA_0000_0000_0001),
+                Some(base.as_mut_ptr().add(0x18))
+            );
+            assert_eq!(
+                swiss_probe_home_group(base.as_ptr(), 0x12, 0xAAAA_0000_0000_0007),
+                Some(base.as_mut_ptr().add(0x18 + 7 * SWISS_ENTRY_BYTES))
+            );
+            assert_eq!(
+                swiss_probe_home_group(base.as_ptr(), 0x7F, 0xBBBB_0000_0000_0015),
+                Some(base.as_mut_ptr().add(0x18 + 15 * SWISS_ENTRY_BYTES))
+            );
+            assert_eq!(swiss_probe_home_group(base.as_ptr(), 0x12, 0xDEAD), None);
+            assert_eq!(swiss_probe_home_group(base.as_ptr(), 0x33, 0xAAAA_0000_0000_0001), None);
+        }
+    }
+
+    #[test]
+    fn select_tail_slice_zero_copy_when_nonzero_and_filters_zeros() {
+        let mk = |tag: u32, gx: u32| RtBuildDispatchItem { consts: [tag, 0, 0, 0], groups_x: gx };
+        let dense = [mk(1, 2), mk(2, 3), mk(3, 4)];
+        let mut tail = Vec::new();
+        let s = select_tail_slice(&dense, &mut tail);
+        assert!(std::ptr::eq(s.as_ptr(), dense.as_ptr()));
+        assert_eq!(s.len(), 3);
+        assert!(tail.is_empty());
+
+        let sparse = [mk(1, 2), mk(2, 0), mk(3, 4)];
+        let s2 = select_tail_slice(&sparse, &mut tail);
+        assert_eq!(s2, &[mk(1, 2), mk(3, 4)]);
+        assert!(std::ptr::eq(s2.as_ptr(), tail.as_ptr()));
     }
 }

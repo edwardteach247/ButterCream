@@ -1463,7 +1463,7 @@ fn install_map_types(base: usize, size: usize) {
 }
 
 // ---------------------------------------------------------------------------
-// 14. `shadow_by_drawing` (`NS3-3.2` / `WL3-M1`, opt-in `LARP_SHADOW_BY_DRAWING=1`)
+// 14. `shadow_by_drawing` (`NS3-3.2` / `WL3-M1`, default ON; `LARP_SHADOW_BY_DRAWING=0` disables)
 // ---------------------------------------------------------------------------
 
 const SHADOW_RANGE_NEW: [u8; 32] = [
@@ -1473,8 +1473,8 @@ const SHADOW_RANGE_NEW: [u8; 32] = [
 const SHADOW_SWITCH_NEW: [u8; 7] = [0xC6, 0x05, 0xF8, 0xFC, 0x7D, 0x07, 0x00];
 
 fn parse_shadow_by_drawing_enabled(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    !raw.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
     })
 }
 
@@ -1536,7 +1536,7 @@ fn install_shadow_by_drawing(base: usize, size: usize) {
         Ok(()) => tracing::info!(
             range_rva = format_args!("{range_rva:#x}"),
             switch_rva = format_args!("{switch_rva:#x}"),
-            "w22: NS3-3.2 WL3-M1 shadow_by_drawing active (LARP_SHADOW_BY_DRAWING=1, Stage 0)"
+            "w22: NS3-3.2 WL3-M1 shadow_by_drawing active (default ON; LARP_SHADOW_BY_DRAWING=0 disables)"
         ),
         Err(e) => tracing::warn!("w22: WL3-M1 shadow_by_drawing skipped: {e}"),
     }
@@ -1973,13 +1973,17 @@ mod tests {
 
     #[test]
     fn shadow_by_drawing_flag_and_titledb_patch_lengths() {
-        assert!(!parse_shadow_by_drawing_enabled(None));
-        assert!(!parse_shadow_by_drawing_enabled(Some("")));
-        assert!(!parse_shadow_by_drawing_enabled(Some("0")));
-        assert!(!parse_shadow_by_drawing_enabled(Some("off")));
+        assert!(parse_shadow_by_drawing_enabled(None));
+        assert!(parse_shadow_by_drawing_enabled(Some("")));
         assert!(parse_shadow_by_drawing_enabled(Some("1")));
         assert!(parse_shadow_by_drawing_enabled(Some("ON")));
         assert!(parse_shadow_by_drawing_enabled(Some("true")));
+        assert!(!parse_shadow_by_drawing_enabled(Some("0")));
+        assert!(!parse_shadow_by_drawing_enabled(Some(" 0 ")));
+        assert!(!parse_shadow_by_drawing_enabled(Some("off")));
+        assert!(!parse_shadow_by_drawing_enabled(Some("OFF")));
+        assert!(!parse_shadow_by_drawing_enabled(Some("false")));
+        assert!(!parse_shadow_by_drawing_enabled(Some("no")));
         let db = TitleDb::retail_1_0_2_1();
         let (range_rva, range_old) =
             shadow_by_drawing_symbol_bytes(db, SymbolId::ShadowByDrawingRange)

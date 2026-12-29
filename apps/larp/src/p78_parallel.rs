@@ -75,7 +75,7 @@ const WORKER_FOLLOWUP_SPIN_ITERS: u32 = 6144;
 const WORKER_IDLE_SPIN_ITERS: u32 = 256;
 const MIN_SLICE_ITEMS: u32 = 96;
 const MIN_CHUNK_SIZE: u32 = 16;
-const DEFAULT_CHUNK_SIZE: u32 = 48;
+const DEFAULT_CHUNK_SIZE: u32 = 24;
 const MAX_CHUNK_SIZE: u32 = 96;
 // Sized so a chunk never hits the per-worker `FN_D918_CAP` ceiling
 // mid-chunk (the root cause of the coastal condo `STATE R <-> M` / `OVER`
@@ -493,7 +493,7 @@ fn configured_workers() -> usize {
 }
 
 /// Resolves the dynamic chunk-steal size from optional `LARP_P78_CHUNK`
-/// (`16..=96`, default `48`), clamped to keep `D918_REFILL_HEADROOM` (`384`)
+/// (`16..=96`, default `24`), clamped to keep `D918_REFILL_HEADROOM` (`384`)
 /// strictly safe mid-chunk against per-worker `FN_D918_CAP`.
 fn resolve_configured_chunk(raw_env: Option<&str>) -> u32 {
     let max_safe = MAX_CHUNK_SIZE.min(D918_HEADROOM_MAX_CHUNK.max(MIN_CHUNK_SIZE));
@@ -3288,8 +3288,9 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         );
     }
 
+    // `p78_w0_join_b0_slices` guarantees `B0_SLICED_ACTIVE` is cleared with `Release`
+    // once all workers complete, avoiding a redundant cache-line-dirtying store here.
     p78_w0_join_b0_slices();
-    B0_SLICED_ACTIVE.store(false, Ordering::Release);
 
     {
         #[cfg(feature = "tracy")]
@@ -3754,9 +3755,9 @@ mod tests {
 
     #[test]
     fn chunk_size_clamps_to_safe_d918_headroom_range() {
-        assert_eq!(resolve_configured_chunk(None), 48);
-        assert_eq!(resolve_configured_chunk(Some("0")), 48);
-        assert_eq!(resolve_configured_chunk(Some("bogus")), 48);
+        assert_eq!(resolve_configured_chunk(None), 24);
+        assert_eq!(resolve_configured_chunk(Some("0")), 24);
+        assert_eq!(resolve_configured_chunk(Some("bogus")), 24);
         assert_eq!(resolve_configured_chunk(Some("1")), 16);
         assert_eq!(resolve_configured_chunk(Some("8")), 16);
         assert_eq!(resolve_configured_chunk(Some("16")), 16);
