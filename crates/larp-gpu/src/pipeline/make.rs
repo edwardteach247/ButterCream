@@ -1321,6 +1321,7 @@ impl Pending {
         if let Some(t0) = late_t0 {
             let elapsed = t0.elapsed();
             let from_blob = super::blobs::last_loaded();
+            note_blob_load_for_stale_cache(from_blob, elapsed);
             if should_log_late_compile(true, elapsed, from_blob) {
                 tracing::info!(
                     pipeline = %self.key,
@@ -4640,10 +4641,91 @@ fn preload_cache_requested(value: Option<&str>, wine: bool, is_amd: bool) -> boo
     }
 }
 
+/// Once-per-`(exe, driver, cache_file)` stale/dropped `D3DSCache` detector
+/// (`NS3-9.1` / `20-tequila 3de2fbab`). Counts disk-blob loads taking `>= 50 ms`;
+/// at `>= 40` writes a persistent marker file and logs once (NEVER deletes
+/// `D3DSCache`, zero boot loops).
+const STALE_SLOW_LOAD_MS: u64 = 50;
+const STALE_SLOW_LOAD_COUNT: u32 = 40;
+static STALE_SLOW_BLOB_LOADS: AtomicU32 = AtomicU32::new(0);
+static STALE_CACHE_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn stale_marker_path(
+    dir: &std::path::Path,
+    exe_hash: u64,
+    driver: i64,
+    cache_id: (u64, u64, u64),
+) -> std::path::PathBuf {
+    dir.join(format!(
+        "stale-{exe_hash:016x}-{:016x}-{:016x}-{:016x}-{:016x}.mark",
+        driver as u64, cache_id.0, cache_id.1, cache_id.2
+    ))
+}
+
+fn stale_cache_record(
+    slow_count: u32,
+    dir: &std::path::Path,
+    exe_hash: u64,
+    driver: i64,
+    cache_id: (u64, u64, u64),
+) -> (bool, bool) {
+    if slow_count < STALE_SLOW_LOAD_COUNT {
+        return (false, false);
+    }
+    let path = stale_marker_path(dir, exe_hash, driver, cache_id);
+    if path.is_file() {
+        return (false, true);
+    }
+    let payload = format!(
+        "exe={exe_hash:016x} driver={} bucket={:016x} file={:016x} made={} slow={slow_count}\n",
+        driver as u64, cache_id.0, cache_id.1, cache_id.2
+    );
+    let wrote = std::fs::write(&path, payload).is_ok();
+    (wrote, false)
+}
+
+fn note_blob_load_for_stale_cache(from_blob: bool, elapsed: Duration) {
+    if !from_blob || elapsed < Duration::from_millis(STALE_SLOW_LOAD_MS) {
+        return;
+    }
+    let count = STALE_SLOW_BLOB_LOADS.fetch_add(1, Ordering::Relaxed) + 1;
+    if count < STALE_SLOW_LOAD_COUNT || STALE_CACHE_LOGGED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Some(dir) = super::blobs::dir() else { return };
+    let Some(cache_id) = crate::drivercache::d3dscache_identity() else { return };
+    let exe = std::env::current_exe().ok().map_or(0u64, |p| {
+        let h = blake3::hash(p.to_string_lossy().as_bytes());
+        u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap_or_default())
+    });
+    let driver = driver_version();
+    let (marked, already) = stale_cache_record(count, dir, exe, driver, cache_id);
+    if marked {
+        tracing::warn!(
+            stale_slow_blob_loads = count,
+            min_ms = STALE_SLOW_LOAD_MS,
+            exe_hash = format_args!("{exe:016x}"),
+            driver,
+            "pipeline: D3DSCache dropped precompiled entries ({count} slow >=50ms disk-blob loads); marked once for this (exe, driver, cache_file) (never deletes D3DSCache)"
+        );
+    } else if already {
+        tracing::info!(
+            stale_slow_blob_loads = count,
+            "pipeline: D3DSCache stale marker already present for this (exe, driver, cache_file); suppressing repeat mark"
+        );
+    }
+}
+
 fn preload_cache_begin() {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::core::Interface;
     let Some(h) = crate::host::host() else { return };
+    if crate::drivercache::d3dscache_truncated() {
+        tracing::warn!(
+            "pipeline: Windows D3DSCache truncated (< code_bytes/4); keeping implicit driver shader cache enabled"
+        );
+        return;
+    }
     let value = std::env::var("LARP_PRELOAD_D3D_CACHE_OFF").ok();
     if !preload_cache_requested(value.as_deref(), crate::host::on_wine(), h.is_amd()) {
         return;
@@ -5284,6 +5366,9 @@ fn listed() {
         }
         if has_cache {
             crate::drivercache::spawn_d3dscache_readahead();
+        }
+        if crate::drivercache::d3dscache_truncated() {
+            preload_cache_end();
         }
         let used_raw: crate::host::FastSet<[u8; 16]> = used_exact
             .iter()
@@ -6708,6 +6793,9 @@ fn progress() {
             }
             let waiting = WAITING.load(Ordering::Relaxed);
             let finished_now = FINISHED.load(Ordering::Relaxed);
+            if crate::drivercache::d3dscache_truncated() {
+                preload_cache_end();
+            }
             if finished_now != last.0 || waiting == 0 {
                 last = (finished_now, Instant::now());
                 post_hold_stall_next = POST_HOLD_STALL_FIRST;
@@ -10346,6 +10434,22 @@ mod tests {
         assert!(!preload_cache_requested(None, true, false));
         assert!(!preload_cache_requested(Some("1"), true, false));
         assert!(!preload_cache_requested(Some("1"), true, true));
+    }
+
+    #[test]
+    fn stale_cache_detector_marks_once_per_tuple_and_ignores_healthy() {
+        let base = std::env::temp_dir().join(format!("larp-stale-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let id = (0x11u64, 0x22u64, 0x33u64);
+        assert_eq!(stale_cache_record(39, &base, 0xAA, 555, id), (false, false));
+        assert_eq!(stale_cache_record(40, &base, 0xAA, 555, id), (true, false));
+        // Second call for the exact same (exe, driver, cache_file) is suppressed.
+        assert_eq!(stale_cache_record(41, &base, 0xAA, 555, id), (false, true));
+        // A different driver or cache file gets its own one-time mark.
+        assert_eq!(stale_cache_record(40, &base, 0xAA, 556, id), (true, false));
+        assert_eq!(stale_cache_record(40, &base, 0xAA, 555, (0x11, 0x22, 0x34)), (true, false));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

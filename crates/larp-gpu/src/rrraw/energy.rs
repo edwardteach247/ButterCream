@@ -43,9 +43,73 @@ pub(crate) struct PackedTarget<'a> {
     pub format: DXGI_FORMAT,
 }
 
-const ROOT: &str = "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=2))";
+const ROOT: &str = "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=2))";
 
-const COUNTS_ROOT: &str = "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=3))";
+const COUNTS_ROOT: &str = "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=3))";
+
+/// Default roughness cutoff above which raw rays yield to the engine's resolve
+/// (`NS3-9.1` / `20-tequila 5a7d2b66`).
+const DEFAULT_ROUGH_CUTOFF: f32 = 0.35;
+/// Minimum alike pixels in the 9x9 window before trusting raw rays (`20-tequila 5a7d2b66`).
+const DEFAULT_MIN_ALIKE: u32 = 20;
+
+static RR_RAW_GUARDS_APPLIED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn rough_from(said: Option<&str>) -> (f32, Option<String>) {
+    let Some(said) = said.map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty()) else {
+        return (DEFAULT_ROUGH_CUTOFF, None);
+    };
+    if matches!(said.as_str(), "all" | "off") {
+        return (1.0, None);
+    }
+    match said.parse::<f32>() {
+        Ok(v) if v >= 1.0 => (1.0, None),
+        Ok(v) if v.is_finite() && v > 0.0 => (v, None),
+        _ => (
+            DEFAULT_ROUGH_CUTOFF,
+            Some(format!("LARP_RR_RAW_ROUGH={said}: expected (0,1] or off; using {DEFAULT_ROUGH_CUTOFF}")),
+        ),
+    }
+}
+
+fn alike_from(said: Option<&str>) -> (u32, Option<String>) {
+    let Some(said) = said.map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty()) else {
+        return (DEFAULT_MIN_ALIKE, None);
+    };
+    if said == "off" {
+        return (0, None);
+    }
+    match said.parse::<u32>() {
+        Ok(n) if n <= 81 => (n, None),
+        _ => (
+            DEFAULT_MIN_ALIKE,
+            Some(format!("LARP_RR_RAW_ALIKE={said}: expected 0..=81 or off; using {DEFAULT_MIN_ALIKE}")),
+        ),
+    }
+}
+
+fn rough_cutoff() -> f32 {
+    static VAL: OnceLock<f32> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        let (v, warn) = rough_from(std::env::var("LARP_RR_RAW_ROUGH").ok().as_deref());
+        if let Some(w) = warn {
+            tracing::warn!("Max Ray Tracing: {w}");
+        }
+        v
+    })
+}
+
+fn min_alike() -> u32 {
+    static VAL: OnceLock<u32> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        let (v, warn) = alike_from(std::env::var("LARP_RR_RAW_ALIKE").ok().as_deref());
+        if let Some(w) = warn {
+            tracing::warn!("Max Ray Tracing: {w}");
+        }
+        v
+    })
+}
 
 pub(super) const PACKING: &str = r#"
 #define BC_FINITE(x) ((asuint(x) & 0x7F800000u) != 0x7F800000u)
@@ -133,7 +197,7 @@ pub(crate) struct Plan<'a> {
     slot: DescriptorSlot,
     reads: [ReadView<'a>; 6],
     writes: [WriteView<'a>; 2],
-    words: [u32; 12],
+    words: [u32; 14],
     groups: [u32; 2],
     counts: Option<(u64, WordBuffers)>,
 }
@@ -230,7 +294,31 @@ fn bindings<'a>(
     targets: [PackedTarget<'a>; 2],
     extent: [u32; 2],
     settings: Params<'a>,
-) -> Result<([ReadView<'a>; 6], [WriteView<'a>; 2], [u32; 12]), &'static str> {
+) -> Result<([ReadView<'a>; 6], [WriteView<'a>; 2], [u32; 14]), &'static str> {
+    let cutoff = rough_cutoff();
+    let alike = min_alike();
+    if cutoff < 1.0 || alike > 0 {
+        let n = RR_RAW_GUARDS_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n == 1 || n.is_multiple_of(1000) {
+            tracing::info!(
+                rr_raw_guards_applied = n,
+                rough_cutoff = cutoff,
+                min_alike = alike,
+                "Max Ray Tracing: rough/small-surface denoiser guard active (rr_raw_guards_applied)"
+            );
+        }
+    }
+    bindings_with_guards(inputs, targets, extent, settings, cutoff, alike)
+}
+
+fn bindings_with_guards<'a>(
+    inputs: Inputs<'a>,
+    targets: [PackedTarget<'a>; 2],
+    extent: [u32; 2],
+    settings: Params<'a>,
+    rough_cutoff: f32,
+    min_alike: u32,
+) -> Result<([ReadView<'a>; 6], [WriteView<'a>; 2], [u32; 14]), &'static str> {
     let blend = settings.force_unit_factor;
     if !(0.0..=1.0).contains(&blend) {
         return Err("raw reflection unit-factor blend must be finite and in 0.0..=1.0");
@@ -283,6 +371,8 @@ fn bindings<'a>(
         extent[0],
         extent[1],
         u32::from(half),
+        rough_cutoff.to_bits(),
+        min_alike,
     ];
     Ok((reads, outputs, words))
 }
@@ -1021,6 +1111,8 @@ cbuffer Set : register(b0) {
     uint width;
     uint height;
     uint half_rays;
+    float rough_cutoff;
+    uint min_alike;
 };
 Texture2D<float4> samples : register(t0);
 Texture2D<uint> rays : register(t1);
@@ -1267,6 +1359,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
         store_sample(dtid.xy, filled ? 0.0 : own_rgb);
         return;
     }
+    // Leave rough surfaces (> rough_cutoff) to the engine's own resolve while
+    // preserving full-target store coverage (bitwise BC_FINITE).
+    if (rough_cutoff < 1.0 && yr0.y > rough_cutoff) {
+        store_sample(dtid.xy, filled ? 0.0 : (BC_FINITE(own_rgb) ? max(own_rgb, 0.0) : 0.0));
+        return;
+    }
 
     float y0 = yr0.x;
     float r0 = yr0.y;
@@ -1293,6 +1391,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
             sum_w2 += w2n;
             cnt_w2 += 1.0;
         }
+    }
+    // Leave small/thin details (< min_alike pixels in 9x9) to the engine's resolve.
+    if (min_alike > 0u && cnt_w2 < float(min_alike)) {
+        store_sample(dtid.xy, filled ? 0.0 : (BC_FINITE(own_rgb) ? max(own_rgb, 0.0) : 0.0));
+        return;
     }
     float w1_0 = 1.0 / (1.0 + s1 * y0);
     float w1_m = w1m_tile[gtid.y * 16u + gtid.x];
@@ -1766,7 +1869,8 @@ pub(super) mod tests {
         fn dispatch_with(&self, f: &mut Fixture, pass: &ComputePass, params: Params<'_>) {
             let target_views = self.targets.each_ref().map(packed);
             let (reads, writes, words) =
-                bindings(self.inputs(), target_views, self.extent, params).unwrap();
+                bindings_with_guards(self.inputs(), target_views, self.extent, params, 1.0, 0)
+                    .unwrap();
             f.dispatch(
                 pass,
                 &reads,
@@ -2353,5 +2457,26 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert_eq!(used(), 1);
         drop(reserved);
         assert_eq!(used(), 0);
+    }
+
+    #[test]
+    fn rrraw_energy_rough_and_alike_guards_and_zero_isfinite() {
+        assert_eq!(rough_from(None), (0.35, None));
+        assert_eq!(rough_from(Some("off")), (1.0, None));
+        assert_eq!(rough_from(Some("all")), (1.0, None));
+        assert_eq!(rough_from(Some("0.5")), (0.5, None));
+        assert!(rough_from(Some("nan")).1.is_some());
+        assert_eq!(rough_from(Some("nan")).0, 0.35);
+        assert_eq!(alike_from(None), (20, None));
+        assert_eq!(alike_from(Some("off")), (0, None));
+        assert_eq!(alike_from(Some("32")), (32, None));
+        assert!(alike_from(Some("82")).1.is_some());
+        assert_eq!(alike_from(Some("82")).0, 20);
+        assert!(ROOT.contains("num32BitConstants=14"));
+        assert!(COUNTS_ROOT.contains("num32BitConstants=14"));
+        assert!(SOURCE.contains("rough_cutoff < 1.0 && yr0.y > rough_cutoff"));
+        assert!(SOURCE.contains("min_alike > 0u && cnt_w2 < float(min_alike)"));
+        assert!(!SOURCE.contains("isfinite("));
+        assert!(!PACKING.contains("isfinite("));
     }
 }

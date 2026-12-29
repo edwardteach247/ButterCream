@@ -2841,6 +2841,18 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
     code
 }
 
+static COLD_SR_MENU_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn should_skip_cold_sr_in_menu(
+    ctx_rr: bool,
+    rr_active: bool,
+    has_sr: bool,
+    paused_or_menu: bool,
+) -> bool {
+    ctx_rr && !rr_active && !has_sr && paused_or_menu
+}
+
 /// `ffxDestroyContext(context, allocator)`.
 pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const c_void) -> u32 {
     if context.is_null() {
@@ -2855,6 +2867,7 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     let owned_ctx = unsafe { Box::from_raw(ctx.cast::<Context>()) };
     if owned_ctx.fsr.is_none() && owned_ctx.xess.is_none() {
         crate::rrraw::clear();
+        crate::rr::detach_guides_if_left_dlss(false);
     }
     drop(owned_ctx);
     reset_guard_forget();
@@ -3778,6 +3791,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let mut made_here = false;
         let mut reused = false;
         let mut settling = false;
+        let mut skipped_cold_sr_menu = false;
         let (feature, old, keep_old, create_oom) = {
             let mut slots = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
             let slot_idx = usize::from(rr);
@@ -3788,6 +3802,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let fits = slot
                 .as_ref()
                 .is_some_and(|f| spare_fits(f, ctx.flags, render, upscale, auto_exposure, rr));
+            if !fits
+                && should_skip_cold_sr_in_menu(
+                    ctx.rr,
+                    rr,
+                    slot.is_some(),
+                    crate::frame::pause_or_map_active(),
+                )
+            {
+                skipped_cold_sr_menu = true;
+                (None, None, false, false)
+            } else {
             let asked = (wanted_render, upscale, auto_exposure, rr);
             let outcome = if fits {
                 (slot.clone(), None, true, false)
@@ -3930,7 +3955,22 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             };
             ctx.sr_slot_live.store(slots[0].is_some(), std::sync::atomic::Ordering::Release);
             outcome
+            }
         };
+        if skipped_cold_sr_menu {
+            let skips = COLD_SR_MENU_SKIPS.fetch_add(1, Relaxed) + 1;
+            if skips == 1 || skips.is_multiple_of(256) {
+                tracing::info!(
+                    dlss_cold_sr_menu_skips = skips,
+                    "DLSS: skipped cold SR creation during menu/loading; using bilinear fallback (dlss_cold_sr_menu_skips)"
+                );
+            }
+            if fallback_bilinear(list, color, render, out, upscale) {
+                state.after_foreign(list);
+                code = FFX_OK;
+            }
+            return;
+        }
         // Keep replaced feature in per-context pool (VRAM-gated) on reuse/flip, or drop outside the lock.
         if let Some(old) = old {
             let cap = if keep_old { crate::rrhold::keep_cap() } else { 0 };
@@ -4147,6 +4187,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         let (clean_color, clean_vectors) =
             sanitize::record_pair(list, state, color, render, vectors, vector_area, Some(depth_ctx));
+        let clean_vectors_raw = clean_vectors;
         let color = clean_color.unwrap_or(color);
         let vectors = clean_vectors.unwrap_or(vectors);
         let hdr = ctx.flags & FFX_HDR != 0;
@@ -4352,8 +4393,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     crate::sharpen::record_from(list, state, &src, out, hdr, strength, mode);
                 }
                 // The frame's depth, motion vectors and camera, for the frame
-                // generated at its present.
-                crate::dlssfg::dispatched(
+                // generated at its present (passing sanitized motion vectors when made).
+                let sanitized_mv = clean_vectors_raw.as_ref().and_then(|ptr| {
+                    // SAFETY: `sanitize::record_pair` already called `list.keep(&v.out)`.
+                    unsafe { ID3D12Resource::from_raw_borrowed(ptr) }.cloned()
+                });
+                crate::dlssfg::dispatched_with_sanitized_vectors(
                     list,
                     title_list,
                     &crate::dlssfg::Dispatched {
@@ -4372,6 +4417,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
                         vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
                     },
+                    sanitized_mv.as_ref(),
                 );
             }
             Some(NgxErrorAction::OomFallback) => {
@@ -5410,5 +5456,14 @@ mod jitter_sign_tests {
             assert_eq!(h.missed(true, true), crate::rrhold::Missed::Absorbed(1));
         }
         assert_eq!(seen.load(std::sync::atomic::Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn cold_sr_creation_is_skipped_only_for_rr_context_in_menu_without_sr() {
+        assert!(super::should_skip_cold_sr_in_menu(true, false, false, true));
+        assert!(!super::should_skip_cold_sr_in_menu(true, false, true, true));
+        assert!(!super::should_skip_cold_sr_in_menu(true, false, false, false));
+        assert!(!super::should_skip_cold_sr_in_menu(true, true, false, true));
+        assert!(!super::should_skip_cold_sr_in_menu(false, false, false, true));
     }
 }
