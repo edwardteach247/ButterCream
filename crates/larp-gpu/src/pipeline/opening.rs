@@ -460,14 +460,34 @@ pub(super) fn is_d3dscache_warm(key: &[u8; 16]) -> bool {
     state.loaded && state.keys.as_ref().is_some_and(|s| s.contains(key))
 }
 
+pub(super) fn d3dscache_warm_count() -> usize {
+    if !d3dscache_warm_track_enabled() {
+        return 0;
+    }
+    D3DSCACHE_WARM
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys
+        .as_ref()
+        .map_or(0, |s| s.len())
+}
+
+#[inline]
+fn insert_d3dscache_warm(state: &mut D3dCacheWarmState, key: [u8; 16]) -> bool {
+    if state.keys.get_or_insert_with(crate::host::FastSet::default).insert(key) {
+        state.dirty = true;
+        true
+    } else {
+        false
+    }
+}
+
 pub(super) fn note_d3dscache_warm(key: [u8; 16]) {
     if !d3dscache_warm_track_enabled() {
         return;
     }
     let mut state = D3DSCACHE_WARM.lock().unwrap_or_else(|e| e.into_inner());
-    if state.keys.get_or_insert_with(crate::host::FastSet::default).insert(key) {
-        state.dirty = true;
-    }
+    insert_d3dscache_warm(&mut state, key);
 }
 
 pub(super) fn save_d3dscache_warm() {
@@ -626,5 +646,22 @@ mod tests {
         assert!(decode_d3dscache_warm(&bytes, 0xDEAD_BEEF, 123_456).is_none());
         assert!(decode_d3dscache_warm(&bytes, 0xCAFE_BABE, 999_999).is_none());
         assert!(decode_d3dscache_warm(&bytes[..bytes.len() - 3], 0xCAFE_BABE, 123_456).is_none());
+    }
+
+    #[test]
+    fn insert_d3dscache_warm_marks_dirty_only_on_new_keys() {
+        let mut state = D3dCacheWarmState {
+            bucket_hash: 1,
+            file_made: 2,
+            loaded: true,
+            dirty: false,
+            keys: None,
+        };
+        let key = [0xABu8; 16];
+        assert!(insert_d3dscache_warm(&mut state, key));
+        assert!(state.dirty);
+        state.dirty = false;
+        assert!(!insert_d3dscache_warm(&mut state, key));
+        assert!(!state.dirty);
     }
 }

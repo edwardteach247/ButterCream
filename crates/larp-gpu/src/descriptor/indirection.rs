@@ -1,7 +1,8 @@
-//! `V3-4.1`: Virtualized Bindless `IndirectionTable` (`4.75 MiB` ReBAR `GPU_UPLOAD`,
-//! 16-shard ABA-safe lock-free physical slot freelist + GPU frame quarantine) AND
-//! Unified `32 MiB` ReBAR `SlotTableRing` (`4 × 8 MiB` quadrants for `SLOT_TABLES`,
-//! eliminating per-list `Scratch` chunk churn & MDEI `FALLBACK_TABLE` breaks).
+//! `V3-4.1`: Virtualized Bindless `IndirectionTable` (`4.75 MiB` `GPU_UPLOAD` /
+//! `NVAPI CVV` or `UPLOAD` fallback, 16-shard ABA-safe lock-free physical slot
+//! freelist + GPU frame quarantine) AND Unified `32 MiB` `SlotTableRing`
+//! (`4 × 8 MiB` quadrants for `SLOT_TABLES`, eliminating per-list `Scratch`
+//! chunk churn & MDEI `FALLBACK_TABLE` breaks).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -10,7 +11,7 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
 
-/// Maximum virtual title view slots supported by the `4.75 MiB` ReBAR
+/// Maximum virtual title view slots supported by the `4.75 MiB`
 /// `IndirectionTable` (`1,245,184 × 4 B = 4,980,736 B`; strictly `<= SLOT_STRIDES_COUNT`).
 pub(crate) const VIRTUAL_VIEWS_MAX: u32 = 1_245_184;
 
@@ -44,7 +45,7 @@ pub(crate) fn indirection_table_enabled() -> bool {
             if on {
                 tracing::info!(
                     virtual_max = VIRTUAL_VIEWS_MAX,
-                    "views: 4.75 MiB ReBAR IndirectionTable enabled (default ON; LARP_INDIRECTION_TABLE=0 disables)"
+                    "views: 4.75 MiB IndirectionTable enabled (default ON; LARP_INDIRECTION_TABLE=0 disables)"
                 );
             }
             on
@@ -69,8 +70,23 @@ impl FreelistShard {
     }
 }
 
+/// Classifies the backing heap allocated for [`IndirectionTable`].
+#[inline]
+fn backing_heap_name(card_mapped_ok: bool, gpu_upload_supported: bool) -> &'static str {
+    if card_mapped_ok {
+        if gpu_upload_supported {
+            "GPU_UPLOAD"
+        } else {
+            "NVAPI CVV"
+        }
+    } else {
+        "UPLOAD (system-RAM fallback)"
+    }
+}
+
 /// Lock-free virtual-to-physical bindless descriptor indirection table backed
-/// by a `4.75 MiB` ReBAR `GPU_UPLOAD` buffer (`IndirectionTable[virt] = phys`).
+/// by a `4.75 MiB` buffer (`GPU_UPLOAD` / `NVAPI CVV`, or `UPLOAD` system-RAM
+/// fallback when CPU-visible VRAM is unavailable).
 pub(crate) struct IndirectionTable {
     /// Backing GPU buffer (`None` only in headless unit-test mocks).
     buffer: Option<ID3D12Resource>,
@@ -128,10 +144,20 @@ impl IndirectionTable {
         // is a permanent `title_null` sentinel so OOB shader `UMin(index, VIRTUAL_VIEWS_MAX)`
         // always resolves to `title_null` and NEVER falls back to physical slot 0.
         let bytes = u64::from(virtual_count + 1) * 4;
-        let (buffer, raw_ptr) = match host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes) {
-            Some(made) => made,
-            None => host.upload_buffer(crate::hostmem::Pool::Bind, bytes)?,
-        };
+        let gpu_upload = host.gpu_upload_supported();
+        let (card_mapped_ok, (buffer, raw_ptr)) =
+            match host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes) {
+                Some(made) => (true, made),
+                None => (false, host.upload_buffer(crate::hostmem::Pool::Bind, bytes)?),
+            };
+        let backing = backing_heap_name(card_mapped_ok, gpu_upload);
+        tracing::info!(
+            backing,
+            virtual_count,
+            phys_cap,
+            bytes,
+            "views: IndirectionTable allocated"
+        );
         // SAFETY: `raw_ptr` spans `virtual_count + 1` `u32` elements; `buffer` is live.
         let gpu = unsafe {
             let dst = raw_ptr.cast::<u32>();
@@ -515,7 +541,7 @@ impl IndirectionTable {
 }
 
 // ============================================================================
-// Unified Persistent 32 MiB ReBAR `SLOT_TABLES` Ring (`V3-4.1` + `V3-4.2(d)`)
+// Unified Persistent 32 MiB `SLOT_TABLES` Ring (`V3-4.1` + `V3-4.2(d)`)
 // ============================================================================
 
 /// Total capacity of the unified persistent `SLOT_TABLES` ring (`32 MiB` = `4 × 8 MiB`).
@@ -541,7 +567,7 @@ pub(crate) fn slot_table_ring_enabled() -> bool {
             tracing::info!(
                 on,
                 mb = SLOT_TABLE_RING_BYTES >> 20,
-                "views: unified persistent 32 MiB ReBAR SLOT_TABLES ring (LARP_SLOT_TABLE_RING)"
+                "views: unified persistent 32 MiB SLOT_TABLES ring (LARP_SLOT_TABLE_RING)"
             );
             on
         })
@@ -799,14 +825,22 @@ fn slot_table_ring() -> Option<&'static SlotTableRing> {
     SLOT_TABLE_RING
         .get_or_init(|| {
             let host = crate::host::host()?;
-            let (buffer, data) = match host.card_mapped_buffer(crate::hostmem::Pool::Bind, SLOT_TABLE_RING_BYTES) {
-                Some(made) => made,
-                None => host.upload_buffer(crate::hostmem::Pool::Bind, SLOT_TABLE_RING_BYTES)?,
-            };
+            let gpu_upload = host.gpu_upload_supported();
+            let (card_mapped_ok, (buffer, data)) =
+                match host.card_mapped_buffer(crate::hostmem::Pool::Bind, SLOT_TABLE_RING_BYTES) {
+                    Some(made) => (true, made),
+                    None => (false, host.upload_buffer(crate::hostmem::Pool::Bind, SLOT_TABLE_RING_BYTES)?),
+                };
+            let backing = backing_heap_name(card_mapped_ok, gpu_upload);
+            tracing::info!(
+                backing,
+                mb = SLOT_TABLE_RING_BYTES >> 20,
+                "views: SLOT_TABLES ring allocated"
+            );
             // SAFETY: live resource.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let chunk_raw = buffer.as_raw() as usize;
-            crate::host::name(&buffer, || "unified ReBAR SLOT_TABLES ring (32 MiB)".to_owned());
+            crate::host::name(&buffer, || format!("unified SLOT_TABLES ring (32 MiB, {backing})"));
             SLOT_TABLE_RING_CHUNK.store(chunk_raw, Ordering::Release);
             Some(SlotTableRing {
                 buffer,
@@ -821,7 +855,7 @@ fn slot_table_ring() -> Option<&'static SlotTableRing> {
 }
 
 /// Returns the permanent `ID3D12Resource`, raw chunk identity, GPU base VA, and
-/// byte width of the unified 32 MiB ReBAR `SLOT_TABLES` ring.
+/// byte width of the unified 32 MiB `SLOT_TABLES` ring.
 #[inline]
 pub(crate) fn slot_table_ring_resource() -> Option<(&'static ID3D12Resource, usize, u64, u64)> {
     let r = slot_table_ring()?;
@@ -871,7 +905,7 @@ pub(crate) fn slot_table_ring_touch_quad(quad_abs: u64) -> bool {
     cur_after.saturating_sub(quad_abs) <= 1
 }
 
-/// Lock-free aligned slab allocation from the unified 32 MiB ReBAR `SLOT_TABLES` ring.
+/// Lock-free aligned slab allocation from the unified 32 MiB `SLOT_TABLES` ring.
 /// Returns `(chunk_raw, byte_offset, cpu_ptr, quad_abs)`.
 #[inline]
 pub(crate) fn slot_table_ring_alloc(bytes: u64, align: u64) -> Option<(usize, u64, *mut u8, u64)> {
@@ -1267,5 +1301,13 @@ mod tests {
         assert_eq!(q_tail, 1);
         assert!(tail < big, "64 KiB bypass must preserve existing TLS chunk tail");
         assert_eq!(g.cursor.0.load(Ordering::Acquire), before_big + TLS_RING_CHUNK_BYTES);
+    }
+
+    #[test]
+    fn backing_heap_name_distinguishes_gpu_upload_cvv_and_upload_fallback() {
+        assert_eq!(backing_heap_name(true, true), "GPU_UPLOAD");
+        assert_eq!(backing_heap_name(true, false), "NVAPI CVV");
+        assert_eq!(backing_heap_name(false, true), "UPLOAD (system-RAM fallback)");
+        assert_eq!(backing_heap_name(false, false), "UPLOAD (system-RAM fallback)");
     }
 }

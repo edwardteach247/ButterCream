@@ -884,6 +884,7 @@ struct LibShardVault {
     epochs_pruned: AtomicBool,
     lib_hits: AtomicU64,
     lib_misses: AtomicU64,
+    slow_lib_loads: AtomicU64,
     lib_stored: AtomicU64,
     lib_sealed: AtomicU64,
 }
@@ -1000,6 +1001,7 @@ impl LibShardVault {
             epochs_pruned: AtomicBool::new(false),
             lib_hits: AtomicU64::new(0),
             lib_misses: AtomicU64::new(0),
+            slow_lib_loads: AtomicU64::new(0),
             lib_stored: AtomicU64::new(0),
             lib_sealed: AtomicU64::new(0),
         }
@@ -1277,8 +1279,14 @@ impl LibShardVault {
     ) -> Option<ID3D12PipelineState> {
         let (slot, shard) = self.lookup_slot_if_loaded(key)?;
         let wname = encode_wide_key(name)?;
+        let load_t0 = Instant::now();
         match load_lib(&shard.lib, windows::core::PCWSTR(wname.as_ptr())) {
             Ok(pso) => {
+                if is_slow_lib_load(load_t0.elapsed()) {
+                    self.slow_lib_loads.fetch_add(1, Relaxed);
+                    SLOW_LIB_LOADS.fetch_add(1, Relaxed);
+                }
+                super::opening::note_d3dscache_warm(*key);
                 slot.hits_this_session.fetch_add(1, Relaxed);
                 slot.last_used_frame.store(crate::frame::current(), Relaxed);
                 self.lib_hits.fetch_add(1, Relaxed);
@@ -1296,8 +1304,14 @@ impl LibShardVault {
     ) -> Option<ID3D12PipelineState> {
         let (slot, shard) = self.lookup_slot_and_load(key)?;
         let wname = encode_wide_key(name)?;
+        let load_t0 = Instant::now();
         match load_lib(&shard.lib, windows::core::PCWSTR(wname.as_ptr())) {
             Ok(pso) => {
+                if is_slow_lib_load(load_t0.elapsed()) {
+                    self.slow_lib_loads.fetch_add(1, Relaxed);
+                    SLOW_LIB_LOADS.fetch_add(1, Relaxed);
+                }
+                super::opening::note_d3dscache_warm(*key);
                 slot.hits_this_session.fetch_add(1, Relaxed);
                 self.lib_hits.fetch_add(1, Relaxed);
                 Some(pso)
@@ -3805,6 +3819,15 @@ pub(crate) fn schedule_cache_gc(
 /// Host pipelines made, and created from their blobs, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
+/// `ID3D12PipelineLibrary1::Load*` calls taking `>= SLOW_LIB_LOAD_MS` (AMD cold
+/// `D3DSCache` synchronous driver compile returning `Ok`).
+pub(crate) static SLOW_LIB_LOADS: AtomicU64 = AtomicU64::new(0);
+pub(super) const SLOW_LIB_LOAD_MS: u64 = 25;
+
+#[inline]
+fn is_slow_lib_load(elapsed: std::time::Duration) -> bool {
+    elapsed >= std::time::Duration::from_millis(SLOW_LIB_LOAD_MS)
+}
 
 /// The pipeline creations running now: thread, what (load, make), the
 /// pipeline, and since when (`crate::host::now_us`).
@@ -5872,13 +5895,14 @@ fn say(at: &str) {
     let cache_gc_indexed = crate::cache_gc::indexed_binary_count();
     let (recent_runs_in, recent_runs_kept, recent_runs_dropped, recent_run_id) =
         super::recent::stats();
-    let (lib_hits, lib_misses, lib_stored, lib_sealed) = store()
+    let (lib_hits, lib_misses, slow_lib_loads, lib_stored, lib_sealed) = store()
         .and_then(|s| s.lib_vault.get())
         .and_then(|v| v.as_ref())
-        .map_or((0, 0, 0, 0), |v| {
+        .map_or((0, 0, 0, 0, 0), |v| {
             (
                 v.lib_hits.load(Relaxed),
                 v.lib_misses.load(Relaxed),
+                v.slow_lib_loads.load(Relaxed),
                 v.lib_stored.load(Relaxed),
                 v.lib_sealed.load(Relaxed),
             )
@@ -5893,6 +5917,7 @@ fn say(at: &str) {
         warming_root_sig_skipped,
         lib_hits,
         lib_misses,
+        slow_lib_loads,
         lib_stored,
         lib_sealed,
         pack_hits,
@@ -7973,5 +7998,13 @@ mod w11_blobs_tests {
         drop(reopened);
         let _ = std::fs::remove_dir_all(&shard_dir);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn slow_lib_load_threshold_classifies_cold_driver_stalls() {
+        assert!(!is_slow_lib_load(std::time::Duration::ZERO));
+        assert!(!is_slow_lib_load(std::time::Duration::from_millis(SLOW_LIB_LOAD_MS - 1)));
+        assert!(is_slow_lib_load(std::time::Duration::from_millis(SLOW_LIB_LOAD_MS)));
+        assert!(is_slow_lib_load(std::time::Duration::from_millis(SLOW_LIB_LOAD_MS + 1)));
     }
 }

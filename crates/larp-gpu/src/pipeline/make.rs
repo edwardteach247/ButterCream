@@ -6535,6 +6535,7 @@ fn is_loading_cache(loaded: u64, compiled: u64, warmed_queued: u64, of: u64) -> 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WarmKind {
     WarmReuse,
+    ColdDriverCache,
     ManifestSkip,
     ColdRebuild,
 }
@@ -6543,6 +6544,7 @@ impl WarmKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::WarmReuse => "warm reuse",
+            Self::ColdDriverCache => "cold driver cache via library",
             Self::ManifestSkip => "manifest skip",
             Self::ColdRebuild => "cold rebuild",
         }
@@ -6550,9 +6552,17 @@ impl WarmKind {
 }
 
 fn warm_kind(loaded: u64, skipped: u64, compiled: u64) -> WarmKind {
+    warm_kind_with_slow(loaded, skipped, compiled, 0)
+}
+
+fn warm_kind_with_slow(loaded: u64, skipped: u64, compiled: u64, slow_lib_loads: u64) -> WarmKind {
     if compiled == 0 {
         return if loaded > 0 {
-            WarmKind::WarmReuse
+            if slow_lib_loads > 0 && slow_lib_loads.saturating_mul(4) >= loaded {
+                WarmKind::ColdDriverCache
+            } else {
+                WarmKind::WarmReuse
+            }
         } else if skipped > 0 {
             WarmKind::ManifestSkip
         } else {
@@ -6571,22 +6581,46 @@ struct WarmReport {
     loaded: u64,
     skipped: u64,
     compiled: u64,
+    slow_lib_loads: u64,
     kind: WarmKind,
 }
 
 impl WarmReport {
+    #[cfg(test)]
     fn new(loaded: u64, skipped: u64, compiled: u64) -> Self {
-        Self { loaded, skipped, compiled, kind: warm_kind(loaded, skipped, compiled) }
+        Self::with_slow_lib_loads(loaded, skipped, compiled, 0)
+    }
+
+    fn with_slow_lib_loads(loaded: u64, skipped: u64, compiled: u64, slow_lib_loads: u64) -> Self {
+        Self {
+            loaded,
+            skipped,
+            compiled,
+            slow_lib_loads,
+            kind: warm_kind_with_slow(loaded, skipped, compiled, slow_lib_loads),
+        }
     }
 
     fn message(self) -> String {
-        format!(
-            "pipelines: warm start reusing {} blobs, {} made without ({}); {} already on disk and skipped",
-            self.loaded,
-            self.compiled,
-            self.kind.as_str(),
-            self.skipped
-        )
+        if self.slow_lib_loads > 0 {
+            format!(
+                "pipelines: warm start reusing {} blobs, {} made without ({}); {} already on disk and skipped; {} slow library loads (>={} ms, cold D3DSCache/driver)",
+                self.loaded,
+                self.compiled,
+                self.kind.as_str(),
+                self.skipped,
+                self.slow_lib_loads,
+                super::blobs::SLOW_LIB_LOAD_MS,
+            )
+        } else {
+            format!(
+                "pipelines: warm start reusing {} blobs, {} made without ({}); {} already on disk and skipped",
+                self.loaded,
+                self.compiled,
+                self.kind.as_str(),
+                self.skipped
+            )
+        }
     }
 }
 
@@ -6614,6 +6648,7 @@ fn progress() {
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+        let mut batch_slow_lib_from = super::blobs::SLOW_LIB_LOADS.load(Ordering::Relaxed);
         let mut batch_skipped_from = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
         let mut batch_warmed_from = WARMED_QUEUED.load(Ordering::Relaxed);
         let mut batch_start = Instant::now();
@@ -6706,6 +6741,8 @@ fn progress() {
             let of = made + waiting;
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
+            let slow_lib_loads =
+                super::blobs::SLOW_LIB_LOADS.load(Ordering::Relaxed).saturating_sub(batch_slow_lib_from);
             let skipped = super::blobs::PASSED_OVER.load(Ordering::Relaxed).saturating_sub(batch_skipped_from);
             let warmed_queued = WARMED_QUEUED.load(Ordering::Relaxed).saturating_sub(batch_warmed_from);
             let loading_cache = is_loading_cache(loaded, compiled, warmed_queued, of);
@@ -6715,11 +6752,13 @@ fn progress() {
                 && LISTED_QUEUED.load(Ordering::Relaxed)
                 && warm_logged_at.is_none_or(|at| at.elapsed() >= WARM_LOG_EVERY)
             {
-                let report = WarmReport::new(loaded, skipped, compiled);
+                let report = WarmReport::with_slow_lib_loads(loaded, skipped, compiled, slow_lib_loads);
                 tracing::info!(
                     loaded = report.loaded,
                     skipped = report.skipped,
                     compiled = report.compiled,
+                    slow_lib_loads = report.slow_lib_loads,
+                    d3dscache_warm_keys = super::opening::d3dscache_warm_count(),
                     kind = report.kind.as_str(),
                     "{}",
                     report.message()
@@ -6742,6 +6781,8 @@ fn progress() {
                         tracing::info!(
                             made,
                             loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+                            slow_lib_loads = super::blobs::SLOW_LIB_LOADS.load(Ordering::Relaxed),
+                            d3dscache_warm_keys = super::opening::d3dscache_warm_count(),
                             skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                             created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                             preload_card_stopped = PRELOAD_CARD.is_stopped(),
@@ -6824,6 +6865,7 @@ fn progress() {
                 batch_from = FINISHED.load(Ordering::Relaxed);
                 batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                 batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+                batch_slow_lib_from = super::blobs::SLOW_LIB_LOADS.load(Ordering::Relaxed);
                 batch_skipped_from = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
                 batch_warmed_from = WARMED_QUEUED.load(Ordering::Relaxed);
                 batch_start = Instant::now();
@@ -7124,6 +7166,16 @@ mod banner_eta_and_warm_tests {
         assert_eq!(WarmReport::new(0, 500, 0).kind, WarmKind::ManifestSkip);
         assert_eq!(WarmReport::new(10, 0, 500).kind, WarmKind::ColdRebuild);
         assert_eq!(WarmReport::new(200, 0, 500).kind, WarmKind::WarmReuse);
+        assert_eq!(warm_kind(100, 0, 0), WarmKind::WarmReuse);
+        // Occasional slow load (<25%) stays WarmReuse, but message surfaces count.
+        let minor = WarmReport::with_slow_lib_loads(100, 0, 0, 10);
+        assert_eq!(minor.kind, WarmKind::WarmReuse);
+        assert!(minor.message().contains("10 slow library loads"));
+        // High slow-load ratio (>=25%) classifies as ColdDriverCache rather than WarmReuse.
+        let cold = WarmReport::with_slow_lib_loads(100, 0, 0, 25);
+        assert_eq!(cold.kind, WarmKind::ColdDriverCache);
+        assert!(cold.message().contains("cold driver cache via library"));
+        assert!(cold.message().contains("25 slow library loads"));
     }
 
     #[test]

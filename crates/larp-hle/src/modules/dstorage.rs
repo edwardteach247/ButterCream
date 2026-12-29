@@ -828,6 +828,7 @@ fn maybe_log_stage0_stats() {
         fast_bulk_steals,
         bulk_preworld_normal_holds,
         bulk_prio = bulk_prio_enabled(),
+        bulk_stays_normal = bulk_prio_enabled() && bulk_stays_normal_for_tier(larp_gpu::cpus::usable()),
         bulk_prio_boosts,
         bulk_prio_rt_zlib_boosts,
         bulk_prio_backlog_boosts,
@@ -3184,11 +3185,15 @@ fn scheduler() -> Option<&'static Scheduler> {
             larp_gpu::commit_pressure::last_headroom_bytes().map(|b| b >> 30),
             commit_scale_enabled(),
         );
+        let usable_cpus = larp_gpu::cpus::usable();
+        let bulk_prio_on = bulk_prio_enabled();
+        let bulk_stays_normal = bulk_prio_on && bulk_stays_normal_for_tier(usable_cpus);
         tracing::info!(
             workers = started,
             fast_workers,
             bulk_workers = started.saturating_sub(fast_workers),
-            bulk_below_normal = !keep_normal,
+            bulk_below_normal = effective_bulk_below_normal(keep_normal, bulk_prio_on, usable_cpus),
+            bulk_stays_normal,
             is_hybrid,
             ecores,
             pin_bulk_ecores,
@@ -3705,11 +3710,18 @@ fn bulk_prio_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = default_on_flag(std::env::var("LARP_DSTORAGE_BULK_PRIO").ok().as_deref());
+        let stays_normal = on && bulk_stays_normal_for_tier(larp_gpu::cpus::usable());
         tracing::info!(
             on,
+            stays_normal,
             backlog_pending = BULK_PRIO_BACKLOG_PENDING,
             backlog_max_cpus = BULK_PRIO_BACKLOG_MAX_CPUS,
-            "dstorage: dynamic bulk worker NORMAL boost for large class=3 zlib & 9..=16T backlogs (LARP_DSTORAGE_BULK_PRIO=0: legacy BELOW_NORMAL)"
+            "{}",
+            if stays_normal {
+                "dstorage: bulk workers pinned at NORMAL (no per-batch priority toggles; LARP_DSTORAGE_BULK_PRIO=0: legacy BELOW_NORMAL)"
+            } else {
+                "dstorage: dynamic bulk worker NORMAL boost for large class=3 zlib & 9..=16T backlogs (LARP_DSTORAGE_BULK_PRIO=0: legacy BELOW_NORMAL)"
+            }
         );
         on
     })
@@ -3748,6 +3760,15 @@ fn bulk_want_below_normal(
 #[inline]
 const fn bulk_stays_normal_for_tier(_usable_cpus: usize) -> bool {
     true
+}
+
+#[inline]
+const fn effective_bulk_below_normal(
+    keep_normal: bool,
+    bulk_prio_on: bool,
+    usable_cpus: usize,
+) -> bool {
+    !keep_normal && !(bulk_prio_on && bulk_stays_normal_for_tier(usable_cpus))
 }
 
 #[inline(always)]
@@ -5838,6 +5859,11 @@ fn work(
                     destination_size = job.request.destination_size,
                     options = format_args!("{:#x}", job.request.options),
                     class = job.class,
+                    batched = was_batched,
+                    direct_aligned,
+                    is_bcpack = (job.request.options & BCPACK) != 0,
+                    read_ms = read_us / 1000,
+                    decode_ms = decode_us / 1000,
                     elapsed_ms = elapsed_us / 1000,
                     served = ?result.as_ref().ok(),
                     slow_n,
@@ -10856,6 +10882,10 @@ mod queue_tests {
             bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, false, true, 8),
             (true, false, false)
         );
+        assert!(!effective_bulk_below_normal(false, true, 16));
+        assert!(!effective_bulk_below_normal(false, true, 8));
+        assert!(effective_bulk_below_normal(false, false, 16));
+        assert!(!effective_bulk_below_normal(true, false, 16));
 
         // Hybrid E-core pinning policy (`W23C-5(c)`, ref `11-larp-rtx ca1c2b60`):
         // - uniform / dual-CCD non-hybrid CPUs (`is_hybrid = false`): preserve existing placement
