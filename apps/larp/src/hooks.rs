@@ -13,14 +13,14 @@ static ORIG_SYSDEP_WAKE: AtomicUsize = AtomicUsize::new(0);
 static SYSDEP_FUTEX_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SYSDEP_LINKED_RECHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Packed immutable `SysDependency` wait configuration written once in [`install_sysdep_futex`]
-/// so [`sysdep_worker_wait`] reads a single relaxed `u32` instead of probing `PHASE_AWARE`,
+/// so [`sysdep_worker_wait`] reads a single relaxed `u32` instead of probing
 /// `OnceLock<CachedSpinPolicy>`, `GetCurrentProcessorNumber`, and
 /// `SYSDEP_LINKED_RECHECK` on every call.
 /// - bit 31 (`SYSDEP_CFG_DYNAMIC`): hybrid topology or pre-init -> tail-call dynamic path.
-/// - bit 30 (`SYSDEP_CFG_CHECK_PHASE`): check `larp_core::phase::in_run_phases()` before spinning.
-/// - bits 0..15: cached spin iteration budget for symmetric topologies.
+/// - bits 0..15: cached spin iteration budget for symmetric topologies
+///   (phase-aware zero-spin during `run_phases` is baked ON; `LARP_PHASE_AWARE_SPIN`
+///   retired in NS3-4.4).
 const SYSDEP_CFG_DYNAMIC: u32 = 1 << 31;
-const SYSDEP_CFG_CHECK_PHASE: u32 = 1 << 30;
 const SYSDEP_CFG_ITERS_MASK: u32 = 0xffff;
 static SYSDEP_WAIT_CFG: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(SYSDEP_CFG_DYNAMIC);
@@ -185,12 +185,12 @@ extern "system" fn sysdep_worker_wait(slot: usize) {
             return;
         }
         let cfg = SYSDEP_WAIT_CFG.load(Ordering::Relaxed);
-        if (cfg & SYSDEP_CFG_CHECK_PHASE) != 0 && larp_core::phase::in_run_phases() {
-            sysdep_worker_park(slot);
-            return;
-        }
         if (cfg & SYSDEP_CFG_DYNAMIC) != 0 {
             sysdep_worker_wait_dynamic(slot);
+            return;
+        }
+        if larp_core::phase::in_run_phases() {
+            sysdep_worker_park(slot);
             return;
         }
         if sysdep_spin_wait(awake, cfg & SYSDEP_CFG_ITERS_MASK) {
@@ -201,16 +201,11 @@ extern "system" fn sysdep_worker_wait(slot: usize) {
 }
 
 /// Computes the packed [`SYSDEP_WAIT_CFG`] value for `install_sysdep_futex` on symmetric CPUs.
-fn pack_sysdep_wait_cfg(
-    is_hybrid: bool,
-    in_run_phases: bool,
-    iters: u32,
-    phase_aware: bool,
-) -> u32 {
+fn pack_sysdep_wait_cfg(is_hybrid: bool, in_run_phases: bool, iters: u32) -> u32 {
     if is_hybrid || in_run_phases || iters > SYSDEP_CFG_ITERS_MASK {
         return SYSDEP_CFG_DYNAMIC;
     }
-    iters | if phase_aware { SYSDEP_CFG_CHECK_PHASE } else { 0 }
+    iters
 }
 
 /// Installs the `SysDependency` `WaitOnAddress` futex + Dekker exact wake + linked-pool
@@ -223,12 +218,9 @@ pub fn install_sysdep_futex(blake3_hex: &str, base: usize) {
     SYSDEP_LINKED_RECHECK.store(crate::thread_policy::linked_recheck_enabled(), Ordering::Relaxed);
     let topo = larp_hle::cpus::this_pc();
     let in_run = larp_core::phase::in_run_phases();
-    let phase_aware = !std::env::var("LARP_PHASE_AWARE_SPIN").ok().is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-    });
     let iters = crate::thread_policy::sysdep_spin_iters();
     SYSDEP_WAIT_CFG.store(
-        pack_sysdep_wait_cfg(topo.slow_cores > 0, in_run, iters, phase_aware),
+        pack_sysdep_wait_cfg(topo.slow_cores > 0, in_run, iters),
         Ordering::Release,
     );
     const WAKE_ENTRY: &[u8] = &[
@@ -1399,13 +1391,10 @@ mod ui_pool_tests {
 
     #[test]
     fn pack_sysdep_wait_cfg_encodes_symmetric_and_dynamic_modes() {
-        assert_eq!(super::pack_sysdep_wait_cfg(true, false, 64, true), super::SYSDEP_CFG_DYNAMIC);
-        assert_eq!(super::pack_sysdep_wait_cfg(false, true, 0, true), super::SYSDEP_CFG_DYNAMIC);
-        assert_eq!(
-            super::pack_sysdep_wait_cfg(false, false, 64, true),
-            64 | super::SYSDEP_CFG_CHECK_PHASE
-        );
-        assert_eq!(super::pack_sysdep_wait_cfg(false, false, 16, false), 16);
+        assert_eq!(super::pack_sysdep_wait_cfg(true, false, 64), super::SYSDEP_CFG_DYNAMIC);
+        assert_eq!(super::pack_sysdep_wait_cfg(false, true, 0), super::SYSDEP_CFG_DYNAMIC);
+        assert_eq!(super::pack_sysdep_wait_cfg(false, false, 64), 64);
+        assert_eq!(super::pack_sysdep_wait_cfg(false, false, 16), 16);
     }
 }
 
@@ -2685,8 +2674,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
 /// Installs Wave 17 title-side hooks before any title thread starts:
 /// - `watchdog_table` (opt-in `LARP_TITLE_WATCHDOG=table-probe` AVX probe guard)
 /// - `stream_speed` (`LARP_STREAM_SCORE` / `LARP_STREAM_SPEED_RULE`)
-/// (Note: `0x5ad_a160` frame-batch pool expansion is already installed by `jobpool::install`,
-/// which now also honors `LARP_FRAME_BATCH_POOL=3..=32`.)
+/// (Note: `0x5ad_a160` frame-batch pool expansion is already installed by `jobpool::install`.)
 pub fn wave17_title_hooks(blake3_hex: &str, base: usize) {
     if blake3_hex == crate::watchdog_table::BUILD {
         crate::watchdog_table::install(base);

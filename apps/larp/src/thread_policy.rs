@@ -1,10 +1,10 @@
 //! SysDependency worker futex policy: Dekker exact wake, linked-pool recheck,
-//! and render-half phase-aware spin budget (`LARP_PHASE_AWARE_SPIN`).
+//! and render-half phase-aware spin budget (baked ON; `LARP_PHASE_AWARE_SPIN`
+//! retired in NS3-4.4).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
-const SYSDEP_SPIN_ITERS: u32 = 16;
 const UPDATE_SPIN_ITERS: u32 = 128;
 const MAX_EXACT_SLOTS: usize = 64;
 const SLOT_POOL: usize = 0x08;
@@ -16,17 +16,9 @@ const QUEUE_DEQUEUE: usize = 0x04;
 const QUEUE_SEQS: usize = 0x08;
 const QUEUE_MASK: u32 = 0x7FF;
 
+#[cfg(test)]
 fn parse_default_on(raw: Option<&str>) -> bool {
     !raw.is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-}
-
-/// Plain flag populated once in [`start`] (before any title thread spawns) so
-/// [`sysdep_spin_iters`] avoids repeated `OnceLock` state checks on the hot path.
-static PHASE_AWARE: AtomicBool = AtomicBool::new(true);
-
-fn phase_aware_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| parse_default_on(std::env::var("LARP_PHASE_AWARE_SPIN").ok().as_deref()))
 }
 
 #[inline(always)]
@@ -404,28 +396,15 @@ pub(crate) fn note_linked_recheck_hit() -> u64 {
     hits
 }
 
-fn spin_iters(
-    phase_aware: bool,
-    in_run_phases: bool,
-    budget: SpinBudget,
-) -> u32 {
-    match (phase_aware, in_run_phases) {
-        (true, true) => 0,
-        (true, false) => budget.update,
-        (false, _) => budget.fallback,
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SpinBudget {
-    update: u32,
-    fallback: u32,
+#[inline]
+fn spin_iters(in_run_phases: bool, update_budget: u32) -> u32 {
+    if in_run_phases { 0 } else { update_budget }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct CachedSpinPolicy {
-    fast: SpinBudget,
-    slow: SpinBudget,
+    fast: u32,
+    slow: u32,
     /// Group-0 lower-efficiency (E-core) mask; `0` on symmetric CPUs so the hot
     /// wait path skips querying the current processor index completely.
     e_core_mask: u64,
@@ -439,39 +418,33 @@ fn is_cpu_in_mask(cpu: u32, mask: u64) -> bool {
     cpu < 64 && (mask & (1u64 << cpu)) != 0
 }
 
-/// Computes SysDependency pre-futex spin budgets scaled to the active process
-/// topology (`larp_hle::cpus::Topology`) and whether the calling thread is
-/// currently running on a hybrid E-core.
+/// Computes SysDependency pre-futex update-phase spin budget scaled to the
+/// active process topology (`larp_hle::cpus::Topology`) and whether the calling
+/// thread is currently running on a hybrid E-core.
 ///
 /// Oversubscribed lower-core-count CPUs (e.g. 8C/16T running recording + title
 /// + SysDependency workers) and hybrid Intel cores (longer `PAUSE` latency and
 /// slower E-cores) get shorter spin windows so spinning workers yield instead
 /// of starving runnable threads or piling up on `WaitOnAddress`.
-fn spin_budget_for(topo: &larp_hle::cpus::Topology, on_e_core: bool) -> SpinBudget {
+fn spin_budget_for(topo: &larp_hle::cpus::Topology, on_e_core: bool) -> u32 {
     if topo.logical <= 1 {
-        return SpinBudget { update: 0, fallback: 0 };
+        return 0;
     }
-    let (update, fallback) = match topo.fast_logical() {
-        0..=4 => (8, 4),
-        5..=8 => (16, 8),
-        9..=12 => (32, 8),
-        13..=16 => (64, 16),
-        17..=23 => (96, 16),
-        _ => (UPDATE_SPIN_ITERS, SYSDEP_SPIN_ITERS),
+    let update = match topo.fast_logical() {
+        0..=4 => 8,
+        5..=8 => 16,
+        9..=12 => 32,
+        13..=16 => 64,
+        17..=23 => 96,
+        _ => UPDATE_SPIN_ITERS,
     };
     if topo.slow_cores == 0 {
-        return SpinBudget { update, fallback };
+        return update;
     }
     if on_e_core {
-        SpinBudget {
-            update: (update / 4).clamp(2, 8).min(update),
-            fallback: (fallback / 2).clamp(1, 4).min(fallback),
-        }
+        (update / 4).clamp(2, 8).min(update)
     } else {
-        SpinBudget {
-            update: (update / 2).max(4).min(update),
-            fallback: (fallback / 2).max(2).min(fallback),
-        }
+        (update / 2).max(4).min(update)
     }
 }
 
@@ -500,7 +473,7 @@ fn cached_spin_policy() -> &'static CachedSpinPolicy {
 }
 
 #[inline]
-fn current_spin_budget() -> SpinBudget {
+fn current_spin_budget() -> u32 {
     let policy = cached_spin_policy();
     if policy.e_core_mask == 0 {
         return policy.fast;
@@ -517,11 +490,10 @@ fn current_spin_budget() -> SpinBudget {
 
 #[inline]
 pub(crate) fn sysdep_spin_iters() -> u32 {
-    let phase_aware = PHASE_AWARE.load(Ordering::Relaxed);
-    if phase_aware && larp_core::phase::in_run_phases() {
+    if larp_core::phase::in_run_phases() {
         return 0;
     }
-    spin_iters(phase_aware, false, current_spin_budget())
+    spin_iters(false, current_spin_budget())
 }
 
 pub(crate) fn wake_exact<'a>(
@@ -564,22 +536,18 @@ pub(crate) fn wake_exact<'a>(
 }
 
 pub(crate) fn start() {
-    let phase_aware = phase_aware_enabled();
-    PHASE_AWARE.store(phase_aware, Ordering::Release);
     let policy = cached_spin_policy();
-    if phase_aware {
-        larp_core::phase::enable_run_phases_tracking();
-        tracing::info!(
-            update = policy.fast.update,
-            update_e = policy.slow.update,
-            render = 0,
-            fast_logical = policy.fast_logical,
-            logical = policy.logical,
-            hybrid = policy.hybrid,
-            e_core_mask = format_args!("{:#x}", policy.e_core_mask),
-            "LARP_PHASE_AWARE_SPIN=1: topology-aware SysDependency spin before futex wait depends on run_phases"
-        );
-    }
+    larp_core::phase::enable_run_phases_tracking();
+    tracing::info!(
+        update = policy.fast,
+        update_e = policy.slow,
+        render = 0,
+        fast_logical = policy.fast_logical,
+        logical = policy.logical,
+        hybrid = policy.hybrid,
+        e_core_mask = format_args!("{:#x}", policy.e_core_mask),
+        "phase-aware spin: topology-aware SysDependency spin before futex wait depends on run_phases"
+    );
     tracing::info!("SysDependency workers recheck the linked pool before sleeping");
 }
 
@@ -799,11 +767,8 @@ mod tests {
 
     #[test]
     fn phase_aware_spin_is_long_in_update_and_zero_in_render() {
-        let budget = SpinBudget { update: UPDATE_SPIN_ITERS, fallback: SYSDEP_SPIN_ITERS };
-        assert_eq!(spin_iters(true, false, budget), UPDATE_SPIN_ITERS);
-        assert_eq!(spin_iters(true, true, budget), 0);
-        assert_eq!(spin_iters(false, true, budget), SYSDEP_SPIN_ITERS);
-        assert_eq!(spin_iters(false, false, budget), SYSDEP_SPIN_ITERS);
+        assert_eq!(spin_iters(false, UPDATE_SPIN_ITERS), UPDATE_SPIN_ITERS);
+        assert_eq!(spin_iters(true, UPDATE_SPIN_ITERS), 0);
     }
 
     #[test]
@@ -811,36 +776,32 @@ mod tests {
         use larp_hle::cpus::Topology;
 
         let b = |fast, slow, smt, on_e| spin_budget_for(&Topology::of(fast, slow, smt), on_e);
-        assert_eq!(b(1, 0, false, false), SpinBudget { update: 0, fallback: 0 });
-        assert_eq!(b(2, 0, true, false), SpinBudget { update: 8, fallback: 4 });
-        assert_eq!(b(4, 0, true, false), SpinBudget { update: 16, fallback: 8 });
-        assert_eq!(b(6, 0, true, false), SpinBudget { update: 32, fallback: 8 });
-        assert_eq!(b(8, 0, true, false), SpinBudget { update: 64, fallback: 16 });
-        assert_eq!(b(10, 0, true, false), SpinBudget { update: 96, fallback: 16 });
-        assert_eq!(b(12, 0, true, false), SpinBudget { update: 128, fallback: 16 });
-        assert_eq!(b(16, 0, true, false), SpinBudget { update: 128, fallback: 16 });
+        assert_eq!(b(1, 0, false, false), 0);
+        assert_eq!(b(2, 0, true, false), 8);
+        assert_eq!(b(4, 0, true, false), 16);
+        assert_eq!(b(6, 0, true, false), 32);
+        assert_eq!(b(8, 0, true, false), 64);
+        assert_eq!(b(10, 0, true, false), 96);
+        assert_eq!(b(12, 0, true, false), 128);
+        assert_eq!(b(16, 0, true, false), 128);
         // Symmetric CPUs ignore `on_e_core`.
         assert_eq!(b(8, 0, true, true), b(8, 0, true, false));
 
         // Hybrid CPUs (6P+8E SMT, 8P+16E SMT, 8P+16E non-SMT).
-        assert_eq!(b(6, 8, true, false), SpinBudget { update: 16, fallback: 4 });
-        assert_eq!(b(6, 8, true, true), SpinBudget { update: 8, fallback: 4 });
-        assert_eq!(b(8, 16, true, false), SpinBudget { update: 32, fallback: 8 });
-        assert_eq!(b(8, 16, true, true), SpinBudget { update: 8, fallback: 4 });
-        assert_eq!(b(8, 16, false, false), SpinBudget { update: 8, fallback: 4 });
-        assert_eq!(b(8, 16, false, true), SpinBudget { update: 4, fallback: 4 });
+        assert_eq!(b(6, 8, true, false), 16);
+        assert_eq!(b(6, 8, true, true), 8);
+        assert_eq!(b(8, 16, true, false), 32);
+        assert_eq!(b(8, 16, true, true), 8);
+        assert_eq!(b(8, 16, false, false), 8);
+        assert_eq!(b(8, 16, false, true), 4);
 
-        // Monotonicity and invariants: fallback <= update, E <= P <= symmetric.
+        // Monotonicity and invariants: E <= P <= symmetric.
         for fast_cores in [2, 4, 6, 8, 10, 12, 16] {
             for smt in [false, true] {
                 let sym = b(fast_cores, 0, smt, false);
                 let hyb_p = b(fast_cores, 8, smt, false);
                 let hyb_e = b(fast_cores, 8, smt, true);
-                assert!(sym.fallback <= sym.update);
-                assert!(hyb_p.fallback <= hyb_p.update);
-                assert!(hyb_e.fallback <= hyb_e.update);
-                assert!(hyb_e.update <= hyb_p.update && hyb_p.update <= sym.update);
-                assert!(hyb_e.fallback <= hyb_p.fallback && hyb_p.fallback <= sym.fallback);
+                assert!(hyb_e <= hyb_p && hyb_p <= sym);
             }
         }
 

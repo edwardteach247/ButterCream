@@ -305,19 +305,6 @@ fn omm_inspect_buffer_view_and_sampler_clamp_match_mesh_foliage_contract() {
 }
 
 #[test]
-fn ia_dedup_flag_defaults_on_and_rejects_off_words() {
-    assert!(ia_dedup_for(None));
-    assert!(ia_dedup_for(Some("1")));
-    assert!(ia_dedup_for(Some("on")));
-    assert!(ia_dedup_for(Some("true")));
-    assert!(ia_dedup_for(Some("yes")));
-    assert!(!ia_dedup_for(Some("0")));
-    assert!(!ia_dedup_for(Some("off")));
-    assert!(!ia_dedup_for(Some("FALSE")));
-    assert!(!ia_dedup_for(Some(" no ")));
-}
-
-#[test]
 fn host_ia_mirror_dedups_and_invalidates_cleanly() {
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT};
     let vb0 = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: 0x1000, SizeInBytes: 64, StrideInBytes: 16 };
@@ -1672,16 +1659,6 @@ fn mesh_run_honors_1d_and_2d_3d_d3d12_limits() {
     assert_eq!(super::mesh_run([65_535, 65_535, 1], 4_194_303), super::MeshRun { groups: [65_535, 64, 1], cut_x: false, cut_yz: true });
     assert_eq!(super::mesh_run([16, 16, 65_535], 4_194_303), super::MeshRun { groups: [16, 16, 16_384], cut_x: false, cut_yz: true });
     assert_eq!(super::mesh_run([100_000, 100_000, 100_000], 4_194_303), super::MeshRun { groups: [65_535, 64, 1], cut_x: true, cut_yz: true });
-}
-
-#[test]
-fn singles_at_once_parses_defaults_and_clamps() {
-    assert_eq!(super::parse_singles_at_once(None), 16);
-    assert_eq!(super::parse_singles_at_once(Some("64")), 64);
-    assert_eq!(super::parse_singles_at_once(Some(" 32 ")), 32);
-    assert_eq!(super::parse_singles_at_once(Some("0")), 16);
-    assert_eq!(super::parse_singles_at_once(Some("bad")), 16);
-    assert_eq!(super::parse_singles_at_once(Some("999")), 256);
 }
 
 #[test]

@@ -1142,7 +1142,75 @@ unsafe fn mpmc_dequeue_nonempty(ring: *mut u8, mut tail: u32, mut seq: u32) -> u
     }
 }
 
+/// Returns `(1u32 << shift)` when `ht` encodes `head != tail`, else `0`
+/// (branchless `cmp; setne; shl` on x86-64).
+#[inline(always)]
+fn mpmc_nonempty_bit(ht: u64, shift: u32) -> u32 {
+    u32::from((ht as u32) != ((ht >> 32) as u32)) << shift
+}
+
+/// Fast-checks `seq` with `Acquire` before calling the out-of-line dequeue
+/// helper, skipping false positives when a producer has reserved `head` but
+/// not yet published `seq = tail + 1`. Records `saw_unpublished` instead of
+/// stalling inside `PAUSE` so lower-priority ready rings execute immediately.
+#[inline(always)]
+unsafe fn mpmc_try_pop_ring(ring: *mut u8, tail: u32, saw_unpublished: &mut bool) -> usize {
+    // SAFETY: `ring` points to a valid `0x6008`-byte Vyukov priority ring and
+    // `tail` was loaded from `[ring + 0x04]`.
+    unsafe {
+        let slot_idx = (tail & MPMC_RING_MASK) as usize;
+        let seq = (&*(ring.add(0x08 + slot_idx * 4) as *const AtomicU32)).load(Acquire);
+        let diff = seq.wrapping_sub(tail.wrapping_add(1)) as i32;
+        if diff >= 0 {
+            mpmc_dequeue_nonempty(ring, tail, seq)
+        } else {
+            *saw_unpublished = true;
+            0
+        }
+    }
+}
+
+/// Out-of-line high-to-low consumer over a 4-ring candidate bitmask so the hot
+/// empty-scan loop in [`recomp_mpmc_priority_pop`] keeps minimal register
+/// pressure and zero stack spills.
+#[inline(never)]
+unsafe fn mpmc_pop_chunk_nonempty(
+    top_ring: *mut u8,
+    tails: &[u32; 4],
+    mut mask: u32,
+    saw_unpublished: &mut bool,
+) -> usize {
+    // SAFETY: caller guarantees every set bit `b` in `mask` (strictly within
+    // `0..=3`) corresponds to an in-bounds ring at
+    // `top_ring - (3 - b) * MPMC_RING_STRIDE` with observed `tail = tails[b]`.
+    unsafe {
+        while mask != 0 {
+            let bit = 31 - mask.leading_zeros();
+            mask ^= 1u32 << bit;
+            let idx = (bit as usize) & 3;
+            let ring = top_ring.sub((3 - idx) * MPMC_RING_STRIDE);
+            let val = mpmc_try_pop_ring(ring, tails[idx], saw_unpublished);
+            if val != 0 {
+                return val;
+            }
+        }
+        0
+    }
+}
+
 /// Lock-free multi-priority Vyukov MPMC queue popper (`+0x4d9d9f0`).
+///
+/// Safety note on shadow bitmasks: `MPMC_PRIORITY_PUSH_PROLOGUE` (`+0x4da41a0`)
+/// tail-jumps directly to the unhooked single-ring enqueue at `+0x4da41c0`, and
+/// `recomp_mpmc_priority_push` receives `(queue, item)` with an unclamped `u8`
+/// priority rather than `pool`. Because unhooked title callers may enqueue
+/// straight into `base + prio * 0x6008`, skipping rings via a push-hook bitmask
+/// would risk lost wakeups / dropped jobs.
+///
+/// Instead, this scans descending 4-ring chunks with zero per-ring branches so
+/// OoO execution issues all 4 `head`/`tail` loads in parallel (4x MLP, one
+/// branch per 4 rings) while keeping strict priority-ordered early exit and
+/// deferring `spin_loop()` until returning `0`.
 ///
 /// Layout of `pool` (`*const u8`):
 /// - `[pool + 0x08]`: `*mut u8` base pointer to array of priority rings
@@ -1155,35 +1223,101 @@ pub extern "win64" fn recomp_mpmc_priority_pop(pool: *const u8) -> usize {
             return 0;
         }
         let base = (pool.add(0x08) as *const *mut u8).read();
+        let mut rem = (top_prio as usize) + 1;
         let mut ring = base.add((top_prio as usize) * MPMC_RING_STRIDE);
+        let mut saw_unpublished = false;
 
-        loop {
+        while rem >= 4 {
+            let r0 = ring;
+            let r1 = r0.sub(MPMC_RING_STRIDE);
+            let r2 = r1.sub(MPMC_RING_STRIDE);
+            let r3 = r2.sub(MPMC_RING_STRIDE);
             // Single 64-bit load of adjacent `head` (+0x00) and `tail` (+0x04)
-            // keeps the hot empty-ring scan to ~4 instructions per ring without
-            // speculative L1 prefetches across the 24.5 KiB ring stride.
-            let ht = (&*(ring as *const AtomicU64)).load(Relaxed);
-            let tail = (ht >> 32) as u32;
-            if (ht as u32) != tail {
-                // Fast-check `seq` with `Acquire` before calling the out-of-line
-                // dequeue helper, skipping false positives when a producer has
-                // reserved `head` but not yet published `seq = tail + 1`.
-                let slot_idx = (tail & MPMC_RING_MASK) as usize;
-                let seq = (&*(ring.add(0x08 + slot_idx * 4) as *const AtomicU32)).load(Acquire);
-                let diff = seq.wrapping_sub(tail.wrapping_add(1)) as i32;
-                if diff >= 0 {
-                    let val = mpmc_dequeue_nonempty(ring, tail, seq);
-                    if val != 0 {
-                        return val;
-                    }
-                } else {
-                    core::hint::spin_loop();
+            // for 4 rings back-to-back with no intermediate conditional branches.
+            let ht0 = (&*(r0 as *const AtomicU64)).load(Relaxed);
+            let ht1 = (&*(r1 as *const AtomicU64)).load(Relaxed);
+            let ht2 = (&*(r2 as *const AtomicU64)).load(Relaxed);
+            let ht3 = (&*(r3 as *const AtomicU64)).load(Relaxed);
+            let mask = mpmc_nonempty_bit(ht0, 3)
+                | mpmc_nonempty_bit(ht1, 2)
+                | mpmc_nonempty_bit(ht2, 1)
+                | mpmc_nonempty_bit(ht3, 0);
+            if mask != 0 {
+                let tails = [
+                    (ht3 >> 32) as u32,
+                    (ht2 >> 32) as u32,
+                    (ht1 >> 32) as u32,
+                    (ht0 >> 32) as u32,
+                ];
+                let val = mpmc_pop_chunk_nonempty(r0, &tails, mask, &mut saw_unpublished);
+                if val != 0 {
+                    return val;
                 }
             }
-            if ring == base {
+            if rem == 4 {
+                if saw_unpublished {
+                    core::hint::spin_loop();
+                }
                 return 0;
             }
-            ring = ring.sub(MPMC_RING_STRIDE);
+            rem -= 4;
+            ring = r3.sub(MPMC_RING_STRIDE);
         }
+
+        let val = match rem {
+            1 => {
+                let ht0 = (&*(ring as *const AtomicU64)).load(Relaxed);
+                let tail0 = (ht0 >> 32) as u32;
+                if (ht0 as u32) != tail0 {
+                    mpmc_try_pop_ring(ring, tail0, &mut saw_unpublished)
+                } else {
+                    0
+                }
+            }
+            2 => {
+                let r0 = ring;
+                let r1 = r0.sub(MPMC_RING_STRIDE);
+                let ht0 = (&*(r0 as *const AtomicU64)).load(Relaxed);
+                let ht1 = (&*(r1 as *const AtomicU64)).load(Relaxed);
+                let mask = mpmc_nonempty_bit(ht0, 3) | mpmc_nonempty_bit(ht1, 2);
+                if mask != 0 {
+                    let tails = [0, 0, (ht1 >> 32) as u32, (ht0 >> 32) as u32];
+                    mpmc_pop_chunk_nonempty(r0, &tails, mask, &mut saw_unpublished)
+                } else {
+                    0
+                }
+            }
+            3 => {
+                let r0 = ring;
+                let r1 = r0.sub(MPMC_RING_STRIDE);
+                let r2 = r1.sub(MPMC_RING_STRIDE);
+                let ht0 = (&*(r0 as *const AtomicU64)).load(Relaxed);
+                let ht1 = (&*(r1 as *const AtomicU64)).load(Relaxed);
+                let ht2 = (&*(r2 as *const AtomicU64)).load(Relaxed);
+                let mask = mpmc_nonempty_bit(ht0, 3)
+                    | mpmc_nonempty_bit(ht1, 2)
+                    | mpmc_nonempty_bit(ht2, 1);
+                if mask != 0 {
+                    let tails = [
+                        0,
+                        (ht2 >> 32) as u32,
+                        (ht1 >> 32) as u32,
+                        (ht0 >> 32) as u32,
+                    ];
+                    mpmc_pop_chunk_nonempty(r0, &tails, mask, &mut saw_unpublished)
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
+        if val != 0 {
+            return val;
+        }
+        if saw_unpublished {
+            core::hint::spin_loop();
+        }
+        0
     }
 }
 
@@ -2396,6 +2530,196 @@ mod tests {
                     (r as *const u32).read(),
                     (r.add(0x04) as *const u32).read(),
                     "ring {p} not empty after draining"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mpmc_priority_pop_chunk_boundaries_and_cross_chunk_fallthrough() {
+        for prios in 1..=9usize {
+            let mut rings = vec![0u64; prios * MPMC_RING_STRIDE / 8];
+            let mut pool_words = [0u64; 4];
+            let mut items = vec![[0u8; 16]; prios];
+            unsafe {
+                let r0 = rings.as_mut_ptr().cast::<u8>();
+                for p in 0..prios {
+                    let r = r0.add(p * MPMC_RING_STRIDE);
+                    for i in 0..MPMC_RING_CAP {
+                        (r.add(0x08 + (i as usize) * 4) as *mut u32).write(i);
+                    }
+                }
+                let pool = pool_words.as_mut_ptr().cast::<u8>();
+                (pool.add(0x08) as *mut *mut u8).write(r0);
+                (pool.add(0x18) as *mut i32).write((prios - 1) as i32);
+
+                // Empty scan across every chunk remainder (1, 2, 3, 4, 5..9).
+                assert_eq!(recomp_mpmc_priority_pop(pool), 0, "prios={prios}");
+
+                // Push one item into every priority ring in ascending order and
+                // verify strict descending dequeue order across chunk seams.
+                for (p, item) in items.iter_mut().enumerate() {
+                    item[0x0c] = p as u8;
+                    recomp_mpmc_priority_push(r0, item.as_mut_ptr());
+                }
+                for p in (0..prios).rev() {
+                    let want = items.as_ptr().add(p) as usize;
+                    assert_eq!(
+                        recomp_mpmc_priority_pop(pool),
+                        want,
+                        "prios={prios} expected prio={p}"
+                    );
+                }
+                assert_eq!(recomp_mpmc_priority_pop(pool), 0, "prios={prios}");
+
+                // Mark the highest ring unpublished (head=1, tail=0, seq=0) and
+                // verify fallthrough across chunks reaches priority 0.
+                if prios >= 2 {
+                    let top = r0.add((prios - 1) * MPMC_RING_STRIDE);
+                    (top as *mut u32).write(1);
+                    (top.add(0x04) as *mut u32).write(0);
+                    (top.add(0x08) as *mut u32).write(0);
+                    // Also mark a middle ring unpublished when >= 5 rings exist
+                    // so fallthrough exercises both chunked and remainder paths.
+                    if prios >= 5 {
+                        let mid = r0.add((prios - 4) * MPMC_RING_STRIDE);
+                        (mid as *mut u32).write(1);
+                        (mid.add(0x04) as *mut u32).write(0);
+                        (mid.add(0x08) as *mut u32).write(0);
+                    }
+                    items[0][0x0c] = 0;
+                    recomp_mpmc_priority_push(r0, items[0].as_mut_ptr());
+                    assert_eq!(
+                        recomp_mpmc_priority_pop(pool),
+                        items.as_ptr() as usize,
+                        "prios={prios} cross-chunk fallthrough"
+                    );
+                    assert_eq!(recomp_mpmc_priority_pop(pool), 0, "prios={prios}");
+                }
+            }
+        }
+
+        // Direct test of `mpmc_pop_chunk_nonempty` bit order and `saw_unpublished`.
+        let mut rings = vec![0u64; 4 * MPMC_RING_STRIDE / 8];
+        unsafe {
+            let base = rings.as_mut_ptr().cast::<u8>();
+            let r3 = base.add(3 * MPMC_RING_STRIDE);
+            let r2 = base.add(2 * MPMC_RING_STRIDE);
+            let r0 = base;
+            // Bit 3 (r3): unpublished -> sets saw_unpublished and falls through.
+            (r3 as *mut u32).write(1);
+            (r3.add(0x04) as *mut u32).write(0);
+            (r3.add(0x08) as *mut u32).write(0);
+            // Bit 2 (r2): published 0x2222.
+            (r2 as *mut u32).write(1);
+            (r2.add(0x04) as *mut u32).write(0);
+            (r2.add(0x08) as *mut u32).write(1);
+            (r2.add(0x2008) as *mut usize).write(0x2222);
+            // Bit 0 (r0): published 0x0001.
+            (r0 as *mut u32).write(1);
+            (r0.add(0x04) as *mut u32).write(0);
+            (r0.add(0x08) as *mut u32).write(1);
+            (r0.add(0x2008) as *mut usize).write(0x0001);
+
+            let tails = [0u32; 4];
+            let mut saw_unpub = false;
+            let mask = 0b1101u32;
+            assert_eq!(mpmc_pop_chunk_nonempty(r3, &tails, mask, &mut saw_unpub), 0x2222);
+            assert!(saw_unpub);
+            saw_unpub = false;
+            assert_eq!(mpmc_pop_chunk_nonempty(r3, &tails, 0b0001u32, &mut saw_unpub), 0x0001);
+            assert!(!saw_unpub);
+        }
+    }
+
+    #[test]
+    fn mpmc_priority_queue_cross_chunk_contention_loses_zero_items() {
+        use std::sync::{Arc, Barrier};
+
+        const PRIOS: usize = 8; // 2 full 4-ring descending chunks.
+        const PRODUCERS: usize = 4;
+        const CONSUMERS: usize = 4;
+        const PER_PRODUCER: usize = 1000;
+        const TOTAL: usize = PRODUCERS * PER_PRODUCER;
+
+        let mut rings = vec![0u64; PRIOS * MPMC_RING_STRIDE / 8];
+        let mut pool_words = [0u64; 4];
+        let mut stress_items = vec![[0u8; 16]; TOTAL];
+        for (idx, item) in stress_items.iter_mut().enumerate() {
+            item[0..4].copy_from_slice(&(idx as u32).to_le_bytes());
+            item[0x0c] = (idx % PRIOS) as u8;
+        }
+
+        let r0 = rings.as_mut_ptr().cast::<u8>();
+        let pool = pool_words.as_mut_ptr().cast::<u8>();
+        unsafe {
+            for p in 0..PRIOS {
+                let r = r0.add(p * MPMC_RING_STRIDE);
+                for i in 0..MPMC_RING_CAP {
+                    (r.add(0x08 + (i as usize) * 4) as *mut u32).write(i);
+                }
+            }
+            (pool.add(0x08) as *mut *mut u8).write(r0);
+            (pool.add(0x18) as *mut i32).write((PRIOS - 1) as i32);
+        }
+
+        let seen: Arc<Vec<AtomicU32>> =
+            Arc::new((0..TOTAL).map(|_| AtomicU32::new(0)).collect());
+        let popped = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(PRODUCERS + CONSUMERS));
+        let queue_addr = r0 as usize;
+        let pool_addr = pool as usize;
+        let items_addr = stress_items.as_mut_ptr() as usize;
+
+        let mut handles = Vec::with_capacity(PRODUCERS + CONSUMERS);
+        for pid in 0..PRODUCERS {
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let q = queue_addr as *mut u8;
+                let base_item = items_addr as *mut [u8; 16];
+                for j in 0..PER_PRODUCER {
+                    let idx = pid * PER_PRODUCER + j;
+                    let item = unsafe { base_item.add(idx).cast::<u8>() };
+                    recomp_mpmc_priority_push(q, item);
+                }
+            }));
+        }
+        for _ in 0..CONSUMERS {
+            let (b, seen, popped) =
+                (Arc::clone(&barrier), Arc::clone(&seen), Arc::clone(&popped));
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let p = pool_addr as *const u8;
+                while popped.load(Acquire) < TOTAL {
+                    let ptr = recomp_mpmc_priority_pop(p);
+                    if ptr != 0 {
+                        let id = unsafe { (ptr as *const u32).read_unaligned() } as usize;
+                        assert!(id < TOTAL, "out-of-range item id {id}");
+                        assert_eq!(
+                            seen[id].fetch_add(1, Relaxed),
+                            0,
+                            "duplicate pop for item {id}"
+                        );
+                        popped.fetch_add(1, Release);
+                    } else {
+                        core::hint::spin_loop();
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(popped.load(Acquire), TOTAL);
+        assert!(seen.iter().all(|c| c.load(Acquire) == 1));
+        unsafe {
+            for p in 0..PRIOS {
+                let r = r0.add(p * MPMC_RING_STRIDE);
+                assert_eq!(
+                    (r as *const u32).read(),
+                    (r.add(0x04) as *const u32).read(),
+                    "ring {p} not empty after cross-chunk drain"
                 );
             }
         }

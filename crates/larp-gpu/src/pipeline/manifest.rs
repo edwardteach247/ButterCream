@@ -1073,7 +1073,6 @@ mod tests {
             "LARP_RR_HIT_DISTANCE",
             "LARP_DLSS_RR_SCALE",
             "LARP_DOF",
-            "LARP_IA_DEDUP",
             "LARP_RT_GATHER_BARRIER",
             "LARP_RT_PRIMARY_ISOLATE",
             "LARP_AMD_REPLACE_EXCLUDE",

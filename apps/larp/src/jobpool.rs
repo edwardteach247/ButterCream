@@ -94,14 +94,7 @@ extern "system" fn size_looked_up(table: usize, buckets: u32, hash: u32, default
         Some(v) => format!("an entry of {v}"),
     };
     let scale = SCALE.load(Ordering::Relaxed);
-    let raw_pool = std::env::var("LARP_FRAME_BATCH_POOL").ok();
-    let pool_override = raw_pool
-        .as_deref()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .filter(|n| (3..=32).contains(n));
-    let made = if let Some(size) = pool_override && count != 0 {
-        count.max(size)
-    } else if scale > 1 {
+    let made = if scale > 1 {
         scaled(count, scale)
     } else {
         count
@@ -111,9 +104,7 @@ extern "system" fn size_looked_up(table: usize, buckets: u32, hash: u32, default
          {count} ({entry}, default {default}; {:.1} MiB); made with {made} ({:.1} MiB){}",
         mib(count),
         mib(made),
-        if let Some(size) = pool_override {
-            format!(", LARP_FRAME_BATCH_POOL={size}")
-        } else if scale > 1 {
+        if scale > 1 {
             format!(", LARP_JOBPOOL_SCALE={scale}")
         } else {
             String::new()

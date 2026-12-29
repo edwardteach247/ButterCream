@@ -1293,9 +1293,10 @@ pub(crate) struct State {
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
     input_index: Option<InputKey>,
-    /// Per-host-list mirror of the last VBVs/IBV emitted (`LARP_IA_DEDUP`, default ON,
-    /// `20-tequila 64ef212`, W11C-2) so redundant `IASetVertexBuffers`/`IASetIndexBuffer`
-    /// calls are skipped across title re-binds and `buffer_seq`/frame rollovers.
+    /// Per-host-list mirror of the last VBVs/IBV emitted (`20-tequila 64ef212`,
+    /// W11C-2; baked ON, `LARP_IA_DEDUP` retired in NS3-4.4) so redundant
+    /// `IASetVertexBuffers`/`IASetIndexBuffer` calls are skipped across title
+    /// re-binds and `buffer_seq`/frame rollovers.
     /// Boxed lazily so the 560-byte VBV mirror stays off `State`'s hot cache lines
     /// on compute/mesh lists that never bind vertex/index buffers.
     ia_mirror: Option<Box<HostIaMirror>>,
@@ -4459,44 +4460,9 @@ impl Bits {
 
 #[cfg(test)]
 mod bits_tests;
-/// Default single dynamic slots a list takes at a time (`State::single`).
+/// Default single dynamic slots a list takes at a time (`State::single`;
+/// baked at `16`, `LARP_SINGLES_AT_ONCE` retired in NS3-4.4).
 const DEFAULT_SINGLES_AT_ONCE: u32 = 16;
-
-#[inline]
-fn parse_singles_at_once(value: Option<&str>) -> u32 {
-    value
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_SINGLES_AT_ONCE)
-        .clamp(1, 256)
-}
-
-/// Configurable batch size for `State::single` (`LARP_SINGLES_AT_ONCE`,
-/// default `16`, A/B-able `16` vs `64`, `W14C-8` / `84-victory-ma`).
-#[inline(always)]
-fn singles_at_once() -> u32 {
-    static CACHED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let n = CACHED.load(Ordering::Relaxed);
-    if n != 0 {
-        return n;
-    }
-    #[cold]
-    #[inline(never)]
-    fn init() -> u32 {
-        static VAL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-        let v = *VAL.get_or_init(|| {
-            let n = parse_singles_at_once(std::env::var("LARP_SINGLES_AT_ONCE").ok().as_deref());
-            tracing::info!(
-                singles_at_once = n,
-                "draw: dynamic single-slot batch size (LARP_SINGLES_AT_ONCE)"
-            );
-            n
-        });
-        CACHED.store(v, Ordering::Relaxed);
-        v
-    }
-    init()
-}
 
 /// The most entries a table's list has: a selected entry past it (an index
 /// from a root constant) is not written.
@@ -8494,11 +8460,10 @@ impl State {
                 // SAFETY: `views[..count]` was zeroed and initialized; an open list with live host buffers.
                 unsafe {
                     let slice = std::slice::from_raw_parts(views.as_ptr().cast::<D3D12_VERTEX_BUFFER_VIEW>(), count);
-                    if !ia_dedup_enabled()
-                        || self
-                            .ia_mirror
-                            .get_or_insert_with(HostIaMirror::new_boxed)
-                            .need_vb(list.id(), slice)
+                    if self
+                        .ia_mirror
+                        .get_or_insert_with(HostIaMirror::new_boxed)
+                        .need_vb(list.id(), slice)
                     {
                         l.IASetVertexBuffers(0, Some(slice));
                     }
@@ -8541,11 +8506,10 @@ impl State {
                 Format: DXGI_FORMAT(v.format as i32),
             };
             // SAFETY: an open list; the view names a live host buffer.
-            if !ia_dedup_enabled()
-                || self
-                    .ia_mirror
-                    .get_or_insert_with(HostIaMirror::new_boxed)
-                    .need_ib(list.id(), &view)
+            if self
+                .ia_mirror
+                .get_or_insert_with(HostIaMirror::new_boxed)
+                .need_ib(list.id(), &view)
             {
                 unsafe { l.IASetIndexBuffer(Some(&view)) };
             }
@@ -18060,7 +18024,7 @@ impl State {
     }
 
     /// A single dynamic slot of the view heap `heap_key`
-    /// for this list, taken [`singles_at_once`] at a time and held with the
+    /// for this list, taken [`DEFAULT_SINGLES_AT_ONCE`] at a time and held with the
     /// list's other dynamic slots until its submission has run.
     fn single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
         if self.singles.0 != heap_key {
@@ -18069,7 +18033,7 @@ impl State {
         if let Some(index) = self.singles.1.pop() {
             return Some(index);
         }
-        let batch = singles_at_once();
+        let batch = DEFAULT_SINGLES_AT_ONCE;
         let (first, n) = match host.dynamic(batch) {
             Some(first) => (first, batch),
             None => (host.dynamic(1)?, 1),
@@ -20161,23 +20125,7 @@ impl State {
     }
 
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
-        static SKIP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-        let skip_enabled = match SKIP.load(Ordering::Relaxed) {
-            1 => false,
-            2 => true,
-            _ => {
-                #[cold]
-                #[inline(never)]
-                fn init(slot: &std::sync::atomic::AtomicU8) -> bool {
-                    let on = std::env::var_os("LARP_RAYMISS_SKIP").is_none_or(|v| v != "0");
-                    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-                    on
-                }
-                init(&SKIP)
-            }
-        };
         sky_miss_should_skip(
-            skip_enabled,
             crate::rt::active(),
             crate::ambient::specular_on(),
             p.stages.first().and_then(|s| s.shader.ambient),
@@ -20670,22 +20618,7 @@ impl State {
                             })
                     })
                 };
-                static GLASS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-                let glass = match GLASS.load(Ordering::Relaxed) {
-                    1 => false,
-                    2 => true,
-                    _ => {
-                        #[cold]
-                        #[inline(never)]
-                        fn init(slot: &std::sync::atomic::AtomicU8) -> bool {
-                            let on = std::env::var("LARP_MISS_GLASS_DEPTH").map_or(true, |v| v.trim() != "0");
-                            slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-                            on
-                        }
-                        init(&GLASS)
-                    }
-                };
-                if layer == crate::ambient::MISS_OPAQUE || (glass && layer == crate::ambient::MISS_ALPHA) {
+                if matches!(layer, crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA) {
                     table_depth().or_else(usual).or_else(scanned)
                 } else {
                     usual().or_else(scanned).or_else(table_depth)
@@ -20882,14 +20815,12 @@ fn rays_image<T>(usual: Option<T>, mut others: impl Iterator<Item = (T, bool)>) 
 }
 
 fn sky_miss_should_skip(
-    skip_enabled: bool,
     rt_active: bool,
     specular_on: bool,
     role: Option<crate::ambient::Role>,
     layer: u32,
 ) -> bool {
-    skip_enabled
-        && !rt_active
+    !rt_active
         && !specular_on
         && role == Some(crate::ambient::Role::Miss)
         && matches!(layer, crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)

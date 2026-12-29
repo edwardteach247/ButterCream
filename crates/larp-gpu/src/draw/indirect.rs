@@ -2233,7 +2233,7 @@ impl State {
         if !self.sky_miss_left_out(p) {
             return false;
         }
-        once!("reflections' miss program left out for opaque and transparent surfaces (LARP_RAYMISS_SKIP=0 disables)");
+        once!("reflections' miss program left out for opaque and transparent surfaces");
         self.clear_miss_image(list, p);
         true
     }
@@ -2518,31 +2518,7 @@ pub(crate) fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12Comman
 /// there (`halves`, their dwords, `HostShader::half_views`) whose view has
 /// an unsigned twin (`crate::halves::twin`): (entry, view, twin). Each half
 /// place's view is counted by its format (`crate::halves::looked`).
-/// `LARP_IA_DEDUP` (default ON; `0`/`off`/`false`/`no` disables): skips redundant
-/// `IASetVertexBuffers` / `IASetIndexBuffer` calls when the resolved host views match
-/// what is already bound on the current `HostList` (`20-tequila 64ef212`, W11C-2).
-pub(super) fn ia_dedup_for(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-}
-
-#[inline(always)]
-pub(super) fn ia_dedup_enabled() -> bool {
-    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    let s = STATE.load(Relaxed);
-    if s != 0 {
-        return s == 2;
-    }
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        let on = ia_dedup_for(std::env::var("LARP_IA_DEDUP").ok().as_deref());
-        STATE.store(if on { 2 } else { 1 }, Relaxed);
-        on
-    }
-    init()
-}
-
+///
 /// Whether a 1-argument `ExecuteIndirect` of command-signature `kind`
 /// invalidates cached vertex/index bindings (ref `L3-vibox 3d3c53aa`).
 #[inline]
