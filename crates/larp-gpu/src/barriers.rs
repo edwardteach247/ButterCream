@@ -839,7 +839,7 @@ fn make_tex_entry(
     let prev_srv_clean = (prev_flags & FLAG_SRV_CLEAN) != 0;
     let entered_uav = t.layout[1] == LAYOUT_UNORDERED_ACCESS
         && t.layout[0] != LAYOUT_UNORDERED_ACCESS
-        && (t.layout[0] != LAYOUT_COMMON
+        && (!matches!(t.layout[0], LAYOUT_COMMON | LAYOUT_DIRECT_COMMON)
             || (t.access[0] != ACCESS_COMMON && (t.access[0] & ACCESS_UNORDERED_ACCESS) == 0));
     let uav_clean = entered_uav
         || (sync_covers(t.sync[0], SYNC_ALL_SHADING)
@@ -847,7 +847,7 @@ fn make_tex_entry(
         || (narrowed && prev_uav_clean && access_covers(t.access[0], ACCESS_UNORDERED_ACCESS));
     let entered_srv = is_srv_layout(t.layout[1])
         && !is_srv_layout(t.layout[0])
-        && (t.layout[0] != LAYOUT_COMMON
+        && (!matches!(t.layout[0], LAYOUT_COMMON | LAYOUT_DIRECT_COMMON)
             || (t.access[0] != ACCESS_COMMON && (t.access[0] & ACCESS_SHADER_RESOURCE) == 0));
     let srv_clean = entered_srv
         || (sync_covers(t.sync[0], SYNC_ALL_SHADING)
@@ -2587,9 +2587,108 @@ fn repair_pairs(textures: &mut [Texture]) -> u32 {
     repaired
 }
 
+/// Whether the host GPU adapter is physically AMD (`VendorId == 0x1002`),
+/// matching `Host::is_amd()` so proxy `dxgi.dll` spoofing never hides AMD DCC/HTILE behavior.
+#[inline]
+pub(crate) fn host_amd() -> bool {
+    crate::vendor::vendor() == crate::vendor::AMD
+}
+
+/// Cross-boundary handoff class requiring shared `LAYOUT_COMMON`
+/// (`D3D12_BARRIER_LAYOUT_COMMON == D3D12_BARRIER_LAYOUT_PRESENT == 0`)
+/// instead of queue-local `LAYOUT_DIRECT_COMMON` (`WL-S05`, ref `09-darner` PR #1340).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // External queue/upscaler/Present callers outside `barriers.rs` adopt in W28+.
+pub(crate) enum RestHandoff {
+    /// Stays on the `DIRECT` queue across submissions (preserves AMD DCC/HTILE).
+    DirectOnly,
+    /// Crosses to an async `COMPUTE` queue.
+    ComputeQueue,
+    /// Crosses to a hardware `COPY` queue.
+    CopyQueue,
+    /// Handed to upscaler, Ray Reconstruction, or Frame Generation.
+    UpscalerOrFg,
+    /// Handed to swapchain `Present` (`D3D12_BARRIER_LAYOUT_PRESENT == COMMON`).
+    Present,
+}
+
+/// True when a resource created with `D3D12_RESOURCE_FLAGS` (`flags`) is a
+/// graphics-only render target or depth-stencil buffer eligible to rest in
+/// `LAYOUT_DIRECT_COMMON` on AMD (never `ALLOW_SIMULTANEOUS_ACCESS`).
+#[inline]
+#[allow(dead_code)] // Shared helper for external `host.rs`/`resource.rs` RT/DSV resting callers.
+pub(crate) fn is_graphics_target_flags(flags: u32) -> bool {
+    const RT: u32 = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as u32;
+    const DS: u32 = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32;
+    const SIMUL: u32 = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0 as u32;
+    (flags & (RT | DS)) != 0 && (flags & SIMUL) == 0
+}
+
+/// Resting common layout for a resource across `DIRECT` submissions (`WL-S05`).
+/// On AMD hosts, graphics-only render targets and depth buffers rest in
+/// `LAYOUT_DIRECT_COMMON` (`D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON`) to preserve
+/// DCC/HTILE (`46-49 us -> 1-4 us`/RT); non-AMD hosts, non-RT/DSV resources,
+/// `SIMULTANEOUS_ACCESS` resources, and any cross-queue, upscaler/RR/FG, or
+/// `Present` handoff use shared `LAYOUT_COMMON`.
+#[inline]
+pub(crate) fn resting_common_layout(
+    is_amd: bool,
+    is_graphics_target: bool,
+    handoff: RestHandoff,
+) -> u32 {
+    if is_amd && is_graphics_target && handoff == RestHandoff::DirectOnly {
+        LAYOUT_DIRECT_COMMON
+    } else {
+        LAYOUT_COMMON
+    }
+}
+
+/// Resting layout for `depth_unordered` depth buffers: `LAYOUT_DIRECT_COMMON`
+/// on AMD when async compute is off, `LAYOUT_COMMON` otherwise so cross-queue
+/// `DIRECT <-> COMPUTE` transitions never mismatch queue-exclusive layouts.
+#[inline]
+fn depth_unordered_rest(is_amd: bool, async_compute: bool) -> u32 {
+    let handoff = if async_compute {
+        RestHandoff::ComputeQueue
+    } else {
+        RestHandoff::DirectOnly
+    };
+    resting_common_layout(is_amd, true, handoff)
+}
+
+/// Emits a `LAYOUT_DIRECT_COMMON -> LAYOUT_COMMON` handoff barrier only when
+/// `current_layout == LAYOUT_DIRECT_COMMON` and `handoff != RestHandoff::DirectOnly`.
+#[inline]
+#[allow(dead_code)] // Shared helper for external queue/upscaler/Present handoff call sites.
+pub(crate) fn transition_to_common_for_handoff(
+    resource: *mut core::ffi::c_void,
+    sub: [u32; 6],
+    current_layout: u32,
+    handoff: RestHandoff,
+) -> Option<Texture> {
+    if current_layout != LAYOUT_DIRECT_COMMON || handoff == RestHandoff::DirectOnly {
+        return None;
+    }
+    Some(Texture {
+        sync: [SYNC_ALL, SYNC_ALL],
+        access: [ACCESS_COMMON, ACCESS_COMMON],
+        layout: [LAYOUT_DIRECT_COMMON, LAYOUT_COMMON],
+        resource,
+        sub,
+        flags: 0,
+    })
+}
+
 #[cold]
 #[inline(never)]
-fn side_special(layout: u32, access: u32, sync: u32, depth_unordered: bool, exact_srv: bool) -> (u32, u32, u32) {
+fn side_special_for(
+    layout: u32,
+    access: u32,
+    sync: u32,
+    depth_unordered: bool,
+    exact_srv: bool,
+    depth_rest_layout: u32,
+) -> (u32, u32, u32) {
     if layout == LAYOUT_UNDEFINED {
         return (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, UNDEFINED_SYNC);
     }
@@ -2600,11 +2699,15 @@ fn side_special(layout: u32, access: u32, sync: u32, depth_unordered: bool, exac
     let no_copy = ((sync & SYNC_ALL) != 0) | (sync == SYNC_NONE);
     let sync_with_copy = if no_copy { sync } else { sync | SYNC_COPY };
     let (layout, access, sync) = match layout {
-        LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
+        LAYOUT_DISPLAYED => (
+            resting_common_layout(host_amd(), false, RestHandoff::Present),
+            ACCESS_COMMON,
+            SYNC_ALL,
+        ),
         LAYOUT_UNORDERED_ACCESS if depth_unordered => {
             let no_acc = access == ACCESS_NO_ACCESS;
             (
-                LAYOUT_COMMON,
+                depth_rest_layout,
                 if no_acc { access } else { ACCESS_COMMON },
                 if no_acc { sync } else { sync_with_copy },
             )
@@ -2632,7 +2735,14 @@ fn side_special(layout: u32, access: u32, sync: u32, depth_unordered: bool, exac
 }
 
 #[inline(always)]
-fn side_with(layout: u32, access: u32, sync: u32, depth_unordered: bool, exact_srv: bool) -> (u32, u32, u32) {
+fn side_with_for(
+    layout: u32,
+    access: u32,
+    sync: u32,
+    depth_unordered: bool,
+    exact_srv: bool,
+    depth_rest_layout: u32,
+) -> (u32, u32, u32) {
     let is_undef = layout == LAYOUT_UNDEFINED;
     let is_common =
         (layout == LAYOUT_COMMON) | (layout == LAYOUT_DIRECT_COMMON) | (layout == LAYOUT_COMPUTE_COMMON);
@@ -2642,7 +2752,7 @@ fn side_with(layout: u32, access: u32, sync: u32, depth_unordered: bool, exact_s
             & ((layout == LAYOUT_UNORDERED_ACCESS)
                 | (is_common & ((access & ACCESS_UNORDERED_ACCESS) != 0))));
     if special {
-        return side_special(layout, access, sync, depth_unordered, exact_srv);
+        return side_special_for(layout, access, sync, depth_unordered, exact_srv, depth_rest_layout);
     }
     if is_undef {
         return (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, UNDEFINED_SYNC);
@@ -2651,9 +2761,20 @@ fn side_with(layout: u32, access: u32, sync: u32, depth_unordered: bool, exact_s
     (layout, access, out_sync)
 }
 
+#[cfg(test)]
+#[inline(always)]
+fn side_with(layout: u32, access: u32, sync: u32, depth_unordered: bool, exact_srv: bool) -> (u32, u32, u32) {
+    side_with_for(layout, access, sync, depth_unordered, exact_srv, LAYOUT_COMMON)
+}
+
 #[inline(always)]
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
-    side_with(layout, access, sync, depth_unordered, exact_srv_layout())
+    let depth_rest = if depth_unordered {
+        depth_unordered_rest(host_amd(), crate::queues::compute_queue())
+    } else {
+        LAYOUT_COMMON
+    };
+    side_with_for(layout, access, sync, depth_unordered, exact_srv_layout(), depth_rest)
 }
 
 /// True when a title texture barrier is a pure read-only deactivation
@@ -2697,11 +2818,20 @@ fn readonly_undef_release(
 /// layout, a member of its alias pool, in the common one: the first
 /// barrier that names it leaves UNDEFINED, which any layout may be left
 /// as).
-pub(crate) fn made_in(layout: u32, depth_unordered: bool) -> u32 {
-    match side(layout, ACCESS_COMMON, SYNC_ALL, depth_unordered).0 {
-        LAYOUT_UNDEFINED => LAYOUT_COMMON,
+fn made_in_for(layout: u32, depth_unordered: bool, is_amd: bool, async_compute: bool) -> u32 {
+    let depth_rest = if depth_unordered {
+        depth_unordered_rest(is_amd, async_compute)
+    } else {
+        LAYOUT_COMMON
+    };
+    match side_with_for(layout, ACCESS_COMMON, SYNC_ALL, depth_unordered, exact_srv_layout(), depth_rest).0 {
+        LAYOUT_UNDEFINED => depth_rest,
         layout => layout,
     }
+}
+
+pub(crate) fn made_in(layout: u32, depth_unordered: bool) -> u32 {
+    made_in_for(layout, depth_unordered, host_amd(), crate::queues::compute_queue())
 }
 
 /// A legacy resource state the title creates a texture in, as the layout
@@ -4347,7 +4477,7 @@ fn can_fuse_plane_pass(textures: &[Texture], tex_idx: usize, depth_sub: [u32; 6]
     let Some(target) = textures.get(tex_idx) else {
         return false;
     };
-    if target.layout[0] != LAYOUT_COMMON || target.sub != depth_sub {
+    if !matches!(target.layout[0], LAYOUT_COMMON | LAYOUT_DIRECT_COMMON) || target.sub != depth_sub {
         return false;
     }
     !textures
@@ -4366,16 +4496,17 @@ pub(crate) fn depth_written_discard_enter(planes: u32, sub: [u32; 6]) -> bool {
     planes == 1 || (sub[5] == 1 && sub[4] == 0)
 }
 
-fn depth_written_textures(
+fn depth_written_textures_for(
     resource: *mut core::ffi::c_void,
     sub: [u32; 6],
     discard_enter: bool,
+    rest_layout: u32,
 ) -> [Texture; 2] {
     let write = LAYOUT_DEPTH_STENCIL_WRITE;
-    // D3D12 Enhanced Barriers layout & sync/access compatibility: LAYOUT_COMMON
-    // on a depth texture permits SRV/copy accesses (not UAV or depth-stencil),
-    // so its concrete sync mask must be `SYNC_ALL_SHADING | SYNC_COPY` (never
-    // `SYNC_DEPTH_STENCIL`, which fails `id=1331` without `DEPTH_STENCIL_*`
+    // D3D12 Enhanced Barriers layout & sync/access compatibility: COMMON /
+    // DIRECT_QUEUE_COMMON on a depth texture permits SRV/copy accesses (not UAV
+    // or depth-stencil), so its concrete sync mask must be `SYNC_ALL_SHADING | SYNC_COPY`
+    // (never `SYNC_DEPTH_STENCIL`, which fails `id=1331` without `DEPTH_STENCIL_*`
     // access). On `LAYOUT_UNDEFINED` discard entry (`ACCESS_NO_ACCESS`), all
     // prior depth/shading/copy work may be awaited legally.
     let common_sync = SYNC_ALL_SHADING | SYNC_COPY;
@@ -4394,7 +4525,7 @@ fn depth_written_textures(
         Texture {
             sync: [common_sync, SYNC_DEPTH_STENCIL],
             access: [before_access, ACCESS_DEPTH_STENCIL_WRITE],
-            layout: [LAYOUT_COMMON, write],
+            layout: [rest_layout, write],
             resource,
             sub,
             flags: 0,
@@ -4403,7 +4534,7 @@ fn depth_written_textures(
     let back = Texture {
         sync: [SYNC_DEPTH_STENCIL, common_sync],
         access: [ACCESS_DEPTH_STENCIL_WRITE, before_access],
-        layout: [write, LAYOUT_COMMON],
+        layout: [write, rest_layout],
         resource,
         sub,
         flags: 0,
@@ -4411,10 +4542,21 @@ fn depth_written_textures(
     [enter, back]
 }
 
-/// The barriers that take subresources `sub` of a depth texture from the
-/// common layout to `DEPTH_STENCIL_WRITE` and back: around the pass that draws
-/// a depth plane's twin into the plane (`crate::host::HostList::twin_out`),
-/// where an entry takes those subresources out of `UNORDERED_ACCESS`.
+#[cfg(test)]
+fn depth_written_textures(
+    resource: *mut core::ffi::c_void,
+    sub: [u32; 6],
+    discard_enter: bool,
+) -> [Texture; 2] {
+    depth_written_textures_for(resource, sub, discard_enter, LAYOUT_COMMON)
+}
+
+/// The barriers that take subresources `sub` of a depth texture from its
+/// resting common layout (`LAYOUT_DIRECT_COMMON` on AMD without async compute,
+/// else `LAYOUT_COMMON`) to `DEPTH_STENCIL_WRITE` and back: around the pass
+/// that draws a depth plane's twin into the plane
+/// (`crate::host::HostList::twin_out`), where an entry takes those subresources
+/// out of `UNORDERED_ACCESS`.
 #[allow(dead_code)]
 pub(crate) fn depth_written_sub(
     texture: &crate::resource::HostTexture,
@@ -4422,7 +4564,8 @@ pub(crate) fn depth_written_sub(
     discard_enter: bool,
 ) -> [Texture; 2] {
     use windows::core::Interface;
-    depth_written_textures(texture.texture.as_raw(), sub, discard_enter)
+    let rest_layout = depth_unordered_rest(host_amd(), crate::queues::compute_queue());
+    depth_written_textures_for(texture.texture.as_raw(), sub, discard_enter, rest_layout)
 }
 
 /// A global barrier: sync before and after, access before and after
@@ -4830,6 +4973,8 @@ pub(crate) struct Read {
     copy_zero_copies: Vec<usize>,
     /// Original index into `aliased_copies` matching each entry in `copy_zero_there`.
     copy_zero_picked: Vec<usize>,
+    /// Per-entry in-place UAV zero-clear classification (`WL-S09`); `None` falls back to `CopyZero`.
+    copy_zero_uav: Vec<Option<UavZeroClearKind>>,
     /// Reusable per-resource multiplicity table for O(N) `copied_batch_into` (`res -> (last_idx, state)`).
     copy_zero_seen: crate::host::FastMap<usize, (usize, u8)>,
     /// `(copy_idx, sub)` entries into `Read::copies` for placed `CREATE_NOT_ZEROED`
@@ -5309,6 +5454,7 @@ pub(crate) fn record_prelude_cmds(
     list7: &ID3D12GraphicsCommandList7,
     cmds: &[PreludeCmd],
 ) {
+    let mut uav_heap_bound = false;
     for cmd in cmds {
         match cmd {
             PreludeCmd::Barriers(batches) => graph::record_batches(list7, batches),
@@ -5319,7 +5465,14 @@ pub(crate) fn record_prelude_cmds(
                 discard_resource_sub(list, tex, *sub);
             }
             PreludeCmd::CopyZero { tex, sub, poison } => {
-                if let Some(zeros) = zero_texels() {
+                // `WL-S09`: eligible UAV alias-pool entries were bracketed in UAV layout
+                // by `copied_batch_with_uav_into`; ineligible entries keep `COPY_DEST` + `CopyZero`.
+                // Reuse `PreludeCmd::CopyZero` so `host.rs` `PreludeCmd` matches remain intact.
+                if let Some(kind) = uav_zero_clear_kind_for(tex, *sub, *poison)
+                    && clear_uav_zero_on(list, tex, *sub, kind, !uav_heap_bound)
+                {
+                    uav_heap_bound = true;
+                } else if let Some(zeros) = zero_texels() {
                     let src = if *poison { poison_texels().unwrap_or(zeros) } else { zeros };
                     copy_zeros_on(list7, tex, *sub, src);
                 }
@@ -5327,6 +5480,7 @@ pub(crate) fn record_prelude_cmds(
             PreludeCmd::TwinUavs(twins) => record_twin_uavs(list7, twins),
             PreludeCmd::TwinAliases(twins) => record_twin_aliases(list7, twins),
             PreludeCmd::TwinCopy { depth, twin, sub, colour } => {
+                uav_heap_bound = false;
                 use windows::Win32::Graphics::Direct3D12::{
                     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
                     D3D12_RESOURCE_STATES,
@@ -6487,6 +6641,7 @@ impl Read {
             self.copy_zero_back.clear();
             self.copy_zero_copies.clear();
             self.copy_zero_picked.clear();
+            self.copy_zero_uav.clear();
         }
         self.prior_in_list.clear();
         self.birth_discards.clear();
@@ -6873,8 +7028,13 @@ impl Read {
             };
             (at, tex_raw, depth_unordered, twin_opt)
         };
-        let before = side_with(r.layout[0], r.access[0], r.sync[0], depth_unordered, exact_srv);
-        let mut after = side_with(r.layout[1], r.access[1], r.sync[1], depth_unordered, exact_srv);
+        let depth_rest = if depth_unordered {
+            depth_unordered_rest(host_amd(), crate::queues::compute_queue())
+        } else {
+            LAYOUT_COMMON
+        };
+        let before = side_with_for(r.layout[0], r.access[0], r.sync[0], depth_unordered, exact_srv, depth_rest);
+        let mut after = side_with_for(r.layout[1], r.access[1], r.sync[1], depth_unordered, exact_srv, depth_rest);
         // `WL-A2` (`26-mandy` `e238ef3a3`, GPL-3.0-or-later): keep non-aliased DLSS-RR
         // G-buffer guide targets in their current layout when the title drops them to
         // `LAYOUT_UNDEFINED` without discard before the upscaler reads them.
@@ -9116,13 +9276,18 @@ fn prepare_aliased_zeros(read: &mut Read, do_clears: bool, do_copies: bool, s3_e
         }
     }
     if do_copies {
-        copied_batch_into(
+        let uav_clear_ok = uav_clearer().is_some();
+        copied_batch_with_uav_into(
             &mut read.textures,
             &read.aliased_copies,
+            &read.copies,
+            &read.aliased_copy_poison,
+            uav_clear_ok,
             &mut read.copy_zero_there,
             &mut read.copy_zero_back,
             &mut read.copy_zero_copies,
             &mut read.copy_zero_picked,
+            &mut read.copy_zero_uav,
             &mut read.copy_zero_seen,
             &mut read.widened_sync,
         );
@@ -9191,6 +9356,30 @@ const BETWEEN_COPIES: Global = Global {
     sync: [SYNC_COPY, SYNC_COPY],
     access: [ACCESS_COPY_DEST, ACCESS_COPY_DEST],
 };
+
+/// Scoped inter-run barrier separating physically overlapping in-place UAV zero clears (`WL-S09`).
+const BETWEEN_UAV_CLEARS: Global = Global {
+    sync: [SYNC_CLEAR_UAV, SYNC_CLEAR_UAV],
+    access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+};
+
+/// Scoped inter-run barrier separating mixed `CopyZero` + in-place UAV zero clears (`WL-S09`).
+const BETWEEN_COPIES_OR_UAV_CLEARS: Global = Global {
+    sync: [SYNC_COPY | SYNC_CLEAR_UAV, SYNC_COPY | SYNC_CLEAR_UAV],
+    access: [
+        ACCESS_COPY_DEST | ACCESS_UNORDERED_ACCESS,
+        ACCESS_COPY_DEST | ACCESS_UNORDERED_ACCESS,
+    ],
+};
+
+#[inline]
+const fn between_zero_clears(has_copy: bool, has_uav: bool) -> Global {
+    match (has_copy, has_uav) {
+        (true, true) => BETWEEN_COPIES_OR_UAV_CLEARS,
+        (false, true) => BETWEEN_UAV_CLEARS,
+        _ => BETWEEN_COPIES,
+    }
+}
 
 /// Whether two discard clears/copies may touch overlapping backing bytes:
 /// - Same host `ID3D12Resource`: compare subresource ranges (disjoint mips/slices run in parallel).
@@ -9278,52 +9467,89 @@ fn apply_side_effects_after(
             discard_resource_sub(&list.list, host_tex, sub);
         }
     }
-    if !read.copy_zero_there.is_empty()
-        && let Some(zeros) = zero_texels()
-    {
-        let has_poison = !read.aliased_copy_poison.is_empty();
-        record_in_place(list, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_there);
-        let n = read.copy_zero_there.len();
-        if n == 1 {
-            let at = read.copy_zero_copies[0];
-            let poison = has_poison
-                && read
-                    .copy_zero_picked
-                    .first()
-                    .and_then(|&p| read.aliased_copy_poison.get(p).copied())
-                    .unwrap_or(false);
-            let src = if poison { poison_texels().unwrap_or(zeros) } else { zeros };
-            copy_zeros(list, &read.copies[at], read.copy_zero_there[0].sub, src);
-            discard_zero::note_batch(1, 1);
-        } else {
-            read.clear_spans.clear();
-            read.clear_spans.extend(
-                read.copy_zero_there
-                    .iter()
-                    .zip(&read.copy_zero_copies)
-                    .map(|(t, &at)| exact_clear_span(&read.copies[at], t.sub)),
-            );
-            let spans = &read.clear_spans;
-            discard_zero::runs_apart_into(n, |j, k| clears_overlap(spans[j], spans[k]), &mut read.clear_runs);
-            discard_zero::note_batch(n, read.clear_runs.len());
-            for (run_idx, run) in read.clear_runs.iter().enumerate() {
-                if run_idx > 0 {
-                    record_for_list(list, &[BETWEEN_COPIES], &[], &[]);
-                }
-                for idx in run.clone() {
-                    let at = read.copy_zero_copies[idx];
+    if !read.copy_zero_there.is_empty() {
+        let has_uav = read.copy_zero_uav.iter().any(Option::is_some);
+        let has_copy = read.copy_zero_uav.len() < read.copy_zero_there.len()
+            || read.copy_zero_uav.iter().any(Option::is_none);
+        let zeros = if has_copy { zero_texels() } else { None };
+        if has_uav || zeros.is_some() {
+            let has_poison = !read.aliased_copy_poison.is_empty();
+            record_in_place(list, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_there);
+            let n = read.copy_zero_there.len();
+            let mut uav_heap_bound = false;
+            let mut any_uav_cleared = false;
+            if n == 1 {
+                let at = read.copy_zero_copies[0];
+                if let Some(kind) = read.copy_zero_uav.first().copied().flatten() {
+                    if clear_uav_zero_on(
+                        &list.list,
+                        &read.copies[at],
+                        read.copy_zero_there[0].sub,
+                        kind,
+                        true,
+                    ) {
+                        any_uav_cleared = true;
+                    }
+                } else if let Some(zeros) = zeros {
                     let poison = has_poison
                         && read
                             .copy_zero_picked
-                            .get(idx)
+                            .first()
                             .and_then(|&p| read.aliased_copy_poison.get(p).copied())
                             .unwrap_or(false);
                     let src = if poison { poison_texels().unwrap_or(zeros) } else { zeros };
-                    copy_zeros(list, &read.copies[at], read.copy_zero_there[idx].sub, src);
+                    copy_zeros(list, &read.copies[at], read.copy_zero_there[0].sub, src);
+                }
+                discard_zero::note_batch(1, 1);
+            } else {
+                read.clear_spans.clear();
+                read.clear_spans.extend(
+                    read.copy_zero_there
+                        .iter()
+                        .zip(&read.copy_zero_copies)
+                        .map(|(t, &at)| exact_clear_span(&read.copies[at], t.sub)),
+                );
+                let spans = &read.clear_spans;
+                discard_zero::runs_apart_into(n, |j, k| clears_overlap(spans[j], spans[k]), &mut read.clear_runs);
+                discard_zero::note_batch(n, read.clear_runs.len());
+                let between = between_zero_clears(has_copy, has_uav);
+                for (run_idx, run) in read.clear_runs.iter().enumerate() {
+                    if run_idx > 0 {
+                        record_for_list(list, &[between], &[], &[]);
+                    }
+                    for idx in run.clone() {
+                        let at = read.copy_zero_copies[idx];
+                        if let Some(kind) = read.copy_zero_uav.get(idx).copied().flatten() {
+                            if clear_uav_zero_on(
+                                &list.list,
+                                &read.copies[at],
+                                read.copy_zero_there[idx].sub,
+                                kind,
+                                !uav_heap_bound,
+                            ) {
+                                uav_heap_bound = true;
+                                any_uav_cleared = true;
+                            }
+                        } else if let Some(zeros) = zeros {
+                            let poison = has_poison
+                                && read
+                                    .copy_zero_picked
+                                    .get(idx)
+                                    .and_then(|&p| read.aliased_copy_poison.get(p).copied())
+                                    .unwrap_or(false);
+                            let src = if poison { poison_texels().unwrap_or(zeros) } else { zeros };
+                            copy_zeros(list, &read.copies[at], read.copy_zero_there[idx].sub, src);
+                        }
+                    }
                 }
             }
+            if any_uav_cleared {
+                // `SetDescriptorHeaps` clobbered the title's bound heap; force full rebind
+                // (preserving `heaps_only_lost()` semantics) before the next draw/dispatch.
+                list.mark_heaps_and_compute_lost();
+            }
+            record_in_place(list, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_back);
         }
-        record_in_place(list, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_back);
     }
     if !read.twin_aliases.is_empty() {
         list.twin_aliases(&read.twin_aliases);
@@ -9343,6 +9569,7 @@ fn apply_side_effects_after(
         read.copy_zero_back.clear();
         read.copy_zero_copies.clear();
         read.copy_zero_picked.clear();
+        read.copy_zero_uav.clear();
     }
 }
 
@@ -9575,6 +9802,7 @@ fn title_groups_post_state_cold(
         read.copy_zero_back.clear();
         read.copy_zero_copies.clear();
         read.copy_zero_picked.clear();
+        read.copy_zero_uav.clear();
     }
     if do_clears | do_copies {
         prepare_aliased_zeros(read, do_clears, do_copies, s3_l2_flush);
@@ -10479,7 +10707,7 @@ impl VirtualBarrierState {
                 let ptr = std::sync::Arc::as_ptr(&copy) as usize;
                 let nidx = self.intern_named_owned(copy, ptr, written);
                 if texture.layout[0] == texture.layout[1]
-                    && texture.layout[0] != LAYOUT_COMMON
+                    && !matches!(texture.layout[0], LAYOUT_COMMON | LAYOUT_DIRECT_COMMON)
                     && texture.layout[0] != LAYOUT_UNDEFINED
                 {
                     if let Some(indices) = out_entry_indices.as_deref_mut() {
@@ -10498,7 +10726,7 @@ impl VirtualBarrierState {
                 let ptr = std::sync::Arc::as_ptr(copy) as usize;
                 let nidx = self.intern_named_ref(copy, ptr, written);
                 if texture.layout[0] == texture.layout[1]
-                    && texture.layout[0] != LAYOUT_COMMON
+                    && !matches!(texture.layout[0], LAYOUT_COMMON | LAYOUT_DIRECT_COMMON)
                     && texture.layout[0] != LAYOUT_UNDEFINED
                 {
                     if let Some(indices) = out_entry_indices.as_deref_mut() {
@@ -10701,68 +10929,74 @@ fn push_virt_side_effects(state: &mut VirtualBarrierState, read: &mut Read, do_c
             });
         }
     }
-    if !read.copy_zero_there.is_empty() && zero_texels().is_some() {
-        let has_poison = !read.aliased_copy_poison.is_empty();
-        state.side_effects.push(PreludeCmd::Barriers(vec![Batch::new(
-            &[],
-            &[],
-            &read.copy_zero_there,
-        )]));
-        let n = read.copy_zero_there.len();
-        if n == 1 {
-            let at = read.copy_zero_copies[0];
-            let poison = has_poison
-                && read
-                    .copy_zero_picked
-                    .first()
-                    .and_then(|&p| read.aliased_copy_poison.get(p).copied())
-                    .unwrap_or(false);
-            state.side_effects.push(PreludeCmd::CopyZero {
-                tex: std::sync::Arc::clone(&read.copies[at]),
-                sub: read.copy_zero_there[0].sub,
-                poison,
-            });
-            discard_zero::note_batch(1, 1);
-        } else {
-            read.clear_spans.clear();
-            read.clear_spans.extend(
-                read.copy_zero_there
-                    .iter()
-                    .zip(&read.copy_zero_copies)
-                    .map(|(t, &at)| exact_clear_span(&read.copies[at], t.sub)),
-            );
-            let spans = &read.clear_spans;
-            discard_zero::runs_apart_into(n, |j, k| clears_overlap(spans[j], spans[k]), &mut read.clear_runs);
-            discard_zero::note_batch(n, read.clear_runs.len());
-            for (run_idx, run) in read.clear_runs.iter().enumerate() {
-                if run_idx > 0 {
-                    state.side_effects.push(PreludeCmd::Barriers(vec![Batch::new(
-                        &[BETWEEN_COPIES],
-                        &[],
-                        &[],
-                    )]));
-                }
-                for idx in run.clone() {
-                    let at = read.copy_zero_copies[idx];
-                    let poison = has_poison
-                        && read
-                            .copy_zero_picked
-                            .get(idx)
-                            .and_then(|&p| read.aliased_copy_poison.get(p).copied())
-                            .unwrap_or(false);
-                    state.side_effects.push(PreludeCmd::CopyZero {
-                        tex: std::sync::Arc::clone(&read.copies[at]),
-                        sub: read.copy_zero_there[idx].sub,
-                        poison,
-                    });
+    if !read.copy_zero_there.is_empty() {
+        let has_uav = read.copy_zero_uav.iter().any(Option::is_some);
+        let has_copy = read.copy_zero_uav.len() < read.copy_zero_there.len()
+            || read.copy_zero_uav.iter().any(Option::is_none);
+        if has_uav || zero_texels().is_some() {
+            let has_poison = !read.aliased_copy_poison.is_empty();
+            state.side_effects.push(PreludeCmd::Barriers(vec![Batch::new(
+                &[],
+                &[],
+                &read.copy_zero_there,
+            )]));
+            let n = read.copy_zero_there.len();
+            if n == 1 {
+                let at = read.copy_zero_copies[0];
+                let poison = has_poison
+                    && read
+                        .copy_zero_picked
+                        .first()
+                        .and_then(|&p| read.aliased_copy_poison.get(p).copied())
+                        .unwrap_or(false);
+                state.side_effects.push(PreludeCmd::CopyZero {
+                    tex: std::sync::Arc::clone(&read.copies[at]),
+                    sub: read.copy_zero_there[0].sub,
+                    poison,
+                });
+                discard_zero::note_batch(1, 1);
+            } else {
+                read.clear_spans.clear();
+                read.clear_spans.extend(
+                    read.copy_zero_there
+                        .iter()
+                        .zip(&read.copy_zero_copies)
+                        .map(|(t, &at)| exact_clear_span(&read.copies[at], t.sub)),
+                );
+                let spans = &read.clear_spans;
+                discard_zero::runs_apart_into(n, |j, k| clears_overlap(spans[j], spans[k]), &mut read.clear_runs);
+                discard_zero::note_batch(n, read.clear_runs.len());
+                let between = between_zero_clears(has_copy, has_uav);
+                for (run_idx, run) in read.clear_runs.iter().enumerate() {
+                    if run_idx > 0 {
+                        state.side_effects.push(PreludeCmd::Barriers(vec![Batch::new(
+                            &[between],
+                            &[],
+                            &[],
+                        )]));
+                    }
+                    for idx in run.clone() {
+                        let at = read.copy_zero_copies[idx];
+                        let poison = has_poison
+                            && read
+                                .copy_zero_picked
+                                .get(idx)
+                                .and_then(|&p| read.aliased_copy_poison.get(p).copied())
+                                .unwrap_or(false);
+                        state.side_effects.push(PreludeCmd::CopyZero {
+                            tex: std::sync::Arc::clone(&read.copies[at]),
+                            sub: read.copy_zero_there[idx].sub,
+                            poison,
+                        });
+                    }
                 }
             }
+            state.side_effects.push(PreludeCmd::Barriers(vec![Batch::new(
+                &[],
+                &[],
+                &read.copy_zero_back,
+            )]));
         }
-        state.side_effects.push(PreludeCmd::Barriers(vec![Batch::new(
-            &[],
-            &[],
-            &read.copy_zero_back,
-        )]));
     }
     if !read.post_clear_barriers.is_empty() {
         read.post_clear_barriers.clear();
@@ -10775,6 +11009,7 @@ fn push_virt_side_effects(state: &mut VirtualBarrierState, read: &mut Read, do_c
         read.copy_zero_back.clear();
         read.copy_zero_copies.clear();
         read.copy_zero_picked.clear();
+        read.copy_zero_uav.clear();
     }
 }
 
@@ -10974,6 +11209,7 @@ fn resolve_title_groups_virtual(
                 read.copy_zero_back.clear();
                 read.copy_zero_copies.clear();
                 read.copy_zero_picked.clear();
+                read.copy_zero_uav.clear();
             }
             if do_zeros {
                 prepare_aliased_zeros(read, do_clears, do_copies, s3_l2_flush);
@@ -11533,14 +11769,412 @@ fn note_unorderable() {
     }
 }
 
+/// Clean-room in-place UAV zero-clear classification for alias-pool resources (`WL-S09`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UavZeroClearKind {
+    Uint(u32),
+    Float(u32),
+}
+
+const UAV_CLEAR_SLOTS: u32 = 1024;
+const UAV_CLEAR_MAX_MIPS_PER_CALL: u32 = 16;
+
+/// Exact `R32_UINT` element count for clearing a buffer UAV in place with `0` `VIEW_SLACK`
+/// (never adds `TYPED_SRV_VIEW_SLACK_BYTES`, preventing out-of-bounds zero writes).
+#[inline]
+fn uav_buffer_clear_elements(byte_len: u64) -> Option<u32> {
+    if byte_len == 0 || byte_len % 4 != 0 {
+        return None;
+    }
+    u32::try_from(byte_len / 4).ok()
+}
+
+/// Cached per-DXGI-format `D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE` query.
+fn uav_typed_store_supported(format: u32) -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    static ANSWERS: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
+    let Some(slot) = ANSWERS.get(format as usize) else {
+        return false;
+    };
+    let seen = slot.load(Relaxed);
+    if seen != 0 {
+        return seen == 2;
+    }
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: DXGI_FORMAT(format as i32),
+        ..Default::default()
+    };
+    // SAFETY: plain CheckFeatureSupport query on a live device.
+    let ok = unsafe {
+        host.device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                std::ptr::from_mut(&mut support).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
+            )
+            .is_ok()
+    };
+    let yes = ok && (support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0) != 0;
+    slot.store(if yes { 2 } else { 1 }, Relaxed);
+    yes
+}
+
+/// Pure eligibility classifier deciding whether a resource can be zeroed in place
+/// via `ClearUnorderedAccessViewUint`/`Float` or must fall back to `CopyZero` (`WL-S09`).
+fn uav_zero_clear_kind_with(
+    made_flags: u32,
+    raw_fmt: i32,
+    raw_dim: i32,
+    samples: u32,
+    total_mips: u32,
+    sub: [u32; 6],
+    poison: bool,
+    buf_byte_len: Option<u64>,
+    typed_store_ok: impl Fn(u32) -> bool,
+) -> Option<UavZeroClearKind> {
+    const ALLOW_UAV: u32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32;
+    const ALLOW_DS: u32 = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32;
+    if poison {
+        return None;
+    }
+    if (made_flags & ALLOW_UAV) == 0 || (made_flags & ALLOW_DS) != 0 || samples > 1 {
+        return None;
+    }
+    let dim = D3D12_RESOURCE_DIMENSION(raw_dim);
+    if dim == D3D12_RESOURCE_DIMENSION_BUFFER {
+        if raw_fmt != 0 || buf_byte_len.and_then(uav_buffer_clear_elements).is_none() {
+            return None;
+        }
+        return Some(UavZeroClearKind::Uint(42));
+    }
+    if !matches!(
+        dim,
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D
+            | D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            | D3D12_RESOURCE_DIMENSION_TEXTURE3D
+    ) {
+        return None;
+    }
+    let mips = total_mips.max(1);
+    let num_mips = if sub[0] == ALL_SUBRESOURCES {
+        mips
+    } else if sub[1] == 0 {
+        1
+    } else {
+        sub[1].min(mips)
+    };
+    if num_mips == 0 || num_mips > UAV_CLEAR_MAX_MIPS_PER_CALL {
+        return None;
+    }
+    let kind = match raw_fmt {
+        // Typeless bit-exact same-width aliases -> UINT view for zero clear.
+        1 => UavZeroClearKind::Uint(3),   // R32G32B32A32
+        9 => UavZeroClearKind::Uint(12),  // R16G16B16A16
+        15 => UavZeroClearKind::Uint(17), // R32G32
+        23 => UavZeroClearKind::Uint(25), // R10G10B10A2
+        27 => UavZeroClearKind::Uint(30), // R8G8B8A8
+        33 => UavZeroClearKind::Uint(36), // R16G16
+        39 => UavZeroClearKind::Uint(42), // R32
+        48 => UavZeroClearKind::Uint(50), // R8G8
+        53 => UavZeroClearKind::Uint(57), // R16
+        60 => UavZeroClearKind::Uint(62), // R8
+        // Concrete UINT formats -> ClearUnorderedAccessViewUint.
+        3 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => UavZeroClearKind::Uint(raw_fmt as u32),
+        // Concrete FLOAT / UNORM / SNORM formats -> ClearUnorderedAccessViewFloat.
+        2 | 10 | 11 | 13 | 16 | 24 | 26 | 28 | 31 | 34 | 35 | 37 | 41 | 49 | 51 | 54 | 56
+        | 58 | 61 | 63 => UavZeroClearKind::Float(raw_fmt as u32),
+        _ => return None,
+    };
+    let fmt = match kind {
+        UavZeroClearKind::Uint(f) | UavZeroClearKind::Float(f) => f,
+    };
+    typed_store_ok(fmt).then_some(kind)
+}
+
+fn uav_zero_clear_kind_for(
+    host_tex: &crate::resource::HostTexture,
+    sub: [u32; 6],
+    poison: bool,
+) -> Option<UavZeroClearKind> {
+    let (made_flags, raw_fmt, raw_dim, samples, total_mips, _) = host_tex.desc_meta();
+    let buf_byte_len = (D3D12_RESOURCE_DIMENSION(raw_dim) == D3D12_RESOURCE_DIMENSION_BUFFER)
+        // SAFETY: plain query on a live buffer resource.
+        .then(|| unsafe { host_tex.texture.GetDesc() }.Width);
+    uav_zero_clear_kind_with(
+        made_flags,
+        raw_fmt,
+        raw_dim,
+        samples,
+        total_mips,
+        sub,
+        poison,
+        buf_byte_len,
+        uav_typed_store_supported,
+    )
+}
+
+/// Builds the `(there, back)` barrier pair bracketing either an in-place UAV
+/// zero clear (`LAYOUT_UNORDERED_ACCESS` / `SYNC_CLEAR_UAV`) or a `CopyZero`
+/// staging copy (`LAYOUT_COPY_DEST` / `SYNC_COPY`).
+fn zero_clear_pair(
+    t: Texture,
+    after_sync: u32,
+    after_access: u32,
+    uav_clear: bool,
+) -> (Texture, Texture) {
+    if uav_clear {
+        let uav_layout = if matches!(
+            t.layout[1],
+            LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS
+        ) {
+            t.layout[1]
+        } else {
+            LAYOUT_UNORDERED_ACCESS
+        };
+        let there = Texture {
+            sync: [SYNC_ALL, SYNC_CLEAR_UAV],
+            access: [after_access, ACCESS_UNORDERED_ACCESS],
+            layout: [t.layout[1], uav_layout],
+            flags: 0,
+            ..t
+        };
+        let back = Texture {
+            sync: [SYNC_CLEAR_UAV, after_sync],
+            access: [ACCESS_UNORDERED_ACCESS, after_access],
+            layout: [uav_layout, t.layout[1]],
+            flags: 0,
+            ..t
+        };
+        (there, back)
+    } else {
+        let there = Texture {
+            sync: [SYNC_ALL, SYNC_COPY],
+            access: [after_access, ACCESS_COPY_DEST],
+            layout: [t.layout[1], LAYOUT_COPY_DEST],
+            flags: 0,
+            ..t
+        };
+        let back = Texture {
+            sync: [SYNC_COPY, after_sync],
+            access: [ACCESS_COPY_DEST, after_access],
+            layout: [LAYOUT_COPY_DEST, t.layout[1]],
+            flags: 0,
+            ..t
+        };
+        (there, back)
+    }
+}
+
+struct UavZeroClearer {
+    visible: ID3D12DescriptorHeap,
+    hidden: ID3D12DescriptorHeap,
+    step: usize,
+    next: std::sync::atomic::AtomicU64,
+}
+
+fn uav_clearer() -> Option<&'static UavZeroClearer> {
+    static CLEARER: std::sync::OnceLock<Option<UavZeroClearer>> = std::sync::OnceLock::new();
+    CLEARER
+        .get_or_init(|| {
+            let host = crate::host::host()?;
+            let make = |flags| {
+                let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: UAV_CLEAR_SLOTS,
+                    Flags: flags,
+                    NodeMask: 0,
+                };
+                // SAFETY: plain descriptor heap creation on live device.
+                unsafe { host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&desc) }
+            };
+            let made = || -> windows::core::Result<UavZeroClearer> {
+                Ok(UavZeroClearer {
+                    visible: make(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)?,
+                    hidden: make(D3D12_DESCRIPTOR_HEAP_FLAG_NONE)?,
+                    // SAFETY: plain descriptor increment query on live device.
+                    step: unsafe {
+                        host.device
+                            .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                    } as usize,
+                    next: std::sync::atomic::AtomicU64::new(0),
+                })
+            };
+            made()
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "alias pool: UAV zero-clear heap unavailable, falling back to CopyZero")
+                })
+                .ok()
+        })
+        .as_ref()
+}
+
+/// Clears an eligible UAV-capable alias-pool texture or buffer in place via
+/// `ClearUnorderedAccessViewUint`/`Float` with `0` `VIEW_SLACK` (`WL-S09`).
+/// Callers on a `HostList` must mark heaps lost (`mark_heaps_and_compute_lost`)
+/// whenever this returns `true`.
+fn clear_uav_zero_on(
+    list: &ID3D12GraphicsCommandList,
+    host_tex: &crate::resource::HostTexture,
+    sub: [u32; 6],
+    kind: UavZeroClearKind,
+    bind_heap: bool,
+) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    let Some(clearer) = uav_clearer() else {
+        return false;
+    };
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    let (_, _, raw_dim, _, total_mips, total_slices) = host_tex.desc_meta();
+    let dim = D3D12_RESOURCE_DIMENSION(raw_dim);
+    let format = DXGI_FORMAT(match kind {
+        UavZeroClearKind::Uint(f) | UavZeroClearKind::Float(f) => f as i32,
+    });
+    let image = &host_tex.texture;
+    let mut need_bind = bind_heap;
+    let mut recorded = false;
+    let emit_view = |view: &D3D12_UNORDERED_ACCESS_VIEW_DESC, need_bind: &mut bool| {
+        let slot = clearer.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % u64::from(UAV_CLEAR_SLOTS);
+        let off = (slot as usize) * clearer.step;
+        // SAFETY: plain handle queries on live process-lifetime heaps.
+        let (visible, hidden, gpu) = unsafe {
+            (
+                D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: clearer.visible.GetCPUDescriptorHandleForHeapStart().ptr + off,
+                },
+                D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: clearer.hidden.GetCPUDescriptorHandleForHeapStart().ptr + off,
+                },
+                D3D12_GPU_DESCRIPTOR_HANDLE {
+                    ptr: clearer.visible.GetGPUDescriptorHandleForHeapStart().ptr + off as u64,
+                },
+            )
+        };
+        // SAFETY: open direct list, live UAV-capable resource held by caller, process-lived heaps.
+        unsafe {
+            host.device
+                .CreateUnorderedAccessView(image, None::<&ID3D12Resource>, Some(view), visible);
+            host.device
+                .CreateUnorderedAccessView(image, None::<&ID3D12Resource>, Some(view), hidden);
+            if *need_bind {
+                list.SetDescriptorHeaps(&[Some(clearer.visible.clone())]);
+                *need_bind = false;
+            }
+            match kind {
+                UavZeroClearKind::Uint(_) => {
+                    list.ClearUnorderedAccessViewUint(gpu, hidden, image, &[0u32; 4], &[]);
+                }
+                UavZeroClearKind::Float(_) => {
+                    list.ClearUnorderedAccessViewFloat(gpu, hidden, image, &[0.0f32; 4], &[]);
+                }
+            }
+        }
+    };
+    if dim == D3D12_RESOURCE_DIMENSION_BUFFER {
+        // SAFETY: plain query on a live buffer resource.
+        let byte_len = unsafe { image.GetDesc() }.Width;
+        let Some(num_elements) = uav_buffer_clear_elements(byte_len) else {
+            return false;
+        };
+        let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: num_elements,
+                    StructureByteStride: 0,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                },
+            },
+        };
+        emit_view(&view, &mut need_bind);
+        return true;
+    }
+    let (mip_range, slice_range) = clear_ranges(total_mips, total_slices, sub);
+    let first_slice = slice_range.start;
+    let slice_count = slice_range.end.saturating_sub(slice_range.start);
+    if slice_count == 0 {
+        return false;
+    }
+    let depth0 = u32::from(host_tex.desc_extent().2);
+    for mip in mip_range {
+        let view = match dim {
+            D3D12_RESOURCE_DIMENSION_TEXTURE1D if total_slices > 1 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture1DArray: D3D12_TEX1D_ARRAY_UAV {
+                        MipSlice: mip,
+                        FirstArraySlice: first_slice,
+                        ArraySize: slice_count,
+                    },
+                },
+            },
+            D3D12_RESOURCE_DIMENSION_TEXTURE1D => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE1D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture1D: D3D12_TEX1D_UAV { MipSlice: mip },
+                },
+            },
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D if total_slices > 1 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
+                        MipSlice: mip,
+                        FirstArraySlice: first_slice,
+                        ArraySize: slice_count,
+                        PlaneSlice: 0,
+                    },
+                },
+            },
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_UAV { MipSlice: mip, PlaneSlice: 0 },
+                },
+            },
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture3D: D3D12_TEX3D_UAV {
+                        MipSlice: mip,
+                        FirstWSlice: 0,
+                        WSize: depth0.checked_shr(mip).unwrap_or(1).max(1),
+                    },
+                },
+            },
+            _ => return false,
+        };
+        emit_view(&view, &mut need_bind);
+        recorded = true;
+    }
+    recorded
+}
+
 #[allow(clippy::too_many_arguments)]
-fn copied_batch_into(
+fn copied_batch_with_uav_into(
     textures: &mut [Texture],
     copied: &[(usize, usize)],
+    copies: &[std::sync::Arc<crate::resource::HostTexture>],
+    copy_poison: &[bool],
+    uav_clear_ok: bool,
     there: &mut Vec<Texture>,
     back: &mut Vec<Texture>,
     copy_indices: &mut Vec<usize>,
     picked: &mut Vec<usize>,
+    uav_kinds: &mut Vec<Option<UavZeroClearKind>>,
     seen: &mut crate::host::FastMap<usize, (usize, u8)>,
     widened_sync: &mut Vec<(usize, u32)>,
 ) {
@@ -11548,6 +12182,7 @@ fn copied_batch_into(
     back.clear();
     copy_indices.clear();
     picked.clear();
+    uav_kinds.clear();
     if copied.is_empty() {
         return;
     }
@@ -11603,23 +12238,50 @@ fn copied_batch_into(
             textures[last].access[1] = after_access;
             widened_sync.push((last, after_sync));
         }
-        there.push(Texture {
-            sync: [SYNC_ALL, SYNC_COPY],
-            access: [after_access, ACCESS_COPY_DEST],
-            layout: [t.layout[1], LAYOUT_COPY_DEST],
-            flags: 0,
-            ..t
-        });
-        back.push(Texture {
-            sync: [SYNC_COPY, after_sync],
-            access: [ACCESS_COPY_DEST, after_access],
-            layout: [LAYOUT_COPY_DEST, t.layout[1]],
-            flags: 0,
-            ..t
-        });
+        let poison = copy_poison.get(pos).copied().unwrap_or(false);
+        let uav_kind = if uav_clear_ok {
+            copies
+                .get(copy_idx)
+                .and_then(|tex| uav_zero_clear_kind_for(tex, t.sub, poison))
+        } else {
+            None
+        };
+        let (there_b, back_b) = zero_clear_pair(t, after_sync, after_access, uav_kind.is_some());
+        there.push(there_b);
+        back.push(back_b);
         copy_indices.push(copy_idx);
         picked.push(pos);
+        uav_kinds.push(uav_kind);
     }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn copied_batch_into(
+    textures: &mut [Texture],
+    copied: &[(usize, usize)],
+    there: &mut Vec<Texture>,
+    back: &mut Vec<Texture>,
+    copy_indices: &mut Vec<usize>,
+    picked: &mut Vec<usize>,
+    seen: &mut crate::host::FastMap<usize, (usize, u8)>,
+    widened_sync: &mut Vec<(usize, u32)>,
+) {
+    let mut uav_kinds = Vec::new();
+    copied_batch_with_uav_into(
+        textures,
+        copied,
+        &[],
+        &[],
+        false,
+        there,
+        back,
+        copy_indices,
+        picked,
+        &mut uav_kinds,
+        seen,
+        widened_sync,
+    );
 }
 
 #[cfg(test)]
@@ -17733,5 +18395,234 @@ mod device_copy_source_tests {
             assert!(dedup_ptr_push(&mut items2, &mut held.set, p, |&x| x, || p));
         }
         assert_eq!(items2.len(), 12);
+    }
+
+    #[test]
+    fn wl_s05_amd_direct_queue_common_resting_layout_and_handoffs() {
+        use super::{
+            ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_DEPTH_STENCIL_WRITE,
+            ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, LAYOUT_COMMON,
+            LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_DIRECT_COMMON, LAYOUT_DISPLAYED,
+            LAYOUT_UNORDERED_ACCESS, RestHandoff, SYNC_ALL, SYNC_ALL_SHADING,
+            SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_DEPTH_STENCIL, WHOLE, can_fuse_plane_pass,
+            depth_unordered_rest, depth_written_textures_for, is_graphics_target_flags,
+            made_in_for, pair_legal, resting_common_layout, side_with_for,
+            transition_to_common_for_handoff, Texture,
+        };
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        };
+
+        let rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as u32;
+        let ds = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32;
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32;
+        let simul = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0 as u32;
+        assert!(is_graphics_target_flags(rt));
+        assert!(is_graphics_target_flags(ds));
+        assert!(is_graphics_target_flags(rt | uav));
+        assert!(!is_graphics_target_flags(uav));
+        assert!(!is_graphics_target_flags(rt | simul));
+
+        // AMD rests graphics-only RT/DSV in DIRECT_QUEUE_COMMON across DIRECT submissions only.
+        assert_eq!(resting_common_layout(true, true, RestHandoff::DirectOnly), LAYOUT_DIRECT_COMMON);
+        assert_eq!(resting_common_layout(false, true, RestHandoff::DirectOnly), LAYOUT_COMMON);
+        assert_eq!(resting_common_layout(true, false, RestHandoff::DirectOnly), LAYOUT_COMMON);
+        for handoff in [
+            RestHandoff::ComputeQueue,
+            RestHandoff::CopyQueue,
+            RestHandoff::UpscalerOrFg,
+            RestHandoff::Present,
+        ] {
+            assert_eq!(resting_common_layout(true, true, handoff), LAYOUT_COMMON);
+            let b = transition_to_common_for_handoff(
+                0x4000 as *mut core::ffi::c_void,
+                WHOLE,
+                LAYOUT_DIRECT_COMMON,
+                handoff,
+            )
+            .expect("handoff from DIRECT_QUEUE_COMMON must transition to COMMON");
+            assert_eq!(b.layout, [LAYOUT_DIRECT_COMMON, LAYOUT_COMMON]);
+            assert_eq!(b.sync, [SYNC_ALL, SYNC_ALL]);
+            assert_eq!(b.access, [ACCESS_COMMON, ACCESS_COMMON]);
+            assert!(pair_legal(b.sync[0], b.access[0], b.layout[0]));
+            assert!(pair_legal(b.sync[1], b.access[1], b.layout[1]));
+            assert!(transition_to_common_for_handoff(
+                0x4000 as *mut core::ffi::c_void,
+                WHOLE,
+                LAYOUT_COMMON,
+                handoff,
+            )
+            .is_none());
+        }
+        assert!(transition_to_common_for_handoff(
+            0x4000 as *mut core::ffi::c_void,
+            WHOLE,
+            LAYOUT_DIRECT_COMMON,
+            RestHandoff::DirectOnly,
+        )
+        .is_none());
+
+        // `depth_unordered` uses DIRECT_QUEUE_COMMON only on AMD with async compute off.
+        let amd_direct = depth_unordered_rest(true, false);
+        assert_eq!(amd_direct, LAYOUT_DIRECT_COMMON);
+        assert_eq!(depth_unordered_rest(true, true), LAYOUT_COMMON);
+        assert_eq!(depth_unordered_rest(false, false), LAYOUT_COMMON);
+        assert_eq!(made_in_for(LAYOUT_UNORDERED_ACCESS, true, true, false), LAYOUT_DIRECT_COMMON);
+        assert_eq!(made_in_for(LAYOUT_UNORDERED_ACCESS, true, true, true), LAYOUT_COMMON);
+        assert_eq!(made_in_for(LAYOUT_UNORDERED_ACCESS, true, false, false), LAYOUT_COMMON);
+        assert_eq!(made_in_for(LAYOUT_DISPLAYED, false, true, false), LAYOUT_COMMON);
+
+        let (dl, da, ds_sync) =
+            side_with_for(LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true, true, amd_direct);
+        assert_eq!((dl, da, ds_sync), (LAYOUT_DIRECT_COMMON, ACCESS_COMMON, SYNC_COMPUTE_SHADING));
+        let (pl, pa, ps) =
+            side_with_for(LAYOUT_DISPLAYED, ACCESS_COMMON, SYNC_COPY, false, true, amd_direct);
+        assert_eq!((pl, pa, ps), (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL));
+
+        let [enter, back] = depth_written_textures_for(std::ptr::null_mut(), WHOLE, false, amd_direct);
+        assert_eq!(enter.layout, [LAYOUT_DIRECT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE]);
+        assert_eq!(back.layout, [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_DIRECT_COMMON]);
+        assert_eq!(enter.sync, [SYNC_ALL_SHADING | SYNC_COPY, SYNC_DEPTH_STENCIL]);
+        assert_eq!(
+            enter.access,
+            [ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_DEPTH_STENCIL_WRITE]
+        );
+        for b in [enter, back] {
+            assert!(pair_legal(b.sync[0], b.access[0], b.layout[0]));
+            assert!(pair_legal(b.sync[1], b.access[1], b.layout[1]));
+        }
+
+        let fuse_target = [Texture {
+            sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_ALL_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_DIRECT_COMMON, LAYOUT_SHADER_RESOURCE],
+            resource: 0x5000 as *mut core::ffi::c_void,
+            sub: WHOLE,
+            flags: 0,
+        }];
+        assert!(can_fuse_plane_pass(&fuse_target, 0, WHOLE));
+    }
+
+    #[test]
+    fn wl_s09_uav_zero_clear_eligibility_slack_and_barriers() {
+        use super::{
+            ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, ALL_SUBRESOURCES,
+            BETWEEN_COPIES, BETWEEN_COPIES_OR_UAV_CLEARS, BETWEEN_UAV_CLEARS, LAYOUT_COPY_DEST,
+            LAYOUT_DIRECT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS,
+            SYNC_ALL, SYNC_CLEAR_UAV, SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_PIXEL_SHADING,
+            Texture, UAV_CLEAR_MAX_MIPS_PER_CALL, UavZeroClearKind, WHOLE, between_zero_clears,
+            pair_legal, uav_buffer_clear_elements, uav_zero_clear_kind_with, zero_clear_pair,
+        };
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        };
+
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32;
+        let ds = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32;
+        let t1d = D3D12_RESOURCE_DIMENSION_TEXTURE1D.0;
+        let t2d = D3D12_RESOURCE_DIMENSION_TEXTURE2D.0;
+        let t3d = D3D12_RESOURCE_DIMENSION_TEXTURE3D.0;
+        let buf = D3D12_RESOURCE_DIMENSION_BUFFER.0;
+
+        // Exact 0 VIEW_SLACK buffer elements (never +4096 bytes).
+        assert_eq!(uav_buffer_clear_elements(0), None);
+        assert_eq!(uav_buffer_clear_elements(6), None);
+        assert_eq!(uav_buffer_clear_elements(256), Some(64));
+        assert_eq!(
+            uav_zero_clear_kind_with(uav, 0, buf, 1, 1, WHOLE, false, Some(256), |_| false),
+            Some(UavZeroClearKind::Uint(42))
+        );
+        assert_eq!(
+            uav_zero_clear_kind_with(uav, 0, buf, 1, 1, WHOLE, false, Some(258), |_| true),
+            None
+        );
+
+        // Eligible Uint / typeless-to-Uint / Float / UNORM / 1D / 3D textures.
+        assert_eq!(
+            uav_zero_clear_kind_with(uav, 27, t2d, 1, 4, WHOLE, false, None, |_| true),
+            Some(UavZeroClearKind::Uint(30)) // R8G8B8A8_TYPELESS -> R8G8B8A8_UINT
+        );
+        assert_eq!(
+            uav_zero_clear_kind_with(uav, 41, t2d, 1, 1, WHOLE, false, None, |_| true),
+            Some(UavZeroClearKind::Float(41)) // R32_FLOAT
+        );
+        assert_eq!(
+            uav_zero_clear_kind_with(uav, 28, t1d, 1, 1, WHOLE, false, None, |_| true),
+            Some(UavZeroClearKind::Float(28)) // R8G8B8A8_UNORM
+        );
+        assert_eq!(
+            uav_zero_clear_kind_with(uav, 10, t3d, 1, 1, WHOLE, false, None, |_| true),
+            Some(UavZeroClearKind::Float(10)) // R16G16B16A16_FLOAT
+        );
+
+        // Ineligible cases must fall back cleanly to CopyZero (`None`).
+        assert_eq!(uav_zero_clear_kind_with(0, 41, t2d, 1, 1, WHOLE, false, None, |_| true), None);
+        assert_eq!(uav_zero_clear_kind_with(uav | ds, 41, t2d, 1, 1, WHOLE, false, None, |_| true), None);
+        assert_eq!(uav_zero_clear_kind_with(uav, 41, t2d, 4, 1, WHOLE, false, None, |_| true), None);
+        assert_eq!(uav_zero_clear_kind_with(uav, 41, t2d, 1, 1, WHOLE, true, None, |_| true), None);
+        assert_eq!(uav_zero_clear_kind_with(uav, 29, t2d, 1, 1, WHOLE, false, None, |_| true), None); // SRGB
+        assert_eq!(uav_zero_clear_kind_with(uav, 87, t2d, 1, 1, WHOLE, false, None, |_| true), None); // BGRA
+        assert_eq!(uav_zero_clear_kind_with(uav, 71, t2d, 1, 1, WHOLE, false, None, |_| true), None); // BC1
+        assert_eq!(uav_zero_clear_kind_with(uav, 41, t2d, 1, 1, WHOLE, false, None, |_| false), None); // no typed store
+        assert_eq!(
+            uav_zero_clear_kind_with(
+                uav,
+                41,
+                t2d,
+                1,
+                UAV_CLEAR_MAX_MIPS_PER_CALL + 1,
+                [ALL_SUBRESOURCES, 0, 0, 0, 0, 0],
+                false,
+                None,
+                |_| true
+            ),
+            None
+        );
+
+        // Barriers stay in UAV layout (no COPY_DEST transition) for eligible resources.
+        let base_srv = Texture {
+            sync: [SYNC_ALL, SYNC_PIXEL_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE],
+            resource: 0x6000 as *mut core::ffi::c_void,
+            sub: WHOLE,
+            flags: 0,
+        };
+        let (ut, ub) = zero_clear_pair(base_srv, SYNC_PIXEL_SHADING, ACCESS_SHADER_RESOURCE, true);
+        assert_eq!(ut.layout, [LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS]);
+        assert_eq!(ub.layout, [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE]);
+        assert_eq!(ut.sync, [SYNC_ALL, SYNC_CLEAR_UAV]);
+        assert_eq!(ub.sync, [SYNC_CLEAR_UAV, SYNC_PIXEL_SHADING]);
+        assert_eq!(ut.access, [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS]);
+        assert_eq!(ub.access, [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]);
+        assert!(pair_legal(ut.sync[0], ut.access[0], ut.layout[0]));
+        assert!(pair_legal(ut.sync[1], ut.access[1], ut.layout[1]));
+        assert!(pair_legal(ub.sync[0], ub.access[0], ub.layout[0]));
+        assert!(pair_legal(ub.sync[1], ub.access[1], ub.layout[1]));
+
+        let base_direct_uav = Texture {
+            layout: [LAYOUT_DIRECT_UNORDERED_ACCESS, LAYOUT_DIRECT_UNORDERED_ACCESS],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
+            ..base_srv
+        };
+        let (dt, db) =
+            zero_clear_pair(base_direct_uav, SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS, true);
+        assert_eq!(dt.layout, [LAYOUT_DIRECT_UNORDERED_ACCESS, LAYOUT_DIRECT_UNORDERED_ACCESS]);
+        assert_eq!(db.layout, [LAYOUT_DIRECT_UNORDERED_ACCESS, LAYOUT_DIRECT_UNORDERED_ACCESS]);
+
+        let (ct, cb) = zero_clear_pair(base_srv, SYNC_PIXEL_SHADING, ACCESS_SHADER_RESOURCE, false);
+        assert_eq!(ct.layout, [LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_DEST]);
+        assert_eq!(cb.layout, [LAYOUT_COPY_DEST, LAYOUT_SHADER_RESOURCE]);
+        assert_eq!(ct.sync[1], SYNC_COPY);
+        assert_eq!(ct.access[1], ACCESS_COPY_DEST);
+
+        assert_eq!(between_zero_clears(true, false), BETWEEN_COPIES);
+        assert_eq!(between_zero_clears(false, true), BETWEEN_UAV_CLEARS);
+        assert_eq!(between_zero_clears(true, true), BETWEEN_COPIES_OR_UAV_CLEARS);
     }
 }

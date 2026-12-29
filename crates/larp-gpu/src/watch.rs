@@ -3408,7 +3408,7 @@ fn pieces(from: usize, to: usize) -> Vec<(usize, usize, Piece)> {
     block_runs(from, to, &regions)
 }
 
-/// [`protect_run`] for the blocks of `[from, to)` that are a view or a
+/// [`protect_run_verified`] for the blocks of `[from, to)` that are a view or a
 /// hole; committed memory that is no view is left as it is.
 fn protect_views(g: &mut Guards, from: usize, to: usize) {
     for (a, b, kind) in pieces(from, to) {
@@ -3425,15 +3425,70 @@ fn protect_views(g: &mut Guards, from: usize, to: usize) {
             }
             continue;
         }
-        protect_run(g, a, b);
+        protect_run_verified(g, a, b, true);
     }
+}
+
+/// How [`protect_run`] guards `[from, to)` without ever marking non-view
+/// process memory (such as `larp.exe`'s own heap or thread stacks) `PAGE_READONLY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProtectPlan {
+    /// Range lies wholly inside live `titleviews` mappings with no alias
+    /// intersections: direct `VirtualProtect` cannot hit non-view memory.
+    Direct,
+    /// On Wine, straddling outside `titleviews`, or intersecting a `titleviews`
+    /// alias: classify every 64 KiB block via `VirtualQuery` and skip `Piece::Other`.
+    CheckViews,
+}
+
+#[inline]
+fn protect_plan(on_wine: bool, shown_in_titleviews: bool, intersects_alias: bool) -> ProtectPlan {
+    if on_wine || !shown_in_titleviews || intersects_alias {
+        ProtectPlan::CheckViews
+    } else {
+        ProtectPlan::Direct
+    }
+}
+
+/// Returns `(fully_shown, intersects_alias)` for block range `[from, to)` under
+/// the existing `GUARDS -> titleviews::VIEWS` lock order.
+/// Uses `fewer_than = usize::MAX` so even `MANY_VIEWS` blocks trigger verification.
+fn titleview_range_state(from: usize, to: usize) -> (bool, bool) {
+    let Some(at) = from.checked_mul(BLOCK) else {
+        return (false, true);
+    };
+    let Some(len) = to.checked_sub(from).and_then(|n| n.checked_mul(BLOCK)) else {
+        return (false, true);
+    };
+    if len == 0 {
+        return (true, false);
+    }
+    let shown = crate::titleviews::shown(at, len);
+    if !shown {
+        return (false, false);
+    }
+    let mut intersects_alias = false;
+    crate::titleviews::aliases_of_range(at, len, usize::MAX, |_| {
+        intersects_alias = true;
+    });
+    (true, intersects_alias)
+}
+
+/// True when the entire 64 KiB block `[block * BLOCK, (block + 1) * BLOCK)` is
+/// committed `MEM_MAPPED` view memory (never private heap or thread stack).
+#[inline]
+fn is_mapped_view_block(block: usize) -> bool {
+    matches!(pieces(block, block + 1).as_slice(), [(a, b, Piece::View)] if *a == block && *b == block + 1)
 }
 
 /// Makes blocks `[from, to)` read-only ([`protect_run`]). Under Wine the
 /// system is asked first what is there ([`protect_views`]): an address the
 /// title gave back can be another allocation's by the time its range is
 /// guarded again (a thread's stack was seen there), and a read-only stack
-/// ends the process at the thread's next push.
+/// ends the process at the thread's next push. On native Windows,
+/// [`protect_run`] also gates on `titleviews` coverage and alias intersection
+/// so a watch straddling a view boundary can never mark `larp.exe`'s own heap
+/// `PAGE_READONLY` and deadlock the Windows heap lock with VEH (`WL-S03`).
 fn protect(g: &mut Guards, from: usize, to: usize) {
     if crate::host::on_wine() {
         protect_views(g, from, to);
@@ -3442,10 +3497,31 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
     }
 }
 
-/// Makes blocks `[from, to)` read-only and notes them guarded and clean;
-/// block by block if they span views, leaving out any that fail, and
-/// noting those not committed (unmapped) absent.
+/// Makes blocks `[from, to)` read-only and notes them guarded and clean.
+/// On native Windows, routes through [`protect_views`] whenever `[from, to)` is
+/// not wholly inside live `titleviews` mappings or intersects any `titleviews`
+/// alias (`WL-S03`); skips redundant per-block alias scanning on verified
+/// unaliased ranges.
 fn protect_run(g: &mut Guards, from: usize, to: usize) {
+    if from >= to {
+        return;
+    }
+    let on_wine = crate::host::on_wine();
+    let (shown, intersects_alias) = if on_wine {
+        (false, false)
+    } else {
+        titleview_range_state(from, to)
+    };
+    match protect_plan(on_wine, shown, intersects_alias) {
+        ProtectPlan::CheckViews => protect_views(g, from, to),
+        ProtectPlan::Direct => protect_run_verified(g, from, to, false),
+    }
+}
+
+/// Inner worker for [`protect_run`] / [`protect_views`] after view-safety
+/// verification; leaves out any blocks that fail, and notes uncommitted blocks
+/// absent.
+fn protect_run_verified(g: &mut Guards, from: usize, to: usize, check_aliases: bool) {
     let _zone = larp_tracy::zone!("guards: protect blocks");
     // Mark non-empty before `VirtualProtect` so concurrent `write_begins` /
     // `views_mapped` cannot bypass `guards_mut()` while protection is armed.
@@ -3478,7 +3554,9 @@ fn protect_run(g: &mut Guards, from: usize, to: usize) {
             }
         }
     }
-    protect_aliases(g, from, to);
+    if check_aliases {
+        protect_aliases(g, from, to);
+    }
 }
 
 /// The runtime mapped a view at `[at, at + len)` of bytes that other views
@@ -3593,6 +3671,9 @@ fn protect_aliases(g: &mut Guards, from: usize, to: usize) {
             // Read-only already: guarded itself, or an alias of another.
             let read_only = g.protected.contains(&a) || g.alias.contains_key(&a);
             if !read_only {
+                if !is_mapped_view_block(a) {
+                    continue;
+                }
                 wait_off_lock_open_range(a, a + 1);
                 if !set_block(a, PAGE_READONLY) {
                     continue;
@@ -6029,5 +6110,123 @@ mod watch_tests {
         drop(hold);
         reader.join().unwrap();
         completed.expect("empty/singleton lookahead must not block on GUARDS");
+    }
+
+    #[test]
+    fn protect_plan_guards_native_windows_straddle_and_alias() {
+        assert_eq!(protect_plan(true, true, false), ProtectPlan::CheckViews);
+        assert_eq!(protect_plan(true, false, false), ProtectPlan::CheckViews);
+        assert_eq!(protect_plan(true, true, true), ProtectPlan::CheckViews);
+        assert_eq!(protect_plan(false, false, false), ProtectPlan::CheckViews);
+        assert_eq!(protect_plan(false, false, true), ProtectPlan::CheckViews);
+        assert_eq!(protect_plan(false, true, true), ProtectPlan::CheckViews);
+        assert_eq!(protect_plan(false, true, false), ProtectPlan::Direct);
+    }
+
+    #[test]
+    fn protect_run_native_windows_with_titleview_alias_leaves_private_memory_writable() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+            MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFileEx, PAGE_READONLY,
+            PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc, VirtualFree, VirtualProtect,
+            VirtualQuery,
+        };
+        let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let half = 4 * BLOCK;
+        let protection = |at: usize| {
+            // SAFETY: plain data filled in by VirtualQuery.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: valid out pointer.
+            unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+            info.Protect
+        };
+        let set_rw = |at: usize, len: usize| {
+            let mut old = 0u32;
+            // SAFETY: test-owned mapped view memory.
+            unsafe { VirtualProtect(at as *const _, len, PAGE_READWRITE, &mut old) };
+        };
+        let empty_guards = || Guards {
+            protected: PageBits::new(),
+            clean: PageBits::new(),
+            absent: PageBits::new(),
+            covered: BTreeMap::new(),
+            dirty: PageBits::new(),
+            remap_epoch: 0,
+            alias: BTreeMap::new(),
+            alias_of: BTreeMap::new(),
+            views: BTreeSet::new(),
+            guarded_at: BTreeMap::new(),
+            hot: BTreeMap::new(),
+        };
+        // SAFETY: all mappings and allocations belong exclusively to this test and are released below.
+        unsafe {
+            let mapping = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                half as u32,
+                std::ptr::null(),
+            );
+            assert!(!mapping.is_null());
+            let mut placed = None;
+            for _ in 0..64 {
+                let base = VirtualAlloc(std::ptr::null(), 2 * half, MEM_RESERVE, PAGE_READWRITE) as usize;
+                assert_ne!(base, 0);
+                VirtualFree(base as *mut _, 0, MEM_RELEASE);
+                let view = MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, half, base as *const _);
+                if view.Value.is_null() {
+                    continue;
+                }
+                let other = VirtualAlloc((base + half) as *const _, half, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                if other.is_null() {
+                    UnmapViewOfFile(view);
+                    continue;
+                }
+                placed = Some(base);
+                break;
+            }
+            let base = placed.expect("a view with adjacent private memory");
+            let alias_view = MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, half, std::ptr::null());
+            assert!(!alias_view.Value.is_null());
+            let alias_base = alias_view.Value as usize;
+            let section_key = usize::MAX - 0x503;
+
+            crate::titleviews::title_memory_view(base, half, section_key, 0);
+            crate::titleviews::title_memory_view(alias_base, half, section_key, 0);
+
+            let first = base / BLOCK;
+            assert_eq!(titleview_range_state(first, first + 8), (false, false));
+            assert_eq!(titleview_range_state(first, first + 4), (true, true));
+
+            // Straddling watch over [view | private heap] must protect only view + alias.
+            let mut g = empty_guards();
+            protect_run(&mut g, first, first + 8);
+            assert_eq!(g.protected.iter().collect::<Vec<_>>(), (first..first + 4).collect::<Vec<_>>());
+            assert_eq!(g.clean, g.protected);
+            assert_eq!(protection(base), PAGE_READONLY);
+            assert_eq!(protection(alias_base), PAGE_READONLY);
+            assert_eq!(protection(base + half), PAGE_READWRITE);
+            ((base + half) as *mut u8).write_volatile(0x5A);
+
+            // Restore and verify pure alias-intersecting range also checks views and tracks aliases.
+            set_rw(base, half);
+            set_rw(alias_base, half);
+            let mut g2 = empty_guards();
+            protect_run(&mut g2, first, first + 4);
+            assert_eq!(g2.protected.iter().collect::<Vec<_>>(), (first..first + 4).collect::<Vec<_>>());
+            assert_eq!(protection(base), PAGE_READONLY);
+            assert_eq!(protection(alias_base), PAGE_READONLY);
+
+            set_rw(base, half);
+            set_rw(alias_base, half);
+            crate::titleviews::views_gone(base, half);
+            crate::titleviews::views_gone(alias_base, half);
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut _ });
+            UnmapViewOfFile(alias_view);
+            VirtualFree((base + half) as *mut _, 0, MEM_RELEASE);
+            CloseHandle(mapping);
+        }
     }
 }
