@@ -1382,21 +1382,28 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     let out_state = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES(
                         legacy_state(d.resources[OUTPUT].state) as i32,
                     );
+                    let edge_mv = sanitized_mv.as_ref().or(host[MOTION_VECTORS]);
+                    let mut edge_done = false;
                     if title.render != title.upscale
                         && let Some(src_tex) = dering_src
                     {
-                        dering::record(
+                        edge_done = dering::record(
                             list,
                             src_tex,
                             dering_src_state,
+                            edge_mv,
+                            edge_mv_state,
                             out_tex,
                             out_state,
                             title.render,
                             title.upscale,
+                            mv_area,
+                            title.vectors_scale,
                         );
                     }
-                    let edge_mv = sanitized_mv.as_ref().or(host[MOTION_VECTORS]);
-                    if let (Some(src_tex), Some(mv_tex)) = (dering_src, edge_mv) {
+                    if !edge_done
+                        && let (Some(src_tex), Some(mv_tex)) = (dering_src, edge_mv)
+                    {
                         edge_guard::record(
                             list,
                             src_tex,
@@ -2463,21 +2470,38 @@ mod dering {
     use super::sanitize;
 
     const DERING_GROUP: u32 = 16;
-    const DERING_VIEWS: u32 = 64;
-    const CONSTANTS: u32 = 4;
+    const RING_SLOTS: u32 = 32;
+    const SLOT_DESCRIPTORS: u32 = 4;
+    const DERING_VIEWS: u32 = RING_SLOTS * SLOT_DESCRIPTORS;
+    const CONSTANTS: u32 = 8;
     const CARD_DERING: &str = "layer: FSR dering";
+    const CARD_DERING_EDGE: &str = "layer: FSR dering+edge";
 
     const SOURCE: &str = r#"
 Texture2D<float4> src : register(t0);
+Texture2D<float2> mv_tex : register(t1);
 RWTexture2D<float4> dst : register(u0);
 cbuffer Extent : register(b0) {
     uint src_w;
     uint src_h;
     uint out_w;
     uint out_h;
+    uint mv_w;
+    uint mv_h;
+    float mv_scale_x;
+    float mv_scale_y;
 };
 
 groupshared float4 src_tile[18][18];
+
+bool is_nonfinite1(float v) {
+    return (asuint(v) & 0x7F800000u) == 0x7F800000u;
+}
+
+bool is_nonfinite2(float2 v) {
+    uint2 b = asuint(v);
+    return any((b & 0x7F800000u) == 0x7F800000u);
+}
 
 bool is_nonfinite_rgb(float3 rgb) {
     uint3 b = asuint(rgb);
@@ -2539,13 +2563,68 @@ void larp_fsr_dering(
             }
         }
     }
-    // Skip the 4K typed-UAV load on smooth/low-contrast pixels (vast majority of the frame).
-    if (!any_ok || max_l <= min_l * 4.0 + 0.25) return;
+    bool need_dering = any_ok && max_l > min_l * 4.0 + 0.25;
+    float edge_weight = 0.0;
+    float2 out_size = float2(out_w, out_h);
+    float2 limit = out_size * 0.245f;
+    float2 g_min_uv = (float2(gid.xy * 16u) + 0.5f) / out_size;
+    float2 g_max_uv = (float2(gid.xy * 16u + 15u) + 0.5f) / out_size;
+    bool group_near_edge = mv_w != 0u && any(min(g_min_uv, 1.0f - g_max_uv) * out_size < limit);
+    float2 uv = (float2(id.xy) + 0.5f) / out_size;
+    if (group_near_edge) {
+        float2 margin = min(uv, 1.0f - uv) * out_size;
+        if (any(margin < limit)) {
+            int2 mv_lim = int2(int(mv_w) - 1, int(mv_h) - 1);
+            int2 mv_p = clamp(int2(floor(uv * float2(mv_w, mv_h))), int2(0, 0), mv_lim);
+            float2 raw_mv = mv_tex.Load(int3(mv_p, 0)).xy;
+            float2 mv_scale = float2(mv_scale_x, mv_scale_y);
+            float2 flow = (!is_nonfinite2(raw_mv) && !is_nonfinite2(mv_scale))
+                ? (0.5f * raw_mv * mv_scale / float2(mv_w, mv_h))
+                : float2(0.0f, 0.0f);
+            float2 stepPx = abs(flow * out_size);
+            if (!is_nonfinite2(stepPx) && all(stepPx <= out_size)) {
+                float2 amount = smoothstep(float2(0.7f, 0.7f), float2(3.0f, 3.0f), stepPx);
+                float2 inward = -flow * sign(uv - 0.5f);
+                float2 stretch = smoothstep(float2(0.008f, 0.008f), float2(0.11f, 0.11f), inward);
+                float2 pad = min(out_size * 0.068f, stepPx * stretch * 0.50f);
+                float taper_hi = clamp(out_size.y * 0.047f, 12.0f, 112.0f);
+                float2 taper = clamp(stepPx, float2(2.0f, 2.0f), float2(taper_hi, taper_hi));
+                float2 outside = 1.0f - smoothstep(float2(0.0f, 0.0f), taper, margin - stepPx - pad);
+                float2 coverage = outside * amount * (1.0f - smoothstep(0.79f * limit, limit, margin));
+                float w = max(coverage.x, coverage.y);
+                if (!is_nonfinite1(w) && w >= 1.0f / 512.0f) {
+                    edge_weight = w;
+                }
+            }
+        }
+    }
+    // Skip the 4K typed-UAV load when neither dering nor KnGuardEdge applies.
+    if (!need_dering && edge_weight == 0.0) return;
     float4 o = dst[id.xy];
     if (is_nonfinite_rgb(o.xyz)) return;
-    float3 clamped = max(o.xyz, nb_min);
-    if (any(clamped > o.xyz)) {
-        dst[id.xy] = float4(clamped, o.w);
+    float3 cur = o.xyz;
+    bool dirty = false;
+    if (need_dering) {
+        float3 clamped = max(cur, nb_min);
+        if (any(clamped > cur)) {
+            cur = clamped;
+            dirty = true;
+        }
+    }
+    if (edge_weight > 0.0) {
+        int2 src_p = clamp(int2(floor(uv * float2(src_w, src_h))), int2(0, 0), lim);
+        float3 now = src.Load(int3(src_p, 0)).rgb;
+        if (!is_nonfinite_rgb(now)) {
+            float3 res = lerp(cur, now, edge_weight);
+            float3 diff = abs(res - cur);
+            if (max(diff.x, max(diff.y, diff.z)) > 0.5f / 255.0f) {
+                cur = res;
+                dirty = true;
+            }
+        }
+    }
+    if (dirty) {
+        dst[id.xy] = float4(cur, o.w);
     }
 }
 "#;
@@ -2557,7 +2636,8 @@ void larp_fsr_dering(
         src_tex: [u32; 2],
         upscale: [u32; 2],
         out_tex: [u32; 2],
-    ) -> Option<([u32; 4], [u32; 2])> {
+        mv: Option<([u32; 2], [u32; 2], [f32; 2])>,
+    ) -> Option<([u32; CONSTANTS as usize], [u32; 2])> {
         let src_w = render[0].min(src_tex[0]);
         let src_h = render[1].min(src_tex[1]);
         let out_w = upscale[0].min(out_tex[0]);
@@ -2565,8 +2645,22 @@ void larp_fsr_dering(
         if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 || src_w > out_w || src_h > out_h {
             return None;
         }
+        let (mv_w, mv_h, sx, sy) = match mv {
+            Some((mv_area, mv_tex, mv_scale))
+                if mv_scale[0].is_finite() && mv_scale[1].is_finite() =>
+            {
+                let mw = mv_area[0].min(mv_tex[0]);
+                let mh = mv_area[1].min(mv_tex[1]);
+                if mw > 0 && mh > 0 {
+                    (mw, mh, mv_scale[0].to_bits(), mv_scale[1].to_bits())
+                } else {
+                    (0, 0, 0, 0)
+                }
+            }
+            _ => (0, 0, 0, 0),
+        };
         let groups = [out_w.div_ceil(DERING_GROUP), out_h.div_ceil(DERING_GROUP)];
-        Some(([src_w, src_h, out_w, out_h], groups))
+        Some(([src_w, src_h, out_w, out_h, mv_w, mv_h, sx, sy], groups))
     }
 
     fn params(ranges: &[D3D12_DESCRIPTOR_RANGE; 2]) -> [D3D12_ROOT_PARAMETER; 2] {
@@ -2621,7 +2715,7 @@ void larp_fsr_dering(
             let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
             let code = crate::host::compile(SOURCE, s!("larp_fsr_dering"), s!("cs_5_1"))
                 .map_err(|e| format!("compile failed: {e}"))?;
-            let ranges = sanitize::ranges();
+            let ranges = super::edge_guard::ranges();
             let root = crate::host::root_signature_from_params(device, &params(&ranges))
                 .map_err(|e| format!("root signature failed: {e}"))?;
             // SAFETY: live device, host-serialized root signature, and compiled CS bytecode.
@@ -2673,17 +2767,22 @@ void larp_fsr_dering(
             .as_ref()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn record(
         list: &crate::host::HostList,
         src_tex: &ID3D12Resource,
         src_state: D3D12_RESOURCE_STATES,
+        mv_tex: Option<&ID3D12Resource>,
+        mv_state: D3D12_RESOURCE_STATES,
         out_tex: &ID3D12Resource,
         out_state: D3D12_RESOURCE_STATES,
         render: [u32; 2],
         upscale: [u32; 2],
-    ) {
+        mv_area: [u32; 2],
+        mv_scale: [f32; 2],
+    ) -> bool {
         if src_tex.as_raw() == out_tex.as_raw() {
-            return;
+            return false;
         }
         // SAFETY: live D3D12 resources.
         let (src_desc, out_desc) = unsafe { (src_tex.GetDesc(), out_tex.GetDesc()) };
@@ -2700,19 +2799,40 @@ void larp_fsr_dering(
             || (src_desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != D3D12_RESOURCE_FLAG_NONE
             || (out_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == D3D12_RESOURCE_FLAG_NONE
         {
-            return;
+            return false;
         }
-        let Some(srv_fmt) = sanitize::float_format(src_desc.Format) else { return };
-        let Some(uav_fmt) = sanitize::float_format(out_desc.Format) else { return };
+        let Some(srv_fmt) = sanitize::float_format(src_desc.Format) else { return false };
+        let Some(uav_fmt) = sanitize::float_format(out_desc.Format) else { return false };
+        let fused_mv = mv_tex.and_then(|tex| {
+            if tex.as_raw() == out_tex.as_raw() || tex.as_raw() == src_tex.as_raw() {
+                return None;
+            }
+            // SAFETY: live D3D12 resource.
+            let desc = unsafe { tex.GetDesc() };
+            if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                || desc.DepthOrArraySize != 1
+                || desc.SampleDesc.Count != 1
+                || desc.Width == 0
+                || desc.Width > u64::from(u32::MAX)
+                || desc.Height == 0
+                || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != D3D12_RESOURCE_FLAG_NONE
+            {
+                return None;
+            }
+            let fmt = sanitize::float_format(desc.Format)?;
+            Some((tex, fmt, [desc.Width as u32, desc.Height]))
+        });
         let Some((constants, groups)) = dering_constants(
             render,
             [src_desc.Width as u32, src_desc.Height],
             upscale,
             [out_desc.Width as u32, out_desc.Height],
+            fused_mv.map(|(_, _, dims)| (mv_area, dims, mv_scale)),
         ) else {
-            return;
+            return false;
         };
-        let Some(host) = crate::host::host() else { return };
+        let fused_edge = constants[4] != 0 && constants[5] != 0;
+        let Some(host) = crate::host::host() else { return false };
         let device = &host.device;
         if !uav_load_store_supported(device, uav_fmt) {
             static SAID_UNSUP: AtomicU64 = AtomicU64::new(0);
@@ -2722,14 +2842,14 @@ void larp_fsr_dering(
                     "upscaler (FSR): output format lacks typed UAV load+store; skipping FSR 3.x dering"
                 );
             }
-            return;
+            return false;
         }
-        let Some(pipe) = pipeline(device) else { return };
-        let pair = pipe.next.fetch_add(1, Relaxed) % (DERING_VIEWS / 2) * 2;
-        let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pipe.cpu + ((pair + at) * pipe.step) as usize };
-        let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pipe.gpu + u64::from(pair * pipe.step) };
-        let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: srv_fmt,
+        let Some(pipe) = pipeline(device) else { return false };
+        let base = (pipe.next.fetch_add(1, Relaxed) % RING_SLOTS) * SLOT_DESCRIPTORS;
+        let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pipe.cpu + ((base + at) * pipe.step) as usize };
+        let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pipe.gpu + u64::from(base * pipe.step) };
+        let srv_desc = |fmt| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: fmt,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -2745,34 +2865,50 @@ void larp_fsr_dering(
         };
         let ua = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let srv_read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        let needs_src_barrier = (src_state.0 & srv_read.0) == 0;
-        let needs_out_barrier = (out_state.0 & ua.0) == 0;
-        let emit_out_uav = |sync: u32| {
-            crate::barriers::uav_enhanced7(&list.list7, None, sync);
-        };
+        let needs_src = (src_state.0 & srv_read.0) == 0;
+        let mv_bind = if fused_edge { fused_mv } else { None };
+        let needs_mv = mv_bind.is_some() && (mv_state.0 & srv_read.0) == 0;
+        let needs_out = (out_state.0 & ua.0) == 0;
+        let mut pre = [(src_tex, src_state, srv_read); 3];
+        let mut post = [(src_tex, srv_read, src_state); 3];
+        let mut count = 0usize;
+        if needs_src {
+            pre[count] = (src_tex, src_state, srv_read);
+            post[count] = (src_tex, srv_read, src_state);
+            count += 1;
+        }
+        if needs_mv && let Some((mtex, _, _)) = mv_bind {
+            pre[count] = (mtex, mv_state, srv_read);
+            post[count] = (mtex, srv_read, mv_state);
+            count += 1;
+        }
+        if needs_out {
+            pre[count] = (out_tex, out_state, ua);
+            post[count] = (out_tex, ua, out_state);
+            count += 1;
+        }
         list.keep(src_tex);
+        if let Some((mtex, _, _)) = mv_bind {
+            list.keep(mtex);
+        }
         list.keep(out_tex);
         list.keep(&pipe.views);
-        crate::cardzones::own(list, CARD_DERING);
-        // SAFETY: live device, open host list, ring descriptor pair, valid enhanced barriers.
+        crate::cardzones::own(list, if fused_edge { CARD_DERING_EDGE } else { CARD_DERING });
+        // SAFETY: live device, open host list, ring descriptor slots, valid enhanced barriers.
         unsafe {
-            device.CreateShaderResourceView(Some(src_tex), Some(&srv_desc), cpu(0));
-            device.CreateUnorderedAccessView(Some(out_tex), None::<&ID3D12Resource>, Some(&uav_desc), cpu(1));
-            match (needs_src_barrier, needs_out_barrier) {
-                (true, true) => crate::barriers::record_state_transitions7(
-                    &list.list7,
-                    &[(src_tex, src_state, srv_read), (out_tex, out_state, ua)],
-                ),
-                (true, false) => {
-                    crate::barriers::record_state_transitions7(&list.list7, &[(src_tex, src_state, srv_read)]);
-                    emit_out_uav(crate::barriers::SYNC_ALL_SHADING);
-                }
-                (false, true) => {
-                    crate::barriers::record_state_transitions7(&list.list7, &[(out_tex, out_state, ua)]);
-                }
-                (false, false) => {
-                    emit_out_uav(crate::barriers::SYNC_ALL_SHADING);
-                }
+            device.CreateShaderResourceView(Some(src_tex), Some(&srv_desc(srv_fmt)), cpu(0));
+            if let Some((mtex, mfmt, _)) = mv_bind {
+                device.CreateShaderResourceView(Some(mtex), Some(&srv_desc(mfmt)), cpu(1));
+            } else {
+                // `mv_w == 0` disables `mv_tex` loads; bind `src_tex` as a valid dummy SRV.
+                device.CreateShaderResourceView(Some(src_tex), Some(&srv_desc(srv_fmt)), cpu(1));
+            }
+            device.CreateUnorderedAccessView(Some(out_tex), None::<&ID3D12Resource>, Some(&uav_desc), cpu(2));
+            if count > 0 {
+                crate::barriers::record_state_transitions7(&list.list7, &pre[..count]);
+            }
+            if !needs_out {
+                crate::barriers::uav_enhanced7(&list.list7, None, crate::barriers::SYNC_ALL_SHADING);
             }
             let l = &list.list;
             l.SetDescriptorHeaps(&[Some(pipe.views.clone())]);
@@ -2781,36 +2917,30 @@ void larp_fsr_dering(
             l.SetComputeRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
             l.SetComputeRootDescriptorTable(1, gpu);
             l.Dispatch(groups[0], groups[1], 1);
-            match (needs_src_barrier, needs_out_barrier) {
-                (true, true) => crate::barriers::record_state_transitions7(
-                    &list.list7,
-                    &[(src_tex, srv_read, src_state), (out_tex, ua, out_state)],
-                ),
-                (true, false) => {
-                    crate::barriers::record_state_transitions7(&list.list7, &[(src_tex, srv_read, src_state)]);
-                    emit_out_uav(crate::barriers::SYNC_ALL_SHADING);
-                }
-                (false, true) => {
-                    crate::barriers::record_state_transitions7(&list.list7, &[(out_tex, ua, out_state)]);
-                }
-                (false, false) => {
-                    emit_out_uav(crate::barriers::SYNC_ALL_SHADING);
-                }
+            if count > 0 {
+                crate::barriers::record_state_transitions7(&list.list7, &post[..count]);
+            }
+            if !needs_out {
+                crate::barriers::uav_enhanced7(&list.list7, None, crate::barriers::SYNC_ALL_SHADING);
             }
         }
         if PASSES.fetch_add(1, Relaxed) == 0 {
             tracing::info!(
+                fused_edge,
                 src_format = srv_fmt.0,
                 out_format = uav_fmt.0,
                 src_w = constants[0],
                 src_h = constants[1],
                 out_w = constants[2],
                 out_h = constants[3],
+                mv_w = constants[4],
+                mv_h = constants[5],
                 src_state = format_args!("{:#x}", src_state.0),
                 out_state = format_args!("{:#x}", out_state.0),
                 "upscaler (FSR): FSR 3.x post-dispatch anti-undershoot dering active (first frame)"
             );
         }
+        fused_edge
     }
 
     #[cfg(test)]
@@ -2819,12 +2949,30 @@ void larp_fsr_dering(
 
         #[test]
         fn fsr_dering_constants_clamp_to_texture_bounds() {
-            assert_eq!(dering_constants([0, 720], [1280, 720], [1920, 1080], [1920, 1080]), None);
-            assert_eq!(dering_constants([1280, 720], [1280, 720], [1920, 0], [1920, 1080]), None);
-            assert_eq!(dering_constants([1920, 1080], [1920, 1080], [1280, 720], [1280, 720]), None);
-            let (c, g) = dering_constants([1280, 720], [1600, 900], [2560, 1440], [1920, 1080]).unwrap();
-            assert_eq!(c, [1280, 720, 1920, 1080]);
+            assert_eq!(dering_constants([0, 720], [1280, 720], [1920, 1080], [1920, 1080], None), None);
+            assert_eq!(dering_constants([1280, 720], [1280, 720], [1920, 0], [1920, 1080], None), None);
+            assert_eq!(dering_constants([1920, 1080], [1920, 1080], [1280, 720], [1280, 720], None), None);
+            let (c, g) = dering_constants(
+                [1280, 720],
+                [1600, 900],
+                [2560, 1440],
+                [1920, 1080],
+                Some(([1280, 720], [1600, 900], [1.5, -2.0])),
+            )
+            .unwrap();
+            assert_eq!(&c[..6], &[1280, 720, 1920, 1080, 1280, 720]);
+            assert_eq!(c[6], 1.5f32.to_bits());
+            assert_eq!(c[7], (-2.0f32).to_bits());
             assert_eq!(g, [120, 68]);
+            let (c_nomv, _) = dering_constants(
+                [1280, 720],
+                [1280, 720],
+                [1920, 1080],
+                [1920, 1080],
+                Some(([1280, 720], [1280, 720], [f32::NAN, 1.0])),
+            )
+            .unwrap();
+            assert_eq!(&c_nomv[4..], &[0, 0, 0, 0]);
         }
 
         #[test]
@@ -2838,7 +2986,8 @@ void larp_fsr_dering(
             assert!(!code.contains("isnan("));
             assert!(!code.contains("isinf("));
             assert!(code.contains("0x7F800000u"));
-            let ranges = sanitize::ranges();
+            assert!(code.contains("mv_tex.Load("));
+            let ranges = super::super::edge_guard::ranges();
             let params = params(&ranges);
             assert_eq!(params[0].ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
             assert_eq!(params[1].ParameterType, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE);
@@ -3017,7 +3166,7 @@ void larp_fsr_edge_guard(uint3 id : SV_DispatchThreadID) {
         ))
     }
 
-    fn ranges() -> [D3D12_DESCRIPTOR_RANGE; 2] {
+    pub(super) fn ranges() -> [D3D12_DESCRIPTOR_RANGE; 2] {
         [
             D3D12_DESCRIPTOR_RANGE {
                 RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
