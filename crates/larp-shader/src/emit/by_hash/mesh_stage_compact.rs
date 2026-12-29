@@ -165,11 +165,13 @@ pub(crate) fn is_live_pixel_input(e: &SigElement) -> bool {
 }
 
 /// Packing compatibility key: only generic elements sharing domain, component
-/// type, and interpolation mode may share a 4-component register row.
+/// type, 16-bit vs 32-bit precision, and interpolation mode may share a
+/// 4-component register row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct QualKey {
     primitive: bool,
     comp: u8,
+    half: bool,
     interp: u8,
 }
 
@@ -374,6 +376,7 @@ pub(crate) fn plan_pair_compaction(
         };
         if matches.next().is_some()
             || output.comp != input.comp
+            || output.half != input.half
             || output.row != input.row
             || output.col != input.col
             || output.cols != input.cols
@@ -397,6 +400,7 @@ pub(crate) fn plan_pair_compaction(
             qual: QualKey {
                 primitive,
                 comp: output.comp,
+                half: output.half,
                 interp: input.interp,
             },
             prod_idx,
@@ -2727,5 +2731,19 @@ mod tests {
         ];
         assert!(scan_pixel_bary_usage(&[0u8; 8], &mut fallback));
         assert_eq!(fallback[0].usage, 0b1111);
+    }
+
+    #[test]
+    fn half_and_full_precision_never_pack_into_same_row() {
+        let pos = elem("SV_Position", 0, 3, 9, 4, 0, 0, 4, 0b1111);
+        let mut f16_el = elem("TEXCOORD", 0, 0, 9, 2, 1, 0, 2, 0b0011);
+        f16_el.half = true;
+        let f32_el = elem("TEXCOORD", 1, 0, 9, 2, 2, 0, 2, 0b0011);
+        let osg = vec![pos.clone(), f16_el.clone(), f32_el.clone()];
+        let isg = vec![pos, f16_el, f32_el];
+        let plan = plan_pair_compaction(&osg, &[], &isg, 64, 64).expect("plan succeeds");
+        let s1 = plan.out_slots[1].expect("f16 slot");
+        let s2 = plan.out_slots[2].expect("f32 slot");
+        assert_ne!(s1.row, s2.row, "f16 and f32 must never share a packed register row");
     }
 }

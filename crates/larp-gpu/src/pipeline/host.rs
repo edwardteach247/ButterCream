@@ -139,8 +139,25 @@ pub(super) fn hold_host_timing_stats() -> (u64, u64) {
 }
 
 /// Releases cached linked mesh+pixel DXIL payloads after startup warmup so
-/// `evict_warm_payloads` does not leave linked bytecodes pinned in RAM.
+/// `evict_warm_payloads` does not leave linked bytecodes pinned in RAM, and
+/// emits a single Stage 0 summary of paired mesh+pixel compaction counters.
 pub(super) fn clear_mesh_link_cache() {
+    let c = larp_shader::emit::mesh_link::mesh_stage_compact::counters();
+    if c.pairs_analyzed > 0 || c.bary_bitcode_scanned > 0 || c.hpairs_mixed_split > 0 {
+        tracing::info!(
+            pairs_analyzed = c.pairs_analyzed,
+            over_32k = c.pairs_compacted_over_32k,
+            compacted_rows = c.pairs_compacted_rows,
+            compacted_channels = c.pairs_compacted_channels,
+            rows_trimmed = c.rows_trimmed,
+            cols_trimmed = c.cols_trimmed,
+            occupancy_groups_gained = c.occupancy_groups_gained,
+            bytes_saved = c.bytes_saved_total,
+            bary_bitcode_scanned = c.bary_bitcode_scanned,
+            hpairs_mixed_split = c.hpairs_mixed_split,
+            "mesh_link: paired stage compaction summary (NS3-9.3)"
+        );
+    }
     if let Some(cache) = MESH_LINK_CACHE.get() {
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         guard.clear();
@@ -279,6 +296,42 @@ fn mesh_code_with(
     link_pixel: impl FnOnce(&[u8], bool) -> Result<larp_shader::emit::HostShader, String>,
     link_mesh: impl FnOnce(&[u8], Option<&[u8]>) -> Result<larp_shader::emit::HostShader, String>,
 ) -> Result<MeshCode, String> {
+    mesh_code_with_compactor(
+        pixel,
+        ms_container,
+        ms,
+        link_pixel,
+        link_mesh,
+        |mesh_dxil, consumer| {
+            larp_shader::emit::mesh_link::mesh_stage_compact::compact_pair_dxil(
+                mesh_dxil, consumer,
+            )
+            .map(|(ms_out, ps_out, summary)| {
+                if summary.rows_compacted > 0 || summary.channels_trimmed > 0 {
+                    tracing::debug!(
+                        raw_bytes = summary.raw_bytes,
+                        packed_bytes = summary.packed_bytes,
+                        rows_compacted = summary.rows_compacted,
+                        channels_trimmed = summary.channels_trimmed,
+                        elements_packed = summary.elements_packed,
+                        "mesh_link: compacted MS+PS pair (NS3-9.3)"
+                    );
+                }
+                (ms_out, ps_out)
+            })
+            .map_err(|e| e.to_string())
+        },
+    )
+}
+
+fn mesh_code_with_compactor(
+    pixel: MeshPixelLink<'_>,
+    ms_container: &[u8],
+    ms: &Translated,
+    link_pixel: impl FnOnce(&[u8], bool) -> Result<larp_shader::emit::HostShader, String>,
+    link_mesh: impl FnOnce(&[u8], Option<&[u8]>) -> Result<larp_shader::emit::HostShader, String>,
+    compact_pair: impl FnOnce(&[u8], Option<&[u8]>) -> Result<(Vec<u8>, Option<Vec<u8>>), String>,
+) -> Result<MeshCode, String> {
     if ms_container.is_empty() {
         return Err("missing mesh container".into());
     }
@@ -312,9 +365,24 @@ fn mesh_code_with(
     let consumer = linked_pixel.as_deref().or(consumer_dxil);
     let ms_strips = strips_for(ms_container);
     let linked = larp_shader::emit::with_postfx_strips(ms_strips, || link_mesh(ms_container, consumer))?;
+    let mesh_dxil = linked_code(ms, linked)?;
+    // NS3-9.3: run atomic paired MS+PS DXIL compaction (dense row-hole compaction,
+    // unread-channel trimming, and same-qualifier sub-vec4 packing) across BOTH stages.
+    // Fails closed to the uncompacted `(mesh_dxil, linked_pixel)` pair on any refusal.
+    let (final_mesh, final_pixel) = match compact_pair(&mesh_dxil, consumer) {
+        Ok((new_ms, new_ps)) => {
+            let pixel_out = match (linked_pixel, new_ps, consumer_dxil) {
+                (Some(_), Some(ps), _) => Some(ps),
+                (None, Some(ps), Some(orig)) if ps.as_slice() != orig => Some(ps),
+                (orig_linked, _, _) => orig_linked,
+            };
+            (new_ms, pixel_out)
+        }
+        Err(_) => (mesh_dxil, linked_pixel),
+    };
     Ok(MeshCode {
-        mesh: linked_code(ms, linked)?,
-        pixel: linked_pixel,
+        mesh: final_mesh,
+        pixel: final_pixel,
     })
 }
 
@@ -8486,6 +8554,65 @@ mod graphics_state_tests {
         )
         .unwrap_err();
         assert!(err.contains("host contract"), "unexpected error: {err}");
+
+        // 5. NS3-9.3 atomic MS+PS compaction wiring:
+        //    - ReplacedDxil with changed PS returns BOTH compacted MS and compacted PS.
+        let compacted_repl = mesh_code_with_compactor(
+            MeshPixelLink::ReplacedDxil { ps_hash: "0123456789abcdef", dxil: repl_dxil },
+            ms_container,
+            &ms_t,
+            |_, _| panic!("replaced pixel must not call linked_pixel"),
+            |_, _| Ok(make_host(HwStage::Ms, b"linked-ms-orig".to_vec())),
+            |ms_in, ps_in| {
+                assert_eq!(ms_in, b"linked-ms-orig");
+                assert_eq!(ps_in, Some(repl_dxil.as_slice()));
+                Ok((b"compacted-ms".to_vec(), Some(b"compacted-repl-ps".to_vec())))
+            },
+        )
+        .expect("compacted replaced pair succeeds");
+        assert_eq!(
+            compacted_repl,
+            MeshCode {
+                mesh: b"compacted-ms".to_vec(),
+                pixel: Some(b"compacted-repl-ps".to_vec()),
+            }
+        );
+
+        //    - ReplacedDxil with unchanged PS retains `pixel: None` (zero unnecessary clone).
+        let unchanged_repl = mesh_code_with_compactor(
+            MeshPixelLink::ReplacedDxil { ps_hash: "0123456789abcdef", dxil: repl_dxil },
+            ms_container,
+            &ms_t,
+            |_, _| panic!("replaced pixel must not call linked_pixel"),
+            |_, _| Ok(make_host(HwStage::Ms, b"linked-ms-orig".to_vec())),
+            |ms_in, ps_in| Ok((ms_in.to_vec(), ps_in.map(|p| p.to_vec()))),
+        )
+        .expect("unchanged replaced pair succeeds");
+        assert_eq!(
+            unchanged_repl,
+            MeshCode {
+                mesh: b"linked-ms-orig".to_vec(),
+                pixel: None,
+            }
+        );
+
+        //    - Compactor refusal fails closed to the uncompacted `(ms, pixel)` pair.
+        let refused = mesh_code_with_compactor(
+            MeshPixelLink::NoPixel,
+            ms_container,
+            &ms_t,
+            |_, _| unreachable!(),
+            |_, _| Ok(make_host(HwStage::Ms, b"linked-ms-fallback".to_vec())),
+            |_, _| Err("simulated refusal".into()),
+        )
+        .expect("refusal fails closed");
+        assert_eq!(
+            refused,
+            MeshCode {
+                mesh: b"linked-ms-fallback".to_vec(),
+                pixel: None,
+            }
+        );
     }
 
     #[test]
