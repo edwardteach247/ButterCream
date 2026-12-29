@@ -10,7 +10,6 @@ use std::time::SystemTime;
 mod src_hash;
 
 fn main() {
-    println!("cargo::rustc-check-cfg=cfg(larp_pgo_gen)");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=d3d12ma");
     println!("cargo:rerun-if-changed=../larp-shader/src_hash.rs");

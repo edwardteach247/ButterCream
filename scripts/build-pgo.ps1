@@ -2,7 +2,7 @@
 .SYNOPSIS
     2-Stage (or optional 3-Stage CS-PGO) LLVM Profile-Guided Optimization (PGO) + lld-link call-graph sort pipeline for ButterCream.
 .DESCRIPTION
-    Stage 1 compiles an instrumented release binary (`lto="thin"`, `codegen-units=16`, `--cfg larp_pgo_gen`)
+    Stage 1 compiles an instrumented release binary (`lto=$Stage2Lto`, `codegen-units=$Stage2Cgu`, no extra feature/cfg flags — `larp_core::pgo` `/ALTERNATENAME`)
     so cross-crate inlining and CFG hashes stay closely aligned with Stage 2 while keeping Stage 1
     parallel and fast, and `bench_ipc` explicitly flushes `__llvm_profile_write_file()` before
     `std::process::exit(0)` on Windows. Training runs execute `tour-explosion_highway` (single-boot 8 scenes:
@@ -409,7 +409,7 @@ function Assert-PgoSteadyHoldReset {
 
     $failures = New-Object System.Collections.Generic.List[string]
     if ($WarmResetEnabled -and $resetHits -lt $ExpectedRuns) {
-        $failures.Add("${StageTag}: expected >=$ExpectedRuns training run(s) with 'pgo: reset LLVM profile counters' (got $resetHits across $($checkedDirs.Count) run(s); verify --cfg larp_pgo_gen + SteadyHold reached).")
+        $failures.Add("${StageTag}: expected >=$ExpectedRuns training run(s) with 'pgo: reset LLVM profile counters' (got $resetHits across $($checkedDirs.Count) run(s); verify -C profile-generate + SteadyHold reached).")
     }
     if ($RequireBgGfxZero) {
         if ($bgNonZeroRuns.Count -gt 0) {
@@ -584,7 +584,7 @@ try {
         Write-Host "  Gates           : Assert-PgoSteadyHoldReset(warm_reset=$(-not [bool]$NoPgoWarmReset), bg_gfx_zero=$(-not [bool]$AllowBgGfxPending)) + Assert-PgoSymbolMatch(max=${MaxPgoMismatchPct}%)"
         Write-Host "  OS Security     : Read-only (NEVER mutates SeLockMemoryPrivilege or kernel settings)"
         if (-not $SkipTrain) {
-            Write-Host "  Stage 1         : cargo build --release -p larp -F larp-hle/pgo-generate (--cfg larp_pgo_gen, lto=thin, cgu=16)"
+            Write-Host "  Stage 1         : cargo build --release -p larp (lto=$Stage2Lto, cgu=$Stage2Cgu, identical crate hashes via larp_core::pgo)"
             Write-Host "  Stage 1 Prewarm : larp.exe precompile --used-only --if-needed --progress (discarded profraw)"
             Write-Host "  Stage 1 Train   : 3x tour-explosion_highway (maxfps144, 1440p, infgpu) with LARP_BENCH_WAIT_BG_PSO=1 + LARP_PGO_RESET_AFTER_WARM=$(if ($NoPgoWarmReset) { '0' } else { '1' })"
             Write-Host "  Stage 1 Merge   : llvm-profdata merge -> $merged"
@@ -641,16 +641,12 @@ try {
         if ($stage1Cgu -ne $Stage2Cgu -or $stage1Lto -ne $Stage2Lto) {
             throw "PGO parity violation: Stage 1 (lto=$stage1Lto, cgu=$stage1Cgu) != Stage 2 (lto=$Stage2Lto, cgu=$Stage2Cgu)."
         }
-        Write-Host "[build-pgo] Stage 1: building PGO-instrumented release binary (lto=$stage1Lto, cgu=$stage1Cgu, RUSTC_BOOTSTRAP cleared)..."
-        # TODO(S-11 follow-up): drop `-F larp-hle/pgo-generate` and `--cfg larp_pgo_gen` once
-        # `larp-gpu/src/bench_ipc.rs` and `larp-hle/src/modules/lifecycle.rs` switch to
-        # `larp_core::pgo::{write_profile, reset_counters}` (and remove `pgo-generate` from
-        # `larp-hle/Cargo.toml` and `larp_pgo_gen` check-cfg from `larp-gpu/build.rs`).
+        Write-Host "[build-pgo] Stage 1: building PGO-instrumented release binary (lto=$stage1Lto, cgu=$stage1Cgu, RUSTC_BOOTSTRAP cleared, identical crate hashes via larp_core::pgo)..."
         [Environment]::SetEnvironmentVariable('RUSTC_BOOTSTRAP', $null, 'Process')
-        $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', "profile-generate=$PgoDir", '-C', 'target-cpu=x86-64-v3', '-C', 'target-feature=+crt-static', '--cfg', 'larp_pgo_gen') + $remapFlags) -join $sep)
+        $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', "profile-generate=$PgoDir", '-C', 'target-cpu=x86-64-v3', '-C', 'target-feature=+crt-static') + $remapFlags) -join $sep)
         $env:CARGO_PROFILE_RELEASE_LTO = $stage1Lto
         $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "$stage1Cgu"
-        & cargo build --release -p larp -F larp-hle/pgo-generate
+        & cargo build --release -p larp
         if ($LASTEXITCODE -ne 0) { throw "Stage 1 build failed (exit $LASTEXITCODE)." }
         Ensure-ReleaseAgilitySdk -RepoRoot $repoRoot
         [Environment]::SetEnvironmentVariable('CARGO_PROFILE_RELEASE_LTO', $null, 'Process')
@@ -701,7 +697,6 @@ try {
                 '-C', "profile-use=$merged",
                 '-C', 'target-cpu=x86-64-v3',
                 '-C', 'target-feature=+crt-static',
-                '--cfg', 'larp_pgo_gen',
                 '-C', "linker=$lldLink",
                 '-C', 'linker-flavor=msvc',
                 '-C', 'link-arg=/lto-cs-profile-generate'
@@ -714,7 +709,7 @@ try {
             $env:CARGO_ENCODED_RUSTFLAGS = ($csBuildFlags -join $sep)
             $env:CARGO_PROFILE_RELEASE_LTO = $Stage2Lto
             $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "$Stage2Cgu"
-            & cargo build --release -p larp -F larp-hle/pgo-generate
+            & cargo build --release -p larp
             if ($LASTEXITCODE -ne 0) { throw "Stage 1b CS-PGO build failed (exit $LASTEXITCODE)." }
             [Environment]::SetEnvironmentVariable('CARGO_PROFILE_RELEASE_LTO', $null, 'Process')
             [Environment]::SetEnvironmentVariable('CARGO_PROFILE_RELEASE_CODEGEN_UNITS', $null, 'Process')

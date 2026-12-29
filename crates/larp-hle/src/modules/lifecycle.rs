@@ -961,21 +961,16 @@ pub fn wait_for_previous() {
     }
 }
 
-/// In PGO-instrumented builds (`feature = "pgo-generate"` or `--cfg larp_pgo_gen`),
-/// resets LLVM profile counters once startup pipeline warmup hold finishes
-/// (`LARP_PGO_RESET_AFTER_WARM=0` disables) so Stage 1 PGO captures pure gameplay
-/// hot paths without boot-compile bias.
-#[allow(unexpected_cfgs)]
+/// In PGO-instrumented builds (`-C profile-generate`), resets LLVM profile counters
+/// once startup pipeline warmup hold finishes (`LARP_PGO_RESET_AFTER_WARM=0` disables)
+/// so Stage 1 PGO captures pure gameplay hot paths without boot-compile bias.
 pub fn register_pgo_warm_reset() {
-    #[cfg(any(feature = "pgo-generate", larp_pgo_gen))]
-    {
-        if !larp_gpu::bench_ipc::pgo_reset_enabled() {
-            return;
-        }
-        larp_gpu::pipeline::on_warm_hold_ended(|| {
-            let _ = larp_gpu::bench_ipc::reset_pgo_counters("warm_hold_ended");
-        });
+    if !larp_core::pgo::is_instrumented() || !larp_gpu::bench_ipc::pgo_reset_enabled() {
+        return;
     }
+    larp_gpu::pipeline::on_warm_hold_ended(|| {
+        let _ = larp_gpu::bench_ipc::reset_pgo_counters("warm_hold_ended");
+    });
 }
 
 /// Hooks that run once when an orderly shutdown begins. `end` runs them
@@ -1073,14 +1068,8 @@ fn end() {
     super::xgamesave::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
-    // A profile-recording build writes its profile now: TerminateProcess skips the exit hook (`794cf4c`).
-    #[cfg(feature = "pgo-generate")]
-    {
-        unsafe extern "C" {
-            fn __llvm_profile_write_file() -> i32;
-        }
-        // SAFETY: the LLVM profiler runtime's own writer, linked by `-C profile-generate`.
-        let written = unsafe { __llvm_profile_write_file() };
+    // A profile-recording build writes its profile now: TerminateProcess skips the exit hook (`794cf4c` / S-11).
+    if let Some(written) = larp_core::pgo::write_profile() {
         tracing::info!("PGO profile written (status {written})");
     }
     drop(_watchdog);
