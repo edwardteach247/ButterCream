@@ -124,16 +124,8 @@ impl State {
                                 list.note_gpu_write(&shadow, address, len);
                             }
                             list.keep(&shadow.buffer);
-                            let (sync_common, access_common) = if is_compute {
-                                (
-                                    D3D12_BARRIER_SYNC_COMPUTE_SHADING
-                                        | D3D12_BARRIER_SYNC_COPY
-                                        | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
-                                    D3D12_BARRIER_ACCESS_COMMON,
-                                )
-                            } else {
-                                (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON)
-                            };
+                            let (sync_common, access_common) =
+                                rt_drop_buffer_common_barrier(is_compute);
                             // SAFETY: `shadow.buffer` is kept alive by `list`; barrier brackets
                             // `ClearUnorderedAccessViewUint` cleanly inside `UNORDERED_ACCESS`.
                             let to_uav = D3D12_BUFFER_BARRIER {
@@ -1046,4 +1038,53 @@ pub(super) fn rt_drop_clear_cpu_slot() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         *next = (*next + 1) % SLOTS;
         Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at })
     })
+}
+
+/// Outer buffer barrier sync/access bracket around `ClearUnorderedAccessViewUint`
+/// for dropped RT dispatches (`BNT-082`): on compute command lists,
+/// `D3D12_BARRIER_ACCESS_COMMON` is illegal with
+/// `D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW` (`id=1331` -> `0x80070057` on `Close()`).
+#[inline]
+const fn rt_drop_buffer_common_barrier(
+    is_compute: bool,
+) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
+    if is_compute {
+        (
+            D3D12_BARRIER_SYNC(
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+                    | D3D12_BARRIER_SYNC_COPY.0
+                    | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0,
+            ),
+            D3D12_BARRIER_ACCESS(
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                    | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                    | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+                    | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+                    | D3D12_BARRIER_ACCESS_COPY_DEST.0,
+            ),
+        )
+    } else {
+        (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rt_drop_compute_buffer_barrier_avoids_access_common() {
+        let (sync_c, acc_c) = rt_drop_buffer_common_barrier(true);
+        assert_ne!(sync_c.0 & D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0, 0);
+        assert_ne!(acc_c, D3D12_BARRIER_ACCESS_COMMON);
+        assert_ne!(acc_c.0 & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0, 0);
+        assert_ne!(acc_c.0 & D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0, 0);
+        assert_ne!(acc_c.0 & D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0, 0);
+        assert_ne!(acc_c.0 & D3D12_BARRIER_ACCESS_COPY_SOURCE.0, 0);
+        assert_ne!(acc_c.0 & D3D12_BARRIER_ACCESS_COPY_DEST.0, 0);
+
+        let (sync_g, acc_g) = rt_drop_buffer_common_barrier(false);
+        assert_eq!(sync_g, D3D12_BARRIER_SYNC_ALL);
+        assert_eq!(acc_g, D3D12_BARRIER_ACCESS_COMMON);
+    }
 }
