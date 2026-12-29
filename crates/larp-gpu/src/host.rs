@@ -28333,9 +28333,10 @@ impl Host {
     }
 
     /// Executes `lists` on host queue `queue`. Under `LARP_COMPUTE_QUEUE=compute`,
-    /// fast-paths homogeneous `COMPUTE` slices directly into `ExecuteCommandLists`
-    /// with zero `Vec` allocation or COM `AddRef`/`Release`, and splits mixed
-    /// compute + layer-direct runs across `COMPUTE` and `GRAPHICS` preserving order.
+    /// fast-paths homogeneous slices directly into `ExecuteCommandLists` with zero
+    /// `Vec` allocation or COM `AddRef`/`Release`, and symmetrically splits mixed
+    /// `DIRECT` + `COMPUTE` runs across `GRAPHICS` and `COMPUTE` preserving order
+    /// (so mistyped lists are never silently dropped by `LARP_LIST_TYPE_GUARD`).
     fn execute_split(
         &self,
         submitted: &mut [u64; 2],
@@ -28348,7 +28349,7 @@ impl Host {
             return Ok(());
         }
         use crate::queues::{COMPUTE, GRAPHICS};
-        if queue != COMPUTE || !crate::queues::compute_queue() {
+        if !crate::queues::compute_queue() || (queue != COMPUTE && queue != GRAPHICS) {
             self.exec_leaving(queue, lists);
             return Ok(());
         }
@@ -28356,8 +28357,14 @@ impl Host {
         let is_compute = |l: &Option<ID3D12CommandList>| {
             l.as_ref().is_some_and(|l| unsafe { l.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE)
         };
-        // Fast path (~99% of COMPUTE calls): homogeneous `COMPUTE` slice with no `None`s.
-        if lists.iter().all(is_compute) {
+        if queue == GRAPHICS {
+            // Fast path (~99.9% of GRAPHICS calls): homogeneous `DIRECT` slice with zero `COMPUTE` lists.
+            if !lists.iter().any(is_compute) {
+                self.exec_leaving(GRAPHICS, lists);
+                return Ok(());
+            }
+        } else if lists.iter().all(is_compute) {
+            // Fast path (~99% of COMPUTE calls): homogeneous `COMPUTE` slice with no `None`s.
             self.exec_leaving(COMPUTE, lists);
             return Ok(());
         }
@@ -28374,11 +28381,13 @@ impl Host {
         let mut start = 0;
         let mut last: Option<usize> = None;
         let mut touched_graphics = false;
+        let mut touched_compute = false;
+        let mut _gfx_to_cmp_order = None;
         while start < lists.len() {
             let on_compute = is_compute(&lists[start]);
             let end = start + lists[start..].iter().take_while(|l| is_compute(l) == on_compute).count();
             let to = if on_compute { COMPUTE } else { GRAPHICS };
-            if to == GRAPHICS {
+            if queue == COMPUTE && to == GRAPHICS {
                 if !touched_graphics {
                     // `Host::submit` only placed copy/upload/rt_tiles waits on `COMPUTE`;
                     // a `DIRECT` list split onto `GRAPHICS` must also wait on them directly.
@@ -28392,10 +28401,32 @@ impl Host {
                     crate::rt::buildq::wait_queue(GRAPHICS, &self.queues[GRAPHICS]);
                 }
                 touched_graphics = true;
+            } else if queue == GRAPHICS && to == COMPUTE {
+                if !touched_compute {
+                    // `Host::submit` only placed copy/upload/rt_tiles/fetch waits on `GRAPHICS`;
+                    // a `COMPUTE` list split onto `COMPUTE` must also wait on them directly.
+                    _gfx_to_cmp_order = Some(QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+                    self.behind_fetch();
+                    self.behind_copies(COMPUTE);
+                    self.behind_upload(COMPUTE);
+                    let _ = self.behind_rt_tiles(COMPUTE);
+                    if d3d12_debug() {
+                        let tiles = self.tiles_sent.load(Ordering::Acquire);
+                        if tiles > self.compute_tiles_waited.load(Ordering::Relaxed) {
+                            self.compute_tiles_waited.store(tiles, Ordering::Relaxed);
+                            self.queue_op(COMPUTE);
+                            // SAFETY: `tiles` was already signalled on GRAPHICS via `geometry_tiles_sent`.
+                            if let Err(e) = unsafe { queue_wait(&self.queues[COMPUTE], &self.tiles_fence, tiles) } {
+                                fail(format_args!("the compute queue could not wait for tile mappings ({e})"));
+                            }
+                        }
+                    }
+                }
+                touched_compute = true;
             }
             match last {
                 Some(from) if from != to => behind(submitted, to, from, true)?,
-                None if to == GRAPHICS => behind(submitted, GRAPHICS, COMPUTE, false)?,
+                None if to != queue => behind(submitted, to, queue, false)?,
                 _ => {}
             }
             let slice = &lists[start..end];
@@ -28410,8 +28441,10 @@ impl Host {
             last = Some(to);
             start = end;
         }
-        if last == Some(GRAPHICS) {
-            behind(submitted, COMPUTE, GRAPHICS, true)?;
+        if let Some(final_q) = last
+            && final_q != queue
+        {
+            behind(submitted, queue, final_q, true)?;
         }
         if touched_graphics {
             let gfx_sig = self.signalled[GRAPHICS].load(Ordering::Acquire);
@@ -47744,6 +47777,9 @@ impl Host {
                 let entries = r.entries.lock();
                 for (held, sub, layout, s_after) in entries.iter() {
                     let raw = held.texture.as_raw();
+                    shadow_spans
+                        .entry(raw as usize)
+                        .or_insert_with(|| crate::barriers::discard_zero::fast_resource_backing_span(held));
                     sync_after |= *s_after;
                     let discard = *layout == crate::barriers::LAYOUT_UNDEFINED;
                     has_discard |= discard;
@@ -47755,6 +47791,9 @@ impl Host {
                 let named = r.named.lock();
                 for entry in named.values() {
                     let raw = entry._copy.texture.as_raw();
+                    shadow_spans.entry(raw as usize).or_insert_with(|| {
+                        crate::barriers::discard_zero::fast_resource_backing_span(&entry._copy)
+                    });
                     textures.push((raw, crate::barriers::WHOLE, !entry.write, false));
                 }
             }
@@ -47814,13 +47853,11 @@ impl Host {
                         }
                     }
                     if has_buf_card_reads {
-                        for &(shadow_ptr, from, end) in d.card_reads.iter() {
-                            buffers.push(RunBufferAccessSnap {
-                                raw: shadow_ptr as *mut core::ffi::c_void,
-                                offset: from as u64,
-                                size: end.saturating_sub(from) as u64,
-                                readonly: true,
-                            });
+                        // `d.card_reads` stores `(shadow_ref_ptr, guest_from, guest_end)` —
+                        // resolve via `va_lookups` -> `existing_copies_with` + `record_shadow_span`
+                        // (or bounded `TITLE_VA_NS`) instead of passing `&Shadow` as a raw D3D12 pointer.
+                        for &(_shadow_ptr, from, end) in d.card_reads.iter() {
+                            va_lookups.push((from, end.saturating_sub(from), true));
                         }
                     }
                 }
@@ -47926,7 +47963,6 @@ impl Host {
             lists.push(Some(p));
         }
         crate::cardzones::layers_before(i, queue);
-        let has_rt = rt_boundary.is_some();
         if let Some(b) = rt_boundary {
             rt_at.push((lists.len(), b));
         }
