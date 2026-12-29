@@ -451,8 +451,11 @@ pub(crate) struct DefaultBarrierSpec {
 }
 
 /// Pre-copy Enhanced Barrier into a `DEFAULT`-VRAM indirect ring slot.
-/// Fresh slots on this command list use `SYNC_NONE / ACCESS_NO_ACCESS -> SYNC_COPY / COPY_DEST`
-/// (zero pipeline drain vs concurrent `ExecuteIndirect` on sibling ping-pong slots!).
+/// Fresh slots strictly exclusive to one command list and one `ExecuteCommandLists` scope
+/// may pass `false` (`SYNC_NONE / ACCESS_NO_ACCESS -> SYNC_COPY / COPY_DEST`).
+/// Cross-list shared ring banks MUST pass `true` (`shared_ring_pre_copy_barrier()`) because
+/// another command list in the same `ExecuteCommandLists` call may already have accessed the
+/// same slot buffer (`D3D12 id=1417`).
 #[inline]
 pub(crate) const fn pre_copy_barrier(same_list_reused: bool) -> DefaultBarrierSpec {
     if same_list_reused {
@@ -474,6 +477,14 @@ pub(crate) const fn pre_copy_barrier(same_list_reused: bool) -> DefaultBarrierSp
             size: u64::MAX,
         }
     }
+}
+
+/// Pre-copy Enhanced Barrier for a `DEFAULT`-VRAM ring slot shared across command lists.
+/// Never emits `D3D12_BARRIER_SYNC_NONE`, preventing `id=1417` when two command lists in the
+/// same `ExecuteCommandLists` batch allocate from the same `DefaultRingSlot` (non-ReBAR GPUs).
+#[inline]
+pub(crate) const fn shared_ring_pre_copy_barrier() -> DefaultBarrierSpec {
+    pre_copy_barrier(true)
 }
 
 /// Post-copy Enhanced Barrier publishing `DEFAULT`-VRAM indirect arguments to `ExecuteIndirect`.
@@ -993,14 +1004,16 @@ pub extern "C" fn larp_rt_build_b_dispatch_batch(
                 bytes,
                 slot_marker,
             } => {
-                // Infallible commit path: track per-list slot reuse strictly via `HostList::first`
-                // (reset automatically with the command list and immune to cross-list interleaving).
-                let same_list_reused = !list.first(slot_marker);
+                // Cross-list shared `DEFAULT` ring slots can be accessed by an earlier command
+                // list inside the same `ExecuteCommandLists` batch, where `HostList::first` is
+                // still `true` on this list and `SYNC_NONE` violates D3D12 Enhanced Barriers
+                // (`id=1417` caught on RX 6950 XT non-ReBAR, `BNT-092`).
+                let _ = slot_marker;
                 list.keep(upload_buf);
                 list.keep(default_buf);
-                let pre = pre_copy_barrier(same_list_reused);
+                let pre = shared_ring_pre_copy_barrier();
                 let post = post_copy_barrier();
-                used_zero_stall = !same_list_reused;
+                used_zero_stall = false;
                 // SAFETY: open command list; `default_buf` is immortal in `DEFAULT` VRAM and
                 // `ManuallyDrop` borrows without COM AddRef/Release.
                 unsafe {
@@ -1133,6 +1146,10 @@ mod tests {
         assert_eq!(reused.sync_after, D3D12_BARRIER_SYNC_COPY);
         assert_eq!(reused.access_before, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
         assert_eq!(reused.access_after, D3D12_BARRIER_ACCESS_COPY_DEST);
+
+        let shared = shared_ring_pre_copy_barrier();
+        assert_eq!(shared, reused);
+        assert_ne!(shared.sync_before, D3D12_BARRIER_SYNC_NONE);
 
         let post = post_copy_barrier();
         assert_eq!(post.sync_before, D3D12_BARRIER_SYNC_COPY);
