@@ -137,6 +137,24 @@ pub const SLOT_TABLES: u8 = 252;
 /// (`LARP_GLOBAL_GFX_RS=1`), disjoint from primary stage `t252` and RTAS
 /// `t248..t251` so one `GlobalGfx` root signature serves both VS+PS and MS+PS.
 pub const SLOT_TABLES_PS: u8 = 247;
+/// Logical root-SRV slot for the unbounded view-heap SRV descriptor table
+/// (`t0..u32::MAX, space5`, `80-vcrr abdd565`), disjoint from `SLOT_TABLES_PS = 247`
+/// and `SLOT_RTAS = 248`.
+pub const SLOT_HEAP_VIEWS: u8 = 246;
+/// Register space for the unbounded view-heap SRV descriptor table (`t0..u32::MAX, space5`),
+/// disjoint from `USER_DATA_SPACE = 0`, `ROOT_CBV_SPACE = 1`, `GLOBAL_SAMPLER_SPACE = 2`,
+/// `SAMPLER_DATA_SPACE = 4`, and `LAYER_CONSTANTS_SPACE = 50`.
+pub const HEAP_VIEWS_SPACE: u32 = 5;
+
+thread_local! {
+    static HEAP_VIEWS_TAKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Returns and clears whether the shader last finished on this thread takes raw
+/// buffer views from [`HEAP_VIEWS_SPACE`].
+pub(crate) fn take_heap_views_taken() -> bool {
+    HEAP_VIEWS_TAKEN.replace(false)
+}
 
 /// Low 28 bits of a [`SLOT_TABLES`] / [`SLOT_TABLES_PS`] word: heap slot
 /// (when bit 31 is clear) or 16-byte heap offset (when bit 31 is set).
@@ -1544,6 +1562,7 @@ impl Shader {
     }
 
     fn prepare_with(&mut self, recover_early_depth: bool) -> (u32, super::bitcode::opt::OptSummary) {
+        HEAP_VIEWS_TAKEN.set(false);
         if self.pixel {
             align_unread_pixel_inputs(&mut self.inputs);
         }
@@ -1610,6 +1629,44 @@ impl Shader {
                 .m
                 .optimise_with_placement(passes, &ctx, self.should_place_shared());
             self.m.verify_after("optimise");
+            if self.m.roomy_addresses() {
+                self.m.verify_after("roomy_addresses");
+            }
+            if self.m.join_field_rows(true) {
+                self.m.verify_after("join_field_rows");
+            }
+            if self.m.turn_field_rows() {
+                self.m.verify_after("turn_field_rows");
+            }
+            if self.pixel && self.m.hoist_quad_reads() {
+                self.m.verify_after("hoist_quad_reads");
+            }
+            // Route measured NVIDIA compute shaders' raw buffer heap views through the
+            // unbounded view-heap mirror table (`t0..u32::MAX, space5`, `SLOT_HEAP_VIEWS = 246`).
+            // Compute-only so `GlobalGfx` stays strictly within its 64-DW root-signature cap.
+            if is_compute
+                && super::lower::host_nvidia()
+                && super::bitcode::heap_views::views_from_table(super::by_hash::current_hash())
+            {
+                let raw = [self.m.i32(11), self.m.i32(0)];
+                let raw = self.m.aggregate(self.t.props, &raw);
+                let bind = [
+                    self.m.i32(0),
+                    self.m.i32(u32::MAX),
+                    self.m.i32(HEAP_VIEWS_SPACE),
+                    self.m.i8(0),
+                ];
+                let bind = self.m.aggregate(self.t.bind, &bind);
+                if self.m.raw_views_from_table(raw, bind, self.t.handle) {
+                    self.m.verify_after("raw_views_from_table");
+                    self.flags |= flags::RAW_BUFFERS;
+                    if !self.root_srvs.iter().any(|&(s, _)| s == SLOT_HEAP_VIEWS) {
+                        let none = self.m.i32(0);
+                        self.root_srvs.push((SLOT_HEAP_VIEWS, none));
+                    }
+                    HEAP_VIEWS_TAKEN.set(true);
+                }
+            }
             let cleanup = passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD);
             if super::load_groups_enabled()
                 && passes & super::bitcode::opt::LOADS != 0
@@ -1667,6 +1724,14 @@ impl Shader {
             {
                 self.m.optimise_cleanup(cleanup);
                 self.m.verify_after("early_mesh_counts");
+            }
+            if self.mesh.is_some()
+                && !self.corner_mesh
+                && super::lower::host_amd()
+                && let Some([t, ..]) = self.threads
+                && self.m.write_mesh_outputs_once(t)
+            {
+                self.m.verify_after("write_mesh_outputs_once");
             }
             let mut pre_skip_wave_ops = None;
             if !self.pixel && super::skip_gates_enabled() {
@@ -1907,6 +1972,7 @@ impl Shader {
                     kind: 2,
                     space: USER_DATA_SPACE,
                     register: ud_reg,
+                    upper: ud_reg,
                     dxil_kind: 13,
                 });
             }
@@ -1930,6 +1996,7 @@ impl Shader {
                     kind: 2,
                     space: ROOT_CBV_SPACE,
                     register: u32::from(slot),
+                    upper: u32::from(slot),
                     dxil_kind: 13,
                 });
             }
@@ -1953,6 +2020,7 @@ impl Shader {
                     kind: 2,
                     space: LAYER_CONSTANTS_SPACE,
                     register: LAYER_CONSTANTS_REGISTER,
+                    upper: LAYER_CONSTANTS_REGISTER,
                     dxil_kind: 13,
                 });
             }
@@ -1980,23 +2048,33 @@ impl Shader {
                     } else {
                         (u, 11, None)
                     };
+                    let (space, register, count) = match slot {
+                        SLOT_HEAP_VIEWS => (HEAP_VIEWS_SPACE, 0, u32::MAX),
+                        _ => (ROOT_CBV_SPACE, u32::from(slot), 1),
+                    };
                     let ops = vec![
                         Some(i32c(&mut self, srv_id)),
                         Some(self.m.md_value(u)),
                         Some(empty),
-                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
-                        Some(i32c(&mut self, u32::from(slot))),
-                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, space)),
+                        Some(i32c(&mut self, register)),
+                        Some(i32c(&mut self, count)),
                         Some(i32c(&mut self, shape)),
                         Some(i32c(&mut self, 0)),
                         extra,
                     ];
                     srv_id += 1;
                     list.push(Some(self.m.md_node(ops)));
+                    let upper = if count == u32::MAX {
+                        u32::MAX
+                    } else {
+                        register.saturating_add(count.saturating_sub(1))
+                    };
                     bindings.push(Binding {
                         kind: 4,
-                        space: ROOT_CBV_SPACE,
-                        register: u32::from(slot),
+                        space,
+                        register,
+                        upper,
                         dxil_kind: shape,
                     });
                 }
@@ -2018,6 +2096,7 @@ impl Shader {
                         kind: 4,
                         space,
                         register: u32::from(slot),
+                        upper: u32::from(slot),
                         dxil_kind: 11,
                     });
                 }
@@ -2057,6 +2136,7 @@ impl Shader {
                         kind: 7,
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
+                        upper: u32::from(slot),
                         dxil_kind: 11,
                     });
                 }
@@ -2080,6 +2160,7 @@ impl Shader {
                         kind: 7,
                         space,
                         register: u32::from(slot),
+                        upper: u32::from(slot),
                         dxil_kind: 11,
                     });
                 }
@@ -2111,6 +2192,7 @@ impl Shader {
                         kind: 1,
                         space: SAMPLER_SPACE,
                         register: n,
+                        upper: n,
                         dxil_kind: 14,
                     });
                 }
@@ -2135,6 +2217,7 @@ impl Shader {
                         kind: 1,
                         space: GLOBAL_SAMPLER_SPACE,
                         register: idx,
+                        upper: idx,
                         dxil_kind: 14,
                     });
                 }

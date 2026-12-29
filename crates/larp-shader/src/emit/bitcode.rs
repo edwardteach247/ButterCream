@@ -15,11 +15,13 @@ mod dag_collapse;
 mod gates;
 mod group;
 mod groups;
+pub(crate) mod heap_views;
 mod joins;
 mod latency;
 mod legacy;
 mod loops;
 mod mesh_fold;
+pub(crate) mod mesh_once;
 pub mod opt;
 pub(crate) mod pack;
 mod pairs;
@@ -1972,56 +1974,198 @@ impl Module {
         }
     }
 
+    fn is_saturate_f32(&self, v: V) -> bool {
+        matches!(self.dx_call(v), Some(("dx.op.unary.f32" | "dx.op.saturate.f32", 7, _)))
+    }
+
+    /// If `v` is `dx.op.binary.f32(35, a, b)` (`FMax`) with at least one finite constant
+    /// operand, returns `(k, other)`.
+    fn fmax_bound_const(&self, v: V) -> Option<(f32, V)> {
+        let ("dx.op.binary.f32", 35, args) = self.dx_call(v)? else {
+            return None;
+        };
+        let (&a, &b) = (args.get(1)?, args.get(2)?);
+        match (self.strict_float_k(a), self.strict_float_k(b)) {
+            (Some(ka), Some(kb)) => Some(if ka >= kb { (ka, b) } else { (kb, a) }),
+            (Some(ka), None) => Some((ka, b)),
+            (None, Some(kb)) => Some((kb, a)),
+            (None, None) => None,
+        }
+    }
+
+    /// If `v` is `dx.op.binary.f32(36, a, b)` (`FMin`) with at least one finite constant
+    /// operand, returns the tightest constant upper bound.
+    fn fmin_upper_bound(&self, v: V) -> Option<f32> {
+        let ("dx.op.binary.f32", 36, args) = self.dx_call(v)? else {
+            return None;
+        };
+        let (&a, &b) = (args.get(1)?, args.get(2)?);
+        match (self.strict_float_k(a), self.strict_float_k(b)) {
+            (Some(ka), Some(kb)) => Some(ka.min(kb)),
+            (Some(ka), None) => Some(ka),
+            (None, Some(kb)) => Some(kb),
+            (None, None) => None,
+        }
+    }
+
+    /// True if `v` is a finite non-negative clamp (`saturate(x)` or `FMin(FMax(x, >=0), <=finite)`).
+    fn is_nonneg_finite_clamp(&self, v: V) -> bool {
+        if self.is_saturate_f32(v) {
+            return true;
+        }
+        let Some(("dx.op.binary.f32", 36, args)) = self.dx_call(v) else {
+            return false;
+        };
+        let (Some(&a), Some(&b)) = (args.get(1), args.get(2)) else {
+            return false;
+        };
+        let check = |k_v: V, inner: V| {
+            self.strict_float_k(k_v).is_some()
+                && self.fmax_bound_const(inner).is_some_and(|(lo, _)| lo >= 0.0)
+        };
+        check(a, b) || check(b, a)
+    }
+
     /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`) from a direct
     /// non-finite-producing op (`fdiv`/`v_rcp_f32`, `log2`, `rsqrt`, `exp2`, or
-    /// a non-finite constant), traced up to `depth` hops through selects, phis,
-    /// bitcasts, negations, constant scales, and `fabs`.
+    /// a non-finite constant), traced up to `depth` hops through `Sqrt`, float
+    /// `Add`/`Sub`/`Mul`/`FMad`, `i32` bit-ops (`And`/`Or`/`Xor`), selects, phis,
+    /// bitcasts, and `fabs`, while stopping cleanly at clamped/bounded ops
+    /// (`FMax(x, >0)` before `rcp`/`rsqrt`/`sqrt`, `FMin(x, <=80)` before `exp2`,
+    /// saturated clamps, and `And` masks clearing any exponent bit).
     pub(crate) fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
         match v {
             V::Const(_) => self.f32_value(v).is_some_and(|x| !x.is_finite()),
             V::Inst(idx) => {
                 let inst = &self.insts[idx as usize];
                 match &inst.op {
-                    Op::Bin(Bin::SDiv, _, _) => {
-                        matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                    Op::Bin(Bin::SDiv, a, b) => {
+                        if !matches!(self.types[inst.ty.0 as usize], TypeDef::Float) {
+                            return false;
+                        }
+                        if let Some((k, _)) = self.fmax_bound_const(*b)
+                            && k.is_normal()
+                            && k > 0.0
+                            && (self.strict_float_k(*a).is_some_and(|num| (num / k).is_finite())
+                                || (k >= 1.0e-15
+                                    && depth > 0
+                                    && !self.may_be_non_finite(*a, depth - 1)))
+                        {
+                            return false;
+                        }
+                        true
                     }
                     Op::Call(f, args) => {
                         let name = self.funcs[*f as usize].name.as_str();
+                        if name == "dx.op.saturate.f32" {
+                            return false;
+                        }
                         if name == "dx.op.unary.f32" {
                             match args.first().and_then(|&op| self.int_value(op)) {
-                                // 21 = Exp, 23 = Log, 25 = Rsqrt
-                                Some(21 | 23 | 25) => true,
+                                // 7 = Saturate -> [0, 1] (NaN/Inf clamped finite).
+                                Some(7) => false,
+                                // 21 = Exp2: finite when input is saturated or clamped <= 80.0.
+                                Some(21) => {
+                                    let Some(&a) = args.get(1) else {
+                                        return true;
+                                    };
+                                    !(self.is_saturate_f32(a)
+                                        || self.strict_float_k(a).is_some_and(|k| k <= 80.0)
+                                        || self.fmin_upper_bound(a).is_some_and(|hi| hi <= 80.0)
+                                        || self.max_abs_f32(a).is_some_and(|m| m <= 80.0))
+                                }
+                                // 23 = Log2: finite only when strictly positive AND finite.
+                                Some(23) => {
+                                    let Some(&a) = args.get(1) else {
+                                        return true;
+                                    };
+                                    if let Some((k, other)) = self.fmax_bound_const(a)
+                                        && k.is_normal()
+                                        && k > 0.0
+                                        && depth > 0
+                                        && !self.may_be_non_finite(other, depth - 1)
+                                    {
+                                        return false;
+                                    }
+                                    !(self.f32_lo(a, 4).is_some_and(|lo| lo >= 1.0e-30)
+                                        && self.f32_abs(a, 4).is_some())
+                                }
+                                // 25 = Rsqrt: finite when input is clamped > 0.0 (normal).
+                                Some(25) => {
+                                    let Some(&a) = args.get(1) else {
+                                        return true;
+                                    };
+                                    !(self
+                                        .fmax_bound_const(a)
+                                        .is_some_and(|(k, _)| k.is_normal() && k > 0.0)
+                                        || self.f32_lo(a, 4).is_some_and(|lo| lo >= 1.0e-30))
+                                }
+                                // 24 = Sqrt: stops at saturate/nonneg-finite clamp, else propagates.
+                                Some(24) => {
+                                    let Some(&a) = args.get(1) else {
+                                        return false;
+                                    };
+                                    if self.is_nonneg_finite_clamp(a) {
+                                        return false;
+                                    }
+                                    if let Some((k, other)) = self.fmax_bound_const(a)
+                                        && k >= 0.0
+                                    {
+                                        return depth > 0 && self.may_be_non_finite(other, depth - 1);
+                                    }
+                                    depth > 0 && self.may_be_non_finite(a, depth - 1)
+                                }
                                 // 6 = FAbs
                                 Some(6) if depth > 0 => {
                                     args.get(1).is_some_and(|&a| self.may_be_non_finite(a, depth - 1))
                                 }
                                 _ => false,
                             }
+                        } else if name == "dx.op.tertiary.f32"
+                            && depth > 0
+                            && args.first().and_then(|&op| self.int_value(op)) == Some(46)
+                        {
+                            // 46 = FMad(a, b, c)
+                            args.get(1..4)
+                                .is_some_and(|ops| ops.iter().any(|&a| self.may_be_non_finite(a, depth - 1)))
                         } else {
                             false
                         }
                     }
-                    // Scaling an infinite reciprocal still leaves a non-finite value.
-                    // Keep the legacy `0*inf=0` zero guard when a later mask multiplies
-                    // it by zero (`WL2-D1 #4715`).
-                    Op::Bin(Bin::Mul, a, b)
+                    // Float Add/Sub/Mul propagate non-finiteness through both constant and
+                    // dynamic operands (`#4715` zero-mul counter tracks constant-scale multiplies).
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b)
                         if depth > 0
-                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
-                            && (matches!(a, V::Const(_)) || matches!(b, V::Const(_))) =>
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float) =>
                     {
                         let prop = self.may_be_non_finite(*a, depth - 1)
                             || self.may_be_non_finite(*b, depth - 1);
-                        if prop {
+                        if matches!(inst.op, Op::Bin(Bin::Mul, _, _))
+                            && prop
+                            && (matches!(a, V::Const(_)) || matches!(b, V::Const(_)))
+                        {
                             opt::record_f32_zero_mul_propagated(1);
                         }
                         prop
                     }
-                    Op::Bin(Bin::Sub, a, b)
+                    // 32-bit integer bit-ops propagate bitcasted float non-finiteness unless
+                    // an `And` mask clears at least one IEEE-754 exponent bit (`0x7F80_0000`).
+                    Op::Bin(Bin::And | Bin::Or | Bin::Xor, a, b)
                         if depth > 0
-                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
-                            && self.f32_value(*a) == Some(0.0) =>
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Int(32)) =>
                     {
-                        self.may_be_non_finite(*b, depth - 1)
+                        if matches!(inst.op, Op::Bin(Bin::And, _, _))
+                            && (self
+                                .int_value(*a)
+                                .is_some_and(|k| ((k as u32) & 0x7F80_0000) != 0x7F80_0000)
+                                || self
+                                    .int_value(*b)
+                                    .is_some_and(|k| ((k as u32) & 0x7F80_0000) != 0x7F80_0000))
+                        {
+                            return false;
+                        }
+                        self.may_be_non_finite(*a, depth - 1)
+                            || self.may_be_non_finite(*b, depth - 1)
                     }
                     Op::Select(_, t, f) if depth > 0 => {
                         self.may_be_non_finite(*t, depth - 1)
@@ -4334,5 +4478,101 @@ mod tests {
         m.terminate(b_join, Term::Ret);
 
         assert_eq!(m.fold_dom_false_nand_ballots(), 0);
+    }
+
+    #[test]
+    fn may_be_non_finite_propagates_and_stops_at_clamps() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let ptr = m.global("x", f32t, 3);
+        let input = m.load(b, ptr);
+        let other = m.load(b, ptr);
+        let one = m.f32(1.0_f32.to_bits());
+        let zero = m.f32(0.0_f32.to_bits());
+        let eps = m.f32(1.0e-4_f32.to_bits());
+        let hi80 = m.f32(80.0_f32.to_bits());
+        let hi90 = m.f32(90.0_f32.to_bits());
+        let hi100 = m.f32(100.0_f32.to_bits());
+        let unary_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        let binary_ty = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        let tertiary_ty = m.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+        let unary = m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+        let sat_fn = m.function("dx.op.saturate.f32", unary_ty, Some(Attr::ReadNone), false);
+        let binary = m.function("dx.op.binary.f32", binary_ty, Some(Attr::ReadNone), false);
+        let tertiary = m.function("dx.op.tertiary.f32", tertiary_ty, Some(Attr::ReadNone), false);
+        let (k7, k21, k23, k24, k25, k35, k36, k46) = (
+            m.i32(7),
+            m.i32(21),
+            m.i32(23),
+            m.i32(24),
+            m.i32(25),
+            m.i32(35),
+            m.i32(36),
+            m.i32(46),
+        );
+
+        let inv = m.bin(b, Bin::SDiv, one, input);
+        let add_nf = m.bin(b, Bin::Add, inv, other);
+        let sub_nf = m.bin(b, Bin::Sub, other, inv);
+        let mul_nf = m.bin(b, Bin::Mul, inv, other);
+        let fmad_nf = m.call(b, tertiary, vec![k46, other, other, inv]);
+        let sqrt_nf = m.call(b, unary, vec![k24, inv]);
+        assert!(m.may_be_non_finite(add_nf, 3));
+        assert!(m.may_be_non_finite(sub_nf, 3));
+        assert!(m.may_be_non_finite(mul_nf, 3));
+        assert!(m.may_be_non_finite(fmad_nf, 3));
+        assert!(m.may_be_non_finite(sqrt_nf, 3));
+
+        // 32-bit bit-ops propagate unless `And` clears an exponent bit.
+        let bits = m.cast(b, Cast::Bitcast, inv, i32t);
+        let abs_mask = m.i32(0x7FFF_FFFF);
+        let sign_mask = m.i32(0x8000_0000);
+        let fin_mask = m.i32(0x7F7F_FFFF);
+        let and_keep = m.bin(b, Bin::And, bits, abs_mask);
+        let or_sign = m.bin(b, Bin::Or, bits, sign_mask);
+        let xor_sign = m.bin(b, Bin::Xor, bits, sign_mask);
+        let and_clear = m.bin(b, Bin::And, bits, fin_mask);
+        assert!(m.may_be_non_finite(and_keep, 3));
+        assert!(m.may_be_non_finite(or_sign, 3));
+        assert!(m.may_be_non_finite(xor_sign, 3));
+        assert!(!m.may_be_non_finite(and_clear, 3));
+        let flag = m.bool(true);
+        let i1_and = m.bin(b, Bin::And, flag, flag);
+        assert_eq!(m.type_of(i1_and), i1t);
+        assert!(!m.may_be_non_finite(i1_and, 3));
+
+        // Clamped/bounded ops stop propagation cleanly.
+        let sat = m.call(b, sat_fn, vec![k7, inv]);
+        let max_inv_pos = m.call(b, binary, vec![k35, inv, eps]);
+        let max_inp_pos = m.call(b, binary, vec![k35, input, eps]);
+        let max_inv_zero = m.call(b, binary, vec![k35, inv, zero]);
+        let clamp_nonneg = m.call(b, binary, vec![k36, max_inv_zero, hi100]);
+        let rcp_safe = m.bin(b, Bin::SDiv, one, max_inv_pos);
+        let rcp_zero = m.bin(b, Bin::SDiv, one, max_inv_zero);
+        let rsqrt_safe = m.call(b, unary, vec![k25, max_inv_pos]);
+        let sqrt_safe = m.call(b, unary, vec![k24, max_inp_pos]);
+        let sqrt_clamp = m.call(b, unary, vec![k24, clamp_nonneg]);
+        let min_80 = m.call(b, binary, vec![k36, inv, hi80]);
+        let min_90 = m.call(b, binary, vec![k36, inv, hi90]);
+        let exp_safe = m.call(b, unary, vec![k21, min_80]);
+        let exp_unsafe = m.call(b, unary, vec![k21, min_90]);
+        let log_safe = m.call(b, unary, vec![k23, max_inp_pos]);
+        let log_inv = m.call(b, unary, vec![k23, max_inv_pos]);
+        let log_sat = m.call(b, unary, vec![k23, sat]);
+        assert!(!m.may_be_non_finite(sat, 3));
+        assert!(!m.may_be_non_finite(rcp_safe, 3));
+        assert!(m.may_be_non_finite(rcp_zero, 3));
+        assert!(!m.may_be_non_finite(rsqrt_safe, 3));
+        assert!(!m.may_be_non_finite(sqrt_safe, 3));
+        assert!(!m.may_be_non_finite(sqrt_clamp, 3));
+        assert!(!m.may_be_non_finite(exp_safe, 3));
+        assert!(m.may_be_non_finite(exp_unsafe, 3));
+        assert!(!m.may_be_non_finite(log_safe, 3));
+        assert!(m.may_be_non_finite(log_inv, 3));
+        assert!(m.may_be_non_finite(log_sat, 3));
+        m.terminate(b, Term::Ret);
     }
 }

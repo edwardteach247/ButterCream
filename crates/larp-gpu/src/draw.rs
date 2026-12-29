@@ -8993,6 +8993,16 @@ impl State {
                     _ => {}
                 }
             }
+            if let Some(param) = stage.heap_views_param {
+                match self.view_heap_start() {
+                    // SAFETY: an open list; the table starts at slot 0 of the bound view heap.
+                    Some(start) => unsafe { self.sent.set_table(list, compute, param, start) },
+                    None => {
+                        once!("view heap: a shader reads raw buffer views through one that is not set");
+                        return false;
+                    }
+                }
+            }
             if let Some(param) = stage.strides_param {
                 let gpu = if heap_tbl0 != 0 {
                     Some(heap_tbl0)
@@ -9177,6 +9187,17 @@ impl State {
             self.bind_depth_bias(list, bias);
         }
         true
+    }
+
+    #[inline(always)]
+    fn view_heap_start(&self) -> Option<u64> {
+        let h = self.heaps[0];
+        if h == 0 {
+            return None;
+        }
+        crate::descriptor::heap(h as This)
+            .host()
+            .map(|host| host.gpu_handle(0).ptr)
     }
 
     #[inline(always)]
@@ -11945,6 +11966,14 @@ impl State {
                             Arg::Srv => unsafe { self.sent.set_srv(list, true, param, handle) },
                             _ => {}
                         }
+                    }
+                    if let Some(param) = stage.heap_views_param {
+                        let Some(start) = self.view_heap_start() else {
+                            once!("view heap: a shader reads raw buffer views through one that is not set");
+                            return false;
+                        };
+                        // SAFETY: open list with `pipe.cs_root` bound; table starts at slot 0 of the bound view heap.
+                        unsafe { self.sent.set_table(list, true, param, start) };
                     }
                     if let Some(param) = stage.strides_param {
                         let Some(gpu) = self
@@ -19062,6 +19091,7 @@ fn stage_is_idle_elided_cold(
         + usize::from(stage.tables_param.is_some())
         + usize::from(stage.strides_param.is_some())
         + usize::from(stage.shifts_param.is_some())
+        + usize::from(stage.heap_views_param.is_some())
         + usize::from(plan.memory)
         + usize::from(stage.layer_constants.is_some())
         + usize::from(stage.layer_constants_cbv.is_some());

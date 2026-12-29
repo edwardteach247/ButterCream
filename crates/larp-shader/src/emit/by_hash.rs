@@ -42,12 +42,18 @@ pub(crate) mod tune_table;
 pub(crate) mod w3_foliage_hist;
 #[path = "by_hash/big5.rs"]
 pub(crate) mod big5; // FN2-4E-BIG5
+#[path = "by_hash/contact_shadows.rs"]
+pub(crate) mod contact_shadows;
 #[path = "by_hash/hair_rdna.rs"]
 pub(crate) mod hair_rdna;
 #[path = "by_hash/haze_blur.rs"]
 pub(crate) mod haze_blur;
+#[path = "by_hash/probe_places.rs"]
+pub(crate) mod probe_places;
 #[path = "by_hash/probe_temporal_32f.rs"]
 pub(crate) mod probe_temporal_32f;
+#[path = "by_hash/reflected_leaves.rs"]
+pub(crate) mod reflected_leaves;
 #[path = "by_hash/shadow_mip_fuse.rs"]
 pub(crate) mod shadow_mip_fuse;
 #[path = "by_hash/shadow_smoothing.rs"]
@@ -758,6 +764,9 @@ fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
         .chain(probes)
         .chain(probe_32f)
         .chain(haze)
+        .chain(probe_places::RULES)
+        .chain(reflected_leaves::RULES)
+        .chain(contact_shadows::RULES)
         .chain(amd)
         .chain(opt_in)
         .chain(w3_raster_class_bars::RULES)
@@ -901,6 +910,9 @@ pub(crate) fn replace_code(code: &mut Vec<u8>) {
     for rule in rules {
         probe_temporal_32f::note_hit(rule.fnv);
         haze_blur::note_hit(rule.fnv);
+        probe_places::note_hit(rule.fnv);
+        reflected_leaves::note_hit(rule.fnv);
+        contact_shadows::note_hit(rule.fnv);
         if rule.to > code.len() {
             code.resize(rule.to, 0);
         }
@@ -2358,7 +2370,7 @@ fn scoped_gates_with_lowering(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     l: &Lowering,
-) -> [(&'static str, bool); 36] {
+) -> [(&'static str, bool); 45] {
     scoped_gates_eval(
         h,
         program,
@@ -2376,7 +2388,7 @@ fn scoped_gates_eval(
     l: &Lowering,
     scene_opt_on: bool,
     tile_balance_on: bool,
-) -> [(&'static str, bool); 36] {
+) -> [(&'static str, bool); 45] {
     let all = program.is_none() || sited;
     let ms = program.as_ref().is_none_or(|p| {
         p.stage == crate::HwStage::Ms || matches!(p.io, crate::native::StageIo::Ms(_))
@@ -2422,12 +2434,23 @@ fn scoped_gates_eval(
         ("emit/join.rs", all || super::hdr_join::cache_tag(h) == Some(41)),
         ("emit/alike.rs", all || l.alike || wave32_cs64),
         ("emit/atlas.rs", l.shadow_atlas),
+        (
+            "emit/bitcode/heap_views.rs",
+            cs && super::lower::host_nvidia()
+                && super::bitcode::heap_views::views_from_table(h),
+        ),
         ("emit/bitcode/mesh_fold.rs", all || ms),
+        ("emit/bitcode/mesh_once.rs", ms && super::lower::host_amd()),
+        (
+            "emit/bitcode/opt/field_rows.rs",
+            super::lower::host_nvidia() && super::lower::host_max_wave() <= 32,
+        ),
         (
             "emit/bitcode/opt/foliage_mesh.rs",
             scene_opt_on && super::bitcode::opt::foliage_mesh::applies(h),
         ),
         ("emit/bitcode/opt/mesh_fold_v2.rs", all || ms),
+        ("emit/bitcode/opt/quad_reads.rs", ps),
         (
             "emit/bitcode/opt/scene.rs",
             scene_opt_on && h == super::bitcode::opt::scene::COMPOSITE,
@@ -2437,6 +2460,9 @@ fn scoped_gates_eval(
         ("emit/bitcode/opt/use_recompute/measured.rs", b2_recompute_measured),
         ("emit/bitcode/pack.rs", cs && super::pack_compute_groups() > 1),
         ("emit/bitcode/pairs.rs", needs_pairs),
+        ("emit/by_hash/contact_shadows.rs", contact_shadows::matches_program(program)),
+        ("emit/by_hash/probe_places.rs", probe_places::matches_program(program)),
+        ("emit/by_hash/reflected_leaves.rs", reflected_leaves::matches_program(program)),
         ("emit/by_hash/sample_grad_bias.rs", h == 0xd4f7_cbbb_f181_e452),
         ("emit/cascade_tiles.rs", l.cascade_tiles.is_some() || l.fma_split),
         ("emit/diffuse_guard.rs", l.splice.is_some()),
@@ -2445,6 +2471,7 @@ fn scoped_gates_eval(
         ("emit/lamp_profiles.rs", l.lamp_profile.is_some()),
         ("emit/local_visibility.rs", l.local_visibility.is_some()),
         ("emit/lower/perm.rs", all || features.perm_or_movrel),
+        ("emit/lower/prefix.rs", cs),
         ("emit/lower/reflection_color.rs", cs && h == PROBE_RESOLVE_HASH),
         ("emit/lower/reflections.rs", l.reflections.is_some()),
         ("emit/lower/rr_raw.rs", all || raw_sites::rr_raw(h)),
@@ -2457,6 +2484,7 @@ fn scoped_gates_eval(
         ("emit/sites.rs", all),
         ("emit/t2_depth_upscale.rs", super::t2_depth_upscale::is_cs_depth_upscale(h)),
         ("emit/tile_balance.rs", tile_balance_on && h == TILE_BALANCE_HASH),
+        ("emit/w3_ray_bin_offsets.rs", super::w3_ray_bin_offsets::is_cs_ray_bin_offsets(h)),
         // `V7-A7a`: `bvh_lift.rs` and `legacy/*` isolated to their active regimes/stages so
         // unrelated legacy edits never invalidate modern RTX/RDNA2+/Arc shaders.
         ("emit/bvh_lift.rs", all || (features.bvh && bvh_lift_on)),
@@ -2483,7 +2511,7 @@ fn scoped_gates(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     alike: bool,
-) -> [(&'static str, bool); 36] {
+) -> [(&'static str, bool); 45] {
     let mut l = lowering_for(h, &[]);
     l.alike = alike;
     scoped_gates_with_lowering(h, program, sited, &l)
@@ -2503,7 +2531,7 @@ pub(crate) fn scoped_gates_for_test(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     alike: bool,
-) -> [(&'static str, bool); 36] {
+) -> [(&'static str, bool); 45] {
     scoped_gates(h, program, sited, alike)
 }
 

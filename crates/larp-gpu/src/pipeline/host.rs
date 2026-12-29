@@ -1279,12 +1279,15 @@ pub(crate) struct Stage {
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
     /// Root SRVs excluding the pre-extracted layer system slots (`tables_param`,
-    /// `strides_param`, `shifts_param`) so `State::bind` skips linear special-slot
-    /// matching on every draw.
+    /// `strides_param`, `shifts_param`, `heap_views_param`) so `State::bind` skips
+    /// linear special-slot matching on every draw.
     pub(crate) root_srvs: Vec<(u8, u32)>,
     pub(crate) tables_param: Option<u32>,
     pub(crate) strides_param: Option<u32>,
     pub(crate) shifts_param: Option<u32>,
+    /// Unbounded view-heap mirror SRV descriptor table (`t0..u32::MAX, space5`,
+    /// `SLOT_HEAP_VIEWS = 246`, compute-only).
+    pub(crate) heap_views_param: Option<u32>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
     /// The program walks structures by the sites table
@@ -3285,19 +3288,25 @@ impl HostPipeline {
                 ] {
                     for &slot in slots {
                         let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
+                        let heap = !uav && slot == larp_shader::emit::SLOT_HEAP_VIEWS;
                         let tabled = if uav {
                             !(slot == larp_shader::emit::SLOT_FAULTS
                                 || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
                                 || crate::rt::is_positions_slot(slot))
                         } else {
-                            fixed_list.is_none()
-                                && kind == D3D12_ROOT_PARAMETER_TYPE_SRV
-                                && (slot == larp_shader::emit::SLOT_TABLES
-                                    || slot == larp_shader::emit::SLOT_TABLES_PS)
+                            kind == D3D12_ROOT_PARAMETER_TYPE_SRV
+                                && (heap
+                                    || (fixed_list.is_none()
+                                        && (slot == larp_shader::emit::SLOT_TABLES
+                                            || slot == larp_shader::emit::SLOT_TABLES_PS)))
                         };
                         if tabled {
                             let range_flags = if uav {
                                 D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                            } else if heap {
+                                // The title writes its view heap while command lists are recorded.
+                                D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                                    | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
                             } else {
                                 D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
                             };
@@ -3306,11 +3315,18 @@ impl HostPipeline {
                             } else {
                                 D3D12_DESCRIPTOR_RANGE_TYPE_SRV
                             };
+                            let num_descriptors = if heap { u32::MAX } else { 1 };
+                            let base_register = if heap { 0 } else { u32::from(slot) };
+                            let register_space = if heap {
+                                larp_shader::emit::HEAP_VIEWS_SPACE
+                            } else {
+                                ROOT_CBV_SPACE
+                            };
                             ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
                                 RangeType: range_type,
-                                NumDescriptors: 1,
-                                BaseShaderRegister: u32::from(slot),
-                                RegisterSpace: ROOT_CBV_SPACE,
+                                NumDescriptors: num_descriptors,
+                                BaseShaderRegister: base_register,
+                                RegisterSpace: register_space,
                                 Flags: range_flags,
                                 OffsetInDescriptorsFromTableStart: 0,
                             }));
@@ -3318,9 +3334,9 @@ impl HostPipeline {
                             out.push((slot, params.len() as u32));
                             param_keys.push(RootParamKey::Table {
                                 range_type: range_type.0,
-                                num_descriptors: 1,
-                                base_register: u32::from(slot),
-                                register_space: ROOT_CBV_SPACE,
+                                num_descriptors,
+                                base_register,
+                                register_space,
                                 flags: range_flags.0,
                                 offset: 0,
                                 visibility: visibility.0,
@@ -3657,6 +3673,7 @@ impl HostPipeline {
                         let mut tables_param = None;
                         let mut strides_param = None;
                         let mut shifts_param = None;
+                        let mut heap_views_param = None;
                         root_srvs.retain(|&(slot, param)| match slot {
                             larp_shader::emit::SLOT_TABLES | larp_shader::emit::SLOT_TABLES_PS => {
                                 tables_param = Some(param);
@@ -3668,6 +3685,10 @@ impl HostPipeline {
                             }
                             larp_shader::emit::SLOT_SHIFTS => {
                                 shifts_param = Some(param);
+                                false
+                            }
+                            larp_shader::emit::SLOT_HEAP_VIEWS => {
+                                heap_views_param = Some(param);
                                 false
                             }
                             _ => true,
@@ -3682,6 +3703,7 @@ impl HostPipeline {
                             tables_param,
                             strides_param,
                             shifts_param,
+                            heap_views_param,
                             root_uavs,
                             walks_listed: !translated.replaced
                                 && !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
@@ -4077,18 +4099,24 @@ impl HostPipeline {
                             ] {
                                 for &slot in slots {
                                     let is_uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
+                                    let heap = !is_uav && slot == larp_shader::emit::SLOT_HEAP_VIEWS;
                                     let tabled = if is_uav {
                                         !(slot == larp_shader::emit::SLOT_FAULTS
                                             || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
                                             || crate::rt::is_positions_slot(slot))
                                     } else {
                                         kind == D3D12_ROOT_PARAMETER_TYPE_SRV
-                                            && (slot == larp_shader::emit::SLOT_TABLES
+                                            && (heap
+                                                || slot == larp_shader::emit::SLOT_TABLES
                                                 || slot == larp_shader::emit::SLOT_TABLES_PS)
                                     };
                                     if tabled {
                                         let range_flags = if is_uav {
                                             D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                                        } else if heap {
+                                            // The title writes its view heap while command lists are recorded.
+                                            D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                                                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
                                         } else {
                                             D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
                                         };
@@ -4097,11 +4125,18 @@ impl HostPipeline {
                                         } else {
                                             D3D12_DESCRIPTOR_RANGE_TYPE_SRV
                                         };
+                                        let num_descriptors = if heap { u32::MAX } else { 1 };
+                                        let base_register = if heap { 0 } else { u32::from(slot) };
+                                        let register_space = if heap {
+                                            larp_shader::emit::HEAP_VIEWS_SPACE
+                                        } else {
+                                            ROOT_CBV_SPACE
+                                        };
                                         ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
                                             RangeType: range_type,
-                                            NumDescriptors: 1,
-                                            BaseShaderRegister: u32::from(slot),
-                                            RegisterSpace: ROOT_CBV_SPACE,
+                                            NumDescriptors: num_descriptors,
+                                            BaseShaderRegister: base_register,
+                                            RegisterSpace: register_space,
                                             Flags: range_flags,
                                             OffsetInDescriptorsFromTableStart: 0,
                                         }));
@@ -4110,9 +4145,9 @@ impl HostPipeline {
                                         out.push((slot, params.len() as u32));
                                         param_keys.push(RootParamKey::Table {
                                             range_type: range_type.0,
-                                            num_descriptors: 1,
-                                            base_register: u32::from(slot),
-                                            register_space: ROOT_CBV_SPACE,
+                                            num_descriptors,
+                                            base_register,
+                                            register_space,
                                             flags: range_flags.0,
                                             offset: 0,
                                             visibility: visibility.0,
@@ -4231,6 +4266,7 @@ impl HostPipeline {
                             let mut tables_param = None;
                             let mut strides_param = None;
                             let mut shifts_param = None;
+                            let mut heap_views_param = None;
                             root_srvs.retain(|&(slot, param)| match slot {
                                 larp_shader::emit::SLOT_TABLES | larp_shader::emit::SLOT_TABLES_PS => {
                                     tables_param = Some(param);
@@ -4244,6 +4280,10 @@ impl HostPipeline {
                                     shifts_param = Some(param);
                                     false
                                 }
+                                larp_shader::emit::SLOT_HEAP_VIEWS => {
+                                    heap_views_param = Some(param);
+                                    false
+                                }
                                 _ => true,
                             });
                             Ok(Stage {
@@ -4255,6 +4295,7 @@ impl HostPipeline {
                                 tables_param,
                                 strides_param,
                                 shifts_param,
+                                heap_views_param,
                                 root_uavs,
                                 walks_listed: !translated.replaced
                                     && !translated
@@ -6170,11 +6211,43 @@ const fn global_root_layout(
     }
 }
 
+const GLOBAL_CS_FIXED_DW: u32 = 51;
+const GLOBAL_CS_DIRECT_SRVS: u8 = 6;
+
+const fn global_compute_heap_views_param(direct_on: bool) -> u32 {
+    if direct_on {
+        15 + GLOBAL_CS_DIRECT_SRVS as u32
+    } else {
+        15
+    }
+}
+
+const fn global_compute_dwords(direct_on: bool) -> u32 {
+    let direct_dw = if direct_on {
+        (GLOBAL_CS_DIRECT_SRVS as u32) * 2
+    } else {
+        0
+    };
+    GLOBAL_CS_FIXED_DW + direct_dw + 1
+}
+
 #[cfg(test)]
 mod global_root_layout_tests {
-    use super::global_root_layout;
+    use super::{global_compute_dwords, global_compute_heap_views_param, global_root_layout};
 
     const GLOBAL_GFX_FIXED_DESC_DW: u32 = 10;
+
+    #[test]
+    fn global_compute_dwords_fit_with_heap_views_table() {
+        assert_eq!(global_compute_heap_views_param(true), 21);
+        assert_eq!(global_compute_dwords(true), 64);
+        assert!(global_compute_dwords(true) <= 64);
+        assert_eq!(global_compute_heap_views_param(false), 15);
+        assert_eq!(global_compute_dwords(false), 52);
+        assert!(global_compute_dwords(false) <= 64);
+        assert_eq!(larp_shader::emit::SLOT_HEAP_VIEWS, 246);
+        assert_eq!(larp_shader::emit::HEAP_VIEWS_SPACE, 5);
+    }
 
     #[test]
     fn global_gfx_dwords_match_dense_and_base_budgets() {
@@ -6237,7 +6310,6 @@ fn try_global_root_signature<'a>(
     const VS_MAX_UD: u32 = 24;
     const PS_MAX_UD: u32 = 24;
     const CS_MAX_UD: u32 = 24;
-    const GLOBAL_CS_DIRECT_SRVS: u8 = 6;
     let layout = global_root_layout(
         larp_shader::emit::user_data_layout().0,
         larp_shader::emit::direct_views(),
@@ -6247,6 +6319,7 @@ fn try_global_root_signature<'a>(
     );
     let direct_srv_global = layout.direct_srv_global;
     let direct_cbv_global = layout.direct_cbv_global;
+    let cs_heap_views_param = global_compute_heap_views_param(direct_srv_global || direct_cbv_global);
     let gfx_ps_direct_slots = layout.gfx_ps_direct_slots;
     let use_global_gfx = !compute && larp_shader::emit::global_gfx_rs_enabled();
 
@@ -6292,6 +6365,7 @@ fn try_global_root_signature<'a>(
                     larp_shader::emit::SLOT_STRIDES => 1,
                     larp_shader::emit::SLOT_MEMORY => 2,
                     larp_shader::emit::SLOT_TABLES => 4,
+                    larp_shader::emit::SLOT_HEAP_VIEWS => cs_heap_views_param,
                     2 => 5,
                     3 => 6,
                     s if s == larp_shader::emit::sites::SLOT_RTAS => 7,
@@ -6483,6 +6557,42 @@ fn try_global_root_signature<'a>(
             });
         };
 
+        let push_heap_views_table = |params: &mut Vec<D3D12_ROOT_PARAMETER1>,
+                                     ranges: &mut Vec<Box<D3D12_DESCRIPTOR_RANGE1>>,
+                                     keys: &mut Vec<RootParamKey>,
+                                     vis: D3D12_SHADER_VISIBILITY| {
+            let flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+            ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                NumDescriptors: u32::MAX,
+                BaseShaderRegister: 0,
+                RegisterSpace: larp_shader::emit::HEAP_VIEWS_SPACE,
+                Flags: flags,
+                OffsetInDescriptorsFromTableStart: 0,
+            }));
+            let rptr: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().unwrap();
+            keys.push(RootParamKey::Table {
+                range_type: D3D12_DESCRIPTOR_RANGE_TYPE_SRV.0,
+                num_descriptors: u32::MAX,
+                base_register: 0,
+                register_space: larp_shader::emit::HEAP_VIEWS_SPACE,
+                flags: flags.0,
+                offset: 0,
+                visibility: vis.0,
+            });
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: rptr,
+                    },
+                },
+                ShaderVisibility: vis,
+            });
+        };
+
         let all = D3D12_SHADER_VISIBILITY_ALL;
         let vol = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
         let stat = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
@@ -6491,7 +6601,7 @@ fn try_global_root_signature<'a>(
         let uav = D3D12_ROOT_PARAMETER_TYPE_UAV;
 
         let rs_flags = match kind {
-            // 0 = GlobalCompute (51 dwords + up to 6×2 direct SRV/CBV = 63 dwords <= 64)
+            // 0 = GlobalCompute (51 dwords + up to 6×2 direct SRV/CBV + 1 heap_views table = 64 dwords <= 64)
             0 => {
                 push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::SLOT_SHIFTS, vol, all);
                 push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::SLOT_STRIDES, vol, all);
@@ -6527,6 +6637,8 @@ fn try_global_root_signature<'a>(
                         );
                     }
                 }
+                debug_assert_eq!(params.len() as u32, cs_heap_views_param);
+                push_heap_views_table(&mut params, &mut ranges, &mut param_keys, all);
                 D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
                     | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
             }

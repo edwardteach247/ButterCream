@@ -32,6 +32,13 @@ pub(crate) type Why = &'static str;
 pub(crate) const COUNT_BITS: u32 = 28;
 /// Maximum group-shared memory of a packed host group, in dwords (32 KiB).
 const MOST_SHARED: u32 = 8192;
+/// Maximum reachable IR instructions (`phis + body`) allowed for compute wave packing.
+/// Keeps small single-wave CS eligible while refusing mega-loop / high-VGPR shaders such as
+/// `CS_ShadowRenderTiledCascadesAlphaCB` (`922e1d0ee1e19a85`, ~38 KiB console ISA, 2.66x
+/// regression under `LARP_PACK_COMPUTE_GROUPS=2`).
+const MAX_PACK_INSTS: usize = 2048;
+/// Maximum DFS loop back-edges allowed for compute wave packing.
+const MAX_PACK_LOOP_BACKEDGES: usize = 4;
 /// Wave size targeted for packed title groups.
 const WAVE: u32 = 32;
 /// Out-of-bounds LDS element index sentinel (`NOWHERE * 4 = 0xFFFF_FFFC`).
@@ -75,11 +82,6 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    /// Number of barriers downgraded to non-syncing fences (`0` when `fences == false`).
-    pub fn fences(&self) -> usize {
-        self.fences.len()
-    }
-
     /// Number of group-shared dword arrays sliced across packed title groups.
     #[allow(dead_code)]
     pub fn shared_arrays(&self) -> usize {
@@ -164,6 +166,39 @@ impl Module {
         out
     }
 
+    fn pack_count_loop_backedges(&self) -> usize {
+        if self.blocks.is_empty() {
+            return 0;
+        }
+        // 0 = unvisited, 1 = active DFS stack, 2 = finished.
+        let mut state = vec![0u8; self.blocks.len()];
+        let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+        state[0] = 1;
+        let mut backedges = 0usize;
+        while let Some((b, next_idx)) = stack.last_mut() {
+            let succs = successors(self.blocks[*b].term);
+            if *next_idx >= succs.len() {
+                state[*b] = 2;
+                stack.pop();
+                continue;
+            }
+            let s = succs[*next_idx];
+            *next_idx += 1;
+            if s >= self.blocks.len() {
+                continue;
+            }
+            match state[s] {
+                1 => backedges += 1,
+                0 => {
+                    state[s] = 1;
+                    stack.push((s, 0));
+                }
+                _ => {}
+            }
+        }
+        backedges
+    }
+
     fn pack_split_entry(&mut self) -> usize {
         debug_assert!(self.blocks[0].phis.is_empty(), "entry block must have no phis");
         let rest = self.new_block();
@@ -219,16 +254,36 @@ impl Module {
         let mut waves = false;
         let one_row = p.threads[1] == 1 && p.threads[2] == 1;
         let (mut ids, mut barriers) = (Vec::new(), Vec::new());
+        let mut live_insts = 0usize;
         let blocks = self.pack_reachable_blocks(0);
         for &b in &blocks {
+            live_insts = live_insts
+                .saturating_add(self.blocks[b].phis.len())
+                .saturating_add(self.blocks[b].body.len());
+            if live_insts > MAX_PACK_INSTS {
+                return Err("has too many instructions to pack safely");
+            }
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                 let op = &self.insts[i as usize].op;
                 let Op::Call(f, args) = op else { continue };
-                if !self.func_name(*f).starts_with("dx.op.") {
+                let name = self.func_name(*f);
+                if !name.starts_with("dx.op.") {
                     return Err("calls a function");
                 }
                 let k = |n: usize| args.get(n).and_then(|&a| self.int_value(a));
-                match k(0).ok_or("has an operation without a code")? {
+                let code = k(0).ok_or("has an operation without a code")?;
+                // Refuse ray-tracing / inline ray-query / BVH intrinsics: packing them blows
+                // VGPR occupancy and triggers severe regressions.
+                if matches!(code, 157 | 178..=215 | 320)
+                    || name.starts_with("dx.op.rayQuery_")
+                    || name == "dx.op.allocateRayQuery"
+                    || name == "dx.op.traceRay"
+                    || name.contains("bvh")
+                    || name.contains("Bvh")
+                {
+                    return Err("uses ray-tracing operations");
+                }
+                match code {
                     code @ 93..=95 => match k(1) {
                         Some(c @ 0..=2) => ids.push((i, code, c as u32)),
                         _ => return Err("asks for a thread's place by a computed component"),
@@ -255,6 +310,9 @@ impl Module {
                     _ => {}
                 }
             }
+        }
+        if self.pack_count_loop_backedges() > MAX_PACK_LOOP_BACKEDGES {
+            return Err("has too many loops to pack safely");
         }
         if !ids
             .iter()
@@ -735,7 +793,7 @@ mod tests {
         };
         m.pack_apply(p, &plan, prologue, [word, flat, host, across]);
         assert!(m.verify().is_ok(), "{:?}\n{}", m.verify(), m.print_ir());
-        Ok(plan.fences())
+        Ok(plan.fences.len())
     }
 
     fn ops(m: &Module) -> Vec<Op> {
@@ -973,5 +1031,82 @@ mod tests {
             }
         }
         assert_eq!(PackedShape::of(0), None);
+    }
+
+    #[test]
+    fn ray_query_and_bvh_ops_refused() {
+        for (name, code) in [
+            ("traceRay", 157),
+            ("allocateRayQuery", 178),
+            ("rayQuery_TraceRayInline", 179),
+            ("rayQuery_StateScalar.i32", 184),
+            ("rayQuery_StateScalar.i32", 208),
+            ("rayQuery_StateScalar.i32", 215),
+            ("rayQuery_CommittedTriangleObjectPosition.f32", 320),
+            ("bvhIntersect", 500),
+        ] {
+            let (mut m, _) = program(0);
+            dx(&mut m, 0, name, &[code]);
+            assert_eq!(
+                m.pack_plan(&PACKING).err(),
+                Some("uses ray-tracing operations"),
+                "expected refusal for dx.op.{name} ({code})"
+            );
+        }
+        // Resource handle ops adjacent to the RT opcode range remain eligible.
+        for (name, code) in [("annotateHandle", 216), ("createHandleFromBinding", 217)] {
+            let (mut m, _) = program(0);
+            dx(&mut m, 0, name, &[code]);
+            assert!(
+                m.pack_plan(&PACKING).is_ok(),
+                "unexpected refusal for dx.op.{name} ({code})"
+            );
+        }
+    }
+
+    #[test]
+    fn excessive_inst_count_and_loop_heavy_refused() {
+        // Clean small 32-thread single-wave CS stays eligible.
+        let (mut small, _) = program(0);
+        assert_eq!(pack(&mut small, &PACKING), Ok(0));
+
+        // Shader exceeding MAX_PACK_INSTS is refused fail-closed.
+        let (mut heavy, _) = program(0);
+        let one = heavy.i32(1);
+        let mut acc = one;
+        while heavy.blocks[0].body.len() <= MAX_PACK_INSTS {
+            acc = heavy.bin(0, Bin::Add, acc, one);
+        }
+        assert_eq!(
+            heavy.pack_plan(&PACKING).err(),
+            Some("has too many instructions to pack safely")
+        );
+
+        // A single small loop remains eligible.
+        let (mut one_loop, _) = program(0);
+        let lp = one_loop.new_block();
+        let exit = one_loop.new_block();
+        let cond = one_loop.bool(false);
+        one_loop.terminate(0, Term::Br(lp));
+        one_loop.terminate(lp, Term::CondBr(cond, lp, exit));
+        one_loop.terminate(exit, Term::Ret);
+        assert_eq!(pack(&mut one_loop, &PACKING), Ok(0));
+
+        // Shaders exceeding MAX_PACK_LOOP_BACKEDGES are refused fail-closed.
+        let (mut many_loops, _) = program(0);
+        let cond = many_loops.bool(false);
+        let mut cur = 0;
+        for _ in 0..=MAX_PACK_LOOP_BACKEDGES {
+            let lp = many_loops.new_block();
+            let next = many_loops.new_block();
+            many_loops.terminate(cur, Term::Br(lp));
+            many_loops.terminate(lp, Term::CondBr(cond, lp, next));
+            cur = next;
+        }
+        many_loops.terminate(cur, Term::Ret);
+        assert_eq!(
+            many_loops.pack_plan(&PACKING).err(),
+            Some("has too many loops to pack safely")
+        );
     }
 }
