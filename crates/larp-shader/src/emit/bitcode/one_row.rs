@@ -59,7 +59,7 @@ impl Module {
         }
         let reached = self.reached();
         let mut asked = Vec::new();
-        for (b, _) in reached.iter().enumerate().filter(|(_, &r)| r) {
+        for (b, _) in reached.iter().enumerate().filter(|&(_, &r)| r) {
             for &i in &self.blocks[b].body {
                 if let Op::Call(f, args) = &self.insts[i as usize].op
                     && self.funcs[*f as usize].name == "dx.op.threadIdInGroup.i32"
@@ -241,13 +241,13 @@ mod tests {
     }
 
     /// Exhaustive verification over all 16,076 multi-row D3D12 compute shapes
-    /// (`x >= 2, y >= 2, z >= 1, x * y * z <= 1024`).
+    /// (`x >= 2, y >= 2, 1 <= z <= 64, x * y * z <= 1024`).
     #[test]
     fn every_multi_row_shape_gives_the_same_coordinates() {
         let mut shapes = 0usize;
         for x in 2..=512u32 {
             for y in 2..=(1024 / x) {
-                for z in 1..=(1024 / (x * y)) {
+                for z in 1..=(1024 / (x * y)).min(64) {
                     let threads = [x, y, z];
                     let n = x * y * z;
                     let (mut s, uses) = places(threads);

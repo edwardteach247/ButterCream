@@ -1540,6 +1540,8 @@ impl Module {
         };
         let mut infos: Vec<Option<FpInfo>> = vec![None; n];
         let mut repl: Vec<Option<V>> = vec![None; n];
+        let mut deferred_ops: Vec<(u32, Op)> = Vec::new();
+        let mut deferred_repl: Vec<(usize, u32, V)> = Vec::new();
         let mut changed = false;
         for &b in &tree.order {
             for k in 0..self.blocks[b].phis.len() {
@@ -1562,6 +1564,14 @@ impl Module {
                             changed = true;
                             continue;
                         }
+                        _ if !sensitive[i as usize]
+                            && (ca | cb) & fpc::DEN == 0
+                            && all_users_floor(i) =>
+                        {
+                            repl[i as usize] = Some(m);
+                            changed = true;
+                            continue;
+                        }
                         Some(LegacyMul::GuardOf(k)) => {
                             if let Op::Select(z, _, _) = &mut self.insts[i as usize].op {
                                 if *z != cmps[k] {
@@ -1569,14 +1579,6 @@ impl Module {
                                     changed = true;
                                 }
                             }
-                        }
-                        None if !sensitive[i as usize]
-                            && (ca | cb) & fpc::DEN == 0
-                            && all_users_floor(i) =>
-                        {
-                            repl[i as usize] = Some(m);
-                            changed = true;
-                            continue;
                         }
                         None => {}
                     }
@@ -1640,12 +1642,14 @@ impl Module {
                 }
                 // 7. `fcmp oeq/one x, ±0.0`: impossible zero test or `select(c, nz_norm, ±0.0)`
                 //    collapse (`A-40`: `select(c, nz, 0.0) == 0.0 -> !c`).
-                else if let Op::Cmp(p @ (pred::OEQ | pred::ONE), a, b) = self.insts[i as usize].op {
+                else if let Op::Cmp(p @ (pred::OEQ | pred::ONE), lhs, rhs) =
+                    self.insts[i as usize].op
+                {
                     let is_any_zero = |x: V| self.float_k(x).is_some_and(|k| k == 0.0);
-                    let tested = if is_any_zero(b) {
-                        Some(a)
-                    } else if is_any_zero(a) {
-                        Some(b)
+                    let tested = if is_any_zero(rhs) {
+                        Some(lhs)
+                    } else if is_any_zero(lhs) {
+                        Some(rhs)
                     } else {
                         None
                     };
@@ -1668,7 +1672,9 @@ impl Module {
                             if nz(t) && is_any_zero(f) {
                                 if p == pred::OEQ {
                                     let t_k = self.bool(true);
-                                    self.insts[i as usize].op = Op::Bin(Bin::Xor, c, t_k);
+                                    // Defer in-place op mutation until after `legacy_mul_parts`
+                                    // inspects downstream users in this same pass (`A-40`).
+                                    deferred_ops.push((i, Op::Bin(Bin::Xor, c, t_k)));
                                     changed = true;
                                 } else {
                                     repl[i as usize] = Some(c);
@@ -1677,9 +1683,8 @@ impl Module {
                                 }
                             } else if is_any_zero(t) && nz(f) {
                                 if p == pred::OEQ {
-                                    repl[i as usize] = Some(c);
+                                    deferred_repl.push((b, i, c));
                                     changed = true;
-                                    continue;
                                 } else {
                                     let t_k = self.bool(true);
                                     self.insts[i as usize].op = Op::Bin(Bin::Xor, c, t_k);
@@ -1702,6 +1707,13 @@ impl Module {
         }
         if !changed {
             return false;
+        }
+        for (id, op) in deferred_ops {
+            self.insts[id as usize].op = op;
+        }
+        for (blk_idx, id, target) in deferred_repl {
+            repl[id as usize] = Some(target);
+            self.blocks[blk_idx].body.retain(|&x| x != id);
         }
         // Joins read values from blocks walked after them.
         let (blocks, insts) = (&self.blocks, &mut self.insts);
@@ -2238,7 +2250,7 @@ mod fpclass_tests {
             let prod = s.m.bin(b, Bin::Mul, a, b_val);
             let leg = s.m.select(b, z, z_f, prod);
             let sat = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[leg]);
-            let bits = s.m.cast(b, Cast::Bitcast, sat, i32t);
+            let bits = s.m.cast(b, Cast::FpToUi, sat, i32t);
             let uav = s.root_uav_handle(0);
             s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[uav, k0, undef, bits, bits, bits, bits, mask, align]);
             s.m.terminate(b, Term::Ret);
@@ -2255,7 +2267,7 @@ mod fpclass_tests {
         {
             let mut s = Shader::new(false);
             let b = s.entry;
-            let (f32t, i32t, voidt) = (s.t.f32, s.t.i32, s.t.void);
+            let (_f32t, i32t, voidt) = (s.t.f32, s.t.i32, s.t.void);
             let z_f = s.m.f32(0.0f32.to_bits());
             let one_f = s.m.f32(1.0f32.to_bits());
             let srv = s.root_srv_handle(0);

@@ -32,7 +32,8 @@ use crate::ShaderError;
 use crate::dxbc::{Container, FourCC, u16_at, u32_at};
 use crate::emit::container::{SigElement, hash as container_hash, mesh_output_bytes};
 use crate::emit::mesh_link::mesh_stage_compact::{
-    PairCompactionSummary, SlotPlacement, is_generic, note_compaction_applied, note_link_stats,
+    PairCompactionSummary, SlotPlacement, is_generic, is_system_semantic,
+    note_compaction_applied, note_link_stats,
     nv_occupancy_groups, parse_sig_with_psv_interp,
 };
 
@@ -78,7 +79,8 @@ pub(crate) fn scan_pixel_bary_usage_ex(pixel_dxil: &[u8], inputs: &mut [SigEleme
         fail_closed(inputs);
         return true;
     };
-    let Some(prog) = BaryBcProgram::read_pixel(&pc, inputs, true) else {
+    let inputs_snap = inputs.to_vec();
+    let Some(prog) = BaryBcProgram::read_pixel(&pc, &inputs_snap, true) else {
         fail_closed(inputs);
         return true;
     };
@@ -1983,7 +1985,7 @@ mod tests {
             sig("TEXCOORD", 3, 0, 9, 2, Some(4), 2, 0b0011),
         ];
         let b = ms.entry;
-        let (i32t, f32t, voidt) = (ms.t.i32, ms.t.f32, ms.t.void);
+        let (i32t, _f32t, voidt) = (ms.t.i32, ms.t.f32, ms.t.void);
         let lane = ms.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
         let (k0, k1, k2, k3, k4, k64) = (
             ms.m.i32(0),

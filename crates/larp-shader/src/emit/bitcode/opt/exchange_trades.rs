@@ -20,7 +20,7 @@
 //! Strictly a no-op on Wave64 hosts (`host_max_wave() > 32` or `ctx.host_wave > 32`),
 //! non-compute stages, and `lane_pairs` modules. Zero new `LARP_*` flags.
 
-use super::super::{Bin, Inst, Module, Op, Term, TypeDef, V, for_each_operand};
+use super::super::{Bin, Module, Op, Term, TypeDef, V, for_each_operand};
 use super::{Effect, FxHashMap, FxHashSet, OptContext, successors};
 
 const DX_BARRIER: i64 = 80;
@@ -120,7 +120,7 @@ impl Module {
         let target = V::Global(gidx);
         for inst in &mut self.insts {
             if let Op::Gep(ref mut ty, ptr, _) = inst.op
-                && *ptr == target
+                && ptr == target
             {
                 *ty = new_arr_ty;
             }

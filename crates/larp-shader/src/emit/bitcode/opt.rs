@@ -1152,7 +1152,7 @@ struct FixedFuncs {
 }
 
 /// Precomputed per-function category for [`Module::usage`].
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum UsageCall {
     Other,
     Wave,

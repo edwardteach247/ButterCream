@@ -3870,6 +3870,7 @@ mod w81b_scoped_tests {
                         buf[at..at + 4].copy_from_slice(&w.to_le_bytes());
                     }
                     buf[r.to..r.to + 4].copy_from_slice(&0xBF81_0000u32.to_le_bytes());
+                    buf[r.len - 4..r.len].copy_from_slice(&0xBF81_0000u32.to_le_bytes());
                     let dec = crate::gfx10::decode(&buf[r.from..]).expect("WL-A02 must decode");
                     assert_eq!(dec[0].name(), Some("s_barrier"));
                 }

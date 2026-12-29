@@ -37979,14 +37979,14 @@ mod lane_a_lower_tests {
             "non-PS must not emit isHelperLane.i1:\n{cs_helper}"
         );
 
-        let ps_helper = run_cs_lower(&words, |l, _| {
+        let ps_has_helper = run_cs_lower(&words, |l, _| {
             l.s.pixel = true;
             let _ = l.atom(Atom::Helper, l.cur).expect("PS Atom::Helper");
-            l.s.m.print_ir()
+            l.s.m.funcs().iter().any(|f| f.name == "dx.op.isHelperLane.i1")
         });
         assert!(
-            ps_helper.contains("isHelperLane.i1"),
-            "PS Atom::Helper must emit dx.op.isHelperLane.i1:\n{ps_helper}"
+            ps_has_helper,
+            "PS Atom::Helper must emit dx.op.isHelperLane.i1"
         );
 
         // Atom::Same on a dynamic number vs two distinct constants must emit integer compares.
@@ -38012,7 +38012,8 @@ mod lane_a_lower_tests {
                 assert_eq!(inst.name(), "v_cvt_u32_f32");
                 for &(_, rv) in &inst.reads {
                     let f = l.s.m.phi(l.s.entry, l.s.t.f32);
-                    l.vals.insert(rv, Val::I32(l.as_int(f)));
+                    let iv = l.as_int(f);
+                    l.vals.insert(rv, Val::I32(iv));
                 }
                 l.valu_op(inst, None).expect("v_cvt_u32_f32");
                 l.s.m.insts().iter().map(|ins| ins.op.clone()).collect()
