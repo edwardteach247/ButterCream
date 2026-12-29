@@ -5842,6 +5842,40 @@ pub(crate) fn try_early_out_async_overlap(
     Some(d)
 }
 
+/// Returns `true` when any compute/RT-build pass inside `w` (run indices when
+/// `!one_to_one`, pass indices when `one_to_one`) conflicts with a non-compute
+/// pass outside `w`. Guards live mixed `GRAPHICS` submissions until
+/// `Host::plan_graphics_async_split_ops` emits per-window fork/join fences.
+fn partial_window_has_cross_window_hazard(
+    dag: &RenderGraphDag,
+    w: AsyncWindow,
+    one_to_one: bool,
+) -> bool {
+    let in_win = |pi: usize| -> bool {
+        let r = if one_to_one { pi } else { dag.passes[pi].run_idx as usize };
+        r >= w.first_pass && r <= w.last_pass
+    };
+    for (ci, cnode) in dag.passes.iter().enumerate() {
+        if !matches!(cnode.kind, PassKind::ComputePass | PassKind::RtBuildPass) || !in_win(ci) {
+            continue;
+        }
+        let c_accs = dag.pass_accesses(ci);
+        for (di, dnode) in dag.passes.iter().enumerate() {
+            if matches!(dnode.kind, PassKind::ComputePass | PassKind::RtBuildPass) || in_win(di) {
+                continue;
+            }
+            if dag
+                .pass_accesses(di)
+                .iter()
+                .any(|&da| c_accs.iter().any(|&ca| async_access_conflicts(ca, da)))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn plan_submission_async_overlap(
     ctx: AsyncSubmitContext,
     dag: &RenderGraphDag,
@@ -5927,6 +5961,19 @@ pub(crate) fn plan_submission_async_overlap(
         decision.route_submission_to_compute = false;
         decision.routed_async = 0;
         decision.fallback_reasons.push(AsyncFallbackReason::Conflict);
+    }
+    let one_to_one = !ctx.has_virtual_barriers && dag.passes.len() == run_meta.len();
+    if ctx.is_graphics && !pure_compute_submit && !decision.partial_windows.is_empty() {
+        let mut kept = Vec::with_capacity(decision.partial_windows.len());
+        for w in decision.partial_windows.drain(..) {
+            if partial_window_has_cross_window_hazard(dag, w, one_to_one) {
+                decision.fallback_reasons.push(AsyncFallbackReason::Conflict);
+                count(AsyncFallbackReason::Conflict.counter_idx(), 1);
+            } else {
+                kept.push(w);
+            }
+        }
+        decision.partial_windows = kept;
     }
     let executed_on_compute = if decision.route_submission_to_compute {
         rg_verified_windows.max(decision.planned_windows)
@@ -7563,15 +7610,27 @@ fn classify_async_compute_batches_with_mode(
     let mut verdicts = vec![AsyncPassVerdict::Direct; n];
     let mut raw_eligible = vec![false; n];
 
-    // Collect every non-async (Direct-queue) pass index once.
-    let direct_passes: Vec<usize> = (0..n)
-        .filter(|&i| {
-            !matches!(
-                dag.passes[i].kind,
-                PassKind::ComputePass | PassKind::RtBuildPass
-            )
-        })
-        .collect();
+    // Partition passes into split/fence windows separated by `PassKind::BarrierPass`
+    // so a compute pass is checked against non-compute passes in its own window
+    // rather than every Direct pass in the entire submission (`BNT-039`).
+    // Same-window RAW/WAR/WAW/alias hazards, unknown spans, `has_discard`, and
+    // bindless-only (`accs.is_empty()`) mixed-submit compute passes still fail closed.
+    let mut direct_by_window: Vec<Vec<usize>> = Vec::new();
+    let mut pass_window = vec![0usize; n];
+    let mut cur_win = 0usize;
+    for (i, node) in dag.passes.iter().enumerate() {
+        pass_window[i] = cur_win;
+        if node.kind == PassKind::BarrierPass {
+            cur_win += 1;
+            continue;
+        }
+        if !matches!(node.kind, PassKind::ComputePass | PassKind::RtBuildPass) {
+            if direct_by_window.len() <= cur_win {
+                direct_by_window.resize_with(cur_win + 1, Vec::new);
+            }
+            direct_by_window[cur_win].push(i);
+        }
+    }
 
     for (i, node) in dag.passes.iter().enumerate() {
         if !matches!(node.kind, PassKind::ComputePass | PassKind::RtBuildPass) {
@@ -7585,13 +7644,18 @@ fn classify_async_compute_batches_with_mode(
         // For pure-compute submissions with zero sibling Direct passes inside `dag`,
         // cross-queue ordering against `GRAPHICS` is already enforced by `Host::order`.
         // For mixed submissions, fail closed on any unknown backing span, unbounded
-        // TITLE_VA_NS range, or conflict with any Direct-queue pass.
+        // TITLE_VA_NS range, or conflict with any Direct-queue pass in the same
+        // `BarrierPass`-delimited split window.
         let has_unknown_span = !pure_compute_submit
             && accs
                 .iter()
                 .any(|&ca| ca.dep.span.is_none() && !is_bounded_title_va_dep(ca.dep));
+        let window_direct: &[usize] = direct_by_window
+            .get(pass_window[i])
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let conflicts = has_unknown_span
-            || direct_passes.iter().any(|&di| {
+            || window_direct.iter().any(|&di| {
                 dag.pass_accesses(di)
                     .iter()
                     .any(|&da| accs.iter().any(|&ca| async_access_conflicts(ca, da)))
@@ -7644,6 +7708,127 @@ fn classify_async_compute_batches_with_mode(
         count(C_RG_ASYNC_PASSES, async_pass_count as u64);
     }
     AsyncOverlapPlan { verdicts, windows, async_pass_count, subchsw_saved: 0 }
+}
+
+#[cfg(test)]
+mod bnt039_window_tests {
+    use super::super::discard_zero::committed_span;
+    use super::*;
+
+    #[test]
+    fn split_window_async_classifier_separates_barrier_windows_and_blocks_real_hazards() {
+        let dep_x = ResourceDep::texture(0xB100, WHOLE, committed_span(0xB100, 1, 1, WHOLE));
+        let dep_y = ResourceDep::texture(0xB200, WHOLE, committed_span(0xB200, 1, 1, WHOLE));
+        let dep_z = ResourceDep::texture(0xB300, WHOLE, committed_span(0xB300, 1, 1, WHOLE));
+
+        // (a) Compute pass reading `dep_x` in a separate `BarrierPass` split window after
+        // an earlier Direct pass writing `dep_x` is NOT falsely rejected against window 0.
+        let mut split_dag = RenderGraphDag::default();
+        split_dag.add_pass(
+            PassKind::RenderPass,
+            &[PassAccess { dep: dep_x, kind: PassAccessKind::Write }],
+        );
+        split_dag.add_pass(PassKind::BarrierPass, &[]);
+        split_dag.add_pass(
+            PassKind::ComputePass,
+            &[PassAccess { dep: dep_x, kind: PassAccessKind::Read }],
+        );
+        split_dag.add_pass(
+            PassKind::ComputePass,
+            &[PassAccess { dep: dep_y, kind: PassAccessKind::Write }],
+        );
+        split_dag.add_pass(
+            PassKind::RenderPass,
+            &[PassAccess { dep: dep_z, kind: PassAccessKind::Write }],
+        );
+        let plan = classify_async_compute_batches(&split_dag, 2);
+        assert_eq!(plan.windows.len(), 1);
+        assert_eq!(
+            plan.windows[0],
+            AsyncWindow {
+                first_pass: 2,
+                last_pass: 3,
+                pass_count: 2,
+                wait_before_fence: true,
+                signal_after_fence: true,
+            }
+        );
+        assert_eq!(plan.verdicts[0], AsyncPassVerdict::Direct);
+        assert_eq!(plan.verdicts[1], AsyncPassVerdict::Direct);
+        assert_eq!(plan.verdicts[2], AsyncPassVerdict::AsyncEligible { window_idx: 0 });
+        assert_eq!(plan.verdicts[3], AsyncPassVerdict::AsyncEligible { window_idx: 0 });
+        assert_eq!(plan.verdicts[4], AsyncPassVerdict::Direct);
+
+        // Live mixed `GRAPHICS` submit still holds cross-window-hazardous partial windows
+        // until `Host::plan_graphics_async_split_ops` emits per-window fork/join fences.
+        let cmp = AsyncSubmitRunMeta {
+            is_compute_list: true,
+            has_rt_boundary: false,
+            has_queue_job: false,
+            has_backs: false,
+            has_discard: false,
+            has_gpu_commands: true,
+            is_barrier_only: false,
+        };
+        let gfx = AsyncSubmitRunMeta { is_compute_list: false, ..cmp };
+        if on() && rg_async_overlap_on() {
+            let dec = plan_submission_async_overlap(
+                AsyncSubmitContext {
+                    late: true,
+                    own: false,
+                    is_graphics: true,
+                    one_queue: false,
+                    compute_queue_enabled: true,
+                    has_virtual_barriers: false,
+                },
+                &split_dag,
+                &[gfx, gfx, cmp, cmp, gfx],
+                2,
+            );
+            assert!(!dec.route_submission_to_compute);
+            assert!(dec.partial_windows.is_empty());
+            assert!(dec.fallback_reasons.contains(&AsyncFallbackReason::Conflict));
+        }
+
+        // (b) True same-window RAW / WAW / `has_discard` / mixed bindless-only still fail closed.
+        let mut haz_dag = RenderGraphDag::default();
+        haz_dag.add_pass(
+            PassKind::RenderPass,
+            &[PassAccess { dep: dep_x, kind: PassAccessKind::Write }],
+        );
+        haz_dag.add_pass(PassKind::BarrierPass, &[]);
+        haz_dag.add_pass(
+            PassKind::ComputePass,
+            &[PassAccess { dep: dep_z, kind: PassAccessKind::Read }],
+        );
+        haz_dag.add_pass(
+            PassKind::ComputePass,
+            &[PassAccess { dep: dep_z, kind: PassAccessKind::Write }],
+        );
+        let disc = haz_dag.add_pass(
+            PassKind::ComputePass,
+            &[PassAccess { dep: dep_y, kind: PassAccessKind::DiscardWrite }],
+        );
+        haz_dag.passes[disc].has_discard = true;
+        haz_dag.add_pass(PassKind::ComputePass, &[]);
+        haz_dag.add_pass(
+            PassKind::RenderPass,
+            &[PassAccess { dep: dep_z, kind: PassAccessKind::Write }],
+        );
+        let hp = classify_async_compute_batches(&haz_dag, 1);
+        assert!(hp.windows.is_empty());
+        assert_eq!(hp.verdicts[2], AsyncPassVerdict::BlockedConflict);
+        assert_eq!(hp.verdicts[3], AsyncPassVerdict::BlockedConflict);
+        assert_eq!(hp.verdicts[4], AsyncPassVerdict::BlockedConflict);
+        assert_eq!(hp.verdicts[5], AsyncPassVerdict::BlockedConflict);
+
+        // Pure-compute bindless-only (`accs.is_empty()`) stays eligible when `!has_discard`.
+        let mut pure_dag = RenderGraphDag::default();
+        pure_dag.add_pass(PassKind::ComputePass, &[]);
+        let pp = classify_async_compute_batches_with_mode(&pure_dag, 1, true);
+        assert_eq!(pp.windows.len(), 1);
+        assert_eq!(pp.verdicts[0], AsyncPassVerdict::AsyncEligible { window_idx: 0 });
+    }
 }
 
 // ---- RTAS / SYNC_RAYTRACING evaluation helper -------------------------------

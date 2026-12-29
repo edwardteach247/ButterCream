@@ -28613,43 +28613,67 @@ impl Host {
                 e += 1;
             }
             let mut sparse_bumped = false;
-            if launches && crate::sparse::rt_enabled() {
-                // Ensure `larp-rt-record` finishes recording batches launched here before
-                // checking `sparse::has_pending()`: `record_jobs` can allocate new sparse
-                // RT chunks (`Class::Positions` / `Class::Structures`) after `Host::submit`'s
-                // initial `sparse::send`, otherwise `buildq` writes into NULL-mapped tiles
-                // (`0x887A0006` during `Primary_GatherVBuffer_WithFar`).
-                crate::rt::buildq::wait_boundary_records(&rt[r..], Some(at));
-                if crate::sparse::has_pending() {
-                    if let Some(m) = mark {
-                        self.last_rt_write_fence[queue].fetch_max(m, Ordering::Release);
-                        self.last_rt_touch_fence[queue].fetch_max(m, Ordering::Release);
-                    }
-                    crate::sparse::send(self);
-                    if self.rt_graphics_tiles_made.load(Ordering::Acquire) {
-                        self.sends_signal(submitted, true);
-                        if queue == crate::queues::GRAPHICS {
-                            let m = self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire);
-                            mark = Some(m);
-                            last_signal = m;
-                            needs_signal = false;
-                            sparse_bumped = true;
+            let mut rt_gfx_tiles_bumped = false;
+            let mut rt_gfx_tiles_fence = 0u64;
+            if launches {
+                let mut sparse_pending = false;
+                if crate::sparse::rt_enabled() {
+                    // Ensure `larp-rt-record` finishes recording batches launched here before
+                    // checking `sparse::has_pending()`: `record_jobs` can allocate new sparse
+                    // RT chunks (`Class::Positions` / `Class::Structures`) after `Host::submit`'s
+                    // initial `sparse::send`, otherwise `buildq` writes into NULL-mapped tiles
+                    // (`0x887A0006` during `Primary_GatherVBuffer_WithFar`).
+                    crate::rt::buildq::wait_boundary_records(&rt[r..], Some(at));
+                    sparse_pending = crate::sparse::has_pending();
+                    if sparse_pending {
+                        if let Some(m) = mark {
+                            self.last_rt_write_fence[queue].fetch_max(m, Ordering::Release);
+                            self.last_rt_touch_fence[queue].fetch_max(m, Ordering::Release);
                         }
+                        crate::sparse::send(self);
                     }
                 }
-                // Always refresh `rt_tiles_wait` before launching `rt::buildq::boundary`:
-                // another thread may have flushed `sparse::send()` (queuing `CopyJob::RtTiles`
-                // onto `stream_copy_queue`) after `Host::submit` first checked `behind_rt_tiles`
-                // (`id=1047` on `'positions' pool'`).
-                rt_tiles_wait = self.behind_rt_tiles(queue);
+                // Always flush pending `GRAPHICS` RT tile map/unmap signals before launching
+                // `rt::buildq`, even when `sparse::has_pending()` is already `false` (e.g. a
+                // prior `rt_unmaps` or non-async `rt_tiles_send_ops` ran on `GRAPHICS`,
+                // `BNT-063` `id=1047`).
+                if crate::rt::buildq::should_flush_rt_graphics_tiles(
+                    launches,
+                    self.rt_graphics_tiles_made.load(Ordering::Acquire),
+                    sparse_pending,
+                ) {
+                    self.sends_signal(submitted, true);
+                    rt_gfx_tiles_bumped = true;
+                    rt_gfx_tiles_fence = self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire);
+                    if queue == crate::queues::GRAPHICS {
+                        last_signal = last_signal.max(rt_gfx_tiles_fence);
+                        needs_signal = false;
+                        sparse_bumped = true;
+                    }
+                }
+                if crate::sparse::rt_enabled() {
+                    // Always refresh `rt_tiles_wait` before launching `rt::buildq::boundary`:
+                    // another thread may have flushed `sparse::send()` (queuing `CopyJob::RtTiles`
+                    // onto `stream_copy_queue`) after `Host::submit` first checked `behind_rt_tiles`
+                    // (`id=1047` on `'positions' pool'`).
+                    rt_tiles_wait = self.behind_rt_tiles(queue);
+                }
             }
             let other = crate::queues::other(queue);
             let targeted = crate::rt::buildq::targeted_fences_enabled();
-            let other_rt_fence = if targeted {
+            let other_rt_fence_raw = if targeted {
                 self.last_rt_touch_fence[other].load(Ordering::Acquire)
             } else {
                 self.signalled[other].load(Ordering::Acquire)
             };
+            let (new_mark, other_rt_fence) = crate::rt::buildq::resolve_rt_graphics_tiles_wait(
+                queue,
+                mark,
+                other_rt_fence_raw,
+                rt_gfx_tiles_bumped,
+                rt_gfx_tiles_fence,
+            );
+            mark = new_mark;
             let wait_meta = crate::rt::buildq::LaunchWaitMeta {
                 launch_queue: queue,
                 sparse_bumped,
@@ -29229,9 +29253,10 @@ impl Host {
         }
         self.tiles_send(false, |q| crate::sparse::update_ops(q, &mut ops));
         self.note_rt_graphics_tiles();
-        if d3d12_debug() {
-            self.geometry_tiles_sent();
-        }
+        // Unconditionally signal `tiles_fence` after non-async `GRAPHICS` RT tile maps
+        // so cross-queue readers (`COMPUTE` / `rt::buildq` / debug tracker) never miss
+        // an in-flight `UpdateTileMappings` (`BNT-063` `id=1047`).
+        self.geometry_tiles_sent();
     }
 
     /// Orders host queue `queue` behind any pending RT new-tile mappings on `copy_queue`
@@ -29241,6 +29266,19 @@ impl Host {
     /// which can race ahead of `d3d12sdklayers`'s cross-queue tracker and emit `id=1047`) and
     /// returns `Some((&rt_tiles_fence, target))` so `rt::buildq::boundary` waits once too.
     fn behind_rt_tiles(&self, queue: usize) -> Option<(&ID3D12Fence, u64)> {
+        // Order `COMPUTE` behind any un-flushed `GRAPHICS` RT tile map/unmap signalled on
+        // `tiles_fence` (kept strictly separate from `rt_tiles_waited` / `buildq.waited_rt_tiles`).
+        if queue == crate::queues::COMPUTE && self.rt_graphics_tiles_made.load(Ordering::Acquire) {
+            let tiles = self.tiles_sent.load(Ordering::Acquire);
+            if tiles > self.compute_tiles_waited.load(Ordering::Relaxed) {
+                self.compute_tiles_waited.store(tiles, Ordering::Relaxed);
+                self.queue_op(queue);
+                // SAFETY: `tiles` was signalled on `GRAPHICS` via `geometry_tiles_sent`.
+                if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.tiles_fence, tiles) } {
+                    fail(format_args!("the compute queue could not wait for RT tile mappings ({e})"));
+                }
+            }
+        }
         let target = self.rt_tiles_queued.load(Ordering::Acquire);
         if target == 0 {
             return None;

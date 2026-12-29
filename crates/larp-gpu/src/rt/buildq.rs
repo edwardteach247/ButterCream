@@ -1512,6 +1512,99 @@ fn launch(
     launch_ready(q, p, fences, wait_vals, wait_meta, rt_tiles, false);
 }
 
+/// Pure policy for `BNT-063`: decides whether a `GRAPHICS` RT tile map/unmap
+/// (`rt_unmaps` or non-async `rt_tiles_send_ops`) must flush `sends_signal` onto
+/// `fences[GRAPHICS]` before launching `rt::buildq`, even when
+/// `sparse::has_pending()` is already `false`.
+#[inline]
+pub(crate) const fn should_flush_rt_graphics_tiles(
+    launches: bool,
+    rt_graphics_tiles_made: bool,
+    _sparse_has_pending: bool,
+) -> bool {
+    launches && rt_graphics_tiles_made
+}
+
+/// Pure policy for `BNT-063`: whether `sparse::send` RT unmaps must bump
+/// cross-queue `tiles_fence` on `GRAPHICS` whenever `buildq` is active, even if
+/// async `rt_tiles_copy_queue` is disabled.
+#[inline]
+pub(crate) const fn should_signal_tiles_fence_for_rt_unmap(
+    rt_unmaps: bool,
+    buildq_mode: u8,
+) -> bool {
+    rt_unmaps && buildq_mode != OFF
+}
+
+/// Pure policy for `BNT-063`: ensures `buildq::launch_ready` always receives a
+/// `fences[GRAPHICS]` wait target at least as new as `gfx_signalled` when a
+/// `GRAPHICS` RT tile map/unmap flushed before launch (even if `prior_mark` was
+/// `None` or `0`).
+#[inline]
+pub(crate) const fn resolve_rt_graphics_tiles_wait(
+    launch_queue: usize,
+    prior_mark: Option<u64>,
+    other_rt_fence: u64,
+    rt_graphics_tiles_bumped: bool,
+    gfx_signalled: u64,
+) -> (Option<u64>, u64) {
+    if !rt_graphics_tiles_bumped || gfx_signalled == 0 {
+        return (prior_mark, other_rt_fence);
+    }
+    if launch_queue == crate::queues::GRAPHICS {
+        let m = match prior_mark {
+            Some(prev) if prev > gfx_signalled => prev,
+            _ => gfx_signalled,
+        };
+        (Some(m), other_rt_fence)
+    } else {
+        let o = if other_rt_fence > gfx_signalled {
+            other_rt_fence
+        } else {
+            gfx_signalled
+        };
+        (prior_mark, o)
+    }
+}
+
+#[cfg(test)]
+mod rt_gfx_tiles_tests {
+    use super::{
+        COMPUTE, OFF, compute_launch_wait_vals, resolve_rt_graphics_tiles_wait,
+        should_flush_rt_graphics_tiles, should_signal_tiles_fence_for_rt_unmap,
+    };
+
+    #[test]
+    fn graphics_rt_tiles_flush_and_buildq_wait_even_when_sparse_not_pending() {
+        let g = crate::queues::GRAPHICS;
+        let c = crate::queues::COMPUTE;
+
+        assert!(!should_flush_rt_graphics_tiles(false, true, false));
+        assert!(!should_flush_rt_graphics_tiles(true, false, false));
+        assert!(!should_flush_rt_graphics_tiles(true, false, true));
+        // Non-async `tiles_send` / `rt_unmaps` with `sparse::has_pending() == false`
+        // MUST still flush `fences[GRAPHICS]` and produce a mandatory `buildq` wait.
+        assert!(should_flush_rt_graphics_tiles(true, true, false));
+        assert!(should_flush_rt_graphics_tiles(true, true, true));
+
+        assert!(!should_signal_tiles_fence_for_rt_unmap(false, COMPUTE));
+        assert!(!should_signal_tiles_fence_for_rt_unmap(true, OFF));
+        assert!(should_signal_tiles_fence_for_rt_unmap(true, COMPUTE));
+
+        let (m_none, o_none) = resolve_rt_graphics_tiles_wait(g, None, 7, true, 42);
+        assert_eq!((m_none, o_none), (Some(42), 7));
+        assert_eq!(compute_launch_wait_vals(g, m_none, o_none), [42, 7]);
+
+        assert_eq!(resolve_rt_graphics_tiles_wait(g, Some(40), 7, true, 42), (Some(42), 7));
+        assert_eq!(resolve_rt_graphics_tiles_wait(g, Some(50), 7, true, 42), (Some(50), 7));
+        assert_eq!(resolve_rt_graphics_tiles_wait(g, Some(40), 7, false, 42), (Some(40), 7));
+
+        let (m_cmp, o_cmp) = resolve_rt_graphics_tiles_wait(c, Some(9), 40, true, 42);
+        assert_eq!((m_cmp, o_cmp), (Some(9), 42));
+        assert_eq!(compute_launch_wait_vals(c, m_cmp, o_cmp), [42, 9]);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn launch_ready(
     q: &Queue,

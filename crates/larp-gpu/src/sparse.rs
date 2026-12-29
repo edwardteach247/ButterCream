@@ -924,6 +924,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             geo_unmaps,
             crate::host::rt_tiles_copy_queue_on(),
             rt_unmaps,
+        ) || crate::rt::buildq::should_signal_tiles_fence_for_rt_unmap(
+            rt_unmaps,
+            crate::rt::buildq::mode(),
         ) {
             host.geometry_tiles_sent();
             unmaps_tiles_target = host.tiles_sent_value();
