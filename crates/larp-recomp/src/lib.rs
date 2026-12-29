@@ -24,6 +24,9 @@ pub mod jobs;
 pub mod lod;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod lookup;
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod ns4_4c;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod render;
 pub mod ring;
@@ -221,6 +224,7 @@ pub struct Applied {
     pub jobs_replaced: usize,
     pub stream_gc_replaced: usize,
     pub title_jobs_replaced: usize,
+    pub ns4_4c_replaced: usize,
 }
 
 impl Applied {
@@ -236,6 +240,7 @@ impl Applied {
             + self.jobs_replaced
             + self.stream_gc_replaced
             + self.title_jobs_replaced
+            + self.ns4_4c_replaced
     }
 }
 
@@ -582,6 +587,11 @@ pub unsafe fn apply_asked(
     if cfg.sync {
         applied.sync_replaced = unsafe { sync::apply(base, size, &mut pool, wait_semaphores_info) };
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        applied.ns4_4c_replaced =
+            unsafe { ns4_4c::apply(base, size, &mut pool, cfg.sync, cfg.spatial) };
+    }
     if cfg.render {
         applied.render_replaced = unsafe { render::apply(base, size, &mut pool, rootsize_learned) };
     }
@@ -623,6 +633,7 @@ pub unsafe fn apply_asked(
         jobs = applied.jobs_replaced,
         stream_gc = applied.stream_gc_replaced,
         title_jobs = applied.title_jobs_replaced,
+        ns4_4c = applied.ns4_4c_replaced,
         "larp-recomp: native Rust title functions installed (W^X RX slab, LARP_RECOMP=0 disables)"
     );
     applied

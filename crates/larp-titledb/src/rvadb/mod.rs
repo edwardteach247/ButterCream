@@ -42,6 +42,7 @@ pub mod gpu;
 pub mod hle;
 pub mod native_sync;
 pub mod ns3_95;
+pub mod ns4_4c;
 pub mod recomp;
 pub mod w24;
 pub mod w26;
