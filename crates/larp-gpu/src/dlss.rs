@@ -2063,20 +2063,6 @@ fn history_is_old(since: Option<std::time::Duration>) -> bool {
 
 // ---- Spurious consecutive `title_reset` suppression for DLSS-SR (`46-ravana c4a593be`+`814cfbc2`, W12C-10c) ----
 
-/// `LARP_DLSS_HISTORY_KEPT` (default ON; `0`/`off`/`false`/`no` passes every reset on).
-fn dlss_history_kept_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_DLSS_HISTORY_KEPT")
-                .ok()
-                .map(|v| v.trim().to_ascii_lowercase())
-                .as_deref(),
-            Some("0" | "off" | "false" | "no")
-        )
-    })
-}
-
 const RESET_WARM_UP: u64 = 3;
 const RESET_MOST_MOVE: f32 = 3.0;
 const RESET_MOST_TURN: f32 = 5.0;
@@ -2088,28 +2074,14 @@ const MIN_JITTER_PHASES: u32 = 16;
 const RR_MIN_PHASES: u32 = 32;
 const MOST_JITTER_PHASES: u32 = 1024;
 
-fn parse_jitter_32(value: Option<&str>) -> Option<bool> {
-    match value?.trim().to_ascii_lowercase().as_str() {
-        "1" | "on" | "true" | "yes" => Some(true),
-        "0" | "off" | "false" | "no" => Some(false),
-        _ => None,
-    }
-}
-
-fn jitter_32_override() -> Option<bool> {
-    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
-    *ASKED.get_or_init(|| parse_jitter_32(std::env::var("LARP_DLSS_JITTER_32").ok().as_deref()))
-}
-
 fn rr_jitter_floor_32() -> bool {
     static LOGGED_FLOOR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    let floor_32 = jitter_32_override()
-        .unwrap_or_else(|| rr_active() || (crate::rr::asked() && crate::rr::ready()));
+    let floor_32 = rr_active() || (crate::rr::asked() && crate::rr::ready());
     let floor = if floor_32 { RR_MIN_PHASES as u8 } else { MIN_JITTER_PHASES as u8 };
     if LOGGED_FLOOR.swap(floor, Relaxed) != floor {
         tracing::info!(
             dlss_jitter_floor = u32::from(floor),
-            "DLSS: Halton jitter phase floor active (LARP_DLSS_JITTER_32)"
+            "DLSS: Halton jitter phase floor active"
         );
     }
     floor_32
@@ -2285,9 +2257,6 @@ fn reset_guard_started(
     depth_inverted: bool,
     raw_jitter: [f32; 2],
 ) -> bool {
-    if !dlss_history_kept_enabled() {
-        return title_reset;
-    }
     let sample = if title_reset {
         ResetSample::from_parts(
             dispatch,
@@ -2315,7 +2284,7 @@ fn reset_guard_started(
         if !RESET_KEPT_SAID.swap(true, Relaxed) {
             tracing::info!(
                 warm_up = RESET_WARM_UP,
-                "DLSS-SR: keeping temporal history through repeated consecutive title resets (LARP_DLSS_HISTORY_KEPT=0 disables)"
+                "DLSS-SR: keeping temporal history through repeated consecutive title resets"
             );
         }
     }
@@ -5191,8 +5160,8 @@ mod jitter_sign_tests {
     }
 
     #[test]
-    fn rr_jitter_phase_floor_is_32_with_exact_u128_math_and_kill_switch() {
-        use super::{jitter_phase_count_with, parse_jitter_32};
+    fn rr_jitter_phase_floor_is_32_with_exact_u128_math() {
+        use super::jitter_phase_count_with;
         for (render, display, sr, rr) in [
             (2560, 2560, 16, 32),
             (1968, 2560, 16, 32),
@@ -5205,14 +5174,6 @@ mod jitter_sign_tests {
             assert_eq!(jitter_phase_count_with(render, display, false), sr, "{render}->{display} sr");
             assert_eq!(jitter_phase_count_with(render, display, true), rr, "{render}->{display} rr");
         }
-        assert_eq!(parse_jitter_32(None), None);
-        assert_eq!(parse_jitter_32(Some("1")), Some(true));
-        assert_eq!(parse_jitter_32(Some("on")), Some(true));
-        assert_eq!(parse_jitter_32(Some("true")), Some(true));
-        assert_eq!(parse_jitter_32(Some("0")), Some(false));
-        assert_eq!(parse_jitter_32(Some("off")), Some(false));
-        assert_eq!(parse_jitter_32(Some("false")), Some(false));
-        assert_eq!(parse_jitter_32(Some("auto")), None);
     }
 
     #[test]

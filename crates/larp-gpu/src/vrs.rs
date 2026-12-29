@@ -10,8 +10,7 @@
 //! - On NVIDIA (`tile_size == 16`), a tiny `cs_5_1` pass conservatively
 //!   downsamples each `2x2` block of console 8x8 tiles into one 16x16 host tile
 //!   (keeping the finest rate per axis so no detail is shaded coarser than the
-//!   title asked), gated by `LARP_VRS_DOWNSAMPLE` (default on; `=0` disables
-//!   NVIDIA rate-image downsampling without affecting AMD native 8x8).
+//!   title asked).
 //! - Setting `LARP_VRS=0` disables VRS forwarding on all GPUs.
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -32,17 +31,6 @@ fn vrs_enabled() -> bool {
     *ON.get_or_init(|| {
         let on = parse_default_on(std::env::var_os("LARP_VRS").as_deref());
         tracing::info!(on, "vrs: variable rate shading (LARP_VRS)");
-        on
-    })
-}
-
-/// Whether 8x8 -> 16x16/32x32 compute downsampling is enabled on larger-tile
-/// GPUs such as NVIDIA (`LARP_VRS_DOWNSAMPLE`, default on; `0|off|false|no` disables).
-pub(crate) fn downsample_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_default_on(std::env::var_os("LARP_VRS_DOWNSAMPLE").as_deref());
-        tracing::info!(on, "vrs: 8x8->host-tile downsample (LARP_VRS_DOWNSAMPLE)");
         on
     })
 }
@@ -116,7 +104,7 @@ impl VrsCaps {
 pub(crate) fn image_active() -> bool {
     vrs_enabled()
         && crate::host::host()
-            .is_some_and(|h| VrsCaps::from_host(h).screen_space_active(downsample_enabled()))
+            .is_some_and(|h| VrsCaps::from_host(h).screen_space_active(true))
 }
 
 /// Decodes a console/D3D12 shading rate enum value, clamping 4x axes down to 2x
@@ -316,7 +304,7 @@ pub(crate) fn set_shading_rate(list: &HostList, base_rate: u32, combiners: Optio
         return;
     }
     let rate = decode_shading_rate(base_rate, caps.additional_rates);
-    let decoded = decode_combiners(combiners, caps, downsample_enabled());
+    let decoded = decode_combiners(combiners, caps, true);
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!(
@@ -367,14 +355,13 @@ pub(crate) fn set_shading_rate_image(
         return (false, false, None);
     };
     let caps = VrsCaps::from_host(host);
-    if !caps.screen_space_active(downsample_enabled()) {
+    if !caps.screen_space_active(true) {
         if image.is_some() {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
                 tracing::debug!(
                     tier = caps.tier,
                     tile_size = caps.tile_size,
-                    downsample = downsample_enabled(),
                     "vrs: skipping screen-space shading-rate image on this host"
                 );
             });

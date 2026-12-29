@@ -1597,7 +1597,6 @@ fn mem6_candidate_conflict_check(shadow: &Shadow, now: &[u8], was: &[u8], title:
     if !shadow.is_owned_flag()
         && !shadow.is_window_flag()
         && shadow.len <= crate::copyback::readbacks::PROMOTE_MAX_BYTES as u64
-        && crate::copyback::readbacks::explicit_rings_enabled()
         && has_concurrent_cpu_write(now, was, title)
     {
         crate::copyback::readbacks::mark_cpu_conflict(shadow.id);
@@ -5211,7 +5210,6 @@ impl Shadow {
                 if conflict
                     && !self.is_window_flag()
                     && self.len <= crate::copyback::readbacks::PROMOTE_MAX_BYTES as u64
-                    && crate::copyback::readbacks::explicit_rings_enabled()
                 {
                     crate::copyback::readbacks::mark_cpu_conflict(self.id);
                 }
@@ -10323,20 +10321,10 @@ mod changed_crc {
 }
 
 /// Whether per-4KiB-page fingerprinting skips unchanged pages on non-direct
-/// buffer-object close uploads (`LARP_OBJECT_PAGES`, default ON outside
-/// diagnostics builds; `0|off|false|no` disables).
+/// buffer-object close uploads (enabled outside diagnostics builds).
 #[inline(always)]
 fn object_pages() -> bool {
-    if cfg!(feature = "diagnostics") {
-        return false;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_OBJECT_PAGES").ok().as_deref().map(str::trim),
-            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
-        )
-    })
+    !cfg!(feature = "diagnostics")
 }
 
 /// Copies `len` committed host bytes from `src` into write-combined staging

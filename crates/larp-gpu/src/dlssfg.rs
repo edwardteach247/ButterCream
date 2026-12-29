@@ -1055,12 +1055,6 @@ static SKODAR_HUDLESS: Mutex<Option<(Vec<ID3D12Resource>, usize, [u32; 2], i32)>
 /// Rotating RT ring for Streamline single-plane exposure/letterbox HUD-less colour match.
 static SL_HUDLESS_SCRATCH: Mutex<Option<(Vec<ID3D12Resource>, usize, [u32; 2], i32)>> = Mutex::new(None);
 
-/// Whether real title camera matrices are passed to Streamline/Skodar (`LARP_SLFG_MATRICES=0` falls back to still camera).
-fn real_camera_wanted() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("LARP_SLFG_MATRICES").is_some_and(|v| v == "0"))
-}
-
 /// Returns the next cached RT in `PIXEL_SHADER_RESOURCE` rest state for
 /// matching single-plane Streamline HUD-less colour under exposure or scaling.
 pub(crate) fn streamline_hudless_scratch(window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
@@ -1398,7 +1392,6 @@ pub(crate) fn dispatched_with_sanitized_vectors(
     if !crate::slfg::live()
         && dlss_chosen()
         && asked() != 0
-        && precreate_enabled()
         && let Some(format) = last_picture_format()
     {
         request_precreate(Made {
@@ -3444,18 +3437,6 @@ const IDLE_FRAMES: u32 = 3;
 /// Idle copy pairs of the current shape kept under VRAM pressure (`20-tequila f18e93e`).
 const KEEP_IDLE_COPIES: usize = 3;
 
-/// Load-time / early async DLSS-FG feature pre-creation (`V7-A6` `#30`):
-/// eliminates the `~665 ms` mid-gameplay `NVSDK_NGX_D3D12_CreateFeature` hitch.
-/// Default ON; `LARP_DLSS_FG_PRECREATE=0` restores synchronous first-frame creation.
-fn precreate_enabled_for(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-}
-
-fn precreate_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| precreate_enabled_for(std::env::var("LARP_DLSS_FG_PRECREATE").ok().as_deref()))
-}
-
 struct PrecreateState {
     last_picture_format: Option<i32>,
     active_for: Option<Made>,
@@ -3645,7 +3626,7 @@ fn precreate_should_log_skip(skipped: u64) -> bool {
 }
 
 fn request_precreate(wanted: Made) -> bool {
-    if !precreate_enabled() || wanted.generator != Generator::Dlss {
+    if wanted.generator != Generator::Dlss {
         return false;
     }
     // Check cached state before querying DXGI video-memory info every frame.
@@ -3742,7 +3723,7 @@ fn precreate_worker(wanted: Made) {
                 picture = format_args!("{}x{} format {}", wanted.picture.0, wanted.picture.1, wanted.picture.2),
                 render = format_args!("{}x{}", wanted.render[0], wanted.render[1]),
                 ms = started.elapsed().as_millis() as u64,
-                "DLSS frame generation: pre-created asynchronously (LARP_DLSS_FG_PRECREATE=0 disables)"
+                "DLSS frame generation: pre-created asynchronously"
             );
             Some(Arc::new(Feature { of: Of::Ngx(ngx), made_for: wanted }))
         }
@@ -4644,7 +4625,6 @@ pub(crate) fn present_with_descs(
     let mut feature = p.feature.clone().filter(|f| feature_fits(f));
     if feature.is_none()
         && wanted.generator == Generator::Dlss
-        && precreate_enabled()
         && p.feature.is_none()
     {
         match poll_or_start_precreate(wanted) {
@@ -5484,7 +5464,7 @@ fn present_skodar(
     let active = count > 0 && inputs.is_some();
     let gap = active && inputs_gap();
     let reset = inputs.as_ref().is_some_and(|i| i.reset);
-    let view = if real_camera_wanted() && count > 0 {
+    let view = if count > 0 {
         inputs.as_ref().and_then(|i| i.camera.as_ref().and_then(|c| View::of(c, i)))
     } else {
         None
@@ -6507,7 +6487,7 @@ impl ForStreamline {
             && c.camera_aspect_ratio.is_finite()
             && c.camera_near > 0.0
             && c.camera_aspect_ratio > 0.0;
-        if !real_camera_wanted() || !cam_finite {
+        if !cam_finite {
             let aspect = self.render[0].max(1) as f32 / self.render[1].max(1) as f32;
             let to_clip = crate::skodar::projection(self.view.near, self.view.far, self.view.fov, aspect, self.depth_inverted);
             c.camera_view_to_clip = to_clip;
@@ -7593,14 +7573,8 @@ mod fg_mv_and_generation_tests {
     }
 
     #[test]
-    fn dlss_fg_precreate_env_and_state_machine() {
-        use super::{Generator, Made, PrecreateState, precreate_enabled_for};
-        assert!(precreate_enabled_for(None));
-        assert!(precreate_enabled_for(Some("1")));
-        assert!(!precreate_enabled_for(Some("0")));
-        assert!(!precreate_enabled_for(Some("off")));
-        assert!(!precreate_enabled_for(Some("false")));
-        assert!(!precreate_enabled_for(Some("no")));
+    fn dlss_fg_precreate_state_machine() {
+        use super::{Generator, Made, PrecreateState};
 
         let dlss = Made { generator: Generator::Dlss, picture: (1920, 1080, 24), render: [1280, 720], flags: 0 };
         let fsr = Made { generator: Generator::Fsr, picture: (1920, 1080, 24), render: [1280, 720], flags: 0 };

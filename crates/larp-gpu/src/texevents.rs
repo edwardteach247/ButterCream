@@ -2461,12 +2461,8 @@ fn read_late_inner(late: &Late, by_drain: bool, wait_if_reading: bool) -> bool {
     if by_drain {
         add(DEFERRED, 1);
     }
-    if cfg!(feature = "diagnostics") || filled_on() {
-        let before = late.hosted.read_for_copy(late.address, &late.shape, _missing);
-        if filled_on() {
-            filled_read(late, before);
-        }
-    }
+    let before = late.hosted.read_for_copy(late.address, &late.shape, _missing);
+    filled_read(late, before);
     if hash.is_some() || (cfg!(feature = "diagnostics") && _missing > 0) {
         with_registry(|r| {
             if let Some(e) = r.entries.get_mut(&late.address)
@@ -3295,9 +3291,7 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
             };
             if !read_ok {
                 add(UNREADABLE + reader as usize, 1);
-                if cfg!(feature = "diagnostics") || filled_on() {
-                    missing += (len as u64).saturating_sub(mapped_bytes(from as *const u8, len));
-                }
+                missing += (len as u64).saturating_sub(mapped_bytes(from as *const u8, len));
                 // The piecewise copy skips what is not there: zeros first,
                 // not the bytes of an earlier read of this thread's.
                 piece.fill(0);
@@ -3422,28 +3416,11 @@ fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     there
 }
 
-/// `LARP_FILLED_LEVELS` (on by default; `0`/`off`/`false` disables; ported from
-/// `57-larp-more-better af6892c`): a placed texture whose read found finer-mip
-/// pages uncommitted is shown from the first level whose bytes were all present
-/// ([`find`], [`shown_from`]); its staged SRVs are invalidated and bindless
-/// slots queued for remake when that level changes ([`filled_read`]), and its
-/// guest pages are re-checked every [`WATCH_FRAMES`] frames ([`filled_watch`]).
-fn filled_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !matches!(
-            std::env::var("LARP_FILLED_LEVELS").ok().as_deref().map(str::trim),
-            Some("0") | Some("off") | Some("OFF") | Some("false") | Some("FALSE")
-        );
-        tracing::info!(on, "textures: views start at the first level whose bytes are there (LARP_FILLED_LEVELS)");
-        on
-    })
-}
-
-fn shown_from(held: u32, present: u32, end: u32) -> u32 {
-    if filled_on() { shown_from_levels(held, present, end) } else { held }
-}
-
+/// A placed texture whose read found finer-mip pages uncommitted is shown from
+/// the first level whose bytes were all present ([`find`], [`shown_from_levels`]);
+/// its staged SRVs are invalidated and bindless slots queued for remake when that
+/// level changes ([`filled_read`]), and its guest pages are re-checked every
+/// [`WATCH_FRAMES`] frames ([`filled_watch`]).
 fn shown_from_levels(held: u32, present: u32, end: u32) -> u32 {
     if present > held && present < end { present } else { held }
 }
@@ -3558,7 +3535,7 @@ fn filled_read(late: &Late, before: u32) {
                 held,
                 first_with_bytes = now,
                 "textures: a read found levels without bytes; its views start at the first level with bytes \
-                 (LARP_FILLED_LEVELS; said at powers of two)"
+                 (said at powers of two)"
             );
         }
     } else if LACKING_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0
@@ -4056,9 +4033,9 @@ fn find(r: &Registry, view: &View) -> Found {
     };
     let is_virtual = e.hosted.is_virtual();
     let held = if let Some(vmin) = e.hosted.virtual_min_lod() {
-        vmin.max(shown_from(e.shape.held, e.hosted.present.load(Relaxed), e.shape.base + e.shape.levels))
+        vmin.max(shown_from_levels(e.shape.held, e.hosted.present.load(Relaxed), e.shape.base + e.shape.levels))
     } else {
-        shown_from(e.shape.held, e.hosted.present.load(Relaxed), e.shape.base + e.shape.levels)
+        shown_from_levels(e.shape.held, e.hosted.present.load(Relaxed), e.shape.base + e.shape.levels)
     };
     if held > 0 && !from_level(&mut words, e.shape.base, held, e.shape.levels) && (e.shape.held > 0 || is_virtual) {
         return Found { texture: Err(Miss::Other), miss: Some(NO_TEXTURE_OTHER), clamped };
@@ -4735,13 +4712,13 @@ pub(crate) fn hold_batch(items: &[BatchHoldInput<'_>], reverted: &[u64]) -> Vec<
                             Ok(mut words) => {
                                 let is_virtual = hosted.is_virtual();
                                 let held = if let Some(vmin) = hosted.virtual_min_lod() {
-                                    vmin.max(shown_from(
+                                    vmin.max(shown_from_levels(
                                         e.shape.held,
                                         hosted.present.load(Relaxed),
                                         e.shape.base + e.shape.levels,
                                     ))
                                 } else {
-                                    shown_from(
+                                    shown_from_levels(
                                         e.shape.held,
                                         hosted.present.load(Relaxed),
                                         e.shape.base + e.shape.levels,
@@ -6048,19 +6025,6 @@ mod partial_unmap_tests {
             r.recompute_title_envelope();
         }
     }
-}
-
-/// `LARP_WATER_CLEAR` (default ON; `0`/`off`/`false`/`no` disables; `37-legend f097f56`):
-/// initializes the 10 shallow-water Set A targets via one shared GPU zero upload.
-pub(crate) fn water_clear_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_WATER_CLEAR").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(on, "water set A: GPU zero-clear (LARP_WATER_CLEAR)");
-        on
-    })
 }
 
 static WATER_CLEARS_QUEUED: AtomicU64 = AtomicU64::new(0);
@@ -7370,9 +7334,7 @@ pub(crate) fn take() -> Option<Drained> {
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
-    if filled_on() {
-        filled_watch();
-    }
+    filled_watch();
     static DRAIN_SEQ: AtomicU64 = AtomicU64::new(1);
     let drain_id = loop {
         let id = DRAIN_SEQ.fetch_add(1, Relaxed);

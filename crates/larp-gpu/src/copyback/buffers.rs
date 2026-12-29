@@ -455,11 +455,7 @@ pub fn water_target(resource: usize, width: u32, height: u32) -> usize {
 // DelusionFix@1aa6a9f8 and DropItLikeItsHot@3cce948, GPL-3.0-or-later).
 /// Resolves exactly the ten stock shallow-water readback target addresses still owned by
 /// the water readback registry and queues one shared GPU zero-upload across all ten.
-/// Controlled by `LARP_WATER_CLEAR` (default ON; `0`/`off`/`false`/`no` opts out).
 pub fn clear_water_set(size: [u32; 2], pointers: [usize; 10]) -> Result<u64, &'static str> {
-    if !crate::texevents::water_clear_enabled() {
-        return Ok(0);
-    }
     let resources = {
         let map = kept();
         let mut resources = [0; 10];

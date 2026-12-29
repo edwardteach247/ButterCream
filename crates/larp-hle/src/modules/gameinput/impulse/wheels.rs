@@ -2,10 +2,9 @@
 //!
 //! Maps normalized left/right tire-slip telemetry plus brake/throttle demand
 //! to left/right Xbox impulse-trigger motor speeds (`0..=65535`). Disabled when
-//! `LARP_TRIGGER_RUMBLE=0` or `LARP_IMPULSE_WHEELS=0`. Automatically decays to
+//! `LARP_TRIGGER_RUMBLE=0`. Automatically decays to
 //! `(0, 0)` when telemetry goes stale or speed drops below [`MIN_SPEED_MPS`].
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -37,19 +36,6 @@ pub struct WheelTelemetry {
 }
 
 static STATE: std::sync::Mutex<Option<(WheelTelemetry, Instant)>> = std::sync::Mutex::new(None);
-
-/// Whether wheel-slip Xbox impulse synthesis is active (`LARP_IMPULSE_WHEELS`, default ON).
-pub fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_IMPULSE_WHEELS").map_or(true, |v| {
-            !matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "off" | "false" | "no"
-            )
-        })
-    })
-}
 
 /// Publishes a fresh wheel-slip sample (called from gameplay/vehicle hooks).
 #[allow(dead_code)]
@@ -101,11 +87,8 @@ pub fn compute(sample: WheelTelemetry) -> (u16, u16) {
     (lt, rt)
 }
 
-/// Returns the current wheel-slip impulse speeds, or `(0, 0)` when disabled or stale.
+/// Returns the current wheel-slip impulse speeds, or `(0, 0)` when stale.
 pub fn current_at(now: Instant) -> (u16, u16) {
-    if !enabled() {
-        return (0, 0);
-    }
     let sample = {
         let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let Some((s, at)) = *guard else {
@@ -205,9 +188,7 @@ mod tests {
             },
             t0,
         );
-        if enabled() {
-            assert_ne!(current_at(t0 + Duration::from_millis(50)), (0, 0));
-        }
+        assert_ne!(current_at(t0 + Duration::from_millis(50)), (0, 0));
         assert_eq!(current_at(t0 + STALE_AFTER + Duration::from_millis(1)), (0, 0));
         clear();
     }

@@ -305,15 +305,9 @@ static MADE_TARGETS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::n
 /// On retail 1.0.2.1 reads the exact ten stock water target CPU pointers from the two
 /// alternating banks and queues one shared GPU zero-upload via `buffers::clear_water_set`
 /// (`texevents::zero_water_set`). Falls back to clearing the last ten `MADE_TARGETS` on
-/// other builds. `LARP_WATER_CLEAR=0` disables.
+/// other builds.
 extern "system" fn targets_a_clear() -> u64 {
     let made = std::mem::take(&mut *MADE_TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
-    if std::env::var("LARP_WATER_CLEAR")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
-    {
-        tracing::info!("water set A: GPU clear disabled (LARP_WATER_CLEAR=0)");
-        return 0;
-    }
     let t = at();
     if let Some((water_size, water_pointers)) = t.water_set_a {
         // SAFETY: verified retail 1.0.2.1 globals read at the exact point of the stock memset calls.
@@ -325,7 +319,7 @@ extern "system" fn targets_a_clear() -> u64 {
         };
         match buffers::clear_water_set(size, pointers) {
             Ok(bytes) => {
-                tracing::info!(?size, bytes, "water set A: queued ten GPU clears (LARP_WATER_CLEAR)");
+                tracing::info!(?size, bytes, "water set A: queued ten GPU clears");
                 return 0;
             }
             Err(why) => {

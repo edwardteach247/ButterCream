@@ -79,45 +79,6 @@ pub(crate) fn ahead_unblock_enabled() -> bool {
     }
 }
 
-/// Fast `AtomicU8`-cached gate for `LARP_EXPLICIT_READBACK_RINGS`
-/// (`0=uninit, 1=off, 2=on`; default ON, `0`/`false`/`off`/`no` disables).
-/// Burn-in kill-switch for `FN2-MEM.6` promotion of recurring non-`owned`
-/// GPU->CPU feedback buffers onto explicit fence-tagged `D3D12_HEAP_TYPE_READBACK`
-/// rings (when OFF, those buffers fall back to legacy `defer_gpu_write` CPU
-/// snapshot diffing).
-static EXPLICIT_RINGS_CACHE: AtomicU8 = AtomicU8::new(0);
-
-fn parse_explicit_rings(val: Option<&str>) -> bool {
-    !val.is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
-    })
-}
-
-#[cold]
-#[inline(never)]
-fn init_explicit_rings_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    let on = *ON.get_or_init(|| {
-        let on = parse_explicit_rings(std::env::var("LARP_EXPLICIT_READBACK_RINGS").ok().as_deref());
-        tracing::info!(
-            on,
-            "copyback: explicit fence-tagged READBACK ring promotion (LARP_EXPLICIT_READBACK_RINGS)"
-        );
-        on
-    });
-    EXPLICIT_RINGS_CACHE.store(if on { 2 } else { 1 }, Ordering::Release);
-    on
-}
-
-#[inline(always)]
-pub(crate) fn explicit_rings_enabled() -> bool {
-    match EXPLICIT_RINGS_CACHE.load(Relaxed) {
-        2 => true,
-        1 => false,
-        _ => init_explicit_rings_enabled(),
-    }
-}
-
 /// Fast `OnceLock<bool>`-cached opt-in gate for `LARP_READBACK_VERIFY=1`
 /// (default `false` in release builds so full-buffer CPU `fast_hash256`
 /// conflict/verification scans execute `0` times in production).
@@ -691,9 +652,6 @@ fn should_promote_candidate(
 /// its declared range. Returns `true` when the caller should route this write
 /// through `list.note_readback` instead of `list.defer_gpu_write`.
 pub(crate) fn try_promote_ring_write(shadow: &Arc<Shadow>, write_len: usize) -> bool {
-    if !explicit_rings_enabled() {
-        return false;
-    }
     let (start_u64, len_u64) = shadow.span();
     let (start, len) = (start_u64 as usize, len_u64 as usize);
     if len == 0 || len > PROMOTE_MAX_BYTES || write_len == 0 {
@@ -1927,16 +1885,8 @@ mod fast_hash_tests {
     }
 
     #[test]
-    fn explicit_rings_kill_switch_and_promotion_predicate() {
-        use super::{PROMOTE_AFTER_WRITES, PROMOTE_MAX_BYTES, parse_explicit_rings, should_promote_candidate};
-        // Kill-switch default ON; falsy values fall back to legacy diffing.
-        assert!(parse_explicit_rings(None));
-        assert!(parse_explicit_rings(Some("1")));
-        assert!(parse_explicit_rings(Some("true")));
-        assert!(!parse_explicit_rings(Some("0")));
-        assert!(!parse_explicit_rings(Some("false")));
-        assert!(!parse_explicit_rings(Some(" OFF ")));
-        assert!(!parse_explicit_rings(Some("no")));
+    fn explicit_rings_promotion_predicate() {
+        use super::{PROMOTE_AFTER_WRITES, PROMOTE_MAX_BYTES, should_promote_candidate};
 
         // Deterministic first-write promotion: write 0 stays unpromoted; write 1 promotes.
         assert_eq!(PROMOTE_AFTER_WRITES, 1);

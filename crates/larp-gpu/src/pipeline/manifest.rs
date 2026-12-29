@@ -1002,7 +1002,6 @@ mod tests {
         assert!(!affects_blobs(OsStr::new("LARP_PERF_OVERLAY")));
         assert!(!affects_blobs(OsStr::new("LARP_OVERLAY_THEME")));
         assert!(!affects_blobs(OsStr::new("LARP_LOOSE_WINDOW_KB")));
-        assert!(!affects_blobs(OsStr::new("LARP_PROACTIVE_WAKE")));
         assert!(!affects_blobs(OsStr::new("LARP_GPU_DETILE")));
         assert!(affects_blobs(OsStr::new("LARP_GLOBAL_ROOT_SIG")));
         assert!(affects_blobs(OsStr::new("LARP_DISTANT_RT_SHADOWS")));
@@ -1018,7 +1017,6 @@ mod tests {
             "LARP_S3_FAST_CLEAR",
             "LARP_LIST_TYPE_GUARD",
             "LARP_COPY_FIRST_FEED",
-            "LARP_WATER_CLEAR",
             "LARP_RT_REHYDRATE_COMPACT",
             "LARP_RT_OMM",
             "LARP_RT_MEGAKERNEL",
@@ -1051,8 +1049,6 @@ mod tests {
             "LARP_VIEW_FINISH_GUARD",
             "LARP_INSTANCE_LIST_GUARD",
             "LARP_MOUSE_TURN_FREE",
-            "LARP_LOADED_DETILE",
-            "LARP_FILLED_LEVELS",
             "LARP_DSTORAGE_STORE_ZLIB",
             "LARP_DSTORAGE_ZLIB_CAP_MB",
             "LARP_DSTORAGE_TAIL_SMT",

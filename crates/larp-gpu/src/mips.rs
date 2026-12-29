@@ -5023,8 +5023,8 @@ fn kept_soft_floor(limit: u64, over_budget: bool) -> u64 {
 /// F10 Texture Cache Cap takes precedence).
 ///
 /// When unset:
-/// - Tight / 1440p VRAM (`headroom <= 2 GiB` on 10–12 GB GPUs, or `<= 1 GiB` on other
-///   tiers, or post-burst `settling`): holds the conservative VRAM-tiered floor
+/// - Tight / 1440p VRAM (`headroom <= 2 GiB` on 10–12 GB GPUs, `<= 512 MiB` on <9 GB GPUs,
+///   or `<= 1 GiB` on >=16 GB GPUs, or post-burst `settling`): holds the conservative VRAM-tiered floor
 ///   (`192..320 MiB` on 10–12 GB, `128..512 MiB` on <9 GB, `target / 24` up to `1 GiB`
 ///   on >=16 GB) so light 1440p scenes never mint extra fragmented 32 MiB D3D12MA blocks
 ///   that remain pinned when later dense scenes push VRAM toward the WDDM cliff.
@@ -5144,6 +5144,8 @@ fn kept_limit_with_ram(
         };
         let min_headroom = if target >= MID_VRAM_TARGET && target < HIGH_VRAM_TARGET {
             2 << 30
+        } else if target < MID_VRAM_TARGET {
+            512 << 20
         } else {
             1 << 30
         };
@@ -5266,6 +5268,16 @@ mod kept_cap_tests {
         assert_eq!(kept_limit(10 << 30, 5 << 30, false, None), 640 << 20);
         // Post-burst settling holds the tight floor even with headroom.
         assert_eq!(kept_limit(10 << 30, 5 << 30, true, None), 320 << 20);
+        // 8 GB GPU (`target = 6.4 GiB`, `headroom = 700 MiB`, `!settling`): expands above `base`
+        // (`target / 24`) instead of collapsing to the tight floor, while `settling` and
+        // `headroom = 400 MiB` (`<= 512 MiB`) still fall back to `base`.
+        let t8 = 6554u64 << 20;
+        let base8 = t8 / 24;
+        let expanded8 = kept_limit(t8, t8 - (700 << 20), false, None);
+        assert_eq!(expanded8, base8 + ((188 << 20) / 3));
+        assert!(expanded8 > base8 && expanded8 <= (512 << 20));
+        assert_eq!(kept_limit(t8, t8 - (700 << 20), true, None), base8);
+        assert_eq!(kept_limit(t8, t8 - (400 << 20), false, None), base8);
         // Explicit user/F10 cap overrides everything.
         assert_eq!(kept_limit(13 << 30, 0, false, Some(u64::MAX)), u64::MAX);
         assert_eq!(kept_limit(7680 << 20, 0, false, Some(0)), 0);
@@ -7524,10 +7536,6 @@ thread_local! {
 pub(crate) static VIEWS_BEFORE_COPY: AtomicU64 = AtomicU64::new(0);
 pub(crate) static UNLANDED_VIEWS: AtomicU64 = AtomicU64::new(0);
 
-fn inline_loaded_detile(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("inline"))
-}
-
 pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let _zone = larp_tracy::zone!("mips: a loaded texture handed out");
     add(LOADED_HANDED, 1);
@@ -7588,19 +7596,12 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let mut ops = Vec::new();
     match (&shape, &hosted) {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
-            static INLINE_DETILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let inline = *INLINE_DETILE.get_or_init(|| {
-                inline_loaded_detile(std::env::var("LARP_LOADED_DETILE").ok().as_deref())
-            });
-            if !inline {
-                if ahead_allowed_under(crate::commit_pressure::current()) {
-                    // Pre-create the placed host texture asynchronously on `larp-textures`
-                    // in parallel with CPU detiling so `Host::mips_send` finds it ready.
-                    // (ButterCream already detiles loaded handles synchronously inline here.)
-                    crate::texevents::prewarm_texture(hosted.clone());
-                } else {
-                    AHEAD_SKIPS.record_enqueue_critical();
-                }
+            if ahead_allowed_under(crate::commit_pressure::current()) {
+                // Pre-create the placed host texture asynchronously on `larp-textures`
+                // in parallel with CPU detiling so `Host::mips_send` finds it ready.
+                crate::texevents::prewarm_texture(hosted.clone());
+            } else {
+                AHEAD_SKIPS.record_enqueue_critical();
             }
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false, None);
@@ -8975,15 +8976,6 @@ mod paced_tests {
         // SAFETY: the two footprints occupy bytes 1..9 and 10..15 in mapped.
         let image = unsafe { super::tight(mapped.as_ptr(), &parts, 2, 2) };
         assert_eq!(image, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
-    }
-
-    #[test]
-    fn loaded_detile_parser_defaults_to_worker() {
-        for value in [None, Some("worker"), Some(""), Some("unknown")] {
-            assert!(!super::inline_loaded_detile(value));
-        }
-        assert!(super::inline_loaded_detile(Some("inline")));
-        assert!(super::inline_loaded_detile(Some(" InLiNe ")));
     }
 
     #[test]

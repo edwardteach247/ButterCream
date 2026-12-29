@@ -1083,17 +1083,12 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     if let Err(e) = unsafe { callhook::hook_entry_int(base + CREATE_POOL, &CREATE_POOL_BYTES[..5], on_create_pool) } {
         tracing::warn!("job pool scaling: failed to hook Job_CreatePoolN ({e}); keeping stock pool sizes");
     }
-    // Stage 3.4: Proactive worker wake (`LARP_PROACTIVE_WAKE`, default ON when waking
-    // and `LARP_JOIN_WAKE_PENDING` is off): retail `Job_PoolSignalPending` (`+0x4da4200`)
+    // Stage 3.4: Proactive worker wake (default ON when waking and
+    // `LARP_JOIN_WAKE_PENDING` is off): retail `Job_PoolSignalPending` (`+0x4da4200`)
     // computes `ask = (pending + 15) >> 4`. When `LARP_JOIN_WAKE_PENDING=1`, keep the
     // retail divisor so `joinpending`'s exact `16 * want` scaling matches unmodified bytes.
     let pending_ready = want_pending;
-    let proactive = m.wakes()
-        && !pending_ready
-        && !matches!(
-            std::env::var("LARP_PROACTIVE_WAKE").ok().as_deref().map(str::trim),
-            Some("0" | "off" | "false" | "no")
-        );
+    let proactive = m.wakes() && !pending_ready;
     let proactive_ok = if proactive {
         const OLD_DIV16: [u8; 6] = [0x83, 0xC6, 0x0F, 0xC1, 0xEE, 0x04]; // add esi, 15; shr esi, 4
         const NEW_DIV2: [u8; 6] = [0x83, 0xC6, 0x01, 0xC1, 0xEE, 0x01]; // add esi, 1; shr esi, 1

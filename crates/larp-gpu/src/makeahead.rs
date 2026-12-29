@@ -1,7 +1,7 @@
 // Contains work from KittyGasm-Mogasmic v0.0.6 (`000e2bd`, hawttawtyprincess), GPL-3.0-or-later.
 
 //! Asynchronous load-time host creation of the title's render targets, depth textures,
-//! and UAV textures (`LARP_MAKEAHEAD`, default ON; `=0` disables; `NS3-3.2`).
+//! and UAV textures (`NS3-3.2`).
 //!
 //! The title creates ~540 non-pooled RT/DSV/UAV textures during load and touches them
 //! all on the world's first frame, causing 500+ ms first-frame allocation hitches
@@ -17,7 +17,7 @@
 //! Zero raw unregistered RVAs.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 use crate::object::This;
@@ -34,39 +34,6 @@ static WORK: Condvar = Condvar::new();
 static MAKEAHEAD_PRECREATED: AtomicU64 = AtomicU64::new(0);
 /// Stage 0 counter: queued textures deferred to first use due to VRAM headroom.
 static MAKEAHEAD_SKIPPED_LOW_ROOM: AtomicU64 = AtomicU64::new(0);
-
-#[inline]
-fn parse_makeahead_env(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-    })
-}
-
-/// Burn-in kill-switch (`LARP_MAKEAHEAD`, default ON; `0|off|false|no` disables).
-#[inline(always)]
-pub(crate) fn enabled() -> bool {
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    let s = STATE.load(Relaxed);
-    if s != 0 {
-        return s == 2;
-    }
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        let on = *ON.get_or_init(|| {
-            let on = parse_makeahead_env(std::env::var("LARP_MAKEAHEAD").ok().as_deref());
-            tracing::info!(
-                on,
-                "makeahead: async load-time RT/DSV/UAV host pre-creation (LARP_MAKEAHEAD, NS3-3.2)"
-            );
-            on
-        });
-        STATE.store(if on { 2 } else { 1 }, Relaxed);
-        on
-    }
-    init()
-}
 
 /// Stage 0 counter: total host copies pre-created ahead of first use.
 #[inline]
@@ -105,7 +72,6 @@ fn room(figures: Option<(u64, u64)>) -> bool {
 /// disabled or under tests.
 pub(crate) fn created(this: This, flags: u32, address: usize) {
     if this.is_null()
-        || !enabled()
         || !crate::poolheap::has_laid_out()
         || !wanted(flags, crate::regions::pool_range_of(address).is_some())
         || !worker()
@@ -206,13 +172,6 @@ mod tests {
         assert!(room(Some((4 * gb, 6 * gb))));
         assert!(!room(Some((5 * gb, 6 * gb))));
         assert!(!room(Some((u64::MAX - 1, u64::MAX))));
-
-        assert!(parse_makeahead_env(None));
-        assert!(parse_makeahead_env(Some("1")));
-        assert!(!parse_makeahead_env(Some("0")));
-        assert!(!parse_makeahead_env(Some("off")));
-        assert!(!parse_makeahead_env(Some("false")));
-        assert!(!parse_makeahead_env(Some("no")));
     }
 
     #[test]

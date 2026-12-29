@@ -4882,21 +4882,6 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
-/// Parses `LARP_DESCRIPTOR_PARK`: only `0` (trimmed) disables reader parking
-/// and keeps spin-only waiting; unset or any other value keeps parking ON.
-fn descriptor_park_setting(value: Option<&str>) -> bool {
-    !matches!(value.map(str::trim), Some("0"))
-}
-
-/// Whether contending readers in [`read_record`] park in `WaitOnAddress` after
-/// 32 spins (default ON; `LARP_DESCRIPTOR_PARK=0` disables).
-fn descriptor_park_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        descriptor_park_setting(std::env::var("LARP_DESCRIPTOR_PARK").ok().as_deref())
-    })
-}
-
 /// Parks a contending reader in `WaitOnAddress` until the stripe word changes
 /// (or 1 ms safety timeout). Registers `STRIPE_PARKED` only against the exact
 /// observed state so a writer finishing beforehand cancels parking without
@@ -4972,12 +4957,10 @@ fn read_record_slow<const N: usize>(handle: u64, stripe: &std::sync::atomic::Ato
                 return words;
             }
         } else if spins >= 32 {
-            if descriptor_park_enabled() {
-                #[cfg(test)]
-                park(stripe, before);
-                #[cfg(not(test))]
-                wait_for_writer(stripe, before);
-            }
+            #[cfg(test)]
+            park(stripe, before);
+            #[cfg(not(test))]
+            wait_for_writer(stripe, before);
             spins = 0;
         }
         spins += 1;
@@ -8037,15 +8020,6 @@ mod null_view_tests {
             assert!(!std::ptr::eq(stripe(base), stripe(base + step)));
         }
         assert!(std::ptr::eq(stripe(base), stripe(base + 16)));
-    }
-
-    #[test]
-    fn descriptor_park_kill_switch_parses_zero_and_defaults_on() {
-        assert!(descriptor_park_setting(None));
-        assert!(descriptor_park_setting(Some("")));
-        assert!(descriptor_park_setting(Some("1")));
-        assert!(!descriptor_park_setting(Some("0")));
-        assert!(!descriptor_park_setting(Some(" 0 ")));
     }
 
     #[test]
