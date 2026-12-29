@@ -1662,6 +1662,144 @@ pub(crate) fn prefer_background_ideal_core(worker_idx: usize) {
 
 /// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
 const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+/// Standard x86-64 IEEE-754 MXCSR control bits (exceptions masked, round-to-nearest-even, FTZ/DAZ clear).
+const MXCSR_IEEE_CTRL: u32 = 0x1f80;
+/// MXCSR sticky exception status bits (`IE..PE`, preserved when resetting control bits).
+const MXCSR_STATUS_MASK: u32 = 0x003f;
+/// x87 FPU control word matching console/x86-64 reset state: exceptions masked (`0x003f`),
+/// reserved bit 6 (`0x0040`), 64-bit extended precision (`PC = 0b11`, `0x0300`),
+/// round-to-nearest-even (`RC = 0b00`).
+const X87_CONSOLE_CW: u16 = 0x037f;
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn read_mxcsr() -> u32 {
+    let mut csr = 0u32;
+    // SAFETY: reads this thread's SSE MXCSR register into a stack local.
+    unsafe {
+        std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack, preserves_flags));
+    }
+    csr
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn write_mxcsr(csr: u32) {
+    // SAFETY: writes this thread's SSE MXCSR register from a valid stack local.
+    unsafe {
+        std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack, preserves_flags));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn read_x87_cw() -> u16 {
+    let mut cw = 0u16;
+    // SAFETY: `fnstcw` (no-wait) stores this thread's x87 control word without faulting.
+    unsafe {
+        std::arch::asm!("fnstcw word ptr [{}]", in(reg) &raw mut cw, options(nostack, preserves_flags));
+    }
+    cw
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn write_x87_cw(cw: u16) {
+    // SAFETY: `fldcw` loads this thread's x87 control word from a valid 16-bit local.
+    unsafe {
+        std::arch::asm!("fldcw word ptr [{}]", in(reg) &raw const cw, options(nostack, preserves_flags));
+    }
+}
+
+/// RAII guard that isolates host Rust callbacks from guest MXCSR/x87 state.
+///
+/// [`HostFloatGuard::enter`] switches to standard IEEE-754 control bits
+/// (FTZ/DAZ cleared, round-to-nearest-even, exceptions masked, x87 control word
+/// `0x037f`) and restores the caller's exact saved MXCSR and x87 control word
+/// on drop (including during unwinding). [`HostFloatGuard::save`] snapshots and
+/// restores without changing the current registers.
+pub struct HostFloatGuard {
+    prev_mxcsr: u32,
+    prev_x87_cw: u16,
+    restore_mxcsr: bool,
+    restore_x87: bool,
+}
+
+impl HostFloatGuard {
+    /// Saves current MXCSR and x87 control word, then applies standard IEEE-754
+    /// host control state until dropped.
+    #[inline]
+    pub fn enter() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let prev_mxcsr = read_mxcsr();
+            let prev_x87_cw = read_x87_cw();
+            let want_mxcsr = (prev_mxcsr & MXCSR_STATUS_MASK) | MXCSR_IEEE_CTRL;
+            let restore_mxcsr = prev_mxcsr != want_mxcsr;
+            if restore_mxcsr {
+                write_mxcsr(want_mxcsr);
+            }
+            let restore_x87 = prev_x87_cw != X87_CONSOLE_CW;
+            if restore_x87 {
+                write_x87_cw(X87_CONSOLE_CW);
+            }
+            Self {
+                prev_mxcsr,
+                prev_x87_cw,
+                restore_mxcsr,
+                restore_x87,
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Self {
+                prev_mxcsr: 0,
+                prev_x87_cw: 0,
+                restore_mxcsr: false,
+                restore_x87: false,
+            }
+        }
+    }
+
+    /// Snapshots current MXCSR and x87 control word without modifying them,
+    /// restoring the snapshot when dropped.
+    #[inline]
+    pub fn save() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            Self {
+                prev_mxcsr: read_mxcsr(),
+                prev_x87_cw: read_x87_cw(),
+                restore_mxcsr: true,
+                restore_x87: true,
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Self {
+                prev_mxcsr: 0,
+                prev_x87_cw: 0,
+                restore_mxcsr: false,
+                restore_x87: false,
+            }
+        }
+    }
+}
+
+impl Drop for HostFloatGuard {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if self.restore_mxcsr && read_mxcsr() != self.prev_mxcsr {
+                write_mxcsr(self.prev_mxcsr);
+            }
+            if self.restore_x87 && read_x87_cw() != self.prev_x87_cw {
+                write_x87_cw(self.prev_x87_cw);
+            }
+        }
+    }
+}
 
 /// Whether title threads get [`FTZ_DAZ`]: on unless `LARP_DENORMALS=keep`.
 fn flush_denormals() -> bool {
@@ -1670,27 +1808,28 @@ fn flush_denormals() -> bool {
         let keep = std::env::var("LARP_DENORMALS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep"));
         tracing::info!(
             flush = !keep,
-            "title threads: denormal floats flushed to zero as on the console (LARP_DENORMALS=keep turns it off)"
+            x87_cw = format_args!("{X87_CONSOLE_CW:#06x}"),
+            "title threads: denormal floats flushed to zero and x87 control word set as on the console (LARP_DENORMALS=keep turns it off)"
         );
         !keep
     })
 }
 
-/// Sets flush-to-zero and denormals-are-zero on the calling thread, as the
-/// console runs title code (prevents 20-30 min denormal CPU creep / audio crackle).
+/// Sets flush-to-zero / denormals-are-zero (MXCSR `0x8040`) and x87 control word
+/// `0x037f` on the calling thread, as the console runs title code (prevents
+/// 20-30 min denormal CPU creep / audio crackle and x87 precision/mask drift).
 pub fn console_float_mode() {
     if !flush_denormals() {
         return;
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let mut csr = 0u32;
-        // SAFETY: reads and writes this thread's SSE control word; only the
-        // two denormal bits change.
-        unsafe {
-            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
-            csr |= FTZ_DAZ;
-            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+        let csr = read_mxcsr();
+        if (csr & FTZ_DAZ) != FTZ_DAZ {
+            write_mxcsr(csr | FTZ_DAZ);
+        }
+        if read_x87_cw() != X87_CONSOLE_CW {
+            write_x87_cw(X87_CONSOLE_CW);
         }
     }
 }
@@ -2208,25 +2347,79 @@ pub extern "system" fn CreateThread(
     thread
 }
 
+/// Logical-processor threshold below which wrapped console core indices float
+/// across all available logical CPUs instead of colliding on an overloaded host core.
+const LOW_LP_UNWRAP_THRESHOLD: u32 = 13;
+
+/// Returns `true` when `console_mask` requests a console processor index
+/// `>= own_cpus` on a host with fewer than 13 logical processors (`<= 12T`).
+///
+/// Hosts with `own_cpus >= 13` (including all `16T+` CPUs) are unaffected.
+const fn wraps_on_low_lp(console_mask: u64, own_cpus: u32) -> bool {
+    if own_cpus == 0
+        || own_cpus >= LOW_LP_UNWRAP_THRESHOLD
+        || console_mask == 0
+        || (console_mask >> CONSOLE_PROCESSORS) != 0
+    {
+        return false;
+    }
+    console_mask >= (1u64 << own_cpus)
+}
+
+/// Returns `(process_allowed_mask, own_cpu_count)` cached once per process.
+/// On multi-group hosts (`>= 65` LPs), reports `own_cpu_count >= 65` so `< 13`-LP
+/// unwrapping never fires.
+fn process_allowed_info() -> (usize, u32) {
+    static INFO: OnceLock<(usize, u32)> = OnceLock::new();
+    *INFO.get_or_init(|| {
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        let mask = if get(process, &mut allowed, &mut system) != 0 && allowed != 0 {
+            allowed
+        } else {
+            0
+        };
+        let multi_group = classed_cores_grouped()
+            .is_ok_and(|g| g.iter().any(|&(_, gm)| gm.group != 0));
+        let own_cpus = if multi_group {
+            let n = classed_cores_grouped()
+                .map(|g| g.iter().map(|&(_, gm)| gm.mask.count_ones()).sum::<u32>())
+                .unwrap_or(65);
+            n.max(LOW_LP_UNWRAP_THRESHOLD)
+        } else if mask != 0 {
+            mask.count_ones()
+        } else {
+            std::thread::available_parallelism().map_or(16, |n| n.get() as u32)
+        };
+        (mask, own_cpus)
+    })
+}
+
+/// Resolves an affinity mask for `SetThreadAffinityMask` outside `Mode::Fast`:
+/// on `< 13`-LP hosts, any console mask wrapping `>= own_cpus` floats across
+/// `allowed_mask` (all available logical CPUs) instead of pinning two heavy
+/// console threads onto the same host core.
+const fn resolve_low_lp_affinity(requested_mask: usize, own_cpus: u32, allowed_mask: usize) -> usize {
+    if allowed_mask != 0 && wraps_on_low_lp(requested_mask as u64, own_cpus) {
+        allowed_mask
+    } else {
+        requested_mask
+    }
+}
+
 /// A title image's mask for a thread: in [`Mode::Fast`] not passed on even on
 /// uniform single-CCD hosts so Xbox single-core pinning masks cannot stack hot
-/// threads onto the same host core; in the other modes the host's call as it is.
+/// threads onto the same host core; in [`Mode::Title`], wrapped console core
+/// masks on `< 13`-LP hosts float across all available logical CPUs; in
+/// [`Mode::Free`], passed through as asked.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
-    static PROCESS_ALLOWED: OnceLock<usize> = OnceLock::new();
-    if mode() == Mode::Fast {
-        let effective = bound_to().unwrap_or_else(|| {
-            *PROCESS_ALLOWED.get_or_init(|| {
-                let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
-                let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
-                let (mut allowed, mut system) = (0usize, 0usize);
-                if get(process, &mut allowed, &mut system) != 0 && allowed != 0 {
-                    allowed
-                } else {
-                    mask.max(1)
-                }
-            })
-        });
+    static SAID_LOW_LP: std::sync::Once = std::sync::Once::new();
+    let mode = mode();
+    let (allowed, own_cpus) = process_allowed_info();
+    if mode == Mode::Fast {
+        let effective = bound_to().unwrap_or(if allowed != 0 { allowed } else { mask.max(1) });
         SAID.call_once(|| {
             tracing::debug!(
                 asked = listed(mask as u64),
@@ -2236,7 +2429,23 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
         });
         effective
     } else {
-        host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask)
+        let target = if mode == Mode::Title {
+            let resolved = resolve_low_lp_affinity(mask, own_cpus, allowed);
+            if resolved != mask {
+                SAID_LOW_LP.call_once(|| {
+                    tracing::info!(
+                        asked = listed(mask as u64),
+                        own_cpus,
+                        effective = listed(resolved as u64),
+                        "thread placement: wrapped console core mask on <13-LP host floated across all available logical CPUs"
+                    );
+                });
+            }
+            resolved
+        } else {
+            mask
+        };
+        host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, target)
     }
 }
 
@@ -2311,14 +2520,32 @@ fn placed_from_cores(mask: u64, cores: &[GroupMask; CONSOLE_PROCESSORS]) -> Plac
     }
 }
 
+fn placed_with_lp_count(
+    mask: u64,
+    own_cpus: u32,
+    cores: Option<&[GroupMask; CONSOLE_PROCESSORS]>,
+) -> Placed {
+    if mask == 0 || mask >> CONSOLE_PROCESSORS != 0 {
+        return Placed::AsItIs;
+    }
+    if wraps_on_low_lp(mask, own_cpus) {
+        return Placed::Dropped;
+    }
+    match cores {
+        Some(cores) => placed_from_cores(mask, cores),
+        None => Placed::Dropped,
+    }
+}
+
 fn placed(mask: u64) -> Placed {
     if mask == 0 || mask >> CONSOLE_PROCESSORS != 0 {
         return Placed::AsItIs;
     }
-    match cores() {
-        Ok(cores) => placed_from_cores(mask, cores),
-        Err(_) => Placed::Dropped,
+    let (_, own_cpus) = process_allowed_info();
+    if wraps_on_low_lp(mask, own_cpus) {
+        return Placed::Dropped;
     }
+    placed_with_lp_count(mask, own_cpus, cores().as_ref().ok())
 }
 
 /// Says each mask of console processors the title places threads with once,
@@ -3313,5 +3540,110 @@ mod tests {
         let n = encode_thread_name_utf16(&s, &mut buf);
         assert_eq!(n, 62);
         assert_eq!(buf[62], 0);
+    }
+
+    #[test]
+    fn low_lp_wrapped_console_masks_float_while_16t_stays_pinned() {
+        use super::{
+            GroupMask, Placed, placed_with_lp_count, resolve_low_lp_affinity, wraps_on_low_lp,
+        };
+
+        let host_14: [GroupMask; CONSOLE_PROCESSORS] =
+            std::array::from_fn(|k| GroupMask { group: 0, mask: 3u64 << (k * 2) });
+
+        // 4C/8T (8 LPs): core 8..=13 wrap -> float across all 8 LPs (0xFF); core 7 stays mapped.
+        assert!(wraps_on_low_lp(1 << 8, 8));
+        assert!(wraps_on_low_lp(0x1F00, 8));
+        assert!(!wraps_on_low_lp(1 << 7, 8));
+        assert_eq!(resolve_low_lp_affinity(1 << 8, 8, 0xFF), 0xFF);
+        assert_eq!(resolve_low_lp_affinity(1 << 7, 8, 0xFF), 1 << 7);
+        assert!(matches!(placed_with_lp_count(1 << 8, 8, Some(&host_14)), Placed::Dropped));
+        assert!(matches!(placed_with_lp_count(1 << 7, 8, Some(&host_14)), Placed::Host(_)));
+
+        // 5C/10T (10 LPs): core 10 wraps -> float across 0x03FF.
+        assert!(wraps_on_low_lp(1 << 10, 10));
+        assert!(!wraps_on_low_lp(1 << 9, 10));
+        assert_eq!(resolve_low_lp_affinity(1 << 10, 10, 0x03FF), 0x03FF);
+
+        // 6C/12T (12 LPs): recording mask 0x1F00 includes core 12 -> float across 0x0FFF; core 11 stays.
+        assert!(wraps_on_low_lp(1 << 12, 12));
+        assert!(wraps_on_low_lp(0x1F00, 12));
+        assert!(!wraps_on_low_lp(1 << 11, 12));
+        assert_eq!(resolve_low_lp_affinity(0x1F00, 12, 0x0FFF), 0x0FFF);
+        assert_eq!(resolve_low_lp_affinity(1 << 11, 12, 0x0FFF), 1 << 11);
+        assert!(matches!(placed_with_lp_count(0x1F00, 12, Some(&host_14)), Placed::Dropped));
+        assert!(matches!(placed_with_lp_count(1 << 11, 12, Some(&host_14)), Placed::Host(_)));
+
+        // 13T+ and 16T+: zero effect on wrapped mask check or placement.
+        for lps in [13u32, 16, 32] {
+            let allowed = if lps >= 32 { 0xFFFF_FFFF } else { (1usize << lps) - 1 };
+            assert!(!wraps_on_low_lp(1 << 12, lps));
+            assert!(!wraps_on_low_lp(1 << 13, lps));
+            assert!(!wraps_on_low_lp(0x1F00, lps));
+            assert_eq!(resolve_low_lp_affinity(0x1F00, lps, allowed), 0x1F00);
+            assert!(matches!(
+                placed_with_lp_count(0x1F00, lps, Some(&host_14)),
+                Placed::Host(GroupMask { group: 0, mask: 0x3FF_0000 })
+            ));
+        }
+
+        // Zero / "all host CPUs" masks (> 14 bits) pass through untouched.
+        assert!(!wraps_on_low_lp(0, 8));
+        assert!(!wraps_on_low_lp(1 << CONSOLE_PROCESSORS, 8));
+        assert!(matches!(placed_with_lp_count(0, 8, Some(&host_14)), Placed::AsItIs));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x87_and_mxcsr_console_mode_and_host_float_guard_save_restore() {
+        use super::{
+            FTZ_DAZ, HostFloatGuard, MXCSR_IEEE_CTRL, X87_CONSOLE_CW, console_float_mode,
+            read_mxcsr, read_x87_cw, write_mxcsr, write_x87_cw,
+        };
+
+        let orig_mxcsr = read_mxcsr();
+        let orig_x87 = read_x87_cw();
+        struct Restore(u32, u16);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                write_mxcsr(self.0);
+                write_x87_cw(self.1);
+            }
+        }
+        let _restore = Restore(orig_mxcsr, orig_x87);
+
+        // Start from non-default x87 (53-bit precision, RC=toward-zero: 0x0e7f) and cleared FTZ/DAZ.
+        write_mxcsr(MXCSR_IEEE_CTRL);
+        write_x87_cw(0x0e7f);
+        console_float_mode();
+        assert_eq!(read_mxcsr() & FTZ_DAZ, FTZ_DAZ);
+        assert_eq!(read_x87_cw(), X87_CONSOLE_CW);
+
+        // `enter()` switches to standard IEEE-754 host state (FTZ/DAZ cleared, x87 0x037f)
+        // and restores exact guest MXCSR + x87 CW on drop (including across unwind).
+        write_mxcsr(MXCSR_IEEE_CTRL | FTZ_DAZ);
+        write_x87_cw(0x027f);
+        let unwind = std::panic::catch_unwind(|| {
+            let _guard = HostFloatGuard::enter();
+            assert_eq!(read_mxcsr() & FTZ_DAZ, 0);
+            assert_eq!(read_x87_cw(), X87_CONSOLE_CW);
+            // Mutate inside callback; Drop must still restore caller's exact state.
+            write_x87_cw(0x0f7f);
+            panic!("unwind check");
+        });
+        assert!(unwind.is_err());
+        assert_eq!(read_mxcsr() & FTZ_DAZ, FTZ_DAZ);
+        assert_eq!(read_x87_cw(), 0x027f);
+
+        // `save()` snapshots without modifying and restores on drop.
+        write_x87_cw(0x0e7f);
+        {
+            let _guard = HostFloatGuard::save();
+            assert_eq!(read_x87_cw(), 0x0e7f);
+            write_x87_cw(X87_CONSOLE_CW);
+            write_mxcsr(MXCSR_IEEE_CTRL);
+        }
+        assert_eq!(read_x87_cw(), 0x0e7f);
+        assert_eq!(read_mxcsr() & FTZ_DAZ, FTZ_DAZ);
     }
 }

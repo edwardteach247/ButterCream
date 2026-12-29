@@ -19,7 +19,19 @@ extern "system" fn create_device(
 ) -> HRESULT {
     larp_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     larp_gpu::on_failure(host_gpu_failed);
-    device::create(adapter, parameters, iid, out)
+    let hr = device::create(adapter, parameters, iid, out);
+    // Clean-room RX 6000 workaround: hold `(8 GiB + 16 MiB)..128 GiB` strictly
+    // across AMD D3D12 device initialization so oversized driver VA reservations
+    // land above 128 GiB instead of crowding out the title's 24 GiB VA range.
+    if hr == 0 && larp_gpu::primary_adapter_is_amd() {
+        static HIGH_VA_INIT_DONE: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !HIGH_VA_INIT_DONE.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let _high_va_guard = super::xmem::HighVaInitGuard::reserve_if_amd(true);
+            let _ = larp_gpu::warm_host_for_init();
+        }
+    }
+    hr
 }
 
 const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;

@@ -2060,6 +2060,10 @@ struct Presenting {
     failures: u32,
     /// Consecutive title frames without upscaler inputs (`WL-A4`).
     idle_frames: u32,
+    /// Last sampled cumulative draw count from `crate::draw::drawn()`.
+    last_drawn: u64,
+    /// `30f` / `>= 200`-draw hysteresis preventing open-map/menu flapping (`09-darner b1ab1f74`).
+    world_draws: WorldDrawHysteresis,
     /// Feature was already remade once after `PlatformError` since last success (`WL-A4`).
     platform_remade: bool,
     /// The first generated picture of the title's last frame, until the card
@@ -2727,10 +2731,20 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             idle_frames: 0,
+            last_drawn: crate::draw::drawn(),
+            world_draws: WorldDrawHysteresis::new(true),
             platform_remade: false,
             anchor: None,
             mid: Midframe::new(),
         })
+    }
+
+    /// Returns the number of title draws recorded since the previous present.
+    fn take_frame_draws(&mut self) -> u64 {
+        let total = crate::draw::drawn();
+        let delta = total.saturating_sub(self.last_drawn);
+        self.last_drawn = total;
+        delta
     }
 
     /// Records with `record` into a list of ours whose last run has
@@ -3776,6 +3790,38 @@ fn pause_idle() -> bool {
     })
 }
 
+/// Draw-count hysteresis preventing transient low-draw spikes or open-map
+/// frames (~150-210 draws) from flapping FG on and off (`09-darner b1ab1f74`).
+#[derive(Clone, Copy, Debug)]
+struct WorldDrawHysteresis {
+    is_world: bool,
+    other: u32,
+}
+
+impl WorldDrawHysteresis {
+    /// Menus and loading screens typically stay below 200 draws per frame.
+    const MIN_DRAWS: u64 = 200;
+    /// Require 30 consecutive opposing frames before flipping state.
+    const FRAMES: u32 = 30;
+
+    const fn new(is_world: bool) -> Self {
+        Self { is_world, other: 0 }
+    }
+
+    fn observe(&mut self, draws: u64) -> bool {
+        if (draws >= Self::MIN_DRAWS) == self.is_world {
+            self.other = 0;
+        } else {
+            self.other = self.other.saturating_add(1);
+            if self.other >= Self::FRAMES {
+                self.is_world = !self.is_world;
+                self.other = 0;
+            }
+        }
+        self.is_world
+    }
+}
+
 fn idle_step(paused: bool, frames: u32, has_inputs: bool, most: u32) -> (u32, bool) {
     if has_inputs {
         return (0, false);
@@ -3784,15 +3830,36 @@ fn idle_step(paused: bool, frames: u32, has_inputs: bool, most: u32) -> (u32, bo
     (frames, paused || frames >= most)
 }
 
-fn idle(p: &mut Presenting, each: u32, has_inputs: bool) {
+fn idle_pause_step(
+    idle_frames: u32,
+    world: &mut WorldDrawHysteresis,
+    has_inputs: bool,
+    draws: u64,
+    most_idle: u32,
+) -> (u32, bool) {
+    let is_world = world.observe(draws);
+    // Feed only the no-input streak back into `idle_step` so a draw-triggered
+    // pause never makes a single missing-input frame latch prematurely.
+    let (frames, no_input_paused) =
+        idle_step(idle_frames >= most_idle, idle_frames, has_inputs, most_idle);
+    (frames, no_input_paused || !is_world)
+}
+
+fn idle(p: &mut Presenting, each: u32, has_inputs: bool, draws: u64) -> bool {
     if !pause_idle() {
-        return;
+        return false;
     }
     let was = PAUSED_EACH.load(Relaxed) != 0;
-    let (frames, paused) = idle_step(was, p.idle_frames, has_inputs, IDLE_FRAMES);
+    let (frames, paused) = idle_pause_step(
+        p.idle_frames,
+        &mut p.world_draws,
+        has_inputs,
+        draws,
+        IDLE_FRAMES,
+    );
     p.idle_frames = frames;
     if paused == was {
-        return;
+        return paused;
     }
     if paused {
         PAUSED_EACH.store(each, Relaxed);
@@ -3800,7 +3867,7 @@ fn idle(p: &mut Presenting, each: u32, has_inputs: bool) {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::info!(
-                "frame generation: paused while frames arrive without inputs (map/pause screen); resumes on next frame with inputs (LARP_FG_PAUSE_IDLE=0 disables)"
+                "frame generation: paused while frames arrive without inputs or low draws (map/pause screen); resumes after steady world frames (LARP_FG_PAUSE_IDLE=0 disables)"
             );
         }
     } else {
@@ -3810,6 +3877,7 @@ fn idle(p: &mut Presenting, each: u32, has_inputs: bool) {
         p.earlier = None;
         p.earlier_gen = None;
     }
+    paused
 }
 
 fn platform_retry() -> bool {
@@ -4345,6 +4413,12 @@ pub(crate) fn present_with_descs(
     }
     // What still waits is shown in the window as it was when it was made.
     let late = p.catch_up(host);
+    let resize_action = crate::fsrfg::apply_resize(p.window.0, p.window.1, window, format);
+    if resize_action == crate::fsrfg::ResizeAction::RecreateDeferred {
+        p.anew = true;
+        p.earlier = None;
+        p.earlier_gen = None;
+    }
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
@@ -4352,6 +4426,7 @@ pub(crate) fn present_with_descs(
         p.step = now.duration_since(last);
         p.interval = smooth_step(p.interval, p.step);
     }
+    let draws = p.take_frame_draws();
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
@@ -4368,10 +4443,12 @@ pub(crate) fn present_with_descs(
         return aside(p, &STEPPED_ASIDE);
     }
     let Some(inputs) = inputs else {
-        idle(p, each, false);
+        let _ = idle(p, each, false, draws);
         return aside(p, &NO_INPUTS);
     };
-    idle(p, each, true);
+    if idle(p, each, true, draws) {
+        return aside(p, &STEPPED_ASIDE);
+    }
     // Measured on every frame with inputs, also one that steps aside below.
     let gap = inputs_gap();
     if generator == Generator::Mvfg && !input_sizes_fit(inputs.render, inputs.vectors_size, inputs.copies.made_for) {
@@ -4508,8 +4585,12 @@ pub(crate) fn present_with_descs(
             self::wanted() == (generator, each),
             slot_matches,
         ) {
+            let ret = aside(p_after, &STEPPED_ASIDE);
+            // Drop any stale FFX context strictly outside `PRESENTING` so
+            // `Context::drop`'s drain never blocks `pacer()`.
+            drop(presenting);
             drop(created);
-            return aside(p_after, &STEPPED_ASIDE);
+            return ret;
         }
         Some(created)
     } else {
@@ -5445,6 +5526,13 @@ fn take_for_resize() -> Result<Option<Presenting>, ()> {
         p.anew = true;
         p.earlier = None;
         p.earlier_gen = None;
+        // Same-size resizes preserve live FFX contexts and reset history only;
+        // dimension/format changes bump `lifecycle_gen` in `present_with_descs`.
+        if let Some(feature) = p.feature.as_ref()
+            && let Of::Fsr(ctx) = &feature.of
+        {
+            ctx.request_history_reset();
+        }
         if !p.unsettled.is_empty()
             && let Some(host) = crate::host::host()
         {
@@ -5487,7 +5575,7 @@ pub(crate) fn before_resize_checked() -> bool {
             true
         }
         Err(()) => {
-            let _ = for_streamline(false);
+            let _ = for_streamline_inner(false, false);
             false
         }
     }
@@ -5513,7 +5601,7 @@ pub(crate) fn before_resize_guarded() -> Option<MutexGuard<'static, ()>> {
 #[allow(dead_code)]
 pub(crate) fn before_swap_chain_recreate(disable_proxy: impl FnOnce()) -> Option<()> {
     let Ok(old) = take_for_resize() else {
-        let _ = for_streamline(false);
+        let _ = for_streamline_inner(false, false);
         return None;
     };
     GENERATED_EACH.store(0, Relaxed);
@@ -5537,7 +5625,7 @@ pub(crate) fn discard_skipped_present() {
             p.earlier = None;
             p.earlier_gen = None;
         },
-        for_streamline,
+        |enabled| for_streamline_inner(enabled, false),
     );
 }
 
@@ -6093,20 +6181,48 @@ pub(crate) fn missing_input() -> &'static str {
     REASONS[MISSING_INPUT.load(Relaxed).min(4) as usize]
 }
 
+/// Tracks whether the previous Streamline frame produced valid FG inputs so
+/// the active->paused transition drains pending host flights before Streamline
+/// pauses or tears down DLSS-G (`124-vodka 3a99271`).
+static SL_WAS_ON: AtomicBool = AtomicBool::new(false);
+
+fn should_settle_sl_pause(was_on: &AtomicBool, now_on: bool, settle_allowed: bool) -> bool {
+    if now_on {
+        was_on.store(true, Relaxed);
+        false
+    } else {
+        was_on.swap(false, Relaxed) && settle_allowed
+    }
+}
+
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation. Consume the frame even with generation off (`#6869`).
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
+    for_streamline_inner(enabled, true)
+}
+
+fn for_streamline_inner(enabled: bool, settle_allowed: bool) -> Option<ForStreamline> {
     let inputs = held(&SUBMITTED).take();
-    if inputs.is_none() {
-        if enabled {
-            MISSING_INPUT.store(1, Relaxed);
+    let frame = match inputs {
+        Some(inputs) if enabled => streamline_frame(inputs),
+        Some(_) => None,
+        None => {
+            if enabled {
+                MISSING_INPUT.store(1, Relaxed);
+            }
+            None
         }
-        *held(&SL_EARLIER) = None;
-        return None;
-    }
-    let frame = inputs.filter(|_| enabled).and_then(streamline_frame);
+    };
     if frame.is_none() {
         *held(&SL_EARLIER) = None;
+        if should_settle_sl_pause(&SL_WAS_ON, false, settle_allowed) {
+            let reason = if enabled { missing_input() } else { "disabled" };
+            tracing::info!(reason, "DLSS frame generation: paused for frame");
+            // Strictly outside `SUBMITTED`, `SL_EARLIER`, and `PRESENTING`.
+            crate::host::settle_now(crate::host::WHY_SYNC);
+        }
+    } else {
+        let _ = should_settle_sl_pause(&SL_WAS_ON, true, false);
     }
     frame
 }
@@ -7113,6 +7229,67 @@ mod fg_mv_and_generation_tests {
         assert_eq!(under, vec![1, 6, 7]);
         let kept_idle = pool.iter().enumerate().filter(|(i, (idle, _))| *idle && !under.contains(i)).count();
         assert_eq!(kept_idle, KEEP_IDLE_COPIES);
+    }
+
+    #[test]
+    fn world_draw_hysteresis_and_combined_idle_pause_avoid_map_flap() {
+        use super::{IDLE_FRAMES, WorldDrawHysteresis, idle_pause_step};
+        let mut w = WorldDrawHysteresis::new(false);
+        let mut go = |w: &mut WorldDrawHysteresis, n: u32, draws: &[u64]| -> Vec<bool> {
+            (0..n).map(|i| w.observe(draws[i as usize % draws.len()])).collect()
+        };
+        assert!(go(&mut w, 29, &[4000]).iter().all(|is| !is));
+        assert!(go(&mut w, 1, &[4000])[0]);
+        // Open map hovers around 150-210 draws: stays active with zero flapping.
+        assert!(go(&mut w, 998, &[190, 210, 150, 180, 199, 200]).iter().all(|is| *is));
+        // Sustained menu/map (<200 draws) pauses on frame 30.
+        assert!(go(&mut w, 29, &[60]).iter().all(|is| *is));
+        assert!(go(&mut w, 100, &[60]).iter().all(|is| !is));
+        assert!(go(&mut w, 1000, &[190, 210]).iter().all(|is| !is));
+        // Exiting back to world requires 30 steady frames >= 200 draws.
+        assert!(go(&mut w, 29, &[4000]).iter().all(|is| !is));
+        assert!(go(&mut w, 1, &[4000])[0]);
+
+        // Starting active in gameplay keeps frame 1 active, ignores 1-frame low-draw spike,
+        // and does not prematurely latch `no_input_paused` across a draw-triggered pause.
+        let mut world = WorldDrawHysteresis::new(true);
+        let mut idle_frames = 0;
+        let mut paused;
+        (idle_frames, paused) = idle_pause_step(idle_frames, &mut world, true, 60, IDLE_FRAMES);
+        assert!(!paused);
+        for _ in 0..28 {
+            (idle_frames, paused) = idle_pause_step(idle_frames, &mut world, true, 120, IDLE_FRAMES);
+            assert!(!paused);
+        }
+        (idle_frames, paused) = idle_pause_step(idle_frames, &mut world, true, 120, IDLE_FRAMES);
+        assert!(paused);
+        assert_eq!(idle_frames, 0);
+        // Single missing-input frame while draw-paused must not latch no-input streak.
+        (idle_frames, paused) = idle_pause_step(idle_frames, &mut world, false, 120, IDLE_FRAMES);
+        assert!(paused);
+        assert_eq!(idle_frames, 1);
+        for _ in 0..29 {
+            (idle_frames, paused) = idle_pause_step(idle_frames, &mut world, true, 4000, IDLE_FRAMES);
+            assert!(paused);
+        }
+        (idle_frames, paused) = idle_pause_step(idle_frames, &mut world, true, 4000, IDLE_FRAMES);
+        assert!(!paused);
+        assert_eq!(idle_frames, 0);
+    }
+
+    #[test]
+    fn sl_pause_settle_fires_once_on_active_to_paused_edge() {
+        use super::{AtomicBool, should_settle_sl_pause};
+        let was_on = AtomicBool::new(false);
+        assert!(!should_settle_sl_pause(&was_on, false, true));
+        assert!(!should_settle_sl_pause(&was_on, true, false));
+        assert!(should_settle_sl_pause(&was_on, false, true));
+        // Repeated paused frames must not settle again.
+        assert!(!should_settle_sl_pause(&was_on, false, true));
+        // Failed drain/device loss clears SL_WAS_ON without settling.
+        assert!(!should_settle_sl_pause(&was_on, true, false));
+        assert!(!should_settle_sl_pause(&was_on, false, false));
+        assert!(!should_settle_sl_pause(&was_on, false, true));
     }
 
     #[test]
