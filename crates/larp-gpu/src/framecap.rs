@@ -122,11 +122,25 @@ fn loading_wait(since: Duration) -> Option<Duration> {
     LOADING_FRAME.checked_sub(since).filter(|left| !left.is_zero())
 }
 
-/// Holds the calling thread, about to present, to [`LOADING_FRAME`] (125 fps)
-/// strictly before the first 3D world frame (`world_frames_drawn() == 0`).
-/// Single relaxed load and immediate return once in-world or in `NullExec`.
+/// Only pace uncapped / ultra-high-cap loading screens (`effective_cap_fps`
+/// unset or `>= UNCAPPED_FPS`): finite caps (60/120/144/240) are already
+/// paced by `frame::wait()` / `cadence_engine` and must not be forced down
+/// to 125 fps (`dev-pc` 144 Hz boot-hang fix).
+#[inline]
+fn loading_pace_needed(cap_fps: f64) -> bool {
+    cap_fps == 0.0 || cap_fps >= UNCAPPED_FPS
+}
+
+/// Holds the `larp-present` thread, strictly before acquiring the graphics queue
+/// and `Present()`, to [`LOADING_FRAME`] (125 fps) before the first 3D world
+/// frame (`world_frames_drawn() == 0`) when running uncapped. Must NEVER be
+/// called on `larp-submit` (`present_inner`), where sleeping stalls copy/fence
+/// draining. Single relaxed load and immediate return once in-world or in `NullExec`.
 pub(crate) fn pace_loading() {
-    if crate::hitch::world_frames_drawn() != 0 || crate::draw::is_null_exec() {
+    if crate::hitch::world_frames_drawn() != 0
+        || crate::draw::is_null_exec()
+        || !loading_pace_needed(effective_cap_fps())
+    {
         return;
     }
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
@@ -403,6 +417,11 @@ mod tests {
         );
         assert_eq!(loading_wait(LOADING_FRAME), None);
         assert_eq!(loading_wait(Duration::from_secs(1)), None);
+        assert!(loading_pace_needed(0.0));
+        assert!(loading_pace_needed(UNCAPPED_FPS));
+        assert!(loading_pace_needed(1000.0));
+        assert!(!loading_pace_needed(144.0));
+        assert!(!loading_pace_needed(60.0));
     }
 
     #[test]

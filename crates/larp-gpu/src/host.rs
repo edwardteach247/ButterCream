@@ -40415,6 +40415,7 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
                                 (windows::core::HRESULT(0), 1)
                             } else {
                                 // FN2-DSP.1 Mode C: pre-Present gate right before acquiring graphics queue & Present().
+                                crate::framecap::pace_loading();
                                 crate::frame::cadence_engine::pre_present_gate();
                                 let _screen = crate::dlssfg::screen();
                                 let _qlock = lock_graphics_queue();
@@ -41467,7 +41468,6 @@ impl Host {
         async_post: Option<Option<fn()>>,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
-        crate::framecap::pace_loading();
         crate::card_waits::maybe_dump();
         let frame_cur = crate::frame::current();
         let present_t0 = crate::hitch::enabled().then(std::time::Instant::now);
@@ -42725,6 +42725,7 @@ impl Host {
                 if streamline || xefg_live {
                     crate::framecap::pace(true, true);
                 } else {
+                    crate::framecap::pace_loading();
                     crate::frame::cadence_engine::pre_present_gate();
                 }
                 if xefg_live {
