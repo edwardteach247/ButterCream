@@ -3,11 +3,13 @@
 //! regressed `36.2 -> 35.3` FPS).
 //!
 //! Caches resolved transient descriptor tables strictly within a single
-//! command list's ground state `(part, list_id, live_serial, heap_key, moved,
-//! buffers, textures, objects, shift_epoch, pack_t252)` so repeated transient
-//! tables at different addresses with identical layout, `is_read` mask, and
-//! raw 32-byte guest descriptors skip `list_entry` resolution and `TableSlab`
-//! uploads.
+//! command list's hard ground state `(part, list_id, live_serial, heap_key,
+//! pack_t252)` while preserving independent entries across soft epoch deltas
+//! `(moved, buffers, textures, objects, shift_epoch)` and validating dependent
+//! entries per-`Kept` on lookup via `(stage_domains, lasts_mask,
+//! has_dynamic_slots)`. Repeated transient tables at different addresses with
+//! identical layout, `is_read` mask, and raw 32-byte guest descriptors skip
+//! `list_entry` resolution and `TableSlab` uploads.
 #![deny(unsafe_code)]
 
 use std::cell::Cell;
@@ -60,6 +62,9 @@ static HITS: AtomicU64 = AtomicU64::new(0);
 static STORED: AtomicU64 = AtomicU64::new(0);
 static ALIGNED_RECORD_COPIES: AtomicU64 = AtomicU64::new(0);
 static UNALIGNED_RECORD_COPIES: AtomicU64 = AtomicU64::new(0);
+static SKIPS_UNREAD: AtomicU64 = AtomicU64::new(0);
+static SOFT_PRESERVED: AtomicU64 = AtomicU64::new(0);
+static SOFT_REJECTED: AtomicU64 = AtomicU64::new(0);
 static LAST_STATS_LOG_MS: AtomicU64 = AtomicU64::new(0);
 
 const STAT_FLUSH_EVERY: u64 = 4096;
@@ -71,6 +76,9 @@ struct TlsStats {
     stored: Cell<u64>,
     aligned_record_copies: Cell<u64>,
     unaligned_record_copies: Cell<u64>,
+    skips_unread: Cell<u64>,
+    soft_preserved: Cell<u64>,
+    soft_rejected: Cell<u64>,
 }
 
 impl TlsStats {
@@ -81,11 +89,15 @@ impl TlsStats {
             stored: Cell::new(0),
             aligned_record_copies: Cell::new(0),
             unaligned_record_copies: Cell::new(0),
+            skips_unread: Cell::new(0),
+            soft_preserved: Cell::new(0),
+            soft_rejected: Cell::new(0),
         }
     }
 
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn flush_into(
         &self,
         looked_dst: &AtomicU64,
@@ -93,8 +105,11 @@ impl TlsStats {
         stored_dst: &AtomicU64,
         aligned_dst: &AtomicU64,
         unaligned_dst: &AtomicU64,
+        skips_unread_dst: &AtomicU64,
+        soft_preserved_dst: &AtomicU64,
+        soft_rejected_dst: &AtomicU64,
     ) -> bool {
-        let mut flushed_copies = false;
+        let mut flushed_logged = false;
         let looked = self.looked.replace(0);
         if looked != 0 {
             looked_dst.fetch_add(looked, Ordering::Relaxed);
@@ -110,26 +125,44 @@ impl TlsStats {
         let aligned = self.aligned_record_copies.replace(0);
         if aligned != 0 {
             aligned_dst.fetch_add(aligned, Ordering::Relaxed);
-            flushed_copies = true;
+            flushed_logged = true;
         }
         let unaligned = self.unaligned_record_copies.replace(0);
         if unaligned != 0 {
             unaligned_dst.fetch_add(unaligned, Ordering::Relaxed);
-            flushed_copies = true;
+            flushed_logged = true;
         }
-        flushed_copies
+        let skips_unread = self.skips_unread.replace(0);
+        if skips_unread != 0 {
+            skips_unread_dst.fetch_add(skips_unread, Ordering::Relaxed);
+            flushed_logged = true;
+        }
+        let soft_preserved = self.soft_preserved.replace(0);
+        if soft_preserved != 0 {
+            soft_preserved_dst.fetch_add(soft_preserved, Ordering::Relaxed);
+            flushed_logged = true;
+        }
+        let soft_rejected = self.soft_rejected.replace(0);
+        if soft_rejected != 0 {
+            soft_rejected_dst.fetch_add(soft_rejected, Ordering::Relaxed);
+            flushed_logged = true;
+        }
+        flushed_logged
     }
 
     #[inline]
     fn flush(&self) {
-        let flushed_copies = self.flush_into(
+        let flushed_logged = self.flush_into(
             &LOOKED,
             &HITS,
             &STORED,
             &ALIGNED_RECORD_COPIES,
             &UNALIGNED_RECORD_COPIES,
+            &SKIPS_UNREAD,
+            &SOFT_PRESERVED,
+            &SOFT_REJECTED,
         );
-        if flushed_copies {
+        if flushed_logged {
             maybe_log_stats_cold();
         }
     }
@@ -160,6 +193,9 @@ fn maybe_log_stats_cold() {
             stored = STORED.load(Ordering::Relaxed),
             aligned_record_copies = ALIGNED_RECORD_COPIES.load(Ordering::Relaxed),
             unaligned_record_copies = UNALIGNED_RECORD_COPIES.load(Ordering::Relaxed),
+            reuse_skips_unread = SKIPS_UNREAD.load(Ordering::Relaxed),
+            reuse_soft_preserved = SOFT_PRESERVED.load(Ordering::Relaxed),
+            reuse_soft_rejected = SOFT_REJECTED.load(Ordering::Relaxed),
             "draw: table_reuse aligned copy stats"
         );
     }
@@ -225,6 +261,38 @@ pub(super) fn record_copy_alignment(aligned: bool) {
     }
 }
 
+/// Records a guaranteed-unstorable skip (`unbuilt && any_unread`) that avoided
+/// 32B descriptor hashing and `KeptLists::find`.
+#[inline]
+pub(super) fn record_skip_unread() {
+    if TLS_STATS
+        .try_with(|s| s.bump(&s.skips_unread, true))
+        .is_err()
+    {
+        SKIPS_UNREAD.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn record_soft_preserved() {
+    if TLS_STATS
+        .try_with(|s| s.bump(&s.soft_preserved, true))
+        .is_err()
+    {
+        SOFT_PRESERVED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn record_soft_rejected() {
+    if TLS_STATS
+        .try_with(|s| s.bump(&s.soft_rejected, true))
+        .is_err()
+    {
+        SOFT_REJECTED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Flushes the calling thread's batched `table_reuse` counters into the globals.
 #[cfg(test)]
 pub(super) fn flush_tls_stats() {
@@ -257,19 +325,37 @@ pub(super) fn enabled() -> bool {
     init()
 }
 
-/// Ground state under which cached tables are valid. Any change clears the cache.
+/// Ground state under which cached tables are evaluated.
+///
+/// Hard keys (`part`, `list_id`, `live_serial`, `heap_key`, `pack_t252`) clear
+/// the entire cache on change. Soft epochs (`moved`, `buffers`, `textures`,
+/// `objects`, `shift_epoch`) preserve independent entries and are validated
+/// per-`Kept` against `(stage_domains, lasts_mask, has_dynamic_slots)`.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Ground {
+    // Hard keys: any change clears the cache.
     pub(super) part: u64,
     pub(super) list_id: u64,
     pub(super) live_serial: u64,
     pub(super) heap_key: usize,
+    pub(super) pack_t252: bool,
+    // Soft epochs: validated per-`Kept` on lookup.
     pub(super) moved: [u64; 3],
     pub(super) buffers: u64,
     pub(super) textures: u64,
     pub(super) objects: u64,
     pub(super) shift_epoch: u64,
-    pub(super) pack_t252: bool,
+}
+
+impl Ground {
+    #[inline]
+    pub(super) fn hard_eq(&self, other: &Self) -> bool {
+        self.part == other.part
+            && self.list_id == other.list_id
+            && self.live_serial == other.live_serial
+            && self.heap_key == other.heap_key
+            && self.pack_t252 == other.pack_t252
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -289,10 +375,51 @@ pub(super) struct Kept {
     pub(super) chunk: usize,
     pub(super) offset: u64,
     pub(super) ring_quad_abs: u64,
+    moved: [u64; 3],
+    buffers: u64,
+    textures: u64,
+    objects: u64,
+    shift_epoch: u64,
     pub(super) lasts_mask: u8,
     pub(super) stage_domains: u8,
     pub(super) has_dynamic_slots: bool,
     pub(super) has_fed_heap_ref: bool,
+}
+
+#[inline]
+fn kept_fresh_for_ground(kept: &Kept, ground: &Ground) -> bool {
+    let d = kept.stage_domains;
+    if d != 0
+        && (((d & crate::descriptor::stage::DOMAIN_TABLE) != 0 && kept.moved[0] != ground.moved[0])
+            || ((d & crate::descriptor::stage::DOMAIN_PLACED) != 0
+                && kept.moved[1] != ground.moved[1])
+            || ((d & crate::descriptor::stage::DOMAIN_SHARED_FRAMED) != 0
+                && kept.moved[2] != ground.moved[2]))
+    {
+        return false;
+    }
+    let lm = kept.lasts_mask;
+    if (lm & super::LASTS_MASK_COUNTS) != 0
+        && (kept.buffers != ground.buffers || kept.textures != ground.textures)
+    {
+        return false;
+    }
+    if (lm & super::LASTS_MASK_OPENING) != 0 && kept.objects != ground.objects {
+        return false;
+    }
+    if ground.pack_t252 && kept.has_dynamic_slots && kept.shift_epoch != ground.shift_epoch {
+        return false;
+    }
+    true
+}
+
+#[inline]
+fn kept_soft_differs(kept: &Kept, ground: &Ground) -> bool {
+    kept.moved != ground.moved
+        || kept.buffers != ground.buffers
+        || kept.textures != ground.textures
+        || kept.objects != ground.objects
+        || (ground.pack_t252 && kept.shift_epoch != ground.shift_epoch)
 }
 
 pub(super) struct KeptInsert<'a> {
@@ -332,10 +459,19 @@ pub(super) struct KeptLists {
 impl KeptLists {
     #[inline]
     pub(super) fn set_ground(&mut self, ground: Ground) {
-        if self.ground != ground {
+        if !self.ground.hard_eq(&ground) {
             self.ground = ground;
-            self.forget();
+            if !self.lists.is_empty() || !self.looked.is_empty() {
+                self.forget();
+            }
+        } else {
+            self.ground = ground;
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn lists_empty(&self) -> bool {
+        self.lists.is_empty()
     }
 
     fn forget(&mut self) {
@@ -434,6 +570,9 @@ impl KeptLists {
         entries: &[u32],
         ring_quad_now: u64,
     ) -> Option<&Kept> {
+        if self.lists.is_empty() {
+            return None;
+        }
         let mut at = *self.heads.get(&key)?;
         while at != NONE {
             let kept = &self.lists[at as usize];
@@ -444,11 +583,19 @@ impl KeptLists {
                 && kept.reads_hi == reads_mask[1]
                 && (kept.ring_quad_abs == 0 || ring_quad_now == kept.ring_quad_abs - 1)
             {
+                if !kept_fresh_for_ground(kept, &self.ground) {
+                    record_soft_rejected();
+                    at = kept.next;
+                    continue;
+                }
                 let eb_from = kept.entries_block as usize;
                 let eb_len = entries.len().div_ceil(8);
                 let rf = kept.records_at as usize;
                 let shape_ok = entries_shape_eq(&self.entries[eb_from..eb_from + eb_len], entries);
                 if shape_ok && self.records[rf..rf + entries.len()] == self.looked[..] {
+                    if kept_soft_differs(kept, &self.ground) {
+                        record_soft_preserved();
+                    }
                     record_hit();
                     return Some(kept);
                 }
@@ -534,6 +681,11 @@ impl KeptLists {
             chunk: ins.chunk,
             offset: ins.offset,
             ring_quad_abs: ins.ring_quad_abs,
+            moved: self.ground.moved,
+            buffers: self.ground.buffers,
+            textures: self.ground.textures,
+            objects: self.ground.objects,
+            shift_epoch: self.ground.shift_epoch,
             lasts_mask: ins.lasts_mask,
             stage_domains: ins.stage_domains,
             has_dynamic_slots: ins.has_dynamic_slots,
@@ -889,6 +1041,9 @@ mod tests {
         let stored = AtomicU64::new(0);
         let aligned = AtomicU64::new(0);
         let unaligned = AtomicU64::new(0);
+        let skips_unread = AtomicU64::new(0);
+        let soft_preserved = AtomicU64::new(0);
+        let soft_rejected = AtomicU64::new(0);
         let local = TlsStats::new();
 
         for _ in 0..(STAT_FLUSH_EVERY - 1) {
@@ -899,6 +1054,10 @@ mod tests {
         local.bump(&local.aligned_record_copies, false);
         local.bump(&local.aligned_record_copies, false);
         local.bump(&local.unaligned_record_copies, false);
+        local.bump(&local.skips_unread, false);
+        local.bump(&local.soft_preserved, false);
+        local.bump(&local.soft_preserved, false);
+        local.bump(&local.soft_rejected, false);
         assert_eq!(
             (
                 looked.load(Ordering::Relaxed),
@@ -906,13 +1065,25 @@ mod tests {
                 stored.load(Ordering::Relaxed),
                 aligned.load(Ordering::Relaxed),
                 unaligned.load(Ordering::Relaxed),
+                skips_unread.load(Ordering::Relaxed),
+                soft_preserved.load(Ordering::Relaxed),
+                soft_rejected.load(Ordering::Relaxed),
             ),
-            (0, 0, 0, 0, 0)
+            (0, 0, 0, 0, 0, 0, 0, 0)
         );
 
-        // Explicit flush reports all five counters and signals copy-counter activity.
+        // Explicit flush reports all eight counters and signals loggable activity.
         local.bump(&local.looked, false);
-        assert!(local.flush_into(&looked, &hits, &stored, &aligned, &unaligned));
+        assert!(local.flush_into(
+            &looked,
+            &hits,
+            &stored,
+            &aligned,
+            &unaligned,
+            &skips_unread,
+            &soft_preserved,
+            &soft_rejected,
+        ));
         assert_eq!(
             (
                 looked.load(Ordering::Relaxed),
@@ -920,13 +1091,25 @@ mod tests {
                 stored.load(Ordering::Relaxed),
                 aligned.load(Ordering::Relaxed),
                 unaligned.load(Ordering::Relaxed),
+                skips_unread.load(Ordering::Relaxed),
+                soft_preserved.load(Ordering::Relaxed),
+                soft_rejected.load(Ordering::Relaxed),
             ),
-            (STAT_FLUSH_EVERY, 1, 1, 2, 1)
+            (STAT_FLUSH_EVERY, 1, 1, 2, 1, 1, 2, 1)
         );
 
-        // Flushing again with zero copy increments reports false.
+        // Flushing again with zero logged-counter increments reports false.
         local.bump(&local.looked, false);
-        assert!(!local.flush_into(&looked, &hits, &stored, &aligned, &unaligned));
+        assert!(!local.flush_into(
+            &looked,
+            &hits,
+            &stored,
+            &aligned,
+            &unaligned,
+            &skips_unread,
+            &soft_preserved,
+            &soft_rejected,
+        ));
         assert_eq!(looked.load(Ordering::Relaxed), STAT_FLUSH_EVERY + 1);
 
         // Real TLS path flushes deterministically via flush_tls_stats().
@@ -936,6 +1119,9 @@ mod tests {
         let s0 = STORED.load(Ordering::Relaxed);
         let a0 = ALIGNED_RECORD_COPIES.load(Ordering::Relaxed);
         let u0 = UNALIGNED_RECORD_COPIES.load(Ordering::Relaxed);
+        let su0 = SKIPS_UNREAD.load(Ordering::Relaxed);
+        let sp0 = SOFT_PRESERVED.load(Ordering::Relaxed);
+        let sr0 = SOFT_REJECTED.load(Ordering::Relaxed);
         for _ in 0..4 {
             record_looked();
         }
@@ -945,12 +1131,18 @@ mod tests {
         record_copy_alignment(true);
         record_copy_alignment(true);
         record_copy_alignment(false);
+        record_skip_unread();
+        record_soft_preserved();
+        record_soft_rejected();
         flush_tls_stats();
         assert!(LOOKED.load(Ordering::Relaxed) >= l0 + 4);
         assert!(HITS.load(Ordering::Relaxed) >= h0 + 2);
         assert!(STORED.load(Ordering::Relaxed) >= s0 + 1);
         assert!(ALIGNED_RECORD_COPIES.load(Ordering::Relaxed) >= a0 + 2);
         assert!(UNALIGNED_RECORD_COPIES.load(Ordering::Relaxed) >= u0 + 1);
+        assert!(SKIPS_UNREAD.load(Ordering::Relaxed) >= su0 + 1);
+        assert!(SOFT_PRESERVED.load(Ordering::Relaxed) >= sp0 + 1);
+        assert!(SOFT_REJECTED.load(Ordering::Relaxed) >= sr0 + 1);
 
         // Real TLS Drop flushes buffered counts on thread exit.
         let l1 = LOOKED.load(Ordering::Relaxed);
@@ -958,6 +1150,9 @@ mod tests {
         let s1 = STORED.load(Ordering::Relaxed);
         let a1 = ALIGNED_RECORD_COPIES.load(Ordering::Relaxed);
         let u1 = UNALIGNED_RECORD_COPIES.load(Ordering::Relaxed);
+        let su1 = SKIPS_UNREAD.load(Ordering::Relaxed);
+        let sp1 = SOFT_PRESERVED.load(Ordering::Relaxed);
+        let sr1 = SOFT_REJECTED.load(Ordering::Relaxed);
         std::thread::spawn(|| {
             for _ in 0..7 {
                 record_looked();
@@ -972,6 +1167,10 @@ mod tests {
             record_copy_alignment(true);
             record_copy_alignment(true);
             record_copy_alignment(false);
+            record_skip_unread();
+            record_soft_preserved();
+            record_soft_preserved();
+            record_soft_rejected();
         })
         .join()
         .expect("tls stats worker thread");
@@ -980,6 +1179,9 @@ mod tests {
         assert!(STORED.load(Ordering::Relaxed) >= s1 + 3);
         assert!(ALIGNED_RECORD_COPIES.load(Ordering::Relaxed) >= a1 + 3);
         assert!(UNALIGNED_RECORD_COPIES.load(Ordering::Relaxed) >= u1 + 1);
+        assert!(SKIPS_UNREAD.load(Ordering::Relaxed) >= su1 + 1);
+        assert!(SOFT_PRESERVED.load(Ordering::Relaxed) >= sp1 + 2);
+        assert!(SOFT_REJECTED.load(Ordering::Relaxed) >= sr1 + 1);
     }
 
     #[test]
@@ -1067,5 +1269,168 @@ mod tests {
             .expect("inserted records must match");
         let (_, _, _, cached_recs) = cache.slices(kept);
         assert!(cached_recs == built_records.as_slice());
+    }
+
+    #[test]
+    fn kept_lists_hard_vs_soft_ground_invalidation_and_empty_short_circuit() {
+        let base = Ground {
+            part: 1,
+            list_id: 42,
+            live_serial: 7,
+            heap_key: 3,
+            pack_t252: true,
+            moved: [10, 20, 30],
+            buffers: 100,
+            textures: 200,
+            objects: 300,
+            shift_epoch: 50,
+        };
+        let entries = [0u32];
+        let reads = [1u64, 0u64];
+        let raw = [[11u64, 22, 33, 44]];
+        let insert_one = |cache: &mut KeptLists,
+                          layout: u64,
+                          lasts_mask: u8,
+                          stage_domains: u8,
+                          has_dynamic_slots: bool,
+                          offset: u64| {
+            let key = cache.prepare(&entries, layout, 1, reads, |k| raw[k as usize]);
+            assert!(cache.insert(KeptInsert {
+                key,
+                layout,
+                layout_hdr: 0,
+                count: 1,
+                reads_mask: reads,
+                entries: &entries,
+                words: &[77],
+                at_slots: &[1],
+                chunk: 5,
+                offset,
+                ring_quad_abs: 0,
+                lasts_mask,
+                stage_domains,
+                has_dynamic_slots,
+                has_fed_heap_ref: false,
+            }));
+            key
+        };
+
+        // Empty cache reports `lists_empty()` and short-circuits `find` without panicking.
+        let mut cache = KeptLists::default();
+        assert!(cache.lists_empty());
+        assert!(cache.find(123, 0x1, 1, reads, &entries, 0).is_none());
+
+        // Every hard key change MUST wipe the entire cache.
+        let hard_cases = [
+            Ground { part: 2, ..base },
+            Ground { list_id: 43, ..base },
+            Ground { live_serial: 8, ..base },
+            Ground { heap_key: 4, ..base },
+            Ground { pack_t252: false, ..base },
+        ];
+        for (i, next_g) in hard_cases.iter().enumerate() {
+            cache.clear();
+            cache.set_ground(base);
+            let k = insert_one(&mut cache, 0x100 + i as u64, 0, 0, false, 0);
+            assert!(!cache.lists_empty());
+            cache.set_ground(*next_g);
+            assert!(cache.lists_empty(), "hard case {i} must wipe cache");
+            let k2 = cache.prepare(&entries, 0x100 + i as u64, 1, reads, |j| raw[j as usize]);
+            assert_eq!(k2, k);
+            assert!(cache.find(k2, 0x100 + i as u64, 1, reads, &entries, 0).is_none());
+        }
+
+        // Soft epoch deltas MUST preserve independent entries and reject only dependent ones.
+        cache.clear();
+        cache.set_ground(base);
+        let k_indep = insert_one(&mut cache, 0x200, 0, 0, false, 0);
+        let k_dom_table = insert_one(
+            &mut cache,
+            0x201,
+            0,
+            crate::descriptor::stage::DOMAIN_TABLE,
+            false,
+            16,
+        );
+        let k_dom_placed = insert_one(
+            &mut cache,
+            0x202,
+            0,
+            crate::descriptor::stage::DOMAIN_PLACED,
+            false,
+            32,
+        );
+        let k_dom_shared = insert_one(
+            &mut cache,
+            0x203,
+            0,
+            crate::descriptor::stage::DOMAIN_SHARED_FRAMED,
+            false,
+            48,
+        );
+        let k_counts = insert_one(&mut cache, 0x204, super::LASTS_MASK_COUNTS, 0, false, 64);
+        let k_opening = insert_one(&mut cache, 0x205, super::LASTS_MASK_OPENING, 0, false, 80);
+        let k_dynamic = insert_one(&mut cache, 0x206, 0, 0, true, 96);
+
+        flush_tls_stats();
+        let sp0 = SOFT_PRESERVED.load(Ordering::Relaxed);
+        let sr0 = SOFT_REJECTED.load(Ordering::Relaxed);
+
+        // Bump `moved[0]` (DOMAIN_TABLE): only `k_dom_table` is rejected.
+        cache.set_ground(Ground { moved: [11, 20, 30], ..base });
+        assert!(!cache.lists_empty());
+        assert!(cache.find(k_indep, 0x200, 1, reads, &entries, 0).is_some());
+        assert!(cache.find(k_dom_table, 0x201, 1, reads, &entries, 0).is_none());
+        assert!(cache.find(k_dom_placed, 0x202, 1, reads, &entries, 0).is_some());
+        assert!(cache.find(k_dom_shared, 0x203, 1, reads, &entries, 0).is_some());
+        assert!(cache.find(k_counts, 0x204, 1, reads, &entries, 0).is_some());
+        assert!(cache.find(k_opening, 0x205, 1, reads, &entries, 0).is_some());
+        assert!(cache.find(k_dynamic, 0x206, 1, reads, &entries, 0).is_some());
+
+        // Bump `moved[1]` and `moved[2]`: only their respective domain entries reject.
+        cache.set_ground(Ground { moved: [11, 21, 30], ..base });
+        assert!(cache.find(k_dom_placed, 0x202, 1, reads, &entries, 0).is_none());
+        assert!(cache.find(k_dom_shared, 0x203, 1, reads, &entries, 0).is_some());
+        cache.set_ground(Ground { moved: [11, 21, 31], ..base });
+        assert!(cache.find(k_dom_shared, 0x203, 1, reads, &entries, 0).is_none());
+        assert!(cache.find(k_indep, 0x200, 1, reads, &entries, 0).is_some());
+
+        // Bump `buffers` / `textures` (`LASTS_MASK_COUNTS`) and `objects` (`LASTS_MASK_OPENING`).
+        cache.set_ground(Ground { moved: [11, 21, 31], buffers: 101, ..base });
+        assert!(cache.find(k_counts, 0x204, 1, reads, &entries, 0).is_none());
+        assert!(cache.find(k_opening, 0x205, 1, reads, &entries, 0).is_some());
+        cache.set_ground(Ground { moved: [11, 21, 31], buffers: 100, textures: 201, ..base });
+        assert!(cache.find(k_counts, 0x204, 1, reads, &entries, 0).is_none());
+        assert!(cache.find(k_opening, 0x205, 1, reads, &entries, 0).is_some());
+        cache.set_ground(Ground { moved: [11, 21, 31], objects: 301, ..base });
+        assert!(cache.find(k_opening, 0x205, 1, reads, &entries, 0).is_none());
+        assert!(cache.find(k_counts, 0x204, 1, reads, &entries, 0).is_some());
+        assert!(cache.find(k_dynamic, 0x206, 1, reads, &entries, 0).is_some());
+
+        // Bump `shift_epoch` with `pack_t252 == true`: only `k_dynamic` rejects.
+        cache.set_ground(Ground { moved: [11, 21, 31], shift_epoch: 51, ..base });
+        assert!(cache.find(k_dynamic, 0x206, 1, reads, &entries, 0).is_none());
+        assert!(cache.find(k_indep, 0x200, 1, reads, &entries, 0).is_some());
+
+        // Re-inserting under the new soft ground prepends ahead of the stale chain entry.
+        let k_dyn_new = insert_one(&mut cache, 0x206, 0, 0, true, 160);
+        assert_eq!(k_dyn_new, k_dynamic);
+        let refreshed = cache
+            .find(k_dyn_new, 0x206, 1, reads, &entries, 0)
+            .expect("fresh entry must prepend ahead of stale entry");
+        assert_eq!(refreshed.offset, 160);
+
+        flush_tls_stats();
+        assert!(SOFT_PRESERVED.load(Ordering::Relaxed) > sp0);
+        assert!(SOFT_REJECTED.load(Ordering::Relaxed) >= sr0 + 7);
+        assert!(!cache.lists_empty());
+
+        // When `pack_t252 == false`, `shift_epoch` bumps never reject dynamic-slot entries.
+        cache.clear();
+        let no_pack = Ground { pack_t252: false, ..base };
+        cache.set_ground(no_pack);
+        let k_dyn_nopack = insert_one(&mut cache, 0x300, 0, 0, true, 200);
+        cache.set_ground(Ground { shift_epoch: 99, ..no_pack });
+        assert!(cache.find(k_dyn_nopack, 0x300, 1, reads, &entries, 0).is_some());
     }
 }

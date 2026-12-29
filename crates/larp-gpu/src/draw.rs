@@ -2743,19 +2743,23 @@ struct StageTableHit {
     writes: u64,
     chunk: usize,
     offset: u64,
+    mirror_epoch: u64,
     word_len: u32,
     first: u32,
     persistent_idx: u32,
+    mirror_count: u32,
     slot: u8,
     /// `0` = empty, `1` = transient (`At::Slot`), `2` = persistent (`At::Persistent`).
     kind: u8,
-    _pad: [u8; 2],
 }
 
 /// Zero-alloc per-`(graphics, compute)` fast last-hit cache for `stage_lists`.
 /// Any change to `(slot_gen, table_gen, persistent_epoch, part, list_id,
-/// live_serial, heap_key, pack_t252, mirror_epoch, shift_epoch, now)` clears
-/// all slots uniformly so mixed-epoch entries can never coexist.
+/// live_serial, heap_key, pack_t252, shift_epoch, now)` (or a regressed
+/// `mirror_epoch`) clears all slots uniformly so mixed-epoch entries can never
+/// coexist. Forward `mirror_epoch` deltas preserve entries and validate each
+/// hit's `[first .. first + mirror_count)` range against `MirrorDirtyRing`
+/// before advancing that entry's `mirror_epoch`.
 #[derive(Clone, Copy, Default)]
 #[cfg_attr(feature = "diagnostics", allow(dead_code))]
 struct StageTableHitCache {
@@ -2822,10 +2826,11 @@ impl StageTableHitCache {
             && self.live_serial == live_serial
             && self.heap_key == heap_key
             && self.pack_t252 == pack_t252
-            && self.mirror_epoch == mirror_epoch
             && (!pack_t252 || self.shift_epoch == now_shift_epoch)
-            && self.now == *now;
+            && self.now == *now
+            && mirror_epoch >= self.mirror_epoch;
         if same {
+            self.mirror_epoch = mirror_epoch;
             return true;
         }
         if self.valid {
@@ -2851,13 +2856,15 @@ impl StageTableHitCache {
     #[cfg(any(not(feature = "diagnostics"), test))]
     #[inline(always)]
     fn lookup(
-        &self,
+        &mut self,
         slot: u8,
         table: u64,
         first: u32,
+        now_mirror_epoch: u64,
+        mut mirror_clean: impl FnMut(u32, u32, u64, u64) -> bool,
         mut writes_of: impl FnMut(u32) -> u64,
     ) -> Option<(At, StageTableHit)> {
-        let e = self.entries[usize::from(slot) & (STAGE_TABLE_HIT_WAYS - 1)];
+        let e = &mut self.entries[usize::from(slot) & (STAGE_TABLE_HIT_WAYS - 1)];
         if e.kind == 0 || e.slot != slot || e.table != table || e.first != first {
             return None;
         }
@@ -2868,7 +2875,14 @@ impl StageTableHitCache {
         } else {
             return None;
         };
-        Some((at, e))
+        if e.mirror_count != 0 && e.mirror_epoch != now_mirror_epoch {
+            if !mirror_clean(e.first, e.mirror_count, e.mirror_epoch, now_mirror_epoch) {
+                e.kind = 0;
+                return None;
+            }
+            e.mirror_epoch = now_mirror_epoch;
+        }
+        Some((at, *e))
     }
 
     #[cfg(any(not(feature = "diagnostics"), test))]
@@ -2884,6 +2898,8 @@ impl StageTableHitCache {
         word_len: u32,
         chunk: usize,
         offset: u64,
+        mirror_count: u32,
+        mirror_epoch: u64,
     ) {
         let (kind, persistent_idx) = match at {
             At::Slot(_) => (1, 0),
@@ -2894,12 +2910,13 @@ impl StageTableHitCache {
             writes,
             chunk,
             offset,
+            mirror_epoch,
             word_len,
             first,
             persistent_idx,
+            mirror_count,
             slot,
             kind,
-            _pad: [0; 2],
         };
     }
 }
@@ -4919,8 +4936,16 @@ impl DirectMemo {
         if s.tag & 1 == 0 {
             s.tag |= 1;
         }
-        self.handle_mru = *s;
-        Ok((s.answer != DirectSlot::NONE).then_some(s.answer))
+        let matched = *s;
+        if self.handle_mru.slot_va != matched.slot_va
+            || self.handle_mru.end_flags != matched.end_flags
+            || self.handle_mru.rec_key != matched.rec_key
+            || self.handle_mru.tag != matched.tag
+            || self.handle_mru.answer != matched.answer
+        {
+            self.handle_mru = matched;
+        }
+        Ok((matched.answer != DirectSlot::NONE).then_some(matched.answer))
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -8671,9 +8696,11 @@ impl State {
         cbv: bool,
         heap_bounds: &mut Option<DirectHeapBounds>,
     ) -> Option<u64> {
-        self.direct_constants_cached_va(list, compute, d, cbv, heap_bounds, None)
+        let mut refresh_key = list.refresh_key();
+        self.direct_constants_cached_va(list, compute, d, cbv, heap_bounds, None, &mut refresh_key)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn direct_constants_cached_va(
         &mut self,
         list: &HostList,
@@ -8682,6 +8709,7 @@ impl State {
         cbv: bool,
         heap_bounds: &mut Option<DirectHeapBounds>,
         prefetched_va: Option<(usize, u64)>,
+        cached_refresh_key: &mut (u64, u64),
     ) -> Option<u64> {
         let (heap_key, slot_va) = match prefetched_va {
             Some(pair) => pair,
@@ -8696,7 +8724,7 @@ impl State {
         };
         let end_flags = d.end | if cbv { DIRECT_CBV_KEY } else { 0 };
         let probe = self.direct.prefetch_handle_miss_probe(slot_va, end_flags);
-        let refresh_key = list.refresh_key();
+        let refresh_key = *cached_refresh_key;
         let (rec_i, rec_gen) = crate::descriptor::view_head(slot_va)?;
         let set = match self.direct.get_handle_with_probe(
             refresh_key,
@@ -8727,7 +8755,8 @@ impl State {
                     &View::Constant(address, size) => (true, (address, size)),
                     view => {
                         let permanent = crate::descriptor::key_never_expires(rec_i, rec_gen);
-                        match Self::resolve_non_constant_direct(
+                        let mut maybe_refreshed = false;
+                        let non_const_res = Self::resolve_non_constant_direct(
                             d.end,
                             direct_buffers_host(),
                             || {
@@ -8742,6 +8771,7 @@ impl State {
                                 range
                             },
                             |address, len, size| {
+                                maybe_refreshed = true;
                                 self.direct_buffer_view_range(
                                     list,
                                     refresh_key,
@@ -8753,7 +8783,11 @@ impl State {
                                     cbv,
                                 )
                             },
-                        ) {
+                        );
+                        if maybe_refreshed {
+                            *cached_refresh_key = list.refresh_key();
+                        }
+                        match non_const_res {
                             Some(Ok(range)) => (false, range),
                             Some(Err((gpu, keep))) => {
                                 if keep {
@@ -8818,6 +8852,7 @@ impl State {
         let Some(at) =
             table_constants(list, host, &mut self.memo, &mut self.fed_held_list, address, size)
         else {
+            *cached_refresh_key = list.refresh_key();
             return None;
         };
         let mut keep = !matches!(at, Constants::Owned(..));
@@ -8828,6 +8863,7 @@ impl State {
             }
             None => None,
         };
+        *cached_refresh_key = list.refresh_key();
         if keep {
             let store_key = if gpu.is_some() { key } else { (address, size, end_flags) };
             self.direct.put(store_key, gpu);
@@ -9603,6 +9639,7 @@ impl State {
     ) -> bool {
         let _zc = larp_tracy::zone_fine!("bind: root_cbvs");
         let mut dc_heap_bounds: Option<DirectHeapBounds> = None;
+        let mut refresh_key = list.refresh_key();
         let opt_on = crate::descriptor::draw_cpu_opt_enabled();
         let mut prefetched_va: Option<(usize, u64)> = None;
         for (idx, &(slot, param)) in root_cbvs.iter().enumerate() {
@@ -9628,6 +9665,7 @@ impl State {
                             true,
                             &mut dc_heap_bounds,
                             cur_prefetched,
+                            &mut refresh_key,
                         )
                     })
                     .filter(|gpu| gpu % 256 == 0)
@@ -13425,6 +13463,17 @@ impl State {
             && ((lm & LASTS_MASK_OPENING) == 0 || b.counts.objects == now.objects)
     }
 
+    /// Returns whether `StageTableHitCache` remains live after
+    /// `stage_lists_stand_miss` resolves a `StandMiss`.
+    /// Transient slot misses only clear that slot when `stand()` did not touch
+    /// counts/epochs; persistent misses or `touched == true` require disabling
+    /// further hit-cache lookups for the remainder of the draw.
+    #[cfg(any(not(feature = "diagnostics"), test))]
+    #[inline(always)]
+    fn stage_lists_post_stand_miss_cache_live(at: At, touched: bool) -> bool {
+        matches!(at, At::Slot(_)) && !touched
+    }
+
     #[inline(never)]
     fn stage_lists(
         &mut self,
@@ -13579,95 +13628,288 @@ impl State {
             Sampler,
             Undescribed { slot: u8, table: u64 },
             NeedFullCheck { at: At, described: Described, first: u32, table: u64, writes: u64 },
-            StandMiss { at: At, described: Described, first: u32, table: u64, writes: u64 },
+            AlreadyStood {
+                at: At,
+                table: u64,
+                has_selected: bool,
+                reach: u32,
+                needs_slot_views: bool,
+            },
         }
         #[cfg(not(feature = "diagnostics"))]
         let mut fast_break = FastBreak::None;
         // Hoist `roots`, `table_slots`, `persistent`, `strip_packed`, `dirty_ring`,
         // `mirror_epoch`, and `heap.bounds()` across the common all-standing fast loop
-        // (100% safe Rust via disjoint field borrows). Any miss passes already-loaded
-        // metadata straight into the full loop at `tp_idx` so `roots`, `heap.bounds()`,
-        // `table_slots`, `tablefill::writes(i)`, and failed standing checks never repeat.
+        // (100% safe Rust via disjoint field borrows). When a table hits `StandMiss`,
+        // resolve it via `stage_lists_stand_miss` and resume scanning `tables[tp_idx + 1..]`
+        // in the hoisted fast loop instead of dropping the rest of the draw onto the slow
+        // loop. Non-simple shapes, sampler fallbacks, and undescribed slots exit to the
+        // slow loop at `tp_idx`.
         #[cfg(not(feature = "diagnostics"))]
         if probe.is_none() {
             let table_gen = self.table_gen[c];
-            let roots: &[Root] = if compute { &self.compute } else { &self.graphics };
-            let table_slots: &[SlotTable] = &self.table_slots[c];
-            let persistent = &self.persistent;
-            let hit_cache = &mut self.stage_table_hits[c];
             let part = self.part;
-            let scratch_lists = &mut self.scratch.lists;
-            let scratch_made = &mut self.scratch.made;
-            let cache_live = hit_cache.sync_context(
-                slot_gen,
-                table_gen,
-                persistent.epoch,
-                part,
-                list_id,
-                live_serial,
-                heap_key,
-                pack_t252,
-                mirror_epoch,
-                now_shift_epoch,
-                now,
-            );
-            // `s0` was prefetched before `stage_counts`/`heap.bounds()`/`dirty_ring.epoch()`;
-            // now pull `Built` CL0+CL1+CL2 ahead of iteration 0 even when `hit_cache` is live
-            // so direct-mapped misses do not stall on cold `Box<Built>` cache lines.
-            if let Some(tp0) = tables.first()
-                && let Some(s0) = table_slots.get(usize::from(tp0.slot))
-                && s0.state_gen == slot_gen
-            {
-                match s0.described {
-                    Described::Transient(_) => prefetch_built_cl0_cl1(&s0.built),
-                    Described::Persistent(i) => persistent.prefetch(i),
-                    Described::None => {}
-                }
-            }
-            while tp_idx < tables.len() {
-                let table_plan = &tables[tp_idx];
-                // 2-stage lookahead: bring `TablePlan`+`SlotTable` at +2, and
-                // `Box<Built>` CL0+CL1+CL2 at +1 (whose `SlotTable` was warmed
-                // by the previous step or function entry).
-                if let Some(tp2) = tables.get(tp_idx + 2) {
-                    prefetch_t0(tp2 as *const crate::pipeline::host::TablePlan);
-                    if let Some(s2) = table_slots.get(usize::from(tp2.slot)) {
-                        prefetch_t0(s2 as *const SlotTable);
-                    }
-                }
-                if let Some(next_tp) = tables.get(tp_idx + 1)
-                    && let Some(ns) = table_slots.get(usize::from(next_tp.slot))
-                    && ns.state_gen == slot_gen
+            let mut cache_live = {
+                let now: &Counts = bctx.stage_counts.as_ref().unwrap();
+                self.stage_table_hits[c].sync_context(
+                    slot_gen,
+                    table_gen,
+                    self.persistent.epoch,
+                    part,
+                    list_id,
+                    live_serial,
+                    heap_key,
+                    pack_t252,
+                    mirror_epoch,
+                    now_shift_epoch,
+                    now,
+                )
+            };
+            loop {
+                let mut stand_miss: Option<(At, Described, u32, u64, u64)> = None;
                 {
-                    match ns.described {
-                        Described::Transient(_) => prefetch_built_cl0_cl1(&ns.built),
-                        Described::Persistent(i) => persistent.prefetch(i),
-                        Described::None => {}
+                    let roots: &[Root] = if compute { &self.compute } else { &self.graphics };
+                    let table_slots: &[SlotTable] = &self.table_slots[c];
+                    let persistent = &self.persistent;
+                    let hit_cache = &mut self.stage_table_hits[c];
+                    let now: &Counts = bctx.stage_counts.as_ref().unwrap();
+                    let scratch_lists = &mut self.scratch.lists;
+                    let scratch_made = &mut self.scratch.made;
+                    // Pull `Built` CL0+CL1+CL2 ahead of the current entry even when `hit_cache`
+                    // is live so direct-mapped misses (and post-`StandMiss` resumes) do not stall
+                    // on cold `Box<Built>` cache lines.
+                    if let Some(tp0) = tables.get(tp_idx)
+                        && let Some(s0) = table_slots.get(usize::from(tp0.slot))
+                        && s0.state_gen == slot_gen
+                    {
+                        match s0.described {
+                            Described::Transient(_) => prefetch_built_cl0_cl1(&s0.built),
+                            Described::Persistent(i) => persistent.prefetch(i),
+                            Described::None => {}
+                        }
+                    }
+                    while tp_idx < tables.len() {
+                        let table_plan = &tables[tp_idx];
+                        // 2-stage lookahead: bring `TablePlan`+`SlotTable` at +2, and
+                        // `Box<Built>` CL0+CL1+CL2 at +1 (whose `SlotTable` was warmed
+                        // by the previous step or function entry).
+                        if let Some(tp2) = tables.get(tp_idx + 2) {
+                            prefetch_t0(tp2 as *const crate::pipeline::host::TablePlan);
+                            if let Some(s2) = table_slots.get(usize::from(tp2.slot)) {
+                                prefetch_t0(s2 as *const SlotTable);
+                            }
+                        }
+                        if let Some(next_tp) = tables.get(tp_idx + 1)
+                            && let Some(ns) = table_slots.get(usize::from(next_tp.slot))
+                            && ns.state_gen == slot_gen
+                        {
+                            match ns.described {
+                                Described::Transient(_) => prefetch_built_cl0_cl1(&ns.built),
+                                Described::Persistent(i) => persistent.prefetch(i),
+                                Described::None => {}
+                            }
+                        }
+                        let slot = table_plan.slot;
+                        let Some(&Root::Table(table)) = roots.get(usize::from(slot)) else {
+                            tp_idx += 1;
+                            continue;
+                        };
+                        let at_byte = table.wrapping_sub(heap_start);
+                        if at_byte >= heap_span {
+                            fast_break = FastBreak::Sampler;
+                            break;
+                        }
+                        let first = (at_byte >> heap_shift) as u32;
+                        if cache_live
+                            && let Some((hit_at, hit)) = hit_cache.lookup(
+                                slot,
+                                table,
+                                first,
+                                mirror_epoch,
+                                |base, cnt, since, now_ep| {
+                                    dirty_ring.is_range_clean_at(base, cnt, since, now_ep)
+                                },
+                                crate::tablefill::writes,
+                            )
+                            && table_plan_simple_shape(table_plan, hit.word_len as usize)
+                        {
+                            fast_hits += 1;
+                            let placed = Placed {
+                                slot,
+                                source: Source::table(hit_at),
+                                len: hit.word_len,
+                                chunk: hit.chunk,
+                                offset: hit.offset,
+                            };
+                            if first_chunk == 0 {
+                                first_chunk = placed.chunk;
+                            } else if placed.chunk != first_chunk {
+                                all_same_chunk = false;
+                            }
+                            if made_inline_all {
+                                write_made_inline(
+                                    &mut bctx.made_offsets,
+                                    &mut bctx.made_mask,
+                                    scratch_made,
+                                    placed.slot,
+                                    (placed.offset * 8) as u32,
+                                );
+                            }
+                            push_start(scratch_lists, ls_opt, &mut starts_buf, &mut starts_len, placed);
+                            tp_idx += 1;
+                            continue;
+                        }
+                        let Some(slot_entry) = table_slots
+                            .get(usize::from(slot))
+                            .filter(|s| s.state_gen == slot_gen && s.table == table)
+                        else {
+                            fast_break = FastBreak::Undescribed { slot, table };
+                            break;
+                        };
+                        let described = slot_entry.described;
+                        let (at, b, writes) = match described {
+                            Described::Transient(_) => (At::Slot(slot), &*slot_entry.built, 0),
+                            Described::Persistent(i) => {
+                                let Some(b) = persistent.get(i) else {
+                                    let writes = crate::tablefill::writes(i);
+                                    stand_miss = Some((At::Persistent(i), described, first, table, writes));
+                                    break;
+                                };
+                                (At::Persistent(i), b, crate::tablefill::writes(i))
+                            }
+                            Described::None => {
+                                fast_break = FastBreak::Undescribed { slot, table };
+                                break;
+                            }
+                        };
+                        let base_standing = b.made
+                            && b.part == part
+                            && b.list == list_id
+                            && b.live == live_serial
+                            && b.heap == heap_key
+                            && b.writes == writes
+                            && (!pack_t252 || !b.has_dynamic_slots || b.shift_epoch == now_shift_epoch);
+                        if !base_standing {
+                            stand_miss = Some((at, described, first, table, writes));
+                            break;
+                        }
+                        // Check CL0/CL1 shape gates before touching CL2 `b.counts` in
+                        // `standing_invalidation_fresh` so `NeedFullCheck` exits skip CL2.
+                        let simple_shape = b.owed == 0
+                            && !b.has_packed_shift
+                            && !b.has_bytes
+                            && table_plan_simple_shape(table_plan, b.word_len);
+                        if !simple_shape {
+                            fast_break = FastBreak::NeedFullCheck { at, described, first, table, writes };
+                            break;
+                        }
+                        if !Self::standing_invalidation_fresh(b, now) {
+                            stand_miss = Some((at, described, first, table, writes));
+                            break;
+                        }
+                        let mirror_ok = match b.mirror_fresh_fast(first, mirror_epoch) {
+                            Some(ok) => ok,
+                            None => b.mirror_fresh_advance_slow(dirty_ring, first, mirror_epoch),
+                        };
+                        if !mirror_ok {
+                            stand_miss = Some((at, described, first, table, writes));
+                            break;
+                        }
+                        if hit_cache.valid {
+                            hit_cache.record(
+                                slot,
+                                table,
+                                first,
+                                at,
+                                writes,
+                                b.word_len as u32,
+                                b.chunk,
+                                b.offset,
+                                b.mirror_count,
+                                mirror_epoch,
+                            );
+                        }
+                        fast_hits += 1;
+                        let placed = Placed {
+                            slot,
+                            source: Source::table(at),
+                            len: b.word_len as u32,
+                            chunk: b.chunk,
+                            offset: b.offset,
+                        };
+                        if first_chunk == 0 {
+                            first_chunk = placed.chunk;
+                        } else if placed.chunk != first_chunk {
+                            all_same_chunk = false;
+                        }
+                        if made_inline_all {
+                            write_made_inline(
+                                &mut bctx.made_offsets,
+                                &mut bctx.made_mask,
+                                scratch_made,
+                                placed.slot,
+                                (placed.offset * 8) as u32,
+                            );
+                        }
+                        push_start(scratch_lists, ls_opt, &mut starts_buf, &mut starts_len, placed);
+                        tp_idx += 1;
                     }
                 }
-                let slot = table_plan.slot;
-                let Some(&Root::Table(table)) = roots.get(usize::from(slot)) else {
-                    tp_idx += 1;
-                    continue;
-                };
-                let at_byte = table.wrapping_sub(heap_start);
-                if at_byte >= heap_span {
-                    fast_break = FastBreak::Sampler;
+                let Some((at, described, first, table, writes)) = stand_miss else {
                     break;
+                };
+                let table_plan = &tables[tp_idx];
+                let slot = table_plan.slot;
+                let has_selected = !(table_plan.indexed.is_empty()
+                    && table_plan.halves.last().is_none_or(|&k| k < LIST_MOST));
+                if has_selected {
+                    let ls = ensure_ls(&mut self.scratch.lists, ls_opt, &starts_buf, &mut starts_len);
+                    self.stage_lists_select_picks(compute, table_plan, &mut ls.selected);
                 }
-                let first = (at_byte >> heap_shift) as u32;
-                if cache_live
-                    && let Some((hit_at, hit)) = hit_cache.lookup(slot, table, first, crate::tablefill::writes)
-                    && table_plan_simple_shape(table_plan, hit.word_len as usize)
-                {
-                    fast_hits += 1;
-                    let placed = Placed {
+                let picks: &[u32] = if has_selected {
+                    &ls_opt.as_deref().unwrap().selected[..]
+                } else {
+                    &table_plan.halves
+                };
+                let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
+                let needs_slot_views = table_plan.every_slot || !table_plan.slot_bits.is_empty();
+                let (touched, stood_placed) = {
+                    let now: &Counts = bctx.stage_counts.as_ref().unwrap();
+                    let stand_req = StageListsStandReq {
+                        list,
+                        bl,
+                        table_plan,
+                        at,
                         slot,
-                        source: Source::table(hit_at),
-                        len: hit.word_len,
-                        chunk: hit.chunk,
-                        offset: hit.offset,
+                        table,
+                        first,
+                        described,
+                        writes,
+                        now,
+                        pack_t252,
+                        now_shift_epoch,
+                        reads: Reads { bits: &table_plan.named_bits, picks },
+                        shared_reads,
+                        reach,
+                        compute,
+                        stores,
+                        needs_slot_views,
+                        strip_packed,
+                        has_probe_target: false,
                     };
+                    self.stage_lists_stand_miss(&stand_req, &mut bctx.stage_ctx_cache, &mut bctx.dir_pin)?
+                };
+                if touched {
+                    stage_touched = true;
+                    if pack_t252 {
+                        now_shift_epoch = host.table_shift_epoch();
+                        bctx.cached_shift_epoch = Some(now_shift_epoch);
+                        shift_epoch_dirty = false;
+                    }
+                    self.stage_table_hits[c].invalidate_all();
+                }
+                cache_live &= Self::stage_lists_post_stand_miss_cache_live(at, touched);
+                if let Some(placed) = stood_placed {
                     if first_chunk == 0 {
                         first_chunk = placed.chunk;
                     } else if placed.chunk != first_chunk {
@@ -13677,102 +13919,24 @@ impl State {
                         write_made_inline(
                             &mut bctx.made_offsets,
                             &mut bctx.made_mask,
-                            scratch_made,
+                            &mut self.scratch.made,
                             placed.slot,
                             (placed.offset * 8) as u32,
                         );
+                        made_dirty = true;
                     }
-                    push_start(scratch_lists, ls_opt, &mut starts_buf, &mut starts_len, placed);
+                    push_start(&mut self.scratch.lists, ls_opt, &mut starts_buf, &mut starts_len, placed);
                     tp_idx += 1;
                     continue;
                 }
-                let Some(slot_entry) = table_slots
-                    .get(usize::from(slot))
-                    .filter(|s| s.state_gen == slot_gen && s.table == table)
-                else {
-                    fast_break = FastBreak::Undescribed { slot, table };
-                    break;
+                fast_break = FastBreak::AlreadyStood {
+                    at,
+                    table,
+                    has_selected,
+                    reach,
+                    needs_slot_views,
                 };
-                let described = slot_entry.described;
-                let (at, b, writes) = match described {
-                    Described::Transient(_) => (At::Slot(slot), &*slot_entry.built, 0),
-                    Described::Persistent(i) => {
-                        let Some(b) = persistent.get(i) else {
-                            let writes = crate::tablefill::writes(i);
-                            fast_break = FastBreak::StandMiss {
-                                at: At::Persistent(i),
-                                described,
-                                first,
-                                table,
-                                writes,
-                            };
-                            break;
-                        };
-                        (At::Persistent(i), b, crate::tablefill::writes(i))
-                    }
-                    Described::None => {
-                        fast_break = FastBreak::Undescribed { slot, table };
-                        break;
-                    }
-                };
-                let base_standing = b.made
-                    && b.part == part
-                    && b.list == list_id
-                    && b.live == live_serial
-                    && b.heap == heap_key
-                    && b.writes == writes
-                    && (!pack_t252 || !b.has_dynamic_slots || b.shift_epoch == now_shift_epoch);
-                if !base_standing {
-                    fast_break = FastBreak::StandMiss { at, described, first, table, writes };
-                    break;
-                }
-                // Check CL0/CL1 shape gates before touching CL2 `b.counts` in
-                // `standing_invalidation_fresh` so `NeedFullCheck` exits skip CL2.
-                let simple_shape = b.owed == 0
-                    && !b.has_packed_shift
-                    && !b.has_bytes
-                    && table_plan_simple_shape(table_plan, b.word_len);
-                if !simple_shape {
-                    fast_break = FastBreak::NeedFullCheck { at, described, first, table, writes };
-                    break;
-                }
-                if !Self::standing_invalidation_fresh(b, now) {
-                    fast_break = FastBreak::StandMiss { at, described, first, table, writes };
-                    break;
-                }
-                let mirror_ok = match b.mirror_fresh_fast(first, mirror_epoch) {
-                    Some(ok) => ok,
-                    None => b.mirror_fresh_advance_slow(dirty_ring, first, mirror_epoch),
-                };
-                if !mirror_ok {
-                    fast_break = FastBreak::StandMiss { at, described, first, table, writes };
-                    break;
-                }
-                hit_cache.record(slot, table, first, at, writes, b.word_len as u32, b.chunk, b.offset);
-                fast_hits += 1;
-                let placed = Placed {
-                    slot,
-                    source: Source::table(at),
-                    len: b.word_len as u32,
-                    chunk: b.chunk,
-                    offset: b.offset,
-                };
-                if first_chunk == 0 {
-                    first_chunk = placed.chunk;
-                } else if placed.chunk != first_chunk {
-                    all_same_chunk = false;
-                }
-                if made_inline_all {
-                    write_made_inline(
-                        &mut bctx.made_offsets,
-                        &mut bctx.made_mask,
-                        scratch_made,
-                        placed.slot,
-                        (placed.offset * 8) as u32,
-                    );
-                }
-                push_start(scratch_lists, ls_opt, &mut starts_buf, &mut starts_len, placed);
-                tp_idx += 1;
+                break;
             }
             if made_inline_all && fast_hits != 0 {
                 made_dirty = true;
@@ -13789,7 +13953,7 @@ impl State {
             }
             let slot = table_plan.slot;
             #[cfg(not(feature = "diagnostics"))]
-            let (table, first, described, at, writes, skip_fast_check) =
+            let (table, first, described, at, writes, already_stood) =
                 match std::mem::replace(&mut fast_break, FastBreak::None) {
                     FastBreak::Sampler => {
                         self.stage_lists_sampler_fallback(list, table_plan, compute, stores);
@@ -13806,11 +13970,15 @@ impl State {
                         return None;
                     }
                     FastBreak::NeedFullCheck { at, described, first, table, writes } => {
-                        (table, first, described, at, writes, false)
+                        (table, first, described, at, writes, None)
                     }
-                    FastBreak::StandMiss { at, described, first, table, writes } => {
-                        (table, first, described, at, writes, true)
-                    }
+                    FastBreak::AlreadyStood {
+                        at,
+                        table,
+                        has_selected,
+                        reach,
+                        needs_slot_views,
+                    } => (table, 0, Described::None, at, 0, Some((has_selected, reach, needs_slot_views))),
                     FastBreak::None => {
                         let Some(&Root::Table(table)) =
                             self.roots_ref(compute).get(usize::from(slot))
@@ -13845,11 +14013,11 @@ impl State {
                             Described::Persistent(i) => crate::tablefill::writes(i),
                             _ => 0,
                         };
-                        (table, first, described, at, writes, false)
+                        (table, first, described, at, writes, None)
                     }
                 };
             #[cfg(feature = "diagnostics")]
-            let (table, first, described, at, writes, skip_fast_check) = {
+            let (table, first, described, at, writes, already_stood) = {
                 let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                     continue;
                 };
@@ -13882,7 +14050,7 @@ impl State {
                     Described::Persistent(i) => crate::tablefill::writes(i),
                     _ => 0,
                 };
-                (table, first, described, at, writes, false)
+                (table, first, described, at, writes, None::<(bool, u32, bool)>)
             };
             if shift_epoch_dirty {
                 now_shift_epoch = host.table_shift_epoch();
@@ -13890,132 +14058,135 @@ impl State {
                 shift_epoch_dirty = false;
             }
             let probe_target = probe.and_then(|(target, pslot)| (pslot == slot).then_some(target));
-            let maybe_built = if skip_fast_check {
-                None
-            } else {
-                match at {
-                    At::Slot(s) => self.table_slots[c].get(usize::from(s)).map(|st| &*st.built),
-                    At::Persistent(i) => self.persistent.get(i),
-                }
-            };
             let has_selected;
             let needs_slot_views;
             let reach;
-            let fast_placed = {
-                // The entries the stage reads beside those it names: those it
-                // selects by a root constant, those it moves halves through (a
-                // range of several views names only its first).
-                has_selected = !(table_plan.indexed.is_empty() && table_plan.halves.last().is_none_or(|&k| k < LIST_MOST));
-                if has_selected {
-                    let ls = ensure_ls(&mut self.scratch.lists, ls_opt, &starts_buf, &mut starts_len);
-                    self.stage_lists_select_picks(compute, table_plan, &mut ls.selected);
-                }
-                let picks: &[u32] = if has_selected {
-                    &ls_opt.as_deref().unwrap().selected[..]
-                } else {
-                    &table_plan.halves
-                };
-                reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
-                needs_slot_views = table_plan.every_slot || !table_plan.slot_bits.is_empty();
-                // Fast path: table already stands under `now` and owes no work for `reads`.
-                // Defers constructing `Reads` (`&table_plan.named_bits`, which straddles CL0/CL1)
-                // until `b.owed != 0`, `needs_slot_views && b.has_bytes`, or a miss.
-                if let Some(b) = maybe_built
-                    && b.made
-                    && b.part == self.part
-                    && b.list == list_id
-                    && b.live == live_serial
-                    && b.heap == heap_key
-                    && b.writes == writes
-                    && (!pack_t252 || !b.has_dynamic_slots || b.shift_epoch == now_shift_epoch)
-                    && !b.moved_stale(now.moved)
-                    && ((b.lasts_mask & LASTS_MASK_COUNTS) == 0
-                        || (b.counts.buffers == now.buffers && b.counts.textures == now.textures))
-                    && ((b.lasts_mask & LASTS_MASK_OPENING) == 0 || b.counts.objects == now.objects)
-                    && (b.owed == 0 || !built_owes_reads(b, Reads { bits: &table_plan.named_bits, picks }))
-                    && b.mirror_fresh_advance(dirty_ring, first, mirror_epoch)
-                {
-                    let owed = b.owed;
-                    let len = b.word_len;
-                    let needs_strip = strip_packed && b.has_packed_shift;
-                    let no_byte_slots = !needs_slot_views
-                        || !b.has_bytes
-                        || bytes_disjoint_from_slot_views(b, table_plan, Reads { bits: &table_plan.named_bits, picks });
-                    let placed_if_simple = if probe_target.is_some()
-                        || !table_plan.half_dwords.is_empty()
-                        || reach as usize > len
-                    {
-                        None
-                    } else if !needs_strip && no_byte_slots {
-                        Some(Placed {
-                            slot,
-                            source: Source::table(at),
-                            len: len as u32,
-                            chunk: b.chunk,
-                            offset: b.offset,
-                        })
-                    } else {
-                        stage_lists_fast_slot_table(
-                            b,
-                            table_plan,
-                            Reads { bits: &table_plan.named_bits, picks },
-                            at,
-                            slot,
-                            len as u32,
-                            needs_strip,
-                            needs_slot_views,
-                            no_byte_slots,
-                        )
-                    };
-                    Some((owed, placed_if_simple))
-                } else {
-                    None
-                }
-            };
-            let placed_opt = if let Some((owed, placed_if_simple)) = fast_placed {
-                found_hits += 1;
-                if owed == 0 {
-                    skipped_hits += 1;
-                }
-                placed_if_simple
+            let placed_opt = if let Some((hs, r, nsv)) = already_stood {
+                has_selected = hs;
+                reach = r;
+                needs_slot_views = nsv;
+                None
             } else {
-                let picks: &[u32] = if has_selected {
-                    &ls_opt.as_deref().unwrap().selected[..]
-                } else {
-                    &table_plan.halves
+                let maybe_built = match at {
+                    At::Slot(s) => self.table_slots[c].get(usize::from(s)).map(|st| &*st.built),
+                    At::Persistent(i) => self.persistent.get(i),
                 };
-                let stand_req = StageListsStandReq {
-                    list,
-                    bl,
-                    table_plan,
-                    at,
-                    slot,
-                    table,
-                    first,
-                    described,
-                    writes,
-                    now,
-                    pack_t252,
-                    now_shift_epoch,
-                    reads: Reads { bits: &table_plan.named_bits, picks },
-                    shared_reads,
-                    reach,
-                    compute,
-                    stores,
-                    needs_slot_views,
-                    strip_packed,
-                    has_probe_target: probe_target.is_some(),
-                };
-                let (touched, stood_placed) =
-                    self.stage_lists_stand_miss(&stand_req, &mut bctx.stage_ctx_cache, &mut bctx.dir_pin)?;
-                if touched {
-                    stage_touched = true;
-                    if pack_t252 {
-                        bctx.cached_shift_epoch = None;
-                        shift_epoch_dirty = true;
+                let fast_placed = {
+                    // The entries the stage reads beside those it names: those it
+                    // selects by a root constant, those it moves halves through (a
+                    // range of several views names only its first).
+                    has_selected = !(table_plan.indexed.is_empty() && table_plan.halves.last().is_none_or(|&k| k < LIST_MOST));
+                    if has_selected {
+                        let ls = ensure_ls(&mut self.scratch.lists, ls_opt, &starts_buf, &mut starts_len);
+                        self.stage_lists_select_picks(compute, table_plan, &mut ls.selected);
                     }
+                    let picks: &[u32] = if has_selected {
+                        &ls_opt.as_deref().unwrap().selected[..]
+                    } else {
+                        &table_plan.halves
+                    };
+                    reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
+                    needs_slot_views = table_plan.every_slot || !table_plan.slot_bits.is_empty();
+                    // Fast path: table already stands under `now` and owes no work for `reads`.
+                    // Defers constructing `Reads` (`&table_plan.named_bits`, which straddles CL0/CL1)
+                    // until `b.owed != 0`, `needs_slot_views && b.has_bytes`, or a miss.
+                    if let Some(b) = maybe_built
+                        && b.made
+                        && b.part == self.part
+                        && b.list == list_id
+                        && b.live == live_serial
+                        && b.heap == heap_key
+                        && b.writes == writes
+                        && (!pack_t252 || !b.has_dynamic_slots || b.shift_epoch == now_shift_epoch)
+                        && !b.moved_stale(now.moved)
+                        && ((b.lasts_mask & LASTS_MASK_COUNTS) == 0
+                            || (b.counts.buffers == now.buffers && b.counts.textures == now.textures))
+                        && ((b.lasts_mask & LASTS_MASK_OPENING) == 0 || b.counts.objects == now.objects)
+                        && (b.owed == 0 || !built_owes_reads(b, Reads { bits: &table_plan.named_bits, picks }))
+                        && b.mirror_fresh_advance(dirty_ring, first, mirror_epoch)
+                    {
+                        let owed = b.owed;
+                        let len = b.word_len;
+                        let needs_strip = strip_packed && b.has_packed_shift;
+                        let no_byte_slots = !needs_slot_views
+                            || !b.has_bytes
+                            || bytes_disjoint_from_slot_views(b, table_plan, Reads { bits: &table_plan.named_bits, picks });
+                        let placed_if_simple = if probe_target.is_some()
+                            || !table_plan.half_dwords.is_empty()
+                            || reach as usize > len
+                        {
+                            None
+                        } else if !needs_strip && no_byte_slots {
+                            Some(Placed {
+                                slot,
+                                source: Source::table(at),
+                                len: len as u32,
+                                chunk: b.chunk,
+                                offset: b.offset,
+                            })
+                        } else {
+                            stage_lists_fast_slot_table(
+                                b,
+                                table_plan,
+                                Reads { bits: &table_plan.named_bits, picks },
+                                at,
+                                slot,
+                                len as u32,
+                                needs_strip,
+                                needs_slot_views,
+                                no_byte_slots,
+                            )
+                        };
+                        Some((owed, placed_if_simple))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((owed, placed_if_simple)) = fast_placed {
+                    found_hits += 1;
+                    if owed == 0 {
+                        skipped_hits += 1;
+                    }
+                    placed_if_simple
+                } else {
+                    let picks: &[u32] = if has_selected {
+                        &ls_opt.as_deref().unwrap().selected[..]
+                    } else {
+                        &table_plan.halves
+                    };
+                    let stand_req = StageListsStandReq {
+                        list,
+                        bl,
+                        table_plan,
+                        at,
+                        slot,
+                        table,
+                        first,
+                        described,
+                        writes,
+                        now,
+                        pack_t252,
+                        now_shift_epoch,
+                        reads: Reads { bits: &table_plan.named_bits, picks },
+                        shared_reads,
+                        reach,
+                        compute,
+                        stores,
+                        needs_slot_views,
+                        strip_packed,
+                        has_probe_target: probe_target.is_some(),
+                    };
+                    let (touched, stood_placed) =
+                        self.stage_lists_stand_miss(&stand_req, &mut bctx.stage_ctx_cache, &mut bctx.dir_pin)?;
+                    if touched {
+                        stage_touched = true;
+                        if pack_t252 {
+                            bctx.cached_shift_epoch = None;
+                            shift_epoch_dirty = true;
+                        }
+                    }
+                    stood_placed
                 }
-                stood_placed
             };
             if let Some(placed) = placed_opt {
                 if first_chunk == 0 {
@@ -14529,16 +14700,33 @@ impl State {
     /// Computes `(dense_exact, reads_mask)` over `entries` in a single pass.
     /// Uses a single-`u64` register fast path for `n_words <= 8` (and `<= 64`)
     /// with a pigeonhole end check instead of a loop-carried duplicate dependency.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     fn scan_entries_reads_dense(
         entries: &[u32],
         n_words: usize,
         reads_single: bool,
         reads_bits0: u64,
-        mut has_read: impl FnMut(u32) -> bool,
+        has_read: impl FnMut(u32) -> bool,
     ) -> (bool, [u64; 2]) {
+        let (dense_ok, reads_mask, _) =
+            Self::scan_entries_reads_dense_full(entries, n_words, reads_single, reads_bits0, has_read);
+        (dense_ok, reads_mask)
+    }
+
+    /// Like [`Self::scan_entries_reads_dense`], also returning `any_unread` so
+    /// `stand_build_fresh` can skip `table_reuse` hashing/lookup when `unbuilt`
+    /// is active and any entry slot is not read by the stage.
+    #[inline]
+    fn scan_entries_reads_dense_full(
+        entries: &[u32],
+        n_words: usize,
+        reads_single: bool,
+        reads_bits0: u64,
+        mut has_read: impl FnMut(u32) -> bool,
+    ) -> (bool, [u64; 2], bool) {
         if n_words == 0 || n_words > table_reuse::MAX_REUSE_COUNT as usize {
-            return (false, [0; 2]);
+            return (false, [0; 2], false);
         }
         if n_words <= 8 {
             let mut seen0 = 0u64;
@@ -14550,9 +14738,11 @@ impl State {
                     }
                 }
                 let dense_ok = entries.len() == n_words && seen0 == ((1u64 << n_words) - 1);
-                return (dense_ok, [seen0 & reads_bits0, 0]);
+                let reads0 = seen0 & reads_bits0;
+                return (dense_ok, [reads0, 0], reads0 != seen0);
             }
             let mut reads0 = 0u64;
+            let mut any_unread = false;
             for &e in entries {
                 let k = e & crate::tablefill::INDEX;
                 let ku = k as usize;
@@ -14561,11 +14751,13 @@ impl State {
                     seen0 |= bit;
                     if has_read(k) {
                         reads0 |= bit;
+                    } else {
+                        any_unread = true;
                     }
                 }
             }
             let dense_ok = entries.len() == n_words && seen0 == ((1u64 << n_words) - 1);
-            return (dense_ok, [reads0, 0]);
+            return (dense_ok, [reads0, 0], any_unread);
         }
         if n_words <= 64 {
             let mut seen0 = 0u64;
@@ -14578,9 +14770,11 @@ impl State {
                     }
                 }
                 let dense_ok = entries.len() == n_words && seen0 == target;
-                return (dense_ok, [seen0 & reads_bits0, 0]);
+                let reads0 = seen0 & reads_bits0;
+                return (dense_ok, [reads0, 0], reads0 != seen0);
             }
             let mut reads0 = 0u64;
+            let mut any_unread = false;
             for &e in entries {
                 let k = e & crate::tablefill::INDEX;
                 let ku = k as usize;
@@ -14589,14 +14783,17 @@ impl State {
                     seen0 |= bit;
                     if has_read(k) {
                         reads0 |= bit;
+                    } else {
+                        any_unread = true;
                     }
                 }
             }
             let dense_ok = entries.len() == n_words && seen0 == target;
-            return (dense_ok, [reads0, 0]);
+            return (dense_ok, [reads0, 0], any_unread);
         }
         let mut seen = [0u64; 2];
         let mut reads_mask = [0u64; 2];
+        let mut any_unread = false;
         if reads_single {
             for &e in entries {
                 let ku = (e & crate::tablefill::INDEX) as usize;
@@ -14605,6 +14802,7 @@ impl State {
                 }
             }
             reads_mask[0] = seen[0] & reads_bits0;
+            any_unread = reads_mask[0] != seen[0] || seen[1] != 0;
         } else {
             for &e in entries {
                 let k = e & crate::tablefill::INDEX;
@@ -14615,6 +14813,8 @@ impl State {
                     seen[w] |= bit;
                     if has_read(k) {
                         reads_mask[w] |= bit;
+                    } else {
+                        any_unread = true;
                     }
                 }
             }
@@ -14622,7 +14822,7 @@ impl State {
         let dense_ok = entries.len() == n_words
             && seen[0] == u64::MAX
             && seen[1] == (u64::MAX >> (128 - n_words));
-        (dense_ok, reads_mask)
+        (dense_ok, reads_mask, any_unread)
     }
 
     #[inline(never)]
@@ -14652,12 +14852,13 @@ impl State {
             && all_in_heap
             && count > 0
             && count <= table_reuse::MAX_REUSE_COUNT;
+        let unbuilt = (bind_flags() & BIND_FLAG_UNBUILT) != 0;
         let opt_on = crate::descriptor::draw_cpu_opt_enabled();
         let mut reuse_dense_exact: Option<bool> = None;
         let reuse_key = if reuse_eligible {
-            // Fold `entries_cover_dense_exact` into the `reads_mask` scan (0 extra passes on miss)
-            // with a single-`u64` fast path for `count <= 8` / `<= 64`.
-            let (dense_ok, reads_mask) = Self::scan_entries_reads_dense(
+            // Fold `entries_cover_dense_exact` and `any_unread` into the `reads_mask` scan
+            // (0 extra passes on miss) with a single-`u64` fast path for `count <= 8` / `<= 64`.
+            let (dense_ok, reads_mask, any_unread) = Self::scan_entries_reads_dense_full(
                 &built.entries,
                 n_words,
                 reads_single,
@@ -14665,101 +14866,116 @@ impl State {
                 |k| req.reads.has(k),
             );
             reuse_dense_exact = Some(dense_ok);
-            let ground = table_reuse::Ground {
-                part: self.part,
-                list_id: req.list_id,
-                live_serial: self.live.serial(),
-                heap_key: ctx.heap_key,
-                moved: req.now.moved,
-                buffers: req.now.buffers,
-                textures: req.now.textures,
-                objects: req.now.objects,
-                shift_epoch: req.now_shift_epoch,
-                pack_t252: req.pack_t252,
-            };
-            let cache = self.table_reuse.get_or_insert_with(Default::default);
-            cache.set_ground(ground);
-            let key = cache.prepare_with_prefetch(
-                &built.entries,
-                req.layout,
-                count,
-                reads_mask,
-                opt_on,
-                |k| prefetch_t0((req.table + u64::from(k) * 32) as *const u8),
-                |k| {
-                    // SAFETY: `all_in_heap` guarantees `k < count <= req.in_heap` inside
-                    // the thread-private transient table.
-                    unsafe { ((req.table + u64::from(k) * 32) as *const [u64; 4]).read_unaligned() }
-                },
-            );
-            let ring_quad_now = crate::descriptor::indirection::slot_table_ring_current_quad();
-            if let Some(kept) = cache.find(key, req.layout, count, reads_mask, &built.entries, ring_quad_now) {
-                let (words_blocks, at_blocks, entries_blocks, records) = cache.slices(kept);
-                let wl = kept.word_len as usize;
-                let kept_stage_domains = kept.stage_domains;
-                let kept_has_dynamic_slots = kept.has_dynamic_slots;
-                let kept_has_fed_heap_ref = kept.has_fed_heap_ref;
-                let kept_lasts_mask = kept.lasts_mask;
-                let (kept_chunk, kept_offset, kept_ring_quad_abs) =
-                    (kept.chunk, kept.offset, kept.ring_quad_abs);
-                let kept_layout_hdr = kept.layout_hdr;
-                let records_len = records.len();
-                let src_align_bits = words_blocks.as_ptr() as usize
-                    | at_blocks.as_ptr() as usize
-                    | entries_blocks.as_ptr() as usize
-                    | records.as_ptr() as usize;
-                replace_copy_u32_blocks_inline(&mut built.words, words_blocks, wl);
-                replace_copy_u16_blocks_inline(&mut built.at, at_blocks, wl);
-                replace_copy_u32_blocks_inline(&mut built.entries, entries_blocks, records_len);
-                // `cache.find` just proved `self.records[rf..rf + records_len] == self.looked[..]`:
-                // copy into `built.records` preserving each `Vec`'s stable heap allocation/capacity
-                // instead of `mem::swap` ping-ponging buffers on every hit.
-                debug_assert_eq!(cache.looked_len(), records_len);
-                copy_raw_records_into(&mut built.records, records);
-                let all_aligned32 = ((src_align_bits | built.records.as_ptr() as usize) & 31) == 0;
-                debug_assert!(all_aligned32);
-                table_reuse::record_copy_alignment(all_aligned32);
-                built.word_len = wl;
-                built.filled_valid = true;
-                built.filled_null = title_null;
-                built.dirty_word_len = 0;
-                let owing_words = wl.div_ceil(64);
-                if built.owing.len() != owing_words {
-                    replace_zero_u64_inline(&mut built.owing, owing_words);
-                } else if built.owed > 0 {
-                    let hi = built.owing_hi.min(owing_words);
-                    let lo = built.owing_lo.min(hi);
-                    zero_u64_inline(&mut built.owing[lo..hi]);
+            if unbuilt && any_unread {
+                // Skip `table_reuse` hashing/lookup when `unbuilt` is active and any entry slot
+                // is unread: unread slots under `unbuilt` almost always yield `has_bytes` or
+                // `owed > 0` (unstorable), and skipping both lookup and insert guarantees zero
+                // stale hits (duplicate `prev_rec` unread slots still build cleanly on miss).
+                table_reuse::record_skip_unread();
+                None
+            } else {
+                let ground = table_reuse::Ground {
+                    part: self.part,
+                    list_id: req.list_id,
+                    live_serial: self.live.serial(),
+                    heap_key: ctx.heap_key,
+                    moved: req.now.moved,
+                    buffers: req.now.buffers,
+                    textures: req.now.textures,
+                    objects: req.now.objects,
+                    shift_epoch: req.now_shift_epoch,
+                    pack_t252: req.pack_t252,
+                };
+                let cache = self.table_reuse.get_or_insert_with(Default::default);
+                cache.set_ground(ground);
+                let key = cache.prepare_with_prefetch(
+                    &built.entries,
+                    req.layout,
+                    count,
+                    reads_mask,
+                    opt_on,
+                    |k| prefetch_t0((req.table + u64::from(k) * 32) as *const u8),
+                    |k| {
+                        // SAFETY: `all_in_heap` guarantees `k < count <= req.in_heap` inside
+                        // the thread-private transient table.
+                        unsafe { ((req.table + u64::from(k) * 32) as *const [u64; 4]).read_unaligned() }
+                    },
+                );
+                // When the cache is empty there is nothing to hit, so skip `find` and the
+                // ring-quad load while keeping `key` + `looked` populated for insertion.
+                let hit = if !cache.lists_empty() {
+                    let ring_quad_now = crate::descriptor::indirection::slot_table_ring_current_quad();
+                    cache.find(key, req.layout, count, reads_mask, &built.entries, ring_quad_now)
+                } else {
+                    None
+                };
+                if let Some(kept) = hit {
+                    let (words_blocks, at_blocks, entries_blocks, records) = cache.slices(kept);
+                    let wl = kept.word_len as usize;
+                    let kept_stage_domains = kept.stage_domains;
+                    let kept_has_dynamic_slots = kept.has_dynamic_slots;
+                    let kept_has_fed_heap_ref = kept.has_fed_heap_ref;
+                    let kept_lasts_mask = kept.lasts_mask;
+                    let (kept_chunk, kept_offset, kept_ring_quad_abs) =
+                        (kept.chunk, kept.offset, kept.ring_quad_abs);
+                    let kept_layout_hdr = kept.layout_hdr;
+                    let records_len = records.len();
+                    let src_align_bits = words_blocks.as_ptr() as usize
+                        | at_blocks.as_ptr() as usize
+                        | entries_blocks.as_ptr() as usize
+                        | records.as_ptr() as usize;
+                    replace_copy_u32_blocks_inline(&mut built.words, words_blocks, wl);
+                    replace_copy_u16_blocks_inline(&mut built.at, at_blocks, wl);
+                    replace_copy_u32_blocks_inline(&mut built.entries, entries_blocks, records_len);
+                    // `cache.find` just proved `self.records[rf..rf + records_len] == self.looked[..]`:
+                    // copy into `built.records` preserving each `Vec`'s stable heap allocation/capacity
+                    // instead of `mem::swap` ping-ponging buffers on every hit.
+                    debug_assert_eq!(cache.looked_len(), records_len);
+                    copy_raw_records_into(&mut built.records, records);
+                    let all_aligned32 = ((src_align_bits | built.records.as_ptr() as usize) & 31) == 0;
+                    debug_assert!(all_aligned32);
+                    table_reuse::record_copy_alignment(all_aligned32);
+                    built.word_len = wl;
+                    built.filled_valid = true;
+                    built.filled_null = title_null;
+                    built.dirty_word_len = 0;
+                    let owing_words = wl.div_ceil(64);
+                    if built.owing.len() != owing_words {
+                        replace_zero_u64_inline(&mut built.owing, owing_words);
+                    } else if built.owed > 0 {
+                        let hi = built.owing_hi.min(owing_words);
+                        let lo = built.owing_lo.min(hi);
+                        zero_u64_inline(&mut built.owing[lo..hi]);
+                    }
+                    built.owed = 0;
+                    built.owing_lo = 0;
+                    built.owing_hi = 0;
+                    built.stage_domains = kept_stage_domains;
+                    built.has_packed_shift = false;
+                    built.has_dynamic_slots = kept_has_dynamic_slots;
+                    built.shift_epoch = req.now_shift_epoch;
+                    built.has_list_owned = false;
+                    built.has_fed_heap_ref = kept_has_fed_heap_ref;
+                    built.lasts_mask = kept_lasts_mask;
+                    (built.chunk, built.offset, built.ring_quad_abs) =
+                        (kept_chunk, kept_offset, kept_ring_quad_abs);
+                    (built.part, built.list, built.live, built.heap, built.writes) =
+                        (self.part, req.list_id, self.live.serial(), ctx.heap_key, req.writes);
+                    (built.counts, built.count, built.layout, built.layout_hdr, built.made) =
+                        (*req.now, count, req.layout, kept_layout_hdr, true);
+                    built.set_mirror_fresh(mirror_epoch, req.first, count);
+                    tablefill_add(N::Found, 1);
+                    tablefill_add(N::Skipped, 1);
+                    return Some(true);
                 }
-                built.owed = 0;
-                built.owing_lo = 0;
-                built.owing_hi = 0;
-                built.stage_domains = kept_stage_domains;
-                built.has_packed_shift = false;
-                built.has_dynamic_slots = kept_has_dynamic_slots;
-                built.shift_epoch = req.now_shift_epoch;
-                built.has_list_owned = false;
-                built.has_fed_heap_ref = kept_has_fed_heap_ref;
-                built.lasts_mask = kept_lasts_mask;
-                (built.chunk, built.offset, built.ring_quad_abs) =
-                    (kept_chunk, kept_offset, kept_ring_quad_abs);
-                (built.part, built.list, built.live, built.heap, built.writes) =
-                    (self.part, req.list_id, self.live.serial(), ctx.heap_key, req.writes);
-                (built.counts, built.count, built.layout, built.layout_hdr, built.made) =
-                    (*req.now, count, req.layout, kept_layout_hdr, true);
-                built.set_mirror_fresh(mirror_epoch, req.first, count);
-                tablefill_add(N::Found, 1);
-                tablefill_add(N::Skipped, 1);
-                return Some(true);
+                Some((key, reads_mask))
             }
-            Some((key, reads_mask))
         } else {
             None
         };
         // `tablefill::entries` populates `built.entries` before `table_reuse` because
         // `reads_mask`, `prepare_with_prefetch`, and `find` all inspect its `(index, class)`
         // words and `tablefill.rs` has no separate slice-borrow API.
-        let unbuilt = (bind_flags() & BIND_FLAG_UNBUILT) != 0;
         let dense_exact = !unbuilt
             && built.filled_valid
             && built.filled_null == title_null
@@ -17465,6 +17681,20 @@ impl State {
         self.list_entry_cold(ctx, &mut cold, cold_view)
     }
 
+    #[cfg(any(not(feature = "diagnostics"), test))]
+    #[inline(always)]
+    fn list_entry_fast_skip(
+        q: crate::descriptor::stage::Quick,
+        kind: ResourceType,
+        fed_held_list: u64,
+        list_id: u64,
+    ) -> bool {
+        q.has_fast_skip()
+            && (q.of_nothing()
+                || (q.list_steady_tex() && kind == ResourceType::Srv)
+                || (q.fed_held_read() && kind != ResourceType::Uav && fed_held_list == list_id))
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn list_entry(
@@ -17525,6 +17755,17 @@ impl State {
         if let Some((q, kept_ptr)) = pre_tls {
             let n = q.pre_n as usize;
             debug_assert_eq!(stage_ctx.numbered(q.index), Some(n));
+            #[cfg(not(feature = "diagnostics"))]
+            if Self::list_entry_fast_skip(q, kind, self.fed_held_list, list.id()) {
+                return Some(Entry {
+                    word: q.index,
+                    owed: false,
+                    lasts: Lasts::List,
+                    own: Own::None,
+                    domain: q.domain,
+                    list_dynamic: false,
+                });
+            }
             #[cfg(not(feature = "diagnostics"))]
             if !read {
                 return Some(Self::seen_entry_unread(&self.seen, q.index, q.domain, kind, n));
@@ -17611,11 +17852,7 @@ impl State {
             };
             #[cfg(not(feature = "diagnostics"))]
             {
-                let fast_skip = q.has_fast_skip()
-                    && (q.of_nothing()
-                        || (q.list_steady_tex() && kind == ResourceType::Srv)
-                        || (q.fed_held_read() && kind != ResourceType::Uav && self.fed_held_list == list.id()));
-                if fast_skip {
+                if Self::list_entry_fast_skip(q, kind, self.fed_held_list, list.id()) {
                     if !matches!(hint, stage::QuickHint::None | stage::QuickHint::Kept(_)) {
                         stage_ctx.cache_quick_hint(&hint);
                     }
@@ -21974,43 +22211,105 @@ mod w83_bind_cpu_tests {
         };
         let mut cache = StageTableHitCache::default();
         assert!(!cache.sync_context(1, 2, 3, 4, 5, 6, 7, true, 8, 9, &now));
-        cache.record(0, 0x1000, 10, At::Slot(0), 0, 8, 0xAA, 64);
-        cache.record(1, 0x2000, 20, At::Persistent(42), 77, 16, 0xBB, 128);
+        cache.record(0, 0x1000, 10, At::Slot(0), 0, 8, 0xAA, 64, 4, 8);
+        cache.record(1, 0x2000, 20, At::Persistent(42), 77, 16, 0xBB, 128, 4, 8);
 
         // Repeat sync with identical context stays live.
         assert!(cache.sync_context(1, 2, 3, 4, 5, 6, 7, true, 8, 9, &now));
 
-        // Transient hit does not invoke `writes_of`.
+        // Transient hit does not invoke `writes_of` or `mirror_clean` at matching epoch.
         let mut writes_calls = 0usize;
+        let mut mirror_calls = 0usize;
         let (at0, h0) = cache
-            .lookup(0, 0x1000, 10, |_| {
-                writes_calls += 1;
-                0
-            })
+            .lookup(
+                0,
+                0x1000,
+                10,
+                8,
+                |_, _, _, _| {
+                    mirror_calls += 1;
+                    true
+                },
+                |_| {
+                    writes_calls += 1;
+                    0
+                },
+            )
             .expect("transient hit");
         assert!(matches!(at0, At::Slot(0)));
         assert_eq!((h0.word_len, h0.chunk, h0.offset), (8, 0xAA, 64));
         assert_eq!(writes_calls, 0);
+        assert_eq!(mirror_calls, 0);
 
-        // Persistent hit checks live `writes(42)` and rejects any mismatch.
+        // Persistent hit checks live `writes(42)` and rejects any mismatch before `mirror_clean`.
         let (at1, h1) = cache
-            .lookup(1, 0x2000, 20, |i| {
-                assert_eq!(i, 42);
-                writes_calls += 1;
-                77
-            })
+            .lookup(
+                1,
+                0x2000,
+                20,
+                8,
+                |_, _, _, _| {
+                    mirror_calls += 1;
+                    true
+                },
+                |i| {
+                    assert_eq!(i, 42);
+                    writes_calls += 1;
+                    77
+                },
+            )
             .expect("persistent hit");
         assert!(matches!(at1, At::Persistent(42)));
         assert_eq!((h1.word_len, h1.chunk, h1.offset), (16, 0xBB, 128));
         assert_eq!(writes_calls, 1);
-        assert!(cache.lookup(1, 0x2000, 20, |_| 78).is_none());
+        assert_eq!(mirror_calls, 0);
+        assert!(cache.lookup(1, 0x2000, 20, 9, |_, _, _, _| unreachable!(), |_| 78).is_none());
 
         // Direct-mapped tag collisions and address/first mismatches reject cleanly.
-        assert!(cache.lookup(8, 0x1000, 10, |_| 0).is_none());
-        assert!(cache.lookup(0, 0x1020, 10, |_| 0).is_none());
-        assert!(cache.lookup(0, 0x1000, 11, |_| 0).is_none());
+        assert!(cache.lookup(8, 0x1000, 10, 8, |_, _, _, _| true, |_| 0).is_none());
+        assert!(cache.lookup(0, 0x1020, 10, 8, |_, _, _, _| true, |_| 0).is_none());
+        assert!(cache.lookup(0, 0x1000, 11, 8, |_, _, _, _| true, |_| 0).is_none());
 
-        // Every context/epoch guard change clears all cached entries.
+        // Forward `mirror_epoch` delta preserves entries and validates per-entry range.
+        let ring = crate::descriptor::mirror::MirrorDirtyRing::new();
+        cache.invalidate_all();
+        assert!(!cache.sync_context(1, 2, 3, 4, 5, 6, 7, true, ring.epoch(), 9, &now));
+        cache.record(0, 0x1000, 10, At::Slot(0), 0, 8, 0xAA, 64, 4, ring.epoch());
+        cache.record(1, 0x2000, 20, At::Slot(1), 0, 8, 0xBB, 128, 0, ring.epoch());
+        ring.record_dirty(500);
+        let ep1 = ring.epoch();
+        assert!(cache.sync_context(1, 2, 3, 4, 5, 6, 7, true, ep1, 9, &now));
+        assert!(cache
+            .lookup(
+                0,
+                0x1000,
+                10,
+                ep1,
+                |b, c, s, n| ring.is_range_clean_at(b, c, s, n),
+                |_| 0,
+            )
+            .is_some());
+        assert_eq!(cache.entries[0].mirror_epoch, ep1);
+        ring.record_dirty(12);
+        let ep2 = ring.epoch();
+        assert!(cache.sync_context(1, 2, 3, 4, 5, 6, 7, true, ep2, 9, &now));
+        assert!(cache
+            .lookup(
+                0,
+                0x1000,
+                10,
+                ep2,
+                |b, c, s, n| ring.is_range_clean_at(b, c, s, n),
+                |_| 0,
+            )
+            .is_none());
+        assert_eq!(cache.entries[0].kind, 0);
+        // `mirror_count == 0` stays fresh across `mirror_epoch` bumps.
+        assert!(cache
+            .lookup(1, 0x2000, 20, ep2, |_, _, _, _| unreachable!(), |_| 0)
+            .is_some());
+
+        // Every hard context/epoch guard change (including regressed `mirror_epoch`) clears all entries.
         let cases: &[(u64, u64, u32, u64, u64, u64, usize, bool, u64, u64, Counts)] = &[
             (2, 2, 3, 4, 5, 6, 7, true, 8, 9, now),
             (1, 3, 3, 4, 5, 6, 7, true, 8, 9, now),
@@ -22020,7 +22319,7 @@ mod w83_bind_cpu_tests {
             (1, 2, 3, 4, 5, 7, 7, true, 8, 9, now),
             (1, 2, 3, 4, 5, 6, 8, true, 8, 9, now),
             (1, 2, 3, 4, 5, 6, 7, false, 8, 9, now),
-            (1, 2, 3, 4, 5, 6, 7, true, 9, 9, now),
+            (1, 2, 3, 4, 5, 6, 7, true, 7, 9, now),
             (1, 2, 3, 4, 5, 6, 7, true, 8, 10, now),
             (1, 2, 3, 4, 5, 6, 7, true, 8, 9, Counts { moved: [9, 2, 3], ..now }),
             (1, 2, 3, 4, 5, 6, 7, true, 8, 9, Counts { buffers: 11, ..now }),
@@ -22030,24 +22329,24 @@ mod w83_bind_cpu_tests {
         cache.invalidate_all();
         for (i, &(sg, tg, pe, p, lid, ls, hk, pk, me, se, ref nw)) in cases.iter().enumerate() {
             assert!(!cache.sync_context(1, 2, 3, 4, 5, 6, 7, true, 8, 9, &now));
-            cache.record(0, 0x1000, 10, At::Slot(0), 0, 8, 0xAA, 64);
+            cache.record(0, 0x1000, 10, At::Slot(0), 0, 8, 0xAA, 64, 4, 8);
             assert!(!cache.sync_context(sg, tg, pe, p, lid, ls, hk, pk, me, se, nw), "case {i}");
-            assert!(cache.lookup(0, 0x1000, 10, |_| 0).is_none(), "case {i} kept stale entry");
+            assert!(cache.lookup(0, 0x1000, 10, me, |_, _, _, _| true, |_| 0).is_none(), "case {i} kept stale entry");
             cache.invalidate_all();
         }
 
         // `invalidate_slot` clears only matching slot tag; `pack_t252 == false` ignores `shift_epoch`.
         assert!(!cache.sync_context(1, 2, 3, 4, 5, 6, 7, false, 8, 100, &now));
-        cache.record(0, 0x1000, 10, At::Slot(0), 0, 8, 0xAA, 64);
-        cache.record(1, 0x2000, 20, At::Slot(1), 0, 8, 0xBB, 128);
+        cache.record(0, 0x1000, 10, At::Slot(0), 0, 8, 0xAA, 64, 4, 8);
+        cache.record(1, 0x2000, 20, At::Slot(1), 0, 8, 0xBB, 128, 4, 8);
         assert!(cache.sync_context(1, 2, 3, 4, 5, 6, 7, false, 8, 999, &now));
         cache.invalidate_slot(8);
-        assert!(cache.lookup(0, 0x1000, 10, |_| 0).is_some());
+        assert!(cache.lookup(0, 0x1000, 10, 8, |_, _, _, _| true, |_| 0).is_some());
         cache.invalidate_slot(0);
-        assert!(cache.lookup(0, 0x1000, 10, |_| 0).is_none());
-        assert!(cache.lookup(1, 0x2000, 20, |_| 0).is_some());
+        assert!(cache.lookup(0, 0x1000, 10, 8, |_, _, _, _| true, |_| 0).is_none());
+        assert!(cache.lookup(1, 0x2000, 20, 8, |_, _, _, _| true, |_| 0).is_some());
         cache.invalidate_all();
-        assert!(cache.lookup(1, 0x2000, 20, |_| 0).is_none());
+        assert!(cache.lookup(1, 0x2000, 20, 8, |_, _, _, _| true, |_| 0).is_none());
     }
 
     #[test]
@@ -22110,5 +22409,77 @@ mod w83_bind_cpu_tests {
         copy_raw_records_into(&mut built_records, &[]);
         assert!(built_records.is_empty());
         assert_eq!(built_records.capacity(), grown_cap);
+    }
+
+    #[test]
+    fn w25_list_entry_fast_skip_post_stand_miss_and_any_unread() {
+        use crate::descriptor::stage::Quick;
+        // Mirror private flag bits from `descriptor::stage` (asserted below via accessors).
+        const LIST_STEADY_TEX: u32 = 1 << 30;
+        const FED_HELD_READ: u32 = 1 << 29;
+        const OF_NOTHING: u32 = 1 << 28;
+        let mk = |flags: u32| Quick {
+            index: 3,
+            flags,
+            pre_n: 0,
+            texture: false,
+            carried: false,
+            domain: 0,
+        };
+        assert!(mk(LIST_STEADY_TEX).list_steady_tex());
+        assert!(mk(FED_HELD_READ).fed_held_read());
+        assert!(mk(OF_NOTHING).of_nothing());
+        assert!(!State::list_entry_fast_skip(mk(0), ResourceType::Srv, 7, 7));
+        assert!(State::list_entry_fast_skip(mk(OF_NOTHING), ResourceType::Srv, 0, 7));
+        assert!(State::list_entry_fast_skip(mk(OF_NOTHING), ResourceType::Uav, 0, 7));
+        assert!(State::list_entry_fast_skip(mk(LIST_STEADY_TEX), ResourceType::Srv, 0, 7));
+        assert!(!State::list_entry_fast_skip(mk(LIST_STEADY_TEX), ResourceType::Cbv, 0, 7));
+        assert!(!State::list_entry_fast_skip(mk(LIST_STEADY_TEX), ResourceType::Uav, 0, 7));
+        assert!(State::list_entry_fast_skip(mk(FED_HELD_READ), ResourceType::Srv, 7, 7));
+        assert!(State::list_entry_fast_skip(mk(FED_HELD_READ), ResourceType::Cbv, 7, 7));
+        assert!(!State::list_entry_fast_skip(mk(FED_HELD_READ), ResourceType::Uav, 7, 7));
+        assert!(!State::list_entry_fast_skip(mk(FED_HELD_READ), ResourceType::Srv, 6, 7));
+
+        // Post-`StandMiss` fast-loop resume keeps hit cache live only for untouched transient slots.
+        assert!(State::stage_lists_post_stand_miss_cache_live(At::Slot(2), false));
+        assert!(!State::stage_lists_post_stand_miss_cache_live(At::Slot(2), true));
+        assert!(!State::stage_lists_post_stand_miss_cache_live(At::Persistent(0), false));
+        assert!(!State::stage_lists_post_stand_miss_cache_live(At::Persistent(0), true));
+
+        // `scan_entries_reads_dense_full` tracks `any_unread` across small/mid/large + single/multi.
+        let e8: Vec<u32> = (0..8u32).collect();
+        assert_eq!(State::scan_entries_reads_dense_full(&e8, 8, true, 0xFF, |_| true), (true, [0xFF, 0], false));
+        assert_eq!(State::scan_entries_reads_dense_full(&e8, 8, true, 0xFE, |_| true), (true, [0xFE, 0], true));
+        assert_eq!(State::scan_entries_reads_dense_full(&e8, 8, false, 0, |k| k < 8), (true, [0xFF, 0], false));
+        assert_eq!(State::scan_entries_reads_dense_full(&e8, 8, false, 0, |k| k != 7), (true, [0x7F, 0], true));
+
+        let e64: Vec<u32> = (0..64u32).collect();
+        assert_eq!(
+            State::scan_entries_reads_dense_full(&e64, 64, true, u64::MAX, |_| true),
+            (true, [u64::MAX, 0], false)
+        );
+        assert_eq!(
+            State::scan_entries_reads_dense_full(&e64, 64, true, u64::MAX & !(1u64 << 63), |_| true),
+            (true, [u64::MAX & !(1u64 << 63), 0], true)
+        );
+        assert_eq!(
+            State::scan_entries_reads_dense_full(&e64, 64, false, 0, |k| k != 32),
+            (true, [u64::MAX & !(1u64 << 32), 0], true)
+        );
+
+        let e65: Vec<u32> = (0..65u32).collect();
+        assert_eq!(
+            State::scan_entries_reads_dense_full(&e65, 65, true, u64::MAX, |_| true),
+            (true, [u64::MAX, 0], true)
+        );
+        assert_eq!(
+            State::scan_entries_reads_dense_full(&e65, 65, false, 0, |k| k < 65),
+            (true, [u64::MAX, 1], false)
+        );
+        assert_eq!(
+            State::scan_entries_reads_dense_full(&e65, 65, false, 0, |k| k != 64),
+            (true, [u64::MAX, 0], true)
+        );
+        assert_eq!(State::scan_entries_reads_dense_full(&[], 0, true, u64::MAX, |_| true), (false, [0; 2], false));
     }
 }
