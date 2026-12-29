@@ -2417,6 +2417,7 @@ static TIGHT_TRIM_GUARD: Mutex<TightTrimGuard> = Mutex::new(TightTrimGuard::new(
 static SPILL_TRIM_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SPILL_TRIM_STREAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TIGHT_TRIM_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MOVEDOFF_TRIM_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SPILL_TRIM_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn check_wddm_spill_guard(figures: Figures) {
@@ -2456,24 +2457,30 @@ fn check_wddm_spill_guard(figures: Figures) {
     }
 }
 
-/// Whether `WddmSpillGuard` or `TightTrimGuard` has latched a deferred cache
-/// trim waiting to run outside the `MIPS` lock.
+/// Whether `WddmSpillGuard`, `TightTrimGuard`, or `movedoff` unshown-texture
+/// trim has latched a deferred cache trim waiting to run outside the `MIPS` lock.
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn spill_trim_pending() -> bool {
     SPILL_TRIM_ASKED.load(std::sync::atomic::Ordering::Acquire)
         || TIGHT_TRIM_ASKED.load(std::sync::atomic::Ordering::Acquire)
+        || MOVEDOFF_TRIM_ASKED.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Runs [`trim_spill_caches`] if `WddmSpillGuard` latched a trim request, or
-/// idle card-heap spare trimming only if `TightTrimGuard` (92% proactive) fired.
+/// Runs [`trim_spill_caches`] if `WddmSpillGuard` latched a trim request,
+/// idle card-heap spare trimming if `TightTrimGuard` (92% proactive) fired,
+/// and/or `mips::trim_if_needed()` if `movedoff` requested unshown-texture headroom.
 /// Must be called **outside** the `MIPS` lock.
 pub(crate) fn trim_spill() {
-    if !SPILL_TRIM_ASKED.load(Relaxed) && !TIGHT_TRIM_ASKED.load(Relaxed) {
+    if !SPILL_TRIM_ASKED.load(Relaxed)
+        && !TIGHT_TRIM_ASKED.load(Relaxed)
+        && !MOVEDOFF_TRIM_ASKED.load(Relaxed)
+    {
         return;
     }
     if SPILL_TRIM_ASKED.swap(false, std::sync::atomic::Ordering::AcqRel) {
         TIGHT_TRIM_ASKED.store(false, std::sync::atomic::Ordering::Release);
+        MOVEDOFF_TRIM_ASKED.store(false, std::sync::atomic::Ordering::Release);
         let level = spill_trim_mip_level(
             crate::commit_pressure::current(),
             SPILL_TRIM_STREAK.load(Relaxed),
@@ -2484,6 +2491,10 @@ pub(crate) fn trim_spill() {
     }
     if TIGHT_TRIM_ASKED.swap(false, std::sync::atomic::Ordering::AcqRel) {
         trim_tight_spares();
+    }
+    if MOVEDOFF_TRIM_ASKED.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        // Consumes `ROOM_ASKED` from `movedoff` without forcing `Critical` kept-mip drops.
+        crate::mips::trim_if_needed();
     }
 }
 
@@ -2680,6 +2691,7 @@ pub(crate) fn pressure_tick() {
         let movedoff_trim = crate::movedoff::take_unshown_trim_bytes();
         if movedoff_trim > 0 {
             ask_room(movedoff_trim);
+            MOVEDOFF_TRIM_ASKED.store(true, std::sync::atomic::Ordering::Release);
             crate::mips::request_spill_trim();
         }
         let elastic_cap = elastic_cap_for(f, ASKED.load(Relaxed));
@@ -3620,18 +3632,23 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 /// segments DXGI's local budget omits. AMD discrete/APU adapters only
 /// (`vendor::AMD`). Tunable via `LARP_SEGMENT_TIGHT` (percent, default `80`,
 /// `0` disables; releases 10 points below).
+/// Exact `d3dkmthk.h` x64 `D3DKMT_QUERYSTATISTICS` layout (`0x328` = `808` bytes),
+/// shared with `movedoff.rs` (`A-07`). Offset `0x320` (`segment_id`) is a union slot
+/// holding `SegmentId` for `SEGMENT` and `MemorySegmentGroup` for `PROCESS_SEGMENT_GROUP`.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct D3dkmtQueryStatistics {
-    kind: i32,
-    luid_low: u32,
-    luid_high: i32,
-    _pad: u32,
-    h_process: usize,
-    result: [u64; 97],
-    segment_id: u32,
-    _tail: u32,
+pub(crate) struct D3dkmtQueryStatistics {
+    pub(crate) kind: i32,
+    pub(crate) luid_low: u32,
+    pub(crate) luid_high: i32,
+    pub(crate) _pad: u32,
+    pub(crate) h_process: usize,
+    pub(crate) result: [u64; 97],
+    pub(crate) segment_id: u32,
+    pub(crate) _tail: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<D3dkmtQueryStatistics>() == 0x328);
 
 impl Default for D3dkmtQueryStatistics {
     fn default() -> Self {
@@ -3652,9 +3669,10 @@ const D3DKMT_QUERYSTATISTICS_ADAPTER: i32 = 0;
 const D3DKMT_QUERYSTATISTICS_SEGMENT: i32 = 3;
 const SEGMENT_LOOK_MS: u64 = 100;
 
-type D3dkmtQueryStatisticsFn = unsafe extern "system" fn(*mut D3dkmtQueryStatistics) -> i32;
+pub(crate) type D3dkmtQueryStatisticsFn =
+    unsafe extern "system" fn(*mut D3dkmtQueryStatistics) -> i32;
 
-fn d3dkmt_query_statistics_fn() -> Option<D3dkmtQueryStatisticsFn> {
+pub(crate) fn d3dkmt_query_statistics_fn() -> Option<D3dkmtQueryStatisticsFn> {
     use std::sync::OnceLock;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     static FN: OnceLock<Option<D3dkmtQueryStatisticsFn>> = OnceLock::new();
