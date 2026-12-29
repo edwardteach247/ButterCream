@@ -67,18 +67,41 @@ pub enum Atom {
     Opaque(Value, Value),
     /// A constant mask other than all lanes or none.
     Constant(u64),
+    /// Of a register (low dword, high dword; one dword twice in wave32) that holds a number on
+    /// some ways to it and a lane mask on others ([`Structured::mixed`]): where a number came,
+    /// whether it is equal to this word, which is one answer for the wave. Where a mask came it
+    /// holds: nothing is said there beyond the lane's own bit (`S-22`, `02-larpcity 31c028ed8`).
+    Same(Value, Value, Word),
+    /// Pixel-shader helper lane predicate derived from subtracting an unmodified entry `EXEC`
+    /// from a `s_wqm`-widened mask (`[CLEAN-ROOM]` `S-25`). Lowered strictly to
+    /// `dx.op.isHelperLane.i1` (op `221`) on `Stage::Ps`, and `false` elsewhere.
+    Helper,
+}
+
+/// What [`Atom::Same`] compares a register with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Word {
+    /// (In wave32 the low dword alone.)
+    Constant(u64),
+    /// A number in a register: low dword, high dword.
+    Register(Value, Value),
 }
 
 impl Atom {
     /// The values the atom's lane bit is read from: one, both dwords of an
-    /// opaque mask, none for a constant.
+    /// opaque mask or of each register compared, none for a constant or helper predicate.
     pub fn values(self) -> impl Iterator<Item = Value> {
+        let pair = |lo: Value, hi: Value| [Some(lo), (hi != lo).then_some(hi)];
+        let none = [None, None];
         let (a, b) = match self {
-            Atom::Lane(v) | Atom::Uniform(v) | Atom::Phi(v) | Atom::Quad(v) | Atom::QuadLive(v) => (Some(v), None),
-            Atom::Opaque(lo, hi) => (Some(lo), (hi != lo).then_some(hi)),
-            Atom::Constant(_) => (None, None),
+            Atom::Lane(v) | Atom::Uniform(v) | Atom::Phi(v) | Atom::Quad(v) | Atom::QuadLive(v) => {
+                ([Some(v), None], none)
+            }
+            Atom::Opaque(lo, hi) | Atom::Same(lo, hi, Word::Constant(_)) => (pair(lo, hi), none),
+            Atom::Same(lo, hi, Word::Register(l, h)) => (pair(lo, hi), pair(l, h)),
+            Atom::Constant(_) | Atom::Helper => (none, none),
         };
-        a.into_iter().chain(b)
+        a.into_iter().chain(b).flatten()
     }
 }
 
@@ -1342,6 +1365,10 @@ pub struct Structured {
     /// Incoming lane boolean per predecessor edge (in block predecessor order)
     /// for each [`Atom::Phi`] id.
     pub phi_masks: HashMap<Value, Vec<Bool>>,
+    /// The dwords of registers that hold a number on some ways to them and a lane mask on
+    /// others, where a branch goes by what they hold ([`Atom::Same`]): joins, and what moves and
+    /// mask operations make of them on the way to that branch (`S-22`, `02-larpcity 31c028ed8`).
+    pub mixed: HashSet<Value>,
     /// Blocks whose closing branch the whole wave takes together ([`structure_wide`]): its
     /// `when` is still the lane's own bit; the wave goes by all of them.
     pub wide: HashSet<usize>,
@@ -1571,6 +1598,55 @@ struct Lanes<'a> {
     quad_sources: HashSet<Value>,
     /// For branches: SCC of a kill ([`Atom::QuadLive`]), in place of [`Self::scc_lane`]'s.
     scc_quad: Map<Value, Bool>,
+    /// Answers of [`Self::origin`]; they follow from the program alone, so no pass clears them.
+    origins: Map<Key, Origin>,
+    /// See [`Structured::mixed`].
+    mixed: HashSet<Value>,
+    /// Unmodified copies of entry `EXEC` for clean-room post-WQM helper-lane detection (`S-25`).
+    entry_exec_vals: Set<Key>,
+    /// Unmodified `s_wqm` widenings of `entry_exec_vals` (and copies thereof) (`S-25`).
+    wqm_exec_vals: Set<Key>,
+    /// True once `s_wqm` has widened `EXEC` itself in the current pass (`S-25`).
+    saw_wqm: bool,
+}
+
+/// The scalar operations on two masks (`s_<op>_b32`, `s_<op>_b64`).
+pub(crate) const MASK_OPERATIONS: [&str; 8] =
+    ["and", "or", "xor", "andn2", "orn2", "nand", "nor", "xnor"];
+
+/// An integer constant operand as a lane-wide word: 64 bits (an inline one sign-extended, a
+/// literal zero-extended), in wave32 the low 32 of them.
+pub(crate) fn constant(op: &Operand, wave64: bool) -> Option<u64> {
+    let v = match *op {
+        Operand::Const(c @ 128..=192) => u64::from(c) - 128,
+        Operand::Const(c @ 193..=208) => (192 - i64::from(c)) as u64,
+        Operand::Literal(x) => u64::from(x),
+        _ => return None,
+    };
+    Some(if wave64 { v } else { v & 0xFFFF_FFFF })
+}
+
+/// What a register holds, over all the ways to it ([`Lanes::origin`]). No lane and every lane (0
+/// and -1) are a mask as much as a number, so they count as neither.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Origin {
+    /// A lane mask: EXEC, the lanes of a compare or a carry, or what mask operations make of them.
+    mask: bool,
+    /// A number: loaded, computed, read from one lane, or a constant.
+    number: bool,
+}
+
+impl Origin {
+    const MASK: Origin = Origin { mask: true, number: false };
+    const NUMBER: Origin = Origin { mask: false, number: true };
+
+    fn both(self) -> bool {
+        self.mask && self.number
+    }
+
+    fn or(self, other: Origin) -> Origin {
+        Origin { mask: self.mask | other.mask, number: self.number | other.number }
+    }
 }
 
 /// A mask join taken as `value` in every lane that reaches `block`: each
@@ -1656,6 +1732,11 @@ impl<'a> Lanes<'a> {
             left: vec![None; blocks.len()],
             quad_sources: if LIVE_QUADS.get() { live_quad_sources(p) } else { HashSet::new() },
             scc_quad: Map::default(),
+            origins: Map::default(),
+            mixed: HashSet::new(),
+            entry_exec_vals: Set::default(),
+            wqm_exec_vals: Set::default(),
+            saw_wqm: false,
         })
     }
 
@@ -1675,6 +1756,10 @@ impl<'a> Lanes<'a> {
         self.when.fill(None);
         self.left.fill(None);
         self.active.clear();
+        self.mixed.clear();
+        self.entry_exec_vals.clear();
+        self.wqm_exec_vals.clear();
+        self.saw_wqm = false;
     }
 
     /// Lane masks, branch conditions and forward-edge knowledge, block by
@@ -1690,6 +1775,7 @@ impl<'a> Lanes<'a> {
             };
             self.masks.insert((lo, hi), Bool::TRUE);
             self.active.insert(lo);
+            self.entry_exec_vals.insert((lo, hi));
         }
         let mut execs: Vec<Vec<Option<Bool>>> =
             p.blocks.iter().map(|b| vec![None; b.insts.len()]).collect();
@@ -2041,6 +2127,7 @@ impl<'a> Lanes<'a> {
                 .map(|(&scc, &m)| (scc, m))
                 .collect(),
             phi_masks,
+            mixed: self.mixed,
             left,
             revived,
             leaks,
@@ -2122,26 +2209,31 @@ impl<'a> Lanes<'a> {
         (m, derived)
     }
 
-    /// A mask joined by phis at a block entry, and whether a mask coming in
-    /// on a forward edge derives from EXEC or a VALU result. Where every
-    /// lane arriving so far has the incoming mask set (or clear), the join
-    /// is that constant, for a lane can only read it after arriving.
-    fn join(&mut self, k: Key) -> Option<(Bool, bool)> {
-        let p = self.p;
+    /// The block that joins the pair `k`, and what each of its predecessors brings; none for a
+    /// pair no block joins.
+    fn ways(&self, k: Key) -> Option<(usize, Vec<Key>)> {
         let (lo, hi) = (self.phis.get(&k.0).copied(), self.phis.get(&k.1).copied());
         let block = match (lo, hi) {
             (Some((a, _)), Some((b, _))) if a != b => return None,
             (Some((b, _)), _) | (_, Some((b, _))) => b,
             _ => return None,
         };
-        let target = &p.blocks[block];
+        let target = &self.p.blocks[block];
         let arg = |phi: Option<(usize, usize)>, own: Value, n: usize| {
             phi.map_or(own, |(_, i)| target.phis[i].args[n])
         };
-        let args: Vec<Key> = (0..target.preds.len())
-            .map(|n| (arg(lo, k.0, n), arg(hi, k.1, n)))
-            .collect();
-        let id = lo.map_or(k.1, |_| k.0);
+        let args = (0..target.preds.len()).map(|n| (arg(lo, k.0, n), arg(hi, k.1, n)));
+        Some((block, args.collect()))
+    }
+
+    /// A mask joined by phis at a block entry, and whether a mask coming in
+    /// on a forward edge derives from EXEC or a VALU result. Where every
+    /// lane arriving so far has the incoming mask set (or clear), the join
+    /// is that constant, for a lane can only read it after arriving.
+    fn join(&mut self, k: Key) -> Option<(Bool, bool)> {
+        let p = self.p;
+        let (block, args) = self.ways(k)?;
+        let id = if self.phis.contains_key(&k.0) { k.0 } else { k.1 };
         let mut derived = self.derived_phis.contains(&id);
         // (edge condition, mask) per forward edge; back edges come later.
         let mut forward = Vec::new();
@@ -2247,31 +2339,178 @@ impl<'a> Lanes<'a> {
     }
 
     fn operand(&mut self, inst: &Inst, op: &Operand) -> Option<(Bool, bool)> {
-        let wave64 = self.p.wave64;
-        let constant = |b: &mut Bools, v: u64| {
-            let v = if wave64 { v } else { v & 0xFFFF_FFFF };
-            match v {
-                0 => Bool::FALSE,
-                _ if v == u64::MAX >> (32 * u8::from(!wave64)) => Bool::TRUE,
-                _ => b.atom(Atom::Constant(v), 0),
-            }
+        if let Operand::Scalar { code, .. } = *op
+            && code != NULL
+        {
+            let k = self.key(|r| inst.read(r), code)?;
+            return Some(self.mask(k));
+        }
+        let m = match constant(op, self.p.wave64)? {
+            0 => Bool::FALSE,
+            v if v == self.every_lane() => Bool::TRUE,
+            v => self.b.atom(Atom::Constant(v), 0),
         };
-        Some(match *op {
-            Operand::Scalar { code, .. } if code != NULL => {
-                let k = self.key(|r| inst.read(r), code)?;
-                self.mask(k)
+        Some((m, false))
+    }
+
+    /// The mask of every lane.
+    fn every_lane(&self) -> u64 {
+        u64::MAX >> (32 * u8::from(!self.p.wave64))
+    }
+
+    /// What `k` holds, followed back through joins, moves and the operations masks and numbers
+    /// both go through. What an operation makes of a register that is a mask on every way to it
+    /// is a mask too: the lanes the other operand picks.
+    fn origin(&mut self, k: Key) -> Origin {
+        if let Some(&known) = self.origins.get(&k) {
+            return known;
+        }
+        let mut found = self.follow(k, false, &mut Vec::new());
+        if found.both() {
+            found = self.follow(k, true, &mut Vec::new());
+        }
+        self.origins.insert(k, found);
+        found
+    }
+
+    /// The walk of [`Self::origin`]; the registers it comes through go to `through`. `ends`:
+    /// whether it ends at an operation with a mask, else both operands count.
+    fn follow(&self, k: Key, ends: bool, through: &mut Vec<Key>) -> Origin {
+        let mut found = Origin::default();
+        let mut seen: Set<Key> = Set::default();
+        let mut open = vec![k];
+        while let Some(k) = open.pop() {
+            if !seen.insert(k) {
+                continue;
             }
-            Operand::Const(c @ 128..=208) => {
-                let v = if c <= 192 {
-                    i64::from(c) - 128
-                } else {
-                    192 - i64::from(c)
-                };
-                (constant(&mut self.b, v as u64), false)
+            if let Some(&known) = self.origins.get(&k)
+                && !known.both()
+            {
+                found = found.or(known);
+                continue;
             }
-            Operand::Literal(x) => (constant(&mut self.b, u64::from(x)), false),
-            _ => return None,
-        })
+            through.push(k);
+            let from = open.len();
+            let (direct, operation) = self.sources(k, &mut open);
+            let mask = |&s: &Key| self.follow(s, false, &mut Vec::new()) == Origin::MASK;
+            if ends && operation && open[from..].iter().any(mask) {
+                open.truncate(from);
+                found.mask = true;
+            } else {
+                found = found.or(direct);
+            }
+        }
+        found
+    }
+
+    /// One step of [`Self::follow`]: the registers `k` is made of go to `open`; what else it is
+    /// made of comes back, with whether an operation on two masks made it.
+    fn sources(&self, k: Key, open: &mut Vec<Key>) -> (Origin, bool) {
+        let p = self.p;
+        let neither = Origin::default();
+        if let Some((block, args)) = self.ways(k) {
+            if p.blocks[block].phis.iter().any(|f| f.reg == Reg::S(EXEC) && f.value == k.0) {
+                return (Origin::MASK, false);
+            }
+            open.extend(args);
+            return (neither, false);
+        }
+        let inst = match (self.defs.get(&k.0), self.defs.get(&k.1)) {
+            (Some(&lo), Some(&hi)) if lo == hi => &p.blocks[lo.0].insts[lo.1],
+            (None, None) if p.inputs.contains(&(Reg::S(EXEC), k.0)) => return (Origin::MASK, false),
+            // (halves written apart are read as they are: [`Atom::Opaque`])
+            _ => return (Origin::NUMBER, false),
+        };
+        if inst.write(Reg::S(EXEC)) == Some(k.0) {
+            return (Origin::MASK, false);
+        }
+        let src = match &inst.fields {
+            Fields::Valu(_) => {
+                let one_lane = matches!(inst.name(), "v_readfirstlane_b32" | "v_readlane_b32");
+                return (if one_lane { Origin::NUMBER } else { Origin::MASK }, false);
+            }
+            Fields::Sop { src, .. } => src,
+            _ => return (Origin::NUMBER, false),
+        };
+        let width = if p.wave64 { "_b64" } else { "_b32" };
+        let op = inst.name().strip_prefix("s_").and_then(|n| n.strip_suffix(width)).unwrap_or_default();
+        if op == "wqm" || op.ends_with("_saveexec") || op.ends_with("_wrexec") {
+            return (Origin::MASK, false);
+        }
+        let operation = MASK_OPERATIONS.contains(&op);
+        if !operation && !matches!(op, "mov" | "not" | "cselect") {
+            return (Origin::NUMBER, false);
+        }
+        let mut found = neither;
+        for op in src {
+            let register = match *op {
+                Operand::Scalar { code, .. } if code != NULL => self.key(|r| inst.read(r), code),
+                _ => None,
+            };
+            match (register, constant(op, p.wave64)) {
+                (Some(k), _) => open.push(k),
+                (_, Some(v)) if v == 0 || v == self.every_lane() => {}
+                _ => found.number = true,
+            }
+        }
+        (found, operation)
+    }
+
+    /// [`Atom::Same`] of the register `k` and `word`, where `k` holds a number on some ways to it
+    /// and a lane mask on others; none where it holds the one or the other however the wave
+    /// came, and none where `word` holds a mask: two masks are compared lane by lane.
+    fn same(&mut self, k: Key, word: Word) -> Option<Bool> {
+        if !self.origin(k).both() {
+            return None;
+        }
+        let mut born = self.born(k.0).max(self.born(k.1));
+        if let Word::Register(lo, hi) = word {
+            if self.origin((lo, hi)).mask {
+                return None;
+            }
+            born = born.max(self.born(lo)).max(self.born(hi));
+        }
+        if !self.mixed.contains(&k.0) || !self.mixed.contains(&k.1) {
+            let mut through = Vec::new();
+            self.follow(k, true, &mut through);
+            for k in through {
+                if self.origin(k).both() {
+                    self.mixed.extend([k.0, k.1]);
+                }
+            }
+        }
+        Some(self.b.atom(Atom::Same(k.0, k.1, word), born))
+    }
+
+    /// [`Self::same`] of the two operands of a comparison, whichever of them is the register.
+    fn same_operands(&mut self, inst: &Inst, a: &Operand, c: &Operand) -> Option<Bool> {
+        for (x, y) in [(a, c), (c, a)] {
+            let register = |op: &Operand| match *op {
+                Operand::Scalar { code, .. } if code != NULL => self.key(|r| inst.read(r), code),
+                _ => None,
+            };
+            let Some(k) = register(x) else { continue };
+            let word = match register(y) {
+                Some((lo, hi)) => Word::Register(lo, hi),
+                None => Word::Constant(constant(y, self.p.wave64)?),
+            };
+            if let Some(same) = self.same(k, word) {
+                return Some(same);
+            }
+        }
+        None
+    }
+
+    /// "Some lane is set" of what the register `k` holds, as the lane's own answer `m`: a number
+    /// that came there is asked whether it is zero ([`Atom::Same`]).
+    fn not_zero(&mut self, k: Key, m: Bool) -> Bool {
+        match self.same(k, Word::Constant(0)) {
+            Some(zero) => {
+                let some = self.b.not(zero);
+                self.b.or(m, some)
+            }
+            None => m,
+        }
     }
 
     /// Lane-mask meaning of a lane-width scalar operation.
@@ -2293,6 +2532,12 @@ impl<'a> Lanes<'a> {
             (_, Some(f)) => (Some(false), f),
             _ => (None, op),
         };
+        let src_key = |n: usize| match src.get(n) {
+            Some(&Operand::Scalar { code, .. }) if code != NULL => self.key(|r| inst.read(r), code),
+            _ => None,
+        };
+        let src0_key = src_key(0);
+        let src1_key = src_key(1);
         let mut derived = exec_out.is_some() || save.is_some();
         let mut arg = |n: usize, l: &mut Self| {
             let (m, d) = l.operand(inst, src.get(n)?)?;
@@ -2312,19 +2557,54 @@ impl<'a> Lanes<'a> {
             });
         }
         let (result, scc) = match op {
-            "mov" => (arg(0, self)?, None),
+            "mov" => {
+                if let Some(sk) = src0_key {
+                    let from_entry = self.entry_exec_vals.contains(&sk);
+                    let from_wqm = self.wqm_exec_vals.contains(&sk);
+                    for out in dst.into_iter().chain(exec_out) {
+                        if from_entry {
+                            self.entry_exec_vals.insert(out);
+                        }
+                        if from_wqm {
+                            self.wqm_exec_vals.insert(out);
+                        }
+                    }
+                }
+                (arg(0, self)?, None)
+            }
             "not" => {
                 let a = arg(0, self)?;
                 let r = self.b.not(a);
                 (r, Some(r))
             }
             "wqm" => {
+                if let Some(sk) = src0_key
+                    && (self.entry_exec_vals.contains(&sk) || self.wqm_exec_vals.contains(&sk))
+                {
+                    for out in dst.into_iter().chain(exec_out) {
+                        self.wqm_exec_vals.insert(out);
+                    }
+                    if exec_out.is_some() {
+                        self.saw_wqm = true;
+                    }
+                }
                 let a = arg(0, self)?;
                 let lo = dst.or(exec_out)?.0;
                 let born = self.born(lo);
                 let q = self.b.atom(Atom::Quad(lo), born);
                 let r = self.b.or(a, q);
                 (r, Some(r))
+            }
+            "andn2"
+                if let (Some(a_k), Some(c_k)) = (src0_key, src1_key)
+                    && self.wqm_exec_vals.contains(&a_k)
+                    && self.entry_exec_vals.contains(&c_k) =>
+            {
+                let lo = dst.or(exec_out)?.0;
+                let born = self.born(lo);
+                let h = self.b.atom(Atom::Helper, born);
+                derived = true;
+                (h, Some(h))
             }
             "cselect" => {
                 let (a, c) = (arg(0, self)?, arg(1, self)?);
@@ -2444,7 +2724,11 @@ impl<'a> Lanes<'a> {
                         }
                     }
                     if let (Some(scc), Some(m)) = (inst.write(Reg::Scc), r.scc) {
-                        self.scc_lane.insert(scc, m);
+                        let some = match (r.dst, r.exec) {
+                            (Some((k, _)), None) if !self.quad_sources.contains(&k.0) => self.not_zero(k, m),
+                            _ => m,
+                        };
+                        self.scc_lane.insert(scc, some);
                         // A kill: SCC is "the result is not zero", and `s_wqm` widens the
                         // result into EXEC past the branch on it.
                         if let (Some((k, d)), None) = (r.dst, r.exec)
@@ -2457,7 +2741,9 @@ impl<'a> Lanes<'a> {
                         }
                     }
                 }
-                // `s_cmp_eq/lg` of a mask: "no lane differs" per lane.
+                // `s_cmp_eq/lg` of a mask: "no lane differs" per lane. A register that holds a
+                // number where the wave came another way is compared there as the number it is
+                // ([`Atom::Same`]): a lane's bit of a flag 0x80 is set in lane 7 alone.
                 let width = if self.p.wave64 { "64" } else { "32" };
                 if takes_mask
                     && let (Some(rest), Some(scc)) =
@@ -2469,7 +2755,11 @@ impl<'a> Lanes<'a> {
                     && let (Some((a, _)), Some((c, _))) =
                         (self.operand(inst, a), self.operand(inst, c))
                 {
-                    let ne = self.b.xor(a, c);
+                    let mut ne = self.b.xor(a, c);
+                    if let Some(same) = self.same_operands(inst, &src[0], &src[1]) {
+                        let other = self.b.not(same);
+                        ne = self.b.or(ne, other);
+                    }
                     let m = if rest.starts_with("eq") {
                         self.b.not(ne)
                     } else {
@@ -2574,11 +2864,14 @@ impl<'a> Lanes<'a> {
             "s_cbranch_execz" => self.b.not(exec),
             "s_cbranch_execnz" => exec,
             n @ ("s_cbranch_vccz" | "s_cbranch_vccnz") => {
-                let vcc = match self.key(|r| inst.read(r), VCC) {
-                    Some(k) => self.mask(k).0,
+                let any = match self.key(|r| inst.read(r), VCC) {
+                    Some(k) => {
+                        let vcc = self.mask(k).0;
+                        let any = self.b.and(vcc, exec);
+                        self.not_zero(k, any)
+                    }
                     None => Bool::FALSE,
                 };
-                let any = self.b.and(vcc, exec);
                 if n.ends_with("nz") {
                     any
                 } else {
@@ -3370,5 +3663,82 @@ mod given_tests {
             assert_eq!(b.assume_true(expr, &[a, d], &mut memo), expected);
             assert_eq!(b.assume_true(expr, &[a, d], &mut memo), expected);
         }
+    }
+
+    #[test]
+    fn mixed_number_and_mask_join_emits_atom_same() {
+        // s_cmp_eq_u32 s0, 0; s_cbranch_scc1 +3 -> b1: s_mov_b32 s2, 0x80; s_branch +2
+        // -> b2: v_cmp_eq_u32 vcc, 0, v0; s_mov_b32 s2, vcc_lo
+        // -> b3: s_cmp_eq_u32 s2, 0x80; s_cbranch_scc0 +1 -> b4: s_endpgm | b5: s_endpgm
+        let words: [u32; 13] = [
+            0xBF06_8000, // 0:  s_cmp_eq_u32 s0, 0
+            0xBF85_0003, // 4:  s_cbranch_scc1 -> 20
+            0x7D84_0080, // 8:  v_cmp_eq_u32 vcc, 0, v0
+            0xBE82_036A, // 12: s_mov_b32 s2, vcc_lo
+            0xBF82_0002, // 16: s_branch -> 28
+            0xBE82_03FF, // 20: s_mov_b32 s2, 0x80
+            0x0000_0080, // 24: literal 0x80
+            0xBF06_FF02, // 28: s_cmp_eq_u32 s2, 0x80
+            0x0000_0080, // 32: literal 0x80
+            0xBF84_0001, // 36: s_cbranch_scc0 -> 44
+            0xBF81_0000, // 40: s_endpgm
+            0xBF81_0000, // 44: s_endpgm
+            0xBF81_0000, // 48: padding s_endpgm
+        ];
+        let code: Vec<u8> = words[..12].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 8).expect("ir::build");
+        let st = structure(&p).expect("structure");
+        assert!(
+            !st.mixed.is_empty(),
+            "joined number+mask register must be recorded in Structured::mixed"
+        );
+        let has_same = st.exits.iter().any(|e| match *e {
+            LaneExit::Branch { when, .. } => st
+                .bools
+                .support(when)
+                .iter()
+                .any(|a| matches!(a, Atom::Same(_, _, Word::Constant(0x80)))),
+            _ => false,
+        });
+        assert!(has_same, "comparison against 0x80 must include Atom::Same");
+    }
+
+    #[test]
+    fn post_wqm_andn2_entry_exec_emits_atom_helper_only_after_wqm() {
+        // s_mov_b64 s[2:3], exec; s_wqm_b64 exec, exec; s_andn2_b64 s[4:5], exec, s[2:3]; s_endpgm
+        let words: [u32; 4] = [
+            0xBE82_047E, // s_mov_b64 s[2:3], exec
+            0xBEFE_0A7E, // s_wqm_b64 exec, exec
+            0x8A84_027E, // s_andn2_b64 s[4:5], exec, s[2:3]
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, true, 8).expect("ir::build");
+        let st = structure(&p).expect("structure");
+        let s4 = p.blocks[0].insts[2]
+            .write(Reg::S(4))
+            .expect("s_andn2_b64 dst s4");
+        let mask = st.masks.get(&s4).copied().expect("tracked helper mask");
+        assert_ne!(mask, Bool::FALSE, "post-WQM helper mask must not fold to FALSE");
+        assert!(
+            st.bools.support(mask).contains(&Atom::Helper),
+            "post-WQM exec & ~entry_exec must produce Atom::Helper"
+        );
+
+        // Negative control: s_andn2_b64 without prior s_wqm must NOT emit Atom::Helper.
+        let neg_words: [u32; 3] = [
+            0xBE82_047E, // s_mov_b64 s[2:3], exec
+            0x8A84_027E, // s_andn2_b64 s[4:5], exec, s[2:3]
+            0xBF81_0000, // s_endpgm
+        ];
+        let neg_code: Vec<u8> = neg_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let np = crate::ir::build(&neg_code, true, 8).expect("neg ir::build");
+        let nst = structure(&np).expect("neg structure");
+        let ns4 = np.blocks[0].insts[1]
+            .write(Reg::S(4))
+            .expect("neg s_andn2_b64 dst s4");
+        let nmask = nst.masks.get(&ns4).copied().expect("neg tracked mask");
+        assert_eq!(nmask, Bool::FALSE, "without WQM, exec & ~entry_exec must remain FALSE");
+        assert!(!nst.bools.support(nmask).contains(&Atom::Helper));
     }
 }

@@ -19,7 +19,7 @@ use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
-use crate::structure::{Atom, Bool, LaneExit, Reordered, Structured};
+use crate::structure::{Atom, Bool, LaneExit, Reordered, Structured, Word};
 
 /// Linear shadow-mask atlas layout lowering (`by_hash::SHADOW_ATLAS_LINEAR_IR`), a child module likewise.
 #[path = "atlas.rs"]
@@ -59,6 +59,9 @@ mod reflection_color;
 /// Proven single-thread LDS scan privatization on NVIDIA Wave32 (`37-legend c011949b`).
 #[path = "lower/prefix.rs"]
 mod prefix;
+/// Exact multiples-of-3 ray-list indices past `2^24` at 4K (`WL-S02`, `09-darner 1dd25551`).
+#[path = "thirds.rs"]
+pub(super) mod thirds;
 use super::meshexact::MeshExact;
 
 type Why = &'static str;
@@ -3005,6 +3008,11 @@ pub(super) struct Lower<'a> {
     origins: Option<super::origins::Origins<'a>>,
     mask_phis: FxHashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
+    /// [`Self::number`] of the joins in [`Structured::mixed`], those of them that still take
+    /// their edges, and of what is made of them, by the DXIL block it was worked out in (`S-22`).
+    number_phis: FxHashMap<Value, (V, V)>,
+    pending_numbers: Vec<((V, V), usize, usize)>,
+    number_ops: FxHashMap<(usize, Value), (V, V)>,
     /// `(phi_value, block, phi_index, wave_way_places_phi)`.
     data_phis: Vec<(V, usize, usize, Option<V>)>,
     read_phis: HashSet<Value>,
@@ -9421,6 +9429,25 @@ pub(super) fn with_idle_raw_loads<R>(on: bool, f: impl FnOnce() -> R) -> R {
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_INTEL_WAVE_NONE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests: overrides `thirds::place_for(current_hash())` with an explicit byte offset (`WL-S02`).
+    pub(super) static TEST_EXACT_THIRDS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `med3` selects between NaN-guard `least` and `median` using `i32` bit patterns
+/// instead of `f32` (`B-03`, `02-larpcity 4e9b07ab4` / Fuad `c80bb985`). Defaults ON on
+/// Intel Windows (`super::host_intel_windows()`); zero new `LARP_*` flags.
+pub(crate) fn med3_bits() -> bool {
+    super::host_intel_windows()
+}
+
+/// Whether the `v_cvt_u32_f32` at byte offset `offset` should snap offsets `>= 2^24`
+/// to the nearest multiple of three (`WL-S02`, `09-darner 1dd25551`).
+fn exact_thirds_at(offset: usize) -> bool {
+    #[cfg(test)]
+    if let Some(at) = TEST_EXACT_THIRDS.get() {
+        return at == offset;
+    }
+    thirds::place_for(super::by_hash::current_hash()) == Some(offset)
 }
 
 static INTEL_WAVE_NONE_APPLIED: std::sync::atomic::AtomicU64 =
@@ -10250,11 +10277,13 @@ fn global_static_sampler(words: [u32; 4], cmp: bool) -> super::StaticSampler {
     ss
 }
 
-/// Whether `RootType::ResourceHeap` lookups must go through `IndirectionTable`.
-/// On capped heaps where `0 < view_title_limit() < VIRTUAL_VIEWS_MAX` (e.g.
-/// NVIDIA `PORTABLE_VIEWS = 1_000_000` -> `title_end` `770,622`), keep
-/// `IndirectionTable` even when `direct_sm66_bindless()` is on so virtual
-/// slots >= `limit` remap instead of truncating to null (`NS3-3.3`).
+/// Whether `RootType::ResourceHeap` — and `RootType::Table` when
+/// `direct_sm66_bindless()` bypasses `t252` (`SLOT_TABLES`) — must translate
+/// virtual title slots through `IndirectionTable`. On capped heaps where
+/// `0 < view_title_limit() < VIRTUAL_VIEWS_MAX` (e.g. NVIDIA
+/// `PORTABLE_VIEWS = 1_000_000` -> `title_end` `770,622`), keeping
+/// `IndirectionTable` ON prevents raw virtual indices from truncating to null
+/// or reading remapped (`phys != virt`) descriptor slots (`NS3-3.3`, `BNT-061`).
 fn use_indirection_for_resource_heap(
     indirection_on: bool,
     direct_sm66: bool,
@@ -11014,6 +11043,9 @@ impl<'a> Lower<'a> {
             readers: &shared.readers,
             mask_phis: FxHashMap::default(),
             pending_masks: Vec::new(),
+            number_phis: FxHashMap::default(),
+            pending_numbers: Vec::new(),
+            number_ops: FxHashMap::default(),
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
             stale: HashSet::new(),
@@ -12637,6 +12669,9 @@ impl<'a> Lower<'a> {
         self.lane_bits.clear();
         self.mask_phis.clear();
         self.pending_masks.clear();
+        self.number_phis.clear();
+        self.pending_numbers.clear();
+        self.number_ops.clear();
         self.data_phis.clear();
         self.read_phis.clear();
         self.pending_slot_words.clear();
@@ -13177,6 +13212,7 @@ impl<'a> Lower<'a> {
         // A join made after the joins were filled would go out with no edge, which the host's
         // converter faults on: the program is refused instead.
         if !(self.pending_masks.is_empty()
+            && self.pending_numbers.is_empty()
             && self.made_phis.is_empty()
             && self.data_phis.is_empty()
             && self.free_phis.is_empty()
@@ -15735,6 +15771,13 @@ impl<'a> Lower<'a> {
         let nan_3 = self.is_nan_f32(third);
         let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
         let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
+        if med3_bits() {
+            // Intel Windows (`B-03`, `02-larpcity 4e9b07ab4`): pick by bit pattern so IGC
+            // does not fold the float select into a min/max that leaks NaN.
+            let (least, median) = (self.as_int(least), self.as_int(median));
+            let bits = self.s.m.select(c, nan, least, median);
+            return self.as_float(bits);
+        }
         self.s.m.select(c, nan, least, median)
     }
 
@@ -16200,7 +16243,153 @@ impl<'a> Lower<'a> {
             }
             Atom::Opaque(..) => Err("an opaque lane mask"),
             Atom::Constant(_) => Err("a constant lane mask"),
+            Atom::Same(lo, hi, word) => {
+                let mut halves = vec![(lo, word)];
+                if self.x.native.wave64 {
+                    halves.push(match word {
+                        Word::Constant(k) => (hi, Word::Constant(k >> 32)),
+                        Word::Register(_, h) => (hi, Word::Register(h, h)),
+                    });
+                }
+                let (mut same, mut mask) = (self.s.m.bool(true), self.s.m.bool(false));
+                for (v, word) in halves {
+                    let (x, came) = self.number(v, at);
+                    let (y, other) = match word {
+                        Word::Constant(k) => (self.s.m.i32(k as u32), self.s.m.bool(false)),
+                        Word::Register(w, _) => self.number(w, at),
+                    };
+                    let equal = self.s.m.cmp(at, pred::EQ, x, y);
+                    same = self.both(at, Bin::And, same, equal);
+                    mask = self.both(at, Bin::Or, mask, came);
+                    mask = self.both(at, Bin::Or, mask, other);
+                }
+                Ok(self.both(at, Bin::Or, mask, same))
+            }
+            // `[CLEAN-ROOM]` `S-25`: post-WQM helper-lane predicate (`Stage::Ps` only).
+            Atom::Helper if self.s.pixel => Ok(self.s.op(
+                at,
+                "isHelperLane.i1",
+                Attr::ReadOnly,
+                self.s.t.i1,
+                221,
+                &[],
+            )),
+            Atom::Helper => Ok(self.s.m.bool(false)),
         }
+    }
+
+    /// `a op b` of two i1, without an instruction where one is a constant (`S-22`).
+    fn both(&mut self, at: usize, op: Bin, a: V, b: V) -> V {
+        let (yes, no) = (self.s.m.bool(true), self.s.m.bool(false));
+        let (keeps, decides) = if op == Bin::And { (yes, no) } else { (no, yes) };
+        if a == keeps || b == decides {
+            b
+        } else if b == keeps || a == decides {
+            a
+        } else {
+            self.s.m.bin(at, op, a, b)
+        }
+    }
+
+    /// The dword `v` as the number it holds, and whether it holds none here but a half of a lane
+    /// mask ([`Structured::mixed`]; the number is then 0). A dword the lowering has no number
+    /// for counts as a mask: the lane's own bit then decides alone (`S-22`).
+    fn number(&mut self, v: Value, at: usize) -> (V, V) {
+        let st = self.x.st;
+        let none = (self.s.m.i32(0), self.s.m.bool(true));
+        if !st.mixed.contains(&v) {
+            if st.masks.contains_key(&v) || st.highs.contains_key(&v) {
+                return none;
+            }
+            return match self.get(v) {
+                Ok(Val::I32(x)) => (x, self.s.m.bool(false)),
+                _ => none,
+            };
+        }
+        if let Some(&(b, i)) = self.phi_at.get(&v) {
+            if let Some(&made) = self.number_phis.get(&v) {
+                return made;
+            }
+            let Some(block) = self.block[b] else {
+                return none;
+            };
+            let made = (
+                self.s.m.phi(block, self.s.t.i32),
+                self.s.m.phi(block, self.s.t.i1),
+            );
+            self.number_phis.insert(v, made);
+            self.pending_numbers.push((made, b, i));
+            return made;
+        }
+        if let Some(&made) = self.number_ops.get(&(at, v)) {
+            return made;
+        }
+        let made = self.number_again(v, at).unwrap_or(none);
+        self.number_ops.insert((at, v), made);
+        made
+    }
+
+    /// [`Self::number`] of a dword a move or a mask operation made, worked out again from the
+    /// numbers of its operands (`S-22`).
+    fn number_again(&mut self, v: Value, at: usize) -> Option<(V, V)> {
+        let p = self.x.p;
+        let &b = self.def_block.get(&v)?;
+        let inst = p.blocks[b]
+            .insts
+            .iter()
+            .find(|i| i.writes.iter().any(|w| w.1 == v))?;
+        let Fields::Sop {
+            dst: Some(Operand::Scalar { code: dst, .. }),
+            src,
+            ..
+        } = &inst.fields
+        else {
+            return None;
+        };
+        let high = inst.write(Reg::S(*dst)) != Some(v);
+        let operand = |l: &mut Self, n: usize| match *src.get(n)? {
+            Operand::Scalar { code, .. } if code != NULL => {
+                Some(l.number(inst.read(Reg::S(code + u8::from(high)))?, at))
+            }
+            ref op => {
+                let k = crate::structure::constant(op, p.wave64)? >> (32 * u32::from(high));
+                Some((l.s.m.i32(k as u32), l.s.m.bool(false)))
+            }
+        };
+        let name = inst.name().strip_prefix("s_")?;
+        let op = name.strip_suffix(if p.wave64 { "_b64" } else { "_b32" })?;
+        let (a, a_mask) = operand(self, 0)?;
+        if op == "mov" {
+            return Some((a, a_mask));
+        }
+        let ones = self.s.m.i32(u32::MAX);
+        if op == "not" {
+            return Some((self.s.m.bin(at, Bin::Xor, a, ones), a_mask));
+        }
+        let (c, c_mask) = operand(self, 1)?;
+        if op == "cselect" {
+            let scc = self.atom(Atom::Uniform(inst.read(Reg::Scc)?), at).ok()?;
+            let m = &mut self.s.m;
+            return Some((m.select(at, scc, a, c), m.select(at, scc, a_mask, c_mask)));
+        }
+        if !crate::structure::MASK_OPERATIONS.contains(&op) {
+            return None;
+        }
+        let c = match op {
+            "andn2" | "orn2" => self.s.m.bin(at, Bin::Xor, c, ones),
+            _ => c,
+        };
+        let bin = match op {
+            "and" | "andn2" | "nand" => Bin::And,
+            "or" | "orn2" | "nor" => Bin::Or,
+            _ => Bin::Xor,
+        };
+        let r = self.s.m.bin(at, bin, a, c);
+        let r = match op {
+            "nand" | "nor" | "xnor" => self.s.m.bin(at, Bin::Xor, r, ones),
+            _ => r,
+        };
+        Some((r, self.both(at, Bin::Or, a_mask, c_mask)))
     }
 
     /// A console wave64 program in host waves of 32: the first console thread of this host wave
@@ -22955,6 +23144,97 @@ impl<'a> Lower<'a> {
     /// ([`super::shader::SLOT_TABLES`]), and an index the program computes
     /// into the view heap stops at the end of the title's slots
     /// ([`super::shader::view_title_limit`], a null slot).
+    /// Guards AMD RDNA2 `amdxc64.dll` against miscompiling signed-bool-to-float conversions
+    /// (`sitofp i1 -> f32` yielding `+1.0` instead of `-1.0` on `117143a278e9a631`, `A-20` /
+    /// `20-tequila a3fb8f0e`). Rewrites `v_cvt_f32_i32` over `sext i1` or `select(c, -1, 0)`
+    /// into an explicit float `select` strictly on `host_amd() && host_rdna2()`.
+    fn rdna2_bool_sign_f32(&mut self, c: usize, a: V) -> Option<V> {
+        if !(host_amd() && host_rdna2()) {
+            return None;
+        }
+        let V::Inst(id) = a else {
+            return None;
+        };
+        let (cond, flip) = match self.s.m.insts().get(id as usize)?.op {
+            super::bitcode::Op::Cast(Cast::SExt, b) if self.s.m.type_of(b) == self.s.t.i1 => {
+                (b, false)
+            }
+            super::bitcode::Op::Select(cond, t, f) => {
+                let tv = self.s.m.int_value(t)? as u32;
+                let fv = self.s.m.int_value(f)? as u32;
+                if tv == u32::MAX && fv == 0 {
+                    (cond, false)
+                } else if tv == 0 && fv == u32::MAX {
+                    (cond, true)
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        let neg_one = self.s.m.f32((-1.0f32).to_bits());
+        let zero = self.s.m.f32(0);
+        Some(if flip {
+            self.s.m.select(c, cond, zero, neg_one)
+        } else {
+            self.s.m.select(c, cond, neg_one, zero)
+        })
+    }
+
+    /// Resolves a virtual view-heap slot index either through `IndirectionTable`
+    /// (when [`use_indirection_for_resource_heap`] holds, keeping capped heaps
+    /// safe for both `RootType::Table` direct SM 6.6 and `RootType::ResourceHeap`)
+    /// or via direct `umin(index, limit)` clamping when `limit != 0`.
+    fn emit_indirection_or_clamp(
+        &mut self,
+        c: usize,
+        index: V,
+        indirection_on: bool,
+        direct_sm66: bool,
+        limit: u32,
+    ) -> V {
+        let i32t = self.s.t.i32;
+        if use_indirection_for_resource_heap(indirection_on, direct_sm66, limit) {
+            // `V3-5.1` Option B: virtual title slot -> physical heap slot via
+            // permanent `IndirectionTable` raw SRV at `indirection_view_slot()`.
+            // Clamping to `VIRTUAL_VIEWS_MAX` hits the `title_null` sentinel on OOB.
+            let vmax = self.s.m.i32(super::shader::VIRTUAL_VIEWS_MAX);
+            let virt = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, vmax]);
+            let two = self.s.m.i32(2);
+            let byte = self.s.m.bin(c, Bin::Shl, virt, two);
+            let h = self.s.indirection_table_handle();
+            let iu = self.s.m.undef(i32t);
+            let mask = self.s.m.i8(1);
+            let align = self.s.m.i32(4);
+            let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+            let r = self.s.op(
+                c,
+                "rawBufferLoad.i32",
+                Attr::ReadOnly,
+                ret,
+                139,
+                &[h, byte, iu, mask, align],
+            );
+            let phys = self.s.m.extract(c, r, 0);
+            match limit {
+                0 => phys,
+                limit => {
+                    let end = self.s.m.i32(limit);
+                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[phys, end])
+                }
+            }
+        } else {
+            match limit {
+                0 => index,
+                limit => {
+                    // (`dx.op.binary` UMin, as `Shader::heap_handle` clamps)
+                    let end = self.s.m.i32(limit);
+                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, end])
+                }
+            }
+        }
+    }
+
     fn heap_slot(&mut self, root: RootType, addr: V, sampler: bool) -> V {
         let c = self.cur;
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
@@ -22962,18 +23242,19 @@ impl<'a> Lower<'a> {
         if sampler {
             return index;
         }
-        let i32t = self.s.t.i32;
         match root {
             RootType::Table if super::direct_sm66_bindless() => {
-                // `FN2-SHD.4`: direct 1:1 SM 6.6 `ResourceDescriptorHeap[idx]` slot without
-                // `SLOT_TABLES` (`t252`) indirection load.
-                match super::shader::view_title_limit() {
-                    0 => index,
-                    limit => {
-                        let end = self.s.m.i32(limit);
-                        self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, end])
-                    }
-                }
+                // `FN2-SHD.4` / `NS3-3.3`: bypass `SLOT_TABLES` (`t252`). On capped
+                // heaps (`0 < limit < VIRTUAL_VIEWS_MAX`) with `IndirectionTable` ON,
+                // translate virtual title slot `index` -> physical heap slot via
+                // `IndirectionTable` so shaders never read raw virtual indices (`BNT-061`).
+                self.emit_indirection_or_clamp(
+                    c,
+                    index,
+                    super::shader::indirection_table_enabled(),
+                    true,
+                    super::shader::view_title_limit(),
+                )
             }
             RootType::Table => {
                 let two = self.s.m.i32(2);
@@ -22981,51 +23262,13 @@ impl<'a> Lower<'a> {
                 let tables_slot = self.s.tables_slot();
                 self.host_table_dword(tables_slot, byte)
             }
-            RootType::ResourceHeap => {
-                if use_indirection_for_resource_heap(
-                    super::shader::indirection_table_enabled(),
-                    super::direct_sm66_bindless(),
-                    super::shader::view_title_limit(),
-                ) {
-                    // `V3-5.1` Option B: virtual title slot -> physical heap slot via
-                    // permanent `IndirectionTable` raw SRV at `indirection_view_slot()`.
-                    // Clamping to `VIRTUAL_VIEWS_MAX` hits the `title_null` sentinel on OOB.
-                    let vmax = self.s.m.i32(super::shader::VIRTUAL_VIEWS_MAX);
-                    let virt = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, vmax]);
-                    let two = self.s.m.i32(2);
-                    let byte = self.s.m.bin(c, Bin::Shl, virt, two);
-                    let h = self.s.indirection_table_handle();
-                    let iu = self.s.m.undef(i32t);
-                    let mask = self.s.m.i8(1);
-                    let align = self.s.m.i32(4);
-                    let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
-                    let r = self.s.op(
-                        c,
-                        "rawBufferLoad.i32",
-                        Attr::ReadOnly,
-                        ret,
-                        139,
-                        &[h, byte, iu, mask, align],
-                    );
-                    let phys = self.s.m.extract(c, r, 0);
-                    match super::shader::view_title_limit() {
-                        0 => phys,
-                        limit => {
-                            let end = self.s.m.i32(limit);
-                            self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[phys, end])
-                        }
-                    }
-                } else {
-                    match super::shader::view_title_limit() {
-                        0 => index,
-                        limit => {
-                            // (`dx.op.binary` UMin, as `Shader::heap_handle` clamps)
-                            let end = self.s.m.i32(limit);
-                            self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, end])
-                        }
-                    }
-                }
-            }
+            RootType::ResourceHeap => self.emit_indirection_or_clamp(
+                c,
+                index,
+                super::shader::indirection_table_enabled(),
+                super::direct_sm66_bindless(),
+                super::shader::view_title_limit(),
+            ),
             _ => index,
         }
     }
@@ -24073,7 +24316,22 @@ impl<'a> Lower<'a> {
                             let k = self.s.m.i32(k);
                             self.s.m.bin(c, Bin::Mul, at, k)
                         }
-                        None => self.s.m.cast(c, op, a, i32t),
+                        None => {
+                            let mut r = self.s.m.cast(c, op, a, i32t);
+                            if op == Cast::FpToUi && exact_thirds_at(inst.machine.offset) {
+                                // `WL-S02` (`09-darner 1dd25551`): recover exact multiple of 3
+                                // for 4K ray-list indices >= 2^24 where f32 rounds by +-1.
+                                let k1 = self.s.m.i32(1);
+                                let k3 = self.s.m.i32(3);
+                                let last = self.s.m.i32(1 << 24);
+                                let next = self.s.m.bin(c, Bin::Add, r, k1);
+                                let third = self.s.m.bin(c, Bin::UDiv, next, k3);
+                                let right = self.s.m.bin(c, Bin::Mul, third, k3);
+                                let rounded = self.s.m.cmp(c, pred::IUGE, r, last);
+                                r = self.s.m.select(c, rounded, right, r);
+                            }
+                            r
+                        }
                     }
                 };
                 int(self, r)
@@ -24131,12 +24389,15 @@ impl<'a> Lower<'a> {
                     a = self.s.m.bin(c, Bin::LShr, a, sh);
                     a = self.s.m.bin(c, Bin::And, a, ff);
                 }
-                let op = if name == "v_cvt_f32_i32" {
-                    Cast::SiToFp
+                let r = if name == "v_cvt_f32_i32" {
+                    if let Some(sel) = self.rdna2_bool_sign_f32(c, a) {
+                        sel
+                    } else {
+                        self.s.m.cast(c, Cast::SiToFp, a, self.s.t.f32)
+                    }
                 } else {
-                    Cast::UiToFp
+                    self.s.m.cast(c, Cast::UiToFp, a, self.s.t.f32)
                 };
-                let r = self.s.m.cast(c, op, a, self.s.t.f32);
                 let r = self.reflection_number(inst, r)?;
                 let r = self.raw_ray(inst, r)?;
                 float(self, r)
@@ -30780,6 +31041,7 @@ impl<'a> Lower<'a> {
         loop {
             self.fill_round(&mut zeroed, &mut marked)?;
             if self.pending_masks.is_empty()
+                && self.pending_numbers.is_empty()
                 && self.made_phis.is_empty()
                 && self.data_phis.is_empty()
                 && self.free_phis.is_empty()
@@ -30843,6 +31105,19 @@ impl<'a> Lower<'a> {
                 incoming.push((x, qb));
             }
             self.s.m.set_phi(v, incoming);
+        }
+        // (before the joins read are looked at: these read numbers, and ask for no masks)
+        while let Some(((number, mask), b, i)) = self.pending_numbers.pop() {
+            let (mut numbers, mut masks) = (Vec::new(), Vec::new());
+            for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                let Some(qb) = self.tail[q] else { continue };
+                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                let (x, m) = self.number(p.blocks[b].phis[i].args[n], qb);
+                numbers.push((x, qb));
+                masks.push((m, qb));
+            }
+            self.s.m.set_phi(number, numbers);
+            self.s.m.set_phi(mask, masks);
         }
         for (m, b, i) in std::mem::take(&mut self.made_phis) {
             let phi = &p.blocks[b].phis[i];
@@ -37569,5 +37844,184 @@ mod lane_a_lower_tests {
         assert!(use_indirection_for_resource_heap(true, true, vmax - 1));
         assert!(!use_indirection_for_resource_heap(true, true, vmax));
         assert!(!use_indirection_for_resource_heap(true, true, vmax + 1));
+    }
+
+    #[test]
+    fn emit_indirection_or_clamp_protects_capped_direct_sm66_tables() {
+        let words = [0xBF81_0000];
+        let capped_ir = run_cs_lower(&words, |l, _| {
+            let idx = l.s.m.i32(900_000);
+            let out = l.emit_indirection_or_clamp(l.cur, idx, true, true, 770_622);
+            assert_ne!(out, idx);
+            l.s.m.print_ir()
+        });
+        assert!(
+            capped_ir.contains("Int(139)") && capped_ir.contains("Int(40)"),
+            "capped heap with IndirectionTable ON must emit rawBufferLoad (139) + UMin (40):\n{capped_ir}"
+        );
+        assert!(
+            capped_ir.contains("770622")
+                && capped_ir.contains(&super::super::shader::VIRTUAL_VIEWS_MAX.to_string()),
+            "capped heap must clamp input to VIRTUAL_VIEWS_MAX and output to title_limit:\n{capped_ir}"
+        );
+
+        let uncapped_ir = run_cs_lower(&words, |l, _| {
+            let idx = l.s.m.i32(42);
+            let out = l.emit_indirection_or_clamp(l.cur, idx, true, true, 0);
+            assert_eq!(out, idx);
+            l.s.m.print_ir()
+        });
+        assert!(
+            !uncapped_ir.contains("Int(139)"),
+            "uncapped direct SM 6.6 with limit=0 must skip IndirectionTable load (139):\n{uncapped_ir}"
+        );
+
+        let wide_ir = run_cs_lower(&words, |l, _| {
+            let vmax = super::super::shader::VIRTUAL_VIEWS_MAX;
+            let idx = l.s.m.i32(42);
+            let out = l.emit_indirection_or_clamp(l.cur, idx, true, true, vmax);
+            assert_ne!(out, idx);
+            l.s.m.print_ir()
+        });
+        assert!(
+            !wide_ir.contains("Int(139)") && wide_ir.contains("Int(40)"),
+            "wide heap >= VIRTUAL_VIEWS_MAX must clamp (40) without IndirectionTable load (139):\n{wide_ir}"
+        );
+    }
+
+    #[test]
+    fn atom_same_and_helper_lower_cleanly() {
+        let words = [0xBF81_0000];
+        let cs_helper = run_cs_lower(&words, |l, _| {
+            l.s.pixel = false;
+            let h = l.atom(Atom::Helper, l.cur).expect("CS Atom::Helper");
+            assert_eq!(l.s.m.int_value(h), Some(0));
+            l.s.m.print_ir()
+        });
+        assert!(
+            !cs_helper.contains("isHelperLane"),
+            "non-PS must not emit isHelperLane.i1:\n{cs_helper}"
+        );
+
+        let ps_helper = run_cs_lower(&words, |l, _| {
+            l.s.pixel = true;
+            let _ = l.atom(Atom::Helper, l.cur).expect("PS Atom::Helper");
+            l.s.m.print_ir()
+        });
+        assert!(
+            ps_helper.contains("isHelperLane.i1"),
+            "PS Atom::Helper must emit dx.op.isHelperLane.i1:\n{ps_helper}"
+        );
+
+        // Atom::Same on a dynamic number vs two distinct constants must emit integer compares.
+        run_cs_lower(&words, |l, _| {
+            let v = Value(9999);
+            let val = l.s.m.phi(l.s.entry, l.s.t.i32);
+            l.vals.insert(v, Val::I32(val));
+            let eq = l.atom(Atom::Same(v, v, Word::Constant(0x80)), l.cur).expect("Same 0x80");
+            let ne = l.atom(Atom::Same(v, v, Word::Constant(0x40)), l.cur).expect("Same 0x40");
+            assert_ne!(eq, ne);
+            let ir = l.s.m.print_ir();
+            assert!(ir.contains("Cmp"), "Atom::Same must emit integer compare:\n{ir}");
+        });
+    }
+
+    #[test]
+    fn exact_thirds_rewrites_only_target_offset_at_4k_boundary() {
+        let words = [0x7E04_0F01, 0xBF81_0000]; // v_cvt_u32_f32 v2, v1; s_endpgm
+        let run_at = |target: Option<usize>| -> Vec<Op> {
+            let prev = super::TEST_EXACT_THIRDS.replace(target);
+            let ops = run_cs_lower(&words, |l, p| {
+                let inst = &p.blocks[0].insts[0];
+                assert_eq!(inst.name(), "v_cvt_u32_f32");
+                for &(_, rv) in &inst.reads {
+                    let f = l.s.m.phi(l.s.entry, l.s.t.f32);
+                    l.vals.insert(rv, Val::I32(l.as_int(f)));
+                }
+                l.valu_op(inst, None).expect("v_cvt_u32_f32");
+                l.s.m.insts().iter().map(|ins| ins.op.clone()).collect()
+            });
+            super::TEST_EXACT_THIRDS.set(prev);
+            ops
+        };
+        let off = run_at(None);
+        let miss = run_at(Some(4));
+        let hit = run_at(Some(0));
+        assert_eq!(off, miss, "non-matching offset must not change DXIL");
+        assert!(
+            !off.iter().any(|op| matches!(op, Op::Bin(Bin::UDiv, ..))),
+            "plain v_cvt_u32_f32 must not emit UDiv"
+        );
+        assert!(
+            hit.iter().any(|op| matches!(op, Op::Bin(Bin::UDiv, ..)))
+                && hit.iter().any(|op| matches!(op, Op::Bin(Bin::Mul, ..)))
+                && hit.iter().any(|op| matches!(op, Op::Select(..))),
+            "WL-S02 target offset must emit ((r + 1) / 3) * 3 select past 2^24"
+        );
+    }
+
+    #[test]
+    fn med3_bits_selects_via_i32_on_intel_windows_only() {
+        let lower_med3 = |intel_win: bool| -> Vec<Op> {
+            let prev_intel = super::super::TEST_INTEL_WINDOWS.replace(Some(intel_win));
+            let prev_bits = set_test_host_float_bits(Some(0));
+            let ops = run_cs_lower(&[0xBF81_0000], |l, _| {
+                let a = l.s.m.phi(l.s.entry, l.s.t.f32);
+                let b = l.s.m.phi(l.s.entry, l.s.t.f32);
+                let c = l.s.m.phi(l.s.entry, l.s.t.f32);
+                let _ = l.med3(a, b, c);
+                l.s.m.insts().iter().map(|ins| ins.op.clone()).collect()
+            });
+            set_test_host_float_bits(prev_bits);
+            super::super::TEST_INTEL_WINDOWS.set(prev_intel);
+            ops
+        };
+        let other = lower_med3(false);
+        let intel = lower_med3(true);
+        assert!(
+            intel.len() > other.len()
+                && intel.iter().any(|op| matches!(op, Op::Select(..)))
+                && intel.iter().any(|op| matches!(op, Op::Cast(Cast::Bitcast, _))),
+            "Intel Windows med3 must bitcast NaN-guard select operands to i32 and back"
+        );
+    }
+
+    #[test]
+    fn rdna2_bool_sign_f32_avoids_sitofp_i1_on_rdna2_only() {
+        let words = [0x7E02_0B00, 0xBF81_0000]; // v_cvt_f32_i32 v1, v0; s_endpgm
+        let run_case = |amd: bool, rdna2: bool, use_sext: bool| -> Vec<Op> {
+            let prev_amd = super::TEST_HOST_AMD.replace(Some(amd));
+            let prev_rdna2 = super::TEST_HOST_RDNA2.replace(Some(rdna2));
+            let ops = run_cs_lower(&words, |l, p| {
+                let inst = &p.blocks[0].insts[0];
+                assert_eq!(inst.name(), "v_cvt_f32_i32");
+                let cond = l.s.m.phi(l.s.entry, l.s.t.i1);
+                let arg = if use_sext {
+                    l.s.m.cast(l.cur, Cast::SExt, cond, l.s.t.i32)
+                } else {
+                    let neg1 = l.s.m.i32(u32::MAX);
+                    let zero = l.s.m.i32(0);
+                    l.s.m.select(l.cur, cond, neg1, zero)
+                };
+                for &(_, rv) in &inst.reads {
+                    l.vals.insert(rv, Val::I32(arg));
+                }
+                l.valu_op(inst, None).expect("v_cvt_f32_i32");
+                l.s.m.insts().iter().map(|ins| ins.op.clone()).collect()
+            });
+            super::TEST_HOST_RDNA2.set(prev_rdna2);
+            super::TEST_HOST_AMD.set(prev_amd);
+            ops
+        };
+        for use_sext in [false, true] {
+            let nv = run_case(false, false, use_sext);
+            assert!(nv.iter().any(|op| matches!(op, Op::Cast(Cast::SiToFp, _))));
+            let rdna2 = run_case(true, true, use_sext);
+            assert!(
+                !rdna2.iter().any(|op| matches!(op, Op::Cast(Cast::SiToFp, _))),
+                "RDNA2 must lower bool-sign v_cvt_f32_i32 via float select, not SiToFp (use_sext={use_sext})"
+            );
+            assert!(rdna2.iter().any(|op| matches!(op, Op::Select(..))));
+        }
     }
 }
