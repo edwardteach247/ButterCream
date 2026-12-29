@@ -327,16 +327,23 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint3 g = uint3(0, 0, 0);
         // Reject out-of-range y/z cleanly with zero cost; obsolete 2^20 total-group
         // cap removed in favour of overflow-safe BUDGET check (`e00adc3`).
+        bool in_parts = false;
         if (given.y <= 65535u && given.z <= 65535u) {
             g = uint3(min(given.x, 65535u), given.y, given.z);
             // In parts: one dimension, and not the garbage of an argument
             // nothing wrote.
-            if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
+            in_parts = split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u;
+            if (in_parts) {
                 g.x = given.x;
             }
         }
         uint max_groups = BUDGET / 64u;
-        if (g.x == 0 || g.y == 0 || g.z == 0) {
+        if (in_parts || g.x == 0 || g.y == 0 || g.z == 0) {
+            // A dispatch taken in parts charges the budget nothing, as the
+            // dispatches executed as the title made them charge nothing: it is
+            // the title's one dispatch, of SPLIT * 65535 groups in one
+            // dimension at most. Charged, a list with many of them at a large
+            // picture ran its last ones empty (`untried844 @ 2228c1f45e`).
             cost = 0u;
         } else if (g.x > max_groups / g.y || (g.x * g.y) > max_groups / g.z) {
             // Exceeds what fits the list's budget (avoids 32-bit overflow in x*y*z*64).
@@ -1051,35 +1058,15 @@ pub(crate) fn bound_mesh_x(list: &HostList, src: (&ID3D12Resource, u64)) -> Opti
 /// Normalizes a 1D indirect `DispatchMesh` record `(x > 0, 0, 0) -> (x, 1, 1)`
 /// while preserving `(0, 0, 0)`, sentinels (`x > MAX_MESH_1D`), and `(x, 0, 1)` /
 /// `(x, 1, 0)` as zero (`WL-A7`, `66-native-runtime-amd` `e84e67cc`).
-/// Controlled by `LARP_MESH_1D_INDIRECT` (default ON; `0|off|false|no` disables).
-#[cfg_attr(not(test), allow(dead_code))] // Awaits adaptive PipelineClampCell auto-probe before unconditional `kind == MESH` routing.
-pub(crate) fn parse_mesh_1d_indirect(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-}
-
-#[allow(dead_code)] // Awaits adaptive PipelineClampCell auto-probe before unconditional `kind == MESH` routing.
-pub(crate) fn mesh_1d_indirect_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_mesh_1d_indirect(std::env::var("LARP_MESH_1D_INDIRECT").ok().as_deref());
-        tracing::info!(
-            on,
-            "indirect: normalize 1D DispatchMesh (x>0,0,0)->(x,1,1) (LARP_MESH_1D_INDIRECT)"
-        );
-        on
-    })
-}
-
 /// Records, in `list`, the clamp/normalization pass for a single indirect
-/// `DispatchMesh` record using [`MESH_1D_ZERO_YZ`] when `LARP_MESH_1D_INDIRECT` is on.
+/// `DispatchMesh` record using [`MESH_1D_ZERO_YZ`].
 #[allow(dead_code)] // Awaits adaptive PipelineClampCell auto-probe before unconditional `kind == MESH` routing.
 pub(crate) fn bound_mesh_1d(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
     let spec = (10, MESH_RECORD_BYTES, 1);
     let bytes = validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
     let (dst, at) = list.indirect_slot(bytes)?;
-    let how = if mesh_1d_indirect_enabled() { MESH_1D_ZERO_YZ } else { 0 };
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, how).then_some((dst, at))
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, MESH_1D_ZERO_YZ).then_some((dst, at))
 }
 
 /// Byte stride of a 3-word mesh dispatch record `(x, y, z)`.
@@ -2859,32 +2846,17 @@ pub(crate) fn mdei_enabled() -> bool {
 }
 
 /// Minimum consecutive eligible indirect calls before emitting a batched MDEI
-/// command signature (`LARP_MDEI_MIN_RUN`, default `4`, clamped `2..=64`).
-#[inline]
-pub(crate) fn mdei_min_run() -> usize {
-    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MIN.get_or_init(|| {
-        std::env::var("LARP_MDEI_MIN_RUN")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(4)
-            .clamp(2, 64)
-    })
+/// command signature.
+#[inline(always)]
+pub(crate) const fn mdei_min_run() -> usize {
+    4
 }
 
 /// Minimum consecutive eligible direct draws (`DrawInstanced`/`DrawIndexedInstanced`)
-/// before emitting a zero-prelude ReBAR Direct MDEI `ExecuteIndirect(N)` batch
-/// (`LARP_MDEI_DIRECT_MIN_RUN`, default `2`, clamped `2..=64`).
-#[inline]
-pub(crate) fn mdei_direct_min_run() -> usize {
-    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MIN.get_or_init(|| {
-        std::env::var("LARP_MDEI_DIRECT_MIN_RUN")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(2)
-            .clamp(2, 64)
-    })
+/// before emitting a zero-prelude ReBAR Direct MDEI `ExecuteIndirect(N)` batch.
+#[inline(always)]
+pub(crate) const fn mdei_direct_min_run() -> usize {
+    2
 }
 
 /// Whether `DISPATCH` indirect runs are also compacted by MDEI (`LARP_MDEI_COMPUTE`,
@@ -6234,7 +6206,70 @@ mod tests {
     }
 
     #[test]
-    fn mesh_1d_and_console_mesh_x_bits_do_not_collide_and_parse_env() {
+    fn in_parts_split_dispatches_exempt_from_budget_charge() {
+        assert!(SOURCE.contains(
+            "in_parts = split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u;"
+        ));
+        assert!(SOURCE.contains("if (in_parts || g.x == 0 || g.y == 0 || g.z == 0) {"));
+        assert!(SOURCE.contains("cost = 0u;"));
+
+        // Mirror the compute-record cost + budget loop from `SOURCE` across a burst
+        // of max-size 1D split dispatches: previously 17 * (524,280 * 64) exceeded
+        // BUDGET (2^29) and starved subsequent split dispatches.
+        const BUDGET: u32 = 1u32 << 29;
+        const MAX_GROUPS: u32 = BUDGET / 64;
+        let eval_compute = |split: bool, given: [u32; 3]| -> (bool, [u32; 3], u32) {
+            let mut g = [0u32; 3];
+            let mut in_parts = false;
+            if given[1] <= 65_535 && given[2] <= 65_535 {
+                g = [given[0].min(65_535), given[1], given[2]];
+                in_parts = split
+                    && g[1] <= 1
+                    && g[2] <= 1
+                    && given[0] <= SPLIT * 65_535;
+                if in_parts {
+                    g[0] = given[0];
+                }
+            }
+            let cost = if in_parts || g[0] == 0 || g[1] == 0 || g[2] == 0 {
+                0
+            } else if g[0] > MAX_GROUPS / g[1] || (g[0] * g[1]) > MAX_GROUPS / g[2] {
+                BUDGET + 1
+            } else {
+                g[0] * g[1] * g[2] * 64
+            };
+            (in_parts, g, cost)
+        };
+
+        let mut spent = 0u32;
+        for _ in 0..24 {
+            let (in_parts, g, cost) = eval_compute(true, [SPLIT * 65_535, 1, 1]);
+            assert!(in_parts);
+            assert_eq!(g, [SPLIT * 65_535, 1, 1]);
+            assert_eq!(cost, 0);
+            spent = spent.saturating_add(cost);
+        }
+        assert_eq!(spent, 0, "in_parts dispatches must never starve subsequent split dispatches");
+
+        // Non-split, multi-dimensional, or over-SPLIT dispatches remain budgeted and clamped.
+        let (in_parts_2d, g_2d, cost_2d) = eval_compute(true, [100_000, 2, 1]);
+        assert!(!in_parts_2d);
+        assert_eq!(g_2d, [65_535, 2, 1]);
+        assert_eq!(cost_2d, 65_535 * 2 * 64);
+
+        let (in_parts_over, g_over, cost_over) = eval_compute(true, [SPLIT * 65_535 + 1, 1, 1]);
+        assert!(!in_parts_over);
+        assert_eq!(g_over, [65_535, 1, 1]);
+        assert_eq!(cost_over, 65_535 * 64);
+
+        let (in_parts_plain, g_plain, cost_plain) = eval_compute(false, [100_000, 1, 1]);
+        assert!(!in_parts_plain);
+        assert_eq!(g_plain, [65_535, 1, 1]);
+        assert_eq!(cost_plain, 65_535 * 64);
+    }
+
+    #[test]
+    fn mesh_1d_and_console_mesh_x_bits_do_not_collide() {
         assert_eq!(IN_PARTS, 4);
         assert_eq!(RECT_EXPAND_DRAW, 16);
         assert_eq!(RECT_EXPAND_INDEXED, 32);
@@ -6243,10 +6278,6 @@ mod tests {
         assert!(SOURCE.contains("if ((has_count & 64u) != 0 && g.x != 0u)"));
         assert!(SOURCE.contains("else if ((has_count & 128u) != 0 && g.x != 0u && g.y == 0u && g.z == 0u)"));
         assert!(SOURCE.contains("if (g.y == 0u || g.z == 0u)"));
-        assert!(parse_mesh_1d_indirect(None));
-        assert!(parse_mesh_1d_indirect(Some("1")));
-        assert!(!parse_mesh_1d_indirect(Some("0")));
-        assert!(!parse_mesh_1d_indirect(Some("off")));
         assert!(clamp_uses_budget(ONE_DIM_MESH));
         assert!(clamp_uses_budget(MESH_1D_ZERO_YZ));
     }

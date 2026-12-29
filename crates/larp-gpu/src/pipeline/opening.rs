@@ -1,9 +1,8 @@
 //! Compute pipelines actually dispatched during the opening world scene, plus
-//! any compute pipeline whose on-demand load waited >= 50 ms (`LARP_LAZY_COMPUTE`,
-//! off by default on systems with >= 16 GiB RAM and > 4.5 GiB VRAM so all ~2,682
-//! compute PSOs are preloaded eagerly at startup with zero mid-explosion
-//! `PipelineWait` stalls; on by default below 16 GiB RAM or <= 4.5 GiB VRAM,
-//! or override with `=1` / `=0`).
+//! any compute pipeline whose on-demand load waited >= 50 ms (lazy compute
+//! preload is off by default on systems with >= 16 GiB RAM and > 4.5 GiB VRAM
+//! so all compute PSOs are preloaded eagerly at startup with zero mid-explosion
+//! `PipelineWait` stalls, and on by default below 16 GiB RAM or <= 4.5 GiB VRAM).
 
 use std::collections::HashSet;
 use std::fs;
@@ -68,7 +67,7 @@ pub(super) fn bg_compute_enabled() -> bool {
 
 /// Pure predicate deciding whether a compute PSO should skip synchronous
 /// blocking `HOLD` and warm asynchronously immediately at `finish_warm_hold()`.
-/// Preserves the low-RAM/low-VRAM `LARP_LAZY_COMPUTE` policy (`lazy_policy=true`)
+/// Preserves the low-RAM/low-VRAM lazy compute policy (`lazy_policy=true`)
 /// untouched, keeps uncached and opening/slow compute PSOs blocking `HOLD`, and
 /// respects `LARP_WARM_BG_COMPUTE=0`.
 pub(super) fn should_defer_compute_to_bg(
@@ -96,24 +95,12 @@ pub(super) fn bg_compute_candidate_is_warm(
     exact_hit || (exact_hits == 0 && vault_pipeline_count > 0)
 }
 
-/// Default `LARP_LAZY_COMPUTE` policy: lazy compute preload (returns `true`)
+/// Default lazy compute preload policy (returns `true`)
 /// whenever total physical RAM is < 16 GiB OR VRAM budget/dedicated memory is
 /// <= 4.5 GiB (`4,608 MiB`); eager compute preload otherwise.
 fn default_lazy_compute(total_ram_bytes: Option<u64>, vram_budget_bytes: Option<u64>) -> bool {
     total_ram_bytes.is_some_and(|b| (b >> 30) < 16)
         || vram_budget_bytes.is_some_and(|b| b > 0 && b <= LAZY_COMPUTE_MAX_VRAM_BYTES)
-}
-
-fn parse_lazy_compute(
-    raw: Option<&str>,
-    total_ram_bytes: Option<u64>,
-    vram_budget_bytes: Option<u64>,
-) -> bool {
-    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "on" | "true" | "yes") => true,
-        Some("0" | "off" | "false" | "no") => false,
-        _ => default_lazy_compute(total_ram_bytes, vram_budget_bytes),
-    }
 }
 
 fn vram_budget_for_policy() -> Option<u64> {
@@ -128,22 +115,18 @@ pub(super) fn enabled() -> bool {
     *ON.get_or_init(|| {
         let total_ram = crate::host::total_physical_ram();
         let vram_budget = vram_budget_for_policy();
-        let on = parse_lazy_compute(
-            std::env::var("LARP_LAZY_COMPUTE").ok().as_deref(),
-            total_ram,
-            vram_budget,
-        );
+        let on = default_lazy_compute(total_ram, vram_budget);
         if on {
             tracing::info!(
                 ram_gib = total_ram.map(|b| b >> 30),
                 vram_budget_mib = vram_budget.map(|b| b >> 20),
-                "startup: lazy compute preload policy enabled (<16 GiB RAM, <=4.5 GiB VRAM, or LARP_LAZY_COMPUTE=1)"
+                "startup: lazy compute preload policy enabled (<16 GiB RAM or <=4.5 GiB VRAM)"
             );
         } else {
             tracing::info!(
                 ram_gib = total_ram.map(|b| b >> 30),
                 vram_budget_mib = vram_budget.map(|b| b >> 20),
-                "startup: eager compute preload active (preloading all compute PSOs; LARP_LAZY_COMPUTE=1 for <16 GiB RAM / <=4.5 GiB VRAM lazy mode)"
+                "startup: eager compute preload active (preloading all compute PSOs)"
             );
         }
         on
@@ -197,7 +180,7 @@ pub(super) fn previous() -> Option<&'static HashSet<String>> {
             keys.extend(read_slow(dir));
             tracing::info!(
                 opening_compute = keys.len(),
-                "startup: lazy compute preload active (preloading observed opening + slow compute PSOs; LARP_LAZY_COMPUTE=0 to preload all)"
+                "startup: lazy compute preload active (preloading observed opening + slow compute PSOs)"
             );
         }
         keys
@@ -531,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn lazy_compute_defaults_off_on_16gib_or_more_and_respects_overrides() {
+    fn lazy_compute_defaults_off_on_16gib_or_more() {
         assert!(default_lazy_compute(Some(24 << 30), Some(3 << 30)));
         assert!(default_lazy_compute(Some(24 << 30), Some(2_564 << 20)));
         assert!(!default_lazy_compute(Some(32 << 30), Some(8 << 30)));
@@ -540,15 +523,11 @@ mod tests {
         assert!(default_lazy_compute(Some(32 << 30), Some(4_608 << 20)));
         assert!(!default_lazy_compute(Some(32 << 30), Some((4_608 << 20) + 1)));
         assert!(!default_lazy_compute(Some(32 << 30), Some(0)));
-        assert!(parse_lazy_compute(None, Some(8 << 30), Some(12 << 30)));
-        assert!(parse_lazy_compute(None, Some(15 << 30), None));
-        assert!(!parse_lazy_compute(None, Some(16 << 30), None));
-        assert!(!parse_lazy_compute(None, Some(32 << 30), None));
-        assert!(!parse_lazy_compute(None, None, None));
-        assert!(parse_lazy_compute(Some("1"), Some(32 << 30), Some(12 << 30)));
-        assert!(parse_lazy_compute(Some("true"), Some(64 << 30), Some(24 << 30)));
-        assert!(!parse_lazy_compute(Some("0"), Some(8 << 30), Some(3 << 30)));
-        assert!(!parse_lazy_compute(Some("off"), Some(24 << 30), Some(3 << 30)));
+        assert!(default_lazy_compute(Some(8 << 30), Some(12 << 30)));
+        assert!(default_lazy_compute(Some(15 << 30), None));
+        assert!(!default_lazy_compute(Some(16 << 30), None));
+        assert!(!default_lazy_compute(Some(32 << 30), None));
+        assert!(!default_lazy_compute(None, None));
     }
 
     #[test]

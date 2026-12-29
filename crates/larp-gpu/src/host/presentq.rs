@@ -1,7 +1,7 @@
 //! `LARP_PRESENT_QUEUE` (default `auto`: live when Frame Generation is active
 //! on a non-hybrid/non-Optimus GPU, else off; set `1`/`verify`/`0` to override):
-//! dedicated direct queue for swap-chain `Present` (part `present`) and
-//! optionally a third direct queue for first-fill texture event uploads (part `own`).
+//! dedicated direct queue for swap-chain `Present` (first-fill texture uploads
+//! run on hardware `COPY` DMA instead of a 3rd `DIRECT` queue).
 //!
 //! Hybrid/Optimus guard (`09-darner eb2c5177` `0x887A002B` device removal):
 //! `auto` stays `Off` when multiple hardware DXGI adapters are present and
@@ -16,7 +16,6 @@
 //! present) and `done` (present -> graphics before touching the next back buffer
 //! or FG inputs) fences.
 //!
-//! `LARP_PRESENT_QUEUE_PARTS`: `present`, `own`, or `present,own` (default both).
 //! When unset/0, every hook is a single cached check with zero overhead.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -167,11 +166,8 @@ pub(crate) fn mode() -> Mode {
             );
         }
         if m != Mode::Off {
-            let (present, own) = parts();
             tracing::info!(
                 mode = ?m,
-                present,
-                own,
                 "present queue (LARP_PRESENT_QUEUE): {}",
                 if m == Mode::Live { "live" } else { "verify (bookkeeping only)" }
             );
@@ -180,43 +176,20 @@ pub(crate) fn mode() -> Mode {
     })
 }
 
-/// `LARP_PRESENT_QUEUE_PARTS`: `(present, own)`; unset defaults to `(true, false)`
-/// (Wave D.1 routes first-fill texture uploads onto hardware `COPY` DMA instead of
-/// a 3rd `DIRECT` queue).
-pub(crate) fn parts() -> (bool, bool) {
-    static PARTS: OnceLock<(bool, bool)> = OnceLock::new();
-    *PARTS.get_or_init(|| {
-        let v = std::env::var("LARP_PRESENT_QUEUE_PARTS").unwrap_or_default();
-        if v.trim().is_empty() {
-            return (true, false);
-        }
-        let mut p = (false, false);
-        for part in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            match part {
-                "present" => p.0 = true,
-                "own" => p.1 = true,
-                other => tracing::warn!(part = other, "LARP_PRESENT_QUEUE_PARTS: present or own; ignored"),
-            }
-        }
-        p
-    })
-}
-
-/// True when `LARP_PRESENT_QUEUE=1` is live with part `present` enabled.
+/// True when `LARP_PRESENT_QUEUE=1` is live.
 #[inline]
 pub(crate) fn present_live() -> bool {
-    mode() == Mode::Live && parts().0
+    mode() == Mode::Live
 }
 
 #[inline]
 fn present_on() -> bool {
-    mode() != Mode::Off && parts().0
+    mode() != Mode::Off
 }
 
 // Must-be-zero safety counters.
 const Z_PRESENT_EARLY: usize = 0;
 const Z_NOT_COMMON: usize = 1;
-const Z_TITLE_BEFORE_LAYER: usize = 2;
 const Z_CYCLE: usize = 4;
 const Z_WRITE_UNWAITED: usize = 5;
 static MBZ: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
@@ -248,9 +221,6 @@ struct Side {
     done: ID3D12Fence,
     done_sent: AtomicU64,
     main_waited: AtomicU64,
-    /// Legacy `own` queue counters retained for `title_send` guard check.
-    own_sent: Mutex<u64>,
-    own_waited: AtomicU64,
     /// Guard flag: swap-chain buffer acquired and list not yet sent.
     writing: AtomicBool,
 }
@@ -277,10 +247,9 @@ fn side(host: &Host) -> Option<&'static Side> {
 fn make(host: &Host) -> windows::core::Result<Side> {
     let device = &host.device;
     let live = mode() == Mode::Live;
-    let (want_present, _want_own) = parts();
     // SAFETY: plain D3D12 queue & fence creation.
     unsafe {
-        let (present_queue, swap_chain_queue) = if live && want_present {
+        let (present_queue, swap_chain_queue) = if live {
             if let Some((proxy, native)) = crate::slfg::create_present_queue() {
                 tracing::info!("present queue (LARP_PRESENT_QUEUE=1): created Streamline-proxied present queue");
                 (Some(native), Some(proxy))
@@ -330,8 +299,6 @@ fn make(host: &Host) -> windows::core::Result<Side> {
             done: fence()?,
             done_sent: AtomicU64::new(0),
             main_waited: AtomicU64::new(0),
-            own_sent: Mutex::new(0),
-            own_waited: AtomicU64::new(0),
             writing: AtomicBool::new(false),
         })
     }
@@ -543,17 +510,10 @@ pub(crate) fn idle(host: &Host) {
     }
 }
 
-/// Guard check before title lists execute on the graphics queue: all `own_queue` work waited.
-pub(crate) fn title_send(host: &Host, queue: usize) {
-    if mode() != Mode::Live || queue != crate::queues::GRAPHICS || !parts().1 {
-        return;
-    }
-    let Some(s) = side(host) else { return };
-    let sent = *s.own_sent.lock().unwrap_or_else(|e| e.into_inner());
-    if s.own_waited.load(Relaxed) < sent {
-        broke(Z_TITLE_BEFORE_LAYER, format_args!("title lists sent before graphics queue waited on own queue"));
-    }
-}
+/// No-op after Wave D.1 moved first-fill texture uploads off the legacy `own` queue
+/// onto hardware `COPY` DMA.
+#[inline(always)]
+pub(crate) fn title_send(_host: &Host, _queue: usize) {}
 
 // ---------------------------------------------------------------------------
 // NS3-9.2: Optimus-safe cross-frame tail overlap eligibility & runtime

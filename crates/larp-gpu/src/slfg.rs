@@ -23,8 +23,7 @@
 //! `<exe>\streamline` and `<exe>\dlss` that
 //! holds `sl.interposer.dll`. `LARP_STREAMLINE_VERIFY=0` skips the
 //! signature check of the interposer. `LARP_STREAMLINE_LOG=<folder>`:
-//! Streamline's own verbose log there. `LARP_SL_BUFFERS` (2..8, default 2):
-//! back buffers of the swap chain while Streamline owns it.
+//! Streamline's own verbose log there.
 //!
 //! How many frames are generated follows the layer's frame generation
 //! setting (its menu: 2x to 4x), within what DLSS-G says this card gives.
@@ -339,14 +338,7 @@ static PROXIED_BACK_BUFFERS: AtomicU32 = AtomicU32::new(0);
 static FG_DROP_NEEDED: AtomicBool = AtomicBool::new(false);
 static FG_DROP_COUNT: AtomicU64 = AtomicU64::new(0);
 
-fn parse_explicit_sl_buffers(raw: Option<&str>) -> Option<u32> {
-    raw.and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (2..=8).contains(n))
-}
-
-fn buffers_for(explicit: Option<&str>, swap_said: Option<&str>, fg_on: bool) -> u32 {
-    if let Some(n) = parse_explicit_sl_buffers(explicit) {
-        return n;
-    }
+fn buffers_for(swap_said: Option<&str>, fg_on: bool) -> u32 {
     if fg_on {
         return 2;
     }
@@ -355,8 +347,9 @@ fn buffers_for(explicit: Option<&str>, swap_said: Option<&str>, fg_on: bool) -> 
         .map_or(3, |n| n.clamp(2, 4) as u32)
 }
 
-fn swapchain_needs_fg_drop(current_count: u32, fg_on: bool, explicit: Option<&str>) -> bool {
-    fg_on && current_count > buffers_for(explicit, None, true)
+#[cfg(test)]
+fn swapchain_needs_fg_drop(current_count: u32, fg_on: bool) -> bool {
+    fg_on && current_count > 2
 }
 
 /// True when Streamline is currently proxying a `>2`-buffer resting swap chain
@@ -372,24 +365,13 @@ fn swap_buffers_env() -> Option<String> {
         .find_map(|name| std::env::var(name).ok())
 }
 
-fn explicit_sl_buffers_env() -> Option<String> {
-    std::env::var("LARP_SL_BUFFERS").ok()
-}
-
-fn buffers_for_fg() -> u32 {
-    static N: OnceLock<u32> = OnceLock::new();
-    *N.get_or_init(|| buffers_for(explicit_sl_buffers_env().as_deref(), None, true))
+const fn buffers_for_fg() -> u32 {
+    2
 }
 
 fn buffers_resting() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
-    *N.get_or_init(|| {
-        buffers_for(
-            explicit_sl_buffers_env().as_deref(),
-            swap_buffers_env().as_deref(),
-            false,
-        )
-    })
+    *N.get_or_init(|| buffers_for(swap_buffers_env().as_deref(), false))
 }
 
 fn fg_active_for_buffers() -> bool {
@@ -406,7 +388,6 @@ fn options_buffers_for_switch(actual_proxied: u32, fg_on: bool) -> (u32, bool) {
 /// The back buffers of a swap chain Streamline owns: `3` while FG is off to
 /// eliminate present-queue stalls (`NS3-9.1` / `20-tequila 3419dd96`), dropping
 /// to `2` when FG is active to preserve RTX 50 hardware flip metering.
-/// `LARP_SL_BUFFERS` always overrides.
 pub(crate) fn buffers() -> u32 {
     if fg_active_for_buffers() {
         buffers_for_fg()
@@ -3145,20 +3126,16 @@ mod slfg_stability_tests {
     #[test]
     fn streamline_uses_three_buffers_with_fg_off_and_drops_to_two_for_fg() {
         // Default resting (FG off) uses 3; FG active uses 2 for RTX 50 flip metering.
-        assert_eq!(buffers_for(None, None, false), 3);
-        assert_eq!(buffers_for(None, None, true), 2);
+        assert_eq!(buffers_for(None, false), 3);
+        assert_eq!(buffers_for(None, true), 2);
         // `LARP_SWAP_BUFFERS` / `LARP_SWAPCHAIN_BUFFERS` shapes resting count within 2..=4.
-        assert_eq!(buffers_for(None, Some("4"), false), 4);
-        assert_eq!(buffers_for(None, Some("1"), false), 2);
-        assert_eq!(buffers_for(None, Some("9"), false), 4);
-        // `LARP_SL_BUFFERS` always wins (2..=8).
-        assert_eq!(buffers_for(Some("4"), Some("3"), false), 4);
-        assert_eq!(buffers_for(Some("4"), Some("3"), true), 4);
-        // Drop-to-2 fires only when `count > 2 && fg_on` (unless `LARP_SL_BUFFERS` overrides).
-        assert!(swapchain_needs_fg_drop(3, true, None));
-        assert!(!swapchain_needs_fg_drop(3, false, None));
-        assert!(!swapchain_needs_fg_drop(2, true, None));
-        assert!(!swapchain_needs_fg_drop(4, true, Some("4")));
+        assert_eq!(buffers_for(Some("4"), false), 4);
+        assert_eq!(buffers_for(Some("1"), false), 2);
+        assert_eq!(buffers_for(Some("9"), false), 4);
+        // Drop-to-2 fires only when `count > 2 && fg_on`.
+        assert!(swapchain_needs_fg_drop(3, true));
+        assert!(!swapchain_needs_fg_drop(3, false));
+        assert!(!swapchain_needs_fg_drop(2, true));
         // Switch passes actual proxied buffer count until host recreates.
         assert_eq!(options_buffers_for_switch(3, true), (3, true));
         assert_eq!(options_buffers_for_switch(2, true), (2, false));

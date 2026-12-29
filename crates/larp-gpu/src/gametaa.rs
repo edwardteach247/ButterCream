@@ -6,7 +6,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -91,48 +91,17 @@ struct Picked {
     depth: Option<usize>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Places {
-    output: Option<(u8, u32)>,
-    vectors: Option<(u8, u32)>,
-    depth: Option<(u8, u32)>,
-}
-
-fn parse_places(text: Option<&str>) -> Places {
-    let mut p = Places::default();
-    for part in text.unwrap_or("").split(',') {
-        let Some((name, at)) = part.split_once('=') else { continue };
-        let Some((slot, entry)) = at.trim().split_once('/') else { continue };
-        let (Ok(slot), Ok(entry)) = (slot.trim().parse::<u8>(), entry.trim().parse::<u32>()) else { continue };
-        match name.trim() {
-            "output" => p.output = Some((slot, entry)),
-            "vectors" => p.vectors = Some((slot, entry)),
-            "depth" => p.depth = Some((slot, entry)),
-            _ => {}
-        }
-    }
-    p
-}
-
-fn places() -> Places {
-    static P: OnceLock<Places> = OnceLock::new();
-    *P.get_or_init(|| parse_places(std::env::var("LARP_GAME_TAA_VIEWS").ok().as_deref()))
-}
-
-fn pick(seen: &[Seen], places: Places) -> Picked {
-    let at = |place: Option<(u8, u32)>, uav: bool| {
-        place.and_then(|(slot, entry)| seen.iter().position(|v| v.slot == slot && v.entry == entry && v.uav == uav))
-    };
+fn pick(seen: &[Seen]) -> Picked {
     let area = |v: &Seen| u64::from(v.size[0]) * u64::from(v.size[1]);
-    let output = at(places.output, true).or_else(|| {
-        let most = seen.iter().filter(|v| v.uav && colour(v.format).is_some()).map(area).max()?;
-        seen.iter().position(|v| v.uav && colour(v.format).is_some() && area(v) == most)
-    });
-    let vectors = at(places.vectors, false).or_else(|| seen.iter().position(|v| !v.uav && v.format == R16G16_FLOAT));
-    let depth = at(places.depth, false).or_else(|| {
+    let output = {
+        let most = seen.iter().filter(|v| v.uav && colour(v.format).is_some()).map(area).max();
+        most.and_then(|most| seen.iter().position(|v| v.uav && colour(v.format).is_some() && area(v) == most))
+    };
+    let vectors = seen.iter().position(|v| !v.uav && v.format == R16G16_FLOAT);
+    let depth = {
         let size = vectors.map(|i| seen[i].size);
         seen.iter().position(|v| !v.uav && DEPTH.contains(&v.format) && size.is_none_or(|s| s == v.size))
-    });
+    };
     Picked { output, vectors, depth }
 }
 
@@ -174,7 +143,7 @@ fn reads_its_output(read: &[usize], earlier: &[(usize, u64)], now: u64) -> bool 
 pub(crate) fn after_resolve(list: &crate::host::HostList, state: &mut crate::draw::State, views: &[TableView]) {
     let _zone = larp_tracy::zone!("game TAA: frame generation inputs and sharpening");
     let seen = seen_of(views);
-    let picked = pick(&seen, places());
+    let picked = pick(&seen);
     let now = crate::frame::current();
     if LOGGED.fetch_add(1, Relaxed) < LOG_LINES {
         let named: Vec<String> = seen
@@ -196,7 +165,7 @@ pub(crate) fn after_resolve(list: &crate::host::HostList, state: &mut crate::dra
             output = at(picked.output),
             motion_vectors = at(picked.vectors),
             depth = at(picked.depth),
-            "game TAA: temporal pass views (LARP_GAME_TAA_VIEWS overrides): {}",
+            "game TAA: temporal pass views: {}",
             named.join("; ")
         );
     }
@@ -231,7 +200,7 @@ fn frame_generation(list: &crate::host::HostList, seen: &[Seen], picked: Picked)
             tracing::warn!(
                 depth = picked.depth.is_some(),
                 motion_vectors = picked.vectors.is_some(),
-                "game TAA: no frame generation inputs from temporal pass; LARP_GAME_TAA_VIEWS overrides (said once)"
+                "game TAA: no frame generation inputs from temporal pass (said once)"
             );
         }
         return;
@@ -319,11 +288,7 @@ mod tests {
             v(1, 0, true, 49, [80, 45]),
             v(1, 1, true, R11G11B10_FLOAT, output),
         ];
-        assert_eq!(pick(&seen, Places::default()), Picked { output: Some(6), vectors: Some(4), depth: Some(3) });
-        let named = parse_places(Some("output=0/1, depth=0/2,vectors=9/9"));
-        assert_eq!(named, Places { output: Some((0, 1)), vectors: Some((9, 9)), depth: Some((0, 2)) });
-        assert_eq!(pick(&seen, named), Picked { output: Some(6), vectors: Some(4), depth: Some(2) });
-        assert_eq!(parse_places(None), Places::default());
+        assert_eq!(pick(&seen), Picked { output: Some(6), vectors: Some(4), depth: Some(3) });
     }
 
     #[test]

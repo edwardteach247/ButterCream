@@ -1850,31 +1850,13 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
     }
 }
 
-/// Max queued mip ops drained per submission during active gameplay
-/// (`LARP_MIPS_SUB_BUDGET`, default `256`; `0` disables pacing).
-fn mips_sub_budget() -> usize {
-    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        std::env::var("LARP_MIPS_SUB_BUDGET")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(256)
-    })
-}
+/// Max queued mip ops drained per submission during active gameplay.
+const MIPS_SUB_BUDGET: usize = 256;
 
-/// Max queued mip ops drained per frame during active gameplay
-/// (`LARP_MIPS_FRAME_BUDGET`, default `512`; `0` disables per-frame cap).
+/// Max queued mip ops drained per frame during active gameplay.
 /// Spreads 1,200–2,000-op streaming bursts smoothly across 2–4 frames instead
 /// of stalling one frame with 16 ms CPU `TextureSend` + 40 ms GPU DMA.
-fn mips_frame_budget() -> usize {
-    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        std::env::var("LARP_MIPS_FRAME_BUDGET")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(512)
-    })
-}
+const MIPS_FRAME_BUDGET: usize = 512;
 
 /// Backlog safety ceiling above which pacing drains excess ops so memory
 /// cannot accumulate unboundedly during continuous fast streaming.
@@ -2126,20 +2108,15 @@ fn take_paced_inner(non_blocking: bool) -> Option<Vec<Op>> {
     } else {
         OPS.lock().unwrap_or_else(|e| e.into_inner())
     };
-    let sub_budget = mips_sub_budget();
-    if sub_budget == 0 || crate::hitch::world_frames_drawn() < 10 {
-        let cut = if sub_budget == 0 {
-            queued.len()
-        } else {
-            cap_cut_for_gpu_detile(
-                queued.len(),
-                |i| match &queued[i] {
-                    Op::GpuDetile { batch, .. } => batch.dst_total,
-                    _ => 0,
-                },
-                crate::gpu_detile::scratch_pack_budget_bytes(),
-            )
-        };
+    if crate::hitch::world_frames_drawn() < 10 {
+        let cut = cap_cut_for_gpu_detile(
+            queued.len(),
+            |i| match &queued[i] {
+                Op::GpuDetile { batch, .. } => batch.dst_total,
+                _ => 0,
+            },
+            crate::gpu_detile::scratch_pack_budget_bytes(),
+        );
         let ops = if cut >= queued.len() {
             HAS_URGENT_OPS.store(false, Ordering::Release);
             OPS_PENDING.store(false, Ordering::Release);
@@ -2157,7 +2134,6 @@ fn take_paced_inner(non_blocking: bool) -> Option<Vec<Op>> {
         PACED_FRAME_OPS.store(0, Relaxed);
     }
     let sent = PACED_FRAME_OPS.load(Relaxed);
-    let frame_budget = mips_frame_budget();
     if queued.is_empty() {
         OPS_PENDING.store(false, Ordering::Release);
         return Some(Vec::new());
@@ -2168,8 +2144,8 @@ fn take_paced_inner(non_blocking: bool) -> Option<Vec<Op>> {
         |i| matches!(queued[i], Op::Shows { .. } | Op::Copy { compact: true, .. }),
         0,
         sent,
-        sub_budget,
-        frame_budget,
+        MIPS_SUB_BUDGET,
+        MIPS_FRAME_BUDGET,
     );
     let cut = cap_cut_for_gpu_detile(
         cut,

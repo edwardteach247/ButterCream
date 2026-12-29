@@ -526,42 +526,6 @@ fn wanted_now() -> u8 {
     wanted
 }
 
-/// Whether `slReflexSleep` runs through Streamline (`LARP_SL_REFLEX_SLEEP`, `01-vodka 2f8e90c`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum SlSleep {
-    /// Run on native RTX 40/50 DLSS-G; skip only when a non-native unlocker runs without a frame limit.
-    Auto,
-    /// Force `slReflexSleep` even while an unlocked DLSS-G stack is active.
-    Always,
-    /// Skip `slReflexSleep` while keeping Streamline PCL markers.
-    Off,
-}
-
-fn parse_sl_sleep(raw: Option<&str>) -> SlSleep {
-    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "on" | "true" | "yes") => SlSleep::Always,
-        Some("0" | "off" | "false" | "no") => SlSleep::Off,
-        _ => SlSleep::Auto,
-    }
-}
-
-fn sl_sleep_policy() -> SlSleep {
-    static POLICY: OnceLock<SlSleep> = OnceLock::new();
-    *POLICY.get_or_init(|| {
-        let policy = parse_sl_sleep(std::env::var("LARP_SL_REFLEX_SLEEP").ok().as_deref());
-        match policy {
-            SlSleep::Auto => {}
-            SlSleep::Always => {
-                tracing::info!("LARP_SL_REFLEX_SLEEP=1 forces slReflexSleep even while an unlocked DLSS Frame Generation stack is active");
-            }
-            SlSleep::Off => {
-                tracing::info!("LARP_SL_REFLEX_SLEEP=0 disables slReflexSleep through Streamline, keeping frame markers");
-            }
-        }
-        policy
-    })
-}
-
 /// Whether a non-native DLSS-G unlocker (external MFGUnlocker, built-in Ada MFG
 /// unlocker, or `LARP_FG_UNLOCKER=1` shim) is active. Native RTX 40/50 DLSS-G
 /// returns `false` so `slReflexSleep` always runs (`01-vodka 2f8e90c`).
@@ -572,17 +536,8 @@ fn dlss_fg_unlocker_active() -> bool {
     crate::mfg_unlocker::loaded() || crate::mfg_unlock::unlocked_now() || fg_unlocker_env
 }
 
-fn should_sl_sleep(
-    policy: SlSleep,
-    dlss_fg_running: bool,
-    dlss_fg_unlocker: bool,
-    limit_active: bool,
-) -> bool {
-    match policy {
-        SlSleep::Auto => !(dlss_fg_running && dlss_fg_unlocker) || limit_active,
-        SlSleep::Always => true,
-        SlSleep::Off => false,
-    }
+fn should_sl_sleep(dlss_fg_running: bool, dlss_fg_unlocker: bool, limit_active: bool) -> bool {
+    !(dlss_fg_running && dlss_fg_unlocker) || limit_active
 }
 
 fn sl_sleep_now() -> bool {
@@ -590,7 +545,6 @@ fn sl_sleep_now() -> bool {
         return false;
     }
     should_sl_sleep(
-        sl_sleep_policy(),
         matches!(crate::dlssfg::running(), Some(crate::dlssfg::Generator::Dlss)),
         dlss_fg_unlocker_active(),
         LIMIT_GIVEN.load(Relaxed) != 0,
@@ -752,14 +706,12 @@ fn give() {
                 false
             } else if on && api.streamline {
                 let unlocker = dlss_fg_unlocker_active();
-                let sleep = sl_sleep_policy();
                 tracing::info!(
                     boost,
-                    ?sleep,
                     unlocker,
                     markers_only = markers,
                     use_min_queue_time = mode.use_min_queue_time != 0,
-                    sleep_with_dlss_fg = !markers && should_sl_sleep(sleep, true, unlocker, sent_limit != 0),
+                    sleep_with_dlss_fg = !markers && should_sl_sleep(true, unlocker, sent_limit != 0),
                     "Reflex: through Streamline"
                 );
                 true
@@ -2402,30 +2354,14 @@ mod tests {
     }
 
     #[test]
-    fn should_sl_sleep_skips_only_while_unlocked_dlss_fg_runs_in_auto_mode() {
-        // Native RTX 40/50 DLSS-G (unlocker = false): sleep always runs in Auto mode.
-        assert!(should_sl_sleep(SlSleep::Auto, false, false, false));
-        assert!(should_sl_sleep(SlSleep::Auto, true, false, false));
+    fn should_sl_sleep_skips_only_while_unlocked_dlss_fg_runs() {
+        // Native RTX 40/50 DLSS-G (unlocker = false): sleep always runs.
+        assert!(should_sl_sleep(false, false, false));
+        assert!(should_sl_sleep(true, false, false));
         // Unlocker active + DLSS-G running: sleep skipped unless a frame limit is active.
-        assert!(should_sl_sleep(SlSleep::Auto, false, true, false));
-        assert!(!should_sl_sleep(SlSleep::Auto, true, true, false));
-        assert!(should_sl_sleep(SlSleep::Auto, true, true, true));
-        // Explicit overrides.
-        assert!(should_sl_sleep(SlSleep::Always, false, false, false));
-        assert!(should_sl_sleep(SlSleep::Always, true, true, false));
-        assert!(!should_sl_sleep(SlSleep::Off, false, false, false));
-        assert!(!should_sl_sleep(SlSleep::Off, true, false, true));
-    }
-
-    #[test]
-    fn parse_sl_sleep_honors_overrides_and_defaults_to_auto() {
-        assert_eq!(parse_sl_sleep(None), SlSleep::Auto);
-        assert_eq!(parse_sl_sleep(Some("")), SlSleep::Auto);
-        assert_eq!(parse_sl_sleep(Some("auto")), SlSleep::Auto);
-        assert_eq!(parse_sl_sleep(Some("1")), SlSleep::Always);
-        assert_eq!(parse_sl_sleep(Some(" ON ")), SlSleep::Always);
-        assert_eq!(parse_sl_sleep(Some("0")), SlSleep::Off);
-        assert_eq!(parse_sl_sleep(Some("false")), SlSleep::Off);
+        assert!(should_sl_sleep(false, true, false));
+        assert!(!should_sl_sleep(true, true, false));
+        assert!(should_sl_sleep(true, true, true));
     }
 
     #[test]

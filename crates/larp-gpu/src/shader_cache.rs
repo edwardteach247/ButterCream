@@ -39,26 +39,10 @@ pub(crate) const FORMAT_VERSION: u32 = 6;
 /// Converter version for [`CacheKey`] (v1 lacked wave32 host separation; v3 covers
 /// the coordinated Wave 11D+11D+ translator changes and `LRPCHK1\0` async framing).
 const CACHE_VERSION: u32 = 3;
-/// Separate cache key version for `LARP_CACHE_KEY_RV` neutral entries (`Mangrove` `11d`).
-const VERSION_RV: u32 = 5;
-
-/// Root-view switches omitted from the `LARP_CACHE_KEY_RV` neutral key (`11d`).
-/// Note: `LARP_DIRECT_SM66_BINDLESS`, `LARP_USER_DATA_DENSE`, and `LARP_UNIFIED_ABI_PLANNER`
-/// are already registered in `larp_shader::SWITCHES` (hashed when set/non-empty, omitted when
-/// unset/empty). Do NOT add `LARP_DIRECT_SM66_BINDLESS` or `LARP_USER_DATA_DENSE` here: both
-/// alter DXIL even for shaders with zero direct-view candidates (`lower.rs:13194`, `21671+`).
-const RV_SWITCHES: [&str; 5] = [
-    "LARP_ROOT_VIEWS",
-    "LARP_DIRECT_CBV",
-    "LARP_DIRECT_BUFFERS",
-    "LARP_DIRECT_ALONE",
-    "LARP_DIRECT_BUFFERS_SRV",
-];
-const RV_TAG: &[u8] = b"COMPILE-SPEED-1 rv-neutral key v1";
 
 #[cfg(test)]
 mod fn2_switch_tests {
-    use super::{RV_SWITCHES, hash_active_switches_from};
+    use super::hash_active_switches_from;
 
     const FN2_SWITCHES: [&str; 3] = [
         "LARP_DIRECT_SM66_BINDLESS",
@@ -67,10 +51,10 @@ mod fn2_switch_tests {
     ];
 
     #[test]
-    fn fn2_abi_switches_are_keyed_and_never_omitted_from_rv_neutral_key() {
-        let digest = |omit_rv: bool, vars: &[(&str, &str)]| {
+    fn fn2_abi_switches_are_keyed_in_shader_cache_digest() {
+        let digest = |vars: &[(&str, &str)]| {
             let mut h = blake3::Hasher::new();
-            hash_active_switches_from(&mut h, larp_shader::SWITCHES, omit_rv, |name| {
+            hash_active_switches_from(&mut h, larp_shader::SWITCHES, |name| {
                 vars.iter()
                     .find(|(k, _)| *k == name)
                     .map(|(_, v)| std::ffi::OsString::from(v))
@@ -83,103 +67,27 @@ mod fn2_switch_tests {
                 larp_shader::SWITCHES.contains(&sw),
                 "{sw} must stay registered in larp_shader::SWITCHES"
             );
-            assert!(
-                !RV_SWITCHES.contains(&sw),
-                "{sw} must not be omitted from LARP_CACHE_KEY_RV neutral keys"
-            );
         }
 
-        for omit_rv in [false, true] {
-            let base = digest(omit_rv, &[]);
-            assert_eq!(
-                base,
-                digest(
-                    omit_rv,
-                    &[
-                        ("LARP_DIRECT_SM66_BINDLESS", ""),
-                        ("LARP_USER_DATA_DENSE", ""),
-                        ("LARP_UNIFIED_ABI_PLANNER", ""),
-                    ],
-                )
-            );
-            let d_sm66 = digest(omit_rv, &[("LARP_DIRECT_SM66_BINDLESS", "1")]);
-            let d_dense = digest(omit_rv, &[("LARP_USER_DATA_DENSE", "1")]);
-            let d_abi = digest(omit_rv, &[("LARP_UNIFIED_ABI_PLANNER", "1")]);
-            assert_ne!(base, d_sm66);
-            assert_ne!(base, d_dense);
-            assert_ne!(base, d_abi);
-            assert_ne!(d_sm66, d_dense);
-            assert_ne!(d_sm66, d_abi);
-            assert_ne!(d_dense, d_abi);
-        }
-    }
-}
-
-/// `LARP_CACHE_KEY_RV` mode (`0`/`off`, `1`/`on`, `check`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RvKey {
-    Off,
-    On,
-    Check,
-}
-
-fn parse_rv_key(v: Option<&str>) -> Option<RvKey> {
-    match v.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("" | "0" | "off" | "false" | "no") => Some(RvKey::Off),
-        Some("1" | "on" | "true" | "yes") => Some(RvKey::On),
-        Some("check") => Some(RvKey::Check),
-        Some(_) => None,
-    }
-}
-
-pub(crate) fn rv_key() -> RvKey {
-    static MODE: OnceLock<RvKey> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let value = std::env::var("LARP_CACHE_KEY_RV").ok();
-        let mode = parse_rv_key(value.as_deref()).unwrap_or_else(|| {
-            tracing::warn!(
-                value = value.as_deref().unwrap_or(""),
-                "LARP_CACHE_KEY_RV: unrecognized value (expected 0, 1, check); off"
-            );
-            RvKey::Off
-        });
-        if mode != RvKey::Off {
-            tracing::info!(
-                ?mode,
-                switches = ?RV_SWITCHES,
-                "shader cache (LARP_CACHE_KEY_RV): neutral key active for root-view-free shaders"
-            );
-        }
-        mode
-    })
-}
-
-static RV_HITS: AtomicU64 = AtomicU64::new(0);
-static RV_KEPT: AtomicU64 = AtomicU64::new(0);
-static RV_NOT_FREE: AtomicU64 = AtomicU64::new(0);
-static RV_CHECKED: AtomicU64 = AtomicU64::new(0);
-static RV_DIFFERED: AtomicU64 = AtomicU64::new(0);
-
-#[allow(dead_code)]
-pub(crate) fn rv_report() -> Option<String> {
-    let mode = rv_key();
-    if mode == RvKey::Off {
-        return None;
-    }
-    let mut out = format!(
-        "mode={mode:?} neutral_hits={} neutral_kept={} not_free={}",
-        RV_HITS.load(Ordering::Relaxed),
-        RV_KEPT.load(Ordering::Relaxed),
-        RV_NOT_FREE.load(Ordering::Relaxed),
-    );
-    if mode == RvKey::Check {
-        out += &format!(
-            " checked={} differed={}",
-            RV_CHECKED.load(Ordering::Relaxed),
-            RV_DIFFERED.load(Ordering::Relaxed),
+        let base = digest(&[]);
+        assert_eq!(
+            base,
+            digest(&[
+                ("LARP_DIRECT_SM66_BINDLESS", ""),
+                ("LARP_USER_DATA_DENSE", ""),
+                ("LARP_UNIFIED_ABI_PLANNER", ""),
+            ])
         );
+        let d_sm66 = digest(&[("LARP_DIRECT_SM66_BINDLESS", "1")]);
+        let d_dense = digest(&[("LARP_USER_DATA_DENSE", "1")]);
+        let d_abi = digest(&[("LARP_UNIFIED_ABI_PLANNER", "1")]);
+        assert_ne!(base, d_sm66);
+        assert_ne!(base, d_dense);
+        assert_ne!(base, d_abi);
+        assert_ne!(d_sm66, d_dense);
+        assert_ne!(d_sm66, d_abi);
+        assert_ne!(d_dense, d_abi);
     }
-    Some(out)
 }
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
@@ -746,7 +654,7 @@ fn note_legacy_expanded_miss() {
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
-    BUILD.get_or_init(|| build_hash_of(false))
+    BUILD.get_or_init(build_hash_of)
 }
 
 /// Public accessor for the active translator build digest (for `VICCERT1` certification).
@@ -762,27 +670,19 @@ pub(crate) fn host_profile_digest() -> &'static [u8; 32] {
     PROFILE.get_or_init(|| host_profile_hash(false))
 }
 
-fn rv_neutral_build() -> &'static [u8; 32] {
-    static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
-    BUILD.get_or_init(|| build_hash_of(true))
-}
-
 /// Hashes only switches from `switches` that are set and non-empty in `vars`
-/// (excluding `LARP_HOST_NATIVE16` and, when `omit_rv_switches`, `RV_SWITCHES`).
+/// (excluding `LARP_HOST_NATIVE16`).
 /// Keeping unset/empty switches out of the digest lets new default-OFF switches
 /// be registered in `larp_shader::SWITCHES` without invalidating existing caches.
 fn hash_active_switches_from(
     hash: &mut blake3::Hasher,
     switches: &[&str],
-    omit_rv_switches: bool,
     mut lookup: impl FnMut(&str) -> Option<std::ffi::OsString>,
 ) {
     let mut active: Vec<(&str, std::ffi::OsString)> = switches
         .iter()
         .copied()
-        .filter(|&name| {
-            name != "LARP_HOST_NATIVE16" && !(omit_rv_switches && RV_SWITCHES.contains(&name))
-        })
+        .filter(|&name| name != "LARP_HOST_NATIVE16")
         .filter_map(|name| lookup(name).filter(|v| !v.is_empty()).map(|v| (name, v)))
         .collect();
     active.sort_by(|a, b| a.0.cmp(b.0));
@@ -797,17 +697,17 @@ fn hash_active_switches_from(
     }
 }
 
-pub(crate) fn hash_active_switches(hash: &mut blake3::Hasher, omit_rv_switches: bool) {
-    hash_active_switches_from(hash, larp_shader::SWITCHES, omit_rv_switches, |name| {
+pub(crate) fn hash_active_switches(hash: &mut blake3::Hasher, _omit_rv_switches: bool) {
+    hash_active_switches_from(hash, larp_shader::SWITCHES, |name| {
         std::env::var_os(name)
     });
 }
 
-pub(crate) fn host_profile_hash(omit_rv_switches: bool) -> [u8; 32] {
+pub(crate) fn host_profile_hash(_omit_rv_switches: bool) -> [u8; 32] {
     // Latch HDR join settings before capturing host-dependent translation keys.
     let _ = crate::hdr::hdr_enabled();
     let limit = larp_shader::emit::loop_limit();
-    if !omit_rv_switches && limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
+    if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
         tracing::info!(
             limit,
             "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner"
@@ -885,21 +785,18 @@ pub(crate) fn host_profile_hash(omit_rv_switches: bool) -> [u8; 32] {
         // Keeping a constant `0u8` byte here preserves existing default caches with 0 bust.
         0u8,
     ]);
-    hash_active_switches(&mut hash, omit_rv_switches);
+    hash_active_switches(&mut hash, false);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     *hash.finalize().as_bytes()
 }
 
-fn build_hash_of(omit_rv_switches: bool) -> [u8; 32] {
+fn build_hash_of() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
-    if omit_rv_switches {
-        hash.update(RV_TAG);
-    }
     hash.update(&(larp_shader::SOURCES.len() as u64).to_le_bytes());
     hash.update(larp_shader::SOURCES.as_bytes());
     hash.update(&FORMAT_VERSION.to_le_bytes());
     hash.update(env!("CARGO_PKG_VERSION").as_bytes());
-    hash.update(&host_profile_hash(omit_rv_switches));
+    hash.update(&host_profile_hash(false));
     *hash.finalize().as_bytes()
 }
 
@@ -1442,71 +1339,6 @@ fn translation(
     let wave32 = larp_shader::emit::host_uses_wave32();
     let diagnostics = larp_shader::emit::differs_by_diagnostics(container);
     let rules = mix_program_tags(larp_shader::emit::rules_for(container), container, applied_strips);
-    let rv = rv_key();
-    if rv != RvKey::Off {
-        let flags = [u8::from(wave32), u8::from(diagnostics)];
-        let neutral_key = CacheKey::from_parts(
-            id,
-            VERSION_RV,
-            &[&rv_neutral_build()[..], &flags[..], &rules[..], container],
-        );
-        let neutral_path = cache.path_for(&neutral_key);
-        let neutral_existed = neutral_path.is_file();
-        if let Some(bytes) = cache.read_verified(&neutral_path).filter(|b| !b.is_empty())
-            && let Some(shader) = decode(&bytes)
-        {
-            HITS.fetch_add(1, Ordering::Relaxed);
-            RV_HITS.fetch_add(1, Ordering::Relaxed);
-            if rv == RvKey::Check {
-                let fresh = run_translate(container)?;
-                RV_CHECKED.fetch_add(1, Ordering::Relaxed);
-                if encode(&fresh) != bytes {
-                    RV_DIFFERED.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(
-                        path = %neutral_path.display(),
-                        "shader cache (LARP_CACHE_KEY_RV=check): neutral entry differed from fresh translation"
-                    );
-                    return Ok((fresh, None));
-                }
-            }
-            return Ok((shader, verified_disk_path(neutral_path)));
-        }
-        let state = std::sync::atomic::AtomicU8::new(0);
-        let eff_build = effective_build_for(container);
-        let (shader, path) = cached(
-            cache,
-            id,
-            eff_build.as_ref(),
-            wave32,
-            diagnostics,
-            &rules,
-            container,
-            |c: &[u8]| {
-                larp_shader::emit::rv_free_begin();
-                let made = run_translate(c);
-                let free = larp_shader::emit::rv_free_end() == Some(true);
-                state.store(if free { 1 } else { 2 }, Ordering::Relaxed);
-                made
-            },
-        )?;
-        match state.load(Ordering::Relaxed) {
-            1 => {
-                if disk_space_allows_write() {
-                    if neutral_existed {
-                        clear_unusable_disk_entry(&neutral_path);
-                    }
-                    let encoded = encode(&shader);
-                    cache.store_at_async(&neutral_path, encoded, neutral_existed);
-                    RV_KEPT.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            2 => {
-                RV_NOT_FREE.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {}
-        }
-        return Ok((shader, path));
-    }
     let eff_build = effective_build_for(container);
     cached(cache, id, eff_build.as_ref(), wave32, diagnostics, &rules, container, run_translate)
 }
@@ -2562,7 +2394,7 @@ fn viccert1_rekeys_certified_entry_and_rejects_tampered_payload() {
 fn active_switches_hash_ignores_unset_and_empty_switches() {
     let digest = |switches: &[&str], vars: &[(&str, &str)]| {
         let mut h = blake3::Hasher::new();
-        hash_active_switches_from(&mut h, switches, false, |name| {
+        hash_active_switches_from(&mut h, switches, |name| {
             vars.iter()
                 .find(|(k, _)| *k == name)
                 .map(|(_, v)| std::ffi::OsString::from(v))
@@ -2902,7 +2734,7 @@ fn legacy_corner_disk_cache_roundtrip_and_key_separation() {
     );
     let switch_digest = |val: Option<&str>| {
         let mut h = blake3::Hasher::new();
-        hash_active_switches_from(&mut h, larp_shader::SWITCHES, false, |name| {
+        hash_active_switches_from(&mut h, larp_shader::SWITCHES, |name| {
             (name == "LARP_CORNER_OPT").then_some(val?).map(std::ffi::OsString::from)
         });
         *h.finalize().as_bytes()
