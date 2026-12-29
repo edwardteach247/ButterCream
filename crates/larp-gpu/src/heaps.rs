@@ -915,6 +915,9 @@ const UPLOAD_GROW_LIMIT: Duration = Duration::from_secs(2);
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Heaps released per `Kind` since startup (for `compact::tick` & RAM stats).
 static GONE_BY_KIND: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+static BURST_KEPT_BY_KIND: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+static BURST_DROP_BY_KIND: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+static PREWARM_HEADROOM_ALLOWED: AtomicU64 = AtomicU64::new(0);
 
 fn pool(kind: usize) -> std::sync::MutexGuard<'static, Pool> {
     POOLS[kind].lock().unwrap_or_else(|e| e.into_inner())
@@ -1370,6 +1373,67 @@ fn card_transient_has_headroom(hs: u64) -> bool {
 }
 
 #[inline]
+fn below_dxgi_budget() -> bool {
+    crate::cardmem::cached_figures().is_some_and(|f| f.budget > 0 && f.used <= f.budget)
+}
+
+/// Bounded recycle-only retention cap for already-allocated empty heaps on
+/// `4.5..=8.5 GiB` (`tight_vram && !ultra_low_vram`) cards while below hard
+/// DXGI budget (`!urgent_trim && !settling && used <= budget`).
+/// Caps worst-case empty retention to `<= 28 MiB` (`16 + 8 + 4 MiB`), retiring
+/// after `IDLE_MS` (2.5 s) or immediately when over budget, urgent-trimmed,
+/// unfocused, or on OOM. `3 GB` Maxwell (`ultra_low_vram`) and `> 8.5 GiB` GPUs
+/// stay untouched (`0`).
+#[inline]
+const fn burst_recycle_cap_for(
+    kind: usize,
+    hs: u64,
+    ultra_low_vram: bool,
+    tight_vram: bool,
+    focused: bool,
+    below_budget: bool,
+) -> usize {
+    if ultra_low_vram || !tight_vram || !focused || !below_budget {
+        return 0;
+    }
+    match kind {
+        5 => 1,
+        6 => if hs <= (4 << 20) { 2 } else { 1 },
+        8 => if hs <= (1 << 20) { 4 } else { 1 },
+        _ => 0,
+    }
+}
+
+/// Allows `larp-heap-warm` to prewarm the single `CardTransient` spare while
+/// `used + hs + 64 MiB <= budget`, instead of blocking it unconditionally on
+/// `cardmem::may_grow(hs)` (`used <= 90% budget`), which is `false` on 100% of
+/// `8 GB` `4K` looks. All other card pools stay strictly gated by `may_grow`.
+#[inline]
+const fn may_prewarm_card_for(kind: usize, may_grow: bool, transient_headroom: bool) -> bool {
+    may_grow || (kind == Kind::CardTransient as usize && transient_headroom)
+}
+
+#[inline]
+const fn release_now_with_burst(
+    kind: usize,
+    empty_count: usize,
+    spare_cap: usize,
+    burst_cap: usize,
+    pressure: bool,
+    calm_vram: bool,
+) -> bool {
+    if burst_cap > 0 && empty_count <= burst_cap {
+        return false;
+    }
+    should_release_immediately(kind, empty_count, spare_cap, pressure, calm_vram)
+}
+
+#[inline]
+const fn trim_idle_slot_pressure(pressure: bool, empty_count: usize, burst_cap: usize) -> bool {
+    pressure && empty_count > burst_cap
+}
+
+#[inline]
 const fn card_pressure_for(
     kind: usize,
     urgent_trim: bool,
@@ -1501,6 +1565,8 @@ fn start_warmer() {
                         Some(g)
                     };
                     loop {
+                        let transient_headroom =
+                            kind == Kind::CardTransient && card_transient_has_headroom(hs);
                         let card_pressure = card_pressure_for(
                             idx,
                             false,
@@ -1508,7 +1574,7 @@ fn start_warmer() {
                             crate::cardmem::over_target(),
                             crate::cardmem::settling(),
                             false,
-                            kind == Kind::CardTransient && card_transient_has_headroom(hs),
+                            transient_headroom,
                         );
                         let tight = tight_card_vram(idx);
                         let target_spares = effective_pc_spare_cap(
@@ -1520,9 +1586,14 @@ fn start_warmer() {
                         if target_spares == 0 {
                             break;
                         }
-                        // Never overshoot the card's VRAM budget by speculatively prewarming Card heaps.
-                        if kind.is_card() && !crate::cardmem::may_grow(hs) {
+                        // Never overshoot the card's VRAM budget by speculatively prewarming Card heaps;
+                        // `CardTransient` uses its 64 MiB hard-budget headroom guard instead of `target`.
+                        let may_grow = !kind.is_card() || crate::cardmem::may_grow(hs);
+                        if kind.is_card() && !may_prewarm_card_for(idx, may_grow, transient_headroom) {
                             break;
+                        }
+                        if kind == Kind::CardTransient && !may_grow && transient_headroom {
+                            PREWARM_HEADROOM_ALLOWED.fetch_add(1, Ordering::Relaxed);
                         }
                         // Re-check under the per-kind pool lock before allocating.
                         let need = {
@@ -1627,6 +1698,7 @@ fn request_warm(kind: Kind) {
     }
     if kind.is_card() {
         let hs = heap_size(kind);
+        let transient_headroom = kind == Kind::CardTransient && card_transient_has_headroom(hs);
         let blocked = card_pressure_for(
             kind as usize,
             false,
@@ -1634,8 +1706,8 @@ fn request_warm(kind: Kind) {
             crate::cardmem::over_target(),
             crate::cardmem::settling(),
             false,
-            kind == Kind::CardTransient && card_transient_has_headroom(hs),
-        ) || !crate::cardmem::may_grow(hs);
+            transient_headroom,
+        ) || !may_prewarm_card_for(kind as usize, crate::cardmem::may_grow(hs), transient_headroom);
         if blocked {
             return;
         }
@@ -1938,6 +2010,7 @@ const fn idle_expired(empty_since: Option<u64>, now: u64, card_pressure: bool, c
 /// [`IDLE_MS`] so frame-to-frame release waves never thrash `CreateHeap`.
 fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     let hs = heap_size_idx(kind);
+    let tier = heap_tier();
     let released = {
         let mut pool = pool(kind);
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
@@ -1969,12 +2042,14 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         // so burst release waves reuse heaps instead of triggering 45 ms
         // `CreateHeap` driver locks on the next frame.
         let card_over_target = crate::cardmem::over_target();
+        let settling = crate::cardmem::settling();
+        let below_budget = below_dxgi_budget();
         let card_pressure = card_pressure_for(
             kind,
             false,
             crate::cardmem::low_vram(),
             card_over_target,
-            crate::cardmem::settling(),
+            settling,
             crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 92),
             kind == Kind::CardTransient as usize && card_transient_has_headroom(hs),
         );
@@ -1993,6 +2068,14 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             base_cap,
             pool.creation.is_ready(),
         );
+        let burst_cap = burst_recycle_cap_for(
+            kind,
+            hs,
+            tier.ultra_low_vram,
+            tier.tight_vram,
+            HEAPS_FOCUSED.load(Ordering::Relaxed),
+            !settling && below_budget,
+        );
         let fine_reclaim_now = if kind == Kind::CardTexTilesFine as usize && now_empty && pool.creation.is_ready() {
             let count = pool.heaps.iter().filter(|h| h.is_some()).count() as u64;
             let total = count * hs;
@@ -2006,20 +2089,27 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         } else {
             false
         };
-        if now_empty
+        let drop_now = now_empty
             && (fine_reclaim_now
-                || should_release_immediately(
+                || release_now_with_burst(
                     kind,
                     pool.empty_count,
                     spare_cap,
+                    burst_cap,
                     card_pressure || pc_pressure,
                     calm,
-                ))
-        {
+                ));
+        if drop_now {
+            if matches!(kind, 5 | 6 | 8) && !below_budget {
+                BURST_DROP_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
+            }
             pool.total_free -= hs;
             pool.empty_count -= 1;
             pool.heaps[heap].take()
         } else {
+            if now_empty && burst_cap > 0 && card_pressure && pool.empty_count <= burst_cap {
+                BURST_KEPT_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
+            }
             None
         }
     };
@@ -2050,6 +2140,9 @@ pub(crate) fn trim_idle(now: u64) {
         commit_headroom,
         avail_ram,
     );
+    let tier = heap_tier();
+    let settling = crate::cardmem::settling();
+    let below_budget = below_dxgi_budget();
     for kind in 0..KINDS {
         let hs = heap_size_idx(kind);
         let card_pressure = card_pressure_for(
@@ -2057,11 +2150,19 @@ pub(crate) fn trim_idle(now: u64) {
             urgent_trim,
             crate::cardmem::low_vram(),
             card_over_target,
-            crate::cardmem::settling(),
+            settling,
             crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 92),
             kind == Kind::CardTransient as usize && card_transient_has_headroom(hs),
         );
         let pc_pressure = !is_card_idx(kind) && (pc_limit == 0 || (card_over_target && matches!(kind, 2 | 3)));
+        let burst_cap = burst_recycle_cap_for(
+            kind,
+            hs,
+            tier.ultra_low_vram,
+            tier.tight_vram,
+            HEAPS_FOCUSED.load(Ordering::Relaxed),
+            !urgent_trim && !settling && below_budget,
+        );
         let tight = tight_card_vram(kind);
         let calm = !card_pressure && !tight && calm_card_vram(kind);
         let idle_class = if calm {
@@ -2096,17 +2197,25 @@ pub(crate) fn trim_idle(now: u64) {
             if p.empty_count <= eff_spare_cap {
                 break;
             }
+            let slot_pressure = trim_idle_slot_pressure(
+                card_pressure || pc_pressure,
+                p.empty_count,
+                burst_cap,
+            );
             if slot.as_ref().is_some_and(|h| {
                 h.empty(hs)
                     && (fine_defrag
                         || idle_expired_class(
                             h.empty_since,
                             now,
-                            card_pressure || pc_pressure,
+                            slot_pressure,
                             idle_class,
                         ))
             }) && let Some(h) = slot.take()
             {
+                if matches!(kind, 5 | 6 | 8) && slot_pressure && !below_budget {
+                    BURST_DROP_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
+                }
                 p.total_free -= hs;
                 p.empty_count -= 1;
                 to_retire.push((kind, h.heap, place_idx(kind), hs));
@@ -2207,6 +2316,7 @@ pub(crate) fn note_focus_and_pressure_tick(now_ms: u64, focused: bool, pressure_
     let mut to_retire: Vec<(usize, ID3D12Heap, crate::hostmem::Place, u64)> = Vec::new();
     let mut to_demote: Vec<ID3D12Heap> = Vec::new();
     let card_over_target = crate::cardmem::over_target();
+    let card_settling = crate::cardmem::settling();
     let commit = crate::commit_pressure::current();
     let commit_headroom = crate::host::system_commit().map(|(used, limit)| limit.saturating_sub(used));
     let avail_ram = crate::host::available_physical_ram();
@@ -2215,8 +2325,15 @@ pub(crate) fn note_focus_and_pressure_tick(now_ms: u64, focused: bool, pressure_
     for kind in 0..KINDS {
         let hs = heap_size_idx(kind);
         let is_card = is_card_idx(kind);
-        let card_pressure = is_card
-            && (pressure_75 || crate::cardmem::low_vram() || card_over_target || crate::cardmem::settling());
+        let card_pressure = card_pressure_for(
+            kind,
+            false,
+            crate::cardmem::low_vram(),
+            card_over_target,
+            card_settling,
+            pressure_75,
+            kind == Kind::CardTransient as usize && card_transient_has_headroom(hs),
+        );
         let tight = tight_card_vram(kind);
         let base_cap = if !focused {
             0
@@ -3063,12 +3180,28 @@ pub(crate) fn card_free_summary() -> String {
             continue;
         }
         let total = (count as u64) * hs;
-        parts.push(format!(
-            "{name}={}MB/{}MB({count}h,{}e)",
-            p.total_free >> 20,
-            total >> 20,
-            p.empty_count
-        ));
+        let idx = kind as usize;
+        let kept = BURST_KEPT_BY_KIND[idx].load(Ordering::Relaxed);
+        let drop = BURST_DROP_BY_KIND[idx].load(Ordering::Relaxed);
+        if matches!(idx, 5 | 6 | 8) && (kept > 0 || drop > 0) {
+            parts.push(format!(
+                "{name}={}MB/{}MB({count}h,{}e,k={kept},d={drop})",
+                p.total_free >> 20,
+                total >> 20,
+                p.empty_count
+            ));
+        } else {
+            parts.push(format!(
+                "{name}={}MB/{}MB({count}h,{}e)",
+                p.total_free >> 20,
+                total >> 20,
+                p.empty_count
+            ));
+        }
+    }
+    let pw_hr = PREWARM_HEADROOM_ALLOWED.load(Ordering::Relaxed);
+    if pw_hr > 0 {
+        parts.push(format!("pw_hr={pw_hr}"));
     }
     if parts.is_empty() {
         "none".to_owned()
@@ -3454,6 +3587,43 @@ mod tests {
         assert!(card_pressure_for(Kind::Card as usize, false, false, true, false, false, true));
         assert!(card_pressure_for(Kind::CardGeometry as usize, false, false, false, false, true, true));
         assert!(!card_pressure_for(Kind::Upload as usize, true, true, true, true, true, false));
+    }
+
+    #[test]
+    fn burst_recycle_caps_and_card_transient_prewarm_headroom() {
+        let mib = 1u64 << 20;
+        // `ultra_low_vram` (3 GB Maxwell), non-tight (>8.5 GiB), unfocused, and over-budget always return 0.
+        for k in [Kind::CardTransient, Kind::CardPinned, Kind::CardTilesFixed] {
+            assert_eq!(burst_recycle_cap_for(k as usize, mib, true, true, true, true), 0);
+            assert_eq!(burst_recycle_cap_for(k as usize, mib, false, false, true, true), 0);
+            assert_eq!(burst_recycle_cap_for(k as usize, mib, false, true, false, true), 0);
+            assert_eq!(burst_recycle_cap_for(k as usize, mib, false, true, true, false), 0);
+        }
+        // Tight non-ultra-low (8 GB) focused and below hard DXGI budget keeps <= 28 MiB across the 3 pools.
+        assert_eq!(burst_recycle_cap_for(Kind::CardTransient as usize, 16 * mib, false, true, true, true), 1);
+        assert_eq!(burst_recycle_cap_for(Kind::CardPinned as usize, 4 * mib, false, true, true, true), 2);
+        assert_eq!(burst_recycle_cap_for(Kind::CardPinned as usize, 8 * mib, false, true, true, true), 1);
+        assert_eq!(burst_recycle_cap_for(Kind::CardTilesFixed as usize, 1 * mib, false, true, true, true), 4);
+        assert_eq!(burst_recycle_cap_for(Kind::CardTilesFixed as usize, 4 * mib, false, true, true, true), 1);
+        assert_eq!(burst_recycle_cap_for(Kind::Card as usize, 16 * mib, false, true, true, true), 0);
+        assert_eq!(burst_recycle_cap_for(Kind::CardGeometry as usize, 8 * mib, false, true, true, true), 0);
+
+        // `may_prewarm_card_for` lifts `may_grow` ONLY for `CardTransient` with 64 MiB headroom.
+        assert!(may_prewarm_card_for(Kind::Card as usize, true, false));
+        assert!(!may_prewarm_card_for(Kind::Card as usize, false, true));
+        assert!(!may_prewarm_card_for(Kind::CardPinned as usize, false, true));
+        assert!(may_prewarm_card_for(Kind::CardTransient as usize, false, true));
+        assert!(!may_prewarm_card_for(Kind::CardTransient as usize, false, false));
+
+        // Release & trim_idle retain up to `burst_cap` for `IDLE_MS` and shed excess immediately.
+        assert!(!release_now_with_burst(Kind::CardPinned as usize, 1, 0, 2, true, false));
+        assert!(!release_now_with_burst(Kind::CardPinned as usize, 2, 0, 2, true, false));
+        assert!(release_now_with_burst(Kind::CardPinned as usize, 3, 0, 2, true, false));
+        assert!(release_now_with_burst(Kind::CardPinned as usize, 1, 0, 0, true, false));
+        assert!(trim_idle_slot_pressure(true, 3, 2));
+        assert!(!trim_idle_slot_pressure(true, 2, 2));
+        assert!(trim_idle_slot_pressure(true, 1, 0));
+        assert!(!trim_idle_slot_pressure(false, 3, 0));
     }
 
     #[test]
