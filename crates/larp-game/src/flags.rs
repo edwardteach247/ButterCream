@@ -734,6 +734,9 @@ define_larp_flags! {
     "LARP_MENU_SCALE" => FlagCategory::UserSetting,
     "LARP_HIDE_PIPELINE_BANNER" => FlagCategory::UserSetting,
     "LARP_SHOT_DEBUG_INFO" => FlagCategory::UserSetting,
+    // Wave 23 runtime flags (NS3-9.2 tail-overlap burn-in + DLSS-G pixel-units A/B).
+    "LARP_TAIL_OVERLAP" => FlagCategory::BurnIn { expires: "8.6" },
+    "LARP_DLSSG_PIXEL_UNITS" => FlagCategory::DiagOnly,
 }
 
 /// Shared runtime-only environment-variable prefixes excluded from both
