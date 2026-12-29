@@ -10,6 +10,9 @@ Supports:
   --cardtimes-log <path>   Parse ButterCream diag logs (LARP_CARD_TIMES=1 + drawstat + hitch/slow_call)
   --nsys-sqlite <path>     Parse NVIDIA Nsight Systems SQLite export (`nsys export --type sqlite`)
   --xperf-txt <path>       Parse Windows ETW `xperf -a profile -detail` CPU sampling output
+  --guest-pe <path>        Read-only PE32+ image (`'rb'`) for `.pdata` guest RAGE symbolication
+  --guest-rva-map <path>   Parse `larp-image-*.dll!0x<rva>` / raw VA / `xperf -a dumper` samples
+  --guest-base <hex>       Optional runtime guest image base override (e.g. `0x140000000`)
   --tracy-csv <path>       Parse `tracy-csvexport` zone summary CSV
   --presentmon-csv <path>  Parse Intel PresentMon v2.6+ CSV (`--v2_metrics` or `--v1_metrics`)
   --uprof-csv <path>       Parse AMD uProf (`AMDuProfCLI report`) CSV summary
@@ -18,10 +21,13 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import bisect
 import csv
+from dataclasses import dataclass
 import os
 import re
 import sqlite3
+import struct
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -41,6 +47,564 @@ DRAWSTAT_VIEWS_RE = re.compile(
 SLOW_CALL_RE = re.compile(r"slow_call\s+what=(\S+)\s+ms=([\d.]+)")
 PIPE_STALL_RE = re.compile(r"pipeline: stall on draw/dispatch\s+ms=(\d+)\s+kind=\"([^\"]+)\".*made_here=(\S+)")
 HITCH_RE = re.compile(r"hitch:\s+frame=\d+\s+dt_ms=([\d.]+).*culprit=(\S+)")
+GUEST_MOD_RE = re.compile(r"^(?:larp-image|larp-bolt|game_scarlett_master|game\.exe)", re.IGNORECASE)
+HEX_ONLY_RE = re.compile(r"^0x([0-9a-fA-F]+)$")
+SUB_HEX_RE = re.compile(r"^sub_([0-9a-fA-F]+)(?:\+0x([0-9a-fA-F]+))?$", re.IGNORECASE)
+MOD_OFFSET_RE = re.compile(
+    r"(?:larp-image[^+!\s,]*|larp-bolt[^+!\s,]*|game_scarlett_master\.exe|game\.exe)"
+    r"\s*[+!]\s*(?:0x)?([0-9a-fA-F]+)\b",
+    re.IGNORECASE,
+)
+UNKNOWN_OFFSET_RE = re.compile(r'^"?unknown"?\s*\+\s*0x([0-9a-fA-F]+)$', re.IGNORECASE)
+RUST_MOD_RE = re.compile(r"\bpub\s+mod\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\{")
+RUST_CONST_HEX_RE = re.compile(
+    r"\bpub\s+const\s+([A-Z0-9_]+)\s*:\s*(?:usize|u64|u32)\s*=\s*0x([0-9a-fA-F_]+)\s*;"
+)
+SYMBOL_ENTRY_RE = re.compile(
+    r"SymbolEntry\s*\{(.*?)\n\s*\}",
+    re.DOTALL,
+)
+SYMBOL_NAME_RE = re.compile(r'\bname:\s*"([^"]+)"')
+SYMBOL_RVA_RE = re.compile(r"\brva:\s*0x([0-9a-fA-F_]+)")
+NON_RVA_CONST_SUFFIXES = (
+    "_BYTES",
+    "_CAP",
+    "_MASK",
+    "_OFF",
+    "_OFFSET",
+    "_LEN",
+    "_PERIOD",
+    "_FLAG",
+    "_FLAGS",
+    "_VERSION",
+    "_SIZE",
+    "_IMAGE_BASE",
+    "_IMAGE_BASE_U64",
+    "_VAL",
+    "_SIGNAL",
+    "_STOCK",
+    "_CRISP",
+    "_COUNT",
+    "_PLACES",
+    "_CORNERS",
+    "_QUALITY",
+    "_WAIT_MS",
+    "_MIN_VRAM",
+    "_MIN_HOST_RAM",
+    "_GIB",
+    "_BIT",
+    "_BITS",
+    "_ID",
+)
+NON_RVA_CONST_PREFIXES = ("TEST_", "RETAIL_1_0_2_1_IMAGE_BASE", "MIN_", "MAX_")
+DEFAULT_RETAIL_BASE = 0x1_4000_0000
+MAX_GUEST_RVA_SPAN = 0x2000_0000
+MAX_PDATA_BYTES = 64 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class PdataTable:
+    """Sorted read-only PE32+ `.pdata` (`IMAGE_RUNTIME_FUNCTION_ENTRY`) lookup table."""
+
+    image_base: int
+    size_of_image: int
+    entries: list[tuple[int, int]]  # sorted (begin_rva, end_rva)
+    starts: list[int]
+    source_path: Path | None = None
+
+    def find(self, rva: int) -> tuple[int, int] | None:
+        if not self.entries or rva < 0:
+            return None
+        idx = bisect.bisect_right(self.starts, rva) - 1
+        if 0 <= idx < len(self.entries):
+            begin, end = self.entries[idx]
+            if begin <= rva < end:
+                return (begin, end)
+        return None
+
+
+def parse_pe_pdata(pe_path: Path) -> PdataTable:
+    """Strictly read-only (`'rb'`) PE32+ `.pdata` parser (headers + exception dir only)."""
+    if not pe_path.is_file():
+        raise FileNotFoundError(f"Guest PE not found: {pe_path}")
+    file_size = pe_path.stat().st_size
+    if file_size < 0x100:
+        raise ValueError(f"File too small to be a PE32+ image: {pe_path}")
+
+    with pe_path.open("rb") as f:
+        dos = f.read(0x40)
+        if len(dos) < 0x40 or dos[:2] != b"MZ":
+            raise ValueError(f"Not a valid PE file (missing MZ): {pe_path}")
+        e_lfanew = struct.unpack_from("<I", dos, 0x3C)[0]
+        if e_lfanew < 0x40 or e_lfanew + 24 > file_size:
+            raise ValueError(f"Invalid e_lfanew ({e_lfanew:#x}) in PE: {pe_path}")
+
+        f.seek(e_lfanew)
+        pe_hdr = f.read(24)
+        if len(pe_hdr) < 24 or pe_hdr[:4] != b"PE\x00\x00":
+            raise ValueError(f"Missing PE signature: {pe_path}")
+        num_sections = struct.unpack_from("<H", pe_hdr, 6)[0]
+        opt_size = struct.unpack_from("<H", pe_hdr, 20)[0]
+        if opt_size < 112 or e_lfanew + 24 + opt_size > file_size:
+            raise ValueError(f"Invalid optional header size ({opt_size:#x}) in PE: {pe_path}")
+        if num_sections > 256:
+            raise ValueError(f"Implausible section count ({num_sections}) in PE: {pe_path}")
+
+        opt = f.read(opt_size)
+        if len(opt) < opt_size:
+            raise ValueError(f"Truncated optional header in PE: {pe_path}")
+        magic = struct.unpack_from("<H", opt, 0)[0]
+        if magic != 0x20B:
+            raise ValueError(f"Expected PE32+ (0x20B), got {magic:#x}: {pe_path}")
+        image_base = struct.unpack_from("<Q", opt, 24)[0]
+        size_of_image = struct.unpack_from("<I", opt, 56)[0]
+        num_dirs = struct.unpack_from("<I", opt, 108)[0]
+        if num_dirs <= 3 or opt_size < 112 + 4 * 8:
+            return PdataTable(image_base, size_of_image, [], [], pe_path)
+
+        # Data directory [3] = IMAGE_DIRECTORY_ENTRY_EXCEPTION (.pdata)
+        exc_rva, exc_size = struct.unpack_from("<II", opt, 112 + 3 * 8)
+        if exc_rva == 0 or exc_size < 12:
+            return PdataTable(image_base, size_of_image, [], [], pe_path)
+        if exc_size > MAX_PDATA_BYTES:
+            raise ValueError(f"Exception directory exceeds {MAX_PDATA_BYTES} bytes: {exc_size:#x}")
+
+        sec_bytes = f.read(num_sections * 40)
+        if len(sec_bytes) < num_sections * 40:
+            raise ValueError(f"Truncated section headers in PE: {pe_path}")
+
+        file_off: int | None = None
+        max_avail = 0
+        for i in range(num_sections):
+            off = i * 40
+            vsize, vrva, rsize, rptr = struct.unpack_from("<IIII", sec_bytes, off + 8)
+            span = max(vsize, rsize)
+            if vrva <= exc_rva < vrva + span:
+                delta = exc_rva - vrva
+                if delta >= rsize:
+                    return PdataTable(image_base, size_of_image, [], [], pe_path)
+                file_off = rptr + delta
+                max_avail = rsize - delta
+                break
+
+        if file_off is None or file_off >= file_size:
+            return PdataTable(image_base, size_of_image, [], [], pe_path)
+
+        to_read = min(exc_size, max_avail, file_size - file_off)
+        usable = (to_read // 12) * 12
+        if usable < 12:
+            return PdataTable(image_base, size_of_image, [], [], pe_path)
+
+        f.seek(file_off)
+        raw_pdata = f.read(usable)
+
+    entries: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    limit = (len(raw_pdata) // 12) * 12
+    for begin, end, _unwind in struct.iter_unpack("<III", raw_pdata[:limit]):
+        if 0 < begin < end:
+            if size_of_image and end > size_of_image:
+                continue
+            pair = (begin, end)
+            if pair not in seen:
+                seen.add(pair)
+                entries.append(pair)
+    entries.sort()
+    starts = [b for b, _ in entries]
+    return PdataTable(image_base, size_of_image, entries, starts, pe_path)
+
+
+def _strip_rust_line_comment(line: str) -> str:
+    idx = line.find("//")
+    return line if idx < 0 else line[:idx]
+
+
+def _is_rva_const_name(name: str) -> bool:
+    if name.startswith(NON_RVA_CONST_PREFIXES):
+        return False
+    if name.endswith(NON_RVA_CONST_SUFFIXES):
+        return False
+    return True
+
+
+def load_titledb_rvas(repo_root: Path) -> dict[int, str]:
+    """Loads named retail RVAs from `crates/larp-titledb/src/{rvadb/*.rs,lib.rs}`."""
+    titledb_src = repo_root / "crates" / "larp-titledb" / "src"
+    if not titledb_src.is_dir():
+        return {}
+
+    rva_map: dict[int, str] = {}
+
+    # 1. `SymbolEntry` records in `lib.rs` (clean semantic names like `grc_flush_draw_state`).
+    lib_rs = titledb_src / "lib.rs"
+    if lib_rs.is_file():
+        text = lib_rs.read_text(encoding="utf-8", errors="ignore")
+        for block in SYMBOL_ENTRY_RE.finditer(text):
+            body = block.group(1)
+            nm = SYMBOL_NAME_RE.search(body)
+            rv = SYMBOL_RVA_RE.search(body)
+            if not nm or not rv:
+                continue
+            val = int(rv.group(1).replace("_", ""), 16)
+            if 0x1000 <= val < MAX_GUEST_RVA_SPAN:
+                rva_map.setdefault(val, nm.group(1))
+
+    # 2. Module-scoped constants in `rvadb/**/*.rs`.
+    rvadb_dir = titledb_src / "rvadb"
+    if rvadb_dir.is_dir():
+        for rs in sorted(rvadb_dir.rglob("*.rs")):
+            file_stem = rs.stem
+            mod_stack: list[tuple[str, int]] = []  # (mod_name, brace_depth_at_open)
+            depth = 0
+            try:
+                content = rs.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for raw_line in content.splitlines():
+                line = _strip_rust_line_comment(raw_line)
+                if not line.strip():
+                    continue
+                m_mod = RUST_MOD_RE.search(line)
+                if m_mod:
+                    mod_name = m_mod.group(1)
+                    if mod_name != "tests":
+                        mod_stack.append((mod_name, depth + 1))
+                elif not any(nm == "tests" for nm, _ in mod_stack):
+                    m_const = RUST_CONST_HEX_RE.search(line)
+                    if m_const:
+                        cname = m_const.group(1)
+                        if _is_rva_const_name(cname):
+                            val = int(m_const.group(2).replace("_", ""), 16)
+                            if 0x1000 <= val < MAX_GUEST_RVA_SPAN:
+                                prefix = "::".join([file_stem] + [nm for nm, _ in mod_stack])
+                                rva_map.setdefault(val, f"{prefix}::{cname}")
+                depth += line.count("{") - line.count("}")
+                while mod_stack and depth < mod_stack[-1][1]:
+                    mod_stack.pop()
+    return rva_map
+
+
+def auto_detect_guest_pe(search_dirs: list[Path]) -> Path | None:
+    """Checks run directories (non-destructive) for a mapped `larp-image-*.dll` or `larp-bolt-*.exe`."""
+    patterns = ("larp-image-*.dll", "larp-bolt-*.exe", "buttercream-bolt-*.exe")
+    seen: set[Path] = set()
+    for d in search_dirs:
+        if not d or not d.is_dir():
+            continue
+        rd = d.resolve()
+        if rd in seen:
+            continue
+        seen.add(rd)
+        for pat in patterns:
+            matches = sorted(rd.glob(pat))
+            if matches:
+                return matches[0]
+    return None
+
+
+def resolve_sample_rva(
+    addr: int,
+    pdata: PdataTable | None = None,
+    guest_base: int | None = None,
+) -> int | None:
+    """Converts a raw VA or RVA integer to a guest image RVA."""
+    if addr <= 0:
+        return None
+    img_span = pdata.size_of_image if (pdata and pdata.size_of_image) else MAX_GUEST_RVA_SPAN
+    if guest_base and guest_base > 0 and addr >= guest_base:
+        rva = addr - guest_base
+        if 0 < rva < img_span:
+            return rva
+    if pdata and pdata.image_base > 0 and pdata.image_base <= addr < pdata.image_base + img_span:
+        return addr - pdata.image_base
+    if DEFAULT_RETAIL_BASE <= addr < DEFAULT_RETAIL_BASE + img_span:
+        return addr - DEFAULT_RETAIL_BASE
+    if 0 < addr < img_span:
+        return addr
+    return None
+
+
+def _extract_guest_rva_from_fn(
+    fn_text: str,
+    pdata: PdataTable | None = None,
+    guest_base: int | None = None,
+) -> int | None:
+    s = fn_text.strip().strip('"').strip()
+    if not s or s == "?" or s.lower() == "unknown":
+        return None
+    m_hex = HEX_ONLY_RE.match(s)
+    if m_hex:
+        return resolve_sample_rva(int(m_hex.group(1), 16), pdata, guest_base)
+    m_sub = SUB_HEX_RE.match(s)
+    if m_sub:
+        base_val = int(m_sub.group(1), 16)
+        delta = int(m_sub.group(2), 16) if m_sub.group(2) else 0
+        return resolve_sample_rva(base_val + delta, pdata, guest_base)
+    m_unk = UNKNOWN_OFFSET_RE.match(s)
+    if m_unk:
+        return resolve_sample_rva(int(m_unk.group(1), 16), pdata, guest_base)
+    return None
+
+
+def parse_guest_rva_map(
+    path: Path,
+    pdata: PdataTable | None = None,
+    guest_base: int | None = None,
+) -> list[tuple[int, float]]:
+    """Parses guest RVA/VA samples from xperf profile, xperf dumper, CSV/TSV, or text maps."""
+    if not path.is_file() or path.stat().st_size == 0:
+        return []
+
+    samples: list[tuple[int, float]] = []
+    header_cols: dict[str, int] | None = None
+
+    with path.open("r", encoding="utf-8-sig", errors="replace") as f:
+        for raw in f:
+            s = raw.strip()
+            if not s or s.startswith("#"):
+                continue
+            low = s.lower()
+            if low.startswith("process name"):
+                continue
+
+            # 1. `xperf -a dumper` SampledProfile rows:
+            #    SampledProfile, TimeStamp, Process Name ( PID), ThreadID, InstructionPointer, ...
+            if low.startswith("sampledprofile,"):
+                parts = [p.strip() for p in s.split(",")]
+                if len(parts) >= 5:
+                    proc = parts[2].lower()
+                    if "larp.exe" not in proc:
+                        continue
+                    ip_tok = parts[4].strip('"')
+                    try:
+                        ip_val = int(ip_tok, 16)
+                    except ValueError:
+                        continue
+                    rva = resolve_sample_rva(ip_val, pdata, guest_base)
+                    if rva is not None:
+                        samples.append((rva, 1.0))
+                continue
+
+            # 2. CSV header detection (for `rva,weight` / `ip,samples` / etc.)
+            if header_cols is None and "," in s and not re.search(r"0x[0-9a-fA-F]+", s):
+                hdr_parts = [p.strip().strip('"').lower() for p in s.split(",")]
+                if any(h in ("rva", "va", "ip", "rip", "address", "addr", "offset") for h in hdr_parts):
+                    header_cols = {h: i for i, h in enumerate(hdr_parts)}
+                    continue
+
+            # 3. Header-driven CSV rows
+            if header_cols is not None and "," in s:
+                parts = [p.strip().strip('"') for p in s.split(",")]
+                proc_i = next((header_cols[k] for k in ("process", "process name", "proc") if k in header_cols), None)
+                if proc_i is not None and proc_i < len(parts) and "larp" not in parts[proc_i].lower():
+                    continue
+                mod_i = next((header_cols[k] for k in ("module", "mod") if k in header_cols), None)
+                if mod_i is not None and mod_i < len(parts) and parts[mod_i]:
+                    if not GUEST_MOD_RE.match(parts[mod_i]):
+                        continue
+                addr_i = next(
+                    (header_cols[k] for k in ("rva", "va", "ip", "rip", "address", "addr", "offset") if k in header_cols),
+                    None,
+                )
+                w_i = next(
+                    (header_cols[k] for k in ("weight", "samples", "hits", "count", "self_samples", "self") if k in header_cols),
+                    None,
+                )
+                if addr_i is not None and addr_i < len(parts):
+                    tok = parts[addr_i]
+                    try:
+                        addr_val = int(tok, 16) if tok.lower().startswith("0x") or re.fullmatch(r"[0-9a-fA-F]+", tok) else 0
+                    except ValueError:
+                        addr_val = 0
+                    weight = 1.0
+                    if w_i is not None and w_i < len(parts):
+                        try:
+                            weight = float(parts[w_i])
+                        except ValueError:
+                            weight = 0.0
+                    rva = resolve_sample_rva(addr_val, pdata, guest_base)
+                    if rva is not None and weight > 0:
+                        samples.append((rva, weight))
+                    continue
+
+            # 4. `xperf -a profile -detail` rows: Process (PID), Weight, Usage %, Module!Sym
+            if "," in s:
+                parts = [p.strip() for p in s.split(",", 3)]
+                if len(parts) == 4 and parts[0].lower().startswith("larp.exe"):
+                    try:
+                        weight = float(parts[1])
+                    except ValueError:
+                        weight = 0.0
+                    sym_full = parts[3]
+                    if weight > 0 and "!" in sym_full:
+                        mod_p, fn_p = sym_full.split("!", 1)
+                        mod_c = mod_p.strip().strip('"')
+                        if GUEST_MOD_RE.match(mod_c):
+                            rva = _extract_guest_rva_from_fn(fn_p, pdata, guest_base)
+                            if rva is not None:
+                                samples.append((rva, weight))
+                    continue
+
+            # 5. `larp-image-*.dll!0x<rva>` / `larp-image-*.dll+0x<rva>` with optional weight
+            m_mod = MOD_OFFSET_RE.search(s)
+            if m_mod:
+                rva = resolve_sample_rva(int(m_mod.group(1), 16), pdata, guest_base)
+                if rva is None:
+                    continue
+                weight = 1.0
+                # Check trailing numeric field (comma/tab/space separated)
+                tail = s[m_mod.end() :].strip(" ,;\t")
+                if tail:
+                    tok = re.split(r"[\s,;]+", tail)[0]
+                    try:
+                        cand = float(tok)
+                        if cand > 0:
+                            weight = cand
+                    except ValueError:
+                        pass
+                else:
+                    lead = s[: m_mod.start()].strip(" ,;\t")
+                    if lead:
+                        tok = re.split(r"[\s,;]+", lead)[-1]
+                        try:
+                            cand = float(tok)
+                            if cand > 0:
+                                weight = cand
+                        except ValueError:
+                            pass
+                samples.append((rva, weight))
+                continue
+
+            # 6. Simple 2-column `<rva_or_va> <weight>` or `<rva_or_va>,<weight>`
+            toks = [t.strip().strip('"') for t in re.split(r"[\s,;]+", s) if t.strip()]
+            if toks and HEX_ONLY_RE.match(toks[0]):
+                rva = resolve_sample_rva(int(toks[0], 16), pdata, guest_base)
+                if rva is not None:
+                    weight = 1.0
+                    if len(toks) >= 2:
+                        try:
+                            weight = float(toks[1])
+                        except ValueError:
+                            weight = 0.0
+                    if weight > 0:
+                        samples.append((rva, weight))
+
+    return samples
+
+
+def _annotate_guest_func(
+    begin: int,
+    end: int | None,
+    image_base: int,
+    known_rvas: dict[int, str],
+    sorted_known_keys: list[int],
+) -> str:
+    if begin in known_rvas:
+        return known_rvas[begin]
+    base_name = f"sub_{image_base + begin:X}"
+    if end is not None and end > begin and sorted_known_keys:
+        lo = bisect.bisect_right(sorted_known_keys, begin)
+        hi = bisect.bisect_left(sorted_known_keys, end)
+        inner: list[str] = []
+        for krva in sorted_known_keys[lo:hi]:
+            inner.append(f"{known_rvas[krva]}+0x{krva - begin:x}")
+            if len(inner) >= 2:
+                break
+        if inner:
+            return f"{base_name} [{', '.join(inner)}]"
+    return base_name
+
+
+def format_guest_pdata_table(
+    samples: list[tuple[int, float]],
+    pdata: PdataTable | None,
+    known_rvas: dict[int, str],
+    total_larp_weight: float = 0.0,
+    unresolved_guest_weight: float = 0.0,
+    top_n: int = 25,
+) -> list[str]:
+    """Buckets guest RVAs onto sorted `.pdata` `[Begin, End)` intervals and renders Top N."""
+    lines: list[str] = [f"### Top {top_n} Guest RAGE Functions (`.pdata`)"]
+    image_base = pdata.image_base if (pdata and pdata.image_base) else DEFAULT_RETAIL_BASE
+    sorted_known_keys = sorted(known_rvas.keys())
+
+    if not samples:
+        if pdata is not None:
+            lines.append(
+                f"- **`.pdata` loaded:** `{len(pdata.entries):,}` functions from `{pdata.source_path.name if pdata.source_path else 'memory'}` "
+                f"(read-only `'rb'`, `ImageBase = {image_base:#x}`) | **TitleDb RVAs:** `{len(known_rvas):,}`"
+            )
+        if unresolved_guest_weight > 0:
+            pct = f" ({100.0 * unresolved_guest_weight / total_larp_weight:.2f}% of `larp.exe`)" if total_larp_weight > 0 else ""
+            lines.append(
+                f"_No RVA/VA samples available to resolve `{unresolved_guest_weight:,.0f}`{pct} aggregated "
+                "`larp-image-*.dll!\"Unknown\"` weight. Re-run with `--guest-rva-map <path>` "
+                "(e.g., `xperf -i trace.etl -a dumper` `SampledProfile` or `larp-image-*.dll!0x<rva>` rows)._\n"
+            )
+        else:
+            lines.append("_No guest RVA/VA samples provided._\n")
+        return lines
+
+    # Key: (begin_rva, end_rva_or_None) -> weight
+    func_weights: dict[tuple[int, int | None], float] = defaultdict(float)
+    total_guest_rva_weight = 0.0
+    in_pdata_weight = 0.0
+    unbounded_weight = 0.0
+
+    for rva, weight in samples:
+        if weight <= 0:
+            continue
+        total_guest_rva_weight += weight
+        entry = pdata.find(rva) if pdata else None
+        if entry is not None:
+            func_weights[entry] += weight
+            in_pdata_weight += weight
+        else:
+            func_weights[(rva, None)] += weight
+            unbounded_weight += weight
+
+    if total_guest_rva_weight <= 0:
+        lines.append("_No positive-weight guest RVA/VA samples matched._\n")
+        return lines
+
+    meta: list[str] = []
+    if pdata is not None:
+        src_name = pdata.source_path.name if pdata.source_path else "memory"
+        meta.append(
+            f"**`.pdata`:** `{len(pdata.entries):,}` functions (`{src_name}`, read-only `'rb'`, `ImageBase={image_base:#x}`)"
+        )
+    else:
+        meta.append("**`.pdata`:** not supplied (exact RVA/TitleDb grouping only)")
+    meta.append(f"**TitleDb RVAs:** `{len(known_rvas):,}`")
+    meta.append(
+        f"**Resolved Weight:** `{in_pdata_weight:,.0f}` in `.pdata` / `{unbounded_weight:,.0f}` outside `.pdata`"
+    )
+    lines.append("- " + " | ".join(meta) + "\n")
+
+    has_larp_total = total_larp_weight > 0
+    if has_larp_total:
+        lines.append("| Rank | Function / Known Symbol | RVA Range (Size) | Weight | Share of Guest | Share of `larp.exe` |")
+        lines.append("| ---: | --- | --- | ---: | ---: | ---: |")
+    else:
+        lines.append("| Rank | Function / Known Symbol | RVA Range (Size) | Weight | Share of Guest |")
+        lines.append("| ---: | --- | --- | ---: | ---: |")
+
+    ranked = sorted(func_weights.items(), key=lambda kv: (-kv[1], kv[0][0]))[:top_n]
+    denom_guest = total_guest_rva_weight + unresolved_guest_weight
+    for rank, ((begin, end), w) in enumerate(ranked, start=1):
+        label = _annotate_guest_func(begin, end, image_base, known_rvas, sorted_known_keys)
+        if end is not None:
+            rva_range = f"`0x{begin:x}..0x{end:x}` (`{end - begin} B`)"
+        else:
+            rva_range = f"`0x{begin:x}` (`unbounded`)"
+        guest_pct = 100.0 * w / denom_guest if denom_guest > 0 else 0.0
+        if has_larp_total:
+            larp_pct = 100.0 * w / total_larp_weight
+            lines.append(f"| {rank} | `{label}` | {rva_range} | {w:,.0f} | **{guest_pct:.2f}%** | {larp_pct:.2f}% |")
+        else:
+            lines.append(f"| {rank} | `{label}` | {rva_range} | {w:,.0f} | **{guest_pct:.2f}%** |")
+    lines.append("")
+    return lines
 
 
 def strip_ansi(line: str) -> str:
@@ -555,7 +1119,13 @@ def analyze_nsys_sqlite(path: Path) -> list[str]:
     return lines
 
 
-def analyze_xperf_txt(path: Path) -> list[str]:
+def analyze_xperf_txt(
+    path: Path,
+    pdata: PdataTable | None = None,
+    known_rvas: dict[int, str] | None = None,
+    guest_rva_samples: list[tuple[int, float]] | None = None,
+    guest_base: int | None = None,
+) -> list[str]:
     lines: list[str] = [f"## Windows ETW (`xperf`) CPU Sampling Summary (`{path.name}`)\n"]
     if not path.is_file() or path.stat().st_size == 0:
         lines.append(f"_Missing or empty file: `{path}`_\n")
@@ -575,6 +1145,8 @@ def analyze_xperf_txt(path: Path) -> list[str]:
     mod_weights: dict[str, float] = defaultdict(float)
     host_funcs: list[tuple[float, str, str]] = []
     guest_funcs: list[tuple[float, str, str]] = []
+    inline_guest_samples: list[tuple[int, float]] = []
+    unresolved_guest_weight = 0.0
     total_larp_weight = 0.0
     etw_overhead_weight = 0.0
     parsed_rows = 0
@@ -610,9 +1182,14 @@ def analyze_xperf_txt(path: Path) -> list[str]:
             if any(u in fn_clean for u in etw_unwind_syms):
                 etw_overhead_weight += weight
 
-            if ml.startswith("larp-image") or ml in ("unknown", ""):
+            if GUEST_MOD_RE.match(ml) or ml in ("unknown", ""):
                 bucket_weights["Guest RAGE (`larp-image-*.dll` / Unknown)"] += weight
                 guest_funcs.append((weight, mod_clean, fn_clean))
+                rva = _extract_guest_rva_from_fn(fn_clean, pdata, guest_base)
+                if rva is not None:
+                    inline_guest_samples.append((rva, weight))
+                else:
+                    unresolved_guest_weight += weight
             elif ml == "larp.exe":
                 bucket_weights["Host Layer (`larp.exe`)"] += weight
                 host_funcs.append((weight, mod_clean, fn_clean))
@@ -655,6 +1232,18 @@ def analyze_xperf_txt(path: Path) -> list[str]:
     for mod, w in sorted(mod_weights.items(), key=lambda kv: kv[1], reverse=True)[:12]:
         lines.append(f"| `{mod}` | {w:,.0f} | **{100.0 * w / total_larp_weight:.2f}%** |")
     lines.append("")
+
+    merged_samples = guest_rva_samples if guest_rva_samples is not None else inline_guest_samples
+    if merged_samples or pdata is not None or unresolved_guest_weight > 0:
+        lines.extend(
+            format_guest_pdata_table(
+                merged_samples,
+                pdata,
+                known_rvas or {},
+                total_larp_weight=total_larp_weight,
+                unresolved_guest_weight=(0.0 if guest_rva_samples is not None else unresolved_guest_weight),
+            )
+        )
 
     host_funcs.sort(key=lambda x: x[0], reverse=True)
     if host_funcs:
@@ -1013,6 +1602,10 @@ def main() -> int:
     ap.add_argument("--cardtimes-log", type=Path)
     ap.add_argument("--nsys-sqlite", type=Path)
     ap.add_argument("--xperf-txt", type=Path)
+    ap.add_argument("--guest-pe", type=Path, help="Read-only PE32+ image for `.pdata` guest symbolication")
+    ap.add_argument("--guest-rva-map", type=Path, help="Guest RVA/VA sample file (xperf dumper, CSV, or mod!0xRVA)")
+    ap.add_argument("--guest-base", type=lambda s: int(s, 0), help="Optional runtime guest base address (hex)")
+    ap.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[2], help="ButterCream repo root")
     ap.add_argument("--tracy-csv", type=Path)
     ap.add_argument("--presentmon-csv", type=Path)
     ap.add_argument("--frame-times-csv", type=Path)
@@ -1021,6 +1614,22 @@ def main() -> int:
     ap.add_argument("--min-gpu-busy", type=float, default=5.0)
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
+
+    pdata: PdataTable | None = None
+    guest_pe = args.guest_pe
+    if guest_pe is None and (args.xperf_txt or args.guest_rva_map):
+        search_dirs = [p.parent for p in (args.guest_rva_map, args.xperf_txt) if p is not None]
+        guest_pe = auto_detect_guest_pe(search_dirs)
+    if guest_pe is not None:
+        pdata = parse_pe_pdata(guest_pe)
+
+    known_rvas: dict[int, str] = {}
+    if pdata is not None or args.guest_rva_map or args.xperf_txt:
+        known_rvas = load_titledb_rvas(args.repo_root)
+
+    guest_rva_samples: list[tuple[int, float]] | None = None
+    if args.guest_rva_map:
+        guest_rva_samples = parse_guest_rva_map(args.guest_rva_map, pdata=pdata, guest_base=args.guest_base)
 
     out_lines: list[str] = [f"# {args.title}\n"]
     if args.presentmon_csv:
@@ -1032,7 +1641,18 @@ def main() -> int:
     if args.nsys_sqlite:
         out_lines.extend(analyze_nsys_sqlite(args.nsys_sqlite))
     if args.xperf_txt:
-        out_lines.extend(analyze_xperf_txt(args.xperf_txt))
+        out_lines.extend(
+            analyze_xperf_txt(
+                args.xperf_txt,
+                pdata=pdata,
+                known_rvas=known_rvas,
+                guest_rva_samples=guest_rva_samples,
+                guest_base=args.guest_base,
+            )
+        )
+    elif guest_rva_samples is not None:
+        out_lines.append(f"## Guest RAGE Function Breakdown (`{args.guest_rva_map.name}`)\n")
+        out_lines.extend(format_guest_pdata_table(guest_rva_samples, pdata, known_rvas))
     if args.tracy_csv:
         out_lines.extend(analyze_tracy_csv(args.tracy_csv))
     if args.cardtimes_log:
