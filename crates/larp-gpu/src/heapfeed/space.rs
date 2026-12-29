@@ -2329,6 +2329,102 @@ impl Drop for ContiguousWindow {
     }
 }
 
+/// Exact union of two byte or tile ranges `[a, a + len)` and `[b, b + bytes)`
+/// sharing the same source and destination base offsets. Strictly merges
+/// adjacent or overlapping spans and NEVER bridges even a 1-byte gap (which
+/// may belong to the GPU).
+#[inline]
+fn joined(a: u64, len: u64, b: u64, bytes: u64) -> Option<(u64, u64)> {
+    let end = a.checked_add(len)?;
+    let other = b.checked_add(bytes)?;
+    (a <= other && b <= end).then(|| (a.min(b), end.max(other) - a.min(b)))
+}
+
+/// Coalesces consecutive `(offset, len)` staging-copy spans via [`joined`],
+/// skipping empty spans and preserving every clean gap (even 1 byte).
+fn coalesce_copy_runs(runs: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+    for &(off, len) in runs {
+        if len == 0 {
+            continue;
+        }
+        if let Some(last) = out.last_mut()
+            && let Some((start, merged_len)) =
+                joined(last.0 as u64, last.1 as u64, off as u64, len as u64)
+            && let (Ok(s), Ok(l)) = (usize::try_from(start), usize::try_from(merged_len))
+        {
+            *last = (s, l);
+            continue;
+        }
+        out.push((off, len));
+    }
+    out
+}
+
+/// One contiguous tile-range mapping operation against a reserved buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TileMapRow {
+    /// Starting tile index in the reserved buffer.
+    to: u32,
+    /// Starting tile index in the backing heap (ignored for NULL unmaps).
+    from: u32,
+    /// Number of contiguous 64 KiB tiles.
+    tiles: u32,
+}
+
+/// One resolved group of tile mappings sharing `(reserved, optional backing heap)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedMapGroup<R, H> {
+    resource: R,
+    heap: Option<H>,
+    rows: Vec<TileMapRow>,
+}
+
+/// Resolves and retains every group in full before returning any batch to the
+/// mapper queue. If any later group fails to resolve, `Err` is returned with
+/// zero groups enqueued so the queue never observes a partial prefix.
+fn resolve_map_groups<R, H, E, I>(
+    count: usize,
+    groups: impl IntoIterator<Item = Result<(R, Option<H>, I), E>>,
+) -> Result<Vec<ResolvedMapGroup<R, H>>, E>
+where
+    I: IntoIterator<Item = TileMapRow>,
+{
+    let mut resolved = Vec::with_capacity(count);
+    for group in groups {
+        let (resource, heap, iter) = group?;
+        let rows: Vec<TileMapRow> = iter.into_iter().filter(|r| r.tiles != 0).collect();
+        if !rows.is_empty() {
+            resolved.push(ResolvedMapGroup { resource, heap, rows });
+        }
+    }
+    Ok(resolved)
+}
+
+/// Sorts retired tiles by reserved-buffer granule index and coalesces only
+/// contiguous runs via [`joined`] so `advance_frame` issues minimal
+/// `UpdateTileMappings(NULL)` ranges without unmapping any live tile in a gap.
+fn coalesce_null_unmap_rows(unmap: &[RetiredTile]) -> Vec<TileMapRow> {
+    if unmap.is_empty() {
+        return Vec::new();
+    }
+    let mut granules: Vec<u64> = unmap.iter().map(|r| r.granule).collect();
+    granules.sort_unstable();
+    let mut rows: Vec<TileMapRow> = Vec::with_capacity(granules.len());
+    for g in granules {
+        if let Some(last) = rows.last_mut()
+            && let Some((start, merged)) = joined(u64::from(last.to), u64::from(last.tiles), g, 1)
+            && let (Ok(to), Ok(tiles)) = (u32::try_from(start), u32::try_from(merged))
+        {
+            last.to = to;
+            last.tiles = tiles;
+            continue;
+        }
+        rows.push(TileMapRow { to: g as u32, from: 0, tiles: 1 });
+    }
+    rows
+}
+
 fn buffer_desc(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -2465,30 +2561,10 @@ impl ContiguousWindow {
                 return None;
             }
             let tiles = (rebar_bytes / GRANULE) as u32;
-            let coord = D3D12_TILED_RESOURCE_COORDINATE { X: 0, Y: 0, Z: 0, Subresource: 0 };
-            let rsize = D3D12_TILE_REGION_SIZE { NumTiles: tiles, UseBox: false.into(), ..Default::default() };
-            let rflag = D3D12_TILE_RANGE_FLAG_NONE;
-            let start_off = 0u32;
-            // SAFETY: maps `tiles` contiguous 64 KiB tiles into the 4 GiB reserved buffer.
-            unsafe {
-                mapper_queue.UpdateTileMappings(
-                    &reserved,
-                    1,
-                    Some(&coord),
-                    Some(&rsize),
-                    &heap,
-                    1,
-                    Some(&rflag),
-                    Some(&start_off),
-                    Some(&tiles),
-                    D3D12_TILE_MAPPING_FLAG_NONE,
-                );
-            }
             tracker.add_heap(tiles);
             for g in 0..u64::from(tiles) {
                 let _ = tracker.hold(g);
             }
-            CONTIGUOUS_REBAR_TILES.fetch_add(u64::from(tiles), Relaxed);
             rebar_cpu_ptr = ptr.cast();
             if pin_heaps {
                 crate::residency::set_heap(&device, &heap, crate::residency::Priority::Critical);
@@ -2561,25 +2637,6 @@ impl ContiguousWindow {
             };
             let base_tile = (rebar_bytes / GRANULE) as u32;
             let tiles = (cached_bytes / GRANULE) as u32;
-            let coord = D3D12_TILED_RESOURCE_COORDINATE { X: base_tile, Y: 0, Z: 0, Subresource: 0 };
-            let rsize = D3D12_TILE_REGION_SIZE { NumTiles: tiles, UseBox: false.into(), ..Default::default() };
-            let rflag = D3D12_TILE_RANGE_FLAG_NONE;
-            let start_off = 0u32;
-            // SAFETY: maps `tiles` contiguous 64 KiB tiles right behind the ReBAR split.
-            unsafe {
-                mapper_queue.UpdateTileMappings(
-                    &reserved,
-                    1,
-                    Some(&coord),
-                    Some(&rsize),
-                    &heap,
-                    1,
-                    Some(&rflag),
-                    Some(&start_off),
-                    Some(&tiles),
-                    D3D12_TILE_MAPPING_FLAG_NONE,
-                );
-            }
             tracker.add_heap(tiles);
             for g in u64::from(base_tile)..u64::from(base_tile + tiles) {
                 let _ = tracker.hold(g);
@@ -2661,6 +2718,30 @@ impl ContiguousWindow {
             title_len: len,
             retired_heaps: Mutex::new(VecDeque::new()),
         };
+        // Resolve and retain both initial heap groups before touching `mapper_queue`
+        // so a failed allocation never publishes a partial prefix mapping.
+        let mut init_groups = Vec::with_capacity(2);
+        if let Some(rebar_heap) = win.rebar_heaps.first() {
+            let tiles = (win.rebar_bytes / GRANULE) as u32;
+            init_groups.push(Ok::<_, ()>((
+                &win.reserved,
+                Some(rebar_heap),
+                std::iter::once(TileMapRow { to: 0, from: 0, tiles }),
+            )));
+        }
+        if let Some(cached_heap) = win.default_heaps.first() {
+            let base_tile = (win.rebar_bytes / GRANULE) as u32;
+            let tiles = (win.cached_bytes / GRANULE) as u32;
+            init_groups.push(Ok::<_, ()>((
+                &win.reserved,
+                Some(cached_heap),
+                std::iter::once(TileMapRow { to: base_tile, from: 0, tiles }),
+            )));
+        }
+        let _ = win.map_groups(init_groups.len(), init_groups);
+        if win.rebar_bytes != 0 {
+            CONTIGUOUS_REBAR_TILES.fetch_add(win.rebar_bytes / GRANULE, Relaxed);
+        }
         // Wait for initial `UpdateTileMappings` before any shader/copy touches `reserved`.
         win.signal_and_wait();
         tracing::info!(
@@ -2744,11 +2825,88 @@ impl ContiguousWindow {
         }
     }
 
+    /// Resolves every `(reserved, optional heap, rows)` group in full before
+    /// issuing one batched `UpdateTileMappings` call per resolved group on the
+    /// `DIRECT` mapper queue. A failure in any later group returns `Err` before
+    /// touching `mapper_queue` so the GPU never observes a partial prefix.
+    fn map_groups<'a, E, I>(
+        &self,
+        count: usize,
+        groups: impl IntoIterator<Item = Result<(&'a ID3D12Resource, Option<&'a ID3D12Heap>, I), E>>,
+    ) -> Result<usize, E>
+    where
+        I: IntoIterator<Item = TileMapRow>,
+    {
+        let resolved = resolve_map_groups(
+            count,
+            groups
+                .into_iter()
+                .map(|g| g.map(|(res, heap, rows)| (res.clone(), heap.cloned(), rows))),
+        )?;
+        if resolved.is_empty() {
+            return Ok(0);
+        }
+        let mut total_rows = 0usize;
+        for group in &resolved {
+            let n = group.rows.len();
+            let has_heap = group.heap.is_some();
+            let mut coords = Vec::with_capacity(n);
+            let mut sizes = Vec::with_capacity(n);
+            let mut flags = Vec::with_capacity(n);
+            let mut heap_offsets = Vec::with_capacity(if has_heap { n } else { 0 });
+            let mut range_counts = Vec::with_capacity(n);
+            let range_flag = if has_heap {
+                D3D12_TILE_RANGE_FLAG_NONE
+            } else {
+                D3D12_TILE_RANGE_FLAG_NULL
+            };
+            for row in &group.rows {
+                coords.push(D3D12_TILED_RESOURCE_COORDINATE {
+                    X: row.to,
+                    Y: 0,
+                    Z: 0,
+                    Subresource: 0,
+                });
+                sizes.push(D3D12_TILE_REGION_SIZE {
+                    NumTiles: row.tiles,
+                    UseBox: false.into(),
+                    ..Default::default()
+                });
+                flags.push(range_flag);
+                if has_heap {
+                    heap_offsets.push(row.from);
+                }
+                range_counts.push(row.tiles);
+            }
+            let offsets_ptr = has_heap.then_some(heap_offsets.as_ptr());
+            // SAFETY: `coords`, `sizes`, `flags`, `range_counts`, and (when
+            // `has_heap`) `heap_offsets` have exact length `n`, and `resolved`
+            // retains the live resource and optional heap across this call.
+            unsafe {
+                self.mapper_queue.UpdateTileMappings(
+                    &group.resource,
+                    n as u32,
+                    Some(coords.as_ptr()),
+                    Some(sizes.as_ptr()),
+                    group.heap.as_ref(),
+                    n as u32,
+                    Some(flags.as_ptr()),
+                    offsets_ptr,
+                    Some(range_counts.as_ptr()),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+            total_rows += n;
+        }
+        Ok(total_rows)
+    }
+
     /// Copies a slice of `(off_in_cached, len)` spans in as few command-list
     /// submissions and GPU fence waits as `staging_cap` allows (turning ~1,000
     /// per-64-KiB synchronous round-trips into 1–2 batched transfers).
     fn copy_cached_batch(&self, runs: &[(usize, usize)]) {
-        if runs.is_empty() {
+        let coalesced = coalesce_copy_runs(runs);
+        if coalesced.is_empty() {
             return;
         }
         let Some(cached) = &self.cached else {
@@ -2785,7 +2943,7 @@ impl ContiguousWindow {
             *open = false;
             *cursor = 0;
         };
-        for &(base_off, total_len) in runs {
+        for &(base_off, total_len) in &coalesced {
             let mut at = 0usize;
             while at < total_len {
                 let avail = st.staging_cap.saturating_sub(cursor);
@@ -2999,35 +3157,11 @@ impl ContiguousWindow {
             .unwrap_or_else(|e| e.into_inner())
             .advance_frame(now_frame);
         if !unmap.is_empty() {
-            let null_flag = D3D12_TILE_RANGE_FLAG_NULL;
-            for r in &unmap {
-                let coord = D3D12_TILED_RESOURCE_COORDINATE {
-                    X: r.granule as u32,
-                    Y: 0,
-                    Z: 0,
-                    Subresource: 0,
-                };
-                let rsize = D3D12_TILE_REGION_SIZE {
-                    NumTiles: 1,
-                    UseBox: false.into(),
-                    ..Default::default()
-                };
-                // SAFETY: unmaps retired tile to NULL before backing heap is freed.
-                unsafe {
-                    self.mapper_queue.UpdateTileMappings(
-                        &self.reserved,
-                        1,
-                        Some(&coord),
-                        Some(&rsize),
-                        None,
-                        1,
-                        Some(&null_flag),
-                        None,
-                        Some(&1u32),
-                        D3D12_TILE_MAPPING_FLAG_NONE,
-                    );
-                }
-            }
+            let unmap_rows = coalesce_null_unmap_rows(&unmap);
+            let _ = self.map_groups(
+                1,
+                std::iter::once(Ok::<_, ()>((&self.reserved, None, unmap_rows))),
+            );
             let fence_val = self.signal_and_wait();
             self.tracker
                 .lock()
@@ -3858,5 +3992,101 @@ mod tests {
         assert!(resolve_contiguous_heap_policy_with_crawl(Some("1"), 12 * GIB, true, true));
         assert!(!resolve_contiguous_heap_policy_with_crawl(Some("0"), 12 * GIB, true, false));
         assert!(!resolve_contiguous_heap_policy_with_crawl(None, 12 * GIB, false, false));
+    }
+
+    #[test]
+    fn exact_union_joined_preserves_one_byte_gaps_and_coalesces_batches() {
+        assert_eq!(joined(20, 8, 12, 8), Some((12, 16)));
+        assert_eq!(joined(20, 8, 28, 4), Some((20, 12)));
+        assert_eq!(joined(20, 8, 21, 1), Some((20, 8)));
+        assert_eq!(joined(20, 8, 25, 7), Some((20, 12)));
+        // Even a 1-byte gap MUST stay split.
+        assert_eq!(joined(20, 8, 11, 8), None);
+        assert_eq!(joined(20, 8, 29, 8), None);
+        // Overflow fails closed.
+        assert_eq!(joined(u64::MAX - 2, 4, u64::MAX - 1, 2), None);
+        assert_eq!(joined(10, 4, u64::MAX - 1, 2), None);
+
+        assert_eq!(
+            coalesce_copy_runs(&[(8, 4), (4, 6), (5, 1), (13, 2)]),
+            vec![(4, 8), (13, 2)],
+            "adjacent/overlapping spans merge while 1-byte gap at offset 12 stays split"
+        );
+        assert_eq!(
+            coalesce_copy_runs(&[(10, 0), (10, 4), (14, 0), (15, 3)]),
+            vec![(10, 4), (15, 3)],
+            "empty spans are skipped without bridging the 1-byte gap at offset 14"
+        );
+        assert!(coalesce_copy_runs(&[]).is_empty());
+
+        let retired = [12u64, 5, 4, 6, 13, 8]
+            .into_iter()
+            .map(|granule| RetiredTile { granule, heap: 0, tile: 0 })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            coalesce_null_unmap_rows(&retired),
+            vec![
+                TileMapRow { to: 4, from: 0, tiles: 3 },
+                TileMapRow { to: 8, from: 0, tiles: 1 },
+                TileMapRow { to: 12, from: 0, tiles: 2 },
+            ],
+            "retired tiles coalesce only contiguous runs without touching gap tiles 7 or 9..11"
+        );
+        assert!(coalesce_null_unmap_rows(&[]).is_empty());
+    }
+
+    #[test]
+    fn map_groups_resolves_all_groups_atomically_before_enqueue() {
+        let g0 = vec![
+            TileMapRow { to: 0, from: 0, tiles: 4 },
+            TileMapRow { to: 4, from: 4, tiles: 0 }, // zero-tile row filtered out
+        ];
+        let g_empty: Vec<TileMapRow> = vec![TileMapRow { to: 8, from: 0, tiles: 0 }];
+        let g_null = vec![
+            TileMapRow { to: 24, from: 0, tiles: 2 },
+            TileMapRow { to: 28, from: 0, tiles: 1 },
+        ];
+        let ok = resolve_map_groups(
+            3,
+            [
+                Ok::<_, &'static str>(("res0", Some(10u32), g0)),
+                Ok(("res_empty", Some(11u32), g_empty)),
+                Ok(("res0", None, g_null)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            vec![
+                ResolvedMapGroup {
+                    resource: "res0",
+                    heap: Some(10u32),
+                    rows: vec![TileMapRow { to: 0, from: 0, tiles: 4 }],
+                },
+                ResolvedMapGroup {
+                    resource: "res0",
+                    heap: None,
+                    rows: vec![
+                        TileMapRow { to: 24, from: 0, tiles: 2 },
+                        TileMapRow { to: 28, from: 0, tiles: 1 },
+                    ],
+                },
+            ]
+        );
+
+        let mut enqueued = Vec::new();
+        let res = resolve_map_groups(
+            3,
+            [
+                Ok(("res0", Some(1u32), vec![TileMapRow { to: 0, from: 0, tiles: 2 }])),
+                Err("later heap failed"),
+                Ok(("res0", Some(2u32), vec![TileMapRow { to: 2, from: 0, tiles: 2 }])),
+            ],
+        );
+        if let Ok(groups) = &res {
+            enqueued.extend(groups.iter().cloned());
+        }
+        assert_eq!(res, Err("later heap failed"));
+        assert!(enqueued.is_empty(), "failure in a later group must enqueue zero prefix groups");
     }
 }

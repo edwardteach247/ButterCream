@@ -419,16 +419,16 @@ fn rt_enhanced_barriers() -> bool {
     *ON.get_or_init(|| parse_rt_enhanced_barriers(std::env::var("LARP_RT_ENHANCED_BARRIERS").ok().as_deref()))
 }
 
-/// Returns `(use_enhanced_create, resource_flags)` for a reserved buffer (`V4-A14b`).
-/// Under enhanced barriers, RTAS reserved buffers created via `ID3D12Device10::CreateReservedResource2`
-/// (`D3D12_BARRIER_LAYOUT_UNDEFINED`) carry `D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE |
-/// D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS` so enhanced RTAS barriers satisfy D3D12 debug layer
-/// validation (`id=1332`).
+/// Returns `(use_enhanced_create, resource_flags)` for a reserved buffer (`V4-A14b`, `BNT-051`).
+/// RTAS reserved buffers always carry `D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE |
+/// D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS` even when `LARP_RT_ENHANCED_BARRIERS=0`, because
+/// `rt.rs` still emits enhanced `ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_*` barriers and omitting
+/// the flag triggers D3D12 debug layer `id=1332` errors.
 #[inline]
 fn rtas_reserved_flags(state: D3D12_RESOURCE_STATES, enhanced: bool) -> (bool, D3D12_RESOURCE_FLAGS) {
-    if enhanced && state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE {
+    if state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE {
         (
-            true,
+            enhanced,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
         )
     } else {
@@ -533,7 +533,7 @@ impl Sparse {
                 MipLevels: 1,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                Flags: rtas_flags,
                 ..Default::default()
             };
             let mut made: Option<ID3D12Resource> = None;
@@ -3082,7 +3082,10 @@ mod tests {
         );
         assert_eq!(
             rtas_reserved_flags(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, false),
-            (false, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            (
+                false,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
+            )
         );
         assert_eq!(
             rtas_reserved_flags(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true),
@@ -3099,6 +3102,26 @@ mod tests {
         assert!(!parse_rt_enhanced_barriers(Some(" false ")));
         assert!(!parse_rt_enhanced_barriers(Some("OFF")));
         assert!(!parse_rt_enhanced_barriers(Some("no")));
+    }
+
+    #[test]
+    fn rtas_reserved_flags_sets_rtas_flag_regardless_of_enhanced_barriers() {
+        let expected_rtas =
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE;
+        for enhanced in [false, true] {
+            let (use_enhanced, flags) =
+                rtas_reserved_flags(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, enhanced);
+            assert_eq!(use_enhanced, enhanced);
+            assert_eq!(flags, expected_rtas);
+            assert_eq!(
+                rtas_reserved_flags(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, enhanced),
+                (false, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            );
+            assert_eq!(
+                rtas_reserved_flags(D3D12_RESOURCE_STATE_COMMON, enhanced),
+                (false, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            );
+        }
     }
 
     #[test]
