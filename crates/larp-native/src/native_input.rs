@@ -2026,13 +2026,6 @@ pub fn prompt_keys() -> Option<Vec<(larp_core::pad::PadControl, Vec<u8>)>> {
     Some(prompt_keys_in(&text))
 }
 
-/// The lists' "down" (`INPUT_GAME_MENU_DOWN`), for the caps of up and down in one icon: D-pad down's own key is the
-/// minimap's.
-pub(crate) fn list_down_key() -> Option<u8> {
-    let live = native_live::parse(&larp_hle::native::bindings_text()?, pad_source);
-    live.actions.get(&action_hash("INPUT_GAME_MENU_DOWN"))?.keys.iter().find_map(|&key| u8::try_from(key).ok())
-}
-
 /// The button keys as the file has them now, for the prompts drawn after a
 /// rebind (`prompt_rebind`).
 pub static PROMPT_KEYS: std::sync::Mutex<Vec<(larp_core::pad::PadControl, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());

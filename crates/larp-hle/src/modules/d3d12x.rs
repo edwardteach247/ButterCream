@@ -9,6 +9,44 @@ use larp_gpu::object::{HRESULT, Iid, Object};
 
 use crate::{HleExport, HleModule};
 
+/// Holds `[8 GiB + 16 MiB, 128 GiB)` via [`super::xmem::HighVaInitGuard`] on
+/// AMD GPUs across the first lazy D3D12 device initialization so oversized
+/// `amdxc64` VA reservations land above 128 GiB instead of crowding out the
+/// title's 24 GiB VA range (clean-room `L16 0404e9e`).
+///
+/// Latches completion only once `larp_gpu`'s host device is actually
+/// initialized; if `f` skips D3D12 creation (e.g. `LARP_UPSCALER=off`), later
+/// callers such as `D3D12XboxCreateDevice` still guard device creation.
+pub fn with_high_va_init_guard<R>(f: impl FnOnce() -> R) -> R {
+    static HIGH_VA_INIT_DONE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    run_with_high_va_init_guard(
+        &HIGH_VA_INIT_DONE,
+        larp_gpu::primary_adapter_is_amd,
+        || larp_gpu::host_has_async_compute_queue().is_some(),
+        super::xmem::HighVaInitGuard::reserve_if_amd,
+        f,
+    )
+}
+
+fn run_with_high_va_init_guard<G, R>(
+    done: &std::sync::atomic::AtomicBool,
+    is_amd: impl FnOnce() -> bool,
+    host_initialized: impl FnOnce() -> bool,
+    reserve: impl FnOnce(bool) -> G,
+    f: impl FnOnce() -> R,
+) -> R {
+    if done.load(std::sync::atomic::Ordering::Acquire) || !is_amd() {
+        return f();
+    }
+    let _high_va_guard = reserve(true);
+    let out = f();
+    if host_initialized() {
+        done.store(true, std::sync::atomic::Ordering::Release);
+    }
+    out
+}
+
 /// Device creation; first hands the device the title's general allocator
 /// (`XMemAlloc`, which honours the title's hooks) for resource memory.
 extern "system" fn create_device(
@@ -17,21 +55,17 @@ extern "system" fn create_device(
     iid: *const Iid,
     out: *mut *const Object,
 ) -> HRESULT {
+    let _float_guard = super::placement::HostFloatGuard::enter();
+    tracing::debug!("d3d12x: HostFloatGuard active across D3D12XboxCreateDevice");
     larp_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     larp_gpu::on_failure(host_gpu_failed);
-    let hr = device::create(adapter, parameters, iid, out);
-    // Clean-room RX 6000 workaround: hold `(8 GiB + 16 MiB)..128 GiB` strictly
-    // across AMD D3D12 device initialization so oversized driver VA reservations
-    // land above 128 GiB instead of crowding out the title's 24 GiB VA range.
-    if hr == 0 && larp_gpu::primary_adapter_is_amd() {
-        static HIGH_VA_INIT_DONE: std::sync::atomic::AtomicBool =
-            std::sync::atomic::AtomicBool::new(false);
-        if !HIGH_VA_INIT_DONE.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            let _high_va_guard = super::xmem::HighVaInitGuard::reserve_if_amd(true);
+    with_high_va_init_guard(|| {
+        let hr = device::create(adapter, parameters, iid, out);
+        if hr == 0 {
             let _ = larp_gpu::warm_host_for_init();
         }
-    }
-    hr
+        hr
+    })
 }
 
 const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
@@ -241,5 +275,80 @@ mod tests {
         // Bare lowercase 8-digit failure HRESULT is still recognized.
         assert_eq!(failure_exit_code("alloc failed: 0x8007000e"), 0x8007_000E);
         assert_eq!(failure_exit_code("no host list for the copy queue"), DXGI_ERROR_DEVICE_REMOVED);
+    }
+
+    #[test]
+    fn high_va_init_guard_runs_before_body_skips_non_amd_and_retries_until_init() {
+        use std::cell::RefCell;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct TraceGuard<'a>(&'a RefCell<Vec<&'static str>>);
+        impl Drop for TraceGuard<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push("release");
+            }
+        }
+
+        let events = RefCell::new(Vec::new());
+        let done = AtomicBool::new(false);
+
+        // Non-AMD skips reservation entirely.
+        let r = super::run_with_high_va_init_guard(
+            &done,
+            || false,
+            || true,
+            |_| {
+                events.borrow_mut().push("reserve");
+                TraceGuard(&events)
+            },
+            || {
+                events.borrow_mut().push("body");
+                42
+            },
+        );
+        assert_eq!(r, 42);
+        assert!(!done.load(Ordering::Acquire));
+        assert_eq!(*events.borrow(), ["body"]);
+
+        // AMD call that does NOT initialize host D3D12 yet wraps body and leaves `done == false`.
+        events.borrow_mut().clear();
+        super::run_with_high_va_init_guard(
+            &done,
+            || true,
+            || false,
+            |_| {
+                events.borrow_mut().push("reserve");
+                TraceGuard(&events)
+            },
+            || events.borrow_mut().push("body"),
+        );
+        assert!(!done.load(Ordering::Acquire));
+        assert_eq!(*events.borrow(), ["reserve", "body", "release"]);
+
+        // Next AMD call that initializes host D3D12 wraps body in exact reserve->body->release order and latches.
+        events.borrow_mut().clear();
+        super::run_with_high_va_init_guard(
+            &done,
+            || true,
+            || true,
+            |_| {
+                events.borrow_mut().push("reserve");
+                TraceGuard(&events)
+            },
+            || events.borrow_mut().push("body"),
+        );
+        assert!(done.load(Ordering::Acquire));
+        assert_eq!(*events.borrow(), ["reserve", "body", "release"]);
+
+        // Subsequent calls short-circuit cleanly.
+        events.borrow_mut().clear();
+        super::run_with_high_va_init_guard(
+            &done,
+            || panic!("is_amd must not re-run once latched"),
+            || true,
+            |_| TraceGuard(&events),
+            || events.borrow_mut().push("body"),
+        );
+        assert_eq!(*events.borrow(), ["body"]);
     }
 }

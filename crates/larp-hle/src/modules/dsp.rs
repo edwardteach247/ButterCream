@@ -1051,6 +1051,11 @@ pub extern "system" fn XDspActivate(
     {
         return E_OUTOFMEMORY;
     }
+    let _float_guard = super::placement::HostFloatGuard::enter();
+    static LOGGED_FLOAT_GUARD: AtomicBool = AtomicBool::new(false);
+    if !LOGGED_FLOAT_GUARD.swap(true, Ordering::Relaxed) {
+        tracing::debug!("audio DSP: HostFloatGuard active across XDspActivate IR setup");
+    }
     let conv_on = convolution_enabled();
     let conv = if kind == CONVOLUTION && conv_on {
         ConvolutionState::from_desc(desc)
@@ -1885,5 +1890,60 @@ mod tests {
         assert_eq!(parse_bypass_gain_for(Some("nonsense"), 1.0), 1.0);
         assert!(convolve_disabled_by(|k| (k == "LARP_DSP_CONVOLVE").then(|| "0".into())));
         assert!(!convolve_disabled_by(|_| None));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn xdsp_activate_preserves_guest_float_mode() {
+        let (mut orig_mxcsr, mut orig_x87) = (0u32, 0u16);
+        // SAFETY: reads/restores calling thread's SSE MXCSR and x87 control word.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut orig_mxcsr, options(nostack, preserves_flags));
+            std::arch::asm!("fnstcw word ptr [{}]", in(reg) &raw mut orig_x87, options(nostack, preserves_flags));
+        }
+        struct Restore(u32, u16);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const self.0, options(nostack, preserves_flags));
+                    std::arch::asm!("fldcw word ptr [{}]", in(reg) &raw const self.1, options(nostack, preserves_flags));
+                }
+            }
+        }
+        let _restore = Restore(orig_mxcsr, orig_x87);
+
+        let guest_mxcsr = 0x1f80u32 | 0x8040u32; // IEEE ctrl + FTZ/DAZ
+        let guest_x87 = 0x027fu16;
+        unsafe {
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const guest_mxcsr, options(nostack, preserves_flags));
+            std::arch::asm!("fldcw word ptr [{}]", in(reg) &raw const guest_x87, options(nostack, preserves_flags));
+        }
+
+        let mut base = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(XDspConnect(base.as_mut_ptr().cast(), base.len() as u32, 1, &mut dsp), S_OK);
+        let mut ir = vec![0.0f32; 2 * BLOCK_SIZE];
+        ir[0] = 1.0;
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: BLOCK_SIZE as u32,
+            channels: 1,
+            ir_floats: ir.len() as u32,
+            ir: ir.as_ptr(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+
+        let (mut after_mxcsr, mut after_x87) = (0u32, 0u16);
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut after_mxcsr, options(nostack, preserves_flags));
+            std::arch::asm!("fnstcw word ptr [{}]", in(reg) &raw mut after_x87, options(nostack, preserves_flags));
+        }
+        assert_eq!(after_mxcsr & 0xffc0, guest_mxcsr & 0xffc0);
+        assert_eq!(after_x87, guest_x87);
+
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 }

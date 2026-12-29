@@ -22,11 +22,6 @@ pub struct OcclusionSpec {
 
 static TITLE: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 
-/// Returns `true` when the running CPU supports all required AVX-512 + FMA features.
-pub fn supported() -> bool {
-    raster::supported()
-}
-
 /// Installs the AVX-512 occlusion detours using RVAs supplied by `larp-titledb`.
 /// Falls back cleanly (leaving the title functions untouched) on CPUs without AVX-512.
 ///

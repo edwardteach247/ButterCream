@@ -5879,10 +5879,12 @@ pub(crate) fn plan_submission_async_overlap(
         && dag.passes.iter().all(|p| {
             matches!(p.kind, PassKind::ComputePass | PassKind::RtBuildPass) && !p.has_discard
         });
-    // Already-`COMPUTE` submissions (`subrender_beside` `0x5C43`, `rt::buildq`, `gpu_decomp`)
-    // incur zero new fork/join fence from our planner, so single-list heavy compute batches
-    // qualify (`eff_min_run = 1`). Mixed or `GRAPHICS`-origin submits keep `min_independent_passes`.
-    let eff_min_run = if already_on_compute_q && pure_compute_submit {
+    // Pure-compute submissions (`all_clean_compute_runs` + compute-only DAG, whether
+    // originally `COMPUTE` or promoted guest `DIRECT` -> `TYPE_COMPUTE` via `NS3-3.2`)
+    // route as a whole with zero intra-submission fork/join split fences, so even a
+    // single-list pure-compute batch qualifies (`eff_min_run = 1`). Mixed `GRAPHICS`
+    // submissions keep `min_independent_passes` to amortize split-submit fences.
+    let eff_min_run = if pure_compute_submit {
         1
     } else {
         min_independent_passes.max(1)

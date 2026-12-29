@@ -172,27 +172,72 @@ fn tiles_after_copies_enabled(is_amd: bool) -> bool {
     })
 }
 
+/// Per-batch ordering mode for non-`CopyClass::Heap` COPY-queue uploads behind host
+/// queues (`04-jaxe 251ce4f` error 1047 fix for AMD without ReBAR).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PiecesCopyOrderMode {
+    Off,
+    /// Default on AMD without direct `GPU_UPLOAD` fed-heap writes (`!heapfeed::is_direct()`):
+    /// skip `GFX+CMP -> Copy` ping-pong for fresh rested `pieces` slots and `InflightRead::None`
+    /// destinations while keeping overwrites and in-flight destinations strictly ordered.
+    InflightOnly,
+    /// Explicit `LARP_PIECES_COPY_ORDERED=1` diagnostic override: order every non-heap batch.
+    ForceAll,
+}
+
+#[inline]
+fn resolve_pieces_copy_order_mode(
+    is_amd: bool,
+    heap_is_direct: bool,
+    env_ordered: Option<&str>,
+    env_unordered: bool,
+) -> PiecesCopyOrderMode {
+    if let Some(v) = env_ordered {
+        if parse_env_override(Some(v), is_amd) {
+            PiecesCopyOrderMode::ForceAll
+        } else {
+            PiecesCopyOrderMode::Off
+        }
+    } else if env_unordered {
+        PiecesCopyOrderMode::Off
+    } else if is_amd && !heap_is_direct {
+        PiecesCopyOrderMode::InflightOnly
+    } else {
+        PiecesCopyOrderMode::Off
+    }
+}
+
+#[inline]
+const fn should_signal_pieces_order(mode: PiecesCopyOrderMode, needs_order: bool) -> bool {
+    match mode {
+        PiecesCopyOrderMode::Off => false,
+        PiecesCopyOrderMode::InflightOnly => needs_order,
+        PiecesCopyOrderMode::ForceAll => true,
+    }
+}
+
 /// Whether non-`CopyClass::Heap` COPY-queue uploads wait behind in-flight host queue
 /// writes via dedicated fences (`04-jaxe 251ce4f` error 1047 fix for AMD without ReBAR).
 /// When direct `GPU_UPLOAD` fed-heap writes (`heapfeed::is_direct()`) are active on AMD,
 /// defaults unordered (`17-revive d64150f`: +8–12% FPS & 6x lower hitch time on RX 9070 XT).
+/// Without ReBAR on AMD, defaults to [`PiecesCopyOrderMode::InflightOnly`] so fresh
+/// rested `pieces` slots and `InflightRead::None` uploads skip the `GFX+CMP -> Copy`
+/// ping-pong while overwrites and potentially in-flight destinations stay ordered.
 /// Override via `LARP_PIECES_COPY_ORDERED=1|0` or `LARP_PIECES_COPY_UNORDERED=1`.
-fn pieces_copy_ordered_enabled(is_amd: bool) -> bool {
-    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+fn pieces_copy_ordered_mode(is_amd: bool) -> PiecesCopyOrderMode {
+    static ASKED: OnceLock<Option<PiecesCopyOrderMode>> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
         let unordered = std::env::var("LARP_PIECES_COPY_UNORDERED")
             .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "TRUE" | "yes"));
         let env = std::env::var("LARP_PIECES_COPY_ORDERED").ok();
-        let explicit = if env.is_some() {
-            Some(parse_env_override(env.as_deref(), is_amd))
-        } else if unordered {
-            Some(false)
+        let explicit = if env.is_some() || unordered {
+            Some(resolve_pieces_copy_order_mode(is_amd, false, env.as_deref(), unordered))
         } else {
             None
         };
-        if let Some(on) = explicit {
+        if let Some(mode) = explicit {
             tracing::info!(
-                on,
+                mode = ?mode,
                 is_amd,
                 "pieces/upload copies ordered behind host queues (LARP_PIECES_COPY_ORDERED)"
             );
@@ -200,8 +245,8 @@ fn pieces_copy_ordered_enabled(is_amd: bool) -> bool {
         explicit
     });
     match asked {
-        Some(on) => on,
-        None => is_amd && !crate::heapfeed::is_direct(),
+        Some(mode) => mode,
+        None => resolve_pieces_copy_order_mode(is_amd, crate::heapfeed::is_direct(), None, false),
     }
 }
 
@@ -619,6 +664,13 @@ pub(crate) struct Host {
     copy_gfx_waited: std::sync::atomic::AtomicU64,
     copy_cmp_waited: std::sync::atomic::AtomicU64,
     copy_stream_waited: std::sync::atomic::AtomicU64,
+    /// Leaf-locked `(order_cmp_fence_val, host_compute_sig)` pairs bridging
+    /// `signal_pieces_order_for` -> `larp-copy-frame` for transitive `GFX -> COPY -> CMP`
+    /// wait elision without altering `CopyJob::Batch`.
+    order_cmp_sigs: Mutex<std::collections::VecDeque<(u64, u64)>>,
+    /// Leaf-locked sorted `(copy_fence_val, host_compute_sig)` pairs already ordered
+    /// on `copy_queue` ahead of `copy_fence.Signal(copy_fence_val)`.
+    copy_cmp_deps: Mutex<std::collections::VecDeque<(u64, u64)>>,
     compute_tiles_waited: std::sync::atomic::AtomicU64,
     /// Highest `copy_fence` value carrying geometry `UpdateTileMappings`
     /// (`CopyJob::FrameTiles`) on `COPY_FRAME`, waited on by `COPY_STREAM`
@@ -2069,6 +2121,7 @@ fn copy_submit_worker(is_stream_worker: bool) {
     };
 
     let mut pending_retires: Vec<CopyRetire> = Vec::with_capacity(MAX_COALESCE_BATCHES);
+    let mut pending_cmp_dep: u64 = 0;
     let mut pre_popped: Option<CopyJob> = None;
 
     loop {
@@ -2184,6 +2237,9 @@ fn copy_submit_worker(is_stream_worker: bool) {
                 // SAFETY: our frame copy queue and its fence.
                 if let Err(e) = unsafe { queue_signal(&host.copy_queue, &host.copy_fence, signal_copy_val) } {
                     fail(format_args!("the copy queue's fence could not be signalled ({e})"));
+                }
+                if wait_cmp_fence > 0 {
+                    host.record_copy_compute_dep(signal_copy_val, wait_cmp_fence);
                 }
                 host.copy_sent.store(signal_copy_val, Ordering::Release);
                 COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
@@ -2307,6 +2363,11 @@ fn copy_submit_worker(is_stream_worker: bool) {
                 } else {
                     &host.copy_queue
                 };
+                let mut batch_cmp_dep: u64 = if !use_stream {
+                    reader_waits[crate::queues::COMPUTE].max(ahead_waits[crate::queues::COMPUTE])
+                } else {
+                    0
+                };
                 if let Some((fences, values)) = order_waits {
                     for (fence, value) in fences.iter().zip(values) {
                         // SAFETY: dedicated pieces-order fence signalled on host queue before enqueue.
@@ -2318,6 +2379,15 @@ fn copy_submit_worker(is_stream_worker: bool) {
                             ));
                         }
                     }
+                    if values[crate::queues::COMPUTE] != 0 {
+                        let cmp_sig = host.take_order_cmp_sig(values[crate::queues::COMPUTE]);
+                        if !use_stream {
+                            batch_cmp_dep = batch_cmp_dep.max(cmp_sig);
+                        }
+                    }
+                }
+                if !use_stream {
+                    pending_cmp_dep = pending_cmp_dep.max(batch_cmp_dep);
                 }
                 let debug_waits = d3d12_debug();
                 if !use_stream {
@@ -2568,6 +2638,10 @@ fn copy_submit_worker(is_stream_worker: bool) {
                     // SAFETY: our copy queue and its fence.
                     if let Err(e) = unsafe { queue_signal(&host.copy_queue, &host.copy_fence, signal_val) } {
                         fail(format_args!("the copy queue's fence could not be signalled ({e})"));
+                    }
+                    let dep = std::mem::take(&mut pending_cmp_dep);
+                    if dep > 0 {
+                        host.record_copy_compute_dep(signal_val, dep);
                     }
                     host.copy_sent.store(signal_val, Ordering::Release);
                     COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
@@ -3067,10 +3141,15 @@ const CT_RT_UNFENCED: usize = 7;
 const CT_RT_FENCED: usize = 8;
 #[cfg(feature = "diagnostics")]
 const CT_TRAILING_SKIPPED: usize = 9;
-/// Stage 0 counter: submissions forced to full `copy_wait_limit = u64::MAX`
-/// because a run carries `has_staged_dirs` (`stage_memory_directories` does not
-/// record its `StagedDirectory` copy fence in `CopyFenceTracker`).
-static COPY_WAIT_STAGED_DIR_FULL: std::sync::atomic::AtomicU64 =
+/// Stage 0 counters:
+/// - `COPY_WAIT_STAGED_DIR_TRACKED`: `StagedDirectory` copy fences registered into `CopyFenceTracker`.
+/// - `PIECES_ORDER_STATS`: `[ordered_emitted, skipped_disjoint]` under `pieces_copy_ordered_mode`.
+/// - `COPY_TRANSITIVE_CMP_ELIDED`: `GRAPHICS -> COMPUTE` waits elided transitively via `copy_fence`.
+static COPY_WAIT_STAGED_DIR_TRACKED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static PIECES_ORDER_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static COPY_TRANSITIVE_CMP_ELIDED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 /// Since the last frame line: per [`CopyClass`], the copies the copy queue
@@ -3587,13 +3666,23 @@ pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let up_waits = UPLOAD_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let pieces_order = PIECES_ORDER_STATS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let transitive_cmp = COPY_TRANSITIVE_CMP_ELIDED.swap(0, Ordering::Relaxed);
+    let staged_tracked = COPY_WAIT_STAGED_DIR_TRACKED.swap(0, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     let tiers = COPY_TIER_STATS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     #[cfg(feature = "diagnostics")]
     let any_tiers = tiers.iter().any(|&v| v > 0);
     #[cfg(not(feature = "diagnostics"))]
     let any_tiers = false;
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] && up_waits == [0, 0] && !any_tiers {
+    if c.iter().all(|&v| v == 0)
+        && waits == [0, 0]
+        && up_waits == [0, 0]
+        && pieces_order == [0, 0]
+        && transitive_cmp == 0
+        && staged_tracked == 0
+        && !any_tiers
+    {
         return;
     }
     let n = |v: u64| v as f64 / frames;
@@ -3633,6 +3722,15 @@ pub(crate) fn copy_line(frames: f64) {
         n(up_waits[0]),
         n(up_waits[1]),
     );
+    if pieces_order != [0, 0] || transitive_cmp > 0 || staged_tracked > 0 {
+        tracing::debug!(
+            "copy order per frame: pieces_ordered {:.1}, skipped_disjoint {:.1}, transitive_cmp_elided {:.1}, staged_dir_tracked {:.1}",
+            n(pieces_order[0]),
+            n(pieces_order[1]),
+            n(transitive_cmp),
+            n(staged_tracked),
+        );
+    }
     #[cfg(feature = "diagnostics")]
     if any_tiers {
         tracing::debug!(
@@ -8532,6 +8630,8 @@ fn create() -> windows::core::Result<Host> {
             copy_gfx_waited: std::sync::atomic::AtomicU64::new(0),
             copy_cmp_waited: std::sync::atomic::AtomicU64::new(0),
             copy_stream_waited: std::sync::atomic::AtomicU64::new(0),
+            order_cmp_sigs: Mutex::new(std::collections::VecDeque::new()),
+            copy_cmp_deps: Mutex::new(std::collections::VecDeque::new()),
             compute_tiles_waited: std::sync::atomic::AtomicU64::new(0),
             geo_tiles_copy_fence: std::sync::atomic::AtomicU64::new(0),
             stream_geo_tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -15770,18 +15870,64 @@ fn required_copy_fence_for_batches<T>(
     floor
 }
 
+#[inline]
+const fn clamp_queued_copy_targets(
+    copy_queued: u64,
+    stream_copy_queued: u64,
+    stream_copy_queue_enabled: bool,
+    max_copy_val: u64,
+    max_stream_val: u64,
+) -> (u64, u64) {
+    let value = if copy_queued < max_copy_val {
+        copy_queued
+    } else {
+        max_copy_val
+    };
+    let s_val = if stream_copy_queue_enabled {
+        if stream_copy_queued < max_stream_val {
+            stream_copy_queued
+        } else {
+            max_stream_val
+        }
+    } else {
+        0
+    };
+    (value, s_val)
+}
+
+#[inline]
+fn advance_transitive_compute_wait(
+    copy_wait_val: u64,
+    deps: &[(u64, u64)],
+    cur_waited_gfx: u64,
+) -> u64 {
+    let mut target = cur_waited_gfx;
+    for &(cv, cmp_val) in deps {
+        if cv <= copy_wait_val && cmp_val > target {
+            target = cmp_val;
+        }
+    }
+    target
+}
+
 /// Tracks trailing waited `COPY_FRAME` batches emitted during a single
-/// `Host::submit` so `behind_copies_up_to` can wait only on the highest prefix
+/// `Host::submit` (plus the exact `COPY_STREAM` fence floor needed by this
+/// submission) so `behind_copies_up_to` can wait only on the highest prefix
 /// actually referenced by this submission while leaving `Host::copy_waited`
-/// behind any skipped trailing batch for subsequent submissions.
+/// and `Host::stream_copy_waited` behind unrelated work.
 struct CopyFenceTracker {
     floor: u64,
+    stream_floor: u64,
     trailing: Vec<(u64, Vec<std::sync::Arc<crate::shadow::Shadow>>)>,
 }
 
 impl CopyFenceTracker {
     fn new(floor: u64) -> Self {
-        Self { floor, trailing: Vec::new() }
+        Self { floor, stream_floor: 0, trailing: Vec::new() }
+    }
+
+    fn with_stream_floor(floor: u64, stream_floor: u64) -> Self {
+        Self { floor, stream_floor, trailing: Vec::new() }
     }
 
     fn sync_floor(&mut self, current_queued: u64) {
@@ -15792,8 +15938,15 @@ impl CopyFenceTracker {
         }
     }
 
+    #[allow(dead_code)]
     fn reset(&mut self, current_queued: u64) {
         self.floor = self.floor.max(current_queued);
+        self.trailing.clear();
+    }
+
+    fn reset_with_stream(&mut self, current_queued: u64, current_stream_queued: u64) {
+        self.floor = self.floor.max(current_queued);
+        self.stream_floor = self.stream_floor.max(current_stream_queued);
         self.trailing.clear();
     }
 
@@ -15801,6 +15954,12 @@ impl CopyFenceTracker {
         if fence_val > self.floor {
             self.floor = fence_val;
             self.trailing.clear();
+        }
+    }
+
+    fn note_stream_required(&mut self, stream_fence_val: u64) {
+        if stream_fence_val > self.stream_floor {
+            self.stream_floor = stream_fence_val;
         }
     }
 
@@ -21624,7 +21783,8 @@ impl Host {
                             });
                         }
                         let needs_ahead = self.copy_batch_needs_ahead_barrier(&up, heap.as_ref(), !pieces_overwrite.is_empty());
-                        self.copy_send_refs_on(number, &copies, false, needs_ahead);
+                        let needs_order = self.copy_batch_needs_pieces_order(&up, !pieces_overwrite.is_empty());
+                        self.copy_send_refs_on(number, &copies, false, needs_ahead, needs_order);
                         drop(copies);
                         let copy_fence_val = self.signal_copies();
                         for send in &up {
@@ -21653,7 +21813,7 @@ impl Host {
                             });
                         }
                         // Fresh pieces only occupy newly settled/virgin units: never stall behind GRAPHICS!
-                        self.copy_send_refs_on(number, &piece_copies, true, false);
+                        self.copy_send_refs_on(number, &piece_copies, true, false, false);
                         drop(piece_copies);
                         self.signal_stream_copies();
                         if let (Some(ts0), Some(ts1)) = (ts0, ts1) {
@@ -21992,7 +22152,8 @@ impl Host {
                         }
                         let t_c = hitch_on.then(std::time::Instant::now);
                         let needs_ahead = self.copy_batch_needs_ahead_barrier(&up, heap.as_ref(), false);
-                        self.copy_send_refs_on(number, &copies, false, needs_ahead);
+                        let needs_order = self.copy_batch_needs_pieces_order(&up, false);
+                        self.copy_send_refs_on(number, &copies, false, needs_ahead, needs_order);
                         if let Some(t) = t_c {
                             _small_log.copy_us += t.elapsed().as_micros() as u64;
                         }
@@ -22025,7 +22186,7 @@ impl Host {
                             });
                         }
                         let t_c = hitch_on.then(std::time::Instant::now);
-                        self.copy_send_refs_on(number, &piece_copies, true, pieces_overwrite);
+                        self.copy_send_refs_on(number, &piece_copies, true, pieces_overwrite, pieces_overwrite);
                         if let Some(t) = t_c {
                             _small_log.copy_us += t.elapsed().as_micros() as u64;
                         }
@@ -22485,6 +22646,7 @@ impl Host {
         &self,
         runs: &[&HostList],
         number: u64,
+        tracker: &mut CopyFenceTracker,
     ) -> Vec<std::sync::Arc<crate::memory::StagedDirectory>> {
         let mut directories = Vec::new();
         if !crate::memory::staging_active() {
@@ -22512,6 +22674,15 @@ impl Host {
                 };
                 let ahead_waits = self.compute_copy_ahead_barrier(false, true);
                 let signal_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
+                tracker.note_required(signal_val);
+                let n = COPY_WAIT_STAGED_DIR_TRACKED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n.is_multiple_of(4096) {
+                    tracing::info!(
+                        copy_wait_staged_dir_tracked = n,
+                        signal_val,
+                        "host: staged_dirs copy fence tracked in CopyFenceTracker (Stage 0)"
+                    );
+                }
                 enqueue_copy_job(CopyJob::Batch {
                     use_stream: false,
                     signal_val,
@@ -22578,7 +22749,7 @@ impl Host {
     }
 
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
-        self.copy_send_refs_on(number, copies, false, true);
+        self.copy_send_refs_on(number, copies, false, true, true);
     }
 
     /// Clones `Host.queues[COMPUTE]` so `rt::buildq` can unify onto the single
@@ -22610,12 +22781,15 @@ impl Host {
             !pieces_fresh.is_empty(),
         ) {
             let wait_geo_copy_fence = self.geo_tiles_copy_fence.load(Ordering::Acquire);
-            self.emit_single_stream_pieces_batch(pieces_fresh, wait_tiles_fence, wait_geo_copy_fence);
+            let sv = self.emit_single_stream_pieces_batch(pieces_fresh, wait_tiles_fence, wait_geo_copy_fence);
+            tracker.note_stream_required(sv);
             Vec::new()
         } else {
             pieces_fresh
         };
         if !crate::queue::ahead::on() || !crate::queue::ahead::is_outstanding() {
+            let has_piece_overwrites = !pieces_overwrite.is_empty();
+            let needs_order = self.copy_batch_needs_pieces_order(&up, has_piece_overwrites);
             let mut pieces_all = pieces_fresh;
             pieces_all.extend(pieces_overwrite);
             if up.is_empty() && heap.is_none() && pieces_all.is_empty() {
@@ -22636,6 +22810,7 @@ impl Host {
                 [0; 2],
                 [0; 2],
                 true,
+                needs_order,
             );
             tracker.note_required(fv);
             return;
@@ -22743,12 +22918,14 @@ impl Host {
                     [0; 2],
                     [0; 2],
                     true,
+                    false,
                 );
                 tracker.note_required(fv);
             }
             return;
         }
         let last_idx = steps.len() - 1;
+        let ahead_has_piece_overwrites = !ahead_pieces.is_empty();
         let mut order_pending = true;
         for (idx, step) in steps.into_iter().enumerate() {
             let mut b_up = Vec::new();
@@ -22781,8 +22958,12 @@ impl Host {
             } else {
                 ([0; 2], step.waits)
             };
-            let need_order = order_pending && (!b_up.is_empty() || !b_pieces.is_empty());
-            if need_order {
+            let allow_order = order_pending && (!b_up.is_empty() || !b_pieces.is_empty());
+            let batch_needs_order =
+                self.copy_batch_needs_pieces_order(&b_up, step.ahead && ahead_has_piece_overwrites);
+            if allow_order
+                && should_signal_pieces_order(pieces_copy_ordered_mode(self.is_amd()), batch_needs_order)
+            {
                 order_pending = false;
             }
             #[cfg(feature = "diagnostics")]
@@ -22812,7 +22993,8 @@ impl Host {
                 b_split,
                 b_ahead_w,
                 b_reader_w,
-                need_order,
+                allow_order,
+                batch_needs_order,
             );
             if let Some(shadows) = tracked_shadows {
                 tracker.note_skippable(fv, shadows);
@@ -22831,7 +23013,7 @@ impl Host {
         let stream_fence_val = self.stream_copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
         crate::pieces::sent(&pieces);
         let ahead_waits = self.compute_copy_ahead_barrier(true, false);
-        let order_waits = self.signal_pieces_order();
+        let order_waits = self.signal_pieces_order_for(false);
         enqueue_copy_job(CopyJob::Batch {
             use_stream: true,
             signal_val: stream_fence_val,
@@ -22860,6 +23042,7 @@ impl Host {
         ahead_waits: [u64; 2],
         reader_waits: [u64; 2],
         allow_order: bool,
+        needs_order: bool,
     ) -> u64 {
         let copy_fence_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
         for send in &up {
@@ -22872,7 +23055,7 @@ impl Host {
             crate::pieces::sent(&pieces);
         }
         let order_waits = if allow_order && (!up.is_empty() || !pieces.is_empty()) {
-            self.signal_pieces_order()
+            self.signal_pieces_order_for(needs_order)
         } else {
             None
         };
@@ -22891,6 +23074,31 @@ impl Host {
             pieces_after_tiles,
         });
         copy_fence_val
+    }
+
+    /// Returns `true` when a copy batch contains either an in-place `filled()` piece
+    /// overwrite or an `OwnedSend` destination that is untracked, bindless-heap-resident,
+    /// or potentially still in flight on `GRAPHICS`/`COMPUTE`.
+    #[inline]
+    fn copy_batch_needs_pieces_order(
+        &self,
+        up: &[crate::shadow::OwnedSend],
+        has_piece_overwrites: bool,
+    ) -> bool {
+        if has_piece_overwrites {
+            return true;
+        }
+        if !up.is_empty() {
+            let done = finished();
+            let completed = ahead_completed();
+            if up
+                .iter()
+                .any(|s| !matches!(s.copy.inflight_read(done, completed), crate::shadow::InflightRead::None))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Per-ring-buffer / per-buffer generation check for `ahead::copy_barrier`
@@ -23076,7 +23284,14 @@ impl Host {
         reap_completed_copy_retirements();
     }
 
-    fn copy_send_refs_on(&self, number: u64, copies: &[CopyRef<'_>], stream: bool, needs_ahead_barrier: bool) {
+    fn copy_send_refs_on(
+        &self,
+        number: u64,
+        copies: &[CopyRef<'_>],
+        stream: bool,
+        needs_ahead_barrier: bool,
+        needs_pieces_order: bool,
+    ) {
         let _zone = larp_tracy::zone!("copy_send");
         if copies.is_empty() {
             return;
@@ -23098,7 +23313,7 @@ impl Host {
                 .collect();
             let has_non_heap = copies.iter().any(|c| !matches!(c.class, CopyClass::Heap));
             let order_waits = if has_non_heap {
-                self.signal_pieces_order()
+                self.signal_pieces_order_for(needs_pieces_order)
             } else {
                 None
             };
@@ -23126,7 +23341,7 @@ impl Host {
         }
         let target_queue = if use_stream { &self.stream_copy_queue } else { &self.copy_queue };
         if copies.iter().any(|c| !matches!(c.class, CopyClass::Heap)) {
-            self.copies_behind_queues_on(target_queue);
+            self.copies_behind_queues_on(target_queue, needs_pieces_order);
         }
         let unsignalled = if use_stream { &STREAM_COPIES_UNSIGNALLED } else { &COPIES_UNSIGNALLED };
         // `LARP_FRAME_AHEAD=1`: after an early frame-end release whose card work may
@@ -23503,10 +23718,10 @@ impl Host {
     }
 
     fn behind_copies(&self, queue: usize) {
-        let _ = self.behind_copies_up_to(queue, u64::MAX);
+        let _ = self.behind_copies_up_to(queue, u64::MAX, u64::MAX);
     }
 
-    fn behind_copies_up_to(&self, queue: usize, max_copy_val: u64) -> bool {
+    fn behind_copies_up_to(&self, queue: usize, max_copy_val: u64, max_stream_val: u64) -> bool {
         let mut ahead_waited = false;
         if crate::queue::ahead::on() {
             let completed = ahead_completed();
@@ -23524,12 +23739,13 @@ impl Host {
         let mut waited_stream = false;
         let debug_waits = d3d12_debug();
         if async_copy_submit_on() {
-            let value = self.copy_queued.load(Ordering::Acquire).min(max_copy_val);
-            let s_val = if stream_copy_queue_on() {
-                self.stream_copy_queued.load(Ordering::Acquire)
-            } else {
-                0
-            };
+            let (value, s_val) = clamp_queued_copy_targets(
+                self.copy_queued.load(Ordering::Acquire),
+                self.stream_copy_queued.load(Ordering::Acquire),
+                stream_copy_queue_on(),
+                max_copy_val,
+                max_stream_val,
+            );
             let need_copy = value > self.copy_waited[queue].load(Ordering::Relaxed);
             let need_stream = s_val > self.stream_copy_waited[queue].load(Ordering::Relaxed);
             if need_copy || need_stream {
@@ -23572,6 +23788,9 @@ impl Host {
                 && value >= SLAB_ZEROS_FENCE.load(Ordering::Acquire)
             {
                 SLAB_ZEROS_UNWAITED.store(false, Ordering::Relaxed);
+            }
+            if !debug_waits && queue == crate::queues::GRAPHICS && value > 0 {
+                self.apply_transitive_compute_wait(value);
             }
         } else {
             self.signal_copies();
@@ -23818,11 +24037,11 @@ impl Host {
     /// so far go out first here, which holds those of every copy taken (a
     /// piece takes its chunks before its bytes are queued), and the copy
     /// queue goes behind them ([`Host::copies_behind_tiles`]).
-    fn pieces_send(&self, number: u64) {
+    fn pieces_send(&self, number: u64) -> u64 {
         let _zone = larp_tracy::zone!("pieces_send");
         let (copies, pieces_overwrite) = crate::pieces::take_with_overwrite();
         if copies.is_empty() {
-            return;
+            return 0;
         }
         crate::sparse::send(self);
         if async_copy_submit_on() {
@@ -23833,13 +24052,16 @@ impl Host {
                 !pieces_overwrite,
             ) {
                 let wait_geo_copy_fence = self.geo_tiles_copy_fence.load(Ordering::Acquire);
-                self.emit_single_stream_pieces_batch(copies, wait_tiles_fence, wait_geo_copy_fence);
-                return;
+                return self.emit_single_stream_pieces_batch(
+                    copies,
+                    wait_tiles_fence,
+                    wait_geo_copy_fence,
+                );
             }
             crate::pieces::sent(&copies);
             let ahead_waits = self.compute_copy_ahead_barrier(false, pieces_overwrite);
             let copy_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
-            let order_waits = self.signal_pieces_order();
+            let order_waits = self.signal_pieces_order_for(pieces_overwrite);
             enqueue_copy_job(CopyJob::Batch {
                 use_stream: false,
                 signal_val: copy_val,
@@ -23854,7 +24076,7 @@ impl Host {
                 staged_dir: None,
                 pieces_after_tiles: false,
             });
-            return;
+            return 0;
         }
         if stream_copy_queue_on() {
             let refs: Vec<CopyRef<'_>> = copies
@@ -23868,7 +24090,7 @@ impl Host {
                     len: c.len,
                 })
                 .collect();
-            self.copy_send_refs_on(number, &refs, true, pieces_overwrite);
+            self.copy_send_refs_on(number, &refs, true, pieces_overwrite, pieces_overwrite);
             self.signal_stream_copies();
         } else {
             self.copies_behind_tiles();
@@ -23887,6 +24109,7 @@ impl Host {
                 retire(c.to);
             }
         }
+        0
     }
 
     /// Ahead of submission `number`'s lists: what waits in
@@ -28110,9 +28333,10 @@ impl Host {
     }
 
     /// Executes `lists` on host queue `queue`. Under `LARP_COMPUTE_QUEUE=compute`,
-    /// fast-paths homogeneous `COMPUTE` slices directly into `ExecuteCommandLists`
-    /// with zero `Vec` allocation or COM `AddRef`/`Release`, and splits mixed
-    /// compute + layer-direct runs across `COMPUTE` and `GRAPHICS` preserving order.
+    /// fast-paths homogeneous slices directly into `ExecuteCommandLists` with zero
+    /// `Vec` allocation or COM `AddRef`/`Release`, and symmetrically splits mixed
+    /// `DIRECT` + `COMPUTE` runs across `GRAPHICS` and `COMPUTE` preserving order
+    /// (so mistyped lists are never silently dropped by `LARP_LIST_TYPE_GUARD`).
     fn execute_split(
         &self,
         submitted: &mut [u64; 2],
@@ -28125,7 +28349,7 @@ impl Host {
             return Ok(());
         }
         use crate::queues::{COMPUTE, GRAPHICS};
-        if queue != COMPUTE || !crate::queues::compute_queue() {
+        if !crate::queues::compute_queue() || (queue != COMPUTE && queue != GRAPHICS) {
             self.exec_leaving(queue, lists);
             return Ok(());
         }
@@ -28133,8 +28357,14 @@ impl Host {
         let is_compute = |l: &Option<ID3D12CommandList>| {
             l.as_ref().is_some_and(|l| unsafe { l.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE)
         };
-        // Fast path (~99% of COMPUTE calls): homogeneous `COMPUTE` slice with no `None`s.
-        if lists.iter().all(is_compute) {
+        if queue == GRAPHICS {
+            // Fast path (~99.9% of GRAPHICS calls): homogeneous `DIRECT` slice with zero `COMPUTE` lists.
+            if !lists.iter().any(is_compute) {
+                self.exec_leaving(GRAPHICS, lists);
+                return Ok(());
+            }
+        } else if lists.iter().all(is_compute) {
+            // Fast path (~99% of COMPUTE calls): homogeneous `COMPUTE` slice with no `None`s.
             self.exec_leaving(COMPUTE, lists);
             return Ok(());
         }
@@ -28151,11 +28381,13 @@ impl Host {
         let mut start = 0;
         let mut last: Option<usize> = None;
         let mut touched_graphics = false;
+        let mut touched_compute = false;
+        let mut _gfx_to_cmp_order = None;
         while start < lists.len() {
             let on_compute = is_compute(&lists[start]);
             let end = start + lists[start..].iter().take_while(|l| is_compute(l) == on_compute).count();
             let to = if on_compute { COMPUTE } else { GRAPHICS };
-            if to == GRAPHICS {
+            if queue == COMPUTE && to == GRAPHICS {
                 if !touched_graphics {
                     // `Host::submit` only placed copy/upload/rt_tiles waits on `COMPUTE`;
                     // a `DIRECT` list split onto `GRAPHICS` must also wait on them directly.
@@ -28169,10 +28401,32 @@ impl Host {
                     crate::rt::buildq::wait_queue(GRAPHICS, &self.queues[GRAPHICS]);
                 }
                 touched_graphics = true;
+            } else if queue == GRAPHICS && to == COMPUTE {
+                if !touched_compute {
+                    // `Host::submit` only placed copy/upload/rt_tiles/fetch waits on `GRAPHICS`;
+                    // a `COMPUTE` list split onto `COMPUTE` must also wait on them directly.
+                    _gfx_to_cmp_order = Some(QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+                    self.behind_fetch();
+                    self.behind_copies(COMPUTE);
+                    self.behind_upload(COMPUTE);
+                    let _ = self.behind_rt_tiles(COMPUTE);
+                    if d3d12_debug() {
+                        let tiles = self.tiles_sent.load(Ordering::Acquire);
+                        if tiles > self.compute_tiles_waited.load(Ordering::Relaxed) {
+                            self.compute_tiles_waited.store(tiles, Ordering::Relaxed);
+                            self.queue_op(COMPUTE);
+                            // SAFETY: `tiles` was already signalled on GRAPHICS via `geometry_tiles_sent`.
+                            if let Err(e) = unsafe { queue_wait(&self.queues[COMPUTE], &self.tiles_fence, tiles) } {
+                                fail(format_args!("the compute queue could not wait for tile mappings ({e})"));
+                            }
+                        }
+                    }
+                }
+                touched_compute = true;
             }
             match last {
                 Some(from) if from != to => behind(submitted, to, from, true)?,
-                None if to == GRAPHICS => behind(submitted, GRAPHICS, COMPUTE, false)?,
+                None if to != queue => behind(submitted, to, queue, false)?,
                 _ => {}
             }
             let slice = &lists[start..end];
@@ -28187,8 +28441,10 @@ impl Host {
             last = Some(to);
             start = end;
         }
-        if last == Some(GRAPHICS) {
-            behind(submitted, COMPUTE, GRAPHICS, true)?;
+        if let Some(final_q) = last
+            && final_q != queue
+        {
+            behind(submitted, queue, final_q, true)?;
         }
         if touched_graphics {
             let gfx_sig = self.signalled[GRAPHICS].load(Ordering::Acquire);
@@ -30541,7 +30797,10 @@ impl Host {
         // queue immediately so PCIe transfers overlap with submission preparation.
         // Skip for `present_copy` (`own`) and empty no-GPU-work submissions so
         // they never fire redundant `ExecuteCommandLists` into a congested WDDM queue.
-        let mut copy_tracker = CopyFenceTracker::new(self.copy_queued.load(Ordering::Acquire));
+        let mut copy_tracker = CopyFenceTracker::with_stream_floor(
+            self.copy_queued.load(Ordering::Acquire),
+            self.stream_copy_queued.load(Ordering::Acquire),
+        );
         let mut slab_zeros_fence: u64 = 0;
         let mut dropped_submitted_after_kick = false;
         let early_readbacks = if crate::perf_flags::opt_copy_batch()
@@ -30811,7 +31070,7 @@ impl Host {
                 if let Some(all_se) = vb_side_effects.as_deref_mut() {
                     let cmds = std::mem::take(&mut all_se[next_vb]);
                     if !cmds.is_empty() {
-                        prelude.push(PreludeWork::VirtSideEffects(cmds));
+                        queue_virt_side_effects(prelude, cmds);
                     }
                 }
                 resolved.group_slot.store((ends.len() as u64).saturating_add(1), Ordering::Relaxed);
@@ -31193,7 +31452,7 @@ impl Host {
             if let Some(all_se) = vb_side_effects.as_deref_mut() {
                 let cmds = std::mem::take(&mut all_se[next_vb]);
                 if !cmds.is_empty() {
-                    prelude.push(PreludeWork::VirtSideEffects(cmds));
+                    queue_virt_side_effects(prelude, cmds);
                 }
             }
             resolved.group_slot.store((ends.len() as u64).saturating_add(1), Ordering::Relaxed);
@@ -31334,7 +31593,10 @@ impl Host {
         }
         let mut submitted = submitted_guard.expect("submitted lock held");
         if dropped_submitted_after_kick {
-            copy_tracker.reset(self.copy_queued.load(Ordering::Acquire));
+            copy_tracker.reset_with_stream(
+                self.copy_queued.load(Ordering::Acquire),
+                self.stream_copy_queued.load(Ordering::Acquire),
+            );
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission (merged into `small_and_heap_send` when copy batching is ON).
@@ -31346,7 +31608,10 @@ impl Host {
                 slab_zeros_fence = slab_zeros_fence.max(fence);
             }
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
-            self.pieces_send(this_submission);
+            let sv = self.pieces_send(this_submission);
+            if sv > 0 {
+                copy_tracker.note_stream_required(sv);
+            }
         }
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
@@ -31756,7 +32021,7 @@ impl Host {
         {
             crate::barriers::graph::record_async_saved_wait();
         }
-        let staged_directories = self.stage_memory_directories(runs, this_submission);
+        let staged_directories = self.stage_memory_directories(runs, this_submission, &mut copy_tracker);
         let (any_rt_write_flag, any_rt_read_flag, any_rt_boundary_flag) =
             runs.iter().fold((false, false, false), |(w, r, b), run| {
                 (
@@ -31773,16 +32038,11 @@ impl Host {
         );
         let has_rt_work = has_rt_write || has_rt_read;
         if late {
-            let any_staged_dirs = runs.iter().any(|r| r.has_staged_dirs.load(Ordering::Relaxed));
-            // Keep `copy_wait_limit = u64::MAX` whenever `any_staged_dirs` is true:
-            // `stage_memory_directories` enqueues `staged_dir` DMA without calling
-            // `copy_tracker.note_required(signal_val)`, and `trailing` batches do
-            // not track `StagedDirectory::buffer` indirect address-table reads.
+            let stream_copy_wait_limit = copy_tracker.stream_floor;
             let copy_wait_limit = if async_copy_submit_on()
                 && !own
                 && !has_rt_work
                 && !copy_tracker.trailing.is_empty()
-                && !any_staged_dirs
             {
                 let now_q = self.copy_queued.load(Ordering::Acquire);
                 copy_tracker.sync_floor(now_q);
@@ -31821,15 +32081,6 @@ impl Host {
                     req
                 }
             } else {
-                if any_staged_dirs && !copy_tracker.trailing.is_empty() {
-                    let n = COPY_WAIT_STAGED_DIR_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n == 1 || n.is_multiple_of(1024) {
-                        tracing::info!(
-                            copy_wait_staged_dir_full = n,
-                            "host: copy_wait_limit kept u64::MAX for staged_dirs safety (Stage 0)"
-                        );
-                    }
-                }
                 u64::MAX
             };
             crate::submitzones::to(crate::submitzones::Place::Execute);
@@ -31867,7 +32118,7 @@ impl Host {
                     slab_zeros_fence,
                     self.geo_tiles_copy_fence.load(Ordering::Acquire),
                 );
-                let _ = self.behind_copies_up_to(queue, copy_wait_limit);
+                let _ = self.behind_copies_up_to(queue, copy_wait_limit, stream_copy_wait_limit);
                 let _ = self.behind_upload(queue);
                 let rt_tiles_wait = if has_rt_work {
                     self.behind_rt_tiles(queue)
@@ -31922,6 +32173,7 @@ impl Host {
                         setup,
                         split_sends_fence,
                         copy_wait_limit,
+                        stream_copy_wait_limit,
                         has_card_check,
                     );
                     if let Ok((_, _, last_cmp_sig)) = &out
@@ -44681,11 +44933,101 @@ impl Host {
         })
     }
 
-    /// Signals dedicated per-host-queue fences when [`pieces_copy_ordered_enabled`]
-    /// is active (default ON on AMD for D3D12 error 1047 / RDNA 3/4, OFF on NVIDIA/Intel
+    fn record_order_cmp_sig(&self, order_cmp_val: u64, cmp_sig: u64) {
+        if order_cmp_val == 0 || cmp_sig == 0 {
+            return;
+        }
+        let mut q = self.order_cmp_sigs.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() >= 64 {
+            q.pop_front();
+        }
+        q.push_back((order_cmp_val, cmp_sig));
+    }
+
+    fn take_order_cmp_sig(&self, order_cmp_val: u64) -> u64 {
+        if order_cmp_val == 0 {
+            return 0;
+        }
+        let mut q = self.order_cmp_sigs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = q.iter().position(|&(k, _)| k == order_cmp_val) {
+            q.remove(pos).map_or(0, |(_, v)| v)
+        } else {
+            0
+        }
+    }
+
+    fn record_copy_compute_dep(&self, copy_val: u64, cmp_val: u64) {
+        if copy_val == 0 || cmp_val == 0 {
+            return;
+        }
+        let mut q = self.copy_cmp_deps.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(last) = q.back_mut()
+            && last.0 == copy_val
+        {
+            last.1 = last.1.max(cmp_val);
+            return;
+        }
+        if q.back().is_none_or(|&(c, _)| c < copy_val) {
+            q.push_back((copy_val, cmp_val));
+        } else if let Some(pos) = q.iter().position(|&(c, _)| c >= copy_val) {
+            if q[pos].0 == copy_val {
+                q[pos].1 = q[pos].1.max(cmp_val);
+            } else {
+                q.insert(pos, (copy_val, cmp_val));
+            }
+        }
+        while q.len() > 64 {
+            q.pop_front();
+        }
+    }
+
+    fn apply_transitive_compute_wait(&self, copy_wait_val: u64) {
+        let transitive_cmp = {
+            let q = self.copy_cmp_deps.lock().unwrap_or_else(|e| e.into_inner());
+            if q.is_empty() {
+                return;
+            }
+            let (front, back) = q.as_slices();
+            let a = advance_transitive_compute_wait(copy_wait_val, front, 0);
+            advance_transitive_compute_wait(copy_wait_val, back, a)
+        };
+        if transitive_cmp == 0 {
+            return;
+        }
+        let graphics = crate::queues::GRAPHICS;
+        let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
+        if transitive_cmp > waited[graphics] {
+            waited[graphics] = transitive_cmp;
+            self.waited_atomic[graphics].store(transitive_cmp, Ordering::Release);
+            drop(waited);
+            let n = COPY_TRANSITIVE_CMP_ELIDED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n.is_multiple_of(4096) {
+                tracing::info!(
+                    transitive_cmp_elided = n,
+                    copy_wait_val,
+                    transitive_cmp,
+                    "copy queue: elided redundant GRAPHICS -> COMPUTE wait transitively (Stage 0)"
+                );
+            }
+        }
+    }
+
+    /// Signals dedicated per-host-queue fences when [`pieces_copy_ordered_mode`]
+    /// requires ordering for this batch (default `InflightOnly` on AMD without ReBAR
+    /// for D3D12 error 1047 / RDNA 3/4, `Off` on NVIDIA/Intel or AMD `heapfeed::is_direct()`
     /// so async copy overlap stays untouched).
-    fn signal_pieces_order(&self) -> Option<([ID3D12Fence; 2], [u64; 2])> {
-        if !pieces_copy_ordered_enabled(self.is_amd()) {
+    fn signal_pieces_order_for(&self, needs_order: bool) -> Option<([ID3D12Fence; 2], [u64; 2])> {
+        let mode = pieces_copy_ordered_mode(self.is_amd());
+        if !should_signal_pieces_order(mode, needs_order) {
+            if matches!(mode, PiecesCopyOrderMode::InflightOnly) {
+                let n = PIECES_ORDER_STATS[1].fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n.is_multiple_of(4096) {
+                    tracing::info!(
+                        pieces_order_skipped_disjoint = n,
+                        "copy queue: skipped pieces_order ping-pong for fresh/disjoint batch (Stage 0)"
+                    );
+                }
+            }
             return None;
         }
         static STATE: Mutex<Option<([ID3D12Fence; 2], [u64; 2])>> = Mutex::new(None);
@@ -44715,9 +45057,13 @@ impl Host {
             }
         }
         let (fences, values) = state.as_mut()?;
+        let mut cmp_sig_snapshot = 0u64;
         for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
             values[queue] += 1;
             let (fence, value) = (&fences[queue], values[queue]);
+            if queue == crate::queues::COMPUTE {
+                cmp_sig_snapshot = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
+            }
             self.queue_op(queue);
             // SAFETY: our queues and dedicated fence signalled before any copy-queue Wait.
             unsafe {
@@ -44735,11 +45081,25 @@ impl Host {
                 }
             }
         }
-        Some(([fences[0].clone(), fences[1].clone()], *values))
+        let out_fences = [fences[0].clone(), fences[1].clone()];
+        let out_values = *values;
+        drop(state);
+        if async_copy_submit_on() && cmp_sig_snapshot > 0 {
+            self.record_order_cmp_sig(out_values[crate::queues::COMPUTE], cmp_sig_snapshot);
+        }
+        let n = PIECES_ORDER_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n.is_multiple_of(4096) {
+            tracing::info!(
+                pieces_order_emitted = n,
+                mode = ?mode,
+                "copy queue: emitted pieces_order fences for overwrite/in-flight batch (Stage 0)"
+            );
+        }
+        Some((out_fences, out_values))
     }
 
-    fn copies_behind_queues_on(&self, target_queue: &ID3D12CommandQueue) {
-        let Some((fences, values)) = self.signal_pieces_order() else {
+    fn copies_behind_queues_on(&self, target_queue: &ID3D12CommandQueue, needs_order: bool) {
+        let Some((fences, values)) = self.signal_pieces_order_for(needs_order) else {
             return;
         };
         for (fence, value) in fences.iter().zip(values) {
@@ -47441,6 +47801,9 @@ impl Host {
                 let entries = r.entries.lock();
                 for (held, sub, layout, s_after) in entries.iter() {
                     let raw = held.texture.as_raw();
+                    shadow_spans
+                        .entry(raw as usize)
+                        .or_insert_with(|| crate::barriers::discard_zero::fast_resource_backing_span(held));
                     sync_after |= *s_after;
                     let discard = *layout == crate::barriers::LAYOUT_UNDEFINED;
                     has_discard |= discard;
@@ -47452,6 +47815,9 @@ impl Host {
                 let named = r.named.lock();
                 for entry in named.values() {
                     let raw = entry._copy.texture.as_raw();
+                    shadow_spans.entry(raw as usize).or_insert_with(|| {
+                        crate::barriers::discard_zero::fast_resource_backing_span(&entry._copy)
+                    });
                     textures.push((raw, crate::barriers::WHOLE, !entry.write, false));
                 }
             }
@@ -47511,13 +47877,11 @@ impl Host {
                         }
                     }
                     if has_buf_card_reads {
-                        for &(shadow_ptr, from, end) in d.card_reads.iter() {
-                            buffers.push(RunBufferAccessSnap {
-                                raw: shadow_ptr as *mut core::ffi::c_void,
-                                offset: from as u64,
-                                size: end.saturating_sub(from) as u64,
-                                readonly: true,
-                            });
+                        // `d.card_reads` stores `(shadow_ref_ptr, guest_from, guest_end)` —
+                        // resolve via `va_lookups` -> `existing_copies_with` + `record_shadow_span`
+                        // (or bounded `TITLE_VA_NS`) instead of passing `&Shadow` as a raw D3D12 pointer.
+                        for &(_shadow_ptr, from, end) in d.card_reads.iter() {
+                            va_lookups.push((from, end.saturating_sub(from), true));
                         }
                     }
                 }
@@ -47623,7 +47987,6 @@ impl Host {
             lists.push(Some(p));
         }
         crate::cardzones::layers_before(i, queue);
-        let has_rt = rt_boundary.is_some();
         if let Some(b) = rt_boundary {
             rt_at.push((lists.len(), b));
         }
@@ -47682,6 +48045,7 @@ impl Host {
         setup: bool,
         split_sends_fence: u64,
         copy_wait_limit: u64,
+        stream_copy_wait_limit: u64,
         has_card_check: bool,
     ) -> windows::core::Result<(Vec<u64>, u64, u64)> {
         use crate::queues::{COMPUTE, GRAPHICS};
@@ -47764,7 +48128,7 @@ impl Host {
                     }
                     if !prepared_compute_deps {
                         self.behind_fetch();
-                        let _ = self.behind_copies_up_to(COMPUTE, copy_wait_limit);
+                        let _ = self.behind_copies_up_to(COMPUTE, copy_wait_limit, stream_copy_wait_limit);
                         let _ = self.behind_upload(COMPUTE);
                         if d3d12_debug() {
                             let tiles = self.tiles_sent.load(Ordering::Acquire);
@@ -48127,9 +48491,96 @@ static COALESCE_STATS: [std::sync::atomic::AtomicU64; 3] = [
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
 ];
+/// Stage 0 counter: `PreludeCmd::Barriers` entries folded out of
+/// `VirtSideEffects` into `TitleBarriers` so interleaved `tb`/`vse` fuse.
+static PRELUDE_VSE_BARRIERS_FOLDED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Appends `VirtSideEffects` commands onto `work`, folding pure-barrier payloads
+/// plus leading/trailing `PreludeCmd::Barriers` entries into `TitleBarriers`
+/// while preserving strict execution order relative to every non-barrier cmd
+/// (`ClearRt`, `DiscardRes`, `CopyZero`, `TwinCopy`, `TwinUavs`, `TwinAliases`).
+/// Interior barriers remain inside `VirtSideEffects` to avoid splitting a single
+/// item into extra `cardzones` scopes. Leading barriers directly after an
+/// existing `VirtSideEffects` stay attached so `[VSE, VSE([B, non])] -> [VSE]`.
+fn queue_virt_side_effects<T>(
+    work: &mut Vec<PreludeWork<T>>,
+    mut cmds: Vec<crate::barriers::PreludeCmd>,
+) -> usize {
+    if cmds.is_empty() {
+        return 0;
+    }
+    let Some(lead_end) = cmds
+        .iter()
+        .position(|c| !matches!(c, crate::barriers::PreludeCmd::Barriers(_)))
+    else {
+        let mut folded = 0usize;
+        for cmd in cmds {
+            if let crate::barriers::PreludeCmd::Barriers(batches) = cmd {
+                queue_barriers(work, batches);
+                folded += 1;
+            }
+        }
+        if folded > 0 {
+            let total =
+                PRELUDE_VSE_BARRIERS_FOLDED.fetch_add(folded as u64, Ordering::Relaxed)
+                    + folded as u64;
+            if total == folded as u64 || (total / 4096) != ((total - folded as u64) / 4096) {
+                tracing::info!(
+                    prelude_vse_barriers_folded = total,
+                    "prelude: folded VSE barrier cmds into TitleBarriers (Stage 0)"
+                );
+            }
+        }
+        return folded;
+    };
+    let last_non_barrier = cmds
+        .iter()
+        .rposition(|c| !matches!(c, crate::barriers::PreludeCmd::Barriers(_)))
+        .expect("lead_end matched a non-barrier cmd");
+    let trail = cmds.split_off(last_non_barrier + 1);
+    let mut folded = 0usize;
+    let keep_lead_in_vse =
+        lead_end > 0 && matches!(work.last(), Some(PreludeWork::VirtSideEffects(_)));
+    let mut middle = if lead_end > 0 && !keep_lead_in_vse {
+        for cmd in cmds.drain(..lead_end) {
+            if let crate::barriers::PreludeCmd::Barriers(batches) = cmd {
+                queue_barriers(work, batches);
+                folded += 1;
+            }
+        }
+        cmds
+    } else {
+        cmds
+    };
+    if let Some(PreludeWork::VirtSideEffects(queued)) = work.last_mut() {
+        queued.append(&mut middle);
+    } else {
+        work.push(PreludeWork::VirtSideEffects(middle));
+    }
+    for cmd in trail {
+        if let crate::barriers::PreludeCmd::Barriers(batches) = cmd {
+            queue_barriers(work, batches);
+            folded += 1;
+        }
+    }
+    if folded > 0 {
+        let total =
+            PRELUDE_VSE_BARRIERS_FOLDED.fetch_add(folded as u64, Ordering::Relaxed)
+                + folded as u64;
+        if total == folded as u64 || (total / 4096) != ((total - folded as u64) / 4096) {
+            tracing::info!(
+                prelude_vse_barriers_folded = total,
+                "prelude: folded VSE barrier cmds into TitleBarriers (Stage 0)"
+            );
+        }
+    }
+    folded
+}
 
 /// Appends `src` prelude work items onto `dst`, fusing adjacent `TitleBarriers`,
-/// `Fills`, and `MdeiGather` items and eliding redundant `Sync` after a full wait.
+/// `Fills`, `MdeiGather`, and pure/leading/trailing `VirtSideEffects` barriers
+/// while eliding redundant `Sync` after a full wait.
 fn merge_prelude_work<T>(dst: &mut Vec<PreludeWork<T>>, mut src: Vec<PreludeWork<T>>) -> Vec<PreludeWork<T>> {
     for item in src.drain(..) {
         match item {
@@ -48158,14 +48609,8 @@ fn merge_prelude_work<T>(dst: &mut Vec<PreludeWork<T>>, mut src: Vec<PreludeWork
                 }
             }
             PreludeWork::TitleBarriers(batches) => queue_barriers(dst, batches),
-            PreludeWork::VirtSideEffects(mut cmds) => {
-                if !cmds.is_empty() {
-                    if let Some(PreludeWork::VirtSideEffects(queued)) = dst.last_mut() {
-                        queued.append(&mut cmds);
-                    } else {
-                        dst.push(PreludeWork::VirtSideEffects(cmds));
-                    }
-                }
+            PreludeWork::VirtSideEffects(cmds) => {
+                let _ = queue_virt_side_effects(dst, cmds);
             }
             PreludeWork::MdeiGather(mut batches) => {
                 if !batches.is_empty() {
@@ -48291,7 +48736,12 @@ fn can_coalesce_trailing_prelude_into_pending(
 
 #[cfg(test)]
 mod prelude_coalesce_tests {
-    use super::{can_coalesce_trailing_prelude_into_pending, count_prelude_kinds, merge_prelude_work, PreludeWork};
+    use super::{
+        advance_transitive_compute_wait, can_coalesce_trailing_prelude_into_pending,
+        clamp_queued_copy_targets, count_prelude_kinds, merge_prelude_work,
+        resolve_pieces_copy_order_mode, should_signal_pieces_order, CopyFenceTracker,
+        PiecesCopyOrderMode, PreludeWork,
+    };
 
     #[test]
     fn trailing_prelude_coalesce_gate_enforces_adjacency_and_cuts() {
@@ -48311,6 +48761,148 @@ mod prelude_coalesce_tests {
         count_prelude_kinds(&dst, &mut counts);
         assert_eq!(counts, [1, 1, 0, 0, 0, 0, 0]);
         assert!(matches!(dst.as_slice(), [PreludeWork::Fills(v), PreludeWork::Sync] if v == &[1, 2]));
+    }
+
+    #[test]
+    fn pieces_copy_order_mode_skips_rested_disjoint_and_keeps_overrides() {
+        // Default: AMD without direct ReBAR heapfeed uses InflightOnly.
+        let amd_norebar = resolve_pieces_copy_order_mode(true, false, None, false);
+        assert_eq!(amd_norebar, PiecesCopyOrderMode::InflightOnly);
+        assert!(!should_signal_pieces_order(amd_norebar, false));
+        assert!(should_signal_pieces_order(amd_norebar, true));
+
+        // AMD with direct ReBAR heapfeed and non-AMD default Off.
+        let amd_rebar = resolve_pieces_copy_order_mode(true, true, None, false);
+        assert_eq!(amd_rebar, PiecesCopyOrderMode::Off);
+        assert!(!should_signal_pieces_order(amd_rebar, true));
+        assert_eq!(resolve_pieces_copy_order_mode(false, false, None, false), PiecesCopyOrderMode::Off);
+
+        // Explicit overrides stay intact.
+        let forced = resolve_pieces_copy_order_mode(false, true, Some("1"), false);
+        assert_eq!(forced, PiecesCopyOrderMode::ForceAll);
+        assert!(should_signal_pieces_order(forced, false));
+        assert!(should_signal_pieces_order(forced, true));
+        assert_eq!(resolve_pieces_copy_order_mode(true, false, Some("0"), false), PiecesCopyOrderMode::Off);
+        assert_eq!(resolve_pieces_copy_order_mode(true, false, None, true), PiecesCopyOrderMode::Off);
+    }
+
+    #[test]
+    fn stream_copy_clamping_and_staged_dir_tracker_update() {
+        assert_eq!(clamp_queued_copy_targets(15, 9, true, 12, 7), (12, 7));
+        assert_eq!(clamp_queued_copy_targets(15, 9, false, 12, 7), (12, 0));
+        assert_eq!(clamp_queued_copy_targets(5, 3, true, 12, 7), (5, 3));
+        assert_eq!(clamp_queued_copy_targets(15, 9, true, u64::MAX, u64::MAX), (15, 9));
+
+        let mut tracker = CopyFenceTracker::with_stream_floor(10, 4);
+        tracker.note_skippable(11, Vec::<std::sync::Arc<crate::shadow::Shadow>>::new());
+        tracker.note_skippable(12, Vec::new());
+        assert_eq!(tracker.trailing.len(), 2);
+        // `stage_memory_directories` calling `note_required(13)` advances floor and clears trailing.
+        tracker.note_required(13);
+        assert_eq!(tracker.floor, 13);
+        assert!(tracker.trailing.is_empty());
+        // `stream_floor` advances independently of `copy_queued`.
+        tracker.note_stream_required(2);
+        assert_eq!(tracker.stream_floor, 4);
+        tracker.note_stream_required(6);
+        assert_eq!(tracker.stream_floor, 6);
+        tracker.reset_with_stream(12, 9);
+        assert_eq!(tracker.floor, 13);
+        assert_eq!(tracker.stream_floor, 9);
+    }
+
+    #[test]
+    fn transitive_compute_wait_advances_only_for_ordered_copy_fences() {
+        let deps = [(10, 5), (12, 9), (15, 14)];
+        assert_eq!(advance_transitive_compute_wait(9, &deps, 2), 2);
+        assert_eq!(advance_transitive_compute_wait(10, &deps, 2), 5);
+        assert_eq!(advance_transitive_compute_wait(14, &deps, 6), 9);
+        assert_eq!(advance_transitive_compute_wait(15, &deps, 20), 20);
+        assert_eq!(advance_transitive_compute_wait(100, &[], 3), 3);
+    }
+
+    #[test]
+    fn merge_prelude_work_folds_vse_barriers_preserving_strict_order() {
+        use crate::barriers::{Batch, Global, PreludeCmd, ACCESS_COMMON, FULL, SYNC_ALL};
+        let partial = || {
+            Batch::new(
+                &[Global { sync: [SYNC_ALL, 0], access: [ACCESS_COMMON, ACCESS_COMMON] }],
+                &[],
+                &[],
+            )
+        };
+        let full = || Batch::new(&[FULL], &[], &[]);
+        let non_a = || PreludeCmd::TwinUavs(Vec::new());
+        let non_b = || PreludeCmd::TwinAliases(Vec::new());
+
+        // Pure-barrier VSE between two TitleBarriers collapses into one TitleBarriers
+        // and deduplicates consecutive FULL barriers.
+        let mut dst: Vec<PreludeWork<u32>> = vec![PreludeWork::TitleBarriers(vec![full()])];
+        merge_prelude_work(
+            &mut dst,
+            vec![
+                PreludeWork::VirtSideEffects(vec![PreludeCmd::Barriers(vec![full(), partial()])]),
+                PreludeWork::TitleBarriers(vec![partial()]),
+            ],
+        );
+        assert_eq!(dst.len(), 1);
+        match &dst[0] {
+            PreludeWork::TitleBarriers(batches) => {
+                assert_eq!(batches.len(), 3);
+                assert!(batches[0].full());
+                assert!(!batches[1].full());
+                assert!(!batches[2].full());
+            }
+            _ => panic!("expected single fused TitleBarriers"),
+        }
+
+        // Mixed VSE folds leading and trailing barriers into adjacent TitleBarriers
+        // while keeping non-barrier command order exact.
+        let mut mixed: Vec<PreludeWork<u32>> = vec![PreludeWork::TitleBarriers(vec![partial()])];
+        merge_prelude_work(
+            &mut mixed,
+            vec![
+                PreludeWork::VirtSideEffects(vec![
+                    PreludeCmd::Barriers(vec![partial()]),
+                    non_a(),
+                    PreludeCmd::Barriers(vec![full()]),
+                ]),
+                PreludeWork::TitleBarriers(vec![full(), partial()]),
+            ],
+        );
+        assert_eq!(mixed.len(), 3);
+        assert!(matches!(&mixed[0], PreludeWork::TitleBarriers(b) if b.len() == 2));
+        assert!(matches!(&mixed[1], PreludeWork::VirtSideEffects(c) if matches!(c.as_slice(), [PreludeCmd::TwinUavs(_)])));
+        assert!(matches!(&mixed[2], PreludeWork::TitleBarriers(b) if b.len() == 2 && b[0].full() && !b[1].full()));
+
+        // Interior barrier stays intact inside VSE; leading barrier after VSE merges without fragmentation.
+        let mut inner: Vec<PreludeWork<u32>> = vec![PreludeWork::VirtSideEffects(vec![non_a()])];
+        merge_prelude_work(
+            &mut inner,
+            vec![PreludeWork::VirtSideEffects(vec![
+                PreludeCmd::Barriers(vec![partial()]),
+                non_b(),
+            ])],
+        );
+        assert_eq!(inner.len(), 1);
+        assert!(matches!(
+            &inner[0],
+            PreludeWork::VirtSideEffects(c)
+                if matches!(c.as_slice(), [PreludeCmd::TwinUavs(_), PreludeCmd::Barriers(_), PreludeCmd::TwinAliases(_)])
+        ));
+
+        // Pure-barrier VSE after VSE still promotes to TitleBarriers so a following TitleBarriers fuses.
+        let mut pure_after: Vec<PreludeWork<u32>> = vec![PreludeWork::VirtSideEffects(vec![non_a()])];
+        merge_prelude_work(
+            &mut pure_after,
+            vec![
+                PreludeWork::VirtSideEffects(vec![PreludeCmd::Barriers(vec![partial()])]),
+                PreludeWork::TitleBarriers(vec![partial()]),
+            ],
+        );
+        assert_eq!(pure_after.len(), 2);
+        assert!(matches!(&pure_after[0], PreludeWork::VirtSideEffects(c) if matches!(c.as_slice(), [PreludeCmd::TwinUavs(_)])));
+        assert!(matches!(&pure_after[1], PreludeWork::TitleBarriers(b) if b.len() == 2));
     }
 }
 
