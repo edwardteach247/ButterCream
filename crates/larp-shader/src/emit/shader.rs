@@ -1614,6 +1614,7 @@ impl Shader {
                 total_lds_dwords: self.lds_dwords,
             };
             self.m.set_pixel(self.pixel);
+            self.m.set_wave_size(self.wave_size);
             // `LARP_STRUCTURED_EXITS` (`44-lumegx-rdna1 6548792`, W9D+-4): split SESE
             // regions whose joins share tails with outside code on the cleaned module,
             // then run the main optimization pass on the structured CFG.
@@ -1894,6 +1895,7 @@ impl Shader {
         self.lds_dwords = self.lds_dwords.saturating_mul(groups);
         if plan.waves {
             self.wave_size = Some(32);
+            self.m.set_wave_size(self.wave_size);
             self.flags |= flags::WAVE_OPS;
         }
         let shape = super::PackedShape {
@@ -2326,6 +2328,22 @@ impl Shader {
         // Opt-in DXC-style loop structurization for Linux/vkd3d-proton (`Whiskey`, `LARP_LOOP_SHAPE=1`).
         self.m.shape_loops();
 
+        // Fold dominated NAND ballot conditions before `rust_dxil_finalize()` so ADCE/GlobalDCE
+        // prunes any dead guard `select`/`xor` ops cleanly.
+        let nand_folds = self.m.fold_dom_false_nand_ballots();
+        if nand_folds > 0 {
+            self.m.verify_after("fold_dom_false_nand_ballots");
+            static FOLD_DOM_NAND_BALLOTS_HITS: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let prev = FOLD_DOM_NAND_BALLOTS_HITS
+                .fetch_add(u64::from(nand_folds), std::sync::atomic::Ordering::Relaxed);
+            if prev == 0 {
+                larp_core::out::stderr(format_args!(
+                    "larp-shader: stage0 fold_dom_false_nand_ballots first_hash={:016x} folded={nand_folds}\n",
+                    super::by_hash::current_hash(),
+                ));
+            }
+        }
         // Entry properties: shader flags (tag 0), geometry state (1),
         // thread-group size (4), wave size (11).
         // Pure-Rust finalization (`opt::rust_dxil_finalize()`) handles ADCE + GlobalDCE +
@@ -2435,7 +2453,6 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
-        let _ = self.m.fold_dom_false_nand_ballots();
         let bitcode = self.m.write();
         let sm_word = kind << 16 | (0x60 | sm_minor);
         let dxil_ver = 0x100u32 | sm_minor;

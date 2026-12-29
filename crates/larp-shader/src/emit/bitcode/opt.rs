@@ -3392,7 +3392,9 @@ impl Module {
                 p.run(self, "drop_dead", Self::drop_dead);
             }
             self.apply_vendor_fold_targets(cur_hash, crate::emit::TargetCaps::from_host());
-            p.run(self, "look_at_both_ballot_words", Self::look_at_both_ballot_words);
+            if !ctx.wave_size.is_some_and(|w| w > 0 && w <= 32) {
+                p.run(self, "look_at_both_ballot_words", Self::look_at_both_ballot_words);
+            }
         }
         // Last: side-entered loop tail duplication (`17-revive` / `Edynu`, 1/8 budget rollback).
         if passes & TAILS != 0 && !self.blocks.is_empty() {
@@ -10711,7 +10713,13 @@ impl Module {
                     && self.funcs[*f as usize].name == "dx.op.waveActiveBallot"
                 {
                     let mw = crate::emit::lower::host_max_wave();
-                    if (mw > 0 && mw <= 32 && idx >= 1) || (mw > 0 && mw <= 64 && idx >= 2) {
+                    let ws = self.wave_size.unwrap_or(0);
+                    let eff = if ws > 0 && mw > 0 {
+                        ws.min(mw)
+                    } else {
+                        ws.max(mw)
+                    };
+                    if (eff > 0 && eff <= 32 && idx >= 1) || (eff > 0 && eff <= 64 && idx >= 2) {
                         return Some(self.k(ty, 32, 0));
                     }
                 }
@@ -17160,11 +17168,15 @@ impl Module {
     }
 
     /// AMD Wave64 fix (`132-hustler-amd 2bc16e9`, GPL-3.0-or-later):
-    /// when `host_max_wave() > 32`, a single-reader `FirstbitLo(Extract(ballot, 0))` lacking
+    /// when `host_max_wave() > 32` and the shader is not fixed to `<= 32` lanes
+    /// (`wave_size == Some(32)`), a single-reader `FirstbitLo(Extract(ballot, 0))` lacking
     /// `Extract(ballot, 1)` misses active lanes in `32..63` (AMD PS black blocks). Rewrite it to
-    /// `select(word0 != 0, FirstbitLo(word0), FirstbitLo(word1) + 32)`. No-op on Wave32 hosts.
+    /// `select(word0 != 0, FirstbitLo(word0), FirstbitLo(word1) + 32)`. No-op on Wave32 hosts
+    /// and Wave32 shaders (`BNT-016`: avoids `amdxc64.dll+0x672188` on Wave32 CS).
     fn look_at_both_ballot_words(&mut self) -> bool {
-        if crate::emit::lower::host_max_wave() <= 32 {
+        if crate::emit::lower::host_max_wave() <= 32
+            || self.wave_size.is_some_and(|w| w > 0 && w <= 32)
+        {
             return false;
         }
         let mut readers: HashMap<u32, Vec<u32>> = HashMap::new();

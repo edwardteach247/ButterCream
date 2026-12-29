@@ -418,6 +418,8 @@ pub(crate) struct Module {
     cliff_cap: Option<usize>,
     /// Whether this module is a pixel shader.
     pixel: bool,
+    /// Declared DXIL wave size (`WaveSize(n)`), if fixed by the shader.
+    wave_size: Option<u32>,
     /// Whether `Rule::LanePairs` pairing was applied to this module.
     pub(crate) lane_pairs: bool,
     /// Multi-lane mesh interleaving ran (`weave.rs`, `42-yotikz` `1f1711e`, GPL-3.0-or-later):
@@ -620,6 +622,10 @@ impl Module {
 
     pub(crate) fn set_pixel(&mut self, pixel: bool) {
         self.pixel = pixel;
+    }
+
+    pub(crate) fn set_wave_size(&mut self, wave_size: Option<u32>) {
+        self.wave_size = wave_size;
     }
 
     pub fn f32_constant_bits(&self, v: V) -> Option<u32> {
@@ -3282,11 +3288,15 @@ impl Module {
         (rpo, preds, idom)
     }
 
-    /// Propagates dominating false edges of `br i1 (select p, a && b, true), t, f`
-    /// (or bare `a && b`): in `f` and every block strictly dominated by `f`,
-    /// `!(a && b)` is mathematically guaranteed `true` for every active lane.
-    /// Simplifies `dx.op.waveActiveBallot(116, select(a, !b, true))` (and the
-    /// commutative `(b, a)` / `xor` forms) to `dx.op.waveActiveBallot(116, true)`.
+    /// Propagates dominating branch edges into `dx.op.waveActiveBallot(116, nand)`:
+    /// - False edges of `And(x, y)`, `Or(u, w)` (recursively), `Select(_, tv, true)` (and
+    ///   symmetric `Select(_, true, fv)`), and `Xor(v, true)`. Never learns from the false
+    ///   edge of `Select(p, false, a && b)` (unsound when `p == true`).
+    /// - True edges of canonical NANDs (`Select(x, !y, true)`, `Select(!x, true, !y)`,
+    ///   `Or(!x, !y)`, `Xor(And(x, y), true)`), `And(p, q)` (recursively), and `Xor(v, true)`.
+    /// - Propagates across single predecessors and loop headers where `p = idom[b]` is the
+    ///   sole non-backedge predecessor (every other `q in preds[b]` is dominated by `b`).
+    /// Simplifies dominated canonical NAND ballot conditions to `true`.
     /// Bit-exact for every wave size and avoids AMD `amdxc64.dll+0x672188` (`read=0x0`)
     /// on `002e93a6` / `dbdbf362` `first_lane` reductions after a dominating NAND guard.
     pub(super) fn fold_dom_false_nand_ballots(&mut self) -> u32 {
@@ -3302,16 +3312,137 @@ impl Module {
             return 0;
         };
         let yes = V::Const(true_cid);
+        let no = self
+            .const_ids
+            .get(&(i1t, Const::Int(0)))
+            .copied()
+            .map(V::Const);
         let dom = self.dominator_tree();
         let (rpo, preds, idom) = (dom.order, dom.preds, dom.idom);
-        let is_not_of = |insts: &[Inst], v: V| -> Option<V> {
+        let dominates = |a: usize, mut cur: usize| -> bool {
+            loop {
+                if cur == a {
+                    return true;
+                }
+                let next = idom[cur];
+                if next == usize::MAX || next == cur {
+                    return false;
+                }
+                cur = next;
+            }
+        };
+        const MAX_DEPTH: u32 = 8;
+        const MAX_VISITS: u32 = 64;
+        fn is_not_of(insts: &[Inst], v: V, yes: V, no: Option<V>) -> Option<V> {
             let V::Inst(id) = v else { return None };
             match insts.get(id as usize)?.op {
                 Op::Bin(Bin::Xor, a, b) if b == yes => Some(a),
                 Op::Bin(Bin::Xor, a, b) if a == yes => Some(b),
+                Op::Select(a, tv, fv) if no == Some(tv) && fv == yes => Some(a),
                 _ => None,
             }
-        };
+        }
+        fn match_nand(insts: &[Inst], v: V, yes: V, no: Option<V>) -> Option<(V, V)> {
+            let V::Inst(id) = v else { return None };
+            match insts.get(id as usize)?.op {
+                Op::Select(a, tv, fv) if fv == yes => is_not_of(insts, tv, yes, no).map(|b| (a, b)),
+                Op::Select(na, tv, fv) if tv == yes => {
+                    match (is_not_of(insts, na, yes, no), is_not_of(insts, fv, yes, no)) {
+                        (Some(a), Some(b)) => Some((a, b)),
+                        _ => None,
+                    }
+                }
+                Op::Bin(Bin::Or, u, w) => {
+                    match (is_not_of(insts, u, yes, no), is_not_of(insts, w, yes, no)) {
+                        (Some(a), Some(b)) => Some((a, b)),
+                        _ => None,
+                    }
+                }
+                Op::Bin(Bin::Xor, lhs, rhs) if lhs == yes || rhs == yes => {
+                    let inner = if lhs == yes { rhs } else { lhs };
+                    let V::Inst(and_id) = inner else { return None };
+                    match insts.get(and_id as usize)?.op {
+                        Op::Bin(Bin::And, a, b) => Some((a, b)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        fn push_unique(out: &mut Vec<(V, V)>, a: V, b: V) {
+            if !out
+                .iter()
+                .any(|&(x, y)| (x == a && y == b) || (x == b && y == a))
+            {
+                out.push((a, b));
+            }
+        }
+        fn extract_from_edge(
+            insts: &[Inst],
+            v: V,
+            holds: bool,
+            yes: V,
+            no: Option<V>,
+            depth: u32,
+            budget: &mut u32,
+            out: &mut Vec<(V, V)>,
+        ) {
+            if depth == 0 || *budget == 0 {
+                return;
+            }
+            *budget -= 1;
+            let V::Inst(id) = v else { return };
+            let Some(inst) = insts.get(id as usize) else {
+                return;
+            };
+            if !holds {
+                // `v == false`
+                match inst.op {
+                    Op::Bin(Bin::And, x, y) => push_unique(out, x, y),
+                    Op::Bin(Bin::Or, u, w) => {
+                        // `!(u || w)` <=> `!u && !w`.
+                        extract_from_edge(insts, u, false, yes, no, depth - 1, budget, out);
+                        extract_from_edge(insts, w, false, yes, no, depth - 1, budget, out);
+                    }
+                    Op::Select(p, tv, fv) if fv == yes => {
+                        // `(p ? tv : true) == false` => `p == true && tv == false`.
+                        // Never learn from `Select(p, false, a && b)` (unsound when `p == true`).
+                        extract_from_edge(insts, p, true, yes, no, depth - 1, budget, out);
+                        extract_from_edge(insts, tv, false, yes, no, depth - 1, budget, out);
+                    }
+                    Op::Select(p, tv, fv) if tv == yes => {
+                        // `(p ? true : fv) == false` => `p == false && fv == false`.
+                        extract_from_edge(insts, p, false, yes, no, depth - 1, budget, out);
+                        extract_from_edge(insts, fv, false, yes, no, depth - 1, budget, out);
+                    }
+                    Op::Bin(Bin::Xor, a, b) if b == yes => {
+                        extract_from_edge(insts, a, true, yes, no, depth - 1, budget, out);
+                    }
+                    Op::Bin(Bin::Xor, a, b) if a == yes => {
+                        extract_from_edge(insts, b, true, yes, no, depth - 1, budget, out);
+                    }
+                    _ => {}
+                }
+            } else {
+                // `v == true`
+                if let Some((x, y)) = match_nand(insts, v, yes, no) {
+                    push_unique(out, x, y);
+                }
+                match inst.op {
+                    Op::Bin(Bin::And, p, q) => {
+                        extract_from_edge(insts, p, true, yes, no, depth - 1, budget, out);
+                        extract_from_edge(insts, q, true, yes, no, depth - 1, budget, out);
+                    }
+                    Op::Bin(Bin::Xor, a, b) if b == yes => {
+                        extract_from_edge(insts, a, false, yes, no, depth - 1, budget, out);
+                    }
+                    Op::Bin(Bin::Xor, a, b) if a == yes => {
+                        extract_from_edge(insts, b, false, yes, no, depth - 1, budget, out);
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut proven_nand: Vec<Vec<(V, V)>> = vec![Vec::new(); self.blocks.len()];
         let mut folded = 0u32;
         for &b in &rpo {
@@ -3320,22 +3451,36 @@ impl Module {
                 let inherited = proven_nand[parent].clone();
                 proven_nand[b].extend_from_slice(&inherited);
             }
-            if preds[b].len() == 1 {
-                let p = preds[b][0];
-                if let Some(Term::CondBr(V::Inst(c_id), t, f)) = self.blocks[p].term
-                    && f == b
-                    && t != f
+            let dom_pred = if preds[b].len() == 1 {
+                Some(preds[b][0])
+            } else {
+                let p = idom[b];
+                if p != b
+                    && p != usize::MAX
+                    && preds[b].contains(&p)
+                    && preds[b].iter().all(|&q| q == p || dominates(b, q))
                 {
-                    let inner = match self.insts[c_id as usize].op {
-                        Op::Select(_, tv, fv) if fv == yes => tv,
-                        _ => V::Inst(c_id),
-                    };
-                    if let V::Inst(and_id) = inner
-                        && let Op::Bin(Bin::And, x, y) = self.insts[and_id as usize].op
-                    {
-                        proven_nand[b].push((x, y));
-                    }
+                    Some(p)
+                } else {
+                    None
                 }
+            };
+            if let Some(p) = dom_pred
+                && let Some(Term::CondBr(c, t, f)) = self.blocks[p].term
+                && t != f
+                && (t == b || f == b)
+            {
+                let mut budget = MAX_VISITS;
+                extract_from_edge(
+                    &self.insts,
+                    c,
+                    t == b,
+                    yes,
+                    no,
+                    MAX_DEPTH,
+                    &mut budget,
+                    &mut proven_nand[b],
+                );
             }
             if proven_nand[b].is_empty() {
                 continue;
@@ -3349,14 +3494,7 @@ impl Module {
                 if self.funcs[f_idx as usize].name != "dx.op.waveActiveBallot" || arg1 == yes {
                     continue;
                 }
-                let V::Inst(g_id) = arg1 else { continue };
-                let Op::Select(a, tv, fv) = self.insts[g_id as usize].op else {
-                    continue;
-                };
-                if fv != yes {
-                    continue;
-                }
-                let Some(b_val) = is_not_of(&self.insts, tv) else {
+                let Some((a, b_val)) = match_nand(&self.insts, arg1, yes, no) else {
                     continue;
                 };
                 let holds = proven_nand[b]
@@ -4478,6 +4616,366 @@ mod tests {
         m.terminate(b_join, Term::Ret);
 
         assert_eq!(m.fold_dom_false_nand_ballots(), 0);
+    }
+
+    #[test]
+    fn dom_false_nand_ballot_canonical_forms_loop_header_and_edges() {
+        use super::super::shader::{flags, Shader};
+        use crate::emit::validator::Validator;
+
+        let mut s = Shader::new(false);
+        s.threads = Some([32, 1, 1]);
+        s.wave_size = Some(32);
+        let b0 = s.entry;
+        let b_false_or = s.m.new_block();
+        let b_loop = s.m.new_block();
+        let b_latch = s.m.new_block();
+        let b_true_and = s.m.new_block();
+        let b_unsound = s.m.new_block();
+        let b_exit = s.m.new_block();
+        let i32t = s.t.i32;
+        let four = s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let lane = s.op(b0, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let yes = s.m.bool(true);
+        let no = s.m.bool(false);
+        let (k0, k1, k2, k3, k4, k5, k6, k7, k8) = (
+            s.m.i32(0),
+            s.m.i32(1),
+            s.m.i32(2),
+            s.m.i32(3),
+            s.m.i32(4),
+            s.m.i32(5),
+            s.m.i32(6),
+            s.m.i32(7),
+            s.m.i32(8),
+        );
+        let p = s.m.cmp(b0, pred::NE, lane, k0);
+        let a = s.m.cmp(b0, pred::EQ, lane, k1);
+        let b = s.m.cmp(b0, pred::EQ, lane, k2);
+        let c = s.m.cmp(b0, pred::EQ, lane, k3);
+        let d = s.m.cmp(b0, pred::EQ, lane, k4);
+        let e = s.m.cmp(b0, pred::EQ, lane, k5);
+        let f = s.m.cmp(b0, pred::EQ, lane, k6);
+        let g = s.m.cmp(b0, pred::EQ, lane, k7);
+        let h = s.m.cmp(b0, pred::EQ, lane, k8);
+
+        // False edge of `Or(And(a, b), Select(p, And(c, d), true))` proves `!(a&&b)` and `!(c&&d)`.
+        // Also wrap `Select(p, true, And(e, f))` to verify symmetric arm.
+        let ab = s.m.bin(b0, Bin::And, a, b);
+        let cd = s.m.bin(b0, Bin::And, c, d);
+        let ef = s.m.bin(b0, Bin::And, e, f);
+        let sel_cd = s.m.select(b0, p, cd, yes);
+        let sel_ef = s.m.select(b0, p, yes, ef);
+        let or1 = s.m.bin(b0, Bin::Or, ab, sel_cd);
+        let or2 = s.m.bin(b0, Bin::Or, or1, sel_ef);
+        s.m.terminate(b0, Term::CondBr(or2, b_true_and, b_false_or));
+
+        // Test all canonical NAND forms in `b_false_or`:
+        let nb = s.m.bin(b_false_or, Bin::Xor, b, yes);
+        let na = s.m.bin(b_false_or, Bin::Xor, yes, a);
+        let nc = s.m.bin(b_false_or, Bin::Xor, c, yes);
+        let nd = s.m.bin(b_false_or, Bin::Xor, d, yes);
+        let ne = s.m.bin(b_false_or, Bin::Xor, e, yes);
+        let nf = s.m.bin(b_false_or, Bin::Xor, f, yes);
+        // 1. `Select(a, !b, true)`
+        let f_sel = s.m.select(b_false_or, a, nb, yes);
+        let _b1 = s.op(b_false_or, "waveActiveBallot", Attr::NoUnwind, four, 116, &[f_sel]);
+        // 2. `Or(!a, !b)`
+        let f_or = s.m.bin(b_false_or, Bin::Or, na, nb);
+        let _b2 = s.op(b_false_or, "waveActiveBallot", Attr::NoUnwind, four, 116, &[f_or]);
+        // 3. `Xor(And(c, d), true)`
+        let f_xor1 = s.m.bin(b_false_or, Bin::Xor, cd, yes);
+        let _b3 = s.op(b_false_or, "waveActiveBallot", Attr::NoUnwind, four, 116, &[f_xor1]);
+        // 4. `Xor(true, And(e, f))`
+        let f_xor2 = s.m.bin(b_false_or, Bin::Xor, yes, ef);
+        let _b4 = s.op(b_false_or, "waveActiveBallot", Attr::NoUnwind, four, 116, &[f_xor2]);
+        // 5. `Select(!c, true, !d)`
+        let f_sel_neg = s.m.select(b_false_or, nc, yes, nd);
+        let _b5 = s.op(b_false_or, "waveActiveBallot", Attr::NoUnwind, four, 116, &[f_sel_neg]);
+        // Non-NAND forms must NOT fold: `Or(!a, b)` and `Select(a, true, !b)`.
+        let bad_or = s.m.bin(b_false_or, Bin::Or, na, b);
+        let _keep1 = s.op(b_false_or, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bad_or]);
+        let bad_sel = s.m.select(b_false_or, a, yes, nb);
+        let _keep2 = s.op(b_false_or, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bad_sel]);
+        // Unsound false-edge guard: `Select(p, false, And(g, h))` into `b_unsound`,
+        // while `gh` NAND is proven via true edge of `b_false_or` into `b_loop` (loop header!).
+        let gh = s.m.bin(b_false_or, Bin::And, g, h);
+        let nand_gh = s.m.bin(b_false_or, Bin::Xor, gh, yes);
+        let sel_ef_nand = s.m.select(b_false_or, e, nf, yes);
+        let or_gh_neg = s.m.bin(b_false_or, Bin::Or, ne, nf);
+        let true_guard1 = s.m.bin(b_false_or, Bin::And, nand_gh, sel_ef_nand);
+        let true_guard = s.m.bin(b_false_or, Bin::And, true_guard1, or_gh_neg);
+        s.m.terminate(b_false_or, Term::CondBr(true_guard, b_loop, b_unsound));
+
+        // Loop header `b_loop`: preds are `[b_false_or, b_latch]` where `b_false_or = idom[b_loop]`
+        // and `b_loop` dominates `b_latch`. Must learn `!(g && h)` from `b_false_or`'s true edge!
+        let ng = s.m.bin(b_loop, Bin::Xor, g, yes);
+        let nh = s.m.bin(b_loop, Bin::Xor, h, yes);
+        let loop_nand = s.m.bin(b_loop, Bin::Or, ng, nh);
+        let _b6 = s.op(b_loop, "waveActiveBallot", Attr::NoUnwind, four, 116, &[loop_nand]);
+        s.m.terminate(b_loop, Term::CondBr(p, b_latch, b_exit));
+
+        s.m.terminate(b_latch, Term::Br(b_loop));
+
+        // `b_unsound`: test `Select(p, false, And(g, h))` false edge — must NOT fold `!(g && h)`.
+        let bad_guard = s.m.select(b_unsound, p, no, gh);
+        s.m.terminate(b_unsound, Term::CondBr(bad_guard, b_exit, b_true_and));
+
+        // `b_true_and` is a multi-pred join (`b0` true edge + `b_unsound` false edge):
+        // must NOT learn `!(g && h)` from either predecessor!
+        let g_join = s.m.select(b_true_and, g, nh, yes);
+        let _keep3 = s.op(b_true_and, "waveActiveBallot", Attr::NoUnwind, four, 116, &[g_join]);
+        s.m.terminate(b_true_and, Term::Br(b_exit));
+        s.m.terminate(b_exit, Term::Ret);
+
+        s.flags |= flags::WAVE_OPS;
+        assert_eq!(s.m.fold_dom_false_nand_ballots(), 6);
+        let mut non_true = 0usize;
+        for blk in &s.m.blocks {
+            for &id in &blk.body {
+                if let Op::Call(f_idx, args) = &s.m.insts[id as usize].op
+                    && s.m.funcs[*f_idx as usize].name == "dx.op.waveActiveBallot"
+                    && args[1] != yes
+                {
+                    non_true += 1;
+                }
+            }
+        }
+        let _ = (_b1, _b2, _b3, _b4, _b5, _b6, _keep1, _keep2, _keep3);
+        assert_eq!(non_true, 3, "only the 2 non-NAND forms and unsound/join ballot should remain");
+
+        // Run full `Shader::finish()` (pre-finalize fold + ADCE) and verify `dxil.dll`.
+        let mut s2 = Shader::new(false);
+        s2.threads = Some([32, 1, 1]);
+        s2.wave_size = Some(32);
+        let e0 = s2.entry;
+        let eb = s2.m.new_block();
+        let ex = s2.m.new_block();
+        let i32t2 = s2.t.i32;
+        let four2 = s2.m.named_struct("dx.types.fouri32", vec![i32t2; 4]);
+        let l2 = s2.op(e0, "waveGetLaneIndex", Attr::ReadOnly, i32t2, 111, &[]);
+        let y2 = s2.m.bool(true);
+        let (k1_2, k2_2) = (s2.m.i32(1), s2.m.i32(2));
+        let a2 = s2.m.cmp(e0, pred::EQ, l2, k1_2);
+        let b2 = s2.m.cmp(e0, pred::EQ, l2, k2_2);
+        let both2 = s2.m.bin(e0, Bin::And, a2, b2);
+        s2.m.terminate(e0, Term::CondBr(both2, ex, eb));
+        let nb2 = s2.m.bin(eb, Bin::Xor, b2, y2);
+        let g2 = s2.m.select(eb, a2, nb2, y2);
+        let bal2 = s2.op(eb, "waveActiveBallot", Attr::NoUnwind, four2, 116, &[g2]);
+        let w2 = s2.m.extract(eb, bal2, 0);
+        let ptr2 = s2.m.global("out", i32t2, 3);
+        s2.m.store(eb, ptr2, w2);
+        s2.m.terminate(eb, Term::Br(ex));
+        s2.m.terminate(ex, Term::Ret);
+        s2.flags |= flags::WAVE_OPS;
+        let mut dxil = s2.finish();
+        let vp = Validator::default_path().expect("dxil.dll not found");
+        let mut validator = Validator::load(Some(&vp)).expect("load dxil.dll");
+        validator
+            .validate(&mut dxil)
+            .expect("dxil.dll must validate shader after pre-finalize NAND ballot fold");
+        if let Some(ir) = crate::emit::dxc_opt::disassemble_dxil(&dxil) {
+            assert!(
+                ir.contains("@dx.op.waveActiveBallot(i32 116, i1 true)"),
+                "expected folded waveActiveBallot(116, true) in final DXIL:\n{ir}"
+            );
+            assert!(
+                !ir.contains("select i1") && !ir.contains("xor i1"),
+                "expected rust_dxil_finalize to prune dead NAND guard ops in final DXIL:\n{ir}"
+            );
+        }
+    }
+
+    #[test]
+    fn dom_false_nand_ballot_skips_unsound_select_false_arm_and_negated_nand() {
+        let mut m = Module::default();
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let four = m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let b0 = m.new_block();
+        let b_f = m.new_block();
+        let b_t = m.new_block();
+        let yes = m.bool(true);
+        let no = m.bool(false);
+        let f_bal = {
+            let fty = m.func_ty(four, vec![i32t, i1t]);
+            m.function("dx.op.waveActiveBallot", fty, Some(Attr::NoUnwind), false)
+        };
+        let op116 = m.i32(116);
+        let flag_ptr = m.global("flag", i32t, 3);
+        let x = m.load(b0, flag_ptr);
+        let (k0, k1, k2) = (m.i32(0), m.i32(1), m.i32(2));
+        let p = m.cmp(b0, pred::NE, x, k0);
+        let a = m.cmp(b0, pred::EQ, x, k1);
+        let b = m.cmp(b0, pred::EQ, x, k2);
+        let ab = m.bin(b0, Bin::And, a, b);
+        // `Select(p, false, a && b)` false edge does NOT prove `!(a && b)`.
+        let guard = m.select(b0, p, no, ab);
+        assert!(matches!(guard, V::Inst(id) if matches!(m.insts[id as usize].op, Op::Select(..))));
+        m.terminate(b0, Term::CondBr(guard, b_t, b_f));
+
+        let g_unsound = m.bin(b_f, Bin::Xor, ab, yes);
+        let _bu = m.call(b_f, f_bal, vec![op116, g_unsound]);
+        m.terminate(b_f, Term::Ret);
+        m.terminate(b_t, Term::Ret);
+        assert_eq!(m.fold_dom_false_nand_ballots(), 0);
+
+        // True edge of `Xor(Or(!a, !b), true)` means `a && b`, NOT `!(a && b)`.
+        let mut m2 = Module::default();
+        let i1t = m2.int(1);
+        let i32t = m2.int(32);
+        let four = m2.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let e0 = m2.new_block();
+        let bt = m2.new_block();
+        let bf = m2.new_block();
+        let y2 = m2.bool(true);
+        let f_bal2 = {
+            let fty = m2.func_ty(four, vec![i32t, i1t]);
+            m2.function("dx.op.waveActiveBallot", fty, Some(Attr::NoUnwind), false)
+        };
+        let op116_2 = m2.i32(116);
+        let a2 = m2.bool(false);
+        let b2 = m2.bool(false);
+        let na2 = m2.bin(e0, Bin::Xor, a2, y2);
+        let nb2 = m2.bin(e0, Bin::Xor, b2, y2);
+        let nand2 = m2.bin(e0, Bin::Or, na2, nb2);
+        let not_nand2 = m2.bin(e0, Bin::Xor, nand2, y2);
+        m2.terminate(e0, Term::CondBr(not_nand2, bt, bf));
+        let _bal_t = m2.call(bt, f_bal2, vec![op116_2, nand2]);
+        m2.terminate(bt, Term::Ret);
+        m2.terminate(bf, Term::Ret);
+        assert_eq!(m2.fold_dom_false_nand_ballots(), 0);
+    }
+
+    #[test]
+    fn wave32_cs_skips_both_ballot_words_and_folds_high_extract() {
+        use super::super::shader::Shader;
+
+        struct WaveGuard(Option<bool>);
+        impl Drop for WaveGuard {
+            fn drop(&mut self) {
+                crate::emit::lower::TEST_HOST_WAVE32.set(self.0);
+            }
+        }
+        let _w = WaveGuard(crate::emit::lower::TEST_HOST_WAVE32.replace(Some(false)));
+        let build = |pixel: bool, wave_size: Option<u32>, read_words: &[u32]| {
+            let mut s = Shader::new(pixel);
+            if !pixel {
+                s.threads = Some([64, 1, 1]);
+            }
+            s.wave_size = wave_size;
+            let b = s.entry;
+            let i32t = s.t.i32;
+            let ptr = s.m.global("out", i32t, 3);
+            let four = s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let index = s.op(b, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+            let k3 = s.m.i32(3);
+            let cond = s.m.cmp(b, pred::NE, index, k3);
+            let ballot = s.op(b, "waveActiveBallot", Attr::NoUnwind, four, 116, &[cond]);
+            for &w in read_words {
+                let word = s.m.extract(b, ballot, w);
+                let val = if w == 0 {
+                    s.op(b, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[word])
+                } else {
+                    word
+                };
+                s.m.store(b, ptr, val);
+            }
+            s.m.terminate(b, Term::Ret);
+            (s, b, ballot)
+        };
+        let words_of = |m: &Module, b: usize, ballot: V| -> Vec<u32> {
+            let mut out: Vec<u32> = m.blocks[b]
+                .body
+                .iter()
+                .filter_map(|&i| match m.insts[i as usize].op {
+                    Op::Extract(of, w) if of == ballot => Some(w),
+                    _ => None,
+                })
+                .collect();
+            out.sort_unstable();
+            out
+        };
+
+        // Wave32 CS on Wave64 host (with both `ctx.wave_size` and `m.wave_size` set).
+        {
+            let (mut s, b, ballot) = build(false, Some(32), &[0]);
+            let ctx = opt::OptContext {
+                is_compute: true,
+                wave_size: Some(32),
+                host_wave: 64,
+                ..Default::default()
+            };
+            s.m.set_wave_size(Some(32));
+            s.m.optimise_with(opt::FOLD | opt::DEAD, &ctx);
+            assert!(s.m.verify().is_ok());
+            assert_eq!(words_of(&s.m, b, ballot), [0]);
+        }
+        // Wave32 CS skipped via `ctx.wave_size == Some(32)` even if `m.wave_size` is unset.
+        {
+            let (mut s, b, ballot) = build(false, Some(32), &[0]);
+            let ctx = opt::OptContext {
+                is_compute: true,
+                wave_size: Some(32),
+                host_wave: 64,
+                ..Default::default()
+            };
+            s.m.optimise_with(opt::FOLD | opt::DEAD, &ctx);
+            assert!(s.m.verify().is_ok());
+            assert_eq!(words_of(&s.m, b, ballot), [0]);
+        }
+        // Wave32 CS folds explicit `Extract(ballot, 1)` and `Extract(ballot, 2)` to 0.
+        {
+            let (mut s, b, ballot) = build(false, Some(32), &[1, 2]);
+            let ctx = opt::OptContext {
+                is_compute: true,
+                wave_size: Some(32),
+                host_wave: 64,
+                ..Default::default()
+            };
+            s.m.set_wave_size(Some(32));
+            s.m.optimise_with(opt::FOLD | opt::DEAD, &ctx);
+            assert!(s.m.verify().is_ok());
+            assert!(words_of(&s.m, b, ballot).is_empty());
+            let stores: Vec<Option<i64>> = s.m.blocks[b]
+                .body
+                .iter()
+                .filter_map(|&i| match s.m.insts[i as usize].op {
+                    Op::Store(_, v) => Some(s.m.int_value(v)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stores, vec![Some(0), Some(0)]);
+        }
+        // Wave64 PS still gets `look_at_both_ballot_words` rewrite (`[0, 1]`).
+        {
+            let (mut s, b, ballot) = build(true, None, &[0]);
+            let ctx = opt::OptContext {
+                pixel_stage: true,
+                wave_size: None,
+                host_wave: 64,
+                ..Default::default()
+            };
+            s.m.set_pixel(true);
+            s.m.optimise_with(opt::FOLD | opt::DEAD, &ctx);
+            assert!(s.m.verify().is_ok());
+            assert_eq!(words_of(&s.m, b, ballot), [0, 1]);
+        }
+        // Wave64 CS keeps `Extract(ballot, 1)` and folds `Extract(ballot, 2)` to 0.
+        {
+            let (mut s, b, ballot) = build(false, Some(64), &[1, 2]);
+            let ctx = opt::OptContext {
+                is_compute: true,
+                wave_size: Some(64),
+                host_wave: 64,
+                ..Default::default()
+            };
+            s.m.set_wave_size(Some(64));
+            s.m.optimise_with(opt::FOLD | opt::DEAD, &ctx);
+            assert!(s.m.verify().is_ok());
+            assert_eq!(words_of(&s.m, b, ballot), [1]);
+        }
     }
 
     #[test]
