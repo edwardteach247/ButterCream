@@ -280,7 +280,22 @@ const _: () = assert!(DEFAULT_CHUNK_SIZE <= MAX_CHUNK_SIZE && MAX_CHUNK_SIZE <= 
 /// for RIP-relative `disp32` reach verification when placing `CODE_SLAB` in `stub_slab`.
 const IMAGE_REL32_SPAN: usize = 0x1000_0000;
 
+/// Isolates hot cross-core coordination atomics onto dedicated 64-byte cache lines
+/// so worker polling, completion `lock xadd`, and W0 dispatch stores do not false-share.
+#[repr(align(64))]
+struct CacheAligned<T>(T);
+
+impl<T> std::ops::Deref for CacheAligned<T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+static SWISS_A_ARRAY_ADDR: AtomicUsize = AtomicUsize::new(0);
+static SWISS_CUR_IDX_ADDR: AtomicUsize = AtomicUsize::new(0);
 static DATA_SLAB: AtomicUsize = AtomicUsize::new(0);
 static SCRATCH_SEEDED: AtomicBool = AtomicBool::new(false);
 static WORKER_ENTRIES: [AtomicUsize; MAX_WORKERS] = [const { AtomicUsize::new(0) }; MAX_WORKERS];
@@ -289,13 +304,14 @@ static WORKER_ENTRIES: [AtomicUsize; MAX_WORKERS] = [const { AtomicUsize::new(0)
 // `DISPATCH_EPOCH` packs `(seq << 4) | (active_workers & 0xF)` in a single `AtomicU32` so
 // inactive workers (`w >= active_workers` on a `6 -> 4` fallback frame) can never observe a
 // mismatched `active_workers` from a subsequent frame and double-run a slice.
-static DISPATCH_EPOCH: AtomicU32 = AtomicU32::new(0);
+// Hot cross-core atomics live on dedicated 64B cache lines to eliminate false sharing.
+static DISPATCH_EPOCH: CacheAligned<AtomicU32> = CacheAligned(AtomicU32::new(0));
+static B0_SLICES_DONE: CacheAligned<AtomicU32> = CacheAligned(AtomicU32::new(0));
+static B0_SLICED_ACTIVE: CacheAligned<AtomicBool> = CacheAligned(AtomicBool::new(false));
+static WORKERS_PARKED: CacheAligned<AtomicU32> = CacheAligned(AtomicU32::new(0));
+static W0_JOIN_PARKED: CacheAligned<AtomicBool> = CacheAligned(AtomicBool::new(false));
 static EXPECTED_SLICE_WORKERS: AtomicU32 = AtomicU32::new((FALLBACK_WORKERS - 1) as u32);
 static LAST_ACTIVE_WORKERS: AtomicU32 = AtomicU32::new(0);
-static B0_SLICES_DONE: AtomicU32 = AtomicU32::new(0);
-static B0_SLICED_ACTIVE: AtomicBool = AtomicBool::new(false);
-static WORKERS_PARKED: AtomicU32 = AtomicU32::new(0);
-static W0_JOIN_PARKED: AtomicBool = AtomicBool::new(false);
 static DISPATCH_EXPECT_FOLLOWUP: AtomicBool = AtomicBool::new(false);
 
 static DISPATCH_BUCKET_B0: AtomicUsize = AtomicUsize::new(0);
@@ -395,18 +411,66 @@ extern "win64" fn p78_prof_lock_exit(slot_dom: u32, w: u32) {
     lock.store(false, Ordering::Release);
 }
 
+#[inline]
+fn cache_swiss_a_addrs(array_addr: usize, cur_idx_addr: usize) {
+    SWISS_A_ARRAY_ADDR.store(array_addr, Ordering::Relaxed);
+    SWISS_CUR_IDX_ADDR.store(cur_idx_addr, Ordering::Release);
+}
+
+#[inline]
+fn cached_swiss_a_addrs(
+    cur_idx_cache: &AtomicUsize,
+    array_cache: &AtomicUsize,
+) -> Option<(usize, usize)> {
+    let cur_idx_addr = cur_idx_cache.load(Ordering::Acquire);
+    if cur_idx_addr == 0 {
+        return None;
+    }
+    let array_addr = array_cache.load(Ordering::Relaxed);
+    if array_addr == 0 {
+        return None;
+    }
+    Some((array_addr, cur_idx_addr))
+}
+
+#[cold]
+fn resolve_and_cache_swiss_a_addrs(
+    cur_idx_cache: &AtomicUsize,
+    array_cache: &AtomicUsize,
+    base: usize,
+) -> Option<(usize, usize)> {
+    let cur_idx_addr = TitleDb::retail_1_0_2_1().resolve(base, SymbolId::P78SwissCurIdx)?;
+    let array_addr = base.checked_add(BSS_SWISS_A_ARRAY)?;
+    array_cache.store(array_addr, Ordering::Relaxed);
+    cur_idx_cache.store(cur_idx_addr, Ordering::Release);
+    Some((array_addr, cur_idx_addr))
+}
+
 /// Exact SwissTable A (`title+0x840D870[cur]`) lookup used for the double-checked re-probe
 /// inside `R12` (`title+0x3269CD0`) at `0x0326_A567` under `LOCK_SWISS_A`.
+/// Uses init-time cached addresses so workers never run a linear `TitleDb` scan while
+/// holding `LOCK_SWISS_A`.
 /// Returns `&entry.value` (`group + 0x18 + slot * 0x78`) if `key` is already in `cur`, else `0`.
 extern "win64" fn p78_swiss_a_find_cur(key: u64) -> usize {
-    let base = IMAGE_BASE.load(Ordering::Relaxed);
-    let Some(cur_idx_addr) = TitleDb::retail_1_0_2_1().resolve(base, SymbolId::P78SwissCurIdx) else {
+    let Some((array_addr, cur_idx_addr)) =
+        cached_swiss_a_addrs(&SWISS_CUR_IDX_ADDR, &SWISS_A_ARRAY_ADDR).or_else(|| {
+            resolve_and_cache_swiss_a_addrs(
+                &SWISS_CUR_IDX_ADDR,
+                &SWISS_A_ARRAY_ADDR,
+                IMAGE_BASE.load(Ordering::Relaxed),
+            )
+        })
+    else {
         return 0;
     };
-    unsafe { swiss_find_in_table(base + BSS_SWISS_A_ARRAY, (cur_idx_addr as *const u32).read(), key) }
+    // SAFETY: `array_addr` and `cur_idx_addr` point to mapped retail 1.0.2.1 BSS globals.
+    unsafe { swiss_find_in_table(array_addr, (cur_idx_addr as *const u32).read(), key) }
 }
 
 unsafe fn swiss_find_in_table(array_addr: usize, cur_idx: u32, key: u64) -> usize {
+    use core::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+    };
     let tbl = array_addr + ((cur_idx & 1) as usize) * 16;
     let groups_count = unsafe { (tbl as *const u32).read() };
     if groups_count == 0 {
@@ -421,25 +485,28 @@ unsafe fn swiss_find_in_table(array_addr: usize, cur_idx: u32, key: u64) -> usiz
     let h2 = (h & 0x7F) as u8;
     let mask = groups_count - 1;
     let mut g = ((h as u32) >> 7) & mask;
-    loop {
-        let grp = groups_ptr + (g as usize) * 0x790;
-        let ctrl = unsafe { std::slice::from_raw_parts(grp as *const u8, 16) };
-        let mut saw_empty = false;
-        for (slot, &b) in ctrl.iter().enumerate() {
-            if b == h2 {
-                let k = unsafe { ((grp + 0x10 + slot * 0x78) as *const u64).read() };
+    unsafe {
+        let needle = _mm_set1_epi8(h2 as i8);
+        let empty = _mm_set1_epi8(0x80u8 as i8);
+        for _ in 0..groups_count {
+            let grp = groups_ptr + (g as usize) * 0x790;
+            let ctrl = _mm_loadu_si128(grp as *const __m128i);
+            let mut matches = _mm_movemask_epi8(_mm_cmpeq_epi8(ctrl, needle)) as u32;
+            while matches != 0 {
+                let slot = matches.trailing_zeros() as usize;
+                let k = ((grp + 0x10 + slot * 0x78) as *const u64).read();
                 if k == key {
                     return grp + 0x18 + slot * 0x78;
                 }
-            } else if b == 0x80 {
-                saw_empty = true;
+                matches &= matches - 1;
             }
+            if _mm_movemask_epi8(_mm_cmpeq_epi8(ctrl, empty)) != 0 {
+                return 0;
+            }
+            g = (g.wrapping_add(1)) & mask;
         }
-        if saw_empty {
-            return 0;
-        }
-        g = (g.wrapping_add(1)) & mask;
     }
+    0
 }
 
 #[inline(always)]
@@ -774,10 +841,10 @@ extern "win64" fn p78_w0_join_b0_slices() {
     #[cfg(feature = "tracy")]
     let _zone = larp_tracy::zone!("p78: join_b0_slices");
     wait_u32_at_least(
-        &B0_SLICES_DONE,
-        EXPECTED_SLICE_WORKERS.load(Ordering::Acquire),
+        &B0_SLICES_DONE.0,
+        EXPECTED_SLICE_WORKERS.load(Ordering::Relaxed),
         JOIN_SPIN_ITERS,
-        Some(&W0_JOIN_PARKED),
+        Some(&W0_JOIN_PARKED.0),
     );
     B0_SLICED_ACTIVE.store(false, Ordering::Release);
 }
@@ -1446,6 +1513,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
     let swiss_cur_idx = db
         .resolve(base, SymbolId::P78SwissCurIdx)
         .ok_or_else(|| anyhow::anyhow!("TitleDb missing P78SwissCurIdx"))?;
+    cache_swiss_a_addrs(base + BSS_SWISS_A_ARRAY, swiss_cur_idx);
     let items_635c = db
         .resolve(base, SymbolId::P78Items635c)
         .ok_or_else(|| anyhow::anyhow!("TitleDb missing P78Items635c"))?;
@@ -1476,6 +1544,10 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
     let mut cw = CodeWriter::new(code_slab, CODE_SLAB_BYTES);
 
     // ---- Shared stubs (used by all workers) ----
+    // `BSS_DB10` (`title+0x0840_DB10`) MUST stay immediately visible in `.bss` (cannot be
+    // deferred to `merge_worker_partitions`): `R8` reads it mid-dispatch against the RT/BLAS
+    // memory ceiling (`p78_0291_mid.asm:140291ff1`, `p78_0291_tail.asm:140293857`) and
+    // overwrites it directly at `140292019`, `14029205f`, and `140293615`.
     cw.align(16);
     let stub_lock_add_db10 = cw.pc();
     cw.emit_rel32_at(&[0xF0, 0x48, 0x01, 0x05], base + BSS_DB10)?;
@@ -2630,12 +2702,15 @@ fn worker_loop(w: usize) {
             }
         }
         if cur == last_word {
+            // Dekker Store-Load handshake with W0's `DISPATCH_EPOCH.store(SeqCst)` +
+            // `WORKERS_PARKED.load(SeqCst)`: `SeqCst` cannot relax to `Release` on x86-64 TSO
+            // without risking a lost wakeup (50 ms stall).
             WORKERS_PARKED.fetch_add(1, Ordering::SeqCst);
             cur = DISPATCH_EPOCH.load(Ordering::SeqCst);
             while cur == last_word {
                 unsafe {
                     let _ = larp_hle::wait_on_address(
-                        (&raw const DISPATCH_EPOCH).cast::<c_void>(),
+                        (&raw const DISPATCH_EPOCH.0).cast::<c_void>(),
                         (&raw const last_word).cast::<c_void>(),
                         4,
                         50,
@@ -2669,7 +2744,7 @@ fn worker_loop(w: usize) {
             let _zone = larp_tracy::zone!("p78: worker_slice");
             let prof = crate::subrender_lpt::p78_profile_enabled();
             let wt0 = if prof { crate::subrender_order::rdtsc_now() } else { 0 };
-            let bucket = DISPATCH_BUCKET_B0.load(Ordering::Acquire);
+            let bucket = DISPATCH_BUCKET_B0.load(Ordering::Relaxed);
             entry(bucket);
             if prof {
                 PROF_WORKER_TSC[w].fetch_add(
@@ -2678,12 +2753,13 @@ fn worker_loop(w: usize) {
                 );
             }
             // `SeqCst` pairs with `W0_JOIN_PARKED.store(true, SeqCst)` so `WakeByAddressSingle`
-            // is skipped completely when `W0` is still working or spinning in userspace.
+            // is skipped completely when `W0` is still working or spinning in userspace
+            // (cannot relax on x86-64 TSO without risking an `INFINITE` lost-wakeup hang).
             if B0_SLICES_DONE.fetch_add(1, Ordering::SeqCst) + 1 >= expected
                 && W0_JOIN_PARKED.load(Ordering::SeqCst)
             {
                 unsafe {
-                    WakeByAddressSingle((&raw const B0_SLICES_DONE).cast::<c_void>());
+                    WakeByAddressSingle((&raw const B0_SLICES_DONE.0).cast::<c_void>());
                 }
             }
         }
@@ -3116,7 +3192,7 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
     DISPATCH_EPOCH.store(next_word, Ordering::SeqCst);
     if WORKERS_PARKED.load(Ordering::SeqCst) != 0 {
         unsafe {
-            WakeByAddressAll((&raw const DISPATCH_EPOCH).cast::<c_void>());
+            WakeByAddressAll((&raw const DISPATCH_EPOCH.0).cast::<c_void>());
         }
     }
 
@@ -3440,6 +3516,93 @@ mod tests {
         assert_eq!(found, expected);
         assert_eq!(unsafe { swiss_find_in_table(arr.as_ptr() as usize, 0, key ^ 1) }, 0);
         assert_eq!(unsafe { swiss_find_in_table(arr.as_ptr() as usize, 1, key) }, 0);
+    }
+
+    #[test]
+    fn swiss_find_in_table_sse2_handles_high_slot_collision_and_wrap() {
+        let mut groups = vec![0xFFu8; 2 * 0x790];
+        let key: u64 = 0xDEAD_BEEF_0123_4567;
+        let mut h = key ^ (key >> 33);
+        h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+        h ^= h >> 33;
+        let h2 = (h & 0x7F) as u8;
+        let g0 = ((h as u32) >> 7) & 1;
+        let g1 = g0 ^ 1;
+        let grp0 = (g0 as usize) * 0x790;
+        let grp1 = (g1 as usize) * 0x790;
+
+        #[repr(C)]
+        struct Tbl {
+            groups_count: u32,
+            len: u32,
+            groups_ptr: usize,
+        }
+        let arr = [
+            Tbl { groups_count: 2, len: 1, groups_ptr: groups.as_ptr() as usize },
+            Tbl { groups_count: 0, len: 0, groups_ptr: 0 },
+        ];
+
+        // All tombstones (no 0x80 empty markers) must terminate and return 0.
+        assert_eq!(unsafe { swiss_find_in_table(arr.as_ptr() as usize, 0, key) }, 0);
+
+        // Home group has an h2 collision at slot 2 with a different key and no empty bytes,
+        // so probing must wrap to `g1` and match `key` at slot 15 (bit 15 of movemask).
+        groups[grp0 + 2] = h2;
+        groups[grp0 + 0x10 + 2 * 0x78..grp0 + 0x18 + 2 * 0x78]
+            .copy_from_slice(&(key ^ 0xFF00).to_le_bytes());
+        groups[grp1..grp1 + 16].fill(0x80);
+        groups[grp1 + 15] = h2;
+        groups[grp1 + 0x10 + 15 * 0x78..grp1 + 0x18 + 15 * 0x78]
+            .copy_from_slice(&key.to_le_bytes());
+        let expected = groups.as_ptr() as usize + grp1 + 0x18 + 15 * 0x78;
+        assert_eq!(unsafe { swiss_find_in_table(arr.as_ptr() as usize, 0, key) }, expected);
+
+        // An empty slot (0x80) in the home group stops probing before visiting `g1`.
+        groups[grp0 + 7] = 0x80;
+        assert_eq!(unsafe { swiss_find_in_table(arr.as_ptr() as usize, 0, key) }, 0);
+    }
+
+    #[test]
+    fn swiss_a_addr_cache_resolves_once_and_fails_closed_on_null_base() {
+        let cur_idx_cache = AtomicUsize::new(0);
+        let array_cache = AtomicUsize::new(0);
+        assert_eq!(cached_swiss_a_addrs(&cur_idx_cache, &array_cache), None);
+        assert_eq!(resolve_and_cache_swiss_a_addrs(&cur_idx_cache, &array_cache, 0), None);
+        assert_eq!(cached_swiss_a_addrs(&cur_idx_cache, &array_cache), None);
+
+        let img_origin = 0x1_4000_0000usize;
+        let expected_cur =
+            TitleDb::retail_1_0_2_1().resolve(img_origin, SymbolId::P78SwissCurIdx).unwrap();
+        let expected_arr = img_origin + BSS_SWISS_A_ARRAY;
+        assert_eq!(
+            resolve_and_cache_swiss_a_addrs(&cur_idx_cache, &array_cache, img_origin),
+            Some((expected_arr, expected_cur))
+        );
+        // Subsequent fast-path lookups read cached addresses directly without consulting TitleDb.
+        assert_eq!(
+            cached_swiss_a_addrs(&cur_idx_cache, &array_cache),
+            Some((expected_arr, expected_cur))
+        );
+    }
+
+    #[test]
+    fn dispatch_hot_atomics_live_on_disjoint_cache_lines() {
+        assert_eq!(std::mem::align_of::<CacheAligned<AtomicU32>>(), 64);
+        assert_eq!(std::mem::align_of::<CacheAligned<AtomicBool>>(), 64);
+        let addrs = [
+            (&raw const DISPATCH_EPOCH.0) as usize,
+            (&raw const B0_SLICES_DONE.0) as usize,
+            (&raw const B0_SLICED_ACTIVE.0) as usize,
+            (&raw const WORKERS_PARKED.0) as usize,
+            (&raw const W0_JOIN_PARKED.0) as usize,
+        ];
+        for &a in &addrs {
+            assert_eq!(a % 64, 0, "hot dispatch atomic {a:#x} not 64B-aligned");
+        }
+        let lines: std::collections::HashSet<usize> = addrs.into_iter().map(|a| a / 64).collect();
+        assert_eq!(lines.len(), addrs.len(), "hot dispatch atomics share a cache line: {addrs:#x?}");
     }
 
     #[test]
