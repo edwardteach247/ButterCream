@@ -633,7 +633,7 @@ impl TailOverlapInputs {
             streamline_window,
             intel_xess_fg: crate::xefg::on() || crate::xefg::wanted_now(),
             non_dlss_fg,
-            rr_active: crate::rr::ready(),
+            rr_active: crate::rr::ready() || crate::dlss::ray_reconstruction_active(),
             rr_steady_frames,
             camera_cut,
             resizing,
