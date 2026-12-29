@@ -2804,24 +2804,30 @@ fn is_packed_float(desc: &D3D12_RESOURCE_DESC) -> bool {
     desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && desc.Format == DXGI_FORMAT_R11G11B10_FLOAT
 }
 
-/// Half-resolution `R11G11B10_FLOAT` RT+UAV targets whose alias overlap causes
-/// thin red water edges at night on tight 8 GB cards (`37-legend 89a1762`, GPL-3.0-or-later).
+fn half_the_size(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    let half = |side: u64, whole: u64| side == whole / 2 || side == whole.div_ceil(2);
+    half(a.Width, b.Width) && half(a.Height.into(), b.Height.into())
+}
+
+/// Half-resolution `R11G11B10_FLOAT` textures shaders write (`UAV` or `RT+UAV`),
+/// including odd sides halved down or up (`26-mandy` `light_of_half_a_size` &
+/// `37-legend 89a1762`, GPL-3.0-or-later). The title traces water reflections into
+/// a half-res UAV target and reads it before writing elsewhere; aliasing it causes
+/// green/red water edges or rainbow canal patches.
 fn is_half_packed_target(desc: &D3D12_RESOURCE_DESC, all: &[D3D12_RESOURCE_DESC]) -> bool {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS as UAV,
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
-    let target = |d: &D3D12_RESOURCE_DESC| {
+    let light = |d: &D3D12_RESOURCE_DESC| {
         d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
             && d.Format == DXGI_FORMAT_R11G11B10_FLOAT
-            && d.Flags == (UAV | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
             && d.MipLevels == 1
             && d.DepthOrArraySize == 1
     };
-    target(desc)
-        && all.iter().any(|o| {
-            target(o) && o.Width == 2 * desc.Width && u64::from(o.Height) == 2 * u64::from(desc.Height)
-        })
+    light(desc)
+        && desc.Flags.contains(UAV)
+        && all.iter().any(|o| light(o) && half_the_size(desc, o))
 }
 
 /// Moves each member in `alone` that overlaps another member to the lowest
@@ -3384,25 +3390,71 @@ fn lay_out(
             let (mut off_half, mut pl_half) = (off_together, pl_together);
             let descs: Vec<D3D12_RESOURCE_DESC> = ones.iter().map(|o| o.desc).collect();
             let alone: Vec<usize> = (0..descs.len()).filter(|&i| is_half_packed_target(&descs[i], &descs)).collect();
-            let before = placed_bytes(&pl_half);
-            let moved = if !alone.is_empty() {
-                let items: Vec<(usize, u64, u64)> = ones.iter().map(|o| (o.heap, o.size, o.alignment)).collect();
-                apart_intervals(&items, &alone, &mut off_half, &mut pl_half)
+            static LOGGED_PACKED_MEMBERS: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED_PACKED_MEMBERS.swap(true, Relaxed) {
+                let mut groups: std::collections::BTreeMap<(u64, u32, u16, u16, u32, i32, bool), (usize, u64)> =
+                    std::collections::BTreeMap::new();
+                for (i, o) in ones.iter().enumerate() {
+                    if is_packed_float(&o.desc) {
+                        let key = (
+                            o.desc.Width,
+                            o.desc.Height,
+                            o.desc.DepthOrArraySize,
+                            o.desc.MipLevels,
+                            o.desc.Flags.0 as u32,
+                            o.desc.Dimension.0,
+                            alone.contains(&i),
+                        );
+                        let e = groups.entry(key).or_default();
+                        e.0 += 1;
+                        e.1 += o.size;
+                    }
+                }
+                let summary = groups
+                    .into_iter()
+                    .map(|((w, h, d, m, f, dim, kept), (cnt, bytes))| {
+                        format!(
+                            "{w}x{h}x{d} m{m} d{dim} f{f:#x} x{cnt} ({}MiB){}",
+                            bytes >> 20,
+                            if kept { "*" } else { "" }
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                tracing::info!(
+                    packed_members = packed_apart_members,
+                    summary = %summary,
+                    "alias pool: R11G11B10_FLOAT members (* = kept apart)"
+                );
+            }
+            if alone.is_empty() {
+                tracing::warn!(
+                    packed_apart = packed_apart_members,
+                    extra_mib = extra >> 20,
+                    used_mb,
+                    budget_mb,
+                    system_mb,
+                    "alias pool: no half-size R11G11B10_FLOAT targets found; keeping full format apart"
+                );
+                (off_apart, pl_apart)
             } else {
-                0
-            };
-            tracing::warn!(
-                packed_apart = packed_apart_members,
-                extra_mib = extra >> 20,
-                half_alone = alone.len(),
-                half_moved = moved,
-                half_extra_mib = placed_bytes(&pl_half).saturating_sub(before) >> 20,
-                used_mb,
-                budget_mb,
-                system_mb,
-                "alias pool: full R11G11B10_FLOAT isolation skipped (tight VRAM budget); half-size RT+UAV targets kept apart"
-            );
-            (off_half, pl_half)
+                let before = placed_bytes(&pl_half);
+                let items: Vec<(usize, u64, u64)> = ones.iter().map(|o| (o.heap, o.size, o.alignment)).collect();
+                let moved = apart_intervals(&items, &alone, &mut off_half, &mut pl_half);
+                tracing::warn!(
+                    packed_apart = packed_apart_members,
+                    extra_mib = extra >> 20,
+                    half_alone = alone.len(),
+                    half_moved = moved,
+                    half_extra_mib = placed_bytes(&pl_half).saturating_sub(before) >> 20,
+                    used_mb,
+                    budget_mb,
+                    system_mb,
+                    "alias pool: full R11G11B10_FLOAT isolation skipped (tight VRAM budget); half-size UAV/RT+UAV targets kept apart"
+                );
+                (off_half, pl_half)
+            }
         }
     } else {
         pack(false)
@@ -5714,18 +5766,35 @@ mod tests {
             desc(854, 480, DXGI_FORMAT_R11G11B10_FLOAT, both),
             desc(856, 480, DXGI_FORMAT_R32G32B32A32_FLOAT, both),
             desc(856, 480, DXGI_FORMAT_R11G11B10_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            desc(856, 480, DXGI_FORMAT_R11G11B10_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
             desc(856, 480, DXGI_FORMAT_R11G11B10_FLOAT, both),
         ];
         let matched: Vec<bool> = descs.iter().map(|d| is_half_packed_target(d, &descs)).collect();
-        assert_eq!(matched, [false, true, false, false, false, true]);
+        assert_eq!(matched, [false, true, false, false, true, false, true]);
         assert!(!is_half_packed_target(&descs[1], &descs[1..]));
+        // Odd side halves down or up (`26-mandy` `light_of_half_a_size`).
+        let odd = [
+            desc(1707, 960, DXGI_FORMAT_R11G11B10_FLOAT, both),
+            desc(853, 480, DXGI_FORMAT_R11G11B10_FLOAT, both),
+            desc(854, 480, DXGI_FORMAT_R11G11B10_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+        ];
+        assert_eq!(
+            odd.iter().map(|d| is_half_packed_target(d, &odd)).collect::<Vec<_>>(),
+            [false, true, true]
+        );
+        // Mip chain stays out of `half` match.
+        let mipped = [
+            desc(1712, 960, DXGI_FORMAT_R11G11B10_FLOAT, both),
+            D3D12_RESOURCE_DESC { MipLevels: 5, ..desc(856, 480, DXGI_FORMAT_R11G11B10_FLOAT, both) },
+        ];
+        assert!(!is_half_packed_target(&mipped[1], &mipped));
 
-        let items = [(0, 4 * p, p), (0, p, p), (0, p, p), (0, p, p), (0, p, p), (0, p, p)];
-        let mut offsets = vec![0u64; 6];
-        let mut placed = vec![vec![(0, 4 * p, 0), (0, p, 1), (0, p, 2), (0, p, 3), (0, p, 4), (0, p, 5)]];
-        assert_eq!(apart_intervals(&items, &[1, 5], &mut offsets, &mut placed), 2);
-        assert_eq!(offsets, [0, 4 * p, 0, 0, 0, 5 * p]);
-        assert_eq!(apart_intervals(&items, &[1, 5], &mut offsets, &mut placed), 0);
+        let items = [(0, 4 * p, p), (0, p, p), (0, p, p), (0, p, p), (0, p, p), (0, p, p), (0, p, p)];
+        let mut offsets = vec![0u64; 7];
+        let mut placed = vec![vec![(0, 4 * p, 0), (0, p, 1), (0, p, 2), (0, p, 3), (0, p, 4), (0, p, 5), (0, p, 6)]];
+        assert_eq!(apart_intervals(&items, &[1, 4, 6], &mut offsets, &mut placed), 3);
+        assert_eq!(offsets, [0, 4 * p, 0, 0, 5 * p, 0, 6 * p]);
+        assert_eq!(apart_intervals(&items, &[1, 4, 6], &mut offsets, &mut placed), 0);
     }
 
     #[test]
