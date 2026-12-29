@@ -121,7 +121,7 @@ pub(crate) fn enforce_cap_with_instance_check(
         return CapReport::default();
     };
 
-    let mut owned: Vec<(PathBuf, String, u64, SystemTime)> = Vec::new();
+    let mut owned: Vec<(PathBuf, String, u64, Option<SystemTime>)> = Vec::new();
     let mut total_bytes = 0u64;
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -135,8 +135,8 @@ pub(crate) fn enforce_cap_with_instance_check(
             continue;
         }
         let len = meta.len();
-        // Treat unreadable mtime as newest so we never guess it is oldest.
-        let modified = meta.modified().unwrap_or(SystemTime::MAX);
+        // Treat unreadable mtime as newest (None sorts after Some) so we never guess it is oldest.
+        let modified = meta.modified().ok();
         total_bytes = total_bytes.saturating_add(len);
         owned.push((entry.path(), name, len, modified));
     }
@@ -161,8 +161,13 @@ pub(crate) fn enforce_cap_with_instance_check(
         return report;
     }
 
-    // Oldest-first, breaking timestamp ties deterministically by filename.
-    owned.sort_by(|a, b| a.3.cmp(&b.3).then_with(|| a.1.cmp(&b.1)));
+    // Oldest-first (unreadable mtime last), breaking timestamp ties deterministically by filename.
+    owned.sort_by(|a, b| {
+        a.3.is_none()
+            .cmp(&b.3.is_none())
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.1.cmp(&b.1))
+    });
 
     let mut remaining = total_bytes;
     for (path, _name, len, _modified) in owned {
@@ -202,7 +207,7 @@ pub(crate) fn enforce_cap_with_instance_check(
 /// Runs the default-ON `5 GiB` exe-owned AMD `DxcCache` `.parc` cap on AMD GPUs
 /// at startup before D3D12 device initialization.
 pub(crate) fn enforce_startup_cap(exe: Option<&Path>) -> CapReport {
-    if !larp_gpu::primary_adapter_is_amd() {
+    if !larp_hle::primary_adapter_is_amd() {
         return CapReport::default();
     }
     let Some(exe) = exe else {
