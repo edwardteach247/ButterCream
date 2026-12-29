@@ -30856,6 +30856,10 @@ impl Host {
         }
         let turn = self.graphics_turn.reserve();
         self.track_graphics(number, mark, Vec::new());
+        // Record `CAUSAL_GFX` snapshot strictly under `submitted` (same lock order
+        // as `Host::signal_with`) so concurrent `send_frame` + `submit` cannot record
+        // `mark` after `mark + 1` and trip `QueueCausalClock`'s non-monotonic guard (`BNT-100`).
+        self.causal_clock.record_signal(crate::queue::CAUSAL_GFX, mark);
         self.signalled_for_copy[graphics].store(mark, Ordering::Release);
         self.signalled[graphics].store(mark, Ordering::Release);
         drop(submitted);
@@ -30878,9 +30882,6 @@ impl Host {
             let caller = queue_signal(queue, fence, value);
             let host = queue_signal(queue, &self.fences[graphics], mark)
                 .or_else(|_| queue_signal(queue, &self.fences[graphics], mark));
-            if host.is_ok() {
-                self.causal_clock.record_signal(crate::queue::CAUSAL_GFX, mark);
-            }
             (caller, host)
         };
         drop(turn);
