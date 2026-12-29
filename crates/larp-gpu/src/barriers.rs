@@ -1650,16 +1650,64 @@ fn range_covers(a: [u32; 6], b: [u32; 6]) -> bool {
     false
 }
 
+/// Always-on Stage 0 counters for `coalesce_textures_inner` (`20-tequila bf9fce82`).
+static TEX_BLOOM_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TEX_RUNS_PACKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn resource_bloom_bit(resource: usize) -> u64 {
+    1u64 << ((resource as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58)
+}
+
+/// Merges two contiguous explicit `[mip, mc, slice, sc, plane, pc]` subresource
+/// boxes along a single axis (mip, slice, or plane) when the other two axes match
+/// exactly (`20-tequila bf9fce82`, GPL-3.0-or-later). Returns `None` for flattened
+/// indices (`sub[1] == 0`), `ALL_SUBRESOURCES`, overlaps, or axis mismatches.
+#[inline]
+fn merge_adjacent_subrange(a: [u32; 6], b: [u32; 6]) -> Option<[u32; 6]> {
+    if a[0] == ALL_SUBRESOURCES || b[0] == ALL_SUBRESOURCES || a[1] == 0 || b[1] == 0 {
+        return None;
+    }
+    let (am, amc, asl, asc, ap, apc) = (a[0], a[1], a[2], a[3].max(1), a[4], a[5].max(1));
+    let (bm, bmc, bsl, bsc, bp, bpc) = (b[0], b[1], b[2], b[3].max(1), b[4], b[5].max(1));
+    if asl == bsl && asc == bsc && ap == bp && apc == bpc {
+        if am.checked_add(amc) == Some(bm) {
+            return Some([am, amc.checked_add(bmc)?, asl, asc, ap, apc]);
+        }
+        if bm.checked_add(bmc) == Some(am) {
+            return Some([bm, bmc.checked_add(amc)?, asl, asc, ap, apc]);
+        }
+    } else if am == bm && amc == bmc && ap == bp && apc == bpc {
+        if asl.checked_add(asc) == Some(bsl) {
+            return Some([am, amc, asl, asc.checked_add(bsc)?, ap, apc]);
+        }
+        if bsl.checked_add(bsc) == Some(asl) {
+            return Some([am, amc, bsl, bsc.checked_add(asc)?, ap, apc]);
+        }
+    } else if am == bm && amc == bmc && asl == bsl && asc == bsc {
+        if ap.checked_add(apc) == Some(bp) {
+            return Some([am, amc, asl, asc, ap, apc.checked_add(bpc)?]);
+        }
+        if bp.checked_add(bpc) == Some(ap) {
+            return Some([am, amc, asl, asc, bp, bpc.checked_add(apc)?]);
+        }
+    }
+    None
+}
+
 /// Deduplicates exact and range-covered (`04-jaxe` `range_dedup_textures`,
-/// ZERO global fallback!) same-resource, same-layout `UAV -> UAV` or pure
-/// read-only texture barriers within a single `Barrier` call, skipping
-/// discarding, `SYNC_SPLIT`, or `no_elide`-flagged entries.
+/// ZERO global fallback!) and packs contiguous explicit subresource boxes
+/// (`20-tequila bf9fce82`, GPL-3.0-or-later) for same-resource, same-layout
+/// `UAV -> UAV` or pure read-only texture barriers within a single `Barrier`
+/// call, skipping discarding, `SYNC_SPLIT`, or `no_elide`-flagged entries.
 fn coalesce_textures_inner(textures: &mut Vec<Texture>, mut no_elide: Option<&mut Vec<bool>>) {
     if textures.len() <= 1 {
         return;
     }
     let mut out_len = 0usize;
-    let mut eligible_seen = false;
+    let mut seen_eligible: u64 = 0;
+    let mut bloom_skips: u64 = 0;
+    let mut runs_packed: u64 = 0;
     for i in 0..textures.len() {
         let t_forbid = no_elide.as_deref().and_then(|v| v.get(i).copied()).unwrap_or(false);
         let (t_res, t_sync, t_access, t_layout, t_flags, t_discards) = {
@@ -1680,41 +1728,59 @@ fn coalesce_textures_inner(textures: &mut Vec<Texture>, mut no_elide: Option<&mu
             && t_sync[0] != SYNC_SPLIT
             && t_sync[1] != SYNC_SPLIT
             && !t_discards;
+        let res_bit = resource_bloom_bit(t_res as usize);
         let mut merged = false;
-        if eligible && eligible_seen {
-            let t_sub = textures[i].sub;
-            for j in 0..out_len {
-                let dst_forbid = no_elide.as_deref().and_then(|v| v.get(j).copied()).unwrap_or(false);
-                if dst_forbid {
-                    continue;
-                }
-                let (dst_res, dst_sync, dst_access, dst_layout, dst_sub, dst_flags, dst_discards) = {
-                    let dst = &textures[j];
-                    (dst.resource, dst.sync, dst.access, dst.layout, dst.sub, dst.flags, dst.discards_contents())
-                };
-                if dst_res == t_res
-                    && dst_layout == t_layout
-                    && dst_flags == t_flags
-                    && !dst_discards
-                {
-                    if range_covers(dst_sub, t_sub)
-                        && sync_covers(dst_sync[0], t_sync[0])
-                        && sync_covers(dst_sync[1], t_sync[1])
-                        && access_covers(dst_access[0], t_access[0])
-                        && access_covers(dst_access[1], t_access[1])
-                    {
-                        merged = true;
-                        break;
+        if eligible {
+            if (seen_eligible & res_bit) == 0 {
+                bloom_skips += 1;
+            } else {
+                let t_sub = textures[i].sub;
+                for j in 0..out_len {
+                    let dst_forbid = no_elide.as_deref().and_then(|v| v.get(j).copied()).unwrap_or(false);
+                    if dst_forbid {
+                        continue;
                     }
-                    if range_covers(t_sub, dst_sub)
-                        && sync_covers(t_sync[0], dst_sync[0])
-                        && sync_covers(t_sync[1], dst_sync[1])
-                        && access_covers(t_access[0], dst_access[0])
-                        && access_covers(t_access[1], dst_access[1])
+                    let (dst_res, dst_sync, dst_access, dst_layout, dst_sub, dst_flags, dst_discards) = {
+                        let dst = &textures[j];
+                        (dst.resource, dst.sync, dst.access, dst.layout, dst.sub, dst.flags, dst.discards_contents())
+                    };
+                    if dst_res == t_res
+                        && dst_layout == t_layout
+                        && dst_flags == t_flags
+                        && !dst_discards
+                        && dst_sync[0] != SYNC_NONE
+                        && dst_sync[1] != SYNC_NONE
+                        && dst_sync[0] != SYNC_SPLIT
+                        && dst_sync[1] != SYNC_SPLIT
                     {
-                        textures[j] = textures[i];
-                        merged = true;
-                        break;
+                        if range_covers(dst_sub, t_sub)
+                            && sync_covers(dst_sync[0], t_sync[0])
+                            && sync_covers(dst_sync[1], t_sync[1])
+                            && access_covers(dst_access[0], t_access[0])
+                            && access_covers(dst_access[1], t_access[1])
+                        {
+                            merged = true;
+                            break;
+                        }
+                        if range_covers(t_sub, dst_sub)
+                            && sync_covers(t_sync[0], dst_sync[0])
+                            && sync_covers(t_sync[1], dst_sync[1])
+                            && access_covers(t_access[0], dst_access[0])
+                            && access_covers(t_access[1], dst_access[1])
+                        {
+                            textures[j] = textures[i];
+                            merged = true;
+                            break;
+                        }
+                        if dst_sync == t_sync
+                            && dst_access == t_access
+                            && let Some(packed) = merge_adjacent_subrange(dst_sub, t_sub)
+                        {
+                            textures[j].sub = packed;
+                            runs_packed += 1;
+                            merged = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -1729,7 +1795,7 @@ fn coalesce_textures_inner(textures: &mut Vec<Texture>, mut no_elide: Option<&mu
                 }
             }
             if eligible {
-                eligible_seen = true;
+                seen_eligible |= res_bit;
             }
             out_len += 1;
         }
@@ -1737,6 +1803,19 @@ fn coalesce_textures_inner(textures: &mut Vec<Texture>, mut no_elide: Option<&mu
     textures.truncate(out_len);
     if let Some(flags) = no_elide {
         flags.truncate(out_len);
+    }
+    if bloom_skips != 0 {
+        TEX_BLOOM_SKIPS.fetch_add(bloom_skips, std::sync::atomic::Ordering::Relaxed);
+    }
+    if runs_packed != 0 {
+        let total = TEX_RUNS_PACKED.fetch_add(runs_packed, std::sync::atomic::Ordering::Relaxed) + runs_packed;
+        if total == runs_packed {
+            tracing::info!(
+                packed = runs_packed,
+                bloom_skips = TEX_BLOOM_SKIPS.load(std::sync::atomic::Ordering::Relaxed),
+                "barriers: coalesce_textures packed adjacent subresource runs (first emit)"
+            );
+        }
     }
 }
 
@@ -14843,6 +14922,62 @@ mod scoped_copy_tests {
         coalesce_textures(&mut tex);
         assert_eq!(tex.len(), 1);
         assert_eq!(tex[0].sub, [0, 4, 0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn coalesce_textures_packs_contiguous_subranges_and_preserves_split_and_no_elide() {
+        assert_eq!(
+            merge_adjacent_subrange([0, 2, 0, 1, 0, 1], [2, 2, 0, 1, 0, 1]),
+            Some([0, 4, 0, 1, 0, 1])
+        );
+        assert_eq!(
+            merge_adjacent_subrange([0, 2, 1, 1, 0, 1], [0, 2, 0, 1, 0, 1]),
+            Some([0, 2, 0, 2, 0, 1])
+        );
+        assert_eq!(
+            merge_adjacent_subrange([0, 2, 0, 2, 0, 1], [0, 2, 0, 2, 1, 1]),
+            Some([0, 2, 0, 2, 0, 2])
+        );
+        // Non-contiguous, mismatched extents, flattened indices, or ALL_SUBRESOURCES never merge.
+        assert_eq!(merge_adjacent_subrange([0, 1, 0, 1, 0, 1], [2, 1, 0, 1, 0, 1]), None);
+        assert_eq!(merge_adjacent_subrange([0, 2, 0, 2, 0, 1], [2, 1, 0, 1, 0, 1]), None);
+        assert_eq!(merge_adjacent_subrange([0, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0]), None);
+        assert_eq!(merge_adjacent_subrange(WHOLE, [0, 1, 0, 1, 0, 1]), None);
+
+        let res_a = 0x2000 as *mut std::ffi::c_void;
+        let res_b = 0x3000 as *mut std::ffi::c_void;
+        let base_uav = |resource, sub, sync| Texture {
+            sync,
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS],
+            resource,
+            sub,
+            flags: 0,
+        };
+        let bloom_before = TEX_BLOOM_SKIPS.load(std::sync::atomic::Ordering::Relaxed);
+        let packed_before = TEX_RUNS_PACKED.load(std::sync::atomic::Ordering::Relaxed);
+        let mut tex = vec![
+            base_uav(res_a, [0, 2, 0, 1, 0, 1], [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING]),
+            base_uav(res_a, [2, 2, 0, 1, 0, 1], [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING]),
+            base_uav(res_a, [0, 4, 1, 1, 0, 1], [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING]),
+            // Distinct resource misses the bloom filter on first sight.
+            base_uav(res_b, [0, 1, 0, 1, 0, 1], [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING]),
+            // SYNC_SPLIT half-barrier and no_elide-flagged entry must never be absorbed.
+            base_uav(res_a, [0, 4, 0, 2, 0, 1], [SYNC_SPLIT, SYNC_COMPUTE_SHADING]),
+            base_uav(res_a, [0, 4, 2, 1, 0, 1], [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING]),
+        ];
+        let mut no_elide = vec![false, false, false, false, false, true];
+        coalesce_textures_inner(&mut tex, Some(&mut no_elide));
+        assert_eq!(tex.len(), 4);
+        assert_eq!(no_elide.len(), 4);
+        assert_eq!(tex[0].resource, res_a);
+        assert_eq!(tex[0].sub, [0, 4, 0, 2, 0, 1]);
+        assert_eq!(tex[1].resource, res_b);
+        assert_eq!(tex[2].sync[0], SYNC_SPLIT);
+        assert_eq!(tex[3].sub, [0, 4, 2, 1, 0, 1]);
+        assert!(no_elide[3]);
+        assert!(TEX_BLOOM_SKIPS.load(std::sync::atomic::Ordering::Relaxed) >= bloom_before + 2);
+        assert!(TEX_RUNS_PACKED.load(std::sync::atomic::Ordering::Relaxed) >= packed_before + 2);
     }
 
     #[test]

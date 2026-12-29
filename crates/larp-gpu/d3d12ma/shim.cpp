@@ -535,25 +535,29 @@ static inline D3D12_RESOURCE_ALLOCATION_INFO raw_allocation_info(ID3D12Device* d
 // A host that cannot place on 4 KiB answers with the default alignment, with a size made larger so
 // that it can align the texture itself (vkd3d-proton, where the driver wants more), or with no
 // size: each leaves `desc` as it was.
-// Conservative mip-0 byte check matching D3D12's 4 KiB placement rule:
-// 4 KiB alignment is only legal when the most detailed mip fits in <= 16 tiles (64 KiB).
-// Returns false for common shapes whose mip 0 exceeds 64 KiB to avoid D3D12 id=1380 warnings
-// and wasted GetResourceAllocationInfo crossings.
+// Exact 4 KiB tile-shape check matching D3D12's small-resource placement rule
+// (mirroring `GetSmallAlignmentTileShape` / `CanUseSmallAlignment` in D3D12MemAlloc.cpp):
+// 4 KiB alignment is only legal when mip 0 spans <= 16 4 KiB tiles. Previously checking
+// `bx * by * bz * bpb <= 65536` mis-allowed shapes like 64x64x1 R32_UINT TEXTURE3D
+// (32 tiles of 16x8x8 > 16 max), triggering D3D12 id=1380 warnings and wasted crossings.
 static bool mip0_may_fit_64k(const D3D12_RESOURCE_DESC* desc) {
+    if (desc->Width == 0 || desc->Height == 0) return false;
     UINT64 bx = desc->Width;
-    UINT64 by = desc->Height;
+    UINT64 by = (desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) ? 1 : desc->Height;
     UINT64 bz = (desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? desc->DepthOrArraySize : 1;
+    if (bz == 0) return false;
+    bool compressed = false;
     UINT64 bpb = 0; // bytes per pixel or per 4x4 block
     switch (desc->Format) {
         case DXGI_FORMAT_BC1_TYPELESS: case DXGI_FORMAT_BC1_UNORM: case DXGI_FORMAT_BC1_UNORM_SRGB:
         case DXGI_FORMAT_BC4_TYPELESS: case DXGI_FORMAT_BC4_UNORM: case DXGI_FORMAT_BC4_SNORM:
-            bx = (bx + 3) / 4; by = (by + 3) / 4; bpb = 8; break;
+            compressed = true; bx = (bx + 3) / 4; by = (by + 3) / 4; bpb = 8; break;
         case DXGI_FORMAT_BC2_TYPELESS: case DXGI_FORMAT_BC2_UNORM: case DXGI_FORMAT_BC2_UNORM_SRGB:
         case DXGI_FORMAT_BC3_TYPELESS: case DXGI_FORMAT_BC3_UNORM: case DXGI_FORMAT_BC3_UNORM_SRGB:
         case DXGI_FORMAT_BC5_TYPELESS: case DXGI_FORMAT_BC5_UNORM: case DXGI_FORMAT_BC5_SNORM:
         case DXGI_FORMAT_BC6H_TYPELESS: case DXGI_FORMAT_BC6H_UF16: case DXGI_FORMAT_BC6H_SF16:
         case DXGI_FORMAT_BC7_TYPELESS: case DXGI_FORMAT_BC7_UNORM: case DXGI_FORMAT_BC7_UNORM_SRGB:
-            bx = (bx + 3) / 4; by = (by + 3) / 4; bpb = 16; break;
+            compressed = true; bx = (bx + 3) / 4; by = (by + 3) / 4; bpb = 16; break;
         case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT:
         case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT:
             bpb = 16; break;
@@ -591,7 +595,40 @@ static bool mip0_may_fit_64k(const D3D12_RESOURCE_DESC* desc) {
         default:
             return true;
     }
-    return bx <= 65536 && by <= 65536 && bz <= 65536 && (bx * by * bz * bpb) <= 65536;
+    UINT64 tw = 0, th = 1, td = 1;
+    switch (desc->Dimension) {
+        case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
+            if (compressed) return false;
+            tw = 4096 / bpb;
+            break;
+        case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
+            switch (bpb) {
+                case 1:  tw = 64; th = 64; break;
+                case 2:  tw = 64; th = 32; break;
+                case 4:  tw = 32; th = 32; break;
+                case 8:  tw = 32; th = 16; break;
+                case 16: tw = 16; th = 16; break;
+                default: return false;
+            }
+            break;
+        case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
+            switch (bpb) {
+                case 1:  tw = 16; th = 16; td = 16; break;
+                case 2:  tw = 16; th = 16; td = 8;  break;
+                case 4:  tw = 16; th = 8;  td = 8;  break;
+                case 8:  tw = 8;  th = 8;  td = 8;  break;
+                case 16: tw = 8;  th = 8;  td = 4;  break;
+                default: return false;
+            }
+            break;
+        default:
+            return false;
+    }
+    if (bx > tw * 16 || by > th * 16 || bz > td * 16) return false;
+    const UINT64 tx = (bx + tw - 1) / tw;
+    const UINT64 ty = (by + th - 1) / th;
+    const UINT64 tz = (bz + td - 1) / td;
+    return (tx * ty <= 16) && (tx * ty * tz <= 16);
 }
 
 static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_ALLOCATION_INFO* whole) {

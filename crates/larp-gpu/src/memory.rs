@@ -78,6 +78,9 @@ struct Memory {
     staged_offsets: Vec<u32>,
     /// Nonzero entries, populated only when staged directory mode is active.
     occupied: BTreeSet<u32>,
+    /// O(1) folded 1 MiB bucket counts + retirement generations backing
+    /// `Memory::map` TLS caching and bucket-empty fast skips (`recompdev/tequila` `8626d11f`).
+    hints: Hints,
     faults: (ID3D12Resource, *mut u32, u64),
     /// Copy `n` is `copies[n - 1]`; None: a number given back
     /// ([`Memory::give_back`]), free for the next copy.
@@ -213,13 +216,175 @@ static DIR_PUBLISHED_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 static DIR_PUBLISH_BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DIR_SYNCED_HEAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Always-on Stage 0 counters for `FN2-MEM.4`.
+/// Always-on Stage 0 counters for `FN2-MEM.4` and `NS3-9.4` `Hints`.
 static MEMORY_FAULTS_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MEMORY_PREREG_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MEMORY_PREREG_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MEMORY_RECENT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MEMORY_BUCKET_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MEMORY_PREREG_BUCKET_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MEMORY_LAST_LOG_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MEMORY_FIRST_PREREG_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static MEMORY_FIRST_FAULT_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+const HINT_BUCKETS: usize = 16_384; // 1 MiB folded buckets (address >> 20)
+const HINT_RETIRED: usize = 1_024; // retirement generation slots per hashed 64 KiB page
+#[cfg(test)]
+const HINT_MAX_SPAN_BUCKETS: u64 = 64;
+const RECENT_SETS: usize = 16;
+const RECENT_SLOTS: usize = 4;
+
+#[inline]
+fn page_hash(page: u64) -> u64 {
+    page.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+#[inline]
+fn bucket_index(region_1m: u64) -> usize {
+    (region_1m as usize) % HINT_BUCKETS
+}
+
+/// O(1) folded 1 MiB bucket counts + per-page retirement generations adapted
+/// from `recompdev/tequila` `8626d11f` (GPL-3.0-or-later). Collisions are
+/// conservative: they only fall through to the exact lookup.
+struct Hints {
+    id: u64,
+    starts: Box<[std::sync::atomic::AtomicU64]>,
+    retired: Box<[std::sync::atomic::AtomicU64]>,
+}
+
+impl Hints {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            starts: (0..HINT_BUCKETS)
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            retired: (0..HINT_RETIRED)
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+        }
+    }
+
+    #[inline]
+    fn bucket(&self, region_1m: u64) -> &std::sync::atomic::AtomicU64 {
+        &self.starts[bucket_index(region_1m)]
+    }
+
+    #[inline]
+    fn bucket_empty(&self, address: u64) -> bool {
+        self.bucket(address >> 20)
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn span_empty(&self, address: u64, len: u64) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let first = address >> 20;
+        let last = address.saturating_add(len - 1) >> 20;
+        last - first < HINT_MAX_SPAN_BUCKETS
+            && (first..=last).all(|r| {
+                self.bucket(r).load(std::sync::atomic::Ordering::Acquire) == 0
+            })
+    }
+
+    #[inline]
+    fn generation(&self, page: u64) -> &std::sync::atomic::AtomicU64 {
+        &self.retired[(page_hash(page) >> 54) as usize]
+    }
+
+    #[inline]
+    fn insert_page(&self, page: u64) {
+        // 1 MiB = 16 * 64 KiB pages (`page >> 4 == (page * PAGE) >> 20`).
+        self.bucket(page >> 4)
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline]
+    fn remove_page(&self, page: u64) {
+        // Revoke any TLS `RECENT_PAGES` entry before dropping the bucket count.
+        self.generation(page)
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.bucket(page >> 4)
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline]
+    fn recent_hit(&self, page: u64, page_gen: u64, frame: u64) -> bool {
+        RECENT_PAGES.with(|sets| {
+            let set = &sets[(page_hash(page) >> 60) as usize];
+            for slot in &set.slots {
+                if let Some(hit) = slot.get()
+                    && hit.id == self.id
+                    && hit.page == page
+                    && hit.generation == page_gen
+                    && hit.frame == frame
+                {
+                    return true;
+                }
+            }
+            false
+        })
+    }
+
+    #[inline]
+    fn record_recent(&self, page: u64, page_gen: u64, frame: u64) {
+        RECENT_PAGES.with(|sets| {
+            let set = &sets[(page_hash(page) >> 60) as usize];
+            let next = set.next.get();
+            set.slots[next].set(Some(RecentPage {
+                id: self.id,
+                page,
+                generation: page_gen,
+                frame,
+            }));
+            set.next.set((next + 1) % RECENT_SLOTS);
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RecentPage {
+    id: u64,
+    page: u64,
+    generation: u64,
+    frame: u64,
+}
+
+#[derive(Default)]
+struct RecentSet {
+    slots: [std::cell::Cell<Option<RecentPage>>; RECENT_SLOTS],
+    next: std::cell::Cell<usize>,
+}
+
+thread_local! {
+    static RECENT_PAGES: [RecentSet; RECENT_SETS] = Default::default();
+}
+
+/// Folded 1 MiB bucket counts for `PREREG_SLABS` so `unregister_slab` skips
+/// locking and scanning `PREREG_SLABS` on empty 1 MiB regions.
+static PREREG_STARTS: [std::sync::atomic::AtomicU64; HINT_BUCKETS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; HINT_BUCKETS];
+
+#[inline]
+fn prereg_bucket_empty(start: u64) -> bool {
+    PREREG_STARTS[bucket_index(start >> 20)].load(std::sync::atomic::Ordering::Acquire) == 0
+}
+
+#[inline]
+fn prereg_bucket_add(start: u64) {
+    PREREG_STARTS[bucket_index(start >> 20)].fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+fn prereg_bucket_sub(start: u64) {
+    PREREG_STARTS[bucket_index(start >> 20)].fetch_sub(1, std::sync::atomic::Ordering::Release);
+}
 
 const PREREG_QUEUE_CAP: usize = 512;
 const PREREG_MAX_COPIES: usize = 768; // reserve >=255 of COPIES=1023 for dynamic discoveries
@@ -257,7 +422,12 @@ fn log_stage0() {
     let mf = MEMORY_FAULTS_SEEN.load(Relaxed);
     let ph = MEMORY_PREREG_HITS.load(Relaxed);
     let pb = MEMORY_PREREG_BYTES.load(Relaxed);
-    tracing::info!("fn2_mem4_memory: memory_faults={mf} memory_faults_seen={mf} memory_prereg_hits={ph} memory_prereg_bytes={pb}");
+    let rh = MEMORY_RECENT_HITS.load(Relaxed);
+    let bs = MEMORY_BUCKET_SKIPS.load(Relaxed);
+    let pbs = MEMORY_PREREG_BUCKET_SKIPS.load(Relaxed);
+    tracing::info!(
+        "fn2_mem4_memory: memory_faults={mf} memory_faults_seen={mf} memory_prereg_hits={ph} memory_prereg_bytes={pb} memory_recent_hits={rh} memory_bucket_skips={bs} prereg_bucket_skips={pbs}"
+    );
 }
 
 /// Always-on Stage 0 counter of reactive shader memory faults seen since boot.
@@ -293,7 +463,12 @@ pub(crate) fn pre_register_slab(start: u64, len: u64) {
     register_stage0_exit_log();
     {
         let mut q = PREREG_SLABS.lock().unwrap_or_else(|e| e.into_inner());
-        prereg_insert(&mut q, start, len);
+        if let Some(evicted) = prereg_insert(&mut q, start, len) {
+            if let Some(old_start) = evicted {
+                prereg_bucket_sub(old_start);
+            }
+            prereg_bucket_add(start);
+        }
     }
     PREREG_DIRTY.store(true, std::sync::atomic::Ordering::Release);
     PREREG_FRESH.store(true, std::sync::atomic::Ordering::Release);
@@ -310,28 +485,37 @@ pub(crate) fn unregister_slab(start: u64) {
     if start == 0 || !PREREG_DIRTY.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
+    if prereg_bucket_empty(start) {
+        MEMORY_PREREG_BUCKET_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
     let mut q = PREREG_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+    let before = q.len();
     q.retain(|s| s.start != start);
+    for _ in 0..(before - q.len()) {
+        prereg_bucket_sub(start);
+    }
     if q.is_empty() {
         PREREG_DIRTY.store(false, std::sync::atomic::Ordering::Release);
         PREREG_FRESH.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
-fn prereg_insert(queue: &mut Vec<PreregSlab>, start: u64, len: u64) {
+/// Inserts or widens `start` inside `queue`. Returns `None` when an existing
+/// entry was updated in place, or `Some(evicted_start)` when a new entry was pushed.
+fn prereg_insert(queue: &mut Vec<PreregSlab>, start: u64, len: u64) -> Option<Option<u64>> {
     if let Some(existing) = queue.iter_mut().find(|s| s.start == start) {
         existing.len = existing.len.max(len);
         existing.retries_left = PREREG_MAX_RETRIES;
-        return;
+        return None;
     }
-    if queue.len() >= PREREG_QUEUE_CAP {
-        queue.remove(0);
-    }
+    let evicted = (queue.len() >= PREREG_QUEUE_CAP).then(|| queue.remove(0).start);
     queue.push(PreregSlab {
         start,
         len,
         retries_left: PREREG_MAX_RETRIES,
     });
+    Some(evicted)
 }
 
 /// Runs pre-registration over `slabs` using `is_mapped` and `try_map`, keeping
@@ -494,6 +678,7 @@ impl Memory {
             copy_numbers: vec![0; MEMORY_PAGES as usize],
             staged_offsets,
             occupied: BTreeSet::new(),
+            hints: Hints::new(),
             faults,
             copies: Vec::new(),
             by_shadow: HashMap::new(),
@@ -521,12 +706,25 @@ impl Memory {
         if page >= u64::from(MEMORY_PAGES) - 1 {
             return Err("past the directory");
         }
-        let n = self.copy_number(page);
-        if n != 0 {
-            if let Some(Some(c)) = self.copies.get(usize::from(n) - 1) {
-                c_used(c, self.now);
-            }
+        let page_gen = self
+            .hints
+            .generation(page)
+            .load(std::sync::atomic::Ordering::Acquire);
+        if self.hints.recent_hit(page, page_gen, self.now) {
+            MEMORY_RECENT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(());
+        }
+        if self.hints.bucket_empty(page * PAGE) {
+            MEMORY_BUCKET_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            let n = self.copy_number(page);
+            if n != 0 {
+                if let Some(Some(c)) = self.copies.get(usize::from(n) - 1) {
+                    c_used(c, self.now);
+                }
+                self.hints.record_recent(page, page_gen, self.now);
+                return Ok(());
+            }
         }
         let start = page * PAGE;
         // A shader's pointer, or a constant taken for an address, may be
@@ -634,6 +832,13 @@ impl Memory {
         }
         if let Some(Some(c)) = self.copies.get(n) {
             c_used(c, self.now);
+            if self.copy_number(page) != 0 {
+                let latest_gen = self
+                    .hints
+                    .generation(page)
+                    .load(std::sync::atomic::Ordering::Acquire);
+                self.hints.record_recent(page, latest_gen, self.now);
+            }
         }
         Ok(())
     }
@@ -647,15 +852,21 @@ impl Memory {
     /// `(page, offset)` in `pending_pages` so GPU copy numbers are published
     /// only after every live view heap holds its updated raw UAV slot (`#4942`).
     fn fill(&mut self, page: u64, n: CopyNumber, offset: u32) {
-        let page = page as usize;
-        self.copy_numbers[page] = n;
+        let page_idx = page as usize;
+        let prev = self.copy_numbers[page_idx];
+        self.copy_numbers[page_idx] = n;
+        if prev == 0 && n != 0 {
+            self.hints.insert_page(page);
+        } else if prev != 0 && n == 0 {
+            self.hints.remove_page(page);
+        }
         if self.directory.is_none() {
-            self.staged_offsets[page] = offset;
-            self.occupied.insert(page as u32);
-            self.directory_changed(page as u32);
+            self.staged_offsets[page_idx] = offset;
+            self.occupied.insert(page_idx as u32);
+            self.directory_changed(page_idx as u32);
             return;
         }
-        self.pending_pages.push((page as u32, offset));
+        self.pending_pages.push((page_idx as u32, offset));
     }
 
     /// Publishes staged ReBAR directory entries in two passes around a single
@@ -689,13 +900,17 @@ impl Memory {
     /// Empties directory entry `page`: the number first, so that a shader
     /// that sees no number reads no offset.
     fn empty(&mut self, page: u64) {
-        let page = page as usize;
-        let at = page * 2;
-        self.copy_numbers[page] = 0;
+        let page_idx = page as usize;
+        let at = page_idx * 2;
+        let prev = self.copy_numbers[page_idx];
+        self.copy_numbers[page_idx] = 0;
+        if prev != 0 {
+            self.hints.remove_page(page);
+        }
         let Some((_, mapping, _)) = &self.directory else {
-            self.staged_offsets[page] = 0;
-            self.occupied.remove(&(page as u32));
-            self.directory_changed(page as u32);
+            self.staged_offsets[page_idx] = 0;
+            self.occupied.remove(&(page_idx as u32));
+            self.directory_changed(page_idx as u32);
             return;
         };
         // SAFETY: inside the directory's mapping.
@@ -780,6 +995,9 @@ impl Memory {
         let drained = {
             let mut q = PREREG_SLABS.lock().unwrap_or_else(|e| e.into_inner());
             let out = std::mem::take(&mut *q);
+            for s in &out {
+                prereg_bucket_sub(s.start);
+            }
             PREREG_DIRTY.store(false, std::sync::atomic::Ordering::Release);
             PREREG_FRESH.store(false, std::sync::atomic::Ordering::Release);
             out
@@ -805,6 +1023,7 @@ impl Memory {
             let mut q = PREREG_SLABS.lock().unwrap_or_else(|e| e.into_inner());
             for s in retry {
                 if !q.iter().any(|existing| existing.start == s.start) && q.len() < PREREG_QUEUE_CAP {
+                    prereg_bucket_add(s.start);
                     q.push(s);
                 }
             }
@@ -1050,6 +1269,9 @@ pub(crate) fn report(frames: f64) {
     let dir_heaps = DIR_SYNCED_HEAPS.swap(0, Relaxed);
     let mf = MEMORY_FAULTS_SEEN.load(Relaxed);
     let ph = MEMORY_PREREG_HITS.load(Relaxed);
+    let rh = MEMORY_RECENT_HITS.load(Relaxed);
+    let bs = MEMORY_BUCKET_SKIPS.load(Relaxed);
+    let pbs = MEMORY_PREREG_BUCKET_SKIPS.load(Relaxed);
     let per = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / frames / (1 << 20) as f64;
     tracing::debug!(
@@ -1058,7 +1280,8 @@ pub(crate) fn report(frames: f64) {
          number, {:.1} lists looked over the numbered copies and brought {:.0} copies up to date ({:.1} MB), left \
          out {:.0} named by none in the last {IDLE_FRAMES} frames ({:.1} MB); \
          dir_published_pages={dir_pages}, dir_publish_batches={dir_batches}, dir_synced_heaps={dir_heaps}, \
-         memory_faults={mf}, memory_faults_seen={mf}, memory_prereg_hits={ph}",
+         memory_faults={mf}, memory_faults_seen={mf}, memory_prereg_hits={ph}, \
+         memory_recent_hits={rh}, memory_bucket_skips={bs}, prereg_bucket_skips={pbs}",
         per(given_back),
         per(no_number),
         per(w[W_LISTS]),
@@ -1641,6 +1864,9 @@ mod tests {
             let mut q = PREREG_SLABS.lock().unwrap();
             let mine: Vec<PreregSlab> = q.iter().copied().filter(|s| s.start == slab).collect();
             q.retain(|s| s.start != slab);
+            for s in &mine {
+                prereg_bucket_sub(s.start);
+            }
             mine
         };
         assert_eq!(queued.len(), 1);
@@ -1663,6 +1889,92 @@ mod tests {
         let reactive_faults = u64::from(!directory.borrow().contains(&slab));
         assert_eq!(reactive_faults, 0);
         unregister_slab(slab);
+    }
+
+    #[test]
+    fn hints_handle_boundary_crossing_spans_collisions_and_refcounts() {
+        let hints = Hints::new();
+        let boundary = (1u64 << 20) - 1;
+        let page_before = boundary / PAGE; // 15 (region 0)
+        let page_after = (1u64 << 20) / PAGE; // 16 (region 1)
+        let colliding_page = page_before + ((HINT_BUCKETS as u64) << 4);
+        assert!(hints.span_empty(boundary, 2));
+        assert!(hints.bucket_empty(boundary));
+
+        hints.insert_page(page_before);
+        hints.insert_page(colliding_page);
+        assert!(!hints.bucket_empty(boundary));
+        assert!(!hints.span_empty(boundary, 2));
+        assert!(hints.bucket_empty(1u64 << 20));
+        // Empty spans and huge spans (> HINT_MAX_SPAN_BUCKETS MiB) remain conservative.
+        assert!(hints.span_empty(boundary, 0));
+        assert!(!hints.span_empty(0, (HINT_MAX_SPAN_BUCKETS + 1) << 20));
+
+        // Removing one colliding entry must keep the bucket occupied for the other.
+        hints.remove_page(page_before);
+        assert!(!hints.bucket_empty(boundary));
+        hints.remove_page(colliding_page);
+        assert!(hints.bucket_empty(boundary));
+        assert!(hints.span_empty(boundary, 2));
+
+        // Page inserted strictly after the 1 MiB boundary lights up the crossing span.
+        hints.insert_page(page_after);
+        assert!(hints.bucket_empty(boundary));
+        assert!(!hints.span_empty(boundary, 2));
+        hints.remove_page(page_after);
+        assert!(hints.span_empty(boundary, 2));
+    }
+
+    #[test]
+    fn hints_recent_tls_hits_respect_frame_generation_and_instance_id() {
+        let a = Hints::new();
+        let b = Hints::new();
+        let page = 0x2468u64;
+        let gen0 = a.generation(page).load(std::sync::atomic::Ordering::Acquire);
+        a.insert_page(page);
+        a.record_recent(page, gen0, 10);
+
+        // Same instance, generation, and frame hits TLS; frame change or other instance misses.
+        assert!(a.recent_hit(page, gen0, 10));
+        assert!(!a.recent_hit(page, gen0, 11));
+        assert!(!b.recent_hit(page, gen0, 10));
+
+        // Removing the page bumps its retirement generation and invalidates TLS immediately.
+        a.remove_page(page);
+        let gen1 = a.generation(page).load(std::sync::atomic::Ordering::Acquire);
+        assert_ne!(gen0, gen1);
+        assert!(!a.recent_hit(page, gen1, 10));
+
+        // Cross-thread removal also revokes this thread's cached entry.
+        a.insert_page(page);
+        a.record_recent(page, gen1, 12);
+        assert!(a.recent_hit(page, gen1, 12));
+        std::thread::scope(|s| {
+            s.spawn(|| a.remove_page(page));
+        });
+        let gen2 = a.generation(page).load(std::sync::atomic::Ordering::Acquire);
+        assert_ne!(gen1, gen2);
+        assert!(!a.recent_hit(page, gen2, 12));
+    }
+
+    #[test]
+    fn prereg_bucket_skips_empty_1m_regions_and_cleans_up_on_unregister() {
+        let slab = 0x18_0000_0000u64;
+        let empty = 0x19_0000_0000u64;
+        assert!(prereg_bucket_empty(slab));
+        assert!(prereg_bucket_empty(empty));
+
+        pre_register_slab(slab, PAGE);
+        pre_register_slab(slab, 2 * PAGE); // dedup + widen must not double-count bucket
+        assert!(!prereg_bucket_empty(slab));
+
+        let skips_before = MEMORY_PREREG_BUCKET_SKIPS.load(std::sync::atomic::Ordering::Relaxed);
+        unregister_slab(empty);
+        let skips_after = MEMORY_PREREG_BUCKET_SKIPS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(skips_after >= skips_before + 1);
+
+        unregister_slab(slab);
+        assert!(prereg_bucket_empty(slab));
     }
 }
 
