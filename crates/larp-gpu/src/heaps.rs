@@ -47,7 +47,7 @@
 //! installed under the lock afterwards, its number looked for again there
 //! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::{Condvar, Mutex, Once, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
@@ -1064,8 +1064,12 @@ struct RetiredHeap {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for RetiredHeap {}
 
-static RETIRE: Mutex<Vec<RetiredHeap>> = Mutex::new(Vec::new());
+static RETIRE: Mutex<VecDeque<RetiredHeap>> = Mutex::new(VecDeque::new());
 static RETIRE_WAKE: Condvar = Condvar::new();
+/// Active depth of synchronous OOM retirement flushes (`278bccfa`); while > 0,
+/// `larp-heap-retire` drops without pacing pauses and new card retirements
+/// bypass deferral so the single OOM retry sees freed VRAM immediately.
+static RETIRE_FLUSH_DEPTH: AtomicU32 = AtomicU32::new(0);
 
 fn kind_from_index(i: usize) -> Option<Kind> {
     match i {
@@ -1372,18 +1376,125 @@ fn card_transient_has_headroom(hs: u64) -> bool {
         .is_some_and(|f| card_transient_has_headroom_for(f.used, hs, f.budget))
 }
 
+/// Non-OOM over-budget grace window (`2_000 ms`, strictly under `IDLE_MS = 2_500`):
+/// retains already-allocated recycle caps across brief DXGI `used > budget`
+/// excursions on focused, non-critical hosts so `8 GB` DXR `4K` avoids repeated
+/// urgent drains and synchronous WDDM `CreateHeap` convoys without altering
+/// `<= 4.5 GiB` Maxwell or `> 8.5 GiB` GPUs.
+pub(crate) const OVER_BUDGET_GRACE_MS: u64 = 2_000;
+
+/// Single lock-free monotonic timestamp (`started_ms + 1`) when DXGI first
+/// reported `used > budget`, or `0` while `used <= budget` (shared with `texheap`).
+static OVER_BUDGET_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Advances an `OVER_BUDGET_SINCE_MS` atomic (`0` = at/below budget, `>= 1` =
+/// `started_ms + 1`) and returns continuous over-budget duration in ms.
 #[inline]
-fn below_dxgi_budget() -> bool {
-    crate::cardmem::cached_figures().is_some_and(|f| f.budget > 0 && f.used <= f.budget)
+fn step_over_budget_ms(since: &AtomicU64, over_budget: bool, now_ms: u64) -> u64 {
+    if !over_budget {
+        if since.load(Ordering::Relaxed) != 0 {
+            since.store(0, Ordering::Release);
+        }
+        return 0;
+    }
+    let encoded = now_ms.saturating_add(1);
+    let prev = since.load(Ordering::Acquire);
+    if prev != 0 {
+        return encoded.saturating_sub(prev);
+    }
+    match since.compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) | Err(0) => 0,
+        Err(actual) => encoded.saturating_sub(actual),
+    }
+}
+
+/// Updates and returns the current continuous DXGI `used > budget` duration in ms.
+/// Reuses `cardmem::cached_figures()` (which already reflects `BudgetHold` from `S-10`).
+#[inline]
+pub(crate) fn observe_over_budget_ms(now_ms: u64) -> u64 {
+    let over = crate::cardmem::cached_figures().is_some_and(|f| f.over_budget());
+    step_over_budget_ms(&OVER_BUDGET_SINCE_MS, over, now_ms)
+}
+
+/// Pure non-OOM over-budget grace predicate shared by `heaps` and `texheap`.
+/// Immediately returns `false` on true OOM, `CommitPressure::Critical`,
+/// `device_lost`, unfocused window, or once `over_budget_ms >= OVER_BUDGET_GRACE_MS`.
+#[inline]
+pub(crate) const fn over_budget_grace_active(
+    is_oom: bool,
+    focused: bool,
+    commit_critical: bool,
+    device_lost: bool,
+    over_budget_ms: u64,
+) -> bool {
+    !is_oom
+        && focused
+        && !commit_critical
+        && !device_lost
+        && over_budget_ms < OVER_BUDGET_GRACE_MS
+}
+
+/// Pure recycle-only budget gate for [`burst_recycle_cap_for`]:
+/// - Fails closed (`false`) when DXGI budget is unknown (`!budget_known`).
+/// - Immediately drops to `false` on true OOM, `CommitPressure::Critical`,
+///   `device_lost`, or unfocused window.
+/// - Permits retaining already-allocated burst heaps while `used <= budget`
+///   OR during the non-OOM `2_000 ms` grace window (`over_budget_ms < 2_000`).
+/// Never gates speculative prewarming (`start_warmer`/`request_warm`).
+#[inline]
+const fn recycle_budget_allows(
+    budget_known: bool,
+    below_budget: bool,
+    is_oom: bool,
+    focused: bool,
+    commit_critical: bool,
+    device_lost: bool,
+    over_budget_ms: u64,
+) -> bool {
+    if !budget_known || is_oom || commit_critical || device_lost || !focused {
+        return false;
+    }
+    below_budget || over_budget_ms < OVER_BUDGET_GRACE_MS
+}
+
+#[inline]
+fn recycle_budget_allows_now(now_ms: u64, is_oom: bool, focused: bool) -> (bool, bool) {
+    let figs = crate::cardmem::cached_figures();
+    let budget_known = figs.is_some_and(|f| f.budget > 0);
+    let below_budget = figs.is_some_and(|f| f.budget > 0 && f.used <= f.budget);
+    let over_budget = figs.is_some_and(|f| f.over_budget());
+    let over_budget_ms = step_over_budget_ms(&OVER_BUDGET_SINCE_MS, over_budget, now_ms);
+    let commit_critical =
+        crate::commit_pressure::current() >= crate::commit_pressure::CommitPressure::Critical;
+    let allowed = recycle_budget_allows(
+        budget_known,
+        below_budget,
+        is_oom,
+        focused,
+        commit_critical,
+        device_lost(),
+        over_budget_ms,
+    );
+    (below_budget, allowed)
+}
+
+#[inline]
+fn is_heaps_vram_short() -> bool {
+    if crate::commit_pressure::current() >= crate::commit_pressure::CommitPressure::Critical
+        || device_lost()
+    {
+        return true;
+    }
+    observe_over_budget_ms(crate::host::now_ms()) >= OVER_BUDGET_GRACE_MS
 }
 
 /// Bounded recycle-only retention cap for already-allocated empty heaps on
 /// `4.5..=8.5 GiB` (`tight_vram && !ultra_low_vram`) cards while below hard
-/// DXGI budget (`!urgent_trim && !settling && used <= budget`).
+/// DXGI budget or within the non-OOM `2_000 ms` over-budget grace window.
 /// Caps worst-case empty retention to `<= 28 MiB` (`16 + 8 + 4 MiB`), retiring
-/// after `IDLE_MS` (2.5 s) or immediately when over budget, urgent-trimmed,
-/// unfocused, or on OOM. `3 GB` Maxwell (`ultra_low_vram`) and `> 8.5 GiB` GPUs
-/// stay untouched (`0`).
+/// after `IDLE_MS` (2.5 s) or immediately on `is_oom`, `CommitPressure::Critical`,
+/// `device_lost`, unfocused, or `over_budget_ms >= 2_000`. `3 GB` Maxwell
+/// (`ultra_low_vram`) and `> 8.5 GiB` GPUs stay untouched (`0`).
 #[inline]
 const fn burst_recycle_cap_for(
     kind: usize,
@@ -1402,6 +1513,42 @@ const fn burst_recycle_cap_for(
         8 => if hs <= (1 << 20) { 4 } else { 1 },
         _ => 0,
     }
+}
+
+/// Pure keep count for [`drain_empty_heaps_now`]: drains to `0` on OOM or PC
+/// pools, and honors [`burst_recycle_cap_for`] during non-OOM soft grace.
+#[inline]
+const fn drain_empty_keep_for(
+    kind: usize,
+    hs: u64,
+    is_oom: bool,
+    ultra_low_vram: bool,
+    tight_vram: bool,
+    focused: bool,
+    recycle_budget_ok: bool,
+) -> usize {
+    if is_oom || !is_card_idx(kind) {
+        0
+    } else {
+        burst_recycle_cap_for(kind, hs, ultra_low_vram, tight_vram, focused, recycle_budget_ok)
+    }
+}
+
+/// Pure keep count for [`trim_empty_over_budget`]: honors [`burst_recycle_cap_for`]
+/// during below-budget / non-OOM `2_000 ms` grace and `spare_cap_with_cooldown`.
+#[inline]
+const fn trim_empty_over_budget_keep_for(
+    kind: usize,
+    hs: u64,
+    ultra_low_vram: bool,
+    tight_vram: bool,
+    focused: bool,
+    recycle_budget_ok: bool,
+    creation_ready: bool,
+) -> usize {
+    let burst_keep =
+        burst_recycle_cap_for(kind, hs, ultra_low_vram, tight_vram, focused, recycle_budget_ok);
+    spare_cap_with_cooldown(kind, burst_keep, creation_ready)
 }
 
 /// Allows `larp-heap-warm` to prewarm the single `CardTransient` spare while
@@ -1456,22 +1603,80 @@ const fn card_pressure_for(
     }
 }
 
+const RETIRE_URGENT_QUEUE_DEPTH: usize = 32;
+const RETIRE_MAX_PAUSE: Duration = Duration::from_millis(2);
+
+/// Driver-yield pause between individual off-thread `ID3D12Heap::drop` calls on
+/// `larp-heap-retire` (`WL-A09` / `09-darner e2781bed`): yields the WDDM kernel
+/// lock to foreground `CreateHeap` unless the queue is empty, an OOM flush is
+/// active, or VRAM is short with deep backlog (`waiting > 32`).
+#[inline]
+fn retire_dealloc_pause(took: Duration, waiting: usize, vram_short: bool, flushing: bool) -> Duration {
+    if flushing || waiting == 0 || (vram_short && waiting > RETIRE_URGENT_QUEUE_DEPTH) {
+        Duration::ZERO
+    } else {
+        took.min(RETIRE_MAX_PAUSE)
+    }
+}
+
+/// Drains matching queued retirements from `q` (all when `include_pc`, or only
+/// card entries when `!include_pc`), preserving FIFO order for retained entries.
+fn drain_retired_matching<T>(
+    q: &mut VecDeque<T>,
+    include_pc: bool,
+    is_card: impl Fn(&T) -> bool,
+) -> Vec<T> {
+    if include_pc {
+        return q.drain(..).collect();
+    }
+    let mut matched = Vec::new();
+    let mut kept = VecDeque::new();
+    while let Some(item) = q.pop_front() {
+        if is_card(&item) {
+            matched.push(item);
+        } else {
+            kept.push_back(item);
+        }
+    }
+    *q = kept;
+    matched
+}
+
 fn start_retirer() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new().name("larp-heap-retire".into()).spawn(|| {
+            #[cfg(windows)]
+            // SAFETY: lowers only this background heap-retirement thread's priority.
+            unsafe {
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
             loop {
-                let drained = {
+                let (item, waiting) = {
                     let mut q = RETIRE.lock().unwrap_or_else(|e| e.into_inner());
-                    while q.is_empty() {
+                    loop {
+                        if let Some(one) = q.pop_front() {
+                            break (one, q.len());
+                        }
                         q = RETIRE_WAKE.wait(q).unwrap_or_else(|e| e.into_inner());
                     }
-                    std::mem::take(&mut *q)
                 };
-                for RetiredHeap { heap, place, bytes } in drained {
-                    drop(heap);
-                    crate::hostmem::heap_of_pieces_gone(place, bytes);
-                    COUNT[3].fetch_add(1, Ordering::Relaxed);
+                let RetiredHeap { heap, place, bytes } = item;
+                let began = Instant::now();
+                drop(heap);
+                crate::hostmem::heap_of_pieces_gone(place, bytes);
+                COUNT[3].fetch_add(1, Ordering::Relaxed);
+                let pause = retire_dealloc_pause(
+                    began.elapsed(),
+                    waiting,
+                    is_heaps_vram_short(),
+                    RETIRE_FLUSH_DEPTH.load(Ordering::Acquire) > 0,
+                );
+                if !pause.is_zero() {
+                    std::thread::sleep(pause);
                 }
             }
         });
@@ -1653,7 +1858,31 @@ fn start_warmer() {
     });
 }
 
-fn retire_heap(heap: ID3D12Heap, place: crate::hostmem::Place, bytes: u64) {
+#[inline]
+const fn should_bypass_heap_deferral(
+    is_card: bool,
+    force_sync: bool,
+    flush_active: bool,
+    vram_short: bool,
+) -> bool {
+    force_sync || (is_card && (flush_active || vram_short))
+}
+
+fn retire_heap_with_bypass(
+    heap: ID3D12Heap,
+    place: crate::hostmem::Place,
+    bytes: u64,
+    force_sync: bool,
+) {
+    let is_card = matches!(place, crate::hostmem::Place::Card);
+    let flush_active = RETIRE_FLUSH_DEPTH.load(Ordering::Acquire) > 0;
+    let vram_short = is_card && is_heaps_vram_short();
+    if should_bypass_heap_deferral(is_card, force_sync, flush_active, vram_short) {
+        drop(heap);
+        crate::hostmem::heap_of_pieces_gone(place, bytes);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     if !prewarm_enabled() {
         crate::hostmem::heap_of_pieces_gone(place, bytes);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
@@ -1666,10 +1895,42 @@ fn retire_heap(heap: ID3D12Heap, place: crate::hostmem::Place, bytes: u64) {
     start_retirer();
     let mut q = RETIRE.lock().unwrap_or_else(|e| e.into_inner());
     let was_empty = q.is_empty();
-    q.push(RetiredHeap { heap, place, bytes });
+    q.push_back(RetiredHeap { heap, place, bytes });
     if was_empty {
         RETIRE_WAKE.notify_one();
     }
+}
+
+fn retire_heap(heap: ID3D12Heap, place: crate::hostmem::Place, bytes: u64) {
+    retire_heap_with_bypass(heap, place, bytes, false);
+}
+
+/// Synchronously flushes queued deferred heap drops from [`RETIRE`] strictly
+/// outside the queue lock so an imminent OOM retry sees freed VRAM immediately
+/// (`NS3-9.4` / `20-tequila 278bccfa`).
+pub(crate) fn flush_retired_heaps_now(include_pc: bool) -> u64 {
+    struct FlushGuard;
+    impl Drop for FlushGuard {
+        fn drop(&mut self) {
+            RETIRE_FLUSH_DEPTH.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    RETIRE_FLUSH_DEPTH.fetch_add(1, Ordering::AcqRel);
+    let _guard = FlushGuard;
+    let drained = {
+        let mut q = RETIRE.lock().unwrap_or_else(|e| e.into_inner());
+        drain_retired_matching(&mut q, include_pc, |item| {
+            matches!(item.place, crate::hostmem::Place::Card)
+        })
+    };
+    let mut bytes = 0u64;
+    for RetiredHeap { heap, place, bytes: hs } in drained {
+        drop(heap);
+        crate::hostmem::heap_of_pieces_gone(place, hs);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        bytes = bytes.saturating_add(hs);
+    }
+    bytes
 }
 
 /// Asynchronously prewarms burst-critical buffer heaps during startup/menu so
@@ -2011,7 +2272,8 @@ const fn idle_expired(empty_since: Option<u64>, now: u64, card_pressure: bool, c
 fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     let hs = heap_size_idx(kind);
     let tier = heap_tier();
-    let released = {
+    let now_ms = crate::host::now_ms();
+    let (released, bypass_deferral) = {
         let mut pool = pool(kind);
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         let was_empty = h.empty(hs);
@@ -2031,7 +2293,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         h.free.insert(at, len);
         let now_empty = h.empty(hs);
         if !was_empty && now_empty {
-            h.empty_since = Some(crate::host::now_ms());
+            h.empty_since = Some(now_ms);
         }
         pool.total_free += added;
         if !was_empty && now_empty {
@@ -2039,11 +2301,13 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         }
         // Under VRAM budget pressure drop empty card spares immediately;
         // otherwise keep up to `spare_cap + BURST_SLACK` warm for `IDLE_MS`
-        // so burst release waves reuse heaps instead of triggering 45 ms
-        // `CreateHeap` driver locks on the next frame.
+        // (and on `4.5..=8.5 GiB` retain up to `burst_cap` across brief `< 2_000 ms`
+        // non-OOM over-budget excursions) so burst release waves reuse heaps
+        // instead of triggering 45 ms `CreateHeap` driver locks on the next frame.
         let card_over_target = crate::cardmem::over_target();
         let settling = crate::cardmem::settling();
-        let below_budget = below_dxgi_budget();
+        let focused = HEAPS_FOCUSED.load(Ordering::Relaxed);
+        let (below_budget, recycle_budget_ok) = recycle_budget_allows_now(now_ms, false, focused);
         let card_pressure = card_pressure_for(
             kind,
             false,
@@ -2073,8 +2337,8 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             hs,
             tier.ultra_low_vram,
             tier.tight_vram,
-            HEAPS_FOCUSED.load(Ordering::Relaxed),
-            !settling && below_budget,
+            focused,
+            !settling && recycle_budget_ok,
         );
         let fine_reclaim_now = if kind == Kind::CardTexTilesFine as usize && now_empty && pool.creation.is_ready() {
             let count = pool.heaps.iter().filter(|h| h.is_some()).count() as u64;
@@ -2099,31 +2363,32 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
                     card_pressure || pc_pressure,
                     calm,
                 ));
+        let bypass_deferral = is_card_idx(kind) && !pool.creation.is_ready();
         if drop_now {
             if matches!(kind, 5 | 6 | 8) && !below_budget {
                 BURST_DROP_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
             }
             pool.total_free -= hs;
             pool.empty_count -= 1;
-            pool.heaps[heap].take()
+            (pool.heaps[heap].take(), bypass_deferral)
         } else {
             if now_empty && burst_cap > 0 && card_pressure && pool.empty_count <= burst_cap {
                 BURST_KEPT_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
             }
-            None
+            (None, false)
         }
     };
-    // Dropped off the critical path on `larp-heap-warm`: DestroyHeap never stalls
-    // Host::retire or HostList::reset.
+    // Dropped off the critical path on `larp-heap-retire` (or synchronously
+    // outside `POOLS` when this card pool is recovering from OOM).
     if let Some(h) = released {
         GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
-        retire_heap(h.heap, place_idx(kind), hs);
+        retire_heap_with_bypass(h.heap, place_idx(kind), hs, bypass_deferral);
     }
 }
 
 /// Periodic sweep (called every ~1 s from `Host::sweep`): retires empty heaps
 /// above `spare_cap` that have sat idle for at least [`IDLE_MS`] (or immediately
-/// for card heaps under VRAM pressure), offloaded to `larp-heap-warm`.
+/// for card heaps under VRAM pressure), offloaded to `larp-heap-retire`.
 pub(crate) fn trim_idle(now: u64) {
     let mut to_retire: Vec<(usize, ID3D12Heap, crate::hostmem::Place, u64)> = Vec::new();
     let card_over_target = crate::cardmem::over_target();
@@ -2142,7 +2407,8 @@ pub(crate) fn trim_idle(now: u64) {
     );
     let tier = heap_tier();
     let settling = crate::cardmem::settling();
-    let below_budget = below_dxgi_budget();
+    let focused = HEAPS_FOCUSED.load(Ordering::Relaxed);
+    let (below_budget, recycle_budget_ok) = recycle_budget_allows_now(now, false, focused);
     for kind in 0..KINDS {
         let hs = heap_size_idx(kind);
         let card_pressure = card_pressure_for(
@@ -2160,8 +2426,8 @@ pub(crate) fn trim_idle(now: u64) {
             hs,
             tier.ultra_low_vram,
             tier.tight_vram,
-            HEAPS_FOCUSED.load(Ordering::Relaxed),
-            !urgent_trim && !settling && below_budget,
+            focused,
+            !urgent_trim && !settling && recycle_budget_ok,
         );
         let tight = tight_card_vram(kind);
         let calm = !card_pressure && !tight && calm_card_vram(kind);
@@ -2294,6 +2560,7 @@ fn shrink_pool_slots<T>(heaps: &mut Vec<Option<T>>, shrink_capacity: bool) -> us
 pub(crate) fn note_focus_and_pressure_tick(now_ms: u64, focused: bool, pressure_75: bool) {
     HEAPS_PRESSURE_75.store(pressure_75, Ordering::Relaxed);
     HEAPS_FOCUSED.store(focused, Ordering::Relaxed);
+    let _ = observe_over_budget_ms(now_ms);
     if focused {
         HEAPS_UNFOCUSED_TRIM_DONE.store(false, Ordering::Relaxed);
     }
@@ -2513,7 +2780,7 @@ pub(crate) fn offer_idle_pc_spares() {
                     return Some(heap);
                 }
                 let was_empty = q.is_empty();
-                q.push(RetiredHeap { heap: heap.heap, place: place_idx(kind), bytes: hs });
+                q.push_back(RetiredHeap { heap: heap.heap, place: place_idx(kind), bytes: hs });
                 drop(q);
                 if was_empty {
                     RETIRE_WAKE.notify_one();
@@ -2632,25 +2899,42 @@ pub(crate) fn repromote_card_heaps(device: &ID3D12Device) {
     }
 }
 
-/// Synchronously drains ALL empty heaps (`in_use == 0`) off-lock during
-/// emergency `E_OUTOFMEMORY` / commit-refusal reclaim so the immediate single
-/// retry observes freed VRAM and OS commit right away. Uses `try_lock` on each
-/// pool so it is always deadlock-free.
-pub(crate) fn drain_empty_heaps_now(include_pc: bool) -> u64 {
+/// Synchronously drains empty heaps (`in_use == 0`) off-lock during emergency
+/// `E_OUTOFMEMORY` / commit-refusal reclaim (`is_oom == true`) — also flushing
+/// queued deferred heap drops (`278bccfa`) before the single retry runs.
+/// During routine non-OOM `OverBudget` ticks (`is_oom == false`), preserves the
+/// bounded recycle-only cap (`<= 28 MiB` on `4.5..=8.5 GiB`) for `OVER_BUDGET_GRACE_MS`
+/// (`2_000 ms`) while focused and non-critical, and drains immediately to `0` on
+/// `is_oom`, `CommitPressure::Critical`, `device_lost`, unfocused, or `>= 2_000 ms`.
+/// Uses `try_lock` on each pool so it is always deadlock-free.
+pub(crate) fn drain_empty_heaps_now(include_pc: bool, is_oom: bool) -> u64 {
     let mut to_drop: Vec<(usize, ID3D12Heap, crate::hostmem::Place, u64)> = Vec::new();
     let mut total_bytes = 0u64;
+    let now_ms = crate::host::now_ms();
+    let tier = heap_tier();
+    let focused = HEAPS_FOCUSED.load(Ordering::Relaxed);
+    let (_, recycle_budget_ok) = recycle_budget_allows_now(now_ms, is_oom, focused);
     for kind in 0..KINDS {
         if !include_pc && !is_card_idx(kind) {
             continue;
         }
         let hs = heap_size_idx(kind);
+        let keep = drain_empty_keep_for(
+            kind,
+            hs,
+            is_oom,
+            tier.ultra_low_vram,
+            tier.tight_vram,
+            focused,
+            recycle_budget_ok,
+        );
         let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
         let p = &mut *guard;
-        if p.empty_count == 0 {
+        if p.empty_count <= keep {
             continue;
         }
         for slot in &mut p.heaps {
-            if p.empty_count == 0 {
+            if p.empty_count <= keep {
                 break;
             }
             if slot.as_ref().is_some_and(|h| h.empty(hs))
@@ -2664,20 +2948,34 @@ pub(crate) fn drain_empty_heaps_now(include_pc: bool) -> u64 {
         }
     }
     for (kind, heap, place, hs) in to_drop {
-        drop(heap);
-        crate::hostmem::heap_of_pieces_gone(place, hs);
-        COUNT[3].fetch_add(1, Ordering::Relaxed);
         GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
+        if is_oom {
+            drop(heap);
+            crate::hostmem::heap_of_pieces_gone(place, hs);
+            COUNT[3].fetch_add(1, Ordering::Relaxed);
+        } else {
+            retire_heap(heap, place, hs);
+        }
+    }
+    if is_oom {
+        total_bytes = total_bytes.saturating_add(flush_retired_heaps_now(include_pc));
     }
     total_bytes
 }
 
-/// Immediately retires ALL empty card heaps (`in_use == 0`) off-thread via
-/// `retire_heap` when WDDM reports `used > budget` (`P8E` over-budget reclaim).
+/// Immediately retires excess empty card heaps (`in_use == 0`) off-thread via
+/// `retire_heap` when WDDM approaches or exceeds budget (`P8E` over-budget reclaim).
+/// Respects the non-OOM `2_000 ms` recycle-only grace window on `4.5..=8.5 GiB`
+/// while focused and non-critical, draining to `0` immediately on `>= 2_000 ms`,
+/// unfocused, `CommitPressure::Critical`, `device_lost`, `<= 4.5 GiB`, or `> 8.5 GiB`.
 /// Returns `(heaps_retired, bytes_retired)`.
 pub(crate) fn trim_empty_over_budget() -> (usize, u64) {
     let mut to_retire: Vec<(usize, ID3D12Heap, crate::hostmem::Place, u64)> = Vec::new();
     let mut total_bytes = 0u64;
+    let now_ms = crate::host::now_ms();
+    let tier = heap_tier();
+    let focused = HEAPS_FOCUSED.load(Ordering::Relaxed);
+    let (_, recycle_budget_ok) = recycle_budget_allows_now(now_ms, false, focused);
     for kind in 0..KINDS {
         if !is_card_idx(kind) {
             continue;
@@ -2685,7 +2983,15 @@ pub(crate) fn trim_empty_over_budget() -> (usize, u64) {
         let hs = heap_size_idx(kind);
         let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
         let p = &mut *guard;
-        let keep = spare_cap_with_cooldown(kind, 0, p.creation.is_ready());
+        let keep = trim_empty_over_budget_keep_for(
+            kind,
+            hs,
+            tier.ultra_low_vram,
+            tier.tight_vram,
+            focused,
+            recycle_budget_ok,
+            p.creation.is_ready(),
+        );
         if p.empty_count <= keep {
             continue;
         }
@@ -4026,5 +4332,136 @@ mod tests {
         assert_eq!(rt_big, Some((Kind::Card, Kind::Card)));
         let non_rt = take_rays_first(Kind::Card, crate::hostmem::Pool::Geometry, 2 * MIB, true, |k| Some(k));
         assert_eq!(non_rt, Some((Kind::Card, Kind::Card)));
+    }
+
+    #[test]
+    fn over_budget_grace_retains_8gb_recycle_caps_and_drains_on_oom_critical_unfocused_or_expiry() {
+        const MIB: u64 = 1 << 20;
+        let since = AtomicU64::new(0);
+
+        // (a) Single atomic tracks continuous over-budget duration from 0 ms (incl. t=0),
+        // resets immediately to 0 when used <= budget, and starts a fresh window on re-entry.
+        assert_eq!(step_over_budget_ms(&since, false, 0), 0);
+        assert_eq!(since.load(Ordering::Relaxed), 0);
+        assert_eq!(step_over_budget_ms(&since, true, 0), 0);
+        assert_eq!(step_over_budget_ms(&since, true, OVER_BUDGET_GRACE_MS - 1), OVER_BUDGET_GRACE_MS - 1);
+        assert_eq!(step_over_budget_ms(&since, true, OVER_BUDGET_GRACE_MS), OVER_BUDGET_GRACE_MS);
+        assert_eq!(step_over_budget_ms(&since, false, OVER_BUDGET_GRACE_MS + 10), 0);
+        assert_eq!(since.load(Ordering::Relaxed), 0);
+        assert_eq!(step_over_budget_ms(&since, true, 50_000), 0);
+        assert_eq!(step_over_budget_ms(&since, true, 51_999), 1_999);
+        assert_eq!(step_over_budget_ms(&since, true, 52_000), 2_000);
+        assert!(OVER_BUDGET_GRACE_MS < IDLE_MS);
+
+        // Soft OverBudget (< 2_000 ms) while focused, non-critical, !device_lost retains
+        // <= 28 MiB recycle caps on 4.5..=8.5 GiB across drain_empty_heaps_now & trim_empty_over_budget.
+        assert!(over_budget_grace_active(false, true, false, false, 0));
+        assert!(over_budget_grace_active(false, true, false, false, OVER_BUDGET_GRACE_MS - 1));
+        assert!(recycle_budget_allows(true, false, false, true, false, false, OVER_BUDGET_GRACE_MS - 1));
+        assert_eq!(
+            drain_empty_keep_for(Kind::CardTransient as usize, 16 * MIB, false, false, true, true, true),
+            1
+        );
+        assert_eq!(
+            drain_empty_keep_for(Kind::CardPinned as usize, 4 * MIB, false, false, true, true, true),
+            2
+        );
+        assert_eq!(
+            drain_empty_keep_for(Kind::CardTilesFixed as usize, MIB, false, false, true, true, true),
+            4
+        );
+        assert_eq!(
+            trim_empty_over_budget_keep_for(Kind::CardPinned as usize, 4 * MIB, false, true, true, true, true),
+            2
+        );
+        // Speculative prewarming NEVER opens over budget (strictly recycle-only).
+        assert!(!card_transient_has_headroom_for(8_192 * MIB, 16 * MIB, 8_000 * MIB));
+        assert!(!may_prewarm_card_for(Kind::CardTransient as usize, false, false));
+
+        // (b) Immediate drain to 0 on is_oom, CommitPressure::Critical, device_lost, unfocused,
+        // unknown budget, or over_budget_ms >= 2_000.
+        assert!(!over_budget_grace_active(true, true, false, false, 0));
+        assert!(!over_budget_grace_active(false, false, false, false, 0));
+        assert!(!over_budget_grace_active(false, true, true, false, 0));
+        assert!(!over_budget_grace_active(false, true, false, true, 0));
+        assert!(!over_budget_grace_active(false, true, false, false, OVER_BUDGET_GRACE_MS));
+
+        assert!(!recycle_budget_allows(false, true, false, true, false, false, 0));
+        assert!(!recycle_budget_allows(true, false, true, true, false, false, 0));
+        assert!(!recycle_budget_allows(true, false, false, false, false, false, 0));
+        assert!(!recycle_budget_allows(true, false, false, true, true, false, 0));
+        assert!(!recycle_budget_allows(true, false, false, true, false, true, 0));
+        assert!(!recycle_budget_allows(true, false, false, true, false, false, OVER_BUDGET_GRACE_MS));
+        // Below-budget still works while focused/non-critical, and fails closed on OOM/Critical/unfocused.
+        assert!(recycle_budget_allows(true, true, false, true, false, false, 0));
+        assert!(!recycle_budget_allows(true, true, true, true, false, false, 0));
+        assert!(!recycle_budget_allows(true, true, false, true, true, false, 0));
+        assert!(!recycle_budget_allows(true, true, false, false, false, false, 0));
+
+        for k in [Kind::CardTransient, Kind::CardPinned, Kind::CardTilesFixed] {
+            assert_eq!(drain_empty_keep_for(k as usize, 4 * MIB, true, false, true, true, true), 0);
+            assert_eq!(drain_empty_keep_for(k as usize, 4 * MIB, false, false, true, false, true), 0);
+            assert_eq!(drain_empty_keep_for(k as usize, 4 * MIB, false, false, true, true, false), 0);
+            assert_eq!(
+                trim_empty_over_budget_keep_for(k as usize, 4 * MIB, false, true, true, false, true),
+                0
+            );
+        }
+        // PC pools always drain to 0 in drain_empty_heaps_now.
+        assert_eq!(drain_empty_keep_for(Kind::Upload as usize, 64 * MIB, false, false, true, true, true), 0);
+
+        // (c) <= 4.5 GiB Maxwell (ultra_low_vram = true) and > 8.5 GiB (tight_vram = false)
+        // stay strictly untouched (keep == 0 even during < 2_000 ms soft grace).
+        for k in [Kind::CardTransient, Kind::CardPinned, Kind::CardTilesFixed] {
+            assert_eq!(drain_empty_keep_for(k as usize, 4 * MIB, false, true, true, true, true), 0);
+            assert_eq!(drain_empty_keep_for(k as usize, 4 * MIB, false, true, false, true, true), 0);
+            assert_eq!(drain_empty_keep_for(k as usize, 4 * MIB, false, false, false, true, true), 0);
+            assert_eq!(
+                trim_empty_over_budget_keep_for(k as usize, 4 * MIB, true, false, true, true, true),
+                0
+            );
+            assert_eq!(
+                trim_empty_over_budget_keep_for(k as usize, 4 * MIB, false, false, true, true, true),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn retire_queue_flush_and_tight_bypass_semantics() {
+        let ms = Duration::from_millis;
+        // Driver-yield pacing yields up to 2 ms unless empty, flushing, or short+deep backlog.
+        assert_eq!(retire_dealloc_pause(ms(1), 5, false, false), ms(1));
+        assert_eq!(retire_dealloc_pause(ms(25), 5, false, false), RETIRE_MAX_PAUSE);
+        assert_eq!(retire_dealloc_pause(ms(1), 0, false, false), Duration::ZERO);
+        assert_eq!(retire_dealloc_pause(ms(1), 5, false, true), Duration::ZERO);
+        assert_eq!(
+            retire_dealloc_pause(ms(1), RETIRE_URGENT_QUEUE_DEPTH, true, false),
+            ms(1)
+        );
+        assert_eq!(
+            retire_dealloc_pause(ms(1), RETIRE_URGENT_QUEUE_DEPTH + 1, true, false),
+            Duration::ZERO
+        );
+
+        // Bypass deferral for Card when flushing, VRAM short (CommitPressure::Critical,
+        // device_lost, or over_budget_ms >= 2_000), or forced (OOM cooldown).
+        assert!(!should_bypass_heap_deferral(true, false, false, false));
+        assert!(should_bypass_heap_deferral(true, true, false, false));
+        assert!(should_bypass_heap_deferral(true, false, true, false));
+        assert!(should_bypass_heap_deferral(true, false, false, true));
+        assert!(!should_bypass_heap_deferral(false, false, true, true));
+        assert!(should_bypass_heap_deferral(false, true, false, false));
+
+        // Selective flush drains only Card entries when include_pc=false, or all when include_pc=true.
+        let mut q = VecDeque::from([(true, 1u32), (false, 2), (true, 3), (false, 4)]);
+        let card_only = drain_retired_matching(&mut q, false, |&(is_card, _)| is_card);
+        assert_eq!(card_only, vec![(true, 1), (true, 3)]);
+        assert_eq!(q.into_iter().collect::<Vec<_>>(), vec![(false, 2), (false, 4)]);
+
+        let mut q2 = VecDeque::from([(true, 1u32), (false, 2), (true, 3)]);
+        let all = drain_retired_matching(&mut q2, true, |&(is_card, _)| is_card);
+        assert_eq!(all, vec![(true, 1), (false, 2), (true, 3)]);
+        assert!(q2.is_empty());
     }
 }

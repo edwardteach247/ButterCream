@@ -427,6 +427,7 @@ pub(crate) fn tick(snap: super::Snapshot) {
                     over_bytes,
                     !actions.pc_critical,
                     allow_wake_compaction,
+                    false,
                 ));
             } else if actions.vram_high {
                 if crate::texheap::keep_empty_on() {
@@ -476,6 +477,7 @@ fn run_urgent_pass(
     rt_over_bytes: u64,
     run_shared_tail: bool,
     allow_wake_compaction: bool,
+    is_oom: bool,
 ) -> u64 {
     let mut reclaimed = 0u64;
     reclaimed = reclaimed.saturating_add(crate::texheap::drain_spares_now(0));
@@ -489,7 +491,7 @@ fn run_urgent_pass(
         crate::host::retire_release(0, parked_evicted);
     }
     reclaimed = reclaimed.saturating_add(parked_bytes);
-    reclaimed = reclaimed.saturating_add(crate::heaps::drain_empty_heaps_now(include_pc));
+    reclaimed = reclaimed.saturating_add(crate::heaps::drain_empty_heaps_now(include_pc, is_oom));
     let rt_reclaimed = if rt_over_bytes > 0 {
         crate::rt::trim_for_vram_pressure_try(rt_over_bytes)
     } else {
@@ -512,7 +514,7 @@ fn run_urgent_pass(
 pub(crate) fn trim_urgent() -> u64 {
     COUNTERS.urgent_runs.fetch_add(1, Ordering::Relaxed);
     WAKE.store(false, Ordering::Release);
-    let reclaimed = run_urgent_pass(true, u64::MAX, true, true);
+    let reclaimed = run_urgent_pass(true, u64::MAX, true, true, true);
     if reclaimed > 0 {
         COUNTERS.reclaimed_bytes.fetch_add(reclaimed, Ordering::Relaxed);
     }

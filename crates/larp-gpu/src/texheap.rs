@@ -39,9 +39,10 @@
 
 pub(crate) mod make;
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_LAYOUT, D3D12_CLEAR_VALUE, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
@@ -398,6 +399,7 @@ fn pick_trim_victim_index(buckets: &[(usize, bool, bool)], small_floor: usize) -
 }
 
 static LAST_OOM_DRAIN_SEEN: AtomicU64 = AtomicU64::new(0);
+static LAST_OOM_BLOCKS_SEEN: AtomicU64 = AtomicU64::new(0);
 static LAST_OOM_COMPACT_SEEN: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
@@ -1191,9 +1193,6 @@ pub(crate) fn note_focus_and_pressure_tick(now_ms: u64, focused: bool, pressure_
 
 struct SpareState {
     buckets: Vec<SpareBucket>,
-    /// Empty heaps returned by D3D12MA that exceed spare/VRAM caps, dropped
-    /// off-thread outside D3D12MA's pool mutex so `DestroyHeap` never stalls.
-    garbage: Vec<ID3D12Heap>,
     warming_workers: usize,
 }
 
@@ -1203,6 +1202,281 @@ unsafe impl Send for SpareState {}
 struct SparePool {
     state: Mutex<SpareState>,
     wake: Condvar,
+}
+
+const DEALLOC_URGENT_QUEUE_DEPTH: usize = 32;
+const DEALLOC_MAX_PAUSE: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Driver-yield pause between individual off-thread `ID3D12Heap::drop` calls
+/// (`WL-A09` / `09-darner e2781bed`): leaves the WDDM kernel lock open to
+/// foreground `CreateHeap` calls unless the queue is empty, an OOM flush is
+/// active, or VRAM is short with deep backlog (`waiting > 32`).
+#[inline]
+fn dealloc_pause(
+    took: std::time::Duration,
+    waiting: usize,
+    vram_short: bool,
+    flushing: bool,
+) -> std::time::Duration {
+    if flushing || waiting == 0 || (vram_short && waiting > DEALLOC_URGENT_QUEUE_DEPTH) {
+        std::time::Duration::ZERO
+    } else {
+        took.min(DEALLOC_MAX_PAUSE)
+    }
+}
+
+struct DeallocHeap(ID3D12Heap);
+// SAFETY: `ID3D12Heap` is free-threaded COM.
+unsafe impl Send for DeallocHeap {}
+
+struct DeallocInner<T> {
+    worked: bool,
+    items: VecDeque<T>,
+}
+
+struct DeallocQueue<T> {
+    inner: Mutex<DeallocInner<T>>,
+    wake: Condvar,
+    flush_depth: AtomicU32,
+}
+
+impl<T: Send> DeallocQueue<T> {
+    const fn new() -> Self {
+        Self {
+            inner: Mutex::new(DeallocInner {
+                worked: false,
+                items: VecDeque::new(),
+            }),
+            wake: Condvar::new(),
+            flush_depth: AtomicU32::new(0),
+        }
+    }
+
+    /// Enqueues `items` onto the dedicated low-priority deallocator thread, or
+    /// bypasses deferral and drops them synchronously outside all locks when
+    /// `bypass_deferral` is true (VRAM tight/OOM), a flush is active, or no
+    /// worker is running. Returns `(deferred_count, sync_dropped_count)`.
+    fn enqueue(&self, items: impl IntoIterator<Item = T>, bypass_deferral: bool) -> (usize, usize) {
+        let batch: Vec<T> = items.into_iter().collect();
+        if batch.is_empty() {
+            return (0, 0);
+        }
+        if bypass_deferral || self.flush_depth.load(Ordering::Acquire) > 0 {
+            let n = batch.len();
+            drop(batch);
+            return (0, n);
+        }
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !q.worked {
+            drop(q);
+            let n = batch.len();
+            drop(batch);
+            return (0, n);
+        }
+        let n = batch.len();
+        q.items.extend(batch);
+        drop(q);
+        self.wake.notify_one();
+        (n, 0)
+    }
+
+    /// Enqueues `items` strictly without ever dropping inline while the worker
+    /// is marked live (used inside `D3D12MA::BlockVector::m_Mutex` so
+    /// `ID3D12Heap::Release` never runs under D3D12MA's pool lock).
+    fn enqueue_deferred_only(&self, items: impl IntoIterator<Item = T>) {
+        let batch: Vec<T> = items.into_iter().collect();
+        if batch.is_empty() {
+            return;
+        }
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !q.worked {
+            drop(q);
+            drop(batch);
+            return;
+        }
+        q.items.extend(batch);
+        drop(q);
+        self.wake.notify_one();
+    }
+
+    /// Synchronously drains and drops ALL queued items strictly outside the
+    /// queue mutex (`NS3-9.4` / `20-tequila 278bccfa` OOM retry flush).
+    fn flush_sync(&self) -> usize {
+        struct Guard<'a>(&'a AtomicU32);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        self.flush_depth.fetch_add(1, Ordering::AcqRel);
+        let _guard = Guard(&self.flush_depth);
+        let drained: Vec<T> = {
+            let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            q.items.drain(..).collect()
+        };
+        let n = drained.len();
+        drop(drained);
+        n
+    }
+
+    /// Dedicated worker loop: pops and drops one item at a time outside the
+    /// mutex with driver-yield pacing ([`dealloc_pause`]).
+    fn work(&self, keep_running: impl Fn() -> bool, is_vram_short: impl Fn() -> bool) {
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        q.worked = true;
+        loop {
+            while let Some(item) = q.items.pop_front() {
+                let waiting = q.items.len();
+                drop(q);
+                let began = std::time::Instant::now();
+                drop(item);
+                let pause = dealloc_pause(
+                    began.elapsed(),
+                    waiting,
+                    is_vram_short(),
+                    self.flush_depth.load(Ordering::Acquire) > 0,
+                );
+                if !pause.is_zero() {
+                    std::thread::sleep(pause);
+                }
+                q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            }
+            if !keep_running() {
+                q.worked = false;
+                return;
+            }
+            q = self.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+static TEXHEAP_DEALLOC: DeallocQueue<DeallocHeap> = DeallocQueue::new();
+
+#[inline]
+const fn should_bypass_texheap_deferral(
+    is_oom: bool,
+    commit_critical: bool,
+    device_lost: bool,
+    over_budget_ms: u64,
+) -> bool {
+    is_oom
+        || commit_critical
+        || device_lost
+        || over_budget_ms >= crate::heaps::OVER_BUDGET_GRACE_MS
+}
+
+#[inline]
+fn is_texheap_vram_short() -> bool {
+    let commit_critical =
+        crate::commit_pressure::current() >= crate::commit_pressure::CommitPressure::Critical;
+    let device_lost = crate::heaps::device_lost();
+    let over_budget_ms = if commit_critical || device_lost {
+        0
+    } else {
+        crate::heaps::observe_over_budget_ms(crate::host::now_ms())
+    };
+    should_bypass_texheap_deferral(false, commit_critical, device_lost, over_budget_ms)
+}
+
+fn start_dealloc_worker() {
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        // Mark live BEFORE spawn so concurrent D3D12MA callbacks never fall
+        // back to inline `ID3D12Heap::Release` under `BlockVector::m_Mutex`.
+        {
+            let mut q = TEXHEAP_DEALLOC.inner.lock().unwrap_or_else(|e| e.into_inner());
+            q.worked = true;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("larp-texheap-dealloc".into())
+            .spawn(|| {
+                #[cfg(windows)]
+                // SAFETY: lowers only this background texture-heap deallocator thread's priority.
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                TEXHEAP_DEALLOC.work(|| true, is_texheap_vram_short);
+            });
+        if spawned.is_err() {
+            let drained: Vec<DeallocHeap> = {
+                let mut q = TEXHEAP_DEALLOC.inner.lock().unwrap_or_else(|e| e.into_inner());
+                q.worked = false;
+                q.items.drain(..).collect()
+            };
+            drop(drained);
+        }
+    });
+}
+
+fn enqueue_texheap_dealloc(heaps: impl IntoIterator<Item = ID3D12Heap>, bypass_deferral: bool) {
+    let iter = heaps.into_iter().map(DeallocHeap);
+    if !bypass_deferral {
+        start_dealloc_worker();
+    }
+    let _ = TEXHEAP_DEALLOC.enqueue(iter, bypass_deferral);
+}
+
+/// Synchronously flushes all pending deferred texture-heap drops outside locks
+/// (`NS3-9.4` / `20-tequila 278bccfa` OOM retry flush).
+pub(crate) fn flush_deferred_drops_now() -> usize {
+    TEXHEAP_DEALLOC.flush_sync()
+}
+
+thread_local! {
+    /// While `Some`, `larp_texheap_return_heap` captures freed D3D12MA heaps
+    /// here instead of re-recycling into `SPARE_POOL` or deferring off-thread,
+    /// so OOM [`drain_empty_blocks_now`] drops them synchronously right after
+    /// `larp_d3d12ma_keep_empty` unlocks `D3D12MA::BlockVector::m_Mutex`.
+    static OOM_SYNC_DROP_HEAPS: std::cell::RefCell<Option<Vec<ID3D12Heap>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct OomSyncDropGuard {
+    prev: Option<Vec<ID3D12Heap>>,
+}
+
+impl OomSyncDropGuard {
+    fn enter() -> Self {
+        let prev = OOM_SYNC_DROP_HEAPS.with(|cell| cell.borrow_mut().replace(Vec::new()));
+        Self { prev }
+    }
+
+    fn finish(mut self) -> Vec<ID3D12Heap> {
+        let prev = self.prev.take();
+        OOM_SYNC_DROP_HEAPS
+            .with(|cell| std::mem::replace(&mut *cell.borrow_mut(), prev))
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for OomSyncDropGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        let leftover = OOM_SYNC_DROP_HEAPS
+            .with(|cell| std::mem::replace(&mut *cell.borrow_mut(), prev));
+        drop(leftover);
+    }
+}
+
+#[inline]
+fn try_capture_oom_sync_drop(heap: ID3D12Heap) -> Option<ID3D12Heap> {
+    let mut slot = Some(heap);
+    let captured = OOM_SYNC_DROP_HEAPS.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && let Some(vec) = guard.as_mut()
+        {
+            if let Some(h) = slot.take() {
+                vec.push(h);
+            }
+            true
+        } else {
+            false
+        }
+    });
+    if captured { None } else { slot }
 }
 
 static SPARE_POOL: OnceLock<Arc<SparePool>> = OnceLock::new();
@@ -1920,8 +2194,9 @@ pub(crate) fn notify_headroom() {
 
 fn spare_pool() -> &'static Arc<SparePool> {
     SPARE_POOL.get_or_init(|| {
+        start_dealloc_worker();
         let pool = Arc::new(SparePool {
-            state: Mutex::new(SpareState { buckets: Vec::new(), garbage: Vec::new(), warming_workers: 0 }),
+            state: Mutex::new(SpareState { buckets: Vec::new(), warming_workers: 0 }),
             wake: Condvar::new(),
         });
         let warmers = warmer_count();
@@ -1936,15 +2211,6 @@ fn spare_pool() -> &'static Arc<SparePool> {
                         let (spec, target, is_demand_refill) = {
                             let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
-                                // First drop any heaps returned by D3D12MA outside all locks.
-                                if !st.garbage.is_empty() {
-                                    let garbage = std::mem::take(&mut st.garbage);
-                                    drop(st);
-                                    drop(garbage);
-                                    effective = effective_spare_target();
-                                    st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-                                    continue;
-                                }
                                 let excess = if should_trim_empty_heaps(crate::host::on_wine()) {
                                     TRIM_EXCESS.swap(0, Ordering::AcqRel)
                                 } else {
@@ -2011,8 +2277,9 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                         SPARE_TRIM_DROPS.fetch_add(to_drop.len() as u64, Ordering::Relaxed);
                                         arm_trim_cooldown(crate::host::now_ms());
                                         drop(st);
-                                        // Drop idle COM heaps outside the lock on this background thread.
-                                        drop(to_drop);
+                                        // Hand off to dedicated low-priority deallocator (or drop
+                                        // immediately outside locks when VRAM is short).
+                                        enqueue_texheap_dealloc(to_drop, is_texheap_vram_short());
                                         effective = effective_spare_target();
                                         st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
                                         continue;
@@ -2119,9 +2386,6 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                             b.heaps.shrink_to_fit();
                                         }
                                     }
-                                    if !focused && st.garbage.is_empty() && st.garbage.capacity() > 0 {
-                                        st.garbage.shrink_to_fit();
-                                    }
                                 }
                                 if dropped_bytes > 0 {
                                     let _ = SPARE_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
@@ -2139,7 +2403,7 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                         arm_trim_cooldown(crate::host::now_ms());
                                     }
                                     drop(st);
-                                    drop(to_drop);
+                                    enqueue_texheap_dealloc(to_drop, is_texheap_vram_short());
                                     effective = effective_spare_target();
                                     st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
                                     continue;
@@ -2327,7 +2591,7 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                     if let Some(b) = st.buckets.iter_mut().find(|b| b.spec == spec) {
                                         b.in_flight = b.in_flight.saturating_sub(1);
                                     }
-                                    if !st.garbage.is_empty() || TRIM_EXCESS.load(Ordering::Acquire) > 0 {
+                                    if TRIM_EXCESS.load(Ordering::Acquire) > 0 {
                                         continue;
                                     }
                                 } else if any_needed && cooling_down {
@@ -2450,7 +2714,9 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                 }
                             }
                         }
-                        drop(drop_outside);
+                        if let Some(h) = drop_outside {
+                            enqueue_texheap_dealloc(std::iter::once(h), is_texheap_vram_short());
+                        }
                         if failed {
                             // Avoid hot-looping if WDDM refuses heap creation under pressure.
                             std::thread::sleep(std::time::Duration::from_millis(250));
@@ -2483,6 +2749,12 @@ pub extern "C" fn larp_texheap_return_heap(heap: *mut c_void, size: u64, alignme
     };
     // SAFETY: D3D12MA transfers its single COM ownership reference to us when we return 1.
     let heap = unsafe { ID3D12Heap::from_raw(heap) };
+    // During an active OOM `drain_empty_blocks_now`, bypass both spare recycling
+    // and async deferral: capture into TLS so the caller drops every freed block
+    // synchronously immediately after `larp_d3d12ma_keep_empty` unlocks `m_Mutex`.
+    let Some(heap) = try_capture_oom_sync_drop(heap) else {
+        return 1;
+    };
     let spec = SpareSpec { size, alignment, flags };
     // Use lock-free cached target/may_grow: `MemoryBlock::~MemoryBlock()` can execute
     // under `D3D12MA::BlockVector::m_Mutex` write lock.
@@ -2491,7 +2763,7 @@ pub extern "C" fn larp_texheap_return_heap(heap: *mut c_void, size: u64, alignme
     let under_target = TRIM_EXCESS.load(Ordering::Acquire) == 0
         && LAST_MAY_GROW.load(Ordering::Relaxed)
         && !cooling_down;
-    let wake_for_garbage = {
+    let rejected = {
         let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
         let regular_block = block_size();
         let prewarm_rtds = prewarm_rtds_enabled();
@@ -2551,17 +2823,19 @@ pub extern "C" fn larp_texheap_return_heap(heap: *mut c_void, size: u64, alignme
             if !under_target && keep_for_reg_floor {
                 SPARE_REG_RECYCLE_KEPT.fetch_add(1, Ordering::Relaxed);
             }
-            false
+            None
         } else {
             if is_reg {
                 SPARE_REG_GARBAGE_DROPPED.fetch_add(1, Ordering::Relaxed);
             }
-            st.garbage.push(heap);
-            true
+            Some(heap)
         }
     };
-    if wake_for_garbage {
-        pool.wake.notify_one();
+    // Hand off strictly outside `pool.state` to `larp-texheap-dealloc` so
+    // `ID3D12Heap::Release` never runs under `D3D12MA::BlockVector::m_Mutex`.
+    if let Some(heap) = rejected {
+        start_dealloc_worker();
+        TEXHEAP_DEALLOC.enqueue_deferred_only(std::iter::once(DeallocHeap(heap)));
     }
     1
 }
@@ -2919,20 +3193,75 @@ pub(crate) fn keep_empty(ceiling: u64) {
     }
 }
 
+/// Pure policy for whether [`drain_empty_blocks_now`] should arm the spare-pool
+/// trim cooldown: skips arming during brief (`< 2_000 ms`) non-OOM focused
+/// over-budget grace so soft urgent passes do not trigger `cooldown_skips` loops.
+#[inline]
+const fn drain_blocks_should_arm_cooldown(
+    is_oom: bool,
+    focused: bool,
+    commit_critical: bool,
+    device_lost: bool,
+    over_budget_ms: u64,
+) -> bool {
+    !crate::heaps::over_budget_grace_active(
+        is_oom,
+        focused,
+        commit_critical,
+        device_lost,
+        over_budget_ms,
+    )
+}
+
 /// Synchronously trims empty D3D12MA blocks down to `max_bytes` during
 /// `E_OUTOFMEMORY` / over-budget emergency reclaim; returns bytes released.
+/// On true OOM, bypasses `larp_texheap_return_heap` recycling/deferral so freed
+/// blocks are dropped synchronously outside `D3D12MA::BlockVector::m_Mutex` and
+/// flushes all queued deferred texture-heap drops before retry (`278bccfa`).
 pub(crate) fn drain_empty_blocks_now(max_bytes: u64) -> u64 {
     if !should_trim_empty_heaps(crate::host::on_wine()) {
         return 0;
     }
-    let Some(allocator) = ALLOCATOR.get() else { return 0 };
-    if max_bytes == 0 {
-        arm_trim_cooldown(crate::host::now_ms());
+    let oom_now = current_oom_urgent_count();
+    let is_oom = oom_now > LAST_OOM_BLOCKS_SEEN.fetch_max(oom_now, Ordering::AcqRel);
+    let Some(allocator) = ALLOCATOR.get() else {
+        if is_oom {
+            let _ = flush_deferred_drops_now();
+        }
+        return 0;
+    };
+    let now_ms = crate::host::now_ms();
+    let focused = SPARE_FOCUS_LOST_AT_MS.load(Ordering::Relaxed) == 0;
+    let commit_critical =
+        crate::commit_pressure::current() >= crate::commit_pressure::CommitPressure::Critical;
+    let device_lost = crate::heaps::device_lost();
+    let over_budget_ms = crate::heaps::observe_over_budget_ms(now_ms);
+    let arm_cooldown = drain_blocks_should_arm_cooldown(
+        is_oom,
+        focused,
+        commit_critical,
+        device_lost,
+        over_budget_ms,
+    );
+    if max_bytes == 0 && arm_cooldown {
+        arm_trim_cooldown(now_ms);
     }
-    // SAFETY: live allocator for the run.
-    let released = unsafe { larp_d3d12ma_keep_empty(allocator.0, max_bytes) };
-    if released > 0 {
-        arm_trim_cooldown(crate::host::now_ms());
+    let released = if is_oom {
+        let guard = OomSyncDropGuard::enter();
+        // SAFETY: live allocator for the run.
+        let released = unsafe { larp_d3d12ma_keep_empty(allocator.0, max_bytes) };
+        let sync_heaps = guard.finish();
+        // Drop freed blocks strictly outside `D3D12MA::BlockVector::m_Mutex`,
+        // then flush any previously deferred texture-heap drops before retry.
+        drop(sync_heaps);
+        let _ = flush_deferred_drops_now();
+        released
+    } else {
+        // SAFETY: live allocator for the run.
+        unsafe { larp_d3d12ma_keep_empty(allocator.0, max_bytes) }
+    };
+    if released > 0 && arm_cooldown {
+        arm_trim_cooldown(now_ms);
     }
     released
 }
@@ -3963,34 +4292,86 @@ pub(crate) fn block_usage() -> Option<[u64; 4]> {
     Some([count, pooled, all, taken])
 }
 
+/// Resolves `(reg_floor, should_arm_cooldown)` for [`drain_spares_now`]:
+/// - During brief (`< 2_000 ms`) non-OOM focused, non-critical over-budget ticks:
+///   preserves full `base_reg_floor` (`12` on `8 GB <= 8 MiB` blocks; `4` on
+///   `<= 4.5 GiB` Maxwell; `0` on `> 8.5 GiB`) instead of slashing `12 -> 4`,
+///   and skips `arm_trim_cooldown` to break the `cooldown_skips` feedback loop.
+/// - Immediately drains to `0` on `keep > 0`, `is_oom`, `CommitPressure::Critical`,
+///   `device_lost`, or unfocused, and slashes `12 -> 4` once `over_budget_ms >= 2_000`,
+///   arming trim cooldown normally.
+#[inline]
+const fn drain_spares_reg_floor_and_cooldown(
+    keep: usize,
+    base_reg_floor: usize,
+    is_oom: bool,
+    focused: bool,
+    commit_critical: bool,
+    device_lost: bool,
+    over_budget_ms: u64,
+) -> (usize, bool) {
+    if keep > 0 || is_oom || commit_critical || device_lost || !focused {
+        return (0, true);
+    }
+    if crate::heaps::over_budget_grace_active(
+        is_oom,
+        focused,
+        commit_critical,
+        device_lost,
+        over_budget_ms,
+    ) {
+        (base_reg_floor, false)
+    } else {
+        (reg_recycle_idle_floor(base_reg_floor), true)
+    }
+}
+
 /// Synchronously drains idle pre-warmed spare texture heaps (down to `keep`
-/// heaps) and pending garbage off-lock for emergency `E_OUTOFMEMORY` reclaim.
-/// During routine `OverBudget` ticks (not true `trim_urgent()` OOM and not
-/// `CommitPressure::Critical`), retains the single `small` spare floor (`4 MiB`
-/// on `ultra_low_vram`, `8 MiB` on `low_vram`) to avoid repeated 55–82 ms
-/// synchronous `CreateHeap` stalls. Uses `try_lock` so it is always deadlock-free.
+/// heaps) off-lock for emergency `E_OUTOFMEMORY` reclaim (`278bccfa`: also
+/// flushing queued deferred texture-heap drops).
+/// During brief (`< 2_000 ms`) non-OOM focused, non-critical `OverBudget` ticks,
+/// preserves `small_floor` AND full `reg_floor` (`12` on `8 GB`, unchanged `4`/`0`
+/// on `<= 4.5 GiB`/`> 8.5 GiB`), skips `arm_trim_cooldown` to cure `cooldown_skips`,
+/// and offloads any excess drops to `larp-texheap-dealloc`. Uses `try_lock` so it
+/// is always deadlock-free.
 pub(crate) fn drain_spares_now(keep: usize) -> u64 {
+    let oom_now = current_oom_urgent_count();
+    let is_oom = oom_now > LAST_OOM_DRAIN_SEEN.fetch_max(oom_now, Ordering::AcqRel);
+    let now_ms = crate::host::now_ms();
+    let focused = SPARE_FOCUS_LOST_AT_MS.load(Ordering::Relaxed) == 0;
+    let commit_critical =
+        crate::commit_pressure::current() >= crate::commit_pressure::CommitPressure::Critical;
+    let device_lost = crate::heaps::device_lost();
+    let over_budget_ms = crate::heaps::observe_over_budget_ms(now_ms);
     let Some(pool) = SPARE_POOL.get() else {
+        if is_oom {
+            let _ = flush_deferred_drops_now();
+        }
         return 0;
     };
-    let oom_now = current_oom_urgent_count();
-    let (to_drop, garbage, dropped_bytes, floor_saved, small_floor) = {
+    let (to_drop, dropped_bytes, floor_saved, small_floor, arm_cooldown) = {
         let Ok(mut st) = pool.state.try_lock() else {
+            if is_oom {
+                let _ = flush_deferred_drops_now();
+            }
             return 0;
         };
-        let is_oom = oom_now > LAST_OOM_DRAIN_SEEN.fetch_max(oom_now, Ordering::AcqRel);
         let regular_block = block_size();
-        let small_floor = if keep > 0 || is_oom {
+        let small_floor = if keep > 0 || is_oom || !focused {
             0
         } else {
             small_spare_floor_now()
         };
-        let reg_floor = if keep > 0 || is_oom {
-            0
-        } else {
-            reg_recycle_idle_floor(reg_recycle_floor_now(regular_block))
-        };
-        let garbage = std::mem::take(&mut st.garbage);
+        let base_reg_floor = reg_recycle_floor_now(regular_block);
+        let (reg_floor, arm_cooldown) = drain_spares_reg_floor_and_cooldown(
+            keep,
+            base_reg_floor,
+            is_oom,
+            focused,
+            commit_critical,
+            device_lost,
+            over_budget_ms,
+        );
         let mut total: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
         let mut to_drop = Vec::new();
         let mut dropped_bytes = 0u64;
@@ -4028,18 +4409,24 @@ pub(crate) fn drain_spares_now(keep: usize) -> u64 {
             }
             ULTRA_REFILL_PENDING.store(false, Ordering::Release);
             SPARE_TRIM_DROPS.fetch_add(to_drop.len() as u64, Ordering::Relaxed);
-            arm_trim_cooldown(crate::host::now_ms());
+            if arm_cooldown {
+                arm_trim_cooldown(now_ms);
+            }
             let _ = SPARE_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 Some(cur.saturating_sub(dropped_bytes))
             });
         }
-        (to_drop, garbage, dropped_bytes, floor_saved, small_floor)
+        (to_drop, dropped_bytes, floor_saved, small_floor, arm_cooldown)
     };
     if floor_saved {
         record_spare_floor_kept("drain_spares_now", small_floor);
     }
-    drop(garbage);
-    drop(to_drop);
+    let bypass_deferral =
+        should_bypass_texheap_deferral(is_oom, commit_critical, device_lost, over_budget_ms);
+    enqueue_texheap_dealloc(to_drop, bypass_deferral);
+    if is_oom {
+        let _ = flush_deferred_drops_now();
+    }
     dropped_bytes
 }
 
@@ -5880,5 +6267,233 @@ mod tests {
         notify_headroom();
         assert_eq!(EVICTION_RECOVERY_PASSES.load(Ordering::Relaxed), before + 1);
         assert!(!eviction_recovery_pending());
+    }
+
+    #[test]
+    fn drain_spares_soft_grace_keeps_reg_floor_and_skips_trim_cooldown() {
+        use super::{
+            REG_RECYCLE_FLOOR_IDLE, REG_RECYCLE_FLOOR_LOW, REG_RECYCLE_FLOOR_ULTRA,
+            TrimCooldownState, drain_blocks_should_arm_cooldown,
+            drain_spares_reg_floor_and_cooldown,
+        };
+        let grace = crate::heaps::OVER_BUDGET_GRACE_MS;
+
+        // (a)+(d) Soft OverBudget (< 2_000 ms, focused, non-critical, !device_lost):
+        // preserves full 8 GB reg_floor=12 (does NOT slash 12 -> 4) AND skips arm_trim_cooldown.
+        assert_eq!(
+            drain_spares_reg_floor_and_cooldown(0, REG_RECYCLE_FLOOR_LOW, false, true, false, false, 0),
+            (REG_RECYCLE_FLOOR_LOW, false)
+        );
+        assert_eq!(
+            drain_spares_reg_floor_and_cooldown(
+                0,
+                REG_RECYCLE_FLOOR_LOW,
+                false,
+                true,
+                false,
+                false,
+                grace - 1,
+            ),
+            (REG_RECYCLE_FLOOR_LOW, false)
+        );
+        assert!(!drain_blocks_should_arm_cooldown(false, true, false, false, 0));
+        assert!(!drain_blocks_should_arm_cooldown(false, true, false, false, grace - 1));
+
+        // Verify cooldown state stays untouched on soft grace ticks and arms once grace ends.
+        let mut cd = TrimCooldownState::default();
+        let (_, arm_soft) = drain_spares_reg_floor_and_cooldown(
+            0,
+            REG_RECYCLE_FLOOR_LOW,
+            false,
+            true,
+            false,
+            false,
+            1_000,
+        );
+        if arm_soft {
+            cd.arm(10_000);
+        }
+        assert_eq!(cd.streak, 0);
+        assert!(!cd.is_cooling_down(10_001));
+
+        // (b) Immediate drain & cooldown arm on >= 2_000 ms (slashes 12 -> 4),
+        // is_oom (0), CommitPressure::Critical (0), device_lost (0), unfocused (0), or keep > 0.
+        let (floor_expired, arm_expired) = drain_spares_reg_floor_and_cooldown(
+            0,
+            REG_RECYCLE_FLOOR_LOW,
+            false,
+            true,
+            false,
+            false,
+            grace,
+        );
+        assert_eq!((floor_expired, arm_expired), (REG_RECYCLE_FLOOR_IDLE, true));
+        assert!(drain_blocks_should_arm_cooldown(false, true, false, false, grace));
+        if arm_expired {
+            cd.arm(12_000);
+        }
+        assert_eq!(cd.streak, 1);
+        assert!(cd.is_cooling_down(12_001));
+
+        assert_eq!(
+            drain_spares_reg_floor_and_cooldown(0, REG_RECYCLE_FLOOR_LOW, true, true, false, false, 0),
+            (0, true)
+        );
+        assert_eq!(
+            drain_spares_reg_floor_and_cooldown(0, REG_RECYCLE_FLOOR_LOW, false, true, true, false, 0),
+            (0, true)
+        );
+        assert_eq!(
+            drain_spares_reg_floor_and_cooldown(0, REG_RECYCLE_FLOOR_LOW, false, true, false, true, 0),
+            (0, true)
+        );
+        assert_eq!(
+            drain_spares_reg_floor_and_cooldown(0, REG_RECYCLE_FLOOR_LOW, false, false, false, false, 0),
+            (0, true)
+        );
+        assert_eq!(
+            drain_spares_reg_floor_and_cooldown(1, REG_RECYCLE_FLOOR_LOW, false, true, false, false, 0),
+            (0, true)
+        );
+        assert!(drain_blocks_should_arm_cooldown(true, true, false, false, 0));
+        assert!(drain_blocks_should_arm_cooldown(false, false, false, false, 0));
+        assert!(drain_blocks_should_arm_cooldown(false, true, true, false, 0));
+        assert!(drain_blocks_should_arm_cooldown(false, true, false, true, 0));
+
+        // Deferral bypass stays OFF during calm and < 2_000 ms soft grace (even if
+        // keep > 0 or unfocused arms cooldown), and flips ON for OOM, Critical,
+        // device_lost, or sustained over_budget_ms >= 2_000.
+        assert!(!super::should_bypass_texheap_deferral(false, false, false, 0));
+        assert!(!super::should_bypass_texheap_deferral(false, false, false, grace - 1));
+        assert!(super::should_bypass_texheap_deferral(true, false, false, 0));
+        assert!(super::should_bypass_texheap_deferral(false, true, false, 0));
+        assert!(super::should_bypass_texheap_deferral(false, false, true, 0));
+        assert!(super::should_bypass_texheap_deferral(false, false, false, grace));
+
+        // (c) <= 4.5 GiB Maxwell (base_reg_floor=4) keeps 4 under grace & >= 2_000 ms (0 on OOM/unfocused);
+        // > 8.5 GiB (base_reg_floor=0) stays 0 everywhere.
+        assert_eq!(
+            drain_spares_reg_floor_and_cooldown(0, REG_RECYCLE_FLOOR_ULTRA, false, true, false, false, 500),
+            (REG_RECYCLE_FLOOR_ULTRA, false)
+        );
+        assert_eq!(
+            drain_spares_reg_floor_and_cooldown(0, REG_RECYCLE_FLOOR_ULTRA, false, true, false, false, grace),
+            (REG_RECYCLE_FLOOR_ULTRA, true)
+        );
+        assert_eq!(
+            drain_spares_reg_floor_and_cooldown(0, 0, false, true, false, false, 500),
+            (0, false)
+        );
+        assert_eq!(
+            drain_spares_reg_floor_and_cooldown(0, 0, false, true, false, false, grace),
+            (0, true)
+        );
+    }
+
+    #[test]
+    fn off_thread_dealloc_queue_supports_tight_bypass_and_deterministic_oom_retry_flush() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        use std::thread::ThreadId;
+        use std::time::Duration;
+        use super::{DEALLOC_MAX_PAUSE, DEALLOC_URGENT_QUEUE_DEPTH, DeallocQueue, dealloc_pause};
+
+        // Pacing helper: yields up to 2 ms unless empty, flushing, or short+deep backlog.
+        let ms = Duration::from_millis;
+        assert_eq!(dealloc_pause(ms(1), 5, false, false), ms(1));
+        assert_eq!(dealloc_pause(ms(25), 5, false, false), DEALLOC_MAX_PAUSE);
+        assert_eq!(dealloc_pause(ms(1), 0, false, false), Duration::ZERO);
+        assert_eq!(dealloc_pause(ms(1), 5, false, true), Duration::ZERO);
+        assert_eq!(dealloc_pause(ms(1), DEALLOC_URGENT_QUEUE_DEPTH, true, false), ms(1));
+        assert_eq!(
+            dealloc_pause(ms(1), DEALLOC_URGENT_QUEUE_DEPTH + 1, true, false),
+            Duration::ZERO
+        );
+
+        struct TrackedDrop {
+            id: u32,
+            tx: Sender<(u32, ThreadId)>,
+            gate: Option<Receiver<()>>,
+        }
+        impl Drop for TrackedDrop {
+            fn drop(&mut self) {
+                if let Some(gate) = &self.gate {
+                    let _ = gate.recv();
+                }
+                let _ = self.tx.send((self.id, std::thread::current().id()));
+            }
+        }
+
+        let caller = std::thread::current().id();
+        let queue = Arc::new(DeallocQueue::<TrackedDrop>::new());
+        let running = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = channel();
+
+        // No worker active yet -> drops inline on caller thread cleanly.
+        assert_eq!(
+            queue.enqueue([TrackedDrop { id: 1, tx: tx.clone(), gate: None }], false),
+            (0, 1)
+        );
+        assert_eq!(rx.try_recv().unwrap(), (1, caller));
+
+        // Start dedicated off-thread worker.
+        let worker = {
+            let q = Arc::clone(&queue);
+            let run = Arc::clone(&running);
+            std::thread::spawn(move || q.work(|| run.load(Ordering::Acquire), || false))
+        };
+        let worker_id = worker.thread().id();
+        while !queue.inner.lock().unwrap().worked {
+            std::thread::yield_now();
+        }
+
+        // Tight/OOM bypass drops synchronously on caller thread even while worker is active!
+        assert_eq!(
+            queue.enqueue([TrackedDrop { id: 2, tx: tx.clone(), gate: None }], true),
+            (0, 1)
+        );
+        assert_eq!(rx.try_recv().unwrap(), (2, caller));
+
+        // Calm enqueue hands off to worker thread; while worker is blocked on item 3,
+        // flush_sync() deterministically drains & drops queued items 4 & 5 on caller thread!
+        let (release_tx, release_rx) = channel();
+        assert_eq!(
+            queue.enqueue(
+                [
+                    TrackedDrop { id: 3, tx: tx.clone(), gate: Some(release_rx) },
+                    TrackedDrop { id: 4, tx: tx.clone(), gate: None },
+                    TrackedDrop { id: 5, tx: tx.clone(), gate: None },
+                ],
+                false,
+            ),
+            (3, 0)
+        );
+        // Wait until worker has popped item 3 (leaving 4 and 5 queued behind it).
+        while queue.inner.lock().unwrap().items.len() > 2 {
+            std::thread::yield_now();
+        }
+        assert!(rx.try_recv().is_err());
+
+        // `278bccfa` OOM retry flush synchronously drops queued items 4 & 5 off-lock!
+        assert_eq!(queue.flush_sync(), 2);
+        let mut flushed = vec![rx.try_recv().unwrap(), rx.try_recv().unwrap()];
+        flushed.sort_by_key(|&(id, _)| id);
+        assert_eq!(flushed, vec![(4, caller), (5, caller)]);
+
+        // Unblock worker item 3, enqueue calm item 6 to verify worker drops it off-thread.
+        release_tx.send(()).unwrap();
+        assert_eq!(rx.recv().unwrap(), (3, worker_id));
+        assert_eq!(
+            queue.enqueue([TrackedDrop { id: 6, tx: tx.clone(), gate: None }], false),
+            (1, 0)
+        );
+        assert_eq!(rx.recv().unwrap(), (6, worker_id));
+
+        running.store(false, Ordering::Release);
+        queue.wake.notify_one();
+        worker.join().unwrap();
+        assert!(!queue.inner.lock().unwrap().worked);
+        assert!(queue.inner.lock().unwrap().items.is_empty());
     }
 }
