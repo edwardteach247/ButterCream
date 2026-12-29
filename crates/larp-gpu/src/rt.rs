@@ -1677,21 +1677,37 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     buffer_in(crate::heaps::Kind::CardTransient, size, state, what)
 }
 
-/// Returns `(use_enhanced_create, resource_flags)` for an RT device-local buffer (`V4-A14`).
-/// Under enhanced barriers, acceleration-structure buffers created via `ID3D12Device10`
-/// (`CreatePlacedResource2` / `CreateCommittedResource3` with `D3D12_BARRIER_LAYOUT_UNDEFINED`)
-/// carry `D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`
-/// so enhanced `ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_*` barriers and RTAS build/copy ops
-/// satisfy D3D12 debug layer validation (`id=1332`).
+/// Returns `(use_enhanced_create, resource_flags)` for an RT device-local buffer (`V4-A14`, `BNT-051`).
+/// Acceleration-structure buffers always carry
+/// `D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`
+/// even when `LARP_RT_ENHANCED_BARRIERS=0`, because `rt.rs` still emits enhanced
+/// `ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_*` barriers and omitting the flag triggers
+/// D3D12 debug layer `id=1332` errors. `use_enhanced_create` stays gated on `enhanced`.
 #[inline]
 fn rtas_buffer_flags(state: D3D12_RESOURCE_STATES, enhanced: bool) -> (bool, D3D12_RESOURCE_FLAGS) {
-    if enhanced && state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE {
+    if state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE {
         (
-            true,
+            enhanced,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
         )
     } else {
         (false, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    }
+}
+
+/// Builds a legacy `D3D12_RESOURCE_DESC` for a device-local RT buffer preserving `flags`.
+#[inline]
+fn legacy_rt_buffer_desc(width: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: width,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+        ..Default::default()
     }
 }
 
@@ -1778,24 +1794,14 @@ fn buffer_in_tracked(
         crate::hostmem::Pool::RayTracing,
         width,
         state,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        rtas_flags,
     ) {
         crate::host::note_buffer(what, &made, size);
         return Some((made, false));
     }
     crate::made::at(what, size);
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: width,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        ..Default::default()
-    };
+    let desc = legacy_rt_buffer_desc(width, rtas_flags);
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a buffer.
     let r = unsafe {
@@ -1868,17 +1874,7 @@ fn committed_buffer(
     }
     crate::made::at(what, size);
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: width,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        ..Default::default()
-    };
+    let desc = legacy_rt_buffer_desc(width, rtas_flags);
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a committed default-heap buffer (zeroed by D3D12).
     let r = unsafe {
@@ -9328,7 +9324,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let mut shadow_cache = ShadowCache::default();
     let mut dir_pin: Option<crate::shadow::DirPin> = None;
     let pin_on_miss = n > 1;
-    let mut jobs: Vec<Job> = Vec::with_capacity(count as usize);
+    let mut jobs: Vec<Job> = take_jobs_buf(n);
     // Drain only colliding in-flight `larp-rt-record` destinations/ranges BEFORE reading
     // `standing_infos` (1-ns fast path when idle); immediate title-thread `MAP`/`LIVE`
     // mutations (`reuse`/`clear_destination`) wait for `RT_RECORD_TOP_SEQ` right before running.
@@ -9440,7 +9436,11 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     // `V7-A5`: only collect `job.omm_geoms` when draw-time OMM capture is active;
     // DXR 1.1 Ampere (Tier-0-only) never populates `VERTEX_SOURCES`, so skip all probes.
     let omm_bake = omm::is_capture_active();
-    let mut built_keyed: Vec<(u64, cache::Keyed, u64)> = Vec::new();
+    let mut built_keyed: Vec<(u64, cache::Keyed, u64)> = if built_caching {
+        take_built_keyed_buf()
+    } else {
+        Vec::new()
+    };
     let mut any_instances = false;
     let p78_prof = p78_t0.is_some();
     let mut copies_buf = take_copies_buf();
@@ -10874,6 +10874,8 @@ fn record_copy(
         && let Some(dl) = defer_list
     {
         dl.note_rt_write();
+    } else if !compute && l.alloc_kind() != crate::allocators::COMPUTE && buildq::mode() == buildq::COMPUTE {
+        buildq::note_gfx_rt_write();
     }
     crate::cardzones::own(l, "layer: ray-tracing structure copies");
     // SAFETY: an open list; both structures (and the process-lifetime positions pool)
@@ -11490,6 +11492,9 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     static KEY_XFORMS_SCRATCH: std::cell::RefCell<Vec<(u32, [u32; 12])>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static BUILT_JOBS_SCRATCH: std::cell::RefCell<Vec<Job>> = const { std::cell::RefCell::new(Vec::new()) };
+    static BUILT_KEYED_SCRATCH: std::cell::RefCell<Vec<(u64, cache::Keyed, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     static PACKED_IB_SCRATCH: std::cell::RefCell<PackedIbCache> = std::cell::RefCell::new(PackedIbCache::default());
 }
 
@@ -11734,6 +11739,135 @@ fn job_from_header(
         None,
         &mut copies_out,
     )
+}
+
+/// Recycled empty `Vec<Job>` backing allocation (`debug_assert!(v.is_empty())`).
+/// Only ever holds cleared vectors so zero `Job` values or COM pointers cross threads.
+struct EmptyJobsVec(Vec<Job>);
+
+// SAFETY: `EmptyJobsVec::new` always calls `buf.clear()`, so `self.0` contains zero `Job`
+// elements (only an uninitialized heap allocation / capacity).
+unsafe impl Send for EmptyJobsVec {}
+
+impl EmptyJobsVec {
+    #[inline]
+    fn new(mut buf: Vec<Job>) -> Option<Self> {
+        buf.clear();
+        let cap = buf.capacity();
+        if cap == 0 || cap > BUILT_JOBS_MAX_CAP {
+            return None;
+        }
+        Some(Self(buf))
+    }
+
+    #[inline]
+    fn into_inner(self) -> Vec<Job> {
+        self.0
+    }
+}
+
+static JOBS_POOL: Mutex<Vec<EmptyJobsVec>> = Mutex::new(Vec::new());
+const BUILT_JOBS_POOL_MAX_LEN: usize = 16;
+const BUILT_JOBS_MAX_CAP: usize = 512;
+
+static BUILT_KEYED_POOL: Mutex<Vec<Vec<(u64, cache::Keyed, u64)>>> = Mutex::new(Vec::new());
+const BUILT_KEYED_POOL_MAX_LEN: usize = 16;
+const BUILT_KEYED_MAX_CAP: usize = 512;
+
+/// Reuses a cleared `Vec<Job>` from TLS (zero-lock on sync/inline paths) with a
+/// bounded cross-thread pool fallback fed by `larp-rt-record` on async `buildq` paths.
+#[inline]
+fn take_jobs_buf(min_cap: usize) -> Vec<Job> {
+    let mut buf = BUILT_JOBS_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    if buf.capacity() == 0 {
+        buf = JOBS_POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .map_or_else(Vec::new, EmptyJobsVec::into_inner);
+    }
+    buf.clear();
+    if buf.capacity() < min_cap {
+        buf.reserve(min_cap - buf.capacity());
+    }
+    buf
+}
+
+#[inline]
+fn put_jobs_buf(buf: Vec<Job>) {
+    let Some(empty) = EmptyJobsVec::new(buf) else {
+        return;
+    };
+    if !on_async_record_thread() {
+        let mut leftover = Some(empty);
+        BUILT_JOBS_SCRATCH.with(|c| {
+            let mut g = c.borrow_mut();
+            let next_cap = leftover.as_ref().map_or(0, |e| e.0.capacity());
+            if g.capacity() < next_cap {
+                let prev = std::mem::replace(&mut *g, leftover.take().expect("just checked").into_inner());
+                leftover = EmptyJobsVec::new(prev);
+            }
+        });
+        if let Some(evicted) = leftover {
+            let mut pool = JOBS_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < BUILT_JOBS_POOL_MAX_LEN {
+                pool.push(evicted);
+            }
+        }
+        return;
+    }
+    let mut pool = JOBS_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < BUILT_JOBS_POOL_MAX_LEN {
+        pool.push(empty);
+    }
+}
+
+/// Reuses a cleared `built_keyed` cache-publication buffer from TLS with a bounded
+/// cross-thread pool fallback fed by `larp-rt-record`.
+#[inline]
+fn take_built_keyed_buf() -> Vec<(u64, cache::Keyed, u64)> {
+    let mut buf = BUILT_KEYED_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    if buf.capacity() == 0 {
+        buf = BUILT_KEYED_POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_default();
+    }
+    buf.clear();
+    buf
+}
+
+#[inline]
+fn put_built_keyed_buf(mut buf: Vec<(u64, cache::Keyed, u64)>) {
+    buf.clear();
+    let cap = buf.capacity();
+    if cap == 0 || cap > BUILT_KEYED_MAX_CAP {
+        return;
+    }
+    if !on_async_record_thread() {
+        let mut leftover = Some(buf);
+        BUILT_KEYED_SCRATCH.with(|c| {
+            let mut g = c.borrow_mut();
+            let next_cap = leftover.as_ref().map_or(0, Vec::capacity);
+            if g.capacity() < next_cap {
+                let mut prev = std::mem::replace(&mut *g, leftover.take().expect("just checked"));
+                prev.clear();
+                leftover = (prev.capacity() > 0 && prev.capacity() <= BUILT_KEYED_MAX_CAP).then_some(prev);
+            }
+        });
+        if let Some(evicted) = leftover {
+            let mut pool = BUILT_KEYED_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < BUILT_KEYED_POOL_MAX_LEN {
+                pool.push(evicted);
+            }
+        }
+        return;
+    }
+    let mut pool = BUILT_KEYED_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < BUILT_KEYED_POOL_MAX_LEN {
+        pool.push(buf);
+    }
 }
 
 /// Cross-thread pool recycling `Job::referenced_blas` buffers between `built()`
@@ -14552,7 +14686,8 @@ fn pop_coalesced_record_job(st: &mut AsyncRecordState) -> Option<PoppedRecordJob
                             }
                         }
                     }
-                    jobs.extend(next_jobs);
+                    jobs.extend(next_jobs.drain(..));
+                    put_jobs_buf(next_jobs);
                     if let Some(ca) = next_cache_after {
                         extra_cache_after.push(ca);
                     }
@@ -14671,13 +14806,17 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                                             }
                                         });
                                     }
-                                    for (keyed, sent) in cache_after.into_iter().chain(extra_cache_after) {
-                                        for (dest, k, bytes) in keyed {
+                                    for (mut keyed, sent) in cache_after.into_iter().chain(extra_cache_after) {
+                                        for (dest, k, bytes) in keyed.drain(..) {
                                             let _ = cache::built_with_sent(Arc::clone(&sent), dest, k, bytes);
                                         }
+                                        put_built_keyed_buf(keyed);
                                     }
                                 } else {
                                     clear_refusals(&jobs);
+                                    for (keyed, _) in cache_after.into_iter().chain(extra_cache_after) {
+                                        put_built_keyed_buf(keyed);
+                                    }
                                 }
                                 drop_keeps = pending_keeps;
                                 drop_pending = Some(pending);
@@ -14773,7 +14912,9 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                             w.done_cv.notify_all();
                         }
                         buildq::drain_deferred_ready();
-                        drop(drop_jobs);
+                        if let Some(jobs) = drop_jobs {
+                            put_jobs_buf(jobs);
+                        }
                         drop(pre_frees);
                         drop(pre_posts);
                         drop(drop_keeps);
@@ -15287,12 +15428,16 @@ fn record_inner(
     mut copies: CopyBatch,
 ) {
     if jobs.is_empty() {
+        put_jobs_buf(jobs);
+        put_built_keyed_buf(keyed);
         put_copies_buf(copies);
         return;
     }
     let Some(ready) = made() else {
-        put_copies_buf(copies);
         clear_refusals(&jobs);
+        put_jobs_buf(jobs);
+        put_built_keyed_buf(keyed);
+        put_copies_buf(copies);
         return;
     };
     if rehydrate {
@@ -15360,16 +15505,18 @@ fn record_inner(
                     for run in build_runs(&mut jobs) {
                         record_jobs(ready, c, Some(t), run, Some(&p), &[], &held);
                     }
+                    put_jobs_buf(jobs);
                     if !held.is_empty() {
                         c.hold(Box::new(held));
                     }
-                    if let Some(items) = keyed.take()
-                        && !items.is_empty()
-                    {
-                        let sent = p.post_launched_handle();
-                        for (dest, k, bytes) in items {
-                            let _ = cache::built_with_sent(Arc::clone(&sent), dest, k, bytes);
+                    if let Some(mut items) = keyed.take() {
+                        if !items.is_empty() {
+                            let sent = p.post_launched_handle();
+                            for (dest, k, bytes) in items.drain(..) {
+                                let _ = cache::built_with_sent(Arc::clone(&sent), dest, k, bytes);
+                            }
                         }
+                        put_built_keyed_buf(items);
                     }
                     true
                 })
@@ -15390,6 +15537,9 @@ fn record_inner(
     let t0 = p78_prof_enabled().then(std::time::Instant::now);
     wait_async_record_all();
     let Some(mut jobs) = jobs.take() else {
+        if let Some(items) = keyed.take() {
+            put_built_keyed_buf(items);
+        }
         put_copies_buf(copies);
         return;
     };
@@ -15403,16 +15553,21 @@ fn record_inner(
             // Our passes set the compute root signature and pipeline.
             state.host_compute_lost();
         }
-        if let Some(items) = keyed.take() {
-            for (dest, k, bytes) in items {
+        if let Some(mut items) = keyed.take() {
+            for (dest, k, bytes) in items.drain(..) {
                 cache::built(l, dest, k, bytes);
             }
+            put_built_keyed_buf(items);
         }
     });
     put_copies_buf(copies);
     if done.is_none() {
         C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
         clear_refusals(&jobs);
+    }
+    put_jobs_buf(jobs);
+    if let Some(items) = keyed.take() {
+        put_built_keyed_buf(items);
     }
     if let Some(t0) = t0 {
         P78_RT_PROF.sync_rec_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -18009,6 +18164,8 @@ fn record_jobs(
         && let Some(dl) = defer_list
     {
         dl.note_rt_write();
+    } else if !compute && l.alloc_kind() != crate::allocators::COMPUTE && buildq::mode() == buildq::COMPUTE {
+        buildq::note_gfx_rt_write();
     }
     static RT_BUILDS_PIPE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     l.used_pipeline(*RT_BUILDS_PIPE.get_or_init(|| crate::host::intern_pipe_name("[layer: host ray-tracing builds]")));
@@ -22912,29 +23069,40 @@ mod live_parts_tests {
 
     #[test]
     fn rtas_buffer_flags_and_rehydrate_compact_min_bytes() {
-        use super::{ALLOW_COMPACTION, Job, needs_rehydrate_staging, rtas_buffer_flags, slim};
+        use super::{ALLOW_COMPACTION, Job, legacy_rt_buffer_desc, needs_rehydrate_staging, rtas_buffer_flags, slim};
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
             D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         };
+        let expected_rtas =
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE;
         assert_eq!(
             rtas_buffer_flags(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, true),
-            (
-                true,
-                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
-            )
+            (true, expected_rtas)
         );
-        assert_eq!(
-            rtas_buffer_flags(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, false),
-            (false, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-        );
+        // `BNT-051`: legacy (`LARP_RT_ENHANCED_BARRIERS=0`) RTAS buffers MUST still retain
+        // `D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE` while keeping `use_enhanced == false`.
+        let (use_enh_legacy, legacy_flags) =
+            rtas_buffer_flags(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, false);
+        assert_eq!((use_enh_legacy, legacy_flags), (false, expected_rtas));
+        let legacy_desc = legacy_rt_buffer_desc(4096, legacy_flags);
+        assert_eq!(legacy_desc.Width, 4096);
+        assert_eq!(legacy_desc.Flags, expected_rtas);
         assert_eq!(
             rtas_buffer_flags(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true),
             (false, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
         );
         assert_eq!(
+            rtas_buffer_flags(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, false),
+            (false, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        );
+        assert_eq!(
             rtas_buffer_flags(D3D12_RESOURCE_STATE_COMMON, true),
+            (false, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        );
+        assert_eq!(
+            rtas_buffer_flags(D3D12_RESOURCE_STATE_COMMON, false),
             (false, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
         );
 
@@ -24940,5 +25108,59 @@ mod live_parts_tests {
             true
         });
         assert_eq!(got, Some(vec![1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn built_scratch_pools_reuse_shrink_guard_and_reentrant_safe() {
+        use super::{
+            BUILT_JOBS_MAX_CAP, BUILT_KEYED_MAX_CAP, Job, put_built_keyed_buf, put_jobs_buf,
+            take_built_keyed_buf, take_jobs_buf,
+        };
+
+        // 1. Reuse + clearing + zero borrow conflict under re-entrancy for `Vec<Job>`.
+        let mut outer = take_jobs_buf(16);
+        outer.push(Job::refusal(0x1000));
+        outer.push(Job::refusal(0x2000));
+        let outer_ptr = outer.as_ptr();
+        let outer_cap = outer.capacity();
+        // Re-entrant take while `outer` is live must succeed without RefCell panic.
+        let inner = take_jobs_buf(8);
+        assert!(inner.is_empty());
+        assert_ne!(inner.as_ptr(), outer_ptr);
+        put_jobs_buf(inner);
+        put_jobs_buf(outer);
+        let reused = take_jobs_buf(4);
+        assert!(reused.is_empty());
+        assert_eq!(reused.as_ptr(), outer_ptr);
+        assert_eq!(reused.capacity(), outer_cap);
+        put_jobs_buf(reused);
+
+        // 2. Oversized spike buffer is dropped instead of retained.
+        let huge = Vec::<Job>::with_capacity(BUILT_JOBS_MAX_CAP + 1);
+        put_jobs_buf(huge);
+        let after_huge = take_jobs_buf(1);
+        assert!(after_huge.capacity() <= BUILT_JOBS_MAX_CAP);
+        put_jobs_buf(after_huge);
+
+        // 3. `built_keyed` TLS pool reuses capacity and respects `BUILT_KEYED_MAX_CAP`.
+        let mut k1 = take_built_keyed_buf();
+        k1.reserve(32);
+        let k1_ptr = k1.as_ptr();
+        let k1_cap = k1.capacity();
+        let k_reentrant = take_built_keyed_buf();
+        assert!(k_reentrant.is_empty());
+        put_built_keyed_buf(k_reentrant);
+        put_built_keyed_buf(k1);
+        let k2 = take_built_keyed_buf();
+        assert!(k2.is_empty());
+        assert_eq!(k2.as_ptr(), k1_ptr);
+        assert_eq!(k2.capacity(), k1_cap);
+        put_built_keyed_buf(k2);
+
+        let k_huge = Vec::with_capacity(BUILT_KEYED_MAX_CAP + 1);
+        put_built_keyed_buf(k_huge);
+        let k_after = take_built_keyed_buf();
+        assert!(k_after.capacity() <= BUILT_KEYED_MAX_CAP);
+        put_built_keyed_buf(k_after);
     }
 }

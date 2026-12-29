@@ -499,8 +499,106 @@ fn prefetch_t0(ptr: *const u8) {
 const SWISS_GROUP_BYTES: usize = 0x790;
 const SWISS_ENTRY_BYTES: usize = 0x78;
 const LOOP1_PIPE: usize = 4;
+const L1_CTRL_PIPE: usize = 8;
+const L1_DEP_PIPE: usize = 2;
 const LOOP5_REC_STRIDE: usize = 0x44;
 const LOOP5_PIPE: usize = 8;
+
+#[derive(Clone, Copy)]
+struct L1CtrlSlot {
+    grp: *const u8,
+    tbl_grp: *const u8,
+    tag: u8,
+    key: u64,
+}
+
+impl L1CtrlSlot {
+    const EMPTY: Self = Self {
+        grp: std::ptr::null(),
+        tbl_grp: std::ptr::null(),
+        tag: 0,
+        key: 0,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct L1ValSlot {
+    val: *mut u8,
+    tbl_grp: *const u8,
+    key: u64,
+}
+
+impl L1ValSlot {
+    const EMPTY: Self = Self {
+        val: std::ptr::null_mut(),
+        tbl_grp: std::ptr::null(),
+        key: 0,
+    };
+}
+
+#[inline(always)]
+fn l1_ctrl_slot(index: usize) -> usize {
+    index & (L1_CTRL_PIPE - 1)
+}
+
+#[inline(always)]
+fn l1_entry_slot(index: usize) -> usize {
+    index & (LOOP1_PIPE - 1)
+}
+
+#[inline(always)]
+fn l1_dep_slot(index: usize) -> usize {
+    index & (L1_DEP_PIPE - 1)
+}
+
+/// Prefetches dependent `p58` (`+0x00..+0x3B`) and `p28` (`+0x18`) targets for a
+/// validated lookahead SwissTable record `val` (`r12`), returning `(val, p58)` if
+/// `p58` is non-null / above `0x10000` so the next step can prefetch `p58->0x28`.
+#[inline(always)]
+unsafe fn l1_prefetch_dep(val: *const u8) -> (*const u8, *const u8) {
+    if (val as usize) < 0x10000 {
+        return (std::ptr::null(), std::ptr::null());
+    }
+    // SAFETY: caller passes a live occupied SwissTable record pointer.
+    unsafe {
+        let p58 = *(val.add(0x58) as *const *const u8);
+        if (p58 as usize) < 0x10000 {
+            return (std::ptr::null(), std::ptr::null());
+        }
+        prefetch_t0(p58);
+        prefetch_t0(p58.add(0x38));
+        let p28 = *(val.add(0x28) as *const *const u8);
+        if (p28 as usize) >= 0x10000 {
+            prefetch_t0(p28.add(0x18));
+        }
+        (val, p58)
+    }
+}
+
+/// Prefetches `p58->0x28` (`sub`/`obj`) for a validated lookahead `(val, p58)` pair.
+#[inline(always)]
+unsafe fn l1_prefetch_obj(val: *const u8, p58: *const u8) {
+    if (val as usize) < 0x10000 || (p58 as usize) < 0x10000 {
+        return;
+    }
+    // SAFETY: caller passes a live `(r12, p58)` pair whose `p58` is non-null.
+    unsafe {
+        let kind = (*(val as *const u32)) & 0xF;
+        if kind.wrapping_sub(1) < 2 {
+            return;
+        }
+        let obj = *(p58.add(0x28) as *const *const u8);
+        if (obj as usize) < 0x10000 {
+            return;
+        }
+        if kind == 6 {
+            prefetch_t0(obj);
+        } else {
+            prefetch_t0(obj.add(0xE4));
+            prefetch_t0(obj.add(0x125));
+        }
+    }
+}
 
 const _: () = assert!(0x10 + 16 * SWISS_ENTRY_BYTES == SWISS_GROUP_BYTES);
 
@@ -1122,16 +1220,16 @@ unsafe fn build_b_impl(
             let (mut gc_b, mut grp_b) = load_swiss_header(tbl_b);
 
             let memo_ptr = scratch.memo.as_mut_ptr();
-            let mut ring_grp = [std::ptr::null::<u8>(); LOOP1_PIPE];
-            let mut ring_tag = [0u8; LOOP1_PIPE];
+            let mut ring_ctrl = [L1CtrlSlot::EMPTY; L1_CTRL_PIPE];
+            let mut ring_val = [L1ValSlot::EMPTY; LOOP1_PIPE];
+            let mut ring_p58 = [(std::ptr::null::<u8>(), std::ptr::null::<u8>()); L1_DEP_PIPE];
             let prime_l1 = |p: usize,
                             gc_a: u32,
                             grp_a: *const u8,
                             gc_b: u32,
                             grp_b: *const u8,
-                            rg: &mut [*const u8; LOOP1_PIPE],
-                            rt: &mut [u8; LOOP1_PIPE]| {
-                let slot = p & (LOOP1_PIPE - 1);
+                            rc: &mut [L1CtrlSlot; L1_CTRL_PIPE]| {
+                let slot = l1_ctrl_slot(p);
                 if p < count1 {
                     let pf_it = items1.add(p * 16);
                     let pf_key = *(pf_it as *const u64);
@@ -1145,37 +1243,73 @@ unsafe fn build_b_impl(
                         let g = ((h as u32) >> 7) & (gc - 1);
                         let gp = grp.add((g as usize) * SWISS_GROUP_BYTES);
                         prefetch_t0(gp);
-                        rg[slot] = gp;
-                        rt[slot] = (h as u8) & 0x7F;
+                        rc[slot] = L1CtrlSlot {
+                            grp: gp,
+                            tbl_grp: grp,
+                            tag: (h as u8) & 0x7F,
+                            key: pf_key,
+                        };
                     } else {
-                        rg[slot] = std::ptr::null();
-                        rt[slot] = 0;
+                        rc[slot] = L1CtrlSlot::EMPTY;
                     }
                 } else {
-                    rg[slot] = std::ptr::null();
-                    rt[slot] = 0;
+                    rc[slot] = L1CtrlSlot::EMPTY;
                 }
             };
-            for p in 0..count1.min(LOOP1_PIPE) {
-                prime_l1(p, gc_a, grp_a, gc_b, grp_b, &mut ring_grp, &mut ring_tag);
+            for p in 0..count1.min(L1_CTRL_PIPE) {
+                prime_l1(p, gc_a, grp_a, gc_b, grp_b, &mut ring_ctrl);
             }
 
             for i in 0..count1 {
-                if (i & 3) == 0 && i + 8 < count1 {
-                    prefetch_t0(items1.add((i + 8) * 16));
+                let ctrl_cur = ring_ctrl[l1_ctrl_slot(i)];
+                let val_cur = ring_val[l1_entry_slot(i)];
+
+                // Lookahead stage 1 (`i + 1`): prefetch `p58->0x28` (`sub`/`obj`).
+                let (v1, p58_1) = ring_p58[l1_dep_slot(i + 1)];
+                l1_prefetch_obj(v1, p58_1);
+
+                // Lookahead stage 2 (`i + 2`): read `r12->0x58` / `r12->0x28` and prefetch targets.
+                let v2 = ring_val[l1_entry_slot(i + L1_DEP_PIPE)].val;
+                ring_p58[l1_dep_slot(i)] = l1_prefetch_dep(v2);
+
+                // Lookahead stage 3 (`i + 4`): probe prefetched SwissTable ctrl group (read-only)
+                // and prefetch both cache lines of entry `r12` (`+0x00` and `+0x58`).
+                let ctrl_4 = ring_ctrl[l1_ctrl_slot(i + LOOP1_PIPE)];
+                if !ctrl_4.grp.is_null()
+                    && let Some(v4) = swiss_probe_home_group(ctrl_4.grp, ctrl_4.tag, ctrl_4.key)
+                {
+                    prefetch_t0(v4);
+                    prefetch_t0(v4.add(0x58));
+                    ring_val[l1_entry_slot(i)] = L1ValSlot {
+                        val: v4,
+                        tbl_grp: ctrl_4.tbl_grp,
+                        key: ctrl_4.key,
+                    };
+                } else {
+                    ring_val[l1_entry_slot(i)] = L1ValSlot::EMPTY;
                 }
-                let slot = i & (LOOP1_PIPE - 1);
-                let pf_grp = ring_grp[slot];
-                let pf_tag = ring_tag[slot];
-                prime_l1(i + LOOP1_PIPE, gc_a, grp_a, gc_b, grp_b, &mut ring_grp, &mut ring_tag);
+
+                // Lookahead stage 4 (`i + 8`): prefetch SwissTable ctrl group (`items1[i + 12]` every 4 items).
+                if (i & 3) == 0 && i + L1_CTRL_PIPE + 4 < count1 {
+                    prefetch_t0(items1.add((i + L1_CTRL_PIPE + 4) * 16));
+                }
+                prime_l1(i + L1_CTRL_PIPE, gc_a, grp_a, gc_b, grp_b, &mut ring_ctrl);
 
                 let item = items1.add(i * 16);
                 let flag = item.add(8).read();
                 let key = *(item as *const u64);
                 let is_a = flag == 1;
                 let (tbl, cur_grp) = if is_a { (tbl_a, grp_a) } else { (tbl_b, grp_b) };
-                let (groups_usize, r12) = if !pf_grp.is_null()
-                    && let Some(val) = swiss_probe_home_group(pf_grp, pf_tag, key)
+                let (groups_usize, r12) = if !val_cur.val.is_null()
+                    && val_cur.tbl_grp == cur_grp
+                    && val_cur.key == key
+                    && *(val_cur.val.sub(8) as *const u64) == key
+                {
+                    (cur_grp as usize, val_cur.val)
+                } else if !ctrl_cur.grp.is_null()
+                    && ctrl_cur.tbl_grp == cur_grp
+                    && ctrl_cur.key == key
+                    && let Some(val) = swiss_probe_home_group(ctrl_cur.grp, ctrl_cur.tag, key)
                 {
                     (cur_grp as usize, val)
                 } else {
@@ -1190,8 +1324,10 @@ unsafe fn build_b_impl(
                             gc_b = hdr.0;
                             grp_b = hdr.1;
                         }
-                        for p in (i + 1)..count1.min(i + 1 + LOOP1_PIPE) {
-                            prime_l1(p, gc_a, grp_a, gc_b, grp_b, &mut ring_grp, &mut ring_tag);
+                        ring_val = [L1ValSlot::EMPTY; LOOP1_PIPE];
+                        ring_p58 = [(std::ptr::null(), std::ptr::null()); L1_DEP_PIPE];
+                        for p in (i + 1)..(i + 1 + L1_CTRL_PIPE) {
+                            prime_l1(p, gc_a, grp_a, gc_b, grp_b, &mut ring_ctrl);
                         }
                     }
                     (groups as usize, val)
@@ -1312,8 +1448,10 @@ unsafe fn build_b_impl(
                     tbl_b = swiss_table_ptr(base, tidx as usize, 0);
                     (gc_a, grp_a) = load_swiss_header(tbl_a);
                     (gc_b, grp_b) = load_swiss_header(tbl_b);
-                    for p in (i + 1)..count1.min(i + 1 + LOOP1_PIPE) {
-                        prime_l1(p, gc_a, grp_a, gc_b, grp_b, &mut ring_grp, &mut ring_tag);
+                    ring_val = [L1ValSlot::EMPTY; LOOP1_PIPE];
+                    ring_p58 = [(std::ptr::null(), std::ptr::null()); L1_DEP_PIPE];
+                    for p in (i + 1)..(i + 1 + L1_CTRL_PIPE) {
+                        prime_l1(p, gc_a, grp_a, gc_b, grp_b, &mut ring_ctrl);
                     }
                     d8e1 = *((base + RVA_FLAG_D8E1) as *const u8) != 0;
                     ((*(r12 as *const u32)) & 0xF, *(r12.add(0x58) as *const *const u8))
@@ -2077,5 +2215,46 @@ mod tests {
         let s2 = select_tail_slice(&sparse, &mut tail);
         assert_eq!(s2, &[mk(1, 2), mk(3, 4)]);
         assert!(std::ptr::eq(s2.as_ptr(), tail.as_ptr()));
+    }
+
+    #[test]
+    fn loop1_prefetch_ring_slots_stay_disjoint_and_null_safe() {
+        // Verify each pipeline stage reads strictly older indices than it overwrites.
+        for i in 0..32usize {
+            assert_ne!(l1_ctrl_slot(i + LOOP1_PIPE), l1_ctrl_slot(i));
+            assert_eq!(l1_ctrl_slot(i + L1_CTRL_PIPE), l1_ctrl_slot(i));
+            assert_ne!(l1_entry_slot(i + L1_DEP_PIPE), l1_entry_slot(i));
+            assert_eq!(l1_entry_slot(i + LOOP1_PIPE), l1_entry_slot(i));
+            assert_ne!(l1_dep_slot(i + 1), l1_dep_slot(i));
+            assert_eq!(l1_dep_slot(i + L1_DEP_PIPE), l1_dep_slot(i));
+        }
+
+        // Verify null / low-pointer guards on dependent pointer-chase prefetches.
+        unsafe {
+            assert_eq!(l1_prefetch_dep(std::ptr::null()), (std::ptr::null(), std::ptr::null()));
+            assert_eq!(l1_prefetch_dep(0x1000 as *const u8), (std::ptr::null(), std::ptr::null()));
+            l1_prefetch_obj(std::ptr::null(), std::ptr::null());
+
+            #[repr(C, align(8))]
+            struct AlignedBuf<const N: usize>([u8; N]);
+
+            let mut rec = AlignedBuf([0u8; 0x80]);
+            let mut p58 = AlignedBuf([0u8; 0x60]);
+            let p28 = AlignedBuf([0u8; 0x30]);
+            let obj = AlignedBuf([0u8; 0x140]);
+            // Null `p58` short-circuits cleanly.
+            assert_eq!(l1_prefetch_dep(rec.0.as_ptr()), (std::ptr::null(), std::ptr::null()));
+            // Valid `p58` + `p28` + `obj` returns `(rec, p58)` and issues safe hints.
+            (rec.0.as_mut_ptr().add(0x58) as *mut *const u8).write(p58.0.as_ptr());
+            (rec.0.as_mut_ptr().add(0x28) as *mut *const u8).write(p28.0.as_ptr());
+            (p58.0.as_mut_ptr().add(0x28) as *mut *const u8).write(obj.0.as_ptr());
+            (rec.0.as_mut_ptr() as *mut u32).write(3); // non-1/2/6 kind
+            assert_eq!(l1_prefetch_dep(rec.0.as_ptr()), (rec.0.as_ptr(), p58.0.as_ptr()));
+            l1_prefetch_obj(rec.0.as_ptr(), p58.0.as_ptr());
+            (rec.0.as_mut_ptr() as *mut u32).write(6); // vtable-only prefetch path
+            l1_prefetch_obj(rec.0.as_ptr(), p58.0.as_ptr());
+            (rec.0.as_mut_ptr() as *mut u32).write(1); // kind 1 skips `p58->0x28`
+            l1_prefetch_obj(rec.0.as_ptr(), p58.0.as_ptr());
+        }
     }
 }
