@@ -1607,9 +1607,9 @@ fn cached_with_cert(
 const LEGACY_CORNER_ID: &str = "legacy-corner-v1";
 const LEGACY_CORNER_VERSION: u32 = 2;
 const LEGACY_CORNER_MAGIC: &[u8; 4] = b"MCN1";
-const LEGACY_EXPANDED_ID: &str = "legacy-expanded-v1";
-const LEGACY_EXPANDED_VERSION: u32 = 1;
-const LEGACY_EXPANDED_MAGIC: &[u8; 4] = b"LEX1";
+const LEGACY_EXPANDED_ID: &str = "legacy-expanded-v2";
+const LEGACY_EXPANDED_VERSION: u32 = 2;
+const LEGACY_EXPANDED_MAGIC: &[u8; 4] = b"LEX2";
 
 fn legacy_mesh_flags(bary_mode: crate::legacy::LegacyBaryMode, nan_scrub: bool) -> [u8; 2] {
     let bary = match bary_mode {
@@ -1769,6 +1769,12 @@ fn encode_legacy_expanded(a: &crate::legacy::mesh_expand::ExpandedMeshArtifact) 
     list(&mut out, &a.vs_dxil);
     word(&mut out, a.cs_bindings.user_data_dwords);
     word(&mut out, u32::from(a.cs_bindings.user_data_reg));
+    word(&mut out, a.cs_bindings.user_data.len() as u32);
+    for u in &a.cs_bindings.user_data {
+        for v in [u.index, u32::from(u.slot), root_code(u.root), u.dword] {
+            word(&mut out, v);
+        }
+    }
     list(&mut out, &a.cs_bindings.root_cbvs);
     list(&mut out, &a.cs_bindings.root_srvs);
     list(&mut out, &a.cs_bindings.root_uavs);
@@ -1795,6 +1801,23 @@ fn decode_legacy_expanded(
     let vs_dxil = r.list()?;
     let user_data_dwords = r.word()?;
     let user_data_reg = u8::try_from(r.word()?).ok()?;
+    let user_data_count = r.word()? as usize;
+    if user_data_count > 256 {
+        return None;
+    }
+    let mut user_data = Vec::with_capacity(user_data_count);
+    for _ in 0..user_data_count {
+        let index = r.word()?;
+        let slot = u8::try_from(r.word()?).ok()?;
+        let root = root_type(r.word()?);
+        let dword = r.word()?;
+        user_data.push(UserData {
+            index,
+            slot,
+            root,
+            dword,
+        });
+    }
     let root_cbvs = r.list()?;
     let root_srvs = r.list()?;
     let root_uavs = r.list()?;
@@ -1821,6 +1844,7 @@ fn decode_legacy_expanded(
         cs_bindings: crate::legacy::mesh_expand::ExpandedCsBindings {
             user_data_dwords,
             user_data_reg,
+            user_data,
             root_cbvs,
             root_srvs,
             root_uavs,
@@ -2936,6 +2960,12 @@ fn legacy_expanded_disk_cache_roundtrip_and_key_separation() {
         cs_bindings: ExpandedCsBindings {
             user_data_dwords: 12,
             user_data_reg: 3,
+            // Preserve exact RPO/first-read `user_data` order (BNT-076: distinct from CornerVs Pass A/B order).
+            user_data: vec![
+                UserData { index: 0, slot: 2, root: RootType::Table, dword: 0 },
+                UserData { index: 1, slot: 4, root: RootType::Constants, dword: 3 },
+                UserData { index: 2, slot: 1, root: RootType::Other(larp_shader::emit::USER_VIEW_BIAS), dword: 0 },
+            ],
             root_cbvs: vec![0, 1],
             root_srvs: vec![2],
             root_uavs: vec![4],
@@ -2974,6 +3004,7 @@ fn legacy_expanded_disk_cache_roundtrip_and_key_separation() {
     assert!(warm.ps_dxil.is_none());
     assert_eq!(warm.cs_bindings.user_data_dwords, 12);
     assert_eq!(warm.cs_bindings.user_data_reg, 3);
+    assert_eq!(warm.cs_bindings.user_data, sample.cs_bindings.user_data);
     assert_eq!(warm.cs_bindings.root_cbvs, vec![0, 1]);
     assert_eq!(warm.cs_bindings.root_srvs, vec![2]);
     assert_eq!(warm.cs_bindings.root_uavs, vec![4]);
@@ -2991,6 +3022,9 @@ fn legacy_expanded_disk_cache_roundtrip_and_key_separation() {
     let mut trunc = encode_legacy_expanded(&sample);
     trunc.pop();
     assert!(decode_legacy_expanded(&trunc).is_none());
+    let mut old_magic = encode_legacy_expanded(&sample);
+    old_magic[..4].copy_from_slice(b"LEX1");
+    assert!(decode_legacy_expanded(&old_magic).is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

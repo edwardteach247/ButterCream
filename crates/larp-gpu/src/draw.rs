@@ -11971,7 +11971,7 @@ impl State {
                 pipe,
                 epoch,
                 group_count_x,
-                |list| self.bind_expanded_cs_stage(list, p),
+                |list| self.bind_expanded_cs_stage(list, p, pipe),
             )
         });
         self.host_roots[1] = 0;
@@ -12017,7 +12017,7 @@ impl State {
                 pipe,
                 epoch,
                 group_count_x,
-                |list| self.bind_expanded_cs_stage(list, p),
+                |list| self.bind_expanded_cs_stage(list, p, pipe),
             )
         });
         // Compute root state was clobbered by `pipe.cs_root`; force next compute dispatch
@@ -12119,7 +12119,7 @@ impl State {
         // SAFETY: open command list; `pipe.cs_root` matches `bind_expanded_cs_stage`.
         unsafe { list.list.SetComputeRootSignature(&pipe.cs_root) };
         self.sent.begin(true);
-        let cs_ok = self.bind_expanded_cs_stage(list, p);
+        let cs_ok = self.bind_expanded_cs_stage(list, p, pipe);
         let cs_skip = (1u64 << pipe.cs_records_param) | (1u64 << pipe.cs_meta_param);
         let cs_root_args = if cs_ok && self.heaps == heaps_now {
             self.snapshot_sent_root_args(true, cs_skip)
@@ -12202,7 +12202,7 @@ impl State {
                 src_args,
                 count_arg,
                 stride,
-                |list| self.bind_expanded_cs_stage(list, p),
+                |list| self.bind_expanded_cs_stage(list, p, pipe),
             )
         });
         self.host_pipeline = 0;
@@ -12223,7 +12223,12 @@ impl State {
         ran
     }
 
-    fn bind_expanded_cs_stage(&mut self, list: &HostList, p: &HostPipeline) -> bool {
+    fn bind_expanded_cs_stage(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        pipe: &crate::legacy::ExpandedMeshPipe,
+    ) -> bool {
         let Some(stage) = p.stages.first() else {
             return false;
         };
@@ -12279,7 +12284,9 @@ impl State {
                             &mut heap_vals
                         };
                         let rc = &self.root_constants[0];
-                        for u in &t.host.user_data {
+                        // BNT-076: bind ExpandedCs's own RPO `user_data` layout (not CornerVs's
+                        // `Pass A -> Pass B` order, which differs under default-ON `LARP_USER_DATA_DENSE`).
+                        for u in &pipe.cs_user_data {
                             let val = match u.root {
                                 RootType::Constants => match self.graphics.get(usize::from(u.slot)) {
                                     Some(Root::Constants) => rc
@@ -12391,7 +12398,9 @@ impl State {
                         } else if let Some(&Root::View(addr, sz)) =
                             self.graphics.get(usize::from(slot))
                         {
-                            self.root_srv(list, addr, sz, plan.biased(slot))
+                            let is_biased =
+                                pipe.cs_biased[usize::from(slot / 64)] & (1 << (slot % 64)) != 0;
+                            self.root_srv(list, addr, sz, is_biased)
                                 .or_else(crate::shadow::zeros)
                         } else {
                             crate::shadow::zeros()

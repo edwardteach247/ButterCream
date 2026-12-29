@@ -120,6 +120,7 @@ pub fn emit_cs_to_vs_barrier(list7: &ID3D12GraphicsCommandList7) {
 pub struct ExpandedCsBindings {
     pub user_data_dwords: u32,
     pub user_data_reg: u8,
+    pub user_data: Vec<larp_shader::emit::UserData>,
     pub root_cbvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
@@ -157,6 +158,8 @@ pub struct ExpandedMeshPipe {
     pub cs_records_param: u32,
     pub cs_meta_param: u32,
     pub vs_srv_param: u32,
+    pub cs_user_data: Vec<larp_shader::emit::UserData>,
+    pub cs_biased: [u64; 4],
     pub max_vertices: u32,
     pub max_primitives: u32,
     pub threads_per_group: u32,

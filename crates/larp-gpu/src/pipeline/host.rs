@@ -4793,6 +4793,12 @@ impl HostPipeline {
 
                         crate::host::name(&cs_pso, || format!("{shaders:?} (legacy expanded cs)"));
                         crate::host::name(&vs_pso, || format!("{shaders:?} (legacy expanded vs)"));
+                        let mut cs_biased = [0u64; 4];
+                        for u in expanded.cs_bindings.user_data.iter().filter(|u| {
+                            u.root == larp_shader::RootType::Other(larp_shader::emit::USER_VIEW_BIAS)
+                        }) {
+                            cs_biased[usize::from(u.slot / 64)] |= 1 << (u.slot % 64);
+                        }
                         let pipe = crate::legacy::ExpandedMeshPipe {
                             cs_pso,
                             vs_pso: vs_pso.clone(),
@@ -4801,6 +4807,8 @@ impl HostPipeline {
                             cs_records_param,
                             cs_meta_param,
                             vs_srv_param,
+                            cs_user_data: expanded.cs_bindings.user_data,
+                            cs_biased,
                             max_vertices: expanded.max_vertices,
                             max_primitives: expanded.max_primitives,
                             threads_per_group: expanded.threads_per_group,

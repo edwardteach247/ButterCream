@@ -585,6 +585,7 @@ fn translate_expanded_mesh_raw(
     let cs_bindings = mesh_expand::ExpandedCsBindings {
         user_data_dwords: expanded.compute.user_data_dwords(),
         user_data_reg: expanded.compute.user_data_reg,
+        user_data: expanded.compute.user_data,
         root_cbvs: expanded.compute.root_cbvs,
         root_srvs: expanded.compute.root_srvs,
         root_uavs: expanded.compute.root_uavs,
