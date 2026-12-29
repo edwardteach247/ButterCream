@@ -184,6 +184,7 @@ const BSS_DC54: usize = 0x0840_DC54;
 const BSS_BUCKETS_ARRAY: usize = 0x0840_A500;
 const BSS_DCB0_CAP: usize = 0x0840_DCA8; // u32 capacity of title+0x840DCB0 array
 const BSS_DCB0_LEN: usize = 0x0840_DCAC; // u32 length of title+0x840DCB0 array
+const BSS_DCB0_PTR: usize = 0x0840_DCB0; // ptr to array of *const [[f32; 4]; 3] transforms
 const BSS_SWISS_B_ARRAY: usize = 0x0840_D850; // 2× 16B double-buffered SwissTable B
 const BSS_SWISS_A_ARRAY: usize = 0x0840_D870; // 2× 16B double-buffered SwissTable A
 const BUCKET_STRIDE: usize = 0x460;
@@ -193,9 +194,21 @@ const FN_D918_CAP: usize = 0x04EE_01B0;
 const FN_647E_CAP: usize = 0x0554_F7C0;
 const FN_647C_ALLOC: usize = 0x055B_B6A0;
 const FN_BUCKET_APPEND: usize = 0x04E9_3BD0;
+const FN_BUCKET_FWD_INFO: usize = 0x04DB_8000;
+const FN_BUCKET_IDX_GROW: usize = 0x052F_EBE0;
 const FN_SWISS_A_REHASH: usize = 0x0200_AB10;
 const FN_SWISS_B_REHASH: usize = 0x0200_A950;
 const FN_DCB0_GROW: usize = 0x05D4_25E0;
+
+// `title+0x4E93BD0` (`FN_BUCKET_APPEND`) split-lock fast-path constants (verified against 1.0.2.1).
+const BUCKET_SLOT_BYTES: usize = 0x60;
+const BUCKET_MASK_VALID_BITS: u64 = 0x000F_FFFF_FFFE_0000;
+const BUCKET_MASK_FIELD_MASK: u64 = 0x0007_FFFF_FFFF; // 35 bits from `bextrq 0x2311, [rdx+8]`
+const BUCKET_SLOT48_MASK_FIELD: u64 = 0x07FF_FFFF_FF00_0000; // bits 24..59
+const BUCKET_ALPHA_SCALE_BITS: u32 = 0x3CE0_E0E2; // 7.0 / 255.0 (~0.027450982f32)
+const MAX_BUCKET_FWD_DEPTH: usize = 4;
+const BUCKET_LOCK_SLOTS: usize = 4;
+const PROF_SLOT_BUCKET_APPEND: usize = 6;
 
 // External callees split strictly by lock domain (strict deadlock-free hierarchy:
 // `LOCK_SWISS_A` or `LOCK_SWISS_B` (never both!) -> `LOCK_ITEMS` -> `LOCK_BUCKET`).
@@ -244,7 +257,7 @@ const OFF_RET_9CD0_A567: usize = 0x1_5050; // u64 return save for R12 0x0326_A56
 // strictly 64B cacheline-separated across hot writers and read-mostly fields).
 const SHARED_DATA_OFF: usize = MAX_WORKERS * WORKER_DATA_STRIDE;
 const SHARED_DATA_BYTES: usize = 0x1000;
-const OFF_LOCK_BUCKET: usize = 0x0000; // u8 dedicated spinlock for title+0x4E93BD0 ONLY (CL 0)
+const OFF_LOCK_BUCKET: usize = 0x0000; // u8 dedicated spinlock for bucket 0 (CL 0)
 const OFF_LOCK_SWISS_B: usize = 0x0040; // u8 spinlock for SwissTable B (`title+0x840D850`) (CL 1)
 const OFF_SEQ_SWISS_B: usize = 0x0080; // u32 seqlock counter (odd = write, even = clean; dedicated CL 2)
 const OFF_LOCK_SWISS_A: usize = 0x00C0; // u8 spinlock for SwissTable A (`title+0x840D870`) (CL 3)
@@ -260,12 +273,22 @@ const OFF_CHUNK_NEXT: usize = 0x0240; // u32 hot `lock xadd` next-chunk cursor (
 const OFF_D918_NEXT: usize = 0x0280; // u32 hot `lock cmpxchg` d918 slab cursor (dedicated CL 10)
 const OFF_CHUNK_TOTAL: usize = 0x02C0; // u32 read-mostly entity count for current sliced bucket (CL 11)
 const OFF_D918_GLOBAL_CAP: usize = 0x02C4; // u32 read-mostly global ceiling for d918 slabs (CL 11)
+const OFF_LOCK_BUCKET_1: usize = 0x0300; // u8 dedicated spinlock for bucket 1 (CL 12)
+const OFF_LOCK_BUCKET_2: usize = 0x0340; // u8 dedicated spinlock for bucket 2 (CL 13)
+const OFF_LOCK_BUCKET_3: usize = 0x0380; // u8 dedicated spinlock for bucket 3 (CL 14)
+const BUCKET_LOCK_OFFS: [usize; BUCKET_LOCK_SLOTS] = [
+    OFF_LOCK_BUCKET,
+    OFF_LOCK_BUCKET_1,
+    OFF_LOCK_BUCKET_2,
+    OFF_LOCK_BUCKET_3,
+];
 
 const DATA_SLAB_BYTES: usize = SHARED_DATA_OFF + SHARED_DATA_BYTES; // 1028 KiB (8 * 128 KiB + 4 KiB)
 const CODE_SLAB_BYTES: usize = 0x14_0000; // 1.25 MiB (8 * ~101 KiB + 3-domain wrappers & seqlock stubs; fits in 2 MiB stub_slab)
 
 const _: () = assert!(MAX_WORKERS <= DISPATCH_ACTIVE_MASK as usize);
 const _: () = assert!(OFF_D918_GLOBAL_CAP + size_of::<u32>() <= SHARED_DATA_BYTES);
+const _: () = assert!(OFF_LOCK_BUCKET_3 + size_of::<u8>() <= SHARED_DATA_BYTES);
 const _: () = assert!(OFF_SEQ_SWISS_B / 64 != OFF_LOCK_SWISS_B / 64);
 const _: () = assert!(OFF_SEQ_SWISS_A / 64 != OFF_LOCK_SWISS_A / 64);
 const _: () = assert!(OFF_SEQ_SWISS_A / 64 != OFF_SEQ_SWISS_B / 64);
@@ -273,6 +296,9 @@ const _: () = assert!(OFF_CHUNK_TOTAL / 64 != OFF_CHUNK_NEXT / 64);
 const _: () = assert!(OFF_D918_GLOBAL_CAP / 64 != OFF_D918_NEXT / 64);
 const _: () = assert!(OFF_CHUNK_NEXT / 64 != OFF_D918_NEXT / 64);
 const _: () = assert!(OFF_CHUNK_TOTAL / 64 == OFF_D918_GLOBAL_CAP / 64);
+const _: () = assert!(OFF_LOCK_BUCKET_1 / 64 != OFF_D918_GLOBAL_CAP / 64);
+const _: () = assert!(OFF_LOCK_BUCKET_1 / 64 != OFF_LOCK_BUCKET_2 / 64);
+const _: () = assert!(OFF_LOCK_BUCKET_2 / 64 != OFF_LOCK_BUCKET_3 / 64);
 const _: () = assert!(D918_SLAB_SIZE_WIDE >= 2 * D918_REFILL_HEADROOM);
 const _: () = assert!(D918_REFILL_HEADROOM >= DEFAULT_CHUNK_SIZE * 8);
 const _: () = assert!(DEFAULT_CHUNK_SIZE <= MAX_CHUNK_SIZE && MAX_CHUNK_SIZE <= 127);
@@ -343,11 +369,11 @@ const PROF_NAMES: [&str; PROF_SLOTS] = [
     "0291_slow", "552d_slow", "9cd0_slow",
 ];
 // Lock domain IDs for `p78_prof_lock_enter` / `p78_prof_lock_exit`:
-// 0 = LOCK_SWISS_A (+SEQ_SWISS_A), 1 = LOCK_SWISS_B (+SEQ_SWISS_B), 2 = LOCK_ITEMS, 3 = LOCK_BUCKET.
+// 0 = LOCK_SWISS_A (+SEQ_SWISS_A), 1 = LOCK_SWISS_B (+SEQ_SWISS_B), 2 = LOCK_ITEMS.
+// `4e93bd0` (`PROF_SLOT_BUCKET_APPEND`) profiles directly inside `p78_bucket_append_fast::<true>`.
 const DOM_SWISS_A: u32 = 0;
 const DOM_SWISS_B: u32 = 1;
 const DOM_ITEMS: u32 = 2;
-const DOM_BUCKET: u32 = 3;
 
 static PROF_CALLS: [AtomicU64; PROF_SLOTS] = [const { AtomicU64::new(0) }; PROF_SLOTS];
 static PROF_HOLD_TSC: [AtomicU64; PROF_SLOTS] = [const { AtomicU64::new(0) }; PROF_SLOTS];
@@ -758,6 +784,541 @@ extern "win64" fn p78_atomic_647c(count: u16) -> u16 {
             Ok(_) => return cur,
             Err(actual) => cur = actual,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `NS3-4.2`: Split-lock + per-bucket lock fast path for `FN_BUCKET_APPEND` (`title+0x4E93BD0`).
+//
+// Disassembly proof (retail 1.0.2.1):
+// - Deferred W0 replay (Option A) is UNSOUND: `R0 @ 0x0326_578C` (`0x0326_5839`),
+//   `R0 @ 0x0326_5D75` via `R9 @ 0x0536_E706` (`0x0326_5DD0`), and `R0 @ 0x0326_4DDF`
+//   via `R12 @ 0x0326_A107` / `0x0326_AA6B` (`0x0326_4ECE`) store the exact mid-dispatch
+//   `eax` slot index into `[bucket+0xD0][idx].slot` and clear prior slots using it.
+// - `FN_BUCKET_FWD_INFO` (`title+0x04DB_8000`) is a pure TLS-flag offset getter returning
+//   `fwd + 0x140` or `fwd + 0x2B0` (no shared mutation); safe to call lock-free.
+// - `FN_BUCKET_IDX_GROW` (`title+0x052F_EBE0`) only reallocates `[bucket+0x40..0x48]`.
+// - `title+0x0840_DCB0` is pre-grown on W0 before workers wake, so reading `dcb0[r15]`
+//   and computing the 3x3 matrix multiply + packed metadata + 96B slot write OUTSIDE the
+//   per-bucket leaf lock cuts critical-section hold time from full recursive double-append
+//   + L3 pointer-chase matrix mul down to slot claim + sparse `tzcnt` pass-counter bump +
+//   `u16` index append + `|= 0xED`, while holding at most one bucket lock at a time
+//   (iterative reverse-chain loop over `b0->+0xE0`, strictly deadlock-free).
+
+#[inline]
+const fn bucket_lock_index(bucket: usize, buckets_base: usize) -> usize {
+    if bucket >= buckets_base {
+        let off = bucket - buckets_base;
+        if off % BUCKET_STRIDE == 0 {
+            let idx = off / BUCKET_STRIDE;
+            if idx < BUCKET_LOCK_SLOTS {
+                return idx;
+            }
+        }
+    }
+    ((bucket >> 6) ^ (bucket >> 12)) & (BUCKET_LOCK_SLOTS - 1)
+}
+
+#[inline]
+fn transform_instance_matrix(raw: [[f32; 4]; 4], m: &[[f32; 4]; 3]) -> [[f32; 4]; 4] {
+    let r0 = raw[0];
+    let r1 = raw[1];
+    let r2 = raw[2];
+    let mut out = raw;
+    for i in 0..3 {
+        let a = m[i][0];
+        let b = m[i][1];
+        let c = m[i][2];
+        out[i] = [
+            a * r0[0] + b * r1[0] + c * r2[0],
+            a * r0[1] + b * r1[1] + c * r2[1],
+            a * r0[2] + b * r1[2] + c * r2[2],
+            a * r0[3] + b * r1[3] + c * r2[3],
+        ];
+    }
+    out
+}
+
+#[inline]
+fn pack_bucket_slot_fields(
+    e9: u8,
+    eb: u8,
+    e8: u8,
+    d0_12e: Option<u16>,
+    d10: u32,
+    a5_r12: u32,
+    a6_r11: u8,
+    a7_r10: u8,
+    a8_r13: u32,
+    a10_r14: u8,
+    a11_r15: u8,
+    a13_rbp: u8,
+) -> (u32, u32, u64) {
+    let flag = (e9 | a13_rbp) & 1;
+    let (word_40_low, low24_48) = if flag != 0 {
+        let r13 = if let Some(v) = d0_12e {
+            (u32::from(a11_r15) << 23) | (u32::from(v) << 10) | (a8_r13 & 0x3FF)
+        } else {
+            a8_r13
+        };
+        (r13 & 0x00FF_FFFF, a5_r12 & 0x00FF_FFFF)
+    } else {
+        let w = (a8_r13 & 0x7F).wrapping_add((d10 & 0x001F_FFF0) << 3);
+        let l = (a5_r12 & 0x3FFF) | ((d10 & 0x0F) << 20);
+        (w & 0x00FF_FFFF, l & 0x00FF_FFFF)
+    };
+    let high_bit2 = (d10 >> 22) & 2;
+    let high_bit4 = if ((a10_r14 ^ 1) & eb) != 0 { 4u32 } else { 0u32 };
+    let high5_48 = u64::from(high_bit2 | u32::from(a6_r11) | high_bit4) << 59;
+    let dil = if e8 != 0 {
+        let low7 = if (d10 & (1 << 22)) != 0 {
+            let f = ((d10 >> 24) as f32) * f32::from_bits(BUCKET_ALPHA_SCALE_BITS);
+            let sh = (f as i32 as u32) & 31;
+            (u32::MAX.wrapping_shl(sh) as u8) & 0x7F
+        } else {
+            0u8
+        };
+        (low7 | (a7_r10 & 0x80)) ^ 0x7F
+    } else {
+        a7_r10
+    };
+    let word_40 = word_40_low | (u32::from(dil) << 24);
+    (word_40, low24_48, high5_48)
+}
+
+/// Sparse `tzcnt`-driven bump of `[bucket+0x38]` and `[bucket+0x58]` pass counters
+/// against `[bucket+0x88]` caps, clearing saturated bits from `mask`.
+///
+/// # Safety
+/// Caller holds the exclusive bucket lock for `bucket`, and `bucket` has valid
+/// `+0x10C` count and `+0x38/+0x58/+0x88` array pointers covering `pass_count` elements.
+#[inline]
+unsafe fn bump_bucket_pass_counters(bucket: *mut u8, mut mask: u64) -> u64 {
+    let pass_count = unsafe { (bucket.byte_add(0x10C) as *const u32).read() };
+    if pass_count == 0 {
+        return mask;
+    }
+    let cur_arr = unsafe { (bucket.byte_add(0x38) as *const *mut u32).read() };
+    let delta_arr = unsafe { (bucket.byte_add(0x58) as *const *mut u32).read() };
+    let cap_arr = unsafe { (bucket.byte_add(0x88) as *const *const u32).read() };
+    if cur_arr.is_null() || delta_arr.is_null() || cap_arr.is_null() {
+        return mask;
+    }
+    if pass_count <= 64 {
+        let valid = if pass_count == 64 {
+            u64::MAX
+        } else {
+            (1u64 << pass_count) - 1
+        };
+        let mut rem = mask & valid;
+        let mut dropped = 0u64;
+        while rem != 0 {
+            let i = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let c = unsafe { cur_arr.add(i).read() };
+            if c >= unsafe { cap_arr.add(i).read() } {
+                dropped |= 1u64 << i;
+            } else {
+                unsafe {
+                    cur_arr.add(i).write(c.wrapping_add(1));
+                    let d = delta_arr.add(i).read();
+                    delta_arr.add(i).write(d.wrapping_add(1));
+                }
+            }
+        }
+        return mask & !dropped;
+    }
+    let mut i = 0u32;
+    while i < unsafe { (bucket.byte_add(0x10C) as *const u32).read() } {
+        let bit = 1u64 << (i & 63);
+        if (mask & bit) != 0 {
+            let idx = i as usize;
+            let c = unsafe { cur_arr.add(idx).read() };
+            if c >= unsafe { cap_arr.add(idx).read() } {
+                mask &= !bit;
+            } else {
+                unsafe {
+                    cur_arr.add(idx).write(c.wrapping_add(1));
+                    let d = delta_arr.add(idx).read();
+                    delta_arr.add(idx).write(d.wrapping_add(1));
+                }
+            }
+        }
+        i += 1;
+    }
+    mask
+}
+
+/// Read-first TTAS acquire on a single cacheline-isolated bucket spinlock.
+/// When `PROF == true`, accumulates `PROF_CALLS`/`PROF_WAIT_TSC` for `4e93bd0`
+/// (keeping `PROF_SPINS == 0` so `LARP_P78_LOCK_PROF=1` prints `h=Xus,w=Yus`).
+///
+/// # Safety
+/// `lock_addr` points to a valid 1-byte `AtomicBool` in shared memory.
+#[inline(always)]
+unsafe fn acquire_bucket_lock<const PROF: bool>(lock_addr: usize) -> u64 {
+    let lock = unsafe { &*(lock_addr as *const AtomicBool) };
+    let t0 = if PROF {
+        crate::subrender_order::rdtsc_now()
+    } else {
+        0
+    };
+    if lock.load(Ordering::Relaxed) || lock.swap(true, Ordering::Acquire) {
+        loop {
+            while lock.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
+            }
+            if !lock.swap(true, Ordering::Acquire) {
+                break;
+            }
+        }
+    }
+    if PROF {
+        let t1 = crate::subrender_order::rdtsc_now();
+        PROF_CALLS[PROF_SLOT_BUCKET_APPEND].fetch_add(1, Ordering::Relaxed);
+        PROF_WAIT_TSC[PROF_SLOT_BUCKET_APPEND].fetch_add(t1.wrapping_sub(t0), Ordering::Relaxed);
+        t1
+    } else {
+        0
+    }
+}
+
+/// Releases a bucket spinlock acquired by [`acquire_bucket_lock`].
+///
+/// # Safety
+/// Caller currently holds the lock at `lock_addr`.
+#[inline(always)]
+unsafe fn release_bucket_lock<const PROF: bool>(lock_addr: usize, t1: u64) {
+    if PROF {
+        let t2 = crate::subrender_order::rdtsc_now();
+        PROF_HOLD_TSC[PROF_SLOT_BUCKET_APPEND].fetch_add(t2.wrapping_sub(t1), Ordering::Relaxed);
+    }
+    let lock = unsafe { &*(lock_addr as *const AtomicBool) };
+    lock.store(false, Ordering::Release);
+}
+
+/// Follows `bucket->+0xE0` forward links lock-free, returning `None` if a cycle
+/// or chain deeper than `MAX_BUCKET_FWD_DEPTH` is encountered.
+///
+/// # Safety
+/// `bucket`, `ent_info`, `mat_entry`, and every followed `fwd` pointer must be readable.
+#[inline]
+unsafe fn collect_bucket_chain(
+    root: *mut u8,
+    ent_info: *const u8,
+    mat_entry: *const u8,
+    a7_r10: u8,
+    fwd_info_fn: extern "win64" fn(*mut u8, u32) -> *const u8,
+) -> Option<([*mut u8; MAX_BUCKET_FWD_DEPTH], usize)> {
+    let mut chain = [std::ptr::null_mut::<u8>(); MAX_BUCKET_FWD_DEPTH];
+    chain[0] = root;
+    let mut len = 1usize;
+    let fwd_flag = (unsafe { ent_info.byte_add(9).read() } & 0x80) != 0;
+    if !fwd_flag {
+        return Some((chain, len));
+    }
+    let edi = unsafe { (mat_entry as *const u32).read_unaligned() };
+    let mut cur = root;
+    loop {
+        let fwd = unsafe { (cur.byte_add(0xE0) as *const *mut u8).read() };
+        if fwd.is_null() {
+            break;
+        }
+        let info = fwd_info_fn(fwd, edi);
+        if info.is_null() {
+            break;
+        }
+        let pass1 = (a7_r10 & 1) == 0 || unsafe { info.byte_add(0x62).read() } == 1;
+        let pass2 = (edi & 0xF).wrapping_sub(9) > 1
+            || (unsafe { info.byte_add(0x15A).read() } & 0xFD) != 0;
+        let pass3 = (edi & 0x40) == 0 || unsafe { info.byte_add(0x61).read() } == 1;
+        if !(pass1 && pass2 && pass3) {
+            break;
+        }
+        if len >= MAX_BUCKET_FWD_DEPTH || chain[..len].contains(&fwd) {
+            return None;
+        }
+        chain[len] = fwd;
+        len += 1;
+        cur = fwd;
+    }
+    Some((chain, len))
+}
+
+#[derive(Clone, Copy)]
+struct BucketAppendArgs {
+    bucket: *mut u8,
+    ent_info: *const u8,
+    mat_entry: *const u8,
+    matrix: *const [f32; 4],
+    a5_r12: u32,
+    a6_r11: u8,
+    a7_r10: u8,
+    a8_r13: u32,
+    a9_mask: u64,
+    a10_r14: u8,
+    a11_r15: u8,
+    a12_skip: u8,
+    a13_rbp: u8,
+}
+
+type BucketAppendFn = extern "win64" fn(
+    *mut u8,
+    *const u8,
+    *const u8,
+    *const [f32; 4],
+    u32,
+    u8,
+    u8,
+    u32,
+    u64,
+    u8,
+    u8,
+    u8,
+    u8,
+) -> u32;
+
+/// Split-lock per-bucket implementation of `FN_BUCKET_APPEND` (`title+0x4E93BD0`).
+///
+/// # Safety
+/// All pointers in `args` and `dcb0_slot_ptr` must follow the retail 1.0.2.1 contract,
+/// `shared_base` must point to at least `SHARED_DATA_BYTES` zero-initialized bytes, and
+/// `buckets_base` must be the base of the bucket array (for lock-slot selection).
+unsafe fn bucket_append_impl<const PROF: bool>(
+    shared_base: usize,
+    buckets_base: usize,
+    dcb0_slot_ptr: *const *const *const [[f32; 4]; 3],
+    fwd_info_fn: extern "win64" fn(*mut u8, u32) -> *const u8,
+    grow_idx_fn: extern "win64" fn(*mut u8, u32),
+    stock_append_fn: BucketAppendFn,
+    args: BucketAppendArgs,
+) -> u32 {
+    if args.bucket.is_null()
+        || args.ent_info.is_null()
+        || args.mat_entry.is_null()
+        || args.matrix.is_null()
+    {
+        return u32::MAX;
+    }
+
+    // Common read-only early exits (identical for root and all forwarded buckets;
+    // zero locks, zero `0x4DB8000` calls, zero matrix loads).
+    let mat20 = unsafe { (args.mat_entry.byte_add(0x20) as *const usize).read_unaligned() };
+    let mat18 = unsafe { (args.mat_entry.byte_add(0x18) as *const usize).read_unaligned() };
+    let mat_ptr = if mat20 != 0 { mat20 } else { mat18 };
+    if mat_ptr == 0 {
+        return u32::MAX;
+    }
+    let d8 = unsafe { (args.ent_info.byte_add(0x08) as *const u64).read_unaligned() };
+    if (d8 & BUCKET_MASK_VALID_BITS) == 0 {
+        return u32::MAX;
+    }
+
+    let Some((chain, chain_len)) = (unsafe {
+        collect_bucket_chain(
+            args.bucket,
+            args.ent_info,
+            args.mat_entry,
+            args.a7_r10,
+            fwd_info_fn,
+        )
+    }) else {
+        // Defensive fallback for unexpected cyclic/deep forward chains.
+        let lock_addr = shared_base + OFF_LOCK_BUCKET;
+        let t1 = unsafe { acquire_bucket_lock::<PROF>(lock_addr) };
+        let r = stock_append_fn(
+            args.bucket,
+            args.ent_info,
+            args.mat_entry,
+            args.matrix,
+            args.a5_r12,
+            args.a6_r11,
+            args.a7_r10,
+            args.a8_r13,
+            args.a9_mask,
+            args.a10_r14,
+            args.a11_r15,
+            args.a12_skip,
+            args.a13_rbp,
+        );
+        unsafe { release_bucket_lock::<PROF>(lock_addr, t1) };
+        return r;
+    };
+
+    let d10 = unsafe { (args.ent_info.byte_add(0x10) as *const u32).read_unaligned() };
+    let default_mask = (d8 >> 17) & BUCKET_MASK_FIELD_MASK;
+    let dcb0_idx =
+        (unsafe { (args.mat_entry.byte_add(0x38) as *const u64).read_unaligned() } >> 48) as u16;
+    let mut prepared_mat: Option<[[f32; 4]; 4]> = None;
+    let mut root_ret = u32::MAX;
+
+    // Reverse iteration matches retail forwarding order: deepest target first, root last.
+    // Holds at most ONE per-bucket lock at a time (strictly deadlock-free).
+    for idx in (0..chain_len).rev() {
+        let cur = chain[idx];
+        let is_root = idx == 0;
+        let skip = if is_root { args.a12_skip } else { 0 };
+        if skip != 0 {
+            continue;
+        }
+        let e9 = unsafe { cur.byte_add(0xE9).read() };
+        let d0_12e = if (e9 | args.a13_rbp) == 1 {
+            let d0 = unsafe { (args.ent_info as *const *const u8).read_unaligned() };
+            if !d0.is_null() {
+                let v = unsafe { (d0.byte_add(0x12E) as *const u16).read_unaligned() };
+                if v == u16::MAX {
+                    continue;
+                }
+                Some(v)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let cap20 = unsafe { (cur.byte_add(0x20) as *const u32).read() };
+        let len_atom = unsafe { AtomicU32::from_ptr(cur.byte_add(0x24) as *mut u32) };
+        if len_atom.load(Ordering::Relaxed) >= cap20 {
+            continue;
+        }
+
+        // Compute `dcb0[r15]` 3x3 matrix multiply ONCE outside all locks (shared by b1 + b0).
+        let mat = *prepared_mat.get_or_insert_with(|| {
+            let raw = unsafe { (args.matrix as *const [[f32; 4]; 4]).read_unaligned() };
+            if dcb0_idx != u16::MAX && !dcb0_slot_ptr.is_null() {
+                let arr = unsafe { dcb0_slot_ptr.read() };
+                if !arr.is_null() {
+                    let m_ptr = unsafe { arr.add(usize::from(dcb0_idx)).read() };
+                    if !m_ptr.is_null() {
+                        let m = unsafe { m_ptr.read_unaligned() };
+                        return transform_instance_matrix(raw, &m);
+                    }
+                }
+            }
+            raw
+        });
+
+        let eb = unsafe { cur.byte_add(0xEB).read() };
+        let e8 = unsafe { cur.byte_add(0xE8).read() };
+        let (word_40, low24_48, high5_48) = pack_bucket_slot_fields(
+            e9,
+            eb,
+            e8,
+            d0_12e,
+            d10,
+            args.a5_r12,
+            args.a6_r11,
+            args.a7_r10,
+            args.a8_r13,
+            args.a10_r14,
+            args.a11_r15,
+            args.a13_rbp,
+        );
+        let mask_in = if is_root && args.a9_mask != 0 {
+            args.a9_mask
+        } else {
+            default_mask
+        };
+
+        let lock_addr = shared_base + BUCKET_LOCK_OFFS[bucket_lock_index(cur as usize, buckets_base)];
+        let t1 = unsafe { acquire_bucket_lock::<PROF>(lock_addr) };
+        let slot = len_atom.load(Ordering::Relaxed);
+        let slots_base = unsafe { (cur.byte_add(0x28) as *const *mut u8).read() };
+        if slot >= cap20 || slots_base.is_null() {
+            unsafe { release_bucket_lock::<PROF>(lock_addr, t1) };
+            continue;
+        }
+        len_atom.store(slot.wrapping_add(1), Ordering::Relaxed);
+        let mask_out = unsafe { bump_bucket_pass_counters(cur, mask_in) };
+
+        let len44 = unsafe { (cur.byte_add(0x44) as *const u32).read() };
+        let cap40 = unsafe { (cur.byte_add(0x40) as *const u32).read() };
+        if len44 == cap40 {
+            let grow = if len44 >= 2 { len44 >> 1 } else { 1 };
+            grow_idx_fn(unsafe { cur.byte_add(0x40) }, len44.wrapping_add(grow));
+        }
+        let len44_now = unsafe { (cur.byte_add(0x44) as *const u32).read() };
+        let arr48 = unsafe { (cur.byte_add(0x48) as *const *mut u16).read() };
+        if !arr48.is_null() {
+            unsafe { arr48.add(len44_now as usize).write(dcb0_idx) };
+        }
+        unsafe {
+            (cur.byte_add(0x44) as *mut u32).write(len44_now.wrapping_add(1));
+            let ed_ptr = cur.byte_add(0xED);
+            ed_ptr.write(ed_ptr.read() | args.a10_r14);
+            release_bucket_lock::<PROF>(lock_addr, t1);
+        }
+
+        // Write 96-byte slot payload OUTSIDE the bucket lock (slot index is uniquely owned).
+        let word_48 =
+            u64::from(low24_48) | ((mask_out << 24) & BUCKET_SLOT48_MASK_FIELD) | high5_48;
+        unsafe {
+            let slot_ptr = slots_base.add((slot as usize) * BUCKET_SLOT_BYTES);
+            std::ptr::copy_nonoverlapping(mat.as_ptr().cast::<u8>(), slot_ptr, 64);
+            (slot_ptr.byte_add(0x40) as *mut u32).write_unaligned(word_40);
+            (slot_ptr.byte_add(0x48) as *mut u64).write_unaligned(word_48);
+            (slot_ptr.byte_add(0x50) as *mut usize).write_unaligned(mat_ptr);
+        }
+
+        if is_root {
+            root_ret = slot;
+        }
+    }
+
+    root_ret
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "win64" fn p78_bucket_append_fast<const PROF: bool>(
+    bucket: *mut u8,
+    ent_info: *const u8,
+    mat_entry: *const u8,
+    matrix: *const [f32; 4],
+    a5_r12: u32,
+    a6_r11: u8,
+    a7_r10: u8,
+    a8_r13: u32,
+    a9_mask: u64,
+    a10_r14: u8,
+    a11_r15: u8,
+    a12_skip: u8,
+    a13_rbp: u8,
+) -> u32 {
+    let base = IMAGE_BASE.load(Ordering::Relaxed);
+    let shared_base = DATA_SLAB.load(Ordering::Relaxed) + SHARED_DATA_OFF;
+    // SAFETY: `base` and `DATA_SLAB` are published before any worker hook executes,
+    // and target RVAs are verified retail 1.0.2.1 Win64 functions.
+    unsafe {
+        let fwd_info_fn: extern "win64" fn(*mut u8, u32) -> *const u8 =
+            std::mem::transmute(base + FN_BUCKET_FWD_INFO);
+        let grow_idx_fn: extern "win64" fn(*mut u8, u32) =
+            std::mem::transmute(base + FN_BUCKET_IDX_GROW);
+        let stock_append_fn: BucketAppendFn = std::mem::transmute(base + FN_BUCKET_APPEND);
+        let dcb0_slot_ptr = (base + BSS_DCB0_PTR) as *const *const *const [[f32; 4]; 3];
+        bucket_append_impl::<PROF>(
+            shared_base,
+            base + BSS_BUCKETS_ARRAY,
+            dcb0_slot_ptr,
+            fwd_info_fn,
+            grow_idx_fn,
+            stock_append_fn,
+            BucketAppendArgs {
+                bucket,
+                ent_info,
+                mat_entry,
+                matrix,
+                a5_r12,
+                a6_r11,
+                a7_r10,
+                a8_r13,
+                a9_mask,
+                a10_r14,
+                a11_r15,
+                a12_skip,
+                a13_rbp,
+            },
+        )
     }
 }
 
@@ -1590,6 +2151,15 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
 
     let prof_lock = lock_prof_enabled();
     cw.align(16);
+    let relay_bucket_append_fast = cw.pc();
+    let bucket_append_fn: usize = if prof_lock {
+        p78_bucket_append_fast::<true> as *const () as usize
+    } else {
+        p78_bucket_append_fast::<false> as *const () as usize
+    };
+    cw.emit_abs_jmp(bucket_append_fn);
+
+    cw.align(16);
     let relay_prof_enter = cw.pc();
     cw.emit_abs_jmp(p78_prof_lock_enter as *const () as usize);
     cw.align(16);
@@ -1631,7 +2201,6 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
         cw.emit(&[0x00, 0xC3]);
     }
 
-    let lock_bucket = shared_data_addr(OFF_LOCK_BUCKET);
     let lock_swiss_b = shared_data_addr(OFF_LOCK_SWISS_B);
     let seq_swiss_b = shared_data_addr(OFF_SEQ_SWISS_B);
     let lock_swiss_a = shared_data_addr(OFF_LOCK_SWISS_A);
@@ -1644,7 +2213,6 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
         let ret_swiss_a = worker_data_addr(w, OFF_RET_SWISS_A);
         let ret_swiss_b = worker_data_addr(w, OFF_RET_SWISS_B);
         let ret_items = worker_data_addr(w, OFF_RET_ITEMS);
-        let ret_bucket = worker_data_addr(w, OFF_RET_BUCKET);
         let holds_swiss_a = worker_data_addr(w, OFF_HOLDS_SWISS_A);
         let holds_swiss_b = worker_data_addr(w, OFF_HOLDS_SWISS_B);
         let holds_items = worker_data_addr(w, OFF_HOLDS_ITEMS);
@@ -1687,18 +2255,9 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
         }
         entries[w] = region_clones[0];
 
-        // Leaf `LOCK_BUCKET` wrapper (`title+0x4E93BD0`).
-        let wrap_bucket_append = emit_spinlock_call_wrapper(
-            &mut cw,
-            lock_bucket,
-            None,
-            None,
-            ret_bucket,
-            base + FN_BUCKET_APPEND,
-            prof_lock.then_some((relay_prof_enter, relay_prof_exit, 6, DOM_BUCKET, w as u32)),
-        )?;
-
         // Leaf `LOCK_ITEMS` wrappers (reentrant via `holds_items`; used from ALL regions!).
+        // `FN_BUCKET_APPEND` (`title+0x4E93BD0`) routes directly to the shared split-lock
+        // per-bucket fast path (`relay_bucket_append_fast`).
         let mut items_wrappers: Vec<(usize, usize)> = Vec::with_capacity(ITEMS_EXT_CALLEES.len());
         let mut wrap_items_00751c0 = 0usize;
         for (idx, &rva) in ITEMS_EXT_CALLEES.iter().enumerate() {
@@ -1719,7 +2278,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
         call_redirects_normal.push((base + FN_D918_CAP, stub_d918_cap));
         call_redirects_normal.push((base + FN_647E_CAP, stub_647e_cap));
         call_redirects_normal.push((base + FN_647C_ALLOC, relay_atomic_647c));
-        call_redirects_normal.push((base + FN_BUCKET_APPEND, wrap_bucket_append));
+        call_redirects_normal.push((base + FN_BUCKET_APPEND, relay_bucket_append_fast));
         call_redirects_normal.extend_from_slice(&items_wrappers);
 
         // Whole-function SwissA regions: R16 (0), R18 (1), R19 (2), R14 (3).
@@ -1775,7 +2334,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
         call_redirects_swiss.push((base + FN_D918_CAP, stub_d918_cap));
         call_redirects_swiss.push((base + FN_647E_CAP, stub_647e_cap));
         call_redirects_swiss.push((base + FN_647C_ALLOC, relay_atomic_647c));
-        call_redirects_swiss.push((base + FN_BUCKET_APPEND, wrap_bucket_append));
+        call_redirects_swiss.push((base + FN_BUCKET_APPEND, relay_bucket_append_fast));
         call_redirects_swiss.extend_from_slice(&items_wrappers);
 
         // Redirects for R3 (already holds BOTH `LOCK_SWISS_A` and `LOCK_ITEMS`!).
@@ -1783,7 +2342,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
             (base + FN_D918_CAP, stub_d918_cap),
             (base + FN_647E_CAP, stub_647e_cap),
             (base + FN_647C_ALLOC, relay_atomic_647c),
-            (base + FN_BUCKET_APPEND, wrap_bucket_append),
+            (base + FN_BUCKET_APPEND, relay_bucket_append_fast),
         ];
 
         // ---- Optional lock-prof counter addresses for split read-first TTAS inline locks ----
@@ -1876,6 +2435,13 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
             cw.emit_jmp_rel32(region_clones[8] + (0x0029_312B - R_H8_START))?;
         }
 
+        // Note (`NS3-4.2`, verified against retail 1.0.2.1 `0x0029_1DCB..0x0029_264A`):
+        // SwissTable B `prev` (`title+0x840D850[1 - cur]`) is mutated in place on `prev -> cur`
+        // migrations (`[r14+0x8/+0x18/+0x46]` updates at `0x0029_2082..0x0029_2113` and
+        // Robin-Hood back-shift deletion + `0x80` tombstone at `0x0029_2375..0x0029_2644`),
+        // so `prev` cannot be probed read-only outside `OFF_LOCK_SWISS_B`. Unlocking across
+        // `0x0029_27A3..0x0029_2F39` also requires proving transitive purity of `0x04EE_0570`
+        // + in-flight bit-63 handling at `0x0029_1EF4`, so keep `LOCK_SWISS_B` held here.
         cw.align(16);
         let stub_0291_miss = cw.pc();
         {
@@ -3112,12 +3678,12 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
                 }
             }
             // Also pre-grow `title+0x840DCB0` (`cap` at `title+0x840DCA8`, `len` at `title+0x840DCAC`) so `title+0x0291A00`
-            // never reallocates `title+0x840DCB0` while `title+0x4E93BD0` reads it under separate `LOCK_BUCKET`!
+            // never reallocates `title+0x840DCB0` while `p78_bucket_append_fast` reads it outside bucket locks!
             let dcb0_cap = ((base + BSS_DCB0_CAP) as *const u32).read();
             let dcb0_len = ((base + BSS_DCB0_LEN) as *const u32).read();
-            if dcb0_cap < dcb0_len.saturating_add(1024) {
+            if dcb0_cap < dcb0_len.saturating_add(4096) {
                 let grow_dcb0: extern "win64" fn(u32) = std::mem::transmute(base + FN_DCB0_GROW);
-                grow_dcb0(dcb0_len.saturating_add(2048).max(2048));
+                grow_dcb0(dcb0_len.saturating_add(8192).max(4096));
             }
         }
     }
@@ -3711,6 +4277,9 @@ mod tests {
             OFF_CHUNK_NEXT / 64,
             OFF_D918_NEXT / 64,
             OFF_CHUNK_TOTAL / 64,
+            OFF_LOCK_BUCKET_1 / 64,
+            OFF_LOCK_BUCKET_2 / 64,
+            OFF_LOCK_BUCKET_3 / 64,
         ];
         let unique: std::collections::HashSet<usize> = lines.into_iter().collect();
         assert_eq!(unique.len(), lines.len(), "shared data cache lines collide: {lines:?}");
@@ -3723,6 +4292,9 @@ mod tests {
 
         for (off, sz) in [
             (OFF_LOCK_BUCKET, 1usize),
+            (OFF_LOCK_BUCKET_1, 1),
+            (OFF_LOCK_BUCKET_2, 1),
+            (OFF_LOCK_BUCKET_3, 1),
             (OFF_LOCK_SWISS_B, 1),
             (OFF_SEQ_SWISS_B, 4),
             (OFF_LOCK_SWISS_A, 1),
@@ -4504,6 +5076,435 @@ mod tests {
         }
 
         unsafe { VirtualFree(page as *mut c_void, 0, MEM_RELEASE) };
+    }
+
+    #[repr(align(16))]
+    struct FakeBucket {
+        bytes: [u8; 0x120],
+    }
+
+    impl FakeBucket {
+        fn new(cap: u32, slots_ptr: *mut u8, idx_ptr: *mut u16, idx_cap: u32) -> Self {
+            let mut b = Self { bytes: [0u8; 0x120] };
+            b.write_u32(0x20, cap);
+            b.write_usize(0x28, slots_ptr as usize);
+            b.write_u32(0x40, idx_cap);
+            b.write_usize(0x48, idx_ptr as usize);
+            b
+        }
+        fn write_u32(&mut self, off: usize, v: u32) {
+            self.bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        fn read_u32(&self, off: usize) -> u32 {
+            u32::from_le_bytes(self.bytes[off..off + 4].try_into().unwrap())
+        }
+        fn write_usize(&mut self, off: usize, v: usize) {
+            self.bytes[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        fn as_mut_ptr(&mut self) -> *mut u8 {
+            self.bytes.as_mut_ptr()
+        }
+    }
+
+    static TEST_FWD_BYTES: [std::sync::atomic::AtomicU8; 0x200] =
+        [const { std::sync::atomic::AtomicU8::new(0) }; 0x200];
+    static TEST_STOCK_FALLBACK_CALLS: AtomicU32 = AtomicU32::new(0);
+    static TEST_GROW_CALLS: AtomicU32 = AtomicU32::new(0);
+    static TEST_GROW_BUF: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+
+    extern "win64" fn fake_fwd_info(_fwd: *mut u8, _edi: u32) -> *const u8 {
+        TEST_FWD_BYTES.as_ptr().cast::<u8>()
+    }
+
+    extern "win64" fn fake_grow_idx(arr_hdr: *mut u8, new_cap: u32) {
+        TEST_GROW_CALLS.fetch_add(1, Ordering::Relaxed);
+        let len = unsafe { (arr_hdr.byte_add(4) as *const u32).read() } as usize;
+        let old_ptr = unsafe { (arr_hdr.byte_add(8) as *const *const u16).read() };
+        let mut g = TEST_GROW_BUF.lock().unwrap();
+        g.clear();
+        g.resize(new_cap as usize, 0);
+        if !old_ptr.is_null() && len > 0 {
+            unsafe { std::ptr::copy_nonoverlapping(old_ptr, g.as_mut_ptr(), len) };
+        }
+        unsafe {
+            (arr_hdr as *mut u32).write(new_cap);
+            (arr_hdr.byte_add(8) as *mut *mut u16).write(g.as_mut_ptr());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    extern "win64" fn fake_stock_append(
+        _bucket: *mut u8,
+        _ent_info: *const u8,
+        _mat_entry: *const u8,
+        _matrix: *const [f32; 4],
+        _a5: u32,
+        _a6: u8,
+        _a7: u8,
+        _a8: u32,
+        _a9: u64,
+        _a10: u8,
+        _a11: u8,
+        _a12: u8,
+        _a13: u8,
+    ) -> u32 {
+        TEST_STOCK_FALLBACK_CALLS.fetch_add(1, Ordering::Relaxed);
+        0xCAFE
+    }
+
+    #[test]
+    fn ns3_4_2_bucket_lock_index_and_matrix_and_pack_helpers() {
+        let base = 0x1_0000_0000usize;
+        for i in 0..BUCKET_LOCK_SLOTS {
+            assert_eq!(bucket_lock_index(base + i * BUCKET_STRIDE, base), i);
+        }
+        assert!(bucket_lock_index(base + 7 * BUCKET_STRIDE, base) < BUCKET_LOCK_SLOTS);
+        assert!(bucket_lock_index(base + 13, base) < BUCKET_LOCK_SLOTS);
+        assert!(bucket_lock_index(0x5000, base) < BUCKET_LOCK_SLOTS);
+
+        // `transform_instance_matrix`: 90-degree Z rotation scaled by 2, preserving row 3.
+        let raw = [
+            [1.0, 2.0, 3.0, 4.0],
+            [5.0, 6.0, 7.0, 8.0],
+            [9.0, 10.0, 11.0, 12.0],
+            [13.0, 14.0, 15.0, 16.0],
+        ];
+        let m = [
+            [0.0, -2.0, 0.0, 99.0],
+            [2.0, 0.0, 0.0, 88.0],
+            [0.0, 0.0, 1.0, 77.0],
+        ];
+        let out = transform_instance_matrix(raw, &m);
+        assert_eq!(out[0], [-10.0, -12.0, -14.0, -16.0]);
+        assert_eq!(out[1], [2.0, 4.0, 6.0, 8.0]);
+        assert_eq!(out[2], [9.0, 10.0, 11.0, 12.0]);
+        assert_eq!(out[3], [13.0, 14.0, 15.0, 16.0]);
+
+        // `pack_bucket_slot_fields`: flag=1 with `d0_12e = Some(0x15)` and `d10` bit 23 -> high_bit2 = 2.
+        let (w40, l48, h48) = pack_bucket_slot_fields(
+            1, 1, 0, Some(0x15), 1 << 23, 0x00AB_CDEF, 1, 0x42, 0x3FF, 0, 1, 0,
+        );
+        assert_eq!(w40, (0x42 << 24) | (1 << 23) | (0x15 << 10) | 0x3FF);
+        assert_eq!(l48, 0x00AB_CDEF);
+        assert_eq!(h48, u64::from(2u32 | 1 | 4) << 59);
+
+        // `pack_bucket_slot_fields`: flag=0 + `e8 != 0` alpha mask shift (bit 22 ON vs OFF, bit 23 OFF).
+        let d10_on = (255u32 << 24) | (1 << 22) | 0x30 | 0x05;
+        let (w40_on, l48_on, h48_on) = pack_bucket_slot_fields(
+            0, 0, 1, None, d10_on, 0x1234, 0, 0x80, 0x11, 1, 0, 0,
+        );
+        // 255 * 0.027450982f32 = 7.0 -> (!0u32 << 7) & 0x7f == 0 -> (0 | 0x80) ^ 0x7f == 0xFF
+        assert_eq!(w40_on >> 24, 0xFF);
+        assert_eq!(w40_on & 0x00FF_FFFF, 0x11 + (0x30 << 3));
+        assert_eq!(l48_on, 0x1234 | (0x05 << 20));
+        assert_eq!(h48_on, 0);
+
+        let (w40_off, _, _) = pack_bucket_slot_fields(
+            0, 0, 1, None, 0x30, 0, 0, 0x00, 0, 0, 0, 0,
+        );
+        assert_eq!(w40_off >> 24, 0x7F);
+    }
+
+    #[test]
+    fn ns3_4_2_bump_bucket_pass_counters_sparse_cap_and_wide_fallback() {
+        let mut cur = [0u32, 5, 1, 0];
+        let mut delta = [10u32, 20, 30, 40];
+        let cap = [2u32, 5, 9, 1];
+        let mut b = FakeBucket::new(8, std::ptr::null_mut(), std::ptr::null_mut(), 0);
+        b.write_u32(0x10C, 4);
+        b.write_usize(0x38, cur.as_mut_ptr() as usize);
+        b.write_usize(0x58, delta.as_mut_ptr() as usize);
+        b.write_usize(0x88, cap.as_ptr() as usize);
+
+        // Bit 0: 0->1, bit 1: 5>=5 (cleared!), bit 2: 1->2, bit 3: unset, bit 4: beyond pass_count (untouched).
+        let out_mask = unsafe { bump_bucket_pass_counters(b.as_mut_ptr(), 0b1_0111) };
+        assert_eq!(out_mask, 0b1_0101);
+        assert_eq!(cur, [1, 5, 2, 0]);
+        assert_eq!(delta, [11, 20, 31, 40]);
+
+        // `pass_count == 0` leaves mask untouched.
+        b.write_u32(0x10C, 0);
+        assert_eq!(unsafe { bump_bucket_pass_counters(b.as_mut_ptr(), 0x55) }, 0x55);
+
+        // `pass_count > 64` fallback matches x86 `btq` wrap behavior.
+        let mut cur_w = vec![0u32; 66];
+        let mut delta_w = vec![0u32; 66];
+        let cap_w = vec![2u32; 66];
+        b.write_u32(0x10C, 66);
+        b.write_usize(0x38, cur_w.as_mut_ptr() as usize);
+        b.write_usize(0x58, delta_w.as_mut_ptr() as usize);
+        b.write_usize(0x88, cap_w.as_ptr() as usize);
+        let out_w = unsafe { bump_bucket_pass_counters(b.as_mut_ptr(), 1u64 << 0) };
+        assert_eq!(out_w, 1u64);
+        assert_eq!(cur_w[0], 1);
+        assert_eq!(cur_w[64], 1); // bit (64 & 63) == 0 wrapped!
+        assert_eq!(delta_w[0], 1);
+        assert_eq!(delta_w[64], 1);
+    }
+
+    #[test]
+    fn ns3_4_2_bucket_append_impl_early_exits_fwd_chain_grow_and_prof() {
+        let mut shared = vec![0u8; SHARED_DATA_BYTES];
+        let shared_base = shared.as_mut_ptr() as usize;
+
+        let mut b0_slots = vec![0xAAu8; 4 * BUCKET_SLOT_BYTES];
+        let mut b1_slots = vec![0xBBu8; 4 * BUCKET_SLOT_BYTES];
+        let mut b0_idx = vec![0u16; 1];
+        let mut b1_idx = vec![0u16; 4];
+        let mut b0 = FakeBucket::new(4, b0_slots.as_mut_ptr(), b0_idx.as_mut_ptr(), 1);
+        let mut b1 = FakeBucket::new(4, b1_slots.as_mut_ptr(), b1_idx.as_mut_ptr(), 4);
+        b0.write_usize(0xE0, b1.as_mut_ptr() as usize);
+        b0.bytes[0xE9] = 1;
+
+        let mut ent = [0u8; 0x20];
+        let mut d0 = [0u8; 0x140];
+        d0[0x12E..0x130].copy_from_slice(&0x0012u16.to_le_bytes());
+        ent[0..8].copy_from_slice(&(d0.as_ptr() as usize).to_le_bytes());
+        ent[8..16].copy_from_slice(&(1u64 << 17).to_le_bytes());
+        ent[9] |= 0x80; // enable forwarding
+        ent[0x10..0x14].copy_from_slice(&0x0000_0003u32.to_le_bytes());
+
+        let m: [[f32; 4]; 3] = [
+            [2.0, 0.0, 0.0, 0.0],
+            [0.0, 3.0, 0.0, 0.0],
+            [0.0, 0.0, 4.0, 0.0],
+        ];
+        let dcb0_entries: [*const [[f32; 4]; 3]; 1] = [&m as *const _];
+        let dcb0_ptr: *const *const [[f32; 4]; 3] = dcb0_entries.as_ptr();
+
+        let mut mat_entry = [0u8; 0x40];
+        mat_entry[0..4].copy_from_slice(&0x49u32.to_le_bytes()); // type 9 + bit 0x40 + bit 0x01
+        mat_entry[0x18..0x20].copy_from_slice(&0x1234_5678usize.to_le_bytes());
+        mat_entry[0x38..0x40].copy_from_slice(&(0u64 << 48).to_le_bytes());
+
+        let matrix: [[f32; 4]; 4] = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [5.0, 6.0, 7.0, 1.0],
+        ];
+        let base_args = BucketAppendArgs {
+            bucket: b0.as_mut_ptr(),
+            ent_info: ent.as_ptr(),
+            mat_entry: mat_entry.as_ptr(),
+            matrix: matrix.as_ptr(),
+            a5_r12: 0x111,
+            a6_r11: 0,
+            a7_r10: 1,
+            a8_r13: 0x22,
+            a9_mask: 0b101,
+            a10_r14: 1,
+            a11_r15: 0,
+            a12_skip: 0,
+            a13_rbp: 0,
+        };
+
+        // Enable all 3 fwd_info gate bytes (`+0x61`, `+0x62`, `+0x15a`).
+        TEST_FWD_BYTES[0x61].store(1, Ordering::Relaxed);
+        TEST_FWD_BYTES[0x62].store(1, Ordering::Relaxed);
+        TEST_FWD_BYTES[0x15A].store(0x01, Ordering::Relaxed);
+        let calls_before = PROF_CALLS[PROF_SLOT_BUCKET_APPEND].load(Ordering::Relaxed);
+        let spins_before = PROF_SPINS[PROF_SLOT_BUCKET_APPEND].load(Ordering::Relaxed);
+        let slot0 = unsafe {
+            bucket_append_impl::<true>(
+                shared_base,
+                b0.as_mut_ptr() as usize,
+                &dcb0_ptr,
+                fake_fwd_info,
+                fake_grow_idx,
+                fake_stock_append,
+                base_args,
+            )
+        };
+        assert_eq!(slot0, 0);
+        assert_eq!(b0.read_u32(0x24), 1);
+        assert_eq!(b1.read_u32(0x24), 1);
+        assert_eq!(b0.bytes[0xED], 1);
+        assert_eq!(b1.bytes[0xED], 1);
+        assert!(PROF_CALLS[PROF_SLOT_BUCKET_APPEND].load(Ordering::Relaxed) >= calls_before + 2);
+        assert_eq!(PROF_SPINS[PROF_SLOT_BUCKET_APPEND].load(Ordering::Relaxed), spins_before);
+        // Verify transformed matrix + row 3 + mat_ptr + mask_override(b0=0b101, b1=default=0b1).
+        let read_f32 = |buf: &[u8], off: usize| f32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        assert_eq!(read_f32(&b0_slots, 0), 2.0);
+        assert_eq!(read_f32(&b0_slots, 0x14), 3.0);
+        assert_eq!(read_f32(&b0_slots, 0x28), 4.0);
+        assert_eq!(read_f32(&b0_slots, 0x30), 5.0);
+        assert_eq!(read_f32(&b1_slots, 0), 2.0);
+        let b0_w48 = u64::from_le_bytes(b0_slots[0x48..0x50].try_into().unwrap());
+        let b1_w48 = u64::from_le_bytes(b1_slots[0x48..0x50].try_into().unwrap());
+        assert_eq!((b0_w48 >> 24) & BUCKET_MASK_FIELD_MASK, 0b101);
+        assert_eq!((b1_w48 >> 24) & BUCKET_MASK_FIELD_MASK, 0b1);
+
+        // `a12_skip = 1` on root still forwards to `b1`, returns `u32::MAX`, and triggers `grow_idx_fn` on `b0` next.
+        let mut skip_args = base_args;
+        skip_args.a12_skip = 1;
+        let skip_ret = unsafe {
+            bucket_append_impl::<false>(
+                shared_base,
+                b0.as_mut_ptr() as usize,
+                &dcb0_ptr,
+                fake_fwd_info,
+                fake_grow_idx,
+                fake_stock_append,
+                skip_args,
+            )
+        };
+        assert_eq!(skip_ret, u32::MAX);
+        assert_eq!(b1.read_u32(0x24), 2);
+        assert_eq!(b0.read_u32(0x24), 1);
+
+        // Second append to `b0` triggers `fake_grow_idx` (cap 1 -> 2).
+        let grows_before = TEST_GROW_CALLS.load(Ordering::Relaxed);
+        let slot1 = unsafe {
+            bucket_append_impl::<false>(
+                shared_base,
+                b0.as_mut_ptr() as usize,
+                &dcb0_ptr,
+                fake_fwd_info,
+                fake_grow_idx,
+                fake_stock_append,
+                base_args,
+            )
+        };
+        assert_eq!(slot1, 1);
+        assert_eq!(TEST_GROW_CALLS.load(Ordering::Relaxed), grows_before + 1);
+        assert_eq!(b0.read_u32(0x40), 2);
+        assert_eq!(b0.read_u32(0x44), 2);
+
+        // Early exits: `mat_ptr == 0`, `mask_valid == 0`, and `d0_12e == 0xffff` return `u32::MAX` without mutating.
+        let mut zero_mat = mat_entry;
+        zero_mat[0x18..0x20].fill(0);
+        let mut a_zm = base_args;
+        a_zm.mat_entry = zero_mat.as_ptr();
+        assert_eq!(
+            unsafe {
+                bucket_append_impl::<false>(
+                    shared_base, b0.as_mut_ptr() as usize, &dcb0_ptr,
+                    fake_fwd_info, fake_grow_idx, fake_stock_append, a_zm,
+                )
+            },
+            u32::MAX
+        );
+        d0[0x12E..0x130].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        assert_eq!(
+            unsafe {
+                bucket_append_impl::<false>(
+                    shared_base, b0.as_mut_ptr() as usize, &dcb0_ptr,
+                    fake_fwd_info, fake_grow_idx, fake_stock_append, base_args,
+                )
+            },
+            u32::MAX
+        );
+        assert_eq!(b0.read_u32(0x24), 2);
+
+        // Forwarding cycle (`b0 -> b0`) falls back cleanly to `stock_append_fn`.
+        let fb_before = TEST_STOCK_FALLBACK_CALLS.load(Ordering::Relaxed);
+        b0.write_usize(0xE0, b0.as_mut_ptr() as usize);
+        d0[0x12E..0x130].copy_from_slice(&0x0012u16.to_le_bytes());
+        let cyc_ret = unsafe {
+            bucket_append_impl::<false>(
+                shared_base, b0.as_mut_ptr() as usize, &dcb0_ptr,
+                fake_fwd_info, fake_grow_idx, fake_stock_append, base_args,
+            )
+        };
+        assert_eq!(cyc_ret, 0xCAFE);
+        assert_eq!(TEST_STOCK_FALLBACK_CALLS.load(Ordering::Relaxed), fb_before + 1);
+    }
+
+    #[test]
+    fn ns3_4_2_bucket_append_impl_concurrent_8_threads_disjoint_slots() {
+        use std::sync::{Arc, Barrier};
+
+        const THREADS: usize = MAX_WORKERS;
+        const PER_THREAD: usize = 64;
+        const TOTAL: usize = THREADS * PER_THREAD;
+
+        let mut shared = vec![0u8; SHARED_DATA_BYTES];
+        let mut slots = vec![0u8; TOTAL * BUCKET_SLOT_BYTES];
+        let mut idxs = vec![0u16; TOTAL];
+        let mut cur_cnt = [0u32; 2];
+        let mut delta_cnt = [0u32; 2];
+        let cap_cnt = [TOTAL as u32; 2];
+        let mut bucket = FakeBucket::new(
+            TOTAL as u32,
+            slots.as_mut_ptr(),
+            idxs.as_mut_ptr(),
+            TOTAL as u32,
+        );
+        bucket.write_u32(0x10C, 2);
+        bucket.write_usize(0x38, cur_cnt.as_mut_ptr() as usize);
+        bucket.write_usize(0x58, delta_cnt.as_mut_ptr() as usize);
+        bucket.write_usize(0x88, cap_cnt.as_ptr() as usize);
+        let b_ptr = bucket.as_mut_ptr() as usize;
+        let shared_base = shared.as_mut_ptr() as usize;
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let seen: Arc<Vec<AtomicU32>> = Arc::new((0..TOTAL).map(|_| AtomicU32::new(0)).collect());
+
+        let mut handles = Vec::with_capacity(THREADS);
+        for t in 0..THREADS {
+            let barrier = Arc::clone(&barrier);
+            let seen = Arc::clone(&seen);
+            handles.push(std::thread::spawn(move || {
+                let mut ent = [0u8; 0x20];
+                ent[8..16].copy_from_slice(&(0b11u64 << 17).to_le_bytes());
+                let mut mat_entry = [0u8; 0x40];
+                mat_entry[0x18..0x20].copy_from_slice(&((t + 1) * 0x1000).to_le_bytes());
+                mat_entry[0x38..0x40].copy_from_slice(&(u64::from(u16::MAX) << 48).to_le_bytes());
+                let mat: [[f32; 4]; 4] = [[t as f32; 4]; 4];
+                let dcb0_null: *const *const [[f32; 4]; 3] = std::ptr::null();
+                barrier.wait();
+                for j in 0..PER_THREAD {
+                    let s = unsafe {
+                        bucket_append_impl::<false>(
+                            shared_base,
+                            b_ptr,
+                            &dcb0_null,
+                            fake_fwd_info,
+                            fake_grow_idx,
+                            fake_stock_append,
+                            BucketAppendArgs {
+                                bucket: b_ptr as *mut u8,
+                                ent_info: ent.as_ptr(),
+                                mat_entry: mat_entry.as_ptr(),
+                                matrix: mat.as_ptr(),
+                                a5_r12: (t * 100 + j) as u32,
+                                a6_r11: 0,
+                                a7_r10: 0,
+                                a8_r13: 0,
+                                a9_mask: 0,
+                                a10_r14: 0,
+                                a11_r15: 0,
+                                a12_skip: 0,
+                                a13_rbp: 0,
+                            },
+                        )
+                    };
+                    assert!((s as usize) < TOTAL, "bad slot {s}");
+                    assert_eq!(seen[s as usize].fetch_add(1, Ordering::Relaxed), 0, "dup slot {s}");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(bucket.read_u32(0x24), TOTAL as u32);
+        assert_eq!(bucket.read_u32(0x44), TOTAL as u32);
+        assert_eq!(cur_cnt[0], TOTAL as u32);
+        assert_eq!(cur_cnt[1], TOTAL as u32);
+        assert_eq!(delta_cnt[0], TOTAL as u32);
+        assert_eq!(delta_cnt[1], TOTAL as u32);
+        for (i, c) in seen.iter().enumerate() {
+            assert_eq!(c.load(Ordering::Relaxed), 1, "slot {i} count");
+            let off = i * BUCKET_SLOT_BYTES;
+            let mat_ptr = usize::from_le_bytes(slots[off + 0x50..off + 0x58].try_into().unwrap());
+            assert!(mat_ptr >= 0x1000 && mat_ptr <= THREADS * 0x1000 && mat_ptr % 0x1000 == 0);
+            let t = (mat_ptr / 0x1000) - 1;
+            let m0 = f32::from_le_bytes(slots[off..off + 4].try_into().unwrap());
+            assert_eq!(m0, t as f32, "slot {i} matrix torn");
+            let w48 = u64::from_le_bytes(slots[off + 0x48..off + 0x50].try_into().unwrap());
+            assert_eq!((w48 >> 24) & BUCKET_MASK_FIELD_MASK, 0b11);
+            assert_eq!((w48 & 0x3FFF) / 100, t as u64);
+        }
     }
 }
 
