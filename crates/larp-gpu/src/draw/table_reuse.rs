@@ -1368,8 +1368,8 @@ mod tests {
             false,
             48,
         );
-        let k_counts = insert_one(&mut cache, 0x204, super::LASTS_MASK_COUNTS, 0, false, 64);
-        let k_opening = insert_one(&mut cache, 0x205, super::LASTS_MASK_OPENING, 0, false, 80);
+        let k_counts = insert_one(&mut cache, 0x204, crate::draw::LASTS_MASK_COUNTS, 0, false, 64);
+        let k_opening = insert_one(&mut cache, 0x205, crate::draw::LASTS_MASK_OPENING, 0, false, 80);
         let k_dynamic = insert_one(&mut cache, 0x206, 0, 0, true, 96);
 
         flush_tls_stats();
