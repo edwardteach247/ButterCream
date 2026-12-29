@@ -650,9 +650,10 @@ pub fn ask(budget: Option<u64>) {
 /// The card's memory as the layer goes by it, in bytes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Figures {
-    /// The budget: the system's, or the launch's where that is lower.
+    /// The budget: the system's held against WDDM inflation ([`calm_budget`]), or
+    /// the launch's where that is lower.
     pub(crate) budget: u64,
-    /// The system's own budget.
+    /// The system's own raw budget (never modified by [`calm_budget`]).
     pub(crate) system: u64,
     /// The card's own memory in use, by the system's count.
     pub(crate) used: u64,
@@ -1539,6 +1540,81 @@ fn effective_own_budget(own_budget: u64, adapter_mem: u64, uma: Option<bool>) ->
     }
 }
 
+/// How long a sustained foreground VRAM budget holds later WDDM-inflated rises down (`S-10`).
+const BUDGET_HOLD_DURATION: Duration = Duration::from_secs(30 * 60);
+/// A dip shorter than this (e.g. an Alt-Tab or transient desktop spike) is not held.
+const BUDGET_SLOT: Duration = Duration::from_secs(20);
+/// Floor (% of dedicated VRAM) below which a transient external dip (e.g. a brief
+/// desktop app drop `6,950 -> 3,469 MiB`) is NOT latched into `BudgetHold::lows`
+/// for 30 minutes; the live `system` value still applies immediately while reported.
+const BUDGET_HOLD_FLOOR_PCT: u64 = 60;
+/// Matches `crate::texheap::is_ultra_low_vram_budget()` (`4,608 MiB`) so non-ultra-low
+/// cards never latch down into the ultra-low-VRAM tier from a transient dip.
+const BUDGET_HOLD_ULTRA_LOW_CEILING: u64 = 4_608 << 20;
+
+#[inline]
+const fn budget_hold_floor(dedicated: u64) -> u64 {
+    if dedicated == 0 {
+        return 0;
+    }
+    let pct_floor = ((dedicated as u128) * (BUDGET_HOLD_FLOOR_PCT as u128) / 100) as u64;
+    if dedicated > BUDGET_HOLD_ULTRA_LOW_CEILING && pct_floor <= BUDGET_HOLD_ULTRA_LOW_CEILING {
+        BUDGET_HOLD_ULTRA_LOW_CEILING + 1
+    } else {
+        pct_floor
+    }
+}
+
+/// WDDM inflates `DXGI::Budget` as a process allocates more VRAM, creating a
+/// feedback spiral (`12.0 -> 13.8 GB` on 16 GB cards -> PCIe thrash cliff).
+/// Tracks the lowest sustained focused foreground budget per [`BUDGET_SLOT`] over
+/// [`BUDGET_HOLD_DURATION`] (monotone deque; front is lowest, expires automatically).
+struct BudgetHold {
+    /// End of the active slot, and the highest budget seen in it.
+    slot: Option<(Instant, u64)>,
+    /// Sustained lows: `(recorded_at, budget_bytes)`, increasing in both fields.
+    lows: std::collections::VecDeque<(Instant, u64)>,
+}
+
+impl BudgetHold {
+    const fn new() -> Self {
+        Self { slot: None, lows: std::collections::VecDeque::new() }
+    }
+
+    fn step(&mut self, system: u64, dedicated: u64, front: bool, now: Instant, hold: Duration) -> u64 {
+        if !front || system == 0 {
+            self.slot = None;
+        } else {
+            let floor = budget_hold_floor(dedicated);
+            match &mut self.slot {
+                Some((end, most)) if now < *end => *most = system.max(*most),
+                slot => {
+                    if let Some((_, most)) = slot.replace((now + BUDGET_SLOT, system))
+                        && most >= floor
+                    {
+                        while self.lows.back().is_some_and(|&(_, low)| low >= most) {
+                            self.lows.pop_back();
+                        }
+                        self.lows.push_back((now, most));
+                    }
+                }
+            }
+        }
+        while self.lows.front().is_some_and(|&(at, _)| now.saturating_duration_since(at) >= hold) {
+            self.lows.pop_front();
+        }
+        self.lows.front().map_or(system, |&(_, low)| low.min(system))
+    }
+}
+
+fn calm_budget(system: u64, dedicated: u64, front: bool) -> u64 {
+    static STATE: Mutex<BudgetHold> = Mutex::new(BudgetHold::new());
+    STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .step(system, dedicated, front, Instant::now(), BUDGET_HOLD_DURATION)
+}
+
 /// Queries DXGI `video_memory()` and `texheap` totals strictly outside `LOOK`.
 fn query_look_sample() -> LookSample<'static> {
     let asked = ASKED.load(Relaxed);
@@ -1601,8 +1677,13 @@ fn query_look_sample() -> LookSample<'static> {
         } else {
             uma_figures(uma, own_budget, eff_own_used, shared_budget, shared_used, uma_cap)
         };
+        let held_budget = if uma {
+            system
+        } else {
+            calm_budget(system, dedicated, process_focused_cached(spike_now_ms()))
+        };
         let local = Figures {
-            budget: cap.map_or(system, |c| system.min(c)),
+            budget: cap.map_or(held_budget, |c| held_budget.min(c)),
             system,
             used,
         };
@@ -4252,6 +4333,59 @@ mod tests {
         assert!(!super::budget_triggers_share_for(6 << 30, false, false, 0, false, true));
         assert!(super::budget_triggers_share_for(6 << 30, false, false, 0, false, false));
         assert!(super::budget_triggers_share_for(6 << 30, false, true, 0, false, true));
+    }
+
+    #[test]
+    fn budget_hold_caps_wddm_inflation_ignores_short_unfocused_and_extreme_dips_and_expires() {
+        use super::{BUDGET_HOLD_ULTRA_LOW_CEILING, BudgetHold, budget_hold_floor};
+        use std::time::{Duration, Instant};
+
+        const MIB: u64 = 1 << 20;
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let hold = Duration::from_secs(1800);
+        let ded16 = 16_384 * MIB;
+        let ded8 = 8_192 * MIB;
+        let ded6 = 6_144 * MIB;
+        let ded3 = 3_072 * MIB;
+
+        // Floor guards non-ultra-low cards from latching below 4,608 MiB while keeping 3 GB normal.
+        assert_eq!(budget_hold_floor(0), 0);
+        assert_eq!(budget_hold_floor(ded3), ded3 * 60 / 100);
+        assert!(budget_hold_floor(ded6) > BUDGET_HOLD_ULTRA_LOW_CEILING);
+        assert!(budget_hold_floor(ded8) > BUDGET_HOLD_ULTRA_LOW_CEILING);
+
+        // Sustained drop on 16 GB holds later WDDM inflation down, then expires after `hold`.
+        let mut b = BudgetHold::new();
+        assert_eq!(b.step(15_209 * MIB, ded16, true, at(0), hold), 15_209 * MIB);
+        assert_eq!(b.step(12_020 * MIB, ded16, true, at(10), hold), 12_020 * MIB);
+        assert_eq!(b.step(12_020 * MIB, ded16, true, at(20), hold), 12_020 * MIB);
+        assert_eq!(b.step(12_460 * MIB, ded16, true, at(41), hold), 12_020 * MIB);
+        assert_eq!(b.step(13_806 * MIB, ded16, true, at(300), hold), 12_020 * MIB);
+        assert_eq!(b.step(13_806 * MIB, ded16, true, at(1841), hold), 12_460 * MIB);
+        assert_eq!(b.step(13_806 * MIB, ded16, true, at(2100), hold), 13_806 * MIB);
+
+        // Short focused dip (5 s) is forgotten.
+        let mut b = BudgetHold::new();
+        for (s, sys) in [(0, 12_000), (5, 10_000), (10, 12_000), (25, 12_000)] {
+            b.step(sys * MIB, ded16, true, at(s), hold);
+        }
+        assert_eq!(b.step(12_100 * MIB, ded16, true, at(30), hold), 12_000 * MIB);
+
+        // Unfocused (Alt-Tab) budget cuts apply live but are never latched.
+        for s in 40..400 {
+            assert!(b.step(4_000 * MIB, ded16, false, at(s), hold) <= 4_000 * MIB);
+        }
+        assert_eq!(b.step(12_100 * MIB, ded16, true, at(400), hold), 12_000 * MIB);
+
+        // Extreme focused desktop dip on 8 GB (e.g. 6,950 -> 3,469 MiB for 25 s) applies live
+        // while reported, then snaps straight back to normal without latching for 30 min.
+        let mut b = BudgetHold::new();
+        assert_eq!(b.step(6_950 * MIB, ded8, true, at(0), hold), 6_950 * MIB);
+        assert_eq!(b.step(3_469 * MIB, ded8, true, at(20), hold), 3_469 * MIB);
+        assert_eq!(b.step(3_469 * MIB, ded8, true, at(45), hold), 3_469 * MIB);
+        assert_eq!(b.step(6_928 * MIB, ded8, true, at(46), hold), 6_928 * MIB);
+        assert_eq!(b.step(7_123 * MIB, ded8, true, at(70), hold), 6_928 * MIB);
     }
 
     #[test]
