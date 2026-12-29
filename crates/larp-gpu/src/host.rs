@@ -1445,40 +1445,136 @@ mod tiles_sync_tests {
 
     #[test]
     fn d3d12_debug_requires_both_request_and_loaded_layer() {
-        use super::{DebugCrossPlan, debug_cross_queue_plan, resolve_d3d12_debug};
+        use super::{DebugQueueSnapshot, plan_debug_cross_queue_waits, resolve_d3d12_debug};
 
         assert!(!resolve_d3d12_debug(false, false));
         assert!(!resolve_d3d12_debug(false, true));
         assert!(!resolve_d3d12_debug(true, false));
         assert!(resolve_d3d12_debug(true, true));
 
-        // Same queue or initial val 0 -> no cross-queue wait.
+        // Same queue or unsignalled peer -> zero waits.
+        assert!(plan_debug_cross_queue_waits(
+            1,
+            0,
+            &[
+                DebugQueueSnapshot { queue_raw: 1, signalled: 5, completed: 5, last_waited: 0 },
+                DebugQueueSnapshot { queue_raw: 2, signalled: 0, completed: 0, last_waited: 0 },
+            ],
+        )
+        .is_empty());
+
+        // Reciprocal in-flight queues (BNT-029 AB-BA scenario): ZERO wait edges on
+        // uncompleted work, so cross-queue AB-BA deadlock is mathematically impossible.
+        let gfx_in_flight = [DebugQueueSnapshot { queue_raw: 2, signalled: 3504, completed: 3503, last_waited: 3503 }];
+        let copy_in_flight = [DebugQueueSnapshot { queue_raw: 1, signalled: 9029, completed: 9028, last_waited: 9028 }];
+        assert!(plan_debug_cross_queue_waits(1, 9028, &gfx_in_flight).is_empty());
+        assert!(plan_debug_cross_queue_waits(2, 3503, &copy_in_flight).is_empty());
+
+        // Already-completed peer value (clamped to `signalled`) emits exact completed-edge wait
+        // once, then dedups when `last_waited` matches.
         assert_eq!(
-            debug_cross_queue_plan(0, 1, 2, 0, 0),
-            DebugCrossPlan { wait_cpu: false, wait_gpu: false }
+            plan_debug_cross_queue_waits(
+                1,
+                10,
+                &[
+                    DebugQueueSnapshot { queue_raw: 2, signalled: 12, completed: 10, last_waited: 8 },
+                    DebugQueueSnapshot { queue_raw: 3, signalled: 4, completed: 7, last_waited: 0 },
+                    DebugQueueSnapshot { queue_raw: 4, signalled: 9, completed: 9, last_waited: 9 },
+                ],
+            ),
+            vec![(0, 10), (1, 4)]
         );
+
+        // Device removed (u64::MAX on self or peer) -> zero waits.
+        assert!(plan_debug_cross_queue_waits(
+            1,
+            u64::MAX,
+            &[DebugQueueSnapshot { queue_raw: 2, signalled: 5, completed: 5, last_waited: 0 }],
+        )
+        .is_empty());
+        assert!(plan_debug_cross_queue_waits(
+            1,
+            5,
+            &[DebugQueueSnapshot { queue_raw: 2, signalled: 5, completed: u64::MAX, last_waited: 0 }],
+        )
+        .is_empty());
+
+        // BNT-029 cascading timeout regression: 10 consecutive cross-queue submits while
+        // peer `completed` stays frozen at 9454 and `signalled` advances 9455..9465 emit
+        // zero waits and never stall/cascade.
+        for step in 0..10u64 {
+            let waits = plan_debug_cross_queue_waits(
+                1,
+                9454,
+                &[DebugQueueSnapshot {
+                    queue_raw: 2,
+                    signalled: 9455 + step,
+                    completed: 9454,
+                    last_waited: 9454,
+                }],
+            );
+            assert!(waits.is_empty(), "step {step} emitted non-completed cross-queue wait");
+        }
+    }
+
+    #[test]
+    fn graphics_async_split_ops_orders_forks_compute_windows_and_join() {
+        use super::{AsyncSplitOp, plan_graphics_async_split_ops};
+
+        // [pre, G0, C1, C2, G3] with pre_count=1 needing fork fence and trailing card.check.
+        let ops = plan_graphics_async_split_ops(5, &[(2, 4)], &[], &[], 1, true, true);
         assert_eq!(
-            debug_cross_queue_plan(5, 2, 2, 3, 0),
-            DebugCrossPlan { wait_cpu: false, wait_gpu: false }
+            ops,
+            vec![
+                AsyncSplitOp::GfxExec { start: 0, end: 1 },
+                AsyncSplitOp::GfxSignalFork,
+                AsyncSplitOp::GfxExec { start: 1, end: 2 },
+                AsyncSplitOp::ComputeExec { start: 2, end: 4 },
+                AsyncSplitOp::GfxWaitComputeJoin,
+                AsyncSplitOp::GfxExec { start: 4, end: 5 },
+            ]
         );
-        // Device removed (u64::MAX) or previously timed-out fence -> skip wait.
+
+        // No card.check: trailing G3 runs concurrently with [C1, C2], join only before final Signal!
+        let ops_no_check = plan_graphics_async_split_ops(5, &[(2, 4)], &[2], &[1], 1, true, false);
         assert_eq!(
-            debug_cross_queue_plan(5, 1, 2, u64::MAX, 0),
-            DebugCrossPlan { wait_cpu: false, wait_gpu: false }
+            ops_no_check,
+            vec![
+                AsyncSplitOp::GfxExec { start: 0, end: 1 },
+                AsyncSplitOp::GfxSignalFork,
+                AsyncSplitOp::GfxExec { start: 1, end: 2 },
+                AsyncSplitOp::GfxRunJobsUpTo { pos: 2 },
+                AsyncSplitOp::GfxSignalMark { is_fork: false },
+                AsyncSplitOp::ComputeExec { start: 2, end: 4 },
+                AsyncSplitOp::GfxExec { start: 4, end: 5 },
+                AsyncSplitOp::GfxWaitComputeJoin,
+            ]
         );
+
+        // Leading compute slice [0..2] followed by G2.
+        let ops_lead = plan_graphics_async_split_ops(3, &[(0, 2)], &[], &[], 0, false, false);
         assert_eq!(
-            debug_cross_queue_plan(5, 1, 2, 3, 5),
-            DebugCrossPlan { wait_cpu: false, wait_gpu: false }
+            ops_lead,
+            vec![
+                AsyncSplitOp::ComputeExec { start: 0, end: 2 },
+                AsyncSplitOp::GfxExec { start: 2, end: 3 },
+                AsyncSplitOp::GfxWaitComputeJoin,
+            ]
         );
-        // Already-completed predecessor on another queue -> GPU wait only (keeps id=1047 clean).
+
+        // Multiple disjoint compute slices with pre_count==ends[0] (reuses mark as fork fence).
+        let ops_multi = plan_graphics_async_split_ops(6, &[(1, 2), (3, 5)], &[1], &[], 1, true, false);
         assert_eq!(
-            debug_cross_queue_plan(5, 1, 2, 5, 0),
-            DebugCrossPlan { wait_cpu: false, wait_gpu: true }
-        );
-        // Uncompleted predecessor above timed_out_val -> out-of-lock CPU drain then GPU wait.
-        assert_eq!(
-            debug_cross_queue_plan(6, 1, 2, 5, 5),
-            DebugCrossPlan { wait_cpu: true, wait_gpu: true }
+            ops_multi,
+            vec![
+                AsyncSplitOp::GfxExec { start: 0, end: 1 },
+                AsyncSplitOp::GfxSignalMark { is_fork: true },
+                AsyncSplitOp::ComputeExec { start: 1, end: 2 },
+                AsyncSplitOp::GfxExec { start: 2, end: 3 },
+                AsyncSplitOp::ComputeExec { start: 3, end: 5 },
+                AsyncSplitOp::GfxExec { start: 5, end: 6 },
+                AsyncSplitOp::GfxWaitComputeJoin,
+            ]
         );
     }
 }
@@ -13556,59 +13652,74 @@ pub(crate) fn root_signature_from_params_with_flags(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DebugCrossPlan {
-    wait_cpu: bool,
-    wait_gpu: bool,
-}
-
-#[inline]
-fn debug_cross_queue_plan(
-    prev_val: u64,
-    prev_queue_raw: usize,
+struct DebugQueueSnapshot {
     queue_raw: usize,
+    signalled: u64,
     completed: u64,
-    timed_out_val: u64,
-) -> DebugCrossPlan {
-    if prev_val == 0 || prev_queue_raw == queue_raw || completed == u64::MAX || prev_val <= timed_out_val {
-        return DebugCrossPlan {
-            wait_cpu: false,
-            wait_gpu: false,
-        };
-    }
-    DebugCrossPlan {
-        wait_cpu: completed < prev_val,
-        wait_gpu: true,
-    }
+    last_waited: u64,
 }
 
-/// Under an active D3D12 debug layer (`d3d12_debug()`), enforces a strict total
-/// submission order across all command queues (`GRAPHICS`, `COMPUTE`, `COPY`,
-/// `SharedComputeQueue`, `rt::buildq`) using a monotonic fence (`Wait(prev) ->
-/// ExecuteCommandLists -> Signal(prev+1)`), closing the CPU race window between
-/// `ExecuteCommandLists` and `Signal` so `d3d12sdklayers` never emits `id=1047`.
-/// Never holds `STATE` across `WaitForSingleObject(5_000)` and skips blind GPU
-/// waits on removed devices or previously timed-out fence values. Zero Release cost.
-#[cold]
-fn debug_execute_command_lists(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
-    struct DebugCrossOrder {
-        device_raw: usize,
-        fence: ID3D12Fence,
-        last_queue_raw: usize,
-        val: u64,
-        timed_out_val: u64,
+/// Computes strictly deadlock-free, already-completed cross-queue fence waits for
+/// `current_queue_raw` (`BNT-029`).
+///
+/// Only emits `(peer_index, safe_val)` when `0 < safe_val = completed.min(signalled)`
+/// and `safe_val > last_waited`, never waiting on uncompleted predecessor values and
+/// never blocking on the CPU (`WaitForSingleObject`), making cross-queue AB-BA cycles
+/// and cascading 5s timeout stalls mathematically impossible.
+#[inline]
+fn plan_debug_cross_queue_waits(
+    current_queue_raw: usize,
+    current_completed: u64,
+    peers: &[DebugQueueSnapshot],
+) -> Vec<(usize, u64)> {
+    let mut waits = Vec::new();
+    if current_completed == u64::MAX {
+        return waits;
     }
-    struct TempEvent(windows::Win32::Foundation::HANDLE);
-    impl Drop for TempEvent {
-        fn drop(&mut self) {
-            if !self.0.is_invalid() {
-                // SAFETY: handle uniquely owned by `TempEvent`.
-                let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
-            }
+    for (idx, p) in peers.iter().enumerate() {
+        if p.queue_raw == current_queue_raw
+            || p.signalled == 0
+            || p.completed == 0
+            || p.completed == u64::MAX
+        {
+            continue;
+        }
+        let safe_val = p.completed.min(p.signalled);
+        if safe_val > p.last_waited {
+            waits.push((idx, safe_val));
         }
     }
-    // SAFETY: D3D12 fences are free-threaded; state transitions are serialized by Mutex.
-    unsafe impl Send for DebugCrossOrder {}
-    static STATE: Mutex<Option<DebugCrossOrder>> = Mutex::new(None);
+    waits
+}
+
+/// Under an active D3D12 debug layer (`d3d12_debug()`), gives each command queue
+/// its own monotonic fence and emits cross-queue `queue.Wait(&peer_fence, safe_val)`
+/// strictly for *already-completed* peer submissions (`BNT-029`), closing the
+/// `d3d12sdklayers` tracker lag window (`id=1047`) with zero global total-order
+/// fence, zero CPU blocking, zero AB-BA deadlocks, and zero cascading 5s timeouts.
+/// Zero Release cost (`#[cold]` behind `if d3d12_debug()`).
+#[cold]
+fn debug_execute_command_lists(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
+    const MAX_DEBUG_QUEUES: usize = 32;
+    struct DebugQueueState {
+        next_val: u64,
+        waited: FastMap<usize, u64>,
+    }
+    struct DebugQueueExec {
+        queue_raw: usize,
+        fence: ID3D12Fence,
+        signalled: std::sync::atomic::AtomicU64,
+        state: Mutex<DebugQueueState>,
+    }
+    struct DebugCrossQueues {
+        device_raw: usize,
+        slots: Vec<std::sync::Arc<DebugQueueExec>>,
+    }
+    // SAFETY: D3D12 fences are free-threaded; mutable state is protected by Mutex.
+    unsafe impl Send for DebugQueueExec {}
+    unsafe impl Sync for DebugQueueExec {}
+    unsafe impl Send for DebugCrossQueues {}
+    static STATE: Mutex<Option<DebugCrossQueues>> = Mutex::new(None);
     let Some(host) = host_if_initialized() else {
         unsafe { queue.ExecuteCommandLists(lists) };
         return;
@@ -13619,89 +13730,90 @@ fn debug_execute_command_lists(queue: &ID3D12CommandQueue, lists: &[Option<ID3D1
         let _ = queue.GetDevice(&mut dev);
         dev.map_or(0, |d| d.as_raw() as usize)
     };
-    if q_dev_raw != host_dev_raw {
+    if q_dev_raw != host_dev_raw || removed_reason(&host.device).is_err() {
         unsafe { queue.ExecuteCommandLists(lists) };
         return;
     }
     let q_raw = queue.as_raw() as usize;
-    for attempt in 0..2 {
+    // Snapshot our per-queue handle and peer list without holding global `STATE`
+    // across any D3D12 queue operation (`Wait` / `ExecuteCommandLists` / `Signal`).
+    let (self_exec, peers) = {
         let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let order = guard.get_or_insert_with(|| {
-            let fence: ID3D12Fence = unsafe {
-                host.device
-                    .CreateFence(0, D3D12_FENCE_FLAG_NONE)
-                    .expect("D3D12 debug cross-queue fence")
-            };
-            name(&fence, || "debug cross-queue total-order fence".into());
-            DebugCrossOrder {
-                device_raw: host_dev_raw,
-                fence,
-                last_queue_raw: 0,
-                val: 0,
-                timed_out_val: 0,
-            }
+        let table = guard.get_or_insert_with(|| DebugCrossQueues {
+            device_raw: host_dev_raw,
+            slots: Vec::with_capacity(8),
         });
-        if order.device_raw != host_dev_raw {
+        if table.device_raw != host_dev_raw {
+            drop(guard);
             unsafe { queue.ExecuteCommandLists(lists) };
             return;
         }
-        let prev_val = order.val;
-        let prev_q = order.last_queue_raw;
-        // SAFETY: plain read-only fence query.
-        let completed = unsafe { order.fence.GetCompletedValue() };
-        let plan = debug_cross_queue_plan(prev_val, prev_q, q_raw, completed, order.timed_out_val);
-        if plan.wait_cpu && attempt == 0 {
-            let wait_fence = order.fence.clone();
-            // Drop global `STATE` before blocking so unrelated or same-queue work can drain.
+        let self_exec = if let Some(existing) = table.slots.iter().find(|s| s.queue_raw == q_raw) {
+            std::sync::Arc::clone(existing)
+        } else if table.slots.len() < MAX_DEBUG_QUEUES {
+            let Ok(fence) = (unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }) else {
+                drop(guard);
+                unsafe { queue.ExecuteCommandLists(lists) };
+                return;
+            };
+            name(&fence, || format!("debug queue fence {q_raw:#x}"));
+            let slot = std::sync::Arc::new(DebugQueueExec {
+                queue_raw: q_raw,
+                fence,
+                signalled: std::sync::atomic::AtomicU64::new(0),
+                state: Mutex::new(DebugQueueState {
+                    next_val: 0,
+                    waited: FastMap::default(),
+                }),
+            });
+            table.slots.push(std::sync::Arc::clone(&slot));
+            slot
+        } else {
             drop(guard);
-            if removed_reason(&host.device).is_err() {
-                continue;
+            unsafe { queue.ExecuteCommandLists(lists) };
+            return;
+        };
+        let peers: Vec<std::sync::Arc<DebugQueueExec>> = table
+            .slots
+            .iter()
+            .filter(|s| s.queue_raw != q_raw)
+            .cloned()
+            .collect();
+        (self_exec, peers)
+    };
+    let mut exec_state = self_exec.state.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: plain read-only fence query.
+    let cur_completed = unsafe { self_exec.fence.GetCompletedValue() };
+    if cur_completed != u64::MAX && !peers.is_empty() {
+        let snaps: Vec<DebugQueueSnapshot> = peers
+            .iter()
+            .map(|p| DebugQueueSnapshot {
+                queue_raw: p.queue_raw,
+                signalled: p.signalled.load(Ordering::Acquire),
+                // SAFETY: plain read-only fence query.
+                completed: unsafe { p.fence.GetCompletedValue() },
+                last_waited: exec_state.waited.get(&p.queue_raw).copied().unwrap_or(0),
+            })
+            .collect();
+        for (idx, safe_val) in plan_debug_cross_queue_waits(q_raw, cur_completed, &snaps) {
+            let peer = &peers[idx];
+            // SAFETY: `safe_val` is already signalled on `peer.fence` AND returned by
+            // `GetCompletedValue()`, so this wait cannot deadlock or block on CPU.
+            if unsafe { queue.Wait(&peer.fence, safe_val) }.is_ok() {
+                exec_state.waited.insert(peer.queue_raw, safe_val);
             }
-            // SAFETY: thread-local temporary auto-reset event closed by `TempEvent::drop`.
-            if let Ok(raw_ev) = unsafe { CreateEventW(None, false, false, None) } {
-                let ev = TempEvent(raw_ev);
-                // SAFETY: `wait_fence` is live and `ev.0` outlives `WaitForSingleObject`.
-                let waited = unsafe {
-                    if wait_fence.SetEventOnCompletion(prev_val, ev.0).is_ok() {
-                        WaitForSingleObject(ev.0, 5_000)
-                    } else {
-                        windows::Win32::Foundation::WAIT_OBJECT_0
-                    }
-                };
-                if waited != windows::Win32::Foundation::WAIT_OBJECT_0 {
-                    // SAFETY: plain read-only fence query.
-                    let after = unsafe { wait_fence.GetCompletedValue() };
-                    if after < prev_val && after != u64::MAX {
-                        tracing::warn!(
-                            last_queue_raw = format_args!("{prev_q:#x}"),
-                            q_raw = format_args!("{q_raw:#x}"),
-                            order_val = prev_val,
-                            completed = after,
-                            "debug_execute_command_lists: cross-queue debug fence wait timed out after 5s; skipping stuck predecessor wait"
-                        );
-                        let mut re_guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(o) = re_guard.as_mut()
-                            && o.device_raw == host_dev_raw
-                        {
-                            o.timed_out_val = o.timed_out_val.max(prev_val);
-                        }
-                    }
-                }
-            }
-            continue;
         }
-        // SAFETY: serialized under `STATE`; emit GPU `Wait` only when the predecessor fence
-        // is already complete (or not timed out / removed), avoiding blind AB-BA stalls.
-        unsafe {
-            if plan.wait_gpu && !plan.wait_cpu {
-                let _ = queue.Wait(&order.fence, prev_val);
+    }
+    // SAFETY: serialized per-queue under `self_exec.state`; zero global lock held.
+    unsafe {
+        queue.ExecuteCommandLists(lists);
+        if cur_completed != u64::MAX {
+            exec_state.next_val += 1;
+            let next_val = exec_state.next_val;
+            if queue.Signal(&self_exec.fence, next_val).is_ok() {
+                self_exec.signalled.store(next_val, Ordering::Release);
             }
-            queue.ExecuteCommandLists(lists);
-            order.val += 1;
-            order.last_queue_raw = q_raw;
-            let _ = queue.Signal(&order.fence, order.val);
         }
-        return;
     }
 }
 
@@ -30345,26 +30457,58 @@ impl Host {
         if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
             crate::barriers::graph::replay_submit_discard_events_interleaved(runs, vb_meta);
         }
-        // V7-E2 (`LARP_RG_ASYNC_OVERLAP=1`, default OFF): hoisted async-compute
+        // V7-E2 (`LARP_RG_ASYNC_OVERLAP`, default ON; `=0` disables): hoisted async-compute
         // window planning executed strictly BEFORE queue selection, `title_ordered`,
         // `compute_lists`/`graphics_lists`, and `send_groups`.
-        let async_routed_this_submit = if crate::barriers::graph::rg_async_overlap_on() {
-            let decision = self.plan_async_overlap_for_submit(
-                queue,
-                late,
-                own,
-                runs,
-                vb_batches.as_deref(),
-            );
-            if decision.route_submission_to_compute {
-                queue = crate::queues::COMPUTE;
-                true
+        let (async_routed_this_submit, async_partial_ranges) =
+            if crate::barriers::graph::rg_async_overlap_on() {
+                let decision = self.plan_async_overlap_for_submit(
+                    queue,
+                    late,
+                    own,
+                    runs,
+                    vb_batches.as_deref(),
+                );
+                if decision.route_submission_to_compute {
+                    queue = crate::queues::COMPUTE;
+                    (true, Vec::new())
+                } else if late
+                    && !own
+                    && queue == crate::queues::GRAPHICS
+                    && !decision.partial_windows.is_empty()
+                    && crate::queues::compute_queue()
+                    && crate::queues::for_kind(2) == crate::queues::COMPUTE
+                    && !runs.iter().any(|r| r.has_rt_boundary.load(Ordering::Relaxed))
+                {
+                    let ranges = crate::barriers::graph::sanitize_partial_window_ranges(
+                        runs.len(),
+                        &decision.partial_windows,
+                        |idx| {
+                            let r = runs[idx];
+                            let rep = r.repeat();
+                            r.is_compute_list()
+                                && !r.has_rt_boundary.load(Ordering::Relaxed)
+                                && !r.has_queue_job.load(Ordering::Relaxed)
+                                && !r.has_any_backs()
+                                && !r.ends_at_write()
+                                && !(rep.again && rep.syncs)
+                        },
+                    );
+                    let ranges = if vb_meta.is_empty() {
+                        ranges
+                    } else {
+                        ranges
+                            .into_iter()
+                            .filter(|&(a, b)| !vb_meta.iter().any(|&(p, _)| p > a && p <= b))
+                            .collect()
+                    };
+                    (false, ranges)
+                } else {
+                    (false, Vec::new())
+                }
             } else {
-                false
-            }
-        } else {
-            false
-        };
+                (false, Vec::new())
+            };
         let is_graphics = queue == crate::queues::GRAPHICS;
         if is_graphics {
             self.order(crate::queues::GRAPHICS, after[crate::queues::COMPUTE], crate::queues::WHY_TITLE);
@@ -30633,7 +30777,15 @@ impl Host {
         let mut mdei_hoisted_through: usize = 0;
         let mut in_preludes = false;
         let mut next_vb: usize = 0;
+        let mut active_async_slice_start: Option<usize> = None;
+        let mut active_async_window_end: usize = 0;
+        let mut async_slices: Vec<(usize, usize)> = Vec::with_capacity(async_partial_ranges.len());
         for (i, list) in runs.iter().enumerate() {
+            let async_window = if async_partial_ranges.is_empty() {
+                None
+            } else {
+                async_partial_ranges.iter().copied().find(|&(a, b)| i >= a && i <= b)
+            };
             while next_vb < vb_meta.len() && vb_meta[next_vb].0 == i {
                 if !in_preludes {
                     crate::submitzones::to(crate::submitzones::Place::Preludes);
@@ -30699,6 +30851,50 @@ impl Host {
             } else {
                 None
             };
+            if let Some((_wa, wb)) = async_window
+                && is_graphics
+                && list.is_compute_list()
+                && rt_boundary.is_none()
+                && !(repeat.again && repeat.syncs)
+            {
+                if active_async_slice_start.is_none() {
+                    materialize_solo(&mut pending_solo, prelude);
+                    if !prelude.is_empty() && !prelude_work_is_effective(prelude) {
+                        prelude.clear();
+                        direct_recorder::record_prelude_noop_skipped(1);
+                    }
+                    self.flush_prelude(this_submission, prelude, lists);
+                    cont_prev = None;
+                    active_async_slice_start = Some(lists.len());
+                    active_async_window_end = wb;
+                }
+                direct_recorder::record_cont_break(direct_recorder::ContBreakReason::NonDirect);
+                let _cmp_ends_at_write = self.submit_compute_run(
+                    i,
+                    crate::queues::COMPUTE,
+                    this_submission,
+                    late,
+                    skip_empty_on,
+                    list,
+                    false,
+                    None,
+                    was_untouched,
+                    gpu_work,
+                    &mut noted,
+                    lists,
+                    &mut rt_at,
+                    &mut groups_of,
+                    ends,
+                    &mut jobs,
+                );
+                if i == active_async_window_end
+                    && let Some(slice_start) = active_async_slice_start.take()
+                    && lists.len() > slice_start
+                {
+                    async_slices.push((slice_start, lists.len()));
+                }
+                continue;
+            }
             if is_graphics {
                 let repeat_sync = repeat.again && repeat.syncs;
                 if repeat_sync || list.has_card_fills.load(Ordering::Relaxed) {
@@ -30720,9 +30916,14 @@ impl Host {
                 // eliminating mid-render-pass Graphics<->Compute switches.
                 if i >= mdei_hoisted_through && list.has_mdei_pre() {
                     materialize_solo(&mut pending_solo, prelude);
-                    let mdei_end = vb_meta
+                    let vb_end = vb_meta
                         .get(next_vb)
                         .map_or(runs.len(), |&(p, _)| p.min(runs.len()));
+                    let async_end = async_partial_ranges
+                        .iter()
+                        .find(|&&(a, _)| a > i)
+                        .map_or(runs.len(), |&(a, _)| a.min(runs.len()));
+                    let mdei_end = vb_end.min(async_end);
                     mdei_hoisted_through = collect_hoisted_mdei(&runs[..mdei_end], i, late, coalesce, prelude);
                 }
                 let job = list.take_queue_job();
@@ -30999,10 +31200,16 @@ impl Host {
             crate::allocators::skipped();
             next_vb += 1;
         }
+        if let Some(slice_start) = active_async_slice_start.take()
+            && lists.len() > slice_start
+        {
+            async_slices.push((slice_start, lists.len()));
+        }
         #[cfg(feature = "diagnostics")]
-        let allow_prelude_coalesce = coalesce && !cardzones_on && (late || !timing());
+        let allow_prelude_coalesce =
+            coalesce && !cardzones_on && async_slices.is_empty() && (late || !timing());
         #[cfg(not(feature = "diagnostics"))]
-        let allow_prelude_coalesce = coalesce && !cardzones_on;
+        let allow_prelude_coalesce = coalesce && !cardzones_on && async_slices.is_empty();
         if allow_prelude_coalesce && pending_preludes.len() > 1 {
             #[cfg(feature = "diagnostics")]
             let firsts_opt = Some(firsts.as_mut_slice());
@@ -31052,7 +31259,8 @@ impl Host {
             && pre_lists.is_some()
             && fold_barriers
             && !cardzones_on
-            && coalesce;
+            && coalesce
+            && async_slices.is_empty();
         if !pending_preludes.is_empty() && !defer_preludes_for_prebatch {
             self.finish_parallel_preludes(
                 this_submission,
@@ -31363,6 +31571,7 @@ impl Host {
         if let Some(tail) = tail {
             tail.close(this_submission, lists);
         }
+        let has_card_check = card.as_ref().is_some_and(|c| c.check.is_some());
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -31460,6 +31669,10 @@ impl Host {
                 }
                 for (pos, _) in &mut rt_at {
                     *pos += pre_count;
+                }
+                for (a, b) in &mut async_slices {
+                    *a += pre_count;
+                    *b += pre_count;
                 }
                 if pre_count == 1 {
                     lists.insert(0, pre_vec.pop().unwrap());
@@ -31678,7 +31891,56 @@ impl Host {
                 {
                     host_publish = Some(HostPublishGuard::enter());
                 }
-                let res = if rt_at.is_empty() {
+                let res = if !async_slices.is_empty()
+                    && queue == crate::queues::GRAPHICS
+                    && rt_at.is_empty()
+                    && crate::queues::compute_queue()
+                {
+                    let _order = card_order_guard.is_none().then(|| {
+                        QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+                    });
+                    let split_send_mask = if scoped_sends {
+                        let mut mask = 0u8;
+                        for &(a, b) in &async_partial_ranges {
+                            mask |= compute_send_mask_for_runs(&runs[a..=b], false, false);
+                        }
+                        mask
+                    } else {
+                        SEND_MASK_ALL
+                    };
+                    let split_sends_fence =
+                        self.scoped_sends.required_gfx_fence(split_send_mask, scoped_sends);
+                    let out = self.send_graphics_with_async_windows(
+                        &mut submitted,
+                        &lists,
+                        &ends,
+                        jobs,
+                        &async_slices,
+                        pre_count,
+                        pre_sends_mask,
+                        after[crate::queues::GRAPHICS],
+                        setup,
+                        split_sends_fence,
+                        copy_wait_limit,
+                        has_card_check,
+                    );
+                    if let Ok((_, _, last_cmp_sig)) = &out
+                        && *last_cmp_sig > 0
+                    {
+                        LAST_COMPUTE_FRAME.store(cur_frame.max(1), Ordering::Relaxed);
+                        ASYNC_COMPUTE_ACTIVE.store(true, Ordering::Relaxed);
+                        let uses_view_heap = (split_send_mask & SEND_BIT_EVENT_TEXTURES) != 0;
+                        self.scoped_sends.publish_compute_reader(
+                            split_send_mask,
+                            *last_cmp_sig,
+                            cur_frame,
+                            uses_view_heap,
+                            false,
+                            scoped_sends,
+                        );
+                    }
+                    out.map(|(marks, last, _)| (marks, last))
+                } else if rt_at.is_empty() {
                     self.send_groups(&mut submitted, queue, &lists, &ends, jobs)
                 } else {
                     self.send_groups_rt(
@@ -47055,13 +47317,13 @@ impl Host {
         // `shadow::existing_copies_with`, while still recording the exact Stage 0
         // fallback reason (`DirectListType`, `RtOrJob`, `NoComputePasses`, `EmptyDag`).
         if ctx.is_graphics {
-            let mut has_compute = false;
+            let mut has_compute_list = false;
             let mut has_direct = false;
             let mut has_direct_compute_only = false;
             let mut has_rt_job_back = false;
             for r in runs {
                 if r.is_compute_list() {
-                    has_compute = true;
+                    has_compute_list = true;
                 } else {
                     has_direct = true;
                     if !has_direct_compute_only && r.is_pure_compute_work() {
@@ -47074,13 +47336,14 @@ impl Host {
                 {
                     has_rt_job_back = true;
                 }
-                if has_compute && has_direct {
+                if has_compute_list && has_direct {
                     break;
                 }
             }
             if let Some(reason) = crate::barriers::graph::classify_graphics_early_fallback(
                 runs.len(),
-                has_compute || has_direct_compute_only,
+                has_compute_list,
+                has_direct_compute_only,
                 has_direct,
                 has_rt_job_back,
             ) {
@@ -47370,6 +47633,271 @@ impl Host {
         }
         ends_at_write
     }
+
+    /// Executes a mixed `GRAPHICS` submission containing proven-disjoint
+    /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` `partial_windows` (`NS3-3.2`).
+    ///
+    /// Flushes `pre_count` (when `pre_sends_mask != 0 || setup`) with a fork fence so
+    /// `queues::COMPUTE` runs each compute slice concurrently with sibling `DIRECT`
+    /// slices, verifies `GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE` before every
+    /// `COMPUTE` execute, joins `GRAPHICS` behind `last_cmp_sig` before `card.check`
+    /// (or before the submission's final `GRAPHICS` signal so shadow/directory/copyback
+    /// lifetimes stay 100% sound), and increments `C_RG_ASYNC_ROUTED` /
+    /// `C_RG_ASYNC_WINDOWS_EXECUTED` strictly for lists actually executed on `COMPUTE`.
+    #[allow(clippy::too_many_arguments)]
+    fn send_graphics_with_async_windows(
+        &self,
+        submitted: &mut [u64; 2],
+        lists: &[Option<ID3D12CommandList>],
+        ends: &[usize],
+        jobs: Vec<(usize, QueueJob)>,
+        async_slices: &[(usize, usize)],
+        pre_count: usize,
+        pre_sends_mask: u8,
+        after_gfx: u64,
+        setup: bool,
+        split_sends_fence: u64,
+        copy_wait_limit: u64,
+        has_card_check: bool,
+    ) -> windows::core::Result<(Vec<u64>, u64, u64)> {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        if !lists.is_empty() {
+            self.prepare_execute_flush();
+        }
+        let job_positions: Vec<usize> = jobs.iter().map(|&(at, _)| at).collect();
+        let needs_pre_fork = pre_count > 0 && (pre_sends_mask != 0 || setup);
+        let ops = plan_graphics_async_split_ops(
+            lists.len(),
+            async_slices,
+            ends,
+            &job_positions,
+            pre_count,
+            needs_pre_fork,
+            has_card_check,
+        );
+        let mut marks = Vec::with_capacity(ends.len());
+        let mut jobs = jobs.into_iter().peekable();
+        let mut fork_val = after_gfx.max(split_sends_fence);
+        if setup {
+            fork_val = fork_val.max(self.signalled[GRAPHICS].load(Ordering::Acquire));
+        }
+        let mut prepared_compute_deps = false;
+        let mut last_cmp_sig = 0u64;
+        let mut joined_cmp_sig = 0u64;
+        let mut executed_lists = 0u64;
+        let mut executed_windows = 0u64;
+        for op in ops {
+            match op {
+                AsyncSplitOp::GfxExec { start, end } => {
+                    let slice = &lists[start..end];
+                    if slice.is_empty() {
+                        continue;
+                    }
+                    self.notify_title_send(GRAPHICS);
+                    presentq::title_send(self, GRAPHICS);
+                    crate::cardzones::sending(self, GRAPHICS);
+                    if slice.iter().all(Option::is_some) {
+                        self.exec_leaving(GRAPHICS, slice);
+                    } else {
+                        let compact: Vec<Option<ID3D12CommandList>> =
+                            slice.iter().filter(|l| l.is_some()).cloned().collect();
+                        if !compact.is_empty() {
+                            self.exec_leaving(GRAPHICS, &compact);
+                        }
+                    }
+                }
+                AsyncSplitOp::GfxRunJobsUpTo { pos } => {
+                    while let Some((_, job)) = jobs.next_if(|&(at, _)| at <= pos) {
+                        job(&self.queues[GRAPHICS]);
+                    }
+                }
+                AsyncSplitOp::GfxSignalMark { is_fork } => {
+                    let mv = self.signal_with(submitted, GRAPHICS, true)?;
+                    crate::queues::marked(GRAPHICS);
+                    if is_fork {
+                        fork_val = fork_val.max(mv);
+                    }
+                    marks.push(mv);
+                }
+                AsyncSplitOp::GfxSignalFork => {
+                    let fv = self.signal_with(submitted, GRAPHICS, true)?;
+                    fork_val = fork_val.max(fv);
+                }
+                AsyncSplitOp::ComputeExec { start, end } => {
+                    let mut verified: Vec<Option<ID3D12CommandList>> =
+                        Vec::with_capacity(end.saturating_sub(start));
+                    for entry in &lists[start..end] {
+                        let Some(cl) = entry else { continue };
+                        // SAFETY: plain `GetType()` query on a closed command list.
+                        if unsafe { cl.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+                            verified.push(Some(cl.clone()));
+                        } else {
+                            crate::queues::guard(crate::queues::WRONG_TYPE);
+                        }
+                    }
+                    if verified.is_empty() {
+                        continue;
+                    }
+                    if !prepared_compute_deps {
+                        self.behind_fetch();
+                        let _ = self.behind_copies_up_to(COMPUTE, copy_wait_limit);
+                        let _ = self.behind_upload(COMPUTE);
+                        if d3d12_debug() {
+                            let tiles = self.tiles_sent.load(Ordering::Acquire);
+                            if tiles > self.compute_tiles_waited.load(Ordering::Relaxed) {
+                                self.compute_tiles_waited.store(tiles, Ordering::Relaxed);
+                                self.queue_op(COMPUTE);
+                                // SAFETY: `tiles` was already signalled on GRAPHICS via `geometry_tiles_sent`.
+                                if let Err(e) =
+                                    unsafe { queue_wait(&self.queues[COMPUTE], &self.tiles_fence, tiles) }
+                                {
+                                    fail(format_args!(
+                                        "the compute queue could not wait for tile mappings ({e})"
+                                    ));
+                                }
+                            }
+                        }
+                        prepared_compute_deps = true;
+                    }
+                    if fork_val > 0 {
+                        let _ = self.order(COMPUTE, fork_val, crate::queues::WHY_SEND);
+                    }
+                    self.notify_title_send(COMPUTE);
+                    presentq::title_send(self, COMPUTE);
+                    crate::cardzones::sending(self, COMPUTE);
+                    self.exec_leaving(COMPUTE, &verified);
+                    let cv = self.signal_with(submitted, COMPUTE, true)?;
+                    last_cmp_sig = cv;
+                    executed_lists += verified.len() as u64;
+                    executed_windows += 1;
+                }
+                AsyncSplitOp::GfxWaitComputeJoin => {
+                    if last_cmp_sig > joined_cmp_sig {
+                        let _ = self.order(GRAPHICS, last_cmp_sig, crate::queues::WHY_SHARED);
+                        joined_cmp_sig = last_cmp_sig;
+                    }
+                }
+            }
+        }
+        if last_cmp_sig > joined_cmp_sig {
+            let _ = self.order(GRAPHICS, last_cmp_sig, crate::queues::WHY_SHARED);
+        }
+        if executed_lists > 0 {
+            crate::barriers::graph::record_async_routed_split(executed_lists);
+            crate::barriers::graph::record_async_windows_executed(executed_windows);
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[GRAPHICS];
+            let done = fence_completed_value(&self.fences[COMPUTE]);
+            crate::queues::sent(
+                GRAPHICS,
+                self.signalled[COMPUTE].load(Ordering::Acquire) > waited.max(done),
+            );
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        crate::queues::sent(GRAPHICS, false);
+        let last = self.signal_with(submitted, GRAPHICS, true)?;
+        for (_, job) in jobs {
+            job(&self.queues[GRAPHICS]);
+        }
+        Ok((marks, last, last_cmp_sig))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AsyncSplitOp {
+    GfxExec { start: usize, end: usize },
+    GfxRunJobsUpTo { pos: usize },
+    GfxSignalMark { is_fork: bool },
+    GfxSignalFork,
+    ComputeExec { start: usize, end: usize },
+    GfxWaitComputeJoin,
+}
+
+/// Pure planner ordering `DIRECT` slices, optional pre-batch fork signal, disjoint
+/// `COMPUTE` slices, and the final `GRAPHICS <- COMPUTE` join (placed before
+/// `card.check` when `has_card_check` is true, or after trailing `DIRECT` work right
+/// before the submission's closing `GRAPHICS` fence signal so sibling `DIRECT` work
+/// overlaps `COMPUTE` concurrently).
+fn plan_graphics_async_split_ops(
+    list_len: usize,
+    async_slices: &[(usize, usize)],
+    ends: &[usize],
+    job_positions: &[usize],
+    pre_count: usize,
+    needs_pre_fork: bool,
+    has_card_check: bool,
+) -> Vec<AsyncSplitOp> {
+    let mut ops = Vec::with_capacity(async_slices.len() * 3 + ends.len() + 4);
+    let mut cursor = 0usize;
+    let mut end_idx = 0usize;
+    let mut forked = !needs_pre_fork;
+    let mut has_compute = false;
+    let mut joined = false;
+    let mut last_job_pos: Option<usize> = None;
+    let emit_gfx_through = |ops: &mut Vec<AsyncSplitOp>,
+                            cursor: &mut usize,
+                            end_idx: &mut usize,
+                            forked: &mut bool,
+                            last_job_pos: &mut Option<usize>,
+                            target: usize| {
+        while *end_idx < ends.len() && ends[*end_idx] <= target {
+            let e = ends[*end_idx];
+            if e > *cursor {
+                ops.push(AsyncSplitOp::GfxExec { start: *cursor, end: e });
+                *cursor = e;
+            }
+            if job_positions
+                .iter()
+                .any(|&p| p <= e && last_job_pos.is_none_or(|prev| p > prev))
+            {
+                ops.push(AsyncSplitOp::GfxRunJobsUpTo { pos: e });
+                *last_job_pos = Some(e);
+            }
+            let is_fork = needs_pre_fork && !*forked && e >= pre_count;
+            ops.push(AsyncSplitOp::GfxSignalMark { is_fork });
+            if is_fork {
+                *forked = true;
+            }
+            *end_idx += 1;
+        }
+        if target > *cursor {
+            ops.push(AsyncSplitOp::GfxExec { start: *cursor, end: target });
+            *cursor = target;
+        }
+    };
+    for &(a, b) in async_slices {
+        if a >= b || b > list_len || a < cursor {
+            continue;
+        }
+        if !forked && pre_count <= a {
+            emit_gfx_through(&mut ops, &mut cursor, &mut end_idx, &mut forked, &mut last_job_pos, pre_count);
+            if !forked {
+                ops.push(AsyncSplitOp::GfxSignalFork);
+                forked = true;
+            }
+        }
+        emit_gfx_through(&mut ops, &mut cursor, &mut end_idx, &mut forked, &mut last_job_pos, a);
+        ops.push(AsyncSplitOp::ComputeExec { start: a, end: b });
+        has_compute = true;
+        cursor = b;
+        while end_idx < ends.len() && ends[end_idx] <= b {
+            ops.push(AsyncSplitOp::GfxSignalMark { is_fork: false });
+            end_idx += 1;
+        }
+    }
+    if has_card_check && has_compute && list_len > cursor {
+        let check_at = list_len - 1;
+        emit_gfx_through(&mut ops, &mut cursor, &mut end_idx, &mut forked, &mut last_job_pos, check_at);
+        ops.push(AsyncSplitOp::GfxWaitComputeJoin);
+        joined = true;
+    }
+    emit_gfx_through(&mut ops, &mut cursor, &mut end_idx, &mut forked, &mut last_job_pos, list_len);
+    if has_compute && !joined {
+        ops.push(AsyncSplitOp::GfxWaitComputeJoin);
+    }
+    ops
 }
 
 #[inline]

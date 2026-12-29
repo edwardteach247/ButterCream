@@ -5470,28 +5470,79 @@ pub(crate) fn record_async_fallback(reason: AsyncFallbackReason) {
 }
 
 /// Classifies the zero-alloc early-out fallback reason for a `GRAPHICS` submission
-/// in `Host::plan_async_overlap_for_submit`. Returns `None` only when `run_count > 0`
-/// and every run is a clean compute list eligible for full DAG planning.
+/// in `Host::plan_async_overlap_for_submit`.
+///
+/// Returns `None` whenever at least one real `TYPE_COMPUTE` command list exists
+/// (`has_compute_list == true`) unless every run is a `TYPE_COMPUTE` list tainted by
+/// RT/job/readback (`RtOrJob`), so mixed `GRAPHICS` submissions with real compute
+/// sub-windows proceed to DAG planning and split-submit execution (`NS3-3.2`).
 #[inline]
 pub(crate) const fn classify_graphics_early_fallback(
     run_count: usize,
-    has_compute: bool,
+    has_compute_list: bool,
+    has_direct_compute_only: bool,
     has_direct: bool,
     has_rt_job_back: bool,
 ) -> Option<AsyncFallbackReason> {
     if run_count == 0 {
         return Some(AsyncFallbackReason::EmptyDag);
     }
-    if !has_direct && !has_rt_job_back {
+    if has_compute_list {
+        if !has_direct && has_rt_job_back {
+            return Some(AsyncFallbackReason::RtOrJob);
+        }
         return None;
     }
-    if has_compute && has_direct {
+    if has_direct_compute_only {
         Some(AsyncFallbackReason::DirectListType)
-    } else if has_compute {
-        Some(AsyncFallbackReason::RtOrJob)
     } else {
         Some(AsyncFallbackReason::NoComputePasses)
     }
+}
+
+/// Records compute-typed physical command lists genuinely dispatched onto
+/// `queues::COMPUTE` by async-compute split-submit (`NS3-3.2`).
+#[inline]
+pub(crate) fn record_async_routed_split(lists: u64) {
+    if lists > 0 {
+        count(C_RG_ASYNC_ROUTED, lists);
+    }
+}
+
+/// Records async-compute windows genuinely executed on `queues::COMPUTE` by
+/// mixed-submission split-submit (`NS3-3.2`).
+#[inline]
+pub(crate) fn record_async_windows_executed(windows: u64) {
+    if windows > 0 {
+        count(C_RG_ASYNC_WINDOWS_EXECUTED, windows);
+    }
+}
+
+/// Validates and extracts sorted, disjoint, non-empty run-index ranges `(start, end)`
+/// (inclusive) from `partial_windows` for safe mixed-`GRAPHICS` split-submit.
+#[inline]
+pub(crate) fn sanitize_partial_window_ranges(
+    run_count: usize,
+    windows: &[AsyncWindow],
+    mut run_eligible: impl FnMut(usize) -> bool,
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(windows.len());
+    let mut prev_end: Option<usize> = None;
+    for w in windows {
+        let a = w.first_pass;
+        let b = w.last_pass;
+        if a > b || b >= run_count {
+            continue;
+        }
+        if prev_end.is_some_and(|pe| a <= pe) {
+            continue;
+        }
+        if (a..=b).all(&mut run_eligible) {
+            out.push((a, b));
+            prev_end = Some(b);
+        }
+    }
+    out
 }
 
 /// Records compute-typed physical command lists genuinely dispatched onto
@@ -5629,6 +5680,7 @@ fn plan_submission_async_overlap_inner(
         let mut has_rt_or_job = false;
         let mut window_first_run = usize::MAX;
         let mut window_last_run = 0usize;
+        let mut window_interleaved_direct = false;
         if one_to_one {
             for r in w.first_pass..=w.last_pass {
                 let m = run_meta[r];
@@ -5648,8 +5700,37 @@ fn plan_submission_async_overlap_inner(
                 window_first_run = window_first_run.min(r);
                 window_last_run = window_last_run.max(r);
             }
+            // In virtual-barrier mode, a window spanning runs `[window_first_run..=window_last_run]`
+            // is only contiguous-splittable when every run inside the range is clean compute and
+            // no pass outside `w` maps into that run range.
+            if !has_direct && !has_rt_or_job && window_first_run <= window_last_run {
+                for (r, m) in run_meta[window_first_run..=window_last_run].iter().enumerate() {
+                    let _ = r;
+                    if !m.is_compute_list
+                        || m.has_rt_boundary
+                        || m.has_queue_job
+                        || m.has_backs
+                        || m.has_discard
+                    {
+                        window_interleaved_direct = true;
+                        break;
+                    }
+                }
+                if !window_interleaved_direct {
+                    for (pi, node) in dag.passes.iter().enumerate() {
+                        if pi >= w.first_pass && pi <= w.last_pass {
+                            continue;
+                        }
+                        let r = node.run_idx as usize;
+                        if r >= window_first_run && r <= window_last_run {
+                            window_interleaved_direct = true;
+                            break;
+                        }
+                    }
+                }
+            }
         }
-        if has_direct {
+        if has_direct || window_interleaved_direct {
             any_window_rejected = true;
             push_fb(&mut decision, AsyncFallbackReason::DirectListType);
             continue;
@@ -5671,11 +5752,31 @@ fn plan_submission_async_overlap_inner(
         };
         if !window_covers_all {
             // Proven-disjoint partial compute sub-window inside a mixed `GRAPHICS`
-            // submission: record it cleanly for telemetry and future per-window list
-            // splitting, without setting `route_submission_to_compute` (which would
-            // illegally submit sibling `DIRECT` lists onto `COMPUTE` in `host.rs`).
-            decision.partial_windows.push(*w);
+            // submission, normalized to contiguous run indices `[window_first_run..=window_last_run]`
+            // for `Host::submit` split-submit onto `queues::COMPUTE` (`NS3-3.2`).
+            // Do NOT increment `C_RG_ASYNC_ROUTED` here — `Host::submit` increments it
+            // strictly after `TYPE_COMPUTE` command lists execute on `queues::COMPUTE`.
+            decision.partial_windows.push(AsyncWindow {
+                first_pass: window_first_run,
+                last_pass: window_last_run,
+                pass_count: window_last_run - window_first_run + 1,
+                ..*w
+            });
         }
+    }
+    if decision.partial_windows.len() > 1 {
+        let mut raw = std::mem::take(&mut decision.partial_windows);
+        raw.sort_by_key(|w| (w.first_pass, w.last_pass));
+        let mut deduped: Vec<AsyncWindow> = Vec::with_capacity(raw.len());
+        for w in raw {
+            if deduped.last().is_some_and(|prev| w.first_pass <= prev.last_pass) {
+                any_window_rejected = true;
+                push_fb(&mut decision, AsyncFallbackReason::DirectListType);
+            } else {
+                deduped.push(w);
+            }
+        }
+        decision.partial_windows = deduped;
     }
     let covers_whole_submit =
         !any_window_rejected && !covered_runs.is_empty() && covered_runs.iter().all(|&c| c);
@@ -5686,11 +5787,8 @@ fn plan_submission_async_overlap_inner(
         if record_counters {
             count(C_RG_ASYNC_ROUTED, 1);
         }
-    } else if !decision.partial_windows.is_empty() {
-        if record_counters {
-            count(C_RG_ASYNC_PARTIAL_WINDOWS, decision.partial_windows.len() as u64);
-        }
-        push_fb(&mut decision, AsyncFallbackReason::DirectListType);
+    } else if !decision.partial_windows.is_empty() && record_counters {
+        count(C_RG_ASYNC_PARTIAL_WINDOWS, decision.partial_windows.len() as u64);
     }
     decision.plan = Some(plan);
     decision
@@ -10079,7 +10177,10 @@ mod tests {
         assert_eq!(already_cmp.routed_async, 0);
         assert!(already_cmp.fallback_reasons.is_empty());
 
-        // 9. Partial window inside a multi-list GRAPHICS submission falls back conservatively.
+        // 9. Clean partial window inside a mixed GRAPHICS submission is exposed in
+        //    `partial_windows` for `Host::submit` split-submit (`NS3-3.2`). Planner keeps
+        //    `routed_async == 0` until `Host::submit` actually executes on `COMPUTE`,
+        //    and emits no false `DirectListType` rejection for clean splittable windows.
         let mut dag_partial = RenderGraphDag::default();
         dag_partial.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_g, kind: PassAccessKind::Write }]);
         dag_partial.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Write }]);
@@ -10093,8 +10194,10 @@ mod tests {
         );
         assert!(!fb_partial.route_submission_to_compute);
         assert_eq!(fb_partial.planned_windows, 1);
+        assert_eq!(fb_partial.partial_windows.len(), 1);
+        assert_eq!((fb_partial.partial_windows[0].first_pass, fb_partial.partial_windows[0].last_pass), (1, 2));
         assert_eq!(fb_partial.routed_async, 0);
-        assert_eq!(fb_partial.fallback_reasons, vec![AsyncFallbackReason::DirectListType]);
+        assert!(fb_partial.fallback_reasons.is_empty());
 
         // 10. Read-only layout predicate stays strictly conservative on ambiguous/write layouts.
         assert!(is_readonly_texture_layout(LAYOUT_SHADER_RESOURCE));
@@ -11513,33 +11616,99 @@ mod tests {
     #[test]
     fn classify_graphics_early_fallback_reports_exact_reasons() {
         assert_eq!(
-            classify_graphics_early_fallback(0, false, false, false),
+            classify_graphics_early_fallback(0, false, false, false, false),
             Some(AsyncFallbackReason::EmptyDag)
         );
         assert_eq!(
-            classify_graphics_early_fallback(2, true, false, false),
+            classify_graphics_early_fallback(2, true, false, false, false),
+            None
+        );
+        // Mixed submissions carrying real TYPE_COMPUTE lists must reach DAG planning
+        // so `partial_windows` can split-submit onto `queues::COMPUTE` (`NS3-3.2`).
+        assert_eq!(
+            classify_graphics_early_fallback(3, true, false, true, false),
             None
         );
         assert_eq!(
-            classify_graphics_early_fallback(3, true, true, false),
-            Some(AsyncFallbackReason::DirectListType)
+            classify_graphics_early_fallback(3, true, false, true, true),
+            None
         );
         assert_eq!(
-            classify_graphics_early_fallback(3, true, true, true),
-            Some(AsyncFallbackReason::DirectListType)
-        );
-        assert_eq!(
-            classify_graphics_early_fallback(2, true, false, true),
+            classify_graphics_early_fallback(2, true, false, false, true),
             Some(AsyncFallbackReason::RtOrJob)
         );
+        // Pure-compute DIRECT lists with zero TYPE_COMPUTE lists still fail closed cleanly.
         assert_eq!(
-            classify_graphics_early_fallback(4, false, true, false),
+            classify_graphics_early_fallback(2, false, true, true, false),
+            Some(AsyncFallbackReason::DirectListType)
+        );
+        assert_eq!(
+            classify_graphics_early_fallback(4, false, false, true, false),
             Some(AsyncFallbackReason::NoComputePasses)
         );
         assert_eq!(
-            classify_graphics_early_fallback(4, false, true, true),
+            classify_graphics_early_fallback(4, false, false, true, true),
             Some(AsyncFallbackReason::NoComputePasses)
         );
+    }
+
+    #[test]
+    fn sanitize_partial_window_ranges_rejects_overlap_oob_and_ineligible() {
+        let mk = |first_pass, last_pass| AsyncWindow {
+            first_pass,
+            last_pass,
+            pass_count: last_pass.saturating_sub(first_pass) + 1,
+            wait_before_fence: true,
+            signal_after_fence: true,
+        };
+        let ws = [
+            mk(1, 2),
+            mk(2, 3), // overlaps [1, 2]
+            mk(4, 5), // ineligible run 5
+            mk(6, 7), // clean
+            mk(8, 9), // OOB for run_count=9
+        ];
+        let elig = |r: usize| r != 5;
+        let ranges = sanitize_partial_window_ranges(9, &ws, elig);
+        assert_eq!(ranges, vec![(1, 2), (6, 7)]);
+
+        // Virtual-barrier mode rejects interleaved non-compute run in span.
+        let span_of = |raw: *mut core::ffi::c_void| Some((1, raw as usize as u64, raw as usize as u64 + 64));
+        let cmp_meta = AsyncSubmitRunMeta {
+            is_compute_list: true,
+            has_rt_boundary: false,
+            has_queue_job: false,
+            has_backs: false,
+            has_discard: false,
+            has_gpu_commands: true,
+            is_barrier_only: false,
+        };
+        let gfx_meta = AsyncSubmitRunMeta { is_compute_list: false, ..cmp_meta };
+        let mut dag = RenderGraphDag::default();
+        dag.add_pass_with_run(
+            PassKind::ComputePass,
+            &[PassAccess { dep: ResourceDep::buffer(0x100, 0, 64, span_of(0x100 as *mut _)), kind: PassAccessKind::Write }],
+            Some(0),
+            Some(true),
+        );
+        dag.add_pass_with_run(
+            PassKind::ComputePass,
+            &[PassAccess { dep: ResourceDep::buffer(0x200, 0, 64, span_of(0x200 as *mut _)), kind: PassAccessKind::Write }],
+            Some(2),
+            Some(true),
+        );
+        let ctx = AsyncSubmitContext {
+            late: true,
+            own: false,
+            is_graphics: true,
+            one_queue: false,
+            compute_queue_enabled: true,
+            has_virtual_barriers: true,
+        };
+        let dec = plan_submission_async_overlap_with(ctx, &dag, &[cmp_meta, gfx_meta, cmp_meta], 2, false);
+        assert!(dec.partial_windows.is_empty());
+        assert!(!dec.route_submission_to_compute);
+        assert_eq!(dec.fallback_reasons, vec![AsyncFallbackReason::DirectListType]);
     }
 
     #[test]
