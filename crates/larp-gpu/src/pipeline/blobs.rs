@@ -109,6 +109,27 @@ enum Scope<'a> {
     Wine { pix: bool, vkd3d: Option<&'a str> },
 }
 
+/// Whether PIX's GPU capture library is active in this process (either loaded
+/// by [`crate::pix::load`] or injected externally by `pixtool`). PIX hooks
+/// `ID3D12PipelineLibrary1::StorePipeline` and can return `S_OK` while
+/// serializing header-only empty shards, so `LibShardVault` skips it.
+fn pix_loaded() -> bool {
+    if crate::pix::capturing() {
+        return true;
+    }
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::core::w;
+    // SAFETY: read-only lookup for an already-loaded module; refcount unchanged.
+    unsafe { GetModuleHandleW(w!("WinPixGpuCapturer.dll")) }.is_ok()
+}
+
+/// Rejects empty or header-only `ID3D12PipelineLibrary1` blobs (e.g. a
+/// 16-byte GUID followed exclusively by zero bytes when a capture hook
+/// intercepts `StorePipeline` and returns `S_OK` without retaining PSOs).
+fn is_valid_lib_shard_blob(buf: &[u8]) -> bool {
+    buf.len() > 16 && (buf.len() > 1024 || buf[16..].iter().any(|&b| b != 0))
+}
+
 /// Whether `renderdoc.dll` is injected into this process (checked once via
 /// `GetModuleHandleW` without incrementing its refcount). RenderDoc wraps
 /// `ID3D12Device1::CreatePipelineLibrary` and rejects native `-plain` shards,
@@ -1417,6 +1438,9 @@ impl LibShardVault {
     }
 
     fn store_pso(self: &Arc<Self>, key: [u8; 16], name: &str, pso: &ID3D12PipelineState, bucket: usize) -> bool {
+        if pix_loaded() {
+            return false;
+        }
         let s = (key[0] as usize) & (PACK_INDEX_SHARDS - 1);
         if self.contains(&key) {
             return true;
@@ -1519,6 +1543,17 @@ impl LibShardVault {
         let mut buf = vec![0u8; size];
         // SAFETY: `buf` has exact `GetSerializedSize()` capacity.
         if unsafe { shard.lib.Serialize(&mut buf) }.is_err() {
+            return;
+        }
+        if !is_valid_lib_shard_blob(&buf) {
+            static SAID_EMPTY: AtomicBool = AtomicBool::new(false);
+            if !SAID_EMPTY.swap(true, Relaxed) {
+                tracing::warn!(
+                    bytes = size,
+                    keys = shard.keys.len(),
+                    "pipeline library: skipped empty/header-only serialized shard (capture hook or driver quirk; said once)"
+                );
+            }
             return;
         }
         let keys: Vec<[u8; 16]> = shard.keys.into_iter().collect();
@@ -2665,7 +2700,7 @@ impl Store {
     }
 
     fn lib_vault(&self) -> Option<&Arc<LibShardVault>> {
-        if !pipeline_library_enabled() || renderdoc_loaded() {
+        if !pipeline_library_enabled() || renderdoc_loaded() || pix_loaded() {
             return None;
         }
         let entries = self.entries.as_deref()?;
@@ -2961,6 +2996,7 @@ pub(super) fn premap_and_load_slot_stats() -> (u64, u64, u64) {
 pub(super) fn premap_manifest_shards(active_pipe_keys: &std::collections::HashSet<String>) -> usize {
     if !super::make::warm_replay_opt_enabled()
         || renderdoc_loaded()
+        || pix_loaded()
         || !pipeline_library_enabled()
         || active_pipe_keys.is_empty()
         || crate::host::host().is_none()
@@ -3024,6 +3060,7 @@ pub(super) fn premap_manifest_shards(active_pipe_keys: &std::collections::HashSe
 pub(super) fn spawn_premap_manifest_shards(active_pipe_keys: std::collections::HashSet<String>) {
     if !super::make::warm_replay_opt_enabled()
         || renderdoc_loaded()
+        || pix_loaded()
         || !pipeline_library_enabled()
         || active_pipe_keys.is_empty()
         || crate::host::host().is_none()
@@ -7385,6 +7422,26 @@ mod w11_blobs_tests {
         assert!(vault.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lib_shard_blob_validation_rejects_empty_and_zero_tail_headers() {
+        assert!(!is_valid_lib_shard_blob(b""));
+        assert!(!is_valid_lib_shard_blob(&[0xAAu8; 16]));
+        // Exact 848-byte empty PipelineLibrary1 signature seen under PIX hook:
+        // 16-byte GUID followed by 832 zero bytes.
+        let mut header_848 = vec![0u8; 848];
+        header_848[..16].copy_from_slice(&[
+            0x9d, 0x5b, 0xf5, 0x86, 0x86, 0x14, 0x84, 0x4f,
+            0xbd, 0x99, 0x49, 0x27, 0x76, 0x1e, 0xc8, 0xe8,
+        ]);
+        assert!(!is_valid_lib_shard_blob(&header_848));
+        assert!(!is_valid_lib_shard_blob(&vec![0u8; 1024]));
+
+        let mut small_nonzero = header_848.clone();
+        small_nonzero[16] = 1;
+        assert!(is_valid_lib_shard_blob(&small_nonzero));
+        assert!(is_valid_lib_shard_blob(&vec![0u8; 1025]));
     }
 
     #[test]

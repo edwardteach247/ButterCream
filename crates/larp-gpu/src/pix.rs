@@ -47,9 +47,16 @@ fn installed() -> Option<PathBuf> {
         .max()
 }
 
+/// Parses `LARP_PIX`: enables PIX only for explicit truthy values
+/// (`1`, `on`, `true`, `yes`, case-insensitive, trimmed).
+pub(crate) fn env_enabled(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
 /// Loads the capture libraries if the switch is set; says which, or why not.
 pub(crate) fn load() {
-    if std::env::var_os("LARP_PIX").is_none() {
+    let raw = std::env::var("LARP_PIX").ok();
+    if !env_enabled(raw.as_deref()) {
         return;
     }
     let Some(folder) = installed() else {
@@ -83,5 +90,15 @@ mod tests {
         let flags = load_library_flags();
         assert_ne!(flags & LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, 0);
         assert_ne!(flags & LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, 0);
+    }
+
+    #[test]
+    fn pix_env_enabled_ignores_falsey_and_empty_values() {
+        for off in [None, Some(""), Some("   "), Some("0"), Some("false"), Some("off"), Some("no"), Some("2")] {
+            assert!(!env_enabled(off), "expected false for {off:?}");
+        }
+        for on in [Some("1"), Some(" 1 "), Some("on"), Some("ON"), Some("true"), Some("True"), Some("yes"), Some(" YES ")] {
+            assert!(env_enabled(on), "expected true for {on:?}");
+        }
     }
 }
