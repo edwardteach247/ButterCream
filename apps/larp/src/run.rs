@@ -820,6 +820,12 @@ pub fn run(
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     crate::w22_fixes::install(&hash, image.base(), image.info().size_of_image as usize);
+    crate::wl7_safety::install(
+        &hash,
+        image.base(),
+        image.info().size_of_image as usize,
+        matches!(console, Console::SeriesS),
+    );
     // Hold `[8 GiB + 16 MiB, 128 GiB)` on AMD GPUs across the first lazy host
     // D3D12 device init triggered inside `dlss`/`fsr`/`xess` prepare (before
     // `spawn_main` and `d3d12x::create_device`; clean-room `L16 0404e9e`).
@@ -1029,6 +1035,12 @@ pub fn run(
                 image.base(),
                 image.info().size_of_image as usize,
             );
+            // Clean-room WL-S08 7 AVX2 Guest RAGE 1.0.2.1 recompilations (NS3-4.1 #4).
+            let wl_s08_installed = larp_recomp::wl_s08::install(
+                image.base(),
+                image.info().size_of_image as usize,
+            );
+            tracing::info!(wl_s08_installed, "wl_s08: clean-room 1.0.2.1 AVX2 recompilations installed");
         }
         #[cfg(target_arch = "x86_64")]
         let _ = crate::p78_parallel::install(&hash, image.base());

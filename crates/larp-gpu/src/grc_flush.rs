@@ -3275,7 +3275,11 @@ mod tests {
         let put32 = |buf: &mut [u8], off: usize, v: u32| {
             buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
         };
-        let fake_list = 0x0000_0100_0000_3000_u64;
+        // Back `fake_list` with readable non-larp memory (vtable=0) so live
+        // `forward_shading_rate_from_ctx` safely probes `is_direct_larp_list`
+        // even when a real D3D12 GPU host initializes inside the test binary.
+        let fake_list_storage = [0usize; 4];
+        let fake_list = fake_list_storage.as_ptr() as u64;
         put64(&mut ctx, l.draw.draw_program, prog.as_ptr() as u64);
         put64(&mut ctx, l.draw.list, fake_list);
 

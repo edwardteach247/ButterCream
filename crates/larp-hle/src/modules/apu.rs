@@ -2721,7 +2721,8 @@ mod tests {
         let (handle, base) = connect(DECODE_OPUS, 0, 0);
         for stream in [0u32, 1u32] {
             let act = activate(stream, 1, 1.0);
-            assert_eq!(run(handle, (&raw const act).cast()).error, S_OK);
+            let err = run(handle, (&raw const act).cast()).error;
+            assert_eq!(err, S_OK);
         }
 
         // Feed an invalid/corrupt Opus packet to stream 0 (bad TOC / truncated frame).

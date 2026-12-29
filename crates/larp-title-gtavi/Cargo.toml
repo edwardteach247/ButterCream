@@ -10,7 +10,7 @@ publish.workspace = true
 [dependencies]
 larp-game.workspace = true
 larp-pe.workspace = true
-larp-title-api = { path = "../larp-title-api" }
+larp-title-api.workspace = true
 larp-titledb.workspace = true
 
 [lints]

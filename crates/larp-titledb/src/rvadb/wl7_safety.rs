@@ -20,7 +20,6 @@
 //! - [`gi_ultra_mirror_cells`]: `09-darner 171b59a8` `engine/small.rs` (`GPL-3.0-or-later`, `WL-A04`)
 //! - [`veh_gone`]: `02-larpcity 3a4cf54bd` (`#1633`, `GPL-3.0-or-later`)
 
-use crate::PrologueByte;
 
 /// `A-01` `save_wait`: replaces retail's frame-counted buffer deadline
 /// (`+0x1420E90` writer & `+0x25967D0` expiry check) with the title's unpaused
@@ -220,6 +219,7 @@ pub mod wl_s06 {
 /// `WL-A05` (`09-darner 602a3fa7`): guards `is_cutscene_playing` (`+0x01D7_B380`)
 /// against null running-script dereference at `+0x01D7_B3B0` during world load.
 pub mod wl_a05 {
+    use crate::PrologueByte;
     /// `.pdata [0x1d7b380..0x1d80df8]`: `push r15..rbx; sub rsp, 0x68`.
     pub const IS_CUTSCENE_PLAYING_RVA: usize = 0x01D7_B380;
     pub const IS_CUTSCENE_PLAYING_ENTRY: [u8; 12] = [

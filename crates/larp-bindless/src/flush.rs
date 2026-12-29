@@ -1410,8 +1410,8 @@ where
         let ir = match cmd {
             FlushCommand::Topology(t) => Some(IrCmd::SetTopology(t)),
             FlushCommand::ShadingRate { base_rate, combiners } => Some(IrCmd::SetShadingRate {
-                base_rate,
-                combiners: Some(combiners),
+                base_rate: base_rate as i32,
+                combiners: Some([combiners[0] as i32, combiners[1] as i32]),
             }),
             FlushCommand::Pipeline { record } => Some(IrCmd::SetPso { handle: record, flags: 0 }),
             FlushCommand::Signature { compute, signature } => {

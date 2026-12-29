@@ -100,6 +100,7 @@ mod watchdog_table;
 mod water_order;
 mod weather;
 mod wl3_guards;
+mod wl7_safety;
 mod zeroing;
 mod ziplogs;
 mod viper_load;

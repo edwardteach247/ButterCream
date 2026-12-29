@@ -40,7 +40,10 @@ pub const fn retail_va_u64(rva: u64) -> u64 {
 pub mod apps;
 pub mod gpu;
 pub mod hle;
+pub mod native_sync;
 pub mod ns3_95;
 pub mod recomp;
 pub mod w24;
 pub mod w26;
+pub mod wl7_safety;
+pub mod wl_s08;

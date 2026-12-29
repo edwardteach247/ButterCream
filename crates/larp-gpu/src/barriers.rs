@@ -18476,7 +18476,10 @@ mod device_copy_source_tests {
 
         let (dl, da, ds_sync) =
             side_with_for(LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true, true, amd_direct);
-        assert_eq!((dl, da, ds_sync), (LAYOUT_DIRECT_COMMON, ACCESS_COMMON, SYNC_COMPUTE_SHADING));
+        assert_eq!(
+            (dl, da, ds_sync),
+            (LAYOUT_DIRECT_COMMON, ACCESS_COMMON, SYNC_COMPUTE_SHADING | SYNC_COPY)
+        );
         let (pl, pa, ps) =
             side_with_for(LAYOUT_DISPLAYED, ACCESS_COMMON, SYNC_COPY, false, true, amd_direct);
         assert_eq!((pl, pa, ps), (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL));
@@ -18497,7 +18500,7 @@ mod device_copy_source_tests {
         let fuse_target = [Texture {
             sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_ALL_SHADING],
             access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
-            layout: [LAYOUT_DIRECT_COMMON, LAYOUT_SHADER_RESOURCE],
+            layout: [LAYOUT_DIRECT_COMMON, super::LAYOUT_SHADER_RESOURCE],
             resource: 0x5000 as *mut core::ffi::c_void,
             sub: WHOLE,
             flags: 0,

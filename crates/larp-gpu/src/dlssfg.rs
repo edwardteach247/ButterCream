@@ -462,13 +462,11 @@ pub(crate) fn swap_chain_buffers(plain: u32) -> u32 {
 /// Monotonic non-Streamline FG swap-chain back-buffer sizing (`WL-A18`, `65-sixmoon 24f7f1d`,
 /// `GPL-3.0-or-later`): scales `(generated + 3).clamp(3, 8)` so DWM-composed 4x/6x FG and
 /// XeSS-FG never stall the title behind a 2-buffer swap chain.
-#[allow(dead_code)]
 pub(crate) fn non_sl_fg_swapchain_buffers(generated: u32) -> u32 {
     generated.saturating_add(3).clamp(3, 8)
 }
 
 /// Generated frames wanted per title frame from the next present on (`WL-A18`).
-#[allow(dead_code)]
 pub(crate) fn wanted_each() -> u32 {
     wanted().1
 }

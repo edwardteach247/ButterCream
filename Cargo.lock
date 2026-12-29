@@ -672,6 +672,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-title-api"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "larp-pe",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "larp-title-gtavi"
+version = "0.1.0"
+dependencies = [
+ "larp-game",
+ "larp-pe",
+ "larp-title-api",
+ "larp-titledb",
+]
+
+[[package]]
 name = "larp-titledb"
 version = "0.1.0"
 dependencies = [

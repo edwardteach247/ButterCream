@@ -6655,7 +6655,6 @@ mod family_index {
                 drain_bucket(bucket, &mut self.hits);
             }
             if pixel_hash != 0
-                && out.len() < limit
                 && let Some(bucket) = self.by_pixel.get_mut(&pixel_hash)
             {
                 drain_bucket(bucket, &mut self.hits);

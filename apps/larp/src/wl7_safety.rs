@@ -954,7 +954,7 @@ unsafe fn install_wl_a05_cutscene(base: usize, image_size: usize) -> bool {
 /// script-rate, pool, Scaleform fill/line, clean-room `WL-S06`, and `WL-A05`
 /// guards. Safe to call on any build; non-retail hashes and mismatched bytes
 /// fail closed cleanly.
-pub fn install(blake3_hex: &str, base: usize, image_size: usize) {
+pub fn install(blake3_hex: &str, base: usize, image_size: usize, is_series_s: bool) {
     if !BuildId::RETAIL_1_0_2_1.matches_hex(blake3_hex) || base == 0 || image_size == 0 {
         return;
     }
@@ -964,11 +964,22 @@ pub fn install(blake3_hex: &str, base: usize, image_size: usize) {
         // invoked single-threaded before any title thread starts.
         let summary = unsafe {
             let (no_model, no_model_bit) = install_wl_s06_no_model(base, image_size);
+            // Bucket 3 Lockhart fixed-heap guard (mirrors `poolfix::install_texture_room`):
+            // Series S's tighter fixed game heap traps `0x80000003` at `+0x22106e0` (`rdx=0xf618`)
+            // when expanding the 16-byte element pool from 40k -> 60k on top of GPU slab growth.
+            let small_pool = if is_series_s {
+                tracing::info!(
+                    "wl7_safety: small_pool keeping stock 40k count on Series S (Lockhart fixed heap)"
+                );
+                false
+            } else {
+                install_small_pool(base, image_size)
+            };
             InstallSummary {
                 save_wait: install_save_wait(base, image_size),
                 script_rate: install_script_rate(base, image_size),
                 end_stop: install_end_stop(base, image_size),
-                small_pool: install_small_pool(base, image_size),
+                small_pool,
                 name_sets: install_name_sets(base, image_size),
                 karma_fills: install_karma_fills(base, image_size),
                 wl_s06_last_queue: install_wl_s06_last_queue(base, image_size),
@@ -1243,7 +1254,7 @@ mod tests {
         assert!(can_query_cutscene(true, || unreachable!("active cutscene short-circuits script lookup")));
 
         // Wrong build hash or empty image never dereferences `base`.
-        install("not-retail-build", 0, 0);
-        install(BuildId::RETAIL_1_0_2_1.blake3_hex, 0, 0);
+        install("not-retail-build", 0, 0, false);
+        install(BuildId::RETAIL_1_0_2_1.blake3_hex, 0, 0, true);
     }
 }

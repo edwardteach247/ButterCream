@@ -1471,6 +1471,22 @@ public static class LarpWinShowBg {
                 $ErrorActionPreference = $oldEap
             }
             $analyzeArgs += @("--xperf-txt", $xperfTxt)
+            # NS4-4: Read-only PE32+ .pdata Guest RAGE function symbolication (zero modification to retail PE).
+            if ($gameExe -and (Test-Path -LiteralPath $gameExe -PathType Leaf)) {
+                $guestDumpTxt = Join-Path $runDir "etw_sampled_profile.txt"
+                Write-Host "[buttercream-profile] Dumping ETW SampledProfile IPs for read-only .pdata Guest RAGE symbolication..."
+                $oldEap2 = $ErrorActionPreference
+                try {
+                    $ErrorActionPreference = "Continue"
+                    & $inv.Tools.xperf -i $etlFile -o $guestDumpTxt -a dumper -events SampledProfile 2>&1 | Out-Null
+                } finally {
+                    $ErrorActionPreference = $oldEap2
+                }
+                $analyzeArgs += @("--guest-pe", $gameExe)
+                if ((Test-Path -LiteralPath $guestDumpTxt) -and (Get-Item -LiteralPath $guestDumpTxt).Length -gt 0) {
+                    $analyzeArgs += @("--guest-rva-map", $guestDumpTxt)
+                }
+            }
         }
         if ($inv.Tools.presentmon) {
             $pmCsv = Join-Path $runDir "presentmon.csv"

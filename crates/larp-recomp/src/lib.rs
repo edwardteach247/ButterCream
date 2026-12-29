@@ -41,6 +41,9 @@ pub mod sync;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod title_jobs;
 pub mod tupdate;
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod wl_s08;
 
 use std::sync::atomic::AtomicU64;
 

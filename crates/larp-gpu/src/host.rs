@@ -32822,8 +32822,11 @@ impl Host {
                 u64::MAX
             };
             let to = presentq::tail_overlap();
+            let mut ov_split_plan = larp_rendergraph::overlap::SplitSubmitPlan::default();
             if to.is_eligible() {
                 let mut ov_touch = larp_rendergraph::overlap::Touch::default();
+                let mut has_cpu_readback = false;
+                let mut has_rt_boundary = false;
                 for l in runs {
                     if l.has_named.load(Ordering::Relaxed) {
                         let named = l.named.lock();
@@ -32840,28 +32843,36 @@ impl Host {
                     }
                     if l.rt_read.load(Ordering::Relaxed) || l.rt_write.load(Ordering::Relaxed) {
                         ov_touch.ray_structures_touched = true;
+                        has_rt_boundary = true;
                     }
                     if l.has_raw_backs.load(Ordering::Relaxed)
                         || l.has_readback_objs.load(Ordering::Relaxed)
                     {
                         ov_touch.asks_clock_or_query = true;
+                        has_cpu_readback = true;
                     }
                 }
-                let _ = to.check_next_list(&ov_touch);
-                if !ov_touch.twin_overrides.is_empty() {
-                    let _ = to.sorts_out_list(
-                        &mut ov_touch,
-                        larp_rendergraph::overlap::ListSide::After,
-                    );
-                }
-                if queue == crate::queues::COMPUTE
-                    || runs.last().is_some_and(|r| r.is_compute_list())
-                {
-                    if !to.has_active_end() {
-                        to.begin_end(&[]);
-                    }
-                    to.add_tail_list(&ov_touch);
-                }
+                let all_compute_lists =
+                    !runs.is_empty() && runs.iter().all(|r| r.is_compute_list());
+                let is_compute_queue = queue == crate::queues::COMPUTE;
+                let mut ov_desc = larp_rendergraph::overlap::SubmitListDesc {
+                    is_compute: is_compute_queue || all_compute_lists,
+                    is_rr_compute: is_compute_queue && !has_rt_boundary && !has_cpu_readback,
+                    is_postfx_or_ui_tail: !is_compute_queue
+                        && to.has_active_end()
+                        && !has_rt_boundary
+                        && !has_cpu_readback,
+                    is_unsaid: false,
+                    has_rt_boundary,
+                    has_cpu_readback,
+                    exposure_write_va: 0,
+                    touch: ov_touch,
+                };
+                ov_split_plan = to.plan_submit(
+                    is_compute_queue,
+                    FINISHED.load(Ordering::Acquire),
+                    &mut ov_desc,
+                );
             }
             crate::submitzones::to(crate::submitzones::Place::Execute);
             crate::watchdog::mark(crate::watchdog::SUBMIT, crate::watchdog::SUBMIT_EXEC);
@@ -32910,6 +32921,12 @@ impl Host {
                     if gfx_rt > 0 {
                         let _ = self.order(queue, gfx_rt, crate::queues::WHY_SHARED);
                     }
+                }
+                if let Some(wf) = ov_split_plan.wait_tail_fence {
+                    let _ = self.order(queue, wf, crate::queues::WHY_SHARED);
+                }
+                if let Some(wf) = ov_split_plan.wait_rr_done_fence {
+                    let _ = self.order(queue, wf, crate::queues::WHY_SHARED);
                 }
                 if host_publish.is_none()
                     && late
@@ -32996,6 +33013,11 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            if ov_split_plan.route == larp_rendergraph::overlap::SplitQueueRoute::RrCompute
+                && fence > 0
+            {
+                to.record_rr_compute_fence(fence);
+            }
             {
                 let qf = QueueFence { queue, value: fence };
                 for list in runs {
@@ -41120,7 +41142,13 @@ fn buffers() -> u32 {
     if crate::slfg::ready() {
         crate::slfg::buffers()
     } else {
-        crate::dlssfg::swap_chain_buffers(BUFFERS)
+        let fg_each = crate::dlssfg::wanted_each();
+        let xefg = crate::xefg::presents();
+        if fg_each > 0 || xefg {
+            crate::dlssfg::non_sl_fg_swapchain_buffers(fg_each.max(u32::from(xefg)))
+        } else {
+            crate::dlssfg::swap_chain_buffers(BUFFERS)
+        }
     }
 }
 
@@ -44456,7 +44484,8 @@ impl Host {
                         for plane in &over {
                             present_reads.push(std::ptr::from_ref(plane.0) as usize as u64);
                         }
-                        let _ = to.finalize_end(&present_reads);
+                        let tail_fence = FINISHED.load(Ordering::Acquire).max(1);
+                        let _ = to.finalize_split_tail(tail_fence, &present_reads);
                     }
                 } else {
                     to.cancel_active_end();
