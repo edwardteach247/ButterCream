@@ -63,6 +63,7 @@ mod refill;
 mod sparse;
 pub mod cardmem;
 pub mod cardmem_observed;
+mod movedoff;
 pub mod commit_pressure;
 pub mod gpu_details;
 mod copyheaps;

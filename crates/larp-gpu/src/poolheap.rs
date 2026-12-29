@@ -962,6 +962,329 @@ struct SendHeap(ID3D12Heap);
 // SAFETY: `ID3D12Heap` is free-threaded per D3D12 spec.
 unsafe impl Send for SendHeap {}
 
+/// Low-priority off-thread `ID3D12Heap` deallocator (`WL-A09`, `09-darner e2781bed`
+/// clean-room): serializes cold/normal heap COM releases off foreground/poolheap
+/// threads with `<= 2 ms` cooperative pauses so D3D12's kernel memory lock is
+/// yielded to frame/allocation threads. Bypasses immediately to synchronous drop
+/// whenever VRAM/commit is tight, during OOM reclaim (`trim_recycled_slabs_try`),
+/// or at shutdown so `NS3-9.4` retry-flush stays deterministic.
+mod heap_dropper {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex, Once};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::Graphics::Direct3D12::ID3D12Heap;
+
+    use super::SendHeap;
+
+    /// Queue depth beyond which cooperative pauses drop to `0` while VRAM is tight.
+    pub(super) const MANY_PENDING: usize = 32;
+    /// Upper bound on cooperative pause between sequential heap drops (`2 ms`).
+    pub(super) const COOP_PAUSE_MAX: Duration = Duration::from_millis(2);
+
+    /// Cooperative pause after dropping one heap so foreground driver calls can
+    /// enter the kernel memory lock between sequential deallocations.
+    #[inline]
+    pub(super) fn coop_pause(took: Duration, waiting: usize, tight: bool) -> Duration {
+        if waiting == 0 || (tight && waiting > MANY_PENDING) {
+            Duration::ZERO
+        } else {
+            took.min(COOP_PAUSE_MAX)
+        }
+    }
+
+    /// Returns `true` when heap drops must bypass the async worker and execute
+    /// synchronously on the caller (tight VRAM/commit, active OOM reclaim,
+    /// shutdown, or no live background worker).
+    #[inline]
+    pub(super) const fn should_drop_synchronously(
+        tight_vram: bool,
+        oom_reclaiming: bool,
+        shutting_down: bool,
+        worker_running: bool,
+    ) -> bool {
+        tight_vram || oom_reclaiming || shutting_down || !worker_running
+    }
+
+    struct QueueState<H> {
+        pending: VecDeque<H>,
+        worker_alive: bool,
+        closed: bool,
+    }
+
+    impl<H> QueueState<H> {
+        const fn new() -> Self {
+            Self {
+                pending: VecDeque::new(),
+                worker_alive: false,
+                closed: false,
+            }
+        }
+    }
+
+    pub(super) struct OomBypassGuard<'a>(&'a AtomicUsize);
+
+    impl Drop for OomBypassGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    pub(super) struct Dropper<H: Send + 'static> {
+        queue: Mutex<QueueState<H>>,
+        cv: Condvar,
+        shutting_down: AtomicBool,
+        oom_bypass: AtomicUsize,
+        worker: Mutex<Option<JoinHandle<()>>>,
+    }
+
+    impl<H: Send + 'static> Dropper<H> {
+        pub(super) const fn new() -> Self {
+            Self {
+                queue: Mutex::new(QueueState::new()),
+                cv: Condvar::new(),
+                shutting_down: AtomicBool::new(false),
+                oom_bypass: AtomicUsize::new(0),
+                worker: Mutex::new(None),
+            }
+        }
+
+        pub(super) fn enter_oom_bypass_for(&self) -> OomBypassGuard<'_> {
+            self.oom_bypass.fetch_add(1, Ordering::AcqRel);
+            OomBypassGuard(&self.oom_bypass)
+        }
+
+        pub(super) fn work_loop(&self, is_tight: impl Fn() -> bool) {
+            let mut q = self
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.worker_alive = true;
+            loop {
+                while let Some(one) = q.pending.pop_front() {
+                    let waiting = q.pending.len();
+                    drop(q);
+                    let began = Instant::now();
+                    drop(one);
+                    let pause = coop_pause(
+                        began.elapsed(),
+                        waiting,
+                        is_tight() || self.oom_bypass.load(Ordering::Acquire) > 0,
+                    );
+                    if !pause.is_zero() && !self.shutting_down.load(Ordering::Acquire) {
+                        std::thread::sleep(pause);
+                    }
+                    q = self
+                        .queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                if q.closed || self.shutting_down.load(Ordering::Acquire) {
+                    q.worker_alive = false;
+                    return;
+                }
+                q = self
+                    .cv
+                    .wait(q)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+
+        /// Enqueues `heaps` for off-thread drop, returning `true` if queued or
+        /// `false` if dropped synchronously (never holds `queue` across `Drop`).
+        pub(super) fn enqueue_or_drop(&self, heaps: Vec<H>, tight_vram: bool) -> bool {
+            if heaps.is_empty() {
+                return false;
+            }
+            let oom = self.oom_bypass.load(Ordering::Acquire) > 0;
+            let shutting = self.shutting_down.load(Ordering::Acquire);
+            if should_drop_synchronously(tight_vram, oom, shutting, true) {
+                drop(heaps);
+                return false;
+            }
+            let fallback = {
+                let mut q = self
+                    .queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if should_drop_synchronously(
+                    tight_vram,
+                    self.oom_bypass.load(Ordering::Acquire) > 0,
+                    q.closed || self.shutting_down.load(Ordering::Acquire),
+                    q.worker_alive,
+                ) {
+                    Some(heaps)
+                } else {
+                    q.pending.extend(heaps);
+                    self.cv.notify_one();
+                    None
+                }
+            };
+            if let Some(sync_heaps) = fallback {
+                drop(sync_heaps);
+                false
+            } else {
+                true
+            }
+        }
+
+        /// Non-blocking steal of queued heaps for immediate synchronous drop
+        /// outside locks during emergency OOM reclaim.
+        pub(super) fn drain_pending_try(&self) -> Vec<H> {
+            let Ok(mut q) = self.queue.try_lock() else {
+                return Vec::new();
+            };
+            q.pending.drain(..).collect()
+        }
+
+        pub(super) fn shutdown(&self) {
+            self.shutting_down.store(true, Ordering::Release);
+            let leftover: Vec<H> = {
+                let mut q = self
+                    .queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                q.closed = true;
+                let drained = q.pending.drain(..).collect();
+                self.cv.notify_all();
+                drained
+            };
+            drop(leftover);
+            if let Ok(mut w) = self.worker.try_lock()
+                && let Some(handle) = w.take()
+            {
+                let _ = handle.join();
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn is_worker_alive(&self) -> bool {
+            self.queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .worker_alive
+        }
+    }
+
+    static HEAP_DROPPER: Dropper<SendHeap> = Dropper::new();
+
+    #[inline]
+    fn is_vram_tight() -> bool {
+        let vram_tight = crate::cardmem::cached_figures()
+            .is_some_and(|f| f.budget != 0 && f.used >= f.target());
+        vram_tight
+            || crate::commit_pressure::current() >= crate::commit_pressure::CommitPressure::Tight
+    }
+
+    fn ensure_worker_started() -> bool {
+        if HEAP_DROPPER.shutting_down.load(Ordering::Acquire) {
+            return false;
+        }
+        static START: Once = Once::new();
+        START.call_once(|| {
+            {
+                let mut q = HEAP_DROPPER
+                    .queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if q.closed {
+                    return;
+                }
+                q.worker_alive = true;
+            }
+            match std::thread::Builder::new()
+                .name("larp-poolheap-drop".into())
+                .spawn(|| {
+                    #[cfg(windows)]
+                    // SAFETY: pseudo-handle for current thread; lowest priority yields to render/encode threads.
+                    unsafe {
+                        use windows::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST,
+                        };
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                    }
+                    HEAP_DROPPER.work_loop(is_vram_tight);
+                }) {
+                Ok(handle) => {
+                    *HEAP_DROPPER
+                        .worker
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
+                    unsafe extern "C" {
+                        fn atexit(func: extern "C" fn()) -> std::ffi::c_int;
+                    }
+                    extern "C" fn shutdown_heap_dropper_at_exit() {
+                        HEAP_DROPPER.shutdown();
+                    }
+                    // SAFETY: idempotent exit cleanup draining queued heaps and joining worker.
+                    unsafe {
+                        let _ = atexit(shutdown_heap_dropper_at_exit);
+                    }
+                }
+                Err(e) => {
+                    let mut q = HEAP_DROPPER
+                        .queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    q.worker_alive = false;
+                    tracing::warn!(
+                        error = %e,
+                        "alias pool: failed to spawn larp-poolheap-drop; dropping heaps synchronously"
+                    );
+                }
+            }
+        });
+        true
+    }
+
+    pub(super) fn enter_oom_bypass() -> OomBypassGuard<'static> {
+        HEAP_DROPPER.enter_oom_bypass_for()
+    }
+
+    pub(super) fn drain_pending_try() -> Vec<SendHeap> {
+        HEAP_DROPPER.drain_pending_try()
+    }
+
+    pub(super) fn drop_send_heaps(heaps: Vec<SendHeap>) {
+        if heaps.is_empty() {
+            return;
+        }
+        let tight = is_vram_tight();
+        let oom = HEAP_DROPPER.oom_bypass.load(Ordering::Acquire) > 0;
+        let shutting = HEAP_DROPPER.shutting_down.load(Ordering::Acquire);
+        if should_drop_synchronously(tight, oom, shutting, true) {
+            drop(heaps);
+            return;
+        }
+        if !ensure_worker_started() {
+            drop(heaps);
+            return;
+        }
+        let _ = HEAP_DROPPER.enqueue_or_drop(heaps, tight);
+    }
+
+    pub(super) fn drop_heaps(heaps: Vec<ID3D12Heap>) {
+        if heaps.is_empty() {
+            return;
+        }
+        drop_send_heaps(heaps.into_iter().map(SendHeap).collect());
+    }
+
+    /// Wrapper retired through `host::retire_as` so post-GPU-fence heap drops
+    /// serialize through `larp-poolheap-drop` (or bypass synchronously when tight).
+    pub(super) struct OffThreadHeaps(pub(super) Vec<ID3D12Heap>);
+    // SAFETY: `ID3D12Heap` is free-threaded per D3D12 spec.
+    unsafe impl Send for OffThreadHeaps {}
+
+    impl Drop for OffThreadHeaps {
+        fn drop(&mut self) {
+            drop_heaps(std::mem::take(&mut self.0));
+        }
+    }
+}
+
 static BOOT_SLABS: Mutex<Vec<SendHeap>> = Mutex::new(Vec::new());
 static BOOT_SLABS_RELEASED: AtomicBool = AtomicBool::new(false);
 /// Bounded cross-reset slab reuse pool (`(heap, stored_at_ms)`): holds retired
@@ -1059,7 +1382,7 @@ pub(crate) fn prewarm_slabs(device: &windows::Win32::Graphics::Direct3D12::ID3D1
             };
             crate::residency::set_heap(&dev.0, &h, crate::residency::Priority::Critical);
             if BOOT_SLABS_RELEASED.load(std::sync::atomic::Ordering::Acquire) {
-                drop(h);
+                heap_dropper::drop_heaps(vec![h]);
                 break;
             }
             BOOT_SLABS.lock().unwrap_or_else(|e| e.into_inner()).push(SendHeap(h));
@@ -1165,9 +1488,15 @@ pub(crate) fn trim_recycled_slabs_older_than(min_idle_ms: u64) -> u64 {
         // SAFETY: plain desc query on live owned heaps before drop.
         .map(|s| unsafe { s.0.GetDesc() }.SizeInBytes)
         .sum();
+    let dropped_slabs = dropped.len();
+    if min_idle_ms == 0 {
+        drop(dropped);
+    } else {
+        heap_dropper::drop_send_heaps(dropped);
+    }
     if bytes > 0 {
         tracing::info!(
-            slabs = dropped.len(),
+            slabs = dropped_slabs,
             mb = bytes >> 20,
             min_idle_ms,
             "alias pool: released idle recycled reset slabs"
@@ -1176,24 +1505,37 @@ pub(crate) fn trim_recycled_slabs_older_than(min_idle_ms: u64) -> u64 {
     bytes
 }
 
-/// Deadlock-safe urgent drain of all recycled alias-pool slabs (`try_lock` only).
+/// Deadlock-safe urgent drain of all recycled alias-pool slabs and any queued
+/// off-thread heap drops (`try_lock` only) so OOM retry-flush stays deterministic.
 pub(crate) fn trim_recycled_slabs_try() -> u64 {
-    let dropped: Vec<(SendHeap, u64)> = {
-        let Ok(mut g) = RECYCLED_SLABS.try_lock() else {
-            return 0;
-        };
-        std::mem::take(&mut *g)
+    let _oom_guard = heap_dropper::enter_oom_bypass();
+    let dropped: Vec<(SendHeap, u64)> = match RECYCLED_SLABS.try_lock() {
+        Ok(mut g) => std::mem::take(&mut *g),
+        Err(_) => Vec::new(),
     };
-    let bytes: u64 = dropped
+    let queued = heap_dropper::drain_pending_try();
+    let recycled_bytes: u64 = dropped
         .iter()
         // SAFETY: plain desc query on live owned heaps before drop.
         .map(|(s, _)| unsafe { s.0.GetDesc() }.SizeInBytes)
         .sum();
+    let queued_bytes: u64 = queued
+        .iter()
+        // SAFETY: plain desc query on live owned heaps before drop.
+        .map(|s| unsafe { s.0.GetDesc() }.SizeInBytes)
+        .sum();
+    let bytes = recycled_bytes.saturating_add(queued_bytes);
+    let recycled_slabs = dropped.len();
+    let queued_slabs = queued.len();
+    // Synchronous release strictly outside all locks before OOM allocation retry.
+    drop(dropped);
+    drop(queued);
     if bytes > 0 {
         tracing::info!(
-            slabs = dropped.len(),
+            slabs = recycled_slabs,
+            queued_slabs,
             mb = bytes >> 20,
-            "alias pool: urgent trim drained recycled reset slabs"
+            "alias pool: urgent trim drained recycled and queued slabs synchronously"
         );
     }
     bytes
@@ -1209,7 +1551,11 @@ unsafe impl Send for RecycledSlabs {}
 
 impl Drop for RecycledSlabs {
     fn drop(&mut self) {
-        if self.heaps.is_empty() || self.want_size == 0 {
+        if self.heaps.is_empty() {
+            return;
+        }
+        if self.want_size == 0 {
+            heap_dropper::drop_heaps(std::mem::take(&mut self.heaps));
             return;
         }
         let now = crate::host::now_ms();
@@ -1245,7 +1591,7 @@ impl Drop for RecycledSlabs {
             sample_miss = ?sample_miss,
             "alias pool: retired slab recycle outcome"
         );
-        drop(excess);
+        heap_dropper::drop_heaps(excess);
     }
 }
 
@@ -1270,6 +1616,7 @@ pub(crate) fn release_unused_boot_slabs() {
     };
     let released_slabs = unused.len();
     let released_mb = (released_slabs as u64 * slab_bytes()) >> 20;
+    heap_dropper::drop_send_heaps(unused);
     if released_slabs > 0 {
         tracing::info!(
             released_slabs,
@@ -1383,15 +1730,26 @@ const fn old_pool_on() -> bool {
     true
 }
 
-fn demote_heaps(heaps: &[ID3D12Heap]) {
+fn demote_heaps(heaps: Vec<ID3D12Heap>) {
     if heaps.is_empty() {
         return;
     }
     if let Some(host) = crate::host::host() {
-        for heap in heaps {
+        for heap in &heaps {
             crate::residency::set_heap_stale_minimum(&host.device, heap);
         }
     }
+    heap_dropper::drop_heaps(heaps);
+}
+
+fn drop_retired_layouts_and_heaps(retired: Vec<Layout>, mut failed_heaps: Vec<ID3D12Heap>) {
+    for layout in retired {
+        failed_heaps.extend(layout.heaps);
+        if let Some(twin) = layout.twin_heap.and_then(LazyTwin::take_ready) {
+            failed_heaps.push(twin);
+        }
+    }
+    heap_dropper::drop_heaps(failed_heaps);
 }
 
 /// Called by `regions::own` when the title releases an old alias-pool reservation.
@@ -1954,15 +2312,14 @@ pub(crate) fn twin_with_token(
             }
         };
         match step {
-            EnsureStep::Demote(heaps) => demote_heaps(&heaps),
+            EnsureStep::Demote(heaps) => demote_heaps(heaps),
             EnsureStep::Done(picked) => {
                 found = picked;
                 break;
             }
         }
     }
-    drop(failed_heaps);
-    drop(retired);
+    drop_retired_layouts_and_heaps(retired, failed_heaps);
     match found {
         Some((heap, offset, size, token)) => {
             record_last_placed(&heap, offset, size);
@@ -2139,7 +2496,7 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
             demote,
         )
     };
-    demote_heaps(&demote);
+    demote_heaps(demote);
     ended.into_iter().for_each(Ended::say);
     (!heaps.is_empty()).then_some(heaps)
 }
@@ -2167,7 +2524,7 @@ pub(crate) fn trim_layouts() {
         LAST_POOL_GEN.store(snap_gen, Relaxed);
         (ended, demote)
     };
-    demote_heaps(&demote);
+    demote_heaps(demote);
     ended.into_iter().for_each(Ended::say);
 }
 
@@ -2243,6 +2600,7 @@ impl Drop for Evicted {
             }
             Err(e) => tracing::warn!(error = %e, "alias pool: could not evict freed reservation heaps"),
         }
+        heap_dropper::drop_heaps(std::mem::take(&mut self.0));
     }
 }
 
@@ -2274,7 +2632,11 @@ impl Ended {
                     RecycledSlabs { heaps, want_size: sb, want_flags: nz },
                 );
             } else {
-                crate::host::retire_as(crate::host::Retiring::PlacedHeap, bytes, heaps);
+                crate::host::retire_as(
+                    crate::host::Retiring::PlacedHeap,
+                    bytes,
+                    heap_dropper::OffThreadHeaps(heaps),
+                );
             }
             "freed once in-flight lists land"
         } else if can_evict_replaced(evict_on(), self.left, self.live_tokens) {
@@ -2284,7 +2646,7 @@ impl Ended {
             "not freed, evicted once in-flight lists land"
         } else {
             COUNT[NOT_EVICTED].fetch_add(1, Relaxed);
-            drop(heaps);
+            heap_dropper::drop_heaps(heaps);
             if self.live_tokens > 0 {
                 "not freed, left unevicted (live host copies remain)"
             } else {
@@ -2549,15 +2911,14 @@ fn place_with_token(
             }
         };
         match step {
-            EnsureStep::Demote(heaps) => demote_heaps(&heaps),
+            EnsureStep::Demote(heaps) => demote_heaps(heaps),
             EnsureStep::Done(picked) => {
                 found = picked;
                 break;
             }
         }
     }
-    drop(failed_heaps);
-    drop(retired);
+    drop_retired_layouts_and_heaps(retired, failed_heaps);
     match found {
         Some((heap, offset, size, token)) => {
             record_last_placed(&heap, offset, size);
@@ -3038,6 +3399,15 @@ fn pack_offset(
     }
     debug_assert!(fits(at));
     at
+}
+
+/// Formats the pre-allocated/recycled slab layout log line with the active slab
+/// size in MiB (`BNT-094`, avoiding hardcoded `"128 MiB slabs"` when `64 MiB`).
+fn slab_layout_log_line(sb: u64) -> String {
+    format!(
+        "alias pool: satisfied layout with pre-allocated/recycled {} MiB slabs (V3-1.1.3)",
+        sb >> 20
+    )
 }
 
 /// The layout of reservation `range`, the pool's `placement`th, for
@@ -3553,9 +3923,11 @@ fn lay_out(
         tracing::info!(
             boot_hits,
             recycled_hits,
+            slab_mb = sb >> 20,
             total_slabs = heaps.len(),
             held_mb = held >> 20,
-            "alias pool: satisfied layout with pre-allocated/recycled 128 MiB slabs (V3-1.1.3)"
+            "{}",
+            slab_layout_log_line(sb)
         );
     }
     // Pack single-plane colour twins of depth+UAV pool members into a separate
@@ -4253,7 +4625,11 @@ pub(crate) mod shared_depth {
 
     fn retire_placed_heaps(heaps: Vec<(u64, ID3D12Heap)>) {
         for (bytes, heap) in heaps {
-            crate::host::retire_as(crate::host::Retiring::PlacedHeap, bytes, heap);
+            crate::host::retire_as(
+                crate::host::Retiring::PlacedHeap,
+                bytes,
+                heap_dropper::OffThreadHeaps(vec![heap]),
+            );
         }
     }
     // SAFETY: D3D12 heaps are free-threaded.
@@ -6296,5 +6672,135 @@ mod tests {
             StaleTouch::Restored(Some(Priority::Critical))
         );
         assert_eq!(touch_retry(BASE_OBJ + STALE_PICTURES, 1401), StaleTouch::Active);
+    }
+
+    #[test]
+    fn slab_layout_log_line_formats_actual_slab_mib() {
+        let s64 = super::slab_layout_log_line(64 << 20);
+        assert!(s64.contains("64 MiB slabs"), "{s64}");
+        assert!(!s64.contains("128 MiB slabs"), "{s64}");
+        let s128 = super::slab_layout_log_line(128 << 20);
+        assert!(s128.contains("128 MiB slabs"), "{s128}");
+        let s256 = super::slab_layout_log_line(256 << 20);
+        assert!(s256.contains("256 MiB slabs"), "{s256}");
+    }
+
+    #[test]
+    fn heap_dropper_offloads_on_worker_and_bypasses_sync_when_tight_oom_or_shutdown() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        use std::thread::ThreadId;
+        use std::time::Duration;
+
+        use super::heap_dropper::{
+            COOP_PAUSE_MAX, Dropper, MANY_PENDING, coop_pause, should_drop_synchronously,
+        };
+
+        // 1. Cooperative pause math & synchronous bypass truth table.
+        let ms = Duration::from_millis;
+        assert_eq!(coop_pause(ms(1), 0, false), Duration::ZERO);
+        assert_eq!(coop_pause(ms(1), 5, false), ms(1));
+        assert_eq!(coop_pause(ms(30), 500, false), COOP_PAUSE_MAX);
+        assert_eq!(coop_pause(ms(1), MANY_PENDING, true), ms(1));
+        assert_eq!(coop_pause(ms(1), MANY_PENDING + 1, true), Duration::ZERO);
+
+        assert!(!should_drop_synchronously(false, false, false, true));
+        assert!(should_drop_synchronously(true, false, false, true));
+        assert!(should_drop_synchronously(false, true, false, true));
+        assert!(should_drop_synchronously(false, false, true, true));
+        assert!(should_drop_synchronously(false, false, false, false));
+
+        struct DropProbe {
+            id: u32,
+            tx: Sender<(u32, ThreadId)>,
+            entered: Option<Sender<()>>,
+            gate: Option<Receiver<()>>,
+        }
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                if let Some(entered) = &self.entered {
+                    let _ = entered.send(());
+                }
+                if let Some(rx) = &self.gate {
+                    let _ = rx.recv();
+                }
+                let _ = self.tx.send((self.id, std::thread::current().id()));
+            }
+        }
+
+        let caller_tid = std::thread::current().id();
+        let dropper = Arc::new(Dropper::<DropProbe>::new());
+        let tight = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel();
+
+        // 2. Without a live worker, falls back synchronously on caller thread.
+        assert!(!dropper.enqueue_or_drop(
+            vec![DropProbe { id: 1, tx: tx.clone(), entered: None, gate: None }],
+            false,
+        ));
+        assert_eq!(rx.try_recv().unwrap(), (1, caller_tid));
+
+        // 3. Start worker thread and wait until alive.
+        let worker = {
+            let d = Arc::clone(&dropper);
+            let t = Arc::clone(&tight);
+            std::thread::spawn(move || d.work_loop(|| t.load(Ordering::Acquire)))
+        };
+        while !dropper.is_worker_alive() {
+            std::thread::yield_now();
+        }
+        let worker_tid = worker.thread().id();
+
+        // 4. Cold/normal drop routes asynchronously to worker thread without blocking caller.
+        let (entered_tx, entered_rx) = channel();
+        let (gate_tx, gate_rx) = channel();
+        assert!(dropper.enqueue_or_drop(
+            vec![
+                DropProbe { id: 2, tx: tx.clone(), entered: Some(entered_tx), gate: Some(gate_rx) },
+                DropProbe { id: 3, tx: tx.clone(), entered: None, gate: None },
+            ],
+            false,
+        ));
+        // Wait until worker has popped probe 2 and released the queue mutex before probing OOM drain.
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(rx.try_recv().is_err(), "worker blocked on probe 2; caller did not block");
+
+        // 5. Tight VRAM bypasses queue immediately and drops synchronously on caller thread.
+        assert!(!dropper.enqueue_or_drop(
+            vec![DropProbe { id: 4, tx: tx.clone(), entered: None, gate: None }],
+            true,
+        ));
+        assert_eq!(rx.try_recv().unwrap(), (4, caller_tid));
+
+        // 6. Active OOM bypass drops synchronously AND `drain_pending_try` deterministically
+        //    flushes probe 3 queued behind the in-flight probe 2 on the caller thread.
+        {
+            let _oom = dropper.enter_oom_bypass_for();
+            assert!(!dropper.enqueue_or_drop(
+                vec![DropProbe { id: 5, tx: tx.clone(), entered: None, gate: None }],
+                false,
+            ));
+            assert_eq!(rx.try_recv().unwrap(), (5, caller_tid));
+            let drained = dropper.drain_pending_try();
+            assert_eq!(drained.len(), 1);
+            drop(drained);
+            assert_eq!(rx.try_recv().unwrap(), (3, caller_tid));
+        }
+
+        // 7. Release probe 2 -> completes on worker thread, then shutdown cleanly.
+        gate_tx.send(()).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), (2, worker_tid));
+
+        dropper.shutdown();
+        worker.join().unwrap();
+        assert!(!dropper.is_worker_alive());
+
+        // 8. Post-shutdown drops always execute synchronously on caller thread.
+        assert!(!dropper.enqueue_or_drop(
+            vec![DropProbe { id: 6, tx, entered: None, gate: None }],
+            false,
+        ));
+        assert_eq!(rx.try_recv().unwrap(), (6, caller_tid));
     }
 }

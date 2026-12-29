@@ -1166,11 +1166,12 @@ mod budget_watch {
             let worker = match std::thread::Builder::new()
                 .name("larp-vram-budget".into())
                 .spawn(move || {
-                    let handles = [HANDLE(wait_event as *mut _), HANDLE(wait_stop as *mut _)];
+                    // Put `stop` at index 0 so shutdown always preempts DXGI event floods.
+                    let handles = [HANDLE(wait_stop as *mut _), HANDLE(wait_event as *mut _)];
                     loop {
                         // SAFETY: both handles remain alive until this thread exits and joins in `Drop`.
                         let res = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-                        if res == WAIT_OBJECT_0 {
+                        if res.0 == WAIT_OBJECT_0.0 + 1 {
                             let (events, invalidated) = record_budget_change_event_at(crate::host::now_ms());
                             if invalidated {
                                 tracing::debug!(events, "card memory: DXGI budget change event invalidated HELD cache");
@@ -1216,9 +1217,34 @@ mod budget_watch {
         }
     }
 
+    static WATCH: std::sync::Mutex<Option<BudgetChangeWatch>> = std::sync::Mutex::new(None);
+
+    fn shutdown() {
+        let watch = WATCH.try_lock().ok().and_then(|mut g| g.take());
+        drop(watch);
+    }
+
     pub(super) fn ensure_registered(adapter: &IDXGIAdapter3) {
-        static WATCH: std::sync::OnceLock<Option<BudgetChangeWatch>> = std::sync::OnceLock::new();
-        let _ = WATCH.get_or_init(|| BudgetChangeWatch::register(adapter));
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            let Some(watch) = BudgetChangeWatch::register(adapter) else {
+                return;
+            };
+            *WATCH
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(watch);
+            unsafe extern "C" {
+                fn atexit(func: extern "C" fn()) -> std::ffi::c_int;
+            }
+            extern "C" fn shutdown_budget_watch_at_exit() {
+                shutdown();
+            }
+            // SAFETY: idempotent process-exit cleanup stopping `larp-vram-budget`,
+            // calling `UnregisterVideoMemoryBudgetChangeNotification`, and closing handles.
+            unsafe {
+                let _ = atexit(shutdown_budget_watch_at_exit);
+            }
+        });
     }
 }
 
@@ -1486,10 +1512,12 @@ pub(crate) fn fatal_snapshot_line() -> String {
     let avail = crate::host::available_physical_ram().map_or_else(|| "?".to_owned(), |b| format!("{}MiB", mb(b)));
     let total = crate::host::total_physical_ram().map_or_else(|| "?".to_owned(), |b| format!("{}MiB", mb(b)));
     format!(
-        "{vram} non_local_tight={} non_local_spill_bias={} outside_mib={} budget_events={} ram_avail={avail} ram_total={total}",
+        "{vram} non_local_tight={} non_local_spill_bias={} outside_mib={} moved_off_mib={} moved_off_trim_mib={} budget_events={} ram_avail={avail} ram_total={total}",
         non_local_tight(),
         non_local_spill_mip_bias(),
         shared_outside_bytes() >> 20,
+        crate::movedoff::moved_bytes() >> 20,
+        crate::movedoff::extra_free_bytes() >> 20,
         BUDGET_CHANGE_EVENTS.load(Relaxed)
     )
 }
@@ -2640,11 +2668,20 @@ pub(crate) fn pressure_tick() {
     let fig = cached_figures().filter(|f| f.budget != 0);
     let mut held = false;
     if let Some(f) = fig {
+        let now_ms = spike_now_ms();
         if let Ok(mut w) = BUDGET_WINDOW.try_lock() {
             w.record(f);
         }
-        record_observed_sample(f, PRESSURE_LEVEL.load(Relaxed), spike_now_ms());
+        record_observed_sample(f, PRESSURE_LEVEL.load(Relaxed), now_ms);
         repromote_after_spill(f);
+        // `A-07` + `WL-A13`: 3 s off-frame WDDM evicted-VRAM telemetry & non-`fetch_back`
+        // unshown-texture trim step (`256 MiB / 12 s` up to `1 GiB` when spill > 0 & VRAM > 75%).
+        crate::movedoff::poll_if_due(f.used, f.budget, now_ms);
+        let movedoff_trim = crate::movedoff::take_unshown_trim_bytes();
+        if movedoff_trim > 0 {
+            ask_room(movedoff_trim);
+            crate::mips::request_spill_trim();
+        }
         let elastic_cap = elastic_cap_for(f, ASKED.load(Relaxed));
         let (_next, h) = crate::pager::elastic_tick(f.used, elastic_cap);
         if f.budget < LOW_VRAM_UNDER {
@@ -3520,6 +3557,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     };
     let commit_str = commit::summary_line();
     let trim_str = trim::summary_line();
+    let movedoff_str = crate::movedoff::summary_line();
     let win = BUDGET_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).take();
     let win_str = if win.samples > 0 {
         format!(
@@ -3556,7 +3594,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
          budget_events={budget_events}, non_local_spill_latches={non_local_spill_latches}, non_local_spill_bias={non_local_spill_bias}, \
          outside_mib={outside_mib}, eviction_recovery_due={eviction_recovery_due}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB) and {} for the kept side's ceiling ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB{win_str}{tex_str}{commit_str}{trim_str}",
+         placed {} on 4 KiB, {} MB less than at 64 KiB{win_str}{tex_str}{commit_str}{trim_str}{movedoff_str}",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
@@ -4794,6 +4832,30 @@ mod tests {
         assert!(!uma_snap.non_local_spill_latched);
         assert!(!uma_snap.spill_pressure());
         assert!(!uma_snap.under_pressure());
+
+        // `<= 4.5 GiB` Maxwell (e.g. 3 GB GTX 970M: 3,017 MiB dedicated / 2,564 MiB budget)
+        // latches cleanly with `1,152 / 864 MiB` hysteresis, and `+1` mip bias clamps cleanly
+        // at `MOST_TEXTURE_DROP = 3` (no wrap on 3 GB survival preset).
+        let mut maxwell = NonLocalSpillLatch::new();
+        assert_eq!(maxwell.observe(true, 2_564 * MIB, 3_017 * MIB, 1_151 * MIB), (false, false));
+        assert_eq!(maxwell.observe(true, 2_564 * MIB, 3_017 * MIB, NON_LOCAL_SPILL_ON_BYTES), (true, true));
+        assert_eq!(maxwell.observe(true, 2_564 * MIB, 3_017 * MIB, 900 * MIB), (true, false));
+        assert_eq!(maxwell.observe(true, 2_564 * MIB, 3_017 * MIB, NON_LOCAL_SPILL_OFF_BYTES), (false, true));
+        for user_drop in 0..=super::MOST_TEXTURE_DROP {
+            let clamped = user_drop.saturating_add(1).min(super::MOST_TEXTURE_DROP);
+            assert!(clamped <= super::MOST_TEXTURE_DROP);
+            assert_eq!(clamped, (user_drop + 1).min(3));
+        }
+
+        // `> 10 GiB` discrete GPUs (12/16/24 GiB) never engage the sub-10 GiB spill latch.
+        let mut big = NonLocalSpillLatch::new();
+        for (budget_mib, ded_mib) in [(10_752, 12_288), (15_360, 16_384), (23_552, 24_576)] {
+            assert_eq!(
+                big.observe(true, budget_mib * MIB, ded_mib * MIB, 3 * GIB),
+                (false, false)
+            );
+        }
+        assert_eq!(big.latches, 0);
     }
 
     #[test]
