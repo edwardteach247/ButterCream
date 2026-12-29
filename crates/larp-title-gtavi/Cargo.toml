@@ -1,0 +1,17 @@
+[package]
+name = "larp-title-gtavi"
+description = "Grand Theft Auto VI retail 1.0.2.1 Option B TitleProfile cartridge wrapping larp-titledb and larp-game."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+larp-game.workspace = true
+larp-pe.workspace = true
+larp-title-api = { path = "../larp-title-api" }
+larp-titledb.workspace = true
+
+[lints]
+workspace = true
