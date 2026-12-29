@@ -638,15 +638,36 @@ pub(super) fn flush_on_console_event() {
     }
 }
 
-/// Allow accepted commits a shared grace period across orderly exit paths.
+/// Waits up to `timeout` for all currently accepted save commits to finish
+/// without sealing admission (`WL-B14`, save-safe F10 restart helper).
+#[allow(dead_code)]
+pub(crate) fn wait_for_pending_saves(timeout: std::time::Duration) -> bool {
+    SAVES.flush(timeout)
+}
+
+/// Splits the 4.5 s total shutdown budget (staying cleanly inside `lifecycle`'s
+/// 5 s exit watchdog) so committed saves get up to 4.0 s priority and leftover
+/// `.trash-*` background reaping receives only the remaining budget (<= 1.0 s).
+fn shutdown_budgets(save_elapsed: std::time::Duration) -> (std::time::Duration, std::time::Duration) {
+    const TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_millis(4_500);
+    const SAVE_GRACE: std::time::Duration = std::time::Duration::from_millis(4_000);
+    const TRASH_CAP: std::time::Duration = std::time::Duration::from_millis(1_000);
+    let trash_grace = TOTAL_BUDGET.saturating_sub(save_elapsed).min(TRASH_CAP);
+    (SAVE_GRACE, trash_grace)
+}
+
+/// Allow accepted commits a shared grace period across orderly exit & F10
+/// restart paths (`WL-B14`), prioritizing user saves over `.trash-*` reaping.
 /// A stalled writer can leave a `.new` directory; the previous committed
 /// version stays readable until the atomic rename publishes its replacement.
 pub(crate) fn shutdown() {
-    const GRACE: std::time::Duration = std::time::Duration::from_secs(3);
-    if !SAVES.shutdown(GRACE) {
+    let (save_grace, _) = shutdown_budgets(std::time::Duration::ZERO);
+    let started = std::time::Instant::now();
+    if !SAVES.shutdown(save_grace) {
         tracing::warn!("game save: shutdown grace expired, pending updates may be lost");
     }
-    if !trash_queue().flush(GRACE) {
+    let (_, trash_grace) = shutdown_budgets(started.elapsed());
+    if !trash_grace.is_zero() && !trash_queue().flush(trash_grace) {
         tracing::warn!("game save: background trash drain timed out; leftover .trash-* dirs will be reaped on next launch");
     }
 }
@@ -2602,6 +2623,16 @@ mod migrate_tests {
         let v = current_named(&legacy_dir, "slot").unwrap().expect("pre-sentinel readable");
         assert_eq!(v.blobs, ["a"]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wlb14_shutdown_budgets_prioritize_saves_within_exit_watchdog() {
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(shutdown_budgets(ms(0)), (ms(4_000), ms(1_000)));
+        assert_eq!(shutdown_budgets(ms(3_500)), (ms(4_000), ms(1_000)));
+        assert_eq!(shutdown_budgets(ms(4_000)), (ms(4_000), ms(500)));
+        assert_eq!(shutdown_budgets(ms(4_600)), (ms(4_000), ms(0)));
+        assert!(wait_for_pending_saves(ms(10)));
     }
 }
 

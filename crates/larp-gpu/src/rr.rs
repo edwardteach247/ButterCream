@@ -945,6 +945,30 @@ fn specular_mv_allowed(format: i32) -> bool {
     matches!(format, 16 | 34)
 }
 
+/// Float DXGI formats accepted as Ray Reconstruction specular hit-distance
+/// inputs (`WL-B05`, `[CLEAN-ROOM]`): `R32G32B32A32_FLOAT` (`2`),
+/// `R16G16B16A16_FLOAT` (`10`), `R32G32_FLOAT` (`16`), `R11G11B10_FLOAT` (`26`),
+/// `R16G16_FLOAT` (`34`), `R32_FLOAT` (`41`), and `R16_FLOAT` (`54`).
+pub(crate) fn hit_distance_format_allowed(format: u32) -> bool {
+    matches!(format, 2 | 10 | 16 | 26 | 34 | 41 | 54)
+}
+
+/// Maps concrete float and matching `*_TYPELESS` hit-distance DXGI formats to
+/// their concrete float SRV format (`WL-B05`, `[CLEAN-ROOM]`).
+#[allow(dead_code)]
+pub(crate) fn hit_distance_float_view_format(format: u32) -> Option<u32> {
+    match format {
+        1 | 2 => Some(2),
+        9 | 10 => Some(10),
+        15 | 16 => Some(16),
+        26 => Some(26),
+        33 | 34 => Some(34),
+        39 | 41 => Some(41),
+        53 | 54 => Some(54),
+        _ => None,
+    }
+}
+
 fn stand_in_guides(now: u64, render: [u32; 2], limit: u64, view: Option<View>, why: &str) -> Option<Guides> {
     if !gbuffer::allow_stand_in(now, false, render, limit) {
         return fallback(why);
@@ -1070,7 +1094,7 @@ pub(crate) fn gather_with_depth(
         });
         if let Some(res) = hit_res
             && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
-            && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 34 | 41 | 54)
+            && hit_distance_format_allowed(unsafe { tex.GetDesc() }.Format.0 as u32)
         {
             hit_tex = Some(tex);
         }
@@ -1180,7 +1204,9 @@ pub(crate) fn gather_with_depth(
         .filter(|t| specular_mv_allowed(unsafe { t.GetDesc() }.Format.0));
     let hit = hit_tex.filter(|t| {
         let desc = unsafe { t.GetDesc() };
-        desc.Width >= u64::from(render[0]) && desc.Height >= render[1]
+        hit_distance_format_allowed(desc.Format.0 as u32)
+            && desc.Width >= u64::from(render[0])
+            && desc.Height >= render[1]
     });
     Some(Guides {
         albedo,
@@ -1233,6 +1259,22 @@ mod tests {
         assert_eq!(Backend::parse("wronggpu"), Some(Backend::WrongGpu));
         assert_eq!(Backend::parse("wg"), Some(Backend::WrongGpu));
         assert_eq!(Backend::parse("bogus"), None);
+    }
+
+    #[test]
+    fn hit_distance_accepts_float_formats_and_maps_typeless_views() {
+        for fmt in [2u32, 10, 16, 26, 34, 41, 54] {
+            assert!(hit_distance_format_allowed(fmt), "expected float format {fmt} allowed");
+            assert_eq!(hit_distance_float_view_format(fmt), Some(fmt));
+        }
+        for (typeless_fmt, concrete) in [(1u32, 2u32), (9, 10), (15, 16), (33, 34), (39, 41), (53, 54)] {
+            assert!(!hit_distance_format_allowed(typeless_fmt), "typeless {typeless_fmt} requires view cast");
+            assert_eq!(hit_distance_float_view_format(typeless_fmt), Some(concrete));
+        }
+        for bad in [0u32, 28, 29, 42, 45, 61, 87, 98] {
+            assert!(!hit_distance_format_allowed(bad), "non-float format {bad} must be rejected");
+            assert_eq!(hit_distance_float_view_format(bad), None);
+        }
     }
 
     #[test]

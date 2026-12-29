@@ -34,7 +34,31 @@ pub(crate) const PENDING_RESULTS: HRESULT = 0x8AC8_1001_u32 as i32;
 const INVALID_COMMAND: HRESULT = 0x8AC8_1002_u32 as i32;
 const INVALID_STREAM: HRESULT = 0x8AC8_1003_u32 as i32;
 const ALREADY_ACTIVE: HRESULT = 0x8AC8_1005_u32 as i32;
+#[allow(dead_code)]
 const BAD_PACKET: HRESULT = 0x8AC8_1008_u32 as i32;
+
+/// Stage 0 counter: corrupt/bad Opus packets isolated per-voice (`WL-B14`, `[CLEAN-ROOM]`).
+static OPUS_VOICE_ISOLATED_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+fn note_isolated_opus_error(stream: u32, why: &str) {
+    let n = OPUS_VOICE_ISOLATED_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::warn!(
+            stream,
+            isolated_errors = n,
+            error = why,
+            "audio decoder: isolated corrupt Opus packet on single voice (decoder reset + silence; sibling voices unaffected)"
+        );
+    }
+}
+
+fn sanitize_pcm_slice(samples: &mut [f32]) {
+    for s in samples {
+        if !s.is_finite() {
+            *s = 0.0;
+        }
+    }
+}
 
 /// Processing kinds (`XApuProcessType`).
 const DECODE_OPUS: u32 = 1;
@@ -1044,15 +1068,28 @@ impl Stream {
                 if self.pcm.len() < need {
                     self.pcm.resize(need, 0.0);
                 }
-                let Ok(decoded) = decoder.decode(bytes, MAX_FRAMES, &mut self.pcm[..need]) else {
-                    result.error = BAD_PACKET;
-                    return;
+                let count = match decoder.decode(bytes, MAX_FRAMES, &mut self.pcm[..need]) {
+                    Ok(decoded) => {
+                        let first = (command.first_frame as usize).min(decoded);
+                        let count = (decoded - first).min(command.frame_count as usize);
+                        let slice = &mut self.pcm[first * channels..(first + count) * channels];
+                        sanitize_pcm_slice(slice);
+                        converter.input.extend_from_slice(slice);
+                        count
+                    }
+                    Err(why) => {
+                        // `WL-B14` (`[CLEAN-ROOM]`): isolate corrupt Opus packets to this single voice:
+                        // reset only this voice's decoder and feed clean silence so neither future packets
+                        // on this voice nor sibling voices on the shared APU connection are disrupted.
+                        decoder.reset_state();
+                        note_isolated_opus_error(command.id.stream, &why);
+                        let silent = (command.frame_count as usize).min(MAX_FRAMES);
+                        converter
+                            .input
+                            .resize(converter.input.len() + silent * channels, 0.0);
+                        silent
+                    }
                 };
-                let first = (command.first_frame as usize).min(decoded);
-                let count = (decoded - first).min(command.frame_count as usize);
-                converter
-                    .input
-                    .extend_from_slice(&self.pcm[first * channels..(first + count) * channels]);
                 count
             }
             None => {
@@ -1932,8 +1969,22 @@ fn process(decoder: &mut Decoder, pcm: &mut Vec<f32>, options: u32, command: &Pr
     }
     let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm[..need]) {
         Ok(n) => n,
-        Err(_) => {
-            result.error = BAD_PACKET;
+        Err(why) => {
+            // `WL-B14` (`[CLEAN-ROOM]`): isolate corrupt Opus packets to this single voice
+            // (reset decoder state + output zeroed silence with `S_OK`).
+            decoder.reset_state();
+            note_isolated_opus_error(command.id.stream, &why);
+            let frames = (command.frame_count as usize)
+                .min(MAX_FRAMES)
+                .min(output_length as usize / (4 * channels));
+            let bytes = frames * channels * 4;
+            if bytes > 0 {
+                // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes.
+                unsafe { std::ptr::write_bytes(output, 0, bytes) };
+            }
+            result.frames = frames as u32;
+            result.output_length = bytes as u32;
+            result.error = S_OK;
             return;
         }
     };
@@ -1941,7 +1992,8 @@ fn process(decoder: &mut Decoder, pcm: &mut Vec<f32>, options: u32, command: &Pr
     let frames = (decoded - first)
         .min(command.frame_count as usize)
         .min(output_length as usize / (4 * channels));
-    let kept = &pcm[first * channels..(first + frames) * channels];
+    let kept = &mut pcm[first * channels..(first + frames) * channels];
+    sanitize_pcm_slice(kept);
     let bytes = frames * channels * 4;
     if bytes > 0 {
         // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes;
@@ -2654,6 +2706,74 @@ mod tests {
         assert_eq!(apu_worker_count(true, 8), 1);
         assert_eq!(apu_worker_count(true, 16), 1);
         assert_eq!(apu_worker_count(true, 20), 2);
+    }
+
+    #[test]
+    fn wlb14_corrupt_opus_packet_isolates_to_single_voice_and_recovers() {
+        let mut encoder = OpusEncoder::new(48_000, 1, Application::Audio).unwrap();
+        let tone: Vec<f32> = (0..960)
+            .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+            .collect();
+        let mut good_packet = vec![0u8; 4000];
+        let good_len = encoder.encode(&tone, 960, &mut good_packet).unwrap();
+        good_packet.truncate(good_len);
+
+        let (handle, base) = connect(DECODE_OPUS, 0, 0);
+        for stream in [0u32, 1u32] {
+            let act = activate(stream, 1, 1.0);
+            assert_eq!(run(handle, (&raw const act).cast()).error, S_OK);
+        }
+
+        // Feed an invalid/corrupt Opus packet to stream 0 (bad TOC / truncated frame).
+        let bad_in = base;
+        let out0 = unsafe { base.add(4096) };
+        let good_in = unsafe { base.add(16384) };
+        let out1 = unsafe { base.add(20480) };
+        unsafe {
+            // 0xFF with length 1 is an invalid multi-frame Opus packet.
+            *bad_in = 0xFF;
+            std::ptr::write_bytes(out0, 0x55, 960 * 4);
+            std::ptr::copy_nonoverlapping(good_packet.as_ptr(), good_in, good_packet.len());
+        }
+        let bad_cmd = Process {
+            id: id(PROCESS, 0),
+            pitch_ramp: 0.0,
+            target_pitch: 1.0,
+            first_frame: 0,
+            frame_count: 960,
+            input_length: 1,
+            input: bad_in,
+            output_length: (960 * 4) as u32,
+            output: out0,
+        };
+        let r_bad = run(handle, (&raw const bad_cmd).cast());
+        let r_bad_err = r_bad.error;
+        let r_bad_frames = r_bad.frames;
+        assert_eq!(r_bad_err, S_OK, "bad packet must isolate with S_OK silence");
+        assert_eq!(r_bad_frames, 960);
+        let silent = unsafe { std::slice::from_raw_parts(out0, 960 * 4) };
+        assert!(silent.iter().all(|&b| b == 0), "isolated bad packet must output silence");
+
+        // Both stream 0 (post-reset) and sibling stream 1 decode valid packets cleanly.
+        for (stream, dst) in [(1u32, out1), (0u32, out0)] {
+            let cmd = Process {
+                id: id(PROCESS, stream),
+                pitch_ramp: 0.0,
+                target_pitch: 1.0,
+                first_frame: 0,
+                frame_count: 960,
+                input_length: good_packet.len() as u32,
+                input: good_in,
+                output_length: (960 * 4) as u32,
+                output: dst,
+            };
+            let r = run(handle, (&raw const cmd).cast());
+            let r_err = r.error;
+            let r_frames = r.frames;
+            assert_eq!(r_err, S_OK);
+            assert_eq!(r_frames, 960);
+        }
+        assert_eq!(XApuDisconnect(handle), S_OK);
     }
 }
 

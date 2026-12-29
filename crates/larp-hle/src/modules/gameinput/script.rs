@@ -9,7 +9,8 @@
 //!
 //! ```text
 //! <when> <what>
-//! <when>: <seconds>s since the process started | f<frame> (frames begun)
+//! <when>: <seconds>s since the process started | w<seconds>s since the 3D world
+//!         first exceeded 2000 draws/frame (`WL-B17`) | f<frame> (frames begun)
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         down <button> | up <button>
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
@@ -48,10 +49,13 @@ const BUTTONS: [(&str, u32); 14] = [
 ];
 
 const PRESS: Duration = Duration::from_millis(150);
+/// Per-frame draw threshold anchoring `w<seconds>s` world-anchored steps (`WL-B17`, `[CLEAN-ROOM]`).
+const WORLD_DRAWS_PER_FRAME: u64 = 2000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum When {
     Seconds(Duration),
+    WorldSeconds(Duration),
     Frame(u64),
 }
 
@@ -91,22 +95,29 @@ impl fmt::Display for What {
     }
 }
 
+fn parse_duration_seconds(seconds: &str, word: &str) -> Result<Duration, String> {
+    seconds
+        .parse::<f64>()
+        .ok()
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .and_then(|s| Duration::try_from_secs_f64(s).ok())
+        .ok_or_else(|| format!("bad time `{word}`"))
+}
+
 fn when(word: &str) -> Result<When, String> {
     if let Some(frame) = word.strip_prefix('f') {
         frame
             .parse()
             .map(When::Frame)
             .map_err(|_| format!("bad frame `{word}`"))
+    } else if let Some(rest) = word.strip_prefix('w').and_then(|w| w.strip_suffix('s')) {
+        parse_duration_seconds(rest, word).map(When::WorldSeconds)
     } else if let Some(seconds) = word.strip_suffix('s') {
-        seconds
-            .parse::<f64>()
-            .ok()
-            .filter(|s| *s >= 0.0)
-            .and_then(|s| Duration::try_from_secs_f64(s).ok())
-            .map(When::Seconds)
-            .ok_or_else(|| format!("bad time `{word}`"))
+        parse_duration_seconds(seconds, word).map(When::Seconds)
     } else {
-        Err(format!("`{word}` is no time (`<seconds>s` or `f<frame>`)"))
+        Err(format!(
+            "`{word}` is no time (`<seconds>s`, `w<seconds>s`, or `f<frame>`)"
+        ))
     }
 }
 
@@ -153,7 +164,9 @@ fn what(words: &[&str]) -> Result<What, String> {
 }
 
 /// The steps of a script, or the first bad line (from 1) and what is wrong.
+/// Strips a leading UTF-8 BOM (`\u{feff}`) so Notepad-saved scripts parse cleanly (`WL-B14`).
 fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut steps = Vec::new();
     for (i, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default();
@@ -167,10 +180,45 @@ fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
     Ok(steps)
 }
 
+/// Latches the deterministic `w<seconds>s` anchor once live 3D rendering exceeds
+/// [`WORLD_DRAWS_PER_FRAME`] (`> 2000` draws/frame; `WL-B17`, `[CLEAN-ROOM]`).
+#[derive(Default)]
+struct WorldAnchor {
+    anchor: Option<Instant>,
+    last_frame: u64,
+    last_drawn: u64,
+}
+
+impl WorldAnchor {
+    fn observe(&mut self, frame: u64, drawn: u64, now: Instant) -> Option<Duration> {
+        if let Some(t0) = self.anchor {
+            return Some(now.saturating_duration_since(t0));
+        }
+        if frame > self.last_frame {
+            let df = frame - self.last_frame;
+            let dd = drawn.saturating_sub(self.last_drawn);
+            let triggered = self.last_frame > 0 && dd > df.saturating_mul(WORLD_DRAWS_PER_FRAME);
+            self.last_frame = frame;
+            self.last_drawn = drawn;
+            if triggered {
+                self.anchor = Some(now);
+                tracing::info!(
+                    frame,
+                    draws_per_frame = dd / df,
+                    "input script: world anchor latched (>2000 draws/frame, WL-B17)"
+                );
+                return Some(Duration::ZERO);
+            }
+        }
+        None
+    }
+}
+
 /// The host's input with the script's pad on host slot 0.
 struct Scripted {
     host: Box<dyn Source>,
     started: Instant,
+    world: WorldAnchor,
     /// Steps still to happen, in file order.
     pending: Vec<Step>,
     buttons: u32,
@@ -198,8 +246,10 @@ impl Scripted {
         }
         let elapsed = now.saturating_duration_since(self.started);
         let frame = larp_gpu::frame::current();
+        let world_elapsed = self.world.observe(frame, larp_gpu::frame::drawn_total(), now);
         let due = |s: &Step| match s.when {
             When::Seconds(at) => elapsed >= at,
+            When::WorldSeconds(at) => world_elapsed.is_some_and(|w| w >= at),
             When::Frame(at) => frame >= at,
         };
         let (due, left): (Vec<Step>, Vec<Step>) =
@@ -329,6 +379,7 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             Box::new(Scripted {
                 host,
                 started,
+                world: WorldAnchor::default(),
                 pending: steps,
                 buttons: 0,
                 releases: Vec::new(),
@@ -340,5 +391,44 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             tracing::warn!(path = %path.display(), line, "input script: refused, none is played: {e}");
             host
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wlb17_parses_world_anchored_steps_and_strips_utf8_bom() {
+        let script = "\u{feff}# Notepad UTF-8 BOM\nw0s press A\nw2.5s down X 250\n1.5s up X\nf120 trigger r 1\n";
+        assert!(parse(script).is_err(), "down takes no ms");
+        let valid = "\u{feff}w0s press A\nw2.5s down X\n1.5s up X\nf120 trigger r 1\n";
+        let steps = parse(valid).expect("valid BOM + world-anchored script");
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[0].when, When::WorldSeconds(Duration::ZERO));
+        assert_eq!(steps[1].when, When::WorldSeconds(Duration::from_millis(2500)));
+        assert_eq!(steps[2].when, When::Seconds(Duration::from_millis(1500)));
+        assert_eq!(steps[3].when, When::Frame(120));
+        assert!(when("w-1s").is_err());
+        assert!(when("wNaNs").is_err());
+        assert!(when("ws").is_err());
+        assert!(when("w10").is_err());
+    }
+
+    #[test]
+    fn wlb17_world_anchor_latches_strictly_above_2000_draws_per_frame() {
+        let mut wa = WorldAnchor::default();
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        // Initial baseline frame cannot trigger without a prior delta.
+        assert_eq!(wa.observe(1, 5000, t0), None);
+        // Exactly 2000 draws/frame does not trigger (threshold is strictly > 2000).
+        assert_eq!(wa.observe(2, 7000, t0 + ms(16)), None);
+        // Low-draw loading screen does not trigger.
+        assert_eq!(wa.observe(10, 8000, t0 + ms(150)), None);
+        // 2001 draws in 1 frame latches the world anchor cleanly.
+        assert_eq!(wa.observe(11, 10_001, t0 + ms(166)), Some(Duration::ZERO));
+        // Once latched, elapsed advances monotonically even if draws dip later.
+        assert_eq!(wa.observe(12, 10_050, t0 + ms(1_166)), Some(ms(1_000)));
     }
 }

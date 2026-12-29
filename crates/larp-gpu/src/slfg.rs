@@ -768,6 +768,13 @@ impl StallWindow {
         }
     }
 
+    /// `WL-A06` (`[CLEAN-ROOM]`): exclude unfocused (`!in_foreground`) frames from SL failure strikes.
+    fn record_if(&mut self, now: Instant, in_foreground: bool) {
+        if in_foreground {
+            self.record(now);
+        }
+    }
+
     fn tripped(&self) -> bool {
         self.0.len() >= Self::MAX_STALLS
             && self
@@ -796,7 +803,11 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
         return;
     }
     if text.contains(GPU_FENCE_TIMEOUT_LOG) {
-        STALLS.lock().unwrap_or_else(|e| e.into_inner()).record(Instant::now());
+        let in_foreground = process_has_foreground();
+        STALLS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_if(Instant::now(), in_foreground);
     }
     // Streamline's RSYNC log reports whether frames reach the display via Independent Flip (`45-larp-frontier ae94d13`).
     if let Some(iflip) = crate::overlay::perf::parse_streamline_iflip_line(&text) {
@@ -1424,6 +1435,23 @@ fn reset_input_off_trim() {
     }
 }
 
+/// Same-resolution upscaler-context / depth-MV format fingerprint (`WL-A06`, `[CLEAN-ROOM]`):
+/// detects same-res `dlss::begun()` / `forget_inputs()` generation bumps or depth/MV DXGI format
+/// changes so Streamline runs one clean `DLSSG_OFF` (`flags = 0`) + calm re-arm instead of
+/// feeding mismatched formats into a live DLSS-G context (which causes 2 s freezes / TDRs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InputSignature {
+    generation: u64,
+    depth_format: u32,
+    vectors_format: u32,
+}
+
+fn needs_clean_rearm(was_on: bool, prev: Option<InputSignature>, curr: InputSignature) -> bool {
+    was_on && prev.is_some_and(|p| p != curr)
+}
+
+static SLFG_FORMAT_REARMS: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Default)]
 struct State {
     /// Immediate focus pause with 2-frame foreground re-arm (`W18A-7 #3`).
@@ -1434,6 +1462,8 @@ struct State {
     fg_resources: bool,
     /// Continuous explicit-off timer trimming inactive Streamline copy sets (`W23C-4(c)`).
     input_off_trim: InputOffTrim,
+    /// Last tagged upscaler generation + depth/MV DXGI format signature (`WL-A06`).
+    last_input_sig: Option<InputSignature>,
     /// Frame generation on, and the frames generated to each it was asked.
     on: bool,
     generated: u32,
@@ -1503,13 +1533,14 @@ impl State {
     }
 }
 
-/// Counts presents where inputs were present and FG was wanted yet DLSS-G stayed off (`26-mandy 8c0474df7`).
-fn never_on(state: &mut State, wanted: u32, cycle: bool) -> bool {
+/// Counts foreground presents where inputs were present and FG was wanted yet DLSS-G stayed off
+/// (`26-mandy 8c0474df7`; `WL-A06`: excludes `!in_foreground` frames from SL failure strikes).
+fn never_on(state: &mut State, wanted: u32, cycle: bool, in_foreground: bool) -> bool {
     if state.on || wanted == 0 {
         state.off_presents = 0;
         return false;
     }
-    if !state.had_inputs || cycle {
+    if !in_foreground || !state.had_inputs || cycle {
         return false;
     }
     state.off_presents = state.off_presents.saturating_add(1);
@@ -1757,22 +1788,41 @@ pub(crate) fn tag_on_list(
     } else {
         crate::dlssfg::for_streamline(wanted != 0)
     };
-    let (previous_sizes, was_on) = {
+    let (previous_sizes, was_on, format_rearm) = {
         let now = Instant::now();
         let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let st = guard.get_or_insert_with(State::default);
         st.had_inputs = inputs.is_some();
         let prev = st.take_previous(now);
+        let mut format_rearm = false;
         if let Some(ref f) = inputs {
             st.previous_sizes = Some([f.render, f.vectors_size, size]);
+            let sig = InputSignature {
+                generation: f.generation,
+                depth_format: f.formats[0],
+                vectors_format: f.formats[1],
+            };
+            if needs_clean_rearm(st.on, st.last_input_sig, sig) {
+                st.rearm_pending = true;
+                st.settle.tagged_run = 0;
+                format_rearm = true;
+            }
+            st.last_input_sig = Some(sig);
         }
-        (prev, st.on)
+        (prev, st.on, format_rearm)
     };
+    if format_rearm {
+        let count = SLFG_FORMAT_REARMS.fetch_add(1, Relaxed) + 1;
+        tracing::info!(
+            slfg_format_rearms = count,
+            "Streamline: detected upscaler reset or depth/MV format change; forcing clean DLSSG_OFF + calm re-arm (WL-A06)"
+        );
+    }
     match inputs {
         Some(f) => {
             let mut constants = f.constants();
             let current_sizes = [f.render, f.vectors_size, size];
-            if previous_sizes != Some(current_sizes) {
+            if previous_sizes != Some(current_sizes) || format_rearm {
                 constants.reset = abi::TRUE;
             }
             // SAFETY: constants for this frame and viewport.
@@ -1937,7 +1987,7 @@ pub(crate) fn before_present(
         state.input_off_trim = InputOffTrim::default();
     }
     if !state.generated_once
-        && never_on(state, wanted, cycling)
+        && never_on(state, wanted, cycling, front && !state.unfocused)
         && give_up_allowed()
         && crate::dlssfg::takes_over()
     {
@@ -2144,6 +2194,9 @@ fn switch(
         state.last_format = format_u32;
         state.last_size = size;
         if !on {
+            if restart {
+                state.last_input_sig = None;
+            }
             FG_PER.store(1, Relaxed);
         }
     }
@@ -2249,6 +2302,7 @@ pub(crate) fn after_present(swap_chain: &IDXGISwapChain3) {
             {
                 should_give_up = true;
             } else if !s.generated_once
+                && foreground
                 && out_of_sight(s, shown, foreground, now)
                 && give_up_allowed()
                 && crate::dlssfg::takes_over()
@@ -2339,6 +2393,7 @@ pub mod notice {
     /// ButterCream UI tokens (`BRAND_AND_UI_STYLE_GUIDE.md`).
     pub const ACCENT_GOLD: u32 = 0xFFF4_C97A; // Whipped ButterCream Gold `#F4C97A`
     pub const ACCENT_ROSE: u32 = 0xFFF0_6E9C; // Berry Frosting Rose `#F06E9C`
+    pub const WARN_AMBER: u32 = 0xFFF5_B942;  // Caramel Warn `#F5B942`
     pub const TEXT_CREAM: u32 = 0xFFFF_F5E4;  // Vanilla Frosting `#FFF5E4`
     pub const BG_ESPRESSO: u32 = 0xE612_0E0C; // Espresso Dark `#120E0C`
     pub const BORDER_INK: u32 = 0xFF1A_110C;  // Deep Espresso Ink `#1A110C`
@@ -2572,6 +2627,7 @@ fn resizing_with(
     s.generated = 0;
     s.last_format = 0;
     s.last_size = [0, 0];
+    s.last_input_sig = None;
     fg_per.store(1, Relaxed);
     true
 }
@@ -2879,11 +2935,13 @@ mod slfg_stability_tests {
         assert!(accepted(abi::RESULT_WARN_OUT_OF_VRAM));
         assert!(!accepted(-1));
 
-        // Never-on & unfocused give-up (`26-mandy 8c0474df7`).
+        // Never-on & unfocused give-up (`26-mandy 8c0474df7`, `WL-A06` foreground exclusion).
         let mut u = State { had_inputs: true, ..State::default() };
-        assert!(!(0..NEVER_ON_AFTER - 1).any(|_| never_on(&mut u, 1, false)));
-        assert!(!never_on(&mut u, 1, true));
-        assert!(never_on(&mut u, 1, false));
+        assert!(!(0..NEVER_ON_AFTER * 2).any(|_| never_on(&mut u, 1, false, false)));
+        assert_eq!(u.off_presents, 0, "unfocused presents must not count toward SL failure strikes");
+        assert!(!(0..NEVER_ON_AFTER - 1).any(|_| never_on(&mut u, 1, false, true)));
+        assert!(!never_on(&mut u, 1, true, true));
+        assert!(never_on(&mut u, 1, false, true));
         assert!(!out_of_sight(&mut u, 1, false, t0));
         assert!(!out_of_sight(&mut u, 1, false, t0 + Duration::from_secs(29)));
         assert!(out_of_sight(&mut u, 1, false, t0 + Duration::from_secs(30)));
@@ -3140,5 +3198,32 @@ mod slfg_stability_tests {
         assert_eq!(options_buffers_for_switch(3, true), (3, true));
         assert_eq!(options_buffers_for_switch(2, true), (2, false));
         assert_eq!(options_buffers_for_switch(3, false), (3, false));
+    }
+
+    #[test]
+    fn wla06_same_res_context_or_format_change_forces_clean_rearm_and_ignores_unfocused_stalls() {
+        let base = InputSignature { generation: 1, depth_format: 40, vectors_format: 34 };
+        let same_res_new_gen = InputSignature { generation: 2, ..base };
+        let depth_fmt_changed = InputSignature { depth_format: 41, ..base };
+        let mv_fmt_changed = InputSignature { vectors_format: 16, ..base };
+
+        assert!(!needs_clean_rearm(true, None, base));
+        assert!(!needs_clean_rearm(true, Some(base), base));
+        assert!(!needs_clean_rearm(false, Some(base), same_res_new_gen));
+        assert!(needs_clean_rearm(true, Some(base), same_res_new_gen));
+        assert!(needs_clean_rearm(true, Some(base), depth_fmt_changed));
+        assert!(needs_clean_rearm(true, Some(base), mv_fmt_changed));
+
+        // Unfocused stalls never accumulate strikes in StallWindow.
+        let t0 = Instant::now();
+        let mut stalls = StallWindow::default();
+        for i in 0..10 {
+            stalls.record_if(t0 + Duration::from_secs(i * 2), false);
+        }
+        assert!(!stalls.tripped());
+        for i in 0..StallWindow::MAX_STALLS {
+            stalls.record_if(t0 + Duration::from_secs(30 + (i as u64) * 2), true);
+        }
+        assert!(stalls.tripped());
     }
 }

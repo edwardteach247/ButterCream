@@ -459,6 +459,205 @@ pub(crate) fn swap_chain_buffers(plain: u32) -> u32 {
     if skodar_asked() && crate::skodar::reflex_ready() { plain + 1 } else { plain }
 }
 
+/// Monotonic non-Streamline FG swap-chain back-buffer sizing (`WL-A18`, `65-sixmoon 24f7f1d`,
+/// `GPL-3.0-or-later`): scales `(generated + 3).clamp(3, 8)` so DWM-composed 4x/6x FG and
+/// XeSS-FG never stall the title behind a 2-buffer swap chain.
+#[allow(dead_code)]
+pub(crate) fn non_sl_fg_swapchain_buffers(generated: u32) -> u32 {
+    generated.saturating_add(3).clamp(3, 8)
+}
+
+/// Generated frames wanted per title frame from the next present on (`WL-A18`).
+#[allow(dead_code)]
+pub(crate) fn wanted_each() -> u32 {
+    wanted().1
+}
+
+/// Whether a transient pacer-guard pause should keep the live `Presenting`
+/// presenter (and its FFX/MVFG contexts) warm instead of tearing down and
+/// recreating on resume (`WL-A17`, `[CLEAN-ROOM]`).
+pub(crate) fn keep_presenter_alive_on_pacer_pause(generator: Generator) -> bool {
+    matches!(generator, Generator::Fsr | Generator::Ditto | Generator::Mvfg)
+}
+
+static PACER_GUARD_PAUSED: AtomicBool = AtomicBool::new(false);
+static FG_PACER_PAUSE_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// Sets or clears an external transient pacer-guard pause (`WL-A17`, `[CLEAN-ROOM]`).
+#[allow(dead_code)]
+pub(crate) fn set_pacer_guard_paused(paused: bool) {
+    PACER_GUARD_PAUSED.store(paused, Release);
+}
+
+fn pacer_guard_pauses_frame(generator: Generator, each: u32, cap_fps: f64, external_pause: bool) -> bool {
+    if !keep_presenter_alive_on_pacer_pause(generator) {
+        return false;
+    }
+    external_pause || (each > 0 && crate::slfg::vrr_safe_generated(each, cap_fps, 25.0) == 0)
+}
+
+/// Win11 24H2 `PowerRegisterForEffectivePowerModeNotifications` mains energy-saver
+/// throttle detector (`WL-A17`, `[CLEAN-ROOM]`), using Whipped ButterCream Caramel
+/// Warn (`#F5B942`) brand tokens.
+pub mod power_mode {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    /// Whipped ButterCream Caramel Warn (`#F5B942`).
+    pub const WARN_AMBER_ARGB: u32 = 0xFFF5_B942;
+    pub const WARN_AMBER_HEX: &str = "#F5B942";
+
+    const EFFECTIVE_POWER_MODE_V1: u32 = 1;
+    const EFFECTIVE_POWER_MODE_V2: u32 = 2;
+    const UNSET_MODE: i32 = -1;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum EffectivePowerMode {
+        BatterySaver = 0,
+        BetterBattery = 1,
+        Balanced = 2,
+        HighPerformance = 3,
+        MaxPerformance = 4,
+        GameMode = 5,
+        MixedReality = 6,
+    }
+
+    impl EffectivePowerMode {
+        pub fn from_raw(raw: i32) -> Option<Self> {
+            match raw {
+                0 => Some(Self::BatterySaver),
+                1 => Some(Self::BetterBattery),
+                2 => Some(Self::Balanced),
+                3 => Some(Self::HighPerformance),
+                4 => Some(Self::MaxPerformance),
+                5 => Some(Self::GameMode),
+                6 => Some(Self::MixedReality),
+                _ => None,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PowerThrottleNotice {
+        pub mode: EffectivePowerMode,
+        pub on_ac_mains: bool,
+        pub color_argb: u32,
+        pub color_hex: &'static str,
+        pub message: &'static str,
+    }
+
+    /// Evaluates whether the current Windows effective power mode throttles
+    /// clocks/pacing (especially Win11 24H2 Energy Saver while plugged into AC mains).
+    pub fn evaluate_power_throttle(
+        mode: EffectivePowerMode,
+        on_ac_mains: bool,
+    ) -> Option<PowerThrottleNotice> {
+        let message = match (mode, on_ac_mains) {
+            (EffectivePowerMode::BatterySaver, true) => {
+                "Windows Energy Saver is active on AC mains — CPU/GPU clocks may be throttled (Settings > System > Power)"
+            }
+            (EffectivePowerMode::BatterySaver, false) => {
+                "Windows Energy Saver is active on battery — CPU/GPU clocks and frame pacing may be throttled"
+            }
+            (EffectivePowerMode::BetterBattery, true) => {
+                "Windows Best Power Efficiency mode is active on AC mains — consider Balanced or Best Performance"
+            }
+            _ => return None,
+        };
+        Some(PowerThrottleNotice {
+            mode,
+            on_ac_mains,
+            color_argb: WARN_AMBER_ARGB,
+            color_hex: WARN_AMBER_HEX,
+            message,
+        })
+    }
+
+    static CURRENT_MODE: AtomicI32 = AtomicI32::new(UNSET_MODE);
+    struct RegHandle(#[allow(dead_code)] usize);
+    static REGISTRATION: OnceLock<Option<RegHandle>> = OnceLock::new();
+
+    fn ac_mains_online() -> bool {
+        use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+        let mut status = SYSTEM_POWER_STATUS::default();
+        // SAFETY: valid out pointer to POD `SYSTEM_POWER_STATUS`.
+        unsafe { GetSystemPowerStatus(&mut status) }.is_ok() && status.ACLineStatus == 1
+    }
+
+    unsafe extern "system" fn on_power_mode_changed(mode: i32, _context: *const c_void) {
+        let prev = CURRENT_MODE.swap(mode, Ordering::Release);
+        if prev != mode
+            && let Some(parsed) = EffectivePowerMode::from_raw(mode)
+            && let Some(notice) = evaluate_power_throttle(parsed, ac_mains_online())
+        {
+            tracing::warn!(
+                power_mode = ?notice.mode,
+                on_ac_mains = notice.on_ac_mains,
+                badge_color = notice.color_hex,
+                "{}",
+                notice.message
+            );
+        }
+    }
+
+    /// Registers once with `powrprof.dll!PowerRegisterForEffectivePowerModeNotifications`
+    /// (Win10 1809+ / Win11 24H2). Safe no-op on Wine or older Windows lacking the export.
+    pub fn init() {
+        let _ = REGISTRATION.get_or_init(|| {
+            use windows_sys::Win32::System::LibraryLoader::{
+                GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+            };
+            if crate::host::on_wine() {
+                return None;
+            }
+            type RegisterFn = unsafe extern "system" fn(
+                u32,
+                unsafe extern "system" fn(i32, *const c_void),
+                *const c_void,
+                *mut *mut c_void,
+            ) -> i32;
+            let dll: Vec<u16> = "powrprof.dll".encode_utf16().chain([0]).collect();
+            // SAFETY: pinned system DLL load from System32 for process lifetime.
+            let module = unsafe {
+                LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+            };
+            if module.is_null() {
+                return None;
+            }
+            // SAFETY: loaded module and NUL-terminated ASCII export name.
+            let proc = unsafe {
+                GetProcAddress(
+                    module,
+                    c"PowerRegisterForEffectivePowerModeNotifications"
+                        .as_ptr()
+                        .cast(),
+                )
+            }?;
+            // SAFETY: exact `powersetting.h` C ABI signature.
+            let register: RegisterFn = unsafe { std::mem::transmute(proc) };
+            let mut handle: *mut c_void = std::ptr::null_mut();
+            for version in [EFFECTIVE_POWER_MODE_V2, EFFECTIVE_POWER_MODE_V1] {
+                // SAFETY: static callback and valid out-handle; registration lives for process lifetime.
+                let hr = unsafe {
+                    register(version, on_power_mode_changed, std::ptr::null(), &mut handle)
+                };
+                if hr >= 0 && !handle.is_null() {
+                    return Some(RegHandle(handle as usize));
+                }
+            }
+            None
+        });
+    }
+
+    /// Returns the active `#F5B942` amber throttle warning if Windows is currently
+    /// running in Energy Saver / mains power-efficiency throttling mode.
+    pub fn current_warning() -> Option<PowerThrottleNotice> {
+        let mode = EffectivePowerMode::from_raw(CURRENT_MODE.load(Ordering::Acquire))?;
+        evaluate_power_throttle(mode, ac_mains_online())
+    }
+}
+
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
@@ -655,6 +854,7 @@ impl CameraCutTracker {
 /// runtime, once [`crate::ffx::prepare`] loaded it. The lines to print:
 /// each generator's answer, and what frame generation starts with.
 pub fn prepare() -> Vec<String> {
+    power_mode::init();
     let mut lines = Vec::new();
     for generator in Generator::ALL {
         let found = OFFERED[generator.index()]
@@ -1007,15 +1207,52 @@ struct Inputs {
 }
 
 /// Ownership lease keeping depth/motion-vector input copies alive on a host
-/// command list until execution retires (`48-amer b6fe0ca`).
+/// command list (and across XeFG `RV_UNTIL_NEXT_PRESENT`) until execution retires (`48-amer b6fe0ca`, `S-17`).
+#[derive(Clone)]
 pub(crate) struct CopyLease {
     _copies: Arc<InputCopies>,
 }
+
+impl CopyLease {
+    /// Returns the leased `[depth, motion_vectors]` resource pair (`S-17`).
+    #[allow(dead_code)]
+    pub(crate) fn resources(&self) -> [ID3D12Resource; 2] {
+        [self._copies.depth.clone(), self._copies.vectors.clone()]
+    }
+}
+
+/// 3-slot round-robin depth+MV input ring for Intel XeSS-FG `RV_UNTIL_NEXT_PRESENT`
+/// (`S-17`, `[CLEAN-ROOM]`): Frame N+1 writes slot k while Frame N is tagged for
+/// upcoming `Present()` and Frame N-1 finishes GPU readback.
+pub(crate) const XEFG_RING_SLOTS: usize = 3;
 
 const COPY_SETS: usize = 4;
 /// Upper bound for frame-generation input copy pairs when every pair is still
 /// held by in-flight submissions/presents (`LARP_FG_COPIES_FREE_ONLY`, `05-larp-dilih`).
 const COPY_SETS_MOST: usize = 6;
+
+fn desired_input_copy_slots(skodar: bool, sl_active: bool, beside: bool, xefg_active: bool) -> usize {
+    if skodar || sl_active || beside {
+        COPY_SETS
+    } else if xefg_active {
+        XEFG_RING_SLOTS
+    } else {
+        1
+    }
+}
+
+/// Drops cached depth+MV input ring slots cleanly before swap-chain `ResizeBuffers`
+/// (`S-17`, `[CLEAN-ROOM]`). Any in-flight GPU command list retains its own `Arc`
+/// lease until completion, so freeing pool references here is race-free.
+pub(crate) fn drop_input_copies_for_resize() {
+    let old = {
+        let mut copies = held(&COPIES);
+        copies.next = 0;
+        copies.generation = copies.generation.wrapping_add(1).max(1);
+        std::mem::take(&mut copies.sets)
+    };
+    drop(old);
+}
 
 struct CopySets {
     sets: Vec<Arc<InputCopies>>,
@@ -1163,15 +1400,16 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<(u64
         slot.generation = slot.generation.wrapping_add(1).max(1);
     }
     let generation = slot.generation;
-    // W8C-3: rotate `COPY_SETS` free-only input copies whenever async-compute FG
-    // (`GELLHORN_FG_BESIDE`) or XeFG is active so Frame N+1's
-    // graphics `CopyResource` never overwrites Frame N's depth/MVs mid-flight!
+    // W8C-3 / S-17: rotate free-only input copies (`COPY_SETS` for SL/Skodar/beside;
+    // 3-slot `XEFG_RING_SLOTS` ring whenever XeFG is active with `RV_UNTIL_NEXT_PRESENT`)
+    // so Frame N+1's graphics `CopyResource` never overwrites Frame N/N-1 mid-flight!
     let sl_active = crate::slfg::live() && (dlss_chosen() || crate::slfg::generating() != 0);
-    let want = if skodar_asked() || sl_active || crate::xefg::presents() || beside_on() {
-        COPY_SETS
-    } else {
-        1
-    };
+    let want = desired_input_copy_slots(
+        skodar_asked(),
+        sl_active,
+        beside_on(),
+        crate::xefg::on() || crate::xefg::presents(),
+    );
     let free_only_override = {
         static OVER: OnceLock<Option<bool>> = OnceLock::new();
         *OVER.get_or_init(|| parse_free_only_override(std::env::var("LARP_FG_COPIES_FREE_ONLY").ok().as_deref()))
@@ -4540,6 +4778,24 @@ pub(crate) fn present_with_descs(
     if plain || crate::overlay::menu_shown() {
         return aside(p, &STEPPED_ASIDE);
     }
+    // `WL-A17` (`[CLEAN-ROOM]`): keep FSR/Ditto/MVFG presenters (`PRESENTING`, FFX/MVFG
+    // contexts, pictures, and pacer thread) alive across transient pacer-guard pauses.
+    if pacer_guard_pauses_frame(
+        generator,
+        each,
+        crate::framecap::effective_cap_fps(),
+        PACER_GUARD_PAUSED.load(Acquire),
+    ) {
+        let kept = FG_PACER_PAUSE_KEPT.fetch_add(1, Relaxed) + 1;
+        if kept == 1 || kept.is_multiple_of(300) {
+            tracing::info!(
+                fg_pacer_pause_kept = kept,
+                generator = generator.name(),
+                "frame generation: kept presenter alive across transient pacer-guard pause (WL-A17)"
+            );
+        }
+        return aside(p, &STEPPED_ASIDE);
+    }
     let Some(inputs) = inputs else {
         let _ = idle(p, each, false, draws);
         return aside(p, &NO_INPUTS);
@@ -5654,6 +5910,7 @@ fn take_for_resize() -> Result<Option<Presenting>, ()> {
     match drained {
         Ok(p) => {
             DRAIN_PENDING.store(false, Release);
+            drop_input_copies_for_resize();
             Ok(p)
         }
         Err(()) => {
@@ -6219,6 +6476,10 @@ pub(crate) struct ForStreamline {
     pub vectors: ID3D12Resource,
     pub render: [u32; 2],
     pub vectors_size: [u32; 2],
+    /// Monotonic input-copy/upscaler-reset generation (`WL-A06`).
+    pub generation: u64,
+    /// `[depth_dxgi_format, motion_vectors_dxgi_format]` (`WL-A06`).
+    pub formats: [u32; 2],
     /// Whether the camera came from the title's viewport record (else a
     /// projection of the dispatch's planes and field of view, the camera's
     /// motion left to the motion vectors, as Darner does).
@@ -6383,6 +6644,8 @@ fn streamline_frame(inputs: Inputs) -> Option<ForStreamline> {
         vectors: inputs.copies.vectors.clone(),
         render: inputs.render,
         vectors_size: inputs.vectors_size,
+        generation: inputs.generation,
+        formats: [inputs.copies.made_for[0].2 as u32, inputs.copies.made_for[1].2 as u32],
         camera,
         view,
         earlier: earlier.unwrap_or(view),
@@ -7714,5 +7977,65 @@ mod mvfg_pressure_tests {
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )
         );
+    }
+
+    #[test]
+    fn s17_wla17_wla18_ring_buffers_power_throttle_and_pacer_pause() {
+        use super::{
+            COPY_SETS, XEFG_RING_SLOTS, desired_input_copy_slots,
+            keep_presenter_alive_on_pacer_pause, non_sl_fg_swapchain_buffers,
+            pacer_guard_pauses_frame, power_mode,
+        };
+
+        // `S-17`: 3-slot XeFG input ring when XeFG is active.
+        assert_eq!(XEFG_RING_SLOTS, 3);
+        assert_eq!(desired_input_copy_slots(false, false, false, false), 1);
+        assert_eq!(desired_input_copy_slots(false, false, false, true), 3);
+        assert_eq!(desired_input_copy_slots(false, true, false, false), COPY_SETS);
+        assert_eq!(desired_input_copy_slots(true, false, false, false), COPY_SETS);
+
+        // `WL-A18`: monotonic non-SL FG swap-chain buffers `(generated + 3).clamp(3, 8)`.
+        assert_eq!(non_sl_fg_swapchain_buffers(0), 3);
+        assert_eq!(non_sl_fg_swapchain_buffers(1), 4);
+        assert_eq!(non_sl_fg_swapchain_buffers(2), 5);
+        assert_eq!(non_sl_fg_swapchain_buffers(3), 6);
+        assert_eq!(non_sl_fg_swapchain_buffers(5), 8);
+        assert_eq!(non_sl_fg_swapchain_buffers(99), 8);
+        assert_eq!(non_sl_fg_swapchain_buffers(u32::MAX), 8);
+
+        // `WL-A17`: Win11 24H2 mains energy-saver throttle detector uses `#F5B942` amber token.
+        let mains_saver =
+            power_mode::evaluate_power_throttle(power_mode::EffectivePowerMode::BatterySaver, true)
+                .expect("mains BatterySaver must warn");
+        assert_eq!(mains_saver.color_argb, 0xFFF5_B942);
+        assert_eq!(mains_saver.color_hex, "#F5B942");
+        assert!(mains_saver.on_ac_mains);
+        assert!(
+            power_mode::evaluate_power_throttle(power_mode::EffectivePowerMode::BetterBattery, true)
+                .is_some()
+        );
+        assert!(
+            power_mode::evaluate_power_throttle(power_mode::EffectivePowerMode::BetterBattery, false)
+                .is_none()
+        );
+        assert!(
+            power_mode::evaluate_power_throttle(power_mode::EffectivePowerMode::Balanced, true)
+                .is_none()
+        );
+        assert!(
+            power_mode::evaluate_power_throttle(power_mode::EffectivePowerMode::GameMode, true)
+                .is_none()
+        );
+
+        // `WL-A17`: keep FSR/Ditto/MVFG presenters alive across transient pacer-guard pauses.
+        assert!(keep_presenter_alive_on_pacer_pause(Generator::Fsr));
+        assert!(keep_presenter_alive_on_pacer_pause(Generator::Ditto));
+        assert!(keep_presenter_alive_on_pacer_pause(Generator::Mvfg));
+        assert!(!keep_presenter_alive_on_pacer_pause(Generator::Dlss));
+        assert!(!keep_presenter_alive_on_pacer_pause(Generator::Skodar));
+        assert!(pacer_guard_pauses_frame(Generator::Fsr, 1, 144.0, true));
+        assert!(pacer_guard_pauses_frame(Generator::Mvfg, 1, 40.0, false));
+        assert!(!pacer_guard_pauses_frame(Generator::Fsr, 1, 60.0, false));
+        assert!(!pacer_guard_pauses_frame(Generator::Dlss, 1, 40.0, true));
     }
 }

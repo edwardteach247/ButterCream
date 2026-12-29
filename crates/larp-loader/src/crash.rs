@@ -66,6 +66,230 @@ pub fn describe_arena_with(describe: fn(usize) -> Option<String>) {
     let _ = ARENA_DESCRIBE.set(describe);
 }
 
+/// Optional callback returning the active PSO key/hash currently being compiled
+/// or bound on the faulting thread (`WL-B12`, `[CLEAN-ROOM]`; wire to
+/// `larp_gpu::pipeline::making_on_this_thread` via `lib.rs` re-export).
+static ACTIVE_PSO: std::sync::OnceLock<fn() -> Option<String>> = std::sync::OnceLock::new();
+
+/// Registers the active-PSO provider queried during CPU crash & panic reporting (`WL-B12`).
+#[allow(dead_code)]
+pub fn describe_active_pso_with(active: fn() -> Option<String>) {
+    let _ = ACTIVE_PSO.set(active);
+}
+
+fn active_pso_line_from(getter: Option<fn() -> Option<String>>) -> Option<String> {
+    let pso = getter?()?;
+    let trimmed = pso.trim();
+    (!trimmed.is_empty()).then(|| format!("  active PSO on faulting thread: {trimmed}"))
+}
+
+fn active_pso_line() -> Option<String> {
+    active_pso_line_from(ACTIVE_PSO.get().copied())
+}
+
+/// Parsed Windows System Event Log `Display` Event ID `4101` (GPU TDR recovery)
+/// record (`WL-B12`, `[CLEAN-ROOM]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Display4101Event {
+    time_utc: String,
+    driver: String,
+}
+
+fn xml_attr<'a>(xml: &'a str, tag: &str, attr: &str) -> Option<&'a str> {
+    let start = xml.find(tag)?;
+    let rest = &xml[start..];
+    let tag_end = rest.find('>')?;
+    let header = &rest[..tag_end];
+    for quote in ['\'', '"'] {
+        let needle = format!("{attr}={quote}");
+        if let Some(at) = header.find(&needle) {
+            let val = &header[at + needle.len()..];
+            if let Some(end) = val.find(quote) {
+                return Some(&val[..end]);
+            }
+        }
+    }
+    None
+}
+
+fn parse_display_4101_xml(xml: &str) -> Option<Display4101Event> {
+    let time_utc = xml_attr(xml, "<TimeCreated", "SystemTime")?.trim().to_owned();
+    if time_utc.is_empty() {
+        return None;
+    }
+    let mut driver = String::new();
+    let mut rest = xml;
+    while let Some(open) = rest.find("<Data") {
+        rest = &rest[open + 5..];
+        let Some(gt) = rest.find('>') else { break };
+        if rest[..gt].ends_with('/') {
+            rest = &rest[gt + 1..];
+            continue;
+        }
+        rest = &rest[gt + 1..];
+        let Some(close) = rest.find("</Data>") else { break };
+        let val = rest[..close].trim();
+        if !val.is_empty() {
+            driver = val.to_owned();
+            break;
+        }
+        rest = &rest[close + 7..];
+    }
+    if driver.is_empty() {
+        driver = "unknown".to_owned();
+    }
+    Some(Display4101Event { time_utc, driver })
+}
+
+fn format_display_4101_summary(events: &[Display4101Event], window_label: &str) -> Option<String> {
+    if events.is_empty() {
+        return None;
+    }
+    let latest = &events[0];
+    Some(format!(
+        "  Windows Event Log Display 4101 (GPU TDR): {} event(s) in the last {window_label}; latest driver={} at {}",
+        events.len(),
+        latest.driver,
+        latest.time_utc
+    ))
+}
+
+/// Queries the Windows `System` Event Log for recent `Display` Event ID `4101`
+/// GPU driver-reset (TDR) records via dynamically loaded `wevtapi.dll`
+/// (`WL-B12`, `[CLEAN-ROOM]`). Bounded timeout; clean empty `Vec` on Wine or
+/// restricted hosts.
+fn query_recent_display_4101(window_ms: u64, max_events: usize, timeout_ms: u32) -> Vec<Display4101Event> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    type EvtHandle = isize;
+    type EvtQueryFn = unsafe extern "system" fn(EvtHandle, *const u16, *const u16, u32) -> EvtHandle;
+    type EvtNextFn = unsafe extern "system" fn(EvtHandle, u32, *mut EvtHandle, u32, u32, *mut u32) -> i32;
+    type EvtRenderFn = unsafe extern "system" fn(EvtHandle, EvtHandle, u32, u32, *mut u16, *mut u32, *mut u32) -> i32;
+    type EvtCloseFn = unsafe extern "system" fn(EvtHandle) -> i32;
+
+    const EVT_QUERY_CHANNEL_PATH: u32 = 0x1;
+    const EVT_QUERY_REVERSE_DIRECTION: u32 = 0x200;
+    const EVT_RENDER_EVENT_XML: u32 = 1;
+
+    struct WevtApi {
+        query: EvtQueryFn,
+        next: EvtNextFn,
+        render: EvtRenderFn,
+        close: EvtCloseFn,
+    }
+    static API: std::sync::OnceLock<Option<WevtApi>> = std::sync::OnceLock::new();
+    let Some(api) = API.get_or_init(|| {
+        let dll: Vec<u16> = "wevtapi.dll".encode_utf16().chain([0]).collect();
+        // SAFETY: loads Windows Event Log system DLL from System32 for process lifetime.
+        let module = unsafe { LoadLibraryExW(dll.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if module.is_null() {
+            return None;
+        }
+        let get = |name: &std::ffi::CStr| {
+            // SAFETY: loaded module and NUL-terminated ASCII export name.
+            unsafe { GetProcAddress(module, name.as_ptr().cast()) }
+        };
+        // SAFETY: exact `winevt.h` C ABI signatures.
+        unsafe {
+            Some(WevtApi {
+                query: std::mem::transmute(get(c"EvtQuery")?),
+                next: std::mem::transmute(get(c"EvtNext")?),
+                render: std::mem::transmute(get(c"EvtRender")?),
+                close: std::mem::transmute(get(c"EvtClose")?),
+            })
+        }
+    }) else {
+        return Vec::new();
+    };
+
+    let channel: Vec<u16> = "System".encode_utf16().chain([0]).collect();
+    let xpath = format!(
+        "*[System[Provider[@Name='Display'] and EventID=4101 and TimeCreated[timediff(@SystemTime) <= {window_ms}]]]"
+    );
+    let query_w: Vec<u16> = xpath.encode_utf16().chain([0]).collect();
+    // SAFETY: NUL-terminated UTF-16 channel & XPath query strings.
+    let results = unsafe {
+        (api.query)(
+            0,
+            channel.as_ptr(),
+            query_w.as_ptr(),
+            EVT_QUERY_CHANNEL_PATH | EVT_QUERY_REVERSE_DIRECTION,
+        )
+    };
+    if results == 0 {
+        return Vec::new();
+    }
+    let want = max_events.clamp(1, 8);
+    let mut handles = [0isize; 8];
+    let mut returned = 0u32;
+    // SAFETY: live result handle and stack output buffer of `want <= 8` handles.
+    let ok = unsafe {
+        (api.next)(results, want as u32, handles.as_mut_ptr(), timeout_ms, 0, &mut returned)
+    };
+    let mut parsed = Vec::new();
+    if ok != 0 {
+        let mut xml_buf = vec![0u16; 4096];
+        for &event in handles.iter().take((returned as usize).min(want)) {
+            if event == 0 {
+                continue;
+            }
+            let mut used_bytes = 0u32;
+            let mut props = 0u32;
+            // SAFETY: live event handle and writable UTF-16 buffer whose byte capacity is passed.
+            let rendered = unsafe {
+                (api.render)(
+                    0,
+                    event,
+                    EVT_RENDER_EVENT_XML,
+                    (xml_buf.len() * 2) as u32,
+                    xml_buf.as_mut_ptr(),
+                    &mut used_bytes,
+                    &mut props,
+                )
+            };
+            if rendered != 0 {
+                let units = (used_bytes as usize / 2).min(xml_buf.len());
+                let trimmed = xml_buf[..units]
+                    .iter()
+                    .position(|&u| u == 0)
+                    .unwrap_or(units);
+                let xml = String::from_utf16_lossy(&xml_buf[..trimmed]);
+                if let Some(ev) = parse_display_4101_xml(&xml) {
+                    parsed.push(ev);
+                }
+            }
+            // SAFETY: closes the event handle returned by `EvtNext`.
+            unsafe { (api.close)(event) };
+        }
+    }
+    // SAFETY: closes the result set returned by `EvtQuery`.
+    unsafe { (api.close)(results) };
+    parsed
+}
+
+fn spawn_startup_display_4101_check() {
+    static CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if CHECKED.swap(true, Relaxed) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("larp-tdr-eventlog".into())
+        .spawn(|| {
+            const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+            let events = query_recent_display_4101(DAY_MS, 5, 500);
+            if let Some(summary) = format_display_4101_summary(&events, "24h") {
+                tracing::warn!(
+                    tdr_count_24h = events.len(),
+                    latest_driver = %events[0].driver,
+                    latest_time = %events[0].time_utc,
+                    "{}",
+                    summary.trim()
+                );
+            }
+        });
+}
+
 fn arena_dump_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("LARP_CRASH_ARENA_DUMP") {
@@ -122,8 +346,9 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             print(info);
+            let pso = active_pso_line().map_or_else(String::new, |l| format!("{l}\n"));
             append_to_log(&format!(
-                "larp: panic on thread {:?}: {info}\n{}",
+                "larp: panic on thread {:?}: {info}\n{pso}{}",
                 std::thread::current().name().unwrap_or("?"),
                 title_output()
             ));
@@ -132,10 +357,13 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 }
 
 /// Appends a failure that is not an exception (the host GPU's) to the crash
-/// log, with the title's last debug output, and prints it.
+/// log, with the title's last debug output, active PSO hash, and recent
+/// Windows Event Log `Display 4101` TDR records (`WL-B12`), and prints it.
 pub fn log_crash(text: &str) {
-    let text = format!("{text}
-{}", title_output());
+    let pso = active_pso_line().map_or_else(String::new, |l| format!("{l}\n"));
+    let tdr = format_display_4101_summary(&query_recent_display_4101(5 * 60 * 1000, 3, 250), "5m")
+        .map_or_else(String::new, |l| format!("{l}\n"));
+    let text = format!("{text}\n{pso}{tdr}{}", title_output());
     eprint!("{text}");
     append_to_log(&text);
 }
@@ -266,6 +494,7 @@ pub fn report_crashes() {
         AddVectoredExceptionHandler(0, Some(handler));
         SetUnhandledExceptionFilter(Some(filter));
     }
+    spawn_startup_display_4101_check();
     #[cfg(feature = "diagnostics")]
     crate::tls_watch::install();
 }
@@ -1367,6 +1596,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         "larp: {what} {:#010x} at {location}{detail}",
         code as u32,
     ));
+    if let Some(pso) = active_pso_line() {
+        line(pso);
+    }
     if let Some(why) = &watchdog {
         line(format!("  {why}"));
     }
@@ -2817,5 +3049,33 @@ mod pool_tests {
         assert!(line.contains("record 7"), "{line}");
         assert!(!line.contains("NIL"), "{line}");
         assert!(pool_line("B", "test", None).contains("not readable"));
+    }
+
+    #[test]
+    fn wlb12_display_4101_xml_parser_and_active_pso_line() {
+        let sample = "<Event><System><Provider Name='Display'/><EventID>4101</EventID>\
+            <TimeCreated SystemTime='2026-12-29T18:10:00.1234567Z'/></System>\
+            <EventData><Data>nvlddmkm</Data><Data></Data></EventData></Event>";
+        let ev = super::parse_display_4101_xml(sample).expect("must parse 4101 XML");
+        assert_eq!(ev.driver, "nvlddmkm");
+        assert_eq!(ev.time_utc, "2026-12-29T18:10:00.1234567Z");
+        let summary = super::format_display_4101_summary(&[ev], "24h").unwrap();
+        assert!(summary.contains("Display 4101"));
+        assert!(summary.contains("nvlddmkm"));
+        assert_eq!(super::format_display_4101_summary(&[], "24h"), None);
+        assert_eq!(super::parse_display_4101_xml("<Event/>"), None);
+
+        let self_closing = "<Event><System><TimeCreated SystemTime='2026-12-29T19:00:00Z'/></System>\
+            <EventData><Data Name='empty'/><Data>amdkmdag</Data></EventData></Event>";
+        let ev2 = super::parse_display_4101_xml(self_closing).expect("must skip self-closing Data");
+        assert_eq!(ev2.driver, "amdkmdag");
+
+        assert_eq!(super::active_pso_line_from(None), None);
+        assert_eq!(super::active_pso_line_from(Some(|| None)), None);
+        assert_eq!(super::active_pso_line_from(Some(|| Some("   ".into()))), None);
+        assert_eq!(
+            super::active_pso_line_from(Some(|| Some("ps_9a1b2c3d".into()))).as_deref(),
+            Some("  active PSO on faulting thread: ps_9a1b2c3d")
+        );
     }
 }

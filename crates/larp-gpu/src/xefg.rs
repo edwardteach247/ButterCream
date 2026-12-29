@@ -13,9 +13,12 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
     D3D12_RESOURCE_STATES, D3D12_VIEWPORT, ID3D12CommandQueue, ID3D12Device,
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4,
 };
@@ -35,6 +38,10 @@ const RES_HUDLESS_COLOR: u32 = 0;
 const RES_DEPTH: u32 = 1;
 const RES_MOTION_VECTOR: u32 = 2;
 const RES_BACK_BUFFER: u32 = 4;
+/// `XEFG_D3D12_RV_UNTIL_NEXT_PRESENT` (`S-17`, `[CLEAN-ROOM]`): depth & MV copies
+/// reside in our 3-slot input ring and stay valid through the upcoming `Present()`,
+/// eliminating Intel runtime's per-frame full-res synchronous copies.
+const RV_UNTIL_NEXT_PRESENT: u32 = 0;
 const RV_ONLY_NOW: u32 = 1;
 /// Auto UI composition mode (`51-larp-battlemage f49af38`).
 const UI_MODE_AUTO: u32 = 0;
@@ -320,6 +327,18 @@ pub(crate) fn reserves_latency() -> bool {
 /// True while Intel's proxy swap chain is presenting (including live bypass mode).
 pub(crate) fn presents() -> bool {
     STARTUP.load(Acquire) == Startup::Active as u8
+}
+
+/// Generated frames counted for swap-chain back-buffer sizing (`WL-A18`, `65-sixmoon d2537b1`,
+/// `GPL-3.0-or-later`): returns `1` once XeSS-FG is pending or active so the swap chain gets
+/// 4 buffers up front without recreating on F10 changes.
+#[allow(dead_code)]
+pub(crate) fn buffered_for() -> u32 {
+    buffered_for_in(startup())
+}
+
+fn buffered_for_in(state: Startup) -> u32 {
+    u32::from(matches!(state, Startup::Pending | Startup::Active))
 }
 
 /// A live XeSS swap chain with generation selected and not paused/auto-disabled, including
@@ -941,6 +960,16 @@ struct Running {
     guard: BlackScreenGuard,
     /// Timestamp of the last tagged present for `frame_render_time` when legacy markers drive `tag()`.
     last_present: Option<Instant>,
+    /// Retains the current and previous frame's `[ID3D12Resource; 2]` depth+MV copies
+    /// across `Present()` for `RV_UNTIL_NEXT_PRESENT` (`S-17`, `[CLEAN-ROOM]`).
+    held_inputs: [Option<crate::dlssfg::CopyLease>; 2],
+}
+
+fn rotate_held_inputs<T>(slots: &mut [Option<T>; 2], current: Option<T>) -> Option<T> {
+    let evicted = slots[1].take();
+    slots[1] = slots[0].take();
+    slots[0] = current;
+    evicted
 }
 
 /// Clean-room `W16A-8`: `xellSleep` defaults OFF (opt-in via `LARP_XELL_SLEEP=1`)
@@ -1070,15 +1099,24 @@ pub(crate) fn render_submit_start() {
     SUBMIT_SKIPS.fetch_add(1, Relaxed);
 }
 
-/// Advances the XeLL marker cycle past any in-flight pipelined simulation and pauses FG on resize.
+/// Advances the XeLL marker cycle past any in-flight pipelined simulation, drops
+/// retained depth+MV ring leases and cached bare target, and pauses FG on resize (`S-17`).
 pub(crate) fn before_resize() {
     let _presenter = presenter();
     let mut running = held();
-    let (Some(r), Some(api)) = (running.as_mut(), api()) else { return };
+    *DRAWN_BARE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let (Some(r), Some(api)) = (running.as_mut(), api()) else {
+        drop(running);
+        crate::dlssfg::drop_input_copies_for_resize();
+        return;
+    };
+    r.held_inputs = [None, None];
     r.cycle.reset_for_resize();
     NEXT_ID.store(r.cycle.next_unused_id(), Relaxed);
     crate::dlssfg::clear_xefg_camera_cache();
     set_enabled(api, r, false);
+    drop(running);
+    crate::dlssfg::drop_input_copies_for_resize();
 }
 
 fn activate<C, R>(
@@ -1250,8 +1288,123 @@ fn build(
         undrawn: UndrawnGuard::default(),
         guard: BlackScreenGuard::default(),
         last_present: None,
+        held_inputs: [None, None],
     };
     Ok((swap_chain, running, actual_mult))
+}
+
+/// Which HUD-less picture source a present supplies to Intel XeFG (`WL-A18`,
+/// `65-sixmoon c8bef5a`, `GPL-3.0-or-later`).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bare {
+    /// The title's picture copied directly as-is.
+    Picture,
+    /// `crate::hudless`'s pre-UI copy used directly as-is.
+    Copy,
+    /// Drawn through `planes::record` (look filter / exposure / scale) from the title's picture.
+    DrawnFromPicture,
+    /// Drawn through `planes::record` (look filter / exposure / scale) from `hudless`'s copy.
+    DrawnFromCopy,
+}
+
+/// Selects whether XeFG can tag the HUD-less picture directly or must render it
+/// through [`draw_bare`] (`whole`: back buffer is copied, not drawn through look
+/// filter/exposure/scale; `planes`: UI is on a separate plane; `copy`: pre-UI copy exists).
+#[allow(dead_code)]
+pub(crate) fn bare_from(whole: bool, planes: bool, copy: bool) -> Bare {
+    match (whole, copy && !planes) {
+        (true, true) => Bare::Copy,
+        (true, false) => Bare::Picture,
+        (false, true) => Bare::DrawnFromCopy,
+        (false, false) => Bare::DrawnFromPicture,
+    }
+}
+
+static DRAWN_BARE: Mutex<Option<([u32; 2], i32, ID3D12Resource)>> = Mutex::new(None);
+
+/// Renders a HUD-less source through `planes::record` (applying the look filter,
+/// exposure, and output scaling) into a cached target resting in
+/// [`crate::dlssfg::XEFG_INPUT_STATE`] (`WL-A18`, `65-sixmoon c8bef5a`,
+/// `GPL-3.0-or-later`, Enhanced Barriers). `ours`: `source` is `hudless`'s copy
+/// resting in `COPY_DEST`; otherwise the title's picture already in `PIXEL_SHADER_RESOURCE`.
+/// Returns `None` when letterbox/pillarbox bars exist beside the picture.
+#[allow(dead_code)]
+pub(crate) fn draw_bare(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    source: &ID3D12Resource,
+    ours: bool,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+) -> Option<ID3D12Resource> {
+    if crate::planes::aspect_viewport(size).is_some() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                "XeSS frame generation: window has aspect bars beside the picture; skipping look-filter bare draw (said once)"
+            );
+        }
+        return None;
+    }
+    let rest = crate::dlssfg::XEFG_INPUT_STATE;
+    // SAFETY: live source texture.
+    let src_desc = unsafe { source.GetDesc() };
+    let mut drawn = DRAWN_BARE.lock().unwrap_or_else(|e| e.into_inner());
+    if drawn.as_ref().is_none_or(|(s, f, _)| *s != size || *f != format.0) {
+        let mut desc = src_desc;
+        desc.Width = u64::from(size[0]);
+        desc.Height = size[1];
+        desc.Format = format;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        desc.Alignment = 0;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        *drawn = Some((size, format.0, crate::dlssfg::texture(&desc, rest)?));
+    }
+    let target = drawn.as_ref()?.2.clone();
+    drop(drawn);
+    let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    if ours {
+        crate::barriers::record_state_transitions(
+            list,
+            &[
+                (&target, rest, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                (source, D3D12_RESOURCE_STATE_COPY_DEST, read),
+            ],
+        );
+    } else {
+        crate::barriers::record_state_transitions(
+            list,
+            &[(&target, rest, D3D12_RESOURCE_STATE_RENDER_TARGET)],
+        );
+    }
+    let done = crate::planes::record(
+        host,
+        list,
+        &target,
+        size,
+        format,
+        source,
+        src_desc.Format,
+        false,
+        crate::planes::UiFlags::default(),
+    );
+    if ours {
+        crate::barriers::record_state_transitions(
+            list,
+            &[
+                (&target, D3D12_RESOURCE_STATE_RENDER_TARGET, rest),
+                (source, read, D3D12_RESOURCE_STATE_COPY_DEST),
+            ],
+        );
+    } else {
+        crate::barriers::record_state_transitions(
+            list,
+            &[(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, rest)],
+        );
+    }
+    done.then_some(target)
 }
 
 fn flat(m: [[f32; 4]; 4]) -> [f32; 16] {
@@ -1480,11 +1633,12 @@ pub(crate) fn tag(
         return None;
     }
     let tag_res = |kind: u32,
+                   validity: u32,
                    res: &ID3D12Resource,
                    (base, rect_size): ([u32; 2], [u32; 2]),
                    state: D3D12_RESOURCE_STATES| ResourceData {
         kind,
-        validity: RV_ONLY_NOW,
+        validity,
         base,
         size: rect_size,
         resource: res.as_raw(),
@@ -1519,21 +1673,28 @@ pub(crate) fn tag(
     let raw = list.as_raw();
     let bars = crate::planes::aspect_viewport(size);
     let picture = content_rect(bars, size);
-    // SAFETY: live XeFG context, open list, live resources held by caller via `CopyLease`.
+    // SAFETY: live XeFG context, open list, live resources held by caller via `CopyLease`
+    // and retained across `Present()` in `r.held_inputs` for `RV_UNTIL_NEXT_PRESENT` (`S-17`).
     // Note: `RES_DEPTH` MUST receive `input.render` (depth resolution), never `input.vectors_size`.
     let code = unsafe {
         let mut code = (api.tag_resource)(
             r.fg,
             raw,
             id,
-            &tag_res(RES_DEPTH, &input.depth, ([0, 0], input.render), rest),
+            &tag_res(RES_DEPTH, RV_UNTIL_NEXT_PRESENT, &input.depth, ([0, 0], input.render), rest),
         );
         if code == SUCCESS {
             code = (api.tag_resource)(
                 r.fg,
                 raw,
                 id,
-                &tag_res(RES_MOTION_VECTOR, &input.vectors, ([0, 0], input.vectors_size), rest),
+                &tag_res(
+                    RES_MOTION_VECTOR,
+                    RV_UNTIL_NEXT_PRESENT,
+                    &input.vectors,
+                    ([0, 0], input.vectors_size),
+                    rest,
+                ),
             );
         }
         if code == SUCCESS && r.ui_mode != UI_MODE_NONE {
@@ -1541,7 +1702,7 @@ pub(crate) fn tag(
                 r.fg,
                 raw,
                 id,
-                &tag_res(RES_HUDLESS_COLOR, hudless, picture, hudless_state),
+                &tag_res(RES_HUDLESS_COLOR, RV_ONLY_NOW, hudless, picture, hudless_state),
             );
         }
         if code == SUCCESS && bars.is_some() {
@@ -1549,7 +1710,7 @@ pub(crate) fn tag(
                 r.fg,
                 raw,
                 id,
-                &tag_res(RES_BACK_BUFFER, hudless, picture, hudless_state),
+                &tag_res(RES_BACK_BUFFER, RV_ONLY_NOW, hudless, picture, hudless_state),
             );
         }
         if code == SUCCESS {
@@ -1573,9 +1734,11 @@ pub(crate) fn tag(
                 "XeSS frame generation: auto-disabled after {BLACK_FAIL_STRIKES} consecutive tag failures; staying in bypass mode"
             );
         }
+        let _ = rotate_held_inputs(&mut r.held_inputs, None);
         set_enabled(api, r, false);
         return Some(input.lease);
     }
+    let _ = rotate_held_inputs(&mut r.held_inputs, Some(input.lease.clone()));
     r.tagged = true;
     COUNTS[TAGGED].fetch_add(1, Relaxed);
     set_enabled(api, r, true);
@@ -2106,5 +2269,32 @@ mod tests {
         assert!(present_outcome(true, -5, &ok).is_err());
         assert!(present_outcome(true, SUCCESS, &bad).is_err());
         assert_eq!(present_outcome(false, SUCCESS, &bad), Ok(1));
+    }
+
+    #[test]
+    fn s17_rv_until_next_present_retains_two_frames_and_wla18_bare_and_buffers_match() {
+        assert_eq!(RV_UNTIL_NEXT_PRESENT, 0);
+        assert_eq!(RV_ONLY_NOW, 1);
+
+        let mut held: [Option<u32>; 2] = [None, None];
+        assert_eq!(rotate_held_inputs(&mut held, Some(1)), None);
+        assert_eq!(held, [Some(1), None]);
+        assert_eq!(rotate_held_inputs(&mut held, Some(2)), None);
+        assert_eq!(held, [Some(2), Some(1)]);
+        assert_eq!(rotate_held_inputs(&mut held, Some(3)), Some(1));
+        assert_eq!(held, [Some(3), Some(2)]);
+        assert_eq!(rotate_held_inputs(&mut held, None), Some(2));
+        assert_eq!(held, [None, Some(3)]);
+
+        // `WL-A18` (`65-sixmoon d2537b1` / `c8bef5a`):
+        assert_eq!([Startup::Pending, Startup::Active].map(buffered_for_in), [1, 1]);
+        assert_eq!([Startup::Disabled, Startup::PlainFallback].map(buffered_for_in), [0, 0]);
+        assert_eq!(bare_from(false, false, true), Bare::DrawnFromCopy);
+        assert_eq!(bare_from(false, false, false), Bare::DrawnFromPicture);
+        assert_eq!(bare_from(false, true, true), Bare::DrawnFromPicture);
+        assert_eq!(
+            [bare_from(true, true, true), bare_from(true, false, true), bare_from(true, false, false)],
+            [Bare::Picture, Bare::Copy, Bare::Picture]
+        );
     }
 }

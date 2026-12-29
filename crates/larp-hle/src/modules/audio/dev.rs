@@ -67,6 +67,91 @@ const E_FAIL: i32 = 0x8000_4005_u32 as i32;
 const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: u32 = 0x8000_0000;
 const AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY: u32 = 0x0800_0000;
 
+// `WL-B08` (`[CLEAN-ROOM]`): Windows 5.1 rear channel mask remap (`ksmedia.h`).
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+const SPEAKER_BACK_LEFT: u32 = 0x0010;
+const SPEAKER_BACK_RIGHT: u32 = 0x0020;
+const SPEAKER_BACK_PAIR: u32 = SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
+const SPEAKER_SIDE_LEFT: u32 = 0x0200;
+const SPEAKER_SIDE_RIGHT: u32 = 0x0400;
+const SPEAKER_SIDE_PAIR: u32 = SPEAKER_SIDE_LEFT | SPEAKER_SIDE_RIGHT;
+
+/// Remaps 5.1 `SPEAKER_SIDE_*` (`0x600`) -> `SPEAKER_BACK_*` (`0x30`) when a
+/// 6-channel shared-mode Windows endpoint advertises a back-speaker 5.1 mix
+/// format (`0x3F`), preventing WASAPI's matrix mixer from folding rear audio
+/// into the front speakers (`WL-B08`, `[CLEAN-ROOM]`).
+fn remap_51_side_to_back(
+    req_channels: u16,
+    req_mask: u32,
+    mix_channels: u16,
+    mix_mask: u32,
+) -> Option<u32> {
+    if req_channels != 6 || mix_channels != 6 {
+        return None;
+    }
+    let req_has_side_only = (req_mask & SPEAKER_SIDE_PAIR) == SPEAKER_SIDE_PAIR
+        && (req_mask & SPEAKER_BACK_PAIR) == 0;
+    let mix_has_back_only = (mix_mask & SPEAKER_BACK_PAIR) == SPEAKER_BACK_PAIR
+        && (mix_mask & SPEAKER_SIDE_PAIR) == 0;
+    (req_has_side_only && mix_has_back_only)
+        .then_some((req_mask & !SPEAKER_SIDE_PAIR) | SPEAKER_BACK_PAIR)
+}
+
+/// Reads `(channels, channel_mask, total_bytes)` from a `WAVEFORMATEXTENSIBLE`
+/// pointer (`wFormatTag == 0xFFFE` and `cbSize >= 22`), if valid.
+///
+/// # Safety
+/// `ptr` must point to a readable `WAVEFORMATEX` header (and `18 + cbSize` bytes
+/// when `wFormatTag == 0xFFFE`).
+unsafe fn read_extensible_header(ptr: *const c_void) -> Option<(u16, u32, usize)> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: caller guarantees valid `WAVEFORMATEX` header (`>= 18` bytes).
+    unsafe {
+        let b = ptr.cast::<u8>();
+        let tag = b.cast::<u16>().read_unaligned();
+        let channels = b.add(2).cast::<u16>().read_unaligned();
+        let cb_size = b.add(16).cast::<u16>().read_unaligned();
+        if tag != WAVE_FORMAT_EXTENSIBLE || cb_size < 22 {
+            return None;
+        }
+        let mask = b.add(20).cast::<u32>().read_unaligned();
+        Some((channels, mask, 18usize.saturating_add(usize::from(cb_size))))
+    }
+}
+
+fn patch_extensible_mask(src: &[u8], new_mask: u32) -> Option<Vec<u8>> {
+    if src.len() < 40 {
+        return None;
+    }
+    let tag = u16::from_le_bytes([src[0], src[1]]);
+    let cb_size = u16::from_le_bytes([src[16], src[17]]);
+    if tag != WAVE_FORMAT_EXTENSIBLE || cb_size < 22 {
+        return None;
+    }
+    let mut copy = src.to_vec();
+    copy[20..24].copy_from_slice(&new_mask.to_le_bytes());
+    Some(copy)
+}
+
+#[cfg(windows)]
+fn co_task_mem_free(ptr: *const c_void) {
+    if ptr.is_null() {
+        return;
+    }
+    type CoFree = unsafe extern "system" fn(*const c_void);
+    static FREE: OnceLock<usize> = OnceLock::new();
+    let f = *FREE.get_or_init(|| ole(b"CoTaskMemFree\0"));
+    if f != 0 {
+        // SAFETY: valid `ole32!CoTaskMemFree` pointer freeing COM task memory.
+        unsafe { std::mem::transmute::<usize, CoFree>(f)(ptr) };
+    }
+}
+
+#[cfg(not(windows))]
+fn co_task_mem_free(_ptr: *const c_void) {}
+
 /// Opt-out switch `LARP_AUDIO_WASAPI_HOOK=0` (default ON for automatic WASAPI recovery).
 pub(super) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -304,13 +389,60 @@ unsafe extern "system" fn h_initialize(
     } else {
         duration
     };
-    // SAFETY: the title's arguments, the buffer duration perhaps longer.
-    let mut hr = unsafe { f(this, eff_mode, eff_flags, asked, period, format, session) };
+    // `WL-B08` (`[CLEAN-ROOM]`): remap 5.1 `SPEAKER_SIDE_*` -> `SPEAKER_BACK_*` on a
+    // local format copy when the shared-mode endpoint exposes a 5.1 back-speaker mask.
+    let mut patched_format: Option<(Vec<u8>, u32, u32)> = None;
+    if shared
+        && let Some((req_ch, req_mask, total_bytes)) = unsafe { read_extensible_header(format) }
+        && req_ch == 6
+        && (req_mask & SPEAKER_SIDE_PAIR) == SPEAKER_SIDE_PAIR
+        && (req_mask & SPEAKER_BACK_PAIR) == 0
+    {
+        let mut mix: *mut c_void = std::ptr::null_mut();
+        // SAFETY: unhooked `IAudioClient::GetMixFormat` on live COM object.
+        let mix_hr = unsafe {
+            std::mem::transmute::<usize, MixFormatFn>(method(this, GET_MIX_FORMAT))(this, &mut mix)
+        };
+        if mix_hr >= 0 && !mix.is_null() {
+            if let Some((mix_ch, mix_mask, _)) = unsafe { read_extensible_header(mix) }
+                && let Some(new_mask) = remap_51_side_to_back(req_ch, req_mask, mix_ch, mix_mask)
+            {
+                // SAFETY: `read_extensible_header` verified `format` holds `total_bytes` bytes.
+                let src = unsafe { std::slice::from_raw_parts(format.cast::<u8>(), total_bytes) };
+                if let Some(copy) = patch_extensible_mask(src, new_mask) {
+                    patched_format = Some((copy, req_mask, new_mask));
+                }
+            }
+            co_task_mem_free(mix);
+        }
+    }
+    let eff_format = patched_format
+        .as_ref()
+        .map_or(format, |(buf, _, _)| buf.as_ptr().cast::<c_void>());
+    // SAFETY: the title's arguments (or local remapped 5.1 copy), duration perhaps longer.
+    let mut hr = unsafe { f(this, eff_mode, eff_flags, asked, period, eff_format, session) };
     let mut refused = false;
     if hr < 0 && asked != duration {
         // SAFETY: fallback to the title's original requested duration.
-        hr = unsafe { f(this, eff_mode, eff_flags, duration, period, format, session) };
+        hr = unsafe { f(this, eff_mode, eff_flags, duration, period, eff_format, session) };
         refused = true;
+    }
+    if hr < 0 && patched_format.is_some() {
+        // SAFETY: fallback to the title's unmodified format if WASAPI refused the remapped mask.
+        hr = unsafe { f(this, eff_mode, eff_flags, duration, period, format, session) };
+        patched_format = None;
+    }
+    if hr >= 0
+        && let Some((_, old_mask, new_mask)) = patched_format.as_ref()
+    {
+        static SAID_51: AtomicU32 = AtomicU32::new(0);
+        if SAID_51.fetch_add(1, Relaxed) < 4 {
+            tracing::info!(
+                old_mask = format_args!("{old_mask:#x}"),
+                new_mask = format_args!("{new_mask:#x}"),
+                "audio device: remapped 5.1 SPEAKER_SIDE_* -> SPEAKER_BACK_* to match Windows 5.1 back-speaker endpoint (WL-B08)"
+            );
+        }
     }
     // Auto-recover shared-mode unsupported format via WASAPI AUTOCONVERTPCM.
     if hr == AUDCLNT_E_UNSUPPORTED_FORMAT
@@ -658,4 +790,33 @@ fn probe() -> Result<bool, String> {
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wlb08_remaps_51_side_speakers_to_back_speakers_without_mutating_source() {
+        const SIDE_51: u32 = 0x060F; // FL|FR|FC|LFE|SIDE_L|SIDE_R
+        const BACK_51: u32 = 0x003F; // FL|FR|FC|LFE|BACK_L|BACK_R
+        const SURROUND_71: u32 = 0x063F;
+
+        assert_eq!(remap_51_side_to_back(6, SIDE_51, 6, BACK_51), Some(BACK_51));
+        assert_eq!(remap_51_side_to_back(6, SIDE_51, 6, SIDE_51), None);
+        assert_eq!(remap_51_side_to_back(6, BACK_51, 6, BACK_51), None);
+        assert_eq!(remap_51_side_to_back(8, SURROUND_71, 8, SURROUND_71), None);
+        assert_eq!(remap_51_side_to_back(2, 0x3, 6, BACK_51), None);
+        assert_eq!(remap_51_side_to_back(6, SIDE_51, 2, 0x3), None);
+
+        let mut wf = [0u8; 40];
+        wf[0..2].copy_from_slice(&WAVE_FORMAT_EXTENSIBLE.to_le_bytes());
+        wf[2..4].copy_from_slice(&6u16.to_le_bytes());
+        wf[16..18].copy_from_slice(&22u16.to_le_bytes());
+        wf[20..24].copy_from_slice(&SIDE_51.to_le_bytes());
+        let patched = patch_extensible_mask(&wf, BACK_51).expect("valid extensible format");
+        assert_eq!(u32::from_le_bytes(wf[20..24].try_into().unwrap()), SIDE_51, "source untouched");
+        assert_eq!(u32::from_le_bytes(patched[20..24].try_into().unwrap()), BACK_51);
+        assert_eq!(patch_extensible_mask(&wf[..18], BACK_51), None);
+    }
 }

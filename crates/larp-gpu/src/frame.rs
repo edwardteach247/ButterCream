@@ -386,6 +386,13 @@ pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+/// Cumulative host draw calls recorded so far (`WL-B17`: used by scripted
+/// `w<seconds>s` world-anchored waits in `larp-hle`).
+#[inline(always)]
+pub fn drawn_total() -> u64 {
+    crate::draw::drawn()
+}
+
 #[cfg(test)]
 pub(crate) fn ensure_min_for_test(min: u64) {
     FRAME.fetch_max(min, Ordering::Relaxed);
@@ -502,6 +509,54 @@ fn process_focused() -> bool {
     FOCUSED.load(Ordering::Relaxed)
 }
 
+/// Static PSO-loading 60 FPS cap (`WL-B17`, `[CLEAN-ROOM]`): while no 3D world
+/// frame has drawn yet and background PSO compiles are active, capping the
+/// static loading screen to 60 FPS (`SIXTIETH`) frees a full CPU core for
+/// shader/PSO workers without affecting gameplay or benchmarks.
+static PSO_LOAD_CAP_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn loading_pso_cap_due(world_drawn: bool, pso_compiling: bool) -> bool {
+    !world_drawn && pso_compiling
+}
+
+#[inline]
+fn pso_load_sleep_needed(prev: Option<Instant>, now: Instant) -> Option<Duration> {
+    let target = prev? + SIXTIETH;
+    target
+        .checked_duration_since(now)
+        .filter(|d| !d.is_zero())
+        .map(|d| d.min(SIXTIETH))
+}
+
+fn pso_load_hold() {
+    static PREV: Mutex<Option<Instant>> = Mutex::new(None);
+    let world_drawn = crate::hdr::world_drawn_for().is_some();
+    let pso_compiling = !world_drawn
+        && (crate::pipeline::make::bg_gfx_pending_count() > 0
+            || crate::pipeline::make::making_now() > 0
+            || crate::pipeline::make::waiting() > 0);
+    if !loading_pso_cap_due(world_drawn, pso_compiling) {
+        if let Ok(mut prev) = PREV.try_lock() {
+            *prev = None;
+        }
+        return;
+    }
+    let mut prev = PREV.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some(wait) = pso_load_sleep_needed(*prev, now) {
+        let _ = precise_sleep_until(now + wait);
+        let n = PSO_LOAD_CAP_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 {
+            tracing::info!(
+                pso_load_cap_frames = n,
+                "frame pacing: capping static PSO-loading screen to 60 FPS while pipelines compile (WL-B17)"
+            );
+        }
+    }
+    *prev = Some(Instant::now());
+}
+
 fn background_hold() {
     static PREV: Mutex<Option<Instant>> = Mutex::new(None);
     let Some(gap) = background_fps() else { return };
@@ -610,6 +665,7 @@ pub(crate) extern "system" fn wait(
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && hr == S_OK {
         background_hold();
+        pso_load_hold();
     }
     if issues_token(kind, hr, flags) {
         // V5-A6: Under uncapped tearing when GPU-bound (`frame_ahead == 0`) and
@@ -865,5 +921,25 @@ mod tests {
         let (iv_explicit, unlocked_explicit) = effective_interval_for(33_333, 30, 30.0, true);
         assert!(!unlocked_explicit && iv_explicit == Duration::from_micros(33_333));
         assert_eq!(effective_interval(33_333, 0), Duration::from_micros(33_333));
+    }
+
+    #[test]
+    fn pso_load_cap_only_paces_unrendered_loading_screens_while_compiling() {
+        assert!(loading_pso_cap_due(false, true));
+        assert!(!loading_pso_cap_due(false, false));
+        assert!(!loading_pso_cap_due(true, true));
+        assert!(!loading_pso_cap_due(true, false));
+
+        let t0 = Instant::now();
+        assert_eq!(pso_load_sleep_needed(None, t0), None);
+        assert_eq!(
+            pso_load_sleep_needed(Some(t0), t0 + Duration::from_micros(4_000)),
+            Some(Duration::from_micros(12_667))
+        );
+        assert_eq!(pso_load_sleep_needed(Some(t0), t0 + SIXTIETH), None);
+        assert_eq!(
+            pso_load_sleep_needed(Some(t0), t0 + SIXTIETH + Duration::from_millis(5)),
+            None
+        );
     }
 }
