@@ -8675,6 +8675,7 @@ impl State {
         Some(Ok((address, size)))
     }
 
+    #[inline(always)]
     fn direct_constants_cached(
         &mut self,
         list: &HostList,
@@ -8683,11 +8684,29 @@ impl State {
         cbv: bool,
         heap_bounds: &mut Option<DirectHeapBounds>,
     ) -> Option<u64> {
-        let (heap_key, slot_va) = self.direct_slot_va(compute, d, heap_bounds)?;
-        if slot_va != 0 && slot_va != u64::MAX {
-            prefetch_t0(slot_va as *const u8);
-            crate::descriptor::prefetch_stripe(slot_va);
-        }
+        self.direct_constants_cached_va(list, compute, d, cbv, heap_bounds, None)
+    }
+
+    fn direct_constants_cached_va(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        d: larp_shader::emit::DirectConstant,
+        cbv: bool,
+        heap_bounds: &mut Option<DirectHeapBounds>,
+        prefetched_va: Option<(usize, u64)>,
+    ) -> Option<u64> {
+        let (heap_key, slot_va) = match prefetched_va {
+            Some(pair) => pair,
+            None => {
+                let (heap_key, slot_va) = self.direct_slot_va(compute, d, heap_bounds)?;
+                if slot_va != 0 && slot_va != u64::MAX {
+                    prefetch_t0(slot_va as *const u8);
+                    crate::descriptor::prefetch_stripe(slot_va);
+                }
+                (heap_key, slot_va)
+            }
+        };
         let end_flags = d.end | if cbv { DIRECT_CBV_KEY } else { 0 };
         let probe = self.direct.prefetch_handle_miss_probe(slot_va, end_flags);
         let refresh_key = list.refresh_key();
@@ -9598,20 +9617,32 @@ impl State {
         let _zc = larp_tracy::zone_fine!("bind: root_cbvs");
         let mut dc_heap_bounds: Option<DirectHeapBounds> = None;
         let opt_on = crate::descriptor::draw_cpu_opt_enabled();
+        let mut prefetched_va: Option<(usize, u64)> = None;
         for (idx, &(slot, param)) in root_cbvs.iter().enumerate() {
+            let cur_prefetched = prefetched_va.take();
             if opt_on
                 && let Some(&(next_slot, _)) = root_cbvs.get(idx + 1)
                 && larp_shader::emit::is_direct_constant_slot(next_slot)
                 && let Some(&nd) = find_direct_constant(plan, next_slot)
-                && let Some((_, next_va)) = self.direct_slot_va(compute, nd, &mut dc_heap_bounds)
+                && let Some((next_heap, next_va)) = self.direct_slot_va(compute, nd, &mut dc_heap_bounds)
             {
                 prefetch_t0(next_va as *const u8);
                 crate::descriptor::prefetch_stripe(next_va);
                 self.direct.prefetch_handle_miss(next_va, nd.end | DIRECT_CBV_KEY);
+                prefetched_va = Some((next_heap, next_va));
             }
             if larp_shader::emit::is_direct_constant_slot(slot) {
                 let gpu = find_direct_constant(plan, slot)
-                    .and_then(|&d| self.direct_constants_cached(list, compute, d, true, &mut dc_heap_bounds))
+                    .and_then(|&d| {
+                        self.direct_constants_cached_va(
+                            list,
+                            compute,
+                            d,
+                            true,
+                            &mut dc_heap_bounds,
+                            cur_prefetched,
+                        )
+                    })
                     .filter(|gpu| gpu % 256 == 0)
                     .or_else(crate::shadow::zeros);
                 let Some(gpu) = gpu else {
@@ -14778,13 +14809,22 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let prefetch_next_tls = ctx.staged_here && is_transient && all_in_heap;
         let prefetch_req_table = !looked_reused && req.in_heap > 0 && req.table != 0;
+        let prefetch_all_in_heap = prefetch_req_table && all_in_heap;
+        let prefetch_stripe = !is_transient;
         #[cfg(not(feature = "diagnostics"))]
         let mut prefetched_idx: usize = usize::MAX;
         #[cfg(not(feature = "diagnostics"))]
         let mut prefetched_rec = std::mem::MaybeUninit::<[u64; 4]>::uninit();
         #[cfg(not(feature = "diagnostics"))]
         let mut prefetched_tls: Option<(crate::descriptor::stage::Quick, *const crate::descriptor::stage::Kept)> = None;
-        if prefetch_req_table {
+        if prefetch_all_in_heap && !prefetch_stripe {
+            let prime = n_entries.min(4);
+            for j in 0..prime {
+                // SAFETY: `j < prime <= n_entries == built.entries.len()`.
+                let next_k = unsafe { (*entries_ptr.add(j)) & tablefill::INDEX };
+                prefetch_t0((req.table + u64::from(next_k) * 32) as *const u8);
+            }
+        } else if prefetch_req_table {
             let prime = n_entries.min(4);
             for j in 0..prime {
                 // SAFETY: `j < prime <= n_entries == built.entries.len()`.
@@ -14792,7 +14832,7 @@ impl State {
                 if all_in_heap || next_k < req.in_heap {
                     let next_h = req.table + u64::from(next_k) * 32;
                     prefetch_t0(next_h as *const u8);
-                    if !is_transient {
+                    if prefetch_stripe {
                         crate::descriptor::prefetch_stripe(next_h);
                     }
                 }
@@ -14835,14 +14875,21 @@ impl State {
                 prefetched_tls = tls0;
             }
         }
+        let prefetch_fast_loop = prefetch_all_in_heap && !prefetch_stripe;
         for i in 0..n_entries {
-            if prefetch_req_table && i + 4 < n_entries {
+            if prefetch_fast_loop {
+                if i + 4 < n_entries {
+                    // SAFETY: `i + 4 < n_entries == built.entries.len()`.
+                    let next_k = unsafe { (*entries_ptr.add(i + 4)) & tablefill::INDEX };
+                    prefetch_t0((req.table + u64::from(next_k) * 32) as *const u8);
+                }
+            } else if prefetch_req_table && i + 4 < n_entries {
                 // SAFETY: `i + 4 < n_entries == built.entries.len()`.
                 let next_k = unsafe { (*entries_ptr.add(i + 4)) & tablefill::INDEX };
                 if all_in_heap || next_k < req.in_heap {
                     let next_h = req.table + u64::from(next_k) * 32;
                     prefetch_t0(next_h as *const u8);
-                    if !is_transient {
+                    if prefetch_stripe {
                         crate::descriptor::prefetch_stripe(next_h);
                     }
                 }
@@ -16011,6 +16058,11 @@ impl State {
                     let mut entries_ptr = target.entries.as_mut_ptr();
                     let mut records_ptr = target.records.as_mut_ptr();
                     let mut owing_ptr = target.owing.as_mut_ptr();
+                    for j in 0..n_entries.min(4) {
+                        // SAFETY: `j < n_entries <= entries.len()`; `all_in_heap` holds inside `fast_carry_ok`.
+                        let next_k = unsafe { (*entries_ptr.add(j)) & tablefill::INDEX };
+                        prefetch_t0((table + u64::from(next_k) * 32) as *const u8);
+                    }
                     for i in 0..n_entries {
                         if i + 4 < n_entries {
                             // SAFETY: `i + 4 < n_entries <= entries.len()`.

@@ -5667,19 +5667,35 @@ fn written_fallback_with_diff(
         let mut skipped_by_cards_own = false;
         if from < to {
             let mut kept = 0;
-            let spans: Vec<(usize, usize)> = if let Some(plan) = &pending_diff {
-                plan.spans
-                    .iter()
-                    .filter_map(|&(sf, st)| {
-                        let a = sf.max(from);
-                        let b = st.min(to);
-                        (a < b).then_some((a, b))
-                    })
-                    .collect()
+            let mut single_span = [(from, to); 1];
+            let mut single_count = 0usize;
+            let mut multi_spans: Vec<(usize, usize)> = Vec::new();
+            let spans: &[(usize, usize)] = if let Some(plan) = &pending_diff {
+                for &(sf, st) in &plan.spans {
+                    let a = sf.max(from);
+                    let b = st.min(to);
+                    if a < b {
+                        if !multi_spans.is_empty() {
+                            multi_spans.push((a, b));
+                        } else if single_count == 0 {
+                            single_span[0] = (a, b);
+                            single_count = 1;
+                        } else {
+                            multi_spans.reserve(plan.spans.len());
+                            multi_spans.push(single_span[0]);
+                            multi_spans.push((a, b));
+                        }
+                    }
+                }
+                if !multi_spans.is_empty() {
+                    &multi_spans
+                } else {
+                    &single_span[..single_count]
+                }
             } else {
-                vec![(from, to)]
+                &single_span
             };
-            for (sf, st) in spans {
+            for &(sf, st) in spans {
                 if !feed.cards_own.iter().any(|&(a, b)| a < st && b > sf) {
                     match feed.reserve_copy(start, sf, st, staging_epoch, &mut made) {
                         Ok(def) => {
