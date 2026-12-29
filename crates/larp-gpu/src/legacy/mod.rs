@@ -322,14 +322,18 @@ pub fn tier_counts() -> (u64, u64) {
     (TIER_A_COUNT.load(Ordering::Relaxed), TIER_B_COUNT.load(Ordering::Relaxed))
 }
 
-/// Direct color `MS_SKIN` shaders verified faster and spotless via batched
-/// Tier-B `ExpandedCs` (`afa8b72f`: -72.7% / -3.47 ms/f, `51143b3b`: -31.0% / -1.40 ms/f,
-/// `GFX` WMEAN -6.65 ms/f / peak -10.00 ms/f on GTX 1080 `CardTimes`, 0 highway tax).
-/// Other `MS_*` whales stay on Tier-A `CornerVs` until Phase-2b resolves indirect
-/// batching and the 6-shader `ExpandedCs` visual defect.
+/// Direct color `MS_SKIN` and heavy post-`8ee77b15` indirect-dominant shaders verified
+/// spotless via batched Tier-B `ExpandedCs` (`afa8b72f`: 10.5 KB out_v=13, -72.7% / -3.47 ms/f;
+/// `51143b3b`: 10.0 KB out_v=13, -31.0% / -1.40 ms/f; `89a62261`: 25.5 KB out_v=10, 97.5% indirect;
+/// `45f08139`: 7.8 KB out_v=11, 100.0% indirect — 6/6 spotless in `c147b`).
+/// `8c8f0165` (91.2% of direct batches, 25,210 solo `k=1` barriers in `c148`) and tiny 4 KB
+/// `out_v=1` shadow shaders (`fa746ce8`/`4adfa13b`/`c98d45f9`) stay on Tier-A `CornerVs`;
+/// `adb3ace5` stays held under `BNT-080` (`SV_ClipDistance0` + `cb1,space1` road cutout).
 const DEFAULT_EXPANDED_HASHES: &[&str] = &[
     "afa8b72f",
     "51143b3b",
+    "89a62261",
+    "45f08139",
 ];
 
 /// Returns `true` when `ms_hash` is routed by default to batched Tier-B `ExpandedCs`
@@ -943,12 +947,24 @@ mod tests {
     }
 
     #[test]
-    fn default_expanded_hashes_route_verified_skin_whales_only() {
-        assert!(prefer_expanded("afa8b72f7a6e0236"));
-        assert!(prefer_expanded("51143b3b48a006c2"));
-        assert!(!prefer_expanded("ba8d52f4ea1a1bac"));
-        assert!(!prefer_expanded("38ad582f523fd7cf"));
+    fn default_expanded_hashes_route_verified_whales_only() {
+        for h in [
+            "afa8b72f7a6e0236",
+            "51143b3b48a006c2",
+            "89a622617919c92a",
+            "45f081396c2c59ba",
+        ] {
+            assert!(prefer_expanded(h), "expected {h} in DEFAULT_EXPANDED_HASHES");
+        }
+        // 8c8f0165 caused 91.2% of direct batches (25,210 solo k=1 barriers) in c148.
+        assert!(!prefer_expanded("8c8f0165ddd5199d"));
+        // Tiny 4 KB out_v=1 shadow-only shaders regressed batching 34x in c145.
         assert!(!prefer_expanded("fa746ce8f67dac96"));
         assert!(!prefer_expanded("4adfa13bea1c556a"));
+        assert!(!prefer_expanded("c98d45f9c0757861"));
+        assert!(!prefer_expanded("ba8d52f4ea1a1bac"));
+        assert!(!prefer_expanded("38ad582f523fd7cf"));
+        // adb3ace5 stays held under BNT-080 (scene-01 road cutout + -4.4% PM).
+        assert!(!prefer_expanded("adb3ace598f95ee2"));
     }
 }
