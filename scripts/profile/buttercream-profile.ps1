@@ -1471,20 +1471,18 @@ public static class LarpWinShowBg {
                 $ErrorActionPreference = $oldEap
             }
             $analyzeArgs += @("--xperf-txt", $xperfTxt)
-            # NS4-4: Read-only PE32+ .pdata Guest RAGE function symbolication (zero modification to retail PE).
+            # NS4-4B: Fast native ProcessTrace .etl SampledProfile extraction + read-only PE32+ .pdata symbolication.
+            $analyzeArgs += @("--etl", $etlFile)
             if ($gameExe -and (Test-Path -LiteralPath $gameExe -PathType Leaf)) {
-                $guestDumpTxt = Join-Path $runDir "etw_sampled_profile.txt"
-                Write-Host "[buttercream-profile] Dumping ETW SampledProfile IPs for read-only .pdata Guest RAGE symbolication..."
-                $oldEap2 = $ErrorActionPreference
-                try {
-                    $ErrorActionPreference = "Continue"
-                    & $inv.Tools.xperf -i $etlFile -o $guestDumpTxt -a dumper -events SampledProfile 2>&1 | Out-Null
-                } finally {
-                    $ErrorActionPreference = $oldEap2
-                }
                 $analyzeArgs += @("--guest-pe", $gameExe)
-                if ((Test-Path -LiteralPath $guestDumpTxt) -and (Get-Item -LiteralPath $guestDumpTxt).Length -gt 0) {
-                    $analyzeArgs += @("--guest-rva-map", $guestDumpTxt)
+            }
+            if (Test-Path -LiteralPath $stdoutLog -PathType Leaf) {
+                $analyzeArgs += @("--stdout-log", $stdoutLog)
+                $mappedMatch = Select-String -LiteralPath $stdoutLog -Pattern '\bmapped\s+at\s+(0x[0-9a-fA-F]+)\b' -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($mappedMatch -and $mappedMatch.Matches.Count -gt 0) {
+                    $guestBaseHex = $mappedMatch.Matches[0].Groups[1].Value
+                    Write-Host "[buttercream-profile] Auto-detected guest base from stdout.log: $guestBaseHex"
+                    $analyzeArgs += @("--guest-base", $guestBaseHex)
                 }
             }
         }

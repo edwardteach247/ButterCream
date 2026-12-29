@@ -11,6 +11,8 @@ Supports:
   --nsys-sqlite <path>     Parse NVIDIA Nsight Systems SQLite export (`nsys export --type sqlite`)
   --xperf-txt <path>       Parse Windows ETW `xperf -a profile -detail` CPU sampling output
   --guest-pe <path>        Read-only PE32+ image (`'rb'`) for `.pdata` guest RAGE symbolication
+  --etl <path>             Fast binary `.etl` SampledProfile extractor (Win32 `ProcessTrace`, no `xperf -a dumper`)
+  --stdout-log <path>      Optional `stdout.log` to auto-parse `mapped at 0x...` guest image base
   --guest-rva-map <path>   Parse `larp-image-*.dll!0x<rva>` / raw VA / `xperf -a dumper` samples
   --guest-base <hex>       Optional runtime guest image base override (e.g. `0x140000000`)
   --tracy-csv <path>       Parse `tracy-csvexport` zone summary CSV
@@ -48,6 +50,7 @@ SLOW_CALL_RE = re.compile(r"slow_call\s+what=(\S+)\s+ms=([\d.]+)")
 PIPE_STALL_RE = re.compile(r"pipeline: stall on draw/dispatch\s+ms=(\d+)\s+kind=\"([^\"]+)\".*made_here=(\S+)")
 HITCH_RE = re.compile(r"hitch:\s+frame=\d+\s+dt_ms=([\d.]+).*culprit=(\S+)")
 GUEST_MOD_RE = re.compile(r"^(?:larp-image|larp-bolt|game_scarlett_master|game\.exe)", re.IGNORECASE)
+STDOUT_MAPPED_AT_RE = re.compile(r"\bmapped\s+at\s+0x([0-9a-fA-F]+)\b", re.IGNORECASE)
 HEX_ONLY_RE = re.compile(r"^0x([0-9a-fA-F]+)$")
 SUB_HEX_RE = re.compile(r"^sub_([0-9a-fA-F]+)(?:\+0x([0-9a-fA-F]+))?$", re.IGNORECASE)
 MOD_OFFSET_RE = re.compile(
@@ -100,6 +103,398 @@ NON_RVA_CONST_PREFIXES = ("TEST_", "RETAIL_1_0_2_1_IMAGE_BASE", "MIN_", "MAX_")
 DEFAULT_RETAIL_BASE = 0x1_4000_0000
 MAX_GUEST_RVA_SPAN = 0x2000_0000
 MAX_PDATA_BYTES = 64 * 1024 * 1024
+
+# Classic NT Kernel Logger ETW provider GUIDs (little-endian raw 16-byte form).
+_ETW_PERFINFO_D1 = 0xCE1DBFB4
+_ETW_PERFINFO_GUID = bytes.fromhex("b4bf1dce7e13a64d87b03f59aa102cbc")
+_ETW_PROCESS_D1 = 0x3D6FA8D0
+_ETW_PROCESS_GUID = bytes.fromhex("d0a86f3d05fed0119dda00c04fd7ba7c")
+_ETW_THREAD_D1 = 0x3D6FA8D1
+_ETW_THREAD_GUID = bytes.fromhex("d1a86f3d05fed0119dda00c04fd7ba7c")
+_ETW_IMAGE_D1 = 0x2CB15D1D
+_ETW_IMAGE_GUID = bytes.fromhex("1d5db12cc15fd211abe100a0c911f518")
+_ETW_PROCESS_TRACE_MODE_EVENT_RECORD = 0x10000000
+_ETW_INVALID_HANDLE = 0xFFFFFFFFFFFFFFFF
+_LARP_EXE_PROC_RE = re.compile(rb"\x00larp\.exe\x00", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class EtlGuestSampleResult:
+    """Result from direct Win32 `ProcessTrace` binary `.etl` SampledProfile extraction."""
+
+    samples: list[tuple[int, float]]
+    larp_pids: list[int]
+    larp_total_samples: int
+    guest_total_samples: int
+    guest_base: int | None
+    guest_size: int | None
+    guest_image_name: str | None
+    total_events: int
+    elapsed_sec: float
+
+
+def parse_stdout_guest_base(log_path: Path) -> int | None:
+    """Extracts runtime guest image base from `stdout.log` (`mapped at 0x...`)."""
+    if not log_path.is_file():
+        return None
+    try:
+        with log_path.open("r", encoding="utf-8", errors="ignore") as f:
+            for i, line in enumerate(f):
+                m = STDOUT_MAPPED_AT_RE.search(line)
+                if m:
+                    return int(m.group(1), 16)
+                if i >= 200:
+                    break
+    except OSError:
+        return None
+    return None
+
+
+def _is_larp_process_payload(raw: bytes) -> bool:
+    """Matches NT Kernel `Process` payload ANSI ImageFileName for exact `larp.exe`."""
+    return len(raw) >= 36 and bool(_LARP_EXE_PROC_RE.search(raw))
+
+
+def _parse_image_load_payload(raw: bytes) -> tuple[int, int, int, str] | None:
+    """Parses 64-bit NT Kernel `Image` Load/DCStart/DCEnd payload -> (pid, base, size, path)."""
+    if len(raw) < 58:
+        return None
+    img_base, img_size, pid = struct.unpack_from("<QQI", raw, 0)
+    if img_base == 0 or img_size == 0:
+        return None
+    path_bytes = raw[56:]
+    even_len = len(path_bytes) & ~1
+    path_str = path_bytes[:even_len].decode("utf-16-le", errors="ignore").split("\x00", 1)[0]
+    if not path_str:
+        return None
+    return (pid, img_base, img_size, path_str)
+
+
+def _select_guest_image_range(
+    larp_pids: set[int],
+    image_records: list[tuple[int, int, int, str]],
+    guest_base: int | None,
+    pdata: PdataTable | None,
+) -> tuple[int | None, int | None, int | None, str | None]:
+    """Selects `(pid, base, size, basename)` for the mapped guest game executable."""
+    candidates: list[tuple[int, int, int, str]] = []
+    for pid, base, size, path_str in image_records:
+        if larp_pids and pid not in larp_pids:
+            continue
+        leaf = path_str.rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
+        if GUEST_MOD_RE.match(leaf):
+            candidates.append((pid, base, size, leaf))
+
+    if guest_base and guest_base > 0:
+        for cand in candidates:
+            if cand[1] == guest_base:
+                return cand
+        fallback_size = pdata.size_of_image if (pdata and pdata.size_of_image) else MAX_GUEST_RVA_SPAN
+        return (None, guest_base, fallback_size, None)
+
+    if candidates:
+        if pdata and pdata.size_of_image:
+            exact = [c for c in candidates if c[2] == pdata.size_of_image]
+            if exact:
+                return max(exact, key=lambda c: c[2])
+        return max(candidates, key=lambda c: c[2])
+
+    return (None, None, None, None)
+
+
+def extract_etl_guest_samples(
+    etl_path: Path,
+    pdata: PdataTable | None = None,
+    guest_base: int | None = None,
+) -> EtlGuestSampleResult:
+    """Streams a binary Windows `.etl` directly via `advapi32.dll` `OpenTraceW`+`ProcessTrace`."""
+    if not etl_path.is_file():
+        raise FileNotFoundError(f"ETW trace not found: {etl_path}")
+    if sys.platform != "win32":
+        raise RuntimeError("Binary .etl extraction requires Windows (advapi32.dll ProcessTrace).")
+
+    import ctypes
+    from ctypes import wintypes
+    import time
+
+    if ctypes.sizeof(ctypes.c_void_p) != 8:
+        raise RuntimeError("Binary .etl extraction requires 64-bit Python.")
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    class _SYSTEMTIME(ctypes.Structure):
+        _fields_ = [
+            ("wYear", wintypes.WORD),
+            ("wMonth", wintypes.WORD),
+            ("wDayOfWeek", wintypes.WORD),
+            ("wDay", wintypes.WORD),
+            ("wHour", wintypes.WORD),
+            ("wMinute", wintypes.WORD),
+            ("wSecond", wintypes.WORD),
+            ("wMilliseconds", wintypes.WORD),
+        ]
+
+    class _TIME_ZONE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("Bias", wintypes.LONG),
+            ("StandardName", wintypes.WCHAR * 32),
+            ("StandardDate", _SYSTEMTIME),
+            ("StandardBias", wintypes.LONG),
+            ("DaylightName", wintypes.WCHAR * 32),
+            ("DaylightDate", _SYSTEMTIME),
+            ("DaylightBias", wintypes.LONG),
+        ]
+
+    class _EVENT_TRACE_HEADER(ctypes.Structure):
+        _fields_ = [
+            ("Size", wintypes.USHORT),
+            ("FieldTypeFlags", wintypes.USHORT),
+            ("Type", ctypes.c_ubyte),
+            ("Level", ctypes.c_ubyte),
+            ("Version", wintypes.USHORT),
+            ("ThreadId", wintypes.ULONG),
+            ("ProcessId", wintypes.ULONG),
+            ("TimeStamp", ctypes.c_int64),
+            ("Guid", _GUID),
+            ("KernelTime", wintypes.ULONG),
+            ("UserTime", wintypes.ULONG),
+        ]
+
+    class _EVENT_TRACE(ctypes.Structure):
+        _fields_ = [
+            ("Header", _EVENT_TRACE_HEADER),
+            ("InstanceId", wintypes.ULONG),
+            ("ParentInstanceId", wintypes.ULONG),
+            ("ParentGuid", _GUID),
+            ("MofData", ctypes.c_void_p),
+            ("MofLength", wintypes.ULONG),
+            ("ClientContext", wintypes.ULONG),
+        ]
+
+    class _TRACE_LOGFILE_HEADER(ctypes.Structure):
+        _fields_ = [
+            ("BufferSize", wintypes.ULONG),
+            ("Version", wintypes.ULONG),
+            ("ProviderVersion", wintypes.ULONG),
+            ("NumberOfProcessors", wintypes.ULONG),
+            ("EndTime", ctypes.c_int64),
+            ("TimerResolution", wintypes.ULONG),
+            ("MaximumFileSize", wintypes.ULONG),
+            ("LogFileMode", wintypes.ULONG),
+            ("BuffersWritten", wintypes.ULONG),
+            ("StartBuffers", wintypes.ULONG),
+            ("PointerSize", wintypes.ULONG),
+            ("EventsLost", wintypes.ULONG),
+            ("CpuSpeedInMHz", wintypes.ULONG),
+            ("LoggerName", wintypes.LPWSTR),
+            ("LogFileName", wintypes.LPWSTR),
+            ("TimeZone", _TIME_ZONE_INFORMATION),
+            ("BootTime", ctypes.c_int64),
+            ("PerfFreq", ctypes.c_int64),
+            ("StartTime", ctypes.c_int64),
+            ("ReservedFlags", wintypes.ULONG),
+            ("BuffersLost", wintypes.ULONG),
+        ]
+
+    _EVENT_RECORD_CALLBACK = ctypes.WINFUNCTYPE(None, ctypes.c_void_p)
+
+    class _EVENT_TRACE_LOGFILEW(ctypes.Structure):
+        _fields_ = [
+            ("LogFileName", wintypes.LPWSTR),
+            ("LoggerName", wintypes.LPWSTR),
+            ("CurrentTime", ctypes.c_int64),
+            ("BuffersRead", wintypes.ULONG),
+            ("ProcessTraceMode", wintypes.ULONG),
+            ("CurrentEvent", _EVENT_TRACE),
+            ("LogfileHeader", _TRACE_LOGFILE_HEADER),
+            ("BufferCallback", ctypes.c_void_p),
+            ("BufferSize", wintypes.ULONG),
+            ("Filled", wintypes.ULONG),
+            ("EventsLost", wintypes.ULONG),
+            ("EventRecordCallback", _EVENT_RECORD_CALLBACK),
+            ("IsKernelTrace", wintypes.ULONG),
+            ("Context", ctypes.c_void_p),
+        ]
+
+    u32_fa = ctypes.c_uint32.from_address
+    u16_fa = ctypes.c_uint16.from_address
+    u8_fa = ctypes.c_uint8.from_address
+    u64_fa = ctypes.c_uint64.from_address
+    string_at = ctypes.string_at
+
+    perfinfo_d1 = _ETW_PERFINFO_D1
+    perfinfo_guid = _ETW_PERFINFO_GUID
+    process_d1 = _ETW_PROCESS_D1
+    process_guid = _ETW_PROCESS_GUID
+    thread_d1 = _ETW_THREAD_D1
+    thread_guid = _ETW_THREAD_GUID
+    image_d1 = _ETW_IMAGE_D1
+    image_guid = _ETW_IMAGE_GUID
+
+    tid_live: dict[int, int] = {}
+    tid_end: dict[int, int] = {}
+    larp_pids: set[int] = set()
+    image_records: list[tuple[int, int, int, str]] = []
+    seen_images: set[tuple[int, int, int, str]] = set()
+    sp_known: list[tuple[int, int, int]] = []
+    sp_unknown: list[tuple[int, int, int, int]] = []
+    sp_known_append = sp_known.append
+    sp_unknown_append = sp_unknown.append
+    total_events = 0
+
+    @_EVENT_RECORD_CALLBACK
+    def _on_event(addr: int) -> None:
+        nonlocal total_events
+        total_events += 1
+        d1 = u32_fa(addr + 24).value
+        if d1 == perfinfo_d1:
+            if u8_fa(addr + 45).value == 46:
+                ud_len = u16_fa(addr + 86).value
+                if ud_len >= 12 and string_at(addr + 24, 16) == perfinfo_guid:
+                    ud = u64_fa(addr + 96).value
+                    if ud:
+                        ip = u64_fa(ud).value
+                        tid = u32_fa(ud + 8).value
+                        cnt = (u16_fa(ud + 12).value or 1) if ud_len >= 14 else 1
+                        pid = tid_live.get(tid)
+                        if pid is not None:
+                            sp_known_append((pid, ip, cnt))
+                        else:
+                            sp_unknown_append((tid, u32_fa(addr + 12).value, ip, cnt))
+        elif d1 == thread_d1:
+            op = u8_fa(addr + 45).value
+            if op in (1, 2, 3, 4) and string_at(addr + 24, 16) == thread_guid:
+                ud_len = u16_fa(addr + 86).value
+                if ud_len >= 8:
+                    ud = u64_fa(addr + 96).value
+                    if ud:
+                        pid = u32_fa(ud).value
+                        tid = u32_fa(ud + 4).value
+                        if op in (1, 3):
+                            tid_live[tid] = pid
+                        else:
+                            tid_end[tid] = pid
+        elif d1 == process_d1:
+            op = u8_fa(addr + 45).value
+            if op in (1, 2, 3, 4) and string_at(addr + 24, 16) == process_guid:
+                ud_len = u16_fa(addr + 86).value
+                if ud_len >= 36:
+                    ud = u64_fa(addr + 96).value
+                    if ud:
+                        raw = string_at(ud, ud_len)
+                        if _is_larp_process_payload(raw):
+                            larp_pids.add(struct.unpack_from("<I", raw, 8)[0])
+        elif d1 == image_d1:
+            op = u8_fa(addr + 45).value
+            if op in (3, 4, 10) and string_at(addr + 24, 16) == image_guid:
+                ud_len = u16_fa(addr + 86).value
+                if ud_len >= 58:
+                    ud = u64_fa(addr + 96).value
+                    if ud:
+                        parsed = _parse_image_load_payload(string_at(ud, ud_len))
+                        if parsed is not None:
+                            pid, base, size, path_str = parsed
+                            leaf = path_str.rsplit("\\", 1)[-1].rsplit("/", 1)[-1].lower()
+                            if leaf == "larp.exe":
+                                larp_pids.add(pid)
+                            elif GUEST_MOD_RE.match(leaf):
+                                key = (pid, base, size, path_str)
+                                if key not in seen_images:
+                                    seen_images.add(key)
+                                    image_records.append(key)
+
+    advapi = ctypes.WinDLL("advapi32.dll", use_last_error=True)
+    advapi.OpenTraceW.argtypes = [ctypes.POINTER(_EVENT_TRACE_LOGFILEW)]
+    advapi.OpenTraceW.restype = ctypes.c_uint64
+    advapi.ProcessTrace.argtypes = [
+        ctypes.POINTER(ctypes.c_uint64),
+        wintypes.ULONG,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi.ProcessTrace.restype = wintypes.ULONG
+    advapi.CloseTrace.argtypes = [ctypes.c_uint64]
+    advapi.CloseTrace.restype = wintypes.ULONG
+
+    log = _EVENT_TRACE_LOGFILEW()
+    log.LogFileName = str(etl_path)
+    log.ProcessTraceMode = _ETW_PROCESS_TRACE_MODE_EVENT_RECORD
+    log.EventRecordCallback = _on_event
+
+    t0 = time.perf_counter()
+    handle = advapi.OpenTraceW(ctypes.byref(log))
+    if handle == _ETW_INVALID_HANDLE:
+        err = ctypes.get_last_error()
+        raise OSError(err, f"OpenTraceW failed for {etl_path} (Win32 error {err})")
+    try:
+        handle_arr = (ctypes.c_uint64 * 1)(handle)
+        rc = advapi.ProcessTrace(handle_arr, 1, None, None)
+        if rc != 0:
+            raise OSError(rc, f"ProcessTrace failed for {etl_path} (Win32 error {rc})")
+    finally:
+        advapi.CloseTrace(handle)
+    elapsed_sec = time.perf_counter() - t0
+
+    sel_pid, sel_base, sel_size, sel_leaf = _select_guest_image_range(
+        larp_pids, image_records, guest_base, pdata
+    )
+    target_pids = {sel_pid} if sel_pid is not None else larp_pids
+
+    if not target_pids:
+        return EtlGuestSampleResult(
+            samples=[],
+            larp_pids=[],
+            larp_total_samples=0,
+            guest_total_samples=0,
+            guest_base=sel_base,
+            guest_size=sel_size,
+            guest_image_name=sel_leaf,
+            total_events=total_events,
+            elapsed_sec=elapsed_sec,
+        )
+
+    guest_end = (sel_base + sel_size) if (sel_base is not None and sel_size is not None) else 0
+    rva_counts: dict[int, int] = defaultdict(int)
+    larp_total_samples = 0
+    guest_total_samples = 0
+
+    for pid, ip, cnt in sp_known:
+        if pid in target_pids:
+            larp_total_samples += cnt
+            if sel_base is not None and sel_base <= ip < guest_end:
+                guest_total_samples += cnt
+                rva_counts[ip - sel_base] += cnt
+
+    for tid, hdr_pid, ip, cnt in sp_unknown:
+        pid = tid_end.get(tid)
+        if pid is None:
+            pid = tid_live.get(tid)
+        if pid is None and hdr_pid != 0xFFFFFFFF:
+            pid = hdr_pid
+        if pid in target_pids:
+            larp_total_samples += cnt
+            if sel_base is not None and sel_base <= ip < guest_end:
+                guest_total_samples += cnt
+                rva_counts[ip - sel_base] += cnt
+
+    samples = [(rva, float(cnt)) for rva, cnt in rva_counts.items()]
+    return EtlGuestSampleResult(
+        samples=samples,
+        larp_pids=sorted(target_pids),
+        larp_total_samples=larp_total_samples,
+        guest_total_samples=guest_total_samples,
+        guest_base=sel_base,
+        guest_size=sel_size,
+        guest_image_name=sel_leaf,
+        total_events=total_events,
+        elapsed_sec=elapsed_sec,
+    )
 
 
 @dataclass(frozen=True)
@@ -522,6 +917,8 @@ def format_guest_pdata_table(
     total_larp_weight: float = 0.0,
     unresolved_guest_weight: float = 0.0,
     top_n: int = 25,
+    weight_label: str = "Weight",
+    meta_extra: list[str] | None = None,
 ) -> list[str]:
     """Buckets guest RVAs onto sorted `.pdata` `[Begin, End)` intervals and renders Top N."""
     lines: list[str] = [f"### Top {top_n} Guest RAGE Functions (`.pdata`)"]
@@ -529,6 +926,8 @@ def format_guest_pdata_table(
     sorted_known_keys = sorted(known_rvas.keys())
 
     if not samples:
+        if meta_extra:
+            lines.append("- " + " | ".join(meta_extra))
         if pdata is not None:
             lines.append(
                 f"- **`.pdata` loaded:** `{len(pdata.entries):,}` functions from `{pdata.source_path.name if pdata.source_path else 'memory'}` "
@@ -538,8 +937,8 @@ def format_guest_pdata_table(
             pct = f" ({100.0 * unresolved_guest_weight / total_larp_weight:.2f}% of `larp.exe`)" if total_larp_weight > 0 else ""
             lines.append(
                 f"_No RVA/VA samples available to resolve `{unresolved_guest_weight:,.0f}`{pct} aggregated "
-                "`larp-image-*.dll!\"Unknown\"` weight. Re-run with `--guest-rva-map <path>` "
-                "(e.g., `xperf -i trace.etl -a dumper` `SampledProfile` or `larp-image-*.dll!0x<rva>` rows)._\n"
+                "`larp-image-*.dll!\"Unknown\"` weight. Re-run with `--etl <trace.etl>` "
+                "(fast native `ProcessTrace`) or `--guest-rva-map <path>`._\n"
             )
         else:
             lines.append("_No guest RVA/VA samples provided._\n")
@@ -568,6 +967,8 @@ def format_guest_pdata_table(
         return lines
 
     meta: list[str] = []
+    if meta_extra:
+        meta.extend(meta_extra)
     if pdata is not None:
         src_name = pdata.source_path.name if pdata.source_path else "memory"
         meta.append(
@@ -577,16 +978,16 @@ def format_guest_pdata_table(
         meta.append("**`.pdata`:** not supplied (exact RVA/TitleDb grouping only)")
     meta.append(f"**TitleDb RVAs:** `{len(known_rvas):,}`")
     meta.append(
-        f"**Resolved Weight:** `{in_pdata_weight:,.0f}` in `.pdata` / `{unbounded_weight:,.0f}` outside `.pdata`"
+        f"**Resolved {weight_label}:** `{in_pdata_weight:,.0f}` in `.pdata` / `{unbounded_weight:,.0f}` outside `.pdata`"
     )
     lines.append("- " + " | ".join(meta) + "\n")
 
     has_larp_total = total_larp_weight > 0
     if has_larp_total:
-        lines.append("| Rank | Function / Known Symbol | RVA Range (Size) | Weight | Share of Guest | Share of `larp.exe` |")
+        lines.append(f"| Rank | Function / Known Symbol | RVA Range (Size) | {weight_label} | Share of Guest | Share of `larp.exe` |")
         lines.append("| ---: | --- | --- | ---: | ---: | ---: |")
     else:
-        lines.append("| Rank | Function / Known Symbol | RVA Range (Size) | Weight | Share of Guest |")
+        lines.append(f"| Rank | Function / Known Symbol | RVA Range (Size) | {weight_label} | Share of Guest |")
         lines.append("| ---: | --- | --- | ---: | ---: |")
 
     ranked = sorted(func_weights.items(), key=lambda kv: (-kv[1], kv[0][0]))[:top_n]
@@ -1125,6 +1526,10 @@ def analyze_xperf_txt(
     known_rvas: dict[int, str] | None = None,
     guest_rva_samples: list[tuple[int, float]] | None = None,
     guest_base: int | None = None,
+    guest_larp_total_override: float | None = None,
+    guest_weight_label: str = "Weight",
+    guest_meta_extra: list[str] | None = None,
+    top_n: int = 25,
 ) -> list[str]:
     lines: list[str] = [f"## Windows ETW (`xperf`) CPU Sampling Summary (`{path.name}`)\n"]
     if not path.is_file() or path.stat().st_size == 0:
@@ -1235,13 +1640,21 @@ def analyze_xperf_txt(
 
     merged_samples = guest_rva_samples if guest_rva_samples is not None else inline_guest_samples
     if merged_samples or pdata is not None or unresolved_guest_weight > 0:
+        larp_denom = (
+            guest_larp_total_override
+            if guest_larp_total_override is not None
+            else total_larp_weight
+        )
         lines.extend(
             format_guest_pdata_table(
                 merged_samples,
                 pdata,
                 known_rvas or {},
-                total_larp_weight=total_larp_weight,
+                total_larp_weight=larp_denom,
                 unresolved_guest_weight=(0.0 if guest_rva_samples is not None else unresolved_guest_weight),
+                top_n=top_n,
+                weight_label=guest_weight_label,
+                meta_extra=guest_meta_extra,
             )
         )
 
@@ -1603,8 +2016,11 @@ def main() -> int:
     ap.add_argument("--nsys-sqlite", type=Path)
     ap.add_argument("--xperf-txt", type=Path)
     ap.add_argument("--guest-pe", type=Path, help="Read-only PE32+ image for `.pdata` guest symbolication")
+    ap.add_argument("--etl", type=Path, help="Binary Windows `.etl` trace for fast native SampledProfile extraction")
+    ap.add_argument("--stdout-log", type=Path, help="Optional `stdout.log` to auto-parse `mapped at 0x...` guest base")
     ap.add_argument("--guest-rva-map", type=Path, help="Guest RVA/VA sample file (xperf dumper, CSV, or mod!0xRVA)")
     ap.add_argument("--guest-base", type=lambda s: int(s, 0), help="Optional runtime guest base address (hex)")
+    ap.add_argument("--top-n", type=int, default=25, help="Rows to show in Guest RAGE `.pdata` table")
     ap.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[2], help="ButterCream repo root")
     ap.add_argument("--tracy-csv", type=Path)
     ap.add_argument("--presentmon-csv", type=Path)
@@ -1617,19 +2033,52 @@ def main() -> int:
 
     pdata: PdataTable | None = None
     guest_pe = args.guest_pe
-    if guest_pe is None and (args.xperf_txt or args.guest_rva_map):
-        search_dirs = [p.parent for p in (args.guest_rva_map, args.xperf_txt) if p is not None]
+    if guest_pe is None and (args.etl or args.xperf_txt or args.guest_rva_map):
+        search_dirs = [p.parent for p in (args.etl, args.guest_rva_map, args.xperf_txt) if p is not None]
         guest_pe = auto_detect_guest_pe(search_dirs)
     if guest_pe is not None:
         pdata = parse_pe_pdata(guest_pe)
 
+    guest_base = args.guest_base
+    if guest_base is None:
+        stdout_candidates: list[Path] = []
+        if args.stdout_log is not None:
+            stdout_candidates.append(args.stdout_log)
+        for ref in (args.etl, args.xperf_txt, args.guest_rva_map):
+            if ref is not None:
+                stdout_candidates.append(ref.parent / "stdout.log")
+        for cand in stdout_candidates:
+            parsed_base = parse_stdout_guest_base(cand)
+            if parsed_base is not None:
+                guest_base = parsed_base
+                break
+
     known_rvas: dict[int, str] = {}
-    if pdata is not None or args.guest_rva_map or args.xperf_txt:
+    if pdata is not None or args.etl or args.guest_rva_map or args.xperf_txt:
         known_rvas = load_titledb_rvas(args.repo_root)
 
     guest_rva_samples: list[tuple[int, float]] | None = None
-    if args.guest_rva_map:
-        guest_rva_samples = parse_guest_rva_map(args.guest_rva_map, pdata=pdata, guest_base=args.guest_base)
+    guest_larp_total_override: float | None = None
+    guest_weight_label = "Weight"
+    guest_meta_extra: list[str] = []
+    if args.etl is not None:
+        etl_res = extract_etl_guest_samples(args.etl, pdata=pdata, guest_base=guest_base)
+        guest_rva_samples = etl_res.samples
+        guest_larp_total_override = float(etl_res.larp_total_samples)
+        guest_weight_label = "Samples"
+        if etl_res.guest_base is not None:
+            guest_base = etl_res.guest_base
+        pid_str = ",".join(str(p) for p in etl_res.larp_pids) or "none"
+        mod_str = etl_res.guest_image_name or "guest"
+        base_str = f"{etl_res.guest_base:#x}" if etl_res.guest_base is not None else "unknown"
+        size_str = f"{etl_res.guest_size:#x}" if etl_res.guest_size is not None else "unknown"
+        guest_meta_extra.append(
+            f"**ETL Extractor:** `{etl_res.guest_total_samples:,}` guest / `{etl_res.larp_total_samples:,}` `larp.exe` samples "
+            f"from `{args.etl.name}` (`{etl_res.elapsed_sec:.2f}s`, `{etl_res.total_events:,}` events, PID `{pid_str}`, "
+            f"`{mod_str}` @ `{base_str}`, size `{size_str}`)"
+        )
+    elif args.guest_rva_map:
+        guest_rva_samples = parse_guest_rva_map(args.guest_rva_map, pdata=pdata, guest_base=guest_base)
 
     out_lines: list[str] = [f"# {args.title}\n"]
     if args.presentmon_csv:
@@ -1647,12 +2096,27 @@ def main() -> int:
                 pdata=pdata,
                 known_rvas=known_rvas,
                 guest_rva_samples=guest_rva_samples,
-                guest_base=args.guest_base,
+                guest_base=guest_base,
+                guest_larp_total_override=guest_larp_total_override,
+                guest_weight_label=guest_weight_label,
+                guest_meta_extra=guest_meta_extra or None,
+                top_n=args.top_n,
             )
         )
     elif guest_rva_samples is not None:
-        out_lines.append(f"## Guest RAGE Function Breakdown (`{args.guest_rva_map.name}`)\n")
-        out_lines.extend(format_guest_pdata_table(guest_rva_samples, pdata, known_rvas))
+        src_name = args.etl.name if args.etl is not None else args.guest_rva_map.name
+        out_lines.append(f"## Guest RAGE Function Breakdown (`{src_name}`)\n")
+        out_lines.extend(
+            format_guest_pdata_table(
+                guest_rva_samples,
+                pdata,
+                known_rvas,
+                total_larp_weight=(guest_larp_total_override or 0.0),
+                top_n=args.top_n,
+                weight_label=guest_weight_label,
+                meta_extra=guest_meta_extra or None,
+            )
+        )
     if args.tracy_csv:
         out_lines.extend(analyze_tracy_csv(args.tracy_csv))
     if args.cardtimes_log:

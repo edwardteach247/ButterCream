@@ -258,12 +258,80 @@ class TestPdataProfiler(unittest.TestCase):
         table = ap.parse_pe_pdata(self.pe_path)
         md = "\n".join(ap.analyze_xperf_txt(xperf, pdata=table, known_rvas={}))
         self.assertIn("### Top 25 Guest RAGE Functions (`.pdata`)", md)
+        self.assertIn("--etl", md)
         self.assertIn("--guest-rva-map", md)
         self.assertIn("43.68%", md)
         # Also emits actionable hint even when --guest-pe is omitted.
         md_no_pe = "\n".join(ap.analyze_xperf_txt(xperf, pdata=None, known_rvas={}))
         self.assertIn("### Top 25 Guest RAGE Functions (`.pdata`)", md_no_pe)
+        self.assertIn("--etl", md_no_pe)
         self.assertIn("--guest-rva-map", md_no_pe)
+
+    def test_stdout_guest_base_and_etl_helpers(self) -> None:
+        stdout_log = self.tmp_dir / "stdout.log"
+        stdout_log.write_text(
+            "ButterCream    a performance fork\n"
+            "mapped at      0x7ffaa5130000 (preferred 0x140000000)\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(ap.parse_stdout_guest_base(stdout_log), 0x7FFAA5130000)
+        self.assertIsNone(ap.parse_stdout_guest_base(self.tmp_dir / "missing.log"))
+
+        no_match = self.tmp_dir / "no_match.log"
+        no_match.write_text("title started\n", encoding="utf-8")
+        self.assertIsNone(ap.parse_stdout_guest_base(no_match))
+
+        # Exact process-name matching avoids substring false positives.
+        self.assertTrue(ap._is_larp_process_payload(b"\x00" * 36 + b"\x00larp.exe\x00cmd"))
+        self.assertTrue(ap._is_larp_process_payload(b"\x00" * 36 + b"\x00LARP.EXE\x00"))
+        self.assertFalse(ap._is_larp_process_payload(b"\x00" * 36 + b"\x00notlarp.exe\x00"))
+        self.assertFalse(ap._is_larp_process_payload(b"\x00" * 36 + b"\x00larp.exe.bak\x00"))
+
+        # ImageLoad payload parsing and guest range selection across multiple title DLLs.
+        def _img_payload(pid: int, base: int, size: int, path: str) -> bytes:
+            hdr = struct.pack("<QQI", base, size, pid) + (b"\x00" * 36)
+            return hdr + (path + "\x00").encode("utf-16-le")
+
+        main_rec = ap._parse_image_load_payload(
+            _img_payload(58264, 0x7FFAA5130000, 0x0500_0000, r"\Device\HarddiskVolume6\larp-image-main.dll")
+        )
+        side_rec = ap._parse_image_load_payload(
+            _img_payload(58264, 0x7FFBAC2F0000, 0x000F_4000, r"\Device\HarddiskVolume6\larp-image-side.dll")
+        )
+        other_pid_rec = ap._parse_image_load_payload(
+            _img_payload(9999, 0x7FFAA5130000, 0x0900_0000, r"\Device\HarddiskVolume6\larp-image-other.dll")
+        )
+        self.assertIsNotNone(main_rec)
+        self.assertIsNotNone(side_rec)
+        self.assertIsNotNone(other_pid_rec)
+        table = ap.parse_pe_pdata(self.pe_path)
+        sel = ap._select_guest_image_range({58264}, [side_rec, other_pid_rec, main_rec], None, table)
+        self.assertEqual(sel, (58264, 0x7FFAA5130000, 0x0500_0000, "larp-image-main.dll"))
+        sel_base = ap._select_guest_image_range({58264}, [side_rec, main_rec], 0x7FFBAC2F0000, table)
+        self.assertEqual(sel_base, (58264, 0x7FFBAC2F0000, 0x000F_4000, "larp-image-side.dll"))
+
+        # Ensure sample-count denominator override prevents mixing samples with xperf weights.
+        xperf = self.tmp_dir / "xperf_weights.txt"
+        xperf.write_text(
+            "Process Name ( PID), Weight, Usage %, Module Name!Function Name\n"
+            'larp.exe (58264), 150000000, 42.00, larp-image-main.dll!"Unknown"\n'
+            "larp.exe (58264), 200000000, 58.00, larp.exe!host_tick\n",
+            encoding="utf-8",
+        )
+        md_samples = "\n".join(
+            ap.analyze_xperf_txt(
+                xperf,
+                pdata=table,
+                known_rvas={0x0326_1FD0: "p78_bucket_build"},
+                guest_rva_samples=[(0x0326_2010, 42.0)],
+                guest_larp_total_override=100.0,
+                guest_weight_label="Samples",
+                guest_meta_extra=["**ETL Extractor:** `42` guest / `100` `larp.exe` samples"],
+            )
+        )
+        self.assertIn("| Rank | Function / Known Symbol | RVA Range (Size) | Samples | Share of Guest | Share of `larp.exe` |", md_samples)
+        self.assertIn("42 | **100.00%** | 42.00%", md_samples)
+        self.assertIn("`p78_bucket_build`", md_samples)
 
 
 if __name__ == "__main__":
