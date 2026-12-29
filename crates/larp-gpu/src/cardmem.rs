@@ -2013,11 +2013,47 @@ const MOST_PRESSURE: u32 = 4;
 const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_EMERGENCY_FRAMES: u32 = 120;
+/// `7.5 s` in sixtieths of a second ([`Pace`]; previously raw frames, which took
+/// `18 s` at `25 FPS` and `12 min` at `bounces = 4`).
 const LOWER_FRAMES: u32 = 450;
-/// `85-vodka-slim`: on 8 GB cards near target, refills take 10–60 s; 300 frames
-/// missed two thirds of bounce-backs. `1950` frames + `MOST_BOUNCES = 4` + decay.
+/// `32.5 s` in sixtieths of a second ([`Pace`]).
 const BOUNCE_FRAMES: u32 = 1950;
 const MOST_BOUNCES: u32 = 4;
+
+/// Maximum sixtieths of a second one frame can credit toward calm recovery: a
+/// longer frame (load/stall/pause) is not calm (`02-larpcity #1653`, `A-08`).
+const PACE_MOST: u64 = 6;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Pace {
+    last_us: Option<u64>,
+    /// Uncredited remainder in 60ths of a microsecond.
+    rest: u64,
+}
+
+impl Pace {
+    const NEW: Self = Self { last_us: None, rest: 0 };
+
+    fn frame(&mut self, now_us: u64) -> u32 {
+        let passed = self.last_us.replace(now_us).map_or(0, |last| now_us.saturating_sub(last));
+        let units = passed.saturating_mul(60).saturating_add(self.rest);
+        let sixtieths = units / 1_000_000;
+        // Keep fractional carry on sub-1/60s (120/240 FPS) and normal frames;
+        // drop carry only when clamping a stall/load frame.
+        if sixtieths > PACE_MOST {
+            self.rest = 0;
+            PACE_MOST as u32
+        } else {
+            self.rest = units % 1_000_000;
+            sixtieths as u32
+        }
+    }
+}
+
+fn pace_clock_us() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
 
 static PRESSURE_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -2044,6 +2080,7 @@ struct Pressure {
     last_lower_frame: u64,
     since_lower: u32,
     bounces: u32,
+    pace: Pace,
 }
 
 impl Pressure {
@@ -2056,10 +2093,21 @@ impl Pressure {
             last_lower_frame: 0,
             since_lower: u32::MAX,
             bounces: 0,
+            pace: Pace::NEW,
         }
     }
 
+    #[cfg(test)]
     fn step(&mut self, s: PressureSampleInput, frame: u64) -> Option<(u32, bool)> {
+        let elapsed = if self.last_frame == 0 {
+            1u32
+        } else {
+            frame.saturating_sub(self.last_frame).clamp(1, 16) as u32
+        };
+        self.step_paced(s, frame, elapsed)
+    }
+
+    fn step_paced(&mut self, s: PressureSampleInput, frame: u64, calm: u32) -> Option<(u32, bool)> {
         let elapsed = if self.last_frame == 0 {
             1u32
         } else {
@@ -2068,7 +2116,7 @@ impl Pressure {
         self.last_frame = frame;
         if self.since_lower != u32::MAX {
             let prev = self.since_lower;
-            self.since_lower = prev.saturating_add(elapsed);
+            self.since_lower = prev.saturating_add(calm);
             if prev / BOUNCE_FRAMES < self.since_lower / BOUNCE_FRAMES {
                 self.bounces = self.bounces.saturating_sub(1);
             }
@@ -2105,7 +2153,7 @@ impl Pressure {
             // Expire residual bounce backoff after a full quiet interval at level 0
             // so a later unrelated spike does not pay stale backoff (`02-larpcity #708`).
             if self.bounces != 0 {
-                self.calm = self.calm.saturating_add(elapsed);
+                self.calm = self.calm.saturating_add(calm);
                 if self.calm >= LOWER_FRAMES {
                     self.bounces = 0;
                     self.calm = 0;
@@ -2115,12 +2163,12 @@ impl Pressure {
             }
             return None;
         }
-        // Above `CARD_OVER_MOST` (emergency L3/L4): recover quickly (120 frames) once
+        // Above `CARD_OVER_MOST` (emergency L3/L4): recover quickly (120 sixtieths = 2 s) once
         // card is under budget and refusals stopped or near-band protection holds (`12-funk-larp 485522a7`).
         // Do not restore finer near mips while the PC itself is short of RAM (`01-vodka cd44b4d4`).
         if self.level > CARD_OVER_MOST {
             if !s.card_over_budget && !s.low_ram && (s.refused == 0 || s.protect_near) {
-                self.calm = self.calm.saturating_add(elapsed);
+                self.calm = self.calm.saturating_add(calm);
                 if self.calm >= LOWER_EMERGENCY_FRAMES {
                     self.level -= 1;
                     self.calm = 0;
@@ -2140,7 +2188,7 @@ impl Pressure {
             return None;
         }
         let need_calm = LOWER_FRAMES << self.bounces;
-        self.calm = self.calm.saturating_add(elapsed);
+        self.calm = self.calm.saturating_add(calm);
         if self.calm >= need_calm {
             self.level -= 1;
             self.calm = 0;
@@ -2623,7 +2671,8 @@ pub(crate) fn pressure_tick() {
     };
     let frame = crate::frame::current();
     let Ok(mut p) = PRESSURE.try_lock() else { return };
-    if let Some((lvl, raised)) = p.step(sample, frame) {
+    let calm = p.pace.frame(pace_clock_us());
+    if let Some((lvl, raised)) = p.step_paced(sample, frame, calm) {
         PRESSURE_LEVEL.store(lvl, Relaxed);
         tracing::info!(
             level = lvl,
@@ -4333,6 +4382,85 @@ mod tests {
         assert!(!super::budget_triggers_share_for(6 << 30, false, false, 0, false, true));
         assert!(super::budget_triggers_share_for(6 << 30, false, false, 0, false, false));
         assert!(super::budget_triggers_share_for(6 << 30, false, true, 0, false, true));
+    }
+
+    #[test]
+    fn pace_recovers_by_wall_clock_and_clamps_stall_frames() {
+        use super::{PACE_MOST, Pace, Pressure, PressureSampleInput};
+
+        let mut pace = Pace::NEW;
+        assert_eq!(pace.frame(0), 0);
+        // 25 FPS = 40,000 us/frame => 2.4 sixtieths/frame -> [2, 2, 3, 2, 3] (sum = 12 = 0.2 s).
+        let got: Vec<u32> = (1..=5).map(|i| pace.frame(i * 40_000)).collect();
+        assert_eq!(got, vec![2, 2, 3, 2, 3]);
+        // Stall of 2 s clamps to PACE_MOST (6) and drops fractional remainder.
+        assert_eq!(pace.frame(200_000 + 2_000_000), PACE_MOST as u32);
+        assert_eq!(pace.rest, 0);
+        // 60 FPS = 16,667 us/frame -> 1 sixtieth.
+        assert_eq!(pace.frame(2_200_000 + 16_667), 1);
+
+        // 120 FPS = 8,333 us/frame accumulates sub-1/60s carry instead of forcing >=1/frame.
+        let mut pace120 = Pace::NEW;
+        assert_eq!(pace120.frame(0), 0);
+        assert_eq!(pace120.frame(8_333), 0);
+        assert_eq!(pace120.frame(16_666), 0);
+        assert_eq!(pace120.frame(24_999), 1);
+
+        // Full recovery at 25 FPS completes in ~7.5 s (~188 elapsed intervals), not 450 frames (18 s).
+        let hot = PressureSampleInput {
+            refused: 0,
+            ram_held: false,
+            low_ram: false,
+            card_over: true,
+            card_over_budget: false,
+            protect_near: false,
+        };
+        let calm = PressureSampleInput { card_over: false, ..hot };
+        let mut p = Pressure::new();
+        let mut frame = 1u64;
+        for _ in 0..8 {
+            p.step_paced(hot, frame, 1);
+            frame += 1;
+        }
+        assert_eq!(p.level, 1);
+        let mut now_us = 0u64;
+        let mut calm_frames = 0u32;
+        while p.level > 0 && calm_frames < 250 {
+            let units = p.pace.frame(now_us);
+            p.step_paced(calm, frame, units);
+            frame += 1;
+            calm_frames += 1;
+            now_us += 40_000;
+        }
+        assert_eq!(p.level, 0);
+        assert!(
+            (187..=190).contains(&calm_frames),
+            "expected ~7.5s recovery at 25 FPS, got {calm_frames} frames"
+        );
+
+        // Full recovery at 120 FPS (8,333 us/frame) also takes ~7.5 s (~901 elapsed intervals,
+        // 902 calls incl. initial seed), not ~450 frames (3.75 s).
+        let mut p120 = Pressure::new();
+        let mut frame120 = 1u64;
+        for _ in 0..8 {
+            p120.step_paced(hot, frame120, 1);
+            frame120 += 1;
+        }
+        assert_eq!(p120.level, 1);
+        let mut now120_us = 0u64;
+        let mut calm120_frames = 0u32;
+        while p120.level > 0 && calm120_frames < 1000 {
+            let units = p120.pace.frame(now120_us);
+            p120.step_paced(calm, frame120, units);
+            frame120 += 1;
+            calm120_frames += 1;
+            now120_us += 8_333;
+        }
+        assert_eq!(p120.level, 0);
+        assert!(
+            (900..=904).contains(&calm120_frames),
+            "expected ~7.5s recovery at 120 FPS, got {calm120_frames} frames"
+        );
     }
 
     #[test]
