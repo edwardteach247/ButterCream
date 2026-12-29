@@ -43,3 +43,4 @@ pub mod hle;
 pub mod ns3_95;
 pub mod recomp;
 pub mod w24;
+pub mod w26;

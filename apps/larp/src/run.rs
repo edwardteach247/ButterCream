@@ -608,6 +608,22 @@ pub fn run(
             unsafe { crate::record_queue::install_deferred(image.base()) };
         }
     }
+    // S-05 (`02-larpcity 3a4f5ef43` #1636): wait for room in the retail 128-slot
+    // recording-job ring when `LF_RING` is inactive (no collision with `subrender_order`
+    // or `record_queue`; `.pdata`-safe SEH thunk).
+    {
+        let img_size = larp_loader::mapped_image_size(image.base())
+            .unwrap_or(image.info().size_of_image as usize);
+        // SAFETY: `subrender_order::install` finished and no title thread runs yet.
+        unsafe {
+            crate::subrender_room::install(
+                &hash,
+                image.base(),
+                img_size,
+                crate::subrender_order::lf_ring_active(),
+            );
+        }
+    }
     // Install LarpCeption Waves 1-7 phase splits (4-way lighting, P11, RT phase=78 boost, dynamic ready-aware pop).
     crate::subrender_lpt::install(&hash, image.base(), subrender_threads, order_active);
     // Scale frame task graph parallel-for batch contexts (default 4x via LARP_JOBPOOL_SCALE, 45-larp-frontier),
@@ -732,6 +748,11 @@ pub fn run(
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::audio_ring::install(&hash, image.base());
+    {
+        let img_size = larp_loader::mapped_image_size(image.base())
+            .unwrap_or(image.info().size_of_image as usize);
+        crate::audio_slots::install(&hash, image.base(), img_size);
+    }
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base()).map_err(anyhow::Error::msg)?;
     // Preserve `hooks::capacities`'s 3,840 MiB expansion while enforcing the 2,199 MiB
@@ -1051,6 +1072,7 @@ pub fn run(
         );
     }
     crate::subrender_order::at_exit();
+    crate::audio_slots::at_exit();
     let gc_skips = crate::titlefixes::gc_mark_null_skips();
     if gc_skips != 0 {
         tracing::warn!(

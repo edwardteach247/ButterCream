@@ -4522,19 +4522,103 @@ pub fn title_memory_view_again(at: usize, len: usize) {
     unguarded(at, len);
 }
 
+/// The view over title memory `[at, at + len)` has just been taken away and
+/// replaced by a placeholder. A refresh racing between the pre-unmap notice and
+/// `UnmapViewOfFile2` can have re-guarded it; forgetting guards again here
+/// ensures a newly mapped read-write view never inherits a stale guard record.
+/// Do not call after the next view is mapped.
+pub fn title_memory_unmapped(at: usize, len: usize) {
+    forget_guards(at, len, Shown::Nothing);
+}
+
+/// [`title_memory_remapped`] for new contents that are already mapped, before
+/// `title_memory_view` announces them. Any block guarded by a racing refresh
+/// gets `PAGE_READWRITE` restored under lock before its guard note is cleared
+/// so the title never faults on a read-only block with no note.
+pub fn title_memory_mapped(at: usize, len: usize) {
+    crate::finals::remapped(at, len);
+    #[cfg(feature = "diagnostics")]
+    let _counted = crate::vmcalls::remapped(len);
+    forget_guards(at, len, Shown::NewView);
+    prune_journals(at, len);
+}
+
+/// The OS refused to unmap `[at, at + len)` after its guards were dropped:
+/// restore `PAGE_READWRITE` under the guards lock before clearing metadata so
+/// the surviving view cannot remain read-only without a guard record.
+pub fn title_memory_view_stays(at: usize, len: usize) {
+    forget_guards(at, len, Shown::OldView);
+}
+
+/// Guards `[at, at + len)` as a refresh would, returning written pages.
+#[doc(hidden)]
+pub fn title_memory_refreshed(at: usize, len: usize) -> Option<Vec<usize>> {
+    guard(at, at.saturating_add(len)).map(|(pages, _note)| pages)
+}
+
 /// [`title_memory_remapped`] and [`title_memory_view_again`]: the views
 /// told of `[at, at + len)` are forgotten and its guards given up.
 fn unguarded(at: usize, len: usize) {
+    forget_guards(at, len, Shown::Nothing);
+}
+
+/// What a range shows when its guards are forgotten, determining whether page
+/// protections must be restored to `PAGE_READWRITE` before clearing metadata.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// Nothing, or a view about to go: protections go with it.
+    Nothing,
+    /// A view mapped read-write, possibly guarded by a racing refresh.
+    NewView,
+    /// The old view stayed mapped after a failed unmap; restore write access.
+    OldView,
+}
+
+/// Gives up the guards of `[at, at + len)` under `BLOCK_LOCKS -> GUARDS`.
+fn forget_guards(at: usize, len: usize, shown: Shown) {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
     if len == 0 {
         return;
     }
-    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    let end = at.saturating_add(len);
+    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
     let range = first..last;
-    let _stripes = lock_block_stripes(at, at.saturating_add(len));
+    let _stripes = lock_block_stripes(at, end);
     let mut g = guards_mut();
-    crate::titleviews::views_gone(at, len);
+    // Restore write access BEFORE dropping guard notes, under `BLOCK_LOCKS -> GUARDS`,
+    // so no block can be left read-only without a guard record.
+    match shown {
+        Shown::Nothing => {
+            crate::titleviews::views_gone(at, len);
+        }
+        Shown::NewView => {
+            if first + 1 == last {
+                if g.protected.contains(&first) {
+                    let _ = set_block(first, PAGE_READWRITE);
+                }
+            } else if !g.protected.is_empty() {
+                let blocks: Vec<usize> = g.protected.range(range.clone()).collect();
+                for block in blocks {
+                    let _ = set_block(block, PAGE_READWRITE);
+                }
+            }
+            crate::titleviews::views_gone(at, len);
+        }
+        Shown::OldView => {
+            let mut old = 0u32;
+            // SAFETY: surviving view of title memory whose unmap failed; only protection changes.
+            unsafe {
+                VirtualProtect(
+                    (first * BLOCK) as *const _,
+                    (last - first) * BLOCK,
+                    PAGE_READWRITE,
+                    &mut old,
+                );
+            }
+        }
+    }
     PUBLISHED.clear_range(first, last);
-    bump_region_epochs(at, at.saturating_add(len));
+    bump_region_epochs(at, end);
     g.uncover(first, last);
     g.remap_epoch = g.remap_epoch.wrapping_add(1);
     VIEW_EPOCH.fetch_add(1, Ordering::Release);
