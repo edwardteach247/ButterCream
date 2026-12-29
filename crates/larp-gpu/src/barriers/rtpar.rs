@@ -580,7 +580,7 @@ pub(crate) fn prepare(list: &HostList, ranges: &[(u64, u64)], top: bool) -> Prep
         if prep == Prep::Ranges && g.access[1] != super::ACCESS_COMMON && g.access[1] != super::ACCESS_NO_ACCESS {
             g.access[1] |= ACCESS_RTAS_WRITE;
         }
-        super::record_for_list(list, &[g], &[], &[]);
+        emit_rtpar_global(list, g);
         C[C_SETTLED].fetch_add(1, Relaxed);
     }
     prep
@@ -665,7 +665,7 @@ pub(crate) fn prepare_copy(
         if g.access[1] != super::ACCESS_COMMON && g.access[1] != super::ACCESS_NO_ACCESS {
             g.access[1] |= ACCESS_RTAS_WRITE;
         }
-        super::record_for_list(list, &[g], &[], &[]);
+        emit_rtpar_global(list, g);
         C[C_SETTLED].fetch_add(1, Relaxed);
     }
     prep
@@ -794,9 +794,19 @@ fn settle_slow(list: &HostList) -> bool {
     let Some(g) = take_held_slow(list, list.loom.has_raytracing()) else {
         return false;
     };
-    super::record_for_list(list, &[g], &[], &[]);
+    emit_rtpar_global(list, g);
     list.loom.mark_rt_producers_dirty();
     true
+}
+
+#[inline]
+fn emit_rtpar_global(list: &HostList, g: Global) {
+    if !crate::rt::enhanced_barriers() {
+        // SAFETY: `list` is open during `prepare` / `prepare_copy` / `settle`.
+        unsafe { crate::rt::emit_legacy_uav_barrier(list) };
+    } else {
+        super::record_for_list(list, &[g], &[], &[]);
+    }
 }
 
 /// Resets held RT barrier state when `list` is opened/reset.

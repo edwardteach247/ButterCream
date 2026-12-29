@@ -18827,7 +18827,7 @@ fn emit_buffer_barriers(l: &HostList, count: usize, mut make: impl FnMut(usize) 
 /// uses scoped enhanced global barriers around host RT builds and copies so
 /// graphics/render-target/depth-stencil work is not drained.
 #[inline(always)]
-fn enhanced_barriers() -> bool {
+pub(crate) fn enhanced_barriers() -> bool {
     static CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
     let v = CACHE.load(Ordering::Relaxed);
     if v != u8::MAX {
@@ -18941,8 +18941,38 @@ impl RawBufferBarrier {
 ///
 /// # Safety
 /// `l` must be open and every referenced buffer must live until list retire.
+/// Emits a single legacy `D3D12_RESOURCE_BARRIER_TYPE_UAV` (`pResource = NULL`)
+/// barrier when `LARP_RT_ENHANCED_BARRIERS=0`, allowing `COMPUTE`/`DIRECT` RT
+/// builds to bypass `list7.Barrier([RT_BUILD, RT_BUILD])` without mixing legacy
+/// layout transitions (`5060-lead` 21-run `RelayStuck` unified law).
+///
+/// # Safety
+/// `l` must be open.
+pub(crate) unsafe fn emit_legacy_uav_barrier(l: &HostList) {
+    use std::mem::ManuallyDrop;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_UAV_BARRIER,
+    };
+    let barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: ManuallyDrop::new(None) }),
+        },
+    };
+    // SAFETY: an open command list; `pResource == None` is a valid global UAV barrier.
+    unsafe { l.list.ResourceBarrier(&[barrier]) };
+    crate::barriers::note_cbv_write_barrier();
+}
+
 pub(super) unsafe fn rt_buffer_barriers(l: &HostList, barriers: &[RawBufferBarrier]) {
     if barriers.is_empty() {
+        return;
+    }
+    if !enhanced_barriers() {
+        // SAFETY: caller guarantees `l` is open.
+        unsafe { emit_legacy_uav_barrier(l) };
         return;
     }
     let group = D3D12_BARRIER_GROUP {
@@ -18959,7 +18989,8 @@ pub(super) unsafe fn rt_buffer_barriers(l: &HostList, barriers: &[RawBufferBarri
     }
 }
 
-/// Emits one global enhanced barrier on `l`.
+/// Emits one global enhanced barrier on `l` (or a legacy NULL UAV barrier when
+/// `LARP_RT_ENHANCED_BARRIERS=0`).
 ///
 /// # Safety
 /// `l` must be open.
@@ -18968,6 +18999,11 @@ unsafe fn rt_global_barrier(
     sync: [D3D12_BARRIER_SYNC; 2],
     access: [D3D12_BARRIER_ACCESS; 2],
 ) {
+    if !enhanced_barriers() {
+        // SAFETY: caller guarantees `l` is open.
+        unsafe { emit_legacy_uav_barrier(l) };
+        return;
+    }
     let global = D3D12_GLOBAL_BARRIER {
         SyncBefore: sync[0],
         SyncAfter: sync[1],
