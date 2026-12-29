@@ -2066,7 +2066,8 @@ fn write_one_with(
     let plain_zlib = entry.key.plain_zlib();
     let small_zlib = plain_zlib && is_small_zlib_len(loc.len);
     if HEADER + len > store.cap
-        || (plain_zlib && (len > store.zlib_cap || (small_zlib && len > store.small_zlib_cap)))
+        || (plain_zlib && len > store.zlib_cap)
+        || (small_zlib && !store.zlib_fits(len, true))
     {
         OVER_CAP.fetch_add(1, Relaxed);
         return Ok(());
@@ -2103,13 +2104,13 @@ fn write_one_with(
         }
         ENTRIES.store(remaining as u64, Relaxed);
     }
-    if plain_zlib && !store.zlib_fits(len, small_zlib) {
+    if plain_zlib && !small_zlib && !store.zlib_fits(len, false) {
         let (remaining, ev_count, ev_zlib, ev_small_zlib) = store.index.evict_oldest_plain_zlib(
             &mut files.by_off,
             loc.offset,
             end,
             len,
-            small_zlib,
+            false,
             store.zlib_bytes.load(Relaxed),
             store.small_zlib_bytes.load(Relaxed),
             store.zlib_cap,
@@ -2822,7 +2823,15 @@ impl Wanted<'_> {
             }
             if self.key.plain_zlib() {
                 let small_zlib = u32::try_from(bytes.len()).is_ok_and(is_small_zlib_len);
-                if record_len > store.zlib_cap || (small_zlib && record_len > store.small_zlib_cap) {
+                if small_zlib {
+                    // BNT-093: small plain-ZLIB (512 KiB..4 MiB) must NEVER trigger
+                    // cap-driven ring eviction, which advances `files.head` around the
+                    // 12 GiB ring and physically overwrites warm >=4 MiB whales.
+                    if !store.zlib_fits(record_len, true) {
+                        OVER_CAP.fetch_add(1, Relaxed);
+                        return None;
+                    }
+                } else if record_len > store.zlib_cap {
                     OVER_CAP.fetch_add(1, Relaxed);
                     return None;
                 }
@@ -3361,14 +3370,14 @@ mod tests {
         assert!(store.index.contains_key(&k_z1));
         assert_eq!(store.zlib_bytes.load(Relaxed), rec_len);
 
-        // Second plain-zlib entry evicts the older plain-zlib entry (never BCPack)
-        // to stay inside `zlib_cap` instead of permanently locking out new entries.
+        // Second `<4 MiB` plain-zlib entry is rejected (`OVER_CAP`) instead of
+        // churning the ring (BNT-093), while BCPack still stores cleanly.
         put_key(&store, &mut files, k_z2, 2, &mut buf);
-        assert!(!store.index.contains_key(&k_z1));
-        assert!(store.index.contains_key(&k_z2));
+        assert!(store.index.contains_key(&k_z1));
+        assert!(!store.index.contains_key(&k_z2));
         put_key(&store, &mut files, k_bc1, 3, &mut buf);
         assert!(store.index.contains_key(&k_bc1));
-        assert!(store.index.contains_key(&k_z2));
+        assert!(store.index.contains_key(&k_z1));
         assert_eq!(store.zlib_bytes.load(Relaxed), rec_len);
 
         // Reload restores `zlib_bytes` from surviving plain-zlib entries.
@@ -3378,20 +3387,20 @@ mod tests {
         let mut files2 = load_with_zlib_min(&reloaded, &dir, 0).unwrap();
         assert_eq!(reloaded.zlib_bytes.load(Relaxed), rec_len);
 
-        // Wrapping the ring with BCPack evicts `k_z2` and releases its `zlib_bytes`.
+        // Wrapping the ring with BCPack evicts `k_z1` and releases its `zlib_bytes`.
         for i in 0..3u64 {
             let k_bc = Key::of(&f, &request(0x4000 + i * 0x1000, 64));
             put_key(&reloaded, &mut files2, k_bc, 10 + i, &mut buf);
         }
-        assert!(!reloaded.index.contains_key(&k_z2));
+        assert!(!reloaded.index.contains_key(&k_z1));
         assert_eq!(reloaded.zlib_bytes.load(Relaxed), 0);
 
-        // Now `k_z1` fits again, and `remove_if_eq` releases it.
-        put_key(&reloaded, &mut files2, k_z1, 20, &mut buf);
+        // Now `k_z2` fits again, and `remove_if_eq` releases it.
+        put_key(&reloaded, &mut files2, k_z2, 20, &mut buf);
         assert_eq!(reloaded.zlib_bytes.load(Relaxed), rec_len);
         assert_eq!(reloaded.small_zlib_bytes.load(Relaxed), rec_len);
-        let loc = reloaded.index.get(&k_z1).unwrap();
-        assert!(reloaded.index.remove_if_eq(&k_z1, loc));
+        let loc = reloaded.index.get(&k_z2).unwrap();
+        assert!(reloaded.index.remove_if_eq(&k_z2, loc));
         reloaded.sub_zlib_bytes(
             loc.record_len(),
             if is_small_zlib_len(loc.len) { loc.record_len() } else { 0 },
@@ -3415,7 +3424,7 @@ mod tests {
         // `>= NOBUF_MIN_BYTES` record so `k_s1` and `k_b1` both fit without wrapping on
         // NVMe SSDs, while `k_b2` wraps back to the exact same aligned start as `k_s1`.
         let sec_pad = 65_536u64;
-        let cap = HEADER + sec_pad + rec_small + sec_pad + rec_small + sec_pad + rec_big + 10;
+        let cap = HEADER + sec_pad + rec_small + sec_pad + rec_big + 10;
         let mut store = store_in(&dir, cap);
         store.zlib_cap = rec_small + rec_big;
         store.small_zlib_cap = rec_small;
@@ -3443,14 +3452,14 @@ mod tests {
         assert_eq!(store.zlib_bytes.load(Relaxed), rec_small);
         assert_eq!(store.small_zlib_bytes.load(Relaxed), rec_small);
 
-        // Second `<4 MiB` entry evicts the oldest `<4 MiB` entry (`k_s1`) inside
-        // `small_zlib_cap`, while `>=4 MiB` still fits without starving either tier.
+        // Second `<4 MiB` entry is rejected (`OVER_CAP`) once `small_zlib_cap` is full
+        // (never wrapping the ring to destroy whales, BNT-093), while `>=4 MiB` still fits.
         put_key(&store, &mut files, k_s2, small_sz, 2, &mut buf);
-        assert!(!store.index.contains_key(&k_s1));
-        assert!(store.index.contains_key(&k_s2));
+        assert!(store.index.contains_key(&k_s1));
+        assert!(!store.index.contains_key(&k_s2));
         put_key(&store, &mut files, k_b1, big_sz, 3, &mut buf);
         assert!(store.index.contains_key(&k_b1));
-        assert!(store.index.contains_key(&k_s2));
+        assert!(store.index.contains_key(&k_s1));
         assert_eq!(store.zlib_bytes.load(Relaxed), rec_small + rec_big);
         assert_eq!(store.small_zlib_bytes.load(Relaxed), rec_small);
 
@@ -3463,14 +3472,14 @@ mod tests {
         assert_eq!(reloaded.zlib_bytes.load(Relaxed), rec_small + rec_big);
         assert_eq!(reloaded.small_zlib_bytes.load(Relaxed), rec_small);
 
-        // Wrapping the ring with a new `>=4 MiB` record evicts both `k_s2` and `k_b1`,
+        // Wrapping the ring with a new `>=4 MiB` record evicts both `k_s1` and `k_b1`,
         // releasing `small_zlib_bytes` to 0 and leaving `zlib_bytes` equal to `rec_big`.
         let mut zb2 = request(0x4000, big_sz as u32);
         zb2.options = ZLIB;
         let k_b2 = Key::of(&f, &zb2);
         reloaded.zlib_cap = rec_small + rec_big * 2;
         put_key(&reloaded, &mut files2, k_b2, big_sz, 4, &mut buf);
-        assert!(!reloaded.index.contains_key(&k_s2));
+        assert!(!reloaded.index.contains_key(&k_s1));
         assert!(!reloaded.index.contains_key(&k_b1));
         assert!(reloaded.index.contains_key(&k_b2));
         assert_eq!(reloaded.small_zlib_bytes.load(Relaxed), 0);
@@ -4168,6 +4177,71 @@ mod tests {
         assert!(reloaded.zlib_bytes.load(Relaxed) <= reloaded.zlib_cap);
 
         drop(files2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn small_zlib_over_cap_never_evicts_whales_or_advances_ring() {
+        let f = file();
+        let dir = dir("small-zlib-over-cap-no-wrap");
+        let whale_sz = 4 * 1024 * 1024;
+        let small_sz = 512 * 1024;
+        let rec_whale = (RECORD_HEAD + f.path.len() + whale_sz) as u64;
+        let rec_small = (RECORD_HEAD + f.path.len() + small_sz) as u64;
+        // Ring holds 2 whales + 2 small entries tightly so any extra small writes would wrap & destroy whales.
+        let cap = HEADER + rec_whale * 2 + rec_small * 2 + 1024;
+        let mut store = store_in(&dir, cap);
+        store.zlib_cap = rec_whale * 2 + rec_small * 2;
+        store.small_zlib_cap = rec_small * 2;
+        let mut files = load_with_options(&store, &dir, 0, Some(0)).unwrap();
+        let mut buf = Vec::new();
+        let mut put_raw = |files: &mut Files, key: Key, sz: usize, fill: u8| {
+            let data = vec![fill; sz];
+            PENDING.fetch_add(data.len() as u64, Relaxed);
+            let entry = Entry { key, path: f.path.clone(), bytes: Kept(data, None) };
+            write_one_with(&store, files, &entry, &mut buf, false).unwrap();
+        };
+
+        let make_key = |off: u64, sz: usize| {
+            let mut r = request(off, sz as u32);
+            r.options = ZLIB;
+            Key::of(&f, &r)
+        };
+        let kw0 = make_key(0x10_0000, whale_sz);
+        let kw1 = make_key(0x100_0000, whale_sz);
+        let ks0 = make_key(0x200_0000, small_sz);
+        let ks1 = make_key(0x210_0000, small_sz);
+        put_raw(&mut files, kw0, whale_sz, 1);
+        put_raw(&mut files, kw1, whale_sz, 2);
+        put_raw(&mut files, ks0, small_sz, 3);
+        put_raw(&mut files, ks1, small_sz, 4);
+
+        let head_before = files.head;
+        let data_len_before = files.data_len;
+        let index_end_before = files.index_end;
+        let (ev_before, _) = zlib_cap_evicted_stats();
+        let over_before = OVER_CAP.load(Relaxed);
+
+        // 10 more small_zlib misses must ALL drop to OVER_CAP without advancing `files.head`,
+        // triggering evictions, rewriting `index.bin`, or overwriting warm >=4 MiB whales.
+        for i in 0..10u64 {
+            let ks = make_key(0x300_0000 + i * 0x10_0000, small_sz);
+            put_raw(&mut files, ks, small_sz, (10 + i) as u8);
+            assert!(!store.index.contains_key(&ks));
+        }
+
+        assert_eq!(files.head, head_before, "small_zlib over cap must never advance ring head");
+        assert_eq!(files.data_len, data_len_before);
+        assert_eq!(files.index_end, index_end_before);
+        assert_eq!(zlib_cap_evicted_stats().0, ev_before);
+        assert!(OVER_CAP.load(Relaxed) >= over_before + 10);
+        assert!(store.index.contains_key(&kw0), "warm whale 0 must survive small_zlib flood");
+        assert!(store.index.contains_key(&kw1), "warm whale 1 must survive small_zlib flood");
+        assert!(store.index.contains_key(&ks0));
+        assert!(store.index.contains_key(&ks1));
+        assert_eq!(store.small_zlib_bytes.load(Relaxed), rec_small * 2);
+
+        drop(files);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
