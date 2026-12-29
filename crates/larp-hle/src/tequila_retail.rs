@@ -205,7 +205,10 @@ extern "system" fn csm_res_detour(
     original(out, quality, clamp, half, out_bias);
     if half == 0 && !out_bias.is_null() {
         let gain = csm_gain_of(quality, CSM_HIGH_RES.load(Ordering::Relaxed));
-        CSM_GAIN_BITS.store(gain.to_bits(), Ordering::Relaxed);
+        let prev = f32::from_bits(CSM_GAIN_BITS.swap(gain.to_bits(), Ordering::Relaxed));
+        if gain > 1.0 && prev <= 1.0 {
+            tracing::info!(quality, gain, high_res = CSM_HIGH_RES.load(Ordering::Relaxed), "tequila_retail: csm_res active (3072 High CSM)");
+        }
     }
 }
 
@@ -246,7 +249,10 @@ extern "system" fn csm_bubble_detour(out_sphere: *mut [f32; 4], arg1: f32, arg2:
     // SAFETY: `apply_crisp_sun_shadows` stored the verified trampoline with Win64 ABI.
     let original: Original = unsafe { std::mem::transmute(CSM_BUBBLE_ORIG.load(Ordering::Acquire)) };
     if FOR_C0.replace(false) && csm_full_c0_when_larger(csm_gain()) {
-        CSM_C0_WIDENED.fetch_add(1, Ordering::Relaxed);
+        let n = CSM_C0_WIDENED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 {
+            tracing::info!(widened = n, "tequila_retail: csm_c0_widened active (full C0 frustum on 3072 CSM)");
+        }
         return 0;
     }
     original(out_sphere, arg1, arg2)
@@ -286,21 +292,35 @@ pub fn apply_crisp_sun_shadows(base: usize, build_id: &str, vram_gib: u64) -> Cr
         tracing::warn!("tequila_retail: csm_crisp=skipped_mismatch (csm_tight_c0_call)");
         return CrispShadowOutcome::SkippedMismatch;
     };
-    // SAFETY: caller guarantees mapped retail image at `base`.
-    if unsafe {
-        !matches_at(base, csm_crisp::CSM_RES_TABLE_RVA, &csm_crisp::CSM_RES_TABLE_STOCK)
-            || !matches_at(
-                base,
-                csm_crisp::LOCAL_BUBBLE_SPHERE_RVA,
-                &csm_crisp::LOCAL_BUBBLE_SPHERE_ENTRY,
-            )
-    } {
-        tracing::warn!("tequila_retail: csm_crisp=skipped_mismatch (table_or_bubble)");
+    // Decode live `call rel32` target at `c0_call_addr`: resolves to `LOCAL_BUBBLE_SPHERE_RVA`
+    // on stock PE or to BOLT's `.texthot` relocated function when `V3-2.5 BOLT` is active.
+    // SAFETY: `c0_call_addr` is a verified 5-byte `call rel32` inside the mapped retail image.
+    let call_bytes = unsafe { read_bytes(c0_call_addr, 5) };
+    if call_bytes[0] != 0xE8 {
+        tracing::warn!("tequila_retail: csm_crisp=skipped_mismatch (csm_tight_c0_opcode)");
+        return CrispShadowOutcome::SkippedMismatch;
+    }
+    let rel32 = i32::from_le_bytes([call_bytes[1], call_bytes[2], call_bytes[3], call_bytes[4]]);
+    let bubble_addr = c0_call_addr
+        .wrapping_add(5)
+        .wrapping_add(rel32 as isize as usize);
+    // SAFETY: caller guarantees mapped retail image at `base`; `bubble_addr` is verified against
+    // the exact 10-byte `ComputeBubbleSphere` prologue before patching any byte.
+    if bubble_addr == 0
+        || unsafe {
+            !matches_at(base, csm_crisp::CSM_RES_TABLE_RVA, &csm_crisp::CSM_RES_TABLE_STOCK)
+                || read_bytes(bubble_addr, csm_crisp::LOCAL_BUBBLE_SPHERE_ENTRY.len())
+                    != csm_crisp::LOCAL_BUBBLE_SPHERE_ENTRY
+        }
+    {
+        tracing::warn!(
+            bubble_rva = format_args!("{:#x}", bubble_addr.wrapping_sub(base)),
+            "tequila_retail: csm_crisp=skipped_mismatch (table_or_bubble)"
+        );
         return CrispShadowOutcome::SkippedMismatch;
     }
 
     let table_addr = resolve_rva(base, csm_crisp::CSM_RES_TABLE_RVA);
-    let bubble_addr = resolve_rva(base, csm_crisp::LOCAL_BUBBLE_SPHERE_RVA);
     let mut patched_table = csm_crisp::CSM_RES_TABLE_STOCK;
     patched_table[8..12].copy_from_slice(&csm_crisp::CSM_HIGH_CRISP.to_le_bytes());
 

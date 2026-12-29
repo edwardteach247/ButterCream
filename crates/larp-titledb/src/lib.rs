@@ -1753,7 +1753,13 @@ pub const RETAIL_1_0_2_1_SYMBOLS: &[SymbolEntry] = &[
         id: SymbolId::CsmTightC0Call,
         name: "csm_tight_c0_call",
         rva: 0x0098_142E,
-        prologue_mask: exact_bytes![0xE8, 0xBD, 0xCC, 0x96, 0xFF],
+        prologue_mask: &[
+            PrologueByte::Exact(0xE8),
+            PrologueByte::Wildcard,
+            PrologueByte::Wildcard,
+            PrologueByte::Wildcard,
+            PrologueByte::Wildcard,
+        ],
         subsystem: Subsystem::Graphics,
     },
     SymbolEntry {

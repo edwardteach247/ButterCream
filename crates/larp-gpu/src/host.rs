@@ -43394,6 +43394,21 @@ impl Host {
             if let Some(shot) = shot {
                 crate::screenshot::sent(self, shot);
             }
+            {
+                let to = presentq::tail_overlap();
+                let inputs = presentq::TailOverlapInputs::from_live_state(
+                    0,
+                    false,
+                    false,
+                    streamline,
+                    !streamline && crate::dlssfg::skodar_asked(),
+                );
+                let _ = to.evaluate_frame(inputs);
+                let _ = to.drain_retired_twins(FINISHED.load(Ordering::Acquire));
+                if frame == 120 || (frame > 0 && frame.is_multiple_of(600)) {
+                    tracing::info!(frame, "{}", to.format_telemetry_line());
+                }
+            }
             if let Some(on_present) = async_post
                 && !streamline
                 && !xefg_live
@@ -43491,21 +43506,6 @@ impl Host {
                 // Skodar: what Streamline's swap chain made of the present.
                 crate::dlssfg::skodar_presented(&p.swap_chain, result.is_ok());
                 presentq::after_present(self);
-                {
-                    let to = presentq::tail_overlap();
-                    let inputs = presentq::TailOverlapInputs::from_live_state(
-                        0,
-                        false,
-                        false,
-                        streamline,
-                        !streamline && crate::dlssfg::skodar_asked(),
-                    );
-                    let _ = to.evaluate_frame(inputs);
-                    let _ = to.drain_retired_twins(FINISHED.load(Ordering::Acquire));
-                    if frame > 0 && frame.is_multiple_of(600) {
-                        tracing::info!(frame, "{}", to.format_telemetry_line());
-                    }
-                }
                 crate::watchdog::mark(crate::watchdog::PRESENT, crate::watchdog::IDLE);
                 crate::watchdog::presented(frame);
                 record_flight_present_end(streamline, xefg_live, false, sl_tagged || xefg_live);
