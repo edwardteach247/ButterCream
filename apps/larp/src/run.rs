@@ -780,6 +780,15 @@ pub fn run(
     crate::hooks::frame_batch_take(&hash, image.base());
     crate::hooks::wave17_title_hooks(&hash, image.base());
     crate::hooks::vtable_guard(&hash, image.base(), image.info().size_of_image as usize);
+    // NS3-9.5: Clean-room retail 1.0.2.1 patches (`larp-titledb` symbols; `asked.rs` is
+    // Bucket 4 — subsumed by ButterCream's lazy `copyback::buffers` which only copies
+    // textures after an explicit CPU ask).
+    let _ = larp_hle::tequila_retail::apply_tree_crossfade_10m(image.base(), &hash);
+    let _ = larp_hle::tequila_retail::apply_crisp_sun_shadows(
+        image.base(),
+        &hash,
+        vram_bytes.unwrap_or(0) >> 30,
+    );
     crate::hooks::underwater_glass(&hash, image.base());
     crate::hooks::phone_exposure(&hash, image.base());
     crate::hooks::hdr_calibration_delay(&hash, image.base());
@@ -934,6 +943,15 @@ pub fn run(
     if let Some(original_exe) = original_for_bench {
         crate::viper_load::install(&image, &original_exe, bench_res)?;
         drop(original_exe);
+    }
+    // NS3-9.5: MIT Faster Startup (Zlizz3R); strictly zero-patch no-op under `bench_ipc` / `viper_load`.
+    if let Err(err) = larp_hle::tequila_retail::FasterStartup::install(
+        image.base(),
+        &hash,
+        image.info().size_of_image as usize,
+        want_bench || larp_hle::bench_ipc::is_active(),
+    ) {
+        tracing::warn!(error = %err, "tequila_retail: fast_startup install failed");
     }
     // Surgical native-Rust recompilation of verified 1.0.2.1 hot title functions
     // (installed AFTER `joinwake::install` and `viper_load::install`, before `spawn_main`;

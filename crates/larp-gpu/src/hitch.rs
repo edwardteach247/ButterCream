@@ -735,13 +735,36 @@ pub(crate) fn frame_end(dt_us: u32) -> (u64, u64) {
     let ds_refusals = DSTORAGE_REFUSALS.swap(0, Relaxed);
     let ds_peak_depth = DSTORAGE_PEAK_DEPTH.swap(DSTORAGE_DEPTH.load(Relaxed), Relaxed);
 
+    let dt_u64 = u64::from(dt_us);
+    let submit_us = extras[Extra::SubmitTotal as usize];
+    let sleep_us = extras[Extra::ReflexSleep as usize];
+    let frame_wait_us = extras[Extra::FrameWait as usize];
+    let attr_line = {
+        let mut st = HITCH_ATTR_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let usual = st.median_us();
+        let line = format_hitch_attribution(
+            crate::frame::current(),
+            dt_u64,
+            usual,
+            submit_us,
+            sleep_us,
+            frame_wait_us,
+        )
+        .filter(|_| st.allow_log(now_unix_ms.saturating_mul(1000)));
+        st.push(dt_u64);
+        line
+    };
+    if let Some(line) = attr_line {
+        let emitted = HITCH_ATTR_EMITTED.fetch_add(1, Relaxed) + 1;
+        tracing::warn!(target: "larp_gpu::hitch", "{line} emitted={emitted}");
+    }
+
     let hitch_us = config().hitch_us;
-    if hitch_us == 0 || u64::from(dt_us) < hitch_us {
+    if hitch_us == 0 || dt_u64 < hitch_us {
         return (now_unix_ms, draws_delta);
     }
 
     let dt_ms = f64::from(dt_us) / 1000.0;
-    let submit_us = extras[Extra::SubmitTotal as usize];
     let present_us = extras[Extra::PresentTotal as usize];
     let present_copy_us = extras[Extra::PresentCopy as usize];
     let present_call_us = extras[Extra::PresentCall as usize];
@@ -870,6 +893,103 @@ pub(crate) fn report_intervals(samples: &[(u64, u32, u64)]) {
     }
 }
 
+/// Compact 1-line `>50 ms` hitch attribution formatter (adapted from `20-tequila 63255c78`,
+/// strictly attribution-only — zero sleep lending). Rate-limited to one line per `500 ms`.
+const HITCH_ATTR_MIN_DT_US: u64 = 50_000;
+const HITCH_ATTR_MIN_OVER_USUAL_US: u64 = 15_000;
+const HITCH_ATTR_RATE_LIMIT_US: u64 = 500_000;
+const HITCH_ATTR_PERIODS: usize = 32;
+
+static HITCH_ATTR_EMITTED: AtomicU64 = AtomicU64::new(0);
+static HITCH_ATTR_STATE: std::sync::Mutex<HitchAttrState> =
+    std::sync::Mutex::new(HitchAttrState::new());
+
+struct HitchAttrState {
+    periods: [u64; HITCH_ATTR_PERIODS],
+    len: usize,
+    next: usize,
+    last_log_us: Option<u64>,
+}
+
+impl HitchAttrState {
+    const fn new() -> Self {
+        Self {
+            periods: [0; HITCH_ATTR_PERIODS],
+            len: 0,
+            next: 0,
+            last_log_us: None,
+        }
+    }
+
+    fn median_us(&self) -> u64 {
+        if self.len == 0 {
+            return 0;
+        }
+        let mut buf = [0u64; HITCH_ATTR_PERIODS];
+        buf[..self.len].copy_from_slice(&self.periods[..self.len]);
+        let slice = &mut buf[..self.len];
+        slice.sort_unstable();
+        slice[self.len / 2]
+    }
+
+    fn push(&mut self, dt_us: u64) {
+        if dt_us == 0 {
+            return;
+        }
+        self.periods[self.next] = dt_us;
+        self.next = (self.next + 1) % HITCH_ATTR_PERIODS;
+        if self.len < HITCH_ATTR_PERIODS {
+            self.len += 1;
+        }
+    }
+
+    fn allow_log(&mut self, at_us: u64) -> bool {
+        let ok = self
+            .last_log_us
+            .is_none_or(|prev| at_us.saturating_sub(prev) >= HITCH_ATTR_RATE_LIMIT_US);
+        if ok {
+            self.last_log_us = Some(at_us);
+        }
+        ok
+    }
+}
+
+fn format_hitch_attribution(
+    frame: u64,
+    dt_us: u64,
+    usual_us: u64,
+    submit_us: u64,
+    sleep_us: u64,
+    wait_us: u64,
+) -> Option<String> {
+    if dt_us < HITCH_ATTR_MIN_DT_US
+        || usual_us == 0
+        || dt_us <= usual_us.saturating_mul(3) / 2
+        || dt_us < usual_us.saturating_add(HITCH_ATTR_MIN_OVER_USUAL_US)
+    {
+        return None;
+    }
+    let dry_us = sleep_us.saturating_add(wait_us).min(dt_us);
+    let gpu_worked_us = dt_us.saturating_sub(dry_us);
+    let ms = |us: u64| us as f64 / 1000.0;
+    Some(format!(
+        "hitch_attr frame={frame} dt_ms={:.1} usual_ms={:.1} gpu_worked_ms={:.1} dry_idle_ms={:.1} engine_tick_ms={:.1} driver_sleep_ms={:.1} render_wait_ms={:.1}",
+        ms(dt_us),
+        ms(usual_us),
+        ms(gpu_worked_us),
+        ms(dry_us),
+        ms(submit_us),
+        ms(sleep_us),
+        ms(wait_us),
+    ))
+}
+
+/// Stage 0 counter: total 1-line `hitch_attr` warnings emitted in this process.
+#[allow(dead_code)]
+pub(crate) fn hitch_attr_emitted() -> u64 {
+    HITCH_ATTR_EMITTED.load(Relaxed)
+}
+
 /// Triggers an immediate empty flush batch on the frame-time CSV writer thread
 /// (used right before clean auto-exit on benchmark tour completion).
 pub(crate) fn flush_csv_now() {
@@ -939,5 +1059,25 @@ mod tests {
             format_split_note(2350, 750),
             " prep_send_ms=2.35 fg_lock_ms=0.75"
         );
+    }
+
+    #[test]
+    fn hitch_attribution_formats_compact_line_and_rate_limits_500ms() {
+        assert_eq!(format_hitch_attribution(8, 49_999, 16_667, 5_000, 1_000, 500), None);
+        assert_eq!(format_hitch_attribution(8, 55_000, 45_000, 5_000, 1_000, 500), None);
+        let line = format_hitch_attribution(42, 90_000, 20_000, 14_500, 20_000, 10_000).unwrap();
+        assert_eq!(
+            line,
+            "hitch_attr frame=42 dt_ms=90.0 usual_ms=20.0 gpu_worked_ms=60.0 dry_idle_ms=30.0 engine_tick_ms=14.5 driver_sleep_ms=20.0 render_wait_ms=10.0"
+        );
+        let mut st = HitchAttrState::new();
+        assert_eq!(st.median_us(), 0);
+        st.push(16_000);
+        st.push(17_000);
+        st.push(16_500);
+        assert_eq!(st.median_us(), 16_500);
+        assert!(st.allow_log(1_000));
+        assert!(!st.allow_log(400_000));
+        assert!(st.allow_log(501_000));
     }
 }

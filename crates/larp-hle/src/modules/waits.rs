@@ -425,6 +425,9 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     // An offset past the image's end is a caller above the title, and
     // reads as one.
     let place = runtime::main_image().and_then(|base| caller.checked_sub(base)).unwrap_or(0);
+    if crate::tequila_retail::FasterStartup::maybe_spin_poll(place, ms) {
+        return;
+    }
     // SAFETY: plain wait.
     larp_gpu::framewaits::title_sleep(place, ms, || {
         if place == MIXER_PACER_RET {

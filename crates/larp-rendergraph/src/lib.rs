@@ -3,8 +3,9 @@
 //! Zero `windows` COM dependencies and zero `BTreeMap`/`BTreeSet` heap allocations —
 //! compiles and verifies full 50–60 pass frame DAGs (Enhanced Barriers, `SYNC_SPLIT`
 //! hoisting, cross-segment `BoundaryBridgePlan` synthesis, pass clustering, async
-//! `COMPUTE` windows, transient resource interval aliasing, and full-overwrite clear
-//! elision) in `<80 µs` steady-state (`<50 ms` cold offline CI).
+//! `COMPUTE` windows, transient resource interval aliasing, full-overwrite clear
+//! elision, and cross-frame tail/head overlap hazard planning) in `<80 µs`
+//! steady-state (`<50 ms` cold offline CI).
 
 mod alias;
 mod arena;
@@ -13,6 +14,7 @@ mod barriers;
 mod bridge;
 pub mod cluster;
 mod null_gpu;
+pub mod overlap;
 pub mod trace;
 mod types;
 

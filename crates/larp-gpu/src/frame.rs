@@ -45,6 +45,30 @@ static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
 static TITLE_US: AtomicU32 = AtomicU32::new(16_667);
 static CAP_FPS: AtomicU32 = AtomicU32::new(0);
+static MAP_FPS_UNLOCKS: AtomicU64 = AtomicU64::new(0);
+const THIRTIETH_US: u32 = 33_333;
+
+/// True when a pause/frontend overlay is active or no 3D world frame has been
+/// rendered yet. Used by pause/map FPS unlock (`NS3-9.1` / `20-tequila 2a47aeae`).
+#[inline]
+pub(crate) fn pause_or_map_active() -> bool {
+    crate::overlay::menu_shown()
+        || crate::hdr::world_drawn_for().is_none()
+        || crate::pager::paused_now()
+}
+
+/// While paused/on-map with no film playing, allow a player FPS cap `> 30`
+/// (from `LARP_FRAME_CAP` or `LARP_FRAME_RATE`) to lift the title's default
+/// 30 FPS (`33_333 us`) interval to 60 Hz (`16_667 us`), preserving explicit
+/// `<= 30` / Series S 30 FPS profiles when no higher cap is requested.
+#[inline]
+pub(crate) fn on_pause_or_map(asked_us: u32, player_cap_fps: f64, paused: bool) -> u32 {
+    if asked_us.abs_diff(THIRTIETH_US) <= 2 && player_cap_fps > 30.0 && paused {
+        16_667
+    } else {
+        asked_us
+    }
+}
 
 /// True when an external pacer (`VendorLatencySdk`, `FrameGenPaced`,
 /// `UncappedRenderGate`, `framecap::pace()`, or Reflex `NvAPI_D3D_Sleep`) owns
@@ -235,18 +259,54 @@ fn issues_token(kind: u32, hr: HRESULT, flags: u32) -> bool {
     kind == ORIGIN && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0)
 }
 
-fn effective_interval(title_us: u32, cap_fps: u32) -> Duration {
-    let base = match title_us {
+fn effective_interval_for(
+    title_us: u32,
+    cap_fps: u32,
+    player_cap_fps: f64,
+    paused: bool,
+) -> (Duration, bool) {
+    let adjusted_us = if cap_fps == 0 && title_us > 0 {
+        on_pause_or_map(title_us, player_cap_fps, paused)
+    } else {
+        title_us
+    };
+    let unlocked = adjusted_us != title_us;
+    let base = match adjusted_us {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    if cap_fps > 0 {
+    let interval = if cap_fps > 0 {
         // Explicit frame-rate caps (`frame_rate` / `LARP_FRAME_RATE`) must override
         // any title interval, including 30 FPS (`33_333 us`) on Series S profiles.
         Duration::from_micros(((1_000_000.0 / f64::from(cap_fps)).round() as u64).max(1))
     } else {
         base
+    };
+    (interval, unlocked)
+}
+
+#[cfg(test)]
+fn effective_interval(title_us: u32, cap_fps: u32) -> Duration {
+    effective_interval_for(title_us, cap_fps, f64::from(cap_fps), false).0
+}
+
+fn live_effective_interval(title_us: u32, cap_fps: u32) -> Duration {
+    let player_cap = crate::framecap::effective_cap_fps();
+    let paused = cap_fps == 0 && title_us.abs_diff(THIRTIETH_US) <= 2 && player_cap > 30.0 && pause_or_map_active();
+    let (interval, unlocked) = effective_interval_for(title_us, cap_fps, player_cap, paused);
+    if unlocked {
+        let count = MAP_FPS_UNLOCKS.fetch_add(1, Ordering::Relaxed) + 1;
+        if count == 1 || count.is_multiple_of(64) {
+            tracing::info!(
+                map_fps_unlocks = count,
+                asked_us = title_us,
+                ?interval,
+                player_cap,
+                "frame interval: pause/map unlocked above title 30 FPS (map_fps_unlocks)"
+            );
+        }
     }
+    interval
 }
 
 /// Sets an explicit frame-rate cap (e.g. `40`, `60`, `144`, or `1000` for
@@ -256,7 +316,7 @@ fn effective_interval(title_us: u32, cap_fps: u32) -> Duration {
 pub fn set_cap_fps(fps: u32) {
     CAP_FPS.store(fps, Ordering::Relaxed);
     cadence_engine::clear_two_stage_gate();
-    let interval = effective_interval(TITLE_US.load(Ordering::Relaxed), fps);
+    let interval = live_effective_interval(TITLE_US.load(Ordering::Relaxed), fps);
     let first = LAST
         .iter()
         .map(|t| t.load(Ordering::Relaxed))
@@ -291,7 +351,7 @@ pub(crate) extern "system" fn set_interval(
     _flags: u32,
 ) -> HRESULT {
     TITLE_US.store(length, Ordering::Relaxed);
-    let interval = effective_interval(length, CAP_FPS.load(Ordering::Relaxed));
+    let interval = live_effective_interval(length, CAP_FPS.load(Ordering::Relaxed));
     tracing::info!(?interval, "frame interval: asked by the title");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
@@ -789,5 +849,21 @@ mod tests {
         assert!(rebased && !c_tr.was_external);
         let (rebased_next, _, _, _, _, _) = take_clock_snapshot(&mut c_tr, t0 + ms(5_025), 1_000, 1_000, false);
         assert!(!rebased_next);
+    }
+
+    #[test]
+    fn pause_or_map_unlocks_only_thirtieth_with_higher_player_cap() {
+        assert_eq!(on_pause_or_map(33_333, 144.0, true), 16_667);
+        assert_eq!(on_pause_or_map(33_335, 60.0, true), 16_667);
+        assert_eq!(on_pause_or_map(33_333, 144.0, false), 33_333);
+        assert_eq!(on_pause_or_map(33_333, 30.0, true), 33_333);
+        assert_eq!(on_pause_or_map(33_333, 0.0, true), 33_333);
+        assert_eq!(on_pause_or_map(50_000, 144.0, true), 50_000);
+        assert_eq!(on_pause_or_map(16_667, 144.0, true), 16_667);
+        let (iv, unlocked) = effective_interval_for(33_333, 0, 144.0, true);
+        assert!(unlocked && iv == SIXTIETH);
+        let (iv_explicit, unlocked_explicit) = effective_interval_for(33_333, 30, 30.0, true);
+        assert!(!unlocked_explicit && iv_explicit == Duration::from_micros(33_333));
+        assert_eq!(effective_interval(33_333, 0), Duration::from_micros(33_333));
     }
 }

@@ -6,6 +6,14 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use larp_rendergraph::overlap::{
+    EXPOSURE_BUFFER_BYTES, EXPOSURE_MEASURE_BYTES, EXPOSURE_MEASURE_SHADER_HASH,
+    ExposureCopyPlan, ExposureDefer, ExposureWritePlan,
+};
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use windows::core::Interface;
+
 pub(super) const RING: u64 = 8;
 pub(super) const WAIT_MOST: Duration = Duration::from_millis(4);
 pub(super) const HOLD_MOST: u32 = 2;
@@ -355,9 +363,181 @@ fn report() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// NS3-9.2: Cross-frame overlap 1-frame deferred 16-byte exposure write contract
+// ---------------------------------------------------------------------------
+
+/// True when `shader_hash` is the 16-byte end-of-frame exposure measurement pass.
+#[inline]
+#[allow(dead_code)] // Wired into host.rs/queues.rs post-W19.
+pub(crate) fn is_exposure_measure_shader(shader_hash: u64) -> bool {
+    shader_hash == EXPOSURE_MEASURE_SHADER_HASH
+}
+
+/// Wrapper binding `larp_rendergraph::overlap::ExposureDefer` with Stage 0 counters.
+/// When cross-frame tail overlap is active and `!camera_cut`, writes route through
+/// a 256-byte owned UAV buffer and settle into the title's 16-byte slot right before
+/// the next frame's tail begins; cuts and inactive overlap fall back directly.
+#[allow(dead_code)] // Wired into host.rs/queues.rs post-W19.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DeferredExposure {
+    inner: ExposureDefer,
+    deferred_writes: u64,
+    direct_writes: u64,
+    cut_bypasses: u64,
+    pending_copies: u64,
+}
+
+#[allow(dead_code)] // Wired into host.rs/queues.rs post-W19.
+impl DeferredExposure {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn before_end(
+        &mut self,
+        overlap_active: bool,
+        camera_cut: bool,
+        rr_steady_frames: u32,
+    ) -> Option<ExposureCopyPlan> {
+        let copy = self.inner.before_end(overlap_active, camera_cut, rr_steady_frames);
+        if copy.is_some() {
+            self.pending_copies = self.pending_copies.saturating_add(1);
+        }
+        copy
+    }
+
+    pub(crate) fn plan_write(
+        &mut self,
+        slot_va: u64,
+        overlap_active: bool,
+        camera_cut: bool,
+        rr_steady_frames: u32,
+    ) -> ExposureWritePlan {
+        if !overlap_active {
+            let slot = self.inner.record_direct_write(slot_va);
+            self.direct_writes = self.direct_writes.saturating_add(1);
+            return ExposureWritePlan::WriteDirect {
+                slot,
+                bypassed_due_to_cut_or_warmup: false,
+            };
+        }
+        let plan = self.inner.plan_write(slot_va, camera_cut, rr_steady_frames);
+        match plan {
+            ExposureWritePlan::RedirectToOwned { .. } => {
+                self.deferred_writes = self.deferred_writes.saturating_add(1);
+            }
+            ExposureWritePlan::WriteDirect { bypassed_due_to_cut_or_warmup, .. } => {
+                self.direct_writes = self.direct_writes.saturating_add(1);
+                if bypassed_due_to_cut_or_warmup {
+                    self.cut_bypasses = self.cut_bypasses.saturating_add(1);
+                }
+            }
+        }
+        plan
+    }
+
+    pub(crate) fn settle(&mut self) -> Option<ExposureCopyPlan> {
+        let copy = self.inner.settle();
+        if copy.is_some() {
+            self.pending_copies = self.pending_copies.saturating_add(1);
+        }
+        copy
+    }
+
+    pub(crate) fn on_camera_cut(&mut self) -> Option<ExposureCopyPlan> {
+        let copy = self.inner.on_cut_or_reset();
+        if copy.is_some() {
+            self.pending_copies = self.pending_copies.saturating_add(1);
+        }
+        copy
+    }
+
+    #[inline]
+    pub(crate) fn is_pending(&self) -> bool {
+        self.inner.is_pending()
+    }
+
+    #[inline]
+    pub(crate) fn is_ready_for_end(&self) -> bool {
+        self.inner.is_ready_for_end()
+    }
+
+    #[inline]
+    pub(crate) fn counters(&self) -> (u64, u64, u64, u64) {
+        (self.deferred_writes, self.direct_writes, self.cut_bypasses, self.pending_copies)
+    }
+}
+
+/// Allocates the 256-byte default-heap UAV buffer used for deferred 16-byte exposure writes.
+#[allow(dead_code)] // Wired into host.rs/queues.rs post-W19.
+pub(crate) fn create_owned_exposure_buffer(device: &ID3D12Device) -> windows::core::Result<ID3D12Resource> {
+    let device10: ID3D12Device10 = device.cast()?;
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: EXPOSURE_BUFFER_BYTES,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut out: Option<ID3D12Resource> = None;
+    // SAFETY: plain committed default-heap buffer creation for the 256 B staging slot.
+    unsafe {
+        device10.CreateCommittedResource3(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_BARRIER_LAYOUT_UNDEFINED,
+            None,
+            None,
+            None,
+            &mut out,
+        )?;
+    }
+    out.ok_or_else(windows::core::Error::empty)
+}
+
+/// Creates a raw `R32_TYPELESS` UAV covering the 16-byte deferred exposure payload.
+#[allow(dead_code)] // Wired into host.rs/queues.rs post-W19.
+pub(crate) fn write_owned_exposure_uav(
+    device: &ID3D12Device,
+    owned: &ID3D12Resource,
+    dest_descriptor: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT(39), // DXGI_FORMAT_R32_TYPELESS for raw UAV
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                FirstElement: 0,
+                NumElements: (EXPOSURE_MEASURE_BYTES / 4) as u32,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                ..Default::default()
+            },
+        },
+    };
+    // SAFETY: `owned` is a live 256 B UAV buffer and `dest_descriptor` is an unsubmitted host slot.
+    unsafe { device.CreateUnorderedAccessView(owned, None, Some(&desc), dest_descriptor) };
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Ask, HOLD_MOST, Mode, Pick, RING, choose, is_target, parse};
+    use super::{
+        Ask, DeferredExposure, HOLD_MOST, Mode, Pick, RING, choose,
+        is_exposure_measure_shader, is_target, parse,
+    };
+    use larp_rendergraph::overlap::{
+        EXPOSURE_BUFFER_BYTES, EXPOSURE_MEASURE_BYTES, EXPOSURE_MEASURE_SHADER_HASH,
+        ExposureCopyPlan, ExposureWritePlan, RR_STEADY_WARMUP_FRAMES,
+    };
 
     fn ask(mode: Mode, newest: u64, given: Option<u64>) -> Ask {
         Ask { mode, newest, given, held: 0, waited: false }
@@ -382,5 +562,47 @@ mod tests {
         assert_eq!(choose(Ask { held: HOLD_MOST, ..ask(Mode::Hold, 7, Some(4)) }, upto(6)), Pick::Copy(6));
         let overwritten = Ask { waited: true, ..ask(Mode::Wait, 3 + RING, Some(3)) };
         assert_eq!(choose(overwritten, |n| n == 3), Pick::Hold);
+    }
+
+    #[test]
+    fn deferred_exposure_routes_through_owned_256b_buffer_and_bypasses_cuts() {
+        assert!(is_exposure_measure_shader(EXPOSURE_MEASURE_SHADER_HASH));
+        assert!(!is_exposure_measure_shader(0x1234));
+
+        let mut d = DeferredExposure::new();
+        // Inactive overlap always writes directly without incrementing cut bypasses.
+        assert_eq!(
+            d.plan_write(0x1000, false, false, 0),
+            ExposureWritePlan::WriteDirect { slot: 1, bypassed_due_to_cut_or_warmup: false }
+        );
+        assert_eq!(
+            d.plan_write(0x2000, false, false, 0),
+            ExposureWritePlan::WriteDirect { slot: 0, bypassed_due_to_cut_or_warmup: false }
+        );
+        assert_eq!(d.counters(), (0, 2, 0, 0));
+
+        // Active overlap + warmed RR redirects Frame N's 16 B write to 256 B owned buffer.
+        assert_eq!(d.before_end(true, false, RR_STEADY_WARMUP_FRAMES), None);
+        assert_eq!(
+            d.plan_write(0x1000, true, false, RR_STEADY_WARMUP_FRAMES),
+            ExposureWritePlan::RedirectToOwned {
+                target_slot: 1,
+                dest_va: 0x1000,
+                copy_bytes: EXPOSURE_MEASURE_BYTES,
+                owned_bytes: EXPOSURE_BUFFER_BYTES,
+            }
+        );
+        assert!(d.is_pending());
+
+        // Camera cut settles staged 16 B payload and bypasses deferral immediately.
+        assert_eq!(
+            d.on_camera_cut(),
+            Some(ExposureCopyPlan { dest_slot: 1, dest_va: 0x1000, bytes: 16 })
+        );
+        assert_eq!(
+            d.plan_write(0x2000, true, true, RR_STEADY_WARMUP_FRAMES),
+            ExposureWritePlan::WriteDirect { slot: 0, bypassed_due_to_cut_or_warmup: true }
+        );
+        assert_eq!(d.counters(), (1, 3, 1, 1));
     }
 }

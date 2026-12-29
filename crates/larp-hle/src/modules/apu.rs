@@ -446,6 +446,23 @@ fn parse_apu_mmcss(apu: Option<&str>, audio: Option<&str>) -> bool {
         .is_some_and(parse_mmcss_on)
 }
 
+fn apu_mmcss_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_apu_mmcss(
+            std::env::var("LARP_APU_MMCSS").ok().as_deref(),
+            std::env::var("LARP_AUDIO_MMCSS").ok().as_deref(),
+        )
+    })
+}
+
+/// Caps the async APU decoder pool to 1 worker when MMCSS `"Pro Audio"` is
+/// enabled on `<= 16T` CPUs (`20-tequila 0cdb91ee`, `GPL-3.0-or-later`) so two
+/// real-time audio decoder threads do not starve game threads for P-cores.
+fn apu_worker_count(mmcss_on: bool, logical_cpus: usize) -> usize {
+    if mmcss_on && logical_cpus <= 16 { 1 } else { 2 }
+}
+
 /// Sets priority and affinity for the calling APU coprocessor thread:
 /// pinned via `LARP_AUDIO_CORES=auto|eco|fast|primary|all` (`W19Q-2F`, defaulting
 /// to hybrid E-cores when `>= 4` background E-core LPs exist so `ABOVE_NORMAL`
@@ -464,14 +481,7 @@ fn register_pro_audio_mmcss() {
         unsafe {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         }
-        static ON: OnceLock<bool> = OnceLock::new();
-        let on = *ON.get_or_init(|| {
-            parse_apu_mmcss(
-                std::env::var("LARP_APU_MMCSS").ok().as_deref(),
-                std::env::var("LARP_AUDIO_MMCSS").ok().as_deref(),
-            )
-        });
-        if !on {
+        if !apu_mmcss_enabled() {
             return;
         }
         use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -529,7 +539,9 @@ fn apu_pool() -> &'static ApuPool {
         let pool = Arc::new(ApuPool {
             ready: ApuReadyQueue::new(),
         });
-        for i in 0..2usize {
+        let cpus = std::thread::available_parallelism().map(usize::from).unwrap_or(8);
+        let workers = apu_worker_count(apu_mmcss_enabled(), cpus);
+        for i in 0..workers {
             let p = Arc::clone(&pool);
             let _ = std::thread::Builder::new()
                 .name(format!("larp-apu-{i}"))
@@ -2633,6 +2645,15 @@ mod tests {
         // Explicit primary LARP_APU_MMCSS takes precedence over Launcher alias LARP_AUDIO_MMCSS.
         assert!(!parse_apu_mmcss(Some("0"), Some("1")));
         assert!(parse_apu_mmcss(Some("1"), Some("0")));
+    }
+
+    #[test]
+    fn apu_worker_count_caps_pro_audio_to_one_on_up_to_16t() {
+        assert_eq!(apu_worker_count(false, 8), 2);
+        assert_eq!(apu_worker_count(false, 16), 2);
+        assert_eq!(apu_worker_count(true, 8), 1);
+        assert_eq!(apu_worker_count(true, 16), 1);
+        assert_eq!(apu_worker_count(true, 20), 2);
     }
 }
 

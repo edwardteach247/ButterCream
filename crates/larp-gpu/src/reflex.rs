@@ -181,11 +181,43 @@ impl NvLatencyResult {
         unsafe { Box::<Self>::new_zeroed().assume_init() }
     }
 
-    fn reports(&mut self, query: impl FnOnce(&mut Self) -> i32) -> Option<Vec<FrameTiming>> {
+    fn reports_with_gpu(&mut self, query: impl FnOnce(&mut Self) -> i32) -> Option<(Vec<FrameTiming>, Vec<GpuReport>)> {
         // SAFETY: exclusive access to an integer-only output buffer.
         unsafe { std::ptr::write_bytes(self, 0, 1) };
         self.version = version::<Self>();
-        (query(self) == 0).then(|| self.frame_report.iter().map(|r| r.timing).collect())
+        (query(self) == 0).then(|| {
+            let timings = self.frame_report.iter().map(|r| r.timing).collect();
+            let gpu = self
+                .frame_report
+                .iter()
+                .map(|r| GpuReport {
+                    frame: r.timing.frame_id,
+                    began: r.timing.gpu[0],
+                    done: r.timing.gpu[1],
+                    worked_us: r.gpu_active_render_time_us,
+                    took_us: r.gpu_frame_time_us,
+                })
+                .collect();
+            (timings, gpu)
+        })
+    }
+}
+
+/// GPU busy fields extracted from `NV_LATENCY_RESULT_PARAMS_V1` without altering
+/// `FrameTiming`'s 112-byte ABI prefix (`NS3-9.1` / `20-tequila cpubound.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct GpuReport {
+    frame: u64,
+    began: u64,
+    done: u64,
+    worked_us: u32,
+    took_us: u32,
+}
+
+impl GpuReport {
+    #[inline]
+    fn timed(&self) -> bool {
+        self.began != 0 && self.done > self.began && self.worked_us != 0
     }
 }
 
@@ -1023,6 +1055,10 @@ pub fn fail_if_device_removed(what: &str) {
     }
 }
 
+static LAST_ISSUED_FRAME: AtomicU64 = AtomicU64::new(0);
+static FOREIGN_REPORTS_FILTERED: AtomicU64 = AtomicU64::new(0);
+static ADAPT_BACKOFF_DOUBLES: AtomicU64 = AtomicU64::new(0);
+
 fn mark(frame: u64, kind: Kind) {
     // A caller may have obtained the number just before a mode switch.
     // Recheck under the mode lock so it cannot change until the marker returns.
@@ -1030,6 +1066,7 @@ fn mark(frame: u64, kind: Kind) {
     if frame <= *invalid_through {
         return;
     }
+    LAST_ISSUED_FRAME.fetch_max(frame, Relaxed);
     let Some(Ok(api)) = API.get() else { return };
     if api.streamline {
         if streamline_marker(frame, kind as u32) != 0 {
@@ -1183,55 +1220,158 @@ const CPU_SLEEP_BUSY_ENTER_PCT: f64 = 88.0;
 const CPU_SLEEP_BUSY_EXIT_PCT: f64 = 96.0;
 const CPU_SLEEP_WAIT_US_LOW: u64 = 500;
 const CPU_SLEEP_WAIT_US_HIGH: u64 = 2_000;
-const CPU_SLEEP_CALM_SAMPLES: u32 = 4;
+/// Adaptive `CpuSleep::Auto` hysteresis matching `20-tequila cpubound.rs:50-165`:
+/// calm streak starts at `32`, doubles up to `128` on short (`<240` frame) GPU returns,
+/// and halves back toward `32` after `128` calm surplus frames.
+const CPU_SLEEP_EACH: usize = 4;
+const CPU_SLEEP_SHARED: usize = 16;
+const CPU_SLEEP_LATE: u64 = 32;
+const CPU_SLEEP_CALM: u32 = 32;
+const CPU_SLEEP_CALM_MOST: u32 = 128;
+const CPU_SLEEP_SHORT: u32 = 240;
+const CPU_SLEEP_BUSY: u32 = 3 * CPU_SLEEP_EACH as u32 + 1;
+const CPU_SLEEP_EASES: u32 = 128;
 
-#[derive(Clone, Copy, Debug, Default)]
+/// Computes GPU busy % over recent reports while filtering foreign overlay
+/// markers (`r.frame > issued`). Foreign work that completed strictly inside
+/// `(first.done, last.done]` is still attributed to GPU busy time.
+fn gpu_busy_with_foreign_filter(
+    reports: &[GpuReport],
+    since: u64,
+    presented: u64,
+    issued: u64,
+) -> Option<(u64, u64, usize)> {
+    let own: Vec<&GpuReport> = reports
+        .iter()
+        .filter(|r| r.frame > since && r.frame <= presented)
+        .collect();
+    let foreign_count = reports.iter().filter(|r| r.frame > issued).count();
+    let mixed = foreign_count > 0;
+    let mut from = own.len().checked_sub(CPU_SLEEP_EACH)?;
+    let timed = |r: &GpuReport| r.timed() && (mixed || r.took_us != 0);
+    let follows = |a: &GpuReport, b: &GpuReport| a.frame < b.frame && (!mixed || a.done < b.done);
+    if !own[from..].iter().all(|r| timed(r))
+        || !own[from..].windows(2).all(|two| follows(two[0], two[1]))
+    {
+        return None;
+    }
+    while from > 0
+        && own.len() - from < CPU_SLEEP_SHARED + usize::from(mixed)
+        && timed(own[from - 1])
+        && follows(own[from - 1], own[from])
+    {
+        from -= 1;
+    }
+    let (first, last) = (own[from], own[own.len() - 1]);
+    let counted = &own[from + usize::from(mixed)..];
+    let time = if mixed {
+        last.done.saturating_sub(first.done)
+    } else {
+        counted.iter().map(|r| u64::from(r.took_us)).sum()
+    };
+    let theirs = reports.iter().filter(|r| {
+        r.frame > issued
+            && r.timed()
+            && r.done > first.done
+            && r.done <= last.done
+            && !counted.iter().any(|o| o.done == r.done)
+    });
+    let worked: u64 = counted
+        .iter()
+        .copied()
+        .chain(theirs)
+        .map(|r| u64::from(r.worked_us))
+        .sum();
+    (presented.saturating_sub(last.frame) <= CPU_SLEEP_LATE)
+        .then(|| ((worked.saturating_mul(100) / time.max(1)).min(100), last.frame, foreign_count))
+}
+
+#[derive(Clone, Copy, Debug)]
 struct CpuBoundState {
     paused: bool,
     calm: u32,
+    need: u32,
+    busy: u32,
+    eased: u32,
+    without: Option<u32>,
 }
 
 impl CpuBoundState {
+    const fn new() -> Self {
+        Self {
+            paused: false,
+            calm: 0,
+            need: CPU_SLEEP_CALM,
+            busy: 0,
+            eased: 0,
+            without: None,
+        }
+    }
+
+    fn step_frames(&mut self, gpu_busy_pct: f64, gpu_wait_us: u64, held: bool, frames: u32) -> Option<bool> {
+        let mut changed = None;
+        for _ in 0..frames.max(1) {
+            if let Some(c) = self.step(gpu_busy_pct, gpu_wait_us, held) {
+                changed = Some(c);
+            }
+        }
+        changed
+    }
+
     fn step(&mut self, gpu_busy_pct: f64, gpu_wait_us: u64, held: bool) -> Option<bool> {
         if held {
             let changed = self.paused;
-            self.paused = false;
-            self.calm = 0;
+            *self = Self::new();
             return changed.then_some(false);
         }
-        let looks_cpu_bound =
-            gpu_busy_pct < CPU_SLEEP_BUSY_ENTER_PCT && gpu_wait_us <= CPU_SLEEP_WAIT_US_LOW;
-        let looks_gpu_bound =
-            gpu_busy_pct >= CPU_SLEEP_BUSY_EXIT_PCT || gpu_wait_us >= CPU_SLEEP_WAIT_US_HIGH;
-        if !self.paused {
-            if looks_cpu_bound {
+        let gpu_high = gpu_busy_pct >= CPU_SLEEP_BUSY_EXIT_PCT;
+        self.busy = if gpu_high { self.busy.saturating_add(1) } else { 0 };
+        let Some(without_frames) = self.without else {
+            let keeps_card = gpu_busy_pct >= CPU_SLEEP_BUSY_ENTER_PCT;
+            let keeps_wait = gpu_wait_us >= CPU_SLEEP_WAIT_US_LOW;
+            if !keeps_card && !keeps_wait {
                 self.calm = self.calm.saturating_add(1);
-                if self.calm >= CPU_SLEEP_CALM_SAMPLES {
-                    self.paused = true;
-                    self.calm = 0;
-                    return Some(true);
-                }
+                self.eased = self.eased.saturating_add(1);
             } else {
                 self.calm = 0;
+                if keeps_card {
+                    self.eased = self.eased.saturating_sub(1);
+                }
             }
-        } else if looks_gpu_bound {
-            // W15C-5 (`85-vodka-slim`): require sustained GPU-bound readings
-            // (`CPU_SLEEP_CALM_SAMPLES` consecutive frames >=96% or wait>=2 ms)
-            // before resuming Reflex sleep so single-frame spikes do not thrash.
-            self.calm = self.calm.saturating_add(1);
-            if self.calm >= CPU_SLEEP_CALM_SAMPLES {
-                self.paused = false;
+            if self.eased >= CPU_SLEEP_EASES {
+                self.eased = 0;
+                self.need = (self.need / 2).max(CPU_SLEEP_CALM);
+            }
+            if self.calm >= self.need {
                 self.calm = 0;
-                return Some(false);
+                self.without = Some(0);
+                self.paused = true;
+                return Some(true);
             }
-        } else {
-            self.calm = 0;
+            return None;
+        };
+        let wait_high = gpu_wait_us >= CPU_SLEEP_WAIT_US_HIGH;
+        let card_ends = gpu_high && self.busy >= CPU_SLEEP_BUSY;
+        if !wait_high && !card_ends {
+            let frames = without_frames.saturating_add(1);
+            self.without = Some(frames);
+            if frames >= CPU_SLEEP_SHORT {
+                self.need = CPU_SLEEP_CALM;
+            }
+            return None;
         }
-        None
+        if without_frames < CPU_SLEEP_SHORT {
+            self.need = (self.need.saturating_mul(2)).min(CPU_SLEEP_CALM_MOST);
+            ADAPT_BACKOFF_DOUBLES.fetch_add(1, Relaxed);
+        }
+        self.eased = 0;
+        self.without = None;
+        self.paused = false;
+        Some(false)
     }
 }
 
-static CPU_BOUND_WATCH: Mutex<CpuBoundState> = Mutex::new(CpuBoundState { paused: false, calm: 0 });
+static CPU_BOUND_WATCH: Mutex<CpuBoundState> = Mutex::new(CpuBoundState::new());
 static CPU_BOUND_PAUSED: AtomicBool = AtomicBool::new(false);
 
 fn cpu_sleep_held() -> bool {
@@ -1240,7 +1380,7 @@ fn cpu_sleep_held() -> bool {
         || crate::xefg::reserves_latency()
 }
 
-fn observe_cpu_bound_from_latency(stats: &Latency) {
+fn observe_cpu_bound_from_latency(stats: &Latency, gpu_reports: &[GpuReport]) {
     if let Some((_, gpu_avg_ms, _)) = stats.gpu.millis()
         && gpu_avg_ms > 0.0
     {
@@ -1253,23 +1393,54 @@ fn observe_cpu_bound_from_latency(stats: &Latency) {
     if !cpu_sleep_auto_enabled() {
         return;
     }
-    let Some((_, gpu_avg_ms, _)) = stats.gpu.millis() else { return };
-    let Some((_, total_avg_ms, _)) = stats.total.millis() else { return };
-    if total_avg_ms <= 0.1 {
-        return;
-    }
-    let gpu_busy_pct = (gpu_avg_ms / total_avg_ms * 100.0).clamp(0.0, 100.0);
+    let issued = LAST_ISSUED_FRAME.load(Relaxed);
+    let presented = issued.max(stats.frames as u64);
+    let filtered_busy = (!gpu_reports.is_empty()).then(|| {
+        gpu_busy_with_foreign_filter(gpu_reports, 0, presented, issued)
+    }).flatten();
+    let gpu_busy_pct = if let Some((pct, _newest, foreign)) = filtered_busy {
+        if foreign > 0 {
+            let total = FOREIGN_REPORTS_FILTERED.fetch_add(foreign as u64, Relaxed) + foreign as u64;
+            if total == foreign as u64 || total.is_multiple_of(256) {
+                tracing::info!(
+                    reflex_foreign_filtered = total,
+                    foreign_in_batch = foreign,
+                    gpu_busy_pct = pct,
+                    "Reflex: filtered foreign overlay markers from GPU busy estimate (reflex_foreign_filtered)"
+                );
+            }
+        }
+        pct as f64
+    } else {
+        let Some((_, gpu_avg_ms, _)) = stats.gpu.millis() else { return };
+        let Some((_, total_avg_ms, _)) = stats.total.millis() else { return };
+        if total_avg_ms <= 0.1 {
+            return;
+        }
+        (gpu_avg_ms / total_avg_ms * 100.0).clamp(0.0, 100.0)
+    };
     let gpu_wait_us = stats
         .queue
         .millis()
         .map_or(0, |(_, avg_ms, _)| (avg_ms.max(0.0) * 1000.0) as u64);
     let mut watch = CPU_BOUND_WATCH.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(paused) = watch.step(gpu_busy_pct, gpu_wait_us, cpu_sleep_held()) {
+    if let Some(paused) = watch.step_frames(gpu_busy_pct, gpu_wait_us, cpu_sleep_held(), stats.frames as u32) {
         CPU_BOUND_PAUSED.store(paused, Relaxed);
         if paused {
-            tracing::info!(gpu_busy_pct, gpu_wait_us, "Reflex: CPU-bound; pre-tick sleep auto-paused (LARP_REFLEX_CPU_SLEEP_AUTO)");
+            tracing::info!(
+                gpu_busy_pct,
+                gpu_wait_us,
+                need = watch.need,
+                "Reflex: CPU-bound; pre-tick sleep auto-paused (LARP_REFLEX_CPU_SLEEP_AUTO)"
+            );
         } else {
-            tracing::info!(gpu_busy_pct, gpu_wait_us, "Reflex: GPU-bound; pre-tick sleep resumed (LARP_REFLEX_CPU_SLEEP_AUTO)");
+            tracing::info!(
+                gpu_busy_pct,
+                gpu_wait_us,
+                need = watch.need,
+                adapt_backoff_doubles = ADAPT_BACKOFF_DOUBLES.load(Relaxed),
+                "Reflex: GPU-bound; pre-tick sleep resumed with adaptive backoff (LARP_REFLEX_CPU_SLEEP_AUTO)"
+            );
         }
     }
 }
@@ -1747,27 +1918,27 @@ impl std::fmt::Display for Latency {
     }
 }
 
-fn latency_reports(api: &Api) -> Option<(crate::overlay::perf::LatencySource, Vec<FrameTiming>)> {
+fn latency_reports(api: &Api) -> Option<(crate::overlay::perf::LatencySource, Vec<FrameTiming>, Vec<GpuReport>)> {
     if api.streamline {
         let reports = if crate::skodar::reflex_ready() {
             crate::skodar::reflex_latency_reports()
         } else {
             crate::slfg::reflex_latency_reports()
         }?;
-        return Some((crate::overlay::perf::LatencySource::Streamline, reports));
+        return Some((crate::overlay::perf::LatencySource::Streamline, reports, Vec::new()));
     }
     static BUFFER: LazyLock<Mutex<Box<NvLatencyResult>>> = LazyLock::new(|| Mutex::new(NvLatencyResult::new()));
     let get = api.get_latency?;
-    let reports = BUFFER.try_lock().ok()?.reports(|result| {
+    let (reports, gpu) = BUFFER.try_lock().ok()?.reports_with_gpu(|result| {
         // SAFETY: host device and exclusive `NvLatencyResult` buffer live across the synchronous call.
         unsafe { get(api.device as *mut c_void, result) }
     })?;
-    Some((crate::overlay::perf::LatencySource::Reflex, reports))
+    Some((crate::overlay::perf::LatencySource::Reflex, reports, gpu))
 }
 
-fn latency_since_line() -> Option<(crate::overlay::perf::LatencySource, Latency)> {
+fn latency_since_line() -> Option<(crate::overlay::perf::LatencySource, Latency, Vec<GpuReport>)> {
     static LAST: Mutex<u64> = Mutex::new(0);
-    let (source, mut reports) = latency_reports(API.get()?.as_ref().ok()?)?;
+    let (source, mut reports, gpu) = latency_reports(API.get()?.as_ref().ok()?)?;
     if cpu_sleep_auto_enabled() {
         let device_lost = crate::host::lost()
             || crate::host::graphics_fence_look()
@@ -1775,7 +1946,7 @@ fn latency_since_line() -> Option<(crate::overlay::perf::LatencySource, Latency)
         let _ = pace::observe_latency_reports(&reports, device_lost);
     }
     let stats = aggregate_latency(&mut reports, &mut LAST.lock().unwrap_or_else(PoisonError::into_inner))?;
-    Some((source, stats))
+    Some((source, stats, gpu))
 }
 
 const LATENCY_POLL_INTERVAL_US: u64 = 250_000;
@@ -1787,8 +1958,8 @@ fn latency_poll_due(now_us: u64, last_us: u64, interval_us: u64) -> bool {
 }
 
 fn poll_and_record_latency() -> Option<(crate::overlay::perf::LatencySource, Latency)> {
-    let (source, stats) = latency_since_line()?;
-    observe_cpu_bound_from_latency(&stats);
+    let (source, stats, gpu) = latency_since_line()?;
+    observe_cpu_bound_from_latency(&stats, &gpu);
     let total_ms = stats
         .total
         .millis()
@@ -2037,20 +2208,20 @@ mod tests {
         assert!(should_sleep_cpu(CpuSleep::Auto, true, true));
         assert!(should_sleep_cpu(CpuSleep::Auto, false, false));
 
-        let mut st = CpuBoundState::default();
-        assert_eq!(st.step(70.0, 100, false), None);
-        assert_eq!(st.step(70.0, 100, false), None);
-        assert_eq!(st.step(70.0, 100, false), None);
+        let mut st = CpuBoundState::new();
+        for _ in 0..super::CPU_SLEEP_CALM - 1 {
+            assert_eq!(st.step(70.0, 100, false), None);
+        }
         assert_eq!(st.step(70.0, 100, false), Some(true));
         // Mid-band stays paused (hysteresis).
         assert_eq!(st.step(92.0, 800, false), None);
-        // High GPU busy resumes only after CPU_SLEEP_CALM_SAMPLES consecutive readings (W15C-5).
+        // High GPU busy resumes only after CPU_SLEEP_BUSY consecutive readings (adaptive backoff).
         assert_eq!(st.step(97.0, 200, false), None);
         assert_eq!(st.step(97.0, 200, false), None);
         assert_eq!(st.step(92.0, 800, false), None); // resets streak
-        assert_eq!(st.step(97.0, 200, false), None);
-        assert_eq!(st.step(97.0, 200, false), None);
-        assert_eq!(st.step(97.0, 200, false), None);
+        for _ in 0..super::CPU_SLEEP_BUSY - 1 {
+            assert_eq!(st.step(97.0, 200, false), None);
+        }
         assert_eq!(st.step(97.0, 200, false), Some(false));
         // FG hold clears pause immediately.
         st.paused = true;
@@ -2274,5 +2445,53 @@ mod tests {
         // Markers-only clears low_latency and boost while preserving use_markers=1.
         assert_eq!(effective_sleep_mode(true, false, true), (0, 0, 1));
         assert_eq!(effective_sleep_mode(true, true, true), (0, 0, 1));
+    }
+
+    #[test]
+    fn foreign_overlay_markers_are_filtered_and_adaptive_backoff_doubles_and_eases() {
+        let mut reports = Vec::new();
+        for f in 1u64..=8 {
+            let done = 1_000_000 + f * 20_000;
+            reports.push(GpuReport {
+                frame: f,
+                began: done - 19_000,
+                done,
+                worked_us: 10_000,
+                took_us: 20_000,
+            });
+        }
+        // Inject a foreign overlay marker (`frame > issued=8`) whose GPU work falls inside our window.
+        reports.push(GpuReport {
+            frame: 99,
+            began: 1_000_000 + 4 * 20_000 - 4_000,
+            done: 1_000_000 + 4 * 20_000 - 1_000,
+            worked_us: 6_000,
+            took_us: 0,
+        });
+        let (pct, newest, foreign) = gpu_busy_with_foreign_filter(&reports, 0, 8, 8).unwrap();
+        assert_eq!(newest, 8);
+        assert_eq!(foreign, 1);
+        // Window is (frame 1..=8) = 140 ms; 7 own * 10 ms + 6 ms foreign = 76 ms -> ~54%.
+        assert!((50..=58).contains(&pct), "unexpected pct={pct}");
+
+        // Adaptive backoff: starts at CALM=32, doubles on short (<240) exit up to CALM_MOST=128.
+        let mut st = CpuBoundState::new();
+        for _ in 0..CPU_SLEEP_CALM - 1 {
+            assert_eq!(st.step(50.0, 0, false), None);
+        }
+        assert_eq!(st.step(50.0, 0, false), Some(true));
+        // Requires BUSY=13 consecutive high-GPU frames to exit.
+        for _ in 0..CPU_SLEEP_BUSY - 1 {
+            assert_eq!(st.step(98.0, 0, false), None);
+        }
+        assert_eq!(st.step(98.0, 0, false), Some(false));
+        assert_eq!(st.need, CPU_SLEEP_CALM * 2);
+        // Short exit doubles again to 128 and saturates at CALM_MOST=128.
+        for _ in 0..st.need {
+            let _ = st.step(50.0, 0, false);
+        }
+        assert!(st.paused);
+        assert_eq!(st.step(98.0, 3_000, false), Some(false));
+        assert_eq!(st.need, CPU_SLEEP_CALM_MOST);
     }
 }

@@ -16206,6 +16206,7 @@ fn record_jobs(
                 pos_dispatched = true;
             }
         } else {
+            let mut decoded_batch = 0u64;
             for job in jobs.iter_mut() {
                 if job.refused || job.cached.is_some() {
                     continue;
@@ -16248,13 +16249,18 @@ fn record_jobs(
                     if let Some(bases) = job.buf_bases.get_mut(g) {
                         bases.1 = base;
                     }
-                    C[C_DECODED].fetch_add(1, Ordering::Relaxed);
+                    decoded_batch += 1;
                 }
+            }
+            if decoded_batch != 0 {
+                C[C_DECODED].fetch_add(decoded_batch, Ordering::Relaxed);
             }
             if jobs.iter().any(|j| !j.refused && !j.positions.is_empty()) {
                 ready.positions.bind(l);
                 pos_dispatched = true;
             }
+            let mut positions_batch = 0u64;
+            let mut position_verts_batch = 0u64;
             for job in jobs.iter_mut() {
                 if job.refused {
                     continue;
@@ -16281,9 +16287,13 @@ fn record_jobs(
                     if let Some(bases) = job.buf_bases.get_mut(g) {
                         bases.0 = base;
                     }
-                    C[C_POSITIONS].fetch_add(1, Ordering::Relaxed);
-                    C[C_POSITION_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
+                    positions_batch += 1;
+                    position_verts_batch += u64::from(vertices);
                 }
+            }
+            if positions_batch != 0 {
+                C[C_POSITIONS].fetch_add(positions_batch, Ordering::Relaxed);
+                C[C_POSITION_VERTICES].fetch_add(position_verts_batch, Ordering::Relaxed);
             }
         }
         if decode_bound || pos_dispatched {
@@ -18063,6 +18073,7 @@ fn record_jobs(
             })
         });
         let mut built_any = false;
+        let mut built_in_batch = 0u64;
         let mut since_barrier: u32 = 0;
         let max_batch = rt_max_concurrent_builds();
         let tlas_guard = rt_tlas_guard();
@@ -18274,7 +18285,10 @@ fn record_jobs(
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
             since_barrier = since_barrier.saturating_add(1);
-            crate::hitch::add_rt_built(1);
+            built_in_batch += 1;
+        }
+        if built_in_batch != 0 {
+            crate::hitch::add_rt_built(built_in_batch);
         }
         // Post-build ordering:
         // - `LARP_RT_PARALLEL_BUILDS`: defer post-build barrier on `l` so back-to-back

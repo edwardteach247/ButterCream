@@ -744,6 +744,9 @@ pub fn opt_out_ecoqos() {
 pub fn start() {
     opt_out_ecoqos();
     boost_start();
+    if let Some(mask) = intel_hybrid_driver_bg_mask() {
+        larp_gpu::pipeline::set_intel_hybrid_ecore_mask(mask);
+    }
     if bound_target().is_some() {
         larp_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
@@ -1015,6 +1018,110 @@ fn hybrid_e_cores() -> Option<usize> {
         }
         let cores = classed_cores().ok()?;
         hybrid_e_mask_from_cores(&cores, allowed, e_core_share_percent()).map(|m| m as usize)
+    })
+}
+
+/// Minimum slower (E-core) logical CPUs required before pinning D3D driver
+/// background compile threads onto Intel hybrid E-cores (`20-tequila 891d8c8f`).
+const DRIVER_BG_MIN_E_CORES: u32 = 4;
+/// On Intel hybrids whose P-cores provide strictly fewer than 14 logical CPUs
+/// (e.g. 6P+8E i9-13900H, 6P+4E i7-13620H/i5-14450HX), engine workers share the
+/// E-cores with background I/O pools (`20-tequila c174109b`).
+const SHARED_HYBRID_MAX_P_THREADS: u32 = 14;
+
+fn is_genuine_intel() -> bool {
+    static INTEL: OnceLock<bool> = OnceLock::new();
+    *INTEL.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // CPUID leaf 0 returns vendor string in EBX:EDX:ECX.
+            let leaf = core::arch::x86_64::__cpuid(0);
+            let mut vendor = [0u8; 12];
+            vendor[0..4].copy_from_slice(&leaf.ebx.to_le_bytes());
+            vendor[4..8].copy_from_slice(&leaf.edx.to_le_bytes());
+            vendor[8..12].copy_from_slice(&leaf.ecx.to_le_bytes());
+            &vendor == b"GenuineIntel"
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    })
+}
+
+/// Returns all slower-class logical CPUs on an Intel hybrid with `>= 4` E-cores
+/// allowed to this process (for D3D driver background compile threads;
+/// `20-tequila 891d8c8f`). Returns `None` on uniform CPUs, non-Intel vendors,
+/// or `< 4` allowed slower cores.
+pub fn intel_hybrid_slower_mask_from_cores(
+    cores: &[(u8, u64)],
+    allowed: u64,
+    is_intel: bool,
+) -> Option<usize> {
+    if !is_intel {
+        return None;
+    }
+    let fastest = cores.iter().map(|c| c.0).max()?;
+    let slow = cores
+        .iter()
+        .filter(|c| c.0 < fastest)
+        .fold(0u64, |acc, c| acc | c.1)
+        & allowed;
+    (slow.count_ones() >= DRIVER_BG_MIN_E_CORES).then_some(slow as usize)
+}
+
+/// Returns `true` on Intel hybrids with two+ efficiency classes where the
+/// fastest class (P-cores) holds `< 14` allowed logical CPUs (`20-tequila c174109b`).
+pub fn intel_hybrid_shared_behind_from_cores(
+    cores: &[(u8, u64)],
+    allowed: u64,
+    is_intel: bool,
+) -> bool {
+    if !is_intel {
+        return false;
+    }
+    let Some(fastest) = cores.iter().map(|c| c.0).max() else {
+        return false;
+    };
+    let slow = cores
+        .iter()
+        .filter(|c| c.0 < fastest)
+        .fold(0u64, |acc, c| acc | c.1)
+        & allowed;
+    if slow == 0 {
+        return false;
+    }
+    let fast = cores
+        .iter()
+        .filter(|c| c.0 == fastest)
+        .fold(0u64, |acc, c| acc | c.1)
+        & allowed;
+    let fast_lps = fast.count_ones();
+    fast_lps > 0 && fast_lps < SHARED_HYBRID_MAX_P_THREADS
+}
+
+/// E-core affinity mask for D3D driver background compile threads on Intel
+/// hybrid CPUs with two+ core classes and `>= 4` slower logical processors.
+/// Ready for `larp-gpu::pipeline::drivercomp` integration (`NS3-9.4` / `891d8c8f`).
+pub fn intel_hybrid_driver_bg_mask() -> Option<usize> {
+    static MASK: OnceLock<Option<usize>> = OnceLock::new();
+    *MASK.get_or_init(|| {
+        let allowed = process_allowed_mask() as u64;
+        let cores = classed_cores().ok()?;
+        intel_hybrid_slower_mask_from_cores(&cores, allowed, is_genuine_intel())
+    })
+}
+
+/// Whether this host is an Intel hybrid CPU with `< 14` P-core logical threads
+/// sharing E-cores with background DirectStorage readers (`20-tequila c174109b`).
+pub(crate) fn intel_hybrid_shared_behind() -> bool {
+    static SHARED: OnceLock<bool> = OnceLock::new();
+    *SHARED.get_or_init(|| {
+        let allowed = process_allowed_mask() as u64;
+        let Ok(cores) = classed_cores() else {
+            return false;
+        };
+        intel_hybrid_shared_behind_from_cores(&cores, allowed, is_genuine_intel())
     })
 }
 
@@ -3645,5 +3752,54 @@ mod tests {
         }
         assert_eq!(read_x87_cw(), 0x0e7f);
         assert_eq!(read_mxcsr() & FTZ_DAZ, FTZ_DAZ);
+    }
+
+    #[test]
+    fn intel_hybrid_driver_bg_and_shared_behind_helpers() {
+        use super::{intel_hybrid_shared_behind_from_cores, intel_hybrid_slower_mask_from_cores};
+        let whole = u64::MAX;
+        // 6P+8E (i9-13900H): 12 P-core LPs (< 14), 8 E-core LPs (>= 4).
+        let i9_13900h = [(1, 0x0000_0FFF), (0, 0x000F_F000)];
+        assert_eq!(
+            intel_hybrid_slower_mask_from_cores(&i9_13900h, whole, true),
+            Some(0x000F_F000)
+        );
+        assert!(intel_hybrid_shared_behind_from_cores(&i9_13900h, whole, true));
+
+        // 6P+4E (i7-13620H / i5-14450HX): 12 P-core LPs (< 14), 4 E-core LPs (>= 4).
+        let i7_13620h = [(1, 0x0000_0FFF), (0, 0x0000_F000)];
+        assert_eq!(
+            intel_hybrid_slower_mask_from_cores(&i7_13620h, whole, true),
+            Some(0x0000_F000)
+        );
+        assert!(intel_hybrid_shared_behind_from_cores(&i7_13620h, whole, true));
+
+        // 8P+16E (i9-14900K): 16 P-core LPs (>= 14 -> NOT shared_behind), 16 E-cores.
+        let i9_14900k = [(1, 0x0000_FFFF), (0, 0xFFFF_0000)];
+        assert_eq!(
+            intel_hybrid_slower_mask_from_cores(&i9_14900k, whole, true),
+            Some(0xFFFF_0000)
+        );
+        assert!(!intel_hybrid_shared_behind_from_cores(&i9_14900k, whole, true));
+
+        // Three-class Core Ultra (P + E + LPE): collects all slower classes.
+        let ultra = [(2, 0x0000_0FFF), (1, 0x000F_F000), (0, 0x0030_0000)];
+        assert_eq!(
+            intel_hybrid_slower_mask_from_cores(&ultra, whole, true),
+            Some(0x003F_F000)
+        );
+        assert!(intel_hybrid_shared_behind_from_cores(&ultra, whole, true));
+
+        // Restricted affinity masking down to < 4 E-cores disables driver-bg pinning.
+        assert_eq!(intel_hybrid_slower_mask_from_cores(&i9_13900h, 0x0007_0FFF, true), None);
+
+        // Non-Intel, uniform-class, and empty topologies return None/false.
+        assert_eq!(intel_hybrid_slower_mask_from_cores(&i9_13900h, whole, false), None);
+        assert!(!intel_hybrid_shared_behind_from_cores(&i9_13900h, whole, false));
+        let uniform = [(0, 0x000F_FFFF)];
+        assert_eq!(intel_hybrid_slower_mask_from_cores(&uniform, whole, true), None);
+        assert!(!intel_hybrid_shared_behind_from_cores(&uniform, whole, true));
+        assert_eq!(intel_hybrid_slower_mask_from_cores(&[], whole, true), None);
+        assert!(!intel_hybrid_shared_behind_from_cores(&[], whole, true));
     }
 }

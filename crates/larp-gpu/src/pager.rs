@@ -272,7 +272,7 @@ pub fn describe_arena(addr: usize) -> Option<String> {
     ))
 }
 
-fn paused_now() -> bool {
+pub(crate) fn paused_now() -> bool {
     let Some(&probe) = PAUSED_PROBE.get() else {
         return false;
     };

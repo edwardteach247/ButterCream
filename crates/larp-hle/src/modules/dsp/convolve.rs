@@ -2426,7 +2426,7 @@ impl Convolver {
             }
         }
 
-        if self.active_inputs == 0 {
+        if gain == 0.0 || self.active_inputs == 0 {
             zero_f32(&mut output[..out_n]);
             return;
         }
@@ -2906,5 +2906,33 @@ mod tests {
                 (v - want).abs() < 1e-4
             }), "block {block}: out[0]={} out[1]={}", out[0], out[1]);
         }
+    }
+
+    #[test]
+    fn zero_gain_skips_ifft_while_preserving_bit_exact_history() {
+        // Multi-partition IR: block 0 impulse at offset 0, block 1 tail at offset `block`.
+        let block = 512usize;
+        let mut ir = vec![0.0f32; block + 4];
+        ir[0] = 0.5;
+        ir[block + 1] = 0.25;
+        let spec = IrSpectrum::parse(&layout_for(&ir, block), block).expect("parse multi-part IR");
+        let mut fast = Convolver::from_spectrum(Arc::clone(&spec));
+        let mut ref_conv = Convolver::from_spectrum(spec);
+
+        let b0: Vec<f32> = (0..block).map(|i| ((i as f32) * 0.03).sin()).collect();
+        let b1: Vec<f32> = (0..block).map(|i| ((i as f32) * 0.07).cos()).collect();
+        let mut out_fast0 = vec![9.0f32; block];
+        let mut out_ref0 = vec![9.0f32; block];
+        let mut out_fast1 = vec![0.0f32; block];
+        let mut out_ref1 = vec![0.0f32; block];
+
+        fast.process(&b0, &mut out_fast0, 0.0);
+        ref_conv.process(&b0, &mut out_ref0, 2.0);
+        assert!(out_fast0.iter().all(|&s| s == 0.0), "zero gain outputs clean zeros");
+        assert!(fast.active_inputs > 0, "zero gain must still push input FFT into history ring");
+
+        fast.process(&b1, &mut out_fast1, 2.0);
+        ref_conv.process(&b1, &mut out_ref1, 2.0);
+        assert_eq!(out_fast1, out_ref1, "subsequent block after zero-gain skip must be bit-exact");
     }
 }

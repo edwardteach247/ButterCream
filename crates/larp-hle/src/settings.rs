@@ -2375,6 +2375,10 @@ fn hdr_refresh_nudge(target: f64) -> f64 {
 }
 
 pub unsafe fn asking(manager: usize, world_lod: *const f32) {
+    crate::tequila_retail::FasterStartup::tick(
+        larp_gpu::frame::current(),
+        larp_gpu::hdr::world_drawn_for().is_some(),
+    );
     if CHECK_DRAW.load(Ordering::Acquire) && larp_gpu::hdr::world_drawn_for().is_some() {
         let guard = state();
         if let Some(s) = guard.as_ref()

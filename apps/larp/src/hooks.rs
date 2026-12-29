@@ -5109,6 +5109,9 @@ extern "system" fn global_cbuf_upload_guarded(ctx: u64, table: u64, buf: u64) ->
     // SAFETY: relocated original `global_cbuf_upload` (`rvadb::apps::GLOBAL_CBUF_UPLOAD_RVA`).
     let original: extern "system" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_CBUF_UPLOAD.load(Ordering::Acquire)) };
+    if larp_hle::tequila_retail::FasterStartup::should_skip_hand_over(table as usize, buf as usize) {
+        return 0;
+    }
     if table == 0 || buf != 0 || GLOBAL_CBUF_RING1_READY.load(Ordering::Acquire) {
         return original(ctx, table, buf);
     }

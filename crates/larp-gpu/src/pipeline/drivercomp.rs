@@ -78,9 +78,40 @@ fn is_named_d3d_bg(name: &str) -> bool {
 static ACTIVE_WAITERS: AtomicUsize = AtomicUsize::new(0);
 /// Whether in-world throttling is active.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Optional Intel hybrid E-core affinity mask (`>= 4` slower LPs, `NS3-9.4` /
+/// `20-tequila 891d8c8f`), populated by `larp_hle::modules::placement::start()`.
+static HYBRID_ECORE_MASK: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 /// Tracked driver compiler thread IDs currently managed by `drivercomp`.
 static TRACKED_TIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static STARTED: OnceLock<()> = OnceLock::new();
+
+/// Publishes the Intel hybrid E-core affinity mask (`>= 4` E-cores) so D3D
+/// driver background compile threads stay off fast P-cores (`20-tequila 891d8c8f`).
+pub fn set_intel_hybrid_ecore_mask(mask: usize) {
+    HYBRID_ECORE_MASK.store(mask, Ordering::Relaxed);
+}
+
+#[inline]
+fn resolve_affinity_mask_with(
+    parsed: Option<usize>,
+    dev_mode_off: bool,
+    process_mask: usize,
+    hybrid_ecore_mask: usize,
+) -> Option<usize> {
+    if parsed.is_none() && hybrid_ecore_mask != 0 {
+        let masked = hybrid_ecore_mask & process_mask;
+        if masked != 0 && masked != process_mask {
+            return Some(masked);
+        }
+    }
+    let wanted_cores = resolve_drivercomp_cores(
+        parsed,
+        dev_mode_off,
+        process_mask.count_ones() as usize,
+    )?;
+    crate::bgidle::pick_bg_affinity_mask(process_mask, wanted_cores)
+}
 
 fn default_idle_on_non_devmode(dev_mode: Option<bool>) -> bool {
     dev_mode == Some(false)
@@ -121,12 +152,12 @@ fn resolve_affinity_mask(dev_mode_off: bool) -> Option<usize> {
     {
         return None;
     }
-    let wanted_cores = resolve_drivercomp_cores(
+    resolve_affinity_mask_with(
         parsed,
         dev_mode_off,
-        process_mask.count_ones() as usize,
-    )?;
-    crate::bgidle::pick_bg_affinity_mask(process_mask, wanted_cores)
+        process_mask,
+        HYBRID_ECORE_MASK.load(Ordering::Relaxed),
+    )
 }
 
 fn use_idle_and_eco_qos() -> bool {
@@ -696,6 +727,15 @@ mod tests {
         assert_eq!(resolve_drivercomp_cores(Some(0), true, 16), None);
         assert_eq!(resolve_drivercomp_cores(Some(2), true, 16), Some(2));
         assert_eq!(resolve_drivercomp_cores(Some(3), false, 16), Some(3));
+
+        // Intel hybrid >=4 E-cores pins D3D BG compile threads even with DevMode ON,
+        // while explicit LARP_D3D_BG_CORES=0|N overrides cleanly (`20-tequila 891d8c8f`).
+        let proc_16 = 0xFFFFusize;
+        let ecore_8 = 0xFF00usize;
+        assert_eq!(resolve_affinity_mask_with(None, false, proc_16, ecore_8), Some(ecore_8));
+        assert_eq!(resolve_affinity_mask_with(None, true, proc_16, ecore_8), Some(ecore_8));
+        assert_eq!(resolve_affinity_mask_with(Some(0), false, proc_16, ecore_8), None);
+        assert_eq!(resolve_affinity_mask_with(None, false, proc_16, 0), None);
     }
 
     #[test]
