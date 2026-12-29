@@ -3046,6 +3046,37 @@ fn default_worker_count(base: usize, vram_mib: u64, is_uma: bool, ram_gib: Optio
     }
 }
 
+/// Caps automatic DirectStorage read workers to `2` on hybrid Intel CPUs whose
+/// P-cores hold `< 14` logical threads (`20-tequila c174109b`) so streaming
+/// bursts do not saturate shared E-cores. Explicit `LARP_DSTORAGE_WORKERS` wins.
+fn effective_default_worker_count(
+    base: usize,
+    vram_mib: u64,
+    is_uma: bool,
+    ram_gib: Option<u64>,
+    shared_behind: bool,
+) -> usize {
+    let count = default_worker_count(base, vram_mib, is_uma, ram_gib);
+    if shared_behind { count.min(2) } else { count }
+}
+
+/// Disables automatic `Full` `ReaderShield` elevation on hybrid Intel `< 14T`
+/// P-core CPUs when `LARP_DSTORAGE_SHIELD` is unset (`20-tequila c174109b`).
+fn effective_shield_burst(
+    fast_workers: usize,
+    worker_idx: usize,
+    shared_behind: bool,
+    shield_env_present: bool,
+) -> bool {
+    if shared_behind && !shield_env_present {
+        true
+    } else if fast_workers > 0 {
+        worker_idx >= fast_workers
+    } else {
+        worker_idx >= 2
+    }
+}
+
 fn split_lane_fast_workers(workers: usize) -> usize {
     if workers >= 6 {
         2
@@ -3116,11 +3147,14 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let base_workers = larp_gpu::cpus::threads(larp_gpu::cpus::Pool::Storage).clamp(2, 8);
-        let default_workers = default_worker_count(
+        let shared_behind = crate::modules::placement::intel_hybrid_shared_behind();
+        let shield_env_present = std::env::var_os("LARP_DSTORAGE_SHIELD").is_some();
+        let default_workers = effective_default_worker_count(
             base_workers,
             larp_gpu::probe_max_vram_bytes().unwrap_or(0) >> 20,
             larp_gpu::is_uma_if_ready(),
             total_ram_gib(),
+            shared_behind,
         );
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
@@ -3153,7 +3187,12 @@ fn scheduler() -> Option<&'static Scheduler> {
         let started = (0..workers)
             .filter(|&i| {
                 let fast_only = i < fast_workers;
-                let shield_burst = if fast_workers > 0 { !fast_only } else { i >= 2 };
+                let shield_burst = effective_shield_burst(
+                    fast_workers,
+                    i,
+                    shared_behind,
+                    shield_env_present,
+                );
                 let shield_reader = if fast_only || fast_workers == 0 {
                     i
                 } else {
@@ -3195,6 +3234,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             bulk_below_normal = effective_bulk_below_normal(keep_normal, bulk_prio_on, usable_cpus),
             bulk_stays_normal,
             is_hybrid,
+            shared_behind,
             ecores,
             pin_bulk_ecores,
             backlog_max_cpus = BULK_PRIO_BACKLOG_MAX_CPUS,
@@ -10317,6 +10357,20 @@ mod queue_tests {
         assert!(next_backlog_unpinned(false, 32, BACKLOG_UNPIN_PENDING));
         assert!(next_backlog_unpinned(true, 10, BACKLOG_UNPIN_PENDING));
         assert!(!next_backlog_unpinned(true, 4, BACKLOG_UNPIN_PENDING));
+
+        // Hybrid Intel < 14T P-core guard (`20-tequila c174109b`): caps auto workers to 2
+        // and disables automatic Full ReaderShield unless LARP_DSTORAGE_SHIELD is set.
+        assert_eq!(effective_default_worker_count(8, 16_384, false, Some(32), true), 2);
+        assert_eq!(effective_default_worker_count(4, 8192, false, Some(16), true), 2);
+        assert_eq!(effective_default_worker_count(1, 8192, false, Some(16), true), 1);
+        assert_eq!(effective_default_worker_count(8, 16_384, false, Some(32), false), 8);
+        assert!(effective_shield_burst(0, 0, true, false));
+        assert!(effective_shield_burst(0, 1, true, false));
+        assert!(effective_shield_burst(1, 0, true, false));
+        // Explicit LARP_DSTORAGE_SHIELD override restores normal reader shielding.
+        assert!(!effective_shield_burst(0, 0, true, true));
+        assert!(!effective_shield_burst(1, 0, true, true));
+        assert!(effective_shield_burst(1, 1, true, true));
     }
 
     #[test]
