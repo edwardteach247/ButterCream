@@ -5474,6 +5474,415 @@ pub mod low_room {
     }
 }
 
+/// Virtual-address window reserved strictly across AMD D3D12 device
+/// initialization so an oversized driver reservation near 8 GiB lands above
+/// 128 GiB instead of crowding out the title's 24 GiB VA range.
+///
+/// Start is `8 GiB + 16 MiB` (`0x2_0100_0000`), end is `128 GiB` (`1 << 37`).
+#[cfg(target_pointer_width = "64")]
+pub const HIGH_VA_INIT_START: usize = (8usize << 30) + (16usize << 20);
+#[cfg(target_pointer_width = "64")]
+pub const HIGH_VA_INIT_END: usize = 1usize << 37;
+#[cfg(target_pointer_width = "64")]
+pub const HIGH_VA_INIT_CHUNK_MAX: usize = 8usize << 30;
+#[cfg(target_pointer_width = "64")]
+const HIGH_VA_GRANULARITY: usize = 64 << 10;
+
+/// Free/occupied region snapshot fed into [`plan_high_va_chunks`].
+#[cfg(target_pointer_width = "64")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HighVaRegion {
+    pub base: usize,
+    pub size: usize,
+    pub is_free: bool,
+}
+
+/// Computes non-overlapping, 64 KiB-aligned chunks within `[start, end)` from
+/// free regions, splitting spans larger than `max_chunk` (`0` = unchunked).
+#[cfg(target_pointer_width = "64")]
+pub fn plan_high_va_chunks(
+    regions: &[HighVaRegion],
+    start: usize,
+    end: usize,
+    max_chunk: usize,
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if start >= end {
+        return out;
+    }
+    let align_mask = HIGH_VA_GRANULARITY - 1;
+    let max_step = if max_chunk == 0 {
+        usize::MAX
+    } else {
+        max_chunk & !align_mask
+    };
+    if max_step == 0 {
+        return out;
+    }
+    for r in regions {
+        if !r.is_free || r.size == 0 {
+            continue;
+        }
+        let raw_lo = r.base.max(start);
+        let raw_hi = r.base.saturating_add(r.size).min(end);
+        let Some(lo_padded) = raw_lo.checked_add(align_mask) else {
+            continue;
+        };
+        let lo = lo_padded & !align_mask;
+        let hi = raw_hi & !align_mask;
+        if lo >= hi {
+            continue;
+        }
+        let mut cur = lo;
+        while cur < hi {
+            let len = (hi - cur).min(max_step);
+            out.push((cur, len));
+            cur = cur.saturating_add(len);
+        }
+    }
+    out
+}
+
+#[cfg(all(windows, target_pointer_width = "64"))]
+fn win32_release_high_va(base: usize) {
+    // SAFETY: `base` is an exact base returned by `VirtualAlloc(..., MEM_RESERVE, ...)`.
+    let ok = unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) };
+    if ok == 0 {
+        let error = unsafe { GetLastError() };
+        tracing::warn!(
+            base = format_args!("{base:#x}"),
+            error,
+            "xmem: failed to release high VA init chunk"
+        );
+    }
+}
+
+#[cfg(not(all(windows, target_pointer_width = "64")))]
+fn noop_release_high_va(_base: usize) {}
+
+/// RAII guard holding uncommitted `MEM_RESERVE | PAGE_NOACCESS` chunks across
+/// `[HIGH_VA_INIT_START, HIGH_VA_INIT_END)` during AMD D3D12 device init and
+/// releasing every allocated chunk via `VirtualFree(MEM_RELEASE)` on `Drop`.
+pub struct HighVaInitGuard {
+    chunks: Vec<(usize, usize)>,
+    failed_chunks: usize,
+    release: fn(usize),
+}
+
+impl std::fmt::Debug for HighVaInitGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HighVaInitGuard")
+            .field("chunks", &self.chunks.len())
+            .field("reserved_bytes", &self.reserved_bytes())
+            .field("failed_chunks", &self.failed_chunks)
+            .finish()
+    }
+}
+
+impl HighVaInitGuard {
+    fn empty() -> Self {
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        let release = win32_release_high_va;
+        #[cfg(not(all(windows, target_pointer_width = "64")))]
+        let release = noop_release_high_va;
+        Self {
+            chunks: Vec::new(),
+            failed_chunks: 0,
+            release,
+        }
+    }
+
+    /// Reserves `(8 GiB + 16 MiB)..128 GiB` free spans when `is_amd` is `true`
+    /// on 64-bit Windows. Partial/unavailable regions are skipped cleanly.
+    pub fn reserve_if_amd(is_amd: bool) -> Self {
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        {
+            if !is_amd {
+                return Self::empty();
+            }
+            let regions = query_high_va_regions(HIGH_VA_INIT_START, HIGH_VA_INIT_END);
+            let planned = plan_high_va_chunks(
+                &regions,
+                HIGH_VA_INIT_START,
+                HIGH_VA_INIT_END,
+                HIGH_VA_INIT_CHUNK_MAX,
+            );
+            let guard = Self::reserve_planned_with(
+                &planned,
+                |base, len| {
+                    // SAFETY: uncommitted VA reservation only (0 bytes physical commit);
+                    // released by `win32_release_high_va` on `Drop`.
+                    let at = unsafe {
+                        VirtualAlloc(base as *const c_void, len, MEM_RESERVE, PAGE_NOACCESS)
+                    };
+                    (!at.is_null()).then_some(at as usize)
+                },
+                win32_release_high_va,
+            );
+            tracing::info!(
+                range_start = format_args!("{HIGH_VA_INIT_START:#x}"),
+                range_end = format_args!("{HIGH_VA_INIT_END:#x}"),
+                chunks = guard.chunk_count(),
+                reserved_mib = guard.reserved_bytes() / MIB,
+                failed_chunks = guard.failed_chunks(),
+                "xmem: high VA init guard reserved across AMD D3D12 init"
+            );
+            guard
+        }
+        #[cfg(not(all(windows, target_pointer_width = "64")))]
+        {
+            let _ = is_amd;
+            Self::empty()
+        }
+    }
+
+    /// Reserves `planned` chunks using injectable alloc/release callbacks so
+    /// partial failures and RAII cleanup can be unit-tested deterministically.
+    pub fn reserve_planned_with(
+        planned: &[(usize, usize)],
+        mut alloc: impl FnMut(usize, usize) -> Option<usize>,
+        release: fn(usize),
+    ) -> Self {
+        let mut chunks = Vec::with_capacity(planned.len());
+        let mut failed_chunks = 0usize;
+        for &(base, len) in planned {
+            if len == 0 {
+                continue;
+            }
+            match alloc(base, len) {
+                Some(got) => chunks.push((got, len)),
+                None => failed_chunks += 1,
+            }
+        }
+        Self {
+            chunks,
+            failed_chunks,
+            release,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.chunks.is_empty()
+    }
+
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    pub fn reserved_bytes(&self) -> usize {
+        self.chunks.iter().fold(0usize, |acc, &(_, len)| acc.saturating_add(len))
+    }
+
+    pub fn failed_chunks(&self) -> usize {
+        self.failed_chunks
+    }
+}
+
+impl Drop for HighVaInitGuard {
+    fn drop(&mut self) {
+        if self.chunks.is_empty() {
+            return;
+        }
+        let released_chunks = self.chunks.len();
+        let released_bytes = self.reserved_bytes();
+        for (base, _) in self.chunks.drain(..) {
+            (self.release)(base);
+        }
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        if self.release as usize == win32_release_high_va as usize {
+            tracing::info!(
+                released_chunks,
+                released_mib = released_bytes / MIB,
+                "xmem: high VA init guard released"
+            );
+        }
+        let _ = (released_chunks, released_bytes);
+    }
+}
+
+#[cfg(all(windows, target_pointer_width = "64"))]
+fn query_high_va_regions(start: usize, end: usize) -> Vec<HighVaRegion> {
+    use windows_sys::Win32::System::Memory::MEM_FREE;
+
+    let mut regions = Vec::new();
+    let mut at = start;
+    while at < end {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: querying our own process address space into `info`.
+        let n = unsafe {
+            VirtualQuery(
+                at as *const c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if n == 0 || info.RegionSize == 0 {
+            break;
+        }
+        let next = at.saturating_add(info.RegionSize);
+        let size = next.min(end).saturating_sub(at);
+        if size > 0 {
+            regions.push(HighVaRegion {
+                base: at,
+                size,
+                is_free: info.State == MEM_FREE,
+            });
+        }
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+    regions
+}
+
+#[cfg(test)]
+mod high_va_init_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn range_math_clamps_aligns_inward_skips_occupied_and_chunks() {
+        assert_eq!(HIGH_VA_INIT_START, (8usize << 30) + (16usize << 20));
+        assert_eq!(HIGH_VA_INIT_END, 1usize << 37);
+        assert_eq!(HIGH_VA_INIT_CHUNK_MAX, 8usize << 30);
+
+        let g = HIGH_VA_GRANULARITY;
+        let regions = [
+            // Partially before start, ends unaligned inside window -> aligned inward.
+            HighVaRegion {
+                base: HIGH_VA_INIT_START - 0x4000,
+                size: 0x4000 + (3 * g) + 0x1234,
+                is_free: true,
+            },
+            // Occupied region -> skipped.
+            HighVaRegion {
+                base: HIGH_VA_INIT_START + (4 * g),
+                size: 16 * MIB,
+                is_free: false,
+            },
+            // Too small after inward alignment -> skipped.
+            HighVaRegion {
+                base: HIGH_VA_INIT_START + 32 * MIB + 0x1000,
+                size: g - 0x1000,
+                is_free: true,
+            },
+            // Large span requiring splitting across max_chunk = 8 GiB.
+            HighVaRegion {
+                base: HIGH_VA_INIT_START + 64 * MIB,
+                size: 18usize << 30,
+                is_free: true,
+            },
+            // Span extending past end -> clamped to HIGH_VA_INIT_END.
+            HighVaRegion {
+                base: HIGH_VA_INIT_END - 2 * g,
+                size: 8 * g,
+                is_free: true,
+            },
+        ];
+
+        let chunks = plan_high_va_chunks(
+            &regions,
+            HIGH_VA_INIT_START,
+            HIGH_VA_INIT_END,
+            HIGH_VA_INIT_CHUNK_MAX,
+        );
+        assert_eq!(
+            chunks,
+            vec![
+                (HIGH_VA_INIT_START, 3 * g),
+                (HIGH_VA_INIT_START + 64 * MIB, 8usize << 30),
+                (HIGH_VA_INIT_START + 64 * MIB + (8usize << 30), 8usize << 30),
+                (HIGH_VA_INIT_START + 64 * MIB + (16usize << 30), 2usize << 30),
+                (HIGH_VA_INIT_END - 2 * g, 2 * g),
+            ]
+        );
+        assert!(chunks.iter().all(|&(b, l)| b % g == 0 && l % g == 0));
+        assert!(plan_high_va_chunks(&regions, HIGH_VA_INIT_END, HIGH_VA_INIT_START, 0).is_empty());
+        // Overflowing region end saturates cleanly.
+        let tail = [HighVaRegion {
+            base: usize::MAX - 0x1000,
+            size: 0x10_0000,
+            is_free: true,
+        }];
+        assert!(plan_high_va_chunks(&tail, HIGH_VA_INIT_START, HIGH_VA_INIT_END, 0).is_empty());
+    }
+
+    #[test]
+    fn guard_handles_partial_failure_and_releases_exact_allocated_chunks_on_drop() {
+        thread_local! {
+            static RELEASED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+        }
+        fn record_release(base: usize) {
+            RELEASED.with(|v| v.borrow_mut().push(base));
+        }
+        RELEASED.with(|v| v.borrow_mut().clear());
+
+        let planned = [(0x1000_0000usize, 0x20000), (0x2000_0000, 0x30000), (0x3000_0000, 0x40000)];
+        let guard = HighVaInitGuard::reserve_planned_with(
+            &planned,
+            |base, _len| (base != 0x2000_0000).then_some(base),
+            record_release,
+        );
+        assert!(guard.is_active());
+        assert_eq!(guard.chunk_count(), 2);
+        assert_eq!(guard.reserved_bytes(), 0x60000);
+        assert_eq!(guard.failed_chunks(), 1);
+        assert!(RELEASED.with(|v| v.borrow().is_empty()));
+
+        drop(guard);
+        assert_eq!(
+            RELEASED.with(|v| v.borrow().clone()),
+            vec![0x1000_0000, 0x3000_0000]
+        );
+
+        let inactive = HighVaInitGuard::reserve_if_amd(false);
+        assert!(!inactive.is_active());
+        assert_eq!(inactive.chunk_count(), 0);
+        assert_eq!(inactive.reserved_bytes(), 0);
+    }
+
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    #[test]
+    fn guard_win32_reserve_and_release_round_trip() {
+        use windows_sys::Win32::System::Memory::MEM_FREE;
+
+        let probe_size = 256 * 1024usize;
+        // SAFETY: obtain a fresh free aligned range inside our process and release it before re-reserving.
+        let probe = unsafe {
+            VirtualAlloc(std::ptr::null(), probe_size, MEM_RESERVE, PAGE_NOACCESS)
+        };
+        assert!(!probe.is_null());
+        let base = probe as usize;
+        unsafe { assert_ne!(VirtualFree(probe, 0, MEM_RELEASE), 0) };
+
+        let guard = HighVaInitGuard::reserve_planned_with(
+            &[(base, probe_size)],
+            |b, l| {
+                let at = unsafe { VirtualAlloc(b as *const c_void, l, MEM_RESERVE, PAGE_NOACCESS) };
+                (!at.is_null()).then_some(at as usize)
+            },
+            win32_release_high_va,
+        );
+        assert_eq!(guard.chunk_count(), 1);
+        assert_eq!(guard.reserved_bytes(), probe_size);
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        assert_ne!(
+            unsafe { VirtualQuery(base as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) },
+            0
+        );
+        assert_eq!(mbi.State, MEM_RESERVE);
+
+        drop(guard);
+        assert_ne!(
+            unsafe { VirtualQuery(base as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) },
+            0
+        );
+        assert_eq!(mbi.State, MEM_FREE);
+    }
+}
+
 #[cfg(test)]
 mod working_set_tests {
     use super::*;

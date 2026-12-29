@@ -417,6 +417,73 @@ pub fn probe_max_vram_bytes() -> Option<u64> {
     (best > 0).then_some(best)
 }
 
+/// Returns `true` when the selected hardware adapter (`LARP_ADAPTER` or highest
+/// dedicated VRAM non-software DXGI adapter) is AMD (`VendorId == 0x1002`).
+/// Does not create a D3D12 device.
+pub fn primary_adapter_is_amd() -> bool {
+    static IS_AMD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_AMD.get_or_init(|| {
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+        };
+        const AMD_VENDOR_ID: u32 = 0x1002;
+        // SAFETY: standard read-only DXGI adapter enumeration.
+        let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+            return false;
+        };
+        let wanted = std::env::var("LARP_ADAPTER")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let wanted_index = wanted.as_deref().and_then(|s| s.parse::<u32>().ok());
+        let wanted_sub = wanted
+            .as_deref()
+            .filter(|s| s.parse::<u32>().is_err())
+            .map(str::to_ascii_lowercase);
+        let mut best: Option<(u64, bool)> = None;
+        for index in 0..32u32 {
+            // SAFETY: valid `IDXGIFactory1`.
+            let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
+                break;
+            };
+            // SAFETY: valid `IDXGIAdapter1`.
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            let is_amd = desc.VendorId == AMD_VENDOR_ID;
+            if wanted_index == Some(index) {
+                return is_amd;
+            }
+            let end = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..end]);
+            if wanted_sub
+                .as_deref()
+                .is_some_and(|sub| name.to_ascii_lowercase().contains(sub))
+            {
+                return is_amd;
+            }
+            let vram = desc.DedicatedVideoMemory as u64;
+            if best.is_none_or(|(best_vram, _)| vram > best_vram) {
+                best = Some((vram, is_amd));
+            }
+        }
+        best.is_some_and(|(_, is_amd)| is_amd)
+    })
+}
+
+/// Ensures the lazy host D3D12 device is initialized now (used inside
+/// `d3d12x::create_device` so AMD's `HighVaInitGuard` spans `D3D12CreateDevice`).
+pub fn warm_host_for_init() -> bool {
+    host::host().is_some()
+}
+
 pub fn set_q3_indirect_split(on: bool) {
     indirect::set_q3_split(on);
 }
