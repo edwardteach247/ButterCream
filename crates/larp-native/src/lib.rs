@@ -1,7 +1,7 @@
-//! In-process integration of `jfmmm/jf-pc-native-controls` (`v1.3.3` @ `d0c7879`, GPL-3.0-or-later).
+//! In-process integration of `jfmmm/jf-pc-native-controls` (`v1.6.0-rc.1` @ `a3e7e8308`, GPL-3.0-or-later).
 //!
-//! All 24 upstream gameplay/input modules sit in this crate with their original filenames so
-//! future BuildWatch syncs are a single `git diff` against `UPSTREAM_SYNC.md`.
+//! All upstream gameplay/input modules sit in this crate with their original filenames so
+//! future BuildWatch syncs stay a clean `git diff` against `UPSTREAM_SYNC.md`.
 //!
 //! Modes:
 //! - `LARP_NATIVE_INPUT` (default ON; `0|off|false|no` disables): full native RAGE KBM action bindings, prompt rebinding,
@@ -34,6 +34,7 @@ mod phone_overlay;
 mod photo;
 mod presets;
 mod prompt_rebind;
+mod siren;
 mod vehicle_menu;
 mod wardrobe;
 mod wheel_keys;

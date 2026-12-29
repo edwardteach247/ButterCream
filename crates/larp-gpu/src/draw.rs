@@ -7783,6 +7783,15 @@ impl State {
         self.bump_draw_state();
     }
 
+    /// Marks `RSSetShadingRate` as already emitted directly onto the open host
+    /// list (clean-room `WL-A15` `grc_flush` forwarding) so `State::bind` skips
+    /// a duplicate call while keeping logical state in sync.
+    pub(crate) fn record_shading_rate_emitted(&mut self, base: u32, combiners: Option<[u32; 2]>) {
+        self.shading_rate = Some((base, combiners));
+        self.ff_host_set |= FF_SHADING_RATE;
+        self.ff_dirty &= !FF_SHADING_RATE;
+    }
+
     /// Dimensions of the currently bound render target (or depth target /
     /// viewport fallback), used by `vrs::tile_downsample_factor` to distinguish
     /// console 8x8 tile images from already host-sized rate images.

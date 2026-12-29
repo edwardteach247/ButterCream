@@ -904,6 +904,34 @@ fn flush_pending_mdei(list: &List) {
     }
 }
 
+/// Flushes split-encoded and pending MDEI draws on `this` before emitting
+/// `ID3D12GraphicsCommandList5::RSSetShadingRate` directly on an open host list
+/// (or queuing it lazily when list open is deferred). Clean-room `WL-A15`.
+pub(crate) fn flush_and_set_shading_rate(
+    this: This,
+    base: u32,
+    combiners: Option<[u32; 2]>,
+) -> bool {
+    if !ours(this) || !crate::host::host_is_ready() {
+        return false;
+    }
+    // SAFETY: `ours(this)` verified the vtable; recording lists are single-threaded.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if !list.state.is_sane() {
+        warn_insane_state(this);
+        return false;
+    }
+    exit_split_mode(list);
+    flush_pending_mdei(list);
+    if let Some(host) = list.host.as_deref() {
+        crate::vrs::set_shading_rate(host, base, combiners);
+        list.state.borrow_mut().record_shading_rate_emitted(base, combiners);
+    } else {
+        list.state.borrow_mut().set_shading_rate(base, combiners);
+    }
+    true
+}
+
 fn split_here(list: &mut List) -> bool {
     exit_split_mode(list);
     flush_pending_mdei(list);

@@ -790,6 +790,7 @@ pub struct FlushShadowGuard {
     pre_signature: u64,
     pre_mask: u64,
     pre_tables: [u64; 4],
+    pre_shading_rate_applied: u32,
 }
 
 impl FlushShadowGuard {
@@ -820,6 +821,11 @@ impl FlushShadowGuard {
         }
         let pre_applied_pipeline = shadow.get_u64(layout.draw.applied_pipeline);
         let pre_pipeline = shadow.get_u64(layout.draw.pipeline);
+        let pre_shading_rate_applied = if layout.draw.shading_rate_applied != 0 {
+            shadow.get_u32(layout.draw.shading_rate_applied)
+        } else {
+            0
+        };
         Some(Self {
             shadow,
             layout,
@@ -829,6 +835,7 @@ impl FlushShadowGuard {
             pre_signature: 0,
             pre_mask: 0,
             pre_tables: [0; 4],
+            pre_shading_rate_applied,
         })
     }
 
@@ -869,6 +876,7 @@ impl FlushShadowGuard {
             pre_signature: 0,
             pre_mask: 0,
             pre_tables,
+            pre_shading_rate_applied: 0,
         })
     }
 
@@ -941,6 +949,7 @@ impl FlushShadowGuard {
             pre_signature,
             pre_mask,
             pre_tables,
+            pre_shading_rate_applied: 0,
         })
     }
 
@@ -1042,6 +1051,16 @@ impl FlushShadowGuard {
             let program = live.add(d.draw_program).cast::<*const u8>().read_unaligned();
             if program.is_null() {
                 return out;
+            }
+            if d.shading_rate != 0 && d.shading_rate_applied != 0 {
+                let post_req = live.add(d.shading_rate).cast::<u32>().read_unaligned();
+                if shading_rate_dirty(post_req, self.pre_shading_rate_applied) {
+                    let (base_rate, combiners) = unpack_shading_rate(post_req);
+                    out.push(FlushCommand::ShadingRate {
+                        base_rate,
+                        combiners,
+                    });
+                }
             }
             let given = live.add(d.given_pipeline).cast::<u64>().read_unaligned();
             let post_applied = live.add(d.applied_pipeline).cast::<u64>().read_unaligned();
@@ -1783,14 +1802,84 @@ fn account_direct_manifest_native(
         .fetch_add(1, Ordering::Relaxed);
 }
 
+/// Clean-room testable `WL-A15` VRS forwarding core: checks `grcContext`
+/// requested (`+0x12380`) vs applied (`+0x12400`) shading rate, maps according
+/// to `(vrs_tier, additional_rates)` (`Tier 0` = strict no-op), calls `emit`
+/// (which flushes pending draws before `RSSetShadingRate`), and records
+/// `shading_rate_applied = requested` only when `emit` succeeds.
+fn forward_shading_rate_with(
+    ctx: u64,
+    vrs_tier: u32,
+    additional_rates: bool,
+    mut emit: impl FnMut(u64, u32, Option<[u32; 2]>) -> bool,
+) -> bool {
+    if ctx == 0 {
+        return false;
+    }
+    let layout = &RETAIL_LAYOUT;
+    let live = ctx as *mut u8;
+    // SAFETY: `ctx` is a live `grcContext` covering `shading_rate` (`+0x12380`),
+    // `shading_rate_applied` (`+0x12400`), and `list` (`+0x127C8`).
+    let (requested, applied, cmd_list) = unsafe {
+        (
+            live.add(layout.draw.shading_rate)
+                .cast::<u32>()
+                .read_unaligned(),
+            live.add(layout.draw.shading_rate_applied)
+                .cast::<u32>()
+                .read_unaligned(),
+            live.add(layout.draw.list).cast::<u64>().read_unaligned(),
+        )
+    };
+    if !shading_rate_dirty(requested, applied) {
+        return false;
+    }
+    let Some((base_rate, combiners)) =
+        map_shading_rate_for_tier(requested, vrs_tier, additional_rates)
+    else {
+        return false;
+    };
+    if cmd_list == 0 || !emit(cmd_list, base_rate, combiners) {
+        return false;
+    }
+    // SAFETY: `ctx` remains valid for the duration of the flush call.
+    unsafe {
+        live.add(layout.draw.shading_rate_applied)
+            .cast::<u32>()
+            .write_unaligned(requested);
+    }
+    true
+}
+
+/// Forwards dirty `grcContext` shading-rate changes onto the active host
+/// `ID3D12GraphicsCommandList5` after flushing pending draws (`WL-A15`).
+/// Fails closed with zero errors when `LARP_VRS=0`, no host exists, or
+/// `VariableShadingRateTier == Tier0`.
+#[inline]
+pub fn forward_shading_rate_from_ctx(ctx: u64) -> bool {
+    if ctx == 0 {
+        return false;
+    }
+    let Some(caps) = crate::vrs::active_caps() else {
+        return false;
+    };
+    forward_shading_rate_with(ctx, caps.tier, caps.additional_rates, |cmd_list, base, comb| {
+        is_direct_larp_list(cmd_list).is_some()
+            && crate::list::flush_and_set_shading_rate(cmd_list as crate::object::This, base, comb)
+    })
+}
+
 /// Native `grcContext::Flush` draw-state sink hook (`0x0003_2520`).
-/// Delegates fixed-function state/targets/barriers/PSO lookup safely to `orig`
-/// (which updates `ctx.pipeline` before invoking `draw_bindings` ->
+/// Clean-room `WL-A15` forwards dirty VRS state (`RSSetShadingRate`) onto
+/// `ID3D12GraphicsCommandList5` after flushing pending draws when `Tier >= 1`,
+/// then delegates fixed-function state/targets/barriers/PSO lookup safely to
+/// `orig` (which updates `ctx.pipeline` before invoking `draw_bindings` ->
 /// [`try_native_draw_bindings`] and post-hook [`observe_post_draw_state`]).
 /// Deliberately avoids reading `ctx.pipeline` pre-`orig` so a newly bound
 /// `draw_program` is never mis-associated with the previous draw's PSO.
 #[inline(always)]
-pub fn try_native_draw_state(_ctx: u64, _dirty: u64) -> bool {
+pub fn try_native_draw_state(ctx: u64, _dirty: u64) -> bool {
+    let _ = forward_shading_rate_from_ctx(ctx);
     false
 }
 
@@ -3173,5 +3262,100 @@ mod tests {
             &counters,
         ));
         assert_eq!(counters.grc_flush_native_draws.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn wl_a15_vrs_forwarding_respects_tier_and_shadow_verify_parity() {
+        let l = FlushLayout::retail_1_0_2_1();
+        let mut ctx = vec![0u8; 0x48000];
+        let prog = vec![0u8; 0x140];
+        let put64 = |buf: &mut [u8], off: usize, v: u64| {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        let put32 = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let fake_list = 0x0000_0100_0000_3000_u64;
+        put64(&mut ctx, l.draw.draw_program, prog.as_ptr() as u64);
+        put64(&mut ctx, l.draw.list, fake_list);
+
+        // 4x4 base rate, combiner0 = OVERRIDE (1), combiner1 = MAX (3).
+        let packed_4x4 = (3u32 << 16) | (1u32 << 8) | 0xA;
+        put32(&mut ctx, l.draw.shading_rate, packed_4x4);
+        put32(&mut ctx, l.draw.shading_rate_applied, 0);
+
+        let mut emitted = Vec::new();
+        // Tier 0: strict no-op, leaves `shading_rate_applied` untouched.
+        assert!(!forward_shading_rate_with(
+            ctx.as_mut_ptr() as u64,
+            0,
+            false,
+            |list, base, comb| {
+                emitted.push((list, base, comb));
+                true
+            },
+        ));
+        assert!(emitted.is_empty());
+        assert_eq!(
+            u32::from_le_bytes(ctx[l.draw.shading_rate_applied..l.draw.shading_rate_applied + 4].try_into().unwrap()),
+            0
+        );
+
+        // Tier 1 without additional rates: clamps 4x4 -> 2x2 (0x5), drops combiners.
+        assert!(forward_shading_rate_with(
+            ctx.as_mut_ptr() as u64,
+            1,
+            false,
+            |list, base, comb| {
+                emitted.push((list, base, comb));
+                true
+            },
+        ));
+        assert_eq!(emitted, vec![(fake_list, 0x5, None)]);
+        assert_eq!(
+            u32::from_le_bytes(ctx[l.draw.shading_rate_applied..l.draw.shading_rate_applied + 4].try_into().unwrap()),
+            packed_4x4
+        );
+
+        // Repeat with unchanged rate or upper padding byte only -> no-op.
+        put32(&mut ctx, l.draw.shading_rate, packed_4x4 | 0xFF00_0000);
+        assert!(!forward_shading_rate_with(
+            ctx.as_mut_ptr() as u64,
+            2,
+            true,
+            |list, base, comb| {
+                emitted.push((list, base, comb));
+                true
+            },
+        ));
+        assert_eq!(emitted.len(), 1);
+
+        // Tier 2 with additional rates: forwards full 4x4 + [OVERRIDE, MAX].
+        put32(&mut ctx, l.draw.shading_rate_applied, 0);
+        put32(&mut ctx, l.draw.shading_rate, packed_4x4);
+        assert!(forward_shading_rate_with(
+            ctx.as_mut_ptr() as u64,
+            2,
+            true,
+            |list, base, comb| {
+                emitted.push((list, base, comb));
+                true
+            },
+        ));
+        assert_eq!(emitted[1], (fake_list, 0xA, Some([1, 3])));
+
+        // Without initialized host (unit-test env), live wrapper returns false with 0 errors.
+        put32(&mut ctx, l.draw.shading_rate_applied, 0);
+        assert!(!forward_shading_rate_from_ctx(ctx.as_mut_ptr() as u64));
+
+        // Shadow verify parity (`LARP_VERIFY_FLUSH=1`): both decoder and post-call capture agree.
+        let guard = unsafe { FlushShadowGuard::begin_draw_state(ctx.as_mut_ptr() as u64) }
+            .expect("shadow guard initialized");
+        put32(&mut ctx, l.draw.shading_rate_applied, packed_4x4);
+        let local_counters = GrcFlushCounters::new();
+        assert!(guard.finish_and_verify_with(0, &local_counters).is_ok());
+        assert_eq!(local_counters.flush_verify_gfx_checked.load(Ordering::Relaxed), 1);
+        assert_eq!(local_counters.flush_verify_mismatches.load(Ordering::Relaxed), 0);
+        let _ = prog.len();
     }
 }

@@ -737,6 +737,11 @@ pub struct DrawFields {
     pub key_bits: usize,
     pub topology: usize,
     pub topology_applied: usize,
+    /// Packed `RSSetShadingRate` state (`byte 0` = base rate, `byte 1..2` = combiners).
+    /// Note: `0x3F0` is the Scarlett `ID3D12GraphicsCommandList5::RSSetShadingRate` vtable offset;
+    /// retail `1.0.2.1` `grcContext` stores requested rate at `+0x12380` and applied at `+0x12400`.
+    pub shading_rate: usize,
+    pub shading_rate_applied: usize,
     pub op126: usize,
     pub op126_applied: usize,
     pub key_formats: usize,
@@ -910,6 +915,8 @@ impl FlushLayout {
                 key_bits: 0x1237A,
                 topology: 0x1237D,
                 topology_applied: 0,
+                shading_rate: 0x12380,
+                shading_rate_applied: 0x12400,
                 op126: 0,
                 op126_applied: 0,
                 key_formats: 0x12410,
@@ -1252,10 +1259,11 @@ pub fn draw_bindings_windows(layout: &FlushLayout) -> [ContextWindow; 1] {
     }]
 }
 
-fn draw_state_windows(layout: &FlushLayout) -> [ContextWindow; 13] {
+fn draw_state_windows(layout: &FlushLayout) -> [ContextWindow; 14] {
     let d = &layout.draw;
     [
         ContextWindow { offset: d.topology_applied, size: 1 },
+        ContextWindow { offset: d.shading_rate_applied, size: 4 },
         ContextWindow { offset: d.op126_applied, size: 4 },
         ContextWindow { offset: d.applied_pipeline, size: 8 },
         ContextWindow { offset: d.pipeline, size: 8 },
@@ -1316,6 +1324,7 @@ pub fn compute_narrow_windows(layout: &FlushLayout) -> [ContextWindow; 4] {
 #[derive(Debug, Clone, PartialEq)]
 pub enum FlushCommand {
     Topology(u32),
+    ShadingRate { base_rate: u32, combiners: [u32; 2] },
     Op126 { value: u32, pair: [u32; 2] },
     Pipeline { record: u64 },
     Signature { compute: bool, signature: u64 },
@@ -1400,6 +1409,10 @@ where
     fn emit(&mut self, cmd: FlushCommand) {
         let ir = match cmd {
             FlushCommand::Topology(t) => Some(IrCmd::SetTopology(t)),
+            FlushCommand::ShadingRate { base_rate, combiners } => Some(IrCmd::SetShadingRate {
+                base_rate,
+                combiners: Some(combiners),
+            }),
             FlushCommand::Pipeline { record } => Some(IrCmd::SetPso { handle: record, flags: 0 }),
             FlushCommand::Signature { compute, signature } => {
                 Some(IrCmd::SetRootSig { compute, handle: signature })
@@ -1687,6 +1700,65 @@ pub fn decode_draw_bindings(
     );
 }
 
+/// Active 24-bit mask in packed `grcContext` shading-rate state:
+/// bits `0..8` = base `D3D12_SHADING_RATE`, bits `8..16` = combiner 0,
+/// bits `16..24` = combiner 1. Upper byte `24..32` is ignored padding.
+pub const SHADING_RATE_ACTIVE_MASK: u32 = 0x00FF_FFFF;
+
+/// Unpacks RAGE's `grcContext` VRS word into `(base_rate, [combiner0, combiner1])`.
+#[inline(always)]
+pub const fn unpack_shading_rate(packed: u32) -> (u32, [u32; 2]) {
+    (
+        packed & 0xFF,
+        [(packed >> 8) & 0xFF, (packed >> 16) & 0xFF],
+    )
+}
+
+/// Returns `true` when any active rate or combiner byte differs between
+/// `requested` and `applied`, ignoring unused upper padding bits.
+#[inline(always)]
+pub const fn shading_rate_dirty(requested: u32, applied: u32) -> bool {
+    ((requested ^ applied) & SHADING_RATE_ACTIVE_MASK) != 0
+}
+
+/// Clean-room hardware VRS mapping for `ID3D12GraphicsCommandList5::RSSetShadingRate`.
+/// - `vrs_tier == 0`: returns `None` (strict Tier 0 no-op).
+/// - `vrs_tier == 1`: returns `Some((rate, None))` with combiners omitted.
+/// - `vrs_tier >= 2`: returns `Some((rate, Some([c0, c1])))` with unknown combiners
+///   clamped to `PASSTHROUGH` (`0`).
+/// - When `!additional_rates`, `2x4`/`4x2`/`4x4` clamp down to `2x2` (`0x5`).
+/// - Unknown base rate encodings fall back safely to `1x1` (`0x0`).
+#[inline(always)]
+pub const fn map_shading_rate_for_tier(
+    packed: u32,
+    vrs_tier: u32,
+    additional_rates: bool,
+) -> Option<(u32, Option<[u32; 2]>)> {
+    if vrs_tier == 0 {
+        return None;
+    }
+    let (raw_rate, [raw_c0, raw_c1]) = unpack_shading_rate(packed);
+    let rate = match raw_rate {
+        0x0 | 0x1 | 0x4 | 0x5 => raw_rate,
+        0x6 | 0x9 | 0xA => {
+            if additional_rates {
+                raw_rate
+            } else {
+                0x5
+            }
+        }
+        _ => 0x0,
+    };
+    let combiners = if vrs_tier >= 2 {
+        let c0 = if raw_c0 <= 4 { raw_c0 } else { 0 };
+        let c1 = if raw_c1 <= 4 { raw_c1 } else { 0 };
+        Some([c0, c1])
+    } else {
+        None
+    };
+    Some((rate, combiners))
+}
+
 /// Decoder 2/4: `grcContext::Flush` graphics state (`SymbolId::GrcFlushDrawState`).
 pub fn decode_draw_state(
     layout: &FlushLayout,
@@ -1714,6 +1786,19 @@ pub fn decode_draw_state(
             } else {
                 topo
             })));
+        }
+    }
+
+    // Variable-rate shading (clean-room WL-A15: retail +0x12380 / applied +0x12400).
+    if d.shading_rate != 0 && d.shading_rate_applied != 0 {
+        let requested = ctx.get_u32(d.shading_rate);
+        if shading_rate_dirty(requested, ctx.get_u32(d.shading_rate_applied)) {
+            ctx.put_u32(d.shading_rate_applied, requested);
+            let (base_rate, combiners) = unpack_shading_rate(requested);
+            sink.emit(FlushCommand::ShadingRate {
+                base_rate,
+                combiners,
+            });
         }
     }
 
@@ -2540,6 +2625,8 @@ mod tests {
             key_bits: 0xDA,
             topology: 0xDB,
             topology_applied: 0xDC,
+            shading_rate: 0x2DC,
+            shading_rate_applied: 0x2E0,
             op126: 0xE0,
             op126_applied: 0xE4,
             key_formats: 0xE8,
@@ -3155,6 +3242,92 @@ mod tests {
         let bad = unsafe { compare_fill(&fill, block, table.as_ptr(), engine_dst.as_ptr(), &stats) };
         assert_eq!(bad.different, 1);
         assert_eq!(bad.first_diff, Some((2, 3)));
+    }
+
+    #[test]
+    fn shading_rate_unpack_dirty_and_tier_mapping() {
+        let packed = (2u32 << 16) | (1u32 << 8) | 0xA; // 4x4, OVERRIDE, MIN
+        assert_eq!(unpack_shading_rate(packed), (0xA, [1, 2]));
+        assert!(!shading_rate_dirty(packed, packed | 0xFF00_0000));
+        assert!(shading_rate_dirty(packed, packed ^ 0x1));
+        assert!(shading_rate_dirty(packed, packed ^ (1 << 8)));
+        assert!(shading_rate_dirty(packed, packed ^ (1 << 16)));
+
+        assert_eq!(map_shading_rate_for_tier(packed, 0, true), None);
+        assert_eq!(map_shading_rate_for_tier(packed, 1, false), Some((0x5, None)));
+        assert_eq!(map_shading_rate_for_tier(packed, 1, true), Some((0xA, None)));
+        assert_eq!(
+            map_shading_rate_for_tier(packed, 2, false),
+            Some((0x5, Some([1, 2])))
+        );
+        assert_eq!(
+            map_shading_rate_for_tier(packed, 2, true),
+            Some((0xA, Some([1, 2])))
+        );
+        assert_eq!(
+            map_shading_rate_for_tier((9u32 << 16) | (7u32 << 8) | 0xFE, 2, true),
+            Some((0x0, Some([0, 0])))
+        );
+    }
+
+    #[test]
+    fn decode_draw_state_emits_shading_rate_and_ir_when_dirty() {
+        let retail = FlushLayout::retail_1_0_2_1();
+        assert_eq!(retail.draw.shading_rate, 0x12380);
+        assert_eq!(retail.draw.shading_rate_applied, 0x12400);
+        let (wins, win_len) = draw_state_windows_verified(&retail);
+        assert!(win_len <= MAX_SHADOW_WINDOWS);
+        assert!(wins[..win_len].iter().map(|w| w.size as usize).sum::<usize>() <= MAX_SHADOW_BYTES);
+        assert!(wins[..win_len].iter().any(|w| w.offset == 0x12400 && w.size == 4));
+
+        let l = test_layout();
+        let mut ctx = vec![0u8; 0x400];
+        let prog = vec![0u8; 0x140];
+        write_u64(&mut ctx, l.draw.draw_program, prog.as_ptr() as u64);
+        write_u32(&mut ctx, l.draw.shading_rate, (3u32 << 16) | (1u32 << 8) | 0x5);
+        write_u32(&mut ctx, l.draw.shading_rate_applied, 0x0);
+        let mut shadow = ContextShadow::live(ctx.as_mut_ptr());
+        assert!(shadow.shadow(&draw_state_windows(&l)));
+        let mut sink = FlushVerifySink::default();
+        let mut dry = DryFlushEngine {
+            sink: &mut FlushVerifySink::default(),
+            descriptor_delta: 0,
+            late_records: 0,
+        };
+        decode_draw_state(&l, &mut shadow, &mut sink, &mut dry, 0);
+        assert_eq!(
+            sink.commands,
+            vec![FlushCommand::ShadingRate {
+                base_rate: 0x5,
+                combiners: [1, 3],
+            }]
+        );
+        assert_eq!(
+            shadow.get_u32(l.draw.shading_rate_applied),
+            (3u32 << 16) | (1u32 << 8) | 0x5
+        );
+
+        let mut stream = IrStream::new(0, 0, 1);
+        let emitted = emit_flush_to_pod_stream_with::<fn(u64) -> Option<u32>>(
+            &sink.commands,
+            &mut stream,
+            None,
+        );
+        assert_eq!(emitted, 1);
+        assert_eq!(
+            stream.decode_all().expect("valid POD stream"),
+            vec![IrCmd::SetShadingRate {
+                base_rate: 0x5,
+                combiners: Some([1, 3]),
+            }]
+        );
+
+        // Repeat with unchanged shading rate emits nothing.
+        sink.commands.clear();
+        decode_draw_state(&l, &mut shadow, &mut sink, &mut dry, 0);
+        assert!(sink.commands.is_empty());
+        // Keep `prog` live across borrow window.
+        let _ = prog.len();
     }
 
 }

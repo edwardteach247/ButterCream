@@ -291,18 +291,23 @@ pub(crate) fn conservative_combine_rates(rates: &[u8], additional_rates: bool) -
     (min_x << 2) | min_y
 }
 
+/// Returns active host VRS capabilities when `LARP_VRS` is enabled and the
+/// device reports `VariableShadingRateTier >= Tier1` (otherwise `None`).
+#[inline]
+pub(crate) fn active_caps() -> Option<VrsCaps> {
+    if !vrs_enabled() {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let caps = VrsCaps::from_host(host);
+    caps.tier1().then_some(caps)
+}
+
 /// Forwards `RSSetShadingRate` onto `list`.
 pub(crate) fn set_shading_rate(list: &HostList, base_rate: u32, combiners: Option<[u32; 2]>) {
-    if !vrs_enabled() {
-        return;
-    }
-    let Some(host) = crate::host::host() else {
+    let Some(caps) = active_caps() else {
         return;
     };
-    let caps = VrsCaps::from_host(host);
-    if !caps.tier1() {
-        return;
-    }
     let rate = decode_shading_rate(base_rate, caps.additional_rates);
     let decoded = decode_combiners(combiners, caps, true);
     #[cfg(feature = "diagnostics")]

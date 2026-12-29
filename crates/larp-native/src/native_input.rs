@@ -83,6 +83,7 @@ pub fn install(hash: &str, base: usize) {
             crate::photo::install(base);
             crate::wheel_keys::install(base);
             crate::nitrous::install(base);
+            crate::siren::install(base);
         }
         Err(e) => tracing::warn!(error = %e, "native input: input update not hooked; off"),
     }
@@ -1262,7 +1263,9 @@ fn feed_lean() {
     let keys = f32::from(u8::from(back)) - f32::from(u8::from(forward));
     // No key leans: the mouse may ([`crate::native_steer`]).
     let mouse = if front && !back && !forward { crate::native_steer::lean() } else { 0.0 };
-    larp_hle::native::set_lean(if mouse == 0.0 { keys } else { mouse });
+    let lean = if mouse == 0.0 { keys } else { mouse };
+    crate::siren::leaned(lean);
+    larp_hle::native::set_lean(lean);
 }
 
 /// A scissor lift is up: the lean action on with no throttle (on a bike or in a car the throttle is
@@ -1947,7 +1950,7 @@ fn bind_keyboard() {
     SHOP_TABS_ACTIVE.store(active.contains(&shop_tab_hashes()[2]), Ordering::Relaxed);
     CLOSE_AIM_ACTIVE.store(active.contains(&close_aim_hash()), Ordering::Relaxed);
     HORN_ACTIVE.store(active.contains(&horn_hash()), Ordering::Relaxed);
-    crate::nitrous::frame(BASE.load(Ordering::Relaxed), active.contains(&horn_hash()), our_window_in_front(), horn_hash());
+    crate::nitrous::frame(BASE.load(Ordering::Relaxed), active.contains(&horn_hash()), horn_hash());
     crate::wheel_keys::set_allowed(active.contains(&action_hash("INPUT_OPEN_WHEEL_MENU")));
     DRIVING.store(DRIVING_ACTIONS.iter().any(|a| active.contains(&action_hash(a))), Ordering::Relaxed);
     // The camera (phone or photo mode) is the phone out in the title's terms, but there the mouse, the left button and the
@@ -3796,7 +3799,7 @@ fn feed_action_buttons() {
         }
     });
     larp_hle::native::set_close_aim(close_aim);
-    larp_hle::native::set_horn(crate::nitrous::stick_click(horn, nitrous));
+    larp_hle::native::set_horn(crate::nitrous::stick_click(base, horn, nitrous));
 }
 
 /// Mapping objects to patch: every control's own list, plus every mapping the

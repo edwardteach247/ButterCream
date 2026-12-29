@@ -10,10 +10,11 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use crate::native_input::{BASE, copy, rd_u32, rd_u64};
 use crate::wheel_keys::records;
 use larp_loader::callhook::Regs;
+use larp_titledb::rvadb::{native_sync::item_use_player as rva, resolve_rva};
 
 /// A native's handler, and its hash, which is in the handler's first bytes.
 pub type Native = (usize, u64);
-pub const PLAYER_PED_ID: Native = (0x450_4480, 0x6471_f11f_f69d_8a77);
+pub const PLAYER_PED_ID: Native = (rva::PLAYER_PED_ID_RVA, 0x6471_f11f_f69d_8a77);
 const CAN_START: Native = (0x44b_cd60, 0x09d9_3418_d2e6_43b2);
 const START: Native = (0x44c_40d0, 0xaba1_6e88_ddc3_1078);
 const USE_STACKABLE: Native = (0x3e8_b8b0, 0x5763_0a15_eaaa_0ac4);
@@ -47,7 +48,7 @@ const INTERACTION_TAG: u32 = 0xc76b_c07d;
 
 /// Every handler is the one expected.
 pub fn fits(base: usize, natives: &[Native]) -> bool {
-    natives.iter().all(|(at, hash)| copy((base + at) as u64, 0xc0).is_some_and(|b| b.windows(8).any(|w| w == hash.to_le_bytes())))
+    natives.iter().all(|(at, hash)| copy(resolve_rva(base, *at) as u64, 0xc0).is_some_and(|b| b.windows(8).any(|w| w == hash.to_le_bytes())))
 }
 
 fn ready(base: usize) -> bool {
@@ -61,70 +62,71 @@ fn ready(base: usize) -> bool {
     })
 }
 
-/// The parts of `PLAYER_PED_ID`'s handler: the natives' lock, its take and give back, and the
-/// function that writes the player's handle (16 bytes). Read from the handler's own instructions
-/// (`lea rdi, [lock]` at +0x10, `call take` at +0x1a, `call player` at +0x27, `jmp give` at +0x42),
-/// past the first 14 bytes another mod's detour puts its jump in.
-struct PlayerParts {
-    lock: usize,
-    take: usize,
-    player: usize,
-    give: usize,
+/// Whether a handler's first 0x17 bytes at `at` reference `rva::NATIVES_LOCK_RVA`
+/// (`lea rdi, [rip + disp32]` at `+0x10`, past the first 14 bytes another mod's detour
+/// overwrites). Never reads the `call take` target at `+0x1a` because ViceHook/Kerosene
+/// replace that call with a script-context-only tick (`109-jf c182156`).
+fn is_player_handler(at: usize, code: &[u8]) -> bool {
+    code.len() >= 0x17
+        && code[0x10..0x13] == [0x48, 0x8d, 0x3d]
+        && at
+            .wrapping_add(0x17)
+            .wrapping_add_signed(i32::from_le_bytes([code[0x13], code[0x14], code[0x15], code[0x16]]) as isize)
+            == rva::NATIVES_LOCK_RVA
 }
 
-/// Reads [`PlayerParts`] from the handler's first 0x47 bytes, the handler being at `at`.
-fn read_player_parts(at: usize, code: &[u8]) -> Option<PlayerParts> {
-    if code.len() < 0x47 || code[0x10..0x13] != [0x48, 0x8d, 0x3d] || code[0x1a] != 0xe8 || code[0x27] != 0xe8 || code[0x42] != 0xe9 {
-        return None;
-    }
-    let target = |i: usize, len: usize, of: usize| {
-        let rel = i32::from_le_bytes([code[i + of], code[i + of + 1], code[i + of + 2], code[i + of + 3]]);
-        (at + i + len).wrapping_add_signed(rel as isize)
-    };
-    Some(PlayerParts { lock: target(0x10, 7, 3), take: target(0x1a, 5, 1), player: target(0x27, 5, 1), give: target(0x42, 5, 1) })
-}
-
-fn player_parts(base: usize) -> Option<&'static PlayerParts> {
-    static PARTS: OnceLock<Option<PlayerParts>> = OnceLock::new();
-    PARTS
-        .get_or_init(|| {
-            let at = base + PLAYER_PED_ID.0;
-            let parts = copy(at as u64, 0x47).and_then(|code| read_player_parts(at, &code));
-            if parts.is_none() {
-                tracing::warn!("native input: PLAYER_PED_ID is not the expected handler; it is called as it is");
-            }
-            parts
-        })
-        .as_ref()
+fn player_parts_known(base: usize) -> bool {
+    static KNOWN: OnceLock<bool> = OnceLock::new();
+    *KNOWN.get_or_init(|| {
+        let handler_ok = copy(resolve_rva(base, PLAYER_PED_ID.0) as u64, 0x17)
+            .is_some_and(|code| is_player_handler(PLAYER_PED_ID.0, &code));
+        let targets_ok = copy(resolve_rva(base, rva::TAKE_LOCK_RVA) as u64, rva::TAKE_LOCK_ENTRY.len()).as_deref()
+            == Some(&rva::TAKE_LOCK_ENTRY[..])
+            && copy(resolve_rva(base, rva::PLAYER_HANDLE_RVA) as u64, rva::PLAYER_HANDLE_ENTRY.len()).as_deref()
+                == Some(&rva::PLAYER_HANDLE_ENTRY[..])
+            && copy(resolve_rva(base, rva::GIVE_LOCK_RVA) as u64, rva::GIVE_LOCK_ENTRY.len()).as_deref()
+                == Some(&rva::GIVE_LOCK_ENTRY[..]);
+        let known = handler_ok && targets_ok;
+        if !known {
+            tracing::warn!("native input: PLAYER_PED_ID or its retail lock helpers do not match; calling handler directly");
+        }
+        known
+    })
 }
 
 #[test]
-fn player_parts_are_read_from_the_handler() {
-    // The handler's first bytes in the title (1.0.2.1), at its address.
+fn the_player_handler_is_known_with_another_mods_hook_in_it() {
+    // Retail 1.0.2.1 PLAYER_PED_ID handler entry bytes.
     const CODE: [u8; 0x47] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce, 0x78, 0x37, 0x48, 0x8d, 0x3d, 0x49, 0x00, 0x5d, 0x06, 0x48, 0x89, 0xf9, 0xe8, 0xa1, 0x06, 0xb0, 0xfb, 0x48, 0x8d, 0x5c, 0x24, 0x20, 0x48, 0x89, 0xd9, 0xe8, 0x94, 0xe4, 0xc6, 0x00, 0xc5, 0xf8, 0x10, 0x03, 0x48, 0x8b, 0x46, 0x08, 0x48, 0x89, 0xf9, 0xc5, 0xf8, 0x11, 0x00, 0x48, 0x83, 0xc4, 0x30, 0x5b, 0x5f, 0x5e, 0xe9, 0xe9, 0x95, 0x89, 0x00];
-    let parts = read_player_parts(PLAYER_PED_ID.0, &CODE).unwrap();
-    assert_eq!((parts.lock, parts.take, parts.player, parts.give), (0xaad_44e0, 0x4b40, 0x517_2940, 0x4d9_dab0));
-    // A detour's 14-byte jump at the start leaves the rest as it was.
+    assert!(is_player_handler(PLAYER_PED_ID.0, &CODE));
+    // A detour's 14-byte jump at the start leaves +0x10..+0x17 intact.
     let mut detoured = CODE;
     detoured[..14].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
-    assert!(read_player_parts(PLAYER_PED_ID.0, &detoured).is_some());
-    assert!(read_player_parts(PLAYER_PED_ID.0, &CODE[..0x40]).is_none());
+    assert!(is_player_handler(PLAYER_PED_ID.0, &detoured));
+    // A third-party script hook replacing `call take` at +0x1a does not break detection.
+    let mut hooked_take = detoured;
+    hooked_take[0x1a..0x1f].copy_from_slice(&[0xe8, 0x11, 0x22, 0x33, 0x44]);
+    assert!(is_player_handler(PLAYER_PED_ID.0, &hooked_take));
+    assert!(!is_player_handler(PLAYER_PED_ID.0, &CODE[..0x16]));
 }
 
-/// The player's handle as `PLAYER_PED_ID` gives it, without calling its handler: another mod may
-/// have a detour on it that expects a script to be running, which on the update thread none is
-/// (PandaMart's asks for the running script's name and crashes the title, PandaMart #20).
+/// The player's handle as `PLAYER_PED_ID` gives it, without calling its handler or any detoured
+/// `call take` inside it: third-party script hooks expect an active script fiber, which does not
+/// exist on the update thread (`109-jf c182156`).
 fn player_ped_id(base: usize) -> Option<[u64; 4]> {
-    let parts = player_parts(base)?;
+    if !player_parts_known(base) {
+        return None;
+    }
+    let lock = resolve_rva(base, rva::NATIVES_LOCK_RVA);
     let mut handle = [0u64; 2];
-    // SAFETY: the title's own lock and player functions, as the handler calls them, found in it.
+    // SAFETY: direct retail 1.0.2.1 lock and player-handle functions verified by prologue bytes above.
     unsafe {
-        let take: unsafe extern "win64" fn(usize) = std::mem::transmute(parts.take);
-        let player: unsafe extern "win64" fn(*mut [u64; 2]) = std::mem::transmute(parts.player);
-        let give: unsafe extern "win64" fn(usize) = std::mem::transmute(parts.give);
-        take(parts.lock);
+        let take: unsafe extern "win64" fn(usize) = std::mem::transmute(resolve_rva(base, rva::TAKE_LOCK_RVA));
+        let player: unsafe extern "win64" fn(*mut [u64; 2]) = std::mem::transmute(resolve_rva(base, rva::PLAYER_HANDLE_RVA));
+        let give: unsafe extern "win64" fn(usize) = std::mem::transmute(resolve_rva(base, rva::GIVE_LOCK_RVA));
+        take(lock);
         player(&raw mut handle);
-        give(parts.lock);
+        give(lock);
     }
     Some([handle[0], handle[1], 0, 0])
 }
@@ -146,7 +148,7 @@ pub fn native(base: usize, (at, _): Native, args: &mut [u64]) -> [u64; 4] {
     let mut call = Call { args: args.as_mut_ptr(), result: result.as_mut_ptr(), count: args.len() as i32 };
     // SAFETY: a native handler of this build (`fits` found its hash in it), with its own number of arguments.
     unsafe {
-        let handler: unsafe extern "win64" fn(*mut Call) = std::mem::transmute(base + at);
+        let handler: unsafe extern "win64" fn(*mut Call) = std::mem::transmute(resolve_rva(base, at));
         handler(&raw mut call);
     }
     result
@@ -256,7 +258,7 @@ pub fn install(base: usize) {
     }
     // SAFETY: this build (the hash is the handler's); 3 whole instructions: push rsi, push rdi, sub rsp,0x38.
     let placed = fits(base, &[SET_PED_BLACKBOARD_HASH])
-        && unsafe { larp_loader::callhook::hook_entry(base + SET_PED_BLACKBOARD_HASH.0, &[0x56, 0x57, 0x48, 0x83, 0xec, 0x38], blackboard_set) }.is_ok();
+        && unsafe { larp_loader::callhook::hook_entry(resolve_rva(base, SET_PED_BLACKBOARD_HASH.0), &[0x56, 0x57, 0x48, 0x83, 0xec, 0x38], blackboard_set) }.is_ok();
     if !placed {
         tracing::warn!("native input: the wheel's item call is not the expected one; the smoke key takes a cigarette");
     }
