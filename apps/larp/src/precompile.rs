@@ -954,7 +954,25 @@ pub(crate) fn run(opts: Options) -> Result<()> {
 
     let logical = larp_hle::cpus::usable();
     let ram_gib = total_ram_gib();
-    let t_threads = translate_threads(logical, ram_gib);
+    // Track consecutive interrupted foreground compiles (`A-24`, `47-clancy-larp 32016cb2`).
+    let interrupt_cap = if !opts.check && opts.limit.is_none() {
+        begin_compiling_marker(&pipelines_dir, logical)
+    } else {
+        None
+    };
+    let auto_cap = interrupt_cap.filter(|_| opts.procs.is_none() && opts.threads.is_none());
+    let mut t_threads = translate_threads(logical, ram_gib);
+    if let Some(cap) = auto_cap {
+        t_threads = t_threads.min(cap);
+        tracing::warn!(
+            cap,
+            "precompile: previous 2 foreground compiles were interrupted; capping worker threads ({COMPILING_MARKER_FILE})"
+        );
+        println!(
+            "precompile     safe cap: previous foreground compiles were interrupted; limiting to {cap} thread(s)"
+        );
+        let _ = std::io::stdout().flush();
+    }
     if opts.progress {
         let pct = if total > 0 { (already * 100) / total } else { 0 };
         println!("progress {already}/{total} translating {pct}");
@@ -995,6 +1013,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
         if opts.limit.is_none() {
             if tr.failed == 0 {
                 write_fast_stamp(&fast_stamp, &stamp_inputs, opts.used_only, total, plan.listed);
+                clear_compiling_marker(&pipelines_dir);
             } else {
                 tracing::warn!(
                     failed = tr.failed,
@@ -1038,6 +1057,10 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     }
 
     let (def_procs, def_threads) = default_split(logical, ram_gib);
+    let (def_procs, def_threads) = match auto_cap {
+        Some(cap) => apply_interrupt_cap(def_procs, def_threads, cap),
+        None => (def_procs, def_threads),
+    };
     let procs = opts.procs.unwrap_or(def_procs).clamp(1, todo_indices.len().max(1));
     let worker_threads = opts.threads.unwrap_or(def_threads).max(1);
     let recipe_timeout = Duration::from_secs(opts.timeout_secs.unwrap_or(DEFAULT_RECIPE_TIMEOUT_SECS).max(5));
@@ -1464,6 +1487,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     if opts.limit.is_none() {
         if whole {
             write_stamp(&stamp, &stamp_inputs, opts.used_only, total, plan.listed);
+            clear_compiling_marker(&pipelines_dir);
         } else {
             tracing::warn!(
                 through,
@@ -1586,6 +1610,38 @@ pub(crate) fn should_rewarm_tail(
 /// Caps default worker processes at `2` on `<= 36 GiB` RAM hosts to prevent the
 /// `~9.2 GiB` peak working-set spike observed with 4 concurrent D3D12/driver
 /// compiler processes on 32 GiB systems.
+/// Tracks consecutive interrupted foreground compiles so a third attempt caps
+/// total worker threads to `(cpus / 2).clamp(2, 8)` (`A-24`, `47-clancy-larp 32016cb2`).
+const COMPILING_MARKER_FILE: &str = "compiling.txt";
+
+fn compiling_cap(prev_interrupts: u32, cpus: usize) -> Option<usize> {
+    (prev_interrupts >= 2).then(|| (cpus / 2).clamp(2, 8))
+}
+
+fn apply_interrupt_cap(procs: usize, threads: usize, cap: usize) -> (usize, usize) {
+    let p = procs.clamp(1, cap.max(1));
+    let t = threads.clamp(1, (cap.max(1) / p).max(1));
+    (p, t)
+}
+
+fn begin_compiling_marker(dir: &Path, cpus: usize) -> Option<usize> {
+    let path = dir.join(COMPILING_MARKER_FILE);
+    let prev: u32 = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let next = format!("{}\n", prev.saturating_add(1));
+    if let Ok(mut file) = std::fs::File::create(&path) {
+        let _ = file.write_all(next.as_bytes());
+        let _ = file.sync_all();
+    }
+    compiling_cap(prev, cpus)
+}
+
+fn clear_compiling_marker(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(COMPILING_MARKER_FILE));
+}
+
 pub(crate) fn default_split(logical: usize, ram_gib: Option<u64>) -> (usize, usize) {
     match ram_gib {
         // Keep <= 2 processes on <= 36 GiB RAM (avoids 4-proc ~9.2 GiB WS spike),
@@ -2706,6 +2762,26 @@ mod tests {
         assert_eq!(default_split(32, Some(64)), (8, 4));
         assert_eq!(default_split(4, None), (2, 2));
         assert_eq!(default_split(64, Some(128)), (8, 4));
+    }
+
+    #[test]
+    fn compiling_marker_caps_threads_after_two_interrupts_and_clears_cleanly() {
+        let dir = std::env::temp_dir().join(format!("larp-precompile-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(begin_compiling_marker(&dir, 20), None);
+        assert_eq!(begin_compiling_marker(&dir, 20), None);
+        assert_eq!(begin_compiling_marker(&dir, 20), Some(8));
+        assert_eq!(compiling_cap(2, 4), Some(2));
+        assert_eq!(compiling_cap(2, 16), Some(8));
+        assert_eq!(compiling_cap(2, 64), Some(8));
+        assert_eq!(apply_interrupt_cap(2, 8, 8), (2, 4));
+        assert_eq!(apply_interrupt_cap(4, 4, 2), (2, 1));
+
+        clear_compiling_marker(&dir);
+        assert_eq!(begin_compiling_marker(&dir, 20), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

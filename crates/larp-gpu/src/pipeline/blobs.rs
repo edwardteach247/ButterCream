@@ -5557,15 +5557,23 @@ pub(super) fn retried(
     unreachable!()
 }
 
+/// True when `path` is a regular file strictly larger than [`HEADER`], matching
+/// [`read`]'s minimum valid loose-blob size so zero-byte or truncated files are
+/// overwritten instead of treated as valid cache entries (`A-39`).
+#[inline]
+fn has_valid_loose_entry(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+}
+
 /// Renames `tmp` over `path` using [`retried`]. If still held by another
-/// process and `!replace` with a non-empty file already at `path`, removes
-/// `tmp` and returns [`Placed::There`].
+/// process and `!replace` with a valid (`> HEADER` byte) file already at
+/// `path`, removes `tmp` and returns [`Placed::There`].
 fn place(tmp: &Path, path: &Path, replace: bool, wait: impl FnMut(Duration)) -> std::io::Result<Placed> {
     match retried(|| std::fs::rename(tmp, path), wait) {
         Ok(()) => Ok(Placed::Renamed),
         Err(e) => {
             let _ = std::fs::remove_file(tmp);
-            if !replace && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            if !replace && has_valid_loose_entry(path) {
                 Ok(Placed::There)
             } else {
                 Err(e)
@@ -5579,7 +5587,7 @@ fn place(tmp: &Path, path: &Path, replace: bool, wait: impl FnMut(Duration)) -> 
 fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(dir, name);
-    if !replace && path.is_file() {
+    if !replace && has_valid_loose_entry(&path) {
         return;
     }
     let began = Instant::now();
@@ -8204,6 +8212,43 @@ mod w11_blobs_tests {
         vault.record_lib_refusal_code(k1, "1212", 1, code, &"E_FAIL");
         vault.record_lib_refusal_code(k2, "3434", 1, code, &"E_FAIL");
         assert_eq!(vault.lib_refused.load(Relaxed), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loose_entry_rejects_zero_byte_and_truncated_files_on_write_and_place() {
+        let dir = temp_dir("loose-entry-trunc");
+        let name = "0123456789abcdef0123456789abcdef";
+        let path = path_of(&dir, name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        for len in [0usize, 1, HEADER - 1, HEADER] {
+            std::fs::write(&path, vec![0u8; len]).unwrap();
+            assert!(!has_valid_loose_entry(&path), "len={len} must be rejected");
+            // `write` with `replace = false` must repair truncated/0-byte files.
+            write(&dir, name, b"valid-payload", false);
+            let repaired = std::fs::read(&path).unwrap();
+            assert_eq!(repaired.len(), HEADER + b"valid-payload".len());
+            assert_eq!(&repaired[HEADER..], b"valid-payload");
+        }
+
+        // Valid (> HEADER) file is kept intact when `replace = false`.
+        assert!(has_valid_loose_entry(&path));
+        write(&dir, name, b"other-payload", false);
+        assert_eq!(&std::fs::read(&path).unwrap()[HEADER..], b"valid-payload");
+
+        // `place` refuses `Placed::There` when existing target is truncated (missing tmp triggers Err).
+        let missing_tmp = dir.join("does-not-exist.tmp");
+        std::fs::write(&path, vec![0u8; HEADER]).unwrap();
+        assert!(place(&missing_tmp, &path, false, |_| {}).is_err());
+
+        // `place` returns `Placed::There` on failed rename when existing target is > HEADER.
+        std::fs::write(&path, vec![0u8; HEADER + 1]).unwrap();
+        assert!(matches!(
+            place(&missing_tmp, &path, false, |_| {}),
+            Ok(Placed::There)
+        ));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

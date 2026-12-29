@@ -9,32 +9,27 @@
 //!   `GENERIC_READ` whose `SyncAfter` is shading + `SYNC_COPY` to
 //!   `SYNC_COMPUTE_SHADING | SYNC_COPY`, owing the graphics read to the next
 //!   non-dispatch command ([`narrow_generic_read`]).
-//! - Texture refinement ([`refine_textures`]): drops pure read-to-read same-layout
-//!   non-discard texture barriers (respecting `no_elide` flags) and narrows
-//!   `SyncBefore` of transitions leaving `RENDER_TARGET` or `DEPTH_STENCIL_WRITE`
-//!   from `SYNC_ALL`/`SYNC_ALL_SHADING` to `SYNC_RENDER_TARGET`/`SYNC_DEPTH_STENCIL`.
+//! - Texture refinement ([`refine_textures`]): narrows `SyncBefore` of transitions
+//!   leaving `RENDER_TARGET` or `DEPTH_STENCIL_WRITE` from `SYNC_ALL`/`SYNC_ALL_SHADING`
+//!   to `SYNC_RENDER_TARGET`/`SYNC_DEPTH_STENCIL`. Cross-stage same-layout read-to-read
+//!   texture barriers are preserved (`S-01`, `117-sacirema 7cdee1717`): behind a write
+//!   that synced only the first reader stage, a subsequent read-to-read barrier forms
+//!   the transitive D3D12 Enhanced Barrier chain for later reader stages.
 
 use super::{
     ACCESS_COMMON, ACCESS_COPY_SOURCE, ACCESS_DEPTH_STENCIL_WRITE, ACCESS_NO_ACCESS,
     ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, Global,
-    LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_GENERIC_READ, LAYOUT_RENDER_TARGET, LAYOUT_UNDEFINED,
+    LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_GENERIC_READ, LAYOUT_RENDER_TARGET,
     LAYOUT_UNORDERED_ACCESS, SYNC_ALL, SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, SYNC_COPY,
     SYNC_DEPTH_STENCIL, SYNC_DRAW, SYNC_INDEX_INPUT, SYNC_NONE, SYNC_NON_PIXEL_SHADING,
     SYNC_PIXEL_SHADING, SYNC_RAYTRACING, SYNC_RENDER_TARGET, SYNC_VERTEX_SHADING, Texture,
 };
 
 const SYNC_SPLIT: u32 = 0x8000_0000;
-const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
-const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
-/// Accesses that only read a texture.
-const READ_ONLY: u32 =
-    ACCESS_SHADER_RESOURCE | ACCESS_DEPTH_STENCIL_READ | ACCESS_COPY_SOURCE | ACCESS_RESOLVE_SOURCE;
 
 const _: () = {
     use windows::Win32::Graphics::Direct3D12::*;
     assert!(SYNC_SPLIT == D3D12_BARRIER_SYNC_SPLIT.0 as u32);
-    assert!(ACCESS_DEPTH_STENCIL_READ == D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32);
-    assert!(ACCESS_RESOLVE_SOURCE == D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 as u32);
 };
 
 /// Whether `LARP_DEEP_BARRIERS` is on (default ON; `=0` disables).
@@ -157,51 +152,22 @@ pub(super) fn narrow_generic_read(
     Some(t.access[1] & !ACCESS_COPY_SOURCE)
 }
 
-/// Drops same-layout, non-discard, pure read-to-read transitions (unless flagged in `no_elide`).
-/// Used by `barriers::title_groups` when `graph::narrow_textures_masked` already performed
-/// RT/DSV `SyncBefore` narrowing and `Read::has_tex_ro_noop` flagged at least one candidate.
-pub(super) fn drop_readonly_noops(textures: &mut Vec<Texture>, no_elide: &[bool]) -> u32 {
-    let mut dropped = 0u32;
-    let mut idx = 0usize;
-    textures.retain(|t| {
-        let protected = no_elide.get(idx).copied().unwrap_or(false);
-        idx += 1;
-        if !protected
-            && t.layout[0] == t.layout[1]
-            && t.layout[0] != LAYOUT_UNDEFINED
-            && t.flags == 0
-            && t.access[0] != ACCESS_COMMON
-            && t.access[1] != ACCESS_COMMON
-            && ((t.access[0] | t.access[1]) & !READ_ONLY) == 0
-        {
-            dropped += 1;
-            false
-        } else {
-            true
-        }
-    });
-    dropped
+/// Preserved compatibility shim for `barriers.rs` callers: same-layout read-to-read
+/// texture barriers are no longer elided (`S-01`, `117-sacirema 7cdee1717`) because a
+/// second read-to-read barrier can carry the transitive sync chain from a prior write
+/// to a later reader stage under D3D12 Enhanced Barriers.
+#[inline]
+pub(super) fn drop_readonly_noops(_textures: &mut Vec<Texture>, _no_elide: &[bool]) -> u32 {
+    0
 }
 
-/// Refines a title call's texture barriers in-place:
-/// - Drops same-layout, non-discard, pure read-to-read transitions (unless flagged in `no_elide`).
-/// - Narrows `SyncBefore` on transitions leaving `RENDER_TARGET` or `DEPTH_STENCIL_WRITE`
-///   from `SYNC_ALL`/`SYNC_ALL_SHADING` to `SYNC_RENDER_TARGET`/`SYNC_DEPTH_STENCIL`.
-pub(super) fn refine_textures(textures: &mut Vec<Texture>, no_elide: &[bool]) -> u32 {
+/// Refines a title call's texture barriers in-place by narrowing `SyncBefore` on
+/// transitions leaving `RENDER_TARGET` or `DEPTH_STENCIL_WRITE` from
+/// `SYNC_ALL`/`SYNC_ALL_SHADING` to `SYNC_RENDER_TARGET`/`SYNC_DEPTH_STENCIL`.
+/// Same-layout read-to-read texture barriers are kept intact (`S-01`).
+pub(super) fn refine_textures(textures: &mut Vec<Texture>, _no_elide: &[bool]) -> u32 {
     let mut changed = 0u32;
-    let mut idx = 0usize;
-    textures.retain_mut(|t| {
-        let protected = no_elide.get(idx).copied().unwrap_or(false);
-        idx += 1;
-        if !protected
-            && t.layout[0] == t.layout[1]
-            && t.layout[0] != LAYOUT_UNDEFINED
-            && t.flags == 0
-            && t.access.iter().all(|&a| a != ACCESS_COMMON && a & !READ_ONLY == 0)
-        {
-            changed += 1;
-            return false;
-        }
+    for t in textures.iter_mut() {
         let wide = |own: u32| t.sync[0] != own && t.sync[0] & (SYNC_ALL | SYNC_ALL_SHADING | own) != 0;
         if t.layout[0] == LAYOUT_RENDER_TARGET
             && t.access[0] == ACCESS_RENDER_TARGET
@@ -216,8 +182,7 @@ pub(super) fn refine_textures(textures: &mut Vec<Texture>, no_elide: &[bool]) ->
             t.sync[0] = SYNC_DEPTH_STENCIL;
             changed += 1;
         }
-        true
-    });
+    }
     changed
 }
 
@@ -289,9 +254,13 @@ mod tests {
     }
 
     #[test]
-    fn refine_textures_drops_read_to_read_and_narrows_rt_dsv_sync_before() {
+    fn refine_textures_keeps_read_to_read_and_narrows_rt_dsv_sync_before() {
         let mut list = vec![
-            tex([SYNC_ALL_SHADING; 2], [ACCESS_SHADER_RESOURCE; 2], [LAYOUT_GENERIC_READ; 2]),
+            tex(
+                [SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING],
+                [ACCESS_SHADER_RESOURCE; 2],
+                [LAYOUT_GENERIC_READ; 2],
+            ),
             tex(
                 [SYNC_ALL_SHADING; 2],
                 [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
@@ -305,25 +274,38 @@ mod tests {
             // Write in same layout stays untouched.
             tex([SYNC_ALL_SHADING; 2], [ACCESS_UNORDERED_ACCESS; 2], [LAYOUT_UNORDERED_ACCESS; 2]),
         ];
-        assert_eq!(refine_textures(&mut list, &[]), 3);
-        assert_eq!(list.len(), 3);
-        assert_eq!(list[0].sync[0], SYNC_RENDER_TARGET);
-        assert_eq!(list[1].sync[0], SYNC_DEPTH_STENCIL);
-        assert_eq!(list[2].sync, [SYNC_ALL_SHADING; 2]);
+        assert_eq!(refine_textures(&mut list, &[]), 2);
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[0].sync, [SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING]);
+        assert_eq!(list[0].layout, [LAYOUT_GENERIC_READ; 2]);
+        assert_eq!(list[1].sync[0], SYNC_RENDER_TARGET);
+        assert_eq!(list[2].sync[0], SYNC_DEPTH_STENCIL);
+        assert_eq!(list[3].sync, [SYNC_ALL_SHADING; 2]);
 
-        // `drop_readonly_noops` drops only unprotected read-to-read no-ops without rewriting RT/DSV.
+        // `drop_readonly_noops` preserves all read-to-read barriers without rewriting RT/DSV.
         let mut ro_list = vec![
+            tex(
+                [SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING],
+                [ACCESS_SHADER_RESOURCE; 2],
+                [LAYOUT_GENERIC_READ; 2],
+            ),
             tex([SYNC_ALL_SHADING; 2], [ACCESS_SHADER_RESOURCE; 2], [LAYOUT_GENERIC_READ; 2]),
-            tex([SYNC_ALL_SHADING; 2], [ACCESS_SHADER_RESOURCE; 2], [LAYOUT_GENERIC_READ; 2]),
+            tex(
+                [SYNC_ALL; 2],
+                [ACCESS_SHADER_RESOURCE; 2],
+                [LAYOUT_GENERIC_READ; 2],
+            ),
             tex(
                 [SYNC_ALL_SHADING; 2],
                 [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
                 [LAYOUT_RENDER_TARGET, LAYOUT_GENERIC_READ],
             ),
         ];
-        assert_eq!(drop_readonly_noops(&mut ro_list, &[false, true, false]), 1);
-        assert_eq!(ro_list.len(), 2);
-        assert_eq!(ro_list[0].layout, [LAYOUT_GENERIC_READ; 2]);
-        assert_eq!(ro_list[1].sync[0], SYNC_ALL_SHADING);
+        assert_eq!(drop_readonly_noops(&mut ro_list, &[false, true, false, false]), 0);
+        assert_eq!(ro_list.len(), 4);
+        assert_eq!(ro_list[0].sync, [SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING]);
+        assert_eq!(ro_list[1].sync, [SYNC_ALL_SHADING; 2]);
+        assert_eq!(ro_list[2].sync, [SYNC_ALL; 2]);
+        assert_eq!(ro_list[3].sync[0], SYNC_ALL_SHADING);
     }
 }

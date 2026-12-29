@@ -88,7 +88,11 @@ $sep = [char]0x1f
 $prevDxc = [Environment]::GetEnvironmentVariable('DXC', 'Process')
 $prevLto = [Environment]::GetEnvironmentVariable('CARGO_PROFILE_RELEASE_LTO', 'Process')
 $prevCgu = [Environment]::GetEnvironmentVariable('CARGO_PROFILE_RELEASE_CODEGEN_UNITS', 'Process')
+$prevRustcBootstrap = [Environment]::GetEnvironmentVariable('RUSTC_BOOTSTRAP', 'Process')
 [Environment]::SetEnvironmentVariable('DXC', $null, 'Process')
+# Clear RUSTC_BOOTSTRAP across all stages so crates like `anyhow` compile identically
+# between Stage 1 and Stage 2 (`S-11`, `119-tempo ecb2fce`: mismatch drops PGO counts).
+[Environment]::SetEnvironmentVariable('RUSTC_BOOTSTRAP', $null, 'Process')
 $remapFlags = @(
     "--remap-path-prefix=$($env:USERPROFILE)=~",
     "--remap-path-prefix=$repoRoot=/src"
@@ -632,10 +636,20 @@ try {
             Remove-Item -Path $csMerged -ErrorAction SilentlyContinue
         }
 
-        Write-Host '[build-pgo] Stage 1: building PGO-instrumented release binary (lto=thin, cgu=16)...'
+        $stage1Lto = $Stage2Lto
+        $stage1Cgu = $Stage2Cgu
+        if ($stage1Cgu -ne $Stage2Cgu -or $stage1Lto -ne $Stage2Lto) {
+            throw "PGO parity violation: Stage 1 (lto=$stage1Lto, cgu=$stage1Cgu) != Stage 2 (lto=$Stage2Lto, cgu=$Stage2Cgu)."
+        }
+        Write-Host "[build-pgo] Stage 1: building PGO-instrumented release binary (lto=$stage1Lto, cgu=$stage1Cgu, RUSTC_BOOTSTRAP cleared)..."
+        # TODO(S-11 follow-up): drop `-F larp-hle/pgo-generate` and `--cfg larp_pgo_gen` once
+        # `larp-gpu/src/bench_ipc.rs` and `larp-hle/src/modules/lifecycle.rs` switch to
+        # `larp_core::pgo::{write_profile, reset_counters}` (and remove `pgo-generate` from
+        # `larp-hle/Cargo.toml` and `larp_pgo_gen` check-cfg from `larp-gpu/build.rs`).
+        [Environment]::SetEnvironmentVariable('RUSTC_BOOTSTRAP', $null, 'Process')
         $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', "profile-generate=$PgoDir", '-C', 'target-cpu=x86-64-v3', '-C', 'target-feature=+crt-static', '--cfg', 'larp_pgo_gen') + $remapFlags) -join $sep)
-        $env:CARGO_PROFILE_RELEASE_LTO = 'thin'
-        $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '16'
+        $env:CARGO_PROFILE_RELEASE_LTO = $stage1Lto
+        $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "$stage1Cgu"
         & cargo build --release -p larp -F larp-hle/pgo-generate
         if ($LASTEXITCODE -ne 0) { throw "Stage 1 build failed (exit $LASTEXITCODE)." }
         Ensure-ReleaseAgilitySdk -RepoRoot $repoRoot
@@ -696,6 +710,7 @@ try {
                 $csBuildFlags += @('-C', "llvm-args=-hot-callsite-threshold=$HotCallsiteThreshold")
             }
             $csBuildFlags += $remapFlags
+            [Environment]::SetEnvironmentVariable('RUSTC_BOOTSTRAP', $null, 'Process')
             $env:CARGO_ENCODED_RUSTFLAGS = ($csBuildFlags -join $sep)
             $env:CARGO_PROFILE_RELEASE_LTO = $Stage2Lto
             $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "$Stage2Cgu"
@@ -750,6 +765,7 @@ try {
     $stage2Rustflags += $remapFlags
 
     $stage2CargoArgs = @('build', '--release', '-p', 'larp')
+    [Environment]::SetEnvironmentVariable('RUSTC_BOOTSTRAP', $null, 'Process')
     $env:CARGO_PROFILE_RELEASE_LTO = $Stage2Lto
     $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "$Stage2Cgu"
 
@@ -895,5 +911,6 @@ try {
     [Environment]::SetEnvironmentVariable('CARGO_PROFILE_RELEASE_LTO', $prevLto, 'Process')
     [Environment]::SetEnvironmentVariable('CARGO_PROFILE_RELEASE_CODEGEN_UNITS', $prevCgu, 'Process')
     [Environment]::SetEnvironmentVariable('DXC', $prevDxc, 'Process')
+    [Environment]::SetEnvironmentVariable('RUSTC_BOOTSTRAP', $prevRustcBootstrap, 'Process')
     Pop-Location
 }

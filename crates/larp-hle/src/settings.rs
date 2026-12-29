@@ -1295,7 +1295,8 @@ pub(crate) fn save_ini_with(
             Err(error) => return Err(error),
         }
     };
-    let written = file.write_all(text.as_bytes());
+    // Flush data + metadata before rename so a BSOD/power cut cannot leave a NUL-filled INI (`A-24`).
+    let written = file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
     drop(file);
     let result = written.and_then(|()| {
         // Bound retry latency on the input path while tolerating transient AV/indexer locks.
@@ -3494,5 +3495,31 @@ mod floor_tests {
         assert!(super::output_size_two_plane_flag((3840, 1200), false));
         assert!(super::output_size_two_plane_flag((2560, 1440), false));
         assert!(super::output_size_two_plane_flag((1920, 1080), false));
+    }
+
+    #[test]
+    fn save_ini_with_syncs_complete_file_and_cleans_temp_on_publish_error() {
+        let dir = std::env::temp_dir().join(format!("larp-settings-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.ini");
+
+        super::save_ini_with(&path, "[picture]\nhdr = on\n", |tmp, dest| std::fs::rename(tmp, dest))
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[picture]\nhdr = on\n");
+
+        let err = super::save_ini_with(&path, "[picture]\nhdr = off\n", |_, _| {
+            Err(std::io::Error::other("simulated publish failure"))
+        });
+        assert!(err.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[picture]\nhdr = on\n");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".new"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

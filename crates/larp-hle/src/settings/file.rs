@@ -43,13 +43,19 @@ pub(super) fn decode(bytes: &[u8]) -> (String, bool) {
             && char::decode_utf16(units.iter().copied()).all(|c| c.is_ok());
         (String::from_utf16_lossy(&units), exact)
     };
-    match bytes {
+    let (text, exact) = match bytes {
         [0xFF, 0xFE, ..] => utf16(u16::from_le_bytes),
         [0xFE, 0xFF, ..] => utf16(u16::from_be_bytes),
         _ => match std::str::from_utf8(bytes) {
             Ok(text) => (text.to_owned(), true),
             Err(_) => (String::from_utf8_lossy(bytes).into_owned(), false),
         },
+    };
+    // Strip NUL bytes left by NTFS crash/BSOD zero-fill recovery (`A-24`, `47-clancy-larp`).
+    if text.contains('\0') {
+        (text.replace('\0', ""), false)
+    } else {
+        (text, exact)
     }
 }
 
@@ -315,5 +321,29 @@ mod tests {
         assert_eq!(read_ini_for_cas(&path).unwrap().as_deref(), Some("sensitivity = 3.0\n"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_strips_nul_bytes_from_zero_filled_and_utf16_inputs() {
+        let zeros = [0u8; 4096];
+        let (text, exact) = decode(&zeros);
+        assert!(text.is_empty());
+        assert!(!exact);
+
+        let (text, exact) = decode(b"[picture]\nhdr = on\0\0\n");
+        assert_eq!(text, "[picture]\nhdr = on\n");
+        assert!(!exact);
+
+        let mut utf16 = vec![0xFF, 0xFE];
+        for ch in "a\0b".encode_utf16() {
+            utf16.extend_from_slice(&ch.to_le_bytes());
+        }
+        let (text, exact) = decode(&utf16);
+        assert_eq!(text, "ab");
+        assert!(!exact);
+
+        let (text, exact) = decode(b"[picture]\nhdr = on\n");
+        assert_eq!(text, "[picture]\nhdr = on\n");
+        assert!(exact);
     }
 }

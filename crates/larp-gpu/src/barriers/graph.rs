@@ -764,6 +764,9 @@ fn is_tex_readonly_access(a: u32) -> bool {
     a != ACCESS_COMMON && a != ACCESS_NO_ACCESS && (a & !TEX_READ_ONLY_ACCESS) == 0
 }
 
+/// Identifies same-layout, non-discard, pure read-to-read texture barriers so
+/// narrowing passes leave their `SyncBefore`/`SyncAfter` transitive chain intact
+/// (`S-01`, `117-sacirema 7cdee1717`). These barriers are never elided.
 #[inline(always)]
 fn is_tex_readonly_noop(t: &Texture) -> bool {
     t.layout[0] == t.layout[1]
@@ -1765,17 +1768,17 @@ pub(super) fn optimize_batch_for_opts(
         buffers.truncate(out);
     }
 
-    // 3. Textures: narrow single-purpose `SYNC_ALL`, elide pure same-layout RAR, dedup same-sub.
+    // 3. Textures: narrow single-purpose `SYNC_ALL` (leaving same-layout read-to-read
+    //    barriers intact per S-01 / 117-sacirema 7cdee1717) and dedup same-sub pairs.
     let t_before = textures.len();
     if t_before > 0 {
         let mut out = 0usize;
         for i in 0..t_before {
             let mut t = textures[i];
-            if is_tex_readonly_noop(&t) {
-                stats.textures_rar += 1;
-                continue;
-            }
-            if narrow_tex && narrow_texture_in_place(&mut t, allow_common_layout_narrow, is_compute) {
+            if narrow_tex
+                && !is_tex_readonly_noop(&t)
+                && narrow_texture_in_place(&mut t, allow_common_layout_narrow, is_compute)
+            {
                 stats.textures_narrowed += 1;
             }
             let mut merged = false;
@@ -1802,22 +1805,6 @@ pub(super) fn optimize_batch_for_opts(
             } else {
                 stats.textures_reduced += 1;
             }
-        }
-        // Drop any texture that folded into a pure RAR same-layout no-op (e.g. SRV->COPY_SRC->SRV).
-        if stats.textures_reduced > 0 {
-            let before_rar = out;
-            let mut kept = 0usize;
-            for i in 0..out {
-                if is_tex_readonly_noop(&textures[i]) {
-                    continue;
-                }
-                if kept != i {
-                    textures[kept] = textures[i];
-                }
-                kept += 1;
-            }
-            stats.textures_rar += (before_rar - kept) as u32;
-            out = kept;
         }
         textures.truncate(out);
     }
@@ -3018,8 +3005,8 @@ fn apply_split_hoists_with(
 
 /// Conservative check returning `false` only when `batch` is guaranteed to emit
 /// zero D3D12 `Barrier()` calls (empty, or with `graph_on`, only `SYNC_NONE`
-/// globals that [`optimize_globals_inner`] drops and pure non-split RAR
-/// buffer/texture entries that [`optimize_batch_for_opts`] drops).
+/// globals that [`optimize_globals_inner`] drops and pure non-split RAR buffer
+/// entries; texture barriers are always preserved per S-01).
 #[inline]
 fn batch_has_effective_barriers(batch: &Batch, graph_on: bool) -> bool {
     if !graph_on {
@@ -3041,7 +3028,7 @@ fn batch_has_effective_barriers(batch: &Batch, graph_on: bool) -> bool {
     }) {
         return true;
     }
-    batch.textures.iter().any(|t| !is_tex_readonly_noop(t))
+    !batch.textures.is_empty()
 }
 
 /// Conservative check returning `false` only when [`record_batches`] is guaranteed
@@ -8089,7 +8076,7 @@ mod tests {
     }
 
     #[test]
-    fn rar_elision_drops_pure_read_to_read_across_stages() {
+    fn rar_elision_drops_pure_buffer_reads_while_preserving_texture_reads() {
         let mut g = Vec::new();
         let mut b = vec![
             buf([SYNC_VERTEX_SHADING, SYNC_PIXEL_SHADING], [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE], 0x10),
@@ -8119,9 +8106,12 @@ mod tests {
         let stats = optimize_batch(&mut g, &mut b, &mut t, false);
         assert_eq!(stats.buffers_rar, 2);
         assert!(b.is_empty());
-        assert_eq!(stats.textures_rar, 2);
-        assert_eq!(t.len(), 1);
-        assert_eq!(t[0].layout, [LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE]);
+        // Same-layout texture read-to-read barriers stay intact (`S-01`).
+        assert_eq!(stats.textures_rar, 0);
+        assert_eq!(t.len(), 3);
+        assert_eq!(t[0].sync, [SYNC_ALL_SHADING, SYNC_PIXEL_SHADING]);
+        assert_eq!(t[1].sync, [SYNC_COMPUTE_SHADING, SYNC_COPY]);
+        assert_eq!(t[2].layout, [LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE]);
     }
 
     #[test]
@@ -8393,15 +8383,19 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_srv_copy_srv_elides_while_rt_srv_rt_preserves_waw_and_merge_is_atomic() {
-        // SRV -> COPY_SRC -> SRV with zero intervening work folds to pure RAR and elides.
+    fn roundtrip_srv_copy_srv_keeps_transitive_sync_while_rt_srv_rt_preserves_waw_and_merge_is_atomic() {
+        // SRV(PS) -> COPY_SRC -> SRV(CS) folds to SRV(PS) -> SRV(CS) and stays intact (`S-01`)
+        // so transitive synchronization behind a prior write synced only to PS is preserved.
         let mut t_rar = vec![
             tex([SYNC_PIXEL_SHADING, SYNC_COPY], [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE], [LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE], 0x10),
             tex([SYNC_COPY, SYNC_COMPUTE_SHADING], [ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE], [LAYOUT_COPY_SOURCE, LAYOUT_SHADER_RESOURCE], 0x10),
         ];
         let stats = optimize_batch(&mut Vec::new(), &mut Vec::new(), &mut t_rar, false);
-        assert!(t_rar.is_empty());
-        assert_eq!(stats.textures_rar, 1);
+        assert_eq!(t_rar.len(), 1);
+        assert_eq!(stats.textures_rar, 0);
+        assert_eq!(t_rar[0].sync, [SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING]);
+        assert_eq!(t_rar[0].access, [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE]);
+        assert_eq!(t_rar[0].layout, [LAYOUT_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE]);
 
         // RT -> SRV -> RT folds to RT -> RT and MUST remain (WAW write barrier).
         let mut t_waw = vec![

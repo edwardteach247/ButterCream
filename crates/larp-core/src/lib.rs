@@ -12,6 +12,7 @@ pub mod i18n;
 pub mod logging;
 pub mod out;
 pub mod pad;
+pub mod pgo;
 pub mod phase;
 pub mod policy;
 pub mod sense;

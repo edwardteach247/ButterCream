@@ -22,6 +22,10 @@ const STAYS: Duration = Duration::from_secs(5);
 const STAYS_BEFORE_RISE: Duration = Duration::from_secs(10);
 /// Suppress initial ETA display for short remaining durations.
 const WORTH_SAYING_SECS: f64 = 20.0;
+/// Only display estimates longer than an hour once an eighth of that span has elapsed
+/// (`B-08`, `02-larpcity 6c8b49d4e` `#1603`).
+const LONG_SECS: f64 = 3600.0;
+const LONG_AFTER: f64 = 1.0 / 8.0;
 
 /// Snapshot of pipeline and shader prep progress.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +96,7 @@ enum Change {
 /// Stateful ETA estimator with hysteresis against jittery compile times.
 #[derive(Default)]
 pub struct TimeLeft {
+    began: Option<Instant>,
     samples: VecDeque<(Instant, Queue)>,
     shown: Option<Left>,
     change: Option<(Change, Instant)>,
@@ -100,6 +105,7 @@ pub struct TimeLeft {
 impl TimeLeft {
     /// Feeds a snapshot at `now` and returns the currently displayed ETA, if any.
     pub fn update(&mut self, now: Instant, queue: Queue, weight: u64) -> Option<Left> {
+        self.began.get_or_insert(now);
         if self.samples.back().is_none_or(|s| now.duration_since(s.0) >= SAMPLE_EVERY) {
             self.samples.push_back((now, queue));
         }
@@ -150,7 +156,51 @@ impl TimeLeft {
         if early <= 0.0 || late <= 0.0 || early > late * 2.0 || late > early * 2.0 {
             return None;
         }
-        Some((all - done).max(0.0) * span.as_secs_f64() / (done - from))
+        let secs = (all - done).max(0.0) * span.as_secs_f64() / (done - from);
+        let passed = now.duration_since(self.began.unwrap_or(first_at)).as_secs_f64();
+        (secs <= LONG_SECS || passed >= secs * LONG_AFTER).then_some(secs)
+    }
+}
+
+/// [`TimeLeft`] wrapper that splits compute pipelines from the remaining graphics
+/// pipelines (`B-08`, `02-larpcity 6c8b49d4e` `#1603`). Compute pipelines run first
+/// and are much slower per pipeline; measuring them separately prevents projecting
+/// their slow pace across tens of thousands of fast graphics pipelines.
+#[derive(Default)]
+pub struct ByKind {
+    computes: bool,
+    left: TimeLeft,
+}
+
+impl ByKind {
+    /// Updates the ETA using `(computes_made, computes_waiting)` while any compute
+    /// pipeline is still waiting, then resets and tracks `all` once computes drain.
+    pub fn update(
+        &mut self,
+        now: Instant,
+        computes: (u64, u64),
+        all: Queue,
+        weight: u64,
+    ) -> Option<Left> {
+        let (comp_made, comp_waiting) = computes;
+        let in_computes = comp_waiting > 0;
+        if self.computes != in_computes {
+            *self = Self {
+                computes: in_computes,
+                left: TimeLeft::default(),
+            };
+        }
+        let q = if in_computes {
+            Queue {
+                made: comp_made,
+                of: comp_made.saturating_add(comp_waiting),
+                shaders_made: 0,
+                shaders_of: 0,
+            }
+        } else {
+            all
+        };
+        self.left.update(now, q, weight)
     }
 }
 
@@ -193,6 +243,31 @@ mod tests {
         assert_eq!(
             tl.update(t0 + Duration::from_secs(25), q(250, 5000), 4),
             Some(Left::Minutes(3))
+        );
+    }
+
+    #[test]
+    fn long_estimates_wait_for_one_eighth_elapsed_and_by_kind_resets_after_computes() {
+        let t0 = Instant::now();
+        let mut tl = TimeLeft::default();
+        // 1 pipeline/sec with 7200 left -> ~2 hr estimate; hidden until passed >= 900 s.
+        for s in 0..=20 {
+            assert_eq!(tl.update(t0 + Duration::from_secs(s), q(s, 7220), 4), None);
+        }
+        // ByKind estimates computes only while computes remain, then resets for graphics.
+        let mut bk = ByKind::default();
+        for s in 0..=15 {
+            let _ = bk.update(t0 + Duration::from_secs(s), (s * 10, 1000 - s * 10), q(s * 10, 50_000), 4);
+        }
+        // ~850 computes left at 10/s = ~85 s (~1 min), NOT 50,000 / 10 = ~83 min.
+        assert_eq!(
+            bk.update(t0 + Duration::from_secs(16), (160, 840), q(160, 50_000), 4),
+            Some(Left::Minutes(1))
+        );
+        // Once computes drain, ByKind resets immediately and hides stale compute ETA.
+        assert_eq!(
+            bk.update(t0 + Duration::from_secs(17), (1000, 0), q(1000, 50_000), 4),
+            None
         );
     }
 }

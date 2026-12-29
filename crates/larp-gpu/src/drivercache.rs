@@ -2168,10 +2168,138 @@ pub fn forget_app_nvph() -> u64 {
 /// Below this pipeline cache size (`512 MiB`), Windows `D3DSCache` ratio is too
 /// noisy to judge truncation (`NS3-9.1` / `20-tequila ea419880`).
 const MIN_CODE_FOR_CACHE_RATIO: u64 = 512 << 20;
+/// Minimum prior `D3DSCache` size (`64 MiB`) before a `< prev / 4` drop counts
+/// as an externally emptied driver store (`B-08` / `BNT-015`, `02-larpcity 2de537e4f`).
+const MIN_PREV_FOR_EMPTIED: u64 = 64 << 20;
+/// Consecutive unexplained truncation losses before stopping automatic refill forgiveness.
+const MAX_UNEXPLAINED_LOSSES: u32 = 2;
 
 static D3DSCACHE_TRUNCATED: AtomicBool = AtomicBool::new(false);
+static D3DSCACHE_EMPTIED: AtomicBool = AtomicBool::new(false);
 static D3DSCACHE_TRUNCATION_HITS: AtomicU64 = AtomicU64::new(0);
 static D3DSCACHE_ID: Mutex<Option<(u64, u64, u64)>> = Mutex::new(None);
+
+/// Persistent exe-scoped record of the observed Windows `D3DSCache` size so an
+/// externally emptied store (after driver update/cleanup or exe move) is
+/// distinguished from a driver that repeatedly drops compiled pipelines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DriverStoreRecord {
+    last_bytes: u64,
+    losses: u32,
+    gave_up: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StoreVerdict {
+    emptied: bool,
+    truncated: bool,
+    refill_allowed: bool,
+    next: DriverStoreRecord,
+}
+
+fn parse_driver_store_record(text: &str) -> DriverStoreRecord {
+    let mut rec = DriverStoreRecord::default();
+    for tok in text.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("last=") {
+            rec.last_bytes = v.parse().unwrap_or(0);
+        } else if let Some(v) = tok.strip_prefix("losses=") {
+            rec.losses = v.parse().unwrap_or(0);
+        } else if let Some(v) = tok.strip_prefix("gave_up=") {
+            rec.gave_up = v == "1";
+        }
+    }
+    rec
+}
+
+fn format_driver_store_record(rec: DriverStoreRecord) -> String {
+    format!(
+        "v=1 last={} losses={} gave_up={}\n",
+        rec.last_bytes,
+        rec.losses,
+        u8::from(rec.gave_up)
+    )
+}
+
+fn driver_store_state_path(dir: &std::path::Path, exe_hash: u64) -> std::path::PathBuf {
+    dir.join(format!("d3dscache-state-{exe_hash:016x}.txt"))
+}
+
+fn judge_driver_store(
+    prev: DriverStoreRecord,
+    now_bytes: u64,
+    code_bytes: u64,
+) -> StoreVerdict {
+    let ratio_truncated = !d3dscache_healthy(now_bytes, code_bytes);
+    let emptied = prev.last_bytes >= MIN_PREV_FOR_EMPTIED && now_bytes < prev.last_bytes / 4;
+    if emptied {
+        // Externally emptied store: forgive prior losses and allow a clean refill.
+        return StoreVerdict {
+            emptied: true,
+            truncated: true,
+            refill_allowed: true,
+            next: DriverStoreRecord {
+                last_bytes: now_bytes,
+                losses: 0,
+                gave_up: false,
+            },
+        };
+    }
+    if ratio_truncated {
+        if prev.gave_up {
+            return StoreVerdict {
+                emptied: false,
+                truncated: true,
+                refill_allowed: false,
+                next: DriverStoreRecord {
+                    last_bytes: prev.last_bytes.max(now_bytes),
+                    losses: prev.losses,
+                    gave_up: true,
+                },
+            };
+        }
+        let losses = prev.losses.saturating_add(1);
+        let gave_up = losses >= MAX_UNEXPLAINED_LOSSES;
+        return StoreVerdict {
+            emptied: false,
+            truncated: true,
+            refill_allowed: !gave_up,
+            next: DriverStoreRecord {
+                last_bytes: prev.last_bytes.max(now_bytes),
+                losses,
+                gave_up,
+            },
+        };
+    }
+    StoreVerdict {
+        emptied: false,
+        truncated: false,
+        refill_allowed: false,
+        next: DriverStoreRecord {
+            last_bytes: now_bytes,
+            losses: 0,
+            gave_up: false,
+        },
+    }
+}
+
+fn record_driver_store_probe(dir: &std::path::Path, exe_hash: u64, now_bytes: u64, code_bytes: u64) -> StoreVerdict {
+    let path = driver_store_state_path(dir, exe_hash);
+    let prev = std::fs::read_to_string(&path)
+        .ok()
+        .map(|s| parse_driver_store_record(&s))
+        .unwrap_or_default();
+    let verdict = judge_driver_store(prev, now_bytes, code_bytes);
+    if verdict.next != prev {
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let text = format_driver_store_record(verdict.next);
+        if std::fs::write(&tmp, text.as_bytes()).is_ok() {
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+    verdict
+}
 
 /// Returns `true` when Windows' `D3DSCache` file is healthy relative to our
 /// compiled pipeline code cache (`code_bytes < 512 MiB || cache_bytes >= code_bytes / 4`).
@@ -2179,10 +2307,18 @@ pub(crate) fn d3dscache_healthy(cache_bytes: u64, code_bytes: u64) -> bool {
     code_bytes < MIN_CODE_FOR_CACHE_RATIO || cache_bytes >= code_bytes / 4
 }
 
-/// True when the active `D3DSCache` file was detected as truncated relative to
-/// the local pipeline code cache; callers keep the driver's own shader cache enabled.
+/// True when the active `D3DSCache` file was detected as truncated or emptied
+/// relative to the local pipeline code cache or its prior exe-scoped size;
+/// callers keep the driver's own shader cache enabled.
 pub(crate) fn d3dscache_truncated() -> bool {
     D3DSCACHE_TRUNCATED.load(Ordering::Acquire)
+}
+
+/// True when this executable's active Windows `D3DSCache` dropped below a quarter
+/// of its previously recorded size (`>= 64 MiB`), indicating an external cleanup
+/// or emptied store (`B-08` / `BNT-015`).
+pub(crate) fn d3dscache_emptied() -> bool {
+    D3DSCACHE_EMPTIED.load(Ordering::Acquire)
 }
 
 /// Stable `(bucket_hash, file_hash, creation_time)` tuple identifying this
@@ -2271,15 +2407,40 @@ pub(crate) fn spawn_d3dscache_readahead() {
                 let made = meta.creation_time();
                 *D3DSCACHE_ID.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some((bucket_hash, file_hash, made));
-                let code_bytes = crate::pipeline::blobs::dir()
-                    .map_or(0, |dir| cache_code_bytes_in(dir));
-                if !d3dscache_healthy(file_len, code_bytes) {
+                let blob_dir = crate::pipeline::blobs::dir();
+                let code_bytes = blob_dir.map_or(0, cache_code_bytes_in);
+                let exe_hash = std::env::current_exe().ok().map_or(0u64, |p| {
+                    bucket_hash_u64(&p.to_string_lossy())
+                });
+                let verdict = if let Some(dir) = blob_dir {
+                    record_driver_store_probe(dir, exe_hash, file_len, code_bytes)
+                } else {
+                    judge_driver_store(DriverStoreRecord::default(), file_len, code_bytes)
+                };
+                if verdict.emptied {
+                    D3DSCACHE_EMPTIED.store(true, Ordering::Release);
                     D3DSCACHE_TRUNCATED.store(true, Ordering::Release);
                     let hits = D3DSCACHE_TRUNCATION_HITS.fetch_add(1, Ordering::Relaxed) + 1;
                     tracing::warn!(
                         d3dscache_truncation_hits = hits,
+                        d3dscache_emptied = true,
                         d3dscache_mib = file_len >> 20,
                         code_mib = code_bytes >> 20,
+                        exe_hash = format_args!("{exe_hash:016x}"),
+                        "drivercache: Windows D3DSCache dropped below 1/4 of prior recorded size (emptied store); resetting loss counter and keeping driver shader cache active (B-08/BNT-015)"
+                    );
+                } else if verdict.truncated {
+                    D3DSCACHE_TRUNCATED.store(true, Ordering::Release);
+                    let hits = D3DSCACHE_TRUNCATION_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+                    tracing::warn!(
+                        d3dscache_truncation_hits = hits,
+                        d3dscache_emptied = false,
+                        losses = verdict.next.losses,
+                        refill_allowed = verdict.refill_allowed,
+                        gave_up = verdict.next.gave_up,
+                        d3dscache_mib = file_len >> 20,
+                        code_mib = code_bytes >> 20,
+                        exe_hash = format_args!("{exe_hash:016x}"),
                         "drivercache: Windows D3DSCache appears truncated (< code_bytes/4); keeping driver shader cache active (d3dscache_truncation_hits)"
                     );
                 }
@@ -3057,5 +3218,33 @@ mod tests {
         let code = 4000 * MIB;
         assert!(d3dscache_healthy(code / 4, code));
         assert!(!d3dscache_healthy(code / 4 - 1, code));
+    }
+
+    #[test]
+    fn judge_driver_store_forgives_emptied_store_and_caps_unexplained_losses() {
+        const MIB: u64 = 1 << 20;
+        let code = 2000 * MIB;
+        // Healthy initial store records size cleanly.
+        let v0 = judge_driver_store(DriverStoreRecord::default(), 1000 * MIB, code);
+        assert!(!v0.emptied && !v0.truncated);
+        assert_eq!(v0.next, DriverStoreRecord { last_bytes: 1000 * MIB, losses: 0, gave_up: false });
+
+        // First unexplained truncation (still >= prev / 4) is forgiven once.
+        let v1 = judge_driver_store(v0.next, 400 * MIB, code);
+        assert!(!v1.emptied && v1.truncated && v1.refill_allowed && !v1.next.gave_up);
+        assert_eq!(v1.next.losses, 1);
+
+        // Second unexplained truncation without store emptying marks gave_up.
+        let v2 = judge_driver_store(v1.next, 350 * MIB, code);
+        assert!(!v2.emptied && v2.truncated && !v2.refill_allowed && v2.next.gave_up);
+        assert_eq!(v2.next.losses, 2);
+
+        // Externally emptied store (< prev / 4) resets gave_up and allows refill again.
+        let v3 = judge_driver_store(v2.next, 100 * MIB, code);
+        assert!(v3.emptied && v3.truncated && v3.refill_allowed && !v3.next.gave_up);
+        assert_eq!(v3.next, DriverStoreRecord { last_bytes: 100 * MIB, losses: 0, gave_up: false });
+
+        // Round-trip serialization.
+        assert_eq!(parse_driver_store_record(&format_driver_store_record(v2.next)), v2.next);
     }
 }

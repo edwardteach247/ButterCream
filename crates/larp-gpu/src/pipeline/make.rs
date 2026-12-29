@@ -3690,6 +3690,9 @@ fn claim_for_sync_wait(p: &Pending) -> bool {
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
     if state == NOT_QUEUED {
+        if p.computes() {
+            WAITING_COMPUTES.fetch_add(1, Ordering::Relaxed);
+        }
         PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
     }
     true
@@ -4721,9 +4724,15 @@ fn preload_cache_begin() {
     use windows::core::Interface;
     let Some(h) = crate::host::host() else { return };
     if crate::drivercache::d3dscache_truncated() {
-        tracing::warn!(
-            "pipeline: Windows D3DSCache truncated (< code_bytes/4); keeping implicit driver shader cache enabled"
-        );
+        if crate::drivercache::d3dscache_emptied() {
+            tracing::warn!(
+                "pipeline: Windows D3DSCache was emptied (< 1/4 of prior recorded size); keeping implicit driver shader cache enabled for refill (B-08/BNT-015)"
+            );
+        } else {
+            tracing::warn!(
+                "pipeline: Windows D3DSCache truncated (< code_bytes/4); keeping implicit driver shader cache enabled"
+            );
+        }
         return;
     }
     let value = std::env::var("LARP_PRELOAD_D3D_CACHE_OFF").ok();
@@ -6329,6 +6338,134 @@ mod family_index {
     }
 }
 
+/// Slow-iGPU loading-screen release (`B-08`, `02-larpcity 5081fe6a4` `#1609`).
+/// After standing `>= 10 min`, releases the title hold if the remaining queue
+/// would take `>= 60 min` at the last `5 min` pace. Bypassed in offline `precompile`.
+mod let_go {
+    use std::collections::VecDeque;
+    use std::time::Duration;
+
+    pub(super) const STANDS: Duration = Duration::from_secs(10 * 60);
+    pub(super) const REST: Duration = Duration::from_secs(60 * 60);
+    const WINDOW: Duration = Duration::from_secs(5 * 60);
+    const EVERY: Duration = Duration::from_secs(5);
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(super) struct Counts {
+        pub(super) computes_made: u64,
+        pub(super) computes_waiting: u64,
+        pub(super) all_made: u64,
+        pub(super) all_waiting: u64,
+    }
+
+    #[derive(Default)]
+    pub(super) struct Pace {
+        computes: bool,
+        seen: VecDeque<(Duration, u64)>,
+    }
+
+    impl Pace {
+        pub(super) fn lets_go(&mut self, stood: Duration, counts: Counts) -> Option<Duration> {
+            let computes = counts.computes_waiting > 0;
+            if self.computes != computes {
+                *self = Self {
+                    computes,
+                    seen: VecDeque::new(),
+                };
+            }
+            let (made, waiting) = if computes {
+                (counts.computes_made, counts.computes_waiting)
+            } else {
+                (counts.all_made, counts.all_waiting)
+            };
+            if self
+                .seen
+                .back()
+                .is_none_or(|last| stood.saturating_sub(last.0) >= EVERY)
+            {
+                self.seen.push_back((stood, made));
+            }
+            while self
+                .seen
+                .get(1)
+                .is_some_and(|second| stood.saturating_sub(second.0) >= WINDOW)
+            {
+                self.seen.pop_front();
+            }
+            let &(from, before) = self.seen.front()?;
+            let took = stood.saturating_sub(from);
+            // Count +1 for the pipeline currently in flight so a stalled driver still estimates.
+            let done = made.saturating_sub(before) + 1;
+            let rest = Duration::from_secs_f64(took.as_secs_f64() * waiting as f64 / done as f64);
+            (stood >= STANDS && took >= WINDOW && rest >= REST).then_some(rest)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn let_go_after(each: Duration, after: u64) -> Option<u64> {
+            let computes_take = (each * 2700).as_secs();
+            let mut pace = Pace::default();
+            (0..computes_take + 15_000 / after).find(|&s| {
+                let computes_made = ((u128::from(s) * 1000 / each.as_millis()) as u64).min(2700);
+                let others = s.saturating_sub(computes_take) * after;
+                let all_made = computes_made + others;
+                pace.lets_go(
+                    Duration::from_secs(s),
+                    Counts {
+                        computes_made,
+                        computes_waiting: 2700 - computes_made,
+                        all_made,
+                        all_waiting: 17_700 - all_made,
+                    },
+                )
+                .is_some()
+            })
+        }
+
+        #[test]
+        fn hours_of_rest_let_go_and_shorter_or_drained_do_not() {
+            assert_eq!(let_go_after(Duration::from_secs(15), 1), Some(STANDS.as_secs()));
+            assert_eq!(let_go_after(Duration::from_millis(1200), 50), None);
+            assert_eq!(let_go_after(Duration::from_millis(250), 100), None);
+
+            // Compute drains at 2700s; remaining slow graphics pipelines let go after WINDOW.
+            let at = let_go_after(Duration::from_secs(1), 1).expect("lets go");
+            assert!((2700 + WINDOW.as_secs()..2700 + WINDOW.as_secs() + 10).contains(&at));
+
+            // Stalled driver lets go only while work is waiting.
+            for (waiting, lets) in [(500u64, true), (0u64, false)] {
+                let mut pace = Pace::default();
+                let counts = Counts {
+                    all_made: 170,
+                    all_waiting: waiting,
+                    ..Counts::default()
+                };
+                let any = (0..3600).any(|s| pace.lets_go(Duration::from_secs(s), counts).is_some());
+                assert_eq!(any, lets);
+            }
+        }
+    }
+}
+
+/// Compute pipelines currently queued/making and finished (`B-08`, `02-larpcity 6c8b49d4e`).
+static WAITING_COMPUTES: AtomicU64 = AtomicU64::new(0);
+static FINISHED_COMPUTES: AtomicU64 = AtomicU64::new(0);
+
+fn rest_too_long(pace: &mut let_go::Pace, stood: Duration) -> Option<Duration> {
+    pace.lets_go(
+        stood,
+        let_go::Counts {
+            computes_made: FINISHED_COMPUTES.load(Ordering::Relaxed),
+            computes_waiting: WAITING_COMPUTES.load(Ordering::Relaxed),
+            all_made: FINISHED.load(Ordering::Relaxed),
+            all_waiting: WAITING.load(Ordering::Relaxed),
+        },
+    )
+}
+
 /// Returns when no pipeline is queued or being made: called on the
 /// title's thread where the title itself waits for all its pipeline jobs,
 /// at the end of the routine that builds its render phases
@@ -6352,11 +6489,19 @@ pub fn wait_until_all_made() {
     }
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
+    let mut pace = (!OFFLINE_PRECOMPILE.load(Ordering::Relaxed)).then(let_go::Pace::default);
+    let mut rest_let_go: Option<Duration> = None;
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
     let mut last = (FINISHED.load(Ordering::Relaxed), Instant::now());
     while WAITING.load(Ordering::Relaxed) > 0 && !STUCK.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(50));
+        if let Some(p) = pace.as_mut()
+            && let Some(rest) = rest_too_long(p, began.elapsed())
+        {
+            rest_let_go = Some(rest);
+            break;
+        }
         let now = FINISHED.load(Ordering::Relaxed);
         let left = WAITING.load(Ordering::Relaxed);
         if now != last.0 {
@@ -6374,19 +6519,39 @@ pub fn wait_until_all_made() {
         }
     }
     AT_PHASES.store(false, Ordering::Relaxed);
-    tracing::info!(
-        queued_at_its_start = waiting,
-        ms = began.elapsed().as_millis() as u64,
-        "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
-    );
+    if let Some(rest) = rest_let_go {
+        if HOLD.load(Ordering::Acquire) {
+            finish_warm_hold();
+        }
+        tracing::warn!(
+            queued_at_its_start = waiting,
+            still_queued = WAITING.load(Ordering::Relaxed),
+            computes_waiting = WAITING_COMPUTES.load(Ordering::Relaxed),
+            stood_s = began.elapsed().as_secs(),
+            rest_estimate_min = rest.as_secs() / 60,
+            "pipelines: remaining queue projected >= 1h after 10m wait; releasing loading screen to finish in play (B-08)"
+        );
+    } else {
+        tracing::info!(
+            queued_at_its_start = waiting,
+            ms = began.elapsed().as_millis() as u64,
+            "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
+        );
+    }
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
 /// One left the queue made.
-fn finished(_p: &Pending) {
+fn finished(p: &Pending) {
     FINISHED.fetch_add(1, Ordering::Relaxed);
+    if p.computes() {
+        FINISHED_COMPUTES.fetch_add(1, Ordering::Relaxed);
+        let _ = WAITING_COMPUTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            Some(v.saturating_sub(1))
+        });
+    }
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         say_drained();
     }
@@ -6602,10 +6767,11 @@ fn on_frame_presented_slow(dt_us: u32) {
 }
 
 /// Whether the current batch is predominantly loading cached blobs from disk
-/// rather than compiling shaders from scratch.
+/// rather than compiling shaders from scratch (`<= 5%` fresh compiles per `B-08`,
+/// `02-larpcity 6c8b49d4e` `#1603`).
 fn is_loading_cache(loaded: u64, compiled: u64, warmed_queued: u64, of: u64) -> bool {
     if loaded > 0 || compiled > 0 {
-        loaded >= compiled
+        compiled.saturating_mul(20) <= loaded.saturating_add(compiled)
     } else {
         warmed_queued > 0 && warmed_queued >= of
     }
@@ -6732,6 +6898,7 @@ fn progress() {
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(move || {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
+        let mut batch_comp_from = FINISHED_COMPUTES.load(Ordering::Relaxed);
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut batch_slow_lib_from = super::blobs::SLOW_LIB_LOADS.load(Ordering::Relaxed);
@@ -6743,7 +6910,7 @@ fn progress() {
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(ProgressStage, u64, u64, bool, bool, u64, u64, u64, u64, Option<String>)> = None;
         let mut eta_tracker = BannerEta::new();
-        let mut time_left_est = super::timeleft::TimeLeft::default();
+        let mut time_left_est = super::timeleft::ByKind::default();
         let mut last = (0u64, Instant::now());
         let mut post_hold_stall_next = POST_HOLD_STALL_FIRST;
         let mut commit_checked_at: Option<Instant> = None;
@@ -6954,6 +7121,7 @@ fn progress() {
                 );
             if !hold_now && waiting == 0 && !stuttering {
                 batch_from = FINISHED.load(Ordering::Relaxed);
+                batch_comp_from = FINISHED_COMPUTES.load(Ordering::Relaxed);
                 batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                 batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
                 batch_slow_lib_from = super::blobs::SLOW_LIB_LOADS.load(Ordering::Relaxed);
@@ -6961,7 +7129,7 @@ fn progress() {
                 batch_warmed_from = WARMED_QUEUED.load(Ordering::Relaxed);
                 batch_start = Instant::now();
                 eta_tracker.reset();
-                time_left_est = super::timeleft::TimeLeft::default();
+                time_left_est = super::timeleft::ByKind::default();
                 last_stage = None;
                 if shown.take().is_some() {
                     crate::overlay::hide_top();
@@ -6979,7 +7147,7 @@ fn progress() {
                 last_stage = Some(stage);
                 batch_start = Instant::now();
                 eta_tracker.reset();
-                time_left_est = super::timeleft::TimeLeft::default();
+                time_left_est = super::timeleft::ByKind::default();
             }
             let (disp_made, disp_of) = if of == 0 && stuttering {
                 (finished_now, finished_now)
@@ -6998,9 +7166,12 @@ fn progress() {
             }
             let elapsed_secs = batch_start.elapsed().as_secs();
             let waiting_disp = disp_of.saturating_sub(disp_made);
+            let comp_made = FINISHED_COMPUTES.load(Ordering::Relaxed).saturating_sub(batch_comp_from);
+            let comp_waiting = WAITING_COMPUTES.load(Ordering::Relaxed);
             let tl_eta = time_left_est
                 .update(
                     Instant::now(),
+                    (comp_made, comp_waiting),
                     super::timeleft::Queue {
                         made: disp_made,
                         of: disp_of,
@@ -7726,6 +7897,9 @@ fn start_urgent(p: &Arc<Pending>) -> bool {
         if outcome.0 {
             let blob = has_blob(p);
             if outcome.1 {
+                if p.computes() {
+                    WAITING_COMPUTES.fetch_add(1, Ordering::Relaxed);
+                }
                 PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
                 if blob {
                     WARMED_QUEUED.fetch_add(1, Ordering::Relaxed);
@@ -7778,6 +7952,9 @@ fn start(p: &Arc<Pending>, priority: u8) -> bool {
     let accepted = if let Some(new) = queue.push(p, priority) {
         let blob = has_blob(p);
         if new {
+            if p.computes() {
+                WAITING_COMPUTES.fetch_add(1, Ordering::Relaxed);
+            }
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
             if blob {
                 WARMED_QUEUED.fetch_add(1, Ordering::Relaxed);
@@ -7824,15 +8001,22 @@ fn queue_family_siblings(siblings: &[Arc<Pending>]) -> (u64, u64) {
         return (0, refused);
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut comp_queued = 0u64;
     for sib in &eligible {
         if let Some(true) = queue.push(sib, REQUESTED) {
             queued += 1;
+            if sib.computes() {
+                comp_queued += 1;
+            }
             WARMED_QUEUED.fetch_add(1, Ordering::Relaxed);
         } else {
             refused += 1;
         }
     }
     if queued > 0 {
+        if comp_queued > 0 {
+            WAITING_COMPUTES.fetch_add(comp_queued, Ordering::Relaxed);
+        }
         let prev = WAITING.fetch_add(queued, Ordering::Relaxed);
         PEAK.fetch_max(prev + queued, Ordering::Relaxed);
         URGENT_BLOB.notify_all();
@@ -7901,6 +8085,7 @@ fn start_priority_batch_counted(tasks: &[Arc<Pending>], priority: u8) -> (u64, u
     let push_t0 = Instant::now();
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let mut added = 0u64;
+    let mut comp_added = 0u64;
     for (i, p) in tasks.iter().enumerate() {
         if p.queue_state.load(Ordering::Relaxed) >= priority {
             continue;
@@ -7908,6 +8093,9 @@ fn start_priority_batch_counted(tasks: &[Arc<Pending>], priority: u8) -> (u64, u
         if let Some(new) = queue.push(p, priority) {
             if new {
                 added += 1;
+                if p.computes() {
+                    comp_added += 1;
+                }
                 if blob_flags.get(i).copied().unwrap_or(false) {
                     WARMED_QUEUED.fetch_add(1, Ordering::Relaxed);
                 }
@@ -7915,6 +8103,9 @@ fn start_priority_batch_counted(tasks: &[Arc<Pending>], priority: u8) -> (u64, u
         }
     }
     if added > 0 {
+        if comp_added > 0 {
+            WAITING_COMPUTES.fetch_add(comp_added, Ordering::Relaxed);
+        }
         let prev = WAITING.fetch_add(added, Ordering::Relaxed);
         PEAK.fetch_max(prev + added, Ordering::Relaxed);
         AVAILABLE.notify_all();
@@ -10182,8 +10373,10 @@ mod tests {
         assert!(is_loading_cache(0, 0, 4, 4));
         assert!(!is_loading_cache(0, 0, 1, 4));
         assert!(!is_loading_cache(0, 0, 0, 4));
-        // Once completions arrive, actual loaded vs compiled counts take precedence.
-        assert!(is_loading_cache(3, 1, 0, 4));
+        // Once completions arrive, <= 5% (1 in 20) fresh compiles qualifies as loading cache.
+        assert!(is_loading_cache(19, 1, 0, 20));
+        assert!(!is_loading_cache(18, 2, 0, 20));
+        assert!(!is_loading_cache(3, 1, 0, 4));
         assert!(!is_loading_cache(1, 3, 4, 4));
     }
 
