@@ -4616,6 +4616,126 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Dedicated VRAM threshold (strictly `> 10 GiB`) above which
+/// `tex_stream_band_motion_demote_q` is skipped to keep full streamed texture
+/// detail while driving fast (`<= 8-10 GiB` GPUs keep stock motion demotion
+/// to protect `HighwayGlide` VRAM headroom; `42-yotikz` `743854c3`,
+/// `GPL-3.0-or-later`).
+const MOTION_DEMOTE_SKIP_MIN_VRAM_EXCLUSIVE: u64 = 10 * 1024 * 1024 * 1024;
+const MOTION_SPEED_OFFSET: usize = 0x10;
+const MOTION_DRIVING_OFFSET: usize = 0x1D;
+const MOTION_LEAST_OFFSET: usize = 0x30;
+
+static MOTION_STATE_ADDR: AtomicUsize = AtomicUsize::new(0);
+static MOTION_DEMOTE_INSTALLED: AtomicBool = AtomicBool::new(false);
+static MOTION_DEMOTE_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn should_skip_motion_demote(vram_bytes: Option<u64>) -> bool {
+    vram_bytes.is_some_and(|b| b > MOTION_DEMOTE_SKIP_MIN_VRAM_EXCLUSIVE)
+}
+
+#[inline]
+fn should_count_motion_demote_skip(new: u8, old: u8, driving: u8, speed: f32, least: f32) -> bool {
+    new > old
+        && driving == 1
+        && matches!(
+            speed.partial_cmp(&least),
+            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+        )
+}
+
+extern "system" fn tex_stream_band_motion_demote_skip(
+    new: u8,
+    old: u8,
+    _entity: *const u8,
+) -> u32 {
+    if new > old {
+        let motion = MOTION_STATE_ADDR.load(Ordering::Relaxed);
+        if motion != 0 {
+            // SAFETY: title's global streaming motion state (`MipCounts::motion`),
+            // mapped for the process lifetime and read without a lock by the title itself.
+            let (speed, driving, least) = unsafe {
+                (
+                    ((motion + MOTION_SPEED_OFFSET) as *const f32).read_volatile(),
+                    ((motion + MOTION_DRIVING_OFFSET) as *const u8).read_volatile(),
+                    ((motion + MOTION_LEAST_OFFSET) as *const f32).read_volatile(),
+                )
+            };
+            if should_count_motion_demote_skip(new, old, driving, speed, least) {
+                let skipped = MOTION_DEMOTE_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+                if skipped == 1 || skipped.is_multiple_of(50_000) {
+                    tracing::info!(
+                        motion_demote_skipped = skipped,
+                        "tex_stream_band_motion_demote_q: skipped motion demotion (>10 GiB VRAM)"
+                    );
+                }
+            }
+        }
+    }
+    u32::from(new)
+}
+
+/// Replaces `tex_stream_band_motion_demote_q(new, old, entity)` on GPUs with
+/// strictly `> 10 GiB` dedicated VRAM (`42-yotikz` `743854c3`, `GPL-3.0-or-later`).
+/// GPUs with `<= 10 GiB` (or unknown VRAM) keep stock motion demotion to protect
+/// `HighwayGlide` VRAM headroom. Call before the title runs.
+pub fn motion_demote_choice(blake3_hex: &str, base: usize, vram_bytes: Option<u64>) {
+    const WITHOUT: &str = "stock fast-driving texture motion demotion kept";
+    if !should_skip_motion_demote(vram_bytes) {
+        tracing::info!(
+            vram_mib = vram_bytes.map_or(0, |b| b >> 20),
+            "hook: tex_stream_band_motion_demote_q not replaced (<=10 GiB VRAM); {WITHOUT}"
+        );
+        return;
+    }
+    let Some(h) = larp_game::hooks::hooks(blake3_hex) else {
+        tracing::warn!("hook: none for this build (tex_stream_band_motion_demote_q): {WITHOUT}");
+        return;
+    };
+    let Some(f) = h.motion_demote else {
+        tracing::warn!("hook: none for this build (tex_stream_band_motion_demote_q): {WITHOUT}");
+        return;
+    };
+    let motion_addr = h.mip_counts.as_ref().map_or(0, |m| base + m.motion);
+    MOTION_STATE_ADDR.store(motion_addr, Ordering::Release);
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry compared by
+    // the call; the replacement has the function's signature and no title code runs yet.
+    match unsafe {
+        larp_loader::replace(
+            base + f.rva,
+            f.entry,
+            tex_stream_band_motion_demote_skip as *const () as usize,
+        )
+    } {
+        Ok(()) => {
+            MOTION_DEMOTE_INSTALLED.store(true, Ordering::Release);
+            tracing::info!(
+                vram_mib = vram_bytes.map_or(0, |b| b >> 20),
+                rva = format_args!("{:#x}", f.rva),
+                "hook: tex_stream_band_motion_demote_q replaced (skip motion demotion, >10 GiB VRAM)"
+            );
+        }
+        Err(e) => {
+            MOTION_STATE_ADDR.store(0, Ordering::Release);
+            tracing::warn!(
+                "hook: tex_stream_band_motion_demote_q at title+{:#x} not replaced: {e}; {WITHOUT}",
+                f.rva
+            );
+        }
+    }
+}
+
+/// Logs the Stage-0 `motion_demote_skipped` count at shutdown when installed.
+pub fn log_motion_demote_shutdown_stats() {
+    if MOTION_DEMOTE_INSTALLED.load(Ordering::Relaxed) {
+        tracing::info!(
+            motion_demote_skipped = MOTION_DEMOTE_SKIPPED.load(Ordering::Relaxed),
+            "tex_stream_band_motion_demote_q shutdown summary"
+        );
+    }
+}
+
 #[cfg(test)]
 mod stream_band_tests {
     use super::stream_band_for;
@@ -4662,6 +4782,29 @@ mod stream_band_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn motion_demote_vram_gate_and_skip_counter() {
+        use super::{
+            MOTION_DEMOTE_SKIP_MIN_VRAM_EXCLUSIVE, should_count_motion_demote_skip,
+            should_skip_motion_demote,
+        };
+        assert_eq!(MOTION_DEMOTE_SKIP_MIN_VRAM_EXCLUSIVE, 10 << 30);
+        assert!(!should_skip_motion_demote(None));
+        assert!(!should_skip_motion_demote(Some(8 << 30)));
+        assert!(!should_skip_motion_demote(Some(10 << 30)));
+        assert!(should_skip_motion_demote(Some((10 << 30) + 1)));
+        assert!(should_skip_motion_demote(Some(12 << 30)));
+        assert!(should_skip_motion_demote(Some(16 << 30)));
+
+        assert!(!should_count_motion_demote_skip(2, 2, 1, 35.0, 28.0));
+        assert!(!should_count_motion_demote_skip(1, 2, 1, 35.0, 28.0));
+        assert!(!should_count_motion_demote_skip(3, 1, 0, 35.0, 28.0));
+        assert!(!should_count_motion_demote_skip(3, 1, 1, 27.9, 28.0));
+        assert!(!should_count_motion_demote_skip(3, 1, 1, f32::NAN, 28.0));
+        assert!(should_count_motion_demote_skip(3, 1, 1, 28.0, 28.0));
+        assert!(should_count_motion_demote_skip(3, 0, 1, 45.0, 28.0));
     }
 }
 

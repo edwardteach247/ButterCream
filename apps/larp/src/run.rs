@@ -814,6 +814,7 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::reflection_tiles(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
+    crate::hooks::motion_demote_choice(&hash, image.base(), vram_bytes);
     let settings_hooked = crate::hooks::settings(&hash, image.base());
     // Sync `raw_reflections` with `larp_gpu::rrraw` and arm Beer BEFORE
     // `rr_reflections::install` so `rr_reflections` skips bypass/car-paint patches
@@ -1032,6 +1033,7 @@ pub fn run(
     larp_hle::mips::viewkeep::log_summary();
     larp_hle::modules::d3d12x::grc_flush::log_stats_shutdown();
     crate::poolfix::log_arena4_shutdown_stats();
+    crate::hooks::log_motion_demote_shutdown_stats();
     larp_hle::shortcuts::restore();
     if larp_hle::legacy::is_active() {
         let s = larp_hle::legacy::mesh_expand::tier_b_stats();

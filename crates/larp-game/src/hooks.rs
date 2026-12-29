@@ -1328,6 +1328,12 @@ pub struct Hooks {
     /// Replaced whole (`apps/larp` `hooks.rs`
     /// `stream_band`).
     pub stream_band: Option<Function>,
+    /// `tex_stream_band_motion_demote_q(new, old, entity) -> band`
+    /// (`cl`, `dl`, `r8`; band in `eax`): leaf function that demotes a rising
+    /// texture band while driving fast in a road vehicle. Replaced whole on
+    /// GPUs with strictly `> 10 GiB` dedicated VRAM (`apps/larp` `hooks.rs`
+    /// `motion_demote_choice`, `42-yotikz` `743854c3`, `GPL-3.0-or-later`).
+    pub motion_demote: Option<Function>,
     pub settings: Option<SettingsManager>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
@@ -2125,6 +2131,9 @@ const HOOKS: &[Hooks] = &[Hooks {
     // test r8d, r8d; jz short (compared only: the function is replaced, not
     // run).
     stream_band: Some(Function { rva: 0x4F5_0520, entry: &[0x45, 0x85, 0xC0, 0x74, 0x2C], rip_relative: &[] }),
+    // cmp cl, dl; ja short; mov eax, ecx; ret (compared only: the function is
+    // replaced, not run).
+    motion_demote: Some(Function { rva: 0x4FC_AB50, entry: &[0x38, 0xD1, 0x77, 0x03, 0x89, 0xC8, 0xC3], rip_relative: &[] }),
     settings: Some(SettingsManager {
         // World scale identified by ToLIManl/VIctory-Hydra, Stage 14.
         // sub rsp, 28h / vbroadcastss xmm0, [rip + disp32] (1.0).
@@ -2951,5 +2960,18 @@ mod tests {
             assert!(larp_loader::whole_instructions(ft.counts.entry));
             assert!(larp_loader::whole_instructions(ft.frame_done.entry));
         }
+    }
+
+    #[test]
+    fn motion_demote_hook_matches_retail_1021() {
+        let h = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .expect("retail build hooks");
+        let f = h.motion_demote.expect("motion_demote");
+        assert_eq!(f.rva, 0x4FC_AB50);
+        assert_eq!(f.entry, &[0x38, 0xD1, 0x77, 0x03, 0x89, 0xC8, 0xC3]);
+        assert!(f.rip_relative.is_empty());
+        #[cfg(windows)]
+        assert!(larp_loader::whole_instructions(f.entry));
+        assert!(h.mip_counts.is_some());
     }
 }
