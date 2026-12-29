@@ -484,7 +484,11 @@ static ZLIB_CACHE_LARGE_HITS: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_LARGE_INSERTS: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_LARGE_REPEAT_SEEN: AtomicU64 = AtomicU64::new(0);
 static ZLIB_RAM_DIRECT_ADMIT: AtomicU64 = AtomicU64::new(0);
-const ZLIB_DIRECT_ADMIT_MIN_BYTES: usize = 8 * 1024 * 1024;
+/// Only fresh CPU-decoded `>= 16 MiB` mega-whales (e.g. `23..28 MiB` `BNT-077` blobs
+/// costing `50..71 ms` to inflate) bypass 2-hit `ZlibRamCache` admission on calm
+/// `>= 24 GiB` hosts; warm disk-store hits stay strictly 2-hit so HighwayGlide never
+/// thrashes `ZlibRamCache` (`13 -> 944` inserts on 8 GB 4K).
+const ZLIB_DIRECT_ADMIT_MIN_BYTES: usize = 16 * 1024 * 1024;
 static ZLIB_CACHE_IO_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_NON_IORING_IO_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static NON_IORING_SMALL_SYNC_READS: AtomicU64 = AtomicU64::new(0);
@@ -8396,9 +8400,10 @@ impl ZlibRamCache {
             }
             return ZlibLookup::Admit;
         }
-        let calm_whale = self.ram_gib.is_some_and(|g| g >= 24)
+        let calm_whale = !from_store
+            && self.ram_gib.is_some_and(|g| g >= 24)
             && entry_len >= ZLIB_DIRECT_ADMIT_MIN_BYTES;
-        if (calm_whale || from_store) && self.accepts_at(entry_len, low_ram) {
+        if calm_whale && self.accepts_at(entry_len, low_ram) {
             ZLIB_RAM_DIRECT_ADMIT.fetch_add(1, Ordering::Relaxed);
             return ZlibLookup::Admit;
         }
@@ -9714,13 +9719,15 @@ mod queue_tests {
         assert!(!narrow.accepts_at(21 << 20, false));
 
         let k = ZlibKey::File(store::Key::from_seed(0xcc));
-        let before_direct = ZLIB_RAM_DIRECT_ADMIT.load(Ordering::Relaxed);
+        let before_repeat = ZLIB_CACHE_LARGE_REPEAT_SEEN.load(Ordering::Relaxed);
         let before_inserts = ZLIB_CACHE_LARGE_INSERTS.load(Ordering::Relaxed);
         let before_hits = ZLIB_CACHE_LARGE_HITS.load(Ordering::Relaxed);
 
-        // Calm >=24 GiB whale (>=8 MiB) admits on first sight to avoid double-decode.
+        // 12.75 MiB (<16 MiB) stays 2-hit on calm >=24 GiB to prevent HighwayGlide thrash
+        // (16+ MiB mega-whales test 1-hit direct admit in `zlib_ram_cache_direct_admit_*`).
+        assert!(matches!(cache.lookup_or_admit_at(&k, CHUNK, false), ZlibLookup::Skip));
         assert!(matches!(cache.lookup_or_admit_at(&k, CHUNK, false), ZlibLookup::Admit));
-        assert!(ZLIB_RAM_DIRECT_ADMIT.load(Ordering::Relaxed) >= before_direct + 1);
+        assert!(ZLIB_CACHE_LARGE_REPEAT_SEEN.load(Ordering::Relaxed) >= before_repeat + 1);
 
         let payload: Arc<[u8]> = Arc::from(vec![0x5au8; CHUNK]);
         cache.insert_at(k, payload, false);
@@ -12693,48 +12700,50 @@ mod queue_tests {
         let calm_24 = ZlibRamCache::new_for_host(512 << 20, Some(24), true);
         let k_whale = ZlibKey::File(store::Key::from_seed(0xa1));
         assert!(matches!(
-            calm_24.lookup_or_admit_mode(&k_whale, 8 << 20, false, false),
+            calm_24.lookup_or_admit_mode(&k_whale, 16 << 20, false, false),
             ZlibLookup::Admit
         ));
         assert!(ZLIB_RAM_DIRECT_ADMIT.load(Ordering::Relaxed) >= before_direct + 1);
 
-        // <8 MiB entries on calm >=24 GiB still require 2-hit admission.
+        // <16 MiB entries on calm >=24 GiB still require 2-hit admission.
         let calm_32 = ZlibRamCache::new_for_host(512 << 20, Some(32), true);
         let k_small = ZlibKey::File(store::Key::from_seed(0xa2));
         assert!(matches!(
-            calm_32.lookup_or_admit_mode(&k_small, 7 << 20, false, false),
+            calm_32.lookup_or_admit_mode(&k_small, 12 << 20, false, false),
             ZlibLookup::Skip
         ));
         assert!(matches!(
-            calm_32.lookup_or_admit_mode(&k_small, 7 << 20, false, false),
+            calm_32.lookup_or_admit_mode(&k_small, 12 << 20, false, false),
             ZlibLookup::Admit
         ));
 
-        // 16 GiB-class hosts keep 2-hit admission on non-store streams (even >=8 MiB)...
+        // 16 GiB-class hosts keep 2-hit admission on non-store streams (even >=16 MiB)...
         let mid_16 = ZlibRamCache::new_for_host(192 << 20, Some(16), true);
         let k_mid_stream = ZlibKey::File(store::Key::from_seed(0xa3));
         assert!(matches!(
-            mid_16.lookup_or_admit_mode(&k_mid_stream, 12 << 20, false, false),
+            mid_16.lookup_or_admit_mode(&k_mid_stream, 16 << 20, false, false),
             ZlibLookup::Skip
         ));
         assert!(matches!(
-            mid_16.lookup_or_admit_mode(&k_mid_stream, 12 << 20, false, false),
+            mid_16.lookup_or_admit_mode(&k_mid_stream, 16 << 20, false, false),
             ZlibLookup::Admit
         ));
 
-        // ...but 1-hit admit when already served from the disk store (known hot asset).
-        let before_store_direct = ZLIB_RAM_DIRECT_ADMIT.load(Ordering::Relaxed);
+        // ...and warm disk-store hits stay strictly 2-hit (preventing HighwayGlide RAM thrash).
         let k_mid_store = ZlibKey::File(store::Key::from_seed(0xa4));
         assert!(matches!(
-            mid_16.lookup_or_admit_mode(&k_mid_store, 4 << 20, false, true),
+            calm_32.lookup_or_admit_mode(&k_mid_store, 16 << 20, false, true),
+            ZlibLookup::Skip
+        ));
+        assert!(matches!(
+            calm_32.lookup_or_admit_mode(&k_mid_store, 16 << 20, false, true),
             ZlibLookup::Admit
         ));
-        assert!(ZLIB_RAM_DIRECT_ADMIT.load(Ordering::Relaxed) >= before_store_direct + 1);
 
-        // Low-RAM pressure blocks 1-hit admission even for calm >=24 GiB store hits.
+        // Low-RAM pressure blocks 1-hit admission even for calm >=24 GiB mega-whales.
         let k_low = ZlibKey::File(store::Key::from_seed(0xa5));
         assert!(matches!(
-            calm_32.lookup_or_admit_mode(&k_low, 12 << 20, true, true),
+            calm_32.lookup_or_admit_mode(&k_low, 16 << 20, true, false),
             ZlibLookup::Skip
         ));
     }
