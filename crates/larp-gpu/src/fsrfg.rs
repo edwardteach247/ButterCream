@@ -37,8 +37,8 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{
-    AtomicU64,
-    Ordering::{AcqRel, Acquire, Relaxed},
+    AtomicBool, AtomicU64,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -216,6 +216,8 @@ pub(crate) struct Context {
     handle: ffx::Context,
     /// The number of the next frame given to it.
     next: AtomicU64,
+    /// Pending history-only reset requested by a same-size resize notification.
+    pending_reset: AtomicBool,
     /// The version the runtime runs for it, as it names it.
     pub(crate) provider: String,
     /// The card memory it took, in bytes (0: not said).
@@ -260,6 +262,67 @@ pub(crate) const fn can_commit_created(
     slot_matches: bool,
 ) -> bool {
     create_gen == current_gen && target_matches && slot_matches
+}
+
+/// Disposition of a swap-chain resize notification for a live FidelityFX
+/// frame generation context (`134-doomsday 544be6a7b`, `#33`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResizeAction {
+    /// Width, height, and format are unchanged: preserve the live FFX context
+    /// and reset temporal history only (no destroy/recreate).
+    PreserveResetHistory,
+    /// Width, height, or format changed: bump `lifecycle_gen` to invalidate
+    /// in-flight off-lock creates and defer destruction of the old context.
+    RecreateDeferred,
+}
+
+/// Classifies whether a resize event preserves the live FFX context with a
+/// history-only reset or requires a deferred recreate.
+pub(crate) const fn classify_resize(
+    old_size: [u32; 2],
+    old_format: DXGI_FORMAT,
+    new_size: [u32; 2],
+    new_format: DXGI_FORMAT,
+) -> ResizeAction {
+    if old_size[0] == new_size[0] && old_size[1] == new_size[1] && old_format.0 == new_format.0 {
+        ResizeAction::PreserveResetHistory
+    } else {
+        ResizeAction::RecreateDeferred
+    }
+}
+
+fn apply_resize_with(
+    old_size: [u32; 2],
+    old_format: DXGI_FORMAT,
+    new_size: [u32; 2],
+    new_format: DXGI_FORMAT,
+    on_recreate: impl FnOnce(),
+) -> ResizeAction {
+    let action = classify_resize(old_size, old_format, new_size, new_format);
+    if action == ResizeAction::RecreateDeferred {
+        on_recreate();
+    }
+    action
+}
+
+/// Records a resize event against `lifecycle_gen`: same-size resizes preserve
+/// the generation and in-flight creates, while dimension/format changes bump
+/// `lifecycle_gen` to discard stale off-lock creates.
+pub(crate) fn apply_resize(
+    old_size: [u32; 2],
+    old_format: DXGI_FORMAT,
+    new_size: [u32; 2],
+    new_format: DXGI_FORMAT,
+) -> ResizeAction {
+    apply_resize_with(old_size, old_format, new_size, new_format, || {
+        bump_lifecycle_gen();
+    })
+}
+
+/// Atomically consumes a pending history-only reset flag and combines it with
+/// `frame_reset` without short-circuiting the clear.
+fn consume_history_reset(pending: &AtomicBool, frame_reset: bool) -> bool {
+    pending.swap(false, AcqRel) || frame_reset
 }
 
 /// Runs the pre-`api.create` device-loss and descriptor-heap preflight checks.
@@ -390,6 +453,12 @@ impl Context {
         self.library
     }
 
+    /// Marks the live context to reset temporal history on its next dispatch
+    /// without destroying or recreating the underlying FFX handle.
+    pub(crate) fn request_history_reset(&self) {
+        self.pending_reset.store(true, Release);
+    }
+
     /// A context for pictures of `size` and `format`, from inputs of
     /// `render` at most, with creation `flags` ([`flags`]).
     pub(crate) fn make(
@@ -454,7 +523,15 @@ impl Context {
                 tracing::warn!(provider, ?wanted, ?patched, "FSR frame generation fixes: AMD's passes not found; off");
             }
         }
-        Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory, patched })
+        Ok(Context {
+            library,
+            handle,
+            next: AtomicU64::new(0),
+            pending_reset: AtomicBool::new(false),
+            provider,
+            memory,
+            patched,
+        })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
@@ -465,6 +542,7 @@ impl Context {
             return Err("the host device is removed".to_owned());
         }
         let frame = self.next.fetch_add(1, Relaxed);
+        let reset = consume_history_reset(&self.pending_reset, f.reset);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
         let mut distortion = f.distortion.map(|field| RegisterDistortion {
@@ -509,7 +587,7 @@ impl Context {
             jitter: f.jitter,
             vectors_scale: f.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v }),
             frame_ms: f.frame_ms,
-            reset: f.reset,
+            reset,
             near: f.planes[0],
             far: f.planes[1],
             fov: f.fov,
@@ -547,7 +625,7 @@ impl Context {
             picture: ffx::resource(f.picture, ffx::STATE_COMPUTE_READ),
             outputs,
             count: 1,
-            reset: f.reset,
+            reset,
             transfer,
             luminance,
             rect,
@@ -664,8 +742,10 @@ pub(crate) const fn plan_proxy_configure(
 #[cfg(test)]
 mod tests {
     use super::{
-        DESTROY_DELAY_FRAMES, NO_SWAP_CHAIN, PREFLIGHT_CBV_SRV_UAV_HEAPS, PresentOutcome,
-        adaptive_flip_failed, bump_lifecycle_gen, can_commit_created, classify_present,
+        AtomicBool, DESTROY_DELAY_FRAMES, DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_R16G16B16A16_FLOAT, NO_SWAP_CHAIN, PREFLIGHT_CBV_SRV_UAV_HEAPS,
+        PresentOutcome, ResizeAction, adaptive_flip_failed, apply_resize_with, bump_lifecycle_gen,
+        can_commit_created, classify_present, classify_resize, consume_history_reset,
         generation_fixed_off, lifecycle_gen, plan_proxy_configure, preflight_with,
     };
 
@@ -799,5 +879,59 @@ mod tests {
         assert!(!can_commit_created(before, after, true, true));
         assert!(!can_commit_created(after, after, false, true));
         assert!(!can_commit_created(after, after, true, false));
+    }
+
+    #[test]
+    fn same_size_resize_preserves_context_and_resets_history_only() {
+        let mut bumps = 0u32;
+        let same = apply_resize_with(
+            [2560, 1440],
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            [2560, 1440],
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            || bumps += 1,
+        );
+        assert_eq!(same, ResizeAction::PreserveResetHistory);
+        assert_eq!(bumps, 0);
+
+        // Width, height, or format change triggers deferred recreate + lifecycle_gen bump.
+        for (size, fmt) in [
+            ([1920, 1080], DXGI_FORMAT_R16G16B16A16_FLOAT),
+            ([2560, 1080], DXGI_FORMAT_R16G16B16A16_FLOAT),
+            ([2560, 1440], DXGI_FORMAT_R10G10B10A2_UNORM),
+        ] {
+            let act = apply_resize_with(
+                [2560, 1440],
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                size,
+                fmt,
+                || bumps += 1,
+            );
+            assert_eq!(act, ResizeAction::RecreateDeferred);
+            assert_eq!(classify_resize([2560, 1440], DXGI_FORMAT_R16G16B16A16_FLOAT, size, fmt), act);
+        }
+        assert_eq!(bumps, 3);
+
+        // History reset flag triggers once even when frame_reset is false, and clears when true.
+        let pending = AtomicBool::new(true);
+        assert!(consume_history_reset(&pending, false));
+        assert!(!consume_history_reset(&pending, false));
+        pending.store(true, std::sync::atomic::Ordering::Release);
+        assert!(consume_history_reset(&pending, true));
+        assert!(!consume_history_reset(&pending, false));
+
+        // Dimension change invalidates an in-flight off-lock create via bumped lifecycle_gen.
+        let gen0 = 41u64;
+        let mut gen_now = gen0;
+        let act = apply_resize_with(
+            [2560, 1440],
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            [1920, 1080],
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            || gen_now += 1,
+        );
+        assert_eq!(act, ResizeAction::RecreateDeferred);
+        assert!(!can_commit_created(gen0, gen_now, true, true));
+        assert!(can_commit_created(gen_now, gen_now, true, true));
     }
 }
