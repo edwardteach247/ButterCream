@@ -296,12 +296,19 @@ fn small_spare_floor_now() -> usize {
     )
 }
 
-/// Protected **recycle-only** `reg_non_rtds` spare floor (`4 x <= 8 MiB` on `low_vram` /
-/// `ultra_low_vram` GPUs): retains up to 4 already-allocated `8 MiB` heaps returned from
-/// `D3D12MA` instead of destroying burst-freed blocks to `st.garbage` under `over_target` /
-/// `trim_cooldown`, stopping `DestroyHeap -> CreateHeap(8 MiB)` thrash (`166..206` drops on
-/// `3 GB` Maxwell, `391` drops on `8 GB 4K`) with zero speculative pre-warming and instant
-/// release on OOM / `CommitPressure::Critical`.
+/// Protected **recycle-only** `reg_non_rtds` spare floor (`<= 8 MiB` regular blocks):
+/// - `low_vram` (`<= 8.5 GiB`, `!ultra_low_vram`): retains up to `12 x 8 MiB = 96 MiB` of
+///   already-allocated heaps returned from `D3D12MA` during active bursts instead of dumping
+///   them to `st.garbage` under `over_target` / `trim_cooldown` / preemptive `TRIM_EXCESS`
+///   (`501..600` drops vs `524..584` misses on `8 GB 4K`, incl. a `10 x 8 MiB = 629.5 ms`
+///   `CreateHeap` storm across `0.7 s` right after `over-budget reclaim`).
+/// - `ultra_low_vram` (`<= 4.5 GiB`): retains `4 x <= 8 MiB = 32 MiB` (unchanged for `3 GB`).
+/// - Idle `>= 15 s` under `>75%` pressure and non-OOM explicit drains cap back to `4` (`32 MiB`),
+///   and OOM / `CommitPressure::Critical` / device-lost / unfocused `>= 15 s` drain to `0`.
+const REG_RECYCLE_FLOOR_LOW: usize = 12;
+const REG_RECYCLE_FLOOR_ULTRA: usize = 4;
+const REG_RECYCLE_FLOOR_IDLE: usize = 4;
+
 #[inline]
 const fn reg_recycle_floor(
     low_vram: bool,
@@ -312,16 +319,30 @@ const fn reg_recycle_floor(
     spare_enabled: bool,
     uma_low_ram: bool,
 ) -> usize {
-    if (low_vram || ultra_low_vram)
-        && regular_block <= (8u64 << 20)
+    if regular_block <= (8u64 << 20)
         && !commit_critical
         && !is_oom_or_lost
         && spare_enabled
         && !uma_low_ram
     {
-        4
+        if ultra_low_vram {
+            REG_RECYCLE_FLOOR_ULTRA
+        } else if low_vram {
+            REG_RECYCLE_FLOOR_LOW
+        } else {
+            0
+        }
     } else {
         0
+    }
+}
+
+#[inline]
+const fn reg_recycle_idle_floor(reg_floor: usize) -> usize {
+    if reg_floor < REG_RECYCLE_FLOOR_IDLE {
+        reg_floor
+    } else {
+        REG_RECYCLE_FLOOR_IDLE
     }
 }
 
@@ -2073,7 +2094,7 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                             b.spec,
                                             regular_block,
                                             small_floor,
-                                            reg_floor,
+                                            reg_recycle_idle_floor(reg_floor),
                                         );
                                         let reap_n = spare_bucket_idle_reap_count(
                                             b.heaps.len(),
@@ -3967,7 +3988,7 @@ pub(crate) fn drain_spares_now(keep: usize) -> u64 {
         let reg_floor = if keep > 0 || is_oom {
             0
         } else {
-            reg_recycle_floor_now(regular_block)
+            reg_recycle_idle_floor(reg_recycle_floor_now(regular_block))
         };
         let garbage = std::mem::take(&mut st.garbage);
         let mut total: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
@@ -5729,13 +5750,18 @@ mod tests {
     }
 
     #[test]
-    fn reg_recycle_floor_keeps_four_le_8mib_only() {
-        use super::{bucket_floor_for, reg_recycle_floor, SpareSpec};
+    fn reg_recycle_floor_scales_8gb_bursts_and_caps_idle() {
+        use super::{bucket_floor_for, reg_recycle_floor, reg_recycle_idle_floor, SpareSpec};
 
         const MIB: u64 = 1024 * 1024;
-        // low_vram / ultra_low_vram with <= 8 MiB regular block retains up to 4 recycled heaps.
-        assert_eq!(reg_recycle_floor(true, false, 8 * MIB, false, false, true, false), 4);
+        // 8 GB low_vram retains up to 12 x 8 MiB (96 MiB) during bursts, shedding to 4 when idle;
+        // <= 4.5 GiB ultra_low_vram stays at 4 x <= 8 MiB (32 MiB).
+        assert_eq!(reg_recycle_floor(true, false, 8 * MIB, false, false, true, false), 12);
+        assert_eq!(reg_recycle_floor(true, true, 8 * MIB, false, false, true, false), 4);
         assert_eq!(reg_recycle_floor(false, true, 8 * MIB, false, false, true, false), 4);
+        assert_eq!(reg_recycle_idle_floor(12), 4);
+        assert_eq!(reg_recycle_idle_floor(4), 4);
+        assert_eq!(reg_recycle_idle_floor(0), 0);
         // > 8 MiB blocks (12 GB 32 MiB, >= 13 GB 64 MiB) keep 0.
         assert_eq!(reg_recycle_floor(true, false, 32 * MIB, false, false, true, false), 0);
         assert_eq!(reg_recycle_floor(false, false, 8 * MIB, false, false, true, false), 0);
@@ -5753,10 +5779,11 @@ mod tests {
             flags: super::D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 as u32,
         };
         let large = SpareSpec { size: 64 * MIB, alignment: 65536, flags: 0x1044 };
+        assert_eq!(bucket_floor_for(reg, 8 * MIB, 1, 12), 12);
         assert_eq!(bucket_floor_for(reg, 8 * MIB, 1, 4), 4);
-        assert_eq!(bucket_floor_for(small, 8 * MIB, 1, 4), 1);
-        assert_eq!(bucket_floor_for(rtds, 8 * MIB, 1, 4), 0);
-        assert_eq!(bucket_floor_for(large, 8 * MIB, 1, 4), 0);
+        assert_eq!(bucket_floor_for(small, 8 * MIB, 1, 12), 1);
+        assert_eq!(bucket_floor_for(rtds, 8 * MIB, 1, 12), 0);
+        assert_eq!(bucket_floor_for(large, 8 * MIB, 1, 12), 0);
     }
 
     #[test]
