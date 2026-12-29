@@ -1470,6 +1470,9 @@ pub(super) struct Lowering {
     /// Table view containing an unsigned image UAV accessed as bitcast floats:
     /// `(user_data, table_offset_dwords)` (`02-larpcity d35c29981`, `#1072`).
     pub uint_image: Option<(u8, u32)>,
+    /// Programs that issue atomics on a table buffer view they also access by format
+    /// ([`TYPED_COUNTS`], `09-darner 0e4dfeaf`): route 32-bit integer views to typed UAV atomics.
+    pub typed_counts: bool,
 }
 
 /// Seven local-light RT shaders whose shadow-mask atlas bytes are lowered to ButterCream's
@@ -1510,7 +1513,24 @@ const ROAD_SAMPLE_GRAD_BIAS_TAG: u64 = 65;
 const WHOLE_RECORDS_TAG: u64 = 66;
 const PYRAMID_4X3_TAG: u64 = 67;
 const PENGVIN_RDNA2_TAG: u64 = 68;
+/// Twenty-nine compute shaders that issue atomics in a table's 32-bit integer buffer view
+/// which they also read or write by its format (`09-darner 0e4dfeaf`, `NS3-8.3`).
+/// Raw atomics through a typed UAV are undefined (GPU-based validation mismatch / hangs).
+const TYPED_COUNTS: [u64; 29] = [
+    0x002e_93a6_cc2a_a355, 0x07c9_3bfb_77fe_cebb, 0x0a5e_cfee_6b79_e13b,
+    0x0e64_f14f_ae06_0d04, 0x12b0_005a_30bc_18a9, 0x208e_39fa_fbdf_639d,
+    0x2889_c213_28c6_9e58, 0x29cb_081b_31c4_db70, 0x321c_c098_721d_9ca3,
+    0x3a3c_2b3f_2364_d207, 0x4760_8b6c_1315_2cd1, 0x4e81_6e1e_f600_ddcf,
+    0x559d_9f01_84e1_5fe3, 0x5a51_983c_7d66_607b, 0x5cf0_0dc3_9042_edaf,
+    0x5ff1_c28e_b259_04c0, 0x68c2_568a_d0d4_f2eb, 0x715d_a27a_0501_263f,
+    0x888a_f37a_584a_cf98, 0x96cc_b14e_f981_fd85, 0x9db6_8c45_6da0_163f,
+    0xb53d_d5ba_ea7a_c7da, 0xba8d_7e91_86d1_3c60, 0xbc76_c37f_9fa3_672b,
+    0xd1cd_aec0_1e13_4e40, 0xdbdb_f362_9872_7135, 0xe4a6_014f_583d_79c2,
+    0xe6ac_855a_4cdd_b16d, 0xeb9a_057a_81d1_8c42,
+];
+
 const WEAVE_LANES_TAG: u64 = 69;
+const TYPED_COUNTS_TAG: u64 = 70;
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
@@ -1580,6 +1600,7 @@ fn lowering_for(h: u64, raw: &[u8]) -> Lowering {
             0x2dc3_0032_8b06_cea3 => Some((4, 8)),
             _ => None,
         },
+        typed_counts: TYPED_COUNTS.binary_search(&h).is_ok(),
     }
 }
 
@@ -1609,6 +1630,7 @@ thread_local! {
             finite_decal: None,
             fenced_meetings: false,
             uint_image: None,
+            typed_counts: false,
         }) };
 }
 
@@ -1903,7 +1925,9 @@ fn rule_for_host_with_intel(
     if let Some(r) = w3_foliage_hist::rule_override(h) { return r; }
     // CS_ShadowRenderTiledCascadesAlphaCB chooses a filter for the whole console wave.
     // On NVIDIA keep both halves in that decision when targeting 32-lane waves (#5601).
-    if h == 0x922e_1d0e_e1e1_9a85 && nvidia {
+    // CS_ShadowRenderTiledCascadesCB (`0xbe6c_e5d8_49d5_1127`, `122-pandik be6ce5d8`, `NS3-8.3`)
+    // likewise pairs both halves on NVIDIA Wave32 (`144 -> 1` barriers); AMD Wave64 stays `None`.
+    if matches!(h, 0x922e_1d0e_e1e1_9a85 | 0xbe6c_e5d8_49d5_1127) && nvidia {
         return Some(Rule::LanePairs);
     }
     // Alchemist Xe-HPG only: bypass Rule::WaveWide on `TV_Tiled_LocalLights` (6f225b64) and
@@ -2052,6 +2076,7 @@ fn rules_for_with_phone(
             finite_decal,
             fenced_meetings,
             uint_image,
+            typed_counts,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -2126,6 +2151,9 @@ fn rules_for_with_phone(
             f.u64(UINT_IMAGE_TAG);
             f.u64(u64::from(user_data));
             f.u32(dword);
+        }
+        if typed_counts {
+            f.u64(TYPED_COUNTS_TAG);
         }
         any = true;
     }
@@ -2722,13 +2750,37 @@ mod tiled_shadow_tests {
             assert_eq!(super::rule_of(h), Some(super::Rule::LanePairs), "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded fallback: {h:016x}");
         }
-        // The six #432 routes, plus the translated fallback for plain Cascades.
+        // The six #432 routes, except CS_ShadowRenderTiledCascadesCB which pairs on NVIDIA Wave32.
         for h in [0xf133e35efed2a48a, 0x20b78ee12ecdb57d, 0xce79e9eba7ae0348,
-                  0xfa0bd10a35bfef3c, 0x922e1d0ee1e19a85, 0xbe6ce5d849d51127,
+                  0xfa0bd10a35bfef3c, 0x922e1d0ee1e19a85,
                   0x191ecaed66eea3b1] {
             assert_eq!(super::rule_of(h), None, "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded form: {h:016x}");
         }
+        // CS_ShadowRenderTiledCascadesCB (`122-pandik be6ce5d8`, `NS3-8.3`): LanePairs on NVIDIA
+        // Wave32, None on AMD Wave64, retaining its guarded stripped_gone fallback.
+        let cascades_cb = 0xbe6ce5d849d51127;
+        assert_eq!(
+            super::rule_for_host_with_intel(cascades_cb, true, false, false),
+            Some(super::Rule::LanePairs)
+        );
+        assert_eq!(super::rule_for_host_with_intel(cascades_cb, false, false, false), None);
+        assert!(stripped_gone_of(cascades_cb), "missing guarded form: {cascades_cb:016x}");
+    }
+
+    #[test]
+    fn typed_counts_is_sorted_and_scoped_to_29_hashes() {
+        assert_eq!(super::TYPED_COUNTS.len(), 29);
+        assert!(super::TYPED_COUNTS.windows(2).all(|w| w[0] < w[1]), "TYPED_COUNTS must be strictly sorted");
+        let first = super::TYPED_COUNTS[0];
+        let neighbor = first + 1;
+        for &h in &super::TYPED_COUNTS {
+            assert!(super::lowering_for(h, &[]).typed_counts, "missing typed_counts: {h:016x}");
+        }
+        assert!(!super::lowering_for(neighbor, &[]).typed_counts, "unexpected leak: {neighbor:016x}");
+        let r_on = super::rules_for_with_phone(first, &[], super::Rules::default(), None, None, 0);
+        let r_off = super::rules_for_with_phone(neighbor, &[], super::Rules::default(), None, None, 0);
+        assert_ne!(r_on, r_off);
     }
 }
 

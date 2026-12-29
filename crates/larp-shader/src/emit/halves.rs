@@ -83,6 +83,26 @@ impl<'a> Lower<'a> {
             .then(|| (rp.slot, a.offset / 4 + u32::from(*first)))
     }
 
+    /// Whether the program also reads or writes by its format the table's view `src` is
+    /// ([`Self::table_place`]): then the title made that view a typed one (`09-darner 0e4dfeaf`).
+    pub(super) fn reached_by_format(&self, src: &Source) -> bool {
+        let Some(place) = self.table_place(src) else {
+            return false;
+        };
+        self.x.res.descriptors.iter().filter(|d| d.role != Role::Sampler).any(|d| {
+            let inst = self.x.p.blocks.get(d.site.0).and_then(|b| b.insts.get(d.site.1));
+            let by_format = inst.is_some_and(|i| {
+                i.name().starts_with("buffer_load_format")
+                    || i.name().starts_with("buffer_store_format")
+            });
+            by_format
+                && d.source
+                    .leaves()
+                    .into_iter()
+                    .any(|leaf| self.table_place(leaf) == Some(place))
+        })
+    }
+
     /// Whether every use of `value`, a typed buffer load's result, reads
     /// one 16-bit half of it as a half float: a `v_cvt_f32_f16` source, or
     /// a `v_fma_mix*` source whose `op_sel_hi` bit is set. A use is a read

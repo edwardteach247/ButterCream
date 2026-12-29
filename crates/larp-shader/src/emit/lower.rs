@@ -8873,10 +8873,19 @@ pub fn global_gfx_rs_enabled() -> bool {
     on && global_root_sig_enabled()
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PACKED_T252: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Phase 20B: pack `(shift >> 2)` into unused bits 28..29 of `t252`/`t247` (`SLOT_TABLES`)
 /// words and fuse raw view shift into `t255` (`SLOT_STRIDES`, bits 27..28), eliminating `t253`
 /// (`SLOT_SHIFTS`) loads across all translated shaders (`LARP_PACKED_T252`, default ON).
 pub fn packed_t252_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_PACKED_T252.get() {
+        return v;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         !std::env::var("LARP_PACKED_T252")
@@ -22247,9 +22256,12 @@ impl<'a> Lower<'a> {
     /// [`Self::slot_word`] reads the host's table (`None`: a view the
     /// program does not pick from the heap).
     fn integer_view(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
-        let Some(word) = self.slot_word(src)? else {
-            return Ok(None);
-        };
+        let word = self.slot_word(src)?;
+        Ok(word.map(|word| self.integer_kind(word)))
+    }
+
+    /// [`Self::integer_view`] of the host's dword for a view.
+    fn integer_kind(&mut self, word: V) -> (V, V) {
         let c = self.cur;
         let zero = self.s.m.i32(0);
         let [int, signed] = [super::shader::VIEW_INTEGER, super::shader::VIEW_SIGNED].map(|bit| {
@@ -22257,7 +22269,39 @@ impl<'a> Lower<'a> {
             let x = self.s.m.bin(c, Bin::And, word, bit);
             self.s.m.cmp(c, pred::NE, x, zero)
         });
-        Ok(Some((int, signed)))
+        (int, signed)
+    }
+
+    /// [`Self::slot_word`] for a view loaded from a descriptor table as well
+    /// ([`super::by_hash::Lowering::typed_counts`], `09-darner 0e4dfeaf`).
+    ///
+    /// On `RootType::Table`, [`Self::heap_index`] returns a raw `t252`/`USER_TABLE_WORD`
+    /// dword carrying packed shift/structure bits when `packed_t252_enabled() &&
+    /// !direct_sm66_bindless()`, so mask with [`super::shader::TABLE_SLOT_MASK`] before
+    /// clamping into [`super::shader::SLOT_STRIDES`], and record the table slot in
+    /// `slot_views` via [`Self::note_slot`]. Does not pollute `self.strides`.
+    fn table_slot_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        let Source::Loaded { load, first } = src else {
+            return Ok(None);
+        };
+        if self.is_heap_load(*load) {
+            return self.slot_word(src);
+        }
+        let is_table = self
+            .scalar
+            .get(load)
+            .and_then(|a| self.x.native.layout.get(a.param))
+            .is_some_and(|p| p.root == RootType::Table);
+        if !is_table {
+            return Ok(None);
+        }
+        self.note_slot(src);
+        let mut slot = self.heap_index(*load, *first, false)?;
+        if super::packed_t252_enabled() && !super::direct_sm66_bindless() {
+            let mask = self.s.m.i32(super::shader::TABLE_SLOT_MASK);
+            slot = self.s.m.bin(self.cur, Bin::And, slot, mask);
+        }
+        Ok(Some(self.load_clamped_slot_word(slot)))
     }
 
     fn is_heap_load(&self, load: Site) -> bool {
@@ -29027,7 +29071,25 @@ impl<'a> Lower<'a> {
             // In Descriptor: TypedBuffer"). Through such a view the atomic
             // is a typed one at the element, the byte over 4; through any
             // other it stays raw.
-            let typed_view = match (heap_stride, self.integer_view(src)?) {
+            // A table's view the program also reaches by its format is
+            // such a typed one too (`09-darner 0e4dfeaf`, `NS3-8.3`).
+            let table_word = if heap_stride.is_none()
+                && super::by_hash::current_lowering().typed_counts
+                && self.reached_by_format(src)
+            {
+                self.table_slot_word(src)?
+            } else {
+                None
+            };
+            let marked = match table_word {
+                Some(word) => {
+                    let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
+                    let stride = self.s.m.bin(c, Bin::And, word, bits);
+                    (Some(stride), Some(self.integer_kind(word)))
+                }
+                None => (heap_stride, self.integer_view(src)?),
+            };
+            let typed_view = match marked {
                 (Some(stride), Some((int, signed))) => {
                     let four = self.s.m.i32(4);
                     let by_four = self.s.m.cmp(c, pred::EQ, stride, four);
@@ -32115,6 +32177,171 @@ pub(super) mod int_image_load_tests {
             assert!(
                 ir.contains("lshr i32") && ir.contains(", 26"),
                 "expected zero-load `(index >> 26) & 12` packed shift extract in IR:\n{ir}"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_counts_in_table_view_masks_packed_t252_and_routes_atomics() {
+        const S_ENDPGM: u32 = 0xBF81_0000;
+        const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+            0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+        }
+        const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+            [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25]
+        }
+        const fn buffer_atomic_add_glc(vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+            [
+                (0x38 << 26) | (0x032 << 18) | (1 << 14) | (1 << 12),
+                (128 << 24) | ((srsrc as u32 >> 2) << 16) | ((vdata as u32) << 8) | vaddr as u32,
+            ]
+        }
+        const fn mubuf_load(op: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+            [
+                (0x38 << 26) | ((op as u32) << 18) | (1 << 13),
+                (128 << 24) | ((srsrc as u32 >> 2) << 16) | ((vdata as u32) << 8) | vaddr as u32,
+            ]
+        }
+        const fn buffer_store_dword(vdata: u8, srsrc: u8) -> [u32; 2] {
+            [
+                (0x38 << 26) | (0x1C << 18),
+                (128 << 24) | ((srsrc as u32 >> 2) << 16) | ((vdata as u32) << 8),
+            ]
+        }
+
+        struct PackedGuard(Option<bool>);
+        impl Drop for PackedGuard {
+            fn drop(&mut self) {
+                super::TEST_PACKED_T252.set(self.0);
+            }
+        }
+
+        let lower_case = |typed_counts: bool, by_format: bool, packed: bool| {
+            let _packed = PackedGuard(super::TEST_PACKED_T252.replace(Some(packed)));
+            let mut words = vec![s_mov_b32(5, 0x80)];
+            words.extend_from_slice(&s_load_dwordx4(8, 4));
+            words.push(vop1(0x001, 5, 129));
+            words.push(vop1(0x001, 0, 135));
+            words.extend_from_slice(&buffer_atomic_add_glc(0, 5, 8));
+            words.extend_from_slice(&mubuf_load(if by_format { 0x00 } else { 0x0C }, 6, 5, 8));
+            words.extend_from_slice(&buffer_store_dword(6, 8));
+            words.push(S_ENDPGM);
+            let native = crate::native::NativeProgram {
+                stage: crate::native::HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![
+                    crate::native::RootParam {
+                        root: crate::native::RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    crate::native::RootParam {
+                        root: crate::native::RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                used: vec![crate::native::UsedResource {
+                    kind: crate::native::ResourceType::Uav,
+                    root: crate::native::RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 4,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                }],
+                io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                    rsrc2: 5 << 1,
+                    threads: [1, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = crate::structure::structure(&p).expect("structure");
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let io = crate::io::raise(&p, &native).expect("io::raise");
+            let _l = crate::emit::by_hash::enter_lowering(crate::emit::by_hash::Lowering {
+                typed_counts,
+                ..crate::emit::by_hash::Lowering::default()
+            });
+            let mut lowered = super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower");
+            if let Ok(mut v) = crate::emit::validator::Validator::load(
+                crate::emit::validator::Validator::default_path().as_deref(),
+            ) {
+                v.validate(&mut lowered.dxil).expect("typed_counts shader failed dxil.dll validation");
+            }
+            let ir = crate::emit::dxc_opt::disassemble_dxil(&lowered.dxil)
+                .expect("dxil disassembly required for typed_counts test");
+            (lowered, ir)
+        };
+
+        let mask_lit = crate::emit::shader::TABLE_SLOT_MASK.to_string();
+        let clamp_lit = (crate::emit::shader::SLOT_STRIDES_COUNT - 1).to_string();
+        for packed in [true, false] {
+            let (lowered, ir) = lower_case(true, true, packed);
+            assert!(
+                lowered.root_srvs.contains(&crate::emit::shader::SLOT_STRIDES),
+                "packed={packed}: expected SLOT_STRIDES (t255) in root_srvs: {:?}",
+                lowered.root_srvs
+            );
+            assert!(
+                lowered.slot_views.iter().any(|&(slot, _)| slot == 1),
+                "packed={packed}: expected table slot 1 recorded by note_slot: {:?}",
+                lowered.slot_views
+            );
+            assert_eq!(
+                ir.matches("call i32 @dx.op.atomicBinOp.i32(").count(),
+                3,
+                "packed={packed}: expected 3 atomicBinOp.i32 (uint, sint, raw):\n{ir}"
+            );
+            assert!(
+                ir.contains(&format!(", i32 {clamp_lit})")),
+                "packed={packed}: expected SLOT_STRIDES clamp {clamp_lit}:\n{ir}"
+            );
+            if packed {
+                assert!(
+                    ir.contains(&format!("and i32")) && ir.contains(&format!(", {mask_lit}")),
+                    "packed=true: expected TABLE_SLOT_MASK ({mask_lit}) before SLOT_STRIDES clamp:\n{ir}"
+                );
+            } else {
+                assert!(
+                    !ir.contains(&mask_lit),
+                    "packed=false: must not emit TABLE_SLOT_MASK ({mask_lit}):\n{ir}"
+                );
+            }
+        }
+
+        for (typed_counts, by_format) in [(false, true), (true, false), (false, false)] {
+            let (lowered, ir) = lower_case(typed_counts, by_format, true);
+            assert_eq!(
+                ir.matches("call i32 @dx.op.atomicBinOp.i32(").count(),
+                1,
+                "typed_counts={typed_counts} by_format={by_format}: expected 1 raw atomic:\n{ir}"
+            );
+            assert!(
+                !lowered.root_srvs.contains(&crate::emit::shader::SLOT_STRIDES),
+                "typed_counts={typed_counts} by_format={by_format}: must not bind SLOT_STRIDES:\n{:?}",
+                lowered.root_srvs
             );
         }
     }
