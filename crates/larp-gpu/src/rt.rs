@@ -8843,7 +8843,12 @@ impl Job {
     #[inline]
     fn push_temp_copies(&mut self, mut items: Vec<TempCopy>) {
         if !items.is_empty() {
-            self.cold.get_or_insert_default().temp_copies.append(&mut items);
+            let cold = self.cold.get_or_insert_default();
+            if cold.temp_copies.is_empty() {
+                cold.temp_copies = items;
+            } else {
+                cold.temp_copies.append(&mut items);
+            }
         }
     }
 
@@ -9098,9 +9103,59 @@ struct Standing {
     ready_source: Option<BuildSource>,
     refit_lease: bool,
     prebuilt_leased: bool,
-    /// `(block_range, prior_placed_size, prior_sparse_span)` for standing non-leased entries
+    /// `(block_range, prior_placed_size, is_sparse, has_span)` for standing non-leased entries
     /// whose `BlockRange` is still live at `dest` (valid for TLASes, full BLAS rebuilds, and updates).
+    reusable_meta: Option<(u64, u64, bool, bool)>,
+    /// Eagerly-cloned `(block_range, prior_placed_size, prior_sparse_span)` for entries likely
+    /// to consume it immediately; skipped (`None` with `reusable_meta = Some(...)`) for static
+    /// cacheable BLAS candidates (`built_caching`) and duplicate `dest`s in the same batch so
+    /// cache hits/misses never pay COM `AddRef`/Release or `Arc` clone/drop churn (`NS3-4.2`).
     reusable: Option<(BlockRange, u64, Option<Arc<Span>>)>,
+}
+
+/// Returns `true` when `built()` should eagerly clone `Structure::{resource, sparse_loc, span}`
+/// under the initial `map_read()` scope instead of deferring to [`take_standing_reusable_lazy`].
+#[inline]
+fn standing_should_clone_reusable(
+    refit_lease: bool,
+    prebuilt_leased: bool,
+    block_range: u64,
+    prior_size: u64,
+    maybe_static_cacheable: bool,
+    dup_dest_in_batch: bool,
+) -> bool {
+    !refit_lease
+        && !prebuilt_leased
+        && block_range > 0
+        && block_range >= prior_size
+        && !maybe_static_cacheable
+        && !dup_dest_in_batch
+}
+
+/// Takes a standing placement snapshot, lazily fetching from `MAP[dest]` (with NO locks held
+/// by caller) when the initial `map_read()` intentionally skipped eager COM/`Arc` clones.
+fn take_standing_reusable_lazy(
+    dest: u64,
+    need: u64,
+    standing: &mut Option<Standing>,
+) -> Option<(BlockRange, u64, Option<Arc<Span>>)> {
+    if let Some(pair) = standing.as_mut().and_then(|st| st.reusable.take()) {
+        return Some(pair);
+    }
+    let guard = map_read();
+    let s = guard.as_ref()?.get(&dest)?;
+    if s.refit_lease || s.lease.is_some() || s.block_range == 0 || s.block_range < need {
+        return None;
+    }
+    Some((
+        BlockRange {
+            resource: s.resource.clone(),
+            range: s.block_range,
+            sparse: s.sparse_loc.clone(),
+        },
+        s.size,
+        s.span.clone(),
+    ))
 }
 
 /// Pure classifier deciding whether a `built()` job can reuse its standing `MAP[dest]`
@@ -9176,7 +9231,7 @@ fn refit_route(
             false,
             st.prebuilt_leased,
             updating,
-            st.reusable.as_ref().map(|(b, _, _)| b.range),
+            st.reusable_meta.map(|(range, _, _, _)| range),
             need,
         ) {
             return (Refit::Title, None);
@@ -9292,51 +9347,88 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     // held across `job_from_header`, `placed` (takes title arena locks), `title_scratch`, or
     // `record`, and live in-place rebuilds reuse their standing `BlockRange` without locking the
     // title BVH arena or `Sparse::span` on every frame.
+    let built_caching = cache::built_cache_enabled();
     let any_dest = raw_descs.iter().any(|w| u64_w(w, 0) != 0);
+    // O(1) duplicate/prior-dest lookup for batches > 8 entries (reuses TLS map capacity).
+    let mut seen_dests: Option<crate::host::FastMap<u64, usize>> = (any_dest && n > 8).then(|| {
+        let mut map = take_seen_dests_scratch();
+        if map.capacity() < n {
+            map.reserve(n - map.capacity());
+        }
+        map
+    });
+    let mut any_dup_dest = false;
     let mut standing_infos: Vec<Option<Standing>> = if any_dest {
         let mut infos = take_standing_scratch();
         infos.reserve(n);
         let guard = map_read();
         let m = guard.as_ref();
-        for w in raw_descs {
+        for (i, w) in raw_descs.iter().enumerate() {
             let dest = u64_w(w, 0);
             if dest == 0 {
                 infos.push(None);
                 continue;
             }
+            let dup_dest = if let Some(map) = seen_dests.as_mut() {
+                map.insert(dest, 0).is_some()
+            } else {
+                i > 0 && raw_descs[..i].iter().any(|prev| u64_w(prev, 0) == dest)
+            };
+            any_dup_dest |= dup_dest;
             let is_update = (w[3] & 0x20) != 0;
+            let maybe_static_cacheable = built_caching && w[2] != 0 && (w[3] & 0x21) == 0 && w[12] == 0;
             infos.push(m.and_then(|m| m.get(&dest)).map(|s| {
                 let ready_source =
                     (is_update && structure_refit_ready(&s.abandoned)).then(|| BuildSource::from(s));
-                let reusable = (!s.refit_lease
-                    && s.lease.is_none()
+                let prebuilt_leased = s.lease.is_some();
+                let eligible = !s.refit_lease
+                    && !prebuilt_leased
                     && s.block_range > 0
-                    && s.block_range >= s.size)
-                    .then(|| {
-                        (
-                            BlockRange {
-                                resource: s.resource.clone(),
-                                range: s.block_range,
-                                sparse: s.sparse_loc.clone(),
-                            },
-                            s.size,
-                            s.span.clone(),
-                        )
-                    });
+                    && s.block_range >= s.size;
+                let reusable_meta = eligible.then_some((
+                    s.block_range,
+                    s.size,
+                    s.sparse_loc.is_some(),
+                    s.span.is_some(),
+                ));
+                let reusable = standing_should_clone_reusable(
+                    s.refit_lease,
+                    prebuilt_leased,
+                    s.block_range,
+                    s.size,
+                    maybe_static_cacheable,
+                    dup_dest,
+                )
+                .then(|| {
+                    (
+                        BlockRange {
+                            resource: s.resource.clone(),
+                            range: s.block_range,
+                            sparse: s.sparse_loc.clone(),
+                        },
+                        s.size,
+                        s.span.clone(),
+                    )
+                });
                 Standing {
                     ready_source,
                     refit_lease: s.refit_lease,
-                    prebuilt_leased: s.lease.is_some(),
+                    prebuilt_leased,
+                    reusable_meta,
                     reusable,
                 }
             }));
+        }
+        drop(guard);
+        if let Some(map) = seen_dests.as_mut() {
+            map.clear();
         }
         infos
     } else {
         Vec::new()
     };
     let drop_later_standing = |infos: &mut [Option<Standing>], target: u64, from: usize| {
-        if infos.is_empty() {
+        if !any_dup_dest || infos.is_empty() {
             return;
         }
         for (j, slot) in infos.iter_mut().enumerate().skip(from) {
@@ -9345,15 +9437,6 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             }
         }
     };
-    // O(1) prior-dest lookup for batches > 8 entries (reuses TLS map capacity).
-    let mut seen_dests: Option<crate::host::FastMap<u64, usize>> = (n > 8).then(|| {
-        let mut map = take_seen_dests_scratch();
-        if map.capacity() < n {
-            map.reserve(n - map.capacity());
-        }
-        map
-    });
-    let built_caching = cache::built_cache_enabled();
     // `V7-A5`: only collect `job.omm_geoms` when draw-time OMM capture is active;
     // DXR 1.1 Ampere (Tier-0-only) never populates `VERTEX_SOURCES`, so skip all probes.
     let omm_bake = omm::is_capture_active();
@@ -9381,9 +9464,13 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         if dest == 0 {
             continue;
         }
-        let prior_idx = match seen_dests.as_ref() {
-            Some(map) => map.get(&dest).copied(),
-            None => jobs.iter().rposition(|j| j.dest == dest),
+        let prior_idx = if !any_dup_dest {
+            None
+        } else {
+            match seen_dests.as_ref() {
+                Some(map) => map.get(&dest).copied(),
+                None => jobs.iter().rposition(|j| j.dest == dest),
+            }
         };
         let posts = post_asks_from(w[12], u64_w(w, 14));
         let hdr_words = [w[2], w[3], w[4], w[5], w[6], w[7]];
@@ -9488,7 +9575,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                         job.scratch = scratch;
                         let idx = jobs.len();
                         jobs.push(job);
-                        if let Some(map) = seen_dests.as_mut() {
+                        if any_dup_dest && let Some(map) = seen_dests.as_mut() {
                             map.insert(dest, idx);
                         }
                         continue;
@@ -9497,49 +9584,67 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                     Refit::Title => {}
                 }
             }
-            let reuse_kind = match standing.as_ref().and_then(|st| st.reusable.as_ref()) {
-                Some((blk, old_size, sp)) => classify_standing_reuse(
+            let reuse_kind = match standing.as_ref().and_then(|st| st.reusable_meta) {
+                Some((block_range, old_size, is_sparse, has_span)) => classify_standing_reuse(
                     has_prior_same_dest,
                     built_key.is_some(),
                     need,
-                    Some(blk.range),
-                    *old_size,
-                    blk.sparse.is_some(),
-                    sp.is_some(),
+                    Some(block_range),
+                    old_size,
+                    is_sparse,
+                    has_span,
                 ),
                 None => StandingReuse::Probe,
+            };
+            let what = match (plan.updating(), job.flags & 0x20 != 0) {
+                (true, _) => "an update",
+                (_, true) => "an incompatible update, a full build",
+                _ => "a build",
             };
             let (block, span, placed_bytes) = if built_key.is_some() {
                 // Static cacheable `built()` BLAS (`W8C-4` #19): build into a layer-owned
                 // `SLABS` `Lease` (`job.block = None`) rather than the title's BVH arena so
                 // `rt::cache` aliases remain 100% immune if the title frees/overwrites `dest`.
                 (None, None, 0)
-            } else if reuse_kind == StandingReuse::Exact
-                && let Some((blk, old_size, sp)) = standing.as_mut().and_then(|st| st.reusable.take())
-            {
-                if plan.updating() {
-                    opt::note_kept_hit();
-                }
-                if need > old_size {
-                    fading_on_alloc(dest, need);
-                }
-                (Some(blk), sp, need)
             } else {
-                let what = match (plan.updating(), job.flags & 0x20 != 0) {
-                    (true, _) => "an update",
-                    (_, true) => "an incompatible update, a full build",
-                    _ => "a build",
-                };
-                let placed_res = if reuse_kind == StandingReuse::NeedsSparseSpan
-                    && let Some((blk, _, _)) = standing.as_mut().and_then(|st| st.reusable.take())
-                {
-                    let res = placed_from_block(dest, Some(blk), need, what);
-                    if res.is_some() {
-                        fading_on_alloc(dest, need);
+                let lazy_standing = match reuse_kind {
+                    StandingReuse::Exact | StandingReuse::NeedsSparseSpan => {
+                        take_standing_reusable_lazy(dest, need, &mut standing)
                     }
-                    res
-                } else {
-                    match probed_block {
+                    StandingReuse::Probe => None,
+                };
+                let exact_or_placed = match lazy_standing {
+                    Some((blk, old_size, sp)) => {
+                        let fresh_kind = classify_standing_reuse(
+                            has_prior_same_dest,
+                            built_key.is_some(),
+                            need,
+                            Some(blk.range),
+                            old_size,
+                            blk.sparse.is_some(),
+                            sp.is_some(),
+                        );
+                        match fresh_kind {
+                            StandingReuse::Exact => {
+                                if plan.updating() {
+                                    opt::note_kept_hit();
+                                }
+                                if need > old_size {
+                                    fading_on_alloc(dest, need);
+                                }
+                                Ok((blk, sp))
+                            }
+                            StandingReuse::NeedsSparseSpan => {
+                                let res = placed_from_block(dest, Some(blk), need, what);
+                                if res.is_some() {
+                                    fading_on_alloc(dest, need);
+                                }
+                                Err(res)
+                            }
+                            StandingReuse::Probe => Err(placed(dest, need, what)),
+                        }
+                    }
+                    None => Err(match probed_block {
                         Some(block) => {
                             let res = placed_from_block(dest, block, need, what);
                             if res.is_some() {
@@ -9548,7 +9653,11 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                             res
                         }
                         None => placed(dest, need, what),
-                    }
+                    }),
+                };
+                let placed_res = match exact_or_placed {
+                    Ok(pair) => Some(pair),
+                    Err(res) => res,
                 };
                 let Some((blk, sp)) = placed_res else {
                     if keep_update {
@@ -9557,7 +9666,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                     if has_prior_same_dest || any_instances {
                         let idx = jobs.len();
                         jobs.push(Job::refusal(dest));
-                        if let Some(map) = seen_dests.as_mut() {
+                        if any_dup_dest && let Some(map) = seen_dests.as_mut() {
                             map.insert(dest, idx);
                         }
                     } else {
@@ -9587,7 +9696,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                     if has_prior_same_dest || any_instances {
                         let idx = jobs.len();
                         jobs.push(Job::refusal(dest));
-                        if let Some(map) = seen_dests.as_mut() {
+                        if any_dup_dest && let Some(map) = seen_dests.as_mut() {
                             map.insert(dest, idx);
                         }
                     } else {
@@ -9610,7 +9719,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             }
             let idx = jobs.len();
             jobs.push(job);
-            if let Some(map) = seen_dests.as_mut() {
+            if any_dup_dest && let Some(map) = seen_dests.as_mut() {
                 map.insert(dest, idx);
             }
         } else if w[2] != 0 && (w[3] & 0x20) != 0 && prior_idx.is_none() {
@@ -9621,7 +9730,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         } else if prior_idx.is_some() || any_instances {
             let idx = jobs.len();
             jobs.push(Job::refusal(dest));
-            if let Some(map) = seen_dests.as_mut() {
+            if any_dup_dest && let Some(map) = seen_dests.as_mut() {
                 map.insert(dest, idx);
             }
         } else {
@@ -11627,6 +11736,81 @@ fn job_from_header(
     )
 }
 
+/// Cross-thread pool recycling `Job::referenced_blas` buffers between `built()`
+/// and `larp-rt-record` (`live.holds_for`) so steady-state TLAS builds do zero
+/// per-call heap allocations (`NS3-4.2`).
+static REF_BLAS_POOL: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
+const REF_BLAS_POOL_MAX_LEN: usize = 32;
+const REF_BLAS_POOL_MAX_CAP: usize = 4096;
+
+#[inline]
+fn take_ref_blas_buf(min_cap: usize) -> Vec<u64> {
+    let mut buf = REF_BLAS_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .unwrap_or_default();
+    buf.clear();
+    if buf.capacity() < min_cap {
+        buf.reserve(min_cap - buf.capacity());
+    }
+    buf
+}
+
+#[inline]
+fn put_ref_blas_buf(mut buf: Vec<u64>) {
+    let cap = buf.capacity();
+    if cap == 0 || cap > REF_BLAS_POOL_MAX_CAP {
+        return;
+    }
+    buf.clear();
+    let mut pool = REF_BLAS_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < REF_BLAS_POOL_MAX_LEN {
+        pool.push(buf);
+    }
+}
+
+/// Extracts sorted unique non-zero bottom-level title addresses (and optional
+/// OMM hit-record contribution entries) from 64-byte guest instance descriptors.
+/// Elides consecutive duplicates inline and skips `sort_unstable`/`dedup` when
+/// non-zero addresses are already strictly ascending.
+#[inline]
+fn collect_sorted_unique_blas_into<'a>(
+    descs: impl Iterator<Item = &'a [u32; 16]>,
+    addrs: &mut Vec<u64>,
+    mut omm_contribs: Option<&mut Vec<(u64, u32)>>,
+) {
+    addrs.clear();
+    let mut prev = 0u64;
+    let mut sorted = true;
+    for inst in descs {
+        let bottom = u64::from(inst[14]) | (u64::from(inst[15]) << 32);
+        if bottom != 0 {
+            if let Some(contribs) = omm_contribs.as_deref_mut() {
+                contribs.push((bottom, inst[13] & omm::HIT_RECORD_CONTRIB_MASK));
+            }
+            if bottom != prev {
+                if bottom < prev {
+                    sorted = false;
+                }
+                addrs.push(bottom);
+                prev = bottom;
+            }
+        }
+    }
+    if !sorted {
+        addrs.sort_unstable();
+        addrs.dedup();
+    }
+}
+
+/// Truncates temporary streamed-memory snapshots pushed for a geometry that
+/// subsequently substituted an empty meshlet during `PERFORM_UPDATE`.
+#[inline]
+fn discard_empty_geom_temps(accum: &mut Vec<TempCopy>, mark: usize) {
+    accum.truncate(mark);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn job_from_header_into(
     dest: u64,
@@ -11689,21 +11873,32 @@ fn job_from_header_into(
                 // `record_jobs` consumes `job.scene_snapshot` directly without reading
                 // `job.instances`, avoiding `shadow_cache.find(...)` on the hot path.
                 job.instances = Some((0, 0));
+                let omm_cap = omm::is_capture_active();
                 if count <= SUBSET_MAX {
-                    let mut addrs = Vec::with_capacity((count as usize).min(2048));
-                    for inst in snap.as_slice() {
-                        let bottom = u64::from(inst.0[14]) | (u64::from(inst.0[15]) << 32);
-                        if bottom != 0 {
-                            addrs.push(bottom);
+                    let mut addrs = take_ref_blas_buf((count as usize).min(2048));
+                    if omm_cap {
+                        let mut contribs = Vec::with_capacity((count as usize).min(2048));
+                        collect_sorted_unique_blas_into(
+                            snap.as_slice().iter().map(|inst| &inst.0),
+                            &mut addrs,
+                            Some(&mut contribs),
+                        );
+                        if !contribs.is_empty() {
+                            omm::record_blas_contrib_batch(&contribs);
                         }
+                    } else {
+                        collect_sorted_unique_blas_into(
+                            snap.as_slice().iter().map(|inst| &inst.0),
+                            &mut addrs,
+                            None,
+                        );
                     }
-                    if !addrs.is_empty() {
-                        addrs.sort_unstable();
-                        addrs.dedup();
+                    if addrs.is_empty() {
+                        put_ref_blas_buf(addrs);
+                    } else {
                         job.referenced_blas = Some(addrs);
                     }
-                }
-                if omm::is_capture_active() {
+                } else if omm_cap {
                     let contribs: Vec<(u64, u32)> = snap
                         .as_slice()
                         .iter()
@@ -11712,7 +11907,9 @@ fn job_from_header_into(
                             (bottom != 0).then_some((bottom, inst.0[13] & omm::HIT_RECORD_CONTRIB_MASK))
                         })
                         .collect();
-                    omm::record_blas_contrib_batch(&contribs);
+                    if !contribs.is_empty() {
+                        omm::record_blas_contrib_batch(&contribs);
+                    }
                 }
                 #[cfg(feature = "diagnostics")]
                 {
@@ -11739,6 +11936,7 @@ fn job_from_header_into(
             job.instances = Some((gpu, (gpu & 15) as u32));
             if count <= SUBSET_MAX {
                 let n = count as usize;
+                let omm_cap = omm::is_capture_active();
                 let extracted = TLAS_DESC_SCRATCH.with(|cell| {
                     let mut d = cell.borrow_mut();
                     if d.len() < n {
@@ -11749,21 +11947,17 @@ fn job_from_header_into(
                     if !crate::host::read_title_known(at as *const u8, bytes) {
                         return None;
                     }
-                    let mut addrs = Vec::with_capacity(n.min(2048));
-                    let mut contribs = if omm::is_capture_active() {
+                    let mut addrs = take_ref_blas_buf(n.min(2048));
+                    let mut contribs = if omm_cap {
                         Vec::with_capacity(n.min(2048))
                     } else {
                         Vec::new()
                     };
-                    for inst in &d[..n] {
-                        let bottom = u64::from(inst[14]) | (u64::from(inst[15]) << 32);
-                        if bottom != 0 {
-                            addrs.push(bottom);
-                            if omm::is_capture_active() {
-                                contribs.push((bottom, inst[13] & omm::HIT_RECORD_CONTRIB_MASK));
-                            }
-                        }
-                    }
+                    collect_sorted_unique_blas_into(
+                        d[..n].iter(),
+                        &mut addrs,
+                        omm_cap.then_some(&mut contribs),
+                    );
                     if !contribs.is_empty() {
                         omm::record_blas_contrib_batch(&contribs);
                     }
@@ -11772,11 +11966,11 @@ fn job_from_header_into(
                         job.described = d[..n].to_vec();
                     }
                     if addrs.is_empty() {
-                        return None;
+                        put_ref_blas_buf(addrs);
+                        None
+                    } else {
+                        Some(addrs)
                     }
-                    addrs.sort_unstable();
-                    addrs.dedup();
-                    Some(addrs)
                 });
                 job.referenced_blas = extracted;
             } else {
@@ -11823,6 +12017,7 @@ fn job_from_header_into(
         let mut empty_count = 0usize;
         let mut first_empty_refusal: Option<Refusal> = None;
         let mut xf_pos = 0usize;
+        let mut geom_temps: Vec<TempCopy> = Vec::new();
         for i in 0..n {
             if let Some(slice) = bulk_slice
                 && let Some(next) = slice.get(i + 4)
@@ -11852,7 +12047,7 @@ fn job_from_header_into(
             } else {
                 None
             };
-            let mut geom_temps: Vec<TempCopy> = Vec::new();
+            let temp_mark = geom_temps.len();
             let res = if let Some(slice) = bulk_slice {
                 geometry_from_words(
                     slice[i],
@@ -11882,6 +12077,7 @@ fn job_from_header_into(
             match res {
                 Ok((g, decode, positions, transform, omm_geom, buf_base, seen, empty_why)) => {
                     if let Some(why) = empty_why {
+                        discard_empty_geom_temps(&mut geom_temps, temp_mark);
                         empty_count += 1;
                         first_empty_refusal.get_or_insert(why);
                         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -11894,8 +12090,6 @@ fn job_from_header_into(
                                 "host ray tracing: cleared/unbound meshlet IB during PERFORM_UPDATE; substituting empty sub-geometry and forcing full BLAS rebuild"
                             );
                         }
-                    } else if !geom_temps.is_empty() {
-                        job.push_temp_copies(geom_temps);
                     }
                     if let Some((source, triangles, swap, src_bytes)) = decode {
                         job.decodes.push((job.geometries.len(), source, triangles, swap, src_bytes));
@@ -11930,6 +12124,9 @@ fn job_from_header_into(
                 return refuse(first_empty_refusal.unwrap_or(Refusal::Unreadable));
             }
             job.force_rebuild = true;
+        }
+        if !geom_temps.is_empty() {
+            job.push_temp_copies(geom_temps);
         }
         if !job.top && let Some(slice) = bulk_slice {
             job.template_sem_hash = blas_template_hash_from_words(job.flags, job.count, slice);
@@ -16147,7 +16344,11 @@ fn record_jobs(
                 scene_graph::p78_retained_soa_sync_and_verify(job.dest, snap.as_slice());
             }
             let live = cached_live.get_or_insert_with(live);
-            let (holds, ranges) = live.holds_for(job.referenced_blas.as_deref());
+            let ref_blas = job.referenced_blas.take();
+            let (holds, ranges) = live.holds_for(ref_blas.as_deref());
+            if let Some(buf) = ref_blas {
+                put_ref_blas_buf(buf);
+            }
             let Some(emitted) = ({
                 let _zone = larp_tracy::zone!("rt::scene_emit");
                 let emit_retained_or_legacy = || {
@@ -16281,7 +16482,11 @@ fn record_jobs(
         };
         let live = cached_live.get_or_insert_with(live);
         let (table, offsets) = (&live.table, &live.offsets);
-        let (holds, ranges) = live.holds_for(job.referenced_blas.as_deref());
+        let ref_blas = job.referenced_blas.take();
+        let (holds, ranges) = live.holds_for(ref_blas.as_deref());
+        if let Some(buf) = ref_blas {
+            put_ref_blas_buf(buf);
+        }
         let (table_gpu, offsets_gpu, table_mask) = if live.pending_rows.is_empty()
             && let Some(gpu) = &live.gpu
             && let Some(buf) = &gpu.slab.resource
@@ -22366,6 +22571,86 @@ mod live_parts_tests {
         assert_eq!(classify_standing_reuse(false, true, 4096, Some(8192), 4096, false, false), StandingReuse::Probe);
         assert_eq!(classify_standing_reuse(false, false, 0, Some(8192), 4096, false, false), StandingReuse::Probe);
         assert_eq!(classify_standing_reuse(false, false, 4096, None, 4096, false, false), StandingReuse::Probe);
+    }
+
+    #[test]
+    fn standing_should_clone_reusable_skips_static_dup_and_leased() {
+        use super::standing_should_clone_reusable;
+        // Normal dynamic/TLAS standing entry clones eagerly once.
+        assert!(standing_should_clone_reusable(false, false, 8192, 4096, false, false));
+        // Static cacheable BLAS candidate (`built_caching`) skips eager COM/Arc clones.
+        assert!(!standing_should_clone_reusable(false, false, 8192, 4096, true, false));
+        // Duplicate `dest` later in the same batch skips eager COM/Arc clones.
+        assert!(!standing_should_clone_reusable(false, false, 8192, 4096, false, true));
+        // Refit-leased, prebuilt-leased, zero-range, or shrunk entries skip cloning.
+        assert!(!standing_should_clone_reusable(true, false, 8192, 4096, false, false));
+        assert!(!standing_should_clone_reusable(false, true, 8192, 4096, false, false));
+        assert!(!standing_should_clone_reusable(false, false, 0, 0, false, false));
+        assert!(!standing_should_clone_reusable(false, false, 4096, 8192, false, false));
+    }
+
+    #[test]
+    fn collect_sorted_unique_blas_elides_sort_handles_dups_and_omm() {
+        use super::{collect_sorted_unique_blas_into, omm};
+        let mk = |addr: u64, contrib: u32| -> [u32; 16] {
+            let mut d = [0u32; 16];
+            d[13] = contrib;
+            d[14] = addr as u32;
+            d[15] = (addr >> 32) as u32;
+            d
+        };
+        // Ascending with consecutive duplicates & zero entries: exact sorted unique set + all OMM contribs.
+        let asc = [mk(0, 7), mk(0x1000, 1), mk(0x1000, 2), mk(0x2000, 3), mk(0x2000, 4), mk(0x3000, 5)];
+        let mut addrs = vec![999u64];
+        let mut contribs = Vec::new();
+        collect_sorted_unique_blas_into(asc.iter(), &mut addrs, Some(&mut contribs));
+        assert_eq!(addrs, vec![0x1000, 0x2000, 0x3000]);
+        assert_eq!(
+            contribs,
+            vec![
+                (0x1000, 1 & omm::HIT_RECORD_CONTRIB_MASK),
+                (0x1000, 2 & omm::HIT_RECORD_CONTRIB_MASK),
+                (0x2000, 3 & omm::HIT_RECORD_CONTRIB_MASK),
+                (0x2000, 4 & omm::HIT_RECORD_CONTRIB_MASK),
+                (0x3000, 5 & omm::HIT_RECORD_CONTRIB_MASK),
+            ]
+        );
+        // Unsorted with non-consecutive duplicates: sorted & deduplicated without losing elements.
+        let unsorted = [mk(0x3000, 0), mk(0x1000, 0), mk(0x3000, 0), mk(0x2000, 0), mk(0x1000, 0)];
+        collect_sorted_unique_blas_into(unsorted.iter(), &mut addrs, None);
+        assert_eq!(addrs, vec![0x1000, 0x2000, 0x3000]);
+        // All zero: empty.
+        let zeros = [mk(0, 1), mk(0, 2)];
+        collect_sorted_unique_blas_into(zeros.iter(), &mut addrs, None);
+        assert!(addrs.is_empty());
+    }
+
+    #[test]
+    fn hoisted_geom_temps_discards_empty_and_moves_directly() {
+        use super::{Job, TempCopy, TempCopyKind, discard_empty_geom_temps};
+        let mk = |geom: usize, b: u8| TempCopy {
+            geom,
+            kind: TempCopyKind::Vertex,
+            bytes: vec![b].into_boxed_slice(),
+        };
+        let mut accum = vec![mk(0, 11)];
+        let mark = accum.len();
+        accum.push(mk(1, 22));
+        discard_empty_geom_temps(&mut accum, mark);
+        assert_eq!(accum.len(), 1);
+        assert_eq!(accum[0].geom, 0);
+        accum.push(mk(2, 33));
+        let ptr_before = accum.as_ptr();
+        let mut job = Job::default();
+        job.push_temp_copies(accum);
+        assert_eq!(job.temp_copies().len(), 2);
+        // First push moves the backing Vec directly with zero extra allocation/copy.
+        assert_eq!(job.temp_copies().as_ptr(), ptr_before);
+        assert_eq!((job.temp_copies()[0].geom, job.temp_copies()[1].geom), (0, 2));
+        // Subsequent push appends cleanly without dropping existing entries.
+        job.push_temp_copies(vec![mk(3, 44)]);
+        assert_eq!(job.temp_copies().len(), 3);
+        assert_eq!(job.temp_copies()[2].geom, 3);
     }
 
     #[test]
