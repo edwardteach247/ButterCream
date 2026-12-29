@@ -1377,61 +1377,61 @@ mod tests {
         // Page 0: table 0 spans into page 1; table 1 overlaps table 0 in page 1 (`PAGE_MULTI`).
         // Page 2: empty gap.
         // Page 3: table 2 is disjoint; table 3 shares page 3 (`PAGE_MULTI`).
-        let base = 0x10_0000u64;
+        let origin = 0x10_0000u64;
         let tables = vec![
-            Table { start: base + 0x1000, end: base + 0x1080, index: 2 },
-            Table { start: base + 0x0000, end: base + 0x1200, index: 0 },
-            Table { start: base + 0x3000, end: base + 0x3040, index: 1 },
-            Table { start: base + 0x3200, end: base + 0x3280, index: 3 },
+            Table { start: origin + 0x1000, end: origin + 0x1080, index: 2 },
+            Table { start: origin + 0x0000, end: origin + 0x1200, index: 0 },
+            Table { start: origin + 0x3000, end: origin + 0x3040, index: 1 },
+            Table { start: origin + 0x3200, end: origin + 0x3280, index: 3 },
         ];
         let parsed = vec![None, None, None, None].into_boxed_slice();
         let p = Persistent::from_tables(tables, parsed);
         assert!(!p.page_table.is_empty());
 
-        assert!(!p.contains(base - 32));
-        assert!(p.contains(base));
-        assert!(p.contains(base + 0x0FFF));
-        assert!(p.contains(base + 0x1000)); // covered by both table 0 and table 2
-        assert!(p.contains(base + 0x11FF));
-        assert!(!p.contains(base + 0x1200)); // exclusive end
-        assert!(!p.contains(base + 0x2000)); // empty gap page
-        assert!(p.contains(base + 0x3000));
-        assert!(!p.contains(base + 0x3040));
-        assert!(!p.contains(base + 0x3100)); // intra-page gap between table 1 and table 3
-        assert!(p.contains(base + 0x3200));
-        assert!(!p.contains(base + 0x3280));
+        assert!(!p.contains(origin - 32));
+        assert!(p.contains(origin));
+        assert!(p.contains(origin + 0x0FFF));
+        assert!(p.contains(origin + 0x1000)); // covered by both table 0 and table 2
+        assert!(p.contains(origin + 0x11FF));
+        assert!(!p.contains(origin + 0x1200)); // exclusive end
+        assert!(!p.contains(origin + 0x2000)); // empty gap page
+        assert!(p.contains(origin + 0x3000));
+        assert!(!p.contains(origin + 0x3040));
+        assert!(!p.contains(origin + 0x3100)); // intra-page gap between table 1 and table 3
+        assert!(p.contains(origin + 0x3200));
+        assert!(!p.contains(origin + 0x3280));
 
-        assert!(!p.overlaps(base, 0));
-        assert!(!p.overlaps(base - 64, 64));
-        assert!(p.overlaps(base - 32, 64));
-        assert!(!p.overlaps(base + 0x1200, 0x1E00));
-        assert!(p.overlaps(base + 0x1200, 0x1E01));
-        assert!(!p.overlaps(base + 0x3100, 0x100));
-        assert!(p.overlaps(base + 0x3100, 0x101));
-        assert!(!p.overlaps(base + 0x3280, 64));
+        assert!(!p.overlaps(origin, 0));
+        assert!(!p.overlaps(origin - 64, 64));
+        assert!(p.overlaps(origin - 32, 64));
+        assert!(!p.overlaps(origin + 0x1200, 0x1E00));
+        assert!(p.overlaps(origin + 0x1200, 0x1E01));
+        assert!(!p.overlaps(origin + 0x3100, 0x100));
+        assert!(p.overlaps(origin + 0x3100, 0x101));
+        assert!(!p.overlaps(origin + 0x3280, 64));
 
         // `written` continues bumping write generations for overlapping persistent tables.
-        p.written(base + 0x1000, 32);
+        p.written(origin + 0x1000, 32);
         assert_eq!(p.writes(0), 1);
         assert_eq!(p.writes(2), 1);
         assert_eq!(p.writes(1), 0);
         assert_eq!(p.writes(3), 0);
 
         // Fallback path (`span > PERSISTENT_BITMAP_MAX_SPAN`, empty `page_table`).
-        let far = base + PERSISTENT_BITMAP_MAX_SPAN + 0x1000;
+        let far = origin + PERSISTENT_BITMAP_MAX_SPAN + 0x1000;
         let fb_tables = vec![
-            Table { start: base, end: base + 0x40, index: 0 },
+            Table { start: origin, end: origin + 0x40, index: 0 },
             Table { start: far, end: far + 0x80, index: 1 },
         ];
         let fb = Persistent::from_tables(fb_tables, vec![None, None].into_boxed_slice());
         assert!(fb.page_table.is_empty());
-        assert!(fb.contains(base));
-        assert!(fb.contains(base + 0x3F));
-        assert!(!fb.contains(base + 0x40));
-        assert!(!fb.contains(base + 0x10_0000));
+        assert!(fb.contains(origin));
+        assert!(fb.contains(origin + 0x3F));
+        assert!(!fb.contains(origin + 0x40));
+        assert!(!fb.contains(origin + 0x10_0000));
         assert!(fb.contains(far + 0x20));
         assert!(!fb.contains(far + 0x80));
-        assert!(!fb.overlaps(base + 0x40, 0x1000));
+        assert!(!fb.overlaps(origin + 0x40, 0x1000));
         assert!(fb.overlaps(far - 32, 64));
         fb.written(far, 32);
         assert_eq!(fb.writes(1), 1);
