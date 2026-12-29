@@ -1559,7 +1559,7 @@ unsafe fn fill_gfx_flagged_section<const IS_CBV: bool>(
 }
 
 #[inline(always)]
-unsafe fn fill_gfx_uav_wave4<const PREFETCH_NEXT: bool>(
+unsafe fn fill_gfx_uav_wave4<const PREFETCH_NEXT: bool, const PREFETCH_VIEWS: bool>(
     p_start: *const u32,
     uav_views: *const *const u8,
     null_uavs: *const *const u8,
@@ -1587,6 +1587,16 @@ unsafe fn fill_gfx_uav_wave4<const PREFETCH_NEXT: bool>(
             let ne1 = *p_start.add(5);
             let ne2 = *p_start.add(6);
             let ne3 = *p_start.add(7);
+            if PREFETCH_VIEWS {
+                let vf0 = *p_start.add(8);
+                let vf1 = *p_start.add(9);
+                let vf2 = *p_start.add(10);
+                let vf3 = *p_start.add(11);
+                prefetch_t0_ptr(uav_views.add((vf0 & 0x7FF) as usize).cast());
+                prefetch_t0_ptr(uav_views.add((vf1 & 0x7FF) as usize).cast());
+                prefetch_t0_ptr(uav_views.add((vf2 & 0x7FF) as usize).cast());
+                prefetch_t0_ptr(uav_views.add((vf3 & 0x7FF) as usize).cast());
+            }
             let nv0 = *uav_views.add((ne0 & 0x7FF) as usize);
             let nv1 = *uav_views.add((ne1 & 0x7FF) as usize);
             let nv2 = *uav_views.add((ne2 & 0x7FF) as usize);
@@ -1619,13 +1629,18 @@ unsafe fn fill_gfx_uav_section(
     unsafe {
         let mut p_start = entries;
         let mut rem = n;
-        while rem >= 8 {
-            fill_gfx_uav_wave4::<true>(p_start, uav_views, null_uavs, dst);
+        while rem >= 12 {
+            fill_gfx_uav_wave4::<true, true>(p_start, uav_views, null_uavs, dst);
+            p_start = p_start.add(4);
+            rem -= 4;
+        }
+        if rem >= 8 {
+            fill_gfx_uav_wave4::<true, false>(p_start, uav_views, null_uavs, dst);
             p_start = p_start.add(4);
             rem -= 4;
         }
         if rem >= 4 {
-            fill_gfx_uav_wave4::<false>(p_start, uav_views, null_uavs, dst);
+            fill_gfx_uav_wave4::<false, false>(p_start, uav_views, null_uavs, dst);
             p_start = p_start.add(4);
             rem -= 4;
         }

@@ -1153,6 +1153,34 @@ fn in_heap_pass_walk() -> bool {
     HEAP_PASS_WALK_DEPTH.with(|d| d.get() != 0)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FastBufMirrorAction {
+    /// Exact permanent key match (`prev_made == key` and `key_never_expires`):
+    /// skip `write_stride_lockfree`, `changed.mark_word`, and `dirty_ring.record_dirty`.
+    SkipClean,
+    /// Slot differs from `prev_made`: update stride, mark `changed`, and advance `dirty_ring`.
+    MarkDirty,
+    /// In-flight `BATCH_PENDING` or expiring ring-named key: fall back to slow path.
+    SlowPath,
+}
+
+#[inline(always)]
+const fn classify_fast_fed_buf_mirror(
+    prev_made: u64,
+    key: u64,
+    key_never_expires: bool,
+) -> FastBufMirrorAction {
+    if prev_made == BATCH_PENDING {
+        FastBufMirrorAction::SlowPath
+    } else if prev_made != key {
+        FastBufMirrorAction::MarkDirty
+    } else if key_never_expires {
+        FastBufMirrorAction::SkipClean
+    } else {
+        FastBufMirrorAction::SlowPath
+    }
+}
+
 struct ChangedSlots {
     bits: Box<[std::sync::atomic::AtomicU64]>,
     summary: Box<[std::sync::atomic::AtomicU64]>,
@@ -4825,19 +4853,22 @@ impl HostHeap {
         }
         let key = u64::from(generation) << 32 | u64::from(i);
         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Acquire);
-        if prev_made == BATCH_PENDING {
-            return false;
+        match classify_fast_fed_buf_mirror(prev_made, key, super::key_never_expires(i, generation)) {
+            FastBufMirrorAction::SkipClean => true,
+            FastBufMirrorAction::SlowPath => false,
+            FastBufMirrorAction::MarkDirty => {
+                // All callers are `By::Write` guest calls, never inside `HeapPassWalk`;
+                // reuse `(word, bit)` and skip `pass_echo_enabled()` + TLS depth check.
+                // Both `changed.mark_word` (drained by `heap_mirror.rs`) and
+                // `dirty_ring.record_dirty` (snapshotted by `draw.rs::mirror_range_fresh_at`)
+                // are mandatory whenever `prev_made != key`, even if `changed` is already set.
+                debug_assert!(!in_heap_pass_walk(), "try_fast_fed_buf_mirror called inside HeapPassWalk");
+                self.write_stride_lockfree(index, stride_val);
+                self.changed.mark_word(word, bit);
+                self.dirty_ring.record_dirty(index);
+                true
+            }
         }
-        if prev_made != key {
-            // All callers are `By::Write` guest calls, never inside `HeapPassWalk`;
-            // reuse `(word, bit)` and skip `pass_echo_enabled()` + TLS depth check.
-            debug_assert!(!in_heap_pass_walk(), "try_fast_fed_buf_mirror called inside HeapPassWalk");
-            self.write_stride_lockfree(index, stride_val);
-            self.changed.mark_word(word, bit);
-            self.dirty_ring.record_dirty(index);
-            return true;
-        }
-        super::key_never_expires(i, generation)
     }
 
     /// Updates `is_buffer`, `buffer_count`, and `changed` without touching the
@@ -11451,6 +11482,63 @@ mod tests {
         let seen = drainer.join().unwrap();
         assert!(seen.iter().all(|&n| n >= 1));
         assert!(changed.drain().is_empty());
+    }
+
+    #[test]
+    fn fast_fed_buf_mirror_skips_clean_permanent_hit_and_marks_overwrites() {
+        let key_a = (1u64 << 32) | 42;
+        let key_b = (1u64 << 32) | 43;
+        assert_eq!(
+            classify_fast_fed_buf_mirror(key_a, key_a, true),
+            FastBufMirrorAction::SkipClean
+        );
+        assert_eq!(
+            classify_fast_fed_buf_mirror(key_a, key_a, false),
+            FastBufMirrorAction::SlowPath
+        );
+        assert_eq!(
+            classify_fast_fed_buf_mirror(BATCH_PENDING, key_a, true),
+            FastBufMirrorAction::SlowPath
+        );
+        assert_eq!(
+            classify_fast_fed_buf_mirror(0, key_a, true),
+            FastBufMirrorAction::MarkDirty
+        );
+        assert_eq!(
+            classify_fast_fed_buf_mirror(key_a, key_b, true),
+            FastBufMirrorAction::MarkDirty
+        );
+
+        // Verify repeat overwrite before `changed` drains still advances `dirty_ring`
+        // so `draw.rs::mirror_range_fresh_at` cannot treat an intervening table snapshot as clean.
+        let changed = ChangedSlots::new(128);
+        let ring = super::super::mirror::MirrorDirtyRing::new();
+        let slot = 17u32;
+        let word = (slot as usize) >> 6;
+        let bit = 1u64 << (slot & 63);
+        // Clean hit: neither `changed` nor `dirty_ring` moves.
+        assert_eq!(
+            classify_fast_fed_buf_mirror(key_a, key_a, true),
+            FastBufMirrorAction::SkipClean
+        );
+        assert!(!changed.contains(slot));
+        assert_eq!(ring.epoch(), 0);
+        // First overwrite (`key_a -> key_b`): marks `changed` and bumps epoch to 1.
+        assert_eq!(
+            classify_fast_fed_buf_mirror(key_a, key_b, true),
+            FastBufMirrorAction::MarkDirty
+        );
+        changed.mark_word(word, bit);
+        ring.record_dirty(slot);
+        let snap_after_first = ring.epoch();
+        assert_eq!(snap_after_first, 1);
+        assert!(changed.contains(slot));
+        // Second overwrite before drain: must still advance `dirty_ring` past `snap_after_first`.
+        changed.mark_word(word, bit);
+        ring.record_dirty(slot);
+        let snap_after_second = ring.epoch();
+        assert!(snap_after_second > snap_after_first);
+        assert!(!ring.is_range_clean_at(slot, 1, snap_after_first, snap_after_second));
     }
 
     #[test]

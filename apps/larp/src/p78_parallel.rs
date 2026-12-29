@@ -1586,6 +1586,69 @@ fn emit_647a_ttas_lock_and_load(
     Ok(entry)
 }
 
+/// Emits R8's atomic delta replacement for `0x0029_2019` (`BNT-069`): recomputes
+/// `delta = size_28 + size_20` directly from `[r14]` (matching `0x0029_1FB1..0x0029_1FEE`)
+/// and executes `lock add qword ptr [bss_db10], rdx` so concurrent `LOCK_SWISS_A`
+/// additions between `0x0029_1FF1` and `0x0029_2019` are never lost.
+/// Preserves all registers except `rdx` and `RFLAGS` (both overwritten at `0x0029_2020`).
+fn emit_db10_add_from_r14(cw: &mut CodeWriter, bss_db10: usize) -> anyhow::Result<usize> {
+    cw.align(16);
+    let entry = cw.pc();
+    cw.emit(&[0x50]); // push rax
+    cw.emit(&[0x31, 0xD2]); // xor edx, edx
+    cw.emit(&[0x49, 0x83, 0x7E, 0x28, 0x00]); // cmp qword ptr [r14 + 0x28], 0
+    let je_skip_28_a = cw.buf.len();
+    cw.emit(&[0x74, 0x00]);
+    cw.emit(&[0x41, 0xF6, 0x46, 0x09, 0x04]); // test byte ptr [r14 + 0x09], 4
+    let je_skip_28_b = cw.buf.len();
+    cw.emit(&[0x74, 0x00]);
+    cw.emit(&[0x48, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00]); // mov rax, 0x0000_FFFF_FFFF_FFFF
+    cw.emit(&[0x49, 0x23, 0x46, 0x40]); // and rax, qword ptr [r14 + 0x40]
+    cw.emit(&[0x48, 0x89, 0xC2]); // mov rdx, rax
+    let skip_28 = cw.buf.len();
+    cw.buf[je_skip_28_a + 1] = u8::try_from(skip_28 - (je_skip_28_a + 2))?;
+    cw.buf[je_skip_28_b + 1] = u8::try_from(skip_28 - (je_skip_28_b + 2))?;
+    cw.emit(&[0x49, 0x83, 0x7E, 0x20, 0x00]); // cmp qword ptr [r14 + 0x20], 0
+    let je_skip_20 = cw.buf.len();
+    cw.emit(&[0x74, 0x00]);
+    cw.emit(&[0x41, 0x8B, 0x46, 0x38]); // mov eax, dword ptr [r14 + 0x38]
+    cw.emit(&[0x48, 0x01, 0xC2]); // add rdx, rax
+    let skip_20 = cw.buf.len();
+    cw.buf[je_skip_20 + 1] = u8::try_from(skip_20 - (je_skip_20 + 2))?;
+    cw.emit(&[0x48, 0x85, 0xD2]); // test rdx, rdx
+    let jz_done = cw.buf.len();
+    cw.emit(&[0x74, 0x00]);
+    cw.emit_rel32_at(&[0xF0, 0x48, 0x01, 0x15], bss_db10)?; // lock add qword ptr [rip + bss_db10], rdx
+    let done = cw.buf.len();
+    cw.buf[jz_done + 1] = u8::try_from(done - (jz_done + 2))?;
+    cw.emit(&[0x58, 0xC3]); // pop rax; ret
+    Ok(entry)
+}
+
+/// Emits R8's atomic unsigned ceiling-raise stub for `0x0029_205F` and `0x0029_3615`
+/// (`BNT-069`): atomically sets `[bss_db10] = max([bss_db10], rax)` via `lock cmpxchg`
+/// so concurrent `LOCK_SWISS_A` additions are serialized and never overwritten downward.
+/// Preserves `rax` and `rcx` (targets `0x0029_312b`/`0x0029_312e` do not read `RFLAGS`).
+fn emit_db10_max_rax(cw: &mut CodeWriter, bss_db10: usize) -> anyhow::Result<usize> {
+    cw.align(16);
+    let entry = cw.pc();
+    cw.emit(&[0x50, 0x51]); // push rax; push rcx
+    cw.emit(&[0x48, 0x89, 0xC1]); // mov rcx, rax
+    cw.emit_rel32_at(&[0x48, 0x8B, 0x05], bss_db10)?; // mov rax, qword ptr [rip + bss_db10]
+    let cmp_off = cw.buf.len();
+    cw.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+    let jae_done = cw.buf.len();
+    cw.emit(&[0x73, 0x00]); // jae done
+    cw.emit_rel32_at(&[0xF0, 0x48, 0x0F, 0xB1, 0x0D], bss_db10)?; // lock cmpxchg [rip + bss_db10], rcx
+    let jne_retry = cw.buf.len();
+    let rel_retry = i8::try_from(cmp_off as isize - (jne_retry + 2) as isize)?;
+    cw.emit(&[0x75, rel_retry as u8]); // jne cmp_off (reuses rax loaded by cmpxchg)
+    let done = cw.buf.len();
+    cw.buf[jae_done + 1] = u8::try_from(done - (jae_done + 2))?;
+    cw.emit(&[0x59, 0x58, 0xC3]); // pop rcx; pop rax; ret
+    Ok(entry)
+}
+
 /// Pure gating helper (`NS3-4.2`) for registering `p78_upstream_snapshot_tap`:
 /// active ONLY when `LARP_RT_SOA_VERIFY=1` needs it, keeping
 /// `UPSTREAM_SNAPSHOT_TAP == 0` on default Release and `LARP_P78_DELTA_VERIFY=1`.
@@ -2108,7 +2171,8 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
     // `BSS_DB10` (`title+0x0840_DB10`) MUST stay immediately visible in `.bss` (cannot be
     // deferred to `merge_worker_partitions`): `R8` reads it mid-dispatch against the RT/BLAS
     // memory ceiling (`p78_0291_mid.asm:140291ff1`, `p78_0291_tail.asm:140293857`) and
-    // overwrites it directly at `140292019`, `14029205f`, and `140293615`.
+    // updates it atomically at `140292019` (delta `lock add`), `14029205f`, and `140293615`
+    // (unsigned `lock cmpxchg` ceiling raise) (`BNT-069`).
     cw.align(16);
     let stub_lock_add_db10 = cw.pc();
     cw.emit_rel32_at(&[0xF0, 0x48, 0x01, 0x05], base + BSS_DB10)?;
@@ -2118,6 +2182,9 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
     let stub_lock_add_db10_rdi = cw.pc();
     cw.emit_rel32_at(&[0xF0, 0x48, 0x01, 0x3D], base + BSS_DB10)?;
     cw.emit(&[0xC3]);
+
+    let stub_lock_add_db10_from_r14 = emit_db10_add_from_r14(&mut cw, base + BSS_DB10)?;
+    let stub_max_db10_rax = emit_db10_max_rax(&mut cw, base + BSS_DB10)?;
 
     cw.align(16);
     let stub_xadd_dc54_1 = cw.pc();
@@ -3110,6 +3177,9 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
                     patch_rel32_in_clone(&mut cloned, cb, 0x0029_1ED0 - rs, 9, 0xE9, stub_0291_ed0, &[0x41, 0x81, 0x4C, 0x24, 0x08, 0x00, 0x00, 0xFF, 0xFF])?;
                     patch_rel32_in_clone(&mut cloned, cb, 0x0029_2665 - rs, 7, 0xE9, stub_0291_unlock_2665, &[0x80, 0xBD, 0x20, 0x01, 0x00, 0x00, 0x00])?;
                     patch_rel32_in_clone(&mut cloned, cb, 0x0029_3153 - rs, 5, 0xE9, stub_0291_ret, &[0x5D, 0xC5, 0xF8, 0x77, 0xC3])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0029_2019 - rs, 7, 0xE8, stub_lock_add_db10_from_r14, &[0x48, 0x89, 0x15])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0029_205F - rs, 7, 0xE8, stub_max_db10_rax, &[0x48, 0x89, 0x05])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0029_3615 - rs, 7, 0xE8, stub_max_db10_rax, &[0x48, 0x89, 0x05])?;
                     patch_rel32_in_clone(&mut cloned, cb, 0x0029_3707 - rs, 7, 0xE8, stub_lock_add_db10_rdi, &[0x48, 0x01, 0x3D])?;
                     patch_rel32_in_clone(&mut cloned, cb, 0x0029_39C2 - rs, 7, 0xE8, stub_lock_add_db10, &[0x48, 0x01, 0x05])?;
                     patch_rel32_in_clone(&mut cloned, cb, 0x0029_371D - rs, 5, 0xE9, stub_r8_634c_lock, &[0x49, 0x8B, 0x5C, 0x24, 0x08])?;
@@ -6075,6 +6145,70 @@ mod upstream_soa_tests {
             }
         }
         assert!(saw_xchg && saw_cmp && saw_pause && saw_movzx);
+    }
+
+    #[test]
+    fn bnt_069_r8_db10_atomic_stubs_decode_with_locked_rmw_and_exact_targets() {
+        let stub_va = 0x1_4000_0000usize;
+        let bss_addr = stub_va + 0x2000;
+
+        // 1. `emit_db10_add_from_r14` (`0x0029_2019`): locked delta add to `bss_addr`.
+        let mut cw = CodeWriter::new(stub_va, 0x100);
+        let add_entry = emit_db10_add_from_r14(&mut cw, bss_addr).unwrap();
+        assert_eq!(add_entry, stub_va);
+        let add_end = stub_va + cw.buf.len();
+        let mut dec = Decoder::with_ip(64, &cw.buf, stub_va as u64, DecoderOptions::NONE);
+        let mut saw_lock_add = false;
+        let mut saw_ret = false;
+        while dec.can_decode() {
+            let ins = dec.decode();
+            assert!(!ins.is_invalid(), "invalid insn in db10 add stub at {:#x}", ins.ip());
+            if ins.mnemonic() == iced_x86::Mnemonic::Add && ins.has_lock_prefix() {
+                assert_eq!(ins.ip_rel_memory_address() as usize, bss_addr);
+                saw_lock_add = true;
+            }
+            if ins.mnemonic() == iced_x86::Mnemonic::Je {
+                let target = ins.near_branch_target() as usize;
+                assert!(target > ins.ip() as usize && target < add_end);
+            }
+            if ins.mnemonic() == iced_x86::Mnemonic::Ret {
+                saw_ret = true;
+            }
+        }
+        assert!(saw_lock_add && saw_ret);
+
+        // 2. `emit_db10_max_rax` (`0x0029_205F` / `0x0029_3615`): locked unsigned max CAS loop.
+        let mut cw2 = CodeWriter::new(stub_va, 0x100);
+        let max_entry = emit_db10_max_rax(&mut cw2, bss_addr).unwrap();
+        assert_eq!(max_entry, stub_va);
+        let max_end = stub_va + cw2.buf.len();
+        let mut dec2 = Decoder::with_ip(64, &cw2.buf, stub_va as u64, DecoderOptions::NONE);
+        let mut saw_lock_cmpxchg = false;
+        let mut saw_jae = false;
+        let mut saw_jne = false;
+        let mut cmp_ip = 0usize;
+        while dec2.can_decode() {
+            let ins = dec2.decode();
+            assert!(!ins.is_invalid(), "invalid insn in db10 max stub at {:#x}", ins.ip());
+            match ins.mnemonic() {
+                iced_x86::Mnemonic::Cmp => cmp_ip = ins.ip() as usize,
+                iced_x86::Mnemonic::Cmpxchg if ins.has_lock_prefix() => {
+                    assert_eq!(ins.ip_rel_memory_address() as usize, bss_addr);
+                    saw_lock_cmpxchg = true;
+                }
+                iced_x86::Mnemonic::Jae => {
+                    let target = ins.near_branch_target() as usize;
+                    assert!(target > ins.ip() as usize && target < max_end);
+                    saw_jae = true;
+                }
+                iced_x86::Mnemonic::Jne => {
+                    assert_eq!(ins.near_branch_target() as usize, cmp_ip);
+                    saw_jne = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_lock_cmpxchg && saw_jae && saw_jne);
     }
 
     #[test]
