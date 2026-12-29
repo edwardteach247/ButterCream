@@ -40038,7 +40038,7 @@ impl DCompOverlay {
         // SAFETY: passing null rendering device creates a composition-only desktop device.
         unsafe { create(std::ptr::null_mut(), &IID_IDCOMPOSITION_DESKTOP_DEVICE, &mut dev_raw) }.ok()?;
         let device = std::ptr::NonNull::new(dev_raw)
-            .map(|p| unsafe { windows::core::IUnknown::from_raw(p) })
+            .map(|p| unsafe { windows::core::IUnknown::from_raw(p.as_ptr()) })
             .ok_or_else(windows::core::Error::empty)?;
         // SAFETY: vtable indices verified above; `hwnd` belongs to this process.
         unsafe {
@@ -40052,7 +40052,7 @@ impl DCompOverlay {
             let mut target_raw: *mut std::ffi::c_void = std::ptr::null_mut();
             create_target(device.as_raw(), hwnd, windows::core::BOOL(1), &mut target_raw).ok()?;
             let target = std::ptr::NonNull::new(target_raw)
-                .map(|p| windows::core::IUnknown::from_raw(p))
+                .map(|p| windows::core::IUnknown::from_raw(p.as_ptr()))
                 .ok_or_else(windows::core::Error::empty)?;
 
             let create_visual: unsafe extern "system" fn(
@@ -40063,7 +40063,7 @@ impl DCompOverlay {
             let mut visual_raw: *mut std::ffi::c_void = std::ptr::null_mut();
             create_visual(device.as_raw(), &mut visual_raw).ok()?;
             let visual = std::ptr::NonNull::new(visual_raw)
-                .map(|p| windows::core::IUnknown::from_raw(p))
+                .map(|p| windows::core::IUnknown::from_raw(p.as_ptr()))
                 .ok_or_else(windows::core::Error::empty)?;
 
             let set_content: unsafe extern "system" fn(
