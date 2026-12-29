@@ -4002,6 +4002,7 @@ fn default_uav_buffer(
             )
         };
         if let Some(buf) = r.ok().and(made) {
+            crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, &buf);
             return Some(buf);
         }
     }
@@ -4031,7 +4032,9 @@ fn default_uav_buffer(
             )
             .ok()?;
     }
-    r
+    let buf = r?;
+    crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, &buf);
+    Some(buf)
 }
 
 /// Geometry descriptor subset passed from `rt` for each triangle geometry.
