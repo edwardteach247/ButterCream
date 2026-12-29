@@ -462,6 +462,9 @@ static LARGE_ZLIB_ND_NO_UNBUF: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_ND_OTHER: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_READ_US_TOTAL: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_DECODE_US_TOTAL: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_STORED_REQS: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_STORED_US_TOTAL: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_STORED_MAX_US: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_MAX_US: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_SLOW_LOGS: AtomicU64 = AtomicU64::new(0);
 static LARGE_SCRATCH_HITS: AtomicU64 = AtomicU64::new(0);
@@ -480,6 +483,8 @@ static CLASS3_FIFO_PICKS: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_LARGE_HITS: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_LARGE_INSERTS: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_LARGE_REPEAT_SEEN: AtomicU64 = AtomicU64::new(0);
+static ZLIB_RAM_DIRECT_ADMIT: AtomicU64 = AtomicU64::new(0);
+const ZLIB_DIRECT_ADMIT_MIN_BYTES: usize = 8 * 1024 * 1024;
 static ZLIB_CACHE_IO_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_NON_IORING_IO_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static NON_IORING_SMALL_SYNC_READS: AtomicU64 = AtomicU64::new(0);
@@ -744,6 +749,8 @@ fn maybe_log_stage0_stats() {
     let zlib_cache_large_hits = ZLIB_CACHE_LARGE_HITS.load(Ordering::Relaxed);
     let zlib_cache_large_inserts = ZLIB_CACHE_LARGE_INSERTS.load(Ordering::Relaxed);
     let zlib_cache_large_repeat_seen = ZLIB_CACHE_LARGE_REPEAT_SEEN.load(Ordering::Relaxed);
+    let zlib_ram_direct_admit = ZLIB_RAM_DIRECT_ADMIT.load(Ordering::Relaxed);
+    let (store_zlib_cap_evicted, store_zlib_cap_evicted_bytes) = store::zlib_cap_evicted_stats();
     let zlib_cache_io_skipped = ZLIB_CACHE_IO_SKIPPED.load(Ordering::Relaxed);
     let zlib_cache_non_ioring_io_skipped =
         ZLIB_CACHE_NON_IORING_IO_SKIPPED.load(Ordering::Relaxed);
@@ -790,6 +797,8 @@ fn maybe_log_stage0_stats() {
         && zlib_cache_large_hits == 0
         && zlib_cache_large_inserts == 0
         && zlib_cache_large_repeat_seen == 0
+        && zlib_ram_direct_admit == 0
+        && store_zlib_cap_evicted == 0
         && zlib_cache_io_skipped == 0
         && zlib_cache_non_ioring_io_skipped == 0
         && non_ioring_small_sync_reads == 0
@@ -834,11 +843,17 @@ fn maybe_log_stage0_stats() {
         bulk_prio_backlog_boosts,
         large_zlib_read_ms_total = LARGE_ZLIB_READ_US_TOTAL.load(Ordering::Relaxed) / 1000,
         large_zlib_decode_ms_total = LARGE_ZLIB_DECODE_US_TOTAL.load(Ordering::Relaxed) / 1000,
+        large_zlib_stored_reqs = LARGE_ZLIB_STORED_REQS.load(Ordering::Relaxed),
+        large_zlib_stored_ms_total = LARGE_ZLIB_STORED_US_TOTAL.load(Ordering::Relaxed) / 1000,
+        large_zlib_stored_max_ms = LARGE_ZLIB_STORED_MAX_US.load(Ordering::Relaxed) / 1000,
         large_zlib_max_ms = LARGE_ZLIB_MAX_US.load(Ordering::Relaxed) / 1000,
         solo_precheck_splits,
         zlib_cache_large_hits,
         zlib_cache_large_inserts,
         zlib_cache_large_repeat_seen,
+        zlib_ram_direct_admit,
+        store_zlib_cap_evicted,
+        store_zlib_cap_evicted_mb = store_zlib_cap_evicted_bytes >> 20,
         zlib_cache_io_skipped,
         zlib_cache_non_ioring_io_skipped,
         non_ioring_small_sync_reads,
@@ -3895,6 +3910,36 @@ fn classify_large_zlib_non_direct(
     }
 }
 
+/// Splits large plain-ZLIB latency telemetry so `LARGE_ZLIB_DECODE_US_TOTAL` and
+/// `LARGE_ZLIB_DIRECT_DECODE_MAX_US` measure true CPU ZLIB decode (`Served::Decoded`),
+/// while disk/RAM hits (`Served::Stored`) track separately.
+#[inline]
+fn record_large_zlib_latency(
+    result: &Result<Served, HRESULT>,
+    decode_us: u64,
+    read_us: u64,
+    direct_aligned: bool,
+) -> (u64, u64) {
+    let elapsed_us = decode_us.saturating_add(read_us);
+    LARGE_ZLIB_REQS.fetch_add(1, Ordering::Relaxed);
+    LARGE_ZLIB_READ_US_TOTAL.fetch_add(read_us, Ordering::Relaxed);
+    LARGE_ZLIB_MAX_US.fetch_max(elapsed_us, Ordering::Relaxed);
+    if matches!(result, Ok(Served::Decoded)) {
+        LARGE_ZLIB_DECODE_US_TOTAL.fetch_add(decode_us, Ordering::Relaxed);
+        if direct_aligned && read_us > 0 {
+            LARGE_ZLIB_DIRECT_DECODE_MAX_US.fetch_max(decode_us, Ordering::Relaxed);
+        }
+        (decode_us, 0)
+    } else if matches!(result, Ok(Served::Stored)) {
+        LARGE_ZLIB_STORED_REQS.fetch_add(1, Ordering::Relaxed);
+        LARGE_ZLIB_STORED_US_TOTAL.fetch_add(decode_us, Ordering::Relaxed);
+        LARGE_ZLIB_STORED_MAX_US.fetch_max(decode_us, Ordering::Relaxed);
+        (0, decode_us)
+    } else {
+        (0, 0)
+    }
+}
+
 #[inline]
 fn fast_worker_can_steal_bulk(
     fast_only: bool,
@@ -3986,6 +4031,12 @@ pub(super) struct BatchScratch {
     small_aligned_bufs: Vec<AlignedBuf>,
     in_use_bytes: usize,
     tracker: scratch::WindowTracker,
+}
+
+#[inline]
+fn pool_accepts_returned_aligned(cap: usize, retain_cap: usize, allow_16m: bool) -> bool {
+    cap > SMALL_ALIGNED_MAX_BYTES
+        && (cap <= retain_cap || (cap == LARGE_UNBUFFERED_SCRATCH_CAP && allow_16m))
 }
 
 impl BatchScratch {
@@ -4266,17 +4317,27 @@ impl BatchScratch {
         };
         let mut kept = 0usize;
         let mut freed = 0usize;
-        // Retain hot aligned unbuffered scratch before plain `Vec<u8>` buffers.
-        self.aligned_bufs.retain(|b| {
-            let cap = b.cap();
-            if cap <= budget && kept.saturating_add(cap) <= budget {
-                kept += cap;
-                true
-            } else {
-                freed += cap;
-                false
+        // Retain hot aligned unbuffered scratch before plain `Vec<u8>` buffers;
+        // hand evicted reusable aligned buffers back to `shared_aligned_pool()`.
+        if !self.aligned_bufs.is_empty() {
+            let retain_cap = current_unbuf_retain_cap();
+            let pool = shared_aligned_pool();
+            let allow_16m = pool.allows_16m_slot();
+            let mut idx = 0;
+            while idx < self.aligned_bufs.len() {
+                let cap = self.aligned_bufs[idx].cap();
+                if cap <= budget && kept.saturating_add(cap) <= budget {
+                    kept += cap;
+                    idx += 1;
+                } else {
+                    let buf = self.aligned_bufs.remove(idx);
+                    freed += cap;
+                    if pool_accepts_returned_aligned(cap, retain_cap, allow_16m) {
+                        pool.give(buf);
+                    }
+                }
             }
-        });
+        }
         self.small_aligned_bufs.retain(|b| {
             let cap = b.cap();
             if cap <= budget && kept.saturating_add(cap) <= budget {
@@ -4303,7 +4364,19 @@ impl BatchScratch {
     pub(super) fn release_idle(&mut self) -> usize {
         self.in_use_bytes = 0;
         let freed_plain: usize = self.bufs.drain(..).map(|v| v.capacity()).sum();
-        let freed_aligned: usize = self.aligned_bufs.drain(..).map(|b| b.cap()).sum();
+        let mut freed_aligned = 0usize;
+        if !self.aligned_bufs.is_empty() {
+            let retain_cap = current_unbuf_retain_cap();
+            let pool = shared_aligned_pool();
+            let allow_16m = pool.allows_16m_slot();
+            for buf in self.aligned_bufs.drain(..) {
+                let cap = buf.cap();
+                freed_aligned = freed_aligned.saturating_add(cap);
+                if pool_accepts_returned_aligned(cap, retain_cap, allow_16m) {
+                    pool.give(buf);
+                }
+            }
+        }
         let freed_small: usize = self.small_aligned_bufs.drain(..).map(|b| b.cap()).sum();
         let freed = freed_plain
             .saturating_add(freed_aligned)
@@ -4746,7 +4819,10 @@ fn execute_batch_slot(
                         && let Some(fid) = file_id(&job.request)
                     {
                         let key = ZlibKey::File(store::Key::of(fid, &job.request));
-                        if matches!(zlib_ram_cache().lookup_or_admit(&key, body.len()), ZlibLookup::Admit) {
+                        if matches!(
+                            zlib_ram_cache().lookup_or_admit_from_store(&key, body.len()),
+                            ZlibLookup::Admit
+                        ) {
                             zlib_ram_cache().insert(key, Arc::from(&*body));
                         }
                     }
@@ -4779,7 +4855,7 @@ fn execute_batch_slot(
                 };
                 let admit = zlib_key
                     .as_ref()
-                    .is_some_and(|k| matches!(zlib_ram_cache().lookup_or_admit(k, n), ZlibLookup::Admit));
+                    .is_some_and(|k| matches!(zlib_ram_cache().lookup_or_admit_from_store(k, n), ZlibLookup::Admit));
                 let mut promoted: Option<Arc<[u8]>> = None;
                 let res = hitch_phase(larp_gpu::hitch::DstoragePhase::Write, || {
                     stats::timed(Phase::Write, || {
@@ -4837,7 +4913,7 @@ fn execute_batch_slot(
                 };
                 let admit = zlib_key
                     .as_ref()
-                    .is_some_and(|k| matches!(zlib_ram_cache().lookup_or_admit(k, n), ZlibLookup::Admit));
+                    .is_some_and(|k| matches!(zlib_ram_cache().lookup_or_admit_from_store(k, n), ZlibLookup::Admit));
                 let mut promoted: Option<Arc<[u8]>> = None;
                 let res = hitch_phase(larp_gpu::hitch::DstoragePhase::Write, || {
                     stats::timed(Phase::Write, || {
@@ -5830,11 +5906,11 @@ fn work(
                 larp_gpu::hitch::record_dstorage_wait(elapsed_us, u64::from(job.request.destination_size));
             }
             let is_large_zlib = is_large_zlib_dst(job.request.options, job.request.destination_size as usize);
+            let mut true_decode_us = if matches!(result, Ok(Served::Decoded)) { decode_us } else { 0 };
+            let mut stored_hit_us = if matches!(result, Ok(Served::Stored)) { decode_us } else { 0 };
             if is_large_zlib {
-                LARGE_ZLIB_REQS.fetch_add(1, Ordering::Relaxed);
-                LARGE_ZLIB_READ_US_TOTAL.fetch_add(read_us, Ordering::Relaxed);
-                LARGE_ZLIB_DECODE_US_TOTAL.fetch_add(decode_us, Ordering::Relaxed);
-                LARGE_ZLIB_MAX_US.fetch_max(elapsed_us, Ordering::Relaxed);
+                (true_decode_us, stored_hit_us) =
+                    record_large_zlib_latency(&result, decode_us, read_us, direct_aligned);
                 if !direct_aligned {
                     LARGE_ZLIB_NON_DIRECT_REQS.fetch_add(1, Ordering::Relaxed);
                     let has_unbuf_probed = (job.request.options & (MEMORY_SOURCE | PAGE_DESTINATION) == 0)
@@ -5856,8 +5932,6 @@ fn work(
                         NonDirectReason::NoUnbuf => LARGE_ZLIB_ND_NO_UNBUF.fetch_add(1, Ordering::Relaxed),
                         NonDirectReason::Other => LARGE_ZLIB_ND_OTHER.fetch_add(1, Ordering::Relaxed),
                     };
-                } else if read_us > 0 {
-                    LARGE_ZLIB_DIRECT_DECODE_MAX_US.fetch_max(decode_us, Ordering::Relaxed);
                 }
                 if elapsed_us >= 20_000
                     && LARGE_ZLIB_SLOW_LOGS.fetch_add(1, Ordering::Relaxed)
@@ -5878,7 +5952,8 @@ fn work(
                         batched = was_batched,
                         direct_aligned,
                         read_ms = read_us / 1000,
-                        decode_ms = decode_us / 1000,
+                        decode_ms = true_decode_us / 1000,
+                        stored_ms = stored_hit_us / 1000,
                         total_ms = elapsed_us / 1000,
                         served = ?result.as_ref().ok(),
                         "dstorage: large zlib slow request breakdown (sample)"
@@ -5903,7 +5978,8 @@ fn work(
                     direct_aligned,
                     is_bcpack = (job.request.options & BCPACK) != 0,
                     read_ms = read_us / 1000,
-                    decode_ms = decode_us / 1000,
+                    decode_ms = true_decode_us / 1000,
+                    stored_ms = stored_hit_us / 1000,
                     elapsed_ms = elapsed_us / 1000,
                     served = ?result.as_ref().ok(),
                     slow_n,
@@ -8283,6 +8359,20 @@ impl ZlibRamCache {
     }
 
     fn lookup_or_admit_at(&self, key: &ZlibKey, entry_len: usize, low_ram: bool) -> ZlibLookup {
+        self.lookup_or_admit_mode(key, entry_len, low_ram, false)
+    }
+
+    fn lookup_or_admit_from_store(&self, key: &ZlibKey, entry_len: usize) -> ZlibLookup {
+        self.lookup_or_admit_mode(key, entry_len, zlib_under_pressure(), true)
+    }
+
+    fn lookup_or_admit_mode(
+        &self,
+        key: &ZlibKey,
+        entry_len: usize,
+        low_ram: bool,
+        from_store: bool,
+    ) -> ZlibLookup {
         if self.shard_budget == 0 || low_ram {
             return ZlibLookup::Skip;
         }
@@ -8304,6 +8394,12 @@ impl ZlibRamCache {
             if entry_len > ZLIB_CACHE_MAX_ENTRY {
                 ZLIB_CACHE_LARGE_REPEAT_SEEN.fetch_add(1, Ordering::Relaxed);
             }
+            return ZlibLookup::Admit;
+        }
+        let calm_whale = self.ram_gib.is_some_and(|g| g >= 24)
+            && entry_len >= ZLIB_DIRECT_ADMIT_MIN_BYTES;
+        if (calm_whale || from_store) && self.accepts_at(entry_len, low_ram) {
+            ZLIB_RAM_DIRECT_ADMIT.fetch_add(1, Ordering::Relaxed);
             return ZlibLookup::Admit;
         }
         ways[pos] = tag;
@@ -9618,13 +9714,13 @@ mod queue_tests {
         assert!(!narrow.accepts_at(21 << 20, false));
 
         let k = ZlibKey::File(store::Key::from_seed(0xcc));
-        let before_repeat = ZLIB_CACHE_LARGE_REPEAT_SEEN.load(Ordering::Relaxed);
+        let before_direct = ZLIB_RAM_DIRECT_ADMIT.load(Ordering::Relaxed);
         let before_inserts = ZLIB_CACHE_LARGE_INSERTS.load(Ordering::Relaxed);
         let before_hits = ZLIB_CACHE_LARGE_HITS.load(Ordering::Relaxed);
 
-        assert!(matches!(cache.lookup_or_admit_at(&k, CHUNK, false), ZlibLookup::Skip));
+        // Calm >=24 GiB whale (>=8 MiB) admits on first sight to avoid double-decode.
         assert!(matches!(cache.lookup_or_admit_at(&k, CHUNK, false), ZlibLookup::Admit));
-        assert!(ZLIB_CACHE_LARGE_REPEAT_SEEN.load(Ordering::Relaxed) >= before_repeat + 1);
+        assert!(ZLIB_RAM_DIRECT_ADMIT.load(Ordering::Relaxed) >= before_direct + 1);
 
         let payload: Arc<[u8]> = Arc::from(vec![0x5au8; CHUNK]);
         cache.insert_at(k, payload, false);
@@ -12584,5 +12680,147 @@ mod queue_tests {
 
         let released = release_unbuf_scratch();
         assert!(released >= upgrade_len);
+    }
+
+    #[test]
+    fn zlib_ram_cache_direct_admit_calm_whale_and_store_hit_keeps_small_two_hit() {
+        let before_direct = ZLIB_RAM_DIRECT_ADMIT.load(Ordering::Relaxed);
+        let calm_24 = ZlibRamCache::new_for_host(512 << 20, Some(24), true);
+        let k_whale = ZlibKey::File(store::Key::from_seed(0xa1));
+        assert!(matches!(
+            calm_24.lookup_or_admit_mode(&k_whale, 8 << 20, false, false),
+            ZlibLookup::Admit
+        ));
+        assert!(ZLIB_RAM_DIRECT_ADMIT.load(Ordering::Relaxed) >= before_direct + 1);
+
+        // <8 MiB entries on calm >=24 GiB still require 2-hit admission.
+        let calm_32 = ZlibRamCache::new_for_host(512 << 20, Some(32), true);
+        let k_small = ZlibKey::File(store::Key::from_seed(0xa2));
+        assert!(matches!(
+            calm_32.lookup_or_admit_mode(&k_small, 7 << 20, false, false),
+            ZlibLookup::Skip
+        ));
+        assert!(matches!(
+            calm_32.lookup_or_admit_mode(&k_small, 7 << 20, false, false),
+            ZlibLookup::Admit
+        ));
+
+        // 16 GiB-class hosts keep 2-hit admission on non-store streams (even >=8 MiB)...
+        let mid_16 = ZlibRamCache::new_for_host(192 << 20, Some(16), true);
+        let k_mid_stream = ZlibKey::File(store::Key::from_seed(0xa3));
+        assert!(matches!(
+            mid_16.lookup_or_admit_mode(&k_mid_stream, 12 << 20, false, false),
+            ZlibLookup::Skip
+        ));
+        assert!(matches!(
+            mid_16.lookup_or_admit_mode(&k_mid_stream, 12 << 20, false, false),
+            ZlibLookup::Admit
+        ));
+
+        // ...but 1-hit admit when already served from the disk store (known hot asset).
+        let before_store_direct = ZLIB_RAM_DIRECT_ADMIT.load(Ordering::Relaxed);
+        let k_mid_store = ZlibKey::File(store::Key::from_seed(0xa4));
+        assert!(matches!(
+            mid_16.lookup_or_admit_mode(&k_mid_store, 4 << 20, false, true),
+            ZlibLookup::Admit
+        ));
+        assert!(ZLIB_RAM_DIRECT_ADMIT.load(Ordering::Relaxed) >= before_store_direct + 1);
+
+        // Low-RAM pressure blocks 1-hit admission even for calm >=24 GiB store hits.
+        let k_low = ZlibKey::File(store::Key::from_seed(0xa5));
+        assert!(matches!(
+            calm_32.lookup_or_admit_mode(&k_low, 12 << 20, true, true),
+            ZlibLookup::Skip
+        ));
+    }
+
+    #[test]
+    fn record_large_zlib_latency_splits_decoded_from_stored() {
+        const STORED_SENTINEL: u64 = 9_876_543_210;
+        const DECODED_SAMPLE: u64 = 42_000;
+        let dec_before = LARGE_ZLIB_DECODE_US_TOTAL.load(Ordering::Relaxed);
+        let stored_reqs_before = LARGE_ZLIB_STORED_REQS.load(Ordering::Relaxed);
+        let stored_us_before = LARGE_ZLIB_STORED_US_TOTAL.load(Ordering::Relaxed);
+        let read_before = LARGE_ZLIB_READ_US_TOTAL.load(Ordering::Relaxed);
+
+        let (d_us, s_us) = record_large_zlib_latency(&Ok(Served::Stored), STORED_SENTINEL, 500, true);
+        assert_eq!((d_us, s_us), (0, STORED_SENTINEL));
+        assert_eq!(LARGE_ZLIB_DECODE_US_TOTAL.load(Ordering::Relaxed), dec_before);
+        assert!(LARGE_ZLIB_DIRECT_DECODE_MAX_US.load(Ordering::Relaxed) < STORED_SENTINEL);
+        assert_eq!(LARGE_ZLIB_STORED_REQS.load(Ordering::Relaxed), stored_reqs_before + 1);
+        assert_eq!(
+            LARGE_ZLIB_STORED_US_TOTAL.load(Ordering::Relaxed),
+            stored_us_before + STORED_SENTINEL
+        );
+        assert!(LARGE_ZLIB_STORED_MAX_US.load(Ordering::Relaxed) >= STORED_SENTINEL);
+
+        let (d_us2, s_us2) = record_large_zlib_latency(&Ok(Served::Decoded), DECODED_SAMPLE, 700, true);
+        assert_eq!((d_us2, s_us2), (DECODED_SAMPLE, 0));
+        assert_eq!(
+            LARGE_ZLIB_DECODE_US_TOTAL.load(Ordering::Relaxed),
+            dec_before + DECODED_SAMPLE
+        );
+        assert!(LARGE_ZLIB_DIRECT_DECODE_MAX_US.load(Ordering::Relaxed) >= DECODED_SAMPLE);
+        assert!(LARGE_ZLIB_DIRECT_DECODE_MAX_US.load(Ordering::Relaxed) < STORED_SENTINEL);
+        assert_eq!(LARGE_ZLIB_READ_US_TOTAL.load(Ordering::Relaxed), read_before + 1_200);
+
+        let (d_us3, s_us3) = record_large_zlib_latency(&Err(INVALID_DATA), 999, 100, false);
+        assert_eq!((d_us3, s_us3), (0, 0));
+        assert_eq!(
+            LARGE_ZLIB_DECODE_US_TOTAL.load(Ordering::Relaxed),
+            dec_before + DECODED_SAMPLE
+        );
+        assert_eq!(
+            LARGE_ZLIB_STORED_US_TOTAL.load(Ordering::Relaxed),
+            stored_us_before + STORED_SENTINEL
+        );
+    }
+
+    #[test]
+    fn batch_scratch_release_idle_and_trim_return_aligned_to_shared_pool() {
+        let _cap_guard = LARGE_UNBUF_CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_cap = LARGE_UNBUF_CAP.swap(MID_UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
+        let prev_pool = shared_aligned_pool().config();
+        let prev_max_16m = shared_aligned_pool().max_16m_slots.load(Ordering::Acquire);
+        shared_aligned_pool().drain();
+        shared_aligned_pool().configure(SHARED_POOL_MAX_BYTES_MID, MID_UNBUFFERED_SCRATCH_CAP);
+
+        let mut bs = BatchScratch::new();
+        let b = bs.take_aligned(6 << 20, 4096).unwrap();
+        let b_ptr = b.as_ptr();
+        bs.give_aligned(b, 6 << 20);
+        assert_eq!(bs.aligned_bufs.len(), 1);
+        assert_eq!(shared_aligned_pool().total_bytes(), 0);
+
+        // `release_idle()` moves reusable `aligned_bufs` into `shared_aligned_pool()`.
+        assert_eq!(bs.release_idle(), 8 << 20);
+        assert!(!bs.holding());
+        assert_eq!(shared_aligned_pool().total_bytes(), 8 << 20);
+        let reused = shared_aligned_pool().take(6 << 20, 4096, 8 << 20).unwrap();
+        assert_eq!(reused.as_ptr(), b_ptr);
+
+        // `trim_at()` also returns trimmed reusable aligned buffers to `shared_aligned_pool()`.
+        bs.give_aligned(reused, 6 << 20);
+        let t0 = std::time::Instant::now();
+        let mut trimmed = 0usize;
+        for w in 0..4u32 {
+            trimmed += bs.trim_at(t0 + scratch::WINDOW * (w + 1));
+        }
+        assert_eq!(trimmed, 8 << 20);
+        assert!(bs.aligned_bufs.is_empty());
+        assert_eq!(shared_aligned_pool().total_bytes(), 8 << 20);
+
+        // Idle drain on `shared_aligned_pool()` still releases the pooled buffer cleanly.
+        let idle_base = std::time::Instant::now();
+        let drained = shared_aligned_pool().release_if_idle(
+            idle_base + scratch::IDLE + std::time::Duration::from_millis(1),
+            scratch::IDLE,
+        );
+        assert_eq!(drained, 8 << 20);
+        assert_eq!(shared_aligned_pool().total_bytes(), 0);
+
+        LARGE_UNBUF_CAP.store(prev_cap, Ordering::Relaxed);
+        shared_aligned_pool().drain();
+        shared_aligned_pool().configure_with_16m_cap(prev_pool.0, prev_pool.1, prev_max_16m);
     }
 }
