@@ -1276,6 +1276,56 @@ pub(crate) fn dxil_uses_srv(dxil: &[u8], space: u32, register: u32) -> bool {
     false
 }
 
+/// Returns whether a DXIL container's `PSV0` resource binding table declares the
+/// NVIDIA NVAPI `op98` extension UAV (`u127, space99`, `UAVStructuredWithCounter`,
+/// `kind == 9`, `dxil_kind == 12`; `S-19`, `84-victory-ma @ 5202b23f6`).
+pub(crate) fn dxil_uses_nvapi_op98(dxil: &[u8]) -> bool {
+    let Ok(container) = larp_shader::Container::parse(dxil) else {
+        return false;
+    };
+    let Some(psv) = container.part(larp_shader::FourCC::PSV0) else {
+        return false;
+    };
+    let u32_at = |at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(psv.data.get(at..at + 4)?.try_into().ok()?))
+    };
+    let Some(info_sz) = u32_at(0).map(|n| n as usize) else {
+        return false;
+    };
+    let Some(pos) = 4usize.checked_add(info_sz) else {
+        return false;
+    };
+    let Some(res_cnt) = u32_at(pos).map(|n| n as usize) else {
+        return false;
+    };
+    if res_cnt == 0 {
+        return false;
+    }
+    let Some(res_sz) = u32_at(pos + 4).map(|n| n as usize) else {
+        return false;
+    };
+    if res_sz < 24 {
+        return false;
+    }
+    let Some(table_start) = pos.checked_add(8) else {
+        return false;
+    };
+    for i in 0..res_cnt {
+        let Some(at) = i.checked_mul(res_sz).and_then(|off| table_start.checked_add(off)) else {
+            return false;
+        };
+        if u32_at(at) == Some(9)
+            && u32_at(at + 4) == Some(crate::nvapi::NVAPI_EXTN_SPACE)
+            && u32_at(at + 8).is_some_and(|lo| lo <= crate::nvapi::NVAPI_EXTN_REGISTER)
+            && u32_at(at + 12).is_some_and(|hi| crate::nvapi::NVAPI_EXTN_REGISTER <= hi)
+            && u32_at(at + 16) == Some(12)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Parses a DXBC `ISG1`/`OSG1` part into its signature elements.
 fn parse_dxbc_sig(part: &[u8]) -> Option<Vec<DxbcSigElem<'_>>> {
     let u32_at = |at: usize| -> Option<u32> {
@@ -1433,6 +1483,11 @@ pub(crate) struct Stage {
     /// Read by the `draw.rs` coordinator bind hook via `self.sent.set_srv`.
     #[allow(dead_code)]
     pub(crate) sampler_data_srv: Option<u32>,
+    /// Root descriptor table parameter for NVIDIA NVAPI `op98` extension UAV
+    /// (`u127, space99`, compute-only bespoke root signatures; `S-19`).
+    /// Read by the `draw.rs` integrator bind hook using `crate::nvapi::null_extn_view`.
+    #[allow(dead_code)]
+    pub(crate) nvapi_extn_param: Option<u32>,
 }
 
 /// What a bind of a stage reads of its program alone, laid out once when
@@ -3598,7 +3653,17 @@ impl HostPipeline {
                 } else {
                     None
                 };
-                stage_bindings.push((user_data, layer_constants, layer_constants_cbv, root_cbvs, root_srvs, root_uavs, sampler_data_srv));
+                let nvapi_extn_param =
+                    if compute.is_some() && dxil_uses_nvapi_op98(&translated.dxil()) {
+                        debug_assert!(
+                            !root_params_have_nvapi_collision(&param_keys),
+                            "NVAPI op98 slot u127, space99 collides with an existing root parameter"
+                        );
+                        Some(push_nvapi_extn_table(&mut params, &mut ranges, &mut param_keys, visibility))
+                    } else {
+                        None
+                    };
+                stage_bindings.push((user_data, layer_constants, layer_constants_cbv, root_cbvs, root_srvs, root_uavs, sampler_data_srv, nvapi_extn_param));
             }
             if combined_global_samplers != 0 {
                 let mut gmask = combined_global_samplers;
@@ -3772,7 +3837,7 @@ impl HostPipeline {
                 .map(
                     |(
                         (stage_idx, &(shader, _, quad, unpacked)),
-                        (user_data, layer_constants, layer_constants_cbv, root_cbvs, mut root_srvs, root_uavs, sampler_data_srv),
+                        (user_data, layer_constants, layer_constants_cbv, root_cbvs, mut root_srvs, root_uavs, sampler_data_srv, nvapi_extn_param),
                     )| {
                         let stage_lean = lean.of(stage_idx);
                         let translated =
@@ -3829,6 +3894,7 @@ impl HostPipeline {
                             plan: translated.plan(),
                             fixed_list,
                             sampler_data_srv,
+                            nvapi_extn_param,
                         }
                     },
                 )
@@ -3900,6 +3966,7 @@ impl HostPipeline {
                 && uses_heap_structures(&cs_stage.0.hash, cs_tr.replaced, &cs_tr.host.root_srvs);
             let omm_flag_raw = crate::rt::omm::pipeline_flag();
             let wants_omm = omm_flag_raw != 0 && (cs_tr.plan().structures || cs_heap_structures);
+            let uses_nvapi_extn = stage_bindings.first().is_some_and(|b| b.7.is_some());
             let make_compute = |flags: D3D12_PIPELINE_STATE_FLAGS, tag: &str| {
                 let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     // SAFETY: a borrowed pointer the description never releases.
@@ -3915,6 +3982,20 @@ impl HostPipeline {
                 // Before the host compiles it: a crash in the driver's compiler
                 // leaves this line without the "made" line after it.
                 tracing::trace!(?shaders, "host pipeline: creating");
+                let _nvapi_guard = if uses_nvapi_extn {
+                    match crate::nvapi::enter_extn_slot_space(
+                        &host.device,
+                        crate::nvapi::NVAPI_EXTN_REGISTER,
+                        crate::nvapi::NVAPI_EXTN_SPACE,
+                    ) {
+                        Ok(guard) => Some(guard),
+                        Err(e) => {
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    None
+                };
                 compute_pipeline(&host.device, &desc, &name, has_any_static_samplers, cache)
             };
             let mut made = if wants_omm {
@@ -4430,6 +4511,7 @@ impl HostPipeline {
                                 plan: translated.plan(),
                                 fixed_list: None,
                                 sampler_data_srv: None,
+                                nvapi_extn_param: None,
                             })
                         };
 
@@ -6299,6 +6381,7 @@ type StageBindingTuple = (
     Vec<(u8, u32)>,
     Vec<(u8, u32)>,
     Option<u32>,
+    Option<u32>,
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6456,7 +6539,9 @@ fn try_global_root_signature<'a>(
             return None;
         }
         let tr = translation(shader, quad, fallback, stage_lean, unpacked)?;
-        if dxil_uses_srv(&tr.dxil(), SAMPLER_DATA_SPACE, u32::from(SAMPLER_DATA_SLOT)) {
+        if dxil_uses_srv(&tr.dxil(), SAMPLER_DATA_SPACE, u32::from(SAMPLER_DATA_SLOT))
+            || (compute && dxil_uses_nvapi_op98(&tr.dxil()))
+        {
             return None;
         }
         let t = &tr.host;
@@ -6517,7 +6602,7 @@ fn try_global_root_signature<'a>(
                 root_uavs.push((slot, param));
             }
             let user_data = (dwords > 0).then_some((14, dwords));
-            bindings.push((user_data, None, None, root_cbvs, root_srvs, root_uavs, None));
+            bindings.push((user_data, None, None, root_cbvs, root_srvs, root_uavs, None, None));
         } else if use_global_gfx {
             if !t.root_uavs.is_empty() {
                 return None;
@@ -6571,7 +6656,7 @@ fn try_global_root_signature<'a>(
                 root_srvs.push((slot, param));
             }
             let user_data = (dwords > 0).then_some((if is_primary { 6 } else { 7 }, dwords));
-            bindings.push((user_data, None, None, root_cbvs, root_srvs, Vec::new(), None));
+            bindings.push((user_data, None, None, root_cbvs, root_srvs, Vec::new(), None, None));
         } else {
             if !t.root_uavs.is_empty() || !t.root_cbvs.is_empty() {
                 return None;
@@ -6609,7 +6694,7 @@ fn try_global_root_signature<'a>(
                 root_srvs.push((slot, param));
             }
             let user_data = (dwords > 0).then_some((if is_primary { 7 } else { 8 }, dwords));
-            bindings.push((user_data, None, None, Vec::new(), root_srvs, Vec::new(), None));
+            bindings.push((user_data, None, None, Vec::new(), root_srvs, Vec::new(), None, None));
         }
     }
 
@@ -6959,6 +7044,78 @@ fn push_sampler_data_srv(
                 ShaderRegister: u32::from(SAMPLER_DATA_SLOT),
                 RegisterSpace: SAMPLER_DATA_SPACE,
                 Flags: flags,
+            },
+        },
+        ShaderVisibility: visibility,
+    });
+    param
+}
+
+fn root_params_have_nvapi_collision(param_keys: &[RootParamKey]) -> bool {
+    let reg = crate::nvapi::NVAPI_EXTN_REGISTER;
+    let space = crate::nvapi::NVAPI_EXTN_SPACE;
+    param_keys.iter().any(|k| match *k {
+        RootParamKey::Descriptor {
+            param_type,
+            shader_register,
+            register_space,
+            ..
+        } => {
+            param_type == D3D12_ROOT_PARAMETER_TYPE_UAV.0
+                && register_space == space
+                && shader_register == reg
+        }
+        RootParamKey::Table {
+            range_type,
+            num_descriptors,
+            base_register,
+            register_space,
+            ..
+        } => {
+            if range_type != D3D12_DESCRIPTOR_RANGE_TYPE_UAV.0 || register_space != space {
+                return false;
+            }
+            if num_descriptors == u32::MAX {
+                return reg >= base_register;
+            }
+            reg >= base_register && (reg - base_register) < num_descriptors
+        }
+        RootParamKey::Constants { .. } => false,
+    })
+}
+
+fn push_nvapi_extn_table(
+    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
+    ranges: &mut Vec<Box<D3D12_DESCRIPTOR_RANGE1>>,
+    param_keys: &mut Vec<RootParamKey>,
+    visibility: D3D12_SHADER_VISIBILITY,
+) -> u32 {
+    let param = params.len() as u32;
+    let range_flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+    ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        NumDescriptors: 1,
+        BaseShaderRegister: crate::nvapi::NVAPI_EXTN_REGISTER,
+        RegisterSpace: crate::nvapi::NVAPI_EXTN_SPACE,
+        Flags: range_flags,
+        OffsetInDescriptorsFromTableStart: 0,
+    }));
+    let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().expect("pushed NVAPI range");
+    param_keys.push(RootParamKey::Table {
+        range_type: D3D12_DESCRIPTOR_RANGE_TYPE_UAV.0,
+        num_descriptors: 1,
+        base_register: crate::nvapi::NVAPI_EXTN_REGISTER,
+        register_space: crate::nvapi::NVAPI_EXTN_SPACE,
+        flags: range_flags.0,
+        offset: 0,
+        visibility: visibility.0,
+    });
+    params.push(D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                NumDescriptorRanges: 1,
+                pDescriptorRanges: range,
             },
         },
         ShaderVisibility: visibility,
@@ -9228,5 +9385,72 @@ mod graphics_state_tests {
             scale_packed_dispatch(Some(p2), [200_000, 1, 1], 65_535, 65_535),
             ([200_000, 1, 1], PACKED_ONE)
         );
+    }
+
+    #[test]
+    fn s19_dxil_uses_nvapi_op98_and_u127_space99_root_budget() {
+        let dxbc_with_psv0 = |bindings: &[(u32, u32, u32, u32, u32)]| -> Vec<u8> {
+            let mut psv = Vec::new();
+            psv.extend_from_slice(&48u32.to_le_bytes());
+            psv.extend_from_slice(&[0u8; 48]);
+            psv.extend_from_slice(&(bindings.len() as u32).to_le_bytes());
+            if !bindings.is_empty() {
+                psv.extend_from_slice(&24u32.to_le_bytes());
+                for &(kind, space, lo, hi, dxil_kind) in bindings {
+                    for w in [kind, space, lo, hi, dxil_kind, 0] {
+                        psv.extend_from_slice(&w.to_le_bytes());
+                    }
+                }
+            }
+            let part_offset = 0x20u32 + 4;
+            let total = part_offset + 8 + psv.len() as u32;
+            let mut out = Vec::with_capacity(total as usize);
+            out.extend_from_slice(b"DXBC");
+            out.extend_from_slice(&[0u8; 16]);
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&total.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&part_offset.to_le_bytes());
+            out.extend_from_slice(b"PSV0");
+            out.extend_from_slice(&(psv.len() as u32).to_le_bytes());
+            out.extend_from_slice(&psv);
+            out
+        };
+
+        let nvapi_ok = dxbc_with_psv0(&[(
+            9,
+            crate::nvapi::NVAPI_EXTN_SPACE,
+            crate::nvapi::NVAPI_EXTN_REGISTER,
+            crate::nvapi::NVAPI_EXTN_REGISTER,
+            12,
+        )]);
+        let wrong_space = dxbc_with_psv0(&[(9, ROOT_CBV_SPACE, 127, 127, 12)]);
+        let wrong_kind = dxbc_with_psv0(&[(7, crate::nvapi::NVAPI_EXTN_SPACE, 127, 127, 11)]);
+        let wrong_reg = dxbc_with_psv0(&[(9, crate::nvapi::NVAPI_EXTN_SPACE, 126, 126, 12)]);
+        assert!(dxil_uses_nvapi_op98(&nvapi_ok));
+        assert!(!dxil_uses_nvapi_op98(&wrong_space));
+        assert!(!dxil_uses_nvapi_op98(&wrong_kind));
+        assert!(!dxil_uses_nvapi_op98(&wrong_reg));
+        assert!(!dxil_uses_nvapi_op98(&[]));
+
+        let mut params = Vec::new();
+        let mut ranges = Vec::new();
+        let mut keys = Vec::new();
+        let _ = push_sampler_data_srv(&mut params, &mut keys, D3D12_SHADER_VISIBILITY_ALL);
+        assert!(!root_params_have_nvapi_collision(&keys));
+        let idx = push_nvapi_extn_table(&mut params, &mut ranges, &mut keys, D3D12_SHADER_VISIBILITY_ALL);
+        assert_eq!(idx, 1);
+        assert_eq!(root_cost(&params), (3, 3)); // 2 DW root SRV + 1 DW descriptor table
+        assert!(root_params_have_nvapi_collision(&keys));
+        assert!(matches!(
+            keys[1],
+            RootParamKey::Table {
+                num_descriptors: 1,
+                base_register: 127,
+                register_space: 99,
+                ..
+            }
+        ));
     }
 }

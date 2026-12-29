@@ -376,6 +376,63 @@ const RAY_QUERY_CANDIDATE_CAP: u32 = 4095;
 /// (title corner order 0x09: first corner at element 3, second at 0, third at 6).
 const CORNERS: [usize; 3] = [1, 0, 2];
 
+/// NVIDIA NVAPI shader-extension opcode for `NvGetRayQueryCommittedTriangleObjectPosition`
+/// (`S-19`, `84-victory-ma @ 5202b23f6`, `GPL-3.0-or-later`).
+#[allow(dead_code)]
+const NVAPI_OP98_OPCODE: u32 = 98;
+
+/// Reorders nine vertex floats from BLAS order `[v0.xyz, v1.xyz, v2.xyz]` into
+/// [`CORNERS`] order `[v1.xyz, v0.xyz, v2.xyz]`.
+#[allow(dead_code)]
+#[inline]
+fn reorder_corners_102<T: Copy>(positions: [T; 9]) -> [T; 9] {
+    std::array::from_fn(|i| positions[CORNERS[i / 3] * 3 + (i % 3)])
+}
+
+/// Emits pure-Rust DXIL IR for NVIDIA NVAPI `op98`
+/// (`NvGetRayQueryCommittedTriangleObjectPosition`): increments the extension counter
+/// once to claim the message slot, writes opcode `98` at offset `0` and `RayFlags`
+/// (op `195`) at offset `76` with the unmodified counter token as index, then reads
+/// nine successive counter increments as object-space float bits reordered into
+/// [`CORNERS`] = `[1, 0, 2]` order.
+///
+/// Integrator wire-up (`S-19`): once `shader.rs` exposes `nvapi_handles()` (with
+/// `u127, space99` `RWStructuredBuffer<NvMagic>` metadata and unclamped `dx_op` store),
+/// pass `s.nvapi_handles()` here from `rayquery.rs:855,2462` when `sites::nvapi_op98()`.
+#[allow(dead_code)]
+fn nvapi_op98_triangle_positions(
+    s: &mut crate::emit::shader::Shader,
+    block: usize,
+    rq: V,
+    [counter, stores]: [V; 2],
+) -> [V; 9] {
+    let inc = s.m.i8(1);
+    let flags = s.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, s.t.i32, 195, &[rq]);
+    let index = s.op(block, "bufferUpdateCounter", Attr::NoUnwind, s.t.i32, 70, &[counter, inc]);
+    let undef = s.m.undef(s.t.i32);
+    let mask = s.m.i8(1);
+    let align = s.m.i32(4);
+    let opcode = s.m.i32(NVAPI_OP98_OPCODE);
+    for (offset, value) in [(0, opcode), (76, flags)] {
+        let offset = s.m.i32(offset);
+        // NOTE: `shader.rs` integrator wire-up should route this store through unclamped
+        // `dx_op` so `LARP_BUFFER_BOUND_CLAMP=1` never alters the counter token.
+        s.op(
+            block,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[stores, index, offset, value, undef, undef, undef, mask, align],
+        );
+    }
+    let positions: [V; 9] = std::array::from_fn(|_| {
+        let bits = s.op(block, "bufferUpdateCounter", Attr::NoUnwind, s.t.i32, 70, &[counter, inc]);
+        s.m.cast(block, Cast::Bitcast, bits, s.t.f32)
+    });
+    reorder_corners_102(positions)
+}
+
 fn ray_flags(flags: u32, skip_procedural: bool) -> u32 {
     if skip_procedural {
         flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES
@@ -4329,5 +4386,52 @@ mod tests {
         assert!(use_indirection_table(true, false, 770_622));
         assert!(!use_indirection_table(false, false, 770_622));
         assert!(!use_indirection_table(false, true, 770_622));
+    }
+
+    #[test]
+    fn s19_nvapi_op98_corner_reorder_and_pure_dxil_ir() {
+        let raw = [10, 11, 12, 20, 21, 22, 30, 31, 32];
+        assert_eq!(reorder_corners_102(raw), [20, 21, 22, 10, 11, 12, 30, 31, 32]);
+
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let rq_flags = s.m.i32(1);
+        let rq = s.op(entry, "allocateRayQuery", Attr::NoUnwind, s.t.i32, 178, &[rq_flags]);
+        let counter = s.root_uav_handle(0);
+        let stores = s.root_uav_handle(1);
+        let corners = nvapi_op98_triangle_positions(&mut s, entry, rq, [counter, stores]);
+        s.m.terminate(entry, Term::Ret);
+        assert!(s.m.verify().is_ok(), "{:?}", s.m.verify());
+
+        let mut counter_ops = 0usize;
+        let mut store_offsets = Vec::new();
+        let mut saw_ray_flags_195 = false;
+        for inst in s.m.insts() {
+            if let crate::emit::bitcode::Op::Call(f, args) = &inst.op {
+                let name = &s.m.funcs()[*f as usize].name;
+                let opcode = args.first().and_then(|&v| s.m.int_value(v));
+                if name.starts_with("dx.op.bufferUpdateCounter") && opcode == Some(70) {
+                    counter_ops += 1;
+                } else if name.starts_with("dx.op.rayQuery_StateScalar") && opcode == Some(195) {
+                    saw_ray_flags_195 = true;
+                } else if name.starts_with("dx.op.rawBufferStore") && opcode == Some(140) {
+                    let off = args.get(3).and_then(|&v| s.m.int_value(v));
+                    let val = args.get(4).and_then(|&v| s.m.int_value(v));
+                    store_offsets.push((off, val));
+                }
+            }
+        }
+        assert!(saw_ray_flags_195, "op98 must query RayFlags (DXIL op 195)");
+        assert_eq!(counter_ops, 10, "op98 must emit 1 slot + 9 vertex counter increments");
+        assert_eq!(store_offsets, vec![(Some(0), Some(98)), (Some(76), None)]);
+
+        // Returned order must be [1, 0, 2]: first corner is vertex index 1 (counter increment #4, #5, #6).
+        let ir = s.m.print_ir();
+        assert!(!ir.contains("isfinite"), "op98 must not emit isfinite:\n{ir}");
+        assert!(!ir.contains("fcmp"), "op98 must not emit fcmp:\n{ir}");
+        let mut seen_ids = corners.to_vec();
+        seen_ids.sort_by_key(|v| format!("{v:?}"));
+        seen_ids.dedup();
+        assert_eq!(seen_ids.len(), 9, "expected 9 distinct corner float values");
     }
 }

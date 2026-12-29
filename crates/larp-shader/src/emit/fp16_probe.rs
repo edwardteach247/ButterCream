@@ -285,9 +285,55 @@ fn raw_load_i32(s: &mut Shader, b: usize, handle: V, byte_off: V, mask: u8) -> V
     )
 }
 
+/// Whether AMD lowering avoids raw DXIL `fptrunc` and uses carry-free RNE narrowing
+/// (`lower.rs::f16_bits_carry_free_rne`) for `v_cvt_f16_f32` and all non-RTZ narrows (`BNT-081`).
+fn use_carry_free_narrow_for(host_amd: bool, carry_free: bool, shader_opt_bits: u32) -> bool {
+    host_amd && carry_free && (shader_opt_bits & super::OPT_F16_RNE != 0)
+}
+
+fn use_carry_free_narrow() -> bool {
+    use_carry_free_narrow_for(super::host_amd(), super::f16_carry_free(), super::shader_opt())
+}
+
+/// Mirrors `lower.rs::f16_bits_carry_free_rne` instruction-for-instruction so AMD RDNA
+/// probes the exact RNE narrowing path emitted in lowered shaders instead of raw DXIL
+/// `fptrunc` (which rounds toward zero on RDNA, `BNT-017` / `BNT-081`).
+fn emit_carry_free_rne(s: &mut Shader, b: usize, f: V) -> V {
+    let (i32t, f32t, i16t, f16t) = (s.t.i32, s.t.f32, s.m.int(16), s.m.half());
+    let bits = s.m.cast(b, Cast::Bitcast, f, i32t);
+    let sign_mask = s.m.i32(0x8000_0000);
+    let sign = s.m.bin(b, Bin::And, bits, sign_mask);
+    let abs_mask = s.m.i32(0x7FFF_FFFF);
+    let a = s.m.bin(b, Bin::And, bits, abs_mask);
+    let exp_mask = s.m.i32(0x7F80_0000);
+    let e = s.m.bin(b, Bin::And, bits, exp_mask);
+    let (lo, hi) = (s.m.i32(113 << 23), s.m.i32(142 << 23));
+    let e = s.op(b, "binary.i32", Attr::ReadNone, i32t, 39, &[e, lo]);
+    let e = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[e, hi]);
+    let step = s.m.i32(13 << 23);
+    let cb = s.m.bin(b, Bin::Add, e, step);
+    let cf = s.m.cast(b, Cast::Bitcast, cb, f32t);
+    let af = s.m.cast(b, Cast::Bitcast, a, f32t);
+    let sum = s.m.bin(b, Bin::Add, af, cf);
+    let r = s.m.bin(b, Bin::Sub, sum, cf);
+    s.m.keep_strict(sum);
+    s.m.keep_strict(r);
+    let r = s.m.cast(b, Cast::Bitcast, r, i32t);
+    let big = s.m.i32(0x477F_F000);
+    let over = s.m.cmp(b, pred::IUGE, a, big);
+    let inf = s.m.i32(0x7F80_0000);
+    let at_least_inf = s.op(b, "binary.i32", Attr::ReadNone, i32t, 39, &[a, inf]);
+    let x = s.m.select(b, over, at_least_inf, r);
+    let x = s.m.bin(b, Bin::Or, x, sign);
+    let x = s.m.cast(b, Cast::Bitcast, x, f32t);
+    let low16 = s.op(b, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x]);
+    let h16 = s.m.cast(b, Cast::Trunc, low16, i16t);
+    s.m.cast(b, Cast::Bitcast, h16, f16t)
+}
+
 /// The compute shader: thread `i` does every operation on record `i`. The values come from
 /// memory, so that the GPU does the work and not the driver's compiler.
-fn shader() -> Vec<u8> {
+fn build_shader(use_carry_free: bool) -> Shader {
     let mut s = Shader::new(false);
     s.threads = Some([GROUP, 1, 1]);
     s.flags |= flags::NATIVE_16BIT;
@@ -310,7 +356,11 @@ fn shader() -> Vec<u8> {
         s.op(e, name, Attr::ReadNone, f16t, op, args)
     };
 
-    let narrowed = s.m.cast(e, Cast::FpTrunc, x, f16t);
+    let narrowed = if use_carry_free {
+        emit_carry_free_rne(&mut s, e, x)
+    } else {
+        s.m.cast(e, Cast::FpTrunc, x, f16t)
+    };
     let fused = call(&mut s, "tertiary.f16", 46, &[a, b, c]);
     let sum = s.m.bin(e, Bin::Add, a, b);
     let difference = s.m.bin(e, Bin::Sub, a, b);
@@ -368,7 +418,11 @@ fn shader() -> Vec<u8> {
         s.op(e, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
     }
     s.m.terminate(e, Term::Ret);
-    s.finish()
+    s
+}
+
+fn shader() -> Vec<u8> {
+    build_shader(use_carry_free_narrow()).finish()
 }
 
 /// Whether native 16-bit float operations on `device`, which must report them, give the
@@ -877,5 +931,70 @@ pub(super) mod tests {
         assert_eq!(expected(&[0x7fc0_0000, 0x7e00, 0x3c00, 0x4000])[6][0], Some(0x0000));
         assert_eq!(expected(&[0, 0xBC00, 0, 0])[6][0], Some(0x0000)); // -1.0 -> 0.0
         assert_eq!(expected(&[0, 0x4000, 0, 0])[6][0], Some(0x3C00)); //  2.0 -> 1.0
+    }
+
+    #[test]
+    fn bnt081_carry_free_narrow_mode_gate() {
+        let rne = super::super::OPT_F16_RNE;
+        assert!(use_carry_free_narrow_for(true, true, rne));
+        assert!(!use_carry_free_narrow_for(false, true, rne));
+        assert!(!use_carry_free_narrow_for(true, false, rne));
+        assert!(!use_carry_free_narrow_for(true, true, 0));
+    }
+
+    #[test]
+    fn bnt081_carry_free_probe_shader_replaces_raw_fptrunc() {
+        let has_fptrunc = |s: &Shader| {
+            s.m.insts()
+                .iter()
+                .any(|inst| matches!(inst.op, crate::emit::bitcode::Op::Cast(Cast::FpTrunc, _)))
+        };
+        let has_legacy_f32_to_f16 = |s: &Shader| {
+            s.m.insts().iter().any(|inst| {
+                matches!(
+                    &inst.op,
+                    crate::emit::bitcode::Op::Call(f, args)
+                        if s.m.funcs()[*f as usize].name.starts_with("dx.op.legacyF32ToF16")
+                            && args.first().and_then(|&v| s.m.int_value(v)) == Some(130)
+                )
+            })
+        };
+
+        let raw = build_shader(false);
+        assert!(has_fptrunc(&raw));
+        assert!(!has_legacy_f32_to_f16(&raw));
+        assert!(raw.m.verify().is_ok(), "{:?}", raw.m.verify());
+        assert!(crate::Container::parse(&raw.finish()).is_ok());
+
+        let cf = build_shader(true);
+        assert!(!has_fptrunc(&cf), "AMD carry-free probe must not emit raw fptrunc");
+        assert!(has_legacy_f32_to_f16(&cf), "AMD carry-free probe must emit legacyF32ToF16");
+        assert!(cf.m.verify().is_ok(), "{:?}", cf.m.verify());
+        let cf_dxil = cf.finish();
+        assert!(crate::Container::parse(&cf_dxil).is_ok());
+    }
+
+    #[test]
+    fn bnt081_carry_free_rne_oracle_matches_narrowed_on_all_cases() {
+        let carry_free_rne_cpu = |x: u32| -> u16 {
+            let sign = x & 0x8000_0000;
+            let a = x & 0x7FFF_FFFF;
+            let e = (x & 0x7F80_0000).clamp(113 << 23, 142 << 23);
+            let cf = f32::from_bits(e.wrapping_add(13 << 23));
+            let af = f32::from_bits(a);
+            let r = ((af + cf) - cf).to_bits();
+            let packed = if a >= 0x477F_F000 { a.max(0x7F80_0000) } else { r } | sign;
+            half_bits(packed, true) as u16
+        };
+        for r in CASES {
+            let x = r[0];
+            let got = carry_free_rne_cpu(x);
+            let want = narrowed(x);
+            assert!(
+                got == want || (is_nan(got) && is_nan(want)),
+                "x={x:#010x}: carry_free={got:#06x}, narrowed={want:#06x}"
+            );
+        }
+        assert_eq!(carry_free_rne_cpu(0x3F80_3000), 0x3C02);
     }
 }
