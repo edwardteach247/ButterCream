@@ -2,11 +2,16 @@
 //! (`Q-2.2`, adapted from `72-kittygasm-mogasmic e1b4195f2`, GPL-3.0-or-later).
 //!
 //! Tracks active pipeline compiles on background workers / title threads. Any
-//! single compile running past [`RUNAWAY_HOLD`] (30 s) or growing process
-//! private commit by >= [`RUNAWAY_COMMIT_GROWTH`] (2 GiB) is flagged as a
-//! runaway compile hold so speculative warmup backs off immediately. Two
-//! strikes across runs persist the pipeline key into `warm-bad.txt` (under the
-//! shader cache directory) so warm startup stops hanging/OOMing on it.
+//! single compile running past [`RUNAWAY_HOLD`] (30 s), or growing process
+//! private commit by >= [`RUNAWAY_COMMIT_GROWTH`] (2 GiB) while it is the only
+//! active compile, records at most one strike against that pipeline key and
+//! raises [`HOLD_ACTIVE`] so speculative warmup backs off immediately. When
+//! multiple compiles run concurrently, process-wide commit growth is not
+//! attributed to individual shaders (preventing 18-worker boot allocations from
+//! quarantining innocent pipelines); instead, a higher shared threshold
+//! (`min(2 GiB * N, 6 GiB)`) raises [`HOLD_ACTIVE`] without striking any key.
+//! Two strikes across distinct compiles persist the key into `warm-bad.txt`
+//! (under the shader cache directory) so warm startup stops hanging/OOMing on it.
 //!
 //! Coordinator stitch hooks in `pipeline/make.rs`:
 //! - Call `let _g = crate::pipeline::host::runaway::begin(key, about);` around `CreateGraphicsPipelineState`/`CreateComputePipelineState`.
@@ -21,9 +26,13 @@ use std::time::{Duration, Instant};
 
 /// Compile wall-time threshold triggering a runaway hold (30 s).
 pub(crate) const RUNAWAY_HOLD: Duration = Duration::from_secs(30);
-/// Per-compile private commit growth threshold triggering a runaway hold (2 GiB).
+/// Per-compile private commit growth threshold when running solo (2 GiB).
 pub(crate) const RUNAWAY_COMMIT_GROWTH: u64 = 2 << 30;
-/// Strikes required before persisting a key to `warm-bad.txt`.
+/// Cap on shared process-wide commit growth threshold when multiple compiles overlap (6 GiB).
+/// Prevents 16–18 concurrent cold workers (~180–330 MiB each) from tripping false holds
+/// while still backing off speculative warmup on a genuine multi-worker memory spike.
+pub(crate) const RUNAWAY_MULTI_COMMIT_HOLD: u64 = 6 << 30;
+/// Strikes (across distinct compiles) required before persisting a key to `warm-bad.txt`.
 pub(crate) const BAD_STRIKE_LIMIT: u32 = 2;
 
 struct Running {
@@ -33,6 +42,8 @@ struct Running {
     key: String,
     about: String,
     flagged: bool,
+    strike_recorded: bool,
+    hold_logged: bool,
 }
 
 #[derive(Default)]
@@ -74,6 +85,8 @@ pub(crate) fn begin(key: String, about: String, start_private: u64) -> Compiling
         key,
         about,
         flagged: false,
+        strike_recorded: false,
+        hold_logged: false,
     });
     Compiling { id }
 }
@@ -97,28 +110,63 @@ pub(crate) fn hold_active() -> bool {
     HOLD_ACTIVE.load(Ordering::Acquire)
 }
 
+/// Returns the process-wide commit-growth threshold for `concurrent` overlapping compiles.
+#[inline]
+pub(crate) fn commit_hold_threshold(concurrent: usize) -> u64 {
+    let n = concurrent.max(1) as u64;
+    RUNAWAY_COMMIT_GROWTH
+        .saturating_mul(n)
+        .min(RUNAWAY_MULTI_COMMIT_HOLD)
+}
+
 /// Evaluates a single compile against the runaway wall-time and commit-growth thresholds.
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 pub(crate) fn is_runaway(elapsed: Duration, start_private: u64, now_private: u64) -> bool {
     elapsed >= RUNAWAY_HOLD || now_private.saturating_sub(start_private) >= RUNAWAY_COMMIT_GROWTH
 }
 
 /// Checks all active compiles and records strikes / persists newly quarantined keys.
-/// Returns the keys that newly reached [`BAD_STRIKE_LIMIT`] during this check.
+///
+/// Each active compile can emit **at most one** strike (on the first poll that
+/// attributes a runaway wall-time or solo commit spike to it) so repeated polls
+/// during a single slow compile never trip the 2-strike cross-run quarantine.
+/// When multiple compiles overlap (`concurrent > 1`), process-wide commit growth
+/// only raises [`HOLD_ACTIVE`] above [`commit_hold_threshold`] without attributing
+/// strikes to innocent concurrent shaders.
 pub(crate) fn check_active(now: Instant, now_private: u64) -> Vec<String> {
     let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
-    let mut flagged = Vec::new();
+    let concurrent = s.running.len().max(1);
+    let multi_commit_thresh = commit_hold_threshold(concurrent);
+    let mut to_strike = Vec::new();
+    let mut unattributed_holds = Vec::new();
     let mut any_hold = false;
     for r in &mut s.running {
         let elapsed = now.saturating_duration_since(r.began);
-        if is_runaway(elapsed, r.start_private, now_private) {
+        let growth = now_private.saturating_sub(r.start_private);
+        let time_runaway = elapsed >= RUNAWAY_HOLD;
+        let solo_commit_runaway = concurrent == 1 && growth >= RUNAWAY_COMMIT_GROWTH;
+        let shared_commit_spike = concurrent > 1 && growth >= multi_commit_thresh;
+
+        if time_runaway || solo_commit_runaway {
             r.flagged = true;
             any_hold = true;
-            flagged.push((r.key.clone(), r.about.clone(), elapsed, now_private.saturating_sub(r.start_private)));
+            if !r.strike_recorded {
+                r.strike_recorded = true;
+                r.hold_logged = true;
+                to_strike.push((r.key.clone(), r.about.clone(), elapsed, growth));
+            }
+        } else if shared_commit_spike {
+            r.flagged = true;
+            any_hold = true;
+            if !r.hold_logged {
+                r.hold_logged = true;
+                unattributed_holds.push((r.key.clone(), r.about.clone(), elapsed, growth));
+            }
         }
     }
     let mut newly_bad = Vec::new();
-    for (key, about, elapsed, growth) in flagged {
+    for (key, about, elapsed, growth) in to_strike {
         let count = s.strikes.entry(key.clone()).or_insert(0);
         *count = count.saturating_add(1);
         let strikes = *count;
@@ -133,8 +181,20 @@ pub(crate) fn check_active(now: Instant, now_private: u64) -> Vec<String> {
             about = %about,
             elapsed_ms = elapsed.as_millis() as u64,
             commit_growth_mb = growth >> 20,
+            concurrent,
             strikes,
-            "pipeline runaway compile hold (>30 s or +2 GiB commit)"
+            "pipeline runaway compile hold (>30 s or solo +2 GiB commit)"
+        );
+    }
+    for (key, about, elapsed, growth) in unattributed_holds {
+        tracing::warn!(
+            pipeline = %key,
+            about = %about,
+            elapsed_ms = elapsed.as_millis() as u64,
+            commit_growth_mb = growth >> 20,
+            concurrent,
+            attributed = false,
+            "pipeline shared commit spike hold (no strike; multiple compiles overlapping)"
         );
     }
     HOLD_ACTIVE.store(any_hold, Ordering::Release);
@@ -236,26 +296,65 @@ mod tests {
     fn abandon_clears_parked_hold_and_newly_bad_fires_once() {
         let key = "parked_guard_test_pso";
         // Simulate a thread parked inside `LARP_COMPILER_GUARD` whose `Compiling::drop` never runs.
-        let guard = begin(key.to_owned(), "compute test".to_owned(), 100);
-        std::mem::forget(guard);
+        let guard1 = begin(key.to_owned(), "compute test".to_owned(), 100);
+        std::mem::forget(guard1);
 
         let now = Instant::now() + RUNAWAY_HOLD;
-        // Strike 1 flags the hold but does not persist yet.
+        // Repeated polls of the SAME compile emit at most 1 strike (never quarantine on Run 1).
         assert!(check_active(now, 100).is_empty());
         assert!(hold_active());
         assert!(!should_skip_warm(key));
-
-        // Strike 2 emits `newly_bad` once and quarantines the key.
-        assert_eq!(check_active(now, 100), vec![key.to_owned()]);
-        assert!(should_skip_warm(key));
-
-        // Strike 3 keeps hold active while parked, without re-emitting `newly_bad`.
-        assert!(check_active(now, 100).is_empty());
+        assert!(check_active(now + Duration::from_secs(2), 100).is_empty());
         assert!(hold_active());
+        assert!(!should_skip_warm(key));
 
-        // `lost()` calls `abandon(key)` -> clears leaked entry & `HOLD_ACTIVE` immediately.
+        // `abandon(key)` clears leaked entry & `HOLD_ACTIVE` immediately.
         abandon(key);
         assert!(!hold_active());
         assert!(check_active(now, 100).is_empty());
+
+        // A SECOND distinct compile exceeding RUNAWAY_HOLD hits strike 2 and emits `newly_bad` once.
+        let guard2 = begin(key.to_owned(), "compute test".to_owned(), 100);
+        let now2 = Instant::now() + RUNAWAY_HOLD;
+        assert_eq!(check_active(now2, 100), vec![key.to_owned()]);
+        assert!(should_skip_warm(key));
+        assert!(check_active(now2 + Duration::from_secs(2), 100).is_empty());
+        assert!(hold_active());
+        drop(guard2);
+        assert!(!hold_active());
+    }
+
+    #[test]
+    fn concurrent_commit_growth_does_not_quarantine_innocent_shaders() {
+        assert_eq!(commit_hold_threshold(1), RUNAWAY_COMMIT_GROWTH);
+        assert_eq!(commit_hold_threshold(2), 4 << 30);
+        assert_eq!(commit_hold_threshold(18), RUNAWAY_MULTI_COMMIT_HOLD);
+
+        let k1 = "concurrent_boot_a";
+        let k2 = "concurrent_boot_b";
+        let k3 = "concurrent_boot_c";
+        let g1 = begin(k1.to_owned(), "compute a".to_owned(), 1 << 30);
+        let g2 = begin(k2.to_owned(), "compute b".to_owned(), 1 << 30);
+        let g3 = begin(k3.to_owned(), "compute c".to_owned(), 1 << 30);
+
+        // +3.2 GiB process-wide growth across 3 overlapping boot compiles stays below 6 GiB.
+        let now = Instant::now() + Duration::from_secs(2);
+        assert!(check_active(now, (1 << 30) + (3300 << 20)).is_empty());
+        assert!(!hold_active());
+        assert!(!should_skip_warm(k1));
+
+        // +6.5 GiB raises HOLD_ACTIVE to pause speculative warmup, with zero false strikes.
+        assert!(check_active(now, (1 << 30) + (6600 << 20)).is_empty());
+        assert!(hold_active());
+        assert!(!should_skip_warm(k1));
+        assert!(!should_skip_warm(k2));
+        assert!(!should_skip_warm(k3));
+        assert!(check_active(now + Duration::from_secs(1), (1 << 30) + (6600 << 20)).is_empty());
+        assert!(!should_skip_warm(k1));
+
+        drop(g1);
+        drop(g2);
+        drop(g3);
+        assert!(!hold_active());
     }
 }
