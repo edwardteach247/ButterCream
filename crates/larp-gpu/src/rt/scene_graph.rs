@@ -2783,7 +2783,6 @@ static P78_RETAINED_SOA_MODE: AtomicU8 = AtomicU8::new(0);
 static SOA_VERIFY_MODE: AtomicU8 = AtomicU8::new(0);
 static P78_DELTA_VERIFY_MODE: AtomicU8 = AtomicU8::new(0);
 static UPSTREAM_SNAPSHOT_TAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static UPSTREAM_DELTA_TAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[inline]
 pub(crate) fn parse_opt_in_flag(raw: Option<&str>) -> bool {
@@ -3211,67 +3210,19 @@ pub(crate) fn verify_soa_bit_exact(
     mismatches
 }
 
-/// C ABI bridge consumed by `apps/larp/src/p78_parallel.rs` (`LARP_RT_UPSTREAM_SOA` retired in `NS3-4.4`).
-#[unsafe(no_mangle)]
-pub extern "C" fn larp_rt_soa_upstream_enabled() -> u32 {
-    0
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn larp_rt_p78_retained_soa_enabled() -> u32 {
     u32::from(p78_retained_soa_enabled())
 }
 
-/// Registers the `apps/larp/src/p78_parallel.rs` callback driving
-/// `UpstreamMutationBatcher` from live 64-byte guest instance snapshots.
+/// Registers the `apps/larp/src/p78_parallel.rs` parity-verification callback
+/// used when `LARP_RT_SOA_VERIFY=1`.
 #[unsafe(no_mangle)]
 pub extern "C" fn larp_rt_soa_set_snapshot_tap(
     cb: Option<extern "C" fn(*const AlignedDesc, usize, u64)>,
 ) {
     let addr = cb.map_or(0, |f| f as *const () as usize);
     UPSTREAM_SNAPSHOT_TAP.store(addr, Ordering::Release);
-}
-
-/// Registers the lightweight per-`tlas_dest` delta callback fired directly by
-/// `emit_tlas_instances_p78_retained_soa` when `LARP_P78_UPSTREAM_BYPASS=1`.
-/// Args: `(tlas_dest, frame_epoch, guest_count, deltas, content_hash)`.
-#[unsafe(no_mangle)]
-pub extern "C" fn larp_rt_soa_set_delta_tap(
-    cb: Option<extern "C" fn(u64, u64, usize, u64, u64)>,
-) {
-    let addr = cb.map_or(0, |f| f as *const () as usize);
-    UPSTREAM_DELTA_TAP.store(addr, Ordering::Release);
-}
-
-/// Computes a deterministic, order-sensitive semantic hash over a TLAS guest
-/// snapshot (only called when `UPSTREAM_DELTA_TAP` is actively registered).
-#[inline]
-pub(super) fn upstream_delta_content_hash(descs: &[AlignedDesc]) -> u64 {
-    let mut h = 0x9E37_79B9_7F4A_7C15u64 ^ (descs.len() as u64);
-    for d in descs {
-        let dh = raw_desc_sem_hash(d);
-        h = (h ^ dh.wrapping_add(0x9E37_79B9_7F4A_7C15)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        h ^= h >> 27;
-    }
-    h
-}
-
-/// Invokes the per-`tlas_dest` delta tap (single acquire load when unset).
-#[inline]
-pub(super) fn invoke_upstream_delta_tap(
-    tlas_dest: u64,
-    frame_epoch: u64,
-    descs: &[AlignedDesc],
-    deltas: u64,
-) {
-    let addr = UPSTREAM_DELTA_TAP.load(Ordering::Acquire);
-    if addr == 0 || descs.is_empty() {
-        return;
-    }
-    let content_hash = upstream_delta_content_hash(descs);
-    // SAFETY: `larp_rt_soa_set_delta_tap` only stores a matching `extern "C"` fn pointer.
-    let cb: extern "C" fn(u64, u64, usize, u64, u64) = unsafe { std::mem::transmute(addr) };
-    cb(tlas_dest, frame_epoch, descs.len(), deltas, content_hash);
 }
 
 /// Exposes [`instance_set_hash`] to `p78_parallel.rs` so serial vs retained-SoA
@@ -3334,20 +3285,6 @@ pub extern "C" fn larp_rt_p78_delta_stats(
             *out_verify_mismatches = P78_VERIFY_MISMATCHES.load(Ordering::Relaxed);
         }
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn larp_rt_soa_submit_mutations(
-    _ptr: *const UpstreamEntityMutation,
-    _len: usize,
-    _frame_epoch: u64,
-) {
-    // `LARP_RT_UPSTREAM_SOA` retired in `NS3-4.4`; keep C ABI symbol for `apps/larp`.
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn larp_rt_soa_set_frustum(_frustum: *const UpstreamFrustumState) {
-    // `LARP_RT_UPSTREAM_SOA` retired in `NS3-4.4`; keep C ABI symbol for `apps/larp`.
 }
 
 #[unsafe(no_mangle)]
@@ -6095,17 +6032,6 @@ fn raw_desc_sem_eq(a: &AlignedDesc, b: &AlignedDesc, use_avx2: bool) -> bool {
 }
 
 #[inline(always)]
-fn raw_desc_sem_hash(d: &AlignedDesc) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for i in 0..16 {
-        let w = if i == 13 { d.0[13] & 0x0FFF_FFFF } else { d.0[i] };
-        h ^= u64::from(w);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
-}
-
-#[inline(always)]
 fn pack_guest_desc_flat(
     g: &AlignedDesc,
     host_va: u64,
@@ -8085,7 +8011,6 @@ pub(super) fn emit_tlas_instances_p78_retained_soa(
         let static_reused = emit.last_static_reused;
         inner.publish_totals();
         drop(inner);
-        invoke_upstream_delta_tap(tlas_dest, crate::frame::current().max(1), guest, deltas);
         if dp != 0 {
             P78_SOA_PROMOTIONS.fetch_add(dp, Ordering::Relaxed);
         }
@@ -9869,20 +9794,6 @@ mod tests {
         assert!(!parse_p78_retained_soa_enabled(Some("off")));
         assert!(!parse_p78_retained_soa_enabled(Some("false")));
         assert!(!parse_p78_retained_soa_enabled(Some("NO")));
-    }
-
-    #[test]
-    fn fn2_gfx5_upstream_delta_content_hash_tracks_transforms_and_ignores_top_flags() {
-        let mut a = AlignedDesc([0u32; 16]);
-        a.0[0] = 1.0f32.to_bits();
-        a.0[3] = 10.0f32.to_bits();
-        a.0[13] = 0x1000_0002;
-        a.0[14] = 0x5000;
-        let mut b = a;
-        b.0[13] = 0xF000_0002; // top 4 bits masked identically to raw_desc_sem_hash
-        assert_eq!(upstream_delta_content_hash(&[a]), upstream_delta_content_hash(&[b]));
-        b.0[3] = 11.0f32.to_bits();
-        assert_ne!(upstream_delta_content_hash(&[a]), upstream_delta_content_hash(&[b]));
     }
 
     #[test]

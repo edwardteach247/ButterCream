@@ -711,7 +711,6 @@ define_larp_flags! {
     "LARP_LAZY_ARENA4" => FlagCategory::BurnIn { expires: "8.5" },
     // Pre-8.0.0 NS3-4.4 runtime flag hygiene classifications (Bucket 3 / DiagOnly).
     "LARP_LOCK_GUEST_TEXT" => FlagCategory::HwTier,
-    "LARP_P78_UPSTREAM_BYPASS" => FlagCategory::DiagOnly,
     "LARP_RECOMP_READBACK" => FlagCategory::DiagOnly,
     "LARP_AMD_MESH_MDEI" => FlagCategory::HwTier,
     "LARP_KEEP_SHADER_RAM" => FlagCategory::HwTier,

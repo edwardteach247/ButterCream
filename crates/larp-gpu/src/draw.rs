@@ -2706,6 +2706,29 @@ fn sync_built_packed_shifts(
     })
 }
 
+/// Copies raw 32-byte-aligned descriptor records into `dst` while preserving
+/// each `Vec`'s own stable heap allocation/capacity (avoids `mem::swap`
+/// capacity and cache-line ping-ponging between `table_reuse::KeptLists::looked`
+/// and `Built::records`).
+#[inline(always)]
+fn copy_raw_records_into(dst: &mut Vec<RawRecord>, src: &[RawRecord]) {
+    let n = src.len();
+    dst.clear();
+    if n == 0 {
+        return;
+    }
+    if dst.capacity() < n {
+        dst.reserve(n);
+    }
+    // SAFETY: `RawRecord([u64; 4])` is `#[repr(C, align(32))]` with size 32,
+    // no padding, and no `Drop`. `reserve()` guarantees capacity for `n`,
+    // and `src` cannot alias `&mut Vec` `dst`.
+    unsafe {
+        copy_raw_records_inline(src.as_ptr(), dst.as_mut_ptr(), n);
+        dst.set_len(n);
+    }
+}
+
 /// Number of direct-mapped slots in [`StageTableHitCache`] (power of two).
 const STAGE_TABLE_HIT_WAYS: usize = 8;
 
@@ -13478,14 +13501,12 @@ impl State {
         let tables = &plan.tables;
         if let Some(tp0) = tables.first() {
             prefetch_t0(tp0 as *const crate::pipeline::host::TablePlan);
-            #[cfg(feature = "diagnostics")]
             if let Some(s0) = self.table_slots[c].get(usize::from(tp0.slot)) {
                 prefetch_t0(s0 as *const SlotTable);
             }
         }
         if let Some(tp1) = tables.get(1) {
             prefetch_t0(tp1 as *const crate::pipeline::host::TablePlan);
-            #[cfg(feature = "diagnostics")]
             if let Some(s1) = self.table_slots[c].get(usize::from(tp1.slot)) {
                 prefetch_t0(s1 as *const SlotTable);
             }
@@ -13574,11 +13595,10 @@ impl State {
                 now_shift_epoch,
                 now,
             );
-            // Skip `SlotTable`/`Built` prefetches when `hit_cache` is already warm
-            // so hits never pollute L1D with unread `Box<Built>` cache lines.
-            let mut prefetch_built = !cache_live;
-            if prefetch_built
-                && let Some(tp0) = tables.first()
+            // `s0` was prefetched before `stage_counts`/`heap.bounds()`/`dirty_ring.epoch()`;
+            // now pull `Built` CL0+CL1+CL2 ahead of iteration 0 even when `hit_cache` is live
+            // so direct-mapped misses do not stall on cold `Box<Built>` cache lines.
+            if let Some(tp0) = tables.first()
                 && let Some(s0) = table_slots.get(usize::from(tp0.slot))
                 && s0.state_gen == slot_gen
             {
@@ -13590,18 +13610,16 @@ impl State {
             }
             while tp_idx < tables.len() {
                 let table_plan = &tables[tp_idx];
-                // 2-stage lookahead: bring `TablePlan` at +2, and only pull
-                // `SlotTable`/`Built` when `hit_cache` is cold or missed.
+                // 2-stage lookahead: bring `TablePlan`+`SlotTable` at +2, and
+                // `Box<Built>` CL0+CL1+CL2 at +1 (whose `SlotTable` was warmed
+                // by the previous step or function entry).
                 if let Some(tp2) = tables.get(tp_idx + 2) {
                     prefetch_t0(tp2 as *const crate::pipeline::host::TablePlan);
-                    if prefetch_built
-                        && let Some(s2) = table_slots.get(usize::from(tp2.slot))
-                    {
+                    if let Some(s2) = table_slots.get(usize::from(tp2.slot)) {
                         prefetch_t0(s2 as *const SlotTable);
                     }
                 }
-                if prefetch_built
-                    && let Some(next_tp) = tables.get(tp_idx + 1)
+                if let Some(next_tp) = tables.get(tp_idx + 1)
                     && let Some(ns) = table_slots.get(usize::from(next_tp.slot))
                     && ns.state_gen == slot_gen
                 {
@@ -13652,7 +13670,6 @@ impl State {
                     tp_idx += 1;
                     continue;
                 }
-                prefetch_built = true;
                 let Some(slot_entry) = table_slots
                     .get(usize::from(slot))
                     .filter(|s| s.state_gen == slot_gen && s.table == table)
@@ -14679,14 +14696,13 @@ impl State {
                 replace_copy_u16_blocks_inline(&mut built.at, at_blocks, wl);
                 replace_copy_u32_blocks_inline(&mut built.entries, entries_blocks, records_len);
                 // `cache.find` just proved `self.records[rf..rf + records_len] == self.looked[..]`:
-                // swap `cache.looked` straight into `built.records` (O(1) pointer swap)
-                // instead of copying up to 128 * 32B (4 KiB) on every reuse hit.
+                // copy into `built.records` preserving each `Vec`'s stable heap allocation/capacity
+                // instead of `mem::swap` ping-ponging buffers on every hit.
                 debug_assert_eq!(cache.looked_len(), records_len);
-                let looked = cache.looked_mut();
-                let all_aligned32 = ((src_align_bits | looked.as_ptr() as usize) & 31) == 0;
+                copy_raw_records_into(&mut built.records, records);
+                let all_aligned32 = ((src_align_bits | built.records.as_ptr() as usize) & 31) == 0;
                 debug_assert!(all_aligned32);
                 table_reuse::record_copy_alignment(all_aligned32);
-                std::mem::swap(&mut built.records, looked);
                 built.word_len = wl;
                 built.filled_valid = true;
                 built.filled_null = title_null;
@@ -14752,7 +14768,7 @@ impl State {
             if let Some(cache) = self.table_reuse.as_deref_mut()
                 && cache.looked_len() == built.entries.len()
             {
-                std::mem::swap(&mut built.records, cache.looked_mut());
+                copy_raw_records_into(&mut built.records, cache.looked_mut().as_slice());
                 crate::descriptor::count_draw_cpu_opt(crate::descriptor::DrawCpuOpt::LookedReused);
                 true
             } else {
@@ -14865,8 +14881,8 @@ impl State {
                 };
                 let stage_ctx0 = unsafe { stage_ctx.unwrap_unchecked() };
                 let tls0 = if let Some((n0, q0, kept0)) = stage_ctx0.tls_peek_kept_for_raw(w0, w1, w3_lo) {
-                    crate::descriptor::stage::prefetch_kept(kept0);
                     self.seen.prefetch_slot(n0);
+                    crate::descriptor::stage::prefetch_kept(kept0);
                     Some((q0, kept0))
                 } else {
                     None
@@ -15146,8 +15162,8 @@ impl State {
                                     let next_tls = if let Some((next_n, next_q, next_kept)) =
                                         stage_ctx.tls_peek_kept_for_raw(w0, w1, w3_lo)
                                     {
-                                        crate::descriptor::stage::prefetch_kept(next_kept);
                                         self.seen.prefetch_slot(next_n);
+                                        crate::descriptor::stage::prefetch_kept(next_kept);
                                         Some((next_q, next_kept))
                                     } else {
                                         None
@@ -17599,6 +17615,7 @@ impl State {
             }
             match stage_ctx.numbered(q.index) {
                 Some(n) => {
+                    self.seen.prefetch_slot(n);
                     // Hoist `!read` fast exit before `prefetch_kept`, `slot_mut`, and
                     // `finish_take_hint_fast`: reads `Seen` without allocating a page or
                     // dirtying cache lines when `!named`.
@@ -17611,8 +17628,7 @@ impl State {
                     }
                     // `quick_lookup_ctx` already prefetched `kept` for `TableEntry`/`PlacedEntry`;
                     // only `QuickHint::Kept` (from `tls_get`) still needs `prefetch_kept`.
-                    // Prefetch `kept` ahead of `slot_mut(n)` (skipping the redundant
-                    // back-to-back `prefetch_slot(n)`) so both cache misses overlap.
+                    // `self.seen.prefetch_slot(n)` was already fired above so both misses overlap.
                     if let stage::QuickHint::Kept(k) = hint {
                         #[cfg(feature = "diagnostics")]
                         if read {
@@ -22070,5 +22086,46 @@ mod w83_bind_cpu_tests {
         assert!(entry.owed);
         assert_eq!(entry.lasts, Lasts::Counts);
         assert!(seen.pages.is_empty());
+    }
+
+    #[test]
+    fn bnt041_copy_raw_records_into_preserves_stable_capacities() {
+        let mut built_records: Vec<RawRecord> = Vec::with_capacity(64);
+        let mut looked: Vec<RawRecord> = Vec::with_capacity(16);
+        for k in 0..10u64 {
+            looked.push(RawRecord([k + 1, k + 2, k + 3, k + 4]));
+        }
+        let built_ptr = built_records.as_ptr();
+        let built_cap = built_records.capacity();
+        let looked_ptr = looked.as_ptr();
+        let looked_cap = looked.capacity();
+
+        // Repeated copies never swap/ping-pong backing pointers or capacities.
+        for _ in 0..4 {
+            copy_raw_records_into(&mut built_records, &looked);
+            assert_eq!(built_records.as_ptr(), built_ptr);
+            assert_eq!(built_records.capacity(), built_cap);
+            assert_eq!(looked.as_ptr(), looked_ptr);
+            assert_eq!(looked.capacity(), looked_cap);
+            assert_eq!(built_records.len(), looked.len());
+            for (a, b) in built_records.iter().zip(&looked) {
+                assert_eq!(a.0, b.0);
+            }
+        }
+
+        // Larger source grows `dst` once and keeps that capacity on empty clear.
+        let big: Vec<RawRecord> = (0..80u64)
+            .map(|k| RawRecord([k, k ^ 1, k ^ 2, k ^ 3]))
+            .collect();
+        copy_raw_records_into(&mut built_records, &big);
+        assert_eq!(built_records.len(), big.len());
+        assert!(built_records.capacity() >= big.len());
+        for (a, b) in built_records.iter().zip(&big) {
+            assert_eq!(a.0, b.0);
+        }
+        let grown_cap = built_records.capacity();
+        copy_raw_records_into(&mut built_records, &[]);
+        assert!(built_records.is_empty());
+        assert_eq!(built_records.capacity(), grown_cap);
     }
 }
