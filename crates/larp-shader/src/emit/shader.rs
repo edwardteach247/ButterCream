@@ -1972,6 +1972,7 @@ impl Shader {
                     kind: 2,
                     space: USER_DATA_SPACE,
                     register: ud_reg,
+                    upper: ud_reg,
                     dxil_kind: 13,
                 });
             }
@@ -1995,6 +1996,7 @@ impl Shader {
                     kind: 2,
                     space: ROOT_CBV_SPACE,
                     register: u32::from(slot),
+                    upper: u32::from(slot),
                     dxil_kind: 13,
                 });
             }
@@ -2018,6 +2020,7 @@ impl Shader {
                     kind: 2,
                     space: LAYER_CONSTANTS_SPACE,
                     register: LAYER_CONSTANTS_REGISTER,
+                    upper: LAYER_CONSTANTS_REGISTER,
                     dxil_kind: 13,
                 });
             }
@@ -2062,10 +2065,16 @@ impl Shader {
                     ];
                     srv_id += 1;
                     list.push(Some(self.m.md_node(ops)));
+                    let upper = if count == u32::MAX {
+                        u32::MAX
+                    } else {
+                        register.saturating_add(count.saturating_sub(1))
+                    };
                     bindings.push(Binding {
                         kind: 4,
                         space,
                         register,
+                        upper,
                         dxil_kind: shape,
                     });
                 }
@@ -2087,6 +2096,7 @@ impl Shader {
                         kind: 4,
                         space,
                         register: u32::from(slot),
+                        upper: u32::from(slot),
                         dxil_kind: 11,
                     });
                 }
@@ -2126,6 +2136,7 @@ impl Shader {
                         kind: 7,
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
+                        upper: u32::from(slot),
                         dxil_kind: 11,
                     });
                 }
@@ -2149,6 +2160,7 @@ impl Shader {
                         kind: 7,
                         space,
                         register: u32::from(slot),
+                        upper: u32::from(slot),
                         dxil_kind: 11,
                     });
                 }
@@ -2180,6 +2192,7 @@ impl Shader {
                         kind: 1,
                         space: SAMPLER_SPACE,
                         register: n,
+                        upper: n,
                         dxil_kind: 14,
                     });
                 }
@@ -2204,6 +2217,7 @@ impl Shader {
                         kind: 1,
                         space: GLOBAL_SAMPLER_SPACE,
                         register: idx,
+                        upper: idx,
                         dxil_kind: 14,
                     });
                 }

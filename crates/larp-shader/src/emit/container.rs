@@ -664,6 +664,8 @@ pub(crate) struct Binding {
     pub kind: u32,
     pub space: u32,
     pub register: u32,
+    /// Inclusive upper register bound (`register` for single bindings, `u32::MAX` for unbounded tables).
+    pub upper: u32,
     /// DXIL resource kind (13 cbuffer, 14 sampler).
     pub dxil_kind: u32,
 }
@@ -783,7 +785,7 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         for b in p.bindings {
             u32s(
                 &mut out,
-                &[b.kind, b.space, b.register, b.register, b.dxil_kind, 0],
+                &[b.kind, b.space, b.register, b.upper, b.dxil_kind, 0],
             );
         }
     }
@@ -1397,6 +1399,52 @@ mod tests {
         assert_eq!(bitcode_live_lds_bytes(b""), None);
         assert_eq!(bitcode_live_lds_bytes(b"NOPE1234"), None);
         assert_eq!(bitcode_live_lds_bytes(b"BC\xC0\xDE\xff\xff\xff\xff"), None);
+    }
+
+    #[test]
+    fn psv_emits_distinct_upper_bound_for_unbounded_table() {
+        let bindings = [
+            Binding {
+                kind: 2,
+                space: 0,
+                register: 3,
+                upper: 3,
+                dxil_kind: 13,
+            },
+            Binding {
+                kind: 4,
+                space: 5,
+                register: 0,
+                upper: u32::MAX,
+                dxil_kind: 11,
+            },
+        ];
+        let bytes = psv(&Psv {
+            stage: 5,
+            flag: false,
+            inputs: &[],
+            outputs: &[],
+            prims: &[],
+            mesh: None,
+            geometry: None,
+            bindings: &bindings,
+            threads: [32, 1, 1],
+            wave_size: Some(32),
+            view_id: None,
+            sm_minor: 6,
+        });
+        // Runtime info size (4B) + PSVRuntimeInfo2 (48B) + binding_count (4B) + binding_size (4B) = 60B.
+        let read_u32 = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        assert_eq!(read_u32(0), 48);
+        assert_eq!(read_u32(52), 2);
+        assert_eq!(read_u32(56), 24);
+        // Binding 0: single CBV t/b3 -> lower=3, upper=3.
+        assert_eq!(read_u32(60 + 8), 3);
+        assert_eq!(read_u32(60 + 12), 3);
+        // Binding 1: unbounded SRV table space=5 -> lower=0, upper=u32::MAX.
+        assert_eq!(read_u32(84 + 4), 5);
+        assert_eq!(read_u32(84 + 8), 0);
+        assert_eq!(read_u32(84 + 12), u32::MAX);
     }
 
     #[test]
