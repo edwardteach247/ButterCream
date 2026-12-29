@@ -345,16 +345,36 @@ const MAX_FAST_LOOKS: u64 = 25;
 /// - Other textures overlapped by a newer texture at the same guest span and
 ///   untouched for `>= 3600` frames demote to `Priority::Minimum`.
 ///
-/// NOTE: `touch_active` stays `false` until `resource.rs`/`draw.rs` invoke
-/// `touch_object` on every bind/draw/write, preventing false demotion of live
-/// boot-created RTs.
+/// Activated live by `resource.rs` calling [`touch`] on pooled title texture
+/// uses (throttled to once per [`STALE_TOUCH_STRIDE`] frames or immediately on
+/// reuse of a demoted object, via non-blocking `STATE.try_lock()`).
 const STALE_SCAN_EVERY: u64 = 600;
-const STALE_RT_FRAMES: u64 = 1200;
+pub(crate) const STALE_RT_FRAMES: u64 = 1200;
 const STALE_OTHER_FRAMES: u64 = 3600;
 const STALE_LATELY_FRAMES: u64 = 600;
 const STALE_PICTURES: usize = 8;
 const STALE_MIN_WIDTH: u64 = 640;
+/// Steady-state throttle for [`touch`] calls from `resource.rs`.
+pub(crate) const STALE_TOUCH_STRIDE: u64 = 60;
 static STALE_NEXT_SCAN: AtomicU64 = AtomicU64::new(STALE_SCAN_EVERY);
+static STALE_DEMOTED_ENTRIES: AtomicU64 = AtomicU64::new(0);
+static STALE_DEMOTED_RESIDENCY: AtomicU64 = AtomicU64::new(0);
+static STALE_RESTORED: AtomicU64 = AtomicU64::new(0);
+
+/// Outcome of [`touch`] for a pooled title texture object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StaleTouch {
+    /// `STATE` was contended (`try_lock` missed); caller retries on next use.
+    Busy,
+    /// Object is not tracked in `StaleTracker`.
+    Untracked,
+    /// Object is active; `last_frame` updated when `now` advanced.
+    Active,
+    /// Object was previously demoted and is active again; caller restores
+    /// residency priority (`Some(Critical|Elevated)`, or `None` for normal
+    /// read-only textures) outside `poolheap::STATE`.
+    Restored(Option<crate::residency::Priority>),
+}
 
 #[derive(Clone, Copy, Debug)]
 struct StaleEntry {
@@ -465,26 +485,55 @@ impl StaleTracker {
     }
 
     /// Marks `object` used at `now`; if it was demoted, clears the flag and
-    /// returns the priority tier to restore on its backing resource/heap.
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn touch(&mut self, object: usize, now: u64) -> Option<crate::residency::Priority> {
+    /// returns [`StaleTouch::Restored`] with the priority tier to restore on
+    /// its backing committed resource (if any). Leaves `touch_active` unchanged
+    /// when `object` is not tracked.
+    fn touch(&mut self, object: usize, now: u64) -> StaleTouch {
+        let Some(entry) = self.entries.get_mut(&object) else {
+            return StaleTouch::Untracked;
+        };
         self.touch_active = true;
-        let entry = self.entries.get_mut(&object)?;
         if now > entry.last_frame {
             entry.last_frame = now;
         }
         if !entry.demoted {
-            return None;
+            return StaleTouch::Active;
         }
         entry.demoted = false;
         if entry.is_rt {
-            Some(crate::residency::Priority::Critical)
+            StaleTouch::Restored(Some(crate::residency::Priority::Critical))
         } else if entry.is_uav {
-            Some(crate::residency::Priority::Elevated)
+            StaleTouch::Restored(Some(crate::residency::Priority::Elevated))
         } else {
-            None
+            StaleTouch::Restored(None)
         }
     }
+}
+
+/// Non-blocking production touch hook for `StaleTracker` (`09-darner daa6ec58`).
+/// Called from `resource.rs` at most once per [`STALE_TOUCH_STRIDE`] frames (or
+/// immediately when a demoted texture is reused) using `STATE.try_lock()` so
+/// hot barrier/draw threads never block behind layout creation. Never calls
+/// D3D12 COM methods while holding `STATE`; callers restore residency priority
+/// outside the lock when [`StaleTouch::Restored`] is returned.
+pub(crate) fn touch(object: usize, now: u64) -> StaleTouch {
+    if object == 0 {
+        return StaleTouch::Untracked;
+    }
+    let mut g = match STATE.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => return StaleTouch::Busy,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+    };
+    let Some(s) = g.as_mut() else {
+        return StaleTouch::Untracked;
+    };
+    s.stale.touch(object, now)
+}
+
+/// Records a restored stale-demoted texture and returns the running total.
+pub(crate) fn note_stale_restored() -> u64 {
+    STALE_RESTORED.fetch_add(1, Relaxed) + 1
 }
 
 #[derive(Default)]
@@ -1413,10 +1462,26 @@ pub(crate) fn old_pool_tick() {
             g.as_mut().map_or_else(Vec::new, |s| s.stale.scan(frame))
         };
         if !demoted.is_empty() {
+            let mut residency_demoted = 0u64;
+            for obj in &demoted {
+                if crate::resource::apply_stale_demotion(*obj, frame) {
+                    residency_demoted += 1;
+                }
+            }
+            let total_demoted =
+                STALE_DEMOTED_ENTRIES.fetch_add(demoted.len() as u64, Relaxed) + demoted.len() as u64;
+            let total_residency_demoted = if residency_demoted > 0 {
+                STALE_DEMOTED_RESIDENCY.fetch_add(residency_demoted, Relaxed) + residency_demoted
+            } else {
+                STALE_DEMOTED_RESIDENCY.load(Relaxed)
+            };
             tracing::info!(
                 frame,
                 demoted = demoted.len(),
-                "alias pool: 600-frame scan flagged stale textures for Priority::Minimum demotion"
+                total_demoted,
+                residency_demoted,
+                total_residency_demoted,
+                "alias pool: 600-frame scan demoted stale textures to Priority::Minimum"
             );
         }
     }
@@ -5902,11 +5967,12 @@ mod tests {
 
     #[test]
     fn stale_demotes_dup_frame_rts_at_1200f_and_overlapped_non_rts_at_3600f() {
-        use super::{STALE_OTHER_FRAMES, STALE_PICTURES, STALE_RT_FRAMES, StaleTracker};
+        use super::{STALE_OTHER_FRAMES, STALE_PICTURES, STALE_RT_FRAMES, StaleTouch, StaleTracker};
         use crate::residency::Priority;
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_FLAG_NONE,
         };
 
         assert_eq!(STALE_RT_FRAMES, 1200);
@@ -5921,51 +5987,151 @@ mod tests {
             ..Default::default()
         };
         let rt_desc = mk_desc(1920, 1080, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
-        let non_rt_desc = mk_desc(512, 512, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let uav_desc = mk_desc(512, 512, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let plain_desc = mk_desc(512, 512, D3D12_RESOURCE_FLAG_NONE);
 
         let mut tracker = StaleTracker::default();
         // 8 active sibling frame RTs touched recently (keeps `frame_sizes` populated).
         for i in 0..STALE_PICTURES {
             tracker.record_member(100 + i, 0x1000_0000 + i * 0x1000, 0x1000_1000 + i * 0x1000, &rt_desc, 100);
         }
-        // Duplicate boot RT at frame 100 + non-RT overlapped by a newer texture at the same address.
+        // Duplicate boot RT at frame 100 + UAV and plain textures overlapped by a newer texture.
         tracker.record_member(200, 0x2000_0000, 0x2001_0000, &rt_desc, 100);
-        tracker.record_member(300, 0x3000_0000, 0x3001_0000, &non_rt_desc, 100);
-        tracker.record_member(301, 0x3000_0000, 0x3001_0000, &non_rt_desc, 200);
+        tracker.record_member(300, 0x3000_0000, 0x3001_0000, &uav_desc, 100);
+        tracker.record_member(301, 0x3000_0000, 0x3001_0000, &uav_desc, 200);
+        tracker.record_member(400, 0x4000_0000, 0x4001_0000, &plain_desc, 100);
+        tracker.record_member(401, 0x4000_0000, 0x4001_0000, &plain_desc, 200);
+
+        // Touching an untracked object must NOT enable `touch_active`.
+        assert_eq!(tracker.touch(999, 100), StaleTouch::Untracked);
+        assert!(!tracker.touch_active);
 
         // Without `touch_active`, live boot-created RTs must NEVER be falsely demoted.
         assert!(tracker.scan(5000).is_empty());
         assert!(!tracker.entries[&200].demoted);
         assert!(!tracker.entries[&300].demoted);
+        assert!(!tracker.entries[&400].demoted);
 
         // Enable touch tracking and reset scan cursor cleanly.
         tracker.last_scan = 0;
         for i in 0..STALE_PICTURES {
-            assert_eq!(tracker.touch(100 + i, 1299), None);
+            assert_eq!(tracker.touch(100 + i, 1299), StaleTouch::Active);
         }
+        assert!(tracker.touch_active);
         assert!(tracker.scan(1299).is_empty(), "1199f age must not demote dup RT");
 
-        // At 1300f (age 1200f): duplicate RT 200 demotes; non-RT 300 (age 1200f) does not.
+        // At 1300f (age 1200f): duplicate RT 200 demotes; UAV 300 and plain 400 do not.
         tracker.last_scan = 0;
         for i in 0..STALE_PICTURES {
-            assert_eq!(tracker.touch(100 + i, 1300), None);
+            assert_eq!(tracker.touch(100 + i, 1300), StaleTouch::Active);
         }
         assert_eq!(tracker.scan(1300), vec![200]);
         assert!(tracker.entries[&200].demoted);
         assert!(!tracker.entries[&300].demoted);
+        assert!(!tracker.entries[&400].demoted);
 
         // Next use of demoted RT restores `Priority::Critical` and resets `last_frame`.
-        assert_eq!(tracker.touch(200, 1400), Some(Priority::Critical));
+        assert_eq!(tracker.touch(200, 1400), StaleTouch::Restored(Some(Priority::Critical)));
         assert!(!tracker.entries[&200].demoted);
         assert_eq!(tracker.entries[&200].last_frame, 1400);
-        assert_eq!(tracker.touch(200, 1401), None);
+        assert_eq!(tracker.touch(200, 1401), StaleTouch::Active);
 
-        // Overlapped non-RT 300 stays alive at 3699f (age 3599f) and demotes at 3700f (age 3600f).
+        // Overlapped UAV 300 and plain 400 stay alive at 3699f and demote at 3700f.
         tracker.last_scan = 0;
         assert!(tracker.scan(3699).is_empty());
         tracker.last_scan = 0;
-        assert_eq!(tracker.scan(3700), vec![300]);
-        assert_eq!(tracker.touch(300, 3800), Some(Priority::Elevated));
+        let mut demoted = tracker.scan(3700);
+        demoted.sort_unstable();
+        assert_eq!(demoted, vec![300, 400]);
+        assert_eq!(tracker.touch(300, 3800), StaleTouch::Restored(Some(Priority::Elevated)));
         assert!(!tracker.entries[&300].demoted);
+        assert_eq!(tracker.touch(400, 3800), StaleTouch::Restored(None));
+        assert!(!tracker.entries[&400].demoted);
+    }
+
+    #[test]
+    fn stale_touch_public_api_activates_tracks_and_restores() {
+        use super::{Member, PAGE, STALE_PICTURES, State, StaleTouch, state, touch};
+        use crate::residency::Priority;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        };
+
+        assert_eq!(touch(0, 100), StaleTouch::Untracked);
+
+        const BASE_OBJ: usize = 0x7E57_0000_0000;
+        const BASE_ADDR: usize = 0x7E57_1000_0000;
+        let rt_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1920,
+            Height: 1080,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let mk = |idx: usize| Member {
+            object: BASE_OBJ + idx,
+            placement: u64::MAX - 1,
+            layout: None,
+            end: BASE_ADDR + idx * PAGE + PAGE,
+            desc: rt_desc,
+            casts: Box::default(),
+            twin: None,
+        };
+        let saved = {
+            let mut g = state();
+            let s = g.get_or_insert_with(State::default);
+            let prev = (s.stale.last_scan, s.stale.touch_active);
+            for i in 0..=STALE_PICTURES {
+                s.add_member_at(BASE_ADDR + i * PAGE, mk(i), 100);
+            }
+            s.stale.last_scan = 0;
+            prev
+        };
+        let touch_retry = |obj, now| {
+            let mut out = touch(obj, now);
+            for _ in 0..64 {
+                if out != StaleTouch::Busy {
+                    break;
+                }
+                std::thread::yield_now();
+                out = touch(obj, now);
+            }
+            out
+        };
+
+        // Guard cleanup even on assertion failure.
+        struct Cleanup {
+            prev: (u64, bool),
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let mut g = state();
+                if let Some(s) = g.as_mut() {
+                    for i in 0..=STALE_PICTURES {
+                        s.remove_member(BASE_OBJ + i, BASE_ADDR + i * PAGE);
+                    }
+                    s.stale.last_scan = self.prev.0;
+                    s.stale.touch_active = self.prev.1;
+                }
+            }
+        }
+        let _cleanup = Cleanup { prev: saved };
+
+        for i in 0..STALE_PICTURES {
+            assert_eq!(touch_retry(BASE_OBJ + i, 1300), StaleTouch::Active);
+        }
+        let demoted = {
+            let mut g = state();
+            g.as_mut().expect("state").stale.scan(1300)
+        };
+        assert!(demoted.contains(&(BASE_OBJ + STALE_PICTURES)));
+        assert_eq!(
+            touch_retry(BASE_OBJ + STALE_PICTURES, 1400),
+            StaleTouch::Restored(Some(Priority::Critical))
+        );
+        assert_eq!(touch_retry(BASE_OBJ + STALE_PICTURES, 1401), StaleTouch::Active);
     }
 }

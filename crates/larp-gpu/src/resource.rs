@@ -2023,11 +2023,20 @@ pub(crate) struct HostTexture {
     /// Whether this texture was placed inside the shared alias-pool heap
     /// (`crate::poolheap`) or shared-depth heap.
     aliased: bool,
+    /// True only when created as a committed resource (`CreateCommittedResource3`),
+    /// never for placed resources (`poolheap`, `shared_depth`, `texheap`, `placedrt`).
+    /// D3D12 `SetResidencyPriority` is legal on committed resources only.
+    committed: bool,
     /// Whether this texture's guest address lies inside a title alias pool
     /// (`crate::regions::pool_range_of`), whether placed in a shared pool heap
     /// or committed with memory of its own (e.g., 16-32 GB GPUs with
     /// `LARP_ALIAS_SHARE=0`).
     in_alias_pool: bool,
+    /// Set while `poolheap`'s 600-frame stale scan has demoted this object so the
+    /// next use bypasses `STALE_TOUCH_STRIDE` and restores priority immediately.
+    stale_demoted: std::sync::atomic::AtomicBool,
+    /// `frame + 1` of the last `poolheap::touch` update (`0` = never touched).
+    stale_touch_frame: std::sync::atomic::AtomicU64,
     /// Title-specified clear color (if non-depth & finite) for `LARP_DISCARD_ZERO=auto`
     /// and hardware fast-clear matching (`W9A+-2`, `57-larp-more-better`).
     clear_color: Option<[f32; 4]>,
@@ -2677,6 +2686,106 @@ pub(crate) fn host_waits(this: This) -> bool {
 
 /// The host side of title texture `this` by reference (lock-free after creation):
 /// made now if it is not there and `make` says so. `None` for buffers and for
+#[inline]
+const fn should_touch_pool(
+    in_alias_pool: bool,
+    last_tag: u64,
+    now: u64,
+    stale_demoted: bool,
+) -> bool {
+    if !in_alias_pool {
+        return false;
+    }
+    if stale_demoted || last_tag == 0 {
+        return true;
+    }
+    let tag = now.saturating_add(1);
+    tag.saturating_sub(last_tag) >= crate::poolheap::STALE_TOUCH_STRIDE
+}
+
+#[inline]
+const fn should_apply_stale_demotion(last_tag: u64, scan_frame: u64) -> bool {
+    let min_keep_tag = scan_frame
+        .saturating_sub(crate::poolheap::STALE_RT_FRAMES)
+        .saturating_add(1);
+    last_tag <= min_keep_tag
+}
+
+#[inline(always)]
+fn note_pool_use_for(r: &Resource, host: &HostTexture, object: usize) {
+    if !host.in_alias_pool {
+        return;
+    }
+    let now = crate::frame::current();
+    let last_tag = host.stale_touch_frame.load(std::sync::atomic::Ordering::Relaxed);
+    let demoted = host.stale_demoted.load(std::sync::atomic::Ordering::Relaxed);
+    if !should_touch_pool(true, last_tag, now, demoted) {
+        return;
+    }
+    note_pool_use_cold(r, host, object, now, now.saturating_add(1));
+}
+
+#[cold]
+fn note_pool_use_cold(r: &Resource, host: &HostTexture, object: usize, now: u64, tag: u64) {
+    use std::sync::atomic::Ordering::Release;
+    match crate::poolheap::touch(object, now) {
+        crate::poolheap::StaleTouch::Busy => {}
+        crate::poolheap::StaleTouch::Untracked | crate::poolheap::StaleTouch::Active => {
+            host.stale_touch_frame.fetch_max(tag, Release);
+        }
+        crate::poolheap::StaleTouch::Restored(priority) => {
+            let _guard = r.host.made_lock.lock().unwrap_or_else(|e| e.into_inner());
+            host.stale_touch_frame.fetch_max(tag, Release);
+            host.stale_demoted.store(false, Release);
+            if host.committed
+                && let Some(h) = crate::host::host_if_initialized()
+            {
+                crate::residency::restore_resource_priority(&h.device, &host.texture, priority);
+            }
+            let total_restored = crate::poolheap::note_stale_restored();
+            tracing::debug!(
+                object = format_args!("{object:#x}"),
+                committed = host.committed,
+                ?priority,
+                frame = now,
+                total_restored,
+                "alias pool: restored stale-demoted texture on reuse"
+            );
+        }
+    }
+}
+
+/// Applies a 600-frame stale-texture demotion from `poolheap::old_pool_tick`
+/// outside `poolheap::STATE`. Always sets `stale_demoted` on live pooled
+/// `HostTexture`s so the next reuse restores tracker state immediately; calls
+/// `residency::set_resource_stale_minimum` strictly on committed resources.
+/// Returns `true` if a committed D3D12 resource priority was lowered.
+pub(crate) fn apply_stale_demotion(object: usize, scan_frame: u64) -> bool {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    let Some(held) = held_texture(object) else {
+        return false;
+    };
+    let r = resource(held.get());
+    let _guard = r.host.made_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let p = r.host.made.load(Acquire);
+    if p.is_null() {
+        return false;
+    }
+    // SAFETY: `p` points to a live `Box<Made>` while `made_lock` is held.
+    let host = &(unsafe { &*p }).0;
+    if !should_apply_stale_demotion(host.stale_touch_frame.load(Acquire), scan_frame) {
+        return false;
+    }
+    host.stale_demoted.store(true, Release);
+    if host.committed
+        && let Some(h) = crate::host::host_if_initialized()
+    {
+        crate::residency::set_resource_stale_minimum(&h.device, &host.texture);
+        return true;
+    }
+    false
+}
+
 /// textures the host refuses.
 #[inline]
 fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
@@ -2688,12 +2797,18 @@ fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
     if !p.is_null() {
         // SAFETY: `p` points to a heap-allocated `Box<Made>` kept alive until `Drop` or
         // deferred `host::retire` after all in-flight frames finish.
-        return Some(unsafe { &*p });
+        let made = unsafe { &*p };
+        if make {
+            note_pool_use_for(r, &made.0, this as usize);
+        }
+        return Some(made);
     }
     if !make || r.host.refused.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
-    hosted_make(this, r)
+    let made = hosted_make(this, r)?;
+    note_pool_use_for(r, &made.0, this as usize);
+    Some(made)
 }
 
 #[cold]
@@ -2731,6 +2846,7 @@ fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
         casts,
         aliased,
         pooled,
+        committed,
         already_placedrt_cleared,
         pool_token,
     }) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, placement)
@@ -2773,6 +2889,7 @@ fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
     let mut host = HostTexture::new(texture, layout);
     host.filled = fills(&r.desc);
     host.aliased = aliased;
+    host.committed = committed;
     host.pool_token = pool_token;
     host.in_alias_pool = aliased || (at != 0 && crate::regions::pool_range_of(at).is_some());
     if (r.desc.flags & 2) == 0
@@ -3211,7 +3328,10 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             aliased: false,
+            committed: false,
             in_alias_pool: false,
+            stale_demoted: std::sync::atomic::AtomicBool::new(false),
+            stale_touch_frame: std::sync::atomic::AtomicU64::new(0),
             clear_color: None,
             known_zero_at_birth: std::sync::atomic::AtomicBool::new(false),
             needs_birth_discard: std::sync::atomic::AtomicBool::new(false),
@@ -3788,6 +3908,7 @@ pub(crate) fn texture_barrier_info<'a>(
     } else {
         hosted_make(this, r)?
     };
+    note_pool_use_for(r, &made.0, this as usize);
     let twin = if depth_unordered && need_twin_layout {
         made.1.as_ref().or_else(|| ensure_twin_ref(this))
     } else {
@@ -3973,6 +4094,7 @@ struct HostTextureMade {
     casts: Box<[u32]>,
     aliased: bool,
     pooled: bool,
+    committed: bool,
     already_placedrt_cleared: bool,
     pool_token: Option<crate::poolheap::PlacementToken>,
 }
@@ -4090,6 +4212,7 @@ fn host_texture(
             casts: Box::default(),
             aliased: false,
             pooled: true,
+            committed: false,
             already_placedrt_cleared: birth_done,
             pool_token: None,
         });
@@ -4380,6 +4503,7 @@ fn host_texture(
                 casts: casts.into_boxed_slice(),
                 aliased: aliased_pool.get(),
                 pooled: pooled.get(),
+                committed: !pooled.get(),
                 already_placedrt_cleared: placedrt_cleared.get(),
                 pool_token: token,
             })
@@ -6939,5 +7063,33 @@ mod layout_cache_tests {
         );
         // Query failure (`None`) -> fails safe, keeps flag.
         assert_eq!(by_size_3d_volume(vol, flagged, |_| None).flags, UAV | RT);
+    }
+
+    #[test]
+    fn stale_pool_touch_throttle_bypass_and_demotion_race_guard() {
+        use super::{should_apply_stale_demotion, should_touch_pool};
+        let stride = crate::poolheap::STALE_TOUCH_STRIDE;
+        let rt_frames = crate::poolheap::STALE_RT_FRAMES;
+
+        // Non-pooled textures never touch `poolheap::STATE`.
+        assert!(!should_touch_pool(false, 0, 0, true));
+        // Fresh pooled texture (`last_tag == 0`) touches even at frame 0.
+        assert!(should_touch_pool(true, 0, 0, false));
+        // Steady state throttles until `STALE_TOUCH_STRIDE` frames elapse.
+        assert!(!should_touch_pool(true, 1, 0, false));
+        assert!(!should_touch_pool(true, 1, stride - 1, false));
+        assert!(should_touch_pool(true, 1, stride, false));
+        // Backward frame counter stays suppressed unless demoted.
+        assert!(!should_touch_pool(true, 101, 50, false));
+        // Demoted flag always bypasses the stride for immediate priority restore.
+        assert!(should_touch_pool(true, 101, 100, true));
+
+        // Demotion race guard skips entries touched more recently than `scan - STALE_RT_FRAMES`.
+        assert!(should_apply_stale_demotion(0, rt_frames));
+        assert!(should_apply_stale_demotion(1, rt_frames));
+        assert!(!should_apply_stale_demotion(2, rt_frames));
+        assert!(should_apply_stale_demotion(101, 100 + rt_frames));
+        assert!(!should_apply_stale_demotion(102, 100 + rt_frames));
+        assert!(!should_apply_stale_demotion(1301, 100 + rt_frames));
     }
 }
