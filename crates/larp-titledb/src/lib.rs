@@ -274,6 +274,31 @@ pub enum SymbolId {
     SaveWaitCall0,
     SaveWaitCall1,
     SaveWaitCall2,
+    // NS3-9.5 (`BNT-046`): Tequila v0.8.2 retail 1.0.2.1 call-sites, 10 m tree crossfade,
+    // crisp sun shadows (CSM_NO_HALFRES / KEEP_DENSITY), and Zlizz3R MIT Faster Startup 1.2.0.
+    AskedTexCreate,
+    AskedCallSite0,
+    AskedCallSite1,
+    TreeCrossfadeLoad,
+    CsmRes,
+    CsmHalfres,
+    CsmPssm,
+    CsmTightC0Call,
+    FastStartupAccountUpdate,
+    FastStartupDeviceReady,
+    FastStartupHandOver,
+    FastStartupSearch,
+    FastStartupFlightScenes,
+    FastStartupFlightCreate,
+    FastStartupShaderRead,
+    FastStartupPoll0,
+    FastStartupPoll1,
+    FastStartupPoll2,
+    FastStartupPoll3,
+    FastStartupPoll4,
+    FastStartupPoll5,
+    FastStartupPoll6,
+    FastStartupPoll7,
 }
 
 impl SymbolId {
@@ -1662,6 +1687,190 @@ pub const RETAIL_1_0_2_1_SYMBOLS: &[SymbolEntry] = &[
         name: "save_wait_call_2",
         rva: 0x0289_CA9C,
         prologue_mask: exact_bytes![0xE8, 0x2F, 0x9D, 0xCF, 0xFF],
+        subsystem: Subsystem::Streaming,
+    },
+    // NS3-9.5 (`BNT-046`): `asked.rs` (verify CREATE entry only; relay call-sites),
+    // 10 m tree crossfade (`ab869c2b`), crisp sun shadows (`d54775e7`), and
+    // Zlizz3R MIT Faster Startup 1.2.0 (`1327962e`, zero NVAPI IAT patch).
+    SymbolEntry {
+        id: SymbolId::AskedTexCreate,
+        name: "asked_tex_create",
+        rva: 0x0193_DE10,
+        prologue_mask: exact_bytes![
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xE0,
+            0x00, 0x00, 0x00, 0x0F, 0xB7, 0x69, 0x0E, 0x48, 0x89, 0xD7, 0x48, 0x89, 0xCE, 0x48,
+            0x85, 0xD2, 0x74, 0x3B, 0x48, 0x8B, 0x47, 0x10, 0x48, 0x85, 0xC0, 0x74, 0x0D, 0x48,
+            0x83, 0x7F, 0x18, 0x00, 0x74, 0x06, 0xF6, 0x46, 0x10, 0x10, 0x75, 0x02, 0x31, 0xC0,
+            0x48, 0x89, 0x46, 0x18
+        ],
+        subsystem: Subsystem::Memory,
+    },
+    SymbolEntry {
+        id: SymbolId::AskedCallSite0,
+        name: "asked_call_site_0",
+        rva: 0x0034_BFFC,
+        prologue_mask: exact_bytes![0xE8, 0x0F, 0x1E, 0x5F, 0x01],
+        subsystem: Subsystem::Memory,
+    },
+    SymbolEntry {
+        id: SymbolId::AskedCallSite1,
+        name: "asked_call_site_1",
+        rva: 0x0131_A288,
+        prologue_mask: exact_bytes![0xE8, 0x83, 0x3B, 0x62, 0x00],
+        subsystem: Subsystem::Memory,
+    },
+    SymbolEntry {
+        id: SymbolId::TreeCrossfadeLoad,
+        name: "tree_crossfade_load",
+        rva: 0x035A_40D8,
+        prologue_mask: exact_bytes![0xC4, 0xC1, 0x7A, 0x10, 0x87, 0x34, 0x03, 0x00, 0x00],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::CsmRes,
+        name: "csm_res",
+        rva: 0x01CE_8BB0,
+        prologue_mask: exact_bytes![0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::CsmHalfres,
+        name: "csm_halfres",
+        rva: 0x0328_2450,
+        prologue_mask: exact_bytes![0x56, 0x57, 0x48, 0x83, 0xEC, 0x58],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::CsmPssm,
+        name: "csm_pssm",
+        rva: 0x00CC_1690,
+        prologue_mask: exact_bytes![
+            0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xC8, 0x01, 0x00, 0x00
+        ],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::CsmTightC0Call,
+        name: "csm_tight_c0_call",
+        rva: 0x0098_142E,
+        prologue_mask: exact_bytes![0xE8, 0xBD, 0xCC, 0x96, 0xFF],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::FastStartupAccountUpdate,
+        name: "fast_startup_account_update",
+        rva: 0x027E_D280,
+        prologue_mask: exact_bytes![
+            0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x80, 0xB9, 0x80, 0x00, 0x00, 0x00,
+            0x01
+        ],
+        subsystem: Subsystem::Other,
+    },
+    SymbolEntry {
+        id: SymbolId::FastStartupDeviceReady,
+        name: "fast_startup_device_ready",
+        rva: 0x0041_E8C0,
+        prologue_mask: exact_bytes![
+            0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCE
+        ],
+        subsystem: Subsystem::Input,
+    },
+    SymbolEntry {
+        id: SymbolId::FastStartupHandOver,
+        name: "fast_startup_hand_over",
+        rva: 0x04E3_10F0,
+        prologue_mask: exact_bytes![0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x70],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::FastStartupSearch,
+        name: "fast_startup_search",
+        rva: 0x055B_8B50,
+        prologue_mask: exact_bytes![
+            0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCF
+        ],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::FastStartupFlightScenes,
+        name: "fast_startup_flight_scenes",
+        rva: 0x03C1_9150,
+        prologue_mask: exact_bytes![0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::FastStartupFlightCreate,
+        name: "fast_startup_flight_create",
+        rva: 0x04BF_3120,
+        prologue_mask: exact_bytes![
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x83, 0x79, 0x10, 0x00
+        ],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::FastStartupShaderRead,
+        name: "fast_startup_shader_read",
+        rva: 0x0031_4200,
+        prologue_mask: exact_bytes![
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
+            0xEC, 0x58
+        ],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::FastStartupPoll0,
+        name: "fast_startup_poll_0",
+        rva: 0x01E1_011A,
+        prologue_mask: exact_bytes![0xE8, 0x81, 0xEB, 0xB1, 0xFE],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::FastStartupPoll1,
+        name: "fast_startup_poll_1",
+        rva: 0x01E1_018A,
+        prologue_mask: exact_bytes![0xE8, 0x11, 0xEB, 0xB1, 0xFE],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::FastStartupPoll2,
+        name: "fast_startup_poll_2",
+        rva: 0x01E1_01D2,
+        prologue_mask: exact_bytes![0xE8, 0xC9, 0xEA, 0xB1, 0xFE],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::FastStartupPoll3,
+        name: "fast_startup_poll_3",
+        rva: 0x01E1_0282,
+        prologue_mask: exact_bytes![0xE8, 0x19, 0xEA, 0xB1, 0xFE],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::FastStartupPoll4,
+        name: "fast_startup_poll_4",
+        rva: 0x01C8_2B9E,
+        prologue_mask: exact_bytes![0xE8, 0xFD, 0xC0, 0xCA, 0xFE],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::FastStartupPoll5,
+        name: "fast_startup_poll_5",
+        rva: 0x01C8_2BFB,
+        prologue_mask: exact_bytes![0xE8, 0xA0, 0xC0, 0xCA, 0xFE],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::FastStartupPoll6,
+        name: "fast_startup_poll_6",
+        rva: 0x01DE_F278,
+        prologue_mask: exact_bytes![0xE8, 0x23, 0xFA, 0xB3, 0xFE],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::FastStartupPoll7,
+        name: "fast_startup_poll_7",
+        rva: 0x0576_1A66,
+        prologue_mask: exact_bytes![0xE8, 0x35, 0xD2, 0x1C, 0xFB],
         subsystem: Subsystem::Streaming,
     },
 ];
@@ -3575,11 +3784,101 @@ mod tests {
     }
 
     #[test]
+    fn ns3_95_retail_symbols_and_prologues_verified() {
+        let db = TitleDb::retail_1_0_2_1();
+        let expected: &[(SymbolId, u32, Subsystem)] = &[
+            (SymbolId::AskedTexCreate, 0x0193_DE10, Subsystem::Memory),
+            (SymbolId::AskedCallSite0, 0x0034_BFFC, Subsystem::Memory),
+            (SymbolId::AskedCallSite1, 0x0131_A288, Subsystem::Memory),
+            (SymbolId::TreeCrossfadeLoad, 0x035A_40D8, Subsystem::Graphics),
+            (SymbolId::CsmRes, 0x01CE_8BB0, Subsystem::Graphics),
+            (SymbolId::CsmHalfres, 0x0328_2450, Subsystem::Graphics),
+            (SymbolId::CsmPssm, 0x00CC_1690, Subsystem::Graphics),
+            (SymbolId::CsmTightC0Call, 0x0098_142E, Subsystem::Graphics),
+            (SymbolId::FastStartupAccountUpdate, 0x027E_D280, Subsystem::Other),
+            (SymbolId::FastStartupDeviceReady, 0x0041_E8C0, Subsystem::Input),
+            (SymbolId::FastStartupHandOver, 0x04E3_10F0, Subsystem::Graphics),
+            (SymbolId::FastStartupSearch, 0x055B_8B50, Subsystem::Streaming),
+            (SymbolId::FastStartupFlightScenes, 0x03C1_9150, Subsystem::Streaming),
+            (SymbolId::FastStartupFlightCreate, 0x04BF_3120, Subsystem::Streaming),
+            (SymbolId::FastStartupShaderRead, 0x0031_4200, Subsystem::Streaming),
+            (SymbolId::FastStartupPoll0, 0x01E1_011A, Subsystem::Streaming),
+            (SymbolId::FastStartupPoll1, 0x01E1_018A, Subsystem::Streaming),
+            (SymbolId::FastStartupPoll2, 0x01E1_01D2, Subsystem::Streaming),
+            (SymbolId::FastStartupPoll3, 0x01E1_0282, Subsystem::Streaming),
+            (SymbolId::FastStartupPoll4, 0x01C8_2B9E, Subsystem::Streaming),
+            (SymbolId::FastStartupPoll5, 0x01C8_2BFB, Subsystem::Streaming),
+            (SymbolId::FastStartupPoll6, 0x01DE_F278, Subsystem::Streaming),
+            (SymbolId::FastStartupPoll7, 0x0576_1A66, Subsystem::Streaming),
+        ];
+        for &(id, rva, subsystem) in expected {
+            let entry = db.get(id).expect("NS3-9.5 symbol registered");
+            assert_eq!(entry.rva, rva);
+            assert_eq!(entry.subsystem, subsystem);
+            assert_eq!(db.find_by_rva(rva).unwrap().id, id);
+            assert!(entry.has_verified_prologue());
+        }
+        assert_eq!(
+            db.verify_prologue_slice(
+                &crate::rvadb::ns3_95::tree_fade::LOAD_STOCK,
+                db.get(SymbolId::TreeCrossfadeLoad).unwrap(),
+                None,
+            )
+            .unwrap()
+            .bytes_checked,
+            9
+        );
+        assert_eq!(
+            db.verify_prologue_slice(
+                &crate::rvadb::ns3_95::asked::CREATE_CODE,
+                db.get(SymbolId::AskedTexCreate).unwrap(),
+                None,
+            )
+            .unwrap()
+            .bytes_checked,
+            60
+        );
+        assert_eq!(
+            db.verify_prologue_slice(
+                &crate::rvadb::ns3_95::csm_crisp::CSM_TIGHT_C0_CALL_ORIG,
+                db.get(SymbolId::CsmTightC0Call).unwrap(),
+                None,
+            )
+            .unwrap()
+            .bytes_checked,
+            5
+        );
+        for (i, &(site, ref code)) in crate::rvadb::ns3_95::faster_startup::POLL_CALL_SITES
+            .iter()
+            .enumerate()
+        {
+            let id = [
+                SymbolId::FastStartupPoll0,
+                SymbolId::FastStartupPoll1,
+                SymbolId::FastStartupPoll2,
+                SymbolId::FastStartupPoll3,
+                SymbolId::FastStartupPoll4,
+                SymbolId::FastStartupPoll5,
+                SymbolId::FastStartupPoll6,
+                SymbolId::FastStartupPoll7,
+            ][i];
+            let entry = db.get(id).unwrap();
+            assert_eq!(entry.rva as usize, site);
+            assert_eq!(
+                db.verify_prologue_slice(code, entry, None)
+                    .unwrap()
+                    .bytes_checked,
+                5
+            );
+        }
+    }
+
+    #[test]
     fn all_retail_1_0_2_1_symbols_have_non_empty_prologues() {
-        assert_eq!(RETAIL_1_0_2_1_SYMBOLS.len(), 158);
+        assert_eq!(RETAIL_1_0_2_1_SYMBOLS.len(), 181);
         assert!(
             RETAIL_1_0_2_1_SYMBOLS.iter().all(|s| !s.prologue_mask.is_empty()),
-            "all 158 retail 1.0.2.1 TitleDB entries must carry a non-empty prologue_mask"
+            "all 181 retail 1.0.2.1 TitleDB entries must carry a non-empty prologue_mask"
         );
 
         let db = TitleDb::retail_1_0_2_1();

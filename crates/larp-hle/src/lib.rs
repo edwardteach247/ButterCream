@@ -72,6 +72,7 @@ pub mod settings;
 pub mod spin_floor;
 pub mod spatial_fallback;
 pub mod stallfeed;
+pub mod tequila_retail;
 pub mod timecycle;
 pub mod ultrawide;
 pub mod vehicle;
