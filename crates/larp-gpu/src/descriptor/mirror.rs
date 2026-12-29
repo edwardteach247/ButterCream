@@ -87,6 +87,15 @@ pub(crate) struct MirrorDirtyRing {
     block_gen: Box<[AtomicU64]>,
 }
 
+#[inline]
+fn update_block_gen_monotonic(slot: &AtomicU64, epoch: u64) {
+    // Fast relaxed read avoids issuing a `lock cmpxchg` when a newer concurrent
+    // writer already stamped this 64-slot block (or on 48-bit wrap to `epoch == 0`).
+    if slot.load(Ordering::Relaxed) < epoch {
+        slot.fetch_max(epoch, Ordering::Relaxed);
+    }
+}
+
 impl MirrorDirtyRing {
     pub(crate) fn new() -> Self {
         Self {
@@ -106,23 +115,30 @@ impl MirrorDirtyRing {
 
     /// Records a write/invalidation of virtual title descriptor slot `slot`.
     /// Completely lock-free: packs `write_seq` and `pending` into one
-    /// `AtomicU64` (`3` RMWs instead of `4`: `state.fetch_add`, `block_gen.fetch_max`,
-    /// `state.fetch_sub`) so concurrent `is_range_clean*` and `drain_since` readers
-    /// never observe a torn `(epoch, pending)` pair or stale `block_gen[bucket]`.
+    /// `AtomicU64` (`state.fetch_add` `AcqRel`, guarded `block_gen.fetch_max`,
+    /// `state.fetch_sub` `Release`) so concurrent `is_range_clean*` and
+    /// `drain_since` readers never observe a torn `(epoch, pending)` pair or
+    /// stale `block_gen[bucket]`.
+    ///
+    /// Note: `write_seq` MUST advance on every `record_dirty` call even if
+    /// `block_gen[bucket] >= current_epoch`, because wait-free readers snapshot
+    /// `epoch()` without writing and fast-path `saved_epoch == now_mirror_epoch`
+    /// (`draw.rs`, `host.rs::fast_fed_buf_mirror`).
     #[inline]
     pub(crate) fn record_dirty(&self, slot: u32) {
-        let prev = self.write_seq.state.fetch_add(EPOCH_ONE | 1, Ordering::SeqCst);
+        let prev = self.write_seq.state.fetch_add(EPOCH_ONE | 1, Ordering::AcqRel);
         debug_assert!(
             (prev & PENDING_MASK) < PENDING_MASK,
             "MirrorDirtyRing pending writer count overflow"
         );
         let epoch = (prev >> PENDING_BITS).wrapping_add(1) & EPOCH_MASK;
         let packed = (epoch << SLOT_BITS) | (u64::from(slot) & SLOT_MASK);
-        self.ring[(epoch as usize) & RING_MASK].store(packed, Ordering::Release);
+        // Published together with `block_gen[bucket]` by `state.fetch_sub(1, Release)`.
+        self.ring[(epoch as usize) & RING_MASK].store(packed, Ordering::Relaxed);
         let bucket = ((slot as usize) >> 6) & BLOCK_MASK;
         // Monotonic max ensures concurrent writers in the same 64-slot block
         // never regress `block_gen[bucket]` below a newer generation.
-        self.block_gen[bucket].fetch_max(epoch, Ordering::Release);
+        update_block_gen_monotonic(&self.block_gen[bucket], epoch);
         self.write_seq.state.fetch_sub(1, Ordering::Release);
     }
 
@@ -595,5 +611,28 @@ mod tests {
             wrapped.drain_since(0, &mut drained),
             DirtyDrain::Overflow { current_epoch: 2 }
         );
+    }
+
+    #[test]
+    fn monotonic_block_gen_skips_stale_and_same_slot_writes_advance_epoch() {
+        let bucket = AtomicU64::new(10);
+        update_block_gen_monotonic(&bucket, 0);
+        update_block_gen_monotonic(&bucket, 7);
+        update_block_gen_monotonic(&bucket, 10);
+        assert_eq!(bucket.load(Ordering::Acquire), 10);
+        update_block_gen_monotonic(&bucket, 12);
+        assert_eq!(bucket.load(Ordering::Acquire), 12);
+
+        // Intervening snapshot between two writes to the same slot must still
+        // see the second mutation across epochs (`saved_epoch == now` safety).
+        let ring = MirrorDirtyRing::new();
+        ring.record_dirty(200);
+        let snap1 = ring.epoch();
+        assert_eq!(snap1, 1);
+        ring.record_dirty(200);
+        let snap2 = ring.epoch();
+        assert!(snap2 > snap1);
+        assert!(!ring.is_range_clean_at(200, 1, snap1, snap2));
+        assert!(ring.is_range_clean_at(0, 64, snap1, snap2));
     }
 }

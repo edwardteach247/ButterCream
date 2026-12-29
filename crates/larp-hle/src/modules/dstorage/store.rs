@@ -183,6 +183,7 @@ const ROOM_EVERY: Duration = Duration::from_secs(5);
 
 const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
+const FILE_SHARE_DELETE: u32 = 4;
 
 /// Not opened yet, being read, serving, or failed to open (nothing served
 /// or stored).
@@ -1016,6 +1017,9 @@ pub(crate) fn open(dir: PathBuf) {
             // faster during boot, then drop to BELOW_NORMAL for background writes.
             match load(store, &dir) {
                 Ok(files) => {
+                    // Keep WRITING=false while opened read-only under an AV/sharing lock
+                    // so workers serve cached hits immediately without queueing unwritable bytes.
+                    WRITING.store(!files.read_only, Release);
                     STATE.store(READY, Release);
                     // SAFETY: this thread's own priority. The workers never wait for
                     // a lock it holds long (index writes are single inserts and removes).
@@ -1104,6 +1108,16 @@ struct Files {
     nobuf_buf: Option<super::AlignedBuf>,
     /// Plain-ZLIB record bytes evicted for cap enforcement since the last `rewrite_index`.
     pending_zlib_evict_bytes: u64,
+    /// True when `data.bin` / `index.bin` fell back to read-only due to err 32/33
+    /// (e.g. AV scanner holding a read lock); `write()` retries promotion periodically.
+    read_only: bool,
+    /// Desired `FILE_FLAG_NO_BUFFERING` sector size once promoted to read-write.
+    nobuf_target: usize,
+    /// File lengths captured when loaded read-only, checked before promoting to read-write.
+    initial_data_len: u64,
+    initial_index_len: u64,
+    /// Deferred stale-store truncation to apply once read-write promotion succeeds.
+    stale_reset_pending: bool,
 }
 
 impl Files {
@@ -1169,6 +1183,12 @@ const OPEN_SHARING_FAST_RETRIES: usize = 40;
 const OPEN_SHARING_RETRIES: usize = 110;
 const OPEN_SHARING_BACKOFF: Duration = Duration::from_millis(250);
 const OPEN_SHARING_SLOW_BACKOFF: Duration = Duration::from_millis(500);
+/// Brief write-open retry budget before falling back to read-only (`5 x 50 ms = 250 ms`)
+/// so AV read locks (err 32/33) never stall startup cache hits for 45 seconds (`BNT-083`).
+const OPEN_FAST_SHARING_RETRIES: usize = 5;
+const OPEN_FAST_SHARING_DELAY: Duration = Duration::from_millis(50);
+/// Background cadence for retrying read-write promotion while serving cache hits read-only.
+const PROMOTE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
 #[inline]
 fn sharing_retry_delay(attempt: usize) -> Duration {
@@ -1227,39 +1247,143 @@ fn open_with_sharing_retry<T>(
     unreachable!()
 }
 
-fn open_file(path: &Path) -> std::io::Result<std::fs::File> {
-    open_with_sharing_retry(
-        path,
-        || {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                // A second process does not write the same store.
-                .share_mode(FILE_SHARE_READ)
-                .open(path)
-        },
-        std::thread::sleep,
-    )
+fn open_with_quick_sharing_retry<T>(
+    retries: usize,
+    delay: Duration,
+    mut open: impl FnMut() -> std::io::Result<T>,
+    mut sleep: impl FnMut(Duration),
+) -> std::io::Result<T> {
+    for attempt in 0..=retries {
+        match open() {
+            Ok(file) => return Ok(file),
+            Err(error) if attempt < retries && is_transient_sharing_error(&error) => {
+                sleep(delay);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!()
 }
 
-fn open_file_nobuf(path: &Path) -> std::io::Result<std::fs::File> {
+fn open_file_write_once(path: &Path) -> std::io::Result<std::fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        // A second process does not write the same store.
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+}
+
+fn open_file_nobuf_write_once(path: &Path) -> std::io::Result<std::fs::File> {
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
-    open_with_sharing_retry(
-        path,
-        || {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .share_mode(FILE_SHARE_READ)
-                .custom_flags(FILE_FLAG_NO_BUFFERING)
-                .open(path)
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_NO_BUFFERING)
+        .open(path)
+}
+
+fn open_file_readonly(path: &Path) -> std::io::Result<std::fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(path)
+}
+
+fn open_file_or_readonly(
+    path: &Path,
+    open_rw: impl FnMut() -> std::io::Result<std::fs::File>,
+    mut open_ro: impl FnMut() -> std::io::Result<std::fs::File>,
+    sleep: impl FnMut(Duration),
+) -> std::io::Result<(std::fs::File, bool)> {
+    match open_with_quick_sharing_retry(OPEN_FAST_SHARING_RETRIES, OPEN_FAST_SHARING_DELAY, open_rw, sleep) {
+        Ok(file) => Ok((file, false)),
+        Err(error) if is_transient_sharing_error(&error) => match open_ro() {
+            Ok(ro) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "dstorage store: sharing violation opening for write; falling back to read-only immediately and retrying promotion in background"
+                );
+                Ok((ro, true))
+            }
+            Err(_) => Err(error),
         },
+        Err(error) => Err(error),
+    }
+}
+
+fn open_file(path: &Path) -> std::io::Result<std::fs::File> {
+    open_with_sharing_retry(path, || open_file_write_once(path), std::thread::sleep)
+}
+
+fn open_file_nobuf_or_buffered_once(
+    path: &Path,
+    sector: usize,
+) -> std::io::Result<(std::fs::File, usize)> {
+    if sector == 0 {
+        return open_file_write_once(path).map(|f| (f, 0));
+    }
+    match open_file_nobuf_write_once(path) {
+        Ok(file) => Ok((file, sector)),
+        Err(error) if is_transient_sharing_error(&error) => Err(error),
+        Err(error) => {
+            tracing::debug!(
+                %error,
+                "dstorage store: FILE_FLAG_NO_BUFFERING writer handle unavailable; using buffered writer"
+            );
+            open_file_write_once(path).map(|f| (f, 0))
+        }
+    }
+}
+
+fn reopen_nobuf_data_or_readonly(
+    path: &Path,
+    existing: std::fs::File,
+    sector: usize,
+) -> std::io::Result<(std::fs::File, usize, bool)> {
+    if sector == 0 {
+        return Ok((existing, 0, false));
+    }
+    let _ = existing.sync_all();
+    drop(existing);
+    match open_with_quick_sharing_retry(
+        OPEN_FAST_SHARING_RETRIES,
+        OPEN_FAST_SHARING_DELAY,
+        || open_file_nobuf_write_once(path),
         std::thread::sleep,
-    )
+    ) {
+        Ok(file) => Ok((file, sector, false)),
+        Err(error) if is_transient_sharing_error(&error) => match open_file_readonly(path) {
+            Ok(ro) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "dstorage store: sharing violation reopening NO_BUFFERING writer; falling back to read-only"
+                );
+                Ok((ro, 0, true))
+            }
+            Err(_) => Err(error),
+        },
+        Err(error) => {
+            tracing::debug!(
+                %error,
+                "dstorage store: FILE_FLAG_NO_BUFFERING writer handle unavailable; using buffered writer"
+            );
+            let (file, ro) = open_file_or_readonly(
+                path,
+                || open_file_write_once(path),
+                || open_file_readonly(path),
+                std::thread::sleep,
+            )?;
+            Ok((file, 0, ro))
+        }
+    }
 }
 
 fn reopen_nobuf_data(
@@ -1272,14 +1396,27 @@ fn reopen_nobuf_data(
     }
     let _ = existing.sync_all();
     drop(existing);
-    match open_file_nobuf(path) {
+    match open_with_quick_sharing_retry(
+        OPEN_FAST_SHARING_RETRIES,
+        OPEN_FAST_SHARING_DELAY,
+        || open_file_nobuf_write_once(path),
+        std::thread::sleep,
+    ) {
         Ok(file) => Ok((file, sector)),
         Err(error) => {
             tracing::debug!(
                 %error,
                 "dstorage store: FILE_FLAG_NO_BUFFERING writer handle unavailable; using buffered writer"
             );
-            Ok((open_file(path)?, 0))
+            Ok((
+                open_with_quick_sharing_retry(
+                    OPEN_FAST_SHARING_RETRIES,
+                    OPEN_FAST_SHARING_DELAY,
+                    || open_file_write_once(path),
+                    std::thread::sleep,
+                )?,
+                0,
+            ))
         }
     }
 }
@@ -1540,19 +1677,19 @@ fn open_batch_handles(path: &Path, nobuf_sector: usize) -> Option<BatchHandles> 
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
     let overlapped = OpenOptions::new()
         .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_OVERLAPPED)
         .open(path)
         .ok()?;
     let sync = OpenOptions::new()
         .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .open(path)
         .ok()?;
     let nobuf_overlapped = (nobuf_sector > 0).then(|| {
         OpenOptions::new()
             .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED)
             .open(path)
             .ok()
@@ -1700,7 +1837,29 @@ fn load_with_options(
     // errors abort cleanly instead of wiping a populated store (`WL2-L1 #3d`).
     let existing_data_len = probe_existing_len(&data_path)?;
     let existing_index_len = probe_existing_len(&index_path)?;
-    let (data, index) = (open_file(&data_path)?, open_file(&index_path)?);
+    let (mut data, data_ro) = open_file_or_readonly(
+        &data_path,
+        || open_file_write_once(&data_path),
+        || open_file_readonly(&data_path),
+        std::thread::sleep,
+    )?;
+    let (mut index, index_ro) = open_file_or_readonly(
+        &index_path,
+        || open_file_write_once(&index_path),
+        || open_file_readonly(&index_path),
+        std::thread::sleep,
+    )?;
+    let mut read_only = data_ro || index_ro;
+    if read_only {
+        // Release any sole write handle so later `try_promote_writers` never self-conflicts
+        // with `ERROR_SHARING_VIOLATION (32)` on its own `FILE_SHARE_READ` handle.
+        if !data_ro {
+            data = open_file_readonly(&data_path)?;
+        }
+        if !index_ro {
+            index = open_file_readonly(&index_path)?;
+        }
+    }
     let is_ssd = store.is_ssd || super::seek_penalty(&data) == Some(false);
     let nobuf_sector = match nobuf_sector_override {
         Some(s) => s,
@@ -1746,16 +1905,26 @@ fn load_with_options(
         tail_sector: None,
         nobuf_buf: None,
         pending_zlib_evict_bytes: 0,
+        read_only,
+        nobuf_target: nobuf_sector,
+        initial_data_len: 0,
+        initial_index_len: 0,
+        stale_reset_pending: false,
     };
     let data_check = check_header(&files.data, existing_data_len)?;
     let index_check = check_header(&index, existing_index_len)?;
     if data_check != HeaderCheck::Valid || index_check != HeaderCheck::Valid {
+        if read_only {
+            return Err(std::io::Error::from_raw_os_error(32));
+        }
         let had = files.data.metadata()?.len();
         files.data.set_len(0)?;
         index.set_len(0)?;
         write_all_at(&files.data, &header, 0)?;
         write_all_at(&index, &header, 0)?;
         files.index = Some(index);
+        files.initial_data_len = HEADER;
+        files.initial_index_len = HEADER;
         store.zlib_bytes.store(0, Relaxed);
         store.small_zlib_bytes.store(0, Relaxed);
         tracing::info!(
@@ -1765,13 +1934,22 @@ fn load_with_options(
             ?index_check,
             "dstorage store: new (another decoder, format or none before)"
         );
-        let (nobuf_data, active_nobuf) = reopen_nobuf_data(&dir.join("data.bin"), files.data, nobuf_sector)?;
+        let (nobuf_data, active_nobuf, reopened_ro) =
+            reopen_nobuf_data_or_readonly(&data_path, files.data, nobuf_sector)?;
         files.data = nobuf_data;
         files.nobuf_sector = active_nobuf;
+        if reopened_ro {
+            if let Ok(ro_index) = open_file_readonly(&index_path) {
+                files.index = Some(ro_index);
+            }
+            files.read_only = true;
+        }
         return Ok(files);
     }
     let data_len = files.data.metadata()?.len();
     let index_len = index.metadata()?.len();
+    files.initial_data_len = data_len;
+    files.initial_index_len = index_len;
     let whole = (index_len - HEADER) as usize / INDEX_RECORD;
     let mut map = IndexMap::with_capacity_and_hasher(whole, Default::default());
     let mut bad = 0u64;
@@ -1852,11 +2030,15 @@ fn load_with_options(
         files.head = HEADER;
         files.data_len = HEADER;
         files.index_end = HEADER;
-        index.set_len(HEADER)?;
-    } else if index_len > files.index_end {
+        if read_only {
+            files.stale_reset_pending = true;
+        } else {
+            index.set_len(HEADER)?;
+        }
+    } else if !read_only && index_len > files.index_end {
         index.set_len(files.index_end)?;
     }
-    if data_len > files.data_len {
+    if !read_only && data_len > files.data_len {
         files.data.set_len(files.data_len)?;
     }
     files.index = Some(index);
@@ -1950,12 +2132,120 @@ fn load_with_options(
         bad_records = bad,
         torn_index_bytes = index_len - files.index_end,
         unindexed_data_bytes = data_len - files.data_len,
+        read_only,
         "dstorage store: read"
     );
-    let (nobuf_data, active_nobuf) = reopen_nobuf_data(&dir.join("data.bin"), files.data, nobuf_sector)?;
-    files.data = nobuf_data;
-    files.nobuf_sector = active_nobuf;
+    if !read_only {
+        let (nobuf_data, active_nobuf, reopened_ro) =
+            reopen_nobuf_data_or_readonly(&data_path, files.data, nobuf_sector)?;
+        files.data = nobuf_data;
+        files.nobuf_sector = active_nobuf;
+        if reopened_ro {
+            read_only = true;
+            files.read_only = true;
+            if let Ok(ro_index) = open_file_readonly(&index_path) {
+                files.index = Some(ro_index);
+            }
+        }
+    }
+    let _ = read_only;
     Ok(files)
+}
+
+/// Attempts non-blocking promotion of read-only store handles to read-write once
+/// an AV scan / sharing lock clears (`BNT-083`). Returns `Ok(false)` on err 32/33
+/// so the caller keeps serving cached hits read-only and retries later.
+fn try_promote_writers(files: &mut Files) -> std::io::Result<bool> {
+    if !files.read_only {
+        return Ok(true);
+    }
+    let data_path = files.dir.join("data.bin");
+    let index_path = files.dir.join("index.bin");
+    let need_data_trunc = files.stale_reset_pending || files.initial_data_len > files.data_len;
+    let (new_data, active_nobuf) = if need_data_trunc {
+        // Unaligned `SetEndOfFile` requires a buffered handle before reopening NO_BUFFERING.
+        match open_file_write_once(&data_path) {
+            Ok(file) => (file, 0),
+            Err(error) if is_transient_sharing_error(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    } else {
+        match open_file_nobuf_or_buffered_once(&data_path, files.nobuf_target) {
+            Ok(pair) => pair,
+            Err(error) if is_transient_sharing_error(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    };
+    let new_index = match open_file_write_once(&index_path) {
+        Ok(file) => file,
+        Err(error) if is_transient_sharing_error(&error) => {
+            drop(new_data);
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    let cur_data_len = new_data.metadata()?.len();
+    let cur_index_len = new_index.metadata()?.len();
+    if cur_data_len != files.initial_data_len || cur_index_len != files.initial_index_len {
+        return Err(std::io::Error::other(
+            "store files changed externally while opened read-only",
+        ));
+    }
+    let expected = header();
+    let mut found = [0u8; HEADER as usize];
+    // Never issue a 48-byte `read_all_at` on a `FILE_FLAG_NO_BUFFERING` handle;
+    // `files.data` is guaranteed buffered read-only while `files.read_only` is true.
+    let data_hdr_handle = if active_nobuf > 0 { &files.data } else { &new_data };
+    read_all_at(data_hdr_handle, &mut found, 0)?;
+    if found != expected {
+        return Err(std::io::Error::other(
+            "data.bin header changed while opened read-only",
+        ));
+    }
+    read_all_at(&new_index, &mut found, 0)?;
+    if found != expected {
+        return Err(std::io::Error::other(
+            "index.bin header changed while opened read-only",
+        ));
+    }
+    let target_data_len = if files.stale_reset_pending { HEADER } else { files.data_len };
+    let target_index_len = if files.stale_reset_pending { HEADER } else { files.index_end };
+    if files.stale_reset_pending || cur_index_len > target_index_len {
+        new_index.set_len(target_index_len)?;
+        files.initial_index_len = target_index_len;
+    }
+    if files.stale_reset_pending || cur_data_len > target_data_len {
+        new_data.set_len(target_data_len)?;
+        files.initial_data_len = target_data_len;
+    }
+    files.stale_reset_pending = false;
+    let (final_data, final_nobuf) = if need_data_trunc && files.nobuf_target > 0 {
+        let (reopened, active, reopened_ro) =
+            reopen_nobuf_data_or_readonly(&data_path, new_data, files.nobuf_target)?;
+        if reopened_ro {
+            files.data = reopened;
+            if let Ok(ro_index) = open_file_readonly(&index_path) {
+                files.index = Some(ro_index);
+            }
+            files.nobuf_sector = 0;
+            return Ok(false);
+        }
+        (reopened, active)
+    } else {
+        (new_data, active_nobuf)
+    };
+    files.data = final_data;
+    files.index = Some(new_index);
+    files.nobuf_sector = final_nobuf;
+    files.tail_sector = None;
+    files.read_only = false;
+    WRITING.store(true, Release);
+    tracing::info!(
+        dir = %files.dir.display(),
+        nobuf_sector = final_nobuf,
+        "dstorage store: promoted read-only cache handles to read-write"
+    );
+    Ok(true)
 }
 
 /// Writes `index.bin` anew with the entries in `store`'s index: aside to
@@ -1971,12 +2261,33 @@ fn rewrite_index(store: &Store, files: &mut Files) -> std::io::Result<()> {
     // Renaming over needs our handle closed (it does not share deletion).
     drop(files.index.take());
     let renamed = written.and_then(|()| std::fs::rename(&tmp, files.dir.join("index.bin")));
-    let index = open_file(&files.dir.join("index.bin"))?;
+    let index_path = files.dir.join("index.bin");
+    let (index, index_ro) = open_file_or_readonly(
+        &index_path,
+        || open_file_write_once(&index_path),
+        || open_file_readonly(&index_path),
+        std::thread::sleep,
+    )?;
     if renamed.is_ok() {
         files.index_end = bytes.len() as u64;
         files.pending_zlib_evict_bytes = 0;
     }
     files.index = Some(index);
+    if index_ro {
+        if let Ok(ro_data) = open_file_readonly(&files.dir.join("data.bin")) {
+            files.data = ro_data;
+        }
+        files.nobuf_sector = 0;
+        files.tail_sector = None;
+        files.initial_data_len = files.data.metadata().map(|m| m.len()).unwrap_or(files.data_len);
+        files.initial_index_len = files
+            .index
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .map_or(files.index_end, |m| m.len());
+        files.read_only = true;
+        WRITING.store(false, Release);
+    }
     renamed
 }
 
@@ -2012,10 +2323,28 @@ fn next_entry_with(
 }
 
 /// The writer: stores each queued entry, reusing a scratch buffer across writes
-/// and dropping idle scratch/recycled buffers after [`WRITER_IDLE`].
+/// and dropping idle scratch/recycled buffers after [`WRITER_IDLE`]. While the
+/// store is opened read-only under a sharing violation, retries writer promotion
+/// every [`PROMOTE_RETRY_INTERVAL`] without stalling cache hits.
 fn write(store: &Store, mut files: Files) {
     let mut write_buf = Vec::new();
     loop {
+        if files.read_only {
+            match try_promote_writers(&mut files) {
+                Ok(true) => continue,
+                Ok(false) => {
+                    std::thread::sleep(PROMOTE_RETRY_INTERVAL);
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "dstorage store: staying read-only (cannot promote writer handles)");
+                    let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    WRITING.store(false, Release);
+                    queue.clear();
+                    return;
+                }
+            }
+        }
         let Some(entry) = next_entry_with(store, &WRITING, WRITER_IDLE, &mut || {
             write_buf = Vec::new();
             files.nobuf_buf = None;
@@ -2138,6 +2467,9 @@ fn write_one_with(
     if need_rewrite {
         if let Err(error) = rewrite_index(store, files) {
             tracing::debug!(%error, "dstorage store: the index was not written anew; it is replayed whole next start");
+        }
+        if files.read_only {
+            return Ok(());
         }
     }
     if files.index.is_none() {
@@ -2398,7 +2730,7 @@ impl Reader {
             self.ahead.reset();
             self.open = OpenOptions::new()
                 .read(true)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
                 .open(path)
                 .ok()
                 .map(|file| (path.to_path_buf(), file));
@@ -2415,7 +2747,7 @@ impl Reader {
         if !matches {
             self.nobuf = OpenOptions::new()
                 .read(true)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
                 .custom_flags(FILE_FLAG_NO_BUFFERING)
                 .open(path)
                 .ok()
@@ -3728,6 +4060,11 @@ mod tests {
             tail_sector: None,
             nobuf_buf: None,
             pending_zlib_evict_bytes: 0,
+            read_only: false,
+            nobuf_target: sector,
+            initial_data_len: HEADER,
+            initial_index_len: HEADER,
+            stale_reset_pending: false,
         };
         let mut model = hdr.to_vec();
 
@@ -4242,6 +4579,88 @@ mod tests {
         assert_eq!(store.small_zlib_bytes.load(Relaxed), rec_small * 2);
 
         drop(files);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readonly_fallback_serves_cached_hits_on_sharing_violation_and_promotes() {
+        let dir = dir("ro-fallback");
+        let f = file();
+        let payload = bytes(23, 4096);
+        let more = bytes(29, 2048);
+        {
+            let store = store_in(&dir, 1 << 20);
+            let mut files = load_with_options(&store, &dir, 0, Some(0)).unwrap();
+            assert!(!files.read_only);
+            put(&store, &mut files, &f, 0, &payload);
+            assert_eq!(get(&store, &f, 0, payload.len() as u32), Some(payload.clone()));
+        }
+
+        // Simulate AV scanner holding a read lock without FILE_SHARE_WRITE on data.bin.
+        let data_path = dir.join("data.bin");
+        let av_lock = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(&data_path)
+            .unwrap();
+
+        // Quick-retry helper stops at OPEN_FAST_SHARING_RETRIES (250 ms) and falls back to RO.
+        let mut sleeps = Vec::new();
+        let mut attempts = 0usize;
+        let (ro_file, ro_flag) = open_file_or_readonly(
+            &data_path,
+            || {
+                attempts += 1;
+                Err(std::io::Error::from_raw_os_error(32))
+            },
+            || open_file_readonly(&data_path),
+            |d| sleeps.push(d),
+        )
+        .unwrap();
+        assert!(ro_flag);
+        assert_eq!(attempts, OPEN_FAST_SHARING_RETRIES + 1);
+        assert_eq!(sleeps.len(), OPEN_FAST_SHARING_RETRIES);
+        let waited_ms: u64 = sleeps.iter().map(|d| d.as_millis() as u64).sum();
+        assert!(waited_ms <= 250);
+        drop(ro_file);
+
+        // Fatal error (err 5) aborts immediately without sleeping or RO fallback.
+        let mut fatal_sleeps = 0usize;
+        let mut ro_called = false;
+        let err = open_file_or_readonly(
+            &data_path,
+            || Err(std::io::Error::from_raw_os_error(5)),
+            || {
+                ro_called = true;
+                open_file_readonly(&data_path)
+            },
+            |_| fatal_sleeps += 1,
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(5));
+        assert_eq!(fatal_sleeps, 0);
+        assert!(!ro_called);
+
+        // Real `load_with_options` opens read-only while AV lock is held and serves hits!
+        let ro_store = store_in(&dir, 1 << 20);
+        let mut ro_files = load_with_options(&ro_store, &dir, 0, Some(0)).unwrap();
+        assert!(ro_files.read_only);
+        assert_eq!(get(&ro_store, &f, 0, payload.len() as u32), Some(payload.clone()));
+        assert!(!try_promote_writers(&mut ro_files).unwrap());
+        assert!(ro_files.read_only);
+
+        // Once the AV scanner releases data.bin, promotion succeeds and new writes persist.
+        drop(av_lock);
+        assert!(try_promote_writers(&mut ro_files).unwrap());
+        assert!(!ro_files.read_only);
+        put(&ro_store, &mut ro_files, &f, 8192, &more);
+        drop((ro_store, ro_files));
+
+        let final_store = store_in(&dir, 1 << 20);
+        let final_files = load_with_options(&final_store, &dir, 0, Some(0)).unwrap();
+        assert_eq!(get(&final_store, &f, 0, payload.len() as u32), Some(payload));
+        assert_eq!(get(&final_store, &f, 8192, more.len() as u32), Some(more));
+        drop(final_files);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

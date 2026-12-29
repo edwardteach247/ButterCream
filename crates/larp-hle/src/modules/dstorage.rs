@@ -2842,12 +2842,239 @@ type QueueRef = *const Instance<Queue>;
 /// Every queue's requests, run by a pool of workers.
 struct Scheduler {
     lanes: Mutex<Lanes>,
-    /// Requests to start, or staging space freed.
-    work: Condvar,
+    /// Dedicated wake queues per worker class so single-command submits wake
+    /// only `min(added, idle)` matching workers without thundering herds or
+    /// letting a `fast_only` worker swallow a bulk read.
+    work_fast: Condvar,
+    work_bulk: Condvar,
+    /// Started worker counts per lane class (published once before `scheduler()` returns).
+    workers_fast: AtomicUsize,
+    workers_bulk: AtomicUsize,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
     /// Active waiters blocked on `finished` (avoids spurious `notify_all` syscalls).
     finished_waiters: AtomicUsize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SubmitWake {
+    fast_added: usize,
+    bulk_added: usize,
+}
+
+/// Wakes up to `min(added, idle)` sleeping workers for a submit, falling back
+/// to `all()` only when staging starvation requires re-evaluating every worker
+/// or when all workers are idle and `added >= workers`.
+fn wake_worker_count(
+    added: usize,
+    idle: usize,
+    workers: usize,
+    starved: bool,
+    mut one: impl FnMut(),
+    all: impl FnOnce(),
+) -> usize {
+    if added == 0 || workers == 0 {
+        0
+    } else if starved || (idle >= workers && added >= workers) {
+        all();
+        workers
+    } else {
+        let n = added.min(idle);
+        for _ in 0..n {
+            one();
+        }
+        n
+    }
+}
+
+/// Maximum single blocking read size eligible for temporary `THREAD_PRIORITY_ABOVE_NORMAL`
+/// drive-wait elevation (`02-larpcity` `drive_wait.rs`); larger reads spend more time
+/// copying out of the OS file cache.
+const DRIVE_WAIT_MAX_BYTES: usize = 1 << 20;
+
+/// RAII guard elevating a `THREAD_PRIORITY_NORMAL` worker to
+/// `THREAD_PRIORITY_ABOVE_NORMAL` strictly across a blocking drive read so the
+/// OS scheduler wakes it promptly when NVMe/OS I/O completes. Unconditionally
+/// restores `THREAD_PRIORITY_NORMAL` on drop and never alters `shield::Guard`
+/// (`HIGHEST`) or `BELOW_NORMAL` threads.
+struct DriveWaitGuard {
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl DriveWaitGuard {
+    #[inline]
+    fn raise(bytes: usize) -> Option<Self> {
+        if bytes > DRIVE_WAIT_MAX_BYTES || on_wine() {
+            return None;
+        }
+        Self::raise_unchecked()
+    }
+
+    #[cfg_attr(not(test), inline)]
+    fn raise_unchecked() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority,
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        // SAFETY: pseudo-handle denotes only the calling thread's priority.
+        let raised = unsafe {
+            let this = GetCurrentThread();
+            GetThreadPriority(this) == THREAD_PRIORITY_NORMAL
+                && SetThreadPriority(this, THREAD_PRIORITY_ABOVE_NORMAL) != 0
+        };
+        raised.then_some(Self {
+            _not_send: std::marker::PhantomData,
+        })
+    }
+}
+
+impl Drop for DriveWaitGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+        };
+        // SAFETY: `raise_unchecked` only constructs `Self` from `THREAD_PRIORITY_NORMAL`
+        // and `_not_send` prevents cross-thread drop.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        }
+    }
+}
+
+/// Adjacent same-file read coalescing bounds (`S-06`, `02-larpcity` `joined.rs`).
+const COALESCE_MAX_OPS: usize = 16;
+const COALESCE_MAX_BYTES: u64 = 256 << 10;
+const COALESCE_MAX_GAP: u64 = 4 << 10;
+
+static COALESCED_READ_RUNS: AtomicU64 = AtomicU64::new(0);
+static COALESCED_READ_REQS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CoalescePiece {
+    batch_idx: usize,
+    file: usize,
+    options: u64,
+    at: u64,
+    end: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CoalescedMember {
+    batch_idx: usize,
+    off: usize,
+    len: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CoalescedRun {
+    offset: u64,
+    span: usize,
+    members: Vec<CoalescedMember>,
+}
+
+enum CoalescedBacking {
+    Retained(Vec<u8>),
+    Aligned { buf: AlignedBuf, range: AlignedRange },
+}
+
+impl CoalescedBacking {
+    #[inline]
+    fn as_slice(&self, off: usize, len: usize) -> &[u8] {
+        match self {
+            Self::Retained(buf) => &buf[off..off + len],
+            Self::Aligned { buf, range } => {
+                let start = range.head_skip + off;
+                &buf.as_slice(start + len)[start..start + len]
+            }
+        }
+    }
+}
+
+struct CoalescedBuf {
+    backing: CoalescedBacking,
+    span: usize,
+    offset: u64,
+    batch_idx: usize,
+}
+
+fn coalesce_runs_from_pieces(pieces: &[CoalescePiece]) -> Vec<CoalescedRun> {
+    if pieces.len() < 2 {
+        return Vec::new();
+    }
+    let mut sorted: Vec<CoalescePiece> = pieces.to_vec();
+    sorted.sort_unstable_by_key(|p| (p.file, p.options, p.at, p.end, p.batch_idx));
+    let mut runs = Vec::new();
+    let mut i = 0usize;
+    while i < sorted.len() {
+        let first = sorted[i];
+        let mut run_end = first.end;
+        let mut j = i + 1;
+        while j < sorted.len() && j - i < COALESCE_MAX_OPS {
+            let next = sorted[j];
+            if next.file != first.file || next.options != first.options {
+                break;
+            }
+            let gap_ok = if next.at >= run_end {
+                next.at.checked_sub(run_end).is_some_and(|gap| gap <= COALESCE_MAX_GAP)
+            } else {
+                true
+            };
+            let new_end = run_end.max(next.end);
+            let span = new_end.saturating_sub(first.at);
+            if !gap_ok || span > COALESCE_MAX_BYTES {
+                break;
+            }
+            run_end = new_end;
+            j += 1;
+        }
+        if j - i >= 2 {
+            let offset = first.at;
+            let span = (run_end - offset) as usize;
+            let members = sorted[i..j]
+                .iter()
+                .map(|p| CoalescedMember {
+                    batch_idx: p.batch_idx,
+                    off: (p.at - offset) as usize,
+                    len: (p.end - p.at) as usize,
+                })
+                .collect();
+            runs.push(CoalescedRun { offset, span, members });
+        }
+        i = j;
+    }
+    runs
+}
+
+fn coalesce_piece(batch_idx: usize, req: &Request, into: Option<&Destination>) -> Option<CoalescePiece> {
+    let options = req.options;
+    if options & !ZLIB != 0
+        || req.source.is_null()
+        || req.destination.is_null()
+        || req.source_size == 0
+        || u64::from(req.source_size) > COALESCE_MAX_BYTES
+    {
+        return None;
+    }
+    if (options & ZLIB == 0)
+        && (req.source_size > req.destination_size
+            || !matches!(into, Some(Destination::Title | Destination::Buffer(_))))
+    {
+        return None;
+    }
+    if (options & ZLIB != 0) && store_wanted(req, file_id(req)).is_some() {
+        return None;
+    }
+    if check_file_range(req).is_err() {
+        return None;
+    }
+    let end = req.offset.checked_add(u64::from(req.source_size))?;
+    Some(CoalescePiece {
+        batch_idx,
+        file: req.source as usize,
+        options,
+        at: req.offset,
+        end,
+    })
 }
 
 /// Priority weights per class (low=-1, normal=0, high=1, real-time=2), as the
@@ -2993,6 +3220,9 @@ struct Lanes {
     barrier_prio: bool,
     /// Consecutive polled-realtime overrides served since the last ordinary winner.
     barrier_overrides: u8,
+    /// Sleeping workers blocked inside `work_fast` / `work_bulk` (guarded by `lanes`).
+    idle_fast: usize,
+    idle_bulk: usize,
 }
 
 /// A queue's requests in the scheduler.
@@ -3157,8 +3387,13 @@ fn scheduler() -> Option<&'static Scheduler> {
                     oldest: order_oldest(),
                     barrier_prio: barrier_prio_enabled(),
                     barrier_overrides: 0,
+                    idle_fast: 0,
+                    idle_bulk: 0,
                 }),
-                work: Condvar::new(),
+                work_fast: Condvar::new(),
+                work_bulk: Condvar::new(),
+                workers_fast: AtomicUsize::new(0),
+                workers_bulk: AtomicUsize::new(0),
                 finished: Condvar::new(),
                 finished_waiters: AtomicUsize::new(0),
             })
@@ -3203,41 +3438,51 @@ fn scheduler() -> Option<&'static Scheduler> {
         let is_hybrid = larp_gpu::cpus::is_hybrid();
         let ecores = larp_gpu::cpus::e_core_mask().count_ones() as usize;
         let pin_bulk_ecores = should_pin_bulk_ecores(is_hybrid, ecores);
-        let started = (0..workers)
-            .filter(|&i| {
-                let fast_only = i < fast_workers;
-                let shield_burst = effective_shield_burst(
-                    fast_workers,
-                    i,
-                    shared_behind,
-                    shield_env_present,
-                );
-                let shield_reader = if fast_only || fast_workers == 0 {
-                    i
+        let mut started_fast = 0usize;
+        let mut started_bulk = 0usize;
+        for i in 0..workers {
+            let fast_only = i < fast_workers;
+            let shield_burst = effective_shield_burst(
+                fast_workers,
+                i,
+                shared_behind,
+                shield_env_present,
+            );
+            let shield_reader = if fast_only || fast_workers == 0 {
+                i
+            } else {
+                usize::MAX
+            };
+            let name = if fast_only {
+                format!("dstorage-fast-{i}")
+            } else {
+                format!("dstorage-bulk-{}", i - fast_workers)
+            };
+            if std::thread::Builder::new()
+                .name(name)
+                .spawn(move || {
+                    work(
+                        scheduler,
+                        fast_only,
+                        !fast_only && !keep_normal,
+                        pin_bulk_ecores,
+                        unpin_pending,
+                        shield_burst,
+                        shield_reader,
+                    )
+                })
+                .is_ok()
+            {
+                if fast_only {
+                    started_fast += 1;
                 } else {
-                    usize::MAX
-                };
-                let name = if fast_only {
-                    format!("dstorage-fast-{i}")
-                } else {
-                    format!("dstorage-bulk-{}", i - fast_workers)
-                };
-                std::thread::Builder::new()
-                    .name(name)
-                    .spawn(move || {
-                        work(
-                            scheduler,
-                            fast_only,
-                            !fast_only && !keep_normal,
-                            pin_bulk_ecores,
-                            unpin_pending,
-                            shield_burst,
-                            shield_reader,
-                        )
-                    })
-                    .is_ok()
-            })
-            .count();
+                    started_bulk += 1;
+                }
+            }
+        }
+        let started = started_fast + started_bulk;
+        scheduler.workers_fast.store(started_fast, Ordering::Release);
+        scheduler.workers_bulk.store(started_bulk, Ordering::Release);
         update_large_unbuf_cap(
             total_ram_gib(),
             larp_gpu::commit_pressure::last_headroom_bytes().map(|b| b >> 30),
@@ -3268,6 +3513,71 @@ fn scheduler() -> Option<&'static Scheduler> {
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         larp_tracy::lock_mutex(&self.lanes, larp_tracy::location!("lock wait: dstorage::lanes"))
+    }
+
+    #[inline]
+    fn notify_starved(&self) {
+        self.work_fast.notify_all();
+        self.work_bulk.notify_all();
+    }
+
+    fn wake_for(
+        &self,
+        wake: SubmitWake,
+        idle_fast: usize,
+        idle_bulk: usize,
+        starved: bool,
+        world_drawn: Option<std::time::Duration>,
+    ) {
+        if wake.fast_added == 0 && wake.bulk_added == 0 {
+            return;
+        }
+        if starved {
+            self.notify_starved();
+            return;
+        }
+        let workers_fast = self.workers_fast.load(Ordering::Acquire);
+        let workers_bulk = self.workers_bulk.load(Ordering::Acquire);
+        let mut fast_need = wake.fast_added;
+        let mut bulk_need = wake.bulk_added;
+        if workers_fast == 0 {
+            bulk_need = bulk_need.saturating_add(fast_need);
+            fast_need = 0;
+        } else if workers_bulk == 0 {
+            fast_need = fast_need.saturating_add(bulk_need);
+            bulk_need = 0;
+        }
+        let woken_fast = wake_worker_count(
+            fast_need,
+            idle_fast,
+            workers_fast,
+            false,
+            || self.work_fast.notify_one(),
+            || self.work_fast.notify_all(),
+        );
+        let fast_overflow = fast_need.saturating_sub(idle_fast);
+        let _ = wake_worker_count(
+            bulk_need.saturating_add(fast_overflow),
+            idle_bulk,
+            workers_bulk,
+            false,
+            || self.work_bulk.notify_one(),
+            || self.work_bulk.notify_all(),
+        );
+        if fast_worker_can_steal_bulk(true, world_drawn) {
+            let bulk_overflow = bulk_need.saturating_sub(idle_bulk);
+            let fast_remaining = idle_fast.saturating_sub(woken_fast);
+            if bulk_overflow > 0 && fast_remaining > 0 {
+                let _ = wake_worker_count(
+                    bulk_overflow,
+                    fast_remaining,
+                    workers_fast,
+                    false,
+                    || self.work_fast.notify_one(),
+                    || self.work_fast.notify_all(),
+                );
+            }
+        }
     }
 
     #[inline]
@@ -3521,7 +3831,7 @@ fn run_detile_task(scheduler: &'static Scheduler, task: DetileTask, wakes: &mut 
     };
     wake_status_addrs(wakes);
     if starved {
-        scheduler.work.notify_all();
+        scheduler.notify_starved();
     }
     scheduler.notify_finished();
 }
@@ -4497,6 +4807,13 @@ enum BatchSlot {
         len: usize,
         op: usize,
     },
+    /// Slice of a coalesced adjacent same-file read owned by `coalesced_bufs` for Phase 3.
+    Coalesced {
+        run_idx: usize,
+        off: usize,
+        len: usize,
+        op: usize,
+    },
 }
 
 enum SlotGiveBack {
@@ -4783,6 +5100,7 @@ fn execute_batch_slot(
     job: &Job,
     slot: Option<BatchSlot>,
     batch_op_results: &[Result<usize, HRESULT>],
+    coalesced_bufs: &[CoalescedBuf],
     mip_normal: bool,
     cache_io_skipped: bool,
     non_ioring: bool,
@@ -4978,6 +5296,28 @@ fn execute_batch_slot(
             give_back = SlotGiveBack::Aligned(buf, range.len);
             res
         }
+        Some(BatchSlot::Coalesced { run_idx, off, len, op: op_i }) => {
+            if batch_op_results.get(op_i).is_some_and(Result::is_ok)
+                && let Some(cb) = coalesced_bufs.get(run_idx)
+            {
+                execute_with_preread_inner(
+                    &job.request,
+                    job.into.as_ref(),
+                    Some(cb.backing.as_slice(off, len)),
+                    cache_io_skipped,
+                    non_ioring,
+                )
+            } else {
+                // Safe per-request fallback if a combined read hit EOF or an I/O error.
+                execute_with_preread_inner(
+                    &job.request,
+                    job.into.as_ref(),
+                    None,
+                    cache_io_skipped,
+                    non_ioring,
+                )
+            }
+        }
         None => execute_with_preread_inner(
             &job.request,
             job.into.as_ref(),
@@ -5070,7 +5410,7 @@ fn work(
                 drop(lanes);
                 wake_status_addrs(&mut wakes);
                 if pending_starved {
-                    scheduler.work.notify_all();
+                    scheduler.notify_starved();
                 }
                 if pending_finished {
                     scheduler.notify_finished();
@@ -5086,9 +5426,24 @@ fn work(
                 let pool_left = shared_aligned_pool()
                     .idle_remaining(std::time::Instant::now(), scratch::IDLE);
                 let holds_any_scratch = holds_local_scratch || pool_left.is_some();
+                let work_cv = if fast_only {
+                    &scheduler.work_fast
+                } else {
+                    &scheduler.work_bulk
+                };
                 if !holds_reuse && !holds_any_scratch {
                     idle_since = None;
-                    lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+                    if fast_only {
+                        lanes.idle_fast += 1;
+                    } else {
+                        lanes.idle_bulk += 1;
+                    }
+                    lanes = work_cv.wait(lanes).unwrap_or_else(|e| e.into_inner());
+                    if fast_only {
+                        lanes.idle_fast = lanes.idle_fast.saturating_sub(1);
+                    } else {
+                        lanes.idle_bulk = lanes.idle_bulk.saturating_sub(1);
+                    }
                 } else {
                     let since = *idle_since.get_or_insert_with(std::time::Instant::now);
                     let elapsed = since.elapsed();
@@ -5129,10 +5484,20 @@ fn work(
                             std::time::Duration::MAX
                         };
                         let left = left_local.min(left_pool).min(left_reuse);
-                        lanes = match scheduler.work.wait_timeout(lanes, left) {
+                        if fast_only {
+                            lanes.idle_fast += 1;
+                        } else {
+                            lanes.idle_bulk += 1;
+                        }
+                        lanes = match work_cv.wait_timeout(lanes, left) {
                             Ok((lanes, _)) => lanes,
                             Err(e) => e.into_inner().0,
                         };
+                        if fast_only {
+                            lanes.idle_fast = lanes.idle_fast.saturating_sub(1);
+                        } else {
+                            lanes.idle_bulk = lanes.idle_bulk.saturating_sub(1);
+                        }
                     }
                 }
                 lanes.start_batch_with_policy_ex(
@@ -5155,7 +5520,7 @@ fn work(
         };
         wake_status_addrs(&mut wakes);
         if pending_starved {
-            scheduler.work.notify_all();
+            scheduler.notify_starved();
         }
         if pending_finished {
             scheduler.notify_finished();
@@ -5217,13 +5582,127 @@ fn work(
         let mut batch_slots: Vec<Option<BatchSlot>> = Vec::new();
         let mut batch_op_results: Vec<Result<usize, HRESULT>> = Vec::new();
         let mut batch_cache_skipped: Vec<bool> = Vec::new();
+        let mut coalesced_bufs: Vec<CoalescedBuf> = Vec::new();
         let mut rescued_direct: Option<(usize, u64)> = None;
-        if batch.len() > 1 && use_ioring {
-            batch_slots.resize_with(batch.len(), || None);
+        if batch.len() > 1 {
             batch_cache_skipped.resize(batch.len(), false);
+            let mut coalesce_pieces: Vec<CoalescePiece> = Vec::new();
+            for (idx, job) in batch.iter().enumerate() {
+                let req = &job.request;
+                if (req.options & (ZLIB | BCPACK) != 0)
+                    && (req.options & (PAGE_DESTINATION | MEMORY_SOURCE) == 0)
+                    && (req.options & !(ZLIB | BCPACK | MEMORY_SOURCE) == 0)
+                    && !req.source.is_null()
+                    && !req.destination.is_null()
+                    && req.source_size != 0
+                    && should_skip_zlib_cache_io(zlib_ram_cache(), req, file_id(req))
+                {
+                    batch_cache_skipped[idx] = true;
+                    if !use_ioring {
+                        record_zlib_cache_hit_io_skip(true);
+                    }
+                    continue;
+                }
+                if let Some(piece) = coalesce_piece(idx, req, job.into.as_ref()) {
+                    coalesce_pieces.push(piece);
+                }
+            }
+            let coalesced_runs = coalesce_runs_from_pieces(&coalesce_pieces);
+            let mut coalesced_member = vec![false; batch.len()];
+            if !coalesced_runs.is_empty() {
+                batch_slots.resize_with(batch.len(), || None);
+                coalesced_bufs.reserve(coalesced_runs.len());
+                let mut merged_reqs = 0u64;
+                for run in coalesced_runs {
+                    let run_idx = coalesced_bufs.len();
+                    let rep_idx = run.members[0].batch_idx;
+                    let rep_req = &batch[rep_idx].request;
+                    // SAFETY: `coalesce_piece` verified a live file-backed `QueuedRequest` ref.
+                    let entry = &unsafe { &*rep_req.source.cast::<Instance<File>>() }.state;
+                    let backing = if let Some((_, sector)) = entry.active_unbuffered(run.span)
+                        && entry.probe_unbuffered()
+                        && let Some(range) = align_unbuffered_range(run.offset, run.span, sector)
+                        && let Some(buf) = scratch.take_aligned(range.len, sector)
+                    {
+                        CoalescedBacking::Aligned { buf, range }
+                    } else {
+                        CoalescedBacking::Retained(scratch.take_retained(run.span))
+                    };
+                    coalesced_bufs.push(CoalescedBuf {
+                        backing,
+                        span: run.span,
+                        offset: run.offset,
+                        batch_idx: rep_idx,
+                    });
+                    merged_reqs += run.members.len() as u64;
+                    for member in run.members {
+                        coalesced_member[member.batch_idx] = true;
+                        batch_slots[member.batch_idx] = Some(BatchSlot::Coalesced {
+                            run_idx,
+                            off: member.off,
+                            len: member.len,
+                            op: run_idx,
+                        });
+                    }
+                }
+                COALESCED_READ_RUNS.fetch_add(coalesced_bufs.len() as u64, Ordering::Relaxed);
+                COALESCED_READ_REQS.fetch_add(merged_reqs, Ordering::Relaxed);
+            }
+            if !use_ioring && !coalesced_bufs.is_empty() {
+                let _zone = larp_tracy::zone!("dstorage: read coalesced");
+                batch_op_results.reserve(coalesced_bufs.len());
+                hitch_phase(larp_gpu::hitch::DstoragePhase::Read, || {
+                    stats::timed(Phase::Read, || {
+                        for cb in coalesced_bufs.iter_mut() {
+                            let rep_req = &batch[cb.batch_idx].request;
+                            // SAFETY: representative job holds a live `QueuedRequest` ref on `File`.
+                            let entry = &unsafe { &*rep_req.source.cast::<Instance<File>>() }.state;
+                            let res = match &mut cb.backing {
+                                CoalescedBacking::Retained(buf) => {
+                                    read_entry_into(entry, cb.offset, &mut buf[..cb.span], false)
+                                        .map(|()| cb.span)
+                                }
+                                CoalescedBacking::Aligned { buf, range } => {
+                                    let fg = read_is_foreground(
+                                        mip_normal,
+                                        batch[cb.batch_idx].class,
+                                        batch[cb.batch_idx].into.as_ref(),
+                                    );
+                                    if let Some((ub, sector)) =
+                                        entry.active_unbuffered_for(cb.span, fg)
+                                    {
+                                        let _drive_wait = DriveWaitGuard::raise(range.len);
+                                        match read_unbuffered_aligned_buf(
+                                            entry,
+                                            ub,
+                                            sector,
+                                            range.offset,
+                                            buf,
+                                            range.len,
+                                            range.head_skip + cb.span,
+                                            false,
+                                        ) {
+                                            Some(Ok(())) => Ok(range.head_skip + cb.span),
+                                            Some(Err(hr)) => Err(hr),
+                                            None => Err(E_FAIL),
+                                        }
+                                    } else {
+                                        Err(E_FAIL)
+                                    }
+                                }
+                            };
+                            batch_op_results.push(res);
+                        }
+                    })
+                });
+            }
+            if use_ioring {
+            if batch_slots.is_empty() {
+                batch_slots.resize_with(batch.len(), || None);
+            }
             let store_handles = store::batch_read_handles();
             let store_direct_ok = store::direct() && !store::check();
-            let mut planned_ops = 0usize;
+            let mut planned_ops = coalesced_bufs.len();
 
             let plan_archive_slot =
                 |req: &Request, scratch: &mut BatchScratch, op: usize, allow_plain_direct: bool| -> BatchSlot {
@@ -5251,6 +5730,9 @@ fn work(
                     }
                 };
             for (idx, job) in batch.iter().enumerate() {
+                if coalesced_member[idx] || batch_cache_skipped[idx] {
+                    continue;
+                }
                 let req = &job.request;
                 let opts = req.options;
                 if opts & (PAGE_DESTINATION | MEMORY_SOURCE) != 0
@@ -5276,13 +5758,6 @@ fn work(
                             _ => {}
                         }
                     }
-                    continue;
-                }
-                // Check in-RAM zlib chunk cache before planning a disk-store IoRing read
-                // so hot repeated chunks serve from RAM with zero disk I/O even when
-                // `LARP_DSTORAGE_STORE_ZLIB=1`.
-                if should_skip_zlib_cache_io(zlib_ram_cache(), req, file_id(req)) {
-                    batch_cache_skipped[idx] = true;
                     continue;
                 }
                 if bc != 0 || ((opts & ZLIB != 0) && store_zlib_enabled()) {
@@ -5339,13 +5814,79 @@ fn work(
                 }
             }
 
-            if planned_ops >= 2 {
+            if planned_ops >= 2 || !coalesced_bufs.is_empty() {
                 let _zone = larp_tracy::zone!("dstorage: read");
                 let store_nobuf = store::batch_nobuf_handle();
                 hitch_phase(larp_gpu::hitch::DstoragePhase::Read, || stats::timed(Phase::Read, || {
                     let mut ops: Vec<ioring::BatchReadOp<'_>> = Vec::with_capacity(planned_ops);
                     let mut op_min_bytes: Vec<usize> = Vec::with_capacity(planned_ops);
                     let mut op_is_store_nobuf: Vec<bool> = Vec::with_capacity(planned_ops);
+                    // Push coalesced adjacent-read runs first so `op_idx == run_idx`.
+                    for cb in coalesced_bufs.iter_mut() {
+                        let req = &batch[cb.batch_idx].request;
+                        let foreground = read_is_foreground(
+                            mip_normal,
+                            batch[cb.batch_idx].class,
+                            batch[cb.batch_idx].into.as_ref(),
+                        );
+                        // SAFETY: representative job holds a live `QueuedRequest` ref on `File`.
+                        let entry = unsafe { &*req.source.cast::<Instance<File>>() };
+                        let sync_file = &entry.state.file;
+                        match &mut cb.backing {
+                            CoalescedBacking::Retained(buf) => {
+                                // SAFETY: `buf` is unique to this run with `buf.len() >= cb.span`.
+                                let out =
+                                    unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr(), cb.span) };
+                                let ioring_file =
+                                    entry.state.overlapped_for(foreground).unwrap_or(sync_file);
+                                op_min_bytes.push(out.len());
+                                op_is_store_nobuf.push(false);
+                                ops.push(ioring::BatchReadOp {
+                                    ioring_file,
+                                    fallback_file: sync_file,
+                                    offset: cb.offset,
+                                    zero_copy: out.len() > IORING_REG_BOUNCE_MAX,
+                                    unbuf_sector: None,
+                                    out,
+                                    done: 0,
+                                    err: None,
+                                });
+                            }
+                            CoalescedBacking::Aligned { buf, range } => {
+                                let buf_align = buf.align();
+                                let use_ub =
+                                    entry.state.active_unbuffered(cb.span).is_some_and(|(_, s)| {
+                                        entry.state.is_unbuffered_probed()
+                                            && buf_align.is_multiple_of(s)
+                                            && is_unbuffered_aligned(
+                                                buf.as_ptr() as usize,
+                                                range.offset,
+                                                range.len,
+                                                s,
+                                            )
+                                    });
+                                // SAFETY: `ioring::read_batch` writes `[0..done]`; marked init below.
+                                let out = unsafe { buf.as_mut_io_buf(0, range.len) };
+                                let ioring_file = if use_ub {
+                                    entry.state.unbuffered_for(foreground).unwrap()
+                                } else {
+                                    entry.state.overlapped_for(foreground).unwrap_or(sync_file)
+                                };
+                                op_min_bytes.push(range.head_skip + cb.span);
+                                op_is_store_nobuf.push(false);
+                                ops.push(ioring::BatchReadOp {
+                                    ioring_file,
+                                    fallback_file: sync_file,
+                                    offset: range.offset,
+                                    zero_copy: use_ub || out.len() > IORING_REG_BOUNCE_MAX,
+                                    unbuf_sector: None,
+                                    out,
+                                    done: 0,
+                                    err: None,
+                                });
+                            }
+                        }
+                    }
                     for (idx, slot) in batch_slots.iter_mut().enumerate() {
                         let req = &batch[idx].request;
                         let foreground = read_is_foreground(mip_normal, batch[idx].class, batch[idx].into.as_ref());
@@ -5554,10 +6095,14 @@ fn work(
                                     err: None,
                                 });
                             }
-                            None => {}
+                            Some(BatchSlot::Coalesced { .. }) | None => {}
                         }
                     }
+                    let total_batch_bytes: usize =
+                        ops.iter().fold(0usize, |acc, op| acc.saturating_add(op.out.len()));
+                    let _drive_wait = DriveWaitGuard::raise(total_batch_bytes);
                     ioring::read_batch(&mut ops);
+                    drop(_drive_wait);
                     batch_op_results.reserve(ops.len());
                     for ((op, min_bytes), is_nobuf) in ops.iter().zip(op_min_bytes).zip(op_is_store_nobuf) {
                         batch_op_results.push(if let Some(ref e) = op.err {
@@ -5572,6 +6117,14 @@ fn work(
                         });
                     }
                     drop(ops);
+                    for (run_idx, cb) in coalesced_bufs.iter_mut().enumerate() {
+                        if let CoalescedBacking::Aligned { buf, range } = &mut cb.backing
+                            && let Some(Ok(done)) = batch_op_results.get(run_idx).copied()
+                        {
+                            // SAFETY: `ioring::read_batch` wrote contiguous bytes `[0..done]`.
+                            unsafe { buf.assume_init(done.min(range.len)) };
+                        }
+                    }
                     for (idx, slot) in batch_slots.iter_mut().enumerate() {
                         match slot {
                             Some(BatchSlot::ArchiveAligned { buf, range, op, .. }) => {
@@ -5660,7 +6213,7 @@ fn work(
                         Some(BatchSlot::StoreDirect { head, head_len, .. }) => {
                             scratch.give_retained(head, head_len);
                         }
-                        Some(BatchSlot::PlainDirect(_)) | None => {}
+                        Some(BatchSlot::PlainDirect(_)) | Some(BatchSlot::Coalesced { .. }) | None => {}
                     }
                 }
                 match rescued_slot {
@@ -5750,6 +6303,7 @@ fn work(
                     }
                     None => {}
                 }
+            }
             }
         }
 
@@ -6062,6 +6616,7 @@ fn work(
                                 &job,
                                 slot,
                                 &ops,
+                                &[],
                                 mip_normal,
                                 skipped,
                                 !use_ioring,
@@ -6078,6 +6633,7 @@ fn work(
                             &job,
                             slot,
                             &ops,
+                            &[],
                             mip_normal,
                             skipped,
                             !use_ioring,
@@ -6105,6 +6661,7 @@ fn work(
                     &job,
                     slot,
                     &batch_op_results,
+                    &coalesced_bufs,
                     mip_normal,
                     skipped,
                     !use_ioring,
@@ -6156,6 +6713,7 @@ fn work(
                     &job,
                     slot,
                     &batch_op_results,
+                    &coalesced_bufs,
                     mip_normal,
                     cache_skipped,
                     !use_ioring,
@@ -6166,6 +6724,12 @@ fn work(
                     _ => single_read_us,
                 };
                 record_completed(job, result, give_back, elapsed_us, read_us, direct_aligned, cache_skipped);
+            }
+        }
+        for cb in coalesced_bufs.drain(..) {
+            match cb.backing {
+                CoalescedBacking::Retained(buf) => scratch.give_retained(buf, cb.span),
+                CoalescedBacking::Aligned { buf, range } => scratch.give_aligned(buf, range.len),
             }
         }
         maybe_log_stage0_stats();
@@ -6743,9 +7307,9 @@ impl Lanes {
 
     /// Moves a queue's enqueued commands (both COM-local and lane-buffered)
     /// to the workers (on the title's Submit, or because the queue fills),
-    /// returning the number of commands submitted and collecting any
+    /// returning per-class read counts submitted and collecting any
     /// immediately-flushed status addresses into `wakes`.
-    fn submit_into(&mut self, id: u64, wakes: &mut Vec<usize>) -> usize {
+    fn submit_into_counted(&mut self, id: u64, wakes: &mut Vec<usize>) -> SubmitWake {
         // Drain COM-local unsubmitted batch first so all 4,095 enqueue calls
         // amortize into this single `scheduler.lanes` acquisition!
         let drained_local = self.lanes.get(&id).map(|l| {
@@ -6767,7 +7331,7 @@ impl Lanes {
             }
         }
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return 0;
+            return SubmitWake::default();
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -6779,7 +7343,7 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return 0;
+            return SubmitWake::default();
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
@@ -6793,12 +7357,19 @@ impl Lanes {
                     .sort_by_key(|(_, r, ..)| std::cmp::Reverse(cost(r)));
             }
         };
-        let submitted = lane.unsubmitted.len();
+        let mut added = SubmitWake::default();
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(request, into) => {
+                    if is_bulk_request(&request) {
+                        added.bulk_added += 1;
+                    } else {
+                        added.fast_added += 1;
+                    }
+                    lane.reads.push_back((seq, request, now, into));
+                }
                 Command::Status(mut status) => {
                     costliest_first(&mut lane.reads, batch);
                     batch = lane.reads.len();
@@ -6817,13 +7388,13 @@ impl Lanes {
             let oldest = (depth > 0).then(std::time::Instant::now);
             notice::publish_oldest(oldest);
         }
-        submitted
+        added
     }
 
     #[cfg(test)]
     fn submit(&mut self, id: u64) {
         let mut wakes = Vec::new();
-        let _ = self.submit_into(id, &mut wakes);
+        let _ = self.submit_into_counted(id, &mut wakes);
         wake_status_addrs(&mut wakes);
     }
 }
@@ -7306,10 +7877,11 @@ fn queue(this: QueueRef, command: Command) {
             || !lane.local.lock().unwrap_or_else(|e| e.into_inner()).commands.is_empty();
         if has_unsubmitted {
             let mut wakes = Vec::new();
-            let _ = lanes.submit_into(id, &mut wakes);
+            let added = lanes.submit_into_counted(id, &mut wakes);
+            let (idle_fast, idle_bulk, starved) = (lanes.idle_fast, lanes.idle_bulk, lanes.starved);
             drop(lanes);
             wake_status_addrs(&mut wakes);
-            scheduler.work.notify_all();
+            scheduler.wake_for(added, idle_fast, idle_bulk, starved, larp_gpu::hdr::world_drawn_for());
             lanes = scheduler.lock();
             continue;
         }
@@ -7334,17 +7906,14 @@ extern "system" fn submit(this: QueueRef) {
         return;
     };
     let mut wakes = Vec::new();
-    let submitted = {
+    let (added, idle_fast, idle_bulk, starved) = {
         let mut lanes = scheduler.lock();
-        lanes.submit_into(id, &mut wakes)
+        let added = lanes.submit_into_counted(id, &mut wakes);
+        (added, lanes.idle_fast, lanes.idle_bulk, lanes.starved)
     };
-    tracing::trace!(commands = submitted, "dstorage: submit");
+    tracing::trace!(fast_added = added.fast_added, bulk_added = added.bulk_added, "dstorage: submit");
     wake_status_addrs(&mut wakes);
-    if submitted > 0 {
-        // Wake all workers so a single-command bulk submit can never be
-        // swallowed by a `fast_only` worker going straight back to sleep.
-        scheduler.work.notify_all();
-    }
+    scheduler.wake_for(added, idle_fast, idle_bulk, starved, larp_gpu::hdr::world_drawn_for());
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -9306,6 +9875,7 @@ fn read_entry_into(entry: &File, offset: u64, out: &mut [u8], use_ioring: bool) 
     if out.is_empty() {
         return Ok(());
     }
+    let _drive_wait = DriveWaitGuard::raise(out.len());
     let hooked = ioring::ntreadfile_hooked();
     let use_ioring = use_ioring && !hooked;
     let foreground = READ_FOREGROUND.get();
@@ -9597,6 +10167,8 @@ mod queue_tests {
             oldest: true,
             barrier_prio: true,
             barrier_overrides: 0,
+            idle_fast: 0,
+            idle_bulk: 0,
         };
         for (id, prio) in [(0u64, -1i8), (1, 0), (2, 1), (3, 2)] {
             lanes.lanes.insert(id, Lane::new(prio, 16));
@@ -9958,6 +10530,8 @@ mod queue_tests {
             oldest: false,
             barrier_prio: true,
             barrier_overrides: 0,
+            idle_fast: 0,
+            idle_bulk: 0,
         };
         lanes.lanes.insert(0, Lane::new(0, 32));
         lanes
@@ -12838,5 +13412,115 @@ mod queue_tests {
         LARGE_UNBUF_CAP.store(prev_cap, Ordering::Relaxed);
         shared_aligned_pool().drain();
         shared_aligned_pool().configure_with_16m_cap(prev_pool.0, prev_pool.1, prev_max_16m);
+    }
+
+    #[test]
+    fn wake_worker_count_wakes_only_needed_idle_workers() {
+        use std::cell::Cell;
+        let run = |added, idle, workers, starved| {
+            let (ones, alls) = (Cell::new(0usize), Cell::new(0usize));
+            let woken = wake_worker_count(
+                added,
+                idle,
+                workers,
+                starved,
+                || ones.set(ones.get() + 1),
+                || alls.set(alls.get() + 1),
+            );
+            (woken, ones.get(), alls.get())
+        };
+        assert_eq!(run(0, 8, 8, false), (0, 0, 0));
+        assert_eq!(run(1, 0, 8, false), (0, 0, 0));
+        assert_eq!(run(1, 8, 0, false), (0, 0, 0));
+        assert_eq!(run(1, 8, 8, false), (1, 1, 0));
+        assert_eq!(run(3, 8, 8, false), (3, 3, 0));
+        assert_eq!(run(10, 2, 8, false), (2, 2, 0));
+        assert_eq!(run(8, 8, 8, false), (8, 0, 1));
+        assert_eq!(run(1, 8, 8, true), (8, 0, 1));
+
+        // Verify `submit_into_counted` classifies fast vs bulk reads separately.
+        let mut lanes = test_lanes(128 << 20);
+        let lane = lanes.lanes.get_mut(&0).unwrap();
+        let fast = mem_req(0x100_0000, 64 << 10, 0x8000_0000, 32 << 10, MEMORY_SOURCE | ZLIB, 1);
+        let bulk = mem_req(0x200_0000, 1 << 20, 0x8100_0000, 512 << 10, MEMORY_SOURCE | ZLIB, 2);
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(fast), None));
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(bulk), None));
+        let mut wakes = Vec::new();
+        let added = lanes.submit_into_counted(0, &mut wakes);
+        assert_eq!(added, SubmitWake { fast_added: 1, bulk_added: 1 });
+    }
+
+    #[test]
+    fn coalesce_runs_from_pieces_merges_adjacent_and_respects_caps_and_flags() {
+        let p = |batch_idx, file, options, at, len: u64| CoalescePiece {
+            batch_idx,
+            file,
+            options,
+            at,
+            end: at + len,
+        };
+        // Unsorted input (`costliest_first` order): merges contiguous + <=4 KiB gap,
+        // splits on >4 KiB gap, different file, different options, and >256 KiB span.
+        let pieces = [
+            p(3, 1, ZLIB, 0x2_0000 + 4096, 64 << 10),
+            p(0, 1, ZLIB, 0x0_0000, 64 << 10),
+            p(2, 1, ZLIB, 0x1_0000, 64 << 10),
+            p(1, 2, ZLIB, 0x0_0000, 64 << 10),           // different file
+            p(4, 1, 0, 0x1_0000, 64 << 10),              // different options
+            p(5, 1, ZLIB, 0x5_0000, 64 << 10),           // gap > 4 KiB
+            p(6, 1, ZLIB, 0x6_0000, 64 << 10),           // contiguous pair 2
+            p(7, 1, ZLIB, 0x6_0000 + (64 << 10), 160 << 10), // pushes span > 256 KiB
+        ];
+        let runs = coalesce_runs_from_pieces(&pieces);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].offset, 0x0_0000);
+        assert_eq!(runs[0].span, 0x3_1000);
+        assert_eq!(runs[0].members.len(), 3);
+        assert_eq!(runs[0].members[0], CoalescedMember { batch_idx: 0, off: 0, len: 64 << 10 });
+        assert_eq!(runs[0].members[1], CoalescedMember { batch_idx: 2, off: 64 << 10, len: 64 << 10 });
+        assert_eq!(
+            runs[0].members[2],
+            CoalescedMember { batch_idx: 3, off: 0x2_1000, len: 64 << 10 }
+        );
+        assert_eq!(runs[1].offset, 0x5_0000);
+        assert_eq!(runs[1].span, 0x2_0000);
+        assert_eq!(runs[1].members.len(), 2);
+        // Piece 7 (would exceed 256 KiB span) stays solo (uncoalesced).
+        assert!(runs.iter().all(|r| r.members.iter().all(|m| m.batch_idx != 7)));
+    }
+
+    #[test]
+    fn drive_wait_guard_raises_from_normal_and_restores_on_drop() {
+        std::thread::spawn(|| {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+            };
+            assert!(set_worker_priority(THREAD_PRIORITY_NORMAL, false));
+            {
+                let g = DriveWaitGuard::raise_unchecked().expect("raises from NORMAL");
+                // SAFETY: pseudo-handle denotes this isolated test thread.
+                assert_eq!(
+                    unsafe { GetThreadPriority(GetCurrentThread()) },
+                    THREAD_PRIORITY_ABOVE_NORMAL
+                );
+                drop(g);
+            }
+            assert_eq!(unsafe { GetThreadPriority(GetCurrentThread()) }, THREAD_PRIORITY_NORMAL);
+
+            // Must not alter BELOW_NORMAL or HIGHEST (shielded) threads.
+            assert!(set_worker_priority(THREAD_PRIORITY_BELOW_NORMAL, false));
+            assert!(DriveWaitGuard::raise_unchecked().is_none());
+            assert_eq!(
+                unsafe { GetThreadPriority(GetCurrentThread()) },
+                THREAD_PRIORITY_BELOW_NORMAL
+            );
+            assert!(set_worker_priority(THREAD_PRIORITY_HIGHEST, false));
+            assert!(DriveWaitGuard::raise_unchecked().is_none());
+            assert_eq!(unsafe { GetThreadPriority(GetCurrentThread()) }, THREAD_PRIORITY_HIGHEST);
+            assert!(set_worker_priority(THREAD_PRIORITY_NORMAL, false));
+        })
+        .join()
+        .unwrap();
     }
 }
