@@ -14,17 +14,17 @@
 #[cfg(all(windows, target_env = "msvc"))]
 const NOT_INSTRUMENTED: i32 = -77;
 
+/// Emit COFF `/ALTERNATENAME` linker directives directly into `.drectve` via
+/// `global_asm!` rather than `#[used] #[link_section = ".drectve"] static`,
+/// because `#[used]` emits an `/INCLUDE:` reference to the static symbol inside
+/// a discarded `IMAGE_SCN_LNK_INFO` section and fails `rust-lld` (`lld-link`)
+/// builds with `undefined symbol: ...STAND_IN`.
 #[cfg(all(windows, target_env = "msvc"))]
-#[used]
-#[unsafe(link_section = ".drectve")]
-static WRITE_STAND_IN: [u8; 68] =
-    *b" /ALTERNATENAME:__llvm_profile_write_file=larp_no_llvm_profile_write";
-
-#[cfg(all(windows, target_env = "msvc"))]
-#[used]
-#[unsafe(link_section = ".drectve")]
-static RESET_STAND_IN: [u8; 72] =
-    *b" /ALTERNATENAME:__llvm_profile_reset_counters=larp_no_llvm_profile_reset";
+core::arch::global_asm!(
+    ".section .drectve,\"yn\"",
+    ".ascii \" /ALTERNATENAME:__llvm_profile_write_file=larp_no_llvm_profile_write\"",
+    ".ascii \" /ALTERNATENAME:__llvm_profile_reset_counters=larp_no_llvm_profile_reset\"",
+);
 
 #[cfg(all(windows, target_env = "msvc"))]
 #[unsafe(no_mangle)]
