@@ -2408,7 +2408,7 @@ pub(crate) fn spawn_d3dscache_readahead() {
                 *D3DSCACHE_ID.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some((bucket_hash, file_hash, made));
                 let blob_dir = crate::pipeline::blobs::dir();
-                let code_bytes = blob_dir.map_or(0, cache_code_bytes_in);
+                let code_bytes = blob_dir.map_or(0, |d| cache_code_bytes_in(d.as_path()));
                 let exe_hash = std::env::current_exe().ok().map_or(0u64, |p| {
                     bucket_hash_u64(&p.to_string_lossy())
                 });

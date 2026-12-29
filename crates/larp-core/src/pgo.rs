@@ -72,7 +72,8 @@ pub fn is_instrumented() -> bool {
         fn __llvm_profile_write_file() -> i32;
     }
     // Compare function pointer addresses rather than invoking a file write.
-    (__llvm_profile_write_file as usize) != (larp_no_llvm_profile_write as usize)
+    (__llvm_profile_write_file as *const () as usize)
+        != (larp_no_llvm_profile_write as *const () as usize)
 }
 
 #[cfg(not(all(windows, target_env = "msvc")))]

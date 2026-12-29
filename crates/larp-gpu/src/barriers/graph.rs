@@ -11758,11 +11758,15 @@ mod tests {
             [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
             0x6000,
         );
-        let rar_only = Batch::new(&[], &[rar_buf], &[rar_tex]);
-        // When `LARP_BARRIER_GRAPH` is enabled, pure RAR-only batches emit zero barriers.
-        assert!(!batch_has_effective_barriers(&rar_only, true));
+        let buf_rar_only = Batch::new(&[], &[rar_buf], &[]);
+        // When `LARP_BARRIER_GRAPH` is enabled, pure buffer RAR-only batches emit zero barriers.
+        assert!(!batch_has_effective_barriers(&buf_rar_only, true));
         // When disabled, `record_batches` replays raw `batch.record` verbatim.
-        assert!(batch_has_effective_barriers(&rar_only, false));
+        assert!(batch_has_effective_barriers(&buf_rar_only, false));
+        // Per S-01, texture read-to-read barriers are always preserved to avoid layout/sync bugs.
+        let tex_rar = Batch::new(&[], &[rar_buf], &[rar_tex]);
+        assert!(batch_has_effective_barriers(&tex_rar, true));
+        assert!(batch_has_effective_barriers(&tex_rar, false));
 
         // Any global, write buffer, split buffer, layout-changing texture, or discard MUST stay effective.
         assert!(batch_has_effective_barriers(&Batch::new(&[FULL], &[], &[]), true));
