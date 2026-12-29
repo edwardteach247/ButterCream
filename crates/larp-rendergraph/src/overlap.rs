@@ -231,6 +231,29 @@ impl VaSpans {
         false
     }
 
+    /// Returns `true` iff any span in `self` narrower than `wide_threshold`
+    /// (excluding whole-heap `WIDE = 16 MiB` shader views) strictly overlaps
+    /// any span in `other`.
+    pub fn overlaps_narrow_spans(&self, other: &Self, wide_threshold: u64) -> bool {
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < self.spans.len() && j < other.spans.len() {
+            let a = self.spans[i];
+            if a.len() >= wide_threshold {
+                i += 1;
+                continue;
+            }
+            let b = other.spans[j];
+            if a.end <= b.start {
+                i += 1;
+            } else if b.end <= a.start {
+                j += 1;
+            } else {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Merges all intervals from `other` into `self` while preserving sorted,
     /// disjoint, non-adjacent coalescing.
     pub fn merge(&mut self, other: &Self) {
@@ -515,6 +538,10 @@ impl Touch {
         let end = va.saturating_add(eff_len);
         if written {
             self.written_vas.insert(va, end);
+        } else if self.program != 0 && eff_len >= WHOLE_HEAP_VIEW_BYTES {
+            // Whole-heap shader view (>= 16 MiB `WIDE`): partitioned away from
+            // previous-frame constant pools so early Frame N+1 draws do not
+            // falsely serialize on Frame N's tail heap writes.
         } else {
             self.read_vas.insert(va, end);
         }
@@ -1254,7 +1281,9 @@ impl EndLedger {
         }
         if next.written_vas.overlaps_spans(&self.written_vas)
             || next.written_vas.overlaps_spans(&self.read_vas)
-            || next.read_vas.overlaps_spans(&self.written_vas)
+            || next
+                .read_vas
+                .overlaps_narrow_spans(&self.written_vas, WHOLE_HEAP_VIEW_BYTES)
         {
             out.push(OverlapConflict {
                 reason: ConflictReason::VaOverlap,
@@ -1556,14 +1585,20 @@ impl ExposureDefer {
 pub struct OverlapCounters {
     pub ends_overlapped: u64,
     pub ends_serialized: u64,
+    pub ends_finished_free: u64,
     pub lists_concurrent: u64,
     pub lists_waited: u64,
+    pub lists_hoisted_copies: u64,
     pub conflict_histogram: [u64; CONFLICT_REASON_COUNT],
     pub twins_active: u64,
     pub twins_bytes: u64,
+    pub twin_copies_issued: u64,
+    pub twins_learned: u64,
     pub twin_restores: u64,
     pub exposure_deferred: u64,
     pub exposure_cut_bypasses: u64,
+    pub rr_compute_splits: u64,
+    pub tail_graphics_splits: u64,
 }
 
 impl OverlapCounters {
@@ -1593,13 +1628,19 @@ impl OverlapCounters {
     /// Formats a compact single-line Stage 0 telemetry string.
     pub fn format_summary(&self) -> String {
         format!(
-            "ends_ov={} ends_ser={} lists_conc={} lists_wait={} twins={} ({}B) restores={} exp_def={} exp_cut={} hist=[wr:{} rw:{} va:{} rt:{} unsaid:{} exp:{} bud:{} gate:{}]",
+            "ends_ov={} ends_ser={} free={} lists_conc={} lists_wait={} hoist={} rr_sp={} tail_sp={} twins={} ({}B) twin_cp={} learned={} restores={} exp_def={} exp_cut={} hist=[wr:{} rw:{} va:{} rt:{} unsaid:{} exp:{} bud:{} gate:{}]",
             self.ends_overlapped,
             self.ends_serialized,
+            self.ends_finished_free,
             self.lists_concurrent,
             self.lists_waited,
+            self.lists_hoisted_copies,
+            self.rr_compute_splits,
+            self.tail_graphics_splits,
             self.twins_active,
             self.twins_bytes,
+            self.twin_copies_issued,
+            self.twins_learned,
             self.twin_restores,
             self.exposure_deferred,
             self.exposure_cut_bypasses,
@@ -1612,6 +1653,578 @@ impl OverlapCounters {
             self.conflict_histogram[6],
             self.conflict_histogram[7],
         )
+    }
+}
+
+/// Target hardware queue selected by [`CrossFrameSplitter`] for a submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitQueueRoute {
+    /// Engine main `GRAPHICS` queue (Frame N head or Frame N+1 geometry).
+    EngineGraphics,
+    /// Dedicated async `COMPUTE` queue for Frame N's Ray Reconstruction pass.
+    RrCompute,
+    /// Dedicated Optimus-safe tail `DIRECT` queue (`presentq`) for Frame N's
+    /// post-FX / tone-map / UI tail running concurrently with Frame N+1 geometry.
+    TailGraphics,
+}
+
+/// Snapshot copy operation scheduled immediately before Frame N's tail forks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TwinCopyOp {
+    pub tex_id: u64,
+    pub twin_slot: u32,
+    pub generation: u64,
+    pub late: bool,
+    pub depth_plane0_only: bool,
+    pub planes_to_copy: u32,
+}
+
+/// Per-submission metadata supplied to [`CrossFrameSplitter::plan_submit`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubmitListDesc {
+    /// True when the submission contains compute-only command lists.
+    pub is_compute: bool,
+    /// True when the submission launches Frame N's Ray Reconstruction compute pass.
+    pub is_rr_compute: bool,
+    /// True when the submission carries Frame N's post-RR post-FX/UI graphics tail.
+    pub is_postfx_or_ui_tail: bool,
+    /// True when touch metadata is missing/incomplete (`UNSAID` conservative fallback).
+    pub is_unsaid: bool,
+    /// True when the submission includes RT acceleration-structure build/trace boundaries.
+    pub has_rt_boundary: bool,
+    /// True when the submission records CPU readbacks/write-backs that must stay ordered
+    /// on the engine queue (`hands_over_to_cpu`).
+    pub has_cpu_readback: bool,
+    /// Non-zero title VA when this submission executes `EXPOSURE_MEASURE_SHADER_HASH`.
+    pub exposure_write_va: u64,
+    /// Resource touches recorded for this submission.
+    pub touch: Touch,
+}
+
+/// Partition of a single multi-list submission into pre-RR engine graphics,
+/// RR compute, and post-RR tail graphics slices.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SplitBatchPartition {
+    pub prefix_gfx: Vec<usize>,
+    pub rr_compute: Vec<usize>,
+    pub tail_gfx: Vec<usize>,
+}
+
+impl SplitBatchPartition {
+    /// Partitions a batch described by `(is_compute_list, is_rr_compute)` into:
+    /// - `prefix_gfx`: `DIRECT` lists preceding the first RR compute list
+    /// - `rr_compute`: `COMPUTE` lists belonging to the RR phase
+    /// - `tail_gfx`: `DIRECT` lists following the RR compute phase
+    ///
+    /// If no RR compute list is present, all indices remain in `prefix_gfx`.
+    pub fn plan(list_kinds: &[(bool, bool)]) -> Self {
+        let mut out = Self::default();
+        let Some(first_rr) = list_kinds.iter().position(|&(is_cmp, is_rr)| is_cmp && is_rr) else {
+            out.prefix_gfx.extend(0..list_kinds.len());
+            return out;
+        };
+        out.prefix_gfx.extend(0..first_rr);
+        let mut in_tail_gfx = false;
+        for (idx, &(is_cmp, _is_rr)) in list_kinds.iter().enumerate().skip(first_rr) {
+            if is_cmp && !in_tail_gfx {
+                out.rr_compute.push(idx);
+            } else {
+                in_tail_gfx = true;
+                out.tail_gfx.push(idx);
+            }
+        }
+        out
+    }
+
+    #[inline]
+    pub fn has_split(&self) -> bool {
+        !self.rr_compute.is_empty()
+    }
+}
+
+/// Concrete routing, fence-sync, twin, and exposure actions produced by
+/// [`CrossFrameSplitter::plan_submit`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitSubmitPlan {
+    pub route: SplitQueueRoute,
+    /// When `Some(f)`, the target queue MUST wait on the tail completion fence `f`
+    /// before executing this submission (`waits_for_end` or prior-tail drain).
+    pub wait_tail_fence: Option<u64>,
+    /// When `true`, `GRAPHICS` must signal `hand` and `COMPUTE` must wait on it
+    /// before executing Frame N's RR compute tail.
+    pub fork_gfx_to_rr: bool,
+    /// When `Some(f)`, `TailGraphics` must wait on `rr_done` fence `f` before
+    /// executing Frame N's post-FX / UI tail.
+    pub wait_rr_done_fence: Option<u64>,
+    /// True when a plain non-conflicting copy list inside an active tail is hoisted
+    /// ahead onto `EngineGraphics` (`EndLedger::leaves_alone`).
+    pub hoist_copy_ahead: bool,
+    /// Active twins to snapshot immediately before Frame N's tail forks.
+    pub twin_copies_before_tail: Vec<TwinCopyOp>,
+    /// Deferred 16-byte exposure flush to record before Frame N's tail begins.
+    pub exposure_copy_before_tail: Option<ExposureCopyPlan>,
+    /// Routing decision for an `EXPOSURE_MEASURE_SHADER_HASH` write in this list.
+    pub exposure_write_plan: Option<ExposureWritePlan>,
+    /// Twin SRV bindings active for this list (`OverlapDecision::UseTwin`).
+    pub active_twin_bindings: Vec<TwinBinding>,
+    /// Stale/wrong-side twin SRV overrides restored to live textures (`sorts_out`).
+    pub stale_twin_restores: Vec<StaleTwinRestore>,
+    /// Number of newly learned blocking conflicts queued into [`TwinPlan`].
+    pub learned_conflicts: usize,
+    /// Frame N+1 conflict evaluation result when checked against an in-flight tail.
+    pub decision: Option<OverlapDecision>,
+}
+
+impl Default for SplitSubmitPlan {
+    fn default() -> Self {
+        Self {
+            route: SplitQueueRoute::EngineGraphics,
+            wait_tail_fence: None,
+            fork_gfx_to_rr: false,
+            wait_rr_done_fence: None,
+            hoist_copy_ahead: false,
+            twin_copies_before_tail: Vec::new(),
+            exposure_copy_before_tail: None,
+            exposure_write_plan: None,
+            active_twin_bindings: Vec::new(),
+            stale_twin_restores: Vec::new(),
+            learned_conflicts: 0,
+            decision: None,
+        }
+    }
+}
+
+/// Result returned when Frame N's overlapped tail seals at `Present`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TailFinalizeResult {
+    /// True iff Frame N actually routed cross-queue tail work (`ends_ov` incremented).
+    pub overlapped: bool,
+    /// Tail completion fence value Frame N+1 hazards must wait on.
+    pub tail_fence: u64,
+    /// True iff Frame N+2 may safely begin while Frame N's tail still executes.
+    pub is_apart: bool,
+    /// True iff any list in Frame N's tail was conservative/unsaid.
+    pub ended_unsaid: bool,
+}
+
+/// Pure-Rust cross-frame RR-compute / Tail-graphics title-list splitter (`NS3-9.2` Phase B).
+///
+/// Separates Frame N's Ray Reconstruction (`RrCompute`) and post-FX/UI tail
+/// (`TailGraphics` on Optimus-guarded `presentq`) so they execute concurrently
+/// with Frame N+1's geometry on `EngineGraphics`, emitting exact fence waits
+/// (`waits_for_end`), pre-tail twin snapshots (`TwinPlan`), stale twin restores
+/// (`sorts_out`), plain-copy hoisting (`leaves_alone`), and 1-frame deferred
+/// exposure redirects (`ExposureDefer`).
+#[derive(Clone, Debug, Default)]
+pub struct CrossFrameSplitter {
+    in_tail: bool,
+    tail_routed_any: bool,
+    rr_compute_routed: bool,
+    tail_in_flight: bool,
+    last_end_fence: u64,
+    active_rr_fence: u64,
+    tail_waited_rr_fence: u64,
+    engine_waited_tail: bool,
+    compute_waited_tail: bool,
+}
+
+impl CrossFrameSplitter {
+    pub const fn new() -> Self {
+        Self {
+            in_tail: false,
+            tail_routed_any: false,
+            rr_compute_routed: false,
+            tail_in_flight: false,
+            last_end_fence: 0,
+            active_rr_fence: 0,
+            tail_waited_rr_fence: 0,
+            engine_waited_tail: false,
+            compute_waited_tail: false,
+        }
+    }
+
+    #[inline]
+    pub const fn in_tail(&self) -> bool {
+        self.in_tail
+    }
+
+    #[inline]
+    pub const fn rr_compute_routed(&self) -> bool {
+        self.rr_compute_routed
+    }
+
+    #[inline]
+    pub const fn tail_in_flight(&self) -> bool {
+        self.tail_in_flight
+    }
+
+    #[inline]
+    pub const fn last_end_fence(&self) -> u64 {
+        self.last_end_fence
+    }
+
+    #[inline]
+    pub const fn active_rr_fence(&self) -> u64 {
+        self.active_rr_fence
+    }
+
+    #[inline]
+    pub const fn has_unwaited_tail(&self) -> bool {
+        self.tail_in_flight && self.last_end_fence != 0 && !self.engine_waited_tail
+    }
+
+    /// Records the `COMPUTE` fence signalled behind Frame N's routed RR compute pass.
+    #[inline]
+    pub fn record_rr_fence(&mut self, rr_fence: u64) {
+        if rr_fence > self.active_rr_fence {
+            self.active_rr_fence = rr_fence;
+        }
+    }
+
+    /// Plans queue routing, cross-queue waits, twin snapshots/restores, and deferred
+    /// exposure actions for one submission.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_submit(
+        &mut self,
+        eligible: bool,
+        can_split_tail: bool,
+        is_compute_queue: bool,
+        rr_steady_frames: u32,
+        camera_cut: bool,
+        completed_tail_fence: u64,
+        desc: &mut SubmitListDesc,
+        ledger: &mut EndLedger,
+        twins: &mut TwinPlan,
+        exposure: &mut ExposureDefer,
+        counters: &mut OverlapCounters,
+    ) -> SplitSubmitPlan {
+        let mut plan = SplitSubmitPlan::default();
+
+        if desc.has_cpu_readback {
+            desc.touch.asks_clock_or_query = true;
+        }
+        if desc.has_rt_boundary {
+            desc.touch.ray_structures_touched = true;
+        }
+        if desc.is_unsaid {
+            desc.touch.unsaid_unknown_reads = true;
+        }
+
+        // Check whether Frame N-1's in-flight tail already landed on the GPU.
+        if self.tail_in_flight
+            && self.last_end_fence != 0
+            && completed_tail_fence >= self.last_end_fence
+        {
+            if !self.engine_waited_tail && !is_compute_queue {
+                counters.ends_finished_free = counters.ends_finished_free.saturating_add(1);
+            }
+            self.tail_in_flight = false;
+            self.engine_waited_tail = true;
+            self.compute_waited_tail = true;
+        }
+
+        // Fail-closed: if overlap is ineligible (Optimus/hybrid, Streamline, XeSS-FG,
+        // non-DLSS-FG, cut, resize, or RR warmup < 8), rejoin cleanly and run serial.
+        if !eligible || !can_split_tail || camera_cut || rr_steady_frames < RR_STEADY_WARMUP_FRAMES {
+            if self.in_tail || self.has_unwaited_tail() {
+                let (wait_f, exp_copy) = self.cancel_or_rejoin(ledger, exposure, counters);
+                plan.wait_tail_fence = wait_f;
+                plan.exposure_copy_before_tail = exp_copy;
+            }
+            if !desc.touch.twin_overrides.is_empty() {
+                plan.stale_twin_restores = ledger.sorts_out(&mut desc.touch, twins, ListSide::Neither);
+                counters.twin_restores =
+                    counters.twin_restores.saturating_add(plan.stale_twin_restores.len() as u64);
+            }
+            if desc.exposure_write_va != 0 {
+                let wp = exposure.plan_write(desc.exposure_write_va, camera_cut, rr_steady_frames);
+                if matches!(wp, ExposureWritePlan::WriteDirect { bypassed_due_to_cut_or_warmup: true, .. }) {
+                    counters.exposure_cut_bypasses = counters.exposure_cut_bypasses.saturating_add(1);
+                }
+                plan.exposure_write_plan = Some(wp);
+            }
+            return plan;
+        }
+
+        // Phase 1: Start Frame N's overlapped tail at the Ray Reconstruction compute pass.
+        if !self.in_tail && desc.is_rr_compute && !desc.has_rt_boundary && !desc.is_unsaid {
+            // Drain any unwaited Frame N-1 tail before opening Frame N's tail.
+            if self.tail_in_flight && self.last_end_fence != 0 && !self.engine_waited_tail {
+                plan.wait_tail_fence = Some(self.last_end_fence);
+                self.engine_waited_tail = true;
+                self.compute_waited_tail = true;
+            }
+            plan.exposure_copy_before_tail =
+                exposure.before_end(true, false, rr_steady_frames);
+
+            let entries = twins.active_entries();
+            let mut copied_slots = Vec::with_capacity(entries.len());
+            for entry in entries {
+                copied_slots.push(entry.slot);
+                plan.twin_copies_before_tail.push(TwinCopyOp {
+                    tex_id: entry.tex_id,
+                    twin_slot: entry.slot,
+                    generation: entry.generation,
+                    late: entry.late,
+                    depth_plane0_only: entry.depth_plane0_only,
+                    planes_to_copy: entry.planes_to_copy,
+                });
+            }
+            counters.twin_copies_issued =
+                counters.twin_copies_issued.saturating_add(copied_slots.len() as u64);
+
+            ledger.begin();
+            ledger.record_copied_twins(&copied_slots);
+            desc.touch.copied_twin_slots = copied_slots;
+            if !desc.touch.twin_overrides.is_empty() {
+                plan.stale_twin_restores = ledger.sorts_out(&mut desc.touch, twins, ListSide::End);
+                counters.twin_restores =
+                    counters.twin_restores.saturating_add(plan.stale_twin_restores.len() as u64);
+            }
+            if desc.exposure_write_va != 0 {
+                let wp = exposure.plan_write(desc.exposure_write_va, false, rr_steady_frames);
+                if matches!(wp, ExposureWritePlan::RedirectToOwned { .. }) {
+                    desc.touch.clear_deferred_exposure_va(desc.exposure_write_va);
+                    desc.touch.wrote_exposure = false;
+                    counters.exposure_deferred = counters.exposure_deferred.saturating_add(1);
+                } else {
+                    desc.touch.wrote_exposure = true;
+                }
+                plan.exposure_write_plan = Some(wp);
+            }
+            ledger.add_tail_list(&desc.touch);
+
+            self.in_tail = true;
+            self.tail_routed_any = true;
+            self.rr_compute_routed = true;
+            self.tail_waited_rr_fence = 0;
+
+            plan.route = SplitQueueRoute::RrCompute;
+            plan.fork_gfx_to_rr = true;
+            counters.rr_compute_splits = counters.rr_compute_splits.saturating_add(1);
+            return plan;
+        }
+
+        // Phase 2: Inside Frame N's active tail (post-RR post-FX / UI / plain copies).
+        if self.in_tail {
+            // Hoist pure non-conflicting copy lists ahead of the tail onto EngineGraphics.
+            if !is_compute_queue
+                && !desc.is_postfx_or_ui_tail
+                && !desc.has_rt_boundary
+                && ledger.leaves_alone(&desc.touch)
+            {
+                plan.route = SplitQueueRoute::EngineGraphics;
+                plan.hoist_copy_ahead = true;
+                counters.lists_hoisted_copies = counters.lists_hoisted_copies.saturating_add(1);
+                return plan;
+            }
+
+            if !desc.touch.twin_overrides.is_empty() {
+                plan.stale_twin_restores = ledger.sorts_out(&mut desc.touch, twins, ListSide::End);
+                counters.twin_restores =
+                    counters.twin_restores.saturating_add(plan.stale_twin_restores.len() as u64);
+            }
+            if desc.exposure_write_va != 0 {
+                let wp = exposure.plan_write(desc.exposure_write_va, false, rr_steady_frames);
+                if matches!(wp, ExposureWritePlan::RedirectToOwned { .. }) {
+                    desc.touch.clear_deferred_exposure_va(desc.exposure_write_va);
+                    desc.touch.wrote_exposure = false;
+                    counters.exposure_deferred = counters.exposure_deferred.saturating_add(1);
+                } else {
+                    desc.touch.wrote_exposure = true;
+                }
+                plan.exposure_write_plan = Some(wp);
+            }
+            if desc.is_unsaid {
+                ledger.add_unsaid_tail_list();
+            } else {
+                ledger.add_tail_list(&desc.touch);
+            }
+
+            // Lists with RT boundaries or CPU write-backs serialize cleanly on EngineGraphics
+            // after waiting for the RR compute fence; pure post-FX/UI lists run on TailGraphics.
+            if desc.has_rt_boundary || desc.has_cpu_readback {
+                if self.active_rr_fence > self.tail_waited_rr_fence {
+                    plan.wait_rr_done_fence = Some(self.active_rr_fence);
+                    self.tail_waited_rr_fence = self.active_rr_fence;
+                }
+                plan.route = SplitQueueRoute::EngineGraphics;
+                return plan;
+            }
+
+            if is_compute_queue && desc.is_compute {
+                plan.route = SplitQueueRoute::RrCompute;
+                counters.rr_compute_splits = counters.rr_compute_splits.saturating_add(1);
+            } else {
+                if self.active_rr_fence > self.tail_waited_rr_fence {
+                    plan.wait_rr_done_fence = Some(self.active_rr_fence);
+                    self.tail_waited_rr_fence = self.active_rr_fence;
+                }
+                plan.route = SplitQueueRoute::TailGraphics;
+                self.tail_routed_any = true;
+                counters.tail_graphics_splits = counters.tail_graphics_splits.saturating_add(1);
+            }
+            return plan;
+        }
+
+        // Phase 3: Frame N+1 head list arriving while Frame N's tail is still in flight.
+        if self.tail_in_flight && self.last_end_fence != 0 {
+            if !desc.touch.twin_overrides.is_empty() {
+                plan.stale_twin_restores = ledger.sorts_out(&mut desc.touch, twins, ListSide::After);
+                counters.twin_restores =
+                    counters.twin_restores.saturating_add(plan.stale_twin_restores.len() as u64);
+            }
+
+            let already_waited = if is_compute_queue {
+                self.compute_waited_tail
+            } else {
+                self.engine_waited_tail
+            };
+
+            if !already_waited {
+                let decision = ledger.check_next_frame_list(&desc.touch, twins);
+                counters.record_decision(&decision);
+                match &decision {
+                    OverlapDecision::RunConcurrent => {}
+                    OverlapDecision::UseTwin(bindings) => {
+                        plan.active_twin_bindings = bindings.clone();
+                    }
+                    OverlapDecision::WaitForEnd(_) => {
+                        plan.wait_tail_fence = Some(self.last_end_fence);
+                        if is_compute_queue {
+                            self.compute_waited_tail = true;
+                        } else {
+                            self.engine_waited_tail = true;
+                        }
+                        let raw_conflicts = ledger.collect_conflicts(&desc.touch);
+                        let learned = twins.learn_conflicts(&raw_conflicts);
+                        plan.learned_conflicts = learned;
+                        counters.twins_learned = counters.twins_learned.saturating_add(learned as u64);
+                    }
+                }
+                plan.decision = Some(decision);
+            }
+
+            ledger.record_post_end_write(&desc.touch);
+            plan.route = if is_compute_queue {
+                SplitQueueRoute::RrCompute
+            } else {
+                SplitQueueRoute::EngineGraphics
+            };
+            return plan;
+        }
+
+        // Steady Frame N pre-tail work with no prior tail in flight.
+        if !desc.touch.twin_overrides.is_empty() {
+            plan.stale_twin_restores = ledger.sorts_out(&mut desc.touch, twins, ListSide::Neither);
+            counters.twin_restores =
+                counters.twin_restores.saturating_add(plan.stale_twin_restores.len() as u64);
+        }
+        if desc.exposure_write_va != 0 {
+            plan.exposure_write_plan = Some(exposure.plan_write(
+                desc.exposure_write_va,
+                false,
+                rr_steady_frames,
+            ));
+        }
+        plan.route = if is_compute_queue {
+            SplitQueueRoute::RrCompute
+        } else {
+            SplitQueueRoute::EngineGraphics
+        };
+        plan
+    }
+
+    /// Seals Frame N's tail at `Present`, publishing `tail_fence` for Frame N+1
+    /// hazard checks and incrementing `counters.ends_overlapped` ONLY when real
+    /// cross-queue tail work ran (`tail_routed_any == true`).
+    pub fn finalize_tail(
+        &mut self,
+        tail_fence: u64,
+        present_reads: &[u64],
+        ledger: &mut EndLedger,
+        counters: &mut OverlapCounters,
+    ) -> TailFinalizeResult {
+        if !self.in_tail || !self.tail_routed_any || tail_fence == 0 {
+            self.in_tail = false;
+            self.tail_routed_any = false;
+            self.rr_compute_routed = false;
+            return TailFinalizeResult {
+                overlapped: false,
+                tail_fence: 0,
+                is_apart: false,
+                ended_unsaid: ledger.is_unsaid(),
+            };
+        }
+        ledger.finalize_end(present_reads);
+        let is_apart = ledger.is_apart();
+        let ended_unsaid = ledger.is_unsaid();
+        self.in_tail = false;
+        self.tail_routed_any = false;
+        self.rr_compute_routed = false;
+        self.tail_in_flight = true;
+        self.last_end_fence = tail_fence;
+        self.engine_waited_tail = false;
+        self.compute_waited_tail = false;
+        counters.ends_overlapped = counters.ends_overlapped.saturating_add(1);
+        TailFinalizeResult {
+            overlapped: true,
+            tail_fence,
+            is_apart,
+            ended_unsaid,
+        }
+    }
+
+    /// Rejoins an active or in-flight overlapped tail back onto `EngineGraphics`
+    /// and settles any pending deferred exposure copy.
+    pub fn cancel_or_rejoin(
+        &mut self,
+        ledger: &mut EndLedger,
+        exposure: &mut ExposureDefer,
+        counters: &mut OverlapCounters,
+    ) -> (Option<u64>, Option<ExposureCopyPlan>) {
+        let wait_fence = if self.tail_in_flight && self.last_end_fence != 0 && !self.engine_waited_tail {
+            Some(self.last_end_fence)
+        } else {
+            None
+        };
+        if self.in_tail {
+            counters.ends_serialized = counters.ends_serialized.saturating_add(1);
+        }
+        self.in_tail = false;
+        self.tail_routed_any = false;
+        self.rr_compute_routed = false;
+        self.tail_in_flight = false;
+        self.engine_waited_tail = true;
+        self.compute_waited_tail = true;
+        self.tail_waited_rr_fence = self.active_rr_fence;
+        ledger.begin();
+        let exp_copy = exposure.settle();
+        (wait_fence, exp_copy)
+    }
+
+    /// Resets splitter state on a camera cut or swap-chain resize, returning any
+    /// unwaited tail fence and pending exposure flush.
+    pub fn on_cut_or_resize(
+        &mut self,
+        ledger: &mut EndLedger,
+        exposure: &mut ExposureDefer,
+    ) -> (Option<u64>, Option<ExposureCopyPlan>) {
+        let wait_fence = if self.tail_in_flight && self.last_end_fence != 0 && !self.engine_waited_tail {
+            Some(self.last_end_fence)
+        } else {
+            None
+        };
+        self.in_tail = false;
+        self.tail_routed_any = false;
+        self.rr_compute_routed = false;
+        self.tail_in_flight = false;
+        self.engine_waited_tail = true;
+        self.compute_waited_tail = true;
+        self.tail_waited_rr_fence = self.active_rr_fence;
+        ledger.begin();
+        let exp_copy = exposure.on_cut_or_reset();
+        (wait_fence, exp_copy)
     }
 }
 
@@ -1915,5 +2528,409 @@ mod tests {
         c.record_decision(&OverlapDecision::WaitForEnd(ConflictReason::VaOverlap));
         let s = c.format_summary();
         assert!(s.contains("ends_ov=12") && s.contains("lists_conc=1") && s.contains("lists_wait=1") && s.contains("va:1"));
+    }
+
+    #[test]
+    fn cross_frame_splitter_overlaps_rr_tail_against_next_frame_geometry_with_ends_ov_gt_0() {
+        let mut splitter = CrossFrameSplitter::new();
+        let mut ledger = EndLedger::new();
+        let mut twins = TwinPlan::new();
+        let mut exposure = ExposureDefer::new();
+        let mut counters = OverlapCounters::default();
+
+        // Warm exposure ping-pong slot knowledge during earlier serial frames.
+        assert_eq!(exposure.record_direct_write(0xE000), 1);
+        assert_eq!(exposure.record_direct_write(0xE100), 0);
+
+        // Frame N: RR compute pass starts the overlapped tail and forks onto COMPUTE.
+        let mut rr_touch = Touch { program: RAYS_READER_ID, ..Default::default() };
+        rr_touch.record_read_tex(10, ReadKind::View(RAYS_READER_ID)); // depth buffer
+        rr_touch.record_write_tex(20); // RR output
+        let mut rr_desc = SubmitListDesc {
+            is_compute: true,
+            is_rr_compute: true,
+            touch: rr_touch,
+            ..Default::default()
+        };
+        let rr_plan = splitter.plan_submit(
+            true,
+            true,
+            true,
+            RR_STEADY_WARMUP_FRAMES,
+            false,
+            0,
+            &mut rr_desc,
+            &mut ledger,
+            &mut twins,
+            &mut exposure,
+            &mut counters,
+        );
+        assert_eq!(rr_plan.route, SplitQueueRoute::RrCompute);
+        assert!(rr_plan.fork_gfx_to_rr);
+        assert!(rr_plan.wait_tail_fence.is_none());
+        assert!(splitter.in_tail());
+        splitter.record_rr_fence(10);
+
+        // Plain non-conflicting copy during Frame N tail hoists ahead onto EngineGraphics.
+        let mut copy_touch = Touch { copies_only: true, ..Default::default() };
+        copy_touch.record_read_tex(777, ReadKind::Copy);
+        copy_touch.record_va(0x90_0000, 0x100, false, None);
+        let mut copy_desc = SubmitListDesc { touch: copy_touch, ..Default::default() };
+        let copy_plan = splitter.plan_submit(
+            true,
+            true,
+            false,
+            RR_STEADY_WARMUP_FRAMES,
+            false,
+            0,
+            &mut copy_desc,
+            &mut ledger,
+            &mut twins,
+            &mut exposure,
+            &mut counters,
+        );
+        assert_eq!(copy_plan.route, SplitQueueRoute::EngineGraphics);
+        assert!(copy_plan.hoist_copy_ahead);
+
+        // Frame N post-FX/UI tail routes to TailGraphics waiting on RR fence 10 and
+        // redirects the 16 B exposure write into the 256 B owned UAV buffer.
+        let mut tail_touch = Touch { program: 0xAA, ..Default::default() };
+        tail_touch.record_read_tex(20, ReadKind::View(0xAA));
+        tail_touch.record_write_tex(30); // tonemapped backbuffer source
+        tail_touch.record_va(0xE000, EXPOSURE_MEASURE_BYTES, true, None);
+        let mut tail_desc = SubmitListDesc {
+            is_postfx_or_ui_tail: true,
+            exposure_write_va: 0xE000,
+            touch: tail_touch,
+            ..Default::default()
+        };
+        let tail_plan = splitter.plan_submit(
+            true,
+            true,
+            false,
+            RR_STEADY_WARMUP_FRAMES,
+            false,
+            0,
+            &mut tail_desc,
+            &mut ledger,
+            &mut twins,
+            &mut exposure,
+            &mut counters,
+        );
+        assert_eq!(tail_plan.route, SplitQueueRoute::TailGraphics);
+        assert_eq!(tail_plan.wait_rr_done_fence, Some(10));
+        assert!(matches!(
+            tail_plan.exposure_write_plan,
+            Some(ExposureWritePlan::RedirectToOwned { target_slot: 1, dest_va: 0xE000, .. })
+        ));
+        assert!(exposure.is_pending());
+
+        // Frame N Present seals the tail: ends_ov > 0!
+        let fin1 = splitter.finalize_tail(100, &[30], &mut ledger, &mut counters);
+        assert!(fin1.overlapped);
+        assert_eq!(fin1.tail_fence, 100);
+        assert!(fin1.is_apart);
+        assert_eq!(counters.ends_overlapped, 1);
+
+        // Frame N+1 Geometry pass 1 (disjoint targets + reads old exposure VA 0xE000)
+        // runs concurrently on EngineGraphics with ZERO tail wait!
+        let mut geo1_touch = Touch { program: 0x5114, ..Default::default() };
+        geo1_touch.record_write_tex(500);
+        geo1_touch.record_va(0xE000, EXPOSURE_MEASURE_BYTES, false, None);
+        let mut geo1_desc = SubmitListDesc { touch: geo1_touch, ..Default::default() };
+        let geo1_plan = splitter.plan_submit(
+            true,
+            true,
+            false,
+            RR_STEADY_WARMUP_FRAMES + 1,
+            false,
+            99,
+            &mut geo1_desc,
+            &mut ledger,
+            &mut twins,
+            &mut exposure,
+            &mut counters,
+        );
+        assert_eq!(geo1_plan.route, SplitQueueRoute::EngineGraphics);
+        assert_eq!(geo1_plan.wait_tail_fence, None);
+        assert_eq!(geo1_plan.decision, Some(OverlapDecision::RunConcurrent));
+
+        // Frame N+1 Depth prepass writes texture 10 (read by Frame N's RR): triggers
+        // waits_for_end(100) and learns (10, RAYS_READER_ID) for Frame N+2 twin snapshot!
+        let mut geo2_touch = Touch { program: 0x5115, ..Default::default() };
+        geo2_touch.record_write_tex(10);
+        let mut geo2_desc = SubmitListDesc { touch: geo2_touch, ..Default::default() };
+        let geo2_plan = splitter.plan_submit(
+            true,
+            true,
+            false,
+            RR_STEADY_WARMUP_FRAMES + 1,
+            false,
+            99,
+            &mut geo2_desc,
+            &mut ledger,
+            &mut twins,
+            &mut exposure,
+            &mut counters,
+        );
+        assert_eq!(geo2_plan.wait_tail_fence, Some(100));
+        assert_eq!(geo2_plan.decision, Some(OverlapDecision::WaitForEnd(ConflictReason::TextureWriteRead)));
+        assert_eq!(geo2_plan.learned_conflicts, 1);
+
+        // Materialize learned depth twin (RAYS-exclusive -> depth_plane0_only, 1 plane).
+        let (ok, rej) = twins.register_learned(|tex_id, prog, late| {
+            assert_eq!((tex_id, prog, late), (10, RAYS_READER_ID, false));
+            Some(depth_spec(tex_id, 4 << 20, prog))
+        });
+        assert_eq!((ok, rej), (1, 0));
+
+        // Frame N+2 RR compute snapshots the depth twin (plane0 only) and flushes staged exposure.
+        let mut rr2_touch = Touch { program: RAYS_READER_ID, ..Default::default() };
+        rr2_touch.record_read_tex(10, ReadKind::View(RAYS_READER_ID));
+        let mut rr2_desc = SubmitListDesc {
+            is_compute: true,
+            is_rr_compute: true,
+            touch: rr2_touch,
+            ..Default::default()
+        };
+        let rr2_plan = splitter.plan_submit(
+            true,
+            true,
+            true,
+            RR_STEADY_WARMUP_FRAMES + 2,
+            false,
+            100,
+            &mut rr2_desc,
+            &mut ledger,
+            &mut twins,
+            &mut exposure,
+            &mut counters,
+        );
+        assert_eq!(rr2_plan.exposure_copy_before_tail, Some(ExposureCopyPlan { dest_slot: 1, dest_va: 0xE000, bytes: 16 }));
+        assert_eq!(rr2_plan.twin_copies_before_tail.len(), 1);
+        assert!(rr2_plan.twin_copies_before_tail[0].depth_plane0_only);
+        assert_eq!(rr2_plan.twin_copies_before_tail[0].planes_to_copy, 1);
+
+        let fin2 = splitter.finalize_tail(200, &[30], &mut ledger, &mut counters);
+        assert!(fin2.overlapped);
+        assert_eq!(counters.ends_overlapped, 2);
+
+        // Frame N+3 writes depth texture 10 -> resolved via UseTwin with ZERO wait!
+        let mut geo3_touch = Touch { program: 0x5115, ..Default::default() };
+        geo3_touch.record_write_tex(10);
+        let mut geo3_desc = SubmitListDesc { touch: geo3_touch, ..Default::default() };
+        let geo3_plan = splitter.plan_submit(
+            true,
+            true,
+            false,
+            RR_STEADY_WARMUP_FRAMES + 3,
+            false,
+            150,
+            &mut geo3_desc,
+            &mut ledger,
+            &mut twins,
+            &mut exposure,
+            &mut counters,
+        );
+        assert_eq!(geo3_plan.wait_tail_fence, None);
+        assert!(matches!(geo3_plan.decision, Some(OverlapDecision::UseTwin(_))));
+        assert_eq!(geo3_plan.active_twin_bindings.len(), 1);
+        assert!(geo3_plan.active_twin_bindings[0].depth_plane0_only);
+
+        // When GPU completes fence 200 before next submission, ends_finished_free increments.
+        let mut geo4_desc = SubmitListDesc::default();
+        let geo4_plan = splitter.plan_submit(
+            true,
+            true,
+            false,
+            RR_STEADY_WARMUP_FRAMES + 3,
+            false,
+            200,
+            &mut geo4_desc,
+            &mut ledger,
+            &mut twins,
+            &mut exposure,
+            &mut counters,
+        );
+        assert_eq!(geo4_plan.wait_tail_fence, None);
+        assert_eq!(counters.ends_finished_free, 1);
+        assert!(counters.format_summary().contains("ends_ov=2"));
+    }
+
+    #[test]
+    fn cross_frame_splitter_whole_heap_wide_view_hazard_rejection_sorts_out_and_batch_split() {
+        // Mixed batch split: [0: pre-RR gfx, 1..3: RR compute, 3..5: post-FX/UI tail].
+        let part = SplitBatchPartition::plan(&[
+            (false, false),
+            (true, true),
+            (true, false),
+            (false, false),
+            (false, false),
+        ]);
+        assert!(part.has_split());
+        assert_eq!(part.prefix_gfx, vec![0]);
+        assert_eq!(part.rr_compute, vec![1, 2]);
+        assert_eq!(part.tail_gfx, vec![3, 4]);
+
+        let no_split = SplitBatchPartition::plan(&[(false, false), (false, false)]);
+        assert!(!no_split.has_split());
+        assert_eq!(no_split.prefix_gfx, vec![0, 1]);
+
+        let mut splitter = CrossFrameSplitter::new();
+        let mut ledger = EndLedger::new();
+        let mut twins = TwinPlan::new();
+        let mut exposure = ExposureDefer::new();
+        let mut counters = OverlapCounters::default();
+        let late_twin = twins.register(texel_spec(88, 1, 1, 1, true, 0x99)).unwrap();
+
+        // Frame N tail writes narrow VA range [0x2000_0000, 0x2000_1000).
+        let mut rr_touch = Touch { program: RAYS_READER_ID, ..Default::default() };
+        rr_touch.record_va(0x2000_0000, 0x1000, true, None);
+        rr_touch.record_write_tex(88);
+        let mut rr_desc = SubmitListDesc {
+            is_compute: true,
+            is_rr_compute: true,
+            touch: rr_touch,
+            ..Default::default()
+        };
+        let _ = splitter.plan_submit(
+            true,
+            true,
+            true,
+            RR_STEADY_WARMUP_FRAMES,
+            false,
+            0,
+            &mut rr_desc,
+            &mut ledger,
+            &mut twins,
+            &mut exposure,
+            &mut counters,
+        );
+        let fin = splitter.finalize_tail(50, &[], &mut ledger, &mut counters);
+        assert!(fin.overlapped);
+
+        // Whole-heap shader view (>= WHOLE_HEAP_VIEW_BYTES = 16 MiB) covering Frame N's
+        // written address must NOT trigger a false VaOverlap wait.
+        let mut wide_touch = Touch { program: 0x333, ..Default::default() };
+        wide_touch.record_va(0x2000_0000, WHOLE_HEAP_VIEW_BYTES, false, None);
+        let mut wide_desc = SubmitListDesc { touch: wide_touch, ..Default::default() };
+        let wide_plan = splitter.plan_submit(
+            true,
+            true,
+            false,
+            RR_STEADY_WARMUP_FRAMES,
+            false,
+            0,
+            &mut wide_desc,
+            &mut ledger,
+            &mut twins,
+            &mut exposure,
+            &mut counters,
+        );
+        assert_eq!(wide_plan.wait_tail_fence, None);
+        assert_eq!(wide_plan.decision, Some(OverlapDecision::RunConcurrent));
+
+        // Conservative zero-length VA read expands to UNSAID_RANGE_BYTES (64 KiB) and
+        // MUST reject via waits_for_end(VaOverlap) + restore stale twin override.
+        let mut unsaid_va_touch = Touch {
+            program: 0x99,
+            twin_overrides: vec![(88, late_twin.slot)],
+            ..Default::default()
+        };
+        unsaid_va_touch.record_write_tex(88); // list also writes -> sorts_out restores
+        unsaid_va_touch.record_va(0x2000_0000, 0, false, None);
+        let mut unsaid_desc = SubmitListDesc { touch: unsaid_va_touch, ..Default::default() };
+        let unsaid_plan = splitter.plan_submit(
+            true,
+            true,
+            false,
+            RR_STEADY_WARMUP_FRAMES,
+            false,
+            0,
+            &mut unsaid_desc,
+            &mut ledger,
+            &mut twins,
+            &mut exposure,
+            &mut counters,
+        );
+        assert_eq!(unsaid_plan.stale_twin_restores.len(), 1);
+        assert_eq!(unsaid_plan.stale_twin_restores[0].reason, "list_also_writes");
+        assert_eq!(unsaid_plan.wait_tail_fence, Some(50));
+        assert!(matches!(unsaid_plan.decision, Some(OverlapDecision::WaitForEnd(_))));
+    }
+
+    #[test]
+    fn cross_frame_splitter_enforces_warmup_cut_and_ineligible_bypasses() {
+        let mut splitter = CrossFrameSplitter::new();
+        let mut ledger = EndLedger::new();
+        let mut twins = TwinPlan::new();
+        let mut exposure = ExposureDefer::new();
+        let mut counters = OverlapCounters::default();
+
+        // Warmup < 8 or ineligible never opens a tail and keeps ends_ov == 0.
+        for &(eligible, can_split, steady, cut) in &[
+            (false, true, RR_STEADY_WARMUP_FRAMES, false),
+            (true, false, RR_STEADY_WARMUP_FRAMES, false),
+            (true, true, RR_STEADY_WARMUP_FRAMES - 1, false),
+            (true, true, RR_STEADY_WARMUP_FRAMES, true),
+        ] {
+            let mut rr_desc = SubmitListDesc {
+                is_compute: true,
+                is_rr_compute: true,
+                ..Default::default()
+            };
+            let plan = splitter.plan_submit(
+                eligible,
+                can_split,
+                true,
+                steady,
+                cut,
+                0,
+                &mut rr_desc,
+                &mut ledger,
+                &mut twins,
+                &mut exposure,
+                &mut counters,
+            );
+            assert_eq!(plan.route, SplitQueueRoute::EngineGraphics);
+            assert!(!plan.fork_gfx_to_rr);
+            let fin = splitter.finalize_tail(10, &[], &mut ledger, &mut counters);
+            assert!(!fin.overlapped);
+        }
+        assert_eq!(counters.ends_overlapped, 0);
+
+        // Start a valid overlapped frame with pending exposure, then trigger a cut:
+        // on_cut_or_resize must return both the unwaited tail fence and exposure copy.
+        let _ = exposure.record_direct_write(0x1000);
+        let _ = exposure.record_direct_write(0x2000);
+        let mut rr_desc = SubmitListDesc {
+            is_compute: true,
+            is_rr_compute: true,
+            exposure_write_va: 0x1000,
+            ..Default::default()
+        };
+        let _ = splitter.plan_submit(
+            true,
+            true,
+            true,
+            RR_STEADY_WARMUP_FRAMES,
+            false,
+            0,
+            &mut rr_desc,
+            &mut ledger,
+            &mut twins,
+            &mut exposure,
+            &mut counters,
+        );
+        assert!(exposure.is_pending());
+        let fin = splitter.finalize_tail(77, &[], &mut ledger, &mut counters);
+        assert!(fin.overlapped);
+        assert_eq!(counters.ends_overlapped, 1);
+
+        let (wait_f, exp_copy) = splitter.on_cut_or_resize(&mut ledger, &mut exposure);
+        assert_eq!(wait_f, Some(77));
+        assert_eq!(exp_copy, Some(ExposureCopyPlan { dest_slot: 1, dest_va: 0x1000, bytes: 16 }));
+        assert!(!splitter.tail_in_flight());
+        assert!(!exposure.is_pending());
     }
 }

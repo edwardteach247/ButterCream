@@ -373,7 +373,42 @@ pub(crate) fn is_exposure_measure_shader(shader_hash: u64) -> bool {
     shader_hash == EXPOSURE_MEASURE_SHADER_HASH
 }
 
-/// Wrapper binding `larp_rendergraph::overlap::ExposureDefer` with Stage 0 counters.
+/// Cacheline-separated byte stride between ping-pong lanes inside the owned 256 B
+/// deferred exposure buffer (`slot 0 -> 0`, `slot 1 -> 64`, both well within `256 B`).
+pub(crate) const EXPOSURE_OWNED_SLOT_STRIDE: u64 = 64;
+
+/// Byte offset inside the owned 256-byte staging buffer for ping-pong `slot` (`0` or `1`).
+#[inline]
+pub(crate) const fn owned_slot_offset(slot: usize) -> u64 {
+    let lane = (slot & 1) as u64;
+    lane * EXPOSURE_OWNED_SLOT_STRIDE
+}
+
+/// Complete GPU copy & fence-synchronization job for flushing a staged 16-byte
+/// deferred exposure write from the owned 256-byte UAV buffer into the title slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExposureFlushJob {
+    pub(crate) plan: ExposureCopyPlan,
+    pub(crate) owned_offset: u64,
+    /// `(queue, fence)` on which the redirected `MEASURES` dispatch executed.
+    /// If the copy executes on a different queue, that queue MUST wait on this fence.
+    pub(crate) producer_fence: Option<(usize, u64)>,
+}
+
+/// Stage 0 synchronization & redirect counters for `4155c372` deferred exposure.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExposureSyncStats {
+    pub(crate) deferred_writes: u64,
+    pub(crate) direct_writes: u64,
+    pub(crate) cut_bypasses: u64,
+    pub(crate) pending_copies: u64,
+    pub(crate) flushes_executed: u64,
+    pub(crate) cross_queue_waits: u64,
+    pub(crate) reverted_redirects: u64,
+}
+
+/// Wrapper binding `larp_rendergraph::overlap::ExposureDefer` with Stage 0 counters
+/// and per-slot/fence synchronization (`4155c372`).
 /// When cross-frame tail overlap is active and `!camera_cut`, writes route through
 /// a 256-byte owned UAV buffer and settle into the title's 16-byte slot right before
 /// the next frame's tail begins; cuts and inactive overlap fall back directly.
@@ -384,11 +419,31 @@ pub(crate) struct DeferredExposure {
     direct_writes: u64,
     cut_bypasses: u64,
     pending_copies: u64,
+    flushes_executed: u64,
+    cross_queue_waits: u64,
+    reverted_redirects: u64,
+    staged_owned_offset: u64,
+    staged_producer_fence: Option<(usize, u64)>,
+    last_redirected_va: Option<u64>,
+    last_flush_fence: Option<(usize, u64)>,
 }
 
 impl DeferredExposure {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    fn build_flush_job(&mut self, copy: Option<ExposureCopyPlan>) -> Option<ExposureFlushJob> {
+        let plan = copy?;
+        self.pending_copies = self.pending_copies.saturating_add(1);
+        let producer_fence = self.staged_producer_fence.take();
+        let owned_offset = self.staged_owned_offset;
+        self.staged_owned_offset = 0;
+        Some(ExposureFlushJob {
+            plan,
+            owned_offset,
+            producer_fence,
+        })
     }
 
     pub(crate) fn before_end(
@@ -397,11 +452,18 @@ impl DeferredExposure {
         camera_cut: bool,
         rr_steady_frames: u32,
     ) -> Option<ExposureCopyPlan> {
+        self.before_end_synced(overlap_active, camera_cut, rr_steady_frames)
+            .map(|job| job.plan)
+    }
+
+    pub(crate) fn before_end_synced(
+        &mut self,
+        overlap_active: bool,
+        camera_cut: bool,
+        rr_steady_frames: u32,
+    ) -> Option<ExposureFlushJob> {
         let copy = self.inner.before_end(overlap_active, camera_cut, rr_steady_frames);
-        if copy.is_some() {
-            self.pending_copies = self.pending_copies.saturating_add(1);
-        }
-        copy
+        self.build_flush_job(copy)
     }
 
     pub(crate) fn plan_write(
@@ -414,6 +476,9 @@ impl DeferredExposure {
         if !overlap_active {
             let slot = self.inner.record_direct_write(slot_va);
             self.direct_writes = self.direct_writes.saturating_add(1);
+            self.staged_producer_fence = None;
+            self.staged_owned_offset = 0;
+            self.last_redirected_va = None;
             return ExposureWritePlan::WriteDirect {
                 slot,
                 bypassed_due_to_cut_or_warmup: false,
@@ -421,11 +486,19 @@ impl DeferredExposure {
         }
         let plan = self.inner.plan_write(slot_va, camera_cut, rr_steady_frames);
         match plan {
-            ExposureWritePlan::RedirectToOwned { .. } => {
+            ExposureWritePlan::RedirectToOwned { dest_va, .. } => {
                 self.deferred_writes = self.deferred_writes.saturating_add(1);
+                // Keep offset 0 when driven through `draw.rs::write_owned_exposure_uav`,
+                // which always creates its raw UAV at `FirstElement = 0`.
+                self.staged_owned_offset = 0;
+                self.staged_producer_fence = None;
+                self.last_redirected_va = Some(dest_va);
             }
             ExposureWritePlan::WriteDirect { bypassed_due_to_cut_or_warmup, .. } => {
                 self.direct_writes = self.direct_writes.saturating_add(1);
+                self.staged_producer_fence = None;
+                self.staged_owned_offset = 0;
+                self.last_redirected_va = None;
                 if bypassed_due_to_cut_or_warmup {
                     self.cut_bypasses = self.cut_bypasses.saturating_add(1);
                 }
@@ -434,20 +507,89 @@ impl DeferredExposure {
         plan
     }
 
-    pub(crate) fn settle(&mut self) -> Option<ExposureCopyPlan> {
-        let copy = self.inner.settle();
-        if copy.is_some() {
-            self.pending_copies = self.pending_copies.saturating_add(1);
+    /// Plans a write using per-slot cacheline-isolated offsets inside the 256 B owned
+    /// buffer (`0` for slot 0, `64` for slot 1), returning `(plan, owned_offset)`.
+    pub(crate) fn plan_write_slotted(
+        &mut self,
+        slot_va: u64,
+        overlap_active: bool,
+        camera_cut: bool,
+        rr_steady_frames: u32,
+    ) -> (ExposureWritePlan, u64) {
+        let plan = self.plan_write(slot_va, overlap_active, camera_cut, rr_steady_frames);
+        let offset = match plan {
+            ExposureWritePlan::RedirectToOwned { target_slot, .. } => {
+                let off = owned_slot_offset(target_slot);
+                self.staged_owned_offset = off;
+                off
+            }
+            ExposureWritePlan::WriteDirect { .. } => 0,
+        };
+        (plan, offset)
+    }
+
+    /// Records the `(queue, fence)` on which the redirected `MEASURES` dispatch executed
+    /// so cross-queue flushes wait strictly behind it before copying out of `owned`.
+    pub(crate) fn note_redirect_submitted(&mut self, queue: usize, fence: u64) {
+        if self.inner.is_pending() {
+            self.staged_producer_fence = Some((queue, fence));
         }
-        copy
+    }
+
+    /// Records completion submission of a `16 B` `owned -> title` settle copy.
+    pub(crate) fn note_flush_submitted(&mut self, queue: usize, fence: u64, waited_cross_queue: bool) {
+        self.flushes_executed = self.flushes_executed.saturating_add(1);
+        if waited_cross_queue {
+            self.cross_queue_waits = self.cross_queue_waits.saturating_add(1);
+        }
+        self.last_flush_fence = Some((queue, fence));
+    }
+
+    /// Rolls back a planned redirect if buffer or descriptor allocation failed before
+    /// binding the owned UAV, preventing a phantom pending copy from overwriting live exposure.
+    pub(crate) fn revert_failed_redirect(&mut self, slot_va: u64) {
+        let _ = self.inner.record_direct_write(slot_va);
+        self.staged_producer_fence = None;
+        self.staged_owned_offset = 0;
+        self.last_redirected_va = None;
+        self.reverted_redirects = self.reverted_redirects.saturating_add(1);
+    }
+
+    /// Consumes the most recently redirected exposure title VA so the submitting tail
+    /// `Touch` can strip it from `written_vas` and avoid false Frame N+1 conflicts.
+    #[inline]
+    pub(crate) fn take_last_redirected_va(&mut self) -> Option<u64> {
+        self.last_redirected_va.take()
+    }
+
+    #[inline]
+    pub(crate) fn pending_producer_fence(&self) -> Option<(usize, u64)> {
+        self.staged_producer_fence
+    }
+
+    #[inline]
+    pub(crate) fn last_flush_fence(&self) -> Option<(usize, u64)> {
+        self.last_flush_fence
+    }
+
+    pub(crate) fn settle(&mut self) -> Option<ExposureCopyPlan> {
+        self.settle_synced().map(|job| job.plan)
+    }
+
+    pub(crate) fn settle_synced(&mut self) -> Option<ExposureFlushJob> {
+        let copy = self.inner.settle();
+        self.last_redirected_va = None;
+        self.build_flush_job(copy)
     }
 
     pub(crate) fn on_camera_cut(&mut self) -> Option<ExposureCopyPlan> {
+        self.on_camera_cut_synced().map(|job| job.plan)
+    }
+
+    pub(crate) fn on_camera_cut_synced(&mut self) -> Option<ExposureFlushJob> {
         let copy = self.inner.on_cut_or_reset();
-        if copy.is_some() {
-            self.pending_copies = self.pending_copies.saturating_add(1);
-        }
-        copy
+        self.last_redirected_va = None;
+        self.build_flush_job(copy)
     }
 
     #[inline]
@@ -463,6 +605,19 @@ impl DeferredExposure {
     #[inline]
     pub(crate) fn counters(&self) -> (u64, u64, u64, u64) {
         (self.deferred_writes, self.direct_writes, self.cut_bypasses, self.pending_copies)
+    }
+
+    #[inline]
+    pub(crate) fn sync_stats(&self) -> ExposureSyncStats {
+        ExposureSyncStats {
+            deferred_writes: self.deferred_writes,
+            direct_writes: self.direct_writes,
+            cut_bypasses: self.cut_bypasses,
+            pending_copies: self.pending_copies,
+            flushes_executed: self.flushes_executed,
+            cross_queue_waits: self.cross_queue_waits,
+            reverted_redirects: self.reverted_redirects,
+        }
     }
 }
 
@@ -501,18 +656,36 @@ pub(crate) fn create_owned_exposure_buffer(device: &ID3D12Device) -> windows::co
     out.ok_or_else(windows::core::Error::empty)
 }
 
-/// Creates a raw `R32_TYPELESS` UAV covering the 16-byte deferred exposure payload.
+/// Creates a raw `R32_TYPELESS` UAV covering the 16-byte deferred exposure payload at offset 0.
 pub(crate) fn write_owned_exposure_uav(
     device: &ID3D12Device,
     owned: &ID3D12Resource,
     dest_descriptor: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
+    write_owned_exposure_uav_at_offset(device, owned, 0, dest_descriptor);
+}
+
+/// Creates a raw `R32_TYPELESS` UAV covering the 16-byte deferred exposure payload
+/// starting at byte `owned_offset` inside the 256-byte owned staging buffer.
+pub(crate) fn write_owned_exposure_uav_at_offset(
+    device: &ID3D12Device,
+    owned: &ID3D12Resource,
+    owned_offset: u64,
+    dest_descriptor: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    let safe_offset = if owned_offset % 4 == 0
+        && owned_offset.saturating_add(EXPOSURE_MEASURE_BYTES) <= EXPOSURE_BUFFER_BYTES
+    {
+        owned_offset
+    } else {
+        0
+    };
     let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: DXGI_FORMAT(39), // DXGI_FORMAT_R32_TYPELESS for raw UAV
         ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
             Buffer: D3D12_BUFFER_UAV {
-                FirstElement: 0,
+                FirstElement: safe_offset / 4,
                 NumElements: (EXPOSURE_MEASURE_BYTES / 4) as u32,
                 Flags: D3D12_BUFFER_UAV_FLAG_RAW,
                 ..Default::default()
@@ -523,10 +696,8 @@ pub(crate) fn write_owned_exposure_uav(
     unsafe { device.CreateUnorderedAccessView(owned, None, Some(&desc), dest_descriptor) };
 }
 
-/// Flushes a staged 16-byte deferred exposure payload from `owned` into `dest`
-/// at `dest_offset`, bracketing with legal per-buffer Enhanced Barriers on both
-/// `DIRECT` and `COMPUTE` command lists (`D3D12_BARRIER_SYNC_COMPUTE_SHADING`
-/// when `compute_list == true`, never `ALL_SHADING` on compute lists).
+/// Flushes a staged 16-byte deferred exposure payload from `owned` (offset 0) into
+/// `dest` at `dest_offset`.
 pub(crate) fn record_deferred_exposure_copy(
     list: &ID3D12GraphicsCommandList,
     owned: &ID3D12Resource,
@@ -535,7 +706,23 @@ pub(crate) fn record_deferred_exposure_copy(
     bytes: u64,
     compute_list: bool,
 ) {
-    if bytes == 0 {
+    record_deferred_exposure_copy_at(list, owned, 0, dest, dest_offset, bytes, compute_list);
+}
+
+/// Flushes a staged 16-byte deferred exposure payload from `owned` at `owned_offset`
+/// into `dest` at `dest_offset`, bracketing with legal per-buffer Enhanced Barriers on
+/// both `DIRECT` and `COMPUTE` command lists (`D3D12_BARRIER_SYNC_COMPUTE_SHADING`
+/// when `compute_list == true`, never `ALL_SHADING` on compute lists).
+pub(crate) fn record_deferred_exposure_copy_at(
+    list: &ID3D12GraphicsCommandList,
+    owned: &ID3D12Resource,
+    owned_offset: u64,
+    dest: &ID3D12Resource,
+    dest_offset: u64,
+    bytes: u64,
+    compute_list: bool,
+) {
+    if bytes == 0 || owned_offset.saturating_add(bytes) > EXPOSURE_BUFFER_BYTES {
         return;
     }
     let sync_shader = if compute_list {
@@ -604,23 +791,24 @@ pub(crate) fn record_deferred_exposure_copy(
                 pBufferBarriers: post.as_ptr(),
             },
         }];
-        // SAFETY: `list7` is open; `owned` is 256 B >= `bytes` and `dest` covers `dest_offset..dest_offset + bytes`.
+        // SAFETY: `list7` is open; `owned` is 256 B >= `owned_offset + bytes` and `dest` covers `dest_offset..dest_offset + bytes`.
         unsafe {
             list7.Barrier(&pre_group);
-            list.CopyBufferRegion(dest, dest_offset, owned, 0, bytes);
+            list.CopyBufferRegion(dest, dest_offset, owned, owned_offset, bytes);
             list7.Barrier(&post_group);
         }
     } else {
         // SAFETY: fallback copy when ID3D12GraphicsCommandList7 is unavailable.
-        unsafe { list.CopyBufferRegion(dest, dest_offset, owned, 0, bytes) };
+        unsafe { list.CopyBufferRegion(dest, dest_offset, owned, owned_offset, bytes) };
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Ask, DeferredExposure, HOLD_MOST, Mode, Pick, RING, choose,
-        is_exposure_measure_shader, is_target, parse,
+        Ask, DeferredExposure, EXPOSURE_OWNED_SLOT_STRIDE, ExposureFlushJob, ExposureSyncStats,
+        HOLD_MOST, Mode, Pick, RING, choose, is_exposure_measure_shader, is_target,
+        owned_slot_offset, parse,
     };
     use larp_rendergraph::overlap::{
         EXPOSURE_BUFFER_BYTES, EXPOSURE_MEASURE_BYTES, EXPOSURE_MEASURE_SHADER_HASH,
@@ -692,5 +880,86 @@ mod tests {
             ExposureWritePlan::WriteDirect { slot: 0, bypassed_due_to_cut_or_warmup: true }
         );
         assert_eq!(d.counters(), (1, 3, 1, 1));
+    }
+
+    #[test]
+    fn deferred_exposure_tracks_slotted_uav_offsets_producer_fences_and_rollback() {
+        assert_eq!(owned_slot_offset(0), 0);
+        assert_eq!(owned_slot_offset(1), EXPOSURE_OWNED_SLOT_STRIDE);
+        assert!(owned_slot_offset(1) + EXPOSURE_MEASURE_BYTES <= EXPOSURE_BUFFER_BYTES);
+
+        let mut d = DeferredExposure::new();
+        // Learn both ping-pong title VAs.
+        let _ = d.plan_write(0xA000, false, false, 0);
+        let _ = d.plan_write(0xB000, false, false, 0);
+
+        // Arm and redirect slot 1 (0xA000) into lane 1 (offset 64) on COMPUTE fence 42.
+        assert_eq!(d.before_end_synced(true, false, RR_STEADY_WARMUP_FRAMES), None);
+        let (plan, off) = d.plan_write_slotted(0xA000, true, false, RR_STEADY_WARMUP_FRAMES);
+        assert!(matches!(
+            plan,
+            ExposureWritePlan::RedirectToOwned { target_slot: 1, dest_va: 0xA000, .. }
+        ));
+        assert_eq!(off, EXPOSURE_OWNED_SLOT_STRIDE);
+        assert_eq!(d.take_last_redirected_va(), Some(0xA000));
+        assert_eq!(d.take_last_redirected_va(), None);
+
+        d.note_redirect_submitted(1, 42);
+        assert_eq!(d.pending_producer_fence(), Some((1, 42)));
+
+        // Next frame's before_end_synced emits the exact flush job carrying producer fence (1, 42).
+        let job = d.before_end_synced(true, false, RR_STEADY_WARMUP_FRAMES + 1);
+        assert_eq!(
+            job,
+            Some(ExposureFlushJob {
+                plan: ExposureCopyPlan { dest_slot: 1, dest_va: 0xA000, bytes: 16 },
+                owned_offset: EXPOSURE_OWNED_SLOT_STRIDE,
+                producer_fence: Some((1, 42)),
+            })
+        );
+        d.note_flush_submitted(0, 100, true);
+        assert_eq!(d.last_flush_fence(), Some((0, 100)));
+
+        // Redirect slot 0 (0xB000), then simulate allocation failure -> rollback clears pending.
+        let (plan2, off2) = d.plan_write_slotted(0xB000, true, false, RR_STEADY_WARMUP_FRAMES + 1);
+        assert!(matches!(
+            plan2,
+            ExposureWritePlan::RedirectToOwned { target_slot: 0, dest_va: 0xB000, .. }
+        ));
+        assert_eq!(off2, 0);
+        assert!(d.is_pending());
+        d.revert_failed_redirect(0xB000);
+        assert!(!d.is_pending());
+        assert_eq!(d.settle_synced(), None);
+
+        // Re-arm, redirect slot 1, then camera cut must flush with producer fence and bypass.
+        assert_eq!(d.before_end_synced(true, false, RR_STEADY_WARMUP_FRAMES + 2), None);
+        let (_, _) = d.plan_write_slotted(0xA000, true, false, RR_STEADY_WARMUP_FRAMES + 2);
+        d.note_redirect_submitted(1, 99);
+        let cut_job = d.on_camera_cut_synced();
+        assert_eq!(
+            cut_job,
+            Some(ExposureFlushJob {
+                plan: ExposureCopyPlan { dest_slot: 1, dest_va: 0xA000, bytes: 16 },
+                owned_offset: EXPOSURE_OWNED_SLOT_STRIDE,
+                producer_fence: Some((1, 99)),
+            })
+        );
+        assert_eq!(
+            d.plan_write(0xB000, true, true, RR_STEADY_WARMUP_FRAMES + 2),
+            ExposureWritePlan::WriteDirect { slot: 0, bypassed_due_to_cut_or_warmup: true }
+        );
+        assert_eq!(
+            d.sync_stats(),
+            ExposureSyncStats {
+                deferred_writes: 3,
+                direct_writes: 3,
+                cut_bypasses: 1,
+                pending_copies: 2,
+                flushes_executed: 1,
+                cross_queue_waits: 1,
+                reverted_redirects: 1,
+            }
+        );
     }
 }
