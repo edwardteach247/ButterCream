@@ -412,7 +412,6 @@ define_larp_flags! {
     "LARP_RT_PRIMARY_ISOLATE" => FlagCategory::SafetySwitch,
     "LARP_AMD_REPLACE_EXCLUDE" => FlagCategory::HwTier,
     "LARP_COMMITTED_GUARD" => FlagCategory::SafetySwitch,
-    "LARP_PHONE_SCREEN" => FlagCategory::BurnIn { expires: "8.5" },
     "LARP_COMMAND_MEMORY" => FlagCategory::BurnIn { expires: "8.5" },
     "LARP_BIND_SPARE_TRIM" => FlagCategory::BurnIn { expires: "8.5" },
     "LARP_CARD_WAIT_BOUND_S" => FlagCategory::SafetySwitch,

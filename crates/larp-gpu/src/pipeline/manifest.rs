@@ -1078,7 +1078,6 @@ mod tests {
             "LARP_RT_PRIMARY_ISOLATE",
             "LARP_AMD_REPLACE_EXCLUDE",
             "LARP_COMMITTED_GUARD",
-            "LARP_PHONE_SCREEN",
             "LARP_COMMAND_MEMORY",
             "LARP_BIND_SPARE_TRIM",
             "LARP_CARD_WAIT_BOUND_S",

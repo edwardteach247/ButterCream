@@ -1422,8 +1422,10 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // `909d7b7af414d9e0` (`PS_DeferredTextured`, `fnv: 0x9d88_3fda_e7bb_eed0`) was
     // removed because on RTGI-capable GPUs it multiplied phone-screen emissive up to
     // ~2048x at high lux (`L=256`), blowing out player and NPC phones to solid white
-    // (GH #6). Replaced by `by_hash::phone_screen()` (`LARP_PHONE_SCREEN`, default `1`,
-    // `44-lumegx-rdna1` `6548792`, GPL-3.0-or-later), which patches only material 24
-    // when `max3(R,G,B) < 2.0` and re-keys only `909d7b7af414d9e0` via tag 49.
+    // (GH #6). `by_hash::phone_screen()` (`LARP_PHONE_SCREEN`, `44-lumegx-rdna1` `6548792`)
+    // was also removed after GH #89 proved it patched ALL `909d7b7af414d9e0` draws (TVs,
+    // shop screens, and phones), multiplying `max3(R,G,B) < 2.0` by unclamped `1/exposure`
+    // and dropping the `0.0` floor clamp (`v_med3_f32` -> `v_min_f32`), blowing up dark
+    // spots and TV black letterbox bars to neon colors. Stock `909d7b7af414d9e0` runs intact.
 ]
 }

@@ -1387,7 +1387,6 @@ fn emit_rules_stamp_with_env(
         "LARP_SHADER_PROFILES",
         "LARP_GONE_ALL",
         "LARP_NO_VIGNETTE",
-        "LARP_PHONE_SCREEN",
         "LARP_LOCAL_WAVE_BODY",
         "LARP_CASCADE_TILES_U32",
         "LARP_RECOMPILE",
