@@ -28,6 +28,11 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 
+use larp_rendergraph::overlap::{
+    EndLedger, ExposureDefer, ListSide, OverlapCounters, OverlapDecision,
+    RR_STEADY_WARMUP_FRAMES, StaleTwinRestore, Touch, TwinPlan,
+};
+
 use super::Host;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -548,6 +553,454 @@ pub(crate) fn title_send(host: &Host, queue: usize) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// NS3-9.2: Optimus-safe cross-frame tail overlap eligibility & runtime
+// ---------------------------------------------------------------------------
+
+/// Parses existing `LARP_ASYNC_COMPUTE` safety switch (default ON unless `0`/`off`/`false`/`no`).
+pub(crate) fn parse_async_compute_switch(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Global kill-switch check tied to existing `LARP_ASYNC_COMPUTE=0` (no unregistered env flags).
+#[allow(dead_code)] // Wired into host.rs/queues.rs post-W19.
+pub(crate) fn async_compute_kill_switch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_async_compute_switch(std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref()))
+}
+
+/// Cached Optimus / hybrid-GPU risk flag reusing [`is_hybrid_present_risk`].
+#[allow(dead_code)] // Wired into host.rs/queues.rs post-W19.
+pub(crate) fn cached_hybrid_present_risk() -> bool {
+    static HYBRID: OnceLock<bool> = OnceLock::new();
+    *HYBRID.get_or_init(detect_hybrid_gpu)
+}
+
+/// Snapshot of runtime signals governing whether cross-frame tail overlap may run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TailOverlapInputs {
+    pub(crate) async_compute_enabled: bool,
+    pub(crate) is_hybrid_present_risk: bool,
+    pub(crate) streamline_window: bool,
+    pub(crate) intel_xess_fg: bool,
+    pub(crate) non_dlss_fg: bool,
+    pub(crate) rr_active: bool,
+    pub(crate) rr_steady_frames: u32,
+    pub(crate) camera_cut: bool,
+    pub(crate) resizing: bool,
+}
+
+impl TailOverlapInputs {
+    /// Captures live host flags for `host.rs` / `queues.rs` submit hooks.
+    #[allow(dead_code)] // Wired into host.rs/queues.rs post-W19.
+    pub(crate) fn from_live_state(
+        rr_steady_frames: u32,
+        camera_cut: bool,
+        resizing: bool,
+        streamline_window: bool,
+        non_dlss_fg: bool,
+    ) -> Self {
+        Self {
+            async_compute_enabled: async_compute_kill_switch_on(),
+            is_hybrid_present_risk: cached_hybrid_present_risk(),
+            streamline_window,
+            intel_xess_fg: crate::xefg::on() || crate::xefg::wanted_now(),
+            non_dlss_fg,
+            rr_active: crate::rr::ready(),
+            rr_steady_frames,
+            camera_cut,
+            resizing,
+        }
+    }
+}
+
+/// Fail-closed reason cross-frame tail overlap is disallowed for the current frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TailOverlapBlockReason {
+    AsyncComputeDisabled,
+    HybridOptimusRisk,
+    StreamlineWindow,
+    IntelXessFg,
+    NonDlssFg,
+    Resizing,
+    CameraCut,
+    RrInactive,
+    RrWarmup,
+}
+
+impl TailOverlapBlockReason {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::AsyncComputeDisabled => "async_compute_off",
+            Self::HybridOptimusRisk => "hybrid_optimus",
+            Self::StreamlineWindow => "streamline_window",
+            Self::IntelXessFg => "intel_xess_fg",
+            Self::NonDlssFg => "non_dlss_fg",
+            Self::Resizing => "resizing",
+            Self::CameraCut => "camera_cut",
+            Self::RrInactive => "rr_inactive",
+            Self::RrWarmup => "rr_warmup",
+        }
+    }
+}
+
+/// Result of evaluating Optimus-safe cross-frame tail overlap eligibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TailOverlapEligibility {
+    pub(crate) eligible: bool,
+    pub(crate) blocked_by: Option<TailOverlapBlockReason>,
+}
+
+impl TailOverlapEligibility {
+    /// Strict fail-closed policy: permits overlap ONLY when `!is_hybrid_present_risk`,
+    /// `!streamline_window`, `!intel_xess_fg`, `!non_dlss_fg`, `rr_active`,
+    /// `rr_steady_frames >= 8`, `!camera_cut`, `!resizing`, and `LARP_ASYNC_COMPUTE != 0`.
+    pub(crate) const fn evaluate(inputs: TailOverlapInputs) -> Self {
+        let blocked_by = if !inputs.async_compute_enabled {
+            Some(TailOverlapBlockReason::AsyncComputeDisabled)
+        } else if inputs.is_hybrid_present_risk {
+            Some(TailOverlapBlockReason::HybridOptimusRisk)
+        } else if inputs.streamline_window {
+            Some(TailOverlapBlockReason::StreamlineWindow)
+        } else if inputs.intel_xess_fg {
+            Some(TailOverlapBlockReason::IntelXessFg)
+        } else if inputs.non_dlss_fg {
+            Some(TailOverlapBlockReason::NonDlssFg)
+        } else if inputs.resizing {
+            Some(TailOverlapBlockReason::Resizing)
+        } else if inputs.camera_cut {
+            Some(TailOverlapBlockReason::CameraCut)
+        } else if !inputs.rr_active {
+            Some(TailOverlapBlockReason::RrInactive)
+        } else if inputs.rr_steady_frames < RR_STEADY_WARMUP_FRAMES {
+            Some(TailOverlapBlockReason::RrWarmup)
+        } else {
+            None
+        };
+        Self {
+            eligible: blocked_by.is_none(),
+            blocked_by,
+        }
+    }
+}
+
+/// Stateful per-frame gate tracking RR steady warmup streak, resize/cut drain hooks,
+/// and the fail-closed hybrid/Optimus flag.
+#[derive(Clone, Debug)]
+pub(crate) struct TailOverlapGate {
+    hybrid_risk: bool,
+    rr_steady_frames: u32,
+    pending_serial_reason: Option<TailOverlapBlockReason>,
+    last_eligibility: TailOverlapEligibility,
+}
+
+impl TailOverlapGate {
+    pub(crate) const fn new(hybrid_risk: bool) -> Self {
+        Self {
+            hybrid_risk,
+            rr_steady_frames: 0,
+            pending_serial_reason: None,
+            last_eligibility: TailOverlapEligibility {
+                eligible: false,
+                blocked_by: Some(TailOverlapBlockReason::RrWarmup),
+            },
+        }
+    }
+
+    #[allow(dead_code)] // Wired into host.rs/queues.rs post-W19.
+    pub(crate) const fn steady_frames(&self) -> u32 {
+        self.rr_steady_frames
+    }
+
+    pub(crate) const fn last_eligibility(&self) -> TailOverlapEligibility {
+        self.last_eligibility
+    }
+
+    /// Resets steady warmup streak to 0 and forces serial execution on the next frame.
+    pub(crate) fn on_resize_or_format_change(&mut self) {
+        self.rr_steady_frames = 0;
+        self.pending_serial_reason = Some(TailOverlapBlockReason::Resizing);
+        self.last_eligibility = TailOverlapEligibility {
+            eligible: false,
+            blocked_by: Some(TailOverlapBlockReason::Resizing),
+        };
+    }
+
+    /// Resets steady warmup streak to 0 and forces serial execution on the next frame.
+    pub(crate) fn on_camera_cut(&mut self) {
+        self.rr_steady_frames = 0;
+        self.pending_serial_reason = Some(TailOverlapBlockReason::CameraCut);
+        self.last_eligibility = TailOverlapEligibility {
+            eligible: false,
+            blocked_by: Some(TailOverlapBlockReason::CameraCut),
+        };
+    }
+
+    /// Evaluates one frame, advancing or resetting the internal RR steady streak.
+    pub(crate) fn tick_frame(&mut self, mut inputs: TailOverlapInputs) -> TailOverlapEligibility {
+        inputs.is_hybrid_present_risk |= self.hybrid_risk;
+        if let Some(reason) = self.pending_serial_reason.take() {
+            self.rr_steady_frames = 0;
+            inputs.rr_steady_frames = 0;
+            match reason {
+                TailOverlapBlockReason::Resizing => inputs.resizing = true,
+                TailOverlapBlockReason::CameraCut => inputs.camera_cut = true,
+                _ => {}
+            }
+        } else if !inputs.rr_active
+            || inputs.camera_cut
+            || inputs.resizing
+            || !inputs.async_compute_enabled
+            || inputs.is_hybrid_present_risk
+            || inputs.streamline_window
+            || inputs.intel_xess_fg
+            || inputs.non_dlss_fg
+        {
+            self.rr_steady_frames = 0;
+            inputs.rr_steady_frames = 0;
+        } else {
+            self.rr_steady_frames = self.rr_steady_frames.saturating_add(1);
+            inputs.rr_steady_frames = self.rr_steady_frames;
+        }
+        let res = TailOverlapEligibility::evaluate(inputs);
+        self.last_eligibility = res;
+        res
+    }
+}
+
+struct RetiredTwinItem<T> {
+    item: T,
+    slot: u32,
+    tex_id: u64,
+    retired_at_fence: u64,
+}
+
+/// Off-lock deferred retirement queue holding twin resources until `completed_fence`
+/// reaches `retired_at_fence`. Extracted items are always dropped *after* releasing
+/// the internal mutex so COM `Release()` never runs under a lock.
+pub(crate) struct TwinRetirementQueue<T = ID3D12Resource> {
+    entries: Mutex<Vec<RetiredTwinItem<T>>>,
+}
+
+impl<T> Default for TwinRetirementQueue<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> TwinRetirementQueue<T> {
+    pub(crate) const fn new() -> Self {
+        Self { entries: Mutex::new(Vec::new()) }
+    }
+
+    pub(crate) fn retire_after_fence(&self, slot: u32, tex_id: u64, retired_at_fence: u64, item: T) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.push(RetiredTwinItem { item, slot, tex_id, retired_at_fence });
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Removes and returns all items ready for release, dropping the mutex guard first.
+    pub(crate) fn drain_completed_items(&self, completed_fence: u64) -> Vec<(u32, u64, T)> {
+        let extracted = {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ready = Vec::new();
+            let mut i = 0usize;
+            while i < entries.len() {
+                if entries[i].retired_at_fence <= completed_fence {
+                    let r = entries.swap_remove(i);
+                    ready.push((r.slot, r.tex_id, r.item));
+                } else {
+                    i += 1;
+                }
+            }
+            ready
+        };
+        extracted
+    }
+
+    /// Drops all completed twin items strictly outside the queue lock.
+    pub(crate) fn drain_completed(&self, completed_fence: u64) -> usize {
+        let ready = self.drain_completed_items(completed_fence);
+        let count = ready.len();
+        drop(ready);
+        count
+    }
+
+    /// Drops all queued items strictly outside the lock after a full GPU idle drain.
+    #[allow(dead_code)] // Wired into host.rs/queues.rs post-W19.
+    pub(crate) fn drain_all_after_idle(&self) -> usize {
+        let extracted = {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *entries)
+        };
+        let count = extracted.len();
+        drop(extracted);
+        count
+    }
+}
+
+#[allow(dead_code)] // Wired into host.rs/queues.rs post-W19.
+impl TwinRetirementQueue<ID3D12Resource> {
+    /// Polls `fence` via [`super::fence_completed_value`] (device-loss safe: maps
+    /// `u64::MAX` sentinel to `0`) and drops completed twin resources off-lock.
+    pub(crate) fn drain_completed_on_fence(&self, fence: &ID3D12Fence) -> usize {
+        self.drain_completed(super::fence_completed_value(fence))
+    }
+}
+
+/// Formats the Stage 0 telemetry line for cross-frame tail overlap.
+pub(crate) fn format_tail_overlap_line(
+    counters: &OverlapCounters,
+    blocked_by: Option<TailOverlapBlockReason>,
+) -> String {
+    let gate = blocked_by.map_or("open", TailOverlapBlockReason::label);
+    format!("tail_overlap: gate={gate} {}", counters.format_summary())
+}
+
+/// Ergonomic runtime facade combining [`TailOverlapGate`], [`EndLedger`], [`TwinPlan`],
+/// [`ExposureDefer`], [`TwinRetirementQueue`], and [`OverlapCounters`] for `host.rs`
+/// / `queues.rs` integration. Every mutex is non-nested and resources drop off-lock.
+#[allow(dead_code)] // Wired into host.rs/queues.rs post-W19.
+pub(crate) struct TailOverlapRuntime {
+    gate: Mutex<TailOverlapGate>,
+    ledger: Mutex<EndLedger>,
+    twins: Mutex<TwinPlan>,
+    exposure: Mutex<ExposureDefer>,
+    counters: Mutex<OverlapCounters>,
+    retired_twins: TwinRetirementQueue<ID3D12Resource>,
+}
+
+#[allow(dead_code)] // Wired into host.rs/queues.rs post-W19.
+impl TailOverlapRuntime {
+    pub(crate) fn new(hybrid_risk: bool) -> Self {
+        Self {
+            gate: Mutex::new(TailOverlapGate::new(hybrid_risk)),
+            ledger: Mutex::new(EndLedger::new()),
+            twins: Mutex::new(TwinPlan::new()),
+            exposure: Mutex::new(ExposureDefer::new()),
+            counters: Mutex::new(OverlapCounters::default()),
+            retired_twins: TwinRetirementQueue::new(),
+        }
+    }
+
+    pub(crate) fn evaluate_frame(&self, inputs: TailOverlapInputs) -> TailOverlapEligibility {
+        let res = self.gate.lock().unwrap_or_else(|e| e.into_inner()).tick_frame(inputs);
+        if let Some(reason) = res.blocked_by {
+            let mut c = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+            c.ends_serialized = c.ends_serialized.saturating_add(1);
+            if matches!(
+                reason,
+                TailOverlapBlockReason::CameraCut
+                    | TailOverlapBlockReason::Resizing
+                    | TailOverlapBlockReason::RrWarmup
+            ) {
+                c.record_conflict(larp_rendergraph::overlap::ConflictReason::WarmupOrCutOrResize);
+            }
+        }
+        res
+    }
+
+    /// Drains the present queue, resets RR steady streak to 0, clears exposure deferral,
+    /// and retires all active logical twin entries behind `retire_fence`.
+    pub(crate) fn on_resize_or_format_change(&self, host: &Host, retire_fence: u64) -> usize {
+        idle(host);
+        self.gate.lock().unwrap_or_else(|e| e.into_inner()).on_resize_or_format_change();
+        let _pending_copy = self.exposure.lock().unwrap_or_else(|e| e.into_inner()).on_cut_or_reset();
+        let retired = self.twins.lock().unwrap_or_else(|e| e.into_inner()).retire_all_after_fence(retire_fence);
+        let mut c = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        c.ends_serialized = c.ends_serialized.saturating_add(1);
+        c.record_conflict(larp_rendergraph::overlap::ConflictReason::WarmupOrCutOrResize);
+        c.twins_active = 0;
+        c.twins_bytes = 0;
+        retired
+    }
+
+    /// Resets RR steady streak to 0, bypasses exposure deferral, and forces serial sync.
+    pub(crate) fn on_camera_cut(&self) -> Option<larp_rendergraph::overlap::ExposureCopyPlan> {
+        self.gate.lock().unwrap_or_else(|e| e.into_inner()).on_camera_cut();
+        let copy = self.exposure.lock().unwrap_or_else(|e| e.into_inner()).on_cut_or_reset();
+        let mut c = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        c.exposure_cut_bypasses = c.exposure_cut_bypasses.saturating_add(1);
+        c.record_conflict(larp_rendergraph::overlap::ConflictReason::WarmupOrCutOrResize);
+        copy
+    }
+
+    pub(crate) fn begin_end(&self, copied_twin_slots: &[u32]) {
+        let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        ledger.begin();
+        ledger.record_copied_twins(copied_twin_slots);
+    }
+
+    pub(crate) fn add_tail_list(&self, touch: &Touch) {
+        self.ledger.lock().unwrap_or_else(|e| e.into_inner()).add_tail_list(touch);
+    }
+
+    pub(crate) fn finalize_end(&self, present_reads: &[u64]) -> bool {
+        let is_apart = {
+            let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            ledger.finalize_end(present_reads);
+            ledger.is_apart()
+        };
+        let mut c = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        c.ends_overlapped = c.ends_overlapped.saturating_add(1);
+        is_apart
+    }
+
+    pub(crate) fn check_next_list(&self, next: &Touch) -> OverlapDecision {
+        let decision = {
+            let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+            ledger.check_next_frame_list(next, &twins)
+        };
+        self.counters.lock().unwrap_or_else(|e| e.into_inner()).record_decision(&decision);
+        decision
+    }
+
+    pub(crate) fn sorts_out_list(&self, touch: &mut Touch, side: ListSide) -> Vec<StaleTwinRestore> {
+        let restored = {
+            let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+            ledger.sorts_out(touch, &twins, side)
+        };
+        if !restored.is_empty() {
+            let mut c = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+            c.twin_restores = c.twin_restores.saturating_add(restored.len() as u64);
+        }
+        restored
+    }
+
+    pub(crate) fn retire_twin_resource(
+        &self,
+        slot: u32,
+        tex_id: u64,
+        retired_at_fence: u64,
+        resource: ID3D12Resource,
+    ) {
+        self.retired_twins.retire_after_fence(slot, tex_id, retired_at_fence, resource);
+    }
+
+    pub(crate) fn drain_retired_twins(&self, completed_fence: u64) -> usize {
+        let _ = self.twins.lock().unwrap_or_else(|e| e.into_inner()).drain_completed(completed_fence);
+        self.retired_twins.drain_completed(completed_fence)
+    }
+
+    pub(crate) fn snapshot_counters(&self) -> OverlapCounters {
+        let mut snap = self.counters.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        snap.sync_twins(&twins);
+        snap
+    }
+
+    pub(crate) fn format_telemetry_line(&self) -> String {
+        let blocked_by = self.gate.lock().unwrap_or_else(|e| e.into_inner()).last_eligibility().blocked_by;
+        let counters = self.snapshot_counters();
+        format_tail_overlap_line(&counters, blocked_by)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,5 +1103,111 @@ mod tests {
         assert!(is_laptop_adapter_name("NVIDIA GeForce RTX 4060 Laptop GPU"));
         assert!(is_laptop_adapter_name("NVIDIA GeForce RTX 2080 with Max-Q Design"));
         assert!(!is_laptop_adapter_name("NVIDIA GeForce RTX 3080 Ti"));
+    }
+
+    fn clean_overlap_inputs() -> TailOverlapInputs {
+        TailOverlapInputs {
+            async_compute_enabled: true,
+            is_hybrid_present_risk: false,
+            streamline_window: false,
+            intel_xess_fg: false,
+            non_dlss_fg: false,
+            rr_active: true,
+            rr_steady_frames: RR_STEADY_WARMUP_FRAMES,
+            camera_cut: false,
+            resizing: false,
+        }
+    }
+
+    #[test]
+    fn tail_overlap_blocks_optimus_streamline_xess_fg_non_dlss_fg_and_rr_warmup() {
+        assert!(TailOverlapEligibility::evaluate(clean_overlap_inputs()).eligible);
+
+        let cases = [
+            (TailOverlapInputs { async_compute_enabled: false, ..clean_overlap_inputs() }, TailOverlapBlockReason::AsyncComputeDisabled),
+            (TailOverlapInputs { is_hybrid_present_risk: true, ..clean_overlap_inputs() }, TailOverlapBlockReason::HybridOptimusRisk),
+            (TailOverlapInputs { streamline_window: true, ..clean_overlap_inputs() }, TailOverlapBlockReason::StreamlineWindow),
+            (TailOverlapInputs { intel_xess_fg: true, ..clean_overlap_inputs() }, TailOverlapBlockReason::IntelXessFg),
+            (TailOverlapInputs { non_dlss_fg: true, ..clean_overlap_inputs() }, TailOverlapBlockReason::NonDlssFg),
+            (TailOverlapInputs { resizing: true, ..clean_overlap_inputs() }, TailOverlapBlockReason::Resizing),
+            (TailOverlapInputs { camera_cut: true, ..clean_overlap_inputs() }, TailOverlapBlockReason::CameraCut),
+            (TailOverlapInputs { rr_active: false, ..clean_overlap_inputs() }, TailOverlapBlockReason::RrInactive),
+            (TailOverlapInputs { rr_steady_frames: RR_STEADY_WARMUP_FRAMES - 1, ..clean_overlap_inputs() }, TailOverlapBlockReason::RrWarmup),
+        ];
+        for (inputs, expected) in cases {
+            let res = TailOverlapEligibility::evaluate(inputs);
+            assert!(!res.eligible);
+            assert_eq!(res.blocked_by, Some(expected));
+        }
+        assert!(parse_async_compute_switch(None));
+        assert!(parse_async_compute_switch(Some("1")));
+        assert!(!parse_async_compute_switch(Some("0")));
+        assert!(!parse_async_compute_switch(Some("off")));
+    }
+
+    #[test]
+    fn tail_overlap_gate_resets_streak_on_cut_or_resize_and_keeps_optimus_blocked() {
+        let mut gate = TailOverlapGate::new(false);
+        for frame in 1..RR_STEADY_WARMUP_FRAMES {
+            let res = gate.tick_frame(clean_overlap_inputs());
+            assert!(!res.eligible, "frame {frame} should remain in warmup");
+            assert_eq!(res.blocked_by, Some(TailOverlapBlockReason::RrWarmup));
+        }
+        assert!(gate.tick_frame(clean_overlap_inputs()).eligible);
+
+        gate.on_camera_cut();
+        assert_eq!(gate.tick_frame(clean_overlap_inputs()).blocked_by, Some(TailOverlapBlockReason::CameraCut));
+        for _ in 1..RR_STEADY_WARMUP_FRAMES {
+            assert_eq!(gate.tick_frame(clean_overlap_inputs()).blocked_by, Some(TailOverlapBlockReason::RrWarmup));
+        }
+        assert!(gate.tick_frame(clean_overlap_inputs()).eligible);
+
+        gate.on_resize_or_format_change();
+        assert_eq!(gate.tick_frame(clean_overlap_inputs()).blocked_by, Some(TailOverlapBlockReason::Resizing));
+
+        let mut hybrid = TailOverlapGate::new(true);
+        for _ in 0..16 {
+            assert_eq!(hybrid.tick_frame(clean_overlap_inputs()).blocked_by, Some(TailOverlapBlockReason::HybridOptimusRisk));
+        }
+    }
+
+    #[test]
+    fn twin_retirement_queue_respects_fence_order_and_drops_outside_lock() {
+        use std::sync::Arc;
+
+        struct DropProbe {
+            dropped: Arc<AtomicBool>,
+            saw_lock_free: Arc<AtomicBool>,
+            q: Arc<TwinRetirementQueue<DropProbe>>,
+        }
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.saw_lock_free.store(self.q.entries.try_lock().is_ok(), Relaxed);
+                self.dropped.store(true, Relaxed);
+            }
+        }
+
+        let q = Arc::new(TwinRetirementQueue::new());
+        let d1 = Arc::new(AtomicBool::new(false));
+        let f1 = Arc::new(AtomicBool::new(false));
+        let d2 = Arc::new(AtomicBool::new(false));
+        let f2 = Arc::new(AtomicBool::new(false));
+
+        q.retire_after_fence(1, 100, 10, DropProbe { dropped: d1.clone(), saw_lock_free: f1.clone(), q: q.clone() });
+        q.retire_after_fence(2, 200, 20, DropProbe { dropped: d2.clone(), saw_lock_free: f2.clone(), q: q.clone() });
+
+        assert_eq!(q.drain_completed(9), 0);
+        assert!(!d1.load(Relaxed) && !d2.load(Relaxed));
+
+        assert_eq!(q.drain_completed(10), 1);
+        assert!(d1.load(Relaxed) && f1.load(Relaxed), "item 1 must drop strictly outside mutex");
+        assert!(!d2.load(Relaxed));
+
+        assert_eq!(q.drain_completed(25), 1);
+        assert!(d2.load(Relaxed) && f2.load(Relaxed), "item 2 must drop strictly outside mutex");
+        assert_eq!(q.len(), 0);
+
+        let line = format_tail_overlap_line(&OverlapCounters::default(), Some(TailOverlapBlockReason::HybridOptimusRisk));
+        assert!(line.starts_with("tail_overlap: gate=hybrid_optimus "));
     }
 }
