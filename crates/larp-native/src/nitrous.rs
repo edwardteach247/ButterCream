@@ -1,45 +1,48 @@
-//! Nitrous on a key of its own (`Nitrous` in the bindings file).
+//! Nitrous and KERS on a key of their own (`Nitrous` in the bindings file).
 //!
-//! The game has no nitrous action: in a car that has nitrous, the horn (`INPUT_VEH_HORN`, a controller's left stick
-//! click) fires it, and the horn key reaches it as the pretend pad's left stick click ([`crate::native_input`]). In such a
-//! car, with a `Nitrous` key, both keys press that click: while only the nitrous key is held the horn is off, while only
-//! the horn key is held the car's nitrous capacity is 0 (no nitrous, so the click only honks), given back once it is let
-//! go. (The game's horn call, `_PLAY_VEHICLE_HORN_FOR_DURATION`, made no sound in a driven car; the horn's keyboard key
-//! honks only briefly.) Anywhere else nothing changes: the horn key is the click, the nitrous key does nothing.
+//! Ported from `jfmmm/jf-pc-native-controls` `3dc1924` (GPL-3.0-or-later); retail `1.0.2.1`
+//! call-site RVAs live in `larp_titledb::rvadb::w24::nitrous_horn`.
+//!
+//! The game has no action for them: the horn's (`INPUT_VEH_HORN`, a controller's left stick click)
+//! does both. The horn key reaches it as the pretend pad's left stick click ([`crate::native_input`]).
+//! In a car with a boost, on the gas, the game's handler of that click asks whether the horn is
+//! sounding already (`HORN_HANDLER_ASKS_RVA` -> `ENTITY_FLAG_RVA`, flag `0x12`): if so it goes on
+//! with the horn, otherwise it boosts. That single call is redirected through [`horn_sounds`]:
+//! `true` for the horn key (honk only), `false` for the nitrous key (boost, with horn muted), and
+//! the title's own answer for a controller. In a car with no boost nothing changes.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
+
+use larp_titledb::rvadb::{resolve_rva, w24::nitrous_horn as rva};
 
 use crate::item_use::{Native, PLAYER_PED_ID, fits, native};
 use crate::native_live::Live;
 
 const VEHICLE_PED_IS_USING: Native = (0x4bf_5050, 0xe5d1_5782_9f6b_52fe);
-const HAS_NITROUS: Native = (0x4a8_8170, 0xcac4_3a3d_f623_52dd);
-/// Vehicle, on. The stick click is horn and nitrous at once in such a car: the horn is off while the nitrous key is held.
+/// Vehicle, on.
 const SET_HORN_ENABLED: Native = (0x4bf_8ae0, 0xf7a6_b2f1_8929_7c3e);
-/// Vehicle, capacity (a float): the car has nitrous while it is above 0.
-const OVERRIDE_NITROUS_CAPACITY: Native = (0x4a8_c300, 0x2004_0cd6_e831_8d64);
-/// `_HAS_NITROUS`'s work: the vehicle's entity from its handle, then its nitrous part, capacity at +0xa8.
-const HAS_NITROUS_WORK: usize = 0x4aa_94d0;
-const ENTITY_OF: usize = 0xd3_5050;
-const NITROUS_PART: usize = 0x505_72a0;
-/// Frames the capacity stays 0 after the horn key is let go, while the game sees the click go up.
-const GIVE_BACK_AFTER: u32 = 3;
 
 /// The game may see the stick click briefly after the horn key is let go: it is still the horn's.
 const HORN_KEY_LINGERS_MS: u64 = 150;
 
-/// The player's vehicle has nitrous and a `Nitrous` key is set: the split is on.
+/// The player's vehicle has nitrous or KERS and a `Nitrous` key is set: the split is on.
 static SPLIT: AtomicBool = AtomicBool::new(false);
 /// The vehicle whose horn is off, while the nitrous key is held.
 static MUTED: Mutex<Option<[u64; 2]>> = Mutex::new(None);
-/// The vehicle whose nitrous capacity is 0 while the horn key is held, its own capacity, frames since the key went up.
-static EMPTIED: Mutex<Option<([u64; 2], f32, u32)>> = Mutex::new(None);
 static CLICK: Click = Click::new();
+/// Resolved `ENTITY_FLAG_RVA`, stored with `Release` before the call site is patched.
+static ASKED: AtomicUsize = AtomicUsize::new(0);
+/// `true` once `HORN_HANDLER_ASKS_RVA` passed byte verification and was redirected to [`horn_sounds`].
+static HORN_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+type EntityFlag = unsafe extern "win64" fn(*const u8, u32) -> u32;
 
 /// Which key the pretend pad's left stick click stands for (`109-jf 3dc1924`).
-/// Ready for the `larp-titledb` horn-handler callhook in Wave 8.13C (no raw RVAs in `larp-native`).
 struct Click {
     nitrous: AtomicBool,
     /// The click is the horn key's until then (`u64::MAX` while it is held).
@@ -76,73 +79,176 @@ fn now_ms() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-/// Answer for a future `larp-titledb` + `callhook` horn-handler replacement:
+/// Answer for the `larp-titledb`-registered horn-handler callhook:
 /// `Some(true)` for horn key, `Some(false)` for nitrous key, `None` for controller.
 pub fn horn_sounds_override() -> Option<bool> {
     CLICK.horn_sounds(now_ms())
 }
 
-/// A call to `target` at `at` (`e8` and its offset).
-fn calls(base: usize, at: usize, target: usize) -> bool {
-    crate::native_input::copy((base + at) as u64, 5)
-        .is_some_and(|b| b[0] == 0xe8 && (at as i64 + 5 + i32::from_le_bytes([b[1], b[2], b[3], b[4]]) as i64) == target as i64)
+fn image_size(base: usize) -> usize {
+    if base < 0x1_0000 {
+        return 0;
+    }
+    let Some(pe_off) = base.checked_add(0x3c) else {
+        return 0;
+    };
+    let Some(dos) = crate::native_input::copy(pe_off as u64, 4) else {
+        return 0;
+    };
+    let pe = u32::from_le_bytes(dos[..4].try_into().unwrap()) as usize;
+    let Some(sz_off) = base.checked_add(pe).and_then(|p| p.checked_add(0x50)) else {
+        return 0;
+    };
+    let Some(sz) = crate::native_input::copy(sz_off as u64, 4) else {
+        return 0;
+    };
+    u32::from_le_bytes(sz[..4].try_into().unwrap()) as usize
 }
 
-/// The vehicle's nitrous capacity, read as `_HAS_NITROUS` does (no call reads it back).
-fn capacity(base: usize, vehicle: [u64; 2]) -> Option<f32> {
+fn place_abs_jump_thunk(near_to: usize, target: usize) -> Option<usize> {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    const PAGE: usize = 0x1000;
+    let page = larp_loader::near_data(near_to, PAGE).ok()?;
+    if i32::try_from(page as i64 - (near_to as i64 + 5)).is_err() {
+        return None;
+    }
+    let mut jump = [0u8; 14];
+    jump[..6].copy_from_slice(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]);
+    jump[6..14].copy_from_slice(&(target as u64).to_le_bytes());
+    // SAFETY: `page` is our exclusively allocated 4 KiB slab, written RW then sealed RX.
+    unsafe {
+        let mut old = 0u32;
+        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(jump.as_ptr(), page as *mut u8, jump.len());
+        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut old) == 0 {
+            return None;
+        }
+        FlushInstructionCache(GetCurrentProcess(), page as *const _, jump.len());
+    }
+    Some(page)
+}
+
+/// Before the title runs: redirect the horn handler's `ENTITY_FLAG` query through [`horn_sounds`]
+/// so the horn key only honks and the nitrous key boosts (both nitrous and KERS, `109-jf 3dc1924`).
+/// Fails closed if any retail byte or image-bounds check does not match.
+pub fn install(base: usize) {
+    if base == 0 {
+        tracing::warn!("native input: null image base; nitrous/KERS split disabled");
+        return;
+    }
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if !crate::claim_install_once(&INSTALLED) {
+        return;
+    }
+    let size = image_size(base);
+    let site = resolve_rva(base, rva::HORN_HANDLER_ASKS_RVA);
+    let target = resolve_rva(base, rva::ENTITY_FLAG_RVA);
+    if rva::HORN_HANDLER_ASKS_RVA.saturating_add(rva::HORN_HANDLER_ASKS_ORIG.len()) > size
+        || rva::ENTITY_FLAG_RVA.saturating_add(rva::ENTITY_FLAG_ENTRY.len()) > size
+        || crate::native_input::copy(site as u64, rva::HORN_HANDLER_ASKS_ORIG.len()).as_deref()
+            != Some(&rva::HORN_HANDLER_ASKS_ORIG[..])
+        || crate::native_input::copy(target as u64, rva::ENTITY_FLAG_ENTRY.len()).as_deref()
+            != Some(&rva::ENTITY_FLAG_ENTRY[..])
+    {
+        tracing::warn!("native input: the title's horn handler is not the expected one; nitrous/KERS split disabled");
+        return;
+    }
+    let Some(thunk) = place_abs_jump_thunk(site, horn_sounds as *const () as usize) else {
+        tracing::warn!("native input: could not allocate near thunk for horn handler; nitrous/KERS split disabled");
+        return;
+    };
+    ASKED.store(target, Release);
+    // SAFETY: retail bytes verified above before title threads start; `thunk` tail-jumps
+    // to `horn_sounds`, which matches `ENTITY_FLAG`'s Win64 ABI verbatim.
+    match unsafe { larp_loader::call_site(site, &rva::HORN_HANDLER_ASKS_ORIG, thunk) } {
+        Ok(()) => {
+            HORN_HOOK_INSTALLED.store(true, Release);
+            tracing::info!("native input: the horn key only honks in a car with nitrous or KERS");
+        }
+        Err(e) => {
+            ASKED.store(0, Release);
+            tracing::warn!(error = %e, "native input: the title's horn handler call hook failed; nitrous/KERS split disabled");
+        }
+    }
+}
+
+/// In `ENTITY_FLAG`'s place at `HORN_HANDLER_ASKS_RVA`, queried on the gas in a car with a running engine.
+unsafe extern "win64" fn horn_sounds(entity: *const u8, flag: u32) -> u32 {
+    let orig_addr = ASKED.load(Acquire);
+    // SAFETY: `ASKED` stores verified retail `ENTITY_FLAG_RVA` before the call site is patched.
+    let own = unsafe { std::mem::transmute::<usize, EntityFlag>(orig_addr)(entity, flag) };
+    if flag == rva::HORN_SOUNDS_FLAG && SPLIT.load(Relaxed) {
+        horn_sounds_override().map_or(own, u32::from)
+    } else {
+        own
+    }
+}
+
+/// Matches the 5-byte `call rel32` instruction at RVA `at`.
+fn calls(base: usize, at: usize, expected: &[u8; 5]) -> bool {
+    crate::native_input::copy(resolve_rva(base, at) as u64, 5).as_deref() == Some(&expected[..])
+}
+
+/// Whether the vehicle has nitrous (`+0xa8`) or KERS (`+0xb4`), as the title checks before a boost.
+fn boosts(base: usize, vehicle: [u64; 2]) -> bool {
     static FITS: OnceLock<bool> = OnceLock::new();
     let fits = *FITS.get_or_init(|| {
-        let fits = calls(base, 0x4a8_819e, HAS_NITROUS_WORK)
-            && calls(base, HAS_NITROUS_WORK + 0x1f, ENTITY_OF)
-            && calls(base, HAS_NITROUS_WORK + 0x2f, NITROUS_PART);
+        let fits = calls(base, rva::HAS_NITROUS_CALL_RVA, &rva::HAS_NITROUS_CALL_ORIG)
+            && calls(base, rva::HAS_NITROUS_ENTITY_CALL_RVA, &rva::HAS_NITROUS_ENTITY_CALL_ORIG)
+            && calls(base, rva::HAS_NITROUS_PART_CALL_RVA, &rva::HAS_NITROUS_PART_CALL_ORIG);
         if !fits {
-            tracing::warn!("native input: the title's nitrous reading is not the expected one; the horn key fires nitrous too there");
+            tracing::warn!("native input: the title's nitrous reading is not the expected one; nitrous and KERS stay on the horn key");
         }
         fits
     });
     if !fits {
-        return None;
+        return false;
     }
-    // SAFETY: the two calls `_HAS_NITROUS`'s work makes (checked above), with what it gives them: the handle's copy, and
-    // the entity's +0x9c; the part is read only where it gives one.
+    // SAFETY: the two calls `_HAS_NITROUS`'s work makes (byte-verified above), with its own
+    // arguments (handle copy and entity+0x9c); the tanks part pointer is null-checked before reading.
     unsafe {
-        let entity_of: extern "system" fn(*const [u64; 2]) -> *const u8 = std::mem::transmute(base + ENTITY_OF);
-        let part_of: extern "system" fn(u32) -> *const u8 = std::mem::transmute(base + NITROUS_PART);
+        let entity_of: extern "win64" fn(*const [u64; 2]) -> *const u8 =
+            std::mem::transmute(resolve_rva(base, rva::ENTITY_OF_RVA));
+        let part_of: extern "win64" fn(u32) -> *const u8 =
+            std::mem::transmute(resolve_rva(base, rva::TANKS_PART_RVA));
         let entity = entity_of(&vehicle);
         if entity.is_null() {
-            return None;
+            return false;
         }
         let part = part_of(entity.add(0x9c).cast::<u32>().read_unaligned());
         if part.is_null() {
-            return None;
+            return false;
         }
-        Some(part.add(0xa8).cast::<f32>().read_unaligned())
+        rva::TANK_CAPACITY_OFFSETS
+            .iter()
+            .any(|&at| part.add(at).cast::<f32>().read_unaligned() > 0.0)
     }
-}
-
-fn set_capacity(base: usize, vehicle: [u64; 2], capacity: f32) {
-    native(base, OVERRIDE_NITROUS_CAPACITY, &mut [vehicle[0], vehicle[1], capacity.to_bits() as u64]);
 }
 
 fn ready(base: usize) -> bool {
     static READY: OnceLock<bool> = OnceLock::new();
     *READY.get_or_init(|| {
-        let fits = fits(base, &[PLAYER_PED_ID, VEHICLE_PED_IS_USING, HAS_NITROUS, SET_HORN_ENABLED, OVERRIDE_NITROUS_CAPACITY]);
+        let fits = fits(base, &[PLAYER_PED_ID, VEHICLE_PED_IS_USING, SET_HORN_ENABLED]);
         if !fits {
-            tracing::warn!("native input: the title's nitrous and horn calls are not the expected ones; nitrous stays on the horn key");
+            tracing::warn!("native input: the title's vehicle and horn calls are not the expected ones; nitrous and KERS stay on the horn key");
         }
         fits
     })
 }
 
-/// The pretend pad's left stick click: the horn key's, and in a car with nitrous the nitrous key's too.
+/// The pretend pad's left stick click: the horn key's, and in a car with nitrous or KERS the nitrous key's too.
 pub fn stick_click(horn_key: bool, nitrous_key: bool) -> bool {
     let nitrous_key = nitrous_key && SPLIT.load(Relaxed);
     CLICK.set(horn_key, nitrous_key, now_ms());
     horn_key || nitrous_key
 }
 
-/// The nitrous key is pressed for nothing else in a car with nitrous: anything it also does on the keyboard there (its
+/// The nitrous key is pressed for nothing else in a car with a boost: anything it also does on the keyboard there (its
 /// `LS` line, a lean's axis) would make the game take the keyboard's horn, which only honks.
 pub fn masked(live: &Live, vk: u32) -> bool {
     SPLIT.load(Relaxed) && live.nitrous.contains(&vk)
@@ -153,45 +259,21 @@ pub fn frame(base: usize, horn_on: bool, front: bool, horn_hash: u32) {
     let (has_key, horn_held, nitrous_held) = crate::native_live::read(|live: &Live| {
         let down = |keys: &[u32]| front && keys.iter().any(|&vk| crate::native_input::vk_down(vk));
         let horn_keys: &[u32] = live.actions.get(&horn_hash).map_or(&[], |a| &a.keys);
-        // A key on both lines is the horn as on a controller: the game picks nitrous where there is some, no split.
+        // A key on both lines is the horn as on a controller: the game picks the boost where there is one, no split.
         let shared = live.nitrous.iter().any(|vk| horn_keys.contains(vk));
         (!live.nitrous.is_empty() && !shared, down(horn_keys), down(&live.nitrous))
     });
-    let vehicle = (horn_on && has_key && base != 0 && ready(base))
+    let vehicle = (horn_on && has_key && base != 0 && HORN_HOOK_INSTALLED.load(Acquire) && ready(base))
         .then(|| {
             let ped = native(base, PLAYER_PED_ID, &mut []);
             let vehicle = native(base, VEHICLE_PED_IS_USING, &mut [ped[0], ped[1], 0]);
-            let has = native(base, HAS_NITROUS, &mut [vehicle[0], vehicle[1]])[0] & 0xff != 0;
-            has.then_some([vehicle[0], vehicle[1]])
+            let vehicle = [vehicle[0], vehicle[1]];
+            boosts(base, vehicle).then_some(vehicle)
         })
         .flatten();
     if SPLIT.swap(vehicle.is_some(), Relaxed) != vehicle.is_some() {
-        tracing::info!(on = vehicle.is_some(), "native input: nitrous on its own key (the horn key is the horn's keyboard key)");
+        tracing::info!(on = vehicle.is_some(), "native input: nitrous / KERS on its own key, the horn key only honks");
     }
-    // Still the player's car with nitrous, or the one just left (its capacity is given back at once).
-    let mut emptied = EMPTIED.lock().unwrap_or_else(PoisonError::into_inner);
-    let empty = vehicle.filter(|_| horn_held && !nitrous_held);
-    match (*emptied, empty) {
-        (Some((v, _, _)), Some(now)) if v == now => emptied.as_mut().unwrap().2 = 0,
-        (Some((v, cap, after)), _) if empty.is_none() && Some(v) == vehicle && after + 1 < GIVE_BACK_AFTER => {
-            *emptied = Some((v, cap, after + 1));
-        }
-        (Some((v, cap, _)), _) => {
-            set_capacity(base, v, cap);
-            *emptied = None;
-            tracing::info!(capacity = cap, "native input: nitrous given back after the horn key");
-        }
-        (None, _) => {}
-    }
-    if emptied.is_none()
-        && let Some(v) = empty
-        && let Some(cap) = capacity(base, v).filter(|&cap| cap > 0.0)
-    {
-        set_capacity(base, v, 0.0);
-        *emptied = Some((v, cap, 0));
-        tracing::info!(capacity = cap, "native input: nitrous off while the horn key is held");
-    }
-    drop(emptied);
     let mut muted = MUTED.lock().unwrap_or_else(PoisonError::into_inner);
     let mute = vehicle.filter(|_| nitrous_held && !horn_held);
     if *muted != mute {
@@ -229,5 +311,12 @@ mod tests {
         click.set(false, true, 2030);
         click.set(false, false, 2040);
         assert_eq!(click.horn_sounds(2040), None, "no horn key since");
+    }
+
+    #[test]
+    fn install_fails_closed_on_null_base() {
+        install(0);
+        assert!(!HORN_HOOK_INSTALLED.load(Acquire));
+        assert_eq!(horn_sounds_override(), None);
     }
 }

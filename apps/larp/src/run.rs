@@ -161,6 +161,8 @@ pub fn run(
         &pipelines_dir,
         OWN_EXE.get().map(std::path::PathBuf::as_path),
     );
+    // Default-ON 5 GiB safety cap on exe-owned AMD DxcCache `.parc` archives.
+    crate::dxccache::enforce_startup_cap(OWN_EXE.get().map(std::path::PathBuf::as_path));
     // GH #13: keep `dred-next-start` under the Safe-Mode-invariant `cache\pipelines`
     // root so a TDR arm from Safe Mode (`cache\safe-pipelines`) still activates on
     // the next normal launch (and vice versa).
@@ -504,9 +506,29 @@ pub fn run(
     larp_hle::driver_store::keep_plain();
     // Clear any display keep-awake request on exit or early error return (`W12E-4b`).
     let _display_awake_guard = crate::display_awake::ExitGuard::new();
+    // Restore in-memory accessibility shortcut flags on any exit/error/unwind (`fWinIni == 0`).
+    struct ShortcutsExitGuard;
+    impl Drop for ShortcutsExitGuard {
+        fn drop(&mut self) {
+            larp_hle::shortcuts::restore();
+        }
+    }
+    let _shortcuts_exit_guard = ShortcutsExitGuard;
     let crash_log = temp.with_file_name("crashes.log");
     crate::set_oom_crash_log(&crash_log);
     larp_loader::log_crashes_to(crash_log);
+    // Ensure StickyKeys/ToggleKeys/FilterKeys are restored immediately even on panic
+    // (non-blocking, in-memory session flags only; never touches registry).
+    {
+        static SHORTCUT_PANIC_HOOK: std::sync::Once = std::sync::Once::new();
+        SHORTCUT_PANIC_HOOK.call_once(|| {
+            let prev = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                larp_hle::shortcuts::restore_now();
+                prev(info);
+            }));
+        });
+    }
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::modules::kernel::install_console_ctrl_handler();
     larp_hle::runtime::use_console_timers();
@@ -712,6 +734,15 @@ pub fn run(
     crate::audio_ring::install(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    // Preserve `hooks::capacities`'s 3,840 MiB expansion while enforcing the 2,199 MiB
+    // Series X floor on Series S retail images running with >= 16 GiB host RAM.
+    crate::poolfix::ensure_series_s_graphics_heap_floor(
+        &hash,
+        image.base(),
+        image.info().size_of_image as usize,
+        matches!(console, Console::SeriesS),
+        host_total_ram_gib(),
+    );
     // `view_guard` (`LARP_VIEW_PROBE_BOUND=1`, default ON) patches the full SwissTable
     // probe loop at `+0x50EB7FB..+0x50EB9D8` (bounding even full-tombstone/zero-group tables),
     // which overlaps `tintfix`'s 7-byte jump at `+0x50EB9D1`. Only install `tintfix` when
@@ -979,6 +1010,8 @@ pub fn run(
     larp_hle::joinwake::at_exit();
     larp_hle::mips::viewkeep::log_summary();
     larp_hle::modules::d3d12x::grc_flush::log_stats_shutdown();
+    crate::poolfix::log_arena4_shutdown_stats();
+    larp_hle::shortcuts::restore();
     if larp_hle::legacy::is_active() {
         let s = larp_hle::legacy::mesh_expand::tier_b_stats();
         tracing::info!(
@@ -1538,6 +1571,26 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
 fn extract_pe_size_of_image(pe: &[u8]) -> Option<u32> {
     larp_pe::layout::optional_header_offset(pe)
         .and_then(|opt| larp_pe::layout::read_u32(pe, opt + 56))
+}
+
+/// Total physical host RAM rounded up to GiB (0 on non-Windows or query failure).
+#[cfg(windows)]
+fn host_total_ram_gib() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: zeroed POD struct with `dwLength` initialized.
+    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: valid writable `MEMORYSTATUSEX` buffer on the stack.
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0 {
+        mem.ullTotalPhys.div_ceil(1 << 30)
+    } else {
+        0
+    }
+}
+
+#[cfg(not(windows))]
+fn host_total_ram_gib() -> u64 {
+    0
 }
 
 /// Restores retail `OptionalHeader.SizeOfImage` in memory before `set_main_image`,

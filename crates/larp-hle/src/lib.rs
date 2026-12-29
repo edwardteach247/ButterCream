@@ -102,6 +102,7 @@ pub use larp_gpu::ffx;
 pub use larp_gpu::fsr;
 pub use larp_gpu::xess;
 pub use larp_gpu::sharpen;
+pub use larp_gpu::shortcuts;
 pub use larp_gpu::console;
 pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
@@ -145,7 +146,7 @@ pub use larp_gpu::set_present_size;
 pub use larp_gpu::wcheap;
 pub use larp_gpu::{
     NvHeapTarget, note_nv_shader_heap, pipeline_lock_digest, pipeline_sources_digest,
-    shader_cache_format_version,
+    primary_adapter_is_amd, shader_cache_format_version,
 };
 
 /// Runs `f` while holding the game-save writer lock so bug bundles read a consistent snapshot.

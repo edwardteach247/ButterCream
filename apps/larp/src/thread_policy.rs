@@ -39,13 +39,15 @@ pub(crate) fn linked_recheck_enabled() -> bool {
     true
 }
 
-/// Default-ON unified topology-pinned Chase-Lev work-stealing runtime and
-/// shared timer wheel (`FN2-CPU.1` / `V7-E6a`). Set `LARP_UNIFIED_WORK_POOL=0`
-/// (or `LARP_CHASE_LEV_POOL=0`) as a kill-switch to restore legacy per-subsystem pools.
+/// Unified topology-pinned Chase-Lev work-stealing runtime and shared timer
+/// wheel (`FN2-CPU.1` / `V7-E6a`, baked ON; `LARP_UNIFIED_WORK_POOL` and
+/// `LARP_CHASE_LEV_POOL` BurnIn(8.0) kill-switches retired in NS3-4.4).
+#[cfg(test)]
 pub(crate) fn parse_chase_lev_pool(raw: Option<&str>) -> bool {
     parse_default_on(raw)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_unified_work_pool(unified: Option<&str>, chase_lev: Option<&str>) -> bool {
     if let Some(raw) = unified {
         let trimmed = raw.trim();
@@ -62,14 +64,9 @@ pub(crate) fn parse_unified_work_pool(unified: Option<&str>, chase_lev: Option<&
     true
 }
 
-pub(crate) fn chase_lev_pool_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        parse_unified_work_pool(
-            std::env::var("LARP_UNIFIED_WORK_POOL").ok().as_deref(),
-            std::env::var("LARP_CHASE_LEV_POOL").ok().as_deref(),
-        )
-    })
+#[inline(always)]
+pub(crate) const fn chase_lev_pool_enabled() -> bool {
+    true
 }
 
 /// Maximum worker count for the unified Chase-Lev pool:

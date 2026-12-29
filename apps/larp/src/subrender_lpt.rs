@@ -3,17 +3,15 @@
 //! GPL-3.0-or-later), cleanly integrated with ButterCream's `subrender.rs` and
 //! `subrender_order.rs` (`REACH = 60` + `MOST_RESERVE = 1<<20`).
 //!
-//! Features (all default ON on the byte-verified retail build):
-//! - `LARP_LIGHTING_SPLIT` + `LARP_LIGHTING_SPLIT_3WAY` + `LARP_LIGHTING_SPLIT_4WAY`:
-//!   Splits `phase=1` (`0x15b4aa0`/`0x15b4ab0`) into 4 parallel sub-phases
-//!   (`A1`, `A2`, `B`, `C`) at verified RT-depth=0, crossing-branches=0 boundaries
+//! Features (core splits, dynamic pop, and boosts baked ON; remaining safety/rollout gates stay env-controlled):
+//! - Lighting 4-way split (`A1`, `A2`, `B`, `C`):
+//!   Splits `phase=1` (`0x15b4aa0`/`0x15b4ab0`) at verified RT-depth=0, crossing-branches=0 boundaries
 //!   so RAGE 9 allocates adjacent GPU command lists in exact submission order.
-//! - `LARP_P11_SPLIT`: Splits `phase=11` (`0x1258ad0`/`0x1258ae0`) at Marker `0x6d`.
-//! - `LARP_RT_PHASE_BOOST` + `LARP_LIGHTING_BOOST`: Runs RT BVH (`phase=78`) and
-//!   critical lighting parts at `TIME_CRITICAL` priority while deferring sync
-//!   fallback heap sweeps (`set_defer_heap_pass(true)`).
-//! - `LARP_LPT_DYNAMIC_POP`: Hooks worker pop-lock (`0x43c42ac`) to promote
-//!   newly-ready heavy phases (`>= 3 ms` EMA, e.g. `phase=78` RT BVH) immediately
+//! - `phase=11` split: Splits `phase=11` (`0x1258ad0`/`0x1258ae0`) at Marker `0x6d`.
+//! - RT BVH (`phase=78`) & lighting priority boost: Elevates subrender workers once
+//!   to `ABOVE_NORMAL` and defers sync fallback heap sweeps (`set_defer_heap_pass(true)`).
+//! - Dynamic ready-aware pop: Hooks worker pop-lock (`0x43c42ac`) to promote
+//!   newly-ready heavy phases (`>= 1.5 ms` EMA, e.g. `phase=78` RT BVH) immediately
 //!   while reserving `>= 2` workers for FIFO and enforcing `REACH = 60`.
 
 use std::ffi::c_void;
@@ -871,54 +869,11 @@ fn env_default_on(var: &str) -> bool {
     )
 }
 
-fn lpt_dynamic_pop_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = env_default_on("LARP_LPT_DYNAMIC_POP");
-        tracing::info!("perf: dynamic ready-aware subrender pop + collision-free EMA (LARP_LPT_DYNAMIC_POP) on={on}");
-        on
-    })
-}
-
-fn lighting_boost_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_default_on("LARP_LIGHTING_BOOST"))
-}
-
-fn lighting_split_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_default_on("LARP_LIGHTING_SPLIT"))
-}
-
-fn lighting_split_3way_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| lighting_split_enabled() && env_default_on("LARP_LIGHTING_SPLIT_3WAY"))
-}
-
-fn lighting_split_4way_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| lighting_split_3way_enabled() && env_default_on("LARP_LIGHTING_SPLIT_4WAY"))
-}
-
 /// Orders 4-way Lighting Part A1's final `UnlockRT` (`0x015B_5117`) strictly
 /// before Part A2 binds G-buffers (`54-opex 56fe0a7` `#3666`, default ON; `0` disables).
 fn lighting_a1_sync_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| env_default_on("LARP_LIGHTING_A1_SYNC"))
-}
-
-fn rt_phase_boost_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = env_default_on("LARP_RT_PHASE_BOOST");
-        tracing::info!("perf: critical-path priority boost + heap-pass deferral for RT phase=78 (LARP_RT_PHASE_BOOST) on={on}");
-        on
-    })
-}
-
-fn p11_split_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_default_on("LARP_P11_SPLIT"))
 }
 
 fn p69_split_enabled() -> bool {
@@ -1885,11 +1840,11 @@ extern "system" fn safe_free_phase(mgr: usize, phase: usize) -> u64 {
 }
 
 fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
-    if list == 0 || !lighting_split_enabled() {
+    if list == 0 {
         return (false, false, false);
     }
-    let want_3way = SPLIT_3WAY_INSTALLED.load(Ordering::Acquire) && lighting_split_3way_enabled();
-    let want_4way = want_3way && SPLIT_4WAY_INSTALLED.load(Ordering::Acquire) && lighting_split_4way_enabled();
+    let want_3way = SPLIT_3WAY_INSTALLED.load(Ordering::Acquire);
+    let want_4way = want_3way && SPLIT_4WAY_INSTALLED.load(Ordering::Acquire);
     let max_added = if want_4way { 3usize } else if want_3way { 2usize } else { 1usize };
     // SAFETY: single Render thread at entry of `run_phases(list)` before pops begin.
     unsafe {
@@ -1988,7 +1943,7 @@ fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
 }
 
 fn inject_p11_split(list: usize, base: usize) -> bool {
-    if list == 0 || !p11_split_enabled() {
+    if list == 0 {
         return false;
     }
     // SAFETY: single Render thread at entry of `run_phases(list)`.
@@ -2942,7 +2897,6 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
     let unlock_fn: extern "system" fn(usize) -> usize =
         unsafe { std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_UNLOCK_QUEUE_RVA)) };
     let beside_on = crate::subrender::beside::is_active();
-    let dyn_pop = lpt_dynamic_pop_enabled();
 
     if beside_on && base != 0 {
         loop {
@@ -2986,70 +2940,50 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
                     return res;
                 }
                 let all_in_reach = max_num.saturating_sub(min_num) < REACH;
-                let mut chosen_j: Option<usize> = None;
-                let mut chosen_num = 0u32;
-                let mut chosen_needs = false;
-                if dyn_pop {
-                    let workers = WORKER_COUNT.load(Ordering::Relaxed).max(5);
-                    let pop_idx = LPT_WAVE_POPS.fetch_add(1, Ordering::Relaxed);
-                    let max_hoisted = workers.saturating_sub(2).max(1) as u32;
-                    let allow_lpt = (pop_idx as usize) >= workers
-                        && ACTIVE_DYN_HOISTED.load(Ordering::Acquire) < max_hoisted;
-                    const DYN_HEAVY_US: u32 = 1_500;
-                    let mut best_w = 0u32;
-                    let mut best_j: Option<usize> = None;
-                    let mut low_run_j: Option<usize> = None;
-                    let mut low_run_num = u32::MAX;
-                    for (idx, &(ptr, num)) in ring_cache[..valid_len].iter().enumerate() {
-                        let needs = crate::subrender::beside::task_needs_context(ptr as u64);
-                        let ok_ctx = !needs
-                            || crate::subrender::beside::can_try_acquire(true, num == min_async_num);
-                        if !ok_ctx {
-                            continue;
-                        }
-                        if num < low_run_num {
-                            low_run_num = num;
-                            low_run_j = Some(idx);
-                        }
-                        if allow_lpt && (all_in_reach || num.saturating_sub(min_num) < REACH) {
-                            let phase = (ptr as *const usize).read();
-                            let (ready, w) = lpt_eval_phase(phase, base);
-                            if ready && w > best_w && w >= DYN_HEAVY_US {
-                                best_w = w;
-                                best_j = Some(idx);
-                            }
-                        }
+                let workers = WORKER_COUNT.load(Ordering::Relaxed).max(5);
+                let pop_idx = LPT_WAVE_POPS.fetch_add(1, Ordering::Relaxed);
+                let max_hoisted = workers.saturating_sub(2).max(1) as u32;
+                let allow_lpt = (pop_idx as usize) >= workers
+                    && ACTIVE_DYN_HOISTED.load(Ordering::Acquire) < max_hoisted;
+                const DYN_HEAVY_US: u32 = 1_500;
+                let mut best_w = 0u32;
+                let mut best_j: Option<usize> = None;
+                let mut low_run_j: Option<usize> = None;
+                let mut low_run_num = u32::MAX;
+                for (idx, &(ptr, num)) in ring_cache[..valid_len].iter().enumerate() {
+                    let needs = crate::subrender::beside::task_needs_context(ptr as u64);
+                    let ok_ctx = !needs
+                        || crate::subrender::beside::can_try_acquire(true, num == min_async_num);
+                    if !ok_ctx {
+                        continue;
                     }
-                    if let Some(j) = best_j.or(low_run_j) {
-                        chosen_j = Some(j);
-                        chosen_num = ring_cache[j].1;
-                        chosen_needs =
-                            crate::subrender::beside::task_needs_context(ring_cache[j].0 as u64);
-                        if best_j.is_some() && j > 0 {
-                            ACTIVE_DYN_HOISTED.fetch_add(1, Ordering::AcqRel);
-                            TLS_DYN_HOISTED.with(|c| c.set(true));
-                            DYN_HOIST_COUNT.fetch_add(1, Ordering::Relaxed);
-                        }
+                    if num < low_run_num {
+                        low_run_num = num;
+                        low_run_j = Some(idx);
                     }
-                } else {
-                    for (idx, &(ptr, num)) in ring_cache[..valid_len].iter().enumerate() {
-                        let needs = crate::subrender::beside::task_needs_context(ptr as u64);
-                        let ok_ctx = !needs
-                            || crate::subrender::beside::can_try_acquire(true, num == min_async_num);
-                        if ok_ctx {
-                            chosen_j = Some(idx);
-                            chosen_num = num;
-                            chosen_needs = needs;
-                            break;
+                    if allow_lpt && (all_in_reach || num.saturating_sub(min_num) < REACH) {
+                        let phase = (ptr as *const usize).read();
+                        let (ready, w) = lpt_eval_phase(phase, base);
+                        if ready && w > best_w && w >= DYN_HEAVY_US {
+                            best_w = w;
+                            best_j = Some(idx);
                         }
                     }
                 }
-                let Some(pick_j) = chosen_j else {
+                let Some(pick_j) = best_j.or(low_run_j) else {
                     // Only async tasks remain and no context is free: release mutex while waiting.
                     unlock_fn(mutex);
                     crate::subrender::beside::wait_for_context(5);
                     continue;
                 };
+                let chosen_num = ring_cache[pick_j].1;
+                let chosen_needs =
+                    crate::subrender::beside::task_needs_context(ring_cache[pick_j].0 as u64);
+                if best_j.is_some() && pick_j > 0 {
+                    ACTIVE_DYN_HOISTED.fetch_add(1, Ordering::AcqRel);
+                    TLS_DYN_HOISTED.with(|c| c.set(true));
+                    DYN_HOIST_COUNT.fetch_add(1, Ordering::Relaxed);
+                }
                 if chosen_needs {
                     let Some(lease) =
                         crate::subrender::beside::try_acquire(chosen_num == min_async_num)
@@ -3076,7 +3010,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
 
     let res = lock_fn(mutex);
 
-    if base == 0 || !dyn_pop {
+    if base == 0 {
         return res;
     }
 
@@ -3186,14 +3120,12 @@ pub(crate) fn on_exec_enter(task: usize) {
     // instead of issuing 10x/frame `GetThreadPriority` + `SetThreadPriority` syscalls!
     if !TLS_WORKER_PRIO_INIT.with(|c| c.get()) {
         TLS_WORKER_PRIO_INIT.with(|c| c.set(true));
-        if lighting_boost_enabled() || rt_phase_boost_enabled() {
-            // SAFETY: raising our own worker thread priority once.
-            unsafe {
-                let h = GetCurrentThread();
-                let old = GetThreadPriority(h);
-                if old != THREAD_PRIORITY_ERROR_RETURN && old < THREAD_PRIORITY_ABOVE_NORMAL {
-                    SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL);
-                }
+        // SAFETY: raising our own worker thread priority once.
+        unsafe {
+            let h = GetCurrentThread();
+            let old = GetThreadPriority(h);
+            if old != THREAD_PRIORITY_ERROR_RETURN && old < THREAD_PRIORITY_ABOVE_NORMAL {
+                SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL);
             }
         }
     }
@@ -3280,7 +3212,7 @@ pub(crate) fn on_exec_enter(task: usize) {
         }
     }
     let is_lighting = light_kind != 0;
-    let rt_boost = is_rt_bvh && rt_phase_boost_enabled();
+    let rt_boost = is_rt_bvh;
     let is_4way = SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
     let prev_prio: Option<i32> = None;
     let mut enter_blocked_us = 0u64;
@@ -3595,8 +3527,7 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
     const EXEC_OLD: [u8; 5] = [0xE8, 0x5C, 0x00, 0x00, 0x00];
     // SAFETY: exact 5-byte `call rel32` sites verified on retail 1.0.2.1 before title runs.
     unsafe {
-        if (lpt_dynamic_pop_enabled() || crate::subrender::beside::is_active())
-            && !crate::subrender_order::lf_ring_active()
+        if !crate::subrender_order::lf_ring_active()
             && !crate::subrender_order::ready_owns_take_call()
         {
             if let Err(e) = larp_loader::call_site(
@@ -3632,7 +3563,7 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
         let want_bucket_splits = p69_split_enabled()
             || p76_split_enabled()
             || extended_bucket_splits_enabled();
-        let need_free_hook = (lighting_split_enabled() || p11_split_enabled() || want_bucket_splits) && run_phases_ready;
+        let need_free_hook = run_phases_ready;
         let free_ok = if need_free_hook {
             larp_loader::detour_found(
                 resolve_rva(base, rvadb::apps::SUBRENDER_FREE_PHASE_FN_RVA),
@@ -3644,7 +3575,7 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
             Ok(())
         };
 
-        if lighting_split_enabled() && run_phases_ready {
+        if run_phases_ready {
             const AT_3F_OLD: [u8; 5] = [0xE8, 0xDA, 0x4E, 0xDB, 0xFE];
             const AT_5120_OLD: [u8; 5] = [0xE8, 0x4B, 0x7A, 0xB1, 0x03];
             const AT_47_OLD: [u8; 5] = [0xE8, 0x9D, 0x41, 0xDB, 0xFE];
@@ -3694,26 +3625,22 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
                     );
                     if h6.is_ok() && h7.is_ok() {
                         SPLIT_3WAY_INSTALLED.store(true, Ordering::Release);
-                        let h8 = if lighting_split_4way_enabled() {
-                            verify_byte_checks(base, &LIGHT_4WAY_TARGET_CHECKS)
-                                .map_err(|e| tracing::warn!("lighting 4-way byte check failed: {e}"))
-                                .and_then(|()| {
-                                    larp_loader::call_site(
-                                        resolve_rva(base, rvadb::apps::SUBRENDER_LIGHTING_PART_A2_RVA),
-                                        &AT_5120_OLD,
-                                        larp_light_at_5120 as *const () as usize,
-                                    )
-                                    .map_err(|e| tracing::warn!("lighting 4-way call_site failed: {e}"))
-                                })
-                        } else {
-                            Err(())
-                        };
+                        let h8 = verify_byte_checks(base, &LIGHT_4WAY_TARGET_CHECKS)
+                            .map_err(|e| tracing::warn!("lighting 4-way byte check failed: {e}"))
+                            .and_then(|()| {
+                                larp_loader::call_site(
+                                    resolve_rva(base, rvadb::apps::SUBRENDER_LIGHTING_PART_A2_RVA),
+                                    &AT_5120_OLD,
+                                    larp_light_at_5120 as *const () as usize,
+                                )
+                                .map_err(|e| tracing::warn!("lighting 4-way call_site failed: {e}"))
+                            });
                         if h8.is_ok() {
                             SPLIT_4WAY_INSTALLED.store(true, Ordering::Release);
                         }
                         tracing::info!(
                             "lighting split: installed (3-way={} 4-way={} sync={:?}: A1=0x3e..0x15b511b, A2=0x15b5120..0x48, B=0x49..0x4b, C=0x15b63ab..0x53)",
-                            lighting_split_3way_enabled(),
+                            true,
                             h8.is_ok(),
                             lighting_3way_sync()
                         );
@@ -3727,7 +3654,7 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
             }
         }
 
-        if p11_split_enabled() && run_phases_ready {
+        if run_phases_ready {
             const P11_AT_58_OLD: [u8; 5] = [0xE8, 0xE9, 0x0E, 0x11, 0xFF];
             const P11_AT_6D_OLD: [u8; 5] = [0xE8, 0x91, 0x09, 0x11, 0xFF];
             let p_bytes = verify_byte_checks(base, &P11_END_RT_CHECK);
@@ -3815,7 +3742,6 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
             );
         }
     }
-    let _ = rt_phase_boost_enabled();
 }
 
 #[cfg(test)]
@@ -4097,7 +4023,16 @@ mod tests {
                 "light task must never overtake Phase 15"
             );
         });
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while fence.waiters.load(Ordering::Acquire) == 0
+            && std::time::Instant::now() < wait_deadline
+        {
+            std::thread::yield_now();
+        }
+        assert!(
+            fence.waiters.load(Ordering::Acquire) > 0,
+            "light thread must enter Phase15LightFence wait before Phase 15 signals"
+        );
         order.store(1, Ordering::Release);
         fence.signal_one_done();
         assert!(!fence.is_ready(), "first of two Phase 15 tasks must not release light");

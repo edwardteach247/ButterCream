@@ -302,6 +302,10 @@ struct LfTaskRing {
     pop_epoch: AlignedAtomicU32,
     push_waiters: AlignedAtomicU32,
     push_epoch: AlignedAtomicU32,
+    /// `true` while one recorder slot is pinned to strict title order (lowest
+    /// task number in the ring), preventing command-page exhaustion deadlock
+    /// when all other recorders run higher-ranked tasks (`80-vcrr 00e5f18`).
+    strict_owner: AlignedAtomicU8,
     slots: [LfSlot; LF_RING_CAP],
 }
 
@@ -315,8 +319,14 @@ impl LfTaskRing {
             pop_epoch: AlignedAtomicU32(AtomicU32::new(0)),
             push_waiters: AlignedAtomicU32(AtomicU32::new(0)),
             push_epoch: AlignedAtomicU32(AtomicU32::new(0)),
+            strict_owner: AlignedAtomicU8(AtomicU8::new(0)),
             slots: [const { LfSlot::new() }; LF_RING_CAP],
         }
+    }
+
+    #[inline(always)]
+    fn release_strict_owner(&self) {
+        self.strict_owner.0.store(0, Ordering::Release);
     }
 
     #[inline(always)]
@@ -498,7 +508,12 @@ impl LfTaskRing {
     where
         F: FnMut(u64) -> bool,
     {
-        self.pop_with_light_wait(reach, is_ready, |_| false, |_| false)
+        let (task, strict) =
+            self.pop_with_light_wait(reach, is_ready, |_| false, |_| false, false);
+        if strict {
+            self.release_strict_owner();
+        }
+        task
     }
 
     #[inline]
@@ -508,7 +523,8 @@ impl LfTaskRing {
         mut is_ready: F,
         mut is_light_wait: L,
         mut is_p15: P,
-    ) -> u64
+        pin_strict_slot: bool,
+    ) -> (u64, bool)
     where
         F: FnMut(u64) -> bool,
         L: FnMut(u64) -> bool,
@@ -545,7 +561,7 @@ impl LfTaskRing {
                         Ordering::AcqRel,
                         Ordering::Acquire,
                     ) {
-                        Ok(_) => return 0,
+                        Ok(_) => return (0, false),
                         Err(actual) => ns = actual,
                     }
                 }
@@ -626,9 +642,12 @@ impl LfTaskRing {
             } else {
                 u32::MAX
             };
+            let strict_free = pin_strict_slot && self.strict_owner.0.load(Ordering::Acquire) == 0;
             let mut best_ready_idx: Option<usize> = None;
             let mut best_ready_w: u32 = 0;
             let mut best_ready_num: u32 = u32::MAX;
+            let mut lowest_ready_idx: Option<usize> = None;
+            let mut lowest_ready_num: u32 = u32::MAX;
             let mut lowest_non_light_idx: Option<usize> = None;
             let mut lowest_non_light_num: u32 = u32::MAX;
             let mut lowest_runnable_idx: Option<usize> = None;
@@ -657,6 +676,10 @@ impl LfTaskRing {
                     lowest_runnable_idx = Some(idx);
                 }
                 if is_ready(c.task) {
+                    if c.num < lowest_ready_num {
+                        lowest_ready_num = c.num;
+                        lowest_ready_idx = Some(idx);
+                    }
                     let better = match best_ready_idx {
                         None => true,
                         Some(_) => c.weight > best_ready_w || (c.weight == best_ready_w && c.num < best_ready_num),
@@ -672,7 +695,12 @@ impl LfTaskRing {
                 }
             }
 
-            let chosen_idx = if let Some(idx) = best_ready_idx {
+            // When no recorder holds the strict-order slot, pin it to the lowest
+            // ready task in title order (`80-vcrr 00e5f18`) so command-page shares
+            // always make forward progress even if all other workers stall on
+            // higher-ranked out-of-order tasks.
+            let preferred_ready_idx = if strict_free { lowest_ready_idx } else { best_ready_idx };
+            let chosen_idx = if let Some(idx) = preferred_ready_idx {
                 idx
             } else if let Some(idx) = lowest_non_light_idx {
                 idx
@@ -729,12 +757,19 @@ impl LfTaskRing {
                 .compare_exchange(chosen.seq, chosen.seq.wrapping_add(1), Ordering::AcqRel, Relaxed)
                 .is_ok()
             {
+                let acquired_strict = strict_free
+                    && chosen.num == min_num
+                    && self
+                        .strict_owner
+                        .0
+                        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok();
                 if let Some(l) = lease {
                     crate::subrender::beside::stash_lease(l);
                 }
                 self.occ_mask[slot >> 6].0.fetch_and(!(1u64 << (slot & 63)), Ordering::SeqCst);
                 self.wake_producer();
-                return chosen.task;
+                return (chosen.task, acquired_strict);
             }
             // Contended steal on that exact slot: drop `lease` (returns context + wakes) and retry.
             drop(lease);
@@ -744,6 +779,127 @@ impl LfTaskRing {
 }
 
 static LF_RING: LfTaskRing = LfTaskRing::new();
+
+/// Per-row registration EMA & suffix critical-path tracker (`80-vcrr 00e5f18`).
+///
+/// Tracks smoothed render-thread registration time per task ordinal (`REG_EMA_US`),
+/// precomputes the suffix sum once per row in `row_wrapper` (`SUFFIX_REG_US`), and
+/// ranks queued tasks by `own_ema + suffix_reg_ema` while `LF_RING` strictly pins
+/// one recorder slot to title order (`min_num`). Zero locks on the hot path.
+const MAX_ROW_TASKS: usize = LF_RING_CAP;
+const MAX_REG_SAMPLE_US: u32 = 5_000;
+
+static REG_EMA_US: [AtomicU32; MAX_ROW_TASKS] = [const { AtomicU32::new(0) }; MAX_ROW_TASKS];
+static SUFFIX_REG_US: [AtomicU32; MAX_ROW_TASKS] = [const { AtomicU32::new(0) }; MAX_ROW_TASKS];
+static ROW_TASKS: AtomicU32 = AtomicU32::new(0);
+static ROW_GEN: AtomicU32 = AtomicU32::new(0);
+static LAST_AWAIT_KEY: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST_AWAIT_TSC: AtomicU64 = AtomicU64::new(0);
+static TASK_END_GEN: [AtomicU32; MAX_ROW_TASKS] = [const { AtomicU32::new(u32::MAX) }; MAX_ROW_TASKS];
+static TASK_END_TSC: [AtomicU64; MAX_ROW_TASKS] = [const { AtomicU64::new(0) }; MAX_ROW_TASKS];
+static REG_SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static OWNS_STRICT_TOKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct StrictTokenGuard;
+
+impl Drop for StrictTokenGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if OWNS_STRICT_TOKEN.with(|c| c.replace(false)) {
+            LF_RING.release_strict_owner();
+        }
+    }
+}
+
+#[inline(always)]
+const fn critical_path_weight(own_ema_us: u32, suffix_reg_us: u32) -> u32 {
+    own_ema_us.saturating_add(suffix_reg_us)
+}
+
+#[inline(always)]
+fn suffix_reg_us(number: u32) -> u32 {
+    let idx = number as usize;
+    if idx < MAX_ROW_TASKS {
+        SUFFIX_REG_US[idx].load(Relaxed)
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn rebuild_suffix_reg(
+    reg_ema: &[AtomicU32; MAX_ROW_TASKS],
+    suffix: &[AtomicU32; MAX_ROW_TASKS],
+    task_count: usize,
+) {
+    let n = task_count.min(MAX_ROW_TASKS);
+    let mut sum = 0u32;
+    for i in (0..n).rev() {
+        sum = sum.saturating_add(reg_ema[i].load(Relaxed));
+        suffix[i].store(sum, Relaxed);
+    }
+    for i in n..MAX_ROW_TASKS {
+        suffix[i].store(0, Relaxed);
+    }
+}
+
+#[inline]
+fn update_ema_eighth(slot: &AtomicU32, sample_us: u32) {
+    let clamped = sample_us.min(MAX_REG_SAMPLE_US);
+    let old = slot.load(Relaxed);
+    let next = if old == 0 {
+        clamped
+    } else {
+        ((u64::from(old) * 7 + u64::from(clamped)) / 8) as u32
+    };
+    slot.store(next, Relaxed);
+}
+
+#[inline]
+fn note_task_exec_end(number: usize, row_gen: u32, end_tsc: u64) {
+    if number < MAX_ROW_TASKS {
+        TASK_END_TSC[number].store(end_tsc, Relaxed);
+        TASK_END_GEN[number].store(row_gen, Ordering::Release);
+    }
+}
+
+#[inline]
+fn note_task_awaited(number: usize, now_tsc: u64) {
+    if number >= MAX_ROW_TASKS {
+        return;
+    }
+    let row_gen = ROW_GEN.load(Relaxed);
+    let prev_key = LAST_AWAIT_KEY.swap((u64::from(row_gen) << 32) | (number as u64), Relaxed);
+    let prev_await_tsc = LAST_AWAIT_TSC.swap(now_tsc, Relaxed);
+    if prev_key == u64::MAX {
+        return;
+    }
+    let prev_gen = (prev_key >> 32) as u32;
+    let prev_num = prev_key as usize;
+    if prev_gen != row_gen || prev_num >= MAX_ROW_TASKS || number != prev_num + 1 {
+        return;
+    }
+    let end_tsc = if TASK_END_GEN[prev_num].load(Ordering::Acquire) == row_gen {
+        TASK_END_TSC[prev_num].load(Relaxed)
+    } else {
+        0
+    };
+    let start_tsc = prev_await_tsc.max(end_tsc);
+    if now_tsc > start_tsc {
+        let reg_us = tsc_delta_us(now_tsc - start_tsc);
+        update_ema_eighth(&REG_EMA_US[prev_num], reg_us);
+        if REG_SAMPLES.fetch_add(1, Relaxed) == 0 {
+            tracing::info!(
+                task = prev_num,
+                reg_us,
+                "subrender_order: suffix registration EMA active (own_ema + suffix_reg_ema, 1 pinned strict-order slot)"
+            );
+        }
+    }
+}
 
 /// Wakes workers parked in [`LfTaskRing::pop_with_light_wait`] after a
 /// `P15_LIGHT_FENCE` or `LIGHT_SYNC` transition.
@@ -763,29 +919,41 @@ extern "system" fn lf_ring_push_hook(task: u64) {
     }
     let base = BASE.load(Relaxed);
     let number = ((task as usize).wrapping_sub(base + TASKS) / TASK) as u32;
+    if (number as usize) < MAX_ROW_TASKS {
+        ROW_TASKS.fetch_max(number + 1, Relaxed);
+    }
     // SAFETY: `task` is a live task pointer just built by `sub_1455CC030`.
     let key = unsafe { key_of(base, task) };
     let measured = took(key);
-    let base_w = if measured > 0 {
+    let own_ema = if measured > 0 {
         measured
     } else {
         unsafe { crate::subrender_lpt::eval_task(task).1 }
     };
+    let rank = critical_path_weight(own_ema, suffix_reg_us(number));
     let bias = unsafe { crate::subrender_lpt::task_priority_bias(task) };
-    LF_RING.push(task, base_w.saturating_add(bias), number);
+    LF_RING.push(task, rank.saturating_add(bias), number);
 }
 
 /// Lock-free ready-aware LPT task pop called from patched worker loop `0x043C_42A9`.
 extern "system" fn lf_ring_pop_hook() -> u64 {
+    if OWNS_STRICT_TOKEN.with(|c| c.replace(false)) {
+        LF_RING.release_strict_owner();
+    }
     let base = BASE.load(Relaxed);
-    LF_RING.pop_with_light_wait(
+    let (task, acquired_strict) = LF_RING.pop_with_light_wait(
         REACH as u32,
         |task| unsafe {
             crate::subrender_lpt::is_task_ready(task) && ready::phase90_ready(base, task)
         },
         |task| unsafe { crate::subrender_lpt::is_lighting_wait_task(task) },
         |task| unsafe { crate::subrender_lpt::is_phase15_task(task) },
-    )
+        true,
+    );
+    if acquired_strict {
+        OWNS_STRICT_TOKEN.with(|c| c.set(true));
+    }
+    task
 }
 
 /// Returns `true` when `LARP_RECORD_READY` owns `0x043C_42AC` on the `RING_LOCK` path.
@@ -1213,7 +1381,7 @@ unsafe fn order_locked(base: usize) {
                     places[n].write(at as u8);
                     let number = ((task as usize).wrapping_sub(base + TASKS) / TASK) as u32;
                     let measured = took(key_of(base, task));
-                    let t = if measured > 0 {
+                    let own_w = if measured > 0 {
                         if crate::subrender_lpt::is_task_ready(task) {
                             measured
                         } else {
@@ -1228,6 +1396,11 @@ unsafe fn order_locked(base: usize) {
                             had_unready = true;
                             0
                         }
+                    };
+                    let t = if own_w > 0 {
+                        critical_path_weight(own_w, suffix_reg_us(number))
+                    } else {
+                        0
                     };
                     if number < min_num {
                         min_num = number;
@@ -1292,12 +1465,19 @@ unsafe extern "C" fn made(_regs: *mut Regs) {
     ready::made();
 }
 
-/// (Before the render thread waits for a task.) Skips `RING_LOCK` completely
-/// when the ring is already clean-sorted with no unready or reach-clipped tasks.
+/// (Before the render thread waits for a task.) Times per-task registration
+/// intervals for `SUFFIX_REG_US` (`80-vcrr 00e5f18`), and skips `RING_LOCK`
+/// completely when `LF_RING` is active or the ring is already clean-sorted.
 unsafe extern "C" fn awaited(regs: *mut Regs) {
-    // SAFETY: `regs.rcx` is the task waited on.
-    let number = (unsafe { (*regs).rcx } as usize).wrapping_sub(BASE.load(Relaxed) + TASKS) / TASK;
-    ready::awaited(number);
+    let base = BASE.load(Relaxed);
+    let task_ptr = unsafe { (*regs).rcx } as usize;
+    if let Some(off) = task_ptr.checked_sub(base + TASKS) {
+        let number = off / TASK;
+        if number < MAX_ROW_TASKS {
+            note_task_awaited(number, rdtsc_now());
+            ready::awaited(number);
+        }
+    }
     if LF_RING_ACTIVE.load(Relaxed) || ring_is_clean_sorted() {
         return;
     }
@@ -1312,7 +1492,9 @@ unsafe extern "C" fn awaited(regs: *mut Regs) {
 /// Verified ABI (`title+0x43C4370..title+0x43C4683`): `(rcx = task, rdx = gctx, r8 = async_ctx)`
 /// with no `r9`/`xmm0..xmm5`/stack args; returns `u64` to preserve `rax`.
 unsafe extern "win64" fn run_wrapper(task: u64, gctx: u64, async_ctx: u64) -> u64 {
+    let _strict_guard = StrictTokenGuard;
     let base = BASE.load(Relaxed);
+    let row_gen = ROW_GEN.load(Relaxed);
     // SAFETY: the task the thread took from the ring.
     let key = unsafe { key_of(base, task) };
     let number = (task as usize).wrapping_sub(base + TASKS) / TASK;
@@ -1333,9 +1515,11 @@ unsafe extern "win64" fn run_wrapper(task: u64, gctx: u64, async_ctx: u64) -> u6
             orig(t, g, a)
         })
     };
+    let end_tsc = rdtsc_now();
+    note_task_exec_end(number, row_gen, end_tsc);
     ready::ended(number);
     ready::lower(was);
-    let raw_us = tsc_delta_us(rdtsc_now().saturating_sub(began_tsc));
+    let raw_us = tsc_delta_us(end_tsc.saturating_sub(began_tsc));
     let dt_us = raw_us.saturating_sub(ready::waited());
     let work_us = crate::subrender_lpt::on_exec_exit(u64::from(dt_us));
     learn(key, work_us);
@@ -1350,6 +1534,10 @@ unsafe extern "win64" fn run_wrapper(task: u64, gctx: u64, async_ctx: u64) -> u6
 /// `xmm0..xmm5`/stack args; returns `u64` to preserve `rax`.
 unsafe extern "win64" fn row_wrapper(a1: u64, a2: u64) -> u64 {
     ready::row();
+    let prev_tasks = ROW_TASKS.swap(0, Relaxed) as usize;
+    rebuild_suffix_reg(&REG_EMA_US, &SUFFIX_REG_US, prev_tasks);
+    ROW_GEN.fetch_add(1, Relaxed);
+    LAST_AWAIT_KEY.store(u64::MAX, Relaxed);
     let base = BASE.load(Relaxed);
     // SAFETY: verified target `sub_1407D1550` with matching 2-GPR Win64 ABI.
     let orig: unsafe extern "win64" fn(u64, u64) -> u64 =
@@ -1435,24 +1623,29 @@ pub unsafe fn install(base: usize) -> bool {
         );
         return false;
     }
-    let need_made_awaited = !lf_active || ready::checking();
-    if need_made_awaited {
-        for (site, target, before) in BEFORE_CALLS {
-            // SAFETY: `MADE` and `AWAITED` are verified integer-ABI function calls;
-            // thin `redirect_call_int` skips YMM spills and does not mutate return addresses.
-            if let Err(e) = unsafe { callhook::redirect_call_int(base + site, base + target, before) } {
-                tracing::warn!(
-                    error = %e,
-                    at = format_args!("{:#x}", PREFERRED + site),
-                    "a call of the title's row of recording tasks not hooked: its threads take the tasks as queued"
-                );
-                return true;
-            }
+    let hook_made = !lf_active || ready::checking();
+    for (site, target, before) in BEFORE_CALLS {
+        // Always hook `AWAITED_CALL` (even when `LF_RING` is active) so `REG_EMA_US`
+        // collects live render-thread registration timings for `own_ema + suffix_reg_ema`.
+        if site == MADE_CALL && !hook_made {
+            continue;
+        }
+        // SAFETY: `MADE` and `AWAITED` are verified integer-ABI function calls;
+        // thin `redirect_call_int` skips YMM spills and does not mutate return addresses.
+        if let Err(e) = unsafe { callhook::redirect_call_int(base + site, base + target, before) } {
+            tracing::warn!(
+                error = %e,
+                at = format_args!("{:#x}", PREFERRED + site),
+                "a call of the title's row of recording tasks not hooked: its threads take the tasks as queued"
+            );
+            return true;
         }
     }
     tracing::info!(
         lf_ring = lf_active,
-        "the title's recording threads take a row's recording tasks longest first"
+        suffix_order = true,
+        strict_slot = lf_active,
+        "the title's recording threads take a row's recording tasks by own_ema + suffix_reg_ema (1 strict-order slot)"
     );
     true
 }
@@ -1664,11 +1857,12 @@ mod tests {
         let ring = LfTaskRing::new();
         ring.push(0x1000, 9_000, 0); // waiting lighting task
         ring.push(0x1030, 100, 1); // ready non-lighting task
-        let first = ring.pop_with_light_wait(
+        let (first, _) = ring.pop_with_light_wait(
             60,
             |t| t == 0x1030,
             |t| t == 0x1000,
             |_| false,
+            false,
         );
         assert_eq!(first, 0x1030);
         // Drain remaining task cleanly via ready=true.
@@ -1683,11 +1877,12 @@ mod tests {
         let b = Arc::clone(&blocked);
         let d = Arc::clone(&done);
         let worker = std::thread::spawn(move || {
-            let t = r.pop_with_light_wait(
+            let (t, _) = r.pop_with_light_wait(
                 60,
                 |task| task == 0x2000 && !b.load(Ordering::Acquire),
                 |task| task == 0x2000 && b.load(Ordering::Acquire),
                 |_| false,
+                false,
             );
             d.store(true, Ordering::Release);
             t
@@ -1710,18 +1905,20 @@ mod tests {
         // 3. Deadlock-freedom: never-signaling lighting task falls back after bounded wait.
         let ring = LfTaskRing::new();
         ring.push(0x3000, 5_000, 0);
-        let fallback = ring.pop_with_light_wait(60, |_| false, |t| t == 0x3000, |_| false);
+        let (fallback, _) =
+            ring.pop_with_light_wait(60, |_| false, |t| t == 0x3000, |_| false, false);
         assert_eq!(fallback, 0x3000);
 
         // 4. Deadlock-freedom: P15 beyond REACH bypasses waiting immediately.
         let ring = LfTaskRing::new();
         ring.push(0x4000, 5_000, 0);
         ring.push(0x4030, 8_000, 10);
-        let immediate = ring.pop_with_light_wait(
+        let (immediate, _) = ring.pop_with_light_wait(
             4,
             |_| false,
             |t| t == 0x4000,
             |t| t == 0x4030,
+            false,
         );
         assert_eq!(immediate, 0x4000);
         assert_eq!(ring.pop_with(60, |_| true), 0x4030);
@@ -1751,5 +1948,178 @@ mod tests {
         assert!(parked, "must park on WaitOnAddress even when null_sentinels > 0");
         assert_eq!(ring.pop_with(60, |_| true), 0x5000);
         assert_eq!(ring.pop_with(60, |_| true), 0);
+    }
+
+    #[test]
+    fn suffix_reg_ema_ranks_short_middle_task_ahead_of_longer_late_task() {
+        let reg_ema = [const { AtomicU32::new(0) }; MAX_ROW_TASKS];
+        let suffix = [const { AtomicU32::new(0) }; MAX_ROW_TASKS];
+        // Four tasks: registrations take [100, 4600, 200, 100] us -> suffix [5000, 4900, 300, 100].
+        reg_ema[0].store(100, Relaxed);
+        reg_ema[1].store(4_600, Relaxed);
+        reg_ema[2].store(200, Relaxed);
+        reg_ema[3].store(100, Relaxed);
+        rebuild_suffix_reg(&reg_ema, &suffix, 4);
+        assert_eq!(suffix[0].load(Relaxed), 5_000);
+        assert_eq!(suffix[1].load(Relaxed), 4_900);
+        assert_eq!(suffix[2].load(Relaxed), 300);
+        assert_eq!(suffix[3].load(Relaxed), 100);
+        assert_eq!(suffix[4].load(Relaxed), 0);
+
+        let own = [200u32, 1_000, 4_000, 9_000];
+        let ring = LfTaskRing::new();
+        for n in 0..4u32 {
+            let rank = critical_path_weight(own[n as usize], suffix[n as usize].load(Relaxed));
+            ring.push(0x8000 + u64::from(n) * 48, rank, n);
+        }
+        // Ranks: [5200, 5900, 4300, 9100] -> order [3, 1, 0, 2]:
+        // task 1 (own=1000, suffix=4900) and task 0 (own=200, suffix=5000) beat task 2 (own=4000, suffix=300).
+        let mut order = Vec::new();
+        for _ in 0..4 {
+            let t = ring.pop_with(60, |_| true);
+            order.push(((t - 0x8000) / 48) as u32);
+        }
+        assert_eq!(order, [3, 1, 0, 2]);
+
+        // EMA update: first sample seeds, subsequent samples apply 1/8 smoothing, clamped to 5000 us.
+        let ema = AtomicU32::new(0);
+        update_ema_eighth(&ema, 800);
+        assert_eq!(ema.load(Relaxed), 800);
+        update_ema_eighth(&ema, 1_600);
+        assert_eq!(ema.load(Relaxed), 900);
+        update_ema_eighth(&ema, 99_999);
+        assert_eq!(ema.load(Relaxed), ((900 * 7 + MAX_REG_SAMPLE_US) / 8));
+
+        // Zero registrations degrade cleanly to pure own_ema with title-order ties.
+        let zero_reg = [const { AtomicU32::new(0) }; MAX_ROW_TASKS];
+        let zero_suf = [const { AtomicU32::new(0) }; MAX_ROW_TASKS];
+        rebuild_suffix_reg(&zero_reg, &zero_suf, 5);
+        let ring = LfTaskRing::new();
+        let own_tie = [10u32, 0, 700, 0, 700];
+        for n in 0..5u32 {
+            ring.push(
+                0x9000 + u64::from(n) * 48,
+                critical_path_weight(own_tie[n as usize], zero_suf[n as usize].load(Relaxed)),
+                n,
+            );
+        }
+        let tie_order: Vec<u32> = (0..5)
+            .map(|_| ((ring.pop_with(60, |_| true) - 0x9000) / 48) as u32)
+            .collect();
+        assert_eq!(tie_order, [2, 4, 0, 1, 3]);
+    }
+
+    #[test]
+    fn strict_order_slot_prevents_command_page_exhaustion_deadlock() {
+        use std::sync::{Arc, atomic::AtomicU32};
+
+        let ring = Arc::new(LfTaskRing::new());
+        // Tasks 0, 1, 2 are short (100 us); tasks 3, 4, 5 are heavy (9000 us).
+        for n in 0..6u32 {
+            let w = if n < 3 { 100 } else { 9_000 };
+            ring.push(0xA000 + u64::from(n) * 48, w, n);
+        }
+        // First pop claims strict-order slot -> MUST take task 0 despite task 3..5 weighing 9000.
+        let (t0, s0) = ring.pop_with_light_wait(60, |_| true, |_| false, |_| false, true);
+        assert_eq!((t0 - 0xA000) / 48, 0);
+        assert!(s0);
+
+        // While strict slot holds task 0, other workers take heaviest tasks (3, 4, 5) out of order.
+        let (t3, s3) = ring.pop_with_light_wait(60, |_| true, |_| false, |_| false, true);
+        assert_eq!((t3 - 0xA000) / 48, 3);
+        assert!(!s3);
+        let (t4, s4) = ring.pop_with_light_wait(60, |_| true, |_| false, |_| false, true);
+        assert_eq!((t4 - 0xA000) / 48, 4);
+        assert!(!s4);
+
+        // Once task 0 finishes and releases strict_owner, next pop MUST take task 1 (not task 5).
+        ring.release_strict_owner();
+        let (t1, s1) = ring.pop_with_light_wait(60, |_| true, |_| false, |_| false, true);
+        assert_eq!((t1 - 0xA000) / 48, 1);
+        assert!(s1);
+        ring.release_strict_owner();
+        let (t2, s2) = ring.pop_with_light_wait(60, |_| true, |_| false, |_| false, true);
+        assert_eq!((t2 - 0xA000) / 48, 2);
+        assert!(s2);
+        ring.release_strict_owner();
+        let (t5, s5) = ring.pop_with_light_wait(60, |_| true, |_| false, |_| false, true);
+        assert_eq!((t5 - 0xA000) / 48, 5);
+        assert!(s5);
+        ring.release_strict_owner();
+
+        // Simulate command-page exhaustion: workers running out-of-order tasks block
+        // until the strict-order cursor finishes every task numbered strictly below theirs.
+        let ring = Arc::new(LfTaskRing::new());
+        let strict_done = Arc::new(AtomicU32::new(0));
+        let total = 24u32;
+        for n in 0..total {
+            // Later tasks are artificially heavier so non-strict workers always jump ahead.
+            ring.push(0xB000 + u64::from(n) * 48, (n + 1) * 1_000, n);
+        }
+        for _ in 0..4 {
+            ring.push(0, 0, 0);
+        }
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let r = Arc::clone(&ring);
+            let done = Arc::clone(&strict_done);
+            workers.push(std::thread::spawn(move || {
+                loop {
+                    let (t, is_strict) =
+                        r.pop_with_light_wait(60, |_| true, |_| false, |_| false, true);
+                    if t == 0 {
+                        break;
+                    }
+                    let num = ((t - 0xB000) / 48) as u32;
+                    if is_strict {
+                        // Strict task holds a command-page share: always completes immediately.
+                        while done.load(Ordering::Acquire) < num {
+                            std::thread::yield_now();
+                        }
+                        done.store(num + 1, Ordering::Release);
+                        r.release_strict_owner();
+                    } else {
+                        // Out-of-order task simulates page exhaustion: blocks until strict cursor catches up.
+                        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+                        while done.load(Ordering::Acquire) < num {
+                            assert!(
+                                Instant::now() < deadline,
+                                "deadlock: out-of-order task {num} stalled at done={}",
+                                done.load(Ordering::Acquire)
+                            );
+                            std::thread::yield_now();
+                        }
+                        done.fetch_max(num + 1, Ordering::Release);
+                    }
+                }
+            }));
+        }
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert_eq!(strict_done.load(Ordering::Acquire), total);
+    }
+
+    #[test]
+    fn strict_owner_not_claimed_when_min_num_is_unready() {
+        let ring = LfTaskRing::new();
+        ring.push(0xC000, 100, 0); // unready dependency head
+        ring.push(0xC030, 5_000, 1); // ready task
+        let (t1, s1) = ring.pop_with_light_wait(
+            60,
+            |t| t == 0xC030,
+            |_| false,
+            |_| false,
+            true,
+        );
+        assert_eq!((t1 - 0xC000) / 48, 1);
+        assert!(!s1, "must not mark strict_owner when chosen task > min_num");
+        assert_eq!(ring.strict_owner.0.load(Ordering::Acquire), 0);
+
+        // Once task 0 becomes ready, the next pop immediately claims strict_owner for task 0.
+        let (t0, s0) = ring.pop_with_light_wait(60, |_| true, |_| false, |_| false, true);
+        assert_eq!((t0 - 0xC000) / 48, 0);
+        assert!(s0);
+        ring.release_strict_owner();
     }
 }

@@ -4558,34 +4558,53 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 }
 
 /// In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
-/// the title's band (`larp_game::hooks` `Hooks::stream_band` has its
-/// rule), less the levels the texture detail asks for
-/// (`larp_hle::cardmem::texture_drop`), at least 0.
+/// the title's band rule (`larp_game::hooks` `Hooks::stream_band`), lowered
+/// by the levels `larp_hle::cardmem::band_drop` asks for using the `4^below`
+/// squared-distance rule (`46-ravana 1c8f71ee`) clamped to at least
+/// `near.saturating_sub(below)`.
 ///
-/// The title asks for a texture's levels by band, one mip level a band, 3
-/// the finest, from its distance against thresholds four times apart (two
-/// times in distance). So every band less k is every streamed texture asked
-/// for k levels coarser at every distance: the finest k levels of those
-/// near the camera, and as far out as their bands reach. Scaling the
-/// thresholds instead (the title's free-memory scale, the view's scale
-/// terms) moves the bands outward but leaves the nearest textures whole, and
-/// misses paths that build thresholds without that term or shrinks the
-/// range of entities streamed at all. The title drops the
-/// levels through its own jobs and sets its own views; a texture whose
-/// class has fewer levels is capped by the title after this, as before.
+/// Because thresholds stand four times apart (two times in distance), scaling
+/// the squared distance by `4^below` moves every texture `below` bands coarser
+/// except the nearest ones within half the finest band's distance (for `below`
+/// = 1; a quarter for `below` = 2), which keep their finest level. The title
+/// drops the levels through its own jobs and sets its own views; a texture
+/// whose class has fewer levels is capped by the title after this, as before.
+#[inline]
+fn stream_band_rule(at: f32, thresholds: &[f32]) -> u32 {
+    let first = thresholds
+        .iter()
+        .position(|&threshold| threshold > at)
+        .unwrap_or(thresholds.len());
+    3u32.saturating_sub(u32::try_from(first).unwrap_or(u32::MAX))
+}
+
+#[inline]
+fn stream_band_for_with_near(d2: f32, thresholds: &[f32], scale: f32, near: u32, below: u32) -> u32 {
+    if below == 0 {
+        return near;
+    }
+    let factor = 4.0f32.powi(i32::try_from(below).unwrap_or(i32::MAX));
+    stream_band_rule(d2 * scale * factor, thresholds).max(near.saturating_sub(below))
+}
+
+#[cfg(test)]
+#[inline]
+fn stream_band_for(d2: f32, thresholds: &[f32], scale: f32, below: u32) -> u32 {
+    stream_band_for_with_near(d2, thresholds, scale, stream_band_rule(d2 * scale, thresholds), below)
+}
+
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
-    let x = d2 * scale;
     // With none the title reads nothing (the pointer need not be one).
-    let i = if n == 0 {
-        0
+    let thresholds = if n == 0 {
+        &[]
     } else {
         // SAFETY: the title's `n` thresholds, as the function it replaces
         // reads them.
-        let thresholds = unsafe { std::slice::from_raw_parts(thresholds, n as usize) };
-        thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
+        unsafe { std::slice::from_raw_parts(thresholds, n as usize) }
     };
-    let band = 3u32.saturating_sub(i as u32);
-    band.saturating_sub(larp_hle::cardmem::band_drop(band))
+    let near = stream_band_rule(d2 * scale, thresholds);
+    let below = larp_hle::cardmem::band_drop(near);
+    stream_band_for_with_near(d2, thresholds, scale, near, below)
 }
 
 /// Replaces the title's band choice of streamed textures in the image at
@@ -4605,6 +4624,55 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
             tracing::debug!("hook: tex_stream_band_from_thresholds at title+{:#x} replaced (texture detail)", f.rva);
         }
         Err(e) => tracing::warn!("hook: tex_stream_band_from_thresholds at title+{:#x} not replaced: {e}; {WITHOUT}", f.rva),
+    }
+}
+
+#[cfg(test)]
+mod stream_band_tests {
+    use super::stream_band_for;
+
+    #[test]
+    fn the_nearest_keep_their_finest_level() {
+        let fours = [1.0, 4.0, 16.0];
+        assert_eq!(stream_band_for(0.2, &fours, 1.0, 0), 3);
+        assert_eq!(stream_band_for(2.0, &fours, 1.0, 0), 2);
+        assert_eq!(stream_band_for(8.0, &fours, 1.0, 0), 1);
+        assert_eq!(stream_band_for(20.0, &fours, 1.0, 0), 0);
+        assert_eq!(stream_band_for(0.2, &fours, 1.0, 1), 3);
+        assert_eq!(stream_band_for(0.3, &fours, 1.0, 1), 2);
+        assert_eq!(stream_band_for(2.0, &fours, 1.0, 1), 1);
+        assert_eq!(stream_band_for(8.0, &fours, 1.0, 1), 0);
+        assert_eq!(stream_band_for(0.05, &fours, 1.0, 2), 3);
+        assert_eq!(stream_band_for(0.1, &fours, 1.0, 2), 2);
+        assert_eq!(stream_band_for(0.5, &fours, 1.0, 2), 1);
+        assert_eq!(stream_band_for(0.25, &fours, 2.0, 1), 2);
+        assert_eq!(stream_band_for(10.0, &[], 1.0, 0), 3);
+        assert_eq!(stream_band_for(10.0, &[], 1.0, 1), 3);
+
+        let uneven = [1.0, 1.5, 16.0];
+        assert_eq!(stream_band_for(0.3, &uneven, 1.0, 1), 2);
+        assert_eq!(stream_band_for(0.9, &uneven, 1.0, 1), 2);
+    }
+
+    #[test]
+    fn nan_and_monotonic_bounds() {
+        let fours = [1.0, 4.0, 16.0];
+        let uneven = [1.0, 1.5, 16.0];
+        assert_eq!(stream_band_for(f32::NAN, &fours, 1.0, 0), 0);
+        assert_eq!(stream_band_for(f32::NAN, &fours, 1.0, 1), 0);
+        assert_eq!(stream_band_for(f32::NAN, &fours, 1.0, 2), 0);
+        assert_eq!(stream_band_for(0.5, &[1.0, f32::NAN, 16.0], 1.0, 1), 2);
+
+        for step in 0_u16..400 {
+            let d2 = f32::from(step) * 0.07;
+            for below in 0..3 {
+                for thresholds in [&fours[..], &uneven[..]] {
+                    let plain = stream_band_for(d2, thresholds, 1.0, 0);
+                    let banded = stream_band_for(d2, thresholds, 1.0, below);
+                    assert!(banded >= plain.saturating_sub(below) && banded <= plain);
+                }
+            }
+        }
     }
 }
 

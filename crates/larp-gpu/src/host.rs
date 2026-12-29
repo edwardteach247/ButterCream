@@ -7000,42 +7000,107 @@ static ADAPTIVE_AIR_SUM: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 static ADAPTIVE_LANDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ADAPTIVE_LAND_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+impl PresentsAhead {
+    #[inline]
+    fn front_sub(&self) -> u64 {
+        self.flying.front().map_or(u64::MAX, |e| e.0)
+    }
+
+    fn drain_landed(&mut self, safe_finished: u64, now: std::time::Instant) -> (u64, u64) {
+        let mut landed = 0u64;
+        let mut us_sum = 0u64;
+        while let Some(&(flown, _frame, since)) = self.flying.front() {
+            if flown > safe_finished {
+                break;
+            }
+            self.flying.pop_front();
+            let us = now.saturating_duration_since(since).as_micros() as u64;
+            self.land = (self.land.0 + 1, self.land.1 + us, self.land.2.max(us));
+            landed += 1;
+            us_sum += us;
+        }
+        (landed, us_sum)
+    }
+
+    /// Records a present sent ahead as `flown`. When the GPU has already completed
+    /// `flown`, counts it immediately as landed instead of stranding it in `flying`
+    /// until a later submission finishes (`09-darner d440164d`).
+    fn record_sent(
+        &mut self,
+        flown: u64,
+        frame: u64,
+        air: u64,
+        call: std::time::Duration,
+        finished_now: u64,
+        now: std::time::Instant,
+    ) -> (u64, u64) {
+        let us = call.as_micros() as u64;
+        self.presents += 1;
+        self.air = (self.air.0 + air, self.air.1.max(air));
+        self.call = (self.call.0 + us, self.call.1.max(us));
+        let (mut landed, us_sum) = self.drain_landed(finished_now, now);
+        if flown <= finished_now {
+            self.land = (self.land.0 + 1, self.land.1, self.land.2);
+            landed += 1;
+        } else if self.flying.back().is_none_or(|&(sub, _, _)| sub <= flown) {
+            self.flying.push_back((flown, frame, now));
+        } else {
+            let idx = self.flying.partition_point(|&(sub, _, _)| sub < flown);
+            self.flying.insert(idx, (flown, frame, now));
+        }
+        (landed, us_sum)
+    }
+}
+
 /// A present sent ahead as submission `flown`, with `air` earlier ones not
 /// finished, whose `Present` took `call`.
 fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
     let frame = crate::frame::current();
     ADAPTIVE_AIR_SUM.fetch_add(air, Ordering::Relaxed);
-    let mut p = presents_ahead();
-    let p = p.get_or_insert_with(PresentsAhead::default);
-    let us = call.as_micros() as u64;
-    p.presents += 1;
-    p.air = (p.air.0 + air, p.air.1.max(air));
-    p.call = (p.call.0 + us, p.call.1.max(us));
-    p.flying.push_back((flown, frame, std::time::Instant::now()));
-    PRESENTS_FRONT_SUB.store(p.flying.front().map_or(u64::MAX, |e| e.0), Ordering::Release);
+    let now = std::time::Instant::now();
+    let fin = FINISHED.load(Ordering::Acquire);
+    let mut guard = presents_ahead();
+    let p = guard.get_or_insert_with(PresentsAhead::default);
+    let (mut landed, mut us_sum) = p.record_sent(flown, frame, air, call, fin, now);
+    PRESENTS_FRONT_SUB.store(p.front_sub(), Ordering::SeqCst);
+    // Dekker re-check paired with `relay_land_batch`'s `FINISHED.fetch_max(SeqCst)`
+    // + `presents_landed`'s `PRESENTS_FRONT_SUB.load(SeqCst)`: prevents lost wakeups.
+    let fin_after = FINISHED.load(Ordering::SeqCst);
+    if fin_after >= p.front_sub() {
+        let (extra, extra_us) = p.drain_landed(fin_after, now);
+        landed += extra;
+        us_sum += extra_us;
+        PRESENTS_FRONT_SUB.store(p.front_sub(), Ordering::SeqCst);
+    }
     PRESENTS_FLYING.store(p.flying.len(), Ordering::Release);
+    drop(guard);
+    if landed > 0 {
+        ADAPTIVE_LANDED.fetch_add(landed, Ordering::Relaxed);
+        if us_sum > 0 {
+            ADAPTIVE_LAND_US.fetch_add(us_sum, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Submissions up to `last` have landed: the frames and presents among them.
 fn presents_landed(last: u64) {
     drain_landed_frames_from(&LANDED_FRAMES, &LANDED_FRAMES_FRONT_SUB, &LAST_LANDED_FRAME, last);
-    if last < PRESENTS_FRONT_SUB.load(Ordering::Acquire) {
+    if last < PRESENTS_FRONT_SUB.load(Ordering::SeqCst) {
         return;
     }
-    let mut p = presents_ahead();
-    let Some(p) = p.as_mut() else { return };
-    while let Some(&(flown, _frame, since)) = p.flying.front() {
-        if flown > last {
-            break;
-        }
-        p.flying.pop_front();
-        let us = since.elapsed().as_micros() as u64;
-        p.land = (p.land.0 + 1, p.land.1 + us, p.land.2.max(us));
-        ADAPTIVE_LANDED.fetch_add(1, Ordering::Relaxed);
-        ADAPTIVE_LAND_US.fetch_add(us, Ordering::Relaxed);
-    }
-    PRESENTS_FRONT_SUB.store(p.flying.front().map_or(u64::MAX, |e| e.0), Ordering::Release);
+    let now = std::time::Instant::now();
+    let mut guard = presents_ahead();
+    let Some(p) = guard.as_mut() else { return };
+    let (landed, us_sum) = p.drain_landed(last, now);
+    PRESENTS_FRONT_SUB.store(p.front_sub(), Ordering::SeqCst);
     PRESENTS_FLYING.store(p.flying.len(), Ordering::Release);
+    drop(guard);
+    if landed > 0 {
+        ADAPTIVE_LANDED.fetch_add(landed, Ordering::Relaxed);
+        if us_sum > 0 {
+            ADAPTIVE_LAND_US.fetch_add(us_sum, Ordering::Relaxed);
+        }
+    }
 }
 
 /// For the frame-rate line: [`PresentsAhead`].
@@ -7562,6 +7627,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
     let _claim = crate::host_ending::claim_with(&text, save_failure_line);
     crate::hdrauto::restore();
+    crate::shortcuts::restore();
     crate::display_awake::clear_for_thread();
     let mut removed = false;
     if let Some(host) = host_if_initialized() {
@@ -7796,11 +7862,25 @@ fn host_init() -> Option<&'static Host> {
             unsafe extern "C" {
                 fn atexit(func: extern "C" fn()) -> std::ffi::c_int;
             }
+            extern "C" fn shutdown_slfg_at_exit() {
+                if crate::slfg::ready() {
+                    crate::slfg::window_closed();
+                    if let Some(h) = host_if_initialized()
+                        && let Ok(mut p) = h.presenter.try_lock()
+                    {
+                        *p = None;
+                    }
+                }
+                crate::slfg::finish_shutdown();
+            }
             extern "C" fn end_ram_at_exit() {
+                crate::shortcuts::restore();
                 crate::ram::end();
             }
-            // SAFETY: registers an idempotent counter-only exit log callback.
+            // SAFETY: registers idempotent exit callbacks (LIFO: shortcuts/RAM end first,
+            // then Streamline drain + proxy swap-chain drop + `slShutdown`).
             unsafe {
+                let _ = atexit(shutdown_slfg_at_exit);
                 let _ = atexit(end_ram_at_exit);
             }
         }
@@ -20849,16 +20929,21 @@ impl Host {
             let Some((lease, cmd)) = self.small_list() else {
                 fail(format_args!("no host list for the submission prelude"));
             };
-            if allow_timer_begin
-                && slot == 0
-                && self.try_record_pacer_begin_inline(&cmd.list).is_some()
-            {
-                crate::reflex::gpu_timer::note_begin_source(true);
-            }
+            let timer_slot = if allow_timer_begin && slot == 0 {
+                self.try_record_pacer_begin_inline(&cmd.list)
+            } else {
+                None
+            };
             Self::record_prelude(&cmd, &mut work);
             // SAFETY: open list owned exclusively by this submission.
             if let Err(e) = unsafe { cmd.list.Close() } {
+                if let Some(ts) = timer_slot {
+                    self.pacer_gpu_timer.cancel_begin_slot(ts);
+                }
                 fail(format_args!("a submission prelude list did not close ({e})"));
+            }
+            if timer_slot.is_some() {
+                crate::reflex::gpu_timer::note_begin_source(true);
             }
             lists[slot] = Some(cmd.list.clone().into());
             keep_small(number, (lease, cmd), Vec::new());
@@ -20867,40 +20952,60 @@ impl Host {
         }
         // Under `LARP_DIRECT_SEG_RECORDER` (default ON), record non-parallel
         // prelude slots directly onto pooled `larp_d3d12_exec::SegmentPool`
-        // segments with zero `None` holes.
+        // segments in one batched acquire + one batched retire lock pair.
         if direct_recorder::enabled() && pending.len() < PARALLEL_PRELUDE_MIN {
+            let mut timer_info: Option<(usize, usize)> = None;
+            let mut outcomes: [Option<windows::core::Result<ID3D12CommandList>>;
+                PARALLEL_PRELUDE_MIN - 1] = [const { None }; PARALLEL_PRELUDE_MIN - 1];
+            let count = pending.len();
+            direct_recorder::record_prelude_segments_batch(
+                &self.device,
+                crate::allocators::DIRECT,
+                number,
+                count,
+                1,
+                |idx, list, list7, list10| {
+                    let (slot, work) = &mut pending[idx];
+                    if allow_timer_begin && *slot == 0 {
+                        timer_info = self
+                            .try_record_pacer_begin_inline(list)
+                            .map(|ts| (idx, ts));
+                    }
+                    let cmd = SmallCmd {
+                        list: list.clone(),
+                        list7: list7.clone(),
+                        list10: list10.cloned(),
+                    };
+                    Self::record_prelude(&cmd, work);
+                },
+                |idx, res| {
+                    if let Some(slot_out) = outcomes.get_mut(idx) {
+                        *slot_out = Some(res);
+                    }
+                },
+            );
             let mut failed = Vec::new();
-            for (slot, mut work) in pending.drain(..) {
-                let mut timer_slot = None;
-                match direct_recorder::record_prelude_segment(
-                    &self.device,
-                    crate::allocators::DIRECT,
-                    number,
-                    1,
-                    |list, list7, list10| {
-                        if allow_timer_begin && slot == 0 {
-                            timer_slot = self.try_record_pacer_begin_inline(list);
-                        }
-                        let cmd = SmallCmd {
-                            list: list.clone(),
-                            list7: list7.clone(),
-                            list10: list10.cloned(),
-                        };
-                        Self::record_prelude(&cmd, &mut work);
-                    },
-                ) {
-                    Ok(cmd) => {
-                        if timer_slot.is_some() {
+            for (idx, (slot, work)) in pending.drain(..).enumerate() {
+                match outcomes.get_mut(idx).and_then(Option::take) {
+                    Some(Ok(cmd)) => {
+                        if timer_info.is_some_and(|(ti, _)| ti == idx) {
                             crate::reflex::gpu_timer::note_begin_source(true);
                         }
                         lists[slot] = Some(cmd);
                         recycle_prelude_vec(work, free_vecs);
                     }
-                    Err(e) => {
-                        if let Some(ts) = timer_slot {
+                    Some(Err(e)) => {
+                        if let Some((_, ts)) = timer_info.filter(|(ti, _)| *ti == idx) {
                             self.pacer_gpu_timer.cancel_begin_slot(ts);
                         }
                         tracing::warn!(error = %e, "direct_recorder: inline prelude segment failed; falling back");
+                        failed.push((slot, work));
+                    }
+                    None => {
+                        if let Some((_, ts)) = timer_info.filter(|(ti, _)| *ti == idx) {
+                            self.pacer_gpu_timer.cancel_begin_slot(ts);
+                        }
+                        tracing::warn!(idx, "direct_recorder: inline prelude batch missing outcome; falling back");
                         failed.push((slot, work));
                     }
                 }
@@ -20917,10 +21022,14 @@ impl Host {
             cmd: Option<SmallCmd>,
             lease: Option<crate::allocators::Lease>,
             closed: Option<ID3D12CommandList>,
+            timer: *const crate::reflex::gpu_timer::PacerGpuTimer,
+            timer_slot: Option<usize>,
+            timer_recorded: bool,
         }
         // SAFETY: `SmallCmd` wraps free-threaded D3D12 command lists, `PreludeWork` holds
-        // free-threaded COM handles & `Arc<Shadow>`, and each worker exclusively accesses
-        // its own `PreludeTask` element via unique pointer.
+        // free-threaded COM handles & `Arc<Shadow>`, `timer` points to `&self.pacer_gpu_timer`
+        // (`Sync`) which outlives the synchronous `run_parallel_handles_cfg` call, and each
+        // worker exclusively accesses its own `PreludeTask` element via unique pointer.
         unsafe impl Send for PreludeTask {}
 
         #[derive(Default)]
@@ -20964,10 +21073,21 @@ impl Host {
                     Ok(lease) => lease,
                     Err(e) => fail(format_args!("submission prelude did not open ({e})")),
                 };
+                let timer_slot = if allow_timer_begin && slot == 0 {
+                    self.try_record_pacer_begin_inline(&cmd.list)
+                } else {
+                    None
+                };
                 Self::record_prelude(&cmd, &mut work);
                 // SAFETY: open list owned exclusively by this submission.
                 if let Err(e) = unsafe { cmd.list.Close() } {
+                    if let Some(ts) = timer_slot {
+                        self.pacer_gpu_timer.cancel_begin_slot(ts);
+                    }
                     fail(format_args!("a submission prelude list did not close ({e})"));
+                }
+                if timer_slot.is_some() {
+                    crate::reflex::gpu_timer::note_begin_source(true);
                 }
                 lists[slot] = Some(cmd.list.clone().into());
                 to_keep.push((lease, cmd));
@@ -20978,17 +21098,51 @@ impl Host {
         }
 
         let _zone = larp_tracy::zone!("submit: parallel preludes");
+        let slot0_timer = if allow_timer_begin
+            && !crate::draw::is_null_exec()
+            && pending.iter().any(|&(slot, _)| slot == 0)
+        {
+            self.pacer_gpu_timer.try_begin_slot(
+                &self.device,
+                &self.queues[crate::queues::GRAPHICS],
+                &self.fences[crate::queues::GRAPHICS],
+                crate::frame::current(),
+            )
+        } else {
+            None
+        };
         fn run_prelude_task(ptr: u64) {
             // SAFETY: unique `&mut PreludeTask` per handle inside `run_parallel_handles`.
             let task = unsafe { &mut *(ptr as *mut PreludeTask) };
             let cmd = task.cmd.as_ref().expect("SmallCmd present");
             let lease = match crate::allocators::open(crate::allocators::DIRECT, &cmd.list) {
                 Ok(lease) => lease,
-                Err(e) => fail(format_args!("parallel submission prelude did not open ({e})")),
+                Err(e) => {
+                    if let Some(ts) = task.timer_slot {
+                        // SAFETY: `task.timer` (`&self.pacer_gpu_timer`) outlives `run_parallel_handles_cfg`.
+                        unsafe { &*task.timer }.cancel_begin_slot(ts);
+                    }
+                    fail(format_args!("parallel submission prelude did not open ({e})"));
+                }
             };
+            if let Some(ts) = task.timer_slot {
+                // SAFETY: `task.timer` (`&self.pacer_gpu_timer`) outlives `run_parallel_handles_cfg`.
+                let timer = unsafe { &*task.timer };
+                if timer.record_begin_on_list(&cmd.list, ts) {
+                    task.timer_recorded = true;
+                } else {
+                    timer.cancel_begin_slot(ts);
+                }
+            }
             Host::record_prelude(cmd, &mut task.work);
             // SAFETY: open list owned exclusively by this worker task.
             if let Err(e) = unsafe { cmd.list.Close() } {
+                if let Some(ts) = task.timer_slot
+                    && task.timer_recorded
+                {
+                    // SAFETY: `task.timer` (`&self.pacer_gpu_timer`) outlives `run_parallel_handles_cfg`.
+                    unsafe { &*task.timer }.cancel_begin_slot(ts);
+                }
                 fail(format_args!("parallel submission prelude did not close ({e})"));
             }
             lease.closed();
@@ -20996,6 +21150,7 @@ impl Host {
             task.lease = Some(lease);
         }
 
+        let timer_ptr: *const crate::reflex::gpu_timer::PacerGpuTimer = &self.pacer_gpu_timer;
         tasks.clear();
         tasks.extend(pending.drain(..).zip(cmds.drain(..)).map(|((slot, work), cmd)| PreludeTask {
             slot,
@@ -21003,17 +21158,28 @@ impl Host {
             cmd: Some(cmd),
             lease: None,
             closed: None,
+            timer: timer_ptr,
+            timer_slot: if slot == 0 { slot0_timer } else { None },
+            timer_recorded: false,
         }));
         ptrs.clear();
         ptrs.extend(tasks.iter_mut().map(|t| std::ptr::from_mut(t) as u64));
         run_parallel_handles_cfg(ptrs, PARALLEL_PRELUDE_MIN, 2, run_prelude_task);
+        let mut closed_segments = 0u64;
         for task in tasks.drain(..) {
+            if task.timer_recorded {
+                crate::reflex::gpu_timer::note_begin_source(true);
+            }
+            if task.closed.is_some() {
+                closed_segments += 1;
+            }
             lists[task.slot] = task.closed;
             if let (Some(lease), Some(cmd)) = (task.lease, task.cmd) {
                 to_keep.push((lease, cmd));
             }
             recycle_prelude_vec(task.work, free_vecs);
         }
+        direct_recorder::record_prelude_segments(closed_segments);
         keep_small_batch(number, to_keep);
     }
 
@@ -30567,7 +30733,8 @@ impl Host {
                     }
                     continue;
                 }
-                if !read_bridges.is_empty() {
+                let read_bridges_nonempty = !read_bridges.is_empty();
+                if read_bridges_nonempty {
                     materialize_solo(&mut pending_solo, prelude);
                     prelude.push(PreludeWork::ReadBridges(read_bridges));
                 }
@@ -30634,10 +30801,15 @@ impl Host {
                             || hudless != 0
                             || list.rt_read.load(Ordering::Relaxed)
                             || list.rt_write.load(Ordering::Relaxed),
-                        has_aux_work: list.has_card_fills.load(Ordering::Relaxed)
-                            || list.has_mdei_pre()
-                            || list.has_incoming_reads.load(Ordering::Relaxed)
-                            || list.has_writes.load(Ordering::Relaxed),
+                        has_aux_work: direct_recorder::has_unhoisted_aux_work(
+                            list.has_card_fills.load(Ordering::Relaxed),
+                            list.has_mdei_pre(),
+                            i < mdei_hoisted_through,
+                            read_bridges_nonempty,
+                            standalone,
+                            list.has_writes.load(Ordering::Relaxed),
+                            raw_ends_at_write,
+                        ),
                         has_queries_or_cardzones: cardzones_on || list.queries.open(),
                         view_heap_ptr: list.current_bound_view_heap(),
                         draws: u32::from(gpu_work),
@@ -30940,6 +31112,7 @@ impl Host {
             0
         };
         let mut merged_slot0_into_pre = false;
+        let mut merged_slot0_timer_recorded = false;
         if defer_preludes_for_prebatch
             && let Some(pre) = pre_lists.as_mut()
             && pre.has_open()
@@ -30960,7 +31133,15 @@ impl Host {
                 {
                     let (_, mut work) = pending_preludes.remove(0);
                     let work_n = work.len() as u32;
-                    Self::record_prelude(pre.open_cmd(), &mut work);
+                    let pre_cmd = pre.open_cmd();
+                    if late
+                        && is_graphics
+                        && !ends.contains(&0)
+                        && self.try_record_pacer_begin_inline(&pre_cmd.list).is_some()
+                    {
+                        merged_slot0_timer_recorded = true;
+                    }
+                    Self::record_prelude(pre_cmd, &mut work);
                     pre.trace.last_step = "prelude_merge";
                     pre.trace.prelude_work_items = pre.trace.prelude_work_items.saturating_add(work_n);
                     recycle_prelude_vec(work, free_prelude_vecs);
@@ -31026,7 +31207,7 @@ impl Host {
                 pending_preludes,
                 free_prelude_vecs,
                 lists,
-                late && is_graphics,
+                late && is_graphics && !ends.contains(&0),
             );
             crate::submitzones::to(crate::submitzones::Place::CardBefore);
         }
@@ -31075,6 +31256,9 @@ impl Host {
                 // `pre.has_open()` was true, so `finish()` flushed the merged
                 // upload+prelude list as the final entry of `pre_vec`.
                 lists[0] = pre_vec.pop().expect("merged PreBatch produced a closed list");
+                if merged_slot0_timer_recorded {
+                    crate::reflex::gpu_timer::note_begin_source(true);
+                }
                 pre_sends_mask = sends_mask;
             }
             if !card_pre_exec.is_empty() {
@@ -32557,7 +32741,7 @@ impl HostList {
     }
 
     fn close_native(&self) {
-        if self.has_gpu_work() {
+        if self.has_gpu_work() || self.zones.has_key() {
             crate::cardzones::close(self);
         } else {
             self.zones.reset();
@@ -39788,7 +39972,190 @@ fn drain_flips(swap_chain: &IDXGISwapChain3, vblanks: u32) {
     }
 }
 
+/// DirectComposition visual overlay used strictly as a last-resort fallback when
+/// `CreateSwapChainForHwnd` fails because another process (e.g. an overlay) still
+/// holds the window's prior swap-chain buffers (`09-darner 4c868110`).
+/// Loaded dynamically from `System32\dcomp.dll` so normal HWND presentation never
+/// loads `dcomp.dll` or incurs `Composed: Flip`.
+struct DCompOverlay {
+    // Field drop order matters: detach root visual on Drop, then release visual, target, device.
+    _visual: windows::core::IUnknown,
+    target: windows::core::IUnknown,
+    device: windows::core::IUnknown,
+}
+
+// SAFETY: DirectComposition objects are free-threaded; access is serialized by `Host::presenter`.
+unsafe impl Send for DCompOverlay {}
+
+const IID_IDCOMPOSITION_DESKTOP_DEVICE: windows::core::GUID =
+    windows::core::GUID::from_u128(0x5f4633fe_1e08_4cb8_8c75_ce24333f5602);
+// Verified against Windows SDK 10.0.26100.0 `dcomp.h` & `windows-0.62.2` DirectComposition vtables:
+// IDCompositionDevice2 (inherits IUnknown[0..=2]): Commit=3, CreateVisual=6;
+// IDCompositionDesktopDevice (inherits IDCompositionDevice2[3..=23]): CreateTargetForHwnd=24;
+// IDCompositionTarget: SetRoot=3; IDCompositionVisual: SetContent=15.
+const DCOMP_DEVICE_COMMIT_SLOT: usize = 3;
+const DCOMP_DEVICE_CREATE_VISUAL_SLOT: usize = 6;
+const DCOMP_DESKTOP_CREATE_TARGET_FOR_HWND_SLOT: usize = 24;
+const DCOMP_TARGET_SET_ROOT_SLOT: usize = 3;
+const DCOMP_VISUAL_SET_CONTENT_SLOT: usize = 15;
+
+type DCompositionCreateDevice2Fn = unsafe extern "system" fn(
+    *mut std::ffi::c_void,
+    *const windows::core::GUID,
+    *mut *mut std::ffi::c_void,
+) -> windows::core::HRESULT;
+
+fn dcomp_create_device2_fn() -> Option<DCompositionCreateDevice2Fn> {
+    static FN: OnceLock<Option<DCompositionCreateDevice2Fn>> = OnceLock::new();
+    *FN.get_or_init(|| {
+        use windows::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
+        use windows::core::s;
+        // SAFETY: loads `dcomp.dll` strictly from System32 for the process lifetime and
+        // resolves `DCompositionCreateDevice2` matching its documented Win32 signature.
+        unsafe {
+            let lib = LoadLibraryExW(w!("dcomp.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+            let sym = GetProcAddress(lib, s!("DCompositionCreateDevice2"))?;
+            Some(std::mem::transmute::<_, DCompositionCreateDevice2Fn>(sym))
+        }
+    })
+}
+
+#[inline]
+unsafe fn com_vtbl_slot(obj: &windows::core::IUnknown, slot: usize) -> usize {
+    // SAFETY: valid COM interface pointer whose first field points to its vtable.
+    unsafe {
+        let vtbl = *(obj.as_raw() as *const *const usize);
+        *vtbl.add(slot)
+    }
+}
+
+impl DCompOverlay {
+    fn attach(hwnd: HWND, swap_chain: &IDXGISwapChain3) -> windows::core::Result<Self> {
+        let create = dcomp_create_device2_fn().ok_or_else(windows::core::Error::empty)?;
+        let mut dev_raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: passing null rendering device creates a composition-only desktop device.
+        unsafe { create(std::ptr::null_mut(), &IID_IDCOMPOSITION_DESKTOP_DEVICE, &mut dev_raw) }.ok()?;
+        let device = std::ptr::NonNull::new(dev_raw)
+            .map(|p| unsafe { windows::core::IUnknown::from_raw(p.as_ptr()) })
+            .ok_or_else(windows::core::Error::empty)?;
+        // SAFETY: vtable indices verified above; `hwnd` belongs to this process.
+        unsafe {
+            let create_target: unsafe extern "system" fn(
+                *mut std::ffi::c_void,
+                HWND,
+                windows::core::BOOL,
+                *mut *mut std::ffi::c_void,
+            ) -> windows::core::HRESULT =
+                std::mem::transmute(com_vtbl_slot(&device, DCOMP_DESKTOP_CREATE_TARGET_FOR_HWND_SLOT));
+            let mut target_raw: *mut std::ffi::c_void = std::ptr::null_mut();
+            create_target(device.as_raw(), hwnd, windows::core::BOOL(1), &mut target_raw).ok()?;
+            let target = std::ptr::NonNull::new(target_raw)
+                .map(|p| windows::core::IUnknown::from_raw(p.as_ptr()))
+                .ok_or_else(windows::core::Error::empty)?;
+
+            let create_visual: unsafe extern "system" fn(
+                *mut std::ffi::c_void,
+                *mut *mut std::ffi::c_void,
+            ) -> windows::core::HRESULT =
+                std::mem::transmute(com_vtbl_slot(&device, DCOMP_DEVICE_CREATE_VISUAL_SLOT));
+            let mut visual_raw: *mut std::ffi::c_void = std::ptr::null_mut();
+            create_visual(device.as_raw(), &mut visual_raw).ok()?;
+            let visual = std::ptr::NonNull::new(visual_raw)
+                .map(|p| windows::core::IUnknown::from_raw(p.as_ptr()))
+                .ok_or_else(windows::core::Error::empty)?;
+
+            let set_content: unsafe extern "system" fn(
+                *mut std::ffi::c_void,
+                *mut std::ffi::c_void,
+            ) -> windows::core::HRESULT =
+                std::mem::transmute(com_vtbl_slot(&visual, DCOMP_VISUAL_SET_CONTENT_SLOT));
+            set_content(visual.as_raw(), swap_chain.as_raw()).ok()?;
+
+            let set_root: unsafe extern "system" fn(
+                *mut std::ffi::c_void,
+                *mut std::ffi::c_void,
+            ) -> windows::core::HRESULT =
+                std::mem::transmute(com_vtbl_slot(&target, DCOMP_TARGET_SET_ROOT_SLOT));
+            set_root(target.as_raw(), visual.as_raw()).ok()?;
+
+            let commit: unsafe extern "system" fn(*mut std::ffi::c_void) -> windows::core::HRESULT =
+                std::mem::transmute(com_vtbl_slot(&device, DCOMP_DEVICE_COMMIT_SLOT));
+            commit(device.as_raw()).ok()?;
+
+            Ok(Self {
+                _visual: visual,
+                target,
+                device,
+            })
+        }
+    }
+}
+
+impl Drop for DCompOverlay {
+    fn drop(&mut self) {
+        // SAFETY: detaches the composition visual before `Presenter`'s `swap_chain` drops.
+        unsafe {
+            let set_root: unsafe extern "system" fn(
+                *mut std::ffi::c_void,
+                *mut std::ffi::c_void,
+            ) -> windows::core::HRESULT =
+                std::mem::transmute(com_vtbl_slot(&self.target, DCOMP_TARGET_SET_ROOT_SLOT));
+            let commit: unsafe extern "system" fn(*mut std::ffi::c_void) -> windows::core::HRESULT =
+                std::mem::transmute(com_vtbl_slot(&self.device, DCOMP_DEVICE_COMMIT_SLOT));
+            if let Err(e) = set_root(self.target.as_raw(), std::ptr::null_mut())
+                .ok()
+                .and_then(|()| commit(self.device.as_raw()).ok())
+            {
+                tracing::warn!(error = %e, "swap chain: DirectComposition detach failed");
+            }
+        }
+    }
+}
+
+fn create_dcomp_swap_chain(
+    factory: &IDXGIFactory2,
+    queue: &ID3D12CommandQueue,
+    hwnd: HWND,
+    desc: &DXGI_SWAP_CHAIN_DESC1,
+    hwnd_err: windows::core::Error,
+) -> windows::core::Result<(IDXGISwapChain3, DCompOverlay)> {
+    let mut dcomp_desc = *desc;
+    // Composition swap chains forbid ALLOW_TEARING and FRAME_LATENCY_WAITABLE_OBJECT here;
+    // ALPHA_MODE_IGNORE prevents uninitialized/zero alpha from turning transparent against DWM.
+    dcomp_desc.Flags = swap_chain_flags(false, false).0 as u32;
+    dcomp_desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    let queue_unk: windows::core::IUnknown = queue.cast()?;
+    // SAFETY: plain composition swap-chain creation only after `CreateSwapChainForHwnd` failed.
+    let swap_chain = unsafe { factory.CreateSwapChainForComposition(&queue_unk, &dcomp_desc, None) }
+        .and_then(|s| s.cast::<IDXGISwapChain3>())
+        .map_err(|e| {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(hwnd_error = %hwnd_err, dcomp_error = %e, "swap chain: DirectComposition fallback creation failed");
+            });
+            hwnd_err.clone()
+        })?;
+    let overlay = DCompOverlay::attach(hwnd, &swap_chain).map_err(|e| {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(hwnd_error = %hwnd_err, dcomp_error = %e, "swap chain: DirectComposition attach failed");
+        });
+        hwnd_err.clone()
+    })?;
+    tracing::warn!(
+        hwnd_error = %hwnd_err,
+        width = desc.Width,
+        height = desc.Height,
+        "swap chain: HWND buffers held externally; using DirectComposition fallback (09-darner 4c868110)"
+    );
+    Ok((swap_chain, overlay))
+}
+
 struct Presenter {
+    // Declared before `swap_chain` so `DCompOverlay::drop` detaches the visual first.
+    dcomp: Option<DCompOverlay>,
     swap_chain: IDXGISwapChain3,
     width: u32,
     height: u32,
@@ -40270,7 +40637,7 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
                 frame_thread();
                 let _mmcss = boost_mmcss_games();
                 loop {
-                    let mut job = {
+                    let job = {
                         let mut s = lane.state.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if let Some(job) = s.jobs.pop_front() {
@@ -40286,6 +40653,18 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
                             s = lane.has_work.wait(s).unwrap_or_else(|e| e.into_inner());
                         }
                     };
+                    let PresentFlipJob {
+                        swap_chain,
+                        hwnd,
+                        tearing,
+                        frame,
+                        flown,
+                        air,
+                        present_t0,
+                        mut reflex,
+                        on_present,
+                        mark_tracy,
+                    } = job;
                         let (result, call_elapsed, held_vblanks) = {
                             let _zone = larp_tracy::zone!("swap chain Present (larp-present)");
                             crate::watchdog::mark(crate::watchdog::PRESENT, crate::watchdog::PRESENT_EXEC);
@@ -40296,18 +40675,19 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
                                 (windows::core::HRESULT(0), 1)
                             } else {
                                 // FN2-DSP.1 Mode C: pre-Present gate right before acquiring graphics queue & Present().
+                                crate::framecap::pace_loading();
                                 crate::frame::cadence_engine::pre_present_gate();
                                 let _screen = crate::dlssfg::screen();
                                 let _qlock = lock_graphics_queue();
-                                leave_dxgi_fullscreen(&job.swap_chain);
-                                let (base_sync, flags) = present_args_for(job.tearing);
-                                let held = present_vblanks(job.hwnd, base_sync, flags, false);
+                                leave_dxgi_fullscreen(&swap_chain);
+                                let (base_sync, flags) = present_args_for(tearing);
+                                let held = present_vblanks(hwnd, base_sync, flags, false);
                                 let interval = vblanks::effective_sync(base_sync, held);
                                 larp_core::flight::note_present_call();
                                 // SAFETY: live swap chain, `execute_present_copy` already submitted on `GRAPHICS`.
                                 let hr = crate::pipeline::make::warm_pipeline_present(|| {
-                                    crate::reflex::present(job.reflex.as_mut(), || unsafe {
-                                        job.swap_chain.Present(interval, flags)
+                                    crate::reflex::present(reflex.as_mut(), || unsafe {
+                                        swap_chain.Present(interval, flags)
                                     })
                                 });
                                 (hr, held)
@@ -40315,7 +40695,7 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
                             (result, called.elapsed(), held)
                         };
                         if held_vblanks > 1 && result.is_ok() {
-                            drain_flips(&job.swap_chain, held_vblanks);
+                            drain_flips(&swap_chain, held_vblanks);
                         }
                     // Unblock `drain_present_flip()` IMMEDIATELY after `Present()` returns,
                     // before running `meter_frame`, `pacing::sample`, `reflex`, or `on_present`!
@@ -40329,34 +40709,37 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
                     }
                     presented(result);
                     if !crate::draw::is_null_exec() {
-                        crate::overlay::perf::sample_dxgi_flip(&job.swap_chain);
+                        crate::overlay::perf::sample_dxgi_flip(&swap_chain);
                         crate::overlay::perf::record_present_queue_ms(call_elapsed.as_secs_f32() * 1000.0);
                     }
-                    crate::pacing::sample(&job.swap_chain);
+                    crate::pacing::sample(&swap_chain);
+                    // Drop the cloned swap-chain COM ref BEFORE `all_drained.notify_all()` so
+                    // `ResizeBuffers` / FG toggle-off never races a lingering ref (`132-hustler-amd 9149d42`).
+                    drop(swap_chain);
                     crate::watchdog::mark(crate::watchdog::PRESENT, crate::watchdog::IDLE);
-                    crate::watchdog::presented(job.frame);
+                    crate::watchdog::presented(frame);
                     record_flight_present_end(false, false, false, false);
                     crate::hitch::record_extra(
                         crate::hitch::Extra::PresentCall,
                         call_elapsed.as_micros() as u64,
-                        job.frame,
+                        frame,
                     );
-                    if job.flown != 0 {
-                        present_ahead(job.flown, job.air, call_elapsed);
+                    if flown != 0 {
+                        present_ahead(flown, air, call_elapsed);
                     }
-                    if let Some(t0) = job.present_t0 {
+                    if let Some(t0) = present_t0 {
                         crate::hitch::record_extra(
                             crate::hitch::Extra::PresentTotal,
                             t0.elapsed().as_micros() as u64,
-                            job.frame,
+                            frame,
                         );
                     }
-                    meter_frame(HWND(job.hwnd as *mut _));
-                    drop(job.reflex);
-                    if let Some(hook) = job.on_present {
+                    meter_frame(HWND(hwnd as *mut _));
+                    drop(reflex);
+                    if let Some(hook) = on_present {
                         hook();
                     }
-                    if job.mark_tracy {
+                    if mark_tracy {
                         larp_tracy::frame_mark();
                     }
                     {
@@ -41485,7 +41868,8 @@ impl Host {
                 .as_ref()
                 .is_some_and(|p| p.tearing && xefg_policy_active && !xess_allow_tear);
         if check_policy && let Some(p) = presenter.as_ref() {
-            let policy_allow = allow_tearing_with_xess(p.allow_tearing, xefg_policy_active, xess_allow_tear);
+            // Do not request tearing while on DirectComposition fallback so we avoid a 64-frame recreate loop.
+            let policy_allow = allow_tearing_with_xess(p.allow_tearing && p.dcomp.is_none(), xefg_policy_active, xess_allow_tear);
             let policy = SwapChainPolicy::new((width, height), monitor_pixel_size(p.hwnd), policy_allow);
             match policy.resize_action(p.tearing, buffers_changed) {
                 ResizeAction::Recreate => {
@@ -41503,6 +41887,7 @@ impl Host {
                     if !self.prepare_swap_chain_recreate() {
                         return None;
                     }
+                    release_old_swap_chain_buffers(p);
                     *presenter = None;
                     match self.create_presenter_for_hwnd(target_hwnd, was_fallback, width, height, format) {
                         Ok(new_p) => {
@@ -42530,6 +42915,12 @@ impl Host {
                 }
                 self.pacer_gpu_timer.harvest(&self.fences[crate::queues::GRAPHICS]);
                 crate::reflex::present_pacer::note_submit(0);
+                // If the GPU already completed this frame before `note_submit(0)` (e.g. sync
+                // submit or FG CPU delay), retire it now so `inflight_count` stays balanced (`09-darner d440164d`).
+                let fin_now = finished();
+                if frame_cur > 0 && landed_sub <= fin_now {
+                    crate::reflex::present_pacer::note_gpu_complete_from_fence(fin_now, frame_cur);
+                }
             }
             crate::barriers::graph::reset_cross_list_state();
             if let Some(t0) = copy_t0 {
@@ -42604,6 +42995,7 @@ impl Host {
                 if streamline || xefg_live {
                     crate::framecap::pace(true, true);
                 } else {
+                    crate::framecap::pace_loading();
                     crate::frame::cadence_engine::pre_present_gate();
                 }
                 if xefg_live {
@@ -42711,8 +43103,11 @@ impl Host {
     }
 
     fn retire_presenter(&self, presenter: &mut Option<Presenter>) {
-        let _ = self.prepare_swap_chain_recreate();
-        if let Some(p) = presenter.as_mut() {
+        let prepared = self.prepare_swap_chain_recreate();
+        if let Some(p) = presenter.as_ref() {
+            if prepared {
+                release_old_swap_chain_buffers(p);
+            }
             window_destroyed(p.hwnd.0);
         }
         *presenter = None;
@@ -42861,6 +43256,7 @@ impl Host {
                 }
             };
             let mut is_waitable = false;
+            let mut dcomp: Option<DCompOverlay> = None;
             let swap_chain = match proxied {
                 Some(Ok(swap_chain)) => {
                     made(true, None);
@@ -42868,9 +43264,18 @@ impl Host {
                 }
                 Some(Err(e)) => {
                     made(false, Some(&e));
-                    factory
-                        .CreateSwapChainForHwnd(&fallback_q, hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?
+                    match factory
+                        .CreateSwapChainForHwnd(&fallback_q, hwnd, &desc, None, None)
+                        .and_then(|s| s.cast::<IDXGISwapChain3>())
+                    {
+                        Ok(sc) => sc,
+                        Err(why) => {
+                            let (sc, over) = create_dcomp_swap_chain(&factory, &fallback_q, hwnd, &desc, why)?;
+                            policy.tearing = false;
+                            dcomp = Some(over);
+                            sc
+                        }
+                    }
                 }
                 None => {
                     let xefg_policy = SwapChainPolicy::new(
@@ -42906,13 +43311,26 @@ impl Host {
                             .and_then(|s| s.cast::<IDXGISwapChain3>())
                         {
                             Ok(sc) => sc,
-                            Err(_) if is_waitable => {
-                                is_waitable = false;
-                                factory
-                                    .CreateSwapChainForHwnd(&fallback_q, hwnd, &desc, None, None)?
-                                    .cast::<IDXGISwapChain3>()?
+                            Err(first_err) => {
+                                let retry = if is_waitable {
+                                    is_waitable = false;
+                                    factory
+                                        .CreateSwapChainForHwnd(&fallback_q, hwnd, &desc, None, None)
+                                        .and_then(|s| s.cast::<IDXGISwapChain3>())
+                                } else {
+                                    Err(first_err)
+                                };
+                                match retry {
+                                    Ok(sc) => sc,
+                                    Err(why) => {
+                                        let (sc, over) =
+                                            create_dcomp_swap_chain(&factory, &fallback_q, hwnd, &desc, why)?;
+                                        policy.tearing = false;
+                                        dcomp = Some(over);
+                                        sc
+                                    }
+                                }
                             }
-                            Err(e) => return Err(e),
                         }
                     }
                 }
@@ -42965,6 +43383,9 @@ impl Host {
                 tracing::warn!(error = %e, "window: could not disable Alt+Enter on the swap chain parent");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            if GetForegroundWindow() == hwnd {
+                crate::shortcuts::on_focus(true);
+            }
             crate::outputrate::note_window(hwnd.0 as usize);
             let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                 Some(hwnd),
@@ -43012,11 +43433,13 @@ impl Host {
                 allow_tearing,
                 oversized = policy.oversized,
                 waitable = is_waitable,
+                dcomp = dcomp.is_some(),
                 fallback,
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
+                dcomp,
                 swap_chain,
                 width,
                 height,
@@ -43411,6 +43834,7 @@ pub fn presentation_hwnd() -> *mut std::ffi::c_void {
 /// Retire a presentation window on `WM_NCDESTROY`, before the next Present (`#2205`).
 pub fn window_destroyed(hwnd: *mut std::ffi::c_void) {
     if clear_if_shown(&SHOWN_IN, HWND(hwnd)) {
+        crate::shortcuts::restore_now();
         crate::outputrate::note_window(0);
         let mut saved = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
         if saved.as_ref().is_some_and(|w| w.hwnd == hwnd as usize) {
@@ -43511,14 +43935,67 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
     }
 }
 
+/// Shrinks a retiring swap chain's buffers to `8x8` before dropping it so
+/// third-party overlays release their back-buffer references (`09-darner 4c868110`).
+/// Must run strictly after `prepare_swap_chain_recreate()` has drained all
+/// in-flight presents and GPU work referencing the swap chain.
+fn release_old_swap_chain_buffers(p: &Presenter) {
+    if p.dcomp.is_some() || p.width == 0 || p.height == 0 || !window_alive(p.hwnd) {
+        return;
+    }
+    // SAFETY: all our back-buffer refs and in-flight presents are drained;
+    // `BufferCount = 0` preserves the existing chain's buffer count.
+    if let Err(e) = unsafe {
+        p.swap_chain.ResizeBuffers(
+            0,
+            8,
+            8,
+            p.format,
+            swap_chain_flags(p.tearing, p.waitable),
+        )
+    } {
+        tracing::debug!(
+            error = %e,
+            "swap chain: 8x8 retire resize skipped; dropping old buffers as-is"
+        );
+    }
+}
+
+/// Number of consecutive `E_ABORT` results from `Present` before ending the run:
+/// a driver exception swallowed inside `Present` leaves internal locks held,
+/// so subsequent presents fail and the next driver call hangs indefinitely (`80-vcrr 28c536d`).
+const PRESENT_ABORT_LIMIT: u32 = 3;
+static PRESENT_ABORTS: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+fn next_present_abort_count(previous: u32, result: windows::core::HRESULT) -> u32 {
+    if result == windows::Win32::Foundation::E_ABORT {
+        previous.saturating_add(1)
+    } else {
+        0
+    }
+}
+
 /// The result of a swap chain's Present, and whether it took the picture (`#5120`):
 /// only `S_OK` does. Every other result (including `DXGI_STATUS_OCCLUDED`) is
 /// not a shown picture and is not counted in overlay/FG presents.
 pub(crate) fn presented(result: windows::core::HRESULT) -> bool {
+    let mut aborts = 0;
+    let _ = PRESENT_ABORTS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+        aborts = next_present_abort_count(prev, result);
+        Some(aborts)
+    });
     if took_present(result) {
         crate::overlay::perf::presented();
         crate::profile::presented();
         return true;
+    }
+    if aborts >= PRESENT_ABORT_LIMIT {
+        crate::shortcuts::restore();
+        fail(format_args!(
+            "the graphics driver failed inside Present {aborts} times in a row ({:#010x}): it does not recover, start the game again",
+            result.0 as u32
+        ));
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -43531,6 +44008,27 @@ pub(crate) fn presented(result: windows::core::HRESULT) -> bool {
         );
     }
     false
+}
+
+#[cfg(test)]
+mod present_abort_tests {
+    use super::{PRESENT_ABORT_LIMIT, next_present_abort_count};
+    use windows::Win32::Foundation::{DXGI_STATUS_MODE_CHANGED, DXGI_STATUS_OCCLUDED, E_ABORT, S_OK};
+    use windows::core::HRESULT;
+
+    #[test]
+    fn present_abort_counter_resets_on_non_abort_and_trips_at_three() {
+        assert_eq!(next_present_abort_count(0, S_OK), 0);
+        assert_eq!(next_present_abort_count(0, E_ABORT), 1);
+        assert_eq!(next_present_abort_count(1, E_ABORT), 2);
+        // Non-abort statuses must reset the streak back to 0.
+        assert_eq!(next_present_abort_count(2, S_OK), 0);
+        assert_eq!(next_present_abort_count(2, DXGI_STATUS_OCCLUDED), 0);
+        assert_eq!(next_present_abort_count(2, DXGI_STATUS_MODE_CHANGED), 0);
+        assert_eq!(next_present_abort_count(2, HRESULT(0x887A_0005_u32 as i32)), 0);
+        assert_eq!(next_present_abort_count(2, E_ABORT), PRESENT_ABORT_LIMIT);
+        assert_eq!(next_present_abort_count(u32::MAX, E_ABORT), u32::MAX);
+    }
 }
 
 /// Whether a Present with this result took the picture (`#5120`).
@@ -44953,24 +45451,69 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         .position(barrier)
         .map_or(history.len(), |b| (done + b).max(done + 1));
     let mut text = format!(", commands {from}..{to} between its barriers:");
-    let mut shown = 0;
+    let first = from.max(done.saturating_sub(4));
+    let (mut shown, mut all) = (0usize, 0usize);
+    // Keep the first-seen ordinal for deterministic ordering of equal counts.
+    // `markers` is built by enumerating `history` in strictly increasing order.
+    let mut programs = std::collections::HashMap::<&str, (usize, usize)>::new();
     // From just before the command the GPU had not finished: the first
     // twelve after the barrier named draws long done when a list of 79
     // mesh draws stopped at its 45th.
-    for i in from.max(done.saturating_sub(4))..to {
+    for i in from..to {
         let op = history[i];
-        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || shown == 12 {
+        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER {
             continue;
         }
-        shown += 1;
         let marker = i
             .checked_sub(1)
             .filter(|&m| history[m] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-            .and_then(|m| markers.iter().find(|(at, _)| *at as usize == m))
-            .map_or("no marker", |(_, s)| s.as_str());
+            .and_then(|m| markers.binary_search_by_key(&m, |(at, _)| *at as usize).ok())
+            .map(|idx| markers[idx].1.as_str())
+            .unwrap_or("no marker");
+        programs.entry(marker).or_insert((0, all)).0 += 1;
+        all += 1;
+        if i < first || shown == 12 {
+            continue;
+        }
+        shown += 1;
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
+    if all > shown {
+        const PROGRAMS: usize = 24;
+        let more = programs.len().saturating_sub(PROGRAMS);
+        let mut ranked: Vec<(&str, (usize, usize))> = programs.into_iter().collect();
+        ranked.sort_unstable_by_key(|&(_, (count, ord))| (std::cmp::Reverse(count), ord));
+        let counted: Vec<String> = ranked
+            .iter()
+            .take(PROGRAMS)
+            .map(|&(p, (count, _))| format!("{count} {p}"))
+            .collect();
+        text.push_str(&format!("; all {all} by program: {}", counted.join(", ")));
+        if more > 0 {
+            text.push_str(&format!(" and {more} programs more"));
+        }
+    }
     text
+}
+
+#[cfg(test)]
+mod in_flight_perf_tests {
+    use super::*;
+
+    #[test]
+    fn full_breadcrumb_history_keeps_rank_and_output_bounded() {
+        let mut history = Vec::new();
+        let mut markers = Vec::new();
+        for i in 0..32_768u32 {
+            let program = if i % 4 == 3 { 100_000 } else { i };
+            markers.push((history.len() as u32, format!("draw [vertex {program}]")));
+            history.extend([D3D12_AUTO_BREADCRUMB_OP_SETMARKER, D3D12_AUTO_BREADCRUMB_OP_DISPATCH]);
+        }
+        let text = in_flight(&history, &markers, history.len() - 3);
+        assert!(text.contains("; all 32768 by program: 8192 draw [vertex 100000], 1 draw [vertex 0],"), "{text}");
+        assert!(text.ends_with(" and 24553 programs more"), "{text}");
+        assert!(text.len() < 2000, "{}", text.len());
+    }
 }
 
 /// Emits a single deduplicated batch of resource-scoped `D3D12_RESOURCE_BARRIER_TYPE_UAV`
@@ -45090,6 +45633,7 @@ extern "system" fn window_proc(
         return LRESULT(0);
     }
     if message == WM_DESTROY {
+        crate::shortcuts::restore_now();
         if FALLBACK_WINDOW_THREAD.get() {
             // SAFETY: ends only the retiring `larp-window` fallback thread's pump.
             unsafe { PostQuitMessage(0) };
@@ -45293,6 +45837,7 @@ pub(crate) fn set_window_focused(focused: bool) {
     if prev == focused {
         return;
     }
+    crate::shortcuts::on_focus(focused);
     let now = focus_clock_ms();
     if focused {
         let lost = FOCUS_LOST_AT_MS.swap(0, Ordering::AcqRel);
@@ -47584,5 +48129,46 @@ mod mips_encode_dispatch_tests {
         );
         assert!(mirrored2.is_empty());
         assert_eq!(remade2, vec![0xabc]);
+    }
+}
+
+#[cfg(test)]
+mod presents_ahead_tests {
+    use super::PresentsAhead;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn already_finished_present_lands_immediately_without_staying_in_flight() {
+        let mut p = PresentsAhead::default();
+        let t0 = Instant::now();
+        let (landed, us_sum) = p.record_sent(10, 42, 0, Duration::from_micros(250), 10, t0);
+        assert_eq!((landed, us_sum), (1, 0));
+        assert!(p.flying.is_empty());
+        assert_eq!(p.front_sub(), u64::MAX);
+        assert_eq!(p.presents, 1);
+        assert_eq!(p.land, (1, 0, 0));
+    }
+
+    #[test]
+    fn queued_presents_drain_in_submission_order_and_handle_out_of_order_insert() {
+        let mut p = PresentsAhead::default();
+        let t0 = Instant::now();
+        assert_eq!(p.record_sent(20, 2, 1, Duration::from_micros(100), 10, t0), (0, 0));
+        assert_eq!(p.record_sent(15, 1, 0, Duration::from_micros(80), 10, t0), (0, 0));
+        assert_eq!(p.front_sub(), 15);
+        assert_eq!(p.flying.len(), 2);
+
+        let t1 = t0 + Duration::from_micros(500);
+        let (landed1, us1) = p.drain_landed(15, t1);
+        assert_eq!(landed1, 1);
+        assert!(us1 >= 400);
+        assert_eq!(p.front_sub(), 20);
+        assert_eq!(p.flying.len(), 1);
+
+        let (landed2, _) = p.record_sent(20, 3, 0, Duration::from_micros(50), 25, t1);
+        assert_eq!(landed2, 2);
+        assert!(p.flying.is_empty());
+        assert_eq!(p.front_sub(), u64::MAX);
+        assert_eq!(p.land.0, 3);
     }
 }

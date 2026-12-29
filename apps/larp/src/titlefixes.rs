@@ -1009,13 +1009,13 @@ mod frame_number_dither {
         #[test]
         fn cmp_g_taa_matcher_accepts_retail_and_bolt_relocated_rip_disp() {
             let base = 0x1_4000_0000usize;
-            let g_taa = base + rva::G_TAA_RVA;
+            let g_taa = resolve_rva(base, rva::G_TAA_RVA);
             assert!(matches_cmp_g_taa(
-                base + rva::FN_CMP_TAA_RVA,
+                resolve_rva(base, rva::FN_CMP_TAA_RVA),
                 &rva::FN_CMP_TAA_ORIG,
                 g_taa
             ));
-            let bolt_insn = base + 0x0B40_1234;
+            let bolt_insn = resolve_rva(base, 0x0B40_1234);
             let disp = (g_taa as isize - (bolt_insn + 7) as isize) as i32;
             let mut relocated = rva::FN_CMP_TAA_ORIG;
             relocated[2..6].copy_from_slice(&disp.to_le_bytes());

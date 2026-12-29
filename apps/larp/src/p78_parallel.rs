@@ -26,7 +26,8 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize
 use std::sync::OnceLock;
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
-use larp_loader::larp_titledb::{SymbolId, TitleDb};
+use larp_loader::larp_titledb::rvadb::{resolve_rva, w24::low_rt_corners as rt_corners};
+use larp_loader::larp_titledb::{RETAIL_1_0_2_1_BLAKE3, SymbolId, TitleDb};
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, VirtualProtect};
 use windows_sys::Win32::System::Threading::{
@@ -208,7 +209,7 @@ const SWISS_B_EXT_CALLEES: [usize; 1] = [
 ];
 const ITEMS_EXT_CALLEES: [usize; 10] = [
     0x04EE_12F0, // items_634c + d8ec + a4b0 + title+0x0075240
-    0x0007_51C0, // d90c + dc50
+    rt_corners::TAKE_CORNERS_RVA, // d90c + dc50 (`low_rt_corners` TAKE_CORNERS)
     0x0007_5240, // 6358/635c/6360 + d8f8 + db10 + BLAS free
     0x0007_5230, // RT BLAS allocator
     0x00BF_AFA0, // RT BLAS free (title+0x0093420 hook)
@@ -1641,7 +1642,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; MAX_WORKERS]> {
         for (idx, &rva) in ITEMS_EXT_CALLEES.iter().enumerate() {
             let pr = prof_lock.then_some((relay_prof_enter, relay_prof_exit, (11 + idx) as u32, DOM_ITEMS, w as u32));
             let wfn = emit_spinlock_call_wrapper(&mut cw, lock_items, None, Some(holds_items), ret_items, base + rva, pr)?;
-            if rva == 0x0007_51C0 {
+            if rva == rt_corners::TAKE_CORNERS_RVA {
                 wrap_items_00751c0 = wfn;
             }
             items_wrappers.push((base + rva, wfn));
@@ -2699,9 +2700,109 @@ fn worker_loop(w: usize) {
     }
 }
 
+/// Pure auto-tier gate for `NS3-8.2 #6b` (`20-tequila f98d88b1`, `GPL-3.0-or-later`,
+/// adapted from `Ememas07/tequila ff6eb5b0`): raises the Low-RT moving-object corner
+/// cap (`0x10_0000 -> 0x30_0000`, +40 MiB VRAM) strictly on retail `1.0.2.1` when ray
+/// tracing is expected active and dedicated VRAM is `>= 10 GiB` (no new env flags;
+/// fails closed when VRAM is unknown).
+#[inline]
+fn should_raise_low_rt_corners(blake3_hex: &str, rt_active: bool, vram_bytes: Option<u64>) -> bool {
+    blake3_hex.eq_ignore_ascii_case(RETAIL_1_0_2_1_BLAKE3)
+        && rt_active
+        && vram_bytes.is_some_and(|vram| vram >= rt_corners::MIN_VRAM_BYTES)
+}
+
+/// Bounds-checked retail byte verification for `low_rt_corners`.
+///
+/// # Safety
+/// `base` points to at least `image_size` readable bytes of the mapped title image.
+#[inline]
+unsafe fn rva_bytes_match(base: usize, image_size: usize, rva: usize, expected: &[u8]) -> bool {
+    let Some(end) = rva.checked_add(expected.len()) else {
+        return false;
+    };
+    if end > image_size {
+        return false;
+    }
+    let addr = resolve_rva(base, rva);
+    // SAFETY: range `[rva, rva + expected.len())` verified within `image_size`.
+    unsafe { std::slice::from_raw_parts(addr as *const u8, expected.len()) == expected }
+}
+
+/// Applies `NS3-8.2 #6b` at `LOW_IMM_RVA` inside `SETUP_FN_RVA`, leaving
+/// `p78_parallel`'s `LOCK_ITEMS` wrapper around `TAKE_CORNERS_RVA` intact.
+///
+/// # Safety
+/// `base` points to a mapped retail `1.0.2.1` image of `image_size` bytes before
+/// title launch (`spawn_main`), with no title thread executing.
+unsafe fn apply_low_rt_corners_inner(
+    blake3_hex: &str,
+    base: usize,
+    image_size: usize,
+    rt_active: bool,
+    vram_bytes: Option<u64>,
+) -> bool {
+    if !should_raise_low_rt_corners(blake3_hex, rt_active, vram_bytes) || base == 0 {
+        return false;
+    }
+    for &(off, expected) in rt_corners::VERIFY_SITES {
+        // SAFETY: caller guarantees `base..base + image_size` is readable pre-launch.
+        if !unsafe { rva_bytes_match(base, image_size, off, expected) } {
+            tracing::warn!(
+                rva = format_args!("{off:#x}"),
+                "low_rt_corners: skipped (fail-closed retail byte mismatch)"
+            );
+            return false;
+        }
+    }
+    let target = resolve_rva(base, rt_corners::LOW_IMM_RVA);
+    // SAFETY: all 8 retail sites (including `LOW_IMM_ORIG` and `TAKE_CORNERS_ORIG`)
+    // verified above; single-threaded pre-launch before `finalize_large_page_protections`.
+    match unsafe {
+        larp_loader::patch(target, &rt_corners::LOW_IMM_ORIG, &rt_corners::LOW_IMM_PATCH)
+    } {
+        Ok(()) => {
+            let vram_gib = vram_bytes.unwrap_or(0) >> 30;
+            tracing::info!(
+                vram_gib,
+                from = rt_corners::LOW_CORNERS,
+                to = rt_corners::MEDIUM_CORNERS,
+                "low_rt_corners: raised Low-RT corner cap 1M -> 3M (+40 MiB VRAM; TAKE_CORNERS reconciled with p78 LOCK_ITEMS)"
+            );
+            true
+        }
+        Err(why) => {
+            tracing::warn!(%why, "low_rt_corners: patch failed; keeping retail 1M corner cap");
+            false
+        }
+    }
+}
+
+/// Queries live RT & dedicated VRAM state and applies `NS3-8.2 #6b` when eligible.
+fn install_low_rt_corners(blake3_hex: &str, base: usize) -> bool {
+    if base == 0 || !blake3_hex.eq_ignore_ascii_case(RETAIL_1_0_2_1_BLAKE3) {
+        return false;
+    }
+    let rt_active = larp_hle::settings::rt_expected_active();
+    if !rt_active {
+        return false;
+    }
+    let vram_bytes = larp_hle::modules::d3d12x::probe_max_vram_bytes();
+    if !should_raise_low_rt_corners(blake3_hex, rt_active, vram_bytes) {
+        return false;
+    }
+    let Some(image_size) = larp_loader::mapped_image_size(base) else {
+        tracing::warn!("low_rt_corners: skipped (mapped_image_size unavailable)");
+        return false;
+    };
+    // SAFETY: `p78_parallel::install` runs strictly single-threaded before `spawn_main`.
+    unsafe { apply_low_rt_corners_inner(blake3_hex, base, image_size, rt_active, vram_bytes) }
+}
+
 /// Installs `build_b` (`title+0x3260DB0`) opt-in native recompilation
 /// (`LARP_RECOMP_BUILD_B=1`) and/or sub-loop profiling (`LARP_P78_PROFILE=1` /
-/// Tracy), plus the `V3-2.1` parallel hook at `SymbolId::P78CallSite`
+/// Tracy), `NS3-8.2 #6b` Low-RT corner lift (`>= 10 GiB` VRAM, RT active),
+/// plus the `V3-2.1` parallel hook at `SymbolId::P78CallSite`
 /// (`call title+0x3261FD0`).
 pub fn install(blake3_hex: &str, base: usize) -> bool {
     if !blake3_hex.starts_with(BUILD_1021) {
@@ -2733,6 +2834,7 @@ pub fn install(blake3_hex: &str, base: usize) -> bool {
         }
     }
     install_build_b_recomp_and_prof(blake3_hex, base);
+    let _ = install_low_rt_corners(blake3_hex, base);
     if !enabled() {
         return false;
     }
@@ -6488,5 +6590,74 @@ mod upstream_soa_tests {
             }
         }
         assert!(saw_xchg && saw_cmp && saw_pause && saw_movzx);
+    }
+
+    #[test]
+    fn ns3_8_2_low_rt_corners_tiering_and_reconciliation() {
+        const GIB: u64 = 1 << 30;
+        // Strictly inactive when RT is OFF, VRAM < 10 GiB, VRAM unknown, or non-retail build.
+        assert!(!should_raise_low_rt_corners(RETAIL_1_0_2_1_BLAKE3, false, Some(12 * GIB)));
+        assert!(!should_raise_low_rt_corners(RETAIL_1_0_2_1_BLAKE3, true, Some(3 * GIB)));
+        assert!(!should_raise_low_rt_corners(RETAIL_1_0_2_1_BLAKE3, true, Some(8 * GIB)));
+        assert!(!should_raise_low_rt_corners(RETAIL_1_0_2_1_BLAKE3, true, Some(10 * GIB - 1)));
+        assert!(!should_raise_low_rt_corners(RETAIL_1_0_2_1_BLAKE3, true, None));
+        assert!(!should_raise_low_rt_corners("other", true, Some(12 * GIB)));
+
+        // Active on >= 10 GiB VRAM GPUs when retail 1.0.2.1 and RT is active.
+        assert!(should_raise_low_rt_corners(RETAIL_1_0_2_1_BLAKE3, true, Some(10 * GIB)));
+        assert!(should_raise_low_rt_corners(RETAIL_1_0_2_1_BLAKE3, true, Some(12 * GIB)));
+        assert!(should_raise_low_rt_corners(RETAIL_1_0_2_1_BLAKE3, true, Some(24 * GIB)));
+
+        // Bounds-checked byte matching fails closed on short images, mismatches, and overflow.
+        let sample = rt_corners::TAKE_CORNERS_ORIG;
+        let ptr = sample.as_ptr() as usize;
+        assert!(unsafe { rva_bytes_match(ptr, sample.len(), 0, &sample) });
+        assert!(!unsafe { rva_bytes_match(ptr, sample.len() - 1, 0, &sample) });
+        assert!(!unsafe { rva_bytes_match(ptr, sample.len(), 1, &sample) });
+        assert!(!unsafe { rva_bytes_match(ptr, usize::MAX, usize::MAX - 2, &sample) });
+        let mut flipped = sample;
+        flipped[0] ^= 0xFF;
+        assert!(!unsafe { rva_bytes_match(ptr, sample.len(), 0, &flipped) });
+
+        // `apply_low_rt_corners_inner` fails closed without writing on mismatched/short buffers.
+        let tiny = vec![0xCCu8; 0x100];
+        assert!(!unsafe {
+            apply_low_rt_corners_inner(
+                RETAIL_1_0_2_1_BLAKE3,
+                tiny.as_ptr() as usize,
+                tiny.len(),
+                true,
+                Some(12 * GIB),
+            )
+        });
+        assert!(!unsafe {
+            apply_low_rt_corners_inner(
+                RETAIL_1_0_2_1_BLAKE3,
+                tiny.as_ptr() as usize,
+                tiny.len(),
+                false,
+                Some(12 * GIB),
+            )
+        });
+        assert!(!unsafe {
+            apply_low_rt_corners_inner(
+                RETAIL_1_0_2_1_BLAKE3,
+                tiny.as_ptr() as usize,
+                tiny.len(),
+                true,
+                Some(8 * GIB),
+            )
+        });
+
+        // Reconciled cleanly with p78_parallel's `LOCK_ITEMS` wrapper around `TAKE_CORNERS_RVA`
+        // and strictly disjoint from all 20 cloned regions.
+        assert!(ITEMS_EXT_CALLEES.contains(&rt_corners::TAKE_CORNERS_RVA));
+        let low_end = rt_corners::LOW_IMM_RVA + rt_corners::LOW_IMM_ORIG.len();
+        for &(start, end) in &REGIONS {
+            assert!(
+                low_end <= start || rt_corners::LOW_IMM_RVA >= end,
+                "low_rt_corners patch overlaps cloned p78 region [{start:#x}..{end:#x})"
+            );
+        }
     }
 }

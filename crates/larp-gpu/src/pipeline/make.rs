@@ -625,9 +625,9 @@ pub(crate) struct Pending {
     /// actively demanding this pipeline, separating live draws from speculative
     /// `family_index` sibling prefetches in `Queue::requested`.
     urgent: AtomicBool,
-    /// Frame in which a cold `.nvph` uncached graphics wait expired while
-    /// `LARP_PSO_URGENT_FIX` is active (`NO_DROPPED_FRAME` otherwise), allowing
-    /// one bounded warm recovery attempt once `cold_dxcache` clears.
+    /// Frame in which a cold `.nvph` uncached graphics wait expired
+    /// (`NO_DROPPED_FRAME` otherwise), allowing one bounded warm recovery
+    /// attempt once `cold_dxcache` clears.
     cold_expired_frame: AtomicU64,
     /// Timestamp of the first draw ask when this pipeline was not yet made,
     /// used to cap warm-gameplay async waits so no draw can wait indefinitely.
@@ -668,11 +668,10 @@ unsafe impl Send for Pending {}
 unsafe impl Sync for Pending {}
 
 /// Maximum number of previously-drawn graphics PSOs (plus shader-set siblings)
-/// kept resident at boot (`LARP_KEEP_USED_PSOS` or `LARP_KEEP_DRAWN_PIPELINES`:
-/// `16384` on >= 24 GiB RAM hosts, `12288` on 18..24 GiB, `1500` on <= 16 GiB
-/// per `27-cnf-kittygasm f6bfd0d`, or `1500` when NVIDIA's shader heap is at
-/// `<= 512 MiB` so boot-warm PSOs do not exhaust the driver heap (`ButterCream#32`/`#34`);
-/// `0`/`off` disables; `all`/`on` -> `usize::MAX`).
+/// kept resident at boot (`16384` on >= 24 GiB RAM hosts, `12288` on 18..24 GiB,
+/// `1500` on <= 16 GiB per `27-cnf-kittygasm f6bfd0d`, or `1500` when NVIDIA's
+/// shader heap is at `<= 512 MiB` so boot-warm PSOs do not exhaust the driver
+/// heap (`ButterCream#32`/`#34`)).
 const NV_SMALL_HEAP_KEEP_USED_CAP: usize = 1_500;
 
 fn default_keep_used_cap_for(ram_bytes: Option<u64>, nv_heap_mb: Option<u32>) -> usize {
@@ -694,32 +693,14 @@ fn default_keep_used_cap(ram_bytes: Option<u64>) -> usize {
     default_keep_used_cap_for(ram_bytes, None)
 }
 
-fn parse_keep_used_cap(raw: Option<&str>, default: usize) -> usize {
-    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto")) else {
-        return default;
-    };
-    if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
-        return 0;
-    }
-    if matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "all" | "true") {
-        return usize::MAX;
-    }
-    v.parse::<usize>().unwrap_or(default)
-}
-
 fn keep_used_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let ram_bytes = crate::host::total_physical_ram();
         let heap_mb = nv_shader_heap_mb();
         let ram_cap = default_keep_used_cap_for(ram_bytes, None);
-        let default_cap = default_keep_used_cap_for(ram_bytes, heap_mb);
-        let raw = std::env::var("LARP_KEEP_USED_PSOS")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok());
-        let cap = parse_keep_used_cap(raw.as_deref(), default_cap);
-        if raw.is_none() && default_cap < ram_cap {
+        let cap = default_keep_used_cap_for(ram_bytes, heap_mb);
+        if cap < ram_cap {
             tracing::info!(
                 cap,
                 ram_cap,
@@ -755,25 +736,14 @@ fn should_promote_siblings_in_hold(
     keep_siblings && has_used_exact && !(used_only && defer_siblings)
 }
 
-/// Whether to also prewarm graphics state siblings sharing the exact same
-/// shader set as keys in `used-pipelines.txt` (`LARP_KEEP_USED_SIBLINGS`, default ON).
-fn keep_used_siblings() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(std::env::var("LARP_KEEP_USED_SIBLINGS").ok().as_deref(), Some("0" | "false" | "off"))
-    })
-}
-
 /// Selects up to `cap` unique keys from `used-pipelines.txt`, optionally
 /// restricted to keys in `allowed` (e.g. `recent::keep` rolling `LARP_RECENT_RUNS`
-/// filter). When `recency` is true (`LARP_PIPE_HITCH_FIX`), preserves the
-/// most-recently-appended (tail) unique keys so recently played combat,
-/// explosion, and highway PSOs survive 16 GiB RAM caps instead of dropping
-/// arbitrary hex hashes via alphabetical truncation.
+/// filter). Preserves the most-recently-appended (tail) unique keys so recently
+/// played combat, explosion, and highway PSOs survive 16 GiB RAM caps instead of
+/// dropping arbitrary hex hashes via alphabetical truncation.
 fn cap_used_keys_with_filter(
     listed: &str,
     cap: usize,
-    recency: bool,
     allowed: Option<&HashSet<String>>,
 ) -> (HashSet<String>, usize, usize) {
     let listed = listed.strip_prefix('\u{feff}').unwrap_or(listed);
@@ -783,46 +753,29 @@ fn cap_used_keys_with_filter(
         let total = unique.len();
         return (HashSet::new(), total, total);
     }
-    if recency {
-        let mut unique: HashSet<&str> = HashSet::new();
-        let mut kept: HashSet<String> = HashSet::new();
-        for line in listed.lines().rev().filter(|l| permits(l)) {
-            if unique.insert(line) && kept.len() < cap {
-                kept.insert(line.to_owned());
-            }
+    let mut unique: HashSet<&str> = HashSet::new();
+    let mut kept: HashSet<String> = HashSet::new();
+    for line in listed.lines().rev().filter(|l| permits(l)) {
+        if unique.insert(line) && kept.len() < cap {
+            kept.insert(line.to_owned());
         }
-        let total = unique.len();
-        let dropped = total.saturating_sub(kept.len());
-        return (kept, total, dropped);
     }
-    let mut set: HashSet<String> = listed.lines().filter(|l| permits(l)).map(str::to_owned).collect();
-    let total = set.len();
-    if total > cap {
-        // Legacy deterministic alphabetical truncation when `LARP_PIPE_HITCH_FIX=0`.
-        let mut sorted: Vec<String> = set.into_iter().collect();
-        sorted.sort_unstable();
-        sorted.truncate(cap);
-        set = sorted.into_iter().collect();
-    }
-    let dropped = total.saturating_sub(set.len());
-    (set, total, dropped)
+    let total = unique.len();
+    let dropped = total.saturating_sub(kept.len());
+    (kept, total, dropped)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-fn cap_used_keys(listed: &str, cap: usize, recency: bool) -> (HashSet<String>, usize, usize) {
-    cap_used_keys_with_filter(listed, cap, recency, None)
+fn cap_used_keys(listed: &str, cap: usize) -> (HashSet<String>, usize, usize) {
+    cap_used_keys_with_filter(listed, cap, None)
 }
 
 /// Keys loaded from `used-pipelines.txt` once at startup (filtered by rolling
-/// `LARP_RECENT_RUNS` via `super::recent::keep` and capped at `LARP_KEEP_USED_PSOS`).
+/// `LARP_RECENT_RUNS` via `super::recent::keep` and capped at `keep_used_cap()`).
 fn used_at_start() -> &'static HashSet<String> {
     static USED: OnceLock<HashSet<String>> = OnceLock::new();
     USED.get_or_init(|| {
         let cap = keep_used_cap();
-        if cap == 0 {
-            return HashSet::new();
-        }
-        let recency = pipe_hitch_fix_enabled();
         let (listed, recent_allowed) = match super::blobs::dir() {
             Some(dir) => {
                 let raw = std::fs::read_to_string(dir.join("used-pipelines.txt")).unwrap_or_default();
@@ -838,15 +791,15 @@ fn used_at_start() -> &'static HashSet<String> {
             }
             None => (String::new(), None),
         };
-        let (set, raw_len, dropped) = cap_used_keys_with_filter(&listed, cap, recency, recent_allowed.as_ref());
+        let (set, raw_len, dropped) = cap_used_keys_with_filter(&listed, cap, recent_allowed.as_ref());
         if !set.is_empty() {
             tracing::info!(
                 used_keys = set.len(),
                 total_on_disk = raw_len,
                 cap,
                 used_keys_dropped = dropped,
-                used_keys_mode = if recency { "recency_tail" } else { "alpha_legacy" },
-                "pipelines: loaded drawn graphics keys for warm residency (LARP_KEEP_USED_PSOS)"
+                used_keys_mode = "recency_tail",
+                "pipelines: loaded drawn graphics keys for warm residency"
             );
         }
         set
@@ -1297,7 +1250,7 @@ impl Pending {
         let offline = OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
         let resident = !offline && self.keep_resident.load(Ordering::Relaxed) && preload_card_allows();
         let lazy = self.lazy.load(Ordering::Relaxed);
-        let retain_compute = self.computes() && !lazy && keep_compute(&self.key);
+        let retain_compute = self.computes() && !lazy;
         let warming = !retain_compute && !resident && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let defer = warming
             && !offline
@@ -1423,7 +1376,7 @@ impl Pending {
             super::host::suspects::note_compiled(self.key.to_string(), now_secs);
         }
         let compute = made.is_some() && self.computes() && !self.lazy.load(Ordering::Relaxed);
-        let retain_compute = compute && keep_compute(&self.key);
+        let retain_compute = compute;
         let resident_keep = resident && !PRELOAD_CARD.is_stopped();
         let keep = !offline
             && (made.is_none() || retain_compute || resident_keep || {
@@ -1989,7 +1942,7 @@ fn prepare_stream_prewarm_candidate(p: &Pending, require_blob: bool) -> bool {
     let is_compute = p.computes();
     let is_lazy = p.lazy.load(Ordering::Relaxed);
     let already_resident = if is_compute {
-        !is_lazy && keep_compute(p.key())
+        !is_lazy
     } else {
         p.keep_resident.load(Ordering::Relaxed)
     };
@@ -2252,16 +2205,6 @@ fn dispatch_stream_prewarm_missing(keys: Vec<[u8; 16]>, require_blob: bool) {
     }
 }
 
-fn stream_prewarm_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_STREAM_PREWARM").ok().as_deref().map(str::trim),
-            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
-        )
-    })
-}
-
 pub(super) fn stream_prewarm_stats_full() -> (u64, u64, u64, u64, u64, u64) {
     (
         STREAM_PREWARM_CHUNKS.load(Ordering::Relaxed),
@@ -2374,7 +2317,7 @@ fn install_stream_reverse_index(map: crate::host::FastMap<u64, Vec<[u8; 16]>>) {
 }
 
 fn record_stream_reverse_index(p: &Pending) {
-    if !stream_prewarm_enabled() || p.shaders.is_empty() {
+    if p.shaders.is_empty() {
         return;
     }
     let rev = stream_reverse_index();
@@ -2400,8 +2343,7 @@ fn record_stream_reverse_index(p: &Pending) {
 /// Under `LARP_WARM=used_only`, un-warmed sibling PSOs are not yet in `SHARED`;
 /// missing keys are materialized off-thread via [`StreamPrewarmCatalog`].
 fn prewarm_cached_siblings_for_hashes(hashes: &[u64]) -> usize {
-    if !stream_prewarm_enabled()
-        || hashes.is_empty()
+    if hashes.is_empty()
         || HOLD.load(Ordering::Acquire)
         || !stream_prewarm_can_keep_resident()
     {
@@ -2461,7 +2403,7 @@ fn prewarm_cached_siblings_for_hashes(hashes: &[u64]) -> usize {
 }
 
 fn maybe_prewarm_draw_shaders(p: &Pending) {
-    if p.computes() || HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed) || !stream_prewarm_enabled() {
+    if p.computes() || HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed) {
         return;
     }
     static SEEN_SHADERS: Mutex<Option<crate::host::FastSet<u64>>> = Mutex::new(None);
@@ -2483,10 +2425,9 @@ fn maybe_prewarm_draw_shaders(p: &Pending) {
     }
 }
 
-/// Predictive stream-ahead PSO prewarm (`FN2-GFX.4`, default ON;
-/// `LARP_STREAM_PREWARM=0` disables): looks up un-warmed PSOs referencing
-/// `hashes` in the `created.rs` + live `SHARED` shader-to-PSO reverse index,
-/// materializing catalog PSOs absent from `SHARED` (under `LARP_WARM=used_only`)
+/// Predictive stream-ahead PSO prewarm (`FN2-GFX.4`): looks up un-warmed PSOs
+/// referencing `hashes` in the `created.rs` + live `SHARED` shader-to-PSO reverse
+/// index, materializing catalog PSOs absent from `SHARED` (under `LARP_WARM=used_only`)
 /// off-thread via [`StreamPrewarmCatalog`], promoting `keep_resident` within
 /// [`STREAM_PREWARM_RESIDENT_CAP`] so cached blobs actually load into `p.made`
 /// ahead of frustum entry, and queueing uncached compiles at `QUEUED` priority.
@@ -2495,7 +2436,7 @@ pub fn prewarm_for_hashes(hashes: &[u64]) -> usize {
 }
 
 fn prewarm_for_hashes_excluding(hashes: &[u64], exclude_key: Option<[u8; 16]>) -> usize {
-    if !stream_prewarm_enabled() || hashes.is_empty() || HOLD.load(Ordering::Acquire) {
+    if hashes.is_empty() || HOLD.load(Ordering::Acquire) {
         return 0;
     }
     let rev = stream_reverse_index();
@@ -2567,7 +2508,7 @@ pub(crate) fn queue_stream_prewarm_excluding(hashes: &[u64], exclude_key: Option
 /// Resolves graphics shader hashes from newly drawn pipeline keys (`recent::note_used`)
 /// and feeds them into [`queue_stream_prewarm`] without holding `SHARED`.
 pub(crate) fn queue_stream_prewarm_for_keys(keys: &[String]) -> usize {
-    if !stream_prewarm_enabled() || keys.is_empty() || HOLD.load(Ordering::Acquire) {
+    if keys.is_empty() || HOLD.load(Ordering::Acquire) {
         return 0;
     }
     let mut hashes = Vec::new();
@@ -2708,50 +2649,44 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
             note_pressure_reload(began.elapsed(), made, p.key());
         } else if !cull && p.slow.load(Ordering::Relaxed) {
             // Previous in-world wait expired (`01-vodka a40d8cf`): keep it on workers
-            // and spend only the regular frame budget. When `LARP_PSO_URGENT_FIX` is
-            // active, a pipeline expired by `cold_dxcache` gets one bounded recovery
-            // attempt on a later frame once `.nvph` is no longer cold instead of
-            // dropping draws indefinitely under `timed_out=true`.
-            let urgent_fix = pso_urgent_fix_enabled();
-            if urgent_fix {
-                start_urgent(p);
-                let cold_frame = p.cold_expired_frame.load(Ordering::Acquire);
-                match cold_expired_recovery_action(
-                    cold_frame,
-                    frame,
-                    crate::drivercache::cold_dxcache(),
-                    true,
-                ) {
-                    ColdExpiredAction::SkipWait => return None,
-                    ColdExpiredAction::RecoverOnce => {
-                        if p.cold_expired_frame
-                            .compare_exchange(
-                                cold_frame,
-                                NO_DROPPED_FRAME,
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                            )
-                            .is_ok()
-                        {
-                            p.timed_out.store(false, Ordering::Release);
-                            let n = COLD_RECOVERED.fetch_add(1, Ordering::Relaxed) + 1;
-                            if n <= 8 || n.is_power_of_two() {
-                                tracing::info!(
-                                    key = %p.key(),
-                                    frame,
-                                    expired_frame = cold_frame,
-                                    cold_recovered = n,
-                                    cold_expiry_saved = COLD_EXPIRY_SAVED.load(Ordering::Relaxed),
-                                    urgent_preempts = URGENT_PREEMPTS.load(Ordering::Relaxed),
-                                    "pipeline: cold-dxcache expiry cleared for bounded warm wait (LARP_PSO_URGENT_FIX)"
-                                );
-                            }
+            // and spend only the regular frame budget. A pipeline expired by
+            // `cold_dxcache` gets one bounded recovery attempt on a later frame once
+            // `.nvph` is no longer cold instead of dropping draws indefinitely under
+            // `timed_out=true`.
+            start_urgent(p);
+            let cold_frame = p.cold_expired_frame.load(Ordering::Acquire);
+            match cold_expired_recovery_action(
+                cold_frame,
+                frame,
+                crate::drivercache::cold_dxcache(),
+            ) {
+                ColdExpiredAction::SkipWait => return None,
+                ColdExpiredAction::RecoverOnce => {
+                    if p.cold_expired_frame
+                        .compare_exchange(
+                            cold_frame,
+                            NO_DROPPED_FRAME,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        p.timed_out.store(false, Ordering::Release);
+                        let n = COLD_RECOVERED.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n <= 8 || n.is_power_of_two() {
+                            tracing::info!(
+                                key = %p.key(),
+                                frame,
+                                expired_frame = cold_frame,
+                                cold_recovered = n,
+                                cold_expiry_saved = COLD_EXPIRY_SAVED.load(Ordering::Relaxed),
+                                urgent_preempts = URGENT_PREEMPTS.load(Ordering::Relaxed),
+                                "pipeline: cold-dxcache expiry cleared for bounded warm wait"
+                            );
                         }
                     }
-                    ColdExpiredAction::RegularWait => {}
                 }
-            } else {
-                start(p, REQUESTED);
+                ColdExpiredAction::RegularWait => {}
             }
             wait(p, frame);
         } else if !cull
@@ -2817,8 +2752,7 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 None
             };
             let is_async = unseen_budget.is_some() && p.is_async_geometry();
-            let hitch_fix = pipe_hitch_fix_enabled();
-            let is_nowrite = unseen_budget.is_some() && !is_async && hitch_fix && p.is_depth_tested_no_write();
+            let is_nowrite = unseen_budget.is_some() && !is_async && p.is_depth_tested_no_write();
             let within_window = (is_async || is_nowrite)
                 && (p.first_asked.get_or_init(Instant::now).elapsed() < Duration::from_millis(15_000)
                     || p.queue_state.load(Ordering::Relaxed) == MAKING);
@@ -2830,7 +2764,6 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 unseen_budget.is_some(),
                 is_async,
                 is_nowrite,
-                hitch_fix,
                 within_window,
             ) {
                 WarmUnseenAction::AsyncGeometry => {
@@ -2859,7 +2792,7 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
                             has_blob = blob,
                             budget_ms = budget.as_millis() as u64,
                             unseen_nowrite_bounded = n,
-                            "pipeline: warm-gameplay depth-tested no-write PSO used bounded wait (LARP_PIPE_HITCH_FIX)"
+                            "pipeline: warm-gameplay depth-tested no-write PSO used bounded wait"
                         );
                     }
                 }
@@ -2887,14 +2820,14 @@ fn on_worker() -> bool {
     WORKER_SLOT.try_with(|s| s.get() < MAX_SLOTS).unwrap_or(false)
 }
 
-/// Legacy bounded wait (`V5-A4`) retained for `LARP_PSO_URGENT_FIX=0`.
+/// Legacy 8 ms cold wait threshold (`V5-A4`) retained for recovery telemetry.
 const COLD_DXCACHE_GFX_WAIT_LEGACY: Duration = Duration::from_millis(8);
 
 /// Bounded wait for a non-lasting, non-cull uncached graphics PSO when NVIDIA's
-/// `DXCache\*.nvph` is not yet warm-mapped (`LARP_PSO_URGENT_FIX=1`, default ON):
-/// lets normal 9–32 ms compiles land on-frame instead of expiring prematurely at
-/// 8–9 ms and dropping draws for 10+ s, while staying ~140x under the 4–12 s
-/// initial 16 GiB `.nvph` map stall (`V5-A4`).
+/// `DXCache\*.nvph` is not yet warm-mapped: lets normal 9–32 ms compiles land
+/// on-frame instead of expiring prematurely at 8–9 ms and dropping draws for
+/// 10+ s, while staying ~140x under the 4–12 s initial 16 GiB `.nvph` map stall
+/// (`V5-A4`).
 const COLD_DXCACHE_GFX_WAIT: Duration = Duration::from_millis(32);
 
 /// Aggregate per-frame cold uncached graphics wait cap so a multi-hundred PSO
@@ -2907,34 +2840,6 @@ static COLD_RECOVERED: AtomicU64 = AtomicU64::new(0);
 static COLD_WAIT_DROPPED: AtomicU64 = AtomicU64::new(0);
 static COLD_FRAME_SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
 
-fn parse_pso_urgent_fix(raw: Option<&str>) -> bool {
-    !matches!(
-        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "off" | "false" | "no")
-    )
-}
-
-/// Burn-in kill-switch for urgent live-draw preemption and cold-dxcache expiry
-/// recovery (`LARP_PSO_URGENT_FIX`, default ON; `0`/`off`/`false`/`no` restores
-/// legacy FIFO `requested`, 8 ms cold wait, and permanent `timed_out` poisoning).
-fn pso_urgent_fix_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_pso_urgent_fix(std::env::var("LARP_PSO_URGENT_FIX").ok().as_deref());
-        tracing::info!(
-            on,
-            cold_wait_ms = if on {
-                COLD_DXCACHE_GFX_WAIT.as_millis() as u64
-            } else {
-                COLD_DXCACHE_GFX_WAIT_LEGACY.as_millis() as u64
-            },
-            cold_frame_budget_ms = if on { COLD_DXCACHE_FRAME_BUDGET.as_millis() as u64 } else { 0 },
-            "pipelines: urgent live-draw preemption and cold-dxcache expiry fix (LARP_PSO_URGENT_FIX=0 disables)"
-        );
-        on
-    })
-}
-
 fn record_urgent_preempt() {
     let n = URGENT_PREEMPTS.fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 4 || n.is_power_of_two() {
@@ -2943,7 +2848,7 @@ fn record_urgent_preempt() {
             cold_expiry_saved = COLD_EXPIRY_SAVED.load(Ordering::Relaxed),
             cold_recovered = COLD_RECOVERED.load(Ordering::Relaxed),
             cold_wait_dropped = COLD_WAIT_DROPPED.load(Ordering::Relaxed),
-            "pipelines: urgent live draw preempted backlog (LARP_PSO_URGENT_FIX)"
+            "pipelines: urgent live draw preempted backlog"
         );
     }
 }
@@ -2975,9 +2880,8 @@ fn cold_expired_recovery_action(
     cold_expired_frame: u64,
     frame: u64,
     cold_dxcache: bool,
-    urgent_fix: bool,
 ) -> ColdExpiredAction {
-    if !urgent_fix || cold_expired_frame == NO_DROPPED_FRAME {
+    if cold_expired_frame == NO_DROPPED_FRAME {
         return ColdExpiredAction::RegularWait;
     }
     if frame <= cold_expired_frame || cold_dxcache {
@@ -2997,8 +2901,7 @@ fn refund_cold_wait(spent: &mut (u64, Duration), frame: u64, reserved: Duration,
 /// - Startup and culling chains wait unboundedly.
 /// - In-world compute/lasting waits cap at 10 s.
 /// - In-world uncached non-lasting graphics when NVIDIA `.nvph` is still cold
-///   (`cold_dxcache && !cached_blob`) cap at [`COLD_DXCACHE_GFX_WAIT`] (32 ms)
-///   with `urgent_fix=true`, or [`COLD_DXCACHE_GFX_WAIT_LEGACY`] (8 ms) when off.
+///   (`cold_dxcache && !cached_blob`) cap at [`COLD_DXCACHE_GFX_WAIT`] (32 ms).
 /// - All other in-world non-cull graphics waits cap at 4 s.
 fn worker_wait_limit_for_cache_mode(
     startup: bool,
@@ -3006,7 +2909,6 @@ fn worker_wait_limit_for_cache_mode(
     lasting: bool,
     cold_dxcache: bool,
     cached_blob: bool,
-    urgent_fix: bool,
 ) -> Option<Duration> {
     if startup || culls {
         return None;
@@ -3015,11 +2917,7 @@ fn worker_wait_limit_for_cache_mode(
         return Some(Duration::from_secs(10));
     }
     if cold_dxcache && !cached_blob {
-        return Some(if urgent_fix {
-            COLD_DXCACHE_GFX_WAIT
-        } else {
-            COLD_DXCACHE_GFX_WAIT_LEGACY
-        });
+        return Some(COLD_DXCACHE_GFX_WAIT);
     }
     Some(Duration::from_secs(4))
 }
@@ -3032,12 +2930,12 @@ fn worker_wait_limit_for_cache(
     cold_dxcache: bool,
     cached_blob: bool,
 ) -> Option<Duration> {
-    worker_wait_limit_for_cache_mode(startup, culls, lasting, cold_dxcache, cached_blob, true)
+    worker_wait_limit_for_cache_mode(startup, culls, lasting, cold_dxcache, cached_blob)
 }
 
 #[cfg(test)]
 fn worker_wait_limit_for(startup: bool, culls: bool, lasting: bool) -> Option<Duration> {
-    worker_wait_limit_for_cache_mode(startup, culls, lasting, false, false, true)
+    worker_wait_limit_for_cache_mode(startup, culls, lasting, false, false)
 }
 
 fn worker_wait_limit(
@@ -3045,16 +2943,8 @@ fn worker_wait_limit(
     startup: bool,
     cold_dxcache: bool,
     cached_blob: bool,
-    urgent_fix: bool,
 ) -> Option<Duration> {
-    worker_wait_limit_for_cache_mode(
-        startup,
-        p.culls(),
-        p.lasting(),
-        cold_dxcache,
-        cached_blob,
-        urgent_fix,
-    )
+    worker_wait_limit_for_cache_mode(startup, p.culls(), p.lasting(), cold_dxcache, cached_blob)
 }
 
 /// Whether [`wait_for`] may claim and build `p` directly on the foreground
@@ -3092,9 +2982,9 @@ fn can_claim_for_sync_wait_guarded(can_claim: bool, amd_guard_active: bool, has_
 /// `true` on the first expiration for log deduplication) and, for non-lasting
 /// pipelines, also sets `timed_out` so follow-up draws on the same or next frame
 /// do not spend an extra `WAIT_BUDGET` (500 ms) inside [`wait`] (`V5-A4`).
-/// When `cold_gfx_expiry` is true (`LARP_PSO_URGENT_FIX=1`), also records
-/// `cold_expired_frame` so [`ready_slow`] can perform one bounded recovery wait
-/// once `cold_dxcache` clears instead of dropping draws indefinitely.
+/// When `cold_gfx_expiry` is true, also records `cold_expired_frame` so
+/// [`ready_slow`] can perform one bounded recovery wait once `cold_dxcache`
+/// clears instead of dropping draws indefinitely.
 fn mark_wait_expired_for(p: &Pending, frame: u64, cold_gfx_expiry: bool) -> bool {
     if !p.lasting() {
         if cold_gfx_expiry {
@@ -3125,30 +3015,13 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
 }
 
 /// Warm-gameplay unseen depth-tested `DepthWriteMask == ZERO` PSOs diverted to
-/// bounded `start_urgent` + `wait_budgeted` (`LARP_PIPE_HITCH_FIX`).
+/// bounded `start_urgent` + `wait_budgeted`.
 static UNSEEN_NOWRITE_BOUNDED: AtomicU64 = AtomicU64::new(0);
 
-fn parse_pipe_hitch_fix(raw: Option<&str>) -> bool {
-    !matches!(
-        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "off" | "false" | "no")
-    )
-}
-
-/// Burn-in kill-switch for Cycle 3 pipeline hitch fixes (`LARP_PIPE_HITCH_FIX`,
-/// default ON; `0`/`off`/`false`/`no` disables `bgidle` wait-deferral,
-/// `used-pipelines.txt` recency-tail truncation, and bounded warm-gameplay
-/// waits for depth-tested `DepthWriteMask == ZERO` VFX/explosion/decal PSOs).
+/// Cycle 3 pipeline hitch fixes (always enabled; retained for `bgidle.rs`).
+#[inline]
 pub(crate) fn pipe_hitch_fix_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_pipe_hitch_fix(std::env::var("LARP_PIPE_HITCH_FIX").ok().as_deref());
-        tracing::info!(
-            on,
-            "pipelines: hitch fixes (bgidle wait-deferral, used-pipelines recency tail, bounded depth-no-write wait; LARP_PIPE_HITCH_FIX=0 disables)"
-        );
-        on
-    })
+    true
 }
 
 /// Extracts `DepthEnable != 0 && depth_format != DXGI_FORMAT_UNKNOWN` from a
@@ -3200,7 +3073,6 @@ fn classify_warm_unseen_gfx(
     has_budget: bool,
     is_async_geometry: bool,
     is_depth_tested_no_write: bool,
-    hitch_fix_on: bool,
     within_window: bool,
 ) -> WarmUnseenAction {
     if cull || lasting || wait_all_graphics || world_frames < 180 || !has_budget || !within_window {
@@ -3209,7 +3081,7 @@ fn classify_warm_unseen_gfx(
     if is_async_geometry {
         return WarmUnseenAction::AsyncGeometry;
     }
-    if hitch_fix_on && is_depth_tested_no_write {
+    if is_depth_tested_no_write {
         return WarmUnseenAction::BoundedDepthNoWrite;
     }
     WarmUnseenAction::SyncWait
@@ -3256,74 +3128,6 @@ fn pipeline_wait_budget() -> Option<Duration> {
         }
         budget
     })
-}
-
-/// Opt-in selective compute PSO retention (`LARP_KEEP_COMPUTE`, default `all`;
-/// `dispatched` retains only previously dispatched compute PSOs, adapted from
-/// `larpcity/larp 28722094` / `sousanamain/larp`, W11C-8a).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum KeepCompute {
-    All,
-    Dispatched,
-}
-
-fn parse_keep_compute(value: Option<&std::ffi::OsStr>) -> KeepCompute {
-    let Some(raw) = value else {
-        return KeepCompute::All;
-    };
-    let Some(text) = raw.to_str() else {
-        static WARNED: AtomicBool = AtomicBool::new(false);
-        if !WARNED.swap(true, Ordering::Relaxed) {
-            tracing::warn!("LARP_KEEP_COMPUTE is not valid UTF-8; keeping all compute pipelines");
-        }
-        return KeepCompute::All;
-    };
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
-        KeepCompute::All
-    } else if trimmed.eq_ignore_ascii_case("dispatched") {
-        KeepCompute::Dispatched
-    } else {
-        static WARNED: AtomicBool = AtomicBool::new(false);
-        if !WARNED.swap(true, Ordering::Relaxed) {
-            tracing::warn!(value = trimmed, "unrecognized LARP_KEEP_COMPUTE; keeping all compute pipelines");
-        }
-        KeepCompute::All
-    }
-}
-
-fn keep_compute_for(mode: KeepCompute, waits: bool, listed: &HashSet<String>, key: &str) -> bool {
-    match mode {
-        KeepCompute::All => true,
-        KeepCompute::Dispatched => !waits || listed.is_empty() || listed.contains(key),
-    }
-}
-
-fn keep_compute(key: &str) -> bool {
-    static MODE: OnceLock<KeepCompute> = OnceLock::new();
-    static LISTED: OnceLock<HashSet<String>> = OnceLock::new();
-    let mode = *MODE.get_or_init(|| {
-        let mode = parse_keep_compute(std::env::var_os("LARP_KEEP_COMPUTE").as_deref());
-        if mode == KeepCompute::Dispatched {
-            tracing::info!(
-                waits = waits_for_all(),
-                "pipelines: retaining only previously dispatched compute pipelines (LARP_KEEP_COMPUTE=dispatched)"
-            );
-        }
-        mode
-    });
-    if mode == KeepCompute::All || !waits_for_all() {
-        return true;
-    }
-    let listed = LISTED.get_or_init(|| {
-        let listed = super::created::dispatched();
-        tracing::info!(
-            count = listed.len(),
-            "pipelines: compute pipelines dispatched in earlier runs (LARP_KEEP_COMPUTE)"
-        );
-        listed
-    });
-    keep_compute_for(mode, true, listed, key)
 }
 
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
@@ -3489,13 +3293,12 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         // BOTH direct synchronous `make_here` (`PipelineMake`) and `PipelineWait` so
         // an in-world on-demand PSO compile is never starved at priority `-1`.
         let _driver_boost = super::drivercomp::boost_guard();
-        let urgent_fix = pso_urgent_fix_enabled();
         let startup = HOLD.load(Ordering::Acquire) || AT_PHASES.load(Ordering::Acquire);
         let cold_dxcache = !startup && crate::drivercache::cold_dxcache();
         let cached_blob = cold_dxcache && has_blob(p);
         let known_warm_d3ds = cached_blob && super::opening::is_d3dscache_warm(&p.key_raw());
         let is_cold_gfx = cold_dxcache && !known_warm_d3ds && !p.lasting() && !p.culls();
-        let mut limit = worker_wait_limit(p, startup, cold_dxcache, known_warm_d3ds, urgent_fix);
+        let mut limit = worker_wait_limit(p, startup, cold_dxcache, known_warm_d3ds);
         let can_claim_base = can_claim_for_sync_wait(
             startup,
             cold_dxcache,
@@ -3515,17 +3318,10 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
             make_here(p);
         } else {
-            if p.made.get().is_none() {
-                let state = p.queue_state.load(Ordering::Relaxed);
-                if urgent_fix {
-                    if state != MAKING {
-                        start_urgent(p);
-                    }
-                } else if state == NOT_QUEUED {
-                    start(p, REQUESTED);
-                }
+            if p.made.get().is_none() && p.queue_state.load(Ordering::Relaxed) != MAKING {
+                start_urgent(p);
             }
-            let reserved_cold = (urgent_fix && is_cold_gfx).then(|| {
+            let reserved_cold = is_cold_gfx.then(|| {
                 let per_pso = limit.unwrap_or(COLD_DXCACHE_GFX_WAIT);
                 let mut spent = COLD_FRAME_SPENT.lock().unwrap_or_else(|e| e.into_inner());
                 let slice = reserve_cold_wait(&mut spent, frame, per_pso, COLD_DXCACHE_FRAME_BUDGET);
@@ -3533,7 +3329,6 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 slice
             });
             let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
-            let boost_worker = urgent_fix || !is_cold_gfx;
             let mut boosted_tid = 0u32;
             let mut held = p.completion.lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut said = Duration::from_secs(5);
@@ -3543,7 +3338,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                     crate::drivercache::long_wait(bulk_building());
                 }
                 if limit.is_some_and(|max| elapsed >= max) {
-                    if p.made.get().is_none() && mark_wait_expired_for(p, frame, urgent_fix && is_cold_gfx) {
+                    if p.made.get().is_none() && mark_wait_expired_for(p, frame, is_cold_gfx) {
                         let dropped = if is_cold_gfx {
                             COLD_WAIT_DROPPED.fetch_add(1, Ordering::Relaxed) + 1
                         } else {
@@ -3579,12 +3374,10 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                     }
                     break;
                 }
-                if boost_worker {
-                    let tid = p.maker_tid.load(Ordering::Acquire);
-                    if tid != 0 && tid != boosted_tid {
-                        boost_maker_thread(tid);
-                        boosted_tid = tid;
-                    }
+                let tid = p.maker_tid.load(Ordering::Acquire);
+                if tid != 0 && tid != boosted_tid {
+                    boost_maker_thread(tid);
+                    boosted_tid = tid;
                 }
                 let mut step = if boosted_tid == 0 {
                     Duration::from_millis(1)
@@ -3624,7 +3417,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                             cold_expiry_saved = saved,
                             cold_wait_dropped = COLD_WAIT_DROPPED.load(Ordering::Relaxed),
                             urgent_preempts = URGENT_PREEMPTS.load(Ordering::Relaxed),
-                            "pipeline: cold-dxcache wait landed past legacy 8 ms cap without dropping draw (LARP_PSO_URGENT_FIX)"
+                            "pipeline: cold-dxcache wait landed past legacy 8 ms cap without dropping draw"
                         );
                     }
                 }
@@ -3824,20 +3617,11 @@ static FEEDS: AtomicU64 = AtomicU64::new(0);
 const LASTING_BANK: Duration = Duration::from_secs(8);
 
 /// Puts `p`, asked for and not taken by a worker yet, ahead of speculative
-/// siblings in `requested` (preserving FIFO among urgent live draws when
-/// `LARP_PSO_URGENT_FIX` is on).
+/// siblings in `requested` (preserving FIFO among urgent live draws).
 fn bump(p: &Arc<Pending>) {
-    let urgent_fix = pso_urgent_fix_enabled();
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
-        if urgent_fix {
-            if queue.promote_urgent(p) {
-                record_urgent_preempt();
-            }
-        } else {
-            // The entry further back is passed over once a worker has taken it.
-            queue.requested.push_front(p.clone());
-        }
+    if p.queue_state.load(Ordering::Relaxed) == REQUESTED && queue.promote_urgent(p) {
+        record_urgent_preempt();
     }
 }
 
@@ -5267,8 +5051,7 @@ fn finish_warm_hold() {
     }
 }
 
-/// Auto post-warmup PSO prebind (`LARP_PSO_PREBIND`: `auto` default, `all`/`full`,
-/// `compact`, or `0`/`off`/`false`). Loads already-cached on-disk PSO blobs into
+/// Auto post-warmup PSO prebind: loads already-cached on-disk PSO blobs into
 /// D3D12 memory in the background at low priority after warmup ends so never-yet-drawn
 /// combat/explosion shaders do not stall foreground draws on first appearance.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -5277,7 +5060,6 @@ enum PrebindMode {
     /// Wave E.2: rate-limited background prebind of ONLY blocking non-async-geometry
     /// (VFX/explosion/fullscreen/compute) and `quad_of` PSOs on `>= 30 GiB` hosts.
     BlockingOnly,
-    Compact,
     All,
 }
 
@@ -5324,27 +5106,18 @@ fn default_prebind_mode(ram_gib: Option<u64>) -> PrebindMode {
 fn prebind_mode() -> PrebindMode {
     static MODE: OnceLock<PrebindMode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let raw = std::env::var("LARP_PSO_PREBIND").ok();
-        match raw.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-            Some("0" | "off" | "false" | "no") => PrebindMode::Off,
-            Some("blocking") => PrebindMode::BlockingOnly,
-            Some("all" | "full" | "1" | "on" | "true") => PrebindMode::All,
-            Some("compact") => PrebindMode::Compact,
-            _ => {
-                let ram_gib = crate::host::total_physical_ram().map(|b| b >> 30);
-                let heap_mb = nv_shader_heap_mb();
-                let mode = default_prebind_mode_for(ram_gib, heap_mb);
-                if default_prebind_mode_raw(ram_gib) != mode {
-                    tracing::info!(
-                        ?ram_gib,
-                        nv_shader_heap_mb = heap_mb.unwrap_or(0),
-                        ?mode,
-                        "pipelines: disabling default PSO prebind for <=512 MiB NVIDIA shader heap (run `larp nv-profile --mb 1024` to lift)"
-                    );
-                }
-                mode
-            }
+        let ram_gib = crate::host::total_physical_ram().map(|b| b >> 30);
+        let heap_mb = nv_shader_heap_mb();
+        let mode = default_prebind_mode_for(ram_gib, heap_mb);
+        if default_prebind_mode_raw(ram_gib) != mode {
+            tracing::info!(
+                ?ram_gib,
+                nv_shader_heap_mb = heap_mb.unwrap_or(0),
+                ?mode,
+                "pipelines: disabling default PSO prebind for <=512 MiB NVIDIA shader heap (run `larp nv-profile --mb 1024` to lift)"
+            );
         }
+        mode
     })
 }
 
@@ -5355,7 +5128,6 @@ fn start_post_warm_prebind() {
     }
     let extra_cap: usize = match mode {
         PrebindMode::All => usize::MAX,
-        PrebindMode::Compact => 4_096,
         PrebindMode::BlockingOnly => 2_048,
         PrebindMode::Off => return,
     };
@@ -5442,11 +5214,10 @@ fn start_post_warm_prebind() {
                 promoted,
                 mode = match mode {
                     PrebindMode::All => "all",
-                    PrebindMode::Compact => "compact",
                     PrebindMode::BlockingOnly => "blocking",
                     PrebindMode::Off => "off",
                 },
-                "pipelines: post-warmup cached-blob prebind queued (LARP_PSO_PREBIND=0 disables)"
+                "pipelines: post-warmup cached-blob prebind queued"
             );
         }
     });
@@ -5483,18 +5254,16 @@ fn listed() {
         let shd_idx = super::created::open_shader_index(&catalog);
         let pipe_cat = super::created::pipeline_catalog();
         let pipe_idx = super::created::open_pipeline_index(&pipe_cat);
-        if stream_prewarm_enabled() {
-            install_stream_reverse_index(super::created::build_shader_to_pipelines(
-                pipe_cat.bytes(),
-                &pipe_idx,
-            ));
-            install_stream_prewarm_catalog(
-                super::created::pipelines_file_path(),
-                super::created::shaders_file_path(),
-                &pipe_idx,
-                &shd_idx,
-            );
-        }
+        install_stream_reverse_index(super::created::build_shader_to_pipelines(
+            pipe_cat.bytes(),
+            &pipe_idx,
+        ));
+        install_stream_prewarm_catalog(
+            super::created::pipelines_file_path(),
+            super::created::shaders_file_path(),
+            &pipe_idx,
+            &shd_idx,
+        );
         let idx_ms = idx_t0.elapsed().as_millis() as u64;
         let with_variant = super::created::quads();
         let with_variant_raw: crate::host::FastSet<[u8; 16]> = with_variant
@@ -5522,10 +5291,10 @@ fn listed() {
             .collect();
         let cap = keep_used_cap();
         let used_only = warm::mode() == warm::WarmMode::UsedOnly;
-        let select_siblings = keep_used_siblings() && !used_exact.is_empty();
+        let select_siblings = !used_exact.is_empty();
         let defer_siblings = used_only && warm_defer_siblings_enabled();
         let promote_siblings = should_promote_siblings_in_hold(
-            keep_used_siblings(),
+            true,
             !used_exact.is_empty(),
             used_only,
             defer_siblings,
@@ -5594,7 +5363,6 @@ fn listed() {
         let mut kept_resident_total = used_exact.len();
         let mut siblings_promoted = 0usize;
         let mut siblings_deferred = 0usize;
-        let record_families = family_index::enabled();
         let offline = OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
         let opening = (!offline).then(super::opening::previous).flatten();
         let bg_keep = (!offline && !super::opening::enabled())
@@ -5638,7 +5406,7 @@ fn listed() {
             let is_graphics = !entry.is_compute();
             let sig = entry.shader_set_sig;
             let p = shared(Pending::new_with_key(shaders, listed.graphics(), entry.pipeline_key));
-            if record_families && is_graphics && p.graphics.is_some() {
+            if is_graphics && p.graphics.is_some() {
                 family_index::record(&p);
             }
             if is_graphics
@@ -6351,7 +6119,6 @@ fn shed_dxil_enabled() -> bool {
 /// Clean-room bounded VS-digest pipeline family index (`90-blackwall-core 33c4125`,
 /// `W14C-12`): files up to 64 sibling graphics PSOs per vertex shader digest so
 /// the first accepted `REQUESTED` submit pre-requests cached-blob siblings.
-/// Gated by `LARP_PSO_FAMILY_PREFETCH` (default ON; `0|off|false|no` disables).
 mod family_index {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock, Weak};
@@ -6432,16 +6199,6 @@ mod family_index {
     static FAMILY_QUEUED: AtomicU64 = AtomicU64::new(0);
     static FAMILY_REFUSED: AtomicU64 = AtomicU64::new(0);
 
-    pub(super) fn enabled() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| {
-            !matches!(
-                std::env::var("LARP_PSO_FAMILY_PREFETCH").ok().as_deref().map(str::trim),
-                Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
-            )
-        })
-    }
-
     pub(super) fn vertex_hash(shaders: &[std::sync::Arc<Shader>]) -> u64 {
         shaders
             .iter()
@@ -6460,8 +6217,7 @@ mod family_index {
     }
 
     pub(super) fn on_requested(p: &Pending) {
-        if !enabled()
-            || super::OFFLINE_PRECOMPILE.load(Ordering::Relaxed)
+        if super::OFFLINE_PRECOMPILE.load(Ordering::Relaxed)
             || crate::host::available_physical_ram().is_some_and(|avail| avail < 3 << 30)
         {
             return;
@@ -7636,13 +7392,7 @@ impl Queue {
 
     /// Queues or promotes a live foreground draw/dispatch (`REQUESTED` + `urgent=true`).
     /// Returns `(changed, added_new, preempted)`.
-    fn push_urgent(&mut self, p: &Arc<Pending>, urgent_fix: bool) -> (bool, bool, bool) {
-        if !urgent_fix {
-            return match self.push(p, REQUESTED) {
-                Some(new) => (true, new, false),
-                None => (false, false, false),
-            };
-        }
+    fn push_urgent(&mut self, p: &Arc<Pending>) -> (bool, bool, bool) {
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev == MAKING {
             return (false, false, false);
@@ -7725,14 +7475,13 @@ impl Queue {
     }
 
     fn pop(&mut self, worker: usize, allow_background: bool) -> Option<(Arc<Pending>, bool)> {
-        self.pop_with_policy(worker, allow_background, pso_urgent_fix_enabled())
+        self.pop_with_policy(worker, allow_background)
     }
 
     fn pop_with_policy(
         &mut self,
         worker: usize,
         allow_background: bool,
-        urgent_fix: bool,
     ) -> Option<(Arc<Pending>, bool)> {
         self.done(worker);
         // Drop stale entries from front of `requested`.
@@ -7743,10 +7492,9 @@ impl Queue {
         {
             self.requested.pop_front();
         }
-        // Wave E.2 + `LARP_PSO_URGENT_FIX`: prioritize live urgent blocking draws,
-        // then live urgent async draws, then speculative non-async siblings, then
-        // remaining requested entries.
-        if let Some((pick, preempted)) = pick_requested_index(&self.requested, urgent_fix)
+        // Wave E.2: prioritize live urgent blocking draws, then live urgent async
+        // draws, then speculative non-async siblings, then remaining requested entries.
+        if let Some((pick, preempted)) = pick_requested_index(&self.requested)
             && let Some(p) = self.requested.remove(pick)
             && p.queue_state.load(Ordering::Relaxed) == REQUESTED
         {
@@ -7786,18 +7534,11 @@ static REQUESTED_AVAIL: Condvar = Condvar::new();
 static URGENT_BLOB: Condvar = Condvar::new();
 
 /// Selects the next valid `REQUESTED` index from `requested` and reports whether
-/// it jumped ahead of an earlier queued entry (`urgent_fix=true` enforces:
-/// urgent blocking -> urgent async -> speculative non-async -> speculative async).
-fn pick_requested_index(requested: &VecDeque<Arc<Pending>>, urgent_fix: bool) -> Option<(usize, bool)> {
+/// it jumped ahead of an earlier queued entry (urgent blocking -> urgent async
+/// -> speculative non-async -> speculative async).
+fn pick_requested_index(requested: &VecDeque<Arc<Pending>>) -> Option<(usize, bool)> {
     if requested.is_empty() {
         return None;
-    }
-    if !urgent_fix {
-        let idx = requested
-            .iter()
-            .position(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED && !p.is_async_geometry())
-            .unwrap_or(0);
-        return Some((idx, false));
     }
     let mut first_urgent: Option<usize> = None;
     let mut first_non_async: Option<usize> = None;
@@ -7828,10 +7569,6 @@ fn pick_requested_index(requested: &VecDeque<Arc<Pending>>, urgent_fix: bool) ->
 /// Promotes or queues a live foreground draw/dispatch (`wait_for` / `ready_slow`)
 /// ahead of speculative `family_index` siblings and bulk background queues.
 fn start_urgent(p: &Arc<Pending>) -> bool {
-    let urgent_fix = pso_urgent_fix_enabled();
-    if !urgent_fix {
-        return start(p, REQUESTED);
-    }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
             p.urgent.store(true, Ordering::Release);
@@ -7842,7 +7579,7 @@ fn start_urgent(p: &Arc<Pending>) -> bool {
     }
     let (changed, added, preempted) = {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        let outcome = queue.push_urgent(p, true);
+        let outcome = queue.push_urgent(p);
         if outcome.0 {
             let blob = has_blob(p);
             if outcome.1 {
@@ -8111,34 +7848,26 @@ fn next_with_hydration(
 /// disk (`Pending::warmed`), ensuring cached-blob draw loads are never
 /// head-of-line blocked behind slow uncached compiles.
 fn next_urgent_blob() -> Arc<Pending> {
-    let urgent_fix = pso_urgent_fix_enabled();
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        let picked = if urgent_fix {
-            let mut first_any = None;
-            let mut urgent_hit = None;
-            for (i, p) in queue.requested.iter().enumerate() {
-                if p.queue_state.load(Ordering::Relaxed) != REQUESTED || !has_blob(p) {
-                    continue;
-                }
-                if first_any.is_none() {
-                    first_any = Some(i);
-                }
-                if p.urgent.load(Ordering::Acquire) {
-                    if first_any != Some(i) {
-                        record_urgent_preempt();
-                    }
-                    urgent_hit = Some(i);
-                    break;
-                }
+        let mut first_any = None;
+        let mut urgent_hit = None;
+        for (i, p) in queue.requested.iter().enumerate() {
+            if p.queue_state.load(Ordering::Relaxed) != REQUESTED || !has_blob(p) {
+                continue;
             }
-            urgent_hit.or(first_any)
-        } else {
-            queue
-                .requested
-                .iter()
-                .position(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED && has_blob(p))
-        };
+            if first_any.is_none() {
+                first_any = Some(i);
+            }
+            if p.urgent.load(Ordering::Acquire) {
+                if first_any != Some(i) {
+                    record_urgent_preempt();
+                }
+                urgent_hit = Some(i);
+                break;
+            }
+        }
+        let picked = urgent_hit.or(first_any);
         if let Some(pos) = picked {
             let p = queue.requested.remove(pos).unwrap();
             p.queue_state.store(MAKING, Ordering::Relaxed);
@@ -8720,10 +8449,8 @@ fn spawn_worker(pool_idx: usize, in_play: usize, total_workers: usize, preload_c
                 let _req = requested.then(RequestedCompileGuard::enter);
                 // Keep throttled driver compiler threads (`drivercomp.rs`) boosted for the
                 // full duration of an urgent live-draw compile even after `wait_for` returns.
-                let _driver_boost = (requested
-                    && pso_urgent_fix_enabled()
-                    && p.urgent.load(Ordering::Acquire))
-                .then(super::drivercomp::boost_guard);
+                let _driver_boost = (requested && p.urgent.load(Ordering::Acquire))
+                    .then(super::drivercomp::boost_guard);
                 let _compile = Compile::begin(slot, &p);
                 let _ = run_make(&p, &BUSY);
             }
@@ -8779,7 +8506,7 @@ fn spawn_urgent_blob_worker(idx: usize) {
         loop {
             let p = next_urgent_blob();
             let _req = RequestedCompileGuard::enter();
-            let _driver_boost = (pso_urgent_fix_enabled() && p.urgent.load(Ordering::Acquire))
+            let _driver_boost = p.urgent.load(Ordering::Acquire)
                 .then(super::drivercomp::boost_guard);
             let _compile = Compile::begin(slot, &p);
             let _ = run_make(&p, &BUSY);
@@ -8811,7 +8538,7 @@ fn spawn_urgent_requested_worker(idx: usize) {
         loop {
             let p = next_urgent_requested(slot);
             let _req = RequestedCompileGuard::enter();
-            let _driver_boost = (pso_urgent_fix_enabled() && p.urgent.load(Ordering::Acquire))
+            let _driver_boost = p.urgent.load(Ordering::Acquire)
                 .then(super::drivercomp::boost_guard);
             let _compile = Compile::begin(slot, &p);
             let _ = run_make(&p, &BUSY);
@@ -10571,10 +10298,6 @@ mod tests {
         assert_eq!(default_keep_used_cap(Some(16u64 << 30)), 1_500);
         assert_eq!(default_keep_used_cap(Some(20u64 << 30)), 12_288);
         assert_eq!(default_keep_used_cap(Some(32u64 << 30)), 16_384);
-        assert_eq!(parse_keep_used_cap(Some("0"), 16_384), 0);
-        assert_eq!(parse_keep_used_cap(Some("all"), 1_500), usize::MAX);
-        assert_eq!(parse_keep_used_cap(Some("auto"), 1_500), 1_500);
-        assert_eq!(parse_keep_used_cap(Some("4096"), 1_500), 4096);
 
         let floor = 2560u64 << 20;
         assert_eq!(short_of_memory_with_free(false, 0, 0, 100, 100, 3000 << 20, floor), None);
@@ -10810,15 +10533,7 @@ mod tests {
     }
 
     #[test]
-    fn pso_urgent_fix_preempts_siblings_and_preserves_fifo_and_kill_switch() {
-        assert!(parse_pso_urgent_fix(None));
-        assert!(parse_pso_urgent_fix(Some("1")));
-        assert!(parse_pso_urgent_fix(Some("on")));
-        assert!(!parse_pso_urgent_fix(Some("0")));
-        assert!(!parse_pso_urgent_fix(Some("off")));
-        assert!(!parse_pso_urgent_fix(Some("FALSE")));
-        assert!(!parse_pso_urgent_fix(Some("no")));
-
+    fn pso_urgent_fix_preempts_siblings_and_preserves_fifo() {
         // Build non-async (pixel) and async (depth-tested) PSOs.
         let non_async = |tag: &str| Arc::new(Pending::new(vec![test_shader("pixel", tag)], None));
         let sib1 = non_async("sib1");
@@ -10830,15 +10545,15 @@ mod tests {
         let mut queue = Queue::new();
         assert_eq!(queue.push(&sib1, REQUESTED), Some(true));
         assert_eq!(queue.push(&sib2, REQUESTED), Some(true));
-        assert_eq!(queue.push_urgent(&live1, true), (true, true, true));
-        assert_eq!(queue.push_urgent(&live2, true), (true, true, true));
+        assert_eq!(queue.push_urgent(&live1), (true, true, true));
+        assert_eq!(queue.push_urgent(&live2), (true, true, true));
         // Promoting an already-queued speculative sibling moves it behind existing urgent
         // items and ahead of remaining speculative siblings without duplicating entries.
-        assert_eq!(queue.push_urgent(&sib2, true), (true, false, true));
+        assert_eq!(queue.push_urgent(&sib2), (true, false, true));
         assert_eq!(queue.requested.len(), 4);
-        assert_eq!(queue.push_urgent(&sib2, true), (false, false, false));
+        assert_eq!(queue.push_urgent(&sib2), (false, false, false));
 
-        let order: Vec<_> = std::iter::from_fn(|| queue.pop_with_policy(0, true, true))
+        let order: Vec<_> = std::iter::from_fn(|| queue.pop_with_policy(0, true))
             .map(|(p, req)| {
                 assert!(req);
                 p
@@ -10855,30 +10570,17 @@ mod tests {
         let mut q2 = Queue::new();
         assert_eq!(q2.push(&bulk, QUEUED), Some(true));
         assert_eq!(q2.push(&sib3, REQUESTED), Some(true));
-        assert_eq!(q2.push_urgent(&bulk, true), (true, false, true));
-        let (first, is_req) = q2.pop_with_policy(0, false, true).unwrap();
+        assert_eq!(q2.push_urgent(&bulk), (true, false, true));
+        let (first, is_req) = q2.pop_with_policy(0, false).unwrap();
         assert!(is_req && Arc::ptr_eq(&first, &bulk));
-
-        // Kill-switch OFF (`urgent_fix=false`) preserves exact legacy FIFO order.
-        let s_old = non_async("s-old");
-        let l_old = non_async("l-old");
-        let mut q_legacy = Queue::new();
-        assert_eq!(q_legacy.push(&s_old, REQUESTED), Some(true));
-        assert_eq!(q_legacy.push_urgent(&l_old, false), (true, true, false));
-        let (first_legacy, _) = q_legacy.pop_with_policy(0, false, false).unwrap();
-        assert!(Arc::ptr_eq(&first_legacy, &s_old));
     }
 
     #[test]
     fn cold_dxcache_frame_budget_bounds_bursts_and_recovers_after_warm() {
-        // `urgent_fix=true` raises per-PSO cold wait 8 ms -> 32 ms; `urgent_fix=false` stays 8 ms.
+        // Per-PSO cold wait is 32 ms (legacy 8 ms retained solely for recovery telemetry).
         assert_eq!(
-            worker_wait_limit_for_cache_mode(false, false, false, true, false, true),
+            worker_wait_limit_for_cache_mode(false, false, false, true, false),
             Some(COLD_DXCACHE_GFX_WAIT),
-        );
-        assert_eq!(
-            worker_wait_limit_for_cache_mode(false, false, false, true, false, false),
-            Some(COLD_DXCACHE_GFX_WAIT_LEGACY),
         );
         assert_eq!(COLD_DXCACHE_GFX_WAIT, Duration::from_millis(32));
         assert_eq!(COLD_DXCACHE_GFX_WAIT_LEGACY, Duration::from_millis(8));
@@ -10905,8 +10607,8 @@ mod tests {
             Duration::from_millis(32),
         );
 
-        // Cold expiry records `cold_expired_frame` when `urgent_fix=true`, and leaves it unset
-        // when `cold_gfx_expiry=false` (kill-switch off or non-cold expiry).
+        // Cold expiry records `cold_expired_frame` when `cold_gfx_expiry=true`, and leaves it unset
+        // when `cold_gfx_expiry=false` (non-cold expiry).
         let p_new = Pending::new(vec![test_shader("pixel", "cold-recover-new")], None);
         assert!(mark_wait_expired_for(&p_new, 13346, true));
         assert_eq!(p_new.cold_expired_frame.load(Ordering::Acquire), 13346);
@@ -10917,15 +10619,14 @@ mod tests {
         assert_eq!(p_legacy.cold_expired_frame.load(Ordering::Acquire), NO_DROPPED_FRAME);
         assert!(p_legacy.timed_out.load(Ordering::Acquire));
 
-        // Recovery state machine: same-frame skip, still-cold skip, warmed recover-once, kill-switch off.
-        assert_eq!(cold_expired_recovery_action(13346, 13346, false, true), ColdExpiredAction::SkipWait);
-        assert_eq!(cold_expired_recovery_action(13346, 13347, true, true), ColdExpiredAction::SkipWait);
-        assert_eq!(cold_expired_recovery_action(13346, 13347, false, true), ColdExpiredAction::RecoverOnce);
+        // Recovery state machine: same-frame skip, still-cold skip, warmed recover-once.
+        assert_eq!(cold_expired_recovery_action(13346, 13346, false), ColdExpiredAction::SkipWait);
+        assert_eq!(cold_expired_recovery_action(13346, 13347, true), ColdExpiredAction::SkipWait);
+        assert_eq!(cold_expired_recovery_action(13346, 13347, false), ColdExpiredAction::RecoverOnce);
         assert_eq!(
-            cold_expired_recovery_action(NO_DROPPED_FRAME, 13347, false, true),
+            cold_expired_recovery_action(NO_DROPPED_FRAME, 13347, false),
             ColdExpiredAction::RegularWait,
         );
-        assert_eq!(cold_expired_recovery_action(13346, 13347, false, false), ColdExpiredAction::RegularWait);
     }
 
     #[test]
@@ -11138,25 +10839,6 @@ mod tests {
         assert!(!should_evict_while_commit_paused(false, &mut was, &mut last, t0 + Duration::from_secs(61)));
         // Fresh rising edge fires immediately even within 30 s.
         assert!(should_evict_while_commit_paused(true, &mut was, &mut last, t0 + Duration::from_secs(62)));
-    }
-
-    #[test]
-    fn keep_compute_switch_parsing_and_fallback() {
-        use std::ffi::OsStr;
-        let parse = |v: Option<&str>| parse_keep_compute(v.map(OsStr::new));
-        for all in [None, Some(""), Some("  "), Some("all"), Some(" ALL "), Some("0"), Some("1"), Some("bogus")] {
-            assert_eq!(parse(all), KeepCompute::All);
-        }
-        for disp in ["dispatched", "DISPATCHED", " dispatched ", "Dispatched\r"] {
-            assert_eq!(parse(Some(disp)), KeepCompute::Dispatched);
-        }
-        let empty = HashSet::new();
-        let hist = HashSet::from(["aa11".to_owned()]);
-        assert!(keep_compute_for(KeepCompute::All, true, &hist, "unseen"));
-        assert!(keep_compute_for(KeepCompute::Dispatched, true, &empty, "unseen"));
-        assert!(keep_compute_for(KeepCompute::Dispatched, false, &hist, "unseen"));
-        assert!(keep_compute_for(KeepCompute::Dispatched, true, &hist, "aa11"));
-        assert!(!keep_compute_for(KeepCompute::Dispatched, true, &hist, "unseen"));
     }
 
     #[test]
@@ -11522,41 +11204,27 @@ mod tests {
     fn cap_used_keys_preserves_recency_tail_and_handles_edge_cases() {
         let listed = "\u{feff}ffff\r\n\r\n0001\r\n0002\r\naaaa\r\nbbbb\r\n";
         // Recency mode keeps the most-recently-appended unique keys (tail order).
-        let (kept, total, dropped) = cap_used_keys(listed, 2, true);
+        let (kept, total, dropped) = cap_used_keys(listed, 2);
         assert_eq!(total, 5);
         assert_eq!(dropped, 3);
         assert_eq!(kept, HashSet::from(["aaaa".to_owned(), "bbbb".to_owned()]));
 
         // Duplicate re-appended at tail counts as most recent and is deduplicated.
         let duped = "0001\n0002\n0003\n0001\n";
-        let (kept, total, dropped) = cap_used_keys(duped, 2, true);
+        let (kept, total, dropped) = cap_used_keys(duped, 2);
         assert_eq!(total, 3);
         assert_eq!(dropped, 1);
         assert_eq!(kept, HashSet::from(["0001".to_owned(), "0003".to_owned()]));
 
-        // Legacy mode (LARP_PIPE_HITCH_FIX=0) keeps alphabetical prefix.
-        let (legacy, total, dropped) = cap_used_keys(listed, 2, false);
-        assert_eq!(total, 5);
-        assert_eq!(dropped, 3);
-        assert_eq!(legacy, HashSet::from(["0001".to_owned(), "0002".to_owned()]));
-
         // Cap 0 returns empty set; cap >= total keeps everything.
-        assert_eq!(cap_used_keys(listed, 0, true), (HashSet::new(), 5, 5));
-        let (all, total, dropped) = cap_used_keys(listed, 10, true);
+        assert_eq!(cap_used_keys(listed, 0), (HashSet::new(), 5, 5));
+        let (all, total, dropped) = cap_used_keys(listed, 10);
         assert_eq!(all.len(), 5);
         assert_eq!((total, dropped), (5, 0));
     }
 
     #[test]
-    fn pipe_hitch_fix_kill_switch_and_wait_active_guard() {
-        assert!(parse_pipe_hitch_fix(None));
-        assert!(parse_pipe_hitch_fix(Some("1")));
-        assert!(parse_pipe_hitch_fix(Some("")));
-        assert!(parse_pipe_hitch_fix(Some("true")));
-        for off in ["0", "off", "OFF", "false", "no", " 0 "] {
-            assert!(!parse_pipe_hitch_fix(Some(off)), "{off:?}");
-        }
-
+    fn wait_active_guard_tracks_in_wait_and_foreground_boost() {
         let before = is_wait_active();
         assert!(!before || IN_WAIT.load(Ordering::Acquire) > 0 || FOREGROUND_BOOST_ACTIVE.load(Ordering::Acquire) > 0);
         let guard = ForegroundBoostGuard::enter();
@@ -11633,43 +11301,39 @@ mod tests {
         // `cull`, `lasting`, `wait_all_graphics`, early world, no budget, expired window,
         // and fullscreen/no-dsv PSOs must stay strictly synchronous.
         assert_eq!(
-            classify_warm_unseen_gfx(true, false, false, 500, true, true, true, true, true),
+            classify_warm_unseen_gfx(true, false, false, 500, true, true, true, true),
             WarmUnseenAction::SyncWait
         );
         assert_eq!(
-            classify_warm_unseen_gfx(false, true, false, 500, true, true, true, true, true),
+            classify_warm_unseen_gfx(false, true, false, 500, true, true, true, true),
             WarmUnseenAction::SyncWait
         );
         assert_eq!(
-            classify_warm_unseen_gfx(false, false, true, 500, true, true, true, true, true),
+            classify_warm_unseen_gfx(false, false, true, 500, true, true, true, true),
             WarmUnseenAction::SyncWait
         );
         assert_eq!(
-            classify_warm_unseen_gfx(false, false, false, 179, true, true, true, true, true),
+            classify_warm_unseen_gfx(false, false, false, 179, true, true, true, true),
             WarmUnseenAction::SyncWait
         );
         assert_eq!(
-            classify_warm_unseen_gfx(false, false, false, 500, false, true, true, true, true),
+            classify_warm_unseen_gfx(false, false, false, 500, false, true, true, true),
             WarmUnseenAction::SyncWait
         );
         assert_eq!(
-            classify_warm_unseen_gfx(false, false, false, 500, true, false, true, true, false),
+            classify_warm_unseen_gfx(false, false, false, 500, true, false, true, false),
             WarmUnseenAction::SyncWait
         );
         assert_eq!(
-            classify_warm_unseen_gfx(false, false, false, 500, true, false, false, true, true),
+            classify_warm_unseen_gfx(false, false, false, 500, true, false, false, true),
             WarmUnseenAction::SyncWait
         );
         assert_eq!(
-            classify_warm_unseen_gfx(false, false, false, 500, true, false, true, false, true),
-            WarmUnseenAction::SyncWait
-        );
-        assert_eq!(
-            classify_warm_unseen_gfx(false, false, false, 500, true, true, false, true, true),
+            classify_warm_unseen_gfx(false, false, false, 500, true, true, false, true),
             WarmUnseenAction::AsyncGeometry
         );
         assert_eq!(
-            classify_warm_unseen_gfx(false, false, false, 500, true, false, true, true, true),
+            classify_warm_unseen_gfx(false, false, false, 500, true, false, true, true),
             WarmUnseenAction::BoundedDepthNoWrite
         );
     }
@@ -11783,7 +11447,7 @@ mod tests {
         assert_eq!(q.push(&p1, QUEUED), Some(true));
         assert_eq!(q.push(&p2, QUEUED), Some(true));
 
-        let (popped, req) = q.pop_with_policy(2, true, true).expect("worker 2 pops p1");
+        let (popped, req) = q.pop_with_policy(2, true).expect("worker 2 pops p1");
         assert!(!req);
         assert!(Arc::ptr_eq(&popped, &p1));
         assert_eq!(q.bg_workers.len(), 1);
@@ -11793,7 +11457,7 @@ mod tests {
         q.done(2);
         assert_eq!(q.bg_workers.len(), 0);
         assert!(bg_admitted(crate::commit_pressure::CommitPressure::Critical, q.bg_workers.len(), 3));
-        let (popped2, req2) = q.pop_with_policy(0, true, true).expect("worker 0 pops p2");
+        let (popped2, req2) = q.pop_with_policy(0, true).expect("worker 0 pops p2");
         assert!(!req2);
         assert!(Arc::ptr_eq(&popped2, &p2));
     }
@@ -11845,20 +11509,20 @@ mod tests {
         assert_eq!(q.push(&p3, REQUESTED), Some(true));
 
         // Worker 0 takes REQUESTED (not a bg slot): done() must not spuriously signal.
-        let (r0, is_req) = q.pop_with_policy(0, true, true).expect("worker 0 pops REQUESTED");
+        let (r0, is_req) = q.pop_with_policy(0, true).expect("worker 0 pops REQUESTED");
         assert!(is_req);
         assert!(Arc::ptr_eq(&r0, &p3));
         assert!(!q.done(0));
 
         // Worker 5 takes a QUEUED bg item while p2 remains queued: done(5) MUST signal
         // so sleeping in-play workers wake up if worker 5 parks post-HOLD.
-        let (b1, is_req1) = q.pop_with_policy(5, true, true).expect("worker 5 pops p1");
+        let (b1, is_req1) = q.pop_with_policy(5, true).expect("worker 5 pops p1");
         assert!(!is_req1);
         assert!(Arc::ptr_eq(&b1, &p1));
         assert!(q.done(5));
 
         // Worker 0 pops the last queued item p2: queue is now empty, so done(0) returns false.
-        let (b2, is_req2) = q.pop_with_policy(0, true, true).expect("worker 0 pops p2");
+        let (b2, is_req2) = q.pop_with_policy(0, true).expect("worker 0 pops p2");
         assert!(!is_req2);
         assert!(Arc::ptr_eq(&b2, &p2));
         assert!(!q.done(0));
@@ -12093,7 +11757,7 @@ mod tests {
         // `cap_used_keys_with_filter` integrates `LARP_RECENT_RUNS` while preserving recency tail.
         let listed = "aaaa\nbbbb\ncccc\ndddd\neeee\n";
         let allowed: HashSet<String> = ["aaaa", "cccc", "eeee"].into_iter().map(str::to_owned).collect();
-        let (kept, total, dropped) = cap_used_keys_with_filter(listed, 2, true, Some(&allowed));
+        let (kept, total, dropped) = cap_used_keys_with_filter(listed, 2, Some(&allowed));
         assert_eq!(total, 3);
         assert_eq!(dropped, 1);
         assert_eq!(kept, HashSet::from(["cccc".to_owned(), "eeee".to_owned()]));

@@ -845,13 +845,10 @@ pub(crate) const fn should_pin_contiguous_heap(adapter_vram_bytes: u64) -> bool 
 /// Marker file storing PCIe crawl auto-demotion state for the active GPU/driver/OS.
 const CRAWL_MARKER_FILE: &str = "pcie-crawl-copies.txt";
 /// Sustained GPU frame duration (ms) indicating pathological PCIe `GPU_UPLOAD` reads.
-#[allow(dead_code)] // Consumed by `note_gpu_frame_ms` (Wave 8.12B hook: `reflex.rs:1247`).
 const CRAWL_GPU_MS: f64 = 250.0;
 /// Upper duration cap (ms) guarding against TDR hangs / driver resets.
-#[allow(dead_code)] // Consumed by `note_gpu_frame_ms` (Wave 8.12B hook: `reflex.rs:1247`).
 const CRAWL_TDR_GUARD_MS: f64 = 10_000.0;
 /// Consecutive in-world frames required before persisting a crawl marker.
-#[allow(dead_code)] // Consumed by `note_gpu_frame_ms` (Wave 8.12B hook: `reflex.rs:1247`).
 const CRAWL_SUSTAINED_FRAMES: u32 = 8;
 
 /// Persisted state in [`CRAWL_MARKER_FILE`] (`09-darner b7473f47` concept).
@@ -864,7 +861,6 @@ enum CrawlNote {
 }
 
 impl CrawlNote {
-    #[allow(dead_code)] // Consumed by `note_gpu_frame_ms` (Wave 8.12B hook: `reflex.rs:1247`).
     const fn word(self) -> &'static str {
         match self {
             Self::Copies => "copies",
@@ -884,12 +880,10 @@ impl CrawlNote {
         }
     }
 
-    #[allow(dead_code)] // Consumed by `note_gpu_frame_ms` (Wave 8.12B hook: `reflex.rs:1247`).
     fn format_marker(self, pc_key: &str) -> String {
         format!("{}: {pc_key}\n", self.word())
     }
 
-    #[allow(dead_code)] // Consumed by `note_gpu_frame_ms` (Wave 8.12B hook: `reflex.rs:1247`).
     const fn next_after_crawl(
         demoted_by_note: bool,
         direct_upload_active: bool,
@@ -907,14 +901,12 @@ impl CrawlNote {
 
 /// Sustained-frame PCIe crawl state machine rejecting transient spikes,
 /// non-world frames, precompile, bench runs, and TDR hangs (`> 10_000 ms`).
-#[allow(dead_code)] // Consumed by `note_gpu_frame_ms` (Wave 8.12B hook: `reflex.rs:1247`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct CrawlDetector {
     streak: u32,
     triggered: bool,
 }
 
-#[allow(dead_code)] // Consumed by `note_gpu_frame_ms` (Wave 8.12B hook: `reflex.rs:1247`).
 impl CrawlDetector {
     const fn new() -> Self {
         Self { streak: 0, triggered: false }
@@ -966,7 +958,6 @@ fn read_crawl_note(path: &std::path::Path, pc_key: &str) -> Option<CrawlNote> {
     CrawlNote::parse(&text, pc_key)
 }
 
-#[allow(dead_code)] // Consumed by `note_gpu_frame_ms` (Wave 8.12B hook: `reflex.rs:1247`).
 fn write_crawl_note(
     path: &std::path::Path,
     note: CrawlNote,
@@ -1050,7 +1041,6 @@ fn query_crawl_pc_key(host: &crate::host::Host) -> String {
     format_crawl_pc_key(&name, &driver, windows_os_build())
 }
 
-#[allow(dead_code)] // Consumed by `note_gpu_frame_ms` (Wave 8.12B hook: `reflex.rs:1247`).
 fn is_bench_env() -> bool {
     static BENCH: OnceLock<bool> = OnceLock::new();
     *BENCH.get_or_init(|| {
@@ -1064,7 +1054,6 @@ static CRAWL_PC_KEY: OnceLock<String> = OnceLock::new();
 static CRAWL_DEMOTED: AtomicBool = AtomicBool::new(false);
 static CRAWL_DIRECT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CRAWL_ENV_OVERRIDE: AtomicBool = AtomicBool::new(false);
-#[allow(dead_code)] // Consumed by `note_gpu_frame_ms` (Wave 8.12B hook: `reflex.rs:1247`).
 static CRAWL_DETECTOR: Mutex<CrawlDetector> = Mutex::new(CrawlDetector::new());
 
 /// Records one completed GPU frame duration (in milliseconds) for sustained
@@ -1072,11 +1061,8 @@ static CRAWL_DETECTOR: Mutex<CrawlDetector> = Mutex::new(CrawlDetector::new());
 ///
 /// Guards against loading/menus (`!in_world`), precompile (`world_drawn_for().is_none()`),
 /// `LARP_BENCH` runs, explicit `LARP_CONTIGUOUS_GFX_HEAP` overrides, and TDR spikes
-/// (`> 10_000 ms`).
-///
-/// Wave 8.12B hook: invoke from `crates/larp-gpu/src/reflex.rs:1247` right beside
-/// `present_pacer::note_hw_gpu_us` with `crate::hdr::world_drawn_for().is_some()`.
-#[allow(dead_code)]
+/// (`> 10_000 ms`). Invoked from `crates/larp-gpu/src/reflex.rs::observe_cpu_bound_from_latency`
+/// right beside `present_pacer::note_hw_gpu_us` with `crate::hdr::world_drawn_for().is_some()`.
 pub(crate) fn note_gpu_frame_ms(gpu_ms: f64, in_world: bool) {
     if CRAWL_ENV_OVERRIDE.load(Relaxed) {
         return;

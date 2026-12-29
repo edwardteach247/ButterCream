@@ -11,6 +11,8 @@
 //! - [`taa2_entity_mask`]: clean-room retail `1.0.2.1` `#32(2)` scaled TAA2 EntityMask
 //! - [`series_s_heap`]: `46-ravana c29bb994` (`GPL-3.0-or-later`)
 //! - [`frame_number`]: clean-room `44-lumegx PR #320` (`72e1d6a`)
+//! - [`nitrous_horn`]: `109-jf 3dc1924` (`GPL-3.0-or-later`, nitrous & KERS horn split)
+//! - [`low_rt_corners`]: `20-tequila f98d88b1` (`GPL-3.0-or-later`, via `Ememas07/tequila ff6eb5b0`)
 
 /// `NS3-8.2 #6a` (`20-tequila 8b057b40`, `GPL-3.0-or-later`): when ray tracing is
 /// off, skip the per-frame ray-scene preparation task (`+0x16EF290`) by taking
@@ -149,6 +151,108 @@ pub mod frame_number {
     pub const DITHER_PERIOD: u32 = 576;
 }
 
+/// `NS3-8.13D` (`109-jf 3dc1924`, `GPL-3.0-or-later`): player horn handler
+/// query asking whether the horn is already sounding before triggering boost
+/// (nitrous or KERS). Redirecting this single `call rel32` lets the horn key
+/// answer `true` (honk only), the nitrous key answer `false` (boost), and a
+/// physical controller keep the title's own answer.
+pub mod nitrous_horn {
+    /// Inside player horn handler: `call ENTITY_FLAG_RVA`.
+    pub const HORN_HANDLER_ASKS_RVA: usize = 0x0382_2418;
+    /// `e8 83 41 b9 01` -> `0x053B_65A0`.
+    pub const HORN_HANDLER_ASKS_ORIG: [u8; 5] = [0xE8, 0x83, 0x41, 0xB9, 0x01];
+    /// `EntityFlag(entity: *const u8, flag: u32) -> u32`.
+    pub const ENTITY_FLAG_RVA: usize = 0x053B_65A0;
+    pub const ENTITY_FLAG_ENTRY: [u8; 8] = [0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x85, 0xC9];
+    /// Flag id queried for "horn is sounding already".
+    pub const HORN_SOUNDS_FLAG: u32 = 0x12;
+
+    /// `_HAS_NITROUS`'s work call sites and helpers (`TANKS_PART` covers both nitrous `+0xa8` and KERS `+0xb4`).
+    pub const HAS_NITROUS_CALL_RVA: usize = 0x04A8_819E;
+    pub const HAS_NITROUS_CALL_ORIG: [u8; 5] = [0xE8, 0x2D, 0x13, 0x02, 0x00];
+    pub const HAS_NITROUS_WORK_RVA: usize = 0x04AA_94D0;
+    pub const HAS_NITROUS_ENTITY_CALL_RVA: usize = 0x04AA_94EF;
+    pub const HAS_NITROUS_ENTITY_CALL_ORIG: [u8; 5] = [0xE8, 0x5C, 0xBB, 0x28, 0xFC];
+    pub const ENTITY_OF_RVA: usize = 0x00D3_5050;
+    pub const HAS_NITROUS_PART_CALL_RVA: usize = 0x04AA_94FF;
+    pub const HAS_NITROUS_PART_CALL_ORIG: [u8; 5] = [0xE8, 0x9C, 0xDD, 0x5A, 0x00];
+    pub const TANKS_PART_RVA: usize = 0x0505_72A0;
+    /// Offsets inside the tanks part for nitrous (`+0xa8`) and KERS (`+0xb4`) full capacities.
+    pub const TANK_CAPACITY_OFFSETS: [usize; 2] = [0xA8, 0xB4];
+}
+
+/// `NS3-8.2 #6b` (`20-tequila f98d88b1`, `GPL-3.0-or-later`, adapted from
+/// `Ememas07/tequila ff6eb5b0`): raise Low-RT (`level == 0`) moving-object
+/// corner capacity from `0x10_0000` (1M) to `0x30_0000` (3M, `+40 MiB` VRAM
+/// across the 12 B + 2x4 B corner buffers) on `>= 10 GiB` GPUs when RT is on,
+/// preventing cars from dropping out of puddle reflections under busy traffic.
+///
+/// Patched at the `LOW_IMM_RVA` immediate inside `SETUP_FN_RVA` (strictly
+/// disjoint from `rt_bvh_heap`'s `0x0325_E79D` / `0x0325_E7DA` sites and from
+/// `p78_parallel`'s `LOCK_ITEMS` wrapper around `TAKE_CORNERS_RVA`).
+pub mod low_rt_corners {
+    /// `RtSetQualityTierBudgets(level)` entry (same retail function as `rt_bvh_heap`).
+    pub const SETUP_FN_RVA: usize = 0x0325_E740;
+    /// Single call site to `SETUP_FN_RVA`: `call 0x0325_E740`.
+    pub const SETUP_CALL_RVA: usize = 0x00BF_B0D8;
+    pub const SETUP_CALL_ORIG: [u8; 5] = [0xE8, 0x63, 0x36, 0x66, 0x02];
+
+    /// `.bss` `u32` frame cap for moving-object corners and running per-frame count.
+    pub const CORNERS_ROOM_RVA: usize = 0x0842_07DC;
+    pub const CORNERS_TAKEN_RVA: usize = 0x0840_D90C;
+    /// `TAKE_CORNERS(corners, geometries) -> bool` (wrapped by `p78_parallel` `LOCK_ITEMS`).
+    pub const TAKE_CORNERS_RVA: usize = 0x0007_51C0;
+    pub const TAKE_CORNERS_ORIG: [u8; 22] = [
+        0x03, 0x0D, 0x46, 0x87, 0x39, 0x08, // add ecx, [CORNERS_TAKEN_RVA]
+        0x8B, 0x05, 0x10, 0xB6, 0x3A, 0x08, // mov eax, [CORNERS_ROOM_RVA]
+        0x39, 0xC1, // cmp ecx, eax
+        0x76, 0x08, // jbe +8
+        0x89, 0x05, 0x36, 0x87, 0x39, 0x08, // mov [CORNERS_TAKEN_RVA], eax
+    ];
+
+    /// Retail Low-RT (`level 0`) and Medium/High-RT (`level 1|2`) corner caps.
+    pub const LOW_CORNERS: u32 = 0x10_0000;
+    pub const MEDIUM_CORNERS: u32 = 0x30_0000;
+    /// Bytes per moving-object corner across the two buffers allocated after `SETUP`.
+    pub const CORNER_BYTES_PER_ENTRY: u64 = 12 + 4 + 4;
+    /// Minimum dedicated VRAM required to enable the `+40 MiB` Low-RT corner lift.
+    pub const MIN_VRAM_BYTES: u64 = 10 << 30;
+
+    /// Inside `SETUP_FN_RVA`: `mov dword ptr [CORNERS_ROOM_RVA], 0x10_0000` -> `0x30_0000`.
+    pub const LOW_IMM_RVA: usize = 0x0325_E759;
+    pub const LOW_IMM_ORIG: [u8; 10] = [0xC7, 0x05, 0x79, 0x20, 0x1C, 0x05, 0x00, 0x00, 0x10, 0x00];
+    pub const LOW_IMM_PATCH: [u8; 10] = [0xC7, 0x05, 0x79, 0x20, 0x1C, 0x05, 0x00, 0x00, 0x30, 0x00];
+
+    /// Inside `SETUP_FN_RVA`: Medium/High `mov dword ptr [CORNERS_ROOM_RVA], 0x30_0000`.
+    pub const MEDIUM_IMM_RVA: usize = 0x0325_E7D0;
+    pub const MEDIUM_IMM_ORIG: [u8; 10] =
+        [0xC7, 0x05, 0x02, 0x20, 0x1C, 0x05, 0x00, 0x00, 0x30, 0x00];
+
+    /// Buffer allocations consuming `CORNERS_ROOM_RVA` immediately after `SETUP_CALL_RVA`.
+    pub const ALLOC_BUF0_RVA: usize = 0x00BF_B18E;
+    pub const ALLOC_BUF0_ORIG: [u8; 6] = [0x8B, 0x15, 0x48, 0x56, 0x82, 0x07];
+    pub const ALLOC_BUF1_RVA: usize = 0x00BF_B1FC;
+    pub const ALLOC_BUF1_ORIG: [u8; 6] = [0x8B, 0x1D, 0xDA, 0x55, 0x82, 0x07];
+
+    /// Counter load/store sites updating `CORNERS_TAKEN_RVA`.
+    pub const COUNT_LOAD_RVA: usize = 0x04EE_032A;
+    pub const COUNT_LOAD_ORIG: [u8; 6] = [0x8B, 0x3D, 0xDC, 0xD5, 0x52, 0x03];
+    pub const COUNT_STORE_RVA: usize = 0x04EE_03B0;
+    pub const COUNT_STORE_ORIG: [u8; 9] = [0x03, 0x7E, 0x1C, 0x89, 0x3D, 0x53, 0xD5, 0x52, 0x03];
+
+    /// Complete fail-closed retail `1.0.2.1` byte-verification set checked before patching.
+    pub const VERIFY_SITES: &[(usize, &[u8])] = &[
+        (SETUP_CALL_RVA, &SETUP_CALL_ORIG),
+        (LOW_IMM_RVA, &LOW_IMM_ORIG),
+        (MEDIUM_IMM_RVA, &MEDIUM_IMM_ORIG),
+        (ALLOC_BUF0_RVA, &ALLOC_BUF0_ORIG),
+        (ALLOC_BUF1_RVA, &ALLOC_BUF1_ORIG),
+        (TAKE_CORNERS_RVA, &TAKE_CORNERS_ORIG),
+        (COUNT_LOAD_RVA, &COUNT_LOAD_ORIG),
+        (COUNT_STORE_RVA, &COUNT_STORE_ORIG),
+    ];
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,5 +350,142 @@ mod tests {
         );
         assert_eq!(frame_number::FN_RVA + frame_number::FN_ENTRY.len(), frame_number::FN_CMP_TAA_RVA);
         assert_eq!(frame_number::DITHER_PERIOD, 9 * 64);
+    }
+
+    #[test]
+    fn nitrous_horn_call_targets_match_retail() {
+        let ask_disp = nitrous_horn::HORN_HANDLER_ASKS_ORIG[1..5]
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            decode_rip_target(nitrous_horn::HORN_HANDLER_ASKS_RVA, 5, ask_disp),
+            nitrous_horn::ENTITY_FLAG_RVA
+        );
+        let work_disp = nitrous_horn::HAS_NITROUS_CALL_ORIG[1..5]
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            decode_rip_target(nitrous_horn::HAS_NITROUS_CALL_RVA, 5, work_disp),
+            nitrous_horn::HAS_NITROUS_WORK_RVA
+        );
+        let ent_disp = nitrous_horn::HAS_NITROUS_ENTITY_CALL_ORIG[1..5]
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            decode_rip_target(nitrous_horn::HAS_NITROUS_ENTITY_CALL_RVA, 5, ent_disp),
+            nitrous_horn::ENTITY_OF_RVA
+        );
+        let part_disp = nitrous_horn::HAS_NITROUS_PART_CALL_ORIG[1..5]
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            decode_rip_target(nitrous_horn::HAS_NITROUS_PART_CALL_RVA, 5, part_disp),
+            nitrous_horn::TANKS_PART_RVA
+        );
+        assert_eq!(nitrous_horn::HAS_NITROUS_WORK_RVA + 0x1F, nitrous_horn::HAS_NITROUS_ENTITY_CALL_RVA);
+        assert_eq!(nitrous_horn::HAS_NITROUS_WORK_RVA + 0x2F, nitrous_horn::HAS_NITROUS_PART_CALL_RVA);
+    }
+
+    #[test]
+    fn low_rt_corners_rip_targets_and_patch_match_retail() {
+        let call_disp = low_rt_corners::SETUP_CALL_ORIG[1..5].try_into().unwrap();
+        assert_eq!(
+            decode_rip_target(low_rt_corners::SETUP_CALL_RVA, 5, call_disp),
+            low_rt_corners::SETUP_FN_RVA
+        );
+
+        let low_disp = low_rt_corners::LOW_IMM_ORIG[2..6].try_into().unwrap();
+        assert_eq!(
+            decode_rip_target(low_rt_corners::LOW_IMM_RVA, 10, low_disp),
+            low_rt_corners::CORNERS_ROOM_RVA
+        );
+        assert_eq!(&low_rt_corners::LOW_IMM_ORIG[..6], &low_rt_corners::LOW_IMM_PATCH[..6]);
+        assert_eq!(
+            u32::from_le_bytes(low_rt_corners::LOW_IMM_ORIG[6..10].try_into().unwrap()),
+            low_rt_corners::LOW_CORNERS
+        );
+        assert_eq!(
+            u32::from_le_bytes(low_rt_corners::LOW_IMM_PATCH[6..10].try_into().unwrap()),
+            low_rt_corners::MEDIUM_CORNERS
+        );
+
+        let med_disp = low_rt_corners::MEDIUM_IMM_ORIG[2..6].try_into().unwrap();
+        assert_eq!(
+            decode_rip_target(low_rt_corners::MEDIUM_IMM_RVA, 10, med_disp),
+            low_rt_corners::CORNERS_ROOM_RVA
+        );
+        assert_eq!(
+            u32::from_le_bytes(low_rt_corners::MEDIUM_IMM_ORIG[6..10].try_into().unwrap()),
+            low_rt_corners::MEDIUM_CORNERS
+        );
+
+        // Disjoint from `larp-loader::rt_bvh_heap` (`0x0325_E79D` Tier 3 and `0x0325_E7DA` Tier 1/2).
+        assert!(low_rt_corners::LOW_IMM_RVA + low_rt_corners::LOW_IMM_ORIG.len() <= 0x0325_E79D);
+        assert!(low_rt_corners::MEDIUM_IMM_RVA + low_rt_corners::MEDIUM_IMM_ORIG.len() <= 0x0325_E7DA);
+
+        for (rva, bytes) in [
+            (low_rt_corners::ALLOC_BUF0_RVA, &low_rt_corners::ALLOC_BUF0_ORIG),
+            (low_rt_corners::ALLOC_BUF1_RVA, &low_rt_corners::ALLOC_BUF1_ORIG),
+        ] {
+            assert_eq!(
+                decode_rip_target(rva, 6, bytes[2..6].try_into().unwrap()),
+                low_rt_corners::CORNERS_ROOM_RVA
+            );
+        }
+
+        assert_eq!(
+            decode_rip_target(
+                low_rt_corners::TAKE_CORNERS_RVA,
+                6,
+                low_rt_corners::TAKE_CORNERS_ORIG[2..6].try_into().unwrap()
+            ),
+            low_rt_corners::CORNERS_TAKEN_RVA
+        );
+        assert_eq!(
+            decode_rip_target(
+                low_rt_corners::TAKE_CORNERS_RVA + 6,
+                6,
+                low_rt_corners::TAKE_CORNERS_ORIG[8..12].try_into().unwrap()
+            ),
+            low_rt_corners::CORNERS_ROOM_RVA
+        );
+        assert_eq!(
+            decode_rip_target(
+                low_rt_corners::TAKE_CORNERS_RVA + 16,
+                6,
+                low_rt_corners::TAKE_CORNERS_ORIG[18..22].try_into().unwrap()
+            ),
+            low_rt_corners::CORNERS_TAKEN_RVA
+        );
+
+        assert_eq!(
+            decode_rip_target(
+                low_rt_corners::COUNT_LOAD_RVA,
+                6,
+                low_rt_corners::COUNT_LOAD_ORIG[2..6].try_into().unwrap()
+            ),
+            low_rt_corners::CORNERS_TAKEN_RVA
+        );
+        assert_eq!(
+            decode_rip_target(
+                low_rt_corners::COUNT_STORE_RVA + 3,
+                6,
+                low_rt_corners::COUNT_STORE_ORIG[5..9].try_into().unwrap()
+            ),
+            low_rt_corners::CORNERS_TAKEN_RVA
+        );
+
+        assert_eq!(
+            u64::from(low_rt_corners::MEDIUM_CORNERS - low_rt_corners::LOW_CORNERS)
+                * low_rt_corners::CORNER_BYTES_PER_ENTRY,
+            40 << 20
+        );
+        assert_eq!(low_rt_corners::MIN_VRAM_BYTES, 10 << 30);
+        assert_eq!(low_rt_corners::VERIFY_SITES.len(), 8);
+        assert!(
+            low_rt_corners::VERIFY_SITES
+                .iter()
+                .any(|&(rva, _)| rva == low_rt_corners::TAKE_CORNERS_RVA)
+        );
     }
 }
