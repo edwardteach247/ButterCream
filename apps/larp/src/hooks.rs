@@ -3200,6 +3200,25 @@ fn select_native_fallback(recomp: usize, orig: usize) -> (usize, bool) {
     }
 }
 
+/// Bitmask of flush entry points currently hooked by `grc_flush` relays
+/// (`bit 0 = draw_bindings / Alt`, `bit 1 = compute_wide / Gfx`, `bit 2 = compute_narrow / Cmp`).
+pub fn flush_relays_hooked_mask() -> u8 {
+    if flush_relay_mode() == FlushRelayMode::Off {
+        return 0;
+    }
+    let mut mask = 0u8;
+    if ORIG_FLUSH_DRAW_BINDINGS.load(Ordering::Acquire) != 0 {
+        mask |= 1 << 0;
+    }
+    if ORIG_FLUSH_COMPUTE_WIDE.load(Ordering::Acquire) != 0 {
+        mask |= 1 << 1;
+    }
+    if ORIG_FLUSH_COMPUTE_NARROW.load(Ordering::Acquire) != 0 {
+        mask |= 1 << 2;
+    }
+    mask
+}
+
 /// Registers `larp-recomp::render` surgical Rust fallbacks for the 3 flush
 /// entry points (`draw_bindings`, `compute_wide`, `compute_narrow`) when
 /// `FlushRelayMode::Native` installed relays before `larp_recomp::apply_asked`.

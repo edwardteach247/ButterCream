@@ -985,6 +985,7 @@ pub fn run(
                 execute_indirect_gfx_va: dl.execute_indirect_gfx_va,
                 execute_indirect_gfx_buf: dl.execute_indirect_gfx_buf,
             });
+            larp_recomp::render::set_flush_relays_mask(crate::hooks::flush_relays_hooked_mask());
             let recomp_applied = larp_recomp::apply_asked(
                 image.base(),
                 image.info().size_of_image as usize,

@@ -887,6 +887,25 @@ static DIRECT_GFX_UAV: AtomicUsize = AtomicUsize::new(0);
 static DIRECT_EXEC_INDIRECT: AtomicUsize = AtomicUsize::new(0);
 static DIRECT_EXEC_INDIRECT_GFX_VA: AtomicUsize = AtomicUsize::new(0);
 static DIRECT_EXEC_INDIRECT_GFX_BUF: AtomicUsize = AtomicUsize::new(0);
+static FLUSH_RELAYS_MASK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Records which flush entry points `grc_flush` already hooked with relays
+/// (`bit 0 = draw_bindings / Alt`, `bit 1 = compute_wide / Gfx`, `bit 2 = compute_narrow / Cmp`)
+/// so `apply` logs an informational relay-chained message instead of a misleading
+/// prologue-differs warning (`GH #89` / `BNT-059`).
+pub fn set_flush_relays_mask(mask: u8) {
+    FLUSH_RELAYS_MASK.store(mask, Release);
+}
+
+#[inline]
+const fn flush_relay_bit(offset: usize) -> u8 {
+    match offset {
+        BIND_GFX_TABLES_ALT_RVA => 1 << 0,
+        BIND_GFX_TABLES_RVA => 1 << 1,
+        BIND_CMP_TABLES_RVA => 1 << 2,
+        _ => 0,
+    }
+}
 
 /// Registers `larp-gpu::list` direct entry points. Must be called before title threads spawn.
 pub fn set_direct_list_hooks(hooks: DirectListHooks) {
@@ -3524,8 +3543,17 @@ pub(crate) unsafe fn apply(
         },
     ];
 
+    let flush_relays_mask = FLUSH_RELAYS_MASK.load(std::sync::atomic::Ordering::Acquire);
     let mut replaced = 0usize;
     for t in &targets {
+        if flush_relay_bit(t.offset) & flush_relays_mask != 0 {
+            tracing::info!(
+                func = t.name,
+                offset = format_args!("{:#x}", t.offset),
+                "surgical recomp [render]: already hooked by grc_flush relay; direct detour skipped (fallback chained behind relay)"
+            );
+            continue;
+        }
         let status = unsafe { super::install_detour(base, size, pool, t) };
         match status {
             RecompStatus::Done => {
@@ -4857,5 +4885,14 @@ mod tests {
         assert_eq!(desc_dst_2[0], 0x0010_0000_0000_2400u64);
         assert_eq!(desc_dst_2[1], 0x0002_403c_0000_0003u64);
         reset_cb_state();
+    }
+
+    #[test]
+    fn flush_relay_bit_matches_exact_entry_points() {
+        assert_eq!(flush_relay_bit(BIND_GFX_TABLES_ALT_RVA), 1 << 0);
+        assert_eq!(flush_relay_bit(BIND_GFX_TABLES_RVA), 1 << 1);
+        assert_eq!(flush_relay_bit(BIND_CMP_TABLES_RVA), 1 << 2);
+        assert_eq!(flush_relay_bit(CLEAR_BOUND_SLOTS_RVA), 0);
+        assert_eq!(flush_relay_bit(INDIRECT_DRAW_DISPATCH_RVA), 0);
     }
 }
