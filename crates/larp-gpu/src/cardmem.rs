@@ -2325,17 +2325,19 @@ struct WddmSpillAction {
 struct WddmSpillGuard {
     over_streak: u32,
     cooldown: u32,
+    trim_streak: u32,
     warned: bool,
 }
 
 impl WddmSpillGuard {
     const fn new() -> Self {
-        Self { over_streak: 0, cooldown: 0, warned: false }
+        Self { over_streak: 0, cooldown: 0, trim_streak: 0, warned: false }
     }
 
     fn observe(&mut self, dedicated: u64, figures: Figures) -> WddmSpillAction {
         if !spill_guard_eligible(dedicated) {
             self.over_streak = 0;
+            self.trim_streak = 0;
             return WddmSpillAction::default();
         }
         if figures.system > 0 && figures.used > figures.system {
@@ -2346,6 +2348,7 @@ impl WddmSpillGuard {
                 let trim = self.cooldown == 0;
                 if trim {
                     self.cooldown = SPILL_TRIM_COOLDOWN_LOOKS;
+                    self.trim_streak = self.trim_streak.saturating_add(1);
                 } else {
                     self.cooldown -= 1;
                 }
@@ -2353,15 +2356,38 @@ impl WddmSpillGuard {
             }
         } else {
             self.over_streak = 0;
+            self.trim_streak = 0;
             self.cooldown = self.cooldown.saturating_sub(1);
         }
         WddmSpillAction { warn: false, trim: false, sustained: self.over_streak }
     }
 }
 
+/// Escalates VRAM-only `WddmSpillGuard` kept-mip trimming in two steps (`A-30`,
+/// `134-doomsday a0bd3ad` concept): first sustained over-budget window halves
+/// kept mips (`Tight`) instead of nuking `100%` + virtual shells immediately; a
+/// second sustained window, `Critical` OS commit, or an active stall escalates
+/// to `Critical` (`limit = 0`).
+#[inline]
+const fn spill_trim_mip_level(
+    commit: crate::commit_pressure::CommitPressure,
+    consecutive_trims: u32,
+    urgent_stall: bool,
+) -> crate::commit_pressure::CommitPressure {
+    if urgent_stall
+        || matches!(commit, crate::commit_pressure::CommitPressure::Critical)
+        || consecutive_trims >= 2
+    {
+        crate::commit_pressure::CommitPressure::Critical
+    } else {
+        crate::commit_pressure::CommitPressure::Tight
+    }
+}
+
 static WDDM_SPILL_GUARD: Mutex<WddmSpillGuard> = Mutex::new(WddmSpillGuard::new());
 static TIGHT_TRIM_GUARD: Mutex<TightTrimGuard> = Mutex::new(TightTrimGuard::new());
 static SPILL_TRIM_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SPILL_TRIM_STREAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TIGHT_TRIM_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SPILL_TRIM_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -2370,10 +2396,13 @@ fn check_wddm_spill_guard(figures: Figures) {
     if !spill_guard_eligible(dedicated) {
         return;
     }
-    let action = WDDM_SPILL_GUARD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .observe(dedicated, figures);
+    let (action, trim_streak) = {
+        let mut g = WDDM_SPILL_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let a = g.observe(dedicated, figures);
+        (a, g.trim_streak)
+    };
     let tight_trim = !action.trim
         && TIGHT_TRIM_GUARD
             .lock()
@@ -2389,6 +2418,7 @@ fn check_wddm_spill_guard(figures: Figures) {
         );
         log_vram_neighbours();
     }
+    SPILL_TRIM_STREAK.store(trim_streak, Relaxed);
     if action.trim {
         SPILL_TRIM_ASKED.store(true, std::sync::atomic::Ordering::Release);
         crate::mips::request_spill_trim();
@@ -2416,7 +2446,12 @@ pub(crate) fn trim_spill() {
     }
     if SPILL_TRIM_ASKED.swap(false, std::sync::atomic::Ordering::AcqRel) {
         TIGHT_TRIM_ASKED.store(false, std::sync::atomic::Ordering::Release);
-        trim_spill_caches();
+        let level = spill_trim_mip_level(
+            crate::commit_pressure::current(),
+            SPILL_TRIM_STREAK.load(Relaxed),
+            false,
+        );
+        trim_spill_caches_with(level);
         return;
     }
     if TIGHT_TRIM_ASKED.swap(false, std::sync::atomic::Ordering::AcqRel) {
@@ -2440,10 +2475,14 @@ fn trim_tight_spares() {
 /// `Class::Required` or `Class::TitleDemand`. Must be called **outside** the
 /// `MIPS` lock (`57-larp-more-better af6892c`).
 pub(crate) fn trim_spill_caches() {
+    trim_spill_caches_with(crate::commit_pressure::CommitPressure::Critical);
+}
+
+fn trim_spill_caches_with(mip_level: crate::commit_pressure::CommitPressure) {
     crate::texheap::request_trim(crate::texheap::block_size().max(64 << 20));
     crate::texheap::trim_empty_for_commit_pressure();
     crate::rt::trim_pools();
-    crate::mips::trim_kept(crate::commit_pressure::CommitPressure::Critical);
+    crate::mips::trim_kept(mip_level);
     crate::mips::trim_if_needed();
     crate::heaps::trim_idle(crate::host::now_ms());
     let _ = crate::heaps::trim_empty_over_budget();
@@ -4090,21 +4129,41 @@ mod tests {
             let a = g.observe(12 << 30, over);
             assert_eq!(a, WddmSpillAction { warn: false, trim: false, sustained: i });
         }
-        // 12th look warns once and triggers trim.
+        // 12th look warns once and triggers first-step (`Tight`) trim.
         assert_eq!(
             g.observe(12 << 30, over),
             WddmSpillAction { warn: true, trim: true, sustained: SPILL_SUSTAINED_LOOKS }
         );
-        // Cooldown suppresses trim for 30 looks, then fires again without re-warning.
+        assert_eq!(g.trim_streak, 1);
+        assert_eq!(
+            super::spill_trim_mip_level(crate::commit_pressure::CommitPressure::Normal, g.trim_streak, false),
+            crate::commit_pressure::CommitPressure::Tight
+        );
+        assert_eq!(
+            super::spill_trim_mip_level(crate::commit_pressure::CommitPressure::Critical, g.trim_streak, false),
+            crate::commit_pressure::CommitPressure::Critical
+        );
+        assert_eq!(
+            super::spill_trim_mip_level(crate::commit_pressure::CommitPressure::Normal, g.trim_streak, true),
+            crate::commit_pressure::CommitPressure::Critical
+        );
+        // Cooldown suppresses trim for 30 looks, then escalates to `Critical` without re-warning.
         for _ in 0..SPILL_TRIM_COOLDOWN_LOOKS {
             let a = g.observe(12 << 30, over);
             assert!(!a.warn && !a.trim);
+            assert_eq!(g.trim_streak, 1);
         }
         let again = g.observe(12 << 30, over);
         assert!(!again.warn && again.trim);
+        assert_eq!(g.trim_streak, 2);
+        assert_eq!(
+            super::spill_trim_mip_level(crate::commit_pressure::CommitPressure::Normal, g.trim_streak, false),
+            crate::commit_pressure::CommitPressure::Critical
+        );
 
-        // Dropping back under budget resets the streak.
+        // Dropping back under budget resets both streak and escalation stage.
         assert_eq!(g.observe(12 << 30, ok), WddmSpillAction::default());
+        assert_eq!(g.trim_streak, 0);
         assert_eq!(g.observe(12 << 30, over).sustained, 1);
     }
 
