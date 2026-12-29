@@ -449,6 +449,10 @@ std::arch::global_asm!(
     // (eliminating cache-line split loads), falling back to `vmovdqu64` otherwise.
     // Accumulates one 64-bit dirty word mask in `r11` across each 64-line (4 KiB) block
     // (8 iterations x 8 lines x 64 B) and commits once via `mov qword ptr [r9], r11`.
+    // In `500:`, separates pure `vmovdqa64` loads from register-register `vpxorq` in two
+    // 4-line (256 B) phases with cold out-of-line dirty-bit extractors (`520:`/`525:`)
+    // so FP/vec ALU entries are not fused with `src`/`shadow` DRAM-miss loads and the
+    // clean hot loop stays compact in the op cache.
     // Returns `0` on success, `1` on fault, `2` on guard page (re-armed by VEH).
     ".p2align 4",
     ".globl larp_diff_scan_avx512",
@@ -473,87 +477,45 @@ std::arch::global_asm!(
     "mov r10d, 1",
     ".p2align 4",
     "500:",
+    // Low 4 lines (256 B): pure 64B-aligned loads before reg-reg `vpxorq`.
     "vmovdqa64 zmm0, zmmword ptr [rcx]",
-    "vpxorq zmm0, zmm0, zmmword ptr [rdx]",
     "vmovdqa64 zmm1, zmmword ptr [rcx + 64]",
-    "vpxorq zmm1, zmm1, zmmword ptr [rdx + 64]",
     "vmovdqa64 zmm2, zmmword ptr [rcx + 128]",
-    "vpxorq zmm2, zmm2, zmmword ptr [rdx + 128]",
     "vmovdqa64 zmm3, zmmword ptr [rcx + 192]",
-    "vpxorq zmm3, zmm3, zmmword ptr [rdx + 192]",
-    "vmovdqa64 zmm16, zmmword ptr [rcx + 256]",
-    "vpxorq zmm16, zmm16, zmmword ptr [rdx + 256]",
-    "vmovdqa64 zmm17, zmmword ptr [rcx + 320]",
-    "vpxorq zmm17, zmm17, zmmword ptr [rdx + 320]",
-    "vmovdqa64 zmm18, zmmword ptr [rcx + 384]",
-    "vpxorq zmm18, zmm18, zmmword ptr [rdx + 384]",
-    "vmovdqa64 zmm19, zmmword ptr [rcx + 448]",
-    "vpxorq zmm19, zmm19, zmmword ptr [rdx + 448]",
+    "vmovdqa64 zmm16, zmmword ptr [rdx]",
+    "vmovdqa64 zmm17, zmmword ptr [rdx + 64]",
+    "vmovdqa64 zmm18, zmmword ptr [rdx + 128]",
+    "vmovdqa64 zmm19, zmmword ptr [rdx + 192]",
+    "vpxorq zmm0, zmm0, zmm16",
+    "vpxorq zmm1, zmm1, zmm17",
+    "vpxorq zmm2, zmm2, zmm18",
+    "vpxorq zmm3, zmm3, zmm19",
     "vporq zmm4, zmm0, zmm1",
     "vporq zmm5, zmm2, zmm3",
     "vporq zmm4, zmm4, zmm5",
-    "vporq zmm20, zmm16, zmm17",
-    "vporq zmm21, zmm18, zmm19",
-    "vporq zmm20, zmm20, zmm21",
-    "vporq zmm4, zmm4, zmm20",
     "vptestmq k1, zmm4, zmm4",
     "kortestw k1, k1",
-    "jz 503f",
-    "vptestmq k1, zmm0, zmm0",
+    "jnz 520f",
+    "504:",
+    // High 4 lines (256 B): pure 64B-aligned loads before reg-reg `vpxorq`.
+    "vmovdqa64 zmm0, zmmword ptr [rcx + 256]",
+    "vmovdqa64 zmm1, zmmword ptr [rcx + 320]",
+    "vmovdqa64 zmm2, zmmword ptr [rcx + 384]",
+    "vmovdqa64 zmm3, zmmword ptr [rcx + 448]",
+    "vmovdqa64 zmm16, zmmword ptr [rdx + 256]",
+    "vmovdqa64 zmm17, zmmword ptr [rdx + 320]",
+    "vmovdqa64 zmm18, zmmword ptr [rdx + 384]",
+    "vmovdqa64 zmm19, zmmword ptr [rdx + 448]",
+    "vpxorq zmm0, zmm0, zmm16",
+    "vpxorq zmm1, zmm1, zmm17",
+    "vpxorq zmm2, zmm2, zmm18",
+    "vpxorq zmm3, zmm3, zmm19",
+    "vporq zmm4, zmm0, zmm1",
+    "vporq zmm5, zmm2, zmm3",
+    "vporq zmm4, zmm4, zmm5",
+    "vptestmq k1, zmm4, zmm4",
     "kortestw k1, k1",
-    "jz 511f",
-    "or r11, r10",
-    "511:",
-    "vptestmq k1, zmm1, zmm1",
-    "kortestw k1, k1",
-    "jz 512f",
-    "lea rax, [r10 + r10]",
-    "or r11, rax",
-    "512:",
-    "vptestmq k1, zmm2, zmm2",
-    "kortestw k1, k1",
-    "jz 513f",
-    "mov rax, r10",
-    "shl rax, 2",
-    "or r11, rax",
-    "513:",
-    "vptestmq k1, zmm3, zmm3",
-    "kortestw k1, k1",
-    "jz 514f",
-    "mov rax, r10",
-    "shl rax, 3",
-    "or r11, rax",
-    "514:",
-    "vptestmq k1, zmm20, zmm20",
-    "kortestw k1, k1",
-    "jz 503f",
-    "vptestmq k1, zmm16, zmm16",
-    "kortestw k1, k1",
-    "jz 515f",
-    "mov rax, r10",
-    "shl rax, 4",
-    "or r11, rax",
-    "515:",
-    "vptestmq k1, zmm17, zmm17",
-    "kortestw k1, k1",
-    "jz 516f",
-    "mov rax, r10",
-    "shl rax, 5",
-    "or r11, rax",
-    "516:",
-    "vptestmq k1, zmm18, zmm18",
-    "kortestw k1, k1",
-    "jz 517f",
-    "mov rax, r10",
-    "shl rax, 6",
-    "or r11, rax",
-    "517:",
-    "vptestmq k1, zmm19, zmm19",
-    "kortestw k1, k1",
-    "jz 503f",
-    "mov rax, r10",
-    "shl rax, 7",
-    "or r11, rax",
+    "jnz 525f",
     "503:",
     "add rcx, 512",
     "add rdx, 512",
@@ -589,6 +551,62 @@ std::arch::global_asm!(
     "jz 509f",
     "mov qword ptr [r9], r11",
     "jmp 509f",
+    // Cold out-of-line dirty-bit extractors for aligned `500:` (keep hot loop compact).
+    "520:",
+    "vptestmq k1, zmm0, zmm0",
+    "kortestw k1, k1",
+    "jz 521f",
+    "or r11, r10",
+    "521:",
+    "vptestmq k1, zmm1, zmm1",
+    "kortestw k1, k1",
+    "jz 522f",
+    "lea rax, [r10 + r10]",
+    "or r11, rax",
+    "522:",
+    "vptestmq k1, zmm2, zmm2",
+    "kortestw k1, k1",
+    "jz 523f",
+    "mov rax, r10",
+    "shl rax, 2",
+    "or r11, rax",
+    "523:",
+    "vptestmq k1, zmm3, zmm3",
+    "kortestw k1, k1",
+    "jz 504b",
+    "mov rax, r10",
+    "shl rax, 3",
+    "or r11, rax",
+    "jmp 504b",
+    "525:",
+    "vptestmq k1, zmm0, zmm0",
+    "kortestw k1, k1",
+    "jz 526f",
+    "mov rax, r10",
+    "shl rax, 4",
+    "or r11, rax",
+    "526:",
+    "vptestmq k1, zmm1, zmm1",
+    "kortestw k1, k1",
+    "jz 527f",
+    "mov rax, r10",
+    "shl rax, 5",
+    "or r11, rax",
+    "527:",
+    "vptestmq k1, zmm2, zmm2",
+    "kortestw k1, k1",
+    "jz 528f",
+    "mov rax, r10",
+    "shl rax, 6",
+    "or r11, rax",
+    "528:",
+    "vptestmq k1, zmm3, zmm3",
+    "kortestw k1, k1",
+    "jz 503b",
+    "mov rax, r10",
+    "shl rax, 7",
+    "or r11, rax",
+    "jmp 503b",
     // Unaligned fallback (`(src | shadow) & 63 != 0`).
     "548:",
     "cmp r8, 64",
@@ -3299,18 +3317,20 @@ std::arch::global_asm!(
     "jb 902f",
     ".p2align 5",
     "901:",
+    // Interleave 4-line (256 B) load/NT-store bursts (matching `stream_lines_avx512`
+    // and `951:`) to halve peak Load-MAB / WC fill-buffer occupancy vs 8-then-8.
     "vmovdqa64 zmm0, zmmword ptr [rdx]",
     "vmovdqa64 zmm1, zmmword ptr [rdx + 64]",
     "vmovdqa64 zmm2, zmmword ptr [rdx + 128]",
     "vmovdqa64 zmm3, zmmword ptr [rdx + 192]",
-    "vmovdqa64 zmm4, zmmword ptr [rdx + 256]",
-    "vmovdqa64 zmm5, zmmword ptr [rdx + 320]",
-    "vmovdqa64 zmm16, zmmword ptr [rdx + 384]",
-    "vmovdqa64 zmm17, zmmword ptr [rdx + 448]",
     "vmovntdq zmmword ptr [rcx], zmm0",
     "vmovntdq zmmword ptr [rcx + 64], zmm1",
     "vmovntdq zmmword ptr [rcx + 128], zmm2",
     "vmovntdq zmmword ptr [rcx + 192], zmm3",
+    "vmovdqa64 zmm4, zmmword ptr [rdx + 256]",
+    "vmovdqa64 zmm5, zmmword ptr [rdx + 320]",
+    "vmovdqa64 zmm16, zmmword ptr [rdx + 384]",
+    "vmovdqa64 zmm17, zmmword ptr [rdx + 448]",
     "vmovntdq zmmword ptr [rcx + 256], zmm4",
     "vmovntdq zmmword ptr [rcx + 320], zmm5",
     "vmovntdq zmmword ptr [rcx + 384], zmm16",
@@ -6004,10 +6024,46 @@ mod tests {
         for &idx in &[0usize, 7, 8, 31, 63, 64] {
             expect[idx / 64] |= 1u64 << (idx % 64);
         }
-        // `(aligned, aligned)` exercises `vmovdqa64` fast path (`500:`/`508:`).
+        // `(aligned, aligned)` exercises `vmovdqa64` fast path (`500:`/`504:`/`520:`/`525:`/`508:`).
         let mut got = [0u64; 2];
         assert_eq!(unsafe { larp_diff_scan_avx512(src.0.as_ptr(), shadow.0.as_ptr(), 65, got.as_mut_ptr()) }, 0);
         assert_eq!(got, expect, "avx512 aligned (0,0) mismatch");
+        // Exhaustive single-bit sweep (`0..64`) + multi-bit masks covering both
+        // cold out-of-line dirty extractors (`520:..523:` low 4, `525:..528:` high 4).
+        for idx in 0..64usize {
+            let mut s1 = Box::new(A64([0x3Cu8; 4224]));
+            s1.0[idx * 64 + (idx % 64)] ^= 0x01;
+            let mut g1 = [0u64; 1];
+            assert_eq!(
+                unsafe { larp_diff_scan_avx512(s1.0.as_ptr(), shadow.0.as_ptr(), 64, g1.as_mut_ptr()) },
+                0,
+                "avx512 single-bit rc idx={idx}"
+            );
+            assert_eq!(g1[0], 1u64 << idx, "avx512 single-bit mismatch idx={idx}");
+        }
+        for &mask in &[
+            0u64,
+            0x0F,
+            0xF0,
+            0xFF,
+            0x0F00_F000_00F0_000F,
+            0x55AA_55AA_55AA_55AA,
+            u64::MAX,
+        ] {
+            let mut sm = Box::new(A64([0x3Cu8; 4224]));
+            for idx in 0..64usize {
+                if (mask & (1u64 << idx)) != 0 {
+                    sm.0[idx * 64 + 63] ^= 0x80;
+                }
+            }
+            let mut gm = [0u64; 1];
+            assert_eq!(
+                unsafe { larp_diff_scan_avx512(sm.0.as_ptr(), shadow.0.as_ptr(), 64, gm.as_mut_ptr()) },
+                0,
+                "avx512 mask rc mask={mask:#x}"
+            );
+            assert_eq!(gm[0], mask, "avx512 mask mismatch mask={mask:#x}");
+        }
         // Mixed `(aligned, unaligned)` and `(unaligned, aligned)` exercise `548:` fallback.
         for &(so, ho) in &[(0usize, 1usize), (1, 0), (63, 0), (0, 63), (13, 37)] {
             let mut got_m = [0u64; 2];
