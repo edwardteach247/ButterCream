@@ -20,7 +20,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst}};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst}};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -830,6 +830,322 @@ pub(crate) unsafe fn write_diff_payload_to_wc(
     copied
 }
 
+/// Dedicated VRAM threshold (`8.5 GiB`) strictly above which contiguous-window
+/// backing heaps are pinned with `Priority::Critical` (`NS3-8.2 #2`, clean-room).
+/// Leaves `<= 8.5 GiB` GPUs exempt so RT/swapchain heaps are never starved under
+/// WDDM pressure.
+const CONTIGUOUS_PIN_VRAM_MIN_BYTES: u64 = (8 << 30) + (512 << 20);
+
+/// Returns `true` strictly when adapter dedicated VRAM exceeds `8.5 GiB`.
+#[inline]
+pub(crate) const fn should_pin_contiguous_heap(adapter_vram_bytes: u64) -> bool {
+    adapter_vram_bytes > CONTIGUOUS_PIN_VRAM_MIN_BYTES
+}
+
+/// Marker file storing PCIe crawl auto-demotion state for the active GPU/driver/OS.
+const CRAWL_MARKER_FILE: &str = "pcie-crawl-copies.txt";
+/// Sustained GPU frame duration (ms) indicating pathological PCIe `GPU_UPLOAD` reads.
+#[allow(dead_code)] // Consumed by `note_gpu_frame_ms` (Wave 8.12B hook: `reflex.rs:1247`).
+const CRAWL_GPU_MS: f64 = 250.0;
+/// Upper duration cap (ms) guarding against TDR hangs / driver resets.
+#[allow(dead_code)] // Consumed by `note_gpu_frame_ms` (Wave 8.12B hook: `reflex.rs:1247`).
+const CRAWL_TDR_GUARD_MS: f64 = 10_000.0;
+/// Consecutive in-world frames required before persisting a crawl marker.
+#[allow(dead_code)] // Consumed by `note_gpu_frame_ms` (Wave 8.12B hook: `reflex.rs:1247`).
+const CRAWL_SUSTAINED_FRAMES: u32 = 8;
+
+/// Persisted state in [`CRAWL_MARKER_FILE`] (`09-darner b7473f47` concept).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CrawlNote {
+    /// Demote the contiguous `GPU_UPLOAD` split to the copy path on next launch.
+    Copies,
+    /// Crawling persisted on the copy path too; stop forcing copies until GPU/driver/OS changes.
+    NoUse,
+}
+
+impl CrawlNote {
+    #[allow(dead_code)] // Consumed by `note_gpu_frame_ms` (Wave 8.12B hook: `reflex.rs:1247`).
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Copies => "copies",
+            Self::NoUse => "no use",
+        }
+    }
+
+    fn parse(text: &str, pc_key: &str) -> Option<Self> {
+        let (word, rest) = text.trim_end().split_once(": ")?;
+        if rest != pc_key {
+            return None;
+        }
+        match word {
+            "copies" => Some(Self::Copies),
+            "no use" => Some(Self::NoUse),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)] // Consumed by `note_gpu_frame_ms` (Wave 8.12B hook: `reflex.rs:1247`).
+    fn format_marker(self, pc_key: &str) -> String {
+        format!("{}: {pc_key}\n", self.word())
+    }
+
+    #[allow(dead_code)] // Consumed by `note_gpu_frame_ms` (Wave 8.12B hook: `reflex.rs:1247`).
+    const fn next_after_crawl(
+        demoted_by_note: bool,
+        direct_upload_active: bool,
+        before: Option<Self>,
+    ) -> Option<Self> {
+        if demoted_by_note {
+            Some(Self::NoUse)
+        } else if direct_upload_active && before.is_none() {
+            Some(Self::Copies)
+        } else {
+            None
+        }
+    }
+}
+
+/// Sustained-frame PCIe crawl state machine rejecting transient spikes,
+/// non-world frames, precompile, bench runs, and TDR hangs (`> 10_000 ms`).
+#[allow(dead_code)] // Consumed by `note_gpu_frame_ms` (Wave 8.12B hook: `reflex.rs:1247`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CrawlDetector {
+    streak: u32,
+    triggered: bool,
+}
+
+#[allow(dead_code)] // Consumed by `note_gpu_frame_ms` (Wave 8.12B hook: `reflex.rs:1247`).
+impl CrawlDetector {
+    const fn new() -> Self {
+        Self { streak: 0, triggered: false }
+    }
+
+    fn observe(
+        &mut self,
+        gpu_ms: f64,
+        in_world: bool,
+        precompiling: bool,
+        bench_mode: bool,
+        direct_or_demoted: bool,
+    ) -> bool {
+        // Range check inherently rejects `NaN`, `< 250 ms`, `+inf`, and `> 10_000 ms` TDR spikes.
+        let in_crawl_band = gpu_ms >= CRAWL_GPU_MS && gpu_ms <= CRAWL_TDR_GUARD_MS;
+        if !in_world || precompiling || bench_mode || !direct_or_demoted || !in_crawl_band {
+            self.streak = 0;
+            return false;
+        }
+        if self.triggered {
+            return false;
+        }
+        self.streak = self.streak.saturating_add(1);
+        if self.streak >= CRAWL_SUSTAINED_FRAMES {
+            self.triggered = true;
+            return true;
+        }
+        false
+    }
+}
+
+fn format_crawl_pc_key(adapter_name: &str, driver_version: &str, os_build: u32) -> String {
+    let clean = |s: &str| s.replace(['\r', '\n'], " ").trim().to_owned();
+    format!("{}, driver {}, Windows {os_build}", clean(adapter_name), clean(driver_version))
+}
+
+fn crawl_marker_path() -> Option<std::path::PathBuf> {
+    crate::shader_cache::dir()
+        .or_else(|| std::env::var_os("LARP_CACHE_DIR").map(std::path::PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .map(|p| std::path::PathBuf::from(p).join("ButterCream"))
+        })
+        .map(|d| d.join(CRAWL_MARKER_FILE))
+}
+
+fn read_crawl_note(path: &std::path::Path, pc_key: &str) -> Option<CrawlNote> {
+    let text = std::fs::read_to_string(path).ok()?;
+    CrawlNote::parse(&text, pc_key)
+}
+
+#[allow(dead_code)] // Consumed by `note_gpu_frame_ms` (Wave 8.12B hook: `reflex.rs:1247`).
+fn write_crawl_note(
+    path: &std::path::Path,
+    note: CrawlNote,
+    pc_key: &str,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(path, note.format_marker(pc_key))
+}
+
+#[cfg(windows)]
+fn windows_os_build() -> u32 {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(
+            lp_version_information: *mut windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW,
+        ) -> i32;
+    }
+    // SAFETY: POD Win32 struct zero-initialized before setting `dwOSVersionInfoSize`.
+    let mut info: windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW =
+        unsafe { std::mem::zeroed() };
+    info.dwOSVersionInfoSize =
+        std::mem::size_of::<windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW>() as u32;
+    // SAFETY: sized `OSVERSIONINFOW` struct passed to `RtlGetVersion`.
+    if unsafe { RtlGetVersion(&mut info) } < 0 {
+        0
+    } else {
+        info.dwBuildNumber
+    }
+}
+
+#[cfg(not(windows))]
+fn windows_os_build() -> u32 {
+    0
+}
+
+fn query_crawl_pc_key(host: &crate::host::Host) -> String {
+    #[cfg(windows)]
+    let (name, driver) = match host.adapter() {
+        Some(adapter) => {
+            // SAFETY: plain read-only DXGI adapter description query.
+            let name = unsafe { adapter.GetDesc1() }
+                .ok()
+                .map(|d| {
+                    let end = d
+                        .Description
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(d.Description.len());
+                    String::from_utf16_lossy(&d.Description[..end])
+                })
+                .unwrap_or_else(|| "unknown".to_owned());
+            // SAFETY: queries the UMD driver package version for `IDXGIDevice` on this adapter.
+            let driver = unsafe {
+                adapter.CheckInterfaceSupport(&windows::Win32::Graphics::Dxgi::IDXGIDevice::IID)
+            }
+            .ok()
+            .map(|v| {
+                let v = v as u64;
+                format!(
+                    "{}.{}.{}.{}",
+                    (v >> 48) & 0xffff,
+                    (v >> 32) & 0xffff,
+                    (v >> 16) & 0xffff,
+                    v & 0xffff
+                )
+            })
+            .unwrap_or_else(|| "unknown".to_owned());
+            (name, driver)
+        }
+        None => ("unknown".to_owned(), "unknown".to_owned()),
+    };
+    #[cfg(not(windows))]
+    let (name, driver) = {
+        let _ = host;
+        ("unknown".to_owned(), "unknown".to_owned())
+    };
+    format_crawl_pc_key(&name, &driver, windows_os_build())
+}
+
+#[allow(dead_code)] // Consumed by `note_gpu_frame_ms` (Wave 8.12B hook: `reflex.rs:1247`).
+fn is_bench_env() -> bool {
+    static BENCH: OnceLock<bool> = OnceLock::new();
+    *BENCH.get_or_init(|| {
+        std::env::var("LARP_BENCH")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    })
+}
+
+static CRAWL_PC_KEY: OnceLock<String> = OnceLock::new();
+static CRAWL_DEMOTED: AtomicBool = AtomicBool::new(false);
+static CRAWL_DIRECT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CRAWL_ENV_OVERRIDE: AtomicBool = AtomicBool::new(false);
+#[allow(dead_code)] // Consumed by `note_gpu_frame_ms` (Wave 8.12B hook: `reflex.rs:1247`).
+static CRAWL_DETECTOR: Mutex<CrawlDetector> = Mutex::new(CrawlDetector::new());
+
+/// Records one completed GPU frame duration (in milliseconds) for sustained
+/// PCIe crawl auto-demotion (`NS3-8.2 #1`, `09-darner b7473f47`).
+///
+/// Guards against loading/menus (`!in_world`), precompile (`world_drawn_for().is_none()`),
+/// `LARP_BENCH` runs, explicit `LARP_CONTIGUOUS_GFX_HEAP` overrides, and TDR spikes
+/// (`> 10_000 ms`).
+///
+/// Wave 8.12B hook: invoke from `crates/larp-gpu/src/reflex.rs:1247` right beside
+/// `present_pacer::note_hw_gpu_us` with `crate::hdr::world_drawn_for().is_some()`.
+#[allow(dead_code)]
+pub(crate) fn note_gpu_frame_ms(gpu_ms: f64, in_world: bool) {
+    if CRAWL_ENV_OVERRIDE.load(Relaxed) {
+        return;
+    }
+    let demoted = CRAWL_DEMOTED.load(Relaxed);
+    let direct = CRAWL_DIRECT_ACTIVE.load(Relaxed);
+    let precompiling = crate::hdr::world_drawn_for().is_none();
+    let bench_mode = is_bench_env();
+    let triggered = CRAWL_DETECTOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .observe(gpu_ms, in_world, precompiling, bench_mode, direct || demoted);
+    if !triggered {
+        return;
+    }
+    let Some(pc_key) = CRAWL_PC_KEY.get() else {
+        return;
+    };
+    let Some(path) = crawl_marker_path() else {
+        return;
+    };
+    let before = read_crawl_note(&path, pc_key);
+    let Some(next) = CrawlNote::next_after_crawl(demoted, direct, before) else {
+        return;
+    };
+    if let Err(err) = write_crawl_note(&path, next, pc_key) {
+        tracing::warn!(%err, path = %path.display(), gpu_ms, "heapfeed: PCIe crawl detected but failed to persist marker");
+        return;
+    }
+    match next {
+        CrawlNote::Copies => tracing::warn!(
+            pc_key = %pc_key,
+            path = %path.display(),
+            gpu_ms,
+            sustained_frames = CRAWL_SUSTAINED_FRAMES,
+            "heapfeed: sustained >=250 ms GPU frame crawl on GPU_UPLOAD; auto-demoting to copy path on next launch"
+        ),
+        CrawlNote::NoUse => tracing::warn!(
+            pc_key = %pc_key,
+            path = %path.display(),
+            gpu_ms,
+            sustained_frames = CRAWL_SUSTAINED_FRAMES,
+            "heapfeed: sustained >=250 ms GPU frame crawl persisted on copy path too; clearing demotion on next launch"
+        ),
+    }
+}
+
+/// Pure hardware-tier policy resolver for `LARP_CONTIGUOUS_GFX_HEAP`:
+/// - Explicit `=1|on|true|yes` -> enabled when `gpu_upload_supported`.
+/// - Explicit `=0|off|false|no` -> disabled.
+/// - Unset / `auto` -> enabled on any full-ReBAR GPU (`gpu_upload_supported && adapter_vram_bytes > 0`)
+///   unless `crawl_demoted` is true for this GPU/driver/OS.
+#[inline]
+pub(crate) fn resolve_contiguous_heap_policy_with_crawl(
+    val: Option<&str>,
+    adapter_vram_bytes: u64,
+    gpu_upload_supported: bool,
+    crawl_demoted: bool,
+) -> bool {
+    if !gpu_upload_supported {
+        return false;
+    }
+    match val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => !crawl_demoted && adapter_vram_bytes > 0,
+    }
+}
+
 /// Pure hardware-tier policy resolver for `LARP_CONTIGUOUS_GFX_HEAP`:
 /// - Explicit `=1|on|true|yes` -> enabled when `gpu_upload_supported`.
 /// - Explicit `=0|off|false|no` -> disabled.
@@ -841,14 +1157,7 @@ pub(crate) fn resolve_contiguous_heap_policy(
     adapter_vram_bytes: u64,
     gpu_upload_supported: bool,
 ) -> bool {
-    if !gpu_upload_supported {
-        return false;
-    }
-    match val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "on" | "true" | "yes") => true,
-        Some("0" | "off" | "false" | "no") => false,
-        _ => adapter_vram_bytes > 0,
-    }
+    resolve_contiguous_heap_policy_with_crawl(val, adapter_vram_bytes, gpu_upload_supported, false)
 }
 
 /// `LARP_CONTIGUOUS_GFX_HEAP` (`NS3-2.1` / `FN2-MEM.3`, **full-ReBAR auto-ON**):
@@ -857,8 +1166,8 @@ pub(crate) fn resolve_contiguous_heap_policy(
 /// by default (`8 GB` Blackwell `+3.1%` FPS, `-285..-650 MiB` `card_pool`, `0` IPIs;
 /// `12 GB` RTX 3080 Ti Wave 8.3 quiet `ETW infgpu` A-B-A-B w/ `LARP_DIRECT_LASTING_DIFF`:
 /// `+0.60 FPS`, Total CPU `-9.7%`, Host CPU `-10.9%`, `larp_read_in_place -48%`).
-/// Explicit `=0|off|false|no` remains the 1-release burn-in kill-switch; `!rebar`
-/// and `vram == 0` stay OFF. Does not latch before `Host` initializes.
+/// Explicit `=0|off|false|no` remains the 1-release burn-in kill-switch; `!rebar`,
+/// `vram == 0`, and persisted PCIe crawl markers stay OFF. Does not latch before `Host` initializes.
 pub fn contiguous_gfx_heap_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     if let Some(&on) = ON.get() {
@@ -875,13 +1184,38 @@ pub fn contiguous_gfx_heap_enabled() -> bool {
     let rebar = host.gpu_upload_supported();
     *ON.get_or_init(|| {
         let raw = std::env::var("LARP_CONTIGUOUS_GFX_HEAP").ok();
-        let on = resolve_contiguous_heap_policy(raw.as_deref(), vram, rebar);
+        let explicit = matches!(
+            raw.as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("1" | "on" | "true" | "yes" | "0" | "off" | "false" | "no")
+        );
+        let pc_key = query_crawl_pc_key(host);
+        let marker_path = crawl_marker_path();
+        let note = marker_path.as_deref().and_then(|p| read_crawl_note(p, &pc_key));
+        let crawl_demoted = !explicit && rebar && note == Some(CrawlNote::Copies);
+        let _ = CRAWL_PC_KEY.set(pc_key.clone());
+        CRAWL_ENV_OVERRIDE.store(explicit, Relaxed);
+        CRAWL_DEMOTED.store(crawl_demoted, Relaxed);
+        let on = resolve_contiguous_heap_policy_with_crawl(
+            raw.as_deref(),
+            vram,
+            rebar,
+            crawl_demoted,
+        );
+        CRAWL_DIRECT_ACTIVE.store(on, Relaxed);
+        if crawl_demoted {
+            tracing::warn!(
+                pc_key = %pc_key,
+                marker = %marker_path.as_deref().map_or_else(|| "none".to_owned(), |p| p.display().to_string()),
+                "heapfeed: PCIe crawl marker active; auto-demoting contiguous GPU_UPLOAD split to copy path for this GPU/driver/OS (LARP_CONTIGUOUS_GFX_HEAP=1 overrides)"
+            );
+        }
         tracing::info!(
             on,
             vram_mb = vram >> 20,
             gpu_upload_supported = rebar,
+            crawl_demoted,
             env_override = raw.as_deref().unwrap_or("auto"),
-            "heapfeed: contiguous 4 GiB CreateReservedResource 120/100 MiB split (LARP_CONTIGUOUS_GFX_HEAP; auto ON all full-ReBAR GPUs, OFF non-ReBAR/unknown-VRAM, =0 kill-switch/=1 override)"
+            "heapfeed: contiguous 4 GiB CreateReservedResource 120/100 MiB split (LARP_CONTIGUOUS_GFX_HEAP; auto ON all full-ReBAR GPUs, OFF non-ReBAR/unknown-VRAM/crawl-demoted, =0 kill-switch/=1 override)"
         );
         on
     })
@@ -1996,6 +2330,7 @@ impl ContiguousWindow {
             return None;
         }
         let device = host.device.clone();
+        let pin_heaps = should_pin_contiguous_heap(host.adapter_memory());
         let (rebar_bytes, cached_bytes) = split_lengths(len);
 
         // Dedicated DIRECT queue for universal `UpdateTileMappings` + `DEFAULT` tile copies.
@@ -2103,6 +2438,9 @@ impl ContiguousWindow {
             }
             CONTIGUOUS_REBAR_TILES.fetch_add(u64::from(tiles), Relaxed);
             rebar_cpu_ptr = ptr.cast();
+            if pin_heaps {
+                crate::residency::set_heap(&device, &heap, crate::residency::Priority::Critical);
+            }
             crate::hostmem::heap(crate::hostmem::Pool::FedHeap, &heap);
             rebar_heaps.push(heap);
             rebar_placed.push(mapped_res);
@@ -2194,6 +2532,9 @@ impl ContiguousWindow {
             for g in u64::from(base_tile)..u64::from(base_tile + tiles) {
                 let _ = tracker.hold(g);
             }
+            if pin_heaps {
+                crate::residency::set_heap(&device, &heap, crate::residency::Priority::Critical);
+            }
             crate::hostmem::heap(crate::hostmem::Pool::FedHeap, &heap);
             default_heaps.push(heap);
         }
@@ -2276,6 +2617,7 @@ impl ContiguousWindow {
             rebar_mib = rebar_bytes >> 20,
             cached_mib = cached_bytes >> 20,
             cached_direct_wc = !cached_cpu_ptr.is_null(),
+            pin_heaps,
             rebar_tiles = rebar_bytes / GRANULE,
             gpu_va = format_args!("{gpu_va:#x}"),
             "heapfeed contiguous: created 4 GiB CreateReservedResource split window"
@@ -3380,5 +3722,87 @@ mod tests {
         };
         assert_eq!(copied_fallback, 128);
         assert_eq!(&unaligned.0[..], &unaligned_expected[..]);
+    }
+
+    #[test]
+    fn contiguous_heap_residency_pin_exempts_sub_8_5_gib_gpus() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let threshold = 8 * GIB + 512 * MIB;
+
+        assert!(!should_pin_contiguous_heap(0));
+        assert!(!should_pin_contiguous_heap(3 * GIB));
+        assert!(!should_pin_contiguous_heap(8 * GIB));
+        assert!(!should_pin_contiguous_heap(threshold));
+        assert!(should_pin_contiguous_heap(threshold + 1));
+        assert!(should_pin_contiguous_heap(10 * GIB));
+        assert!(should_pin_contiguous_heap(12 * GIB));
+        assert!(should_pin_contiguous_heap(16 * GIB));
+    }
+
+    #[test]
+    fn pcie_crawl_detector_requires_sustained_band_and_rejects_transient_spikes() {
+        let mut det = CrawlDetector::new();
+
+        // 7 consecutive slow frames are not enough.
+        for _ in 0..(CRAWL_SUSTAINED_FRAMES - 1) {
+            assert!(!det.observe(300.0, true, false, false, true));
+        }
+        // Single normal frame resets streak.
+        assert!(!det.observe(16.0, true, false, false, true));
+        for _ in 0..(CRAWL_SUSTAINED_FRAMES - 1) {
+            assert!(!det.observe(250.0, true, false, false, true));
+        }
+        // TDR spike (> 10_000 ms), NaN, inf, loading, precompile, and bench all reset streak.
+        assert!(!det.observe(10_000.1, true, false, false, true));
+        for _ in 0..(CRAWL_SUSTAINED_FRAMES - 1) {
+            assert!(!det.observe(400.0, true, false, false, true));
+        }
+        assert!(!det.observe(f64::NAN, true, false, false, true));
+        assert!(!det.observe(400.0, false, false, false, true));
+        assert!(!det.observe(400.0, true, true, false, true));
+        assert!(!det.observe(400.0, true, false, true, true));
+        assert!(!det.observe(400.0, true, false, false, false));
+        assert!(!det.observe(f64::INFINITY, true, false, false, true));
+        assert!(!det.observe(249.9, true, false, false, true));
+
+        // 8 consecutive valid in-world crawl frames trigger once and latch.
+        for _ in 0..(CRAWL_SUSTAINED_FRAMES - 1) {
+            assert!(!det.observe(CRAWL_GPU_MS, true, false, false, true));
+        }
+        assert!(det.observe(CRAWL_TDR_GUARD_MS, true, false, false, true));
+        assert!(!det.observe(500.0, true, false, false, true));
+    }
+
+    #[test]
+    fn pcie_crawl_marker_roundtrips_and_invalidates_on_gpu_driver_or_os_change() {
+        let key = format_crawl_pc_key("RTX 5060 Ti\r\n", "32.0.15.6636\n", 26100);
+        assert_eq!(key, "RTX 5060 Ti, driver 32.0.15.6636, Windows 26100");
+
+        let copies_txt = CrawlNote::Copies.format_marker(&key);
+        assert_eq!(copies_txt, "copies: RTX 5060 Ti, driver 32.0.15.6636, Windows 26100\n");
+        assert_eq!(CrawlNote::parse(&copies_txt, &key), Some(CrawlNote::Copies));
+        assert_eq!(CrawlNote::parse(&copies_txt, "RTX 5060 Ti, driver 32.0.15.7000, Windows 26100"), None);
+        assert_eq!(CrawlNote::parse(&copies_txt, "RTX 5060 Ti, driver 32.0.15.6636, Windows 26200"), None);
+        assert_eq!(CrawlNote::parse(&copies_txt, "RX 6700 XT, driver 32.0.15.6636, Windows 26100"), None);
+
+        let no_use_txt = CrawlNote::NoUse.format_marker(&key);
+        assert_eq!(no_use_txt, "no use: RTX 5060 Ti, driver 32.0.15.6636, Windows 26100\n");
+        assert_eq!(CrawlNote::parse(&no_use_txt, &key), Some(CrawlNote::NoUse));
+        assert_eq!(CrawlNote::parse("garbage: RTX 5060 Ti, driver 32.0.15.6636, Windows 26100\n", &key), None);
+
+        // Transition: first crawl on direct path -> Copies; crawl while demoted -> NoUse; no re-loop.
+        assert_eq!(CrawlNote::next_after_crawl(false, true, None), Some(CrawlNote::Copies));
+        assert_eq!(CrawlNote::next_after_crawl(true, false, Some(CrawlNote::Copies)), Some(CrawlNote::NoUse));
+        assert_eq!(CrawlNote::next_after_crawl(false, true, Some(CrawlNote::NoUse)), None);
+        assert_eq!(CrawlNote::next_after_crawl(false, false, None), None);
+
+        // Policy honors crawl demotion only on auto/unset, never overriding explicit =1.
+        const GIB: u64 = 1 << 30;
+        assert!(!resolve_contiguous_heap_policy_with_crawl(None, 12 * GIB, true, true));
+        assert!(!resolve_contiguous_heap_policy_with_crawl(Some("auto"), 8 * GIB, true, true));
+        assert!(resolve_contiguous_heap_policy_with_crawl(Some("1"), 12 * GIB, true, true));
+        assert!(!resolve_contiguous_heap_policy_with_crawl(Some("0"), 12 * GIB, true, false));
+        assert!(!resolve_contiguous_heap_policy_with_crawl(None, 12 * GIB, false, false));
     }
 }

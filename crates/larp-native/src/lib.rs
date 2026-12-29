@@ -19,6 +19,8 @@ mod item_use;
 mod middle_finger;
 mod migrate;
 mod native_dial;
+pub mod native_glide;
+pub mod native_grind;
 mod native_gym;
 mod native_input;
 mod native_live;

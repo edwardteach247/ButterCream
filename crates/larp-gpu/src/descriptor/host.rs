@@ -780,6 +780,43 @@ pub(crate) struct BufferPick {
     pub(crate) path: PickPath,
 }
 
+const IMMORTAL_TAG: usize = 1;
+
+/// Lock-free fast path for storing an immortal (`'static` `OnceLock`) COM
+/// pointer in `KeptSlots` without acquiring `KEPT_STRIPES`, calling COM
+/// `AddRef`/`Release`, or touching `present`. Uses bit 0 (`IMMORTAL_TAG`) on
+/// `raw_ptr` so concurrent `replace`/`keep_shown`/`take_range` writers can
+/// never desync an owned `slot` against an immortal `raw_ptr`.
+#[inline]
+fn keep_immortal_raw<T>(
+    lock: &Mutex<()>,
+    slot: &std::cell::UnsafeCell<Option<T>>,
+    raw_ptr: &std::sync::atomic::AtomicUsize,
+    present: &std::sync::atomic::AtomicU64,
+    bit: u64,
+    new_raw: usize,
+) -> Option<T> {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+    debug_assert_ne!(new_raw, 0);
+    debug_assert_eq!(new_raw & IMMORTAL_TAG, 0);
+    let tagged = new_raw | IMMORTAL_TAG;
+    let cur = raw_ptr.load(Acquire);
+    if cur == tagged {
+        return None;
+    }
+    if (cur == 0 || (cur & IMMORTAL_TAG) != 0)
+        && raw_ptr.compare_exchange(cur, tagged, AcqRel, Acquire).is_ok()
+    {
+        return None;
+    }
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: stripe lock is held exclusively for `slot`.
+    let old = unsafe { (*slot.get()).take() };
+    raw_ptr.store(tagged, Release);
+    present.fetch_and(!bit, Release);
+    old
+}
+
 /// Striped storage for per-slot retained host resources (`0..kept_end`).
 /// Eliminates the per-slot `Mutex` overhead (16 B -> 8 B per slot) and omits
 /// the `STAGED` region managed separately by `descriptor::stage`.
@@ -884,6 +921,23 @@ impl KeptSlots {
         old
     }
 
+    #[inline]
+    fn keep_shown_immortal(&self, idx: usize, resource: &ID3D12Resource) -> Option<ID3D12Resource> {
+        use windows::core::Interface;
+        if idx >= self.slots.len() {
+            return None;
+        }
+        let new_raw = resource.as_raw() as usize;
+        keep_immortal_raw(
+            &self.locks[kept_stripe(idx)].0,
+            &self.slots[idx],
+            &self.raw_ptrs[idx],
+            &self.present[idx >> 6],
+            1u64 << (idx & 63),
+            new_raw,
+        )
+    }
+
     fn take_range(&self, from: usize, to: usize, out: &mut Vec<ID3D12Resource>) {
         let to = to.min(self.slots.len());
         if from >= to {
@@ -939,12 +993,12 @@ impl KeptSlots {
     fn has_raw(&self, idx: usize, raw: *mut core::ffi::c_void) -> bool {
         self.raw_ptrs
             .get(idx)
-            .is_some_and(|p| p.load(std::sync::atomic::Ordering::Acquire) == raw as usize)
+            .is_some_and(|p| (p.load(std::sync::atomic::Ordering::Acquire) & !IMMORTAL_TAG) == raw as usize)
     }
 
     #[inline]
     fn raw_ptr(&self, idx: usize) -> Option<usize> {
-        let p = self.raw_ptrs.get(idx)?.load(std::sync::atomic::Ordering::Acquire);
+        let p = self.raw_ptrs.get(idx)?.load(std::sync::atomic::Ordering::Acquire) & !IMMORTAL_TAG;
         (p != 0).then_some(p)
     }
 
@@ -4473,7 +4527,7 @@ impl HostHeap {
     }
 
     #[inline(always)]
-    fn store_made(&self, index: u32, val: u64) {
+    fn store_made_inner(&self, index: u32, val: u64, mark_dirty: bool) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
         let ready = val != 0 && val != REMADE_AWAY && val != BATCH_PENDING;
         let word = (index as usize) >> 6;
@@ -4491,9 +4545,19 @@ impl HostHeap {
         {
             w.fetch_or(bit, Release);
         }
-        if val != BATCH_PENDING {
+        if mark_dirty && val != BATCH_PENDING {
             self.dirty_ring.record_dirty(index);
         }
+    }
+
+    #[inline(always)]
+    fn store_made(&self, index: u32, val: u64) {
+        self.store_made_inner(index, val, true);
+    }
+
+    #[inline(always)]
+    fn store_made_quiet(&self, index: u32, val: u64) {
+        self.store_made_inner(index, val, false);
     }
 
     /// Lock-free read of `index`'s bit in `is_buffer` (updated under `made_locks`).
@@ -5093,6 +5157,17 @@ impl HostHeap {
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
         if let Some(old) = self.kept.keep_shown(index as usize, resource) {
             // As in `keep`.
+            retire_slot_resource(old);
+        }
+    }
+
+    /// Like [`Self::keep_shown`], for immortal `'static` backing resources
+    /// (`heapfeed::copy_holding` / `pieces::answer_static`) that live until
+    /// process exit: avoids `KEPT_STRIPES` Mutex and COM `AddRef`/`Release`.
+    fn keep_shown_immortal(&self, index: u32, resource: &ID3D12Resource) {
+        #[cfg(feature = "diagnostics")]
+        crate::host::shown_after_let_go(resource, index, "kept by the slot (immortal)");
+        if let Some(old) = self.kept.keep_shown_immortal(index as usize, resource) {
             retire_slot_resource(old);
         }
     }
@@ -6806,9 +6881,11 @@ fn view_object_addr(view: &View) -> u64 {
             }
             // Clear `made` with Release before mutating the slot so lock-free `Acquire`
             // readers wait on `stripe.lock()` until descriptor + shift + keep finish.
+            let mut need_dirty = false;
             let mut final_made = if later { 0 } else { key };
             if prev_made != 0 {
-                self.store_made(index, 0);
+                self.store_made_quiet(index, 0);
+                need_dirty = true;
             }
             // `V3-4.1` lazy physical slot allocation: on deferred `By::Write`
             // buffer/waiting views when `IndirectionTable` is active and `index`
@@ -6816,9 +6893,15 @@ fn view_object_addr(view: &View) -> u64 {
             // `title_null()` (stride 0) — skip both physical freelist allocation
             // and `neutral_for()` until `By::Draw` / `heap_pass` materializes it!
             if later && self.indirection.is_some() && self.phys_slot(index).is_none() {
+                if need_dirty {
+                    self.dirty_ring.record_dirty(index);
+                }
                 return need_view.then_some(view);
             }
             let Some((phys, fresh_phys)) = self.ensure_phys_slot(index) else {
+                if need_dirty {
+                    self.dirty_ring.record_dirty(index);
+                }
                 return need_view.then_some(view);
             };
             #[cfg(feature = "diagnostics")]
@@ -6834,6 +6917,7 @@ fn view_object_addr(view: &View) -> u64 {
             }
             // With the bytes a raw buffer view begins early by.
             let mut shown: Option<Arc<Shadow>> = None;
+            let mut shown_is_static = false;
             let mut failure: Option<BufferFailure> = None;
             let mut paging = PagingAttempt { nonblocking: retry.is_some(), ..Default::default() };
             let kept = if later {
@@ -6850,14 +6934,18 @@ fn view_object_addr(view: &View) -> u64 {
                     &mut final_made,
                 )
             } else {
-                let extent = drain_watch
-                    .or_else(|| pick.as_ref().and_then(|p| p.watch))
-                    .and_then(|w| w.extent);
+                let pre_watch = if resolved_retry.is_some() {
+                    None
+                } else {
+                    drain_watch.or_else(|| pick.as_ref().and_then(|p| p.watch))
+                };
+                let extent = pre_watch.and_then(|w| w.extent);
                 let mut local_shadow = None;
                 let res = make_with_shadow_ext(
                     resolved_retry.as_deref().unwrap_or(&view),
                     self.cpu(phys),
                     extent,
+                    pre_watch,
                     selected.take(),
                     Some(&mut local_shadow),
                     &mut failure,
@@ -6867,10 +6955,12 @@ fn view_object_addr(view: &View) -> u64 {
                 );
                 if let Some(slot) = out_shadow.as_deref_mut() {
                     if let Some((ref found, _)) = local_shadow {
+                        shown_is_static = matches!(found, crate::shadow::Found::Static(_));
                         shown = Some(Arc::clone(found));
                     }
                     *slot = local_shadow;
                 } else if let Some((found, _)) = local_shadow {
+                    shown_is_static = matches!(found, crate::shadow::Found::Static(_));
                     shown = Some(found.shared());
                 }
                 res
@@ -6947,8 +7037,14 @@ fn view_object_addr(view: &View) -> u64 {
                             && let Some(ref shadow) = shown
                         {
                             // Deferred buffer keep: avoids COM AddRef/Release in
-                            // `buffer_srv`/`buffer_uav` when `raw_ptrs[phys]` already matches.
-                            self.keep_shown(phys, &shadow.buffer);
+                            // `buffer_srv`/`buffer_uav` when `raw_ptrs[phys]` already matches,
+                            // and skips `KEPT_STRIPES` + COM AddRef/Release entirely for
+                            // immortal `'static` backing resources (`heapfeed` / `pieces`).
+                            if shown_is_static {
+                                self.keep_shown_immortal(phys, &shadow.buffer);
+                            } else {
+                                self.keep_shown(phys, &shadow.buffer);
+                            }
                             pinned_resource = true;
                         } else {
                             self.keep(phys, None);
@@ -6985,6 +7081,8 @@ fn view_object_addr(view: &View) -> u64 {
             }
             if final_made != 0 {
                 self.store_made(index, final_made);
+            } else if need_dirty {
+                self.dirty_ring.record_dirty(index);
             }
             self.bindless_register_slot(
                 index,
@@ -8287,11 +8385,15 @@ fn buffer_srv(
     len: u64,
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    pre_range: Option<(u64, u64)>,
     preselected: Option<Option<Arc<Shadow>>>,
     out_shadow: Option<&mut Option<(crate::shadow::Found, (u64, u64))>>,
     failure: &mut Option<BufferFailure>,
 ) -> Option<(Kept, u32)> {
-    let (read, bytes) = srv_shader_range(address, &desc)?;
+    let (read, bytes) = match pre_range {
+        Some(range) => range,
+        None => srv_shader_range(address, &desc)?,
+    };
     let owner = view_owner(address, len, read, bytes, false);
     let shadow = match preselected {
         Some(wanted) => wanted.map(crate::shadow::Found::Shared),
@@ -8648,6 +8750,7 @@ fn buffer_uav(
     len: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    pre_range: Option<(u64, u64)>,
     preselected: Option<Option<Arc<Shadow>>>,
     out_shadow: Option<&mut Option<(crate::shadow::Found, (u64, u64))>>,
     failure: &mut Option<BufferFailure>,
@@ -8656,7 +8759,10 @@ fn buffer_uav(
     // W8A-8 (`03-gimzzy efeb417c`): Shaders may write through this UAV; evict any uploaded
     // buffer object here before shadow lookup so writes land on the mirrored copy.
     crate::bufobj::shader_writable(address as usize, len as usize);
-    let (read, bytes) = uav_shader_range(address, &desc)?;
+    let (read, bytes) = match pre_range {
+        Some(range) => range,
+        None => uav_shader_range(address, &desc)?,
+    };
     let owner = view_owner(address, len, read, bytes, true);
     let shadow = match preselected {
         Some(wanted) => wanted.map(crate::shadow::Found::Shared),
@@ -9296,7 +9402,7 @@ fn make_with_shadow(
 ) -> Option<(Kept, u32)> {
     let mut failure = None;
     let mut paging = PagingAttempt::default();
-    make_with_shadow_ext(view, at, None, None, out_shadow, &mut failure, bindless, sampler, &mut paging)
+    make_with_shadow_ext(view, at, None, None, None, out_shadow, &mut failure, bindless, sampler, &mut paging)
 }
 
 /// Records of the wrong heap kind rejected before calling `CreateSampler` or
@@ -9522,6 +9628,7 @@ fn make_with_shadow_ext(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     extent: Option<(u64, u64)>,
+    pre_watch: Option<BufferWatch>,
     preselected: Option<Option<Arc<Shadow>>>,
     out_shadow: Option<&mut Option<(crate::shadow::Found, (u64, u64))>>,
     failure: &mut Option<BufferFailure>,
@@ -9637,10 +9744,14 @@ fn make_with_shadow_ext(
                 }
                 crate::shows::wrote(at, Some(texture), "as a shader view of an object");
                 Some((Some(texture.clone()), 0))
+            } else if let (Some(w), Some(desc)) = (pre_watch.filter(|w| !w.writable), desc)
+                && let Some((base, len)) = w.extent
+            {
+                buffer_srv(base, len, srv_desc(desc), at, Some(w.read), preselected, out_shadow, failure)
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at, preselected, out_shadow, failure)
+                buffer_srv(data as u64, len, srv_desc(desc), at, None, preselected, out_shadow, failure)
             } else {
                 None
             }
@@ -9648,11 +9759,16 @@ fn make_with_shadow_ext(
         View::Unordered(resource, _counter, desc) => {
             let resource = *resource as crate::object::This;
             let Some((copy, twin_opt)) = crate::resource::host_side_with_twin_ref(resource) else {
-                return match (crate::resource::buffer_bytes(resource), desc) {
-                    (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at, preselected, out_shadow, failure)
+                return match (pre_watch.filter(|w| w.writable).and_then(|w| w.extent.map(|e| (e, w.read))), desc) {
+                    (Some(((base, len), read)), Some(desc)) => {
+                        buffer_uav(base, len, uav_desc(desc), at, Some(read), preselected, out_shadow, failure)
                     }
-                    _ => None,
+                    _ => match (crate::resource::buffer_bytes(resource), desc) {
+                        (Some((data, len)), Some(desc)) => {
+                            buffer_uav(data as u64, len, uav_desc(desc), at, None, preselected, out_shadow, failure)
+                        }
+                        _ => None,
+                    },
                 };
             };
             // The first such views of depth textures are logged as the
@@ -9748,7 +9864,7 @@ fn make_with_shadow_ext(
                     return make_event(view, at, paging).map(|(kept, _)| (kept, 0));
                 }
                 if let Some(view) = placed_texture_with(view, true) {
-                    let made = make_with_shadow_ext(&view, at, None, None, None, failure, bindless, false, paging);
+                    let made = make_with_shadow_ext(&view, at, None, None, None, None, failure, bindless, false, paging);
                     #[cfg(feature = "diagnostics")]
                     if made.is_none()
                         && let View::Shader(r, _) = view
@@ -9776,9 +9892,11 @@ fn make_with_shadow_ext(
             let (address, len) = extent.or_else(|| buffer_extent(view))?;
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at, preselected, out_shadow, failure)
+                let pre_range = pre_watch.filter(|w| w.writable).map(|w| w.read);
+                buffer_uav(address, len, uav_desc(words), at, pre_range, preselected, out_shadow, failure)
             } else {
-                buffer_srv(address, len, srv_desc(words), at, preselected, out_shadow, failure)
+                let pre_range = pre_watch.filter(|w| !w.writable).map(|w| w.read);
+                buffer_srv(address, len, srv_desc(words), at, pre_range, preselected, out_shadow, failure)
             }
         }
     }
@@ -12527,5 +12645,108 @@ mod tests {
         assert!(neutral_stand_in_allowed(&placed(false, 0x1000, 99, TEXTURE2D)));
         assert!(neutral_stand_in_allowed(&placed(false, 0x1000, 83, TEXTURE2D)));
         assert!(neutral_stand_in_allowed(&shader(0x1000, 99, TEXTURE2D)));
+    }
+
+    #[test]
+    fn keep_immortal_raw_stays_consistent_under_concurrent_alternation() {
+        use super::{IMMORTAL_TAG, keep_immortal_raw};
+        use std::cell::UnsafeCell;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire};
+        use std::sync::{Arc, Mutex};
+
+        struct State {
+            lock: Mutex<()>,
+            slot: UnsafeCell<Option<usize>>,
+            raw: AtomicUsize,
+            present: AtomicU64,
+        }
+        // SAFETY: `slot` is only accessed while holding `lock`.
+        unsafe impl Sync for State {}
+
+        const BIT: u64 = 1 << 7;
+        const STATIC_A: usize = 0x1000_0100;
+        const STATIC_B: usize = 0x1000_0200;
+        const OWNED_1: usize = 0x2000_0100;
+        const OWNED_2: usize = 0x2000_0200;
+
+        let s = Arc::new(State {
+            lock: Mutex::new(()),
+            slot: UnsafeCell::new(None),
+            raw: AtomicUsize::new(0),
+            present: AtomicU64::new(0),
+        });
+
+        // Deterministic transition check: 0 -> static A -> static B -> owned 1 -> static A -> clear.
+        assert_eq!(keep_immortal_raw(&s.lock, &s.slot, &s.raw, &s.present, BIT, STATIC_A), None);
+        assert_eq!(s.raw.load(Acquire), STATIC_A | IMMORTAL_TAG);
+        assert_eq!(s.present.load(Acquire) & BIT, 0);
+        assert_eq!(keep_immortal_raw(&s.lock, &s.slot, &s.raw, &s.present, BIT, STATIC_B), None);
+        assert_eq!(s.raw.load(Acquire), STATIC_B | IMMORTAL_TAG);
+        assert_eq!(s.present.load(Acquire) & BIT, 0);
+
+        {
+            let _g = s.lock.lock().unwrap();
+            unsafe { *s.slot.get() = Some(OWNED_1) };
+            s.raw.store(OWNED_1, std::sync::atomic::Ordering::Release);
+            s.present.fetch_or(BIT, std::sync::atomic::Ordering::Release);
+        }
+        assert_eq!(keep_immortal_raw(&s.lock, &s.slot, &s.raw, &s.present, BIT, STATIC_A), Some(OWNED_1));
+        assert_eq!(s.raw.load(Acquire), STATIC_A | IMMORTAL_TAG);
+        assert_eq!(s.present.load(Acquire) & BIT, 0);
+        assert_eq!(unsafe { *s.slot.get() }, None);
+
+        // 4-thread race stress: immortal <-> owned <-> clear.
+        let mut handles = Vec::new();
+        for tid in 0..4usize {
+            let st = Arc::clone(&s);
+            handles.push(std::thread::spawn(move || {
+                for step in 0..10_000usize {
+                    match (tid + step) % 4 {
+                        0 => {
+                            let _ = keep_immortal_raw(&st.lock, &st.slot, &st.raw, &st.present, BIT, STATIC_A);
+                        }
+                        1 => {
+                            let _ = keep_immortal_raw(&st.lock, &st.slot, &st.raw, &st.present, BIT, STATIC_B);
+                        }
+                        2 => {
+                            let val = if (step & 1) == 0 { OWNED_1 } else { OWNED_2 };
+                            let _g = st.lock.lock().unwrap();
+                            unsafe { *st.slot.get() = Some(val) };
+                            st.raw.store(val, std::sync::atomic::Ordering::Release);
+                            st.present.fetch_or(BIT, std::sync::atomic::Ordering::Release);
+                        }
+                        _ => {
+                            let _g = st.lock.lock().unwrap();
+                            unsafe { *st.slot.get() = None };
+                            st.raw.store(0, std::sync::atomic::Ordering::Release);
+                            st.present.fetch_and(!BIT, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // Post-quiescence invariant: `present` bit matches `slot.is_some()`, and
+        // `raw` matches either `slot`'s owned ptr (untagged), `0`, or a tagged static ptr.
+        let _g = s.lock.lock().unwrap();
+        let slot_val = unsafe { *s.slot.get() };
+        let raw_val = s.raw.load(Acquire);
+        let pres = (s.present.load(Acquire) & BIT) != 0;
+        match slot_val {
+            Some(v) => {
+                assert!(pres, "owned slot must have present bit set");
+                assert_eq!(raw_val, v, "owned slot raw pointer must match slot");
+                assert_eq!(raw_val & IMMORTAL_TAG, 0);
+            }
+            None => {
+                assert!(!pres, "empty slot must have present bit cleared");
+                assert!(
+                    raw_val == 0 || (raw_val & IMMORTAL_TAG) != 0,
+                    "empty slot must hold 0 or tagged immortal ptr, got {raw_val:#x}"
+                );
+            }
+        }
     }
 }

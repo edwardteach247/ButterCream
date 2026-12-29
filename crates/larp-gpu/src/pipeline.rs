@@ -64,6 +64,14 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: crate::memman::Spillable,
+    /// Verified immutable on-disk backing metadata for `container` (`113-build-z3r0 0f0560b`).
+    container_reload: Option<Reload>,
+    /// BLAKE3 disk-slice proof state for `container` (`0` = untried, `1` = verified, `2` = failed/none).
+    container_proved: std::sync::atomic::AtomicU8,
+    /// True once `container` RAM bytes were eligible and evicted to disk.
+    container_evicted: std::sync::atomic::AtomicBool,
+    /// Last `memman::now_s()` timestamp when `container` was used.
+    last_used_s: std::sync::atomic::AtomicU32,
     translated: OnceLock<Option<Translated>>,
     /// Pure console translation without `shader_replace`, lazily populated only
     /// if D3D12 refuses a pipeline built with a replaced shader (`01-vodka` `490597c`).
@@ -131,10 +139,24 @@ impl Shader {
         self.container.resident_len()
     }
 
-    /// Loads this shader's console container bytes (`rr_raw` sibling translation).
+    /// Loads this shader's console container bytes (`rr_raw` sibling translation),
+    /// touching idle-eviction recency and verifying BLAKE3 if previously evicted.
     #[inline]
     pub(crate) fn container(&self) -> crate::memman::Code<'_> {
-        self.container.get(crate::memman::Kind::Container)
+        self.last_used_s.store(crate::memman::now_s(), Ordering::Relaxed);
+        let code = self.container.get(crate::memman::Kind::Container);
+        if self.container_evicted.load(Ordering::Acquire)
+            && !code.is_empty()
+            && blake3::hash(&code).as_bytes() != &self.full_hash
+        {
+            tracing::error!(
+                stage = self.stage,
+                hash = %self.hash,
+                "shader: evicted container failed BLAKE3 verification on reload; returning empty"
+            );
+            return crate::memman::Code::Borrowed(&[]);
+        }
+        code
     }
 
     /// Opt-in `LARP_MEM`: exposes spillable container and DXIL slots to the RAM manager.
@@ -169,7 +191,7 @@ impl Shader {
     /// `rules_hash`, and returns the raw `emit_rules` digest for persistence.
     pub(crate) fn compute_and_seed_emit_rules_hash(&self) -> [u8; 32] {
         let _ = crate::hdr::hdr_enabled();
-        let container = self.container.get(crate::memman::Kind::Container);
+        let container = self.container();
         let emit_rules = larp_shader::emit::rules_for(&container);
         let _ = self.rules_hash.get_or_init(|| self.combine_rules_hash(emit_rules));
         emit_rules
@@ -179,7 +201,7 @@ impl Shader {
     pub(crate) fn rules_hash(&self) -> [u8; 32] {
         *self.rules_hash.get_or_init(|| {
             let _ = crate::hdr::hdr_enabled();
-            let container = self.container.get(crate::memman::Kind::Container);
+            let container = self.container();
             self.combine_rules_hash(larp_shader::emit::rules_for(&container))
         })
     }
@@ -192,7 +214,7 @@ impl Shader {
             return false;
         }
         *self.packs_outputs.get_or_init(|| {
-            let container = self.container.get(crate::memman::Kind::Container);
+            let container = self.container();
             !container.is_empty() && larp_shader::emit::hpairs::program_packs_outputs(&container)
         })
     }
@@ -244,21 +266,71 @@ pub(crate) fn kept() -> [u64; 4] {
     ]
 }
 
-/// Drops RAM copies of all disk-backed shader containers (`created-shaders.bin`)
-/// and translated DXIL bytecodes (`shader_cache`) after pipeline warmup drains,
-/// reclaiming ~950 MB of resident Rust heap with zero disk writes while keeping
-/// on-demand `seek_read` reload for any rare unseen pipeline compiled later.
+/// Idle duration (seconds) before disk-backed shader containers and translated
+/// DXIL bytecodes are BLAKE3-verified and evicted from RAM (`113-build-z3r0 0f0560b`).
+pub(crate) const SHADER_IDLE_EVICT_S: u32 = 30;
+
+#[inline]
+pub(crate) fn shader_idle_eligible(now_s: u32, last_used_s: u32, idle_s: u32) -> bool {
+    now_s.saturating_sub(last_used_s) >= idle_s
+}
+
+fn prove_once(proved: &std::sync::atomic::AtomicU8, reload: Option<&Reload>) -> bool {
+    match proved.load(Ordering::Acquire) {
+        1 => true,
+        2 => false,
+        _ => {
+            let ok = reload.is_some_and(Reload::verify_disk);
+            proved.store(if ok { 1 } else { 2 }, Ordering::Release);
+            ok
+        }
+    }
+}
+
+fn evict_translated_dxil(t: &Translated, now_s: u32, idle_s: u32) -> u64 {
+    if !shader_idle_eligible(now_s, t.last_used_s.load(Ordering::Relaxed), idle_s)
+        || t.dxil.resident_len() == 0
+        || !prove_once(&t.dxil_proved, t.reload.as_ref())
+        || !shader_idle_eligible(now_s, t.last_used_s.load(Ordering::Relaxed), idle_s)
+    {
+        return 0;
+    }
+    t.dxil_evicted.store(true, Ordering::Release);
+    t.dxil.evict_disk_backed()
+}
+
+/// Immediately drops RAM copies of all BLAKE3-verified disk-backed shader
+/// containers and translated DXIL bytecodes (used under commit pressure or
+/// initial post-warmup drain).
 pub(crate) fn evict_disk_backed() {
+    evict_idle_disk_backed(0);
+}
+
+/// Drops RAM copies of disk-backed shader containers (`created-shaders.bin`)
+/// and translated DXIL bytecodes (`shader_cache`) that have been idle for at
+/// least `idle_s` seconds and passed one-time BLAKE3 disk verification
+/// (`113-build-z3r0 0f0560b`). Re-loads on demand with BLAKE3 verification.
+pub(crate) fn evict_idle_disk_backed(idle_s: u32) {
     if matches!(std::env::var("LARP_KEEP_SHADER_RAM").ok().as_deref(), Some("1" | "true" | "on")) {
         return;
     }
     let Some(shaders) = mem_shaders() else { return };
+    evict_shader_slice(&shaders, crate::memman::now_s(), idle_s);
+}
+
+fn evict_shader_slice(shaders: &[Arc<Shader>], now_s: u32, idle_s: u32) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     let (mut freed_containers, mut freed_dxil, mut n_containers, mut n_dxil) = (0u64, 0u64, 0u64, 0u64);
-    for shader in &shaders {
-        // Evict container only once translated (or failed to translate) so any
-        // in-flight compile never re-reads its container seconds later.
-        if shader.translated.get().is_some() {
+    for shader in shaders {
+        // Evict container only once translated (or failed to translate), idle
+        // >= `idle_s`, and verified intact on disk via BLAKE3.
+        if shader.translated.get().is_some()
+            && shader_idle_eligible(now_s, shader.last_used_s.load(Relaxed), idle_s)
+            && shader.container.resident_len() > 0
+            && prove_once(&shader.container_proved, shader.container_reload.as_ref())
+            && shader_idle_eligible(now_s, shader.last_used_s.load(Relaxed), idle_s)
+        {
+            shader.container_evicted.store(true, Ordering::Release);
             let n = shader.container.evict_disk_backed();
             if n > 0 {
                 freed_containers += n;
@@ -269,7 +341,7 @@ pub(crate) fn evict_disk_backed() {
             }
         }
         if let Some(Some(t)) = shader.translated.get() {
-            let n = t.dxil.evict_disk_backed();
+            let n = evict_translated_dxil(t, now_s, idle_s);
             if n > 0 {
                 freed_dxil += n;
                 n_dxil += 1;
@@ -279,7 +351,7 @@ pub(crate) fn evict_disk_backed() {
             }
         }
         if let Some(Some(q)) = shader.quad.get() {
-            let n = q.dxil.evict_disk_backed();
+            let n = evict_translated_dxil(q, now_s, idle_s);
             if n > 0 {
                 freed_dxil += n;
                 n_dxil += 1;
@@ -287,7 +359,7 @@ pub(crate) fn evict_disk_backed() {
         }
         for extra in [&shader.unpacked, &shader.quad_unpacked, &shader.lists_unpacked, &shader.quad_lean_unpacked] {
             if let Some(Some(t)) = extra.get() {
-                let n = t.dxil.evict_disk_backed();
+                let n = evict_translated_dxil(t, now_s, idle_s);
                 if n > 0 {
                     freed_dxil += n;
                     n_dxil += 1;
@@ -295,29 +367,34 @@ pub(crate) fn evict_disk_backed() {
             }
         }
         if let Some(Some((t, _))) = shader.legacy_corner.get() {
-            let n = t.dxil.evict_disk_backed();
+            let n = evict_translated_dxil(t, now_s, idle_s);
             if n > 0 {
                 freed_dxil += n;
                 n_dxil += 1;
             }
         }
     }
-    if freed_containers + freed_dxil > 0 {
+    let total = freed_containers + freed_dxil;
+    if (idle_s == 0 && total > 0) || total >= (1 << 20) {
         tracing::info!(
+            idle_s,
             containers_mb = freed_containers >> 20,
             containers = n_containers,
             dxil_mb = freed_dxil >> 20,
             dxil = n_dxil,
-            total_mb = (freed_containers + freed_dxil) >> 20,
-            "shaders: evicted disk-backed warmup payloads from RAM (LARP_KEEP_SHADER_RAM=1 to retain)"
+            total_mb = total >> 20,
+            "shaders: evicted BLAKE3-verified idle payloads from RAM (LARP_KEEP_SHADER_RAM=1 to retain)"
         );
     }
-    crate::shader_cache::log_legacy_cache_stats();
-    // Release warmup-linked mesh+pixel DXIL bytecodes held in `MESH_LINK_CACHE`.
-    host::clear_mesh_link_cache();
-    // V3-4.5: Unmap sealed `ID3D12PipelineLibrary1` shards post-warmup (`-532 MB` RAM/WS;
-    // transparently re-opens on rare post-warmup miss).
-    blobs::evict_sealed_shards(0);
+    if idle_s == 0 {
+        crate::shader_cache::log_legacy_cache_stats();
+        // Release warmup-linked mesh+pixel DXIL bytecodes held in `MESH_LINK_CACHE`.
+        host::clear_mesh_link_cache();
+        // V3-4.5: Unmap sealed `ID3D12PipelineLibrary1` shards post-warmup (`-532 MB` RAM/WS;
+        // transparently re-opens on rare post-warmup miss).
+        blobs::evict_sealed_shards(0);
+    }
+    (freed_containers, freed_dxil)
 }
 
 /// The shared container for `bytes`.
@@ -366,11 +443,18 @@ fn shader_hashed_backed_with_cull(
             let composite = crate::postfx::is_composite(stage, &hash);
             let gloss = crate::ambient::gloss::layout(&hash, bytes);
             let cull = known_cull.unwrap_or_else(|| crate::cullfirst::of_container(stage, bytes));
+            let container_reload = backing
+                .as_ref()
+                .map(|(path, offset)| Reload::of_container(Arc::clone(path), *offset, bytes.len(), key));
             Arc::new(Shader {
                 stage,
                 full_hash: key,
                 hash,
                 container: crate::memman::Spillable::disk_backed(bytes.to_vec(), Some(*full.as_bytes()), backing),
+                container_reload,
+                container_proved: std::sync::atomic::AtomicU8::new(0),
+                container_evicted: std::sync::atomic::AtomicBool::new(false),
+                last_used_s: std::sync::atomic::AtomicU32::new(crate::memman::now_s()),
                 translated: OnceLock::new(),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
@@ -419,6 +503,12 @@ pub(crate) struct Translated {
     pub(crate) link_mesh: bool,
     /// Direct BLAKE3-verified disk-cache DXIL reload metadata (`12-funk-larp e0e770e3`, `W9C-7`).
     reload: Option<Reload>,
+    /// BLAKE3 disk-slice proof state for `dxil` (`0` = untried, `1` = verified, `2` = failed/none).
+    dxil_proved: std::sync::atomic::AtomicU8,
+    /// True once `dxil` RAM bytes were eligible and evicted to disk.
+    dxil_evicted: std::sync::atomic::AtomicBool,
+    /// Last `memman::now_s()` timestamp when `dxil` was used.
+    last_used_s: std::sync::atomic::AtomicU32,
     /// Optional DXIL store provenance when `LARP_STORE_PROVENANCE=1` (`57-larp-more-better`).
     #[allow(dead_code)]
     pub(crate) store_provenance: Option<larp_shader::StoreProvenance>,
@@ -426,22 +516,55 @@ pub(crate) struct Translated {
     plan: OnceLock<Arc<host::Plan>>,
 }
 
-/// Verified shed-DXIL reload entry (`12-funk-larp e0e770e3`, `W9C-7`): reads only the
-/// cached DXIL bytes on disk and accepts them only when length and BLAKE3 digest match.
+/// Verified shed-DXIL / container reload entry (`12-funk-larp e0e770e3`, `W9C-7`,
+/// `113-build-z3r0 0f0560b`): reads only the backing slice on disk and accepts
+/// it only when length and BLAKE3 digest match.
 #[derive(Clone)]
 struct Reload {
     path: Arc<std::path::Path>,
+    offset: u64,
     len: usize,
     digest: [u8; 32],
 }
 
 impl Reload {
     fn of(path: Arc<std::path::Path>, dxil: &[u8]) -> Self {
-        Self { path, len: dxil.len(), digest: *blake3::hash(dxil).as_bytes() }
+        Self {
+            path,
+            offset: crate::shader_cache::DXIL_OFFSET,
+            len: dxil.len(),
+            digest: *blake3::hash(dxil).as_bytes(),
+        }
+    }
+
+    fn of_container(path: Arc<std::path::Path>, offset: u64, len: usize, digest: [u8; 32]) -> Self {
+        Self { path, offset, len, digest }
     }
 
     fn matches(&self, dxil: &[u8]) -> bool {
         dxil.len() == self.len && blake3::hash(dxil).as_bytes() == &self.digest
+    }
+
+    #[cfg(windows)]
+    fn verify_disk(&self) -> bool {
+        use std::os::windows::fs::FileExt;
+        let Ok(file) = std::fs::File::open(&self.path) else {
+            return false;
+        };
+        let mut buf = vec![0u8; self.len];
+        let mut done = 0usize;
+        while done < self.len {
+            match file.seek_read(&mut buf[done..], self.offset + done as u64) {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => done += n,
+            }
+        }
+        blake3::hash(&buf).as_bytes() == &self.digest
+    }
+
+    #[cfg(not(windows))]
+    fn verify_disk(&self) -> bool {
+        false
     }
 }
 
@@ -467,7 +590,22 @@ fn coalesced_reload(key: usize, load: impl FnOnce() -> Option<Arc<[u8]>>) -> Opt
 impl Translated {
     #[inline]
     pub(crate) fn dxil(&self) -> crate::memman::Code<'_> {
-        self.dxil.get(crate::memman::Kind::Dxil)
+        self.last_used_s.store(crate::memman::now_s(), Ordering::Relaxed);
+        let code = self.dxil.get(crate::memman::Kind::Dxil);
+        if self.dxil_evicted.load(Ordering::Acquire)
+            && !code.is_empty()
+            && let Some(reload) = &self.reload
+            && !reload.matches(&code)
+        {
+            tracing::error!(
+                path = %reload.path.display(),
+                expected_len = reload.len,
+                actual_len = code.len(),
+                "shader: evicted DXIL failed BLAKE3 verification on reload; returning empty"
+            );
+            return crate::memman::Code::Borrowed(&[]);
+        }
+        code
     }
 
     /// Single-flight BLAKE3-verified direct DXIL reload from the shader cache entry
@@ -476,6 +614,7 @@ impl Translated {
     /// (`W22C-8`, `02-larpcity #1343`).
     #[allow(dead_code)]
     pub(crate) fn reload_verified_dxil(&self) -> Option<Arc<[u8]>> {
+        self.last_used_s.store(crate::memman::now_s(), Ordering::Relaxed);
         if let Some(reload) = &self.reload {
             let key = std::ptr::from_ref(self) as usize;
             let loaded = coalesced_reload(key, || {
@@ -541,6 +680,9 @@ impl Shader {
             replaced: false,
             link_mesh: false,
             reload: None,
+            dxil_proved: std::sync::atomic::AtomicU8::new(0),
+            dxil_evicted: std::sync::atomic::AtomicBool::new(false),
+            last_used_s: std::sync::atomic::AtomicU32::new(crate::memman::now_s()),
             store_provenance: None,
             plan: OnceLock::new(),
         }));
@@ -549,6 +691,10 @@ impl Shader {
             full_hash: self.full_hash,
             hash: format!("{}{}", self.hash, crate::host::shader_ab::B_SUFFIX),
             container: crate::memman::Spillable::empty(),
+            container_reload: None,
+            container_proved: std::sync::atomic::AtomicU8::new(0),
+            container_evicted: std::sync::atomic::AtomicBool::new(false),
+            last_used_s: std::sync::atomic::AtomicU32::new(crate::memman::now_s()),
             translated,
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
@@ -575,7 +721,7 @@ impl Shader {
         timed(
             &self.translated,
             || {
-                let container = self.container.get(crate::memman::Kind::Container);
+                let container = self.container();
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
                 let mut dxil_cache_path = None;
                 let force_space0 = crate::shader_replace::binds_space0_sampler(&self.hash, self.stage);
@@ -777,6 +923,9 @@ impl Shader {
                                 replaced: true,
                                 link_mesh: false,
                                 reload: None,
+                                dxil_proved: std::sync::atomic::AtomicU8::new(0),
+                                dxil_evicted: std::sync::atomic::AtomicBool::new(false),
+                                last_used_s: std::sync::atomic::AtomicU32::new(crate::memman::now_s()),
                                 store_provenance: None,
                                 plan: OnceLock::new(),
                             };
@@ -796,7 +945,7 @@ impl Shader {
                         }
                     }
                 }
-                let container = self.container.get(crate::memman::Kind::Container);
+                let container = self.container();
                 if container.is_empty() {
                     return None;
                 }
@@ -835,7 +984,7 @@ impl Shader {
     /// replaced shader (e.g. an incompatible third-party shader pack).
     pub(crate) fn unreplaced_translated(&self) -> Option<&Translated> {
         timed(&self.unreplaced, || {
-            let container = self.container.get(crate::memman::Kind::Container);
+            let container = self.container();
             if container.is_empty() {
                 return None;
             }
@@ -871,7 +1020,7 @@ impl Shader {
         }
         self.legacy_corner
             .get_or_init(|| {
-                let container = self.container.get(crate::memman::Kind::Container);
+                let container = self.container();
                 if container.is_empty()
                     || !larp_shader::emit::legacy::is_corner_eligible_container(&container)
                 {
@@ -910,6 +1059,9 @@ impl Shader {
                             replaced: false,
                             link_mesh: false,
                             reload: None,
+                            dxil_proved: std::sync::atomic::AtomicU8::new(0),
+                            dxil_evicted: std::sync::atomic::AtomicBool::new(false),
+                            last_used_s: std::sync::atomic::AtomicU32::new(crate::memman::now_s()),
                             store_provenance: None,
                             plan: OnceLock::new(),
                         };
@@ -934,7 +1086,7 @@ impl Shader {
     /// signature exceeds 64 DWORDs (`Whiskey` lean fallback).
     pub(crate) fn lists_translated(&self) -> Option<&Translated> {
         timed(&self.lists, || {
-            let container = self.container.get(crate::memman::Kind::Container);
+            let container = self.container();
             if container.is_empty() {
                 return None;
             }
@@ -979,6 +1131,9 @@ impl Shader {
                         replaced: true,
                         link_mesh: false,
                         reload: None,
+                        dxil_proved: std::sync::atomic::AtomicU8::new(0),
+                        dxil_evicted: std::sync::atomic::AtomicBool::new(false),
+                        last_used_s: std::sync::atomic::AtomicU32::new(crate::memman::now_s()),
                         store_provenance: None,
                         plan: OnceLock::new(),
                     };
@@ -990,7 +1145,7 @@ impl Shader {
                     "quad mask variant (lean): no .quad.dxil for replaced pixel program; falling back to translation"
                 );
             }
-            let container = self.container.get(crate::memman::Kind::Container);
+            let container = self.container();
             if container.is_empty() {
                 return None;
             }
@@ -1018,7 +1173,7 @@ impl Shader {
     /// or non-triangle topology (`26-mandy 3b20bede0`).
     pub(crate) fn unpacked_translated(&self) -> Option<&Translated> {
         timed(&self.unpacked, || {
-            let container = self.container.get(crate::memman::Kind::Container);
+            let container = self.container();
             if container.is_empty() {
                 return None;
             }
@@ -1050,7 +1205,7 @@ impl Shader {
             if self.stage != "pixel" {
                 return None;
             }
-            let container = self.container.get(crate::memman::Kind::Container);
+            let container = self.container();
             if container.is_empty() {
                 return None;
             }
@@ -1077,7 +1232,7 @@ impl Shader {
     /// Unpacked (`hpairs::Level::Off`) lean (`with_lists`) translation.
     pub(crate) fn lists_unpacked_translated(&self) -> Option<&Translated> {
         timed(&self.lists_unpacked, || {
-            let container = self.container.get(crate::memman::Kind::Container);
+            let container = self.container();
             if container.is_empty() {
                 return None;
             }
@@ -1108,7 +1263,7 @@ impl Shader {
             if self.stage != "pixel" {
                 return None;
             }
-            let container = self.container.get(crate::memman::Kind::Container);
+            let container = self.container();
             if container.is_empty() {
                 return None;
             }
@@ -1203,6 +1358,9 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         replaced: false,
         link_mesh: false,
         reload: None,
+        dxil_proved: std::sync::atomic::AtomicU8::new(0),
+        dxil_evicted: std::sync::atomic::AtomicBool::new(false),
+        last_used_s: std::sync::atomic::AtomicU32::new(crate::memman::now_s()),
         store_provenance: None,
         plan: OnceLock::new(),
     }));
@@ -1212,6 +1370,10 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         container: crate::memman::Spillable::empty(),
+        container_reload: None,
+        container_proved: std::sync::atomic::AtomicU8::new(0),
+        container_evicted: std::sync::atomic::AtomicBool::new(false),
+        last_used_s: std::sync::atomic::AtomicU32::new(crate::memman::now_s()),
         translated,
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
@@ -1347,6 +1509,9 @@ fn native_half(
         replaced: false,
         link_mesh,
         reload: None,
+        dxil_proved: std::sync::atomic::AtomicU8::new(0),
+        dxil_evicted: std::sync::atomic::AtomicBool::new(false),
+        last_used_s: std::sync::atomic::AtomicU32::new(crate::memman::now_s()),
         store_provenance,
         plan: OnceLock::new(),
     }
@@ -1364,7 +1529,7 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let container = shader.container.get(crate::memman::Kind::Container);
+    let container = shader.container();
     let Ok(c) = Container::parse(&container) else {
         return false;
     };
@@ -2848,5 +3013,165 @@ mod stream_tests {
         assert_eq!(super::KEPT[3].load(std::sync::atomic::Ordering::Relaxed), before + 4096);
         super::refund_evicted_dxil(4096);
         assert_eq!(super::KEPT[3].load(std::sync::atomic::Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn idle_eviction_verifies_blake3_and_rehydrates_cleanly() {
+        use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+        use std::sync::{Arc, OnceLock};
+
+        assert_eq!(super::SHADER_IDLE_EVICT_S, 30);
+        assert!(!super::shader_idle_eligible(50, 21, 30));
+        assert!(super::shader_idle_eligible(50, 20, 30));
+        assert!(super::shader_idle_eligible(50, 5, 30));
+        assert!(!super::shader_idle_eligible(10, 20, 30));
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-idle-evict-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c_path = dir.join("containers.bin");
+        let d_path = dir.join("entry.vsh");
+
+        let container_bytes = b"CONSOLE_CONTAINER_PAYLOAD_0123456789".to_vec();
+        let dxil_bytes = b"DXIL_TRANSLATED_PAYLOAD_9876543210".to_vec();
+        let c_hash = *blake3::hash(&container_bytes).as_bytes();
+        std::fs::write(&c_path, [&b"HDR!"[..], &container_bytes[..]].concat()).unwrap();
+        std::fs::write(&d_path, [&[0u8; crate::shader_cache::DXIL_OFFSET as usize], &dxil_bytes[..]].concat()).unwrap();
+
+        let c_arc: Arc<std::path::Path> = Arc::from(c_path.as_path());
+        let d_arc: Arc<std::path::Path> = Arc::from(d_path.as_path());
+        let host = larp_shader::emit::HostShader {
+            stage: larp_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            global_samplers_mask: 0,
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            user_data_reg: 0,
+            packed_t252: false,
+            direct_constants: Vec::new(),
+            direct_manifest: None,
+        };
+        let translated = super::Translated {
+            host,
+            dxil: crate::memman::Spillable::disk_backed(
+                dxil_bytes.clone(),
+                None,
+                Some((Arc::clone(&d_arc), crate::shader_cache::DXIL_OFFSET)),
+            ),
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced: false,
+            link_mesh: false,
+            reload: Some(super::Reload::of(Arc::clone(&d_arc), &dxil_bytes)),
+            dxil_proved: AtomicU8::new(0),
+            dxil_evicted: AtomicBool::new(false),
+            last_used_s: AtomicU32::new(100),
+            store_provenance: None,
+            plan: OnceLock::new(),
+        };
+        let shader = Arc::new(super::Shader {
+            stage: "compute",
+            full_hash: c_hash,
+            hash: "0123456789abcdef".into(),
+            container: crate::memman::Spillable::disk_backed(container_bytes.clone(), Some(c_hash), Some((Arc::clone(&c_arc), 4))),
+            container_reload: Some(super::Reload::of_container(Arc::clone(&c_arc), 4, container_bytes.len(), c_hash)),
+            container_proved: AtomicU8::new(0),
+            container_evicted: AtomicBool::new(false),
+            last_used_s: AtomicU32::new(100),
+            translated: OnceLock::from(Some(translated)),
+            unreplaced: OnceLock::new(),
+            quad: OnceLock::new(),
+            lists: OnceLock::new(),
+            quad_lean: OnceLock::new(),
+            unpacked: OnceLock::new(),
+            quad_unpacked: OnceLock::new(),
+            lists_unpacked: OnceLock::new(),
+            quad_lean_unpacked: OnceLock::new(),
+            legacy_corner: OnceLock::new(),
+            packs_outputs: OnceLock::new(),
+            cull: false,
+            composite: false,
+            taa2: false,
+            gloss: None,
+            ambient: None,
+            rules_hash: OnceLock::new(),
+            counted: false,
+        });
+
+        // Not idle yet: nothing evicted.
+        assert_eq!(super::evict_shader_slice(std::slice::from_ref(&shader), 129, 30), (0, 0));
+        assert_eq!(shader.container_resident_len(), container_bytes.len());
+        assert_eq!(shader.translated.get().unwrap().as_ref().unwrap().dxil_resident_len(), dxil_bytes.len());
+
+        // Idle >= 30 s with intact BLAKE3 backing: both evicted and re-hydrate identically.
+        assert_eq!(
+            super::evict_shader_slice(std::slice::from_ref(&shader), 130, 30),
+            (container_bytes.len() as u64, dxil_bytes.len() as u64)
+        );
+        assert_eq!(shader.container_resident_len(), 0);
+        assert_eq!(shader.translated.get().unwrap().as_ref().unwrap().dxil_resident_len(), 0);
+        assert_eq!(&*shader.container(), container_bytes.as_slice());
+        assert_eq!(&*shader.translated.get().unwrap().as_ref().unwrap().dxil(), dxil_bytes.as_slice());
+
+        // Tampered disk slice post-eviction fails BLAKE3 verification on reload (returns empty).
+        let mut bad_c = std::fs::read(&c_path).unwrap();
+        bad_c[4] ^= 0xFF;
+        std::fs::write(&c_path, &bad_c).unwrap();
+        let mut bad_d = std::fs::read(&d_path).unwrap();
+        bad_d[crate::shader_cache::DXIL_OFFSET as usize] ^= 0xFF;
+        std::fs::write(&d_path, &bad_d).unwrap();
+        assert!(shader.container().is_empty());
+        assert!(shader.translated.get().unwrap().as_ref().unwrap().dxil().is_empty());
+
+        // A shader whose disk slice fails initial BLAKE3 proof is NEVER evicted.
+        let unproved = Arc::new(super::Shader {
+            stage: "compute",
+            full_hash: c_hash,
+            hash: "fedcba9876543210".into(),
+            container: crate::memman::Spillable::disk_backed(container_bytes.clone(), Some(c_hash), Some((Arc::clone(&c_arc), 4))),
+            container_reload: Some(super::Reload::of_container(Arc::clone(&c_arc), 4, container_bytes.len(), c_hash)),
+            container_proved: AtomicU8::new(0),
+            container_evicted: AtomicBool::new(false),
+            last_used_s: AtomicU32::new(1),
+            translated: OnceLock::from(None),
+            unreplaced: OnceLock::new(),
+            quad: OnceLock::new(),
+            lists: OnceLock::new(),
+            quad_lean: OnceLock::new(),
+            unpacked: OnceLock::new(),
+            quad_unpacked: OnceLock::new(),
+            lists_unpacked: OnceLock::new(),
+            quad_lean_unpacked: OnceLock::new(),
+            legacy_corner: OnceLock::new(),
+            packs_outputs: OnceLock::new(),
+            cull: false,
+            composite: false,
+            taa2: false,
+            gloss: None,
+            ambient: None,
+            rules_hash: OnceLock::new(),
+            counted: false,
+        });
+        assert_eq!(super::evict_shader_slice(std::slice::from_ref(&unproved), 100, 30), (0, 0));
+        assert_eq!(unproved.container_proved.load(Ordering::Acquire), 2);
+        assert_eq!(unproved.container_resident_len(), container_bytes.len());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
