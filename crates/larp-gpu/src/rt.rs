@@ -1114,18 +1114,6 @@ fn rt_tlas_guard() -> bool {
     })
 }
 
-/// Default ON (`LARP_RT_STABLE_TOPS=0` disables): seeds newly allocated TLAS-eligible
-/// structure blocks with a clone of the empty TLAS so early readers never trace unbuilt
-/// memory (`W14A-13`, `67-moist-larp` `bc1e75d2`).
-fn parse_rt_stable_tops(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-}
-
-fn rt_stable_tops() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_rt_stable_tops(std::env::var("LARP_RT_STABLE_TOPS").ok().as_deref()))
-}
-
 /// The empty top level, built on a list of ours and run now.
 fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<(ID3D12Resource, u64)> {
     make_empty_with(host, device, true)
@@ -1392,15 +1380,11 @@ const TRANSIENT_UAV_MAX_BYTES: u64 = 64 << 20;
 const TRANSIENT_UAV_MAX_BYTES_HIGH: u64 = 128 << 20;
 const TRANSIENT_UAV_MAX_BYTES_ULTRA: u64 = 256 << 20;
 
-/// Whether RT transient scratch & IO buffer pooling is active (`LARP_RT_TRANSIENT_POOL`,
-/// default ON; `0`/`off`/`false`/`no` disables for A/B testing or minimal idle footprint).
+/// RT transient scratch & IO buffer pooling is always active (`LARP_RT_TRANSIENT_POOL`
+/// sunset in `NS3-4.4`; stub retained for `rt::buildq`).
 #[inline]
 fn transient_pool_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_RT_TRANSIENT_POOL")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    })
+    true
 }
 
 fn transient_uav_max_bytes_for(low_vram: bool, adapter_vram: u64) -> u64 {
@@ -1423,9 +1407,6 @@ static TRANSIENT_UAV_POOL: Mutex<TransientUavPool> = Mutex::new(TransientUavPool
 impl Drop for RecycledUav {
     fn drop(&mut self) {
         let Some(res) = self.resource.take() else { return };
-        if !transient_pool_enabled() {
-            return;
-        }
         let vram = host().map_or(0, |h| h.adapter_memory());
         let limit = transient_uav_max_bytes_for(crate::cardmem::low_vram(), vram);
         let mut pool = TRANSIENT_UAV_POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1443,9 +1424,8 @@ impl Drop for RecycledUav {
 
 fn take_transient_uav(size: u64, what: &'static str) -> Option<(ID3D12Resource, RecycledUav)> {
     let need = size.max(256).next_multiple_of(256);
-    let pooled = transient_pool_enabled();
     let drain_gen = TRANSIENT_UAV_DRAINS.load(Ordering::Acquire);
-    if pooled {
+    {
         let mut pool = TRANSIENT_UAV_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let best = pool
             .items
@@ -1460,11 +1440,7 @@ fn take_transient_uav(size: u64, what: &'static str) -> Option<(ID3D12Resource, 
             return Some((res.clone(), RecycledUav { resource: Some(res), cap, drain_gen }));
         }
     }
-    let cap = if pooled {
-        need.next_power_of_two().max(64 << 10)
-    } else {
-        need.next_multiple_of(64 << 10)
-    };
+    let cap = need.next_power_of_two().max(64 << 10);
     let res = buffer(cap, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, what)?;
     Some((res.clone(), RecycledUav { resource: Some(res), cap, drain_gen }))
 }
@@ -1499,9 +1475,6 @@ static TRANSIENT_RT_IO_POOL: Mutex<TransientRtIoPool> = Mutex::new(TransientRtIo
 impl Drop for RecycledRtIo {
     fn drop(&mut self) {
         let Some(res) = self.resource.take() else { return };
-        if !transient_pool_enabled() {
-            return;
-        }
         let mut pool = TRANSIENT_RT_IO_POOL.lock().unwrap_or_else(|e| e.into_inner());
         if !return_allowed(self.drain_gen, TRANSIENT_RT_IO_DRAINS.load(Ordering::Acquire)) {
             return;
@@ -1524,9 +1497,8 @@ fn take_transient_rt_io(
     what: &'static str,
 ) -> Option<(ID3D12Resource, RecycledRtIo, D3D12_RESOURCE_STATES)> {
     let need = size.max(256).next_multiple_of(256);
-    let pooled = transient_pool_enabled();
     let drain_gen = TRANSIENT_RT_IO_DRAINS.load(Ordering::Acquire);
-    if pooled {
+    {
         let mut pool = TRANSIENT_RT_IO_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let best = pool
             .items
@@ -1541,11 +1513,7 @@ fn take_transient_rt_io(
             return Some((res.clone(), RecycledRtIo { resource: Some(res), cap, state, drain_gen }, state));
         }
     }
-    let cap = if pooled {
-        need.next_power_of_two().max(64 << 10)
-    } else {
-        need.next_multiple_of(64 << 10)
-    };
+    let cap = need.next_power_of_two().max(64 << 10);
     let init_state = D3D12_RESOURCE_STATE_COMMON;
     let res = buffer(cap, init_state, what)?;
     Some((
@@ -3105,50 +3073,11 @@ static SLOTS: PostSlotRing<PostBuild> = PostSlotRing::new();
 /// idx_count, vtx_count, stride_word, idx_fmt, vtx_fmt, has_xform))` — NEVER
 /// transient `hdr[4..6]`!
 const BLAS_TPL_RING_CAP_LARGE: usize = 16384;
+#[cfg(test)]
 const BLAS_TPL_RING_CAP_LEGACY: usize = POST_RING_CAP;
 const BLAS_TPL_RING_PROBE_LARGE: usize = 32;
-const BLAS_TPL_RING_PROBE_LEGACY: usize = POST_RING_PROBE;
-
-#[inline]
-fn parse_blas_tpl_large(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        )
-    })
-}
-
 #[cfg(test)]
-#[inline]
-fn blas_tpl_cap_for(raw: Option<&str>) -> usize {
-    if parse_blas_tpl_large(raw) {
-        BLAS_TPL_RING_CAP_LARGE
-    } else {
-        BLAS_TPL_RING_CAP_LEGACY
-    }
-}
-
-#[inline]
-fn blas_tpl_large_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        parse_blas_tpl_large(std::env::var("LARP_RT_BLAS_TPL_LARGE").ok().as_deref())
-    })
-}
-
-#[inline]
-fn parse_blas_tpl_admit(raw: Option<&str>) -> bool {
-    parse_blas_tpl_large(raw)
-}
-
-#[inline]
-fn blas_tpl_admit_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        parse_blas_tpl_admit(std::env::var("LARP_RT_BLAS_TPL_ADMIT").ok().as_deref())
-    })
-}
+const BLAS_TPL_RING_PROBE_LEGACY: usize = POST_RING_PROBE;
 
 struct BlasTemplate {
     sem_hash: u64,
@@ -3223,13 +3152,11 @@ impl BlasTemplateStats {
 }
 
 struct BlasTemplateRing {
-    /// Lazily heap-allocated ring (`BLAS_TPL_RING_CAP_LARGE` by default, or
-    /// `BLAS_TPL_RING_CAP_LEGACY` when `LARP_RT_BLAS_TPL_LARGE=0`) for zero `.bss` bloat.
+    /// Lazily heap-allocated ring (`BLAS_TPL_RING_CAP_LARGE`) for zero `.bss` bloat.
     table: OnceLock<BlasTemplateTable>,
-    /// Fixed capacity override for unit tests (`0` = follow `LARP_RT_BLAS_TPL_LARGE`).
+    /// Fixed capacity override for unit tests (`0` = `BLAS_TPL_RING_CAP_LARGE`).
+    #[cfg(test)]
     cap_override: usize,
-    /// Optional 2-hit admission-filter override for unit tests (`None` = follow `LARP_RT_BLAS_TPL_ADMIT`).
-    admit_override: Option<bool>,
     count: AtomicU64,
     epoch: AtomicU64,
     hits: AtomicU64,
@@ -3245,8 +3172,8 @@ impl BlasTemplateRing {
     const fn new() -> Self {
         Self {
             table: OnceLock::new(),
+            #[cfg(test)]
             cap_override: 0,
-            admit_override: None,
             count: AtomicU64::new(0),
             epoch: AtomicU64::new(1),
             hits: AtomicU64::new(0),
@@ -3261,21 +3188,10 @@ impl BlasTemplateRing {
 
     #[cfg(test)]
     fn with_capacity(cap: usize) -> Self {
-        Self::with_capacity_impl(cap, None)
-    }
-
-    #[cfg(test)]
-    fn with_capacity_and_admit(cap: usize, admit_enabled: bool) -> Self {
-        Self::with_capacity_impl(cap, Some(admit_enabled))
-    }
-
-    #[cfg(test)]
-    fn with_capacity_impl(cap: usize, admit_override: Option<bool>) -> Self {
         assert!(cap.is_power_of_two() && cap >= POST_RING_PROBE);
         Self {
             table: OnceLock::new(),
             cap_override: cap,
-            admit_override,
             count: AtomicU64::new(0),
             epoch: AtomicU64::new(1),
             hits: AtomicU64::new(0),
@@ -3289,19 +3205,12 @@ impl BlasTemplateRing {
     }
 
     #[inline]
-    fn admit_enabled(&self) -> bool {
-        self.admit_override.unwrap_or_else(blas_tpl_admit_enabled)
-    }
-
-    #[inline]
     fn configured_cap(&self) -> usize {
+        #[cfg(test)]
         if self.cap_override != 0 {
-            self.cap_override
-        } else if blas_tpl_large_enabled() {
-            BLAS_TPL_RING_CAP_LARGE
-        } else {
-            BLAS_TPL_RING_CAP_LEGACY
+            return self.cap_override;
         }
+        BLAS_TPL_RING_CAP_LARGE
     }
 
     #[inline]
@@ -3319,11 +3228,14 @@ impl BlasTemplateRing {
             debug_assert!(cap.is_power_of_two() && cap >= POST_RING_PROBE);
             let mut slots = Vec::with_capacity(cap);
             slots.resize_with(cap, BlasTemplateSlot::empty);
+            #[cfg(test)]
             let probe = if cap >= BLAS_TPL_RING_CAP_LARGE {
                 BLAS_TPL_RING_PROBE_LARGE
             } else {
                 BLAS_TPL_RING_PROBE_LEGACY
             };
+            #[cfg(not(test))]
+            let probe = BLAS_TPL_RING_PROBE_LARGE;
             BlasTemplateTable {
                 slots: slots.into_boxed_slice(),
                 mask: cap - 1,
@@ -3396,15 +3308,12 @@ impl BlasTemplateRing {
         None
     }
 
-    /// Lock-free 2-hit admission filter (gated by `LARP_RT_BLAS_TPL_ADMIT`, default ON).
+    /// Lock-free 2-hit admission filter (always on).
     /// Returns `true` only on the 2nd sighting of the exact same `(dest, sem_hash)` so
     /// 1-hit dynamic BLAS `sem_hash` churn never allocates `Arc<BlasTemplate>`, locks
     /// `writers`, or evicts a live static template.
     #[inline]
     fn admit(&self, dest: u64, sem_hash: u64) -> bool {
-        if !self.admit_enabled() {
-            return true;
-        }
         if dest == 0 || sem_hash == 0 {
             return false;
         }
@@ -6928,22 +6837,7 @@ fn needs_rehydrate_staging(rehydrate: bool, compact_rehydrates: bool, job: &Job)
         && job.info.ResultDataMaxSizeInBytes >= slim::REHYDRATE_COMPACT_MIN_BYTES
 }
 
-/// `W14C-6`: separate compacted and uncompacted persistent BLAS slabs and pack the
-/// busiest compatible slab first (`LARP_RT_COMPACT_SEGREGATE`, default ON unless `0|off|false|no`).
-fn compact_segregate() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_RT_COMPACT_SEGREGATE")
-                .ok()
-                .map(|v| v.trim().to_ascii_lowercase())
-                .as_deref(),
-            Some("0" | "off" | "false" | "no")
-        )
-    })
-}
-
-/// Pure slab selection helper for `LARP_RT_COMPACT_SEGREGATE` (`W14C-6`).
+/// Pure slab selection helper for compact slab segregation (`W14C-6`).
 #[cfg_attr(not(test), allow(dead_code))]
 fn pick_slab_id(
     mut slabs: impl Iterator<Item = (u64, bool, u64, u64, bool)>,
@@ -6964,7 +6858,7 @@ fn pick_slab_id(
 }
 
 fn try_take_existing_slab(s: &mut Slabs, len: u64, slab_own: u64, staging: bool) -> (Option<Lease>, Option<ID3D12Resource>) {
-    try_take_existing_slab_mode(s, len, slab_own, staging, false, !staging && compact_segregate())
+    try_take_existing_slab_mode(s, len, slab_own, staging, false, !staging)
 }
 
 fn try_take_existing_slab_mode(
@@ -7808,8 +7702,7 @@ fn seed_top(
     size: u64,
     gpu: u64,
 ) -> Option<Seed> {
-    if !rt_stable_tops()
-        || ready.empty_size == 0
+    if ready.empty_size == 0
         || size < ready.empty_size
         || !top_asks().range(..=size).any(|(_, count)| *count > 0)
     {
@@ -8613,12 +8506,11 @@ pub(crate) fn walks_bound(hash: &str) {
 /// On AMD GPUs, dispatches that walk unbuilt console BVH structures read
 /// unmapped/zero title addresses and fault GPUVM (`09-darner` `6ec4dfb1`,
 /// `12-funk-larp` `6f13867`). Default ON for native Windows AMD; overridden by
-/// `LARP_SKIP_UNBUILT_RT=0|1` (or `off|on`, preserving legacy `LARP_KEEP_UNBUILT_WALKS=1`
-/// when `LARP_SKIP_UNBUILT_RT` is unset).
-fn skip_unbuilt_on(asked: Option<&str>, keep_legacy: bool, native_amd: bool) -> bool {
+/// `LARP_SKIP_UNBUILT_RT=0|1` (or `off|on`).
+fn skip_unbuilt_on(asked: Option<&str>, native_amd: bool) -> bool {
     match parse_rt_bool_override(asked) {
         Some(v) => v,
-        None => native_amd && !keep_legacy,
+        None => native_amd,
     }
 }
 
@@ -8627,8 +8519,7 @@ pub(crate) fn drop_unbuilt_walks() -> bool {
     *ON.get_or_init(|| {
         let native_amd = crate::vendor::vendor() == crate::vendor::AMD && !crate::host::on_wine();
         let asked = std::env::var("LARP_SKIP_UNBUILT_RT").ok();
-        let keep_legacy = std::env::var_os("LARP_KEEP_UNBUILT_WALKS").is_some_and(|v| v == "1");
-        let on = skip_unbuilt_on(asked.as_deref(), keep_legacy, native_amd);
+        let on = skip_unbuilt_on(asked.as_deref(), native_amd);
         if on {
             tracing::info!(
                 native_amd,
@@ -9109,41 +9000,12 @@ fn clear_refusals(jobs: &[Job]) {
     }
 }
 
-/// `LARP_RT_REFIT_LEASE` (default ON; `0`/`off`/`false`/`no` disables;
-/// `W9A-12` / `55-larp-lite`, GPL-3.0-or-later): routes an un-updatable/oversized
-/// or prebuilt/rehydrated BLAS `PERFORM_UPDATE` into a persistent layer `Lease`
-/// mapped at the title's destination instead of calling `gone()`, keeps standing
-/// structures on refused updates, falls back to layer scratch when title scratch
-/// is short/missing, and orders bottom-level builds ahead of top-level builds.
-#[inline(always)]
-fn refit_lease() -> bool {
-    static CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
-    let v = CACHE.load(Ordering::Relaxed);
-    if v != u8::MAX {
-        return v != 0;
-    }
-    refit_lease_init(&CACHE)
-}
-
-#[cold]
-#[inline(never)]
-fn refit_lease_init(cache: &std::sync::atomic::AtomicU8) -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    let on = *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_RT_REFIT_LEASE").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(
-            on,
-            "LARP_RT_REFIT_LEASE: un-updatable/oversized refits build in a layer lease; refused refits preserve \
-             standing BLASes (LARP_RT_REFIT_LEASE=0 disables)"
-        );
-        on
-    });
-    cache.store(u8::from(on), Ordering::Release);
-    on
-}
-
+/// Refit-lease routing (`W9A-12` / `55-larp-lite`, GPL-3.0-or-later, always on):
+/// routes an un-updatable/oversized or prebuilt/rehydrated BLAS `PERFORM_UPDATE`
+/// into a persistent layer `Lease` mapped at the title's destination instead of
+/// calling `gone()`, keeps standing structures on refused updates, falls back to
+/// layer scratch when title scratch is short/missing, and orders bottom-level
+/// builds ahead of top-level builds.
 static REFIT: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 const R_LEASES: usize = 0;
 const R_LEASE_UPDATES: usize = 1;
@@ -9157,9 +9019,6 @@ const R_NO_LEASE: usize = 8;
 static REFIT_SAID: Mutex<[u64; 9]> = Mutex::new([0; 9]);
 
 fn refit_line() {
-    if !refit_lease() {
-        return;
-    }
     let now: [u64; 9] = std::array::from_fn(|i| REFIT[i].load(Ordering::Relaxed));
     {
         let mut said = REFIT_SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -9486,7 +9345,6 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             }
         }
     };
-    let refit_lease_on = refit_lease();
     // O(1) prior-dest lookup for batches > 8 entries (reuses TLS map capacity).
     let mut seen_dests: Option<crate::host::FastMap<u64, usize>> = (n > 8).then(|| {
         let mut map = take_seen_dests_scratch();
@@ -9604,7 +9462,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             let plan = job.reservation_with_prior(prior_job, || standing.as_ref().and_then(|st| st.ready_source));
             let need = plan.bytes;
             let update = !job.top && job.flags & 0x20 != 0;
-            let keep_update = update && refit_lease_on;
+            let keep_update = update;
             let mut probed_block: Option<Option<BlockRange>> = None;
             if keep_update && !has_prior_same_dest && built_key.is_none() {
                 let (decision, probed) = refit_route(dest, &job, standing.as_ref(), plan.updating(), need);
@@ -9755,7 +9613,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             if let Some(map) = seen_dests.as_mut() {
                 map.insert(dest, idx);
             }
-        } else if refit_lease_on && w[2] != 0 && (w[3] & 0x20) != 0 && prior_idx.is_none() {
+        } else if w[2] != 0 && (w[3] & 0x20) != 0 && prior_idx.is_none() {
             // `LARP_RT_REFIT_LEASE`: a BLAS update refused for its inputs leaves any
             // standing host structure untouched rather than deleting it for all future frames.
             let is_standing = standing.is_some();
@@ -9917,16 +9775,7 @@ fn post_asks_from(n: u32, at: u64) -> OneOrMany<u64> {
 
 /// `W9C-5` (`41-allan 51dd661`): promote static rehydrated BLAS geometries whose
 /// console dehydrated BVH leaves are 100% opaque to hardware `GEOMETRY_FLAG_OPAQUE`
-/// (`LARP_RT_LEAF_OPAQUE`, default ON; `0`/`off`/`false`/`no` disables).
-fn leaf_opaque_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_RT_LEAF_OPAQUE").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        })
-    })
-}
-
+/// (always on).
 static LEAF_OPAQUE_PROMOTED: AtomicU64 = AtomicU64::new(0);
 static LEAF_OPAQUE_LOGGED: std::sync::Once = std::sync::Once::new();
 const LEAF_OPAQUE_MAX_LEAVES: u32 = 1 << 22;
@@ -10006,7 +9855,7 @@ fn scan_leaf_chunk(
 }
 
 fn promote_opaque_from_leaves(job: &mut Job, source: u64, cpu: u64, i: u64, geom_vbs: &[u64]) {
-    if !leaf_opaque_enabled() || !omm::tier0_enabled() || job.top || job.geometries.is_empty() || source == 0 {
+    if !omm::tier0_enabled() || job.top || job.geometries.is_empty() || source == 0 {
         return;
     }
     const STACK_GEOMS: usize = 64;
@@ -10143,7 +9992,7 @@ fn promote_opaque_from_leaves(job: &mut Job, source: u64, cpu: u64, i: u64, geom
                 tier0_hit_records_synced,
                 tier0_non_opaque_kept,
                 tier0_guard_blocked,
-                "host ray tracing: Tier-0 OMM FLAG_OPAQUE leaf promotion active (LARP_OMM_TIER0_OPAQUE=0 / LARP_RT_LEAF_OPAQUE=0 disables)"
+                "host ray tracing: Tier-0 OMM FLAG_OPAQUE leaf promotion active (LARP_OMM_TIER0_OPAQUE=0 disables)"
             );
         });
     }
@@ -16257,7 +16106,6 @@ fn record_jobs(
     // level's instance array (skipped when SM 6.10 Position Fetch or slim mode doesn't read copies: V2-Bug #006).
     let skip_pos_slim = slim::skip_positions();
     let write_array = writes_position_arrays();
-    let refit_lease_on = refit_lease();
     // `W8C-1` (DXR 1.2 Hardware Opacity Micromaps): first-BLAS linkage fix
     // (`omm::linkable()` is a single relaxed atomic load when disabled).
     let omm_enabled = omm::linkable() && omm::is_capture_active() && omm::tier_1_2_supported(&ready.device);
@@ -17034,10 +16882,7 @@ fn record_jobs(
                     }
                     let full = omm_info.ResultDataMaxSizeInBytes;
                     let fits_block = job.block.as_ref().is_none_or(|b| full <= b.range);
-                    let fits_scratch = job
-                        .scratch
-                        .is_none_or(|(_, range)| omm_info.ScratchDataSizeInBytes <= range || refit_lease_on);
-                    if full > 0 && fits_block && fits_scratch {
+                    if full > 0 && fits_block {
                         chosen_omm = Some((pin, omm_info, omm_sig, omm_arrays));
                     } else {
                         omm::note_match_fit();
@@ -17306,7 +17151,7 @@ fn record_jobs(
             // existing RT structures stay alive instead of being dropped via `gone()`.
             let use_layer_scratch = if title_scratch_short {
                 C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
-                if refit_lease_on && (!job.top && (job.flags & 0x20 != 0 || job.leased)) {
+                if !job.top && (job.flags & 0x20 != 0 || job.leased) {
                     REFIT[R_LAYER_SCRATCH].fetch_add(1, Ordering::Relaxed);
                 }
                 true
@@ -18046,7 +17891,7 @@ fn record_jobs(
                     is_top,
                     force_all_now,
                 );
-                if hazard.top && refit_lease_on {
+                if hazard.top {
                     REFIT[R_TOP_BARRIERS].fetch_add(1, Ordering::Relaxed);
                 }
                 let need_dest = hazard.dest || hazard.top || hazard.bottom || force_all_now;
@@ -21151,7 +20996,7 @@ pub(crate) fn second() {
                 blas_template_evicts_sem_change = st.evicts_sem_change,
                 blas_template_evicts_gone = st.evicts_gone,
                 blas_template_admit_rejected = st.admit_rejected,
-                blas_template_admit_enabled = blas_tpl_admit_enabled(),
+                blas_template_admit_enabled = true,
                 blas_template_cap = st.cap,
                 "rt::blas_templates (Stage 0)"
             );
@@ -23515,7 +23360,7 @@ mod live_parts_tests {
 
     #[test]
     fn w14a13_tlas_visibility_and_env_guards() {
-        use super::{Recorded, from_newest_submitted, parse_rt_stable_tops, parse_rt_tlas_guard, visible_version};
+        use super::{Recorded, from_newest_submitted, parse_rt_tlas_guard, visible_version};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -23548,8 +23393,6 @@ mod live_parts_tests {
 
         assert!(!parse_rt_tlas_guard(None));
         assert!(parse_rt_tlas_guard(Some("1")));
-        assert!(parse_rt_stable_tops(None));
-        assert!(!parse_rt_stable_tops(Some("0")));
 
         // WL-A6 invariant: never emit SM6 isfinite() in CS 5.1 RT shader code (comments excluded).
         let has_code_isfinite = |src: &str| {
@@ -24146,11 +23989,10 @@ mod live_parts_tests {
             rt_max_concurrent_builds_for, skip_unbuilt_on, stage_post_build_in_vram_for, update_scratch,
         };
         // 12-funk-larp 6f13867: skip unbuilt RT default ON on native AMD only.
-        assert!(skip_unbuilt_on(None, false, true));
-        assert!(!skip_unbuilt_on(None, true, true));
-        assert!(!skip_unbuilt_on(None, false, false));
-        assert!(!skip_unbuilt_on(Some("0"), false, true));
-        assert!(skip_unbuilt_on(Some("1"), true, false));
+        assert!(skip_unbuilt_on(None, true));
+        assert!(!skip_unbuilt_on(None, false));
+        assert!(!skip_unbuilt_on(Some("0"), true));
+        assert!(skip_unbuilt_on(Some("1"), false));
 
         // 01-vodka #4979 & 62-linkoarts #4910: RDNA 2 scoped defaults (RDNA 3/4 stay off).
         assert!(order_position_copies_for(None, true, false));
@@ -24228,20 +24070,13 @@ mod live_parts_tests {
         assert_eq!(st.evicts_gone, 1);
         assert_eq!(st.evicts_total(), 1);
         assert_eq!(st.hit_pct(), 25.0);
-        assert_eq!(st.cap, super::blas_tpl_cap_for(std::env::var("LARP_RT_BLAS_TPL_LARGE").ok().as_deref()));
+        assert_eq!(st.cap, super::BLAS_TPL_RING_CAP_LARGE);
     }
 
     #[test]
-    fn blas_template_large_cap_and_kill_switch() {
+    fn blas_template_large_cap_retains_working_set() {
         assert_eq!(super::BLAS_TPL_RING_CAP_LARGE, 16384);
         assert_eq!(super::BLAS_TPL_RING_CAP_LEGACY, 2048);
-        assert_eq!(super::blas_tpl_cap_for(None), 16384);
-        assert_eq!(super::blas_tpl_cap_for(Some("1")), 16384);
-        assert_eq!(super::blas_tpl_cap_for(Some("0")), 2048);
-        assert_eq!(super::blas_tpl_cap_for(Some(" 0 ")), 2048);
-        assert_eq!(super::blas_tpl_cap_for(Some("false")), 2048);
-        assert_eq!(super::blas_tpl_cap_for(Some("off")), 2048);
-        assert_eq!(super::blas_tpl_cap_for(Some("no")), 2048);
 
         let working_set = 4096usize;
         let large = super::BlasTemplateRing::with_capacity(super::BLAS_TPL_RING_CAP_LARGE);
@@ -24423,10 +24258,7 @@ mod live_parts_tests {
         };
 
         // (a) 1-hit dynamic thrash on the same `dest` is rejected with 0 inserts.
-        let ring = super::BlasTemplateRing::with_capacity_and_admit(
-            super::BLAS_TPL_RING_CAP_LEGACY,
-            true,
-        );
+        let ring = super::BlasTemplateRing::with_capacity(super::BLAS_TPL_RING_CAP_LEGACY);
         let dyn_dest = 0x6000_0000u64;
         let mut inserts = 0u64;
         for h in 1..=64u64 {
@@ -24517,37 +24349,6 @@ mod live_parts_tests {
         );
         assert!(ring.admit(static_dest, h_new));
         assert_eq!(ring.stats().evicts_gone, 1);
-    }
-
-    #[test]
-    fn blas_tpl_admit_kill_switch_restores_1hit_insert() {
-        assert!(super::parse_blas_tpl_admit(None));
-        assert!(super::parse_blas_tpl_admit(Some("1")));
-        assert!(!super::parse_blas_tpl_admit(Some("0")));
-        assert!(!super::parse_blas_tpl_admit(Some(" 0 ")));
-        assert!(!super::parse_blas_tpl_admit(Some("false")));
-        assert!(!super::parse_blas_tpl_admit(Some("off")));
-        assert!(!super::parse_blas_tpl_admit(Some("no")));
-
-        let ring = super::BlasTemplateRing::with_capacity_and_admit(
-            super::BLAS_TPL_RING_CAP_LEGACY,
-            false,
-        );
-        let dest = 0x8000_0000u64;
-        let h = 0x4242u64;
-        assert!(ring.admit(dest, h), "kill-switch=0 must admit on first sighting");
-        ring.insert(
-            dest,
-            std::sync::Arc::new(super::BlasTemplate {
-                sem_hash: h,
-                copy_len: (128, 4),
-                decode_bytes: 0,
-                decode_plan: Box::new([]),
-            }),
-        );
-        assert!(ring.get_matching(dest, h).is_some());
-        assert_eq!(ring.stats().admit_rejected, 0);
-        assert_eq!(ring.stats().hits, 1);
     }
 
     #[test]
