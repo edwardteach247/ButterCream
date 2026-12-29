@@ -1181,6 +1181,33 @@ const fn classify_fast_fed_buf_mirror(
     }
 }
 
+/// Whether [`HostHeap::let_go`] must acquire `made_locks` and clear `index`.
+/// Returns `true` whenever `prev_made != 0` (including [`BATCH_PENDING`], so
+/// callers wait for in-flight `mirror_batch` Phase 2 writes via `lock_made_slot`),
+/// or when the slot still keeps a host resource, buffer bit, installed shadow,
+/// or registry-texture bit.
+#[inline(always)]
+const fn slot_needs_let_go(
+    prev_made: u64,
+    keeps: bool,
+    is_buffer: bool,
+    has_installed: bool,
+    is_reg_tex: bool,
+) -> bool {
+    prev_made != 0 || keeps || is_buffer || has_installed || is_reg_tex
+}
+
+/// Pure policy gate for `S-08`: skip host descriptor heap mirroring on
+/// persistent table slots only for view heaps (`VIEWS_KIND`) when direct
+/// SM 6.6 bindless tracking (`grc_flush.rs` RT AS handle lookup) is off.
+#[inline(always)]
+pub(super) const fn should_skip_persistent_mirror_run(
+    is_views_kind: bool,
+    bindless_tracking_active: bool,
+) -> bool {
+    is_views_kind && !bindless_tracking_active
+}
+
 struct ChangedSlots {
     bits: Box<[std::sync::atomic::AtomicU64]>,
     summary: Box<[std::sync::atomic::AtomicU64]>,
@@ -4288,6 +4315,86 @@ impl HostHeap {
         true
     }
 
+    /// Lets go of title slot `index` (the title's descriptor at `handle`),
+    /// whose record nothing reads through the host slot from here on
+    /// (`crate::tablefill::persistent_slot`): null, showing no texture of the
+    /// registry, no buffer view, and no installed buffer shadow. Fast-returns
+    /// lock-free when the slot was never made or was already let go.
+    pub(crate) fn let_go(&self, index: u32, handle: u64) {
+        if index >= self.count {
+            return;
+        }
+        let reg_word = (index as usize) >> 6;
+        let reg_bit = 1u64 << (index & 63);
+        let is_reg_tex = self
+            .is_registry_tex
+            .get(reg_word)
+            .is_some_and(|w| w.load(Acquire) & reg_bit != 0);
+        let prev = self.made[index as usize].load(Acquire);
+        if !slot_needs_let_go(
+            prev,
+            self.keeps(index),
+            self.is_buffer_bit(index),
+            self.has_installed_bit(index),
+            is_reg_tex,
+        ) {
+            return;
+        }
+        let (mut installed, prev_locked) = self.lock_made_slot(index);
+        let is_reg_tex_locked = self
+            .is_registry_tex
+            .get(reg_word)
+            .is_some_and(|w| w.load(Relaxed) & reg_bit != 0);
+        if !slot_needs_let_go(
+            prev_locked,
+            self.keeps(index),
+            self.is_buffer_bit(index),
+            self.has_installed_bit(index),
+            is_reg_tex_locked,
+        ) {
+            return;
+        }
+        if prev_locked != 0 {
+            self.unmake(index);
+            if self.indirection.is_none() {
+                self.set_shift(index, 0);
+                self.dirty_ring.record_dirty(index);
+            }
+            if let Some(k) = self.sweep_kind.get(index as usize) {
+                store_u8_if_changed(k, NULL_KIND_OTHER, Relaxed);
+            }
+        } else if self.keeps(index) {
+            if self.indirection.is_some() {
+                self.retire_phys_slot_with_key(index, 0);
+            } else if let Some(phys) = self.phys_slot(index) {
+                if !self.sampler {
+                    null_view(self.cpu(phys));
+                    store_u8_if_changed(
+                        &self.null_kind[phys as usize],
+                        NULL_KIND_DEFAULT_SRV,
+                        Relaxed,
+                    );
+                }
+                self.set_shift(phys, 0);
+                self.keep(phys, None);
+            }
+            if let Some(k) = self.sweep_kind.get(index as usize) {
+                store_u8_if_changed(k, NULL_KIND_OTHER, Relaxed);
+            }
+        }
+        if self.has_installed_bit(index) {
+            self.buffer_users.publish(&mut installed, index, None, None, None);
+            self.set_installed_bit(index, false);
+        }
+        self.note_buffer(index, None, true);
+        if is_reg_tex_locked
+            && let Some(w) = self.is_registry_tex.get(reg_word)
+        {
+            w.fetch_and(!reg_bit, Relaxed);
+        }
+        crate::texevents::not_shown(handle);
+    }
+
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
         self.phys_slot(index).is_some_and(|p| self.kept.is_some(p as usize))
@@ -6147,6 +6254,41 @@ fn view_object_addr(view: &View) -> u64 {
                 let _ = self.make_from_with(base + i, handle, By::Write, Again::No, true, None, None, false);
             }
         }
+    }
+
+    /// Like [`HostHeap::mirror_copied_run_discard`], for view runs that overlap
+    /// at least one persistent table (`crate::tablefill::persistent_overlaps`):
+    /// lets go of persistent slots instead of mirroring them and returns how
+    /// many persistent slots were skipped.
+    pub(super) fn mirror_copied_run_discard_skip_persistent(
+        &self,
+        base: u32,
+        dst: u64,
+        step: u64,
+        count: u32,
+    ) -> u64 {
+        let fast_on = Self::copy_run_fast_enabled();
+        let mut skipped = 0u64;
+        for i in 0..count {
+            let handle = dst + u64::from(i) * step;
+            if crate::tablefill::persistent_slot(handle) {
+                self.let_go(base + i, handle);
+                skipped += 1;
+                continue;
+            }
+            if i + 4 < count {
+                self.prefetch_mirror_slot(base + i + 4);
+            }
+            // Read matching 64-bit lanes (same store width as `[u64; 4]` in `copy_run`)
+            // so Zen 4 forwards cleanly without narrow-load stall.
+            // SAFETY: `handle` was just written by `copy_run` (`step == 32` for view heaps).
+            let [w0, w1] = unsafe { (handle as *const [u64; 2]).read_unaligned() };
+            let head = [w0 as u32, (w0 >> 32) as u32, w1 as u32];
+            if !self.try_mirror_discard_fast(base + i, handle, true, Some(head), fast_on) {
+                let _ = self.make_from_with(base + i, handle, By::Write, Again::No, true, None, None, false);
+            }
+        }
+        skipped
     }
 
     /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
@@ -12906,6 +13048,77 @@ mod tests {
                     "empty slot must hold 0 or tagged immortal ptr, got {raw_val:#x}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn let_go_predicate_and_persistent_skip_policy() {
+        assert!(!slot_needs_let_go(0, false, false, false, false));
+        assert!(slot_needs_let_go(1, false, false, false, false));
+        assert!(slot_needs_let_go(BATCH_PENDING, false, false, false, false));
+        assert!(slot_needs_let_go(0, true, false, false, false));
+        assert!(slot_needs_let_go(0, false, true, false, false));
+        assert!(slot_needs_let_go(0, false, false, true, false));
+        assert!(slot_needs_let_go(0, false, false, false, true));
+
+        assert!(should_skip_persistent_mirror_run(true, false));
+        assert!(!should_skip_persistent_mirror_run(true, true));
+        assert!(!should_skip_persistent_mirror_run(false, false));
+        assert!(!should_skip_persistent_mirror_run(false, true));
+    }
+
+    #[test]
+    fn let_go_clears_slot_and_skips_empty_slots_without_locking() {
+        if host().is_none() {
+            eprintln!("no host GPU; skipped");
+            return;
+        }
+        let heap = Arc::new(HostHeap::new(false, 64).expect("host heap"));
+        let locks: Vec<_> = heap
+            .made_locks
+            .iter()
+            .map(|l| l.0.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        let other = Arc::clone(&heap);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            for index in [5u32, 64, u32::MAX] {
+                other.let_go(index, 0x1000);
+            }
+            tx.send(()).unwrap();
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(locks);
+        result.expect("empty and OOB let_go calls must bypass all stripes");
+        worker.join().unwrap();
+
+        let slot = 5u32;
+        let bit = 1u64 << slot;
+        let synthetic_key = (1u64 << 32) | 0x00FF_FFFF;
+        let epoch_before = heap.dirty_ring.epoch();
+        heap.made[slot as usize].store(synthetic_key, Release);
+        heap.is_buffer[0].fetch_or(bit, Release);
+        heap.buffer_count.0.fetch_add(1, Relaxed);
+        heap.is_registry_tex[0].fetch_or(bit, Release);
+        let identity_mapped = heap.indirection.is_none();
+        if identity_mapped {
+            let tex = host()
+                .unwrap()
+                .uav_buffer(crate::hostmem::Pool::Copies, 4096)
+                .expect("buf");
+            heap.keep(slot, Some(tex));
+            assert!(heap.keeps(slot));
+        }
+
+        heap.let_go(slot, 0x1000);
+        assert_eq!(heap.made[slot as usize].load(Acquire), 0);
+        assert!(!heap.is_buffer_bit(slot));
+        assert_eq!(heap.buffer_count.0.load(Relaxed), 0);
+        assert_eq!(heap.is_registry_tex[0].load(Acquire) & bit, 0);
+        assert!(heap.changed.contains(slot));
+        if identity_mapped {
+            assert!(!heap.keeps(slot));
+            assert!(heap.dirty_ring.epoch() > epoch_before);
         }
     }
 }

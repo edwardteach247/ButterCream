@@ -776,6 +776,93 @@ impl Persistent {
             }
         }
     }
+
+    /// Whether the view descriptor at `handle` lies inside any persistent table.
+    #[inline]
+    fn contains(&self, handle: u64) -> bool {
+        if handle < self.low || handle >= self.high {
+            return false;
+        }
+        if !self.page_table.is_empty() {
+            let entry = self.page_table[((handle - self.low) >> PERSISTENT_PAGE_SHIFT) as usize];
+            if entry == PAGE_EMPTY {
+                return false;
+            }
+            if (entry & PAGE_MULTI) == 0 {
+                let t = &self.tables[entry as usize];
+                return handle >= t.start && handle < t.end;
+            }
+            let from = (entry & PAGE_INDEX_MASK) as usize;
+            for t in &self.tables[from..] {
+                if t.start > handle {
+                    return false;
+                }
+                if handle < t.end {
+                    return true;
+                }
+            }
+            return false;
+        }
+        let after = self.tables.partition_point(|t| t.start <= handle);
+        after != 0 && handle < self.tables[after - 1].end
+    }
+
+    /// Whether the byte range `[dst, dst + len)` overlaps any persistent table.
+    #[inline]
+    fn overlaps(&self, dst: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let end = dst.saturating_add(len);
+        if end <= self.low || dst >= self.high {
+            return false;
+        }
+        if !self.page_table.is_empty() {
+            let p0 = ((dst.max(self.low) - self.low) >> PERSISTENT_PAGE_SHIFT) as usize;
+            let p1 = ((end.min(self.high) - 1 - self.low) >> PERSISTENT_PAGE_SHIFT) as usize;
+            if p0 == p1 {
+                let entry = self.page_table[p0];
+                if entry == PAGE_EMPTY {
+                    return false;
+                }
+                if (entry & PAGE_MULTI) == 0 {
+                    let t = &self.tables[entry as usize];
+                    return t.start < end && t.end > dst;
+                }
+                let from = (entry & PAGE_INDEX_MASK) as usize;
+                for t in &self.tables[from..] {
+                    if t.start >= end {
+                        return false;
+                    }
+                    if t.end > dst {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            let mut from = usize::MAX;
+            for &entry in &self.page_table[p0..=p1] {
+                if entry != PAGE_EMPTY {
+                    from = (entry & PAGE_INDEX_MASK) as usize;
+                    break;
+                }
+            }
+            if from == usize::MAX {
+                return false;
+            }
+            for t in &self.tables[from..] {
+                if t.start >= end {
+                    return false;
+                }
+                if t.end > dst {
+                    return true;
+                }
+            }
+            return false;
+        }
+        let from = self.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
+        self.tables[from..].iter().take_while(|t| t.start < end).any(|t| t.end > dst)
+    }
 }
 
 static PERSISTENT: OnceLock<Persistent> = OnceLock::new();
@@ -846,6 +933,48 @@ pub(crate) fn written(dst: u64, len: u64) {
     if let Some(p) = PERSISTENT.get() {
         p.written(dst, len);
     }
+}
+
+/// Whether the view descriptor at `handle` lies in a persistent table. Its own
+/// host slot is then read by nothing when direct SM 6.6 bindless tracking is
+/// off: table entries are read through staged slots found from the title's
+/// records (`crate::draw::State::list_entry`), and heap-indexed programs pick
+/// among the title's single views.
+#[inline]
+pub(crate) fn persistent_slot(handle: u64) -> bool {
+    PERSISTENT.get().is_some_and(|p| p.contains(handle))
+}
+
+/// Whether the descriptor byte range `[dst, dst + len)` overlaps any
+/// persistent table, letting `crate::descriptor::copy_run` reject
+/// non-persistent copies in O(1).
+#[inline]
+pub(crate) fn persistent_overlaps(dst: u64, len: u64) -> bool {
+    PERSISTENT.get().is_some_and(|p| p.overlaps(dst, len))
+}
+
+/// Records `skipped` host descriptor mirror writes skipped for persistent
+/// table slots (`crate::descriptor::copy_run`), logging first-hit and
+/// power-of-two milestones for Stage 0 visibility without per-frame spam.
+#[inline]
+pub(crate) fn note_persistent_mirror_skip(skipped: u64) {
+    if skipped == 0 {
+        return;
+    }
+    let prev = TOTAL[N::PersistentMirrorSkips as usize].fetch_add(skipped, Relaxed);
+    let now = prev.wrapping_add(skipped);
+    if prev == 0 || prev.leading_zeros() != now.leading_zeros() {
+        log_persistent_mirror_skips(now);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn log_persistent_mirror_skips(persistent_mirror_skips: u64) {
+    tracing::info!(
+        persistent_mirror_skips,
+        "descriptor tables: persistent slot mirror writes skipped"
+    );
 }
 
 /// What is counted of tables' lists, since the start.
@@ -919,9 +1048,11 @@ pub(crate) enum N {
     Dropped,
     /// Fills whose layout has +10 or +12 set.
     OddLayouts,
+    /// Host descriptor mirror writes skipped for persistent table slots (`S-08`).
+    PersistentMirrorSkips,
 }
 
-const COUNTS: usize = N::OddLayouts as usize + 1;
+const COUNTS: usize = N::PersistentMirrorSkips as usize + 1;
 
 static TOTAL: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -947,7 +1078,7 @@ const TOGETHER: u32 = 256;
 /// wrong is counted at once, always.
 #[inline(always)]
 pub(crate) fn add(n: N, by: u64) {
-    if matches!(n, N::Dropped | N::OddLayouts) {
+    if matches!(n, N::Dropped | N::OddLayouts | N::PersistentMirrorSkips) {
         TOTAL[n as usize].fetch_add(by, Relaxed);
         return;
     }
@@ -1002,7 +1133,8 @@ fn text(v: &[f64; COUNTS]) -> String {
          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
          from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
-         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
+         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}, \
+         {:.0} persistent mirror writes skipped{}",
         at(N::Fills),
         at(N::BuiltTransient),
         at(N::BuiltPersistent),
@@ -1029,6 +1161,7 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::RootViewsSame),
         at(N::RootConstants),
         at(N::RootConstantsSame),
+        at(N::PersistentMirrorSkips),
         carry_check_text(v),
     )
 }
@@ -1233,5 +1366,84 @@ mod tests {
             assert_eq!(entries(Described::Transient(ptr), &mut got), Some(ec));
             assert_eq!(got, exp, "collision sequence mismatch idx={idx}");
         }
+    }
+
+    #[test]
+    fn persistent_slot_and_overlaps_cover_page_table_and_fallback() {
+        let empty = Persistent::from_tables(Vec::new(), Box::new([]));
+        assert!(!empty.contains(0x1000));
+        assert!(!empty.overlaps(0x1000, 32));
+
+        // Page 0: table 0 spans into page 1; table 1 overlaps table 0 in page 1 (`PAGE_MULTI`).
+        // Page 2: empty gap.
+        // Page 3: table 2 is disjoint; table 3 shares page 3 (`PAGE_MULTI`).
+        let base = 0x10_0000u64;
+        let tables = vec![
+            Table { start: base + 0x1000, end: base + 0x1080, index: 2 },
+            Table { start: base + 0x0000, end: base + 0x1200, index: 0 },
+            Table { start: base + 0x3000, end: base + 0x3040, index: 1 },
+            Table { start: base + 0x3200, end: base + 0x3280, index: 3 },
+        ];
+        let parsed = vec![None, None, None, None].into_boxed_slice();
+        let p = Persistent::from_tables(tables, parsed);
+        assert!(!p.page_table.is_empty());
+
+        assert!(!p.contains(base - 32));
+        assert!(p.contains(base));
+        assert!(p.contains(base + 0x0FFF));
+        assert!(p.contains(base + 0x1000)); // covered by both table 0 and table 2
+        assert!(p.contains(base + 0x11FF));
+        assert!(!p.contains(base + 0x1200)); // exclusive end
+        assert!(!p.contains(base + 0x2000)); // empty gap page
+        assert!(p.contains(base + 0x3000));
+        assert!(!p.contains(base + 0x3040));
+        assert!(!p.contains(base + 0x3100)); // intra-page gap between table 1 and table 3
+        assert!(p.contains(base + 0x3200));
+        assert!(!p.contains(base + 0x3280));
+
+        assert!(!p.overlaps(base, 0));
+        assert!(!p.overlaps(base - 64, 64));
+        assert!(p.overlaps(base - 32, 64));
+        assert!(!p.overlaps(base + 0x1200, 0x1E00));
+        assert!(p.overlaps(base + 0x1200, 0x1E01));
+        assert!(!p.overlaps(base + 0x3100, 0x100));
+        assert!(p.overlaps(base + 0x3100, 0x101));
+        assert!(!p.overlaps(base + 0x3280, 64));
+
+        // `written` continues bumping write generations for overlapping persistent tables.
+        p.written(base + 0x1000, 32);
+        assert_eq!(p.writes(0), 1);
+        assert_eq!(p.writes(2), 1);
+        assert_eq!(p.writes(1), 0);
+        assert_eq!(p.writes(3), 0);
+
+        // Fallback path (`span > PERSISTENT_BITMAP_MAX_SPAN`, empty `page_table`).
+        let far = base + PERSISTENT_BITMAP_MAX_SPAN + 0x1000;
+        let fb_tables = vec![
+            Table { start: base, end: base + 0x40, index: 0 },
+            Table { start: far, end: far + 0x80, index: 1 },
+        ];
+        let fb = Persistent::from_tables(fb_tables, vec![None, None].into_boxed_slice());
+        assert!(fb.page_table.is_empty());
+        assert!(fb.contains(base));
+        assert!(fb.contains(base + 0x3F));
+        assert!(!fb.contains(base + 0x40));
+        assert!(!fb.contains(base + 0x10_0000));
+        assert!(fb.contains(far + 0x20));
+        assert!(!fb.contains(far + 0x80));
+        assert!(!fb.overlaps(base + 0x40, 0x1000));
+        assert!(fb.overlaps(far - 32, 64));
+        fb.written(far, 32);
+        assert_eq!(fb.writes(1), 1);
+
+        // Stage 0 counter + report formatting.
+        let before = TOTAL[N::PersistentMirrorSkips as usize].load(Relaxed);
+        note_persistent_mirror_skip(0);
+        note_persistent_mirror_skip(5);
+        let after = TOTAL[N::PersistentMirrorSkips as usize].load(Relaxed);
+        assert!(after >= before + 5);
+        let mut counts = [0.0f64; COUNTS];
+        counts[N::PersistentMirrorSkips as usize] = 42.0;
+        assert!(text(&counts).contains("42 persistent mirror writes skipped"));
     }
 }

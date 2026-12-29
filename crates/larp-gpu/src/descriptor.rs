@@ -6619,6 +6619,24 @@ unsafe fn copy_slots_16_inline(src: u64, dst: u64, count: u32) {
     }
 }
 
+fn mirror_range_fallback(dst: u64, step: u64, count: u32, check_persistent: bool) -> u64 {
+    let mut skipped = 0u64;
+    for i in 0..u64::from(count) {
+        let handle = dst + i * step;
+        if check_persistent && crate::tablefill::persistent_slot(handle) {
+            if let Some((h, index)) = shader_slot(handle)
+                && let Some(Some(host)) = h.host.get()
+            {
+                host.let_go(index, handle);
+                skipped += 1;
+            }
+        } else {
+            mirror(handle, host::By::Write);
+        }
+    }
+    skipped
+}
+
 /// Copies one contiguous descriptor run `[src, src + count*step) -> [dst, dst + count*step)`,
 /// reusing a cached shader-visible heap `(start, end, heap)` across ranges of `CopyDescriptors`.
 #[inline]
@@ -6730,26 +6748,44 @@ fn copy_run<'a>(
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
         }
     }
-    if let Some((heap, base)) = resolved {
+    let skip_persistent_mirror = host::should_skip_persistent_mirror_run(
+        kind == VIEWS_KIND,
+        kind == VIEWS_KIND && crate::grc_flush::persistent_bindless_tracking_active(),
+    );
+    let persistent_skipped = if let Some((heap, base)) = resolved {
         if u64::from(base) + u64::from(count) <= u64::from(heap.desc.count)
             && let Some(host_opt) = heap.host.get()
         {
             if let Some(host) = host_opt {
                 if let Some(head) = single_head {
-                    host.mirror_by_discard_known(base, dst, head, host::By::Write);
+                    if skip_persistent_mirror && crate::tablefill::persistent_slot(dst) {
+                        host.let_go(base, dst);
+                        1
+                    } else {
+                        host.mirror_by_discard_known(base, dst, head, host::By::Write);
+                        0
+                    }
+                } else if skip_persistent_mirror && crate::tablefill::persistent_overlaps(dst, len) {
+                    host.mirror_copied_run_discard_skip_persistent(base, dst, step, count)
                 } else {
                     host.mirror_copied_run_discard(base, dst, step, count);
+                    0
                 }
+            } else {
+                0
             }
         } else {
-            for i in 0..u64::from(count) {
-                mirror(dst + i * step, host::By::Write);
-            }
+            let check_persistent =
+                skip_persistent_mirror && crate::tablefill::persistent_overlaps(dst, len);
+            mirror_range_fallback(dst, step, count, check_persistent)
         }
     } else {
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step, host::By::Write);
-        }
+        let check_persistent =
+            skip_persistent_mirror && crate::tablefill::persistent_overlaps(dst, len);
+        mirror_range_fallback(dst, step, count, check_persistent)
+    };
+    if persistent_skipped != 0 {
+        crate::tablefill::note_persistent_mirror_skip(persistent_skipped);
     }
     // The only writes into the title's persistent tables.
     if kind == VIEWS_KIND {

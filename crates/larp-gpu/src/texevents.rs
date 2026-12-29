@@ -4368,8 +4368,8 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// write, whoever wrote it: a handle names one texture, so the slot shows
 /// that texture at another residency, and it is held as the title's own
 /// slot is. The layer makes every slot showing a handle again when the
-/// handle's texture is exchanged (`Host::mips_send`), the copied entries of
-/// the title's tables among them (`crate::descriptor` `copy_simple`), from
+/// handle's texture is exchanged (`Host::mips_send`), records copied into
+/// other slots among them (`crate::descriptor` `copy_simple`), from
 /// records the title did not write then: lists sent before read those slots,
 /// and made at once they read the new texture before the copy of the levels
 /// it keeps.
