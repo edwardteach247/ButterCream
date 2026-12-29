@@ -29,6 +29,15 @@ const HEAP: u64 = 16 << 20;
 const HEAP_SMALL: u64 = 4 << 20;
 /// Discrete VRAM budget threshold below which owned-copy slabs shrink to 4 MiB (`W6A-16`).
 const SMALL_VRAM_UNDER: u64 = 9 << 30;
+/// Maximum discrete VRAM budget for [`LocalRoom`] headroom-based placement
+/// (`8.5 GiB`, matching `poolheap`/`heaps`/`shadow`; covers `6–8 GB` cards while
+/// leaving `> 8.5 GiB` GPUs untouched).
+const LOCAL_ROOM_MAX_VRAM: u64 = 8_704 << 20;
+/// DXGI headroom margin required to keep new local buffer slabs on `<= 8.5 GiB`
+/// discrete GPUs while `cardmem::over_target()` is latched (`20-tequila 029679d3`).
+const LOCAL_ROOM_MARGIN: u64 = 768 << 20;
+/// Maximum age of a DXGI sample used by [`LocalRoom`] (`20-tequila 029679d3`).
+const LOCAL_ROOM_LOOK_MS: u64 = 50;
 /// Transient window heap size (`RAVANA_WINDOWS_APART`, `46-ravana`): 4 MiB keeps
 /// short-lived staging/transfer windows out of the long-lived 16 MiB buffer slabs.
 const WINDOW_HEAP: u64 = 4 << 20;
@@ -66,6 +75,144 @@ fn heap_bytes() -> u64 {
 #[inline]
 fn slack_bytes() -> u64 {
     if crate::host::uma_opt() || crate::cardmem::tight_budget() { TIGHT_SLACK } else { SLACK }
+}
+
+/// Tracks actual DXGI headroom for `<= 8.5 GiB` discrete GPUs (`20-tequila 029679d3`):
+/// while `cardmem::over_target()` latches to trim caches, new local buffer slabs stay
+/// on-card as long as `>= 768 MiB` DXGI headroom remains after counting bytes allocated
+/// since the last sample (`<= 50 ms` old) and WDDM has not evicted memory off-card.
+/// Larger discrete GPUs (`> 8.5 GiB`) and UMA adapters are untouched.
+#[derive(Clone, Copy, Debug, Default)]
+struct LocalRoom {
+    looked_ms: Option<u64>,
+    used: u64,
+    budget: u64,
+    local_at_look: u64,
+    moved_off: u64,
+}
+
+impl LocalRoom {
+    const fn new() -> Self {
+        Self {
+            looked_ms: None,
+            used: 0,
+            budget: 0,
+            local_at_look: 0,
+            moved_off: 0,
+        }
+    }
+
+    #[inline]
+    const fn eligible(is_uma: bool, budget: u64) -> bool {
+        !is_uma && budget > 0 && budget <= LOCAL_ROOM_MAX_VRAM
+    }
+
+    #[inline]
+    fn refresh_due(&self, now_ms: u64, is_uma: bool, budget_hint: u64) -> bool {
+        if !Self::eligible(is_uma, budget_hint) {
+            return false;
+        }
+        self.looked_ms
+            .is_none_or(|at| now_ms.saturating_sub(at) >= LOCAL_ROOM_LOOK_MS)
+    }
+
+    fn record(
+        &mut self,
+        now_ms: u64,
+        is_uma: bool,
+        sample: Option<(u64, u64)>,
+        local_now: u64,
+        moved_off: u64,
+    ) {
+        self.looked_ms = Some(now_ms);
+        self.moved_off = moved_off;
+        let Some((used, budget)) = sample.filter(|&(_, b)| Self::eligible(is_uma, b)) else {
+            self.used = 0;
+            self.budget = 0;
+            self.local_at_look = 0;
+            return;
+        };
+        self.used = used;
+        self.budget = budget;
+        self.local_at_look = local_now;
+    }
+
+    /// Whether placing one more `heap_sz` local slab leaves `>= 768 MiB` DXGI headroom.
+    /// Freed slabs since the sample are NOT credited until Windows reports them.
+    fn fits(&self, now_ms: u64, is_uma: bool, local_now: u64, moved_off: u64, heap_sz: u64) -> bool {
+        if !Self::eligible(is_uma, self.budget) || self.moved_off > 0 || moved_off > 0 {
+            return false;
+        }
+        let Some(at) = self.looked_ms else {
+            return false;
+        };
+        if now_ms.saturating_sub(at) > LOCAL_ROOM_LOOK_MS {
+            return false;
+        }
+        let grown = local_now.saturating_sub(self.local_at_look);
+        let projected = self.used.saturating_add(grown).saturating_add(heap_sz);
+        projected.saturating_add(LOCAL_ROOM_MARGIN) <= self.budget
+    }
+}
+
+#[inline]
+const fn should_block_for_tight_over(tight_over: bool, local_room_ok: bool) -> bool {
+    tight_over && !local_room_ok
+}
+
+static LOCAL_ROOM: Mutex<LocalRoom> = Mutex::new(LocalRoom::new());
+static LOCAL_IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+
+struct LocalInFlight(u64);
+
+impl Drop for LocalInFlight {
+    fn drop(&mut self) {
+        LOCAL_IN_FLIGHT.fetch_sub(self.0, Relaxed);
+    }
+}
+
+#[inline]
+fn local_reserved_bytes() -> u64 {
+    COUNTS
+        .reserved
+        .load(Relaxed)
+        .saturating_add(WINDOW_COUNTS.reserved.load(Relaxed))
+        .saturating_add(LOCAL_IN_FLIGHT.load(Relaxed))
+}
+
+fn try_admit_local_room(heap_sz: u64) -> Option<LocalInFlight> {
+    let is_uma = crate::host::uma_opt() || crate::host::is_uma_if_ready();
+    let budget_hint = crate::cardmem::cached_figures()
+        .map(|f| f.budget)
+        .filter(|&b| b > 0)
+        .or_else(crate::cardmem::asked_budget)
+        .unwrap_or(0);
+    if !LocalRoom::eligible(is_uma, budget_hint) || crate::movedoff::moved_bytes() > 0 {
+        return None;
+    }
+    let now_ms = crate::host::now_ms();
+    let need_refresh = {
+        let lr = LOCAL_ROOM.lock().unwrap_or_else(|e| e.into_inner());
+        lr.refresh_due(now_ms, is_uma, budget_hint)
+    };
+    if need_refresh {
+        let sample = crate::cardmem::figures()
+            .filter(|f| f.budget > 0)
+            .map(|f| (f.used, f.budget));
+        let moved_now = crate::movedoff::moved_bytes();
+        let mut lr = LOCAL_ROOM.lock().unwrap_or_else(|e| e.into_inner());
+        if lr.refresh_due(now_ms, is_uma, budget_hint) {
+            lr.record(now_ms, is_uma, sample, local_reserved_bytes(), moved_now);
+        }
+    }
+    let lr = LOCAL_ROOM.lock().unwrap_or_else(|e| e.into_inner());
+    let moved_now = crate::movedoff::moved_bytes();
+    if lr.fits(now_ms, is_uma, local_reserved_bytes(), moved_now, heap_sz) {
+        LOCAL_IN_FLIGHT.fetch_add(heap_sz, Relaxed);
+        Some(LocalInFlight(heap_sz))
+    } else {
+        None
+    }
 }
 
 /// Whether transient short-lived window buffers use their own dedicated 4 MiB
@@ -259,7 +406,12 @@ impl<H: Clone> Slabs<H> {
         // Hand back the outgoing heap to be dropped outside the lock (#6276).
         out.gone = self.now.take().map(|n| n.heap);
         let tight_over = crate::cardmem::tight_budget() && crate::cardmem::over_target();
-        if tight_over
+        let _local_guard = if tight_over {
+            try_admit_local_room(heap_sz)
+        } else {
+            None
+        };
+        if should_block_for_tight_over(tight_over, _local_guard.is_some())
             || !may_grow_in(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, heap_sz, slack_sz)
         {
             return out;
@@ -352,10 +504,7 @@ fn place_in(
             };
             return Some((n.heap.clone(), at, placed));
         }
-        let tight_over = crate::cardmem::tight_budget() && crate::cardmem::over_target();
-        if tight_over
-            || !may_grow_in(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, heap_sz, slack_sz)
-        {
+        if !may_grow_in(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, heap_sz, slack_sz) {
             let gone = slabs.now.take().map(|n| n.heap);
             drop(slabs);
             if let Some(h) = gone {
@@ -363,6 +512,26 @@ fn place_in(
             }
             return None;
         }
+    }
+    // Check `over_target` and `LocalRoom` strictly outside `pool.lock()`.
+    let tight_over = crate::cardmem::tight_budget() && crate::cardmem::over_target();
+    let local_guard = if tight_over {
+        try_admit_local_room(heap_sz)
+    } else {
+        None
+    };
+    if should_block_for_tight_over(tight_over, local_guard.is_some()) {
+        let mut slabs = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let still_full = slabs
+            .now
+            .as_ref()
+            .is_some_and(|n| fit_in(n.next, bytes, n.book.heap_bytes).is_none());
+        let gone = still_full.then(|| slabs.now.take().map(|n| n.heap)).flatten();
+        drop(slabs);
+        if let Some(h) = gone {
+            crate::host::reap_now(0, h);
+        }
+        return None;
     }
     // Slow path: call `CreateHeap` OUTSIDE the pool lock!
     // Zero-initialized by D3D12 because `Shadow::owned_copy` callers may read
@@ -398,6 +567,7 @@ fn place_in(
     };
     counts.reserved.fetch_add(heap_sz, Relaxed);
     counts.kept.fetch_add(heap_sz, Relaxed);
+    drop(local_guard);
     let book = Arc::new(Book { counts, heap_bytes: heap_sz, published: true });
     counts.live.fetch_add(bytes, Relaxed);
     let placed = Placed {
@@ -1452,5 +1622,72 @@ mod tests {
         let (at, end) = fit_in(0, 1, HEAP_SMALL).unwrap();
         assert_eq!((at, end - at), (0, ALIGN));
         assert!(end <= HEAP_SMALL);
+    }
+
+    #[test]
+    fn local_room_keeps_6_to_8gb_discrete_local_with_768_mib_headroom_and_50ms_tracking() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        // Eligible strictly on `<= 8.5 GiB` discrete GPUs; `> 8.5 GiB`, `0`, and UMA stay untouched.
+        for budget in [5_226 * MIB, 6_771 * MIB, 7_400 * MIB, 8 * GIB, LOCAL_ROOM_MAX_VRAM] {
+            assert!(LocalRoom::eligible(false, budget));
+            assert!(!LocalRoom::eligible(true, budget));
+        }
+        for budget in [0, LOCAL_ROOM_MAX_VRAM + 1, 10 * GIB, 12 * GIB, 16 * GIB, 24 * GIB] {
+            assert!(!LocalRoom::eligible(false, budget));
+        }
+
+        // Exact 768 MiB headroom boundary for `4 MiB` slabs on 6 GB and 8 GB budgets.
+        for budget in [5_226 * MIB, 6_771 * MIB, 8 * GIB] {
+            let mut lr = LocalRoom::new();
+            assert!(!lr.fits(1_000, false, 0, 0, HEAP_SMALL), "uninitialized must fall back");
+            assert!(lr.refresh_due(1_000, false, budget));
+            let used_ok = budget - LOCAL_ROOM_MARGIN - HEAP_SMALL;
+            lr.record(1_000, false, Some((used_ok, budget)), 0, 0);
+            assert!(!lr.refresh_due(1_049, false, budget));
+            assert!(lr.refresh_due(1_050, false, budget));
+            assert!(lr.fits(1_000, false, 0, 0, HEAP_SMALL));
+            assert!(lr.fits(1_050, false, 0, 0, HEAP_SMALL));
+            assert!(!lr.fits(1_051, false, 0, 0, HEAP_SMALL), "sample past 50 ms is stale");
+
+            lr.record(2_000, false, Some((used_ok + 1, budget)), 0, 0);
+            assert!(!lr.fits(2_000, false, 0, 0, HEAP_SMALL), "1 byte short of 768 MiB must spill");
+        }
+
+        // Burst tracking within 50 ms counts recent allocs and ignores frees until next DXGI sample.
+        let budget = 6_771 * MIB;
+        let used = budget - 1_068 * MIB; // 300 MiB above the 768 MiB floor
+        let before = 1_500 * MIB;
+        let mut lr = LocalRoom::new();
+        lr.record(5_000, false, Some((used, budget)), before, 0);
+        let mut local = before;
+        let mut stayed = 0u64;
+        let mut spilled = 0u64;
+        for _ in 0..(800 * MIB / HEAP_SMALL) {
+            if lr.fits(5_010, false, local, 0, HEAP_SMALL) {
+                local += HEAP_SMALL;
+                stayed += HEAP_SMALL;
+            } else {
+                spilled += HEAP_SMALL;
+            }
+        }
+        assert_eq!((stayed, spilled), (300 * MIB, 500 * MIB));
+        assert!(lr.fits(5_010, false, before - 200 * MIB, 0, HEAP_SMALL));
+        assert!(!lr.fits(5_010, false, before + 300 * MIB, 0, HEAP_SMALL));
+
+        // Any WDDM eviction (`moved_off > 0`) or failed DXGI query immediately falls back.
+        assert!(!lr.fits(5_010, false, before, 1, HEAP_SMALL));
+        lr.record(6_000, false, Some((used, budget)), before, 64 * MIB);
+        assert!(!lr.fits(6_000, false, before, 0, HEAP_SMALL));
+        lr.record(7_000, false, None, before, 0);
+        assert!(!lr.fits(7_000, false, before, 0, HEAP_SMALL));
+        lr.record(8_000, false, Some((10 * GIB, 12 * GIB)), 0, 0);
+        assert!(!lr.fits(8_000, false, 0, 0, HEAP_SMALL), "> 8.5 GiB stays untouched");
+
+        assert!(!should_block_for_tight_over(false, false));
+        assert!(!should_block_for_tight_over(false, true));
+        assert!(!should_block_for_tight_over(true, true));
+        assert!(should_block_for_tight_over(true, false));
     }
 }

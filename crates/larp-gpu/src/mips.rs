@@ -354,9 +354,16 @@ pub use keptorder::order_signals;
 ///   page faults and `VirtualFree` churn) while staying strictly bounded by
 ///   host RAM / commit-headroom pressure (`48 MiB` calm, `8 MiB` tight, `0` critical)
 ///   and decoupling discrete GPUs from VRAM budget pressure.
+/// - Offloads large-block frees (`VirtualFree` for `>= 512 KiB` slabs) and
+///   calm post-miss spare refills onto `larp-mips-zero` strictly outside locks
+///   (`WL-A09`, `09-darner 241408ad`), falling back to synchronous drain/free
+///   when RAM/commit is tight, deferred frees exceed `64 MiB`, the worker is
+///   unavailable, or during process shutdown.
 mod read_slabs {
     use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Condvar, Mutex, OnceLock};
+    use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
     pub(super) const BUCKET_CAPS: [usize; 5] = [
@@ -369,6 +376,7 @@ mod read_slabs {
     const BUCKET_MAX_SLOTS: [usize; 5] = [16, 12, 8, 4, 2];
     const CALM_MAX_BYTES: usize = 48 << 20;
     const TIGHT_MAX_BYTES: usize = 8 << 20;
+    const MAX_DEFERRED_FREE_BYTES: usize = 64 << 20;
     const CALM_IDLE_MS: u64 = 15_000;
     const TIGHT_IDLE_MS: u64 = 2_000;
     const PRESSURE_POLL: Duration = Duration::from_secs(1);
@@ -468,11 +476,30 @@ mod read_slabs {
         pub(super) returned_ms: u64,
     }
 
+    #[inline]
+    pub(super) const fn should_free_synchronously(
+        policy_max_bytes: usize,
+        shutting_down: bool,
+        worker_alive: bool,
+        deferred_free_bytes: usize,
+        incoming_bytes: usize,
+    ) -> bool {
+        policy_max_bytes < CALM_MAX_BYTES
+            || shutting_down
+            || !worker_alive
+            || deferred_free_bytes.saturating_add(incoming_bytes) > MAX_DEFERRED_FREE_BYTES
+    }
+
     pub(super) struct PoolState {
         pub(super) ready: [VecDeque<(Box<[u8]>, u64)>; 5],
         pub(super) dirty: [VecDeque<DirtySlab>; 5],
+        pub(super) to_free: Vec<Box<[u8]>>,
         pub(super) idle_bytes: usize,
+        pub(super) deferred_free_bytes: usize,
         pub(super) max_bytes: usize,
+        pub(super) refill_mask: u8,
+        pub(super) shutting_down: bool,
+        pub(super) worker_alive: bool,
     }
 
     impl PoolState {
@@ -480,8 +507,13 @@ mod read_slabs {
             Self {
                 ready: std::array::from_fn(|_| VecDeque::new()),
                 dirty: std::array::from_fn(|_| VecDeque::new()),
+                to_free: Vec::new(),
                 idle_bytes: 0,
+                deferred_free_bytes: 0,
                 max_bytes: CALM_MAX_BYTES,
+                refill_mask: 0,
+                shutting_down: false,
+                worker_alive: false,
             }
         }
 
@@ -550,6 +582,109 @@ mod read_slabs {
                     break;
                 }
             }
+            if self.shutting_down || policy.max_bytes < CALM_MAX_BYTES {
+                self.refill_mask = 0;
+                if !self.to_free.is_empty() {
+                    dropped.append(&mut self.to_free);
+                    self.deferred_free_bytes = 0;
+                }
+            }
+        }
+
+        pub(super) fn queue_frees(
+            &mut self,
+            dropped: Vec<Box<[u8]>>,
+            policy_max_bytes: usize,
+        ) -> (usize, Vec<Box<[u8]>>) {
+            let mut sync_drop = Vec::new();
+            let mut queued = 0usize;
+            if self.shutting_down || policy_max_bytes < CALM_MAX_BYTES {
+                self.refill_mask = 0;
+                if !self.to_free.is_empty() {
+                    sync_drop.append(&mut self.to_free);
+                    self.deferred_free_bytes = 0;
+                }
+            }
+            for buf in dropped {
+                let len = buf.len();
+                if should_free_synchronously(
+                    policy_max_bytes,
+                    self.shutting_down,
+                    self.worker_alive,
+                    self.deferred_free_bytes,
+                    len,
+                ) {
+                    sync_drop.push(buf);
+                } else {
+                    self.deferred_free_bytes = self.deferred_free_bytes.saturating_add(len);
+                    self.to_free.push(buf);
+                    queued += 1;
+                }
+            }
+            (queued, sync_drop)
+        }
+
+        pub(super) fn take_deferred_frees(&mut self) -> Vec<Box<[u8]>> {
+            self.deferred_free_bytes = 0;
+            std::mem::take(&mut self.to_free)
+        }
+
+        pub(super) fn request_refill(&mut self, b: usize, policy_max_bytes: usize) -> bool {
+            if b >= BUCKET_CAPS.len()
+                || self.shutting_down
+                || !self.worker_alive
+                || policy_max_bytes < CALM_MAX_BYTES
+                || !self.ready[b].is_empty()
+                || !self.dirty[b].is_empty()
+            {
+                return false;
+            }
+            let bit = 1u8 << b;
+            if (self.refill_mask & bit) != 0
+                || self.idle_bytes.saturating_add(BUCKET_CAPS[b]) > policy_max_bytes
+            {
+                return false;
+            }
+            self.refill_mask |= bit;
+            true
+        }
+
+        pub(super) fn take_refill_bucket(&mut self, policy_max_bytes: usize) -> Option<usize> {
+            if self.shutting_down || policy_max_bytes < CALM_MAX_BYTES {
+                self.refill_mask = 0;
+                return None;
+            }
+            for b in (0..BUCKET_CAPS.len()).rev() {
+                let bit = 1u8 << b;
+                if (self.refill_mask & bit) == 0 {
+                    continue;
+                }
+                self.refill_mask &= !bit;
+                if self.ready[b].is_empty()
+                    && self.dirty[b].is_empty()
+                    && self.idle_bytes.saturating_add(BUCKET_CAPS[b]) <= policy_max_bytes
+                {
+                    return Some(b);
+                }
+            }
+            None
+        }
+
+        pub(super) fn begin_shutdown(&mut self) -> Vec<Box<[u8]>> {
+            self.shutting_down = true;
+            self.worker_alive = false;
+            self.refill_mask = 0;
+            let mut out = self.take_deferred_frees();
+            for b in 0..BUCKET_CAPS.len() {
+                while let Some((buf, _)) = self.ready[b].pop_front() {
+                    out.push(buf);
+                }
+                while let Some(slab) = self.dirty[b].pop_front() {
+                    out.push(slab.buf);
+                }
+            }
+            self.idle_bytes = 0;
+            out
         }
 
         pub(super) fn push_dirty(
@@ -648,9 +783,18 @@ mod read_slabs {
         }
     }
 
+    enum WorkerAction {
+        Free(Vec<Box<[u8]>>, Vec<Box<[u8]>>),
+        Zero(usize, DirtySlab),
+        Refill(usize),
+        Shutdown(Vec<Box<[u8]>>),
+    }
+
     struct Pool {
         state: Mutex<PoolState>,
         wake_zeroer: Condvar,
+        shutting_down: AtomicBool,
+        worker: Mutex<Option<JoinHandle<()>>>,
     }
 
     fn pool() -> &'static Pool {
@@ -659,18 +803,54 @@ mod read_slabs {
             let p = Pool {
                 state: Mutex::new(PoolState::new()),
                 wake_zeroer: Condvar::new(),
+                shutting_down: AtomicBool::new(false),
+                worker: Mutex::new(None),
             };
-            let _ = std::thread::Builder::new()
+            p.state.lock().unwrap_or_else(|e| e.into_inner()).worker_alive = true;
+            match std::thread::Builder::new()
                 .name("larp-mips-zero".into())
-                .spawn(zeroer_loop);
+                .spawn(zeroer_loop)
+            {
+                Ok(handle) => {
+                    *p.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                    unsafe extern "C" {
+                        fn atexit(func: extern "C" fn()) -> std::ffi::c_int;
+                    }
+                    extern "C" fn shutdown_read_slabs_at_exit() {
+                        shutdown();
+                    }
+                    // SAFETY: idempotent exit cleanup draining queued slabs and joining worker.
+                    unsafe {
+                        let _ = atexit(shutdown_read_slabs_at_exit);
+                    }
+                }
+                Err(_) => {
+                    p.state.lock().unwrap_or_else(|e| e.into_inner()).worker_alive = false;
+                }
+            }
             p
         })
     }
 
+    fn shutdown() {
+        let p = pool();
+        p.shutting_down.store(true, Ordering::Release);
+        let dropped = {
+            let mut st = p.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.begin_shutdown()
+        };
+        p.wake_zeroer.notify_all();
+        drop(dropped);
+        let handle = p.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+
     fn zeroer_loop() {
         // W22A-17 (42-yotikz 2759c07): stay THREAD_PRIORITY_NORMAL while holding
-        // `p.state` mutex / driver calls; drop to BELOW_NORMAL strictly around
-        // lock-free CPU zero-fill stretches to prevent priority inversion.
+        // `p.state` mutex / driver calls / VirtualAlloc / VirtualFree; drop to
+        // BELOW_NORMAL strictly around lock-free CPU zero-fill stretches.
         #[cfg(windows)]
         struct BelowNormalGuard;
         #[cfg(windows)]
@@ -697,45 +877,101 @@ mod read_slabs {
             }
         }
         let p = pool();
-        let mut dropped = Vec::new();
         loop {
-            dropped.clear();
+            if p.shutting_down.load(Ordering::Acquire) {
+                let out = {
+                    let mut st = p.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.begin_shutdown()
+                };
+                drop(out);
+                return;
+            }
             let policy = current_policy();
             let now = if policy.idle_ms != u64::MAX { pool_ms() } else { 0 };
-            let work = {
+            let action = {
                 let mut st = p.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.relax(now, policy, &mut dropped);
-                if let Some(item) = st.pop_dirty_for_zeroer() {
-                    Some(item)
-                } else if !dropped.is_empty() {
-                    None
-                } else if pressure_enabled() && st.idle_bytes > 0 {
-                    drop(p.wake_zeroer.wait_timeout(st, PRESSURE_POLL));
-                    continue;
+                if st.shutting_down {
+                    WorkerAction::Shutdown(st.begin_shutdown())
                 } else {
-                    drop(p.wake_zeroer.wait(st));
-                    continue;
+                    let mut dropped = Vec::new();
+                    st.relax(now, policy, &mut dropped);
+                    let frees = st.take_deferred_frees();
+                    if !frees.is_empty() || !dropped.is_empty() {
+                        WorkerAction::Free(frees, dropped)
+                    } else if let Some((b, slab)) = st.pop_dirty_for_zeroer() {
+                        WorkerAction::Zero(b, slab)
+                    } else if let Some(b) = st.take_refill_bucket(policy.max_bytes) {
+                        WorkerAction::Refill(b)
+                    } else if pressure_enabled() && st.idle_bytes > 0 {
+                        drop(p.wake_zeroer.wait_timeout(st, PRESSURE_POLL));
+                        continue;
+                    } else {
+                        drop(p.wake_zeroer.wait(st));
+                        continue;
+                    }
                 }
             };
-            // Free evicted slabs strictly outside the pool lock.
-            dropped.clear();
-            let Some((b, mut slab)) = work else {
-                continue;
-            };
-            if slab.dirty_len > 0 {
-                #[cfg(windows)]
-                let _prio = BelowNormalGuard::enter();
-                let n = slab.dirty_len.min(slab.buf.len());
-                slab.buf[..n].fill(0);
+            match action {
+                WorkerAction::Shutdown(out) => {
+                    drop(out);
+                    return;
+                }
+                WorkerAction::Free(frees, dropped) => {
+                    // Free evicted and deferred slabs strictly outside `p.state`.
+                    drop(frees);
+                    drop(dropped);
+                }
+                WorkerAction::Zero(b, mut slab) => {
+                    if slab.dirty_len > 0 {
+                        #[cfg(windows)]
+                        let _prio = BelowNormalGuard::enter();
+                        let n = slab.dirty_len.min(slab.buf.len());
+                        slab.buf[..n].fill(0);
+                    }
+                    if p.shutting_down.load(Ordering::Acquire) {
+                        drop(slab);
+                        continue;
+                    }
+                    let policy = current_policy();
+                    let now = if policy.idle_ms != u64::MAX { pool_ms() } else { 0 };
+                    let mut dropped = Vec::new();
+                    {
+                        let mut st = p.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.shutting_down {
+                            dropped.push(slab.buf);
+                        } else {
+                            st.relax(now, policy, &mut dropped);
+                            st.store_ready(b, slab.buf, now, &mut dropped);
+                        }
+                    }
+                    drop(dropped);
+                }
+                WorkerAction::Refill(b) => {
+                    // Allocate OS-zeroed slab strictly outside `p.state` at NORMAL priority.
+                    let buf = vec![0u8; BUCKET_CAPS[b]].into_boxed_slice();
+                    if p.shutting_down.load(Ordering::Acquire) {
+                        drop(buf);
+                        continue;
+                    }
+                    let policy = current_policy();
+                    let now = if policy.idle_ms != u64::MAX { pool_ms() } else { 0 };
+                    let mut dropped = Vec::new();
+                    {
+                        let mut st = p.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.shutting_down {
+                            dropped.push(buf);
+                        } else {
+                            st.relax(now, policy, &mut dropped);
+                            if st.ready[b].is_empty() && st.dirty[b].is_empty() {
+                                st.store_ready(b, buf, now, &mut dropped);
+                            } else {
+                                dropped.push(buf);
+                            }
+                        }
+                    }
+                    drop(dropped);
+                }
             }
-            let policy = current_policy();
-            let now = if policy.idle_ms != u64::MAX { pool_ms() } else { 0 };
-            {
-                let mut st = p.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.relax(now, policy, &mut dropped);
-                st.store_ready(b, slab.buf, now, &mut dropped);
-            }
-            dropped.clear();
         }
     }
 
@@ -745,9 +981,12 @@ mod read_slabs {
         if let Some(b) = bucket_for_len(len) {
             let cap = BUCKET_CAPS[b];
             let p = pool();
-            let hit = {
+            let (hit, notify_refill) = {
                 let mut st = p.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.pop_for_acquire(b)
+                let hit = st.pop_for_acquire(b);
+                let max_bytes = st.max_bytes;
+                let notify = hit.is_none() && st.request_refill(b, max_bytes);
+                (hit, notify)
             };
             if let Some((mut buf, dirty_len)) = hit {
                 if dirty_len > 0 {
@@ -757,6 +996,9 @@ mod read_slabs {
                 let backing_cap = buf.len();
                 let ptr = Box::into_raw(buf).cast::<u8>();
                 return (ptr, len, backing_cap);
+            }
+            if notify_refill {
+                p.wake_zeroer.notify_one();
             }
             let policy = current_policy();
             let alloc_len = if policy.max_bytes >= cap { cap } else { len };
@@ -771,32 +1013,40 @@ mod read_slabs {
 
     /// Releases a buffer returned by [`acquire`]. `dirty_len` is the logical length
     /// exposed to callers (`[dirty_len..cap]` is guaranteed untouched and still zero).
+    /// Under calm RAM/commit, evicted and oversized slabs free off-thread on
+    /// `larp-mips-zero`; under tight/critical RAM, backpressure, dead worker, or
+    /// shutdown they drop synchronously strictly outside `p.state`.
     ///
     /// # Safety
     /// `ptr` and `cap` must match a live allocation from [`acquire`] and be released once.
     pub(super) unsafe fn release(ptr: *mut u8, dirty_len: usize, cap: usize) {
         // SAFETY: reconstructs the exact `Box<[u8]>` leaked by `acquire`.
         let buf = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, cap)) };
-        let Some(b) = bucket_for_cap(cap) else {
-            return;
-        };
-        let policy = current_policy();
-        if policy.max_bytes == 0 || cap > policy.max_bytes {
+        let p = pool();
+        if p.shutting_down.load(Ordering::Acquire) {
+            drop(buf);
             return;
         }
+        let policy = current_policy();
         let now = if policy.idle_ms != u64::MAX { pool_ms() } else { 0 };
-        let p = pool();
         let mut dropped = Vec::new();
-        let queued = {
+        let (queued_dirty, queued_frees, sync_drop) = {
             let mut st = p.state.lock().unwrap_or_else(|e| e.into_inner());
             st.relax(now, policy, &mut dropped);
-            st.push_dirty(b, buf, dirty_len, now, &mut dropped)
+            let queued_dirty = if let Some(b) = bucket_for_cap(cap) {
+                st.push_dirty(b, buf, dirty_len, now, &mut dropped)
+            } else {
+                dropped.push(buf);
+                false
+            };
+            let (queued_frees, sync_drop) = st.queue_frees(dropped, policy.max_bytes);
+            (queued_dirty, queued_frees, sync_drop)
         };
-        if queued {
+        if queued_dirty || queued_frees > 0 {
             p.wake_zeroer.notify_one();
         }
-        // Evicted slabs drop here, outside `p.state`.
-        drop(dropped);
+        // Fallback/backpressure drops execute here, strictly outside `p.state`.
+        drop(sync_drop);
     }
 }
 
@@ -2837,6 +3087,7 @@ pub fn landed(into: Destination, ok: bool) {
         Check(Box<Check>, Image),
     }
     type Image = Option<([u32; 14], u32)>;
+    let mut orphan_buf: Option<Buffer> = None;
     let complete = with_mips(|m| {
         // The hold keeps the memory, so no other buffer starts at its
         // address: the entry there, if any, is the hold's buffer. None: every
@@ -2884,16 +3135,26 @@ pub fn landed(into: Destination, ok: bool) {
         // not, with no change to wait for it.
         if let Some(check) = b.check.take() {
             if b.failed {
+                orphan_buf = Some(b);
                 return None;
             }
             let image = (check.shifted && check.first > 0).then_some((check.key, check.first));
             return Some((b, Work::Check(check, image)));
         }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
-        let id = b.change?;
+        let Ok(r) = record_in(&mut m.slots, handle) else {
+            orphan_buf = Some(b);
+            return None;
+        };
+        let Some(id) = b.change else {
+            orphan_buf = Some(b);
+            return None;
+        };
         let cpu = r.range.cpu_read;
         let origin = (r.range.kind, r.range.shifted);
-        let c_ref = r.changes.iter().find(|c| c.id == id)?;
+        let Some(c_ref) = r.changes.iter().find(|c| c.id == id) else {
+            orphan_buf = Some(b);
+            return None;
+        };
         if let (Some(shape), Some(hosted), false) = (c_ref.shape.clone(), c_ref.hosted.clone(), b.failed) {
             let new = read_levels(r, c_ref, &shape, b.offset, b.memory.len);
             let image = (r.range.shifted && c_ref.first > 0).then_some((r.key, c_ref.first));
@@ -2901,12 +3162,18 @@ pub fn landed(into: Destination, ok: bool) {
             return Some((b, Work::Change { id, shape, hosted, new, cpu, image, origin, content }));
         }
         // (Nothing to detile: the change goes on without it.)
-        let c = r.changes.iter_mut().find(|c| c.id == id)?;
+        let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else {
+            orphan_buf = Some(b);
+            return None;
+        };
         c.open -= 1;
         let pending_vops = &mut m.pending_virtual_ops;
         advance(&mut m.store, &mut m.prewarm_hosted, pending_vops, handle, r);
+        orphan_buf = Some(b);
         None
     });
+    // Ensure any removed read buffer drops strictly outside `MIPS` lock.
+    drop(orphan_buf);
     let Some((b, work)) = complete else { return };
     let handle = b.handle;
     let shifted_image = |image: Image| match image {
@@ -4683,17 +4950,11 @@ impl Store {
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let room_asked = crate::cardmem::take_room_asked();
+        let movedoff_extra = crate::movedoff::extra_free_bytes();
         // W23C-3 (ref `42-yotikz 0eab4e1`): on < 10 GiB cards, cap small target
-        // overshoots to `f.reserve()` via `free_wanted()` so dropping kept
-        // textures does not trigger 300–1000 tex/s eviction/re-read thrashing.
-        let asked = if f.budget < crate::cardmem::LOW_VRAM_UNDER {
-            f.free_wanted(f.reserve()).saturating_add(room_asked)
-        } else {
-            f.used
-                .saturating_add(f.reserve())
-                .saturating_sub(f.target())
-                .saturating_add(room_asked)
-        };
+        // overshoots to `f.reserve()` via `free_wanted()`; fold steady-state
+        // `movedoff::extra_free_bytes()` (`0..=1 GiB`, NOT capped at 512 MiB).
+        let asked = trim_asked_for(f, room_asked, movedoff_extra);
         self.over_target = asked > 0;
         if asked == 0 {
             return;
@@ -5936,18 +6197,39 @@ pub(crate) fn submission() -> Option<SubmissionTimings> {
     hitch_on.then_some(timings)
 }
 
+/// Computes the free space `Store::trim` asks streamed-texture heaps to hold.
+///
+/// - On `< 10 GiB` cards (`W23C-3`, ref `42-yotikz 0eab4e1`), caps small target
+///   overshoots to `f.reserve()` via `free_wanted()` so dropping kept textures
+///   does not trigger 300–1000 tex/s eviction/re-read thrashing.
+/// - Folds steady-state `movedoff::extra_free_bytes()` (`0..=1 GiB`) via
+///   `.max(movedoff_extra)` so full unshown-texture headroom holds across frames
+///   until the `10 min` calm relaxation (not capped at `MAX_ROOM_ASKED = 512 MiB`)
+///   without double-counting the one-shot `ask_room(movedoff_trim)` step-up push.
+#[inline]
+fn trim_asked_for(f: crate::cardmem::Figures, room_asked: u64, movedoff_extra: u64) -> u64 {
+    let base = if f.budget < crate::cardmem::LOW_VRAM_UNDER {
+        f.free_wanted(f.reserve())
+    } else {
+        f.used.saturating_add(f.reserve()).saturating_sub(f.target())
+    };
+    base.saturating_add(room_asked.max(movedoff_extra))
+}
+
 static SPILL_TRIM_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Periodic / spill-guard trim hook (`57-larp-more-better af6892c`): trims kept
-/// mip textures when VRAM approaches or exceeds the card budget target. Must be
-/// invoked **outside** `MIPS` lock; refreshes DXGI budget figures first and
-/// retires evicted resources after releasing `MIPS`.
-#[cfg_attr(not(test), allow(dead_code))]
+/// mip textures when VRAM approaches or exceeds the card budget target or when
+/// `movedoff` holds steady-state unshown-texture headroom. Must be invoked
+/// **outside** `MIPS` lock; refreshes DXGI budget figures first and retires
+/// evicted resources after releasing `MIPS`.
 pub(crate) fn trim_if_needed() {
     if KEPT_COUNT.load(Relaxed) == 0 && SHELLS_WITH_TILES.load(Relaxed) == 0 {
         return;
     }
-    let tight = crate::cardmem::figures().is_some_and(|f| f.used.saturating_add(f.reserve()) >= f.target());
+    let extra_free = crate::movedoff::extra_free_bytes();
+    let tight = crate::cardmem::figures()
+        .is_some_and(|f| f.used.saturating_add(f.reserve()) >= f.target() || extra_free > 0);
     if !tight {
         return;
     }
@@ -5969,14 +6251,12 @@ pub(crate) fn trim_if_needed() {
 
 /// Records a deferred `WddmSpillGuard` trim request without acquiring `MIPS`
 /// (safe to invoke from `cardmem` even while `MIPS` is held on this thread).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn request_spill_trim() {
     SPILL_TRIM_PENDING.store(true, Ordering::Release);
 }
 
 /// Runs `trim_all` (e.g. `cardmem::trim_spill`) outside `MIPS` when a spill trim
 /// was queued via [`request_spill_trim`]. Returns whether `trim_all` ran.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn drain_spill_trim(trim_all: impl FnOnce()) -> bool {
     if !SPILL_TRIM_PENDING.load(Ordering::Relaxed) {
         return false;
@@ -9379,5 +9659,101 @@ mod paced_tests {
         assert!(super::compact_should_skip_oversize(4 << 20, 4 << 20));
         assert!(super::compact_should_skip_oversize(8 << 20, 4 << 20));
         assert!(!super::compact_should_skip_oversize(2 << 20, 4 << 20));
+    }
+
+    #[test]
+    fn trim_asked_for_preserves_full_movedoff_extra_free_above_512_mib_cap() {
+        use crate::cardmem::Figures;
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        // `< 10 GiB` card (8 GiB): caps small overshoot to `f.reserve()`, yet preserves full
+        // `1 GiB` steady-state `movedoff::extra_free_bytes()` (not capped at `MAX_ROOM_ASKED = 512 MiB`).
+        let f8 = Figures { budget: 8 * GIB, system: 8 * GIB, used: 0 };
+        let target8 = f8.target();
+        let reserve8 = f8.reserve();
+        let f8_small_over = Figures { used: target8 + 64 * MIB, ..f8 };
+        let base8 = f8_small_over.free_wanted(reserve8);
+        assert_eq!(base8, reserve8);
+        assert_eq!(super::trim_asked_for(f8_small_over, 0, 0), base8);
+        assert_eq!(super::trim_asked_for(f8_small_over, 0, 1 * GIB), base8 + 1 * GIB);
+        // Step-up frame (`movedoff_trim = 256 MiB` pushed to `ROOM_ASKED`, `extra_free = 768 MiB`)
+        // does not double-count the `256 MiB` step.
+        assert_eq!(super::trim_asked_for(f8_small_over, 256 * MIB, 768 * MIB), base8 + 768 * MIB);
+        // Larger one-shot `room_asked` from other pools still wins over a smaller `movedoff_extra`.
+        assert_eq!(super::trim_asked_for(f8_small_over, 512 * MIB, 256 * MIB), base8 + 512 * MIB);
+        // Under target with active `movedoff_extra`: holds full `1 GiB` across frames until 10 min calm relax.
+        let f8_under = Figures { used: 6 * GIB, ..f8 };
+        assert_eq!(super::trim_asked_for(f8_under, 0, 1 * GIB), 1 * GIB);
+
+        // `>= 10 GiB` card (12 GiB): adds full `1 GiB` onto `(used + reserve - target)` without overflow.
+        let f12 = Figures { budget: 12 * GIB, system: 12 * GIB, used: 11 * GIB };
+        let base12 = f12.used.saturating_add(f12.reserve()).saturating_sub(f12.target());
+        assert_eq!(super::trim_asked_for(f12, 0, 1 * GIB), base12 + 1 * GIB);
+        let f_max = Figures { budget: u64::MAX, system: u64::MAX, used: u64::MAX };
+        assert_eq!(super::trim_asked_for(f_max, u64::MAX, 1 * GIB), u64::MAX);
+    }
+
+    #[test]
+    fn read_slabs_wl_a09_off_thread_frees_refill_and_sync_fallbacks() {
+        use super::read_slabs::{BUCKET_CAPS, Policy, PoolState, should_free_synchronously};
+
+        const MIB: usize = 1 << 20;
+        let cap16 = BUCKET_CAPS[4];
+        assert_eq!(cap16, 16 * MIB);
+
+        // Calm + alive + under 64 MiB defers off-thread; tight/critical/shutdown/dead/backpressure go sync.
+        assert!(!should_free_synchronously(Policy::CALM.max_bytes, false, true, 0, cap16));
+        assert!(!should_free_synchronously(Policy::CALM.max_bytes, false, true, 48 * MIB, cap16));
+        assert!(should_free_synchronously(Policy::CALM.max_bytes, false, true, 48 * MIB + 1, cap16));
+        assert!(should_free_synchronously(Policy::TIGHT.max_bytes, false, true, 0, cap16));
+        assert!(should_free_synchronously(Policy::CRITICAL.max_bytes, false, true, 0, cap16));
+        assert!(should_free_synchronously(Policy::CALM.max_bytes, true, true, 0, cap16));
+        assert!(should_free_synchronously(Policy::CALM.max_bytes, false, false, 0, cap16));
+
+        let mut st = PoolState::new();
+        st.worker_alive = true;
+        // Up to 4x 16 MiB (64 MiB) defer off-thread; 5th spills synchronously as backpressure.
+        let batch: Vec<Box<[u8]>> = (0..5).map(|_| vec![0u8; cap16].into_boxed_slice()).collect();
+        let (queued, sync_drop) = st.queue_frees(batch, Policy::CALM.max_bytes);
+        assert_eq!(queued, 4);
+        assert_eq!(sync_drop.len(), 1);
+        assert_eq!(st.deferred_free_bytes, 64 * MIB);
+        let taken = st.take_deferred_frees();
+        assert_eq!(taken.len(), 4);
+        assert_eq!(st.deferred_free_bytes, 0);
+
+        // Refill marks largest missing bucket once under calm policy only.
+        assert!(st.request_refill(4, Policy::CALM.max_bytes));
+        assert!(!st.request_refill(4, Policy::CALM.max_bytes));
+        assert!(st.request_refill(2, Policy::CALM.max_bytes));
+        assert_eq!(st.take_refill_bucket(Policy::CALM.max_bytes), Some(4));
+        assert_eq!(st.take_refill_bucket(Policy::CALM.max_bytes), Some(2));
+        assert_eq!(st.take_refill_bucket(Policy::CALM.max_bytes), None);
+        assert!(!st.request_refill(4, Policy::TIGHT.max_bytes));
+
+        // Transitioning to TIGHT drains previously queued deferred frees synchronously and clears refill.
+        assert!(st.request_refill(3, Policy::CALM.max_bytes));
+        let (q2, s2) = st.queue_frees(vec![vec![0u8; cap16].into_boxed_slice()], Policy::CALM.max_bytes);
+        assert_eq!((q2, s2.len()), (1, 0));
+        let mut dropped = Vec::new();
+        st.relax(0, Policy::TIGHT, &mut dropped);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(st.deferred_free_bytes, 0);
+        assert_eq!(st.refill_mask, 0);
+
+        // Shutdown drains cached + deferred slabs and forces subsequent frees synchronous.
+        st.max_bytes = Policy::CALM.max_bytes;
+        dropped.clear();
+        st.store_ready(1, vec![0u8; BUCKET_CAPS[1]].into_boxed_slice(), 0, &mut dropped);
+        let (q3, _) = st.queue_frees(vec![vec![0u8; cap16].into_boxed_slice()], Policy::CALM.max_bytes);
+        assert_eq!(q3, 1);
+        assert!(st.request_refill(4, Policy::CALM.max_bytes));
+        let drained = st.begin_shutdown();
+        assert_eq!(drained.len(), 2);
+        assert!(st.shutting_down && !st.worker_alive);
+        assert_eq!((st.idle_bytes, st.deferred_free_bytes, st.refill_mask), (0, 0, 0));
+        let (q4, s4) = st.queue_frees(vec![vec![0u8; cap16].into_boxed_slice()], Policy::CALM.max_bytes);
+        assert_eq!((q4, s4.len()), (0, 1));
     }
 }
