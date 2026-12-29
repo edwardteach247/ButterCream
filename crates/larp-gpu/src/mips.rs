@@ -6599,14 +6599,39 @@ fn check_compaction(mut timings: Option<&mut SubmissionTimings>) {
         return;
     }
     let recovery_pass = crate::texheap::take_eviction_recovery_pending();
-    if !recovery_pass && !gate.ready(frame, crate::host::finished(), card_over) {
-        if backoff_on && gate.refusal_streak() > 0 && frame < gate.retry_at() {
-            crate::texheap::record_compact_backoff_skip(
-                gate.refusal_streak(),
-                gate.retry_at().saturating_sub(frame),
-            );
+    let finished = crate::host::finished();
+    let mut severe_frag_override = false;
+    if !recovery_pass && !gate.ready(frame, finished, card_over) {
+        if gate.refusal_streak() == 0 && gate.last_flight_done(finished) {
+            if let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() {
+                let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
+                let occupied = crate::texheap::compaction_occupied_bytes(
+                    pooled,
+                    taken,
+                    crate::texheap::empty_spare_bytes(),
+                );
+                if crate::texheap::severe_fragmentation_for(occupied, taken) {
+                    let count = crate::texheap::note_severe_frag_override();
+                    if count == 1 {
+                        tracing::info!(
+                            free_mib = occupied.saturating_sub(taken) >> 20,
+                            occupied_mib = occupied >> 20,
+                            "mips: severe-fragmentation compaction override active (NS3-9.4 / b08df173)"
+                        );
+                    }
+                    severe_frag_override = true;
+                }
+            }
         }
-        return;
+        if !severe_frag_override {
+            if backoff_on && gate.refusal_streak() > 0 && frame < gate.retry_at() {
+                crate::texheap::record_compact_backoff_skip(
+                    gate.refusal_streak(),
+                    gate.retry_at().saturating_sub(frame),
+                );
+            }
+            return;
+        }
     }
     let pass_started = std::time::Instant::now();
     let t0 = timings.as_ref().map(|_| pass_started);

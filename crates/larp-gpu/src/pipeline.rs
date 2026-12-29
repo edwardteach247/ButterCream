@@ -2614,6 +2614,7 @@ pub use blobs::{
 mod catalog;
 mod created;
 mod drivercomp;
+pub use drivercomp::set_intel_hybrid_ecore_mask;
 pub(crate) mod host;
 pub mod timeleft;
 

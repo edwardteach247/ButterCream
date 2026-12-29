@@ -744,6 +744,9 @@ pub fn opt_out_ecoqos() {
 pub fn start() {
     opt_out_ecoqos();
     boost_start();
+    if let Some(mask) = intel_hybrid_driver_bg_mask() {
+        larp_gpu::pipeline::set_intel_hybrid_ecore_mask(mask);
+    }
     if bound_target().is_some() {
         larp_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]

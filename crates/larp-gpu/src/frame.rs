@@ -52,7 +52,9 @@ const THIRTIETH_US: u32 = 33_333;
 /// rendered yet. Used by pause/map FPS unlock (`NS3-9.1` / `20-tequila 2a47aeae`).
 #[inline]
 pub(crate) fn pause_or_map_active() -> bool {
-    crate::overlay::menu_shown() || crate::hdr::world_drawn_for().is_none()
+    crate::overlay::menu_shown()
+        || crate::hdr::world_drawn_for().is_none()
+        || crate::pager::paused_now()
 }
 
 /// While paused/on-map with no film playing, allow a player FPS cap `> 30`

@@ -4284,6 +4284,11 @@ impl CompactionGate {
         self.retry_at = 0;
     }
 
+    #[inline]
+    pub(crate) fn last_flight_done(&self, finished: u64) -> bool {
+        finished >= self.last_compact_flight
+    }
+
     pub(crate) fn ready(&mut self, frame: u64, finished: u64, card_over: bool) -> bool {
         let rising_over = card_over && !self.was_over;
         self.was_over = card_over;
@@ -4424,6 +4429,42 @@ pub(crate) fn trim_reserve(room: Option<u64>) {
 
 const COMPACT_WANTED_FLOOR: u64 = 192 << 20;
 const COMPACT_WANTED_FLOOR_ULTRA_LOW: u64 = 64 << 20;
+/// Severe fragmentation threshold (`NS3-9.4` / `20-tequila b08df173`): when
+/// pooled file-texture heaps have at least `256 MiB` free AND `>= 1/3` of
+/// occupied bytes are stranded holes, override the non-pressure streaming wait
+/// (only when `refusal_streak == 0` so low-VRAM refusal backoff stays intact).
+const SEVERE_HOLES_FLOOR: u64 = 256 << 20;
+
+#[inline]
+pub(crate) const fn severe_fragmentation_for(occupied: u64, taken: u64) -> bool {
+    if occupied <= taken {
+        return false;
+    }
+    let free = occupied.saturating_sub(taken);
+    free >= SEVERE_HOLES_FLOOR && free.saturating_mul(3) >= occupied
+}
+
+static SEVERE_FRAG_OVERRIDES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn note_severe_frag_override() -> u64 {
+    SEVERE_FRAG_OVERRIDES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+#[cfg(test)]
+mod severe_frag_tests {
+    use super::*;
+
+    #[test]
+    fn severe_fragmentation_requires_256mib_and_one_third_free() {
+        const MIB: u64 = 1 << 20;
+        assert!(!severe_fragmentation_for(512 * MIB, 300 * MIB)); // 212 MiB < 256 MiB
+        assert!(!severe_fragmentation_for(1024 * MIB, 768 * MIB)); // 256 MiB but 256*3=768 < 1024
+        assert!(severe_fragmentation_for(768 * MIB, 512 * MIB)); // 256 MiB and 256*3=768 >= 768
+        assert!(severe_fragmentation_for(1200 * MIB, 800 * MIB)); // 400 MiB and 400*3=1200 >= 1200
+        assert!(!severe_fragmentation_for(500 * MIB, 500 * MIB)); // 0 free
+    }
+}
 
 /// Whether stranded free space across pooled texture heaps warrants compaction
 /// (`LarpCity #5691` + `26-mandy e9d164e48`): pin minimum floor to
