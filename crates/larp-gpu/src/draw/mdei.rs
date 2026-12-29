@@ -4130,10 +4130,44 @@ impl ExpandedDirectBatch {
 
 pub(super) const MAX_EXPANDED_BATCH_DRAWS: usize = 128;
 pub(super) const MAX_EXPANDED_INDIRECT_BATCH_DRAWS: usize = 64;
+/// Sentinel `ExpandedDirectDraw::vs_srv_param` for a pure read-only Tier-A `CornerVs`
+/// draw co-queued inside `ExpandedDirectBatch::items` to preserve exact draw order
+/// without flushing pending `ExpandedCs` CS->VS barriers (`Cache: NONE`, `0` flags).
+pub(super) const CORNER_VS_NO_SRV_PARAM: u32 = u32::MAX;
 /// Minimum run length for atomic-cursor indirect `ExpandedCs` batching (`K <= 2` uses
 /// the zero-`dst_pre` / zero-`cursor_bar` single-draw path so solo draws and pairs never
 /// pay extra barriers).
 pub(super) const MIN_EXPANDED_INDIRECT_BATCH_DRAWS: usize = 3;
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn can_coqueue_corner_direct(
+    expanded_pending: bool,
+    has_indirect_items: bool,
+    batch_list_id: u64,
+    list_id: u64,
+    batch_heaps: [usize; 2],
+    heaps_now: [usize; 2],
+    heaps_match_host: bool,
+    item_count: usize,
+    snapshot_ok: bool,
+) -> bool {
+    expanded_pending
+        && !has_indirect_items
+        && batch_list_id == list_id
+        && batch_heaps == heaps_now
+        && heaps_match_host
+        && item_count < MAX_EXPANDED_BATCH_DRAWS
+        && snapshot_ok
+}
+
+#[inline]
+pub(super) fn count_expanded_direct_draws(items: &[ExpandedDirectDraw]) -> u64 {
+    items
+        .iter()
+        .filter(|it| it.vs_srv_param != CORNER_VS_NO_SRV_PARAM)
+        .count() as u64
+}
 
 #[inline]
 unsafe fn apply_cs_root_args(list: &HostList, args: &[PrepassGfxRootArg]) {
@@ -4305,9 +4339,11 @@ impl State {
             self.expanded_batch = Some(batch);
             return;
         }
-        crate::legacy::mesh_expand::emit_cs_to_vs_barrier(&list.list7);
-        let k = batch.items.len() as u64;
-        crate::legacy::mesh_expand::note_tier_b_direct_batch(k, k.saturating_sub(1));
+        let exp_k = count_expanded_direct_draws(&batch.items);
+        if exp_k > 0 {
+            crate::legacy::mesh_expand::emit_cs_to_vs_barrier(&list.list7);
+            crate::legacy::mesh_expand::note_tier_b_direct_batch(exp_k, exp_k.saturating_sub(1));
+        }
         let mut applied = PrepassAppliedState::default();
         let mut last_pso = 0usize;
         let mut last_root = 0usize;
@@ -4333,8 +4369,10 @@ impl State {
                     list.list7.RSSetShadingRateImage(None);
                 }
                 self.rebind_prepass_baseline_with_plan(list, entry, &plan);
-                list.list
-                    .SetGraphicsRootShaderResourceView(item.vs_srv_param, item.records_va);
+                if item.vs_srv_param != CORNER_VS_NO_SRV_PARAM {
+                    list.list
+                        .SetGraphicsRootShaderResourceView(item.vs_srv_param, item.records_va);
+                }
                 crate::query::before_draw(list);
                 list.list.DrawInstanced(item.verts, item.groups_x, 0, 0);
             }
@@ -5796,5 +5834,91 @@ mod corner_midpass_tests {
         // UAV/store CornerVs draw (`6b8a69e6` `LARP_CORNER_MDEI_UAV_INLINE`) stays strictly on inline_gather.
         assert_eq!(select_mdei_gather_mode(384, true, false, true, true, false), (false, true));
         assert_eq!(select_mdei_gather_mode(384, true, true, true, true, false), (false, true));
+    }
+
+    #[test]
+    fn expanded_direct_corner_coqueue_guards_and_honest_counts() {
+        let h = [0x11usize, 0x22usize];
+        assert!(can_coqueue_corner_direct(true, false, 7, 7, h, h, true, 0, true));
+        assert!(can_coqueue_corner_direct(
+            true,
+            false,
+            7,
+            7,
+            h,
+            h,
+            true,
+            MAX_EXPANDED_BATCH_DRAWS - 1,
+            true,
+        ));
+        assert!(!can_coqueue_corner_direct(false, false, 7, 7, h, h, true, 1, true));
+        assert!(!can_coqueue_corner_direct(true, true, 7, 7, h, h, true, 1, true));
+        assert!(!can_coqueue_corner_direct(true, false, 7, 8, h, h, true, 1, true));
+        assert!(!can_coqueue_corner_direct(true, false, 7, 7, h, [0x33, 0x22], true, 1, true));
+        assert!(!can_coqueue_corner_direct(true, false, 7, 7, h, h, false, 1, true));
+        assert!(!can_coqueue_corner_direct(
+            true,
+            false,
+            7,
+            7,
+            h,
+            h,
+            true,
+            MAX_EXPANDED_BATCH_DRAWS,
+            true,
+        ));
+        assert!(!can_coqueue_corner_direct(true, false, 7, 7, h, h, true, 1, false));
+
+        let mk = |vs_srv_param: u32, verts: u32| ExpandedDirectDraw {
+            entry: PrepassDrawEntry {
+                pso_raw: 0,
+                root_raw: 0,
+                mdei_sig_raw: 0,
+                dst_buf_raw: 0,
+                dst_off: 0,
+                n: 1,
+                kind: 0,
+                corner_vpg: 1,
+                host_topology: 0,
+                blend: None,
+                stencil: None,
+                depth_bounds: None,
+                shading_rate: None,
+                vrs_bound: None,
+                viewports: [D3D12_VIEWPORT::default(); PREPASS_MAX_VIEWPORTS],
+                viewport_len: 0,
+                scissors: [RECT::default(); PREPASS_MAX_SCISSORS],
+                scissor_len: 0,
+                vbvs: [D3D12_VERTEX_BUFFER_VIEW::default(); MDEI_VBV_SLOTS_TRACKED],
+                vbv_mask: 0,
+                ibv: None,
+                root_args: Vec::new(),
+                modifies_vb: false,
+                modifies_ib: false,
+                modifies_root_mask: 0,
+            },
+            vs_srv_param,
+            records_va: 0,
+            verts,
+            groups_x: 1,
+        };
+        let mut batch = ExpandedDirectBatch {
+            list_id: 7,
+            ind_heaps: h,
+            items: vec![
+                mk(3, 384),
+                mk(CORNER_VS_NO_SRV_PARAM, 192),
+                mk(3, 384),
+            ],
+            indirect_items: Vec::new(),
+        };
+        // Only real ExpandedCs draws are counted; interleaved CornerVs preserves order.
+        assert_eq!(count_expanded_direct_draws(&batch.items), 2);
+        assert_eq!(batch.items[1].vs_srv_param, CORNER_VS_NO_SRV_PARAM);
+        batch.clear();
+        assert_eq!(batch.list_id, 0);
+        assert_eq!(batch.ind_heaps, [0, 0]);
+        assert!(batch.items.is_empty());
+        assert!(batch.indirect_items.is_empty());
     }
 }

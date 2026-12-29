@@ -11914,7 +11914,27 @@ impl State {
                     && !p.any_uav_writes
                     && !p.any_stores
                     && !list.queries().open();
-                if self.mdei_run.expanded_pending && !batchable_exp {
+                let coqueue_corner = matches!(
+                    p.mesh_exec,
+                    crate::legacy::MeshExec::CornerVs { vertices_per_group }
+                        if vertices_per_group != 0
+                ) && !p.any_uav_writes
+                    && !p.any_stores
+                    && !list.queries().open()
+                    && self.expanded_batch.as_deref().is_some_and(|b| {
+                        can_coqueue_corner_direct(
+                            self.mdei_run.expanded_pending,
+                            !b.indirect_items.is_empty(),
+                            b.list_id,
+                            list.id(),
+                            b.ind_heaps,
+                            self.heaps.0,
+                            self.heaps == self.host_heaps,
+                            b.items.len(),
+                            self.prepass_snapshot_state_ok(),
+                        )
+                    });
+                if self.mdei_run.expanded_pending && !batchable_exp && !coqueue_corner {
                     self.flush_expanded_direct_cold(list);
                     match self.prepare_for(list, false, true) {
                         Prepare::MaskedOut => return,
@@ -11968,8 +11988,48 @@ impl State {
                 }
                 crate::legacy::MeshExec::CornerVs { vertices_per_group } => {
                     if vertices_per_group != 0 && mx != 0 {
-                        self.ensure_corner_triangle_topology(list);
-                        crate::legacy::mesh_corner::dispatch_corner_mesh(list, vertices_per_group, mx);
+                        let coqueued = self.mdei_run.expanded_pending
+                            && !p.any_uav_writes
+                            && !p.any_stores
+                            && !list.queries().open()
+                            && self.enqueue_corner_into_expanded_direct_cold(
+                                list,
+                                p,
+                                vertices_per_group,
+                                mx,
+                            );
+                        if !coqueued {
+                            if self.mdei_run.expanded_pending {
+                                self.flush_expanded_direct_cold(list);
+                                match self.prepare_for(list, false, true) {
+                                    Prepare::Ready(p2) => {
+                                        self.sent.sync_cbvs(list, false);
+                                        crate::query::before_draw(list);
+                                        if let crate::legacy::MeshExec::CornerVs {
+                                            vertices_per_group: vpg2,
+                                        } = p2.mesh_exec
+                                            && vpg2 != 0
+                                        {
+                                            self.ensure_corner_triangle_topology(list);
+                                            crate::legacy::mesh_corner::dispatch_corner_mesh(
+                                                list, vpg2, mx,
+                                            );
+                                        }
+                                    }
+                                    Prepare::MaskedOut | Prepare::Dropped => {
+                                        self.queried(list, false);
+                                        return;
+                                    }
+                                }
+                            } else {
+                                self.ensure_corner_triangle_topology(list);
+                                crate::legacy::mesh_corner::dispatch_corner_mesh(
+                                    list,
+                                    vertices_per_group,
+                                    mx,
+                                );
+                            }
+                        }
                     }
                 }
                 crate::legacy::MeshExec::ExpandedCs(ref pipe) => {
@@ -12006,6 +12066,48 @@ impl State {
         }
     }
 
+    /// Cold co-queue of a pure read-only direct Tier-A `CornerVs` draw into an active
+    /// `ExpandedDirectBatch` so pending `ExpandedCs` CS dispatches keep batching across
+    /// interleaved `CornerVs` draws while preserving 100% exact draw order.
+    #[cold]
+    #[inline(never)]
+    fn enqueue_corner_into_expanded_direct_cold(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        vertices_per_group: u32,
+        group_count_x: u32,
+    ) -> bool {
+        let heaps_now = self.heaps;
+        let can_queue = self.expanded_batch.as_deref().is_some_and(|b| {
+            can_coqueue_corner_direct(
+                self.mdei_run.expanded_pending,
+                !b.indirect_items.is_empty(),
+                b.list_id,
+                list.id(),
+                b.ind_heaps,
+                heaps_now.0,
+                heaps_now == self.host_heaps,
+                b.items.len(),
+                self.prepass_snapshot_state_ok(),
+            )
+        });
+        if !can_queue {
+            return false;
+        }
+        let Some(mut item) =
+            self.snapshot_expanded_gfx_entry(p, CORNER_VS_NO_SRV_PARAM, group_count_x)
+        else {
+            return false;
+        };
+        item.verts = vertices_per_group;
+        let Some(batch) = self.expanded_batch.as_deref_mut() else {
+            return false;
+        };
+        batch.items.push(item);
+        true
+    }
+
     /// Cold batched direct Tier-B `ExpandedCs` enqueue: emits `pipe.cs_pso` expansion
     /// immediately without `cs_to_vs_global_barrier()`, deferring the pull-VS draw until
     /// `flush_expanded_direct_cold` (or ring wrap / batch cap / non-`ExpandedCs` op).
@@ -12021,22 +12123,40 @@ impl State {
         let Some(ring) = crate::legacy::mesh_expand::ring() else {
             return false;
         };
+        let heaps_now = self.heaps;
+        if heaps_now != self.host_heaps {
+            if self.mdei_run.expanded_pending {
+                self.flush_expanded_direct_cold(list);
+                if !matches!(self.prepare_for(list, false, true), Prepare::Ready(_)) {
+                    return false;
+                }
+                self.sent.sync_cbvs(list, false);
+            }
+            return self.dispatch_expanded_mesh_cold(list, p, pipe, group_count_x);
+        }
+        // Snapshot graphics root args BEFORE any batch flush (`flush_expanded_direct_cold`
+        // calls `self.sent.begin(false)` and clears `self.sent.kinds[0]`).
+        let Some(mut item) = self.snapshot_expanded_gfx_entry(p, pipe.vs_srv_param, group_count_x)
+        else {
+            if self.mdei_run.expanded_pending {
+                self.flush_expanded_direct_cold(list);
+                if !matches!(self.prepare_for(list, false, true), Prepare::Ready(_)) {
+                    return false;
+                }
+                self.sent.sync_cbvs(list, false);
+            }
+            return self.dispatch_expanded_mesh_cold(list, p, pipe, group_count_x);
+        };
         if self.mdei_run.expanded_pending
             && self.expanded_batch.as_deref().is_some_and(|b| {
                 !b.indirect_items.is_empty()
                     || b.list_id != list.id()
+                    || b.ind_heaps != heaps_now.0
                     || b.items.len() >= MAX_EXPANDED_BATCH_DRAWS
             })
         {
             self.flush_expanded_direct_cold(list);
         }
-        let Some(mut item) = self.snapshot_expanded_gfx_entry(p, pipe.vs_srv_param, group_count_x)
-        else {
-            if self.mdei_run.expanded_pending {
-                self.flush_expanded_direct_cold(list);
-            }
-            return self.dispatch_expanded_mesh_cold(list, p, pipe, group_count_x);
-        };
         let bytes = u64::from(pipe.record_bytes_per_group).saturating_mul(u64::from(group_count_x));
         if self.mdei_run.expanded_pending {
             let fits = list.with_mesh_epoch(ring.half_bytes, |ep| ep.direct_slot_fits(bytes));
@@ -12070,6 +12190,7 @@ impl State {
             .expanded_batch
             .get_or_insert_with(|| Box::new(ExpandedDirectBatch::default()));
         batch.list_id = list.id();
+        batch.ind_heaps = heaps_now.0;
         batch.items.push(item);
         self.mdei_run.expanded_pending = true;
         true
