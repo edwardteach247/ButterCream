@@ -48,6 +48,7 @@ static STATS_PASS_SUMMARIES: AtomicU64 = AtomicU64::new(0);
 static STATS_QI_ELIDED: AtomicU64 = AtomicU64::new(0);
 static STATS_DESC_REBINDS: AtomicU64 = AtomicU64::new(0);
 static STATS_PRELUDE_SEGMENTS: AtomicU64 = AtomicU64::new(0);
+static STATS_PRELUDE_NOOPS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static STATS_PASS_SUMMARIES_FED_RG: AtomicU64 = AtomicU64::new(0);
 static STATS_FRAMES_OBSERVED: AtomicU64 = AtomicU64::new(0);
 static STATS_CONT_ABSORBED: AtomicU64 = AtomicU64::new(0);
@@ -328,9 +329,11 @@ pub(crate) struct DirectRecorderStats {
     pub(crate) qi_elided: u64,
     pub(crate) desc_rebinds: u64,
     pub(crate) prelude_segments: u64,
+    pub(crate) prelude_noops_skipped: u64,
     pub(crate) pass_summaries_fed_rg: u64,
     pub(crate) frames_observed: u64,
-    /// Actual physical continuations absorbed (0 until submission-order-safe replay exists).
+    /// Actual physical continuations absorbed (0 while `Host::submit` receives
+    /// already-closed `HostList`s from `list.rs`; open-list handoff is required to absorb them).
     pub(crate) cont_absorbed: u64,
     /// Adjacent clean same-thread `DIRECT` pairs observed in `Host::submit` (ceiling estimate).
     pub(crate) cont_would_absorb: u64,
@@ -390,6 +393,15 @@ pub(crate) fn record_real_title_close() {
 pub(crate) fn record_prelude_segments(count: u64) {
     if count > 0 {
         STATS_PRELUDE_SEGMENTS.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+/// Records prelude slots skipped before opening/closing a D3D12 command list
+/// because every item was empty or a pure-RAR no-op under `LARP_BARRIER_GRAPH`.
+#[inline(always)]
+pub(crate) fn record_prelude_noop_skipped(count: u64) {
+    if count > 0 {
+        STATS_PRELUDE_NOOPS_SKIPPED.fetch_add(count, Ordering::Relaxed);
     }
 }
 
@@ -640,6 +652,7 @@ pub(crate) fn stats() -> DirectRecorderStats {
         qi_elided: STATS_QI_ELIDED.load(Ordering::Relaxed),
         desc_rebinds: STATS_DESC_REBINDS.load(Ordering::Relaxed),
         prelude_segments,
+        prelude_noops_skipped: STATS_PRELUDE_NOOPS_SKIPPED.load(Ordering::Relaxed),
         pass_summaries_fed_rg: STATS_PASS_SUMMARIES_FED_RG.load(Ordering::Relaxed),
         frames_observed: STATS_FRAMES_OBSERVED.load(Ordering::Relaxed),
         cont_absorbed: STATS_CONT_ABSORBED.load(Ordering::Relaxed),
@@ -700,15 +713,17 @@ pub(crate) fn maybe_log_stats() {
         direct_seg_qi_elided = s.qi_elided,
         direct_seg_desc_rebinds = s.desc_rebinds,
         direct_seg_prelude_segments = s.prelude_segments,
+        direct_seg_prelude_noops_skipped = s.prelude_noops_skipped,
         pool_created = pool.created,
         pool_reused = pool.reused,
         pool_in_flight = pool.in_flight,
         pool_idle = pool.idle_total,
-        "direct_recorder: real_physical_closes={} ({:.2}/f: title={} prelude={}) planner_closes={} ({:.2}/f) cont_absorbed={} cont_would_absorb={} breaks=[dis={},nd={},ww={},rt={},aux={},qc={},heap={},xthr={},cap={}] logical_absorbed={} pass_summaries={} fed_rg={} qi_elided={} desc_rebinds={}",
+        "direct_recorder: real_physical_closes={} ({:.2}/f: title={} prelude={}) prelude_noop_skipped={} planner_closes={} ({:.2}/f) cont_absorbed={} cont_would_absorb={} breaks=[dis={},nd={},ww={},rt={},aux={},qc={},heap={},xthr={},cap={}] logical_absorbed={} pass_summaries={} fed_rg={} qi_elided={} desc_rebinds={}",
         s.real_physical_closes,
         real_closes_per_frame,
         s.real_title_closes,
         s.prelude_segments,
+        s.prelude_noops_skipped,
         s.planner_physical_closes,
         planner_closes_per_frame,
         s.cont_absorbed,
@@ -895,6 +910,19 @@ mod tests {
         record_prelude_segments(7);
         let after = stats();
         assert!(after.prelude_segments >= before.prelude_segments + 7);
+        assert_eq!(
+            after.real_physical_closes,
+            after.real_title_closes.saturating_add(after.prelude_segments)
+        );
+    }
+
+    #[test]
+    fn record_prelude_noop_skipped_does_not_inflate_real_closes() {
+        let before = stats();
+        record_prelude_noop_skipped(0);
+        record_prelude_noop_skipped(5);
+        let after = stats();
+        assert!(after.prelude_noops_skipped >= before.prelude_noops_skipped + 5);
         assert_eq!(
             after.real_physical_closes,
             after.real_title_closes.saturating_add(after.prelude_segments)

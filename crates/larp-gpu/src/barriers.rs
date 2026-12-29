@@ -2164,6 +2164,14 @@ pub(crate) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
     graph::record_batches(list7, batches);
 }
 
+/// Conservative check returning `false` only when [`record_batches`] is guaranteed
+/// to emit zero D3D12 `Barrier()` calls (all batches empty, or under
+/// `LARP_BARRIER_GRAPH=1` zero globals and only pure non-split RAR entries).
+#[inline]
+pub(crate) fn batches_have_effective_barriers(batches: &[Batch]) -> bool {
+    graph::batches_have_effective_barriers(batches)
+}
+
 /// The title layouts in which the title writes a texture (target,
 /// unordered access, depth write, copy and resolve destination, the direct
 /// queue's of these, and the compute queue's unordered access 26 and copy

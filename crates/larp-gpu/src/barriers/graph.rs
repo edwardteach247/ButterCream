@@ -3016,6 +3016,35 @@ fn apply_split_hoists_with(
     (hoisted, blocked)
 }
 
+/// Conservative check returning `false` only when `batch` is guaranteed to emit
+/// zero D3D12 `Barrier()` calls (empty, or with `graph_on`, zero globals and only
+/// pure non-split RAR buffer/texture entries that [`optimize_batch_for_opts`] drops).
+#[inline]
+fn batch_has_effective_barriers(batch: &Batch, graph_on: bool) -> bool {
+    if !batch.globals.is_empty() {
+        return true;
+    }
+    if !graph_on {
+        return !batch.buffers.is_empty() || !batch.textures.is_empty();
+    }
+    if batch.buffers.iter().any(|b| {
+        has_split(b.sync)
+            || !is_buffer_readonly_access(b.access[0])
+            || !is_buffer_readonly_access(b.access[1])
+    }) {
+        return true;
+    }
+    batch.textures.iter().any(|t| !is_tex_readonly_noop(t))
+}
+
+/// Conservative check returning `false` only when [`record_batches`] is guaranteed
+/// to emit zero D3D12 `Barrier()` calls across all `batches`.
+#[inline]
+pub(crate) fn batches_have_effective_barriers(batches: &[Batch]) -> bool {
+    let graph_on = on();
+    batches.iter().any(|b| batch_has_effective_barriers(b, graph_on))
+}
+
 /// Coalesces and records a slice of consecutive folded `Batch`es (e.g. `host.rs`
 /// `PreludeWork::TitleBarriers`) with zero per-frame heap allocations via TLS scratch.
 pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batch]) {
@@ -3035,7 +3064,13 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
     SCRATCH.with_borrow_mut(|rs| {
         rs.clear_merged();
         for batch in batches {
-            if batch.globals.is_empty() && batch.buffers.is_empty() && batch.textures.is_empty() {
+            if !batch_has_effective_barriers(batch, true) {
+                if !batch.buffers.is_empty() {
+                    count(C_BUFFERS_RAR, batch.buffers.len() as u64);
+                }
+                if !batch.textures.is_empty() {
+                    count(C_TEXTURES_RAR, batch.textures.len() as u64);
+                }
                 continue;
             }
             if rs.pending.is_empty() {
@@ -5408,6 +5443,38 @@ pub(crate) struct AsyncSubmitDecision {
 #[inline]
 pub(crate) fn record_async_saved_wait() {
     count(C_RG_ASYNC_SAVED_WAITS, 1);
+}
+
+/// Records one pre-snapshot fallback reason when `Host::plan_async_overlap_for_submit`
+/// short-circuits on a `GRAPHICS` submission without locking `HostList` or `CROSS_LIST_STATE`.
+#[inline]
+pub(crate) fn record_async_fallback(reason: AsyncFallbackReason) {
+    count(reason.counter_idx(), 1);
+}
+
+/// Classifies the zero-alloc early-out fallback reason for a `GRAPHICS` submission
+/// in `Host::plan_async_overlap_for_submit`. Returns `None` only when `run_count > 0`
+/// and every run is a clean compute list eligible for full DAG planning.
+#[inline]
+pub(crate) const fn classify_graphics_early_fallback(
+    run_count: usize,
+    has_compute: bool,
+    has_direct: bool,
+    has_rt_job_back: bool,
+) -> Option<AsyncFallbackReason> {
+    if run_count == 0 {
+        return Some(AsyncFallbackReason::EmptyDag);
+    }
+    if !has_direct && !has_rt_job_back {
+        return None;
+    }
+    if has_compute && has_direct {
+        Some(AsyncFallbackReason::DirectListType)
+    } else if has_compute {
+        Some(AsyncFallbackReason::RtOrJob)
+    } else {
+        Some(AsyncFallbackReason::NoComputePasses)
+    }
 }
 
 /// Records compute-typed physical command lists genuinely dispatched onto
@@ -11369,5 +11436,90 @@ mod tests {
         assert_eq!(out_t[0].layout, [LAYOUT_DIRECT_UNORDERED_ACCESS, LAYOUT_RENDER_TARGET]);
         assert_eq!(out_t[0].sync[0] & SYNC_ALL, 0);
         assert_eq!(out_t[0].sync[1] & SYNC_ALL, 0);
+    }
+
+    #[test]
+    fn batch_has_effective_barriers_filters_empty_and_rar_only_batches() {
+        let empty = Batch::new(&[], &[], &[]);
+        assert!(!batch_has_effective_barriers(&empty, true));
+        assert!(!batch_has_effective_barriers(&empty, false));
+
+        let rar_tex = tex(
+            [SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING],
+            [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE],
+            0x5000,
+        );
+        let rar_buf = buf(
+            [SYNC_VERTEX_SHADING, SYNC_PIXEL_SHADING],
+            [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+            0x6000,
+        );
+        let rar_only = Batch::new(&[], &[rar_buf], &[rar_tex]);
+        // When `LARP_BARRIER_GRAPH` is enabled, pure RAR-only batches emit zero barriers.
+        assert!(!batch_has_effective_barriers(&rar_only, true));
+        // When disabled, `record_batches` replays raw `batch.record` verbatim.
+        assert!(batch_has_effective_barriers(&rar_only, false));
+
+        // Any global, write buffer, split buffer, layout-changing texture, or discard MUST stay effective.
+        assert!(batch_has_effective_barriers(&Batch::new(&[FULL], &[], &[]), true));
+        let write_buf = buf(
+            [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            0x6001,
+        );
+        assert!(batch_has_effective_barriers(&Batch::new(&[], &[write_buf], &[]), true));
+        let split_buf = buf(
+            [SYNC_PIXEL_SHADING, SYNC_SPLIT],
+            [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+            0x6002,
+        );
+        assert!(batch_has_effective_barriers(&Batch::new(&[], &[split_buf], &[]), true));
+        let layout_tex = tex(
+            [SYNC_PIXEL_SHADING, SYNC_COPY],
+            [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE],
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE],
+            0x5001,
+        );
+        assert!(batch_has_effective_barriers(&Batch::new(&[], &[], &[layout_tex]), true));
+        let undef_tex = tex(
+            [SYNC_NONE, SYNC_PIXEL_SHADING],
+            [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE],
+            0x5002,
+        );
+        assert!(batch_has_effective_barriers(&Batch::new(&[], &[], &[undef_tex]), true));
+    }
+
+    #[test]
+    fn classify_graphics_early_fallback_reports_exact_reasons() {
+        assert_eq!(
+            classify_graphics_early_fallback(0, false, false, false),
+            Some(AsyncFallbackReason::EmptyDag)
+        );
+        assert_eq!(
+            classify_graphics_early_fallback(2, true, false, false),
+            None
+        );
+        assert_eq!(
+            classify_graphics_early_fallback(3, true, true, false),
+            Some(AsyncFallbackReason::DirectListType)
+        );
+        assert_eq!(
+            classify_graphics_early_fallback(3, true, true, true),
+            Some(AsyncFallbackReason::DirectListType)
+        );
+        assert_eq!(
+            classify_graphics_early_fallback(2, true, false, true),
+            Some(AsyncFallbackReason::RtOrJob)
+        );
+        assert_eq!(
+            classify_graphics_early_fallback(4, false, true, false),
+            Some(AsyncFallbackReason::NoComputePasses)
+        );
+        assert_eq!(
+            classify_graphics_early_fallback(4, false, true, true),
+            Some(AsyncFallbackReason::NoComputePasses)
+        );
     }
 }

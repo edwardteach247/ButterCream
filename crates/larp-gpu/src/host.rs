@@ -20806,6 +20806,11 @@ impl Host {
         if prelude.is_empty() {
             return false;
         }
+        if !prelude_work_is_effective(prelude) {
+            prelude.clear();
+            direct_recorder::record_prelude_noop_skipped(1);
+            return false;
+        }
         self.open_prelude(prelude).close(number, lists);
         true
     }
@@ -30712,6 +30717,10 @@ impl Host {
                         queue_barriers(prelude, batches);
                     }
                     let standalone = if write_mark || separate {
+                        if !prelude.is_empty() && !prelude_work_is_effective(prelude) {
+                            prelude.clear();
+                            direct_recorder::record_prelude_noop_skipped(1);
+                        }
                         if parallel_preludes && !prelude.is_empty() {
                             let spare = free_prelude_vecs.pop().unwrap_or_default();
                             pending_preludes.push((lists.len(), std::mem::replace(prelude, spare)));
@@ -30747,6 +30756,10 @@ impl Host {
                     && hudless == 0;
                 let send_title_list = !released && !skip_empty;
                 let standalone = if send_title_list || write_mark || separate || rt_boundary.is_some() {
+                    if !prelude.is_empty() && !prelude_work_is_effective(prelude) {
+                        prelude.clear();
+                        direct_recorder::record_prelude_noop_skipped(1);
+                    }
                     if prelude.is_empty()
                         && let Some((_solo_i, solo)) = pending_solo.take()
                     {
@@ -30921,6 +30934,10 @@ impl Host {
                 lists,
                 late && is_graphics,
             );
+        }
+        if !prelude.is_empty() && !prelude_work_is_effective(prelude) {
+            prelude.clear();
+            direct_recorder::record_prelude_noop_skipped(1);
         }
         let mut tail = if prelude.is_empty()
             && let Some((_solo_i, solo)) = pending_solo.take()
@@ -46872,17 +46889,37 @@ impl Host {
         // never become true on `GRAPHICS` unless every run is a clean compute list
         // (`all_clean_compute_runs` in `plan_submission_async_overlap`). Short-circuit
         // before snapshotting `HostList` runs, locking `CROSS_LIST_STATE`, or calling
-        // `shadow::existing_copies_with` on mixed/DIRECT graphics submissions.
-        if ctx.is_graphics
-            && (runs.is_empty()
-                || runs.iter().any(|r| {
-                    !r.is_compute_list()
-                        || r.has_rt_boundary.load(Ordering::Relaxed)
-                        || r.has_queue_job.load(Ordering::Relaxed)
-                        || r.has_any_backs()
-                }))
-        {
-            return crate::barriers::graph::AsyncSubmitDecision::default();
+        // `shadow::existing_copies_with`, while still recording the exact Stage 0
+        // fallback reason (`DirectListType`, `RtOrJob`, `NoComputePasses`, `EmptyDag`).
+        if ctx.is_graphics {
+            let mut has_compute = false;
+            let mut has_direct = false;
+            let mut has_rt_job_back = false;
+            for r in runs {
+                if r.is_compute_list() {
+                    has_compute = true;
+                } else {
+                    has_direct = true;
+                }
+                if r.has_rt_boundary.load(Ordering::Relaxed)
+                    || r.has_queue_job.load(Ordering::Relaxed)
+                    || r.has_any_backs()
+                {
+                    has_rt_job_back = true;
+                }
+                if has_compute && has_direct {
+                    break;
+                }
+            }
+            if let Some(reason) = crate::barriers::graph::classify_graphics_early_fallback(
+                runs.len(),
+                has_compute,
+                has_direct,
+                has_rt_job_back,
+            ) {
+                crate::barriers::graph::record_async_fallback(reason);
+                return crate::barriers::graph::AsyncSubmitDecision::default();
+            }
         }
         let run_meta: Vec<AsyncSubmitRunMeta> = runs
             .iter()
@@ -47189,6 +47226,32 @@ enum PreludeWork<T> {
     TitleBarriers(Vec<crate::barriers::Batch>),
     VirtSideEffects(Vec<crate::barriers::PreludeCmd>),
     MdeiGather(Vec<std::sync::Arc<Vec<crate::indirect::MdeiDispatchBatch>>>),
+}
+
+/// Conservative check returning `false` only when `record_prelude` is guaranteed
+/// to emit zero D3D12 commands (empty items or pure-RAR `TitleBarriers` under
+/// `LARP_BARRIER_GRAPH=1`), avoiding empty prelude `Reset()`/`Close()`/`ExecuteCommandLists`.
+fn prelude_work_is_effective<T>(work: &[PreludeWork<T>]) -> bool {
+    work.iter().any(|item| match item {
+        PreludeWork::Sync | PreludeWork::FedScatter(_) => true,
+        PreludeWork::Fills(fills) => !fills.is_empty(),
+        PreludeWork::ReadBridges(bridges) => !bridges.is_empty(),
+        PreludeWork::TitleBarriers(batches) => {
+            crate::barriers::batches_have_effective_barriers(batches)
+        }
+        PreludeWork::VirtSideEffects(cmds) => cmds.iter().any(|cmd| match cmd {
+            crate::barriers::PreludeCmd::Barriers(batches) => {
+                crate::barriers::batches_have_effective_barriers(batches)
+            }
+            crate::barriers::PreludeCmd::TwinUavs(twins)
+            | crate::barriers::PreludeCmd::TwinAliases(twins) => !twins.is_empty(),
+            crate::barriers::PreludeCmd::ClearRt { .. }
+            | crate::barriers::PreludeCmd::DiscardRes { .. }
+            | crate::barriers::PreludeCmd::CopyZero { .. }
+            | crate::barriers::PreludeCmd::TwinCopy { .. } => true,
+        }),
+        PreludeWork::MdeiGather(groups) => groups.iter().any(|g| !g.is_empty()),
+    })
 }
 
 fn share_trailing_prelude(has_prelude: bool, enabled: bool) -> bool {
