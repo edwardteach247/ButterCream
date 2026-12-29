@@ -11,6 +11,7 @@
 //! - [`taa2_entity_mask`]: clean-room retail `1.0.2.1` `#32(2)` scaled TAA2 EntityMask
 //! - [`series_s_heap`]: `46-ravana c29bb994` (`GPL-3.0-or-later`)
 //! - [`frame_number`]: clean-room `44-lumegx PR #320` (`72e1d6a`)
+//! - [`nitrous_horn`]: `109-jf 3dc1924` (`GPL-3.0-or-later`, nitrous & KERS horn split)
 
 /// `NS3-8.2 #6a` (`20-tequila 8b057b40`, `GPL-3.0-or-later`): when ray tracing is
 /// off, skip the per-frame ray-scene preparation task (`+0x16EF290`) by taking
@@ -149,6 +150,36 @@ pub mod frame_number {
     pub const DITHER_PERIOD: u32 = 576;
 }
 
+/// `NS3-8.13D` (`109-jf 3dc1924`, `GPL-3.0-or-later`): player horn handler
+/// query asking whether the horn is already sounding before triggering boost
+/// (nitrous or KERS). Redirecting this single `call rel32` lets the horn key
+/// answer `true` (honk only), the nitrous key answer `false` (boost), and a
+/// physical controller keep the title's own answer.
+pub mod nitrous_horn {
+    /// Inside player horn handler: `call ENTITY_FLAG_RVA`.
+    pub const HORN_HANDLER_ASKS_RVA: usize = 0x0382_2418;
+    /// `e8 83 41 b9 01` -> `0x053B_65A0`.
+    pub const HORN_HANDLER_ASKS_ORIG: [u8; 5] = [0xE8, 0x83, 0x41, 0xB9, 0x01];
+    /// `EntityFlag(entity: *const u8, flag: u32) -> u32`.
+    pub const ENTITY_FLAG_RVA: usize = 0x053B_65A0;
+    pub const ENTITY_FLAG_ENTRY: [u8; 8] = [0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x85, 0xC9];
+    /// Flag id queried for "horn is sounding already".
+    pub const HORN_SOUNDS_FLAG: u32 = 0x12;
+
+    /// `_HAS_NITROUS`'s work call sites and helpers (`TANKS_PART` covers both nitrous `+0xa8` and KERS `+0xb4`).
+    pub const HAS_NITROUS_CALL_RVA: usize = 0x04A8_819E;
+    pub const HAS_NITROUS_CALL_ORIG: [u8; 5] = [0xE8, 0x2D, 0x13, 0x02, 0x00];
+    pub const HAS_NITROUS_WORK_RVA: usize = 0x04AA_94D0;
+    pub const HAS_NITROUS_ENTITY_CALL_RVA: usize = 0x04AA_94EF;
+    pub const HAS_NITROUS_ENTITY_CALL_ORIG: [u8; 5] = [0xE8, 0x5C, 0xBB, 0x28, 0xFC];
+    pub const ENTITY_OF_RVA: usize = 0x00D3_5050;
+    pub const HAS_NITROUS_PART_CALL_RVA: usize = 0x04AA_94FF;
+    pub const HAS_NITROUS_PART_CALL_ORIG: [u8; 5] = [0xE8, 0x9C, 0xDD, 0x5A, 0x00];
+    pub const TANKS_PART_RVA: usize = 0x0505_72A0;
+    /// Offsets inside the tanks part for nitrous (`+0xa8`) and KERS (`+0xb4`) full capacities.
+    pub const TANK_CAPACITY_OFFSETS: [usize; 2] = [0xA8, 0xB4];
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,5 +277,39 @@ mod tests {
         );
         assert_eq!(frame_number::FN_RVA + frame_number::FN_ENTRY.len(), frame_number::FN_CMP_TAA_RVA);
         assert_eq!(frame_number::DITHER_PERIOD, 9 * 64);
+    }
+
+    #[test]
+    fn nitrous_horn_call_targets_match_retail() {
+        let ask_disp = nitrous_horn::HORN_HANDLER_ASKS_ORIG[1..5]
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            decode_rip_target(nitrous_horn::HORN_HANDLER_ASKS_RVA, 5, ask_disp),
+            nitrous_horn::ENTITY_FLAG_RVA
+        );
+        let work_disp = nitrous_horn::HAS_NITROUS_CALL_ORIG[1..5]
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            decode_rip_target(nitrous_horn::HAS_NITROUS_CALL_RVA, 5, work_disp),
+            nitrous_horn::HAS_NITROUS_WORK_RVA
+        );
+        let ent_disp = nitrous_horn::HAS_NITROUS_ENTITY_CALL_ORIG[1..5]
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            decode_rip_target(nitrous_horn::HAS_NITROUS_ENTITY_CALL_RVA, 5, ent_disp),
+            nitrous_horn::ENTITY_OF_RVA
+        );
+        let part_disp = nitrous_horn::HAS_NITROUS_PART_CALL_ORIG[1..5]
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            decode_rip_target(nitrous_horn::HAS_NITROUS_PART_CALL_RVA, 5, part_disp),
+            nitrous_horn::TANKS_PART_RVA
+        );
+        assert_eq!(nitrous_horn::HAS_NITROUS_WORK_RVA + 0x1F, nitrous_horn::HAS_NITROUS_ENTITY_CALL_RVA);
+        assert_eq!(nitrous_horn::HAS_NITROUS_WORK_RVA + 0x2F, nitrous_horn::HAS_NITROUS_PART_CALL_RVA);
     }
 }

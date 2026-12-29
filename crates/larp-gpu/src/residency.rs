@@ -19,6 +19,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAGS, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT,
     D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET, D3D12_RESIDENCY_FLAG_NONE, D3D12_RESIDENCY_PRIORITY,
     D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW, D3D12_RESIDENCY_PRIORITY_MINIMUM,
+    D3D12_RESIDENCY_PRIORITY_NORMAL,
     ID3D12CommandQueue, ID3D12Device, ID3D12Device1, ID3D12Device3, ID3D12DeviceChild, ID3D12Fence,
     ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
@@ -1090,7 +1091,7 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
         );
     }
     if let Ok(pageable) = resource.cast::<ID3D12Pageable>() {
-        set_pageable_raw(device, &pageable, effective, priority);
+        set_pageable_raw(device, &pageable, effective, Some(priority));
     }
 }
 
@@ -1117,7 +1118,7 @@ pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Prior
         );
     }
     if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
-        set_pageable_raw(device, &pageable, effective, priority);
+        set_pageable_raw(device, &pageable, effective, Some(priority));
     }
 }
 
@@ -1134,7 +1135,61 @@ pub(crate) fn set_heap_stale_minimum(device: &ID3D12Device, heap: &ID3D12Heap) {
         true,
     );
     if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
-        set_pageable_raw(device, &pageable, target, Priority::Minimum);
+        set_pageable_raw(device, &pageable, target, Some(Priority::Minimum));
+    }
+}
+
+#[inline]
+fn restore_priority_raw(
+    priority: Option<Priority>,
+    bytes: u64,
+    enabled: bool,
+) -> D3D12_RESIDENCY_PRIORITY {
+    match priority.filter(|_| enabled) {
+        Some(p) => stepped_priority(p, bytes),
+        None => D3D12_RESIDENCY_PRIORITY_NORMAL,
+    }
+}
+
+/// Demotes a stale committed resource (never a placed one) to
+/// `D3D12_RESIDENCY_PRIORITY_MINIMUM` unless the player explicitly disabled
+/// `LARP_RESIDENCY_PRIORITY=0`.
+pub(crate) fn set_resource_stale_minimum(device: &ID3D12Device, resource: &ID3D12Resource) {
+    if explicitly_off() || !SUPPORTED.load(Ordering::Relaxed) {
+        return;
+    }
+    let target = never_demote_unless_stale(
+        D3D12_RESIDENCY_PRIORITY_HIGH,
+        Priority::Minimum.raw(),
+        true,
+    );
+    if let Ok(pageable) = resource.cast::<ID3D12Pageable>() {
+        set_pageable_raw(device, &pageable, target, Some(Priority::Minimum));
+    }
+}
+
+/// Restores a previously stale-demoted committed resource (never a placed one)
+/// back to its stepped `priority` tier when `LARP_RESIDENCY_PRIORITY` is active,
+/// or to `D3D12_RESIDENCY_PRIORITY_NORMAL` otherwise (unless explicitly `=0`).
+pub(crate) fn restore_resource_priority(
+    device: &ID3D12Device,
+    resource: &ID3D12Resource,
+    priority: Option<Priority>,
+) {
+    if explicitly_off() || !SUPPORTED.load(Ordering::Relaxed) {
+        return;
+    }
+    let active_prio = priority.filter(|_| enabled());
+    let bytes = if active_prio.is_some() {
+        // SAFETY: plain descriptor read on live committed resource.
+        let desc = unsafe { resource.GetDesc() };
+        desc.Width.saturating_mul(u64::from(desc.Height.max(1)))
+    } else {
+        0
+    };
+    let raw = restore_priority_raw(priority, bytes, enabled());
+    if let Ok(pageable) = resource.cast::<ID3D12Pageable>() {
+        set_pageable_raw(device, &pageable, raw, active_prio);
     }
 }
 
@@ -1142,7 +1197,7 @@ fn set_pageable_raw(
     device: &ID3D12Device,
     pageable: &ID3D12Pageable,
     raw_priority: D3D12_RESIDENCY_PRIORITY,
-    priority: Priority,
+    priority: Option<Priority>,
 ) {
     let Ok(device1) = device.cast::<ID3D12Device1>() else {
         if SUPPORTED.swap(false, Ordering::Relaxed) {
@@ -1324,6 +1379,14 @@ mod tests {
             super::never_demote_unless_stale(Priority::Critical.raw(), Priority::Low.raw(), true).0 as u32,
             critical
         );
+        // Restoring stale-demoted committed resources returns stepped tier when enabled,
+        // or NORMAL when disabled (<= 12.5 GiB cards) or for non-RT/non-UAV textures.
+        assert_eq!(super::restore_priority_raw(Some(Priority::Critical), 100 << 20, true).0 as u32,
+            super::stepped_priority(Priority::Critical, 100 << 20).0 as u32);
+        assert_eq!(super::restore_priority_raw(Some(Priority::Elevated), 0, true).0 as u32, high);
+        assert_eq!(super::restore_priority_raw(Some(Priority::Critical), 100 << 20, false).0 as u32, normal);
+        assert_eq!(super::restore_priority_raw(None, 100 << 20, true).0 as u32, normal);
+        assert_eq!(super::restore_priority_raw(None, 0, false).0 as u32, normal);
     }
 
     #[test]
