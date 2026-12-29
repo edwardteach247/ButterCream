@@ -6203,6 +6203,16 @@ impl Open {
 /// although they stay open (counted).
 const KEPT_OPEN: u64 = 2;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VideoPlaneState {
+    set: u32,
+    address: u64,
+    size: usize,
+    hosts_len: usize,
+    hosts_sig: u64,
+    digest: Option<[u64; 2]>,
+}
+
 #[derive(Default)]
 struct Objects {
     filled: BTreeMap<u64, Filled>,
@@ -6212,6 +6222,9 @@ struct Objects {
     open: crate::host::FastMap<usize, Open>,
     /// Each video player's set at its last write-back.
     last_set: crate::host::FastMap<usize, u32>,
+    /// Each video `(player, plane)`'s last uploaded state and optional full
+    /// 128-bit digest (computed only once a player repeats the same `set`).
+    last_video_planes: crate::host::FastMap<(usize, u32), VideoPlaneState>,
     /// With diagnostics: what is known of each title texture, by resource.
     #[cfg(feature = "diagnostics")]
     seen: crate::host::FastMap<usize, Seen>,
@@ -6427,7 +6440,7 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
             host: crate::resource::host_copy_made(resource),
         }]
     };
-    if feed(address, address as usize, found, Fill::Unmap, &UNMAP_COUNTS, 0) == 0 {
+    if feed(address, address as usize, found, Fill::Unmap, &UNMAP_COUNTS, 0, None) == 0 {
         add(UNMAP_NO_HOST, 1);
     }
 }
@@ -6533,7 +6546,7 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
         return;
     };
     let t = crate::resource::AtAddress { resource, placed: false, desc, host: Some(host) };
-    feed(address, address as usize, vec![t], Fill::Unmap, &LOCK_COUNTS, 0);
+    feed(address, address as usize, vec![t], Fill::Unmap, &LOCK_COUNTS, 0, None);
 }
 
 /// Texture `resource` (a resource object of ours) is zeroed where the
@@ -6599,7 +6612,7 @@ pub(crate) fn object_made(resource: crate::object::This, host: &Arc<crate::resou
         desc,
         host: Some(host.clone()),
     };
-    feed(memory as u64, memory as usize, vec![t], Fill::Made, &MADE_COUNTS, from);
+    feed(memory as u64, memory as usize, vec![t], Fill::Made, &MADE_COUNTS, from, None);
 }
 
 /// Where one class of event counts its uploads: textures uploaded, their
@@ -6640,9 +6653,17 @@ const LOCK_COUNTS: Counts = Counts { textures: LOCK_TEXTURES, bytes: LOCK_BYTES,
 /// recorded and with no lock of the objects' held: its making fills it from
 /// the statement ([`object_made`]) and notes it made, so the next submission
 /// makes those slots and then sends the fill, both ahead of its lists.
-fn feed(address: u64, read_at: usize, found: Vec<crate::resource::AtAddress>, fill: Fill, counts: &Counts, from: u32) -> usize {
+fn feed(
+    address: u64,
+    read_at: usize,
+    found: Vec<crate::resource::AtAddress>,
+    fill: Fill,
+    counts: &Counts,
+    from: u32,
+    video_key: Option<(usize, bool)>,
+) -> usize {
     let mut unmade = Vec::new();
-    let uploaded = feed_made(address, read_at, found, fill, counts, from, &mut unmade);
+    let uploaded = feed_made(address, read_at, found, fill, counts, from, video_key, &mut unmade);
     for resource in unmade {
         if crate::resource::host_copy_stated(resource) {
             #[cfg(feature = "diagnostics")]
@@ -6655,6 +6676,7 @@ fn feed(address: u64, read_at: usize, found: Vec<crate::resource::AtAddress>, fi
 /// [`feed`] of the textures that have a host copy; `unmade` takes those that
 /// have none. `read_at` is the CPU-side (window-A) pointer when it differs
 /// from the GPU-side (window-B) `address` (e.g. `video_written`).
+#[allow(clippy::too_many_arguments)]
 fn feed_made(
     address: u64,
     read_at: usize,
@@ -6662,6 +6684,7 @@ fn feed_made(
     fill: Fill,
     counts: &Counts,
     from: u32,
+    video_key: Option<(usize, bool)>,
     unmade: &mut Vec<crate::object::This>,
 ) -> usize {
     let mut jobs = Vec::with_capacity(found.len());
@@ -6758,7 +6781,20 @@ fn feed_made(
         union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect())
     };
     let mut hash = None;
-    let mut fed = Vec::with_capacity(jobs.len());
+    let total_jobs = jobs.len();
+    let video_hosts_sig: Option<(usize, u64)> = match fill {
+        Fill::Video { .. } if !check_on() => {
+            let mut sig = 0xcbf2_9ce4_8422_2325u64;
+            let mut all_fed = true;
+            for (_, _, host, _, _, _) in &jobs {
+                all_fed &= host.fed();
+                sig = (sig ^ (Arc::as_ptr(host) as usize as u64)).wrapping_mul(0x100_0000_01b3);
+            }
+            Some((if all_fed { total_jobs } else { usize::MAX }, sig))
+        }
+        _ => None,
+    };
+    let mut fed = Vec::with_capacity(total_jobs);
     let detile_jobs = |tiled: &[u8]| {
         if check_on() {
             hash = Some(hash_runs(tiled, &runs));
@@ -6824,12 +6860,41 @@ fn feed_made(
     } else {
         None
     };
+    let mut pending_video_state: Option<((usize, u32), VideoPlaneState)> = None;
     let _missing = if let Some(ptr) = zero_copy_ptr {
-        note_video_direct_detile(size);
         // SAFETY: Bink synchronously wrote `[ptr, ptr + size)` on this thread
         // and keeps the plane buffers alive for the duration of `video_written`;
         // every page was verified committed immediately above.
         let tiled = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) };
+        if let (Fill::Video { plane, set }, Some((player, same_set)), Some((hosts_len_or_unfed, hosts_sig))) =
+            (fill, video_key, video_hosts_sig)
+        {
+            let all_fed = hosts_len_or_unfed != usize::MAX;
+            let prev = with_objects(|o| o.last_video_planes.get(&(player, plane)).copied());
+            let should_hash = same_set;
+            if should_hash {
+                let cur_digest = video_plane_digest128(tiled);
+                if all_fed
+                    && video_plane_matches(prev, set, address, size, total_jobs, hosts_sig, cur_digest)
+                {
+                    note_video_same_set_skip(size);
+                    return 0;
+                }
+                if prev.is_some_and(|p| p.set == set && p.digest.is_some()) {
+                    VIDEO_SAME_SET_CHANGED.fetch_add(1, Relaxed);
+                }
+                pending_video_state = Some((
+                    (player, plane),
+                    VideoPlaneState { set, address, size, hosts_len: total_jobs, hosts_sig, digest: Some(cur_digest) },
+                ));
+            } else {
+                pending_video_state = Some((
+                    (player, plane),
+                    VideoPlaneState { set, address, size, hosts_len: total_jobs, hosts_sig, digest: None },
+                ));
+            }
+        }
+        note_video_direct_detile(size);
         detile_jobs(tiled);
         0
     } else {
@@ -6842,6 +6907,27 @@ fn feed_made(
     if uploaded == 0 {
         stated(address, fill, from);
         return 0;
+    }
+    if uploaded == total_jobs
+        && let Some((key, state)) = pending_video_state
+    {
+        with_objects(|o| {
+            o.last_video_planes.insert(key, state);
+        });
+    } else if let (Fill::Video { plane, .. }, Some((player, _))) = (fill, video_key) {
+        with_objects(|o| {
+            o.last_video_planes.remove(&(player, plane));
+        });
+    } else if !matches!(fill, Fill::Video { .. }) {
+        let end = address.saturating_add(size as u64);
+        with_objects(|o| {
+            if !o.last_video_planes.is_empty() {
+                o.last_video_planes.retain(|_, v| {
+                    let v_end = v.address.saturating_add(v.size as u64);
+                    end <= v.address || address >= v_end
+                });
+            }
+        });
     }
     for (_resource, host) in fed {
         if !host.feed() {
@@ -6878,6 +6964,9 @@ fn feed_made(
 static VIDEO_DIRECT_DETILE_HITS: AtomicU64 = AtomicU64::new(0);
 static VIDEO_DIRECT_DETILE_BYTES: AtomicU64 = AtomicU64::new(0);
 static VIDEO_DIRECT_DETILE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static VIDEO_SAME_SET_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static VIDEO_SAME_SET_SKIPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+static VIDEO_SAME_SET_CHANGED: AtomicU64 = AtomicU64::new(0);
 
 /// Stage 0 counters `(hits, bytes, fallbacks)` for zero-copy synchronous
 /// video-plane detiling directly into upload buffers (eliminates `~6.5 MB/f`
@@ -6889,6 +6978,96 @@ pub(crate) fn video_direct_detile_stats() -> (u64, u64, u64) {
         VIDEO_DIRECT_DETILE_BYTES.load(Relaxed),
         VIDEO_DIRECT_DETILE_FALLBACKS.load(Relaxed),
     )
+}
+
+/// Stage 0 counters `(skipped_planes, skipped_bytes, changed_on_same_set)` for
+/// GH #89 duplicate Bink `video_written` plane elision.
+#[cfg(any(feature = "diagnostics", test))]
+pub(crate) fn video_same_set_skip_stats() -> (u64, u64, u64) {
+    (
+        VIDEO_SAME_SET_SKIPPED.load(Relaxed),
+        VIDEO_SAME_SET_SKIPPED_BYTES.load(Relaxed),
+        VIDEO_SAME_SET_CHANGED.load(Relaxed),
+    )
+}
+
+/// Fast, allocation-free, full-buffer 128-bit digest (4-lane unrolled `u64`
+/// mixing + tail + length) used only after a Bink player repeats the same `set`.
+#[inline]
+fn video_plane_digest128(bytes: &[u8]) -> [u64; 2] {
+    const P0: u64 = 0x9E37_79B1_85EB_CA87;
+    const P1: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const P2: u64 = 0x1656_67B1_9E37_79F9;
+    const P3: u64 = 0x85EB_CA77_C2B2_AE63;
+    let mut a = P0 ^ (bytes.len() as u64);
+    let mut b = P1.wrapping_add(bytes.len() as u64);
+    let mut c = P2;
+    let mut d = P3;
+    let mut chunks = bytes.chunks_exact(32);
+    for ch in &mut chunks {
+        let w0 = u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
+        let w1 = u64::from_le_bytes([ch[8], ch[9], ch[10], ch[11], ch[12], ch[13], ch[14], ch[15]]);
+        let w2 = u64::from_le_bytes([ch[16], ch[17], ch[18], ch[19], ch[20], ch[21], ch[22], ch[23]]);
+        let w3 = u64::from_le_bytes([ch[24], ch[25], ch[26], ch[27], ch[28], ch[29], ch[30], ch[31]]);
+        a = (a ^ w0).wrapping_mul(P1).rotate_left(27);
+        b = (b ^ w1).wrapping_mul(P2).rotate_left(31);
+        c = (c ^ w2).wrapping_mul(P3).rotate_left(29);
+        d = (d ^ w3).wrapping_mul(P0).rotate_left(33);
+    }
+    let rem = chunks.remainder();
+    let mut tail = rem.chunks_exact(8);
+    for ch in &mut tail {
+        let w = u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
+        a = (a ^ w).wrapping_mul(P1).rotate_left(27);
+        b = b.wrapping_add(w.rotate_left(17)).wrapping_mul(P3);
+    }
+    for &byte in tail.remainder() {
+        c = (c ^ u64::from(byte)).wrapping_mul(P2).rotate_left(11);
+        d = d.wrapping_add(u64::from(byte)).wrapping_mul(P0);
+    }
+    let mut h0 = (a ^ c.rotate_left(13)).wrapping_mul(P1);
+    h0 ^= h0 >> 33;
+    h0 = h0.wrapping_mul(P2);
+    h0 ^= h0 >> 29;
+    let mut h1 = (b ^ d.rotate_left(19)).wrapping_mul(P3);
+    h1 ^= h1 >> 31;
+    h1 = h1.wrapping_mul(P0);
+    h1 ^= h1 >> 27;
+    [h0, h1]
+}
+
+#[inline]
+fn video_plane_matches(
+    prev: Option<VideoPlaneState>,
+    set: u32,
+    address: u64,
+    size: usize,
+    hosts_len: usize,
+    hosts_sig: u64,
+    digest: [u64; 2],
+) -> bool {
+    let Some(p) = prev else {
+        return false;
+    };
+    p.set == set
+        && p.address == address
+        && p.size == size
+        && p.hosts_len == hosts_len
+        && p.hosts_sig == hosts_sig
+        && p.digest == Some(digest)
+}
+
+fn note_video_same_set_skip(bytes: usize) {
+    let hits = VIDEO_SAME_SET_SKIPPED.fetch_add(1, Relaxed) + 1;
+    let total_bytes = VIDEO_SAME_SET_SKIPPED_BYTES.fetch_add(bytes as u64, Relaxed) + bytes as u64;
+    if hits == 1 || hits % 256 == 0 {
+        tracing::info!(
+            video_same_set_skipped = hits,
+            video_same_set_skipped_mb = format_args!("{:.1}", total_bytes as f64 / (1024.0 * 1024.0)),
+            video_same_set_changed = VIDEO_SAME_SET_CHANGED.load(Relaxed),
+            "texevents: skipped duplicate Bink video-plane detile/upload (GH #89)"
+        );
+    }
 }
 
 /// Returns `true` when all written video-plane `runs` are non-empty and strictly
@@ -6966,19 +7145,20 @@ pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32,
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     add(VIDEO_WRITEBACKS, 1);
-    if with_objects(|o| o.last_set.insert(player, set)) == Some(set) {
+    let same_set = with_objects(|o| o.last_set.insert(player, set)) == Some(set);
+    if same_set {
         add(VIDEO_SAME_SET, 1);
     }
     for &(plane, at) in planes {
         let address = windows.bound(at) as u64;
-        video_plane(address, at, plane, set);
+        video_plane(player, address, at, plane, set, same_set);
     }
     #[cfg(feature = "diagnostics")]
     add(VIDEO_US, began.elapsed().as_micros() as u64);
 }
 
 /// One plane of [`video_written`], at window-B `address` (window-A `at`).
-fn video_plane(address: u64, at: usize, plane: u32, set: u32) {
+fn video_plane(player: usize, address: u64, at: usize, plane: u32, set: u32, same_set: bool) {
     let found = crate::resource::textures_at(address);
     if found.is_empty() {
         add(VIDEO_NO_TEXTURE, 1);
@@ -6995,7 +7175,7 @@ fn video_plane(address: u64, at: usize, plane: u32, set: u32) {
         }
         return;
     }
-    if feed(address, at, found, Fill::Video { plane, set }, &VIDEO_COUNTS, 0) > 0 {
+    if feed(address, at, found, Fill::Video { plane, set }, &VIDEO_COUNTS, 0, Some((player, same_set))) > 0 {
         add(VIDEO_PLANES, 1);
     }
 }
@@ -8079,9 +8259,10 @@ pub(crate) fn report(frames: f64) {
         MADE_UNLIKE.load(Relaxed),
     );
     let (vd_hits, vd_bytes, vd_fallbacks) = video_direct_detile_stats();
+    let (vs_hits, vs_bytes, vs_changed) = video_same_set_skip_stats();
     tracing::debug!(
         "  texture events per frame, video planes (tex_bink_writeback_frame_planes): write-backs {:.2}, of them of the \
-         same set as the player's last {:.2}; planes uploaded {:.2}, into the textures placed views show {:.2} \
+         same set as the player's last {:.2} (skipped {}, {:.1} MB saved, {} changed); planes uploaded {:.2}, into the textures placed views show {:.2} \
          ({:.2} MB) and into the title's own objects {:.2} ({:.2} MB), {:.2} ms in the write-backs; direct-to-upload \
          detile hits {} ({:.1} MB, fallbacks {}); planes with no \
          texture at their address {:.2} (expected 0); textures at a plane not uploaded (no host copy yet, \
@@ -8090,6 +8271,9 @@ pub(crate) fn report(frames: f64) {
          index past the sets {:.2}",
         per(VIDEO_WRITEBACKS),
         per(VIDEO_SAME_SET),
+        vs_hits,
+        vs_bytes as f64 / (1024.0 * 1024.0),
+        vs_changed,
         per(VIDEO_PLANES),
         per(VIDEO_TEXTURES),
         mb(VIDEO_BYTES),
@@ -9703,6 +9887,52 @@ mod arena_tests {
         assert!(eff_coarse > eff_fine);
         assert_eq!(coarse[5], 6);
         assert_eq!(fine[5], 9);
+    }
+
+    #[test]
+    fn video_same_set_dedup_digest_and_match_guards() {
+        use crate::texevents::{
+            VideoPlaneState, note_video_same_set_skip, video_plane_digest128, video_plane_matches,
+            video_same_set_skip_stats,
+        };
+
+        let mut buf = vec![0x5Au8; 32 * 4 + 13];
+        let base = video_plane_digest128(&buf);
+        assert_eq!(video_plane_digest128(&buf), base);
+
+        // Single-bit flip in chunked body, 8-byte tail, final remainder byte, and length all alter digest.
+        for idx in [0usize, 63, 128, buf.len() - 1] {
+            buf[idx] ^= 1;
+            assert_ne!(video_plane_digest128(&buf), base, "flip at {idx} must alter digest");
+            buf[idx] ^= 1;
+        }
+        buf.push(0x5A);
+        assert_ne!(video_plane_digest128(&buf), base, "length change must alter digest");
+
+        let state = VideoPlaneState {
+            set: 2,
+            address: 0x2_0000_0000,
+            size: 1_048_576,
+            hosts_len: 1,
+            hosts_sig: 0xABCD,
+            digest: Some(base),
+        };
+        assert!(video_plane_matches(Some(state), 2, 0x2_0000_0000, 1_048_576, 1, 0xABCD, base));
+        assert!(!video_plane_matches(None, 2, 0x2_0000_0000, 1_048_576, 1, 0xABCD, base));
+        assert!(!video_plane_matches(Some(VideoPlaneState { digest: None, ..state }), 2, 0x2_0000_0000, 1_048_576, 1, 0xABCD, base));
+        assert!(!video_plane_matches(Some(state), 1, 0x2_0000_0000, 1_048_576, 1, 0xABCD, base));
+        assert!(!video_plane_matches(Some(state), 2, 0x2_0001_0000, 1_048_576, 1, 0xABCD, base));
+        assert!(!video_plane_matches(Some(state), 2, 0x2_0000_0000, 2_097_152, 1, 0xABCD, base));
+        assert!(!video_plane_matches(Some(state), 2, 0x2_0000_0000, 1_048_576, 2, 0xABCD, base));
+        assert!(!video_plane_matches(Some(state), 2, 0x2_0000_0000, 1_048_576, 1, 0xABCE, base));
+        assert!(!video_plane_matches(Some(state), 2, 0x2_0000_0000, 1_048_576, 1, 0xABCD, [base[0] ^ 1, base[1]]));
+
+        let (h0, b0, c0) = video_same_set_skip_stats();
+        note_video_same_set_skip(2_097_152);
+        let (h1, b1, c1) = video_same_set_skip_stats();
+        assert_eq!(h1, h0 + 1);
+        assert_eq!(b1, b0 + 2_097_152);
+        assert_eq!(c1, c0);
     }
 
     #[test]
