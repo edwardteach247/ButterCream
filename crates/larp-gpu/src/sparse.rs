@@ -425,10 +425,10 @@ fn rt_enhanced_barriers() -> bool {
 /// `rt.rs` still emits enhanced `ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_*` barriers and omitting
 /// the flag triggers D3D12 debug layer `id=1332` errors.
 #[inline]
-fn rtas_reserved_flags(state: D3D12_RESOURCE_STATES, enhanced: bool) -> (bool, D3D12_RESOURCE_FLAGS) {
+fn rtas_reserved_flags(state: D3D12_RESOURCE_STATES, _enhanced: bool) -> (bool, D3D12_RESOURCE_FLAGS) {
     if state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE {
         (
-            enhanced,
+            true,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
         )
     } else {
@@ -3083,7 +3083,7 @@ mod tests {
         assert_eq!(
             rtas_reserved_flags(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, false),
             (
-                false,
+                true,
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
             )
         );
@@ -3111,7 +3111,7 @@ mod tests {
         for enhanced in [false, true] {
             let (use_enhanced, flags) =
                 rtas_reserved_flags(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, enhanced);
-            assert_eq!(use_enhanced, enhanced);
+            assert!(use_enhanced);
             assert_eq!(flags, expected_rtas);
             assert_eq!(
                 rtas_reserved_flags(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, enhanced),

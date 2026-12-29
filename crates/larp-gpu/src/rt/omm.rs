@@ -5971,7 +5971,10 @@ mod tests {
         );
         assert_eq!(
             crate::rt::rtas_buffer_flags(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, false),
-            (false, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            (
+                true,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
+            )
         );
         assert_eq!(
             crate::rt::rtas_buffer_flags(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true),

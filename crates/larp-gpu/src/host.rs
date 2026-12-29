@@ -29272,9 +29272,12 @@ impl Host {
     /// which can race ahead of `d3d12sdklayers`'s cross-queue tracker and emit `id=1047`) and
     /// returns `Some((&rt_tiles_fence, target))` so `rt::buildq::boundary` waits once too.
     fn behind_rt_tiles(&self, queue: usize) -> Option<(&ID3D12Fence, u64)> {
-        // Order `COMPUTE` behind any un-flushed `GRAPHICS` RT tile map/unmap signalled on
+        // Order `COMPUTE` behind any `GRAPHICS` RT tile map/unmap signalled on
         // `tiles_fence` (kept strictly separate from `rt_tiles_waited` / `buildq.waited_rt_tiles`).
-        if queue == crate::queues::COMPUTE && self.rt_graphics_tiles_made.load(Ordering::Acquire) {
+        // Do NOT gate on `rt_graphics_tiles_made`, which `send_groups_rt` clears once
+        // `rt::buildq` consumes it — `tiles > compute_tiles_waited` is already 0-cost
+        // when unchanged and guarantees `COMPUTE` never misses a tile-map signal (`BNT-072`).
+        if queue == crate::queues::COMPUTE {
             let tiles = self.tiles_sent.load(Ordering::Acquire);
             if tiles > self.compute_tiles_waited.load(Ordering::Relaxed) {
                 self.compute_tiles_waited.store(tiles, Ordering::Relaxed);
@@ -43746,7 +43749,10 @@ impl Host {
                 if camera_cut {
                     let _ = to.on_camera_cut();
                 }
-                let resizing = crate::slfg::resizing() || presentq::resizing_in_flight();
+                // Use read-only RAII `presentq::resizing_in_flight()` strictly — NEVER call
+                // `crate::slfg::resizing()` here, which is a mutating action that disables
+                // Streamline DLSS-G and returns `true` whenever SLFG is inactive!
+                let resizing = presentq::resizing_in_flight();
                 let inputs = presentq::TailOverlapInputs::from_live_state(
                     to.steady_frames(),
                     camera_cut,

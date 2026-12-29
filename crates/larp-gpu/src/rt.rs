@@ -1678,16 +1678,17 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
 }
 
 /// Returns `(use_enhanced_create, resource_flags)` for an RT device-local buffer (`V4-A14`, `BNT-051`).
-/// Acceleration-structure buffers always carry
+/// Acceleration-structure buffers MUST always be created via `ID3D12Device10::Create*Resource2/3`
+/// (`use_enhanced_create = true`) with
 /// `D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`
-/// even when `LARP_RT_ENHANCED_BARRIERS=0`, because `rt.rs` still emits enhanced
-/// `ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_*` barriers and omitting the flag triggers
-/// D3D12 debug layer `id=1332` errors. `use_enhanced_create` stays gated on `enhanced`.
+/// even when `LARP_RT_ENHANCED_BARRIERS=0`, because legacy `CreateCommittedResource`/`CreatePlacedResource`
+/// silently strips `FLAG_RAYTRACING_ACCELERATION_STRUCTURE` down to `ALLOW_UNORDERED_ACCESS` and triggers
+/// `34k+` D3D12 debug layer `id=1332` errors on Enhanced-Barrier command lists (`barriers.rs`).
 #[inline]
-fn rtas_buffer_flags(state: D3D12_RESOURCE_STATES, enhanced: bool) -> (bool, D3D12_RESOURCE_FLAGS) {
+fn rtas_buffer_flags(state: D3D12_RESOURCE_STATES, _enhanced: bool) -> (bool, D3D12_RESOURCE_FLAGS) {
     if state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE {
         (
-            enhanced,
+            true,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
         )
     } else {
@@ -23081,11 +23082,12 @@ mod live_parts_tests {
             rtas_buffer_flags(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, true),
             (true, expected_rtas)
         );
-        // `BNT-051`: legacy (`LARP_RT_ENHANCED_BARRIERS=0`) RTAS buffers MUST still retain
-        // `D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE` while keeping `use_enhanced == false`.
+        // `BNT-051`: even when `LARP_RT_ENHANCED_BARRIERS=0`, RTAS buffers MUST still use
+        // `ID3D12Device10::Create*Resource2/3` (`use_enhanced == true`) with
+        // `D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE` so D3D12 retains the flag.
         let (use_enh_legacy, legacy_flags) =
             rtas_buffer_flags(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, false);
-        assert_eq!((use_enh_legacy, legacy_flags), (false, expected_rtas));
+        assert_eq!((use_enh_legacy, legacy_flags), (true, expected_rtas));
         let legacy_desc = legacy_rt_buffer_desc(4096, legacy_flags);
         assert_eq!(legacy_desc.Width, 4096);
         assert_eq!(legacy_desc.Flags, expected_rtas);
