@@ -1486,19 +1486,25 @@ impl CachedSplit {
         };
         let slot = current_tls_epoch_slot();
         let _epoch = self.epochs.guard_dekker(slot);
-        let first = off / GRANULE as usize;
-        let last = (off + n - 1) / GRANULE as usize;
-        let bumped_pieces = if self.whole_active.0.load(Acquire) != 0 {
+        let active = self.whole_active.0.load(Acquire) != 0;
+        let (first, last) = if active {
+            let first = off / GRANULE as usize;
+            let last = (off + n - 1) / GRANULE as usize;
             for p in &self.pieces[first..=last] {
                 p.0.fetch_add(1, SeqCst);
             }
-            true
+            (first, last)
         } else {
-            false
+            (0, 0)
         };
         let did_nt = copy(off, n);
-        if bumped_pieces || self.whole_active.0.load(Acquire) != 0 {
-            for p in &self.pieces[first..=last] {
+        if active || self.whole_active.0.load(Acquire) != 0 {
+            let (f, l) = if active {
+                (first, last)
+            } else {
+                (off / GRANULE as usize, (off + n - 1) / GRANULE as usize)
+            };
+            for p in &self.pieces[f..=l] {
                 p.0.fetch_add(1, Release);
             }
         }
@@ -1832,7 +1838,8 @@ pub(crate) unsafe fn stream_copy_wc_unfenced(from: *const u8, to: *mut u8, bytes
     // aligned `_mm512_load_si512` (512B unroll) for `from % 64 == 0` and 64B-aligned
     // `permutex2var`/shift recombination for `from % 64 != 0`, so NT stores run
     // regardless of `from % 64` with zero split loads on AVX-512F.
-    let head = ((to as usize).wrapping_neg() & (CACHE_LINE - 1)).min(bytes);
+    debug_assert!(bytes >= CACHE_LINE);
+    let head = (to as usize).wrapping_neg() & (CACHE_LINE - 1);
     let lines = (bytes - head) & !(CACHE_LINE - 1);
     let mut did_nt = false;
     // SAFETY: caller guarantees valid non-overlapping buffers.
@@ -1914,7 +1921,21 @@ unsafe fn copy_wc_small_nonoverlapping_avx(from: *const u8, to: *mut u8, bytes: 
         _mm_loadu_si128, _mm_storeu_si128, _mm256_loadu_si256, _mm256_storeu_si256,
     };
     let mut off = 0usize;
-    while off + 64 <= bytes {
+    while off + 128 <= bytes {
+        // SAFETY: `off + 128 <= bytes`; 4 volatile YMMs (`ymm0..ymm3`) avoid `xmm6..15` saves.
+        unsafe {
+            let a = _mm256_loadu_si256(from.add(off).cast());
+            let b = _mm256_loadu_si256(from.add(off + 32).cast());
+            let c = _mm256_loadu_si256(from.add(off + 64).cast());
+            let d = _mm256_loadu_si256(from.add(off + 96).cast());
+            _mm256_storeu_si256(to.add(off).cast(), a);
+            _mm256_storeu_si256(to.add(off + 32).cast(), b);
+            _mm256_storeu_si256(to.add(off + 64).cast(), c);
+            _mm256_storeu_si256(to.add(off + 96).cast(), d);
+        }
+        off += 128;
+    }
+    if off + 64 <= bytes {
         // SAFETY: `off + 64 <= bytes`; caller guarantees valid non-overlapping spans.
         unsafe {
             let a = _mm256_loadu_si256(from.add(off).cast());
@@ -1924,7 +1945,11 @@ unsafe fn copy_wc_small_nonoverlapping_avx(from: *const u8, to: *mut u8, bytes: 
         }
         off += 64;
     }
-    if off + 32 <= bytes {
+    let rem = bytes - off;
+    if rem == 0 {
+        return;
+    }
+    if (rem & 32) != 0 {
         // SAFETY: `off + 32 <= bytes`.
         unsafe {
             let v = _mm256_loadu_si256(from.add(off).cast());
@@ -1932,7 +1957,7 @@ unsafe fn copy_wc_small_nonoverlapping_avx(from: *const u8, to: *mut u8, bytes: 
         }
         off += 32;
     }
-    if off + 16 <= bytes {
+    if (rem & 16) != 0 {
         // SAFETY: `off + 16 <= bytes`.
         unsafe {
             let v = _mm_loadu_si128(from.add(off).cast());
@@ -1940,7 +1965,7 @@ unsafe fn copy_wc_small_nonoverlapping_avx(from: *const u8, to: *mut u8, bytes: 
         }
         off += 16;
     }
-    if off + 8 <= bytes {
+    if (rem & 8) != 0 {
         // SAFETY: `off + 8 <= bytes`.
         unsafe {
             to.add(off)
@@ -1949,7 +1974,7 @@ unsafe fn copy_wc_small_nonoverlapping_avx(from: *const u8, to: *mut u8, bytes: 
         }
         off += 8;
     }
-    if off + 4 <= bytes {
+    if (rem & 4) != 0 {
         // SAFETY: `off + 4 <= bytes`.
         unsafe {
             to.add(off)
@@ -1958,7 +1983,7 @@ unsafe fn copy_wc_small_nonoverlapping_avx(from: *const u8, to: *mut u8, bytes: 
         }
         off += 4;
     }
-    if off + 2 <= bytes {
+    if (rem & 2) != 0 {
         // SAFETY: `off + 2 <= bytes`.
         unsafe {
             to.add(off)
@@ -1967,7 +1992,7 @@ unsafe fn copy_wc_small_nonoverlapping_avx(from: *const u8, to: *mut u8, bytes: 
         }
         off += 2;
     }
-    if off < bytes {
+    if (rem & 1) != 0 {
         // SAFETY: `off < bytes`.
         unsafe {
             to.add(off).write(from.add(off).read());
@@ -2017,13 +2042,36 @@ unsafe fn stream_lines_avx512(from: *const u8, to: *mut u8, bytes: usize) {
             }
             off += 512;
         }
-        while off < bytes {
+        if off + 256 <= bytes {
+            // SAFETY: `from + off` and `to + off` are 64B-aligned; `off + 256 <= bytes`.
+            unsafe {
+                let a = _mm512_load_si512(from.add(off).cast());
+                let b = _mm512_load_si512(from.add(off + 64).cast());
+                let c = _mm512_load_si512(from.add(off + 128).cast());
+                let d = _mm512_load_si512(from.add(off + 192).cast());
+                _mm512_stream_si512(to.add(off).cast(), a);
+                _mm512_stream_si512(to.add(off + 64).cast(), b);
+                _mm512_stream_si512(to.add(off + 128).cast(), c);
+                _mm512_stream_si512(to.add(off + 192).cast(), d);
+            }
+            off += 256;
+        }
+        if off + 128 <= bytes {
+            // SAFETY: `from + off` and `to + off` are 64B-aligned; `off + 128 <= bytes`.
+            unsafe {
+                let a = _mm512_load_si512(from.add(off).cast());
+                let b = _mm512_load_si512(from.add(off + 64).cast());
+                _mm512_stream_si512(to.add(off).cast(), a);
+                _mm512_stream_si512(to.add(off + 64).cast(), b);
+            }
+            off += 128;
+        }
+        if off < bytes {
             // SAFETY: `from + off` and `to + off` are 64B-aligned; `off + 64 <= bytes`.
             unsafe {
                 let a = _mm512_load_si512(from.add(off).cast());
                 _mm512_stream_si512(to.add(off).cast(), a);
             }
-            off += CACHE_LINE;
         }
         return;
     }
@@ -2089,50 +2137,68 @@ unsafe fn stream_lines_avx512(from: *const u8, to: *mut u8, bytes: usize) {
             let l2 = _mm512_load_si512(aligned_from.add(off + 128).cast());
             let l3 = _mm512_load_si512(aligned_from.add(off + 192).cast());
             let l4 = _mm512_load_si512(aligned_from.add(off + 256).cast());
-            let o0 = _mm512_or_si512(
-                _mm512_srl_epi64(_mm512_permutex2var_epi64(l0, idx, l1), sr),
-                _mm512_sll_epi64(_mm512_permutex2var_epi64(l0, idx1, l1), sl),
+            // Stream each line immediately after shifting (matching `safecopy.rs:961`)
+            // to cut peak live ZMMs and start WC fill-buffer draining earlier.
+            _mm512_stream_si512(
+                to.add(off).cast(),
+                _mm512_or_si512(
+                    _mm512_srl_epi64(_mm512_permutex2var_epi64(l0, idx, l1), sr),
+                    _mm512_sll_epi64(_mm512_permutex2var_epi64(l0, idx1, l1), sl),
+                ),
             );
-            let o1 = _mm512_or_si512(
-                _mm512_srl_epi64(_mm512_permutex2var_epi64(l1, idx, l2), sr),
-                _mm512_sll_epi64(_mm512_permutex2var_epi64(l1, idx1, l2), sl),
+            _mm512_stream_si512(
+                to.add(off + 64).cast(),
+                _mm512_or_si512(
+                    _mm512_srl_epi64(_mm512_permutex2var_epi64(l1, idx, l2), sr),
+                    _mm512_sll_epi64(_mm512_permutex2var_epi64(l1, idx1, l2), sl),
+                ),
             );
-            let o2 = _mm512_or_si512(
-                _mm512_srl_epi64(_mm512_permutex2var_epi64(l2, idx, l3), sr),
-                _mm512_sll_epi64(_mm512_permutex2var_epi64(l2, idx1, l3), sl),
+            _mm512_stream_si512(
+                to.add(off + 128).cast(),
+                _mm512_or_si512(
+                    _mm512_srl_epi64(_mm512_permutex2var_epi64(l2, idx, l3), sr),
+                    _mm512_sll_epi64(_mm512_permutex2var_epi64(l2, idx1, l3), sl),
+                ),
             );
-            let o3 = _mm512_or_si512(
-                _mm512_srl_epi64(_mm512_permutex2var_epi64(l3, idx, l4), sr),
-                _mm512_sll_epi64(_mm512_permutex2var_epi64(l3, idx1, l4), sl),
+            _mm512_stream_si512(
+                to.add(off + 192).cast(),
+                _mm512_or_si512(
+                    _mm512_srl_epi64(_mm512_permutex2var_epi64(l3, idx, l4), sr),
+                    _mm512_sll_epi64(_mm512_permutex2var_epi64(l3, idx1, l4), sl),
+                ),
             );
-            _mm512_stream_si512(to.add(off).cast(), o0);
-            _mm512_stream_si512(to.add(off + 64).cast(), o1);
-            _mm512_stream_si512(to.add(off + 128).cast(), o2);
-            _mm512_stream_si512(to.add(off + 192).cast(), o3);
             let l5 = _mm512_load_si512(aligned_from.add(off + 320).cast());
             let l6 = _mm512_load_si512(aligned_from.add(off + 384).cast());
             let l7 = _mm512_load_si512(aligned_from.add(off + 448).cast());
             let l8 = _mm512_load_si512(aligned_from.add(off + 512).cast());
-            let o4 = _mm512_or_si512(
-                _mm512_srl_epi64(_mm512_permutex2var_epi64(l4, idx, l5), sr),
-                _mm512_sll_epi64(_mm512_permutex2var_epi64(l4, idx1, l5), sl),
+            _mm512_stream_si512(
+                to.add(off + 256).cast(),
+                _mm512_or_si512(
+                    _mm512_srl_epi64(_mm512_permutex2var_epi64(l4, idx, l5), sr),
+                    _mm512_sll_epi64(_mm512_permutex2var_epi64(l4, idx1, l5), sl),
+                ),
             );
-            let o5 = _mm512_or_si512(
-                _mm512_srl_epi64(_mm512_permutex2var_epi64(l5, idx, l6), sr),
-                _mm512_sll_epi64(_mm512_permutex2var_epi64(l5, idx1, l6), sl),
+            _mm512_stream_si512(
+                to.add(off + 320).cast(),
+                _mm512_or_si512(
+                    _mm512_srl_epi64(_mm512_permutex2var_epi64(l5, idx, l6), sr),
+                    _mm512_sll_epi64(_mm512_permutex2var_epi64(l5, idx1, l6), sl),
+                ),
             );
-            let o6 = _mm512_or_si512(
-                _mm512_srl_epi64(_mm512_permutex2var_epi64(l6, idx, l7), sr),
-                _mm512_sll_epi64(_mm512_permutex2var_epi64(l6, idx1, l7), sl),
+            _mm512_stream_si512(
+                to.add(off + 384).cast(),
+                _mm512_or_si512(
+                    _mm512_srl_epi64(_mm512_permutex2var_epi64(l6, idx, l7), sr),
+                    _mm512_sll_epi64(_mm512_permutex2var_epi64(l6, idx1, l7), sl),
+                ),
             );
-            let o7 = _mm512_or_si512(
-                _mm512_srl_epi64(_mm512_permutex2var_epi64(l7, idx, l8), sr),
-                _mm512_sll_epi64(_mm512_permutex2var_epi64(l7, idx1, l8), sl),
+            _mm512_stream_si512(
+                to.add(off + 448).cast(),
+                _mm512_or_si512(
+                    _mm512_srl_epi64(_mm512_permutex2var_epi64(l7, idx, l8), sr),
+                    _mm512_sll_epi64(_mm512_permutex2var_epi64(l7, idx1, l8), sl),
+                ),
             );
-            _mm512_stream_si512(to.add(off + 256).cast(), o4);
-            _mm512_stream_si512(to.add(off + 320).cast(), o5);
-            _mm512_stream_si512(to.add(off + 384).cast(), o6);
-            _mm512_stream_si512(to.add(off + 448).cast(), o7);
             l0 = l8;
         }
         off += 512;
@@ -3562,7 +3628,9 @@ mod tests {
             for (i, b) in src.0.iter_mut().enumerate() {
                 *b = ((i * 97 + 43) ^ (i >> 4)) as u8;
             }
-            for &lines_bytes in &[0usize, 64, 128, 256, 448, 512, 576, 1024, 4096] {
+            for &lines_bytes in &[
+                0usize, 64, 128, 192, 256, 320, 384, 448, 512, 576, 704, 832, 896, 960, 1024, 4096,
+            ] {
                 for src_off in 0..CACHE_LINE {
                     dst_ref.0[..lines_bytes + CACHE_LINE].fill(0x7E);
                     dst_got.0[..lines_bytes + CACHE_LINE].fill(0x7E);

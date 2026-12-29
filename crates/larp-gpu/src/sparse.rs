@@ -989,6 +989,25 @@ fn virtual_mips_mode() -> VirtualMipsMode {
     *MODE.get_or_init(|| parse_virtual_mips_mode(std::env::var("LARP_VIRTUAL_MIPS").ok().as_deref()))
 }
 
+/// Resolves `VirtualMipsPolicy` with the AMD `Auto` vendor gate applied so AMD
+/// `< 14 GiB` GPUs stay safely auto-OFF until verified on `pc-6700xt`, while
+/// explicit `LARP_VIRTUAL_MIPS=1` / `=mid` opts in and `=0` kills on all GPUs.
+#[inline]
+fn resolve_virtual_mips_policy_for_vendor(
+    mode: VirtualMipsMode,
+    dedicated_vram_bytes: u64,
+    tiled_tier_ok: bool,
+    is_amd: bool,
+) -> (VirtualMipsPolicy, bool) {
+    let auto_vendor_gated = mode == VirtualMipsMode::Auto && is_amd;
+    let policy = resolve_virtual_mips_policy(
+        mode,
+        dedicated_vram_bytes,
+        tiled_tier_ok && !auto_vendor_gated,
+    );
+    (policy, auto_vendor_gated)
+}
+
 /// Hardware-tier policy for `LARP_VIRTUAL_MIPS` (`auto` default; `0`/`mid`/`1` overrides).
 /// Does not latch a pre-host fallback before `Host` finishes initializing.
 pub(crate) fn virtual_mips_policy() -> VirtualMipsPolicy {
@@ -1005,9 +1024,9 @@ pub(crate) fn virtual_mips_policy() -> VirtualMipsPolicy {
     // Fleet `6700xt-lead` (12 GB AMD RDNA2) caught 241k tile thrash + 361 ms submit stalls
     // under virtual mips before immortal-shell verification on RDNA2. Keep AMD auto-OFF
     // until verified on pc-6700xt (`LARP_VIRTUAL_MIPS=1` / `=mid` explicitly opts in).
-    let auto_vendor_gated = mode == VirtualMipsMode::Auto && host.is_amd();
     *POLICY.get_or_init(|| {
-        let p = resolve_virtual_mips_policy(mode, vram, tiled_ok && !auto_vendor_gated);
+        let (p, auto_vendor_gated) =
+            resolve_virtual_mips_policy_for_vendor(mode, vram, tiled_ok, host.is_amd());
         tracing::info!(
             mode = ?mode,
             virtual_mips_tier = p.tier.as_str(),
@@ -3118,6 +3137,43 @@ mod tests {
         assert_eq!(checked_reserved_width(u64::MAX, TILE), None);
         assert_eq!(checked_reserved_width(TILE, TILE), Some(TILE));
         assert_eq!(checked_reserved_width(TILE * (u64::from(u32::MAX) + 1), TILE), None);
+    }
+
+    #[test]
+    fn virtual_mips_auto_high_vendor_gate_keeps_amd_off() {
+        const GIB: u64 = 1 << 30;
+        let (nv_auto, nv_gated) =
+            resolve_virtual_mips_policy_for_vendor(VirtualMipsMode::Auto, 12 * GIB, true, false);
+        assert_eq!(nv_auto.tier, larp_vram::VirtualMipsTier::High);
+        assert!(nv_auto.enabled);
+        assert!(!nv_gated);
+
+        let (amd_auto, amd_gated) =
+            resolve_virtual_mips_policy_for_vendor(VirtualMipsMode::Auto, 12 * GIB, true, true);
+        assert_eq!(amd_auto.tier, larp_vram::VirtualMipsTier::High);
+        assert!(!amd_auto.enabled);
+        assert!(amd_gated);
+
+        let (no_t3, no_t3_gated) =
+            resolve_virtual_mips_policy_for_vendor(VirtualMipsMode::Auto, 12 * GIB, false, false);
+        assert!(!no_t3.enabled);
+        assert!(!no_t3_gated);
+
+        let (amd_on, amd_on_gated) =
+            resolve_virtual_mips_policy_for_vendor(VirtualMipsMode::On, 12 * GIB, true, true);
+        assert!(amd_on.enabled);
+        assert!(!amd_on_gated);
+
+        let (nv_off, nv_off_gated) =
+            resolve_virtual_mips_policy_for_vendor(VirtualMipsMode::Off, 12 * GIB, true, false);
+        assert!(!nv_off.enabled);
+        assert!(!nv_off_gated);
+
+        let (nv_mid, nv_mid_gated) =
+            resolve_virtual_mips_policy_for_vendor(VirtualMipsMode::Auto, 8 * GIB, true, false);
+        assert_eq!(nv_mid.tier, larp_vram::VirtualMipsTier::Mid);
+        assert!(!nv_mid.enabled);
+        assert!(!nv_mid_gated);
     }
 
     #[test]

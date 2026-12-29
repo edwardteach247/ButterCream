@@ -161,9 +161,11 @@ pub enum VirtualMipsTier {
     Low,
     /// `6..9.9 GiB`: auto-gated OFF until fleet A/B; `=mid`/`=1` uses 1 MiB floor + `<85%` hysteresis.
     Mid,
-    /// `>= 10 GiB`: auto-gated OFF for `8.0.0` (Bucket 3: uncompacted `32 MiB` fine
-    /// tile heaps strand `+1.4 GiB` VRAM and sync `larp-submit` unmaps cost `-2.4 FPS`
-    /// in `maxfps`); explicit `=1` / `=mid` opts in with `256 KiB` (`4` tiles) floor.
+    /// `>= 10 GiB`: auto-ON on Tier 3+ GPUs (`NS3-2.2` 4K `100% IndFlip` A-B-A-B:
+    /// `+0.8 FPS / +2.3%`, `GPUBusy -0.68 ms`, `DisplayLatency -2.28 ms`, kept mips
+    /// `363 -> 15 MiB`, `whole_tex_swaps 1599 -> 3`) with `256 KiB` (`4` tiles) floor.
+    /// `sparse.rs` still vendor-gates `Auto` OFF on AMD until verified on `pc-6700xt`;
+    /// explicit `=0` disables.
     High,
 }
 
@@ -205,7 +207,7 @@ pub const fn resolve_virtual_mips_policy(
     let (enabled, min_tiles, headroom_hysteresis) = match mode {
         VirtualMipsMode::Off => (false, VIRTUAL_MIPS_MIN_TILES_HIGH, false),
         VirtualMipsMode::Auto => match tier {
-            VirtualMipsTier::High => (false, VIRTUAL_MIPS_MIN_TILES_HIGH, false),
+            VirtualMipsTier::High => (tiled_tier_ok, VIRTUAL_MIPS_MIN_TILES_HIGH, false),
             VirtualMipsTier::Mid | VirtualMipsTier::Low => (false, VIRTUAL_MIPS_MIN_TILES_MID, true),
         },
         VirtualMipsMode::Mid => (tiled_tier_ok, VIRTUAL_MIPS_MIN_TILES_MID, true),
@@ -594,15 +596,18 @@ mod tests {
         assert_eq!(parse_virtual_mips_mode(Some("1")), VirtualMipsMode::On);
         assert_eq!(parse_virtual_mips_mode(Some("yes")), VirtualMipsMode::On);
 
-        // >= 10 GiB (3080 Ti 12 GB, 5060 Ti 16 GB): auto OFF for 8.0.0 (Bucket 3);
-        // explicit =1 / =mid enables on Tier 3+ with 256 KiB / 4-tile floor on High.
+        // >= 10 GiB (3080 Ti 12 GB, 5060 Ti 16 GB): auto ON on Tier 3+ (`NS3-2.2`
+        // 256 KiB / 4-tile floor); fails closed when `tiled_tier_ok=false` (Tier < 3
+        // or AMD `Auto` vendor gate in `sparse.rs`).
         for vram in [10 * GIB, 12 * GIB, 16 * GIB] {
             let p = resolve_virtual_mips_policy(VirtualMipsMode::Auto, vram, true);
             assert_eq!(p.tier, VirtualMipsTier::High);
-            assert!(!p.enabled);
+            assert!(p.enabled);
             assert_eq!(p.min_tiles, 4);
             assert_eq!(p.min_bytes, 256 << 10);
             assert!(!p.headroom_hysteresis);
+            // AMD auto vendor gate (or Tier < 3) passes `tiled_tier_ok=false` -> disabled.
+            assert!(!resolve_virtual_mips_policy(VirtualMipsMode::Auto, vram, false).enabled);
             let on = resolve_virtual_mips_policy(VirtualMipsMode::On, vram, true);
             assert!(on.enabled);
             assert_eq!(on.min_tiles, 4);
