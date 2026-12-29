@@ -4140,15 +4140,69 @@ fn hudless_fit<'a>(hudless: Option<&'a ID3D12Resource>, kept: &ID3D12Resource) -
     })
 }
 
+fn pixel_mv_scale(pixels: [f32; 2]) -> [f32; 2] {
+    pixels.map(|scale| if scale == 0.0 || !scale.is_finite() { 1.0 } else { scale })
+}
+
 /// FFX multiplies stored motion vectors into pixels. Both DLSS-G APIs
 /// (`nvsdk_ngx_params_dlssg.h` and `sl_consts.h`) expect displacement normalized
 /// by the active motion-vector subrect (`50-larp-nerr c0b6d5c`).
 fn normalized_mv_scale(pixels: [f32; 2], extent: [u32; 2]) -> [f32; 2] {
-    std::array::from_fn(|i| {
-        let scale = pixels[i];
-        let s = if scale == 0.0 || !scale.is_finite() { 1.0 } else { scale };
-        s / extent[i].max(1) as f32
+    let px = pixel_mv_scale(pixels);
+    std::array::from_fn(|i| px[i] / extent[i].max(1) as f32)
+}
+
+fn parse_dlssg_pixel_units(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Opt-in RTX 40/50 A/B switch (`NS3-8.1`, `126-suspect 40c028a`): when
+/// `LARP_DLSSG_PIXEL_UNITS=1`, direct NGX DLSS-G receives render-pixel jitter
+/// and unnormalized pixel motion-vector scale; Streamline (`slfg.rs`) stays
+/// normalized regardless.
+fn dlssg_pixel_units() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_dlssg_pixel_units(std::env::var("LARP_DLSSG_PIXEL_UNITS").ok().as_deref());
+        tracing::info!(
+            on,
+            "DLSS frame generation (direct NGX): motion/jitter units {} (LARP_DLSSG_PIXEL_UNITS=1 A/B pixel units; Streamline stays normalized)",
+            if on { "pixel-space" } else { "normalized MvecScale + clip-space jitter" }
+        );
+        on
     })
+}
+
+/// Direct-NGX motion/jitter parameters. Default (`pixel_units = false`) keeps
+/// `50-larp-nerr c0b6d5c` (clip-space jitter + subrect-normalized `MvecScale`);
+/// `pixel_units = true` selects the `126-suspect 40c028a` pixel-space candidate
+/// for RTX 40/50 `visual-guard` A/B without touching Streamline (`slfg.rs`).
+fn ngx_motion_params(
+    vectors_scale: [f32; 2],
+    vectors_size: [u32; 2],
+    render: [u32; 2],
+    jitter: [f32; 2],
+    pixel_units: bool,
+) -> [(&'static std::ffi::CStr, f32); 4] {
+    let (jx, jy, mvec) = if pixel_units {
+        (jitter[0], jitter[1], pixel_mv_scale(vectors_scale))
+    } else {
+        let width = render[0].max(1) as f32;
+        let height = render[1].max(1) as f32;
+        (
+            2.0 * jitter[0] / width,
+            -2.0 * jitter[1] / height,
+            normalized_mv_scale(vectors_scale, vectors_size),
+        )
+    };
+    [
+        (c"DLSSG.JitterOffsetX", jx),
+        (c"DLSSG.JitterOffsetY", jy),
+        (c"DLSSG.MvecScaleX", mvec[0]),
+        (c"DLSSG.MvecScaleY", mvec[1]),
+    ]
 }
 
 /// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
@@ -4161,10 +4215,8 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let from_clip = single(&view.from_clip);
     let identity = single(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
     let [right, up, forward, at] = view.axes();
-    let (width, height) = (inputs.render[0].max(1) as f32, inputs.render[1].max(1) as f32);
     let picture = [e.pictures.made_for.0, e.pictures.made_for.1];
     let hudless_size = if e.hudless.is_some() { picture } else { [0, 0] };
-    let scale = normalized_mv_scale(inputs.vectors_scale, inputs.vectors_size);
     let _held = crate::dlss::lock();
     map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
     map.set_resource(c"DLSSG.MVecs", inputs.copies.vectors.as_raw());
@@ -4190,12 +4242,15 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_pointer(c"DLSSG.ClipToLensClip", identity.as_ptr().cast());
     map.set_pointer(c"DLSSG.ClipToPrevClip", e.clip_to_earlier.as_ptr().cast());
     map.set_pointer(c"DLSSG.PrevClipToClip", e.earlier_to_clip.as_ptr().cast());
-    // The upscaler's jitter is in render pixels; in clip space as the title
-    // gives it to its shaders: twice it, with y down, over the size.
-    map.set_f32(c"DLSSG.JitterOffsetX", 2.0 * inputs.jitter[0] / width);
-    map.set_f32(c"DLSSG.JitterOffsetY", -2.0 * inputs.jitter[1] / height);
-    map.set_f32(c"DLSSG.MvecScaleX", scale[0]);
-    map.set_f32(c"DLSSG.MvecScaleY", scale[1]);
+    for (name, value) in ngx_motion_params(
+        inputs.vectors_scale,
+        inputs.vectors_size,
+        inputs.render,
+        inputs.jitter,
+        dlssg_pixel_units(),
+    ) {
+        map.set_f32(name, value);
+    }
     map.set_f32(c"DLSSG.CameraPinholeOffsetX", 0.0);
     map.set_f32(c"DLSSG.CameraPinholeOffsetY", 0.0);
     for (names, v) in [
@@ -7002,7 +7057,7 @@ impl CameraSample {
 
 #[cfg(test)]
 mod fg_mv_and_generation_tests {
-    use super::{CameraReset, CameraSample, normalized_mv_scale};
+    use super::{CameraReset, CameraSample, ngx_motion_params, normalized_mv_scale, parse_dlssg_pixel_units};
 
     #[test]
     fn fg_normalizes_signed_pixel_motion_in_the_vector_grid() {
@@ -7013,6 +7068,57 @@ mod fg_mv_and_generation_tests {
         assert_eq!(normalized_mv_scale([3840.0, -2160.0], display), [1.0, -1.0]);
         assert_eq!(normalized_mv_scale([0.0; 2], display), [1.0 / 3840.0, 1.0 / 2160.0]);
         assert_eq!(normalized_mv_scale([f32::NAN, f32::INFINITY], display), [1.0 / 3840.0, 1.0 / 2160.0]);
+    }
+
+    #[test]
+    fn ngx_motion_params_supports_default_normalized_and_pixel_ab_units() {
+        assert!(!parse_dlssg_pixel_units(None));
+        for off in ["", "0", "off", " FALSE ", "no"] {
+            assert!(!parse_dlssg_pixel_units(Some(off)), "{off:?}");
+        }
+        for on in ["1", "on", " TRUE ", "yes"] {
+            assert!(parse_dlssg_pixel_units(Some(on)), "{on:?}");
+        }
+
+        let render = [1600, 900];
+        let mv_size = [1280, 720];
+        let jitter = [0.25, -0.375];
+        assert_eq!(
+            ngx_motion_params([-640.0, 360.0], mv_size, render, jitter, false),
+            [
+                (c"DLSSG.JitterOffsetX", 2.0 * 0.25 / 1600.0),
+                (c"DLSSG.JitterOffsetY", -2.0 * -0.375 / 900.0),
+                (c"DLSSG.MvecScaleX", -0.5),
+                (c"DLSSG.MvecScaleY", 0.5),
+            ]
+        );
+        assert_eq!(
+            ngx_motion_params([0.0, f32::NAN], mv_size, [0, 0], jitter, false),
+            [
+                (c"DLSSG.JitterOffsetX", 0.5),
+                (c"DLSSG.JitterOffsetY", 0.75),
+                (c"DLSSG.MvecScaleX", 1.0 / 1280.0),
+                (c"DLSSG.MvecScaleY", 1.0 / 720.0),
+            ]
+        );
+        assert_eq!(
+            ngx_motion_params([-640.0, 360.0], mv_size, render, jitter, true),
+            [
+                (c"DLSSG.JitterOffsetX", 0.25),
+                (c"DLSSG.JitterOffsetY", -0.375),
+                (c"DLSSG.MvecScaleX", -640.0),
+                (c"DLSSG.MvecScaleY", 360.0),
+            ]
+        );
+        assert_eq!(
+            ngx_motion_params([0.0, f32::INFINITY], [0, 0], [0, 0], jitter, true),
+            [
+                (c"DLSSG.JitterOffsetX", 0.25),
+                (c"DLSSG.JitterOffsetY", -0.375),
+                (c"DLSSG.MvecScaleX", 1.0),
+                (c"DLSSG.MvecScaleY", 1.0),
+            ]
+        );
     }
 
     #[test]

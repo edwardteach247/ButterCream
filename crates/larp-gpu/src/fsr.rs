@@ -506,15 +506,53 @@ impl UpscalePlan {
     }
 
     #[inline]
+    fn record_pre_with(
+        &self,
+        mut loom_work: impl FnMut(),
+        record_common: impl FnOnce(&[crate::barriers::Texture]),
+        record_moves: impl FnOnce(&[crate::barriers::Transition]),
+    ) {
+        // Flush pending title Loom barriers before emitting `common_bridge`
+        // directly onto `list7` so `layout -> COMMON` never jumps ahead of
+        // queued transitions (e.g. `f10` RT->SRV, `f34` UAV->SRV).
+        loom_work();
+        record_common(self.pre_common.as_slice());
+        if self.moved_len > 0 {
+            record_moves(&self.pre_moves[..self.moved_len]);
+            // `title_transitions` routes through `loom`; flush it before foreign dispatch.
+            loom_work();
+        }
+    }
+
+    #[inline]
+    fn record_post_with(
+        &self,
+        record_common: impl FnOnce(&[crate::barriers::Texture]),
+        record_moves: impl FnOnce(&[crate::barriers::Transition]),
+    ) {
+        // Restore bridged textures from `COMMON` directly on `list7` before
+        // re-entering `title_transitions`/Loom for moved slots.
+        record_common(self.post_common.as_slice());
+        if self.moved_len > 0 {
+            record_moves(&self.post_moves[..self.moved_len]);
+        }
+    }
+
+    #[inline]
     fn record_pre(&self, list: &crate::host::HostList) {
-        crate::barriers::record_textures7(&list.list7, self.pre_common.as_slice());
-        crate::barriers::title_transitions(list, &self.pre_moves[..self.moved_len]);
+        self.record_pre_with(
+            || crate::barriers::loom_work(list),
+            |texs| crate::barriers::record_textures7(&list.list7, texs),
+            |moves| crate::barriers::title_transitions(list, moves),
+        );
     }
 
     #[inline]
     fn record_post(&self, list: &crate::host::HostList) {
-        crate::barriers::title_transitions(list, &self.post_moves[..self.moved_len]);
-        crate::barriers::record_textures7(&list.list7, self.post_common.as_slice());
+        self.record_post_with(
+            |texs| crate::barriers::record_textures7(&list.list7, texs),
+            |moves| crate::barriers::title_transitions(list, moves),
+        );
     }
 }
 
@@ -1025,49 +1063,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 _ => crate::dlss::input_prepared(list, r, placed[i]),
             }
         });
-        // Each resource stated as the title states it, where that holds
-        // the runtime's use; else moved for the dispatch (module comment).
-        // Placed alias views are left in `STATE_COMMON` by their copy and are never transitioned.
-        let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
-        let use_common_bridge = runtime.library == ffx::Library::Amd;
-        let mut plan = UpscalePlan::new();
-        let mut seen_ptrs = [std::ptr::null_mut() as This; 7];
-        let mut seen_len = 0usize;
-        for i in 0..7 {
-            if host[i].is_none() || placed[i] != crate::dlss::Placed::No {
-                continue;
-            }
-            let r = read[i];
-            if crate::resource::alias_of(r).is_some() {
-                continue;
-            }
-            let Some((copy, _)) = crate::resource::host_side(r) else { continue };
-            if seen_ptrs[..seen_len].contains(&r) {
-                continue;
-            }
-            seen_ptrs[seen_len] = r;
-            seen_len += 1;
-            let needs_move = title.resources[i].state & needs(i) == 0;
-            if use_common_bridge {
-                if copy.rest().is_some() {
-                    continue;
-                }
-                let mut ranges = list.stated_layouts(&copy);
-                if resolve_bridge_ranges(&mut ranges, i, title.resources[i].state, needs_move) {
-                    for (sub, layout) in ranges {
-                        let [to_common, from_common] = crate::barriers::common_bridge(&copy.texture, sub, layout);
-                        plan.pre_common.push(to_common);
-                        plan.post_common.push(from_common);
-                    }
-                    plan.bridged[i] = true;
-                } else if needs_move {
-                    plan.push_move(i, r as usize, legacy_state(title.resources[i].state), legacy_state(needs(i)));
-                }
-            } else if needs_move {
-                plan.push_move(i, r as usize, legacy_state(title.resources[i].state), legacy_state(needs(i)));
-            }
-        }
-        plan.record_pre(list);
         let mut missing = [0usize; 4];
         let mut missing_len = 0usize;
         for i in REQUIRED.into_iter().chain([OUTPUT]) {
@@ -1081,7 +1076,49 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let mut denoised_colour: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> = None;
         let mut rr_replaced_upscaler = false;
         if missing_len == 0 {
-            crate::barriers::loom_work(list);
+            // Each resource stated as the title states it, where that holds
+            // the runtime's use; else moved for the dispatch (module comment).
+            // Placed alias views are left in `STATE_COMMON` by their copy and are never transitioned.
+            let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
+            let use_common_bridge = runtime.library == ffx::Library::Amd;
+            let mut plan = UpscalePlan::new();
+            let mut seen_ptrs = [std::ptr::null_mut() as This; 7];
+            let mut seen_len = 0usize;
+            for i in 0..7 {
+                if host[i].is_none() || placed[i] != crate::dlss::Placed::No {
+                    continue;
+                }
+                let r = read[i];
+                if crate::resource::alias_of(r).is_some() {
+                    continue;
+                }
+                let Some((copy, _)) = crate::resource::host_side(r) else { continue };
+                if seen_ptrs[..seen_len].contains(&r) {
+                    continue;
+                }
+                seen_ptrs[seen_len] = r;
+                seen_len += 1;
+                let needs_move = title.resources[i].state & needs(i) == 0;
+                if use_common_bridge {
+                    if copy.rest().is_some() {
+                        continue;
+                    }
+                    let mut ranges = list.stated_layouts(&copy);
+                    if resolve_bridge_ranges(&mut ranges, i, title.resources[i].state, needs_move) {
+                        for (sub, layout) in ranges {
+                            let [to_common, from_common] = crate::barriers::common_bridge(&copy.texture, sub, layout);
+                            plan.pre_common.push(to_common);
+                            plan.post_common.push(from_common);
+                        }
+                        plan.bridged[i] = true;
+                    } else if needs_move {
+                        plan.push_move(i, r as usize, legacy_state(title.resources[i].state), legacy_state(needs(i)));
+                    }
+                } else if needs_move {
+                    plan.push_move(i, r as usize, legacy_state(title.resources[i].state), legacy_state(needs(i)));
+                }
+            }
+            plan.record_pre(list);
             list.mark_gpu_work();
             // Optional AMD FSR Ray Regeneration or WrongGPU DLSS-RR Preset F (`crate::rr`).
             if let Some(backend) = crate::rr::active_backend() {
@@ -1420,6 +1457,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     }
                 }
             }
+            plan.record_post(list);
         } else {
             runtime.reset_next.store(true, Relaxed);
             crate::rr::shed_guides_if_pressured(crate::rr::vram_headroom());
@@ -1433,7 +1471,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 );
             }
         }
-        plan.record_post(list);
         let Some(result) = result else { return };
         // The runtime left the list in a state of its own.
         state.after_foreign(list);
@@ -3656,5 +3693,86 @@ mod fsr_bridge_and_version_tests {
         assert_eq!(plan.pre_moves[0].after, 0x40);
         assert_eq!(plan.post_moves[0].before, 0x40);
         assert_eq!(plan.post_moves[0].after, 0x8);
+    }
+
+    #[test]
+    fn upscale_plan_flushes_loom_before_common_bridge_and_after_moves() {
+        use crate::barriers::{
+            LAYOUT_COMMON, LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE, Texture,
+        };
+        let bridge_tex = |from, to| Texture {
+            sync: [0, 0],
+            access: [0, 0],
+            layout: [from, to],
+            resource: std::ptr::null_mut(),
+            sub: WHOLE,
+            flags: 0,
+        };
+
+        // Bridged-only path (f10 color + f34 motion vectors): flush queued Loom
+        // transitions before `common_bridge`, and never emit empty move batches.
+        let mut bridged_only = super::UpscalePlan::new();
+        bridged_only.pre_common.push(bridge_tex(LAYOUT_SHADER_RESOURCE, LAYOUT_COMMON));
+        bridged_only.post_common.push(bridge_tex(LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE));
+        bridged_only.pre_common.push(bridge_tex(LAYOUT_UNORDERED_ACCESS, LAYOUT_COMMON));
+        bridged_only.post_common.push(bridge_tex(LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS));
+        let mut log: Vec<&'static str> = Vec::new();
+        bridged_only.record_pre_with(
+            || log.push("loom_work"),
+            |texs| {
+                assert_eq!(texs.len(), 2);
+                assert_eq!(texs[0].layout, [LAYOUT_SHADER_RESOURCE, LAYOUT_COMMON]);
+                assert_eq!(texs[1].layout, [LAYOUT_UNORDERED_ACCESS, LAYOUT_COMMON]);
+                log.push("pre_common");
+            },
+            |_| log.push("pre_moves"),
+        );
+        bridged_only.record_post_with(
+            |texs| {
+                assert_eq!(texs.len(), 2);
+                assert_eq!(texs[0].layout, [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE]);
+                assert_eq!(texs[1].layout, [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS]);
+                log.push("post_common");
+            },
+            |_| log.push("post_moves"),
+        );
+        assert_eq!(log, ["loom_work", "pre_common", "post_common"]);
+
+        // Mixed bridged + moved path: `pre_moves` flushes through Loom before
+        // foreign dispatch, and `post_common` runs before `post_moves`.
+        let mut mixed = super::UpscalePlan::new();
+        mixed.pre_common.push(bridge_tex(LAYOUT_RENDER_TARGET, LAYOUT_COMMON));
+        mixed.post_common.push(bridge_tex(LAYOUT_COMMON, LAYOUT_RENDER_TARGET));
+        mixed.push_move(4, 0x4000, 0x8, 0x40);
+        let mut mixed_log: Vec<&'static str> = Vec::new();
+        mixed.record_pre_with(
+            || mixed_log.push("loom_work"),
+            |texs| {
+                assert_eq!(texs.len(), 1);
+                assert_eq!(texs[0].layout, [LAYOUT_RENDER_TARGET, LAYOUT_COMMON]);
+                mixed_log.push("pre_common");
+            },
+            |moves| {
+                assert_eq!(moves.len(), 1);
+                assert_eq!((moves[0].before, moves[0].after), (0x8, 0x40));
+                mixed_log.push("pre_moves");
+            },
+        );
+        mixed.record_post_with(
+            |texs| {
+                assert_eq!(texs.len(), 1);
+                assert_eq!(texs[0].layout, [LAYOUT_COMMON, LAYOUT_RENDER_TARGET]);
+                mixed_log.push("post_common");
+            },
+            |moves| {
+                assert_eq!(moves.len(), 1);
+                assert_eq!((moves[0].before, moves[0].after), (0x40, 0x8));
+                mixed_log.push("post_moves");
+            },
+        );
+        assert_eq!(
+            mixed_log,
+            ["loom_work", "pre_common", "pre_moves", "loom_work", "post_common", "post_moves"]
+        );
     }
 }
