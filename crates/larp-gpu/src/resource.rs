@@ -851,19 +851,27 @@ pub(crate) fn twin_plane_resource<'a>(
 /// `crate::poolheap::member` registration and [`twin_texture`] placement so
 /// descriptions match bit-for-bit. Returns `None` for non-depth+UAV, MSAA, or
 /// depth-stencil textures.
+/// True for non-MSAA single-plane depth textures (`D32_FLOAT`/`D16_UNORM` families)
+/// that may share a virtual address across multiple siblings outside `poolheap`
+/// (both `DEPTH_AND_UNORDERED` and `WL3-M1` `shadow_by_drawing` depth-only DSVs).
+pub(crate) fn is_one_plane_depth_desc(desc: &ResourceDesc) -> bool {
+    const DEPTH: u32 = 2; // D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+    const ONE_PLANE: [u32; 2] = [39, 53];
+    desc.dimension != BUFFER
+        && desc.flags & DEPTH != 0
+        && desc.sample_count <= 1
+        && ONE_PLANE.contains(&family(pc_format(desc.format)))
+}
+
 pub(crate) fn one_plane_twin_desc(
     desc: &ResourceDesc,
 ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC> {
     const DEPTH_AND_UNORDERED: u32 = 6;
     const UNORDERED: u32 = 4;
-    const ONE_PLANE: [u32; 2] = [39, 53];
-    if desc.dimension == BUFFER || desc.flags & DEPTH_AND_UNORDERED != DEPTH_AND_UNORDERED || desc.sample_count > 1 {
+    if desc.flags & DEPTH_AND_UNORDERED != DEPTH_AND_UNORDERED || !is_one_plane_depth_desc(desc) {
         return None;
     }
     let typeless = family(pc_format(desc.format));
-    if !ONE_PLANE.contains(&typeless) {
-        return None;
-    }
     let mut d = *desc;
     d.layout = 0;
     d.alignment = 0;
@@ -5047,8 +5055,8 @@ fn create_at_address_inner(
             };
             let casts_box = casts.into_boxed_slice();
             let twin_desc = one_plane_twin_desc(&desc);
-            if let Some(td) = twin_desc {
-                crate::poolheap::shared_depth::member(object, address as usize, plain, casts_box.clone(), td);
+            if twin_desc.is_some() || is_one_plane_depth_desc(&desc) {
+                crate::poolheap::shared_depth::member(object, address as usize, plain, casts_box.clone(), twin_desc);
             }
             crate::poolheap::member(
                 object,
@@ -6974,6 +6982,36 @@ mod layout_cache_tests {
         assert!(!placed_rtds_needs_birth_init(false, false, DS, false));
         // placedrt::make already enqueued discard+clear -> do not double-enqueue.
         assert!(!placed_rtds_needs_birth_init(false, true, RT, true));
+    }
+
+    #[test]
+    fn one_plane_depth_desc_accepts_depth_only_and_uav_rejects_stencil_and_msaa() {
+        let mk = |dim, fmt, flags, sample_count| ResourceDesc {
+            dimension: dim,
+            alignment: 0,
+            width: 512,
+            height: 512,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: fmt,
+            sample_count,
+            sample_quality: 0,
+            layout: 0,
+            flags,
+        };
+        // D32_FLOAT (40) / D16_UNORM (55): depth-only (2) and depth+UAV (6) both eligible for shared_depth.
+        assert!(is_one_plane_depth_desc(&mk(3, 40, 2, 1)));
+        assert!(is_one_plane_depth_desc(&mk(3, 55, 2, 1)));
+        assert!(is_one_plane_depth_desc(&mk(3, 40, 6, 1)));
+        // Only depth+UAV gets a colour twin desc; depth-only gets None.
+        assert!(one_plane_twin_desc(&mk(3, 40, 2, 1)).is_none());
+        assert!(one_plane_twin_desc(&mk(3, 40, 6, 1)).is_some());
+        // Reject buffer, non-depth, MSAA, and stencil-bearing D24S8 (45) / D32S8X24 (20).
+        assert!(!is_one_plane_depth_desc(&mk(1, 40, 2, 1)));
+        assert!(!is_one_plane_depth_desc(&mk(3, 40, 4, 1)));
+        assert!(!is_one_plane_depth_desc(&mk(3, 40, 2, 4)));
+        assert!(!is_one_plane_depth_desc(&mk(3, 45, 2, 1)));
+        assert!(!is_one_plane_depth_desc(&mk(3, 20, 2, 1)));
     }
 
     #[test]
