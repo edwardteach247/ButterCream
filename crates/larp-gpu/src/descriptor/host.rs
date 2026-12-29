@@ -2344,14 +2344,17 @@ pub(crate) fn probe_view_limit() {
         );
         larp_shader::emit::set_view_heap_limit(views - 1);
         let end = title_end(views);
+        let capped_heap = end > 0 && end < super::indirection::VIRTUAL_VIEWS_MAX;
         tracing::debug!(
             title_slots = end,
+            capped_heap,
             "descriptor tables as lists of view slots: the title's slots end at {end}, a null slot; {SINGLES} single \
              slots and {STAGED} staged views follow"
         );
         larp_shader::emit::set_view_title_limit(end);
         let indirection_on = super::indirection::indirection_table_enabled();
-        let direct_sm66_on = crate::grc_flush::direct_sm66_native_predicate(
+        let sm66_capable = crate::grc_flush::direct_manifest::sm66_capable();
+        let direct_sm66_on = crate::grc_flush::direct_sm66_shader_predicate(
             matches!(
                 crate::grc_flush::boot_flush_mode(),
                 crate::grc_flush::FlushMode::Native
@@ -2360,10 +2363,19 @@ pub(crate) fn probe_view_limit() {
             crate::grc_flush::direct_manifest::user_data_dense_env_enabled(),
             larp_shader::emit::direct_sm66_bindless(),
             indirection_on,
-            crate::grc_flush::direct_manifest::sm66_capable(),
+            capped_heap,
+            sm66_capable,
         );
         larp_shader::emit::set_indirection_table(indirection_on);
         larp_shader::emit::set_direct_sm66_bindless(direct_sm66_on);
+        tracing::info!(
+            title_slots = end,
+            capped_heap,
+            indirection_on,
+            sm66_capable,
+            direct_sm66_on,
+            "host view heaps: resolved SM 6.6 bindless / IndirectionTable lockstep"
+        );
     });
 }
 

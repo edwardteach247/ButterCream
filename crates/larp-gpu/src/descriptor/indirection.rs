@@ -58,12 +58,39 @@ pub(crate) fn indirection_table_env_enabled() -> bool {
     on
 }
 
-/// Pure lockstep predicate preventing half-bypass `0x887A0006` TDRs (`BNT-061`).
+/// Pure lockstep predicate preventing half-bypass `0x887A0006` TDRs and silent
+/// virtual-slot truncation (`BNT-061`, `NS3-3.3`).
 /// `LARP_INDIRECTION_TABLE=0` may disable [`IndirectionTable`] ONLY when
 /// [`crate::grc_flush::direct_sm66_native_predicate`] holds on SM 6.6 + Binding
-/// Tier 3 hardware. Returns `None` while SM 6.6 capability is unknown (`None`)
-/// and all static gates are armed so callers fail closed (`true`) without
-/// prematurely latching `false` or blocking `grc_flush` boot evaluation.
+/// Tier 3 hardware AND the host view heap is uncapped (`capped_heap == Some(false)`).
+/// Returns `None` while SM 6.6 capability or heap cap is unknown (`None`) and all
+/// static gates are armed so callers fail closed (`true`) without prematurely
+/// latching `false`.
+#[inline(always)]
+pub(crate) const fn eval_indirection_table_for_heap(
+    env_enabled: bool,
+    boot_native: bool,
+    direct_env: bool,
+    dense_env: bool,
+    shader_direct: bool,
+    sm66_known: Option<bool>,
+    capped_heap: Option<bool>,
+) -> Option<bool> {
+    if matches!(capped_heap, Some(true)) {
+        return Some(true);
+    }
+    if env_enabled || !(boot_native && direct_env && dense_env && shader_direct) {
+        return Some(true);
+    }
+    match (sm66_known, capped_heap) {
+        (Some(false), _) => Some(true),
+        (Some(true), Some(false)) => Some(false),
+        _ => None,
+    }
+}
+
+/// Legacy 6-arg lockstep wrapper assuming an uncapped heap (`capped_heap = Some(false)`).
+#[cfg(test)]
 #[inline(always)]
 pub(crate) const fn eval_indirection_table_enabled(
     env_enabled: bool,
@@ -73,20 +100,15 @@ pub(crate) const fn eval_indirection_table_enabled(
     shader_direct: bool,
     sm66_known: Option<bool>,
 ) -> Option<bool> {
-    match sm66_known {
-        Some(sm66) => Some(!crate::grc_flush::direct_sm66_native_predicate(
-            boot_native,
-            direct_env,
-            dense_env,
-            shader_direct,
-            env_enabled,
-            sm66,
-        )),
-        None if env_enabled || !(boot_native && direct_env && dense_env && shader_direct) => {
-            Some(true)
-        }
-        None => None,
-    }
+    eval_indirection_table_for_heap(
+        env_enabled,
+        boot_native,
+        direct_env,
+        dense_env,
+        shader_direct,
+        sm66_known,
+        Some(false),
+    )
 }
 
 /// `LARP_INDIRECTION_TABLE` (default ON since Wave C `V4-C3`; set `0`/`off` to
@@ -122,13 +144,16 @@ pub(crate) fn indirection_table_enabled() -> bool {
         let dense_env = crate::grc_flush::direct_manifest::user_data_dense_env_enabled();
         let shader_direct = larp_shader::emit::direct_sm66_bindless();
         let sm66_known = crate::grc_flush::direct_manifest::sm66_capability_known();
-        let resolved = eval_indirection_table_enabled(
+        let title_limit = larp_shader::emit::view_title_limit();
+        let capped_heap = (title_limit != 0).then_some(title_limit < VIRTUAL_VIEWS_MAX);
+        let resolved = eval_indirection_table_for_heap(
             env_enabled,
             boot_native,
             direct_env,
             dense_env,
             shader_direct,
             sm66_known,
+            capped_heap,
         );
         if let Some(on) = resolved {
             static LOG_ONCE: std::sync::Once = std::sync::Once::new();
@@ -136,21 +161,25 @@ pub(crate) fn indirection_table_enabled() -> bool {
                 if on {
                     tracing::warn!(
                         virtual_max = VIRTUAL_VIEWS_MAX,
+                        title_limit,
+                        capped_heap = ?capped_heap,
                         boot_native,
                         direct_env,
                         dense_env,
                         shader_direct,
                         sm66_capable = ?sm66_known,
-                        "views: overriding LARP_INDIRECTION_TABLE=0 back ON (paired SM 6.6 native bypass inactive; prevents half-bypass TDR)"
+                        "views: overriding LARP_INDIRECTION_TABLE=0 back ON (capped heap or paired SM 6.6 native bypass inactive; prevents truncation/half-bypass TDR)"
                     );
                 } else {
                     tracing::info!(
+                        title_limit,
+                        capped_heap = ?capped_heap,
                         boot_native,
                         direct_env,
                         dense_env,
                         shader_direct,
                         sm66_capable = ?sm66_known,
-                        "views: IndirectionTable disabled for paired SM 6.6 native bypass"
+                        "views: IndirectionTable disabled for paired uncapped SM 6.6 native bypass"
                     );
                 }
             });
@@ -1476,6 +1505,20 @@ mod tests {
         assert_eq!(
             eval_indirection_table_enabled(false, true, true, true, true, Some(false)),
             Some(true)
+        );
+        // (d) Capped heaps (`770,622 < 1,245,184`) keep `IndirectionTable` ON even when
+        // SM 6.6 + all flags are armed; unknown heap cap stays undecided (`None`).
+        assert_eq!(
+            eval_indirection_table_for_heap(false, true, true, true, true, Some(true), Some(true)),
+            Some(true)
+        );
+        assert_eq!(
+            eval_indirection_table_for_heap(false, true, true, true, true, Some(true), None),
+            None
+        );
+        assert_eq!(
+            eval_indirection_table_for_heap(false, true, true, true, true, Some(true), Some(false)),
+            Some(false)
         );
     }
 }

@@ -259,6 +259,79 @@ fn ensure_dir_pin(pin: &mut Option<crate::shadow::DirPin>) {
 
 const MADE_INLINE_SLOTS: usize = 16;
 
+// Stage 0 counters for `NS3-3.3` SM 6.6 direct `RootType::Table` bypass (`LARP_DIRECT_SM66_BINDLESS=1`).
+static SM66_DIRECT_TABLE_SKIPS: AtomicU64 = AtomicU64::new(0);
+static SM66_DIRECT_DRAWS: AtomicU64 = AtomicU64::new(0);
+static SM66_FALLBACK_DRAWS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `(sm66_direct_table_skips, sm66_direct_draws, sm66_fallback_draws)`.
+#[inline(always)]
+pub(crate) fn sm66_direct_stats() -> (u64, u64, u64) {
+    (
+        SM66_DIRECT_TABLE_SKIPS.load(Ordering::Relaxed),
+        SM66_DIRECT_DRAWS.load(Ordering::Relaxed),
+        SM66_FALLBACK_DRAWS.load(Ordering::Relaxed),
+    )
+}
+
+#[inline(always)]
+fn direct_sm66_active() -> bool {
+    larp_shader::emit::direct_sm66_bindless()
+        || crate::descriptor::indirection::direct_bindless_bypass_ready()
+}
+
+/// Classifies whether a stage bind may skip `table_lists` / `stage_lists` (`t252` staging)
+/// under SM 6.6 direct bindless (`NS3-3.3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sm66TableBindAction {
+    Legacy,
+    SkipDirect,
+    FallbackLegacy,
+}
+
+#[inline(always)]
+const fn classify_sm66_table_bind(
+    direct_sm66_on: bool,
+    plan_lists: bool,
+    has_tables_param: bool,
+    has_table_used: bool,
+) -> Sm66TableBindAction {
+    if !direct_sm66_on {
+        return Sm66TableBindAction::Legacy;
+    }
+    if !plan_lists {
+        if has_table_used {
+            Sm66TableBindAction::SkipDirect
+        } else {
+            Sm66TableBindAction::Legacy
+        }
+    } else if !has_tables_param {
+        Sm66TableBindAction::SkipDirect
+    } else {
+        Sm66TableBindAction::FallbackLegacy
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn note_sm66_draw_cold(direct: bool) {
+    let n = if direct {
+        SM66_DIRECT_DRAWS.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        SM66_FALLBACK_DRAWS.fetch_add(1, Ordering::Relaxed) + 1
+    };
+    if n == 1 || (n <= 65_536 && n.is_power_of_two()) || (direct && n % 65_536 == 0) {
+        let (skips, draws, fallbacks) = sm66_direct_stats();
+        tracing::info!(
+            target: "larp_gpu::draw",
+            sm66_direct_table_skips = skips,
+            sm66_direct_draws = draws,
+            sm66_fallback_draws = fallbacks,
+            "draw: SM 6.6 direct bindless stage0 progress"
+        );
+    }
+}
+
 #[inline]
 fn find_made_offset(made: &[(u8, u32)], slot: u8) -> Option<u32> {
     for &(s, off) in made {
@@ -9078,6 +9151,9 @@ impl State {
         let mut bctx = BindCtx::new((bflags & BIND_FLAG_PACKED_T252) != 0);
         let w4_stats = (bflags & BIND_FLAG_W4_STATS) != 0;
         let fast_heap_tables = Self::fast_heap_tables();
+        let direct_sm66_on = direct_sm66_active();
+        let mut sm66_saw_direct = false;
+        let mut sm66_saw_fallback = false;
         #[cfg(not(feature = "diagnostics"))]
         let shared_reads_on = (bflags & BIND_FLAG_SHARED_READS) != 0;
         let list_id = list.id();
@@ -9134,7 +9210,24 @@ impl State {
             crate::nullviews::begin();
             bctx.made_mask = 0;
             let mut lists_failed = false;
-            let list_view = if plan.lists {
+            let sm66_action = classify_sm66_table_bind(
+                direct_sm66_on,
+                plan.lists,
+                stage.tables_param.is_some(),
+                !plan.table_used.is_empty(),
+            );
+            let list_view = if matches!(sm66_action, Sm66TableBindAction::SkipDirect) {
+                SM66_DIRECT_TABLE_SKIPS.fetch_add(1, Ordering::Relaxed);
+                sm66_saw_direct = true;
+                if !plan.table_used.is_empty() {
+                    ensure_dir_pin(&mut bctx.dir_pin);
+                    self.sampler_tables(list, &plan.table_used, compute, stage_stores);
+                }
+                None
+            } else if plan.lists {
+                if matches!(sm66_action, Sm66TableBindAction::FallbackLegacy) {
+                    sm66_saw_fallback = true;
+                }
                 let bl = match bound_lists {
                     Some(bl) => bl,
                     None => {
@@ -9380,6 +9473,13 @@ impl State {
         // Zero-cost on NVIDIA/Intel normal gameplay: single predicted-not-taken atomic load.
         if compute && check_pass_state && rt_drop_clear_track_ran_active() {
             rt_drop_clear_note_ran_cold(p);
+        }
+        if direct_sm66_on {
+            if sm66_saw_direct {
+                note_sm66_draw_cold(true);
+            } else if sm66_saw_fallback {
+                note_sm66_draw_cold(false);
+            }
         }
         true
     }
@@ -12447,7 +12547,21 @@ impl State {
         let plan = &stage.plan;
         let writes = t.stores;
         let mut bctx = BindCtx::new((bind_flags() & BIND_FLAG_PACKED_T252) != 0);
-                    let list_view = if plan.lists {
+        let direct_sm66_on = direct_sm66_active();
+        let sm66_action = classify_sm66_table_bind(
+            direct_sm66_on,
+            plan.lists,
+            stage.tables_param.is_some(),
+            !plan.table_used.is_empty(),
+        );
+                    let list_view = if matches!(sm66_action, Sm66TableBindAction::SkipDirect) {
+                        SM66_DIRECT_TABLE_SKIPS.fetch_add(1, Ordering::Relaxed);
+                        if !plan.table_used.is_empty() {
+                            ensure_dir_pin(&mut bctx.dir_pin);
+                            self.sampler_tables(list, &plan.table_used, false, writes);
+                        }
+                        None
+                    } else if plan.lists {
                         let Some(bl) = self.resolve_bound_lists_cold(list) else {
                             return false;
                         };
@@ -12641,6 +12755,13 @@ impl State {
                     // Rebind any `DATA_STATIC_WHILE_SET_AT_EXECUTE` compute root slots if
                     // `root_uav` / `refresh` / `upload_view` emitted a writable barrier above.
                     self.sent.sync_cbvs(list, true);
+                    if direct_sm66_on {
+                        if matches!(sm66_action, Sm66TableBindAction::SkipDirect) {
+                            note_sm66_draw_cold(true);
+                        } else if matches!(sm66_action, Sm66TableBindAction::FallbackLegacy) {
+                            note_sm66_draw_cold(false);
+                        }
+                    }
                     true
     }
 
@@ -22611,5 +22732,47 @@ mod w83_bind_cpu_tests {
             (true, [u64::MAX, 0], true)
         );
         assert_eq!(State::scan_entries_reads_dense_full(&[], 0, true, u64::MAX, |_| true), (false, [0; 2], false));
+    }
+
+    #[test]
+    fn ns3_33_classify_sm66_table_bind_skips_only_when_safe() {
+        // Default OFF (`direct_sm66_on = false`): always Legacy.
+        for plan_lists in [false, true] {
+            for has_tables in [false, true] {
+                for has_used in [false, true] {
+                    assert_eq!(
+                        classify_sm66_table_bind(false, plan_lists, has_tables, has_used),
+                        Sm66TableBindAction::Legacy
+                    );
+                }
+            }
+        }
+        // Active SM 6.6 with no `SLOT_TABLES` (`!plan.lists`) skips when tables were used.
+        assert_eq!(
+            classify_sm66_table_bind(true, false, false, true),
+            Sm66TableBindAction::SkipDirect
+        );
+        assert_eq!(
+            classify_sm66_table_bind(true, false, false, false),
+            Sm66TableBindAction::Legacy
+        );
+        // `plan.lists == true` without `tables_param` safely skips redundant `table_lists`.
+        assert_eq!(
+            classify_sm66_table_bind(true, true, false, true),
+            Sm66TableBindAction::SkipDirect
+        );
+        assert_eq!(
+            classify_sm66_table_bind(true, true, false, false),
+            Sm66TableBindAction::SkipDirect
+        );
+        // `plan.lists == true` WITH `tables_param` MUST fall back to avoid unbound `t252` TDR.
+        assert_eq!(
+            classify_sm66_table_bind(true, true, true, true),
+            Sm66TableBindAction::FallbackLegacy
+        );
+        assert_eq!(
+            classify_sm66_table_bind(true, true, true, false),
+            Sm66TableBindAction::FallbackLegacy
+        );
     }
 }

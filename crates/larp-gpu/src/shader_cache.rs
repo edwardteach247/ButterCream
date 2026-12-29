@@ -90,6 +90,30 @@ mod fn2_switch_tests {
     }
 }
 
+#[cfg(test)]
+mod sm66_profile_key_tests {
+    use super::hash_direct_sm66_profile_tag;
+
+    #[test]
+    fn direct_sm66_profile_tag_preserves_default_off_hash_and_isolates_on() {
+        let base_h = blake3::Hasher::new();
+        let mut off_h = blake3::Hasher::new();
+        hash_direct_sm66_profile_tag(&mut off_h, false);
+        let mut on_h = blake3::Hasher::new();
+        hash_direct_sm66_profile_tag(&mut on_h, true);
+        assert_eq!(
+            base_h.finalize().as_bytes(),
+            off_h.finalize().as_bytes(),
+            "default-OFF direct_sm66_bindless must add zero bytes so existing caches stay warm"
+        );
+        assert_ne!(
+            off_h.finalize().as_bytes(),
+            on_h.finalize().as_bytes(),
+            "enabled direct_sm66_bindless must isolate its shader cache key"
+        );
+    }
+}
+
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static CERT: OnceLock<Option<Armed>> = OnceLock::new();
@@ -703,6 +727,17 @@ pub(crate) fn hash_active_switches(hash: &mut blake3::Hasher, _omit_rv_switches:
     });
 }
 
+/// Tags `host_profile_hash` only when `direct_sm66` is active so default-OFF
+/// builds keep the exact existing cache digest (zero cold rebuild) while
+/// `LARP_DIRECT_SM66_BINDLESS=1` always receives an isolated cache key even if
+/// toggled/clamped independently of env vars (`NS3-3.3`).
+#[inline]
+fn hash_direct_sm66_profile_tag(hash: &mut blake3::Hasher, direct_sm66: bool) {
+    if direct_sm66 {
+        hash.update(b"direct_sm66=1");
+    }
+}
+
 pub(crate) fn host_profile_hash(_omit_rv_switches: bool) -> [u8; 32] {
     // Latch HDR join settings before capturing host-dependent translation keys.
     let _ = crate::hdr::hdr_enabled();
@@ -719,6 +754,7 @@ pub(crate) fn host_profile_hash(_omit_rv_switches: bool) -> [u8; 32] {
     hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
     hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::indirection_table_enabled())]);
+    hash_direct_sm66_profile_tag(&mut hash, larp_shader::emit::direct_sm66_bindless());
     hash.update(&larp_shader::emit::target_shader_model().to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
     hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
