@@ -646,6 +646,8 @@ pub(crate) fn build_pull_vs(
                 let mut o = e.clone();
                 if matches!(src, PullSource::Prim(_, _)) {
                     o.interp = 1; // PSG1 flat forwarding
+                } else if o.interp == 0 {
+                    o.interp = default_interp(o.kind, o.comp);
                 }
                 o.usage = (1u8 << o.cols) - 1;
                 o.half = false;
@@ -1008,11 +1010,74 @@ mod tests {
         assert!(!vp_osg.iter().any(|e| e.name == "TEXCOORD"));
         assert!(!vp_osg.iter().any(|e| e.name == bary::BARY_NAME));
 
+        let parse_psv_bindings = |dxil: &[u8]| -> Vec<(u32, u32, u32)> {
+            let c = Container::parse(dxil).unwrap();
+            let psv = c.part(FourCC(*b"PSV0")).unwrap().data;
+            let info_sz = u32::from_le_bytes(psv[0..4].try_into().unwrap()) as usize;
+            let mut pos = 4 + info_sz;
+            let cnt = u32::from_le_bytes(psv[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            let mut out = Vec::with_capacity(cnt);
+            if cnt > 0 {
+                let sz = u32::from_le_bytes(psv[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                for i in 0..cnt {
+                    let b = &psv[pos + i * sz..pos + (i + 1) * sz];
+                    let kind = u32::from_le_bytes(b[0..4].try_into().unwrap());
+                    let space = u32::from_le_bytes(b[4..8].try_into().unwrap());
+                    let reg = u32::from_le_bytes(b[8..12].try_into().unwrap());
+                    out.push((kind, space, reg));
+                }
+            }
+            out
+        };
+        // `RAW_BUFFERS` (1 << 4) lives in DXIL `dx.entryPoints` ShaderFlags (not `SFI0`, where
+        // `0x10` is legacy min-precision); verify `PSV0` `ResBind` + `dxil.dll` validation here.
+        let cs_binds = parse_psv_bindings(&cs_dxil);
+        assert!(
+            cs_binds.contains(&(7, LEGACY_MESH_SPACE, u32::from(SLOT_MESH_RECORDS))),
+            "ExpandedCS PSV0 missing u0,space2: {cs_binds:?}"
+        );
+        let vs_binds = parse_psv_bindings(&vs_dxil);
+        assert!(
+            vs_binds.contains(&(4, LEGACY_MESH_SPACE, u32::from(SLOT_MESH_SRV))),
+            "pull-VS PSV0 missing t0,space2: {vs_binds:?}"
+        );
+        let vp_binds = parse_psv_bindings(&vs_pruned);
+        assert!(
+            vp_binds.contains(&(4, LEGACY_MESH_SPACE, u32::from(SLOT_MESH_SRV))),
+            "pruned pull-VS PSV0 missing t0,space2: {vp_binds:?}"
+        );
+
+        // PS inputs with interp=0 (e.g. adb3ace5/45f08139 SV_Position & SV_ClipDistance) must
+        // receive default DXIL interpolation modes (4=noperspective, 2=linear).
+        let clip_outputs = vec![
+            sig_el("SV_Position", 3, 9, 4, 0, 4),
+            sig_el("SV_ClipDistance", 6, 9, 2, 1, 4),
+            sig_el("TEXCOORD", 0, 9, 2, 2, 2),
+        ];
+        let clip_layout = ExpandedMeshLayout::new(&clip_outputs, &[], 64, 32).unwrap();
+        let ps_zero_interp = vec![
+            sig_el("SV_Position", 3, 9, 0, 0, 4),
+            sig_el("SV_ClipDistance", 6, 9, 0, 1, 4),
+            sig_el("TEXCOORD", 0, 9, 2, 2, 2),
+        ];
+        let mut vs_interp = build_pull_vs(&clip_layout, Some(&ps_zero_interp), false).unwrap();
+        assert_eq!(read_sfi0(&vs_interp) & SFI0_FORBIDDEN_LEGACY, 0);
+        assert!(parse_psv_bindings(&vs_interp).contains(&(4, LEGACY_MESH_SPACE, u32::from(SLOT_MESH_SRV))));
+        let vi_c = Container::parse(&vs_interp).unwrap();
+        let vi_modes =
+            super::super::super::psv_interps(vi_c.part(FourCC::PSV0).unwrap().data, false)
+                .expect("PSV0 interps");
+        assert_eq!(vi_modes.get(&(true, 0, 0, 0)).copied(), Some(4), "SV_Position must be noperspective (4)");
+        assert_eq!(vi_modes.get(&(true, 1, 0, 0)).copied(), Some(2), "SV_ClipDistance must be linear (2)");
+
         if let Some(p) = Validator::default_path() {
             let mut v = Validator::load(Some(&p)).unwrap();
             v.validate(&mut cs_dxil).expect("validate MeshExpand CS");
             v.validate(&mut vs_dxil).expect("validate MeshExpand pull-VS");
             v.validate(&mut vs_pruned).expect("validate pruned MeshExpand pull-VS");
+            v.validate(&mut vs_interp).expect("validate default-interp MeshExpand pull-VS");
         }
     }
 

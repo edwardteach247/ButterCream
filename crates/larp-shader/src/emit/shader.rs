@@ -1949,6 +1949,8 @@ impl Shader {
             || self.layer_cbv.is_some()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
+            || !self.extra_srvs.is_empty()
+            || !self.extra_uavs.is_empty()
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
