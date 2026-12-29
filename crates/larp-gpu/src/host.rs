@@ -7000,42 +7000,107 @@ static ADAPTIVE_AIR_SUM: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 static ADAPTIVE_LANDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ADAPTIVE_LAND_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+impl PresentsAhead {
+    #[inline]
+    fn front_sub(&self) -> u64 {
+        self.flying.front().map_or(u64::MAX, |e| e.0)
+    }
+
+    fn drain_landed(&mut self, safe_finished: u64, now: std::time::Instant) -> (u64, u64) {
+        let mut landed = 0u64;
+        let mut us_sum = 0u64;
+        while let Some(&(flown, _frame, since)) = self.flying.front() {
+            if flown > safe_finished {
+                break;
+            }
+            self.flying.pop_front();
+            let us = now.saturating_duration_since(since).as_micros() as u64;
+            self.land = (self.land.0 + 1, self.land.1 + us, self.land.2.max(us));
+            landed += 1;
+            us_sum += us;
+        }
+        (landed, us_sum)
+    }
+
+    /// Records a present sent ahead as `flown`. When the GPU has already completed
+    /// `flown`, counts it immediately as landed instead of stranding it in `flying`
+    /// until a later submission finishes (`09-darner d440164d`).
+    fn record_sent(
+        &mut self,
+        flown: u64,
+        frame: u64,
+        air: u64,
+        call: std::time::Duration,
+        finished_now: u64,
+        now: std::time::Instant,
+    ) -> (u64, u64) {
+        let us = call.as_micros() as u64;
+        self.presents += 1;
+        self.air = (self.air.0 + air, self.air.1.max(air));
+        self.call = (self.call.0 + us, self.call.1.max(us));
+        let (mut landed, us_sum) = self.drain_landed(finished_now, now);
+        if flown <= finished_now {
+            self.land = (self.land.0 + 1, self.land.1, self.land.2);
+            landed += 1;
+        } else if self.flying.back().is_none_or(|&(sub, _, _)| sub <= flown) {
+            self.flying.push_back((flown, frame, now));
+        } else {
+            let idx = self.flying.partition_point(|&(sub, _, _)| sub < flown);
+            self.flying.insert(idx, (flown, frame, now));
+        }
+        (landed, us_sum)
+    }
+}
+
 /// A present sent ahead as submission `flown`, with `air` earlier ones not
 /// finished, whose `Present` took `call`.
 fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
     let frame = crate::frame::current();
     ADAPTIVE_AIR_SUM.fetch_add(air, Ordering::Relaxed);
-    let mut p = presents_ahead();
-    let p = p.get_or_insert_with(PresentsAhead::default);
-    let us = call.as_micros() as u64;
-    p.presents += 1;
-    p.air = (p.air.0 + air, p.air.1.max(air));
-    p.call = (p.call.0 + us, p.call.1.max(us));
-    p.flying.push_back((flown, frame, std::time::Instant::now()));
-    PRESENTS_FRONT_SUB.store(p.flying.front().map_or(u64::MAX, |e| e.0), Ordering::Release);
+    let now = std::time::Instant::now();
+    let fin = FINISHED.load(Ordering::Acquire);
+    let mut guard = presents_ahead();
+    let p = guard.get_or_insert_with(PresentsAhead::default);
+    let (mut landed, mut us_sum) = p.record_sent(flown, frame, air, call, fin, now);
+    PRESENTS_FRONT_SUB.store(p.front_sub(), Ordering::SeqCst);
+    // Dekker re-check paired with `relay_land_batch`'s `FINISHED.fetch_max(SeqCst)`
+    // + `presents_landed`'s `PRESENTS_FRONT_SUB.load(SeqCst)`: prevents lost wakeups.
+    let fin_after = FINISHED.load(Ordering::SeqCst);
+    if fin_after >= p.front_sub() {
+        let (extra, extra_us) = p.drain_landed(fin_after, now);
+        landed += extra;
+        us_sum += extra_us;
+        PRESENTS_FRONT_SUB.store(p.front_sub(), Ordering::SeqCst);
+    }
     PRESENTS_FLYING.store(p.flying.len(), Ordering::Release);
+    drop(guard);
+    if landed > 0 {
+        ADAPTIVE_LANDED.fetch_add(landed, Ordering::Relaxed);
+        if us_sum > 0 {
+            ADAPTIVE_LAND_US.fetch_add(us_sum, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Submissions up to `last` have landed: the frames and presents among them.
 fn presents_landed(last: u64) {
     drain_landed_frames_from(&LANDED_FRAMES, &LANDED_FRAMES_FRONT_SUB, &LAST_LANDED_FRAME, last);
-    if last < PRESENTS_FRONT_SUB.load(Ordering::Acquire) {
+    if last < PRESENTS_FRONT_SUB.load(Ordering::SeqCst) {
         return;
     }
-    let mut p = presents_ahead();
-    let Some(p) = p.as_mut() else { return };
-    while let Some(&(flown, _frame, since)) = p.flying.front() {
-        if flown > last {
-            break;
-        }
-        p.flying.pop_front();
-        let us = since.elapsed().as_micros() as u64;
-        p.land = (p.land.0 + 1, p.land.1 + us, p.land.2.max(us));
-        ADAPTIVE_LANDED.fetch_add(1, Ordering::Relaxed);
-        ADAPTIVE_LAND_US.fetch_add(us, Ordering::Relaxed);
-    }
-    PRESENTS_FRONT_SUB.store(p.flying.front().map_or(u64::MAX, |e| e.0), Ordering::Release);
+    let now = std::time::Instant::now();
+    let mut guard = presents_ahead();
+    let Some(p) = guard.as_mut() else { return };
+    let (landed, us_sum) = p.drain_landed(last, now);
+    PRESENTS_FRONT_SUB.store(p.front_sub(), Ordering::SeqCst);
     PRESENTS_FLYING.store(p.flying.len(), Ordering::Release);
+    drop(guard);
+    if landed > 0 {
+        ADAPTIVE_LANDED.fetch_add(landed, Ordering::Relaxed);
+        if us_sum > 0 {
+            ADAPTIVE_LAND_US.fetch_add(us_sum, Ordering::Relaxed);
+        }
+    }
 }
 
 /// For the frame-rate line: [`PresentsAhead`].
@@ -39907,7 +39972,190 @@ fn drain_flips(swap_chain: &IDXGISwapChain3, vblanks: u32) {
     }
 }
 
+/// DirectComposition visual overlay used strictly as a last-resort fallback when
+/// `CreateSwapChainForHwnd` fails because another process (e.g. an overlay) still
+/// holds the window's prior swap-chain buffers (`09-darner 4c868110`).
+/// Loaded dynamically from `System32\dcomp.dll` so normal HWND presentation never
+/// loads `dcomp.dll` or incurs `Composed: Flip`.
+struct DCompOverlay {
+    // Field drop order matters: detach root visual on Drop, then release visual, target, device.
+    _visual: windows::core::IUnknown,
+    target: windows::core::IUnknown,
+    device: windows::core::IUnknown,
+}
+
+// SAFETY: DirectComposition objects are free-threaded; access is serialized by `Host::presenter`.
+unsafe impl Send for DCompOverlay {}
+
+const IID_IDCOMPOSITION_DESKTOP_DEVICE: windows::core::GUID =
+    windows::core::GUID::from_u128(0x5f4633fe_1e08_4cb8_8c75_ce24333f5602);
+// Verified against Windows SDK 10.0.26100.0 `dcomp.h` & `windows-0.62.2` DirectComposition vtables:
+// IDCompositionDevice2 (inherits IUnknown[0..=2]): Commit=3, CreateVisual=6;
+// IDCompositionDesktopDevice (inherits IDCompositionDevice2[3..=23]): CreateTargetForHwnd=24;
+// IDCompositionTarget: SetRoot=3; IDCompositionVisual: SetContent=15.
+const DCOMP_DEVICE_COMMIT_SLOT: usize = 3;
+const DCOMP_DEVICE_CREATE_VISUAL_SLOT: usize = 6;
+const DCOMP_DESKTOP_CREATE_TARGET_FOR_HWND_SLOT: usize = 24;
+const DCOMP_TARGET_SET_ROOT_SLOT: usize = 3;
+const DCOMP_VISUAL_SET_CONTENT_SLOT: usize = 15;
+
+type DCompositionCreateDevice2Fn = unsafe extern "system" fn(
+    *mut std::ffi::c_void,
+    *const windows::core::GUID,
+    *mut *mut std::ffi::c_void,
+) -> windows::core::HRESULT;
+
+fn dcomp_create_device2_fn() -> Option<DCompositionCreateDevice2Fn> {
+    static FN: OnceLock<Option<DCompositionCreateDevice2Fn>> = OnceLock::new();
+    *FN.get_or_init(|| {
+        use windows::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
+        use windows::core::s;
+        // SAFETY: loads `dcomp.dll` strictly from System32 for the process lifetime and
+        // resolves `DCompositionCreateDevice2` matching its documented Win32 signature.
+        unsafe {
+            let lib = LoadLibraryExW(w!("dcomp.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+            let sym = GetProcAddress(lib, s!("DCompositionCreateDevice2"))?;
+            Some(std::mem::transmute::<_, DCompositionCreateDevice2Fn>(sym))
+        }
+    })
+}
+
+#[inline]
+unsafe fn com_vtbl_slot(obj: &windows::core::IUnknown, slot: usize) -> usize {
+    // SAFETY: valid COM interface pointer whose first field points to its vtable.
+    unsafe {
+        let vtbl = *(obj.as_raw() as *const *const usize);
+        *vtbl.add(slot)
+    }
+}
+
+impl DCompOverlay {
+    fn attach(hwnd: HWND, swap_chain: &IDXGISwapChain3) -> windows::core::Result<Self> {
+        let create = dcomp_create_device2_fn().ok_or_else(windows::core::Error::empty)?;
+        let mut dev_raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: passing null rendering device creates a composition-only desktop device.
+        unsafe { create(std::ptr::null_mut(), &IID_IDCOMPOSITION_DESKTOP_DEVICE, &mut dev_raw) }.ok()?;
+        let device = std::ptr::NonNull::new(dev_raw)
+            .map(|p| unsafe { windows::core::IUnknown::from_raw(p) })
+            .ok_or_else(windows::core::Error::empty)?;
+        // SAFETY: vtable indices verified above; `hwnd` belongs to this process.
+        unsafe {
+            let create_target: unsafe extern "system" fn(
+                *mut std::ffi::c_void,
+                HWND,
+                windows::core::BOOL,
+                *mut *mut std::ffi::c_void,
+            ) -> windows::core::HRESULT =
+                std::mem::transmute(com_vtbl_slot(&device, DCOMP_DESKTOP_CREATE_TARGET_FOR_HWND_SLOT));
+            let mut target_raw: *mut std::ffi::c_void = std::ptr::null_mut();
+            create_target(device.as_raw(), hwnd, windows::core::BOOL(1), &mut target_raw).ok()?;
+            let target = std::ptr::NonNull::new(target_raw)
+                .map(|p| windows::core::IUnknown::from_raw(p))
+                .ok_or_else(windows::core::Error::empty)?;
+
+            let create_visual: unsafe extern "system" fn(
+                *mut std::ffi::c_void,
+                *mut *mut std::ffi::c_void,
+            ) -> windows::core::HRESULT =
+                std::mem::transmute(com_vtbl_slot(&device, DCOMP_DEVICE_CREATE_VISUAL_SLOT));
+            let mut visual_raw: *mut std::ffi::c_void = std::ptr::null_mut();
+            create_visual(device.as_raw(), &mut visual_raw).ok()?;
+            let visual = std::ptr::NonNull::new(visual_raw)
+                .map(|p| windows::core::IUnknown::from_raw(p))
+                .ok_or_else(windows::core::Error::empty)?;
+
+            let set_content: unsafe extern "system" fn(
+                *mut std::ffi::c_void,
+                *mut std::ffi::c_void,
+            ) -> windows::core::HRESULT =
+                std::mem::transmute(com_vtbl_slot(&visual, DCOMP_VISUAL_SET_CONTENT_SLOT));
+            set_content(visual.as_raw(), swap_chain.as_raw()).ok()?;
+
+            let set_root: unsafe extern "system" fn(
+                *mut std::ffi::c_void,
+                *mut std::ffi::c_void,
+            ) -> windows::core::HRESULT =
+                std::mem::transmute(com_vtbl_slot(&target, DCOMP_TARGET_SET_ROOT_SLOT));
+            set_root(target.as_raw(), visual.as_raw()).ok()?;
+
+            let commit: unsafe extern "system" fn(*mut std::ffi::c_void) -> windows::core::HRESULT =
+                std::mem::transmute(com_vtbl_slot(&device, DCOMP_DEVICE_COMMIT_SLOT));
+            commit(device.as_raw()).ok()?;
+
+            Ok(Self {
+                _visual: visual,
+                target,
+                device,
+            })
+        }
+    }
+}
+
+impl Drop for DCompOverlay {
+    fn drop(&mut self) {
+        // SAFETY: detaches the composition visual before `Presenter`'s `swap_chain` drops.
+        unsafe {
+            let set_root: unsafe extern "system" fn(
+                *mut std::ffi::c_void,
+                *mut std::ffi::c_void,
+            ) -> windows::core::HRESULT =
+                std::mem::transmute(com_vtbl_slot(&self.target, DCOMP_TARGET_SET_ROOT_SLOT));
+            let commit: unsafe extern "system" fn(*mut std::ffi::c_void) -> windows::core::HRESULT =
+                std::mem::transmute(com_vtbl_slot(&self.device, DCOMP_DEVICE_COMMIT_SLOT));
+            if let Err(e) = set_root(self.target.as_raw(), std::ptr::null_mut())
+                .ok()
+                .and_then(|()| commit(self.device.as_raw()).ok())
+            {
+                tracing::warn!(error = %e, "swap chain: DirectComposition detach failed");
+            }
+        }
+    }
+}
+
+fn create_dcomp_swap_chain(
+    factory: &IDXGIFactory2,
+    queue: &ID3D12CommandQueue,
+    hwnd: HWND,
+    desc: &DXGI_SWAP_CHAIN_DESC1,
+    hwnd_err: windows::core::Error,
+) -> windows::core::Result<(IDXGISwapChain3, DCompOverlay)> {
+    let mut dcomp_desc = *desc;
+    // Composition swap chains forbid ALLOW_TEARING and FRAME_LATENCY_WAITABLE_OBJECT here;
+    // ALPHA_MODE_IGNORE prevents uninitialized/zero alpha from turning transparent against DWM.
+    dcomp_desc.Flags = swap_chain_flags(false, false).0 as u32;
+    dcomp_desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    let queue_unk: windows::core::IUnknown = queue.cast()?;
+    // SAFETY: plain composition swap-chain creation only after `CreateSwapChainForHwnd` failed.
+    let swap_chain = unsafe { factory.CreateSwapChainForComposition(&queue_unk, &dcomp_desc, None) }
+        .and_then(|s| s.cast::<IDXGISwapChain3>())
+        .map_err(|e| {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(hwnd_error = %hwnd_err, dcomp_error = %e, "swap chain: DirectComposition fallback creation failed");
+            });
+            hwnd_err.clone()
+        })?;
+    let overlay = DCompOverlay::attach(hwnd, &swap_chain).map_err(|e| {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(hwnd_error = %hwnd_err, dcomp_error = %e, "swap chain: DirectComposition attach failed");
+        });
+        hwnd_err.clone()
+    })?;
+    tracing::warn!(
+        hwnd_error = %hwnd_err,
+        width = desc.Width,
+        height = desc.Height,
+        "swap chain: HWND buffers held externally; using DirectComposition fallback (09-darner 4c868110)"
+    );
+    Ok((swap_chain, overlay))
+}
+
 struct Presenter {
+    // Declared before `swap_chain` so `DCompOverlay::drop` detaches the visual first.
+    dcomp: Option<DCompOverlay>,
     swap_chain: IDXGISwapChain3,
     width: u32,
     height: u32,
@@ -40389,7 +40637,7 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
                 frame_thread();
                 let _mmcss = boost_mmcss_games();
                 loop {
-                    let mut job = {
+                    let job = {
                         let mut s = lane.state.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if let Some(job) = s.jobs.pop_front() {
@@ -40405,6 +40653,18 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
                             s = lane.has_work.wait(s).unwrap_or_else(|e| e.into_inner());
                         }
                     };
+                    let PresentFlipJob {
+                        swap_chain,
+                        hwnd,
+                        tearing,
+                        frame,
+                        flown,
+                        air,
+                        present_t0,
+                        mut reflex,
+                        on_present,
+                        mark_tracy,
+                    } = job;
                         let (result, call_elapsed, held_vblanks) = {
                             let _zone = larp_tracy::zone!("swap chain Present (larp-present)");
                             crate::watchdog::mark(crate::watchdog::PRESENT, crate::watchdog::PRESENT_EXEC);
@@ -40419,15 +40679,15 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
                                 crate::frame::cadence_engine::pre_present_gate();
                                 let _screen = crate::dlssfg::screen();
                                 let _qlock = lock_graphics_queue();
-                                leave_dxgi_fullscreen(&job.swap_chain);
-                                let (base_sync, flags) = present_args_for(job.tearing);
-                                let held = present_vblanks(job.hwnd, base_sync, flags, false);
+                                leave_dxgi_fullscreen(&swap_chain);
+                                let (base_sync, flags) = present_args_for(tearing);
+                                let held = present_vblanks(hwnd, base_sync, flags, false);
                                 let interval = vblanks::effective_sync(base_sync, held);
                                 larp_core::flight::note_present_call();
                                 // SAFETY: live swap chain, `execute_present_copy` already submitted on `GRAPHICS`.
                                 let hr = crate::pipeline::make::warm_pipeline_present(|| {
-                                    crate::reflex::present(job.reflex.as_mut(), || unsafe {
-                                        job.swap_chain.Present(interval, flags)
+                                    crate::reflex::present(reflex.as_mut(), || unsafe {
+                                        swap_chain.Present(interval, flags)
                                     })
                                 });
                                 (hr, held)
@@ -40435,7 +40695,7 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
                             (result, called.elapsed(), held)
                         };
                         if held_vblanks > 1 && result.is_ok() {
-                            drain_flips(&job.swap_chain, held_vblanks);
+                            drain_flips(&swap_chain, held_vblanks);
                         }
                     // Unblock `drain_present_flip()` IMMEDIATELY after `Present()` returns,
                     // before running `meter_frame`, `pacing::sample`, `reflex`, or `on_present`!
@@ -40449,34 +40709,37 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
                     }
                     presented(result);
                     if !crate::draw::is_null_exec() {
-                        crate::overlay::perf::sample_dxgi_flip(&job.swap_chain);
+                        crate::overlay::perf::sample_dxgi_flip(&swap_chain);
                         crate::overlay::perf::record_present_queue_ms(call_elapsed.as_secs_f32() * 1000.0);
                     }
-                    crate::pacing::sample(&job.swap_chain);
+                    crate::pacing::sample(&swap_chain);
+                    // Drop the cloned swap-chain COM ref BEFORE `all_drained.notify_all()` so
+                    // `ResizeBuffers` / FG toggle-off never races a lingering ref (`132-hustler-amd 9149d42`).
+                    drop(swap_chain);
                     crate::watchdog::mark(crate::watchdog::PRESENT, crate::watchdog::IDLE);
-                    crate::watchdog::presented(job.frame);
+                    crate::watchdog::presented(frame);
                     record_flight_present_end(false, false, false, false);
                     crate::hitch::record_extra(
                         crate::hitch::Extra::PresentCall,
                         call_elapsed.as_micros() as u64,
-                        job.frame,
+                        frame,
                     );
-                    if job.flown != 0 {
-                        present_ahead(job.flown, job.air, call_elapsed);
+                    if flown != 0 {
+                        present_ahead(flown, air, call_elapsed);
                     }
-                    if let Some(t0) = job.present_t0 {
+                    if let Some(t0) = present_t0 {
                         crate::hitch::record_extra(
                             crate::hitch::Extra::PresentTotal,
                             t0.elapsed().as_micros() as u64,
-                            job.frame,
+                            frame,
                         );
                     }
-                    meter_frame(HWND(job.hwnd as *mut _));
-                    drop(job.reflex);
-                    if let Some(hook) = job.on_present {
+                    meter_frame(HWND(hwnd as *mut _));
+                    drop(reflex);
+                    if let Some(hook) = on_present {
                         hook();
                     }
-                    if job.mark_tracy {
+                    if mark_tracy {
                         larp_tracy::frame_mark();
                     }
                     {
@@ -41605,7 +41868,8 @@ impl Host {
                 .as_ref()
                 .is_some_and(|p| p.tearing && xefg_policy_active && !xess_allow_tear);
         if check_policy && let Some(p) = presenter.as_ref() {
-            let policy_allow = allow_tearing_with_xess(p.allow_tearing, xefg_policy_active, xess_allow_tear);
+            // Do not request tearing while on DirectComposition fallback so we avoid a 64-frame recreate loop.
+            let policy_allow = allow_tearing_with_xess(p.allow_tearing && p.dcomp.is_none(), xefg_policy_active, xess_allow_tear);
             let policy = SwapChainPolicy::new((width, height), monitor_pixel_size(p.hwnd), policy_allow);
             match policy.resize_action(p.tearing, buffers_changed) {
                 ResizeAction::Recreate => {
@@ -42651,6 +42915,12 @@ impl Host {
                 }
                 self.pacer_gpu_timer.harvest(&self.fences[crate::queues::GRAPHICS]);
                 crate::reflex::present_pacer::note_submit(0);
+                // If the GPU already completed this frame before `note_submit(0)` (e.g. sync
+                // submit or FG CPU delay), retire it now so `inflight_count` stays balanced (`09-darner d440164d`).
+                let fin_now = finished();
+                if frame_cur > 0 && landed_sub <= fin_now {
+                    crate::reflex::present_pacer::note_gpu_complete_from_fence(fin_now, frame_cur);
+                }
             }
             crate::barriers::graph::reset_cross_list_state();
             if let Some(t0) = copy_t0 {
@@ -42986,6 +43256,7 @@ impl Host {
                 }
             };
             let mut is_waitable = false;
+            let mut dcomp: Option<DCompOverlay> = None;
             let swap_chain = match proxied {
                 Some(Ok(swap_chain)) => {
                     made(true, None);
@@ -42993,9 +43264,18 @@ impl Host {
                 }
                 Some(Err(e)) => {
                     made(false, Some(&e));
-                    factory
-                        .CreateSwapChainForHwnd(&fallback_q, hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?
+                    match factory
+                        .CreateSwapChainForHwnd(&fallback_q, hwnd, &desc, None, None)
+                        .and_then(|s| s.cast::<IDXGISwapChain3>())
+                    {
+                        Ok(sc) => sc,
+                        Err(why) => {
+                            let (sc, over) = create_dcomp_swap_chain(&factory, &fallback_q, hwnd, &desc, why)?;
+                            policy.tearing = false;
+                            dcomp = Some(over);
+                            sc
+                        }
+                    }
                 }
                 None => {
                     let xefg_policy = SwapChainPolicy::new(
@@ -43031,13 +43311,26 @@ impl Host {
                             .and_then(|s| s.cast::<IDXGISwapChain3>())
                         {
                             Ok(sc) => sc,
-                            Err(_) if is_waitable => {
-                                is_waitable = false;
-                                factory
-                                    .CreateSwapChainForHwnd(&fallback_q, hwnd, &desc, None, None)?
-                                    .cast::<IDXGISwapChain3>()?
+                            Err(first_err) => {
+                                let retry = if is_waitable {
+                                    is_waitable = false;
+                                    factory
+                                        .CreateSwapChainForHwnd(&fallback_q, hwnd, &desc, None, None)
+                                        .and_then(|s| s.cast::<IDXGISwapChain3>())
+                                } else {
+                                    Err(first_err)
+                                };
+                                match retry {
+                                    Ok(sc) => sc,
+                                    Err(why) => {
+                                        let (sc, over) =
+                                            create_dcomp_swap_chain(&factory, &fallback_q, hwnd, &desc, why)?;
+                                        policy.tearing = false;
+                                        dcomp = Some(over);
+                                        sc
+                                    }
+                                }
                             }
-                            Err(e) => return Err(e),
                         }
                     }
                 }
@@ -43140,11 +43433,13 @@ impl Host {
                 allow_tearing,
                 oversized = policy.oversized,
                 waitable = is_waitable,
+                dcomp = dcomp.is_some(),
                 fallback,
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
+                dcomp,
                 swap_chain,
                 width,
                 height,
@@ -43645,7 +43940,7 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 /// Must run strictly after `prepare_swap_chain_recreate()` has drained all
 /// in-flight presents and GPU work referencing the swap chain.
 fn release_old_swap_chain_buffers(p: &Presenter) {
-    if p.width == 0 || p.height == 0 || !window_alive(p.hwnd) {
+    if p.dcomp.is_some() || p.width == 0 || p.height == 0 || !window_alive(p.hwnd) {
         return;
     }
     // SAFETY: all our back-buffer refs and in-flight presents are drained;
@@ -47834,5 +48129,46 @@ mod mips_encode_dispatch_tests {
         );
         assert!(mirrored2.is_empty());
         assert_eq!(remade2, vec![0xabc]);
+    }
+}
+
+#[cfg(test)]
+mod presents_ahead_tests {
+    use super::PresentsAhead;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn already_finished_present_lands_immediately_without_staying_in_flight() {
+        let mut p = PresentsAhead::default();
+        let t0 = Instant::now();
+        let (landed, us_sum) = p.record_sent(10, 42, 0, Duration::from_micros(250), 10, t0);
+        assert_eq!((landed, us_sum), (1, 0));
+        assert!(p.flying.is_empty());
+        assert_eq!(p.front_sub(), u64::MAX);
+        assert_eq!(p.presents, 1);
+        assert_eq!(p.land, (1, 0, 0));
+    }
+
+    #[test]
+    fn queued_presents_drain_in_submission_order_and_handle_out_of_order_insert() {
+        let mut p = PresentsAhead::default();
+        let t0 = Instant::now();
+        assert_eq!(p.record_sent(20, 2, 1, Duration::from_micros(100), 10, t0), (0, 0));
+        assert_eq!(p.record_sent(15, 1, 0, Duration::from_micros(80), 10, t0), (0, 0));
+        assert_eq!(p.front_sub(), 15);
+        assert_eq!(p.flying.len(), 2);
+
+        let t1 = t0 + Duration::from_micros(500);
+        let (landed1, us1) = p.drain_landed(15, t1);
+        assert_eq!(landed1, 1);
+        assert!(us1 >= 400);
+        assert_eq!(p.front_sub(), 20);
+        assert_eq!(p.flying.len(), 1);
+
+        let (landed2, _) = p.record_sent(20, 3, 0, Duration::from_micros(50), 25, t1);
+        assert_eq!(landed2, 2);
+        assert!(p.flying.is_empty());
+        assert_eq!(p.front_sub(), u64::MAX);
+        assert_eq!(p.land.0, 3);
     }
 }
