@@ -438,18 +438,10 @@ fn blob_verify_on_read() -> bool {
 }
 
 /// Wave E.2 (Wall V2-24): append-only sharded mmap-backed `ID3D12PipelineLibrary1`
-/// vault (`LARP_PIPELINE_LIBRARY=0` disables; native Windows only).
+/// vault (native Windows only).
+#[inline]
 fn pipeline_library_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        if cfg!(test) || crate::host::on_wine() {
-            return false;
-        }
-        !matches!(
-            std::env::var("LARP_PIPELINE_LIBRARY").ok().as_deref().map(str::trim),
-            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
-        )
-    })
+    !cfg!(test) && !crate::host::on_wine()
 }
 
 const LIB_DIR_NAME: &str = "lib";
@@ -973,7 +965,7 @@ impl LibShardVault {
                 pipelines = total_keys,
                 mb = format_args!("{:.1}", total_bytes as f64 / (1024.0 * 1024.0)),
                 stale_removed,
-                "pipeline library: indexed sharded ID3D12PipelineLibrary1 vault (lazy-mapped on hit; LARP_PIPELINE_LIBRARY)"
+                "pipeline library: indexed sharded ID3D12PipelineLibrary1 vault (lazy-mapped on hit)"
             );
         }
 
@@ -1676,17 +1668,9 @@ fn align8(n: u64) -> u64 {
     (n + 7) & !7
 }
 
+#[inline]
 fn blobs_pack_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        if cfg!(test) {
-            return false;
-        }
-        !matches!(
-            std::env::var("LARP_BLOB_PACK").ok().as_deref().map(str::trim),
-            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
-        )
-    })
+    !cfg!(test)
 }
 
 impl PackVault {
@@ -3053,22 +3037,7 @@ pub(super) fn spawn_premap_manifest_shards(active_pipe_keys: std::collections::H
         });
 }
 
-/// `LARP_PIPELINE_BLOBS=0` disables disk pipeline blob reads/writes for
-/// driver-cache triage (`03-gimzzy`, GPL-3.0). Enabled by default.
-fn blobs_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_PIPELINE_BLOBS").ok().as_deref().map(str::trim),
-            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
-        )
-    })
-}
-
 fn store() -> Option<&'static Store> {
-    if !blobs_enabled() {
-        return None;
-    }
     static STORE: OnceLock<Store> = OnceLock::new();
     let dir = DIR.get()?;
     let native = if crate::host::on_wine() { None } else { Some(WINDOWS_IDENTITY.get()?) };
