@@ -161,6 +161,8 @@ pub fn run(
         &pipelines_dir,
         OWN_EXE.get().map(std::path::PathBuf::as_path),
     );
+    // Default-ON 5 GiB safety cap on exe-owned AMD DxcCache `.parc` archives.
+    crate::dxccache::enforce_startup_cap(OWN_EXE.get().map(std::path::PathBuf::as_path));
     // GH #13: keep `dred-next-start` under the Safe-Mode-invariant `cache\pipelines`
     // root so a TDR arm from Safe Mode (`cache\safe-pipelines`) still activates on
     // the next normal launch (and vice versa).

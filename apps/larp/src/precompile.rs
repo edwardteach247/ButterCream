@@ -139,7 +139,9 @@ pub(crate) fn maybe_purge_amd_dxc_cache_with_threshold(
     let mut total_bytes = 0u64;
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !amd_cache_file_owned_by_exe(&name, exe_stem) {
+        if !crate::dxccache::matches_exe_parc(&name, &exe_name)
+            && !amd_cache_file_owned_by_exe(&name, exe_stem)
+        {
             continue;
         }
         let path = entry.path();
@@ -147,6 +149,9 @@ pub(crate) fn maybe_purge_amd_dxc_cache_with_threshold(
             continue;
         };
         let is_dir = meta.is_dir();
+        if !is_dir && crate::dxccache::is_file_locked(&path) {
+            continue;
+        }
         let size = if is_dir {
             dir_size_bytes(&path)
         } else {
@@ -220,7 +225,7 @@ fn primary_gpu_is_amd() -> bool {
 }
 
 #[cfg(windows)]
-fn other_game_instance_open(exe: Option<&Path>) -> bool {
+pub(crate) fn other_game_instance_open(exe: Option<&Path>) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
@@ -286,7 +291,7 @@ fn other_game_instance_open(exe: Option<&Path>) -> bool {
 }
 
 #[cfg(not(windows))]
-fn other_game_instance_open(_exe: Option<&Path>) -> bool {
+pub(crate) fn other_game_instance_open(_exe: Option<&Path>) -> bool {
     false
 }
 

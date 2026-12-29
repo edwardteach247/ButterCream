@@ -41,6 +41,7 @@ mod copyback;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod cpu_guard;
 mod display_awake;
+mod dxccache;
 mod effects;
 mod hair;
 mod heap_events;

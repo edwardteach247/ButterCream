@@ -146,7 +146,7 @@ pub use larp_gpu::set_present_size;
 pub use larp_gpu::wcheap;
 pub use larp_gpu::{
     NvHeapTarget, note_nv_shader_heap, pipeline_lock_digest, pipeline_sources_digest,
-    shader_cache_format_version,
+    primary_adapter_is_amd, shader_cache_format_version,
 };
 
 /// Runs `f` while holding the game-save writer lock so bug bundles read a consistent snapshot.
