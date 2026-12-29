@@ -1,12 +1,11 @@
 //! The pipeline catalogs' bytes: a read-only memory mapping of the file's
-//! length at open, or a private copy where that is not wanted or not
-//! possible (`LARP_CATALOG_MMAP=0`, a system without file mappings).
+//! length at open, or a private copy where that is not possible (a system
+//! without file mappings or when mapping fails).
 //! Ported from `larpcity/larp` `#1945`.
 
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
-use std::sync::OnceLock;
 
 /// File bytes, mapped or copied, with the valid length worked out at open.
 pub(crate) struct Catalog {
@@ -23,11 +22,11 @@ enum Source {
 }
 
 impl Catalog {
-    /// The file at `path` as a read-only mapping (a private copy when
-    /// `LARP_CATALOG_MMAP=0` or the mapping fails), cut at `valid_len`.
+    /// The file at `path` as a read-only mapping (a private copy when the
+    /// mapping fails), cut at `valid_len`.
     /// A missing file is an empty catalog.
     pub(crate) fn open(path: &Path, valid_len: impl Fn(&[u8]) -> u64) -> io::Result<Self> {
-        Self::open_with(path, mmap_enabled(), valid_len)
+        Self::open_with(path, true, valid_len)
     }
 
     pub(crate) fn open_with(
@@ -181,35 +180,5 @@ impl Drop for Mapped {
             UnmapViewOfFile(self.view);
             CloseHandle(self.mapping);
         }
-    }
-}
-
-fn mmap_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| parse_mmap(std::env::var("LARP_CATALOG_MMAP").ok().as_deref()))
-}
-
-fn parse_mmap(value: Option<&str>) -> bool {
-    !value.is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn catalog_mmap_switch_defaults_on_and_reads_the_usual_off_values() {
-        assert!(parse_mmap(None));
-        assert!(parse_mmap(Some("1")));
-        assert!(parse_mmap(Some("on")));
-        assert!(!parse_mmap(Some("0")));
-        assert!(!parse_mmap(Some(" off ")));
-        assert!(!parse_mmap(Some("false")));
-        assert!(!parse_mmap(Some("NO")));
     }
 }
