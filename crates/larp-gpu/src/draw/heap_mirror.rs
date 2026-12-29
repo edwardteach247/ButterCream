@@ -184,7 +184,7 @@ pub(super) fn mirror_heap_slot(
         return SlotMirror::Replace { picked: None, retry: false };
     };
     let installed = host.pick_buffer_slot_no_view(index, handle);
-    record_pick_path(installed.path);
+    record_pick_path(installed.path, installed.remake_was_zero);
     if installed.held {
         return SlotMirror::KeepHeld;
     }
@@ -225,6 +225,7 @@ pub(super) fn process_heap_mirror_chunks(job: &HeapMirrorJob) {
             unsafe { *job.out_ptr.add(k) = picked };
         }
     }
+    flush_pick_path_tls();
 }
 
 /// Reclaims any unclaimed dispatch tickets after all chunks are exhausted, then
@@ -548,29 +549,36 @@ static HEAP_CATCHUP_NONE: AtomicU64 = AtomicU64::new(0);
 static HEAP_CATCHUP_COPY: AtomicU64 = AtomicU64::new(0);
 static HEAP_CATCHUP_UNCHANGED: AtomicU64 = AtomicU64::new(0);
 static HEAP_CATCHUP_PICK_PATHS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static HEAP_CATCHUP_REMAKE_ZERO: AtomicU64 = AtomicU64::new(0);
 static HEAP_WAIT_LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
 thread_local! {
-    static PICK_PATH_TLS: std::cell::Cell<[u64; 8]> = const { std::cell::Cell::new([0; 8]) };
+    static PICK_PATH_TLS: std::cell::Cell<([u64; 8], u64)> = const { std::cell::Cell::new(([0; 8], 0)) };
 }
 
 #[inline]
-fn record_pick_path(path: crate::descriptor::host::PickPath) {
+fn record_pick_path(path: crate::descriptor::host::PickPath, remake_was_zero: bool) {
     let idx = (path as usize).min(7);
     let _ = PICK_PATH_TLS.try_with(|c| {
-        let mut counts = c.get();
+        let (mut counts, mut rz) = c.get();
         counts[idx] += 1;
-        c.set(counts);
+        if path == crate::descriptor::host::PickPath::DiffRemake && remake_was_zero {
+            rz += 1;
+        }
+        c.set((counts, rz));
     });
 }
 
 #[inline]
 fn flush_pick_path_tls() {
     let _ = PICK_PATH_TLS.try_with(|c| {
-        let counts = c.replace([0; 8]);
+        let (counts, rz) = c.replace(([0; 8], 0));
         for (dst, n) in HEAP_CATCHUP_PICK_PATHS.iter().zip(counts) {
             if n != 0 {
                 dst.fetch_add(n, Ordering::Relaxed);
             }
+        }
+        if rz != 0 {
+            HEAP_CATCHUP_REMAKE_ZERO.fetch_add(rz, Ordering::Relaxed);
         }
     });
 }
@@ -619,6 +627,7 @@ fn maybe_log_heap_wait_stats(now: std::time::Instant) {
         p_keep = HEAP_CATCHUP_PICK_PATHS[4].load(Ordering::Relaxed),
         p_repl = HEAP_CATCHUP_PICK_PATHS[5].load(Ordering::Relaxed),
         p_remake = HEAP_CATCHUP_PICK_PATHS[6].load(Ordering::Relaxed),
+        p_remake_zero = HEAP_CATCHUP_REMAKE_ZERO.load(Ordering::Relaxed),
         p_held = HEAP_CATCHUP_PICK_PATHS[7].load(Ordering::Relaxed),
         "heap_wait: submit-side async heap pass breakdown"
     );
@@ -991,7 +1000,15 @@ fn heap_catch_up_for_submit(
         let mut kept = larp_tracy::lock_mutex(&HEAP_PICKS, larp_tracy::location!("lock wait: HEAP_PICKS"));
         if let Some(picks) = kept.as_mut().and_then(|m| m.get_mut(&(std::ptr::from_ref(host) as usize))) {
             debug_assert!(!known_initialized || picks.passes > 0);
-            for (&index, outcome) in slots.iter().zip(results.drain(..)) {
+            let prime = slots.len().min(4);
+            for &next_idx in &slots[..prime] {
+                picks.prefetch_slot(next_idx);
+            }
+            let mut last_only_held_ptr: usize = 0;
+            for (pos, (&index, outcome)) in slots.iter().zip(results.drain(..)).enumerate() {
+                if let Some(&next_idx) = slots.get(pos + 4) {
+                    picks.prefetch_slot(next_idx);
+                }
                 let SlotMirror::Replace { picked: now, retry } = outcome else {
                     n_held += 1;
                     continue;
@@ -1003,12 +1020,16 @@ fn heap_catch_up_for_submit(
                     n_none += 1;
                 } else if let Some((shadow, from, to)) = now.as_ref().and_then(|p| p.copy.as_ref()) {
                     n_copy += 1;
-                    if shadow.only_held() {
-                        if seen_only_held.insert(std::sync::Arc::as_ptr(shadow) as usize) {
+                    let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+                    if ptr != last_only_held_ptr {
+                        if shadow.only_held() {
+                            last_only_held_ptr = ptr;
+                            if seen_only_held.insert(ptr) {
+                                asks.push((shadow.clone(), *from, *to));
+                            }
+                        } else {
                             asks.push((shadow.clone(), *from, *to));
                         }
-                    } else {
-                        asks.push((shadow.clone(), *from, *to));
                     }
                 }
                 if picks.replace(index, now) {
@@ -1807,20 +1828,6 @@ pub fn set_defer_heap_pass(defer: bool) {
     DEFER_HEAP_PASS.with(|d| d.set(defer));
 }
 
-#[inline]
-pub(super) fn picked_eq(a: &Picked, b: &Picked) -> bool {
-    a.window == b.window
-        && a.entry == b.entry
-        && a.watch == b.watch
-        && match (&a.copy, &b.copy) {
-            (None, None) => true,
-            (Some((sa, fa, ta)), Some((sb, fb, tb))) => {
-                fa == fb && ta == tb && std::sync::Arc::ptr_eq(sa, sb)
-            }
-            _ => false,
-        }
-}
-
 /// Flat sorted `Vec<(u64, u32)>` threshold before promoting [`SpanEnds::Small`]
 /// to dual `BTreeMap`s (`Multi`): keeps almost all multi-view shadow buffers in
 /// contiguous L1-friendly memory instead of allocating `BTreeMap` nodes per slot.
@@ -2130,6 +2137,25 @@ impl Picks {
         &mut slice[idx & PICKS_PAGE_MASK]
     }
 
+    #[inline(always)]
+    pub(super) fn prefetch_slot(&self, slot: u32) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let idx = slot as usize;
+            if let Some(Some(page)) = self.slots.get(idx >> PICKS_PAGE_BITS) {
+                // SAFETY: `_mm_prefetch` is a non-faulting hint; `idx & PICKS_PAGE_MASK < PICKS_PAGE`.
+                unsafe {
+                    std::arch::x86_64::_mm_prefetch(
+                        page.as_ptr().add(idx & PICKS_PAGE_MASK).cast::<i8>(),
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = slot;
+    }
+
     #[inline]
     pub(super) fn invalidate_spans_cache(&mut self) {
         self.spans_dirty = true;
@@ -2406,8 +2432,30 @@ impl Picks {
         }
         let action = match (self.slot_entry_mut(slot), next) {
             (None, None) => return true,
-            (Some(cell), Some(new)) if picked_eq(&cell.picked, &new) => return true,
             (Some(cell), Some(new)) => {
+                let (same_copy, same_shadow_range) = match (&cell.picked.copy, &new.copy) {
+                    (None, None) => (true, None),
+                    (Some((sa, fa, ta)), Some((sb, fb, tb))) if std::sync::Arc::ptr_eq(sa, sb) => {
+                        if fa == fb && ta == tb {
+                            (true, None)
+                        } else {
+                            // For `only_held()` shadows (`SpanEnds::CountOnly`), endpoint changes
+                            // do not change the span count or cached spans at all.
+                            (
+                                false,
+                                Some((!sa.only_held(), std::sync::Arc::as_ptr(sa) as usize, *fa, *ta, *fb, *tb)),
+                            )
+                        }
+                    }
+                    _ => (false, None),
+                };
+                if same_copy
+                    && cell.picked.window == new.window
+                    && cell.picked.entry == new.entry
+                    && cell.picked.watch == new.watch
+                {
+                    return true;
+                }
                 let was_entry_pos = cell.entry_pos;
                 let was_watch_pos = cell.watch_pos;
                 let was_window_pos = cell.window_pos;
@@ -2416,25 +2464,6 @@ impl Picks {
                 let cur_entry = cur.entry;
                 let cur_watch = cur.watch;
                 let cur_window = cur.window;
-                let same_copy = match (&was.copy, &cur.copy) {
-                    (None, None) => true,
-                    (Some((sa, fa, ta)), Some((sb, fb, tb))) => {
-                        fa == fb && ta == tb && std::sync::Arc::ptr_eq(sa, sb)
-                    }
-                    _ => false,
-                };
-                let same_shadow_range = if !same_copy {
-                    match (&was.copy, &cur.copy) {
-                        (Some((sa, fa, ta)), Some((sb, fb, tb))) if std::sync::Arc::ptr_eq(sa, sb) => {
-                            // For `only_held()` shadows (`SpanEnds::CountOnly`), endpoint changes
-                            // do not change the span count or cached spans at all.
-                            Some((!sa.only_held(), std::sync::Arc::as_ptr(sa) as usize, *fa, *ta, *fb, *tb))
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
                 let new_copy = if !same_copy && same_shadow_range.is_none() {
                     cur.copy.as_ref().map(|(s, f, t)| (s.clone(), *f, *t))
                 } else {
@@ -2488,21 +2517,58 @@ impl Picks {
                 }
                 let mut new_watch_pos = None;
                 if was.watch != cur_watch {
-                    // Fast path: when both old and new watches lie in the same single 4 MiB
-                    // bucket, update the bucket entry in place (avoids `swap_remove` and the
-                    // random DRAM miss chasing `moved_slot`).
-                    let updated_in_place = if let (Some((ob0, None)), Some((nb0, None))) =
-                        (small_watch_buckets(was.watch), small_watch_buckets(cur_watch))
-                        && ob0 == nb0
-                        && let Some(bucket) = self.by_watch_small.get_mut(&ob0)
-                        && let Some(entry) = bucket.get_mut(was_watch_pos[0] as usize)
-                    {
-                        debug_assert_eq!(entry.2, slot);
-                        entry.0 = cur_watch.0;
-                        entry.1 = cur_watch.1;
-                        true
-                    } else {
-                        false
+                    // Fast path: when old and new watches occupy the exact same 1 or 2
+                    // 4 MiB buckets, update bucket entries in place (avoids `swap_remove`
+                    // and the random DRAM miss chasing `moved_slot`).
+                    let updated_in_place = match (small_watch_buckets(was.watch), small_watch_buckets(cur_watch)) {
+                        (Some((ob0, None)), Some((nb0, None))) if ob0 == nb0 => {
+                            if let Some(bucket) = self.by_watch_small.get_mut(&ob0)
+                                && let Some(entry) = bucket.get_mut(was_watch_pos[0] as usize)
+                            {
+                                debug_assert_eq!(entry.2, slot);
+                                entry.0 = cur_watch.0;
+                                entry.1 = cur_watch.1;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        (Some((ob0, Some(ob1))), Some((nb0, Some(nb1))))
+                            if ob0 == nb0 && ob1 == nb1 && ob0 != ob1 =>
+                        {
+                            let ok0 = self
+                                .by_watch_small
+                                .get(&ob0)
+                                .and_then(|b| b.get(was_watch_pos[0] as usize))
+                                .is_some_and(|e| e.2 == slot);
+                            let ok1 = self
+                                .by_watch_small
+                                .get(&ob1)
+                                .and_then(|b| b.get(was_watch_pos[1] as usize))
+                                .is_some_and(|e| e.2 == slot);
+                            if ok0 && ok1 {
+                                if let Some(entry) = self
+                                    .by_watch_small
+                                    .get_mut(&ob0)
+                                    .and_then(|b| b.get_mut(was_watch_pos[0] as usize))
+                                {
+                                    entry.0 = cur_watch.0;
+                                    entry.1 = cur_watch.1;
+                                }
+                                if let Some(entry) = self
+                                    .by_watch_small
+                                    .get_mut(&ob1)
+                                    .and_then(|b| b.get_mut(was_watch_pos[1] as usize))
+                                {
+                                    entry.0 = cur_watch.0;
+                                    entry.1 = cur_watch.1;
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
                     };
                     if !updated_in_place {
                         self.remove_watch(slot, was.watch, was_watch_pos);
@@ -3174,5 +3240,35 @@ mod tests {
         assert!(!picks.replace(10, None));
         assert!(picks.by_watch_small.is_empty());
         assert!(picks.by_window_buckets.is_empty());
+    }
+
+    #[test]
+    fn picks_replace_updates_same_two_buckets_in_place() {
+        let mut picks = Picks::default();
+        let mk = |watch| Picked { copy: None, watch, window: false, entry: None };
+        let w_cross_a = (0x003F_F000, 0x0040_1000);
+        let w_cross_b = (0x003F_E000, 0x0040_2000);
+        let (b0, b1) = match small_watch_buckets(w_cross_a) {
+            Some((a, Some(b))) => (a, b),
+            other => panic!("expected 2-bucket watch, got {other:?}"),
+        };
+        assert_eq!(small_watch_buckets(w_cross_b), Some((b0, Some(b1))));
+
+        assert!(!picks.replace(42, Some(mk(w_cross_a))));
+        assert!(!picks.replace(43, Some(mk(w_cross_a))));
+        let pos42 = picks.slot_entry_mut(42).unwrap().watch_pos;
+        let pos43 = picks.slot_entry_mut(43).unwrap().watch_pos;
+
+        assert!(!picks.replace(42, Some(mk(w_cross_b))));
+        assert_eq!(picks.slot_entry_mut(42).unwrap().watch_pos, pos42);
+        assert_eq!(picks.slot_entry_mut(43).unwrap().watch_pos, pos43);
+        assert_eq!(picks.by_watch_small[&b0][pos42[0] as usize], (w_cross_b.0, w_cross_b.1, 42));
+        assert_eq!(picks.by_watch_small[&b1][pos42[1] as usize], (w_cross_b.0, w_cross_b.1, 42));
+        assert_eq!(picks.by_watch_small[&b0][pos43[0] as usize], (w_cross_a.0, w_cross_a.1, 43));
+        assert_eq!(picks.by_watch_small[&b1][pos43[1] as usize], (w_cross_a.0, w_cross_a.1, 43));
+
+        assert!(!picks.replace(42, None));
+        assert!(!picks.replace(43, None));
+        assert!(picks.by_watch_small.is_empty());
     }
 }

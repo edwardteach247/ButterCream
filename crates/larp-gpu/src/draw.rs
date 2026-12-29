@@ -8747,6 +8747,10 @@ impl State {
             // SAFETY: `Heap::host` `OnceLock` sits on the second cache line; `prefetcht0` never faults.
             unsafe { prefetch_t0(hp.add(64)) };
         }
+        let bind_idx = usize::from(compute);
+        if let Some(s0) = self.table_slots[bind_idx].first() {
+            prefetch_t0(s0 as *const SlotTable);
+        }
         // `V3-4.5`: Batch all nested `ShadowDir` EBR pins inside `bind_inner` into ONE `XCHG`,
         // acquired lazily only when a stage enters a path that can query `ShadowDir`.
         // The pass that gave a depth plane what shaders wrote to its twin
@@ -8773,9 +8777,12 @@ impl State {
             crate::rrraw::state::Token::STOCK
         };
         let (active_pso, active_first_bind) = p.bound_pso_and_guard(raw_token);
+        if let Some(s0) = p.stages.first() {
+            prefetch_t0(s0.translated());
+            prefetch_t0(&*s0.plan);
+        }
         let pso_raw = active_pso.as_raw() as usize;
         let root = p.root.as_raw() as usize;
-        let bind_idx = usize::from(compute);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them. Fast-exit when heaps, root signature, and PSO all match.
         {
@@ -8800,10 +8807,6 @@ impl State {
             }
         }
         let mut bound_lists: Option<Option<BoundLists<'_>>> = None;
-        if let Some(s0) = p.stages.first() {
-            prefetch_t0(s0.translated());
-            prefetch_t0(&*s0.plan);
-        }
         let bflags = bind_flags();
         let mut bctx = BindCtx::new((bflags & BIND_FLAG_PACKED_T252) != 0);
         let w4_stats = (bflags & BIND_FLAG_W4_STATS) != 0;
@@ -14533,6 +14536,37 @@ impl State {
         // Dropped strictly after the loop (before `self.put` / `cache.insert*`).
         let _table_guard = (opt_on && n_entries > 0 && ctx.staged_here)
             .then(crate::descriptor::stage::TableGuard::enter_hoisted);
+        #[cfg(not(feature = "diagnostics"))]
+        if prefetch_next_tls && n_entries > 0 {
+            // SAFETY: `0 < n_entries == built.entries.len()`.
+            let k0 = unsafe { (*entries_ptr) & tablefill::INDEX };
+            if req.reads.has_fast(reads_single, reads_bits0, k0) {
+                // SAFETY: `stage_ctx` is `Some` because `n_entries > 0`; `looked_reused`
+                // guarantees `built.records[0]` is initialized, else `all_in_heap` guarantees
+                // `req.table + k0 * 32` is readable in the thread-private transient table.
+                let (w0, w1, w3_lo) = if looked_reused {
+                    unsafe {
+                        let rp = std::ptr::addr_of!((*records_ptr).0).cast::<u64>();
+                        (rp.read(), rp.add(1).read(), rp.add(3).read() as u32)
+                    }
+                } else {
+                    let p0 = (req.table + u64::from(k0) * 32) as *const [u64; 4];
+                    let rec0 = unsafe { p0.read_unaligned() };
+                    prefetched_rec.write(rec0);
+                    (rec0[0], rec0[1], rec0[3] as u32)
+                };
+                let stage_ctx0 = unsafe { stage_ctx.unwrap_unchecked() };
+                let tls0 = if let Some((n0, q0, kept0)) = stage_ctx0.tls_peek_kept_for_raw(w0, w1, w3_lo) {
+                    self.seen.prefetch_slot(n0);
+                    crate::descriptor::stage::prefetch_kept(kept0);
+                    Some((q0, kept0))
+                } else {
+                    None
+                };
+                prefetched_idx = 0;
+                prefetched_tls = tls0;
+            }
+        }
         for i in 0..n_entries {
             if prefetch_req_table && i + 4 < n_entries {
                 // SAFETY: `i + 4 < n_entries == built.entries.len()`.
@@ -17134,7 +17168,7 @@ impl State {
         let (taken, deferred_tls, seen_target): (
             stage::Taken,
             Option<stage::DeferredTlsPut>,
-            Option<(usize, bool, u16, u16, u16, u16, u16)>,
+            Option<(usize, *mut SeenSlot, bool, u16, u16, u16, u16, u16)>,
         );
         if let Some((q, kept_ptr)) = pre_tls {
             let n = q.pre_n as usize;
@@ -17208,10 +17242,11 @@ impl State {
                     list_dynamic: false,
                 });
             }
+            let slot_ptr: *mut SeenSlot = slot;
             taken = stage::take_kept_hint_fast(kept_ptr, q.domain, stage_ctx);
             debug_assert_eq!(taken.index(), q.index);
             deferred_tls = None;
-            seen_target = Some((n, named, live_epoch, list_epoch, buf_epoch, tex_epoch, obj_epoch));
+            seen_target = Some((n, slot_ptr, named, live_epoch, list_epoch, buf_epoch, tex_epoch, obj_epoch));
         } else {
             // Path 2: inline `quick_lookup_ctx` + inline `finish_take_hint_fast` for
             // `Kept` / verified `TableEntry` / `PlacedEntry`; only the `None` miss
@@ -17248,138 +17283,148 @@ impl State {
                     });
                 }
             }
-            let numbered = stage_ctx.numbered(q.index);
-            if let Some(n) = numbered {
-                self.seen.prefetch_slot(n);
-            }
-            // Hoist `!read` fast exit before `prefetch_kept`, `slot_mut`, and
-            // `finish_take_hint_fast`: reads `Seen` without allocating a page or
-            // dirtying cache lines when `!named`.
-            #[cfg(not(feature = "diagnostics"))]
-            if !read {
-                if let Some(n) = numbered {
-                    if !matches!(hint, stage::QuickHint::None | stage::QuickHint::Kept(_)) {
-                        stage_ctx.cache_quick_hint(&hint);
-                    }
-                    return Some(Self::seen_entry_unread(&self.seen, q.index, q.domain, kind, n));
-                }
-                if !matches!(hint, stage::QuickHint::None) {
-                    if !matches!(hint, stage::QuickHint::Kept(_)) {
-                        stage_ctx.cache_quick_hint(&hint);
-                    }
-                    return Some(Entry {
-                        word: q.index,
-                        owed: true,
-                        lasts: Lasts::Counts,
-                        own: Own::None,
-                        domain: q.domain,
-                        list_dynamic: false,
-                    });
-                }
-                return self.list_entry_take_cold(
-                    ctx,
-                    r,
-                    kind,
-                    false,
-                    kept,
-                    stage_ctx,
-                    (0, 0, 0),
-                    touched_counts,
-                );
-            }
-            // `quick_lookup_ctx` already prefetched `kept` for `TableEntry`/`PlacedEntry`;
-            // only `QuickHint::Kept` (from `tls_get`) still needs `prefetch_kept`.
-            if let stage::QuickHint::Kept(k) = hint {
-                #[cfg(feature = "diagnostics")]
-                if read {
-                    stage::prefetch_kept(k);
-                }
-                #[cfg(not(feature = "diagnostics"))]
-                stage::prefetch_kept(k);
-            }
-            if let Some(n) = numbered {
-                let (live_epoch, list_epoch, buf_epoch, tex_epoch, obj_epoch) = (
-                    self.seen.live_epoch,
-                    self.seen.list_epoch,
-                    self.seen.buf_epoch,
-                    self.seen.tex_epoch,
-                    self.seen.obj_epoch,
-                );
-                let slot = self.seen.slot_mut(n);
-                let s = *slot;
-                let named = (s.live_gen & LIVE_EPOCH_MASK) == live_epoch;
-                if named {
-                    let ready = Self::seen_ready_of_slot(
-                        s,
-                        kind,
-                        (s.live_gen & LIVE_TEX_BIT) != 0,
-                        list_epoch,
-                        buf_epoch,
-                        tex_epoch,
-                        obj_epoch,
-                    );
+            match stage_ctx.numbered(q.index) {
+                Some(n) => {
+                    self.seen.prefetch_slot(n);
+                    // Hoist `!read` fast exit before `prefetch_kept`, `slot_mut`, and
+                    // `finish_take_hint_fast`: reads `Seen` without allocating a page or
+                    // dirtying cache lines when `!named`.
                     #[cfg(not(feature = "diagnostics"))]
-                    let hit = ready.is_some();
-                    #[cfg(feature = "diagnostics")]
-                    let hit = ready.is_some() || !read;
-                    if hit {
+                    if !read {
                         if !matches!(hint, stage::QuickHint::None | stage::QuickHint::Kept(_)) {
                             stage_ctx.cache_quick_hint(&hint);
                         }
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            self.repeat_checked(list, r, read && !q.texture);
-                            drawstat::add(drawstat::LIST_STAGED, 1);
-                            drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(kind == ResourceType::Cbv));
-                        }
-                        count_view(if q.carried { Sight::Carried } else { Sight::Table });
-                        count_view(Sight::Repeat);
-                        return Some(Entry {
-                            word: q.index,
-                            owed: ready.is_none(),
-                            lasts: ready.unwrap_or(Lasts::Counts),
-                            own: Own::None,
-                            domain: q.domain,
-                            list_dynamic: false,
-                        });
+                        return Some(Self::seen_entry_unread(&self.seen, q.index, q.domain, kind, n));
                     }
+                    // `quick_lookup_ctx` already prefetched `kept` for `TableEntry`/`PlacedEntry`;
+                    // only `QuickHint::Kept` (from `tls_get`) still needs `prefetch_kept`.
+                    if let stage::QuickHint::Kept(k) = hint {
+                        #[cfg(feature = "diagnostics")]
+                        if read {
+                            stage::prefetch_kept(k);
+                        }
+                        #[cfg(not(feature = "diagnostics"))]
+                        stage::prefetch_kept(k);
+                    }
+                    let (live_epoch, list_epoch, buf_epoch, tex_epoch, obj_epoch) = (
+                        self.seen.live_epoch,
+                        self.seen.list_epoch,
+                        self.seen.buf_epoch,
+                        self.seen.tex_epoch,
+                        self.seen.obj_epoch,
+                    );
+                    let slot = self.seen.slot_mut(n);
+                    let s = *slot;
+                    let named = (s.live_gen & LIVE_EPOCH_MASK) == live_epoch;
+                    if named {
+                        let ready = Self::seen_ready_of_slot(
+                            s,
+                            kind,
+                            (s.live_gen & LIVE_TEX_BIT) != 0,
+                            list_epoch,
+                            buf_epoch,
+                            tex_epoch,
+                            obj_epoch,
+                        );
+                        #[cfg(not(feature = "diagnostics"))]
+                        let hit = ready.is_some();
+                        #[cfg(feature = "diagnostics")]
+                        let hit = ready.is_some() || !read;
+                        if hit {
+                            if !matches!(hint, stage::QuickHint::None | stage::QuickHint::Kept(_)) {
+                                stage_ctx.cache_quick_hint(&hint);
+                            }
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                self.repeat_checked(list, r, read && !q.texture);
+                                drawstat::add(drawstat::LIST_STAGED, 1);
+                                drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(kind == ResourceType::Cbv));
+                            }
+                            count_view(if q.carried { Sight::Carried } else { Sight::Table });
+                            count_view(Sight::Repeat);
+                            return Some(Entry {
+                                word: q.index,
+                                owed: ready.is_none(),
+                                lasts: ready.unwrap_or(Lasts::Counts),
+                                own: Own::None,
+                                domain: q.domain,
+                                list_dynamic: false,
+                            });
+                        }
+                    }
+                    let slot_ptr: *mut SeenSlot = slot;
+                    let Some((t, d)) = stage::finish_take_hint_fast(r, stage_ctx, &hint) else {
+                        return self.list_entry_take_cold(
+                            ctx,
+                            r,
+                            kind,
+                            read,
+                            kept,
+                            stage_ctx,
+                            (q.index, n, if named { 2 } else { 1 }),
+                            touched_counts,
+                        );
+                    };
+                    debug_assert_eq!(t.index(), q.index);
+                    taken = t;
+                    deferred_tls = d;
+                    seen_target = Some((n, slot_ptr, named, live_epoch, list_epoch, buf_epoch, tex_epoch, obj_epoch));
                 }
-                let Some((t, d)) = stage::finish_take_hint_fast(r, stage_ctx, &hint) else {
-                    return self.list_entry_take_cold(
-                        ctx,
-                        r,
-                        kind,
-                        read,
-                        kept,
-                        stage_ctx,
-                        (q.index, n, if named { 2 } else { 1 }),
-                        touched_counts,
-                    );
-                };
-                debug_assert_eq!(t.index(), q.index);
-                taken = t;
-                deferred_tls = d;
-                seen_target = Some((n, named, live_epoch, list_epoch, buf_epoch, tex_epoch, obj_epoch));
-            } else {
-                let Some((t, d)) = stage::finish_take_hint_fast(r, stage_ctx, &hint) else {
-                    return self.list_entry_take_cold(
-                        ctx,
-                        r,
-                        kind,
-                        read,
-                        kept,
-                        stage_ctx,
-                        (0, 0, 0),
-                        touched_counts,
-                    );
-                };
-                taken = t;
-                deferred_tls = d;
-                seen_target = None;
+                None => {
+                    #[cfg(not(feature = "diagnostics"))]
+                    if !read {
+                        if !matches!(hint, stage::QuickHint::None) {
+                            if !matches!(hint, stage::QuickHint::Kept(_)) {
+                                stage_ctx.cache_quick_hint(&hint);
+                            }
+                            return Some(Entry {
+                                word: q.index,
+                                owed: true,
+                                lasts: Lasts::Counts,
+                                own: Own::None,
+                                domain: q.domain,
+                                list_dynamic: false,
+                            });
+                        }
+                        return self.list_entry_take_cold(
+                            ctx,
+                            r,
+                            kind,
+                            false,
+                            kept,
+                            stage_ctx,
+                            (0, 0, 0),
+                            touched_counts,
+                        );
+                    }
+                    if let stage::QuickHint::Kept(k) = hint {
+                        #[cfg(feature = "diagnostics")]
+                        if read {
+                            stage::prefetch_kept(k);
+                        }
+                        #[cfg(not(feature = "diagnostics"))]
+                        stage::prefetch_kept(k);
+                    }
+                    let Some((t, d)) = stage::finish_take_hint_fast(r, stage_ctx, &hint) else {
+                        return self.list_entry_take_cold(
+                            ctx,
+                            r,
+                            kind,
+                            read,
+                            kept,
+                            stage_ctx,
+                            (0, 0, 0),
+                            touched_counts,
+                        );
+                    };
+                    taken = t;
+                    deferred_tls = d;
+                    seen_target = None;
+                }
             }
         }
         let (is_numbered, was_named) = match seen_target {
-            Some((_, named, ..)) => (true, named),
+            Some((_, _, named, ..)) => (true, named),
             None => (false, false),
         };
         #[cfg(not(feature = "diagnostics"))]
@@ -17401,11 +17446,14 @@ impl State {
             &mut self.readable_cache,
             touched_counts,
         );
-        if let Some((n, named, live_epoch, list_epoch, buf_epoch, tex_epoch, obj_epoch)) = seen_target {
+        if let Some((n, slot_ptr, named, live_epoch, list_epoch, buf_epoch, tex_epoch, obj_epoch)) = seen_target {
             if uav_tex {
                 self.finish_uav_tex_seen_cold(list, n, named, texture, steady_to_store);
             } else {
-                let slot = self.seen.slot_mut(n);
+                // SAFETY: `slot_ptr` came from `self.seen.slot_mut(n)` earlier in this call;
+                // neither `finish_take_hint_fast` nor `finish_staged_body` touches `self.seen`,
+                // and `Box<[SeenSlot; SEEN_PAGE_LEN]>` heap storage never moves.
+                let slot = unsafe { &mut *slot_ptr };
                 if !named {
                     Self::write_seen_named_and_ready(
                         slot,

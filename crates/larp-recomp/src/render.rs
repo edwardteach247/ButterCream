@@ -1465,23 +1465,33 @@ unsafe fn fill_gfx_flagged_wave4<const IS_CBV: bool, const PREFETCH_NEXT: bool>(
         let d1 = *s1_ptr;
         let d2 = *s2_ptr;
         let d3 = *s3_ptr;
-        prefetch_t0_ptr(d0);
-        prefetch_t0_ptr(d1);
-        prefetch_t0_ptr(d2);
-        prefetch_t0_ptr(d3);
         if PREFETCH_NEXT {
-            let pn0 = (*p_start.add(4) & 0x7FF) as usize;
-            let pn1 = (*p_start.add(5) & 0x7FF) as usize;
-            let pn2 = (*p_start.add(6) & 0x7FF) as usize;
-            let pn3 = (*p_start.add(7) & 0x7FF) as usize;
-            prefetch_t0_ptr(flags.add(pn0).cast());
-            prefetch_t0_ptr(views.add(pn0).cast());
-            prefetch_t0_ptr(flags.add(pn1).cast());
-            prefetch_t0_ptr(views.add(pn1).cast());
-            prefetch_t0_ptr(flags.add(pn2).cast());
-            prefetch_t0_ptr(views.add(pn2).cast());
-            prefetch_t0_ptr(flags.add(pn3).cast());
-            prefetch_t0_ptr(views.add(pn3).cast());
+            let ne0 = *p_start.add(4);
+            let ne1 = *p_start.add(5);
+            let ne2 = *p_start.add(6);
+            let ne3 = *p_start.add(7);
+            let ns0 = (ne0 & 0x7FF) as usize;
+            let ns1 = (ne1 & 0x7FF) as usize;
+            let ns2 = (ne2 & 0x7FF) as usize;
+            let ns3 = (ne3 & 0x7FF) as usize;
+            let nf0 = *flags.add(ns0);
+            let nv0 = *views.add(ns0);
+            let nf1 = *flags.add(ns1);
+            let nv1 = *views.add(ns1);
+            let nf2 = *flags.add(ns2);
+            let nv2 = *views.add(ns2);
+            let nf3 = *flags.add(ns3);
+            let nv3 = *views.add(ns3);
+            if (nf0 | nf1 | nf2 | nf3) == 0 {
+                let nd0 = *resolve_gfx_slot_ptr_clean::<IS_CBV>(ne0, nv0, null_descs);
+                let nd1 = *resolve_gfx_slot_ptr_clean::<IS_CBV>(ne1, nv1, null_descs);
+                let nd2 = *resolve_gfx_slot_ptr_clean::<IS_CBV>(ne2, nv2, null_descs);
+                let nd3 = *resolve_gfx_slot_ptr_clean::<IS_CBV>(ne3, nv3, null_descs);
+                prefetch_t0_ptr(nd0);
+                prefetch_t0_ptr(nd1);
+                prefetch_t0_ptr(nd2);
+                prefetch_t0_ptr(nd3);
+            }
         }
         copy_desc32(d0, dst.add(gfx_dst_off(e0)));
         copy_desc32(d1, dst.add(gfx_dst_off(e1)));
@@ -1553,19 +1563,23 @@ unsafe fn fill_gfx_uav_wave4<const PREFETCH_NEXT: bool>(
         let d1 = *s1_ptr;
         let d2 = *s2_ptr;
         let d3 = *s3_ptr;
-        prefetch_t0_ptr(d0);
-        prefetch_t0_ptr(d1);
-        prefetch_t0_ptr(d2);
-        prefetch_t0_ptr(d3);
         if PREFETCH_NEXT {
-            let pn0 = (*p_start.add(4) & 0x7FF) as usize;
-            let pn1 = (*p_start.add(5) & 0x7FF) as usize;
-            let pn2 = (*p_start.add(6) & 0x7FF) as usize;
-            let pn3 = (*p_start.add(7) & 0x7FF) as usize;
-            prefetch_t0_ptr(uav_views.add(pn0).cast());
-            prefetch_t0_ptr(uav_views.add(pn1).cast());
-            prefetch_t0_ptr(uav_views.add(pn2).cast());
-            prefetch_t0_ptr(uav_views.add(pn3).cast());
+            let ne0 = *p_start.add(4);
+            let ne1 = *p_start.add(5);
+            let ne2 = *p_start.add(6);
+            let ne3 = *p_start.add(7);
+            let nv0 = *uav_views.add((ne0 & 0x7FF) as usize);
+            let nv1 = *uav_views.add((ne1 & 0x7FF) as usize);
+            let nv2 = *uav_views.add((ne2 & 0x7FF) as usize);
+            let nv3 = *uav_views.add((ne3 & 0x7FF) as usize);
+            let nd0 = *resolve_gfx_slot_ptr_clean::<false>(ne0, nv0, null_uavs);
+            let nd1 = *resolve_gfx_slot_ptr_clean::<false>(ne1, nv1, null_uavs);
+            let nd2 = *resolve_gfx_slot_ptr_clean::<false>(ne2, nv2, null_uavs);
+            let nd3 = *resolve_gfx_slot_ptr_clean::<false>(ne3, nv3, null_uavs);
+            prefetch_t0_ptr(nd0);
+            prefetch_t0_ptr(nd1);
+            prefetch_t0_ptr(nd2);
+            prefetch_t0_ptr(nd3);
         }
         copy_desc32(d0, dst.add(gfx_dst_off(e0)));
         copy_desc32(d1, dst.add(gfx_dst_off(e1)));
@@ -1632,6 +1646,38 @@ unsafe fn fill_gfx_uav_section(
     }
 }
 
+#[inline(always)]
+unsafe fn prefetch_gfx_flagged_head(
+    entries: *const u32,
+    n: usize,
+    flags: *const u16,
+    views: *const *const u8,
+) {
+    unsafe {
+        let head = n.min(4);
+        let mut k = 0;
+        while k < head {
+            let s = (*entries.add(k) & 0x7FF) as usize;
+            prefetch_t0_ptr(flags.add(s).cast());
+            prefetch_t0_ptr(views.add(s).cast());
+            k += 1;
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn prefetch_gfx_uav_head(entries: *const u32, n: usize, views: *const *const u8) {
+    unsafe {
+        let head = n.min(4);
+        let mut k = 0;
+        while k < head {
+            let s = (*entries.add(k) & 0x7FF) as usize;
+            prefetch_t0_ptr(views.add(s).cast());
+            k += 1;
+        }
+    }
+}
+
 /// Native Rust replacement for `GFX_TABLE_FILL_RVA` (`+0x4d9efd0`, 544 B —
 /// **Rank #5 exclusive guest hotspot** in Admin ETW C-MID!).
 ///
@@ -1640,8 +1686,8 @@ unsafe fn fill_gfx_uav_section(
 /// multiple L1I/iTLB pages, with rare dirty-slot callbacks outlined behind
 /// `extern "C"` boundaries so the 3 descriptor-copy loops stay compact with
 /// zero SEH frames and a single `vzeroupper` at epilogue.
-/// - Uses register-only waves for `2..=3`-entry short sections and in-bounds
-///   `rem > 2` lookahead prefetch for `>= 4`-entry loops.
+/// - Uses register-only waves for `2..=3`-entry short sections and 1-wave
+///   next-descriptor lookahead prefetch for `>= 8`-entry loops.
 #[inline(never)]
 unsafe fn fill_gfx_table_native(
     base: usize,
@@ -1661,21 +1707,30 @@ unsafe fn fill_gfx_table_native(
         let short_long =
             gfx_section_bucket(n_srv) + gfx_section_bucket(n_uav) + gfx_section_bucket(n_cbv);
 
-        // Prime the first UAV/CBV table entries while the preceding loop runs.
+        // Prime the first wave of UAV/CBV table entries while the preceding loop runs.
         if n_srv != 0 {
             if n_cbv != 0 {
-                let s0 = (*cbv_entries & 0x7FF) as usize;
-                prefetch_t0_ptr((ring_ctx.sub(0xB6C0) as *const u16).add(s0).cast());
-                prefetch_t0_ptr((ring_ctx.sub(0xD240) as *const *const u8).add(s0).cast());
+                prefetch_gfx_flagged_head(
+                    cbv_entries,
+                    n_cbv,
+                    ring_ctx.sub(0xB6C0) as *const u16,
+                    ring_ctx.sub(0xD240) as *const *const u8,
+                );
             }
             if n_uav != 0 {
-                let s0 = (*uav_entries & 0x7FF) as usize;
-                prefetch_t0_ptr((ring_ctx.sub(0xEDC0) as *const *const u8).add(s0).cast());
+                prefetch_gfx_uav_head(
+                    uav_entries,
+                    n_uav,
+                    ring_ctx.sub(0xEDC0) as *const *const u8,
+                );
             }
         } else if n_uav != 0 && n_cbv != 0 {
-            let s0 = (*cbv_entries & 0x7FF) as usize;
-            prefetch_t0_ptr((ring_ctx.sub(0xB6C0) as *const u16).add(s0).cast());
-            prefetch_t0_ptr((ring_ctx.sub(0xD240) as *const *const u8).add(s0).cast());
+            prefetch_gfx_flagged_head(
+                cbv_entries,
+                n_cbv,
+                ring_ctx.sub(0xB6C0) as *const u16,
+                ring_ctx.sub(0xD240) as *const *const u8,
+            );
         }
 
         // 1. SRV entries (`[layout + 0x0B]`).

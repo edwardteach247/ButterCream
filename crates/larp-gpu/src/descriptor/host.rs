@@ -545,11 +545,11 @@ impl<T> BufferUsers<T> {
     }
 
     #[inline(never)]
-    fn publish(
+    fn publish_ref(
         &self,
         installed: &mut Installed<T>,
         index: u32,
-        shown: Option<Arc<T>>,
+        shown: Option<&Arc<T>>,
         batch: Option<&mut Refreshes<T>>,
         read: Option<(u64, u64)>,
     ) {
@@ -559,13 +559,13 @@ impl<T> BufferUsers<T> {
         let had_old = match shown {
             Some(shadow) => match installed.shown.entry(index) {
                 std::collections::hash_map::Entry::Occupied(mut e) => {
-                    if !Arc::ptr_eq(e.get(), &shadow) {
-                        let _ = e.insert(shadow);
+                    if !Arc::ptr_eq(e.get(), shadow) {
+                        let _ = e.insert(Arc::clone(shadow));
                     }
                     true
                 }
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(shadow);
+                    e.insert(Arc::clone(shadow));
                     false
                 }
             },
@@ -579,6 +579,18 @@ impl<T> BufferUsers<T> {
             return;
         };
         self.publish_swap_cold(installed, index, batch, read);
+    }
+
+    #[inline(never)]
+    fn publish(
+        &self,
+        installed: &mut Installed<T>,
+        index: u32,
+        shown: Option<Arc<T>>,
+        batch: Option<&mut Refreshes<T>>,
+        read: Option<(u64, u64)>,
+    ) {
+        self.publish_ref(installed, index, shown.as_ref(), batch, read);
     }
 
     #[cold]
@@ -778,6 +790,7 @@ pub(crate) struct BufferPick {
     pub(crate) retry: bool,
     pub(crate) held: bool,
     pub(crate) path: PickPath,
+    pub(crate) remake_was_zero: bool,
 }
 
 const IMMORTAL_TAG: usize = 1;
@@ -1573,11 +1586,6 @@ pub(crate) struct HostHeap {
     /// so all 8 recording threads do not serialize on one global mutex.
     made_locks: Box<[MadeStripe]>,
     made: Box<[std::sync::atomic::AtomicU64]>,
-    /// Compact 1-bit-per-slot L2-resident readiness bitmap (`128 KiB` for 1M slots
-    /// vs `8 MiB` for `made`, `17-revive c704d81`): set whenever `made[index]` holds
-    /// a non-zero live key (`!= 0 && != REMADE_AWAY && != BATCH_PENDING`), letting
-    /// fast checks skip cold 8-byte `made[index]` L3 loads.
-    made_ready: Box<[std::sync::atomic::AtomicU64]>,
     /// Conservative 1-bit-per-slot bitmap (`128 KiB` for 1M slots) tracking
     /// slots that may currently have an entry in `Installed::{shown,refused}`
     /// under their `made_locks` stripe, letting `make_from_with` skip
@@ -2794,9 +2802,6 @@ impl HostHeap {
             heap_view: Default::default(),
             made_locks: (0..MADE_STRIPES).map(|_| MadeStripe(Mutex::default())).collect(),
             made: (0..count as usize)
-                .map(|_| std::sync::atomic::AtomicU64::new(0))
-                .collect(),
-            made_ready: (0..(count as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             has_installed: (0..if sampler { 0 } else { (count as usize).div_ceil(64) })
@@ -4325,11 +4330,6 @@ impl HostHeap {
         if key == 0 {
             return;
         }
-        let word = (index as usize) >> 6;
-        let bit = 1u64 << (index & 63);
-        if let Some(w) = self.made_ready.get(word) {
-            w.fetch_and(!bit, std::sync::atomic::Ordering::Release);
-        }
         if self.indirection.is_some() {
             self.retire_phys_slot_with_key(index, key);
             return;
@@ -4528,23 +4528,7 @@ impl HostHeap {
 
     #[inline(always)]
     fn store_made_inner(&self, index: u32, val: u64, mark_dirty: bool) {
-        use std::sync::atomic::Ordering::{Relaxed, Release};
-        let ready = val != 0 && val != REMADE_AWAY && val != BATCH_PENDING;
-        let word = (index as usize) >> 6;
-        let bit = 1u64 << (index & 63);
-        if !ready
-            && let Some(w) = self.made_ready.get(word)
-            && (w.load(Relaxed) & bit) != 0
-        {
-            w.fetch_and(!bit, Release);
-        }
-        self.made[index as usize].store(val, Release);
-        if ready
-            && let Some(w) = self.made_ready.get(word)
-            && (w.load(Relaxed) & bit) == 0
-        {
-            w.fetch_or(bit, Release);
-        }
+        self.made[index as usize].store(val, std::sync::atomic::Ordering::Release);
         if mark_dirty && val != BATCH_PENDING {
             self.dirty_ring.record_dirty(index);
         }
@@ -6482,6 +6466,9 @@ fn view_object_addr(view: &View) -> u64 {
                 } else {
                     PickPath::DiffRemake
                 };
+                if out.path == PickPath::DiffRemake {
+                    out.remake_was_zero = prev_made == 0;
+                }
             }
         }
         std::ops::ControlFlow::Continue(MakeFromAgainState {
@@ -7144,10 +7131,8 @@ fn view_object_addr(view: &View) -> u64 {
             if let Some(fence) = paging.fence {
                 queue_paging_slot((self.paging_id, index), handle, record, fence, paging.source);
             }
-            // Publish installed shadow only after the actual descriptor make.
-            if let Some(out) = pick {
-                out.shadow = shown.clone();
-            }
+            // Publish installed shadow by reference before moving `shown` into `out.shadow`
+            // so matching fed-heap slots avoid an `Arc::clone` + `Arc::drop` refcount bounce.
             let want_installed = shown.is_some() || refused.is_some();
             let was_installed = self.has_installed_bit(index);
             if shown.is_some() || fresh.is_some() || was_installed {
@@ -7155,7 +7140,10 @@ fn view_object_addr(view: &View) -> u64 {
                     let shadow = shown.as_ref()?;
                     watch.checked_read(|address| crate::shadow::logical_offset(shadow.span(), address))
                 });
-                self.buffer_users.publish(&mut installed, index, shown, fresh, read);
+                self.buffer_users.publish_ref(&mut installed, index, shown.as_ref(), fresh, read);
+            }
+            if let Some(out) = pick {
+                out.shadow = shown;
             }
             if let Some(copy) = refused {
                 record_refused_cold(
@@ -11832,6 +11820,29 @@ mod tests {
         assert!(!flag.load(Relaxed));
         drop((l2, l3));
         assert!(users.state.lock().unwrap().swaps.is_empty());
+    }
+
+    #[test]
+    fn buffer_users_publish_ref_reuses_identical_arc_without_bumping_refcount() {
+        let users = BufferUsers::<u32>::default();
+        let mut installed = Installed::<u32>::default();
+        let a = Arc::new(11u32);
+        let b = Arc::new(22u32);
+
+        users.publish_ref(&mut installed, 3, Some(&a), None, None);
+        assert_eq!(Arc::strong_count(&a), 2);
+        users.publish_ref(&mut installed, 3, Some(&a), None, None);
+        assert_eq!(Arc::strong_count(&a), 2);
+        assert!(Arc::ptr_eq(&installed.shown[&3], &a));
+
+        users.publish_ref(&mut installed, 3, Some(&b), None, None);
+        assert_eq!(Arc::strong_count(&a), 1);
+        assert_eq!(Arc::strong_count(&b), 2);
+        assert!(Arc::ptr_eq(&installed.shown[&3], &b));
+
+        users.publish_ref(&mut installed, 3, None, None, None);
+        assert_eq!(Arc::strong_count(&b), 1);
+        assert!(!installed.shown.contains_key(&3));
     }
 
     #[test]
