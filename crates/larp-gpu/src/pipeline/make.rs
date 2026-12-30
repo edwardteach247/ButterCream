@@ -2482,18 +2482,29 @@ fn maybe_prewarm_draw_shaders(p: &Pending) {
     }
 }
 
+#[inline]
+fn stream_prewarm_requires_blob(from_created_note: bool, warm_mode: warm::WarmMode) -> bool {
+    from_created_note || matches!(warm_mode, warm::WarmMode::UsedOnly | warm::WarmMode::Off)
+}
+
 /// Predictive stream-ahead PSO prewarm (`FN2-GFX.4`): looks up un-warmed PSOs
 /// referencing `hashes` in the `created.rs` + live `SHARED` shader-to-PSO reverse
 /// index, materializing catalog PSOs absent from `SHARED` (under `LARP_WARM=used_only`)
 /// off-thread via [`StreamPrewarmCatalog`], promoting `keep_resident` within
 /// [`STREAM_PREWARM_RESIDENT_CAP`] so cached blobs actually load into `p.made`
-/// ahead of frustum entry, and queueing uncached compiles at `QUEUED` priority.
+/// ahead of frustum entry, and queueing uncached compiles at `QUEUED` priority
+/// (strictly cached-blob-only under `created::note` and `LARP_WARM=used_only` so
+/// fresh `used_only` caches never trigger a 40k-PSO cold-compile boot storm).
 pub fn prewarm_for_hashes(hashes: &[u64]) -> usize {
     prewarm_for_hashes_excluding(hashes, None)
 }
 
 fn prewarm_for_hashes_excluding(hashes: &[u64], exclude_key: Option<[u8; 16]>) -> usize {
-    if hashes.is_empty() || HOLD.load(Ordering::Acquire) {
+    let require_blob = stream_prewarm_requires_blob(exclude_key.is_some(), warm::mode());
+    if hashes.is_empty()
+        || HOLD.load(Ordering::Acquire)
+        || (require_blob && !stream_prewarm_can_keep_resident())
+    {
         return 0;
     }
     let rev = stream_reverse_index();
@@ -2529,9 +2540,11 @@ fn prewarm_for_hashes_excluding(hashes: &[u64], exclude_key: Option<[u8; 16]>) -
     }
     let to_queue: Vec<Arc<Pending>> = in_shared
         .into_iter()
-        .filter(|p| prepare_stream_prewarm_candidate(p, false))
+        .filter(|p| prepare_stream_prewarm_candidate(p, require_blob))
         .collect();
-    if to_queue.is_empty() && missing.is_empty() {
+    let dispatch_missing =
+        !missing.is_empty() && (!require_blob || stream_prewarm_can_keep_resident());
+    if to_queue.is_empty() && !dispatch_missing {
         return 0;
     }
     STREAM_PREWARM_CHUNKS.fetch_add(1, Ordering::Relaxed);
@@ -2542,8 +2555,8 @@ fn prewarm_for_hashes_excluding(hashes: &[u64], exclude_key: Option<[u8; 16]>) -
         added_now = added;
         note_stream_prewarm_queued(added, 0);
     }
-    if !missing.is_empty() {
-        dispatch_stream_prewarm_missing(missing, false);
+    if dispatch_missing {
+        dispatch_stream_prewarm_missing(missing, require_blob);
     }
     added_now as usize
 }
@@ -12851,6 +12864,13 @@ mod tests {
             classify_stream_prewarm_action(false, false, false, false, true, true),
             StreamPrewarmAction::Skip
         );
+        // `created::note` and `WarmMode::UsedOnly`/`Off` require cached blobs (never 40k cold-compile boot storms).
+        assert!(stream_prewarm_requires_blob(true, warm::WarmMode::Used));
+        assert!(stream_prewarm_requires_blob(true, warm::WarmMode::All));
+        assert!(stream_prewarm_requires_blob(false, warm::WarmMode::UsedOnly));
+        assert!(stream_prewarm_requires_blob(false, warm::WarmMode::Off));
+        assert!(!stream_prewarm_requires_blob(false, warm::WarmMode::Used));
+        assert!(!stream_prewarm_requires_blob(false, warm::WarmMode::All));
         // Lazy compute PSO promotes when budget allows and skips cached no-op when budget exhausted.
         assert_eq!(
             classify_stream_prewarm_action(true, true, true, false, true, true),
