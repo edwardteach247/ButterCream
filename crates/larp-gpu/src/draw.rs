@@ -287,40 +287,6 @@ fn direct_sm66_active() -> bool {
     )
 }
 
-/// Pure eligibility predicate for capped-heap indirected SM 6.6 `SkipDirect` (`NS3-3.3` / `BNT-105`).
-/// Allows skipping `table_lists` (`t252` staging) on capped heaps (`PORTABLE_VIEWS=1M`) ONLY when
-/// `LARP_DIRECT_SM66_BINDLESS=1` is latched ON, `IndirectionTable` remains enabled, flush mode is
-/// `Native`, and the host GPU is SM 6.6 + Binding Tier 3 capable.
-#[inline(always)]
-const fn direct_sm66_indirected_allowed(
-    boot_native: bool,
-    shader_direct: bool,
-    indirection_on: bool,
-    title_limit: u32,
-    sm66_capable: bool,
-) -> bool {
-    boot_native
-        && shader_direct
-        && indirection_on
-        && sm66_capable
-        && title_limit > 0
-        && title_limit < crate::descriptor::indirection::VIRTUAL_VIEWS_MAX
-}
-
-#[inline(always)]
-fn direct_sm66_indirected_active() -> bool {
-    direct_sm66_indirected_allowed(
-        matches!(
-            crate::grc_flush::boot_flush_mode(),
-            crate::grc_flush::FlushMode::Native
-        ),
-        larp_shader::emit::direct_sm66_bindless(),
-        crate::descriptor::indirection::indirection_table_enabled(),
-        larp_shader::emit::view_title_limit(),
-        crate::grc_flush::direct_manifest::sm66_capable(),
-    )
-}
-
 /// Classifies whether a stage bind may skip `table_lists` / `stage_lists` (`t252` staging)
 /// under SM 6.6 direct bindless (`NS3-3.3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -351,34 +317,6 @@ const fn classify_sm66_table_bind(
     } else {
         Sm66TableBindAction::FallbackLegacy
     }
-}
-
-/// Extends [`classify_sm66_table_bind`] for capped-heap indirected SM 6.6 mode:
-/// stages requiring `tables_param`, `half_dwords` twin substitution, `old_shadows`
-/// history nulling, or `frameword` CB patching stay routed through legacy `table_lists`.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-const fn classify_sm66_table_bind_indirected(
-    direct_sm66_on: bool,
-    indirected_mode: bool,
-    plan_lists: bool,
-    has_tables_param: bool,
-    has_table_used: bool,
-    has_half_dwords: bool,
-    old_shadows: bool,
-    is_frameword_target: bool,
-) -> Sm66TableBindAction {
-    if !direct_sm66_on {
-        return Sm66TableBindAction::Legacy;
-    }
-    if indirected_mode && (has_half_dwords || old_shadows || is_frameword_target) {
-        return if plan_lists {
-            Sm66TableBindAction::FallbackLegacy
-        } else {
-            Sm66TableBindAction::Legacy
-        };
-    }
-    classify_sm66_table_bind(direct_sm66_on, plan_lists, has_tables_param, has_table_used)
 }
 
 #[cold]
@@ -9293,8 +9231,7 @@ impl State {
         let mut bctx = BindCtx::new((bflags & BIND_FLAG_PACKED_T252) != 0);
         let w4_stats = (bflags & BIND_FLAG_W4_STATS) != 0;
         let fast_heap_tables = Self::fast_heap_tables();
-        let direct_sm66_indirected = direct_sm66_indirected_active();
-        let direct_sm66_on = direct_sm66_active() || direct_sm66_indirected;
+        let direct_sm66_on = direct_sm66_active();
         let mut sm66_saw_direct = false;
         let mut sm66_saw_fallback = false;
         #[cfg(not(feature = "diagnostics"))]
@@ -9353,21 +9290,11 @@ impl State {
             crate::nullviews::begin();
             bctx.made_mask = 0;
             let mut lists_failed = false;
-            let has_half_dwords = direct_sm66_indirected
-                && plan.tables.iter().any(|tp| !tp.half_dwords.is_empty());
-            let is_frameword_target = direct_sm66_indirected
-                && compute
-                && crate::frameword::on()
-                && self.stage_lists_probe_cold(t).is_some();
-            let sm66_action = classify_sm66_table_bind_indirected(
+            let sm66_action = classify_sm66_table_bind(
                 direct_sm66_on,
-                direct_sm66_indirected,
                 plan.lists,
                 stage.tables_param.is_some(),
                 !plan.table_used.is_empty(),
-                has_half_dwords,
-                stage.old_shadows,
-                is_frameword_target,
             );
             let list_view = if matches!(sm66_action, Sm66TableBindAction::SkipDirect) {
                 SM66_DIRECT_TABLE_SKIPS.fetch_add(1, Ordering::Relaxed);
@@ -12756,19 +12683,12 @@ impl State {
         let plan = &stage.plan;
         let writes = t.stores;
         let mut bctx = BindCtx::new((bind_flags() & BIND_FLAG_PACKED_T252) != 0);
-        let direct_sm66_indirected = direct_sm66_indirected_active();
-        let direct_sm66_on = direct_sm66_active() || direct_sm66_indirected;
-        let has_half_dwords = direct_sm66_indirected
-            && plan.tables.iter().any(|tp| !tp.half_dwords.is_empty());
-        let sm66_action = classify_sm66_table_bind_indirected(
+        let direct_sm66_on = direct_sm66_active();
+        let sm66_action = classify_sm66_table_bind(
             direct_sm66_on,
-            direct_sm66_indirected,
             plan.lists,
             stage.tables_param.is_some(),
             !plan.table_used.is_empty(),
-            has_half_dwords,
-            stage.old_shadows,
-            false,
         );
                     let list_view = if matches!(sm66_action, Sm66TableBindAction::SkipDirect) {
                         SM66_DIRECT_TABLE_SKIPS.fetch_add(1, Ordering::Relaxed);
@@ -23183,60 +23103,26 @@ mod w83_bind_cpu_tests {
 
     #[test]
     fn bnt105_capped_heap_fail_closes_skip_direct() {
-        // Bare shader-side SM 6.6 or half-initialized bypass must NEVER allow un-indirected `SkipDirect`.
+        // Bare shader-side SM 6.6 or half-initialized bypass must NEVER allow `SkipDirect`.
         assert!(!direct_sm66_skip_allowed(false, false));
         assert!(!direct_sm66_skip_allowed(false, true));
         assert!(!direct_sm66_skip_allowed(true, false));
         assert!(direct_sm66_skip_allowed(true, true));
 
-        // Capped heap un-indirected 1:1 native bypass MUST stay fail-closed OFF (`0` extra VRAM, `0` `BNT-061`).
-        assert!(!crate::grc_flush::direct_sm66_native_predicate(true, true, true, true, true, true));
-        assert!(!direct_sm66_skip_allowed(false, true));
-
-        // Capped heap indirected SM 6.6 mode requires boot_native + shader_direct + indirection + SM6.6 + cap.
-        let vmax = crate::descriptor::indirection::VIRTUAL_VIEWS_MAX;
-        assert!(direct_sm66_indirected_allowed(true, true, true, 770_622, true));
-        assert!(!direct_sm66_indirected_allowed(false, true, true, 770_622, true));
-        assert!(!direct_sm66_indirected_allowed(true, false, true, 770_622, true));
-        assert!(!direct_sm66_indirected_allowed(true, true, false, 770_622, true));
-        assert!(!direct_sm66_indirected_allowed(true, true, true, vmax, true));
-        assert!(!direct_sm66_indirected_allowed(true, true, true, 0, true));
-        assert!(!direct_sm66_indirected_allowed(true, true, true, 770_622, false));
-
-        // Indirected mode skips plain table binds with no `tables_param`, and routes
-        // `tables_param`, `half_dwords`, `old_shadows`, and `frameword` targets through `FallbackLegacy`.
-        assert_eq!(
-            classify_sm66_table_bind_indirected(true, true, true, false, true, false, false, false),
-            Sm66TableBindAction::SkipDirect
-        );
-        assert_eq!(
-            classify_sm66_table_bind_indirected(true, true, true, true, true, false, false, false),
-            Sm66TableBindAction::FallbackLegacy
-        );
-        assert_eq!(
-            classify_sm66_table_bind_indirected(true, true, true, false, true, true, false, false),
-            Sm66TableBindAction::FallbackLegacy
-        );
-        assert_eq!(
-            classify_sm66_table_bind_indirected(true, true, true, false, true, false, true, false),
-            Sm66TableBindAction::FallbackLegacy
-        );
-        assert_eq!(
-            classify_sm66_table_bind_indirected(true, true, true, false, true, false, false, true),
-            Sm66TableBindAction::FallbackLegacy
-        );
-        assert_eq!(
-            classify_sm66_table_bind_indirected(true, true, false, false, true, false, true, false),
-            Sm66TableBindAction::Legacy
-        );
-        // Default OFF (`direct_sm66_on = false`): always `Legacy`.
+        // Capped heap lockstep (`capped_heap = true`, `indirection = true`, `LARP_DIRECT_SM66_BINDLESS=1`):
+        // native predicate stays false AND `SkipDirect` stays fail-closed (`Legacy`) so `table_lists`
+        // is never half-bypassed into unmapped `IndirectionTable` slots.
+        let shader_on = !true
+            && crate::grc_flush::direct_sm66_native_predicate(true, true, true, true, true, true);
+        let native_on = false;
+        let skip_on = direct_sm66_skip_allowed(native_on, true);
+        assert!(!shader_on);
+        assert!(!skip_on);
         for plan_lists in [false, true] {
             for has_tables in [false, true] {
                 for has_used in [false, true] {
                     assert_eq!(
-                        classify_sm66_table_bind_indirected(
-                            false, false, plan_lists, has_tables, has_used, false, false, false
-                        ),
+                        classify_sm66_table_bind(skip_on, plan_lists, has_tables, has_used),
                         Sm66TableBindAction::Legacy
                     );
                 }

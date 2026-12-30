@@ -90,33 +90,6 @@ pub const fn direct_sm66_native_predicate(
         && sm66_capable
 }
 
-/// Pure eligibility predicate for shader-side SM 6.6 direct bindless (`LARP_DIRECT_SM66_BINDLESS=1`).
-/// - Uncapped heap (`!capped_heap`): matches [`direct_sm66_native_predicate`] (1:1 bypass, `!indirection_enabled`).
-/// - Capped heap (`capped_heap`, e.g. `PORTABLE_VIEWS=1M`): requires `indirection_enabled == true`
-///   so shaders route virtual slots through `IndirectionTable` while un-indirected 1:1
-///   `grcContext::Flush` native bypass and `persistent_bindless_tracking_active()` stay strictly OFF.
-#[inline(always)]
-pub const fn direct_sm66_shader_predicate(
-    flush_mode_native: bool,
-    manifest_direct_sm66_env: bool,
-    user_data_dense_env: bool,
-    shader_direct_sm66: bool,
-    indirection_enabled: bool,
-    capped_heap: bool,
-    sm66_capable: bool,
-) -> bool {
-    flush_mode_native
-        && manifest_direct_sm66_env
-        && user_data_dense_env
-        && shader_direct_sm66
-        && sm66_capable
-        && if capped_heap {
-            indirection_enabled
-        } else {
-            !indirection_enabled
-        }
-}
-
 /// Evaluates the cached gate byte without latching `NATIVE_GATE_OFF` while
 /// hardware SM 6.6 capability is still unknown (`None`) and static flags are armed.
 #[cfg(test)]
@@ -3240,15 +3213,15 @@ mod tests {
                                 indirection,
                                 sm66,
                             );
-                        let shader_ok = direct_sm66_shader_predicate(
-                            flush_native,
-                            true,
-                            true,
-                            true,
-                            indirection,
-                            capped_heap,
-                            sm66,
-                        );
+                        let shader_ok = !capped_heap
+                            && direct_sm66_native_predicate(
+                                flush_native,
+                                true,
+                                true,
+                                true,
+                                indirection,
+                                sm66,
+                            );
                         let gate = eval_direct_sm66_native_gate_for_heap(
                             flush_native,
                             true,
@@ -3262,11 +3235,10 @@ mod tests {
                             assert!(!native_ok && !shader_ok && gate == NATIVE_GATE_OFF);
                         } else if capped_heap {
                             // Capped heap (`BNT-105`, e.g. `1,000,000 < 1,245,184`):
-                            // un-indirected 1:1 native flush MUST stay strictly OFF (`0` extra VRAM,
-                            // `0` `BNT-061`), while shader-side SM 6.6 bindless is allowed ONLY
-                            // when `indirection == true` (routing virtual slots via `IndirectionTable`).
-                            assert!(!native_ok && gate == NATIVE_GATE_OFF);
-                            assert_eq!(shader_ok, indirection);
+                            // ALL-OR-NOTHING lockstep — both native flush AND shader SM 6.6
+                            // bindless MUST stay fail-closed OFF so `table_lists` is never
+                            // half-bypassed into unmapped `title_null` slots.
+                            assert!(!native_ok && !shader_ok && gate == NATIVE_GATE_OFF);
                         } else {
                             // Uncapped wide heap: both paths require `indirection == false`.
                             assert_eq!(native_ok, !indirection);

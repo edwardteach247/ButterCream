@@ -3606,7 +3606,17 @@ impl Module {
             }
             Op::Call(f, args) => {
                 let name = self.funcs[*f as usize].name.as_str();
-                if name.starts_with("dx.op.loadInput.") {
+                if name.starts_with("dx.op.loadInput.")
+                    || matches!(
+                        name,
+                        "dx.op.createHandleFromHeap"
+                            | "dx.op.createHandleFromBinding"
+                            | "dx.op.createHandle"
+                            | "dx.op.annotateHandle"
+                    )
+                    || name.starts_with("dx.op.wave")
+                    || name.starts_with("dx.op.quad")
+                {
                     return false;
                 }
                 if name.starts_with("dx.op.unary.")
@@ -30552,6 +30562,73 @@ mod pr3145_tests {
                 ..normal_cs.opt_config_of(OptProfile::Balanced)
             }
         );
+    }
+
+    #[test]
+    fn sink_and_rematerialize_never_sinks_dxil_resource_handles_into_divergent_blocks() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let ptr_i8 = m.ptr(i8t);
+        let handle_t = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let props_t = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let res_i32 = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+        let f_heap_ty = m.func_ty(handle_t, vec![i32t, i32t, i1t, i1t]);
+        m.ptr(f_heap_ty);
+        let f_heap = m.function("dx.op.createHandleFromHeap", f_heap_ty, Some(Attr::ReadNone), false);
+        let f_ann_ty = m.func_ty(handle_t, vec![i32t, handle_t, props_t]);
+        m.ptr(f_ann_ty);
+        let f_ann = m.function("dx.op.annotateHandle", f_ann_ty, Some(Attr::ReadNone), false);
+        let f_ld_ty = m.func_ty(res_i32, vec![i32t, handle_t, i32t, i32t, i8t, i32t]);
+        m.ptr(f_ld_ty);
+        let f_ld = m.function("dx.op.rawBufferLoad.i32", f_ld_ty, Some(Attr::ReadOnly), false);
+        let f_tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(f_tid_ty);
+        let f_tid = m.function("dx.op.threadId.i32", f_tid_ty, Some(Attr::ReadNone), false);
+
+        let entry = m.new_block();
+        let then_b = m.new_block();
+        let exit_b = m.new_block();
+
+        let k218 = m.i32(218);
+        let k216 = m.i32(216);
+        let k139 = m.i32(139);
+        let k93 = m.i32(93);
+        let k0 = m.i32(0);
+        let k4 = m.i32(4);
+        let k7 = m.i32(7);
+        let m1 = m.i8(1);
+        let c_false = m.bool(false);
+        let undef_i32 = m.undef(i32t);
+        let props = m.undef(props_t);
+
+        let tid = m.call(entry, f_tid, vec![k93, k0]);
+        let cond = m.cmp(entry, pred::NE, tid, k0);
+        // Uniform resource handle + annotation defined in entry, used ONLY in divergent `then_b`.
+        let h = m.call(entry, f_heap, vec![k218, k7, c_false, c_false]);
+        let ann = m.call(entry, f_ann, vec![k216, h, props]);
+        m.terminate(entry, Term::CondBr(cond, then_b, exit_b));
+
+        let ld = m.call(then_b, f_ld, vec![k139, ann, k0, undef_i32, m1, k4]);
+        let _x = m.extract(then_b, ld, 0);
+        m.terminate(then_b, Term::Br(exit_b));
+        m.terminate(exit_b, Term::Ret);
+
+        let V::Inst(h_id) = h else { panic!("expected handle inst") };
+        let V::Inst(ann_id) = ann else { panic!("expected annotate inst") };
+        let mut cache = CfgAnalysis::default();
+        let _ = m.sink_and_rematerialize_cached(SinkRematMode::CrossBlockRematAndIntraBlock, &mut cache);
+        assert!(
+            m.blocks[entry].body.contains(&h_id),
+            "createHandleFromHeap(nonUniform=false) must NEVER sink into divergent CFG block"
+        );
+        assert!(
+            m.blocks[entry].body.contains(&ann_id),
+            "annotateHandle must NEVER sink into divergent CFG block"
+        );
+        assert!(!m.blocks[then_b].body.contains(&h_id));
+        assert!(!m.blocks[then_b].body.contains(&ann_id));
     }
 
     #[test]

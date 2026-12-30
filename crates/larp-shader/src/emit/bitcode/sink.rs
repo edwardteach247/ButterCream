@@ -151,6 +151,20 @@ impl Module {
                 if matches!(self.lat_dx(i), Some(DERIV_FIRST..=DERIV_LAST)) {
                     return None;
                 }
+                if let Op::Call(f, _) = &self.insts[i as usize].op {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    if matches!(
+                        name,
+                        "dx.op.createHandleFromHeap"
+                            | "dx.op.createHandleFromBinding"
+                            | "dx.op.createHandle"
+                            | "dx.op.annotateHandle"
+                    ) || name.starts_with("dx.op.wave")
+                        || name.starts_with("dx.op.quad")
+                    {
+                        return None;
+                    }
+                }
                 (forms & (SINK_PURE | SINK_READS) != 0).then_some(false)
             }
             Effect::Reads if forms & SINK_READS != 0 && self.lat_read(i).is_some() => Some(true),

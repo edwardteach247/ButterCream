@@ -3564,7 +3564,17 @@ impl Module {
                 return false;
             }
             match &inst.op {
-                Op::Call(f, _) => self.funcs[*f as usize].name.starts_with("dx.op."),
+                Op::Call(f, _) => {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    name.strip_prefix("dx.op.").is_some_and(|op| {
+                        op.starts_with("loadInput.")
+                            || op.starts_with("unary.")
+                            || op.starts_with("binary.")
+                            || op.starts_with("tertiary.")
+                            || op.starts_with("dot")
+                            || op.starts_with("legacyF")
+                    })
+                }
                 Op::Bin(op, _, _) => matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv),
                 _ => false,
             }
