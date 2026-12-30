@@ -7133,6 +7133,8 @@ impl Lanes {
                         id = candidate;
                         if win_class == 3 {
                             arrival_floor = Some(ordinary_clock);
+                        } else {
+                            arrival_floor = Some(self.lane_now[3]);
                         }
                         barrier_override = Some(candidate);
                     } else {
