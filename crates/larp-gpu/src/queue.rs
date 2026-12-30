@@ -1823,6 +1823,35 @@ impl DrainForce {
             Self::All => true,
         }
     }
+
+    #[inline]
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::QueueUpTo(..) => "present",
+            Self::All => "suspend_all",
+        }
+    }
+}
+
+/// Classifies an unmet `ValueWait` passed under a forced drain (`BNT-058`) so
+/// logs separate benign world-load CPU escapes from missing GPU `WriteBufferImmediate`
+/// signals on known GPU-written wait addresses.
+#[inline]
+fn unmet_value_wait_cause(
+    flights_write: bool,
+    submit_lane_busy: bool,
+    known_gpu_addr: bool,
+) -> &'static str {
+    if flights_write {
+        "in_flight_gpu_write"
+    } else if submit_lane_busy {
+        "submit_lane_pending"
+    } else if known_gpu_addr {
+        "known_gpu_addr_no_flight"
+    } else {
+        "cpu_or_unseen_gpu_signal"
+    }
 }
 
 /// G3-equivalent counters for presenting-queue wait escapes (BC has no `gates.rs`).
@@ -1921,8 +1950,30 @@ fn drain_held(forcing: DrainForce) -> bool {
                             UNMET_WAITS_AT_PRESENT.fetch_add(1, Ordering::Relaxed);
                             static SEEN: AtomicU64 = AtomicU64::new(0);
                             if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
+                                let (addr, bytes) = wait.place();
+                                let now = wait.now();
+                                let known_gpu_addr = KNOWN_GPU_WAIT_ADDRS.contains(addr);
+                                let flights_write =
+                                    crate::host::flights_write(addr, addr.saturating_add(bytes));
+                                let lane_busy = submit_lane_busy();
+                                let cause = unmet_value_wait_cause(
+                                    flights_write,
+                                    lane_busy,
+                                    known_gpu_addr,
+                                );
                                 tracing::warn!(
                                     queue = format_args!("{q:#x}"),
+                                    queue_kind = queue_ref.kind,
+                                    forced_by = forcing.label(),
+                                    cause,
+                                    now = ?now,
+                                    known_gpu_addr,
+                                    flights_write,
+                                    late = crate::host::late(),
+                                    submit_lane_busy = lane_busy,
+                                    drained_for_value,
+                                    remaining_held = held.len(),
+                                    waiting_queues = waiting_queues_len,
                                     ?wait,
                                     "queues: a wait for a memory value was not met at a present; the queue runs on"
                                 );
@@ -3626,6 +3677,19 @@ mod coalesce_tests {
         assert!(!DrainForce::QueueUpTo(q, 3).forces(0x2000, 0));
         assert!(DrainForce::All.forces(0x2000, 99));
         assert!(!DrainForce::None.forces(q, 0));
+        assert_eq!(DrainForce::None.label(), "none");
+        assert_eq!(DrainForce::QueueUpTo(q, 3).label(), "present");
+        assert_eq!(DrainForce::All.label(), "suspend_all");
+    }
+
+    #[test]
+    fn unmet_value_wait_cause_classifies_all_states() {
+        assert_eq!(unmet_value_wait_cause(true, true, true), "in_flight_gpu_write");
+        assert_eq!(unmet_value_wait_cause(true, false, false), "in_flight_gpu_write");
+        assert_eq!(unmet_value_wait_cause(false, true, true), "submit_lane_pending");
+        assert_eq!(unmet_value_wait_cause(false, true, false), "submit_lane_pending");
+        assert_eq!(unmet_value_wait_cause(false, false, true), "known_gpu_addr_no_flight");
+        assert_eq!(unmet_value_wait_cause(false, false, false), "cpu_or_unseen_gpu_signal");
     }
 
     #[test]
