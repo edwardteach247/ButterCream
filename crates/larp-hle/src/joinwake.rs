@@ -24,7 +24,7 @@
 use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{
-    AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::time::{Duration, Instant};
@@ -34,7 +34,7 @@ use larp_titledb::rvadb::{
     self,
     hle::joinwake::{
         CREATE_POOL, DESC_WAIT_CALL, DESC_WAIT_FN, MAIN_JOIN_RET, POOL_POP, POOLS, QUEUE_EMPTY,
-        QUEUE_POP, WAIT_RESET, WAIT_THUNK,
+        QUEUE_POP, RUN_WAIT, WAIT_RESET, WAIT_THUNK,
     },
 };
 pub(crate) use larp_titledb::rvadb::hle::joinwake::{SIGNAL_PENDING, WAKE_WORKERS};
@@ -95,6 +95,9 @@ fn stats_requested(mode: Mode) -> bool {
 // ---- places (image offsets, build b99f876b; RVAs live in larp_titledb::rvadb::hle::joinwake) ----
 
 const WAIT_RESET_PROLOGUE: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x20];
+/// `TaskGraph_RunAndWait` (`RVA 0x0509_b3e0..0x0509_b890`): `push r15; push r14; push r13`
+/// (`UNWIND_INFO ver=1 flags=0 prolog=0x19 codes=10`, zero RIP-relative, 1-arg `rcx`).
+const RUN_WAIT_PROLOGUE: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
 
 const CREATE_POOL_BYTES: [u8; 21] = [
     0x89, 0xc8, 0x49, 0x89, 0xd0, 0x89, 0xca, 0x48, 0x8d, 0x0d, 0x42, 0x32, 0x99, 0x01, 0x48, 0xc1, 0xe0, 0x06,
@@ -154,6 +157,145 @@ static DESC_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Trampoline to the original `TaskGraph_WaitAndReset` (`WAIT_RESET`) placed via
 /// `larp_loader::detour` (balanced `CALL`/`RET`, zero RSB poisoning).
 static WAIT_RESET_ORIG: AtomicUsize = AtomicUsize::new(0);
+/// Trampoline to the original `TaskGraph_RunAndWait` (`RUN_WAIT`, `BNT-073`).
+static RUN_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
+
+// ---- `BNT-073` lock-free 8-slot `TaskGraph_RunAndWait` tracker (0 alloc, 0 mutex) ----
+
+const RUN_WAIT_SLOTS: usize = 8;
+const RW_EMPTY: u8 = 0;
+const RW_FILLING: u8 = 1;
+const RW_ACTIVE: u8 = 2;
+const RW_MAX_RACE_LOGS: u64 = 16;
+
+struct RunWaitSlot {
+    state: AtomicU8,
+    told: AtomicBool,
+    tid: AtomicU32,
+    graph: AtomicUsize,
+    caller_ret: AtomicU64,
+    entered_ms: AtomicU64,
+}
+
+impl RunWaitSlot {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(RW_EMPTY),
+            told: AtomicBool::new(false),
+            tid: AtomicU32::new(0),
+            graph: AtomicUsize::new(0),
+            caller_ret: AtomicU64::new(0),
+            entered_ms: AtomicU64::new(0),
+        }
+    }
+}
+
+struct RunWaitTracker {
+    slots: [RunWaitSlot; RUN_WAIT_SLOTS],
+    races: AtomicU64,
+    overdue: AtomicU64,
+}
+
+impl RunWaitTracker {
+    const fn new() -> Self {
+        Self {
+            slots: [const { RunWaitSlot::new() }; RUN_WAIT_SLOTS],
+            races: AtomicU64::new(0),
+            overdue: AtomicU64::new(0),
+        }
+    }
+
+    fn enter(&self, graph: usize, tid: u32, caller_ret: u64, now_ms: u64) -> (Option<usize>, Option<(u32, u64, bool)>) {
+        let mut mine = None;
+        for (idx, s) in self.slots.iter().enumerate() {
+            if s.state.load(Relaxed) == RW_EMPTY
+                && s.state.compare_exchange(RW_EMPTY, RW_FILLING, Acquire, Relaxed).is_ok()
+            {
+                s.tid.store(tid, Relaxed);
+                s.graph.store(graph, Relaxed);
+                s.caller_ret.store(caller_ret, Relaxed);
+                s.entered_ms.store(now_ms, Relaxed);
+                s.told.store(false, Relaxed);
+                s.state.store(RW_ACTIVE, Release);
+                mine = Some(idx);
+                break;
+            }
+        }
+        let mut conflict = None;
+        for (idx, s) in self.slots.iter().enumerate() {
+            if Some(idx) == mine || s.state.load(Acquire) != RW_ACTIVE {
+                continue;
+            }
+            if s.graph.load(Relaxed) == graph && s.state.load(Acquire) == RW_ACTIVE {
+                let other_tid = s.tid.load(Relaxed);
+                let other_ret = s.caller_ret.load(Relaxed);
+                if s.state.load(Acquire) == RW_ACTIVE && s.graph.load(Relaxed) == graph {
+                    self.races.fetch_add(1, Relaxed);
+                    conflict = Some((other_tid, other_ret, other_tid == tid));
+                    break;
+                }
+            }
+        }
+        (mine, conflict)
+    }
+
+    fn leave(&self, slot_idx: usize) {
+        let s = &self.slots[slot_idx];
+        s.graph.store(0, Relaxed);
+        s.told.store(false, Relaxed);
+        s.state.store(RW_EMPTY, Release);
+    }
+
+    fn take_overdue(&self, now_ms: u64, threshold_ms: u64) -> [(usize, u32, u64, u64); RUN_WAIT_SLOTS] {
+        let mut out = [(0usize, 0u32, 0u64, 0u64); RUN_WAIT_SLOTS];
+        for (idx, s) in self.slots.iter().enumerate() {
+            if s.state.load(Acquire) != RW_ACTIVE {
+                continue;
+            }
+            let entered = s.entered_ms.load(Relaxed);
+            let elapsed = now_ms.saturating_sub(entered);
+            if elapsed < threshold_ms {
+                continue;
+            }
+            let graph = s.graph.load(Relaxed);
+            let tid = s.tid.load(Relaxed);
+            let ret = s.caller_ret.load(Relaxed);
+            if graph != 0
+                && s.state.load(Acquire) == RW_ACTIVE
+                && s.graph.load(Relaxed) == graph
+                && !s.told.swap(true, Relaxed)
+            {
+                self.overdue.fetch_add(1, Relaxed);
+                out[idx] = (graph, tid, ret, elapsed);
+            }
+        }
+        out
+    }
+}
+
+static RUN_WAIT_TRACKER: RunWaitTracker = RunWaitTracker::new();
+static RUN_WAIT_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+fn run_wait_now_ms() -> u64 {
+    let origin = RUN_WAIT_EPOCH.get_or_init(Instant::now);
+    u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+struct RunWaitSlotGuard(Option<usize>);
+
+impl Drop for RunWaitSlotGuard {
+    fn drop(&mut self) {
+        if let Some(idx) = self.0.take() {
+            RUN_WAIT_TRACKER.leave(idx);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RUN_WAIT_RET: Cell<u64> = const { Cell::new(0) };
+}
 
 thread_local! {
     /// Active nested `TaskGraph_WaitAndReset` join depth on this thread when
@@ -841,6 +983,50 @@ fn watch_loop() {
             C.overdue.fetch_add(1, Relaxed);
             tell_overdue(graph, now.saturating_duration_since(watch.since));
         }
+        poll_run_wait_overdue(run_wait_now_ms());
+    }
+}
+
+fn poll_run_wait_overdue(now_ms: u64) {
+    let thresh = u64::try_from(OVERDUE.as_millis()).unwrap_or(2_000);
+    let hits = RUN_WAIT_TRACKER.take_overdue(now_ms, thresh);
+    if hits.iter().all(|h| h.0 == 0) {
+        return;
+    }
+    let base = BASE.load(Acquire) as u64;
+    for (graph, tid, caller_ret, waited_ms) in hits {
+        if graph == 0 {
+            continue;
+        }
+        let (raw_count, event, pools) =
+            crate::hookguard::guard("join watch (BNT-073) TaskGraph_RunAndWait overdue dump", || {
+                // SAFETY: `graph` validated as user-space aligned ptr and held by active worker slot.
+                let (raw_count, event) = unsafe {
+                    (
+                        ((graph + 0x48) as *const u32).read_volatile(),
+                        ((graph + 0x50) as *const usize).read_volatile(),
+                    )
+                };
+                let pools: Vec<String> = (0..4)
+                    .map(|i| match state(i) {
+                        Some(p) => format!("pool{i}: {} busy of {}, {} queued", p.busy, p.n, p.queued),
+                        None => format!("pool{i}: unread"),
+                    })
+                    .collect();
+                (raw_count, event, pools.join("; "))
+            });
+        tracing::warn!(
+            tid,
+            graph = format_args!("{graph:#x}"),
+            raw_count = format_args!("{raw_count:#010x}"),
+            unfinished = unfinished_of(raw_count),
+            waiter = (raw_count & WAITER) != 0,
+            event = format_args!("{event:#x}"),
+            caller_rva = format_args!("{:#x}", caller_ret.wrapping_sub(base)),
+            waited_ms,
+            pools = %pools,
+            "join watch (BNT-073): TaskGraph_RunAndWait (+0x0509_b3e0) blocked past 2 s"
+        );
     }
 }
 
@@ -1001,6 +1187,87 @@ unsafe extern "win64" fn wait_reset_wrapper(graph: u64, ret: u64) -> u64 {
     retval
 }
 
+/// Returns the `.pdata`-registered leaf entry trampoline for sibling
+/// `TaskGraph_RunAndWait` (`RVA 0x0509_b3e0..0x0509_b890`, `BNT-073`).
+fn run_wait_detour_addr() -> Result<usize, &'static str> {
+    static ENTRY: OnceLock<Result<usize, &'static str>> = OnceLock::new();
+    *ENTRY.get_or_init(|| {
+        crate::modules::waits::pdata_stub::emit_leaf_capture_ret(
+            run_wait_wrapper as *const () as usize,
+        )
+    })
+}
+
+/// Direct Win64 wrapper for `TaskGraph_RunAndWait` (`rcx = graph`, `rdx = caller ret`).
+unsafe extern "win64" fn run_wait_wrapper(graph: u64, ret: u64) -> u64 {
+    #[cfg(test)]
+    let _ = TEST_RUN_WAIT_RET.try_with(|c| c.set(ret));
+    let orig_addr = RUN_WAIT_ORIG.load(Acquire);
+    if orig_addr == 0 {
+        std::process::abort();
+    }
+    // SAFETY: `RUN_WAIT_ORIG` is published with `Release` by `larp_loader::detour` before patching.
+    let orig: unsafe extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(orig_addr) };
+
+    let mut slot = RunWaitSlotGuard(None);
+    if (0x1_0000..0x0000_8000_0000_0000).contains(&graph) && (graph & 7) == 0 {
+        // SAFETY: plain Win32 query.
+        let tid = unsafe { GetCurrentThreadId() };
+        let (mine, conflict) = RUN_WAIT_TRACKER.enter(graph as usize, tid, ret, run_wait_now_ms());
+        slot.0 = mine;
+        if let Some((other_tid, other_ret, reentrant)) = conflict {
+            let races = RUN_WAIT_TRACKER.races.load(Relaxed);
+            if races <= RW_MAX_RACE_LOGS {
+                let base = BASE.load(Acquire) as u64;
+                tracing::warn!(
+                    races,
+                    reentrant,
+                    tid,
+                    other_tid,
+                    graph = format_args!("{graph:#x}"),
+                    caller_rva = format_args!("{:#x}", ret.wrapping_sub(base)),
+                    other_caller_rva = format_args!("{:#x}", other_ret.wrapping_sub(base)),
+                    "join watch (BNT-073): concurrent/re-entrant TaskGraph_RunAndWait (+0x0509_b3e0) on same graph"
+                );
+            }
+        }
+    }
+
+    // SAFETY: verified 1-arg `TaskGraph_RunAndWait`; invoked outside `catch_unwind` with balanced `CALL`/`RET`.
+    let retval = unsafe { orig(graph) };
+    drop(slot);
+    retval
+}
+
+unsafe fn install_run_wait(base: usize) -> bool {
+    let addr = rvadb::resolve_rva(base, RUN_WAIT);
+    // SAFETY: mapped image at `base`, no title threads running yet.
+    let found = unsafe { std::slice::from_raw_parts(addr as *const u8, RUN_WAIT_PROLOGUE.len()) };
+    if found != RUN_WAIT_PROLOGUE {
+        tracing::warn!(
+            "join watch (BNT-073): TaskGraph_RunAndWait at {:#x} mismatch ({found:02x?} != {RUN_WAIT_PROLOGUE:02x?}); skipped",
+            rvadb::retail_va(RUN_WAIT)
+        );
+        return false;
+    }
+    let stub = match run_wait_detour_addr() {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::warn!("join watch (BNT-073): failed to emit .pdata trampoline ({e}); skipped");
+            return false;
+        }
+    };
+    let _ = RUN_WAIT_EPOCH.get_or_init(Instant::now);
+    // SAFETY: 6-byte prologue verified above, zero RIP-relative, no title threads running.
+    match unsafe { larp_loader::detour(addr, &RUN_WAIT_PROLOGUE, &[], stub, &RUN_WAIT_ORIG) } {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("join watch (BNT-073): failed to hook TaskGraph_RunAndWait ({e}); skipped");
+            false
+        }
+    }
+}
+
 // ---- install & reporting ----
 
 unsafe fn verify_all_sites(base: usize) -> bool {
@@ -1132,14 +1399,16 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
             tracing::info!("join watch (RAVANA_JOIN_WATCH=0): disabled");
         }
     }
+    let run_wait_ok = unsafe { install_run_wait(base) };
     tracing::info!(
-        "join wake (LARP_JOIN_WAKE={}, stats={}, pools=4, proactive_signal={}, pending_hook={}, desc_wait={}, watch={}): hooked TaskGraph_WaitAndReset {:#x}",
+        "join wake (LARP_JOIN_WAKE={}, stats={}, pools=4, proactive_signal={}, pending_hook={}, desc_wait={}, watch={}, run_wait_watch={}): hooked TaskGraph_WaitAndReset {:#x}",
         m.text(),
         if track { "on" } else { "off" },
         proactive_ok,
         crate::joinpending::active(),
         descriptor_wait_installed(),
         WATCHER.get().is_some(),
+        run_wait_ok,
         rvadb::retail_va(WAIT_RESET),
     );
 
@@ -1262,6 +1531,15 @@ pub fn at_exit() {
     }
     if let Some(pnow) = crate::joinpending::counts() {
         crate::joinpending::line(&pnow, &[0; crate::joinpending::KINDS], snap[0], ": summary at exit");
+    }
+    let rw_races = RUN_WAIT_TRACKER.races.load(Relaxed);
+    let rw_overdue = RUN_WAIT_TRACKER.overdue.load(Relaxed);
+    if rw_races > 0 || rw_overdue > 0 {
+        tracing::warn!(
+            rw_races,
+            rw_overdue,
+            "join watch (BNT-073): exit summary for TaskGraph_RunAndWait (+0x0509_b3e0)"
+        );
     }
 }
 
@@ -1494,6 +1772,93 @@ mod tests {
             assert_eq!(got, 0x155);
             assert_eq!(TEST_LAST_RET.with(Cell::get), (caller + 9) as u64);
             WAIT_RESET_ORIG.store(prev_orig, Release);
+            let _ = VirtualFree(page as _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn run_wait_tracker_detects_concurrent_race_overdue_and_reuses_slots() {
+        let t = RunWaitTracker::new();
+        let (s0, c0) = t.enter(0x2000_0000, 10, 0xAAAA, 100);
+        assert_eq!(s0, Some(0));
+        assert_eq!(c0, None);
+
+        // Concurrent entry on same graph reports conflict with original tid/ret.
+        let (s1, c1) = t.enter(0x2000_0000, 20, 0xBBBB, 110);
+        assert_eq!(s1, Some(1));
+        assert_eq!(c1, Some((10, 0xAAAA, false)));
+        assert_eq!(t.races.load(Relaxed), 1);
+
+        // Same-thread re-entrant entry flags `reentrant=true`.
+        let (s2, c2) = t.enter(0x2000_0000, 10, 0xCCCC, 120);
+        assert_eq!(s2, Some(2));
+        assert_eq!(c2, Some((10, 0xAAAA, true)));
+
+        // Overdue fires once per slot.
+        assert_eq!(t.take_overdue(2_099, 2_000)[0].0, 0);
+        let hits = t.take_overdue(2_100, 2_000);
+        assert_eq!(hits[0], (0x2000_0000, 10, 0xAAAA, 2_000));
+        assert_eq!(hits[1].0, 0);
+        assert_eq!(t.take_overdue(3_000, 2_000)[0].0, 0);
+        assert_eq!(t.overdue.load(Relaxed), 1);
+
+        // Release frees slots cleanly for reuse.
+        t.leave(0);
+        t.leave(1);
+        t.leave(2);
+        let (s_reused, c_reused) = t.enter(0x3000_0000, 30, 0xDDDD, 3_000);
+        assert_eq!(s_reused, Some(0));
+        assert_eq!(c_reused, None);
+    }
+
+    #[test]
+    fn run_wait_detour_preserves_caller_ret_and_return_value() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        // SAFETY: isolated RWX scratch page; never mutates `BASE` or `RUN_WAIT` (`0x100 < 0x1_0000`).
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        } as usize;
+        assert_ne!(page, 0);
+        let caller = page;
+        let target = page + 0x40;
+        let rel = i32::try_from((target as isize) - ((caller + 4 + 5) as isize)).unwrap();
+        let mut caller_bytes = [
+            0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28
+            0xE8, 0, 0, 0, 0,       // call target
+            0x48, 0x83, 0xC4, 0x28, // add rsp, 0x28
+            0xC3,                   // ret
+        ];
+        caller_bytes[5..9].copy_from_slice(&rel.to_le_bytes());
+        // `push r15; push r14; push r13` (RUN_WAIT_PROLOGUE) + `lea rax, [rcx + 0x77]; pop r13; pop r14; pop r15; ret`
+        let target_bytes: [u8; 17] = [
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
+            0x48, 0x8D, 0x41, 0x77,
+            0x41, 0x5D, 0x41, 0x5E, 0x41, 0x5F,
+            0xC3,
+        ];
+        let prev_orig = RUN_WAIT_ORIG.load(Acquire);
+        unsafe {
+            std::ptr::copy_nonoverlapping(caller_bytes.as_ptr(), caller as *mut u8, caller_bytes.len());
+            std::ptr::copy_nonoverlapping(target_bytes.as_ptr(), target as *mut u8, target_bytes.len());
+            let stub = run_wait_detour_addr().expect(".pdata run_wait trampoline");
+            let mut img = 0u64;
+            let rt = windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry(
+                stub as u64,
+                &mut img,
+                std::ptr::null_mut(),
+            );
+            assert!(!rt.is_null(), "run_wait detour stub must register .pdata");
+            larp_loader::detour(target, &RUN_WAIT_PROLOGUE, &[], stub, &RUN_WAIT_ORIG)
+                .expect("detour");
+            TEST_RUN_WAIT_RET.with(|c| c.set(0));
+            let f: unsafe extern "win64" fn(u64) -> u64 = std::mem::transmute(caller);
+            let got = f(0x100);
+            assert_eq!(got, 0x177);
+            assert_eq!(TEST_RUN_WAIT_RET.with(Cell::get), (caller + 9) as u64);
+            RUN_WAIT_ORIG.store(prev_orig, Release);
             let _ = VirtualFree(page as _, 0, MEM_RELEASE);
         }
     }

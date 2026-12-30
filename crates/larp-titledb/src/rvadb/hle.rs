@@ -28,6 +28,8 @@ pub mod fov {
 pub mod joinwake {
     /// `TaskGraph_WaitAndReset` function entry.
     pub const WAIT_RESET: usize = 0x0509_8940;
+    /// `TaskGraph_RunAndWait` sibling function entry (`BNT-073`, 6-byte prologue, 17 callers).
+    pub const RUN_WAIT: usize = 0x0509_b3e0;
     /// `Job_CreatePoolN` function entry.
     pub const CREATE_POOL: usize = 0x0582_cab0;
     /// `Job_PoolPop` function entry.
