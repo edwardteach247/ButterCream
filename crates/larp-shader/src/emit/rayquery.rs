@@ -369,6 +369,55 @@ fn use_indirection_table(indirection_on: bool, direct_sm66: bool, title_limit: u
             || (title_limit > 0 && title_limit < crate::emit::shader::VIRTUAL_VIEWS_MAX))
 }
 
+/// Resolves a virtual view-heap slot through `IndirectionTable` when
+/// [`use_indirection_table`] applies (capped heaps under `LARP_DIRECT_SM66_BINDLESS=1`
+/// or legacy mode with `IndirectionTable` enabled), clamping to `title_limit` when non-zero.
+fn emit_sun_indirection_or_clamp(
+    s: &mut crate::emit::shader::Shader,
+    block: usize,
+    idx: V,
+    indirection_on: bool,
+    direct_sm66: bool,
+    title_limit: u32,
+) -> V {
+    let i32t = s.t.i32;
+    if use_indirection_table(indirection_on, direct_sm66, title_limit) {
+        let vmax = s.m.i32(crate::emit::shader::VIRTUAL_VIEWS_MAX);
+        let virt = s.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[idx, vmax]);
+        let two = s.m.i32(2);
+        let byte = s.m.bin(block, Bin::Shl, virt, two);
+        let h = s.indirection_table_handle();
+        let iu = s.m.undef(i32t);
+        let mask = s.m.i8(1);
+        let align = s.m.i32(4);
+        let ret = s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let r = s.op(
+            block,
+            "rawBufferLoad.i32",
+            Attr::ReadOnly,
+            ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let phys = s.m.extract(block, r, 0);
+        match title_limit {
+            0 => phys,
+            limit => {
+                let end = s.m.i32(limit);
+                s.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[phys, end])
+            }
+        }
+    } else {
+        match title_limit {
+            0 => idx,
+            limit => {
+                let end = s.m.i32(limit);
+                s.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[idx, end])
+            }
+        }
+    }
+}
+
 /// Iteration cap for per-candidate `Proceed` loops (matches `larp-more-better` v0.8.1).
 const RAY_QUERY_CANDIDATE_CAP: u32 = 4095;
 
@@ -1902,13 +1951,14 @@ impl<'a> Lower<'a> {
         let (load, first) = found.ok_or("a sun alpha commit site has no candidate-body +0x100 records load")?;
         let raw = self.heap_index(load, first, false)?;
         if crate::emit::direct_sm66_bindless() {
-            Ok(match crate::emit::shader::view_title_limit() {
-                0 => raw,
-                limit => {
-                    let end = self.s.m.i32(limit);
-                    self.s.op(self.cur, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[raw, end])
-                }
-            })
+            Ok(emit_sun_indirection_or_clamp(
+                self.s,
+                self.cur,
+                raw,
+                crate::emit::shader::indirection_table_enabled(),
+                true,
+                crate::emit::shader::view_title_limit(),
+            ))
         } else {
             // Strip `LARP_PACKED_T252` high shift/in-heap bits (`TABLE_SLOT_MASK`) so
             // `heap_handle` and `shift_at` receive the physical view-heap slot rather than
@@ -1954,48 +2004,16 @@ impl<'a> Lower<'a> {
     /// Resolves a record's 27-bit virtual view heap slot (`word & 0x07FFFFFFu`) without
     /// shifting past 32 bits, matching `sun_leaf_alpha.hlsli::sun_leaf_slot()`.
     fn sun_resolve_virt_slot(&mut self, block: usize, word: V) -> V {
-        let i32t = self.s.t.i32;
         let mask27 = self.s.m.i32(0x07FF_FFFF);
         let idx = self.s.m.bin(block, Bin::And, word, mask27);
-        if use_indirection_table(
+        emit_sun_indirection_or_clamp(
+            self.s,
+            block,
+            idx,
             crate::emit::shader::indirection_table_enabled(),
             crate::emit::direct_sm66_bindless(),
             crate::emit::shader::view_title_limit(),
-        ) {
-            let vmax = self.s.m.i32(crate::emit::shader::VIRTUAL_VIEWS_MAX);
-            let virt = self.s.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[idx, vmax]);
-            let two = self.s.m.i32(2);
-            let byte = self.s.m.bin(block, Bin::Shl, virt, two);
-            let h = self.s.indirection_table_handle();
-            let iu = self.s.m.undef(i32t);
-            let mask = self.s.m.i8(1);
-            let align = self.s.m.i32(4);
-            let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
-            let r = self.s.op(
-                block,
-                "rawBufferLoad.i32",
-                Attr::ReadOnly,
-                ret,
-                139,
-                &[h, byte, iu, mask, align],
-            );
-            let phys = self.s.m.extract(block, r, 0);
-            match crate::emit::shader::view_title_limit() {
-                0 => phys,
-                limit => {
-                    let end = self.s.m.i32(limit);
-                    self.s.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[phys, end])
-                }
-            }
-        } else {
-            match crate::emit::shader::view_title_limit() {
-                0 => idx,
-                limit => {
-                    let end = self.s.m.i32(limit);
-                    self.s.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[idx, end])
-                }
-            }
-        }
+        )
     }
 
     /// Native DXIL parity with `shaders/replace/sun_leaf_alpha.hlsli::sun_alpha_commits()`
@@ -4346,6 +4364,62 @@ mod tests {
         assert!(use_indirection_table(true, false, 770_622));
         assert!(!use_indirection_table(false, false, 770_622));
         assert!(!use_indirection_table(false, true, 770_622));
+    }
+
+    #[test]
+    fn sun_indirection_or_clamp_routes_capped_heap_through_indirection_table() {
+        let run = |indirection_on: bool, direct_sm66: bool, title_limit: u32| {
+            let mut s = Shader::new(false);
+            let entry = s.entry;
+            let raw = s.m.i32(42);
+            let out = emit_sun_indirection_or_clamp(
+                &mut s,
+                entry,
+                raw,
+                indirection_on,
+                direct_sm66,
+                title_limit,
+            );
+            s.m.terminate(entry, Term::Ret);
+            assert!(s.m.verify().is_ok(), "{:?}", s.m.verify());
+            let mut ind_handles = 0usize;
+            let mut raw_loads = 0usize;
+            let mut umins = Vec::new();
+            for inst in s.m.insts() {
+                if let crate::emit::bitcode::Op::Call(f, args) = &inst.op {
+                    let name = &s.m.funcs()[*f as usize].name;
+                    if name == "dx.op.createHandleFromHeap" {
+                        ind_handles += 1;
+                        assert_eq!(
+                            s.m.int_value(args[1]),
+                            Some(i64::from(crate::emit::shader::indirection_view_slot()))
+                        );
+                    } else if name.starts_with("dx.op.rawBufferLoad") {
+                        raw_loads += 1;
+                    } else if name == "dx.op.binary.i32" && s.m.int_value(args[0]) == Some(40) {
+                        umins.push(s.m.int_value(args[2]));
+                    }
+                }
+            }
+            (ind_handles, raw_loads, umins, out == raw)
+        };
+
+        let vmax = crate::emit::shader::VIRTUAL_VIEWS_MAX;
+        // Capped heap under direct SM 6.6 MUST indirect through `IndirectionTable` before clamping.
+        let (h, r, u, same) = run(true, true, 770_622);
+        assert_eq!((h, r, same), (1, 1, false));
+        assert_eq!(u, vec![Some(i64::from(vmax)), Some(770_622)]);
+
+        // Uncapped wide heap (`>= VIRTUAL_VIEWS_MAX` or `0`) bypasses `IndirectionTable`.
+        assert_eq!(run(true, true, vmax), (0, 0, vec![Some(i64::from(vmax))], false));
+        assert_eq!(run(true, true, 0), (0, 0, vec![], true));
+
+        // Legacy mode with indirection enabled always loads `IndirectionTable`.
+        assert_eq!(run(true, false, 770_622).0, 1);
+        assert_eq!(run(true, false, 770_622).1, 1);
+
+        // Indirection disabled clamps directly.
+        assert_eq!(run(false, true, 770_622), (0, 0, vec![Some(770_622)], false));
     }
 
     #[test]

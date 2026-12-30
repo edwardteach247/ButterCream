@@ -52,7 +52,8 @@ use std::collections::HashMap;
 use super::{Attr, Bin, Cast, Module, Op, ROAD_MATERIAL, V, pred};
 use crate::emit::shader::{
     PS_USER_DATA_REG, SLOT_SHIFTS, SLOT_STRIDES_COUNT, SLOT_TABLES, SLOT_TABLES_PS,
-    TABLE_SLOT_MASK, USER_DATA_SPACE, heap_view_slot, view_heap_limit,
+    TABLE_SLOT_MASK, USER_DATA_SPACE, VIRTUAL_VIEWS_MAX, heap_view_slot,
+    indirection_table_enabled, view_heap_limit,
 };
 
 /// `dx.op.sampleGrad.f32` opcode and argument positions (including opcode at `[0]`).
@@ -112,7 +113,13 @@ pub(super) fn apply(m: &mut Module) -> bool {
     if !valid_heap_layout(null_slot, heap_slot) {
         return false;
     }
-    if apply_with_layout_mode(m, null_slot, heap_slot, crate::emit::direct_sm66_bindless()) {
+    if apply_with_layout_mode_ind(
+        m,
+        null_slot,
+        heap_slot,
+        crate::emit::direct_sm66_bindless(),
+        indirection_table_enabled(),
+    ) {
         APPLIED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     } else {
@@ -127,13 +134,25 @@ pub(super) fn apply_with_layout(m: &mut Module, null_slot: u32, heap_slot: u32) 
 }
 
 /// Core IR rewrite supporting both legacy `t252`(+optional `t253`) and direct SM 6.6 bindless
-/// (`LARP_DIRECT_SM66_BINDLESS=1`, where `t252`/`t253` are omitted and the view slot is directly
-/// `umin((ud[2].x >> 5) + 55, null_slot)` at byte offset `0`).
+/// (`LARP_DIRECT_SM66_BINDLESS=1`, where `t252`/`t253` are omitted and the view slot is either
+/// indirected through `IndirectionTable` at `heap_slot + 3` on capped heaps or directly
+/// `umin((ud[2].x >> 5) + 55, null_slot)` on uncapped wide heaps).
+#[cfg(test)]
 pub(super) fn apply_with_layout_mode(
     m: &mut Module,
     null_slot: u32,
     heap_slot: u32,
     direct_sm66: bool,
+) -> bool {
+    apply_with_layout_mode_ind(m, null_slot, heap_slot, direct_sm66, true)
+}
+
+pub(super) fn apply_with_layout_mode_ind(
+    m: &mut Module,
+    null_slot: u32,
+    heap_slot: u32,
+    direct_sm66: bool,
+    indirection_on: bool,
 ) -> bool {
     if m.blocks.is_empty() || !valid_heap_layout(null_slot, heap_slot) {
         return false;
@@ -282,7 +301,21 @@ pub(super) fn apply_with_layout_mode(
         let Some(handle_ty) = sample_handle_ty else {
             return false;
         };
-        emit_unbiased_factor_direct(m, dom, handle_ty, tables, null_slot)
+        let title_limit = heap_slot.saturating_sub(1);
+        let use_indirection =
+            indirection_on && title_limit > 0 && title_limit < VIRTUAL_VIEWS_MAX;
+        if use_indirection && heap_slot.checked_add(3).is_none_or(|s| s >= null_slot) {
+            return false;
+        }
+        emit_unbiased_factor_direct(
+            m,
+            dom,
+            handle_ty,
+            tables,
+            null_slot,
+            heap_slot,
+            use_indirection,
+        )
     };
     if let Some(rest) = tail {
         let added = m.blocks[dom].body.len() - insert_at.unwrap_or(0);
@@ -544,6 +577,8 @@ fn emit_unbiased_factor_direct(
     handle_ty: crate::emit::bitcode::Ty,
     tables: V,
     null_slot: u32,
+    heap_slot: u32,
+    use_indirection: bool,
 ) -> V {
     let i32t = m.int(32);
     let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
@@ -557,10 +592,55 @@ fn emit_unbiased_factor_direct(
     let b_false = m.bool(false);
 
     // Direct SM 6.6 bindless (`LARP_DIRECT_SM66_BINDLESS=1`, no `t252`/`t253`):
-    // uint slot = umin((tables >> 5u) + 55u, NULL_SLOT);
+    // uint virt_or_slot = (tables >> 5u) + 55u;
     let t_shr = m.bin(block, Bin::LShr, tables, k_5);
     let t_idx = m.bin(block, Bin::Add, t_shr, k_55);
-    let slot = m.emit_dx_op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[t_idx, k_null]);
+    let slot = if use_indirection {
+        // Capped heap (`0 < title_limit < VIRTUAL_VIEWS_MAX`, e.g. 1M portable heap where
+        // `null_slot = 999_999` and `heap_slot = 770_623`): resolve virtual -> physical slot
+        // via `IndirectionTable` at `heap_view_slot() + 3`, matching `lower.rs` and `rayquery.rs`.
+        let title_limit = heap_slot.saturating_sub(1);
+        let k_vmax = m.i32(VIRTUAL_VIEWS_MAX);
+        let k_2 = m.i32(2);
+        let k_4 = m.i32(4);
+        let k_ind_slot = m.i32(heap_slot + 3);
+        let k_title = m.i32(title_limit);
+        let mask1 = m.i8(1);
+        let undef_i32 = m.undef(i32t);
+        let res_i32 = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+
+        let virt = m.emit_dx_op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[t_idx, k_vmax]);
+        let byte = m.bin(block, Bin::Shl, virt, k_2);
+        let ind_raw = m.emit_dx_op(
+            block,
+            "createHandleFromHeap",
+            Attr::ReadNone,
+            handle_ty,
+            218,
+            &[k_ind_slot, b_false, b_false],
+        );
+        let props_ind = m.aggregate(props_ty, &[k_11, k_0]);
+        let ind_h = m.emit_dx_op(
+            block,
+            "annotateHandle",
+            Attr::ReadNone,
+            handle_ty,
+            216,
+            &[ind_raw, props_ind],
+        );
+        let ld_phys = m.emit_dx_op(
+            block,
+            "rawBufferLoad.i32",
+            Attr::ReadOnly,
+            res_i32,
+            139,
+            &[ind_h, byte, undef_i32, mask1, k_4],
+        );
+        let phys = m.extract(block, ld_phys, 0);
+        m.emit_dx_op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[phys, k_title])
+    } else {
+        m.emit_dx_op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[t_idx, k_null])
+    };
     let h_raw = m.emit_dx_op(
         block,
         "createHandleFromHeap",
@@ -925,6 +1005,7 @@ mod tests {
         assert!(!apply_with_layout_mode(&mut s.m, 999_999, 770_623, true));
         let mut raw_loads = 0usize;
         let mut heap_handles = 0usize;
+        let mut ind_handles = 0usize;
         let mut table_handles = 0usize;
         for blk in &s.m.blocks {
             for &id in &blk.body {
@@ -932,8 +1013,11 @@ mod tests {
                 if s.m.call_args(v, "dx.op.rawBufferLoad.i32").is_some() {
                     raw_loads += 1;
                 }
-                if s.m.call_args(v, "dx.op.createHandleFromHeap").is_some() {
+                if let Some(args) = s.m.call_args(v, "dx.op.createHandleFromHeap") {
                     heap_handles += 1;
+                    if s.m.int_k(args[1]) == Some((32, 770_623 + 3)) {
+                        ind_handles += 1;
+                    }
                 }
                 if matches!(
                     s.m.host_table_slot(v),
@@ -943,15 +1027,107 @@ mod tests {
                 }
             }
         }
-        assert_eq!(raw_loads, 2, "expected render+output rawBufferLoad.i32");
-        assert!(heap_handles >= 2, "expected texture + direct SM 6.6 raw heap handle");
+        assert_eq!(raw_loads, 3, "expected IndirectionTable + render + output rawBufferLoad.i32 on capped 1M heap");
+        assert_eq!(ind_handles, 1, "expected IndirectionTable handle at heap_slot + 3 (770626)");
+        assert!(heap_handles >= 3, "expected texture + IndirectionTable + direct SM 6.6 raw heap handle");
         assert_eq!(table_handles, 0, "must not emit t252/t247/t253 handles");
         let mut dxil = s.finish();
         if let Some(path) = Validator::default_path() {
             let mut v = Validator::load(Some(&path)).unwrap();
             v.validate(&mut dxil)
-                .expect("direct SM 6.6 sample_grad_bias DXIL must validate cleanly");
+                .expect("direct SM 6.6 capped-heap indirected sample_grad_bias DXIL must validate cleanly");
         }
+    }
+
+    #[test]
+    fn apply_with_layout_direct_sm66_wide_heap_skips_indirection() {
+        use crate::emit::{
+            bitcode::Term,
+            container::SigElement,
+            shader::Shader,
+        };
+
+        let make_shader = || {
+            let mut s = Shader::new(true);
+            let entry = s.entry;
+            let i32t = s.t.i32;
+            let f32t = s.t.f32;
+            s.outputs.push(SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            });
+            let k_0 = s.m.i32(0);
+            let k_2 = s.m.i32(2);
+            let k_5 = s.m.i32(5);
+            let undef_f = s.m.undef(f32t);
+            let undef_i = s.m.undef(i32t);
+
+            let cb_h = s.user_data_handle();
+            let cb_ld = s.op(entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[cb_h, k_2]);
+            let ud2x = s.m.extract(entry, cb_ld, 0);
+            let _shr = s.m.bin(entry, Bin::LShr, ud2x, k_5);
+            let tex_h = s.heap_handle(entry, k_0, false, false, (2, 0x409));
+            let smp_h = s.sampler_handle(entry, 0);
+            let uv = s.m.f32(0.5f32.to_bits());
+            let g = s.m.f32(0.25f32.to_bits());
+            let mut acc = s.m.f32(0.0f32.to_bits());
+            for _ in 0..4 {
+                let sg = s.op(
+                    entry,
+                    "sampleGrad.f32",
+                    Attr::ReadOnly,
+                    s.t.res_ret,
+                    SAMPLE_GRAD_OPCODE as u32,
+                    &[tex_h, smp_h, uv, uv, undef_f, undef_f, undef_i, undef_i, undef_i, g, g, undef_f, g, g, undef_f, undef_f],
+                );
+                let x = s.m.extract(entry, sg, 0);
+                acc = s.m.bin(entry, Bin::Add, acc, x);
+            }
+            for col in 0..4u8 {
+                let id = s.m.i32(0);
+                let c = s.m.i8(col);
+                s.op(entry, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[id, k_0, c, acc]);
+            }
+            s.m.terminate(entry, Term::Ret);
+            s
+        };
+
+        let count_ops = |s: &Shader, ind_slot: u64| {
+            let mut raw_loads = 0usize;
+            let mut ind_handles = 0usize;
+            for blk in &s.m.blocks {
+                for &id in &blk.body {
+                    let v = V::Inst(id);
+                    if s.m.call_args(v, "dx.op.rawBufferLoad.i32").is_some() {
+                        raw_loads += 1;
+                    }
+                    if let Some(args) = s.m.call_args(v, "dx.op.createHandleFromHeap")
+                        && s.m.int_k(args[1]) == Some((32, ind_slot))
+                    {
+                        ind_handles += 1;
+                    }
+                }
+            }
+            (raw_loads, ind_handles)
+        };
+
+        // Uncapped 2M heap skips `IndirectionTable` lookup even with `indirection_on = true`.
+        let mut wide = make_shader();
+        assert!(apply_with_layout_mode_ind(&mut wide.m, 2_097_151, 1_867_775, true, true));
+        assert_eq!(count_ops(&wide, 1_867_775 + 3), (2, 0));
+
+        // Capped 1M heap with `indirection_on = false` skips `IndirectionTable` lookup.
+        let mut capped_no_ind = make_shader();
+        assert!(apply_with_layout_mode_ind(&mut capped_no_ind.m, 999_999, 770_623, true, false));
+        assert_eq!(count_ops(&capped_no_ind, 770_623 + 3), (2, 0));
     }
 
     #[test]

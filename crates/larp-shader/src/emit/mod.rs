@@ -655,7 +655,7 @@ pub fn heap_first_lane() -> bool {
     amd_default(asked, HOST_VENDOR.load(std::sync::atomic::Ordering::Relaxed), on_wine())
 }
 
-/// `LARP_REPEATED_TESTS`: AMD RDNA 3/3.5 jump threading (`Module::thread()`,
+/// `LARP_REPEATED_TESTS`: AMD RDNA (all generations; `WL-S07` / `dd24ff46`) jump threading (`Module::thread()`,
 /// `17-revive` / `JAXE 735b23a`). Default ON on AMD (`host_amd()`), OFF elsewhere.
 pub fn repeated_tests_enabled() -> bool {
     static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();

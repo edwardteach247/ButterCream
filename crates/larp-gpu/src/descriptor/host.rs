@@ -2354,18 +2354,19 @@ pub(crate) fn probe_view_limit() {
         larp_shader::emit::set_view_title_limit(end);
         let indirection_on = super::indirection::indirection_table_enabled();
         let sm66_capable = crate::grc_flush::direct_manifest::sm66_capable();
-        let direct_sm66_on = !capped_heap
-            && crate::grc_flush::direct_sm66_native_predicate(
-                matches!(
-                    crate::grc_flush::boot_flush_mode(),
-                    crate::grc_flush::FlushMode::Native
-                ),
-                crate::grc_flush::direct_manifest::direct_sm66_bindless_env_enabled(),
-                crate::grc_flush::direct_manifest::user_data_dense_env_enabled(),
-                larp_shader::emit::direct_sm66_bindless(),
-                indirection_on,
-                sm66_capable,
-            );
+        let direct_sm66_on = crate::grc_flush::direct_sm66_shader_predicate(
+            matches!(
+                crate::grc_flush::boot_flush_mode(),
+                crate::grc_flush::FlushMode::Native
+            ),
+            crate::grc_flush::direct_manifest::direct_sm66_bindless_env_enabled(),
+            crate::grc_flush::direct_manifest::user_data_dense_env_enabled(),
+            larp_shader::emit::direct_sm66_bindless(),
+            indirection_on,
+            capped_heap,
+            sm66_capable,
+        );
+        let direct_sm66_indirected = capped_heap && direct_sm66_on;
         larp_shader::emit::set_indirection_table(indirection_on);
         larp_shader::emit::set_direct_sm66_bindless(direct_sm66_on);
         tracing::info!(
@@ -2374,6 +2375,7 @@ pub(crate) fn probe_view_limit() {
             indirection_on,
             sm66_capable,
             direct_sm66_on,
+            direct_sm66_indirected,
             "host view heaps: resolved SM 6.6 bindless / IndirectionTable lockstep"
         );
     });
@@ -13132,5 +13134,39 @@ mod tests {
             assert!(!heap.keeps(slot));
             assert!(heap.dirty_ring.epoch() > epoch_before);
         }
+    }
+
+    #[test]
+    fn bnt105_capped_heap_allows_indirected_sm66_shader_only() {
+        let capped_title = title_end(PORTABLE_VIEWS);
+        assert!(capped_title > 0 && capped_title < super::indirection::VIRTUAL_VIEWS_MAX);
+        let wide_title = title_end(2_097_152);
+        assert!(wide_title >= super::indirection::VIRTUAL_VIEWS_MAX);
+
+        // Capped heap + explicit LARP_DIRECT_SM66_BINDLESS=1 + indirection ON + SM6.6:
+        // shader emits indirected SM 6.6 while un-indirected 1:1 native flush stays OFF.
+        assert!(crate::grc_flush::direct_sm66_shader_predicate(
+            true, true, true, true, true, true, true
+        ));
+        assert!(!crate::grc_flush::direct_sm66_native_predicate(
+            true, true, true, true, true, true
+        ));
+        // Default OFF (`shader_direct = false`) stays OFF on both capped and uncapped heaps.
+        assert!(!crate::grc_flush::direct_sm66_shader_predicate(
+            true, true, true, false, true, true, true
+        ));
+        assert!(!crate::grc_flush::direct_sm66_shader_predicate(
+            true, true, true, false, false, false, true
+        ));
+        // Capped heap with `indirection_on = false`, `!sm66`, or verify-flush fails closed.
+        assert!(!crate::grc_flush::direct_sm66_shader_predicate(
+            true, true, true, true, false, true, true
+        ));
+        assert!(!crate::grc_flush::direct_sm66_shader_predicate(
+            true, true, true, true, true, true, false
+        ));
+        assert!(!crate::grc_flush::direct_sm66_shader_predicate(
+            false, true, true, true, true, true, true
+        ));
     }
 }
