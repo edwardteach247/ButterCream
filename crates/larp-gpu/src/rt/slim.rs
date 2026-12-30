@@ -286,15 +286,71 @@ pub(super) fn compact_title_spill_eligible(
 /// (avg `191 KiB` in `3.6.0-after`) queued in `WAITING`.
 pub(super) const REHYDRATE_COMPACT_MIN_BYTES: u64 = 16 << 10;
 
-/// Per-submission compaction throttling (`17-revive 8e77947`): caps amortized
-/// rehydrated BLAS compaction copies at `<= 4 BLASes` and `<= 16 MiB` per
-/// submission epoch while guaranteeing forward progress on single `> 16 MiB` BLASes.
+/// Per-submission compaction throttling (`17-revive 8e77947`): calm pacing
+/// caps amortized rehydrated BLAS compaction copies at `<= 4 BLASes` and
+/// `<= 16 MiB` per submission epoch while guaranteeing forward progress on single
+/// oversized BLASes. Under `STAGING_SLABS` backlog or VRAM pressure (`BNT-153`),
+/// lifts to `MOST_A_FRAME` (`32`) / `96 MiB` per submission, `8`-frame `MIN_AGE`,
+/// and `256`-entry scan window with largest-first ordering.
 const COMPACT_SUBMISSION_MAX_COUNT: usize = 4;
 const COMPACT_SUBMISSION_MAX_BYTES: u64 = 16 << 20;
+const COMPACT_BACKLOG_MAX_BYTES: u64 = 96 << 20;
+const COMPACT_BACKLOG_MIN_AGE: u64 = 8;
+const BACKLOG_STAGING_BYTES: u64 = 256 << 20;
+const BACKLOG_WAITING_LEN: usize = 64;
 /// Bounded per-frame dead-entry prune and live-entry scan limits inside `compact_waiting`
 /// so large `WAITING` queues never hold `WAITING` or `MAP.read()` across thousands of entries.
 const COMPACT_PRUNE_CAP: usize = 256;
 const COMPACT_SCAN_CAP: usize = 64;
+const COMPACT_BACKLOG_SCAN_CAP: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CompactDrainPolicy {
+    max_count: usize,
+    max_bytes: u64,
+    min_age: u64,
+    scan_cap: usize,
+    backlog: bool,
+}
+
+#[inline]
+const fn compact_drain_policy(
+    staging_bytes: u64,
+    waiting_len: usize,
+    over_target: bool,
+) -> CompactDrainPolicy {
+    let backlog =
+        staging_bytes >= BACKLOG_STAGING_BYTES || waiting_len >= BACKLOG_WAITING_LEN || over_target;
+    if backlog {
+        CompactDrainPolicy {
+            max_count: MOST_A_FRAME,
+            max_bytes: COMPACT_BACKLOG_MAX_BYTES,
+            min_age: COMPACT_BACKLOG_MIN_AGE,
+            scan_cap: COMPACT_BACKLOG_SCAN_CAP,
+            backlog: true,
+        }
+    } else {
+        CompactDrainPolicy {
+            max_count: COMPACT_SUBMISSION_MAX_COUNT,
+            max_bytes: COMPACT_SUBMISSION_MAX_BYTES,
+            min_age: MIN_AGE,
+            scan_cap: COMPACT_SCAN_CAP,
+            backlog: false,
+        }
+    }
+}
+
+/// Orders ready compaction candidates when draining a backlog (`BNT-153`):
+/// dedicated uncompacted BLASes (`from_size > slab_own`, which spill into
+/// `CreateCommittedResource` above `CardBlas` heap size) go first, largest first,
+/// so a few copies reclaim tens of MiB immediately instead of tiny entries.
+fn prioritize_largest_first<T>(items: &mut [T], slab_own: u64, size_of_item: impl Fn(&T) -> u64) {
+    items.sort_by(|a, b| {
+        let sa = size_of_item(a);
+        let sb = size_of_item(b);
+        (sb > slab_own).cmp(&(sa > slab_own)).then_with(|| sb.cmp(&sa))
+    });
+}
 
 #[derive(Clone, Copy)]
 struct CompactSubmissionBudget {
@@ -314,25 +370,36 @@ impl CompactSubmissionBudget {
     }
 
     #[inline]
-    fn count_full(&self) -> bool {
-        self.count >= COMPACT_SUBMISSION_MAX_COUNT
+    fn count_full_for(&self, max_count: usize) -> bool {
+        self.count >= max_count
     }
 
-    fn try_admit(&mut self, epoch: u64, size: u64) -> bool {
+    #[cfg(test)]
+    #[inline]
+    fn count_full(&self) -> bool {
+        self.count_full_for(COMPACT_SUBMISSION_MAX_COUNT)
+    }
+
+    fn try_admit_with(&mut self, epoch: u64, size: u64, max_count: usize, max_bytes: u64) -> bool {
         if self.epoch != epoch {
             self.epoch = epoch;
             self.count = 0;
             self.bytes = 0;
         }
-        if self.count >= COMPACT_SUBMISSION_MAX_COUNT {
+        if self.count >= max_count {
             return false;
         }
-        if self.count > 0 && self.bytes.saturating_add(size) > COMPACT_SUBMISSION_MAX_BYTES {
+        if self.count > 0 && self.bytes.saturating_add(size) > max_bytes {
             return false;
         }
         self.count += 1;
         self.bytes = self.bytes.saturating_add(size);
         true
+    }
+
+    #[cfg(test)]
+    fn try_admit(&mut self, epoch: u64, size: u64) -> bool {
+        self.try_admit_with(epoch, size, COMPACT_SUBMISSION_MAX_COUNT, COMPACT_SUBMISSION_MAX_BYTES)
     }
 }
 
@@ -368,8 +435,8 @@ enum Verdict {
     Compact(u64),
 }
 
-fn verdict(age: u64, size: u64, written: u64) -> Verdict {
-    if age < MIN_AGE {
+fn verdict_with(age: u64, min_age: u64, size: u64, written: u64) -> Verdict {
+    if age < min_age {
         return Verdict::Young;
     }
     if written == 0 {
@@ -382,6 +449,11 @@ fn verdict(age: u64, size: u64, written: u64) -> Verdict {
     } else {
         Verdict::Compact(len)
     }
+}
+
+#[cfg(test)]
+fn verdict(age: u64, size: u64, written: u64) -> Verdict {
+    verdict_with(age, MIN_AGE, size, written)
 }
 
 struct Waiting {
@@ -522,16 +594,22 @@ pub(super) fn compact_waiting(
     defer_list: Option<&HostList>,
     compute_pending: Option<&Arc<buildq::Pending>>,
 ) {
-    if WAITING_LEN.load(Ordering::Acquire) == 0 {
+    let waiting_len = WAITING_LEN.load(Ordering::Acquire);
+    if waiting_len == 0 {
         return;
     }
     let now = crate::frame::current();
     if LOOKED.load(Ordering::Relaxed) == now || LOOKED.swap(now, Ordering::Relaxed) == now {
         return;
     }
+    let policy = compact_drain_policy(
+        super::STAGING_SLABS_BYTES.load(Ordering::Relaxed),
+        waiting_len,
+        crate::cardmem::over_target(),
+    );
     let epoch = crate::host::submissions().0;
     let mut local = SUBMISSION_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).snapshot(epoch);
-    if local.count_full() {
+    if local.count_full_for(policy.max_count) {
         return;
     }
     let (taken, pruned) = {
@@ -539,9 +617,9 @@ pub(super) fn compact_waiting(
         let res = pop_aged_bounded(
             &mut q,
             now,
-            MIN_AGE,
+            policy.min_age,
             COMPACT_PRUNE_CAP,
-            COMPACT_SCAN_CAP,
+            policy.scan_cap,
             |w| w.at,
             |w| w.lease.strong_count() == 0 || w.post.strong_count() == 0,
         );
@@ -556,6 +634,7 @@ pub(super) fn compact_waiting(
         return;
     }
     let mut back = Vec::new();
+    let mut candidates = Vec::new();
     let mut jobs = Vec::new();
     let mut held = Vec::new();
     let (mut ended, mut unread, mut not_worth) = (0u64, 0u64, 0u64);
@@ -576,16 +655,12 @@ pub(super) fn compact_waiting(
             };
             // Non-blocking read: never stall under `MAP.read()` waiting for an in-flight compute build.
             let written = s.compacted.as_ref().map_or(0, |slot| Structure::qword_nowait_at(slot, done_fence));
-            match verdict(now.saturating_sub(w.at), s.size, written) {
+            match verdict_with(now.saturating_sub(w.at), policy.min_age, s.size, written) {
                 Verdict::Young | Verdict::Unread => back.push(w),
                 Verdict::GiveUp => unread += 1,
                 Verdict::NotWorth => not_worth += 1,
                 Verdict::Compact(compacted_len) => {
-                    if !local.try_admit(epoch, compacted_len) {
-                        back.push(w);
-                        continue;
-                    }
-                    jobs.push(Job {
+                    let job = Job {
                         name: w.name,
                         lease,
                         post,
@@ -595,15 +670,43 @@ pub(super) fn compact_waiting(
                         from_size: s.size,
                         written,
                         compacted_len,
-                    });
-                    if local.count_full() || jobs.len() >= MOST_A_FRAME {
-                        break;
+                    };
+                    if policy.backlog {
+                        candidates.push(job);
+                    } else if !local.try_admit_with(
+                        epoch,
+                        compacted_len,
+                        policy.max_count,
+                        policy.max_bytes,
+                    ) {
+                        back.push(w);
+                    } else {
+                        jobs.push(job);
+                        if local.count_full_for(policy.max_count) {
+                            break;
+                        }
                     }
                 }
             }
         }
     }
     drop(held);
+    if !candidates.is_empty() {
+        prioritize_largest_first(&mut candidates, super::slab_size() / 2, |j| j.from_size);
+        for j in candidates {
+            if local.try_admit_with(epoch, j.compacted_len, policy.max_count, policy.max_bytes) {
+                jobs.push(j);
+            } else {
+                back.push(Waiting {
+                    name: j.name,
+                    lease: Arc::downgrade(&j.lease),
+                    post: Arc::downgrade(&j.post),
+                    slot: j.slot,
+                    at: j.at,
+                });
+            }
+        }
+    }
     if ended > 0 {
         add(S_ENDED, ended);
     }
@@ -617,7 +720,7 @@ pub(super) fn compact_waiting(
         let mut admitted = Vec::with_capacity(jobs.len());
         let mut b = SUBMISSION_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
         for j in jobs {
-            if b.try_admit(epoch, j.compacted_len) {
+            if b.try_admit_with(epoch, j.compacted_len, policy.max_count, policy.max_bytes) {
                 admitted.push(j);
             } else {
                 back.push(Waiting {
@@ -633,6 +736,10 @@ pub(super) fn compact_waiting(
         jobs = admitted;
     }
     if !back.is_empty() || iter.len() > 0 {
+        if policy.backlog && back.len() > 1 {
+            // Keep `WAITING` monotonic in insertion frame so `pop_aged_bounded` never stops behind a newer entry.
+            back.sort_by_key(|w| w.at);
+        }
         let mut q = WAITING.lock().unwrap_or_else(|e| e.into_inner());
         for w in iter.rev() {
             q.push_front(w);
@@ -1145,5 +1252,65 @@ mod tests {
         assert!(!can_land_with(true, true, Some(&lost_fence), fence_done(42)));
         assert!(!can_land_with(true, false, Some(&done_fence), fence_done(41)));
         assert!(can_land_with(true, false, Some(&done_fence), fence_done(42)));
+    }
+
+    #[test]
+    fn bnt153_backlog_policy_lifts_limits_and_orders_largest_dedicated_first() {
+        let calm = compact_drain_policy(BACKLOG_STAGING_BYTES - 1, BACKLOG_WAITING_LEN - 1, false);
+        assert_eq!(
+            calm,
+            CompactDrainPolicy {
+                max_count: COMPACT_SUBMISSION_MAX_COUNT,
+                max_bytes: COMPACT_SUBMISSION_MAX_BYTES,
+                min_age: MIN_AGE,
+                scan_cap: COMPACT_SCAN_CAP,
+                backlog: false,
+            }
+        );
+        for (staging, waiting, over) in [
+            (BACKLOG_STAGING_BYTES, 0, false),
+            (0, BACKLOG_WAITING_LEN, false),
+            (0, 0, true),
+        ] {
+            let p = compact_drain_policy(staging, waiting, over);
+            assert_eq!(
+                p,
+                CompactDrainPolicy {
+                    max_count: MOST_A_FRAME,
+                    max_bytes: COMPACT_BACKLOG_MAX_BYTES,
+                    min_age: COMPACT_BACKLOG_MIN_AGE,
+                    scan_cap: COMPACT_BACKLOG_SCAN_CAP,
+                    backlog: true,
+                }
+            );
+            assert_eq!(verdict_with(COMPACT_BACKLOG_MIN_AGE - 1, p.min_age, 64 << 10, 20_000), Verdict::Young);
+            assert_eq!(verdict_with(COMPACT_BACKLOG_MIN_AGE, p.min_age, 64 << 10, 20_000), Verdict::Compact(20_224));
+        }
+
+        let mut b = CompactSubmissionBudget::new();
+        let bp = compact_drain_policy(BACKLOG_STAGING_BYTES, 0, false);
+        for _ in 0..MOST_A_FRAME {
+            assert!(b.try_admit_with(5, 2 << 20, bp.max_count, bp.max_bytes));
+        }
+        assert!(!b.try_admit_with(5, 2 << 20, bp.max_count, bp.max_bytes));
+        assert!(b.count_full_for(bp.max_count));
+        // Byte cap stops at 96 MiB even with count slots remaining.
+        assert!(b.try_admit_with(6, 64 << 20, bp.max_count, bp.max_bytes));
+        assert!(!b.try_admit_with(6, 40 << 20, bp.max_count, bp.max_bytes));
+        assert!(b.try_admit_with(6, 32 << 20, bp.max_count, bp.max_bytes));
+
+        let mut items: Vec<(&str, u64)> = vec![
+            ("tiny", 32 << 10),
+            ("slab_edge", 2 << 20),
+            ("committed_9m", 9 << 20),
+            ("mid_512k", 512 << 10),
+            ("committed_24m", 24 << 20),
+            ("committed_3m", 3 << 20),
+        ];
+        prioritize_largest_first(&mut items, 2 << 20, |e| e.1);
+        assert_eq!(
+            items.iter().map(|e| e.0).collect::<Vec<_>>(),
+            vec!["committed_24m", "committed_9m", "committed_3m", "slab_edge", "mid_512k", "tiny"]
+        );
     }
 }
