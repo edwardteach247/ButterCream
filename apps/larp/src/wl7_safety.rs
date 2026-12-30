@@ -1231,11 +1231,25 @@ unsafe fn bnt139_gather_inner(
         if raw_count as usize > s::MAX_ENTRIES {
             warn_bnt139_skipped_once("count_clamped", 0, raw_count as usize, 0);
         }
-        let mut a0 = [0.0f32; s::MAX_ENTRIES];
-        let mut a1 = [0.0f32; s::MAX_ENTRIES];
-        let mut a2 = [0.0f32; s::MAX_ENTRIES];
-        let mut a3 = [0.0f32; s::MAX_ENTRIES];
-        populate(a0.as_mut_ptr(), a1.as_mut_ptr(), a2.as_mut_ptr(), a3.as_mut_ptr());
+        // Retail `+0xf091c0` writes all four `f32[1024]` output arrays with aligned
+        // `vmovaps xmmword` stores (`r14`, `rbx`, `r8`, `rdx`), matching retail's
+        // 16-byte-aligned `[rsp + 0x20/0x1020/0x2020/0x3020]` stack buffers.
+        #[repr(C, align(16))]
+        struct AlignedFloats([f32; rva::bnt139::MAX_ENTRIES]);
+        let mut a0 = AlignedFloats([0.0f32; s::MAX_ENTRIES]);
+        let mut a1 = AlignedFloats([0.0f32; s::MAX_ENTRIES]);
+        let mut a2 = AlignedFloats([0.0f32; s::MAX_ENTRIES]);
+        let mut a3 = AlignedFloats([0.0f32; s::MAX_ENTRIES]);
+        populate(
+            a0.0.as_mut_ptr(),
+            a1.0.as_mut_ptr(),
+            a2.0.as_mut_ptr(),
+            a3.0.as_mut_ptr(),
+        );
+        let a0 = &a0.0;
+        let a1 = &a1.0;
+        let a2 = &a2.0;
+        let a3 = &a3.0;
         let cap = usize::from(out_cap_slot.read());
         if count > cap {
             let old_count = u32::from(out_count_slot.read());
@@ -1787,7 +1801,10 @@ mod tests {
             a3: *mut f32,
         ) {
             POP_CALLS.fetch_add(1, Ordering::Relaxed);
-            // SAFETY: caller passes `[f32; 1024]` arrays.
+            for (name, p) in [("a0", a0), ("a1", a1), ("a2", a2), ("a3", a3)] {
+                assert_eq!((p as usize) % 16, 0, "{name} must be 16-byte aligned for vmovaps");
+            }
+            // SAFETY: caller passes 16-byte-aligned `[f32; 1024]` arrays.
             unsafe {
                 for i in 0..4usize {
                     a0.add(i).write(10.0 + i as f32);
