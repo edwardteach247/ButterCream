@@ -55,6 +55,11 @@ use super::host::GraphicsState;
 
 const FILE: &str = "created-pipelines.bin";
 const FILE_IDX: &str = "created-pipelines.idx";
+#[cfg(windows)]
+const SAVE_LOCK_FILE: &str = "created-pipelines.lock";
+const SAVE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(windows)]
+const SAVE_LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(25);
 const FILE_IDX_MAGIC: &[u8; 8] = b"BCPIDX1\0";
 const FILE_IDX_SCHEMA: u32 = 1;
 const FILE_IDX_HDR: usize = 8 + 4 + 4 + 8 + 32 + 32 + 4 + 4; // 96 bytes
@@ -380,7 +385,9 @@ struct Disk {
     shaders: crate::host::FastSet<CompactKey8>,
     shaders_whole: u64,
     quads: crate::host::FastSet<CompactKey16>,
+    quads_len: u64,
     used: crate::host::FastSet<CompactKey16>,
+    used_len: u64,
     dispatched: crate::host::FastSet<CompactKey16>,
     dispatched_loaded: bool,
 }
@@ -405,13 +412,17 @@ impl Disk {
             shaders.insert(CompactKey8::from_raw(entry.full_blake3[..8].try_into().unwrap()));
         }
         let shaders_whole = shd_idx.whole;
+        let quads_len = std::fs::metadata(dir.join(QUADS_FILE)).map(|m| m.len()).unwrap_or(0);
+        let used_len = std::fs::metadata(dir.join(USED_FILE)).map(|m| m.len()).unwrap_or(0);
         Ok(Self {
             keys,
             whole,
             shaders,
             shaders_whole,
             quads: read_packed_lines(dir, QUADS_FILE),
+            quads_len,
             used: read_packed_lines(dir, USED_FILE),
+            used_len,
             dispatched: crate::host::FastSet::default(),
             dispatched_loaded: false,
         })
@@ -620,6 +631,97 @@ fn append_shaders(path: &Path, whole: u64, shaders: &[Arc<Shader>]) -> io::Resul
     )
 }
 
+/// Cross-process exclusive byte-range lock on `created-pipelines.lock` so
+/// overlapping `larp.exe` processes never append duplicate catalog records or
+/// truncate each other's writes.
+struct SaveLock {
+    #[cfg(windows)]
+    file: File,
+}
+
+impl SaveLock {
+    fn acquire(dir: &Path, timeout: std::time::Duration) -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+            use windows_sys::Win32::Storage::FileSystem::{
+                LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+            };
+            use windows_sys::Win32::System::IO::OVERLAPPED;
+
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(dir.join(SAVE_LOCK_FILE))?;
+            let handle = file.as_raw_handle().cast();
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                // SAFETY: plain zeroed `OVERLAPPED` locks byte 0 while `file` lives.
+                let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+                let ok = unsafe {
+                    LockFileEx(
+                        handle,
+                        LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                        0,
+                        1,
+                        0,
+                        &mut ov,
+                    )
+                };
+                if ok != 0 {
+                    return Ok(Self { file });
+                }
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(ERROR_LOCK_VIOLATION as i32) {
+                    return Err(err);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "timed out waiting for created-pipelines.lock",
+                    ));
+                }
+                std::thread::sleep(SAVE_LOCK_RETRY);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (dir, timeout);
+            Ok(Self {})
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SaveLock {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+
+        // SAFETY: unlocks byte 0 on the handle we locked before `self.file` closes.
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        unsafe {
+            let _ = UnlockFileEx(self.file.as_raw_handle().cast(), 0, 1, 0, &mut ov);
+        }
+    }
+}
+
+fn has_pending_save(noted: &Mutex<Option<Noted>>) -> bool {
+    let guard = noted.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(n) = guard.as_ref() else {
+        return false;
+    };
+    !n.fresh.is_empty()
+        || !n.fresh_shaders.is_empty()
+        || !n.fresh_quads.is_empty()
+        || !n.fresh_used.is_empty()
+        || !n.fresh_dispatched.is_empty()
+}
+
 /// Appends what was put aside and the files lack: the containers first,
 /// so that the list names no shader the store has not. How many creations
 /// it wrote and how many the list holds then; `None` with no cache folder
@@ -627,8 +729,18 @@ fn append_shaders(path: &Path, whole: u64, shaders: &[Arc<Shader>]) -> io::Resul
 /// again.
 pub(crate) fn save() -> Option<io::Result<(usize, usize)>> {
     let dir = super::blobs::dir()?;
-    // Held over the writes: one save at a time.
+    // Held over the writes: one save at a time in-process and cross-process.
     let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
+    if !has_pending_save(&NOTED) {
+        return None;
+    }
+    if let Err(error) = std::fs::create_dir_all(dir) {
+        return Some(Err(error));
+    }
+    let _lock = match SaveLock::acquire(dir, SAVE_LOCK_TIMEOUT) {
+        Ok(lock) => lock,
+        Err(error) => return Some(Err(error)),
+    };
     save_to(dir, &mut disk, &NOTED, append_shaders)
 }
 
@@ -671,7 +783,24 @@ fn save_to(
         return Some(Err(error));
     }
     let disk = match disk {
-        Some(disk) => disk,
+        Some(disk) => {
+            let bin_len = std::fs::metadata(dir.join(FILE)).map(|m| m.len()).unwrap_or(0);
+            let shd_len = std::fs::metadata(dir.join(SHADERS_FILE)).map(|m| m.len()).unwrap_or(0);
+            if bin_len != disk.whole || shd_len != disk.shaders_whole {
+                match Disk::read(dir) {
+                    Ok(fresh_disk) => {
+                        *disk = fresh_disk;
+                        disk
+                    }
+                    Err(error) => {
+                        put_back(fresh_shaders, fresh, fresh_quads, fresh_used, fresh_dispatched);
+                        return Some(Err(error));
+                    }
+                }
+            } else {
+                disk
+            }
+        }
         slot => match Disk::read(dir) {
             Ok(index) => slot.insert(index),
             Err(error) => {
@@ -680,6 +809,20 @@ fn save_to(
             }
         },
     };
+    if !fresh_quads.is_empty() {
+        let quads_len = std::fs::metadata(dir.join(QUADS_FILE)).map(|m| m.len()).unwrap_or(0);
+        if quads_len != disk.quads_len {
+            disk.quads = read_packed_lines(dir, QUADS_FILE);
+            disk.quads_len = quads_len;
+        }
+    }
+    if !fresh_used.is_empty() {
+        let used_len = std::fs::metadata(dir.join(USED_FILE)).map(|m| m.len()).unwrap_or(0);
+        if used_len != disk.used_len {
+            disk.used = read_packed_lines(dir, USED_FILE);
+            disk.used_len = used_len;
+        }
+    }
     let new_shaders: Vec<_> = fresh_shaders
         .into_iter()
         .filter(|s| {
@@ -717,7 +860,12 @@ fn save_to(
     if !new_quads.is_empty() {
         let text = new_quads.iter().map(|key| format!("{key}\n")).collect::<String>();
         match append_lines_checked(&dir.join(QUADS_FILE), &text, true) {
-            Ok(()) => disk.quads.extend(new_quads),
+            Ok(()) => {
+                disk.quads.extend(new_quads);
+                disk.quads_len = std::fs::metadata(dir.join(QUADS_FILE))
+                    .map(|m| m.len())
+                    .unwrap_or(disk.quads_len + text.len() as u64);
+            }
             Err(e) => {
                 put_back(Vec::new(), Vec::new(), new_quads, new_used, fresh_dispatched);
                 return Some(Err(e));
@@ -730,6 +878,9 @@ fn save_to(
             Ok(()) => {
                 let added = new_used.len();
                 disk.used.extend(new_used);
+                disk.used_len = std::fs::metadata(dir.join(USED_FILE))
+                    .map(|m| m.len())
+                    .unwrap_or(disk.used_len + text.len() as u64);
                 tracing::info!(added, total_used = disk.used.len(), "pipelines: recorded drawn graphics keys for warm residency");
             }
             Err(e) => {
@@ -1114,6 +1265,14 @@ fn key_bytes_of_prepared(prepared: &PreparedListed<'_>) -> [u8; 16] {
     super::make::key_bytes_of(iter, graphics.as_ref())
 }
 
+fn dedup_pipeline_entries(entries: &mut Vec<PipelineIdxEntry>) -> usize {
+    let mut seen: crate::host::FastSet<[u8; 16]> =
+        crate::host::FastSet::with_capacity_and_hasher(entries.len(), Default::default());
+    let before = entries.len();
+    entries.retain(|entry| seen.insert(entry.pipeline_key));
+    before - entries.len()
+}
+
 fn index_pipelines_from(bin_bytes: &[u8], start_offset: u64, entries: &mut Vec<PipelineIdxEntry>) -> u64 {
     if !bin_bytes.starts_with(TAG) {
         return 0;
@@ -1122,13 +1281,24 @@ fn index_pipelines_from(bin_bytes: &[u8], start_offset: u64, entries: &mut Vec<P
     if start > bin_bytes.len() {
         return start_offset;
     }
+    let mut seen: crate::host::FastSet<[u8; 16]> =
+        crate::host::FastSet::with_capacity_and_hasher(entries.len(), Default::default());
+    for existing in entries.iter() {
+        seen.insert(existing.pipeline_key);
+    }
     let mut at = Reader(&bin_bytes[start..]);
     let mut whole = start;
+    let mut deduped = 0usize;
     while let Some(len) = at.u32() {
         let Some(body) = at.bytes(len as usize) else { break };
         let Some(prepared) = prepare_listed_body(body) else { break };
         let offset = (whole + 4) as u64;
         whole += 4 + len as usize;
+        let pipeline_key = key_bytes_of_prepared(&prepared);
+        if !seen.insert(pipeline_key) {
+            deduped += 1;
+            continue;
+        }
         let raw = prepared.shaders_slice();
         let is_compute = raw.len() == 1 && raw[0].0 == "compute";
         let has_state = prepared.state.is_some();
@@ -1145,13 +1315,20 @@ fn index_pipelines_from(bin_bytes: &[u8], start_offset: u64, entries: &mut Vec<P
         }
         let primary_hash = raw.first().map_or(0, |&(_, h)| h);
         entries.push(PipelineIdxEntry {
-            pipeline_key: key_bytes_of_prepared(&prepared),
+            pipeline_key,
             shader_set_sig: super::make::shader_set_sig_raw(raw),
             primary_hash,
             offset,
             len,
             flags,
         });
+    }
+    if deduped > 0 {
+        tracing::info!(
+            deduped,
+            unique = entries.len(),
+            "pipeline catalog: skipped duplicate pipeline keys"
+        );
     }
     whole as u64
 }
@@ -1167,12 +1344,24 @@ fn load_or_build_pipeline_index(bin_bytes: &[u8], idx_path: Option<&Path>) -> Pi
             || (Vec::new(), TAG.len() as u64, false),
             |(e, w)| (e, w, true),
         );
+    let deduped_cached = if from_cache {
+        dedup_pipeline_entries(&mut entries)
+    } else {
+        0
+    };
+    if deduped_cached > 0 {
+        tracing::info!(
+            deduped = deduped_cached,
+            unique = entries.len(),
+            "pipeline catalog: compacted duplicate keys from created-pipelines.idx"
+        );
+    }
     let whole = if (start_offset as usize) == bin_bytes.len() {
         start_offset
     } else {
         index_pipelines_from(bin_bytes, start_offset, &mut entries)
     };
-    let dirty = !from_cache || whole != start_offset;
+    let dirty = !from_cache || deduped_cached > 0 || whole != start_offset;
     if dirty
         && let Some(path) = idx_path
         && let Some(encoded) = encode_pipeline_idx(bin_bytes, whole, &entries)
@@ -1180,7 +1369,7 @@ fn load_or_build_pipeline_index(bin_bytes: &[u8], idx_path: Option<&Path>) -> Pi
     {
         tracing::debug!(%error, path = %path.display(), "pipeline catalog: could not save created-pipelines.idx");
     }
-    PipelineIndex { entries, whole, from_cache: from_cache && whole == start_offset }
+    PipelineIndex { entries, whole, from_cache: !dirty }
 }
 
 /// Hash the saved containers in place in the mapped catalog. Only complete
@@ -1700,6 +1889,8 @@ const SEED_DISPATCHED: &str = include_str!("../../seed/dispatched-pipelines.txt"
 /// `dispatched-pipelines.txt` in `dir` from the embedded pure-hash seed lists.
 /// Existing files (even empty or user-curated) are never overwritten.
 pub(crate) fn seed_missing_lists(dir: &Path) -> usize {
+    static SEED_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = SEED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut seeded = 0usize;
     for (name, body) in [
         (USED_FILE, SEED_USED),
@@ -2791,5 +2982,75 @@ mod tests {
             assert!(res.is_none(), "fail_at={fail_at} must return None cleanly");
             assert_eq!(attempts, fail_at + 1);
         }
+    }
+
+    #[test]
+    fn index_pipelines_from_deduplicates_duplicate_keys_and_compacts_cached_idx() {
+        let scratch = registration_tests::TestDir::new();
+        let make_compute = |hash: u64| -> Vec<u8> {
+            let mut body = vec![1u8, 5u8];
+            body.extend_from_slice(&hash.to_le_bytes());
+            body.push(0u8);
+            body
+        };
+        let mut body_g = vec![2u8, 0u8];
+        body_g.extend_from_slice(&0x0123_4567_89ab_cdefu64.to_le_bytes());
+        body_g.push(1u8);
+        body_g.extend_from_slice(&0xfedc_ba98_7654_3210u64.to_le_bytes());
+        body_g.push(0u8);
+
+        let body_c1 = make_compute(0x1111_2222_3333_4444);
+        let body_c2 = make_compute(0x5555_6666_7777_8888);
+
+        let mut pipe_bin = TAG.to_vec();
+        for body in [&body_c1, &body_g, &body_c1, &body_c2] {
+            pipe_bin.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            pipe_bin.extend_from_slice(body);
+        }
+
+        let mut entries = Vec::new();
+        let whole = index_pipelines_from(&pipe_bin, 0, &mut entries);
+        assert_eq!(whole, pipe_bin.len() as u64);
+        assert_eq!(entries.len(), 3);
+        let parsed = parse(&pipe_bin).0;
+        assert_eq!(entries[0].pipeline_key, parsed[0].key_bytes());
+        assert_eq!(entries[1].pipeline_key, parsed[1].key_bytes());
+        assert_eq!(entries[2].pipeline_key, parsed[3].key_bytes());
+        assert_eq!(entries[0].offset, (TAG.len() + 4) as u64);
+
+        // Incremental scan also skips keys already present in `entries` while advancing `whole`.
+        pipe_bin.extend_from_slice(&(body_g.len() as u32).to_le_bytes());
+        pipe_bin.extend_from_slice(&body_g);
+        let whole2 = index_pipelines_from(&pipe_bin, whole, &mut entries);
+        assert_eq!(whole2, pipe_bin.len() as u64);
+        assert_eq!(entries.len(), 3);
+
+        // Legacy `.idx` containing duplicate rows is compacted on load and clean on the next hit.
+        let idx_path = scratch.0.join(FILE_IDX);
+        let dup_entries = vec![entries[0], entries[1], entries[0], entries[2]];
+        let encoded = encode_pipeline_idx(&pipe_bin, whole2, &dup_entries).unwrap();
+        write_idx_atomic(&idx_path, &encoded).unwrap();
+        let compacted = load_or_build_pipeline_index(&pipe_bin, Some(&idx_path));
+        assert!(!compacted.from_cache);
+        assert_eq!(compacted.whole, whole2);
+        assert_eq!(compacted.entries, entries);
+
+        let hit = load_or_build_pipeline_index(&pipe_bin, Some(&idx_path));
+        assert!(hit.from_cache);
+        assert_eq!(hit.whole, whole2);
+        assert_eq!(hit.entries, entries);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn save_lock_serializes_and_times_out_cleanly() {
+        let scratch = registration_tests::TestDir::new();
+        let first = SaveLock::acquire(&scratch.0, SAVE_LOCK_TIMEOUT).unwrap();
+        let err = SaveLock::acquire(&scratch.0, std::time::Duration::from_millis(60))
+            .err()
+            .expect("second SaveLock must fail while first is held");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        drop(first);
+        let _second = SaveLock::acquire(&scratch.0, SAVE_LOCK_TIMEOUT).unwrap();
     }
 }

@@ -802,6 +802,8 @@ fn used_at_start() -> &'static HashSet<String> {
         let cap = keep_used_cap();
         let (listed, recent_allowed) = match super::blobs::dir() {
             Some(dir) => {
+                let _ = std::fs::create_dir_all(dir);
+                super::created::seed_missing_lists(dir);
                 let raw = std::fs::read_to_string(dir.join("used-pipelines.txt")).unwrap_or_default();
                 let all: HashSet<String> = raw
                     .strip_prefix('\u{feff}')
@@ -5401,6 +5403,10 @@ fn start_post_warm_prebind() {
 /// variant is handled by [`ready`], including its usual cache lookup.
 fn listed() {
     let _ = HOLD_BEGAN.set(Instant::now());
+    if let Some(dir) = super::blobs::dir() {
+        let _ = std::fs::create_dir_all(dir);
+        super::created::seed_missing_lists(dir);
+    }
     let holding = waits() && warm::mode() != warm::WarmMode::Off;
     {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -5423,7 +5429,6 @@ fn listed() {
         }
         preload_cache_begin();
         if let Some(dir) = super::blobs::dir() {
-            super::created::seed_missing_lists(dir);
             let loaded = super::host::runaway::load_warm_bad_file(&dir.join(WARM_RUNAWAY_FILE));
             if loaded > 0 {
                 tracing::info!(count = loaded, "pipelines: loaded runaway quarantine list (warm-runaway.txt)");

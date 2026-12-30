@@ -1149,6 +1149,19 @@ pub(super) fn slots(
     xinput
 }
 
+/// State transition on a `QUIET_MS` overlapped read timeout (before `full_reports` probe):
+/// - Dongle adapters report continuously even when unpaired, so silence clears to `None`.
+/// - Non-dongle pads stay connected with neutral `PadState::default()` once connected so
+///   brief read stalls during heavy compile bursts never trigger a false disconnect pause;
+///   a genuinely gone pad is still removed immediately when `full_reports` fails or reads error.
+fn quiet_timeout_state(dongle: bool, current: Option<PadState>) -> Option<PadState> {
+    if dongle {
+        None
+    } else {
+        current.map(|_| PadState::default())
+    }
+}
+
 #[cfg(windows)]
 mod host {
     use std::sync::Arc;
@@ -1598,6 +1611,12 @@ mod host {
                 pad.rumble
             })
         };
+        let clear_quiet = || {
+            if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
+                pad.state = super::quiet_timeout_state(dongle, pad.state);
+                pad.pulse = None;
+            }
+        };
         let touchpad_mode = super::super::touchpad::mode();
         let mut touchpad = super::super::touchpad::TouchpadTracker::new();
         // SAFETY: unnamed manual-reset events; no security attributes.
@@ -1753,9 +1772,11 @@ mod host {
                     break 'pad "preempted by USB";
                 }
                 // Silent: whatever was held is not held any more, and the
-                // pad may be gone without the read failing.
+                // pad may be gone without the read failing. Keep non-dongle
+                // pads connected with neutral state until `full_reports` fails
+                // or an actual HID read error occurs.
                 touchpad.reset();
-                set(None, Some(None));
+                clear_quiet();
                 if !full_reports(handle, kind, &mut reports.feature) {
                     // SAFETY: cancel the read and wait for it to end, so
                     // nothing writes into the input buffer once we return.
@@ -2708,5 +2729,19 @@ mod tests {
         bt_short[7] = 0xF0;
         let st_short = parse_with_edge(Sony::DualSense, &bt_short, true, true).expect("bt short");
         assert_eq!(st_short.buttons & EDGE_BUTTONS_MASK, 0);
+    }
+
+    #[test]
+    fn quiet_timeout_keeps_connected_non_dongle_pad_neutral() {
+        let held = PadState {
+            buttons: A,
+            left_trigger: 0.75,
+            left_x: 0.5,
+            ..PadState::default()
+        };
+        assert_eq!(quiet_timeout_state(true, Some(held)), None);
+        assert_eq!(quiet_timeout_state(true, None), None);
+        assert_eq!(quiet_timeout_state(false, None), None);
+        assert_eq!(quiet_timeout_state(false, Some(held)), Some(PadState::default()));
     }
 }

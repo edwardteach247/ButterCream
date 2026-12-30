@@ -2730,6 +2730,12 @@ pub fn holding_input() -> bool {
     )
 }
 
+/// Whether startup or render-phase pipeline compilation is currently active,
+/// even after `frame_render_phases_create` unlocks main-menu input.
+pub fn compiling_or_holding_input() -> bool {
+    make::full_compile_burst()
+}
+
 /// Holds the calling title thread until every queued pipeline is made
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {

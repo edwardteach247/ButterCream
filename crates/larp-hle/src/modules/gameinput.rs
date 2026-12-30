@@ -2359,16 +2359,8 @@ impl Hub {
         hub.poll();
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: poll");
-            // Wave B.1 (Wall V2-19): keep 500 Hz input polling off title P-cores
-            // at Tier 3 `BELOW_NORMAL` / bulk E-core affinity.
-            super::placement::bulk_thread("gameinput");
-            #[cfg(windows)]
-            unsafe {
-                use windows_sys::Win32::System::Threading::{
-                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                };
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
+            // Keep 500 Hz input polling at normal thread priority across all cores
+            // so NORMAL-priority shader compile burst workers never starve HID polling.
             let interval = poll_interval();
             let mut unfocused_since: Option<Instant> = None;
             loop {
@@ -2741,7 +2733,7 @@ impl State {
                 && self.drop_pause.poll(drop_pause::Seen {
                     any_pad,
                     last: last_input(),
-                    blocked,
+                    blocked: blocked || larp_gpu::pipeline::compiling_or_holding_input(),
                 });
             let own = std::array::from_fn(|slot| self.slots[slot].connected);
             let (taken_over, zero_slots) = if self.grace.on() {
