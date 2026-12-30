@@ -31,12 +31,26 @@ static MAX_1D_DISPATCH_MESH_SIZE: AtomicU32 = AtomicU32::new(65_535);
 static SER_ACTUALLY_REORDERS: AtomicBool = AtomicBool::new(false);
 static SHADER_MODEL: AtomicI32 = AtomicI32::new(0);
 static BARYCENTRICS: AtomicI8 = AtomicI8::new(-1);
+static MESH_SHADERS: AtomicI8 = AtomicI8::new(-1);
 static BINDING_TIER3: AtomicI8 = AtomicI8::new(-1);
 
 /// Hardware `SV_Barycentrics` support once [`of`] has queried the device (`None` before init).
 #[inline]
 pub(crate) fn barycentrics_if_known() -> Option<bool> {
     match BARYCENTRICS.load(Ordering::Relaxed) {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// Hardware mesh-shader (`D3D12_MESH_SHADER_TIER_1+`) support once [`of`] has queried the
+/// device (`None` before init). Used by `poolheap.rs` (`S-09` Bucket 3 gate) so modern
+/// `<= 10 GiB` mesh/RT cards cap alias slabs to `64 MiB` while legacy non-mesh `8 GB` cards
+/// (Pascal `GTX 1080`) stay on `128 MiB`.
+#[inline]
+pub(crate) fn mesh_shaders_if_known() -> Option<bool> {
+    match MESH_SHADERS.load(Ordering::Acquire) {
         0 => Some(false),
         1 => Some(true),
         _ => None,
@@ -450,6 +464,7 @@ pub(crate) fn of(device: &ID3D12Device) -> &'static Caps {
         BINDING_TIER3.store(i8::from(caps.binding_tier3), Ordering::Release);
         SHADER_MODEL.store(caps.shader_model, Ordering::Release);
         BARYCENTRICS.store(i8::from(caps.barycentrics), Ordering::Relaxed);
+        MESH_SHADERS.store(i8::from(caps.mesh), Ordering::Release);
         let legacy = caps.legacy_compat_with_nan(
             crate::legacy::env_bary_mode(),
             crate::legacy::env_nan_scrub(),
