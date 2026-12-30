@@ -12540,7 +12540,10 @@ impl State {
             self.flush_expanded_direct_cold(list);
         }
         self.invalidate_last_draw();
-        if !self.prepare_with_pipeline(list, p, false) {
+        // BNT-080: caller (`draw/indirect.rs`) already resolved `quad_pipeline(p)`.
+        // Pass `resolve_quad = false` so `snapshot_expanded_gfx_entry(p, ...)` cannot
+        // record `p.pso` alongside a quad variant's `USER_QUAD_MASK` root constants.
+        if !self.prepare_with_pipeline_inner(list, p, false, false) {
             return false;
         }
         let Some(gfx_entry) = self.snapshot_expanded_gfx_entry(p, pipe.vs_srv_param, 1) else {
@@ -12636,7 +12639,8 @@ impl State {
             return false;
         };
         self.invalidate_last_draw();
-        if !self.prepare_with_pipeline(list, p, false) {
+        // BNT-080: caller (`draw/indirect.rs`) already resolved `quad_pipeline(p)`.
+        if !self.prepare_with_pipeline_inner(list, p, false, false) {
             return false;
         }
         crate::query::before_draw(list);

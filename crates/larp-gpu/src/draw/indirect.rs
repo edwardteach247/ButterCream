@@ -114,6 +114,30 @@ const fn unpack_pass_hoist_mode(flags: u16) -> PassHoistMode {
     }
 }
 
+/// Chooses which pipeline/pipe pair an indirect Tier-B `ExpandedCs` draw binds and
+/// snapshots when `quad_mask` is set: `UseVariant` when the quad variant carries
+/// `ExpandedCs`, `KeepBase` when a variant lacks `ExpandedCs`, or `Drop` when compiling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpandedQuadChoice {
+    UseVariant,
+    KeepBase,
+    Drop,
+}
+
+#[inline]
+const fn choose_expanded_indirect_quad(
+    variant_returned: bool,
+    variant_is_expanded: bool,
+) -> ExpandedQuadChoice {
+    if !variant_returned {
+        ExpandedQuadChoice::Drop
+    } else if variant_is_expanded {
+        ExpandedQuadChoice::UseVariant
+    } else {
+        ExpandedQuadChoice::KeepBase
+    }
+}
+
 /// Single-load coalesced bitfield of immutable process-lifetime indirect execution
 /// flags, replacing ~12 separate `AtomicU8`/`OnceLock` loads across
 /// `State::execute_indirect` and `State::execute_indirect_submit`.
@@ -1127,7 +1151,7 @@ impl State {
             self.queried(list, true);
             return IndirectOutcome::Ran;
         }
-        if let crate::legacy::MeshExec::ExpandedCs(ref pipe) = p.mesh_exec
+        if let crate::legacy::MeshExec::ExpandedCs(ref base_pipe) = p.mesh_exec
             && matches!(kind, MESH | MESH_X)
         {
             if self.skip_far_shadow_mesh() {
@@ -1135,6 +1159,31 @@ impl State {
                 return IndirectOutcome::Ran;
             }
             if max == 1 {
+                // BNT-080: resolve `quad_mask` once before enqueuing/dispatching so
+                // `snapshot_expanded_gfx_entry` snapshots the exact PSO whose
+                // `USER_QUAD_MASK` root constants `prepare_with_pipeline_inner` bound.
+                let (p_eff, pipe_eff) = if self.quad_mask.is_some() {
+                    let v = self.quad_pipeline(p);
+                    let v_is_expanded = v.is_some_and(|vp| {
+                        matches!(vp.mesh_exec, crate::legacy::MeshExec::ExpandedCs(_))
+                    });
+                    match choose_expanded_indirect_quad(v.is_some(), v_is_expanded) {
+                        ExpandedQuadChoice::UseVariant => {
+                            let vp = v.expect("checked is_some");
+                            let crate::legacy::MeshExec::ExpandedCs(ref v_pipe) = vp.mesh_exec else {
+                                unreachable!("checked v_is_expanded");
+                            };
+                            (vp, v_pipe)
+                        }
+                        ExpandedQuadChoice::KeepBase => (p, base_pipe),
+                        ExpandedQuadChoice::Drop => {
+                            self.queried(list, false);
+                            return IndirectOutcome::Dropped;
+                        }
+                    }
+                } else {
+                    (p, base_pipe)
+                };
                 if self.mdei_run.active {
                     self.flush_mdei_only_cold(list);
                 }
@@ -1157,8 +1206,8 @@ impl State {
                     .map(|(r, (_, off))| (*r, off));
                 let ran = self.enqueue_expanded_mesh_indirect_cold(
                     list,
-                    p,
-                    pipe,
+                    p_eff,
+                    pipe_eff,
                     (args_res, offset),
                     cnt_arg,
                     stride,
@@ -2831,5 +2880,25 @@ mod indirect_guard_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bnt080_expanded_indirect_quad_choice_never_mismatches() {
+        assert_eq!(
+            choose_expanded_indirect_quad(true, true),
+            ExpandedQuadChoice::UseVariant
+        );
+        assert_eq!(
+            choose_expanded_indirect_quad(true, false),
+            ExpandedQuadChoice::KeepBase
+        );
+        assert_eq!(
+            choose_expanded_indirect_quad(false, false),
+            ExpandedQuadChoice::Drop
+        );
+        assert_eq!(
+            choose_expanded_indirect_quad(false, true),
+            ExpandedQuadChoice::Drop
+        );
     }
 }
