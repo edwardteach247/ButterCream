@@ -5,7 +5,7 @@
 //! them so 16 GB / HDD-pagefile hosts never wait to read stale pagefile bytes
 //! back before replacing them.
 //!
-//! Default ON (`LARP_FRESH_DISCARD=0|off|false|no` disables). Delegates to the
+//! Baked ON (`LARP_FRESH_DISCARD` retired in `NS3-4.4`). Delegates to the
 //! single shared implementation in `larp_gpu::pager` (live on `WarmPool` and
 //! reused small-slot hand-outs) with zero duplication and NEVER calls
 //! `K32EmptyWorkingSet`.

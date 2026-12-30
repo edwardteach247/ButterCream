@@ -786,28 +786,19 @@ static OWN_SCALE: AtomicU64 = AtomicU64::new(0);
 static OWN_TAKEN: AtomicU64 = AtomicU64::new(0);
 
 /// Mirrors `apps/larp/src/run.rs` `should_round_own_sizes_on_grid`: when
-/// `LARP_UPSCALER=off` (without `LARP_OWN_SIZE_GRID=1`) or `LARP_OWN_SIZE_GRID=0`,
-/// the title's own-size detours are not placed so `own_scale_waits` must never
-/// raise a frame reset request (`02-larpcity #766` / `W18A-1`).
+/// `LARP_UPSCALER=off` (or `!dlss_wanted`), the title's own-size detours are
+/// not placed so `own_scale_waits` must never raise a frame reset request
+/// (`02-larpcity #766` / `W18A-1`; `LARP_OWN_SIZE_GRID` baked ON in `NS3-4.4`).
 fn own_sizes_grid_enabled_for(
     dlss_wanted: bool,
     upscaler_env: Option<&str>,
-    own_grid_env: Option<&str>,
 ) -> bool {
     if !dlss_wanted {
         return false;
     }
-    let explicit_grid = own_grid_env.map(|v| v.trim().to_ascii_lowercase());
-    if matches!(explicit_grid.as_deref(), Some("0" | "off" | "false" | "no")) {
-        return false;
-    }
-    let upscaler_off = upscaler_env.is_some_and(|v| {
+    !upscaler_env.is_some_and(|v| {
         matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "none" | "false")
-    });
-    if upscaler_off {
-        return matches!(explicit_grid.as_deref(), Some("1" | "on" | "true" | "yes"));
-    }
-    true
+    })
 }
 
 fn own_sizes_grid_enabled() -> bool {
@@ -816,7 +807,6 @@ fn own_sizes_grid_enabled() -> bool {
         own_sizes_grid_enabled_for(
             wanted(),
             std::env::var("LARP_UPSCALER").ok().as_deref(),
-            std::env::var("LARP_OWN_SIZE_GRID").ok().as_deref(),
         )
     })
 }
@@ -920,11 +910,10 @@ mod own_scale_and_series_s_tests {
 
     #[test]
     fn own_scale_waits_requires_placed_own_grid_and_blocks_upscaler_off() {
-        assert!(!own_sizes_grid_enabled_for(false, None, None));
-        assert!(!own_sizes_grid_enabled_for(true, Some("off"), None));
-        assert!(!own_sizes_grid_enabled_for(true, Some("dlss"), Some("0")));
-        assert!(own_sizes_grid_enabled_for(true, Some("off"), Some("1")));
-        assert!(own_sizes_grid_enabled_for(true, Some("dlss"), None));
+        assert!(!own_sizes_grid_enabled_for(false, None));
+        assert!(!own_sizes_grid_enabled_for(true, Some("off")));
+        assert!(own_sizes_grid_enabled_for(true, Some("dlss")));
+        assert!(own_sizes_grid_enabled_for(true, None));
 
         let scale = (1u64 << 32) | 1;
         assert!(!own_scale_waits(false, OWN, scale, 0));

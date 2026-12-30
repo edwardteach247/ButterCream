@@ -922,21 +922,6 @@ fn v5_d3_stage_mdei_run_splits_multi_source_and_coalesces_plan() {
 
 #[test]
 fn v6_e2_pass_hoist_mode_parsing_and_hazard_latch_semantics() {
-    assert_eq!(parse_pass_hoist_mode(false, None), PassHoistMode::Off);
-    assert_eq!(parse_pass_hoist_mode(false, Some("1")), PassHoistMode::Off);
-    assert_eq!(parse_pass_hoist_mode(true, Some("0")), PassHoistMode::Off);
-    assert_eq!(parse_pass_hoist_mode(true, Some("off")), PassHoistMode::Off);
-    assert_eq!(parse_pass_hoist_mode(true, Some("FALSE")), PassHoistMode::Off);
-    assert_eq!(parse_pass_hoist_mode(true, Some("no")), PassHoistMode::Off);
-    assert_eq!(parse_pass_hoist_mode(true, Some("legacy")), PassHoistMode::Legacy);
-    assert_eq!(parse_pass_hoist_mode(true, Some("LEGACY")), PassHoistMode::Legacy);
-    assert_eq!(parse_pass_hoist_mode(true, Some("multirun")), PassHoistMode::MultiRun);
-    assert_eq!(parse_pass_hoist_mode(true, Some("MULTI")), PassHoistMode::MultiRun);
-    assert_eq!(parse_pass_hoist_mode(true, Some("prepass")), PassHoistMode::PrePass);
-    assert_eq!(parse_pass_hoist_mode(true, Some("PRE")), PassHoistMode::PrePass);
-    assert_eq!(parse_pass_hoist_mode(true, None), PassHoistMode::PrePass);
-    assert_eq!(parse_pass_hoist_mode(true, Some("1")), PassHoistMode::PrePass);
-
     // `MultiRun` keeps `pass_has_drawn` open across non-UAV draws; latches only on UAV/store writes.
     assert!(!pass_hoist_should_latch_drawn(PassHoistMode::MultiRun, false));
     assert!(pass_hoist_should_latch_drawn(PassHoistMode::MultiRun, true));

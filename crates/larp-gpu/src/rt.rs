@@ -3935,25 +3935,8 @@ fn gone(m: &mut StructureMap, at: u64) -> Option<Structure> {
 }
 
 /// 4 MiB address buckets for incremental [`Live`] BLAS table assembly
-/// (`LARP_RT_LIVE_CHUNKED` + `LARP_RT_DIRTY_LIVE_TABLE=0` kill-switch).
+/// (`LARP_RT_LIVE_CHUNKED` and `LARP_RT_DIRTY_LIVE_TABLE` baked ON in `NS3-4.4`).
 const LIVE_CHUNK_SHIFT: u32 = 22;
-
-#[inline]
-fn parse_rt_dirty_live_table(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|v| {
-        ["0", "off", "false", "no"]
-            .iter()
-            .any(|w| v.trim().eq_ignore_ascii_case(w))
-    })
-}
-
-/// Default ON (`LARP_RT_DIRTY_LIVE_TABLE=0`/`off`/`false`/`no` disables):
-/// 4 MiB dirty-paged incremental [`Live`] table updates (`02-larpcity` `#799`, `FN2-GFX.5`).
-#[inline]
-fn rt_dirty_live_table_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_rt_dirty_live_table(std::env::var("LARP_RT_DIRTY_LIVE_TABLE").ok().as_deref()))
-}
 
 static LIVE_PAGES_UPDATED: AtomicU64 = AtomicU64::new(0);
 static LIVE_PAGES_SKIPPED_CLEAN: AtomicU64 = AtomicU64::new(0);
@@ -4101,7 +4084,7 @@ static DIRTY_BUCKETS: Mutex<DirtyBuckets> = Mutex::new(DirtyBuckets {
 
 #[inline]
 pub(super) fn mark_bottom_dirty(at: u64) {
-    if !crate::perf_flags::rt_live_chunked() || !rt_dirty_live_table_enabled() {
+    if !crate::perf_flags::rt_live_chunked() {
         return;
     }
     let mut d = DIRTY_BUCKETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -5192,7 +5175,7 @@ fn live() -> Arc<Live> {
     {
         return live.clone();
     }
-    if crate::perf_flags::rt_live_chunked() && rt_dirty_live_table_enabled() {
+    if crate::perf_flags::rt_live_chunked() {
         live_chunked()
     } else {
         live_slow()
@@ -24331,13 +24314,7 @@ mod live_parts_tests {
     #[test]
     fn dirty_live_pages_skip_clean_pages_and_match_full_table() {
         use std::collections::{BTreeMap, BTreeSet};
-        use super::{LIVE_CHUNK_SHIFT, parse_rt_dirty_live_table, update_dirty_live_pages};
-
-        assert!(parse_rt_dirty_live_table(None));
-        assert!(parse_rt_dirty_live_table(Some("1")));
-        for off in ["0", " OFF ", "false", "no"] {
-            assert!(!parse_rt_dirty_live_table(Some(off)));
-        }
+        use super::{LIVE_CHUNK_SHIFT, update_dirty_live_pages};
 
         let page_size = 1u64 << LIVE_CHUNK_SHIFT;
         let mut m: BTreeMap<u64, bool> = BTreeMap::new();

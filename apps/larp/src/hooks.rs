@@ -4447,12 +4447,8 @@ extern "system" fn own_resolve_size(
 
 /// Detours the title's own upscaler render/max size functions to keep its
 /// native 2/3 result (never forcing 1/1 — avoids `#6755`) rounded up to the
-/// 16-pixel grid (`W14A-15`, `37-legend 117c06e`). `LARP_OWN_SIZE_GRID=0` disables.
+/// 16-pixel grid (`W14A-15`, `37-legend 117c06e`; baked ON, `LARP_OWN_SIZE_GRID` retired in `NS3-4.4`).
 pub fn own_sizes_on_grid(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
-    if !env_on_unless_zero("LARP_OWN_SIZE_GRID") {
-        tracing::info!("upscaler: own render size 16-px rounding disabled (LARP_OWN_SIZE_GRID=0)");
-        return false;
-    }
     if let Some(bad) = first_other_code(base, &[&mode.own_resolve_size, &mode.own_render_size]) {
         tracing::warn!(
             rva = format_args!("{:#x}", bad.rva),
@@ -4487,7 +4483,7 @@ pub fn own_sizes_on_grid(base: usize, mode: &larp_game::hooks::UpscalerMode) -> 
         return false;
     }
     tracing::info!(
-        "hook: own upscaler sizes rounded to 16-px grid at title+{:#x}/{:#x} (LARP_OWN_SIZE_GRID=0 disables)",
+        "hook: own upscaler sizes rounded to 16-px grid at title+{:#x}/{:#x}",
         mode.own_render_size.rva,
         mode.own_resolve_size.rva
     );

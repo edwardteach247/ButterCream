@@ -2330,8 +2330,8 @@ fn clear_pages_soft_on_free(page: u32, count: u32) -> (bool, u64) {
     (had_soft, already_decommitted)
 }
 
-/// `FN2-MEM.2` (`122-pandik` `b4a573f` `fresh.rs`, GPL-3.0-or-later, default ON;
-/// `LARP_FRESH_DISCARD=0|off|false|no` disables): before streaming overwrites
+/// `FN2-MEM.2` (`122-pandik` `b4a573f` `fresh.rs`, GPL-3.0-or-later, baked ON;
+/// `LARP_FRESH_DISCARD` retired in `NS3-4.4`): before streaming overwrites
 /// reused whole 4 KiB / 64 KiB pages, queries `K32QueryWorkingSetEx` and calls
 /// `DiscardVirtualMemory` ONLY on paged-out whole pages so HDD/pagefile hosts
 /// never stall reading old content back before replacing it. NEVER calls
@@ -2342,22 +2342,9 @@ static FRESH_CALLS: AtomicU64 = AtomicU64::new(0);
 static FRESH_PAGES_DISCARDED: AtomicU64 = AtomicU64::new(0);
 static FRESH_PAGES_REFUSED: AtomicU64 = AtomicU64::new(0);
 
-fn fresh_enabled_for(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-    })
-}
-
+#[inline]
 pub fn fresh_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = fresh_enabled_for(std::env::var("LARP_FRESH_DISCARD").ok().as_deref());
-        tracing::info!(
-            on,
-            "streamed: discard paged-out whole pages before overwrite (LARP_FRESH_DISCARD)"
-        );
-        on
-    })
+    true
 }
 
 /// Stage 0 `(fresh_pages_discarded, fresh_calls, fresh_pages_refused)` totals.
@@ -2431,7 +2418,7 @@ unsafe fn fresh_give_up(at: usize, len: usize) -> usize {
 /// # Safety
 /// Nothing needs `[at, at + len)`'s prior bytes before the caller overwrites it.
 pub unsafe fn fresh_overwritten(at: *mut u8, len: usize) {
-    if len < FRESH_PAGE || !fresh_enabled() {
+    if len < FRESH_PAGE {
         return;
     }
     let calls = FRESH_CALLS.fetch_add(1, Relaxed) + 1;
@@ -7032,13 +7019,6 @@ mod partial_unmap_tests {
 
     #[test]
     fn fresh_kill_switch_and_whole_page_alignment() {
-        assert!(fresh_enabled_for(None));
-        assert!(fresh_enabled_for(Some("1")));
-        assert!(fresh_enabled_for(Some("true")));
-        assert!(!fresh_enabled_for(Some("0")));
-        assert!(!fresh_enabled_for(Some("off")));
-        assert!(!fresh_enabled_for(Some("FALSE")));
-        assert!(!fresh_enabled_for(Some(" no ")));
         assert_eq!(fresh_whole(FRESH_PAGE, FRESH_PAGE), (FRESH_PAGE, 2 * FRESH_PAGE));
         assert_eq!(fresh_whole(FRESH_PAGE + 1, 3 * FRESH_PAGE), (2 * FRESH_PAGE, 4 * FRESH_PAGE));
         let (first, end) = fresh_whole(FRESH_PAGE + 1, FRESH_PAGE);

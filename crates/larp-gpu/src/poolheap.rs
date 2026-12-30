@@ -79,37 +79,24 @@ const fn poolheap_not_zeroed_flag() -> D3D12_HEAP_FLAGS {
     D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
 }
 
-/// Universal RenderGraph transient alias toggle (`LARP_RG_TRANSIENT_ALIAS`, default ON;
-/// `=0`/`off`/`false`/`no` disables). Lets `>=13 GiB` VRAM GPUs benefit from alias-pool
-/// RT/UAV sharing while preserving `CREATE_NOT_ZEROED`, `audit/a2` boot slabs, and
-/// `W18A-6` DLSS-RR `R8G8B8A8` G-buffer exclusion. Respects explicit `LARP_ALIAS_SHARE`
-/// overrides when the user sets one.
-fn parse_rg_transient_alias(rg_env: Option<&str>, alias_share_env: Option<&str>) -> bool {
-    let rg_off = rg_env.is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-    });
-    if rg_off {
-        return false;
-    }
-    if let Some(raw) = alias_share_env {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return false;
-        }
-    }
-    true
+/// Universal RenderGraph transient alias packing (baked ON;
+/// `LARP_RG_TRANSIENT_ALIAS` retired in `NS3-4.4`). Lets `>=13 GiB` VRAM GPUs
+/// benefit from alias-pool RT/UAV sharing while preserving `CREATE_NOT_ZEROED`,
+/// `audit/a2` boot slabs, and `W18A-6` DLSS-RR `R8G8B8A8` G-buffer exclusion.
+/// Respects explicit `LARP_ALIAS_SHARE` overrides when the user sets one.
+fn parse_rg_transient_alias(alias_share_env: Option<&str>) -> bool {
+    !alias_share_env.is_some_and(|raw| !raw.trim().is_empty())
 }
 
 #[inline]
 pub(crate) fn rg_transient_alias_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let rg = std::env::var("LARP_RG_TRANSIENT_ALIAS").ok();
         let share = std::env::var("LARP_ALIAS_SHARE").ok();
-        let on = parse_rg_transient_alias(rg.as_deref(), share.as_deref());
+        let on = parse_rg_transient_alias(share.as_deref());
         tracing::info!(
             on,
-            "alias pool: universal RenderGraph transient alias packing (LARP_RG_TRANSIENT_ALIAS, FN2-MEM.5)"
+            "alias pool: universal RenderGraph transient alias packing (FN2-MEM.5)"
         );
         on
     })
@@ -6311,10 +6298,11 @@ mod tests {
             DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
         };
 
-        assert!(parse_rg_transient_alias(None, None));
-        assert!(parse_rg_transient_alias(Some("1"), None));
-        assert!(!parse_rg_transient_alias(Some("0"), None));
-        assert!(!parse_rg_transient_alias(None, Some("0")));
+        assert!(parse_rg_transient_alias(None));
+        assert!(parse_rg_transient_alias(Some("")));
+        assert!(parse_rg_transient_alias(Some("   ")));
+        assert!(!parse_rg_transient_alias(Some("0")));
+        assert!(!parse_rg_transient_alias(Some("1")));
 
         let rgba8 = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,

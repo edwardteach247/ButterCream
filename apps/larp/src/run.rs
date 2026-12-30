@@ -1250,22 +1250,13 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 fn should_round_own_sizes_on_grid(
     dlss_wanted: bool,
     upscaler_env: Option<&str>,
-    own_grid_env: Option<&str>,
 ) -> bool {
     if !dlss_wanted {
         return false;
     }
-    let explicit_grid = own_grid_env.map(|v| v.trim().to_ascii_lowercase());
-    if matches!(explicit_grid.as_deref(), Some("0" | "off" | "false" | "no")) {
-        return false;
-    }
-    let upscaler_off = upscaler_env.is_some_and(|v| {
+    !upscaler_env.is_some_and(|v| {
         matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "none" | "false")
-    });
-    if upscaler_off {
-        return matches!(explicit_grid.as_deref(), Some("1" | "on" | "true" | "yes"));
-    }
-    true
+    })
 }
 
 /// Unless `LARP_UPSCALER=off`: the title's FidelityFX upscaler is answered
@@ -1279,9 +1270,8 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
     let wanted = dlss::wanted();
     let upscaler_env = std::env::var("LARP_UPSCALER").ok();
-    let own_grid_env = std::env::var("LARP_OWN_SIZE_GRID").ok();
     if let Some(mode) = mode {
-        if should_round_own_sizes_on_grid(wanted, upscaler_env.as_deref(), own_grid_env.as_deref()) {
+        if should_round_own_sizes_on_grid(wanted, upscaler_env.as_deref()) {
             // Also when DLSS/FSR are active: user may switch back to native TAAU in-game.
             crate::hooks::own_sizes_on_grid(image.base(), &mode);
         } else if !wanted {
@@ -1289,9 +1279,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         } else if upscaler_env.is_some_and(|v| {
             matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "none" | "false")
         }) {
-            tracing::info!(
-                "upscaler: own_sizes_on_grid skipped (LARP_UPSCALER=off; set LARP_OWN_SIZE_GRID=1 to opt in)"
-            );
+            tracing::info!("upscaler: own_sizes_on_grid skipped (LARP_UPSCALER=off)");
         }
     }
     if !wanted {
@@ -2255,16 +2243,13 @@ mod guest_text_lock_tests {
 
     #[test]
     fn own_sizes_on_grid_respects_dlss_wanted_and_upscaler_off() {
-        assert!(!should_round_own_sizes_on_grid(false, None, None));
-        assert!(!should_round_own_sizes_on_grid(false, Some("dlss"), Some("1")));
-        assert!(should_round_own_sizes_on_grid(true, None, None));
-        assert!(should_round_own_sizes_on_grid(true, Some("dlss"), None));
-        assert!(!should_round_own_sizes_on_grid(true, Some("dlss"), Some("0")));
-        assert!(!should_round_own_sizes_on_grid(true, Some("off"), None));
-        assert!(!should_round_own_sizes_on_grid(true, Some(" OFF "), None));
-        assert!(!should_round_own_sizes_on_grid(true, Some("0"), None));
-        assert!(should_round_own_sizes_on_grid(true, Some("off"), Some("1")));
-        assert!(!should_round_own_sizes_on_grid(true, Some("off"), Some("0")));
+        assert!(!should_round_own_sizes_on_grid(false, None));
+        assert!(!should_round_own_sizes_on_grid(false, Some("dlss")));
+        assert!(should_round_own_sizes_on_grid(true, None));
+        assert!(should_round_own_sizes_on_grid(true, Some("dlss")));
+        assert!(!should_round_own_sizes_on_grid(true, Some("off")));
+        assert!(!should_round_own_sizes_on_grid(true, Some(" OFF ")));
+        assert!(!should_round_own_sizes_on_grid(true, Some("0")));
     }
 
     #[test]

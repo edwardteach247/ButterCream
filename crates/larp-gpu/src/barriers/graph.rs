@@ -252,37 +252,27 @@ pub(crate) fn on() -> bool {
     on
 }
 
-/// Pure hardware-capability + env gate for `LARP_RENDER_GRAPH_SPLIT` (`NS3-3.2`).
+/// Pure hardware-capability gate for RenderGraph `SYNC_SPLIT` hoisting (`NS3-3.2`;
+/// `LARP_RENDER_GRAPH_SPLIT` retired baked-ON in `NS3-4.4`).
 ///
-/// - Explicit `"0"|"off"|"false"|"no"` disables on all GPUs.
-/// - Explicit `"1"|"on"|"true"|"yes"` forces ON for bisecting.
-/// - Default (`None`): enabled ONLY on multi-queue modern GPUs (`!one_queue &&
-///   !legacy_no_mesh && !pre_turing_nv`) — automatically disabled on Maxwell
-///   (`970M`), Pascal (`GTX 1080`), Polaris, RDNA1, and `LARP_ONE_QUEUE=1`
-///   where legacy-emulated `SYNC_SPLIT` stalls (`+7.9 ms/f`) or hangs (`0x887A0006`).
+/// Enabled ONLY on multi-queue modern GPUs (`!one_queue && !legacy_no_mesh &&
+/// !pre_turing_nv`) — automatically disabled on Maxwell (`970M`), Pascal
+/// (`GTX 1080`), Polaris, RDNA1, and `LARP_ONE_QUEUE=1` where legacy-emulated
+/// `SYNC_SPLIT` stalls (`+7.9 ms/f`) or hangs (`0x887A0006`).
 #[inline]
-pub(super) fn render_graph_split_allowed_for_hw(
-    env_raw: Option<&str>,
+pub(super) const fn render_graph_split_allowed_for_hw(
     one_queue: bool,
     legacy_no_mesh: bool,
     pre_turing_nv: bool,
 ) -> bool {
-    if let Some(v) = env_raw {
-        let low = v.trim().to_ascii_lowercase();
-        if matches!(low.as_str(), "0" | "off" | "false" | "no") {
-            return false;
-        }
-        if matches!(low.as_str(), "1" | "on" | "true" | "yes") {
-            return true;
-        }
-    }
     !one_queue && !legacy_no_mesh && !pre_turing_nv
 }
 
-/// Whether `LARP_RENDER_GRAPH_SPLIT` is enabled (default ON on modern multi-queue
-/// GPUs; auto-OFF on single-queue / pre-Turing / `!mesh` `LegacyCompat` GPUs).
-/// Gates RenderGraph alias-aware `SYNC_SPLIT` Begin/End hoisting via [`can_split_across`]
-/// and [`hoist_split_pair`] in `loom.rs` / `barriers.rs` (`V5-D3` / `NS3-3.2`).
+/// Whether RenderGraph alias-aware `SYNC_SPLIT` hoisting is enabled (baked ON on
+/// modern multi-queue GPUs; auto-OFF on single-queue / pre-Turing / `!mesh`
+/// `LegacyCompat` GPUs; `LARP_RENDER_GRAPH_SPLIT` retired in `NS3-4.4`).
+/// Gates [`can_split_across`] and [`hoist_split_pair`] in `loom.rs` / `barriers.rs`
+/// (`V5-D3` / `NS3-3.2`).
 #[inline(always)]
 pub(super) fn render_graph_split_on() -> bool {
     static STATE: AtomicU8 = AtomicU8::new(0);
@@ -293,27 +283,21 @@ pub(super) fn render_graph_split_on() -> bool {
     #[cold]
     #[inline(never)]
     fn init() -> (bool, bool) {
-        let raw = std::env::var("LARP_RENDER_GRAPH_SPLIT").ok();
         let Some(host) = crate::host::host_if_initialized() else {
-            // Unit tests / pre-device probe: honor env without freezing before GPU detection.
-            return (parse_env_default_on(raw.as_deref()), false);
+            // Unit tests / pre-device probe: default ON without freezing before GPU detection.
+            return (true, false);
         };
         let one_queue = crate::queues::for_kind(2) == crate::queues::GRAPHICS;
         let legacy_no_mesh = !crate::hostcaps::of(&host.device).mesh;
         let pre_turing_nv =
             host.is_nvidia() && host.device_id().is_some_and(|id| !crate::vendor::rtx(id));
-        let on = render_graph_split_allowed_for_hw(
-            raw.as_deref(),
-            one_queue,
-            legacy_no_mesh,
-            pre_turing_nv,
-        );
+        let on = render_graph_split_allowed_for_hw(one_queue, legacy_no_mesh, pre_turing_nv);
         tracing::info!(
             on,
             one_queue,
             legacy_no_mesh,
             pre_turing_nv,
-            "barriers: RenderGraph alias-safe SYNC_SPLIT hoisting (LARP_RENDER_GRAPH_SPLIT)"
+            "barriers: RenderGraph alias-safe SYNC_SPLIT hoisting"
         );
         (on, true)
     }
@@ -324,8 +308,9 @@ pub(super) fn render_graph_split_on() -> bool {
     on
 }
 
-/// Whether `LARP_RG_ASYNC_OVERLAP` is enabled (default ON with `=0`/`off`/`false`/`no`
-/// burn-in kill-switch; also honors `LARP_ASYNC_COMPUTE=0` as a global kill-switch).
+/// Whether RenderGraph async-compute overlap classification is enabled (baked ON;
+/// honors `LARP_ASYNC_COMPUTE=0` as the global parent kill-switch;
+/// `LARP_RG_ASYNC_OVERLAP` retired in `NS3-4.4`).
 /// Enables dependency-driven async-compute overlap window classification & pass
 /// clustering in `RenderGraphDag`, solving legacy per-dispatch fence ping-pong with
 /// single-fence contiguous windows.
@@ -341,16 +326,12 @@ pub(crate) fn rg_async_overlap_on() -> bool {
     fn init() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            let rg_on = parse_env_default_on(std::env::var("LARP_RG_ASYNC_OVERLAP").ok().as_deref());
             let ac_on = parse_env_default_on(std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref());
-            let on = rg_on && ac_on;
             tracing::info!(
-                on,
-                rg_on,
-                ac_on,
-                "barriers: RenderGraph async-compute overlap classifier (LARP_RG_ASYNC_OVERLAP / LARP_ASYNC_COMPUTE, FN2-GFX.2)"
+                on = ac_on,
+                "barriers: RenderGraph async-compute overlap classifier (LARP_ASYNC_COMPUTE, FN2-GFX.2)"
             );
-            on
+            ac_on
         })
     }
     let on = init();
@@ -534,7 +515,7 @@ pub(super) fn report(frames: f64) {
                         "direct_list_type={:.1},one_queue={:.1},no_compute_q={:.1},own_or_sync={:.1},conflict={:.1},fence_amort={:.1},rt_or_job={:.1},empty_dag={:.1},no_compute_passes={:.1}",
                         avals[3], avals[4], avals[5], avals[6], avals[7], avals[8], avals[9], avals[10], avals[11]
                     ),
-                    "barriers: LARP_RG_ASYNC_OVERLAP per frame over the last 30 s"
+                    "barriers: async-compute overlap per frame over the last 30 s"
                 );
             }
         }
@@ -567,7 +548,7 @@ pub(super) fn report(frames: f64) {
                 vals[C_RG_ASYNC_FB_EMPTY_DAG],
                 vals[C_RG_ASYNC_FB_NO_COMPUTE_PASSES]
             ),
-            "barriers: LARP_RG_ASYNC_OVERLAP per frame over the last 30 s"
+            "barriers: async-compute overlap per frame over the last 30 s"
         );
     }
     tracing::info!(
@@ -5560,7 +5541,7 @@ fn log_async_first_decision(ctx: AsyncSubmitContext, decision: &AsyncSubmitDecis
             routed_async = decision.routed_async,
             route_submission_to_compute = decision.route_submission_to_compute,
             fallback_reasons = ?decision.fallback_reasons,
-            "barriers: LARP_RG_ASYNC_OVERLAP hoisted pre-submit planner active"
+            "barriers: RenderGraph hoisted pre-submit async-overlap planner active"
         );
     }
 }
@@ -10215,7 +10196,7 @@ mod tests {
     fn async_overlap_classifier_batches_independent_windows_and_blocks_conflicts() {
         use super::super::discard_zero::{committed_span, pooled_exact_span};
 
-        if std::env::var_os("LARP_RG_ASYNC_OVERLAP").is_none() {
+        if std::env::var_os("LARP_ASYNC_COMPUTE").is_none() {
             assert!(rg_async_overlap_on());
         }
         assert!(!parse_env_default_on(Some("0")));
@@ -11450,14 +11431,11 @@ mod tests {
     #[test]
     fn sync_split_gates_off_pre_turing_and_one_queue_and_rejects_same_layout() {
         // Auto-OFF on Maxwell/Pascal (`pre_turing_nv` / `legacy_no_mesh`) and `LARP_ONE_QUEUE=1`.
-        assert!(!render_graph_split_allowed_for_hw(None, true, false, false));
-        assert!(!render_graph_split_allowed_for_hw(None, false, true, false));
-        assert!(!render_graph_split_allowed_for_hw(None, false, false, true));
+        assert!(!render_graph_split_allowed_for_hw(true, false, false));
+        assert!(!render_graph_split_allowed_for_hw(false, true, false));
+        assert!(!render_graph_split_allowed_for_hw(false, false, true));
         // Default-ON on modern multi-queue GPUs (Ampere, Ada, Blackwell, RDNA2+).
-        assert!(render_graph_split_allowed_for_hw(None, false, false, false));
-        // Explicit env overrides work in both directions for bisecting.
-        assert!(!render_graph_split_allowed_for_hw(Some("0"), false, false, false));
-        assert!(render_graph_split_allowed_for_hw(Some("1"), true, true, true));
+        assert!(render_graph_split_allowed_for_hw(false, false, false));
 
         // Same-layout transition (`RENDER_TARGET -> RENDER_TARGET`) MUST NOT emit SYNC_SPLIT!
         let same_layout = tex(

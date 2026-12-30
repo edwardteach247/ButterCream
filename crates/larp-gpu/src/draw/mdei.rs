@@ -5228,20 +5228,16 @@ impl PrepassMdeiQueue {
     }
 }
 
-/// A/B mode for `LARP_MDEI_PASS_HOIST` (`V6-E2`).
+/// Mode for render-pass-boundary MDEI hoisting (`V6-E2`; `LARP_MDEI_PASS_HOIST`
+/// retired baked-ON as `PrePass` in `NS3-4.4`, gated by `LARP_MDEI`).
 ///
-/// - `Off` (`0`/`off`/`false`/`no` or `!LARP_MDEI`): disabled.
-/// - `Legacy` (`legacy`): latches `pass_has_drawn = true` on Draw #0 and emits
-///   at most one single-run gather before Draw #0.
-/// - `MultiRun` (`multirun`/`multi`): deprecated A/B bisection mode (keeps
-///   `pass_has_drawn = false` across non-UAV draws; causes mid-pass WFI switches).
-/// - `PrePass` (`prepass`/`pre`/`1`/default): coalesces multiple PSOs' indirect
-///   gather runs into ONE single `gather_cs` batch emitted strictly BEFORE Draw #0,
-///   then unconditionally latches `pass_has_drawn = true` so ZERO mid-pass
+/// - `Off`: `!LARP_MDEI` (parent safety switch disabled).
+/// - `Legacy`: retained enum state for compact indirect flag packing.
+/// - `MultiRun`: retained enum state for compact indirect flag packing / latch tests.
+/// - `PrePass` (baked default): coalesces multiple PSOs' indirect gather runs into
+///   ONE single `gather_cs` batch emitted strictly BEFORE Draw #0, then
+///   unconditionally latches `pass_has_drawn = true` so ZERO mid-pass
 ///   `Gfx -> Compute -> Gfx` switches are ever emitted after Draw #0.
-///   Verified default winner on `Tour-Explosion` (`1440p`: `+2.4 1% Low`,
-///   `+5.1 0.1% Low`, `-2.8 ms p99`, `-111` hitches, `-52% >=50ms`; `infgpu`:
-///   `61.4 FPS`, `13` hitches) with `visual-guard` `0 FAIL` / `0` dropped draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PassHoistMode {
     Off = 1,
@@ -5250,45 +5246,13 @@ pub(super) enum PassHoistMode {
     PrePass = 4,
 }
 
-#[inline]
-pub(super) fn parse_pass_hoist_mode(indirect_enabled: bool, raw: Option<&str>) -> PassHoistMode {
-    if !indirect_enabled {
-        return PassHoistMode::Off;
-    }
-    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "off" | "false" | "no") => PassHoistMode::Off,
-        Some("legacy") => PassHoistMode::Legacy,
-        Some("multirun" | "multi") => PassHoistMode::MultiRun,
-        _ => PassHoistMode::PrePass,
-    }
-}
-
 #[inline(always)]
 pub(super) fn mdei_pass_hoist_mode() -> PassHoistMode {
-    use std::sync::atomic::AtomicU8;
-    if !crate::indirect::mdei_pass_hoist_enabled() {
-        return PassHoistMode::Off;
+    if crate::indirect::mdei_pass_hoist_enabled() {
+        PassHoistMode::PrePass
+    } else {
+        PassHoistMode::Off
     }
-    static MODE: AtomicU8 = AtomicU8::new(0);
-    let m = MODE.load(Ordering::Relaxed);
-    if m != 0 {
-        return match m {
-            2 => PassHoistMode::Legacy,
-            3 => PassHoistMode::MultiRun,
-            4 => PassHoistMode::PrePass,
-            _ => PassHoistMode::Off,
-        };
-    }
-    #[cold]
-    #[inline(never)]
-    fn init() -> PassHoistMode {
-        let raw = std::env::var("LARP_MDEI_PASS_HOIST").ok();
-        let mode = parse_pass_hoist_mode(true, raw.as_deref());
-        MODE.store(mode as u8, Ordering::Relaxed);
-        tracing::info!(?mode, "draw: MDEI pass hoist mode (LARP_MDEI_PASS_HOIST, NS3-3.2)");
-        mode
-    }
-    init()
 }
 
 /// Selects `(use_pass_hoist, use_inline_gather)` for an MDEI run so whole-pass
@@ -5876,13 +5840,6 @@ mod corner_midpass_tests {
 
     #[test]
     fn mdei_pass_hoist_prepass_pairs_cleanly_with_corner_uav_inline() {
-        assert_eq!(parse_pass_hoist_mode(true, None), PassHoistMode::PrePass);
-        assert_eq!(parse_pass_hoist_mode(true, Some("prepass")), PassHoistMode::PrePass);
-        assert_eq!(parse_pass_hoist_mode(true, Some("legacy")), PassHoistMode::Legacy);
-        assert_eq!(parse_pass_hoist_mode(true, Some("multirun")), PassHoistMode::MultiRun);
-        assert_eq!(parse_pass_hoist_mode(true, Some("0")), PassHoistMode::Off);
-        assert_eq!(parse_pass_hoist_mode(false, Some("prepass")), PassHoistMode::Off);
-
         // Non-UAV draw before Draw #0 prefers whole-pass PrePass hoist over inline gather.
         assert_eq!(select_mdei_gather_mode(0, true, true, true, false, false), (true, false));
         assert_eq!(select_mdei_gather_mode(384, true, true, true, false, false), (true, false));

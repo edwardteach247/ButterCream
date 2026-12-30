@@ -1085,12 +1085,6 @@ fn scoped_send_compute_reader_gating_no_missed_waits_and_kill_switch() {
     use crate::queues::{
         SEND_COPIES, SEND_EVENT_TEXTURES, SEND_MIP_HANDLES, SEND_OBJECT_TEXTURES, SEND_TILES,
     };
-    assert!(parse_scoped_sends(None));
-    assert!(parse_scoped_sends(Some("1")));
-    assert!(parse_scoped_sends(Some("on")));
-    for off in ["0", "off", "FALSE", "no", " 0 "] {
-        assert!(!parse_scoped_sends(Some(off)), "{off}");
-    }
 
     // Barrier-only / empty compute submission touches no send kind.
     let empty = compute_send_mask(ComputeSendInputs::default());
@@ -1987,16 +1981,7 @@ fn retire_as_hold_policy_and_live_list_watermark() {
 
 #[test]
 fn land_async_drop_toggle_and_enqueue_caps() {
-    assert!(parse_land_async_drop(None));
-    assert!(parse_land_async_drop(Some("")));
-    assert!(parse_land_async_drop(Some("1")));
-    assert!(parse_land_async_drop(Some("on")));
-    assert!(parse_land_async_drop(Some("true")));
-    for v in ["0", " 0 ", "off", "OFF", "false", "False", "no", "NO"] {
-        assert!(!parse_land_async_drop(Some(v)), "{v:?} must disable");
-    }
-
-    // Legacy mode (LARP_LAND_ASYNC_DROP=0): 256 MiB / 256-batch caps.
+    // Legacy mode (async_drop=false, e.g. context resets): 256 MiB / 256-batch caps.
     assert_eq!(
         reaper_plan_enqueue(false, 0, 0, 0, REAPER_BYTE_BUDGET, 1),
         ReaperDecision::Enqueue {
@@ -2148,7 +2133,7 @@ fn reaper_offloads_retired_and_overflow_off_caller_thread() {
         "REAPER_BYTES must drain after Drop finishes"
     );
 
-    // 3. `async_drop=false` (LARP_LAND_ASYNC_DROP=0) falls back inline at >256 MiB.
+    // 3. `async_drop=false` (context reset path) falls back inline at >256 MiB.
     let (tx, rx) = mpsc::channel();
     enqueue_reaper_item(
         ReaperItem::Release((0, 0, Box::new(ThreadProbe(tx)))),

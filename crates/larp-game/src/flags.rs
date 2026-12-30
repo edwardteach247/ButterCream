@@ -100,7 +100,7 @@ define_larp_flags! {
     "LARP_FSR_SANITIZE" => FlagCategory::SafetySwitch,
     "LARP_DLSS_FIREFLY_CLAMP" => FlagCategory::SafetySwitch,
     "LARP_AMBIENT_OUTDOOR_PARITY" => FlagCategory::SafetySwitch,
-    "LARP_LAND_ASYNC_DROP" => FlagCategory::BurnIn { expires: "8.5" },
+    // Retired in NS3-4.4 (baked ON): LARP_LAND_ASYNC_DROP.
     "LARP_TIER_B_OOM_QUARANTINE" => FlagCategory::SafetySwitch,
     "LARP_DUMP_BAD_PSO" => FlagCategory::DiagOnly,
     "LARP_RT_ENHANCED_BARRIERS" => FlagCategory::SafetySwitch,
@@ -250,7 +250,7 @@ define_larp_flags! {
     "GELLHORN_VIDEO_STAGE" => FlagCategory::HwTier,
     "LARP_UMA" => FlagCategory::HwTier,
     "LARP_BLOB_VERIFY" => FlagCategory::SafetySwitch,
-    "LARP_WAITABLE_SWAPCHAIN" => FlagCategory::BurnIn { expires: "8.5" },
+    // Retired in NS3-4.4 (baked ON): LARP_WAITABLE_SWAPCHAIN.
     "LARP_DLSS_PRESET" => FlagCategory::HwTier,
     "LARP_CLZERO_PTR_LOOP" => FlagCategory::HwTier,
     "LARP_THIN_FAR" => FlagCategory::HwTier,
@@ -271,7 +271,7 @@ define_larp_flags! {
     "LARP_CORES_E_SHARE" => FlagCategory::HwTier,
     "LARP_DENORMALS" => FlagCategory::SafetySwitch,
     "LARP_PASS_ECHO" => FlagCategory::DiagOnly,
-    "LARP_AHEAD_NARROW_EFFECTS" => FlagCategory::BurnIn { expires: "8.5" },
+    // Retired in NS3-4.4 (baked ON): LARP_AHEAD_NARROW_EFFECTS.
     "LARP_FG_VBLANK_PACE" => FlagCategory::HwTier,
     "LARP_PROBE_FRAME_WORD" => FlagCategory::DiagOnly,
     "LARP_FRAME_GENERATION" => FlagCategory::UserSetting,
@@ -356,7 +356,7 @@ define_larp_flags! {
     "LARP_TEARING" => FlagCategory::UserSetting,
     "LARP_FSR_VERSION" => FlagCategory::UserSetting,
     "LARP_DSTORAGE_UNBUFFERED" => FlagCategory::HwTier,
-    "LARP_SCOPED_SENDS" => FlagCategory::BurnIn { expires: "8.5" },
+    // Retired in NS3-4.4 (baked ON): LARP_SCOPED_SENDS.
     "LARP_XMEM_LARGE_PAGES" => FlagCategory::HwTier,
     "LARP_RECOMP_BUILD_B" => FlagCategory::HwTier,
     "LARP_BARRIER_GRAPH" => FlagCategory::SafetySwitch,
@@ -393,7 +393,7 @@ define_larp_flags! {
     "LARP_AMD_REPLACE_EXCLUDE" => FlagCategory::HwTier,
     "LARP_COMMITTED_GUARD" => FlagCategory::SafetySwitch,
     "LARP_COMMAND_MEMORY" => FlagCategory::HwTier,
-    "LARP_BIND_SPARE_TRIM" => FlagCategory::BurnIn { expires: "8.5" },
+    // Retired in NS3-4.4 (baked ON): LARP_BIND_SPARE_TRIM.
     "LARP_CARD_WAIT_BOUND_S" => FlagCategory::SafetySwitch,
     "LARP_FRAME_AHEAD" => FlagCategory::BurnIn { expires: "8.5" },
     "LARP_FRAME_PACING" => FlagCategory::UserSetting,
@@ -402,7 +402,7 @@ define_larp_flags! {
     "LARP_NO_TEARING" => FlagCategory::UserSetting,
     "LARP_PRESENT_QUEUE" => FlagCategory::HwTier,
     "LARP_PRESENT_WAIT_MS" => FlagCategory::SafetySwitch,
-    "LARP_FAST_PRESENT_SUBMIT" => FlagCategory::BurnIn { expires: "8.5" },
+    // Retired in NS3-4.4 (baked ON): LARP_FAST_PRESENT_SUBMIT.
     "LARP_D3D12_DRED" => FlagCategory::SafetySwitch,
     "LARP_CARD_CLOCK" => FlagCategory::DiagOnly,
     "LARP_CARD_WAIT" => FlagCategory::SafetySwitch,
@@ -469,8 +469,7 @@ define_larp_flags! {
     "LARP_STRETCH" => FlagCategory::UserSetting,
     "LARP_HOST_NATIVE16" => FlagCategory::HwTier,
     "LARP_RECOMP_COLD_LOCKS" => FlagCategory::SafetySwitch,
-    // Retired in NS3-4.4 (baked ON): LARP_RT_SCENE_GRAPH, LARP_DAG_OVERWRITE_ELIDE, LARP_VIEW_PROBE_BOUND.
-    "LARP_RENDER_GRAPH_SPLIT" => FlagCategory::BurnIn { expires: "8.5" },
+    // Retired in NS3-4.4 (baked ON): LARP_RT_SCENE_GRAPH, LARP_DAG_OVERWRITE_ELIDE, LARP_VIEW_PROBE_BOUND, LARP_RENDER_GRAPH_SPLIT.
     "LARP_RETIRE_HOLD_HEAPS" => FlagCategory::SafetySwitch,
     "LARP_RETIRE_HOLD" => FlagCategory::DiagOnly,
     "LARP_HOLD_FREED" => FlagCategory::SafetySwitch,
@@ -542,7 +541,7 @@ define_larp_flags! {
     "LARP_AIM_SENS" => FlagCategory::UserSetting,
     "LARP_SDL_THROTTLE" => FlagCategory::UserSetting,
     "LARP_EXPOSURE_SOFT" => FlagCategory::UserSetting,
-    "LARP_DEPTH_READ_RECONCILE" => FlagCategory::BurnIn { expires: "8.5" },
+    // Retired in NS3-4.4 (baked ON): LARP_DEPTH_READ_RECONCILE.
     "LARP_XESS_ALLOW_TEARING" => FlagCategory::HwTier,
     "LARP_DRIVER_CACHE_RETRIM" => FlagCategory::HwTier,
     "LARP_AMD_APERTURE_LAND_AHEAD" => FlagCategory::HwTier,
@@ -571,7 +570,7 @@ define_larp_flags! {
     "LARP_RT_FULL_TLAS" => FlagCategory::HwTier,
     "LARP_XEFG_GPU_PACER" => FlagCategory::HwTier,
     "LARP_FG_BACKEND" => FlagCategory::UserSetting,
-    "LARP_OWN_SIZE_GRID" => FlagCategory::BurnIn { expires: "8.5" },
+    // Retired in NS3-4.4 (baked ON): LARP_OWN_SIZE_GRID.
     "LARP_CONSTANT_HEAP_WATCH" => FlagCategory::DiagOnly,
     "LARP_LEGACY_BARY" => FlagCategory::UserSetting,
     "LARP_SKIP_SHADOW_MESH" => FlagCategory::UserSetting,
@@ -580,7 +579,7 @@ define_larp_flags! {
     "LARP_RT_DROP_NEUTRAL_BUF" => FlagCategory::SafetySwitch,
     "LARP_WARM_RAM_GATE" => FlagCategory::HwTier,
     // Retired in NS3-4.4 (baked ON): LARP_P78_RETAINED_SOA.
-    "LARP_RG_ASYNC_OVERLAP" => FlagCategory::BurnIn { expires: "8.5" },
+    // Retired in NS3-4.4 (baked ON): LARP_RG_ASYNC_OVERLAP.
     "LARP_WAITABLE_TEARING" => FlagCategory::HwTier,
     "LARP_REFLEX_MIN_QUEUE_TIME" => FlagCategory::UserSetting,
     "LARP_RECORDER_CAP_LIFT" => FlagCategory::HwTier,
@@ -610,7 +609,7 @@ define_larp_flags! {
     "LARP_PAGER_DECOMMIT_GPU_ONLY" => FlagCategory::HwTier,
     "LARP_DECOMMIT_GEOMETRY" => FlagCategory::HwTier,
     "LARP_VIRTUAL_MIPS" => FlagCategory::HwTier,
-    "LARP_RG_TRANSIENT_ALIAS" => FlagCategory::BurnIn { expires: "8.5" },
+    // Retired in NS3-4.4 (baked ON): LARP_RG_TRANSIENT_ALIAS.
     "LARP_BINK_TIER2" => FlagCategory::UserSetting,
     "LARP_VERIFY_FLUSH" => FlagCategory::DiagOnly,
     "LARP_RT_SOA_VERIFY" => FlagCategory::DiagOnly,
@@ -646,16 +645,16 @@ define_larp_flags! {
     "LARP_SERIES_S_MIP_BIAS_UPSCALER" => FlagCategory::HwTier,
     "LARP_PIN_SYMMETRIC" => FlagCategory::HwTier,
     "LARP_CARD_STALL_REMOVE" => FlagCategory::DiagOnly,
-    "LARP_FRESH_DISCARD" => FlagCategory::BurnIn { expires: "8.5" },
+    // Retired in NS3-4.4 (baked ON): LARP_FRESH_DISCARD.
     "LARP_RECENT_RUNS" => FlagCategory::HwTier,
     "LARP_PRECOMPILE_POISON_GUARD" => FlagCategory::SafetySwitch,
-    "LARP_RT_DIRTY_LIVE_TABLE" => FlagCategory::BurnIn { expires: "8.5" },
+    // Retired in NS3-4.4 (baked ON): LARP_RT_DIRTY_LIVE_TABLE.
     // Wave NS3-3 runtime flags (non-shader-cache; LARP_DIRECT_SM66_BINDLESS &
     // LARP_USER_DATA_DENSE affect DXIL codegen and stay out of RUNTIME_ONLY).
     // Retired in NS3-4.4 (baked ON): LARP_DIRECT_SEG_RECORDER.
     "LARP_ASYNC_COMPUTE" => FlagCategory::SafetySwitch,
     "LARP_GUEST_ASYNC_BESIDE" => FlagCategory::HwTier,
-    "LARP_MDEI_PASS_HOIST" => FlagCategory::BurnIn { expires: "8.5" },
+    // Retired in NS3-4.4 (baked ON): LARP_MDEI_PASS_HOIST.
     // Wave NS3-4 + NS3-6.1 runtime flags (`LARP_JOB_WAIT_MODE` defaults to
     // `waitonaddress` after NS3-4.3 B2 ETW; `=futex` is the 1-release kill-switch).
     "LARP_JOB_WAIT_MODE" => FlagCategory::SafetySwitch,
@@ -797,6 +796,21 @@ mod tests {
         assert!(!is_runtime_only("LARP_DISTANT_RT_SHADOWS"));
         assert!(!is_runtime_only("LARP_SHADER_REPLACE"));
         assert!(!is_runtime_only("LARP_MESH_LINK"));
+    }
+
+    #[test]
+    fn burn_in_flag_count_within_ns3_gate() {
+        let burn_in: Vec<&str> = FLAGS_REGISTRY
+            .iter()
+            .filter(|m| matches!(m.category, FlagCategory::BurnIn { .. }))
+            .map(|m| m.name)
+            .collect();
+        assert!(
+            burn_in.len() <= 5,
+            "expected <= 5 FlagCategory::BurnIn entries (NS3-4.4 gate), got {}: {:?}",
+            burn_in.len(),
+            burn_in
+        );
     }
 
     #[test]

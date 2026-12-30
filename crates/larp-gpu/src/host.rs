@@ -318,24 +318,7 @@ const fn send_kind_bit(kind: usize) -> u8 {
     if kind < SEND_KIND_COUNT { 1u8 << kind } else { SEND_MASK_ALL }
 }
 
-fn parse_scoped_sends(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-}
-
-/// `LARP_SCOPED_SENDS` (default ON; `=0` kill-switch restores legacy all-kinds/all-flights
-/// synchronization for the layer's `SEND_*` fences).
-#[inline]
-fn scoped_sends_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_scoped_sends(std::env::var("LARP_SCOPED_SENDS").ok().as_deref());
-        tracing::info!(
-            on,
-            "host sends: per-kind scoped send fences (LARP_SCOPED_SENDS=0 disables)"
-        );
-        on
-    })
-}
+// Per-kind scoped send fences (baked ON; `LARP_SCOPED_SENDS` retired in `NS3-4.4`).
 
 /// Per-`SEND_*`-kind monotonic fence & generation tracker replacing the single
 /// global `sends_made` / `sends_at` / `graphics_send_all` barrier between
@@ -5888,20 +5871,20 @@ static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Approximate object entries currently queued/in-flight in `larp-reaper`.
 static REAPER_OBJECTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Legacy soft byte budget for `larp-reaper` (`LARP_LAND_ASYNC_DROP=0` and context resets).
+/// Legacy soft byte budget for `larp-reaper` (context resets and overflow accounting).
 const REAPER_BYTE_BUDGET: usize = 256 * 1024 * 1024;
-/// Emergency hard byte ceiling when `LARP_LAND_ASYNC_DROP` is ON (default): keeps
+/// Emergency hard byte ceiling (`LARP_LAND_ASYNC_DROP` baked ON in `NS3-4.4`): keeps
 /// `256 MiB` overflow drops off `larp-land-*` under 8 GB VRAM paging while bounding
 /// queued memory against runaway OOM.
 const REAPER_HARD_BYTE_CAP: usize = 1024 * 1024 * 1024;
-/// Legacy bounded batch depth when `LARP_LAND_ASYNC_DROP=0`.
+/// Legacy bounded batch depth (context resets and overflow accounting).
 const REAPER_LEGACY_MAX_BATCHES: usize = 256;
-/// Emergency hard queued/in-flight object ceiling when `LARP_LAND_ASYNC_DROP` is ON.
+/// Emergency hard queued/in-flight object ceiling for async reaper drops.
 const REAPER_HARD_MAX_OBJECTS: usize = 65_536;
 /// Log `Place::Land` sub-phase breakdown strictly when total wall time exceeds 8.0 ms.
 const LAND_SLOW_WARN_US: u64 = 8_000;
 
-/// Stage 0 counters for async drop/reaper offloading (`LARP_LAND_ASYNC_DROP`).
+/// Stage 0 counters for async drop/reaper offloading.
 static REAPER_OFFLOADED_BATCHES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static REAPER_OFFLOADED_OBJECTS: std::sync::atomic::AtomicU64 =
@@ -6001,44 +5984,6 @@ fn record_hold_copy_miss(first: bool, is_direct: bool) {
 
 static REAPER_INLINE_FALLBACK_OBJECTS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
-
-#[inline]
-const fn parse_land_async_drop_str(s: &str) -> bool {
-    !matches!(
-        s.as_bytes(),
-        b"0" | b"off" | b"OFF" | b"Off" | b"false" | b"FALSE" | b"False" | b"no" | b"NO" | b"No"
-    )
-}
-
-fn parse_land_async_drop(val: Option<&str>) -> bool {
-    match val {
-        None => true,
-        Some(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                true
-            } else {
-                parse_land_async_drop_str(&trimmed.to_ascii_lowercase())
-            }
-        }
-    }
-}
-
-/// Runtime kill-switch `LARP_LAND_ASYNC_DROP` (default ON; `=0` restores legacy
-/// inline `drain_retired` + `256 MiB` / `256`-batch `larp-reaper` fallbacks).
-#[inline]
-fn land_async_drop_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_land_async_drop(std::env::var("LARP_LAND_ASYNC_DROP").ok().as_deref());
-        if !on {
-            tracing::info!(
-                "reaper: LARP_LAND_ASYNC_DROP=0 — legacy inline drain_retired and 256 MiB / 256-batch fallbacks restored"
-            );
-        }
-        on
-    })
-}
 
 enum ReaperItem {
     // Payloads are never read; variants exist solely to drop their COM/heap
@@ -6271,7 +6216,7 @@ fn note_reaper_offload(objects: usize, is_retired: bool, overflow_saved: bool) {
         || (batch_idx & 0xFFFF == 0)
     {
         tracing::info!(
-            async_drop = land_async_drop_on(),
+            async_drop = true,
             offloaded_batches = batch_idx,
             offloaded_objects = total_objects,
             retired_offloaded = retired_objects,
@@ -6282,7 +6227,7 @@ fn note_reaper_offload(objects: usize, is_retired: bool, overflow_saved: bool) {
             reaper_objects = REAPER_OBJECTS.load(Ordering::Relaxed),
             soft_budget_mb = REAPER_BYTE_BUDGET >> 20,
             hard_cap_mb = REAPER_HARD_BYTE_CAP >> 20,
-            "reaper: async drop counters (LARP_LAND_ASYNC_DROP)"
+            "reaper: async drop counters"
         );
     }
 }
@@ -6296,7 +6241,7 @@ fn note_reaper_fallback(objects: usize, reason: &'static str) {
     if prev == 0 || (fallbacks & 255 == 0) {
         tracing::warn!(
             reason,
-            async_drop = land_async_drop_on(),
+            async_drop = true,
             inline_fallbacks = fallbacks,
             inline_fallback_objects = fallback_objects,
             offloaded_batches = REAPER_OFFLOADED_BATCHES.load(Ordering::Relaxed),
@@ -6305,7 +6250,7 @@ fn note_reaper_fallback(objects: usize, reason: &'static str) {
             overflow_saved = REAPER_OVERFLOW_SAVED.load(Ordering::Relaxed),
             reaper_bytes_mb = REAPER_BYTES.load(Ordering::Relaxed) >> 20,
             reaper_objects = REAPER_OBJECTS.load(Ordering::Relaxed),
-            "reaper: inline drop fallback (LARP_LAND_ASYNC_DROP)"
+            "reaper: inline drop fallback"
         );
     }
 }
@@ -6428,15 +6373,15 @@ fn reaper_charge_bytes(bytes: usize, obj: &(dyn std::any::Any + Send)) -> usize 
 /// When called from synchronous paths (`submit`, `settle_unlocked`,
 /// `drain_for_context_reset`), `RETIRED` (which may hold completion actions like
 /// `rt::Remake`) is dropped synchronously before returning; when called via
-/// [`bury_from_land`] with `LARP_LAND_ASYNC_DROP` ON, `RETIRED` and `RETIRED_RELEASE`
+/// [`bury_from_land`] (`LARP_LAND_ASYNC_DROP` baked ON in `NS3-4.4`), `RETIRED` and `RETIRED_RELEASE`
 /// (including `256 MiB` overflow up to `REAPER_HARD_BYTE_CAP`) are offloaded onto
 /// `larp-reaper` (`BELOW_NORMAL`) so `larp-land-*` never stalls on WDDM `Release()`.
 fn bury(finished: u64) {
-    bury_inner(finished, false, land_async_drop_on());
+    bury_inner(finished, false, true);
 }
 
 fn bury_from_land(finished: u64) {
-    bury_inner(finished, true, land_async_drop_on());
+    bury_inner(finished, true, true);
 }
 
 fn bury_inner(finished: u64, from_land: bool, allow_overflow: bool) {
@@ -6675,7 +6620,7 @@ pub(crate) fn drain_for_context_reset() {
 
 /// Immediately offloads an already-settled release-only object to `larp-reaper`
 /// when `LARP_OPT_RELEASE_HELD` is active and within budget (up to
-/// `REAPER_HARD_BYTE_CAP` when `LARP_LAND_ASYNC_DROP` is ON); else drops inline.
+/// `REAPER_HARD_BYTE_CAP`); else drops inline.
 fn reap_now_boxed(bytes: usize, object: Box<dyn std::any::Any + Send>) {
     let charge = reaper_charge_bytes(bytes, &*object);
     if crate::perf_flags::opt_release_held() {
@@ -6685,7 +6630,7 @@ fn reap_now_boxed(bytes: usize, object: Box<dyn std::any::Any + Send>) {
             charge,
             1,
             false,
-            land_async_drop_on(),
+            true,
         );
         return;
     }
@@ -10561,19 +10506,6 @@ pub(crate) fn lock_graphics_queue() -> Option<std::sync::MutexGuard<'static, ()>
     Some(LOCK.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// Default ON (`LARP_FAST_PRESENT_SUBMIT=0` disables): submit the back-buffer
-/// present copy list directly on `GRAPHICS` via [`Host::execute_present_copy`]
-/// instead of running full `Host::submit` preparation.
-#[inline]
-fn fast_present_submit() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_FAST_PRESENT_SUBMIT").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off")
-        })
-    })
-}
-
 /// W8A-6 (`01-vodka 7e11294`): Global spare pool for `card_constants` device-local
 /// `Pool::Bind` slabs (256 KiB first + 1 MiB overflow, 32 MiB VRAM cap) so lists reuse
 /// card-constant slabs across resets without burning 1 MiB/list VRAM.
@@ -11919,7 +11851,7 @@ impl<'a> PreBatch<'a> {
     }
 
     fn cmd_for(&mut self, kind: usize) -> &SmallCmd {
-        self.sends_mask |= ScopedSendTracker::effective_mask(kind, scoped_sends_on());
+        self.sends_mask |= ScopedSendTracker::effective_mask(kind, true);
         self.open_cmd()
     }
 
@@ -11969,7 +11901,7 @@ impl<'a> PreBatch<'a> {
     /// `texture_drain`, `owned_readback`, and any merged slot-0 prelude run inside
     /// `self.open` and therefore still execute strictly after `small`.
     fn push_closed_for(&mut self, small: Small, kind: usize) {
-        self.sends_mask |= ScopedSendTracker::effective_mask(kind, scoped_sends_on());
+        self.sends_mask |= ScopedSendTracker::effective_mask(kind, true);
         self.trace.last_step = "mips_prepared_splice";
         self.trace.mips_prepared_spliced = self.trace.mips_prepared_spliced.saturating_add(1);
         self.lists.push(Some(small.1.list.clone().into()));
@@ -12101,18 +12033,6 @@ impl AliasCopyState {
         self.source = source;
         self.write_epoch = write_epoch;
     }
-}
-
-/// `LARP_DEPTH_READ_RECONCILE` (`W14A-4`, `02-larpcity #526` `ffce03454`, GPL-3.0-or-later):
-/// reconciles cross-list depth-read layouts (`LAYOUT_GENERIC_READ` <-> `LAYOUT_DIRECT_GENERIC_READ`)
-/// per subresource in submission order via prelude bridges. Default ON; `0`/`off`/`false`/`no` disables.
-fn depth_read_reconcile_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_DEPTH_READ_RECONCILE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    })
 }
 
 struct IncomingRead {
@@ -14043,14 +13963,7 @@ fn trim_bind_on_worker(pressure: TrimPressure) {
 }
 
 fn trim_idle_bind_spares() {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
     static PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !*ENABLED.get_or_init(|| {
-        !std::env::var("LARP_BIND_SPARE_TRIM")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    }) {
-        return;
-    }
     let figures = crate::cardmem::figures();
     let over = figures.is_some_and(|f| f.budget != 0 && f.used > f.target());
     let pressure = if !PRESSURE.swap(over, Ordering::Relaxed) || !over {
@@ -16276,39 +16189,21 @@ impl Flight {
     }
 }
 
-/// `LARP_AHEAD_NARROW_EFFECTS` (V3-3.7, default ON; `=0` reverts to broad check):
-/// narrows `flight_effects` so card-only `sent.back` (`shadow.carded()`), empty-range
-/// `sent.card`, and host-bookkeeping-only `sent.closed` (none of which write title RAM
-/// on `relay_land`) no longer block `LARP_FRAME_AHEAD` frame-end release.
-#[inline]
-fn ahead_narrow_effects_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_AHEAD_NARROW_EFFECTS")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    })
-}
-
 /// `LARP_FRAME_AHEAD`: whether landing the submission writes back into title memory
 /// (declared shader writes, card compare, card-copy closed ranges, or raw read-backs;
 /// `has_texture_backs` never writes title RAM, and `has_readback_objs` is excluded when
 /// `copyback::readbacks::ahead_unblock_enabled()` provides on-demand lock settling).
+/// Narrow effect filtering (`LARP_AHEAD_NARROW_EFFECTS`) is baked ON in `NS3-4.4`:
+/// card-only `sent.back`, empty-range `sent.card`, and host-bookkeeping-only `sent.closed`
+/// do not block frame-end release.
 fn flight_effects(sent: &Sent, lists: &[crate::list::Detached], order: &[usize]) -> bool {
     if !crate::queue::ahead::on() {
         return false;
     }
     let unblock_readbacks = crate::copyback::readbacks::ahead_unblock_enabled();
-    let base_effects = if ahead_narrow_effects_on() {
-        sent.card.as_ref().is_some_and(|c| !c.ranges.is_empty())
-            || sent.back.iter().any(|(s, _)| !s.carded())
-            || !sent.backs.is_empty()
-    } else {
-        sent.card.is_some()
-            || !sent.back.is_empty()
-            || !sent.closed.is_empty()
-            || !sent.backs.is_empty()
-    };
+    let base_effects = sent.card.as_ref().is_some_and(|c| !c.ranges.is_empty())
+        || sent.back.iter().any(|(s, _)| !s.carded())
+        || !sent.backs.is_empty();
     base_effects
         || order.iter().any(|&i| {
             let Some(h) = lists[i].as_host() else {
@@ -20448,7 +20343,7 @@ fn lander(worker_idx: usize, workers: usize) {
                 reap_small_ms = format_args!("{:.2}", reap_small_us as f64 / 1000.0),
                 bury_ms = format_args!("{:.2}", bury_us as f64 / 1000.0),
                 retire_completed_ms = format_args!("{:.2}", retire_completed_us as f64 / 1000.0),
-                async_drop = land_async_drop_on(),
+                async_drop = true,
                 reaper_bytes_mb = REAPER_BYTES.load(Ordering::Relaxed) >> 20,
                 reaper_objects = REAPER_OBJECTS.load(Ordering::Relaxed),
                 offloaded_batches = REAPER_OFFLOADED_BATCHES.load(Ordering::Relaxed),
@@ -30051,35 +29946,7 @@ impl Host {
 
     #[inline]
     fn mark_send_pending(&self, kind: usize) {
-        self.scoped_sends.mark_pending(kind, scoped_sends_on());
-    }
-
-    /// Legacy all-flights `GRAPHICS -> COMPUTE` barrier used only when the
-    /// `LARP_SCOPED_SENDS=0` kill-switch is active.
-    fn graphics_send_unscoped_legacy(&self, kind: usize) {
-        let decided = self.flights_lazy(crate::queues::COMPUTE, 0, |flights, waited| {
-            let mut latest = 0u64;
-            let mut named = false;
-            for &flight in flights.iter().rev() {
-                if flight.fence <= waited {
-                    break;
-                }
-                if latest == 0 {
-                    latest = flight.fence;
-                }
-                if flight.touch.is_none() {
-                    named = true;
-                    break;
-                }
-            }
-            (latest > 0).then_some((latest, named))
-        });
-        if let Some(Some((latest, named))) = decided {
-            let why = if named { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
-            if self.order(crate::queues::GRAPHICS, latest, why) && !named {
-                crate::queues::untold_send(kind);
-            }
-        }
+        self.scoped_sends.mark_pending(kind, true);
     }
 
     /// Per-`SEND_*`-kind replacement for the global `GRAPHICS -> COMPUTE` wait:
@@ -30087,16 +29954,10 @@ impl Host {
     /// `send_reader_mask` includes `kind` (e.g. skipping pure root-buffer or
     /// barrier-only compute flights when uploading/transitioning `Hosted`
     /// textures or unmapping tiles), and records only `kind`'s pending bit
-    /// when `!deferred_in_pre`. Falls back to [`Self::graphics_send_unscoped_legacy`]
-    /// when `LARP_SCOPED_SENDS=0`.
+    /// when `!deferred_in_pre`. (`LARP_SCOPED_SENDS` baked ON in `NS3-4.4`.)
     fn graphics_send_scoped(&self, kind: usize, deferred_in_pre: bool) {
-        let scoped = scoped_sends_on();
         if !deferred_in_pre {
-            self.scoped_sends.mark_pending(kind, scoped);
-        }
-        if !scoped {
-            self.graphics_send_unscoped_legacy(kind);
-            return;
+            self.scoped_sends.mark_pending(kind, true);
         }
         let (target, unknown) = self.scoped_sends.required_compute_fence(kind, true);
         if target == 0 {
@@ -30113,13 +29974,8 @@ impl Host {
     /// `COMPUTE` flights that did NOT bind a view heap and only named disjoint
     /// textures, failing closed if a matching flight is not yet in `QUEUE_RINGS`.
     fn graphics_send_scoped_textures(&self, kind: usize, deferred_in_pre: bool, ptrs: &[usize]) {
-        let scoped = scoped_sends_on();
         if !deferred_in_pre {
-            self.scoped_sends.mark_pending(kind, scoped);
-        }
-        if !scoped {
-            self.graphics_send_unscoped_legacy(kind);
-            return;
+            self.scoped_sends.mark_pending(kind, true);
         }
         let (obj_fence, _) = self.scoped_sends.required_compute_fence(kind, true);
         if obj_fence == 0 {
@@ -30652,7 +30508,30 @@ impl Host {
         // Wait for all in-flight COMPUTE flights (not only scoped `SEND_TILES`
         // readers) before copying & remapping live `Class::Geometry` chunks
         // onto reused `CREATE_NOT_ZEROED` physical tiles.
-        self.graphics_send_unscoped_legacy(crate::queues::SEND_TILES);
+        let kind = crate::queues::SEND_TILES;
+        let decided = self.flights_lazy(crate::queues::COMPUTE, 0, |flights, waited| {
+            let mut latest = 0u64;
+            let mut named = false;
+            for &flight in flights.iter().rev() {
+                if flight.fence <= waited {
+                    break;
+                }
+                if latest == 0 {
+                    latest = flight.fence;
+                }
+                if flight.touch.is_none() {
+                    named = true;
+                    break;
+                }
+            }
+            (latest > 0).then_some((latest, named))
+        });
+        if let Some(Some((latest, named))) = decided {
+            let why = if named { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
+            if self.order(crate::queues::GRAPHICS, latest, why) && !named {
+                crate::queues::untold_send(kind);
+            }
+        }
         self.tiles_send(true, |queue| moves.send(queue, &sent));
         self.geometry_tiles_sent();
         keep_small(number, (lease, list), Vec::new());
@@ -31455,120 +31334,8 @@ impl Host {
         PUSHED_MAX.fetch_max(number, Ordering::Release);
     }
 
-    /// Sends `list`, a closed list of ours (the present's copy), as a
-    /// flight ([`late`]): not waited for, settled with the
-    /// others. The caller keeps the list and does not reset it before the
-    /// submission whose number comes back has finished ([`FINISHED`]); 0 if
-    /// it ran and was waited for after all.
-    fn execute_own(&self, list: &HostList, reflex: &mut crate::reflex::Presentation<'_>) -> u64 {
-        crate::queue::drain_submit_lane();
-        late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], false, None, None) else {
-            return 0;
-        };
-        let number = sent.number;
-        let flight_q = sent.queue;
-        let flight_f = sent.fence;
-        let effects = flight_effects(&sent, &[], &[]);
-        let has_writes_in = !sent.back.is_empty() || !sent.backs.is_empty() || !sent.closed.is_empty();
-        if has_writes_in || !sent.writes.is_empty() || effects {
-            let mut line = line();
-            if has_writes_in {
-                let Line { written, by_copy, write_flights, next_write_epoch, .. } = &mut *line;
-                *next_write_epoch += 1;
-                let write_epoch = *next_write_epoch;
-                line_dir::publish_ranges(
-                    write_epoch,
-                    sent.back
-                        .iter()
-                        .flat_map(|(_, ranges)| ranges.iter().copied())
-                        .chain(sent.backs.iter().copied())
-                        .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-                );
-                join_ranges(
-                    written,
-                    sent.back
-                        .iter()
-                        .flat_map(|(_, ranges)| ranges.iter().copied())
-                        .chain(sent.backs.iter().copied())
-                        .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-                );
-                join_copy_ranges(
-                    by_copy,
-                    sent.back
-                        .iter()
-                        .flat_map(|(shadow, ranges)| {
-                            let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                            ranges.iter().map(move |&(a, b)| (owner, a, b))
-                        })
-                        .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                        .chain(closed_in_line(&sent.closed)),
-                );
-                in_air_changed(written, by_copy);
-                write_flights.push(WriteFlightMeta {
-                    number,
-                    write_epoch,
-                    back: sent.back.clone(),
-                    closed: sent.closed.clone(),
-                    backs: sent.backs.clone(),
-                });
-            }
-            if effects {
-                line.effects_flights.push(number);
-            }
-            for (at, what, bytes, mark) in sent.writes {
-                line.side_events.push_back(SideEvent::Write {
-                    queue: flight_q,
-                    fence: flight_f,
-                    at,
-                    what,
-                    bytes,
-                });
-                line.push_pending_write(Some((flight_q, flight_f, mark)), at, what, bytes);
-            }
-            line.sync_late_met_active();
-        }
-        let publish_guard = sent._publish;
-        QUEUE_RINGS[flight_q].push(Box::new(Flight {
-            number,
-            queue: flight_q,
-            fence: flight_f,
-            marks: sent.marks,
-            groups_of: sent.groups_of,
-            lists: Vec::new(),
-            order: Vec::new(),
-            card: sent.card,
-            back: sent.back,
-            closed: sent.closed,
-            backs: sent.backs,
-            touch: sent.touch,
-            layers: sent.layers,
-            sent_at: sent.sent_at,
-            effects,
-            has_land_work: false,
-            send_reader_mask: sent.send_reader_mask,
-            lists_count: 1,
-        }));
-        PUSHED_MAX.fetch_max(number, Ordering::Release);
-        list.end_live_stamp_submitted();
-        drop(publish_guard);
-        drop(submitted);
-        crate::relaywatch::note_submit();
-        LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
-        wake_relay_for_queue(flight_q);
-        sendprep::spsc_enqueue_submit(sendprep::SubmitEntry {
-            queue: flight_q as u8,
-            flags: 1,
-            _pad: 0,
-            list_count: 1,
-            fence: flight_f,
-        });
-        reflex.submitted();
-        number
-    }
-
     /// Lightweight submission path for the present back-buffer copy list
-    /// (`LARP_FAST_PRESENT_SUBMIT`, default ON): executes and signals only
+    /// (`LARP_FAST_PRESENT_SUBMIT` baked ON in `NS3-4.4`): executes and signals only
     /// `list` on `GRAPHICS`, ordering behind ONLY the active async compute
     /// flight(s) that actually wrote or bracketed the presented texture(s),
     /// bypassing full `Host::submit` preparation (write-watch, descriptor/slot
@@ -32462,10 +32229,7 @@ impl Host {
                 let has_job = job.is_some();
                 let released = list.released();
                 let hudless = list.hudless();
-                let read_bridges = if !released
-                    && list.has_incoming_reads.load(Ordering::Relaxed)
-                    && depth_read_reconcile_on()
-                {
+                let read_bridges = if !released && list.has_incoming_reads.load(Ordering::Relaxed) {
                     list.prelude_read_bridges()
                 } else {
                     Vec::new()
@@ -32994,10 +32758,9 @@ impl Host {
                 None => (None, Vec::new(), None),
             };
         static LAST_COMPUTE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let scoped_sends = scoped_sends_on();
         let cur_frame = crate::frame::current();
         let active_compute_mask = if late && crate::queues::compute_queue() {
-            self.scoped_sends.active_compute_reader_mask(cur_frame, 4, scoped_sends)
+            self.scoped_sends.active_compute_reader_mask(cur_frame, 4, true)
         } else {
             0
         };
@@ -36221,7 +35984,7 @@ impl HostList {
             self.has_named.store(true, Ordering::Relaxed);
         }
         let mut entries_guard = None;
-        if depth_read_reconcile_on() && !self.is_compute_list() {
+        if !self.is_compute_list() {
             self.record_depth_read_batch(copies, textures, says);
         }
         for (texture, &(at, _)) in textures.iter().zip(says) {
@@ -36355,7 +36118,7 @@ impl HostList {
             self.has_named.store(true, Ordering::Relaxed);
         }
         let mut entries_guard = None;
-        if depth_read_reconcile_on() && !self.is_compute_list() {
+        if !self.is_compute_list() {
             self.record_depth_read_batch(copies, textures, says);
         }
         for (copy, texture) in copies.drain(..).zip(textures.iter()) {
@@ -42057,18 +41820,13 @@ fn monitor_pixel_size(hwnd: HWND) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w as u32, h as u32))
 }
 
-/// `LARP_WAITABLE_SWAPCHAIN` (default ON on native Windows, `0`/`off`/`false` disables):
-/// creates non-proxied FLIP_DISCARD swap chains with
+/// Creates non-proxied FLIP_DISCARD swap chains with
 /// `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` + `SetMaximumFrameLatency(2)`
-/// so DWM flip-queue backpressure stays bounded without blocking `Present()`.
+/// on native Windows so DWM flip-queue backpressure stays bounded without blocking
+/// `Present()` (baked ON; `LARP_WAITABLE_SWAPCHAIN` retired in `NS3-4.4`).
 fn waitable_swapchain_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let disabled = std::env::var("LARP_WAITABLE_SWAPCHAIN")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
-        !disabled && !on_wine() && !crate::draw::is_null_exec()
-    })
+    *ON.get_or_init(|| !on_wine() && !crate::draw::is_null_exec())
 }
 
 /// The swap chain's flags, at its making and at every resize (which must
@@ -45200,16 +44958,12 @@ impl Host {
             } else {
                 match slot {
                     Some(i) => {
-                        let flown = if fast_present_submit() {
-                            let mut present_keys = Vec::with_capacity(1 + over.len());
-                            present_keys.push(std::ptr::from_ref(shown) as usize);
-                            for plane in &over {
-                                present_keys.push(std::ptr::from_ref(plane.0) as usize);
-                            }
-                            self.execute_present_copy(copy, &present_keys, &mut reflex)
-                        } else {
-                            self.execute_own(copy, &mut reflex)
-                        };
+                        let mut present_keys = Vec::with_capacity(1 + over.len());
+                        present_keys.push(std::ptr::from_ref(shown) as usize);
+                        for plane in &over {
+                            present_keys.push(std::ptr::from_ref(plane.0) as usize);
+                        }
+                        let flown = self.execute_present_copy(copy, &present_keys, &mut reflex);
                         if flown == 0 {
                             copy.end_live_stamp();
                         }

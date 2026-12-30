@@ -1570,7 +1570,7 @@ pub(crate) fn report_corner_indirect_stats() {
         corner_quad_p4 = CORNER_QUAD_PIX_MASK[4].load(std::sync::atomic::Ordering::Relaxed),
         corner_quad_partial = CORNER_QUAD_PIX_PARTIAL.load(std::sync::atomic::Ordering::Relaxed),
         mdei_prepass_hoisted = MDEI_PREPASS_HOISTED.load(std::sync::atomic::Ordering::Relaxed),
-        "corner mesh indirect opt counters (baked-in corner opts / LARP_MDEI_PASS_HOIST)"
+        "corner mesh indirect opt counters (baked-in corner opts / MDEI pass hoist)"
     );
 }
 
@@ -4777,31 +4777,12 @@ pub(crate) struct ScopedBufferWrite {
     pub write_epoch: u64,
 }
 
-/// Kill switch for render-pass-boundary hoisted MDEI gathers (`LARP_MDEI_PASS_HOIST`:
-/// `prepass` (default: multi-PSO coalesced strictly before Draw #0) / `legacy` /
-/// `multirun` (deprecated A/B bisection) / `0` (off)).
+/// Render-pass-boundary hoisted MDEI gathers (baked ON as `prepass`;
+/// `LARP_MDEI_PASS_HOIST` retired in `NS3-4.4`, still gated by `LARP_MDEI`).
 /// `LARP_MDEI_INLINE` remains strictly default OFF (Bucket 4 on RTX 3080 Ti & Pascal).
 #[inline(always)]
 pub(crate) fn mdei_pass_hoist_enabled() -> bool {
-    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
-    if !mdei_enabled() {
-        return false;
-    }
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    let s = STATE.load(Relaxed);
-    if s != 0 {
-        return s == 2;
-    }
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        let on = !std::env::var("LARP_MDEI_PASS_HOIST").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        STATE.store(if on { 2 } else { 1 }, Relaxed);
-        on
-    }
-    init()
+    mdei_enabled()
 }
 
 /// Reason [`PassGatherBatch::push_run`] rejected a deferred gather request.
