@@ -1921,13 +1921,13 @@ pub(crate) fn retry_paging_slots() {
     if ready.is_empty() {
         return;
     }
-    let heaps = super::SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = super::read_shader_heaps();
     for (key @ (id, index), pending, status) in ready {
         if status == Publication::Ready
             && let Some(&(_, _, heap, _)) =
                 heaps.iter().find(|&&(start, end, _, _)| (start..end).contains(&pending.handle))
         {
-            // SAFETY: `SHADER_HEAPS` read lock prevents `Heap::drop` from freeing `heap`.
+            // SAFETY: sharded `read_shader_heaps()` lock prevents `Heap::drop` from freeing `heap`.
             let heap = unsafe { &*(heap as *const super::Heap) };
             match heap.host.get() {
                 None => continue,
@@ -2471,12 +2471,10 @@ pub(crate) fn sweep_kept_on_frame_reset() -> usize {
         return 0;
     };
     drop(pending);
-    let heaps = super::SHADER_HEAPS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
+    let heaps = super::read_shader_heaps();
     let mut swept = 0usize;
     for &(start, _, at, _) in heaps.iter() {
-        // SAFETY: heaps listed in `SHADER_HEAPS` stay alive while the read lock is held.
+        // SAFETY: heaps listed in `SHADER_HEAPS` stay alive while the sharded `read_shader_heaps()` lock is held.
         let heap = unsafe { &*(at as *const super::Heap) };
         if let (false, Some(Some(host)), Some(step)) = (
             heap.samplers(),
@@ -2497,13 +2495,13 @@ pub(crate) fn sweep_kept_on_frame_reset() -> usize {
     swept
 }
 
-/// Iterates every live shader-visible view `HostHeap` while holding
-/// `SHADER_HEAPS.read()` so callers can drain `dirty_ring()` safely without
+/// Iterates every live shader-visible view `HostHeap` while holding a sharded
+/// `read_shader_heaps()` lock so callers can drain `dirty_ring()` safely without
 /// racing `Heap::drop`.
 pub(crate) fn for_each_view_heap(mut f: impl FnMut(&HostHeap)) {
-    let heaps = super::SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = super::read_shader_heaps();
     for &(_, _, at, _) in heaps.iter() {
-        // SAFETY: a heap listed in `SHADER_HEAPS` stays alive while the read lock is held.
+        // SAFETY: a heap listed in `SHADER_HEAPS` stays alive while the sharded `read_shader_heaps()` lock is held.
         let heap = unsafe { &*(at as *const super::Heap) };
         if !heap.samplers()
             && let Some(Some(host_heap)) = heap.host.get()
@@ -5037,8 +5035,10 @@ impl HostHeap {
         if (at as usize) < end {
             let span = end - at as usize;
             let given = guard.1.clear_range(at as usize, span);
-            self.dyn_alloc.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.dyn_alloc.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            if given > 0 {
+                self.dyn_alloc.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+                self.dyn_alloc.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            }
             if n == 16 && given == 16 && guard.2.len() < 4096 {
                 guard.2.push(at);
             }

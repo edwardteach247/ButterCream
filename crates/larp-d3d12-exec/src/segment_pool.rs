@@ -15,15 +15,19 @@
 //! - Flags descriptor-heap rebind across every hard queue-wait split
 //!   (`113-build-z3r0 ac37376`).
 
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY,
     D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12CommandList, ID3D12Device,
     ID3D12GraphicsCommandList, ID3D12GraphicsCommandList2, ID3D12GraphicsCommandList4,
     ID3D12GraphicsCommandList6, ID3D12GraphicsCommandList7, ID3D12GraphicsCommandList10,
 };
+#[cfg(windows)]
 use windows::core::Interface;
 
-use crate::exec_plan::{BatchSplitReason, FenceRetirementTracker};
+use crate::exec_plan::BatchSplitReason;
+#[cfg(any(windows, test))]
+use crate::exec_plan::FenceRetirementTracker;
 
 /// Default maximum idle pooled segments kept per queue kind.
 pub const DEFAULT_MAX_IDLE_SEGMENTS_PER_KIND: usize = 64;
@@ -43,6 +47,7 @@ pub enum SegmentQueueKind {
     Copy = 2,
 }
 
+#[cfg(windows)]
 impl SegmentQueueKind {
     #[inline]
     const fn as_usize(self) -> usize {
@@ -196,6 +201,7 @@ pub struct SegmentPoolStats {
 
 /// Pooled D3D12 command allocator + `ID3D12GraphicsCommandList7` with cached
 /// `CommandList2/4/6/10` interfaces (`W20C-4`: 0 per-draw `QueryInterface`).
+#[cfg(windows)]
 pub struct PooledSegment {
     pub segment_id: u64,
     pub queue_kind: SegmentQueueKind,
@@ -213,8 +219,10 @@ pub struct PooledSegment {
 // SAFETY: Exclusive segment ownership transfers cleanly between worker/submit
 // recording and `SegmentPool` retirement; D3D12 command lists/allocators are
 // free-threaded when never recorded concurrently from two threads.
+#[cfg(windows)]
 unsafe impl Send for PooledSegment {}
 
+#[cfg(windows)]
 impl PooledSegment {
     /// Creates a new open physical segment with all `CommandList` vtable pointers cached once.
     fn create(
@@ -287,6 +295,7 @@ impl PooledSegment {
 }
 
 /// Fence-tracked pool of reusable `(ID3D12CommandAllocator, ID3D12GraphicsCommandList7)` segments.
+#[cfg(windows)]
 pub struct SegmentPool {
     idle: [Vec<PooledSegment>; 3],
     retired: [FenceRetirementTracker<PooledSegment>; 3],
@@ -295,12 +304,14 @@ pub struct SegmentPool {
     stats: SegmentPoolStats,
 }
 
+#[cfg(windows)]
 impl Default for SegmentPool {
     fn default() -> Self {
         Self::new(DEFAULT_MAX_IDLE_SEGMENTS_PER_KIND)
     }
 }
 
+#[cfg(windows)]
 impl SegmentPool {
     pub const fn new(max_idle_per_kind: usize) -> Self {
         Self {

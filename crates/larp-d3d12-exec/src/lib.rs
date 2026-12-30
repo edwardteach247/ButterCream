@@ -4,9 +4,10 @@
 //! - [`cadence`]: `FrameCadenceEngine` Mode A/B/C/D pacing authority & `TwoStageState`
 //! - [`exec_plan`]: `ListBatchPlan` / `PodExecPlan` batch coalescer & `FenceRetirementTracker`
 //! - [`mpo`]: Pure-Rust DXGI/MPO hardware-composition evaluation & transition debouncing
-//! - [`segment_pool`]: 64-byte [`PassSummary`], [`SegmentPool`] owning pooled
-//!   `(ID3D12CommandAllocator, ID3D12GraphicsCommandList7)` segments with cached
-//!   `CommandList2/4/6/7/10` interfaces, and inline Baphomet absorption planner.
+//! - [`segment_pool`]: Platform-neutral 64-byte [`PassSummary`] and inline
+//!   Baphomet absorption planner, plus `#[cfg(windows)]` [`SegmentPool`] owning
+//!   pooled `(ID3D12CommandAllocator, ID3D12GraphicsCommandList7)` segments
+//!   with cached `CommandList2/4/6/7/10` interfaces.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 

@@ -566,7 +566,7 @@ mod ready_tests {
             .collect();
         let mut order = Order {
             serial: 4,
-            live: BTreeSet::from([2]),
+            live: vec![2],
             ended,
         };
 
@@ -587,7 +587,7 @@ mod ready_tests {
             .collect();
         let mut order = Order {
             serial: count as u64,
-            live: BTreeSet::from([count as u64]),
+            live: vec![count as u64],
             ended,
         };
 
@@ -597,6 +597,126 @@ mod ready_tests {
             matches!(ready, Ready::Many(batch) if batch.len() == count && batch.capacity() >= count)
         );
         assert!(order.ended.is_empty());
+    }
+
+    #[test]
+    fn order_live_vec_monotonic_push_remove_and_min_match_btreeset() {
+        let mut order = Order {
+            serial: 0,
+            live: Vec::new(),
+            ended: std::collections::VecDeque::new(),
+        };
+        let mut expected = BTreeSet::new();
+        assert_eq!(order.live.first().copied(), expected.first().copied());
+        assert!(!order.remove_live(1));
+
+        for _ in 0..32 {
+            order.serial += 1;
+            let s = order.serial;
+            order.push_live(s);
+            expected.insert(s);
+            assert_eq!(order.live.first().copied(), expected.first().copied());
+            assert_eq!(order.live.len(), expected.len());
+        }
+
+        // Remove front, middle, back, duplicate, and missing serials.
+        for &target in &[1u64, 16, 32, 16, 999, 2, 31, 17, 3, 4] {
+            assert_eq!(order.remove_live(target), expected.remove(&target));
+            assert!(order.live.windows(2).all(|w| w[0] < w[1]));
+            assert_eq!(order.live.first().copied(), expected.first().copied());
+            assert_eq!(order.live.len(), expected.len());
+        }
+
+        // Drain remaining in mixed order and verify refill stays monotonic.
+        for target in (5u64..=30).rev() {
+            assert_eq!(order.remove_live(target), expected.remove(&target));
+            assert_eq!(order.live.first().copied(), expected.first().copied());
+        }
+        assert!(order.live.is_empty());
+
+        order.serial += 1;
+        order.push_live(order.serial);
+        expected.insert(order.serial);
+        assert_eq!(order.live.first().copied(), expected.first().copied());
+    }
+
+    #[test]
+    fn closed_lists_nonempty_tracks_mark_forget_abandon_and_batch() {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering::Acquire},
+        };
+
+        let nonempty = AtomicBool::new(false);
+        let lists = Mutex::new(Vec::new());
+
+        // Serial 0 and empty queries leave the guard false.
+        super::mark_closed_in(&nonempty, &lists, 0, 10, 1, false);
+        assert!(!nonempty.load(Acquire));
+        super::forget_closed_in(&nonempty, &lists, 1);
+        super::forget_closed_batch_in(&nonempty, &lists, &[1, 2]);
+        let dropped = super::prune_expired_closed_in(
+            &nonempty,
+            &lists,
+            true,
+            100_000,
+            1000,
+            true,
+            |_| panic!("empty list must not invoke after_prune"),
+        );
+        assert!(dropped.is_empty());
+        assert!(!nonempty.load(Acquire));
+
+        // Insert unpinned + pinned serials and update an existing serial.
+        super::mark_closed_in(&nonempty, &lists, 10, 100, 1, false);
+        assert!(nonempty.load(Acquire));
+        super::mark_closed_in(&nonempty, &lists, 10, 120, 2, false);
+        super::mark_closed_in(&nonempty, &lists, 20, 120, 2, true);
+        assert_eq!(lists.lock().unwrap().len(), 2);
+
+        // Removing an absent serial keeps nonempty true.
+        super::forget_closed_in(&nonempty, &lists, 999);
+        assert!(nonempty.load(Acquire));
+
+        // Forgetting serial 10 leaves pinned serial 20 -> nonempty stays true.
+        super::forget_closed_in(&nonempty, &lists, 10);
+        assert!(nonempty.load(Acquire));
+        assert_eq!(lists.lock().unwrap().len(), 1);
+
+        // Full-VRAM expiry keeps pinned serial 20 (below ABANDON_NORMAL_MS warn threshold).
+        let dropped = super::prune_expired_closed_in(
+            &nonempty,
+            &lists,
+            true,
+            120 + super::ABANDON_FULL_MS,
+            2 + super::ABANDON_FULL_FRAMES,
+            true,
+            |_| panic!("pinned list must not expire"),
+        );
+        assert!(dropped.is_empty());
+        assert!(nonempty.load(Acquire));
+
+        // Batch removal clears last serial and flips nonempty back to false.
+        super::forget_closed_batch_in(&nonempty, &lists, &[0, 99, 20]);
+        assert!(!nonempty.load(Acquire));
+        assert!(lists.lock().unwrap().is_empty());
+
+        // Re-insert and verify expiry clears nonempty back to false.
+        super::mark_closed_in(&nonempty, &lists, 30, 200, 10, false);
+        assert!(nonempty.load(Acquire));
+        let mut saw_after_prune = Vec::new();
+        let dropped = super::prune_expired_closed_in(
+            &nonempty,
+            &lists,
+            true,
+            200 + super::ABANDON_FULL_MS,
+            10 + super::ABANDON_FULL_FRAMES,
+            true,
+            |serials| saw_after_prune.extend_from_slice(serials),
+        );
+        assert_eq!(dropped, vec![30]);
+        assert_eq!(saw_after_prune, vec![30]);
+        assert!(!nonempty.load(Acquire));
     }
 }
 
@@ -610,14 +730,14 @@ mod ready_tests {
 struct Order {
     /// The last serial given (0: none yet).
     serial: u64,
-    /// The serials of the live lists.
-    live: BTreeSet<u64>,
+    /// The serials of the live lists, kept strictly ascending (monotonic push, binary_search remove).
+    live: Vec<u64>,
     /// What ended, with its stamp (`serial` when it ended), in the order of
     /// the stamps.
     ended: VecDeque<(u64, Ended)>,
 }
 
-static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
+static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: Vec::new(), ended: VecDeque::new() });
 
 /// Count of live recording lists and retired staged views waiting on them (`03-gimzzy 70206f3`).
 pub(crate) fn held_back() -> (usize, usize) {
@@ -641,6 +761,24 @@ pub(super) fn order_passed(stamp: u64) -> bool {
 }
 
 impl Order {
+    /// Appends a newly issued strictly increasing live list serial in O(1).
+    #[inline]
+    fn push_live(&mut self, serial: u64) {
+        debug_assert!(self.live.last().is_none_or(|&last| last < serial));
+        self.live.push(serial);
+    }
+
+    /// Removes `serial` from the sorted live list vector if present.
+    #[inline]
+    fn remove_live(&mut self, serial: u64) -> bool {
+        if let Ok(idx) = self.live.binary_search(&serial) {
+            self.live.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
     /// What may be given back now: what ended with a stamp below every
     /// live list's serial (no list that could have found it is live).
     fn ready(&mut self) -> Ready {
@@ -855,7 +993,7 @@ impl Live {
         order.serial += 1;
         self.0 = order.serial;
         let serial = self.0;
-        order.live.insert(serial);
+        order.push_live(serial);
         serial
     }
 
@@ -879,7 +1017,7 @@ impl Live {
         }
         let ready = {
             let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-            order.live.remove(&self.0);
+            order.remove_live(self.0);
             order.ready()
         };
         self.0 = 0;
@@ -996,19 +1134,27 @@ impl DeferredSlot {
     }
 }
 
+static CLOSED_LISTS_NONEMPTY: AtomicBool = AtomicBool::new(false);
 static CLOSED_LISTS: Mutex<Vec<(u64, ClosedListMeta)>> = Mutex::new(Vec::new());
 
-/// Records that live serial `serial` was closed without yet being submitted (`W23C-2`).
-pub(crate) fn mark_list_closed(serial: u64, now_ms: u64, now_frame: u64, pinned: bool) {
+fn mark_closed_in(
+    nonempty: &AtomicBool,
+    lists: &Mutex<Vec<(u64, ClosedListMeta)>>,
+    serial: u64,
+    now_ms: u64,
+    now_frame: u64,
+    pinned: bool,
+) {
     if serial == 0 {
         return;
     }
-    let mut closed = CLOSED_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut closed = lists.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, meta)) = closed.iter_mut().find(|(s, _)| *s == serial) {
         meta.closed_at_ms = now_ms;
         meta.closed_at_frame = now_frame;
         meta.pinned |= pinned;
     } else {
+        let was_empty = closed.is_empty();
         closed.push((
             serial,
             ClosedListMeta {
@@ -1017,18 +1163,96 @@ pub(crate) fn mark_list_closed(serial: u64, now_ms: u64, now_frame: u64, pinned:
                 pinned,
             },
         ));
+        if was_empty {
+            nonempty.store(true, Release);
+        }
     }
+}
+
+fn forget_closed_in(nonempty: &AtomicBool, lists: &Mutex<Vec<(u64, ClosedListMeta)>>, serial: u64) {
+    if serial == 0 || !nonempty.load(Acquire) {
+        return;
+    }
+    let mut closed = lists.lock().unwrap_or_else(|e| e.into_inner());
+    if !closed.is_empty() {
+        closed.retain(|(s, _)| *s != serial);
+        if closed.is_empty() {
+            nonempty.store(false, Release);
+        }
+    }
+}
+
+fn forget_closed_batch_in(
+    nonempty: &AtomicBool,
+    lists: &Mutex<Vec<(u64, ClosedListMeta)>>,
+    serials: &[u64],
+) {
+    if serials.is_empty() || !nonempty.load(Acquire) {
+        return;
+    }
+    let mut closed = lists.lock().unwrap_or_else(|e| e.into_inner());
+    if !closed.is_empty() {
+        closed.retain(|(s, _)| !serials.contains(s));
+        if closed.is_empty() {
+            nonempty.store(false, Release);
+        }
+    }
+}
+
+fn prune_expired_closed_in(
+    nonempty: &AtomicBool,
+    lists: &Mutex<Vec<(u64, ClosedListMeta)>>,
+    enabled: bool,
+    now_ms: u64,
+    now_frame: u64,
+    full_vram: bool,
+    after_prune: impl FnOnce(&[u64]),
+) -> Vec<u64> {
+    if !nonempty.load(Acquire) {
+        return Vec::new();
+    }
+    let mut closed = lists.lock().unwrap_or_else(|e| e.into_inner());
+    if closed.is_empty() {
+        return Vec::new();
+    }
+    let mut drop_serials = Vec::new();
+    let mut keep = Vec::with_capacity(closed.len());
+    for (serial, meta) in closed.drain(..) {
+        if should_abandon_closed_list(enabled, meta, now_ms, now_frame, full_vram) {
+            drop_serials.push(serial);
+        } else {
+            if meta.pinned
+                && now_ms.saturating_sub(meta.closed_at_ms) >= ABANDON_NORMAL_MS
+                && PINNED_HOLD_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < HOLD_LOG_CAP
+            {
+                tracing::warn!(
+                    serial,
+                    age_ms = now_ms.saturating_sub(meta.closed_at_ms),
+                    "stage: pinned closed list still holding ordering slot"
+                );
+            }
+            keep.push((serial, meta));
+        }
+    }
+    *closed = keep;
+    if closed.is_empty() {
+        nonempty.store(false, Release);
+    }
+    if drop_serials.is_empty() {
+        return Vec::new();
+    }
+    after_prune(&drop_serials);
+    drop_serials
+}
+
+/// Records that live serial `serial` was closed without yet being submitted (`W23C-2`).
+pub(crate) fn mark_list_closed(serial: u64, now_ms: u64, now_frame: u64, pinned: bool) {
+    mark_closed_in(&CLOSED_LISTS_NONEMPTY, &CLOSED_LISTS, serial, now_ms, now_frame, pinned);
 }
 
 /// Removes a reset/submitted list's serial from `CLOSED_LISTS` without ending `ORDER.live`.
 pub(crate) fn forget_closed_list(serial: u64) {
-    if serial == 0 {
-        return;
-    }
-    let mut closed = CLOSED_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-    if !closed.is_empty() {
-        closed.retain(|(s, _)| *s != serial);
-    }
+    forget_closed_in(&CLOSED_LISTS_NONEMPTY, &CLOSED_LISTS, serial);
 }
 
 /// Retires any expired, unpinned closed lists holding back `ORDER.ended` (`W23C-2`).
@@ -1036,41 +1260,25 @@ pub(crate) fn forget_closed_list(serial: u64) {
 /// title lists for replay-on-submit or drop-and-store.
 pub(crate) fn abandon_expired_closed_lists(now_ms: u64, now_frame: u64, full_vram: bool) -> Vec<u64> {
     let enabled = give_up_lists_enabled();
-    let (abandoned, ready) = {
-        let mut closed = CLOSED_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-        if closed.is_empty() {
-            return Vec::new();
-        }
-        let mut drop_serials = Vec::new();
-        let mut keep = Vec::with_capacity(closed.len());
-        for (serial, meta) in closed.drain(..) {
-            if should_abandon_closed_list(enabled, meta, now_ms, now_frame, full_vram) {
-                drop_serials.push(serial);
-            } else {
-                if meta.pinned
-                    && now_ms.saturating_sub(meta.closed_at_ms) >= ABANDON_NORMAL_MS
-                    && PINNED_HOLD_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < HOLD_LOG_CAP
-                {
-                    tracing::warn!(
-                        serial,
-                        age_ms = now_ms.saturating_sub(meta.closed_at_ms),
-                        "stage: pinned closed list still holding ordering slot"
-                    );
-                }
-                keep.push((serial, meta));
+    let mut ready = Ready::None;
+    let abandoned = prune_expired_closed_in(
+        &CLOSED_LISTS_NONEMPTY,
+        &CLOSED_LISTS,
+        enabled,
+        now_ms,
+        now_frame,
+        full_vram,
+        |drop_serials| {
+            let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            for &serial in drop_serials {
+                order.remove_live(serial);
             }
-        }
-        *closed = keep;
-        if drop_serials.is_empty() {
-            return Vec::new();
-        }
-        let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-        for &serial in &drop_serials {
-            order.live.remove(&serial);
-        }
-        let ready = order.ready();
-        (drop_serials, ready)
-    };
+            ready = order.ready();
+        },
+    );
+    if abandoned.is_empty() {
+        return abandoned;
+    }
     let_go(ready);
     for &serial in &abandoned {
         if ABANDONED_LISTS_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < HOLD_LOG_CAP {
@@ -1090,17 +1298,12 @@ pub(crate) fn end_live_batch(serials: &[u64]) {
     if serials.is_empty() {
         return;
     }
-    {
-        let mut closed = CLOSED_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-        if !closed.is_empty() {
-            closed.retain(|(s, _)| !serials.contains(s));
-        }
-    }
+    forget_closed_batch_in(&CLOSED_LISTS_NONEMPTY, &CLOSED_LISTS, serials);
     let ready = {
         let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
         for &serial in serials {
             if serial != 0 {
-                order.live.remove(&serial);
+                order.remove_live(serial);
             }
         }
         order.ready()

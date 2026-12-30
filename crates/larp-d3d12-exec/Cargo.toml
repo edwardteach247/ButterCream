@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 larp-rendergraph.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Devices_Display",
     "Win32_Graphics_Direct3D",
