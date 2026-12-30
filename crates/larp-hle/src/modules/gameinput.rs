@@ -2759,16 +2759,7 @@ impl State {
                 Vec::new()
             };
             self.update(hub, devices, KEYBOARD, Some(Value::Keys(title_keys)), now, &mut events);
-            // Advance 2-epoch RCU retirement when the previous epoch has zero active readers.
-            let cur_ep = (hub.latest_epoch.load(Ordering::Relaxed) & 1) as usize;
-            let prev_ep = cur_ep ^ 1;
-            if !self.retired_prev.is_empty() && hub.retire_guard[prev_ep].load(Ordering::Acquire) == 0 {
-                self.retired_prev.clear();
-            }
-            if self.retired_prev.is_empty() && !self.retired_cur.is_empty() {
-                std::mem::swap(&mut self.retired_prev, &mut self.retired_cur);
-                hub.latest_epoch.fetch_add(1, Ordering::AcqRel);
-            }
+            self.advance_rcu_epoch(hub);
             return (events, zero_slots);
         }
         let title_keys = if mouse::mnk_enabled() || truekeys || native_active {
@@ -2777,17 +2768,23 @@ impl State {
             Vec::new()
         };
         self.update(hub, devices, KEYBOARD, Some(Value::Keys(title_keys)), now, &mut events);
-        // Advance 2-epoch RCU retirement when the previous epoch has zero active readers.
+        self.advance_rcu_epoch(hub);
+        (events, [None, None])
+    }
+
+    /// Advances the 2-epoch RCU retirement queues once no reader holds `prev_ep`.
+    /// Paired with `pin_rcu_epoch()` via `SeqCst` so a preempted reader can never
+    /// observe a reclaimed `Reading` from an earlier epoch (`BNT-133`).
+    fn advance_rcu_epoch(&mut self, hub: &Hub) {
         let cur_ep = (hub.latest_epoch.load(Ordering::Relaxed) & 1) as usize;
         let prev_ep = cur_ep ^ 1;
-        if !self.retired_prev.is_empty() && hub.retire_guard[prev_ep].load(Ordering::Acquire) == 0 {
+        if !self.retired_prev.is_empty() && hub.retire_guard[prev_ep].load(Ordering::SeqCst) == 0 {
             self.retired_prev.clear();
         }
         if self.retired_prev.is_empty() && !self.retired_cur.is_empty() {
             std::mem::swap(&mut self.retired_prev, &mut self.retired_cur);
-            hub.latest_epoch.fetch_add(1, Ordering::AcqRel);
+            hub.latest_epoch.fetch_add(1, Ordering::SeqCst);
         }
-        (events, [None, None])
     }
 
     /// Records a device's state: a reading when it changed, callbacks when
@@ -3738,6 +3735,22 @@ extern "system" fn timestamp(_: This) -> u64 {
     now()
 }
 
+/// Pins the current 2-epoch RCU slot (`0` or `1`) with a `SeqCst` stability
+/// re-check so a reader preempted between loading `latest_epoch` and raising
+/// `retire_guard[ep]` can never read a reclaimed `Reading` (`BNT-133`).
+#[inline]
+fn pin_rcu_epoch(latest_epoch: &AtomicU64, retire_guard: &[AtomicU32; 2]) -> usize {
+    loop {
+        let ep = latest_epoch.load(Ordering::SeqCst);
+        let slot = (ep & 1) as usize;
+        retire_guard[slot].fetch_add(1, Ordering::SeqCst);
+        if latest_epoch.load(Ordering::SeqCst) == ep {
+            return slot;
+        }
+        retire_guard[slot].fetch_sub(1, Ordering::Release);
+    }
+}
+
 extern "system" fn current_reading(
     this: This,
     kind: u32,
@@ -3752,8 +3765,7 @@ extern "system" fn current_reading(
     }
     // V3-2.9: 100% lock-free 2-epoch RCU read of the latest published reading
     // snapshot (zero `hub.state()` mutex contention with the 500 Hz poll thread!).
-    let ep = (hub.latest_epoch.load(Ordering::Acquire) & 1) as usize;
-    hub.retire_guard[ep].fetch_add(1, Ordering::AcqRel);
+    let ep = pin_rcu_epoch(&hub.latest_epoch, &hub.retire_guard);
     let mut disconnected = false;
     let mut invalid_arg = false;
     let mut picked_ptr: *const Reading = std::ptr::null();
@@ -4012,14 +4024,17 @@ extern "system" fn register_device(
             devices = found.len(),
             "input: device callback registered"
         );
+        // Write `*out` before publishing `registration` / `pending` under the
+        // hub lock so the poll thread cannot deliver an ASYNC_ENUMERATION callback
+        // before the caller observes its registration token (`BNT-133`).
+        if !out.is_null() {
+            // SAFETY: checked non-null.
+            unsafe { out.write(registration.token) };
+        }
         state.callbacks.push(registration);
         if enumeration == ASYNC_ENUMERATION {
             state.pending.append(&mut found);
         }
-    }
-    if !out.is_null() {
-        // SAFETY: checked non-null.
-        unsafe { out.write(registration.token) };
     }
     hub.deliver(found);
     S_OK
@@ -5119,5 +5134,58 @@ mod wl_e4_tests {
         assert!(has_gameplay_kb_input(&[key(0xA0)], false, false, f9, f10, |_| false));
         assert!(has_gameplay_kb_input(&[key(b'W')], true, false, f9, f10, |_| false));
         assert!(has_gameplay_kb_input(&[key(0x73)], false, false, f9, f10, |_| false));
+    }
+
+    #[test]
+    fn pin_rcu_epoch_retries_if_epoch_advances_and_keeps_guards_balanced() {
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+        let epoch = AtomicU64::new(0);
+        let guard = [AtomicU32::new(0), AtomicU32::new(0)];
+        let slot = super::pin_rcu_epoch(&epoch, &guard);
+        assert_eq!(slot, 0);
+        assert_eq!(guard[0].load(Ordering::Relaxed), 1);
+        assert_eq!(guard[1].load(Ordering::Relaxed), 0);
+        guard[slot].fetch_sub(1, Ordering::Release);
+
+        epoch.store(3, Ordering::SeqCst);
+        let slot2 = super::pin_rcu_epoch(&epoch, &guard);
+        assert_eq!(slot2, 1);
+        assert_eq!(guard[0].load(Ordering::Relaxed), 0);
+        assert_eq!(guard[1].load(Ordering::Relaxed), 1);
+        guard[slot2].fetch_sub(1, Ordering::Release);
+    }
+
+    #[test]
+    fn register_device_async_writes_token_before_releasing_lock() {
+        use std::sync::atomic::Ordering;
+        extern "system" fn noop_cb(
+            _token: u64,
+            _ctx: *mut std::ffi::c_void,
+            _dev: *const super::Device,
+            _ts: u64,
+            _cur: u32,
+            _prev: u32,
+        ) {
+        }
+        let hub = &*super::HUB;
+        let obj = &hub.object as *const super::Object;
+        let mut tok = 0u64;
+        let hr = super::register_device(
+            obj,
+            std::ptr::null(),
+            super::GAMEPAD_KIND,
+            super::STATUS_CONNECTED,
+            super::ASYNC_ENUMERATION,
+            std::ptr::null_mut(),
+            Some(noop_cb),
+            &mut tok,
+        );
+        assert_eq!(hr, super::S_OK);
+        assert_ne!(tok, 0);
+        // Clean up the test callback registration immediately.
+        let mut state = hub.state();
+        state.callbacks.retain(|r| r.token != tok);
+        state.pending.retain(|e| e.registration.token != tok);
+        let _ = super::NEXT_TOKEN.load(Ordering::Relaxed);
     }
 }

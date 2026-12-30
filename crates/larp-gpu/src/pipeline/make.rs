@@ -6167,6 +6167,27 @@ pub(super) fn bulk_building() -> bool {
     full_compile_burst()
 }
 
+/// Pure predicate for `drop_pause` input-disconnect suppression:
+/// active during any `full_compile_burst()` window AND whenever pre-world
+/// pipelines are still queued (`!world_entered && waiting > 0`), without
+/// suppressing genuine mid-game controller disconnects after world entry.
+#[inline]
+fn input_drop_hold_active(burst: bool, world_entered: bool, waiting: u64) -> bool {
+    burst || (!world_entered && waiting > 0)
+}
+
+/// True whenever startup/menu-load pipeline compilation is active and transient
+/// controller drops should not raise the title's disconnect modal (`BNT-133`).
+/// Does not widen `full_compile_burst()` worker priority / E-core placement.
+#[inline]
+pub(super) fn compiling_or_holding_input() -> bool {
+    input_drop_hold_active(
+        full_compile_burst(),
+        WORLD_ENTERED.load(Ordering::Acquire),
+        WAITING.load(Ordering::Acquire),
+    )
+}
+
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 
@@ -12694,6 +12715,18 @@ mod tests {
         OFFLINE_PRECOMPILE.store(prev_offline, Ordering::Relaxed);
         assert!(!burst);
         assert!(next.is_none());
+    }
+
+    #[test]
+    fn input_drop_hold_active_covers_pre_world_waiting_without_masking_gameplay_unplugs() {
+        assert!(input_drop_hold_active(true, false, 0));
+        assert!(input_drop_hold_active(true, true, 0));
+        // Pre-world queued pipelines remain protected even if burst flags cleared early.
+        assert!(input_drop_hold_active(false, false, 1));
+        assert!(!input_drop_hold_active(false, false, 0));
+        // Once in-world outside burst, real controller disconnects still pass through.
+        assert!(!input_drop_hold_active(false, true, 0));
+        assert!(!input_drop_hold_active(false, true, 4));
     }
 
     #[test]
