@@ -1952,7 +1952,7 @@ impl<'a> Lower<'a> {
         let raw = self.heap_index(load, first, false)?;
         if crate::emit::direct_sm66_bindless() {
             Ok(emit_sun_indirection_or_clamp(
-                self.s,
+                &mut self.s,
                 self.cur,
                 raw,
                 crate::emit::shader::indirection_table_enabled(),
@@ -2007,7 +2007,7 @@ impl<'a> Lower<'a> {
         let mask27 = self.s.m.i32(0x07FF_FFFF);
         let idx = self.s.m.bin(block, Bin::And, word, mask27);
         emit_sun_indirection_or_clamp(
-            self.s,
+            &mut self.s,
             block,
             idx,
             crate::emit::shader::indirection_table_enabled(),

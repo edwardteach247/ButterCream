@@ -25,6 +25,47 @@ use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 
 use crate::native::HwStage;
+use super::bitcode::{Bin, V, pred};
+use super::shader::Shader;
+
+/// Lowers an `f16` `fcmp` predicate cleanly across vendors (`BNT-081`).
+///
+/// AMD driver `32.0.21045.35002` (RDNA2 `pc-6950xt`) miscompiles `half` unordered
+/// compares `ULT`/`UEQ`/`ULE`/`UGT`/`UGE` as ordered on `NaN` (`0x0840` instead of
+/// `0x1fc0`: only `UNO` + `UNE` returned `true`). Rewriting those 5 predicates as
+/// negated ordered opposites on `host_amd` is IEEE-754 identical for all inputs
+/// (including `NaN`, `±Inf`, and `±0.0`) with zero change on NVIDIA or Intel.
+pub(super) fn emit_f16_cmp(
+    s: &mut Shader,
+    b: usize,
+    p: u8,
+    lhs: V,
+    rhs: V,
+    host_amd: bool,
+) -> V {
+    if host_amd {
+        let inv = |s: &mut Shader, opp: u8| {
+            let c = s.m.cmp(b, opp, lhs, rhs);
+            let t = s.m.bool(true);
+            s.m.bin(b, Bin::Xor, c, t)
+        };
+        match p {
+            pred::ULT => return inv(s, pred::OGE),
+            pred::UEQ => {
+                let lt = s.m.cmp(b, pred::OLT, lhs, rhs);
+                let gt = s.m.cmp(b, pred::OGT, lhs, rhs);
+                let ne = s.m.bin(b, Bin::Or, lt, gt);
+                let t = s.m.bool(true);
+                return s.m.bin(b, Bin::Xor, ne, t);
+            }
+            pred::ULE => return inv(s, pred::OGT),
+            pred::UGT => return inv(s, pred::OLE),
+            pred::UGE => return inv(s, pred::OLT),
+            _ => {}
+        }
+    }
+    s.m.cmp(b, p, lhs, rhs)
+}
 
 /// The mode of [`f16_native`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
