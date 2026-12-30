@@ -1745,7 +1745,7 @@ impl State {
                     None => &mut fallback,
                 };
             scratch_ref.clear();
-            let mut guard = ClearCapGuard { vec: scratch_ref, max_cap: 128, shrink_to: 64 };
+            let guard = ClearCapGuard { vec: scratch_ref, max_cap: 128, shrink_to: 64 };
             let scratch = &mut *guard.vec;
 
         let push_shadow = |s: &std::sync::Arc<crate::shadow::Shadow>,

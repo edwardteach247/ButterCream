@@ -9483,6 +9483,10 @@ mod spec_guard_tests {
 
     #[test]
     fn bounded_tls_freelist_and_upload_pool_recycle_cleanly() {
+        use super::{
+            UPLOAD_BUCKET_SIZES, keep_pooled_box, recycle_upload_blocks, recycle_upload_blocks_tls,
+            take_pooled_box, take_upload_block,
+        };
         thread_local! {
             static TEST_TLS: std::cell::RefCell<Vec<Box<Vec<u32>>>> =
                 const { std::cell::RefCell::new(Vec::new()) };

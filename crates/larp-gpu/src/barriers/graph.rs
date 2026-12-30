@@ -7404,7 +7404,7 @@ fn lower_dag_to_frame_graph_into(
 
     // Mid-frame snapshots may read a pooled resource before writing it: keep those
     // persistent so `NullGpuBackend` and `alias::pack_transient_aliases` stay sound.
-    for (&res_id, &written_first) in &first_is_write {
+    for (&res_id, &mut written_first) in first_is_write {
         if !written_first
             && let Some(desc) = fg.resources.get_mut(&res_id)
             && desc.is_transient
