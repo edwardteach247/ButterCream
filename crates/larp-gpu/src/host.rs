@@ -5365,6 +5365,14 @@ const STALE_LIVE_LIST_MIN_FRAMES: u64 = 240;
 const STALE_LIVE_LIST_MIN_SECS: u64 = 6;
 const STALE_LIVE_LIST_MIN_HELD_BYTES: u64 = 128 << 20;
 const STALE_LIVE_LIST_MIN_OBJECTS: u64 = 1 << 14;
+/// Bounded low-VRAM pressure cap (`BNT-117`): at ~20 FPS on 8 GB GPUs, waiting
+/// 240 frames takes ~12s and lets an abandoned unsubmitted list pin >512-832 MiB
+/// long enough to trigger WDDM shared-RAM eviction. Once `low_vram` and held
+/// bytes exceed 512 MiB, evict after >= 3s and >= 1 presented frame (still
+/// promoted into fence-protected `RETIRED`, never freed under live GPU work).
+const STALE_LIVE_LIST_LOW_VRAM_HELD_BYTES: u64 = 512 << 20;
+const STALE_LIVE_LIST_LOW_VRAM_MAX_SECS: u64 = 3;
+const STALE_LIVE_LIST_LOW_VRAM_MIN_FRAMES: u64 = 1;
 
 /// Whether a live-list pin that has stayed unsubmitted across many presented
 /// frames AND wall-clock seconds while blocking significant freed VRAM/objects
@@ -5376,9 +5384,18 @@ const fn is_live_list_stale(
     age_secs: u64,
     held_bytes: u64,
     held_objects: u64,
+    low_vram: bool,
 ) -> bool {
+    let frame_age = cur_frame.saturating_sub(opened_frame);
+    if low_vram
+        && held_bytes > STALE_LIVE_LIST_LOW_VRAM_HELD_BYTES
+        && frame_age >= STALE_LIVE_LIST_LOW_VRAM_MIN_FRAMES
+        && age_secs >= STALE_LIVE_LIST_LOW_VRAM_MAX_SECS
+    {
+        return true;
+    }
     (held_bytes > STALE_LIVE_LIST_MIN_HELD_BYTES || held_objects > STALE_LIVE_LIST_MIN_OBJECTS)
-        && cur_frame.saturating_sub(opened_frame) >= STALE_LIVE_LIST_MIN_FRAMES
+        && frame_age >= STALE_LIVE_LIST_MIN_FRAMES
         && age_secs >= STALE_LIVE_LIST_MIN_SECS
 }
 
@@ -5404,6 +5421,7 @@ impl LiveListSet {
         now: std::time::Instant,
         held_bytes: u64,
         held_objects: u64,
+        low_vram: bool,
     ) -> Vec<(u64, LiveListEntry)> {
         if held_bytes <= STALE_LIVE_LIST_MIN_HELD_BYTES
             && held_objects <= STALE_LIVE_LIST_MIN_OBJECTS
@@ -5413,7 +5431,14 @@ impl LiveListSet {
         let mut evicted = Vec::new();
         while let Some((_, entry)) = self.live.iter().next() {
             let age_secs = now.saturating_duration_since(entry.opened_at).as_secs();
-            if is_live_list_stale(entry.opened_frame, cur_frame, age_secs, held_bytes, held_objects) {
+            if is_live_list_stale(
+                entry.opened_frame,
+                cur_frame,
+                age_secs,
+                held_bytes,
+                held_objects,
+                low_vram,
+            ) {
                 if let Some((k, v)) = self.live.pop_first() {
                     evicted.push((k, v));
                 }
@@ -5528,9 +5553,10 @@ fn evict_stale_live_lists(held_bytes: u64, held_objects: u64) {
     }
     let cur_frame = crate::frame::current();
     let now = std::time::Instant::now();
+    let low_vram = crate::cardmem::low_vram();
     let evicted = {
         let mut set = LIVE_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-        set.evict_stale(cur_frame, now, held_bytes, held_objects)
+        set.evict_stale(cur_frame, now, held_bytes, held_objects, low_vram)
     };
     if evicted.is_empty() {
         return;
@@ -5547,6 +5573,7 @@ fn evict_stale_live_lists(held_bytes: u64, held_objects: u64) {
             age_secs = now.saturating_duration_since(entry.opened_at).as_secs(),
             held_mb = held_bytes >> 20,
             held_objects,
+            low_vram,
             stale_evicted_total = total,
             "retire: evicted abandoned live-list pin blocking freed VRAM (LARP_HOLD_FREED=0 disables)"
         );
@@ -13650,25 +13677,107 @@ impl<T> Spare<T> {
 
 /// `W9C-8` (`56-mothercore 4e6f5f38`): 64 MiB spare pool for recycled indirect
 /// argument scratch buffers across `HostList` lifetimes, pressure-gated on low VRAM.
+/// 3-frame backoff guard after a failed indirect scratch allocation (`WL-A08`)
+/// so VRAM/heap exhaustion does not spam allocation failures every draw.
+const INDIRECT_OUTAGE_BACKOFF_FRAMES: u64 = 3;
+static INDIRECT_OUTAGE_UNTIL_FRAME: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static INDIRECT_OUTAGE_SKIPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+const fn indirect_outage_active(cur_frame: u64, until_frame: u64) -> bool {
+    cur_frame > 0 && cur_frame < until_frame
+}
+
+/// Stage 0 counter: `keep_raw_miss` calls for immutable state objects that
+/// skipped `LIVE_LISTS` pinning (`BNT-117`).
+static KEEP_LIVE_STAMP_SKIPPED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Returns whether keeping a COM object of interface `iid` requires pinning
+/// the recording command list in `LIVE_LISTS` (`BNT-117`).
+///
+/// Immutable D3D12 state objects (`ID3D12PipelineState`, `ID3D12RootSignature`,
+/// `ID3D12CommandSignature`) never back placed VRAM heaps, shadow copies, or RT
+/// structures retired via `RETIRED_LISTS` under `LARP_HOLD_FREED` /
+/// `LARP_RETIRE_HOLD_HEAPS`. Any resource, heap, or opaque base interface
+/// fail-closes to `true`, and `LARP_RETIRE_HOLD=1` (`RETIRE_MODE_ALL`) pins all.
+#[inline]
+fn interface_needs_live_stamp(iid: windows::core::GUID, hold_all: bool) -> bool {
+    if hold_all {
+        return true;
+    }
+    iid != ID3D12PipelineState::IID
+        && iid != ID3D12RootSignature::IID
+        && iid != ID3D12CommandSignature::IID
+}
+
 const INDIRECT_SPARE_MOST: u64 = 64 << 20;
 static INDIRECT_SPARE: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
+/// Stage 0 counter: cleared/overflow indirect-arg scratch buffers routed to
+/// async reaping (`larp-reaper`) instead of synchronous COM `Release()` (`BNT-118`).
+static INDIRECT_SPARES_REAPED_ASYNC: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
+#[inline]
 fn indirect_spare_keep_ok() -> bool {
     !(crate::cardmem::low_vram() && crate::cardmem::over_target())
 }
 
-fn return_indirect_spare(buffer: ID3D12Resource, size: u64) {
-    if !indirect_spare_keep_ok() {
-        let dropped = INDIRECT_SPARE.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        drop(dropped);
-        drop(buffer);
-        return;
+/// Plans batched return of recycled indirect-arg scratch buffers into `pool`.
+/// Returns any cleared or overflow buffers so the caller drops/reaps them
+/// off-thread strictly outside the `INDIRECT_SPARE` mutex lock (`BNT-118`).
+fn plan_return_indirect_spares<T>(
+    pool: &mut Spare<T>,
+    incoming: Vec<(T, u64)>,
+    keep_ok: bool,
+    most: u64,
+) -> Vec<T> {
+    if !keep_ok {
+        let mut evicted: Vec<T> = pool.clear().into_iter().map(|(buf, _)| buf).collect();
+        evicted.extend(incoming.into_iter().map(|(buf, _)| buf));
+        return evicted;
     }
-    let overflow = INDIRECT_SPARE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .give(buffer, size, INDIRECT_SPARE_MOST);
-    drop(overflow);
+    let mut evicted = Vec::new();
+    for (buf, size) in incoming {
+        if let Some(overflow) = pool.give(buf, size, most) {
+            evicted.push(overflow);
+        }
+    }
+    evicted
+}
+
+fn return_indirect_spares_batch(incoming: Vec<(ID3D12Resource, u64)>) -> Vec<ID3D12Resource> {
+    if incoming.is_empty() {
+        return Vec::new();
+    }
+    let keep_ok = indirect_spare_keep_ok();
+    let evicted = {
+        let mut pool = INDIRECT_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        plan_return_indirect_spares(&mut pool, incoming, keep_ok, INDIRECT_SPARE_MOST)
+    };
+    if !evicted.is_empty() {
+        let count = evicted.len() as u64;
+        let prev = INDIRECT_SPARES_REAPED_ASYNC.fetch_add(count, Ordering::Relaxed);
+        let total = prev + count;
+        if prev == 0 || (prev >> 6) != (total >> 6) {
+            tracing::info!(
+                batch = count,
+                reaped_async_total = total,
+                keep_ok,
+                "host: indirect spare buffers routed to async reaper (BNT-118)"
+            );
+        }
+    }
+    evicted
+}
+
+fn return_indirect_spare(buffer: ID3D12Resource, size: u64) {
+    let evicted = return_indirect_spares_batch(vec![(buffer, size)]);
+    if !evicted.is_empty() {
+        reap_now(0, evicted);
+    }
 }
 
 /// Tracked in-list depth-twin copy state (`W9C+-1` / `LARP_TWIN_KEEP`, `44-lumegx-rdna1 c626343`).
@@ -15192,6 +15301,7 @@ pub(crate) struct DeferredReap {
     live_serials: Vec<u64>,
     retire_live_stamps: Vec<u64>,
     buffer_reads: Vec<crate::descriptor::host::BufferRead>,
+    indirect_spares: Vec<(ID3D12Resource, u64)>,
 }
 
 impl DeferredReap {
@@ -15204,11 +15314,17 @@ impl DeferredReap {
             && self.spans.is_empty()
             && self.textures.is_empty()
             && self.mdei_batches.is_empty()
+            && self.indirect_spares.is_empty()
     }
 
     #[inline]
     pub(crate) fn push_resource(&mut self, res: ID3D12Resource) {
         self.uploads.push(res);
+    }
+
+    #[inline]
+    fn push_indirect_spare(&mut self, res: ID3D12Resource, size: u64) {
+        self.indirect_spares.push((res, size));
     }
 
     #[inline]
@@ -15268,6 +15384,11 @@ impl DeferredReap {
         }
         if !self.leases.is_empty() {
             crate::allocators::drop_leases_batch(std::mem::take(&mut self.leases));
+        }
+        if !self.indirect_spares.is_empty() {
+            for res in return_indirect_spares_batch(std::mem::take(&mut self.indirect_spares)) {
+                self.push_resource(res);
+            }
         }
     }
 
@@ -18114,6 +18235,172 @@ static LAND_QUEUE: Mutex<LandQueue> = Mutex::new(LandQueue {
     lists: 0,
     maintenance: false,
 });
+/// Lock-free mirror of `LandQueue::lists` for submitter-assist gating (`WL-A08`).
+static LAND_QUEUE_LISTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Clean-room submitter-assisted finished-list reclaim parameters (`WL-A08`):
+/// when the finished-list backlog exceeds 512, `Host::submit` helps recycle up
+/// to 64 already-completed lists (in `<= 16`-list chunks) within a 2 ms budget.
+const SUBMITTER_ASSIST_BACKLOG_THRESHOLD: usize = 512;
+const SUBMITTER_ASSIST_MAX_LISTS: usize = 64;
+const SUBMITTER_ASSIST_CHUNK_LISTS: usize = 16;
+const SUBMITTER_ASSIST_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Stage 0 counters for submitter-assisted finished-list reclaim (`WL-A08`).
+static SUBMITTER_ASSIST_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SUBMITTER_ASSIST_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SUBMITTER_ASSIST_BUDGET_STOPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Splits `(lists, order)` into a `take`-element prefix and remaining tail,
+/// remapping every `order` index so `was_ran` membership stays exact.
+fn split_flight_prefix<T>(
+    mut lists: Vec<T>,
+    order: Vec<usize>,
+    take: usize,
+) -> ((Vec<T>, Vec<usize>), Option<(Vec<T>, Vec<usize>)>) {
+    if take >= lists.len() {
+        return ((lists, order), None);
+    }
+    let tail_lists = lists.split_off(take);
+    let mut head_order = Vec::with_capacity(order.len().min(take));
+    let mut tail_order = Vec::with_capacity(order.len().saturating_sub(take));
+    for idx in order {
+        if idx < take {
+            head_order.push(idx);
+        } else {
+            tail_order.push(idx - take);
+        }
+    }
+    ((lists, head_order), Some((tail_lists, tail_order)))
+}
+
+#[inline]
+fn submitter_assist_lists_to_take(
+    backlog_lists: usize,
+    reclaimed_so_far: usize,
+    elapsed: std::time::Duration,
+) -> usize {
+    if backlog_lists <= SUBMITTER_ASSIST_BACKLOG_THRESHOLD
+        || reclaimed_so_far >= SUBMITTER_ASSIST_MAX_LISTS
+        || elapsed >= SUBMITTER_ASSIST_BUDGET
+    {
+        return 0;
+    }
+    SUBMITTER_ASSIST_MAX_LISTS
+        .saturating_sub(reclaimed_so_far)
+        .min(SUBMITTER_ASSIST_CHUNK_LISTS)
+}
+
+fn pop_land_assist_chunk(
+    q: &mut LandQueue,
+    max_lists: usize,
+) -> (Vec<(Vec<crate::list::Detached>, Vec<usize>)>, usize) {
+    let mut out = Vec::new();
+    let mut taken = 0usize;
+    while taken < max_lists && q.lists > SUBMITTER_ASSIST_BACKLOG_THRESHOLD {
+        let remaining = max_lists - taken;
+        let Some(front_len) = q.flights.front().map(|(_, lists, _)| lists.len()) else {
+            break;
+        };
+        if front_len == 0 {
+            let _ = q.flights.pop_front();
+            continue;
+        }
+        if front_len <= remaining {
+            if let Some((_, lists, order)) = q.flights.pop_front() {
+                q.lists = q.lists.saturating_sub(lists.len());
+                taken += lists.len();
+                out.push((lists, order));
+            }
+            continue;
+        }
+        if taken > 0 {
+            break;
+        }
+        let has_pending = q
+            .flights
+            .front()
+            .is_some_and(|(_, lists, _)| lists.iter().any(crate::list::Detached::is_pending));
+        if has_pending {
+            break;
+        }
+        if let Some((at, lists, order)) = q.flights.pop_front() {
+            let (head, tail) = split_flight_prefix(lists, order, remaining);
+            let head_len = head.0.len();
+            if let Some((tail_lists, tail_order)) = tail {
+                q.flights.push_front((at, tail_lists, tail_order));
+            }
+            q.lists = q.lists.saturating_sub(head_len);
+            taken += head_len;
+            out.push(head);
+        }
+        break;
+    }
+    LAND_QUEUE_LISTS.store(q.lists, Ordering::Release);
+    (out, taken)
+}
+
+/// Assists recycling already-finished `LAND_QUEUE` lists from `Host::submit`
+/// when backlog exceeds 512 lists, bounded to `<= 64` lists and `<= 2 ms`
+/// without blocking on `LAND_QUEUE` or any in-flight GPU work (`WL-A08`).
+fn assist_land_queue_from_submitter() {
+    if LAND_QUEUE_LISTS.load(Ordering::Relaxed) <= SUBMITTER_ASSIST_BACKLOG_THRESHOLD {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let mut reclaimed = 0usize;
+    let mut budget_stopped = false;
+    loop {
+        let backlog = LAND_QUEUE_LISTS.load(Ordering::Relaxed);
+        let elapsed = started.elapsed();
+        let want = submitter_assist_lists_to_take(backlog, reclaimed, elapsed);
+        if want == 0 {
+            if backlog > SUBMITTER_ASSIST_BACKLOG_THRESHOLD
+                && reclaimed < SUBMITTER_ASSIST_MAX_LISTS
+                && elapsed >= SUBMITTER_ASSIST_BUDGET
+            {
+                budget_stopped = true;
+            }
+            break;
+        }
+        let Ok(mut q) = LAND_QUEUE.try_lock() else {
+            break;
+        };
+        let (chunk, taken) = pop_land_assist_chunk(&mut q, want);
+        drop(q);
+        if chunk.is_empty() || taken == 0 {
+            break;
+        }
+        crate::list::recycle_batch(chunk);
+        reclaimed += taken;
+    }
+    if reclaimed > 0 {
+        let prev_calls = SUBMITTER_ASSIST_CALLS.fetch_add(1, Ordering::Relaxed);
+        let total_calls = prev_calls + 1;
+        let total_lists =
+            SUBMITTER_ASSIST_LISTS.fetch_add(reclaimed as u64, Ordering::Relaxed) + reclaimed as u64;
+        let budget_stops = if budget_stopped {
+            SUBMITTER_ASSIST_BUDGET_STOPS.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            SUBMITTER_ASSIST_BUDGET_STOPS.load(Ordering::Relaxed)
+        };
+        if (prev_calls & 63) == 0 {
+            tracing::info!(
+                reclaimed,
+                backlog_after = LAND_QUEUE_LISTS.load(Ordering::Relaxed),
+                elapsed_us = started.elapsed().as_micros() as u64,
+                budget_stopped,
+                total_calls,
+                total_lists,
+                budget_stops,
+                "land: submitter-assisted finished-list reclaim (WL-A08)"
+            );
+        }
+    } else if budget_stopped {
+        SUBMITTER_ASSIST_BUDGET_STOPS.fetch_add(1, Ordering::Relaxed);
+    }
+}
 static LAND_CV: std::sync::Condvar = std::sync::Condvar::new();
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -20033,6 +20320,7 @@ fn lander(worker_idx: usize, workers: usize) {
                     out.push((lists, order));
                 }
             }
+            LAND_QUEUE_LISTS.store(q.lists, Ordering::Release);
             (earliest, out, do_maint)
         };
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Land);
@@ -28793,6 +29081,7 @@ impl Host {
                 if has_maint {
                     q.maintenance = true;
                 }
+                LAND_QUEUE_LISTS.store(q.lists, Ordering::Release);
                 (q.lists, q.flights.len())
             };
             if has_landed {
@@ -31390,6 +31679,11 @@ impl Host {
             if let Some(target) = heap_target {
                 crate::draw::wait_async_heap_pass_for_submit(heap_need, target);
             }
+        }
+        // Clean-room submitter assist (`WL-A08`): strictly outside `self.submitted`,
+        // `LINE`, and `LAND_QUEUE` locks (zero GPU blocking; `try_lock` only).
+        if reflex.is_none() {
+            assist_land_queue_from_submitter();
         }
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
@@ -34909,7 +35203,7 @@ impl HostList {
             if (cold_bits & COLD_INDIRECT_ARGS) != 0
                 && let Some((buf, cap)) = self.indirect_args.get_mut().unwrap_or_else(|e| e.into_inner()).take()
             {
-                return_indirect_spare(buf, cap);
+                reap.push_indirect_spare(buf, cap);
             }
         }
         *self.has_open_uses.get_mut() = false;
@@ -38931,9 +39225,16 @@ impl HostList {
             return Some(buffer);
         }
         // A piece of a heap of ours (`crate::heaps`): a clamp writes a place
-        // of it before the execution it is for fetches there.
+        // of it before the execution it is for fetches there. Guard failed
+        // allocations for 3 presented frames (`WL-A08`) to avoid retry storms.
+        let cur_frame = crate::frame::current();
+        let until_frame = INDIRECT_OUTAGE_UNTIL_FRAME.load(Ordering::Relaxed);
+        if indirect_outage_active(cur_frame, until_frame) {
+            INDIRECT_OUTAGE_SKIPS.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         let host = host()?;
-        let buffer = crate::heaps::buffer(
+        let Some(buffer) = crate::heaps::buffer(
             &host.device,
             crate::heaps::Kind::CardPinned,
             Pool::Bind,
@@ -38941,7 +39242,23 @@ impl HostList {
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         )
-        .or_else(|| host.uav_buffer(Pool::Bind, alloc))?;
+        .or_else(|| host.uav_buffer(Pool::Bind, alloc)) else {
+            if cur_frame > 0 {
+                let next_until = cur_frame.saturating_add(INDIRECT_OUTAGE_BACKOFF_FRAMES);
+                INDIRECT_OUTAGE_UNTIL_FRAME.store(next_until, Ordering::Relaxed);
+                tracing::warn!(
+                    alloc_bytes = alloc,
+                    cur_frame,
+                    retry_frame = next_until,
+                    skips = INDIRECT_OUTAGE_SKIPS.load(Ordering::Relaxed),
+                    "indirect: scratch allocation failed; suppressing retries for 3 frames (WL-A08)"
+                );
+            }
+            return None;
+        };
+        if until_frame != 0 {
+            INDIRECT_OUTAGE_UNTIL_FRAME.store(0, Ordering::Relaxed);
+        }
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
@@ -39376,7 +39693,7 @@ impl HostList {
 
     /// Keeps `object` alive until the list is reset.
     #[inline]
-    pub(crate) fn keep(&self, object: &impl Interface) {
+    pub(crate) fn keep<T: Interface>(&self, object: &T) {
         let raw = object.as_raw();
         let id = raw as usize;
         let slot = lately_slot(id);
@@ -39389,11 +39706,29 @@ impl HostList {
         {
             return;
         }
-        self.keep_raw_miss(raw, id, slot, cache_tag);
+        let needs_stamp = interface_needs_live_stamp(T::IID, retire_hold_mode() == RETIRE_MODE_ALL);
+        self.keep_raw_miss(raw, id, slot, cache_tag, needs_stamp);
     }
 
-    fn keep_raw_miss(&self, raw: *mut std::ffi::c_void, id: usize, slot: usize, cache_tag: Option<(&RecordCache, usize)>) {
-        self.ensure_live_stamp();
+    fn keep_raw_miss(
+        &self,
+        raw: *mut std::ffi::c_void,
+        id: usize,
+        slot: usize,
+        cache_tag: Option<(&RecordCache, usize)>,
+        needs_live_stamp: bool,
+    ) {
+        if needs_live_stamp {
+            self.ensure_live_stamp();
+        } else if self.live_stamp.load(Ordering::Relaxed) == 0 && retire_hold_any() {
+            let prev = KEEP_LIVE_STAMP_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            if (prev & 0x3FFF) == 0 {
+                tracing::info!(
+                    skipped_total = prev + 1,
+                    "host: skipped live-list pin for immutable state object in keep_raw_miss (BNT-117)"
+                );
+            }
+        }
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them. Every COM
@@ -50445,9 +50780,11 @@ mod hold_freed_ns3_1_2_tests {
     use std::ffi::OsStr;
     use std::time::{Duration, Instant};
     use super::{
-        LiveListEntry, LiveListSet, STALE_LIVE_LIST_MIN_FRAMES, STALE_LIVE_LIST_MIN_HELD_BYTES,
-        STALE_LIVE_LIST_MIN_OBJECTS, STALE_LIVE_LIST_MIN_SECS, hold_freed_asked,
-        hold_freed_default_for, is_live_list_stale, should_emit_queue_wait,
+        LiveListEntry, LiveListSet, STALE_LIVE_LIST_LOW_VRAM_HELD_BYTES,
+        STALE_LIVE_LIST_LOW_VRAM_MAX_SECS, STALE_LIVE_LIST_LOW_VRAM_MIN_FRAMES,
+        STALE_LIVE_LIST_MIN_FRAMES, STALE_LIVE_LIST_MIN_HELD_BYTES, STALE_LIVE_LIST_MIN_OBJECTS,
+        STALE_LIVE_LIST_MIN_SECS, hold_freed_asked, hold_freed_default_for, is_live_list_stale,
+        should_emit_queue_wait,
     };
 
     #[test]
@@ -50486,6 +50823,7 @@ mod hold_freed_ns3_1_2_tests {
             STALE_LIVE_LIST_MIN_SECS + 10,
             STALE_LIVE_LIST_MIN_HELD_BYTES,
             STALE_LIVE_LIST_MIN_OBJECTS,
+            false,
         ));
         // Loading screen (frames stalled): never stale even if wall-clock seconds elapsed.
         assert!(!is_live_list_stale(
@@ -50494,6 +50832,7 @@ mod hold_freed_ns3_1_2_tests {
             STALE_LIVE_LIST_MIN_SECS + 60,
             STALE_LIVE_LIST_MIN_HELD_BYTES + 1,
             0,
+            false,
         ));
         // High-FPS burst (< min secs): never stale.
         assert!(!is_live_list_stale(
@@ -50502,6 +50841,7 @@ mod hold_freed_ns3_1_2_tests {
             STALE_LIVE_LIST_MIN_SECS - 1,
             STALE_LIVE_LIST_MIN_HELD_BYTES + 1,
             0,
+            false,
         ));
         // Past all thresholds (by bytes OR by objects): stale.
         assert!(is_live_list_stale(
@@ -50510,6 +50850,7 @@ mod hold_freed_ns3_1_2_tests {
             STALE_LIVE_LIST_MIN_SECS,
             STALE_LIVE_LIST_MIN_HELD_BYTES + 1,
             0,
+            false,
         ));
         assert!(is_live_list_stale(
             100,
@@ -50517,6 +50858,49 @@ mod hold_freed_ns3_1_2_tests {
             STALE_LIVE_LIST_MIN_SECS,
             0,
             STALE_LIVE_LIST_MIN_OBJECTS + 1,
+            false,
+        ));
+        // Low-VRAM >512 MiB cap (`BNT-117`): bounds stale pins to <= 3s once frame advances,
+        // without affecting normal VRAM or stalled frame-0/frozen loading screens.
+        assert!(!is_live_list_stale(
+            100,
+            110,
+            STALE_LIVE_LIST_LOW_VRAM_MAX_SECS + 1,
+            STALE_LIVE_LIST_LOW_VRAM_HELD_BYTES,
+            0,
+            true,
+        ));
+        assert!(!is_live_list_stale(
+            100,
+            100,
+            STALE_LIVE_LIST_LOW_VRAM_MAX_SECS + 10,
+            STALE_LIVE_LIST_LOW_VRAM_HELD_BYTES + 1,
+            0,
+            true,
+        ));
+        assert!(!is_live_list_stale(
+            100,
+            100 + STALE_LIVE_LIST_LOW_VRAM_MIN_FRAMES,
+            STALE_LIVE_LIST_LOW_VRAM_MAX_SECS - 1,
+            STALE_LIVE_LIST_LOW_VRAM_HELD_BYTES + 1,
+            0,
+            true,
+        ));
+        assert!(is_live_list_stale(
+            100,
+            100 + STALE_LIVE_LIST_LOW_VRAM_MIN_FRAMES,
+            STALE_LIVE_LIST_LOW_VRAM_MAX_SECS,
+            STALE_LIVE_LIST_LOW_VRAM_HELD_BYTES + 1,
+            0,
+            true,
+        ));
+        assert!(!is_live_list_stale(
+            100,
+            160,
+            STALE_LIVE_LIST_LOW_VRAM_MAX_SECS + 1,
+            STALE_LIVE_LIST_LOW_VRAM_HELD_BYTES + 1,
+            0,
+            false,
         ));
 
         let now = Instant::now();
@@ -50547,11 +50931,140 @@ mod hold_freed_ns3_1_2_tests {
             now,
             STALE_LIVE_LIST_MIN_HELD_BYTES + 4096,
             12,
+            false,
         );
         assert_eq!(evicted.len(), 1);
         assert_eq!(evicted[0].0, 1);
         assert_eq!(evicted[0].1.list_id, 101);
         assert_eq!(set.live.keys().next().copied(), Some(2));
+
+        // Low-VRAM >512 MiB cap evicts a 4s-old pin after 20 frames while keeping fresh pin.
+        let mut low_set = LiveListSet { serial: 2, live: BTreeMap::new() };
+        low_set.live.insert(
+            1,
+            LiveListEntry {
+                loc: std::panic::Location::caller(),
+                list_id: 303,
+                opened_frame: 10,
+                opened_at: now - Duration::from_secs(STALE_LIVE_LIST_LOW_VRAM_MAX_SECS + 1),
+            },
+        );
+        low_set.live.insert(
+            2,
+            LiveListEntry {
+                loc: std::panic::Location::caller(),
+                list_id: 404,
+                opened_frame: 28,
+                opened_at: fresh,
+            },
+        );
+        let low_evicted = low_set.evict_stale(
+            30,
+            now,
+            STALE_LIVE_LIST_LOW_VRAM_HELD_BYTES + 1,
+            180,
+            true,
+        );
+        assert_eq!(low_evicted.len(), 1);
+        assert_eq!(low_evicted[0].1.list_id, 303);
+        assert_eq!(low_set.live.keys().next().copied(), Some(2));
+    }
+}
+
+#[cfg(test)]
+mod w33_host_stalls_tests {
+    use std::time::Duration;
+
+    use windows::Win32::Graphics::Direct3D12::{
+        ID3D12CommandSignature, ID3D12DescriptorHeap, ID3D12Heap, ID3D12PipelineState,
+        ID3D12Resource, ID3D12RootSignature,
+    };
+    use windows::core::{IUnknown, Interface};
+
+    use super::{
+        INDIRECT_OUTAGE_BACKOFF_FRAMES, SUBMITTER_ASSIST_BACKLOG_THRESHOLD,
+        SUBMITTER_ASSIST_BUDGET, SUBMITTER_ASSIST_CHUNK_LISTS, SUBMITTER_ASSIST_MAX_LISTS,
+        Spare, indirect_outage_active, interface_needs_live_stamp, plan_return_indirect_spares,
+        split_flight_prefix, submitter_assist_lists_to_take,
+    };
+
+    #[test]
+    fn bnt118_plan_return_indirect_spares_evicts_overflow_and_pressure_off_lock() {
+        let mut pool = Spare::new();
+        let evicted = plan_return_indirect_spares(&mut pool, vec![(1u32, 40), (2u32, 30), (3u32, 50)], true, 100);
+        // 1 (40) + 2 (30) kept = 70; 3 (50) overflows 100 -> returned for async reap.
+        assert_eq!(evicted, vec![3]);
+        assert_eq!(pool.bytes, 70);
+        assert_eq!(pool.kept.len(), 2);
+
+        // Under low-VRAM pressure, clears existing pool AND incoming buffers together.
+        let evicted_pressure = plan_return_indirect_spares(&mut pool, vec![(4u32, 20), (5u32, 10)], false, 100);
+        assert_eq!(evicted_pressure, vec![1, 2, 4, 5]);
+        assert_eq!(pool.bytes, 0);
+        assert!(pool.kept.is_empty());
+    }
+
+    #[test]
+    fn bnt117_interface_needs_live_stamp_skips_only_immutable_state_objects() {
+        assert!(!interface_needs_live_stamp(ID3D12PipelineState::IID, false));
+        assert!(!interface_needs_live_stamp(ID3D12RootSignature::IID, false));
+        assert!(!interface_needs_live_stamp(ID3D12CommandSignature::IID, false));
+        assert!(interface_needs_live_stamp(ID3D12Resource::IID, false));
+        assert!(interface_needs_live_stamp(ID3D12DescriptorHeap::IID, false));
+        assert!(interface_needs_live_stamp(ID3D12Heap::IID, false));
+        assert!(interface_needs_live_stamp(IUnknown::IID, false));
+        // Explicit `LARP_RETIRE_HOLD=1` (`RETIRE_MODE_ALL`) preserves full pinning.
+        assert!(interface_needs_live_stamp(ID3D12PipelineState::IID, true));
+        assert!(interface_needs_live_stamp(ID3D12RootSignature::IID, true));
+    }
+
+    #[test]
+    fn wla08_submitter_assist_budget_split_and_outage_guard() {
+        assert_eq!(
+            submitter_assist_lists_to_take(SUBMITTER_ASSIST_BACKLOG_THRESHOLD, 0, Duration::ZERO),
+            0
+        );
+        assert_eq!(
+            submitter_assist_lists_to_take(SUBMITTER_ASSIST_BACKLOG_THRESHOLD + 1, 0, Duration::ZERO),
+            SUBMITTER_ASSIST_CHUNK_LISTS
+        );
+        assert_eq!(
+            submitter_assist_lists_to_take(
+                SUBMITTER_ASSIST_BACKLOG_THRESHOLD + 1,
+                SUBMITTER_ASSIST_MAX_LISTS - 5,
+                Duration::ZERO,
+            ),
+            5
+        );
+        assert_eq!(
+            submitter_assist_lists_to_take(
+                SUBMITTER_ASSIST_BACKLOG_THRESHOLD + 1,
+                SUBMITTER_ASSIST_MAX_LISTS,
+                Duration::ZERO,
+            ),
+            0
+        );
+        assert_eq!(
+            submitter_assist_lists_to_take(
+                SUBMITTER_ASSIST_BACKLOG_THRESHOLD + 1,
+                0,
+                SUBMITTER_ASSIST_BUDGET,
+            ),
+            0
+        );
+
+        let (head, tail) = split_flight_prefix(vec![10, 20, 30, 40, 50], vec![0, 2, 3, 4], 3);
+        assert_eq!(head, (vec![10, 20, 30], vec![0, 2]));
+        assert_eq!(tail, Some((vec![40, 50], vec![0, 1])));
+        let (all, none) = split_flight_prefix(vec![1, 2], vec![1], 4);
+        assert_eq!(all, (vec![1, 2], vec![1]));
+        assert_eq!(none, None);
+
+        let until = 10 + INDIRECT_OUTAGE_BACKOFF_FRAMES;
+        assert!(!indirect_outage_active(0, until));
+        assert!(indirect_outage_active(10, until));
+        assert!(indirect_outage_active(12, until));
+        assert!(!indirect_outage_active(13, until));
     }
 }
 
