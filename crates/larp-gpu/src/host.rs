@@ -30269,14 +30269,35 @@ impl Host {
     /// them reaches their tiles. Either way the send is marked, so that every
     /// compute submission from here on goes behind it ([`Host::sends_signal`]).
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
+        self.tiles_send_inner(unmaps, false, send);
+    }
+
+    /// Variant of [`Host::tiles_send`] for live virtual-texture unmaps (`BNT-145`):
+    /// orders `GRAPHICS` behind `upload_queued()` (covering unsubmitted
+    /// `CopyJob::VirtualTexMaps` / `TextureCopyList` jobs on `larp-copy-submit`)
+    /// so `UpdateTileMappings(NULL)` and `retire_release_behind_tiles` never race
+    /// against queued uploads into recycled `CardTexTilesFine` tiles. Zero cost on
+    /// frames without live virtual-texture unmaps.
+    pub(crate) fn tiles_send_after_uploads(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
+        self.tiles_send_inner(unmaps, true, send);
+    }
+
+    fn tiles_send_inner(
+        &self,
+        unmaps: bool,
+        require_upload_all: bool,
+        send: impl FnOnce(&ID3D12CommandQueue),
+    ) {
         if unmaps {
             self.graphics_send_scoped(crate::queues::SEND_TILES, false);
             // Order unmaps behind in-flight `copy_queue` uploads and already-submitted
             // `stream_copy_queue` uploads (`upload_submitted`) without synchronously
             // blocking `larp-submit` behind `LARP_COPY_STREAM_MAX_FLYING` backlog;
-            // under `LARP_D3D12_DEBUG=1` drain all queued uploads for strict `id=1047`.
+            // under `LARP_D3D12_DEBUG=1` or live virtual-texture unmaps (`BNT-145`),
+            // order behind all queued uploads so unsubmitted `CopyJob::VirtualTexMaps`
+            // / `TextureCopyList` jobs never race against `UpdateTileMappings(NULL)`.
             self.behind_copies(crate::queues::GRAPHICS);
-            if d3d12_debug() {
+            if d3d12_debug() || require_upload_all {
                 self.behind_upload_all(crate::queues::GRAPHICS);
             } else {
                 self.behind_upload_submitted(crate::queues::GRAPHICS);

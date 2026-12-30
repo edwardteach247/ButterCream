@@ -3270,6 +3270,9 @@ pub fn landed(into: Destination, ok: bool) {
             let is_virtual = r.virtual_state.is_some();
             if is_virtual {
                 if let Some((_, vhosted)) = r.virtual_state.clone() {
+                    if let Some(vt) = vhosted.virtual_tex() {
+                        vt.begin_pending_op();
+                    }
                     m.pending_virtual_ops.push((handle, vhosted, new.0, upload));
                     VIRTUAL_OPS_PENDING.store(true, Ordering::Release);
                 }
@@ -3960,6 +3963,9 @@ fn complete(
         let has_staged = pending_vops.iter().any(|(h, ..)| *h == handle);
         if has_staged {
             crate::texevents::handle_shows(handle, r.key, safe_first, shape.clone(), hosted.clone());
+            if let Some(vt) = hosted.virtual_tex() {
+                vt.begin_pending_op();
+            }
             pending_vops.push((handle, hosted.clone(), safe_first, Op::Shows { handle, hosted: hosted.clone() }));
             VIRTUAL_OPS_PENDING.store(true, Ordering::Release);
             add(EXCHANGED, 1);
@@ -4286,12 +4292,17 @@ fn virtual_shell_key(path: u32, index: u32, key: &[u32; 14]) -> larp_vram::Virtu
 }
 
 #[inline]
-fn reclaim_virtual_shell_tiles(hosted: &Hosted) {
+fn reclaim_virtual_shell_tiles(hosted: &Hosted) -> bool {
     if let Some(vtex) = hosted.virtual_tex() {
+        if vtex.has_pending_op() {
+            return false;
+        }
         let clamp_lod = vtex.num_standard_mips();
         hosted.virtual_mip_out(clamp_lod, clamp_lod);
         vtex.arm_unmap_after(clamp_lod, crate::host::started().saturating_add(1));
+        return true;
     }
+    false
 }
 
 /// Zero-VRAM `VirtualTex` `ReservedResource` shell parked in [`Store::shells`] (`NS3-2.2`).
@@ -4772,7 +4783,7 @@ impl Store {
         );
     }
 
-    fn park_virtual_shell(&mut self, name: Name, old: Stored, reclaim: impl FnOnce(&Hosted)) {
+    fn park_virtual_shell(&mut self, name: Name, old: Stored, reclaim: impl FnOnce(&Hosted) -> bool) {
         let sk = virtual_shell_key(name.path, name.index, &old.key);
         if let Some(prev) = self.shells.remove(&sk) {
             self.shell_order.remove(&prev.since);
@@ -4791,9 +4802,7 @@ impl Store {
             });
         }
         let pressure = self.limit == 0 || self.over_budget;
-        if pressure {
-            reclaim(&old.hosted);
-        }
+        let reclaimed = pressure && reclaim(&old.hosted);
         self.shell_tick += 1;
         let since = self.shell_tick;
         self.shell_order.insert(since, sk);
@@ -4804,12 +4813,12 @@ impl Store {
                 key: old.key,
                 since,
                 last_first: name.first,
-                tiles_reclaimed: pressure,
+                tiles_reclaimed: reclaimed,
                 hashes: old.hashes,
                 slot: old.slot,
             },
         );
-        if !pressure {
+        if !reclaimed {
             self.shells_with_tiles += 1;
         }
         while self.shell_order.len() > larp_vram::VIRTUAL_SHELL_LRU_CAP {
@@ -4833,13 +4842,12 @@ impl Store {
         SHELLS_WITH_TILES.store(self.shells_with_tiles as u64, Relaxed);
     }
 
-    fn reclaim_all_shell_tiles_with(&mut self, mut reclaim: impl FnMut(&Hosted)) {
+    fn reclaim_all_shell_tiles_with(&mut self, mut reclaim: impl FnMut(&Hosted) -> bool) {
         if self.shells_with_tiles == 0 {
             return;
         }
         for sh in self.shells.values_mut() {
-            if !sh.tiles_reclaimed {
-                reclaim(&sh.hosted);
+            if !sh.tiles_reclaimed && reclaim(&sh.hosted) {
                 sh.tiles_reclaimed = true;
                 self.shells_with_tiles = self.shells_with_tiles.saturating_sub(1);
             }
@@ -4853,7 +4861,7 @@ impl Store {
         hosted: &Arc<Hosted>,
         bytes: Option<u64>,
         is_virtual: bool,
-        reclaim: impl FnOnce(&Hosted),
+        reclaim: impl FnOnce(&Hosted) -> bool,
     ) {
         let Some(s) = self.by_name.get_mut(&name).filter(|s| Arc::ptr_eq(&s.hosted, hosted)) else { return };
         s.users = s.users.saturating_sub(1);
@@ -5815,7 +5823,7 @@ mod kept_cap_tests {
         let h_shared = Hosted::dummy_for_test();
         assert!(store.enter(n_shared, key, &h_shared, None, None));
         assert!(!is_sole_store_owner(&store.by_name[&n_shared].hosted));
-        store.release_with_bytes_mode(n_shared, &h_shared, Some(bytes), false, |_| {});
+        store.release_with_bytes_mode(n_shared, &h_shared, Some(bytes), false, |_| true);
         assert!(!store.by_name.contains_key(&n_shared));
         assert!(store.going.is_empty(), "rel_over with external ref must not inflate going");
 
@@ -5837,7 +5845,7 @@ mod kept_cap_tests {
         let h_drop = Hosted::dummy_for_test();
         let n_drop = Name { path: 1, index: 3, first: 0 };
         assert!(store2.enter(n_drop, key, &h_drop, None, None));
-        store2.release_with_bytes_mode(n_drop, &h_drop, Some(bytes), false, |_| {});
+        store2.release_with_bytes_mode(n_drop, &h_drop, Some(bytes), false, |_| true);
         assert_eq!(store2.kept_bytes, bytes);
         drop(h_drop);
         assert!(is_sole_store_owner(&store2.by_name[&n_drop].hosted));
@@ -5854,7 +5862,7 @@ mod kept_cap_tests {
         let h_ext = Hosted::dummy_for_test();
         let n_ext = Name { path: 1, index: 4, first: 0 };
         assert!(store3.enter(n_ext, key, &h_ext, None, None));
-        store3.release_with_bytes_mode(n_ext, &h_ext, Some(bytes), false, |_| {});
+        store3.release_with_bytes_mode(n_ext, &h_ext, Some(bytes), false, |_| true);
         assert_eq!(store3.drop_for(bytes, frame, crate::cardmem::KeptDrop::Target), bytes);
         assert!(store3.going.is_empty(), "drop_rem with external ref must not inflate going");
     }
@@ -5883,7 +5891,7 @@ mod kept_cap_tests {
         store.over_budget = true;
         let mut reclaimed = 0usize;
         assert!(store.enter(n3, key, &h, None, None));
-        store.release_with_bytes_mode(n3, &h, Some(512 << 10), true, |_| reclaimed += 1);
+        store.release_with_bytes_mode(n3, &h, Some(512 << 10), true, |_| { reclaimed += 1; true });
         assert_eq!(reclaimed, 1);
         assert_eq!(store.kept_bytes, 0);
         assert_eq!(store.kept_len(), 0);
@@ -5914,14 +5922,17 @@ mod kept_cap_tests {
         store.limit = 16 << 20;
         store.over_budget = false;
         assert!(store.enter(n3, key, &h, None, None));
-        store.release_with_bytes_mode(n3, &h, Some(512 << 10), true, |_| reclaimed += 1);
+        store.release_with_bytes_mode(n3, &h, Some(512 << 10), true, |_| { reclaimed += 1; true });
         assert_eq!(reclaimed, 1);
         assert_eq!(store.shells_with_tiles, 1);
         assert!(!store.shells[&sk].tiles_reclaimed);
         let mut trim_reclaimed = 0usize;
         store.limit = 0;
         store.over_budget = true;
-        store.reclaim_all_shell_tiles_with(|_| trim_reclaimed += 1);
+        store.reclaim_all_shell_tiles_with(|_| false);
+        assert_eq!(store.shells_with_tiles, 1);
+        assert!(!store.shells[&sk].tiles_reclaimed);
+        store.reclaim_all_shell_tiles_with(|_| { trim_reclaimed += 1; true });
         assert_eq!(trim_reclaimed, 1);
         assert_eq!(store.shells.len(), 1);
         assert_eq!(store.shells_with_tiles, 0);
@@ -5933,7 +5944,7 @@ mod kept_cap_tests {
         store.limit = 16 << 20;
         store.over_budget = false;
         assert!(store.enter(n3, key, &h, None, None));
-        store.release_with_bytes_mode(n3, &h, Some(512 << 10), true, |_| {});
+        store.release_with_bytes_mode(n3, &h, Some(512 << 10), true, |_| true);
         let out_hit = store.find_for_open_with(
             n4,
             &key,
@@ -5961,12 +5972,12 @@ mod kept_cap_tests {
         assert!(matches!(alias, StoreHit::Miss));
 
         // Release `n4` and verify cap eviction at `VIRTUAL_SHELL_LRU_CAP = 4,096`.
-        store.release_with_bytes_mode(n4, &h, Some(512 << 10), true, |_| {});
+        store.release_with_bytes_mode(n4, &h, Some(512 << 10), true, |_| true);
         for i in 1..=larp_vram::VIRTUAL_SHELL_LRU_CAP {
             let ni = Name { path: 100, index: i as u32 + 10, first: 3 };
             let hi = Hosted::dummy_for_test();
             assert!(store.enter(ni, key, &hi, None, None));
-            store.release_with_bytes_mode(ni, &hi, Some(64 << 10), true, |_| {});
+            store.release_with_bytes_mode(ni, &hi, Some(64 << 10), true, |_| true);
         }
         assert_eq!(store.shells.len(), larp_vram::VIRTUAL_SHELL_LRU_CAP);
         assert_eq!(store.evicted.len(), 1);
@@ -6052,6 +6063,9 @@ fn flush_virtual_mips_on_submit() {
             .virtual_tex()
             .is_some_and(|vt| vt.range_mapped(req_first));
         if mapped {
+            if let Some(vt) = hosted.virtual_tex() {
+                vt.end_pending_op();
+            }
             ready.push(op);
         } else {
             blocked_handles.insert(handle);

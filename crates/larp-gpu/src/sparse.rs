@@ -1351,6 +1351,9 @@ struct SubTileState {
     runs: Vec<TileRun>,
     mapped: bool,
     unmap_after_finished: Option<u64>,
+    /// Minimum `upload_fence` value (`host::upload_queued()`, `0` = none) that must
+    /// complete before a live `mip_out` unmap releases these tiles (`BNT-145`).
+    unmap_after_upload: u64,
 }
 
 struct TexEntry {
@@ -1765,6 +1768,8 @@ pub(crate) struct VirtualTex {
     has_packed: bool,
     /// Lock-free mirror of tile bytes currently owned in `TEX_REGISTRY`.
     held_bytes: Arc<AtomicU64>,
+    /// Count of queued `mips::pending_virtual_ops` targeting this shell (`BNT-145`).
+    pending_ops: std::sync::atomic::AtomicU32,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -1887,6 +1892,7 @@ impl VirtualTex {
                     runs,
                     mapped: false,
                     unmap_after_finished: None,
+                    unmap_after_upload: 0,
                 },
             );
         }
@@ -1932,7 +1938,24 @@ impl VirtualTex {
             array_size,
             has_packed,
             held_bytes: held_counter,
+            pending_ops: std::sync::atomic::AtomicU32::new(0),
         }))
+    }
+
+    #[inline]
+    pub(crate) fn begin_pending_op(&self) {
+        self.pending_ops.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub(crate) fn end_pending_op(&self) {
+        let prev = self.pending_ops.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "VirtualTex pending_ops underflow");
+    }
+
+    #[inline]
+    pub(crate) fn has_pending_op(&self) -> bool {
+        self.pending_ops.load(Ordering::Acquire) > 0
     }
 
     /// Lock-free tile byte count currently owned by this virtual texture for `mips::Store`.
@@ -1979,6 +2002,7 @@ impl VirtualTex {
                 for &(mip, slice) in &wanted {
                     if let Some(sub) = entry.standard.get_mut(&(mip, slice)) {
                         sub.unmap_after_finished = None;
+                        sub.unmap_after_upload = 0;
                     } else if !stash.iter().any(|&(k, ..)| k == (mip, slice)) {
                         let st = entry.plan.standard[mip as usize];
                         need.push((mip, slice, st.width_in_tiles, st.tile_count));
@@ -1996,6 +2020,7 @@ impl VirtualTex {
                                     runs,
                                     mapped: false,
                                     unmap_after_finished: None,
+                                    unmap_after_upload: 0,
                                 },
                             );
                             to_map.insert((self.id, key.0, key.1));
@@ -2029,6 +2054,11 @@ impl VirtualTex {
     /// Schedules standard mips `< keep_from` for unmapping after `after_finished`
     /// (`u64::MAX` keeps them held until [`Self::arm_unmap_after`] stamps the GPU retirement fence).
     pub(crate) fn schedule_unmap_before(&self, keep_from: u32, after_finished: u64) {
+        let after_up = if after_finished != u64::MAX {
+            crate::host::host().map_or(0, |h| h.upload_queued())
+        } else {
+            0
+        };
         let mut freed_bytes = 0u64;
         let mut dropped_runs = Vec::new();
         let mut pending_unmap = false;
@@ -2050,6 +2080,7 @@ impl VirtualTex {
                         _ => after_finished,
                     });
                     if after_finished != u64::MAX {
+                        sub.unmap_after_upload = sub.unmap_after_upload.max(after_up);
                         pending_unmap = true;
                     }
                 } else {
@@ -2081,6 +2112,7 @@ impl VirtualTex {
     /// Arms previously deferred (`u64::MAX`) unmaps on standard mips `< keep_from`
     /// so they execute strictly once `host::finished() >= after_finished`.
     pub(crate) fn arm_unmap_after(&self, keep_from: u32, after_finished: u64) {
+        let after_up = crate::host::host().map_or(0, |h| h.upload_queued());
         let mut armed = false;
         {
             let mut r = tex_registry();
@@ -2089,6 +2121,7 @@ impl VirtualTex {
             for (&(mip, _), sub) in &mut entry.standard {
                 if mip < limit && sub.mapped && sub.unmap_after_finished == Some(u64::MAX) {
                     sub.unmap_after_finished = Some(after_finished);
+                    sub.unmap_after_upload = sub.unmap_after_upload.max(after_up);
                     armed = true;
                 }
             }
@@ -2357,7 +2390,12 @@ fn flush_texture_tile_ops_inner(host: &crate::host::Host, allow_eof_unmaps: bool
                     let mut ready_keys = Vec::new();
                     for (&k, sub) in &entry.standard {
                         if let Some(after) = sub.unmap_after_finished {
-                            if finished >= after {
+                            if live_unmap_ready(
+                                finished,
+                                after,
+                                sub.unmap_after_upload,
+                                crate::host::upload_fence_completed,
+                            ) {
                                 if ops_budget_used < max_live_unmaps {
                                     ready_keys.push(k);
                                     ops_budget_used += 1;
@@ -2436,7 +2474,7 @@ fn flush_texture_tile_ops_inner(host: &crate::host::Host, allow_eof_unmaps: bool
             UnmapTier::Tight => LIVE_UNMAP_TIGHT.fetch_add(1, Ordering::Relaxed),
             UnmapTier::Healthy => 0,
         };
-        host.tiles_send(true, |queue| update_tex_ops(queue, &mut unmaps));
+        host.tiles_send_after_uploads(true, |queue| update_tex_ops(queue, &mut unmaps));
         host.geometry_tiles_sent();
         unmaps_tiles_target = host.tiles_sent_value();
         UNMAPS[Class::StreamedMips as usize].fetch_add(unmapped_tiles, Ordering::Relaxed);
@@ -2990,9 +3028,34 @@ pub(crate) fn counts(class: Class) -> Counts {
     }
 }
 
+/// Gate for live virtual-texture `mip_out` unmaps (`BNT-145`): mirrors `Drop::VirtualTex`
+/// by requiring both `GRAPHICS`/`COMPUTE` (`finished >= after_finished`) AND any queued
+/// `upload_fence` (`CopyJob::VirtualTexMaps` / `TextureCopyList`) to complete before
+/// returning recycled `CardTexTilesFine` tiles.
+#[inline]
+fn live_unmap_ready(
+    finished: u64,
+    after_finished: u64,
+    after_upload: u64,
+    upload_done: impl FnOnce(u64) -> bool,
+) -> bool {
+    finished >= after_finished && (after_upload == 0 || upload_done(after_upload))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_unmap_ready_requires_both_gfx_and_upload_fences() {
+        assert!(!live_unmap_ready(9, 10, 0, |_| true));
+        assert!(live_unmap_ready(10, 10, 0, |_| false));
+        assert!(!live_unmap_ready(10, 10, 7, |v| v < 7));
+        assert!(live_unmap_ready(10, 10, 7, |v| v == 7));
+        assert!(!live_unmap_ready(9, 10, 7, |_| true));
+        assert!(!live_unmap_ready(100, u64::MAX, 0, |_| true));
+        assert!(live_unmap_ready(12, 10, 0, |_| unreachable!()));
+    }
 
     #[test]
     fn geometry_whole_threshold_includes_16gb_cards_with_os_reserve_and_excludes_12gb() {
