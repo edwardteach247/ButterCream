@@ -331,9 +331,52 @@ fn emit_carry_free_rne(s: &mut Shader, b: usize, f: V) -> V {
     s.m.cast(b, Cast::Bitcast, h16, f16t)
 }
 
+/// Lowers an `f16` `fcmp` predicate cleanly across vendors (`BNT-081`).
+///
+/// AMD driver `32.0.21045.35002` (RDNA2 `pc-6950xt`) miscompiles `half` unordered
+/// compares `ULT`/`UEQ`/`ULE`/`UGT`/`UGE` as ordered on `NaN` (`0x0840` instead of
+/// `0x1fc0`: only `UNO` + `UNE` returned `true`). Rewriting those 5 predicates as
+/// negated ordered opposites on `host_amd` is IEEE-754 identical for all inputs
+/// (including `NaN`, `±Inf`, and `±0.0`) with zero change on NVIDIA or Intel.
+pub(super) fn emit_f16_cmp(
+    s: &mut Shader,
+    b: usize,
+    p: u8,
+    lhs: V,
+    rhs: V,
+    host_amd: bool,
+) -> V {
+    if host_amd {
+        let inv = |s: &mut Shader, opp: u8| {
+            let c = s.m.cmp(b, opp, lhs, rhs);
+            let t = s.m.bool(true);
+            s.m.bin(b, Bin::Xor, c, t)
+        };
+        match p {
+            pred::ULT => return inv(s, pred::OGE),
+            pred::UEQ => {
+                let lt = s.m.cmp(b, pred::OLT, lhs, rhs);
+                let gt = s.m.cmp(b, pred::OGT, lhs, rhs);
+                let ne = s.m.bin(b, Bin::Or, lt, gt);
+                let t = s.m.bool(true);
+                return s.m.bin(b, Bin::Xor, ne, t);
+            }
+            pred::ULE => return inv(s, pred::OGT),
+            pred::UGT => return inv(s, pred::OLE),
+            pred::UGE => return inv(s, pred::OLT),
+            _ => {}
+        }
+    }
+    s.m.cmp(b, p, lhs, rhs)
+}
+
 /// The compute shader: thread `i` does every operation on record `i`. The values come from
 /// memory, so that the GPU does the work and not the driver's compiler.
 fn build_shader(use_carry_free: bool) -> Shader {
+    build_shader_for(use_carry_free, super::host_amd())
+}
+
+fn build_shader_for(use_carry_free: bool, host_amd: bool) -> Shader {
     let mut s = Shader::new(false);
     s.threads = Some([GROUP, 1, 1]);
     s.flags |= flags::NATIVE_16BIT;
@@ -372,7 +415,7 @@ fn build_shader(use_carry_free: bool) -> Shader {
         [26, 27, 28, 29, 7].map(|op| call(&mut s, "unary.f16", op, &[a]));
     let mut compares = zero;
     for (bit, p) in COMPARE_PREDS.into_iter().enumerate() {
-        let yes = s.m.cmp(e, p, a, b);
+        let yes = emit_f16_cmp(&mut s, e, p, a, b, host_amd);
         let yes = s.m.cast(e, Cast::ZExt, yes, i32t);
         let by = s.m.i32(bit as u32);
         let yes = s.m.bin(e, Bin::Shl, yes, by);
@@ -996,5 +1039,35 @@ pub(super) mod tests {
             );
         }
         assert_eq!(carry_free_rne_cpu(0x3F80_3000), 0x3C02);
+    }
+
+    #[test]
+    fn bnt081_amd_probe_shader_rewrites_unordered_half_compares() {
+        let bad = |p: u8| {
+            matches!(
+                p,
+                pred::ULT | pred::UEQ | pred::ULE | pred::UGT | pred::UGE
+            )
+        };
+        let count_bad = |s: &Shader| {
+            s.m.insts()
+                .iter()
+                .filter(|inst| matches!(inst.op, crate::emit::bitcode::Op::Cmp(p, _, _) if bad(p)))
+                .count()
+        };
+
+        let non_amd = build_shader_for(false, false);
+        assert_eq!(count_bad(&non_amd), 5, "non-AMD keeps raw unordered half compares");
+        assert!(non_amd.m.verify().is_ok(), "{:?}", non_amd.m.verify());
+        assert!(crate::Container::parse(&non_amd.finish()).is_ok());
+
+        let amd = build_shader_for(true, true);
+        assert_eq!(
+            count_bad(&amd),
+            0,
+            "AMD probe must avoid raw ULT/UEQ/ULE/UGT/UGE half compares (0x0840 vs 0x1fc0)"
+        );
+        assert!(amd.m.verify().is_ok(), "{:?}", amd.m.verify());
+        assert!(crate::Container::parse(&amd.finish()).is_ok());
     }
 }

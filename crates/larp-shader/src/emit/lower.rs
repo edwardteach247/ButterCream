@@ -26630,7 +26630,11 @@ impl<'a> Lower<'a> {
                         "nlt" => pred::UGE,
                         _ => return Err(inst.name()),
                     };
-                    self.s.m.cmp(c, p, a, b)
+                    if ty == "f16" {
+                        super::fp16_probe::emit_f16_cmp(&mut self.s, c, p, a, b, super::host_amd())
+                    } else {
+                        self.s.m.cmp(c, p, a, b)
+                    }
                 }
             }
             "u64" | "i64" => {
