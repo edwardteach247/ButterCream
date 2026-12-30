@@ -2958,7 +2958,7 @@ impl Module {
             p.run(self, "merge_linear_blocks", Self::merge_linear_blocks);
             cfg_cache.invalidate_cfg();
         }
-        if passes & WIDE != 0 {
+        if passes & WIDE != 0 && cfg.wide_shifted_loads {
             if p.run(self, "reassociate_aligned_add_or", Self::reassociate_aligned_add_or) {
                 cfg_cache.invalidate_values();
                 if p.run(self, "coalesce_raw_loads", Self::coalesce_raw_loads) {
@@ -4456,6 +4456,14 @@ impl Module {
         // - Triggers `Aggressive` + intra-block remat only on extreme loop-backedge pressure (`> 80`
         //   backedge VGPRs) and `Balanced` + `CrossBlockAndRemat` on `>= 84` VGPRs / high-LDS /
         //   `>= 64` VGPRs with `>= 10` invariant handles.
+        // BNT-066: Mega-CFG compute shaders (e.g. flattened `STRIPPED_GONE` + `LOOPS_OPEN`
+        // tiled shadows like `f133e35efed2a48a` with 2,000+ blocks) blow up `nvgpucomp64`
+        // (`>20s`, `+3.3-5.8 GiB` commit) when `OptProfile::Auto` enables cross-block CSE,
+        // LICM, `dom_loads`, descriptor hoisting, or `wide_shifted_loads`. Route them to
+        // `AggressiveSinkRemat` (`wide_shifted_loads: false`, `licm: None`, `AllBlockLocal`,
+        // `CrossBlockRematAndIntraBlock`) regardless of loop-backedge VGPR pressure.
+        const MEGA_CFG_COMPUTE_BLOCKS: usize = 1024;
+        const MEGA_CFG_COMPUTE_INSTS: usize = 24_576;
         const EXTREME_LOOP_BACKEDGE_VGPRS: usize = 80;
         const VERY_HIGH_PRESSURE_VGPRS: usize = 84;
         const HIGH_PRESSURE_VGPRS: usize = 64;
@@ -4463,8 +4471,22 @@ impl Module {
         const HIGH_LDS_BYTES: u32 = 24 * 1024;
         const HIGH_LDS_VGPR_CLIFF: usize = 72;
         if passes & DEAD != 0 && !self.blocks.is_empty() {
+            let tree = cache.ensure_tree(self);
+            if ctx.is_compute {
+                let reachable_blocks = tree.order.len();
+                let reachable_insts: usize = tree
+                    .order
+                    .iter()
+                    .map(|&b| self.blocks[b].phis.len() + self.blocks[b].body.len())
+                    .sum();
+                if reachable_blocks >= MEGA_CFG_COMPUTE_BLOCKS
+                    || reachable_insts >= MEGA_CFG_COMPUTE_INSTS
+                {
+                    return self.opt_config_of(OptProfile::AggressiveSinkRemat);
+                }
+            }
             let vgprs = pressure.est_vgprs;
-            let inv = self.count_invariant_heap_handles_with_tree(cache.ensure_tree(self));
+            let inv = self.count_invariant_heap_handles_with_tree(tree);
             let lds_bytes = ctx.total_lds_dwords.saturating_mul(4);
             if pressure.loop_backedge_vgprs > EXTREME_LOOP_BACKEDGE_VGPRS {
                 return OptConfig {
@@ -30455,6 +30477,79 @@ mod pr3145_tests {
                 sink_remat: SinkRematMode::CrossBlockRematAndIntraBlock,
                 wide_shifted_loads: true,
                 ..m.opt_config_of(crate::emit::by_hash::OptProfile::Aggressive)
+            }
+        );
+    }
+
+    #[test]
+    fn auto_routes_mega_cfg_compute_to_aggressive_sink_remat() {
+        use crate::emit::by_hash::OptProfile;
+
+        let chain_blocks = |n: usize| -> (Module, Vec<usize>) {
+            let mut m = Module::default();
+            let blocks: Vec<usize> = (0..n).map(|_| m.new_block()).collect();
+            for w in blocks.windows(2) {
+                m.terminate(w[0], Term::Br(w[1]));
+            }
+            m.terminate(*blocks.last().unwrap(), Term::Ret);
+            (m, blocks)
+        };
+
+        let cs_ctx = OptContext { is_compute: true, ..Default::default() };
+        let gfx_ctx = OptContext::default();
+        let low = PressureProfile { est_vgprs: 48, loop_backedge_vgprs: 40, ..Default::default() };
+        let high = PressureProfile { est_vgprs: 88, loop_backedge_vgprs: 60, ..Default::default() };
+        let extreme = PressureProfile { est_vgprs: 96, loop_backedge_vgprs: 88, ..Default::default() };
+
+        let (mega_blocks, _) = chain_blocks(1024);
+        let expected = mega_blocks.opt_config_of(OptProfile::AggressiveSinkRemat);
+        assert!(!expected.wide_shifted_loads);
+        assert_eq!(expected.licm, LicmMode::None);
+        assert_eq!(expected.cse, CseScope::AllBlockLocal);
+        assert!(!expected.dom_loads);
+        assert_eq!(expected.sink_remat, SinkRematMode::CrossBlockRematAndIntraBlock);
+        assert_eq!(
+            mega_blocks.opt_config_for(DEAD | REUSE, OptProfile::Auto, &cs_ctx, &low),
+            expected
+        );
+        assert_eq!(
+            mega_blocks.opt_config_for(DEAD | REUSE, OptProfile::Auto, &cs_ctx, &extreme),
+            expected
+        );
+        assert_eq!(
+            mega_blocks.opt_config_for(DEAD | REUSE, OptProfile::Auto, &gfx_ctx, &low),
+            mega_blocks.opt_config_of(OptProfile::WideLoads)
+        );
+
+        let mut mega_insts = Module::default();
+        let blocks: Vec<usize> = (0..8).map(|_| mega_insts.new_block()).collect();
+        let one = mega_insts.i32(1);
+        let mut acc = mega_insts.i32(0);
+        for &b in &blocks {
+            for _ in 0..3072 {
+                acc = mega_insts.bin(b, Bin::Add, acc, one);
+            }
+        }
+        for w in blocks.windows(2) {
+            mega_insts.terminate(w[0], Term::Br(w[1]));
+        }
+        mega_insts.terminate(*blocks.last().unwrap(), Term::Ret);
+        assert_eq!(
+            mega_insts.opt_config_for(DEAD | REUSE, OptProfile::Auto, &cs_ctx, &low),
+            expected
+        );
+
+        let (normal_cs, _) = chain_blocks(16);
+        assert_eq!(
+            normal_cs.opt_config_for(DEAD | REUSE, OptProfile::Auto, &cs_ctx, &low),
+            normal_cs.opt_config_of(OptProfile::WideLoads)
+        );
+        assert_eq!(
+            normal_cs.opt_config_for(DEAD | REUSE, OptProfile::Auto, &cs_ctx, &high),
+            OptConfig {
+                sink_remat: SinkRematMode::CrossBlockAndRemat,
+                wide_shifted_loads: true,
+                ..normal_cs.opt_config_of(OptProfile::Balanced)
             }
         );
     }
