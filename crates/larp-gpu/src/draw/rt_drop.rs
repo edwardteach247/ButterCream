@@ -953,6 +953,42 @@ pub(super) fn rt_drop_uav_fits_desc(
     typed_uav_ok(view)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RtDropRestore {
+    None,
+    Transition(RtDropLayoutTransition),
+    BadLayout,
+}
+
+/// Decides whether `rt_drop_clear_cold` must bracket `ClearUnorderedAccessViewUint`
+/// with `original_layout -> UAV -> original_layout`.
+///
+/// Only brackets when THIS command list explicitly transitioned the single-subresource
+/// texture (`from_in_list == true`). Cross-list `copy.layout_of(0)` lags behind
+/// unsubmitted parallel command lists that already moved the bound UAV into
+/// `UNORDERED_ACCESS` (mirrors `fsr_reactive.rs`): emitting `SRV -> UAV` + `UAV -> SRV`
+/// against a stale layout trips D3D12 `id=1334` in both directions and reverts a live
+/// UAV back to `SHADER_RESOURCE` (`BNT-074`).
+pub(super) fn rt_drop_restore_transition(
+    copy_shape: [u32; 3],
+    sourced: Option<(u32, bool)>,
+    is_compute: bool,
+) -> RtDropRestore {
+    if copy_shape != [1, 1, 1] {
+        return RtDropRestore::None;
+    }
+    let Some((layout, from_in_list)) = sourced else {
+        return RtDropRestore::None;
+    };
+    if !from_in_list || rt_drop_clear_layout_ok(layout) {
+        return RtDropRestore::None;
+    }
+    match rt_drop_clear_layout_transition(layout, is_compute) {
+        Some(trans) => RtDropRestore::Transition(trans),
+        None => RtDropRestore::BadLayout,
+    }
+}
+
 pub(super) fn rt_drop_output(view: &View, list: &HostList, is_compute: bool) -> RtDropOutput {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
     let resolved;
@@ -979,14 +1015,17 @@ pub(super) fn rt_drop_output(view: &View, list: &HostList, is_compute: bool) -> 
     if crate::resource::twin_peek(resource).is_some() {
         return RtDropOutput::Twin;
     }
-    let restore = if let Some((copy, _)) = crate::resource::host_side(resource)
-        && let Some(layout) = list.layout_now(&copy)
-        && !rt_drop_clear_layout_ok(layout)
-    {
-        let Some(trans) = rt_drop_clear_layout_transition(layout, is_compute) else {
-            return RtDropOutput::BadLayout;
+    let restore = if let Some((copy, _)) = crate::resource::host_side(resource) {
+        let sourced = if copy.shape() == [1, 1, 1] {
+            list.layout_of_now_sourced(&copy, 0)
+        } else {
+            None
         };
-        Some(trans)
+        match rt_drop_restore_transition(copy.shape(), sourced, is_compute) {
+            RtDropRestore::None => None,
+            RtDropRestore::Transition(trans) => Some(trans),
+            RtDropRestore::BadLayout => return RtDropOutput::BadLayout,
+        }
     } else {
         None
     };
@@ -1086,5 +1125,34 @@ mod tests {
         let (sync_g, acc_g) = rt_drop_buffer_common_barrier(false);
         assert_eq!(sync_g, D3D12_BARRIER_SYNC_ALL);
         assert_eq!(acc_g, D3D12_BARRIER_ACCESS_COMMON);
+    }
+
+    #[test]
+    fn rt_drop_restore_skips_stale_cross_list_layout() {
+        let srv = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32;
+        let uav = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32;
+        let dsw = D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32;
+
+        // Cross-list stale layouts (`from_in_list == false`) must never emit SRV<->UAV brackets.
+        assert_eq!(rt_drop_restore_transition([1, 1, 1], Some((srv, false)), false), RtDropRestore::None);
+        assert_eq!(rt_drop_restore_transition([1, 1, 1], Some((dsw, false)), false), RtDropRestore::None);
+        assert_eq!(rt_drop_restore_transition([1, 1, 1], None, false), RtDropRestore::None);
+
+        // Multi-subresource textures stay unbracketed (matching prior `layout_now` behavior).
+        assert_eq!(rt_drop_restore_transition([2, 1, 1], Some((srv, true)), false), RtDropRestore::None);
+
+        // Same-list transitions (`from_in_list == true`) retain exact safety behavior.
+        assert_eq!(rt_drop_restore_transition([1, 1, 1], Some((uav, true)), false), RtDropRestore::None);
+        assert_eq!(
+            rt_drop_restore_transition([1, 1, 1], Some((dsw, true)), false),
+            RtDropRestore::BadLayout
+        );
+        match rt_drop_restore_transition([1, 1, 1], Some((srv, true)), false) {
+            RtDropRestore::Transition(t) => {
+                assert_eq!(t.original_layout, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
+                assert_eq!(t.uav_layout, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS);
+            }
+            other => panic!("expected Transition for in-list SRV, got {other:?}"),
+        }
     }
 }
