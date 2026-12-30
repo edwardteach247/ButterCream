@@ -124,8 +124,8 @@ const INDEX_CHUNK_RECORDS: usize = 65_536 / INDEX_RECORD;
 const ZLIB_STORE_MIN_BYTES: u32 = 16 * 1024;
 /// Minimum decoded destination size for plain-ZLIB disk caching on Win10 `!IoRing` (`512 KiB`):
 /// captures the `512 KiB..4 MiB` mid-tier (`52.7%` of remaining `dstorage_wait` in `c97-zmin4m-b2`,
-/// `8.36 s` across `231` calls) inside its own dedicated `small_zlib_cap` (`2 GiB`) sub-budget so
-/// `>= 4 MiB` whales keep `>= 6 GiB` reserved exclusively for them.
+/// `8.36 s` across `231` calls) inside its own dedicated `small_zlib_cap` (`3 GiB`) sub-budget so
+/// `>= 4 MiB` whales keep `>= 5 GiB` reserved exclusively for them.
 const ZLIB_STORE_MIN_BYTES_MID: u32 = 512 * 1024;
 /// Minimum decoded destination size for plain-ZLIB disk caching (`LARGE_ZLIB_DST_BYTES = 4 MiB`)
 /// on Win11 IoRing v3 (`c80a/b/c`) and the protected whale tier boundary on Win10 `!IoRing`.
@@ -133,9 +133,10 @@ const ZLIB_STORE_MIN_BYTES_MID: u32 = 512 * 1024;
 /// index replay on boot with zero loss of larger cached entries.
 const ZLIB_STORE_MIN_BYTES_IORING: u32 = 4 * 1024 * 1024;
 /// Dedicated sub-budget (MiB) for `512 KiB..4 MiB` plain-ZLIB records on Win10 `!IoRing`,
-/// clamped to at most `zlib_cap / 4` (`2,048 MiB` inside the default `8,192 MiB` plain-ZLIB cap,
-/// guaranteeing `>= 6,144 MiB` for `>= 4 MiB` whales). `0` when IoRing v3 is active.
-const DEFAULT_SMALL_ZLIB_CAP_MB: u64 = 2048;
+/// clamped to at most `zlib_cap * 3 / 8` (`3,072 MiB` inside the default `8,192 MiB` plain-ZLIB
+/// cap, reclaiming the unused `~1.3 GiB` headroom observed on `Laptop-970M` `180404` while
+/// guaranteeing `>= 5,120 MiB` for `>= 4 MiB` whales). `0` when IoRing v3 is active.
+const DEFAULT_SMALL_ZLIB_CAP_MB: u64 = 3072;
 
 #[inline]
 const fn zlib_store_min_bytes(ioring_active: bool) -> u32 {
@@ -152,7 +153,7 @@ const fn small_zlib_cap_bytes(zlib_cap: u64, ioring_active: bool) -> u64 {
         0
     } else {
         let want = DEFAULT_SMALL_ZLIB_CAP_MB << 20;
-        let max_share = zlib_cap / 4;
+        let max_share = (zlib_cap / 8) * 3;
         if want < max_share { want } else { max_share }
     }
 }
@@ -3610,7 +3611,7 @@ mod tests {
             DEFAULT_SMALL_ZLIB_CAP_MB << 20
         );
         assert_eq!(small_zlib_cap_bytes(0, false), 0);
-        assert_eq!(small_zlib_cap_bytes(4096 << 20, false), 1024 << 20);
+        assert_eq!(small_zlib_cap_bytes(4096 << 20, false), 1536 << 20);
         assert_eq!(small_zlib_cap_bytes(16384 << 20, false), DEFAULT_SMALL_ZLIB_CAP_MB << 20);
 
         let mut r = request(0, ZLIB_STORE_MIN_BYTES);
