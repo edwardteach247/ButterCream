@@ -179,6 +179,13 @@ static HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static IN_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Objects that took no private data, so are not counted (said once).
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
+/// Live committed card-side bytes accounted to [`Pool::RayTracing`].
+static COMMITTED_RT_CARD: AtomicU64 = AtomicU64::new(0);
+
+/// Live committed card-side bytes in [`Pool::RayTracing`].
+pub(crate) fn committed_rt_card() -> u64 {
+    COMMITTED_RT_CARD.load(Ordering::Relaxed)
+}
 
 fn add(pool: Pool, place: Place, bytes: u64) {
     BYTES[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
@@ -200,7 +207,7 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         // SAFETY: a plain query on a live device.
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
-    tag(resource, pool, place_of(heap), bytes);
+    tag(resource, pool, place_of(heap), bytes, true);
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -208,7 +215,7 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
-    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
+    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes, false);
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -236,7 +243,7 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 }
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
-fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
+fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64, committed: bool) {
     let tag = Box::into_raw(Box::new(Tag {
         methods: &METHODS,
         refs: AtomicU32::new(1),
@@ -244,12 +251,16 @@ fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
         place,
         bytes,
         watched: 0,
+        committed,
     }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
     // Counted first: the host may release the tag at once on a refusal.
     add(pool, place, bytes);
+    if committed && pool == Pool::RayTracing && place == Place::Card {
+        COMMITTED_RT_CARD.fetch_add(bytes, Ordering::Relaxed);
+    }
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own and releases it when it destroys the object.
     if let Err(e) = unsafe { object.SetPrivateDataInterface(&KEY, &unknown) } {
@@ -274,6 +285,7 @@ pub(crate) fn watch(object: &ID3D12Object, id: u64) {
         place: Place::Card,
         bytes: 0,
         watched: id,
+        committed: false,
     }));
     // SAFETY: a COM object of ours; `IUnknown` owns the initial reference.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
@@ -292,6 +304,7 @@ struct Tag {
     place: Place,
     bytes: u64,
     watched: u64,
+    committed: bool,
 }
 
 #[repr(C)]
@@ -338,6 +351,9 @@ impl Tag {
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
             if tag.bytes != 0 {
                 sub(tag.pool as usize, tag.place as usize, tag.bytes);
+                if tag.committed && tag.pool == Pool::RayTracing && tag.place == Place::Card {
+                    COMMITTED_RT_CARD.fetch_sub(tag.bytes, Ordering::Relaxed);
+                }
             }
             if tag.watched != 0 {
                 crate::poolheap::destroyed(tag.watched);

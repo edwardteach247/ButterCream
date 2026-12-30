@@ -1562,6 +1562,9 @@ pub(crate) fn trim_pools() -> u64 {
                 items.push(b.resource);
             }
         }
+        if bytes != 0 {
+            STAGING_SLABS_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+        }
         (items, bytes)
     };
     drop(uav_items);
@@ -1639,6 +1642,9 @@ pub(crate) fn trim_pools_try() -> u64 {
                     bytes += b.len;
                     items.push(b.resource);
                 }
+            }
+            if bytes != 0 {
+                STAGING_SLABS_BYTES.fetch_sub(bytes, Ordering::Relaxed);
             }
             (items, bytes)
         })
@@ -6737,6 +6743,29 @@ static SLABS: Mutex<Slabs> = Mutex::new(Slabs { by_id: BTreeMap::new(), next: 0,
 /// rehydrated BLASes (`>= 4 KiB`) build here and compact into persistent `SLABS`
 /// so staging slabs drain completely to 0 and release back to D3D12.
 static STAGING_SLABS: Mutex<Slabs> = Mutex::new(Slabs { by_id: BTreeMap::new(), next: 0, leases: 0, leased: 0 });
+static SLABS_BYTES: AtomicU64 = AtomicU64::new(0);
+static STAGING_SLABS_BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn slab_bytes_slot(staging: bool) -> &'static AtomicU64 {
+    if staging { &STAGING_SLABS_BYTES } else { &SLABS_BYTES }
+}
+
+/// Read-only `Pool::RayTracing` VRAM split: `[slabs, staging_slabs, scratch_idle]`.
+/// `slabs` and `staging_slabs` are lock-free atomics; `scratch_idle` uses `try_lock()`.
+pub(crate) fn vram_split() -> [u64; 3] {
+    let scratch_idle = TRANSIENT_UAV_POOL.try_lock().map_or(0, |p| p.total_bytes)
+        + TRANSIENT_RT_IO_POOL.try_lock().map_or(0, |p| p.total_bytes)
+        + POST_BUILD_POOL.try_lock().map_or(0, |p| p.total_bytes)
+        + LIVE_SLAB_FREE
+            .try_lock()
+            .map_or(0, |p| p.iter().map(|s| s.cap).sum::<u64>());
+    [
+        SLABS_BYTES.load(Ordering::Relaxed),
+        STAGING_SLABS_BYTES.load(Ordering::Relaxed),
+        scratch_idle,
+    ]
+}
 
 fn slabs() -> std::sync::MutexGuard<'static, Slabs> {
     SLABS.lock().unwrap_or_else(|e| e.into_inner())
@@ -7023,6 +7052,8 @@ impl Lease {
                 pop_idle_matching_slab(&mut st.by_id, |b| b.used == 0 && b.len == slab_sz)
             };
             if let Some(mut b) = borrowed {
+                let b_len = b.len;
+                STAGING_SLABS_BYTES.fetch_sub(b_len, Ordering::Relaxed);
                 if let Some(at) = b.free.take(len) {
                     b.used = len;
                     b.compacted = false;
@@ -7039,6 +7070,7 @@ impl Lease {
                     let id = s.next;
                     s.next += 1;
                     s.by_id.insert(id, b);
+                    SLABS_BYTES.fetch_add(b_len, Ordering::Relaxed);
                     s.leases += 1;
                     s.leased += len;
                     drop(s);
@@ -7061,6 +7093,7 @@ impl Lease {
                 let id = st.next;
                 st.next += 1;
                 st.by_id.insert(id, b);
+                STAGING_SLABS_BYTES.fetch_add(b_len, Ordering::Relaxed);
             }
         }
         // Allocate the new D3D12 slab buffer outside the pool lock so other recording
@@ -7103,6 +7136,7 @@ impl Lease {
                 _va_reserve: va_reserve,
             },
         );
+        slab_bytes_slot(staging).fetch_add(whole, Ordering::Relaxed);
         C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
         s.leases += 1;
         s.leased += len;
@@ -7130,7 +7164,9 @@ impl Drop for Lease {
                     if retain_empty_staging_slab(self.staging, slab_len, slab_sz, other_empty) {
                         None
                     } else {
-                        s.by_id.remove(&self.slab)
+                        s.by_id.remove(&self.slab).inspect(|b| {
+                            slab_bytes_slot(self.staging).fetch_sub(b.len, Ordering::Relaxed);
+                        })
                     }
                 }
                 None => None,
@@ -25867,5 +25903,19 @@ mod live_parts_tests {
         );
         assert!(miss.contains("; nearest RT below it: rt_slab 0x5ca000000+0x400000 (+0x1047000)"));
         assert!(miss.contains("; RT lookup skipped busy [\"slabs\"]"));
+    }
+
+    #[test]
+    fn vram_split_tracks_slab_and_staging_bytes() {
+        use std::sync::atomic::Ordering;
+        use crate::rt::{slab_bytes_slot, vram_split};
+        let [s0, st0, _] = vram_split();
+        slab_bytes_slot(false).fetch_add(8 << 20, Ordering::Relaxed);
+        slab_bytes_slot(true).fetch_add(4 << 20, Ordering::Relaxed);
+        let [s1, st1, _] = vram_split();
+        slab_bytes_slot(false).fetch_sub(8 << 20, Ordering::Relaxed);
+        slab_bytes_slot(true).fetch_sub(4 << 20, Ordering::Relaxed);
+        assert_eq!(s1 - s0, 8 << 20);
+        assert_eq!(st1 - st0, 4 << 20);
     }
 }

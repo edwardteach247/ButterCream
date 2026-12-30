@@ -3692,6 +3692,19 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         held_n,
         mb(held_b)
     );
+    let [rt_slabs, rt_staging, rt_scratch] = crate::rt::vram_split();
+    let rt_committed = crate::hostmem::committed_rt_card();
+    let rt_split_str = if rt_slabs | rt_staging | rt_scratch | rt_committed != 0 {
+        format!(
+            "; rt_split: slabs={}MB staging={}MB scratch_idle={}MB committed={}MB",
+            mb(rt_slabs),
+            mb(rt_staging),
+            mb(rt_scratch),
+            mb(rt_committed),
+        )
+    } else {
+        String::new()
+    };
     let kept_mips_mb = mb(kept);
     let auto_drop = PRESSURE_LEVEL.load(Relaxed);
     let budget_events = BUDGET_CHANGE_EVENTS.load(Relaxed);
@@ -3707,7 +3720,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
          budget_events={budget_events}, non_local_spill_latches={non_local_spill_latches}, non_local_spill_bias={non_local_spill_bias}, \
          outside_mib={outside_mib}, eviction_recovery_due={eviction_recovery_due}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB) and {} for the kept side's ceiling ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB{win_str}{tex_str}{commit_str}{trim_str}{movedoff_str}",
+         placed {} on 4 KiB, {} MB less than at 64 KiB{win_str}{tex_str}{rt_split_str}{commit_str}{trim_str}{movedoff_str}",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
