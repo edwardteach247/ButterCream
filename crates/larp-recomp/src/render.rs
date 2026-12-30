@@ -2339,7 +2339,7 @@ unsafe fn bind_descriptor_tables_impl<const IS_COMPUTE: bool>(ctx: *mut u8, base
                 let mut k = 0usize;
                 while k < count as usize {
                     let ridx = (*pipe.add(0x110) as usize + k) as u32;
-                    let gpu_va = *(ctx.add(0xdac0 + k * 8) as *const u64);
+                    let gpu_va = *(ctx.add(CTX_CMP_ROOT_SRV_VA_OFF + k * 8) as *const u64);
                     emit_root_view(cmd_list, ridx, gpu_va, 0x158);
                     count = *pipe.add(0x111);
                     k += 1;
@@ -2726,11 +2726,20 @@ unsafe fn bind_gfx_descriptor_tables_alt_inner(ctx: *mut u8, dirty: u64, base: u
                     let f: SetRootViewVtableFn = std::mem::transmute(DIRECT_GFX_SRV.load(Relaxed));
                     let rbase = *pipe.add(0x58) as u32;
                     for k in 0..count as usize {
-                        let gpu_va = *(ctx.add(0xda40 + k * 8) as *const u64);
+                        let gpu_va = *(ctx.add(CTX_GFX_ROOT_SRV_VA_OFF + k * 8) as *const u64);
                         f(cmd_list, rbase + k as u32, gpu_va);
                     }
                 } else {
-                    emit_gfx_root_views_legacy_loop(ctx, pipe, cmd_list, count, 0x58, 0x59, 0xda40, 0x160);
+                    emit_gfx_root_views_legacy_loop(
+                        ctx,
+                        pipe,
+                        cmd_list,
+                        count,
+                        0x58,
+                        0x59,
+                        CTX_GFX_ROOT_SRV_VA_OFF,
+                        0x160,
+                    );
                 }
             }
         }
@@ -2826,6 +2835,41 @@ unsafe extern "C" fn release_prev_cbv0_cold(ctx: *mut u8, prev: usize, base: usi
     }
 }
 
+/// Verified `grcContext` root SRV VA/size slot offsets (`hooks.rs:1789-1793`,
+/// `pieces.rs:288-306`).
+const CTX_GFX_ROOT_SRV_VA_OFF: usize = 0xda40;
+const CTX_GFX_ROOT_SRV_SIZE_OFF: usize = 0xda60;
+const CTX_CMP_ROOT_SRV_VA_OFF: usize = 0xdac0;
+const CTX_CMP_ROOT_SRV_SIZE_OFF: usize = 0xdae0;
+#[cfg(test)]
+const CTX_ROOT_SRV_SLOTS: usize = 4;
+
+/// Reads `(gpu_va, size)` directly from `grcContext + 0xDA40/+0xDA60` (graphics)
+/// or `+0xDAC0/+0xDAE0` (compute).
+#[cfg(test)]
+#[inline(always)]
+unsafe fn read_root_srv_size(ctx: *const u8, compute: bool, slot: usize) -> u64 {
+    debug_assert!(slot < CTX_ROOT_SRV_SLOTS);
+    let base = if compute {
+        CTX_CMP_ROOT_SRV_SIZE_OFF
+    } else {
+        CTX_GFX_ROOT_SRV_SIZE_OFF
+    };
+    unsafe { *(ctx.add(base + slot * 8) as *const u64) }
+}
+
+#[cfg(test)]
+#[inline(always)]
+unsafe fn read_root_srv_va(ctx: *const u8, compute: bool, slot: usize) -> u64 {
+    debug_assert!(slot < CTX_ROOT_SRV_SLOTS);
+    let base = if compute {
+        CTX_CMP_ROOT_SRV_VA_OFF
+    } else {
+        CTX_GFX_ROOT_SRV_VA_OFF
+    };
+    unsafe { *(ctx.add(base + slot * 8) as *const u64) }
+}
+
 #[cold]
 #[inline(never)]
 unsafe extern "C" fn bind_root_cbv0_remap_cold(ctx: *mut u8, mut vptr: u64, size: u32, base: usize) {
@@ -2838,16 +2882,10 @@ unsafe extern "C" fn bind_root_cbv0_remap_cold(ctx: *mut u8, mut vptr: u64, size
                 vptr = diff.wrapping_add(*((base + ROOT_CBV0_REMAP_DST_RVA) as *const u64));
             }
         }
-        (ctx.add(0xda40) as *mut u64).write(vptr);
-        (ctx.add(0xda60) as *mut u64).write(u64::from(size));
+        (ctx.add(CTX_GFX_ROOT_SRV_VA_OFF) as *mut u64).write(vptr);
+        (ctx.add(CTX_GFX_ROOT_SRV_SIZE_OFF) as *mut u64).write(u64::from(size));
         *ctx.add(0x24) |= 0x10;
     }
-}
-
-#[inline(never)]
-unsafe extern "C" fn call_rootsize_learned(learned_ptr: usize, vptr: u64, size64: u64) {
-    let learned: RootSizeLearnedFn = unsafe { std::mem::transmute(learned_ptr) };
-    learned(false, vptr, size64);
 }
 
 #[inline(always)]
@@ -2868,12 +2906,20 @@ unsafe fn bind_root_cbv0_inline(
         }
         if learned_ptr != 0 {
             // `pieces.rs::graphics_root_view`: address stored as given (no window move),
-            // and passed on with its size (`larp_hle::rootsize::learned`).
+            // and size stored directly at `ctx + 0xDA60`. Notify `rootsize::learned`
+            // directly (no `extern "C"` `#[inline(never)]` trampoline) and skip null
+            // `vptr == 0` binds (`rootsize::learned` returns immediately on 0).
+            // NOTE (B-12): `list.rs::state::{graphics,compute}_srv` still consumes
+            // TLS `SET[compute]` rather than `ctx + 0xDA60/+0xDAE0`, so removing the
+            // callback completely requires pairing with `larp-gpu::list`/`rootsize`.
             let size64 = u64::from(size);
-            (ctx.add(0xda40) as *mut u64).write(vptr);
-            (ctx.add(0xda60) as *mut u64).write(size64);
+            (ctx.add(CTX_GFX_ROOT_SRV_VA_OFF) as *mut u64).write(vptr);
+            (ctx.add(CTX_GFX_ROOT_SRV_SIZE_OFF) as *mut u64).write(size64);
             *ctx.add(0x24) |= 0x10;
-            call_rootsize_learned(learned_ptr, vptr, size64);
+            if vptr != 0 {
+                let learned: RootSizeLearnedFn = std::mem::transmute(learned_ptr);
+                learned(false, vptr, size64);
+            }
         } else {
             bind_root_cbv0_remap_cold(ctx, vptr, size, base);
         }
@@ -4909,5 +4955,61 @@ mod tests {
         assert_eq!(flush_relay_bit(BIND_CMP_TABLES_RVA), 1 << 2);
         assert_eq!(flush_relay_bit(CLEAR_BOUND_SLOTS_RVA), 0);
         assert_eq!(flush_relay_bit(INDIRECT_DRAW_DISPATCH_RVA), 0);
+    }
+
+    #[test]
+    fn b12_root_srv_direct_sizes_match_learned_callback_and_separate_gfx_cmp() {
+        use std::sync::atomic::AtomicU64;
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        static LAST_ADDR: AtomicU64 = AtomicU64::new(0);
+        static LAST_SIZE: AtomicU64 = AtomicU64::new(0);
+        fn record(compute: bool, addr: u64, size: u64) {
+            assert!(!compute);
+            CALLS.fetch_add(1, Relaxed);
+            LAST_ADDR.store(addr, Relaxed);
+            LAST_SIZE.store(size, Relaxed);
+        }
+
+        CALLS.store(0, Relaxed);
+        LAST_ADDR.store(0, Relaxed);
+        LAST_SIZE.store(0, Relaxed);
+
+        let mut ctx = vec![0u8; 0x48000];
+        let learned_ptr = record as RootSizeLearnedFn as usize;
+        unsafe {
+            bind_root_cbv0_inline(ctx.as_mut_ptr(), 0x0000_0040_0010_2000, 0x1800, 0, learned_ptr);
+            assert_eq!(read_root_srv_va(ctx.as_ptr(), false, 0), 0x0000_0040_0010_2000);
+            assert_eq!(read_root_srv_size(ctx.as_ptr(), false, 0), 0x1800);
+            assert_eq!(ctx[0x24] & 0x10, 0x10);
+            assert_eq!(CALLS.load(Relaxed), 1);
+            assert_eq!(LAST_ADDR.load(Relaxed), read_root_srv_va(ctx.as_ptr(), false, 0));
+            assert_eq!(LAST_SIZE.load(Relaxed), read_root_srv_size(ctx.as_ptr(), false, 0));
+
+            // Null `vptr == 0` updates context fields and skips redundant `learned` callback.
+            ctx[0x24] = 0;
+            bind_root_cbv0_inline(ctx.as_mut_ptr(), 0, 0x400, 0, learned_ptr);
+            assert_eq!(read_root_srv_va(ctx.as_ptr(), false, 0), 0);
+            assert_eq!(read_root_srv_size(ctx.as_ptr(), false, 0), 0x400);
+            assert_eq!(ctx[0x24] & 0x10, 0x10);
+            assert_eq!(CALLS.load(Relaxed), 1);
+
+            // Verify all 4 graphics (+0xDA40/+0xDA60) and compute (+0xDAC0/+0xDAE0) slots stay disjoint.
+            for slot in 0..CTX_ROOT_SRV_SLOTS {
+                let gva = 0x1000_0000 + slot as u64 * 0x100;
+                let gsz = 0x200 + slot as u64 * 0x40;
+                let cva = 0x2000_0000 + slot as u64 * 0x100;
+                let csz = 0x800 + slot as u64 * 0x80;
+                (ctx.as_mut_ptr().add(CTX_GFX_ROOT_SRV_VA_OFF + slot * 8) as *mut u64).write(gva);
+                (ctx.as_mut_ptr().add(CTX_GFX_ROOT_SRV_SIZE_OFF + slot * 8) as *mut u64).write(gsz);
+                (ctx.as_mut_ptr().add(CTX_CMP_ROOT_SRV_VA_OFF + slot * 8) as *mut u64).write(cva);
+                (ctx.as_mut_ptr().add(CTX_CMP_ROOT_SRV_SIZE_OFF + slot * 8) as *mut u64).write(csz);
+            }
+            for slot in 0..CTX_ROOT_SRV_SLOTS {
+                assert_eq!(read_root_srv_va(ctx.as_ptr(), false, slot), 0x1000_0000 + slot as u64 * 0x100);
+                assert_eq!(read_root_srv_size(ctx.as_ptr(), false, slot), 0x200 + slot as u64 * 0x40);
+                assert_eq!(read_root_srv_va(ctx.as_ptr(), true, slot), 0x2000_0000 + slot as u64 * 0x100);
+                assert_eq!(read_root_srv_size(ctx.as_ptr(), true, slot), 0x800 + slot as u64 * 0x80);
+            }
+        }
     }
 }

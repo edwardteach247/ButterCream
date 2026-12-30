@@ -306,15 +306,13 @@ pub fn direct_sm66_bindless_env_enabled() -> bool {
     on
 }
 
-/// Returns whether `LARP_DIRECT_SM66_BINDLESS` is active on the live host GPU:
-/// requires the env kill-switch not to be disabled (`!= 0`), shaders to actually
-/// be emitted with SM 6.6 direct bindless (`larp_shader::emit::direct_sm66_bindless()`,
-/// which defaults `false`), AND SM 6.6 + Binding Tier 3 hardware capability.
+/// Returns whether direct SM 6.6 bindless is genuinely active on the live host
+/// GPU (delegating to [`super::direct_sm66_native_enabled`] so capped heaps,
+/// active `IndirectionTable`, `LARP_VERIFY_FLUSH=1`, missing dense layout, and
+/// `!sm66` adapters all fail closed identically).
 #[inline(always)]
 pub fn direct_sm66_bindless_enabled() -> bool {
-    direct_sm66_bindless_env_enabled()
-        && larp_shader::emit::direct_sm66_bindless()
-        && sm66_capable()
+    super::direct_sm66_native_enabled()
 }
 
 #[inline(always)]
@@ -825,6 +823,10 @@ mod tests {
         // capability queries fail closed; if a parallel GPU test already initialized
         // the host device, `sm66_capable()` must match `sm66_capability_known()`.
         assert!(!direct_sm66_bindless_enabled());
+        assert_eq!(
+            direct_sm66_bindless_enabled(),
+            super::direct_sm66_native_enabled()
+        );
         match sm66_capability_known() {
             None => {
                 assert!(!sm66_capable());

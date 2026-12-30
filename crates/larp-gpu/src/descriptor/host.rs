@@ -2271,6 +2271,57 @@ fn wide_view_heap_fits_caps(
     true
 }
 
+/// Pure gate for `probe_view_limit()` deciding whether `direct_sm66_bindless`
+/// may remain enabled on the live host view heap (`BNT-105`, `NS3-3.3`).
+/// Requires an explicitly uncapped heap (`end >= VIRTUAL_VIEWS_MAX`; degenerate
+/// `end == 0` fails closed) plus all [`crate::grc_flush::direct_sm66_native_predicate`] gates.
+#[inline(always)]
+const fn eval_probe_direct_sm66_on(
+    end: u32,
+    flush_mode_native: bool,
+    manifest_direct_sm66_env: bool,
+    user_data_dense_env: bool,
+    shader_direct_sm66: bool,
+    indirection_enabled: bool,
+    sm66_capable: bool,
+) -> bool {
+    end >= super::indirection::VIRTUAL_VIEWS_MAX
+        && crate::grc_flush::direct_sm66_native_predicate(
+            flush_mode_native,
+            manifest_direct_sm66_env,
+            user_data_dense_env,
+            shader_direct_sm66,
+            indirection_enabled,
+            sm66_capable,
+        )
+}
+
+/// Pure policy for `By::Write` view deferral (`BNT-105`, `NS3-3.3`).
+/// Buffers may defer to `By::Draw` (`table_lists`) ONLY when direct SM 6.6
+/// bindless is inactive (`!eager_sm66`); otherwise `SkipDirect` leaves
+/// `ResourceDescriptorHeap` (and `IndirectionTable`) slots at `neutral_for` null.
+/// Waiting textures keep `wait_for` deferral until `host_waits` clears.
+#[inline(always)]
+const fn eval_write_mirror_defer(
+    for_draw: bool,
+    has_drain_watch: bool,
+    waiting: bool,
+    is_buffer: bool,
+    eager_sm66: bool,
+) -> (bool, bool) {
+    if !for_draw && !has_drain_watch {
+        if waiting {
+            (true, false)
+        } else if is_buffer && !eager_sm66 {
+            (true, true)
+        } else {
+            (false, false)
+        }
+    } else {
+        (false, false)
+    }
+}
+
 pub(crate) fn probe_view_limit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -2344,33 +2395,36 @@ pub(crate) fn probe_view_limit() {
         );
         larp_shader::emit::set_view_heap_limit(views - 1);
         let end = title_end(views);
-        let capped_heap = end > 0 && end < super::indirection::VIRTUAL_VIEWS_MAX;
+        let heap_uncapped = end >= super::indirection::VIRTUAL_VIEWS_MAX;
+        let capped_heap = end > 0 && !heap_uncapped;
         tracing::debug!(
             title_slots = end,
             capped_heap,
+            heap_uncapped,
             "descriptor tables as lists of view slots: the title's slots end at {end}, a null slot; {SINGLES} single \
              slots and {STAGED} staged views follow"
         );
         larp_shader::emit::set_view_title_limit(end);
         let indirection_on = super::indirection::indirection_table_enabled();
         let sm66_capable = crate::grc_flush::direct_manifest::sm66_capable();
-        let direct_sm66_on = !capped_heap
-            && crate::grc_flush::direct_sm66_native_predicate(
-                matches!(
-                    crate::grc_flush::boot_flush_mode(),
-                    crate::grc_flush::FlushMode::Native
-                ),
-                crate::grc_flush::direct_manifest::direct_sm66_bindless_env_enabled(),
-                crate::grc_flush::direct_manifest::user_data_dense_env_enabled(),
-                larp_shader::emit::direct_sm66_bindless(),
-                indirection_on,
-                sm66_capable,
-            );
+        let direct_sm66_on = eval_probe_direct_sm66_on(
+            end,
+            matches!(
+                crate::grc_flush::boot_flush_mode(),
+                crate::grc_flush::FlushMode::Native
+            ),
+            crate::grc_flush::direct_manifest::direct_sm66_bindless_env_enabled(),
+            crate::grc_flush::direct_manifest::user_data_dense_env_enabled(),
+            larp_shader::emit::direct_sm66_bindless(),
+            indirection_on,
+            sm66_capable,
+        );
         larp_shader::emit::set_indirection_table(indirection_on);
         larp_shader::emit::set_direct_sm66_bindless(direct_sm66_on);
         tracing::info!(
             title_slots = end,
             capped_heap,
+            heap_uncapped,
             indirection_on,
             sm66_capable,
             direct_sm66_on,
@@ -4946,7 +5000,11 @@ impl HostHeap {
         in_fed_heap: bool,
         again: bool,
     ) -> bool {
-        if !in_fed_heap || again || !Self::fast_buf_mirror_enabled() {
+        if !in_fed_heap
+            || again
+            || !Self::fast_buf_mirror_enabled()
+            || crate::grc_flush::eager_sm66_write_mirror()
+        {
             return false;
         }
         let Some(stride_val) = stride_and_kind else {
@@ -5662,7 +5720,10 @@ fn view_object_addr(view: &View) -> u64 {
                 DEVICE_WRITES[1].fetch_add(1, Relaxed);
             }
         }
-        if self.sampler || index >= self.count {
+        if self.sampler
+            || index >= self.count
+            || crate::grc_flush::eager_sm66_write_mirror()
+        {
             let _ = self.make_from_with(index, handle, By::Write, if again { Again::Yes } else { Again::No }, true, None, None, false);
             return;
         }
@@ -5888,7 +5949,7 @@ fn view_object_addr(view: &View) -> u64 {
         precomputed_stride: Option<u32>,
         in_fed_heap: bool,
     ) {
-        if self.sampler {
+        if self.sampler || crate::grc_flush::eager_sm66_write_mirror() {
             let _ = self.make_from_with(index, handle, By::Write, Again::No, true, None, None, false);
             return;
         }
@@ -6167,7 +6228,11 @@ fn view_object_addr(view: &View) -> u64 {
                         && super::stage::table_entry_live(i, generation)))
             {
                 true
-            } else if prev == 0 && !self.sampler && fast_on {
+            } else if prev == 0
+                && !self.sampler
+                && fast_on
+                && !crate::grc_flush::eager_sm66_write_mirror()
+            {
                 if kind == super::CONSTANT
                     && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Acquire) == NULL_KIND_CBV
                     && self
@@ -7096,17 +7161,13 @@ fn view_object_addr(view: &View) -> u64 {
             } else {
                 false
             };
-            let (later, later_is_buf) = if !for_draw && drain_watch.is_none() {
-                if waiting {
-                    (true, false)
-                } else if view.is_buffer() {
-                    (true, true)
-                } else {
-                    (false, false)
-                }
-            } else {
-                (false, false)
-            };
+            let (later, later_is_buf) = eval_write_mirror_defer(
+                for_draw,
+                drain_watch.is_some(),
+                waiting,
+                view.is_buffer(),
+                crate::grc_flush::eager_sm66_write_mirror(),
+            );
             if later_is_buf && crate::bufahead::on() {
                 count_make_from_cold_op();
                 self.make_from_bufahead_cold(&view);
@@ -13132,5 +13193,44 @@ mod tests {
             assert!(!heap.keeps(slot));
             assert!(heap.dirty_ring.epoch() > epoch_before);
         }
+    }
+
+    #[test]
+    fn bnt105_probe_and_write_defer_cover_capped_and_uncapped_heaps() {
+        let vmax = super::indirection::VIRTUAL_VIEWS_MAX;
+        let capped_nv = title_end(PORTABLE_VIEWS);
+        let wide_2m = title_end(2_097_152);
+        assert!(capped_nv > 0 && capped_nv < vmax);
+        assert!(wide_2m >= vmax);
+
+        // Degenerate `end == 0` and capped heaps (`770,622`, `vmax - 1`) MUST fail closed.
+        for end in [0, capped_nv, vmax - 1] {
+            for ind_on in [false, true] {
+                assert!(!eval_probe_direct_sm66_on(end, true, true, true, true, ind_on, true));
+            }
+        }
+        // Uncapped heaps (`vmax`, `wide_2m`) enable only when all paired gates hold.
+        for end in [vmax, wide_2m] {
+            assert!(eval_probe_direct_sm66_on(end, true, true, true, true, false, true));
+            assert!(!eval_probe_direct_sm66_on(end, true, true, true, true, true, true));
+            assert!(!eval_probe_direct_sm66_on(end, false, true, true, true, false, true));
+            assert!(!eval_probe_direct_sm66_on(end, true, false, true, true, false, true));
+            assert!(!eval_probe_direct_sm66_on(end, true, true, false, true, false, true));
+            assert!(!eval_probe_direct_sm66_on(end, true, true, true, false, false, true));
+            assert!(!eval_probe_direct_sm66_on(end, true, true, true, true, false, false));
+        }
+
+        // `By::Write` deferral: buffers defer only when `!eager_sm66`; direct SM 6.6
+        // materializes buffers eagerly so `SkipDirect` never reads `neutral_for` null.
+        assert_eq!(eval_write_mirror_defer(false, false, false, true, false), (true, true));
+        assert_eq!(eval_write_mirror_defer(false, false, false, true, true), (false, false));
+        assert_eq!(eval_write_mirror_defer(false, false, false, false, false), (false, false));
+        assert_eq!(eval_write_mirror_defer(false, false, false, false, true), (false, false));
+        // Waiting textures keep `wait_for` deferral until `host_waits` clears.
+        assert_eq!(eval_write_mirror_defer(false, false, true, false, false), (true, false));
+        assert_eq!(eval_write_mirror_defer(false, false, true, false, true), (true, false));
+        // `By::Draw` and drain watch always materialize immediately.
+        assert_eq!(eval_write_mirror_defer(true, false, true, true, false), (false, false));
+        assert_eq!(eval_write_mirror_defer(false, true, true, true, false), (false, false));
     }
 }

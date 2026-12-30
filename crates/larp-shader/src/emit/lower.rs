@@ -3068,7 +3068,7 @@ pub(super) struct Lower<'a> {
     shifts: HashMap<(usize, Site, u8), V>,
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
-    constants: HashMap<(usize, Site, u8), (V, V)>,
+    constants: HashMap<(usize, Site, u8), (V, V, bool)>,
     /// Pre-shifted byte base `((user_data[param] >> 5) << 2)` in `t<SLOT_TABLES>`,
     /// emitted once in the entry block per `RootType::Table` parameter (`#2805`).
     table_byte_bases: HashMap<usize, V>,
@@ -20787,14 +20787,19 @@ impl<'a> Lower<'a> {
         // A table's constant view: its bytes where they lie
         // ([`Self::table_constants`]).
         let end = constant.map(|base| base.saturating_add(4 * count));
-        if let Some((h, at)) = self.table_constants(src, end)? {
+        if let Some((h, at, is_cbv)) = self.table_constants(src, end)? {
             self.note_constants(src, end);
             if constant.is_none() && count > 1 {
-                let whole = self.s.m.i32(!3);
-                let aligned = self.s.m.bin(c, Bin::And, addr, whole);
-                let base = self.s.m.bin(c, Bin::Add, at, aligned);
-                let mut vals = Vec::with_capacity(count as usize);
-                self.raw_load_dwords(c, h, base, None, count, &mut vals);
+                let vals = if is_cbv {
+                    self.cbuffer_dwords(h, addr, count)
+                } else {
+                    let whole = self.s.m.i32(!3);
+                    let aligned = self.s.m.bin(c, Bin::And, addr, whole);
+                    let base = self.s.m.bin(c, Bin::Add, at, aligned);
+                    let mut raw_vals = Vec::with_capacity(count as usize);
+                    self.raw_load_dwords(c, h, base, None, count, &mut raw_vals);
+                    raw_vals
+                };
                 for (k, x) in vals.into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
                 }
@@ -20805,21 +20810,21 @@ impl<'a> Lower<'a> {
                 let x = match constant {
                     Some(base) => {
                         let byte = base + 4 * k;
-                        let (row, is_cbv) = match rows.get(&(byte >> 4)) {
+                        let (row, row_is_cbv) = match rows.get(&(byte >> 4)) {
                             Some(&r) => r,
                             None => {
-                                let r = self.constants_row(h, at, byte >> 4);
+                                let r = self.constants_row(h, at, byte >> 4, is_cbv);
                                 rows.insert(byte >> 4, r);
                                 r
                             }
                         };
                         let x = self.s.m.extract(c, row, (byte >> 2) & 3);
-                        if is_cbv { x } else { self.as_int(x) }
+                        if row_is_cbv { x } else { self.as_int(x) }
                     }
                     None => {
                         let off = self.s.m.i32(4 * k);
                         let a = self.s.m.bin(c, Bin::Add, addr, off);
-                        self.constants_dword(h, at, a)
+                        self.constants_dword(h, at, a, is_cbv)
                     }
                 };
                 self.write(inst, Reg::S(code + k as u8), x, None);
@@ -22069,13 +22074,20 @@ impl<'a> Lower<'a> {
         }
         if props != (11, 0) {
             self.note_slot(src);
-            if super::packed_t252_enabled() && self.through_tables(src, false) {
+            if super::packed_t252_enabled()
+                && !super::direct_sm66_bindless()
+                && self.through_tables(src, false)
+            {
                 let mask = self.s.m.i32(super::shader::TABLE_SLOT_MASK);
                 return self.s.m.bin(self.cur, Bin::And, index, mask);
             }
             return index;
         }
-        if self.through_tables(src, false) { self.in_heap(index).1 } else { index }
+        if self.through_tables(src, false) && !super::direct_sm66_bindless() {
+            self.in_heap(index).1
+        } else {
+            index
+        }
     }
 
     /// Whether the dwords the descriptor load `inst` at `site` writes are
@@ -22233,7 +22245,7 @@ impl<'a> Lower<'a> {
     /// bytes, in the raw view of that memory at view-heap slot
     /// [`super::shader::heap_view_slot`]. Otherwise the dword is the heap
     /// slot of a raw view that begins at the constants.
-    fn table_constants(&mut self, src: &Source, end: Option<u32>) -> Result<Option<(V, V)>, Why> {
+    fn table_constants(&mut self, src: &Source, end: Option<u32>) -> Result<Option<(V, V, bool)>, Why> {
         if !self.through_tables(src, false) {
             return Ok(None);
         }
@@ -22246,6 +22258,7 @@ impl<'a> Lower<'a> {
                     if !end.is_some_and(|end| end <= d.end) {
                         return Err(self.clash(place));
                     }
+                    let is_cbv = super::direct_sm66_bindless() || direct_cbv();
                     let h = if super::direct_sm66_bindless() {
                         use super::target_ir::{
                             PromotedRootCbv, TargetEmitter, dxil_adapter::DxilDirectEmitter,
@@ -22261,7 +22274,7 @@ impl<'a> Lower<'a> {
                     } else {
                         self.s.root_srv_handle(d.root_slot)
                     };
-                    return Ok(Some((h, self.s.m.i32(0))));
+                    return Ok(Some((h, self.s.m.i32(0), is_cbv)));
                 }
                 let key = (self.cur, *load, *first);
                 if let Some(&found) = self.constants.get(&key) {
@@ -22279,13 +22292,21 @@ impl<'a> Lower<'a> {
             }
             Source::Phi { block, args } => {
                 let Some(per_lane) = self.split_join(src) else {
-                    return Ok(Some((self.s.m.undef(self.s.t.handle), self.s.m.i32(0))));
+                    return Ok(Some((
+                        self.s.m.undef(self.s.t.handle),
+                        self.s.m.i32(0),
+                        super::direct_sm66_bindless(),
+                    )));
                 };
                 (self.descriptor_phi(*block, args, false, 8)?, per_lane)
             }
             Source::Select { scc, args } => {
                 let Some(per_lane) = self.split_join(src) else {
-                    return Ok(Some((self.s.m.undef(self.s.t.handle), self.s.m.i32(0))));
+                    return Ok(Some((
+                        self.s.m.undef(self.s.t.handle),
+                        self.s.m.i32(0),
+                        super::direct_sm66_bindless(),
+                    )));
                 };
                 (self.select_index(*scc, args, false)?, per_lane)
             }
@@ -22296,13 +22317,26 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let zero = self.s.m.i32(0);
-        let (in_heap, slot, offset) = self.in_heap(entry);
-        let at = self.s.m.select(c, in_heap, offset, zero);
-        let h = self.s.heap_handle(c, slot, false, per_lane, (11, 0));
+        // `BNT-105` / `NS3-3.3`: when `direct_sm66_bindless()` bypasses `t252`,
+        // `ResourceDescriptorHeap[entry]` holds a `CreateConstantBufferView`
+        // descriptor (never a `CONSTANTS_IN_HEAP` word or `(11, 0)` raw SRV).
+        // Emit CBV handle `(13, 0x1_0000)` + `cbufferLoadLegacy.i32` instead.
+        let (h, at, is_cbv) = if super::direct_sm66_bindless() {
+            (
+                self.s.heap_handle(c, entry, false, per_lane, (13, 0x1_0000)),
+                zero,
+                true,
+            )
+        } else {
+            let (in_heap, slot, offset) = self.in_heap(entry);
+            let at = self.s.m.select(c, in_heap, offset, zero);
+            let h = self.s.heap_handle(c, slot, false, per_lane, (11, 0));
+            (h, at, false)
+        };
         if let Source::Loaded { load, first } = src {
-            self.constants.insert((c, *load, *first), (h, at));
+            self.constants.insert((c, *load, *first), (h, at, is_cbv));
         }
-        Ok(Some((h, at)))
+        Ok(Some((h, at, is_cbv)))
     }
 
     fn direct_at(&self, load: Site, first: u8) -> Option<((u8, u32), super::DirectConstant)> {
@@ -22323,16 +22357,20 @@ impl<'a> Lower<'a> {
 
     /// The 16 bytes of row `row` of the constants at byte `at` of raw
     /// buffer/CBV `h` ([`Self::table_constants`]), returning `(row_struct, is_cbv)`.
-    fn constants_row(&mut self, h: V, at: V, row: u32) -> (V, bool) {
+    fn constants_row(&mut self, h: V, at: V, row: u32, is_cbv: bool) -> (V, bool) {
         let c = self.cur;
-        if self
+        let is_promoted_cbv = self
             .s
             .root_cbvs
             .iter()
-            .any(|&(slot, cbv)| cbv == h && super::shader::is_direct_constant_slot(slot))
-        {
+            .any(|&(slot, cbv)| cbv == h && super::shader::is_direct_constant_slot(slot));
+        if is_cbv || is_promoted_cbv {
             let ri = self.s.m.i32(row);
-            let ri = self.unknown_row(c, ri);
+            let ri = if is_promoted_cbv {
+                self.unknown_row(c, ri)
+            } else {
+                ri
+            };
             return (
                 self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, ri]),
                 true,
@@ -22360,8 +22398,11 @@ impl<'a> Lower<'a> {
 
     /// The dword at the computed byte `a` (taken down to a dword's start,
     /// as a constant buffer's rows are read) of the constants at byte `at`
-    /// of raw buffer `h` ([`Self::table_constants`]).
-    fn constants_dword(&mut self, h: V, at: V, a: V) -> V {
+    /// of raw buffer or CBV `h` ([`Self::table_constants`]).
+    fn constants_dword(&mut self, h: V, at: V, a: V, is_cbv: bool) -> V {
+        if is_cbv {
+            return self.cbuffer_dword(h, a);
+        }
         let c = self.cur;
         let whole = self.s.m.i32(!3);
         let a = self.s.m.bin(c, Bin::And, a, whole);
@@ -22819,7 +22860,9 @@ impl<'a> Lower<'a> {
     /// where the word names them there ([`Self::in_heap`]), as the raw
     /// handle of [`Self::listed`] is then the heap view's.
     fn listed_shift(&mut self, src: &Source, index: V) -> V {
-        if !self.through_tables(src, false) {
+        // Direct SM 6.6 slot indices carry zero packed `t252` bits or bit-31
+        // `BYTES_IN_HEAP` tags; always read the real shift from `t255`/`t253` (`BNT-105`).
+        if !self.through_tables(src, false) || super::direct_sm66_bindless() {
             return self.shift_at(index);
         }
         let c = self.cur;
@@ -29149,15 +29192,16 @@ impl<'a> Lower<'a> {
                 self.note_constants(src, None);
             }
             let h = match placed {
-                Some((h, _)) => h,
+                Some((h, _, _)) => h,
                 None => self.handle(site, src, false, (13, 0x1_0000))?,
             };
             let dwords: Vec<V> = match placed {
-                Some((_, at)) => (0..count)
+                Some((_, _, true)) => self.cbuffer_dwords(h, byte, count),
+                Some((_, at, false)) => (0..count)
                     .map(|k| {
                         let four = self.s.m.i32(4 * k);
                         let a = self.s.m.bin(c, Bin::Add, byte, four);
-                        self.constants_dword(h, at, a)
+                        self.constants_dword(h, at, a, false)
                     })
                     .collect(),
                 // Per lane, dword k lies at `byte + 4k` as for a scalar read: one load per
@@ -34926,7 +34970,7 @@ mod w9d_phase2_tests {
             l.cur = l.s.entry;
             let cbv = l.s.root_cbv_handle(super::super::shader::SLOT_DIRECT_BASE);
             let zero = l.s.m.i32(0);
-            let (row, is_cbv) = l.constants_row(cbv, zero, 2);
+            let (row, is_cbv) = l.constants_row(cbv, zero, 2, true);
             assert!(is_cbv);
             let val = l.s.m.extract(l.cur, row, 0);
             let out_ptr = l.s.m.global("out_cbv", l.s.t.i32, 3);
@@ -36581,7 +36625,133 @@ mod fn2_p4_w3_tests {
             !ir.contains("Int(139)"),
             "direct SM 6.6 Table slot must bypass SLOT_TABLES/IndirectionTable rawBufferLoad (139):\n{ir}"
         );
+        // `BNT-105`: unpromoted `RootType::Table` CBVs under `direct_sm66_bindless`
+        // must annotate as CBV `(13, 0x1_0000)` and emit `cbufferLoadLegacy.i32` (59),
+        // never raw SRV `(11, 0)` + `rawBufferLoad.f32` (139).
+        let cbv_h = l.s.heap_handle(l.cur, slot, false, false, (13, 0x1_0000));
+        let (row, is_cbv) = l.constants_row(cbv_h, l.s.m.i32(0), 3, true);
+        assert!(is_cbv);
+        let _ = l.s.m.extract(l.cur, row, 0);
+        let _ = l.constants_dword(cbv_h, l.s.m.i32(0), l.s.m.i32(16), true);
+        let ir_cbv = l.s.m.print_ir();
+        assert!(
+            ir_cbv.contains("cbufferLoadLegacy.i32"),
+            "direct SM 6.6 heap CBV must emit cbufferLoadLegacy.i32:\n{ir_cbv}"
+        );
+        assert!(
+            ir_cbv.contains("Int(65536)"),
+            "direct SM 6.6 heap CBV must carry CBV resource annotation (13, 0x1_0000):\n{ir_cbv}"
+        );
+        assert!(
+            !ir_cbv.contains("rawBufferLoad.f32"),
+            "direct SM 6.6 heap CBV must never emit rawBufferLoad.f32:\n{ir_cbv}"
+        );
         TEST_HOST_AMD.set(prev_amd);
+        super::super::TEST_DIRECT_SM66_BINDLESS.set(prev_sm66);
+    }
+
+    #[test]
+    fn bnt105_direct_sm66_listed_and_shift_ignore_packed_t252_and_bytes_in_heap() {
+        let code = S_ENDPGM.to_le_bytes().to_vec();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![crate::native::RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [32, 1, 1],
+            }),
+            code,
+        };
+        let p = crate::ir::build(&native.code, false, 8).expect("ir::build");
+        let st = crate::structure::structure(&p).expect("structure");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = crate::io::raise(&p, &native).expect("io::raise");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let shared = Shared::of(&parts);
+        let bad = HashMap::new();
+        let empty = HashSet::new();
+        let direct = Direct::of(&[]);
+        let src = Source::Loaded { load: (0, 0), first: 0 };
+        let addr = crate::resource::Address {
+            param: 0,
+            offset: 0,
+            dynamic: None,
+        };
+        // Direct SM 6.6 ON: `listed` passes raw heap slot straight through (no
+        // `BYTES_IN_HEAP` bit-31 `SLT`, no `TABLE_SLOT_MASK`) and `listed_shift`
+        // emits `shift_at(idx)` (`rawBufferLoad.i32`) instead of `(idx >> 26) & 12`.
+        let prev_sm66 = super::super::TEST_DIRECT_SM66_BINDLESS.replace(Some(true));
+        let mut l = Lower::new(
+            &parts,
+            &shared,
+            &shared.ieee,
+            &bad,
+            &empty,
+            &empty,
+            &empty,
+            &direct,
+        );
+        l.cur = l.s.entry;
+        l.scalar.insert((0, 0), addr);
+        assert!(l.through_tables(&src, false));
+        let idx = l.s.m.i32(42);
+        assert_eq!(l.listed(&src, idx, false, (11, 0)), idx);
+        let sh = l.listed_shift(&src, idx);
+        assert_ne!(sh, idx);
+        let ir = l.s.m.print_ir();
+        assert!(
+            ir.contains("rawBufferLoad.i32"),
+            "direct SM 6.6 listed_shift must read shift_at (rawBufferLoad.i32):\n{ir}"
+        );
+        assert!(
+            !ir.contains("Int(26)") && !ir.contains("SLT"),
+            "direct SM 6.6 listed/listed_shift must ignore packed_t252 bits 28..29 and BYTES_IN_HEAP bit 31:\n{ir}"
+        );
+        // Non-SM6.6 `listed` keeps `in_heap` bit-31 `SLT` and `constants_row(..., false)` stays raw SRV.
+        super::super::TEST_DIRECT_SM66_BINDLESS.set(Some(false));
+        let mut l_off = Lower::new(
+            &parts,
+            &shared,
+            &shared.ieee,
+            &bad,
+            &empty,
+            &empty,
+            &empty,
+            &direct,
+        );
+        l_off.cur = l_off.s.entry;
+        l_off.scalar.insert((0, 0), addr);
+        let idx_off = l_off.s.m.i32(42);
+        assert_ne!(l_off.listed(&src, idx_off, false, (11, 0)), idx_off);
+        let ir_off = l_off.s.m.print_ir();
+        assert!(
+            ir_off.contains("Slt") || ir_off.contains("SLT"),
+            "legacy non-SM6.6 listed must keep BYTES_IN_HEAP in_heap compare:\n{ir_off}"
+        );
+        let raw_h = l_off.s.heap_handle(l_off.cur, idx_off, false, false, (11, 0));
+        let (_, row_is_cbv) = l_off.constants_row(raw_h, l_off.s.m.i32(0), 1, false);
+        assert!(!row_is_cbv);
         super::super::TEST_DIRECT_SM66_BINDLESS.set(prev_sm66);
     }
 

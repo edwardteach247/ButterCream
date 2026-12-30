@@ -39,15 +39,40 @@ pub fn verify_flush_enabled() -> bool {
     matches!(boot_flush_mode(), FlushMode::Verify)
 }
 
-/// Returns `true` when native `grcContext::Flush` actually consumes persistent
-/// SM 6.6 bindless slots (`direct_sm66_native_enabled()`) or `LARP_VERIFY_FLUSH=1`.
-/// When `false` (default, or capped-heap `LARP_DIRECT_SM66_BINDLESS=1` where
-/// `IndirectionTable` still owns shader descriptor lookup), `descriptor/host.rs`
-/// skips per-descriptor-write `ShardedPersistentBindlessTable` and `BorrowTracker`
-/// lock/hash churn inside `HostHeap::make_from_with`.
+/// Pure policy for whether `ShardedPersistentBindlessTable` / `BorrowTracker`
+/// tracking and persistent-slot mirroring (`S-08`) must stay active.
+#[inline(always)]
+const fn eval_persistent_bindless_tracking(
+    direct_native: bool,
+    verify_flush: bool,
+    shader_direct_sm66: bool,
+) -> bool {
+    direct_native || verify_flush || shader_direct_sm66
+}
+
+/// Returns `true` when native `grcContext::Flush` consumes persistent SM 6.6
+/// bindless slots (`direct_sm66_native_enabled()`), `LARP_VERIFY_FLUSH=1` is
+/// active, or direct SM 6.6 shader emission is armed (`S-08` MUST NOT call
+/// `host.let_go()` on persistent slots read directly by SM 6.6 shaders).
+/// When `false` (default, or capped-heap `LARP_DIRECT_SM66_BINDLESS=1` clamped
+/// OFF by `probe_view_limit()`), `descriptor/host.rs` skips per-descriptor-write
+/// `ShardedPersistentBindlessTable` and `BorrowTracker` lock/hash churn.
 #[inline(always)]
 pub fn persistent_bindless_tracking_active() -> bool {
-    direct_sm66_native_enabled() || verify_flush_enabled()
+    eval_persistent_bindless_tracking(
+        direct_sm66_native_enabled(),
+        verify_flush_enabled(),
+        larp_shader::emit::direct_sm66_bindless(),
+    )
+}
+
+/// Returns `true` when `By::Write` buffer descriptors must materialize eagerly
+/// instead of deferring to `By::Draw` (`table_lists`) so direct SM 6.6 shaders
+/// never observe `neutral_for` null slots on `SkipDirect` (`BNT-105`).
+/// Excludes `LARP_VERIFY_FLUSH=1` so shadow verification stays non-intrusive.
+#[inline(always)]
+pub fn eager_sm66_write_mirror() -> bool {
+    direct_sm66_native_enabled() || larp_shader::emit::direct_sm66_bindless()
 }
 
 /// Returns whether `LARP_NATIVE_GRC_FLUSH` is active on the live GPU
@@ -153,6 +178,18 @@ const fn eval_native_bypass_active(
     direct_sm66_native && !indirection_enabled && native_draws > 0
 }
 
+/// Finalizes the resolved gate byte against effective runtime
+/// `indirection_table_enabled()` once `sm66_known` and `capped_heap` are resolved,
+/// ensuring `NATIVE_GATE_ON` can NEVER latch when `IndirectionTable` remains ON.
+#[inline(always)]
+const fn finalize_direct_sm66_native_gate(gate: u8, indirection_effective: bool) -> u8 {
+    if gate == NATIVE_GATE_ON && indirection_effective {
+        NATIVE_GATE_OFF
+    } else {
+        gate
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn direct_sm66_native_enabled_slow() -> bool {
@@ -176,6 +213,7 @@ fn direct_sm66_native_enabled_slow() -> bool {
     );
     if next != NATIVE_GATE_UNINIT {
         let indirection_on = crate::descriptor::indirection::indirection_table_enabled();
+        let next = finalize_direct_sm66_native_gate(next, indirection_on);
         static LOG_ONCE: std::sync::Once = std::sync::Once::new();
         LOG_ONCE.call_once(|| {
             tracing::info!(
@@ -197,8 +235,9 @@ fn direct_sm66_native_enabled_slow() -> bool {
         // `TEST_DIRECT_SM66_BINDLESS` is a per-thread override.
         #[cfg(not(test))]
         DIRECT_SM66_NATIVE_GATE.store(next, Ordering::Relaxed);
+        return next == NATIVE_GATE_ON;
     }
-    next == NATIVE_GATE_ON
+    false
 }
 
 /// Boot-time env-only check (safe BEFORE `D3D12CreateDevice`) for whether all
@@ -3260,6 +3299,18 @@ mod tests {
             eval_direct_sm66_native_gate_for_heap(true, true, true, true, false, None, Some(true)),
             NATIVE_GATE_UNINIT
         );
+        // `finalize_direct_sm66_native_gate` forbids latching `NATIVE_GATE_ON`
+        // if effective runtime `indirection_table_enabled()` remained `true`.
+        assert_eq!(finalize_direct_sm66_native_gate(NATIVE_GATE_ON, true), NATIVE_GATE_OFF);
+        assert_eq!(finalize_direct_sm66_native_gate(NATIVE_GATE_ON, false), NATIVE_GATE_ON);
+        assert_eq!(finalize_direct_sm66_native_gate(NATIVE_GATE_OFF, false), NATIVE_GATE_OFF);
+        assert_eq!(finalize_direct_sm66_native_gate(NATIVE_GATE_UNINIT, true), NATIVE_GATE_UNINIT);
+        // `S-08` persistent mirror tracking stays OFF only when native, verify,
+        // and shader-side SM 6.6 emission are all OFF (default & clamped capped heap).
+        assert!(!eval_persistent_bindless_tracking(false, false, false));
+        assert!(eval_persistent_bindless_tracking(true, false, false));
+        assert!(eval_persistent_bindless_tracking(false, true, false));
+        assert!(eval_persistent_bindless_tracking(false, false, true));
 
         // Verify live default-env entry points do 0 manifest lookups and 0 hash churn.
         let mut fake_ctx = vec![0u8; 0x48000];
