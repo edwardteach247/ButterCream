@@ -1732,11 +1732,17 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
         larp_gpu::dlssnr::toggle_live();
     }
 
-    // F12 file screenshot (.png + HDR .jxr); skip Ctrl+F12 (reserved for bug_bundle)
+    // F12 captures a privacy-scrubbed diagnostic bug bundle (burst PNGs + player/camera/weather + 5 min logs).
+    // Shift+F12 retains bare screenshot (.png + HDR .jxr); Ctrl+F12 remains an alias in settings::menu.
     let ctrl = has(CTRL) || has(LCTRL) || has(RCTRL);
-    let f12 = has(F12) && !ctrl;
+    let alt = has(0x12) || has(0xA4) || has(0xA5);
+    let f12 = has(F12) && !ctrl && !alt;
     if F12_HELD.swap(f12, Ordering::Relaxed) != f12 && f12 {
-        larp_gpu::screenshot::ask();
+        if shift {
+            larp_gpu::screenshot::ask();
+        } else {
+            crate::settings::request_bug_bundle_hotkey();
+        }
     }
 
     // Shift+2 clipboard screenshot (CF_DIB)

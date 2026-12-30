@@ -1,14 +1,17 @@
-//! Diagnostic bug bundle (`Ctrl+F12` or F10 Quick button; refused in bench runs;
-//! `57-larp-more-better`, `W9E+-1`): captures the next presented frame as a PNG
-//! (capped at 1920 px wide, tone-mapped for HDR10/scRGB via [`crate::capture`]),
-//! tails of active logs, settings/configs, newest committed save (privacy-gated),
-//! and spawn-spot files, scrubs user/host PII, and writes an atomic ZIP archive
-//! (`<= 16 MiB`) to `bug-reports/bug-repro-<UTC>.zip` on a dedicated worker thread.
+//! Diagnostic bug bundle (`F12`, `Ctrl+F12` alias, or F10 Quick button; refused in bench runs;
+//! `57-larp-more-better`, `W9E+-1`): captures a short consecutive frame burst (`f00..fN`,
+//! default 4 frames; `screenshot.png` capped at 1920 px wide + uniform compact `burst/fNN.png`,
+//! tone-mapped for HDR10/scRGB via [`crate::capture`] with dedicated `ID3D12Fence` waits),
+//! player/camera/clock/weather/perf metadata (`metadata.json` + ready-to-paste `visual.txt` row),
+//! always-on last-5-min log & 1 Hz perf rings, tails of active log files, settings/configs,
+//! newest committed save (privacy-gated), and spawn-spot files, scrubs user/host PII, and writes
+//! a non-overwriting atomic ZIP archive (`<= 24 MiB`) to `bug-reports/bug-repro-<UTC>[-N].zip`
+//! on a dedicated worker thread.
 //!
 //! Present only records a readback copy when [`ARM.wants()`] is non-zero and
-//! hands the readback buffer to [`take_frame`]. If no frame arrives within
-//! `60` presents or [`WATCHDOG`] (`5 s`), `screenshot_unavailable.txt` is stored
-//! in place of `screenshot.png`.
+//! hands the readback buffer + graphics-queue fence to [`take_frame`]. If no frame
+//! arrives within `60` presents or [`WATCHDOG`] (`5 s`), `screenshot_unavailable.txt`
+//! is stored in place of `screenshot.png`.
 
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -21,25 +24,36 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ID3D12Resource};
+use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_FENCE_FLAG_NONE, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ID3D12Fence, ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 /// Default cooldown between consecutive bug bundles (seconds).
-pub const COOLDOWN_S: f64 = 30.0;
+pub const COOLDOWN_S: f64 = 3.0;
 /// Default output directory name beside the install root.
 pub const FOLDER: &str = "bug-reports";
-/// Maximum wall time to wait for a presented frame before saving without it.
+/// Maximum wall time to wait for the first presented frame before saving without it.
 pub const WATCHDOG: Duration = Duration::from_secs(5);
 
-const MAX_ZIP: usize = 16 << 20;
+const MAX_ZIP: usize = 24 << 20;
 const SUMMARY_ROOM: usize = 256 << 10;
 const MARKER_ROOM: usize = 4 << 10;
 const MAX_LOG: u64 = 2 << 20;
+const RECENT_LOG_AGE: Duration = Duration::from_secs(300);
+const RECENT_LOG_MAX: usize = 1 << 20;
 const MAX_CONFIG: u64 = 1 << 20;
 const MAX_SAVE: u64 = 8 << 20;
 const COMPANION: u64 = 128 << 10;
 const MAX_SPAWN: u64 = 512 << 10;
 const SHOT_WIDTH: u32 = 1920;
+const BURST_WIDTH: u32 = 1000;
+const BURST_FRAMES_DEFAULT: u32 = 4;
+const BURST_FRAMES_MAX: u32 = 8;
+const BURST_INTER_FRAME_WAIT: Duration = Duration::from_millis(750);
+const FENCE_WAIT: Duration = Duration::from_secs(3);
 const PRESENTS: u32 = 60;
 const LATE_FRAME: Duration = Duration::from_secs(1);
 const SAVE_USER: &str = "0009000000000001";
@@ -187,15 +201,30 @@ pub fn take_notice() -> Option<BundleNotice> {
 
 #[cold]
 #[inline(never)]
+fn burst_target_from_env() -> u32 {
+    std::env::var("LARP_BUG_BUNDLE_BURST")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(BURST_FRAMES_DEFAULT, |n| n.clamp(1, BURST_FRAMES_MAX))
+}
+
+#[cold]
+#[inline(never)]
 fn start() -> bool {
     BUSY.store(true, Release);
     *lock(&NOTICE) = None;
-    let (tx, rx) = sync_channel(1);
-    let request = ARM.arm(tx);
+    let burst_target = burst_target_from_env();
+    // Capture live world/camera/weather/perf state immediately on trigger so coords match the player's press.
+    let when = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let snap = capture_snapshot(when, burst_target);
+    let (tx, rx) = sync_channel(BURST_FRAMES_MAX as usize + 1);
+    let request = ARM.arm(tx, burst_target);
     let spawned = std::thread::Builder::new()
         .name("larp-bug-bundle".into())
         .spawn(move || {
-            let notice = make(request, &rx);
+            let notice = make(request, burst_target, snap, &rx);
             *lock(&NOTICE) = Some(notice);
             BUSY.store(false, Release);
         });
@@ -205,22 +234,37 @@ fn start() -> bool {
         tracing::warn!(error = %e, "bug bundle: not taken; no thread for it");
         return false;
     }
-    tracing::info!("bug bundle: capturing");
+    tracing::info!(burst_target, "bug bundle: capturing");
     true
 }
 
-/// Hands a frame read back at present for `request` to the waiting bundle thread.
+/// Signals a dedicated fence behind the submitted readback copy and hands the
+/// frame to the waiting bundle thread so CPU `Map` never races GPU writes.
 #[cold]
 #[inline(never)]
 #[allow(dead_code)]
 pub(crate) fn take_frame(
+    host: &crate::host::Host,
     request: u64,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
+    // SAFETY: plain D3D12 fence creation on the host device.
+    let fence = match unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) } {
+        Ok(f) => f,
+        Err(e) => {
+            ARM.deliver_missing(request, format!("no readback fence ({e})"));
+            return;
+        }
+    };
+    if let Err(e) = host.signal_graphics(&fence, 1) {
+        ARM.deliver_missing(request, format!("readback fence signal failed ({e})"));
+        return;
+    }
     ARM.deliver(request, footprint.Footprint.Format, || Shot::Frame {
         buffer: buffer.clone(),
         footprint: *footprint,
+        fence,
     });
 }
 
@@ -228,14 +272,16 @@ enum Shot {
     Frame {
         buffer: ID3D12Resource,
         footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        fence: ID3D12Fence,
     },
     Missing(String),
 }
 
-/// Lock-free hot-path flag checked on present to trigger a single frame readback.
+/// Lock-free hot-path flag checked on present to trigger a multi-frame readback burst.
 pub(crate) struct Arm {
     pub(crate) armed: AtomicBool,
     waited: AtomicU32,
+    remaining: AtomicU32,
     requests: AtomicU64,
     shot: Mutex<Option<(u64, SyncSender<Shot>)>>,
 }
@@ -245,6 +291,7 @@ impl Arm {
         Self {
             armed: AtomicBool::new(false),
             waited: AtomicU32::new(0),
+            remaining: AtomicU32::new(0),
             requests: AtomicU64::new(0),
             shot: Mutex::new(None),
         }
@@ -252,11 +299,13 @@ impl Arm {
 
     #[cold]
     #[inline(never)]
-    fn arm(&self, tx: SyncSender<Shot>) -> u64 {
+    fn arm(&self, tx: SyncSender<Shot>, burst_frames: u32) -> u64 {
+        let count = burst_frames.clamp(1, BURST_FRAMES_MAX);
         let request = self.requests.fetch_add(1, Relaxed) + 1;
         let mut shot = lock(&self.shot);
         *shot = Some((request, tx));
         self.waited.store(0, Relaxed);
+        self.remaining.store(count, Relaxed);
         self.armed.store(true, Release);
         request
     }
@@ -266,6 +315,7 @@ impl Arm {
     fn disarm(&self) {
         let mut shot = lock(&self.shot);
         self.armed.store(false, Release);
+        self.remaining.store(0, Relaxed);
         shot.take();
     }
 
@@ -283,12 +333,20 @@ impl Arm {
     #[inline(never)]
     fn deliver(&self, request: u64, format: DXGI_FORMAT, frame: impl FnOnce() -> Shot) {
         if crate::capture::can_read_format(format) {
-            self.hand(request, frame);
+            self.hand(request, frame, false);
         } else {
-            self.hand(request, || {
-                Shot::Missing(format!("the frame's format ({}) is not one read", format.0))
-            });
+            self.hand(
+                request,
+                || Shot::Missing(format!("the frame's format ({}) is not one read", format.0)),
+                true,
+            );
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn deliver_missing(&self, request: u64, why: String) {
+        self.hand(request, || Shot::Missing(why), true);
     }
 
     #[cold]
@@ -311,37 +369,180 @@ impl Arm {
 
     #[cold]
     #[inline(never)]
-    fn hand(&self, request: u64, shot: impl FnOnce() -> Shot) {
+    fn hand(&self, request: u64, shot: impl FnOnce() -> Shot, finish_now: bool) {
         let mut armed = lock(&self.shot);
         if armed.as_ref().is_none_or(|(r, _)| *r != request) {
             return;
         }
-        self.armed.store(false, Release);
-        if let Some((_, tx)) = armed.take() {
+        let rem = self.remaining.load(Relaxed);
+        let last = finish_now || rem <= 1;
+        if last {
+            self.armed.store(false, Release);
+            self.remaining.store(0, Relaxed);
+            if let Some((_, tx)) = armed.take() {
+                drop(armed);
+                let _ = tx.try_send(shot());
+            }
+        } else {
+            self.remaining.store(rem - 1, Relaxed);
+            let tx = armed.as_ref().map(|(_, tx)| tx.clone());
             drop(armed);
-            let _ = tx.try_send(shot());
+            if let Some(tx) = tx {
+                let _ = tx.try_send(shot());
+            }
         }
     }
 
     #[cold]
     #[inline(never)]
     fn give_up(&self, request: u64, why: String) {
-        self.hand(request, || Shot::Missing(why));
+        self.hand(request, || Shot::Missing(why), true);
     }
+}
+
+struct BundleSnapshot {
+    when: u64,
+    burst_requested: u32,
+    commit: &'static str,
+    gpu: Option<String>,
+    output: Option<(u32, u32)>,
+    hdr: bool,
+    world: Option<crate::overlay::perf::WorldTelemetry>,
+    camera: Option<crate::overlay::perf::CameraPose>,
+    weather: Option<crate::overlay::perf::WeatherTelemetry>,
+    perf: crate::overlay::perf::ShotPerfStats,
+    settings_lines: Vec<String>,
+    visual_tour_line: Option<String>,
 }
 
 #[cold]
 #[inline(never)]
-fn wait_for_shot(arm: &Arm, request: u64, rx: &Receiver<Shot>, patience: Duration) -> Shot {
-    if let Ok(shot) = rx.recv_timeout(patience) {
-        return shot;
+fn capture_snapshot(when: u64, burst_requested: u32) -> BundleSnapshot {
+    let world = crate::overlay::perf::world_telemetry();
+    let camera = crate::overlay::perf::camera_pose();
+    let weather = crate::overlay::perf::weather_telemetry();
+    let perf = crate::overlay::perf::shot_perf_stats();
+    let output = larp_core::NATIVE_OUTPUT
+        .get()
+        .copied()
+        .or_else(|| (perf.output.0 > 0 && perf.output.1 > 0).then_some(perf.output));
+    let hdr = crate::hdr::hdr_active();
+    let visual_tour_line = build_visual_tour_line(when, world, camera, weather);
+    let settings_lines = SUMMARY_LINES.get().map_or_else(Vec::new, |p| p());
+    BundleSnapshot {
+        when,
+        burst_requested,
+        commit: COMMIT.get().copied().unwrap_or("unknown"),
+        gpu: lock(&GPU).clone(),
+        output,
+        hdr,
+        world,
+        camera,
+        weather,
+        perf,
+        settings_lines,
+        visual_tour_line,
     }
-    arm.give_up(
-        request,
-        format!("no frame was presented in {} s", patience.as_secs()),
+}
+
+fn build_visual_tour_line(
+    when: u64,
+    world: Option<crate::overlay::perf::WorldTelemetry>,
+    camera: Option<crate::overlay::perf::CameraPose>,
+    weather: Option<crate::overlay::perf::WeatherTelemetry>,
+) -> Option<String> {
+    let pos = camera
+        .map(|c| [c.x, c.y, c.z])
+        .or_else(|| world.map(|w| [w.x, w.y, w.z]))?;
+    let heading = camera
+        .map(|c| c.yaw_deg)
+        .or_else(|| world.map(|w| w.heading_deg))
+        .unwrap_or(0.0);
+    let pitch = camera.map_or(0.0, |c| c.pitch_deg);
+    let fov = camera.map_or(58.0, |c| c.fov_deg.clamp(25.0, 120.0));
+    let (hour, minute) = world.map_or((12, 0), |w| (w.hour, w.minute));
+    let weather_hash = weather.and_then(|w| w.weather_hash).unwrap_or(0x36A8_3D84);
+    let rain = weather.and_then(|w| w.rain).unwrap_or(0.0).clamp(0.0, 1.0);
+    let (y, mo, d, h, mi, s) = utc(when);
+    let id = format!("f12_{y:04}{mo:02}{d:02}_{h:02}{mi:02}{s:02}");
+    let mut line = format!(
+        "{id} | {:.3},{:.3},{:.3} | {:.1} | {hour:02}:{minute:02} | 0x{weather_hash:08X} | {rain:.2} | 1 | 0.0 | 0.0 | 4 | 4 | 6 | 0 | {fov:.1} | 0.0 | static",
+        pos[0], pos[1], pos[2], heading.rem_euclid(360.0)
     );
-    rx.recv_timeout(LATE_FRAME)
-        .unwrap_or_else(|_| Shot::Missing("no frame was presented".into()))
+    if pitch.abs() >= 0.05 {
+        line.push_str(&format!(" | pitch:{pitch:.1}"));
+    }
+    line.push_str(" | exact_z | hide_player");
+    Some(line)
+}
+
+#[cold]
+#[inline(never)]
+fn wait_for_shots(
+    arm: &Arm,
+    request: u64,
+    rx: &Receiver<Shot>,
+    target: u32,
+    first_patience: Duration,
+) -> Vec<Shot> {
+    let mut out = Vec::with_capacity(target as usize);
+    let first = match rx.recv_timeout(first_patience) {
+        Ok(shot) => shot,
+        Err(_) => {
+            arm.give_up(
+                request,
+                format!("no frame was presented in {} s", first_patience.as_secs()),
+            );
+            rx.recv_timeout(LATE_FRAME)
+                .unwrap_or_else(|_| Shot::Missing("no frame was presented".into()))
+        }
+    };
+    let failed_first = matches!(first, Shot::Missing(_));
+    out.push(first);
+    if failed_first {
+        return out;
+    }
+    while (out.len() as u32) < target {
+        match rx.recv_timeout(BURST_INTER_FRAME_WAIT) {
+            Ok(shot) => {
+                let stop = matches!(shot, Shot::Missing(_));
+                if !stop {
+                    out.push(shot);
+                } else {
+                    break;
+                }
+            }
+            Err(_) => {
+                arm.disarm();
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn wait_fence(fence: &ID3D12Fence, value: u64, timeout: Duration) -> Result<(), String> {
+    // SAFETY: plain Win32 event + D3D12 fence wait; handle always closed before return.
+    unsafe {
+        if fence.GetCompletedValue() >= value {
+            return Ok(());
+        }
+        let event = CreateEventW(None, false, false, None)
+            .map_err(|e| format!("could not create fence event ({e})"))?;
+        let res = fence.SetEventOnCompletion(value, event);
+        if let Err(e) = res {
+            let _ = CloseHandle(event);
+            return Err(format!("could not wait on readback fence ({e})"));
+        }
+        let ms = timeout.as_millis().min(u128::from(u32::MAX)) as u32;
+        let rc = WaitForSingleObject(event, ms);
+        let _ = CloseHandle(event);
+        if rc == WAIT_OBJECT_0 {
+            Ok(())
+        } else {
+            Err(format!("readback fence wait timed out ({rc:?})"))
+        }
+    }
 }
 
 struct Picture {
@@ -350,24 +551,57 @@ struct Picture {
     png: Vec<u8>,
 }
 
-#[cold]
-#[inline(never)]
-fn picture(shot: Shot) -> Result<Picture, String> {
-    let Shot::Frame { buffer, footprint } = shot else {
-        let Shot::Missing(why) = shot else { unreachable!() };
-        return Err(why);
-    };
-    let (size, from, png) = crate::capture::encode_readback_png(&buffer, &footprint, SHOT_WIDTH)?;
-    Ok(Picture { size, from, png })
+struct CapturedFrames {
+    hero: Result<Picture, String>,
+    burst: Vec<Picture>,
 }
 
 #[cold]
 #[inline(never)]
-fn make(request: u64, rx: &Receiver<Shot>) -> BundleNotice {
-    let shot = picture(wait_for_shot(&ARM, request, rx, WATCHDOG));
-    let when = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+fn encode_shots(shots: Vec<Shot>) -> CapturedFrames {
+    let mut hero: Result<Picture, String> = Err("no frame was presented".into());
+    let mut burst = Vec::with_capacity(shots.len());
+    for (idx, shot) in shots.into_iter().enumerate() {
+        let Shot::Frame { buffer, footprint, fence } = shot else {
+            if idx == 0 {
+                let Shot::Missing(why) = shot else { unreachable!() };
+                hero = Err(why);
+            }
+            continue;
+        };
+        if let Err(why) = wait_fence(&fence, 1, FENCE_WAIT) {
+            tracing::warn!(frame = idx, error = %why, "bug bundle: skipping frame; readback fence incomplete");
+            // Never drop a readback buffer whose GPU copy may still be in flight.
+            std::mem::forget(buffer);
+            if idx == 0 {
+                hero = Err(why);
+            }
+            break;
+        }
+        if idx == 0 {
+            hero = crate::capture::encode_readback_png(&buffer, &footprint, SHOT_WIDTH)
+                .map(|(size, from, png)| Picture { size, from, png });
+        }
+        if let Ok((size, from, png)) =
+            crate::capture::encode_readback_png(&buffer, &footprint, BURST_WIDTH)
+        {
+            burst.push(Picture { size, from, png });
+        }
+    }
+    CapturedFrames { hero, burst }
+}
+
+#[cold]
+#[inline(never)]
+fn make(
+    request: u64,
+    burst_target: u32,
+    snap: BundleSnapshot,
+    rx: &Receiver<Shot>,
+) -> BundleNotice {
+    let shots = wait_for_shots(&ARM, request, rx, burst_target, WATCHDOG);
+    let frames = encode_shots(shots);
+    let when = snap.when;
     let env_get = |k: &str| std::env::var(k).ok();
     let scrub = Scrub::from_env(&env_get);
     let places = Places::find(&env_get, &on_disk);
@@ -379,15 +613,32 @@ fn make(request: u64, rx: &Receiver<Shot>) -> BundleNotice {
         })
         .collect();
     vars.sort();
-    let bytes = build_zip(when, &shot, &vars, &places, &scrub, &on_disk);
-    let with_screenshot = shot.is_ok();
+    let recent_log = larp_core::logging::recent_logs(RECENT_LOG_AGE, RECENT_LOG_MAX);
+    let perf_csv = crate::overlay::perf::recent_perf_csv();
+    let bytes = build_zip(
+        when,
+        &snap,
+        &frames,
+        &recent_log,
+        &perf_csv,
+        &vars,
+        &places,
+        &scrub,
+        &on_disk,
+    );
+    let with_screenshot = frames.hero.is_ok();
     match write_atomic(&places.out, when, &bytes, &on_disk) {
         Ok(path) => {
             let file = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
-            tracing::info!(path = %path.display(), bytes = bytes.len(), "bug bundle: saved");
+            tracing::info!(
+                path = %path.display(),
+                bytes = bytes.len(),
+                burst = frames.burst.len(),
+                "bug bundle: saved"
+            );
             BundleNotice::Saved {
                 file,
                 default_dir: places.default_out,
@@ -401,18 +652,145 @@ fn make(request: u64, rx: &Receiver<Shot>) -> BundleNotice {
     }
 }
 
+fn json_esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn fmt_opt_f32(v: Option<f32>, prec: usize) -> String {
+    v.filter(|x| x.is_finite())
+        .map_or_else(|| "null".into(), |x| format!("{x:.prec$}"))
+}
+
+fn fmt_opt_u64(v: Option<u64>) -> String {
+    v.map_or_else(|| "null".into(), |x| x.to_string())
+}
+
+#[cold]
+#[inline(never)]
+fn metadata_json(
+    snap: &BundleSnapshot,
+    frames: &CapturedFrames,
+    vars: &[(String, String)],
+    scrub: &Scrub,
+) -> String {
+    let (y, mo, d, h, mi, se) = utc(snap.when);
+    let utc_iso = format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{se:02}Z");
+    let player_json = snap.world.map_or_else(
+        || "null".into(),
+        |w| {
+            format!(
+                "{{\"x\":{:.3},\"y\":{:.3},\"z\":{:.3},\"heading_deg\":{:.2}}}",
+                w.x, w.y, w.z, w.heading_deg
+            )
+        },
+    );
+    let camera_json = snap.camera.map_or_else(
+        || "null".into(),
+        |c| {
+            format!(
+                "{{\"x\":{:.3},\"y\":{:.3},\"z\":{:.3},\"yaw_deg\":{:.2},\"pitch_deg\":{:.2},\"roll_deg\":{:.2},\"fov_deg\":{:.2}}}",
+                c.x, c.y, c.z, c.yaw_deg, c.pitch_deg, c.roll_deg, c.fov_deg
+            )
+        },
+    );
+    let clock_json = snap
+        .world
+        .map_or_else(|| "null".into(), |w| format!("\"{:02}:{:02}\"", w.hour, w.minute));
+    let weather_json = snap.weather.map_or_else(
+        || "null".into(),
+        |w| {
+            let hx = |o: Option<u32>| {
+                o.map_or_else(|| "null".into(), |x| format!("\"0x{x:08X}\""))
+            };
+            let opt_u32 = |o: Option<u32>| o.map_or_else(|| "null".into(), |x| x.to_string());
+            let opt_i32 = |o: Option<i32>| o.map_or_else(|| "null".into(), |x| x.to_string());
+            format!(
+                "{{\"hash_hex\":{},\"next_hash_hex\":{},\"interp\":{},\"rain\":{},\"cycle_idx\":{},\"season_idx\":{},\"forced_type_idx\":{},\"override_type_idx\":{}}}",
+                hx(w.weather_hash),
+                hx(w.next_weather_hash),
+                fmt_opt_f32(w.interp, 3),
+                fmt_opt_f32(w.rain, 3),
+                opt_u32(w.cycle_idx),
+                opt_u32(w.season_idx),
+                opt_i32(w.forced_type_idx),
+                opt_i32(w.override_type_idx),
+            )
+        },
+    );
+    let vram_used_mb = snap.perf.vram.map(|v| v[0][1] >> 20);
+    let vram_budget_mb = snap.perf.vram.map(|v| v[0][0] >> 20);
+    let shared_used_mb = snap.perf.vram.map(|v| v[1][1] >> 20);
+    let shared_budget_mb = snap.perf.vram.map(|v| v[1][0] >> 20);
+    let out_w = snap.output.map_or(0, |o| o.0);
+    let out_h = snap.output.map_or(0, |o| o.1);
+    let mut env_pairs = String::new();
+    for (i, (k, v)) in vars.iter().enumerate() {
+        if i > 0 {
+            env_pairs.push(',');
+        }
+        env_pairs.push_str(&format!("\"{}\":\"{}\"", json_esc(k), json_esc(v)));
+    }
+    let mut settings_arr = String::new();
+    for (i, l) in snap.settings_lines.iter().enumerate() {
+        if i > 0 {
+            settings_arr.push(',');
+        }
+        settings_arr.push_str(&format!("\"{}\"", json_esc(l)));
+    }
+    let tour_json = snap
+        .visual_tour_line
+        .as_deref()
+        .map_or_else(|| "null".into(), |t| format!("\"{}\"", json_esc(t)));
+    let gpu = snap.gpu.as_deref().unwrap_or("unknown");
+    let raw = format!(
+        "{{\n  \"schema\": \"buttercream.bug_bundle.v1\",\n  \"saved_utc\": \"{utc_iso}\",\n  \"unix_s\": {},\n  \"build_id\": \"{}\",\n  \"crate_version\": \"{}\",\n  \"gpu\": \"{}\",\n  \"output_w\": {out_w},\n  \"output_h\": {out_h},\n  \"hdr\": {},\n  \"burst_requested\": {},\n  \"burst_saved\": {},\n  \"has_screenshot\": {},\n  \"player\": {player_json},\n  \"camera\": {camera_json},\n  \"game_clock\": {clock_json},\n  \"weather\": {weather_json},\n  \"perf\": {{\"fps\":{},\"frame_ms\":{},\"low1_fps\":{},\"gpu_busy_pct\":{},\"vram_used_mb\":{},\"vram_budget_mb\":{},\"shared_used_mb\":{},\"shared_budget_mb\":{}}},\n  \"visual_tour_line\": {tour_json},\n  \"active_settings\": [{settings_arr}],\n  \"env\": {{{env_pairs}}}\n}}\n",
+        snap.when,
+        json_esc(snap.commit),
+        json_esc(env!("CARGO_PKG_VERSION")),
+        json_esc(gpu),
+        if snap.hdr { "true" } else { "false" },
+        snap.burst_requested,
+        frames.burst.len(),
+        if frames.hero.is_ok() { "true" } else { "false" },
+        fmt_opt_f32(snap.perf.fps, 2),
+        fmt_opt_f32(snap.perf.frame_ms, 2),
+        fmt_opt_f32(snap.perf.low1_fps, 2),
+        fmt_opt_f32(snap.perf.gpu_busy_pct, 1),
+        fmt_opt_u64(vram_used_mb),
+        fmt_opt_u64(vram_budget_mb),
+        fmt_opt_u64(shared_used_mb),
+        fmt_opt_u64(shared_budget_mb),
+    );
+    scrub.text(&raw)
+}
+
 #[cold]
 #[inline(never)]
 fn build_zip(
     when: u64,
-    shot: &Result<Picture, String>,
+    snap: &BundleSnapshot,
+    frames: &CapturedFrames,
+    recent_log: &[u8],
+    perf_csv: &str,
     vars: &[(String, String)],
     places: &Places,
     scrub: &Scrub,
     look: &Look,
 ) -> Vec<u8> {
     let mut zip = Zip::new(MAX_ZIP - SUMMARY_ROOM - MARKER_ROOM);
-    match shot {
+    match &frames.hero {
         Ok(p) => {
             zip.add("screenshot.png", &p.png);
         }
@@ -424,9 +802,22 @@ fn build_zip(
             zip.note(format!("screenshot: unavailable ({why})"));
         }
     }
+    let meta = metadata_json(snap, frames, vars, scrub);
+    zip.add("metadata.json", meta.as_bytes());
+    if !perf_csv.is_empty() {
+        zip.add("telemetry/perf-5m.csv", perf_csv.as_bytes());
+    }
+    if !recent_log.is_empty() {
+        let cleaned = scrub.text(&String::from_utf8_lossy(recent_log));
+        zip.add("logs/recent-5m.log", cleaned.as_bytes());
+    }
     collect_files(&mut zip, places, scrub, look);
+    // Add compact burst frames last so critical metadata, logs, and hero PNG are never crowded out.
+    for (idx, frame) in frames.burst.iter().enumerate() {
+        zip.add(&format!("burst/f{idx:02}.png"), &frame.png);
+    }
     let summary_entry = fitted_summary(&zip, vars.len(), |kept| {
-        summary(when, shot, &vars[..kept], vars.len(), scrub, &zip)
+        summary(snap, frames, &vars[..kept], vars.len(), scrub, &zip)
     });
     zip.put_first(summary_entry);
     zip.finish(when)
@@ -526,8 +917,8 @@ fn fitted_summary(zip: &Zip, vars: usize, build: impl Fn(usize) -> String) -> En
 #[cold]
 #[inline(never)]
 fn summary(
-    when: u64,
-    shot: &Result<Picture, String>,
+    snap: &BundleSnapshot,
+    frames: &CapturedFrames,
     vars: &[(String, String)],
     all: usize,
     scrub: &Scrub,
@@ -538,34 +929,72 @@ fn summary(
         s.push_str(&text);
         s.push_str("\r\n");
     };
-    let (y, mo, d, h, mi, se) = utc(when);
+    let (y, mo, d, h, mi, se) = utc(snap.when);
     line("Bug bundle".into());
     line(format!("Saved (UTC): {y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{se:02}"));
     line(format!(
         "Build: commit {} (crate {})",
-        COMMIT.get().copied().unwrap_or("unknown"),
+        snap.commit,
         env!("CARGO_PKG_VERSION")
     ));
     line(format!(
         "GPU: {}",
-        lock(&GPU).clone().unwrap_or_else(|| "unknown".into())
+        snap.gpu.as_deref().unwrap_or("unknown")
     ));
-    if let Some(&(w, h)) = larp_core::NATIVE_OUTPUT.get() {
+    if let Some((w, h)) = snap.output {
         line(format!(
             "Output: {w} x {h}, HDR {}",
-            if crate::hdr::hdr_active() { "on" } else { "off" }
+            if snap.hdr { "on" } else { "off" }
         ));
     }
-    if let Some(provider) = SUMMARY_LINES.get() {
-        for extra in provider() {
-            line(extra);
-        }
+    if let Some(w) = snap.world {
+        line(format!(
+            "Player: {:.3}, {:.3}, {:.3} (hdg {:.1} deg) | Clock {:02}:{:02}",
+            w.x, w.y, w.z, w.heading_deg, w.hour, w.minute
+        ));
+    }
+    if let Some(c) = snap.camera {
+        line(format!(
+            "Camera: {:.3}, {:.3}, {:.3} (yaw {:.1}, pitch {:.1}, roll {:.1}, fov {:.1})",
+            c.x, c.y, c.z, c.yaw_deg, c.pitch_deg, c.roll_deg, c.fov_deg
+        ));
+    }
+    if let Some(wx) = snap.weather {
+        let h = wx
+            .weather_hash
+            .map_or_else(|| "unknown".into(), |v| format!("0x{v:08X}"));
+        let r = wx
+            .rain
+            .map_or_else(|| "n/a".into(), |v| format!("{v:.2}"));
+        line(format!(
+            "Weather: hash={h} rain={r} cycle={:?} season={:?} forced={:?} override={:?}",
+            wx.cycle_idx, wx.season_idx, wx.forced_type_idx, wx.override_type_idx
+        ));
+    }
+    if let Some(tour) = snap.visual_tour_line.as_deref() {
+        line(format!("Visual tour line: {tour}"));
+    }
+    if let Some(fps) = snap.perf.fps {
+        line(format!(
+            "Perf: {fps:.1} FPS ({:.2} ms), 1% low {:?}, GPU busy {:?}%",
+            snap.perf.frame_ms.unwrap_or(0.0),
+            snap.perf.low1_fps,
+            snap.perf.gpu_busy_pct
+        ));
+    }
+    for extra in &snap.settings_lines {
+        line(extra.clone());
     }
     line(String::new());
-    match shot {
+    match &frames.hero {
         Ok(p) if zip.has("screenshot.png") => line(format!(
-            "Screenshot: {} x {} (the frame was {} x {})",
-            p.size.0, p.size.1, p.from.0, p.from.1
+            "Screenshot: {} x {} (the frame was {} x {}) | Burst saved: {}/{}",
+            p.size.0,
+            p.size.1,
+            p.from.0,
+            p.from.1,
+            frames.burst.len(),
+            snap.burst_requested
         )),
         Ok(p) => line(format!(
             "Screenshot: left out, the bundle would pass {} MiB (the frame was {} x {})",
@@ -644,7 +1073,7 @@ impl Places {
         }
     }
 
-    fn logs(&self, look: &Look) -> [(&'static str, Vec<PathBuf>); 3] {
+    fn logs(&self, look: &Look) -> [(&'static str, Vec<PathBuf>); 5] {
         let err = [
             self.std_err.clone(),
             self.log_file.clone(),
@@ -655,11 +1084,54 @@ impl Places {
             .map(|d| d.join("logs").join("system.log"))
             .into_iter()
             .filter(|p| look(p).is_ok());
+        let larp_play = self
+            .newest_matching(&["larp-play-"], ".log", look)
+            .into_iter()
+            .collect();
+        let launcher_logs = self
+            .newest_matching(&["buttercreme-", "buttercream-"], ".log", look)
+            .into_iter()
+            .collect();
         [
             ("logs/play.log.err", err.into_iter().flatten().collect()),
             ("logs/play.log", out.into_iter().flatten().collect()),
             ("logs/system.log", system.collect()),
+            ("logs/larp-play.log", larp_play),
+            ("logs/buttercreme.log", launcher_logs),
         ]
+    }
+
+    fn newest_matching(&self, prefixes: &[&str], suffix: &str, look: &Look) -> Option<PathBuf> {
+        let mut best: Option<(SystemTime, PathBuf)> = None;
+        for dir in [
+            self.root.join("logs"),
+            self.exe_dir.join("logs"),
+            self.root.clone(),
+        ] {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let lower = name.to_ascii_lowercase();
+                if !lower.ends_with(suffix) || !prefixes.iter().any(|p| lower.starts_with(p)) {
+                    continue;
+                }
+                let Ok(kind) = look(&path) else {
+                    continue;
+                };
+                if kind.link || !kind.file {
+                    continue;
+                }
+                if best.as_ref().is_none_or(|(t, _)| kind.modified > *t) {
+                    best = Some((kind.modified, path));
+                }
+            }
+        }
+        best.map(|(_, p)| p)
     }
 
     fn log(&self, file: &str, look: &Look) -> Option<PathBuf> {
@@ -1653,8 +2125,8 @@ mod tests {
         ));
         assert!(!admitted(&mut gate, 10.0, false, [], true));
         assert!(admitted(&mut gate, 10.0, false, [], false));
-        assert!(!admitted(&mut gate, 25.0, false, [], false));
-        assert!(admitted(&mut gate, 40.5, false, [], false));
+        assert!(!admitted(&mut gate, 11.5, false, [], false));
+        assert!(admitted(&mut gate, 13.5, false, [], false));
     }
 
     #[test]
@@ -1689,8 +2161,8 @@ mod tests {
     #[test]
     fn arm_counts_presents_and_gives_up_after_limit() {
         let arm = Arm::new();
-        let (tx, rx) = sync_channel(1);
-        let req = arm.arm(tx);
+        let (tx, rx) = sync_channel(4);
+        let req = arm.arm(tx, 1);
         assert_ne!(req, 0);
         for _ in 0..PRESENTS {
             assert_eq!(arm.wants(), req);
@@ -1698,6 +2170,114 @@ mod tests {
         assert_eq!(arm.wants(), 0);
         let shot = rx.try_recv().unwrap();
         assert!(matches!(shot, Shot::Missing(ref m) if m.contains("60 presents")));
+    }
+
+    #[test]
+    fn arm_burst_keeps_armed_until_remaining_hits_zero() {
+        let arm = Arm::new();
+        let (tx, rx) = sync_channel(4);
+        let req = arm.arm(tx, 3);
+        arm.hand(req, || Shot::Missing("f0".into()), false);
+        assert_ne!(arm.wants(), 0);
+        arm.hand(req, || Shot::Missing("f1".into()), false);
+        assert_ne!(arm.wants(), 0);
+        arm.hand(req, || Shot::Missing("f2".into()), false);
+        assert_eq!(arm.wants(), 0);
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn visual_tour_line_and_metadata_json_format_cleanly() {
+        let snap = BundleSnapshot {
+            when: 1_765_843_200,
+            burst_requested: 4,
+            commit: "abc123",
+            gpu: Some("RTX 3080 Ti (12288 MB)".into()),
+            output: Some((2560, 1440)),
+            hdr: false,
+            world: Some(crate::overlay::perf::WorldTelemetry {
+                x: -10.5,
+                y: 20.25,
+                z: 3.5,
+                heading_deg: 180.0,
+                hour: 14,
+                minute: 30,
+            }),
+            camera: Some(crate::overlay::perf::CameraPose {
+                x: -11.0,
+                y: 22.0,
+                z: 5.0,
+                yaw_deg: 175.0,
+                pitch_deg: -6.5,
+                roll_deg: 0.0,
+                fov_deg: 58.0,
+            }),
+            weather: Some(crate::overlay::perf::WeatherTelemetry {
+                weather_hash: Some(0x36A8_3D84),
+                next_weather_hash: None,
+                interp: Some(0.0),
+                rain: Some(0.25),
+                cycle_idx: Some(1),
+                season_idx: Some(2),
+                day_idx: None,
+                forced_type_idx: None,
+                override_type_idx: None,
+            }),
+            perf: crate::overlay::perf::ShotPerfStats {
+                fps: Some(60.0),
+                frame_ms: Some(16.67),
+                low1_fps: Some(48.0),
+                gpu_busy_pct: Some(85.0),
+                vram: None,
+                output: (2560, 1440),
+            },
+            settings_lines: vec!["Upscaler: DLSS".into()],
+            visual_tour_line: build_visual_tour_line(
+                1_765_843_200,
+                Some(crate::overlay::perf::WorldTelemetry {
+                    x: -10.5,
+                    y: 20.25,
+                    z: 3.5,
+                    heading_deg: 180.0,
+                    hour: 14,
+                    minute: 30,
+                }),
+                Some(crate::overlay::perf::CameraPose {
+                    x: -11.0,
+                    y: 22.0,
+                    z: 5.0,
+                    yaw_deg: 175.0,
+                    pitch_deg: -6.5,
+                    roll_deg: 0.0,
+                    fov_deg: 58.0,
+                }),
+                Some(crate::overlay::perf::WeatherTelemetry {
+                    weather_hash: Some(0x36A8_3D84),
+                    next_weather_hash: None,
+                    interp: Some(0.0),
+                    rain: Some(0.25),
+                    cycle_idx: Some(1),
+                    season_idx: Some(2),
+                    day_idx: None,
+                    forced_type_idx: None,
+                    override_type_idx: None,
+                }),
+            ),
+        };
+        let frames = CapturedFrames {
+            hero: Err("unit test".into()),
+            burst: Vec::new(),
+        };
+        let scrub = Scrub::from_env(&|_| None);
+        let json = metadata_json(&snap, &frames, &[("LARP_TEST".into(), "1".into())], &scrub);
+        assert!(json.contains("\"schema\": \"buttercream.bug_bundle.v1\""));
+        assert!(json.contains("0x36A83D84"));
+        assert!(json.contains("pitch:-6.5"));
+        assert!(json.contains("14:30"));
+        assert!(snap.visual_tour_line.as_deref().unwrap().contains("exact_z | hide_player"));
     }
 
     #[test]

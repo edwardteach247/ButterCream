@@ -54,7 +54,7 @@ pub(super) enum Item {
     Heap,
     /// One of `super::extra::STARTS`.
     Start(usize),
-    /// Captures a diagnostic bug report ZIP (`bug_bundle::request`, `Ctrl+F12`).
+    /// Captures a diagnostic bug report ZIP (`bug_bundle::request`, `F12` / `Ctrl+F12`).
     BugBundle,
     /// Read-only automatic LegacyCompat wall status badge (hidden when inactive).
     LegacyStatus,
@@ -1179,7 +1179,7 @@ fn view(s: &State) -> View {
                 .to_owned(),
             larp_core::i18n::lookup("look.bug_bundle.about")
                 .unwrap_or(
-                    "Captures a privacy-scrubbed diagnostic ZIP (screenshot, logs, settings, latest save) under bug-reports/. Shortcut: Ctrl+F12. Disabled in benchmarks.",
+                    "Captures a privacy-scrubbed diagnostic ZIP (screenshot + 4-frame burst, player/camera/weather metadata, last 5 min logs & perf ring, settings, latest save) under bug-reports/. Shortcut: F12 (or Ctrl+F12). Disabled in benchmarks.",
                 )
                 .to_owned(),
             Vec::new(),

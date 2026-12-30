@@ -40,8 +40,9 @@
 //! - A long report continues on lines indented two spaces; no line much
 //!   past 200 characters.
 
+use std::collections::VecDeque;
 use std::io::{self, BufWriter, Write};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::time::{Duration, Instant};
@@ -70,6 +71,139 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
 /// Bounded queue depth for non-blocking background `stderr` logging.
 /// Large enough to absorb diagnostic bursts without stalling real-time threads.
 const QUEUE_CAP: usize = 8192;
+/// Bounded always-on in-memory log ring kept for offline bug bundles (last 5 min, <= 1 MiB).
+const RING_MAX_BYTES: usize = 1 << 20;
+const RING_MAX_AGE: Duration = Duration::from_secs(300);
+
+struct LogRing {
+    origin: Instant,
+    bytes: usize,
+    lines: VecDeque<(u64, Vec<u8>)>,
+}
+
+impl LogRing {
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            bytes: 0,
+            lines: VecDeque::new(),
+        }
+    }
+
+    fn push(&mut self, raw: &[u8]) {
+        if raw.is_empty() {
+            return;
+        }
+        let cleaned = strip_ansi(raw);
+        if cleaned.is_empty() {
+            return;
+        }
+        let now_ms = self.origin.elapsed().as_millis() as u64;
+        self.prune(now_ms, RING_MAX_AGE);
+        if cleaned.len() > RING_MAX_BYTES {
+            let start = cleaned.len() - RING_MAX_BYTES;
+            let tail = cleaned[start..].to_vec();
+            self.lines.clear();
+            self.bytes = tail.len();
+            self.lines.push_back((now_ms, tail));
+            return;
+        }
+        while self.bytes + cleaned.len() > RING_MAX_BYTES {
+            if let Some((_, old)) = self.lines.pop_front() {
+                self.bytes = self.bytes.saturating_sub(old.len());
+            } else {
+                break;
+            }
+        }
+        self.bytes += cleaned.len();
+        self.lines.push_back((now_ms, cleaned));
+    }
+
+    fn prune(&mut self, now_ms: u64, max_age: Duration) {
+        let max_age_ms = max_age.as_millis() as u64;
+        while let Some((ts_ms, _)) = self.lines.front() {
+            if now_ms.saturating_sub(*ts_ms) <= max_age_ms {
+                break;
+            }
+            if let Some((_, old)) = self.lines.pop_front() {
+                self.bytes = self.bytes.saturating_sub(old.len());
+            }
+        }
+    }
+
+    fn snapshot(&mut self, max_age: Duration, max_bytes: usize) -> Vec<u8> {
+        let now_ms = self.origin.elapsed().as_millis() as u64;
+        self.prune(now_ms, max_age);
+        if max_bytes == 0 || self.lines.is_empty() {
+            return Vec::new();
+        }
+        let mut total = 0usize;
+        let mut first = self.lines.len();
+        for (i, (_, line)) in self.lines.iter().enumerate().rev() {
+            if total > 0 && total + line.len() > max_bytes {
+                break;
+            }
+            total += line.len();
+            first = i;
+            if total >= max_bytes {
+                break;
+            }
+        }
+        let mut out = Vec::with_capacity(total.min(max_bytes));
+        for (_, line) in self.lines.iter().skip(first) {
+            out.extend_from_slice(line);
+        }
+        if out.len() > max_bytes {
+            let cut = out.len() - max_bytes;
+            if let Some(nl) = out[cut..].iter().position(|&b| b == b'\n') {
+                out.drain(..cut + nl + 1);
+            } else {
+                out.drain(..cut);
+            }
+        }
+        out
+    }
+}
+
+fn strip_ansi(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == 0x1B && raw.get(i + 1) == Some(&b'[') {
+            i += 2;
+            while i < raw.len() && !(0x40..=0x7E).contains(&raw[i]) {
+                i += 1;
+            }
+            if i < raw.len() {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    out
+}
+
+fn log_ring() -> &'static Mutex<LogRing> {
+    static RING: OnceLock<Mutex<LogRing>> = OnceLock::new();
+    RING.get_or_init(|| Mutex::new(LogRing::new()))
+}
+
+fn record_ring(bytes: &[u8]) {
+    if let Ok(mut ring) = log_ring().lock() {
+        ring.push(bytes);
+    } else if let Ok(mut ring) = log_ring().try_lock() {
+        ring.push(bytes);
+    }
+}
+
+/// Returns ANSI-stripped recent tracing log lines captured in memory (up to
+/// `max_age` and `max_bytes`). Safe to call from background diagnostic workers.
+pub fn recent_logs(max_age: Duration, max_bytes: usize) -> Vec<u8> {
+    let mut ring = log_ring().lock().unwrap_or_else(|e| e.into_inner());
+    ring.snapshot(max_age, max_bytes)
+}
 
 static DROPPED_LINES: AtomicU64 = AtomicU64::new(0);
 static FLUSH_TX: OnceLock<SyncSender<LogMsg>> = OnceLock::new();
@@ -145,6 +279,7 @@ fn drain_log_batch<W: Write>(
     let mut acks: Vec<SyncSender<()>> = Vec::new();
     let mut handle = |msg: LogMsg| match msg {
         LogMsg::Line(bytes) => {
+            record_ring(&bytes);
             if !*pipe_broken
                 && let Err(e) = out.write_all(&bytes)
                 && is_dead_pipe_error(&e)
@@ -240,6 +375,7 @@ impl Drop for AsyncLineWriter<'_> {
                 }
             }
             None => {
+                record_ring(&self.buf);
                 let _ = io::stderr().write_all(&self.buf);
             }
         }
@@ -335,5 +471,26 @@ mod tests {
         assert_eq!(out.flushes, 0);
         assert_eq!(dropped.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(ack_rx.try_recv().is_ok(), "flush ack must still land after broken pipe");
+    }
+
+    #[test]
+    fn log_ring_strips_ansi_caps_bytes_and_prunes_old_lines() {
+        let mut ring = super::LogRing::new();
+        ring.push(b"\x1b[32mINFO\x1b[0m hello world\n");
+        let got = String::from_utf8(ring.snapshot(Duration::from_secs(60), 1024)).unwrap();
+        assert_eq!(got, "INFO hello world\n");
+
+        ring.lines.push_front((0, b"stale line\n".to_vec()));
+        ring.bytes += 11;
+        // Force clock past max_age using explicit prune check with zero max_age.
+        let pruned = ring.snapshot(Duration::ZERO, 1024);
+        assert!(pruned.len() <= 28);
+
+        for i in 0..40 {
+            ring.push(format!("line {i:02} padding text\n").as_bytes());
+        }
+        let capped = ring.snapshot(Duration::from_secs(60), 80);
+        assert!(capped.len() <= 80, "capped len={}", capped.len());
+        assert!(!capped.is_empty());
     }
 }

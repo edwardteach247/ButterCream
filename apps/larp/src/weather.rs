@@ -1847,6 +1847,83 @@ fn rain_fix_enabled(raw: Option<&str>) -> bool {
     parse_enabled(raw)
 }
 
+static READ_AT: OnceLock<At> = OnceLock::new();
+
+/// Lock-free, read-only live weather snapshot for diagnostic bug bundles.
+/// Never acquires `weather_mutex` or `script_mutex`, so it cannot deadlock if a
+/// title thread is paused or stalled.
+fn read_weather_telemetry() -> Option<larp_hle::overlay::perf::WeatherTelemetry> {
+    let t = READ_AT.get()?;
+    let g = &t.w.globals;
+    // SAFETY: `READ_AT` is set only after matching the title build's hook table.
+    // All reads are unaligned snapshots guarded by `plausible()` pointer checks.
+    unsafe {
+        let cycle_idx = Some(get::<u32>(t.g(g.active_cycle_idx)));
+        let season_idx = Some(get::<u32>(t.g(g.active_season_idx)));
+        let forced_type_idx = {
+            let v = get::<i32>(t.g(g.force_type_idx));
+            (v >= 0).then_some(v)
+        };
+        let override_type_idx = {
+            let v = get::<i32>(t.g(g.override_type_idx));
+            (v >= 0).then_some(v)
+        };
+        let over_type_idx = {
+            let v = get::<i32>(t.g(g.over_type_idx));
+            (v >= 0).then_some(v)
+        };
+        let prev_idx = {
+            let v = get::<i32>(t.g(g.script_trans_prev));
+            (v >= 0).then_some(v)
+        };
+        let next_idx = {
+            let v = get::<i32>(t.g(g.script_trans_next));
+            (v >= 0).then_some(v)
+        };
+        let interp = {
+            let v = get::<f32>(t.g(g.transition_frac));
+            (v.is_finite() && (0.0..=1.0).contains(&v)).then_some(v)
+        };
+        let lookup_type = |idx: i32| -> (Option<u32>, Option<f32>) {
+            let n = get::<u32>(t.g(g.weather_type_count)) as usize;
+            let table = get::<usize>(t.g(g.weather_types_ptr));
+            if !(1..=MAX_WEATHER_TYPES).contains(&n) || !plausible(table) {
+                return (None, None);
+            }
+            let i = idx as usize;
+            if i >= n {
+                return (None, None);
+            }
+            let rec = table + i * TYPE_STRIDE;
+            let kind_ptr = get::<usize>(rec + TYPE_KIND_AT);
+            let preset_ptr = get::<usize>(rec + TYPE_PRESET_AT);
+            let hash = plausible(kind_ptr).then(|| get::<u32>(kind_ptr));
+            let rain = plausible(preset_ptr)
+                .then(|| get::<f32>(preset_ptr + PRESET_RAIN_AT))
+                .filter(|r| r.is_finite() && (0.0..=4.0).contains(r));
+            (hash, rain)
+        };
+        let active_idx = forced_type_idx
+            .or(override_type_idx)
+            .or(over_type_idx)
+            .or(prev_idx)
+            .or(next_idx);
+        let (weather_hash, rain) = active_idx.map_or((None, None), lookup_type);
+        let (next_weather_hash, _) = next_idx.map_or((None, None), lookup_type);
+        Some(larp_hle::overlay::perf::WeatherTelemetry {
+            weather_hash,
+            next_weather_hash,
+            interp,
+            rain,
+            cycle_idx,
+            season_idx,
+            day_idx: None,
+            forced_type_idx,
+            override_type_idx,
+        })
+    }
+}
+
 /// universal rain fix (`LARP_RAIN_FIX`, opt-in) in the mapped image at `base` (`size` bytes).
 /// Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize, size: usize) {
@@ -1858,13 +1935,15 @@ pub fn install(blake3_hex: &str, base: usize, size: usize) {
     if !rain_on {
         tracing::info!("weather: rain fix off by default (set LARP_RAIN_FIX=1 to enable)");
     }
-    if !weather_on && !rain_on {
-        return;
-    }
     let Some(w) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.weather) else {
         tracing::debug!("weather: no hook table for this build");
         return;
     };
+    let _ = READ_AT.set(At { w, base });
+    larp_hle::overlay::perf::set_weather_reader(read_weather_telemetry);
+    if !weather_on && !rain_on {
+        return;
+    }
 
     if rain_on {
         let c = w.rain_check;

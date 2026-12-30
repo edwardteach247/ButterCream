@@ -82,7 +82,7 @@ fn format_bug_bundle_notice(notice: &larp_gpu::bug_bundle::BundleNotice) -> (&'s
     }
 }
 
-/// Triggers a diagnostic bug bundle (`Ctrl+F12` or F10 System > Session action).
+/// Triggers a diagnostic bug bundle (`F12`, `Ctrl+F12`, or F10 System > Session action).
 pub(super) fn trigger_bug_bundle(s: &mut State, from_menu: bool) {
     if from_menu && s.menu.open && staged_count(s) == 0 {
         finish_close(s);
@@ -92,10 +92,35 @@ pub(super) fn trigger_bug_bundle(s: &mut State, from_menu: bool) {
         if s.menu.open {
             s.menu.note = Some("Saving bug report bundle...".to_owned());
             show(s);
+        } else {
+            larp_gpu::overlay::show_toast_at_top(
+                "Capturing bug bundle",
+                "Recording screenshot burst, location, and last 5 min logs...",
+                Duration::from_secs(2),
+            );
         }
     } else if s.menu.open {
         s.menu.note = Some("Bug bundle unavailable (cooldown, busy, or benchmark mode).".to_owned());
         show(s);
+    } else {
+        larp_gpu::overlay::show_toast_at_top(
+            "Bug bundle",
+            "Unavailable (cooldown, busy, or benchmark mode)",
+            Duration::from_secs(3),
+        );
+    }
+}
+
+/// Triggers the diagnostic bug bundle from plain `F12` in `gameinput.rs`.
+/// Never blocks input polling if the menu mutex is briefly busy.
+pub(crate) fn request_bug_bundle_hotkey() {
+    if larp_gpu::bug_bundle::request() {
+        BUG_BUNDLE_PENDING.store(true, std::sync::atomic::Ordering::Release);
+        larp_gpu::overlay::show_toast_at_top(
+            "Capturing bug bundle",
+            "Recording screenshot burst, location, and last 5 min logs...",
+            Duration::from_secs(2),
+        );
     } else {
         larp_gpu::overlay::show_toast_at_top(
             "Bug bundle",
@@ -383,7 +408,7 @@ pub fn input_with_keys(held: u32, anything: bool, _raw_vks: &[u8]) -> bool {
             show(s);
         }
     }
-    // Global Ctrl+F12 bug-bundle & Ctrl+Alt+F12 X-Ray (PEG-23) hotkeys (foreground title window only).
+    // Global Ctrl+F12 bug-bundle alias & Ctrl+Alt+F12 X-Ray (PEG-23) hotkeys (foreground title window only).
     let (ctrl_f12, ctrl_alt_f12) = f12_hotkey_state();
     if edge_pressed(&CTRL_F12_HELD, ctrl_f12) {
         trigger_bug_bundle(s, false);

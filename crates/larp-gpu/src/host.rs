@@ -45172,7 +45172,7 @@ impl Host {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
             if let Some((buffer, footprint)) = bundle_frame {
-                crate::bug_bundle::take_frame(bundle_req, &buffer, &footprint);
+                crate::bug_bundle::take_frame(self, bundle_req, &buffer, &footprint);
             }
             if let Some(xr) = xray_cap {
                 xr.finish();

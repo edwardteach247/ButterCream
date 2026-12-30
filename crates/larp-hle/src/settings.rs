@@ -27,6 +27,7 @@ pub mod i18n;
 pub mod keychanges;
 mod look;
 mod menu;
+pub(crate) use menu::request_bug_bundle_hotkey;
 pub mod panel;
 pub mod pause;
 pub mod share;

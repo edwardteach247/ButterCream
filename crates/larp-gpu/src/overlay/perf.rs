@@ -390,6 +390,20 @@ pub struct WorldTelemetry {
     pub minute: u32,
 }
 
+/// Read-only live weather snapshot for diagnostics/bug bundles (no mutex locks).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WeatherTelemetry {
+    pub weather_hash: Option<u32>,
+    pub next_weather_hash: Option<u32>,
+    pub interp: Option<f32>,
+    pub rain: Option<f32>,
+    pub cycle_idx: Option<u32>,
+    pub season_idx: Option<u32>,
+    pub day_idx: Option<u32>,
+    pub forced_type_idx: Option<i32>,
+    pub override_type_idx: Option<i32>,
+}
+
 /// Actual rendered camera pose in world space (`Pos` + orientation + vertical FOV)
 /// for Full F9 debug/viewpoint alignment (`CamPos`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -502,10 +516,16 @@ pub(super) fn system_ram() -> Option<(f64, f64, f32)> {
 }
 
 static WORLD_READER: OnceLock<fn() -> Option<WorldTelemetry>> = OnceLock::new();
+static WEATHER_READER: OnceLock<fn() -> Option<WeatherTelemetry>> = OnceLock::new();
 
 /// Registers the reader queried at 4 Hz only while the Full F9 panel is visible.
 pub fn set_world_reader(reader: fn() -> Option<WorldTelemetry>) {
     let _ = WORLD_READER.set(reader);
+}
+
+/// Registers a lock-free read-only weather snapshot reader for diagnostic bug bundles.
+pub fn set_weather_reader(reader: fn() -> Option<WeatherTelemetry>) {
+    let _ = WEATHER_READER.set(reader);
 }
 
 /// Size of the F9 performance panel (`Off`, `Small` painted compact card, `Full` painted dashboard,
@@ -788,6 +808,10 @@ pub(crate) fn world_telemetry() -> Option<WorldTelemetry> {
     WORLD_READER.get().and_then(|f| f())
 }
 
+pub(crate) fn weather_telemetry() -> Option<WeatherTelemetry> {
+    WEATHER_READER.get().and_then(|f| f())
+}
+
 /// Concise Bottleneck Advisor items `(label, value, color)` for the painted Full F9 card.
 pub(super) fn advisor_summary(
     fps: f32,
@@ -1008,8 +1032,72 @@ static LAST_FPS_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
 static LAST_MS_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
 static LAST_LOW1_FPS_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
 static LAST_LOW1_AT_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_PRESENT_US: AtomicU64 = AtomicU64::new(0);
+static BUCKET_MAX_FRAME_US: AtomicU32 = AtomicU32::new(0);
 static LAST_SECOND_SAMPLE: std::sync::Mutex<Option<(Instant, u64)>> = std::sync::Mutex::new(None);
 static EPOCH_ORIGIN: OnceLock<Instant> = OnceLock::new();
+static TELEMETRY_RING: OnceLock<std::sync::Mutex<std::collections::VecDeque<PerfRingSample>>> =
+    OnceLock::new();
+const TELEMETRY_RING_CAP: usize = 300; // 5 minutes at 1 Hz (~16 KiB)
+
+#[derive(Clone, Copy, Debug)]
+struct PerfRingSample {
+    unix_s: u64,
+    fps: f32,
+    avg_frame_ms: f32,
+    max_frame_ms: f32,
+    low1_fps: Option<f32>,
+    gpu_busy_pct: Option<f32>,
+    vram_used_mb: Option<u64>,
+    vram_budget_mb: Option<u64>,
+    shared_used_mb: Option<u64>,
+    shared_budget_mb: Option<u64>,
+    ram_used_gb: Option<f64>,
+    ram_total_gb: Option<f64>,
+}
+
+fn telemetry_ring() -> &'static std::sync::Mutex<std::collections::VecDeque<PerfRingSample>> {
+    TELEMETRY_RING.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(TELEMETRY_RING_CAP)))
+}
+
+fn record_present_gap() {
+    let now_us = EPOCH_ORIGIN.get_or_init(Instant::now).elapsed().as_micros() as u64;
+    let prev = LAST_PRESENT_US.swap(now_us, Ordering::Relaxed);
+    if prev != 0 && now_us > prev {
+        let dt_us = (now_us - prev).min(u64::from(u32::MAX)) as u32;
+        BUCKET_MAX_FRAME_US.fetch_max(dt_us, Ordering::Relaxed);
+    }
+}
+
+/// Returns the always-on last 5 minutes of 1 Hz perf/VRAM/RAM telemetry as CSV.
+pub(crate) fn recent_perf_csv() -> String {
+    let guard = telemetry_ring().lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = String::with_capacity(128 + guard.len() * 84);
+    out.push_str(
+        "unix_s,fps,avg_frame_ms,max_frame_ms,low1_fps,gpu_busy_pct,vram_used_mb,vram_budget_mb,shared_used_mb,shared_budget_mb,ram_used_gb,ram_total_gb\n",
+    );
+    for s in guard.iter() {
+        let opt_f = |v: Option<f32>| v.map_or_else(String::new, |x| format!("{x:.2}"));
+        let opt_u = |v: Option<u64>| v.map_or_else(String::new, |x| x.to_string());
+        let opt_d = |v: Option<f64>| v.map_or_else(String::new, |x| format!("{x:.2}"));
+        out.push_str(&format!(
+            "{},{:.2},{:.2},{:.2},{},{},{},{},{},{},{},{}\n",
+            s.unix_s,
+            s.fps,
+            s.avg_frame_ms,
+            s.max_frame_ms,
+            opt_f(s.low1_fps),
+            opt_f(s.gpu_busy_pct),
+            opt_u(s.vram_used_mb),
+            opt_u(s.vram_budget_mb),
+            opt_u(s.shared_used_mb),
+            opt_u(s.shared_budget_mb),
+            opt_d(s.ram_used_gb),
+            opt_d(s.ram_total_gb),
+        ));
+    }
+    out
+}
 
 fn epoch_ms_now() -> u64 {
     EPOCH_ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
@@ -1066,6 +1154,7 @@ pub(crate) fn second(busy_percent: f64, copied_mb: f64, prep_ms: f64) {
     let now = Instant::now();
     let presents = PRESENTS.load(Ordering::Relaxed);
     let mut prev = LAST_SECOND_SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut recorded_fps = None;
     if let Some((last_at, last_presents)) = *prev {
         let dt = now.duration_since(last_at).as_secs_f64();
         let dp = presents.saturating_sub(last_presents);
@@ -1073,10 +1162,52 @@ pub(crate) fn second(busy_percent: f64, copied_mb: f64, prep_ms: f64) {
             let fps = (dp as f64 / dt) as f32;
             LAST_FPS_BITS.store(fps.to_bits(), Ordering::Relaxed);
             LAST_MS_BITS.store((1000.0 / fps).to_bits(), Ordering::Relaxed);
+            recorded_fps = Some(fps);
             *prev = Some((now, presents));
         }
     } else {
         *prev = Some((now, presents));
+    }
+    drop(prev);
+    if let Some(fps) = recorded_fps {
+        let max_frame_us = BUCKET_MAX_FRAME_US.swap(0, Ordering::Relaxed);
+        let avg_ms = if fps > 0.0 { 1000.0 / fps } else { 0.0 };
+        let max_frame_ms = if max_frame_us > 0 {
+            max_frame_us as f32 / 1000.0
+        } else {
+            avg_ms
+        };
+        let vram = cached_vram();
+        let ram = system_ram();
+        let low1_fps = {
+            let at = LAST_LOW1_AT_MS.load(Ordering::Relaxed);
+            let raw = f32::from_bits(LAST_LOW1_FPS_BITS.load(Ordering::Relaxed));
+            (at != 0 && epoch_ms_now().saturating_sub(at) <= 2_500 && raw.is_finite() && raw > 0.0)
+                .then_some(raw)
+        };
+        let unix_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let sample = PerfRingSample {
+            unix_s,
+            fps,
+            avg_frame_ms: avg_ms,
+            max_frame_ms,
+            low1_fps,
+            gpu_busy_pct: (busy_percent.is_finite() && (0.0..=100.0).contains(&busy_percent))
+                .then_some(busy_percent as f32),
+            vram_used_mb: vram.map(|v| v[0][1] >> 20),
+            vram_budget_mb: vram.map(|v| v[0][0] >> 20),
+            shared_used_mb: vram.map(|v| v[1][1] >> 20),
+            shared_budget_mb: vram.map(|v| v[1][0] >> 20),
+            ram_used_gb: ram.map(|r| r.0),
+            ram_total_gb: ram.map(|r| r.1),
+        };
+        let mut ring = telemetry_ring().lock().unwrap_or_else(|e| e.into_inner());
+        if ring.len() >= TELEMETRY_RING_CAP {
+            ring.pop_front();
+        }
+        ring.push_back(sample);
     }
 }
 
@@ -1149,6 +1280,7 @@ mod sampler {
     /// One of the title's frames reached the host's present (on either
     /// path).
     pub(crate) fn frame() {
+        super::record_present_gap();
         super::super::corebusy::record_accepted_present();
         if !visible() {
             return;
