@@ -411,7 +411,19 @@ pub(super) const C_RG_SYNC_SPLITS_EMITTED: usize = 47;
 pub(super) const C_RG_ASYNC_WINDOWS_EXECUTED: usize = 48;
 pub(super) const C_RG_DIRECT_SUMMARIES_FED: usize = 49;
 pub(super) const C_RG_BRIDGE_LAYOUT_RECONCILED: usize = 50;
-const COUNTERS: usize = 51;
+pub(super) const C_AMD_DIRECT_COMMON_RESTS: usize = 51;
+pub(super) const C_AMD_DIRECT_COMMON_HANDOFFS: usize = 52;
+const COUNTERS: usize = 53;
+
+/// Reads cumulative `(amd_direct_common_rests, amd_direct_common_handoffs)` Stage-0 counters (`WL-S05`).
+#[cfg(test)]
+#[inline]
+pub(super) fn amd_direct_common_stage0_counters() -> (u64, u64) {
+    (
+        C[C_AMD_DIRECT_COMMON_RESTS].load(Relaxed),
+        C[C_AMD_DIRECT_COMMON_HANDOFFS].load(Relaxed),
+    )
+}
 
 /// Stage-0 telemetry proving `larp_rendergraph::CompiledSchedule` is executed
 /// live rather than discarded (`NS3-3.2`).
@@ -517,6 +529,15 @@ pub(super) fn report(frames: f64) {
     let f = frames.max(1.0);
     let async_on = rg_async_overlap_on();
     if !on() {
+        let amd_rests = C[C_AMD_DIRECT_COMMON_RESTS].swap(0, Relaxed) as f64 / f;
+        let amd_handoffs = C[C_AMD_DIRECT_COMMON_HANDOFFS].swap(0, Relaxed) as f64 / f;
+        if amd_rests > 0.0 || amd_handoffs > 0.0 {
+            tracing::info!(
+                amd_direct_common_rests = format_args!("{:.1}", amd_rests),
+                amd_direct_common_handoffs = format_args!("{:.1}", amd_handoffs),
+                "barriers: WL-S05 AMD DIRECT_QUEUE_COMMON per frame over the last 30 s"
+            );
+        }
         if async_on {
             let mut avals = [0.0f64; 12];
             let mut asum = 0.0f64;
@@ -641,6 +662,8 @@ pub(super) fn report(frames: f64) {
         rg_async_passes = format_args!("{:.1}", vals[C_RG_ASYNC_PASSES]),
         rg_subchsw_saved = format_args!("{:.1}", vals[C_RG_SUBCHSW_SAVED]),
         batches_saved = format_args!("{:.1}", vals[C_BATCHES_SAVED]),
+        amd_direct_common_rests = format_args!("{:.1}", vals[C_AMD_DIRECT_COMMON_RESTS]),
+        amd_direct_common_handoffs = format_args!("{:.1}", vals[C_AMD_DIRECT_COMMON_HANDOFFS]),
         "barriers: LARP_BARRIER_GRAPH per frame over the last 30 s"
     );
 }
@@ -6988,9 +7011,98 @@ fn solve_merged_batches_with_bridge_solver(
             }
         }
     }
+    reconciled += reconcile_direct_common_handoffs(batches, is_compute);
     if reconciled > 0 {
         count(C_RG_BRIDGE_LAYOUT_RECONCILED, reconciled);
     }
+}
+
+/// Reconciles `LAYOUT_DIRECT_COMMON <-> LAYOUT_COMMON` boundaries across consecutive
+/// merged batches (`WL-S05`), which `d3d12_layout_to_rg_layout` folds into
+/// `rg::ResourceLayout::Common`. On `DIRECT` lists:
+/// - Graphics-to-graphics consumers (`RenderPass | RayTracePass | BarrierPass`)
+///   reconcile `LAYOUT_COMMON -> LAYOUT_DIRECT_COMMON` in place (zero extra barrier).
+/// - Cross-queue-class consumers (`ComputePass | RtBuildPass | CopyPass`) insert
+///   [`super::handoff_from_direct_common`] (`DIRECT_QUEUE_COMMON -> COMMON`) right
+///   before the consumer barrier.
+/// - Reverse `COMMON -> DIRECT_QUEUE_COMMON` mismatches reconcile to `LAYOUT_COMMON`
+///   to prevent D3D12 Debug `id=1334`.
+/// Never inserts `LAYOUT_DIRECT_COMMON` on a `COMPUTE` list (`is_compute == true`).
+fn reconcile_direct_common_handoffs(batches: &mut [OwnedBatch], is_compute: bool) -> u64 {
+    if is_compute
+        || batches.len() < 2
+        || !batches.iter().any(|b| {
+            b.textures
+                .iter()
+                .any(|t| t.layout[0] == LAYOUT_DIRECT_COMMON || t.layout[1] == LAYOUT_DIRECT_COMMON)
+        })
+    {
+        return 0;
+    }
+    let mut live: crate::host::FastMap<(usize, [u32; 6]), u32> = crate::host::FastMap::default();
+    let mut pending_inserts: Vec<(usize, Texture)> = Vec::new();
+    let mut reconciled = 0u64;
+    for b in batches.iter_mut() {
+        let handoff = match infer_pass_kind_from_slices(&b.globals, &b.buffers, &b.textures) {
+            PassKind::ComputePass | PassKind::RtBuildPass => Some(super::RestHandoff::ComputeQueue),
+            PassKind::CopyPass => Some(super::RestHandoff::CopyQueue),
+            PassKind::RenderPass | PassKind::RayTracePass | PassKind::BarrierPass => None,
+        };
+        pending_inserts.clear();
+        for ti in 0..b.textures.len() {
+            let t = b.textures[ti];
+            if t.resource.is_null() || has_split(t.sync) {
+                continue;
+            }
+            let raw = t.resource as usize;
+            let key = (raw, t.sub);
+            let prev_layout = live
+                .get(&key)
+                .copied()
+                .or_else(|| (t.sub != WHOLE).then(|| live.get(&(raw, WHOLE)).copied()).flatten());
+            if let Some(prev_l) = prev_layout
+                && t.flags == 0
+                && !t.discards_contents()
+            {
+                if prev_l == LAYOUT_DIRECT_COMMON && t.layout[0] == LAYOUT_COMMON {
+                    if let Some(h) = handoff {
+                        if let Some(hb) =
+                            super::handoff_from_direct_common(t.resource, t.sub, LAYOUT_DIRECT_COMMON, h)
+                        {
+                            pending_inserts.push((ti, hb));
+                        }
+                    } else if super::pair_legal(t.sync[0], t.access[0], LAYOUT_DIRECT_COMMON)
+                        && tex_access_layout_compatible(t.access[0], LAYOUT_DIRECT_COMMON)
+                    {
+                        b.textures[ti].layout[0] = LAYOUT_DIRECT_COMMON;
+                        reconciled += 1;
+                    }
+                } else if prev_l == LAYOUT_COMMON
+                    && t.layout[0] == LAYOUT_DIRECT_COMMON
+                    && super::pair_legal(t.sync[0], t.access[0], LAYOUT_COMMON)
+                    && tex_access_layout_compatible(t.access[0], LAYOUT_COMMON)
+                {
+                    b.textures[ti].layout[0] = LAYOUT_COMMON;
+                    reconciled += 1;
+                }
+            }
+            let exit = b.textures[ti].layout[1];
+            if t.sub == WHOLE {
+                live.retain(|&(r, _), _| r != raw);
+            } else {
+                live.remove(&(raw, WHOLE));
+            }
+            if exit == LAYOUT_UNDEFINED {
+                live.remove(&key);
+            } else {
+                live.insert(key, exit);
+            }
+        }
+        for (idx, hb) in pending_inserts.drain(..).rev() {
+            b.textures.insert(idx, hb);
+        }
+    }
+    reconciled
 }
 
 /// Pure, unit-testable lowering of uncovered [`rg::BoundaryBridgePlan`] ops between
@@ -12209,5 +12321,133 @@ mod tests {
             assert_eq!(rs.metrics, fs.metrics);
             fg.reset_for_reuse(&mut spare_passes);
         }
+    }
+
+    #[test]
+    fn wl_s05_bridge_reconciles_direct_common_and_emits_cross_queue_handoffs() {
+        let mk_batch = |textures: Vec<Texture>| OwnedBatch {
+            globals: Vec::new(),
+            buffers: Vec::new(),
+            textures,
+        };
+        let (_, handoffs_before) = amd_direct_common_stage0_counters();
+
+        // 1. Graphics-to-graphics on DIRECT stays in DIRECT_QUEUE_COMMON with zero extra barrier.
+        let mut gfx_batches = [
+            mk_batch(vec![tex(
+                [SYNC_RENDER_TARGET, SYNC_ALL],
+                [ACCESS_RENDER_TARGET, ACCESS_COMMON],
+                [LAYOUT_RENDER_TARGET, LAYOUT_DIRECT_COMMON],
+                0xF100,
+            )]),
+            mk_batch(vec![tex(
+                [SYNC_ALL, SYNC_PIXEL_SHADING],
+                [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE],
+                0xF100,
+            )]),
+        ];
+        assert_eq!(reconcile_direct_common_handoffs(&mut gfx_batches, false), 1);
+        assert_eq!(gfx_batches[1].textures.len(), 1);
+        assert_eq!(
+            gfx_batches[1].textures[0].layout,
+            [LAYOUT_DIRECT_COMMON, LAYOUT_SHADER_RESOURCE]
+        );
+        for b in &gfx_batches {
+            for t in &b.textures {
+                assert!(super::super::pair_legal(t.sync[0], t.access[0], t.layout[0]));
+                assert!(super::super::pair_legal(t.sync[1], t.access[1], t.layout[1]));
+            }
+        }
+
+        // 2. Cross-queue-class COPY & COMPUTE consumers emit DIRECT_QUEUE_COMMON -> COMMON handoff.
+        for (after_sync, after_access, after_layout) in [
+            (SYNC_COPY, ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE),
+            (SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE),
+        ] {
+            let mut xq = [
+                mk_batch(vec![tex(
+                    [SYNC_RENDER_TARGET, SYNC_ALL],
+                    [ACCESS_RENDER_TARGET, ACCESS_COMMON],
+                    [LAYOUT_RENDER_TARGET, LAYOUT_DIRECT_COMMON],
+                    0xF200,
+                )]),
+                mk_batch(vec![tex(
+                    [SYNC_ALL, after_sync],
+                    [ACCESS_COMMON, after_access],
+                    [LAYOUT_COMMON, after_layout],
+                    0xF200,
+                )]),
+            ];
+            assert_eq!(reconcile_direct_common_handoffs(&mut xq, false), 0);
+            assert_eq!(xq[1].textures.len(), 2);
+            assert_eq!(xq[1].textures[0].layout, [LAYOUT_DIRECT_COMMON, LAYOUT_COMMON]);
+            assert_eq!(xq[1].textures[0].sync, [SYNC_ALL, SYNC_ALL]);
+            assert_eq!(xq[1].textures[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
+            assert_eq!(xq[1].textures[1].layout, [LAYOUT_COMMON, after_layout]);
+            for t in &xq[1].textures {
+                assert!(super::super::pair_legal(t.sync[0], t.access[0], t.layout[0]));
+                assert!(super::super::pair_legal(t.sync[1], t.access[1], t.layout[1]));
+            }
+        }
+        let (_, handoffs_after) = amd_direct_common_stage0_counters();
+        assert!(handoffs_after >= handoffs_before + 2);
+
+        // 3. Reverse COMMON -> DIRECT_QUEUE_COMMON mismatch reconciles to COMMON (id=1334 guard).
+        let mut rev = [
+            mk_batch(vec![tex(
+                [SYNC_RENDER_TARGET, SYNC_ALL],
+                [ACCESS_RENDER_TARGET, ACCESS_COMMON],
+                [LAYOUT_RENDER_TARGET, LAYOUT_COMMON],
+                0xF300,
+            )]),
+            mk_batch(vec![tex(
+                [SYNC_ALL, SYNC_PIXEL_SHADING],
+                [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_DIRECT_COMMON, LAYOUT_SHADER_RESOURCE],
+                0xF300,
+            )]),
+        ];
+        assert_eq!(reconcile_direct_common_handoffs(&mut rev, false), 1);
+        assert_eq!(rev[1].textures.len(), 1);
+        assert_eq!(rev[1].textures[0].layout, [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE]);
+
+        // 4. Compute command lists never emit or rewrite DIRECT_QUEUE_COMMON barriers.
+        let mut cmp = [
+            mk_batch(vec![tex(
+                [SYNC_RENDER_TARGET, SYNC_ALL],
+                [ACCESS_RENDER_TARGET, ACCESS_COMMON],
+                [LAYOUT_RENDER_TARGET, LAYOUT_DIRECT_COMMON],
+                0xF400,
+            )]),
+            mk_batch(vec![tex(
+                [SYNC_ALL, SYNC_COMPUTE_SHADING],
+                [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE],
+                0xF400,
+            )]),
+        ];
+        assert_eq!(reconcile_direct_common_handoffs(&mut cmp, true), 0);
+        assert_eq!(cmp[1].textures.len(), 1);
+        assert_eq!(cmp[1].textures[0].layout, [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE]);
+
+        // 5. Non-DIRECT_COMMON batches exit immediately unchanged.
+        let mut plain = [
+            mk_batch(vec![tex(
+                [SYNC_RENDER_TARGET, SYNC_ALL],
+                [ACCESS_RENDER_TARGET, ACCESS_COMMON],
+                [LAYOUT_RENDER_TARGET, LAYOUT_COMMON],
+                0xF500,
+            )]),
+            mk_batch(vec![tex(
+                [SYNC_ALL, SYNC_PIXEL_SHADING],
+                [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE],
+                0xF500,
+            )]),
+        ];
+        assert_eq!(reconcile_direct_common_handoffs(&mut plain, false), 0);
+        assert_eq!(plain[1].textures.len(), 1);
+        assert_eq!(plain[1].textures[0].layout, [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE]);
     }
 }
