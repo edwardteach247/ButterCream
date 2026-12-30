@@ -903,6 +903,7 @@ fn read_unbuf_slab_on_ring(
             count += 1;
         }
 
+        let _io_guard = super::shield::DiskIoGuard::enter();
         let mut submitted = 0u32;
         let hr = unsafe { (ring.api.submit)(ring.handle, count as u32, INFINITE, &mut submitted) };
         if hr < 0 {
@@ -1093,6 +1094,7 @@ fn read_on_ring(
             count += 1;
         }
 
+        let _io_guard = super::shield::DiskIoGuard::enter();
         let mut submitted = 0u32;
         // SAFETY: wait for all `count` queued operations before returning so `out` stays valid.
         let hr = unsafe { (ring.api.submit)(ring.handle, count as u32, INFINITE, &mut submitted) };
@@ -1412,6 +1414,7 @@ fn read_batch_on_ring(ring: &mut ThreadRing, ops: &mut [BatchReadOp<'_>], use_re
             continue;
         }
 
+        let _io_guard = super::shield::DiskIoGuard::enter();
         let mut submitted = 0u32;
         // SAFETY: submit ALL `sqe_count` reads concurrently in ONE kernel transition and wait for all CQEs.
         let shr = unsafe { (ring.api.submit)(ring.handle, sqe_count as u32, INFINITE, &mut submitted) };

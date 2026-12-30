@@ -30,7 +30,7 @@ static HEARTBEAT: AtomicUsize = AtomicUsize::new(0);
 static STARTED: AtomicU64 = AtomicU64::new(0);
 
 pub fn layer_waits() -> bool {
-    larp_gpu::our_wait_open()
+    larp_gpu::our_wait_open() || crate::modules::dstorage::disk_io_wait_open()
 }
 
 /// Returns `true` for a D3D12 fence value indicating device removal (`u64::MAX`).
@@ -162,5 +162,14 @@ mod tests {
         assert!(is_device_removed_fence(u64::MAX));
         assert!(should_fast_fail(false, u64::MAX));
         assert!(should_fast_fail(true, 10));
+    }
+
+    #[test]
+    fn bnt099_layer_waits_tracks_active_dstorage_disk_io() {
+        let during = crate::modules::dstorage::with_test_disk_read(|| {
+            assert!(crate::modules::dstorage::disk_io_wait_open());
+            layer_waits()
+        });
+        assert!(during, "stallfeed::layer_waits() must be true during blocking dstorage disk I/O");
     }
 }

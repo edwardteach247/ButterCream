@@ -34,6 +34,35 @@ static CONTENDED_DROPS: AtomicU64 = AtomicU64::new(0);
 static SMALL_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static CAPPED_WAITS: AtomicU64 = AtomicU64::new(0);
+/// Count of blocking DirectStorage disk reads currently in flight (`BNT-099`),
+/// read by `stallfeed::layer_waits()` so >30 s OS disk/NVMe timeout retries
+/// keep feeding the title watchdog instead of triggering a false 0xC0000005 abort.
+static ACTIVE_DISK_READS: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII scope tracking an in-flight blocking disk read (`ReadFile` / `seek_read` /
+/// `SubmitIoRing(..., INFINITE, ...)`) for `stallfeed::layer_waits()`.
+pub(super) struct DiskIoGuard;
+
+impl DiskIoGuard {
+    #[inline]
+    pub(super) fn enter() -> Self {
+        ACTIVE_DISK_READS.fetch_add(1, Relaxed);
+        Self
+    }
+}
+
+impl Drop for DiskIoGuard {
+    #[inline]
+    fn drop(&mut self) {
+        ACTIVE_DISK_READS.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Returns `true` while any DirectStorage worker is blocked inside an OS disk read.
+#[inline]
+pub(super) fn disk_io_wait_open() -> bool {
+    ACTIVE_DISK_READS.load(Relaxed) > 0
+}
 
 pub(super) fn stats() -> [u64; 5] {
     [
@@ -168,6 +197,7 @@ pub(super) fn raise_with_for_test(available: bool) -> Guard {
 // preemption outside it still count.
 #[inline]
 pub(super) fn file_read<T>(read: impl FnOnce() -> T) -> T {
+    let _io_guard = DiskIoGuard::enter();
     #[cfg(test)]
     FILE_READ_CALLS.set(FILE_READ_CALLS.get().saturating_add(1));
     let Some(Active::High { start, file }) = ACTIVE.get() else {

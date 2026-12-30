@@ -65,6 +65,17 @@ pub fn ntreadfile_hooked() -> bool {
     ioring::ntreadfile_hooked()
 }
 
+/// Returns `true` while any DirectStorage worker is blocked inside an OS disk read (`BNT-099`).
+#[inline]
+pub(crate) fn disk_io_wait_open() -> bool {
+    shield::disk_io_wait_open()
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_disk_read<T>(f: impl FnOnce() -> T) -> T {
+    shield::file_read(f)
+}
+
 use stats::{Phase, Served, Stamp};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
