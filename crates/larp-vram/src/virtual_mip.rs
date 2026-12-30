@@ -28,6 +28,10 @@ pub const FINE_TILE_HEAP_LOW_BYTES: u64 = 4 << 20;
 /// Minimum free tiles (`128 * 64 KiB = 8 MiB`) before `CardTexTilesFine`
 /// defrag/reclaim backpressure activates above a 50% free-tile ratio.
 pub const FINE_TILE_DEFRAG_MIN_FREE_TILES: u64 = 128;
+/// Absolute stranded-free ceiling (`4096 * 64 KiB = 256 MiB`) that activates
+/// `CardTexTilesFine` defrag/reclaim backpressure even while `free <= live`
+/// (e.g. `BNT-141`: `12,806` free / `800 MiB` vs `13,690` live / `856 MiB`).
+pub const FINE_TILE_DEFRAG_ABS_FREE_TILES: u64 = 4_096;
 
 /// Returns the `CardTexTilesFine` arena block size (`8 MiB` on `>= 10 GiB`,
 /// `4 MiB` on `< 10 GiB`) so transient fine mips return whole empty heaps
@@ -41,12 +45,16 @@ pub const fn fine_tile_heap_bytes_for_vram(dedicated_vram_bytes: u64) -> u64 {
     }
 }
 
-/// Returns `true` when `CardTexTilesFine` free-tile ratio exceeds `50%` with
-/// at least [`FINE_TILE_DEFRAG_MIN_FREE_TILES`] (`8 MiB`) stranded free tiles,
-/// signalling immediate empty-arena reclaim and compaction/eviction backpressure.
+/// Returns `true` when `CardTexTilesFine` holds at least
+/// [`FINE_TILE_DEFRAG_MIN_FREE_TILES`] (`8 MiB`) free tiles AND either exceeds a
+/// `50%` free-tile ratio (`free_tiles > live_tiles`) or reaches the absolute
+/// [`FINE_TILE_DEFRAG_ABS_FREE_TILES`] (`256 MiB`) stranded-free ceiling
+/// (`BNT-141`), signalling immediate empty-arena reclaim (respecting
+/// `creation_cooldown`) and `Tight` live-unmap cadence.
 #[inline]
 pub const fn fine_tile_defrag_pressure(live_tiles: u64, free_tiles: u64) -> bool {
-    free_tiles >= FINE_TILE_DEFRAG_MIN_FREE_TILES && free_tiles > live_tiles
+    free_tiles >= FINE_TILE_DEFRAG_MIN_FREE_TILES
+        && (free_tiles > live_tiles || free_tiles >= FINE_TILE_DEFRAG_ABS_FREE_TILES)
 }
 
 /// Returns `true` when an empty `CardTexTilesFine` arena heap should be released
@@ -673,6 +681,11 @@ mod tests {
         assert!(fine_tile_defrag_pressure(64, 128));
         assert!(!fine_tile_defrag_pressure(128, 128));
         assert!(!fine_tile_defrag_pressure(256, 192));
+        // BNT-141: >=256 MiB (4096 tiles) stranded free triggers pressure even while free <= live,
+        // without triggering churn below 256 MiB on healthy large live pools.
+        assert!(!fine_tile_defrag_pressure(13_690, FINE_TILE_DEFRAG_ABS_FREE_TILES - 1));
+        assert!(fine_tile_defrag_pressure(13_690, FINE_TILE_DEFRAG_ABS_FREE_TILES));
+        assert!(fine_tile_defrag_pressure(13_690, 12_806));
 
         // Empty-arena immediate release prevents stranding under churn.
         assert!(!should_reclaim_empty_fine_heap(0, 0, 256, true));
