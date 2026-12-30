@@ -929,8 +929,54 @@ static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Heaps released per `Kind` since startup (for `compact::tick` & RAM stats).
 static GONE_BY_KIND: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 /// Stage-0 read-only observability counter for live `Kind::CardPinned` heap bytes
-/// across ALL pools (not solely `Pool::Copies`).
+/// across ALL pools (not solely `Pool::Copies`) and active placed piece bytes split
+/// by pool (`[Copies, Bind, RayTracing, Other]`).
 static CARD_PINNED_BYTES: AtomicU64 = AtomicU64::new(0);
+static CARD_PINNED_USED_BY_POOL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CardPinnedBreakdown {
+    pub(crate) heap_bytes: u64,
+    pub(crate) free_bytes: Option<u64>,
+    pub(crate) copies_bytes: u64,
+    pub(crate) bind_bytes: u64,
+    pub(crate) rt_bytes: u64,
+    pub(crate) other_bytes: u64,
+}
+
+#[inline]
+const fn card_pinned_pool_slot(pool: crate::hostmem::Pool) -> usize {
+    match pool {
+        crate::hostmem::Pool::Copies => 0,
+        crate::hostmem::Pool::Bind => 1,
+        crate::hostmem::Pool::RayTracing => 2,
+        _ => 3,
+    }
+}
+
+#[inline]
+fn note_card_pinned_piece_in(
+    slots: &[AtomicU64; 4],
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    len: u64,
+    add: bool,
+) {
+    if kind != Kind::CardPinned {
+        return;
+    }
+    let slot = &slots[card_pinned_pool_slot(pool)];
+    if add {
+        slot.fetch_add(len, Ordering::Relaxed);
+    } else {
+        slot.fetch_sub(len, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn note_card_pinned_piece(kind: Kind, pool: crate::hostmem::Pool, len: u64, add: bool) {
+    note_card_pinned_piece_in(&CARD_PINNED_USED_BY_POOL, kind, pool, len, add);
+}
 
 #[inline]
 fn note_heap_gone(kind: usize, hs: u64) {
@@ -940,10 +986,21 @@ fn note_heap_gone(kind: usize, hs: u64) {
     }
 }
 
-/// Live `Kind::CardPinned` heap bytes allocated across ALL pools (lock-free, Stage-0 telemetry).
-#[inline]
-pub(crate) fn card_pinned_bytes() -> u64 {
-    CARD_PINNED_BYTES.load(Ordering::Relaxed)
+/// Snapshot of live `Kind::CardPinned` heap, free (`try_lock`, `None` if contended),
+/// and per-pool active piece bytes (Stage-0 telemetry).
+pub(crate) fn card_pinned_breakdown() -> CardPinnedBreakdown {
+    let free_bytes = POOLS[Kind::CardPinned as usize]
+        .try_lock()
+        .ok()
+        .map(|p| p.total_free);
+    CardPinnedBreakdown {
+        heap_bytes: CARD_PINNED_BYTES.load(Ordering::Relaxed),
+        free_bytes,
+        copies_bytes: CARD_PINNED_USED_BY_POOL[0].load(Ordering::Relaxed),
+        bind_bytes: CARD_PINNED_USED_BY_POOL[1].load(Ordering::Relaxed),
+        rt_bytes: CARD_PINNED_USED_BY_POOL[2].load(Ordering::Relaxed),
+        other_bytes: CARD_PINNED_USED_BY_POOL[3].load(Ordering::Relaxed),
+    }
 }
 static BURST_KEPT_BY_KIND: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 static BURST_DROP_BY_KIND: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
@@ -3145,6 +3202,7 @@ impl Piece {
             // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
             let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
             crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
+            note_card_pinned_piece(piece.kind, piece.pool, piece.len, false);
             give(piece.kind as usize, piece.heap, piece.at, piece.len);
         }
         left
@@ -3327,6 +3385,7 @@ fn attach_piece(
     // its own, and releases it when it destroys the buffer.
     let attached = unsafe { buffer.SetPrivateDataInterface(&KEY, &unknown) };
     crate::hostmem::piece(pool, kind.place(), len);
+    note_card_pinned_piece(kind, pool, len, true);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
     if let Err(err) = attached {
         // No caller has seen this buffer. Drop `buffer` FIRST while its
@@ -3450,6 +3509,7 @@ pub(crate) fn tiles_fuller(pool_kind: crate::hostmem::Pool, len: u64, than: (usi
         crate::residency::set_heap(&host.device, &heap, residency_priority(kind));
     }
     crate::hostmem::piece(pool_kind, kind.place(), len);
+    note_card_pinned_piece(kind, pool_kind, len, true);
     Some(Tiles { heap: Some(heap), number, at, len, kind, pool: pool_kind })
 }
 
@@ -3561,6 +3621,7 @@ impl Drop for Tiles {
         // refcount `>= 2 -> >= 1` and final `DestroyHeap` ALWAYS runs off-thread.
         drop(self.heap.take());
         crate::hostmem::piece_back(self.pool, self.kind.place(), self.len);
+        note_card_pinned_piece(self.kind, self.pool, self.len, false);
         put_back(self.kind as usize, self.number, self.at, self.len);
     }
 }
@@ -3574,6 +3635,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     }
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
+    note_card_pinned_piece(kind, pool, len, true);
     Some(Tiles { heap: Some(heap), number, at, len, kind, pool })
 }
 
@@ -4509,5 +4571,38 @@ mod tests {
         let all = drain_retired_matching(&mut q2, true, |&(is_card, _)| is_card);
         assert_eq!(all, vec![(true, 1), (false, 2), (true, 3)]);
         assert!(q2.is_empty());
+    }
+
+    #[test]
+    fn card_pinned_pool_slot_and_breakdown_accounting() {
+        use super::{card_pinned_pool_slot, note_card_pinned_piece_in, Kind};
+        use crate::hostmem::Pool;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        assert_eq!(card_pinned_pool_slot(Pool::Copies), 0);
+        assert_eq!(card_pinned_pool_slot(Pool::Bind), 1);
+        assert_eq!(card_pinned_pool_slot(Pool::RayTracing), 2);
+        assert_eq!(card_pinned_pool_slot(Pool::Textures), 3);
+        assert_eq!(card_pinned_pool_slot(Pool::AliasPool), 3);
+
+        let slots = [const { AtomicU64::new(0) }; 4];
+        note_card_pinned_piece_in(&slots, Kind::Card, Pool::Copies, 4 << 20, true);
+        note_card_pinned_piece_in(&slots, Kind::CardTransient, Pool::Bind, 2 << 20, true);
+        assert_eq!(slots.iter().map(|a| a.load(Ordering::Relaxed)).collect::<Vec<_>>(), vec![0, 0, 0, 0]);
+
+        note_card_pinned_piece_in(&slots, Kind::CardPinned, Pool::Copies, 8 << 20, true);
+        note_card_pinned_piece_in(&slots, Kind::CardPinned, Pool::Bind, 2 << 20, true);
+        note_card_pinned_piece_in(&slots, Kind::CardPinned, Pool::RayTracing, 16 << 20, true);
+        note_card_pinned_piece_in(&slots, Kind::CardPinned, Pool::Textures, 1 << 20, true);
+        assert_eq!(
+            slots.iter().map(|a| a.load(Ordering::Relaxed)).collect::<Vec<_>>(),
+            vec![8 << 20, 2 << 20, 16 << 20, 1 << 20]
+        );
+
+        note_card_pinned_piece_in(&slots, Kind::CardPinned, Pool::Copies, 8 << 20, false);
+        note_card_pinned_piece_in(&slots, Kind::CardPinned, Pool::Bind, 2 << 20, false);
+        note_card_pinned_piece_in(&slots, Kind::CardPinned, Pool::RayTracing, 16 << 20, false);
+        note_card_pinned_piece_in(&slots, Kind::CardPinned, Pool::Textures, 1 << 20, false);
+        assert_eq!(slots.iter().map(|a| a.load(Ordering::Relaxed)).collect::<Vec<_>>(), vec![0, 0, 0, 0]);
     }
 }

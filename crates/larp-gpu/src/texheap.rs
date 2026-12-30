@@ -250,15 +250,23 @@ pub(crate) fn refuse_backoff_enabled() -> bool {
     })
 }
 
+/// Lock-free `over_budget` check (never issues a DXGI syscall when called
+/// under `D3D12MA::BlockVector::m_Mutex`).
+#[inline]
+fn cached_over_budget() -> bool {
+    crate::cardmem::cached_figures().is_some_and(|f| f.over_budget())
+}
+
 /// Returns the protected `small` spare heap floor (`1` on `low_vram` / `ultra_low_vram`
-/// unless true OOM, `CommitPressure::Critical`, device lost, UMA low host RAM,
-/// `LARP_TEXHEAP_SPARES=0`, or `LARP_TEXHEAP_SMALL_FLOOR=0`).
+/// unless `ultra_low_vram && over_budget`, true OOM, `CommitPressure::Critical`,
+/// device lost, UMA low host RAM, `LARP_TEXHEAP_SPARES=0`, or `LARP_TEXHEAP_SMALL_FLOOR=0`).
 /// Keeps `1 x 4 MiB` (`ultra_low_vram`) or `1 x 8 MiB` (`low_vram`) resident to
 /// eliminate synchronous 55–82 ms `CreateHeap` stalls during texture streaming.
 #[inline]
 const fn small_spare_floor(
     low_vram: bool,
     ultra_low_vram: bool,
+    over_budget: bool,
     commit_critical: bool,
     is_oom_or_lost: bool,
     floor_enabled: bool,
@@ -266,6 +274,7 @@ const fn small_spare_floor(
     uma_low_ram: bool,
 ) -> usize {
     if (low_vram || ultra_low_vram)
+        && !(ultra_low_vram && over_budget)
         && !commit_critical
         && !is_oom_or_lost
         && floor_enabled
@@ -289,6 +298,7 @@ fn small_spare_floor_now() -> usize {
     small_spare_floor(
         cached_low_vram(),
         cached_ultra_low_vram(),
+        cached_over_budget(),
         commit_critical,
         crate::heaps::device_lost(),
         small_floor_enabled(),
@@ -303,7 +313,8 @@ fn small_spare_floor_now() -> usize {
 ///   them to `st.garbage` under `over_target` / `trim_cooldown` / preemptive `TRIM_EXCESS`
 ///   (`501..600` drops vs `524..584` misses on `8 GB 4K`, incl. a `10 x 8 MiB = 629.5 ms`
 ///   `CreateHeap` storm across `0.7 s` right after `over-budget reclaim`).
-/// - `ultra_low_vram` (`<= 4.5 GiB`): retains `4 x <= 8 MiB = 32 MiB` (unchanged for `3 GB`).
+/// - `ultra_low_vram` (`<= 4.5 GiB`): retains `4 x <= 8 MiB = 32 MiB` below budget, and drops
+///   to `0` when `over_budget` (`BNT-144`: reclaims `24–32 MiB` off the `BNT-095` cliff).
 /// - Idle `>= 15 s` under `>75%` pressure and non-OOM explicit drains cap back to `4` (`32 MiB`),
 ///   and OOM / `CommitPressure::Critical` / device-lost / unfocused `>= 15 s` drain to `0`.
 const REG_RECYCLE_FLOOR_LOW: usize = 16;
@@ -314,6 +325,7 @@ const REG_RECYCLE_FLOOR_IDLE: usize = 4;
 const fn reg_recycle_floor(
     low_vram: bool,
     ultra_low_vram: bool,
+    over_budget: bool,
     regular_block: u64,
     commit_critical: bool,
     is_oom_or_lost: bool,
@@ -327,7 +339,7 @@ const fn reg_recycle_floor(
         && !uma_low_ram
     {
         if ultra_low_vram {
-            REG_RECYCLE_FLOOR_ULTRA
+            if over_budget { 0 } else { REG_RECYCLE_FLOOR_ULTRA }
         } else if low_vram {
             REG_RECYCLE_FLOOR_LOW
         } else {
@@ -358,6 +370,7 @@ fn reg_recycle_floor_now(regular_block: u64) -> usize {
     reg_recycle_floor(
         cached_low_vram(),
         cached_ultra_low_vram(),
+        cached_over_budget(),
         regular_block,
         commit_critical,
         crate::heaps::device_lost(),
@@ -6133,18 +6146,22 @@ mod tests {
         assert!(!parse_small_floor_enabled(Some("FALSE")));
         assert!(!parse_small_floor_enabled(Some("no")));
 
-        // ultra_low_vram (3 GB) and low_vram (8 GB) keep 1 small spare under normal / over-target pressure.
-        assert_eq!(small_spare_floor(false, true, false, false, true, true, false), 1);
-        assert_eq!(small_spare_floor(true, false, false, false, true, true, false), 1);
-        assert_eq!(small_spare_floor(true, true, false, false, true, true, false), 1);
+        // ultra_low_vram (3 GB) and low_vram (8 GB) keep 1 small spare below budget;
+        // ultra_low_vram drops to 0 when over_budget (BNT-144), while 8 GB keeps 1.
+        assert_eq!(small_spare_floor(false, true, false, false, false, true, true, false), 1);
+        assert_eq!(small_spare_floor(true, false, false, false, false, true, true, false), 1);
+        assert_eq!(small_spare_floor(true, true, false, false, false, true, true, false), 1);
+        assert_eq!(small_spare_floor(true, true, true, false, false, true, true, false), 0);
+        assert_eq!(small_spare_floor(false, true, true, false, false, true, true, false), 0);
+        assert_eq!(small_spare_floor(true, false, true, false, false, true, true, false), 1);
         // 12 GB+ stays unchanged (0 floor).
-        assert_eq!(small_spare_floor(false, false, false, false, true, true, false), 0);
+        assert_eq!(small_spare_floor(false, false, false, false, false, true, true, false), 0);
         // Drops to 0 on CommitPressure::Critical, OOM/device_lost, kill-switch off, spares=0, or UMA low RAM.
-        assert_eq!(small_spare_floor(true, true, true, false, true, true, false), 0);
-        assert_eq!(small_spare_floor(true, true, false, true, true, true, false), 0);
-        assert_eq!(small_spare_floor(true, true, false, false, false, true, false), 0);
-        assert_eq!(small_spare_floor(true, true, false, false, true, false, false), 0);
-        assert_eq!(small_spare_floor(true, true, false, false, true, true, true), 0);
+        assert_eq!(small_spare_floor(true, true, false, true, false, true, true, false), 0);
+        assert_eq!(small_spare_floor(true, true, false, false, true, true, true, false), 0);
+        assert_eq!(small_spare_floor(true, true, false, false, false, false, true, false), 0);
+        assert_eq!(small_spare_floor(true, true, false, false, false, true, false, false), 0);
+        assert_eq!(small_spare_floor(true, true, false, false, false, true, true, true), 0);
 
         // On ultra_low_vram (8/4 MiB blocks), effective=0/1 retains exactly 1x 4 MiB small spare.
         assert_eq!(small_bucket_target_with_floor(0, true, true, true, 1), 1);
@@ -6216,21 +6233,25 @@ mod tests {
 
         const MIB: u64 = 1024 * 1024;
         // 8 GB low_vram retains up to 16 x 8 MiB (128 MiB) during bursts, shedding to 4 when idle;
-        // <= 4.5 GiB ultra_low_vram stays at 4 x <= 8 MiB (32 MiB).
-        assert_eq!(reg_recycle_floor(true, false, 8 * MIB, false, false, true, false), 16);
-        assert_eq!(reg_recycle_floor(true, true, 8 * MIB, false, false, true, false), 4);
-        assert_eq!(reg_recycle_floor(false, true, 8 * MIB, false, false, true, false), 4);
+        // <= 4.5 GiB ultra_low_vram keeps 4 x <= 8 MiB (32 MiB) below budget and drops to 0 when
+        // over_budget (BNT-144).
+        assert_eq!(reg_recycle_floor(true, false, false, 8 * MIB, false, false, true, false), 16);
+        assert_eq!(reg_recycle_floor(true, false, true, 8 * MIB, false, false, true, false), 16);
+        assert_eq!(reg_recycle_floor(true, true, false, 8 * MIB, false, false, true, false), 4);
+        assert_eq!(reg_recycle_floor(false, true, false, 8 * MIB, false, false, true, false), 4);
+        assert_eq!(reg_recycle_floor(true, true, true, 8 * MIB, false, false, true, false), 0);
+        assert_eq!(reg_recycle_floor(false, true, true, 8 * MIB, false, false, true, false), 0);
         assert_eq!(reg_recycle_idle_floor(16), 4);
         assert_eq!(reg_recycle_idle_floor(4), 4);
         assert_eq!(reg_recycle_idle_floor(0), 0);
         // > 8 MiB blocks (12 GB 32 MiB, >= 13 GB 64 MiB) keep 0.
-        assert_eq!(reg_recycle_floor(true, false, 32 * MIB, false, false, true, false), 0);
-        assert_eq!(reg_recycle_floor(false, false, 8 * MIB, false, false, true, false), 0);
+        assert_eq!(reg_recycle_floor(true, false, false, 32 * MIB, false, false, true, false), 0);
+        assert_eq!(reg_recycle_floor(false, false, false, 8 * MIB, false, false, true, false), 0);
         // Disabled on CommitPressure::Critical, device lost/OOM, spares off, or UMA low RAM.
-        assert_eq!(reg_recycle_floor(true, false, 8 * MIB, true, false, true, false), 0);
-        assert_eq!(reg_recycle_floor(true, false, 8 * MIB, false, true, true, false), 0);
-        assert_eq!(reg_recycle_floor(true, false, 8 * MIB, false, false, false, false), 0);
-        assert_eq!(reg_recycle_floor(true, false, 8 * MIB, false, false, true, true), 0);
+        assert_eq!(reg_recycle_floor(true, false, false, 8 * MIB, true, false, true, false), 0);
+        assert_eq!(reg_recycle_floor(true, false, false, 8 * MIB, false, true, true, false), 0);
+        assert_eq!(reg_recycle_floor(true, false, false, 8 * MIB, false, false, false, false), 0);
+        assert_eq!(reg_recycle_floor(true, false, false, 8 * MIB, false, false, true, true), 0);
 
         let reg = SpareSpec { size: 8 * MIB, alignment: 65536, flags: 0x1044 };
         let small = SpareSpec { size: 4 * MIB, alignment: 65536, flags: 0x1044 };

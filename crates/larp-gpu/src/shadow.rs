@@ -3662,14 +3662,21 @@ pub(crate) fn memory_line() {
         numbered[3] >> 20,
     );
     let (slab_live, slab_res) = crate::ownedslab::stage0_bytes();
-    let cardpinned = crate::heaps::card_pinned_bytes();
+    let cp = crate::heaps::card_pinned_breakdown();
     let (owned_comm, uploaded_uav) = crate::host::pool_copies_committed_bytes();
+    let free_str = cp.free_bytes.map_or_else(|| "busy".to_owned(), |v| v.to_string());
     tracing::info!(
         "  Pool::Copies breakdown: owned_slab_live_bytes={} owned_slab_reserved_bytes={} cardpinned_all_pools_bytes={} \
-         owned_committed_cum_bytes={} uploaded_uav_cum_bytes={}",
+         cardpinned_copies_bytes={} cardpinned_bind_bytes={} cardpinned_rt_bytes={} cardpinned_other_bytes={} \
+         cardpinned_free_bytes={} owned_committed_cum_bytes={} uploaded_uav_cum_bytes={}",
         slab_live,
         slab_res,
-        cardpinned,
+        cp.heap_bytes,
+        cp.copies_bytes,
+        cp.bind_bytes,
+        cp.rt_bytes,
+        cp.other_bytes,
+        free_str,
         owned_comm,
         uploaded_uav,
     );
