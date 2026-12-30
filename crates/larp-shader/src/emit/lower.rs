@@ -23211,9 +23211,12 @@ impl<'a> Lower<'a> {
     /// Guards AMD RDNA2 `amdxc64.dll` against miscompiling signed-bool-to-float conversions
     /// (`sitofp i1 -> f32` yielding `+1.0` instead of `-1.0` on `117143a278e9a631`, `A-20` /
     /// `20-tequila a3fb8f0e`). Rewrites `v_cvt_f32_i32` over `sext i1` or `select(c, -1, 0)`
-    /// into an explicit float `select` strictly on `host_amd() && host_rdna2()`.
+    /// into an explicit float `select` strictly on `host_amd() && host_rdna2()` and scoped
+    /// to `ScreenSpaceBentConesCheckerboard` (`0x1171_43a2_78e9_a631`) to match upstream.
     fn rdna2_bool_sign_f32(&mut self, c: usize, a: V) -> Option<V> {
-        if !(host_amd() && host_rdna2()) {
+        const RDNA2_BENT_CONES_HASH: u64 = 0x1171_43a2_78e9_a631;
+        if !(host_amd() && host_rdna2() && super::by_hash::current_hash() == RDNA2_BENT_CONES_HASH)
+        {
             return None;
         }
         let V::Inst(id) = a else {
@@ -38066,7 +38069,8 @@ mod lane_a_lower_tests {
     #[test]
     fn rdna2_bool_sign_f32_avoids_sitofp_i1_on_rdna2_only() {
         let words = [0x7E02_0B00, 0xBF81_0000]; // v_cvt_f32_i32 v1, v0; s_endpgm
-        let run_case = |amd: bool, rdna2: bool, use_sext: bool| -> Vec<Op> {
+        let run_case = |amd: bool, rdna2: bool, hash: u64, use_sext: bool| -> Vec<Op> {
+            let _h = super::super::by_hash::enter_hash(hash);
             let prev_amd = super::TEST_HOST_AMD.replace(Some(amd));
             let prev_rdna2 = super::TEST_HOST_RDNA2.replace(Some(rdna2));
             let ops = run_cs_lower(&words, |l, p| {
@@ -38090,10 +38094,16 @@ mod lane_a_lower_tests {
             super::TEST_HOST_AMD.set(prev_amd);
             ops
         };
+        const TARGET: u64 = 0x1171_43a2_78e9_a631;
         for use_sext in [false, true] {
-            let nv = run_case(false, false, use_sext);
+            let nv = run_case(false, false, TARGET, use_sext);
             assert!(nv.iter().any(|op| matches!(op, Op::Cast(Cast::SiToFp, _))));
-            let rdna2 = run_case(true, true, use_sext);
+            let rdna2_other = run_case(true, true, 0xdead_beef_cafe_babe, use_sext);
+            assert!(
+                rdna2_other.iter().any(|op| matches!(op, Op::Cast(Cast::SiToFp, _))),
+                "RDNA2 bool-sign guard must stay scoped to 117143a278e9a631 (use_sext={use_sext})"
+            );
+            let rdna2 = run_case(true, true, TARGET, use_sext);
             assert!(
                 !rdna2.iter().any(|op| matches!(op, Op::Cast(Cast::SiToFp, _))),
                 "RDNA2 must lower bool-sign v_cvt_f32_i32 via float select, not SiToFp (use_sext={use_sext})"

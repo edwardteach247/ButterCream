@@ -83,6 +83,12 @@ impl Module {
             return None;
         }
         // Require undef element-offset (`args[3]`), constant mask (`args[4]`) & alignment (`args[5]`).
+        let V::Const(elem_ci) = args[3] else {
+            return None;
+        };
+        if !matches!(self.consts[elem_ci as usize].1, Const::Undef) {
+            return None;
+        }
         let (_, mask_u64) = self.int_k(args[4])?;
         let (_, align_u64) = self.int_k(args[5])?;
         let mask = u8::try_from(mask_u64).ok()?;

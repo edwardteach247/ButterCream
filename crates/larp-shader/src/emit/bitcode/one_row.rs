@@ -39,6 +39,7 @@ const SEE_LANES: &[&str] = &[
     "threadId.",
     "atomicCompareExchange",
     "bufferUpdateCounter",
+    "barrier",
 ];
 
 /// DXIL `unary.*` opcodes for coarse/fine screen-space derivatives (`ddx`/`ddy`).

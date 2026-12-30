@@ -1806,8 +1806,9 @@ impl Shader {
             // After cleanup so dead wave/quad/LDS uses no longer block 2D/3D -> 1D linearization.
             if is_compute
                 && self.wave_size.is_none()
-                && super::lower::host_amd()
-                && !super::on_wine()
+                && self.lds_dwords == 0
+                && self.lds.is_none()
+                && super::row_groups()
                 && let Some(threads) = self.threads
                 && self.m.one_row(threads)
             {
@@ -1845,8 +1846,9 @@ impl Shader {
             // After cleanup so dead wave/quad/LDS uses no longer block 2D/3D -> 1D linearization.
             if is_compute
                 && self.wave_size.is_none()
-                && super::lower::host_amd()
-                && !super::on_wine()
+                && self.lds_dwords == 0
+                && self.lds.is_none()
+                && super::row_groups()
                 && let Some(threads) = self.threads
                 && self.m.one_row(threads)
             {
@@ -2338,10 +2340,12 @@ impl Shader {
             }
             resources = Some(self.m.md_node(vec![srvs, uavs, cbvs, samplers]));
             // PSV0 lists them as the module does: CBVs, samplers, SRVs, UAVs.
+            // Both raw UAVs (`kind=7`) and structured-with-counter UAVs (`kind=9`, e.g. NVAPI
+            // `u127, space99`) belong in the UAV band (`3`) after SRVs (`2`).
             bindings.sort_by_key(|b| match b.kind {
                 2 => 0,
                 1 => 1,
-                7 => 3,
+                7 | 9 => 3,
                 _ => 2,
             });
         }

@@ -1687,7 +1687,7 @@ impl Module {
                                     changed = true;
                                 } else {
                                     let t_k = self.bool(true);
-                                    self.insts[i as usize].op = Op::Bin(Bin::Xor, c, t_k);
+                                    deferred_ops.push((i, Op::Bin(Bin::Xor, c, t_k)));
                                     changed = true;
                                 }
                             }

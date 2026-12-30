@@ -536,6 +536,20 @@ pub fn pack_compute_groups() -> u32 {
     })
 }
 
+/// `LARP_ROW_GROUPS` (`S-23` / `BNT-104`): linearize eligible 2D/3D compute threadgroups
+/// into one row `[X*Y*Z, 1, 1]` via `emit::bitcode::one_row`.
+/// Default OFF (`false`) while bisecting `BNT-104` (AMD RDNA2 cyan/green horizontal grid
+/// corruption + `0x887A0006` hang in W29); explicit `LARP_ROW_GROUPS=1` opts in for A/B.
+pub fn row_groups() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    match *ASKED.get_or_init(|| {
+        switch_word(std::env::var("LARP_ROW_GROUPS").ok().as_deref())
+    }) {
+        Some(on) => on,
+        None => false,
+    }
+}
+
 thread_local! {
     static LAST_PACKED_GROUPS: std::cell::Cell<Option<(u32, PackedShape)>> =
         const { std::cell::Cell::new(None) };
