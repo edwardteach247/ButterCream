@@ -2596,8 +2596,9 @@ pub(crate) fn host_amd() -> bool {
 
 /// Cross-boundary handoff class requiring shared `LAYOUT_COMMON`
 /// (`D3D12_BARRIER_LAYOUT_COMMON == D3D12_BARRIER_LAYOUT_PRESENT == 0`)
-/// instead of queue-local `LAYOUT_DIRECT_COMMON` (`WL-S05`, ref `09-darner` `e2862ff6`).
+/// instead of queue-local `LAYOUT_DIRECT_COMMON` (`WL-S05`, ref `09-darner` PR #1340).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // External queue/upscaler/Present callers outside `barriers.rs` adopt in W28+.
 pub(crate) enum RestHandoff {
     /// Stays on the `DIRECT` queue across submissions (preserves AMD DCC/HTILE).
     DirectOnly,
@@ -2605,7 +2606,7 @@ pub(crate) enum RestHandoff {
     ComputeQueue,
     /// Crosses to a hardware `COPY` queue.
     CopyQueue,
-    /// Handed to upscaler, Ray Reconstruction, Frame Generation, or capture/copyback.
+    /// Handed to upscaler, Ray Reconstruction, or Frame Generation.
     UpscalerOrFg,
     /// Handed to swapchain `Present` (`D3D12_BARRIER_LAYOUT_PRESENT == COMMON`).
     Present,
@@ -2615,6 +2616,7 @@ pub(crate) enum RestHandoff {
 /// graphics-only render target or depth-stencil buffer eligible to rest in
 /// `LAYOUT_DIRECT_COMMON` on AMD (never `ALLOW_SIMULTANEOUS_ACCESS`).
 #[inline]
+#[allow(dead_code)] // Shared helper for external `host.rs`/`resource.rs` RT/DSV resting callers.
 pub(crate) fn is_graphics_target_flags(flags: u32) -> bool {
     const RT: u32 = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as u32;
     const DS: u32 = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32;
@@ -2641,26 +2643,6 @@ pub(crate) fn resting_common_layout(
     }
 }
 
-/// Resting common layout for a general graphics-only RT/DSV (`WL-S05`):
-/// `LAYOUT_DIRECT_COMMON` on AMD when async compute is disabled and the host
-/// resource is not a promoted UAV (`!promoted_rt`) nor `ALLOW_SIMULTANEOUS_ACCESS`;
-/// `LAYOUT_COMMON` otherwise.
-#[inline]
-fn graphics_target_rest(
-    is_amd: bool,
-    async_compute: bool,
-    made_flags: u32,
-    promoted_rt: bool,
-) -> u32 {
-    let is_gfx_target = is_graphics_target_flags(made_flags) && !promoted_rt;
-    let handoff = if async_compute {
-        RestHandoff::ComputeQueue
-    } else {
-        RestHandoff::DirectOnly
-    };
-    resting_common_layout(is_amd, is_gfx_target, handoff)
-}
-
 /// Resting layout for `depth_unordered` depth buffers: `LAYOUT_DIRECT_COMMON`
 /// on AMD when async compute is off, `LAYOUT_COMMON` otherwise so cross-queue
 /// `DIRECT <-> COMPUTE` transitions never mismatch queue-exclusive layouts.
@@ -2675,11 +2657,10 @@ fn depth_unordered_rest(is_amd: bool, async_compute: bool) -> u32 {
 }
 
 /// Emits a `LAYOUT_DIRECT_COMMON -> LAYOUT_COMMON` handoff barrier only when
-/// `current_layout == LAYOUT_DIRECT_COMMON` and `handoff != RestHandoff::DirectOnly`
-/// (cross-queue `COMPUTE`/`COPY`, upscaler/RR/FG/capture/copyback, or `Present`).
-/// Increments `graph::C_AMD_DIRECT_COMMON_HANDOFFS` on every emitted handoff.
+/// `current_layout == LAYOUT_DIRECT_COMMON` and `handoff != RestHandoff::DirectOnly`.
 #[inline]
-pub(crate) fn handoff_from_direct_common(
+#[allow(dead_code)] // Shared helper for external queue/upscaler/Present handoff call sites.
+pub(crate) fn transition_to_common_for_handoff(
     resource: *mut core::ffi::c_void,
     sub: [u32; 6],
     current_layout: u32,
@@ -2688,7 +2669,6 @@ pub(crate) fn handoff_from_direct_common(
     if current_layout != LAYOUT_DIRECT_COMMON || handoff == RestHandoff::DirectOnly {
         return None;
     }
-    graph::count(graph::C_AMD_DIRECT_COMMON_HANDOFFS, 1);
     Some(Texture {
         sync: [SYNC_ALL, SYNC_ALL],
         access: [ACCESS_COMMON, ACCESS_COMMON],
@@ -2697,93 +2677,6 @@ pub(crate) fn handoff_from_direct_common(
         sub,
         flags: 0,
     })
-}
-
-/// Promotes intra-call `L_prev -> LAYOUT_COMMON -> ... -> L_next` resting runs on
-/// eligible general graphics-only RTs/DSVs to `LAYOUT_DIRECT_COMMON` on AMD
-/// (`!async_compute && direct`), keeping entry (`L_prev`) and exit (`L_next`)
-/// layouts untouched so concurrent command-list recording can never observe a
-/// `COMMON` vs `DIRECT_QUEUE_COMMON` mismatch (`id=1334`). Open-ended runs
-/// (ending in `LAYOUT_COMMON` / `Present`) remain in `LAYOUT_COMMON`.
-fn promote_direct_common_bridges(
-    textures: &mut [Texture],
-    no_elide: &[bool],
-    is_amd: bool,
-    async_compute: bool,
-    direct: bool,
-    mut is_eligible: impl FnMut(usize) -> bool,
-) -> u64 {
-    if !is_amd || async_compute || !direct || textures.len() < 2 {
-        return 0;
-    }
-    let mut promoted = 0u64;
-    let len = textures.len();
-    for i in 0..len {
-        if textures[i].layout[1] != LAYOUT_COMMON
-            || textures[i].layout[0] == LAYOUT_COMMON
-            || textures[i].layout[0] == LAYOUT_DIRECT_COMMON
-            || textures[i].layout[0] == LAYOUT_DISPLAYED
-            || textures[i].flags != 0
-            || graph::has_split(textures[i].sync)
-            || no_elide.get(i).copied().unwrap_or(false)
-            || !is_eligible(i)
-            || !pair_legal(textures[i].sync[1], textures[i].access[1], LAYOUT_DIRECT_COMMON)
-        {
-            continue;
-        }
-        let res = textures[i].resource;
-        let sub = textures[i].sub;
-        if res.is_null() {
-            continue;
-        }
-        let mut chain_end = None;
-        let mut ok = true;
-        for j in (i + 1)..len {
-            if textures[j].resource != res || !sub_ranges_overlap(textures[j].sub, sub) {
-                continue;
-            }
-            if textures[j].sub != sub
-                || textures[j].layout[0] != LAYOUT_COMMON
-                || textures[j].flags != 0
-                || graph::has_split(textures[j].sync)
-                || no_elide.get(j).copied().unwrap_or(false)
-                || !pair_legal(textures[j].sync[0], textures[j].access[0], LAYOUT_DIRECT_COMMON)
-            {
-                ok = false;
-                break;
-            }
-            if textures[j].layout[1] == LAYOUT_COMMON {
-                if !pair_legal(textures[j].sync[1], textures[j].access[1], LAYOUT_DIRECT_COMMON) {
-                    ok = false;
-                    break;
-                }
-                continue;
-            }
-            if textures[j].layout[1] == LAYOUT_DISPLAYED {
-                ok = false;
-                break;
-            }
-            chain_end = Some(j);
-            break;
-        }
-        if !ok {
-            continue;
-        }
-        let Some(end) = chain_end else {
-            continue;
-        };
-        textures[i].layout[1] = LAYOUT_DIRECT_COMMON;
-        for k in (i + 1)..=end {
-            if textures[k].resource == res && textures[k].sub == sub {
-                textures[k].layout[0] = LAYOUT_DIRECT_COMMON;
-                if k < end {
-                    textures[k].layout[1] = LAYOUT_DIRECT_COMMON;
-                }
-            }
-        }
-        promoted += 1;
-    }
-    promoted
 }
 
 #[cold]
@@ -2818,14 +2711,6 @@ fn side_special_for(
                 if no_acc { access } else { ACCESS_COMMON },
                 if no_acc { sync } else { sync_with_copy },
             )
-        }
-        LAYOUT_COMMON if depth_unordered && depth_rest_layout == LAYOUT_DIRECT_COMMON => {
-            let cleaned = if (access & ACCESS_UNORDERED_ACCESS) != 0 {
-                access & !ACCESS_UNORDERED_ACCESS
-            } else {
-                access
-            };
-            (LAYOUT_DIRECT_COMMON, cleaned, sync)
         }
         LAYOUT_COMMON | LAYOUT_DIRECT_COMMON | LAYOUT_COMPUTE_COMMON
             if depth_unordered && (access & ACCESS_UNORDERED_ACCESS) != 0 =>
@@ -2865,7 +2750,6 @@ fn side_with_for(
         | (layout == LAYOUT_DISPLAYED)
         | (depth_unordered
             & ((layout == LAYOUT_UNORDERED_ACCESS)
-                | ((layout == LAYOUT_COMMON) & (depth_rest_layout == LAYOUT_DIRECT_COMMON))
                 | (is_common & ((access & ACCESS_UNORDERED_ACCESS) != 0))));
     if special {
         return side_special_for(layout, access, sync, depth_unordered, exact_srv, depth_rest_layout);
@@ -3444,19 +3328,6 @@ pub(crate) fn layout_default_access_sync(layout: u32) -> (u32, u32) {
 pub(crate) fn common_bridge(texture: &ID3D12Resource, sub: [u32; 6], layout: u32) -> [Texture; 2] {
     use windows::core::Interface;
     let resource = texture.as_raw();
-    if let Some(to_common) = handoff_from_direct_common(resource, sub, layout, RestHandoff::UpscalerOrFg) {
-        return [
-            to_common,
-            Texture {
-                sync: [SYNC_ALL, SYNC_ALL],
-                access: [ACCESS_COMMON, ACCESS_COMMON],
-                layout: [LAYOUT_COMMON, LAYOUT_DIRECT_COMMON],
-                resource,
-                sub,
-                flags: 0,
-            },
-        ];
-    }
     let (access, sync) = layout_default_access_sync(layout);
     [
         Texture {
@@ -3488,27 +3359,9 @@ pub(crate) fn common_bridge(texture: &ID3D12Resource, sub: [u32; 6], layout: u32
 /// no layout (the title's last barrier left it UNDEFINED) is taken from
 /// and back to UNDEFINED with no access, as the specification asks.
 pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (Vec<Texture>, Vec<Texture>) {
-    use windows::core::Interface;
     let mut there = Vec::new();
     let mut back = Vec::new();
     for (sub, layout) in texture.layouts() {
-        if layout == LAYOUT_DIRECT_COMMON && access != ACCESS_COPY_DEST {
-            let resource = texture.texture.as_raw();
-            if let Some(to_common) =
-                handoff_from_direct_common(resource, sub, layout, RestHandoff::UpscalerOrFg)
-            {
-                there.push(to_common);
-                back.push(Texture {
-                    sync: [SYNC_ALL, SYNC_ALL],
-                    access: [ACCESS_COMMON, ACCESS_COMMON],
-                    layout: [LAYOUT_COMMON, LAYOUT_DIRECT_COMMON],
-                    resource,
-                    sub,
-                    flags: 0,
-                });
-                continue;
-            }
-        }
         if holds(layout, access) {
             continue;
         }
@@ -6579,28 +6432,6 @@ fn read_into_with_full_impl(
             }
         }
     }
-    if read.textures.len() >= 2 && host_amd() && !crate::queues::compute_queue() {
-        let direct = list.is_none_or(|l| l.alloc_kind() != crate::allocators::COMPUTE);
-        let promoted = promote_direct_common_bridges(
-            &mut read.textures,
-            &read.tex_no_elide,
-            true,
-            false,
-            direct,
-            |i| {
-                read.says
-                    .get(i)
-                    .and_then(|&(at, _)| read.copies.get(at))
-                    .is_some_and(|c| {
-                        graphics_target_rest(true, false, c.desc_meta().0, c.promoted_rt())
-                            == LAYOUT_DIRECT_COMMON
-                    })
-            },
-        );
-        if promoted != 0 {
-            graph::count(graph::C_AMD_DIRECT_COMMON_RESTS, promoted);
-        }
-    }
     if let (Some(acc), Some(t0)) = (sub_ns.as_deref_mut(), t_read_all) {
         let total = t0.elapsed().as_nanos() as u64;
         acc[0] += rbuf_acc;
@@ -7310,20 +7141,13 @@ impl Read {
             };
             (at, tex_raw, depth_unordered, twin_opt)
         };
-        let depth_rest = if depth_unordered && direct {
+        let depth_rest = if depth_unordered {
             depth_unordered_rest(host_amd(), crate::queues::compute_queue())
         } else {
             LAYOUT_COMMON
         };
         let before = side_with_for(r.layout[0], r.access[0], r.sync[0], depth_unordered, exact_srv, depth_rest);
         let mut after = side_with_for(r.layout[1], r.access[1], r.sync[1], depth_unordered, exact_srv, depth_rest);
-        if depth_rest == LAYOUT_DIRECT_COMMON
-            && after.0 == LAYOUT_DIRECT_COMMON
-            && before.0 != LAYOUT_DIRECT_COMMON
-            && r.layout[1] != LAYOUT_DIRECT_COMMON
-        {
-            graph::count(graph::C_AMD_DIRECT_COMMON_RESTS, 1);
-        }
         // `WL-A2` (`26-mandy` `e238ef3a3`, GPL-3.0-or-later): keep non-aliased DLSS-RR
         // G-buffer guide targets in their current layout when the title drops them to
         // `LAYOUT_UNDEFINED` without discard before the upscaler reads them.
@@ -18690,15 +18514,13 @@ mod device_copy_source_tests {
     fn wl_s05_amd_direct_queue_common_resting_layout_and_handoffs() {
         use super::{
             ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_DEPTH_STENCIL_WRITE,
-            ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS,
-            LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_DIRECT_COMMON, LAYOUT_DISPLAYED,
-            LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED,
+            ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, LAYOUT_COMMON,
+            LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_DIRECT_COMMON, LAYOUT_DISPLAYED,
             LAYOUT_UNORDERED_ACCESS, RestHandoff, SYNC_ALL, SYNC_ALL_SHADING,
-            SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_DEPTH_STENCIL, SYNC_PIXEL_SHADING,
-            SYNC_RENDER_TARGET, WHOLE, can_fuse_plane_pass, depth_unordered_rest,
-            depth_written_textures_for, graphics_target_rest, handoff_from_direct_common,
-            is_graphics_target_flags, made_in_for, pair_legal, promote_direct_common_bridges,
-            resting_common_layout, side_with_for, Texture,
+            SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_DEPTH_STENCIL, WHOLE, can_fuse_plane_pass,
+            depth_unordered_rest, depth_written_textures_for, is_graphics_target_flags,
+            made_in_for, pair_legal, resting_common_layout, side_with_for,
+            transition_to_common_for_handoff, Texture,
         };
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
@@ -18716,22 +18538,10 @@ mod device_copy_source_tests {
         assert!(!is_graphics_target_flags(uav));
         assert!(!is_graphics_target_flags(rt | simul));
 
-        // General graphics RT/DSV resting layout matrix (AMD vs NVIDIA/Intel, async compute, promoted UAV).
-        assert_eq!(graphics_target_rest(true, false, rt, false), LAYOUT_DIRECT_COMMON);
-        assert_eq!(graphics_target_rest(true, false, ds, false), LAYOUT_DIRECT_COMMON);
-        assert_eq!(graphics_target_rest(true, false, rt | uav, false), LAYOUT_DIRECT_COMMON);
-        assert_eq!(graphics_target_rest(true, false, rt, true), LAYOUT_COMMON);
-        assert_eq!(graphics_target_rest(true, false, uav, false), LAYOUT_COMMON);
-        assert_eq!(graphics_target_rest(true, false, rt | simul, false), LAYOUT_COMMON);
-        assert_eq!(graphics_target_rest(true, true, rt, false), LAYOUT_COMMON);
-        assert_eq!(graphics_target_rest(false, false, rt, false), LAYOUT_COMMON);
-        assert_eq!(graphics_target_rest(false, false, ds, false), LAYOUT_COMMON);
-
         // AMD rests graphics-only RT/DSV in DIRECT_QUEUE_COMMON across DIRECT submissions only.
         assert_eq!(resting_common_layout(true, true, RestHandoff::DirectOnly), LAYOUT_DIRECT_COMMON);
         assert_eq!(resting_common_layout(false, true, RestHandoff::DirectOnly), LAYOUT_COMMON);
         assert_eq!(resting_common_layout(true, false, RestHandoff::DirectOnly), LAYOUT_COMMON);
-        let (_, handoffs_before) = super::graph::amd_direct_common_stage0_counters();
         for handoff in [
             RestHandoff::ComputeQueue,
             RestHandoff::CopyQueue,
@@ -18739,7 +18549,7 @@ mod device_copy_source_tests {
             RestHandoff::Present,
         ] {
             assert_eq!(resting_common_layout(true, true, handoff), LAYOUT_COMMON);
-            let b = handoff_from_direct_common(
+            let b = transition_to_common_for_handoff(
                 0x4000 as *mut core::ffi::c_void,
                 WHOLE,
                 LAYOUT_DIRECT_COMMON,
@@ -18751,7 +18561,7 @@ mod device_copy_source_tests {
             assert_eq!(b.access, [ACCESS_COMMON, ACCESS_COMMON]);
             assert!(pair_legal(b.sync[0], b.access[0], b.layout[0]));
             assert!(pair_legal(b.sync[1], b.access[1], b.layout[1]));
-            assert!(handoff_from_direct_common(
+            assert!(transition_to_common_for_handoff(
                 0x4000 as *mut core::ffi::c_void,
                 WHOLE,
                 LAYOUT_COMMON,
@@ -18759,28 +18569,22 @@ mod device_copy_source_tests {
             )
             .is_none());
         }
-        assert!(handoff_from_direct_common(
+        assert!(transition_to_common_for_handoff(
             0x4000 as *mut core::ffi::c_void,
             WHOLE,
             LAYOUT_DIRECT_COMMON,
             RestHandoff::DirectOnly,
         )
         .is_none());
-        let (_, handoffs_after) = super::graph::amd_direct_common_stage0_counters();
-        assert!(handoffs_after >= handoffs_before + 4);
 
-        // `depth_unordered` uses DIRECT_QUEUE_COMMON consistently across UAV, COMMON, and UNDEFINED.
+        // `depth_unordered` uses DIRECT_QUEUE_COMMON only on AMD with async compute off.
         let amd_direct = depth_unordered_rest(true, false);
         assert_eq!(amd_direct, LAYOUT_DIRECT_COMMON);
         assert_eq!(depth_unordered_rest(true, true), LAYOUT_COMMON);
         assert_eq!(depth_unordered_rest(false, false), LAYOUT_COMMON);
         assert_eq!(made_in_for(LAYOUT_UNORDERED_ACCESS, true, true, false), LAYOUT_DIRECT_COMMON);
-        assert_eq!(made_in_for(LAYOUT_COMMON, true, true, false), LAYOUT_DIRECT_COMMON);
-        assert_eq!(made_in_for(LAYOUT_UNDEFINED, true, true, false), LAYOUT_DIRECT_COMMON);
         assert_eq!(made_in_for(LAYOUT_UNORDERED_ACCESS, true, true, true), LAYOUT_COMMON);
-        assert_eq!(made_in_for(LAYOUT_COMMON, true, true, true), LAYOUT_COMMON);
         assert_eq!(made_in_for(LAYOUT_UNORDERED_ACCESS, true, false, false), LAYOUT_COMMON);
-        assert_eq!(made_in_for(LAYOUT_COMMON, true, false, false), LAYOUT_COMMON);
         assert_eq!(made_in_for(LAYOUT_DISPLAYED, false, true, false), LAYOUT_COMMON);
 
         let (dl, da, ds_sync) =
@@ -18789,68 +18593,9 @@ mod device_copy_source_tests {
             (dl, da, ds_sync),
             (LAYOUT_DIRECT_COMMON, ACCESS_COMMON, SYNC_COMPUTE_SHADING | SYNC_COPY)
         );
-        let (cl, ca, cs) =
-            side_with_for(LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING, true, true, amd_direct);
-        assert_eq!((cl, ca, cs), (LAYOUT_DIRECT_COMMON, ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING));
         let (pl, pa, ps) =
             side_with_for(LAYOUT_DISPLAYED, ACCESS_COMMON, SYNC_COPY, false, true, amd_direct);
         assert_eq!((pl, pa, ps), (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL));
-
-        // Intra-call general graphics RT/DSV bridge promotion stays in DIRECT_QUEUE_COMMON on AMD only.
-        let mk_tex = |res: usize, sub: [u32; 6], sync: [u32; 2], access: [u32; 2], layout: [u32; 2]| Texture {
-            sync,
-            access,
-            layout,
-            resource: res as *mut core::ffi::c_void,
-            sub,
-            flags: 0,
-        };
-        let mut amd_run = [
-            mk_tex(0x6000, WHOLE, [SYNC_RENDER_TARGET, SYNC_ALL], [ACCESS_RENDER_TARGET, ACCESS_COMMON], [LAYOUT_RENDER_TARGET, LAYOUT_COMMON]),
-            mk_tex(0x6000, WHOLE, [SYNC_ALL, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON], [LAYOUT_COMMON, LAYOUT_COMMON]),
-            mk_tex(0x6000, WHOLE, [SYNC_ALL, SYNC_PIXEL_SHADING], [ACCESS_COMMON, ACCESS_SHADER_RESOURCE], [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE]),
-        ];
-        assert_eq!(promote_direct_common_bridges(&mut amd_run, &[false; 3], true, false, true, |_| true), 1);
-        assert_eq!(amd_run[0].layout, [LAYOUT_RENDER_TARGET, LAYOUT_DIRECT_COMMON]);
-        assert_eq!(amd_run[1].layout, [LAYOUT_DIRECT_COMMON, LAYOUT_DIRECT_COMMON]);
-        assert_eq!(amd_run[2].layout, [LAYOUT_DIRECT_COMMON, LAYOUT_SHADER_RESOURCE]);
-        for b in amd_run {
-            assert!(pair_legal(b.sync[0], b.access[0], b.layout[0]));
-            assert!(pair_legal(b.sync[1], b.access[1], b.layout[1]));
-        }
-
-        // Non-AMD, async compute, non-direct, ineligible, no_elide, overlapping sub, and open-ended runs stay COMMON.
-        for (is_amd, async_c, direct, eligible, no_elide) in [
-            (false, false, true, true, false),
-            (true, true, true, true, false),
-            (true, false, false, true, false),
-            (true, false, true, false, false),
-            (true, false, true, true, true),
-        ] {
-            let mut unchanged = [
-                mk_tex(0x6100, WHOLE, [SYNC_RENDER_TARGET, SYNC_ALL], [ACCESS_RENDER_TARGET, ACCESS_COMMON], [LAYOUT_RENDER_TARGET, LAYOUT_COMMON]),
-                mk_tex(0x6100, WHOLE, [SYNC_ALL, SYNC_PIXEL_SHADING], [ACCESS_COMMON, ACCESS_SHADER_RESOURCE], [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE]),
-            ];
-            assert_eq!(
-                promote_direct_common_bridges(&mut unchanged, &[no_elide, false], is_amd, async_c, direct, |_| eligible),
-                0
-            );
-            assert_eq!(unchanged[0].layout, [LAYOUT_RENDER_TARGET, LAYOUT_COMMON]);
-            assert_eq!(unchanged[1].layout, [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE]);
-        }
-        let mut open_ended = [
-            mk_tex(0x6200, WHOLE, [SYNC_RENDER_TARGET, SYNC_ALL], [ACCESS_RENDER_TARGET, ACCESS_COMMON], [LAYOUT_RENDER_TARGET, LAYOUT_COMMON]),
-            mk_tex(0x6200, WHOLE, [SYNC_ALL, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON], [LAYOUT_COMMON, LAYOUT_COMMON]),
-        ];
-        assert_eq!(promote_direct_common_bridges(&mut open_ended, &[false; 2], true, false, true, |_| true), 0);
-        assert_eq!(open_ended[0].layout[1], LAYOUT_COMMON);
-
-        let mut partial_overlap = [
-            mk_tex(0x6300, [0, 1, 0, 1, 0, 1], [SYNC_RENDER_TARGET, SYNC_ALL], [ACCESS_RENDER_TARGET, ACCESS_COMMON], [LAYOUT_RENDER_TARGET, LAYOUT_COMMON]),
-            mk_tex(0x6300, WHOLE, [SYNC_ALL, SYNC_PIXEL_SHADING], [ACCESS_COMMON, ACCESS_SHADER_RESOURCE], [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE]),
-        ];
-        assert_eq!(promote_direct_common_bridges(&mut partial_overlap, &[false; 2], true, false, true, |_| true), 0);
-        assert_eq!(partial_overlap[0].layout[1], LAYOUT_COMMON);
 
         let [enter, back] = depth_written_textures_for(std::ptr::null_mut(), WHOLE, false, amd_direct);
         assert_eq!(enter.layout, [LAYOUT_DIRECT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE]);
