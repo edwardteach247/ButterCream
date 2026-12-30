@@ -48,6 +48,10 @@ param(
     [ValidateRange(0.0, 100.0)]
     [double]$MaxPgoMismatchPct = 5.0,
     [switch]$AllowPgoMismatch,
+    [string[]]$ExtraProfData = @(),
+    [switch]$RequireMultiIsa,
+    [switch]$TrainColdDecode,
+    [switch]$AllowPgso,
     [string]$GuestExe = $(if ($env:LARP_GAME_DIR) { Join-Path $env:LARP_GAME_DIR 'game_scarlett_master.exe' } else { '' }),
     [string]$BoltOutExe = '',
     [switch]$BoltHostExe,
@@ -316,6 +320,292 @@ function Assert-PgoSymbolMatch {
     return $result
 }
 
+function ConvertTo-PgoIsaKey {
+    param([Parameter(Mandatory = $true)][string]$Symbol)
+    # Strip optional crate-cgu prefix (`crate.hash-cgu.NN;`).
+    $sym = $Symbol
+    $semi = $sym.IndexOf(';')
+    if ($semi -ge 0 -and ($semi + 1) -lt $sym.Length) {
+        $sym = $sym.Substring($semi + 1)
+    }
+    # Normalize Rust v0 symbol length prefixes around `avx512`/`avx2`/`avx` (e.g.
+    # `25release_dependants_avx512` vs `23release_dependants_avx2`) so siblings match.
+    $sym = [regex]::Replace($sym, '\d+([A-Za-z_]*?avx(?:512|2)?[A-Za-z0-9_]*)', '$1')
+    return $sym
+}
+
+function Assert-PgoIsaCoverage {
+    [CmdletBinding()]
+    param(
+        [string]$ProfDataPath = '',
+        [string]$ProfDataTool = '',
+        [AllowEmptyCollection()]
+        [string[]]$DumpLines = @(),
+        [ValidateRange(1, 999999999999)]
+        [long]$Avx512HotThreshold = 1000000,
+        [switch]$RequireMultiIsa
+    )
+
+    $useDump = ($DumpLines.Count -gt 0)
+    if (-not $useDump) {
+        if (-not $ProfDataPath -or -not (Test-Path -LiteralPath $ProfDataPath -PathType Leaf)) {
+            $msg = "Assert-PgoIsaCoverage: profdata not found at '$ProfDataPath'."
+            if ($RequireMultiIsa) { throw $msg }
+            Write-Warning $msg
+            return [pscustomobject]@{ Passed = $false; Checked = $false; Failures = @($msg) }
+        }
+        if (-not $ProfDataTool -or -not (Test-Path -LiteralPath $ProfDataTool -PathType Leaf)) {
+            $msg = "Assert-PgoIsaCoverage: llvm-profdata not found at '$ProfDataTool'."
+            if ($RequireMultiIsa) { throw $msg }
+            Write-Warning $msg
+            return [pscustomobject]@{ Passed = $false; Checked = $false; Failures = @($msg) }
+        }
+    }
+
+    $avx512Hot = New-Object System.Collections.Generic.List[object]
+    $isaMaxByKey = @{}
+    $sysdepFound = $false
+    $sysdepMax = 0L
+    $zlibInflateFound = $false
+    $zlibInflateMax = 0L
+    $bcpackDecodeFound = $false
+    $bcpackDecodeMax = 0L
+    $seenFuncs = 0
+
+    $curName = ''
+    $curMax = 0L
+    $inCounts = $false
+
+    $flushFunc = {
+        if (-not $curName) { return }
+        $script:__pgoSeenFuncs++
+        if ($curName -match 'sysdep_worker_wait_dynamic') {
+            $script:__pgoSysdepFound = $true
+            if ($curMax -gt $script:__pgoSysdepMax) { $script:__pgoSysdepMax = $curMax }
+        }
+        if ($curName -match 'zlib_rs.*inflate' -and ($curName -match 'inflate7inflate' -or $curName -match 'inflate_fast')) {
+            $script:__pgoZlibFound = $true
+            if ($curMax -gt $script:__pgoZlibMax) { $script:__pgoZlibMax = $curMax }
+        }
+        if ($curName -match 'bcpack.*avx2.*(bc7_swar_pack|bc7_swar_resolver|LaneState|bc6_ep_step)') {
+            $script:__pgoBcpackFound = $true
+            if ($curMax -gt $script:__pgoBcpackMax) { $script:__pgoBcpackMax = $curMax }
+        }
+        if ($curName -match 'avx512|avx2|_avx(?:_|$)') {
+            $key = ConvertTo-PgoIsaKey -Symbol $curName
+            if (-not $script:__pgoIsaMax.ContainsKey($key) -or $curMax -gt $script:__pgoIsaMax[$key]) {
+                $script:__pgoIsaMax[$key] = $curMax
+            }
+            if ($curName -match 'avx512' -and $curMax -gt $Avx512HotThreshold) {
+                $script:__pgoAvx512Hot.Add([pscustomobject]@{ Name = $curName; Key = $key; MaxCount = $curMax })
+            }
+        }
+    }
+
+    $script:__pgoSeenFuncs = 0
+    $script:__pgoSysdepFound = $false
+    $script:__pgoSysdepMax = 0L
+    $script:__pgoZlibFound = $false
+    $script:__pgoZlibMax = 0L
+    $script:__pgoBcpackFound = $false
+    $script:__pgoBcpackMax = 0L
+    $script:__pgoIsaMax = @{}
+    $script:__pgoAvx512Hot = New-Object System.Collections.Generic.List[object]
+
+    $script:__pgoCurName = ''
+    $script:__pgoCurMax = 0L
+    $script:__pgoInCounts = $false
+
+    $prevEap = $ErrorActionPreference
+    try {
+        if ($useDump) {
+            foreach ($line in $DumpLines) {
+                $curName = $script:__pgoCurName; $curMax = $script:__pgoCurMax; $inCounts = $script:__pgoInCounts
+                if ($line -match '^  (\S+):\s*$') {
+                    $curName = $script:__pgoCurName; $curMax = $script:__pgoCurMax
+                    & $flushFunc
+                    $script:__pgoCurName = $Matches[1]
+                    $script:__pgoCurMax = 0L
+                    $script:__pgoInCounts = $false
+                } elseif ($script:__pgoCurName -and $line -match '^\s+Block counts:\s*\[(.*)$') {
+                    $script:__pgoInCounts = $true
+                    $tail = $Matches[1]
+                    foreach ($m in [regex]::Matches($tail, '\d+')) {
+                        $v = [long]$m.Value
+                        if ($v -gt $script:__pgoCurMax) { $script:__pgoCurMax = $v }
+                    }
+                    if ($tail.Contains(']')) { $script:__pgoInCounts = $false }
+                } elseif ($script:__pgoInCounts) {
+                    foreach ($m in [regex]::Matches($line, '\d+')) {
+                        $v = [long]$m.Value
+                        if ($v -gt $script:__pgoCurMax) { $script:__pgoCurMax = $v }
+                    }
+                    if ($line.Contains(']')) { $script:__pgoInCounts = $false }
+                }
+            }
+        } else {
+            $ErrorActionPreference = 'Continue'
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $ProfDataTool
+            $psi.Arguments = "show --all-functions --counts `"$ProfDataPath`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            try {
+                $sr = $proc.StandardOutput
+                while ($null -ne ($line = $sr.ReadLine())) {
+                    if ($line.Length -gt 3 -and $line[0] -eq ' ' -and $line[1] -eq ' ' -and $line[2] -ne ' ' -and $line.EndsWith(':')) {
+                        $curName = $script:__pgoCurName; $curMax = $script:__pgoCurMax
+                        & $flushFunc
+                        $script:__pgoCurName = $line.Substring(2, $line.Length - 3)
+                        $script:__pgoCurMax = 0L
+                        $script:__pgoInCounts = $false
+                    } elseif ($script:__pgoCurName -and $line.StartsWith('    Block counts:')) {
+                        $script:__pgoInCounts = $true
+                        $brk = $line.IndexOf('[')
+                        if ($brk -ge 0) {
+                            foreach ($m in [regex]::Matches($line.Substring($brk + 1), '\d+')) {
+                                $v = [long]$m.Value
+                                if ($v -gt $script:__pgoCurMax) { $script:__pgoCurMax = $v }
+                            }
+                            if ($line.IndexOf(']', $brk) -ge 0) { $script:__pgoInCounts = $false }
+                        }
+                    } elseif ($script:__pgoInCounts) {
+                        foreach ($m in [regex]::Matches($line, '\d+')) {
+                            $v = [long]$m.Value
+                            if ($v -gt $script:__pgoCurMax) { $script:__pgoCurMax = $v }
+                        }
+                        if ($line.IndexOf(']') -ge 0) { $script:__pgoInCounts = $false }
+                    }
+                }
+                $stderr = $proc.StandardError.ReadToEnd()
+                $proc.WaitForExit()
+                if ($proc.ExitCode -ne 0) {
+                    throw "llvm-profdata show --all-functions --counts failed (exit $($proc.ExitCode)): $stderr"
+                }
+            } finally {
+                if (-not $proc.HasExited) { try { $proc.Kill() } catch {} }
+                $proc.Dispose()
+            }
+        }
+        $curName = $script:__pgoCurName; $curMax = $script:__pgoCurMax
+        & $flushFunc
+    } finally {
+        $ErrorActionPreference = $prevEap
+        $seenFuncs = $script:__pgoSeenFuncs
+        $sysdepFound = $script:__pgoSysdepFound
+        $sysdepMax = $script:__pgoSysdepMax
+        $zlibInflateFound = $script:__pgoZlibFound
+        $zlibInflateMax = $script:__pgoZlibMax
+        $bcpackDecodeFound = $script:__pgoBcpackFound
+        $bcpackDecodeMax = $script:__pgoBcpackMax
+        $isaMaxByKey = $script:__pgoIsaMax
+        $avx512Hot = $script:__pgoAvx512Hot
+        Remove-Variable -Scope Script -Name __pgoSeenFuncs,__pgoSysdepFound,__pgoSysdepMax,__pgoZlibFound,__pgoZlibMax,__pgoBcpackFound,__pgoBcpackMax,__pgoIsaMax,__pgoAvx512Hot,__pgoCurName,__pgoCurMax,__pgoInCounts -ErrorAction SilentlyContinue
+    }
+
+    $coldSiblings = New-Object System.Collections.Generic.List[string]
+    foreach ($entry in $avx512Hot) {
+        $sibAvx2 = $entry.Key -replace 'avx512', 'avx2'
+        $sibAvx = $entry.Key -replace 'avx512', 'avx'
+        $hasSibling = $false
+        $siblingHot = $false
+        if ($isaMaxByKey.ContainsKey($sibAvx2)) {
+            $hasSibling = $true
+            if ($isaMaxByKey[$sibAvx2] -gt 0) { $siblingHot = $true }
+        }
+        if ($isaMaxByKey.ContainsKey($sibAvx)) {
+            $hasSibling = $true
+            if ($isaMaxByKey[$sibAvx] -gt 0) { $siblingHot = $true }
+        }
+        if ($hasSibling -and -not $siblingHot) {
+            $coldSiblings.Add("$($entry.Name)(avx512=$($entry.MaxCount),sib=0)")
+        }
+    }
+
+    $failures = New-Object System.Collections.Generic.List[string]
+    if ($coldSiblings.Count -gt 0) {
+        $sample = ($coldSiblings | Select-Object -First 8) -join ', '
+        $failures.Add("AVX-512 hot (>$Avx512HotThreshold) with 0-count AVX2/AVX sibling(s) [$($coldSiblings.Count)]: $sample")
+    }
+    if (-not $sysdepFound -or $sysdepMax -eq 0) {
+        $failures.Add("sysdep_worker_wait_dynamic has 0 samples (found=$sysdepFound, max=$sysdepMax)")
+    }
+    if (-not $zlibInflateFound -or $zlibInflateMax -eq 0) {
+        $failures.Add("zlib_rs cold inflate has 0 samples (found=$zlibInflateFound, max=$zlibInflateMax)")
+    }
+    if (-not $bcpackDecodeFound -or $bcpackDecodeMax -eq 0) {
+        $failures.Add("bcpack avx2 cold decode has 0 samples (found=$bcpackDecodeFound, max=$bcpackDecodeMax)")
+    }
+
+    Write-Host ("[pgo-isa] funcs={0} avx512_hot={1} cold_siblings={2} sysdep_wait={3} zlib_inflate={4} bcpack_avx2={5}" -f `
+        $seenFuncs, $avx512Hot.Count, $coldSiblings.Count, $sysdepMax, $zlibInflateMax, $bcpackDecodeMax)
+
+    $passed = ($failures.Count -eq 0)
+    $result = [pscustomobject]@{
+        Checked           = $true
+        Passed            = $passed
+        TotalFuncs        = $seenFuncs
+        Avx512HotCount    = $avx512Hot.Count
+        ColdSiblings      = @($coldSiblings)
+        SysdepWaitMax     = $sysdepMax
+        ZlibInflateMax    = $zlibInflateMax
+        BcpackAvx2Max     = $bcpackDecodeMax
+        Failures          = @($failures)
+    }
+    if (-not $passed) {
+        $msg = "Assert-PgoIsaCoverage failed (BNT-143): $($failures -join ' | ')"
+        if ($RequireMultiIsa) {
+            throw $msg
+        } else {
+            Write-Warning "$msg (pass -RequireMultiIsa to fail closed)"
+        }
+    }
+    return $result
+}
+
+function Resolve-ExtraProfInputs {
+    param([AllowEmptyCollection()][string[]]$Paths = @())
+    $resolved = New-Object System.Collections.Generic.List[string]
+    foreach ($raw in $Paths) {
+        if ([string]::IsNullOrWhiteSpace($raw)) { continue }
+        $item = $raw.Trim()
+        if (-not (Test-Path -LiteralPath $item -PathType Leaf)) {
+            throw "-ExtraProfData file not found: '$item'."
+        }
+        $resolved.Add((Resolve-Path -LiteralPath $item).Path)
+    }
+    return @($resolved)
+}
+
+function Merge-WeightedProfData {
+    param(
+        [Parameter(Mandatory = $true)][string]$ProfDataTool,
+        [Parameter(Mandatory = $true)][string]$BaseProfData,
+        [AllowEmptyCollection()][string[]]$ExtraInputs = @(),
+        [Parameter(Mandatory = $true)][string]$OutProfData
+    )
+    if ($ExtraInputs.Count -eq 0) {
+        if ($BaseProfData -ne $OutProfData) {
+            Copy-Item -LiteralPath $BaseProfData -Destination $OutProfData -Force
+        }
+        return
+    }
+    $mergeArgs = New-Object System.Collections.Generic.List[string]
+    $mergeArgs.Add('merge')
+    $mergeArgs.Add('-o')
+    $mergeArgs.Add($OutProfData)
+    $mergeArgs.Add("--weighted-input=1,$BaseProfData")
+    foreach ($extra in $ExtraInputs) {
+        $mergeArgs.Add("--weighted-input=1,$extra")
+    }
+    Write-Host "[build-pgo] Multi-ISA 1:1 weighted merge: base='$BaseProfData' + $($ExtraInputs.Count) extra input(s) -> '$OutProfData'..."
+    & $ProfDataTool @mergeArgs
+    if ($LASTEXITCODE -ne 0) { throw "llvm-profdata multi-ISA merge failed (exit $LASTEXITCODE)." }
+}
+
 function Ensure-ReleaseAgilitySdk {
     param([Parameter(Mandatory = $true)][string]$RepoRoot)
     $relD3d = Join-Path $RepoRoot 'target\release\D3D12'
@@ -459,12 +749,14 @@ function Invoke-PgoTrainTours {
         [Parameter(Mandatory = $true)][string]$TrainOutRoot,
         [bool]$WarmResetEnabled = $true,
         [bool]$RequireBgGfxZero = $true,
+        [bool]$IncludeColdDecode = $false,
         [switch]$AllowRelaxed
     )
 
     $resetVal = if ($WarmResetEnabled) { '1' } else { '0' }
+    $expectedRuns = if ($IncludeColdDecode) { 4 } else { 3 }
     $stageStartedUtc = (Get-Date).ToUniversalTime()
-    Write-Host "[build-pgo] ${StageTag} Training 1/3: tour-explosion_highway maxfps (144 Hz, SteadyHold reset=$resetVal, BG_GFX wait=1)..."
+    Write-Host "[build-pgo] ${StageTag} Training 1/${expectedRuns}: tour-explosion_highway maxfps (144 Hz, SteadyHold reset=$resetVal, BG_GFX wait=1)..."
     & $BenchScript -Tour $CombinedTour -Profile release -Mode maxfps -Cycle 0 -Label "$StageTag-explosion-hwy-maxfps144" -OutRoot $TrainOutRoot -ExtraEnv @{
         LARP_CACHE_DIR            = $CacheDir
         LARP_WARM                 = $WarmMode
@@ -475,7 +767,7 @@ function Invoke-PgoTrainTours {
     }
     if ($LASTEXITCODE -ne 0) { throw "$StageTag training tour 1 failed (exit $LASTEXITCODE)." }
 
-    Write-Host "[build-pgo] ${StageTag} Training 2/3: tour-explosion_highway 1440p (SteadyHold reset=$resetVal, BG_GFX wait=1)..."
+    Write-Host "[build-pgo] ${StageTag} Training 2/${expectedRuns}: tour-explosion_highway 1440p (SteadyHold reset=$resetVal, BG_GFX wait=1)..."
     & $BenchScript -Tour $CombinedTour -Profile release -Mode 1440p -Cycle 0 -Label "$StageTag-explosion-hwy-1440p" -OutRoot $TrainOutRoot -ExtraEnv @{
         LARP_CACHE_DIR            = $CacheDir
         LARP_WARM                 = $WarmMode
@@ -485,7 +777,7 @@ function Invoke-PgoTrainTours {
     }
     if ($LASTEXITCODE -ne 0) { throw "$StageTag training tour 2 failed (exit $LASTEXITCODE)." }
 
-    Write-Host "[build-pgo] ${StageTag} Training 3/3: tour-explosion_highway infgpu (CPU-bound + streaming, SteadyHold reset=$resetVal, BG_GFX wait=1)..."
+    Write-Host "[build-pgo] ${StageTag} Training 3/${expectedRuns}: tour-explosion_highway infgpu (CPU-bound + streaming, SteadyHold reset=$resetVal, BG_GFX wait=1)..."
     & $BenchScript -Tour $CombinedTour -Profile release -Mode infgpu -Cycle 0 -Label "$StageTag-explosion-hwy-infgpu" -OutRoot $TrainOutRoot -ExtraEnv @{
         LARP_CACHE_DIR            = $CacheDir
         LARP_WARM                 = $WarmMode
@@ -495,7 +787,20 @@ function Invoke-PgoTrainTours {
     }
     if ($LASTEXITCODE -ne 0) { throw "$StageTag training tour 3 failed (exit $LASTEXITCODE)." }
 
-    return (Assert-PgoSteadyHoldReset -TrainOutRoot $TrainOutRoot -StageTag $StageTag -WarmResetEnabled $WarmResetEnabled -SinceUtc $stageStartedUtc -ExpectedRuns 3 -RequireBgGfxZero $RequireBgGfxZero -AllowRelaxed:$AllowRelaxed)
+    if ($IncludeColdDecode) {
+        Write-Host "[build-pgo] ${StageTag} Training 4/${expectedRuns}: tour-explosion_highway 1440p cold-decode (LARP_DSTORAGE_STORE_ZLIB=0, BNT-143)..."
+        & $BenchScript -Tour $CombinedTour -Profile release -Mode 1440p -Cycle 0 -Label "$StageTag-explosion-hwy-cold-decode" -OutRoot $TrainOutRoot -ExtraEnv @{
+            LARP_CACHE_DIR            = $CacheDir
+            LARP_WARM                 = $WarmMode
+            LARP_DSTORAGE_STORE_ZLIB  = '0'
+            LARP_PGO_RESET_AFTER_WARM = $resetVal
+            LARP_BENCH_WAIT_BG_PSO    = '1'
+            LLVM_PROFILE_FILE         = $ProfPat
+        }
+        if ($LASTEXITCODE -ne 0) { throw "$StageTag training tour 4 (cold decode) failed (exit $LASTEXITCODE)." }
+    }
+
+    return (Assert-PgoSteadyHoldReset -TrainOutRoot $TrainOutRoot -StageTag $StageTag -WarmResetEnabled $WarmResetEnabled -SinceUtc $stageStartedUtc -ExpectedRuns $expectedRuns -RequireBgGfxZero $RequireBgGfxZero -AllowRelaxed:$AllowRelaxed)
 }
 
 Push-Location -LiteralPath $repoRoot
@@ -580,13 +885,18 @@ try {
         Write-Host "  TrainOutRoot    : $TrainOutRoot"
         Write-Host "  CacheDir        : $CacheDir (LARP_WARM=$WarmMode)"
         Write-Host "  llvm-profdata   : $profdata"
-        Write-Host "  Stage 2 Config  : lto=$Stage2Lto cgu=$Stage2Cgu hot-callsite=$HotCallsiteThreshold linker=$linkerLabel cs_pgo=$ContextSensitive"
-        Write-Host "  Gates           : Assert-PgoSteadyHoldReset(warm_reset=$(-not [bool]$NoPgoWarmReset), bg_gfx_zero=$(-not [bool]$AllowBgGfxPending)) + Assert-PgoSymbolMatch(max=${MaxPgoMismatchPct}%)"
+        Write-Host "  Stage 2 Config  : lto=$Stage2Lto cgu=$Stage2Cgu hot-callsite=$HotCallsiteThreshold linker=$linkerLabel cs_pgo=$ContextSensitive pgso_disabled=$(-not [bool]$AllowPgso)"
+        Write-Host "  Multi-ISA (B143): extra_profdata=$($ExtraProfData.Count) require_multi_isa=$([bool]$RequireMultiIsa) train_cold_decode=$([bool]$TrainColdDecode) allow_pgso=$([bool]$AllowPgso)"
+        Write-Host "  Gates           : Assert-PgoSteadyHoldReset(warm_reset=$(-not [bool]$NoPgoWarmReset), bg_gfx_zero=$(-not [bool]$AllowBgGfxPending)) + Assert-PgoIsaCoverage(require=$([bool]$RequireMultiIsa)) + Assert-PgoSymbolMatch(max=${MaxPgoMismatchPct}%)"
         Write-Host "  OS Security     : Read-only (NEVER mutates SeLockMemoryPrivilege or kernel settings)"
         if (-not $SkipTrain) {
             Write-Host "  Stage 1         : cargo build --release -p larp (lto=$Stage2Lto, cgu=$Stage2Cgu, identical crate hashes via larp_core::pgo)"
             Write-Host "  Stage 1 Prewarm : larp.exe precompile --used-only --if-needed --progress (discarded profraw)"
-            Write-Host "  Stage 1 Train   : 3x tour-explosion_highway (maxfps144, 1440p, infgpu) with LARP_BENCH_WAIT_BG_PSO=1 + LARP_PGO_RESET_AFTER_WARM=$(if ($NoPgoWarmReset) { '0' } else { '1' })"
+            if ($TrainColdDecode) {
+                Write-Host "  Stage 1 Train   : 4x tour-explosion_highway (maxfps144, 1440p, infgpu, cold-decode STORE_ZLIB=0) with LARP_BENCH_WAIT_BG_PSO=1 + LARP_PGO_RESET_AFTER_WARM=$(if ($NoPgoWarmReset) { '0' } else { '1' })"
+            } else {
+                Write-Host "  Stage 1 Train   : 3x tour-explosion_highway (maxfps144, 1440p, infgpu) with LARP_BENCH_WAIT_BG_PSO=1 + LARP_PGO_RESET_AFTER_WARM=$(if ($NoPgoWarmReset) { '0' } else { '1' })"
+            }
             Write-Host "  Stage 1 Merge   : llvm-profdata merge -> $merged"
             if ($ContextSensitive) {
                 Write-Host "  Stage 1b CS-PGO : lld-link /lto-cs-profile-generate -> 3x tour-explosion_highway -> $csMerged"
@@ -676,23 +986,30 @@ try {
         if ($precompileExit -ne 0) { throw "PGO precompile --if-needed failed (exit $precompileExit)." }
 
         $warmResetEnabled = -not [bool]$NoPgoWarmReset
-        $stage1Verify = Invoke-PgoTrainTours -StageTag 'pgo-train' -BenchScript $benchScript -CombinedTour $combinedTour -ProfPat $profPat -CacheDir $CacheDir -WarmMode $WarmMode -TrainOutRoot $TrainOutRoot -WarmResetEnabled $warmResetEnabled -RequireBgGfxZero $requireBgGfxZero -AllowRelaxed:$allowTrainRelaxed
+        $extraProfInputs = Resolve-ExtraProfInputs -Paths $ExtraProfData
+        $stage1Verify = Invoke-PgoTrainTours -StageTag 'pgo-train' -BenchScript $benchScript -CombinedTour $combinedTour -ProfPat $profPat -CacheDir $CacheDir -WarmMode $WarmMode -TrainOutRoot $TrainOutRoot -WarmResetEnabled $warmResetEnabled -RequireBgGfxZero $requireBgGfxZero -IncludeColdDecode ([bool]$TrainColdDecode) -AllowRelaxed:$allowTrainRelaxed
 
         $raws = @(Get-ChildItem -LiteralPath $PgoDir -Filter 'larp-train-*.profraw' | Where-Object { $_.Length -gt 1000000 })
         if ($raws.Count -eq 0) {
             throw "No valid >1MB .profraw files produced in '$PgoDir'."
         }
 
-        Write-Host "[build-pgo] Merging $($raws.Count) .profraw files -> $merged..."
-        & $profdata merge -o $merged ($raws | ForEach-Object { $_.FullName })
+        $localMerged = Join-Path $PgoDir 'local-merged.profdata'
+        $stage1MergeOut = if ($extraProfInputs.Count -gt 0) { $localMerged } else { $merged }
+        Write-Host "[build-pgo] Merging $($raws.Count) .profraw files -> $stage1MergeOut..."
+        & $profdata merge -o $stage1MergeOut ($raws | ForEach-Object { $_.FullName })
         if ($LASTEXITCODE -ne 0) { throw "llvm-profdata merge failed (exit $LASTEXITCODE)." }
+        if ($extraProfInputs.Count -gt 0) {
+            Merge-WeightedProfData -ProfDataTool $profdata -BaseProfData $localMerged -ExtraInputs $extraProfInputs -OutProfData $merged
+            Remove-Item -LiteralPath $localMerged -Force -ErrorAction SilentlyContinue
+        }
         & $profdata show $merged
         & $profdata show --topn=100 $merged | Set-Content -LiteralPath (Join-Path $PgoDir 'top100.txt') -Encoding UTF8
         # Prune raw .profraw files after merge to preserve disk space
         Remove-Item -Path (Join-Path $PgoDir '*.profraw') -Force -ErrorAction SilentlyContinue
 
         if ($ContextSensitive) {
-            Write-Host "[build-pgo] Stage 1b: building CS-PGO-instrumented release binary (lto=$Stage2Lto, cgu=$Stage2Cgu, lld-link /lto-cs-profile-generate)..."
+            Write-Host "[build-pgo] Stage 1b: building CS-PGO-instrumented release binary (lto=$Stage2Lto, cgu=$Stage2Cgu, lld-link /lto-cs-profile-generate, pgso_disabled=$(-not [bool]$AllowPgso))..."
             $csBuildFlags = @(
                 '-C', "profile-use=$merged",
                 '-C', 'target-cpu=x86-64-v3',
@@ -701,6 +1018,9 @@ try {
                 '-C', 'linker-flavor=msvc',
                 '-C', 'link-arg=/lto-cs-profile-generate'
             )
+            if (-not $AllowPgso) {
+                $csBuildFlags += @('-C', 'llvm-args=-pgso=false')
+            }
             if ($HotCallsiteThreshold -gt 0) {
                 $csBuildFlags += @('-C', "llvm-args=-hot-callsite-threshold=$HotCallsiteThreshold")
             }
@@ -717,7 +1037,7 @@ try {
             Remove-Item -Path (Join-Path $PgoDir '*.profraw') -ErrorAction SilentlyContinue
 
             $csProfPat = Join-Path $PgoDir 'larp-cs-train-%p-%m.profraw'
-            $stage1bVerify = Invoke-PgoTrainTours -StageTag 'pgo-cs-train' -BenchScript $benchScript -CombinedTour $combinedTour -ProfPat $csProfPat -CacheDir $CacheDir -WarmMode $WarmMode -TrainOutRoot $TrainOutRoot -WarmResetEnabled $warmResetEnabled -RequireBgGfxZero $requireBgGfxZero -AllowRelaxed:$allowTrainRelaxed
+            $stage1bVerify = Invoke-PgoTrainTours -StageTag 'pgo-cs-train' -BenchScript $benchScript -CombinedTour $combinedTour -ProfPat $csProfPat -CacheDir $CacheDir -WarmMode $WarmMode -TrainOutRoot $TrainOutRoot -WarmResetEnabled $warmResetEnabled -RequireBgGfxZero $requireBgGfxZero -IncludeColdDecode ([bool]$TrainColdDecode) -AllowRelaxed:$allowTrainRelaxed
 
             $csRaws = @(Get-ChildItem -LiteralPath $PgoDir -Filter 'larp-cs-train-*.profraw' | Where-Object { $_.Length -gt 1000000 })
             if ($csRaws.Count -eq 0) {
@@ -739,7 +1059,15 @@ try {
         throw "-SkipTrain requested, but '$merged' does not exist."
     }
 
+    $extraProfInputsSkip = Resolve-ExtraProfInputs -Paths $ExtraProfData
     $stage2ProfData = if ($ContextSensitive) { $csMerged } else { $merged }
+    if ($SkipTrain -and $extraProfInputsSkip.Count -gt 0) {
+        $multiOut = Join-Path $PgoDir 'merged-multi-isa.profdata'
+        Merge-WeightedProfData -ProfDataTool $profdata -BaseProfData $stage2ProfData -ExtraInputs $extraProfInputsSkip -OutProfData $multiOut
+        $stage2ProfData = $multiOut
+    }
+    $isaCoverageVerify = Assert-PgoIsaCoverage -ProfDataPath $stage2ProfData -ProfDataTool $profdata -RequireMultiIsa:$RequireMultiIsa
+
     $stage2Rustflags = @('-C', "profile-use=$stage2ProfData", '-C', 'target-cpu=x86-64-v3', '-C', 'target-feature=+crt-static')
     if ($effectiveUseLld) {
         # Note: `-C linker-flavor=msvc` is required so rustc does not inject `-flavor link`
@@ -751,8 +1079,11 @@ try {
             '-C', "link-arg=/print-symbol-order:$symbolOrderPath"
         )
         if ($ContextSensitive) {
-            $stage2Rustflags += @('-C', "link-arg=/lto-cs-profile-file:$csMerged")
+            $stage2Rustflags += @('-C', "link-arg=/lto-cs-profile-file:$stage2ProfData")
         }
+    }
+    if (-not $AllowPgso) {
+        $stage2Rustflags += @('-C', 'llvm-args=-pgso=false')
     }
     if ($HotCallsiteThreshold -gt 0) {
         $stage2Rustflags += @('-C', "llvm-args=-hot-callsite-threshold=$HotCallsiteThreshold")
@@ -877,7 +1208,11 @@ try {
         hot_callsite     = $HotCallsiteThreshold
         linker           = if ($effectiveUseLld) { 'lld-link' } else { 'msvc-link' }
         context_sensitive = [bool]$ContextSensitive
-        stage1_train     = $stage1Verify
+        pgso_disabled     = (-not [bool]$AllowPgso)
+        extra_profdata    = @($ExtraProfData | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        train_cold_decode = [bool]$TrainColdDecode
+        isa_coverage      = $isaCoverageVerify
+        stage1_train      = $stage1Verify
         stage1b_cs_train = $stage1bVerify
         symbol_match     = $pgoSymbolVerify
         bolt_guest_meta  = $guestBoltMeta
