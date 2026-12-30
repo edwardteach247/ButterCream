@@ -606,6 +606,9 @@ pub(crate) struct Shader {
     /// Post-DCE wave/quad op usage recorded in [`Self::prepare_with`] (captured before
     /// `skip_gates` may inject host-only `dx.op.waveAnyTrue` on `corner_mesh` shaders).
     pub(crate) post_dce_wave_ops: bool,
+    /// Pre-clear `strict_outputs` IDs preserved across `outputs.clear()` for
+    /// compute-stage expanded-mesh lowering (`lower::Lower::run_expanded_mesh`, `BNT-053`).
+    strict_outputs_saved: Option<Vec<u32>>,
     /// Constant-index uniform heap handles hoisted into `entry` and reused across blocks.
     const_handles: std::collections::HashMap<(V, bool, (u32, u32)), V>,
 }
@@ -714,6 +717,7 @@ impl Shader {
             min_sm_minor: 6,
             corner_mesh: false,
             post_dce_wave_ops: false,
+            strict_outputs_saved: None,
             const_handles: std::collections::HashMap::new(),
         }
     }
@@ -1603,6 +1607,21 @@ impl Shader {
         passes
     }
 
+    pub(super) fn strict_output_ids(&self) -> Vec<u32> {
+        self.outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, el)| matches!(el.kind, 3 | 4 | 5 | 17 | 18 | 19))
+            .map(|(id, _)| id as u32)
+            .collect()
+    }
+
+    /// Saves [`Self::strict_output_ids`] before clearing `outputs` for compute-stage
+    /// expanded-mesh serialization (`BNT-053`).
+    pub(super) fn preserve_strict_outputs(&mut self) {
+        self.strict_outputs_saved = Some(self.strict_output_ids());
+    }
+
     fn prepare(&mut self) -> (u32, super::bitcode::opt::OptSummary) {
         self.prepare_with(super::early_depth_recover_enabled())
     }
@@ -1620,13 +1639,10 @@ impl Shader {
         let fast_fp = super::shader_opt() & super::FAST_FP != 0;
         self.m.set_fast_fp(fast_fp);
         self.m.set_allow_arcp(fmf_arcp_enabled());
-        let strict_outputs: Vec<u32> = self
-            .outputs
-            .iter()
-            .enumerate()
-            .filter(|(_, el)| matches!(el.kind, 3 | 4 | 5 | 17 | 18 | 19))
-            .map(|(id, _)| id as u32)
-            .collect();
+        let strict_outputs = self
+            .strict_outputs_saved
+            .clone()
+            .unwrap_or_else(|| self.strict_output_ids());
         self.m.set_strict_outputs(strict_outputs);
         self.m.set_allow_fmad_contract(fast_fp);
         self.m.set_threads(self.threads);
@@ -4367,5 +4383,70 @@ mod wave64_min_lanes_gate {
         let c_cs = Container::parse(&cs_dxil).expect("parse CS DXBC");
         let dxil_part = c_cs.part(FourCC::DXIL).expect("DXIL").data;
         assert_eq!(container::bitcode_live_lds_bytes(&dxil_part[24..]), Some(0));
+    }
+
+    #[test]
+    fn preserve_strict_outputs_survives_clear_and_prepare() {
+        let make_el = |name: &str, kind: u8, row: u32, cols: u8| SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 4,
+            row: Some(row),
+            col: 0,
+            cols,
+            usage: (1u8 << cols) - 1,
+            half: false,
+        };
+        let build = |preserve: bool| -> (Shader, usize, usize) {
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            s.inputs = vec![make_el("TEXCOORD", 16, 0, 3)];
+            s.outputs = vec![
+                make_el("SV_Position", 3, 0, 4),
+                make_el("TEXCOORD", 16, 1, 4),
+                make_el("SV_ClipDistance", 4, 2, 1),
+            ];
+            let b = s.entry;
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let c0 = s.m.i8(0);
+            let c1 = s.m.i8(1);
+            let c2 = s.m.i8(2);
+            let undef = s.m.undef(s.t.i32);
+            let a = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &[k0, k0, c0, undef]);
+            let x = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &[k0, k0, c1, undef]);
+            let c = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &[k0, k0, c2, undef]);
+            let pos_add = s.m.bin(b, Bin::Add, a, x);
+            let tex_add = s.m.bin(b, Bin::Add, x, c);
+            let voidt = s.t.void;
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, voidt, 5, &[k0, k0, c0, pos_add]);
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, voidt, 5, &[k1, k0, c0, tex_add]);
+            s.m.terminate(b, Term::Ret);
+            if preserve {
+                s.preserve_strict_outputs();
+            }
+            s.outputs.clear();
+            s.prims.clear();
+            s.prepare_with(false);
+            let V::Inst(pos_id) = pos_add else {
+                panic!("pos_add unexpectedly folded");
+            };
+            let V::Inst(tex_id) = tex_add else {
+                panic!("tex_add unexpectedly folded");
+            };
+            (s, pos_id as usize, tex_id as usize)
+        };
+
+        let (kept, pos_id, tex_id) = build(true);
+        assert_eq!(kept.strict_outputs_saved, Some(vec![0, 2]));
+        let kept_precise = kept.m.precise_fp_insts();
+        assert!(kept_precise.get(pos_id).copied().unwrap_or(false));
+        assert!(!kept_precise.get(tex_id).copied().unwrap_or(false));
+
+        let (dropped, _, _) = build(false);
+        assert!(dropped.strict_outputs_saved.is_none());
+        assert!(dropped.m.precise_fp_insts().is_empty());
     }
 }

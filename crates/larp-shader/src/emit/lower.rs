@@ -12694,6 +12694,7 @@ impl<'a> Lower<'a> {
         self.s.sync_lds_size();
         self.s.m.prune_trailing_barriers(&self.trailing_barriers);
         self.s.mesh = None;
+        self.s.preserve_strict_outputs();
         self.s.outputs.clear();
         self.s.prims.clear();
         if LANE_PAIRS.get() {
@@ -30134,6 +30135,16 @@ impl<'a> Lower<'a> {
                     } else {
                         x
                     };
+                    if !primitive && matches!(kind, 3 | 4 | 5 | 17 | 18 | 19) {
+                        // ExpandedCs emits rawBufferStore instead of storeOutput, so keep
+                        // strict vertex-output precision directly on the lowered value too.
+                        let strict_v = if half.is_none() && !dithered {
+                            self.floats.get(&value).copied().unwrap_or(val_bits)
+                        } else {
+                            val_bits
+                        };
+                        self.s.m.keep_strict(strict_v);
+                    }
                     let flat = self.mesh_thread();
                     let ex = self.expand.as_ref().expect("expand");
                     super::legacy::mesh_expand::store_soa_component(
