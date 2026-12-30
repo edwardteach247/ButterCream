@@ -301,6 +301,12 @@ pub(crate) fn lds_bytes(code: &[u8]) -> Option<u32> {
         return Some(bytes);
     }
     let (len, fnv) = (code.len(), code_key(code));
+    if GI_ULTRA_LIGHT_PROBES
+        .iter()
+        .any(|r| r.len == len && r.fnv == fnv)
+    {
+        return Some(GI_ULTRA_LIGHT_PROBE_BYTES);
+    }
     if let Some(bytes) = w3_rt_shadow_tiles_2620::lds_bytes(len, fnv) {
         return Some(bytes);
     }
@@ -716,6 +722,45 @@ pub fn no_vignette_tint_only() -> bool {
 /// (`39f0e9aeb156a61c`), appending far-jumped code stretches behind each program's end.
 const GI_ULTRA_PROBES: &[Code] = include!("by_hash/gi_ultra_probes.rs");
 
+/// World light probes at GI Ultra (32 x 32 texels, `5ed77e9e8f084dea`, `W37-SH01`,
+/// `02-larpcity 83f3af14d` #1657, GPL-3.0-or-later; default ON, zero env flags).
+const GI_ULTRA_LIGHT_PROBES: &[Code] = include!("by_hash/gi_ultra_light_probes.rs");
+/// LDS allocation for `GI_ULTRA_LIGHT_PROBES`: `0x1400 + 12 * 32 * 32` rounded up to 512 B.
+const GI_ULTRA_LIGHT_PROBE_BYTES: u32 = 17408;
+/// Container hash of `CS_Primary_PrefilterAndIntegrateIrradianceSH` (logging only).
+const GI_ULTRA_LIGHT_PROGRAM: u64 = 0x5ed7_7e9e_8f08_4dea;
+
+fn gi_ultra_light_report(stretches: Option<usize>, translated: bool) -> Option<usize> {
+    stretches.filter(|&n| n == 0 || translated)
+}
+
+/// Logs `GI_ULTRA_LIGHT_PROBES` application strictly after lowering succeeds (or warns
+/// immediately if `5ed77e9e8f084dea` has unexpected bytecode and matched 0 stretches).
+pub(super) fn note_gi_ultra_light_probes(c: &Container, code: &[u8], translated: bool) {
+    if hash(c) != GI_ULTRA_LIGHT_PROGRAM {
+        return;
+    }
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    let (len, fnv) = (code.len(), code_key(code));
+    let matched = GI_ULTRA_LIGHT_PROBES
+        .iter()
+        .filter(|r| r.len == len && r.fnv == fnv)
+        .count();
+    match gi_ultra_light_report(Some(matched), translated) {
+        Some(0) => LOGGED.call_once(|| {
+            eprintln!(
+                "larp-shader: gi_ultra_light_probes 5ed77e9e8f084dea unexpected code len={len} fnv={fnv:#018x}"
+            );
+        }),
+        Some(n) => LOGGED.call_once(|| {
+            eprintln!(
+                "larp-shader: gi_ultra_light_probes 5ed77e9e8f084dea lowered with {n} stretches (lds={GI_ULTRA_LIGHT_PROBE_BYTES}B)"
+            );
+        }),
+        None => {}
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_GI_ULTRA_PROBES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -785,9 +830,11 @@ fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
         .chain(FOG_TILE_BOUNDS)
         .chain(SUN_TILE_PACK)
         .chain(probes)
+        .chain(GI_ULTRA_LIGHT_PROBES)
         .chain(probe_32f)
         .chain(haze)
         .chain(probe_places::RULES)
+        .chain(lens::UW_RULES)
         .chain(reflected_leaves::RULES)
         .chain(contact_shadows::RULES)
         .chain(sun_cull::RULES)
@@ -1849,11 +1896,20 @@ fn rule_for_host_with_intel(
         return Some(r);
     }
     if let Some(r) = w3_foliage_hist::rule_override(h) { return r; }
-    // CS_ShadowRenderTiledCascadesAlphaCB chooses a filter for the whole console wave.
-    // On NVIDIA keep both halves in that decision when targeting 32-lane waves (#5601).
-    // CS_ShadowRenderTiledCascadesCB (`0xbe6c_e5d8_49d5_1127`, `122-pandik be6ce5d8`, `NS3-8.3`)
-    // likewise pairs both halves on NVIDIA Wave32 (`144 -> 1` barriers); AMD Wave64 stays `None`.
-    if matches!(h, 0x922e_1d0e_e1e1_9a85 | 0xbe6c_e5d8_49d5_1127) && nvidia {
+    // The six #432 tiled sun-shadow writers choose a filter for the whole console wave.
+    // On NVIDIA Wave32 keep both halves paired (`W37-SH05`, `20-tequila 77e6d741` / `122-pandik
+    // be6ce5d8`); AMD Wave64 stays `None`. `0x922e1d0ee1e19a85` no longer carries a shadowing
+    // `TUNE_WAVE_DEFAULT` entry in `tune_table.rs` / `shader_tune_table_w4.json`.
+    if matches!(
+        h,
+        0x922e_1d0e_e1e1_9a85
+            | 0xbe6c_e5d8_49d5_1127
+            | 0xf133_e35e_fed2_a48a
+            | 0x20b7_8ee1_2ecd_b57d
+            | 0xce79_e9eb_a7ae_0348
+            | 0xfa0b_d10a_35bf_ef3c
+    ) && nvidia
+    {
         return Some(Rule::LanePairs);
     }
     // Alchemist Xe-HPG only: bypass Rule::WaveWide on `TV_Tiled_LocalLights` (6f225b64) and
@@ -2411,7 +2467,7 @@ fn scoped_gates_eval(
         ("emit/bitcode/pack.rs", cs && super::pack_compute_groups() > 1),
         ("emit/bitcode/pairs.rs", needs_pairs),
         ("emit/by_hash/contact_shadows.rs", contact_shadows::matches_program(program)),
-        ("emit/by_hash/lens.rs", lens::has_wide_lens(h)),
+        ("emit/by_hash/lens.rs", lens::matches_scoped(h, program)),
         ("emit/by_hash/probe_places.rs", probe_places::matches_program(program)),
         ("emit/by_hash/reflected_leaves.rs", reflected_leaves::matches_program(program)),
         ("emit/by_hash/sample_grad_bias.rs", h == 0xd4f7_cbbb_f181_e452),
@@ -2675,22 +2731,35 @@ mod tiled_shadow_tests {
             assert_eq!(super::rule_of(h), Some(super::Rule::LanePairs), "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded fallback: {h:016x}");
         }
-        // The six #432 routes, except CS_ShadowRenderTiledCascadesCB which pairs on NVIDIA Wave32.
-        for h in [0xf133e35efed2a48a, 0x20b78ee12ecdb57d, 0xce79e9eba7ae0348,
-                  0xfa0bd10a35bfef3c, 0x922e1d0ee1e19a85,
-                  0x191ecaed66eea3b1] {
-            assert_eq!(super::rule_of(h), None, "{h:016x}");
+        // The six #432 tiled sun-shadow writers pair on NVIDIA Wave32, stay None on AMD Wave64,
+        // keep guarded stripped_gone fallbacks, and are never shadowed by tune_table.wave_mode.
+        for h in [
+            0xf133e35efed2a48a,
+            0x20b78ee12ecdb57d,
+            0xce79e9eba7ae0348,
+            0xfa0bd10a35bfef3c,
+            0x922e1d0ee1e19a85,
+            0xbe6ce5d849d51127,
+        ] {
+            assert_eq!(
+                super::tune_table::tune_for(h).and_then(|tv| tv.wave_mode),
+                None,
+                "tune_table wave_mode must not shadow {h:016x}"
+            );
+            assert_eq!(
+                super::rule_for_host_with_intel(h, true, false, false),
+                Some(super::Rule::LanePairs),
+                "NV Wave32 must pair {h:016x}"
+            );
+            assert_eq!(
+                super::rule_for_host_with_intel(h, false, false, false),
+                None,
+                "AMD Wave64 must stay None for {h:016x}"
+            );
             assert!(stripped_gone_of(h), "missing guarded form: {h:016x}");
         }
-        // CS_ShadowRenderTiledCascadesCB (`122-pandik be6ce5d8`, `NS3-8.3`): LanePairs on NVIDIA
-        // Wave32, None on AMD Wave64, retaining its guarded stripped_gone fallback.
-        let cascades_cb = 0xbe6ce5d849d51127;
-        assert_eq!(
-            super::rule_for_host_with_intel(cascades_cb, true, false, false),
-            Some(super::Rule::LanePairs)
-        );
-        assert_eq!(super::rule_for_host_with_intel(cascades_cb, false, false, false), None);
-        assert!(stripped_gone_of(cascades_cb), "missing guarded form: {cascades_cb:016x}");
+        assert_eq!(super::rule_of(0x191ecaed66eea3b1), None);
+        assert!(stripped_gone_of(0x191ecaed66eea3b1));
     }
 
     #[test]
@@ -3162,6 +3231,116 @@ mod w12d3_by_hash_tests {
         TEST_GI_ULTRA_PROBES.set(Some(false));
         assert!(!gi_ultra_probes_enabled());
         TEST_GI_ULTRA_PROBES.set(prev);
+    }
+
+    #[test]
+    fn gi_ultra_light_probe_rules_are_exact_and_lds_relocated() {
+        assert_eq!(GI_ULTRA_LIGHT_PROBES.len(), 7);
+        assert_eq!(
+            GI_ULTRA_LIGHT_PROBE_BYTES,
+            (0x1400u32 + 12 * 32 * 32).next_multiple_of(512)
+        );
+        assert_eq!(GI_ULTRA_LIGHT_PROBE_BYTES, 17408);
+        for (i, r) in GI_ULTRA_LIGHT_PROBES.iter().enumerate() {
+            assert_eq!((r.len, r.fnv), (14528, 0x6adf_0d11_6bee_b3e7));
+            assert!(r.every_host && r.from < r.to && r.to <= r.len);
+            assert_eq!(r.from % 4, 0);
+            assert_eq!(r.to % 4, 0);
+            assert!(r.words.len() * 4 <= r.to - r.from);
+            if let Some(next) = GI_ULTRA_LIGHT_PROBES.get(i + 1) {
+                assert!(r.to <= next.from, "unsorted/overlap at {:#x}", r.from);
+            }
+            let mut bytes: Vec<u8> = r.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            bytes.extend_from_slice(&0xBF81_0000u32.to_le_bytes());
+            crate::gfx10::decode(&bytes)
+                .unwrap_or_else(|e| panic!("gi_ultra_light_probes {:#x} decode failed: {e}", r.from));
+        }
+        assert_eq!(code_rules_for(14528, 0x6adf_0d11_6bee_b3e7).count(), 7);
+        assert_eq!(gi_ultra_light_report(Some(7), false), None);
+        assert_eq!(gi_ultra_light_report(Some(7), true), Some(7));
+        assert_eq!(gi_ultra_light_report(Some(0), false), Some(0));
+        assert_eq!(gi_ultra_light_report(Some(0), true), Some(0));
+    }
+
+    #[test]
+    fn activate_rays_loop_patches_are_disjoint_and_decode_cleanly() {
+        let len = 333_760usize;
+        let fnv = 0x8631_d364_a1b0_2e46u64;
+        let loop_rules: Vec<&Code> = CODE
+            .iter()
+            .filter(|r| r.len == len && r.fnv == fnv)
+            .collect();
+        assert_eq!(loop_rules.len(), 2);
+        assert_eq!(
+            loop_rules.iter().map(|r| (r.from, r.to)).collect::<Vec<_>>(),
+            vec![(0x23c8, 0x24fc), (0x2b358, 0x2b48c)]
+        );
+        let expected_targets = [0x2a068usize, 0x50708usize];
+        for (r, want_target) in loop_rules.iter().zip(expected_targets) {
+            assert!(r.every_host);
+            assert_eq!(r.words.len() * 4, r.to - r.from);
+            // Disjoint from `gi_ultra_probes.rs` and `probe_places.rs`.
+            for other in GI_ULTRA_PROBES.iter().chain(probe_places::RULES) {
+                if (other.len, other.fnv) == (r.len, r.fnv) {
+                    assert!(
+                        r.to <= other.from || other.to <= r.from,
+                        "W37-SH04 {:#x}..{:#x} overlaps {:#x}..{:#x}",
+                        r.from,
+                        r.to,
+                        other.from,
+                        other.to
+                    );
+                }
+            }
+            let mut buf: Vec<u8> = std::iter::repeat(S_NOP.to_le_bytes())
+                .take(len / 4)
+                .flatten()
+                .collect();
+            buf[len - 4..].copy_from_slice(&0xBF81_0000u32.to_le_bytes());
+            for (at, &w) in (r.from..r.to).step_by(4).zip(r.words) {
+                buf[at..at + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            let slice = &buf[r.from..r.to + 4];
+            let list = crate::gfx10::decode(slice).expect("W37-SH04 stretch must decode");
+            let jump_idx = list
+                .iter()
+                .position(|i| i.name() == Some("s_setpc_b64"))
+                .expect("W37-SH04 stretch must exit via s_setpc_b64");
+            let jump = &list[jump_idx];
+            match crate::gfx10::control(jump, slice.len() + r.from, |at| {
+                list[..jump_idx].iter().rfind(|b| r.from + b.offset < at)
+            }) {
+                // Note: `control` adds base offset relative to `slice`, so compute directly from `s_add_u32`.
+                _ => {
+                    let pc_at = r.from + jump.offset - 12;
+                    let lit = r.words[r.words.len() - 3] as usize;
+                    assert_eq!(pc_at + lit, want_target, "unexpected jump target at {:#x}", r.from);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn power_cable_rules_are_exact_and_decode_cleanly() {
+        let cases = [
+            (2240, 0x9843_5f7c_a605_b139, 1),
+            (2240, 0x3391_05b6_bb65_7ffe, 1),
+            (2880, 0x1ad5_558d_f03f_1eee, 2),
+            (4096, 0xa3b5_3569_7c89_38e3, 2),
+        ];
+        for (len, fnv, count) in cases {
+            let hits: Vec<&Code> = CODE
+                .iter()
+                .filter(|r| r.len == len && r.fnv == fnv)
+                .collect();
+            assert_eq!(hits.len(), count, "{fnv:#018x}");
+            for r in hits {
+                assert!(r.every_host && r.words.len() * 4 == r.to - r.from);
+                let mut bytes: Vec<u8> = r.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                bytes.extend_from_slice(&0xBF81_0000u32.to_le_bytes());
+                crate::gfx10::decode(&bytes).expect("power cable patch must decode");
+            }
+        }
     }
 }
 
@@ -3885,7 +4064,9 @@ mod w81b_scoped_tests {
             .chain(FOG_TILE_BOUNDS)
             .chain(SUN_TILE_PACK)
             .chain(GI_ULTRA_PROBES)
+            .chain(GI_ULTRA_LIGHT_PROBES)
             .chain(probe_places::RULES)
+            .chain(lens::UW_RULES)
             .chain(reflected_leaves::RULES)
             .chain(contact_shadows::RULES)
             .chain(sun_cull::RULES)

@@ -1360,14 +1360,19 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let first = attempt();
     // RDNA (64-lane max wave) can retry an unsupported wave64 form with 32-lane forms
     // without unpacking the container again (`02-larpcity` / `12-funk-larp`).
-    if matches!(first, Err(ShaderError::Unsupported { .. }))
+    let result = if matches!(first, Err(ShaderError::Unsupported { .. }))
         && lower::host_runs_wave64()
         && !host_uses_wave32()
-        && let Ok(shader) = lower::with_forced_wave32(attempt)
     {
-        return Ok(shader);
-    }
-    first
+        match lower::with_forced_wave32(attempt) {
+            Ok(shader) => Ok(shader),
+            Err(_) => first,
+        }
+    } else {
+        first
+    };
+    by_hash::note_gi_ultra_light_probes(&c, &native.code, result.is_ok());
+    result
 }
 
 /// Runs `f` with the five raw reflection siblings translated in `rr_raw` mode.

@@ -252,11 +252,6 @@ const TUNE_NO_PRESSURE_HOIST: ShaderTuneVec = ShaderTuneVec {
     ..ShaderTuneVec::EMPTY
 };
 
-const TUNE_WAVE_DEFAULT: ShaderTuneVec = ShaderTuneVec {
-    wave_mode: Some(WaveMode::Default),
-    ..ShaderTuneVec::EMPTY
-};
-
 const TUNE_MESH_BYTE_EARLY: ShaderTuneVec = ShaderTuneVec {
     byte_loop: Some(true),
     early_counts: Some(true),
@@ -270,7 +265,7 @@ const TUNE_NO_HOIST_NO_PH: ShaderTuneVec = ShaderTuneVec {
     ..ShaderTuneVec::EMPTY
 };
 
-/// Verified compiled-in tune entries baked from `shader_tune_table_w4.json` (100 entries,
+/// Verified compiled-in tune entries baked from `shader_tune_table_w4.json` (99 entries,
 /// verified 1:1 by `static_tune_table_matches_crate_json_1_to_1`), grouped by shared vector.
 const STATIC_TUNE_GROUPS: &[(&[u64], ShaderTuneVec)] = &[
     (&[0x5e19_7ce9_5da2_d6ad, 0x6697_dff1_5287_e544], TUNE_NO_HOIST_SHORT_F16),
@@ -283,7 +278,6 @@ const STATIC_TUNE_GROUPS: &[(&[u64], ShaderTuneVec)] = &[
         TUNE_NO_HOIST_NO_PH,
     ),
     (&[0x9938_c251_a313_fe28], TUNE_DEMAND_SINK_192),
-    (&[0x922e_1d0e_e1e1_9a85], TUNE_WAVE_DEFAULT),
     (&[
         0x8bbc_bda6_008e_aa37, 0xb375_6505_5f2f_7d3b, 0x4cde_9067_81d9_b043, 0xc5d4_ff74_b695_d1f2,
         0x5277_115a_95ef_db8d, 0x5392_b014_66c6_d1cf, 0x11bf_217a_d13e_dd7c, 0xcc6d_ef90_58a4_bc0a,
@@ -1195,7 +1189,7 @@ mod tests {
         let parsed = parse_tune_json(crate_raw).expect("shader_tune_table_w4.json must parse");
         assert!(parsed.prefix32.is_empty());
         let static_entries: Vec<_> = static_tune_entries().collect();
-        assert_eq!(static_entries.len(), 100);
+        assert_eq!(static_entries.len(), 99);
         assert_eq!(parsed.exact.len(), static_entries.len());
 
         let mut seen = HashMap::new();
@@ -1259,7 +1253,7 @@ mod tests {
         }
         assert_eq!(full.lookup(0x1111_2222_3333_4444), None);
 
-        // Absent JSON next to exe also resolves all 100 static entries and applies yielding_to.
+        // Absent JSON next to exe also resolves all 99 static entries and applies yielding_to.
         let absent_exe = scratch.0.join("empty_dir").join("larp.exe");
         let static_only_yielded = load_table(None, Some(&absent_exe), |var| var == "LARP_E3_DEMAND_SINK");
         assert!(static_only_yielded.exact.is_empty());
@@ -1335,7 +1329,7 @@ mod tests {
             assert_eq!(tbl.lookup(hash), Some(expected), "hash {hash:016x}");
         }
 
-        // Missing or corrupt named file falls back to all 100 static entries (yielded).
+        // Missing or corrupt named file falls back to all 99 static entries (yielded).
         let missing_path = scratch.0.join("does_not_exist.json");
         let corrupt_path = scratch.0.join("corrupt.json");
         std::fs::write(&corrupt_path, "{").unwrap();
