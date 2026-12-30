@@ -1494,12 +1494,34 @@ impl TailOverlapRuntime {
     /// recorded/submitted so cross-queue flushes wait strictly behind it.
     /// Passing `fence == 0` marks an un-submitted recording queue tag: same-queue
     /// flushes proceed in submission order while cross-queue flushes defer.
+    /// Passing `fence > 0` also upgrades any already-stashed pending copy whose
+    /// `producer_fence` is still `(queue, 0)` (zero nested locks).
     pub(crate) fn note_redirect_submitted(&self, queue: usize, fence: u64) {
         self.planner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .exposure
             .note_redirect_submitted(queue, fence);
+        if fence > 0 && self.has_pending_exposure_copy() {
+            let mut slot = self.pending_exposure_copy.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(job) = slot.as_mut()
+                && job.producer_fence == Some((queue, 0))
+            {
+                job.producer_fence = Some((queue, fence));
+            }
+        }
+    }
+
+    /// Tags `list` with the redirected exposure guest VA and registers a post-signal
+    /// callback upgrading `producer_fence` from `(prod_q, 0)` to the real submitted
+    /// `(qf.queue, qf.value)` (`NS3-9.2` Phase B). Keeps `fence == 0` while recording
+    /// so cross-queue flushes defer conservatively until the producer list submits.
+    pub(crate) fn record_exposure_redirect(&self, list: &super::HostList, prod_q: usize, slot_va: u64) {
+        self.note_redirect_submitted(prod_q, 0);
+        list.note_exposure_write_va(slot_va);
+        list.after_signal(move |qf| {
+            tail_overlap().note_redirect_submitted(qf.queue, qf.value);
+        });
     }
 
     /// Reverts a planned deferred exposure redirect when allocation/binding fails
@@ -2216,5 +2238,60 @@ mod tests {
             ),
             (true, false)
         );
+    }
+
+    #[test]
+    fn exposure_redirect_fence_upgrades_and_unsubmitted_reverts_cleanly() {
+        let rt = TailOverlapRuntime::new(false);
+        for _ in 0..RR_STEADY_WARMUP_FRAMES {
+            let _ = rt.evaluate_frame(clean_overlap_inputs());
+        }
+        assert!(rt.is_eligible());
+        const VA: u64 = 0x1_0000_2000;
+        const VA_B: u64 = 0x1_0000_3000;
+        assert!(matches!(
+            rt.plan_exposure_write(VA),
+            ExposureWritePlan::WriteDirect { bypassed_due_to_cut_or_warmup: false, .. }
+        ));
+        assert!(matches!(
+            rt.plan_exposure_write(VA_B),
+            ExposureWritePlan::WriteDirect { bypassed_due_to_cut_or_warmup: false, .. }
+        ));
+        assert!(rt.arm_exposure_for_end());
+        assert!(matches!(
+            rt.plan_exposure_write(VA),
+            ExposureWritePlan::RedirectToOwned { dest_va: VA, .. }
+        ));
+        // Recording phase tags `(COMPUTE, 0)` -> cross-queue flush defers safely.
+        rt.note_redirect_submitted(crate::queues::COMPUTE, 0);
+        assert_eq!(
+            rt.planner.lock().unwrap().exposure.pending_producer_fence(),
+            Some((crate::queues::COMPUTE, 0))
+        );
+        // Simulate a concurrent stash before `after_signal` runs, then upgrade fence -> 77.
+        let stashed = rt.planner.lock().unwrap().exposure.settle_synced();
+        assert!(stashed.is_some());
+        rt.stash_pending_exposure(stashed);
+        rt.note_redirect_submitted(crate::queues::COMPUTE, 77);
+        let upgraded = rt.pending_exposure_copy.lock().unwrap().as_ref().unwrap().producer_fence;
+        assert_eq!(upgraded, Some((crate::queues::COMPUTE, 77)));
+        // Unsubmitted-list revert clears a pending fence==0 redirect without leaving stale state.
+        let _ = rt.pending_exposure_copy.lock().unwrap().take();
+        rt.has_pending_exposure.store(false, Relaxed);
+        assert!(rt.arm_exposure_for_end());
+        assert!(matches!(
+            rt.plan_exposure_write(VA_B),
+            ExposureWritePlan::RedirectToOwned { dest_va: VA_B, .. }
+        ));
+        rt.note_redirect_submitted(crate::queues::GRAPHICS, 0);
+        rt.revert_exposure_redirect(VA_B);
+        let stats = rt.planner.lock().unwrap().exposure.sync_stats();
+        assert_eq!(stats.reverted_redirects, 1);
+        assert!(!rt.planner.lock().unwrap().exposure.defer_mut().is_pending());
+        // Stripping redirected exposure VA removes it from Touch without double-planning.
+        let mut touch = larp_rendergraph::overlap::Touch::default();
+        touch.record_va(VA, larp_rendergraph::overlap::EXPOSURE_MEASURE_BYTES, true, None);
+        touch.clear_deferred_exposure_va(VA);
+        assert!(!touch.written_vas.overlaps(VA, VA + 16));
     }
 }

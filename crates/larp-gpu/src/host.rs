@@ -10989,6 +10989,10 @@ pub(crate) struct HostList {
     /// `DIRECT` tail queue; `clear_into`/`Drop` CPU-wait on `copy_done`/`done`
     /// before recycling allocators or dropping held textures/shadows.
     tail_copy_done: std::sync::atomic::AtomicU64,
+    /// Non-zero when this list recorded a deferred exposure UAV redirect
+    /// (`3fe821a8916a4564` -> `TailOverlapRuntime`); stripped from `ov_touch`
+    /// at submit time and reverted if dropped/reset before `take_after_signal`.
+    exposure_write_va: std::sync::atomic::AtomicU64,
     /// What the title's list holds that this host list does not show, as
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
@@ -11046,6 +11050,11 @@ pub(crate) struct HostList {
 
 impl Drop for HostList {
     fn drop(&mut self) {
+        let unsubmitted_exp_va = *self.exposure_write_va.get_mut();
+        *self.exposure_write_va.get_mut() = 0;
+        if unsubmitted_exp_va != 0 && *self.has_after_signal.get_mut() {
+            presentq::tail_overlap().revert_exposure_redirect(unsubmitted_exp_va);
+        }
         let tail_val = *self.tail_copy_done.get_mut();
         if tail_val != 0
             && let Some(h) = host_if_initialized()
@@ -21950,6 +21959,7 @@ impl Host {
                 rt_write: std::sync::atomic::AtomicBool::new(false),
                 has_rr_eval: std::sync::atomic::AtomicBool::new(false),
                 tail_copy_done: std::sync::atomic::AtomicU64::new(0),
+                exposure_write_va: std::sync::atomic::AtomicU64::new(0),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 card_fills: Mutex::default(),
@@ -33237,10 +33247,15 @@ impl Host {
                 let mut has_cpu_readback = false;
                 let mut has_rt_boundary = false;
                 let mut has_rr_eval = false;
+                let mut exposure_write_va = 0u64;
                 let mut ov_unsaid = false;
                 for l in runs {
                     if l.has_rr_eval() {
                         has_rr_eval = true;
+                    }
+                    let exp_va = l.exposure_write_va();
+                    if exp_va != 0 {
+                        exposure_write_va = exp_va;
                     }
                     if l.has_named.load(Ordering::Relaxed) {
                         let named = l.named.lock();
@@ -33372,6 +33387,13 @@ impl Host {
                     }
                     presentq::TailFenceDomain::None => 0,
                 };
+                if exposure_write_va != 0 {
+                    // Strip the already-redirected exposure VA from `written_vas` without
+                    // passing it into `ov_desc.exposure_write_va` (draw.rs already called
+                    // `plan_exposure_write`; re-planning would wipe `staged_owned_offset` /
+                    // `staged_producer_fence` in `sync_after_split_plan`).
+                    ov_touch.clear_deferred_exposure_va(exposure_write_va);
+                }
                 let mut ov_desc = larp_rendergraph::overlap::SubmitListDesc {
                     is_compute: is_compute_queue || all_compute_lists,
                     is_rr_compute: is_compute_queue
@@ -35180,6 +35202,10 @@ impl HostList {
             if (cold_bits & COLD_BARRIERS) != 0 && std::mem::replace(self.has_barriers.get_mut(), false) {
                 self.barrier_batches.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
             }
+            let unsubmitted_exp_va = self.exposure_write_va.swap(0, Ordering::AcqRel);
+            if unsubmitted_exp_va != 0 && *self.has_after_signal.get_mut() {
+                presentq::tail_overlap().revert_exposure_redirect(unsubmitted_exp_va);
+            }
             *self.has_after_signal.get_mut() = false;
             if (cold_bits & COLD_TWINS) != 0 && std::mem::replace(self.has_twins.get_mut(), false) {
                 self.twins.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
@@ -35617,6 +35643,10 @@ impl HostList {
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
         self.has_rr_eval.store(false, Ordering::Relaxed);
+        let unsubmitted_exp_va = self.exposure_write_va.swap(0, Ordering::AcqRel);
+        if unsubmitted_exp_va != 0 && self.has_after_signal.load(Ordering::Acquire) {
+            presentq::tail_overlap().revert_exposure_redirect(unsubmitted_exp_va);
+        }
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         self.has_rt_wait.store(false, Ordering::Relaxed);
@@ -37412,6 +37442,16 @@ impl HostList {
     #[inline(always)]
     pub(crate) fn has_rr_eval(&self) -> bool {
         self.has_rr_eval.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub(crate) fn note_exposure_write_va(&self, va: u64) {
+        self.exposure_write_va.store(va, Ordering::Release);
+    }
+
+    #[inline(always)]
+    pub(crate) fn exposure_write_va(&self) -> u64 {
+        self.exposure_write_va.load(Ordering::Acquire)
     }
 
     /// Fused `mark_gpu_work()` + `note_compute_stage()` clearing `last_global_valid`

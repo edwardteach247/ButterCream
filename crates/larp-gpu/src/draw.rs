@@ -10068,7 +10068,7 @@ impl State {
                             } else {
                                 crate::queues::GRAPHICS
                             };
-                            to.note_redirect_submitted(prod_q, 0);
+                            to.record_exposure_redirect(list, prod_q, slot_va);
                             #[cfg(feature = "diagnostics")]
                             crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
                             redirected = true;
@@ -13754,7 +13754,7 @@ impl State {
                     } else {
                         crate::queues::GRAPHICS
                     };
-                    to.note_redirect_submitted(prod_q, 0);
+                    to.record_exposure_redirect(list, prod_q, slot_va);
                     redirected = true;
                 }
                 if !redirected {
