@@ -950,6 +950,10 @@ pub(crate) enum OverKind {
     /// FinalGather: 8 groups per 16x16 tile (`ceil(W/16) * ceil(H/16) * 8`):
     /// 65,280 @ 1080p (1 part!), 115,200 @ 1440p (2 parts), 259,200 @ 2160p (4 parts).
     FinalGather16x16x8,
+    /// Screen-sized ray lists: up to 16 groups per 16x16 tile (`ceil(W/16) * ceil(H/16) * 16`,
+    /// `02-larpcity 8d4d468d0` `#1604` / `S-16`): 57,600 @ 720p (1 part!), splits to [`SPLIT`]
+    /// at 1664x936+ so ray-list bursts never truncate past 65,535 groups.
+    SizedRays,
     /// Depends on scene content rather than screen tiles: keep full [`SPLIT`].
     ByContent,
 }
@@ -988,6 +992,11 @@ pub(crate) fn split_parts_for_limit(kind: OverKind, width: u32, height: u32, max
     }
     let max_groups = match kind {
         OverKind::ByContent => return SPLIT,
+        OverKind::SizedRays => {
+            let tiles = u64::from(width.div_ceil(16)).saturating_mul(u64::from(height.div_ceil(16)));
+            let groups = tiles.saturating_mul(16);
+            return if groups <= limit { 1 } else { SPLIT };
+        }
         OverKind::Tile8x8 => u64::from(width.div_ceil(8)) * u64::from(height.div_ceil(8)),
         OverKind::FinalGather16x16x8 => {
             u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16)) * 8
@@ -2254,33 +2263,70 @@ pub(crate) enum Bound {
 /// (Atlas Loom C53). By hash, in order.
 const OVER: &[(&str, OverKind)] = &[
     ("002e93a6cc2aa355", OverKind::ByContent),          // TraceShadowRays_Half: by content (W15B-2, 72-kittygasm-mogasmic 1714fc3)
+    ("068786c4b7e04851", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
     ("07c93bfb77fecebb", OverKind::ByContent),          // TraceShadowRays_Full: by content (W15B-2, 72-kittygasm-mogasmic 1714fc3)
-    ("08e50a381bf0a55d", OverKind::ByContent),          // Ray-list dispatch split >65,535 groups (NS3-1.2 / W20A-2)
+    ("08e50a381bf0a55d", OverKind::SizedRays),          // Ray-list dispatch split >65,535 groups (NS3-1.2 / W20A-2 / S-16)
     ("0e64f14fae060d04", OverKind::ByContent),          // TraceShadowRays_Quarter: by content (W15B-2, 72-kittygasm-mogasmic 1714fc3)
     ("0ea6fac38d096770", OverKind::ByContent),          // DenoiseShadowMaskLDSPacked: by content
     ("0f303afc7d91c03a", OverKind::ByContent),          // TrailMapBlitBlurCombineFade: 65,536 groups during world entry
+    ("0fa0a1fcb90a8d21", OverKind::FinalGather16x16x8), // 4K >65,535 FinalGather 16x16x8 split (S-16, 02-larpcity #1604)
+    ("0ffd3b911e35e7d0", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
+    ("1069ceb574bc92ca", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
     ("1a90e86251be0059", OverKind::ByContent),          // IndirectApplyDiffusionInScattering: 130,680 at 2160p (W14A-3, 02-larpcity #426)
     ("1f1fbd86759b3da2", OverKind::Tile8x8),            // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
+    ("2d16a9b30ad8b6bb", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
     ("2dc364df5d3278b8", OverKind::FinalGather16x16x8), // FinalGather_0_1_1_0: 115,200 at 1440p
+    ("3257f01e42c55983", OverKind::FinalGather16x16x8), // 4K >65,535 FinalGather 16x16x8 split (S-16, 02-larpcity #1604)
     ("34992f2b65a789a5", OverKind::Tile8x8),            // TemporalResolve1_Alpha: 129,600 at 2160p
     ("3592426e3e9142d8", OverKind::ByContent),          // Primary_GatherVBuffer_WithFar ray-list split (NS3-1.2 / W20A-2)
+    ("381b0f5373ee35d4", OverKind::FinalGather16x16x8), // 4K >65,535 FinalGather 16x16x8 split (S-16, 02-larpcity #1604)
+    ("381ef16494cc782d", OverKind::FinalGather16x16x8), // 4K >65,535 FinalGather 16x16x8 split (S-16, 02-larpcity #1604)
+    ("3b91b8b7fbd36f87", OverKind::FinalGather16x16x8), // 4K >65,535 FinalGather 16x16x8 split (S-16, 02-larpcity #1604)
+    ("3c9d23fa83d63d43", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
+    ("41d9434155880e8a", OverKind::SizedRays),          // 4K >65,535 ray-list reflection/shadow split (S-16, 02-larpcity #1604)
+    ("441c0b3940ddfa2d", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
     ("4e816e1ef600ddcf", OverKind::ByContent),          // TraceShadowRays_Fullres: by content (W15B-2, 72-kittygasm-mogasmic 1714fc3)
+    ("51ada146938b49a2", OverKind::ByContent),          // 4K >65,535 content-driven reflection/shadow split (S-16, 02-larpcity #1604)
+    ("526c84818961beb6", OverKind::FinalGather16x16x8), // 4K >65,535 FinalGather 16x16x8 split (S-16, 02-larpcity #1604)
     ("559d9f0184e15fe3", OverKind::ByContent),          // TraceShadowRays_Checkerboard: by content
+    ("5bd8c98d531f1ffb", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
+    ("6547aeeef562cc81", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
+    ("697f2629f7dc5be0", OverKind::SizedRays),          // 4K >65,535 ray-list reflection/shadow split (S-16, 02-larpcity #1604)
+    ("6fad2980c2774c90", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
+    ("70b205a9bd63b9f0", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
     ("71883e40620a567a", OverKind::Tile8x8),            // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
     ("731a39171b568298", OverKind::ByContent),          // IndirectApplyDiffusionInScattering_HeatHaze: 130,680 at 2160p (W14A-3, 02-larpcity #426)
-    ("8e5d070d8d4793ea", OverKind::ByContent),          // Ray-list dispatch split >65,535 groups (NS3-1.2 / W20A-2)
+    ("780546beec578f2c", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
+    ("81c535cf85fd9fd5", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
+    ("8673201660135e58", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
+    ("88def822f75bd744", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
+    ("89ed0b981f99573c", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
+    ("8e5d070d8d4793ea", OverKind::SizedRays),          // Ray-list dispatch split >65,535 groups (NS3-1.2 / W20A-2 / S-16)
     ("940c2635dc1312f4", OverKind::FinalGather16x16x8), // FinalGather_1_1_1_0: 115,200 at 1440p
     ("96ccb14ef981fd85", OverKind::ByContent),          // TraceShadowRays_Eighth: by content (W15B-2, 72-kittygasm-mogasmic 1714fc3)
+    ("9a33a94e28209a2f", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
+    ("a1e398046e064c21", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
     ("a41f0b553a07e79d", OverKind::ByContent),          // Ray-list dispatch split >65,535 groups (NS3-1.2 / W20A-2)
+    ("a6478bc7f3711c07", OverKind::FinalGather16x16x8), // 4K >65,535 FinalGather 16x16x8 split (S-16, 02-larpcity #1604)
     ("a74a0746279f960d", OverKind::ByContent),          // Ray-list dispatch split >65,535 groups (NS3-1.2 / W20A-2)
     ("a7ea75e2653e54d1", OverKind::ByContent),          // DenoiseShadowMaskLDS: by content (W15B-2, 72-kittygasm-mogasmic 1714fc3)
     ("aeb93e0888250bd3", OverKind::ByContent),          // Primary_GatherVBuffer ray-list split (NS3-1.2 / W20A-2)
     ("b1eb5db361c10621", OverKind::ByContent),          // DenoiseShadowMaskPoissonDisc: by content (W15B-2, 72-kittygasm-mogasmic 1714fc3)
+    ("b1ef93ea4cf24e66", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
+    ("b7953a05b189dfc1", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
     ("b96880482a17f632", OverKind::Tile8x8),            // ProjDecalReduceClassification_Vectorized
+    ("bb85ae39b74872a7", OverKind::FinalGather16x16x8), // 4K >65,535 FinalGather 16x16x8 split (S-16, 02-larpcity #1604)
+    ("c2e79432ea3aa5fe", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
     ("c4183d3cbee28e8e", OverKind::Tile8x8),            // ProjDecalResolve_Vectorized
+    ("c6e25bcbf786246b", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
     ("cad2edef5ecea3ba", OverKind::Tile8x8),            // Transmission: 129,600 at 2160p
+    ("cdaa46da629ca631", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
     ("dbdbf36298727135", OverKind::ByContent),          // TraceShadowRays_FullAdaptive: by content (W15B-2, 72-kittygasm-mogasmic 1714fc3)
+    ("dce085c07b9414b6", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
     ("e4a9f58e3acfcf7b", OverKind::Tile8x8),            // ProjDecalResolve_Scalarized
+    ("edb8e66237fc38e6", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
+    ("efa08e9c39dd660b", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
+    ("fd8393c7f4e0e3da", OverKind::Tile8x8),            // 4K >65,535 8x8 tile reflection/shadow split (S-16, 02-larpcity #1604)
 ];
 
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
@@ -6335,6 +6381,31 @@ mod tests {
         assert_eq!(split_parts_for_limit(OverKind::ByContent, 3840, 2160, 16_777_215), 1);
         assert_eq!(split_parts_for_limit(OverKind::FinalGather16x16x8, 2560, 1440, 131_072), 1);
         assert_eq!(split_parts_for_limit(OverKind::FinalGather16x16x8, 3840, 2160, 131_072), 4);
+    }
+
+    #[test]
+    fn s16_sized_rays_and_reflection_shadow_splits_sorted_and_disjoint() {
+        assert_eq!(OVER.len(), 65);
+        assert!(OVER.windows(2).all(|w| w[0].0 < w[1].0), "OVER must stay sorted");
+        assert_eq!(split_parts_for(OverKind::SizedRays, 1280, 720), 1);
+        assert_eq!(split_parts_for(OverKind::SizedRays, 1280, 800), 1);
+        assert_eq!(split_parts_for(OverKind::SizedRays, 1664, 936), SPLIT);
+        assert_eq!(split_parts_for(OverKind::SizedRays, 3840, 2160), SPLIT);
+        assert_eq!(split_parts_for(OverKind::SizedRays, u32::MAX, u32::MAX), SPLIT);
+        assert_eq!(split_parts_for_limit(OverKind::SizedRays, 3840, 2160, 16_777_215), 1);
+        for h in ["08e50a381bf0a55d", "41d9434155880e8a", "697f2629f7dc5be0", "8e5d070d8d4793ea"] {
+            assert!(matches!(BoundClass::classify(h), BoundClass::Over(OverKind::SizedRays)));
+        }
+        // Excluded RR water pre-passes and 1aa247ed must never enter OVER/OVER_Q3.
+        for ex in ["049459e0c78e0d50", "11276d0c8bbe180a", "1aa247ed3653b616"] {
+            assert!(OVER.binary_search_by_key(&ex, |&(k, _)| k).is_err(), "{ex} must stay excluded");
+            assert!(OVER_Q3.binary_search(&ex).is_err(), "{ex} must stay excluded from OVER_Q3");
+        }
+        // Zero overlap between OVER, OVER_Q3, and BOUNDED.
+        for &(h, _) in OVER {
+            assert!(OVER_Q3.binary_search(&h).is_err(), "{h} duplicates OVER_Q3");
+            assert!(BOUNDED.binary_search_by_key(&h, |&(k, _)| k).is_err(), "{h} duplicates BOUNDED");
+        }
     }
 
     #[test]
