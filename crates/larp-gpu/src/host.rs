@@ -15924,14 +15924,26 @@ fn amd_aperture_land_ahead_on() -> bool {
 
 /// Severe Windows WDDM PCIe eviction threshold (`512 MiB` evicted out of local
 /// VRAM) above which in-flight graphics submissions are capped at
-/// [`EVICTION_GFX_FLIGHT_CAP`] (`BNT-146`: prevents `13-14` flights / `158-297`
-/// lists from piling past Windows' `2.0 s` `TdrDelay` -> `0x887A0006`).
+/// [`EVICTION_GFX_FLIGHT_CAP`] on `<= 9 GiB` GPUs (or unknown budget `0`,
+/// `BNT-146`: `8 GB` `083007` jumped `21..70 ms -> 2,246 ms` with no prior
+/// warning) and on `> 9 GiB` GPUs once `CardWait` reaches `>= 250 ms` (avoids
+/// throttling `16 GB` throughput when `CardWait` stays well below `TdrDelay`).
 const EVICTION_FLIGHT_CAP_OUTSIDE_BYTES: u64 = 512 << 20;
+const EVICTION_FLIGHT_CAP_BUDGET_BYTES: u64 = 9 << 30;
+const EVICTION_FLIGHT_CAP_CARD_WAIT_MS: u64 = 250;
 const EVICTION_GFX_FLIGHT_CAP: usize = 3;
 
 #[inline]
-const fn effective_gfx_flight_cap(outside_bytes: u64) -> Option<usize> {
-    if outside_bytes >= EVICTION_FLIGHT_CAP_OUTSIDE_BYTES {
+const fn effective_gfx_flight_cap(
+    outside_bytes: u64,
+    budget_bytes: u64,
+    last_card_wait_ms: u64,
+) -> Option<usize> {
+    if outside_bytes >= EVICTION_FLIGHT_CAP_OUTSIDE_BYTES
+        && (budget_bytes == 0
+            || budget_bytes <= EVICTION_FLIGHT_CAP_BUDGET_BYTES
+            || last_card_wait_ms >= EVICTION_FLIGHT_CAP_CARD_WAIT_MS)
+    {
         Some(EVICTION_GFX_FLIGHT_CAP)
     } else {
         None
@@ -15944,11 +15956,13 @@ const fn late_backpressure_hit(
     list_cap: usize,
     in_flight_gfx_flights: usize,
     outside_bytes: u64,
+    budget_bytes: u64,
+    last_card_wait_ms: u64,
 ) -> bool {
     if in_flight_lists >= list_cap {
         return true;
     }
-    match effective_gfx_flight_cap(outside_bytes) {
+    match effective_gfx_flight_cap(outside_bytes, budget_bytes, last_card_wait_ms) {
         Some(flight_cap) => in_flight_gfx_flights >= flight_cap,
         None => false,
     }
@@ -30794,7 +30808,8 @@ impl Host {
 
     /// Waits until in-flight host lists drop below the active `LATE_MOST` cap
     /// (and in-flight graphics flights drop below [`EVICTION_GFX_FLIGHT_CAP`]
-    /// while `outside_mib >= 512`, `BNT-146`).
+    /// while `outside_mib >= 512` on `<= 9 GiB`/unknown budgets or when
+    /// `last_card_wait_ms >= 250`, `BNT-146`).
     /// Must NOT be called while holding `queue::RELEASING` or a queue's `held`
     /// lock (`W23A-9(a)`, ref `02-larpcity 5b377f3f8 #1374`, `GPL-3.0-or-later`).
     pub(crate) fn wait_for_fewer_lists(&self) {
@@ -30808,6 +30823,8 @@ impl Host {
             cap,
             QUEUE_RINGS[0].len(),
             crate::cardmem::shared_outside_bytes(),
+            crate::cardmem::last_budget_bytes(),
+            crate::stall::last_card_wait_ms(),
         ) {
             relay_wait(WHY_MOST, |_| {
                 !late_backpressure_hit(
@@ -30815,6 +30832,8 @@ impl Host {
                     cap,
                     QUEUE_RINGS[0].len(),
                     crate::cardmem::shared_outside_bytes(),
+                    crate::cardmem::last_budget_bytes(),
+                    crate::stall::last_card_wait_ms(),
                 )
             });
         }
@@ -31145,6 +31164,8 @@ impl Host {
             cap,
             QUEUE_RINGS[0].len(),
             crate::cardmem::shared_outside_bytes(),
+            crate::cardmem::last_budget_bytes(),
+            crate::stall::last_card_wait_ms(),
         );
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
@@ -51565,28 +51586,98 @@ mod copy_apart_and_linger_tests {
 #[cfg(test)]
 mod bnt146_eviction_flight_cap_tests {
     use super::{
+        EVICTION_FLIGHT_CAP_BUDGET_BYTES, EVICTION_FLIGHT_CAP_CARD_WAIT_MS,
         EVICTION_FLIGHT_CAP_OUTSIDE_BYTES, EVICTION_GFX_FLIGHT_CAP, effective_gfx_flight_cap,
         late_backpressure_hit,
     };
 
     #[test]
-    fn eviction_flight_cap_activates_only_at_or_above_512_mib_outside() {
-        assert_eq!(effective_gfx_flight_cap(0), None);
-        assert_eq!(effective_gfx_flight_cap(EVICTION_FLIGHT_CAP_OUTSIDE_BYTES - 1), None);
-        assert_eq!(
-            effective_gfx_flight_cap(EVICTION_FLIGHT_CAP_OUTSIDE_BYTES),
-            Some(EVICTION_GFX_FLIGHT_CAP)
-        );
+    fn eviction_flight_cap_gates_by_outside_budget_and_card_wait() {
+        let b_7gib = 7_026u64 << 20;
+        let b_15gib = 15_000u64 << 20;
         assert_eq!(EVICTION_GFX_FLIGHT_CAP, 3);
 
-        // Healthy runs (`outside < 512 MiB`) only trip on list_cap.
-        assert!(!late_backpressure_hit(100, 2048, 14, 0));
-        assert!(!late_backpressure_hit(100, 2048, 14, EVICTION_FLIGHT_CAP_OUTSIDE_BYTES - 1));
-        assert!(late_backpressure_hit(2048, 2048, 1, 0));
+        // 1. outside < 512 MiB: never cap flights (even on <= 9 GiB or slow CardWait).
+        assert_eq!(effective_gfx_flight_cap(0, b_7gib, 500), None);
+        assert_eq!(
+            effective_gfx_flight_cap(EVICTION_FLIGHT_CAP_OUTSIDE_BYTES - 1, b_7gib, 500),
+            None
+        );
+        assert_eq!(
+            effective_gfx_flight_cap(EVICTION_FLIGHT_CAP_OUTSIDE_BYTES - 1, 0, 0),
+            None
+        );
+        assert!(!late_backpressure_hit(100, 2048, 14, 0, b_7gib, 500));
+        assert!(!late_backpressure_hit(
+            100,
+            2048,
+            14,
+            EVICTION_FLIGHT_CAP_OUTSIDE_BYTES - 1,
+            b_7gib,
+            0
+        ));
+        assert!(late_backpressure_hit(2048, 2048, 1, 0, b_15gib, 0));
 
-        // Under severe eviction (`outside >= 512 MiB`), cap graphics flights at <= 3.
-        assert!(!late_backpressure_hit(100, 2048, 2, EVICTION_FLIGHT_CAP_OUTSIDE_BYTES));
-        assert!(late_backpressure_hit(100, 2048, 3, EVICTION_FLIGHT_CAP_OUTSIDE_BYTES));
-        assert!(late_backpressure_hit(100, 2048, 14, 852 << 20));
+        // 2. outside >= 512 MiB && (budget == 0 || budget <= 9 GiB): cap unconditionally.
+        assert_eq!(
+            effective_gfx_flight_cap(EVICTION_FLIGHT_CAP_OUTSIDE_BYTES, 0, 0),
+            Some(EVICTION_GFX_FLIGHT_CAP)
+        );
+        assert_eq!(
+            effective_gfx_flight_cap(EVICTION_FLIGHT_CAP_OUTSIDE_BYTES, b_7gib, 0),
+            Some(EVICTION_GFX_FLIGHT_CAP)
+        );
+        assert_eq!(
+            effective_gfx_flight_cap(
+                EVICTION_FLIGHT_CAP_OUTSIDE_BYTES,
+                EVICTION_FLIGHT_CAP_BUDGET_BYTES,
+                0
+            ),
+            Some(EVICTION_GFX_FLIGHT_CAP)
+        );
+        assert!(!late_backpressure_hit(
+            100,
+            2048,
+            2,
+            EVICTION_FLIGHT_CAP_OUTSIDE_BYTES,
+            b_7gib,
+            0
+        ));
+        assert!(late_backpressure_hit(
+            100,
+            2048,
+            3,
+            EVICTION_FLIGHT_CAP_OUTSIDE_BYTES,
+            b_7gib,
+            0
+        ));
+        assert!(late_backpressure_hit(100, 2048, 14, 852 << 20, b_7gib, 20));
+
+        // 3. outside >= 512 MiB && budget > 9 GiB && last_card_wait_ms < 250: stay unthrottled.
+        assert_eq!(
+            effective_gfx_flight_cap(2_964 << 20, b_15gib, 94),
+            None
+        );
+        assert_eq!(
+            effective_gfx_flight_cap(
+                EVICTION_FLIGHT_CAP_OUTSIDE_BYTES,
+                EVICTION_FLIGHT_CAP_BUDGET_BYTES + 1,
+                EVICTION_FLIGHT_CAP_CARD_WAIT_MS - 1
+            ),
+            None
+        );
+        assert!(!late_backpressure_hit(100, 2048, 14, 2_964 << 20, b_15gib, 94));
+
+        // 4. outside >= 512 MiB && budget > 9 GiB && last_card_wait_ms >= 250: cap at <= 3.
+        assert_eq!(
+            effective_gfx_flight_cap(
+                EVICTION_FLIGHT_CAP_OUTSIDE_BYTES,
+                EVICTION_FLIGHT_CAP_BUDGET_BYTES + 1,
+                EVICTION_FLIGHT_CAP_CARD_WAIT_MS
+            ),
+            Some(EVICTION_GFX_FLIGHT_CAP)
+        );
+        assert!(late_backpressure_hit(100, 2048, 3, 2_964 << 20, b_15gib, 250));
+        assert!(!late_backpressure_hit(100, 2048, 2, 2_964 << 20, b_15gib, 250));
     }
 }

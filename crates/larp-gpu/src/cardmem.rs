@@ -1418,6 +1418,13 @@ pub(crate) fn room() -> (u64, Option<u64>) {
 /// or issue a WDDM `QueryVideoMemoryInfo` syscall under another subsystem lock.
 static LAST_BUDGET: AtomicU64 = AtomicU64::new(0);
 static LAST_SYSTEM: AtomicU64 = AtomicU64::new(0);
+
+/// Latest local VRAM budget in bytes from [`look`] (`0` before the first DXGI
+/// query). Lock-free shadow for eviction flight-cap gating (`BNT-146`).
+#[inline]
+pub(crate) fn last_budget_bytes() -> u64 {
+    LAST_BUDGET.load(Relaxed)
+}
 static LAST_USED: AtomicU64 = AtomicU64::new(0);
 static LAST_DEDICATED: AtomicU64 = AtomicU64::new(0);
 static TIER_WAIT_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();

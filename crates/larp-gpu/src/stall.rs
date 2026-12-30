@@ -186,10 +186,26 @@ fn zone(what: Doing) -> larp_tracy::Zone {
     })
 }
 
+static LAST_CARD_WAIT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Duration in milliseconds of the most recently completed `Doing::CardWait`
+/// fence wait (`0` before the first wait). Lock-free shadow for gating
+/// `EVICTION_GFX_FLIGHT_CAP` on `> 9 GiB` GPUs (`BNT-146`).
+#[inline]
+pub(crate) fn last_card_wait_ms() -> u64 {
+    LAST_CARD_WAIT_MS.load(Relaxed)
+}
+
 impl Drop for Noted {
     fn drop(&mut self) {
         if let Some((what_idx, arg, t0)) = self.timed {
-            crate::hitch::record_doing(what_idx, t0.elapsed().as_micros() as u64, arg);
+            let us = t0.elapsed().as_micros() as u64;
+            if what_idx == Doing::CardWait as usize {
+                LAST_CARD_WAIT_MS.store(us / 1_000, Relaxed);
+            }
+            if crate::hitch::enabled() {
+                crate::hitch::record_doing(what_idx, us, arg);
+            }
         }
         if let (Some((what, arg, since)), Some(s)) = (self.before, slot()) {
             s.what.store(what, Relaxed);
@@ -204,7 +220,8 @@ impl Drop for Noted {
 /// line, the time from [`COARSE`].
 pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     let zone = zone(what);
-    let timed = (crate::hitch::enabled() && !matches!(what, Doing::Nothing | Doing::Idle))
+    let timed = ((crate::hitch::enabled() && !matches!(what, Doing::Nothing | Doing::Idle))
+        || what == Doing::CardWait)
         .then(|| (what as usize, arg, std::time::Instant::now()));
     let Some(s) = slot() else {
         return Noted { before: None, timed, zone };
