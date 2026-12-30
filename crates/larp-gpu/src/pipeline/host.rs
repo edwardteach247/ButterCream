@@ -1643,25 +1643,54 @@ fn compute_slot_and_named(every_slot: bool, slot_bits: &[u64], named_bits: &[u64
 
 impl Plan {
     pub(super) fn of(t: &Translated) -> Plan {
+        Self::build(
+            t,
+            &t.host.user_data,
+            &t.host.root_srvs,
+            &t.host.direct_constants,
+        )
+    }
+
+    /// Builds a [`Plan`] for a lowered Tier-B `ExpandedCs` stage (`BNT-080`).
+    ///
+    /// `lower_expanded_mesh` lowers with `Direct::of(&[])` and always emits
+    /// `direct_constants = []`, whereas `t` is the native mesh shader's translation
+    /// whose `host.direct_constants` may have promoted table CBV/SRV entries to
+    /// `SLOT_DIRECT_BASE + k` (`b128..`/`t128..`). Using `t.plan()` silently strips
+    /// those entries from `table_used`/`tables[*]` (leaving `t252` unpopulated for
+    /// `ExpandedCs`) and reads `lists`/`memory`/`structures`/`biased` from the
+    /// native mesh shader instead of `expanded.cs_bindings`.
+    pub(super) fn of_expanded_cs(
+        t: &Translated,
+        user_data: &[larp_shader::emit::UserData],
+        root_srvs: &[u8],
+    ) -> Plan {
+        Self::build(t, user_data, root_srvs, &[])
+    }
+
+    fn build(
+        t: &Translated,
+        user_data: &[larp_shader::emit::UserData],
+        root_srvs: &[u8],
+        direct_constants: &[larp_shader::emit::DirectConstant],
+    ) -> Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, SLOT_TABLES_PS, USER_VIEW_BIAS, sites};
         let host = &t.host;
         let mut biased = [0u64; 4];
-        for u in host.user_data.iter().filter(|u| u.root == RootType::Other(USER_VIEW_BIAS)) {
+        for u in user_data.iter().filter(|u| u.root == RootType::Other(USER_VIEW_BIAS)) {
             biased[usize::from(u.slot / 64)] |= 1 << (u.slot % 64);
         }
         let mut structure_user = [None; sites::RTAS_VIEWS as usize];
         for (k, user) in structure_user.iter_mut().enumerate() {
-            *user = host
-                .user_data
+            *user = user_data
                 .iter()
                 .find(|u| u.root == RootType::Other(sites::USER_RTAS + k as u32))
                 .map(|u| (u.slot, u.dword));
         }
         let direct_entry = |u: &larp_shader::UsedResource| {
             matches!(u.kind, larp_shader::ResourceType::Cbv | larp_shader::ResourceType::Srv)
-                && host
-                    .direct_constants
+                && direct_constants
                     .iter()
                     .any(|d| (d.table_param, d.entry) == (u.slot, u.table_offset_dwords / 8))
         };
@@ -1685,8 +1714,7 @@ impl Plan {
         } else {
             Vec::new()
         };
-        let mut slots: Vec<u8> = host
-            .user_data
+        let mut slots: Vec<u8> = user_data
             .iter()
             .filter(|u| u.root == RootType::Table)
             .map(|u| u.slot)
@@ -1758,14 +1786,14 @@ impl Plan {
             })
             .collect();
         Plan {
-            lists: host.root_srvs.contains(&SLOT_TABLES) || host.root_srvs.contains(&SLOT_TABLES_PS),
-            memory: host.root_srvs.contains(&SLOT_MEMORY),
-            structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
+            lists: root_srvs.contains(&SLOT_TABLES) || root_srvs.contains(&SLOT_TABLES_PS),
+            memory: root_srvs.contains(&SLOT_MEMORY),
+            structures: root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
             structure_user,
             table_used,
             tables,
-            direct: host.direct_constants.clone(),
+            direct: direct_constants.to_vec(),
         }
     }
 
@@ -4644,7 +4672,7 @@ impl HostPipeline {
                             ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
                         });
                         let mut expanded_stages = Vec::with_capacity(stages.len());
-                        expanded_stages.push(make_stage(
+                        let mut stage0 = make_stage(
                             0,
                             stages[0].0,
                             stages[0].2,
@@ -4655,7 +4683,30 @@ impl HostPipeline {
                             cs_uavs,
                             None,
                             None,
-                        )?);
+                        )?;
+                        let (cs_walks_listed, cs_heap_structures, cs_plan) = {
+                            let t0 = stage0.translated();
+                            (
+                                stage_walks_listed(
+                                    &stages[0].0.hash,
+                                    t0.replaced,
+                                    &cs_b.root_srvs,
+                                    larp_shader::emit::sites::host_no_rt(),
+                                    t0.has_bvh_resource,
+                                ),
+                                !stage0.fallback
+                                    && uses_heap_structures(
+                                        &stages[0].0.hash,
+                                        t0.replaced,
+                                        &cs_b.root_srvs,
+                                    ),
+                                Arc::new(Plan::of_expanded_cs(t0, &cs_b.user_data, &cs_b.root_srvs)),
+                            )
+                        };
+                        stage0.walks_listed = cs_walks_listed;
+                        stage0.heap_structures = cs_heap_structures;
+                        stage0.plan = cs_plan;
+                        expanded_stages.push(stage0);
                         for (ps_idx, &(ps_shader, ps_vis, ps_quad, ps_unpacked)) in
                             stages.iter().enumerate().skip(1)
                         {
@@ -9513,5 +9564,109 @@ mod graphics_state_tests {
         assert!(stage_walks_listed(listed_hash, false, &[mem], true, true));
         // Explicit RTAS binding still clears.
         assert!(!stage_walks_listed(listed_hash, false, &[rtas, mem], true, true));
+    }
+
+    #[test]
+    fn bnt080_expanded_cs_plan_keeps_direct_promoted_table_entries() {
+        use larp_shader::emit::{
+            DirectConstant, HostShader, SLOT_DIRECT_BASE, SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS,
+            UserData,
+        };
+        use larp_shader::{HwStage, ResourceType, RootType, UsedResource};
+
+        let ms_t = Translated {
+            host: HostShader {
+                stage: HwStage::Ms,
+                dxil: Vec::new(),
+                user_data: vec![
+                    UserData { index: 0, slot: 2, root: RootType::Table, dword: 0 },
+                    UserData { index: 1, slot: 5, root: RootType::Other(USER_VIEW_BIAS), dword: 0 },
+                ],
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                global_samplers_mask: 0,
+                root_cbvs: Vec::new(),
+                root_srvs: vec![SLOT_DIRECT_BASE],
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0, 0],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+                user_data_reg: 0,
+                packed_t252: false,
+                direct_constants: vec![DirectConstant {
+                    root_slot: SLOT_DIRECT_BASE,
+                    table_param: 2,
+                    entry: 0,
+                    end: 64,
+                }],
+                direct_manifest: None,
+            },
+            dxil: crate::memman::Spillable::empty(),
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Cbv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 0,
+                    slot: 2,
+                },
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 24,
+                    lower_bound: 3,
+                    stride: 16,
+                    dwords: 8,
+                    user_data: 0,
+                    slot: 2,
+                },
+            ],
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced: false,
+            link_mesh: true,
+            reload: None,
+            dxil_proved: std::sync::atomic::AtomicU8::new(0),
+            dxil_evicted: std::sync::atomic::AtomicBool::new(false),
+            last_used_s: std::sync::atomic::AtomicU32::new(0),
+            store_provenance: None,
+            has_bvh_resource: false,
+            plan: OnceLock::new(),
+        };
+
+        // Native MS plan drops entry 0 (promoted to SLOT_DIRECT_BASE) and lacks SLOT_TABLES/MEMORY.
+        let ms_plan = Plan::of(&ms_t);
+        assert!(!ms_plan.lists);
+        assert!(!ms_plan.memory);
+        assert_eq!(ms_plan.direct.len(), 1);
+        assert_eq!(ms_plan.table_used.len(), 1);
+        assert_eq!(ms_plan.tables.len(), 1);
+        assert_eq!(ms_plan.tables[0].named_bits, vec![1u64 << 3]);
+        assert!(ms_plan.biased(5));
+
+        // ExpandedCs lowers with Direct::of(&[]): keep entry 0 tabled and read CS bindings.
+        let cs_user_data = vec![
+            UserData { index: 0, slot: 2, root: RootType::Table, dword: 0 },
+            UserData { index: 1, slot: 7, root: RootType::Other(USER_VIEW_BIAS), dword: 0 },
+        ];
+        let cs_root_srvs = vec![SLOT_TABLES, SLOT_MEMORY];
+        let cs_plan = Plan::of_expanded_cs(&ms_t, &cs_user_data, &cs_root_srvs);
+        assert!(cs_plan.lists);
+        assert!(cs_plan.memory);
+        assert!(cs_plan.direct.is_empty());
+        assert_eq!(cs_plan.table_used.len(), 2);
+        assert_eq!(cs_plan.tables.len(), 1);
+        assert_eq!(cs_plan.tables[0].slot, 2);
+        assert_eq!(cs_plan.tables[0].named_bits, vec![(1u64 << 0) | (1u64 << 3)]);
+        assert!(!cs_plan.biased(5));
+        assert!(cs_plan.biased(7));
     }
 }
