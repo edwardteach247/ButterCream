@@ -440,6 +440,8 @@ dependencies = [
  "larp-pe",
  "larp-recomp",
  "larp-shader",
+ "larp-title-api",
+ "larp-title-gtavi",
  "larp-tracy",
  "memchr",
  "mimalloc",
