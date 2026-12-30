@@ -284,6 +284,10 @@ pub(crate) struct Shadow {
     slab: Option<slab::Lease>,
     /// Shared 16 MiB owned-copy heap accounting guard (`crate::ownedslab`, #6276).
     _owned_slab: Option<crate::ownedslab::Placed>,
+    /// Held strictly AFTER `buffer` (`CL0`) so COM `Release()` runs before
+    /// decrementing `poolheap`'s layout `live_tokens`, preventing `Evict()` on
+    /// replaced heaps backing live placed buffers.
+    _pool_token: Option<crate::poolheap::PlacementToken>,
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
@@ -4477,6 +4481,7 @@ impl Shadow {
             gather: Box::default(),
             slab: None,
             _owned_slab: None,
+            _pool_token: None,
             card: None,
             lines: None,
             _cl_mutexes: Align64,
@@ -4553,12 +4558,12 @@ impl Shadow {
         } else {
             None
         };
-        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
+        let pooled = if window { None } else { crate::poolheap::buffer_with_token(start as usize, size) }.and_then(|(heap, offset, token)| {
             let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
             if buffer.is_none() {
                 crate::poolheap::refused();
             }
-            buffer
+            buffer.map(|b| (b, token))
         });
         let direct_taken = if single_backing
             && pooled.is_none()
@@ -4615,14 +4620,14 @@ impl Shadow {
             shadow.needs_zero = !virgin;
             (shadow, slot_len)
         } else {
-            let (buffer, owned_slab) = match pooled {
-                Some(buffer) => (buffer, None),
+            let (buffer, owned_slab, pool_token) = match pooled {
+                Some((buffer, token)) => (buffer, None, Some(token)),
                 None => {
                     let h = host()?;
                     if let Some(buf) =
                         crate::copyheaps::buffer(size, |heap, offset| h.owned_title_buffer(size, Some((heap, offset))))
                     {
-                        (buf, None)
+                        (buf, None, None)
                     } else if let Some((buf, placed)) = if window {
                         crate::ownedslab::place_window(size).and_then(|(heap, offset, placed)| {
                             let buf = h
@@ -4633,9 +4638,9 @@ impl Shadow {
                     } else {
                         crate::ownedslab::owned_buffer(size)
                     } {
-                        (buf, Some(placed))
+                        (buf, Some(placed), None)
                     } else {
-                        (h.owned_title_buffer(size, None)?, None)
+                        (h.owned_title_buffer(size, None)?, None, None)
                     }
                 }
             };
@@ -4644,6 +4649,7 @@ impl Shadow {
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
             shadow._owned_slab = owned_slab;
+            shadow._pool_token = pool_token;
             (shadow, size)
         };
         *shadow.watched.get_mut() = NOT_WATCHED;

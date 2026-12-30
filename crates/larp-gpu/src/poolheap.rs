@@ -2232,18 +2232,30 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC, of: Option<u64
     texture_with_token(address, desc, of).map(|(h, o, _)| (h, o))
 }
 
-/// As [`texture`], for the host copy of the buffer at `address` of `size`
-/// bytes (on 64 KiB).
-pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
+/// As [`texture_with_token`], for the host copy of the buffer at `address` of
+/// `size` bytes (on 64 KiB), returning a [`PlacementToken`] held by `Shadow`
+/// AFTER its `ID3D12Resource` field so replaced heaps are never `Evict()`-ed
+/// while a live placed buffer still resides on them.
+pub(crate) fn buffer_with_token(
+    address: usize,
+    size: u64,
+) -> Option<(ID3D12Heap, u64, PlacementToken)> {
     if !crate::cardmem::share_buffers() {
         return None;
     }
     // Buffer host copies belong to the memory range, whichever object asked.
-    let found = place_with_token(address, &buffer_desc(size), None).map(|(h, o, _)| (h, o));
+    let found = place_with_token(address, &buffer_desc(size), None);
     if found.is_some() {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
     }
     found
+}
+
+/// As [`texture`], for the host copy of the buffer at `address` of `size`
+/// bytes (on 64 KiB).
+#[allow(dead_code)]
+pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
+    buffer_with_token(address, size).map(|(h, o, _)| (h, o))
 }
 
 /// Where the colour twin of the depth+UAV texture at `address` (description
@@ -3844,7 +3856,7 @@ fn lay_out(
                 let before = placed_bytes(&pl_half);
                 let items: Vec<(usize, u64, u64)> = ones.iter().map(|o| (o.heap, o.size, o.alignment)).collect();
                 let moved = apart_intervals(&items, &alone, &mut off_half, &mut pl_half);
-                tracing::warn!(
+                tracing::info!(
                     packed_apart = packed_apart_members,
                     extra_mib = extra >> 20,
                     half_alone = alone.len(),
@@ -5985,6 +5997,21 @@ mod tests {
         assert!(can_evict_replaced(true, 2, live.load(Ordering::Acquire)));
         assert!(!can_evict_replaced(false, 2, 0));
         assert!(!can_evict_replaced(true, 0, 0));
+
+        // Placed buffer path (`poolheap::buffer_with_token` -> `Shadow::_pool_token`):
+        // while a placed buffer holds its token (even alongside `poolheap::hold`'s COM
+        // ref making `left > 0`), `can_evict_replaced` must return `false`, and only
+        // return `true` once the buffer and token drop in field order.
+        let buf_live = Arc::new(AtomicU32::new(0));
+        let shadow_buf = HostCopy {
+            _res: ProbeResource(Arc::clone(&buf_live)),
+            _token: PlacementToken::of(&buf_live),
+        };
+        assert_eq!(buf_live.load(Ordering::Acquire), 1);
+        assert!(!can_evict_replaced(true, 1, buf_live.load(Ordering::Acquire)));
+        drop(shadow_buf);
+        assert_eq!(buf_live.load(Ordering::Acquire), 0);
+        assert!(can_evict_replaced(true, 1, buf_live.load(Ordering::Acquire)));
 
         assert!(parse_alias_evict(None, None));
         assert!(!parse_alias_evict(Some("0"), Some("1")));
