@@ -1997,6 +1997,7 @@ struct StageListsSlowReq<'a> {
     needs_slot_views: bool,
     strip_packed: bool,
     probe_target: Option<(usize, u32)>,
+    exposure_entry: Option<(u32, u64)>,
 }
 
 struct StageListsPackReq<'a> {
@@ -2045,6 +2046,61 @@ struct StageListsCall<'a> {
     shared_reads: &'a [crate::pipeline::host::SharedTableRead],
     compute: bool,
     stores: bool,
+    exposure_measure: bool,
+}
+
+#[inline(always)]
+fn is_exposure_measure_stage(compute: bool, hash: &str) -> bool {
+    compute
+        && hash.len() == 16
+        && hash.eq_ignore_ascii_case("3fe821a8916a4564")
+        && u64::from_str_radix(hash, 16)
+            .ok()
+            .is_some_and(crate::copyback::exposure::is_exposure_measure_shader)
+}
+
+/// Returns the virtual address of a 16-byte raw `R32_TYPELESS` buffer UAV view
+/// matching [`larp_rendergraph::overlap::EXPOSURE_MEASURE_BYTES`].
+#[inline]
+fn exposure_measure_uav_va(view: &View) -> Option<u64> {
+    const DXGI_FORMAT_R32_TYPELESS: u32 = 39;
+    const D3D12_UAV_DIM_BUFFER: u32 = 1;
+    const D3D12_BUF_UAV_FLAG_RAW: u32 = 1;
+    let (words, is_placed_buf): (&[u32], bool) = match view {
+        View::Unordered(_, _, Some(d)) => (d.as_slice(), false),
+        View::Placed(true, resource, d) if resource[0] == 1 => (&d[..10], true),
+        _ => return None,
+    };
+    let dim = if words[1] == 0 && is_placed_buf {
+        D3D12_UAV_DIM_BUFFER
+    } else {
+        words[1]
+    };
+    if dim != D3D12_UAV_DIM_BUFFER
+        || crate::resource::pc_format(words[0]) != DXGI_FORMAT_R32_TYPELESS
+        || words[5] != 0
+        || (words[8] & D3D12_BUF_UAV_FLAG_RAW) == 0
+    {
+        return None;
+    }
+    let (va, bytes) = crate::descriptor::host::buffer_range(view)?;
+    (bytes == larp_rendergraph::overlap::EXPOSURE_MEASURE_BYTES).then_some(va)
+}
+
+/// Patches a single entry in a `Source::Own` table word copy without touching base words.
+#[inline]
+fn patch_own_table_word(
+    words: &mut [u32],
+    entry: usize,
+    index: u32,
+    strip_packed: bool,
+    pack_word: impl FnOnce(u32) -> u32,
+) -> bool {
+    let Some(slot) = words.get_mut(entry) else {
+        return false;
+    };
+    *slot = if strip_packed { index } else { pack_word(index) };
+    true
 }
 
 struct StageListsStandReq<'a> {
@@ -9276,6 +9332,15 @@ impl State {
                             };
                         #[cfg(feature = "diagnostics")]
                         let shared_reads: &[crate::pipeline::host::SharedTableRead] = &[];
+                        let exposure_measure = compute
+                            && is_exposure_measure_stage(compute, &stage.shader.hash)
+                            && crate::host::presentq::tail_overlap().is_eligible();
+                        if exposure_measure {
+                            let to = crate::host::presentq::tail_overlap();
+                            if to.has_pending_exposure_copy() {
+                                let _ = to.flush_pending_exposure_copy(list);
+                            }
+                        }
                         let call = StageListsCall {
                             list,
                             bl,
@@ -9285,6 +9350,7 @@ impl State {
                             shared_reads,
                             compute,
                             stores: stage_stores,
+                            exposure_measure,
                         };
                         if pass_over_old_shadows {
                             self.no_old_shadows = true;
@@ -9959,18 +10025,13 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             crate::nullviews::clear();
-            if compute
-                && stage.shader.hash.len() == 16
-                && stage.shader.hash.eq_ignore_ascii_case("3fe821a8916a4564")
-                && u64::from_str_radix(&stage.shader.hash, 16)
-                    .ok()
-                    .is_some_and(crate::copyback::exposure::is_exposure_measure_shader)
-            {
+            if is_exposure_measure_stage(compute, &stage.shader.hash) {
                 let to = crate::host::presentq::tail_overlap();
                 if to.has_pending_exposure_copy() {
                     let _ = to.flush_pending_exposure_copy(list);
                 }
-                if let Some(slot_va) = address
+                if !to.has_pending_exposure_copy()
+                    && let Some(slot_va) = address
                     && let Some(host_ctx) = crate::host::host()
                     && matches!(
                         to.plan_exposure_write(slot_va),
@@ -9994,6 +10055,12 @@ impl State {
                             let handle = host_heap.gpu_handle(index);
                             // SAFETY: an open list; dynamic slot is in the bound view heap.
                             unsafe { self.sent.set(list, true, param, Arg::Table, handle.ptr) };
+                            let prod_q = if list.is_compute_list() {
+                                crate::queues::COMPUTE
+                            } else {
+                                crate::queues::GRAPHICS
+                            };
+                            to.note_redirect_submitted(prod_q, 0);
                             #[cfg(feature = "diagnostics")]
                             crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
                             redirected = true;
@@ -12638,6 +12705,7 @@ impl State {
                             shared_reads: &[],
                             compute: false,
                             stores: writes,
+                            exposure_measure: false,
                         };
                         let Some(view) = self.table_lists(&call, &mut bctx) else {
                             return false;
@@ -13257,6 +13325,77 @@ impl State {
     /// overflow for slots `>= MADE_INLINE_SLOTS`). None if the stage cannot run
     /// (no view heap, a table nothing described, no scratch memory, no single
     /// slot). `plan`: the stage's tables, as its host pipeline laid them out.
+    ///
+    /// Finds the single 16-byte raw `R32_TYPELESS` buffer UAV referenced by exposure
+    /// measure shader `3fe821a8916a4564` across its descriptor tables (`BNT-121`).
+    /// Fails closed (returns `None`) if 0 or >1 matching UAVs are found.
+    #[cold]
+    #[inline(never)]
+    fn stage_lists_exposure_target_cold(
+        &self,
+        tables: &[crate::pipeline::host::TablePlan],
+        compute: bool,
+    ) -> Option<(u8, u32, u64)> {
+        let roots = self.roots_ref(compute);
+        let mut found: Option<(u8, u32, u64)> = None;
+        let mut matches = 0usize;
+        let mut seen_entries = Vec::<u32>::new();
+        let mut picks = Vec::<u32>::new();
+        for table_plan in tables {
+            let Some(&Root::Table(table)) = roots.get(usize::from(table_plan.slot)) else {
+                continue;
+            };
+            seen_entries.clear();
+            for u in &table_plan.used {
+                if u.kind == ResourceType::Uav && u.table_offset_dwords % 8 == 0 {
+                    let entry = u.table_offset_dwords / 8;
+                    if entry < LIST_MOST && !seen_entries.contains(&entry) {
+                        seen_entries.push(entry);
+                    }
+                }
+            }
+            if !table_plan.indexed.is_empty() {
+                self.stage_lists_select_picks(compute, table_plan, &mut picks);
+                for &entry in &picks {
+                    let ok_kind = table_plan
+                        .named
+                        .get(entry as usize)
+                        .copied()
+                        .flatten()
+                        .is_none_or(|k| k == ResourceType::Uav);
+                    if ok_kind && entry < LIST_MOST && !seen_entries.contains(&entry) {
+                        seen_entries.push(entry);
+                    }
+                }
+            }
+            for &entry in &seen_entries {
+                if let Some(view) = crate::descriptor::view(table + u64::from(entry) * 32)
+                    && let Some(slot_va) = exposure_measure_uav_va(&view)
+                {
+                    matches += 1;
+                    if matches == 1 {
+                        found = Some((table_plan.slot, entry, slot_va));
+                    } else {
+                        once!(
+                            matches,
+                            tables = tables.len(),
+                            "exposure measure 3fe821a8916a4564: >1 raw 16 B UAVs found in descriptor tables; failing closed (BNT-121)"
+                        );
+                        return None;
+                    }
+                }
+            }
+        }
+        if matches == 0 {
+            once!(
+                tables = tables.len(),
+                "exposure measure 3fe821a8916a4564: 0 raw 16 B UAVs found in descriptor tables; failing closed (BNT-121)"
+            );
+            return None;
+        }
+        found
+    }
+
     #[cold]
     #[inline(never)]
     fn stage_lists_probe_cold(&self, t: &crate::pipeline::Translated) -> Option<((usize, u32), u8)> {
@@ -13362,6 +13501,7 @@ impl State {
             needs_slot_views,
             strip_packed,
             probe_target,
+            exposure_entry,
         } = *req;
         // W8C-3 (`LARP_PROBE_FRAME_WORD`): isolate & patch this screen-probe target's
         // constant buffer copy on the GPU without touching title RAM or slot-table caches.
@@ -13392,6 +13532,20 @@ impl State {
         }
         let built = self.built_ref(compute, at);
         let len = built.word_len;
+        let exposure_redirect = exposure_entry.and_then(|(entry, slot_va)| {
+            if (entry as usize) >= len.max(reach as usize) {
+                return None;
+            }
+            let to = crate::host::presentq::tail_overlap();
+            if to.has_pending_exposure_copy() {
+                return None;
+            }
+            matches!(
+                to.plan_exposure_write(slot_va),
+                larp_rendergraph::overlap::ExposureWritePlan::RedirectToOwned { .. }
+            )
+            .then_some((entry, slot_va))
+        });
         let bytes_len = built.bytes.len();
         // The entries named by their bytes' place that the stage reads
         // and whose word its program takes as a slot alone
@@ -13431,7 +13585,7 @@ impl State {
         let needs_strip = strip_packed && built.has_packed_shift;
         let pack_t252 = packed_t252_fast();
         let passed_over = self.no_old_shadows && compute && slot == crate::oldshadows::TABLE;
-        if !passed_over && !needs_strip && twins.is_empty() && viewed.is_empty() && reach as usize <= len && frame_word.is_none() {
+        if !passed_over && !needs_strip && twins.is_empty() && viewed.is_empty() && reach as usize <= len && frame_word.is_none() && exposure_redirect.is_none() {
             let c = built.chunk;
             if chunk_state.0 == 0 {
                 chunk_state.0 = c;
@@ -13442,6 +13596,7 @@ impl State {
         } else if !passed_over
             && twins.is_empty()
             && frame_word.is_none()
+            && exposure_redirect.is_none()
             && reach as usize <= len
             && (viewed.is_empty() || bytes_len <= 64)
             && built.slot_chunk != 0
@@ -13520,10 +13675,43 @@ impl State {
                 }
                 crate::frameword::WATCH.placed(index.is_some());
             }
+            let had_exposure_redirect = exposure_redirect.is_some();
+            if let Some((entry, slot_va)) = exposure_redirect {
+                let to = crate::host::presentq::tail_overlap();
+                let mut redirected = false;
+                if (entry as usize) < words.len() - start
+                    && let Some(host_ctx) = crate::host::host()
+                    && let Some(owned) = to.get_or_create_owned_exposure_buffer(&host_ctx.device)
+                    && let Some(index) = self.single(heap_key, host)
+                {
+                    crate::copyback::exposure::write_owned_exposure_uav(
+                        &host_ctx.device,
+                        owned,
+                        host.cpu(index),
+                    );
+                    let _ = patch_own_table_word(
+                        &mut words[start..],
+                        entry as usize,
+                        index,
+                        strip_packed,
+                        |idx| pack_table_word(host, idx, pack_t252),
+                    );
+                    let prod_q = if list.is_compute_list() {
+                        crate::queues::COMPUTE
+                    } else {
+                        crate::queues::GRAPHICS
+                    };
+                    to.note_redirect_submitted(prod_q, 0);
+                    redirected = true;
+                }
+                if !redirected {
+                    to.revert_exposure_redirect(slot_va);
+                }
+            }
             if passed_over {
                 apply_old_shadows_null_srvs(&mut words[start..], host.title_null());
             }
-            if !passed_over && !had_frame_word && twins.is_empty() && (needs_strip || !viewed.is_empty()) && reach as usize <= len && (viewed.is_empty() || bytes_len <= 64) {
+            if !passed_over && !had_frame_word && !had_exposure_redirect && twins.is_empty() && (needs_strip || !viewed.is_empty()) && reach as usize <= len && (viewed.is_empty() || bytes_len <= 64) {
                 let (chunk, offset, _) = self.put(list, heap_key, host, &words[start..start + len])?;
                 let b = self.built_existing_mut(compute, at);
                 b.slot_words.clear();
@@ -13868,7 +14056,7 @@ impl State {
         let mut starts_len = 0usize;
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
-        let &StageListsCall { list, bl, t, plan, fixed_list, shared_reads, compute, stores } = call;
+        let &StageListsCall { list, bl, t, plan, fixed_list, shared_reads, compute, stores, exposure_measure } = call;
         let BoundLists { heap, host, heap_key, staged_here: _ } = bl;
         let c = usize::from(compute);
         let slot_gen = self.slot_table_gen;
@@ -13918,6 +14106,12 @@ impl State {
         } else {
             None
         };
+        // BNT-121: locate the single 16 B raw exposure measure UAV once per eligible dispatch.
+        let exposure_target = if exposure_measure {
+            self.stage_lists_exposure_target_cold(tables, compute)
+        } else {
+            None
+        };
         let mut first_chunk: usize = 0;
         let mut all_same_chunk = true;
         let mut now_shift_epoch = if pack_t252 {
@@ -13958,7 +14152,7 @@ impl State {
         // loop. Non-simple shapes, sampler fallbacks, and undescribed slots exit to the
         // slow loop at `tp_idx`.
         #[cfg(not(feature = "diagnostics"))]
-        if probe.is_none() {
+        if probe.is_none() && exposure_target.is_none() {
             let table_gen = self.table_gen[c];
             let part = self.part;
             let mut cache_live = {
@@ -14370,6 +14564,8 @@ impl State {
                 shift_epoch_dirty = false;
             }
             let probe_target = probe.and_then(|(target, pslot)| (pslot == slot).then_some(target));
+            let exposure_entry = exposure_target
+                .and_then(|(eslot, entry, slot_va)| (eslot == slot).then_some((entry, slot_va)));
             let has_selected;
             let needs_slot_views;
             let reach;
@@ -14424,6 +14620,7 @@ impl State {
                             || !b.has_bytes
                             || bytes_disjoint_from_slot_views(b, table_plan, Reads { bits: &table_plan.named_bits, picks });
                         let placed_if_simple = if probe_target.is_some()
+                            || exposure_entry.is_some()
                             || !table_plan.half_dwords.is_empty()
                             || reach as usize > len
                         {
@@ -14486,7 +14683,7 @@ impl State {
                         stores,
                         needs_slot_views,
                         strip_packed,
-                        has_probe_target: probe_target.is_some(),
+                        has_probe_target: probe_target.is_some() || exposure_entry.is_some(),
                     };
                     let (touched, stood_placed) =
                         self.stage_lists_stand_miss(&stand_req, &mut bctx.stage_ctx_cache, &mut bctx.dir_pin)?;
@@ -14552,6 +14749,7 @@ impl State {
                 needs_slot_views,
                 strip_packed,
                 probe_target,
+                exposure_entry,
             };
             let mut place_scratch = PlaceScratch { words, starts, viewed, twins, twin_kinds };
             let mut chunk_state = (first_chunk, all_same_chunk);
@@ -22881,5 +23079,75 @@ mod w83_bind_cpu_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bnt121_patch_own_table_word_preserves_base_and_respects_strip_packed() {
+        let base = [10u32, 20, 30, 40];
+        let mut own_packed = base.to_vec();
+        let mut pack_called = false;
+        assert!(patch_own_table_word(&mut own_packed, 2, 7, false, |idx| {
+            pack_called = true;
+            idx | (1 << 28)
+        }));
+        assert!(pack_called);
+        assert_eq!(own_packed, vec![10, 20, 7 | (1 << 28), 40]);
+        assert_eq!(base, [10, 20, 30, 40]);
+
+        let mut own_stripped = base.to_vec();
+        let mut pack_called_stripped = false;
+        assert!(patch_own_table_word(&mut own_stripped, 1, 9, true, |idx| {
+            pack_called_stripped = true;
+            idx | (1 << 28)
+        }));
+        assert!(!pack_called_stripped);
+        assert_eq!(own_stripped, vec![10, 9, 30, 40]);
+        assert_eq!(base, [10, 20, 30, 40]);
+
+        assert!(!patch_own_table_word(&mut own_stripped, 4, 99, true, |idx| idx));
+        assert_eq!(own_stripped, vec![10, 9, 30, 40]);
+    }
+
+    #[test]
+    fn bnt121_exposure_measure_stage_and_uav_matcher() {
+        assert!(is_exposure_measure_stage(true, "3fe821a8916a4564"));
+        assert!(is_exposure_measure_stage(true, "3FE821A8916A4564"));
+        assert!(!is_exposure_measure_stage(false, "3fe821a8916a4564"));
+        assert!(!is_exposure_measure_stage(true, "3fe821a8916a4565"));
+        assert!(!is_exposure_measure_stage(true, "3fe821a8916a456"));
+
+        let make_placed = |unordered: bool, res_kind: u32, fmt: u32, dim: u32, first: u32, num: u32, stride: u32, flags: u32| {
+            let mut resource = [0u32; 14];
+            resource[0] = res_kind;
+            let mut desc = [0u32; 16];
+            desc[0] = fmt;
+            desc[1] = dim;
+            desc[2] = first;
+            desc[4] = num;
+            desc[5] = stride;
+            desc[8] = flags;
+            desc[10] = 0x1000;
+            desc[11] = 0x2;
+            View::Placed(unordered, resource, desc)
+        };
+
+        // 16 B raw R32_TYPELESS buffer UAV at base 0x2_0000_1000 + first(4)*4 = 0x2_0000_1010.
+        assert_eq!(
+            exposure_measure_uav_va(&make_placed(true, 1, 39, 1, 4, 4, 0, 1)),
+            Some(0x2_0000_1010)
+        );
+        // Placed buffer with omitted ViewDimension (0) defaults to BUFFER (1).
+        assert_eq!(
+            exposure_measure_uav_va(&make_placed(true, 1, 39, 0, 0, 4, 0, 1)),
+            Some(0x2_0000_1000)
+        );
+        // Reject SRV, non-buffer, wrong format, non-raw, structured, and wrong byte count.
+        assert_eq!(exposure_measure_uav_va(&make_placed(false, 1, 39, 1, 0, 4, 0, 1)), None);
+        assert_eq!(exposure_measure_uav_va(&make_placed(true, 3, 39, 1, 0, 4, 0, 1)), None);
+        assert_eq!(exposure_measure_uav_va(&make_placed(true, 1, 42, 1, 0, 4, 0, 1)), None);
+        assert_eq!(exposure_measure_uav_va(&make_placed(true, 1, 39, 1, 0, 4, 0, 0)), None);
+        assert_eq!(exposure_measure_uav_va(&make_placed(true, 1, 39, 1, 0, 4, 16, 1)), None);
+        assert_eq!(exposure_measure_uav_va(&make_placed(true, 1, 39, 1, 0, 8, 0, 1)), None);
+        assert_eq!(exposure_measure_uav_va(&make_placed(true, 1, 39, 1, 0, 2, 0, 1)), None);
     }
 }

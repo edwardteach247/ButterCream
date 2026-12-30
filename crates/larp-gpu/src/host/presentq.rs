@@ -1404,6 +1404,31 @@ impl TailOverlapRuntime {
             .as_ref()
     }
 
+    /// Returns `(can_flush, waited_cross_queue)` for a pending deferred exposure flush.
+    /// Same-queue flushes proceed immediately in submission order + Enhanced Barriers.
+    /// Cross-queue flushes with `prod_val == 0` (recorded without a submitted fence yet)
+    /// defer conservatively because `card_reached(prod_q, 0)` would falsely report ready.
+    #[inline]
+    fn cross_queue_producer_ready(
+        producer_fence: Option<(usize, u64)>,
+        target_q: usize,
+        card_reached: impl FnOnce(usize, u64) -> bool,
+    ) -> (bool, bool) {
+        if let Some((prod_q, prod_val)) = producer_fence
+            && prod_q <= 1
+            && prod_q != target_q
+        {
+            if prod_val == 0 {
+                return (false, false);
+            }
+            if !card_reached(prod_q, prod_val) {
+                return (false, false);
+            }
+            return (true, true);
+        }
+        (true, false)
+    }
+
     /// Records any pending 16-byte `owned -> title slot` exposure copy onto `list`,
     /// preserving `owned_offset` and verifying cross-queue `producer_fence` completion
     /// without emitting un-submitted `queue_wait`s from recording threads.
@@ -1425,18 +1450,14 @@ impl TailOverlapRuntime {
         } else {
             crate::queues::GRAPHICS
         };
-        let mut waited_cross_queue = false;
-        if let Some((prod_q, prod_val)) = job.producer_fence
-            && prod_q <= 1
-            && prod_q != target_q
-        {
-            let ready = super::host()
-                .is_some_and(|h| h.card_reached(prod_q, prod_val, std::time::Duration::ZERO));
-            if !ready {
-                self.stash_pending_exposure(Some(job));
-                return false;
-            }
-            waited_cross_queue = true;
+        let (can_flush, waited_cross_queue) =
+            Self::cross_queue_producer_ready(job.producer_fence, target_q, |prod_q, prod_val| {
+                super::host()
+                    .is_some_and(|h| h.card_reached(prod_q, prod_val, std::time::Duration::ZERO))
+            });
+        if !can_flush {
+            self.stash_pending_exposure(Some(job));
+            return false;
         }
         let Some(owned) = self.owned_exposure.get().and_then(Option::as_ref) else {
             return false;
@@ -1467,6 +1488,18 @@ impl TailOverlapRuntime {
             .exposure
             .note_flush_submitted(target_q, 0, waited_cross_queue);
         true
+    }
+
+    /// Records the `(queue, fence)` on which a redirected exposure write was
+    /// recorded/submitted so cross-queue flushes wait strictly behind it.
+    /// Passing `fence == 0` marks an un-submitted recording queue tag: same-queue
+    /// flushes proceed in submission order while cross-queue flushes defer.
+    pub(crate) fn note_redirect_submitted(&self, queue: usize, fence: u64) {
+        self.planner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .exposure
+            .note_redirect_submitted(queue, fence);
     }
 
     /// Reverts a planned deferred exposure redirect when allocation/binding fails
@@ -2067,5 +2100,120 @@ mod tests {
 
         let _ = rt.on_camera_cut();
         assert_eq!(rt.tail_fence_domain(), TailFenceDomain::None);
+    }
+
+    #[test]
+    fn bnt121_exposure_learning_arms_ready_increments_counters_and_reverts_on_failure() {
+        let rt = TailOverlapRuntime::new(false);
+        for _ in 0..RR_STEADY_WARMUP_FRAMES {
+            let _ = rt.evaluate_frame(clean_overlap_inputs());
+        }
+        assert!(rt.is_eligible());
+
+        // Learn two distinct slot VAs -> increments exp_dir and arms is_ready_for_end().
+        assert!(matches!(
+            rt.plan_exposure_write(0x1000),
+            ExposureWritePlan::WriteDirect { bypassed_due_to_cut_or_warmup: false, .. }
+        ));
+        assert!(matches!(
+            rt.plan_exposure_write(0x2000),
+            ExposureWritePlan::WriteDirect { bypassed_due_to_cut_or_warmup: false, .. }
+        ));
+        assert!(rt.arm_exposure_for_end());
+        assert!(rt.format_telemetry_line().contains("exp_dir=2"));
+
+        // Redirect succeeds -> note_redirect_submitted tags producer queue/fence, then
+        // simulate allocation failure via revert_exposure_redirect -> zero pending copy.
+        assert!(matches!(
+            rt.plan_exposure_write(0x1000),
+            ExposureWritePlan::RedirectToOwned { target_slot: 1, dest_va: 0x1000, .. }
+        ));
+        rt.note_redirect_submitted(crate::queues::GRAPHICS, 0);
+        rt.revert_exposure_redirect(0x1000);
+        assert!(!rt.has_pending_exposure_copy());
+        assert_eq!(rt.on_camera_cut(), None);
+        assert!(!rt.has_pending_exposure_copy());
+        assert!(rt.format_telemetry_line().contains("exp_rev=1"));
+        assert!(rt.format_telemetry_line().contains("exp_pend=0"));
+
+        // Re-learn eligibility after cut, redirect again, verify note_redirect_submitted
+        // carries producer_fence and overlap records lists_conc == 1.
+        for _ in 0..RR_STEADY_WARMUP_FRAMES {
+            let _ = rt.evaluate_frame(clean_overlap_inputs());
+        }
+        assert!(rt.arm_exposure_for_end());
+        assert!(matches!(
+            rt.plan_exposure_write(0x2000),
+            ExposureWritePlan::RedirectToOwned { target_slot: 0, dest_va: 0x2000, .. }
+        ));
+        rt.note_redirect_submitted(crate::queues::COMPUTE, 0);
+        let mut tail = Touch::default();
+        tail.record_read_tex(10, larp_rendergraph::overlap::ReadKind::View(1));
+        rt.begin_end(&[]);
+        rt.add_tail_list(&tail);
+        assert!(rt.finalize_end(&[20]));
+        let mut next = Touch::default();
+        next.record_read_tex(30, larp_rendergraph::overlap::ReadKind::View(2));
+        assert_eq!(rt.check_next_list(&next), OverlapDecision::RunConcurrent);
+        assert_eq!(rt.snapshot_counters().lists_concurrent, 1);
+        assert!(rt.arm_exposure_for_end());
+        assert!(rt.has_pending_exposure_copy());
+        let stashed = rt.pending_exposure_copy.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            stashed.as_ref().and_then(|j| j.producer_fence),
+            Some((crate::queues::COMPUTE, 0))
+        );
+    }
+
+    #[test]
+    fn bnt121_cross_queue_producer_ready_defers_unsubmitted_fence_zero() {
+        let mut called = false;
+        assert_eq!(
+            TailOverlapRuntime::cross_queue_producer_ready(
+                Some((crate::queues::COMPUTE, 0)),
+                crate::queues::GRAPHICS,
+                |_, _| {
+                    called = true;
+                    true
+                }
+            ),
+            (false, false)
+        );
+        assert!(!called, "fence == 0 cross-queue must defer without querying card_reached");
+        assert_eq!(
+            TailOverlapRuntime::cross_queue_producer_ready(
+                Some((crate::queues::COMPUTE, 0)),
+                crate::queues::COMPUTE,
+                |_, _| true
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            TailOverlapRuntime::cross_queue_producer_ready(
+                Some((crate::queues::COMPUTE, 42)),
+                crate::queues::GRAPHICS,
+                |q, v| {
+                    assert_eq!((q, v), (crate::queues::COMPUTE, 42));
+                    false
+                }
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            TailOverlapRuntime::cross_queue_producer_ready(
+                Some((crate::queues::COMPUTE, 42)),
+                crate::queues::GRAPHICS,
+                |_, _| true
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            TailOverlapRuntime::cross_queue_producer_ready(
+                None,
+                crate::queues::GRAPHICS,
+                |_, _| unreachable!()
+            ),
+            (true, false)
+        );
     }
 }
