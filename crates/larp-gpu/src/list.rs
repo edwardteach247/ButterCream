@@ -332,294 +332,6 @@ struct List {
     /// `materialize_host_mut` if GPU work runs), avoiding D3D12 `Reset()`/`Close()`
     /// on write-only and barrier+write lists.
     pending_writes: Vec<(u64, Written, u8)>,
-    /// Whole-list pure-compute `TYPE_COMPUTE` promotion state learned across
-    /// consecutive `Close()` calls for `kind == 0` lists (`W26-L1` / `BNT-039`).
-    pure_compute: PureComputeState,
-}
-
-const PURE_COMPUTE_PROMOTE_STREAK: u8 = 2;
-
-/// Whole-list pure-compute promotion state learned across consecutive `Close()` calls
-/// for a title `DIRECT` (`kind == 0`) command list (`W26-L1` / `BNT-039`).
-///
-/// Never splits a `DIRECT` list mid-recording. Promotion happens only on the next
-/// `Reset()` / `materialize_host_mut` after `PURE_COMPUTE_PROMOTE_STREAK` consecutive
-/// clean pure-compute closes. Any non-compute operation, graphics-only barrier layout,
-/// upload, `ends_at_write`, repeated sync, query, RT boundary, queue job, or mid-list
-/// rescue permanently blacklists a promoted slot back to `DIRECT`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct PureComputeState {
-    streak: u8,
-    promoted: bool,
-    blacklisted: bool,
-    tainted_this_recording: bool,
-}
-
-impl PureComputeState {
-    /// Updates promotion state for one completed non-idle recording on a `kind == 0`
-    /// list. Returns `(newly_promoted, newly_blacklisted)`.
-    #[inline]
-    fn observe_close(&mut self, pure_compute: bool, allow_promote: bool) -> (bool, bool) {
-        self.tainted_this_recording = false;
-        if self.blacklisted || !allow_promote {
-            return (false, false);
-        }
-        if !pure_compute {
-            self.streak = 0;
-            if self.promoted {
-                self.promoted = false;
-                self.blacklisted = true;
-                return (false, true);
-            }
-            return (false, false);
-        }
-        if self.promoted {
-            return (false, false);
-        }
-        self.streak = self.streak.saturating_add(1);
-        if self.streak >= PURE_COMPUTE_PROMOTE_STREAK {
-            self.promoted = true;
-            return (true, false);
-        }
-        (false, false)
-    }
-
-    /// Marks the current recording ineligible; if already promoted, permanently
-    /// blacklists the list slot. Returns `true` if newly blacklisted.
-    #[inline]
-    fn taint_or_blacklist(&mut self) -> bool {
-        self.tainted_this_recording = true;
-        self.streak = 0;
-        if self.promoted && !self.blacklisted {
-            self.promoted = false;
-            self.blacklisted = true;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-#[inline]
-fn pure_compute_promotion_allowed() -> bool {
-    crate::queues::compute_queue()
-        && crate::barriers::graph::on()
-        && crate::barriers::graph::rg_async_overlap_on()
-}
-
-#[inline]
-fn effective_alloc_kind(list: &List) -> usize {
-    if list.kind == 0
-        && list.pure_compute.promoted
-        && !list.pure_compute.blacklisted
-        && pure_compute_promotion_allowed()
-    {
-        crate::allocators::COMPUTE
-    } else {
-        crate::queues::title_allocator_kind(list.kind)
-    }
-}
-
-#[inline]
-fn blacklist_or_taint_pure_compute(list: &mut List) {
-    if list.kind == 0 && list.pure_compute.taint_or_blacklist() {
-        crate::barriers::graph::record_pure_compute_blacklisted();
-    }
-}
-
-/// Fail-closed rescue when a promoted `kind == 0` list unexpectedly receives a
-/// non-compute or graphics-only command mid-recording (`W26-L1` / `BNT-039`).
-///
-/// Permanently blacklists the list slot. If an open `TYPE_COMPUTE` `HostList` is
-/// untouched it is returned directly to `IDLE[COMPUTE]` so the next `ensure_host`
-/// opens `DIRECT` with zero empty segments; otherwise the `TYPE_COMPUTE` prefix is
-/// closed into `list.earlier` and replaced with a fresh `DIRECT` segment (replaying
-/// `list.state`), guaranteeing zero dropped commands and zero `DRAW_ON_COMPUTE` /
-/// `WRONG_TYPE` / `ILLEGAL_LAYOUT` errors.
-#[cold]
-#[inline(never)]
-fn taint_or_rescue_pure_compute(list: &mut List) {
-    if list.kind != 0 {
-        return;
-    }
-    let was_promoted = list.pure_compute.promoted;
-    if list.pure_compute.taint_or_blacklist() {
-        crate::barriers::graph::record_pure_compute_blacklisted();
-    }
-    if !was_promoted {
-        return;
-    }
-    let host_is_compute = list
-        .host
-        .as_ref()
-        .is_some_and(|h| h.alloc_kind() == crate::allocators::COMPUTE);
-    if !host_is_compute {
-        return;
-    }
-    crate::barriers::graph::record_pure_compute_midlist_rescue();
-    flush_pending_mdei(list);
-    let untouched = list
-        .host
-        .as_ref()
-        .is_some_and(|h| h.untouched() && !h.queries().open());
-    if untouched {
-        if let Some(mut old) = list.host.take() {
-            if !old.released() {
-                crate::barriers::discard_open_guest_splits(&old);
-                let mut reap = crate::host::DeferredReap::default();
-                old.release_owned(&mut reap);
-                reap.flush();
-            }
-            let kind = old.alloc_kind();
-            let (max_count, max_bytes) = idle_most(kind);
-            let bytes = old.idle_bytes();
-            if let Err(rejected) = push_idle_one_into(
-                &IDLE[kind],
-                &IDLE_COUNT[kind],
-                &IDLE_BYTES[kind],
-                thread_shard(),
-                Idle(old, bytes),
-                max_count,
-                max_bytes,
-            ) {
-                crate::host::reap_now(0, rejected);
-            }
-        }
-        list.needs_replay = false;
-        return;
-    }
-    if let Some(current) = list.host.take() {
-        crate::barriers::flush_open_guest_splits(&current);
-        let open = crate::query::hand_over(&current);
-        current.close_title();
-        let waits = std::mem::take(&mut list.gate);
-        list.earlier.push(Part { waits, host: PartHost::Ready(current, None) });
-        if let Some(fresh) = fresh_list(crate::allocators::DIRECT) {
-            if list.state.is_sane() {
-                list.state.borrow_mut().replay(&fresh);
-            }
-            crate::query::take_over(&fresh, open);
-            list.host = Some(fresh);
-            list.needs_replay = false;
-        } else {
-            list.needs_replay = true;
-        }
-    }
-    tracing::warn!(
-        list = std::ptr::from_ref(list) as usize,
-        "W26-L1: mid-list rescue moved promoted TYPE_COMPUTE list back to DIRECT and permanently blacklisted slot"
-    );
-}
-
-#[inline(always)]
-fn rescue_for_non_compute(this: This) {
-    if this.is_null() {
-        return;
-    }
-    // SAFETY: `this` is one of our live command lists.
-    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-    if list.kind == 0 && (!list.pure_compute.tainted_this_recording || list.pure_compute.promoted) {
-        taint_or_rescue_pure_compute(list);
-    }
-}
-
-#[inline(always)]
-fn list_needs_gfx_check(this: This) -> bool {
-    if this.is_null() {
-        return false;
-    }
-    // SAFETY: `this` is one of our live command lists.
-    let list = unsafe { &*this.cast::<List>() };
-    list.kind == 0 && (!list.pure_compute.tainted_this_recording || list.pure_compute.promoted)
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct RawBarrierGroup {
-    kind: u32,
-    count: u32,
-    records: *const u8,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct RawTextureBarrier {
-    sync: [u32; 2],
-    access: [u32; 2],
-    layout: [u32; 2],
-    resource: usize,
-    sub: [u32; 6],
-    flags: u32,
-    _pad: u32,
-}
-
-const _: () = assert!(std::mem::size_of::<RawBarrierGroup>() == 16);
-const _: () = assert!(std::mem::size_of::<RawTextureBarrier>() == 64);
-
-/// Matches `barriers.rs::compute_layout`: true for layouts legal on (or cleanly
-/// remapped to) a `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list.
-#[inline]
-const fn is_compute_legal_layout(layout: u32) -> bool {
-    layout == u32::MAX
-        || layout == 0
-        || layout == 1
-        || layout == 3
-        || (layout >= 6 && layout <= 8)
-        || (layout >= 18 && layout <= 29)
-}
-
-/// Returns `true` if any legacy texture barrier uses a graphics-only resource state
-/// that `barriers.rs::compute_layout` rejects on a `TYPE_COMPUTE` command list.
-fn legacy_barriers_have_gfx_only_with(slice: &[Barrier], is_buffer: impl Fn(This) -> bool) -> bool {
-    // RENDER_TARGET | DEPTH_WRITE | DEPTH_READ | RESOLVE_DEST | RESOLVE_SOURCE | SHADING_RATE_SOURCE
-    const GFX_ONLY_LEGACY_STATES: u32 = 0x4 | 0x10 | 0x20 | 0x1000 | 0x2000 | 0x100_0000;
-    for b in slice {
-        if b.kind != 0 || b.first.is_null() {
-            continue;
-        }
-        let before = (b.second >> 32) as u32;
-        let after = b.last as u32;
-        if ((before | after) & GFX_ONLY_LEGACY_STATES) == 0 {
-            continue;
-        }
-        if !is_buffer(b.first) {
-            return true;
-        }
-    }
-    false
-}
-
-#[inline]
-fn legacy_barriers_have_gfx_only(slice: &[Barrier]) -> bool {
-    legacy_barriers_have_gfx_only_with(slice, |r| crate::resource::buffer_bytes(r).is_some())
-}
-
-/// Returns `true` if any Enhanced `GROUP_TEXTURE` barrier specifies a layout illegal
-/// on a `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list.
-fn barrier_groups_have_gfx_only(count: u32, groups: *const u8) -> bool {
-    const GROUP_TEXTURE: u32 = 1;
-    const MOST_GROUPS: u32 = 256;
-    const MOST_RECORDS: u32 = 1024;
-    if groups.is_null() || count == 0 || count > MOST_GROUPS {
-        return false;
-    }
-    // SAFETY: mirrors `barriers.rs::read_into_with_full_impl` bounds and layout.
-    let slice = unsafe { std::slice::from_raw_parts(groups.cast::<RawBarrierGroup>(), count as usize) };
-    for g in slice {
-        if g.kind != GROUP_TEXTURE || g.records.is_null() || g.count == 0 || g.count > MOST_RECORDS {
-            continue;
-        }
-        // SAFETY: validated `GROUP_TEXTURE` record slice matching `barriers.rs::TextureRecord`.
-        let recs = unsafe {
-            std::slice::from_raw_parts(g.records.cast::<RawTextureBarrier>(), g.count as usize)
-        };
-        for r in recs {
-            if !is_compute_legal_layout(r.layout[0]) || !is_compute_legal_layout(r.layout[1]) {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 impl Drop for List {
@@ -833,9 +545,6 @@ pub(crate) fn rt_boundary<R>(
     // SAFETY: one of our lists, recorded by one thread at a time.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     exit_split_mode(list);
-    if list.kind == 0 {
-        taint_or_rescue_pure_compute(list);
-    }
     if !split_here(list) {
         return None;
     }
@@ -853,9 +562,6 @@ pub(crate) fn rt_trace_cut(this: This) -> bool {
     // SAFETY: one of our lists, recorded by one thread at a time.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     exit_split_mode(list);
-    if list.kind == 0 {
-        taint_or_rescue_pure_compute(list);
-    }
     if !split_here(list) {
         return false;
     }
@@ -958,9 +664,6 @@ fn resolve_pending_parts(list: &mut List) {
 #[cold]
 #[inline(never)]
 fn enter_split_mode(list: &mut List, this: This) {
-    if list.kind == 0 && list.pure_compute.promoted {
-        return;
-    }
     let alloc_kind = crate::queues::title_allocator_kind(list.kind);
     if list.split_active
         || !crate::encode::enabled()
@@ -1582,7 +1285,7 @@ fn materialize_closed_pending(list: &mut List) {
 /// in exact FIFO order before the caller records its command.
 #[cold]
 fn materialize_host_mut(list: &mut List) {
-    if let Some(fresh) = fresh_list(effective_alloc_kind(list)) {
+    if let Some(fresh) = fresh_list(crate::queues::title_allocator_kind(list.kind)) {
         if list.needs_replay {
             list.needs_replay = false;
             list.state.borrow_mut().replay(&fresh);
@@ -1679,9 +1382,6 @@ pub(crate) fn with_recording<R>(
         return None;
     }
     exit_split_mode(list);
-    if list.kind == 0 {
-        taint_or_rescue_pure_compute(list);
-    }
     if list.host.is_none() {
         materialize_host_mut(list);
     }
@@ -3307,9 +3007,6 @@ pub(crate) fn cut_for_queue(this: This, job: crate::host::QueueJob) -> bool {
     exit_split_mode(list);
     resolve_pending_parts(list);
     flush_pending_mdei(list);
-    if list.kind == 0 {
-        taint_or_rescue_pure_compute(list);
-    }
     if list.host.is_none() && has_pending_work(list) {
         materialize_host_mut(list);
     }
@@ -3492,9 +3189,6 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     exit_split_mode(list);
     flush_pending_mdei(list);
-    if list.kind == 0 {
-        blacklist_or_taint_pure_compute(list);
-    }
     // Join consecutive bottom-of-pipe writes onto the preceding `ends_at_write`
     // part without materializing an empty intermediate HostList.
     if list.gate.is_empty()
@@ -3537,7 +3231,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         write(WRITE_ENDED);
         return;
     }
-    let Some(fresh) = fresh_list(effective_alloc_kind(list)) else {
+    let Some(fresh) = fresh_list(current.alloc_kind()) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -3800,16 +3494,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             Vec::new()
         };
         list.needs_replay = false;
-        if list.kind == 0
-            && list.taken.load(std::sync::atomic::Ordering::Relaxed)
-            && list.syncs.load(std::sync::atomic::Ordering::Relaxed) > 0
-        {
-            blacklist_or_taint_pure_compute(list);
-        }
         let need_spare = !defer_list_open() || list.syncs.load(std::sync::atomic::Ordering::Relaxed) > 0;
         let host: Option<Box<crate::host::HostList>> = if list.host.is_some() {
             if need_spare {
-                let Some(fresh) = spare_list(effective_alloc_kind(list)) else {
+                let Some(fresh) = spare_list(crate::queues::title_allocator_kind(list.kind)) else {
                     continue;
                 };
                 list.host.replace(fresh)
@@ -3818,14 +3506,14 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
         } else {
             if need_spare
-                && let Some(fresh) = spare_list(effective_alloc_kind(list))
+                && let Some(fresh) = spare_list(crate::queues::title_allocator_kind(list.kind))
             {
                 list.host = Some(fresh);
             }
             // Rare edge case: a trailing `ValueWait` recorded after a deferred `end_at_write`
             // with no commands after it still needs a host placeholder to carry `list.gate`.
             if !list.gate.is_empty() {
-                spare_list(effective_alloc_kind(list))
+                spare_list(crate::queues::title_allocator_kind(list.kind))
             } else {
                 None
             }
@@ -3921,7 +3609,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             pieces.push((gate, Detached::ready(host, uploads, state)));
         } else if !gate.is_empty() {
             // Preserve any carried wait if there was no trailing host list.
-            if let Some(placeholder) = spare_list(effective_alloc_kind(list)) {
+            if let Some(placeholder) = spare_list(crate::queues::title_allocator_kind(list.kind)) {
                 pieces.push((gate, Detached::ready(placeholder, uploads, state)));
             } else {
                 return_state(state);
@@ -4154,16 +3842,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             Vec::new()
         };
         list.needs_replay = false;
-        if list.kind == 0
-            && list.taken.load(std::sync::atomic::Ordering::Relaxed)
-            && list.syncs.load(std::sync::atomic::Ordering::Relaxed) > 0
-        {
-            blacklist_or_taint_pure_compute(list);
-        }
         let need_spare = !defer_list_open() || list.syncs.load(std::sync::atomic::Ordering::Relaxed) > 0;
         let host: Option<Box<crate::host::HostList>> = if list.host.is_some() {
             if need_spare {
-                let Some(fresh) = spare_list(effective_alloc_kind(list)) else {
+                let Some(fresh) = spare_list(crate::queues::title_allocator_kind(list.kind)) else {
                     continue;
                 };
                 list.host.replace(fresh)
@@ -4172,7 +3854,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             }
         } else {
             if need_spare
-                && let Some(fresh) = spare_list(effective_alloc_kind(list))
+                && let Some(fresh) = spare_list(crate::queues::title_allocator_kind(list.kind))
             {
                 list.host = Some(fresh);
             }
@@ -4385,7 +4067,6 @@ fn new_list(
         encoder: None,
         pending_barriers: None,
         pending_writes: Vec::new(),
-        pure_compute: PureComputeState::default(),
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -4426,41 +4107,12 @@ extern "system" fn close(this: This) -> HRESULT {
                 list.has_pending_chunks = true;
             }
             list.split_active = false;
-            if list.kind == 0 {
-                blacklist_or_taint_pure_compute(list);
-            }
             return S_OK;
         }
         flush_pending_mdei(list);
         if let Some(host) = list.host.as_deref() {
-            let had_open_queries = host.queries().open();
             crate::barriers::flush_open_guest_splits(host);
             host.close_title();
-            if list.kind == 0 {
-                let has_hard_disqualifier = !list.earlier.is_empty()
-                    || !list.gate.is_empty()
-                    || list.split_active
-                    || list.has_uploads.load(std::sync::atomic::Ordering::Relaxed)
-                    || (list.taken.load(std::sync::atomic::Ordering::Relaxed)
-                        && list.syncs.load(std::sync::atomic::Ordering::Relaxed) > 0)
-                    || host.ends_at_write()
-                    || host.rt_waits_before()
-                    || had_open_queries
-                    || list.pure_compute.tainted_this_recording;
-                let pure_compute = !has_hard_disqualifier && host.is_pure_compute_work();
-                let idle_frame = !has_hard_disqualifier && !pure_compute && host.untouched();
-                if !idle_frame {
-                    let (newly_promoted, newly_blacklisted) = list
-                        .pure_compute
-                        .observe_close(pure_compute, pure_compute_promotion_allowed());
-                    if newly_promoted {
-                        crate::barriers::graph::record_pure_compute_promoted();
-                    }
-                    if newly_blacklisted {
-                        crate::barriers::graph::record_pure_compute_blacklisted();
-                    }
-                }
-            }
         }
     }
     S_OK
@@ -4480,7 +4132,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.split_active = false;
         list.draw_ops = 0;
-        list.pure_compute.tainted_this_recording = false;
         if let Some(enc) = list.encoder.as_deref_mut() {
             enc.reset();
         }
@@ -4570,7 +4221,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         }
         let mut spare = false;
         if list.host.is_none() {
-            list.host = spare_list(effective_alloc_kind(list));
+            list.host = spare_list(crate::queues::title_allocator_kind(list.kind));
             spare = list.host.is_some();
         }
         spare
@@ -4884,9 +4535,6 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     // SAFETY: the title passes `count` barriers.
     let slice = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-    if list_needs_gfx_check(this) && legacy_barriers_have_gfx_only(slice) {
-        rescue_for_non_compute(this);
-    }
     if try_split_state_boundary(this, |enc| enc.push_legacy_barriers(slice)) {
         return 0;
     }
@@ -5256,7 +4904,6 @@ extern "system" fn copy_buffer_region(
     if len == 0 || dst.is_null() || src.is_null() {
         return;
     }
-    rescue_for_non_compute(this);
     if try_split_state(this, |enc| {
         enc.cur.ops.push(crate::encode::EncodeOp::CopyBufferRegion {
             dst: dst as usize,
@@ -5312,7 +4959,6 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     if dst.is_null() || src.is_null() || dst == src {
         return;
     }
-    rescue_for_non_compute(this);
     if try_split_state(this, |enc| {
         enc.cur.ops.push(crate::encode::EncodeOp::CopyResource {
             dst: dst as usize,
@@ -6047,7 +5693,6 @@ extern "system" fn copy_texture_region(
     };
     // SAFETY: `source_box` is null or a valid `[u32; 6]` (`D3D12_BOX`).
     let box_val = unsafe { source_box.as_ref().copied() };
-    rescue_for_non_compute(this);
     if try_split_state(this, |enc| {
         enc.push_copy_texture_region(crate::encode::CopyTexArgs {
             dst,
@@ -6641,7 +6286,6 @@ extern "system" fn resolve(
     format: u32,
 ) {
     let _zone = larp_tracy::zone_fine!("list: resolve");
-    rescue_for_non_compute(this);
     if try_split_state(this, |enc| {
         enc.cur.ops.push(crate::encode::EncodeOp::Resolve {
             dst: dst as usize,
@@ -6816,7 +6460,6 @@ extern "system" fn clear_rtv(
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast::<windows::Win32::Foundation::RECT>(), count as usize) }
     });
-    rescue_for_non_compute(this);
     if try_split_state_boundary(this, |enc| enc.push_clear_rtv(record, color, rects)) {
         return;
     }
@@ -7015,7 +6658,6 @@ extern "system" fn clear_dsv(
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast::<windows::Win32::Foundation::RECT>(), count as usize) }
     });
-    rescue_for_non_compute(this);
     if try_split_state_boundary(this, |enc| enc.push_clear_dsv(record, flags, depth, stencil, rects)) {
         return;
     }
@@ -7157,7 +6799,6 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
     if dst == 0 || src == 0 || len == 0 {
         return;
     }
-    rescue_for_non_compute(this);
     exit_split_mode_this(this);
     if let Some(list) = ensure_host(this) {
         list.bump_indirect_epoch();
@@ -7236,7 +6877,6 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
-    rescue_for_non_compute(this);
     exit_split_mode_this(this);
     if let Some(host) = ensure_host(this) {
         crate::query::begin(host, heap, kind, index);
@@ -7245,7 +6885,6 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
-    rescue_for_non_compute(this);
     exit_split_mode_this(this);
     if let Some(host) = ensure_host(this) {
         crate::query::end(host, heap, kind, index);
@@ -7294,7 +6933,6 @@ extern "system" fn resolve_queries(
         if !resolve_range_fits(offset, at.len() as u64, 8, size) {
             return;
         }
-        rescue_for_non_compute(this);
         if let Some(list) = ensure_host(this) {
             list.queries().hold(answers);
         }
@@ -7426,10 +7064,7 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
     // SAFETY: the offset is below `align`, so `size` bytes fit after it.
     let at = unsafe { start.add(start.align_offset(align)) };
     // SAFETY: the title passes one of our lists.
-    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-    if list.kind == 0 {
-        blacklist_or_taint_pure_compute(list);
-    }
+    let list = unsafe { &*this.cast::<List>() };
     // Moving the vector keeps its heap block where it is.
     list.uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
     list.has_uploads.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -7825,7 +7460,6 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
-        super::rescue_for_non_compute(this);
         if try_split_draw(this, |enc| {
             enc.cur.ops.push(crate::encode::EncodeOp::Draw {
                 vertices,
@@ -7878,7 +7512,6 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
-        super::rescue_for_non_compute(this);
         if try_split_draw(this, |enc| {
             enc.cur.ops.push(crate::encode::EncodeOp::DispatchMesh { x });
         }) {
@@ -7910,7 +7543,6 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        super::rescue_for_non_compute(this);
         if try_split_draw(this, |enc| {
             enc.cur.ops.push(crate::encode::EncodeOp::DispatchMesh { x });
         }) {
@@ -7935,7 +7567,6 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
-        super::rescue_for_non_compute(this);
         if try_split_draw(this, |enc| {
             enc.cur.ops.push(crate::encode::EncodeOp::DrawIndexed {
                 indices,
@@ -8046,9 +7677,6 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        if kind != DISPATCH {
-            rescue_for_non_compute(this);
-        }
         if try_split_draw(this, |enc| {
             let records_idx = enc.cur.indirect_records.len() as u32;
             enc.cur.indirect_records.push(records);
@@ -8138,9 +7766,6 @@ extern "system" fn execute_indirect_gfx_va(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        if kind != DISPATCH {
-            rescue_for_non_compute(this);
-        }
         if try_split_draw(this, |enc| {
             let records_idx = enc.cur.indirect_records.len() as u32;
             enc.cur.indirect_records.push(records);
@@ -8224,9 +7849,6 @@ extern "system" fn execute_indirect_gfx_buf(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        if kind != DISPATCH {
-            rescue_for_non_compute(this);
-        }
         if try_split_draw(this, |enc| {
             let records_idx = enc.cur.indirect_records.len() as u32;
             enc.cur.indirect_records.push(records);
@@ -8454,9 +8076,6 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
     }
     if count > 0 {
-        if list_needs_gfx_check(this) && barrier_groups_have_gfx_only(count, groups) {
-            rescue_for_non_compute(this);
-        }
         if try_split_state_boundary(this, |enc| enc.push_barrier_groups(count, groups)) {
             return;
         }
@@ -9787,7 +9406,6 @@ mod spec_guard_tests {
                 gate: Vec::new(),
                 pending_barriers: None,
                 pending_writes: Vec::new(),
-                pure_compute: super::PureComputeState::default(),
             })
         };
 
@@ -9900,139 +9518,5 @@ mod spec_guard_tests {
         let mut dropped = Vec::new();
         recycle_upload_blocks(vec![vec![1u8; UPLOAD_BUCKET_SIZES[3] + 1]], &mut dropped);
         assert_eq!(dropped.len(), 1);
-    }
-
-    #[test]
-    fn w26l1_pure_compute_state_machine_and_fail_closed_guards() {
-        use super::{
-            Barrier, LIST_FUNCTIONS, List, PureComputeState, RawBarrierGroup, RawTextureBarrier,
-            StateCell, barrier_groups_have_gfx_only, is_compute_legal_layout,
-            legacy_barriers_have_gfx_only_with, rescue_for_non_compute,
-        };
-        use crate::object::Object;
-
-        // 1. State machine: requires 2 consecutive clean closes, preserves across idle/kill-switch,
-        // resets streak on pre-promotion taint, permanently blacklists post-promotion taint.
-        let mut st = PureComputeState::default();
-        assert_eq!(st.observe_close(true, false), (false, false));
-        assert!(!st.promoted && !st.blacklisted);
-        assert_eq!(st.observe_close(true, true), (false, false));
-        assert_eq!(st.streak, 1);
-        assert!(!st.promoted);
-        assert!(!st.taint_or_blacklist());
-        assert_eq!(st.streak, 0);
-        assert!(!st.blacklisted);
-        assert_eq!(st.observe_close(true, true), (false, false));
-        assert_eq!(st.observe_close(true, true), (true, false));
-        assert!(st.promoted && !st.blacklisted);
-        assert_eq!(st.observe_close(true, true), (false, false));
-        assert!(st.taint_or_blacklist());
-        assert!(!st.promoted && st.blacklisted);
-        assert_eq!(st.observe_close(true, true), (false, false));
-        assert!(!st.promoted && st.blacklisted);
-
-        // Post-promotion ineligible close also permanently blacklists.
-        let mut st2 = PureComputeState::default();
-        assert_eq!(st2.observe_close(true, true), (false, false));
-        assert_eq!(st2.observe_close(true, true), (true, false));
-        assert_eq!(st2.observe_close(false, true), (false, true));
-        assert!(!st2.promoted && st2.blacklisted);
-
-        // 2. Compute-legal layout check matches `barriers.rs::compute_layout`.
-        for ok in [u32::MAX, 0, 1, 3, 6, 7, 8, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29] {
-            assert!(is_compute_legal_layout(ok), "layout {ok} should be compute-legal");
-        }
-        for bad in [2, 4, 5, 9, 10, 11, 31] {
-            assert!(!is_compute_legal_layout(bad), "layout {bad} must be rejected");
-        }
-
-        // 3. Enhanced `barrier_groups_have_gfx_only` handles valid, illegal, null, and oversized.
-        let ok_tex = RawTextureBarrier {
-            sync: [0; 2],
-            access: [0; 2],
-            layout: [6, 3], // SHADER_RESOURCE -> UNORDERED_ACCESS
-            resource: 0,
-            sub: [0; 6],
-            flags: 0,
-            _pad: 0,
-        };
-        let bad_tex = RawTextureBarrier {
-            layout: [6, 2], // SHADER_RESOURCE -> RENDER_TARGET
-            ..ok_tex
-        };
-        let ok_grp = RawBarrierGroup {
-            kind: 1,
-            count: 1,
-            records: std::ptr::from_ref(&ok_tex).cast(),
-        };
-        let bad_grp = RawBarrierGroup {
-            kind: 1,
-            count: 1,
-            records: std::ptr::from_ref(&bad_tex).cast(),
-        };
-        let buf_grp = RawBarrierGroup { kind: 2, count: 1, records: std::ptr::null() };
-        assert!(!barrier_groups_have_gfx_only(1, std::ptr::from_ref(&ok_grp).cast()));
-        assert!(!barrier_groups_have_gfx_only(1, std::ptr::from_ref(&buf_grp).cast()));
-        assert!(barrier_groups_have_gfx_only(1, std::ptr::from_ref(&bad_grp).cast()));
-        assert!(!barrier_groups_have_gfx_only(1, std::ptr::null()));
-        assert!(!barrier_groups_have_gfx_only(300, std::ptr::from_ref(&bad_grp).cast()));
-
-        // 4. Legacy barrier check catches RT/DSV/resolve/VRS texture states and ignores aliasing/UAV.
-        let dummy_tex: usize = 0x1000;
-        let cmp_bar = Barrier {
-            kind: 0,
-            flags: 0,
-            first: dummy_tex as _,
-            second: 0x40u64 << 32,
-            last: 0x8,
-        };
-        let rt_bar = Barrier { last: 0x4, ..cmp_bar };
-        let uav_bar = Barrier { kind: 2, last: 0x4, ..cmp_bar };
-        assert!(!legacy_barriers_have_gfx_only_with(&[cmp_bar, uav_bar], |_| false));
-        assert!(legacy_barriers_have_gfx_only_with(&[cmp_bar, rt_bar], |_| false));
-        assert!(!legacy_barriers_have_gfx_only_with(&[cmp_bar, rt_bar], |_| true));
-
-        // 5. `rescue_for_non_compute` permanently blacklists a promoted `kind == 0` list
-        // with `host = None` and increments `pure_compute_lists_blacklisted`.
-        let mut list = Box::new(List {
-            object: Object::new(&LIST_FUNCTIONS),
-            kind: 0,
-            put: [0; 5],
-            reserved: [0; 64],
-            graphics_root_headers: [0; 128],
-            compute_root_headers: [0; 128],
-            pipeline_shadow: [0; 8],
-            newer: [0; 256],
-            earlier: Vec::new(),
-            syncs: std::sync::atomic::AtomicU32::new(0),
-            taken: std::sync::atomic::AtomicBool::new(false),
-            worked: std::sync::atomic::AtomicBool::new(false),
-            has_uploads: std::sync::atomic::AtomicBool::new(false),
-            has_pending_chunks: false,
-            split_active: false,
-            needs_replay: false,
-            draw_ops: 0,
-            state: StateCell::default(),
-            host: None,
-            encoder: None,
-            uploads: Default::default(),
-            gate: Vec::new(),
-            pending_barriers: None,
-            pending_writes: Vec::new(),
-            pure_compute: PureComputeState {
-                streak: 2,
-                promoted: true,
-                blacklisted: false,
-                tainted_this_recording: false,
-            },
-        });
-        let (_, b0, r0) = crate::barriers::graph::pure_compute_promotion_counters();
-        rescue_for_non_compute(std::ptr::from_mut(&mut *list).cast());
-        let (_, b1, r1) = crate::barriers::graph::pure_compute_promotion_counters();
-        assert!(!list.pure_compute.promoted);
-        assert!(list.pure_compute.blacklisted);
-        assert!(list.pure_compute.tainted_this_recording);
-        assert_eq!(b1, b0 + 1);
-        assert_eq!(r1, r0);
     }
 }

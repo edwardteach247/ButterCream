@@ -413,10 +413,7 @@ pub(super) const C_RG_DIRECT_SUMMARIES_FED: usize = 49;
 pub(super) const C_RG_BRIDGE_LAYOUT_RECONCILED: usize = 50;
 pub(super) const C_AMD_DIRECT_COMMON_RESTS: usize = 51;
 pub(super) const C_AMD_DIRECT_COMMON_HANDOFFS: usize = 52;
-pub(super) const C_PURE_COMPUTE_LISTS_PROMOTED: usize = 53;
-pub(super) const C_PURE_COMPUTE_LISTS_BLACKLISTED: usize = 54;
-pub(super) const C_PURE_COMPUTE_MIDLIST_RESCUES: usize = 55;
-const COUNTERS: usize = 56;
+const COUNTERS: usize = 53;
 
 /// Reads cumulative `(amd_direct_common_rests, amd_direct_common_handoffs)` Stage-0 counters (`WL-S05`).
 #[cfg(test)]
@@ -449,18 +446,6 @@ pub fn schedule_stage0_counters() -> ScheduleStage0Counters {
         rg_sync_splits_emitted: C[C_RG_SYNC_SPLITS_EMITTED].load(Relaxed),
         rg_async_windows_executed: C[C_RG_ASYNC_WINDOWS_EXECUTED].load(Relaxed),
     }
-}
-
-/// Reads cumulative `W26-L1` whole-list pure-compute promotion counters:
-/// `(promoted, blacklisted, midlist_rescues)`.
-#[cfg(test)]
-#[inline]
-pub fn pure_compute_promotion_counters() -> (u64, u64, u64) {
-    (
-        C[C_PURE_COMPUTE_LISTS_PROMOTED].load(Relaxed),
-        C[C_PURE_COMPUTE_LISTS_BLACKLISTED].load(Relaxed),
-        C[C_PURE_COMPUTE_MIDLIST_RESCUES].load(Relaxed),
-    )
 }
 
 /// Consumes emitted 64-byte [`larp_d3d12_exec::PassSummary`] headers from
@@ -561,18 +546,11 @@ pub(super) fn report(frames: f64) {
                 *dst = v;
                 asum += v;
             }
-            let pc_promoted = C[C_PURE_COMPUTE_LISTS_PROMOTED].swap(0, Relaxed) as f64 / f;
-            let pc_blacklisted = C[C_PURE_COMPUTE_LISTS_BLACKLISTED].swap(0, Relaxed) as f64 / f;
-            let pc_rescues = C[C_PURE_COMPUTE_MIDLIST_RESCUES].swap(0, Relaxed) as f64 / f;
-            asum += pc_promoted + pc_blacklisted + pc_rescues;
             if asum > 0.0 {
                 tracing::info!(
                     planned_windows = format_args!("{:.1}", avals[0]),
                     routed_async = format_args!("{:.1}", avals[1]),
                     saved_waits = format_args!("{:.1}", avals[2]),
-                    pure_compute_lists_promoted = format_args!("{:.1}", pc_promoted),
-                    pure_compute_lists_blacklisted = format_args!("{:.1}", pc_blacklisted),
-                    pure_compute_midlist_rescues = format_args!("{:.1}", pc_rescues),
                     fallback_reasons = format_args!(
                         "direct_list_type={:.1},one_queue={:.1},no_compute_q={:.1},own_or_sync={:.1},conflict={:.1},fence_amort={:.1},rt_or_job={:.1},empty_dag={:.1},no_compute_passes={:.1}",
                         avals[3], avals[4], avals[5], avals[6], avals[7], avals[8], avals[9], avals[10], avals[11]
@@ -593,17 +571,11 @@ pub(super) fn report(frames: f64) {
     if total == 0.0 {
         return;
     }
-    if async_on
-        || vals[C_RG_ASYNC_PLANNED_WINDOWS..=C_RG_ASYNC_FB_NO_COMPUTE_PASSES].iter().any(|&v| v > 0.0)
-        || vals[C_PURE_COMPUTE_LISTS_PROMOTED..=C_PURE_COMPUTE_MIDLIST_RESCUES].iter().any(|&v| v > 0.0)
-    {
+    if async_on || vals[C_RG_ASYNC_PLANNED_WINDOWS..=C_RG_ASYNC_FB_NO_COMPUTE_PASSES].iter().any(|&v| v > 0.0) {
         tracing::info!(
             planned_windows = format_args!("{:.1}", vals[C_RG_ASYNC_PLANNED_WINDOWS]),
             routed_async = format_args!("{:.1}", vals[C_RG_ASYNC_ROUTED]),
             saved_waits = format_args!("{:.1}", vals[C_RG_ASYNC_SAVED_WAITS]),
-            pure_compute_lists_promoted = format_args!("{:.1}", vals[C_PURE_COMPUTE_LISTS_PROMOTED]),
-            pure_compute_lists_blacklisted = format_args!("{:.1}", vals[C_PURE_COMPUTE_LISTS_BLACKLISTED]),
-            pure_compute_midlist_rescues = format_args!("{:.1}", vals[C_PURE_COMPUTE_MIDLIST_RESCUES]),
             fallback_reasons = format_args!(
                 "direct_list_type={:.1},one_queue={:.1},no_compute_q={:.1},own_or_sync={:.1},conflict={:.1},fence_amort={:.1},rt_or_job={:.1},empty_dag={:.1},no_compute_passes={:.1}",
                 vals[C_RG_ASYNC_FB_DIRECT_LIST],
@@ -5558,27 +5530,6 @@ pub(crate) fn record_async_windows_executed(windows: u64) {
     if windows > 0 {
         count(C_RG_ASYNC_WINDOWS_EXECUTED, windows);
     }
-}
-
-/// Records one title `DIRECT` (`kind == 0`) command list promoted to whole-list
-/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` after consecutive clean pure-compute closes (`W26-L1`).
-#[inline]
-pub(crate) fn record_pure_compute_promoted() {
-    count(C_PURE_COMPUTE_LISTS_PROMOTED, 1);
-}
-
-/// Records one promoted title `DIRECT` command list permanently blacklisted back
-/// to `DIRECT` after non-compute or otherwise ineligible work (`W26-L1`).
-#[inline]
-pub(crate) fn record_pure_compute_blacklisted() {
-    count(C_PURE_COMPUTE_LISTS_BLACKLISTED, 1);
-}
-
-/// Records one fail-closed mid-list rescue that moved an open promoted
-/// `TYPE_COMPUTE` host list back to `DIRECT` without dropping commands (`W26-L1`).
-#[inline]
-pub(crate) fn record_pure_compute_midlist_rescue() {
-    count(C_PURE_COMPUTE_MIDLIST_RESCUES, 1);
 }
 
 /// Validates and extracts sorted, disjoint, non-empty run-index ranges `(start, end)`
@@ -11561,86 +11512,6 @@ mod tests {
             after2.rg_async_windows_executed > before2.rg_async_windows_executed,
             "subrender_beside COMPUTE submission must increment rg_async_windows_executed"
         );
-    }
-
-    #[test]
-    fn w26l1_single_promoted_compute_routes_whole_and_mixed_partial_window_amortizes() {
-        let s0 = Some((20, 0x0, 0x1000));
-        let s1 = Some((21, 0x2000, 0x3000));
-        let s2 = Some((22, 0x4000, 0x5000));
-        let s3 = Some((23, 0x6000, 0x7000));
-        let span_of = |raw: *mut core::ffi::c_void| match raw as usize {
-            0x400 => s0,
-            0x500 => s1,
-            0x600 => s2,
-            0x700 => s3,
-            _ => None,
-        };
-        let buf_snap = |addr: usize, is_compute_list: bool, sync_after: u32| RunSnapshot {
-            sync_after,
-            has_discard: false,
-            is_compute_list,
-            is_pure_compute: is_compute_list,
-            has_gpu_work: true,
-            textures: Vec::new(),
-            buffers: vec![RunBufferAccessSnap {
-                raw: addr as *mut _,
-                offset: 0,
-                size: 256,
-                readonly: false,
-            }],
-        };
-        let meta_for = |is_compute_list: bool| AsyncSubmitRunMeta {
-            is_compute_list,
-            has_rt_boundary: false,
-            has_queue_job: false,
-            has_backs: false,
-            has_discard: false,
-            has_gpu_commands: true,
-            is_barrier_only: false,
-        };
-        let ctx_gfx = AsyncSubmitContext {
-            late: true,
-            own: false,
-            is_graphics: true,
-            one_queue: false,
-            compute_queue_enabled: true,
-            has_virtual_barriers: false,
-        };
-
-        // Single promoted `TYPE_COMPUTE` list arriving on GRAPHICS routes whole
-        // with zero intra-submit fork/join bounce fences.
-        let one_dag = build_dag_from_run_snapshots(&[buf_snap(0x400, true, SYNC_COMPUTE_SHADING)], &span_of);
-        let before = schedule_stage0_counters();
-        let dec = plan_submission_async_overlap(ctx_gfx, &one_dag, &[meta_for(true)], 2);
-        let after = schedule_stage0_counters();
-        assert!(dec.route_submission_to_compute);
-        assert_eq!(dec.routed_async, 1);
-        assert!(dec.partial_windows.is_empty());
-        assert!(after.rg_async_windows_executed > before.rg_async_windows_executed);
-
-        // Mixed `[DIRECT, COMPUTE, COMPUTE, DIRECT]` with disjoint spans emits
-        // one amortized `partial_window` covering `[1..=2]` (no whole-submit route).
-        let mixed_snaps = [
-            buf_snap(0x400, false, SYNC_PIXEL_SHADING),
-            buf_snap(0x500, true, SYNC_COMPUTE_SHADING),
-            buf_snap(0x600, true, SYNC_COMPUTE_SHADING),
-            buf_snap(0x700, false, SYNC_PIXEL_SHADING),
-        ];
-        let mixed_dag = build_dag_from_run_snapshots(&mixed_snaps, &span_of);
-        let mixed_meta = [meta_for(false), meta_for(true), meta_for(true), meta_for(false)];
-        let mixed_dec = plan_submission_async_overlap(ctx_gfx, &mixed_dag, &mixed_meta, 2);
-        assert!(!mixed_dec.route_submission_to_compute);
-        assert_eq!(mixed_dec.partial_windows.len(), 1);
-        assert_eq!(mixed_dec.partial_windows[0].first_pass, 1);
-        assert_eq!(mixed_dec.partial_windows[0].last_pass, 2);
-
-        // Verify Stage-0 `pure_compute_*` atomic counters increment cleanly.
-        let (p0, b0, r0) = pure_compute_promotion_counters();
-        record_pure_compute_promoted();
-        record_pure_compute_blacklisted();
-        record_pure_compute_midlist_rescue();
-        assert_eq!(pure_compute_promotion_counters(), (p0 + 1, b0 + 1, r0 + 1));
     }
 
     #[test]
