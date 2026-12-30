@@ -55,7 +55,7 @@ pub(crate) fn chunks() -> bool {
         return false;
     }
     let figs = cached.or_else(crate::cardmem::figures);
-    if figs.is_none_or(|f| f.budget == 0) {
+    if figs.is_none_or(|f| f.budget == 0) || !crate::cardmem::tier_budget_ready() {
         return false;
     }
     *ON.get_or_init(|| {

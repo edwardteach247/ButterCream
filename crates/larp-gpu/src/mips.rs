@@ -6819,6 +6819,10 @@ fn check_compaction(mut timings: Option<&mut SubmissionTimings>) {
         return;
     };
     gate.set_ultra_low_vram(ultra_low_vram);
+    if gate.notify_budget_recovered(budget) {
+        crate::texheap::set_compact_refusal_streak(0);
+        clear_compact_refusals();
+    }
     let backoff_on = crate::texheap::refuse_backoff_enabled();
     if crate::texheap::take_compact_oom_reset() {
         gate.notify_oom();

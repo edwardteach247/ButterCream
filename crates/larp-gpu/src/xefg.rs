@@ -332,7 +332,6 @@ pub(crate) fn presents() -> bool {
 /// Generated frames counted for swap-chain back-buffer sizing (`WL-A18`, `65-sixmoon d2537b1`,
 /// `GPL-3.0-or-later`): returns `1` once XeSS-FG is pending or active so the swap chain gets
 /// 4 buffers up front without recreating on F10 changes.
-#[allow(dead_code)]
 pub(crate) fn buffered_for() -> u32 {
     buffered_for_in(startup())
 }

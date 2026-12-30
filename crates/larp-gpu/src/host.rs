@@ -13723,27 +13723,66 @@ fn interface_needs_live_stamp(iid: windows::core::GUID, hold_all: bool) -> bool 
 }
 
 const INDIRECT_SPARE_MOST: u64 = 64 << 20;
+/// Bounded `4 MiB` floor (`64 x 64 KiB` = 1 `CardPinned` heap) kept under
+/// `low_vram() && over_target()` (not hard `over_budget()`) to prevent churn.
+const INDIRECT_SPARE_PRESSURE_MOST: u64 = 4 << 20;
 static INDIRECT_SPARE: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
-/// Stage 0 counter: cleared/overflow indirect-arg scratch buffers routed to
-/// async reaping (`larp-reaper`) instead of synchronous COM `Release()` (`BNT-118`).
+/// Stage 0 counter: overflow indirect-arg scratch buffers routed to
+/// async reaping (`larp-reaper`) under calm budget (`BNT-118`).
 static INDIRECT_SPARES_REAPED_ASYNC: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+/// Stage 0 counter: indirect-arg scratch buffers dropped immediately off-lock
+/// under low-VRAM over-target or hard over-budget pressure (`BNT-118`).
+static INDIRECT_SPARES_DROPPED_PRESSURE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// Stage 0 read-only observability counters for `Pool::Copies` committed fallbacks
+/// (cumulative allocated bytes).
+static OWNED_COMMITTED_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static UPLOADED_UAV_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
+/// Stage-0 read-only observability counters `(owned_committed_bytes, uploaded_uav_bytes)`
+/// for `Pool::Copies` breakdown.
 #[inline]
-fn indirect_spare_keep_ok() -> bool {
-    !(crate::cardmem::low_vram() && crate::cardmem::over_target())
+pub(crate) fn pool_copies_committed_bytes() -> (u64, u64) {
+    (
+        OWNED_COMMITTED_BYTES.load(Ordering::Relaxed),
+        UPLOADED_UAV_BYTES.load(Ordering::Relaxed),
+    )
 }
 
-/// Plans batched return of recycled indirect-arg scratch buffers into `pool`.
-/// Returns `(evicted, evicted_bytes)` so the caller drops/reaps them strictly
-/// outside the `INDIRECT_SPARE` mutex lock (`BNT-118`).
+#[inline]
+const fn indirect_spare_cap_for(low_vram: bool, over_target: bool, over_budget: bool) -> u64 {
+    if over_budget {
+        0
+    } else if low_vram && over_target {
+        INDIRECT_SPARE_PRESSURE_MOST
+    } else {
+        INDIRECT_SPARE_MOST
+    }
+}
+
+#[inline]
+fn indirect_spare_policy() -> (u64, bool) {
+    let cap = indirect_spare_cap_for(
+        crate::cardmem::low_vram(),
+        crate::cardmem::over_target(),
+        crate::cardmem::over_budget(),
+    );
+    (cap, cap < INDIRECT_SPARE_MOST)
+}
+
+/// Plans batched return of recycled indirect-arg scratch buffers into `pool`
+/// bounded by `cap`. Shrinks existing kept buffers down to `cap` and returns
+/// `(evicted, evicted_bytes)` so the caller drops/reaps them strictly outside
+/// the `INDIRECT_SPARE` mutex lock (`BNT-118`).
 fn plan_return_indirect_spares<T>(
     pool: &mut Spare<T>,
     incoming: Vec<(T, u64)>,
-    keep_ok: bool,
-    most: u64,
+    cap: u64,
 ) -> (Vec<T>, u64) {
-    if !keep_ok {
+    if cap == 0 {
         let cleared = pool.clear();
         let mut evicted = Vec::with_capacity(cleared.len() + incoming.len());
         let mut evicted_bytes = 0u64;
@@ -13759,8 +13798,17 @@ fn plan_return_indirect_spares<T>(
     }
     let mut evicted = Vec::new();
     let mut evicted_bytes = 0u64;
+    while pool.bytes > cap {
+        let Some((buf, size)) = pool.kept.pop() else {
+            pool.bytes = 0;
+            break;
+        };
+        pool.bytes = pool.bytes.saturating_sub(size);
+        evicted.push(buf);
+        evicted_bytes = evicted_bytes.saturating_add(size);
+    }
     for (buf, size) in incoming {
-        if let Some(overflow) = pool.give(buf, size, most) {
+        if let Some(overflow) = pool.give(buf, size, cap) {
             evicted.push(overflow);
             evicted_bytes = evicted_bytes.saturating_add(size);
         }
@@ -13772,13 +13820,31 @@ fn return_indirect_spares_batch(incoming: Vec<(ID3D12Resource, u64)>) -> (Vec<ID
     if incoming.is_empty() {
         return (Vec::new(), 0);
     }
-    let keep_ok = indirect_spare_keep_ok();
+    let (cap, drop_immediately) = indirect_spare_policy();
     let (evicted, evicted_bytes) = {
         let mut pool = INDIRECT_SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        plan_return_indirect_spares(&mut pool, incoming, keep_ok, INDIRECT_SPARE_MOST)
+        plan_return_indirect_spares(&mut pool, incoming, cap)
     };
     if !evicted.is_empty() {
         let count = evicted.len() as u64;
+        if drop_immediately {
+            let prev = INDIRECT_SPARES_DROPPED_PRESSURE.fetch_add(count, Ordering::Relaxed);
+            let total = prev + count;
+            if prev == 0 || (prev >> 6) != (total >> 6) {
+                tracing::info!(
+                    batch = count,
+                    evicted_bytes,
+                    dropped_pressure_total = total,
+                    cap_bytes = cap,
+                    "host: indirect spare buffers dropped off-lock under VRAM pressure (BNT-118)"
+                );
+            }
+            // Under low-VRAM over-target or hard over-budget pressure, drop evicted
+            // `CardPinned` scratch buffers immediately off-lock rather than queuing
+            // them behind `larp-reaper` (avoids delayed `CardPinned` slot reuse).
+            drop(evicted);
+            return (Vec::new(), 0);
+        }
         let prev = INDIRECT_SPARES_REAPED_ASYNC.fetch_add(count, Ordering::Relaxed);
         let total = prev + count;
         if prev == 0 || (prev >> 6) != (total >> 6) {
@@ -13786,17 +13852,9 @@ fn return_indirect_spares_batch(incoming: Vec<(ID3D12Resource, u64)>) -> (Vec<ID
                 batch = count,
                 evicted_bytes,
                 reaped_async_total = total,
-                keep_ok,
-                "host: indirect spare buffers evicted off-lock (BNT-118)"
+                cap_bytes = cap,
+                "host: indirect spare overflow buffers evicted for async reap (BNT-118)"
             );
-        }
-        if !keep_ok {
-            // Under low-VRAM pressure (`!keep_ok`), drop placed `CardPinned`
-            // scratch buffers immediately off-lock rather than queuing them
-            // behind `larp-reaper` (which delayed `CardPinned` slot reuse and
-            // grew Peak WS by +4.6 GB at 4K PW on 8 GB GPUs).
-            drop(evicted);
-            return (Vec::new(), 0);
         }
     }
     (evicted, evicted_bytes)
@@ -41878,19 +41936,34 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 3;
 
+fn non_sl_fg_buffers_for(fg_each: u32, xefg_buffered: u32, xess_mult: u32, plain: u32) -> u32 {
+    let xefg_generated = if xefg_buffered > 0 {
+        xefg_buffered.max(xess_mult.saturating_sub(1))
+    } else {
+        0
+    };
+    let generated = fg_each.max(xefg_generated);
+    if generated > 0 {
+        crate::dlssfg::non_sl_fg_swapchain_buffers(generated)
+    } else {
+        plain
+    }
+}
+
 /// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
-/// frame generation (`crate::slfg::buffers` or Skodar `crate::dlssfg::swap_chain_buffers`) owns it.
+/// frame generation (`crate::slfg::buffers` or Skodar `crate::dlssfg::swap_chain_buffers`),
+/// XeSS-FG (`crate::xefg::buffered_for` + `crate::dlssfg::asked_xess_multiplier`),
+/// or non-Streamline FG (`WL-A18`) owns it.
 fn buffers() -> u32 {
     if crate::slfg::ready() {
         crate::slfg::buffers()
     } else {
-        let fg_each = crate::dlssfg::wanted_each();
-        let xefg = crate::xefg::presents();
-        if fg_each > 0 || xefg {
-            crate::dlssfg::non_sl_fg_swapchain_buffers(fg_each.max(u32::from(xefg)))
-        } else {
-            crate::dlssfg::swap_chain_buffers(BUFFERS)
-        }
+        non_sl_fg_buffers_for(
+            crate::dlssfg::wanted_each(),
+            crate::xefg::buffered_for(),
+            crate::dlssfg::asked_xess_multiplier(),
+            crate::dlssfg::swap_chain_buffers(BUFFERS),
+        )
     }
 }
 
@@ -42408,6 +42481,7 @@ struct Presenter {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    buffer_count: u32,
     copy: HostList,
     /// With presents sent ahead ([`late`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -44104,9 +44178,11 @@ impl Host {
             }
         }
         let fg_buffer_drop = crate::slfg::needs_fg_buffer_drop();
-        let buffers_changed = presenter
-            .as_ref()
-            .is_some_and(|p| (p.width, p.height, p.format) != (width, height, format));
+        let target_buffers = buffers();
+        let buffers_changed = presenter.as_ref().is_some_and(|p| {
+            (p.width, p.height, p.format) != (width, height, format)
+                || (!crate::slfg::ready() && p.buffer_count != target_buffers)
+        });
         let xefg_policy_active = crate::xefg::presents();
         let xess_allow_tear = xess_allow_tearing_enabled();
         let check_policy = buffers_changed
@@ -44203,7 +44279,7 @@ impl Host {
                         // SAFETY: no back buffer is held; every submission was waited for.
                         let res = unsafe {
                             p.swap_chain.ResizeBuffers(
-                                buffers(),
+                                target_buffers,
                                 width,
                                 height,
                                 format,
@@ -44225,6 +44301,7 @@ impl Host {
                     match resized {
                         Ok(()) => {
                             (p.width, p.height, p.format) = (width, height, format);
+                            p.buffer_count = target_buffers;
                             p.mpo.reset();
                             policy.publish();
                             crate::indirect::set_output_size(width, height);
@@ -45527,6 +45604,7 @@ impl Host {
                 .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
             let allow_tearing = !no_tearing && asked.is_ok() && tearing.as_bool();
             let mut policy = SwapChainPolicy::new((width, height), monitor_pixel_size(hwnd), allow_tearing);
+            let buffer_count = buffers();
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -45536,7 +45614,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: buffers(),
+                BufferCount: buffer_count,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags(policy.tearing, false).0 as u32,
                 ..Default::default()
@@ -45757,6 +45835,7 @@ impl Host {
                 width,
                 height,
                 format,
+                buffer_count,
                 copy,
                 ahead: Vec::new(),
                 hwnd,
@@ -47522,6 +47601,9 @@ impl Host {
             Ok(()) => buffer.inspect(|b| {
                 crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
                 crate::hostmem::committed(pool, &heap, b);
+                if pool == Pool::Copies {
+                    UPLOADED_UAV_BYTES.fetch_add(size, Ordering::Relaxed);
+                }
                 note_buffer("unordered access", b, size);
             }),
             Err(e) => {
@@ -47602,6 +47684,7 @@ impl Host {
                     if let Some(buffer) = &buffer {
                         crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
                         crate::hostmem::committed(Pool::Copies, &heap, buffer);
+                        OWNED_COMMITTED_BYTES.fetch_add(size, Ordering::Relaxed);
                         note_buffer("unordered access", buffer, size);
                     }
                 })
@@ -51083,30 +51166,57 @@ mod w33_host_stalls_tests {
     use windows::core::{IUnknown, Interface};
 
     use super::{
-        INDIRECT_OUTAGE_BACKOFF_FRAMES, SUBMITTER_ASSIST_BACKLOG_THRESHOLD,
-        SUBMITTER_ASSIST_BUDGET, SUBMITTER_ASSIST_CHUNK_LISTS, SUBMITTER_ASSIST_MAX_LISTS,
-        Spare, indirect_outage_active, interface_needs_live_stamp, plan_return_indirect_spares,
+        INDIRECT_OUTAGE_BACKOFF_FRAMES, INDIRECT_SPARE_MOST, INDIRECT_SPARE_PRESSURE_MOST,
+        SUBMITTER_ASSIST_BACKLOG_THRESHOLD, SUBMITTER_ASSIST_BUDGET, SUBMITTER_ASSIST_CHUNK_LISTS,
+        SUBMITTER_ASSIST_MAX_LISTS, Spare, indirect_outage_active, indirect_spare_cap_for,
+        interface_needs_live_stamp, non_sl_fg_buffers_for, plan_return_indirect_spares,
         split_flight_prefix, submitter_assist_lists_to_take,
     };
 
     #[test]
     fn bnt118_plan_return_indirect_spares_evicts_overflow_and_pressure_off_lock() {
+        assert_eq!(indirect_spare_cap_for(false, false, false), INDIRECT_SPARE_MOST);
+        assert_eq!(indirect_spare_cap_for(true, false, false), INDIRECT_SPARE_MOST);
+        assert_eq!(indirect_spare_cap_for(true, true, false), INDIRECT_SPARE_PRESSURE_MOST);
+        assert_eq!(indirect_spare_cap_for(true, true, true), 0);
+        assert_eq!(indirect_spare_cap_for(false, false, true), 0);
+
         let mut pool = Spare::new();
         let (evicted, evicted_bytes) =
-            plan_return_indirect_spares(&mut pool, vec![(1u32, 40), (2u32, 30), (3u32, 50)], true, 100);
+            plan_return_indirect_spares(&mut pool, vec![(1u32, 40), (2u32, 30), (3u32, 50)], 100);
         // 1 (40) + 2 (30) kept = 70; 3 (50) overflows 100 -> returned for async reap with real bytes.
         assert_eq!(evicted, vec![3]);
         assert_eq!(evicted_bytes, 50);
         assert_eq!(pool.bytes, 70);
         assert_eq!(pool.kept.len(), 2);
 
-        // Under low-VRAM pressure, clears existing pool AND incoming buffers together.
+        // Under low-VRAM over-target pressure, shrinks existing pool to bounded floor instead of 0.
+        let (evicted_floor, evicted_floor_bytes) =
+            plan_return_indirect_spares(&mut pool, vec![(4u32, 20), (5u32, 10)], 50);
+        assert_eq!(evicted_floor, vec![2, 4]);
+        assert_eq!(evicted_floor_bytes, 50);
+        assert_eq!(pool.bytes, 50);
+        assert_eq!(pool.kept, vec![(1, 40), (5, 10)]);
+
+        // Under hard over-budget pressure (cap == 0), clears existing pool AND incoming together.
         let (evicted_pressure, evicted_pressure_bytes) =
-            plan_return_indirect_spares(&mut pool, vec![(4u32, 20), (5u32, 10)], false, 100);
-        assert_eq!(evicted_pressure, vec![1, 2, 4, 5]);
-        assert_eq!(evicted_pressure_bytes, 100);
+            plan_return_indirect_spares(&mut pool, vec![(6u32, 20), (7u32, 10)], 0);
+        assert_eq!(evicted_pressure, vec![1, 5, 6, 7]);
+        assert_eq!(evicted_pressure_bytes, 80);
         assert_eq!(pool.bytes, 0);
         assert!(pool.kept.is_empty());
+    }
+
+    #[test]
+    fn wla18_non_sl_fg_buffers_for_scales_xefg_pending_and_multi_frame() {
+        assert_eq!(non_sl_fg_buffers_for(0, 0, 0, 3), 3);
+        assert_eq!(non_sl_fg_buffers_for(0, 0, 4, 3), 3);
+        assert_eq!(non_sl_fg_buffers_for(0, 1, 0, 3), 4);
+        assert_eq!(non_sl_fg_buffers_for(0, 1, 2, 3), 4);
+        assert_eq!(non_sl_fg_buffers_for(0, 1, 3, 3), 5);
+        assert_eq!(non_sl_fg_buffers_for(0, 1, 4, 3), 6);
+        assert_eq!(non_sl_fg_buffers_for(3, 0, 0, 3), 6);
+        assert_eq!(non_sl_fg_buffers_for(5, 0, 0, 3), 8);
     }
 
     #[test]

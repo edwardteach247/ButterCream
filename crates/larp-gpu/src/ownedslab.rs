@@ -297,6 +297,12 @@ static COUNTS: Counts = Counts {
     kept: AtomicU64::new(0),
 };
 
+/// Stage-0 read-only observability counters `(live_bytes, reserved_bytes)` for `Pool::Copies`.
+#[inline]
+pub(crate) fn stage0_bytes() -> (u64, u64) {
+    (COUNTS.live.load(Relaxed), COUNTS.reserved.load(Relaxed))
+}
+
 /// A heap's share of `Counts::reserved` / `Counts::kept`, given back when the
 /// last copy in it and the heap's turn in its pool are over.
 struct Book {

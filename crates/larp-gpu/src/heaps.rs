@@ -297,9 +297,13 @@ fn resolve_heap_tier(
 }
 
 #[inline]
-const fn should_latch_heap_tier(host_ready: bool, figures: Option<crate::cardmem::Figures>) -> bool {
+const fn should_latch_heap_tier(
+    host_ready: bool,
+    figures: Option<crate::cardmem::Figures>,
+    budget_ready: bool,
+) -> bool {
     match figures {
-        Some(f) => host_ready && f.budget > 0,
+        Some(f) => host_ready && f.budget > 0 && budget_ready,
         None => false,
     }
 }
@@ -324,7 +328,7 @@ fn heap_tier() -> HeapTierConfig {
     }
     let figures = cached.or_else(crate::cardmem::figures);
     let dxr_capable = crate::rt::expected_on();
-    if !should_latch_heap_tier(host_ready, figures) {
+    if !should_latch_heap_tier(host_ready, figures, crate::cardmem::tier_budget_ready()) {
         // Single-flight `cardmem::look_full()` (`LOOK_QUERY_IN_FLIGHT`) can return
         // `None` on frame 0 before `LOOK.figures` populates; never latch
         // `budget_mb=0` (`32 MiB` heaps, `tight_vram=false`, `tight_dxr_vram=false`).
@@ -915,6 +919,22 @@ const UPLOAD_GROW_LIMIT: Duration = Duration::from_secs(2);
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Heaps released per `Kind` since startup (for `compact::tick` & RAM stats).
 static GONE_BY_KIND: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+/// Stage-0 read-only observability counter for live `Kind::CardPinned` heap bytes.
+static CARD_PINNED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn note_heap_gone(kind: usize, hs: u64) {
+    GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
+    if kind == Kind::CardPinned as usize {
+        CARD_PINNED_BYTES.fetch_sub(hs, Ordering::Relaxed);
+    }
+}
+
+/// Live `Kind::CardPinned` heap bytes allocated in the pool (lock-free, Stage-0 telemetry).
+#[inline]
+pub(crate) fn card_pinned_bytes() -> u64 {
+    CARD_PINNED_BYTES.load(Ordering::Relaxed)
+}
 static BURST_KEPT_BY_KIND: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 static BURST_DROP_BY_KIND: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 static PREWARM_HEADROOM_ALLOWED: AtomicU64 = AtomicU64::new(0);
@@ -1840,6 +1860,9 @@ fn start_warmer() {
                             empty_since: Some(crate::host::now_ms()),
                             cold_demoted: false,
                         };
+                        if kind == Kind::CardPinned {
+                            CARD_PINNED_BYTES.fetch_add(hs, Ordering::Relaxed);
+                        }
                         let mut pool = pool(idx);
                         match pool.heaps.iter().position(Option::is_none) {
                             Some(i) => pool.heaps[i] = Some(entry),
@@ -2177,6 +2200,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         empty_since: is_empty.then(crate::host::now_ms),
         cold_demoted: false,
     };
+    if kind == Kind::CardPinned {
+        CARD_PINNED_BYTES.fetch_add(hs, Ordering::Relaxed);
+    }
     let mut pool = pool(kind as usize);
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
@@ -2383,7 +2409,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     // Dropped off the critical path on `larp-heap-retire` (or synchronously
     // outside `POOLS` when this card pool is recovering from OOM).
     if let Some(h) = released {
-        GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
+        note_heap_gone(kind, hs);
         retire_heap_with_bypass(h.heap, place_idx(kind), hs, bypass_deferral);
     }
 }
@@ -2491,7 +2517,7 @@ pub(crate) fn trim_idle(now: u64) {
         }
     }
     for (kind, heap, place, hs) in to_retire {
-        GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
+        note_heap_gone(kind, hs);
         retire_heap(heap, place, hs);
     }
 }
@@ -2651,7 +2677,7 @@ pub(crate) fn note_focus_and_pressure_tick(now_ms: u64, focused: bool, pressure_
     if !to_retire.is_empty() {
         HEAPS_FOCUS_TRIM_RETIRED.fetch_add(to_retire.len() as u64, Ordering::Relaxed);
         for (kind, heap, place, hs) in to_retire {
-            GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
+            note_heap_gone(kind, hs);
             retire_heap(heap, place, hs);
         }
     }
@@ -2794,7 +2820,7 @@ pub(crate) fn offer_idle_pc_spares() {
             OfferOutcome::Offered => {
                 p.total_free -= hs;
                 p.empty_count -= 1;
-                GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
+                note_heap_gone(kind, hs);
                 crate::ram::gave(crate::ram::Source::Heaps, hs);
             }
             OfferOutcome::Deferred => {
@@ -2840,7 +2866,7 @@ pub(crate) fn trim_empty_critical_pc() -> (usize, u64) {
     }
     let count = to_retire.len();
     for (kind, heap, hs) in to_retire {
-        GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
+        note_heap_gone(kind, hs);
         retire_heap(heap, crate::hostmem::Place::Pc, hs);
     }
     (count, total_bytes)
@@ -2950,7 +2976,7 @@ pub(crate) fn drain_empty_heaps_now(include_pc: bool, is_oom: bool) -> u64 {
         }
     }
     for (kind, heap, place, hs) in to_drop {
-        GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
+        note_heap_gone(kind, hs);
         if is_oom {
             drop(heap);
             crate::hostmem::heap_of_pieces_gone(place, hs);
@@ -3013,7 +3039,7 @@ pub(crate) fn trim_empty_over_budget() -> (usize, u64) {
     }
     let count = to_retire.len();
     for (kind, heap, place, hs) in to_retire {
-        GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
+        note_heap_gone(kind, hs);
         retire_heap(heap, place, hs);
     }
     (count, total_bytes)
@@ -3047,7 +3073,7 @@ pub(crate) fn ram_release_spare_pc() -> (u64, u64) {
     let mut bytes = 0u64;
     for (kind, heap, hs) in dropped {
         bytes += hs;
-        GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
+        note_heap_gone(kind, hs);
         retire_heap(heap, crate::hostmem::Place::Pc, hs);
     }
     (bytes, n)
@@ -3632,11 +3658,12 @@ mod tests {
         }
         assert_eq!(resolve_heap_tier(None, None, None).card_heap_bytes, 32 << 20);
         assert!(!resolve_heap_tier(None, None, None).rt_tiles_4mb);
-        assert!(!super::should_latch_heap_tier(false, None));
-        assert!(!super::should_latch_heap_tier(false, Some(fig(7_123))));
-        assert!(!super::should_latch_heap_tier(true, None));
-        assert!(!super::should_latch_heap_tier(true, Some(fig(0))));
-        assert!(super::should_latch_heap_tier(true, Some(fig(7_123))));
+        assert!(!super::should_latch_heap_tier(false, None, true));
+        assert!(!super::should_latch_heap_tier(false, Some(fig(7_123)), true));
+        assert!(!super::should_latch_heap_tier(true, None, true));
+        assert!(!super::should_latch_heap_tier(true, Some(fig(0)), true));
+        assert!(!super::should_latch_heap_tier(true, Some(fig(3_700)), false));
+        assert!(super::should_latch_heap_tier(true, Some(fig(7_123)), true));
 
         // Verify per-kind sizing: only Card* shrink; Upload stays 64 MiB, ReadBack/Shared stay 32 MiB,
         // CardTilesFixed stays 4 MiB, and every card pool remains a multiple of 4 MiB.

@@ -3615,9 +3615,12 @@ fn block_config() -> BlockConfig {
     // budget-change refresh during boot (`finish_look_refresh -> block_size()`)
     // can never re-enter `CFG` on the same thread and self-deadlock.
     let low_vram = crate::cardmem::low_vram();
-    // Never latch default 32/8/64 MiB blocks before DXGI reports a non-zero
-    // VRAM budget (single-flight `LOOK_QUERY_IN_FLIGHT` can return `None`).
-    if env_mb.is_none() && !crate::host::uma_opt() && budget.is_none_or(|b| b == 0) {
+    // Never latch default 32/8/64 MiB blocks before DXGI reports a reliable
+    // non-zero VRAM budget (`LOOK_QUERY_IN_FLIGHT` or transient boot dip, `BNT-124`).
+    if env_mb.is_none()
+        && !crate::host::uma_opt()
+        && (budget.is_none_or(|b| b == 0) || !crate::cardmem::tier_budget_ready())
+    {
         return build(budget, low_vram);
     }
     *CFG.get_or_init(|| build(budget, low_vram))
@@ -4618,6 +4621,7 @@ pub(crate) struct CompactionGate {
     skip_frames: u64,
     retry_at: u64,
     refusal_streak: u32,
+    last_budget: u64,
     last_blocks: u64,
     has_blocks: bool,
 }
@@ -4690,6 +4694,34 @@ impl CompactionGate {
         self.refusal_streak = 0;
         self.skip_frames = 0;
         self.retry_at = 0;
+    }
+
+    /// Resets refusal backoff once live DXGI budget recovers meaningfully
+    /// (`>= +25%` above the recorded trough or crosses out of `<= ULTRA_LOW_VRAM_MAX`,
+    /// `BNT-124`). Keeps the lowest unseen baseline until recovery triggers so
+    /// gradual ramps still reset.
+    pub(crate) fn notify_budget_recovered(&mut self, budget: u64) -> bool {
+        if budget == 0 {
+            return false;
+        }
+        let prev = self.last_budget;
+        if prev == 0 || budget < prev {
+            self.last_budget = budget;
+            return false;
+        }
+        if budget == prev {
+            return false;
+        }
+        let jumped_25pct = u128::from(budget) * 4 >= u128::from(prev) * 5;
+        let exited_ultra_low = prev <= ULTRA_LOW_VRAM_MAX && budget > ULTRA_LOW_VRAM_MAX;
+        if jumped_25pct || exited_ultra_low {
+            self.last_budget = budget;
+            self.refusal_streak = 0;
+            self.skip_frames = 0;
+            self.retry_at = 0;
+            return true;
+        }
+        false
     }
 
     #[inline]
@@ -6041,6 +6073,48 @@ mod tests {
         notify_pooled_release_bytes(8 << 20);
         assert!(take_significant_pooled_freed(8 << 20));
         assert!(!take_significant_pooled_freed(8 << 20));
+    }
+
+    #[test]
+    fn compaction_gate_resets_backoff_on_budget_recovery() {
+        use super::{CompactionGate, ULTRA_LOW_VRAM_MAX};
+
+        const MIB: u64 = 1 << 20;
+        let mut gate = CompactionGate::default();
+        assert!(!gate.notify_budget_recovered(0));
+        assert!(!gate.notify_budget_recovered(3_700 * MIB));
+        gate.scanned_with_refusals(100, 1, 0, 0, 8, true);
+        assert_eq!(gate.refusal_streak(), 1);
+        assert!(!gate.ready(110, 1, true));
+
+        // Sub-25% bump inside ultra-low keeps refusal backoff active and preserves trough.
+        assert!(!gate.notify_budget_recovered(4_200 * MIB));
+        assert_eq!(gate.refusal_streak(), 1);
+        assert!(!gate.ready(110, 1, true));
+
+        // Crossing +25% from trough (3,700 -> 4,625 MiB) resets backoff immediately.
+        assert!(gate.notify_budget_recovered(4_650 * MIB));
+        assert_eq!(gate.refusal_streak(), 0);
+        assert!(gate.ready(110, 1, true));
+
+        // Crossing from <= ULTRA_LOW_VRAM_MAX to > ULTRA_LOW_VRAM_MAX resets even below +25%.
+        let mut cross = CompactionGate::default();
+        assert!(!cross.notify_budget_recovered(ULTRA_LOW_VRAM_MAX));
+        cross.scanned_with_refusals(50, 1, 0, 0, 4, true);
+        assert_eq!(cross.refusal_streak(), 1);
+        assert!(cross.notify_budget_recovered(ULTRA_LOW_VRAM_MAX + MIB));
+        assert_eq!(cross.refusal_streak(), 0);
+        assert!(cross.ready(51, 1, true));
+
+        // Subsequent rise establishes higher baseline, then dip tracks new trough and resets at +25%.
+        assert!(cross.notify_budget_recovered(7_000 * MIB));
+        assert!(!cross.notify_budget_recovered(5_000 * MIB));
+        cross.scanned_with_refusals(80, 1, 0, 0, 4, true);
+        assert!(!cross.notify_budget_recovered(6_000 * MIB));
+        assert_eq!(cross.refusal_streak(), 1);
+        assert!(cross.notify_budget_recovered(6_250 * MIB));
+        assert_eq!(cross.refusal_streak(), 0);
+        assert!(cross.ready(81, 1, true));
     }
 
     #[test]

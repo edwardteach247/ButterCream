@@ -1404,6 +1404,8 @@ pub(crate) fn room() -> (u64, Option<u64>) {
 static LAST_BUDGET: AtomicU64 = AtomicU64::new(0);
 static LAST_SYSTEM: AtomicU64 = AtomicU64::new(0);
 static LAST_USED: AtomicU64 = AtomicU64::new(0);
+static LAST_DEDICATED: AtomicU64 = AtomicU64::new(0);
+static TIER_WAIT_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 /// Raw DXGI local-segment `CurrentUsage` and `Budget` from the most recent
 /// [`look`], plus the monotonic millisecond timestamp of that look, so the
 /// 30 s VRAM reserve log (`L2-king-crimson` `19edb64`, W10D-3) never issues
@@ -1635,6 +1637,38 @@ impl BudgetHold {
     }
 }
 
+/// Maximum time to wait for a transiently halved boot DXGI budget to recover
+/// before latching `OnceLock` VRAM tiers (`BNT-124`).
+const TIER_BUDGET_READY_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[inline]
+fn tier_budget_ready_for(system: u64, dedicated: u64, elapsed: Duration) -> bool {
+    if system == 0 {
+        return false;
+    }
+    // Genuine <= 4.5 GiB GPUs (e.g. GTX 970M 3072 MiB) and unknown dedicated
+    // sizes latch immediately so `ultra_low_vram` stays intact.
+    if dedicated == 0 || dedicated <= BUDGET_HOLD_ULTRA_LOW_CEILING {
+        return true;
+    }
+    system >= budget_hold_floor(dedicated) || elapsed >= TIER_BUDGET_READY_TIMEOUT
+}
+
+/// Whether the live DXGI system budget is reliable enough to latch `OnceLock`
+/// VRAM tiers (`BNT-124`). Leaves live `Figures.budget` unmasked for pressure.
+pub(crate) fn tier_budget_ready() -> bool {
+    if !LAST_VALID.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let system = LAST_SYSTEM.load(Relaxed);
+    if system == 0 {
+        return false;
+    }
+    let dedicated = LAST_DEDICATED.load(Relaxed);
+    let start = *TIER_WAIT_START.get_or_init(Instant::now);
+    tier_budget_ready_for(system, dedicated, start.elapsed())
+}
+
 fn calm_budget(system: u64, dedicated: u64, front: bool) -> u64 {
     static STATE: Mutex<BudgetHold> = Mutex::new(BudgetHold::new());
     STATE
@@ -1763,6 +1797,9 @@ fn commit_look_sample(
         LAST_RAW_USAGE.store(raw_used, Relaxed);
         LAST_RAW_BUDGET.store(raw_budget, Relaxed);
         LAST_LOOK_MS.store(look_now_ms, Relaxed);
+    }
+    if sample.dedicated != 0 {
+        LAST_DEDICATED.store(sample.dedicated, Relaxed);
     }
     if let Some(s) = l.figures {
         LAST_BUDGET.store(s.local.budget, Relaxed);
@@ -2583,7 +2620,9 @@ pub(crate) fn trim_spill_now() -> SpillTrim {
 
 /// residency priority to all live card heaps so WDDM promotes them back out of system RAM.
 const SPILL_CLEAR: u64 = 128 << 20;
+const REPROMOTE_STRANDED_COOLDOWN_MS: u64 = 15_000;
 static SPILLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_STRANDED_REPROMOTE_MS: AtomicU64 = AtomicU64::new(0);
 
 fn repromote_after_spill(f: Figures) {
     if f.budget == 0 {
@@ -2602,6 +2641,27 @@ fn repromote_after_spill(f: Figures) {
             budget_mib = f.budget >> 20,
             "vram: settled below budget after spill; re-promoted card heaps to high residency"
         );
+    } else {
+        let normal_moved = crate::movedoff::moved_by_priority()[2];
+        let below_85_pct = u128::from(f.used) * 100 < u128::from(f.budget) * 85;
+        if normal_moved > 0 && below_85_pct {
+            let now_ms = spike_now_ms();
+            let prev = LAST_STRANDED_REPROMOTE_MS.load(Relaxed);
+            if (prev == 0 || now_ms.saturating_sub(prev) >= REPROMOTE_STRANDED_COOLDOWN_MS)
+                && LAST_STRANDED_REPROMOTE_MS
+                    .compare_exchange(prev, now_ms.max(1), Relaxed, Relaxed)
+                    .is_ok()
+                && let Some(host) = crate::host::host()
+            {
+                crate::heaps::repromote_card_heaps(&host.device);
+                tracing::info!(
+                    used_mib = f.used >> 20,
+                    budget_mib = f.budget >> 20,
+                    normal_moved_mib = normal_moved.div_ceil(1 << 20),
+                    "vram: re-promoted stranded normal-priority card heaps via SetResidencyPriority (BNT-124)"
+                );
+            }
+        }
     }
 }
 
@@ -2840,7 +2900,14 @@ pub(crate) fn low_vram() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&low) => low,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| budget_triggers_low_vram(f.budget))),
+        None => figures().is_some_and(|f| {
+            let low = budget_triggers_low_vram(f.budget);
+            if tier_budget_ready() {
+                *BY_BUDGET.get_or_init(|| low)
+            } else {
+                low
+            }
+        }),
     })
 }
 
@@ -2849,6 +2916,12 @@ pub(crate) fn low_vram() -> bool {
 /// while holding a pool mutex).
 pub(crate) fn over_target() -> bool {
     cached_figures().or_else(figures).is_some_and(|f| f.budget != 0 && f.used > f.target())
+}
+
+/// Whether card memory use currently exceeds the hard DXGI budget (lock-free via
+/// cached figures).
+pub(crate) fn over_budget() -> bool {
+    cached_figures().or_else(figures).is_some_and(|f| f.over_budget())
 }
 
 /// Whether the card has <= 12 GB VRAM budget (`budget < HIGH_VRAM_FROM`), lock-free
@@ -3168,7 +3241,12 @@ pub(crate) fn alias_mode() -> AliasMode {
     let by_budget = match BY_BUDGET.get() {
         Some(&m) => m,
         None => figures().map_or(AliasMode::Off, |f| {
-            *BY_BUDGET.get_or_init(|| if budget_triggers_share(f.budget) { AliasMode::All } else { AliasMode::Off })
+            let mode = if budget_triggers_share(f.budget) { AliasMode::All } else { AliasMode::Off };
+            if tier_budget_ready() {
+                *BY_BUDGET.get_or_init(|| mode)
+            } else {
+                mode
+            }
         }),
     };
     if by_budget != AliasMode::Off {
@@ -4629,6 +4707,35 @@ mod tests {
         assert_eq!(b.step(3_469 * MIB, ded8, true, at(45), hold), 3_469 * MIB);
         assert_eq!(b.step(6_928 * MIB, ded8, true, at(46), hold), 6_928 * MIB);
         assert_eq!(b.step(7_123 * MIB, ded8, true, at(70), hold), 6_928 * MIB);
+    }
+
+    #[test]
+    fn tier_budget_ready_gates_boot_dips_without_stalling_3gb_gpus() {
+        use super::{TIER_BUDGET_READY_TIMEOUT, tier_budget_ready_for};
+        use std::time::Duration;
+
+        const MIB: u64 = 1 << 20;
+        let ded8 = 8_192 * MIB;
+        let ded6 = 6_144 * MIB;
+        let ded3 = 3_072 * MIB; // GTX 970M 3 GB
+
+        // Zero system budget never latches.
+        assert!(!tier_budget_ready_for(0, ded8, Duration::ZERO));
+        assert!(!tier_budget_ready_for(0, ded3, Duration::from_secs(60)));
+        // 8 GB transiently dipped to 3.7 GB blocks tier latching until recovery or timeout.
+        assert!(!tier_budget_ready_for(3_700 * MIB, ded8, Duration::ZERO));
+        assert!(!tier_budget_ready_for(3_700 * MIB, ded8, TIER_BUDGET_READY_TIMEOUT - Duration::from_millis(1)));
+        assert!(tier_budget_ready_for(3_700 * MIB, ded8, TIER_BUDGET_READY_TIMEOUT));
+        // 8 GB normal 6.8 GB latches immediately.
+        assert!(tier_budget_ready_for(6_800 * MIB, ded8, Duration::ZERO));
+        // 6 GB dipped to 3.7 GB waits; normal 5.0 GB latches immediately.
+        assert!(!tier_budget_ready_for(3_700 * MIB, ded6, Duration::ZERO));
+        assert!(tier_budget_ready_for(5_000 * MIB, ded6, Duration::ZERO));
+        // Real 3 GB GTX 970M at 2.5 GB (and <= 4,608 MiB cards) latches immediately.
+        assert!(tier_budget_ready_for(2_560 * MIB, ded3, Duration::ZERO));
+        assert!(tier_budget_ready_for(4_000 * MIB, 4_608 * MIB, Duration::ZERO));
+        // Unknown dedicated memory with non-zero budget latches immediately.
+        assert!(tier_budget_ready_for(3_700 * MIB, 0, Duration::ZERO));
     }
 
     #[test]

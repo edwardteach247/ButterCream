@@ -3661,6 +3661,18 @@ pub(crate) fn memory_line() {
         numbered[2],
         numbered[3] >> 20,
     );
+    let (slab_live, slab_res) = crate::ownedslab::stage0_bytes();
+    let cardpinned = crate::heaps::card_pinned_bytes();
+    let (owned_comm, uploaded_uav) = crate::host::pool_copies_committed_bytes();
+    tracing::info!(
+        "  Pool::Copies breakdown: owned_slab_live_bytes={} owned_slab_reserved_bytes={} cardpinned_bytes={} \
+         owned_committed_bytes={} uploaded_uav_bytes={}",
+        slab_live,
+        slab_res,
+        cardpinned,
+        owned_comm,
+        uploaded_uav,
+    );
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
