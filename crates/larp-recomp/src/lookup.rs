@@ -2448,7 +2448,7 @@ mod tests {
                 }
                 // Empty table: every starting bucket misses without clobbering `out`.
                 unsafe {
-                    std::ptr::write_bytes(entries, 0xFF, cap * std::mem::size_of::<u64>());
+                    std::ptr::write_bytes(entries, 0xFF, cap);
                 }
                 for bucket in 0..cap {
                     let key = bucket as u32;
@@ -2460,7 +2460,7 @@ mod tests {
                 // are masked out by `0x55` (keys occupy even lanes only).
                 for slot in 0..cap {
                     unsafe {
-                        std::ptr::write_bytes(entries, 0xFF, cap * std::mem::size_of::<u64>());
+                        std::ptr::write_bytes(entries, 0xFF, cap);
                         let key = (slot as u32) | (cap as u32);
                         let val = if slot & 1 == 0 { u32::MAX } else { key.wrapping_add(cap as u32) };
                         entries.add(slot).write(u64::from(key) | (u64::from(val) << 32));
@@ -2490,7 +2490,7 @@ mod tests {
                 // plus an empty hole blocking a later duplicate-bucket key.
                 if cap >= 4 {
                     unsafe {
-                        std::ptr::write_bytes(entries, 0xFF, cap * std::mem::size_of::<u64>());
+                        std::ptr::write_bytes(entries, 0xFF, cap);
                         let start = cap - 1;
                         let chain_len = (cap - 2).min(6);
                         for step in 0..chain_len {

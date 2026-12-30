@@ -220,7 +220,7 @@ unsafe fn biquad_4wide_core_avx2(
         _mm_add_ps, _mm_loadu_ps, _mm_shuffle_ps, _mm_storeu_ps, _mm256_castpd_ps,
         _mm256_castps_pd, _mm256_castps128_ps256, _mm256_castps256_ps128, _mm256_extractf128_ps,
         _mm256_fmadd_ps, _mm256_mul_ps, _mm256_permute2f128_ps, _mm256_permute4x64_pd,
-        _mm256_set1_ps, _mm256_setr_ps, _mm256_shuffle_ps, _mm256_unpackhi_ps, _mm256_unpacklo_ps,
+        _mm256_setr_ps, _mm256_shuffle_ps, _mm256_unpackhi_ps, _mm256_unpacklo_ps,
     };
 
     if samples.is_null() || state.is_null() || len == 0 {
