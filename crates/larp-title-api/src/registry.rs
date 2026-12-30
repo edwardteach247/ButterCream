@@ -4,7 +4,8 @@
 use larp_pe::ImageInfo;
 
 use crate::{
-    DefaultScarlettProfile, ImageIdentity, TitleApiError, TitleMatch, TitleProfile,
+    DefaultScarlettProfile, ImageIdentity, MatchConfidence, TitleApiError, TitleMatch,
+    TitleProfile,
 };
 
 /// Ordered collection of concrete [`TitleProfile`] cartridges plus a fallback profile.
