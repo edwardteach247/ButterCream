@@ -6215,12 +6215,12 @@ mod tests {
         use super::{bucket_floor_for, reg_recycle_floor, reg_recycle_idle_floor, SpareSpec};
 
         const MIB: u64 = 1024 * 1024;
-        // 8 GB low_vram retains up to 12 x 8 MiB (96 MiB) during bursts, shedding to 4 when idle;
+        // 8 GB low_vram retains up to 16 x 8 MiB (128 MiB) during bursts, shedding to 4 when idle;
         // <= 4.5 GiB ultra_low_vram stays at 4 x <= 8 MiB (32 MiB).
-        assert_eq!(reg_recycle_floor(true, false, 8 * MIB, false, false, true, false), 12);
+        assert_eq!(reg_recycle_floor(true, false, 8 * MIB, false, false, true, false), 16);
         assert_eq!(reg_recycle_floor(true, true, 8 * MIB, false, false, true, false), 4);
         assert_eq!(reg_recycle_floor(false, true, 8 * MIB, false, false, true, false), 4);
-        assert_eq!(reg_recycle_idle_floor(12), 4);
+        assert_eq!(reg_recycle_idle_floor(16), 4);
         assert_eq!(reg_recycle_idle_floor(4), 4);
         assert_eq!(reg_recycle_idle_floor(0), 0);
         // > 8 MiB blocks (12 GB 32 MiB, >= 13 GB 64 MiB) keep 0.
