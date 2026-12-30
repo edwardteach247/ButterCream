@@ -44,10 +44,11 @@ struct InstallSummary {
     bnt126_shop_ctx: bool,
     bnt127_pool_dag: bool,
     bnt139_split_ptr: bool,
+    bnt152_null_rsi: bool,
 }
 
 impl InstallSummary {
-    const TOTAL: usize = 14;
+    const TOTAL: usize = 15;
 
     fn placed(self) -> usize {
         [
@@ -65,6 +66,7 @@ impl InstallSummary {
             self.bnt126_shop_ctx,
             self.bnt127_pool_dag,
             self.bnt139_split_ptr,
+            self.bnt152_null_rsi,
         ]
         .into_iter()
         .filter(|&ok| ok)
@@ -1361,6 +1363,60 @@ unsafe fn install_bnt139_split_ptr(base: usize, image_size: usize) -> bool {
 }
 
 // ============================================================================
+// 12. `BNT-152` (null `rsi` guard at `+0x050B_43EB -> +0x050B_43C3`)
+// ============================================================================
+
+/// Checks all six retail `1.0.2.1` windows inside `+0x050B_4170..+0x050B_4440`
+/// before permitting the 7-byte intra-function sentinel-`7` redirect.
+///
+/// # Safety
+/// `base` points to at least `image_size` readable bytes of the mapped title image.
+unsafe fn bnt152_sites_match(base: usize, image_size: usize) -> bool {
+    use rva::bnt152 as s;
+    let checks: [(usize, &[u8]); 6] = [
+        (s::JAE_OOB_RVA, &s::JAE_OOB_ORIG),
+        (s::JE_EMPTY_RVA, &s::JE_EMPTY_ORIG),
+        (s::DEREF_RVA, &s::DEREF_ORIG),
+        (s::EPILOGUE_RVA, &s::EPILOGUE_ORIG),
+        (s::SENTINEL_RVA, &s::SENTINEL_ORIG),
+        (s::PATCH_RVA, &s::PATCH_ORIG),
+    ];
+    checks
+        .iter()
+        .all(|&(off, want)| unsafe { matches_rva(base, image_size, off, want) })
+}
+
+#[cfg(windows)]
+unsafe fn install_bnt152_null_rsi(base: usize, image_size: usize) -> bool {
+    use rva::bnt152 as s;
+    // SAFETY: `base` covers `image_size` readable bytes of the title image.
+    if !unsafe { bnt152_sites_match(base, image_size) } {
+        tracing::warn!("wl7_safety: BNT-152 bytes mismatch; skipped");
+        return false;
+    }
+    // SAFETY: intra-function 2-byte `jmp short` + 5 NOPs over verified 7-byte block;
+    // zero cave, zero stack delta, exact `.pdata` preservation; pre-launch single-threaded.
+    match unsafe {
+        larp_loader::patch(
+            resolve_rva(base, s::PATCH_RVA),
+            &s::PATCH_ORIG,
+            &s::PATCH_BYTES,
+        )
+    } {
+        Ok(()) => {
+            tracing::info!(
+                "wl7_safety: BNT-152 null-rsi guard active (+0x50b43eb -> sentinel 7 at +0x50b43c3)"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!(%e, "wl7_safety: BNT-152 patch failed");
+            false
+        }
+    }
+}
+
+// ============================================================================
 // Entry point
 // ============================================================================
 
@@ -1404,6 +1460,7 @@ pub fn install(blake3_hex: &str, base: usize, image_size: usize, is_series_s: bo
                 bnt126_shop_ctx: install_bnt126_shop_ctx(base, image_size),
                 bnt127_pool_dag: install_bnt127_pool_dag(base, image_size),
                 bnt139_split_ptr: install_bnt139_split_ptr(base, image_size),
+                bnt152_null_rsi: install_bnt152_null_rsi(base, image_size),
             }
         };
         tracing::info!(
@@ -1924,5 +1981,53 @@ mod tests {
             )
         };
         assert_eq!((n, out_count, POP_CALLS.load(Ordering::Relaxed), GROW_CALLS.load(Ordering::Relaxed)), (0, 0, 1, 1));
+    }
+
+    #[test]
+    fn bnt152_site_matcher_and_patch_fail_closed_on_any_mismatch() {
+        use rva::bnt152 as s;
+        let span = s::FN_END_RVA - s::FN_START_RVA;
+        let mut fake = vec![0xCCu8; span];
+        for (off, bytes) in [
+            (s::JAE_OOB_RVA, &s::JAE_OOB_ORIG[..]),
+            (s::JE_EMPTY_RVA, &s::JE_EMPTY_ORIG[..]),
+            (s::DEREF_RVA, &s::DEREF_ORIG[..]),
+            (s::EPILOGUE_RVA, &s::EPILOGUE_ORIG[..]),
+            (s::SENTINEL_RVA, &s::SENTINEL_ORIG[..]),
+            (s::PATCH_RVA, &s::PATCH_ORIG[..]),
+        ] {
+            let rel = off - s::FN_START_RVA;
+            fake[rel..rel + bytes.len()].copy_from_slice(bytes);
+        }
+        // Shift base so `resolve_rva(fake_base, off)` lands inside `fake`.
+        let fake_base = fake.as_ptr() as usize - s::FN_START_RVA;
+        let fake_size = s::FN_END_RVA;
+        // SAFETY: `bnt152_sites_match` only reads the six verified ranges inside `fake`.
+        assert!(unsafe { bnt152_sites_match(fake_base, fake_size) });
+
+        // Truncated image size must fail closed.
+        assert!(!unsafe { bnt152_sites_match(fake_base, s::PATCH_RVA + 6) });
+
+        // Any 1-byte mutation in any checked site must fail closed.
+        for off in [
+            s::JAE_OOB_RVA,
+            s::JE_EMPTY_RVA,
+            s::DEREF_RVA,
+            s::EPILOGUE_RVA,
+            s::SENTINEL_RVA,
+            s::PATCH_RVA,
+        ] {
+            let idx = off - s::FN_START_RVA;
+            fake[idx] ^= 0x01;
+            assert!(!unsafe { bnt152_sites_match(fake_base, fake_size) });
+            fake[idx] ^= 0x01;
+        }
+        assert!(unsafe { bnt152_sites_match(fake_base, fake_size) });
+
+        // Confirm `PATCH_BYTES` encodes `jmp short +0x50b43c3; nop x5`.
+        let target = (s::PATCH_RVA + 2).wrapping_add_signed(s::PATCH_BYTES[1] as i8 as isize);
+        assert_eq!(s::PATCH_BYTES[0], 0xEB);
+        assert_eq!(target, s::SENTINEL_RVA);
+        assert_eq!(&s::PATCH_BYTES[2..], &[0x90; 5]);
     }
 }

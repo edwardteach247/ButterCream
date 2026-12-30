@@ -567,6 +567,47 @@ pub mod bnt139 {
     pub const OUT_F3_OFF: usize = 0x14;
 }
 
+/// `BNT-152`: retail `1.0.2.1` fn `+0x050B_4170..+0x050B_4440` (sole caller
+/// `+0x00C2_07E1`) jumps on invalid/empty slot (`+0x050B_42B1 jae`,
+/// `+0x050B_42C8 je`) to `+0x050B_43EB` (`xor esi, esi; jmp +0x050B_42DC`).
+/// When `r8 != 0`, `+0x050B_437E` jumps straight to `+0x050B_42E7`
+/// (`vmovss xmm0, [rsi]`) with no null check on `rsi`, causing `0xC0000005`.
+/// Redirecting `+0x050B_43EB` to intra-function `+0x050B_43C3` (`mov al, 7;
+/// jmp epilogue`) returns sentinel `7` (caller `+0x00C2_07F9` skips the entry)
+/// with zero cave, zero stack change, and exact `.pdata` preservation.
+pub mod bnt152 {
+    pub const FN_START_RVA: usize = 0x050B_4170;
+    pub const FN_END_RVA: usize = 0x050B_4440;
+    /// `cmp r10d, [r14+0x24]; jae +0x050B_43EB`.
+    pub const JAE_OOB_RVA: usize = 0x050B_42AD;
+    pub const JAE_OOB_ORIG: [u8; 10] = [
+        0x45, 0x3B, 0x56, 0x24, 0x0F, 0x83, 0x34, 0x01, 0x00, 0x00,
+    ];
+    /// `cmp dword ptr [r14+r10+4], 0; je +0x050B_43EB`.
+    pub const JE_EMPTY_RVA: usize = 0x050B_42C2;
+    pub const JE_EMPTY_ORIG: [u8; 12] = [
+        0x43, 0x83, 0x7C, 0x16, 0x04, 0x00, 0x0F, 0x84, 0x1D, 0x01, 0x00, 0x00,
+    ];
+    /// `vmovss xmm0, [rsi]; vmovss xmm1, [rsi+4]`.
+    pub const DEREF_RVA: usize = 0x050B_42E7;
+    pub const DEREF_ORIG: [u8; 9] = [0xC5, 0xFA, 0x10, 0x06, 0xC5, 0xFA, 0x10, 0x4E, 0x04];
+    pub const RESUME_RVA: usize = 0x050B_42DC;
+    /// `vmovaps xmm6, [rsp+0x60]; add rsp, 0x78; pop x8; ret`.
+    pub const EPILOGUE_RVA: usize = 0x050B_4362;
+    pub const EPILOGUE_ORIG: [u8; 23] = [
+        0xC5, 0xF8, 0x28, 0x74, 0x24, 0x60, 0x48, 0x83, 0xC4, 0x78, 0x5B, 0x5D,
+        0x5F, 0x5E, 0x41, 0x5C, 0x41, 0x5D, 0x41, 0x5E, 0x41, 0x5F, 0xC3,
+    ];
+    /// `mov al, 0x7; jmp +0x050B_4362`.
+    pub const SENTINEL_RVA: usize = 0x050B_43C3;
+    pub const SENTINEL_ORIG: [u8; 4] = [0xB0, 0x07, 0xEB, 0x9B];
+    /// `xor esi, esi; jmp +0x050B_42DC`.
+    pub const PATCH_RVA: usize = 0x050B_43EB;
+    pub const PATCH_ORIG: [u8; 7] = [0x31, 0xF6, 0xE9, 0xEA, 0xFE, 0xFF, 0xFF];
+    /// `jmp short +0x050B_43C3; nop x5`.
+    pub const PATCH_BYTES: [u8; 7] = [0xEB, 0xD6, 0x90, 0x90, 0x90, 0x90, 0x90];
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -794,5 +835,57 @@ mod tests {
         assert_eq!(bnt139::GLOBAL_OUT_ARRAY_RVA, 0x07C3_2900);
         assert_eq!(bnt139::GLOBAL_OUT_COUNT_RVA, 0x07C3_2908);
         assert_eq!(bnt139::GLOBAL_OUT_CAP_RVA, 0x07C3_2910);
+    }
+
+    #[test]
+    fn bnt152_intra_function_sentinel_patch_matches_retail() {
+        assert_eq!(
+            decode_rel32(
+                bnt152::JAE_OOB_RVA + 4,
+                6,
+                bnt152::JAE_OOB_ORIG[6..10].try_into().unwrap(),
+            ),
+            bnt152::PATCH_RVA
+        );
+        assert_eq!(
+            decode_rel32(
+                bnt152::JE_EMPTY_RVA + 6,
+                6,
+                bnt152::JE_EMPTY_ORIG[8..12].try_into().unwrap(),
+            ),
+            bnt152::PATCH_RVA
+        );
+        assert_eq!(bnt152::PATCH_ORIG[2], 0xE9);
+        assert_eq!(
+            decode_rel32(
+                bnt152::PATCH_RVA + 2,
+                5,
+                bnt152::PATCH_ORIG[3..7].try_into().unwrap(),
+            ),
+            bnt152::RESUME_RVA
+        );
+        assert_eq!(bnt152::PATCH_BYTES.len(), bnt152::PATCH_ORIG.len());
+        assert_eq!(bnt152::PATCH_BYTES[0], 0xEB);
+        assert_eq!(
+            decode_rel8(bnt152::PATCH_RVA, 2, bnt152::PATCH_BYTES[1]),
+            bnt152::SENTINEL_RVA
+        );
+        assert_eq!(&bnt152::PATCH_BYTES[2..], &[0x90; 5]);
+        assert_eq!(bnt152::SENTINEL_ORIG[..3], [0xB0, 0x07, 0xEB]);
+        assert_eq!(
+            decode_rel8(bnt152::SENTINEL_RVA + 2, 2, bnt152::SENTINEL_ORIG[3]),
+            bnt152::EPILOGUE_RVA
+        );
+        assert_eq!(bnt152::DEREF_ORIG[..4], [0xC5, 0xFA, 0x10, 0x06]);
+        for (rva, len) in [
+            (bnt152::JAE_OOB_RVA, bnt152::JAE_OOB_ORIG.len()),
+            (bnt152::JE_EMPTY_RVA, bnt152::JE_EMPTY_ORIG.len()),
+            (bnt152::DEREF_RVA, bnt152::DEREF_ORIG.len()),
+            (bnt152::EPILOGUE_RVA, bnt152::EPILOGUE_ORIG.len()),
+            (bnt152::SENTINEL_RVA, bnt152::SENTINEL_ORIG.len()),
+            (bnt152::PATCH_RVA, bnt152::PATCH_ORIG.len()),
+        ] {
+            assert!(rva >= bnt152::FN_START_RVA && rva + len <= bnt152::FN_END_RVA);
+        }
     }
 }
