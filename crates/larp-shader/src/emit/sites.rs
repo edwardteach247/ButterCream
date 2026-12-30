@@ -175,11 +175,17 @@ pub fn triangle_positions_6_10() -> bool {
     false
 }
 
-/// ButterCream uses the portable `SLOT_INSTANCES`/`SLOT_POOL` position pool rather than
-/// NVAPI opcode 98.
+/// Whether extended RT translations fetch committed triangle positions directly
+/// from the BLAS via NVAPI shader extension `op98` (`u127, space99`).
 pub fn nvapi_op98() -> bool {
-    let _ = HOST_NVAPI_OP98;
-    false
+    host_ray_queries()
+        && (HOST_RT.load(std::sync::atomic::Ordering::Acquire) & HOST_NVAPI_OP98 != 0)
+}
+
+/// Pure-Rust `cs_6_6` DXIL probe container for startup qualification of NVAPI `op98`
+/// committed triangle-vertex fetch (`u127, space99`).
+pub fn op98_probe_dxil() -> Vec<u8> {
+    super::rayquery::op98_probe_dxil()
 }
 
 #[allow(dead_code)]
@@ -8838,5 +8844,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn nvapi_op98_mode_toggles_cleanly_and_defaults_off() {
+        let prev = HOST_RT.load(std::sync::atomic::Ordering::Acquire);
+        struct Restore(u8);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                HOST_RT.store(self.0, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _restore = Restore(prev);
+
+        // Default uninitialized state must stay false.
+        HOST_RT.store(0, std::sync::atomic::Ordering::Release);
+        assert!(!host_rt_initialized());
+        assert!(!nvapi_op98());
+
+        // Pool and Sm610 must leave nvapi_op98() false.
+        set_host_rt_mode(true, TrianglePositions::Pool, false);
+        assert!(host_rt_initialized());
+        assert!(!nvapi_op98());
+
+        set_host_rt_mode(true, TrianglePositions::Sm610, false);
+        assert!(!nvapi_op98());
+
+        // NvapiOp98 enables nvapi_op98() only when ray queries are enabled.
+        set_host_rt_mode(false, TrianglePositions::NvapiOp98, false);
+        assert!(!nvapi_op98());
+
+        set_host_rt_mode(true, TrianglePositions::NvapiOp98, false);
+        assert_eq!(nvapi_op98(), host_ray_queries());
     }
 }

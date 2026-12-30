@@ -1176,7 +1176,7 @@ fn make_empty_with(
                 SourceAccelerationStructureData: 0,
                 ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
             };
-            l4.BuildRaytracingAccelerationStructure(&desc, None);
+            build_rtas(&l4, &desc, None);
         }
         list.keep(&scratch);
         list.close();
@@ -1310,8 +1310,7 @@ fn make_stand_in_blas(
         Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &geometry },
     };
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-    // SAFETY: `geometry` lives through the call; D3D12 reads no vertex contents here.
-    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+    prebuild_rtas(device, &inputs, std::slice::from_ref(&geometry), &mut info);
     let structure = buffer_in(
         crate::heaps::Kind::CardPinned,
         info.ResultDataMaxSizeInBytes,
@@ -1336,7 +1335,7 @@ fn make_stand_in_blas(
             SourceAccelerationStructureData: 0,
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
-        l4.BuildRaytracingAccelerationStructure(&desc, None);
+        build_rtas(&l4, &desc, None);
     }
     list.keep(&corners);
     list.keep(&scratch);
@@ -12609,8 +12608,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
         && !has_temp_copies
     {
         let inputs = host_inputs(job.top, base_flags, job.count, &job.geometries, instances);
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+        prebuild_rtas(&ready.device, &inputs, &job.geometries, &mut job.info);
     } else {
         let mut geometries = job.geometries.clone();
         for g in job.transforms.iter().map(|t| t.0) {
@@ -12634,8 +12632,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
             }
         }
         let inputs = host_inputs(job.top, base_flags, job.count, &geometries, instances);
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+        prebuild_rtas(&ready.device, &inputs, &geometries, &mut job.info);
     }
     if !has_temp_copies {
         prebuild_cache_put(key, job.info);
@@ -13088,6 +13085,58 @@ fn host_inputs_with(
     }
 }
 
+/// Queries BLAS/TLAS prebuild info, routing triangle-only BLAS queries through
+/// NVAPI `prebuild_blas_ex` (`ALLOW_DATA_ACCESS_EX`) when `sites::nvapi_op98()` is active.
+fn prebuild_rtas(
+    device: &ID3D12Device5,
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    info: &mut D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+) {
+    if inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
+        && larp_shader::emit::sites::nvapi_op98()
+        && !geometries.is_empty()
+        && geometries
+            .iter()
+            .all(|g| g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES)
+    {
+        if crate::nvapi::prebuild_blas_ex(device, inputs.Flags.0 as u32, geometries, info) {
+            return;
+        }
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!("NVAPI op98 BLAS prebuild failed; falling back to standard D3D12 prebuild");
+        }
+    }
+    // SAFETY: caller's inputs and geometry descriptions live through the call; D3D12 reads no address.
+    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, info) };
+}
+
+/// Records a BLAS/TLAS build, routing triangle-only BLAS builds through NVAPI
+/// `build_blas_ex` (`ALLOW_DATA_ACCESS_EX`) when `sites::nvapi_op98()` is active.
+///
+/// # Safety
+/// `list` must be open and `desc` / `postbuild` (and referenced GPU addresses) must live through the call.
+unsafe fn build_rtas(
+    list: &ID3D12GraphicsCommandList4,
+    desc: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
+    postbuild: Option<&D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC>,
+) {
+    if desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
+        && larp_shader::emit::sites::nvapi_op98()
+    {
+        if crate::nvapi::build_blas_ex(list, desc, postbuild) {
+            return;
+        }
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!("NVAPI op98 BLAS build unavailable or failed; falling back to standard D3D12 build");
+        }
+    }
+    // SAFETY: caller guarantees `list` is open and `desc` / `postbuild` live through the call.
+    unsafe { list.BuildRaytracingAccelerationStructure(desc, postbuild.map(std::slice::from_ref)) };
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 #[inline(always)]
@@ -13258,8 +13307,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         let flags = if full_tlas { h.flags & !0x20 } else { h.flags };
         let inputs = host_inputs(h.top, flags, h.count, &geometries, instances);
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        prebuild_rtas(&ready.device, &inputs, &geometries, &mut info);
         if !h.top {
             crate::posfetch::note_prebuild(&ready.device, &inputs, &info);
         }
@@ -18535,7 +18583,7 @@ fn record_jobs(
                     InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
                 })
             });
-            l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            build_rtas(l4, desc, info.as_ref());
             since_barrier = since_barrier.saturating_add(1);
             built_in_batch += 1;
         }

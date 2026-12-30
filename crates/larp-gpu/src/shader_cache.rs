@@ -738,6 +738,14 @@ fn hash_direct_sm66_profile_tag(hash: &mut blake3::Hasher, direct_sm66: bool) {
     }
 }
 
+/// Tags `host_profile_hash` only when NVAPI `op98` is active so default, AMD,
+/// and Intel shader caches stay 100% warm (zero bytes hashed when OFF).
+fn hash_nvapi_op98_profile_tag(hash: &mut blake3::Hasher, nvapi_op98: bool) {
+    if nvapi_op98 {
+        hash.update(b"nvapi_op98=1");
+    }
+}
+
 pub(crate) fn host_profile_hash(_omit_rv_switches: bool) -> [u8; 32] {
     // Latch HDR join settings before capturing host-dependent translation keys.
     let _ = crate::hdr::hdr_enabled();
@@ -765,6 +773,7 @@ pub(crate) fn host_profile_hash(_omit_rv_switches: bool) -> [u8; 32] {
     if larp_shader::emit::sites::host_no_rt() {
         hash.update(b"sites_host_no_rt");
     }
+    hash_nvapi_op98_profile_tag(&mut hash, larp_shader::emit::sites::nvapi_op98());
     if larp_shader::emit::host_amd() || larp_shader::emit::amd::on() {
         hash.update(b"amd_policy=");
         hash.update(&[larp_shader::emit::amd::host() as u8]);
@@ -3039,4 +3048,17 @@ fn console_layout_cache_ids_are_distinct_and_backward_compatible() {
         }
     }
     assert_eq!(seen.len(), 8);
+}
+
+#[cfg(test)]
+#[test]
+fn nvapi_op98_profile_tag_adds_zero_bytes_when_off() {
+    let base = blake3::Hasher::new();
+    let mut off = blake3::Hasher::new();
+    hash_nvapi_op98_profile_tag(&mut off, false);
+    assert_eq!(base.finalize(), off.finalize(), "OFF must hash zero bytes");
+
+    let mut on = blake3::Hasher::new();
+    hash_nvapi_op98_profile_tag(&mut on, true);
+    assert_ne!(base.finalize(), on.finalize(), "ON must isolate the shader cache key");
 }

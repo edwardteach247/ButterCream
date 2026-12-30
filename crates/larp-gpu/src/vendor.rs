@@ -456,6 +456,49 @@ fn resolve_pci_ids(
     }
 }
 
+fn parse_nvapi_op98_disabled(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Upgrades `TrianglePositions::Pool` to `TrianglePositions::NvapiOp98` on qualified
+/// native NVIDIA DXR 1.1+ GPUs when `LARP_NVAPI_OP98!=0`, SM 6.10 position fetch is
+/// inactive, hardware RT is enabled, and the 1-triangle 0-ULP boot self-test passes.
+/// Must run after `at_device`, `posfetch::after_device`, and `rt::expected_on()`,
+/// and strictly before shader profile keys or BLAS builds.
+pub(crate) fn qualify_nvapi_op98(device: &ID3D12Device) {
+    use larp_shader::emit::sites::{self, TrianglePositions};
+    let is_nvidia = vendor() == NVIDIA;
+    let on_wine = larp_shader::emit::on_wine();
+    let rt_tier = crate::hostcaps::of(device).rt_tier;
+    let disabled = parse_nvapi_op98_disabled(std::env::var("LARP_NVAPI_OP98").ok().as_deref());
+    if disabled
+        || !is_nvidia
+        || on_wine
+        || rt_tier < 11
+        || !crate::rt::expected_on()
+        || crate::posfetch::on()
+        || !sites::host_ray_queries()
+    {
+        if disabled && is_nvidia && !on_wine && rt_tier >= 11 {
+            tracing::info!("host RT mode: LARP_NVAPI_OP98=0, keeping portable Pool triangle positions");
+        }
+        return;
+    }
+    let probe_dxil = sites::op98_probe_dxil();
+    if crate::nvapi::qualify_rt_positions_once(device, on_wine, is_nvidia, &probe_dxil) {
+        sites::set_host_rt_mode(true, TrianglePositions::NvapiOp98, false);
+        tracing::info!(
+            rt_tier,
+            "host RT mode: NVAPI op98 qualified (set LARP_NVAPI_OP98=0 to fall back to Pool)"
+        );
+    } else {
+        tracing::info!(
+            rt_tier,
+            "host RT mode: NVAPI op98 probe unavailable or failed; keeping portable Pool triangle positions"
+        );
+    }
+}
+
 /// Computes `(queries, positions, committed_guard)` for `larp_shader::emit::sites::set_host_rt_mode`.
 /// Keeps all vendors on portable `TrianglePositions::Pool` so default shader digests are unchanged,
 /// and enables `committed_guard` on AMD (empty-TLAS guard).
@@ -721,5 +764,17 @@ mod tests {
         let (q, pos, guard) = host_rt_mode_for(11, NVIDIA);
         larp_shader::emit::sites::set_host_rt_mode(q, pos, guard);
         assert!(larp_shader::emit::sites::host_rt_initialized());
+    }
+
+    #[test]
+    fn nvapi_op98_kill_switch_parses_disable_tokens() {
+        assert!(!parse_nvapi_op98_disabled(None));
+        assert!(!parse_nvapi_op98_disabled(Some("")));
+        assert!(!parse_nvapi_op98_disabled(Some("1")));
+        assert!(!parse_nvapi_op98_disabled(Some("on")));
+        assert!(parse_nvapi_op98_disabled(Some("0")));
+        assert!(parse_nvapi_op98_disabled(Some(" off ")));
+        assert!(parse_nvapi_op98_disabled(Some("false")));
+        assert!(parse_nvapi_op98_disabled(Some("NO")));
     }
 }

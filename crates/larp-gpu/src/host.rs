@@ -8930,6 +8930,9 @@ fn create() -> windows::core::Result<Host> {
                 no_rt_miss = crate::legacy::compat().no_rt_miss,
                 "sites::host_no_rt enabled (hardware RT expected off; synthetic-miss lowering active)"
             );
+        } else {
+            // Qualify native NVAPI op98 RT triangle-vertex fetch before shader profile keys and BLAS builds.
+            crate::vendor::qualify_nvapi_op98(&device);
         }
         // Before Streamline, built-in passes, or title pipelines create static samplers.
         crate::pipeline::samplers::prime(&device);

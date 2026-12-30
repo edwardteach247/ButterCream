@@ -1337,6 +1337,9 @@ pub(crate) struct State {
     /// O(1) per-heap cache of the zero-reading dynamic slot for null constant views
     /// (`(heap_key, slot)`), replacing linear `list_views` scans.
     null_const_slot: (usize, u32),
+    /// Per-list cache of the null 256-byte structured UAV slot used for NVIDIA
+    /// NVAPI `op98` extension binding (`u127, space99`), keyed by `(heap_key, host_heap_raw)`.
+    nvapi_views: Option<Box<crate::host::FastMap<(usize, usize), u32>>>,
     /// `HostList::id()` on which this state has already held the single fed-heap
     /// `Shadow` via `bytes_word_from` / `table_constants`, avoiding repeat `hold_copy` calls.
     fed_held_list: u64,
@@ -2397,6 +2400,9 @@ impl State {
         self.singles.1.clear();
         self.byte_views.clear();
         self.list_views.clear();
+        if let Some(views) = self.nvapi_views.as_deref_mut() {
+            views.clear();
+        }
         self.last_list_view = (0, 0, ListView::default());
         self.stage_table_hits[0].invalidate_all();
         self.stage_table_hits[1].invalidate_all();
@@ -6048,6 +6054,7 @@ impl State {
             byte_views,
             const_views,
             null_const_slot,
+            nvapi_views,
             fed_held_list,
             list_views,
             last_list_view,
@@ -6274,6 +6281,9 @@ impl State {
         byte_views.reuse();
         const_views.reuse();
         *null_const_slot = (0, 0);
+        if let Some(views) = nvapi_views.as_deref_mut() {
+            views.clear();
+        }
         *fed_held_list = 0;
         direct.forget();
         list_views.reuse();
@@ -9430,6 +9440,25 @@ impl State {
                 && !self.bind_sampler_data_srv_cold(list, &p.name, param, compute)
             {
                 return false;
+            }
+            if let Some(param) = stage.nvapi_extn_param {
+                let key = self.heaps[0];
+                if key == 0 {
+                    return false;
+                }
+                let Some(heap) = crate::descriptor::heap(key as This).host() else {
+                    return false;
+                };
+                let heap_raw = heap.heap.as_raw() as usize;
+                let Some(index) = self.nvapi_extn_slot((key, heap_raw), |state| {
+                    let index = state.single(key, heap)?;
+                    crate::nvapi::null_extn_view(heap, index);
+                    Some(index)
+                }) else {
+                    return false;
+                };
+                // SAFETY: slot is allocated in `self.dynamic` on the bound view heap for this list.
+                unsafe { self.sent.set_table(list, true, param, heap.gpu_handle(index).ptr) };
             }
             if !stage.root_srvs.is_empty() || !stage.root_uavs.is_empty() {
                 // The instance arrays of the top levels bound to the structure views (`crate::rt`).
@@ -18560,6 +18589,23 @@ impl State {
         let index = self.single(heap_key, host)?;
         host.null_raw_at_held(index);
         self.null_const_slot = (heap_key, index);
+        Some(index)
+    }
+
+    /// Per-list lookup/allocation for the null 256-byte structured UAV slot used by
+    /// NVIDIA NVAPI `op98` extension shaders (`u127, space99`).
+    fn nvapi_extn_slot(
+        &mut self,
+        key: (usize, usize),
+        make: impl FnOnce(&mut Self) -> Option<u32>,
+    ) -> Option<u32> {
+        if let Some(&index) = self.nvapi_views.as_deref().and_then(|views| views.get(&key)) {
+            return Some(index);
+        }
+        let index = make(self)?;
+        let views = self.nvapi_views.get_or_insert_with(Box::default);
+        views.retain(|&(addr, _), _| addr != key.0);
+        views.insert(key, index);
         Some(index)
     }
 

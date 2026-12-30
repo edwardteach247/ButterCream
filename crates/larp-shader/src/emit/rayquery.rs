@@ -395,11 +395,6 @@ fn reorder_corners_102<T: Copy>(positions: [T; 9]) -> [T; 9] {
 /// (op `195`) at offset `76` with the unmodified counter token as index, then reads
 /// nine successive counter increments as object-space float bits reordered into
 /// [`CORNERS`] = `[1, 0, 2]` order.
-///
-/// Integrator wire-up (`S-19`): once `shader.rs` exposes `nvapi_handles()` (with
-/// `u127, space99` `RWStructuredBuffer<NvMagic>` metadata and unclamped `dx_op` store),
-/// pass `s.nvapi_handles()` here from `rayquery.rs:855,2462` when `sites::nvapi_op98()`.
-#[allow(dead_code)]
 fn nvapi_op98_triangle_positions(
     s: &mut crate::emit::shader::Shader,
     block: usize,
@@ -430,6 +425,83 @@ fn nvapi_op98_triangle_positions(
         s.m.cast(block, Cast::Bitcast, bits, s.t.f32)
     });
     reorder_corners_102(positions)
+}
+
+/// Only compute shaders carry the `u127, space99` NVAPI extension descriptor table
+/// (`larp-gpu` `pipeline/host.rs`), so gate `op98` emission strictly to compute shaders.
+#[inline]
+fn use_nvapi_op98(s: &crate::emit::shader::Shader) -> bool {
+    sites::nvapi_op98()
+        && !s.pixel
+        && s.mesh.is_none()
+        && s.geometry.is_none()
+        && s.threads.is_some()
+}
+
+/// Emits a self-contained 1-thread `cs_6_6` DXIL compute shader for startup
+/// qualification of NVIDIA NVAPI `op98` committed triangle-vertex fetch.
+///
+/// Bindings (matching `larp-gpu` `nvapi::create_probe_pso`):
+/// - Root SRV `t<SLOT_RTAS>, space1`: TLAS
+/// - Root UAV `u0, space1`: 40-byte output (`[hit_flag, v1.xyz, v0.xyz, v2.xyz]`
+///   in `CORNERS = [1, 0, 2]` order)
+/// - Descriptor table `u127, space99`: NVAPI extension structured UAV (`counter=true`)
+pub(super) fn op98_probe_dxil() -> Vec<u8> {
+    let mut s = crate::emit::shader::Shader::new(false);
+    s.threads = Some([1, 1, 1]);
+    let b = s.entry;
+    let handle = s.rtas_handle(sites::SLOT_RTAS);
+    let output = s.root_uav_handle(0);
+    // Declare and cache `u127, space99` handles in `entry` strictly before terminating `b`.
+    let (counter, stores) = s.nvapi_handles();
+    let flags = s.m.i32(1); // RAY_FLAG_FORCE_OPAQUE
+    let rq = s.op(b, "allocateRayQuery", Attr::NoUnwind, s.t.i32, 178, &[flags]);
+    let zero = s.m.f32(0);
+    let tmin = s.m.f32(0.001_f32.to_bits());
+    let tmax = s.m.f32(100.0_f32.to_bits());
+    let ox = s.m.f32(2.55_f32.to_bits());
+    let oy = s.m.f32(0.35_f32.to_bits());
+    let one = s.m.f32(1.0_f32.to_bits());
+    let mask = s.m.i32(255);
+    s.op(
+        b,
+        "rayQuery_TraceRayInline",
+        Attr::NoUnwind,
+        s.t.void,
+        179,
+        &[rq, handle, flags, mask, ox, oy, zero, tmin, zero, zero, one, tmax],
+    );
+    let walk = s.m.new_block();
+    let check = s.m.new_block();
+    let hit = s.m.new_block();
+    let exit = s.m.new_block();
+    s.m.terminate(b, Term::Br(walk));
+    let more = s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, s.t.i1, 180, &[rq]);
+    s.m.terminate(walk, Term::CondBr(more, walk, check));
+    let status = s.op(check, "rayQuery_StateScalar.i32", Attr::ReadOnly, s.t.i32, 184, &[rq]);
+    let triangle = s.m.i32(COMMITTED_HIT_VALUE);
+    let committed = s.m.cmp(check, pred::EQ, status, triangle);
+    s.m.terminate(check, Term::CondBr(committed, hit, exit));
+    let positions = nvapi_op98_triangle_positions(&mut s, hit, rq, [counter, stores]);
+    let yes = s.m.i32(0x8000_0000);
+    let undef = s.m.undef(s.t.i32);
+    let write_mask = s.m.i8(1);
+    let align = s.m.i32(4);
+    let bits = positions.map(|p| s.m.cast(hit, Cast::Bitcast, p, s.t.i32));
+    for (i, word) in std::iter::once(yes).chain(bits).enumerate() {
+        let offset = s.m.i32(4 * i as u32);
+        s.op(
+            hit,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[output, offset, undef, word, undef, undef, undef, write_mask, align],
+        );
+    }
+    s.m.terminate(hit, Term::Br(exit));
+    s.m.terminate(exit, Term::Ret);
+    s.finish()
 }
 
 fn ray_flags(flags: u32, skip_procedural: bool) -> u32 {
@@ -910,6 +982,9 @@ impl<'a> Lower<'a> {
                 let corners = if site.needs_triangle_vertices() {
                     if let Some(p) = self.s.ray_query_committed_triangle_positions(self.cur, rq) {
                         std::array::from_fn(|k| p[CORNERS[k / 3] * 3 + (k % 3)])
+                    } else if use_nvapi_op98(&self.s) {
+                        let (counter, stores) = self.s.nvapi_handles();
+                        nvapi_op98_triangle_positions(&mut self.s, self.cur, rq, [counter, stores])
                     } else {
                         let mut query = PoolQuery { s: &mut self.s, cur: self.cur };
                         let out = query.pool_triangle_positions(rq, tru, view, [index, geometry, prim]);
@@ -2517,6 +2592,9 @@ impl<'a> Lower<'a> {
             let corners = if site.needs_triangle_vertices() {
                 if let Some(p) = self.s.ray_query_committed_triangle_positions(self.cur, rq) {
                     std::array::from_fn(|k| p[CORNERS[k / 3] * 3 + (k % 3)])
+                } else if use_nvapi_op98(&self.s) {
+                    let (counter, stores) = self.s.nvapi_handles();
+                    nvapi_op98_triangle_positions(&mut self.s, self.cur, rq, [counter, stores])
                 } else {
                     let mut query = PoolQuery { s: &mut self.s, cur: self.cur };
                     let out = query.pool_triangle_positions(rq, tru, ext_view.expect("ext_view"), [index, geom, prim]);
@@ -4432,5 +4510,65 @@ mod tests {
         seen_ids.sort_by_key(|v| format!("{v:?}"));
         seen_ids.dedup();
         assert_eq!(seen_ids.len(), 9, "expected 9 distinct corner float values");
+    }
+
+    #[test]
+    fn s19_op98_probe_dxil_validates_and_declares_u127_space99() {
+        use crate::emit::validator::Validator;
+
+        let mut blob = op98_probe_dxil();
+        let container = crate::Container::parse(&blob).expect("parse op98 probe DXBC");
+        let psv = container.part(crate::FourCC::PSV0).expect("PSV0 part").data;
+        let psv_hdr = u32::from_le_bytes(psv[..4].try_into().unwrap()) as usize;
+        let table = &psv[4 + psv_hdr..];
+        let count = u32::from_le_bytes(table[..4].try_into().unwrap()) as usize;
+        let stride = u32::from_le_bytes(table[4..8].try_into().unwrap()) as usize;
+        assert_eq!(count, 3, "expected t<SLOT_RTAS> SRV, u0 UAV, and u127/space99 counter UAV");
+        assert!(stride >= 24, "unexpected PSV0 resource entry stride {stride}");
+        let has_nvapi = table[8..]
+            .chunks_exact(stride)
+            .take(count)
+            .any(|r| {
+                let kind = u32::from_le_bytes(r[0..4].try_into().unwrap());
+                let space = u32::from_le_bytes(r[4..8].try_into().unwrap());
+                let lo = u32::from_le_bytes(r[8..12].try_into().unwrap());
+                let hi = u32::from_le_bytes(r[12..16].try_into().unwrap());
+                let dxil_kind = u32::from_le_bytes(r[16..20].try_into().unwrap());
+                kind == 9
+                    && space == sites::NVAPI_SPACE
+                    && lo == sites::NVAPI_REGISTER
+                    && hi == sites::NVAPI_REGISTER
+                    && dxil_kind == 12
+            });
+        assert!(has_nvapi, "op98 probe must declare u127, space99 UAVStructuredWithCounter (kind=9, dxil_kind=12)");
+
+        // Lazy handle invariant: a compute shader that never calls `nvapi_handles()` must emit zero `space99` bindings.
+        let mut plain = Shader::new(false);
+        plain.threads = Some([1, 1, 1]);
+        plain.m.terminate(plain.entry, Term::Ret);
+        let plain_blob = plain.finish();
+        let plain_c = crate::Container::parse(&plain_blob).expect("parse plain DXBC");
+        if let Some(plain_psv) = plain_c.part(crate::FourCC::PSV0) {
+            let hdr = u32::from_le_bytes(plain_psv.data[..4].try_into().unwrap()) as usize;
+            let tbl = &plain_psv.data[4 + hdr..];
+            if tbl.len() >= 4 {
+                let cnt = u32::from_le_bytes(tbl[..4].try_into().unwrap()) as usize;
+                if cnt > 0 {
+                    let strd = u32::from_le_bytes(tbl[4..8].try_into().unwrap()) as usize;
+                    assert!(strd >= 24, "unexpected PSV0 resource entry stride {strd}");
+                    assert!(tbl[8..].chunks_exact(strd).take(cnt).all(|r| {
+                        u32::from_le_bytes(r[4..8].try_into().unwrap()) != sites::NVAPI_SPACE
+                    }));
+                }
+            }
+        }
+
+        // Validate container with Microsoft dxil.dll when present on Windows.
+        if let Some(val_path) = Validator::default_path() {
+            let mut validator = Validator::load(Some(&val_path)).expect("load dxil.dll");
+            validator
+                .validate(&mut blob)
+                .expect("op98 probe DXIL must pass dxil.dll validation");
+        }
     }
 }
