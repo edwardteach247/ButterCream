@@ -1794,13 +1794,18 @@ mod tests {
         assert_eq!(s2, Some(2));
         assert_eq!(c2, Some((10, 0xAAAA, true)));
 
-        // Overdue fires once per slot.
+        // Overdue fires once per slot (slot 0 at 2100; slots 1 & 2 at 3000; none at 4000).
         assert_eq!(t.take_overdue(2_099, 2_000)[0].0, 0);
         let hits = t.take_overdue(2_100, 2_000);
         assert_eq!(hits[0], (0x2000_0000, 10, 0xAAAA, 2_000));
         assert_eq!(hits[1].0, 0);
-        assert_eq!(t.take_overdue(3_000, 2_000)[0].0, 0);
-        assert_eq!(t.overdue.load(Relaxed), 1);
+        let hits2 = t.take_overdue(3_000, 2_000);
+        assert_eq!(hits2[0].0, 0);
+        assert_eq!(hits2[1], (0x2000_0000, 20, 0xBBBB, 2_890));
+        assert_eq!(hits2[2], (0x2000_0000, 10, 0xAAAA, 2_880));
+        assert_eq!(t.overdue.load(Relaxed), 3);
+        assert_eq!(t.take_overdue(4_000, 2_000)[0].0, 0);
+        assert_eq!(t.overdue.load(Relaxed), 3);
 
         // Release frees slots cleanly for reuse.
         t.leave(0);
