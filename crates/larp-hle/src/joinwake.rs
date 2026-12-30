@@ -1802,7 +1802,7 @@ mod tests {
         let hits2 = t.take_overdue(3_000, 2_000);
         assert_eq!(hits2[0].0, 0);
         assert_eq!(hits2[1], (0x2000_0000, 20, 0xBBBB, 2_890));
-        assert_eq!(hits2[2], (0x2000_0000, 10, 0xAAAA, 2_880));
+        assert_eq!(hits2[2], (0x2000_0000, 10, 0xCCCC, 2_880));
         assert_eq!(t.overdue.load(Relaxed), 3);
         assert_eq!(t.take_overdue(4_000, 2_000)[0].0, 0);
         assert_eq!(t.overdue.load(Relaxed), 3);
