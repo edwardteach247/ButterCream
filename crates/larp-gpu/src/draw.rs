@@ -13387,10 +13387,50 @@ impl State {
             }
         }
         if matches == 0 {
-            once!(
-                tables = tables.len(),
-                "exposure measure 3fe821a8916a4564: 0 raw 16 B UAVs found in descriptor tables; failing closed (BNT-121)"
-            );
+            static LOGGED_NONE: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED_NONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let mut diag = String::new();
+                for table_plan in tables {
+                    if let Some(&Root::Table(table)) = roots.get(usize::from(table_plan.slot)) {
+                        for u in &table_plan.used {
+                            if u.kind == ResourceType::Uav {
+                                let entry = u.table_offset_dwords / 8;
+                                let desc = match crate::descriptor::view(table + u64::from(entry) * 32) {
+                                    Some(v @ View::Unordered(_, _, Some(d))) => format!(
+                                        "Uav(e={entry},fmt={},dim={},st={},fl={},rng={:?})",
+                                        crate::resource::pc_format(d[0]),
+                                        d[1],
+                                        d[5],
+                                        d[8],
+                                        crate::descriptor::host::buffer_range(&v)
+                                    ),
+                                    Some(v @ View::Placed(true, r, d)) => format!(
+                                        "PlacedUav(e={entry},r0={},fmt={},dim={},st={},fl={},rng={:?})",
+                                        r[0],
+                                        crate::resource::pc_format(d[0]),
+                                        d[1],
+                                        d[5],
+                                        d[8],
+                                        crate::descriptor::host::buffer_range(&v)
+                                    ),
+                                    Some(other) => format!("Other(e={entry},disc={:?})", std::mem::discriminant(&other)),
+                                    None => format!("None(e={entry})"),
+                                };
+                                if !diag.is_empty() {
+                                    diag.push_str("; ");
+                                }
+                                diag.push_str(&desc);
+                            }
+                        }
+                    }
+                }
+                tracing::info!(
+                    tables = tables.len(),
+                    uav_diag = %diag,
+                    "exposure measure 3fe821a8916a4564: 0 raw 16 B UAVs found in descriptor tables; failing closed (BNT-121)"
+                );
+            }
             return None;
         }
         found
