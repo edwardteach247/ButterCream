@@ -3,8 +3,7 @@
 //! Bridges `larp_d3d12_exec::SegmentPool` and 64-byte cache-line-aligned
 //! [`PassSummary`] headers into `Host::submit`, `finish_parallel_preludes`, and
 //! `Host::bury`:
-//! - Default-ON with 1-release burn-in kill-switch `LARP_DIRECT_SEG_RECORDER=0`
-//!   (reusing `larp_d3d12_exec::cadence::parse_default_on`).
+//! - Baked ON (`LARP_DIRECT_SEG_RECORDER` burn-in switch retired in NS3-4.4).
 //! - Uses pooled `(ID3D12CommandAllocator, ID3D12GraphicsCommandList7)` segments
 //!   with cached `CommandList2/4/6/7/10` interfaces (`W20C-4`: 0 per-draw `QI`).
 //! - Reports real physical D3D12 `Close()` counts (`real_physical_closes` =
@@ -17,10 +16,9 @@
 
 use std::cell::RefCell;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use larp_d3d12_exec::cadence::parse_default_on;
 use larp_d3d12_exec::{
     BatchSplitReason, DEFAULT_MAX_IDLE_SEGMENTS_PER_KIND, DEFAULT_MAX_LOGICAL_PER_SEGMENT,
     PooledSegment, SegmentBoundaryInput, SegmentPlanState, SegmentPool, SegmentQueueKind,
@@ -36,9 +34,6 @@ const LOG_INTERVAL_MS: u64 = 5_000;
 pub(crate) const MAX_CONT_LOGICAL: u32 = 24;
 /// Blackwell TDR safety budget for draws accumulated in one physical continuation.
 pub(crate) const MAX_CONT_DRAWS: u32 = 4096;
-
-/// Kill-switch cache: `0` = uninitialized, `1` = disabled (`=0`), `2` = enabled (default).
-static DIRECT_SEG_CACHE: AtomicU8 = AtomicU8::new(0);
 
 // Stage 0 lock-free telemetry counters.
 static STATS_REAL_TITLE_CLOSES: AtomicU64 = AtomicU64::new(0);
@@ -349,27 +344,10 @@ pub(crate) struct DirectRecorderStats {
     pub(crate) cont_breaks: [u64; ContBreakReason::COUNT],
 }
 
-/// Default-ON burn-in kill-switch `LARP_DIRECT_SEG_RECORDER=0|1` (default `1`).
+/// Baked-in ON (`NS3-4.4` retired `LARP_DIRECT_SEG_RECORDER` burn-in switch).
 #[inline(always)]
-pub(crate) fn enabled() -> bool {
-    match DIRECT_SEG_CACHE.load(Ordering::Relaxed) {
-        2 => true,
-        1 => false,
-        _ => init_enabled(),
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn init_enabled() -> bool {
-    let raw = std::env::var("LARP_DIRECT_SEG_RECORDER").ok();
-    let on = parse_default_on(raw.as_deref());
-    DIRECT_SEG_CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-    tracing::info!(
-        on,
-        "direct_recorder: DirectSegmentedRecorder & SegmentPool (LARP_DIRECT_SEG_RECORDER, default 1)"
-    );
-    on
+pub(crate) const fn enabled() -> bool {
+    true
 }
 
 /// Explicit mapping from `crate::allocators::{DIRECT, COPY, COMPUTE}` to
@@ -452,13 +430,9 @@ pub(crate) fn record_cont_break(reason: ContBreakReason) {
 }
 
 /// Reclaims all retired pooled D3D12 segments completed by `finished`
-/// (`Host::bury(finished)`). Zero-overhead when `LARP_DIRECT_SEG_RECORDER=0`
-/// and no segments have ever been retired.
+/// (`Host::bury(finished)`).
 #[inline(always)]
 pub(crate) fn on_fence_land(finished: u64) -> usize {
-    if DIRECT_SEG_CACHE.load(Ordering::Relaxed) != 2 {
-        return 0;
-    }
     let Ok(mut pool) = SEGMENT_POOL.try_lock() else {
         return 0;
     };

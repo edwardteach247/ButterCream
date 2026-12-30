@@ -1,4 +1,4 @@
-//! `V6-E1` Lock-Free `SubmittedFences` + SPSC Submit Ring (`LARP_SPSC_SUBMIT=0|1`).
+//! `V6-E1` Lock-Free `SubmittedFences` + SPSC Submit Ring (baked ON; `LARP_SPSC_SUBMIT` retired in NS3-4.4).
 
 use std::cell::{RefCell, UnsafeCell};
 use std::mem::MaybeUninit;
@@ -7,44 +7,17 @@ use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
 // ---------------------------------------------------------------------------
-// `V6-E1` Lock-Free `SubmittedFences` + SPSC Submit Ring (`LARP_SPSC_SUBMIT=0|1`)
+// `V6-E1` Lock-Free `SubmittedFences` + SPSC Submit Ring (baked ON)
 // ---------------------------------------------------------------------------
 
-static SPSC_SUBMIT_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-fn parse_spsc_submit_flag(raw: Option<&str>) -> bool {
-    !matches!(
-        raw.map(str::trim),
-        Some(v)
-            if v == "0"
-                || v.eq_ignore_ascii_case("false")
-                || v.eq_ignore_ascii_case("off")
-                || v.eq_ignore_ascii_case("no")
-    )
-}
-
-/// Feature gate `LARP_SPSC_SUBMIT=0|1` (default `1` after V6 `infgpu` A/B).
+/// Baked-in ON (`NS3-4.4` retired `LARP_SPSC_SUBMIT` burn-in switch).
 /// Enables lock-free [`SubmittedFences`] publication/reads on `Host`.
 /// Note: `Host::lock_submitted()` intentionally retains `Mutex` mutual exclusion
 /// while `Host::submit`, `execute_present_copy`, and `send_frame` remain
 /// multi-producer callers over `QUEUE_RINGS` (which is already SPSC).
 #[inline(always)]
-pub(crate) fn spsc_submit_enabled() -> bool {
-    match SPSC_SUBMIT_CACHE.load(Relaxed) {
-        2 => true,
-        1 => false,
-        _ => init_spsc_submit_enabled(),
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn init_spsc_submit_enabled() -> bool {
-    let raw = std::env::var("LARP_SPSC_SUBMIT").ok();
-    let on = parse_spsc_submit_flag(raw.as_deref());
-    SPSC_SUBMIT_CACHE.store(if on { 2 } else { 1 }, Relaxed);
-    tracing::info!(on, "sendprep: lock-free SubmittedFences (LARP_SPSC_SUBMIT)");
-    on
+pub(crate) const fn spsc_submit_enabled() -> bool {
+    true
 }
 
 #[repr(align(64))]
@@ -72,8 +45,7 @@ pub(crate) struct SubmitEntry {
     pub(crate) fence: u64,
 }
 
-/// Lock-free cache-line-padded mirror of the `[u64; 2]` submitted fence array
-/// on `Host` (enabled via `LARP_SPSC_SUBMIT=1`, default OFF).
+/// Lock-free cache-line-padded mirror of the `[u64; 2]` submitted fence array on `Host`.
 pub(crate) struct SubmittedFences {
     queues: [CachePadded<AtomicU64>; SUBMIT_QUEUE_COUNT],
 }
@@ -472,7 +444,7 @@ pub(crate) fn spsc_drain_submits(out: &mut Vec<SubmitEntry>, max_per_ring: usize
     total
 }
 
-/// Periodic 5-second telemetry for `LARP_SPSC_SUBMIT`.
+/// Periodic 5-second telemetry for `SubmittedFences` / SPSC submit ring.
 pub(crate) fn maybe_log_spsc_stats() {
     let spsc_on = spsc_submit_enabled();
     if !spsc_on {
@@ -594,20 +566,6 @@ mod tests {
         let (mut zp, mut zc) = SpscSubmitRing::<()>::new(DEFAULT_SUBMIT_RING_CAP).split();
         assert_eq!(zp.try_push(()), Ok(()));
         assert_eq!(zc.try_pop(), Some(()));
-    }
-
-    #[test]
-    fn parse_spsc_submit_flag_defaults_off() {
-        assert!(parse_spsc_submit_flag(None));
-        assert!(parse_spsc_submit_flag(Some("")));
-        assert!(!parse_spsc_submit_flag(Some("0")));
-        assert!(!parse_spsc_submit_flag(Some("off")));
-        assert!(!parse_spsc_submit_flag(Some("false")));
-        assert!(!parse_spsc_submit_flag(Some("NO")));
-        assert!(parse_spsc_submit_flag(Some("1")));
-        assert!(parse_spsc_submit_flag(Some(" true ")));
-        assert!(parse_spsc_submit_flag(Some("ON")));
-        assert!(parse_spsc_submit_flag(Some("yes")));
     }
 
     #[test]

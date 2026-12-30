@@ -979,7 +979,7 @@ fn install_give_back_guard(blake3_hex: &str, base: usize) {
 // V7-E6 Pillar 2: Retail 1.0.2.1 10->15 recorder cap lift via coordinated
 // pre-`subrender` `move_data` relocation of ALL 8 static 12-slot `.data` BSS
 // arrays (345 verified RIP-relative xrefs) + `title+0x247116E` `0x0FFF -> 0xFFFF`
-// patch (`LARP_RECORDER_CAP_LIFT=0|1|force`, default `0`, strictly fail-closed).
+// patch (`LARP_RECORDER_CAP_LIFT=auto|0|1|force`, default `auto` on >=24 CPUs, strictly fail-closed).
 //
 // Exhaustive static scan of `game_scarlett_master.exe` (default PE image base,
 // `.text` `0x1000..0x5f40966`, `.data` `0x67e2000..0xabce398`) proved:
@@ -2059,18 +2059,12 @@ mod tests {
     }
 
     #[test]
-    fn arena4_lazy_kill_switch_and_disable_shared_pools_bypass() {
-        assert!(should_enable_arena4_lazy(None, ""));
-        assert!(should_enable_arena4_lazy(Some(""), ""));
-        assert!(should_enable_arena4_lazy(Some("1"), ""));
-        assert!(should_enable_arena4_lazy(Some("on"), "-fullscreen"));
-        assert!(!should_enable_arena4_lazy(Some("0"), ""));
-        assert!(!should_enable_arena4_lazy(Some("off"), ""));
-        assert!(!should_enable_arena4_lazy(Some("FALSE"), ""));
-        assert!(!should_enable_arena4_lazy(Some("no"), ""));
-        assert!(!should_enable_arena4_lazy(None, "+disableSharedPools"));
-        assert!(!should_enable_arena4_lazy(Some("1"), "game.exe +disablesharedpools -x"));
-        assert!(!should_enable_arena4_lazy(Some("true"), "-foo +DISABLESHAREDPOOLS=1"));
+    fn arena4_lazy_disable_shared_pools_bypass() {
+        assert!(should_enable_arena4_lazy(""));
+        assert!(should_enable_arena4_lazy("-fullscreen"));
+        assert!(!should_enable_arena4_lazy("+disableSharedPools"));
+        assert!(!should_enable_arena4_lazy("game.exe +disablesharedpools -x"));
+        assert!(!should_enable_arena4_lazy("-foo +DISABLESHAREDPOOLS=1"));
     }
 
     #[test]
@@ -2177,9 +2171,9 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// NS3-7.3 WL3-M2: Arena 4 lazy 64 KiB VEH demand-commit (`LARP_LAZY_ARENA4`,
-// default ON; `=0|off|false|no` reverts to eager commit) + optional Stage-0
-// canary (`LARP_ARENA4_CANARY=1`, default OFF).
+// NS3-7.3 WL3-M2: Arena 4 lazy 64 KiB VEH demand-commit (baked ON;
+// `LARP_LAZY_ARENA4` retired in NS3-4.4) + optional Stage-0 canary
+// (`LARP_ARENA4_CANARY=1`, default OFF).
 //
 // Reads verified `Arena4Range0` / `Arena4Range1` entries exclusively from
 // `TitleDb::retail_1_0_2_1()` (zero raw hex RVAs in `poolfix.rs`).
@@ -2187,7 +2181,6 @@ mod tests {
 // VEH handler is 100% lock-free (zero mutexes, zero heap allocations).
 // ---------------------------------------------------------------------------
 
-const ARENA4_LAZY_ENV: &str = "LARP_LAZY_ARENA4";
 const ARENA4_CANARY_ENV: &str = "LARP_ARENA4_CANARY";
 const ARENA4_PAGE_SIZE: usize = 4096;
 const ARENA4_LAZY_CHUNK_SIZE: usize = 64 * 1024;
@@ -2252,18 +2245,12 @@ static ARENA4_LAZY_FIRST_OFFSET: AtomicU64 = AtomicU64::new(u64::MAX);
 #[cfg(test)]
 static ARENA4_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-fn parse_disabled(raw: Option<&str>) -> bool {
-    raw.is_some_and(|s| {
-        matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-    })
-}
-
 fn cmdline_has_disable_shared_pools(cmdline: &str) -> bool {
     cmdline.to_ascii_lowercase().contains("+disablesharedpools")
 }
 
-fn should_enable_arena4_lazy(env_val: Option<&str>, cmdline: &str) -> bool {
-    !parse_disabled(env_val) && !cmdline_has_disable_shared_pools(cmdline)
+fn should_enable_arena4_lazy(cmdline: &str) -> bool {
+    !cmdline_has_disable_shared_pools(cmdline)
 }
 
 fn should_enable_arena4_canary(env_val: Option<&str>, cmdline: &str) -> bool {
@@ -2767,52 +2754,19 @@ fn on_xmem_arena4_lazy_reserve(
     }
 }
 
-#[cfg(windows)]
-fn on_xmem_arena4_commit(region_base: usize, region_len: usize) -> bool {
-    // Never call `VirtualProtect(PAGE_NOACCESS)` on uncommitted lazy pages.
-    if ARENA4_LAZY_ENABLED.load(Ordering::Acquire) {
-        return false;
-    }
-    let len0 = ARENA4_EXPECTED_LEN0.load(Ordering::Acquire);
-    let len1 = ARENA4_EXPECTED_LEN1.load(Ordering::Acquire);
-    if !ARENA4_ENABLED.load(Ordering::Acquire)
-        || !arena4_commit_len_matches(region_len, len0, len1)
-        || ARENA4_CANARY_BASE.load(Ordering::Acquire) != 0
-    {
-        return false;
-    }
-    let armed = arm_arena4_canary_region(region_base, region_len);
-    if armed {
-        tracing::info!(
-            base = format_args!("{region_base:#x}"),
-            len_mib = region_len >> 20,
-            "poolfix: WL3-M2 armed Arena 4 PAGE_NOACCESS canary via xmem commit hook"
-        );
-    }
-    armed
-}
-
 fn install_arena4_canary(blake3_hex: &str, base: usize) {
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
         return;
     }
-    let raw_lazy = std::env::var(ARENA4_LAZY_ENV).ok();
     let raw_canary = std::env::var(ARENA4_CANARY_ENV).ok();
     let cmdline = process_cmdline();
-    if cmdline_has_disable_shared_pools(&cmdline) {
-        if raw_lazy.is_some() || raw_canary.is_some() {
+    if !should_enable_arena4_lazy(&cmdline) {
+        if raw_canary.is_some() {
             tracing::info!("poolfix: WL3-M2 arena4 lazy/canary skipped (+disableSharedPools active)");
         }
         return;
     }
-    let lazy_on = should_enable_arena4_lazy(raw_lazy.as_deref(), &cmdline);
     let canary_on = should_enable_arena4_canary(raw_canary.as_deref(), &cmdline);
-    if !lazy_on && !canary_on {
-        if raw_lazy.is_some() {
-            tracing::info!("poolfix: WL3-M2 arena4_lazy disabled ({ARENA4_LAZY_ENV}=0/off); using eager commit");
-        }
-        return;
-    }
     let db = TitleDb::retail_1_0_2_1();
     let (Some(e0), Some(e1)) = (db.get(SymbolId::Arena4Range0), db.get(SymbolId::Arena4Range1)) else {
         tracing::warn!("poolfix: WL3-M2 arena4 titledb entries unavailable");
@@ -2838,44 +2792,28 @@ fn install_arena4_canary(blake3_hex: &str, base: usize) {
     }
     ARENA4_EXPECTED_LEN0.store(lo0 as usize, Ordering::Release);
     ARENA4_EXPECTED_LEN1.store(lo1 as usize, Ordering::Release);
-    if lazy_on {
-        ARENA4_LAZY_ENABLED.store(true, Ordering::Release);
-        #[cfg(windows)]
-        larp_hle::modules::xmem::register_arena4_lazy_hooks(
-            arena4_lazy_should_reserve,
-            on_xmem_arena4_lazy_reserve,
-        );
-        if canary_on {
-            // Telemetry flag only: skip registering `ARENA4_CANARY_HOOK` so lazy
-            // uncommitted pages are never passed to `VirtualProtect(PAGE_NOACCESS)`.
-            ARENA4_ENABLED.store(true, Ordering::Release);
-        }
-        tracing::info!(
-            armed = true,
-            canary_also_requested = canary_on,
-            range0_lo = format_args!("{lo0:#x}"),
-            range0_hi = format_args!("{hi0:#x}"),
-            range1_lo = format_args!("{lo1:#x}"),
-            range1_hi = format_args!("{hi1:#x}"),
-            expected_len0_mib = lo0 >> 20,
-            expected_len1_mib = lo1 >> 20,
-            chunk_kib = ARENA4_LAZY_CHUNK_SIZE >> 10,
-            "poolfix: NS3-7.3 WL3-M2 arena4_lazy: armed=true (LARP_LAZY_ARENA4 default ON; 64 KiB VEH demand-commit)"
-        );
-        return;
-    }
-    ARENA4_ENABLED.store(true, Ordering::Release);
+    ARENA4_LAZY_ENABLED.store(true, Ordering::Release);
     #[cfg(windows)]
-    larp_hle::modules::xmem::register_arena4_canary_hook(on_xmem_arena4_commit);
+    larp_hle::modules::xmem::register_arena4_lazy_hooks(
+        arena4_lazy_should_reserve,
+        on_xmem_arena4_lazy_reserve,
+    );
+    if canary_on {
+        // Telemetry flag only: skip registering `ARENA4_CANARY_HOOK` so lazy
+        // uncommitted pages are never passed to `VirtualProtect(PAGE_NOACCESS)`.
+        ARENA4_ENABLED.store(true, Ordering::Release);
+    }
     tracing::info!(
+        armed = true,
+        canary_also_requested = canary_on,
         range0_lo = format_args!("{lo0:#x}"),
         range0_hi = format_args!("{hi0:#x}"),
         range1_lo = format_args!("{lo1:#x}"),
         range1_hi = format_args!("{hi1:#x}"),
         expected_len0_mib = lo0 >> 20,
         expected_len1_mib = lo1 >> 20,
-        veh_ready = ARENA4_ENABLED.load(Ordering::Acquire),
-        "poolfix: NS3-7.3 WL3-M2 arena4 lock-free VEH canary ready (LARP_ARENA4_CANARY=1; xmem commit hook registered)"
+        chunk_kib = ARENA4_LAZY_CHUNK_SIZE >> 10,
+        "poolfix: NS3-7.3 WL3-M2 arena4_lazy: armed=true (baked ON; 64 KiB VEH demand-commit)"
     );
 }
 

@@ -669,7 +669,7 @@ pub fn run(
     larp_loader::entry_type::install(&hash, image.base());
     // NS3-1.5 (`W23A-9(d)` clean-room): 128-task recording ring wait cap symbol verification.
     let _ = crate::record_queue::install(&hash, image.base());
-    // FN2-P0.3: f64 far-frustum cull corners (`title+0xa1c6c9..0xa1c914` -> `0x55ca220`; `LARP_CULL_AREA_FIX=0` disables).
+    // FN2-P0.3: f64 far-frustum cull corners (`title+0xa1c6c9..0xa1c914` -> `0x55ca220`; baked ON).
     // SAFETY: mapped image; no title thread runs yet; verifies prologue and all 8 call sites.
     unsafe { cull_area::install(&hash, image.base(), image.info().size_of_image as usize) };
     // Check untouched MADE bytes before subrender::recording_threads patches rank bounds,
@@ -860,24 +860,12 @@ pub fn run(
         matches!(console, Console::SeriesS),
         host_total_ram_gib(),
     );
-    // `view_guard` (`LARP_VIEW_PROBE_BOUND=1`, default ON) patches the full SwissTable
-    // probe loop at `+0x50EB7FB..+0x50EB9D8` (bounding even full-tombstone/zero-group tables),
-    // which overlaps `tintfix`'s 7-byte jump at `+0x50EB9D1`. Only install `tintfix` when
-    // `LARP_VIEW_PROBE_BOUND` is explicitly disabled (`0`/`off`/`false`/`no`).
-    let view_probe_bound_on = !matches!(
-        std::env::var("LARP_VIEW_PROBE_BOUND")
-            .ok()
-            .map(|v| v.trim().to_ascii_lowercase())
-            .as_deref(),
-        Some("0" | "off" | "false" | "no")
+    // `view_guard` (baked ON; `LARP_VIEW_PROBE_BOUND` retired in NS3-4.4) patches the full
+    // SwissTable probe loop at `+0x50EB7FB..+0x50EB9D8` (bounding even full-tombstone/zero-group
+    // tables), which overlaps `tintfix`'s 7-byte jump at `+0x50EB9D1`.
+    tracing::info!(
+        "hook: LARP_TINT_FIX deferred to view_guard bounded SwissTable probe at title+0x50eb7fb"
     );
-    if !view_probe_bound_on {
-        crate::tintfix::install(&hash, image.base());
-    } else {
-        tracing::info!(
-            "hook: LARP_TINT_FIX deferred to LARP_VIEW_PROBE_BOUND=1 (bounded SwissTable probe at title+0x50eb7fb)"
-        );
-    }
     crate::effects::install(image.base(), image.info().size_of_image as usize);
     // Zero-shader-recompile runtime toggles for vignette/film grain/lens flares (defaults ON).
     // SAFETY: mapped title image; no title thread runs yet.
@@ -1129,7 +1117,7 @@ pub fn run(
                     larp_recomp::render::recomp_bind_cmp_descriptor_tables as *const () as usize,
                 );
             }
-            // Opt-in BLAKE3-verified pre-render record prefetch (`LARP_RECOMP_TUPDATE_OPT=1`).
+            // BLAKE3-verified pre-render record prefetch (baked ON; `LARP_RECOMP_TUPDATE_OPT` retired in NS3-4.4).
             larp_recomp::tupdate::install(
                 image.base(),
                 image.info().size_of_image as usize,

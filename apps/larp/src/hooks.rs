@@ -37,16 +37,6 @@ unsafe extern "system" {
     fn WakeByAddressSingle(address: *const std::ffi::c_void);
 }
 
-fn job_futex_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_JOB_FUTEX").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
-}
-
 /// Replaces `GAME+0x4da4240` (`SysDependency::WakeWorkers(pool, count)`) with
 /// `WakeByAddressSingle` on `[slot + 0x10]` using Dekker-fenced exact wake.
 extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
@@ -173,7 +163,7 @@ unsafe extern "C" fn sysdep_worker_wait_dynamic(slot: usize) {
 
 /// Replaces `0x221c3b9: mov rcx, [rsi+0x18]; call 0x1784d0` (`WaitForSingleObject`)
 /// in `SysDependency` worker sleep with phase-aware spin + linked-pool recheck + `WaitOnAddress`.
-/// Only installed by [`install_sysdep_futex`] when `job_futex_enabled()` is `true`.
+/// Only installed by [`install_sysdep_futex`].
 extern "system" fn sysdep_worker_wait(slot: usize) {
     // SAFETY: `slot` is a 64-byte-aligned `SysDependency` worker slot with `pool` at
     // `+0x08` and `awake` at `+0x10` (same cache line).
@@ -243,10 +233,10 @@ pub fn install_job_wake(blake3_hex: &str, base: usize) {
 }
 
 /// Installs the `SysDependency` `WaitOnAddress` futex + Dekker exact wake + linked-pool
-/// recheck on retail build 1.0.2.1 (`LARP_JOB_FUTEX=0` disables).
+/// recheck on retail build 1.0.2.1 (baked ON; `LARP_JOB_FUTEX` retired in NS3-4.4).
 /// Must be called AFTER `joinwake::install` (which verifies `0x4da4240` bytes first).
 pub fn install_sysdep_futex(blake3_hex: &str, base: usize) {
-    if larp_game::hooks::hooks(blake3_hex).is_none() || !job_futex_enabled() {
+    if larp_game::hooks::hooks(blake3_hex).is_none() {
         return;
     }
     SYSDEP_LINKED_RECHECK.store(crate::thread_policy::linked_recheck_enabled(), Ordering::Relaxed);

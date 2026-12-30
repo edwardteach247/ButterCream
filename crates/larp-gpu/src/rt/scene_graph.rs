@@ -1,5 +1,5 @@
 //! `V5-D1` — Retained-Mode Structure-of-Arrays (SoA) RT Scene Graph & Incremental
-//! Instance Emitter (`LARP_RT_SCENE_GRAPH=0` disables; default ON).
+//! Instance Emitter (baked ON; `LARP_RT_SCENE_GRAPH` retired in NS3-4.4).
 //!
 //! Replaces redundant per-frame GPU `INSTANCES` compute dispatches (and their
 //! transient VRAM UAV buffers, `COMPUTE_SHADING -> BUILD_RTAS` barriers, and
@@ -64,23 +64,10 @@ const GUEST_SNAP_POOL_MAX: usize = 4;
 /// Cap recycled snapshot capacity so one unusually huge frame never pins RAM forever.
 const GUEST_SNAP_MAX_RETAINED_ENTRIES: usize = 32_768;
 
-/// Parses `LARP_RT_SCENE_GRAPH` (default ON; `0|off|false|no` disables).
-#[inline]
-pub(crate) fn parse_enabled(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    })
-}
-
-/// Whether `V5-D1` retained-mode SoA RT scene graph is enabled (default ON;
-/// `LARP_RT_SCENE_GRAPH=0` disables).
-#[inline]
-pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_enabled(std::env::var("LARP_RT_SCENE_GRAPH").ok().as_deref()))
+/// Baked-in ON (`NS3-4.4` retired `LARP_RT_SCENE_GRAPH` burn-in switch).
+#[inline(always)]
+pub(crate) const fn enabled() -> bool {
+    true
 }
 
 /// Monotonic non-zero ID stamped onto each newly written `copy_offsets` slab slice
@@ -2717,41 +2704,12 @@ pub(super) fn emit_tlas_instances(
 
 // ---------------------------------------------------------------------------
 // V6-E4: Upstream Retained SoA Scene Database + Dual Scalar/AVX2/GPU Culler
-// (`LARP_RT_RETAINED_SOA=0|1`, default ON; `0|off|false|no` disables).
-//
-// Keeps the existing downstream `SceneGraph` / `emit_tlas_instances` path above
-// 100% intact when `LARP_RT_RETAINED_SOA=0` (single relaxed atomic load).
+// (baked ON; `LARP_RT_RETAINED_SOA` retired in NS3-4.4).
 
-/// Cached tri-state flag for `LARP_RT_RETAINED_SOA`: `0` = uninit, `1` = off, `2` = on.
-static RETAINED_SOA_MODE: AtomicU8 = AtomicU8::new(0);
-
-/// Parses `LARP_RT_RETAINED_SOA` (default ON; `0|off|false|no` disables).
-#[inline]
-pub(crate) fn parse_retained_soa_enabled(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    })
-}
-
-#[cold]
-fn init_retained_soa_enabled() -> bool {
-    let on = parse_retained_soa_enabled(std::env::var("LARP_RT_RETAINED_SOA").ok().as_deref());
-    RETAINED_SOA_MODE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-    on
-}
-
-/// Whether `V6-E4` upstream retained SoA scene + culler is enabled (default ON;
-/// `LARP_RT_RETAINED_SOA=0` disables for A/B). Single relaxed atomic load after init.
-#[inline]
-pub(crate) fn retained_soa_enabled() -> bool {
-    match RETAINED_SOA_MODE.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => init_retained_soa_enabled(),
-    }
+/// Baked-in ON (`NS3-4.4` retired `LARP_RT_RETAINED_SOA` burn-in switch).
+#[inline(always)]
+pub(crate) const fn retained_soa_enabled() -> bool {
+    true
 }
 
 /// Root-signature constant count for [`CullerConstants`] layout assertions.
@@ -2775,11 +2733,10 @@ pub(crate) const CULL_FLAG_SKIP_ZERO_MASK: u32 = 1 << 5;
 pub(crate) const CULL_FLAG_PRESERVE_ORDER: u32 = 1 << 6;
 
 // ---------------------------------------------------------------------------
-// V6-E4 / V7-E4: Default-ON Retained SoA (`LARP_P78_RETAINED_SOA`) and
-// Sampled Serial-vs-SoA Parity Verification (`LARP_RT_SOA_VERIFY=0|1`).
+// V6-E4 / V7-E4: Baked-ON Retained SoA (`LARP_P78_RETAINED_SOA` retired in NS3-4.4)
+// and Sampled Serial-vs-SoA Parity Verification (`LARP_RT_SOA_VERIFY=0|1`).
 // (`LARP_RT_UPSTREAM_SOA` and `LARP_RT_GPU_CULL` retired in `NS3-4.4`.)
 
-static P78_RETAINED_SOA_MODE: AtomicU8 = AtomicU8::new(0);
 static SOA_VERIFY_MODE: AtomicU8 = AtomicU8::new(0);
 static P78_DELTA_VERIFY_MODE: AtomicU8 = AtomicU8::new(0);
 static UPSTREAM_SNAPSHOT_TAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2794,37 +2751,10 @@ pub(crate) fn parse_opt_in_flag(raw: Option<&str>) -> bool {
     })
 }
 
-/// Parses `LARP_P78_RETAINED_SOA` (default ON `1`; `0|off|false|no` kills back to legacy path).
-#[inline]
-pub(crate) fn parse_p78_retained_soa_enabled(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    })
-}
-
-#[cold]
-fn init_p78_retained_soa_enabled() -> bool {
-    let on = parse_p78_retained_soa_enabled(std::env::var("LARP_P78_RETAINED_SOA").ok().as_deref());
-    P78_RETAINED_SOA_MODE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-    if on {
-        tracing::info!("rt::scene_graph: LARP_P78_RETAINED_SOA=1 active by default (per-tlas_dest retained SoA; =0 disables)");
-    } else {
-        tracing::info!("rt::scene_graph: LARP_P78_RETAINED_SOA=0 disabled via kill-switch");
-    }
-    on
-}
-
-/// Whether `V7-E4` upstream retained SoA `phase 78` scene registry is enabled (`LARP_P78_RETAINED_SOA`, default ON `1`; `=0` disables).
-#[inline]
-pub(crate) fn p78_retained_soa_enabled() -> bool {
-    match P78_RETAINED_SOA_MODE.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => init_p78_retained_soa_enabled(),
-    }
+/// Baked-in ON (`NS3-4.4` retired `LARP_P78_RETAINED_SOA` burn-in switch).
+#[inline(always)]
+pub(crate) const fn p78_retained_soa_enabled() -> bool {
+    true
 }
 
 #[cold]
@@ -8105,11 +8035,8 @@ pub(super) fn p78_retained_soa_sync_and_verify(tlas_dest: u64, guest: &[AlignedD
     });
 }
 
-/// Formats live `LARP_P78_RETAINED_SOA` telemetry for `rt::second()`.
+/// Formats live `p78` retained SoA telemetry for `rt::second()`.
 pub(super) fn p78_soa_telemetry() -> Option<String> {
-    if !p78_retained_soa_enabled() {
-        return None;
-    }
     let st = P78_SOA_STATIC_COUNT.load(Ordering::Relaxed).max(0) as u64;
     let dy = P78_SOA_DYNAMIC_COUNT.load(Ordering::Relaxed).max(0) as u64;
     let prom = P78_SOA_PROMOTIONS.load(Ordering::Relaxed);
@@ -8398,18 +8325,6 @@ mod tests {
         }
         assert_eq!(graph.copy_offsets(), exp_copies.as_slice(), "copy_offsets mismatch");
         stats
-    }
-
-    #[test]
-    fn env_kill_switch_defaults_on_and_respects_disable() {
-        assert!(parse_enabled(None));
-        assert!(parse_enabled(Some("1")));
-        assert!(parse_enabled(Some("on")));
-        assert!(parse_enabled(Some("true")));
-        assert!(!parse_enabled(Some("0")));
-        assert!(!parse_enabled(Some("off")));
-        assert!(!parse_enabled(Some("false")));
-        assert!(!parse_enabled(Some("NO")));
     }
 
     #[test]
@@ -8955,20 +8870,6 @@ mod tests {
     }
 
     #[test]
-    fn retained_soa_env_defaults_off_and_respects_enable() {
-        assert!(parse_retained_soa_enabled(None));
-        assert!(parse_retained_soa_enabled(Some("")));
-        assert!(!parse_retained_soa_enabled(Some("0")));
-        assert!(!parse_retained_soa_enabled(Some("off")));
-        assert!(!parse_retained_soa_enabled(Some("false")));
-        assert!(!parse_retained_soa_enabled(Some("no")));
-        assert!(parse_retained_soa_enabled(Some("1")));
-        assert!(parse_retained_soa_enabled(Some("on")));
-        assert!(parse_retained_soa_enabled(Some("true")));
-        assert!(parse_retained_soa_enabled(Some("YES")));
-    }
-
-    #[test]
     fn d3d12_instance_desc_layout_and_culler_constants_abi() {
         assert_eq!(std::mem::size_of::<RtInstanceDesc>(), 64);
         assert_eq!(std::mem::offset_of!(RtInstanceDesc, transform), 0);
@@ -9440,16 +9341,7 @@ mod tests {
     }
 
     #[test]
-    fn retained_soa_env_defaults_off_and_manager_preserves_order_and_deltas() {
-        assert!(parse_retained_soa_enabled(None));
-        assert!(!parse_retained_soa_enabled(Some("0")));
-        assert!(!parse_retained_soa_enabled(Some("off")));
-        assert!(!parse_retained_soa_enabled(Some("false")));
-        assert!(parse_retained_soa_enabled(Some("1")));
-        assert!(parse_retained_soa_enabled(Some("on")));
-        assert!(parse_retained_soa_enabled(Some("true")));
-        assert!(parse_retained_soa_enabled(Some("YES")));
-
+    fn retained_soa_manager_preserves_order_and_deltas() {
         let table = [
             0x1000_0000u64, 0xAAAA_0000, // BLAS 1
             0x2000_0000u64, 0xBBBB_0000, // BLAS 2
@@ -9782,18 +9674,6 @@ mod tests {
         assert_eq!(tlas.soa.max_y[0], 42.0);
         assert_eq!(tlas.soa.min_z[0], -7.25);
         assert_eq!(tlas.soa.max_z[0], -7.25);
-    }
-
-    #[test]
-    fn v7e4_p78_retained_soa_flag_defaults_on_with_kill_switch() {
-        assert!(parse_p78_retained_soa_enabled(None));
-        assert!(parse_p78_retained_soa_enabled(Some("1")));
-        assert!(parse_p78_retained_soa_enabled(Some("true")));
-        assert!(parse_p78_retained_soa_enabled(Some("ON")));
-        assert!(!parse_p78_retained_soa_enabled(Some("0")));
-        assert!(!parse_p78_retained_soa_enabled(Some("off")));
-        assert!(!parse_p78_retained_soa_enabled(Some("false")));
-        assert!(!parse_p78_retained_soa_enabled(Some("NO")));
     }
 
     #[test]

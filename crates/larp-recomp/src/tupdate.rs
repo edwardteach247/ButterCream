@@ -1,6 +1,6 @@
 //! The pre-render bucket (`0x4eea9a0`) still claims one index at a time.
 //! Prefetch a later record (`prefetcht0 [rax+0x40]`) once an in-range index
-//! is known, without adding a branch or a call (`LARP_RECOMP_TUPDATE_OPT=1`).
+//! is known, without adding a branch or a call (baked ON; `LARP_RECOMP_TUPDATE_OPT` retired in NS3-4.4).
 
 const BODY: usize = 0x04ee_a9a0;
 const BODY_LEN: usize = 205;
@@ -126,27 +126,15 @@ fn hex_digest(bytes: [u8; 32]) -> String {
     out
 }
 
-/// Stage 2 paired `A-B-A-B` ETW winner (`2026-12-22`, Med `20.64 -> 18.44 ms`, `-10.7%`).
-/// Default **ON** with `=0`/`off`/`false`/`no` burn-in kill-switch for bisecting.
-fn requested(raw: Option<&std::ffi::OsStr>) -> bool {
-    !raw.is_some_and(|v| {
-        matches!(
-            v.to_string_lossy().trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    })
-}
-
 /// Installs the pre-render hint independently of the `LARP_RECOMP` modules.
+/// Stage 2 paired `A-B-A-B` ETW winner (`2026-12-22`, Med `20.64 -> 18.44 ms`, `-10.7%`);
+/// baked ON (`LARP_RECOMP_TUPDATE_OPT` retired in NS3-4.4).
 ///
 /// # Safety
 /// The entire image at `base` and of length `size` must be readable, and no
 /// guest code may run until this function returns.
 #[cfg(windows)]
 pub unsafe fn install(base: usize, size: usize) {
-    if !requested(std::env::var_os("LARP_RECOMP_TUPDATE_OPT").as_deref()) {
-        return;
-    }
     if size < BODY + BODY_LEN {
         tracing::warn!("T_update pre-render hint: title image is too short");
         return;
@@ -188,7 +176,6 @@ pub unsafe fn install(base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsStr;
 
     #[test]
     fn blake3_single_chunk_matches_official_test_vectors() {
@@ -207,16 +194,6 @@ mod tests {
             hex_digest(blake3_single_chunk(&seq64)),
             "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98"
         );
-    }
-
-    #[test]
-    fn default_on_with_kill_switch() {
-        assert!(requested(None));
-        assert!(requested(Some(OsStr::new("1"))));
-        assert!(requested(Some(OsStr::new(""))));
-        for v in ["0", "off", "OFF", "false", "no"] {
-            assert!(!requested(Some(OsStr::new(v))));
-        }
     }
 
     #[cfg(windows)]

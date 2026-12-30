@@ -698,10 +698,9 @@ struct Config {
     poison: DiscardPoison,
     classify: bool,
     whitelist: bool,
-    dag_elide: bool,
 }
 
-static STATE: AtomicU8 = AtomicU8::new(0); // 0 = uninit, 1 = inactive, 2 = active
+static STATE: AtomicU8 = AtomicU8::new(0); // 0 = uninit, 2 = initialized (DAG elide baked ON)
 static CONFIG: OnceLock<Config> = OnceLock::new();
 
 fn parse_default_on_val(raw: Option<&str>) -> bool {
@@ -735,43 +734,34 @@ fn init_config() -> &'static Config {
         };
         let classify = env_on("LARP_DISCARD_CLASSIFY") || poison != DiscardPoison::None;
         let whitelist = parse_default_on_val(std::env::var("LARP_DISCARD_WHITELIST").ok().as_deref());
-        // FN2-MEM.5 Pt 2 (`V5-D3`): default ON with `LARP_DAG_OVERWRITE_ELIDE=0`
-        // burn-in kill-switch (`dag_proven=19`, `39.9` clears/f elided, `0.0`
-        // steady-state taints, `visual-guard` PASS).
-        let dag_elide = parse_default_on_val(std::env::var("LARP_DAG_OVERWRITE_ELIDE").ok().as_deref());
-        let is_active = classify || whitelist || dag_elide;
-        if is_active {
-            tracing::info!(
-                poison = ?poison,
-                classify,
-                whitelist,
-                dag_elide,
-                rows = built_in().len(),
-                "discard_zero: active (LARP_DISCARD_POISON / LARP_DISCARD_CLASSIFY / LARP_DISCARD_WHITELIST / LARP_DAG_OVERWRITE_ELIDE)"
-            );
-        }
-        STATE.store(if is_active { 2 } else { 1 }, Ordering::Release);
-        Config { poison, classify, whitelist, dag_elide }
+        // FN2-MEM.5 Pt 2 (`V5-D3`): DAG full-RT overwrite elision baked ON
+        // (`LARP_DAG_OVERWRITE_ELIDE` retired in NS3-4.4).
+        tracing::info!(
+            poison = ?poison,
+            classify,
+            whitelist,
+            rows = built_in().len(),
+            "discard_zero: active (LARP_DISCARD_POISON / LARP_DISCARD_CLASSIFY / LARP_DISCARD_WHITELIST; DAG overwrite elide baked ON)"
+        );
+        STATE.store(2, Ordering::Release);
+        Config { poison, classify, whitelist }
     })
 }
 
-/// Fast-path gate: `false` (1 relaxed load) when all four discard switches are off.
+/// Fast-path gate: always `true` (1 relaxed load after init) since DAG overwrite elision is baked ON.
 #[inline(always)]
 pub(crate) fn active() -> bool {
-    match STATE.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            let cfg = init_config();
-            cfg.classify || cfg.whitelist || cfg.dag_elide
-        }
+    if STATE.load(Ordering::Relaxed) == 2 {
+        return true;
     }
+    let _ = init_config();
+    true
 }
 
-/// Default-ON gate for `LARP_DAG_OVERWRITE_ELIDE` (`V5-D3`; `=0` kill-switch disables).
+/// Baked-in ON (`NS3-4.4` retired `LARP_DAG_OVERWRITE_ELIDE` burn-in switch).
 #[inline(always)]
-pub(crate) fn dag_overwrite_elide_enabled() -> bool {
-    active() && config().dag_elide
+pub(crate) const fn dag_overwrite_elide_enabled() -> bool {
+    true
 }
 
 #[inline(always)]
@@ -1694,10 +1684,8 @@ mod tests {
 
     #[test]
     fn dag_overwrite_elide_defaults_on_and_ledger_is_monotonic_fail_closed() {
-        // FN2-MEM.5 Pt 2: `LARP_DAG_OVERWRITE_ELIDE` defaults ON (burn-in kill-switch `=0`).
-        if std::env::var_os("LARP_DAG_OVERWRITE_ELIDE").is_none() {
-            assert!(dag_overwrite_elide_enabled());
-        }
+        // FN2-MEM.5 Pt 2: DAG overwrite elision is baked ON (`LARP_DAG_OVERWRITE_ELIDE` retired in NS3-4.4).
+        assert!(dag_overwrite_elide_enabled());
 
         let skip_row = Some((2, false));
         let need_row = Some((13, true));

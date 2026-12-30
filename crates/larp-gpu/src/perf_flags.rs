@@ -57,13 +57,12 @@ pub(crate) const fn heap_copy_compact() -> bool {
     true
 }
 
-/// Default ON (`LARP_RT_LIVE_CHUNKED=0`/`off` disables): 4 MiB bucketed incremental
+/// Baked-in ON (NS3-4.4 retired burn-in switch): 4 MiB bucketed incremental
 /// `LiveChunk` BLAS snapshot assembly (`15-larpception`), rebuilding only dirty buckets
 /// instead of cloning all ~20k BLAS entries on every BLAS update.
-#[inline]
-pub(crate) fn rt_live_chunked() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_RT_LIVE_CHUNKED", "incremental 4 MiB chunked RT Live BLAS snapshots")
+#[inline(always)]
+pub(crate) const fn rt_live_chunked() -> bool {
+    true
 }
 
 /// Default ON (`LARP_RT_COPY_SHARE_POS=0`/`off` disables): copy-on-write sharing of

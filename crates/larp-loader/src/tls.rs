@@ -5,7 +5,7 @@
 //! `[r64]`, without reading `_tls_index`. Mapped as a DLL, the image gets
 //! another index.
 //!
-//! Fast path (`LARP_TLS_DIRECT`, default ON): allocate two Win32 dynamic TLS
+//! Fast path (baked ON; `LARP_TLS_DIRECT` retired in NS3-4.4): allocate two Win32 dynamic TLS
 //! slots `(slot_block, slot_ptr)` in `TEB->TlsSlots[0..64]` (`gs:[0x1480 + s*8]`),
 //! runtime-verified on the current thread before patching. Each thread stores
 //! its static TLS block pointer `tls_array[index]` in `TlsSlots[slot_block]`
@@ -15,7 +15,7 @@
 //! `mov r64, gs:[0x1480 + slot_ptr * 8]` — identical 9-byte length, zero calls,
 //! zero rets, zero thunk pages, zero BTB/RSB overhead.
 //!
-//! Fallback (`LARP_TLS_DIRECT=0` or if `< 64` TEB slots are unavailable / TEB
+//! Fallback (if `< 64` TEB slots are unavailable / TEB
 //! self-check fails): turn each load into a call to a per-register thunk that
 //! yields `&array[index]`. In both modes the image's `_tls_index` is set to 0.
 
@@ -193,13 +193,6 @@ pub unsafe fn current_title_tls_block() -> usize {
 #[inline(always)]
 pub unsafe fn current_title_tls_block() -> usize {
     0
-}
-
-fn direct_tls_enabled() -> bool {
-    !matches!(
-        std::env::var("LARP_TLS_DIRECT").ok().as_deref(),
-        Some("0" | "false" | "off")
-    )
 }
 
 /// Allocates two inline `TEB->TlsSlots` indices (`< 64`) and verifies the exact
@@ -480,9 +473,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     if index == 0 {
         return Ok(0);
     }
-    let direct_disp = if direct_tls_enabled()
-        && let Some((slot_block, slot_ptr)) = allocate_direct_slots()
-    {
+    let direct_disp = if let Some((slot_block, slot_ptr)) = allocate_direct_slots() {
         DIRECT_BLOCK_SLOT.store(slot_block, Ordering::Relaxed);
         DIRECT_PTR_SLOT.store(slot_ptr, Ordering::Release);
         init_current_thread();
@@ -568,7 +559,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
                 index,
                 patched,
                 gs_offset = format_args!("{disp:#x}"),
-                "static TLS: inline TEB direct redirect (LARP_TLS_DIRECT=1, 0 call thunks)"
+                "static TLS: inline TEB direct redirect (baked ON, 0 call thunks)"
             );
         }
     } else {

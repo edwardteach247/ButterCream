@@ -1,6 +1,6 @@
 //! Bounded view-finish SwissTable instance-map probe:
-//! - Default-ON in-place bounded probe patch (`title+0x50EB7FB`, `04-jaxe 7509446` `#99`,
-//!   `MrEikka`, GPL-3.0-or-later; kill switch `LARP_VIEW_PROBE_BOUND=0`): counts
+//! - Baked-ON in-place bounded probe patch (`title+0x50EB7FB`, `04-jaxe 7509446` `#99`,
+//!   `MrEikka`, GPL-3.0-or-later; `LARP_VIEW_PROBE_BOUND` retired in NS3-4.4): counts
 //!   remaining groups in `r13d` inside the title's own probe loop (including when
 //!   tags collide without matching the key) and exits via the stock no-item epilogue
 //!   on a full miss, eliminating infinite loops and 30 s watchdog kills with zero
@@ -19,7 +19,6 @@ use std::time::{Duration, Instant};
 
 const KNOWN_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const ENV_VAR: &str = "LARP_VIEW_FINISH_GUARD";
-const PROBE_BOUND_ENV: &str = "LARP_VIEW_PROBE_BOUND";
 
 /// Per-item view-finish fill (`push r15; push r14; push r13`).
 const FILL: usize = 0x50E_B750;
@@ -369,22 +368,9 @@ pub(super) fn flipped() {
     *w = Window { at: now, frames, lookups, ticks, absent };
 }
 
-fn probe_bound_enabled(raw: Option<&str>) -> bool {
-    !matches!(
-        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "off" | "false" | "no")
-    )
-}
-
-/// Returns whether the default-ON in-place bounded SwissTable view-finish probe
-/// (`LARP_VIEW_PROBE_BOUND`, superseding `tintfix.rs`'s partial empty-slot cave at
-/// `+0x50EB9D1`) is enabled for this run.
-pub(crate) fn probe_bound_wanted() -> bool {
-    probe_bound_enabled(std::env::var(PROBE_BOUND_ENV).ok().as_deref())
-}
-
 /// Atomically installs the in-place bounded SwissTable probe patch at `at`
 /// (`base + PROBE_AT`) after verifying both probe blocks and the no-item epilogue.
+/// Supersedes `tintfix.rs`'s partial empty-slot cave at `+0x50EB9D1`.
 ///
 /// # Safety
 /// `at` is the supported build's view probe in the mapped image, before any title
@@ -408,8 +394,8 @@ unsafe fn install_probe_bound(at: usize) -> Result<(), larp_loader::DetourError>
     unsafe { larp_loader::patch(at, &old, &new) }
 }
 
-/// Installs the default-ON in-place bounded view-finish SwissTable probe patch
-/// (`LARP_VIEW_PROBE_BOUND=0` disables) and, if explicitly requested, the opt-in
+/// Installs the baked-ON in-place bounded view-finish SwissTable probe patch
+/// (`LARP_VIEW_PROBE_BOUND` retired in NS3-4.4) and, if explicitly requested, the opt-in
 /// reporting/preflight detour (`LARP_VIEW_FINISH_GUARD=1|report`).
 ///
 /// # Safety
@@ -417,18 +403,14 @@ unsafe fn install_probe_bound(at: usize) -> Result<(), larp_loader::DetourError>
 pub(super) unsafe fn install(blake3_hex: &str, base: usize) {
     let known = blake3_hex.eq_ignore_ascii_case(KNOWN_BLAKE3);
     if known {
-        if probe_bound_wanted() {
-            // SAFETY: verified retail 1.0.2.1 image at `base`, single-threaded before title entry.
-            match unsafe { install_probe_bound(base + PROBE_AT) } {
-                Ok(()) => tracing::info!(
-                    "view finish probe bound ({PROBE_BOUND_ENV}=1): patched SwissTable loop at title+{PROBE_AT:#x}"
-                ),
-                Err(e) => tracing::warn!(
-                    "view finish probe bound ({PROBE_BOUND_ENV}=1): patch at title+{PROBE_AT:#x} skipped: {e}"
-                ),
-            }
-        } else {
-            tracing::info!("view finish probe bound ({PROBE_BOUND_ENV}=0): disabled");
+        // SAFETY: verified retail 1.0.2.1 image at `base`, single-threaded before title entry.
+        match unsafe { install_probe_bound(base + PROBE_AT) } {
+            Ok(()) => tracing::info!(
+                "view finish probe bound (baked ON): patched SwissTable loop at title+{PROBE_AT:#x}"
+            ),
+            Err(e) => tracing::warn!(
+                "view finish probe bound (baked ON): patch at title+{PROBE_AT:#x} skipped: {e}"
+            ),
         }
     }
 
@@ -482,16 +464,6 @@ mod tests {
         }
         assert!(parse_mode(Some("2")).is_err());
         assert!(parse_mode(Some("bogus")).is_err());
-    }
-
-    #[test]
-    fn probe_bound_defaults_on_and_zero_disables() {
-        for on in [None, Some(""), Some("1"), Some("on"), Some("true")] {
-            assert!(probe_bound_enabled(on), "{on:?}");
-        }
-        for off in ["0", "off", "FALSE", " no "] {
-            assert!(!probe_bound_enabled(Some(off)), "{off}");
-        }
     }
 
     #[cfg(target_arch = "x86_64")]

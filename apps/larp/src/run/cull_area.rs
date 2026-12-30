@@ -1,4 +1,4 @@
-//! Cull-area far corners in double precision (`LARP_CULL_AREA_FIX=0` disables).
+//! Cull-area far corners in double precision (baked ON; `LARP_CULL_AREA_FIX` retired in NS3-4.4).
 //!
 //! Ported from PengVIn 0.3.1 `crates/pengvin-game/src/cull_area.rs`
 //! (GPL-3.0-or-later) via `114-cooked-chicken` `769969c` (pure Rust only).
@@ -173,20 +173,6 @@ unsafe extern "win64" fn corner(
     }
 }
 
-fn enabled_from(raw: Option<&str>) -> bool {
-    let Some(value) = raw else {
-        return true;
-    };
-    let lowered = value.trim().to_ascii_lowercase();
-    !matches!(lowered.as_str(), "0" | "off" | "false" | "no")
-}
-
-/// `LARP_CULL_AREA_FIX=0` (or `off`/`false`/`no`) leaves the title's `f32` corners alone.
-fn enabled() -> bool {
-    let raw = std::env::var("LARP_CULL_AREA_FIX").ok();
-    enabled_from(raw.as_deref())
-}
-
 unsafe fn matches(at: usize, expected: &[u8]) -> bool {
     // SAFETY: caller verified the byte range is within the mapped image.
     unsafe { std::slice::from_raw_parts(at as *const u8, expected.len()) == expected }
@@ -201,10 +187,6 @@ unsafe fn matches(at: usize, expected: &[u8]) -> bool {
 pub(super) unsafe fn install(hash: &str, base: usize, size: usize) {
     if !hash.eq_ignore_ascii_case(BUILD) {
         tracing::warn!("cull area: skipped, unsupported title build");
-        return;
-    }
-    if !enabled() {
-        tracing::info!("cull area: far corners left to the title (LARP_CULL_AREA_FIX=0)");
         return;
     }
     let (corner_at, corner_bytes) = CORNER_FN;
@@ -246,7 +228,7 @@ pub(super) unsafe fn install(hash: &str, base: usize, size: usize) {
             placed,
             total = CALLS.len(),
             target = %format_args!("{corner_at:#x}"),
-            "cull area: Stage 0 installed ({placed}/{} calls -> f64 far corners; LARP_CULL_AREA_FIX=0 disables)",
+            "cull area: Stage 0 installed ({placed}/{} calls -> f64 far corners; baked ON)",
             CALLS.len()
         );
     } else {
@@ -396,17 +378,6 @@ mod tests {
         let (camera, mut projection, viewport) = title_like([0.0, 0.0, 0.0]);
         projection[0] = 0.0;
         assert_eq!(far_point(&camera, &projection, &viewport, 0.0, 0.0), None);
-    }
-
-    #[test]
-    fn kill_switch_parses_disable_values() {
-        assert!(enabled_from(None));
-        assert!(enabled_from(Some("")));
-        assert!(enabled_from(Some("1")));
-        assert!(enabled_from(Some("true")));
-        for off in ["0", "off", "OFF", "false", " FALSE ", "no", "No"] {
-            assert!(!enabled_from(Some(off)), "expected disabled for {off:?}");
-        }
     }
 
     #[test]
