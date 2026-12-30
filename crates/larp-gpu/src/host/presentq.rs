@@ -2136,9 +2136,10 @@ mod tests {
         assert!(rt.format_telemetry_line().contains("exp_rev=1"));
         assert!(rt.format_telemetry_line().contains("exp_pend=0"));
 
-        // Re-learn eligibility after cut, redirect again, verify note_redirect_submitted
-        // carries producer_fence and overlap records lists_conc == 1.
-        for _ in 0..RR_STEADY_WARMUP_FRAMES {
+        // Re-learn eligibility after cut (1st frame consumes pending CameraCut),
+        // redirect again, verify note_redirect_submitted carries producer_fence
+        // and overlap records lists_conc == 1.
+        for _ in 0..=RR_STEADY_WARMUP_FRAMES {
             let _ = rt.evaluate_frame(clean_overlap_inputs());
         }
         assert!(rt.arm_exposure_for_end());
