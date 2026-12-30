@@ -34263,6 +34263,7 @@ impl Host {
                 if lookup_ranges {
                     text.push_str(&crate::shadow::near(va));
                     text.push_str(&crate::descriptor::host::near_heaps(va));
+                    text.push_str(&crate::rt::near(va));
                 }
             } else if let Some(Ok(fault)) = fault0_res
                 && fault.PageFaultVA != 0
@@ -34303,6 +34304,7 @@ impl Host {
                 if lookup_ranges {
                     text.push_str(&crate::shadow::near(va));
                     text.push_str(&crate::descriptor::host::near_heaps(va));
+                    text.push_str(&crate::rt::near(va));
                 }
             }
             let crumbs = match crumbs_res {

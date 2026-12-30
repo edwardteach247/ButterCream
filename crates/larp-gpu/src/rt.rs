@@ -7465,6 +7465,95 @@ fn blocks_read() -> std::sync::RwLockReadGuard<'static, Blocks> {
     BLOCKS.read().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Non-blocking DRED lookup naming any live RT structure block, BLAS slab, staging slab,
+/// or recycled live slab containing or nearest to `va` (`BNT-138`), using `try_read` /
+/// `try_lock` so device-removal reporting can never deadlock (matching `shadow::near`).
+pub(crate) fn near(va: u64) -> String {
+    let mut hits: Vec<String> = Vec::new();
+    let mut below: Option<(u64, u64, &'static str)> = None;
+    let mut above: Option<(u64, u64, &'static str)> = None;
+    let mut note_range = |gpu: u64, len: u64, kind: &'static str| {
+        if gpu == 0 || len == 0 {
+            return;
+        }
+        let end = gpu.saturating_add(len);
+        if va >= gpu && va < end {
+            if hits.len() < 4 {
+                hits.push(format!("{kind} {gpu:#x}+{len:#x} (+{:#x})", va - gpu));
+            }
+        } else if gpu < va {
+            if below.is_none_or(|b| gpu > b.0) {
+                below = Some((gpu, len, kind));
+            }
+        } else if above.is_none_or(|a| gpu < a.0) {
+            above = Some((gpu, len, kind));
+        }
+    };
+    let mut unavailable = Vec::new();
+    match BLOCKS.try_read() {
+        Ok(b) => {
+            for (&gpu, blk) in &b.by_gpu {
+                note_range(gpu, blk.width, "rt_block");
+            }
+        }
+        Err(_) => unavailable.push("blocks"),
+    }
+    match SLABS.try_lock() {
+        Ok(s) => {
+            for slab in s.by_id.values() {
+                let kind = if slab.compacted { "rt_slab_compacted" } else { "rt_slab" };
+                note_range(slab.gpu, slab.len, kind);
+            }
+        }
+        Err(_) => unavailable.push("slabs"),
+    }
+    match STAGING_SLABS.try_lock() {
+        Ok(s) => {
+            for slab in s.by_id.values() {
+                note_range(slab.gpu, slab.len, "rt_staging_slab");
+            }
+        }
+        Err(_) => unavailable.push("staging"),
+    }
+    match LIVE_SLAB_FREE.try_lock() {
+        Ok(f) => {
+            for slab in f.iter() {
+                note_range(slab.gpu, slab.cap, "rt_live_slab_free");
+            }
+        }
+        Err(_) => unavailable.push("live_free"),
+    }
+    format_near_rt(va, &hits, below, above, &unavailable)
+}
+
+fn format_near_rt(
+    va: u64,
+    hits: &[String],
+    below: Option<(u64, u64, &str)>,
+    above: Option<(u64, u64, &str)>,
+    unavailable: &[&str],
+) -> String {
+    let mut out = String::new();
+    if !hits.is_empty() {
+        out.push_str(&format!("; inside RT {hits:?}"));
+    } else if let Some((gpu, len, kind)) = below {
+        out.push_str(&format!(
+            "; nearest RT below it: {kind} {gpu:#x}+{len:#x} (+{:#x})",
+            va - gpu
+        ));
+    }
+    if let Some((gpu, len, kind)) = above {
+        out.push_str(&format!(
+            "; nearest RT above it: {kind} {gpu:#x}+{len:#x} (-{:#x})",
+            gpu - va
+        ));
+    }
+    if !unavailable.is_empty() {
+        out.push_str(&format!("; RT lookup skipped busy {unavailable:?}"));
+    }
+    out
+}
+
 /// Buffers made one after another that met streamed memory's range, at most, before the
 /// making is given up (a block or slab then has no buffer).
 const ASIDE_MOST: usize = 16;
@@ -16957,7 +17046,7 @@ fn record_jobs(
         if defer_unpack_to_before_build {
             deferred_unpack = true;
         } else {
-            let pool_after_sync = rt_shading_sync(l.alloc_kind() == crate::allocators::COMPUTE, true);
+            let pool_after_sync = rt_pool_after_sync(l.alloc_kind() == crate::allocators::COMPUTE);
             let total = sc.written.len() + usize::from(had_gpu_instances) + usize::from(need_pool_barrier);
             let push_all = |push: &mut dyn FnMut(RawBufferBarrier)| {
                 if had_gpu_instances {
@@ -19042,6 +19131,17 @@ const fn rt_shading_sync(compute_list: bool, full_shading: bool) -> D3D12_BARRIE
     } else {
         D3D12_BARRIER_SYNC_ALL_SHADING
     }
+}
+
+/// Post-copy/post-instance-dispatch sync mask for `ready.copies._pool` (`BNT-138`):
+/// `SYNC_ALL_SHADING` does NOT order `BUILD_RAYTRACING_ACCELERATION_STRUCTURE`, so
+/// both Direct and Compute lists must include `SYNC_BUILD_RTAS`.
+#[inline]
+const fn rt_pool_after_sync(compute_list: bool) -> D3D12_BARRIER_SYNC {
+    D3D12_BARRIER_SYNC(
+        rt_shading_sync(compute_list, true).0
+            | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0,
+    )
 }
 
 const PRE_BUILD_GLOBAL_SYNC: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
@@ -25729,5 +25829,43 @@ mod live_parts_tests {
         let before = C_RT_SHARED_BARRIERS.load(Ordering::Relaxed);
         C_RT_SHARED_BARRIERS.fetch_add(1, Ordering::Relaxed);
         assert!(C_RT_SHARED_BARRIERS.load(Ordering::Relaxed) >= before + 1);
+    }
+
+    #[test]
+    fn rt_pool_after_sync_includes_build_rtas_and_format_near_rt() {
+        use super::{format_near_rt, rt_pool_after_sync};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BARRIER_SYNC_ALL_SHADING,
+            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_RAYTRACING,
+        };
+        let build = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0;
+        let direct = rt_pool_after_sync(false).0;
+        assert_eq!(direct & build, build);
+        assert_eq!(direct & D3D12_BARRIER_SYNC_ALL_SHADING.0, D3D12_BARRIER_SYNC_ALL_SHADING.0);
+        let compute = rt_pool_after_sync(true).0;
+        assert_eq!(compute & build, build);
+        assert_eq!(compute & D3D12_BARRIER_SYNC_COMPUTE_SHADING.0, D3D12_BARRIER_SYNC_COMPUTE_SHADING.0);
+        assert_eq!(compute & D3D12_BARRIER_SYNC_RAYTRACING.0, D3D12_BARRIER_SYNC_RAYTRACING.0);
+
+        let hit = format_near_rt(
+            0x5cb0_47000,
+            &["rt_slab 0x5cb000000+0x400000 (+0x47000)".to_owned()],
+            None,
+            Some((0x5cb4_00000, 0x400000, "rt_block")),
+            &[],
+        );
+        assert!(hit.contains("; inside RT [\"rt_slab 0x5cb000000+0x400000 (+0x47000)\"]"));
+        assert!(hit.contains("; nearest RT above it: rt_block 0x5cb400000+0x400000 (-0x3b9000)"));
+
+        let miss = format_near_rt(
+            0x5cb0_47000,
+            &[],
+            Some((0x5ca0_00000, 0x400000, "rt_slab")),
+            None,
+            &["slabs"],
+        );
+        assert!(miss.contains("; nearest RT below it: rt_slab 0x5ca000000+0x400000 (+0x1047000)"));
+        assert!(miss.contains("; RT lookup skipped busy [\"slabs\"]"));
     }
 }
