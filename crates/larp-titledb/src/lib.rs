@@ -299,6 +299,9 @@ pub enum SymbolId {
     FastStartupPoll5,
     FastStartupPoll6,
     FastStartupPoll7,
+    // Opt-Loop Wave 33 Guest RAGE (`larp-recomp::{ext_find, bucket_filter}`).
+    ExtListFind,
+    BucketFilterDispatch,
 }
 
 impl SymbolId {
@@ -1878,6 +1881,22 @@ pub const RETAIL_1_0_2_1_SYMBOLS: &[SymbolEntry] = &[
         rva: 0x0576_1A66,
         prologue_mask: exact_bytes![0xE8, 0x35, 0xD2, 0x1C, 0xFB],
         subsystem: Subsystem::Streaming,
+    },
+    // Opt-Loop Wave 33 Guest RAGE: `fwExtensionList::find` (60 B leaf, no `.pdata`)
+    // and filtered draw-bucket dispatch (998 B, `.pdata [0x139BB0..0x139F96]`).
+    SymbolEntry {
+        id: SymbolId::ExtListFind,
+        name: "ext_list_find",
+        rva: rvadb::recomp::opt_w33::ext_find::RVA as u32,
+        prologue_mask: rvadb::recomp::opt_w33::ext_find::PROLOGUE_MASK,
+        subsystem: Subsystem::Other,
+    },
+    SymbolEntry {
+        id: SymbolId::BucketFilterDispatch,
+        name: "bucket_filter_dispatch",
+        rva: rvadb::recomp::opt_w33::bucket_filter::RVA as u32,
+        prologue_mask: rvadb::recomp::opt_w33::bucket_filter::PROLOGUE_MASK,
+        subsystem: Subsystem::Graphics,
     },
 ];
 
@@ -3880,11 +3899,48 @@ mod tests {
     }
 
     #[test]
+    fn opt_w33_symbols_registered_and_verified() {
+        let db = TitleDb::retail_1_0_2_1();
+        let ext = db.get(SymbolId::ExtListFind).expect("ExtListFind registered");
+        assert_eq!(ext.rva, 0x0507_05D0);
+        assert_eq!(ext.subsystem, Subsystem::Other);
+        assert_eq!(db.find_by_rva(0x0507_05D0).unwrap().id, SymbolId::ExtListFind);
+        assert_eq!(
+            db.verify_prologue_slice(rvadb::recomp::opt_w33::ext_find::PROLOGUE, ext, None)
+                .unwrap()
+                .bytes_checked,
+            19
+        );
+
+        let bf = db
+            .get(SymbolId::BucketFilterDispatch)
+            .expect("BucketFilterDispatch registered");
+        assert_eq!(bf.rva, 0x0013_9BB0);
+        assert_eq!(bf.subsystem, Subsystem::Graphics);
+        assert_eq!(
+            db.find_by_rva(0x0013_9BB0).unwrap().id,
+            SymbolId::BucketFilterDispatch
+        );
+        let bf_bytes: [u8; 26] = [
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+            0x56, 0x57, 0x55, 0x53,
+            0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00,
+            0x8B, 0x84, 0x24, 0x08, 0x01, 0x00, 0x00,
+        ];
+        assert_eq!(
+            db.verify_prologue_slice(&bf_bytes, bf, None)
+                .unwrap()
+                .bytes_checked,
+            26
+        );
+    }
+
+    #[test]
     fn all_retail_1_0_2_1_symbols_have_non_empty_prologues() {
-        assert_eq!(RETAIL_1_0_2_1_SYMBOLS.len(), 181);
+        assert_eq!(RETAIL_1_0_2_1_SYMBOLS.len(), 183);
         assert!(
             RETAIL_1_0_2_1_SYMBOLS.iter().all(|s| !s.prologue_mask.is_empty()),
-            "all 181 retail 1.0.2.1 TitleDB entries must carry a non-empty prologue_mask"
+            "all 183 retail 1.0.2.1 TitleDB entries must carry a non-empty prologue_mask"
         );
 
         let db = TitleDb::retail_1_0_2_1();

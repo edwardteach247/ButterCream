@@ -325,3 +325,79 @@ pub mod title_jobs {
     pub const EMPTY_BUCKET_TABLE_RVA: usize = 0x055A_E100;
     pub const RELEASE_DEPENDANTS_RVA: usize = 0x04E5_3AD0;
 }
+
+/// Retail `1.0.2.1` RVAs and verified prologues for Opt-Loop Wave 33 Guest RAGE
+/// clean-room detours (`larp-recomp::ext_find` and `larp-recomp::bucket_filter`).
+///
+/// Note: `#12` (`0x0550_C7C0..0x0550_D261`, 2,721 B voxel SDF grid) is deferred
+/// cleanly until dedicated build + golden-image validation can verify all SIMD
+/// lanes (`vrsqrtps`/`vrcpps`/`vhaddps`, overflow eviction, `0x04DB_CE00` fence
+/// paths, and `0x0852_7C30` lock-ring aliasing for any dirty-cell shadow cache).
+pub mod opt_w33 {
+    /// `#4+#21`: `fwExtensionList::find` (`0x0507_05D0..0x0507_060B`, 60 B leaf, NO `.pdata`).
+    pub mod ext_find {
+        use crate::PrologueByte;
+
+        pub const RVA: usize = 0x0507_05D0;
+        pub const BODY_LEN: usize = 0x3C;
+
+        /// Exact 19-byte entry prologue (zero RIP-relative displacements, zero TLS bytes):
+        /// `mov rax, [rcx+0x10]; mov r8d, 1; shlx r8, r8, rdx; shr rax, 0x1f`.
+        pub const PROLOGUE: &[u8; 19] = &[
+            0x48, 0x8B, 0x41, 0x10,
+            0x41, 0xB8, 0x01, 0x00, 0x00, 0x00,
+            0xC4, 0x42, 0xE9, 0xF7, 0xC0,
+            0x48, 0xC1, 0xE8, 0x1F,
+        ];
+
+        pub const PROLOGUE_MASK: &[PrologueByte] = crate::exact_bytes![
+            0x48, 0x8B, 0x41, 0x10,
+            0x41, 0xB8, 0x01, 0x00, 0x00, 0x00,
+            0xC4, 0x42, 0xE9, 0xF7, 0xC0,
+            0x48, 0xC1, 0xE8, 0x1F,
+        ];
+    }
+
+    /// `#15`: filtered draw-bucket dispatch (`0x0013_9BB0..0x0013_9F96`, 998 B, `.pdata`).
+    pub mod bucket_filter {
+        use crate::PrologueByte;
+
+        pub const RVA: usize = 0x0013_9BB0;
+        pub const PDATA_BEGIN: u32 = 0x0013_9BB0;
+        pub const PDATA_END: u32 = 0x0013_9F96;
+        pub const PDATA_UNWIND: u32 = 0x067A_0F40;
+        pub const BODY_LEN: usize = (PDATA_END - PDATA_BEGIN) as usize;
+
+        /// Retail lazy TLS init helper invoked when `[tls + 0x08] == 0`.
+        pub const TLS_LAZY_INIT_RVA: usize = crate::rvadb::recomp::alloc::TLS_INIT_HELPER_RVA;
+        /// Retail `tls + 0x76c` swap/restore helpers inlined via `current_title_tls_block()`.
+        pub const TLS_FLAG_SWAP_RVA: usize = 0x000C_4DE0;
+        pub const TLS_FLAG_RESTORE_RVA: usize = 0x04F5_DA20;
+        /// Jump table (`pass_idx <= 7`, 8 signed `i32` offsets relative to table base).
+        pub const JUMP_TABLE_RVA: usize = 0x0674_FBAC;
+
+        /// Exact 26-byte entry prologue (zero RIP-relative displacements; BOLT-safe):
+        /// `push r15..rbx; sub rsp, 0x88; mov eax, [rsp+0x108]`.
+        pub const PROLOGUE_MASK: &[PrologueByte] = crate::exact_bytes![
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+            0x56, 0x57, 0x55, 0x53,
+            0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00,
+            0x8B, 0x84, 0x24, 0x08, 0x01, 0x00, 0x00,
+        ];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::opt_w33;
+
+    #[test]
+    fn opt_w33_prologue_and_span_tables_are_consistent() {
+        assert_eq!(opt_w33::ext_find::PROLOGUE.len(), 19);
+        assert_eq!(opt_w33::ext_find::PROLOGUE_MASK.len(), 19);
+        assert_eq!(opt_w33::ext_find::BODY_LEN, 60);
+        assert_eq!(opt_w33::bucket_filter::BODY_LEN, 998);
+        assert_eq!(opt_w33::bucket_filter::PROLOGUE_MASK.len(), 26);
+        assert_eq!(opt_w33::bucket_filter::TLS_LAZY_INIT_RVA, 0x055D_B994);
+    }
+}

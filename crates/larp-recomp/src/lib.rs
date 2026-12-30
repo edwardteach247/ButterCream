@@ -16,8 +16,10 @@
 
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod alloc;
+pub mod bucket_filter;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod core_rt;
+pub mod ext_find;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod jobs;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -225,6 +227,8 @@ pub struct Applied {
     pub stream_gc_replaced: usize,
     pub title_jobs_replaced: usize,
     pub ns4_4c_replaced: usize,
+    pub ext_find_replaced: usize,
+    pub bucket_filter_replaced: usize,
 }
 
 impl Applied {
@@ -241,6 +245,8 @@ impl Applied {
             + self.stream_gc_replaced
             + self.title_jobs_replaced
             + self.ns4_4c_replaced
+            + self.ext_find_replaced
+            + self.bucket_filter_replaced
     }
 }
 
@@ -594,6 +600,7 @@ pub unsafe fn apply_asked(
     }
     if cfg.render {
         applied.render_replaced = unsafe { render::apply(base, size, &mut pool, rootsize_learned) };
+        applied.bucket_filter_replaced = unsafe { bucket_filter::install(base, size, &mut pool) };
     }
     if cfg.lookup {
         applied.lookup_replaced = unsafe { lookup::apply(base, size, &mut pool) };
@@ -609,6 +616,7 @@ pub unsafe fn apply_asked(
     }
     if cfg.core_rt {
         applied.core_rt_replaced = unsafe { core_rt::apply(base, size, &mut pool) };
+        applied.ext_find_replaced = unsafe { ext_find::install(base, size, &mut pool) };
     }
     if cfg.jobs {
         applied.jobs_replaced = unsafe { jobs::apply(base, size, &mut pool) };
@@ -634,6 +642,8 @@ pub unsafe fn apply_asked(
         stream_gc = applied.stream_gc_replaced,
         title_jobs = applied.title_jobs_replaced,
         ns4_4c = applied.ns4_4c_replaced,
+        ext_find = applied.ext_find_replaced,
+        bucket_filter = applied.bucket_filter_replaced,
         "larp-recomp: native Rust title functions installed (W^X RX slab, LARP_RECOMP=0 disables)"
     );
     applied
