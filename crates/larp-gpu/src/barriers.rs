@@ -2696,13 +2696,13 @@ fn side_special_for(
     // and SYNC_NONE is only valid with ACCESS_NO_ACCESS (fixes D3D12 error 1417).
     let force_all = ((sync & SYNC_ALL) != 0) | ((sync == SYNC_NONE) & (access != ACCESS_NO_ACCESS));
     let sync = if force_all { SYNC_ALL } else { sync };
-    let no_copy = ((sync & SYNC_ALL) != 0) | (sync == SYNC_NONE);
+    let no_copy = ((sync & SYNC_ALL) != 0) | (sync == SYNC_NONE) | (sync == SYNC_SPLIT);
     let sync_with_copy = if no_copy { sync } else { sync | SYNC_COPY };
     let (layout, access, sync) = match layout {
         LAYOUT_DISPLAYED => (
             resting_common_layout(host_amd(), false, RestHandoff::Present),
             ACCESS_COMMON,
-            SYNC_ALL,
+            if sync == SYNC_SPLIT { SYNC_SPLIT } else { SYNC_ALL },
         ),
         LAYOUT_UNORDERED_ACCESS if depth_unordered => {
             let no_acc = access == ACCESS_NO_ACCESS;
@@ -6761,6 +6761,12 @@ impl Read {
         self.has_cold = false;
     }
 
+    /// D3D12 `SYNC_SPLIT` half-barriers must never enqueue depth twin copy commands.
+    #[inline(always)]
+    const fn allows_twin_copy(sync: [u32; 2]) -> bool {
+        sync[0] != SYNC_SPLIT && sync[1] != SYNC_SPLIT
+    }
+
     #[cold]
     #[inline(never)]
     fn texture_twin(&mut self, r: &TextureRecord, at: usize, twin: &std::sync::Arc<crate::resource::Twin>) {
@@ -6803,16 +6809,19 @@ impl Read {
             self.twin_aliases.push(twin.clone());
             self.has_cold = true;
         }
+        let not_split = Self::allows_twin_copy(r.sync);
         if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-            let seen = twin.note_barrier();
-            let unused = elide && (discard || (seen >= 2 && !asked.0 && !asked.1));
-            if !unused {
-                self.twins.push((true, at, twin.clone(), r.sub));
-                self.has_cold = true;
+            if not_split {
+                let seen = twin.note_barrier();
+                let unused = elide && (discard || (seen >= 2 && !asked.0 && !asked.1));
+                if !unused {
+                    self.twins.push((true, at, twin.clone(), r.sub));
+                    self.has_cold = true;
+                }
             }
         } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
             let unused = elide && (discard || (!asked.0 && !asked.1));
-            if !unused {
+            if not_split && !unused {
                 self.twins.push((false, at, twin.clone(), r.sub));
                 self.has_cold = true;
             }
@@ -18672,6 +18681,136 @@ mod device_copy_source_tests {
             flags: 0,
         }];
         assert!(can_fuse_plane_pass(&fuse_target, 0, WHOLE));
+    }
+
+    #[test]
+    fn w37_s01_sync_split_side_special_displayed_and_twin_gate() {
+        use super::{
+            ACCESS_COMMON, ACCESS_COPY_SOURCE, ACCESS_NO_ACCESS,
+            ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, LAYOUT_COMMON, LAYOUT_DIRECT_COMMON,
+            LAYOUT_DISPLAYED, LAYOUT_GENERIC_READ, LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE,
+            LAYOUT_UNORDERED_ACCESS, Read, SYNC_ALL, SYNC_COMPUTE_SHADING, SYNC_COPY,
+            SYNC_DEPTH_STENCIL, SYNC_NONE, SYNC_SPLIT, depth_unordered_rest, pair_legal,
+            side_with, side_with_for,
+        };
+
+        // Case 1: `no_copy` must keep `SYNC_SPLIT` standalone (never `SYNC_SPLIT | SYNC_COPY`).
+        let srv_split = side_with(
+            LAYOUT_SHADER_RESOURCE,
+            ACCESS_SHADER_RESOURCE,
+            SYNC_SPLIT,
+            false,
+            false,
+        );
+        assert_eq!(
+            srv_split,
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_SPLIT)
+        );
+        assert!(pair_legal(srv_split.2, srv_split.1, srv_split.0));
+
+        let depth_uav_split = side_with(
+            LAYOUT_UNORDERED_ACCESS,
+            ACCESS_UNORDERED_ACCESS,
+            SYNC_SPLIT,
+            true,
+            false,
+        );
+        assert_eq!(depth_uav_split, (LAYOUT_COMMON, ACCESS_COMMON, SYNC_SPLIT));
+        assert!(pair_legal(depth_uav_split.2, depth_uav_split.1, depth_uav_split.0));
+
+        let amd_direct = depth_unordered_rest(true, false);
+        let depth_uav_split_amd = side_with_for(
+            LAYOUT_UNORDERED_ACCESS,
+            ACCESS_UNORDERED_ACCESS,
+            SYNC_SPLIT,
+            true,
+            false,
+            amd_direct,
+        );
+        assert_eq!(depth_uav_split_amd, (LAYOUT_DIRECT_COMMON, ACCESS_COMMON, SYNC_SPLIT));
+        assert!(pair_legal(depth_uav_split_amd.2, depth_uav_split_amd.1, depth_uav_split_amd.0));
+
+        // Combined invalid `SYNC_SPLIT | SYNC_COPY` still widens to `SYNC_ALL`.
+        let illegal_combo = side_with(
+            LAYOUT_SHADER_RESOURCE,
+            ACCESS_SHADER_RESOURCE,
+            SYNC_SPLIT | SYNC_COPY,
+            false,
+            false,
+        );
+        assert_eq!(illegal_combo.2, SYNC_ALL);
+        assert!(pair_legal(illegal_combo.2, illegal_combo.1, illegal_combo.0));
+
+        // Case 2: `LAYOUT_DISPLAYED` preserves `SYNC_SPLIT` instead of overwriting with `SYNC_ALL`.
+        let disp_split = side_with(LAYOUT_DISPLAYED, ACCESS_COMMON, SYNC_SPLIT, false, true);
+        assert_eq!(disp_split, (LAYOUT_COMMON, ACCESS_COMMON, SYNC_SPLIT));
+        assert!(pair_legal(disp_split.2, disp_split.1, disp_split.0));
+
+        let disp_split_amd =
+            side_with_for(LAYOUT_DISPLAYED, ACCESS_COMMON, SYNC_SPLIT, false, true, amd_direct);
+        assert_eq!(disp_split_amd, (LAYOUT_COMMON, ACCESS_COMMON, SYNC_SPLIT));
+        assert!(pair_legal(disp_split_amd.2, disp_split_amd.1, disp_split_amd.0));
+
+        let disp_copy = side_with(LAYOUT_DISPLAYED, ACCESS_COMMON, SYNC_COPY, false, true);
+        assert_eq!(disp_copy, (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL));
+        assert!(pair_legal(disp_copy.2, disp_copy.1, disp_copy.0));
+
+        let disp_none = side_with(LAYOUT_DISPLAYED, ACCESS_NO_ACCESS, SYNC_NONE, false, true);
+        assert_eq!(disp_none, (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL));
+        assert!(pair_legal(disp_none.2, disp_none.1, disp_none.0));
+
+        // Strictly preserve `SYNC_NONE <-> ACCESS_NO_ACCESS` (D3D12 error id=1417).
+        let srv_no_acc_none = side_with(
+            LAYOUT_SHADER_RESOURCE,
+            ACCESS_NO_ACCESS,
+            SYNC_NONE,
+            false,
+            false,
+        );
+        assert_eq!(srv_no_acc_none, (LAYOUT_GENERIC_READ, ACCESS_NO_ACCESS, SYNC_NONE));
+        assert!(pair_legal(srv_no_acc_none.2, srv_no_acc_none.1, srv_no_acc_none.0));
+
+        let depth_no_acc_split = side_with(
+            LAYOUT_UNORDERED_ACCESS,
+            ACCESS_NO_ACCESS,
+            SYNC_SPLIT,
+            true,
+            false,
+        );
+        assert_eq!(depth_no_acc_split, (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE));
+        assert!(pair_legal(depth_no_acc_split.2, depth_no_acc_split.1, depth_no_acc_split.0));
+
+        let rt_no_acc_split = side_with(
+            LAYOUT_RENDER_TARGET,
+            ACCESS_NO_ACCESS,
+            SYNC_SPLIT,
+            false,
+            true,
+        );
+        assert_eq!(rt_no_acc_split, (LAYOUT_RENDER_TARGET, ACCESS_NO_ACCESS, SYNC_NONE));
+        assert!(pair_legal(rt_no_acc_split.2, rt_no_acc_split.1, rt_no_acc_split.0));
+
+        let srv_acc_none = side_with(
+            LAYOUT_SHADER_RESOURCE,
+            ACCESS_SHADER_RESOURCE,
+            SYNC_NONE,
+            false,
+            false,
+        );
+        assert_eq!(
+            srv_acc_none,
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_ALL)
+        );
+        assert!(pair_legal(srv_acc_none.2, srv_acc_none.1, srv_acc_none.0));
+
+        // Case 3: `self.twins.push` must reject either half carrying `SYNC_SPLIT`.
+        assert!(!Read::allows_twin_copy([SYNC_SPLIT, SYNC_COMPUTE_SHADING]));
+        assert!(!Read::allows_twin_copy([SYNC_DEPTH_STENCIL, SYNC_SPLIT]));
+        assert!(!Read::allows_twin_copy([SYNC_SPLIT, SYNC_SPLIT]));
+        assert!(Read::allows_twin_copy([SYNC_DEPTH_STENCIL, SYNC_COMPUTE_SHADING]));
+        assert!(Read::allows_twin_copy([SYNC_ALL, SYNC_ALL]));
+        assert!(Read::allows_twin_copy([SYNC_NONE, SYNC_COMPUTE_SHADING]));
+        assert!(Read::allows_twin_copy([SYNC_SPLIT | SYNC_COPY, SYNC_COMPUTE_SHADING]));
     }
 
     #[test]

@@ -20067,6 +20067,15 @@ fn bytes_word_hold_slow(
     Some(larp_shader::emit::BYTES_IN_HEAP | units)
 }
 
+/// Maximum byte length of a raw/structured SRV forced off unbounded `BYTES_IN_HEAP`
+/// onto a bounded placed SRV (one 64 B RT instance row; `W37-A12`, ref `20-tequila 849b966e`).
+const MAX_BOUNDED_RAW_SRV_BYTES: u32 = 64;
+
+#[inline(always)]
+const fn force_bounded_raw_srv(srv: bool, len: u32) -> bool {
+    srv && len >= 1 && len <= MAX_BOUNDED_RAW_SRV_BYTES
+}
+
 #[inline(always)]
 fn bytes_word_from_range_ctx(
     list: &HostList,
@@ -20081,8 +20090,14 @@ fn bytes_word_from_range_ctx(
     if !crate::descriptor::stage::is_carried_bytes(&r.carried) {
         return None;
     }
-    let (at, len) = crate::descriptor::stage::carried_bytes_with_placed(r, placed_active)?;
     let srv = kind == ResourceType::Srv;
+    // Small raw/structured SRVs (1..=64 B, e.g. a single 64 B RT hit-shading instance row)
+    // must bind a bounded placed SRV instead of unbounded `BYTES_IN_HEAP`, preventing
+    // neighbor-heap reads on dispatches and shared persistent tables (`W37-A12`).
+    if force_bounded_raw_srv(srv, r.carried[0]) {
+        return None;
+    }
+    let (at, len) = crate::descriptor::stage::carried_bytes_with_placed(r, placed_active)?;
     let units = if let Some((start, end)) = hv_range {
         if at >= start && at + u64::from(len) <= end {
             let rel = at - start;
@@ -23218,5 +23233,19 @@ mod w83_bind_cpu_tests {
         assert_eq!(exposure_measure_uav_va(&make_placed(true, 1, 0, 1, 0, 4, 0, 0)), None);
         assert_eq!(exposure_measure_uav_va(&make_placed(true, 1, 39, 1, 0, 8, 0, 1)), None);
         assert_eq!(exposure_measure_uav_va(&make_placed(true, 1, 39, 1, 0, 2, 0, 1)), None);
+    }
+
+    #[test]
+    fn w37_a12_small_raw_srv_uses_bounded_placed_view() {
+        use super::force_bounded_raw_srv;
+
+        for len in [1, 4, 16, 63, 64] {
+            assert!(force_bounded_raw_srv(true, len), "len={len} SRV must bind bounded view");
+            assert!(!force_bounded_raw_srv(false, len), "len={len} non-SRV keeps short word");
+        }
+        for len in [0, 65, 68, 128, 4096, u32::MAX] {
+            assert!(!force_bounded_raw_srv(true, len), "len={len} SRV keeps short word");
+            assert!(!force_bounded_raw_srv(false, len), "len={len} non-SRV keeps short word");
+        }
     }
 }

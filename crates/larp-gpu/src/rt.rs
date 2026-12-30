@@ -1120,23 +1120,269 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     make_empty_with(host, device, true)
 }
 
-/// Builds a 0-instance empty top-level acceleration structure. When `placed` is false
-/// (lightweight RT-off fallback, `14-minixs ccf6498`), allocates committed buffers directly
-/// and executes on a self-contained one-shot queue to avoid creating a 128 MiB `heaps` pool
-/// or re-entering `Host::new_list()` / `Host::execute()`.
+/// Far-away 4 m right triangle used only for native Windows AMD "empty" TLAS builds
+/// (`W37-A01`, ref `02-larpcity e63c54132` `#1668`). Intentionally distinct from the
+/// `~1e-9` [`STAND_IN_TRI_VERTS`] micro triangle: exact IEEE-754 floats, `4.0 m` legs
+/// (`area = 8.0 m^2`), placed `1,000,000 m` off-origin with `InstanceMask = 0`.
+const EMPTY_TLAS_FAR_ORIGIN: f32 = 1_000_000.0;
+const EMPTY_TLAS_FAR_EDGE: f32 = 4.0;
+const EMPTY_TLAS_FAR_TRI_VERTS: [f32; 9] = [
+    EMPTY_TLAS_FAR_ORIGIN, EMPTY_TLAS_FAR_ORIGIN, EMPTY_TLAS_FAR_ORIGIN,
+    EMPTY_TLAS_FAR_ORIGIN + EMPTY_TLAS_FAR_EDGE, EMPTY_TLAS_FAR_ORIGIN, EMPTY_TLAS_FAR_ORIGIN,
+    EMPTY_TLAS_FAR_ORIGIN, EMPTY_TLAS_FAR_ORIGIN + EMPTY_TLAS_FAR_EDGE, EMPTY_TLAS_FAR_ORIGIN,
+];
+
+/// Bucket-3 native AMD Windows guard (`W37-A01`): 0-instance TLASes hang/lose device on
+/// RX 6600 / RX 9070 XT. Non-AMD and Wine/RADV keep the lightweight 0-instance TLAS.
+#[inline]
+const fn empty_tlas_uses_far_triangle(is_amd: bool, on_wine: bool) -> bool {
+    is_amd && !on_wine
+}
+
+/// Serializes [`EMPTY_TLAS_FAR_TRI_VERTS`] as little-endian bytes for upload.
+fn empty_tlas_far_tri_bytes() -> [u8; 36] {
+    let mut out = [0u8; 36];
+    for (i, v) in EMPTY_TLAS_FAR_TRI_VERTS.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// Serializes a 64-byte `D3D12_RAYTRACING_INSTANCE_DESC` with identity 3x4 transform,
+/// `InstanceID = 0`, `InstanceMask = 0` (never intersected by any ray), flags `0`,
+/// and `blas_gpu` as the backing bottom-level acceleration structure.
+fn empty_tlas_far_instance_bytes(blas_gpu: u64) -> [u8; 64] {
+    const _: () = assert!(
+        core::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_INSTANCE_DESC>()
+            == 64
+    );
+    let mut out = [0u8; 64];
+    out[0..4].copy_from_slice(&1.0f32.to_le_bytes());
+    out[20..24].copy_from_slice(&1.0f32.to_le_bytes());
+    out[40..44].copy_from_slice(&1.0f32.to_le_bytes());
+    out[56..64].copy_from_slice(&blas_gpu.to_le_bytes());
+    out
+}
+
+/// Builds an empty top-level acceleration structure. On native AMD Windows (`W37-A01`),
+/// backs it with a single `InstanceMask = 0` instance pointing at a dedicated far 4 m
+/// triangle BLAS (never `STAND_IN_TRI_VERTS`) to avoid RX 6600 / RX 9070 XT 0-instance
+/// TLAS hangs. When `placed` is false (lightweight RT-off fallback, `14-minixs ccf6498`),
+/// allocates committed buffers directly and executes on a self-contained one-shot queue
+/// to avoid creating a 128 MiB `heaps` pool or re-entering `Host::new_list()` / `Host::execute()`.
 fn make_empty_with(
     host: &'static crate::host::Host,
     device: &ID3D12Device5,
     placed: bool,
 ) -> Option<(ID3D12Resource, u64)> {
-    let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+    let use_far_tri = empty_tlas_uses_far_triangle(host.is_amd(), crate::host::on_wine());
+    if !use_far_tri {
+        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            ..Default::default()
+        };
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: plain inputs, no descriptions.
+        unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        let structure = if placed {
+            buffer_in(
+                crate::heaps::Kind::CardPinned,
+                info.ResultDataMaxSizeInBytes,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                "ray tracing structure",
+            )?
+        } else {
+            committed_buffer(
+                host,
+                info.ResultDataMaxSizeInBytes,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                "ray tracing structure",
+            )?
+        };
+        let scratch = if placed {
+            buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?
+        } else {
+            committed_buffer(
+                host,
+                info.ScratchDataSizeInBytes.max(256),
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                "ray tracing scratch",
+            )?
+        };
+        crate::host::name(&structure, || "host ray tracing: the empty top level".into());
+        if placed {
+            let list = host.new_list().ok()?;
+            let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+            list.mark_gpu_work();
+            list.note_rt_write();
+            // SAFETY: an open list of ours and live buffers.
+            unsafe {
+                let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                    DestAccelerationStructureData: structure.GetGPUVirtualAddress(),
+                    Inputs: inputs,
+                    SourceAccelerationStructureData: 0,
+                    ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+                };
+                build_rtas(&l4, &desc, None);
+            }
+            list.keep(&scratch);
+            list.close();
+            host.execute(&[&list]);
+        } else {
+            build_empty_tlas_sync(&host.device, &structure, &scratch, &inputs)?;
+        }
+        return Some((structure, info.ResultDataMaxSizeInBytes));
+    }
+
+    // Native AMD Windows (`W37-A01`): build a dedicated far 4 m triangle BLAS + 1-instance
+    // `InstanceMask = 0` TLAS. Keep the BLAS alive for process lifetime so the TLAS never
+    // holds a dangling GPU virtual address.
+    struct KeepBlas(#[allow(dead_code)] ID3D12Resource);
+    // SAFETY: `ID3D12Resource` is free-threaded and lives for the process lifetime.
+    unsafe impl Send for KeepBlas {}
+    // SAFETY: as above.
+    unsafe impl Sync for KeepBlas {}
+    static KEPT_EMPTY_TLAS_BLAS: Mutex<Vec<KeepBlas>> = Mutex::new(Vec::new());
+
+    struct EventHandle(windows::Win32::Foundation::HANDLE);
+    impl Drop for EventHandle {
+        fn drop(&mut self) {
+            // SAFETY: valid event handle returned by `CreateEventW`.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+
+    const INST_OFFSET: usize = 64; // 16-byte aligned for `D3D12_RAYTRACING_INSTANCE_DESC`.
+    let verts = empty_tlas_far_tri_bytes();
+    let (upload, upload_gpu, mapped_ptr) = if placed {
+        let (buf, ptr) = host.shared_buffer(crate::hostmem::Pool::RayTracing, 256)?;
+        // SAFETY: live 256-byte persistently mapped upload buffer.
+        let gpu = unsafe { buf.GetGPUVirtualAddress() };
+        (buf, gpu, Some(ptr))
+    } else {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        };
+        let desc = legacy_rt_buffer_desc(256, D3D12_RESOURCE_FLAG_NONE);
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain committed 256-byte upload buffer.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut made,
+                )
+                .ok()?;
+        }
+        let buf = made?;
+        // SAFETY: live upload buffer queried for its GPU VA.
+        let gpu = unsafe { buf.GetGPUVirtualAddress() };
+        (buf, gpu, None)
+    };
+    crate::host::name(&upload, || "host ray tracing: empty TLAS far-triangle upload".into());
+
+    let blas_geom = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                Transform3x4: 0,
+                IndexFormat: DXGI_FORMAT_UNKNOWN,
+                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                IndexCount: 0,
+                VertexCount: 3,
+                IndexBuffer: 0,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                    StartAddress: upload_gpu,
+                    StrideInBytes: 12,
+                },
+            },
+        },
+    };
+    let blas_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+        NumDescs: 1,
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-        ..Default::default()
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+            pGeometryDescs: &blas_geom,
+        },
+    };
+    let mut blas_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    prebuild_rtas(device, &blas_inputs, std::slice::from_ref(&blas_geom), &mut blas_info);
+    let blas = if placed {
+        buffer_in(
+            crate::heaps::Kind::CardPinned,
+            blas_info.ResultDataMaxSizeInBytes,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            "ray tracing empty far-triangle BLAS",
+        )?
+    } else {
+        committed_buffer(
+            host,
+            blas_info.ResultDataMaxSizeInBytes,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            "ray tracing empty far-triangle BLAS",
+        )?
+    };
+    let blas_scratch = if placed {
+        buffer(
+            blas_info.ScratchDataSizeInBytes.max(256),
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            "ray tracing empty far-triangle BLAS scratch",
+        )?
+    } else {
+        committed_buffer(
+            host,
+            blas_info.ScratchDataSizeInBytes.max(256),
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            "ray tracing empty far-triangle BLAS scratch",
+        )?
+    };
+    crate::host::name(&blas, || "host ray tracing: empty TLAS far-triangle BLAS".into());
+    // SAFETY: live BLAS resource.
+    let blas_gpu = unsafe { blas.GetGPUVirtualAddress() };
+    let inst = empty_tlas_far_instance_bytes(blas_gpu);
+    if let Some(data) = mapped_ptr {
+        // SAFETY: 256-byte mapped upload buffer; offsets 0..36 and 64..128 are disjoint and in-bounds.
+        unsafe {
+            std::ptr::write_bytes(data, 0, 256);
+            std::ptr::copy_nonoverlapping(verts.as_ptr(), data, verts.len());
+            std::ptr::copy_nonoverlapping(inst.as_ptr(), data.add(INST_OFFSET), inst.len());
+        }
+    } else {
+        let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: plain Map/write/Unmap of the 256-byte committed upload buffer before GPU submission.
+        unsafe {
+            upload.Map(0, None, Some(&mut raw)).ok()?;
+            let data = raw.cast::<u8>();
+            std::ptr::write_bytes(data, 0, 256);
+            std::ptr::copy_nonoverlapping(verts.as_ptr(), data, verts.len());
+            std::ptr::copy_nonoverlapping(inst.as_ptr(), data.add(INST_OFFSET), inst.len());
+            upload.Unmap(0, None);
+        }
+    }
+
+    let tlas_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+        NumDescs: 1,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+            InstanceDescs: upload_gpu + INST_OFFSET as u64,
+        },
     };
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-    // SAFETY: plain inputs, no descriptions.
-    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+    // SAFETY: valid top-level inputs with 1 instance desc.
+    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&tlas_inputs, &mut info) };
     let structure = if placed {
         buffer_in(
             crate::heaps::Kind::CardPinned,
@@ -1153,7 +1399,11 @@ fn make_empty_with(
         )?
     };
     let scratch = if placed {
-        buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?
+        buffer(
+            info.ScratchDataSizeInBytes.max(256),
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            "ray tracing scratch",
+        )?
     } else {
         committed_buffer(
             host,
@@ -1168,22 +1418,126 @@ fn make_empty_with(
         let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
         list.mark_gpu_work();
         list.note_rt_write();
-        // SAFETY: an open list of ours and live buffers.
+        // SAFETY: open list of ours and live buffers; barrier orders BLAS write before TLAS read.
         unsafe {
-            let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            let blas_desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                DestAccelerationStructureData: blas_gpu,
+                Inputs: blas_inputs,
+                SourceAccelerationStructureData: 0,
+                ScratchAccelerationStructureData: blas_scratch.GetGPUVirtualAddress(),
+            };
+            build_rtas(&l4, &blas_desc, None);
+            rt_global_barrier(
+                &list,
+                [
+                    D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                    D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                ],
+                [
+                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+                ],
+            );
+            let tlas_desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                 DestAccelerationStructureData: structure.GetGPUVirtualAddress(),
-                Inputs: inputs,
+                Inputs: tlas_inputs,
                 SourceAccelerationStructureData: 0,
                 ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
             };
-            build_rtas(&l4, &desc, None);
+            build_rtas(&l4, &tlas_desc, None);
         }
+        list.keep(&upload);
+        list.keep(&blas);
+        list.keep(&blas_scratch);
         list.keep(&scratch);
         list.close();
         host.execute(&[&list]);
     } else {
-        build_empty_tlas_sync(&host.device, &structure, &scratch, &inputs)?;
+        // SAFETY: self-contained one-shot queue/allocator/list/fence; all buffers live across wait.
+        let ok = unsafe {
+            let queue: ID3D12CommandQueue = host
+                .device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .ok()?;
+            let allocator: ID3D12CommandAllocator = host
+                .device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .ok()?;
+            let list: ID3D12GraphicsCommandList4 = host
+                .device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                .ok()?;
+            let blas_desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                DestAccelerationStructureData: blas_gpu,
+                Inputs: blas_inputs,
+                SourceAccelerationStructureData: 0,
+                ScratchAccelerationStructureData: blas_scratch.GetGPUVirtualAddress(),
+            };
+            list.BuildRaytracingAccelerationStructure(&blas_desc, None);
+            if enhanced_barriers()
+                && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
+            {
+                let global = D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                    SyncAfter: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                    AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                    AccessAfter: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+                };
+                let group = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_GLOBAL,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
+                };
+                list7.Barrier(&[group]);
+            } else {
+                use std::mem::ManuallyDrop;
+                use windows::Win32::Graphics::Direct3D12::{
+                    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
+                    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    D3D12_RESOURCE_UAV_BARRIER,
+                };
+                let barrier = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: ManuallyDrop::new(None),
+                        }),
+                    },
+                };
+                list.ResourceBarrier(&[barrier]);
+            }
+            let tlas_desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                DestAccelerationStructureData: structure.GetGPUVirtualAddress(),
+                Inputs: tlas_inputs,
+                SourceAccelerationStructureData: 0,
+                ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+            };
+            list.BuildRaytracingAccelerationStructure(&tlas_desc, None);
+            list.Close().ok()?;
+            let raw_list: ID3D12CommandList = list.cast().ok()?;
+            queue.ExecuteCommandLists(&[Some(raw_list)]);
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+            let event = EventHandle(
+                windows::Win32::System::Threading::CreateEventW(None, false, false, None).ok()?,
+            );
+            fence.SetEventOnCompletion(1, event.0).ok()?;
+            queue.Signal(&fence, 1).ok()?;
+            let wait = windows::Win32::System::Threading::WaitForSingleObject(
+                event.0,
+                windows::Win32::System::Threading::INFINITE,
+            );
+            (wait == windows::Win32::Foundation::WAIT_OBJECT_0).then_some(())
+        };
+        ok?;
     }
+    KEPT_EMPTY_TLAS_BLAS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(KeepBlas(blas));
     Some((structure, info.ResultDataMaxSizeInBytes))
 }
 
@@ -25626,6 +25980,39 @@ mod live_parts_tests {
         assert_eq!(raw.len(), 36);
         assert_eq!(&raw[12..16], &STAND_IN_TRI_WIDE.to_le_bytes());
         assert_eq!(&raw[28..32], &STAND_IN_TRI_WIDE.to_le_bytes());
+
+        // `W37-A01`: empty-TLAS far 4 m triangle BLAS must stay strictly distinct from `STAND_IN_TRI_VERTS`.
+        use super::{
+            EMPTY_TLAS_FAR_EDGE, EMPTY_TLAS_FAR_ORIGIN, EMPTY_TLAS_FAR_TRI_VERTS,
+            empty_tlas_far_instance_bytes, empty_tlas_far_tri_bytes,
+            empty_tlas_uses_far_triangle,
+        };
+        assert!(empty_tlas_uses_far_triangle(true, false));
+        assert!(!empty_tlas_uses_far_triangle(true, true));
+        assert!(!empty_tlas_uses_far_triangle(false, false));
+        assert!(!empty_tlas_uses_far_triangle(false, true));
+        assert_ne!(EMPTY_TLAS_FAR_TRI_VERTS, STAND_IN_TRI_VERTS);
+        assert_eq!(EMPTY_TLAS_FAR_EDGE, 4.0);
+        for &c in &EMPTY_TLAS_FAR_TRI_VERTS {
+            assert!(!c.is_nan() && !c.is_infinite() && c >= EMPTY_TLAS_FAR_ORIGIN);
+        }
+        let dx = EMPTY_TLAS_FAR_TRI_VERTS[3] - EMPTY_TLAS_FAR_TRI_VERTS[0];
+        let dy = EMPTY_TLAS_FAR_TRI_VERTS[7] - EMPTY_TLAS_FAR_TRI_VERTS[1];
+        assert_eq!(dx, 4.0);
+        assert_eq!(dy, 4.0);
+        assert_eq!(0.5_f32 * dx * dy, 8.0);
+        let far_raw = empty_tlas_far_tri_bytes();
+        assert_eq!(&far_raw[0..4], &EMPTY_TLAS_FAR_ORIGIN.to_le_bytes());
+        assert_eq!(&far_raw[12..16], &(EMPTY_TLAS_FAR_ORIGIN + 4.0).to_le_bytes());
+        assert_eq!(&far_raw[28..32], &(EMPTY_TLAS_FAR_ORIGIN + 4.0).to_le_bytes());
+        let blas_gpu = 0x0000_0001_2345_6700_u64;
+        let inst = empty_tlas_far_instance_bytes(blas_gpu);
+        assert_eq!(f32::from_le_bytes(inst[0..4].try_into().unwrap()), 1.0);
+        assert_eq!(f32::from_le_bytes(inst[20..24].try_into().unwrap()), 1.0);
+        assert_eq!(f32::from_le_bytes(inst[40..44].try_into().unwrap()), 1.0);
+        assert_eq!(u32::from_le_bytes(inst[48..52].try_into().unwrap()), 0); // ID=0, Mask=0
+        assert_eq!(u32::from_le_bytes(inst[52..56].try_into().unwrap()), 0); // HitGroup=0, Flags=0
+        assert_eq!(u64::from_le_bytes(inst[56..64].try_into().unwrap()), blas_gpu);
 
         assert!(!va_reserve_needed(0, VA_TITLE_HIGHEST));
         assert!(va_reserve_needed(0x20_0000, VA_TITLE_HIGHEST));
