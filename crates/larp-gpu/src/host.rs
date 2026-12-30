@@ -3624,6 +3624,14 @@ fn copies_apart_single_buf(copies: &[(usize, u64, u64)]) -> Option<Vec<(usize, u
             if let Some(winner) = best {
                 let skip = pos - copies[winner].1;
                 let piece_len = next - pos;
+                if head[winner] != 0 {
+                    let prev = &mut parts[(tail[winner] - 1) as usize];
+                    if prev.0 + prev.1 == skip {
+                        prev.1 += piece_len;
+                        pos = next;
+                        continue;
+                    }
+                }
                 let id = (parts.len() + 1) as u32;
                 parts.push((skip, piece_len, 0));
                 if head[winner] == 0 {

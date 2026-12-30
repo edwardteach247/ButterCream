@@ -821,10 +821,18 @@ mod tests {
         assert!(!sm66_capable_from_caps(0, true));
         assert!(!sm66_capable_from_caps(0x66, false));
         assert!(!sm66_capable_from_caps(0x68, false));
-        // Headless unit test without D3D12CreateDevice fails closed.
-        assert_eq!(sm66_capability_known(), None);
-        assert!(!sm66_capable());
+        // When no D3D12 device has been initialized yet in this test process,
+        // capability queries fail closed; if a parallel GPU test already initialized
+        // the host device, `sm66_capable()` must match `sm66_capability_known()`.
         assert!(!direct_sm66_bindless_enabled());
-        assert!(!user_data_dense_enabled());
+        match sm66_capability_known() {
+            None => {
+                assert!(!sm66_capable());
+                assert!(!user_data_dense_enabled());
+            }
+            Some(cap) => {
+                assert_eq!(sm66_capable(), cap);
+            }
+        }
     }
 }

@@ -6271,6 +6271,8 @@ mod working_set_tests {
 
     #[test]
     fn late_partial_commit_in_64k_placeholder_commits_and_rolls_back_on_error() {
+        let _zlib_guard =
+            super::super::dstorage::GLOBAL_ZLIB_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = XMEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let size = 4 * PAGE;
         let base_ptr = XMemVirtualAlloc(std::ptr::null_mut(), size, PAGES_64K, GRAPHICS, PAGE_NOACCESS);
@@ -6403,8 +6405,15 @@ mod working_set_tests {
     fn guard_armed_while_view_unmaps_does_not_outlive_it() {
         let _guard = XMEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let size = 4 * PAGE;
-        let base_ptr =
-            XMemVirtualAlloc(std::ptr::null_mut(), size, PAGES_64K, GRAPHICS, PAGE_NOACCESS);
+        // Use a coalesced (non-leaf) 32-bit reservation so mapping/unmapping page 1
+        // lifts, rejoins, and cuts the view covering `base` as asserted below.
+        let base_ptr = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            size,
+            PAGES_64K,
+            GRAPHICS | ADDRESS_32BIT,
+            PAGE_NOACCESS,
+        );
         assert!(!base_ptr.is_null());
         let base = base_ptr as usize;
         let (mut count, mut p) = (2usize, [0usize; 2]);

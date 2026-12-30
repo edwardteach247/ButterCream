@@ -159,33 +159,38 @@ struct IrShard {
 static IR_SHARDS_CACHE: LazyLock<[RwLock<IrShard>; IR_SHARDS]> =
     LazyLock::new(|| std::array::from_fn(|_| RwLock::new(IrShard::default())));
 
-/// Constant-time structural fingerprint over an impulse response slice (length,
-/// head 8, tail 8, and 32 evenly spaced samples) so repeat activations at the
-/// same pointer/length skip full `blake3` hashing and global mutex locking.
+/// Full-slice 4-lane 64-bit fingerprint over every bit of an impulse response
+/// so repeat activations at the same pointer/length skip `blake3` without ever
+/// aliasing mutated or reused buffers that differ only in sparse spectral bins.
 fn quick_ir_fingerprint(raw: &[f32]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (raw.len() as u64);
-    let mix = |h: &mut u64, v: u32| {
-        *h ^= u64::from(v);
-        *h = h.wrapping_mul(0x0100_0000_01b3);
-    };
-    let len = raw.len();
-    if len <= 64 {
-        for &x in raw {
-            mix(&mut h, x.to_bits());
-        }
-        return h;
+    const K0: u64 = 0x9E37_79B9_7F4A_7C15;
+    const K1: u64 = 0xBF58_476D_1CE4_E5B9;
+    const K2: u64 = 0x94D0_49BB_1331_11EB;
+    const K3: u64 = 0xD6E8_FEB8_6659_FD93;
+    let mut h0 = K0 ^ (raw.len() as u64);
+    let mut h1 = K1.wrapping_add(raw.len() as u64);
+    let mut h2 = K2;
+    let mut h3 = K3;
+    let mut chunks = raw.chunks_exact(8);
+    for c in &mut chunks {
+        let w0 = u64::from(c[0].to_bits()) | (u64::from(c[1].to_bits()) << 32);
+        let w1 = u64::from(c[2].to_bits()) | (u64::from(c[3].to_bits()) << 32);
+        let w2 = u64::from(c[4].to_bits()) | (u64::from(c[5].to_bits()) << 32);
+        let w3 = u64::from(c[6].to_bits()) | (u64::from(c[7].to_bits()) << 32);
+        h0 = (h0 ^ w0).rotate_left(27).wrapping_mul(K0);
+        h1 = (h1 ^ w1).rotate_left(31).wrapping_mul(K1);
+        h2 = (h2 ^ w2).rotate_left(29).wrapping_mul(K2);
+        h3 = (h3 ^ w3).rotate_left(33).wrapping_mul(K3);
     }
-    for &x in &raw[..8] {
-        mix(&mut h, x.to_bits());
+    for &x in chunks.remainder() {
+        h0 = (h0 ^ u64::from(x.to_bits())).rotate_left(23).wrapping_mul(K0);
     }
-    for i in 0..32usize {
-        let idx = (i * (len - 1)) / 31;
-        mix(&mut h, raw[idx].to_bits());
-    }
-    for &x in &raw[len - 8..] {
-        mix(&mut h, x.to_bits());
-    }
-    h
+    let mut h = (h0 ^ h1.rotate_left(17)) ^ (h2.rotate_left(37) ^ h3.rotate_left(51));
+    h ^= h >> 30;
+    h = h.wrapping_mul(K1);
+    h ^= h >> 27;
+    h = h.wrapping_mul(K2);
+    h ^ (h >> 31)
 }
 
 fn parse_cached_ir(raw: &[f32], block: usize) -> Option<Arc<convolve::IrSpectrum>> {

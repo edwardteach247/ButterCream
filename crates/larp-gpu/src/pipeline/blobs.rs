@@ -6823,10 +6823,11 @@ mod w9_blobs_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        // Held existing non-empty file + !replace -> Placed::There, tmp removed.
+        // Held existing valid (> HEADER byte) file + !replace -> Placed::There, tmp removed.
         let path = dir.join("blob1");
         let tmp = dir.join("blob1.tmp");
-        std::fs::write(&path, b"theirs").unwrap();
+        let theirs = vec![b't'; HEADER + 8];
+        std::fs::write(&path, &theirs).unwrap();
         std::fs::write(&tmp, b"mine").unwrap();
         let holder = hold_exclusive(&path);
         let mut waits = Vec::new();
@@ -6837,7 +6838,7 @@ mod w9_blobs_tests {
         );
         drop(holder);
         assert!(!tmp.exists());
-        assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+        assert_eq!(std::fs::read(&path).unwrap(), theirs);
 
         // Held file + replace=true -> Err, tmp removed, original preserved.
         std::fs::write(&tmp, b"new").unwrap();
@@ -6845,7 +6846,7 @@ mod w9_blobs_tests {
         assert!(place(&tmp, &path, true, |_| ()).is_err());
         drop(holder);
         assert!(!tmp.exists());
-        assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+        assert_eq!(std::fs::read(&path).unwrap(), theirs);
 
         // Transient hold released on first retry -> Placed::Renamed.
         std::fs::write(&tmp, b"fresh").unwrap();
@@ -6854,13 +6855,21 @@ mod w9_blobs_tests {
         assert!(!tmp.exists());
         assert_eq!(std::fs::read(&path).unwrap(), b"fresh");
 
-        // Empty held file is never accepted as Placed::There.
+        // Empty or truncated (<= HEADER) held file is never accepted as Placed::There.
         let empty = dir.join("empty");
         let empty_tmp = dir.join("empty.tmp");
         std::fs::write(&empty, b"").unwrap();
         std::fs::write(&empty_tmp, b"data").unwrap();
         let holder = hold_exclusive(&empty);
         assert!(place(&empty_tmp, &empty, false, |_| ()).is_err());
+        drop(holder);
+
+        let trunc = dir.join("trunc");
+        let trunc_tmp = dir.join("trunc.tmp");
+        std::fs::write(&trunc, vec![b'x'; HEADER]).unwrap();
+        std::fs::write(&trunc_tmp, b"data").unwrap();
+        let holder = hold_exclusive(&trunc);
+        assert!(place(&trunc_tmp, &trunc, false, |_| ()).is_err());
         drop(holder);
 
         let _ = std::fs::remove_dir_all(&dir);

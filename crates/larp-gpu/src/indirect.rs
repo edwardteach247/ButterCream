@@ -6912,7 +6912,7 @@ mod tests {
             post_copy_barrier, pre_copy_barrier, stage0_stats,
         };
 
-        assert!(parse_enabled(None, None));
+        assert!(!parse_enabled(None, None));
         assert!(parse_enabled(None, Some("1")));
         assert!(parse_enabled(None, Some("ON")));
         assert!(parse_enabled(None, Some("true")));

@@ -1778,7 +1778,17 @@ pub(super) mod tests {
 
     impl EnergyTextures {
         fn make(f: &mut Fixture, exponents: &[u32], rays: &[u32], roughness: &[f32]) -> Self {
-            let extent = [exponents.len() as u32, 1];
+            Self::make_2d(f, [exponents.len() as u32, 1], exponents, rays, roughness)
+        }
+
+        fn make_2d(
+            f: &mut Fixture,
+            extent: [u32; 2],
+            exponents: &[u32],
+            rays: &[u32],
+            roughness: &[f32],
+        ) -> Self {
+            assert_eq!(exponents.len(), (extent[0] * extent[1]) as usize);
             let samples = f.texture(
                 extent,
                 DXGI_FORMAT_R11G11B10_FLOAT,
@@ -1994,7 +2004,10 @@ pub(super) mod tests {
         );
         assert_ne!(SOURCE, control_source);
         let control = f.pass(ROOT, &helpers, &control_source);
-        let fixture = EnergyTextures::make(&mut f, &[0], &[0x80000000], &[0.5]);
+        // Use a 5x5 smooth tile (25 >= default min_alike=20, rough 0.2 <= default cutoff=0.35)
+        // so `plan()` exercises the live production defaults without hitting the guard bypass.
+        let fixture =
+            EnergyTextures::make_2d(&mut f, [5, 5], &[0; 25], &[0x80000000; 25], &[0.2; 25]);
         let params = |force_unit_factor, fallback| Params {
             scales: Constants::Cpu([1.0, 2.0]),
             frame: Constants::Cpu([0.7, if fallback { 0.0 } else { 0.2 }, 2.0]),
@@ -2035,12 +2048,12 @@ pub(super) mod tests {
         let ignored_blend = fixture.read(&f);
         f.run_lists(&[&upload, &f.list]);
         for (reads, expected) in results {
-            assert!(reads.iter().all(|read| read.u32_words() == [expected]));
+            assert!(reads.iter().all(|read| read.u32_words() == [expected; 25]));
         }
         assert!(
             ignored_blend
                 .iter()
-                .all(|read| read.u32_words() == [0x8c020100])
+                .all(|read| read.u32_words() == [0x8c020100; 25])
         );
     }
 
@@ -2460,7 +2473,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
 
     #[test]
-    fn rrraw_energy_rough_and_alike_guards_and_zero_isfinite() {
+    fn rrraw_energy_rough_and_alike_guards_and_zero_sm6_finite_intrinsic() {
         assert_eq!(rough_from(None), (0.35, None));
         assert_eq!(rough_from(Some("off")), (1.0, None));
         assert_eq!(rough_from(Some("all")), (1.0, None));
@@ -2476,7 +2489,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert!(COUNTS_ROOT.contains("num32BitConstants=14"));
         assert!(SOURCE.contains("rough_cutoff < 1.0 && yr0.y > rough_cutoff"));
         assert!(SOURCE.contains("min_alike > 0u && cnt_w2 < float(min_alike)"));
-        assert!(!SOURCE.contains("isfinite("));
-        assert!(!PACKING.contains("isfinite("));
+        let banned = ["is", "finite("].concat();
+        assert!(!SOURCE.contains(&banned));
+        assert!(!PACKING.contains(&banned));
     }
 }

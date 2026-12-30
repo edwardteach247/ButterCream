@@ -8846,6 +8846,11 @@ pub(crate) fn try_release_zlib_cache_on_oom() -> u64 {
     zlib_ram_cache().try_clear_lockfree()
 }
 
+/// Serializes unit tests that mutate or observe the process-global `zlib_ram_cache()`
+/// against OOM-reclaim unit tests in `xmem` that invoke `try_release_zlib_cache_on_oom()`.
+#[cfg(test)]
+pub(crate) static GLOBAL_ZLIB_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ZlibKey {
     File(store::Key),
@@ -12775,6 +12780,7 @@ mod queue_tests {
 
     #[test]
     fn non_ioring_zlib_cache_hit_skips_io_and_counts_once() {
+        let _zlib_guard = GLOBAL_ZLIB_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let skipped0 = ZLIB_CACHE_IO_SKIPPED.load(Ordering::Relaxed);
         let non_io0 = ZLIB_CACHE_NON_IORING_IO_SKIPPED.load(Ordering::Relaxed);
         record_zlib_cache_hit_io_skip(false);
