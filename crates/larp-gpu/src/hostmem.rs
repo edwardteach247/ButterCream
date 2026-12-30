@@ -499,7 +499,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, warn_first: bool) {
                     let cardpinned = crate::heaps::card_pinned_bytes();
                     let (owned_comm, uploaded_uav) = crate::host::pool_copies_committed_bytes();
                     format!(
-                        "{} {} (owned_slab_live_bytes={} owned_slab_reserved_bytes={} cardpinned_bytes={} owned_committed_bytes={} uploaded_uav_bytes={})",
+                        "{} {} (owned_slab_live_bytes={} owned_slab_reserved_bytes={} cardpinned_all_pools_bytes={} owned_committed_cum_bytes={} uploaded_uav_cum_bytes={})",
                         p.name(),
                         mb(b),
                         slab_live,

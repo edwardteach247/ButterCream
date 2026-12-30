@@ -960,9 +960,11 @@ fn fits_growth(used: u64, grown: u64, bytes: u64, target: u64) -> bool {
 }
 
 /// `< 10 GiB` discrete `NonLocal` spill hysteresis latch thresholds (`PEG-12b` `[CLEAN-ROOM]`):
-/// asserts `+1` mip-drop bias once `non_local_used >= 1,152 MiB` and releases only at `<= 864 MiB`.
+/// asserts `+1` mip-drop bias only after `non_local_used >= 1,152 MiB` stays sustained for
+/// `NON_LOCAL_SPILL_HOLD_MS` (`BNT-096`), and releases only at `<= 864 MiB`.
 const NON_LOCAL_SPILL_ON_BYTES: u64 = 1_152 << 20;
 const NON_LOCAL_SPILL_OFF_BYTES: u64 = 864 << 20;
+const NON_LOCAL_SPILL_HOLD_MS: u64 = 2_000;
 
 #[inline]
 const fn non_local_spill_eligible(discrete: bool, local_budget: u64, dedicated: u64) -> bool {
@@ -975,11 +977,12 @@ const fn non_local_spill_eligible(discrete: bool, local_budget: u64, dedicated: 
 struct NonLocalSpillLatch {
     latched: bool,
     latches: u64,
+    on_since_ms: Option<u64>,
 }
 
 impl NonLocalSpillLatch {
     const fn new() -> Self {
-        Self { latched: false, latches: 0 }
+        Self { latched: false, latches: 0, on_since_ms: None }
     }
 
     /// Steps the hysteresis latch and returns `(latched, edge_changed)`.
@@ -989,22 +992,34 @@ impl NonLocalSpillLatch {
         local_budget: u64,
         dedicated: u64,
         non_local_used: u64,
+        now_ms: u64,
     ) -> (bool, bool) {
         if !non_local_spill_eligible(discrete, local_budget, dedicated) {
             let changed = self.latched;
             self.latched = false;
+            self.on_since_ms = None;
             return (false, changed);
         }
-        if !self.latched && non_local_used >= NON_LOCAL_SPILL_ON_BYTES {
-            self.latched = true;
-            self.latches = self.latches.saturating_add(1);
-            return (true, true);
+        if !self.latched {
+            if non_local_used >= NON_LOCAL_SPILL_ON_BYTES {
+                let since = *self.on_since_ms.get_or_insert(now_ms);
+                if now_ms.saturating_sub(since) >= NON_LOCAL_SPILL_HOLD_MS {
+                    self.latched = true;
+                    self.on_since_ms = None;
+                    self.latches = self.latches.saturating_add(1);
+                    return (true, true);
+                }
+            } else {
+                self.on_since_ms = None;
+            }
+            return (false, false);
         }
-        if self.latched && non_local_used <= NON_LOCAL_SPILL_OFF_BYTES {
+        if non_local_used <= NON_LOCAL_SPILL_OFF_BYTES {
             self.latched = false;
+            self.on_since_ms = None;
             return (false, true);
         }
-        (self.latched, false)
+        (true, false)
     }
 }
 
@@ -1772,6 +1787,7 @@ fn commit_look_sample(
     placed_at_start: u64,
     sample: LookSample<'_>,
 ) -> LookRefresh {
+    let look_now_ms = spike_now_ms();
     let mut spill_edge = None;
     l.figures = sample.figures.map(|mut s| {
         let (latched, changed) = l.non_local_spill.observe(
@@ -1779,6 +1795,7 @@ fn commit_look_sample(
             s.local.budget,
             sample.dedicated,
             s.non_local_used,
+            look_now_ms,
         );
         s.non_local_spill_latched = latched;
         if changed {
@@ -1792,7 +1809,6 @@ fn commit_look_sample(
     });
     let raw_local = sample.raw_local;
     let sample_gen = sample.sample_guard.finish(raw_local.is_some());
-    let look_now_ms = spike_now_ms();
     if let Some((raw_used, raw_budget)) = raw_local {
         LAST_RAW_USAGE.store(raw_used, Relaxed);
         LAST_RAW_BUDGET.store(raw_budget, Relaxed);
@@ -4895,45 +4911,54 @@ mod tests {
     #[test]
     fn non_local_spill_latch_gates_discrete_sub_10gib_with_hysteresis_and_uma_exclusion() {
         use super::{
-            Figures, NON_LOCAL_SPILL_OFF_BYTES, NON_LOCAL_SPILL_ON_BYTES, NonLocalSpillLatch,
-            Snapshot,
+            Figures, NON_LOCAL_SPILL_HOLD_MS, NON_LOCAL_SPILL_OFF_BYTES, NON_LOCAL_SPILL_ON_BYTES,
+            NonLocalSpillLatch, Snapshot,
         };
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
 
         // Discrete >= 10 GiB (both local.budget and dedicated) never latches.
         let mut high = NonLocalSpillLatch::new();
-        assert_eq!(high.observe(true, 10 * GIB, 10 * GIB, 2 * GIB), (false, false));
-        assert_eq!(high.observe(true, 16 * GIB, 16 * GIB, 4 * GIB), (false, false));
+        assert_eq!(high.observe(true, 10 * GIB, 10 * GIB, 2 * GIB, 0), (false, false));
+        assert_eq!(high.observe(true, 16 * GIB, 16 * GIB, 4 * GIB, 5_000), (false, false));
         assert_eq!(high.latches, 0);
 
         // UMA (`discrete = false`) and zero budget are strictly excluded even with huge non_local_used.
         let mut uma = NonLocalSpillLatch::new();
-        assert_eq!(uma.observe(false, 8 * GIB, 8 * GIB, 2 * GIB), (false, false));
-        assert_eq!(uma.observe(true, 0, 8 * GIB, 2 * GIB), (false, false));
+        assert_eq!(uma.observe(false, 8 * GIB, 8 * GIB, 2 * GIB, 0), (false, false));
+        assert_eq!(uma.observe(true, 0, 8 * GIB, 2 * GIB, 5_000), (false, false));
         assert_eq!(uma.latches, 0);
 
-        // Discrete < 10 GiB: latches ON at 1,152 MiB, holds inside (864, 1,152), releases at <= 864 MiB.
+        // Discrete < 10 GiB: single transient spike < HOLD_MS is rejected; sustained >= ON for
+        // HOLD_MS latches ON, holds inside (864, 1,152), releases at <= 864 MiB.
         let mut low = NonLocalSpillLatch::new();
-        assert_eq!(low.observe(true, 8 * GIB, 8 * GIB, NON_LOCAL_SPILL_ON_BYTES - 1), (false, false));
-        assert_eq!(low.observe(true, 8 * GIB, 8 * GIB, NON_LOCAL_SPILL_ON_BYTES), (true, true));
+        assert_eq!(low.observe(true, 8 * GIB, 8 * GIB, NON_LOCAL_SPILL_ON_BYTES - 1, 0), (false, false));
+        assert_eq!(low.observe(true, 8 * GIB, 8 * GIB, NON_LOCAL_SPILL_ON_BYTES, 100), (false, false));
+        assert_eq!(low.observe(true, 8 * GIB, 8 * GIB, NON_LOCAL_SPILL_ON_BYTES, 100 + NON_LOCAL_SPILL_HOLD_MS - 1), (false, false));
+        // Brief dip below ON resets the hold timer.
+        assert_eq!(low.observe(true, 8 * GIB, 8 * GIB, NON_LOCAL_SPILL_ON_BYTES - MIB, 100 + NON_LOCAL_SPILL_HOLD_MS), (false, false));
+        assert_eq!(low.latches, 0);
+        assert_eq!(low.observe(true, 8 * GIB, 8 * GIB, NON_LOCAL_SPILL_ON_BYTES, 3_000), (false, false));
+        assert_eq!(low.observe(true, 8 * GIB, 8 * GIB, NON_LOCAL_SPILL_ON_BYTES, 3_000 + NON_LOCAL_SPILL_HOLD_MS), (true, true));
         assert_eq!(low.latches, 1);
         // Deadband holds latched ON with zero extra latch transitions.
-        assert_eq!(low.observe(true, 8 * GIB, 8 * GIB, NON_LOCAL_SPILL_ON_BYTES - MIB), (true, false));
-        assert_eq!(low.observe(true, 8 * GIB, 8 * GIB, NON_LOCAL_SPILL_OFF_BYTES + 1), (true, false));
+        assert_eq!(low.observe(true, 8 * GIB, 8 * GIB, NON_LOCAL_SPILL_ON_BYTES - MIB, 6_000), (true, false));
+        assert_eq!(low.observe(true, 8 * GIB, 8 * GIB, NON_LOCAL_SPILL_OFF_BYTES + 1, 7_000), (true, false));
         assert_eq!(low.latches, 1);
         // Releases OFF at <= 864 MiB.
-        assert_eq!(low.observe(true, 8 * GIB, 8 * GIB, NON_LOCAL_SPILL_OFF_BYTES), (false, true));
+        assert_eq!(low.observe(true, 8 * GIB, 8 * GIB, NON_LOCAL_SPILL_OFF_BYTES, 8_000), (false, true));
         assert_eq!(low.latches, 1);
-        // Re-latching increments counter.
-        assert_eq!(low.observe(true, 8 * GIB, 8 * GIB, NON_LOCAL_SPILL_ON_BYTES + MIB), (true, true));
+        // Re-latching requires sustained HOLD_MS and increments counter.
+        assert_eq!(low.observe(true, 8 * GIB, 8 * GIB, NON_LOCAL_SPILL_ON_BYTES + MIB, 9_000), (false, false));
+        assert_eq!(low.observe(true, 8 * GIB, 8 * GIB, NON_LOCAL_SPILL_ON_BYTES + MIB, 9_000 + NON_LOCAL_SPILL_HOLD_MS), (true, true));
         assert_eq!(low.latches, 2);
         // Budget rising >= 10 GiB on a >= 10 GiB card immediately clears the latch.
-        assert_eq!(low.observe(true, 12 * GIB, 12 * GIB, NON_LOCAL_SPILL_ON_BYTES + MIB), (false, true));
+        assert_eq!(low.observe(true, 12 * GIB, 12 * GIB, NON_LOCAL_SPILL_ON_BYTES + MIB, 12_000), (false, true));
 
-        // Simulated --card-budget < 10 GiB on a 12 GiB discrete card also engages the latch.
+        // Simulated --card-budget < 10 GiB on a 12 GiB discrete card also engages the latch after HOLD_MS.
         let mut capped = NonLocalSpillLatch::new();
-        assert_eq!(capped.observe(true, 8 * GIB, 12 * GIB, NON_LOCAL_SPILL_ON_BYTES), (true, true));
+        assert_eq!(capped.observe(true, 8 * GIB, 12 * GIB, NON_LOCAL_SPILL_ON_BYTES, 0), (false, false));
+        assert_eq!(capped.observe(true, 8 * GIB, 12 * GIB, NON_LOCAL_SPILL_ON_BYTES, NON_LOCAL_SPILL_HOLD_MS), (true, true));
 
         // Snapshot::spill_pressure / under_pressure propagate the latch on discrete only.
         let local_calm = Figures { budget: 8 * GIB, system: 8 * GIB, used: 4 * GIB };

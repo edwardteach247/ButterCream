@@ -123,14 +123,17 @@ const TIGHT_DXR_TILE_HEAP: u64 = 8 << 20;
 /// - DXR GPUs keep `CardPinned` (max common slab `DECODE_SLAB = 2 MiB`) at `4 MiB` (shrunk from `16 MiB`;
 ///   `2 MiB` doubled heap churn under `4K PortWatch` VRAM pressure: `26 / 1.3s -> 157 / 7.6s` in `sbd0`,
 ///   `267 / 13.7s` in `base-r2`, `BNT-068`), and `CardTilesFixed` (`POOL_CHUNK = 256 KiB`, `BLOCK_CHUNK = 64 KiB`) `4 -> 1 MiB`.
-/// - Non-DXR GPUs (8 GB Pascal) shrink `CardPinned` `32 -> 4 MiB` (`cyc85-tv-nondxr`:
-///   `pinned 4/256 -> 1/128 MB [99.2% packed]`, `Mem max -578 MiB`, `PM_G -13.6%`, `>=100ms -51.4%`).
+/// - Non-DXR GPUs (8 GB Pascal) and `ultra_low_vram` (`<= 4.5 GiB`) shrink `CardPinned`
+///   to `4 MiB` (`cyc85-tv-nondxr`: `pinned 4/256 -> 1/128 MB [99.2% packed]`,
+///   `Mem max -578 MiB`, `PM_G -13.6%`, `>=100ms -51.4%`; prevents `3 GB` Maxwell from
+///   inheriting `8 MiB` `card_heap_bytes` while `8 GB` gets `4 MiB`).
 const TIGHT_DXR_PINNED_HEAP: u64 = 4 << 20;
 const TIGHT_NON_DXR_PINNED_HEAP: u64 = 4 << 20;
 const TIGHT_DXR_RT_TILE_HEAP: u64 = 1 << 20;
 
 #[inline]
 const fn pinned_heap_bytes_for(
+    ultra_low_vram: bool,
     tight_vram: bool,
     tight_dxr_vram: bool,
     card_heap_bytes: u64,
@@ -140,7 +143,7 @@ const fn pinned_heap_bytes_for(
         card_heap_bytes
     } else if tight_dxr_vram {
         TIGHT_DXR_PINNED_HEAP
-    } else if tight_vram {
+    } else if ultra_low_vram || tight_vram {
         TIGHT_NON_DXR_PINNED_HEAP
     } else {
         card_heap_bytes
@@ -268,7 +271,13 @@ fn resolve_heap_tier_full(
         tight_dxr_vram,
         budget_mb: budget >> 20,
         card_heap_bytes,
-        pinned_heap_bytes: pinned_heap_bytes_for(tight_vram, tight_dxr_vram, card_heap_bytes, card_env),
+        pinned_heap_bytes: pinned_heap_bytes_for(
+            ultra_low_vram,
+            tight_vram,
+            tight_dxr_vram,
+            card_heap_bytes,
+            card_env,
+        ),
         rt_tiles_4mb: rt_tile_heap_4mb_for(compact_tile_heaps, rt_env),
         rt_tile_heap_bytes: rt_tile_heap_bytes_for(tight_dxr_vram, card_env, rt_env),
         geom_heap_bytes: tile_pool_heap_bytes_for(ultra_low_vram, tight_vram, card_heap_bytes, card_env, geom_env_mb),
@@ -919,7 +928,8 @@ const UPLOAD_GROW_LIMIT: Duration = Duration::from_secs(2);
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Heaps released per `Kind` since startup (for `compact::tick` & RAM stats).
 static GONE_BY_KIND: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
-/// Stage-0 read-only observability counter for live `Kind::CardPinned` heap bytes.
+/// Stage-0 read-only observability counter for live `Kind::CardPinned` heap bytes
+/// across ALL pools (not solely `Pool::Copies`).
 static CARD_PINNED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
@@ -930,7 +940,7 @@ fn note_heap_gone(kind: usize, hs: u64) {
     }
 }
 
-/// Live `Kind::CardPinned` heap bytes allocated in the pool (lock-free, Stage-0 telemetry).
+/// Live `Kind::CardPinned` heap bytes allocated across ALL pools (lock-free, Stage-0 telemetry).
 #[inline]
 pub(crate) fn card_pinned_bytes() -> u64 {
     CARD_PINNED_BYTES.load(Ordering::Relaxed)
@@ -3830,8 +3840,11 @@ mod tests {
         assert_eq!(rtx_12g.rt_tile_heap_bytes, 4 << 20);
         assert!(!rtx_12g.rt_tiles_4mb);
         let ulv_check = resolve_heap_tier_full(Some(fig(2_494)), None, None, None, None, false);
-        assert_eq!(ulv_check.pinned_heap_bytes, 8 << 20);
+        assert_eq!(ulv_check.pinned_heap_bytes, 4 << 20);
         assert_eq!(ulv_check.rt_tile_heap_bytes, 4 << 20);
+        let ulv_dxr_check = resolve_heap_tier_full(Some(fig(2_494)), None, None, None, None, true);
+        assert_eq!(ulv_dxr_check.pinned_heap_bytes, 4 << 20);
+        assert_eq!(ulv_card_off.pinned_heap_bytes, 32 << 20);
         assert_eq!(heap_size(Kind::Upload), 64 << 20);
         assert!(warm_threshold(Kind::Upload) > MOST);
         assert_eq!(warm_threshold(Kind::CardGeometry), 24 << 20);

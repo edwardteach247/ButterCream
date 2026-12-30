@@ -3665,8 +3665,8 @@ pub(crate) fn memory_line() {
     let cardpinned = crate::heaps::card_pinned_bytes();
     let (owned_comm, uploaded_uav) = crate::host::pool_copies_committed_bytes();
     tracing::info!(
-        "  Pool::Copies breakdown: owned_slab_live_bytes={} owned_slab_reserved_bytes={} cardpinned_bytes={} \
-         owned_committed_bytes={} uploaded_uav_bytes={}",
+        "  Pool::Copies breakdown: owned_slab_live_bytes={} owned_slab_reserved_bytes={} cardpinned_all_pools_bytes={} \
+         owned_committed_cum_bytes={} uploaded_uav_cum_bytes={}",
         slab_live,
         slab_res,
         cardpinned,

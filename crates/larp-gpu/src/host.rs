@@ -13646,6 +13646,10 @@ const INDIRECT_SPARE_MOST: u64 = 64 << 20;
 /// Bounded `4 MiB` floor (`64 x 64 KiB` = 1 `CardPinned` heap) kept under
 /// `low_vram() && over_target()` (not hard `over_budget()`) to prevent churn.
 const INDIRECT_SPARE_PRESSURE_MOST: u64 = 4 << 20;
+/// Bounded `2 MiB` floor (`32 x 64 KiB` = 1/2 of one 4 MiB ultra-low-VRAM
+/// `CardPinned` heap = 0.067% of 3 GB) kept under hard `over_budget()` to stop
+/// continuous `CreatePlacedResource`/drop churn without starving VRAM.
+const INDIRECT_SPARE_OVER_BUDGET_MOST: u64 = 2 << 20;
 static INDIRECT_SPARE: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
 /// Stage 0 counter: overflow indirect-arg scratch buffers routed to
 /// async reaping (`larp-reaper`) under calm budget (`BNT-118`).
@@ -13655,15 +13659,15 @@ static INDIRECT_SPARES_REAPED_ASYNC: std::sync::atomic::AtomicU64 =
 /// under low-VRAM over-target or hard over-budget pressure (`BNT-118`).
 static INDIRECT_SPARES_DROPPED_PRESSURE: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
-/// Stage 0 read-only observability counters for `Pool::Copies` committed fallbacks
-/// (cumulative allocated bytes).
+/// Stage 0 read-only cumulative observability counters for `Pool::Copies`
+/// committed fallbacks (monotonically summed allocation bytes; never decremented on drop).
 static OWNED_COMMITTED_BYTES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static UPLOADED_UAV_BYTES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Stage-0 read-only observability counters `(owned_committed_bytes, uploaded_uav_bytes)`
-/// for `Pool::Copies` breakdown.
+/// Stage-0 read-only cumulative observability counters
+/// `(owned_committed_cum_bytes, uploaded_uav_cum_bytes)` for `Pool::Copies` breakdown.
 #[inline]
 pub(crate) fn pool_copies_committed_bytes() -> (u64, u64) {
     (
@@ -13673,9 +13677,16 @@ pub(crate) fn pool_copies_committed_bytes() -> (u64, u64) {
 }
 
 #[inline]
-const fn indirect_spare_cap_for(low_vram: bool, over_target: bool, over_budget: bool) -> u64 {
-    if over_budget {
+const fn indirect_spare_cap_for(
+    low_vram: bool,
+    over_target: bool,
+    over_budget: bool,
+    device_lost: bool,
+) -> u64 {
+    if device_lost {
         0
+    } else if over_budget {
+        INDIRECT_SPARE_OVER_BUDGET_MOST
     } else if low_vram && over_target {
         INDIRECT_SPARE_PRESSURE_MOST
     } else {
@@ -13689,6 +13700,7 @@ fn indirect_spare_policy() -> (u64, bool) {
         crate::cardmem::low_vram(),
         crate::cardmem::over_target(),
         crate::cardmem::over_budget(),
+        lost(),
     );
     (cap, cap < INDIRECT_SPARE_MOST)
 }
@@ -13750,7 +13762,7 @@ fn return_indirect_spares_batch(incoming: Vec<(ID3D12Resource, u64)>) -> (Vec<ID
         if drop_immediately {
             let prev = INDIRECT_SPARES_DROPPED_PRESSURE.fetch_add(count, Ordering::Relaxed);
             let total = prev + count;
-            if prev == 0 || (prev >> 6) != (total >> 6) {
+            if prev == 0 || (prev >> 10) != (total >> 10) {
                 tracing::info!(
                     batch = count,
                     evicted_bytes,
@@ -50914,20 +50926,28 @@ mod w33_host_stalls_tests {
     use windows::core::{IUnknown, Interface};
 
     use super::{
-        INDIRECT_OUTAGE_BACKOFF_FRAMES, INDIRECT_SPARE_MOST, INDIRECT_SPARE_PRESSURE_MOST,
-        SUBMITTER_ASSIST_BACKLOG_THRESHOLD, SUBMITTER_ASSIST_BUDGET, SUBMITTER_ASSIST_CHUNK_LISTS,
-        SUBMITTER_ASSIST_MAX_LISTS, Spare, indirect_outage_active, indirect_spare_cap_for,
-        interface_needs_live_stamp, non_sl_fg_buffers_for, plan_return_indirect_spares,
-        split_flight_prefix, submitter_assist_lists_to_take,
+        INDIRECT_OUTAGE_BACKOFF_FRAMES, INDIRECT_SPARE_MOST, INDIRECT_SPARE_OVER_BUDGET_MOST,
+        INDIRECT_SPARE_PRESSURE_MOST, SUBMITTER_ASSIST_BACKLOG_THRESHOLD, SUBMITTER_ASSIST_BUDGET,
+        SUBMITTER_ASSIST_CHUNK_LISTS, SUBMITTER_ASSIST_MAX_LISTS, Spare, indirect_outage_active,
+        indirect_spare_cap_for, interface_needs_live_stamp, non_sl_fg_buffers_for,
+        plan_return_indirect_spares, split_flight_prefix, submitter_assist_lists_to_take,
     };
 
     #[test]
     fn bnt118_plan_return_indirect_spares_evicts_overflow_and_pressure_off_lock() {
-        assert_eq!(indirect_spare_cap_for(false, false, false), INDIRECT_SPARE_MOST);
-        assert_eq!(indirect_spare_cap_for(true, false, false), INDIRECT_SPARE_MOST);
-        assert_eq!(indirect_spare_cap_for(true, true, false), INDIRECT_SPARE_PRESSURE_MOST);
-        assert_eq!(indirect_spare_cap_for(true, true, true), 0);
-        assert_eq!(indirect_spare_cap_for(false, false, true), 0);
+        assert_eq!(indirect_spare_cap_for(false, false, false, false), INDIRECT_SPARE_MOST);
+        assert_eq!(indirect_spare_cap_for(true, false, false, false), INDIRECT_SPARE_MOST);
+        assert_eq!(indirect_spare_cap_for(true, true, false, false), INDIRECT_SPARE_PRESSURE_MOST);
+        assert_eq!(
+            indirect_spare_cap_for(true, true, true, false),
+            INDIRECT_SPARE_OVER_BUDGET_MOST
+        );
+        assert_eq!(
+            indirect_spare_cap_for(false, false, true, false),
+            INDIRECT_SPARE_OVER_BUDGET_MOST
+        );
+        assert_eq!(indirect_spare_cap_for(false, false, false, true), 0);
+        assert_eq!(indirect_spare_cap_for(true, true, true, true), 0);
 
         let mut pool = Spare::new();
         let (evicted, evicted_bytes) =

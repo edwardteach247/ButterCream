@@ -462,6 +462,13 @@ pub(crate) fn pc_format(format: u32) -> u32 {
     }
 }
 
+/// Forces the existing `RGBA16F (10)` stand-in for `R9G9B9E5_SHAREDEXP (67)` on AMD
+/// (`BNT-132`), matching the path already proven across NVIDIA GPUs.
+#[inline]
+const fn force_stand_in_for_vendor(format: u32, is_amd: bool) -> bool {
+    format == 67 && is_amd
+}
+
 /// The format of a texture the host GPU renders to or writes as unordered
 /// access, for the title's `format`. The console's GPU does both with the
 /// 16-bit colour formats B5G5R5A1 (86) and B4G4R4A4 (115), and
@@ -492,6 +499,15 @@ pub(crate) fn target_format(format: u32) -> u32 {
             let Some(host) = crate::host::host() else {
                 return false;
             };
+            if force_stand_in_for_vendor(f, host.is_amd()) {
+                tracing::info!(
+                    format = f,
+                    stand_in,
+                    reason = "amd_r9g9b9e5_fsr_stand_in (BNT-132)",
+                    "formats: forcing RGBA16F stand-in for R9G9B9E5_SHAREDEXP on AMD"
+                );
+                return true;
+            }
             let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
                 Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32),
                 ..Default::default()
@@ -7129,5 +7145,16 @@ mod layout_cache_tests {
         assert!(should_apply_stale_demotion(101, 100 + rt_frames));
         assert!(!should_apply_stale_demotion(102, 100 + rt_frames));
         assert!(!should_apply_stale_demotion(1301, 100 + rt_frames));
+    }
+
+    #[test]
+    fn bnt132_force_stand_in_for_vendor_forces_r9g9b9e5_on_amd_only() {
+        use super::force_stand_in_for_vendor;
+        assert!(force_stand_in_for_vendor(67, true));
+        assert!(!force_stand_in_for_vendor(67, false));
+        assert!(!force_stand_in_for_vendor(86, true));
+        assert!(!force_stand_in_for_vendor(115, true));
+        assert!(!force_stand_in_for_vendor(28, true));
+        assert!(!force_stand_in_for_vendor(10, true));
     }
 }
