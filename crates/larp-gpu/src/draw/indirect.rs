@@ -910,6 +910,15 @@ impl State {
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
             ));
+            note_indirect_kind_mismatch_cold(
+                kind,
+                stride,
+                max,
+                count.is_some(),
+                self.topology,
+                p,
+                made_rects || p.rects != crate::pipeline::host::RectMode::None,
+            );
             return IndirectOutcome::Dropped;
         }
         let is_window_vis = kind == DISPATCH && p.window_visibility_barrier;
@@ -2608,6 +2617,78 @@ impl HostIaMirror {
     }
 }
 
+/// Classifies why `execute_indirect` rejected a live pipeline (`!matches_kind`, `BNT-057`).
+#[inline]
+fn indirect_mismatch_reason(
+    kind: u32,
+    compute: bool,
+    mesh: bool,
+    topology: u32,
+    rects_supported: bool,
+) -> &'static str {
+    match kind {
+        0 | 1 => {
+            if compute {
+                "draw_with_compute_pipe"
+            } else if mesh {
+                "draw_with_mesh_pipe"
+            } else if topology == RECTANGLES && !rects_supported {
+                "rect_without_rect_mode"
+            } else {
+                "draw_mismatch"
+            }
+        }
+        10 | MESH_X => {
+            if compute {
+                "mesh_with_compute_pipe"
+            } else {
+                "mesh_with_non_mesh_pipe"
+            }
+        }
+        2 => "dispatch_with_non_compute_pipe",
+        _ => "unknown_indirect_kind",
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn note_indirect_kind_mismatch_cold(
+    kind: u32,
+    stride: u32,
+    max: u32,
+    has_count: bool,
+    topology: u32,
+    p: &HostPipeline,
+    rects_supported: bool,
+) {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() {
+        return;
+    }
+    let reason = indirect_mismatch_reason(kind, p.compute, p.mesh, topology, rects_supported);
+    let hashes: String = p
+        .stages
+        .iter()
+        .map(|s| s.shader.hash.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    tracing::warn!(
+        seen = n,
+        reason,
+        kind,
+        stride,
+        max,
+        has_count,
+        topology,
+        compute = p.compute,
+        mesh = p.mesh,
+        pipeline = %p.name,
+        hashes = %hashes,
+        "indirect: dropped on pipeline/kind mismatch (BNT-057)"
+    );
+}
+
 #[cfg(test)]
 mod indirect_guard_tests {
     use super::*;
@@ -2724,6 +2805,18 @@ mod indirect_guard_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn indirect_mismatch_reason_classifies_all_kinds() {
+        assert_eq!(indirect_mismatch_reason(0, true, false, 4, false), "draw_with_compute_pipe");
+        assert_eq!(indirect_mismatch_reason(1, false, true, 4, false), "draw_with_mesh_pipe");
+        assert_eq!(indirect_mismatch_reason(0, false, false, RECTANGLES, false), "rect_without_rect_mode");
+        assert_eq!(indirect_mismatch_reason(10, true, false, 4, false), "mesh_with_compute_pipe");
+        assert_eq!(indirect_mismatch_reason(10, false, false, 4, false), "mesh_with_non_mesh_pipe");
+        assert_eq!(indirect_mismatch_reason(MESH_X, false, false, 4, false), "mesh_with_non_mesh_pipe");
+        assert_eq!(indirect_mismatch_reason(2, false, true, 4, false), "dispatch_with_non_compute_pipe");
+        assert_eq!(indirect_mismatch_reason(99, false, false, 4, false), "unknown_indirect_kind");
     }
 
     #[test]
