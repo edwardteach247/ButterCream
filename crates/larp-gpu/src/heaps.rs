@@ -2557,7 +2557,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
                 ));
         let bypass_deferral = is_card_idx(kind) && !pool.creation.is_ready();
         if drop_now {
-            if matches!(kind, 5 | 6 | 8) && !below_budget {
+            if matches!(kind, 5 | 6 | 8 | 11) && !below_budget {
                 BURST_DROP_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
             }
             pool.total_free -= hs;
@@ -2671,7 +2671,7 @@ pub(crate) fn trim_idle(now: u64) {
                         ))
             }) && let Some(h) = slot.take()
             {
-                if matches!(kind, 5 | 6 | 8) && slot_pressure && !below_budget {
+                if matches!(kind, 5 | 6 | 8 | 11) && slot_pressure && !below_budget {
                     BURST_DROP_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
                 }
                 p.total_free -= hs;
