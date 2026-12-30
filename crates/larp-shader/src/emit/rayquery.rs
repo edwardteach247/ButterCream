@@ -320,9 +320,6 @@ const CULL_NON_OPAQUE: u32 = 0x80;
 /// Ray-flag mask guaranteeing hardware `Proceed()` never yields a non-opaque triangle candidate
 /// (`RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_NON_OPAQUE`).
 const ALL_OPAQUE_RAY_FLAGS: u32 = sites::FORCE_OPAQUE | CULL_NON_OPAQUE;
-/// Reflections' V-buffer (`RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar`), guarded on
-/// Windows AMD RDNA 4 (`72-kittygasm dae61d6`).
-const RDNA4_STRICT_RAY_HASH: u64 = 0x6d7f_e774_5ab9_c6d8;
 
 /// Static classification of whether a ray query's flags guarantee `(rflags & 0x81) != 0`
 /// (`66-native-runtime-amd 3d7a1a55`).
@@ -354,10 +351,6 @@ fn classify_all_opaque(
     } else {
         StaticAllOpaque::Dynamic
     }
-}
-
-fn rdna4_strict_rays(hash: u64) -> bool {
-    hash == RDNA4_STRICT_RAY_HASH && super::host_rdna4() && super::host_amd_windows()
 }
 
 /// Keeps `IndirectionTable` active whenever `indirection_table_enabled()` is on and either
@@ -1130,18 +1123,12 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// Whether the ray is valid (every input ordered, `max(tmin, 0.0) <= tmax`), along with
-    /// non-negative `tmin` so `0.0 <= TMin <= TMax` holds unconditionally at bit level even
-    /// under subnormal FTZ (`larpcity/larp#4550`), and `tmax` with `+Inf` (`0x7F80_0000`)
-    /// clamped to `f32::MAX` (`0x7F7F_FFFF`) (`WL-D1`).
+    /// Whether the ray is valid (finite origin/direction, non-denormal direction `>= 0x0080_0000`,
+    /// finite `tmin`, `tmax <= +Inf` clamped to `f32::MAX`, `max(tmin, 0.0) <= tmax`) using
+    /// bitwise IEEE-754 integer checks on all cards (zero `fcmp`, zero SM6 `isfinite()`,
+    /// `W37-SH08` / `02-larpcity` `#1722`).
     fn ray_valid(&mut self, tmin: V, clamp_tmin: bool, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V, V) {
-        let (mut valid, tmin, tmax) =
-            emit_ray_valid(&mut self.s, self.cur, tmin, clamp_tmin, tmax, origin, direction);
-        if rdna4_strict_rays(super::super::by_hash::current_hash()) {
-            let finite = emit_ray_finite(&mut self.s, self.cur, origin, direction);
-            valid = self.s.m.bin(self.cur, Bin::And, valid, finite);
-        }
-        (valid, tmin, tmax)
+        emit_ray_valid(&mut self.s, self.cur, tmin, clamp_tmin, tmax, origin, direction)
     }
 
     /// The root parameter slot and table dword of the structure view the scalar load at
@@ -3026,16 +3013,11 @@ fn emit_hit_origin_sentinel_phi(
     }
 }
 
-/// Checks that the ray is ordered (no NaN) and its non-negative lower bound fits inside TMax,
-/// clamping `+Inf` `TMax` to `f32::MAX` (`WL-D1`) BEFORE ordering checks so `tmin == +Inf,
-/// tmax == +Inf` is cleanly rejected instead of passing `TMin > TMax` to `TraceRayInline`.
-/// Dynamic `tmin` additionally validates bitwise IEEE-754 finiteness
-/// `(asuint(tmin) & 0x7F80_0000) != 0x7F80_0000` (zero `fcmp`, zero `isfinite()`).
-/// Compares the endpoint bits so the guard agrees with the range passed to TraceRayInline
-/// even when floating-point comparisons flush subnormals (`larpcity/larp#4550`), and uses
-/// bit-exact integer NaN detection (`umax(bitcast(v) & 0x7FFF_FFFF) <= 0x7F80_0000`) instead
-/// of `fcmp ord` so `Module::strict_fp_insts()` does not poison the entire ray-gen backward
-/// cone across translated RayQuery shaders (`W8D-2` / `41-allan 5b3fdee`).
+/// Checks that a ray is sound on all GPUs: finite origin and direction, non-denormal direction
+/// (`max(|dx|, |dy|, |dz|) >= 0x0080_0000`), finite `tmin`, `+Inf` `tmax` clamped to `f32::MAX`
+/// (`WL-D1`), and `max(tmin, 0.0) <= tmax` (allowing `-0.0 == +0.0` and rejecting negative/NaN
+/// `tmax`). Uses bitwise IEEE-754 integer ops only (zero `fcmp`, zero SM6 `isfinite()`,
+/// `W37-SH08` / `02-larpcity` `#1722`) so `Module::strict_fp_insts()` stays unpoisoned.
 fn emit_ray_valid(
     s: &mut crate::emit::shader::Shader,
     c: usize,
@@ -3047,17 +3029,16 @@ fn emit_ray_valid(
 ) -> (V, V, V) {
     let i32t = s.t.i32;
     let inf = s.m.i32(f32::INFINITY.to_bits());
-    let abs_mask = s.m.i32(0x7FFF_FFFF);
     let exp_mask = s.m.i32(0x7F80_0000);
     let (max_bits, clamped_tmax) = clamp_tmax_inf(s, c, tmax);
     let neg_zero = s.m.i32((-0.0_f32).to_bits());
     let max_is_neg_zero = s.m.cmp(c, pred::EQ, max_bits, neg_zero);
-    let (mut valid, clamped_tmin, mut max_abs): (V, V, Option<V>) =
+    let (valid, clamped_tmin): (V, V) =
         if !clamp_tmin && s.m.float_k(tmin).is_some_and(|v| v.to_bits() == 0) {
-            // Most sites start at literal +0. Allowed TMax encodings are +0..=+inf, plus -0
-            // (both positive and negative NaN encodings are > +inf and != -0, so rejected here).
+            // Most sites start at literal +0. Allowed TMax encodings are +0..=+inf (clamped to
+            // f32::MAX above), plus -0 (both NaN signs are > +inf and != -0, so rejected here).
             let non_negative = s.m.cmp(c, pred::IULE, max_bits, inf);
-            (s.m.bin(c, Bin::Or, non_negative, max_is_neg_zero), tmin, None)
+            (s.m.bin(c, Bin::Or, non_negative, max_is_neg_zero), tmin)
         } else {
             let zero = s.m.i32(0);
             let min_bits = s.m.cast(c, Cast::Bitcast, tmin, i32t);
@@ -3071,34 +3052,23 @@ fn emit_ray_valid(
             // A signed comparison rejects negative TMax, except that -0 is the same endpoint as +0.
             let max_key = s.m.select(c, max_is_neg_zero, zero, max_bits);
             let in_order = s.m.cmp(c, pred::SLE, bits, max_key);
-            // Bitwise IEEE-754 finite guard for dynamic `tmin`: `(asuint(tmin) & 0x7F800000) != 0x7F800000`.
-            let tmin_exp = s.m.bin(c, Bin::And, bits, exp_mask);
+            // Bitwise IEEE-754 finite guard on original `tmin` (rejects `-Inf`, `+Inf`, and `NaN`).
+            let tmin_exp = s.m.bin(c, Bin::And, min_bits, exp_mask);
             let tmin_finite = s.m.cmp(c, pred::NE, tmin_exp, exp_mask);
             let order_ok = s.m.bin(c, Bin::And, in_order, tmin_finite);
-            // Bit-exact non-NaN check on original `tmin` & `tmax` folded into `max_abs`.
-            let min_mag = s.m.bin(c, Bin::And, min_bits, abs_mask);
-            let max_mag = s.m.bin(c, Bin::And, max_bits, abs_mask);
-            let endpoints_mag = s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[min_mag, max_mag]);
-            (order_ok, clamped, Some(endpoints_mag))
+            // `max_key` is 0 for -0.0 and raw `max_bits` otherwise (`+Inf` clamped to `f32::MAX`),
+            // so `IULE(max_key, inf)` rejects negative `tmax` and all NaNs while allowing `0..=+Inf`.
+            let max_ok = s.m.cmp(c, pred::IULE, max_key, inf);
+            (s.m.bin(c, Bin::And, order_ok, max_ok), clamped)
         };
-    for &v in origin.iter().chain(&direction) {
-        let bits = s.m.cast(c, Cast::Bitcast, v, i32t);
-        let mag = s.m.bin(c, Bin::And, bits, abs_mask);
-        max_abs = Some(match max_abs {
-            None => mag,
-            Some(acc) => s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[acc, mag]),
-        });
-    }
-    if let Some(acc) = max_abs {
-        let ordered = s.m.cmp(c, pred::IULE, acc, inf);
-        valid = s.m.bin(c, Bin::And, valid, ordered);
-    }
-    (valid, clamped_tmin, clamped_tmax)
+    let finite = emit_ray_finite(s, c, origin, direction);
+    (s.m.bin(c, Bin::And, valid, finite), clamped_tmin, clamped_tmax)
 }
 
 /// Bitwise IEEE-754 check that all 6 origin/direction components are strictly finite
-/// (`(bits & 0x7FFF_FFFF) < 0x7F80_0000`) and direction has non-zero magnitude
-/// (`(abs(dx) | abs(dy) | abs(dz)) > 0`). Zero `isfinite()`, zero `fcmp` (`72-kittygasm dae61d6`).
+/// (`(bits & 0x7FFF_FFFF) < 0x7F80_0000`) and at least one direction component is non-denormal
+/// (`(|dx| | |dy| | |dz|) >= 0x0080_0000`, `f32::MIN_POSITIVE`). Zero `isfinite()`, zero `fcmp`
+/// (`W37-SH08`, `02-larpcity` `#1722`).
 fn emit_ray_finite(
     s: &mut crate::emit::shader::Shader,
     c: usize,
@@ -3108,6 +3078,7 @@ fn emit_ray_finite(
     let i32t = s.t.i32;
     let abs_mask = s.m.i32(0x7FFF_FFFF);
     let inf = s.m.i32(0x7F80_0000);
+    let min_normal = s.m.i32(f32::MIN_POSITIVE.to_bits());
     let zero = s.m.i32(0);
     let mut finite = s.m.bool(true);
     let mut dir_or = zero;
@@ -3128,8 +3099,8 @@ fn emit_ray_finite(
             };
         }
     }
-    let nonzero_dir = s.m.cmp(c, pred::IULT, zero, dir_or);
-    s.m.bin(c, Bin::And, finite, nonzero_dir)
+    let normal_dir = s.m.cmp(c, pred::IULE, min_normal, dir_or);
+    s.m.bin(c, Bin::And, finite, normal_dir)
 }
 
 /// Runs `Proceed()` for an all-opaque query (`FORCE_OPAQUE` or `CULL_NON_OPAQUE`): a single call
@@ -4279,38 +4250,112 @@ mod tests {
     }
 
     #[test]
-    fn rdna4_strict_rays_gate_and_bitwise_ir() {
-        let prev_r4 = super::super::TEST_HOST_RDNA4.replace(Some(true));
-        let prev_aw = super::super::TEST_HOST_AMD_WINDOWS.replace(Some(true));
-        assert!(rdna4_strict_rays(RDNA4_STRICT_RAY_HASH));
-        assert!(!rdna4_strict_rays(0x1234_5678_9abc_def0));
-        super::super::TEST_HOST_RDNA4.set(Some(false));
-        assert!(!rdna4_strict_rays(RDNA4_STRICT_RAY_HASH));
-        super::super::TEST_HOST_RDNA4.set(Some(true));
-        super::super::TEST_HOST_AMD_WINDOWS.set(Some(false));
-        assert!(!rdna4_strict_rays(RDNA4_STRICT_RAY_HASH));
-        super::super::TEST_HOST_RDNA4.set(prev_r4);
-        super::super::TEST_HOST_AMD_WINDOWS.set(prev_aw);
+    fn sound_rays_all_card_bitwise_ir_and_semantics() {
+        use crate::emit::bitcode::{Const, Op};
 
-        let mut s = Shader::new(false);
-        let entry = s.entry;
-        let origin = [s.m.f32(0); 3];
-        let dir = [s.m.f32(0), s.m.f32(0), s.m.f32(1.0_f32.to_bits())];
-        let _valid = emit_ray_finite(&mut s, entry, origin, dir);
-        s.m.terminate(entry, Term::Ret);
-        assert!(s.m.verify().is_ok(), "{:?}", s.m.verify());
-        let ir = s.m.print_ir();
+        let eval = |tmin: u32, clamp_tmin: bool, tmax: u32, origin: [u32; 3], dir: [u32; 3]| -> (bool, u32, u32, String) {
+            let mut s = Shader::new(false);
+            let entry = s.entry;
+            let (valid, tmin_out, tmax_out) = emit_ray_valid(
+                &mut s,
+                entry,
+                s.m.f32(tmin),
+                clamp_tmin,
+                s.m.f32(tmax),
+                origin.map(|b| s.m.f32(b)),
+                dir.map(|b| s.m.f32(b)),
+            );
+            s.m.terminate(entry, Term::Ret);
+            assert!(s.m.verify().is_ok(), "{:?}", s.m.verify());
+            let ir = s.m.print_ir();
+            assert!(!ir.contains("fcmp"), "emit_ray_valid must not emit fcmp:\n{ir}");
+            assert!(!ir.contains("isfinite"), "emit_ray_valid must not emit isfinite:\n{ir}");
+            let mut vals = vec![0u32; s.m.insts().len()];
+            let read_v = |v: V, vals: &[u32], m: &crate::emit::bitcode::Module| -> u32 {
+                match v {
+                    V::Inst(i) => vals[i as usize],
+                    V::Const(c) => match m.consts()[c as usize].1 {
+                        Const::Int(x) => x as u32,
+                        Const::Float(b) => b,
+                        _ => panic!("unexpected const"),
+                    },
+                    _ => panic!("unexpected value"),
+                }
+            };
+            for &id in &s.m.blocks()[entry].body {
+                let out = match s.m.insts()[id as usize].op {
+                    Op::Cast(Cast::Bitcast, x) => read_v(x, &vals, &s.m),
+                    Op::Bin(Bin::And, a, b) => read_v(a, &vals, &s.m) & read_v(b, &vals, &s.m),
+                    Op::Bin(Bin::Or, a, b) => read_v(a, &vals, &s.m) | read_v(b, &vals, &s.m),
+                    Op::Cmp(p, a, b) => {
+                        let (x, y) = (read_v(a, &vals, &s.m), read_v(b, &vals, &s.m));
+                        let ok = match p {
+                            pred::EQ => x == y,
+                            pred::NE => x != y,
+                            pred::IULT => x < y,
+                            pred::IULE => x <= y,
+                            pred::SLE => (x as i32) <= (y as i32),
+                            other => panic!("unexpected cmp pred {other}"),
+                        };
+                        u32::from(ok)
+                    }
+                    Op::Select(c, t, f) => {
+                        if read_v(c, &vals, &s.m) != 0 {
+                            read_v(t, &vals, &s.m)
+                        } else {
+                            read_v(f, &vals, &s.m)
+                        }
+                    }
+                    ref other => panic!("unexpected op in emit_ray_valid: {other:?}"),
+                };
+                vals[id as usize] = out;
+            }
+            (
+                read_v(valid, &vals, &s.m) != 0,
+                read_v(tmin_out, &vals, &s.m),
+                read_v(tmax_out, &vals, &s.m),
+                ir,
+            )
+        };
+
+        let unit_dir = [0, 0, 1.0_f32.to_bits()];
+        let (ok, _, _, ir) = eval(0, false, 1.0_f32.to_bits(), [0; 3], unit_dir);
+        assert!(ok, "unit ray must be valid");
         assert!(ir.contains("2147483647"), "expected 0x7FFF_FFFF mask:\n{ir}");
         assert!(ir.contains("2139095040"), "expected 0x7F80_0000 bound:\n{ir}");
+        assert!(ir.contains("8388608"), "expected 0x0080_0000 MIN_POSITIVE bound:\n{ir}");
         assert!(ir.contains("Cmp(36,"), "expected unsigned IULT (<) checks:\n{ir}");
-        assert!(
-            s.m.insts()
-                .iter()
-                .any(|inst| matches!(inst.op, crate::emit::bitcode::Op::Bin(Bin::Or, _, _))),
-            "expected bitwise Or across direction magnitudes:\n{ir}"
-        );
-        assert!(!ir.contains("fcmp"), "emit_ray_finite must not emit fcmp:\n{ir}");
-        assert!(!ir.contains("isfinite"), "emit_ray_finite must not emit isfinite:\n{ir}");
+
+        let inf = f32::INFINITY.to_bits();
+        let ninf = f32::NEG_INFINITY.to_bits();
+        let nan = f32::NAN.to_bits();
+        let fmax = f32::MAX.to_bits();
+        let min_pos = f32::MIN_POSITIVE.to_bits();
+        let neg_zero = (-0.0_f32).to_bits();
+
+        // Finite origin/dir & non-denormal dir (>= 0x0080_0000).
+        assert!(!eval(0, false, 1.0_f32.to_bits(), [0, inf, 0], unit_dir).0, "+Inf origin");
+        assert!(!eval(0, false, 1.0_f32.to_bits(), [ninf, 0, 0], unit_dir).0, "-Inf origin");
+        assert!(!eval(0, false, 1.0_f32.to_bits(), [0, 0, nan], unit_dir).0, "NaN origin");
+        assert!(!eval(0, false, 1.0_f32.to_bits(), [0; 3], [inf, 0, 1.0_f32.to_bits()]).0, "+Inf dir");
+        assert!(!eval(0, false, 1.0_f32.to_bits(), [0; 3], [0, ninf, 1.0_f32.to_bits()]).0, "-Inf dir");
+        assert!(!eval(0, false, 1.0_f32.to_bits(), [0; 3], [0, 0, nan]).0, "NaN dir");
+        assert!(!eval(0, false, 1.0_f32.to_bits(), [0; 3], [0, neg_zero, 0]).0, "zero dir");
+        assert!(!eval(0, false, 1.0_f32.to_bits(), [0; 3], [1, 0, 0x807F_FFFF]).0, "denormal dir");
+        assert!(eval(0, false, 1.0_f32.to_bits(), [0; 3], [0, 0x8000_0000 | min_pos, 0]).0, "-MIN_POSITIVE dir");
+
+        // tmax <= +Inf (clamped to f32::MAX) and finite tmin.
+        let (ok, _, tmax_out, _) = eval(0.5_f32.to_bits(), true, inf, [fmax, 0, 0], unit_dir);
+        assert!(ok && tmax_out == fmax, "+Inf tmax valid and clamped to f32::MAX");
+        assert!(!eval(0, false, ninf, [0; 3], unit_dir).0, "-Inf tmax");
+        assert!(!eval(0, false, nan, [0; 3], unit_dir).0, "NaN tmax");
+        assert!(eval(0, false, neg_zero, [0; 3], unit_dir).0, "-0.0 tmax with +0.0 tmin");
+        assert!(!eval(inf, true, inf, [0; 3], unit_dir).0, "+Inf tmin");
+        assert!(!eval(ninf, true, 1.0_f32.to_bits(), [0; 3], unit_dir).0, "-Inf tmin");
+        assert!(!eval(nan, true, 1.0_f32.to_bits(), [0; 3], unit_dir).0, "NaN tmin");
+        let (ok, tmin_out, _, _) = eval((-1.0_f32).to_bits(), true, 1.0_f32.to_bits(), [0; 3], unit_dir);
+        assert!(ok && tmin_out == 0, "negative finite tmin clamped to +0.0");
+        assert!(!eval(2.0_f32.to_bits(), true, 1.0_f32.to_bits(), [0; 3], unit_dir).0, "tmin > tmax");
     }
 
     #[test]

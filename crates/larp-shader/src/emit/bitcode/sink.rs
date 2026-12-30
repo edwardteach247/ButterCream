@@ -103,10 +103,6 @@ fn note(outcomes: &mut HashMap<u32, Outcome>, i: u32, o: Outcome) {
     }
 }
 
-// dx.op codes: derivatives (their result depends on the quad's other lanes running them)
-const DERIV_FIRST: i64 = 83;
-const DERIV_LAST: i64 = 86;
-
 /// A bit set over instruction ids.
 #[derive(Clone)]
 struct Bits(Vec<u64>);
@@ -145,29 +141,18 @@ impl Module {
     fn sink_kind(&self, effects: &[Effect], i: u32, forms: u32) -> Option<bool> {
         match self.class(effects, i) {
             Effect::Pure => {
-                if matches!(self.insts[i as usize].op, Op::Phi(_)) {
+                if self.is_sink_blocked(i) {
                     return None;
-                }
-                if matches!(self.lat_dx(i), Some(DERIV_FIRST..=DERIV_LAST)) {
-                    return None;
-                }
-                if let Op::Call(f, _) = &self.insts[i as usize].op {
-                    let name = self.funcs[*f as usize].name.as_str();
-                    if matches!(
-                        name,
-                        "dx.op.createHandleFromHeap"
-                            | "dx.op.createHandleFromBinding"
-                            | "dx.op.createHandle"
-                            | "dx.op.annotateHandle"
-                    ) || name.starts_with("dx.op.wave")
-                        || name.starts_with("dx.op.quad")
-                    {
-                        return None;
-                    }
                 }
                 (forms & (SINK_PURE | SINK_READS) != 0).then_some(false)
             }
-            Effect::Reads if forms & SINK_READS != 0 && self.lat_read(i).is_some() => Some(true),
+            Effect::Reads
+                if forms & SINK_READS != 0
+                    && !self.is_host_table_read(i)
+                    && self.lat_read(i).is_some() =>
+            {
+                Some(true)
+            }
             _ => None,
         }
     }
@@ -556,6 +541,18 @@ impl Module {
         if self.class(effects, i) != Effect::Pure {
             return false;
         }
+        if let Op::Extract(V::Inst(src), _) = &self.insts[i as usize].op {
+            return matches!(
+                &self.insts[*src as usize].op,
+                Op::Call(f, _)
+                    if self.funcs[*f as usize]
+                        .name
+                        .starts_with("dx.op.cbufferLoadLegacy.")
+            );
+        }
+        if self.is_sink_blocked(i) {
+            return false;
+        }
         match &self.insts[i as usize].op {
             Op::Gep(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) => true,
             Op::Bin(
@@ -570,16 +567,7 @@ impl Module {
                 | Bin::AShr,
                 ..,
             ) => true,
-            Op::Extract(V::Inst(src), _) => {
-                matches!(
-                    &self.insts[*src as usize].op,
-                    Op::Call(f, _)
-                        if self.funcs[*f as usize]
-                            .name
-                            .starts_with("dx.op.cbufferLoadLegacy.")
-                )
-            }
-            Op::Call(f, args) => {
+            Op::Call(f, _) => {
                 let func = &self.funcs[*f as usize];
                 if func.attr != Some(super::Attr::ReadNone) {
                     return false;
@@ -587,17 +575,6 @@ impl Module {
                 let Some(name) = func.name.strip_prefix("dx.op.") else {
                     return false;
                 };
-                if name.starts_with("loadInput.") {
-                    return false;
-                }
-                if name.starts_with("unary.")
-                    && args
-                        .first()
-                        .and_then(|&v| self.int_k(v))
-                        .is_some_and(|(_, code)| (DERIV_FIRST..=DERIV_LAST).contains(&(code as i64)))
-                {
-                    return false;
-                }
                 name.starts_with("unary.")
                     || name.starts_with("unaryBits.")
                     || name.starts_with("binary.")
@@ -1321,5 +1298,86 @@ mod tests {
                 && !m.blocks[post].body.contains(&mem_read_id),
             "must NEVER sink memory loads"
         );
+    }
+
+    #[test]
+    fn bnt140_sink_kind_and_pressure_sink_block_shared_guarded_ops() {
+        use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_TABLES};
+
+        let mut m = Module::default();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let b = m.new_block();
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let handle_ty = m.named_struct("dx.types.Handle", vec![i32t]);
+        let ret_ty = m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+
+        let f_create = m.function(
+            "dx.op.createHandleFromBinding",
+            m.func_ty(handle_ty, vec![i32t, bind_ty, i32t, i1t]),
+            Some(Attr::ReadNone),
+            false,
+        );
+        let f_ann = m.function(
+            "dx.op.annotateHandle",
+            m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]),
+            Some(Attr::ReadNone),
+            false,
+        );
+        let f_raw = m.function(
+            "dx.op.rawBufferLoad.i32",
+            m.func_ty(ret_ty, vec![i32t, handle_ty, i32t]),
+            Some(Attr::ReadNone),
+            false,
+        );
+        let in_ty = m.func_ty(f32t, vec![i32t]);
+        let f_load_input = m.function("dx.op.loadInput.f32", in_ty, Some(Attr::ReadNone), false);
+        let f_helper = m.function("dx.op.isHelperLane.i1", m.func_ty(i1t, vec![i32t]), Some(Attr::ReadNone), false);
+        let f_lod = m.function("dx.op.calculateLOD.f32", in_ty, Some(Attr::ReadNone), false);
+        let f_eval = m.function("dx.op.evalCentroid.f32", in_ty, Some(Attr::ReadNone), false);
+        let f_attr = m.function("dx.op.attributeAtVertex.f32", in_ty, Some(Attr::ReadNone), false);
+        let f_unary = m.function("dx.op.unary.f32", m.func_ty(f32t, vec![i32t, f32t]), Some(Attr::ReadNone), false);
+
+        let slot = m.i32(u32::from(SLOT_TABLES));
+        let bind = m.aggregate(bind_ty, &[slot, slot, m.i32(ROOT_CBV_SPACE), m.i8(0)]);
+        let props = m.aggregate(props_ty, &[m.i32(11), m.i32(0)]);
+        let h_raw = m.call(b, f_create, vec![m.i32(217), bind, slot, m.bool(false)]);
+        let h_srv = m.call(b, f_ann, vec![m.i32(216), h_raw, props]);
+        let raw_call = m.call(b, f_raw, vec![m.i32(139), h_srv, m.i32(0)]);
+        let h_sel = m.select(b, m.bool(true), h_srv, h_raw);
+        let k0 = m.i32(0);
+        let f0 = m.f32(0);
+        let blocked = [
+            raw_call,
+            h_sel,
+            m.call(b, f_load_input, vec![k0]),
+            m.call(b, f_helper, vec![m.i32(221)]),
+            m.call(b, f_lod, vec![m.i32(81)]),
+            m.call(b, f_eval, vec![k0]),
+            m.call(b, f_attr, vec![m.i32(137)]),
+            m.call(b, f_unary, vec![m.i32(83), f0]),
+        ];
+        let ok_add = m.bin(b, Bin::Add, k0, m.i32(1));
+        m.terminate(b, Term::Ret);
+
+        let effects: Vec<Effect> = m.funcs.iter().map(super::opt::effect).collect();
+        for v in blocked {
+            let V::Inst(id) = v else { panic!() };
+            assert_eq!(
+                m.sink_kind(&effects, id, SINK_PURE | SINK_READS),
+                None,
+                "sink_kind must refuse guarded op {id}"
+            );
+            assert!(
+                !m.is_pressure_sinkable(&effects, id),
+                "is_pressure_sinkable must refuse guarded op {id}"
+            );
+        }
+        let V::Inst(ok_id) = ok_add else { panic!() };
+        assert_eq!(m.sink_kind(&effects, ok_id, SINK_PURE), Some(false));
+        assert!(m.is_pressure_sinkable(&effects, ok_id));
     }
 }

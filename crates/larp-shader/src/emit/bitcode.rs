@@ -2323,6 +2323,47 @@ impl Module {
                 *slot = true;
             }
         }
+        // `W37-SH16`: protect surviving `legacy_mul` `0 * Inf/NaN = +0.0` guards (the `Select`
+        // and its direct `Bin::Mul` / zero-test `Cmp` operands) without pushing onto `work`
+        // so unrelated producer ALU stays eligible for fast-math flags.
+        for &id in &self.legacy_mul_guards {
+            let Some(inst) = self.insts.get(id as usize) else {
+                continue;
+            };
+            let Op::Select(cond, _zero_v, mul_v) = inst.op else {
+                continue;
+            };
+            strict[id as usize] = true;
+            if let V::Inst(mi) = mul_v
+                && self
+                    .insts
+                    .get(mi as usize)
+                    .is_some_and(|m| matches!(m.op, Op::Bin(Bin::Mul, _, _)))
+            {
+                strict[mi as usize] = true;
+            }
+            if let V::Inst(ci) = cond
+                && let Some(cinst) = self.insts.get(ci as usize)
+            {
+                match cinst.op {
+                    Op::Cmp(..) => strict[ci as usize] = true,
+                    Op::Bin(Bin::Or, c0, c1) => {
+                        strict[ci as usize] = true;
+                        for cv in [c0, c1] {
+                            if let V::Inst(cmp_i) = cv
+                                && self
+                                    .insts
+                                    .get(cmp_i as usize)
+                                    .is_some_and(|c| matches!(c.op, Op::Cmp(..)))
+                            {
+                                strict[cmp_i as usize] = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut work: Vec<u32> = Vec::new();
         let mark = |v: V, strict: &mut [bool], work: &mut Vec<u32>| {
             if let V::Inst(idx) = v
@@ -5084,5 +5125,39 @@ mod tests {
         assert!(m.may_be_non_finite(log_inv, 3));
         assert!(m.may_be_non_finite(log_sat, 3));
         m.terminate(b, Term::Ret);
+    }
+
+    #[test]
+    fn strict_fp_insts_seeds_surviving_legacy_mul_guards_without_poisoning_inputs() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let f32t = m.float();
+        let ptr = m.global("x", f32t, 3);
+        let a_in = m.load(b, ptr);
+        let b_in = m.load(b, ptr);
+        let producer = m.bin(b, Bin::Add, a_in, b_in);
+        let zero = m.f32(0);
+
+        let mul1 = m.bin(b, Bin::Mul, producer, b_in);
+        let c_a = m.cmp(b, pred::OEQ, producer, zero);
+        let c_b = m.cmp(b, pred::OEQ, b_in, zero);
+        let c_or = m.bin(b, Bin::Or, c_a, c_b);
+        let sel1 = m.select(b, c_or, zero, mul1);
+        m.mark_legacy_mul_guard(sel1);
+
+        let mul_unmarked = m.bin(b, Bin::Mul, producer, b_in);
+        m.terminate(b, Term::Ret);
+
+        let strict = m.strict_fp_insts();
+        let id = |v: V| match v {
+            V::Inst(i) => i as usize,
+            _ => panic!("expected inst"),
+        };
+        assert!(strict[id(sel1)], "surviving guard Select must be strict");
+        assert!(strict[id(mul1)], "surviving guard Mul must be strict");
+        assert!(strict[id(c_or)], "surviving guard Or must be strict");
+        assert!(strict[id(c_a)] && strict[id(c_b)], "surviving guard Cmps must be strict");
+        assert!(!strict[id(producer)], "unrelated producer ALU must stay non-strict");
+        assert!(!strict[id(mul_unmarked)], "unrelated Mul must stay non-strict");
     }
 }

@@ -3589,24 +3589,45 @@ impl Module {
         }
     }
 
-    fn is_sinkable_pure(&self, effects: &[Effect], id: u32) -> bool {
-        if self.class(effects, id) != Effect::Pure {
-            return false;
+    /// Shared `BNT-140` guard blocking pure sinking/rematerialization of instructions whose
+    /// correctness or SGPR/VGPR uniformity breaks across divergent CFG.
+    pub(super) fn is_sink_blocked(&self, id: u32) -> bool {
+        let inst = &self.insts[id as usize];
+        if matches!(&inst.op, Op::Select(..))
+            && matches!(
+                self.types.get(inst.ty.0 as usize),
+                Some(TypeDef::Struct(Some(name), _)) if name == "dx.types.Handle"
+            )
+        {
+            return true;
         }
-        match &self.insts[id as usize].op {
+        match &inst.op {
             Op::Phi(..) | Op::Load(..) | Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => {
-                false
+                true
             }
             Op::Extract(V::Inst(src), _) => {
                 self.is_host_table_read(*src)
                     || matches!(
                         &self.insts[*src as usize].op,
-                        Op::Call(f, _) if self.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy.")
+                        Op::Call(f, _)
+                            if self.funcs[*f as usize]
+                                .name
+                                .starts_with("dx.op.cbufferLoadLegacy.")
                     )
             }
             Op::Call(f, args) => {
+                if self.is_host_table_read(id) || self.is_deriv_call(*f, args) {
+                    return true;
+                }
                 let name = self.funcs[*f as usize].name.as_str();
-                if name.starts_with("dx.op.loadInput.")
+                name.starts_with("dx.op.loadInput.")
+                    || name.starts_with("dx.op.rawBufferLoad.")
+                    || name.starts_with("dx.op.isHelperLane")
+                    || name.starts_with("dx.op.calculateLOD")
+                    || name.starts_with("dx.op.eval")
+                    || name.starts_with("dx.op.attributeAtVertex")
+                    || name.starts_with("dx.op.wave")
+                    || name.starts_with("dx.op.quad")
                     || matches!(
                         name,
                         "dx.op.createHandleFromHeap"
@@ -3614,23 +3635,13 @@ impl Module {
                             | "dx.op.createHandle"
                             | "dx.op.annotateHandle"
                     )
-                    || name.starts_with("dx.op.wave")
-                    || name.starts_with("dx.op.quad")
-                {
-                    return false;
-                }
-                if name.starts_with("dx.op.unary.")
-                    && args
-                        .first()
-                        .and_then(|&v| self.int_value(v))
-                        .is_some_and(|code| matches!(code, 83..=86))
-                {
-                    return false;
-                }
-                true
             }
-            _ => true,
+            _ => false,
         }
+    }
+
+    fn is_sinkable_pure(&self, effects: &[Effect], id: u32) -> bool {
+        self.class(effects, id) == Effect::Pure && !self.is_sink_blocked(id)
     }
 
     fn is_remat_zero_or_one_cycle(&self, effects: &[Effect], id: u32) -> bool {
@@ -11405,6 +11416,19 @@ impl Module {
         }
     }
 
+    /// True for pixel-shader quad derivatives (`dx.op.unary.*` opcodes `83..=86`:
+    /// `derivCoarseX`, `derivCoarseY`, `derivFineX`, `derivFineY`).
+    ///
+    /// DXIL declares `dx.op.unary.*` as `Attr::ReadNone`, so `class()` must override them
+    /// to [`Effect::Lanes`] to forbid CSE/GVN/hoisting/sinking across divergent blocks.
+    pub(super) fn is_deriv_call(&self, f: u32, args: &[V]) -> bool {
+        self.funcs[f as usize].name.starts_with("dx.op.unary.")
+            && args
+                .first()
+                .and_then(|&v| self.int_k(v))
+                .is_some_and(|(_, code)| matches!(code, 83..=86))
+    }
+
     /// What kind of instruction `i` is for merging.
     pub(super) fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
@@ -11431,8 +11455,10 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => {
-                if self.is_host_table_read(i) {
+            Op::Call(f, args) => {
+                if self.is_deriv_call(*f, args) {
+                    Effect::Lanes
+                } else if self.is_host_table_read(i) {
                     Effect::Pure
                 } else {
                     effects
@@ -11619,7 +11645,7 @@ impl Module {
     /// Host-populated read-only root SRV tables (`SLOT_TABLES`, `SLOT_SHIFTS`,
     /// `SLOT_MEMORY`, `SLOT_STRIDES`) in [`ROOT_CBV_SPACE`] are never
     /// written or aliased by shaders, so reads from them are pure.
-    fn is_host_table_read(&self, i: u32) -> bool {
+    pub(super) fn is_host_table_read(&self, i: u32) -> bool {
         let Some((_, _, V::Inst(create))) = self.raw_srv_load(i) else {
             return false;
         };
@@ -11647,6 +11673,12 @@ impl Module {
         self.int_k(V::Const(*upper)) == Some((32, slot))
             && self.int_k(V::Const(*space)) == Some((32, u64::from(ROOT_CBV_SPACE)))
             && self.int_k(V::Const(*kind)) == Some((8, 0))
+            && args
+                .get(2)
+                .is_some_and(|&idx| self.int_k(idx) == Some((32, slot)))
+            && args
+                .get(3)
+                .is_some_and(|&nonuniform| self.int_k(nonuniform) == Some((1, 0)))
             && matches!(
                 slot_u8,
                 SLOT_TABLES | SLOT_TABLES_PS | SLOT_SHIFTS | SLOT_MEMORY | SLOT_STRIDES
@@ -32205,5 +32237,131 @@ mod ns3_shd_c_tests {
             vec![then_b],
             "sampleLevel must stay strictly inside the guarded then-block"
         );
+    }
+
+    #[test]
+    fn wl30_b02a_classifies_derivatives_as_lanes_and_prevents_cse() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let ptr = m.global("out", f32t, 3);
+        let entry = m.new_block();
+        let then_b = m.new_block();
+        let else_b = m.new_block();
+        let join_b = m.new_block();
+        let uty = m.func_ty(f32t, vec![i32t, f32t]);
+        let unary = m.function("dx.op.unary.f32", uty, Some(Attr::ReadNone), false);
+        let x = m.load(entry, ptr);
+        let flag = m.cmp(entry, pred::OGT, x, m.f32(0));
+        let mut deriv_ids = Vec::new();
+        for code in 83u32..=86 {
+            let op = m.i32(code);
+            let d = m.call(entry, unary, vec![op, x]);
+            let V::Inst(id) = d else { panic!() };
+            deriv_ids.push(id);
+        }
+        let cos_op = m.i32(12);
+        let V::Inst(cos_id) = m.call(entry, unary, vec![cos_op, x]) else {
+            panic!()
+        };
+        let d83_dup = m.call(then_b, unary, vec![m.i32(83), x]);
+        let V::Inst(d83_dup_id) = d83_dup else { panic!() };
+        m.terminate(entry, Term::CondBr(flag, then_b, else_b));
+        m.store(then_b, ptr, d83_dup);
+        m.terminate(then_b, Term::Br(join_b));
+        m.terminate(else_b, Term::Br(join_b));
+        for &id in &deriv_ids {
+            m.store(join_b, ptr, V::Inst(id));
+        }
+        m.store(join_b, ptr, V::Inst(cos_id));
+        m.terminate(join_b, Term::Ret);
+
+        let effects: Vec<Effect> = m.funcs.iter().map(effect).collect();
+        for &id in &deriv_ids {
+            assert_eq!(m.class(&effects, id), Effect::Lanes, "deriv opcode must be Effect::Lanes");
+            assert!(!m.is_sinkable_pure(&effects, id), "deriv opcode must not sink");
+        }
+        assert_eq!(m.class(&effects, cos_id), Effect::Pure);
+        assert!(m.is_sinkable_pure(&effects, cos_id));
+
+        m.optimise(REUSE);
+        assert!(
+            m.blocks[then_b].body.contains(&d83_dup_id),
+            "divergent derivCoarseX (83) must not be CSE'd to entry"
+        );
+    }
+
+    #[test]
+    fn bnt140_blocks_host_table_call_handle_select_and_wave_sensitive_ops() {
+        let mut m = Module::default();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let b = m.new_block();
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let handle_ty = m.named_struct("dx.types.Handle", vec![i32t]);
+        let ret_ty = m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+
+        let create_ty = m.func_ty(handle_ty, vec![i32t, bind_ty, i32t, i1t]);
+        let f_create = m.function("dx.op.createHandleFromBinding", create_ty, Some(Attr::ReadNone), false);
+        let ann_ty = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+        let f_ann = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let load_ty = m.func_ty(ret_ty, vec![i32t, handle_ty, i32t]);
+        let f_raw = m.function("dx.op.rawBufferLoad.i32", load_ty, Some(Attr::ReadNone), false);
+        let in_ty = m.func_ty(f32t, vec![i32t]);
+        let f_load_input = m.function("dx.op.loadInput.f32", in_ty, Some(Attr::ReadNone), false);
+        let f_helper = m.function("dx.op.isHelperLane.i1", m.func_ty(i1t, vec![i32t]), Some(Attr::ReadNone), false);
+        let f_lod = m.function("dx.op.calculateLOD.f32", in_ty, Some(Attr::ReadNone), false);
+        let f_eval_snap = m.function("dx.op.evalSnapped.f32", in_ty, Some(Attr::ReadNone), false);
+        let f_eval_cent = m.function("dx.op.evalCentroid.f32", in_ty, Some(Attr::ReadNone), false);
+        let f_eval_samp = m.function("dx.op.evalSampleIndex.f32", in_ty, Some(Attr::ReadNone), false);
+        let f_attr = m.function("dx.op.attributeAtVertex.f32", in_ty, Some(Attr::ReadNone), false);
+
+        let slot = m.i32(u32::from(SLOT_TABLES));
+        let space = m.i32(ROOT_CBV_SPACE);
+        let bind = m.aggregate(bind_ty, &[slot, slot, space, m.i8(0)]);
+        let props = m.aggregate(props_ty, &[m.i32(11), m.i32(0)]);
+        let h_raw = m.call(b, f_create, vec![m.i32(217), bind, slot, m.bool(false)]);
+        let h_srv = m.call(b, f_ann, vec![m.i32(216), h_raw, props]);
+        let raw_call = m.call(b, f_raw, vec![m.i32(139), h_srv, m.i32(0)]);
+        let h_sel = m.select(b, m.bool(true), h_srv, h_raw);
+        let h_nonunif = m.call(b, f_create, vec![m.i32(217), bind, slot, m.bool(true)]);
+        let h_nonunif_ann = m.call(b, f_ann, vec![m.i32(216), h_nonunif, props]);
+        let raw_nonunif = m.call(b, f_raw, vec![m.i32(139), h_nonunif_ann, m.i32(0)]);
+        let h_bad_idx = m.call(b, f_create, vec![m.i32(217), bind, m.i32(0), m.bool(false)]);
+        let h_bad_idx_ann = m.call(b, f_ann, vec![m.i32(216), h_bad_idx, props]);
+        let raw_bad_idx = m.call(b, f_raw, vec![m.i32(139), h_bad_idx_ann, m.i32(0)]);
+        let k0 = m.i32(0);
+        let blocked_calls = [
+            raw_call,
+            h_sel,
+            m.call(b, f_load_input, vec![k0]),
+            m.call(b, f_helper, vec![m.i32(221)]),
+            m.call(b, f_lod, vec![m.i32(81)]),
+            m.call(b, f_eval_snap, vec![k0]),
+            m.call(b, f_eval_cent, vec![k0]),
+            m.call(b, f_eval_samp, vec![k0]),
+            m.call(b, f_attr, vec![m.i32(137)]),
+        ];
+        let ok_add = m.bin(b, Bin::Add, k0, m.i32(1));
+        m.terminate(b, Term::Ret);
+
+        let V::Inst(raw_call_id) = raw_call else { panic!() };
+        let V::Inst(raw_nonunif_id) = raw_nonunif else { panic!() };
+        let V::Inst(raw_bad_idx_id) = raw_bad_idx else { panic!() };
+        assert!(m.is_host_table_read(raw_call_id));
+        assert!(!m.is_host_table_read(raw_nonunif_id));
+        assert!(!m.is_host_table_read(raw_bad_idx_id));
+
+        let effects: Vec<Effect> = m.funcs.iter().map(effect).collect();
+        for v in blocked_calls {
+            let V::Inst(id) = v else { panic!() };
+            assert!(!m.is_sinkable_pure(&effects, id), "op {id} must not be sinkable");
+            assert!(m.is_sink_blocked(id), "shared guard must block op {id}");
+        }
+        let V::Inst(ok_id) = ok_add else { panic!() };
+        assert!(m.is_sinkable_pure(&effects, ok_id));
     }
 }
