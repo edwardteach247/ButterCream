@@ -577,6 +577,49 @@ impl PassNode {
         }
     }
 
+    pub(crate) fn clear_for_reuse(&mut self) {
+        self.name.clear();
+        self.reads.clear();
+        self.writes.clear();
+        self.full_overwrite_targets.clear();
+        if self.reads.capacity() > 256 {
+            self.reads.shrink_to(64);
+        }
+        if self.writes.capacity() > 256 {
+            self.writes.shrink_to(64);
+        }
+        if self.full_overwrite_targets.capacity() > 64 {
+            self.full_overwrite_targets.shrink_to(16);
+        }
+        if self.name.capacity() > 128 {
+            self.name.shrink_to(0);
+        }
+        self.pass_hash = 0;
+        self.estimated_gpu_us = 100;
+        self.dispatch_count = 0;
+        self.allow_async = false;
+        self.has_global_barrier = false;
+    }
+
+    pub(crate) fn reinit(&mut self, id: PassId, name: &str, kind: PassKind) {
+        self.clear_for_reuse();
+        self.id = id;
+        if !name.is_empty() {
+            self.name.push_str(name);
+        }
+        self.kind = kind;
+        self.pass_hash = fnv1a_64(name.as_bytes());
+        self.dispatch_count = if kind == PassKind::Compute { 1 } else { 0 };
+        self.allow_async = kind == PassKind::Compute;
+    }
+
+    /// Resets and reinitializes a recycled [`PassNode`] for insertion via
+    /// [`crate::FrameGraph::add_pass`] without freeing `reads`/`writes` allocations.
+    #[inline]
+    pub fn reinit_for_reuse(&mut self, name: &str, kind: PassKind) {
+        self.reinit(PassId(0), name, kind);
+    }
+
     pub(crate) fn is_full_overwrite(&self, resource: ResourceId, required: SubresourceRange) -> bool {
         self.full_overwrite_targets.iter().any(|spec| {
             spec.resource == resource
@@ -697,6 +740,25 @@ pub struct SegmentBoundary {
     pub has_aliasing_barrier: bool,
     pub first_touches: Vec<SegmentResourceTouch>,
     pub final_touches: Vec<SegmentResourceTouch>,
+}
+
+impl SegmentBoundary {
+    #[inline]
+    pub fn clear_for_reuse(&mut self) {
+        self.segment_id = 0;
+        self.kind = PassKind::Graphics;
+        self.has_global_barrier = false;
+        self.global_barrier = None;
+        self.has_aliasing_barrier = false;
+        self.first_touches.clear();
+        self.final_touches.clear();
+        if self.first_touches.capacity() > 512 {
+            self.first_touches.shrink_to(128);
+        }
+        if self.final_touches.capacity() > 512 {
+            self.final_touches.shrink_to(128);
+        }
+    }
 }
 
 /// Minimal 1..4 barrier bridge command list descriptor spliced between

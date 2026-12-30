@@ -1718,7 +1718,35 @@ impl State {
         let mut bufs = [0usize; WINDOW_VIS_MAX_BUFS];
         let mut len = 0usize;
         let mut found_any = false;
-        let mut scratch: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
+
+        struct ClearCapGuard<'a, T> {
+            vec: &'a mut Vec<T>,
+            max_cap: usize,
+            shrink_to: usize,
+        }
+        impl<T> Drop for ClearCapGuard<'_, T> {
+            fn drop(&mut self) {
+                self.vec.clear();
+                if self.vec.capacity() > self.max_cap {
+                    self.vec.shrink_to(self.shrink_to);
+                }
+            }
+        }
+        thread_local! {
+            static WV_SHADOW_SCRATCH: std::cell::RefCell<Vec<std::sync::Arc<crate::shadow::Shadow>>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        WV_SHADOW_SCRATCH.with(|cell| {
+            let mut borrowed = cell.try_borrow_mut().ok();
+            let mut fallback = Vec::new();
+            let scratch_ref: &mut Vec<std::sync::Arc<crate::shadow::Shadow>> =
+                match borrowed.as_mut() {
+                    Some(b) => &mut **b,
+                    None => &mut fallback,
+                };
+            scratch_ref.clear();
+            let mut guard = ClearCapGuard { vec: scratch_ref, max_cap: 128, shrink_to: 64 };
+            let scratch = &mut *guard.vec;
 
         let push_shadow = |s: &std::sync::Arc<crate::shadow::Shadow>,
                            bufs: &mut [usize; WINDOW_VIS_MAX_BUFS],
@@ -1847,7 +1875,7 @@ impl State {
                             else {
                                 return None;
                             };
-                            if !resolve_uav_view(&view, &mut scratch, &mut bufs, &mut len) {
+                            if !resolve_uav_view(&view, scratch, &mut bufs, &mut len) {
                                 return None;
                             }
                             found_any = true;
@@ -1875,7 +1903,7 @@ impl State {
                         return None;
                     };
                     if matches!(view, View::Unordered(..) | View::Placed(true, ..)) {
-                        if !resolve_uav_view(&view, &mut scratch, &mut bufs, &mut len) {
+                        if !resolve_uav_view(&view, scratch, &mut bufs, &mut len) {
                             return None;
                         }
                         found_any = true;
@@ -1884,6 +1912,7 @@ impl State {
             }
         }
         (found_any && len > 0).then_some((bufs, len))
+        })
     }
 
     #[cold]
@@ -3482,40 +3511,7 @@ impl State {
         } else {
             None
         };
-        let mut root_args = Vec::new();
-        for p in 0..SENT_INLINE {
-            let k = self.sent.kinds[0][p];
-            if k == 0 {
-                continue;
-            }
-            let mut arg = PrepassGfxRootArg {
-                param: p as u8,
-                kind: k,
-                val: self.sent.values[0][p],
-                const_words: [0; SENT_WORDS_INLINE],
-                const_len: 0,
-                spill_words: None,
-            };
-            if k == Arg::Constants as u8 {
-                let s = self.sent.const_slot[0][p];
-                if s != u8::MAX {
-                    let ic = self.sent.inline_consts[0].get(s as usize)?;
-                    let len = usize::from(ic.len);
-                    if len > SENT_WORDS_INLINE {
-                        return None;
-                    }
-                    arg.const_len = ic.len;
-                    arg.const_words[..len].copy_from_slice(&ic.words[..len]);
-                } else {
-                    let w = self.sent.words[0].get(p)?;
-                    if w.is_empty() {
-                        return None;
-                    }
-                    arg.spill_words = Some(w.clone().into_boxed_slice());
-                }
-            }
-            root_args.push(arg);
-        }
+        let root_args = self.snapshot_sent_root_args(false, 0)?;
         let (
             viewports,
             viewport_len,
@@ -4123,9 +4119,49 @@ impl ExpandedDirectBatch {
     pub(super) fn clear(&mut self) {
         self.list_id = 0;
         self.ind_heaps = [0, 0];
-        self.items.clear();
-        self.indirect_items.clear();
+        for mut item in self.items.drain(..) {
+            recycle_root_args_vec(std::mem::take(&mut item.entry.root_args));
+        }
+        for mut item in self.indirect_items.drain(..) {
+            recycle_root_args_vec(std::mem::take(&mut item.gfx_entry.root_args));
+            recycle_root_args_vec(std::mem::take(&mut item.cs_root_args));
+        }
     }
+}
+
+const ROOT_ARGS_POOL_MAX_VECS: usize = 64;
+const ROOT_ARGS_POOL_MAX_CAP: usize = 64;
+
+thread_local! {
+    static ROOT_ARGS_POOL: std::cell::RefCell<Vec<Vec<PrepassGfxRootArg>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+pub(super) fn take_root_args_vec(min_cap: usize) -> Vec<PrepassGfxRootArg> {
+    let mut v = ROOT_ARGS_POOL
+        .with(|cell| cell.try_borrow_mut().ok().and_then(|mut pool| pool.pop()))
+        .unwrap_or_default();
+    v.clear();
+    if v.capacity() < min_cap {
+        v.reserve(min_cap - v.capacity());
+    }
+    v
+}
+
+#[inline]
+pub(super) fn recycle_root_args_vec(mut v: Vec<PrepassGfxRootArg>) {
+    if v.capacity() == 0 || v.capacity() > ROOT_ARGS_POOL_MAX_CAP {
+        return;
+    }
+    v.clear();
+    ROOT_ARGS_POOL.with(|cell| {
+        if let Ok(mut pool) = cell.try_borrow_mut()
+            && pool.len() < ROOT_ARGS_POOL_MAX_VECS
+        {
+            pool.push(v);
+        }
+    });
 }
 
 pub(super) const MAX_EXPANDED_BATCH_DRAWS: usize = 128;
@@ -4216,7 +4252,16 @@ impl State {
         skip_mask: u64,
     ) -> Option<Vec<PrepassGfxRootArg>> {
         let side = usize::from(compute);
-        let mut root_args = Vec::new();
+        let mut active_count = 0usize;
+        for idx in 0..SENT_INLINE {
+            if idx < 64 && (skip_mask & (1u64 << idx)) != 0 {
+                continue;
+            }
+            if self.sent.kinds[side][idx] != 0 {
+                active_count += 1;
+            }
+        }
+        let mut root_args = take_root_args_vec(active_count);
         for idx in 0..SENT_INLINE {
             if idx < 64 && (skip_mask & (1u64 << idx)) != 0 {
                 continue;
@@ -4236,16 +4281,24 @@ impl State {
             if k == Arg::Constants as u8 {
                 let s = self.sent.const_slot[side][idx];
                 if s != u8::MAX {
-                    let ic = self.sent.inline_consts[side].get(s as usize)?;
+                    let Some(ic) = self.sent.inline_consts[side].get(s as usize) else {
+                        recycle_root_args_vec(root_args);
+                        return None;
+                    };
                     let len = usize::from(ic.len);
                     if len > SENT_WORDS_INLINE {
+                        recycle_root_args_vec(root_args);
                         return None;
                     }
                     arg.const_len = ic.len;
                     arg.const_words[..len].copy_from_slice(&ic.words[..len]);
                 } else {
-                    let w = self.sent.words[side].get(idx)?;
+                    let Some(w) = self.sent.words[side].get(idx) else {
+                        recycle_root_args_vec(root_args);
+                        return None;
+                    };
                     if w.is_empty() {
+                        recycle_root_args_vec(root_args);
                         return None;
                     }
                     arg.spill_words = Some(w.clone().into_boxed_slice());
@@ -5169,7 +5222,9 @@ impl PrepassMdeiQueue {
     pub(super) fn clear(&mut self) {
         self.list_id = 0;
         self.heaps = HeapPair([0; 2]);
-        self.entries.clear();
+        for mut entry in self.entries.drain(..) {
+            recycle_root_args_vec(std::mem::take(&mut entry.root_args));
+        }
     }
 }
 
@@ -5920,5 +5975,41 @@ mod corner_midpass_tests {
         assert_eq!(batch.ind_heaps, [0, 0]);
         assert!(batch.items.is_empty());
         assert!(batch.indirect_items.is_empty());
+    }
+
+    #[test]
+    fn root_args_pool_clears_spills_caps_capacity_and_matches_snapshot() {
+        let mut s = State::default();
+        s.sent.kinds[0][0] = Arg::Srv as u8;
+        s.sent.values[0][0] = 0x1234_5678;
+        s.sent.kinds[0][2] = Arg::Constants as u8;
+        s.sent.const_slot[0][2] = u8::MAX;
+        s.sent.words[0].resize_with(3, Vec::new);
+        s.sent.words[0][2] = vec![7, 8, 9];
+
+        let args = s.snapshot_sent_root_args(false, 0).expect("snapshot");
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0].param, 0);
+        assert_eq!(args[0].val, 0x1234_5678);
+        assert_eq!(args[1].param, 2);
+        assert_eq!(args[1].spill_words.as_deref(), Some(&[7, 8, 9][..]));
+
+        let saved_cap = args.capacity();
+        recycle_root_args_vec(args);
+        let reused = take_root_args_vec(1);
+        assert!(reused.is_empty());
+        assert!(reused.capacity() >= saved_cap);
+        recycle_root_args_vec(reused);
+
+        let skipped = s.snapshot_sent_root_args(false, 1u64 << 0).expect("skipped");
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].param, 2);
+        recycle_root_args_vec(skipped);
+
+        // Oversized vectors are dropped instead of pinning TLS pool memory.
+        let huge: Vec<PrepassGfxRootArg> = Vec::with_capacity(ROOT_ARGS_POOL_MAX_CAP + 1);
+        let pool_before = ROOT_ARGS_POOL.with(|c| c.borrow().len());
+        recycle_root_args_vec(huge);
+        assert_eq!(ROOT_ARGS_POOL.with(|c| c.borrow().len()), pool_before);
     }
 }

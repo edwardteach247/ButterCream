@@ -1040,13 +1040,26 @@ fn defer_list_open() -> bool {
     }
 }
 
+const TLS_PENDING_MAX: usize = 4;
 const IDLE_PENDING_MAX: usize = 64;
 static IDLE_PENDING: std::sync::Mutex<Vec<Box<crate::barriers::PendingBarriers>>> =
     std::sync::Mutex::new(Vec::new());
+thread_local! {
+    static TLS_PENDING: std::cell::RefCell<Vec<Box<crate::barriers::PendingBarriers>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static TLS_RESOLVED: std::cell::RefCell<Vec<Box<crate::barriers::ResolvedPendingBarriers>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 
 #[inline]
-fn take_pending_barriers() -> Box<crate::barriers::PendingBarriers> {
-    IDLE_PENDING
+fn take_pooled_box<T: Default>(
+    tls: &'static std::thread::LocalKey<std::cell::RefCell<Vec<Box<T>>>>,
+    global: &std::sync::Mutex<Vec<Box<T>>>,
+) -> Box<T> {
+    if let Some(hit) = tls.with(|cell| cell.try_borrow_mut().ok().and_then(|mut v| v.pop())) {
+        return hit;
+    }
+    global
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .pop()
@@ -1054,33 +1067,160 @@ fn take_pending_barriers() -> Box<crate::barriers::PendingBarriers> {
 }
 
 #[inline]
-fn keep_pending_barriers(mut pending: Box<crate::barriers::PendingBarriers>) {
-    pending.clear();
-    let mut pool = IDLE_PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    if pool.len() < IDLE_PENDING_MAX {
-        pool.push(pending);
+fn keep_pooled_box<T>(
+    mut item: Box<T>,
+    clear: impl FnOnce(&mut T),
+    tls: &'static std::thread::LocalKey<std::cell::RefCell<Vec<Box<T>>>>,
+    tls_max: usize,
+    global: &std::sync::Mutex<Vec<Box<T>>>,
+    global_max: usize,
+) {
+    clear(&mut item);
+    let overflow = tls.with(|cell| {
+        if let Ok(mut v) = cell.try_borrow_mut()
+            && v.len() < tls_max
+        {
+            v.push(item);
+            None
+        } else {
+            Some(item)
+        }
+    });
+    if let Some(item) = overflow {
+        let mut pool = global.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < global_max {
+            pool.push(item);
+        }
     }
 }
 
+#[inline]
+fn take_pending_barriers() -> Box<crate::barriers::PendingBarriers> {
+    take_pooled_box(&TLS_PENDING, &IDLE_PENDING)
+}
+
+#[inline]
+fn keep_pending_barriers(pending: Box<crate::barriers::PendingBarriers>) {
+    keep_pooled_box(
+        pending,
+        |p| p.clear(),
+        &TLS_PENDING,
+        TLS_PENDING_MAX,
+        &IDLE_PENDING,
+        IDLE_PENDING_MAX,
+    );
+}
+
+const TLS_RESOLVED_MAX: usize = 8;
 const IDLE_RESOLVED_MAX: usize = 256;
 static IDLE_RESOLVED: std::sync::Mutex<Vec<Box<crate::barriers::ResolvedPendingBarriers>>> =
     std::sync::Mutex::new(Vec::new());
 
 #[inline]
 fn take_resolved_barriers() -> Box<crate::barriers::ResolvedPendingBarriers> {
-    IDLE_RESOLVED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .pop()
-        .unwrap_or_default()
+    take_pooled_box(&TLS_RESOLVED, &IDLE_RESOLVED)
 }
 
 #[inline]
-fn keep_resolved_barriers(mut resolved: Box<crate::barriers::ResolvedPendingBarriers>) {
-    resolved.clear();
-    let mut pool = IDLE_RESOLVED.lock().unwrap_or_else(|e| e.into_inner());
-    if pool.len() < IDLE_RESOLVED_MAX {
-        pool.push(resolved);
+fn keep_resolved_barriers(resolved: Box<crate::barriers::ResolvedPendingBarriers>) {
+    keep_pooled_box(
+        resolved,
+        |r| r.clear(),
+        &TLS_RESOLVED,
+        TLS_RESOLVED_MAX,
+        &IDLE_RESOLVED,
+        IDLE_RESOLVED_MAX,
+    );
+}
+
+// Bounded CPU upload-block pool for `allocate_upload`: recycles exact-size-class
+// `Vec<u8>` allocations ONLY after `recycle_batch` confirms the GPU submission landed
+// and `reclaim_split()` verified no sibling split still owns the `Arc<SplitRecording>`,
+// or during `reset` after `resolve_pending_parts`. Total cap: `16 * 340 KiB = 5.44 MiB`
+// global + `368 KiB` per recording thread.
+const UPLOAD_BUCKET_SIZES: [usize; 4] = [4096, 16384, 65536, 262144];
+const UPLOAD_TLS_CAP: [usize; 4] = [4, 2, 1, 1];
+const UPLOAD_GLOBAL_CAP: usize = 16;
+
+static GLOBAL_UPLOADS: [std::sync::Mutex<Vec<Vec<u8>>>; 4] =
+    [const { std::sync::Mutex::new(Vec::new()) }; 4];
+thread_local! {
+    static TLS_UPLOADS: std::cell::RefCell<[Vec<Vec<u8>>; 4]> =
+        const { std::cell::RefCell::new([Vec::new(), Vec::new(), Vec::new(), Vec::new()]) };
+}
+
+#[inline]
+fn upload_bucket_for_len(len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    UPLOAD_BUCKET_SIZES.iter().position(|&sz| len <= sz)
+}
+
+#[inline]
+fn upload_bucket_exact(cap: usize) -> Option<usize> {
+    UPLOAD_BUCKET_SIZES.iter().position(|&sz| cap == sz)
+}
+
+#[inline]
+fn take_upload_block(len: usize) -> Vec<u8> {
+    let Some(b) = upload_bucket_for_len(len) else {
+        return vec![0u8; len];
+    };
+    let cached = TLS_UPLOADS
+        .with(|cell| cell.try_borrow_mut().ok().and_then(|mut arr| arr[b].pop()))
+        .or_else(|| GLOBAL_UPLOADS[b].lock().unwrap_or_else(|e| e.into_inner()).pop());
+    let mut block = match cached {
+        Some(v) => v,
+        None => Vec::with_capacity(UPLOAD_BUCKET_SIZES[b]),
+    };
+    debug_assert!(block.capacity() >= len);
+    block.clear();
+    block.resize(len, 0);
+    block
+}
+
+#[inline]
+fn recycle_upload_blocks(uploads: Vec<Vec<u8>>, dropped: &mut Vec<Vec<u8>>) {
+    for mut block in uploads {
+        let Some(b) = upload_bucket_exact(block.capacity()) else {
+            dropped.push(block);
+            continue;
+        };
+        block.clear();
+        let mut pool = GLOBAL_UPLOADS[b].lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < UPLOAD_GLOBAL_CAP {
+            pool.push(block);
+        } else {
+            drop(pool);
+            dropped.push(block);
+        }
+    }
+}
+
+#[inline]
+fn recycle_upload_blocks_tls(uploads: Vec<Vec<u8>>) {
+    for mut block in uploads {
+        let Some(b) = upload_bucket_exact(block.capacity()) else {
+            continue;
+        };
+        block.clear();
+        let overflow = TLS_UPLOADS.with(|cell| {
+            if let Ok(mut arr) = cell.try_borrow_mut()
+                && arr[b].len() < UPLOAD_TLS_CAP[b]
+            {
+                arr[b].push(block);
+                None
+            } else {
+                Some(block)
+            }
+        });
+        if let Some(block) = overflow {
+            let mut pool = GLOBAL_UPLOADS[b].lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < UPLOAD_GLOBAL_CAP {
+                pool.push(block);
+            }
+        }
     }
 }
 
@@ -2596,7 +2736,7 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                         states.push((state, bytes));
                     }
                     if !_uploads.is_empty() {
-                        dropped_uploads.extend(_uploads);
+                        recycle_upload_blocks(_uploads, &mut dropped_uploads);
                     }
                     keep_pending_barriers(pb.pending);
                     continue;
@@ -2608,7 +2748,7 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                         states.push((state, bytes));
                     }
                     if !_uploads.is_empty() {
-                        dropped_uploads.extend(_uploads);
+                        recycle_upload_blocks(_uploads, &mut dropped_uploads);
                     }
                     keep_resolved_barriers(rb);
                     continue;
@@ -2625,7 +2765,7 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
             }
             if !_uploads.is_empty() {
                 uploads_n += _uploads.len();
-                dropped_uploads.extend(_uploads);
+                recycle_upload_blocks(_uploads, &mut dropped_uploads);
             }
             // Stage 2 prefetch: bring `next.host` and `next._state` tail into L1/L2
             // while releasing `cur.host`.
@@ -4001,7 +4141,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         if list.has_uploads.load(std::sync::atomic::Ordering::Relaxed)
             && list.has_uploads.swap(false, std::sync::atomic::Ordering::Relaxed)
         {
-            list.uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let old = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+            recycle_upload_blocks_tls(old);
         }
         // The parts of a recording that was cut and never submitted go back to
         // `IDLE` (`51-larp-battlemage 1615401`) instead of dropping closed lists.
@@ -6918,7 +7059,7 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
         return std::ptr::null_mut();
     }
     exit_split_mode_this(this);
-    let mut block = vec![0u8; len];
+    let mut block = take_upload_block(len);
     let start = block.as_mut_ptr();
     // SAFETY: the offset is below `align`, so `size` bytes fit after it.
     let at = unsafe { start.add(start.align_offset(align)) };
@@ -9338,5 +9479,40 @@ mod spec_guard_tests {
         assert_eq!(hr, crate::object::S_OK);
         assert!(!has_pending_writes(&list));
         assert_eq!(target_word, 0x8765_4321);
+    }
+
+    #[test]
+    fn bounded_tls_freelist_and_upload_pool_recycle_cleanly() {
+        thread_local! {
+            static TEST_TLS: std::cell::RefCell<Vec<Box<Vec<u32>>>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let global: std::sync::Mutex<Vec<Box<Vec<u32>>>> = std::sync::Mutex::new(Vec::new());
+        // Push 5 items with tls_max=2, global_max=2: 2 TLS, 2 global, 1 dropped.
+        for i in 0..5u32 {
+            keep_pooled_box(Box::new(vec![i]), Vec::clear, &TEST_TLS, 2, &global, 2);
+        }
+        assert_eq!(TEST_TLS.with(|c| c.borrow().len()), 2);
+        assert_eq!(global.lock().unwrap().len(), 2);
+        for _ in 0..4 {
+            let b = take_pooled_box(&TEST_TLS, &global);
+            assert!(b.is_empty());
+        }
+        assert_eq!(TEST_TLS.with(|c| c.borrow().len()), 0);
+        assert_eq!(global.lock().unwrap().len(), 0);
+
+        // Dirty recycled upload block comes back exact-length zero-initialized.
+        let mut b = take_upload_block(128);
+        assert_eq!(b.len(), 128);
+        assert_eq!(b.capacity(), UPLOAD_BUCKET_SIZES[0]);
+        b.fill(0xAA);
+        recycle_upload_blocks_tls(vec![b]);
+        let b2 = take_upload_block(96);
+        assert_eq!(b2.len(), 96);
+        assert!(b2.iter().all(|&x| x == 0));
+        // Oversized blocks bypass the pool cleanly into `dropped`.
+        let mut dropped = Vec::new();
+        recycle_upload_blocks(vec![vec![1u8; UPLOAD_BUCKET_SIZES[3] + 1]], &mut dropped);
+        assert_eq!(dropped.len(), 1);
     }
 }

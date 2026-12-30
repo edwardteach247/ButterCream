@@ -48,19 +48,65 @@ pub(crate) struct BarrierSolveStats {
     pub sync_splits_hoisted: usize,
 }
 
+/// Reusable scratch allocations for [`solve_barriers_with_scratch`].
+#[derive(Default)]
+pub(crate) struct BarrierScratch {
+    pass_by_id: FlatIdMap<usize>,
+    state: FlatIdMap<ResourceState>,
+    split_candidates: Vec<SplitCandidate>,
+    active_splits: Vec<(usize, usize, ResourceId, SubresourceRange)>,
+}
+
+impl BarrierScratch {
+    fn reset(&mut self) {
+        self.pass_by_id.clear();
+        self.state.clear();
+        self.split_candidates.clear();
+        self.active_splits.clear();
+    }
+
+    fn trim_oversized(&mut self) {
+        self.pass_by_id.clear();
+        self.pass_by_id.trim_if_oversized(1024, 64);
+        self.state.clear();
+        self.state.trim_if_oversized(1024, 64);
+        self.split_candidates.clear();
+        if self.split_candidates.capacity() > 512 {
+            self.split_candidates.shrink_to(128);
+        }
+        self.active_splits.clear();
+        if self.active_splits.capacity() > 256 {
+            self.active_splits.shrink_to(64);
+        }
+    }
+}
+
 /// Solves minimal Enhanced Barriers across `scheduled` (in final execution order)
 /// and hoists eligible `SYNC_SPLIT` pairs across non-conflicting intermediate passes.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn solve_barriers(
     resources: &ResourceArena,
     passes: &[PassNode],
     scheduled: &mut [ScheduledPass],
     enable_sync_split: bool,
 ) -> BarrierSolveStats {
-    let mut pass_by_id: FlatIdMap<usize> = FlatIdMap::with_capacity(passes.len());
+    let mut scratch = BarrierScratch::default();
+    solve_barriers_with_scratch(resources, passes, scheduled, enable_sync_split, &mut scratch)
+}
+
+pub(crate) fn solve_barriers_with_scratch(
+    resources: &ResourceArena,
+    passes: &[PassNode],
+    scheduled: &mut [ScheduledPass],
+    enable_sync_split: bool,
+    scratch: &mut BarrierScratch,
+) -> BarrierSolveStats {
+    scratch.reset();
+    let pass_by_id = &mut scratch.pass_by_id;
     for (idx, p) in passes.iter().enumerate() {
         pass_by_id.insert(p.id.0, idx);
     }
-    let mut state: FlatIdMap<ResourceState> = FlatIdMap::with_capacity(resources.len());
+    let state = &mut scratch.state;
     for (id, desc) in resources.iter() {
         state.insert(
             id.0,
@@ -79,7 +125,7 @@ pub(crate) fn solve_barriers(
     }
 
     let mut stats = BarrierSolveStats::default();
-    let mut split_candidates: Vec<SplitCandidate> = Vec::new();
+    let split_candidates = &mut scratch.split_candidates;
 
     for slot in 0..scheduled.len() {
         let pass_id = scheduled[slot].pass_id;
@@ -354,8 +400,8 @@ pub(crate) fn solve_barriers(
 
     // Hoist valid `SYNC_SPLIT` pairs only when no intervening pass touches the resource
     // or carries a global barrier, and no active split already spans the same resource.
-    let mut active_splits: Vec<(usize, usize, ResourceId, SubresourceRange)> = Vec::new();
-    for cand in split_candidates {
+    let active_splits = &mut scratch.active_splits;
+    for cand in split_candidates.drain(..) {
         if !split_pair_legal(cand.begin, cand.end) {
             continue;
         }
@@ -398,6 +444,7 @@ pub(crate) fn solve_barriers(
         }
     }
 
+    scratch.trim_oversized();
     stats
 }
 

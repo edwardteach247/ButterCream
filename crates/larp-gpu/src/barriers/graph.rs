@@ -2038,6 +2038,14 @@ struct RecordBatchesScratch {
     active: Vec<(usize, usize, ResourceDep)>,
     /// Retained live `CompiledSchedule` executed during `record_batches` (`NS3-3.2`).
     last_schedule: Option<rg::CompiledSchedule>,
+    /// Reusable `FrameGraph` + spare `PassNode`s + `CompileScratch` for `record_batches`.
+    rg_fg: rg::FrameGraph,
+    rg_spare_passes: Vec<rg::PassNode>,
+    rg_res_ids: crate::host::FastMap<(usize, [u32; 6], bool), rg::ResourceId>,
+    rg_compile_scratch: rg::CompileScratch,
+    /// Reusable scratch buffers for `RenderGraphDag::plan_split_hoists_into`.
+    hoist_placements: Vec<SplitHoistPlacement>,
+    hoist_intervening_spans: Vec<Span>,
     /// Reusable flat-arena cross-segment [`rg::BridgeSolver`] (`< 80 µs`, `0` `BTreeMap`).
     bridge_solver: rg::BridgeSolver,
     seg_initial: Vec<(rg::ResourceId, rg::ResourceKind, rg::ResourceLayout)>,
@@ -2914,9 +2922,14 @@ fn apply_split_hoists_with(
     // sibling `RenderPass`-tagged barrier batches while `tex_conflicts_with_batch` still
     // enforces every resource/alias/discard hazard. `rs.dag.passes` retains real inferred
     // `PassKind`s for `evaluate_async_compute_window`.
-    let placements = dag.plan_split_hoists_with_opts(1, false);
+    dag.plan_split_hoists_into(
+        1,
+        false,
+        &mut scratch.hoist_placements,
+        &mut scratch.hoist_intervening_spans,
+    );
     let mut hoisted = 0u64;
-    for p in placements {
+    for p in scratch.hoist_placements.iter().copied() {
         let Some(end) = p.end else {
             blocked += 1;
             continue;
@@ -3120,10 +3133,13 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
                     );
                 }
                 if can_plan_async {
-                    let fg = lower_merged_batches_to_frame_graph(
+                    lower_merged_batches_to_frame_graph_into(
                         &rs.merged[..rs.merged_len],
                         is_compute,
                         &mut rs.rg_meta,
+                        &mut rs.rg_fg,
+                        &mut rs.rg_spare_passes,
+                        &mut rs.rg_res_ids,
                     );
                     let cfg = rg::ScheduleConfig {
                         enable_sync_split: false,
@@ -3139,7 +3155,10 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
                             allow_cross_submit_overlap: false,
                         },
                     };
-                    if let Ok(sched) = fg.compile(&cfg) {
+                    if let Ok(sched) = rs
+                        .rg_fg
+                        .compile_with_scratch(&cfg, &mut rs.rg_compile_scratch)
+                    {
                         pp = sched.passes.len() as u64;
                         count(C_RG_SCHEDULES_EXECUTED, 1);
                         if sched.metrics.async_windows > 0 {
@@ -3147,6 +3166,7 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
                         }
                         rs.last_schedule = Some(sched);
                     }
+                    rs.rg_fg.reset_for_reuse(&mut rs.rg_spare_passes);
                 }
             }
             (h, b, narrow_sum, pp)
@@ -4823,14 +4843,34 @@ impl RenderGraphDag {
     /// Variant of [`Self::plan_split_hoists_min_gap`] allowing zero-draw barrier-batch
     /// coalescers (`apply_split_hoists_with`) to pass `block_intervening_gfx = false`
     /// while pass-level DAGs keep strict intervening-draw blocking (`true`).
+    #[cfg(test)]
     fn plan_split_hoists_with_opts(
         &self,
         min_gap: usize,
         block_intervening_gfx: bool,
     ) -> Vec<SplitHoistPlacement> {
-        let gap = min_gap.max(1);
-        let mut out = Vec::with_capacity(self.barriers.len());
+        let mut out = Vec::new();
         let mut intervening_spans = Vec::new();
+        self.plan_split_hoists_into(min_gap, block_intervening_gfx, &mut out, &mut intervening_spans);
+        out
+    }
+
+    fn plan_split_hoists_into(
+        &self,
+        min_gap: usize,
+        block_intervening_gfx: bool,
+        out: &mut Vec<SplitHoistPlacement>,
+        intervening_spans: &mut Vec<Span>,
+    ) {
+        let gap = min_gap.max(1);
+        out.clear();
+        if out.capacity() > 1024 {
+            out.shrink_to(256);
+        }
+        if out.capacity() < self.barriers.len() {
+            out.reserve(self.barriers.len() - out.capacity());
+        }
+        intervening_spans.clear();
         for (idx, pb) in self.barriers.iter().enumerate() {
             let mut atomic = pb.tex;
             if !has_split(atomic.sync) {
@@ -4906,7 +4946,10 @@ impl RenderGraphDag {
                 });
             }
         }
-        out
+        intervening_spans.clear();
+        if intervening_spans.capacity() > 1024 {
+            intervening_spans.shrink_to(256);
+        }
     }
 }
 
@@ -6339,18 +6382,26 @@ const fn rg_layout_to_d3d12_layout(l: rg::ResourceLayout) -> u32 {
     }
 }
 
-/// Lowers live merged [`OwnedBatch`]es into a `larp_rendergraph::FrameGraph` using
-/// actual D3D12 `layout[0]`/`layout[1]`, `access`, and `sync` states so synthesized
+/// Lowers live merged [`OwnedBatch`]es into a reusable `larp_rendergraph::FrameGraph`
+/// using actual D3D12 `layout[0]`/`layout[1]`, `access`, and `sync` states so synthesized
 /// [`rg::BoundaryBridgePlan`]s never fabricate `COMMON` vs `RENDER_TARGET` mismatches.
-fn lower_merged_batches_to_frame_graph(
+fn lower_merged_batches_to_frame_graph_into(
     batches: &[OwnedBatch],
     is_compute: bool,
     meta_out: &mut Vec<RgResourceMeta>,
-) -> rg::FrameGraph {
-    let mut fg = rg::FrameGraph::new();
+    fg: &mut rg::FrameGraph,
+    spare_passes: &mut Vec<rg::PassNode>,
+    res_ids: &mut crate::host::FastMap<(usize, [u32; 6], bool), rg::ResourceId>,
+) {
+    fg.reset_for_reuse(spare_passes);
     meta_out.clear();
-    let mut res_ids: crate::host::FastMap<(usize, [u32; 6], bool), rg::ResourceId> =
-        crate::host::FastMap::default();
+    if meta_out.capacity() > 2048 {
+        meta_out.shrink_to(512);
+    }
+    res_ids.clear();
+    if res_ids.capacity() > 2048 {
+        *res_ids = crate::host::FastMap::default();
+    }
     for (idx, b) in batches.iter().enumerate() {
         let kind = if is_compute {
             rg::PassKind::Compute
@@ -6363,7 +6414,12 @@ fn lower_merged_batches_to_frame_graph(
                 }
             }
         };
-        let mut p = rg::PassNode::new(rg::PassId(idx as u32), "", kind);
+        let mut p = if let Some(mut recycled) = spare_passes.pop() {
+            recycled.reinit_for_reuse("", kind);
+            recycled
+        } else {
+            rg::PassNode::new(rg::PassId(idx as u32), "", kind)
+        };
         p.has_global_barrier = !b.globals.is_empty();
         p.allow_async = kind == rg::PassKind::Compute && !p.has_global_barrier;
         for buf in &b.buffers {
@@ -6457,7 +6513,6 @@ fn lower_merged_batches_to_frame_graph(
         }
         fg.add_pass(p);
     }
-    fg
 }
 
 /// Fast zero-alloc check whether `dag` contains at least 2 distinct pooled
@@ -6712,12 +6767,27 @@ fn solve_merged_batches_with_bridge_solver(
     meta_out: &mut Vec<RgResourceMeta>,
 ) {
     seg_initial.clear();
-    seg_boundaries.clear();
+    if seg_initial.capacity() > 2048 {
+        seg_initial.shrink_to(512);
+    }
     solved_bridges.clear();
     res_ids.clear();
+    if res_ids.capacity() > 2048 {
+        *res_ids = crate::host::FastMap::default();
+    }
     meta_out.clear();
+    if meta_out.capacity() > 2048 {
+        meta_out.shrink_to(512);
+    }
     if batches.len() < 2 {
+        if seg_boundaries.len() > 64 {
+            seg_boundaries.truncate(64);
+        }
         return;
+    }
+    let seg_len = batches.len();
+    if seg_boundaries.len() < seg_len {
+        seg_boundaries.resize_with(seg_len, Default::default);
     }
 
     let mut next_id = 0u32;
@@ -6755,8 +6825,19 @@ fn solve_merged_batches_with_bridge_solver(
                 }
             }
         };
-        let mut first_touches = Vec::with_capacity(b.buffers.len() + b.textures.len());
-        let mut final_touches = Vec::with_capacity(b.buffers.len() + b.textures.len());
+        let seg = &mut seg_boundaries[idx];
+        seg.clear_for_reuse();
+        seg.segment_id = idx as u32;
+        seg.kind = kind;
+        let touch_need = b.buffers.len() + b.textures.len();
+        if seg.first_touches.capacity() < touch_need {
+            seg.first_touches.reserve(touch_need - seg.first_touches.capacity());
+        }
+        if seg.final_touches.capacity() < touch_need {
+            seg.final_touches.reserve(touch_need - seg.final_touches.capacity());
+        }
+        let first_touches = &mut seg.first_touches;
+        let final_touches = &mut seg.final_touches;
         for buf in &b.buffers {
             if buf.resource.is_null() {
                 continue;
@@ -6831,18 +6912,15 @@ fn solve_merged_batches_with_bridge_solver(
                 discard,
             });
         }
-        seg_boundaries.push(rg::SegmentBoundary {
-            segment_id: idx as u32,
-            kind,
-            has_global_barrier: false,
-            global_barrier: None,
-            has_aliasing_barrier: false,
-            first_touches,
-            final_touches,
-        });
     }
 
-    solver.solve_segments_into(seg_initial, seg_boundaries, solved_bridges);
+    solver.solve_segments_into(seg_initial, &seg_boundaries[..seg_len], solved_bridges);
+    if seg_boundaries.len() > 64 {
+        seg_boundaries.truncate(64);
+        if seg_boundaries.capacity() > 128 {
+            seg_boundaries.shrink_to(64);
+        }
+    }
 
     // Reconcile cross-segment stale layouts (BOTH `LAYOUT_COMMON` AND non-`COMMON`
     // concrete layouts like `RENDER_TARGET` / `UNORDERED_ACCESS` / `SHADER_RESOURCE`)
@@ -7124,25 +7202,56 @@ fn lower_aliasing_op_to_d3d12(
 /// `alias::pack_transient_aliases`, and `NullGpuBackend::verify` execute against real
 /// production pass graphs (`FN2-GFX.2`), preserving `PodStreamPassSpec.dispatch_count`
 /// and `has_global_barrier` when `pod_specs` is supplied.
+#[derive(Default)]
+struct DagLowerScratch {
+    fg: rg::FrameGraph,
+    spare_passes: Vec<rg::PassNode>,
+    res_ids: crate::host::FastMap<(usize, bool), rg::ResourceId>,
+    res_spans: Vec<(rg::ResourceId, usize, Span)>,
+    first_is_write: crate::host::FastMap<rg::ResourceId, bool>,
+    alias_group: crate::host::FastMap<rg::ResourceId, u64>,
+    compile_scratch: rg::CompileScratch,
+}
+
 #[cfg(test)]
 fn lower_dag_to_frame_graph_with_specs(
     dag: &RenderGraphDag,
     pod_specs: Option<&[PodStreamPassSpec]>,
 ) -> rg::FrameGraph {
-    lower_dag_to_frame_graph_with_opts(dag, pod_specs, false)
+    let mut scratch = DagLowerScratch::default();
+    lower_dag_to_frame_graph_into(dag, pod_specs, false, &mut scratch);
+    scratch.fg
 }
 
-fn lower_dag_to_frame_graph_with_opts(
+fn lower_dag_to_frame_graph_into(
     dag: &RenderGraphDag,
     #[cfg(test)] pod_specs: Option<&[PodStreamPassSpec]>,
     pure_compute_submit: bool,
-) -> rg::FrameGraph {
-    let mut fg = rg::FrameGraph::new();
-    let mut res_ids: crate::host::FastMap<(usize, bool), rg::ResourceId> =
-        crate::host::FastMap::default();
-    let mut res_spans: Vec<(rg::ResourceId, usize, Span)> = Vec::new();
-    let mut first_is_write: crate::host::FastMap<rg::ResourceId, bool> =
-        crate::host::FastMap::default();
+    scratch: &mut DagLowerScratch,
+) {
+    scratch.fg.reset_for_reuse(&mut scratch.spare_passes);
+    scratch.res_ids.clear();
+    if scratch.res_ids.capacity() > 2048 {
+        scratch.res_ids = crate::host::FastMap::default();
+    }
+    scratch.res_spans.clear();
+    if scratch.res_spans.capacity() > 2048 {
+        scratch.res_spans.shrink_to(512);
+    }
+    scratch.first_is_write.clear();
+    if scratch.first_is_write.capacity() > 2048 {
+        scratch.first_is_write = crate::host::FastMap::default();
+    }
+    scratch.alias_group.clear();
+    if scratch.alias_group.capacity() > 2048 {
+        scratch.alias_group = crate::host::FastMap::default();
+    }
+    let fg = &mut scratch.fg;
+    let spare_passes = &mut scratch.spare_passes;
+    let res_ids = &mut scratch.res_ids;
+    let res_spans = &mut scratch.res_spans;
+    let first_is_write = &mut scratch.first_is_write;
+    let alias_group = &mut scratch.alias_group;
 
     for (pass_idx, node) in dag.passes.iter().enumerate() {
         let accs = dag.pass_accesses(pass_idx);
@@ -7166,7 +7275,12 @@ fn lower_dag_to_frame_graph_with_opts(
             }
             _ => "",
         };
-        let mut rg_pass = rg::PassNode::new(rg::PassId(pass_idx as u32), pass_name, rg_kind);
+        let mut rg_pass = if let Some(mut recycled) = spare_passes.pop() {
+            recycled.reinit_for_reuse(pass_name, rg_kind);
+            recycled
+        } else {
+            rg::PassNode::new(rg::PassId(pass_idx as u32), pass_name, rg_kind)
+        };
         rg_pass.has_global_barrier =
             node.kind == PassKind::BarrierPass || (!pure_compute_submit && accs.is_empty());
         #[cfg(test)]
@@ -7305,8 +7419,6 @@ fn lower_dag_to_frame_graph_with_opts(
 
     // Propagate overlapping `poolheap` spans into shared non-zero `alias_space` IDs
     // so `larp_rendergraph::cluster` / `async_compute` never miss physical aliasing.
-    let mut alias_group: crate::host::FastMap<rg::ResourceId, u64> =
-        crate::host::FastMap::default();
     for i in 0..res_spans.len() {
         for j in (i + 1)..res_spans.len() {
             let (id_a, ptr_a, span_a) = res_spans[i];
@@ -7339,8 +7451,6 @@ fn lower_dag_to_frame_graph_with_opts(
             }
         }
     }
-
-    fg
 }
 
 #[cfg(test)]
@@ -7455,12 +7565,6 @@ fn evaluate_async_compute_window_with_opts(
     #[cfg(not(test))]
     let has_pod_specs = false;
     if dag.passes.len() >= min_passes && (has_pod_specs || has_compute_pass) {
-        let fg = lower_dag_to_frame_graph_with_opts(
-            dag,
-            #[cfg(test)]
-            pod_specs,
-            pure_compute_submit,
-        );
         let make_rg_cfg = |enable_clustering: bool| rg::ScheduleConfig {
             enable_sync_split: render_graph_split_on(),
             enable_clustering,
@@ -7475,19 +7579,52 @@ fn evaluate_async_compute_window_with_opts(
                 allow_cross_submit_overlap,
             },
         };
-        if let Ok(sched) = fg.compile(&make_rg_cfg(true)) {
-            rg_verified_windows = sched.metrics.async_windows;
-            rg_alias_vram_saved_bytes = sched.metrics.alias_vram_saved_bytes;
-            compiled_schedule = Some(sched);
+        let run_compile = |scratch: &mut DagLowerScratch| {
+            lower_dag_to_frame_graph_into(
+                dag,
+                #[cfg(test)]
+                pod_specs,
+                pure_compute_submit,
+                scratch,
+            );
+            let mut verified = 0usize;
+            let mut vram_saved = 0u64;
+            let mut sched_out = None;
+            if let Ok(sched) = scratch
+                .fg
+                .compile_with_scratch(&make_rg_cfg(true), &mut scratch.compile_scratch)
+            {
+                verified = sched.metrics.async_windows;
+                vram_saved = sched.metrics.alias_vram_saved_bytes;
+                sched_out = Some(sched);
+            }
+            if verified == 0
+                && !plan.windows.is_empty()
+                && let Ok(sched) = scratch
+                    .fg
+                    .compile_with_scratch(&make_rg_cfg(false), &mut scratch.compile_scratch)
+            {
+                verified = sched.metrics.async_windows;
+                vram_saved = vram_saved.max(sched.metrics.alias_vram_saved_bytes);
+                sched_out = Some(sched);
+            }
+            scratch.fg.reset_for_reuse(&mut scratch.spare_passes);
+            (verified, vram_saved, sched_out)
+        };
+        thread_local! {
+            static DAG_LOWER_SCRATCH: std::cell::RefCell<DagLowerScratch> = Default::default();
         }
-        if rg_verified_windows == 0 && !plan.windows.is_empty()
-            && let Ok(sched) = fg.compile(&make_rg_cfg(false))
-        {
-            rg_verified_windows = sched.metrics.async_windows;
-            rg_alias_vram_saved_bytes =
-                rg_alias_vram_saved_bytes.max(sched.metrics.alias_vram_saved_bytes);
-            compiled_schedule = Some(sched);
-        }
+        let (v, s, sched_opt) = DAG_LOWER_SCRATCH.with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                run_compile(&mut scratch)
+            } else {
+                let mut scratch = DagLowerScratch::default();
+                run_compile(&mut scratch)
+            }
+        });
+        rg_verified_windows = v;
+        rg_alias_vram_saved_bytes = s;
+        compiled_schedule = sched_opt;
         if rg_verified_windows > 0 {
             count(C_RG_RG_VERIFIED_WINDOWS, rg_verified_windows as u64);
         }
@@ -11956,5 +12093,121 @@ mod tests {
         assert_ne!(non_cmp_dag.passes[0].kind, PassKind::ComputePass);
         assert_ne!(non_cmp_dag.passes[1].kind, PassKind::ComputePass);
         assert_ne!(non_cmp_dag.passes[2].kind, PassKind::ComputePass);
+    }
+
+    #[test]
+    fn reused_bridge_and_frame_graph_scratch_matches_fresh_across_shrinking_batches() {
+        let mk_tex = |raw: usize, l0: u32, l1: u32, s0: u32, s1: u32, a0: u32, a1: u32| Texture {
+            sync: [s0, s1],
+            access: [a0, a1],
+            layout: [l0, l1],
+            resource: raw as *mut _,
+            sub: WHOLE,
+            flags: 0,
+        };
+        let mk_3 = || {
+            let mut b0 = OwnedBatch::default();
+            b0.textures.push(mk_tex(
+                0xE100, LAYOUT_COMMON, LAYOUT_RENDER_TARGET,
+                SYNC_NONE, SYNC_RENDER_TARGET, ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET,
+            ));
+            let mut b1 = OwnedBatch::default();
+            b1.textures.push(mk_tex(
+                0xE200, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS,
+                SYNC_NONE, SYNC_COMPUTE_SHADING, ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS,
+            ));
+            let mut b2 = OwnedBatch::default();
+            b2.textures.push(mk_tex(
+                0xE100, LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE,
+                SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING, ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE,
+            ));
+            vec![b0, b1, b2]
+        };
+        let mk_2 = || {
+            let mut b0 = OwnedBatch::default();
+            b0.textures.push(mk_tex(
+                0xE300, LAYOUT_COMMON, LAYOUT_RENDER_TARGET,
+                SYNC_NONE, SYNC_RENDER_TARGET, ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET,
+            ));
+            let mut b1 = OwnedBatch::default();
+            b1.textures.push(mk_tex(
+                0xE300, LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE,
+                SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING, ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE,
+            ));
+            vec![b0, b1]
+        };
+
+        let mut solver = rg::BridgeSolver::new();
+        let mut seg_init = Vec::new();
+        let mut seg_bounds = Vec::new();
+        let mut solved = Vec::new();
+        let mut res_ids = crate::host::FastMap::default();
+        let mut meta = Vec::new();
+        let mut fg = rg::FrameGraph::new();
+        let mut spare_passes = Vec::new();
+        let mut rg_res_ids = crate::host::FastMap::default();
+        let mut rg_meta = Vec::new();
+        let mut compile_scratch = rg::CompileScratch::new();
+        let cfg = rg::ScheduleConfig {
+            enable_sync_split: false,
+            enable_clustering: false,
+            enable_async_compute: true,
+            enable_aliasing: false,
+            dlss_rr_active: false,
+            unified_tier2_heap: true,
+            async_cost_model: rg::AsyncCostModel {
+                min_dispatches: 2,
+                min_window_gpu_us: 0,
+                fence_overhead_us: 0,
+                allow_cross_submit_overlap: false,
+            },
+        };
+
+        // Run 3 -> 2 -> 3 on reused scratch and compare against completely fresh allocations.
+        for mut reused_batches in [mk_3(), mk_2(), mk_3()] {
+            let mut fresh_batches = reused_batches.clone();
+            let mut f_solver = rg::BridgeSolver::new();
+            let (mut f_init, mut f_bounds, mut f_solved, mut f_meta) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let mut f_ids = crate::host::FastMap::default();
+            solve_merged_batches_with_bridge_solver(
+                &mut reused_batches, false, &mut solver, &mut seg_init,
+                &mut seg_bounds, &mut solved, &mut res_ids, &mut meta,
+            );
+            solve_merged_batches_with_bridge_solver(
+                &mut fresh_batches, false, &mut f_solver, &mut f_init,
+                &mut f_bounds, &mut f_solved, &mut f_ids, &mut f_meta,
+            );
+            assert_eq!(reused_batches.len(), fresh_batches.len());
+            for (rb, fb) in reused_batches.iter().zip(&fresh_batches) {
+                assert_eq!(rb.textures.len(), fb.textures.len());
+                for (rt, ft) in rb.textures.iter().zip(&fb.textures) {
+                    assert_eq!(rt.sync, ft.sync);
+                    assert_eq!(rt.access, ft.access);
+                    assert_eq!(rt.layout, ft.layout);
+                    assert_eq!(rt.resource, ft.resource);
+                    assert_eq!(rt.sub, ft.sub);
+                    assert_eq!(rt.flags, ft.flags);
+                }
+            }
+            assert_eq!(solved, f_solved);
+
+            lower_merged_batches_to_frame_graph_into(
+                &reused_batches, false, &mut rg_meta, &mut fg, &mut spare_passes, &mut rg_res_ids,
+            );
+            let mut f_fg = rg::FrameGraph::new();
+            let mut f_spare = Vec::new();
+            let mut f_rg_ids = crate::host::FastMap::default();
+            let mut f_rg_meta = Vec::new();
+            lower_merged_batches_to_frame_graph_into(
+                &fresh_batches, false, &mut f_rg_meta, &mut f_fg, &mut f_spare, &mut f_rg_ids,
+            );
+            let rs = fg.compile_with_scratch(&cfg, &mut compile_scratch).expect("reused compile");
+            let fs = f_fg.compile(&cfg).expect("fresh compile");
+            assert_eq!(rs.passes, fs.passes);
+            assert_eq!(rs.boundary_bridges, fs.boundary_bridges);
+            assert_eq!(rs.metrics, fs.metrics);
+            fg.reset_for_reuse(&mut spare_passes);
+        }
     }
 }

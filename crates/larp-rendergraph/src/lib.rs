@@ -58,6 +58,23 @@ pub enum CompileError {
     DuplicatePassId(PassId),
 }
 
+/// Reusable flat-arena scratch state for [`FrameGraph::compile_with_scratch`] so
+/// repeated per-submit compiles avoid allocating fresh intermediate DAG/alias/barrier buffers.
+#[derive(Default)]
+pub struct CompileScratch {
+    seen_passes: arena::FlatIdMap<()>,
+    cluster: cluster::ClusterScratch,
+    alias: alias::AliasScratch,
+    barriers: barriers::BarrierScratch,
+}
+
+impl CompileScratch {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 /// Pure-Rust RenderGraph builder storing logical resources and passes in flat arenas.
 #[derive(Clone, Debug, Default)]
 pub struct FrameGraph {
@@ -70,6 +87,43 @@ pub struct FrameGraph {
 impl FrameGraph {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Clears all resources and passes, recycling cleared [`PassNode`] allocations
+    /// into `spare_passes` (bounded to 128 entries) for reuse on the next submit.
+    pub fn reset_for_reuse(&mut self, spare_passes: &mut Vec<PassNode>) {
+        self.resources.clear();
+        for mut p in self.passes.drain(..) {
+            if spare_passes.len() < 128 {
+                p.clear_for_reuse();
+                spare_passes.push(p);
+            }
+        }
+        if self.passes.capacity() > 256 {
+            self.passes.shrink_to(128);
+        }
+        self.next_res = 0;
+        self.next_pass = 0;
+    }
+
+    /// Appends a pass reusing a cleared [`PassNode`] from `spare_passes` when available.
+    pub fn push_reused_pass(
+        &mut self,
+        spare_passes: &mut Vec<PassNode>,
+        name: &str,
+        kind: PassKind,
+    ) -> (PassId, &mut PassNode) {
+        let id = PassId(self.next_pass);
+        self.next_pass += 1;
+        let pass = if let Some(mut p) = spare_passes.pop() {
+            p.reinit(id, name, kind);
+            p
+        } else {
+            PassNode::new(id, name, kind)
+        };
+        let idx = self.passes.len();
+        self.passes.push(pass);
+        (id, &mut self.passes[idx])
     }
 
     pub fn add_transient_resource(
@@ -138,15 +192,29 @@ impl FrameGraph {
     /// Compiles the logical DAG into an executable [`CompiledSchedule`] with
     /// cross-segment [`BoundaryBridgePlan`]s (`NS3-3.2`).
     pub fn compile(&self, cfg: &ScheduleConfig) -> Result<CompiledSchedule, CompileError> {
+        let mut scratch = CompileScratch::default();
+        self.compile_with_scratch(cfg, &mut scratch)
+    }
+
+    /// Compiles the logical DAG reusing caller-owned [`CompileScratch`] allocations.
+    pub fn compile_with_scratch(
+        &self,
+        cfg: &ScheduleConfig,
+        scratch: &mut CompileScratch,
+    ) -> Result<CompiledSchedule, CompileError> {
         // Validate resource references and uniqueness up front via a flat dense map
         // (avoids oversized bitsets if sparse high `PassId`s appear in decoded traces).
-        let mut seen_passes: arena::FlatIdMap<()> = arena::FlatIdMap::with_capacity(self.passes.len());
+        scratch.seen_passes.clear();
         for p in &self.passes {
-            if seen_passes.insert(p.id.0, ()).is_some() {
+            if scratch.seen_passes.insert(p.id.0, ()).is_some() {
+                scratch.seen_passes.clear();
+                scratch.seen_passes.trim_if_oversized(1024, 64);
                 return Err(CompileError::DuplicatePassId(p.id));
             }
             for u in p.reads.iter().chain(p.writes.iter()) {
                 if !self.resources.contains_key(&u.resource) {
+                    scratch.seen_passes.clear();
+                    scratch.seen_passes.trim_if_oversized(1024, 64);
                     return Err(CompileError::UnknownResource {
                         pass: p.id,
                         resource: u.resource,
@@ -154,10 +222,12 @@ impl FrameGraph {
                 }
             }
         }
+        scratch.seen_passes.clear();
+        scratch.seen_passes.trim_if_oversized(1024, 64);
 
         // 1. Pass clustering to minimize Graphics <-> Compute `subchsw` & `go_idle`.
         let cluster_res = if cfg.enable_clustering {
-            cluster::cluster_passes(&self.passes)
+            cluster::cluster_passes_with_scratch(&self.passes, &mut scratch.cluster)
         } else {
             let order: Vec<usize> = (0..self.passes.len()).collect();
             let sub = cluster::count_subchsw(self.passes.iter().map(|p| p.kind));
@@ -213,7 +283,7 @@ impl FrameGraph {
 
         // 3. Universal transient alias interval coloring + full-overwrite clear elision.
         let alias_stats = if cfg.enable_aliasing {
-            alias::pack_transient_aliases(
+            alias::pack_transient_aliases_with_scratch(
                 &self.resources,
                 &self.passes,
                 &cluster_res.order,
@@ -221,6 +291,7 @@ impl FrameGraph {
                 &mut scheduled,
                 cfg.dlss_rr_active,
                 cfg.unified_tier2_heap,
+                &mut scratch.alias,
             )
         } else {
             alias::AliasPlanStats::default()
@@ -228,11 +299,12 @@ impl FrameGraph {
 
         // 4. Global Enhanced Barrier + `SYNC_SPLIT` solver (run AFTER aliasing so
         //    aliasing barriers precede per-pass transition barriers cleanly).
-        let barrier_stats = barriers::solve_barriers(
+        let barrier_stats = barriers::solve_barriers_with_scratch(
             &self.resources,
             &self.passes,
             &mut scheduled,
             cfg.enable_sync_split,
+            &mut scratch.barriers,
         );
 
         // 5. Synthesize executable cross-segment `BoundaryBridgePlan`s strictly where
@@ -326,4 +398,49 @@ pub fn replay_trace(
     let metrics = NullGpuBackend::verify(&sched)
         .map_err(|errs| format!("null-gpu verification failed: {errs:?}"))?;
     Ok((sched, metrics))
+}
+
+#[cfg(test)]
+mod compile_scratch_tests {
+    use super::*;
+
+    #[test]
+    fn compile_with_scratch_matches_fresh_and_reuses_frame_graph_passes() {
+        let mut fg = FrameGraph::new();
+        let mut spare_passes = Vec::new();
+        let mut scratch = CompileScratch::new();
+        let cfg = ScheduleConfig::default();
+
+        let build = |g: &mut FrameGraph, spare: &mut Vec<PassNode>, variant: bool| {
+            g.reset_for_reuse(spare);
+            let r0 = g.add_transient_resource("t0", ResourceKind::TextureRtDs, 28, 128 << 10, 64 << 10);
+            let r1 = g.add_transient_resource("t1", ResourceKind::TextureNonRtDs, 28, 128 << 10, 64 << 10);
+            let r2 = g.add_persistent_resource("p0", ResourceKind::Buffer, 0, 64 << 10, ResourceLayout::Common);
+            let (_, p0) = g.push_reused_pass(spare, "g0", PassKind::Graphics);
+            p0.writes.push(ResourceUsage::texture(r0, sync::RENDER_TARGET, access::RENDER_TARGET, ResourceLayout::RenderTarget));
+            let (_, p1) = g.push_reused_pass(spare, "c0", PassKind::Compute);
+            p1.reads.push(ResourceUsage::buffer(r2, sync::COMPUTE_SHADING, access::SHADER_RESOURCE));
+            p1.writes.push(ResourceUsage::texture(r1, sync::COMPUTE_SHADING, access::UNORDERED_ACCESS, ResourceLayout::UnorderedAccess));
+            if variant {
+                let (_, p2) = g.push_reused_pass(spare, "g1", PassKind::Graphics);
+                p2.reads.push(ResourceUsage::texture(r0, sync::PIXEL_SHADING, access::SHADER_RESOURCE, ResourceLayout::ShaderResource));
+                p2.reads.push(ResourceUsage::texture(r1, sync::PIXEL_SHADING, access::SHADER_RESOURCE, ResourceLayout::ShaderResource));
+            }
+        };
+
+        for variant in [true, false, true] {
+            build(&mut fg, &mut spare_passes, variant);
+            let fresh = fg.compile(&cfg).expect("fresh compile");
+            let reused = fg.compile_with_scratch(&cfg, &mut scratch).expect("reused compile");
+            assert_eq!(reused.passes, fresh.passes);
+            assert_eq!(reused.boundary_bridges, fresh.boundary_bridges);
+            assert_eq!(reused.async_windows, fresh.async_windows);
+            assert_eq!(reused.alias_placements, fresh.alias_placements);
+            assert_eq!(reused.heap_sizes, fresh.heap_sizes);
+            assert_eq!(reused.metrics, fresh.metrics);
+        }
+        fg.reset_for_reuse(&mut spare_passes);
+        assert!(fg.passes.is_empty());
+        assert_eq!(spare_passes.len(), 3);
+    }
 }

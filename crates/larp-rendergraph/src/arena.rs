@@ -134,6 +134,23 @@ impl<T> FlatIdMap<T> {
     }
 
     #[inline]
+    pub(crate) fn trim_if_oversized(&mut self, max_slots: usize, max_overflow: usize) {
+        debug_assert_eq!(self.count, 0);
+        if self.slots.len() > max_slots {
+            self.slots.truncate(max_slots);
+            self.slots.shrink_to(max_slots);
+        }
+        let max_words = max_slots.div_ceil(64);
+        if self.present.words.len() > max_words {
+            self.present.words.truncate(max_words);
+            self.present.words.shrink_to(max_words);
+        }
+        if self.overflow.capacity() > max_overflow {
+            self.overflow.shrink_to(max_overflow);
+        }
+    }
+
+    #[inline]
     pub(crate) fn contains(&self, key: u32) -> bool {
         let idx = key as usize;
         if idx < MAX_DENSE_SLOTS {
@@ -237,6 +254,12 @@ impl ResourceArena {
     }
 
     #[inline]
+    pub fn clear(&mut self) {
+        self.0.clear();
+        self.0.trim_if_oversized(1024, 64);
+    }
+
+    #[inline]
     pub fn contains_key(&self, id: &ResourceId) -> bool {
         self.0.contains(id.0)
     }
@@ -290,6 +313,12 @@ impl PassArena {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.0.clear();
+        self.0.trim_if_oversized(1024, 64);
     }
 
     #[inline]

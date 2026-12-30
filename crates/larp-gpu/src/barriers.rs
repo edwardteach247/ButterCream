@@ -4146,9 +4146,99 @@ struct GuestSplitEntry {
 // until list reset; `GuestSplitEntry` is only ever read to emit the matching End on that list.
 unsafe impl Send for GuestSplitEntry {}
 
-static GUEST_SPLITS_OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static GUEST_SPLITS: std::sync::Mutex<Option<crate::host::FastMap<usize, Vec<GuestSplitEntry>>>> =
-    std::sync::Mutex::new(None);
+const GUEST_SPLIT_SHARDS: usize = 16;
+
+struct GuestSplitShard {
+    open: std::sync::atomic::AtomicUsize,
+    map: std::sync::Mutex<Option<crate::host::FastMap<usize, Vec<GuestSplitEntry>>>>,
+}
+
+impl GuestSplitShard {
+    const fn new() -> Self {
+        Self {
+            open: std::sync::atomic::AtomicUsize::new(0),
+            map: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+static GUEST_SPLITS: [GuestSplitShard; GUEST_SPLIT_SHARDS] =
+    [const { GuestSplitShard::new() }; GUEST_SPLIT_SHARDS];
+
+#[inline(always)]
+fn guest_split_shard(list_key: usize) -> &'static GuestSplitShard {
+    &GUEST_SPLITS[((list_key >> 4) ^ (list_key >> 12)) & (GUEST_SPLIT_SHARDS - 1)]
+}
+
+#[inline]
+fn guest_split_push_entry_in(shard: &GuestSplitShard, list_key: usize, entry: GuestSplitEntry) -> bool {
+    let mut guard = shard.map.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(crate::host::FastMap::default);
+    let vec = map.entry(list_key).or_default();
+    // Reject duplicate/overlapping open split on the same resource/subresource or alias span.
+    if vec.iter().any(|e| {
+        (e.title_resource == entry.title_resource
+            && (e.sub == entry.sub || e.sub == u32::MAX || entry.sub == u32::MAX))
+            || (entry.span.is_some() && e.span.is_some() && discard_zero::meet(e.span, entry.span))
+    }) {
+        return false;
+    }
+    vec.push(entry);
+    // Update counter strictly under the shard lock so concurrent Begin/End can never underflow.
+    shard.open.fetch_add(1, std::sync::atomic::Ordering::Release);
+    true
+}
+
+#[inline]
+fn guest_split_pop_entry_in(
+    shard: &GuestSplitShard,
+    list_key: usize,
+    resource: usize,
+    sub: u32,
+    before_layout: u32,
+    after_layout: u32,
+) -> Option<GuestSplitEntry> {
+    if shard.open.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return None;
+    }
+    let mut guard = shard.map.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.as_mut()?;
+    let vec = map.get_mut(&list_key)?;
+    let pos = vec.iter().position(|e| {
+        e.title_resource == resource
+            && e.sub == sub
+            && e.before_layout == before_layout
+            && e.after_layout == after_layout
+    })?;
+    let entry = vec.swap_remove(pos);
+    if vec.is_empty() {
+        map.remove(&list_key);
+        if map.is_empty() && map.capacity() > 64 {
+            *guard = None;
+        }
+    }
+    shard.open.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    Some(entry)
+}
+
+#[inline]
+fn guest_split_take_all_in(shard: &GuestSplitShard, list_key: usize) -> Option<Vec<GuestSplitEntry>> {
+    if shard.open.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return None;
+    }
+    let mut guard = shard.map.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.as_mut()?;
+    let entries = map.remove(&list_key)?;
+    if map.is_empty() && map.capacity() > 64 {
+        *guard = None;
+    }
+    if !entries.is_empty() {
+        shard
+            .open
+            .fetch_sub(entries.len(), std::sync::atomic::Ordering::Release);
+    }
+    Some(entries)
+}
 
 /// Honors a guest legacy `BEGIN_ONLY` (`flags & 1`) / `END_ONLY` (`flags & 2`) transition
 /// as an Enhanced Barriers `SYNC_SPLIT` pair on `list` (`V7-E2`).
@@ -4171,33 +4261,18 @@ pub(crate) fn guest_split_barrier_on(
         return false;
     }
     let list_key = list.list7.as_raw() as usize;
+    let shard = guest_split_shard(list_key);
     if is_end {
-        if GUEST_SPLITS_OPEN.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-            return false;
-        }
-        let popped = {
-            let mut guard = GUEST_SPLITS.lock().unwrap_or_else(|e| e.into_inner());
-            let map = guard.as_mut();
-            let entry = map.and_then(|m| {
-                let vec = m.get_mut(&list_key)?;
-                let pos = vec.iter().position(|e| {
-                    e.title_resource == resource
-                        && e.sub == sub
-                        && e.before_layout == state_layout(before)
-                        && e.after_layout == state_layout(after)
-                })?;
-                let e = vec.swap_remove(pos);
-                if vec.is_empty() {
-                    m.remove(&list_key);
-                }
-                Some(e)
-            });
-            entry
-        };
-        let Some(e) = popped else {
+        let Some(e) = guest_split_pop_entry_in(
+            shard,
+            list_key,
+            resource,
+            sub,
+            state_layout(before),
+            state_layout(after),
+        ) else {
             return false;
         };
-        GUEST_SPLITS_OPEN.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         let end = Texture {
             sync: [SYNC_SPLIT, e.after_sync],
             access: [e.before_access, e.after_access],
@@ -4234,18 +4309,10 @@ pub(crate) fn guest_split_barrier_on(
         return false;
     }
     let host_raw = host_tex.texture.as_raw();
-    {
-        let mut guard = GUEST_SPLITS.lock().unwrap_or_else(|e| e.into_inner());
-        let map = guard.get_or_insert_with(crate::host::FastMap::default);
-        let vec = map.entry(list_key).or_default();
-        // Reject duplicate/overlapping open split on the same resource/subresource or alias span.
-        if vec.iter().any(|e| {
-            (e.title_resource == resource && (e.sub == sub || e.sub == u32::MAX || sub == u32::MAX))
-                || (span.is_some() && e.span.is_some() && discard_zero::meet(e.span, span))
-        }) {
-            return false;
-        }
-        vec.push(GuestSplitEntry {
+    if !guest_split_push_entry_in(
+        shard,
+        list_key,
+        GuestSplitEntry {
             title_resource: resource,
             sub,
             before_layout,
@@ -4255,9 +4322,10 @@ pub(crate) fn guest_split_barrier_on(
             after_access: a_access,
             host_raw,
             span,
-        });
+        },
+    ) {
+        return false;
     }
-    GUEST_SPLITS_OPEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     list.keep(&host_tex.texture);
     let begin = Texture {
         sync: [b_sync, SYNC_SPLIT],
@@ -4279,49 +4347,94 @@ pub(crate) fn guest_split_barrier_on(
 /// without closing (no GPU commands are emitted onto the closed/recycled list).
 #[inline]
 pub(crate) fn discard_open_guest_splits(list: &HostList) {
-    if GUEST_SPLITS_OPEN.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-        return;
-    }
     let list_key = list.list7.as_raw() as usize;
-    let removed = {
-        let mut guard = GUEST_SPLITS.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_mut().and_then(|m| m.remove(&list_key))
-    };
-    if let Some(entries) = removed {
-        GUEST_SPLITS_OPEN.fetch_sub(entries.len(), std::sync::atomic::Ordering::Relaxed);
-    }
+    let _ = guest_split_take_all_in(guest_split_shard(list_key), list_key);
 }
 
 /// Auto-closes any unmatched guest `SYNC_SPLIT` Begin entries on `list` before
 /// `Close()`/`Reset()` so D3D12 never sees an orphaned split Begin across list end.
 #[inline]
 pub(crate) fn flush_open_guest_splits(list: &HostList) {
-    if GUEST_SPLITS_OPEN.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+    let list_key = list.list7.as_raw() as usize;
+    let Some(entries) = guest_split_take_all_in(guest_split_shard(list_key), list_key) else {
+        return;
+    };
+    if entries.is_empty() {
         return;
     }
-    let list_key = list.list7.as_raw() as usize;
-    let open = {
-        let mut guard = GUEST_SPLITS.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_mut().and_then(|m| m.remove(&list_key))
+    let to_tex = |e: GuestSplitEntry| Texture {
+        sync: [SYNC_SPLIT, e.after_sync],
+        access: [e.before_access, e.after_access],
+        layout: [e.before_layout, e.after_layout],
+        resource: e.host_raw,
+        sub: [e.sub, 0, 0, 0, 0, 0],
+        flags: 0,
     };
-    let Some(entries) = open else {
-        return;
-    };
-    GUEST_SPLITS_OPEN.fetch_sub(entries.len(), std::sync::atomic::Ordering::Relaxed);
-    let ends: Vec<Texture> = entries
-        .into_iter()
-        .map(|e| Texture {
-            sync: [SYNC_SPLIT, e.after_sync],
-            access: [e.before_access, e.after_access],
-            layout: [e.before_layout, e.after_layout],
-            resource: e.host_raw,
-            sub: [e.sub, 0, 0, 0, 0, 0],
+    loom::work(list);
+    if entries.len() <= 4 {
+        let mut stack = [Texture {
+            sync: [0, 0],
+            access: [0, 0],
+            layout: [0, 0],
+            resource: core::ptr::null_mut(),
+            sub: [0; 6],
             flags: 0,
-        })
-        .collect();
-    if !ends.is_empty() {
-        loom::work(list);
+        }; 4];
+        let n = entries.len();
+        for (slot, e) in stack[..n].iter_mut().zip(entries) {
+            *slot = to_tex(e);
+        }
+        record_for_list(list, &[], &[], &stack[..n]);
+    } else {
+        let ends: Vec<Texture> = entries.into_iter().map(to_tex).collect();
         record_for_list(list, &[], &[], &ends);
+    }
+}
+
+#[cfg(test)]
+mod guest_split_shard_tests {
+    use super::*;
+
+    fn mk_entry(res: usize, sub: u32) -> GuestSplitEntry {
+        GuestSplitEntry {
+            title_resource: res,
+            sub,
+            before_layout: LAYOUT_RENDER_TARGET,
+            after_layout: LAYOUT_SHADER_RESOURCE,
+            after_sync: SYNC_PIXEL_SHADING,
+            before_access: ACCESS_RENDER_TARGET,
+            after_access: ACCESS_SHADER_RESOURCE,
+            host_raw: core::ptr::null_mut(),
+            span: None,
+        }
+    }
+
+    #[test]
+    fn guest_split_shard_atomic_counter_stays_balanced_and_isolated() {
+        let shard = GuestSplitShard::new();
+        assert_eq!(shard.open.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert!(guest_split_pop_entry_in(&shard, 1, 0x100, 0, LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE).is_none());
+        assert!(guest_split_take_all_in(&shard, 1).is_none());
+
+        assert!(guest_split_push_entry_in(&shard, 1, mk_entry(0x100, 0)));
+        assert_eq!(shard.open.load(std::sync::atomic::Ordering::Acquire), 1);
+        // Duplicate open split on same resource/subresource is rejected without bumping counter.
+        assert!(!guest_split_push_entry_in(&shard, 1, mk_entry(0x100, 0)));
+        assert_eq!(shard.open.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert!(guest_split_push_entry_in(&shard, 1, mk_entry(0x200, 0)));
+        assert!(guest_split_push_entry_in(&shard, 2, mk_entry(0x100, 0)));
+        assert_eq!(shard.open.load(std::sync::atomic::Ordering::Acquire), 3);
+
+        // Pop removes exactly one entry from list 1.
+        assert!(guest_split_pop_entry_in(&shard, 1, 0x100, 0, LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE).is_some());
+        assert_eq!(shard.open.load(std::sync::atomic::Ordering::Acquire), 2);
+        // Drain list 1 leaves list 2 untouched.
+        let taken = guest_split_take_all_in(&shard, 1).expect("remaining list 1 entry");
+        assert_eq!(taken.len(), 1);
+        assert_eq!(shard.open.load(std::sync::atomic::Ordering::Acquire), 1);
+        let taken2 = guest_split_take_all_in(&shard, 2).expect("list 2 entry");
+        assert_eq!(taken2.len(), 1);
+        assert_eq!(shard.open.load(std::sync::atomic::Ordering::Acquire), 0);
     }
 }
 
