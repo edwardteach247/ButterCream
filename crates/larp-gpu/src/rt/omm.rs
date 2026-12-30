@@ -1913,6 +1913,7 @@ struct BakeCounts {
     hitrec_rej_thresh: AtomicU64,
     hitrec_rej_classify: AtomicU64,
     hitrec_missing_view: AtomicU64,
+    hitrec_gpu_owned: AtomicU64,
     hitrec_needs_uv_xform: AtomicU64,
 }
 
@@ -1949,6 +1950,7 @@ static BAKE_COUNTS: BakeCounts = BakeCounts {
     hitrec_rej_thresh: AtomicU64::new(0),
     hitrec_rej_classify: AtomicU64::new(0),
     hitrec_missing_view: AtomicU64::new(0),
+    hitrec_gpu_owned: AtomicU64::new(0),
     hitrec_needs_uv_xform: AtomicU64::new(0),
 };
 
@@ -2727,6 +2729,56 @@ fn hitrec_source_generation(
     if h == 0 { 1 } else { h }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HitRecRead {
+    Ok,
+    GpuOwned,
+    Unreadable,
+}
+
+/// Reads CPU-readable title bytes into `dst`, refusing any span overlapping a
+/// GPU-owned (`Owner::Taken`) WC-heap allocation so callers never invoke
+/// `host::read_into` (which emits `regions::stale_read` and may read stale CPU
+/// bytes while the GPU holds authoritative contents).
+#[inline]
+fn read_hitrec_cpu_bytes_checked(
+    addr: u64,
+    dst: &mut [u8],
+    touches_taken: impl FnOnce(usize, usize) -> bool,
+    read_into: impl FnOnce(*const u8, &mut [u8]) -> bool,
+) -> HitRecRead {
+    let len = dst.len();
+    if addr == 0 || len == 0 {
+        return HitRecRead::Unreadable;
+    }
+    if touches_taken(addr as usize, len) {
+        return HitRecRead::GpuOwned;
+    }
+    if read_into(addr as *const u8, dst) {
+        HitRecRead::Ok
+    } else {
+        HitRecRead::Unreadable
+    }
+}
+
+#[inline]
+fn read_hitrec_cpu_bytes(addr: u64, dst: &mut [u8]) -> HitRecRead {
+    read_hitrec_cpu_bytes_checked(
+        addr,
+        dst,
+        crate::regions::touches_taken,
+        crate::host::read_into,
+    )
+}
+
+#[inline]
+fn note_hitrec_read_miss(res: HitRecRead) {
+    if res == HitRecRead::GpuOwned {
+        BAKE_COUNTS.hitrec_gpu_owned.fetch_add(1, Ordering::Relaxed);
+    }
+    BAKE_COUNTS.hitrec_missing_view.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Resolves an [`AlphaSource`] directly from RAGE's captured 116-byte
 /// `grcRtHitRecord` table for `(dest, geometry_index)`.
 /// Fail-closed: never panics on short/unmapped reads and never bakes with wrong
@@ -2764,8 +2816,9 @@ pub(crate) fn resolve_hit_record_alpha_source(
         return HitRecResolve::MissingView;
     };
     let mut rec_bytes = [0u8; HIT_RECORD_BYTES];
-    if !crate::host::read_into(rec_va as *const u8, &mut rec_bytes) {
-        BAKE_COUNTS.hitrec_missing_view.fetch_add(1, Ordering::Relaxed);
+    let rec_read = read_hitrec_cpu_bytes(rec_va, &mut rec_bytes);
+    if rec_read != HitRecRead::Ok {
+        note_hitrec_read_miss(rec_read);
         return HitRecResolve::MissingView;
     }
     let Some(rec) = parse_hit_record(&rec_bytes) else {
@@ -2800,8 +2853,9 @@ pub(crate) fn resolve_hit_record_alpha_source(
     }
     let mut hdr_bytes = [0u8; 128];
     let hdr_read_len = usize::try_from(uv_view_len.min(128)).unwrap_or(128);
-    if !crate::host::read_into(uv_title_va as *const u8, &mut hdr_bytes[..hdr_read_len]) {
-        BAKE_COUNTS.hitrec_missing_view.fetch_add(1, Ordering::Relaxed);
+    let hdr_read = read_hitrec_cpu_bytes(uv_title_va, &mut hdr_bytes[..hdr_read_len]);
+    if hdr_read != HitRecRead::Ok {
+        note_hitrec_read_miss(hdr_read);
         return HitRecResolve::MissingView;
     }
     let Some(uv_hdr) = parse_raw_uv_header(&hdr_bytes[..hdr_read_len]) else {
@@ -5528,13 +5582,14 @@ pub(crate) fn summary() -> String {
     let (rej_flags0, rej_flags1, rej_thresh, rej_classify) = hitrec_reject_split_counts();
     let ld = tier0_leaf_diag();
     format!(
-        "omm_format={} omm_sources={total} (ia={ia} mesh={mesh} bindless={bindless}) omm_linked={} omm_bake_dispatched={} omm_bake_cached={} omm_bake_failed={} omm_deferred_rebuilds={} omm_hitrec_table_captured={hr_cap} omm_hitrec_resolved={hr_res} omm_hitrec_rejected_flags={hr_rej} (rej_flags0={rej_flags0} rej_flags1={rej_flags1} rej_thresh={rej_thresh} rej_classify={rej_classify}) omm_hitrec_missing_view={hr_miss} omm_hitrec_needs_uv_xform={hr_xform} omm_match_checked={m_chk} omm_match_hit={m_hit} omm_match_miss_no_source={m_no_src} omm_match_miss_span_uv={m_span_uv} omm_match_miss_guard={m_guard} omm_match_miss_fit={m_fit} omm_rehydrate_enrolled={m_enrolled} mixed_geoms={} per_tri_omm_built={} tier0_checked={tier0_checked} tier0_promoted={tier0_promoted} tier0_geom_promoted={tier0_promoted} tier0_hit_records_synced={tier0_hit_records_synced} tier0_non_opaque_kept={tier0_kept_non_opaque} tier0_kept_non_opaque={tier0_kept_non_opaque} tier0_guard_blocked={tier0_guard_blocked} tier0_leaf_scanned={} tier0_leaf_bits={:?} tier0_leaf_geoms=(zero={},all_op={},all_non={},mixed={},oob_gi={})",
+        "omm_format={} omm_sources={total} (ia={ia} mesh={mesh} bindless={bindless}) omm_linked={} omm_bake_dispatched={} omm_bake_cached={} omm_bake_failed={} omm_deferred_rebuilds={} omm_hitrec_table_captured={hr_cap} omm_hitrec_resolved={hr_res} omm_hitrec_rejected_flags={hr_rej} (rej_flags0={rej_flags0} rej_flags1={rej_flags1} rej_thresh={rej_thresh} rej_classify={rej_classify}) omm_hitrec_missing_view={hr_miss} omm_hitrec_gpu_owned={} omm_hitrec_needs_uv_xform={hr_xform} omm_match_checked={m_chk} omm_match_hit={m_hit} omm_match_miss_no_source={m_no_src} omm_match_miss_span_uv={m_span_uv} omm_match_miss_guard={m_guard} omm_match_miss_fit={m_fit} omm_rehydrate_enrolled={m_enrolled} mixed_geoms={} per_tri_omm_built={} tier0_checked={tier0_checked} tier0_promoted={tier0_promoted} tier0_geom_promoted={tier0_promoted} tier0_hit_records_synced={tier0_hit_records_synced} tier0_non_opaque_kept={tier0_kept_non_opaque} tier0_kept_non_opaque={tier0_kept_non_opaque} tier0_guard_blocked={tier0_guard_blocked} tier0_leaf_scanned={} tier0_leaf_bits={:?} tier0_leaf_geoms=(zero={},all_op={},all_non={},mixed={},oob_gi={})",
         omm_format_name(),
         linked(),
         BAKE_COUNTS.dispatched.load(Ordering::Relaxed),
         BAKE_COUNTS.skipped_cached.load(Ordering::Relaxed),
         BAKE_COUNTS.failed.load(Ordering::Relaxed),
         BAKE_COUNTS.deferred_rebuilds.load(Ordering::Relaxed),
+        BAKE_COUNTS.hitrec_gpu_owned.load(Ordering::Relaxed),
         ld.mixed_geoms,
         per_tri_omm_built(),
         ld.leaves_scanned,
@@ -7235,5 +7290,70 @@ mod tests {
         assert_eq!((d_f0, d_f1, d_t, d_c), (1, 2, 3, 4));
         assert_eq!(d_f0 + d_f1 + d_t + d_c, d_total);
         assert_eq!(after_f0 + after_f1 + after_t + after_c, after_total);
+    }
+
+    #[test]
+    fn read_hitrec_cpu_bytes_checked_guards_taken_and_preserves_short_f32x2_header() {
+        // Null address and empty buffer fail closed before querying region ownership.
+        let mut empty = [];
+        let mut buf = [0u8; 128];
+        assert_eq!(
+            read_hitrec_cpu_bytes_checked(
+                0,
+                &mut buf,
+                |_, _| unreachable!("null addr skips touches_taken"),
+                |_, _| unreachable!("null addr skips read_into"),
+            ),
+            HitRecRead::Unreadable
+        );
+        assert_eq!(
+            read_hitrec_cpu_bytes_checked(
+                0x15bc6ff00,
+                &mut empty,
+                |_, _| unreachable!("empty dst skips touches_taken"),
+                |_, _| unreachable!("empty dst skips read_into"),
+            ),
+            HitRecRead::Unreadable
+        );
+
+        // GPU-owned (`Owner::Taken`) overlap refuses `read_into` cleanly (BNT-142).
+        let mut seen = None;
+        let res = read_hitrec_cpu_bytes_checked(
+            0x15bc6ff00,
+            &mut buf,
+            |at, len| {
+                seen = Some((at, len));
+                true
+            },
+            |_, _| unreachable!("must not call host::read_into inside Owner::Taken"),
+        );
+        assert_eq!(res, HitRecRead::GpuOwned);
+        assert_eq!(seen, Some((0x15bc6ff00, 128)));
+
+        // Unreadable non-taken span returns `Unreadable`.
+        let res = read_hitrec_cpu_bytes_checked(0x2000_0000, &mut buf[..16], |_, _| false, |_, _| false);
+        assert_eq!(res, HitRecRead::Unreadable);
+
+        // Short 16-byte `fmt == 2` (`F32x2`) UV header still reads and parses identically.
+        let mut src_hdr = [0u8; 16];
+        src_hdr[12..16].copy_from_slice(&0x42u32.to_le_bytes()); // fmt=2, stride=8, ubase=0
+        let mut dst_hdr = [0u8; 16];
+        let res = read_hitrec_cpu_bytes_checked(
+            src_hdr.as_ptr() as u64,
+            &mut dst_hdr,
+            |_, _| false,
+            |src, dst| {
+                // SAFETY: valid test slice of identical length.
+                unsafe { std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len()) };
+                true
+            },
+        );
+        assert_eq!(res, HitRecRead::Ok);
+        let parsed = parse_raw_uv_header(&dst_hdr).expect("16B F32x2 header parses");
+        assert_eq!(parsed.fmt, 2);
+        assert_eq!(parsed.uv_format, UvFormat::F32x2);
+        assert_eq!(parsed.elem_bytes, 8);
+        assert_eq!(parsed.stride, 8);
+        assert_eq!(parsed.ubase, 0);
     }
 }
