@@ -967,23 +967,29 @@ unsafe extern "C" fn open_hash_lookup_direct_cold(map: *const u8, key: u32) -> u
     }
 }
 
-#[inline(always)]
-unsafe fn open_hash_lookup_u32_inner(map: *const u8, key: u32) -> Option<u32> {
+#[cold]
+#[inline(never)]
+unsafe extern "win64" fn open_hash_lookup_direct_to_out_cold(
+    map: *const u8,
+    key: u32,
+    out_val: *mut u32,
+) -> u8 {
     unsafe {
-        if (map.add(0x1c) as *const u32).read() == 0 {
-            let res = open_hash_lookup_direct_cold(map, key);
-            return (res != OPEN_HASH_MISSING).then_some(res as u32);
+        let res = open_hash_lookup_direct_cold(map, key);
+        if res != OPEN_HASH_MISSING {
+            out_val.write(res as u32);
+            1
+        } else {
+            0
         }
-        if key == u32::MAX {
-            return None;
-        }
-        let cap = (map.add(0x18) as *const u32).read();
-        if cap == 0 {
-            return None;
-        }
-        let mask = cap.wrapping_sub(1);
-        let entries = (map.add(0x20) as *const *const u64).read();
-        let mut idx = key & mask;
+    }
+}
+
+#[inline(always)]
+unsafe fn open_hash_lookup_u32_scalar(entries: *const u64, cap: u32, key: u32) -> Option<u32> {
+    let mask = cap.wrapping_sub(1);
+    let mut idx = key & mask;
+    unsafe {
         loop {
             let kv = entries.add(idx as usize).read();
             let k = kv as u32;
@@ -998,8 +1004,98 @@ unsafe fn open_hash_lookup_u32_inner(map: *const u8, key: u32) -> Option<u32> {
     }
 }
 
+/// 4-wide AVX2 linear-probe over packed `{ key: u32, val: u32 }` entries:
+/// tests key match and `u32::MAX` empty sentinel across 4 slots in one vector
+/// load + one `stop != 0` branch (replacing 2 serial branches per slot).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn open_hash_lookup_u32_avx2(entries: *const u64, cap: u32, key: u32) -> Option<u32> {
+    use std::arch::x86_64::{
+        __m256i, _mm256_castsi256_ps, _mm256_cmpeq_epi32, _mm256_loadu_si256,
+        _mm256_movemask_ps, _mm256_set1_epi32,
+    };
+    let mask = cap.wrapping_sub(1);
+    let idx = key & mask;
+    let mut base = idx & !3;
+    let mut active = 0x55u32 & (0xFFu32 << ((idx & 3) * 2));
+    let mut checked = 4u32 - (idx & 3);
+    let v_key = _mm256_set1_epi32(key as i32);
+    let v_empty = _mm256_set1_epi32(-1);
+    // SAFETY: caller guarantees `cap >= 4 && cap.is_power_of_two()` and `entries`
+    // holds `cap` valid `{ key: u32, val: u32 }` entries, so `[base, base + 4)`
+    // is always strictly within `[0, cap)`.
+    unsafe {
+        loop {
+            let ptr = entries.add(base as usize);
+            let v = _mm256_loadu_si256(ptr.cast::<__m256i>());
+            let hit = (_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, v_key)))
+                as u32)
+                & active;
+            let emp = (_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, v_empty)))
+                as u32)
+                & active;
+            let stop = hit | emp;
+            if stop != 0 {
+                let lsb = stop & stop.wrapping_neg();
+                if (hit & lsb) != 0 {
+                    let lane = stop.trailing_zeros();
+                    return Some((ptr.add((lane >> 1) as usize).read() >> 32) as u32);
+                }
+                return None;
+            }
+            if checked >= cap {
+                return None;
+            }
+            checked = checked.wrapping_add(4);
+            base = base.wrapping_add(4) & mask;
+            active = 0x55u32;
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn open_hash_lookup_u32_hash(map: *const u8, key: u32) -> Option<u32> {
+    if key == u32::MAX {
+        return None;
+    }
+    unsafe {
+        let cap = (map.add(0x18) as *const u32).read();
+        if cap == 0 {
+            return None;
+        }
+        let entries = (map.add(0x20) as *const *const u64).read();
+        if cap >= 4 && cap.is_power_of_two() {
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            {
+                return open_hash_lookup_u32_avx2(entries, cap, key);
+            }
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+            {
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    return open_hash_lookup_u32_avx2(entries, cap, key);
+                }
+            }
+        }
+        open_hash_lookup_u32_scalar(entries, cap, key)
+    }
+}
+
+#[inline(always)]
+unsafe fn open_hash_lookup_u32_inner(map: *const u8, key: u32) -> Option<u32> {
+    unsafe {
+        if (map.add(0x1c) as *const u32).read() == 0 {
+            let res = open_hash_lookup_direct_cold(map, key);
+            return (res != OPEN_HASH_MISSING).then_some(res as u32);
+        }
+        open_hash_lookup_u32_hash(map, key)
+    }
+}
+
 /// Replaces `FUN_140047dc0`: open-addressed power-of-two `u32 -> u32` lookup
-/// with single-64-bit `(key, val)` loads and outlined direct-index fallback.
+/// using 4-wide AVX2 linear probing (`stop = hit | empty` cuts serial branch
+/// mispredicts) and a tail-called direct-index fallback (zero stack frame).
 pub extern "win64" fn recomp_open_hash_lookup_u32(
     map: *const u8,
     key: u32,
@@ -1007,7 +1103,10 @@ pub extern "win64" fn recomp_open_hash_lookup_u32(
 ) -> u8 {
     // SAFETY: `map` and `out_val` follow the title's `FUN_140047dc0` contract.
     unsafe {
-        if let Some(val) = open_hash_lookup_u32_inner(map, key) {
+        if (map.add(0x1c) as *const u32).read() == 0 {
+            return open_hash_lookup_direct_to_out_cold(map, key, out_val);
+        }
+        if let Some(val) = open_hash_lookup_u32_hash(map, key) {
             out_val.write(val);
             1
         } else {
@@ -1564,6 +1663,10 @@ core::arch::global_asm!(
     "mov eax, ecx",
     "lea rcx, [rax + 2*rax]",
     "lea r10, [r10 + 8*rcx]",
+    // 24-byte `entry` straddles a 64B cache line 37.5% of the time between `+0x00`
+    // (`r14`/`edi`/`sub_idx`) and `+0x14` (`flags`); prefetch `+0x00` before reading
+    // `+0x14` so both lines fetch in parallel (W31 uProf hit 0x1403571f1 at CPI 5.38).
+    "prefetcht0 byte ptr [r10]",
     "movzx eax, byte ptr [r10 + 0x14]",
     "test al, 1",
     "jz 3f",
@@ -2326,6 +2429,113 @@ mod tests {
         assert_eq!(recomp_open_hash_lookup_u32(map, 0xabc, &mut out), 1);
         assert_eq!(out, 0);
         assert_eq!(recomp_open_hash_lookup_u32(map, 0xdef, &mut out), 0);
+    }
+
+    #[test]
+    fn open_hash_lookup_avx2_and_scalar_parity_across_caps_offsets_and_edge_cases() {
+        for &cap in &[1usize, 2, 4, 8, 16, 32] {
+            let mask = cap - 1;
+            // Extra trailing/leading slots let us test misaligned `entries` (`+1`/`+2`/`+3` u64s).
+            let mut backing = vec![u64::MAX; cap + 4];
+            let mut map_words = [0u64; 16];
+            let map = map_words.as_mut_ptr() as *mut u8;
+            for align_shift in 0usize..4 {
+                let entries = unsafe { backing.as_mut_ptr().add(align_shift) };
+                unsafe {
+                    (map.add(0x1c) as *mut u32).write(1);
+                    (map.add(0x18) as *mut u32).write(cap as u32);
+                    (map.add(0x20) as *mut *const u64).write(entries);
+                }
+                // Empty table: every starting bucket misses without clobbering `out`.
+                unsafe {
+                    std::ptr::write_bytes(entries, 0xFF, cap * std::mem::size_of::<u64>());
+                }
+                for bucket in 0..cap {
+                    let key = bucket as u32;
+                    let mut out = 0xdead_beefu32;
+                    assert_eq!(recomp_open_hash_lookup_u32(map, key, &mut out), 0);
+                    assert_eq!(out, 0xdead_beef);
+                }
+                // Populate single hit at every slot, checking `val == key` & `val == u32::MAX`
+                // are masked out by `0x55` (keys occupy even lanes only).
+                for slot in 0..cap {
+                    unsafe {
+                        std::ptr::write_bytes(entries, 0xFF, cap * std::mem::size_of::<u64>());
+                        let key = (slot as u32) | (cap as u32);
+                        let val = if slot & 1 == 0 { u32::MAX } else { key.wrapping_add(cap as u32) };
+                        entries.add(slot).write(u64::from(key) | (u64::from(val) << 32));
+                        let mut out = 0x1234_5678u32;
+                        assert_eq!(recomp_open_hash_lookup_u32(map, key, &mut out), 1);
+                        assert_eq!(out, val);
+                        assert_eq!(recomp_open_hash_lookup_u32(map, u32::MAX, &mut out), 0);
+                        assert_eq!(out, val);
+                        // Value equal to a missing probe key must never trigger a false hit.
+                        if val != u32::MAX && val != key {
+                            assert_eq!(recomp_open_hash_lookup_u32(map, val, &mut out), 0);
+                        }
+                        if cap >= 4 {
+                            let scalar = open_hash_lookup_u32_scalar(entries, cap as u32, key);
+                            assert_eq!(scalar, Some(val));
+                            #[cfg(target_arch = "x86_64")]
+                            if std::arch::is_x86_feature_detected!("avx2") {
+                                assert_eq!(
+                                    open_hash_lookup_u32_avx2(entries, cap as u32, key),
+                                    scalar
+                                );
+                            }
+                        }
+                    }
+                }
+                // Collision chain wrapping across 4-entry boundaries & `cap - 1 -> 0`,
+                // plus an empty hole blocking a later duplicate-bucket key.
+                if cap >= 4 {
+                    unsafe {
+                        std::ptr::write_bytes(entries, 0xFF, cap * std::mem::size_of::<u64>());
+                        let start = cap - 1;
+                        let chain_len = (cap - 2).min(6);
+                        for step in 0..chain_len {
+                            let pos = (start + step) & mask;
+                            let k = (start as u32) + ((step as u32 + 1) * (cap as u32));
+                            let v = 10_000 + step as u32;
+                            entries.add(pos).write(u64::from(k) | (u64::from(v) << 32));
+                        }
+                        // Leave `(start + chain_len) & mask` empty, place blocked key right after.
+                        let blocked_pos = (start + chain_len + 1) & mask;
+                        let blocked_k = (start as u32) + (99 * (cap as u32));
+                        if blocked_pos != start {
+                            entries
+                                .add(blocked_pos)
+                                .write(u64::from(blocked_k) | (777u64 << 32));
+                        }
+                        for step in 0..chain_len {
+                            let k = (start as u32) + ((step as u32 + 1) * (cap as u32));
+                            let mut out = 0u32;
+                            assert_eq!(recomp_open_hash_lookup_u32(map, k, &mut out), 1);
+                            assert_eq!(out, 10_000 + step as u32);
+                        }
+                        if blocked_pos != start {
+                            let mut out = 0x55aa_55aau32;
+                            assert_eq!(recomp_open_hash_lookup_u32(map, blocked_k, &mut out), 0);
+                            assert_eq!(out, 0x55aa_55aa);
+                        }
+                        // Full table with no empty sentinel and absent key terminates with `None`.
+                        #[cfg(target_arch = "x86_64")]
+                        if std::arch::is_x86_feature_detected!("avx2") {
+                            for i in 0..cap {
+                                let k = 0x1000 + i as u32;
+                                entries.add(i).write(u64::from(k) | (u64::from(i as u32) << 32));
+                            }
+                            for probe in 0..cap {
+                                assert_eq!(
+                                    open_hash_lookup_u32_avx2(entries, cap as u32, probe as u32),
+                                    None
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
