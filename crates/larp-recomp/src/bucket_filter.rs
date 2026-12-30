@@ -730,7 +730,7 @@ mod tests {
             vcall50: mock_vcall50 as *const () as usize,
         };
 
-        let tls_ctx = [0u8; 0x20];
+        let mut tls_ctx = [0u8; 0x20];
         tls_ctx[0x1C..0x20].copy_from_slice(&0x15u32.to_le_bytes()); // case 1 -> bit 31
         let mut tls = vec![0u8; 0x1100];
         tls[0x08] = 0; // triggers lazy init once

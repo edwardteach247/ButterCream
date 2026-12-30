@@ -1665,7 +1665,7 @@ core::arch::global_asm!(
     "lea r10, [r10 + 8*rcx]",
     // 24-byte `entry` straddles a 64B cache line 37.5% of the time between `+0x00`
     // (`r14`/`edi`/`sub_idx`) and `+0x14` (`flags`); prefetch `+0x00` before reading
-    // `+0x14` so both lines fetch in parallel (W31 uProf hit 0x1403571f1 at CPI 5.38).
+    // `+0x14` so both lines fetch in parallel (W31 uProf hit `entity_fade_params` at CPI 5.38).
     "prefetcht0 byte ptr [r10]",
     "movzx eax, byte ptr [r10 + 0x14]",
     "test al, 1",
