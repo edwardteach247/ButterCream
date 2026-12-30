@@ -14,11 +14,11 @@
 #[cfg(all(windows, target_env = "msvc"))]
 const NOT_INSTRUMENTED: i32 = -77;
 
-/// Emit COFF `/ALTERNATENAME` linker directives directly into `.drectve` via
-/// `global_asm!` rather than `#[used] #[link_section = ".drectve"] static`,
-/// because `#[used]` emits an `/INCLUDE:` reference to the static symbol inside
-/// a discarded `IMAGE_SCN_LNK_INFO` section and fails `rust-lld` (`lld-link`)
-/// builds with `undefined symbol: ...STAND_IN`.
+// Emit COFF `/ALTERNATENAME` linker directives directly into `.drectve` via
+// `global_asm!` rather than `#[used] #[link_section = ".drectve"] static`,
+// because `#[used]` emits an `/INCLUDE:` reference to the static symbol inside
+// a discarded `IMAGE_SCN_LNK_INFO` section and fails `rust-lld` (`lld-link`)
+// builds with `undefined symbol: ...STAND_IN`.
 #[cfg(all(windows, target_env = "msvc"))]
 core::arch::global_asm!(
     ".section .drectve,\"yn\"",

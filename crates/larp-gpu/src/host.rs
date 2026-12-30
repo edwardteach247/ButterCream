@@ -8050,6 +8050,7 @@ pub(super) fn check_removal(
 /// `save` BEFORE calling `query` (`GetDeviceRemovedReason()`), holding zero
 /// locks across either call (`01-vodka` `047b9202`, `GPL-3.0-or-later`).
 #[cold]
+#[inline(never)]
 pub(super) fn persist_culprits_before_removal_query(
     label: &str,
     removed: Removal,
@@ -8098,6 +8099,7 @@ pub(super) fn persist_culprits_before_removal_query(
 /// locks held before querying `GetDeviceRemovedReason()`.
 #[cfg(not(feature = "diagnostics"))]
 #[cold]
+#[inline(never)]
 pub(super) fn persist_in_flight_culprits_before_query(
     host: &Host,
     label: &str,
@@ -8265,6 +8267,8 @@ pub(crate) fn removal_kind(code: windows::core::HRESULT) -> Option<&'static str>
 /// Logs once per run on the first `E_OUTOFMEMORY` GPU resource/buffer creation refusal,
 /// reporting the card's own and shared memory usage against OS budgets (`W12E-2`,
 /// `47-clancy-larp b3c2885`).
+#[cold]
+#[inline(never)]
 pub(crate) fn note_out_of_memory(e: &windows::core::Error, what: &str) {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if e.code() != windows::Win32::Foundation::E_OUTOFMEMORY || SAID.swap(true, Ordering::Relaxed) {
@@ -8287,6 +8291,8 @@ pub(crate) fn note_out_of_memory(e: &windows::core::Error, what: &str) {
 
 /// Formats a command-list `Close()` failure, distinguishing out-of-memory /
 /// commit-pressure refusals from invalid recorded commands.
+#[cold]
+#[inline(never)]
 fn format_list_close_failure(
     what: &str,
     hr: windows::core::HRESULT,
@@ -8339,6 +8345,8 @@ impl SharedBufferWarnGate {
 }
 
 /// Non-blocking (`try_lock`) telemetry flush emitted on host GPU failure (`W11E++-1`).
+#[cold]
+#[inline(never)]
 fn flush_failure_telemetry_try_lock() {
     let acc = crate::hostmem::now();
     let vram_mb = acc.total(crate::hostmem::Place::Card) >> 20;
@@ -8357,6 +8365,8 @@ fn flush_failure_telemetry_try_lock() {
 /// Fails immediately if the stall watcher observes confirmed device removal
 /// (`W17A-5`), without re-entering shutdown once another thread claimed it.
 #[allow(dead_code)] // Invoked by `stall.rs` once stall-watcher glue lands.
+#[cold]
+#[inline(never)]
 pub(crate) fn fail_if_removed_in_stall() {
     if crate::host_ending::is_failing() {
         return;
@@ -8750,6 +8760,8 @@ fn asked_again<T>(
 /// first (works on retail Windows 10/11 without Graphics Tools), falling back
 /// to `D3D12GetDebugInterface` (`WL-E2`, `66-native-runtime-amd` `13852f57` delta
 /// only; NO post-TDR full-DRED auto-arm).
+#[cold]
+#[inline(never)]
 unsafe fn acquire_dred_settings() -> Option<(ID3D12DeviceRemovedExtendedDataSettings, &'static str)> {
     let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
     if unsafe { D3D12GetInterface(&CLSID_D3D12DeviceRemovedExtendedData, &mut dred) }.is_ok()
@@ -8771,6 +8783,7 @@ fn create() -> windows::core::Result<Host> {
     // and wire stall-time device-removal checks into `stall.rs`.
     crate::host_ending::prepare();
     crate::stall::removal_check_from(|_, _| fail_if_removed_in_stall());
+    larp_loader::describe_active_pso_with(crate::pipeline::making_on_this_thread);
     // Before any D3D12 call: preview runtime for SM 6.10 position fetch (`LARP_RT_POSITION_FETCH=1`).
     crate::posfetch::before_device();
     // Before the device: vkd3d-proton reads its options when it is made.
@@ -13287,6 +13300,8 @@ impl DredGate {
 /// auto-enabled across subsequent runs via a crash mark (`W11E++-1`, `47-clancy-larp ffbf0bb`).
 pub fn dred_mark_folder(_dir: std::path::PathBuf) {}
 
+#[cold]
+#[inline(never)]
 fn dred_disabled_note() -> &'static str {
     if std::env::var("LARP_D3D12_DRED").as_deref() == Ok("0") {
         return "; no breadcrumbs (device-removed data off by LARP_D3D12_DRED=0)";
@@ -33555,10 +33570,14 @@ impl Host {
 
     /// W8A-10 (`18-larpcity-neo 4c6c7248`): Lock-free early GPU removal DRED path for copy,
     /// upload, or view failures that may already hold shadow or descriptor locks.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn early_removal_data(&self) -> String {
         self.collect_removal_data(&[], false)
     }
 
+    #[cold]
+    #[inline(never)]
     fn collect_removal_data(&self, runs: &[&HostList], lookup_ranges: bool) -> String {
         if !dred_any_enabled() {
             return dred_disabled_note().to_owned();
@@ -33567,6 +33586,8 @@ impl Host {
         DRED_GATE.collect(DRED_WAIT, || self.collect_removal_data_inner(runs, lookup_ranges))
     }
 
+    #[cold]
+    #[inline(never)]
     fn collect_removal_data_inner(&self, runs: &[&HostList], lookup_ranges: bool) -> String {
         let dred1 = self.device.cast::<ID3D12DeviceRemovedExtendedData1>().ok();
         let dred0 = if dred1.is_none() {

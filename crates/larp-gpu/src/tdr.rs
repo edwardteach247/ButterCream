@@ -35,10 +35,14 @@ fn should_probe_registry(on_wine: bool) -> bool {
 }
 
 impl Tdr {
+    #[cold]
+    #[inline(never)]
     pub(crate) fn read() -> Option<Self> {
         Self::read_with(crate::host::on_wine(), dword)
     }
 
+    #[cold]
+    #[inline(never)]
     fn read_with(on_wine: bool, mut read_dword: impl FnMut(&str) -> Option<u32>) -> Option<Self> {
         if !should_probe_registry(on_wine) {
             return None;
@@ -52,6 +56,8 @@ impl Tdr {
 
     /// What a hung GPU would do to the PC with these values, when that is
     /// worse than a device removal the runtime reports.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn warning(&self) -> Option<&'static str> {
         match self.level {
             Some(0) => Some(
@@ -70,6 +76,8 @@ impl Tdr {
 }
 
 /// A DWORD value under [`KEY`]; `None` when it is missing or not a DWORD.
+#[cold]
+#[inline(never)]
 fn dword(name: &str) -> Option<u32> {
     let key = wide(KEY);
     let name = wide(name);
@@ -133,6 +141,8 @@ pub(crate) fn may_be_timeout(reason: Option<u32>) -> bool {
 /// Called on device removal with a short `TdrDelay` to suggest raising it
 /// (legacy 0-arg wrapper used by `host.rs` after filtering via `may_be_timeout`).
 #[allow(dead_code)]
+#[cold]
+#[inline(never)]
 pub(crate) fn note_removal() {
     note_removal_reason(None);
 }
@@ -142,6 +152,8 @@ pub(crate) fn note_removal() {
 /// `DXGI_ERROR_DEVICE_RESET` (`0x887A0007`), or an unknown reason (`None`).
 /// Skips Windows registry probes under Wine/Proton (`W12E-2`).
 #[allow(dead_code)]
+#[cold]
+#[inline(never)]
 pub(crate) fn note_removal_reason(reason: Option<u32>) {
     let label = removal_reason_label(reason).unwrap_or("unknown removal reason");
     let Some(tdr) = Tdr::read() else {
@@ -177,10 +189,14 @@ pub(crate) fn note_removal_reason(reason: Option<u32>) {
 
 /// `TdrLevel`, `TdrDelay` and `TdrDdiDelay` as the registry has them (`None`:
 /// not set, Windows' default), for `larp tdr`.
+#[cold]
+#[inline(never)]
 pub fn read_values() -> [Option<u32>; 3] {
     read_values_with(dword)
 }
 
+#[cold]
+#[inline(never)]
 fn read_values_with(mut read_dword: impl FnMut(&str) -> Option<u32>) -> [Option<u32>; 3] {
     [
         read_dword("TdrLevel"),
@@ -190,6 +206,8 @@ fn read_values_with(mut read_dword: impl FnMut(&str) -> Option<u32>) -> [Option<
 }
 
 /// Writes the DWORD `name` under [`KEY`]. `Err` is the Win32 error (5: needs Administrator).
+#[cold]
+#[inline(never)]
 pub fn set_value(name: &str, value: u32) -> Result<(), u32> {
     let key = wide(KEY);
     let name = wide(name);
@@ -208,6 +226,8 @@ pub fn set_value(name: &str, value: u32) -> Result<(), u32> {
 }
 
 /// Deletes the value `name` under [`KEY`]; a missing value is not an error.
+#[cold]
+#[inline(never)]
 pub fn delete_value(name: &str) -> Result<(), u32> {
     let key = wide(KEY);
     let name = wide(name);
@@ -222,6 +242,8 @@ pub fn delete_value(name: &str) -> Result<(), u32> {
 
 /// Logs the values, and warns when a GPU hang would freeze the PC or stop
 /// it with a blue screen. Skips registry probes on Wine/Proton (`W12E-2`).
+#[cold]
+#[inline(never)]
 pub(crate) fn log() {
     let Some(tdr) = Tdr::read() else { return };
     tracing::info!(

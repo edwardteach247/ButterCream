@@ -72,7 +72,6 @@ pub fn describe_arena_with(describe: fn(usize) -> Option<String>) {
 static ACTIVE_PSO: std::sync::OnceLock<fn() -> Option<String>> = std::sync::OnceLock::new();
 
 /// Registers the active-PSO provider queried during CPU crash & panic reporting (`WL-B12`).
-#[allow(dead_code)]
 pub fn describe_active_pso_with(active: fn() -> Option<String>) {
     let _ = ACTIVE_PSO.set(active);
 }
@@ -3076,6 +3075,18 @@ mod pool_tests {
         assert_eq!(
             super::active_pso_line_from(Some(|| Some("ps_9a1b2c3d".into()))).as_deref(),
             Some("  active PSO on faulting thread: ps_9a1b2c3d")
+        );
+    }
+
+    #[test]
+    fn wlb12_describe_active_pso_with_registers_callback() {
+        fn sample_active_pso() -> Option<String> {
+            Some("vs_11223344:ps_55667788".into())
+        }
+        super::describe_active_pso_with(sample_active_pso);
+        assert_eq!(
+            super::active_pso_line().as_deref(),
+            Some("  active PSO on faulting thread: vs_11223344:ps_55667788")
         );
     }
 }

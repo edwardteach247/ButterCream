@@ -245,6 +245,7 @@ const OFF_644C_CAP: usize = 0x1_5014; // u32
 const OFF_RET_SWISS_A: usize = 0x1_5020; // u64
 const OFF_RET_SWISS_B: usize = 0x1_5028; // u64
 const OFF_RET_ITEMS: usize = 0x1_5030; // u64
+#[cfg(test)]
 const OFF_RET_BUCKET: usize = 0x1_5038; // u64
 const OFF_HOLDS_SWISS_A: usize = 0x1_5040; // u8 (1 while this worker holds LOCK_SWISS_A)
 const OFF_HOLDS_SWISS_B: usize = 0x1_5041; // u8 (1 while this worker holds LOCK_SWISS_B)

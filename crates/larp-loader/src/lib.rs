@@ -41,7 +41,7 @@ macro_rules! eprint {
 
 mod console_insn;
 mod crash;
-pub use crash::{describe_arena_with, stream_stop_passed};
+pub use crash::{describe_active_pso_with, describe_arena_with, stream_stop_passed};
 mod crash_dump;
 pub mod detail;
 mod detour;

@@ -7652,7 +7652,7 @@ mod fg_mv_and_generation_tests {
     fn world_draw_hysteresis_and_combined_idle_pause_avoid_map_flap() {
         use super::{IDLE_FRAMES, WorldDrawHysteresis, idle_pause_step};
         let mut w = WorldDrawHysteresis::new(false);
-        let mut go = |w: &mut WorldDrawHysteresis, n: u32, draws: &[u64]| -> Vec<bool> {
+        let go = |w: &mut WorldDrawHysteresis, n: u32, draws: &[u64]| -> Vec<bool> {
             (0..n).map(|i| w.observe(draws[i as usize % draws.len()])).collect()
         };
         assert!(go(&mut w, 29, &[4000]).iter().all(|is| !is));

@@ -11,9 +11,10 @@
 //! 3. `const_plan` fallback misses on translated shaders whose `title_ridx` constants split
 //!    across 2–3 non-contiguous slices inside `user_data`.
 //!
-//! Kill-switch: `LARP_RT_BUILD_INDIRECT=0` (registered BurnIn flag; legacy alias
-//! `LARP_RT_BUILD_B_DEFAULT_INDIRECT=0` also accepted) cleanly restores per-item direct
-//! dispatches for Stage 1 `CardTimes` + Stage 2 `A-B-A-B` checks.
+//! Default OFF (Bucket 4, `regressions-and-decisions.md` §6.27 — 3-regime `100% IndFlip`
+//! verdict on RTX 3080 Ti found `DefaultBank` strictly slower and `GpuUpload` +0.87..+1.17 ms
+//! downtown). Opt in explicitly with `LARP_RT_BUILD_INDIRECT=1` (legacy alias
+//! `LARP_RT_BUILD_B_DEFAULT_INDIRECT=1` also accepted) for re-evaluation.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -59,21 +60,24 @@ static ZERO_STALL_COPIES: AtomicU64 = AtomicU64::new(0);
 static DIRECT_GPU_UPLOAD_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// Pure env parser for `LARP_RT_BUILD_B_DEFAULT_INDIRECT` / `LARP_RT_BUILD_INDIRECT`
-/// (default ON; either `=0|off|false|no` disables cleanly).
+/// (default OFF per Bucket 4 §6.27; explicit `=1|on|true|yes` opts in, and
+/// `LARP_RT_BUILD_B_DEFAULT_INDIRECT` takes precedence over `LARP_RT_BUILD_INDIRECT`).
 #[inline]
 pub(crate) fn parse_enabled(specific_raw: Option<&str>, legacy_raw: Option<&str>) -> bool {
-    let is_off = |raw: Option<&str>| {
-        raw.is_some_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "off" | "false" | "no"
-            )
-        })
+    let parse_one = |raw: &str| -> Option<bool> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Some(true),
+            "0" | "off" | "false" | "no" => Some(false),
+            _ => None,
+        }
     };
-    !is_off(specific_raw) && !is_off(legacy_raw)
+    specific_raw
+        .and_then(parse_one)
+        .or_else(|| legacy_raw.and_then(parse_one))
+        .unwrap_or(false)
 }
 
-/// Whether `DEFAULT`-VRAM `build_b` `ExecuteIndirect` is active (default ON).
+/// Whether `DEFAULT`-VRAM `build_b` `ExecuteIndirect` is active (default OFF; Bucket 4 §6.27).
 #[inline]
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -86,7 +90,7 @@ pub(crate) fn enabled() -> bool {
             on,
             slots = DEFAULT_RING_SLOTS,
             slot_kb = DEFAULT_RING_SLOT_BYTES >> 10,
-            "rt::build_b: DEFAULT-VRAM ping-pong ExecuteIndirect (LARP_RT_BUILD_INDIRECT=0 disables)"
+            "rt::build_b: DEFAULT-VRAM ping-pong ExecuteIndirect (default OFF per Bucket 4; LARP_RT_BUILD_INDIRECT=1 opts in)"
         );
         on
     })
@@ -1128,12 +1132,19 @@ mod tests {
 
     #[test]
     fn ns3_4_2_build_b_kill_switch_and_barrier_contract() {
-        assert!(parse_enabled(None, None));
+        // Default OFF per Bucket 4 verdict (`regressions-and-decisions.md` §6.27).
+        assert!(!parse_enabled(None, None));
         assert!(parse_enabled(Some("1"), None));
+        assert!(parse_enabled(Some("on"), None));
+        assert!(parse_enabled(None, Some("true")));
+        assert!(parse_enabled(None, Some("YES")));
         assert!(!parse_enabled(Some("0"), None));
         assert!(!parse_enabled(Some("off"), Some("1")));
+        assert!(parse_enabled(Some("1"), Some("0")));
         assert!(!parse_enabled(None, Some("0")));
         assert!(!parse_enabled(None, Some("false")));
+        assert!(parse_enabled(Some("invalid"), Some("1")));
+        assert!(!parse_enabled(Some("invalid"), None));
 
         let fresh = pre_copy_barrier(false);
         assert_eq!(fresh.sync_before, D3D12_BARRIER_SYNC_NONE);

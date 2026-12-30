@@ -119,6 +119,8 @@ pub fn running() -> bool {
 
 /// A capture begins: from here what the module's text lists is gathered.
 /// For a thread of the capture's own.
+#[cold]
+#[inline(never)]
 pub fn begin() {
     *gathered() = Some(Gathered {
         begun: Instant::now(),
@@ -135,6 +137,8 @@ pub fn begin() {
 
 /// The capture ends: what it gathered. Lists still in the air when it
 /// ends are not read.
+#[cold]
+#[inline(never)]
 pub fn end() -> Window {
     ACTIVE.store(0, Relaxed);
     let card = crate::cardzones::capture_end();
@@ -167,6 +171,8 @@ pub fn end() -> Window {
 }
 
 /// The graphics card's name and its own memory, from the host's adapter.
+#[cold]
+#[inline(never)]
 fn adapter() -> (String, u64) {
     let Some(adapter) = crate::host::host().and_then(|h| h.adapter()) else {
         return (String::new(), 0);

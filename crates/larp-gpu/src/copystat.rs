@@ -378,6 +378,8 @@ const BIG: usize = 32 << 20;
 
 /// Zero-allocation stack trace capture for `>= 32 MiB` Rust allocations in
 /// `diag` builds so `big_blocks()` names their module-relative call sites.
+#[cold]
+#[inline(never)]
 fn capture_big_stack(slot: usize) {
     unsafe extern "system" {
         fn RtlCaptureStackBackTrace(
@@ -413,6 +415,8 @@ fn mid_slot(at: usize) -> usize {
     (at.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) & (MID_SLOTS - 1)
 }
 
+#[cold]
+#[inline(never)]
 fn capture_mid_stack(slot: usize) {
     unsafe extern "system" {
         fn RtlCaptureStackBackTrace(
@@ -461,6 +465,8 @@ fn mid(at: *mut u8, size: usize, made: bool) {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn mid_blocks() -> String {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     // SAFETY: null requests the main executable module base.
@@ -544,6 +550,8 @@ fn big(at: *mut u8, size: usize, made: bool) {
 
 /// The sizes of our own big blocks alive, largest first, in MB, with their
 /// `larp.exe` module-relative return addresses for offline PDB attribution.
+#[cold]
+#[inline(never)]
 fn big_blocks() -> String {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     // SAFETY: null requests the main executable module base.
@@ -722,6 +730,8 @@ fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, presen
 /// query of a region of gigabytes holds up other threads' memory calls
 /// for its length (89 ms for the 6.2 GB pool), so it runs with every
 /// sixth memory line only.
+#[cold]
+#[inline(never)]
 fn log_memory_map() {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE,
@@ -873,6 +883,8 @@ fn log_memory_map() {
 
 /// Logs where the memory is: the process and the PC, then what this crate
 /// holds by kind (alive now), then the host buffers made since the start.
+#[cold]
+#[inline(never)]
 fn log_memory() {
     use std::sync::atomic::Ordering::Relaxed;
     let mb = |v: u64| v as f64 / (1 << 20) as f64;
@@ -1059,6 +1071,8 @@ fn log_memory() {
 /// by where the title's object lies, its kind and the host copy's size; the
 /// largest; and the depth textures' twins, made with their texture, set
 /// against those ever asked for.
+#[cold]
+#[inline(never)]
 fn log_texture_kinds(c: &crate::resource::Census) {
     use crate::resource::{KINDS, SIZES};
     let mib = |v: u64| v as f64 / (1 << 20) as f64;
@@ -1312,6 +1326,8 @@ fn page_faults() -> u64 {
 /// presented since the last line, not by `frames` (the frames of the last
 /// second or more: a 4 s frame after an unlogged 4 s frame showed two
 /// frames' counts as one's).
+#[cold]
+#[inline(never)]
 pub(crate) fn log(frames: f64) {
     let counted = COUNT[C::Frames as usize].swap(0, Relaxed);
     let frames = if counted > 0 { counted as f64 } else { frames };
@@ -1763,6 +1779,8 @@ fn first_call_after_present(began: u64) {
 }
 
 /// The title's fence events, and by the thread that asked for them.
+#[cold]
+#[inline(never)]
 fn log_threads(frames: f64) {
     let per = |us: u64| us as f64 / 1e3 / frames;
     let fence = FENCE_STATS.each_ref().map(|f| f.swap(0, Relaxed));
