@@ -191,6 +191,7 @@ macro_rules! run {
 std::arch::global_asm!(
     concat!(
         "
+        .section .text,\"xr\"
         .globl larp_replay_thunk
         .def larp_replay_thunk; .scl 2; .type 32; .endef
         .seh_proc larp_replay_thunk

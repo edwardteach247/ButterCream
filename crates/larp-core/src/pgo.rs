@@ -21,9 +21,10 @@ const NOT_INSTRUMENTED: i32 = -77;
 // builds with `undefined symbol: ...STAND_IN`.
 #[cfg(all(windows, target_env = "msvc"))]
 core::arch::global_asm!(
-    ".section .drectve,\"yn\"",
+    ".pushsection .drectve,\"yn\"",
     ".ascii \" /ALTERNATENAME:__llvm_profile_write_file=larp_no_llvm_profile_write\"",
     ".ascii \" /ALTERNATENAME:__llvm_profile_reset_counters=larp_no_llvm_profile_reset\"",
+    ".popsection",
 );
 
 #[cfg(all(windows, target_env = "msvc"))]

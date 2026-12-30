@@ -177,9 +177,10 @@ fn tiles_after_copies_enabled(is_amd: bool) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PiecesCopyOrderMode {
     Off,
-    /// Default on non-AMD (NVIDIA/Intel) and on AMD without direct `GPU_UPLOAD` fed-heap writes
-    /// (`!heapfeed::is_direct()`): skip `GFX+CMP -> Copy` ping-pong for fresh rested `pieces` slots
-    /// and `InflightRead::None` destinations while keeping overwrites and in-flight destinations
+    /// Default on AMD without direct `GPU_UPLOAD` fed-heap writes (`!heapfeed::is_direct()`),
+    /// and on non-AMD (NVIDIA/Intel) only when D3D12 debug layer validation is active
+    /// (`d3d12_debug()`): skip `GFX+CMP -> Copy` ping-pong for fresh rested `pieces` slots and
+    /// `InflightRead::None` destinations while keeping overwrites and in-flight destinations
     /// strictly ordered.
     InflightOnly,
     /// Explicit `LARP_PIECES_COPY_ORDERED=1` diagnostic override: order every non-heap batch.
@@ -190,6 +191,7 @@ enum PiecesCopyOrderMode {
 fn resolve_pieces_copy_order_mode(
     is_amd: bool,
     heap_is_direct: bool,
+    debug_layer: bool,
     env_ordered: Option<&str>,
     env_unordered: bool,
 ) -> PiecesCopyOrderMode {
@@ -201,7 +203,7 @@ fn resolve_pieces_copy_order_mode(
         }
     } else if env_unordered {
         PiecesCopyOrderMode::Off
-    } else if !is_amd || !heap_is_direct {
+    } else if (is_amd && !heap_is_direct) || (!is_amd && debug_layer) {
         PiecesCopyOrderMode::InflightOnly
     } else {
         PiecesCopyOrderMode::Off
@@ -219,12 +221,11 @@ const fn should_signal_pieces_order(mode: PiecesCopyOrderMode, needs_order: bool
 
 /// Whether non-`CopyClass::Heap` COPY-queue uploads wait behind in-flight host queue
 /// writes via dedicated fences (`04-jaxe 251ce4f` error 1047 fix for AMD without ReBAR,
-/// extended to `!is_amd` `InflightOnly` in `BNT-072`).
+/// plus `!is_amd` when `d3d12_debug()` is active in `BNT-072`).
 /// When direct `GPU_UPLOAD` fed-heap writes (`heapfeed::is_direct()`) are active on AMD,
-/// defaults unordered (`17-revive d64150f`: +8–12% FPS & 6x lower hitch time on RX 9070 XT).
-/// On non-AMD and on AMD without ReBAR, defaults to [`PiecesCopyOrderMode::InflightOnly`] so fresh
-/// rested `pieces` slots and `InflightRead::None` uploads skip the `GFX+CMP -> Copy`
-/// ping-pong while overwrites and potentially in-flight destinations stay ordered.
+/// or on non-AMD Release runs without `D3D12_DEBUG=1` (where `InflightOnly` splits
+/// `CopyJob::Batch` coalescing ~5000 -> 3000 for -3.5%..-4.3% on Pascal/Blackwell),
+/// defaults unordered (`17-revive d64150f`).
 /// Override via `LARP_PIECES_COPY_ORDERED=1|0` or `LARP_PIECES_COPY_UNORDERED=1`.
 fn pieces_copy_ordered_mode(is_amd: bool) -> PiecesCopyOrderMode {
     static ASKED: OnceLock<Option<PiecesCopyOrderMode>> = OnceLock::new();
@@ -233,7 +234,7 @@ fn pieces_copy_ordered_mode(is_amd: bool) -> PiecesCopyOrderMode {
             .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "TRUE" | "yes"));
         let env = std::env::var("LARP_PIECES_COPY_ORDERED").ok();
         let explicit = if env.is_some() || unordered {
-            Some(resolve_pieces_copy_order_mode(is_amd, false, env.as_deref(), unordered))
+            Some(resolve_pieces_copy_order_mode(is_amd, false, false, env.as_deref(), unordered))
         } else {
             None
         };
@@ -248,7 +249,13 @@ fn pieces_copy_ordered_mode(is_amd: bool) -> PiecesCopyOrderMode {
     });
     match asked {
         Some(mode) => mode,
-        None => resolve_pieces_copy_order_mode(is_amd, crate::heapfeed::is_direct(), None, false),
+        None => resolve_pieces_copy_order_mode(
+            is_amd,
+            crate::heapfeed::is_direct(),
+            d3d12_debug(),
+            None,
+            false,
+        ),
     }
 }
 
@@ -13728,34 +13735,45 @@ fn indirect_spare_keep_ok() -> bool {
 }
 
 /// Plans batched return of recycled indirect-arg scratch buffers into `pool`.
-/// Returns any cleared or overflow buffers so the caller drops/reaps them
-/// off-thread strictly outside the `INDIRECT_SPARE` mutex lock (`BNT-118`).
+/// Returns `(evicted, evicted_bytes)` so the caller drops/reaps them strictly
+/// outside the `INDIRECT_SPARE` mutex lock (`BNT-118`).
 fn plan_return_indirect_spares<T>(
     pool: &mut Spare<T>,
     incoming: Vec<(T, u64)>,
     keep_ok: bool,
     most: u64,
-) -> Vec<T> {
+) -> (Vec<T>, u64) {
     if !keep_ok {
-        let mut evicted: Vec<T> = pool.clear().into_iter().map(|(buf, _)| buf).collect();
-        evicted.extend(incoming.into_iter().map(|(buf, _)| buf));
-        return evicted;
+        let cleared = pool.clear();
+        let mut evicted = Vec::with_capacity(cleared.len() + incoming.len());
+        let mut evicted_bytes = 0u64;
+        for (buf, size) in cleared {
+            evicted.push(buf);
+            evicted_bytes = evicted_bytes.saturating_add(size);
+        }
+        for (buf, size) in incoming {
+            evicted.push(buf);
+            evicted_bytes = evicted_bytes.saturating_add(size);
+        }
+        return (evicted, evicted_bytes);
     }
     let mut evicted = Vec::new();
+    let mut evicted_bytes = 0u64;
     for (buf, size) in incoming {
         if let Some(overflow) = pool.give(buf, size, most) {
             evicted.push(overflow);
+            evicted_bytes = evicted_bytes.saturating_add(size);
         }
     }
-    evicted
+    (evicted, evicted_bytes)
 }
 
-fn return_indirect_spares_batch(incoming: Vec<(ID3D12Resource, u64)>) -> Vec<ID3D12Resource> {
+fn return_indirect_spares_batch(incoming: Vec<(ID3D12Resource, u64)>) -> (Vec<ID3D12Resource>, u64) {
     if incoming.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     let keep_ok = indirect_spare_keep_ok();
-    let evicted = {
+    let (evicted, evicted_bytes) = {
         let mut pool = INDIRECT_SPARE.lock().unwrap_or_else(|e| e.into_inner());
         plan_return_indirect_spares(&mut pool, incoming, keep_ok, INDIRECT_SPARE_MOST)
     };
@@ -13766,19 +13784,28 @@ fn return_indirect_spares_batch(incoming: Vec<(ID3D12Resource, u64)>) -> Vec<ID3
         if prev == 0 || (prev >> 6) != (total >> 6) {
             tracing::info!(
                 batch = count,
+                evicted_bytes,
                 reaped_async_total = total,
                 keep_ok,
-                "host: indirect spare buffers routed to async reaper (BNT-118)"
+                "host: indirect spare buffers evicted off-lock (BNT-118)"
             );
         }
+        if !keep_ok {
+            // Under low-VRAM pressure (`!keep_ok`), drop placed `CardPinned`
+            // scratch buffers immediately off-lock rather than queuing them
+            // behind `larp-reaper` (which delayed `CardPinned` slot reuse and
+            // grew Peak WS by +4.6 GB at 4K PW on 8 GB GPUs).
+            drop(evicted);
+            return (Vec::new(), 0);
+        }
     }
-    evicted
+    (evicted, evicted_bytes)
 }
 
 fn return_indirect_spare(buffer: ID3D12Resource, size: u64) {
-    let evicted = return_indirect_spares_batch(vec![(buffer, size)]);
+    let (evicted, evicted_bytes) = return_indirect_spares_batch(vec![(buffer, size)]);
     if !evicted.is_empty() {
-        reap_now(0, evicted);
+        reap_now(usize::try_from(evicted_bytes).unwrap_or(usize::MAX), evicted);
     }
 }
 
@@ -15388,8 +15415,15 @@ impl DeferredReap {
             crate::allocators::drop_leases_batch(std::mem::take(&mut self.leases));
         }
         if !self.indirect_spares.is_empty() {
-            for res in return_indirect_spares_batch(std::mem::take(&mut self.indirect_spares)) {
-                self.push_resource(res);
+            let (evicted, evicted_bytes) =
+                return_indirect_spares_batch(std::mem::take(&mut self.indirect_spares));
+            if !evicted.is_empty() {
+                self.upload_bytes = self
+                    .upload_bytes
+                    .saturating_add(usize::try_from(evicted_bytes).unwrap_or(usize::MAX));
+                for res in evicted {
+                    self.push_resource(res);
+                }
             }
         }
     }
@@ -50327,33 +50361,58 @@ mod prelude_coalesce_tests {
     #[test]
     fn pieces_copy_order_mode_skips_rested_disjoint_and_keeps_overrides() {
         // Default: AMD without direct ReBAR heapfeed uses InflightOnly.
-        let amd_norebar = resolve_pieces_copy_order_mode(true, false, None, false);
+        let amd_norebar = resolve_pieces_copy_order_mode(true, false, false, None, false);
         assert_eq!(amd_norebar, PiecesCopyOrderMode::InflightOnly);
         assert!(!should_signal_pieces_order(amd_norebar, false));
         assert!(should_signal_pieces_order(amd_norebar, true));
 
-        // AMD with direct ReBAR heapfeed defaults Off; non-AMD defaults InflightOnly (`BNT-072`).
-        let amd_rebar = resolve_pieces_copy_order_mode(true, true, None, false);
+        // AMD with direct ReBAR heapfeed defaults Off; non-AMD defaults Off in Release
+        // and InflightOnly strictly under `d3d12_debug()` (`BNT-072`).
+        let amd_rebar = resolve_pieces_copy_order_mode(true, true, false, None, false);
         assert_eq!(amd_rebar, PiecesCopyOrderMode::Off);
         assert!(!should_signal_pieces_order(amd_rebar, true));
-        let non_amd_norebar = resolve_pieces_copy_order_mode(false, false, None, false);
-        assert_eq!(non_amd_norebar, PiecesCopyOrderMode::InflightOnly);
-        assert!(!should_signal_pieces_order(non_amd_norebar, false));
-        assert!(should_signal_pieces_order(non_amd_norebar, true));
-        let non_amd_rebar = resolve_pieces_copy_order_mode(false, true, None, false);
-        assert_eq!(non_amd_rebar, PiecesCopyOrderMode::InflightOnly);
-        assert!(!should_signal_pieces_order(non_amd_rebar, false));
-        assert!(should_signal_pieces_order(non_amd_rebar, true));
+        assert_eq!(
+            resolve_pieces_copy_order_mode(true, true, true, None, false),
+            PiecesCopyOrderMode::Off
+        );
+        assert_eq!(
+            resolve_pieces_copy_order_mode(false, false, false, None, false),
+            PiecesCopyOrderMode::Off
+        );
+        assert_eq!(
+            resolve_pieces_copy_order_mode(false, true, false, None, false),
+            PiecesCopyOrderMode::Off
+        );
+        let non_amd_debug = resolve_pieces_copy_order_mode(false, true, true, None, false);
+        assert_eq!(non_amd_debug, PiecesCopyOrderMode::InflightOnly);
+        assert!(!should_signal_pieces_order(non_amd_debug, false));
+        assert!(should_signal_pieces_order(non_amd_debug, true));
+        assert_eq!(
+            resolve_pieces_copy_order_mode(false, false, true, None, false),
+            PiecesCopyOrderMode::InflightOnly
+        );
 
         // Explicit overrides stay intact.
-        let forced = resolve_pieces_copy_order_mode(false, true, Some("1"), false);
+        let forced = resolve_pieces_copy_order_mode(false, true, false, Some("1"), false);
         assert_eq!(forced, PiecesCopyOrderMode::ForceAll);
         assert!(should_signal_pieces_order(forced, false));
         assert!(should_signal_pieces_order(forced, true));
-        assert_eq!(resolve_pieces_copy_order_mode(true, false, Some("0"), false), PiecesCopyOrderMode::Off);
-        assert_eq!(resolve_pieces_copy_order_mode(false, false, Some("0"), false), PiecesCopyOrderMode::Off);
-        assert_eq!(resolve_pieces_copy_order_mode(true, false, None, true), PiecesCopyOrderMode::Off);
-        assert_eq!(resolve_pieces_copy_order_mode(false, false, None, true), PiecesCopyOrderMode::Off);
+        assert_eq!(
+            resolve_pieces_copy_order_mode(true, false, false, Some("0"), false),
+            PiecesCopyOrderMode::Off
+        );
+        assert_eq!(
+            resolve_pieces_copy_order_mode(false, false, true, Some("0"), false),
+            PiecesCopyOrderMode::Off
+        );
+        assert_eq!(
+            resolve_pieces_copy_order_mode(true, false, false, None, true),
+            PiecesCopyOrderMode::Off
+        );
+        assert_eq!(
+            resolve_pieces_copy_order_mode(false, false, true, None, true),
+            PiecesCopyOrderMode::Off
+        );
     }
 
     #[test]
@@ -51033,15 +51092,19 @@ mod w33_host_stalls_tests {
     #[test]
     fn bnt118_plan_return_indirect_spares_evicts_overflow_and_pressure_off_lock() {
         let mut pool = Spare::new();
-        let evicted = plan_return_indirect_spares(&mut pool, vec![(1u32, 40), (2u32, 30), (3u32, 50)], true, 100);
-        // 1 (40) + 2 (30) kept = 70; 3 (50) overflows 100 -> returned for async reap.
+        let (evicted, evicted_bytes) =
+            plan_return_indirect_spares(&mut pool, vec![(1u32, 40), (2u32, 30), (3u32, 50)], true, 100);
+        // 1 (40) + 2 (30) kept = 70; 3 (50) overflows 100 -> returned for async reap with real bytes.
         assert_eq!(evicted, vec![3]);
+        assert_eq!(evicted_bytes, 50);
         assert_eq!(pool.bytes, 70);
         assert_eq!(pool.kept.len(), 2);
 
         // Under low-VRAM pressure, clears existing pool AND incoming buffers together.
-        let evicted_pressure = plan_return_indirect_spares(&mut pool, vec![(4u32, 20), (5u32, 10)], false, 100);
+        let (evicted_pressure, evicted_pressure_bytes) =
+            plan_return_indirect_spares(&mut pool, vec![(4u32, 20), (5u32, 10)], false, 100);
         assert_eq!(evicted_pressure, vec![1, 2, 4, 5]);
+        assert_eq!(evicted_pressure_bytes, 100);
         assert_eq!(pool.bytes, 0);
         assert!(pool.kept.is_empty());
     }

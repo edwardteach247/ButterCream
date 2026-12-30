@@ -243,6 +243,7 @@ pub(crate) unsafe extern "system" fn empty_bucket_table_avx2(owner: usize) -> us
 const JG_ROWS_AT: usize = 0x1aa0;
 const JG_PLANES_AT: usize = 0x310;
 const JG_PLANE_BYTES: usize = 0x220;
+const JG_MAX_JOBS: usize = JG_PLANE_BYTES * 8; // 0x220 * 8 = 4352 bit-sliced jobs
 const JG_COUNT_PLANES: usize = 7;
 const JG_RELEASED_AT: usize = 0x1850;
 const JG_WIDE: usize = 32;
@@ -250,10 +251,31 @@ const JG_HALF: usize = 16;
 const JG_AVX512_WIDE: usize = 64;
 const JG_AVX512_BODY: usize = 512; // JG_PLANE_BYTES (0x220 = 544) = 8 * 64 + 32
 
+/// Validates the 16-bit signed job index carried in `edx` (`0..JG_MAX_JOBS`).
+/// Rejects `-1` (`0xFFFF`) sentinel / out-of-range job indices (`BNT-125`) that
+/// would otherwise wrap `i16 -> i32 -> u32 * 0x220` to `+2.3 TiB` past `rows`.
 #[inline(always)]
-fn job_index(job: u32) -> usize {
+fn job_index(job: u32) -> Option<usize> {
     let [lo, hi, ..] = job.to_le_bytes();
-    i32::from(i16::from_le_bytes([lo, hi])).cast_unsigned() as usize
+    let idx = i32::from(i16::from_le_bytes([lo, hi]));
+    if idx < 0 || (idx as usize) >= JG_MAX_JOBS {
+        return None;
+    }
+    Some(idx as usize)
+}
+
+#[cold]
+fn log_invalid_job_index_once(graph: usize, job: u32, rows: usize) {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            graph = format_args!("{graph:#x}"),
+            job = format_args!("{job:#x}"),
+            rows = format_args!("{rows:#x}"),
+            max_jobs = JG_MAX_JOBS,
+            "surgical recomp [title_jobs]: out-of-range job index in release_dependants; skipping (BNT-125)"
+        );
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -329,8 +351,18 @@ unsafe fn lower_chunk<const HALVED: bool>(row: usize, planes: usize) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe extern "system" fn release_dependants_avx2(graph: usize, job: u32) {
+    if graph == 0 {
+        return;
+    }
     let rows = unsafe { read_usize(graph + JG_ROWS_AT) };
-    let row = rows.wrapping_add(job_index(job) * JG_PLANE_BYTES);
+    let Some(idx) = job_index(job) else {
+        log_invalid_job_index_once(graph, job, rows);
+        return;
+    };
+    if rows == 0 {
+        return;
+    }
+    let row = rows.wrapping_add(idx * JG_PLANE_BYTES);
     let planes = graph + JG_PLANES_AT;
     let head = planes & JG_HALF;
     if head != 0 {
@@ -360,8 +392,18 @@ pub(crate) unsafe extern "system" fn release_dependants_avx512(graph: usize, job
         _mm512_andnot_si512, _mm512_cmpneq_epi64_mask, _mm512_loadu_si512, _mm512_or_si512,
         _mm512_setzero_si512, _mm512_storeu_si512, _mm512_test_epi64_mask, _mm512_xor_si512,
     };
+    if graph == 0 {
+        return;
+    }
     let rows = unsafe { read_usize(graph + JG_ROWS_AT) };
-    let row = rows.wrapping_add(job_index(job) * JG_PLANE_BYTES);
+    let Some(idx) = job_index(job) else {
+        log_invalid_job_index_once(graph, job, rows);
+        return;
+    };
+    if rows == 0 {
+        return;
+    }
+    let row = rows.wrapping_add(idx * JG_PLANE_BYTES);
     let planes = graph + JG_PLANES_AT;
 
     // `JG_PLANE_BYTES` = 0x220 = 544 = 8 * 64 + 32.
@@ -817,6 +859,56 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn bnt125_release_dependants_ignores_sentinel_and_oob_job_index() {
+        assert_eq!(job_index(0), Some(0));
+        assert_eq!(job_index(4351), Some(4351));
+        assert_eq!(job_index(0x0001_0005), Some(5));
+        assert_eq!(job_index(0xFFFF), None);
+        assert_eq!(job_index(0xFFFF_FFFF), None);
+        assert_eq!(job_index(0x8000), None);
+        assert_eq!(job_index(JG_MAX_JOBS as u32), None);
+        assert_eq!(job_index((JG_MAX_JOBS + 100) as u32), None);
+
+        #[repr(align(64))]
+        struct Buf([u8; 0x2000]);
+
+        let mut graph_buf = Buf([0xA5u8; 0x2000]);
+        let graph = graph_buf.0.as_mut_ptr() as usize;
+        let sentinel_rows = vec![0x5Au8; JG_PLANE_BYTES];
+        unsafe {
+            write_usize(graph + JG_ROWS_AT, sentinel_rows.as_ptr() as usize);
+            write_u8(graph + JG_RELEASED_AT, 0);
+            if is_x86_feature_detected!("avx2") {
+                release_dependants_avx2(graph, 0xFFFF);
+                release_dependants_avx2(graph, 0xFFFF_FFFF);
+                release_dependants_avx2(graph, JG_MAX_JOBS as u32);
+                assert_eq!(
+                    std::ptr::with_exposed_provenance::<u8>(graph + JG_RELEASED_AT).read(),
+                    0
+                );
+                // Null `rows` pointer must also return cleanly without faulting.
+                write_usize(graph + JG_ROWS_AT, 0);
+                release_dependants_avx2(graph, 0);
+                assert_eq!(
+                    std::ptr::with_exposed_provenance::<u8>(graph + JG_RELEASED_AT).read(),
+                    0
+                );
+            }
+            if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx2") {
+                write_usize(graph + JG_ROWS_AT, sentinel_rows.as_ptr() as usize);
+                release_dependants_avx512(graph, 0xFFFF);
+                release_dependants_avx512(graph, JG_MAX_JOBS as u32);
+                write_usize(graph + JG_ROWS_AT, 0);
+                release_dependants_avx512(graph, 0);
+                assert_eq!(
+                    std::ptr::with_exposed_provenance::<u8>(graph + JG_RELEASED_AT).read(),
+                    0
+                );
             }
         }
     }

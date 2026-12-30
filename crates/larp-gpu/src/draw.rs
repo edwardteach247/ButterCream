@@ -2059,10 +2059,12 @@ fn is_exposure_measure_stage(compute: bool, hash: &str) -> bool {
             .is_some_and(crate::copyback::exposure::is_exposure_measure_shader)
 }
 
-/// Returns the virtual address of a 16-byte raw `R32_TYPELESS` buffer UAV view
-/// matching [`larp_rendergraph::overlap::EXPOSURE_MEASURE_BYTES`].
+/// Returns the virtual address of a 16-byte raw (`R32_TYPELESS + RAW`) or structured
+/// (`UNKNOWN + stride | 16`) buffer UAV view matching
+/// [`larp_rendergraph::overlap::EXPOSURE_MEASURE_BYTES`].
 #[inline]
 fn exposure_measure_uav_va(view: &View) -> Option<u64> {
+    const DXGI_FORMAT_UNKNOWN: u32 = 0;
     const DXGI_FORMAT_R32_TYPELESS: u32 = 39;
     const D3D12_UAV_DIM_BUFFER: u32 = 1;
     const D3D12_BUF_UAV_FLAG_RAW: u32 = 1;
@@ -2076,11 +2078,16 @@ fn exposure_measure_uav_va(view: &View) -> Option<u64> {
     } else {
         words[1]
     };
-    if dim != D3D12_UAV_DIM_BUFFER
-        || crate::resource::pc_format(words[0]) != DXGI_FORMAT_R32_TYPELESS
-        || words[5] != 0
-        || (words[8] & D3D12_BUF_UAV_FLAG_RAW) == 0
-    {
+    let fmt = crate::resource::pc_format(words[0]);
+    let stride = words[5];
+    let is_raw = (words[8] & D3D12_BUF_UAV_FLAG_RAW) != 0;
+    let raw_ok = fmt == DXGI_FORMAT_R32_TYPELESS && stride == 0 && is_raw;
+    let structured_ok = fmt == DXGI_FORMAT_UNKNOWN
+        && !is_raw
+        && stride > 0
+        && u64::from(stride) <= larp_rendergraph::overlap::EXPOSURE_MEASURE_BYTES
+        && (larp_rendergraph::overlap::EXPOSURE_MEASURE_BYTES % u64::from(stride)) == 0;
+    if dim != D3D12_UAV_DIM_BUFFER || (!raw_ok && !structured_ok) {
         return None;
     }
     let (va, bytes) = crate::descriptor::host::buffer_range(view)?;
@@ -10047,6 +10054,7 @@ impl State {
                         if let Some((heap, host_heap)) = heap.and_then(|h| Some((h, h.host()?)))
                             && let Some(index) = self.single(heap.key(), host_heap)
                         {
+                            host_heap.set_shift(index, 0);
                             crate::copyback::exposure::write_owned_exposure_uav(
                                 &host_ctx.device,
                                 owned,
@@ -13724,6 +13732,7 @@ impl State {
                     && let Some(owned) = to.get_or_create_owned_exposure_buffer(&host_ctx.device)
                     && let Some(index) = self.single(heap_key, host)
                 {
+                    host.set_shift(index, 0);
                     crate::copyback::exposure::write_owned_exposure_uav(
                         &host_ctx.device,
                         owned,
@@ -23181,12 +23190,28 @@ mod w83_bind_cpu_tests {
             exposure_measure_uav_va(&make_placed(true, 1, 39, 0, 0, 4, 0, 1)),
             Some(0x2_0000_1000)
         );
-        // Reject SRV, non-buffer, wrong format, non-raw, structured, and wrong byte count.
+        // 16 B structured buffer UAV (fmt=0, dim=1, stride=16, num=1, flags=0) — retail 3fe821a8916a4564 shape.
+        assert_eq!(
+            exposure_measure_uav_va(&make_placed(true, 1, 0, 1, 0, 1, 16, 0)),
+            Some(0x2_0000_1000)
+        );
+        assert_eq!(
+            exposure_measure_uav_va(&make_placed(true, 1, 0, 1, 2, 1, 16, 0)),
+            Some(0x2_0000_1020)
+        );
+        assert_eq!(
+            exposure_measure_uav_va(&make_placed(true, 1, 0, 1, 0, 4, 4, 0)),
+            Some(0x2_0000_1000)
+        );
+        // Reject SRV, non-buffer, wrong format, non-raw R32_TYPELESS, invalid raw+stride, and wrong byte count.
         assert_eq!(exposure_measure_uav_va(&make_placed(false, 1, 39, 1, 0, 4, 0, 1)), None);
         assert_eq!(exposure_measure_uav_va(&make_placed(true, 3, 39, 1, 0, 4, 0, 1)), None);
         assert_eq!(exposure_measure_uav_va(&make_placed(true, 1, 42, 1, 0, 4, 0, 1)), None);
         assert_eq!(exposure_measure_uav_va(&make_placed(true, 1, 39, 1, 0, 4, 0, 0)), None);
         assert_eq!(exposure_measure_uav_va(&make_placed(true, 1, 39, 1, 0, 4, 16, 1)), None);
+        assert_eq!(exposure_measure_uav_va(&make_placed(true, 1, 0, 1, 0, 1, 16, 1)), None);
+        assert_eq!(exposure_measure_uav_va(&make_placed(true, 1, 0, 1, 0, 2, 16, 0)), None);
+        assert_eq!(exposure_measure_uav_va(&make_placed(true, 1, 0, 1, 0, 4, 0, 0)), None);
         assert_eq!(exposure_measure_uav_va(&make_placed(true, 1, 39, 1, 0, 8, 0, 1)), None);
         assert_eq!(exposure_measure_uav_va(&make_placed(true, 1, 39, 1, 0, 2, 0, 1)), None);
     }

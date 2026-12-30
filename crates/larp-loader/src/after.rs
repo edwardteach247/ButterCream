@@ -183,6 +183,7 @@ unsafe extern "C" {
 
 std::arch::global_asm!(
     "
+    .section .text,\"xr\"
     .globl larp_after_thunk
     .def larp_after_thunk; .scl 2; .type 32; .endef
     .seh_proc larp_after_thunk
