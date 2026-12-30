@@ -7554,9 +7554,11 @@ fn structure_buffer_tracked_va(
                 if reserved {
                     crate::sparse::whole(Class::Structures);
                 }
-                // Long-lived BLAS slabs and structure blocks belong in `CardPinned`,
-                // not `CardTransient`, so they never pin/fragment 1-frame RT scratch heaps.
-                let (res, committed) = buffer_in_tracked(crate::heaps::Kind::CardPinned, size, STATE, what)?;
+                // Surging/draining BLAS slabs and structure blocks belong in dedicated
+                // lifetime-matched `CardBlas` heaps (`8 MiB` on `> 8.5 GiB`, `4 MiB` on
+                // `<= 8.5 GiB`), not `CardPinned`, so tiny permanent buffers stop pinning
+                // `69..160` non-empty `32 MiB` heaps after RT waves drain (`BNT-091`).
+                let (res, committed) = buffer_in_tracked(crate::heaps::Kind::CardBlas, size, STATE, what)?;
                 (res, None, committed)
             }
         };

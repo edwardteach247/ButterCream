@@ -400,12 +400,40 @@ fn amd_whole_allotments_for(is_amd: bool, on_wine: bool, vram: u64, physical_ram
     (vram == 0 || vram >= GEOMETRY_WHOLE_VRAM) && (physical_ram == 0 || physical_ram >= GEOMETRY_WHOLE_RAM)
 }
 
-fn amd_whole_allotments(host: &crate::host::Host, vram: u64, physical_ram: u64) -> bool {
+/// Suppresses `geometry_whole_fits()` when `LARP_AMD_WHOLE_ALLOTMENTS=0` is
+/// explicitly set on native Windows AMD unless `LARP_GEOMETRY_WHOLE=1` also
+/// forces whole allotments (`BNT-091` dual-gate fix).
+#[inline]
+fn amd_override_suppresses_geometry_whole(
+    is_amd: bool,
+    on_wine: bool,
+    amd_env: Option<&str>,
+    geom_env: Option<&str>,
+) -> bool {
+    if !is_amd || on_wine {
+        return false;
+    }
+    let amd_off = amd_env
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|s| matches!(s.as_str(), "0" | "false" | "no" | "off"));
+    let geom_on = geom_env
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|s| matches!(s.as_str(), "1" | "true" | "yes" | "on"));
+    amd_off && !geom_on
+}
+
+fn amd_whole_env_raw() -> Option<&'static str> {
     static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let env = ENV.get_or_init(|| {
-        std::env::var("LARP_AMD_WHOLE_ALLOTMENTS").ok()
-    });
-    amd_whole_allotments_for(host.is_amd(), crate::host::on_wine(), vram, physical_ram, env.as_deref())
+    ENV.get_or_init(|| std::env::var("LARP_AMD_WHOLE_ALLOTMENTS").ok()).as_deref()
+}
+
+fn geometry_whole_env_raw() -> Option<&'static str> {
+    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| std::env::var("LARP_GEOMETRY_WHOLE").ok()).as_deref()
+}
+
+fn amd_whole_allotments(host: &crate::host::Host, vram: u64, physical_ram: u64) -> bool {
+    amd_whole_allotments_for(host.is_amd(), crate::host::on_wine(), vram, physical_ram, amd_whole_env_raw())
 }
 
 /// Matches `crate::rt::enhanced_barriers` (`LARP_RT_ENHANCED_BARRIERS`, on by default).
@@ -476,7 +504,15 @@ impl Sparse {
                 }
             }
         }
-        if class == Class::Geometry && geometry_whole(vram, physical_ram, is_uma, uma_auto) {
+        if class == Class::Geometry
+            && !amd_override_suppresses_geometry_whole(
+                host.is_amd(),
+                crate::host::on_wine(),
+                amd_whole_env_raw(),
+                geometry_whole_env_raw(),
+            )
+            && geometry_whole(vram, physical_ram, is_uma, uma_auto)
+        {
             static WHOLE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !WHOLE_LOGGED.swap(true, Ordering::Relaxed) {
                 tracing::info!(
@@ -3212,6 +3248,17 @@ mod tests {
         assert!(!amd_whole_allotments_for(true, true, vram_16g, ram_32g, None));
         assert!(!amd_whole_allotments_for(false, false, vram_16g, ram_32g, None));
         assert!(!amd_whole_allotments_for(false, false, vram_16g, ram_32g, Some("1")));
+    }
+
+    #[test]
+    fn amd_whole_override_zero_suppresses_geometry_whole_fallback() {
+        assert!(amd_override_suppresses_geometry_whole(true, false, Some("0"), None));
+        assert!(amd_override_suppresses_geometry_whole(true, false, Some(" off "), Some("0")));
+        assert!(!amd_override_suppresses_geometry_whole(true, false, Some("0"), Some("1")));
+        assert!(!amd_override_suppresses_geometry_whole(true, false, None, None));
+        assert!(!amd_override_suppresses_geometry_whole(true, false, Some("1"), None));
+        assert!(!amd_override_suppresses_geometry_whole(true, true, Some("0"), None));
+        assert!(!amd_override_suppresses_geometry_whole(false, false, Some("0"), None));
     }
 
     #[test]
