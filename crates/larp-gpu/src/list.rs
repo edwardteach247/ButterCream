@@ -3508,6 +3508,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         write(WRITE_JOINED);
         return;
     }
+    let alloc_kind = effective_alloc_kind(list);
     let Some(current) = ensure_host_mut(list) else {
         return;
     };
@@ -3537,7 +3538,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         write(WRITE_ENDED);
         return;
     }
-    let Some(fresh) = fresh_list(effective_alloc_kind(list)) else {
+    let Some(fresh) = fresh_list(alloc_kind) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
