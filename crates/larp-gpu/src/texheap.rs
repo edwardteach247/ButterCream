@@ -298,7 +298,7 @@ fn small_spare_floor_now() -> usize {
 }
 
 /// Protected **recycle-only** `reg_non_rtds` spare floor (`<= 8 MiB` regular blocks):
-/// - `low_vram` (`<= 8.5 GiB`, `!ultra_low_vram`): retains up to `12 x 8 MiB = 96 MiB` of
+/// - `low_vram` (`<= 8.5 GiB`, `!ultra_low_vram`): retains up to `16 x 8 MiB = 128 MiB` of
 ///   already-allocated heaps returned from `D3D12MA` during active bursts instead of dumping
 ///   them to `st.garbage` under `over_target` / `trim_cooldown` / preemptive `TRIM_EXCESS`
 ///   (`501..600` drops vs `524..584` misses on `8 GB 4K`, incl. a `10 x 8 MiB = 629.5 ms`
@@ -306,7 +306,7 @@ fn small_spare_floor_now() -> usize {
 /// - `ultra_low_vram` (`<= 4.5 GiB`): retains `4 x <= 8 MiB = 32 MiB` (unchanged for `3 GB`).
 /// - Idle `>= 15 s` under `>75%` pressure and non-OOM explicit drains cap back to `4` (`32 MiB`),
 ///   and OOM / `CommitPressure::Critical` / device-lost / unfocused `>= 15 s` drain to `0`.
-const REG_RECYCLE_FLOOR_LOW: usize = 12;
+const REG_RECYCLE_FLOOR_LOW: usize = 16;
 const REG_RECYCLE_FLOOR_ULTRA: usize = 4;
 const REG_RECYCLE_FLOOR_IDLE: usize = 4;
 
