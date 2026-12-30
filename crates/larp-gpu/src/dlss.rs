@@ -4255,6 +4255,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             );
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+            if rr {
+                list.mark_rr_eval();
+            }
             feature.history.evaluated(dispatch, result, now);
             (result, reset, safe_scale, safe_jitter)
         };

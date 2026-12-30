@@ -9976,27 +9976,35 @@ impl State {
                         to.plan_exposure_write(slot_va),
                         larp_rendergraph::overlap::ExposureWritePlan::RedirectToOwned { .. }
                     )
-                    && let Some(owned) = to.get_or_create_owned_exposure_buffer(&host_ctx.device)
                 {
-                    let heap = match self.heaps[0] {
-                        0 => None,
-                        h => Some(crate::descriptor::heap(h as This)),
-                    };
-                    if let Some((heap, host_heap)) = heap.and_then(|h| Some((h, h.host()?)))
-                        && let Some(index) = self.single(heap.key(), host_heap)
-                    {
-                        crate::copyback::exposure::write_owned_exposure_uav(
-                            &host_ctx.device,
-                            owned,
-                            host_heap.cpu(index),
-                        );
-                        let handle = host_heap.gpu_handle(index);
-                        // SAFETY: an open list; dynamic slot is in the bound view heap.
-                        unsafe { self.sent.set(list, true, param, Arg::Table, handle.ptr) };
-                        #[cfg(feature = "diagnostics")]
-                        crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
+                    let mut redirected = false;
+                    if let Some(owned) = to.get_or_create_owned_exposure_buffer(&host_ctx.device) {
+                        let heap = match self.heaps[0] {
+                            0 => None,
+                            h => Some(crate::descriptor::heap(h as This)),
+                        };
+                        if let Some((heap, host_heap)) = heap.and_then(|h| Some((h, h.host()?)))
+                            && let Some(index) = self.single(heap.key(), host_heap)
+                        {
+                            crate::copyback::exposure::write_owned_exposure_uav(
+                                &host_ctx.device,
+                                owned,
+                                host_heap.cpu(index),
+                            );
+                            let handle = host_heap.gpu_handle(index);
+                            // SAFETY: an open list; dynamic slot is in the bound view heap.
+                            unsafe { self.sent.set(list, true, param, Arg::Table, handle.ptr) };
+                            #[cfg(feature = "diagnostics")]
+                            crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
+                            redirected = true;
+                        }
+                    }
+                    if redirected {
                         continue;
                     }
+                    // Allocation or slot lookup failed after planning redirect: roll back
+                    // so no phantom 256 B copy overwrites live exposure on the next tail.
+                    to.revert_exposure_redirect(slot_va);
                 }
             }
             if !self.root_uav(list, address, param, compute, writes) {
@@ -11056,6 +11064,20 @@ impl State {
         if crate::barriers::exposure_wait_active() {
             for stage in &p.stages {
                 crate::barriers::exposure_wait(list, &stage.shader.hash);
+            }
+        }
+        if crate::host::presentq::tail_overlap().is_eligible() {
+            for stage in &p.stages {
+                if stage.shader.hash.len() == 16
+                    && stage.shader.hash.eq_ignore_ascii_case("3fe821a8916a4564")
+                {
+                    once!(
+                        root_uavs = stage.root_uavs.len(),
+                        has_tables_param = stage.tables_param.is_some(),
+                        plan_lists = stage.plan.lists,
+                        "exposure measure shader 3fe821a8916a4564 dispatched (BNT-103 probe)"
+                    );
+                }
             }
         }
         if crate::host::presentq::tail_overlap().has_pending_exposure_copy() {

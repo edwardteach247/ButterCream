@@ -393,6 +393,223 @@ pub(crate) fn completed_copy(host: &Host) -> u64 {
     super::fence_completed_value(&s.copy_done)
 }
 
+/// Fence domain backing the currently active overlapped tail (`BNT-103`).
+/// Prevents `host.rs` from routing `wait_tail_fence` or `finalize_split_tail`
+/// through `Host::order` (`host.fences[other(queue)]`) or already-completed `FINISHED`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum TailFenceDomain {
+    None = 0,
+    /// `presentq::Side::copy_done` (when `present_live()`) or `TailQueue::done`
+    /// (desktop non-FG fallback when `!present_live() && !hybrid_risk`).
+    PresentCopyDone = 1,
+    /// `host.fences[crate::queues::COMPUTE]`.
+    ComputeFence = 2,
+}
+
+impl TailFenceDomain {
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::PresentCopyDone,
+            2 => Self::ComputeFence,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Dedicated non-swap-chain `DIRECT` tail queue used on non-hybrid desktops when
+/// `present_live()` is `false` (e.g. `LARP_UPSCALER=dlss-rr` without FG).
+/// Never created on Optimus/hybrid GPUs and never touches swap-chain back buffers.
+struct TailQueue {
+    queue: ID3D12CommandQueue,
+    hand: ID3D12Fence,
+    hand_sent: Mutex<u64>,
+    done: ID3D12Fence,
+    done_sent: AtomicU64,
+}
+
+// SAFETY: D3D12 queues and fences are free-threaded; `hand_sent` is mutex-guarded.
+unsafe impl Send for TailQueue {}
+unsafe impl Sync for TailQueue {}
+
+impl TailQueue {
+    fn create(device: &ID3D12Device) -> windows::core::Result<Self> {
+        let desc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+            ..Default::default()
+        };
+        // SAFETY: plain D3D12 direct queue and fence creation on live device.
+        unsafe {
+            let queue = device.CreateCommandQueue::<ID3D12CommandQueue>(&desc)?;
+            let hand = device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)?;
+            let done = device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)?;
+            tracing::info!("tail_overlap: created dedicated DIRECT tail queue (FG off, non-hybrid)");
+            Ok(Self {
+                queue,
+                hand,
+                hand_sent: Mutex::new(0),
+                done,
+                done_sent: AtomicU64::new(0),
+            })
+        }
+    }
+}
+
+fn active_tail_queue(host: &Host) -> Option<(&ID3D12CommandQueue, &ID3D12Fence, &Mutex<u64>, &ID3D12Fence, &AtomicU64)> {
+    if present_live() {
+        let s = side(host)?;
+        let pq = s.present_queue.as_ref()?;
+        return Some((pq, &s.hand, &s.hand_sent, &s.copy_done, &s.copy_done_sent));
+    }
+    let to = tail_overlap();
+    if to.hybrid_risk || !async_compute_kill_switch_on() || !tail_overlap_kill_switch_on() {
+        return None;
+    }
+    let tq = to
+        .tail_queue
+        .get_or_init(|| match TailQueue::create(&host.device) {
+            Ok(tq) => Some(tq),
+            Err(e) => {
+                tracing::warn!(error = %e, "tail_overlap: dedicated DIRECT tail queue creation failed; staying serial");
+                None
+            }
+        })
+        .as_ref()?;
+    Some((&tq.queue, &tq.hand, &tq.hand_sent, &tq.done, &tq.done_sent))
+}
+
+/// Latest submitted value on the active tail queue's completion fence
+/// (`Side::copy_done` when `present_live()`, else `TailQueue::done`).
+pub(crate) fn copy_done_sent(host: &Host) -> u64 {
+    if present_live() {
+        return side(host).map_or(0, |s| s.copy_done_sent.load(std::sync::atomic::Ordering::Acquire));
+    }
+    tail_overlap()
+        .tail_queue
+        .get()
+        .and_then(Option::as_ref)
+        .map_or(0, |tq| tq.done_sent.load(std::sync::atomic::Ordering::Acquire))
+}
+
+/// Completed value on the active tail queue's completion fence (0 on device loss).
+pub(crate) fn completed_tail_copy(host: &Host) -> u64 {
+    if present_live() {
+        return completed_copy(host);
+    }
+    tail_overlap()
+        .tail_queue
+        .get()
+        .and_then(Option::as_ref)
+        .map_or(0, |tq| super::fence_completed_value(&tq.done))
+}
+
+/// Orders `host.queues[queue]` behind the active tail queue's completion fence
+/// (`Side::copy_done` or `TailQueue::done`) reaching `value`. NEVER calls
+/// `Host::order` (which always waits on `host.fences[other(queue)]`).
+pub(crate) fn wait_queue_on_copy_done(host: &Host, queue: usize, value: u64) -> bool {
+    if value == 0 {
+        return false;
+    }
+    let Some((_, _, _, done, done_sent)) = active_tail_queue(host) else {
+        return false;
+    };
+    let issued = done_sent.load(std::sync::atomic::Ordering::Acquire);
+    if value > issued {
+        broke(Z_CYCLE, format_args!("tail copy_done wait for {value} > signalled {issued}; skipped"));
+        return false;
+    }
+    if super::fence_completed_value(done) >= value {
+        return false;
+    }
+    let target_q = queue.min(1);
+    host.queue_op(target_q);
+    // SAFETY: live host queue and live tail fence with already-signalled `value`.
+    if let Err(e) = unsafe { super::queue_wait(&host.queues[target_q], done, value) } {
+        super::fail(format_args!("tail_overlap: queue_wait on copy_done failed ({e})"));
+    }
+    true
+}
+
+/// Bounded CPU wait on the active tail queue's completion fence before recycling
+/// a `HostList` allocator (`clear_into` / `Drop`) that executed on `TailGraphics`.
+pub(crate) fn wait_copy_done_cpu(host: &Host, value: u64, timeout: std::time::Duration) -> bool {
+    if value == 0 {
+        return true;
+    }
+    let done = if present_live() {
+        side(host).map(|s| &s.copy_done)
+    } else {
+        tail_overlap().tail_queue.get().and_then(Option::as_ref).map(|tq| &tq.done)
+    };
+    let Some(done) = done else {
+        return true;
+    };
+    let until = std::time::Instant::now() + timeout;
+    while super::fence_completed_value(done) < value {
+        if std::time::Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(50));
+    }
+    true
+}
+
+/// Executes closed **non-back-buffer `DIRECT`** tail command lists on the active
+/// tail queue (`present_queue` when `present_live()`, else lazy non-hybrid `TailQueue`)
+/// WITHOUT stalling `GRAPHICS` behind `copy_done` so Frame N+1 overlaps concurrently.
+/// Rejects any non-`DIRECT` command list before touching any queue (`0` `WRONG_TYPE`).
+pub(crate) fn execute_tail_list(
+    host: &Host,
+    lists: &[Option<ID3D12CommandList>],
+    wait_rr_fence: Option<u64>,
+) -> windows::core::Result<u64> {
+    if lists.is_empty() {
+        return Err(windows::core::Error::empty());
+    }
+    let mut verified = false;
+    for entry in lists {
+        let Some(cl) = entry else { continue };
+        // SAFETY: plain `GetType()` query on a closed command list.
+        if unsafe { cl.GetType() } != D3D12_COMMAND_LIST_TYPE_DIRECT {
+            return Err(windows::core::Error::empty());
+        }
+        verified = true;
+    }
+    if !verified {
+        return Err(windows::core::Error::empty());
+    }
+    let Some((tq, hand, hand_sent, done, done_sent)) = active_tail_queue(host) else {
+        return Err(windows::core::Error::empty());
+    };
+    let main = &host.queues[crate::queues::GRAPHICS];
+    let hand_val = {
+        let mut sent = hand_sent.lock().unwrap_or_else(|e| e.into_inner());
+        *sent += 1;
+        // SAFETY: main graphics queue and live `hand` fence.
+        unsafe { super::queue_signal(main, hand, *sent)? };
+        *sent
+    };
+    wait(tq, hand, hand_val, hand_val, "tail queue behind graphics frame");
+    if let Some(rr_val) = wait_rr_fence
+        && rr_val > 0
+        && host.signalled[crate::queues::COMPUTE].load(std::sync::atomic::Ordering::Acquire) >= rr_val
+    {
+        let cmp_fence = &host.fences[crate::queues::COMPUTE];
+        if super::fence_completed_value(cmp_fence) < rr_val {
+            // SAFETY: live tail queue and already-signalled `COMPUTE` fence.
+            unsafe { super::queue_wait(tq, cmp_fence, rr_val)? };
+        }
+    }
+    let tail_val = done_sent.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    // SAFETY: every `Some` list verified `DIRECT`; `done` is our live tail fence.
+    unsafe {
+        super::queue_execute(tq, lists);
+        super::queue_signal(tq, done, tail_val)?;
+    }
+    Ok(tail_val)
+}
+
 /// Executes a closed command list that writes to a swap-chain back buffer on the
 /// swap chain's owning `present_queue` (required by D3D12: Error 907 forbids writing
 /// to a swap-chain buffer from any other queue).
@@ -425,7 +642,7 @@ pub(crate) fn execute_present_list(
         *sent
     };
     wait(pq, &s.hand, hand_val, hand_val, "present queue behind graphics frame");
-    let copy_val = s.copy_done_sent.fetch_add(1, Relaxed) + 1;
+    let copy_val = s.copy_done_sent.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     // SAFETY: closed list, present queue owns the swap chain back buffer, our fences.
     unsafe {
         super::queue_execute(pq, &[Some(list.cast()?)]);
@@ -874,9 +1091,11 @@ pub(crate) struct TailOverlapRuntime {
     pending_exposure_copy: Mutex<Option<ExposureFlushJob>>,
     has_pending_exposure: AtomicBool,
     owned_exposure: OnceLock<Option<ID3D12Resource>>,
+    tail_queue: OnceLock<Option<TailQueue>>,
     eligible_cached: AtomicBool,
     end_active: AtomicBool,
     remaps_applied: AtomicBool,
+    last_tail_domain: std::sync::atomic::AtomicU8,
     next_tail_epoch: AtomicU64,
     retired_twins: TwinRetirementQueue<ID3D12Resource>,
 }
@@ -892,12 +1111,29 @@ impl TailOverlapRuntime {
             pending_exposure_copy: Mutex::new(None),
             has_pending_exposure: AtomicBool::new(false),
             owned_exposure: OnceLock::new(),
+            tail_queue: OnceLock::new(),
             eligible_cached: AtomicBool::new(false),
             end_active: AtomicBool::new(false),
             remaps_applied: AtomicBool::new(false),
+            last_tail_domain: std::sync::atomic::AtomicU8::new(TailFenceDomain::None as u8),
             next_tail_epoch: AtomicU64::new(1),
             retired_twins: TwinRetirementQueue::new(),
         }
+    }
+
+    /// Records the real fence domain of the most recently submitted overlapped tail.
+    #[inline]
+    pub(crate) fn record_tail_submitted(&self, domain: TailFenceDomain, fence: u64) {
+        if fence > 0 {
+            self.last_tail_domain
+                .store(domain as u8, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Returns the fence domain of the most recently submitted overlapped tail.
+    #[inline]
+    pub(crate) fn tail_fence_domain(&self) -> TailFenceDomain {
+        TailFenceDomain::from_u8(self.last_tail_domain.load(std::sync::atomic::Ordering::Acquire))
     }
 
     #[inline]
@@ -1233,11 +1469,32 @@ impl TailOverlapRuntime {
         true
     }
 
-    /// Drains the present queue, resets RR steady streak to 0, clears exposure deferral,
-    /// clears logical twin slot remaps, and retires all active twins behind `retire_fence`
-    /// (dropping every `Twin` / `PublishedTwin` payload strictly off-lock).
+    /// Reverts a planned deferred exposure redirect when allocation/binding fails
+    /// before writing the owned UAV (prevents phantom 256 B overwrite).
+    pub(crate) fn revert_exposure_redirect(&self, slot_va: u64) {
+        self.planner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .exposure
+            .revert_failed_redirect(slot_va);
+    }
+
+    /// Drains the present queue and optional dedicated tail queue, resets RR steady
+    /// streak to 0, clears exposure deferral, clears logical twin slot remaps, and
+    /// retires all active twins behind `retire_fence` (dropping payloads off-lock).
     pub(crate) fn on_resize_or_format_change(&self, host: &Host, retire_fence: u64) -> usize {
         idle(host);
+        if let Some(tq) = self.tail_queue.get().and_then(Option::as_ref) {
+            let want = tq.done_sent.load(std::sync::atomic::Ordering::Acquire);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while super::fence_completed_value(&tq.done) < want
+                && std::time::Instant::now() < until
+            {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        }
+        self.last_tail_domain
+            .store(TailFenceDomain::None as u8, std::sync::atomic::Ordering::Release);
         self.eligible_cached.store(false, Relaxed);
         self.end_active.store(false, Relaxed);
         self.gate.lock().unwrap_or_else(|e| e.into_inner()).on_resize_or_format_change();
@@ -1267,6 +1524,8 @@ impl TailOverlapRuntime {
 
     /// Resets RR steady streak to 0, bypasses exposure deferral, clears remaps, and forces serial sync.
     pub(crate) fn on_camera_cut(&self) -> Option<ExposureCopyPlan> {
+        self.last_tail_domain
+            .store(TailFenceDomain::None as u8, std::sync::atomic::Ordering::Release);
         self.eligible_cached.store(false, Relaxed);
         self.end_active.store(false, Relaxed);
         if self.remaps_applied.swap(false, std::sync::atomic::Ordering::AcqRel) {
@@ -1778,5 +2037,35 @@ mod tests {
         );
         assert!(rt.format_telemetry_line().contains("ends_ov=1"));
         assert!(rt.format_telemetry_line().contains("exp_flush="));
+    }
+
+    #[test]
+    fn tail_overlap_runtime_direct_rr_tail_and_fence_domain_round_trip() {
+        use larp_rendergraph::overlap::SplitQueueRoute;
+        let rt = TailOverlapRuntime::new(false);
+        assert_eq!(rt.tail_fence_domain(), TailFenceDomain::None);
+        for _ in 0..RR_STEADY_WARMUP_FRAMES {
+            let _ = rt.evaluate_frame(clean_overlap_inputs());
+        }
+        let mut rr_direct = SubmitListDesc {
+            is_compute: false,
+            is_rr_compute: false,
+            is_rr_tail_direct: true,
+            ..Default::default()
+        };
+        rr_direct.touch.record_write_tex(99);
+        let plan = rt.plan_submit(false, 0, &mut rr_direct);
+        assert_eq!(plan.route, SplitQueueRoute::TailGraphics);
+        assert!(!plan.fork_gfx_to_rr);
+        rt.record_tail_submitted(TailFenceDomain::PresentCopyDone, 77);
+        assert_eq!(rt.tail_fence_domain(), TailFenceDomain::PresentCopyDone);
+
+        let fin = rt.finalize_split_tail(77, &[99]);
+        assert!(fin.overlapped);
+        assert_eq!(fin.tail_fence, 77);
+        assert_eq!(rt.snapshot_counters().ends_overlapped, 1);
+
+        let _ = rt.on_camera_cut();
+        assert_eq!(rt.tail_fence_domain(), TailFenceDomain::None);
     }
 }

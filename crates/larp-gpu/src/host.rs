@@ -11006,6 +11006,13 @@ pub(crate) struct HostList {
     /// (`rt::record_jobs` or `rt::copied`), for cross-queue ordering in [`Touch`].
     rt_read: std::sync::atomic::AtomicBool,
     rt_write: std::sync::atomic::AtomicBool,
+    /// True when `dlss::dispatch` recorded an inline DLSS Ray Reconstruction
+    /// evaluation onto this list (`BNT-103` / `NS3-9.2b`).
+    has_rr_eval: std::sync::atomic::AtomicBool,
+    /// Non-zero when this list executed on the dedicated `presentq`/`TailQueue`
+    /// `DIRECT` tail queue; `clear_into`/`Drop` CPU-wait on `copy_done`/`done`
+    /// before recycling allocators or dropping held textures/shadows.
+    tail_copy_done: std::sync::atomic::AtomicU64,
     /// What the title's list holds that this host list does not show, as
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
@@ -11063,6 +11070,12 @@ pub(crate) struct HostList {
 
 impl Drop for HostList {
     fn drop(&mut self) {
+        let tail_val = *self.tail_copy_done.get_mut();
+        if tail_val != 0
+            && let Some(h) = host_if_initialized()
+        {
+            let _ = presentq::wait_copy_done_cpu(h, tail_val, std::time::Duration::from_secs(2));
+        }
         let stamp = *self.live_stamp.get_mut();
         if stamp != 0 {
             live_list_end(stamp);
@@ -21505,6 +21518,8 @@ impl Host {
                 card_constants: Mutex::default(),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
+                has_rr_eval: std::sync::atomic::AtomicBool::new(false),
+                tail_copy_done: std::sync::atomic::AtomicU64::new(0),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 card_fills: Mutex::default(),
@@ -32841,11 +32856,18 @@ impl Host {
             };
             let to = presentq::tail_overlap();
             let mut ov_split_plan = larp_rendergraph::overlap::SplitSubmitPlan::default();
-            if to.is_eligible() {
+            let mut ov_tail_submitted = false;
+            let ov_eligible = to.is_eligible();
+            if ov_eligible {
                 let mut ov_touch = larp_rendergraph::overlap::Touch::default();
                 let mut has_cpu_readback = false;
                 let mut has_rt_boundary = false;
+                let mut has_rr_eval = false;
+                let mut ov_unsaid = false;
                 for l in runs {
+                    if l.has_rr_eval() {
+                        has_rr_eval = true;
+                    }
                     if l.has_named.load(Ordering::Relaxed) {
                         let named = l.named.lock();
                         for (&key, n) in named.iter() {
@@ -32855,6 +32877,100 @@ impl Host {
                                 ov_touch.record_read_tex(
                                     key as u64,
                                     larp_rendergraph::overlap::ReadKind::View(0),
+                                );
+                            }
+                        }
+                    }
+                    if l.has_entries.load(Ordering::Relaxed) {
+                        let entries = l.entries.lock();
+                        for (held, _, layout, _) in entries.iter() {
+                            let key = held.texture.as_raw() as u64;
+                            if crate::barriers::graph::is_readonly_texture_layout(*layout) {
+                                ov_touch.record_read_tex(
+                                    key,
+                                    larp_rendergraph::overlap::ReadKind::View(0),
+                                );
+                            } else {
+                                ov_touch.record_write_tex(key);
+                            }
+                        }
+                    }
+                    if l.has_held_spans.load(Ordering::Relaxed) {
+                        ov_unsaid = true;
+                    }
+                    let need_deferred = l.has_writes.load(Ordering::Relaxed)
+                        || l.has_copies.load(Ordering::Relaxed)
+                        || l.has_card_reads.load(Ordering::Relaxed)
+                        || l.has_held_ranges.load(Ordering::Relaxed)
+                        || (l.held_flags.load(Ordering::Relaxed) & HELD_FLAG_COPIES) != 0;
+                    if need_deferred {
+                        let d = l.deferred_ro();
+                        if l.has_writes.load(Ordering::Relaxed) {
+                            for &(addr, _, bytes) in d.writes.iter() {
+                                ov_touch.record_va(addr as u64, bytes as u64, true, None);
+                            }
+                        }
+                        if l.has_copies.load(Ordering::Relaxed) {
+                            for step in &d.copies {
+                                match step {
+                                    Step::Copy(dst, src, len, _) => {
+                                        ov_touch.record_va(*src as u64, *len as u64, false, None);
+                                        ov_touch.record_va(*dst as u64, *len as u64, true, None);
+                                    }
+                                    Step::Fill(_, src, len, _) | Step::HostRead(src, len, _) => {
+                                        ov_touch.record_va(*src as u64, *len as u64, false, None);
+                                    }
+                                    Step::Refresh(_, addr, len, _) | Step::Exact(_, addr, len, _) => {
+                                        ov_touch.record_va(*addr as u64, *len as u64, false, None);
+                                    }
+                                    Step::GpuWrite(_, addr, len) => {
+                                        ov_touch.record_va(*addr as u64, *len as u64, true, None);
+                                    }
+                                    Step::Run(_) => ov_unsaid = true,
+                                    Step::Host(_) => {}
+                                }
+                            }
+                        }
+                        if l.has_card_reads.load(Ordering::Relaxed) {
+                            for &(_, from, end) in d.card_reads.iter() {
+                                ov_touch.record_va(
+                                    from as u64,
+                                    end.saturating_sub(from) as u64,
+                                    false,
+                                    None,
+                                );
+                            }
+                        }
+                        if l.has_held_ranges.load(Ordering::Relaxed) {
+                            for ranges in d.held_reads.values() {
+                                for &(from, end) in ranges {
+                                    ov_touch.record_va(
+                                        from as u64,
+                                        end.saturating_sub(from) as u64,
+                                        false,
+                                        None,
+                                    );
+                                }
+                            }
+                            for ranges in d.held_writes.values() {
+                                for &(from, end) in ranges {
+                                    ov_touch.record_va(
+                                        from as u64,
+                                        end.saturating_sub(from) as u64,
+                                        true,
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                        if (l.held_flags.load(Ordering::Relaxed) & HELD_FLAG_COPIES) != 0 {
+                            for shadow in d.copies_held.values() {
+                                let (s_start, s_len) = shadow.span();
+                                ov_touch.record_va(
+                                    s_start,
+                                    s_len,
+                                    shadow.writes_stay() || shadow.owned(),
+                                    None,
                                 );
                             }
                         }
@@ -32873,14 +32989,32 @@ impl Host {
                 let all_compute_lists =
                     !runs.is_empty() && runs.iter().all(|r| r.is_compute_list());
                 let is_compute_queue = queue == crate::queues::COMPUTE;
+                let completed_tail_fence = match to.tail_fence_domain() {
+                    presentq::TailFenceDomain::PresentCopyDone => {
+                        presentq::completed_tail_copy(self)
+                    }
+                    presentq::TailFenceDomain::ComputeFence => {
+                        self.completed_fence(crate::queues::COMPUTE)
+                    }
+                    presentq::TailFenceDomain::None => 0,
+                };
                 let mut ov_desc = larp_rendergraph::overlap::SubmitListDesc {
                     is_compute: is_compute_queue || all_compute_lists,
-                    is_rr_compute: is_compute_queue && !has_rt_boundary && !has_cpu_readback,
-                    is_postfx_or_ui_tail: !is_compute_queue
-                        && to.has_active_end()
+                    is_rr_compute: is_compute_queue
+                        && has_rr_eval
                         && !has_rt_boundary
                         && !has_cpu_readback,
-                    is_unsaid: false,
+                    is_rr_tail_direct: !is_compute_queue
+                        && has_rr_eval
+                        && !has_rt_boundary
+                        && !has_cpu_readback,
+                    is_postfx_or_ui_tail: !is_compute_queue
+                        && !has_rr_eval
+                        && !has_rt_boundary
+                        && !has_cpu_readback
+                        && !runs.is_empty()
+                        && runs.iter().any(|r| r.has_gpu_work() && !r.has_any_backs()),
+                    is_unsaid: ov_unsaid,
                     has_rt_boundary,
                     has_cpu_readback,
                     exposure_write_va: 0,
@@ -32888,7 +33022,7 @@ impl Host {
                 };
                 ov_split_plan = to.plan_submit(
                     is_compute_queue,
-                    FINISHED.load(Ordering::Acquire),
+                    completed_tail_fence,
                     &mut ov_desc,
                 );
             }
@@ -32941,9 +33075,21 @@ impl Host {
                     }
                 }
                 if let Some(wf) = ov_split_plan.wait_tail_fence {
-                    let _ = self.order(queue, wf, crate::queues::WHY_SHARED);
+                    match to.tail_fence_domain() {
+                        presentq::TailFenceDomain::PresentCopyDone => {
+                            let _ = presentq::wait_queue_on_copy_done(self, queue, wf);
+                        }
+                        presentq::TailFenceDomain::ComputeFence
+                            if queue == crate::queues::GRAPHICS =>
+                        {
+                            let _ = self.order(queue, wf, crate::queues::WHY_SHARED);
+                        }
+                        _ => {}
+                    }
                 }
-                if let Some(wf) = ov_split_plan.wait_rr_done_fence {
+                if let Some(wf) = ov_split_plan.wait_rr_done_fence
+                    && queue == crate::queues::GRAPHICS
+                {
                     let _ = self.order(queue, wf, crate::queues::WHY_SHARED);
                 }
                 if host_publish.is_none()
@@ -32957,6 +33103,30 @@ impl Host {
                 {
                     host_publish = Some(HostPublishGuard::enter());
                 }
+                let can_route_tail = ov_eligible
+                    && ov_split_plan.route == larp_rendergraph::overlap::SplitQueueRoute::TailGraphics
+                    && !ov_split_plan.hoist_copy_ahead
+                    && ov_split_plan.twin_copies_before_tail.is_empty()
+                    && late
+                    && !own
+                    && queue == crate::queues::GRAPHICS
+                    && rt_at.is_empty()
+                    && async_slices.is_empty()
+                    && jobs.is_empty()
+                    && ends.is_empty()
+                    && !has_rt_work
+                    && lists.len() > pre_count
+                    && !runs.iter().any(|l| {
+                        l.has_writes.load(Ordering::Relaxed)
+                            || l.has_raw_backs.load(Ordering::Relaxed)
+                            || l.has_readback_objs.load(Ordering::Relaxed)
+                            || l.has_texture_backs.load(Ordering::Relaxed)
+                            || l.has_after_signal.load(Ordering::Relaxed)
+                            || l.has_queue_job.load(Ordering::Relaxed)
+                            || l.has_card_declared.load(Ordering::Relaxed)
+                            || l.has_card_closed.load(Ordering::Relaxed)
+                            || l.has_staged_dirs.load(Ordering::Relaxed)
+                    });
                 let res = if !async_slices.is_empty()
                     && queue == crate::queues::GRAPHICS
                     && rt_at.is_empty()
@@ -33007,18 +33177,57 @@ impl Host {
                         );
                     }
                     out.map(|(marks, last, _)| (marks, last))
-                } else if rt_at.is_empty() {
-                    self.send_groups(&mut submitted, queue, &lists, &ends, jobs)
+                } else if can_route_tail {
+                    if pre_count > 0 {
+                        self.notify_title_send(queue);
+                        presentq::title_send(self, queue);
+                        crate::cardzones::sending(self, queue);
+                        self.exec_leaving(queue, &lists[..pre_count]);
+                    }
+                    match presentq::execute_tail_list(
+                        self,
+                        &lists[pre_count..],
+                        ov_split_plan.wait_rr_done_fence,
+                    ) {
+                        Ok(tail_val) => {
+                            for l in runs {
+                                l.tail_copy_done.store(tail_val, Ordering::Release);
+                            }
+                            to.record_tail_submitted(
+                                presentq::TailFenceDomain::PresentCopyDone,
+                                tail_val,
+                            );
+                            ov_tail_submitted = true;
+                            crate::queues::sent(queue, true);
+                            let last = self.signal_with(&mut submitted, queue, true)?;
+                            Ok((Vec::new(), last))
+                        }
+                        Err(_) => {
+                            to.cancel_active_end();
+                            let rem = if pre_count > 0 { &lists[pre_count..] } else { &lists };
+                            self.send_groups(&mut submitted, queue, rem, &ends, jobs)
+                        }
+                    }
                 } else {
-                    self.send_groups_rt(
-                        &mut submitted,
-                        queue,
-                        &lists,
-                        &ends,
-                        &rt_at,
-                        rt_tiles_wait,
-                        jobs,
-                    )
+                    if ov_eligible
+                        && ov_split_plan.route
+                            == larp_rendergraph::overlap::SplitQueueRoute::TailGraphics
+                    {
+                        to.cancel_active_end();
+                    }
+                    if rt_at.is_empty() {
+                        self.send_groups(&mut submitted, queue, &lists, &ends, jobs)
+                    } else {
+                        self.send_groups_rt(
+                            &mut submitted,
+                            queue,
+                            &lists,
+                            &ends,
+                            &rt_at,
+                            rt_tiles_wait,
+                            jobs,
+                        )
+                    }
                 };
                 // Release `QUEUE_ORDER` immediately after `send_groups`/`send_groups_rt`
                 // has queued any deferred `card_before` lists on `GRAPHICS`.
@@ -33035,6 +33244,9 @@ impl Host {
                 && fence > 0
             {
                 to.record_rr_compute_fence(fence);
+                to.record_tail_submitted(presentq::TailFenceDomain::ComputeFence, fence);
+            } else if !ov_tail_submitted && ov_eligible && !to.has_active_end() {
+                let _ = ov_split_plan.active_twin_bindings.len();
             }
             {
                 let qf = QueueFence { queue, value: fence };
@@ -34938,6 +35150,12 @@ impl HostList {
     }
 
     fn clear_into(&self, reap: &mut DeferredReap) {
+        let tail_val = self.tail_copy_done.swap(0, Ordering::AcqRel);
+        if tail_val != 0
+            && let Some(h) = host_if_initialized()
+        {
+            let _ = presentq::wait_copy_done_cpu(h, tail_val, std::time::Duration::from_secs(2));
+        }
         if self.live_stamp.load(Ordering::Relaxed) != 0 {
             let stamp = self.live_stamp.swap(0, Ordering::AcqRel);
             if stamp != 0 {
@@ -35020,6 +35238,7 @@ impl HostList {
         self.last_pipe.store(0, Ordering::Relaxed);
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
+        self.has_rr_eval.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         self.has_rt_wait.store(false, Ordering::Relaxed);
@@ -36805,6 +37024,16 @@ impl HostList {
         self.taint_non_rt_pending_discards_if_active();
         self.clear_last_global_barrier();
         self.note_gpu_commands(|| false);
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_rr_eval(&self) {
+        self.has_rr_eval.store(true, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_rr_eval(&self) -> bool {
+        self.has_rr_eval.load(Ordering::Relaxed)
     }
 
     /// Fused `mark_gpu_work()` + `note_compute_stage()` clearing `last_global_valid`
@@ -44508,8 +44737,20 @@ impl Host {
                         for plane in &over {
                             present_reads.push(std::ptr::from_ref(plane.0) as usize as u64);
                         }
-                        let tail_fence = FINISHED.load(Ordering::Acquire).max(1);
-                        let _ = to.finalize_split_tail(tail_fence, &present_reads);
+                        let tail_fence = match to.tail_fence_domain() {
+                            presentq::TailFenceDomain::PresentCopyDone => {
+                                presentq::copy_done_sent(self)
+                            }
+                            presentq::TailFenceDomain::ComputeFence => {
+                                self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire)
+                            }
+                            presentq::TailFenceDomain::None => 0,
+                        };
+                        if tail_fence > 0 {
+                            let _ = to.finalize_split_tail(tail_fence, &present_reads);
+                        } else {
+                            to.cancel_active_end();
+                        }
                     }
                 } else {
                     to.cancel_active_end();

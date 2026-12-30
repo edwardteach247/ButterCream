@@ -1686,6 +1686,11 @@ pub struct SubmitListDesc {
     pub is_compute: bool,
     /// True when the submission launches Frame N's Ray Reconstruction compute pass.
     pub is_rr_compute: bool,
+    /// True when a `DIRECT` submission carries Frame N's inline Ray Reconstruction
+    /// evaluation (e.g. `dlss::dispatch` -> `ngx.evaluate` on a `DIRECT` list).
+    /// Starts the overlapped tail on [`SplitQueueRoute::TailGraphics`] — NEVER
+    /// routes a `DIRECT` command list onto [`SplitQueueRoute::RrCompute`].
+    pub is_rr_tail_direct: bool,
     /// True when the submission carries Frame N's post-RR post-FX/UI graphics tail.
     pub is_postfx_or_ui_tail: bool,
     /// True when touch metadata is missing/incomplete (`UNSAID` conservative fallback).
@@ -1948,9 +1953,12 @@ impl CrossFrameSplitter {
             return plan;
         }
 
-        // Phase 1: Start Frame N's overlapped tail at the Ray Reconstruction compute pass.
-        // Require `desc.is_compute` (matching `SplitBatchPartition::plan`) so a `DIRECT`
-        // command list can never be routed onto `SplitQueueRoute::RrCompute` (D3D12 `WRONG_TYPE`).
+        // Phase 1: Start Frame N's overlapped tail at the Ray Reconstruction boundary.
+        // - Genuine `COMPUTE` RR lists route to `SplitQueueRoute::RrCompute` (matching
+        //   `SplitBatchPartition::plan`; zero D3D12 `WRONG_TYPE`).
+        // - Inline `DIRECT` DLSS-RR lists (`is_rr_tail_direct && !is_compute`) route to
+        //   `SplitQueueRoute::TailGraphics` (dedicated Optimus-safe `DIRECT` tail queue),
+        //   NEVER onto `RrCompute`.
         if !self.in_tail
             && desc.is_compute
             && desc.is_rr_compute
@@ -2012,6 +2020,69 @@ impl CrossFrameSplitter {
             plan.route = SplitQueueRoute::RrCompute;
             plan.fork_gfx_to_rr = true;
             counters.rr_compute_splits = counters.rr_compute_splits.saturating_add(1);
+            return plan;
+        }
+        if !self.in_tail
+            && !desc.is_compute
+            && desc.is_rr_tail_direct
+            && !desc.has_rt_boundary
+            && !desc.has_cpu_readback
+            && !desc.is_unsaid
+        {
+            if self.tail_in_flight && self.last_end_fence != 0 && !self.engine_waited_tail {
+                plan.wait_tail_fence = Some(self.last_end_fence);
+                self.engine_waited_tail = true;
+                self.compute_waited_tail = true;
+            }
+            plan.exposure_copy_before_tail =
+                exposure.before_end(true, false, rr_steady_frames);
+
+            let entries = twins.active_entries();
+            let mut copied_slots = Vec::with_capacity(entries.len());
+            for entry in entries {
+                copied_slots.push(entry.slot);
+                plan.twin_copies_before_tail.push(TwinCopyOp {
+                    tex_id: entry.tex_id,
+                    twin_slot: entry.slot,
+                    generation: entry.generation,
+                    late: entry.late,
+                    depth_plane0_only: entry.depth_plane0_only,
+                    planes_to_copy: entry.planes_to_copy,
+                });
+            }
+            counters.twin_copies_issued =
+                counters.twin_copies_issued.saturating_add(copied_slots.len() as u64);
+
+            ledger.begin();
+            ledger.record_copied_twins(&copied_slots);
+            desc.touch.copied_twin_slots = copied_slots;
+            if !desc.touch.twin_overrides.is_empty() {
+                plan.stale_twin_restores = ledger.sorts_out(&mut desc.touch, twins, ListSide::End);
+                counters.twin_restores =
+                    counters.twin_restores.saturating_add(plan.stale_twin_restores.len() as u64);
+            }
+            if desc.exposure_write_va != 0 {
+                let wp = exposure.plan_write(desc.exposure_write_va, false, rr_steady_frames);
+                if matches!(wp, ExposureWritePlan::RedirectToOwned { .. }) {
+                    desc.touch.clear_deferred_exposure_va(desc.exposure_write_va);
+                    desc.touch.wrote_exposure = false;
+                    counters.exposure_deferred = counters.exposure_deferred.saturating_add(1);
+                } else {
+                    desc.touch.wrote_exposure = true;
+                }
+                plan.exposure_write_plan = Some(wp);
+            }
+            ledger.add_tail_list(&desc.touch);
+
+            self.in_tail = true;
+            self.tail_routed_any = true;
+            self.rr_compute_routed = false;
+            self.tail_rejoined = false;
+            self.tail_waited_rr_fence = 0;
+
+            plan.route = SplitQueueRoute::TailGraphics;
+            plan.fork_gfx_to_rr = false;
+            counters.tail_graphics_splits = counters.tail_graphics_splits.saturating_add(1);
             return plan;
         }
 
@@ -3065,5 +3136,93 @@ mod tests {
 
         let fin = splitter.finalize_tail(88, &[], &mut ledger, &mut counters);
         assert!(!fin.is_apart);
+    }
+
+    #[test]
+    fn cross_frame_splitter_starts_direct_rr_tail_on_tail_graphics_never_compute() {
+        let mut splitter = CrossFrameSplitter::new();
+        let mut ledger = EndLedger::new();
+        let mut twins = TwinPlan::new();
+        let mut exposure = ExposureDefer::new();
+        let mut counters = OverlapCounters::default();
+
+        // Inline DIRECT DLSS-RR evaluation opens on TailGraphics (never RrCompute -> 0 WRONG_TYPE).
+        let mut rr_touch = Touch::default();
+        rr_touch.record_read_tex(10, ReadKind::View(RAYS_READER_ID));
+        rr_touch.record_write_tex(20);
+        let mut rr_direct = SubmitListDesc {
+            is_compute: false,
+            is_rr_compute: false,
+            is_rr_tail_direct: true,
+            touch: rr_touch,
+            ..Default::default()
+        };
+        let p0 = splitter.plan_submit(
+            true,
+            true,
+            false,
+            RR_STEADY_WARMUP_FRAMES,
+            false,
+            0,
+            &mut rr_direct,
+            &mut ledger,
+            &mut twins,
+            &mut exposure,
+            &mut counters,
+        );
+        assert_eq!(p0.route, SplitQueueRoute::TailGraphics);
+        assert!(!p0.fork_gfx_to_rr);
+        assert!(splitter.in_tail());
+        assert_eq!(counters.rr_compute_splits, 0);
+        assert_eq!(counters.tail_graphics_splits, 1);
+
+        // Unsaid DIRECT RR tail must stay fail-closed (no fake ends_ov).
+        let mut unsaid_rr = SubmitListDesc {
+            is_rr_tail_direct: true,
+            is_unsaid: true,
+            ..Default::default()
+        };
+        let mut s2 = CrossFrameSplitter::new();
+        let mut l2 = EndLedger::new();
+        let mut c2 = OverlapCounters::default();
+        let pu = s2.plan_submit(
+            true,
+            true,
+            false,
+            RR_STEADY_WARMUP_FRAMES,
+            false,
+            0,
+            &mut unsaid_rr,
+            &mut l2,
+            &mut twins,
+            &mut exposure,
+            &mut c2,
+        );
+        assert_eq!(pu.route, SplitQueueRoute::EngineGraphics);
+        assert!(!s2.in_tail());
+
+        // Real tail fence 41 seals Frame N: ends_ov == 1, conflicting Frame N+1 write waits on 41.
+        let fin = splitter.finalize_tail(41, &[20], &mut ledger, &mut counters);
+        assert!(fin.overlapped);
+        assert_eq!(fin.tail_fence, 41);
+        assert_eq!(counters.ends_overlapped, 1);
+
+        let mut next_conflict = SubmitListDesc::default();
+        next_conflict.touch.record_write_tex(10);
+        let p1 = splitter.plan_submit(
+            true,
+            true,
+            false,
+            RR_STEADY_WARMUP_FRAMES + 1,
+            false,
+            40,
+            &mut next_conflict,
+            &mut ledger,
+            &mut twins,
+            &mut exposure,
+            &mut counters,
+        );
+        assert_eq!(p1.wait_tail_fence, Some(41));
+        assert!(matches!(p1.decision, Some(OverlapDecision::WaitForEnd(_))));
     }
 }
