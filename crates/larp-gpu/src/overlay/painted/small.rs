@@ -33,6 +33,11 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
         fps_group.push((format!("{:.0}", s.screen_fps), 600, pal.accent));
     }
     groups.push(fps_group);
+    if s.generation.0 <= 1
+        && let Some((txt, col)) = &s.fg_pill
+    {
+        groups.push(vec![(txt.clone(), 600, *col)]);
+    }
 
     if let Some((tag, col)) = super::super::perf::dlssnr_badge() {
         groups.push(vec![(tag.into(), 600, col)]);

@@ -1427,6 +1427,36 @@ fn uses_heap_structures(hash: &str, replaced: bool, root_srvs: &[u8]) -> bool {
         && u64::from_str_radix(hash, 16).is_ok_and(larp_shader::emit::sites::heap_views)
 }
 
+/// Whether a stage must be treated as a listed console BVH walker (`BNT-110`).
+///
+/// Under `sites::host_no_rt()`, successful synthetic-miss substitution removes
+/// `SLOT_RTAS` and emits zero `RayQuery` instructions (`sites.rs:7039`, `rayquery.rs:532`).
+/// Because `HostShader` does not carry a `substituted` flag (and `larp-shader` is
+/// cache-locked here), `walks_listed` clears under `host_no_rt()` only when both
+/// `SLOT_MEMORY` and descriptor-backed `BvhNodes::Resource` walks are absent —
+/// any failed substitution of a memory walk keeps `SLOT_MEMORY` (`intersect.rs:146`).
+fn stage_walks_listed(
+    hash: &str,
+    replaced: bool,
+    root_srvs: &[u8],
+    host_no_rt: bool,
+    has_bvh_resource: bool,
+) -> bool {
+    if replaced
+        || root_srvs
+            .iter()
+            .copied()
+            .any(larp_shader::emit::sites::is_rtas_slot)
+        || !u64::from_str_radix(hash, 16).is_ok_and(larp_shader::emit::sites::listed)
+    {
+        return false;
+    }
+    if host_no_rt {
+        return root_srvs.contains(&larp_shader::emit::SLOT_MEMORY) || has_bvh_resource;
+    }
+    true
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
@@ -3880,9 +3910,13 @@ impl HostPipeline {
                             shifts_param,
                             heap_views_param,
                             root_uavs,
-                            walks_listed: !translated.replaced
-                                && !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
-                                && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+                            walks_listed: stage_walks_listed(
+                                &shader.hash,
+                                translated.replaced,
+                                &t.root_srvs,
+                                larp_shader::emit::sites::host_no_rt(),
+                                translated.has_bvh_resource,
+                            ),
                             old_shadows: crate::oldshadows::is_tracer(&shader.hash),
                             heap_structures: !stage_fallback
                                 && uses_heap_structures(&shader.hash, translated.replaced, &t.root_srvs),
@@ -4488,14 +4522,13 @@ impl HostPipeline {
                                 shifts_param,
                                 heap_views_param,
                                 root_uavs,
-                                walks_listed: !translated.replaced
-                                    && !translated
-                                        .host
-                                        .root_srvs
-                                        .iter()
-                                        .any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
-                                    && u64::from_str_radix(&shader.hash, 16)
-                                        .is_ok_and(larp_shader::emit::sites::listed),
+                                walks_listed: stage_walks_listed(
+                                    &shader.hash,
+                                    translated.replaced,
+                                    &translated.host.root_srvs,
+                                    larp_shader::emit::sites::host_no_rt(),
+                                    translated.has_bvh_resource,
+                                ),
                                 old_shadows: crate::oldshadows::is_tracer(&shader.hash),
                                 heap_structures: !stage_fallback
                                     && uses_heap_structures(
@@ -8654,6 +8687,7 @@ mod graphics_state_tests {
             dxil_evicted: std::sync::atomic::AtomicBool::new(false),
             last_used_s: std::sync::atomic::AtomicU32::new(0),
             store_provenance: None,
+            has_bvh_resource: false,
             plan: OnceLock::new(),
         };
 
@@ -9452,5 +9486,32 @@ mod graphics_state_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn bnt110_stage_walks_listed_respects_host_no_rt_substitution() {
+        let listed_hash = "6d7fe7745ab9c6d8";
+        let unlisted_hash = "0000000000000001";
+        let rtas = larp_shader::emit::sites::SLOT_RTAS;
+        let mem = larp_shader::emit::SLOT_MEMORY;
+
+        // Unlisted or replaced shaders never trigger `walks_listed`.
+        assert!(!stage_walks_listed(unlisted_hash, false, &[], false, false));
+        assert!(!stage_walks_listed(unlisted_hash, false, &[mem], true, true));
+        assert!(!stage_walks_listed(listed_hash, true, &[], false, false));
+        assert!(!stage_walks_listed(listed_hash, true, &[mem], true, true));
+
+        // Normal DXR 1.1 path (`host_no_rt = false`): unchanged behavior.
+        assert!(stage_walks_listed(listed_hash, false, &[], false, false));
+        assert!(!stage_walks_listed(listed_hash, false, &[rtas], false, false));
+
+        // `host_no_rt = true`: clean synthetic miss (no RTAS, no SLOT_MEMORY, no BvhNodes::Resource) clears.
+        assert!(!stage_walks_listed(listed_hash, false, &[], true, false));
+        // Failed substitution retaining `SLOT_MEMORY` or a `BvhNodes::Resource` walk MUST stay true.
+        assert!(stage_walks_listed(listed_hash, false, &[mem], true, false));
+        assert!(stage_walks_listed(listed_hash, false, &[], true, true));
+        assert!(stage_walks_listed(listed_hash, false, &[mem], true, true));
+        // Explicit RTAS binding still clears.
+        assert!(!stage_walks_listed(listed_hash, false, &[rtas, mem], true, true));
     }
 }

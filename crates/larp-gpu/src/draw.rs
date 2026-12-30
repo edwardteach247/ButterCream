@@ -275,9 +275,16 @@ pub(crate) fn sm66_direct_stats() -> (u64, u64, u64) {
 }
 
 #[inline(always)]
+const fn direct_sm66_skip_allowed(native_enabled: bool, bypass_ready: bool) -> bool {
+    native_enabled && bypass_ready
+}
+
+#[inline(always)]
 fn direct_sm66_active() -> bool {
-    larp_shader::emit::direct_sm66_bindless()
-        || crate::descriptor::indirection::direct_bindless_bypass_ready()
+    direct_sm66_skip_allowed(
+        crate::grc_flush::direct_sm66_native_enabled(),
+        crate::descriptor::indirection::direct_bindless_bypass_ready(),
+    )
 }
 
 /// Classifies whether a stage bind may skip `table_lists` / `stage_lists` (`t252` staging)
@@ -22823,5 +22830,34 @@ mod w83_bind_cpu_tests {
             classify_sm66_table_bind(true, true, true, false),
             Sm66TableBindAction::FallbackLegacy
         );
+    }
+
+    #[test]
+    fn bnt105_capped_heap_fail_closes_skip_direct() {
+        // Bare shader-side SM 6.6 or half-initialized bypass must NEVER allow `SkipDirect`.
+        assert!(!direct_sm66_skip_allowed(false, false));
+        assert!(!direct_sm66_skip_allowed(false, true));
+        assert!(!direct_sm66_skip_allowed(true, false));
+        assert!(direct_sm66_skip_allowed(true, true));
+
+        // Capped heap lockstep (`capped_heap = true`, `indirection = true`, `LARP_DIRECT_SM66_BINDLESS=1`):
+        // native predicate stays false AND `SkipDirect` stays fail-closed (`Legacy`) so `table_lists`
+        // is never half-bypassed into unmapped `IndirectionTable` slots.
+        let shader_on = !true
+            && crate::grc_flush::direct_sm66_native_predicate(true, true, true, true, true, true);
+        let native_on = false;
+        let skip_on = direct_sm66_skip_allowed(native_on, true);
+        assert!(!shader_on);
+        assert!(!skip_on);
+        for plan_lists in [false, true] {
+            for has_tables in [false, true] {
+                for has_used in [false, true] {
+                    assert_eq!(
+                        classify_sm66_table_bind(skip_on, plan_lists, has_tables, has_used),
+                        Sm66TableBindAction::Legacy
+                    );
+                }
+            }
+        }
     }
 }

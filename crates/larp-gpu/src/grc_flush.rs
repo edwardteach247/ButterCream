@@ -90,38 +90,6 @@ pub const fn direct_sm66_native_predicate(
         && sm66_capable
 }
 
-/// Pure eligibility predicate for shader-side SM 6.6 `RootType::Table` direct
-/// bindless (`larp_shader::emit::set_direct_sm66_bindless`), decoupled from
-/// un-indirected `grcContext::Flush` native bypass on capped heaps (`NS3-3.3`,
-/// `BNT-061`).
-///
-/// Requires `indirection_enabled == capped_heap`:
-/// - Capped heaps (`0 < title_end < VIRTUAL_VIEWS_MAX`, e.g. RTX 3080 Ti `770,622`):
-///   `IndirectionTable` stays ON so `lower.rs` translates both `RootType::Table`
-///   and `RootType::ResourceHeap` virtual slots -> physical slots (0 `t252`,
-///   0 half-bypass, 0 slot truncation).
-/// - Uncapped heaps: `IndirectionTable` must be OFF (`phys == virt` 1:1 heap).
-#[inline(always)]
-pub const fn direct_sm66_shader_predicate(
-    flush_mode_native: bool,
-    manifest_direct_sm66_env: bool,
-    user_data_dense_env: bool,
-    shader_direct_sm66: bool,
-    indirection_enabled: bool,
-    capped_heap: bool,
-    sm66_capable: bool,
-) -> bool {
-    if !(flush_mode_native
-        && manifest_direct_sm66_env
-        && user_data_dense_env
-        && shader_direct_sm66
-        && sm66_capable)
-    {
-        return false;
-    }
-    indirection_enabled == capped_heap
-}
-
 /// Evaluates the cached gate byte without latching `NATIVE_GATE_OFF` while
 /// hardware SM 6.6 capability is still unknown (`None`) and static flags are armed.
 #[cfg(test)]
@@ -3245,15 +3213,15 @@ mod tests {
                                 indirection,
                                 sm66,
                             );
-                        let shader_ok = direct_sm66_shader_predicate(
-                            flush_native,
-                            true,
-                            true,
-                            true,
-                            indirection,
-                            capped_heap,
-                            sm66,
-                        );
+                        let shader_ok = !capped_heap
+                            && direct_sm66_native_predicate(
+                                flush_native,
+                                true,
+                                true,
+                                true,
+                                indirection,
+                                sm66,
+                            );
                         let gate = eval_direct_sm66_native_gate_for_heap(
                             flush_native,
                             true,
@@ -3266,11 +3234,11 @@ mod tests {
                         if !sm66 || verify_mode {
                             assert!(!native_ok && !shader_ok && gate == NATIVE_GATE_OFF);
                         } else if capped_heap {
-                            // Capped heap (e.g. RTX 3080 Ti `770,622 < 1,245,184`):
-                            // native un-indirected flush MUST stay OFF; shader-side
-                            // `RootType::Table` bypass is allowed IFF `indirection == true`.
-                            assert!(!native_ok && gate == NATIVE_GATE_OFF);
-                            assert_eq!(shader_ok, indirection);
+                            // Capped heap (`BNT-105`, e.g. `1,000,000 < 1,245,184`):
+                            // ALL-OR-NOTHING lockstep — both native flush AND shader SM 6.6
+                            // bindless MUST stay fail-closed OFF so `table_lists` is never
+                            // half-bypassed into unmapped `title_null` slots.
+                            assert!(!native_ok && !shader_ok && gate == NATIVE_GATE_OFF);
                         } else {
                             // Uncapped wide heap: both paths require `indirection == false`.
                             assert_eq!(native_ok, !indirection);

@@ -512,6 +512,10 @@ pub(crate) struct Translated {
     /// Optional DXIL store provenance when `LARP_STORE_PROVENANCE=1` (`57-larp-more-better`).
     #[allow(dead_code)]
     pub(crate) store_provenance: Option<larp_shader::StoreProvenance>,
+    /// Whether the console input contains any descriptor-backed `BvhNodes::Resource`
+    /// `image_bvh*` site (checked only under `sites::host_no_rt()` for listed programs
+    /// lacking both `SLOT_MEMORY` and `SLOT_RTAS`, so `walks_listed` stays fail-safe).
+    pub(crate) has_bvh_resource: bool,
     /// Cached binding plan, computed once on demand when a host pipeline is actually kept.
     plan: OnceLock<Arc<host::Plan>>,
 }
@@ -684,6 +688,7 @@ impl Shader {
             dxil_evicted: std::sync::atomic::AtomicBool::new(false),
             last_used_s: std::sync::atomic::AtomicU32::new(crate::memman::now_s()),
             store_provenance: None,
+            has_bvh_resource: t.has_bvh_resource,
             plan: OnceLock::new(),
         }));
         Some(Arc::new(Shader {
@@ -729,6 +734,8 @@ impl Shader {
                 let with_lists = larp_shader::emit::direct_views() && has_replacement;
                 let console_layout = larp_shader::emit::moves_user_data() && has_replacement;
                 let parsed = parse_native_programs(&container);
+                let done_listed = u64::from_str_radix(&self.hash, 16)
+                    .is_ok_and(larp_shader::emit::sites::listed);
                 let mut done = match &parsed {
                     Ok(programs) => translate_with_programs(
                         &container,
@@ -738,6 +745,7 @@ impl Shader {
                         with_lists,
                         console_layout,
                         false,
+                        Some(done_listed),
                     )
                     .map(|(t, path)| {
                         dxil_cache_path = path;
@@ -927,6 +935,7 @@ impl Shader {
                                 dxil_evicted: std::sync::atomic::AtomicBool::new(false),
                                 last_used_s: std::sync::atomic::AtomicU32::new(crate::memman::now_s()),
                                 store_provenance: None,
+                                has_bvh_resource: base.has_bvh_resource,
                                 plan: OnceLock::new(),
                             };
                             t.seal_dxil(None);
@@ -1063,6 +1072,7 @@ impl Shader {
                             dxil_evicted: std::sync::atomic::AtomicBool::new(false),
                             last_used_s: std::sync::atomic::AtomicU32::new(crate::memman::now_s()),
                             store_provenance: None,
+                            has_bvh_resource: false,
                             plan: OnceLock::new(),
                         };
                         t.seal_dxil(cache_path);
@@ -1135,6 +1145,7 @@ impl Shader {
                         dxil_evicted: std::sync::atomic::AtomicBool::new(false),
                         last_used_s: std::sync::atomic::AtomicU32::new(crate::memman::now_s()),
                         store_provenance: None,
+                        has_bvh_resource: base.has_bvh_resource,
                         plan: OnceLock::new(),
                     };
                     t.seal_dxil(None);
@@ -1362,6 +1373,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         dxil_evicted: std::sync::atomic::AtomicBool::new(false),
         last_used_s: std::sync::atomic::AtomicU32::new(crate::memman::now_s()),
         store_provenance: None,
+        has_bvh_resource: false,
         plan: OnceLock::new(),
     }));
     Some(Arc::new(Shader {
@@ -1418,7 +1430,8 @@ fn untranslated_from_programs(
         .iter()
         .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
-    Some(native_half(host, programs, None))
+    let listed = u64::from_str_radix(hash, 16).is_ok_and(larp_shader::emit::sites::listed);
+    Some(native_half(host, programs, None, Some(listed)))
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
@@ -1431,7 +1444,7 @@ fn translate(
     unpacked: bool,
 ) -> Result<(Translated, Option<std::path::PathBuf>), String> {
     let programs = parse_native_programs(container)?;
-    translate_with_programs(container, &programs, quad_masked, force_space0, with_lists, false, unpacked)
+    translate_with_programs(container, &programs, quad_masked, force_space0, with_lists, false, unpacked, None)
 }
 
 fn translate_with_programs(
@@ -1442,6 +1455,7 @@ fn translate_with_programs(
     with_lists: bool,
     console_layout: bool,
     unpacked: bool,
+    listed_hint: Option<bool>,
 ) -> Result<(Translated, Option<std::path::PathBuf>), String> {
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -1465,7 +1479,7 @@ fn translate_with_programs(
         };
         (h, p, None)
     };
-    Ok((native_half(host, programs.to_vec(), store_provenance.flatten()), path))
+    Ok((native_half(host, programs.to_vec(), store_provenance.flatten(), listed_hint), path))
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
@@ -1473,8 +1487,37 @@ fn native_half(
     host: larp_shader::emit::HostShader,
     programs: Vec<larp_shader::NativeProgram>,
     store_provenance: Option<larp_shader::StoreProvenance>,
+    listed_hint: Option<bool>,
 ) -> Translated {
     use larp_shader::HwStage;
+    let has_bvh_resource = match listed_hint {
+        Some(false) => false,
+        _ if !larp_shader::emit::sites::host_no_rt()
+            || host.root_srvs.contains(&larp_shader::emit::SLOT_MEMORY)
+            || host
+                .root_srvs
+                .iter()
+                .any(|&s| larp_shader::emit::sites::is_rtas_slot(s)) =>
+        {
+            false
+        }
+        None => true,
+        Some(true) => programs.iter().any(|native| {
+            matches!(
+                native.stage,
+                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
+            ) && larp_shader::spill::build(native)
+                .ok()
+                .and_then(|spilled| {
+                    larp_shader::resource::track(&spilled, &native.layout, native.stage, None).ok()
+                })
+                .map_or(true, |res| {
+                    res.bvh
+                        .iter()
+                        .any(|&(_, kind)| matches!(kind, larp_shader::resource::BvhNodes::Resource))
+                })
+        }),
+    };
     let (stores, stores_by_address, stores_images) = classify_stores(&programs);
     let threads = programs.iter().find_map(|p| match p.io {
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
@@ -1513,6 +1556,7 @@ fn native_half(
         dxil_evicted: std::sync::atomic::AtomicBool::new(false),
         last_used_s: std::sync::atomic::AtomicU32::new(crate::memman::now_s()),
         store_provenance,
+        has_bvh_resource,
         plan: OnceLock::new(),
     }
 }
@@ -3090,6 +3134,7 @@ mod stream_tests {
             dxil_evicted: AtomicBool::new(false),
             last_used_s: AtomicU32::new(100),
             store_provenance: None,
+            has_bvh_resource: false,
             plan: OnceLock::new(),
         };
         let shader = Arc::new(super::Shader {

@@ -28,6 +28,8 @@ pub(super) struct Snapshot {
     pub(super) low_label: Option<&'static str>,
     /// Frame generation: frames shown for each of the title's (0: off), and whether it is AMD's.
     pub(super) generation: (u32, bool),
+    /// Honest FG status pill when FG is requested but not actively generating (`generation.0 <= 1`).
+    pub(super) fg_pill: Option<(String, [u8; 3])>,
     /// The frames a second the screen shows (generated ones included).
     pub(super) screen_fps: f64,
     /// Whether any frame counts yet for 1% / 0.1% lows.

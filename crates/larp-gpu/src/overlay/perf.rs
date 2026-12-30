@@ -55,6 +55,7 @@ pub(crate) enum FgSource {
     Xe { shown: u32, on: bool },
     Skodar { shown: u32, asked: u32 },
     Host(crate::dlssfg::Generator, u32),
+    Waiting { asked: u32, name: &'static str },
     Off,
 }
 
@@ -72,6 +73,7 @@ pub(crate) fn fg_status_from(source: FgSource) -> FgStatus {
         FgSource::Skodar { shown, .. } if shown > 1 => active(shown, crate::dlssfg::Generator::Skodar.name()),
         FgSource::Skodar { asked, .. } if asked > 0 => paused(asked, crate::dlssfg::Generator::Skodar.name()),
         FgSource::Host(g, each) if each > 0 => active(each.saturating_add(1), g.name()),
+        FgSource::Waiting { asked, name } if asked > 0 => paused(asked, name),
         _ => FgStatus { health: FgHealth::Off, factor: 1, name: "" },
     }
 }
@@ -96,10 +98,52 @@ pub fn fg_status() -> FgStatus {
                 asked: crate::dlssfg::asked_count(),
             },
             Some(g) => FgSource::Host(g, crate::dlssfg::generated_each()),
-            None => FgSource::Off,
+            None => {
+                let asked = crate::dlssfg::asked_count();
+                if asked > 0 {
+                    FgSource::Waiting {
+                        asked,
+                        name: crate::dlssfg::requested_name(),
+                    }
+                } else {
+                    FgSource::Off
+                }
+            }
         }
     };
     fg_status_from(source)
+}
+
+/// Honest compact FG status pill for sleek/hero F9 overlays when FG is requested
+/// but not actively generating (`generation().0 <= 1`), styled with ButterCream tokens.
+pub(super) fn fg_pill_for(
+    fg: FgStatus,
+    upscaler_on: bool,
+    pal: &super::OverlayPalette,
+) -> Option<(String, [u8; 3])> {
+    match fg.health {
+        FgHealth::Off | FgHealth::Active => None,
+        FgHealth::Paused if !upscaler_on => Some(("FG off (upscaler off)".to_owned(), pal.warn)),
+        FgHealth::Paused => Some((format!("FG {}x (waiting)", fg.factor.max(2)), pal.warn)),
+        FgHealth::Fallback => Some(("FG fallback".to_owned(), pal.danger)),
+    }
+}
+
+/// Detailed FG status label for Full F9, classic F9 (`COLUMNS = 30`), and screenshot telemetry.
+pub(crate) fn fg_detail_for(
+    fg: FgStatus,
+    upscaler_on: bool,
+    pal: &super::OverlayPalette,
+) -> Option<(String, [u8; 3])> {
+    match fg.health {
+        FgHealth::Off => None,
+        FgHealth::Active => Some((format!("{} {}x", fg.name, fg.factor.max(2)), pal.ok)),
+        FgHealth::Paused if !upscaler_on => {
+            Some((format!("{} {}x (no upscaler)", fg.name, fg.factor.max(2)), pal.warn))
+        }
+        FgHealth::Paused => Some((format!("{} {}x (waiting)", fg.name, fg.factor.max(2)), pal.warn)),
+        FgHealth::Fallback => Some((format!("{} fallback", fg.name), pal.danger)),
+    }
 }
 
 /// Compact DLSS 5 NR F9 badge mapped strictly to Whipped ButterCream status colors.
@@ -1228,14 +1272,10 @@ mod sampler {
     }
 
     /// Frame-generation health row styled strictly with ButterCream semantic status tokens.
-    fn fg_row(fg: super::FgStatus) -> Option<Row> {
-        let (text, tone) = match fg.health {
-            super::FgHealth::Off => return None,
-            super::FgHealth::Active => (format!("{} {}x", fg.name, fg.factor.max(2)), Tone::Rgb(super::super::ok_rgb())),
-            super::FgHealth::Paused => (format!("{} paused", fg.name), Tone::Rgb(super::super::warn_rgb())),
-            super::FgHealth::Fallback => (format!("{} fallback", fg.name), Tone::Rgb(super::super::danger_rgb())),
-        };
-        Some(line("FG", text, tone))
+    fn fg_row(fg: super::FgStatus, upscaler_on: bool) -> Option<Row> {
+        let pal = super::super::palette();
+        let (text, rgb) = super::fg_detail_for(fg, upscaler_on, &pal)?;
+        Some(line("FG", text, Tone::Rgb(rgb)))
     }
 
     /// Frame-pacing jitter row styled strictly with ButterCream semantic status tokens.
@@ -1670,7 +1710,7 @@ mod sampler {
             if let Some(cpu) = self.cpu_ms.or_else(super::cpu_frame_ms) {
                 rows.push(line("CPU frame", format!("{cpu:.1} ms"), Tone::Value));
             }
-            if let Some(fg) = fg_row(super::fg_status()) {
+            if let Some(fg) = fg_row(super::fg_status(), crate::dlss::on()) {
                 rows.push(fg);
             }
             if let Some(nr) = dlssnr_row(super::dlssnr_badge()) {
@@ -2079,18 +2119,52 @@ mod sampler {
                 FgStatus { health: FgHealth::Paused, factor: 2, name: "XeSS" }
             );
             assert_eq!(fg_status_from(FgSource::Off).health, FgHealth::Off);
-            assert!(fg_row(fg_status_from(FgSource::Off)).is_none());
-            let fb = fg_row(fg_status_from(FgSource::Streamline { shown: 1, asked: 1, on: true })).unwrap();
+            assert!(fg_row(fg_status_from(FgSource::Off), true).is_none());
+            let fb = fg_row(fg_status_from(FgSource::Streamline { shown: 1, asked: 1, on: true }), true).unwrap();
             assert_eq!(fb.spans[1].text, "DLSS fallback");
             assert!(fb.spans[1].column + fb.spans[1].text.len() as u16 <= COLUMNS);
+
+            // `BNT-113`: requested FG with upscaler=off or waiting (not running yet) MUST NOT vanish.
+            let pal = super::super::super::palette();
+            let waiting = fg_status_from(FgSource::Waiting { asked: 1, name: "DLSS" });
+            assert_eq!(waiting, FgStatus { health: FgHealth::Paused, factor: 2, name: "DLSS" });
+            assert_eq!(
+                super::super::fg_pill_for(waiting, false, &pal),
+                Some(("FG off (upscaler off)".to_owned(), pal.warn))
+            );
+            assert_eq!(
+                super::super::fg_pill_for(waiting, true, &pal),
+                Some(("FG 2x (waiting)".to_owned(), pal.warn))
+            );
+            assert_eq!(
+                super::super::fg_pill_for(
+                    fg_status_from(FgSource::Streamline { shown: 1, asked: 1, on: true }),
+                    true,
+                    &pal,
+                ),
+                Some(("FG fallback".to_owned(), pal.danger))
+            );
+            assert_eq!(
+                super::super::fg_pill_for(fg_status_from(FgSource::Streamline { shown: 2, asked: 1, on: true }), true, &pal),
+                None
+            );
+            let no_upsc_row = fg_row(waiting, false).unwrap();
+            assert_eq!(no_upsc_row.spans[1].text, "DLSS 2x (no upscaler)");
+            assert!(no_upsc_row.spans[1].column + no_upsc_row.spans[1].text.len() as u16 <= COLUMNS);
+            let skodar_no_upsc = fg_row(fg_status_from(FgSource::Waiting { asked: 3, name: "Skodar" }), false).unwrap();
+            assert_eq!(skodar_no_upsc.spans[1].text, "Skodar 4x (no upscaler)");
+            assert!(skodar_no_upsc.spans[1].column + skodar_no_upsc.spans[1].text.len() as u16 <= COLUMNS);
+            let sl_paused_no_upsc = fg_status_from(FgSource::Streamline { shown: 1, asked: 1, on: false });
+            assert_eq!(
+                super::super::fg_pill_for(sl_paused_no_upsc, false, &pal),
+                Some(("FG off (upscaler off)".to_owned(), pal.warn))
+            );
 
             assert_eq!(jitter_ms([16.0, 16.0, 16.0]), 0.0);
             assert!((jitter_ms([10.0, 14.0, 10.0, f32::NAN, -1.0]) - 4.0).abs() < 1e-5);
             let p_row = pacing_row(1.4);
             assert_eq!(p_row.spans[1].text, "1.4 ms jtr");
             assert_eq!(p_row.spans[1].column + p_row.spans[1].text.len() as u16, COLUMNS);
-
-            let pal = super::super::super::palette();
             assert_eq!(
                 super::super::dlssnr_badge_for(crate::dlssnr::StatusKind::Active, &pal),
                 Some(("DLSS5", pal.ok))

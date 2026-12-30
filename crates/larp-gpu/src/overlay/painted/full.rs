@@ -379,6 +379,9 @@ pub(super) fn paint(s: &Snapshot, output_w: u32, output_h: u32) -> Canvas {
         let fg_str = format!("{:.0}", s.screen_fps);
         out.text(fx, hero_y + 5.0 * k, 8.2 * k, 400, O_LABEL, 0.95, Align::Left, "FG");
         out.text(fx, hero_y + 13.5 * k, 11.0 * k, 600, pal.accent, 1.0, Align::Left, &fg_str);
+    } else if let Some((txt, col)) = &s.fg_pill {
+        out.text(fx, hero_y + 5.0 * k, 8.0 * k, 600, *col, 0.95, Align::Left, txt);
+        out.text(fx, hero_y + 13.5 * k, 9.5 * k, 400, O_LABEL, 0.95, Align::Left, "FPS");
     } else {
         out.text(fx, hero_y + 13.5 * k, 9.5 * k, 400, O_LABEL, 0.95, Align::Left, "FPS");
     }

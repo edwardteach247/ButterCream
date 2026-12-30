@@ -155,14 +155,12 @@ fn capture_debug_snapshot(fallback_size: [u32; 2]) -> DebugSnapshot {
         None => (None, None),
     };
     let fg_status = crate::overlay::perf::fg_status();
-    let fg = match fg_status.health {
-        crate::overlay::perf::FgHealth::Off => None,
-        crate::overlay::perf::FgHealth::Active => {
-            Some(format!("{} {}x", fg_status.name, fg_status.factor.max(2)))
-        }
-        crate::overlay::perf::FgHealth::Paused => Some(format!("{} paused", fg_status.name)),
-        crate::overlay::perf::FgHealth::Fallback => Some(format!("{} fallback", fg_status.name)),
-    };
+    let fg = crate::overlay::perf::fg_detail_for(
+        fg_status,
+        crate::dlss::on(),
+        &crate::overlay::palette(),
+    )
+    .map(|(txt, _)| txt);
     let [_made, _loaded, making, waiting] = crate::pipeline::host_counts();
     let compiling = (waiting > 0).then(|| (making, waiting.saturating_sub(making)));
     DebugSnapshot {

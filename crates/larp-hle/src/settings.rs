@@ -1490,6 +1490,8 @@ pub fn load(default_path: PathBuf) {
     }
     let heat_haze_running = heat_haze_env.unwrap_or_else(|| heat_haze_wanted.unwrap_or(true));
     larp_gpu::ask_heat_haze(heat_haze_running);
+    let mut fg_requested = 0u32;
+    let mut upscaler_choice: Option<u32> = None;
     for (o, direct_env) in opts.iter_mut().zip(from_direct_env.into_iter()) {
         // When two-way Launcher <-> F10 sync is active (`LARP_LAUNCHER_SYNC=1`),
         // launcher-passed env vars seed the option cleanly without locking it read-only in F10.
@@ -1526,8 +1528,20 @@ pub fn load(default_path: PathBuf) {
         }
         o.running = o.wanted;
         if o.def.target != Target::Language || o.written().is_some() {
-            ours(o.def.target, o.written());
+            let written = o.written();
+            match o.def.target {
+                Target::FrameGeneration => fg_requested = written.unwrap_or(0.0) as u32,
+                Target::Upscaler => upscaler_choice = written.map(|v| v as u32),
+                _ => {}
+            }
+            ours(o.def.target, written);
         }
+    }
+    if fg_requested > 0 && upscaler_choice == Some(larp_gpu::dlss::OWN) {
+        tracing::warn!(
+            frame_generation = format!("{}x", fg_requested + 1),
+            "settings: frame generation is set while upscaler=off; DLSS/FSR/MVFG frame generation requires an active upscaler (depth + motion-vector inputs) and will remain paused until an upscaler is enabled"
+        );
     }
     // `W23D-5(d)` made the 16x16 (`4,608 B`) reflection cache unconditional on every host,
     // so toggling `host_ultra_gi_reflections` here would only churn `created-rules.idx`

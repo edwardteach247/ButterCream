@@ -266,14 +266,8 @@ fn build_full_details(
     let (copied_mb, prep_ms) = super::perf::meter_extras();
     let gpu_stats = crate::gpustats::snapshot();
     let fg = super::perf::fg_status();
-    let fg_label = match fg.health {
-        super::perf::FgHealth::Off => None,
-        super::perf::FgHealth::Active => {
-            Some((format!("{} {}x", fg.name, fg.factor.max(2)), pal.ok))
-        }
-        super::perf::FgHealth::Paused => Some((format!("{} paused", fg.name), pal.warn)),
-        super::perf::FgHealth::Fallback => Some((format!("{} fallback", fg.name), pal.danger)),
-    };
+    let upscaler_on = crate::dlss::on();
+    let fg_label = super::perf::fg_detail_for(fg, upscaler_on, &pal);
     let latency = super::perf::latency_text(&pal);
     let shown = super::perf::shown_text(&pal);
     let mut top_threads = Vec::new();
@@ -462,6 +456,15 @@ impl Recorder {
         self.counts = (presents, now, 0);
         let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
         let (times, _, amd, streamline) = super::perf::generation();
+        let fg_pill = (times <= 1)
+            .then(|| {
+                super::perf::fg_pill_for(
+                    super::perf::fg_status(),
+                    crate::dlss::on(),
+                    &super::palette(),
+                )
+            })
+            .flatten();
         let (gpu_edge_c, gpu_hotspot_c) = super::perf::gpu_temps();
         let mut cpu_util_pct = self.cpu_meter.sample(at);
         let gpu_util_pct = gpu_util_pct();
@@ -494,6 +497,7 @@ impl Recorder {
             jitter_ms,
             low_label,
             generation: (times, amd),
+            fg_pill,
             screen_fps: if times > 1 && streamline {
                 title * f64::from(times)
             } else if times > 1 {
@@ -746,6 +750,7 @@ mod tests {
             jitter_ms: 1.4,
             low_label: None,
             generation: (2, false),
+            fg_pill: None,
             screen_fps: 128.0,
             counted: true,
             frame_times: sample_frame_times(),
@@ -906,5 +911,33 @@ mod tests {
         let s_adv = sample_snapshot(PanelKind::Full, 1920, 1080, 95.0, 42.0);
         save_day_night("modern-full-advanced-1080p.ppm", full::paint(&s_adv, 1920, 1080));
         let _ = super::super::panels::set("panel_advanced_info", "0");
+    }
+
+    #[test]
+    fn bnt113_fg_pill_renders_when_fg_requested_without_generated_frames() {
+        let pal = super::super::palette();
+        let mut off = sample_snapshot(PanelKind::Small, 1920, 1080, 65.0, 42.0);
+        off.generation = (1, false);
+        off.fg_pill = None;
+        let mut no_upsc = off.clone();
+        no_upsc.fg_pill = Some(("FG off (upscaler off)".to_owned(), pal.warn));
+        let c_off = small::paint(&off, 1080);
+        let c_pill = small::paint(&no_upsc, 1080);
+        assert!(c_pill.w > c_off.w, "small F9 card must widen to show honest FG status pill");
+
+        let mut full_off = sample_snapshot(PanelKind::Full, 1920, 1080, 65.0, 42.0);
+        full_off.generation = (1, false);
+        full_off.fg_pill = None;
+        if let Some(fd) = &mut full_off.full {
+            fd.fg_label = None;
+        }
+        let mut full_pill = full_off.clone();
+        full_pill.fg_pill = Some(("FG off (upscaler off)".to_owned(), pal.warn));
+        if let Some(fd) = &mut full_pill.full {
+            fd.fg_label = Some(("DLSS 2x (no upscaler)".to_owned(), pal.warn));
+        }
+        let f_off = full::paint(&full_off, 1920, 1080);
+        let f_pill = full::paint(&full_pill, 1920, 1080);
+        assert_ne!(f_off.px, f_pill.px, "full F9 card must display honest FG status instead of hiding it");
     }
 }

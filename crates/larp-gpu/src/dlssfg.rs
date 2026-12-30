@@ -6448,6 +6448,11 @@ pub fn asked_count() -> u32 {
     asked()
 }
 
+/// Display name of the currently selected/auto-resolved frame generator (even when paused/off).
+pub fn requested_name() -> &'static str {
+    chosen().name()
+}
+
 /// True when any frame generation path (`DLSS-FG`, `Streamline`, `XeSS-FG`,
 /// `FSR-FG`, `MVFG`, `Ditto`, `Skodar`) is active or requested.
 #[inline]

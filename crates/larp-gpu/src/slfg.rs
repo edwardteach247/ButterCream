@@ -2816,6 +2816,9 @@ pub(crate) fn status() -> Option<String> {
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     Some(match state.as_ref() {
         Some(s) if s.on => format!("DLSS-G through Streamline: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
+        _ if !crate::dlss::on() => {
+            "DLSS-G through Streamline: off (upscaler is off; enable DLSS, FSR, or XeSS upscaling).".to_owned()
+        }
         _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).".to_owned(),
     })
 }
