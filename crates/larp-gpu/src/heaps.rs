@@ -1377,6 +1377,35 @@ const fn upload_recycle_limit_for(
     }
 }
 
+/// Recycle-only `Kind::CardGeometry` (`<= 4 MiB`) spare floor (`BNT-102` idiom):
+/// retains at most `1` already-allocated `4 MiB` geometry chunk heap during
+/// non-OOM focused pressure dips while `!Critical` and `>= 512 MiB` commit/RAM
+/// remain, eliminating back-to-back `25..84 ms` `CreateHeap(0x400000)` stalls
+/// (`Laptop-970M` `180404`: `16/16` `create_heap_src`, `674 ms`). Drops strictly
+/// to `0` on `is_oom`, `!focused`, `> 4 MiB` heaps, `CommitPressure::Critical`,
+/// unknown probes, or `< 512 MiB` commit/RAM. Never enables speculative prewarm.
+#[inline]
+const fn geom_recycle_limit_for(
+    hs: u64,
+    is_oom: bool,
+    focused: bool,
+    commit: crate::commit_pressure::CommitPressure,
+    commit_headroom: Option<u64>,
+    avail_ram: Option<u64>,
+) -> usize {
+    if hs > FIXED_TILE_HEAP
+        || is_oom
+        || !focused
+        || matches!(commit, crate::commit_pressure::CommitPressure::Critical)
+    {
+        return 0;
+    }
+    match (commit_headroom, avail_ram) {
+        (Some(c), Some(r)) if c >= UPLOAD_HARD_COMMIT_FLOOR && r >= UPLOAD_HARD_RAM_FLOOR => 1,
+        _ => 0,
+    }
+}
+
 #[inline]
 const fn effective_pc_limit_for_kind(
     kind: usize,
@@ -2559,14 +2588,26 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 92),
             kind == Kind::CardTransient as usize && card_transient_has_headroom(hs),
         );
-        let (raw_pc_limit, upload_recycle_limit) = if is_card_idx(kind) {
-            (1, 1)
+        let (raw_pc_limit, upload_recycle_limit, geom_keep) = if is_card_idx(kind) {
+            let gk = if kind == Kind::CardGeometry as usize && hs <= FIXED_TILE_HEAP && focused {
+                geom_recycle_limit_for(
+                    hs,
+                    false,
+                    focused,
+                    crate::commit_pressure::current(),
+                    pc_commit_headroom(),
+                    crate::host::available_physical_ram(),
+                )
+            } else {
+                0
+            };
+            (1, 1, gk)
         } else {
             let commit = crate::commit_pressure::current();
             let headroom = pc_commit_headroom();
             let avail_ram = crate::host::available_physical_ram();
             let raw = pc_spare_limit_for(commit, headroom, avail_ram);
-            (raw, upload_recycle_limit_for(false, focused, raw, headroom, avail_ram))
+            (raw, upload_recycle_limit_for(false, focused, raw, headroom, avail_ram), 0)
         };
         let pc_limit = if is_card_idx(kind) {
             1
@@ -2601,7 +2642,8 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             tier.tight_vram || tight,
             focused,
             !settling && recycle_budget_ok,
-        );
+        )
+        .max(geom_keep);
         let fine_reclaim_now = if kind == Kind::CardTexTilesFine as usize && now_empty && pool.creation.is_ready() {
             let count = pool.heaps.iter().filter(|h| h.is_some()).count() as u64;
             let total = count * hs;
@@ -2687,6 +2729,11 @@ pub(crate) fn trim_idle(now: u64) {
         );
         let pc_pressure = !is_card_idx(kind) && (pc_limit == 0 || (card_over_target && matches!(kind, 2 | 3)));
         let tight = tight_card_vram(kind);
+        let geom_keep = if kind == Kind::CardGeometry as usize {
+            geom_recycle_limit_for(hs, false, focused, commit, commit_headroom, avail_ram)
+        } else {
+            0
+        };
         let burst_cap = burst_recycle_cap_for(
             kind,
             hs,
@@ -2694,7 +2741,8 @@ pub(crate) fn trim_idle(now: u64) {
             tier.tight_vram || tight,
             focused,
             !urgent_trim && !settling && recycle_budget_ok,
-        );
+        )
+        .max(geom_keep);
         let calm = !card_pressure && !tight && calm_card_vram(kind);
         let idle_class = if calm {
             IdleClass::CalmCard
@@ -3210,20 +3258,34 @@ pub(crate) fn drain_empty_heaps_now(include_pc: bool, is_oom: bool) -> u64 {
     let tier = heap_tier();
     let focused = HEAPS_FOCUSED.load(Ordering::Relaxed);
     let (_, recycle_budget_ok) = recycle_budget_allows_now(now_ms, is_oom, focused);
-    let upload_keep = if include_pc && !is_oom && focused {
+    let (upload_keep, geom_keep_base) = if !is_oom && focused {
         let commit = crate::commit_pressure::current();
         let headroom = pc_commit_headroom();
         let avail_ram = crate::host::available_physical_ram();
-        let pc_limit = pc_spare_limit_for(commit, headroom, avail_ram);
-        upload_recycle_limit_for(false, true, pc_limit, headroom, avail_ram)
+        let up = if include_pc {
+            let pc_limit = pc_spare_limit_for(commit, headroom, avail_ram);
+            upload_recycle_limit_for(false, true, pc_limit, headroom, avail_ram)
+        } else {
+            0
+        };
+        let gk = geom_recycle_limit_for(
+            heap_size_idx(Kind::CardGeometry as usize),
+            false,
+            true,
+            commit,
+            headroom,
+            avail_ram,
+        );
+        (up, gk)
     } else {
-        0
+        (0, 0)
     };
     for kind in 0..KINDS {
         if !include_pc && !is_card_idx(kind) {
             continue;
         }
         let hs = heap_size_idx(kind);
+        let geom_keep = if kind == Kind::CardGeometry as usize { geom_keep_base } else { 0 };
         let keep = drain_empty_keep_for(
             kind,
             hs,
@@ -3233,7 +3295,8 @@ pub(crate) fn drain_empty_heaps_now(include_pc: bool, is_oom: bool) -> u64 {
             focused,
             recycle_budget_ok,
             upload_keep,
-        );
+        )
+        .max(geom_keep);
         let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
         let p = &mut *guard;
         if p.empty_count <= keep {
@@ -3282,11 +3345,24 @@ pub(crate) fn trim_empty_over_budget() -> (usize, u64) {
     let tier = heap_tier();
     let focused = HEAPS_FOCUSED.load(Ordering::Relaxed);
     let (_, recycle_budget_ok) = recycle_budget_allows_now(now_ms, false, focused);
+    let geom_keep_base = if focused && heap_size_idx(Kind::CardGeometry as usize) <= FIXED_TILE_HEAP {
+        geom_recycle_limit_for(
+            heap_size_idx(Kind::CardGeometry as usize),
+            false,
+            true,
+            crate::commit_pressure::current(),
+            pc_commit_headroom(),
+            crate::host::available_physical_ram(),
+        )
+    } else {
+        0
+    };
     for kind in 0..KINDS {
         if !is_card_idx(kind) {
             continue;
         }
         let hs = heap_size_idx(kind);
+        let geom_keep = if kind == Kind::CardGeometry as usize { geom_keep_base } else { 0 };
         let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
         let p = &mut *guard;
         let keep = trim_empty_over_budget_keep_for(
@@ -3297,7 +3373,8 @@ pub(crate) fn trim_empty_over_budget() -> (usize, u64) {
             focused,
             recycle_budget_ok,
             p.creation.is_ready(),
-        );
+        )
+        .max(geom_keep);
         if p.empty_count <= keep {
             continue;
         }
@@ -4792,6 +4869,25 @@ mod tests {
         assert_eq!(effective_pc_limit_for_kind(Kind::Shared as usize, 0, 1), 0);
         assert!(should_release_immediately(Kind::Upload as usize, 2, 1, true, false));
         assert!(!should_release_immediately(Kind::Upload as usize, 1, 1, true, false));
+
+        // CardGeometry <= 4 MiB keeps 1 recycle-only spare on non-OOM focused pressure
+        // when !Critical and >= 512 MiB commit/RAM remain; >4 MiB, OOM, !focused, Critical,
+        // unknown probes, or <512 MiB all drain strictly to 0.
+        let norm = crate::commit_pressure::CommitPressure::Normal;
+        let crit = crate::commit_pressure::CommitPressure::Critical;
+        assert_eq!(geom_recycle_limit_for(4 * MIB, false, true, norm, Some(512 * MIB), Some(512 * MIB)), 1);
+        assert_eq!(geom_recycle_limit_for(8 * MIB, false, true, norm, Some(8 * GIB), Some(8 * GIB)), 0);
+        assert_eq!(geom_recycle_limit_for(4 * MIB, true, true, norm, Some(8 * GIB), Some(8 * GIB)), 0);
+        assert_eq!(geom_recycle_limit_for(4 * MIB, false, false, norm, Some(8 * GIB), Some(8 * GIB)), 0);
+        assert_eq!(geom_recycle_limit_for(4 * MIB, false, true, crit, Some(8 * GIB), Some(8 * GIB)), 0);
+        assert_eq!(geom_recycle_limit_for(4 * MIB, false, true, norm, Some(512 * MIB - 1), Some(GIB)), 0);
+        assert_eq!(geom_recycle_limit_for(4 * MIB, false, true, norm, Some(GIB), Some(512 * MIB - 1)), 0);
+        assert_eq!(geom_recycle_limit_for(4 * MIB, false, true, norm, None, Some(GIB)), 0);
+        assert_eq!(geom_recycle_limit_for(4 * MIB, false, true, norm, Some(GIB), None), 0);
+        assert!(!release_now_with_burst(Kind::CardGeometry as usize, 1, 0, 1, true, false));
+        assert!(release_now_with_burst(Kind::CardGeometry as usize, 2, 0, 1, true, false));
+        assert!(!trim_idle_slot_pressure(true, 1, 1));
+        assert!(trim_idle_slot_pressure(true, 2, 1));
 
         // (c) <= 4.5 GiB Maxwell (ultra_low_vram = true) and > 8.5 GiB (tight_vram = false)
         // stay strictly untouched (keep == 0 even during < 2_000 ms soft grace).
