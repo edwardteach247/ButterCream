@@ -1299,6 +1299,11 @@ fn warm_threshold(kind: Kind) -> u64 {
 /// retire off-lock immediately.
 const PC_CRITICAL_COMMIT_FLOOR: u64 = 2_560 << 20;
 const PC_CRITICAL_RAM_FLOOR: u64 = 1 << 30;
+/// Hard floor below which even the single recycle-only `64 MiB` `Upload` spare
+/// (`0 MiB` VRAM) drains to `0` (`BNT-102`). Speculative prewarming stays
+/// strictly gated by `pc_spare_limit() > 0`.
+const UPLOAD_HARD_COMMIT_FLOOR: u64 = 512 << 20;
+const UPLOAD_HARD_RAM_FLOOR: u64 = 512 << 20;
 static LOW_RAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Shared low-RAM flag updated by `crate::ram::tick` (`01-vodka f1a64c91`).
@@ -1345,6 +1350,44 @@ fn pc_spare_limit() -> usize {
     let headroom = pc_commit_headroom();
     let avail_ram = crate::host::available_physical_ram();
     pc_spare_limit_for(commit, headroom, avail_ram)
+}
+
+/// Recycle-only `Kind::Upload` spare floor (`BNT-102`): keeps at most `1`
+/// already-allocated `64 MiB` `Upload` heap (`0 MiB` VRAM) during non-OOM
+/// focused pressure dips while `>= 512 MiB` commit headroom and RAM remain,
+/// dropping immediately to `0` on `is_oom`, `!focused`, unknown probes, or
+/// `< 512 MiB` commit/RAM.
+#[inline]
+const fn upload_recycle_limit_for(
+    is_oom: bool,
+    focused: bool,
+    pc_limit: usize,
+    commit_headroom: Option<u64>,
+    avail_ram: Option<u64>,
+) -> usize {
+    if is_oom || !focused {
+        return 0;
+    }
+    if pc_limit > 0 {
+        return pc_limit;
+    }
+    match (commit_headroom, avail_ram) {
+        (Some(c), Some(r)) if c >= UPLOAD_HARD_COMMIT_FLOOR && r >= UPLOAD_HARD_RAM_FLOOR => 1,
+        _ => 0,
+    }
+}
+
+#[inline]
+const fn effective_pc_limit_for_kind(
+    kind: usize,
+    pc_limit: usize,
+    upload_recycle_limit: usize,
+) -> usize {
+    if kind == Kind::Upload as usize {
+        upload_recycle_limit
+    } else {
+        pc_limit
+    }
 }
 
 #[inline]
@@ -1701,8 +1744,10 @@ const fn burst_recycle_cap_for(
     }
 }
 
-/// Pure keep count for [`drain_empty_heaps_now`]: drains to `0` on OOM or PC
-/// pools, and honors [`burst_recycle_cap_for`] during non-OOM soft grace.
+/// Pure keep count for [`drain_empty_heaps_now`]: drains to `0` on OOM or
+/// non-`Upload` PC pools, preserves `upload_keep` (<= 1 recycle-only spare) for
+/// `Kind::Upload` during non-OOM pressure while `>= 512 MiB` commit/RAM remain,
+/// and honors [`burst_recycle_cap_for`] for card pools during soft grace.
 #[inline]
 const fn drain_empty_keep_for(
     kind: usize,
@@ -1712,8 +1757,13 @@ const fn drain_empty_keep_for(
     tight_vram: bool,
     focused: bool,
     recycle_budget_ok: bool,
+    upload_keep: usize,
 ) -> usize {
-    if is_oom || !is_card_idx(kind) {
+    if is_oom {
+        0
+    } else if kind == Kind::Upload as usize {
+        upload_keep
+    } else if !is_card_idx(kind) {
         0
     } else {
         burst_recycle_cap_for(kind, hs, ultra_low_vram, tight_vram, focused, recycle_budget_ok)
@@ -2509,13 +2559,33 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 92),
             kind == Kind::CardTransient as usize && card_transient_has_headroom(hs),
         );
-        let pc_limit = if is_card_idx(kind) { 1 } else { pc_spare_limit() };
-        let pc_pressure = !is_card_idx(kind) && (pc_limit == 0 || (card_over_target && matches!(kind, 2 | 3)));
+        let (raw_pc_limit, upload_recycle_limit) = if is_card_idx(kind) {
+            (1, 1)
+        } else {
+            let commit = crate::commit_pressure::current();
+            let headroom = pc_commit_headroom();
+            let avail_ram = crate::host::available_physical_ram();
+            let raw = pc_spare_limit_for(commit, headroom, avail_ram);
+            (raw, upload_recycle_limit_for(false, focused, raw, headroom, avail_ram))
+        };
+        let pc_limit = if is_card_idx(kind) {
+            1
+        } else {
+            effective_pc_limit_for_kind(kind, raw_pc_limit, upload_recycle_limit)
+        };
+        let pc_pressure = !is_card_idx(kind)
+            && (raw_pc_limit == 0 || (card_over_target && matches!(kind, 2 | 3)));
         let tight = tight_card_vram(kind);
         let calm = !card_pressure && !tight && calm_card_vram(kind);
+        let raw_base = spare_cap_for(kind, card_pressure, tight);
+        let clamped_base = if kind == Kind::Upload as usize && raw_pc_limit == 0 {
+            raw_base.min(1)
+        } else {
+            raw_base
+        };
         let base_cap = effective_pc_spare_cap(
             kind,
-            spare_cap_for(kind, card_pressure, tight),
+            clamped_base,
             pc_limit,
             card_over_target,
         );
@@ -2600,9 +2670,12 @@ pub(crate) fn trim_idle(now: u64) {
     let tier = heap_tier();
     let settling = crate::cardmem::settling();
     let focused = HEAPS_FOCUSED.load(Ordering::Relaxed);
+    let upload_recycle_limit =
+        upload_recycle_limit_for(false, focused, pc_limit, commit_headroom, avail_ram);
     let (below_budget, recycle_budget_ok) = recycle_budget_allows_now(now, false, focused);
     for kind in 0..KINDS {
         let hs = heap_size_idx(kind);
+        let kind_pc_limit = effective_pc_limit_for_kind(kind, pc_limit, upload_recycle_limit);
         let card_pressure = card_pressure_for(
             kind,
             urgent_trim,
@@ -2630,10 +2703,16 @@ pub(crate) fn trim_idle(now: u64) {
         } else {
             IdleClass::Standard
         };
+        let raw_idle_cap = trim_idle_cap_for(kind, card_pressure, tight, calm, upload_calm);
+        let clamped_idle_cap = if kind == Kind::Upload as usize && pc_limit == 0 {
+            raw_idle_cap.min(1)
+        } else {
+            raw_idle_cap
+        };
         let spare_cap = effective_pc_spare_cap(
             kind,
-            trim_idle_cap_for(kind, card_pressure, tight, calm, upload_calm),
-            pc_limit,
+            clamped_idle_cap,
+            kind_pc_limit,
             card_over_target,
         );
         let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
@@ -2777,13 +2856,16 @@ pub(crate) fn note_focus_and_pressure_tick(now_ms: u64, focused: bool, pressure_
     let card_over_target = crate::cardmem::over_target();
     let card_settling = crate::cardmem::settling();
     let commit = crate::commit_pressure::current();
-    let commit_headroom = crate::host::system_commit().map(|(used, limit)| limit.saturating_sub(used));
+    let commit_headroom = pc_commit_headroom();
     let avail_ram = crate::host::available_physical_ram();
     let pc_limit = pc_spare_limit_for(commit, commit_headroom, avail_ram);
+    let upload_recycle_limit =
+        upload_recycle_limit_for(false, focused, pc_limit, commit_headroom, avail_ram);
 
     for kind in 0..KINDS {
         let hs = heap_size_idx(kind);
         let is_card = is_card_idx(kind);
+        let kind_pc_limit = effective_pc_limit_for_kind(kind, pc_limit, upload_recycle_limit);
         let card_pressure = card_pressure_for(
             kind,
             false,
@@ -2797,10 +2879,16 @@ pub(crate) fn note_focus_and_pressure_tick(now_ms: u64, focused: bool, pressure_
         let base_cap = if !focused {
             0
         } else {
+            let raw_base = spare_cap_for(kind, card_pressure, tight);
+            let clamped_base = if kind == Kind::Upload as usize && pc_limit == 0 {
+                raw_base.min(1)
+            } else {
+                raw_base
+            };
             effective_pc_spare_cap(
                 kind,
-                spare_cap_for(kind, card_pressure, tight),
-                pc_limit,
+                clamped_base,
+                kind_pc_limit,
                 card_over_target,
             )
         };
@@ -2942,6 +3030,9 @@ pub(crate) fn offer_idle_pc_spares() {
     let commit_headroom = pc_commit_headroom();
     let avail_ram = crate::host::available_physical_ram();
     let pc_limit = pc_spare_limit_for(commit, commit_headroom, avail_ram);
+    let focused = HEAPS_FOCUSED.load(Ordering::Relaxed);
+    let upload_recycle_limit =
+        upload_recycle_limit_for(false, focused, pc_limit, commit_headroom, avail_ram);
     let upload_calm = calm_upload_for(
         upload_warm_fix_enabled(),
         Kind::Upload as usize,
@@ -2954,12 +3045,13 @@ pub(crate) fn offer_idle_pc_spares() {
         let hs = heap_size_idx(kind);
         let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
         let p = &mut *guard;
-        let (spare_cap, _) = offer_idle_policy_for(kind, pc_limit, upload_calm);
+        let kind_pc_limit = effective_pc_limit_for_kind(kind, pc_limit, upload_recycle_limit);
+        let (spare_cap, _) = offer_idle_policy_for(kind, kind_pc_limit, upload_calm);
         let outcome = offer_idle_pc_with_policy(
             &mut p.heaps,
             p.empty_count,
             kind,
-            pc_limit,
+            kind_pc_limit,
             upload_calm,
             now,
             |h| h.empty(hs),
@@ -2999,23 +3091,33 @@ pub(crate) fn offer_idle_pc_spares() {
 }
 
 /// Under critical commit/RAM pressure (`pc_spare_limit() == 0`), immediately
-/// retires ALL empty `ReadBack` and `Shared` (plus `Upload`) PC spares off-lock
-/// (`54-opex a3646e6`). Returns `(heaps_retired, bytes_retired)`.
+/// retires ALL empty `ReadBack` and `Shared` PC spares off-lock
+/// (`54-opex a3646e6`), and drains `Upload` down to `upload_recycle_limit_for`
+/// (`1` while focused with `>= 512 MiB` commit/RAM, else `0`; `BNT-102`).
+/// Returns `(heaps_retired, bytes_retired)`.
 pub(crate) fn trim_empty_critical_pc() -> (usize, u64) {
-    if pc_spare_limit() > 0 {
+    let commit = crate::commit_pressure::current();
+    let commit_headroom = pc_commit_headroom();
+    let avail_ram = crate::host::available_physical_ram();
+    let pc_limit = pc_spare_limit_for(commit, commit_headroom, avail_ram);
+    if pc_limit > 0 {
         return (0, 0);
     }
+    let focused = HEAPS_FOCUSED.load(Ordering::Relaxed);
+    let upload_keep =
+        upload_recycle_limit_for(false, focused, pc_limit, commit_headroom, avail_ram);
     let mut to_retire: Vec<(usize, ID3D12Heap, u64)> = Vec::new();
     let mut total_bytes = 0u64;
     for kind in [Kind::ReadBack as usize, Kind::Shared as usize, Kind::Upload as usize] {
         let hs = heap_size_idx(kind);
+        let keep = if kind == Kind::Upload as usize { upload_keep } else { 0 };
         let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
         let p = &mut *guard;
-        if p.empty_count == 0 {
+        if p.empty_count <= keep {
             continue;
         }
         for slot in &mut p.heaps {
-            if p.empty_count == 0 {
+            if p.empty_count <= keep {
                 break;
             }
             if slot.as_ref().is_some_and(|h| h.empty(hs))
@@ -3108,6 +3210,15 @@ pub(crate) fn drain_empty_heaps_now(include_pc: bool, is_oom: bool) -> u64 {
     let tier = heap_tier();
     let focused = HEAPS_FOCUSED.load(Ordering::Relaxed);
     let (_, recycle_budget_ok) = recycle_budget_allows_now(now_ms, is_oom, focused);
+    let upload_keep = if include_pc && !is_oom && focused {
+        let commit = crate::commit_pressure::current();
+        let headroom = pc_commit_headroom();
+        let avail_ram = crate::host::available_physical_ram();
+        let pc_limit = pc_spare_limit_for(commit, headroom, avail_ram);
+        upload_recycle_limit_for(false, true, pc_limit, headroom, avail_ram)
+    } else {
+        0
+    };
     for kind in 0..KINDS {
         if !include_pc && !is_card_idx(kind) {
             continue;
@@ -3121,6 +3232,7 @@ pub(crate) fn drain_empty_heaps_now(include_pc: bool, is_oom: bool) -> u64 {
             tier.tight_vram,
             focused,
             recycle_budget_ok,
+            upload_keep,
         );
         let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
         let p = &mut *guard;
@@ -4588,6 +4700,7 @@ mod tests {
     #[test]
     fn over_budget_grace_retains_8gb_recycle_caps_and_drains_on_oom_critical_unfocused_or_expiry() {
         const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
         let since = AtomicU64::new(0);
 
         // (a) Single atomic tracks continuous over-budget duration from 0 ms (incl. t=0),
@@ -4610,15 +4723,15 @@ mod tests {
         assert!(over_budget_grace_active(false, true, false, false, OVER_BUDGET_GRACE_MS - 1));
         assert!(recycle_budget_allows(true, false, false, true, false, false, OVER_BUDGET_GRACE_MS - 1));
         assert_eq!(
-            drain_empty_keep_for(Kind::CardTransient as usize, 16 * MIB, false, false, true, true, true),
+            drain_empty_keep_for(Kind::CardTransient as usize, 16 * MIB, false, false, true, true, true, 0),
             1
         );
         assert_eq!(
-            drain_empty_keep_for(Kind::CardPinned as usize, 4 * MIB, false, false, true, true, true),
+            drain_empty_keep_for(Kind::CardPinned as usize, 4 * MIB, false, false, true, true, true, 0),
             2
         );
         assert_eq!(
-            drain_empty_keep_for(Kind::CardTilesFixed as usize, MIB, false, false, true, true, true),
+            drain_empty_keep_for(Kind::CardTilesFixed as usize, MIB, false, false, true, true, true, 0),
             4
         );
         assert_eq!(
@@ -4650,23 +4763,42 @@ mod tests {
         assert!(!recycle_budget_allows(true, true, false, false, false, false, 0));
 
         for k in [Kind::CardTransient, Kind::CardPinned, Kind::CardTilesFixed] {
-            assert_eq!(drain_empty_keep_for(k as usize, 4 * MIB, true, false, true, true, true), 0);
-            assert_eq!(drain_empty_keep_for(k as usize, 4 * MIB, false, false, true, false, true), 0);
-            assert_eq!(drain_empty_keep_for(k as usize, 4 * MIB, false, false, true, true, false), 0);
+            assert_eq!(drain_empty_keep_for(k as usize, 4 * MIB, true, false, true, true, true, 0), 0);
+            assert_eq!(drain_empty_keep_for(k as usize, 4 * MIB, false, false, true, false, true, 0), 0);
+            assert_eq!(drain_empty_keep_for(k as usize, 4 * MIB, false, false, true, true, false, 0), 0);
             assert_eq!(
                 trim_empty_over_budget_keep_for(k as usize, 4 * MIB, false, true, true, false, true),
                 0
             );
         }
-        // PC pools always drain to 0 in drain_empty_heaps_now.
-        assert_eq!(drain_empty_keep_for(Kind::Upload as usize, 64 * MIB, false, false, true, true, true), 0);
+        // PC ReadBack/Shared always drain to 0; Upload retains 1 recycle-only spare on
+        // non-OOM dips when >= 512 MiB commit/RAM remain, and drains to 0 on OOM / <512 MiB.
+        assert_eq!(drain_empty_keep_for(Kind::ReadBack as usize, 64 * MIB, false, false, true, true, true, 1), 0);
+        assert_eq!(drain_empty_keep_for(Kind::Shared as usize, 64 * MIB, false, false, true, true, true, 1), 0);
+        assert_eq!(drain_empty_keep_for(Kind::Upload as usize, 64 * MIB, false, false, true, true, true, 1), 1);
+        assert_eq!(drain_empty_keep_for(Kind::Upload as usize, 64 * MIB, false, false, true, true, true, 0), 0);
+        assert_eq!(drain_empty_keep_for(Kind::Upload as usize, 64 * MIB, true, false, true, true, true, 1), 0);
+
+        assert_eq!(upload_recycle_limit_for(false, true, 0, Some(512 * MIB), Some(512 * MIB)), 1);
+        assert_eq!(upload_recycle_limit_for(false, true, 0, Some(512 * MIB - 1), Some(GIB)), 0);
+        assert_eq!(upload_recycle_limit_for(false, true, 0, Some(GIB), Some(512 * MIB - 1)), 0);
+        assert_eq!(upload_recycle_limit_for(false, true, 0, None, Some(GIB)), 0);
+        assert_eq!(upload_recycle_limit_for(false, true, 0, Some(GIB), None), 0);
+        assert_eq!(upload_recycle_limit_for(true, true, 1, Some(8 * GIB), Some(8 * GIB)), 0);
+        assert_eq!(upload_recycle_limit_for(false, false, 1, Some(8 * GIB), Some(8 * GIB)), 0);
+        assert_eq!(upload_recycle_limit_for(false, true, 1, Some(8 * GIB), Some(8 * GIB)), 1);
+        assert_eq!(effective_pc_limit_for_kind(Kind::Upload as usize, 0, 1), 1);
+        assert_eq!(effective_pc_limit_for_kind(Kind::ReadBack as usize, 0, 1), 0);
+        assert_eq!(effective_pc_limit_for_kind(Kind::Shared as usize, 0, 1), 0);
+        assert!(should_release_immediately(Kind::Upload as usize, 2, 1, true, false));
+        assert!(!should_release_immediately(Kind::Upload as usize, 1, 1, true, false));
 
         // (c) <= 4.5 GiB Maxwell (ultra_low_vram = true) and > 8.5 GiB (tight_vram = false)
         // stay strictly untouched (keep == 0 even during < 2_000 ms soft grace).
         for k in [Kind::CardTransient, Kind::CardPinned, Kind::CardTilesFixed] {
-            assert_eq!(drain_empty_keep_for(k as usize, 4 * MIB, false, true, true, true, true), 0);
-            assert_eq!(drain_empty_keep_for(k as usize, 4 * MIB, false, true, false, true, true), 0);
-            assert_eq!(drain_empty_keep_for(k as usize, 4 * MIB, false, false, false, true, true), 0);
+            assert_eq!(drain_empty_keep_for(k as usize, 4 * MIB, false, true, true, true, true, 0), 0);
+            assert_eq!(drain_empty_keep_for(k as usize, 4 * MIB, false, true, false, true, true, 0), 0);
+            assert_eq!(drain_empty_keep_for(k as usize, 4 * MIB, false, false, false, true, true, 0), 0);
             assert_eq!(
                 trim_empty_over_budget_keep_for(k as usize, 4 * MIB, true, false, true, true, true),
                 0
