@@ -6767,6 +6767,11 @@ pub(crate) fn vram_split() -> [u64; 3] {
     ]
 }
 
+/// Read-only `rt_split:` slim queue telemetry: `[waiting_regular, waiting_large, last_unread]`.
+pub(crate) fn slim_waiting_telemetry() -> [u64; 3] {
+    slim::waiting_telemetry()
+}
+
 fn slabs() -> std::sync::MutexGuard<'static, Slabs> {
     SLABS.lock().unwrap_or_else(|e| e.into_inner())
 }

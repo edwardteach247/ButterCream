@@ -3694,13 +3694,17 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     );
     let [rt_slabs, rt_staging, rt_scratch] = crate::rt::vram_split();
     let rt_committed = crate::hostmem::committed_rt_card();
-    let rt_split_str = if rt_slabs | rt_staging | rt_scratch | rt_committed != 0 {
+    let [rt_wait, rt_wait_large, rt_unread] = crate::rt::slim_waiting_telemetry();
+    let rt_split_str = if rt_slabs | rt_staging | rt_scratch | rt_committed | rt_wait | rt_wait_large != 0 {
         format!(
-            "; rt_split: slabs={}MB staging={}MB scratch_idle={}MB committed={}MB",
+            "; rt_split: slabs={}MB staging={}MB scratch_idle={}MB committed={}MB waiting={} waiting_large={} unread={}",
             mb(rt_slabs),
             mb(rt_staging),
             mb(rt_scratch),
             mb(rt_committed),
+            rt_wait,
+            rt_wait_large,
+            rt_unread,
         )
     } else {
         String::new()

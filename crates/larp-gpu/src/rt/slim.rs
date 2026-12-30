@@ -291,12 +291,19 @@ pub(super) const REHYDRATE_COMPACT_MIN_BYTES: u64 = 16 << 10;
 /// `<= 16 MiB` per submission epoch while guaranteeing forward progress on single
 /// oversized BLASes. Under `STAGING_SLABS` backlog or VRAM pressure (`BNT-153`),
 /// lifts to `MOST_A_FRAME` (`32`) / `96 MiB` per submission, `8`-frame `MIN_AGE`,
-/// and `256`-entry scan window with largest-first ordering.
+/// and `256`-entry scan window with largest-first ordering. Under high pressure
+/// (`STAGING_SLABS >= 512 MiB`, `BNT-153` Tier 2), lifts to `128` copies /
+/// `128 MiB`, `2`-frame `MIN_AGE` (still fence-gated via `qword_nowait_at`), and
+/// bypasses the `1×/frame` `LOOKED` gate so multi-batch frames drain continuously.
 const COMPACT_SUBMISSION_MAX_COUNT: usize = 4;
 const COMPACT_SUBMISSION_MAX_BYTES: u64 = 16 << 20;
 const COMPACT_BACKLOG_MAX_BYTES: u64 = 96 << 20;
 const COMPACT_BACKLOG_MIN_AGE: u64 = 8;
+const COMPACT_HIGH_MAX_COUNT: usize = 128;
+const COMPACT_HIGH_MAX_BYTES: u64 = 128 << 20;
+const COMPACT_HIGH_MIN_AGE: u64 = 2;
 const BACKLOG_STAGING_BYTES: u64 = 256 << 20;
+const HIGH_PRESSURE_STAGING_BYTES: u64 = 512 << 20;
 const BACKLOG_WAITING_LEN: usize = 64;
 /// Bounded per-frame dead-entry prune and live-entry scan limits inside `compact_waiting`
 /// so large `WAITING` queues never hold `WAITING` or `MAP.read()` across thousands of entries.
@@ -311,6 +318,7 @@ struct CompactDrainPolicy {
     min_age: u64,
     scan_cap: usize,
     backlog: bool,
+    bypass_looked: bool,
 }
 
 #[inline]
@@ -319,15 +327,23 @@ const fn compact_drain_policy(
     waiting_len: usize,
     over_target: bool,
 ) -> CompactDrainPolicy {
-    let backlog =
-        staging_bytes >= BACKLOG_STAGING_BYTES || waiting_len >= BACKLOG_WAITING_LEN || over_target;
-    if backlog {
+    if staging_bytes >= HIGH_PRESSURE_STAGING_BYTES {
+        CompactDrainPolicy {
+            max_count: COMPACT_HIGH_MAX_COUNT,
+            max_bytes: COMPACT_HIGH_MAX_BYTES,
+            min_age: COMPACT_HIGH_MIN_AGE,
+            scan_cap: COMPACT_BACKLOG_SCAN_CAP,
+            backlog: true,
+            bypass_looked: true,
+        }
+    } else if staging_bytes >= BACKLOG_STAGING_BYTES || waiting_len >= BACKLOG_WAITING_LEN || over_target {
         CompactDrainPolicy {
             max_count: MOST_A_FRAME,
             max_bytes: COMPACT_BACKLOG_MAX_BYTES,
             min_age: COMPACT_BACKLOG_MIN_AGE,
             scan_cap: COMPACT_BACKLOG_SCAN_CAP,
             backlog: true,
+            bypass_looked: false,
         }
     } else {
         CompactDrainPolicy {
@@ -336,6 +352,7 @@ const fn compact_drain_policy(
             min_age: MIN_AGE,
             scan_cap: COMPACT_SCAN_CAP,
             backlog: false,
+            bypass_looked: false,
         }
     }
 }
@@ -423,6 +440,8 @@ const GIVE_UP: u64 = 3600;
 const MOST_A_FRAME: usize = 32;
 /// Structures waiting, at most; past it the oldest go uncompacted.
 const MOST_WAITING: usize = 1 << 16;
+/// Priority queue cap for dedicated (`lease.len > slab_own`) BLASes (`BNT-153` Tier 2).
+const MOST_WAITING_LARGE: usize = 4096;
 /// A compaction must save at least this many bytes and an eighth of the structure's range.
 const MIN_SAVED: u64 = 1024;
 
@@ -461,13 +480,91 @@ struct Waiting {
     lease: Weak<Lease>,
     post: Weak<PostBuild>,
     slot: u32,
+    large: bool,
     at: u64,
 }
 
+/// Separate priority (`large`: `lease.len > slab_own`, typically dedicated/committed)
+/// and regular FIFO queues protected by one mutex so lock ordering never splits.
+struct WaitingQueues {
+    large: VecDeque<Waiting>,
+    regular: VecDeque<Waiting>,
+}
+
+impl WaitingQueues {
+    const fn new() -> Self {
+        Self { large: VecDeque::new(), regular: VecDeque::new() }
+    }
+
+    fn push_waiting(&mut self, w: Waiting) -> Option<Waiting> {
+        if w.large {
+            self.large.retain(|e| e.name != w.name && e.lease.strong_count() > 0 && e.post.strong_count() > 0);
+            self.large.push_back(w);
+            if self.large.len() > MOST_WAITING_LARGE { self.large.pop_front() } else { None }
+        } else {
+            self.regular.push_back(w);
+            if self.regular.len() > MOST_WAITING { self.regular.pop_front() } else { None }
+        }
+    }
+
+    fn publish_lens(&self) {
+        WAITING_LEN.store(self.regular.len(), Ordering::Release);
+        WAITING_LARGE_LEN.store(self.large.len(), Ordering::Release);
+    }
+}
+
 /// In build order (so in frame order). Lock order: always acquired AFTER `super::MAP`, never before.
-static WAITING: Mutex<VecDeque<Waiting>> = Mutex::new(VecDeque::new());
-/// Lock-free mirror of `WAITING.len()` updated under `WAITING` for fast empty skips and logging.
+static WAITING: Mutex<WaitingQueues> = Mutex::new(WaitingQueues::new());
+/// Lock-free mirrors of `WAITING.{regular,large}.len()` updated under `WAITING`.
 static WAITING_LEN: AtomicUsize = AtomicUsize::new(0);
+static WAITING_LARGE_LEN: AtomicUsize = AtomicUsize::new(0);
+/// Count of `Verdict::Unread` entries observed during the most recent `compact_waiting` scan.
+static WAITING_UNREAD: AtomicU64 = AtomicU64::new(0);
+
+/// Read-only `rt_split:` telemetry: `[waiting_regular, waiting_large, last_unread]`.
+pub(super) fn waiting_telemetry() -> [u64; 3] {
+    [
+        WAITING_LEN.load(Ordering::Relaxed) as u64,
+        WAITING_LARGE_LEN.load(Ordering::Relaxed) as u64,
+        WAITING_UNREAD.load(Ordering::Relaxed),
+    ]
+}
+
+#[inline]
+const fn is_large_waiting(lease_len: u64, slab_own: u64) -> bool {
+    lease_len > slab_own
+}
+
+/// Pure helper splitting returned `Waiting` entries back into `(large, regular)`
+/// queues while sorting each ascending by `at` so `push_front` in `.rev()` keeps
+/// `pop_aged_bounded` monotonic.
+fn requeue_partitioned(
+    large_q: &mut VecDeque<Waiting>,
+    regular_q: &mut VecDeque<Waiting>,
+    items: Vec<Waiting>,
+) {
+    let mut back_large = Vec::new();
+    let mut back_regular = Vec::new();
+    for w in items {
+        if w.large {
+            back_large.push(w);
+        } else {
+            back_regular.push(w);
+        }
+    }
+    if back_large.len() > 1 {
+        back_large.sort_by_key(|w| w.at);
+    }
+    if back_regular.len() > 1 {
+        back_regular.sort_by_key(|w| w.at);
+    }
+    for w in back_large.into_iter().rev() {
+        large_q.push_front(w);
+    }
+    for w in back_regular.into_iter().rev() {
+        regular_q.push_front(w);
+    }
+}
 
 /// The frame [`compact_waiting`] last looked at the waiting queue.
 static LOOKED: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -512,26 +609,26 @@ pub(super) fn wait_batch(items: impl IntoIterator<Item = (u64, Arc<Lease>, (Arc<
         return;
     }
     let at = crate::frame::current();
+    let slab_own = super::slab_size() / 2;
     let mut overflow = 0u64;
     let mut evicted = Vec::new();
     {
         let mut q = WAITING.lock().unwrap_or_else(|e| e.into_inner());
         for (name, lease, post) in iter {
-            q.push_back(Waiting {
+            let large = is_large_waiting(lease.len, slab_own);
+            if let Some(gone) = q.push_waiting(Waiting {
                 name,
                 lease: Arc::downgrade(&lease),
                 post: Arc::downgrade(&post.0),
                 slot: post.1,
+                large,
                 at,
-            });
-            if q.len() > MOST_WAITING
-                && let Some(gone) = q.pop_front()
-            {
+            }) {
                 overflow += 1;
                 evicted.push(gone);
             }
         }
-        WAITING_LEN.store(q.len(), Ordering::Release);
+        q.publish_lens();
     }
     drop(evicted);
     if overflow > 0 {
@@ -576,6 +673,7 @@ struct Job {
     lease: Arc<Lease>,
     post: Arc<PostBuild>,
     slot: u32,
+    large: bool,
     at: u64,
     from_gpu: u64,
     from_size: u64,
@@ -595,18 +693,24 @@ pub(super) fn compact_waiting(
     compute_pending: Option<&Arc<buildq::Pending>>,
 ) {
     let waiting_len = WAITING_LEN.load(Ordering::Acquire);
-    if waiting_len == 0 {
-        return;
-    }
-    let now = crate::frame::current();
-    if LOOKED.load(Ordering::Relaxed) == now || LOOKED.swap(now, Ordering::Relaxed) == now {
+    let waiting_large_len = WAITING_LARGE_LEN.load(Ordering::Acquire);
+    if waiting_len == 0 && waiting_large_len == 0 {
         return;
     }
     let policy = compact_drain_policy(
         super::STAGING_SLABS_BYTES.load(Ordering::Relaxed),
-        waiting_len,
+        waiting_len.saturating_add(waiting_large_len),
         crate::cardmem::over_target(),
     );
+    let now = crate::frame::current();
+    if !policy.bypass_looked
+        && (LOOKED.load(Ordering::Relaxed) == now || LOOKED.swap(now, Ordering::Relaxed) == now)
+    {
+        return;
+    }
+    if policy.bypass_looked {
+        LOOKED.store(now, Ordering::Relaxed);
+    }
     let epoch = crate::host::submissions().0;
     let mut local = SUBMISSION_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).snapshot(epoch);
     if local.count_full_for(policy.max_count) {
@@ -614,17 +718,33 @@ pub(super) fn compact_waiting(
     }
     let (taken, pruned) = {
         let mut q = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-        let res = pop_aged_bounded(
-            &mut q,
+        let is_dead = |w: &Waiting| w.lease.strong_count() == 0 || w.post.strong_count() == 0;
+        let (mut taken_large, mut pruned_large) = pop_aged_bounded(
+            &mut q.large,
             now,
             policy.min_age,
             COMPACT_PRUNE_CAP,
             policy.scan_cap,
             |w| w.at,
-            |w| w.lease.strong_count() == 0 || w.post.strong_count() == 0,
+            is_dead,
         );
-        WAITING_LEN.store(q.len(), Ordering::Release);
-        res
+        let reg_scan = policy.scan_cap.saturating_sub(taken_large.len());
+        let reg_prune = COMPACT_PRUNE_CAP.saturating_sub(pruned_large.len());
+        if reg_scan > 0 {
+            let (taken_reg, pruned_reg) = pop_aged_bounded(
+                &mut q.regular,
+                now,
+                policy.min_age,
+                reg_prune,
+                reg_scan,
+                |w| w.at,
+                is_dead,
+            );
+            taken_large.extend(taken_reg);
+            pruned_large.extend(pruned_reg);
+        }
+        q.publish_lens();
+        (taken_large, pruned_large)
     };
     if !pruned.is_empty() {
         add(S_ENDED, pruned.len() as u64);
@@ -637,7 +757,7 @@ pub(super) fn compact_waiting(
     let mut candidates = Vec::new();
     let mut jobs = Vec::new();
     let mut held = Vec::new();
-    let (mut ended, mut unread, mut not_worth) = (0u64, 0u64, 0u64);
+    let (mut ended, mut unread, mut not_worth, mut scan_unread) = (0u64, 0u64, 0u64, 0u64);
     // Poll the RT build compute fence once outside `MAP.read()` instead of per waiting BLAS.
     let done_fence = super::buildq::completed_value();
     let mut iter = taken.into_iter();
@@ -656,7 +776,11 @@ pub(super) fn compact_waiting(
             // Non-blocking read: never stall under `MAP.read()` waiting for an in-flight compute build.
             let written = s.compacted.as_ref().map_or(0, |slot| Structure::qword_nowait_at(slot, done_fence));
             match verdict_with(now.saturating_sub(w.at), policy.min_age, s.size, written) {
-                Verdict::Young | Verdict::Unread => back.push(w),
+                Verdict::Young => back.push(w),
+                Verdict::Unread => {
+                    scan_unread += 1;
+                    back.push(w);
+                }
                 Verdict::GiveUp => unread += 1,
                 Verdict::NotWorth => not_worth += 1,
                 Verdict::Compact(compacted_len) => {
@@ -665,6 +789,7 @@ pub(super) fn compact_waiting(
                         lease,
                         post,
                         slot: w.slot,
+                        large: w.large,
                         at: w.at,
                         from_gpu: s.gpu,
                         from_size: s.size,
@@ -690,6 +815,7 @@ pub(super) fn compact_waiting(
             }
         }
     }
+    WAITING_UNREAD.store(scan_unread, Ordering::Relaxed);
     drop(held);
     if !candidates.is_empty() {
         prioritize_largest_first(&mut candidates, super::slab_size() / 2, |j| j.from_size);
@@ -702,6 +828,7 @@ pub(super) fn compact_waiting(
                     lease: Arc::downgrade(&j.lease),
                     post: Arc::downgrade(&j.post),
                     slot: j.slot,
+                    large: j.large,
                     at: j.at,
                 });
             }
@@ -728,6 +855,7 @@ pub(super) fn compact_waiting(
                     lease: Arc::downgrade(&j.lease),
                     post: Arc::downgrade(&j.post),
                     slot: j.slot,
+                    large: j.large,
                     at: j.at,
                 });
             }
@@ -735,19 +863,12 @@ pub(super) fn compact_waiting(
         drop(b);
         jobs = admitted;
     }
-    if !back.is_empty() || iter.len() > 0 {
-        if policy.backlog && back.len() > 1 {
-            // Keep `WAITING` monotonic in insertion frame so `pop_aged_bounded` never stops behind a newer entry.
-            back.sort_by_key(|w| w.at);
-        }
+    back.extend(iter);
+    if !back.is_empty() {
         let mut q = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-        for w in iter.rev() {
-            q.push_front(w);
-        }
-        for w in back.into_iter().rev() {
-            q.push_front(w);
-        }
-        WAITING_LEN.store(q.len(), Ordering::Release);
+        let qs = &mut *q;
+        requeue_partitioned(&mut qs.large, &mut qs.regular, back);
+        q.publish_lens();
     }
     if jobs.is_empty() {
         return;
@@ -1265,10 +1386,12 @@ mod tests {
                 min_age: MIN_AGE,
                 scan_cap: COMPACT_SCAN_CAP,
                 backlog: false,
+                bypass_looked: false,
             }
         );
         for (staging, waiting, over) in [
             (BACKLOG_STAGING_BYTES, 0, false),
+            (HIGH_PRESSURE_STAGING_BYTES - 1, 0, false),
             (0, BACKLOG_WAITING_LEN, false),
             (0, 0, true),
         ] {
@@ -1281,11 +1404,26 @@ mod tests {
                     min_age: COMPACT_BACKLOG_MIN_AGE,
                     scan_cap: COMPACT_BACKLOG_SCAN_CAP,
                     backlog: true,
+                    bypass_looked: false,
                 }
             );
             assert_eq!(verdict_with(COMPACT_BACKLOG_MIN_AGE - 1, p.min_age, 64 << 10, 20_000), Verdict::Young);
             assert_eq!(verdict_with(COMPACT_BACKLOG_MIN_AGE, p.min_age, 64 << 10, 20_000), Verdict::Compact(20_224));
         }
+        let high = compact_drain_policy(HIGH_PRESSURE_STAGING_BYTES, 0, false);
+        assert_eq!(
+            high,
+            CompactDrainPolicy {
+                max_count: COMPACT_HIGH_MAX_COUNT,
+                max_bytes: COMPACT_HIGH_MAX_BYTES,
+                min_age: COMPACT_HIGH_MIN_AGE,
+                scan_cap: COMPACT_BACKLOG_SCAN_CAP,
+                backlog: true,
+                bypass_looked: true,
+            }
+        );
+        assert_eq!(verdict_with(COMPACT_HIGH_MIN_AGE - 1, high.min_age, 64 << 10, 20_000), Verdict::Young);
+        assert_eq!(verdict_with(COMPACT_HIGH_MIN_AGE, high.min_age, 64 << 10, 20_000), Verdict::Compact(20_224));
 
         let mut b = CompactSubmissionBudget::new();
         let bp = compact_drain_policy(BACKLOG_STAGING_BYTES, 0, false);
@@ -1298,6 +1436,14 @@ mod tests {
         assert!(b.try_admit_with(6, 64 << 20, bp.max_count, bp.max_bytes));
         assert!(!b.try_admit_with(6, 40 << 20, bp.max_count, bp.max_bytes));
         assert!(b.try_admit_with(6, 32 << 20, bp.max_count, bp.max_bytes));
+        // High-pressure tier admits 128 copies / 128 MiB per epoch.
+        for _ in 0..COMPACT_HIGH_MAX_COUNT {
+            assert!(b.try_admit_with(7, 1 << 20, high.max_count, high.max_bytes));
+        }
+        assert!(!b.try_admit_with(7, 1 << 20, high.max_count, high.max_bytes));
+        assert!(b.try_admit_with(8, 96 << 20, high.max_count, high.max_bytes));
+        assert!(!b.try_admit_with(8, 40 << 20, high.max_count, high.max_bytes));
+        assert!(b.try_admit_with(8, 32 << 20, high.max_count, high.max_bytes));
 
         let mut items: Vec<(&str, u64)> = vec![
             ("tiny", 32 << 10),
@@ -1312,5 +1458,37 @@ mod tests {
             items.iter().map(|e| e.0).collect::<Vec<_>>(),
             vec!["committed_24m", "committed_9m", "committed_3m", "slab_edge", "mid_512k", "tiny"]
         );
+    }
+
+    #[test]
+    fn bnt153_tier2_large_queue_routes_separately_and_requeues_monotonically() {
+        assert!(!is_large_waiting(2 << 20, 2 << 20));
+        assert!(is_large_waiting((2 << 20) + 256, 2 << 20));
+
+        let mut qs = WaitingQueues::new();
+        let mk = |name: u64, large: bool, at: u64| Waiting {
+            name,
+            lease: Weak::new(),
+            post: Weak::new(),
+            slot: 0,
+            large,
+            at,
+        };
+        // `push_waiting` drops dead entries in `large` so `MOST_WAITING_LARGE` cannot fill with stale weaks.
+        assert!(qs.push_waiting(mk(1, true, 10)).is_none());
+        assert!(qs.push_waiting(mk(2, true, 12)).is_none());
+        assert_eq!(qs.large.len(), 1);
+        assert_eq!(qs.large[0].name, 2);
+
+        // `requeue_partitioned` preserves queue separation and monotonic `at` order.
+        let mut lq = VecDeque::from([mk(10, true, 50)]);
+        let mut rq = VecDeque::from([mk(20, false, 60)]);
+        requeue_partitioned(
+            &mut lq,
+            &mut rq,
+            vec![mk(3, false, 40), mk(4, true, 30), mk(5, false, 15), mk(6, true, 10)],
+        );
+        assert_eq!(lq.iter().map(|w| (w.name, w.at)).collect::<Vec<_>>(), vec![(6, 10), (4, 30), (10, 50)]);
+        assert_eq!(rq.iter().map(|w| (w.name, w.at)).collect::<Vec<_>>(), vec![(5, 15), (3, 40), (20, 60)]);
     }
 }
