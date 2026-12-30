@@ -13139,9 +13139,9 @@ mod tests {
     #[test]
     fn bnt105_capped_heap_allows_indirected_sm66_shader_only() {
         let capped_title = title_end(PORTABLE_VIEWS);
-        assert!(capped_title > 0 && capped_title < super::indirection::VIRTUAL_VIEWS_MAX);
+        assert!(capped_title > 0 && capped_title < crate::descriptor::indirection::VIRTUAL_VIEWS_MAX);
         let wide_title = title_end(2_097_152);
-        assert!(wide_title >= super::indirection::VIRTUAL_VIEWS_MAX);
+        assert!(wide_title >= crate::descriptor::indirection::VIRTUAL_VIEWS_MAX);
 
         // Capped heap + explicit LARP_DIRECT_SM66_BINDLESS=1 + indirection ON + SM6.6:
         // shader emits indirected SM 6.6 while un-indirected 1:1 native flush stays OFF.
