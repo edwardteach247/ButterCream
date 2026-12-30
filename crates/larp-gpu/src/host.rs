@@ -15922,6 +15922,38 @@ fn amd_aperture_land_ahead_on() -> bool {
     })
 }
 
+/// Severe Windows WDDM PCIe eviction threshold (`512 MiB` evicted out of local
+/// VRAM) above which in-flight graphics submissions are capped at
+/// [`EVICTION_GFX_FLIGHT_CAP`] (`BNT-146`: prevents `13-14` flights / `158-297`
+/// lists from piling past Windows' `2.0 s` `TdrDelay` -> `0x887A0006`).
+const EVICTION_FLIGHT_CAP_OUTSIDE_BYTES: u64 = 512 << 20;
+const EVICTION_GFX_FLIGHT_CAP: usize = 3;
+
+#[inline]
+const fn effective_gfx_flight_cap(outside_bytes: u64) -> Option<usize> {
+    if outside_bytes >= EVICTION_FLIGHT_CAP_OUTSIDE_BYTES {
+        Some(EVICTION_GFX_FLIGHT_CAP)
+    } else {
+        None
+    }
+}
+
+#[inline]
+const fn late_backpressure_hit(
+    in_flight_lists: usize,
+    list_cap: usize,
+    in_flight_gfx_flights: usize,
+    outside_bytes: u64,
+) -> bool {
+    if in_flight_lists >= list_cap {
+        return true;
+    }
+    match effective_gfx_flight_cap(outside_bytes) {
+        Some(flight_cap) => in_flight_gfx_flights >= flight_cap,
+        None => false,
+    }
+}
+
 #[inline]
 fn effective_late_most(base_cap: usize, aperture_tight: bool, land_ahead_on: bool) -> usize {
     if aperture_tight && land_ahead_on {
@@ -30760,7 +30792,9 @@ impl Host {
         }
     }
 
-    /// Waits until in-flight host lists drop below the active `LATE_MOST` cap.
+    /// Waits until in-flight host lists drop below the active `LATE_MOST` cap
+    /// (and in-flight graphics flights drop below [`EVICTION_GFX_FLIGHT_CAP`]
+    /// while `outside_mib >= 512`, `BNT-146`).
     /// Must NOT be called while holding `queue::RELEASING` or a queue's `held`
     /// lock (`W23A-9(a)`, ref `02-larpcity 5b377f3f8 #1374`, `GPL-3.0-or-later`).
     pub(crate) fn wait_for_fewer_lists(&self) {
@@ -30769,8 +30803,20 @@ impl Host {
             crate::cardmem::amd_aperture_tight(),
             amd_aperture_land_ahead_on(),
         );
-        if total_in_flight_lists() >= cap {
-            relay_wait(WHY_MOST, |_| total_in_flight_lists() < cap);
+        if late_backpressure_hit(
+            total_in_flight_lists(),
+            cap,
+            QUEUE_RINGS[0].len(),
+            crate::cardmem::shared_outside_bytes(),
+        ) {
+            relay_wait(WHY_MOST, |_| {
+                !late_backpressure_hit(
+                    total_in_flight_lists(),
+                    cap,
+                    QUEUE_RINGS[0].len(),
+                    crate::cardmem::shared_outside_bytes(),
+                )
+            });
         }
     }
 
@@ -31094,7 +31140,12 @@ impl Host {
             crate::cardmem::amd_aperture_tight(),
             amd_aperture_land_ahead_on(),
         );
-        let full = total_in_flight_lists() >= cap;
+        let full = late_backpressure_hit(
+            total_in_flight_lists(),
+            cap,
+            QUEUE_RINGS[0].len(),
+            crate::cardmem::shared_outside_bytes(),
+        );
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
@@ -51508,5 +51559,34 @@ mod copy_apart_and_linger_tests {
             None
         );
         assert_eq!(looks, 1);
+    }
+}
+
+#[cfg(test)]
+mod bnt146_eviction_flight_cap_tests {
+    use super::{
+        EVICTION_FLIGHT_CAP_OUTSIDE_BYTES, EVICTION_GFX_FLIGHT_CAP, effective_gfx_flight_cap,
+        late_backpressure_hit,
+    };
+
+    #[test]
+    fn eviction_flight_cap_activates_only_at_or_above_512_mib_outside() {
+        assert_eq!(effective_gfx_flight_cap(0), None);
+        assert_eq!(effective_gfx_flight_cap(EVICTION_FLIGHT_CAP_OUTSIDE_BYTES - 1), None);
+        assert_eq!(
+            effective_gfx_flight_cap(EVICTION_FLIGHT_CAP_OUTSIDE_BYTES),
+            Some(EVICTION_GFX_FLIGHT_CAP)
+        );
+        assert_eq!(EVICTION_GFX_FLIGHT_CAP, 3);
+
+        // Healthy runs (`outside < 512 MiB`) only trip on list_cap.
+        assert!(!late_backpressure_hit(100, 2048, 14, 0));
+        assert!(!late_backpressure_hit(100, 2048, 14, EVICTION_FLIGHT_CAP_OUTSIDE_BYTES - 1));
+        assert!(late_backpressure_hit(2048, 2048, 1, 0));
+
+        // Under severe eviction (`outside >= 512 MiB`), cap graphics flights at <= 3.
+        assert!(!late_backpressure_hit(100, 2048, 2, EVICTION_FLIGHT_CAP_OUTSIDE_BYTES));
+        assert!(late_backpressure_hit(100, 2048, 3, EVICTION_FLIGHT_CAP_OUTSIDE_BYTES));
+        assert!(late_backpressure_hit(100, 2048, 14, 852 << 20));
     }
 }

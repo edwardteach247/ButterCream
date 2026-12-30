@@ -626,10 +626,54 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     }
 }
 
+const MAX_SETTINGS_WARN_VRAM_UNDER: u64 = 10 << 30;
+const MAX_SETTINGS_WARN_MIN_PIXELS: u64 = 2560 * 1440;
+
 fn max_settings_enabled() -> bool {
     std::env::var("LARP_MAX_SETTINGS").is_ok_and(|v| {
         matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
     })
+}
+
+/// Pure predicate: returns `true` when explicit `LARP_MAX_SETTINGS=1` (PCMR Max)
+/// targets `>= 1440p` on a `< 10 GiB` GPU, where non-streamed pools alone reach
+/// `~5.0-5.2 GiB` and can trigger severe WDDM PCIe eviction / `0x887A0006` TDR (`BNT-146`).
+#[inline]
+const fn max_settings_low_vram_warning_needed(
+    max_settings: bool,
+    vram_bytes: Option<u64>,
+    width: u32,
+    height: u32,
+) -> bool {
+    if !max_settings {
+        return false;
+    }
+    let Some(vram) = vram_bytes else {
+        return false;
+    };
+    let pixels = (width as u64).saturating_mul(height as u64);
+    vram > 0 && vram < MAX_SETTINGS_WARN_VRAM_UNDER && pixels >= MAX_SETTINGS_WARN_MIN_PIXELS
+}
+
+/// Emits a one-shot startup warning when `LARP_MAX_SETTINGS=1` is opted into on
+/// a `< 10 GiB` GPU at `>= 1440p` (honors user opt-in without silently downgrading knobs).
+fn maybe_warn_max_settings_low_vram(width: u32, height: u32) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !max_settings_enabled() || WARNED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let vram = larp_gpu::probe_max_vram_bytes();
+    if max_settings_low_vram_warning_needed(true, vram, width, height)
+        && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        let vram_mb = vram.unwrap_or(0) >> 20;
+        tracing::warn!(
+            vram_mb,
+            width,
+            height,
+            "settings: LARP_MAX_SETTINGS=1 at >=1440p on a <10 GiB GPU ({vram_mb} MiB) exceeds safe VRAM headroom (non-streamed pools alone reach ~5.0-5.2 GiB, risking severe WDDM PCIe paging and 0x887A0006 TDR; honor opt-in, consider 1080p or LARP_GRAPHICS=ultra)"
+        );
+    }
 }
 
 fn max_setting_choice(key: &str) -> Option<&'static str> {
@@ -1598,6 +1642,7 @@ pub fn load(default_path: PathBuf) {
             let (width, height) = size_of(value);
             larp_gpu::set_present_size(width, height);
             larp_gpu::overlay::perf::set_game_resolution(width, height);
+            maybe_warn_max_settings_low_vram(width, height);
         }
         let given = match (&o.env, o.running) {
             (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
@@ -3038,6 +3083,20 @@ mod floor_tests {
         assert_eq!(ultra_for(find("draw_scale"), true, 2), None);
         assert_eq!(ultra_for(find("upscaler_mode"), true, 2), None);
         assert_eq!(ultra_for(find("texture_cache"), true, 2), None);
+    }
+
+    #[test]
+    fn max_settings_warns_only_on_sub_10gb_at_1440p_and_above() {
+        let g8 = Some(7_891u64 << 20);
+        let g12 = Some(12_084u64 << 20);
+        assert!(max_settings_low_vram_warning_needed(true, g8, 2560, 1440));
+        assert!(max_settings_low_vram_warning_needed(true, g8, 3840, 2160));
+        assert!(!max_settings_low_vram_warning_needed(false, g8, 2560, 1440));
+        assert!(!max_settings_low_vram_warning_needed(true, g12, 2560, 1440));
+        assert!(!max_settings_low_vram_warning_needed(true, g8, 1920, 1080));
+        assert!(!max_settings_low_vram_warning_needed(true, g8, 1280, 720));
+        assert!(!max_settings_low_vram_warning_needed(true, None, 2560, 1440));
+        assert!(!max_settings_low_vram_warning_needed(true, Some(0), 2560, 1440));
     }
 
     #[test]
