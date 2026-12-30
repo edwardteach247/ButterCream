@@ -1162,11 +1162,103 @@ fn missing_in_range(done: &[u16], levels: (u32, u32), slices: u32) -> usize {
     expected - present
 }
 
+fn done_has_any_in_range(done: &[u16], levels: (u32, u32), slices: u32) -> bool {
+    let mask = level_mask(levels);
+    done.iter().take(slices as usize).any(|bits| bits & mask != 0)
+}
+
+fn missing_coords(new: (u32, u32), mips: u32, slices: u32, done: &[u16]) -> Vec<(u32, u32)> {
+    let end = new.1.min(mips);
+    let mut coords = Vec::new();
+    for level in new.0..end {
+        let Some(bit) = 1u16.checked_shl(level) else {
+            continue;
+        };
+        for slice in 0..slices {
+            if done.get(slice as usize).copied().unwrap_or(0) & bit == 0 {
+                coords.push((level, slice));
+            }
+        }
+    }
+    coords
+}
+
 fn missing_pieces(shape: &Shape, new: (u32, u32), done: &[u16]) -> usize {
     let layout = shape.layout();
     let volume = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
     let slices = if volume { 1 } else { layout.slices };
     missing_in_range(done, (new.0, new.1.min(layout.desc.mips)), slices)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MissingAction {
+    None,
+    SkipNoNewPieces,
+    ZeroMissing,
+}
+
+#[inline]
+fn missing_action(missing: usize, has_done_in_new: bool) -> MissingAction {
+    if missing == 0 {
+        MissingAction::None
+    } else if !has_done_in_new {
+        MissingAction::SkipNoNewPieces
+    } else {
+        MissingAction::ZeroMissing
+    }
+}
+
+/// Builds a single `Op::Upload` zero-filling only the unwritten `(level, slice)`
+/// subresources of `c.new` in a `CREATE_NOT_ZEROED` texture (`Err(())` if upload
+/// memory cannot be allocated so callers fail closed instead of exposing stale VRAM).
+fn zero_missing_upload(
+    shape: &Shape,
+    hosted: &Arc<Hosted>,
+    new: (u32, u32),
+    done: &[u16],
+) -> Result<Option<Op>, ()> {
+    let layout = shape.layout();
+    let volume = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
+    let slices = if volume { 1 } else { layout.slices };
+    let coords = missing_coords(new, layout.desc.mips, slices, done);
+    if coords.is_empty() {
+        return Ok(None);
+    }
+    let desc = hosted.desc();
+    let mut parts = Vec::with_capacity(coords.len());
+    let mut largest = 0u64;
+    for (level, slice) in coords {
+        let Some(sub) = subresource(shape, hosted, level, slice) else {
+            continue;
+        };
+        let Some((f, _, _, bytes)) = footprint(desc, sub) else {
+            return Err(());
+        };
+        if bytes == 0 || bytes > isize::MAX as u64 {
+            return Err(());
+        }
+        largest = largest.max(bytes);
+        parts.push((sub, f));
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let Some((buffer, at, data)) = crate::texevents::upload_memory(largest) else {
+        return Err(());
+    };
+    if !at.is_multiple_of(PLACEMENT) || at.checked_add(largest).is_none_or(|end| end > buffer.capacity_bytes()) {
+        return Err(());
+    }
+    // SAFETY: private mapped upload cut covering `largest` bytes, shared read-only by disjoint subresource copies.
+    unsafe { std::ptr::write_bytes(data, 0, largest as usize) };
+    let copies = parts
+        .into_iter()
+        .map(|(sub, mut f)| {
+            f.Offset = at;
+            (sub, f)
+        })
+        .collect();
+    Ok(Some(Op::Upload { into: hosted.clone(), buffer, copies }))
 }
 
 /// A failed growth can leave the shown texture coarser than the target.
@@ -4080,6 +4172,24 @@ fn complete(
     if stays_back(whole, r.shown_whole, whole_levels_stay()) {
         add(KEPT_BACK, 1);
         return;
+    }
+    let volume = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
+    let slices = if volume { 1 } else { layout.slices };
+    let has_done_in_new = done_has_any_in_range(&c.done, (c.new.0, c.new.1.min(layout.desc.mips)), slices);
+    match missing_action(missing, has_done_in_new) {
+        MissingAction::None => {}
+        MissingAction::SkipNoNewPieces => {
+            add(KEPT_BACK, 1);
+            return;
+        }
+        MissingAction::ZeroMissing => match zero_missing_upload(&shape, &hosted, c.new, &c.done) {
+            Ok(Some(op)) => ops.push(op),
+            Ok(None) => {}
+            Err(()) => {
+                add(KEPT_BACK, 1);
+                return;
+            }
+        },
     }
     if let Some(h) = prewarm_hosted {
         prewarm.push(h);
@@ -9586,6 +9696,40 @@ mod paced_tests {
             assert_eq!(c.new, widened);
             assert_eq!(missing_pieces(&shape, widened, &c.done), 0);
         }
+    }
+
+    #[test]
+    fn missing_subresource_plan_skips_empty_first_load_zeros_partial_and_keeps_complete_partial_mip_untouched() {
+        use super::{MissingAction, PieceMasks, done_has_any_in_range, mark_pieces, missing_action, missing_coords, missing_in_range, stays_back};
+
+        // Case 1: Intentional partial-mip first load (new = 2..5, all pieces of 2..5 landed).
+        let mut partial_ok = PieceMasks::new();
+        mark_pieces(&mut partial_ok, (2..5).flat_map(|l| (0..2).map(move |s| (l, s))));
+        assert_eq!(missing_in_range(&partial_ok, (2, 5), 2), 0);
+        assert!(done_has_any_in_range(&partial_ok, (2, 5), 2));
+        assert!(missing_coords((2, 5), 8, 2, &partial_ok).is_empty());
+        assert_eq!(missing_action(0, true), MissingAction::None);
+
+        // Case 2: Zero landed pieces in `c.new` skips publishing unwritten CREATE_NOT_ZEROED VRAM
+        // (whether first load or update over an incomplete `shown` texture).
+        let empty = PieceMasks::new();
+        let miss_all = missing_in_range(&empty, (0, 3), 2);
+        assert_eq!(miss_all, 6);
+        assert!(!done_has_any_in_range(&empty, (0, 3), 2));
+        assert_eq!(missing_action(miss_all, false), MissingAction::SkipNoNewPieces);
+
+        // Case 3: Incomplete first load (or `!shown_whole` update) zeros only the exact missing `(level, slice)` pairs.
+        let mut partial_miss = PieceMasks::new();
+        mark_pieces(&mut partial_miss, [(0, 0), (1, 1), (2, 0)]);
+        let miss = missing_coords((0, 3), 5, 2, &partial_miss);
+        assert_eq!(miss, vec![(0, 1), (1, 0), (2, 1)]);
+        assert_eq!(missing_in_range(&partial_miss, (0, 3), 2), 3);
+        assert!(done_has_any_in_range(&partial_miss, (0, 3), 2));
+        assert!(!stays_back(false, false, true));
+        assert_eq!(missing_action(miss.len(), true), MissingAction::ZeroMissing);
+
+        // Case 4: `new.1 > mips` clamps cleanly to `mips`.
+        assert_eq!(missing_coords((1, 10), 3, 1, &empty), vec![(1, 0), (2, 0)]);
     }
 
     #[test]
