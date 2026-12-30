@@ -32922,7 +32922,7 @@ impl Host {
             }
             if !card_pre_exec.is_empty() {
                 pre_vec.extend(card_pre_exec);
-                sends_mask |= ScopedSendTracker::effective_mask(crate::queues::SEND_COPIES, scoped_sends);
+                sends_mask |= ScopedSendTracker::effective_mask(crate::queues::SEND_COPIES, true);
             }
             if is_graphics
                 && !crate::draw::is_null_exec()
@@ -33005,16 +33005,12 @@ impl Host {
             }
         }
         let compute_send_mask_val = if late && queue == crate::queues::COMPUTE {
-            if scoped_sends {
-                compute_send_mask_for_runs(runs, own, card.is_some())
-            } else {
-                SEND_MASK_ALL
-            }
+            compute_send_mask_for_runs(runs, own, card.is_some())
         } else {
             SEND_MASK_ALL
         };
         let compute_sends_fence = if late && queue == crate::queues::COMPUTE {
-            self.scoped_sends.required_gfx_fence(compute_send_mask_val, scoped_sends)
+            self.scoped_sends.required_gfx_fence(compute_send_mask_val, true)
         } else {
             0
         };
@@ -33400,17 +33396,15 @@ impl Host {
                     let _order = card_order_guard.is_none().then(|| {
                         QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
                     });
-                    let split_send_mask = if scoped_sends {
+                    let split_send_mask = {
                         let mut mask = 0u8;
                         for &(a, b) in &async_partial_ranges {
                             mask |= compute_send_mask_for_runs(&runs[a..=b], false, false);
                         }
                         mask
-                    } else {
-                        SEND_MASK_ALL
                     };
                     let split_sends_fence =
-                        self.scoped_sends.required_gfx_fence(split_send_mask, scoped_sends);
+                        self.scoped_sends.required_gfx_fence(split_send_mask, true);
                     let out = self.send_graphics_with_async_windows(
                         &mut submitted,
                         &lists,
@@ -33438,7 +33432,7 @@ impl Host {
                             cur_frame,
                             uses_view_heap,
                             false,
-                            scoped_sends,
+                            true,
                         );
                     }
                     out.map(|(marks, last, _)| (marks, last))
@@ -33545,7 +33539,7 @@ impl Host {
                     cur_frame,
                     uses_view_heap,
                     touch.is_none(),
-                    scoped_sends,
+                    true,
                 );
             }
             if let Some(FlightTouch::Ready(t)) = touch.as_mut() {

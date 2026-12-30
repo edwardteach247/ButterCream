@@ -18,7 +18,7 @@
 
 use super::{
     ACCESS_COMMON, ACCESS_COPY_SOURCE, ACCESS_DEPTH_STENCIL_WRITE, ACCESS_NO_ACCESS,
-    ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, Global,
+    ACCESS_RENDER_TARGET, ACCESS_UNORDERED_ACCESS, Global,
     LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_GENERIC_READ, LAYOUT_RENDER_TARGET,
     LAYOUT_UNORDERED_ACCESS, SYNC_ALL, SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, SYNC_COPY,
     SYNC_DEPTH_STENCIL, SYNC_DRAW, SYNC_INDEX_INPUT, SYNC_NONE, SYNC_NON_PIXEL_SHADING,
@@ -189,6 +189,7 @@ pub(super) fn refine_textures(textures: &mut Vec<Texture>, _no_elide: &[bool]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::barriers::ACCESS_SHADER_RESOURCE;
 
     fn tex(sync: [u32; 2], access: [u32; 2], layout: [u32; 2]) -> Texture {
         Texture { sync, access, layout, resource: std::ptr::null_mut(), sub: [0; 6], flags: 0 }
