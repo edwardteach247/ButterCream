@@ -520,6 +520,7 @@ define_larp_flags! {
     "LARP_SOFT_BLOOM" => FlagCategory::UserSetting,
     "LARP_RT_MEGA_BINDLESS" => FlagCategory::BurnIn { expires: "8.5" },
     "LARP_RT_BUILD_INDIRECT" => FlagCategory::BurnIn { expires: "8.5" },
+    "LARP_NVAPI_OP98" => FlagCategory::BurnIn { expires: "8.7" },
     "LARP_RT_RETAINED_SOA" => FlagCategory::BurnIn { expires: "8.5" },
     "LARP_SPSC_SUBMIT" => FlagCategory::BurnIn { expires: "8.5" },
     "LARP_PTLAS" => FlagCategory::HwTier,
