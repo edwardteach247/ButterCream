@@ -19550,6 +19550,77 @@ fn relay_signal_stuck(queued_ms: u64, now: u64) -> bool {
     queued_ms != 0 && now.saturating_sub(queued_ms) >= RELAY_STUCK_WARN_MS
 }
 
+/// Classifies which queue head holds back a deferred `SideEvent::Signal` (`BNT-116`).
+/// Pure and allocation-free so `RelayStuck` WARNs fire with exact owner attribution.
+#[inline]
+fn relay_stuck_blocker(
+    after_number: u64,
+    q0_head: Option<(u64, u64, bool)>,
+    q1_head: Option<(u64, u64, bool)>,
+    completed: [u64; 2],
+    head_blocked: [bool; 2],
+) -> &'static str {
+    let q_reason = |q: usize, head: Option<(u64, u64, bool)>| -> u8 {
+        let Some((num, fence, _)) = head else { return 0 };
+        if num > after_number {
+            return 0;
+        }
+        if head_blocked[q] {
+            return 2; // host_back writeback guard
+        }
+        if fence > completed[q] {
+            return 1; // uncompleted GPU fence
+        }
+        0
+    };
+    let r0 = q_reason(0, q0_head);
+    let r1 = q_reason(1, q1_head);
+    match (r0, r1) {
+        (0, 0) => "landed_order_lag",
+        (1, 0) => "q0_fence",
+        (2, 0) => "q0_wb_guard",
+        (0, 1) => "q1_fence",
+        (0, 2) => "q1_wb_guard",
+        (2, _) | (_, 2) => "both_wb_guard",
+        _ => "both_fence",
+    }
+}
+
+#[cfg(test)]
+mod relay_stuck_tests {
+    use super::{relay_signal_stuck, relay_stuck_blocker};
+
+    #[test]
+    fn relay_stuck_blocker_identifies_queue_and_guard_owner() {
+        assert!(!relay_signal_stuck(100, 799));
+        assert!(relay_signal_stuck(100, 800));
+        assert_eq!(
+            relay_stuck_blocker(100, Some((100, 55, false)), None, [54, 10], [false, false]),
+            "q0_fence"
+        );
+        assert_eq!(
+            relay_stuck_blocker(100, Some((100, 50, true)), None, [54, 10], [true, false]),
+            "q0_wb_guard"
+        );
+        assert_eq!(
+            relay_stuck_blocker(100, Some((101, 55, false)), Some((100, 12, false)), [54, 11], [false, false]),
+            "q1_fence"
+        );
+        assert_eq!(
+            relay_stuck_blocker(100, Some((100, 55, false)), Some((100, 12, true)), [54, 12], [false, true]),
+            "both_wb_guard"
+        );
+        assert_eq!(
+            relay_stuck_blocker(100, Some((100, 55, false)), Some((100, 12, false)), [54, 11], [false, false]),
+            "both_fence"
+        );
+        assert_eq!(
+            relay_stuck_blocker(100, Some((105, 55, false)), None, [54, 10], [false, false]),
+            "landed_order_lag"
+        );
+    }
+}
+
 /// `LARP_FRAME_AHEAD`: true when the batch the relay is currently landing writes title memory.
 static BATCH_EFFECTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -20328,13 +20399,29 @@ fn relay_worker() {
                                             .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
                                             .is_ok()
                                     {
+                                        let q0_head = QUEUE_RINGS[0].peek_head_info();
+                                        let q1_head = QUEUE_RINGS[1].peek_head_info();
+                                        let blocker = relay_stuck_blocker(
+                                            after_number,
+                                            q0_head,
+                                            q1_head,
+                                            completed,
+                                            head_blocked,
+                                        );
                                         tracing::warn!(
+                                            blocker,
                                             queue = ?queue,
                                             after_number,
                                             safe_finished,
                                             waited_ms = now.saturating_sub(queued_ms),
                                             fence = format_args!("{fence:#x}"),
                                             value,
+                                            q0_head = ?q0_head,
+                                            q1_head = ?q1_head,
+                                            completed = ?completed,
+                                            head_blocked = ?head_blocked,
+                                            defer_wait = ?defer_wait,
+                                            unfinished_writers = unfinished_writers.len(),
                                             "RelayStuck: deferred fence signal waiting >=700 ms behind unlanded flight"
                                         );
                                     }
