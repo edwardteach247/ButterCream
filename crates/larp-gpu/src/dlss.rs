@@ -1313,7 +1313,7 @@ fn load_fg_host() -> Result<(Ngx, String), String> {
     let paths: &'static [*const u16] = Box::leak(
         folder.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
     );
-    let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
+    let log = dlss_log_enabled();
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
         paths: if paths.is_empty() { std::ptr::null() } else { paths.as_ptr() },
         path_count: paths.len() as u32,
@@ -1484,6 +1484,34 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     match unsafe { GetProcAddress(module as _, name.as_ptr().cast()) } {
         Some(f) => Ok(f as usize),
         None => Err(format!("the NGX core has no {}", name.to_string_lossy())),
+    }
+}
+
+/// Cached opt-in toggle for verbose NGX + per-evaluate input diagnostics (`LARP_DLSS_LOG=1`).
+fn dlss_log_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1"))
+}
+
+const DLSS_DIAG_DISPATCH_LIMIT: u64 = 8;
+
+/// Pure gate for rate-limited `LARP_DLSS_LOG=1` evaluate input diagnostics:
+/// emits whenever a feature is created, on the first steady post-`game_exposure`
+/// dispatch, and on the first [`DLSS_DIAG_DISPATCH_LIMIT`] dispatches.
+#[inline]
+const fn should_log_dlss_diag(enabled: bool, made_here: bool, steady_first: bool, seen: u64) -> bool {
+    enabled && (made_here || steady_first || seen < DLSS_DIAG_DISPATCH_LIMIT)
+}
+
+/// Pure label for the `ExposureTexture` source bound on a DLSS/RR evaluate call.
+#[inline]
+const fn exposure_source_label(rr: bool, game_exposure_used: bool, title_exposure_used: bool) -> &'static str {
+    if !rr && game_exposure_used {
+        "game_exposure"
+    } else if title_exposure_used {
+        "title_exposure"
+    } else {
+        "none"
     }
 }
 
@@ -1752,7 +1780,7 @@ pub fn prepare() -> Result<String, String> {
             .map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr())
             .collect(),
     );
-    let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
+    let log = dlss_log_enabled();
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
         paths: if paths.is_empty() { std::ptr::null() } else { paths.as_ptr() },
         path_count: paths.len() as u32,
@@ -2100,7 +2128,7 @@ fn jitter_phases(render_w: u32, output_w: u32) -> Option<u32> {
 /// width of `display`: NVIDIA's count, `ceil(8 * (display / render)^2)` using
 /// exact `u128::div_ceil` arithmetic, with a floor of 16 under SR and 32 while
 /// Ray Reconstruction is active (`70-fidelity d03c0b3`, `09-darner ae6d50b3`,
-/// `12-funk-larp 73be0b4`; `LARP_DLSS_JITTER_32=0|1` overrides).
+/// `12-funk-larp 73be0b4`).
 fn jitter_phase_count_with(render: u32, display: u32, floor_32: bool) -> i32 {
     // Exact integer arithmetic (`09-darner ae6d50b3`, `W15A-9`): avoid `f32::ceil()`
     // rounding jitter on exact ratios (e.g. 2.0x -> 32 instead of 33).
@@ -3011,6 +3039,11 @@ fn effective_auto_exposure(auto_exposure: bool, rr: bool) -> bool {
 /// a validated 1x1 game-own exposure texel (`00fae01469d3945d`) clears
 /// `DLSS_AUTO_EXPOSURE` and binds as `ExposureTexture`; otherwise SR falls back to
 /// the title's exposure texture or auto-exposure (`128-claudetheftauto-hustler`, GPL-3.0-or-later).
+///
+/// NOTE (`BNT-108` W37 audit): this is the primary remaining input divergence between
+/// DLSS-SR (`flags=0x0b`, `game_exposure` `00fae01469d3945d` bound) and DLSS-RR
+/// (`title_exposure=None`, `auto_exposure=false`); keep unchanged until Stage-2 A/B
+/// checks `SR-K` with `auto_exposure=true` vs `PRESET_M`.
 fn resolve_exposure_binding<T: Copy>(
     ctx_flags: u32,
     title_exposure: Option<T>,
@@ -3116,6 +3149,29 @@ fn emit_ngx_handback_barriers(list: &crate::host::HostList, common_touched: &[*m
     }
 }
 
+/// Computes `DLSS.Feature.Create.Flags` from FidelityFX context flags and the
+/// resolved `auto_exposure` state (shared by feature creation and `LARP_DLSS_LOG=1`).
+#[inline]
+const fn feature_create_flags(ctx_flags: u32, auto_exposure: bool) -> i32 {
+    let mut flags = 0;
+    if ctx_flags & FFX_HDR != 0 {
+        flags |= DLSS_IS_HDR;
+    }
+    if ctx_flags & FFX_DISPLAY_RESOLUTION_MV == 0 {
+        flags |= DLSS_MV_LOW_RES;
+    }
+    if ctx_flags & FFX_MV_JITTERED != 0 {
+        flags |= DLSS_MV_JITTERED;
+    }
+    if ctx_flags & FFX_DEPTH_INVERTED != 0 {
+        flags |= DLSS_DEPTH_INVERTED;
+    }
+    if auto_exposure {
+        flags |= DLSS_AUTO_EXPOSURE;
+    }
+    flags
+}
+
 /// Makes a feature on `list` for a render size up to `render` and an output
 /// of `output`.
 fn make_feature(
@@ -3142,22 +3198,7 @@ fn make_feature(
     }
     let map = Map { params, layout: ngx.layout };
     let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
-    let mut flags = 0;
-    if ctx.flags & FFX_HDR != 0 {
-        flags |= DLSS_IS_HDR;
-    }
-    if ctx.flags & FFX_DISPLAY_RESOLUTION_MV == 0 {
-        flags |= DLSS_MV_LOW_RES;
-    }
-    if ctx.flags & FFX_MV_JITTERED != 0 {
-        flags |= DLSS_MV_JITTERED;
-    }
-    if ctx.flags & FFX_DEPTH_INVERTED != 0 {
-        flags |= DLSS_DEPTH_INVERTED;
-    }
-    if auto_exposure {
-        flags |= DLSS_AUTO_EXPOSURE;
-    }
+    let flags = feature_create_flags(ctx.flags, auto_exposure);
     map.set_u32(c"CreationNodeMask", 1);
     map.set_u32(c"VisibilityNodeMask", 1);
     map.set_u32(c"Width", render[0]);
@@ -4172,7 +4213,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             title_reset
         };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-        let (result, reset, safe_scale, safe_jitter) = {
+        let (result, reset, safe_scale, safe_jitter, safe_pre, safe_delta) = {
             let _held = lock();
             if feature.history.skipped(dispatch) && !sr_title_reset {
                 static SAID: AtomicU64 = AtomicU64::new(0);
@@ -4248,8 +4289,54 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 list.mark_rr_eval();
             }
             feature.history.evaluated(dispatch, result, now);
-            (result, reset, safe_scale, safe_jitter)
+            (result, reset, safe_scale, safe_jitter, safe_pre, safe_delta)
         };
+        if dlss_log_enabled() {
+            static DIAG_SEEN: AtomicU64 = AtomicU64::new(0);
+            static SAID_STEADY: AtomicBool = AtomicBool::new(false);
+            let game_exp_used = !rr && game_exposure.is_some();
+            let steady_first = game_exp_used && !feature.auto_exposure && !SAID_STEADY.swap(true, Relaxed);
+            let seen = if !made_here && !steady_first {
+                DIAG_SEEN.fetch_add(1, Relaxed)
+            } else {
+                DIAG_SEEN.load(Relaxed)
+            };
+            if should_log_dlss_diag(true, made_here, steady_first, seen) {
+                let quality = perf_quality(render[0] as f32 / upscale[0].max(1) as f32);
+                let active_preset = if rr {
+                    ngx.rr_preset
+                } else {
+                    mode_preset_for_quality(ngx.mode_presets, quality)
+                };
+                let create_flags = feature_create_flags(ctx.flags, feature.auto_exposure);
+                tracing::info!(
+                    dispatch,
+                    rr,
+                    made_here,
+                    render = format_args!("{}x{}", render[0], render[1]),
+                    output = format_args!("{}x{}", upscale[0], upscale[1]),
+                    perf_quality = quality,
+                    preset = preset_name(active_preset),
+                    ctx_flags = format_args!("{:#x}", ctx.flags),
+                    create_flags = format_args!("{create_flags:#x}"),
+                    auto_exposure = feature.auto_exposure,
+                    mv_scale = format_args!("[{}, {}]", safe_scale[0], safe_scale[1]),
+                    jitter = format_args!("[{}, {}]", safe_jitter[0], safe_jitter[1]),
+                    raw_jitter = format_args!("[{}, {}]", raw_jitter[0], raw_jitter[1]),
+                    pre_exposure = safe_pre,
+                    raw_pre_exposure = pre_exposure,
+                    frame_ms = safe_delta,
+                    reset,
+                    sr_title_reset,
+                    title_reset,
+                    exposure_src = exposure_source_label(rr, game_exp_used, exposure.is_some()),
+                    exposure_val = ?game_exposure.as_ref().map(|(_, _, v)| *v),
+                    reactive_bound = reactive_bound.is_some(),
+                    result = format_args!("{result:#x}"),
+                    "DLSS: evaluate input diagnostic (LARP_DLSS_LOG=1)"
+                );
+            }
+        }
         {
             let mut common_touched = Vec::with_capacity(6);
             for title_res in [title_color, title_depth, title_vectors, title_out, title_exposure] {
@@ -5418,5 +5505,37 @@ mod jitter_sign_tests {
         assert!(!super::should_skip_cold_sr_in_menu(true, false, false, false));
         assert!(!super::should_skip_cold_sr_in_menu(true, true, false, true));
         assert!(!super::should_skip_cold_sr_in_menu(false, false, false, true));
+    }
+
+    #[test]
+    fn bnt108_dlss_diag_helpers_and_create_flags_contract() {
+        use super::{
+            DLSS_DIAG_DISPATCH_LIMIT, FFX_AUTO_EXPOSURE, FFX_DEPTH_INVERTED,
+            FFX_DISPLAY_RESOLUTION_MV, FFX_HDR, FFX_MV_JITTERED, exposure_source_label,
+            feature_create_flags, should_log_dlss_diag,
+        };
+
+        let ctx_flags = FFX_HDR | FFX_DEPTH_INVERTED | FFX_AUTO_EXPOSURE;
+        assert_eq!(ctx_flags, 0x29);
+        assert_eq!(feature_create_flags(ctx_flags, true), 0x4b);
+        assert_eq!(feature_create_flags(ctx_flags, false), 0x0b);
+        assert_eq!(
+            feature_create_flags(ctx_flags | FFX_DISPLAY_RESOLUTION_MV | FFX_MV_JITTERED, false),
+            0x0d
+        );
+
+        assert_eq!(exposure_source_label(false, true, false), "game_exposure");
+        assert_eq!(exposure_source_label(false, true, true), "game_exposure");
+        assert_eq!(exposure_source_label(false, false, true), "title_exposure");
+        assert_eq!(exposure_source_label(false, false, false), "none");
+        assert_eq!(exposure_source_label(true, true, false), "none");
+        assert_eq!(exposure_source_label(true, true, true), "title_exposure");
+
+        assert!(!should_log_dlss_diag(false, true, true, 0));
+        assert!(should_log_dlss_diag(true, false, false, 0));
+        assert!(should_log_dlss_diag(true, false, false, DLSS_DIAG_DISPATCH_LIMIT - 1));
+        assert!(!should_log_dlss_diag(true, false, false, DLSS_DIAG_DISPATCH_LIMIT));
+        assert!(should_log_dlss_diag(true, true, false, DLSS_DIAG_DISPATCH_LIMIT + 50));
+        assert!(should_log_dlss_diag(true, false, true, DLSS_DIAG_DISPATCH_LIMIT + 50));
     }
 }
