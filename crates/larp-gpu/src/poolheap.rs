@@ -882,25 +882,47 @@ pub(crate) fn span_of(resource: &ID3D12Resource) -> Option<(usize, u64, u64)> {
 const DEFAULT_SLAB_BYTES: u64 = 128 << 20;
 const DEFAULT_SLAB_BYTES_ULTRA_LOW_VRAM: u64 = 64 << 20;
 const DEFAULT_ALIAS_HEAP_MAX_MB: u64 = 512;
+const DEFAULT_ALIAS_HEAP_MAX_MB_10G_OR_LESS: u64 = 64;
+const ALIAS_HEAP_10G_BUDGET_BYTES: u64 = 10_240 << 20;
 const BOOT_SLAB_ALIGN: u64 = 4 << 20;
 
-fn is_ultra_low_vram() -> bool {
+fn local_vram_budget() -> u64 {
     crate::cardmem::cached_figures()
         .or_else(crate::cardmem::figures)
-        .is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget))
+        .map_or(0, |f| f.budget)
+}
+
+fn is_ultra_low_vram() -> bool {
+    crate::texheap::is_ultra_low_vram_budget(local_vram_budget())
+}
+
+/// True when DXGI reports a non-zero local budget `<= 10 GiB` (`10,240 MiB`),
+/// capping the default alias-heap slab max to `64 MiB` (`NS3-8.2` `S-09`).
+#[inline]
+const fn is_alias_heap_capped_vram_budget(budget: u64) -> bool {
+    budget > 0 && budget <= ALIAS_HEAP_10G_BUDGET_BYTES
 }
 
 /// Resolves the maximum placed alias-pool heap size (`LARP_ALIAS_HEAP_MAX_MB`,
-/// default `512 MiB`, `0` disables the extra cap — `60-vodka-rdna c020da7`, `W16C-3`).
-fn alias_heap_max_bytes_for(raw: Option<&str>) -> u64 {
+/// default `64 MiB` for `<= 10 GiB` local VRAM budgets and `512 MiB` above
+/// `10 GiB`, `0` disables the extra cap — `60-vodka-rdna c020da7`, `W16C-3`, `S-09`).
+fn alias_heap_max_bytes_for(raw: Option<&str>, budget: u64) -> u64 {
     match raw.and_then(|v| v.trim().parse::<u64>().ok()) {
         Some(0) => 0,
         Some(mb) => mb.clamp(32, 4096) << 20,
+        None if is_alias_heap_capped_vram_budget(budget) => {
+            DEFAULT_ALIAS_HEAP_MAX_MB_10G_OR_LESS << 20
+        }
         None => DEFAULT_ALIAS_HEAP_MAX_MB << 20,
     }
 }
 
-fn effective_slab_bytes_for(slab_raw: Option<&str>, max_raw: Option<&str>, ultra_low_vram: bool) -> u64 {
+fn effective_slab_bytes_for(
+    slab_raw: Option<&str>,
+    max_raw: Option<&str>,
+    ultra_low_vram: bool,
+    budget: u64,
+) -> u64 {
     let default_slab = if ultra_low_vram {
         DEFAULT_SLAB_BYTES_ULTRA_LOW_VRAM
     } else {
@@ -911,7 +933,7 @@ fn effective_slab_bytes_for(slab_raw: Option<&str>, max_raw: Option<&str>, ultra
         Some(mb) => mb.clamp(32, 512) << 20,
         None => default_slab,
     };
-    let max_bytes = alias_heap_max_bytes_for(max_raw);
+    let max_bytes = alias_heap_max_bytes_for(max_raw, budget);
     match (slab, max_bytes) {
         (0, 0) => 0,
         (0, m) => m,
@@ -940,8 +962,14 @@ fn slab_bytes() -> u64 {
     }
     let slab_raw = std::env::var("LARP_POOLHEAP_SLAB_MB").ok();
     let max_raw = std::env::var("LARP_ALIAS_HEAP_MAX_MB").ok();
-    let ultra_low_vram = is_ultra_low_vram();
-    let bytes = effective_slab_bytes_for(slab_raw.as_deref(), max_raw.as_deref(), ultra_low_vram);
+    let budget = local_vram_budget();
+    let ultra_low_vram = crate::texheap::is_ultra_low_vram_budget(budget);
+    let bytes = effective_slab_bytes_for(
+        slab_raw.as_deref(),
+        max_raw.as_deref(),
+        ultra_low_vram,
+        budget,
+    );
     let budget_ready = slab_raw.is_some()
         || max_raw.is_some()
         || crate::cardmem::cached_figures().is_some_and(|f| f.budget > 0);
@@ -951,6 +979,7 @@ fn slab_bytes() -> u64 {
     *BYTES.get_or_init(|| {
         tracing::info!(
             slab_mb = bytes >> 20,
+            budget_mb = budget >> 20,
             ultra_low_vram,
             "alias pool: max placed heap split size (LARP_POOLHEAP_SLAB_MB / LARP_ALIAS_HEAP_MAX_MB)"
         );
@@ -6174,23 +6203,45 @@ mod tests {
     }
 
     #[test]
-    fn alias_heap_max_mb_caps_slab_bytes_and_defaults_to_512_mib() {
+    fn alias_heap_max_mb_caps_slab_bytes_and_defaults_to_64_on_10g_or_less() {
         use super::{
-            DEFAULT_SLAB_BYTES, DEFAULT_SLAB_BYTES_ULTRA_LOW_VRAM, effective_slab_bytes_for,
-            prewarm_count_for,
+            DEFAULT_SLAB_BYTES, DEFAULT_SLAB_BYTES_ULTRA_LOW_VRAM, alias_heap_max_bytes_for,
+            effective_slab_bytes_for, prewarm_count_for,
         };
-        assert_eq!(effective_slab_bytes_for(None, None, false), DEFAULT_SLAB_BYTES);
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        // `S-09`: default alias-heap max caps at 64 MiB for `<= 10 GiB` budgets and 512 MiB above.
+        assert_eq!(alias_heap_max_bytes_for(None, 3 * GIB), 64 * MIB);
+        assert_eq!(alias_heap_max_bytes_for(None, 4_608 * MIB), 64 * MIB);
+        assert_eq!(alias_heap_max_bytes_for(None, 8 * GIB), 64 * MIB);
+        assert_eq!(alias_heap_max_bytes_for(None, 10 * GIB), 64 * MIB);
+        assert_eq!(alias_heap_max_bytes_for(None, 10_241 * MIB), 512 * MIB);
+        assert_eq!(alias_heap_max_bytes_for(None, 12 * GIB), 512 * MIB);
+        assert_eq!(alias_heap_max_bytes_for(None, 16 * GIB), 512 * MIB);
+        assert_eq!(alias_heap_max_bytes_for(None, 0), 512 * MIB);
+        // Explicit `LARP_ALIAS_HEAP_MAX_MB` override always wins.
+        assert_eq!(alias_heap_max_bytes_for(Some("256"), 8 * GIB), 256 * MIB);
+        assert_eq!(alias_heap_max_bytes_for(Some("0"), 8 * GIB), 0);
+        assert_eq!(alias_heap_max_bytes_for(Some("32"), 16 * GIB), 32 * MIB);
+
+        assert_eq!(effective_slab_bytes_for(None, None, false, 12 * GIB), DEFAULT_SLAB_BYTES);
+        assert_eq!(effective_slab_bytes_for(None, None, false, 16 * GIB), DEFAULT_SLAB_BYTES);
+        assert_eq!(effective_slab_bytes_for(None, None, false, 8 * GIB), 64 * MIB);
+        assert_eq!(effective_slab_bytes_for(None, None, false, 10 * GIB), 64 * MIB);
         assert_eq!(
-            effective_slab_bytes_for(None, None, true),
+            effective_slab_bytes_for(None, None, true, 3 * GIB),
             DEFAULT_SLAB_BYTES_ULTRA_LOW_VRAM
         );
-        assert_eq!(effective_slab_bytes_for(Some("0"), None, false), 512 << 20);
-        assert_eq!(effective_slab_bytes_for(Some("0"), Some("0"), false), 0);
-        assert_eq!(effective_slab_bytes_for(Some("512"), Some("256"), false), 256 << 20);
-        assert_eq!(effective_slab_bytes_for(Some("64"), Some("512"), false), 64 << 20);
-        assert_eq!(effective_slab_bytes_for(Some("256"), Some("0"), false), 256 << 20);
-        assert_eq!(effective_slab_bytes_for(Some("128"), None, true), 128 << 20);
-        assert_eq!(effective_slab_bytes_for(None, Some("32"), true), 32 << 20);
+        assert_eq!(effective_slab_bytes_for(Some("0"), None, false, 12 * GIB), 512 * MIB);
+        assert_eq!(effective_slab_bytes_for(Some("0"), None, false, 8 * GIB), 64 * MIB);
+        assert_eq!(effective_slab_bytes_for(Some("0"), Some("0"), false, 8 * GIB), 0);
+        assert_eq!(effective_slab_bytes_for(Some("512"), Some("256"), false, 8 * GIB), 256 * MIB);
+        assert_eq!(effective_slab_bytes_for(Some("64"), Some("512"), false, 12 * GIB), 64 * MIB);
+        assert_eq!(effective_slab_bytes_for(Some("256"), Some("0"), false, 8 * GIB), 256 * MIB);
+        assert_eq!(effective_slab_bytes_for(Some("128"), None, true, 3 * GIB), 64 * MIB);
+        assert_eq!(effective_slab_bytes_for(Some("128"), Some("512"), true, 3 * GIB), 128 * MIB);
+        assert_eq!(effective_slab_bytes_for(None, Some("32"), true, 3 * GIB), 32 * MIB);
 
         assert_eq!(prewarm_count_for(None, true, true, true), 0);
         assert_eq!(prewarm_count_for(None, false, true, true), 0);

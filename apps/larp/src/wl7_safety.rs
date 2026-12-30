@@ -41,10 +41,12 @@ struct InstallSummary {
     wl_s06_no_model_bit: bool,
     wl_s06_object_flag: bool,
     wl_a05_cutscene: bool,
+    bnt126_shop_ctx: bool,
+    bnt127_pool_dag: bool,
 }
 
 impl InstallSummary {
-    const TOTAL: usize = 11;
+    const TOTAL: usize = 13;
 
     fn placed(self) -> usize {
         [
@@ -59,6 +61,8 @@ impl InstallSummary {
             self.wl_s06_no_model_bit,
             self.wl_s06_object_flag,
             self.wl_a05_cutscene,
+            self.bnt126_shop_ctx,
+            self.bnt127_pool_dag,
         ]
         .into_iter()
         .filter(|&ok| ok)
@@ -947,6 +951,221 @@ unsafe fn install_wl_a05_cutscene(base: usize, image_size: usize) -> bool {
 }
 
 // ============================================================================
+// 9. `BNT-126` (GH #92 `shop_menu` null `grcContext` guard on `+0x0290_B11F`)
+// ============================================================================
+
+#[cfg(windows)]
+static BNT126_CALLEE_AT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(windows)]
+static BNT126_NULL_CTX_WARNED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn should_skip_bnt126_call(tls_block: usize, read_grc_ctx: impl FnOnce(usize) -> usize) -> bool {
+    tls_block == 0 || read_grc_ctx(tls_block) == 0
+}
+
+#[cfg(windows)]
+#[cold]
+#[inline(never)]
+fn warn_bnt126_null_ctx_once(tls_block: usize) {
+    if !BNT126_NULL_CTX_WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            tls_block = format_args!("{tls_block:#x}"),
+            "wl7_safety: BNT-126 skipped +0x5cd5f10 call at +0x290b11f (null grcContext in TLS+0x12a8)"
+        );
+    }
+}
+
+#[cfg(windows)]
+extern "system" fn bnt126_shop_menu_call_guard() {
+    let callee = BNT126_CALLEE_AT.load(Ordering::Acquire);
+    if callee == 0 {
+        return;
+    }
+    // SAFETY: reads calling thread's redirected title TLS block (`gs:[0x1480+slot]` or `gs:[0x58][idx]`).
+    let tls_block = unsafe { larp_loader::current_title_tls_block() };
+    if should_skip_bnt126_call(tls_block, |blk| unsafe {
+        ((blk + rva::bnt126::GRC_CONTEXT_TLS_OFF) as *const usize).read()
+    }) {
+        warn_bnt126_null_ctx_once(tls_block);
+        return;
+    }
+    // SAFETY: verified retail 1.0.2.1 0-arg void Win64 helper (`+0x5cd5f10`).
+    let f: unsafe extern "system" fn() = unsafe { std::mem::transmute(callee) };
+    unsafe { f() };
+}
+
+#[cfg(windows)]
+unsafe fn install_bnt126_shop_ctx(base: usize, image_size: usize) -> bool {
+    use rva::bnt126 as s;
+    if !unsafe {
+        matches_rva(base, image_size, s::CALL_SITE_RVA, &s::CALL_SITE_ORIG)
+            && matches_rva(base, image_size, s::CALLEE_RVA, &s::CALLEE_ENTRY)
+    } {
+        tracing::warn!("wl7_safety: BNT-126 call site bytes mismatch; skipped");
+        return false;
+    }
+    BNT126_CALLEE_AT.store(resolve_rva(base, s::CALLEE_RVA), Ordering::Release);
+    // SAFETY: verified direct `E8` call site on retail 1.0.2.1 before title threads run.
+    match unsafe {
+        larp_loader::call_site(
+            resolve_rva(base, s::CALL_SITE_RVA),
+            &s::CALL_SITE_ORIG,
+            bnt126_shop_menu_call_guard as *const () as usize,
+        )
+    } {
+        Ok(()) => {
+            tracing::info!("wl7_safety: BNT-126 shop_menu null grcContext caller guard active");
+            true
+        }
+        Err(e) => {
+            tracing::warn!(%e, "wl7_safety: BNT-126 call_site patch failed");
+            false
+        }
+    }
+}
+
+// ============================================================================
+// 10. `BNT-127` (GH #92 stale pool handle NULL deref in `+0x0537_B210`)
+// ============================================================================
+
+type Bnt127RefFn = unsafe extern "system" fn(*mut u8, u32) -> u32;
+type Bnt127LookupFn = unsafe extern "system" fn(u16) -> *mut u8;
+type Bnt127PropagateFn = unsafe extern "system" fn(*mut u8, u32, u32);
+
+#[cfg(windows)]
+static BNT127_INC_REF_AT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(windows)]
+static BNT127_DEC_REF_AT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(windows)]
+static BNT127_POOL_LOOKUP_AT: AtomicUsize = AtomicUsize::new(0);
+static BNT127_NULL_CHILD_WARNED: AtomicBool = AtomicBool::new(false);
+
+#[cold]
+#[inline(never)]
+fn warn_bnt127_null_child_once(handle: u16, index: u32, count: u32) {
+    if !BNT127_NULL_CHILD_WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            handle,
+            index,
+            count,
+            "wl7_safety: BNT-127 skipped null child from stale pool handle in +0x537b210"
+        );
+    }
+}
+
+/// Safe Rust equivalent of retail `1.0.2.1` `+0x537B210`: updates `arg3` (`+1`)
+/// and `arg2` (`-1`) refcounts in exact title order, then walks `u16` child
+/// handles skipping any handle whose `+0x5297A90` lookup returns NULL.
+///
+/// # Safety
+/// `this` must be null or a valid node matching `+0x537B210`'s layout; helper
+/// function pointers must match retail `1.0.2.1` ABI.
+unsafe fn bnt127_propagate_ref_inner(
+    this: *mut u8,
+    arg2: u32,
+    arg3: u32,
+    inc_ref: Bnt127RefFn,
+    dec_ref: Bnt127RefFn,
+    pool_lookup: Bnt127LookupFn,
+) {
+    use rva::bnt127 as s;
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: verified instruction order `+0x537B21F..+0x537B237` (`inc(arg3)` then `dec(arg2)`).
+    unsafe {
+        inc_ref(this, arg3);
+        dec_ref(this, arg2);
+        let count = this.byte_add(s::CHILD_COUNT_OFF).cast::<u32>().read_unaligned();
+        if count == 0 {
+            return;
+        }
+        let children = this
+            .byte_add(s::CHILD_ARRAY_OFF)
+            .cast::<*const u16>()
+            .read_unaligned();
+        if children.is_null() {
+            return;
+        }
+        for i in 0..count as usize {
+            let handle = children.add(i).read_unaligned();
+            let child = pool_lookup(handle);
+            if child.is_null() {
+                warn_bnt127_null_child_once(handle, i as u32, count);
+                continue;
+            }
+            let vtbl = child.cast::<*const usize>().read_unaligned();
+            if vtbl.is_null() {
+                warn_bnt127_null_child_once(handle, i as u32, count);
+                continue;
+            }
+            let target = vtbl.byte_add(s::VTABLE_PROPAGATE_OFF).read_unaligned();
+            if target == 0 {
+                continue;
+            }
+            let f: Bnt127PropagateFn = std::mem::transmute(target);
+            f(child, arg2, arg3);
+        }
+    }
+}
+
+#[cfg(windows)]
+extern "system" fn bnt127_propagate_ref_guard(this: *mut u8, arg2: u32, arg3: u32) {
+    let inc_at = BNT127_INC_REF_AT.load(Ordering::Acquire);
+    let dec_at = BNT127_DEC_REF_AT.load(Ordering::Acquire);
+    let lookup_at = BNT127_POOL_LOOKUP_AT.load(Ordering::Acquire);
+    if inc_at == 0 || dec_at == 0 || lookup_at == 0 {
+        return;
+    }
+    // SAFETY: verified retail 1.0.2.1 helper addresses stored during `install_bnt127_pool_dag`.
+    unsafe {
+        bnt127_propagate_ref_inner(
+            this,
+            arg2,
+            arg3,
+            std::mem::transmute::<usize, Bnt127RefFn>(inc_at),
+            std::mem::transmute::<usize, Bnt127RefFn>(dec_at),
+            std::mem::transmute::<usize, Bnt127LookupFn>(lookup_at),
+        );
+    }
+}
+
+#[cfg(windows)]
+unsafe fn install_bnt127_pool_dag(base: usize, image_size: usize) -> bool {
+    use rva::bnt127 as s;
+    if !unsafe {
+        matches_rva(base, image_size, s::PROPAGATE_RVA, &s::PROPAGATE_PROLOGUE)
+            && matches_rva(base, image_size, s::INC_REF_RVA, &s::INC_REF_ENTRY)
+            && matches_rva(base, image_size, s::DEC_REF_RVA, &s::DEC_REF_ENTRY)
+            && matches_rva(base, image_size, s::POOL_LOOKUP_RVA, &s::POOL_LOOKUP_ENTRY)
+    } {
+        tracing::warn!("wl7_safety: BNT-127 bytes mismatch; skipped");
+        return false;
+    }
+    BNT127_INC_REF_AT.store(resolve_rva(base, s::INC_REF_RVA), Ordering::Release);
+    BNT127_DEC_REF_AT.store(resolve_rva(base, s::DEC_REF_RVA), Ordering::Release);
+    BNT127_POOL_LOOKUP_AT.store(resolve_rva(base, s::POOL_LOOKUP_RVA), Ordering::Release);
+    // SAFETY: verified 0x82-byte `.pdata` function; first 6 bytes are three whole `push` instructions.
+    match unsafe {
+        larp_loader::replace(
+            resolve_rva(base, s::PROPAGATE_RVA),
+            &s::PROPAGATE_PROLOGUE[..s::PROPAGATE_ENTRY_LEN],
+            bnt127_propagate_ref_guard as *const () as usize,
+        )
+    } {
+        Ok(()) => {
+            tracing::info!("wl7_safety: BNT-127 stale pool handle null guard active (+0x537b210)");
+            true
+        }
+        Err(e) => {
+            tracing::warn!(%e, "wl7_safety: BNT-127 replace failed");
+            false
+        }
+    }
+}
+
+// ============================================================================
 // Entry point
 // ============================================================================
 
@@ -987,6 +1206,8 @@ pub fn install(blake3_hex: &str, base: usize, image_size: usize, is_series_s: bo
                 wl_s06_no_model_bit: no_model_bit,
                 wl_s06_object_flag: install_wl_s06_object_flag(base, image_size),
                 wl_a05_cutscene: install_wl_a05_cutscene(base, image_size),
+                bnt126_shop_ctx: install_bnt126_shop_ctx(base, image_size),
+                bnt127_pool_dag: install_bnt127_pool_dag(base, image_size),
             }
         };
         tracing::info!(
@@ -1256,5 +1477,113 @@ mod tests {
         // Wrong build hash or empty image never dereferences `base`.
         install("not-retail-build", 0, 0, false);
         install(BuildId::RETAIL_1_0_2_1.blake3_hex, 0, 0, true);
+    }
+
+    #[test]
+    fn bnt126_null_grc_context_predicate_skips_missing_tls_or_ctx() {
+        assert!(should_skip_bnt126_call(0, |_| unreachable!("null tls skips read")));
+        assert!(should_skip_bnt126_call(0x1000, |_| 0));
+        assert!(!should_skip_bnt126_call(0x1000, |blk| {
+            assert_eq!(blk, 0x1000);
+            0x2000
+        }));
+    }
+
+    #[test]
+    fn bnt127_propagate_ref_skips_null_child_and_invokes_valid_children() {
+        use std::sync::Mutex;
+
+        #[repr(C)]
+        struct FakeChild {
+            vtbl: *const usize,
+            id: u32,
+        }
+        #[repr(C, align(8))]
+        struct FakeNode([u8; 0x28]);
+
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
+        static EVENTS: Mutex<Vec<(u8, u32, u32)>> = Mutex::new(Vec::new());
+        static CHILD_A: AtomicUsize = AtomicUsize::new(0);
+        static CHILD_B: AtomicUsize = AtomicUsize::new(0);
+        static CHILD_NULL_VTBL: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "system" fn mock_inc(_this: *mut u8, arg3: u32) -> u32 {
+            EVENTS.lock().unwrap().push((1, arg3, 0));
+            1
+        }
+        unsafe extern "system" fn mock_dec(_this: *mut u8, arg2: u32) -> u32 {
+            EVENTS.lock().unwrap().push((2, arg2, 0));
+            0
+        }
+        unsafe extern "system" fn mock_lookup(handle: u16) -> *mut u8 {
+            match handle {
+                10 => CHILD_A.load(Ordering::Acquire) as *mut u8,
+                20 => CHILD_B.load(Ordering::Acquire) as *mut u8,
+                30 => CHILD_NULL_VTBL.load(Ordering::Acquire) as *mut u8,
+                _ => std::ptr::null_mut(),
+            }
+        }
+        unsafe extern "system" fn mock_child_propagate(child: *mut u8, arg2: u32, arg3: u32) {
+            // SAFETY: valid test `FakeChild`.
+            let id = unsafe { (*child.cast::<FakeChild>()).id };
+            EVENTS.lock().unwrap().push((3, id, (arg2 << 16) | arg3));
+        }
+
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        EVENTS.lock().unwrap().clear();
+
+        let mut vtbl = [0usize; 12];
+        vtbl[rva::bnt127::VTABLE_PROPAGATE_OFF / size_of::<usize>()] =
+            mock_child_propagate as *const () as usize;
+        let mut child_a = FakeChild { vtbl: vtbl.as_ptr(), id: 100 };
+        let mut child_b = FakeChild { vtbl: vtbl.as_ptr(), id: 200 };
+        let mut child_null_vtbl = FakeChild { vtbl: std::ptr::null(), id: 300 };
+        CHILD_A.store((&raw mut child_a) as usize, Ordering::Release);
+        CHILD_B.store((&raw mut child_b) as usize, Ordering::Release);
+        CHILD_NULL_VTBL.store((&raw mut child_null_vtbl) as usize, Ordering::Release);
+
+        // Null `this` is a safe no-op.
+        unsafe {
+            bnt127_propagate_ref_inner(std::ptr::null_mut(), 2, 5, mock_inc, mock_dec, mock_lookup);
+        }
+        assert!(EVENTS.lock().unwrap().is_empty());
+
+        // Non-zero count with null children array updates refcounts and exits cleanly.
+        let mut node = FakeNode([0u8; 0x28]);
+        unsafe {
+            node.0
+                .as_mut_ptr()
+                .byte_add(rva::bnt127::CHILD_COUNT_OFF)
+                .cast::<u32>()
+                .write_unaligned(3);
+            bnt127_propagate_ref_inner(node.0.as_mut_ptr(), 2, 5, mock_inc, mock_dec, mock_lookup);
+        }
+        assert_eq!(*EVENTS.lock().unwrap(), vec![(1, 5, 0), (2, 2, 0)]);
+
+        // Mixed handles: valid (10), stale null (0x1234), null vtable (30), valid (20).
+        EVENTS.lock().unwrap().clear();
+        let handles: [u16; 4] = [10, 0x1234, 30, 20];
+        unsafe {
+            node.0
+                .as_mut_ptr()
+                .byte_add(rva::bnt127::CHILD_COUNT_OFF)
+                .cast::<u32>()
+                .write_unaligned(handles.len() as u32);
+            node.0
+                .as_mut_ptr()
+                .byte_add(rva::bnt127::CHILD_ARRAY_OFF)
+                .cast::<*const u16>()
+                .write_unaligned(handles.as_ptr());
+            bnt127_propagate_ref_inner(node.0.as_mut_ptr(), 3, 7, mock_inc, mock_dec, mock_lookup);
+        }
+        assert_eq!(
+            *EVENTS.lock().unwrap(),
+            vec![
+                (1, 7, 0),
+                (2, 3, 0),
+                (3, 100, (3 << 16) | 7),
+                (3, 200, (3 << 16) | 7),
+            ]
+        );
     }
 }

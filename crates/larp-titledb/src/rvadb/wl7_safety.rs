@@ -467,6 +467,62 @@ pub mod veh_gone {
     ];
 }
 
+/// `BNT-126` (GH #92 `shop_menu`): sole call site (`+0x290B11F`) into
+/// `+0x5CD5F10`, which reads `grcContext = *(TLS[0] + 0x12A8)` without a null
+/// check before calling `+0x4E3D460` (`vic_PushDynamicCbvGraphics`),
+/// `+0x4DA8E20`, and writing `[rsi + rbx*2 + 0x70C0] = 0`.
+pub mod bnt126 {
+    /// `.pdata [0x290b0a0..0x290b132]`: `call +0x5cd5f10`.
+    pub const CALL_SITE_RVA: usize = 0x0290_B11F;
+    pub const CALL_SITE_ORIG: [u8; 5] = [0xE8, 0xEC, 0xAD, 0x3C, 0x03];
+    /// `.pdata [0x5cd5f10..0x5cd607b]`: 0-arg void Win64 helper.
+    pub const CALLEE_RVA: usize = 0x05CD_5F10;
+    pub const CALLEE_ENTRY: [u8; 10] = [
+        0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xF0, 0x00, 0x00, 0x00,
+    ];
+    /// Offset of the active `grcContext` pointer in the title's static TLS block.
+    pub const GRC_CONTEXT_TLS_OFF: usize = 0x12A8;
+}
+
+/// `BNT-127` (GH #92): stale pool handle generation mismatch causes
+/// `+0x5297A90` to return NULL inside `+0x537B210`'s child DAG walk, faulting
+/// at `+0x537B25B` (`mov rcx, [rax]`).
+pub mod bnt127 {
+    /// `.pdata [0x537b210..0x537b292]` (len `0x82`), vtable-dispatched
+    /// `(this: *mut u8, arg2: u32, arg3: u32)`.
+    pub const PROPAGATE_RVA: usize = 0x0537_B210;
+    pub const PROPAGATE_LEN: usize = 0x82;
+    pub const PROPAGATE_PROLOGUE: [u8; 24] = [
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57,
+        0x53, 0x48, 0x83, 0xEC, 0x28, 0x89, 0xD7, 0x44,
+        0x89, 0xC2, 0x44, 0x89, 0xC6, 0x48, 0x89, 0xCB,
+    ];
+    /// Whole instructions for `replace`: `push r15; push r14; push r12` (6 B).
+    pub const PROPAGATE_ENTRY_LEN: usize = 6;
+    /// Helper at `+0x5297B80`: `lock xadd word [rcx + rdx*2 + 0x08], +1`.
+    pub const INC_REF_RVA: usize = 0x0529_7B80;
+    pub const INC_REF_ENTRY: [u8; 16] = [
+        0x48, 0x63, 0xD2, 0x66, 0xB8, 0x01, 0x00, 0x66,
+        0xF0, 0x0F, 0xC1, 0x44, 0x51, 0x08, 0xFF, 0xC0,
+    ];
+    /// Helper at `+0x4EA56B0`: `lock xadd word [rcx + rdx*2 + 0x08], -1`.
+    pub const DEC_REF_RVA: usize = 0x04EA_56B0;
+    pub const DEC_REF_ENTRY: [u8; 16] = [
+        0x48, 0x63, 0xD2, 0x66, 0xB8, 0xFF, 0xFF, 0x66,
+        0xF0, 0x0F, 0xC1, 0x44, 0x51, 0x08, 0xFF, 0xC8,
+    ];
+    /// Pool handle lookup (`u16 -> *mut u8`, returns NULL on gen mismatch).
+    pub const POOL_LOOKUP_RVA: usize = 0x0529_7A90;
+    pub const POOL_LOOKUP_ENTRY: [u8; 10] = [
+        0x66, 0x83, 0xF9, 0xFD, 0x0F, 0x86, 0x16, 0x00, 0x00, 0x00,
+    ];
+    /// Direct-call devirtualized child target (`lea r12, [rip+0x4f]` at `+0x537B24A`).
+    pub const CHILD_FAST_TARGET_RVA: usize = 0x0537_B2A0;
+    pub const CHILD_COUNT_OFF: usize = 0x1C;
+    pub const CHILD_ARRAY_OFF: usize = 0x20;
+    pub const VTABLE_PROPAGATE_OFF: usize = 0x50;
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -649,5 +705,29 @@ mod tests {
             }
         }
         assert_eq!(all_rvas.len(), 49 + 5 + 7 + 9);
+    }
+
+    #[test]
+    fn bnt126_and_bnt127_targets_and_prologues_match_retail() {
+        assert_eq!(bnt126::CALL_SITE_ORIG[0], 0xE8);
+        assert_eq!(
+            decode_rel32(
+                bnt126::CALL_SITE_RVA,
+                5,
+                bnt126::CALL_SITE_ORIG[1..5].try_into().unwrap(),
+            ),
+            bnt126::CALLEE_RVA
+        );
+        assert_eq!(bnt126::GRC_CONTEXT_TLS_OFF, 0x12A8);
+        assert_eq!(bnt127::PROPAGATE_LEN, 0x82);
+        assert_eq!(bnt127::PROPAGATE_ENTRY_LEN, 6);
+        assert_eq!(
+            &bnt127::PROPAGATE_PROLOGUE[..bnt127::PROPAGATE_ENTRY_LEN],
+            &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54]
+        );
+        assert_eq!(bnt127::INC_REF_RVA, 0x0529_7B80);
+        assert_eq!(bnt127::DEC_REF_RVA, 0x04EA_56B0);
+        assert_eq!(bnt127::POOL_LOOKUP_RVA, 0x0529_7A90);
+        assert_eq!(bnt127::CHILD_FAST_TARGET_RVA, 0x0537_B2A0);
     }
 }

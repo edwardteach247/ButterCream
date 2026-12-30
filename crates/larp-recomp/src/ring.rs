@@ -16,6 +16,8 @@
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::{Relaxed, Release}};
 
+use larp_titledb::rvadb::recomp::ring as ring_rva;
+
 use super::{FunctionTarget, RecompStatus};
 
 // ---------------------------------------------------------------------------
@@ -418,14 +420,62 @@ unsafe extern "win64" fn recomp_set_bound_srv_enc(ctx: *mut u8, encoded_slot: u1
     unsafe { set_bound_ring_ptr_inner(ctx, usize::from(encoded_slot >> 2), new_ptr, 1, BOUND_SRV_TABLE_OFF) }
 }
 
+type WriteDynamicCbvRecFn = unsafe extern "win64" fn(*mut u8, u32, u64, u32, u32);
+
+/// Replacement for `vic_PushDynamicCbvGraphics` (`+0x378c0`, called via the
+/// `+0x4e3d460` thunk which adds `GFX_RING_CTX_OFFSET` to `base_ctx`).
+///
+/// Guards null `grcContext` (`ctx_ring <= GFX_RING_CTX_OFFSET`), null `src`
+/// (when `len > 0`), and null ring allocations before `memcpy` and
+/// `vic_WriteDynamicCbvRecordGraphics` (`+0x4da8e70`) (`BNT-126`, GH #92).
+unsafe extern "win64" fn recomp_push_dynamic_cbv_gfx(
+    ctx_ring: *mut u8,
+    reg_code: u32,
+    src: *const u8,
+    len: u32,
+) -> *mut u8 {
+    if ctx_ring.is_null() || (ctx_ring as usize) <= GFX_RING_CTX_OFFSET {
+        return null_base_ctx_cold(GFX_RING_CTX_OFFSET, len, 16);
+    }
+    if src.is_null() && len > 0 {
+        return std::ptr::null_mut();
+    }
+    let base_ctx = ctx_ring.wrapping_sub(GFX_RING_CTX_OFFSET);
+    // SAFETY: `ctx_ring > GFX_RING_CTX_OFFSET` checked above; `ring_alloc_entry`
+    // handles fast/slow allocation and page-user refcounting.
+    unsafe {
+        let dst = ring_alloc_entry(base_ctx, len, 16, GFX_RING_CTX_OFFSET, RING_SLOW_GFX_RVA);
+        if dst.is_null() {
+            return std::ptr::null_mut();
+        }
+        if len > 0 {
+            std::ptr::copy_nonoverlapping(src, dst, len as usize);
+        }
+        let base = IMAGE_BASE.load(Relaxed);
+        let ring_base = *((base + RING_BASE_GLOBAL_RVA) as *const u64);
+        let heap_base = *((base + ring_rva::PUSH_CBV_HEAP_BASE_PTR_RVA) as *const u64);
+        let rel_off = (dst as u64).wrapping_sub(ring_base) as u32;
+        let write_rec: WriteDynamicCbvRecFn =
+            std::mem::transmute(base + ring_rva::WRITE_DYNAMIC_CBV_REC_GFX_RVA);
+        write_rec(ctx_ring, reg_code, heap_base, rel_off, len);
+        dst
+    }
+}
+
 /// Replacement for `GFX_SetBoundSrvRingPtrDirect` (`+0x0004430`).
 unsafe extern "win64" fn recomp_set_bound_srv_dir(ctx: *mut u8, slot: usize, new_ptr: *mut u8, allow_flush: u8) {
+    if ctx.is_null() {
+        return;
+    }
     // SAFETY: verified against `+0x0004430`.
     unsafe { set_bound_ring_ptr_inner(ctx, slot, new_ptr, allow_flush, BOUND_SRV_TABLE_OFF) }
 }
 
 /// Replacement for `GFX_SetBoundCbvRingPtrDirect` (`+0x0006b10`).
 unsafe extern "win64" fn recomp_set_bound_cbv_dir(ctx: *mut u8, slot: usize, new_ptr: *mut u8, allow_flush: u8) {
+    if ctx.is_null() {
+        return;
+    }
     // SAFETY: verified against `+0x0006b10`.
     unsafe { set_bound_ring_ptr_inner(ctx, slot, new_ptr, allow_flush, BOUND_CBV_TABLE_OFF) }
 }
@@ -498,6 +548,12 @@ pub(crate) unsafe fn install(
             offset: SET_BOUND_CBV_DIR_RVA,
             prologue: SET_BOUND_CBV_DIR_PROLOGUE,
             replacement: recomp_set_bound_cbv_dir as *const () as usize,
+        },
+        FunctionTarget {
+            name: "vic_PushDynamicCbvGraphics",
+            offset: ring_rva::PUSH_DYNAMIC_CBV_GFX_RVA,
+            prologue: ring_rva::PUSH_DYNAMIC_CBV_GFX_PROLOGUE,
+            replacement: recomp_push_dynamic_cbv_gfx as *const () as usize,
         },
     ];
 
@@ -598,11 +654,15 @@ mod tests {
     }
 
     #[cfg(windows)]
+    static RING_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(windows)]
     #[test]
     fn ring_alloc_entry_fast_path_min_align_and_slow_fallback() {
         use std::sync::atomic::AtomicUsize;
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
 
+        let _guard = RING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         static SLOW_CALLS: AtomicUsize = AtomicUsize::new(0);
         static SLOW_ALIGN_SEEN: AtomicU32 = AtomicU32::new(0);
         static SLOW_RET: AtomicUsize = AtomicUsize::new(0);
@@ -612,6 +672,10 @@ mod tests {
             SLOW_ALIGN_SEEN.store(align, Relaxed);
             SLOW_RET.load(Relaxed) as *mut u8
         }
+
+        SLOW_CALLS.store(0, Relaxed);
+        SLOW_ALIGN_SEEN.store(0, Relaxed);
+        SLOW_RET.store(0, Relaxed);
 
         let img_size = 0x800_0000usize;
         unsafe {
@@ -664,6 +728,114 @@ mod tests {
 
             IMAGE_BASE.store(prev_base, Release);
             MIN_ALIGN.store(prev_align, Release);
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn push_dynamic_cbv_gfx_guards_nulls_and_forwards_valid_record() {
+        use std::sync::atomic::AtomicU64;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree,
+        };
+
+        let _guard = RING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static WRITE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static SEEN_CTX: AtomicUsize = AtomicUsize::new(0);
+        static SEEN_REG: AtomicU32 = AtomicU32::new(0);
+        static SEEN_HEAP: AtomicU64 = AtomicU64::new(0);
+        static SEEN_OFF: AtomicU32 = AtomicU32::new(0);
+        static SEEN_LEN: AtomicU32 = AtomicU32::new(0);
+
+        extern "win64" fn fake_slow_null(_ctx_ring: *mut u8, _size: u32, _align: u32) -> *mut u8 {
+            std::ptr::null_mut()
+        }
+        extern "win64" fn fake_write_rec(
+            ctx_ring: *mut u8,
+            reg_code: u32,
+            heap_base: u64,
+            rel_off: u32,
+            len: u32,
+        ) {
+            WRITE_CALLS.fetch_add(1, Relaxed);
+            SEEN_CTX.store(ctx_ring as usize, Relaxed);
+            SEEN_REG.store(reg_code, Relaxed);
+            SEEN_HEAP.store(heap_base, Relaxed);
+            SEEN_OFF.store(rel_off, Relaxed);
+            SEEN_LEN.store(len, Relaxed);
+        }
+
+        WRITE_CALLS.store(0, Relaxed);
+        let img_size = 0x800_0000usize;
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), img_size, MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            for rva in [
+                RING_SLOW_GFX_RVA,
+                ring_rva::WRITE_DYNAMIC_CBV_REC_GFX_RVA,
+                RING_BASE_GLOBAL_RVA,
+                ring_rva::PUSH_CBV_HEAP_BASE_PTR_RVA,
+            ] {
+                let page = (base + rva) & !0xfff;
+                assert!(!VirtualAlloc(page as *const _, 0x2000, MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
+            }
+
+            let slow_stub = super::super::tail_jump_stub(fake_slow_null as *const () as usize);
+            std::ptr::copy_nonoverlapping(slow_stub.as_ptr(), (base + RING_SLOW_GFX_RVA) as *mut u8, slow_stub.len());
+            let write_stub = super::super::tail_jump_stub(fake_write_rec as *const () as usize);
+            std::ptr::copy_nonoverlapping(
+                write_stub.as_ptr(),
+                (base + ring_rva::WRITE_DYNAMIC_CBV_REC_GFX_RVA) as *mut u8,
+                write_stub.len(),
+            );
+
+            let page_size = 0x1000u32;
+            let ring_mem = VirtualAlloc(std::ptr::null(), page_size as usize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            assert!(!ring_mem.is_null());
+            let ring_base = ring_mem as u64;
+            let heap_base = 0x0000_1234_5678_0000u64;
+            let records = vec![0u8; 4 * PAGE_RECORD_STRIDE];
+            *((base + RING_BASE_GLOBAL_RVA) as *mut u64) = ring_base;
+            *((base + ring_rva::PUSH_CBV_HEAP_BASE_PTR_RVA) as *mut u64) = heap_base;
+            *((base + RING_RECORDS_GLOBAL_RVA) as *mut usize) = records.as_ptr() as usize;
+            *((base + RING_PAGE_SIZE_GLOBAL_RVA) as *mut u32) = page_size;
+
+            let mut full_ctx = vec![0u8; GFX_RING_CTX_OFFSET + 0x100];
+            let ctx_ring = full_ctx.as_mut_ptr().add(GFX_RING_CTX_OFFSET);
+            *(ctx_ring.add(0x90) as *mut u64) = ring_base + 512;
+            *(ctx_ring.add(0x98) as *mut u32) = 512;
+
+            let prev_base = IMAGE_BASE.swap(base, Release);
+            let prev_align = MIN_ALIGN.swap(256, Release);
+            let payload: [u8; 16] = [0x11; 16];
+
+            // BNT-126: null ctx_ring, NULL+0x12780 ctx_ring, null src, and null ring alloc all bail cleanly.
+            assert!(recomp_push_dynamic_cbv_gfx(std::ptr::null_mut(), 7, payload.as_ptr(), 16).is_null());
+            assert!(recomp_push_dynamic_cbv_gfx(GFX_RING_CTX_OFFSET as *mut u8, 7, payload.as_ptr(), 16).is_null());
+            assert!(recomp_push_dynamic_cbv_gfx(ctx_ring, 7, std::ptr::null(), 16).is_null());
+            assert!(recomp_push_dynamic_cbv_gfx(ctx_ring, 7, payload.as_ptr(), 1024).is_null());
+            assert_eq!(WRITE_CALLS.load(Relaxed), 0);
+
+            // Null ctx guards on direct bound-ring setters.
+            recomp_set_bound_cbv_dir(std::ptr::null_mut(), 0, std::ptr::null_mut(), 1);
+            recomp_set_bound_srv_dir(std::ptr::null_mut(), 0, std::ptr::null_mut(), 1);
+
+            // Valid push copies bytes and invokes `+0x4da8e70` with `(ctx_ring, reg_code, heap_base, rel_off, len)`.
+            let dst = recomp_push_dynamic_cbv_gfx(ctx_ring, 7, payload.as_ptr(), 16);
+            assert_eq!(dst as u64, ring_base + 256);
+            assert_eq!(std::slice::from_raw_parts(dst, 16), &payload);
+            assert_eq!(WRITE_CALLS.load(Relaxed), 1);
+            assert_eq!(SEEN_CTX.load(Relaxed), ctx_ring as usize);
+            assert_eq!(SEEN_REG.load(Relaxed), 7);
+            assert_eq!(SEEN_HEAP.load(Relaxed), heap_base);
+            assert_eq!(SEEN_OFF.load(Relaxed), 256);
+            assert_eq!(SEEN_LEN.load(Relaxed), 16);
+
+            IMAGE_BASE.store(prev_base, Release);
+            MIN_ALIGN.store(prev_align, Release);
+            VirtualFree(ring_mem, 0, MEM_RELEASE);
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
         }
     }

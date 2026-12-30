@@ -177,6 +177,22 @@ pub mod render {
     pub const DRAW_VERTEX_STREAMS_VBUF_PATCH_END_RVA: usize = 0x0003_4342;
 }
 
+/// Retail `1.0.2.1` RVAs and verified prologue for `larp-recomp::ring` (`BNT-126`).
+pub mod ring {
+    /// `.pdata [0x378c0..0x3792c]` (len `0x6c`): `vic_PushDynamicCbvGraphics`.
+    pub const PUSH_DYNAMIC_CBV_GFX_RVA: usize = 0x0003_78C0;
+    pub const PUSH_DYNAMIC_CBV_GFX_LEN: usize = 0x6C;
+    pub const PUSH_DYNAMIC_CBV_GFX_PROLOGUE: &[u8; 24] = &[
+        0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48,
+        0x83, 0xEC, 0x30, 0x4C, 0x89, 0xCE, 0x4C, 0x89,
+        0xC7, 0x89, 0xD3, 0x49, 0x89, 0xCE, 0x48, 0x81,
+    ];
+    /// `vic_WriteDynamicCbvRecordGraphics(ctx_ring, reg_code, heap_base, rel_off, len)`.
+    pub const WRITE_DYNAMIC_CBV_REC_GFX_RVA: usize = 0x04DA_8E70;
+    /// Heap base global read at `+0x37901` (`mov r8, [rip+0x75a7830]`).
+    pub const PUSH_CBV_HEAP_BASE_PTR_RVA: usize = 0x075D_F138;
+}
+
 /// Retail `1.0.2.1` RVAs used by `larp-recomp::rt_build`.
 pub mod rt_build {
     pub const RVA_BUILD_B: usize = 0x0326_0DB0;
@@ -389,7 +405,7 @@ pub mod opt_w33 {
 
 #[cfg(test)]
 mod tests {
-    use super::opt_w33;
+    use super::{opt_w33, ring};
 
     #[test]
     fn opt_w33_prologue_and_span_tables_are_consistent() {
@@ -399,5 +415,7 @@ mod tests {
         assert_eq!(opt_w33::bucket_filter::BODY_LEN, 998);
         assert_eq!(opt_w33::bucket_filter::PROLOGUE_MASK.len(), 26);
         assert_eq!(opt_w33::bucket_filter::TLS_LAZY_INIT_RVA, 0x055D_B994);
+        assert_eq!(ring::PUSH_DYNAMIC_CBV_GFX_PROLOGUE.len(), 24);
+        assert_eq!(ring::PUSH_DYNAMIC_CBV_GFX_LEN, 0x6C);
     }
 }
