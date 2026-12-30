@@ -6819,6 +6819,17 @@ impl Read {
         }
     }
 
+    #[inline(always)]
+    const fn should_skip_uav_read_on_discard(
+        is_uav_only: bool,
+        pure_read: bool,
+        shader_written: bool,
+        aliased_or_pooled: bool,
+        keep_read: bool,
+    ) -> bool {
+        is_uav_only && pure_read && shader_written && !aliased_or_pooled && keep_read
+    }
+
     #[cold]
     #[inline(never)]
     fn texture_aliased(
@@ -6878,11 +6889,13 @@ impl Read {
             let is_uav_only = (!flags_d3d.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
                 || host_tex.promoted_rt())
                 && flags_d3d.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-            if is_uav_only
-                && pure_read_layout(r.layout[1])
-                && is_shader_written(host_tex)
-                && discard_read_keep()
-            {
+            if Self::should_skip_uav_read_on_discard(
+                is_uav_only,
+                pure_read_layout(r.layout[1]),
+                is_shader_written(host_tex),
+                host_tex.aliased() || host_tex.in_alias_pool(),
+                discard_read_keep(),
+            ) {
                 return (false, false);
             }
             if let Some(t) = taken(
@@ -6921,6 +6934,9 @@ impl Read {
                                 self.aliased_copy_poison.push(act == discard_zero::Act::Poison);
                             }
                         }
+                    }
+                    Taken::Other => {
+                        note_taken_other(fmt as u32, r.flags, r.layout[1], samples);
                     }
                     _ => {}
                 }
@@ -11787,6 +11803,37 @@ fn taken(
     } else {
         Taken::Other
     })
+}
+
+/// Logs up to the first 8 distinct `(format, flags, layout_after, samples)`
+/// tuples that fall through `Taken::Other` (`_ => {}`) in `texture_aliased`
+/// (`BNT-151`). Steady-state cost after saturation is 1 relaxed atomic load.
+fn note_taken_other(format: u32, flags: u32, layout_after: u32, samples: u32) {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const MAX_DISTINCT: usize = 8;
+    static LOGGED: AtomicUsize = AtomicUsize::new(0);
+    static SEEN: Mutex<Vec<(u32, u32, u32, u32)>> = Mutex::new(Vec::new());
+    if LOGGED.load(Ordering::Relaxed) >= MAX_DISTINCT {
+        return;
+    }
+    let key = (format, flags, layout_after, samples);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() >= MAX_DISTINCT || seen.contains(&key) {
+        return;
+    }
+    let slot = seen.len() + 1;
+    seen.push(key);
+    LOGGED.store(slot, Ordering::Release);
+    drop(seen);
+    tracing::info!(
+        slot,
+        format,
+        flags = format_args!("{flags:#x}"),
+        layout_after = format_args!("{layout_after:#x}"),
+        samples,
+        "alias pool: Taken::Other discarded without clear/copy (BNT-151)"
+    );
 }
 
 fn note_taken(taken: Taken) {
@@ -17655,6 +17702,12 @@ mod device_copy_source_tests {
         assert!(parse_discard_read_keep(Some("1")));
         assert!(!parse_discard_read_keep(Some("0")));
         assert!(!parse_discard_read_keep(Some("off")));
+        // BNT-151: sticky `shader_written` latch must never skip zeroing on aliased/pooled UAV-only textures.
+        assert!(super::Read::should_skip_uav_read_on_discard(true, true, true, false, true));
+        assert!(!super::Read::should_skip_uav_read_on_discard(true, true, true, true, true));
+        assert!(!super::Read::should_skip_uav_read_on_discard(true, true, false, false, true));
+        assert!(!super::Read::should_skip_uav_read_on_discard(true, false, true, false, true));
+        assert!(!super::Read::should_skip_uav_read_on_discard(false, true, true, false, true));
     }
 
     #[test]

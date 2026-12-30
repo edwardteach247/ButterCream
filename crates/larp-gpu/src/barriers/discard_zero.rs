@@ -1183,6 +1183,20 @@ fn record_classify(
     entry.1 = entry.1.saturating_add(bytes);
 }
 
+/// Returns `true` iff a discard acquisition is eligible to use cross-texture
+/// `DAG_LEDGER` full-overwrite elision (`BNT-151`: aliased/pooled resources
+/// are excluded because `Class` cannot distinguish different aliased siblings
+/// or partial-write passes sharing `(format, extent, mips, layers, layout)`).
+#[inline(always)]
+pub(crate) const fn dag_elide_eligible(
+    dag_elide: bool,
+    full_plane_coverage: bool,
+    aliased_or_pooled: bool,
+    class_proven: bool,
+) -> bool {
+    dag_elide && full_plane_coverage && !aliased_or_pooled && class_proven
+}
+
 /// Builds the [`Class`] signature for `host_tex` transitioning into `layout_after`.
 #[inline(always)]
 pub(crate) fn class_of(host_tex: &HostTexture, layout_after: u32) -> Class {
@@ -1219,9 +1233,12 @@ pub(crate) fn classify_and_record(
             flush_global_counts(&mut cache.0.counts);
             cache.0.refresh(frame, &TITLE, current_sizes);
         }
-        let dag_proven = dag_elide
-            && full_plane_coverage
-            && matches!(cache.0.dag_state(&class), Some(DagClassState::Proven));
+        let dag_proven = dag_elide_eligible(
+            dag_elide,
+            full_plane_coverage,
+            host_tex.aliased() || host_tex.in_alias_pool(),
+            matches!(cache.0.dag_state(&class), Some(DagClassState::Proven)),
+        );
         cache.0.classify_cached_with_dag(
             &class,
             cfg.whitelist,
@@ -1797,5 +1814,14 @@ mod tests {
         assert_eq!(DAG_LEDGER_GEN.load(Ordering::Acquire), gen_tainted);
         assert!(!is_dag_proven_overwrite(&cls));
         assert!(is_dag_tainted(&cls));
+    }
+
+    #[test]
+    fn dag_elide_eligible_excludes_aliased_and_pooled_resources() {
+        assert!(dag_elide_eligible(true, true, false, true));
+        assert!(!dag_elide_eligible(true, true, true, true));
+        assert!(!dag_elide_eligible(false, true, false, true));
+        assert!(!dag_elide_eligible(true, false, false, true));
+        assert!(!dag_elide_eligible(true, true, false, false));
     }
 }

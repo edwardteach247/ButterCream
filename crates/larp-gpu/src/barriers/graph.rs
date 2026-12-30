@@ -4356,7 +4356,10 @@ pub(super) fn make_pending_discard(
     layout_after: u32,
     non_zero_clear: bool,
 ) -> Option<PendingDiscard> {
-    if !super::discard_zero::dag_overwrite_elide_enabled() {
+    if !super::discard_zero::dag_overwrite_elide_enabled()
+        || host_tex.aliased()
+        || host_tex.in_alias_pool()
+    {
         return None;
     }
     let class = super::discard_zero::class_of(host_tex, layout_after);
