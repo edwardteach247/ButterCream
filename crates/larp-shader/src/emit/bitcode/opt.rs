@@ -84,7 +84,6 @@ pub(crate) mod scene;
 pub(in crate::emit) mod ser_hint;
 mod signs;
 pub(in crate::emit) mod sm120_picks;
-mod t252_hoist;
 mod table_addr;
 mod trial;
 mod two_wave;
@@ -2853,12 +2852,6 @@ impl Module {
                 cfg_cache.invalidate_cfg();
                 p.run(self, "merge", |m| m.merge_cached(passes, cfg, &mut cfg_cache));
             }
-        }
-        if passes & (REUSE | LICM) != 0 && !self.blocks.is_empty()
-            && p.run(self, "hoist_sibling_t252_loads", Self::hoist_sibling_t252_loads)
-        {
-            cfg_cache.invalidate_values();
-            p.run(self, "drop_dead", |m| m.drop_dead_cached(&mut cfg_cache));
         }
         if passes & FIXED != 0 && cfg.descriptors != DescMode::None && !self.blocks.is_empty() {
             if passes & REUSE != 0

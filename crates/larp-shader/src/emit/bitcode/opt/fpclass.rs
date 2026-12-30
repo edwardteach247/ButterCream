@@ -1715,11 +1715,14 @@ impl Module {
             repl[id as usize] = Some(target);
             self.blocks[blk_idx].body.retain(|&x| x != id);
         }
-        // Joins read values from blocks walked after them.
-        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        // Joins and branch terminators may read values rewritten or deferred above.
+        let (blocks, insts) = (&mut self.blocks, &mut self.insts);
         for blk in blocks {
             for &i in blk.phis.iter().chain(&blk.body) {
                 map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+            }
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
             }
         }
         true
