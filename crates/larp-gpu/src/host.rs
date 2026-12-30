@@ -177,9 +177,10 @@ fn tiles_after_copies_enabled(is_amd: bool) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PiecesCopyOrderMode {
     Off,
-    /// Default on AMD without direct `GPU_UPLOAD` fed-heap writes (`!heapfeed::is_direct()`):
-    /// skip `GFX+CMP -> Copy` ping-pong for fresh rested `pieces` slots and `InflightRead::None`
-    /// destinations while keeping overwrites and in-flight destinations strictly ordered.
+    /// Default on non-AMD (NVIDIA/Intel) and on AMD without direct `GPU_UPLOAD` fed-heap writes
+    /// (`!heapfeed::is_direct()`): skip `GFX+CMP -> Copy` ping-pong for fresh rested `pieces` slots
+    /// and `InflightRead::None` destinations while keeping overwrites and in-flight destinations
+    /// strictly ordered.
     InflightOnly,
     /// Explicit `LARP_PIECES_COPY_ORDERED=1` diagnostic override: order every non-heap batch.
     ForceAll,
@@ -200,7 +201,7 @@ fn resolve_pieces_copy_order_mode(
         }
     } else if env_unordered {
         PiecesCopyOrderMode::Off
-    } else if is_amd && !heap_is_direct {
+    } else if !is_amd || !heap_is_direct {
         PiecesCopyOrderMode::InflightOnly
     } else {
         PiecesCopyOrderMode::Off
@@ -217,10 +218,11 @@ const fn should_signal_pieces_order(mode: PiecesCopyOrderMode, needs_order: bool
 }
 
 /// Whether non-`CopyClass::Heap` COPY-queue uploads wait behind in-flight host queue
-/// writes via dedicated fences (`04-jaxe 251ce4f` error 1047 fix for AMD without ReBAR).
+/// writes via dedicated fences (`04-jaxe 251ce4f` error 1047 fix for AMD without ReBAR,
+/// extended to `!is_amd` `InflightOnly` in `BNT-072`).
 /// When direct `GPU_UPLOAD` fed-heap writes (`heapfeed::is_direct()`) are active on AMD,
 /// defaults unordered (`17-revive d64150f`: +8–12% FPS & 6x lower hitch time on RX 9070 XT).
-/// Without ReBAR on AMD, defaults to [`PiecesCopyOrderMode::InflightOnly`] so fresh
+/// On non-AMD and on AMD without ReBAR, defaults to [`PiecesCopyOrderMode::InflightOnly`] so fresh
 /// rested `pieces` slots and `InflightRead::None` uploads skip the `GFX+CMP -> Copy`
 /// ping-pong while overwrites and potentially in-flight destinations stay ordered.
 /// Override via `LARP_PIECES_COPY_ORDERED=1|0` or `LARP_PIECES_COPY_UNORDERED=1`.
@@ -22696,8 +22698,9 @@ impl Host {
                                 len: c.len,
                             });
                         }
-                        // Fresh pieces only occupy newly settled/virgin units: never stall behind GRAPHICS!
-                        self.copy_send_refs_on(number, &piece_copies, true, false, false);
+                        // Fresh pieces only occupy newly settled/virgin units: never stall behind GRAPHICS
+                        // in release; order under `D3D12_DEBUG=1` to satisfy whole-resource validation (`BNT-072`).
+                        self.copy_send_refs_on(number, &piece_copies, true, false, d3d12_debug());
                         drop(piece_copies);
                         self.signal_stream_copies();
                         if let (Some(ts0), Some(ts1)) = (ts0, ts1) {
@@ -23070,7 +23073,13 @@ impl Host {
                             });
                         }
                         let t_c = hitch_on.then(std::time::Instant::now);
-                        self.copy_send_refs_on(number, &piece_copies, true, pieces_overwrite, pieces_overwrite);
+                        self.copy_send_refs_on(
+                            number,
+                            &piece_copies,
+                            true,
+                            pieces_overwrite,
+                            pieces_overwrite || d3d12_debug(),
+                        );
                         if let Some(t) = t_c {
                             _small_log.copy_us += t.elapsed().as_micros() as u64;
                         }
@@ -23665,7 +23674,12 @@ impl Host {
             !pieces_fresh.is_empty(),
         ) {
             let wait_geo_copy_fence = self.geo_tiles_copy_fence.load(Ordering::Acquire);
-            let sv = self.emit_single_stream_pieces_batch(pieces_fresh, wait_tiles_fence, wait_geo_copy_fence);
+            let sv = self.emit_single_stream_pieces_batch(
+                pieces_fresh,
+                wait_tiles_fence,
+                wait_geo_copy_fence,
+                d3d12_debug(),
+            );
             tracker.note_stream_required(sv);
             Vec::new()
         } else {
@@ -23673,7 +23687,8 @@ impl Host {
         };
         if !crate::queue::ahead::on() || !crate::queue::ahead::is_outstanding() {
             let has_piece_overwrites = !pieces_overwrite.is_empty();
-            let needs_order = self.copy_batch_needs_pieces_order(&up, has_piece_overwrites);
+            let needs_order = self.copy_batch_needs_pieces_order(&up, has_piece_overwrites)
+                || (!pieces_fresh.is_empty() && d3d12_debug());
             let mut pieces_all = pieces_fresh;
             pieces_all.extend(pieces_overwrite);
             if up.is_empty() && heap.is_none() && pieces_all.is_empty() {
@@ -23802,7 +23817,7 @@ impl Host {
                     [0; 2],
                     [0; 2],
                     true,
-                    false,
+                    d3d12_debug(),
                 );
                 tracker.note_required(fv);
             }
@@ -23843,8 +23858,9 @@ impl Host {
                 ([0; 2], step.waits)
             };
             let allow_order = order_pending && (!b_up.is_empty() || !b_pieces.is_empty());
-            let batch_needs_order =
-                self.copy_batch_needs_pieces_order(&b_up, step.ahead && ahead_has_piece_overwrites);
+            let batch_needs_order = self
+                .copy_batch_needs_pieces_order(&b_up, step.ahead && ahead_has_piece_overwrites)
+                || (!b_pieces.is_empty() && d3d12_debug());
             if allow_order
                 && should_signal_pieces_order(pieces_copy_ordered_mode(self.is_amd()), batch_needs_order)
             {
@@ -23893,11 +23909,12 @@ impl Host {
         pieces: Vec<CopyUp>,
         wait_tiles_fence: u64,
         wait_copy_fence: u64,
+        needs_order: bool,
     ) -> u64 {
         let stream_fence_val = self.stream_copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
         crate::pieces::sent(&pieces);
         let ahead_waits = self.compute_copy_ahead_barrier(true, false);
-        let order_waits = self.signal_pieces_order_for(false);
+        let order_waits = self.signal_pieces_order_for(needs_order);
         enqueue_copy_job(CopyJob::Batch {
             use_stream: true,
             signal_val: stream_fence_val,
@@ -25098,12 +25115,13 @@ impl Host {
                     copies,
                     wait_tiles_fence,
                     wait_geo_copy_fence,
+                    pieces_overwrite || d3d12_debug(),
                 );
             }
             crate::pieces::sent(&copies);
             let ahead_waits = self.compute_copy_ahead_barrier(false, pieces_overwrite);
             let copy_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
-            let order_waits = self.signal_pieces_order_for(pieces_overwrite);
+            let order_waits = self.signal_pieces_order_for(pieces_overwrite || d3d12_debug());
             enqueue_copy_job(CopyJob::Batch {
                 use_stream: false,
                 signal_val: copy_val,
@@ -25132,7 +25150,13 @@ impl Host {
                     len: c.len,
                 })
                 .collect();
-            self.copy_send_refs_on(number, &refs, true, pieces_overwrite, pieces_overwrite);
+            self.copy_send_refs_on(
+                number,
+                &refs,
+                true,
+                pieces_overwrite,
+                pieces_overwrite || d3d12_debug(),
+            );
             self.signal_stream_copies();
         } else {
             self.copies_behind_tiles();
@@ -29546,6 +29570,7 @@ impl Host {
             let gfx_sig = self.signalled[GRAPHICS].load(Ordering::Acquire);
             self.last_rt_write_fence[GRAPHICS].fetch_max(gfx_sig, Ordering::Release);
             self.last_rt_touch_fence[GRAPHICS].fetch_max(gfx_sig, Ordering::Release);
+            crate::rt::buildq::note_gfx_rt_write_fence(gfx_sig);
         }
         Ok(())
     }
@@ -29725,6 +29750,9 @@ impl Host {
                         if let Some(m) = mark {
                             self.last_rt_write_fence[queue].fetch_max(m, Ordering::Release);
                             self.last_rt_touch_fence[queue].fetch_max(m, Ordering::Release);
+                            if queue == crate::queues::GRAPHICS {
+                                crate::rt::buildq::note_gfx_rt_write_fence(m);
+                            }
                         }
                         crate::sparse::send(self);
                     }
@@ -30229,6 +30257,7 @@ impl Host {
                 if rt_tiles {
                     self.last_rt_write_fence[crate::queues::GRAPHICS].fetch_max(value, Ordering::Release);
                     self.last_rt_touch_fence[crate::queues::GRAPHICS].fetch_max(value, Ordering::Release);
+                    crate::rt::buildq::note_gfx_rt_write_fence(value);
                 }
             }
             Err(e) => fail(format_args!("the sends to the graphics queue could not be followed by a signal ({e})")),
@@ -33643,6 +33672,9 @@ impl Host {
             }
             if has_rt_write {
                 self.last_rt_write_fence[queue].fetch_max(fence, Ordering::Release);
+                if queue == crate::queues::GRAPHICS {
+                    crate::rt::buildq::note_gfx_rt_write_fence(fence);
+                }
             }
             if has_rt_read {
                 self.last_rt_read_fence[queue].fetch_max(fence, Ordering::Release);
@@ -33888,6 +33920,7 @@ impl Host {
                     |value| {
                         if has_rt_write {
                             self.last_rt_write_fence[crate::queues::GRAPHICS].fetch_max(value, Ordering::Release);
+                            crate::rt::buildq::note_gfx_rt_write_fence(value);
                         }
                         if has_rt_read {
                             self.last_rt_read_fence[crate::queues::GRAPHICS].fetch_max(value, Ordering::Release);
@@ -46541,8 +46574,8 @@ impl Host {
     }
 
     /// Signals dedicated per-host-queue fences when [`pieces_copy_ordered_mode`]
-    /// requires ordering for this batch (default `InflightOnly` on AMD without ReBAR
-    /// for D3D12 error 1047 / RDNA 3/4, `Off` on NVIDIA/Intel or AMD `heapfeed::is_direct()`
+    /// requires ordering for this batch (default `InflightOnly` on non-AMD and AMD
+    /// without ReBAR for D3D12 error 1047, `Off` on AMD `heapfeed::is_direct()`
     /// so async copy overlap stays untouched).
     fn signal_pieces_order_for(&self, needs_order: bool) -> Option<([ID3D12Fence; 2], [u64; 2])> {
         let mode = pieces_copy_ordered_mode(self.is_amd());
@@ -50299,11 +50332,18 @@ mod prelude_coalesce_tests {
         assert!(!should_signal_pieces_order(amd_norebar, false));
         assert!(should_signal_pieces_order(amd_norebar, true));
 
-        // AMD with direct ReBAR heapfeed and non-AMD default Off.
+        // AMD with direct ReBAR heapfeed defaults Off; non-AMD defaults InflightOnly (`BNT-072`).
         let amd_rebar = resolve_pieces_copy_order_mode(true, true, None, false);
         assert_eq!(amd_rebar, PiecesCopyOrderMode::Off);
         assert!(!should_signal_pieces_order(amd_rebar, true));
-        assert_eq!(resolve_pieces_copy_order_mode(false, false, None, false), PiecesCopyOrderMode::Off);
+        let non_amd_norebar = resolve_pieces_copy_order_mode(false, false, None, false);
+        assert_eq!(non_amd_norebar, PiecesCopyOrderMode::InflightOnly);
+        assert!(!should_signal_pieces_order(non_amd_norebar, false));
+        assert!(should_signal_pieces_order(non_amd_norebar, true));
+        let non_amd_rebar = resolve_pieces_copy_order_mode(false, true, None, false);
+        assert_eq!(non_amd_rebar, PiecesCopyOrderMode::InflightOnly);
+        assert!(!should_signal_pieces_order(non_amd_rebar, false));
+        assert!(should_signal_pieces_order(non_amd_rebar, true));
 
         // Explicit overrides stay intact.
         let forced = resolve_pieces_copy_order_mode(false, true, Some("1"), false);
@@ -50311,7 +50351,9 @@ mod prelude_coalesce_tests {
         assert!(should_signal_pieces_order(forced, false));
         assert!(should_signal_pieces_order(forced, true));
         assert_eq!(resolve_pieces_copy_order_mode(true, false, Some("0"), false), PiecesCopyOrderMode::Off);
+        assert_eq!(resolve_pieces_copy_order_mode(false, false, Some("0"), false), PiecesCopyOrderMode::Off);
         assert_eq!(resolve_pieces_copy_order_mode(true, false, None, true), PiecesCopyOrderMode::Off);
+        assert_eq!(resolve_pieces_copy_order_mode(false, false, None, true), PiecesCopyOrderMode::Off);
     }
 
     #[test]

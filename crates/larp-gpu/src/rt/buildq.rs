@@ -247,9 +247,14 @@ struct ResolvedSrcWait {
 
 /// Monotonic counter bumped whenever `rt.rs` records a non-movable `GRAPHICS`
 /// write to `'host ray tracing: structure memory'` (`BNT-072`), so `launch_ready`
-/// attributes the `GRAPHICS -> COMPUTE` wait to `WaitSource::RtWrite` and flags
-/// any launch missing a `fences[GRAPHICS]` target.
+/// attributes the `GRAPHICS -> COMPUTE` wait to `WaitSource::RtWrite` and raises
+/// stale or missing `fences[GRAPHICS]` wait targets to cover the submitted fence.
 static GFX_RT_WRITE_GEN: AtomicU64 = AtomicU64::new(0);
+/// Highest `GRAPHICS` fence signalled after an RT write was recorded (`BNT-072`).
+static GFX_RT_WRITE_SUBMITTED_FENCE: AtomicU64 = AtomicU64::new(0);
+/// Highest `GFX_RT_WRITE_GEN` observed when `note_gfx_rt_write_fence` recorded
+/// `GFX_RT_WRITE_SUBMITTED_FENCE` (`BNT-072`).
+static GFX_RT_WRITE_SUBMITTED_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Records that `rt.rs` emitted a non-movable `GRAPHICS` write targeting RT
 /// structure memory while `buildq` is active (`COMPUTE`).
@@ -258,23 +263,46 @@ pub(super) fn note_gfx_rt_write() {
     GFX_RT_WRITE_GEN.fetch_add(1, Ordering::Release);
 }
 
+/// Tags `fence` as the submitted `GRAPHICS` fence covering the latest recorded
+/// `GFX_RT_WRITE_GEN` (`BNT-072`). Call right alongside
+/// `last_rt_write_fence[GRAPHICS].fetch_max(fence, Ordering::Release)`.
+#[inline]
+pub(crate) fn note_gfx_rt_write_fence(fence: u64) {
+    if fence == 0 {
+        return;
+    }
+    let rec_gen = GFX_RT_WRITE_GEN.load(Ordering::Acquire);
+    if rec_gen == 0 {
+        return;
+    }
+    // Store fence before gen with Release so `launch_ready`'s reverse-order
+    // Acquire loads always see a fence at least as new as `submitted_gen`.
+    GFX_RT_WRITE_SUBMITTED_FENCE.fetch_max(fence, Ordering::Release);
+    GFX_RT_WRITE_SUBMITTED_GEN.fetch_max(rec_gen, Ordering::Release);
+}
+
 /// Resolves the wait target and Stage 0 attribution for one source queue (`src`)
 /// inside `launch_ready`, accounting for any pending `GRAPHICS` RT-structure write
-/// (`gfx_rt_pending`). Keeps waits conservative (`raw_target`) while attributing
-/// `CopiesUpload`/`GfxStep`/`RtRead`/`RtWrite`.
+/// (`gfx_rt_pending`) or unwaited submitted RT-write fence (`gfx_rt_submitted_fence`).
+/// Raises `GRAPHICS` waits to `raw_target.max(gfx_rt_submitted_fence)` so stale or
+/// missing `wait_vals[GRAPHICS]` never clear a newer RT write (`BNT-072`).
 #[inline]
 fn resolve_src_wait_with_gfx_rt(
     src: usize,
     raw_target: u64,
     meta: LaunchWaitMeta,
     gfx_rt_pending: bool,
+    gfx_rt_submitted_fence: u64,
 ) -> ResolvedSrcWait {
-    if src == crate::queues::GRAPHICS && gfx_rt_pending {
+    if src == crate::queues::GRAPHICS
+        && (gfx_rt_pending || gfx_rt_submitted_fence > raw_target)
+    {
+        let target = raw_target.max(gfx_rt_submitted_fence);
         return ResolvedSrcWait {
-            target: raw_target,
+            target,
             source: WaitSource::RtWrite,
             downgraded_to_write: false,
-            kept_conservative: false,
+            kept_conservative: target > raw_target,
         };
     }
     let launch_slot = meta.launch_queue.min(1);
@@ -309,11 +337,22 @@ fn resolve_src_wait_with_gfx_rt(
     }
 }
 
-/// Fails closed when a `GRAPHICS` RT-structure write was noted but `launch_ready`
-/// received `gfx_wait_target == 0` (no `fences[GRAPHICS]` wait edge).
+/// Fails closed when a `GRAPHICS` RT-structure write was noted unless the
+/// submitted generation matches `recorded_gen` and `launch_ready` actually
+/// covered `submitted_fence` with a non-zero `fences[GRAPHICS]` wait edge.
 #[inline]
-const fn should_advance_gfx_rt_write_gen(gfx_rt_pending: bool, gfx_wait_target: u64) -> bool {
-    gfx_rt_pending && gfx_wait_target > 0
+const fn should_advance_gfx_rt_write_gen(
+    gfx_rt_pending: bool,
+    gfx_wait_target: u64,
+    recorded_gen: u64,
+    submitted_gen: u64,
+    submitted_fence: u64,
+) -> bool {
+    gfx_rt_pending
+        && gfx_wait_target > 0
+        && submitted_fence > 0
+        && recorded_gen == submitted_gen
+        && gfx_wait_target >= submitted_fence
 }
 
 #[cfg(test)]
@@ -323,7 +362,7 @@ fn resolve_src_wait(
     raw_target: u64,
     meta: LaunchWaitMeta,
 ) -> ResolvedSrcWait {
-    resolve_src_wait_with_gfx_rt(src, raw_target, meta, false)
+    resolve_src_wait_with_gfx_rt(src, raw_target, meta, false, 0)
 }
 
 /// Classifies a host submission's RT work into `(has_rt_write, has_rt_read)`.
@@ -1676,8 +1715,15 @@ fn launch_ready(
     };
     list.close();
     let mut value = q.value.lock().unwrap_or_else(|e| e.into_inner());
+    // Reverse order of `note_gfx_rt_write_fence` so observing `submitted_gen`
+    // guarantees observing its matching `submitted_fence`.
+    let gfx_rt_submitted_gen = GFX_RT_WRITE_SUBMITTED_GEN.load(Ordering::Acquire);
+    let gfx_rt_submitted_fence = GFX_RT_WRITE_SUBMITTED_FENCE.load(Ordering::Acquire);
     let gfx_rt_gen = GFX_RT_WRITE_GEN.load(Ordering::Acquire);
     let gfx_rt_pending = gfx_rt_gen > q.waited_gfx_rt_write_gen.load(Ordering::Acquire);
+    let gfx_rt_wait_needed = gfx_rt_submitted_fence > 0
+        && (gfx_rt_pending
+            || gfx_rt_submitted_fence > q.waited_src[crate::queues::GRAPHICS].load(Ordering::Acquire));
     let mut gfx_wait_target = 0u64;
     // SAFETY: closed compute list; `wait_vals` and `rt_tiles` were signalled ahead of this call.
     let mut sending = crate::cardzones::Sending::default();
@@ -1685,18 +1731,21 @@ fn launch_ready(
         unsafe {
             for src in 0..2 {
                 let raw_target = wait_vals[src];
-                if raw_target == 0 {
+                if raw_target == 0 && !(src == crate::queues::GRAPHICS && gfx_rt_wait_needed) {
                     continue;
-                }
-                if src == crate::queues::GRAPHICS {
-                    gfx_wait_target = raw_target;
                 }
                 if q.shared_host_compute && src == crate::queues::COMPUTE {
                     WAITS_ELIDED.fetch_add(1, Ordering::Relaxed);
                     q.waited_src[src].fetch_max(raw_target, Ordering::AcqRel);
                     continue;
                 }
-                let resolved = resolve_src_wait_with_gfx_rt(src, raw_target, wait_meta, gfx_rt_pending);
+                let resolved = resolve_src_wait_with_gfx_rt(
+                    src,
+                    raw_target,
+                    wait_meta,
+                    gfx_rt_pending,
+                    gfx_rt_submitted_fence,
+                );
                 if resolved.downgraded_to_write {
                     WAITS_DOWNGRADED_TO_WRITE.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1704,6 +1753,9 @@ fn launch_ready(
                     WAITS_KEPT_CONSERVATIVE.fetch_add(1, Ordering::Relaxed);
                 }
                 let target = resolved.target;
+                if src == crate::queues::GRAPHICS {
+                    gfx_wait_target = target;
+                }
                 if target > 0 && target > q.waited_src[src].load(Ordering::Acquire) {
                     crate::host::queue_wait(&q.queue, &fences[src], target)?;
                     q.waited_src[src].fetch_max(target, Ordering::AcqRel);
@@ -1718,15 +1770,24 @@ fn launch_ready(
                     WAITS_ELIDED.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            if should_advance_gfx_rt_write_gen(gfx_rt_pending, gfx_wait_target) {
+            if should_advance_gfx_rt_write_gen(
+                gfx_rt_pending,
+                gfx_wait_target,
+                gfx_rt_gen,
+                gfx_rt_submitted_gen,
+                gfx_rt_submitted_fence,
+            ) {
                 q.waited_gfx_rt_write_gen.fetch_max(gfx_rt_gen, Ordering::AcqRel);
             } else if gfx_rt_pending {
                 static WARNED: AtomicU64 = AtomicU64::new(0);
                 if WARNED.fetch_add(1, Ordering::Relaxed) < 8 {
                     tracing::warn!(
                         gfx_rt_gen,
+                        gfx_rt_submitted_gen,
+                        gfx_rt_submitted_fence,
+                        gfx_wait_target,
                         launch_queue = wait_meta.launch_queue,
-                        "LARP_RT_BUILD_QUEUE=compute: pending GRAPHICS RT structure write had no fences[GRAPHICS] wait target (BNT-072, first 8)"
+                        "LARP_RT_BUILD_QUEUE=compute: pending GRAPHICS RT structure write not yet covered by submitted fences[GRAPHICS] wait target (BNT-072, first 8)"
                     );
                 }
             }
@@ -2312,15 +2373,15 @@ mod tests {
             other_rt_read: 0,
             other_rt_write: 0,
         };
-        // Without a pending GRAPHICS RT write, `GRAPHICS` launch attributes `GfxStep`.
+        // Without a pending GRAPHICS RT write or newer submitted RT-write fence,
+        // `GRAPHICS` launch attributes `GfxStep`.
         assert_eq!(
-            resolve_src_wait_with_gfx_rt(g, 12, gfx_meta, false).source,
+            resolve_src_wait_with_gfx_rt(g, 12, gfx_meta, false, 0).source,
             WaitSource::GfxStep
         );
-        // With a pending GRAPHICS RT write, `GRAPHICS -> COMPUTE` attributes `RtWrite`
-        // conservatively with the full `raw_target`.
+        // With a pending GRAPHICS RT write matching `raw_target`, attributes `RtWrite`.
         assert_eq!(
-            resolve_src_wait_with_gfx_rt(g, 12, gfx_meta, true),
+            resolve_src_wait_with_gfx_rt(g, 12, gfx_meta, true, 12),
             ResolvedSrcWait {
                 target: 12,
                 source: WaitSource::RtWrite,
@@ -2328,19 +2389,61 @@ mod tests {
                 kept_conservative: false,
             }
         );
-        // `COMPUTE` source wait is never misattributed to a `GRAPHICS` RT write.
+        // Stale or missing `raw_target < submitted_fence` raises `target` to cover `submitted_fence`.
         assert_eq!(
-            resolve_src_wait_with_gfx_rt(c, 5, LaunchWaitMeta { launch_queue: c, ..gfx_meta }, true).source,
-            WaitSource::GfxStep
+            resolve_src_wait_with_gfx_rt(g, 10, gfx_meta, true, 15),
+            ResolvedSrcWait {
+                target: 15,
+                source: WaitSource::RtWrite,
+                downgraded_to_write: false,
+                kept_conservative: true,
+            }
         );
-        // Fail closed when a pending GRAPHICS RT write sees `gfx_wait_target == 0`.
-        assert!(!should_advance_gfx_rt_write_gen(true, 0));
-        assert!(!should_advance_gfx_rt_write_gen(false, 12));
-        assert!(should_advance_gfx_rt_write_gen(true, 12));
+        assert_eq!(
+            resolve_src_wait_with_gfx_rt(g, 0, gfx_meta, true, 15),
+            ResolvedSrcWait {
+                target: 15,
+                source: WaitSource::RtWrite,
+                downgraded_to_write: false,
+                kept_conservative: true,
+            }
+        );
+        assert_eq!(
+            resolve_src_wait_with_gfx_rt(g, 10, gfx_meta, false, 15),
+            ResolvedSrcWait {
+                target: 15,
+                source: WaitSource::RtWrite,
+                downgraded_to_write: false,
+                kept_conservative: true,
+            }
+        );
+        // `COMPUTE` source wait is never misattributed or raised by a `GRAPHICS` RT write.
+        assert_eq!(
+            resolve_src_wait_with_gfx_rt(c, 5, LaunchWaitMeta { launch_queue: c, ..gfx_meta }, true, 15),
+            ResolvedSrcWait {
+                target: 5,
+                source: WaitSource::GfxStep,
+                downgraded_to_write: false,
+                kept_conservative: false,
+            }
+        );
+        // Fail closed when pending sees zero target, zero submitted fence, stale target,
+        // or `recorded_gen > submitted_gen`.
+        assert!(!should_advance_gfx_rt_write_gen(false, 12, 2, 2, 12));
+        assert!(!should_advance_gfx_rt_write_gen(true, 0, 2, 2, 12));
+        assert!(!should_advance_gfx_rt_write_gen(true, 12, 2, 2, 0));
+        assert!(!should_advance_gfx_rt_write_gen(true, 11, 2, 2, 12));
+        assert!(!should_advance_gfx_rt_write_gen(true, 12, 3, 2, 12));
+        // Advance only when `recorded_gen == submitted_gen` and `gfx_wait_target >= submitted_fence`.
+        assert!(should_advance_gfx_rt_write_gen(true, 12, 2, 2, 12));
+        assert!(should_advance_gfx_rt_write_gen(true, 20, 2, 2, 12));
 
         let before = GFX_RT_WRITE_GEN.load(Ordering::Acquire);
         note_gfx_rt_write();
         let after = GFX_RT_WRITE_GEN.load(Ordering::Acquire);
         assert!(after > before);
+        note_gfx_rt_write_fence(42);
+        assert!(GFX_RT_WRITE_SUBMITTED_FENCE.load(Ordering::Acquire) >= 42);
+        assert!(GFX_RT_WRITE_SUBMITTED_GEN.load(Ordering::Acquire) >= after);
     }
 }

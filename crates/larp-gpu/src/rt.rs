@@ -16138,6 +16138,8 @@ fn record_jobs(
                     && let Some(dl) = defer_list
                 {
                     dl.note_rt_write();
+                } else if !compute && l.alloc_kind() != crate::allocators::COMPUTE && buildq::mode() == buildq::COMPUTE {
+                    buildq::note_gfx_rt_write();
                 }
                 if let Some(mega) = &ready.mega {
                     sc.decode_specs.clear();
@@ -16718,6 +16720,8 @@ fn record_jobs(
                         && let Some(dl) = defer_list
                     {
                         dl.note_rt_write();
+                    } else if !compute && l.alloc_kind() != crate::allocators::COMPUTE && buildq::mode() == buildq::COMPUTE {
+                        buildq::note_gfx_rt_write();
                     }
                     l.mark_gpu_work();
                     if !pool_barriered || seen_arrays.contains(&arr.at) {
@@ -16869,6 +16873,8 @@ fn record_jobs(
             && let Some(dl) = defer_list
         {
             dl.note_rt_write();
+        } else if !compute && l.alloc_kind() != crate::allocators::COMPUTE && buildq::mode() == buildq::COMPUTE {
+            buildq::note_gfx_rt_write();
         }
         if let Some(ref arr) = array {
             if write_array {
