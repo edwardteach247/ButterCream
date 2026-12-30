@@ -159,8 +159,26 @@ unsafe fn ring_alloc_slow_cold(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn null_base_ctx_cold(ctx_offset: usize, size: u32, align: u32) -> *mut u8 {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, Relaxed) {
+        tracing::error!(
+            ctx_offset = format_args!("{ctx_offset:#x}"),
+            size,
+            align,
+            "surgical recomp [ring]: null grcContext passed to constant ring allocator (GH #90 BNT-112)"
+        );
+    }
+    std::ptr::null_mut()
+}
+
 #[inline(always)]
 unsafe fn ring_alloc_entry(base_ctx: *mut u8, size: u32, align: u32, ctx_offset: usize, slow_rva: usize) -> *mut u8 {
+    if base_ctx.is_null() {
+        return null_base_ctx_cold(ctx_offset, size, align);
+    }
     let base = IMAGE_BASE.load(Relaxed);
     let min_align = MIN_ALIGN.load(Relaxed);
     let eff_align = align.max(min_align);
@@ -639,6 +657,10 @@ mod tests {
             assert_eq!(SLOW_CALLS.load(Relaxed), 1);
             assert_eq!(SLOW_ALIGN_SEEN.load(Relaxed), 256);
             assert_eq!(*(records.as_ptr().add(3 * PAGE_RECORD_STRIDE + PAGE_RECORD_USERS_OFF) as *const u32), 1);
+
+            // Null `grcContext` guard (GH #90 BNT-112): returns null cleanly instead of reading `0x12810`.
+            assert!(recomp_ring_alloc_gfx(std::ptr::null_mut(), 0xd0, 0x100).is_null());
+            assert!(recomp_ring_alloc_cmp(std::ptr::null_mut(), 0xd0, 0x100).is_null());
 
             IMAGE_BASE.store(prev_base, Release);
             MIN_ALIGN.store(prev_align, Release);

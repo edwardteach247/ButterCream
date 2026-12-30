@@ -1507,21 +1507,64 @@ fn packs_rpf_hint(title_log: &str) -> Option<&'static str> {
 
 /// Checks whether an unexpected access-violation target `address` is a single
 /// flipped bit away (`bit >= 12`) from a live mapped region (`WL2-E1`, RAM/XMP/OC
-/// instability diagnostic). Skips null-page struct offsets (`< 64 KiB`) and `MAX`.
+/// instability diagnostic). Skips null-pointer struct offsets (`< 1 MiB`, e.g.
+/// `grcContext + 0x12810` from GH #90) and `usize::MAX`.
+const ONE_BIT_OFF_NULL_STRUCT_FLOOR: usize = 0x10_0000;
+
 fn one_bit_off(address: usize, is_mapped: impl Fn(usize) -> bool) -> Option<(usize, u32)> {
-    if address < 0x1_0000 || address == usize::MAX || is_mapped(address) {
+    if address < ONE_BIT_OFF_NULL_STRUCT_FLOOR || address == usize::MAX || is_mapped(address) {
         return None;
     }
     for bit in 12..usize::BITS {
         let candidate = address ^ (1usize << bit);
-        if candidate >= 0x1_0000 && candidate < 0x0000_8000_0000_0000 && is_mapped(candidate) {
+        if candidate >= ONE_BIT_OFF_NULL_STRUCT_FLOOR
+            && candidate < 0x0000_8000_0000_0000
+            && is_mapped(candidate)
+        {
             return Some((candidate, bit));
         }
     }
     None
 }
 
-fn one_bit_off_hint(address: usize) -> Option<String> {
+/// Returns `true` when `bytes` starts with an x86-64 `mov` (`REX? 88/89/8A/8B`)
+/// dereferencing `[base + disp8/disp32]` where `regs[base] == 0` and the
+/// sign-extended displacement matches `fault_addr` (e.g. `4c 8b 91 10 28 01 00`
+/// = `mov r10, [rcx + 0x12810]` with `rcx == 0`, GH #90).
+fn is_null_base_mov_deref(bytes: &[u8], fault_addr: usize, regs: &[u64; 16]) -> bool {
+    let (rex, rest) = match bytes.first().copied() {
+        Some(b @ 0x40..=0x4f) => (b, &bytes[1..]),
+        _ => (0, bytes),
+    };
+    let Some(&op) = rest.first() else { return false };
+    if !matches!(op, 0x88 | 0x89 | 0x8a | 0x8b) {
+        return false;
+    }
+    let Some(&modrm) = rest.get(1) else { return false };
+    let mode = (modrm >> 6) & 3;
+    let rm_low = modrm & 7;
+    if rm_low == 4 || !matches!(mode, 1 | 2) {
+        return false;
+    }
+    let base_idx = usize::from(rm_low | ((rex & 1) << 3));
+    if regs[base_idx] != 0 {
+        return false;
+    }
+    let disp_opt = match mode {
+        1 => rest.get(2).map(|&d| (d as i8) as isize as usize),
+        2 => rest
+            .get(2..6)
+            .and_then(|s| s.try_into().ok())
+            .map(|arr| i32::from_le_bytes(arr) as isize as usize),
+        _ => None,
+    };
+    disp_opt == Some(fault_addr)
+}
+
+fn one_bit_off_hint(address: usize, null_base_deref: bool) -> Option<String> {
+    if null_base_deref {
+        return None;
+    }
     let (candidate, bit) = one_bit_off(address, |addr| query(addr).is_some_and(|info| {
         info.State == windows_sys::Win32::System::Memory::MEM_COMMIT
     }))?;
@@ -1608,9 +1651,33 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         && record.NumberParameters >= 2
         && watchdog.is_none()
         && known.is_none()
-        && let Some(hint) = one_bit_off_hint(p[1])
     {
-        line(format!("  {hint}"));
+        let regs = [
+            context.Rax,
+            context.Rcx,
+            context.Rdx,
+            context.Rbx,
+            context.Rsp,
+            context.Rbp,
+            context.Rsi,
+            context.Rdi,
+            context.R8,
+            context.R9,
+            context.R10,
+            context.R11,
+            context.R12,
+            context.R13,
+            context.R14,
+            context.R15,
+        ];
+        let null_base_deref = readable(at, 8) && {
+            // SAFETY: `readable(at, 8)` confirmed `[at, at + 8)` is committed readable memory.
+            let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, 8) };
+            is_null_base_mov_deref(bytes, p[1], &regs)
+        };
+        if let Some(hint) = one_bit_off_hint(p[1], null_base_deref) {
+            line(format!("  {hint}"));
+        }
     }
     // A crash a refused commit may explain: the refusal and the system's
     // commit, with what the player can do, before the frames too (`W9A-9`).
@@ -2890,11 +2957,22 @@ mod w11_crash_tests {
         // Lower page/address bit flip (bit 20).
         let mid_flip = valid ^ (1usize << 20);
         assert_eq!(one_bit_off(mid_flip, is_mapped), Some((valid, 20)));
-        // Null-page offset, usize::MAX, already-mapped, and 2-bit flip are ignored.
+        // Null-page / < 1 MiB struct offsets (incl. GH #90 `0x12810` vs `0x40012810`),
+        // usize::MAX, already-mapped, and 2-bit flip are ignored.
         assert_eq!(one_bit_off(0x100, is_mapped), None);
+        assert_eq!(one_bit_off(0x12810, |a| a == 0x4001_2810), None);
         assert_eq!(one_bit_off(usize::MAX, is_mapped), None);
         assert_eq!(one_bit_off(valid, is_mapped), None);
         assert_eq!(one_bit_off(valid ^ (1usize << 20) ^ (1usize << 24), is_mapped), None);
+        // Exact GH #90 bytes: `mov r10, [rcx + 0x12810]` with `rcx == 0`.
+        let mut regs = [1u64; 16];
+        regs[1] = 0; // rcx
+        let mov_r10_rcx = [0x4c, 0x8b, 0x91, 0x10, 0x28, 0x01, 0x00, 0x90];
+        assert!(is_null_base_mov_deref(&mov_r10_rcx, 0x12810, &regs));
+        assert!(!is_null_base_mov_deref(&mov_r10_rcx, 0x12814, &regs));
+        regs[1] = 0x4000_0000;
+        assert!(!is_null_base_mov_deref(&mov_r10_rcx, 0x12810, &regs));
+        assert_eq!(one_bit_off_hint(valid ^ (1usize << 20), true), None);
     }
 
     #[test]
