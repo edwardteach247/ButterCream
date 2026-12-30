@@ -4987,10 +4987,11 @@ mod tests {
         // latches cleanly with `1,152 / 864 MiB` hysteresis, and `+1` mip bias clamps cleanly
         // at `MOST_TEXTURE_DROP = 3` (no wrap on 3 GB survival preset).
         let mut maxwell = NonLocalSpillLatch::new();
-        assert_eq!(maxwell.observe(true, 2_564 * MIB, 3_017 * MIB, 1_151 * MIB), (false, false));
-        assert_eq!(maxwell.observe(true, 2_564 * MIB, 3_017 * MIB, NON_LOCAL_SPILL_ON_BYTES), (true, true));
-        assert_eq!(maxwell.observe(true, 2_564 * MIB, 3_017 * MIB, 900 * MIB), (true, false));
-        assert_eq!(maxwell.observe(true, 2_564 * MIB, 3_017 * MIB, NON_LOCAL_SPILL_OFF_BYTES), (false, true));
+        assert_eq!(maxwell.observe(true, 2_564 * MIB, 3_017 * MIB, 1_151 * MIB, 0), (false, false));
+        assert_eq!(maxwell.observe(true, 2_564 * MIB, 3_017 * MIB, NON_LOCAL_SPILL_ON_BYTES, 100), (false, false));
+        assert_eq!(maxwell.observe(true, 2_564 * MIB, 3_017 * MIB, NON_LOCAL_SPILL_ON_BYTES, 100 + NON_LOCAL_SPILL_HOLD_MS), (true, true));
+        assert_eq!(maxwell.observe(true, 2_564 * MIB, 3_017 * MIB, 900 * MIB, 3_000), (true, false));
+        assert_eq!(maxwell.observe(true, 2_564 * MIB, 3_017 * MIB, NON_LOCAL_SPILL_OFF_BYTES, 4_000), (false, true));
         for user_drop in 0..=super::MOST_TEXTURE_DROP {
             let clamped = user_drop.saturating_add(1).min(super::MOST_TEXTURE_DROP);
             assert!(clamped <= super::MOST_TEXTURE_DROP);
@@ -5001,7 +5002,7 @@ mod tests {
         let mut big = NonLocalSpillLatch::new();
         for (budget_mib, ded_mib) in [(10_752, 12_288), (15_360, 16_384), (23_552, 24_576)] {
             assert_eq!(
-                big.observe(true, budget_mib * MIB, ded_mib * MIB, 3 * GIB),
+                big.observe(true, budget_mib * MIB, ded_mib * MIB, 3 * GIB, 10_000),
                 (false, false)
             );
         }
