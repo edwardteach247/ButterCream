@@ -43,10 +43,11 @@ struct InstallSummary {
     wl_a05_cutscene: bool,
     bnt126_shop_ctx: bool,
     bnt127_pool_dag: bool,
+    bnt139_split_ptr: bool,
 }
 
 impl InstallSummary {
-    const TOTAL: usize = 13;
+    const TOTAL: usize = 14;
 
     fn placed(self) -> usize {
         [
@@ -63,6 +64,7 @@ impl InstallSummary {
             self.wl_a05_cutscene,
             self.bnt126_shop_ctx,
             self.bnt127_pool_dag,
+            self.bnt139_split_ptr,
         ]
         .into_iter()
         .filter(|&ok| ok)
@@ -1166,6 +1168,185 @@ unsafe fn install_bnt127_pool_dag(base: usize, image_size: usize) -> bool {
 }
 
 // ============================================================================
+// 11. `BNT-139` (null split-pointer guard at `+0x00F0_9180 -> +0x054D_3FB0`)
+// ============================================================================
+
+type Bnt139PopulateFn = unsafe extern "system" fn(*mut f32, *mut f32, *mut f32, *mut f32);
+type Bnt139GrowFn = unsafe extern "system" fn(i32, u32);
+
+#[cfg(windows)]
+static BNT139_BASE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(windows)]
+static BNT139_POPULATE_AT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(windows)]
+static BNT139_GROW_AT: AtomicUsize = AtomicUsize::new(0);
+static BNT139_SKIPPED_WARNED: AtomicBool = AtomicBool::new(false);
+
+#[cold]
+#[inline(never)]
+fn warn_bnt139_skipped_once(reason: &'static str, index: usize, count: usize, split_ptr: u64) {
+    if !BNT139_SKIPPED_WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            reason,
+            index,
+            count,
+            split_ptr = format_args!("{split_ptr:#x}"),
+            "wl7_safety: BNT-139 skipped invalid split-ptr slot in +0x54d3fb0 (guarded +0xf09180)"
+        );
+    }
+}
+
+/// Safe Rust equivalent of retail `1.0.2.1` `+0x54D3FB0` (sole caller
+/// `+0x00F09180`): guards null `[0xAB72E08]`, clamps count to `0..=1024`,
+/// guards null `hi`/`lo`/`out` arrays, skips slots where
+/// `(hi << 32) | lo < 0x20` (avoiding `-0x20` underflow read at
+/// `+0x54D4027`), and writes the compacted count into `out_count_slot`.
+///
+/// # Safety
+/// Global slots and callbacks must point to valid storage matching retail
+/// `1.0.2.1` `+0x54D3FB0`'s ABI and layout.
+unsafe fn bnt139_gather_inner(
+    src_ptr_slot: *const *const u8,
+    out_arr_slot: *mut *mut u8,
+    out_count_slot: *mut u16,
+    out_cap_slot: *const u16,
+    populate: Bnt139PopulateFn,
+    grow: Bnt139GrowFn,
+) -> usize {
+    use rva::bnt139 as s;
+    // SAFETY: verified retail global slots passed by `bnt139_gather_guard` or unit tests.
+    unsafe {
+        let src = src_ptr_slot.read();
+        if src.is_null() {
+            out_count_slot.write(0);
+            warn_bnt139_skipped_once("null_source_global", 0, 0, 0);
+            return 0;
+        }
+        let raw_count = src.byte_add(s::SOURCE_COUNT_OFF).cast::<i32>().read_unaligned();
+        if raw_count <= 0 {
+            out_count_slot.write(0);
+            return 0;
+        }
+        let count = (raw_count as usize).min(s::MAX_ENTRIES);
+        if raw_count as usize > s::MAX_ENTRIES {
+            warn_bnt139_skipped_once("count_clamped", 0, raw_count as usize, 0);
+        }
+        let mut a0 = [0.0f32; s::MAX_ENTRIES];
+        let mut a1 = [0.0f32; s::MAX_ENTRIES];
+        let mut a2 = [0.0f32; s::MAX_ENTRIES];
+        let mut a3 = [0.0f32; s::MAX_ENTRIES];
+        populate(a0.as_mut_ptr(), a1.as_mut_ptr(), a2.as_mut_ptr(), a3.as_mut_ptr());
+        let cap = usize::from(out_cap_slot.read());
+        if count > cap {
+            let old_count = u32::from(out_count_slot.read());
+            grow(count as i32, old_count);
+        }
+        let final_cap = usize::from(out_cap_slot.read());
+        let out_arr = out_arr_slot.read();
+        let hi_arr = src
+            .byte_add(s::SOURCE_HI_ARRAY_OFF)
+            .cast::<*const u32>()
+            .read_unaligned();
+        let lo_arr = src
+            .byte_add(s::SOURCE_LO_ARRAY_OFF)
+            .cast::<*const u32>()
+            .read_unaligned();
+        if out_arr.is_null() || hi_arr.is_null() || lo_arr.is_null() || final_cap == 0 {
+            out_count_slot.write(0);
+            warn_bnt139_skipped_once("null_array_ptr", 0, count, 0);
+            return 0;
+        }
+        let mut written = 0usize;
+        for i in 0..count {
+            if written >= final_cap {
+                warn_bnt139_skipped_once("out_cap_short", i, count, 0);
+                break;
+            }
+            let hi = u64::from(hi_arr.add(i).read_unaligned());
+            let lo = u64::from(lo_arr.add(i).read_unaligned());
+            let split_ptr = (hi << 32) | lo;
+            if split_ptr < s::SPLIT_PTR_BIAS as u64 {
+                warn_bnt139_skipped_once("null_split_ptr", i, count, split_ptr);
+                continue;
+            }
+            let target = (split_ptr as usize) - s::SPLIT_PTR_BIAS;
+            let val = (target as *const u64).read_unaligned() & s::PTR_ALIGN_MASK;
+            let dst = out_arr.byte_add(written * s::OUT_STRIDE);
+            dst.cast::<u64>().write_unaligned(val);
+            dst.byte_add(s::OUT_F0_OFF).cast::<f32>().write_unaligned(a0[i]);
+            dst.byte_add(s::OUT_F1_OFF).cast::<f32>().write_unaligned(a1[i]);
+            dst.byte_add(s::OUT_F2_OFF).cast::<f32>().write_unaligned(a2[i]);
+            dst.byte_add(s::OUT_F3_OFF).cast::<f32>().write_unaligned(a3[i]);
+            written += 1;
+        }
+        out_count_slot.write(written as u16);
+        written
+    }
+}
+
+#[cfg(windows)]
+extern "system" fn bnt139_gather_guard() {
+    use rva::bnt139 as s;
+    let base = BNT139_BASE.load(Ordering::Acquire);
+    let pop_at = BNT139_POPULATE_AT.load(Ordering::Acquire);
+    let grow_at = BNT139_GROW_AT.load(Ordering::Acquire);
+    if base == 0 || pop_at == 0 || grow_at == 0 {
+        return;
+    }
+    // SAFETY: verified retail 1.0.2.1 globals and helpers stored by `install_bnt139_split_ptr`.
+    unsafe {
+        bnt139_gather_inner(
+            resolve_rva(base, s::GLOBAL_SOURCE_PTR_RVA) as *const *const u8,
+            resolve_rva(base, s::GLOBAL_OUT_ARRAY_RVA) as *mut *mut u8,
+            resolve_rva(base, s::GLOBAL_OUT_COUNT_RVA) as *mut u16,
+            resolve_rva(base, s::GLOBAL_OUT_CAP_RVA) as *const u16,
+            std::mem::transmute::<usize, Bnt139PopulateFn>(pop_at),
+            std::mem::transmute::<usize, Bnt139GrowFn>(grow_at),
+        );
+    }
+}
+
+#[cfg(windows)]
+unsafe fn install_bnt139_split_ptr(base: usize, image_size: usize) -> bool {
+    use rva::bnt139 as s;
+    let globals_ok = within(image_size, s::GLOBAL_SOURCE_PTR_RVA, size_of::<usize>())
+        && within(image_size, s::GLOBAL_OUT_ARRAY_RVA, size_of::<usize>())
+        && within(image_size, s::GLOBAL_OUT_COUNT_RVA, size_of::<u16>())
+        && within(image_size, s::GLOBAL_OUT_CAP_RVA, size_of::<u16>());
+    if !globals_ok
+        || !unsafe {
+            matches_rva(base, image_size, s::CALL_SITE_RVA, &s::CALL_SITE_ORIG)
+                && matches_rva(base, image_size, s::CALLEE_RVA, &s::CALLEE_ENTRY)
+                && matches_rva(base, image_size, s::POPULATE_RVA, &s::POPULATE_ENTRY)
+                && matches_rva(base, image_size, s::GROW_RVA, &s::GROW_ENTRY)
+        }
+    {
+        tracing::warn!("wl7_safety: BNT-139 bytes mismatch; skipped");
+        return false;
+    }
+    BNT139_BASE.store(base, Ordering::Release);
+    BNT139_POPULATE_AT.store(resolve_rva(base, s::POPULATE_RVA), Ordering::Release);
+    BNT139_GROW_AT.store(resolve_rva(base, s::GROW_RVA), Ordering::Release);
+    // SAFETY: verified sole direct `E8` call site (+0xF09180 -> +0x54D3FB0) before title threads run.
+    match unsafe {
+        larp_loader::call_site(
+            resolve_rva(base, s::CALL_SITE_RVA),
+            &s::CALL_SITE_ORIG,
+            bnt139_gather_guard as *const () as usize,
+        )
+    } {
+        Ok(()) => {
+            tracing::info!("wl7_safety: BNT-139 null split-ptr guard active (+0xf09180 -> +0x54d3fb0)");
+            true
+        }
+        Err(e) => {
+            tracing::warn!(%e, "wl7_safety: BNT-139 call_site patch failed");
+            false
+        }
+    }
+}
+
+// ============================================================================
 // Entry point
 // ============================================================================
 
@@ -1208,6 +1389,7 @@ pub fn install(blake3_hex: &str, base: usize, image_size: usize, is_series_s: bo
                 wl_a05_cutscene: install_wl_a05_cutscene(base, image_size),
                 bnt126_shop_ctx: install_bnt126_shop_ctx(base, image_size),
                 bnt127_pool_dag: install_bnt127_pool_dag(base, image_size),
+                bnt139_split_ptr: install_bnt139_split_ptr(base, image_size),
             }
         };
         tracing::info!(
@@ -1585,5 +1767,145 @@ mod tests {
                 (3, 200, (3 << 16) | 7),
             ]
         );
+    }
+
+    #[test]
+    fn bnt139_gather_skips_null_split_ptr_compacts_output_and_clamps_count() {
+        use std::sync::Mutex;
+
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
+        static POP_CALLS: AtomicU32 = AtomicU32::new(0);
+        static GROW_CALLS: AtomicU32 = AtomicU32::new(0);
+        static OUT_SLOT_PTR: AtomicUsize = AtomicUsize::new(0);
+        static CAP_SLOT_PTR: AtomicUsize = AtomicUsize::new(0);
+        static GROW_BACKING_PTR: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "system" fn mock_populate(
+            a0: *mut f32,
+            a1: *mut f32,
+            a2: *mut f32,
+            a3: *mut f32,
+        ) {
+            POP_CALLS.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: caller passes `[f32; 1024]` arrays.
+            unsafe {
+                for i in 0..4usize {
+                    a0.add(i).write(10.0 + i as f32);
+                    a1.add(i).write(20.0 + i as f32);
+                    a2.add(i).write(30.0 + i as f32);
+                    a3.add(i).write(40.0 + i as f32);
+                }
+            }
+        }
+        unsafe extern "system" fn mock_grow(new_count: i32, _old_count: u32) {
+            GROW_CALLS.fetch_add(1, Ordering::Relaxed);
+            let out_slot = OUT_SLOT_PTR.load(Ordering::Acquire) as *mut *mut u8;
+            let cap_slot = CAP_SLOT_PTR.load(Ordering::Acquire) as *mut u16;
+            let backing = GROW_BACKING_PTR.load(Ordering::Acquire) as *mut u8;
+            // SAFETY: valid test slots and backing buffer held for the test scope.
+            unsafe {
+                out_slot.write(backing);
+                cap_slot.write(new_count as u16);
+            }
+        }
+
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        POP_CALLS.store(0, Ordering::Relaxed);
+        GROW_CALLS.store(0, Ordering::Relaxed);
+
+        let mut out_arr: *mut u8 = std::ptr::null_mut();
+        let mut out_count: u16 = 99;
+        let mut out_cap: u16 = 0;
+        let mut backing = vec![0xAAu8; rva::bnt139::OUT_STRIDE * 4];
+        OUT_SLOT_PTR.store((&raw mut out_arr) as usize, Ordering::Release);
+        CAP_SLOT_PTR.store((&raw mut out_cap) as usize, Ordering::Release);
+        GROW_BACKING_PTR.store(backing.as_mut_ptr() as usize, Ordering::Release);
+
+        // 1. Null source global zeroes out_count and skips populate/grow.
+        let mut src_ptr: *const u8 = std::ptr::null();
+        let n = unsafe {
+            bnt139_gather_inner(
+                &raw const src_ptr,
+                &raw mut out_arr,
+                &raw mut out_count,
+                &raw const out_cap,
+                mock_populate,
+                mock_grow,
+            )
+        };
+        assert_eq!((n, out_count, POP_CALLS.load(Ordering::Relaxed), GROW_CALLS.load(Ordering::Relaxed)), (0, 0, 0, 0));
+
+        // 2. Mixed valid + null (0) + underflow (0x10) + valid split pointers compact cleanly.
+        let mut obj_a = [0u64; 8];
+        let mut obj_b = [0u64; 8];
+        obj_a[0] = 0x1122_3344_5566_778F; // low nibble cleared by PTR_ALIGN_MASK
+        obj_b[0] = 0x99AA_BBCC_DDEE_FF13;
+        let split_a = (&raw const obj_a as usize + rva::bnt139::SPLIT_PTR_BIAS) as u64;
+        let split_b = (&raw const obj_b as usize + rva::bnt139::SPLIT_PTR_BIAS) as u64;
+        let hi: [u32; 4] = [(split_a >> 32) as u32, 0, 0, (split_b >> 32) as u32];
+        let lo: [u32; 4] = [split_a as u32, 0, 0x10, split_b as u32];
+
+        let mut src_obj = [0u8; 0x60];
+        unsafe {
+            src_obj
+                .as_mut_ptr()
+                .byte_add(rva::bnt139::SOURCE_HI_ARRAY_OFF)
+                .cast::<*const u32>()
+                .write_unaligned(hi.as_ptr());
+            src_obj
+                .as_mut_ptr()
+                .byte_add(rva::bnt139::SOURCE_LO_ARRAY_OFF)
+                .cast::<*const u32>()
+                .write_unaligned(lo.as_ptr());
+            src_obj
+                .as_mut_ptr()
+                .byte_add(rva::bnt139::SOURCE_COUNT_OFF)
+                .cast::<i32>()
+                .write_unaligned(4);
+        }
+        src_ptr = src_obj.as_ptr();
+        let n = unsafe {
+            bnt139_gather_inner(
+                &raw const src_ptr,
+                &raw mut out_arr,
+                &raw mut out_count,
+                &raw const out_cap,
+                mock_populate,
+                mock_grow,
+            )
+        };
+        assert_eq!((n, out_count, out_cap, POP_CALLS.load(Ordering::Relaxed), GROW_CALLS.load(Ordering::Relaxed)), (2, 2, 4, 1, 1));
+        unsafe {
+            let e0 = backing.as_ptr();
+            let e1 = backing.as_ptr().byte_add(rva::bnt139::OUT_STRIDE);
+            assert_eq!(e0.cast::<u64>().read_unaligned(), 0x1122_3344_5566_7780);
+            assert_eq!(e0.byte_add(rva::bnt139::OUT_F0_OFF).cast::<f32>().read_unaligned(), 10.0);
+            assert_eq!(e0.byte_add(rva::bnt139::OUT_F3_OFF).cast::<f32>().read_unaligned(), 40.0);
+            // Trailing 8 bytes (+0x18..+0x20) left untouched matching retail.
+            assert_eq!(e0.byte_add(0x18).read(), 0xAA);
+            assert_eq!(e1.cast::<u64>().read_unaligned(), 0x99AA_BBCC_DDEE_FF10);
+            assert_eq!(e1.byte_add(rva::bnt139::OUT_F0_OFF).cast::<f32>().read_unaligned(), 13.0);
+            assert_eq!(e1.byte_add(rva::bnt139::OUT_F3_OFF).cast::<f32>().read_unaligned(), 43.0);
+        }
+
+        // 3. Negative count zeroes out_count and exits before populate/grow.
+        unsafe {
+            src_obj
+                .as_mut_ptr()
+                .byte_add(rva::bnt139::SOURCE_COUNT_OFF)
+                .cast::<i32>()
+                .write_unaligned(-5);
+        }
+        let n = unsafe {
+            bnt139_gather_inner(
+                &raw const src_ptr,
+                &raw mut out_arr,
+                &raw mut out_count,
+                &raw const out_cap,
+                mock_populate,
+                mock_grow,
+            )
+        };
+        assert_eq!((n, out_count, POP_CALLS.load(Ordering::Relaxed), GROW_CALLS.load(Ordering::Relaxed)), (0, 0, 1, 1));
     }
 }

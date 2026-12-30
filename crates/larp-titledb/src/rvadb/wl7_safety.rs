@@ -523,6 +523,50 @@ pub mod bnt127 {
     pub const VTABLE_PROPAGATE_OFF: usize = 0x50;
 }
 
+/// `BNT-139`: null split-pointer slot (`(hi << 32) | lo == 0`) inside
+/// `+0x54D3FB0` (sole caller `+0x00F09180`) faults at `+0x54D4027`
+/// (`mov r9, [r10 + r9 - 0x20]`, reading `0xFFFFFFFFFFFFFFE0`).
+pub mod bnt139 {
+    /// `.pdata [0x00F09160..0x00F091B1]` (len `0x51`): `call +0x054D3FB0`.
+    pub const CALL_SITE_RVA: usize = 0x00F0_9180;
+    pub const CALL_SITE_ORIG: [u8; 5] = [0xE8, 0x2B, 0xAE, 0x5C, 0x04];
+    /// `.pdata [0x054D3FB0..0x054D409B]` (len `0xEB`): 0-arg void Win64 helper.
+    pub const CALLEE_RVA: usize = 0x054D_3FB0;
+    pub const CALLEE_ENTRY: [u8; 16] = [
+        0x56, 0x57, 0xB8, 0x28, 0x40, 0x00, 0x00, 0xE8,
+        0x84, 0x31, 0x17, 0x00, 0x48, 0x29, 0xC4, 0x48,
+    ];
+    /// `.pdata [0x00F091C0..0x00F09912]` (len `0x752`): populates 4 `f32[1024]` arrays.
+    pub const POPULATE_RVA: usize = 0x00F0_91C0;
+    pub const POPULATE_ENTRY: [u8; 19] = [
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+        0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x48,
+        0x03, 0x00, 0x00,
+    ];
+    /// `.pdata [0x05D0DDF0..0x05D0DE4F]` (len `0x5F`): grows `[0x07C32900]` (stride `0x20`).
+    pub const GROW_RVA: usize = 0x05D0_DDF0;
+    pub const GROW_ENTRY: [u8; 16] = [
+        0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28,
+        0x48, 0x8B, 0x3D, 0x01, 0x4B, 0xF2, 0x01, 0x89,
+    ];
+    pub const GLOBAL_SOURCE_PTR_RVA: usize = 0x0AB7_2E08;
+    pub const GLOBAL_OUT_ARRAY_RVA: usize = 0x07C3_2900;
+    pub const GLOBAL_OUT_COUNT_RVA: usize = 0x07C3_2908;
+    pub const GLOBAL_OUT_CAP_RVA: usize = 0x07C3_2910;
+    pub const SOURCE_HI_ARRAY_OFF: usize = 0x30;
+    pub const SOURCE_LO_ARRAY_OFF: usize = 0x38;
+    pub const SOURCE_COUNT_OFF: usize = 0x4C;
+    /// Retail allocates 4 x `0x1000`-byte stack buffers (`1024` `f32` entries each).
+    pub const MAX_ENTRIES: usize = 1024;
+    pub const OUT_STRIDE: usize = 0x20;
+    pub const SPLIT_PTR_BIAS: usize = 0x20;
+    pub const PTR_ALIGN_MASK: u64 = !0xFu64;
+    pub const OUT_F0_OFF: usize = 0x08;
+    pub const OUT_F1_OFF: usize = 0x0C;
+    pub const OUT_F2_OFF: usize = 0x10;
+    pub const OUT_F3_OFF: usize = 0x14;
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -729,5 +773,26 @@ mod tests {
         assert_eq!(bnt127::DEC_REF_RVA, 0x04EA_56B0);
         assert_eq!(bnt127::POOL_LOOKUP_RVA, 0x0529_7A90);
         assert_eq!(bnt127::CHILD_FAST_TARGET_RVA, 0x0537_B2A0);
+    }
+
+    #[test]
+    fn bnt139_call_site_and_constants_match_retail() {
+        assert_eq!(bnt139::CALL_SITE_ORIG[0], 0xE8);
+        assert_eq!(
+            decode_rel32(
+                bnt139::CALL_SITE_RVA,
+                5,
+                bnt139::CALL_SITE_ORIG[1..5].try_into().unwrap(),
+            ),
+            bnt139::CALLEE_RVA
+        );
+        assert_eq!(bnt139::MAX_ENTRIES, 1024);
+        assert_eq!(bnt139::OUT_STRIDE, 0x20);
+        assert_eq!(bnt139::SPLIT_PTR_BIAS, 0x20);
+        assert_eq!(bnt139::PTR_ALIGN_MASK, 0xFFFF_FFFF_FFFF_FFF0);
+        assert_eq!(bnt139::GLOBAL_SOURCE_PTR_RVA, 0x0AB7_2E08);
+        assert_eq!(bnt139::GLOBAL_OUT_ARRAY_RVA, 0x07C3_2900);
+        assert_eq!(bnt139::GLOBAL_OUT_COUNT_RVA, 0x07C3_2908);
+        assert_eq!(bnt139::GLOBAL_OUT_CAP_RVA, 0x07C3_2910);
     }
 }
