@@ -480,6 +480,8 @@ static UNINIT_ALIGNED_BYTES: AtomicU64 = AtomicU64::new(0);
 static ZLIB_RS_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static SOLO_PRECHECK_SPLITS: AtomicU64 = AtomicU64::new(0);
 static CLASS3_FIFO_PICKS: AtomicU64 = AtomicU64::new(0);
+static URGENT_READS_OVERTOOK: AtomicU64 = AtomicU64::new(0);
+static PREFETCH_SHED_CONTENDED: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_LARGE_HITS: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_LARGE_INSERTS: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_LARGE_REPEAT_SEEN: AtomicU64 = AtomicU64::new(0);
@@ -736,6 +738,8 @@ fn maybe_log_stage0_stats() {
     let zlib_rs_fallbacks = ZLIB_RS_FALLBACKS.load(Ordering::Relaxed);
     let solo_precheck_splits = SOLO_PRECHECK_SPLITS.load(Ordering::Relaxed);
     let class3_fifo_picks = CLASS3_FIFO_PICKS.load(Ordering::Relaxed);
+    let urgent_reads_overtook = URGENT_READS_OVERTOOK.load(Ordering::Relaxed);
+    let prefetch_shed_contended = PREFETCH_SHED_CONTENDED.load(Ordering::Relaxed);
     let large_zlib_batch_direct_hits = LARGE_ZLIB_BATCH_DIRECT_HITS.load(Ordering::Relaxed);
     let large_zlib_direct_win32_hits = LARGE_ZLIB_DIRECT_WIN32_HITS.load(Ordering::Relaxed);
     let fast_bulk_steals = FAST_BULK_STEALS.load(Ordering::Relaxed);
@@ -791,6 +795,8 @@ fn maybe_log_stage0_stats() {
         && zlib_rs_fallbacks == 0
         && solo_precheck_splits == 0
         && class3_fifo_picks == 0
+        && urgent_reads_overtook == 0
+        && prefetch_shed_contended == 0
         && large_zlib_batch_direct_hits == 0
         && large_zlib_direct_win32_hits == 0
         && large_zlib_non_direct_reqs == 0
@@ -888,6 +894,8 @@ fn maybe_log_stage0_stats() {
         bcpack_par_fallbacks = PAR_BCPACK_FALLBACKS.load(Ordering::Relaxed),
         barrier_prio = barrier_prio_enabled(),
         class3_fifo_picks,
+        urgent_reads_overtook,
+        prefetch_shed_contended,
         barrier_overrides = notice::barrier_override_count(),
         shield_raises,
         shield_fallbacks,
@@ -7005,11 +7013,13 @@ impl Lanes {
         let mut barrier_override = None;
         let mut reset_barrier_overrides = false;
         let mut from_express = false;
+        let mut from_fast_non_bulk = false;
         let mut from_fast_steal = false;
         let (id, pos, arrival_floor) = if let Some((id, pos)) = self.pick_express(fast_only, &mut saw_blocked) {
             from_express = true;
             (id, pos, None)
         } else if fast_only && let Some((id, pos)) = self.pick_fast_non_bulk(bulk_limit, &mut saw_blocked) {
+            from_fast_non_bulk = true;
             (id, pos, None)
         } else if fast_only && !allow_fast_steal_bulk {
             if saw_blocked {
@@ -7108,16 +7118,22 @@ impl Lanes {
             let mut id = ordinary_id;
             let mut arrival_floor = None;
             if self.barrier_prio && !winner_overridden {
-                let is_class3_winner = self.lanes.get(&id).is_some_and(|l| l.class == 3);
-                if is_class3_winner {
-                    let ordinary_clock = self.lanes[&id].clock;
+                // Allow a polled realtime (class 3) lane to overtake either another
+                // class-3 queue or a lower-class background winner up to
+                // `MAX_BARRIER_OVERRIDES` times without starving lower lanes
+                // (`NS3-9.4` / `20-tequila 6e7e433b`).
+                if let Some((win_class, ordinary_clock)) =
+                    self.lanes.get(&id).map(|l| (l.class, l.clock))
+                {
                     if self.barrier_overrides < MAX_BARRIER_OVERRIDES
                         && let Some(candidate) = self.polled_realtime(id, |bytes| {
                             staged == 0 || staged.saturating_add(bytes) <= staging
                         })
                     {
                         id = candidate;
-                        arrival_floor = Some(ordinary_clock);
+                        if win_class == 3 {
+                            arrival_floor = Some(ordinary_clock);
+                        }
                         barrier_override = Some(candidate);
                     } else {
                         reset_barrier_overrides = true;
@@ -7154,6 +7170,9 @@ impl Lanes {
         }
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
+        if barrier_override.is_some() || ((from_express || from_fast_non_bulk) && pos > 0) {
+            URGENT_READS_OVERTOOK.fetch_add(1, Ordering::Relaxed);
+        }
         if !from_express && self.barrier_prio && class == 3 && barrier_override.is_none() {
             CLASS3_FIFO_PICKS.fetch_add(1, Ordering::Relaxed);
         }
@@ -8923,16 +8942,31 @@ impl ZlibRamCache {
         h.max(1)
     }
 
+    /// Attempts to lock a speculative RAM-cache shard without blocking live demand
+    /// traffic (`NS3-9.4` / `20-tequila 6e7e433b`). Returns `None` on contention
+    /// (`WouldBlock`) so callers shed the speculative cache touch cleanly without
+    /// dropping any demand read. Poisoned locks recover identically to `.lock()`.
+    #[inline]
+    fn try_lock_shard(&self, idx: usize) -> Option<MutexGuard<'_, ZlibShard>> {
+        match self.shards[idx].try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                PREFETCH_SHED_CONTENDED.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
     #[inline]
     fn contains(&self, key: &ZlibKey) -> bool {
         if self.shard_budget == 0 || zlib_under_pressure() {
             return false;
         }
-        self.shards[self.shard_of(key)]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .map
-            .contains_key(key)
+        let Some(shard) = self.try_lock_shard(self.shard_of(key)) else {
+            return false;
+        };
+        shard.map.contains_key(key)
     }
 
     fn lookup_or_admit_at(&self, key: &ZlibKey, entry_len: usize, low_ram: bool) -> ZlibLookup {
@@ -8953,9 +8987,9 @@ impl ZlibRamCache {
         if self.shard_budget == 0 || low_ram {
             return ZlibLookup::Skip;
         }
-        let mut shard = self.shards[self.shard_of(key)]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let Some(mut shard) = self.try_lock_shard(self.shard_of(key)) else {
+            return ZlibLookup::Skip;
+        };
         if let Some((hit, referenced)) = shard.map.get_mut(key) {
             *referenced = true;
             if hit.len() > ZLIB_CACHE_MAX_ENTRY {
@@ -8996,9 +9030,9 @@ impl ZlibRamCache {
         }
         let mut evicted: Vec<Arc<[u8]>> = Vec::new();
         {
-            let mut shard = self.shards[self.shard_of(&key)]
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let Some(mut shard) = self.try_lock_shard(self.shard_of(&key)) else {
+                return;
+            };
             if shard.map.contains_key(&key) {
                 return;
             }
@@ -13526,5 +13560,149 @@ mod queue_tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn urgent_polled_realtime_overtakes_background_without_starvation() {
+        let mut lanes = test_lanes(64 << 20);
+        lanes.oldest = true;
+        lanes.barrier_prio = true;
+        lanes.lanes.insert(0, Lane::new(-1, 16)); // class 0 (Low background)
+        lanes.lanes.insert(1, Lane::new(2, 16));  // class 3 (Realtime polled)
+        lanes.lanes.get_mut(&0).unwrap().clock = 123;
+        lanes.lane_now[3] = 777;
+        lanes.clock[3] = 50_000;
+
+        let arr: Array = Instance::create(
+            Object::new("dstorage status array", &STATUS_VTABLE),
+            StatusArray::new(1, true),
+        )
+        .cast();
+        // SAFETY: `arr` is a freshly created `StatusArray` kept alive until `release(arr)`.
+        let _ = unsafe { &*arr }.state.begin(0);
+        // SAFETY: `arr` is live.
+        assert_eq!(unsafe { &*arr }.state.result(0, || 99), E_PENDING);
+
+        for i in 0..4usize {
+            let r0 = mem_req(
+                0x100_0000 + i * 0x10_0000,
+                512 << 10,
+                0x800_0000,
+                512 << 10,
+                MEMORY_SOURCE,
+                10 + i as u64,
+            );
+            lanes
+                .lanes
+                .get_mut(&0)
+                .unwrap()
+                .unsubmitted
+                .push(Command::Read(QueuedRequest::new(r0), None));
+        }
+        lanes.submit(0);
+        for i in 0..4usize {
+            let r1 = mem_req(
+                0x200_0000 + i * 0x10_0000,
+                512 << 10,
+                0x900_0000,
+                512 << 10,
+                MEMORY_SOURCE,
+                20 + i as u64,
+            );
+            lanes
+                .lanes
+                .get_mut(&1)
+                .unwrap()
+                .unsubmitted
+                .push(Command::Read(QueuedRequest::new(r1), None));
+        }
+        add_ref_instance(arr);
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Status(Status {
+            array: arr,
+            index: 0,
+            submitted: Stamp::now(),
+            notice_gen: 0,
+        }));
+        lanes.submit(1);
+        lanes.lanes.get_mut(&1).unwrap().clock = 1000;
+
+        let overtook_before = URGENT_READS_OVERTOOK.load(Ordering::Relaxed);
+        let mut tags = Vec::new();
+        for _ in 0..3 {
+            let job = lanes.start(false).expect("polled realtime overtakes background");
+            tags.push(job.request.tag);
+            assert_eq!(
+                lanes.lane_now[3], 777,
+                "lower-class winner clock must not pollute class-3 arrival floor"
+            );
+            lanes.finish(&job, Ok(()));
+        }
+        assert_eq!(tags, vec![20, 21, 22]);
+        assert_eq!(lanes.barrier_overrides, MAX_BARRIER_OVERRIDES);
+        assert!(URGENT_READS_OVERTOOK.load(Ordering::Relaxed) >= overtook_before + 3);
+
+        // 4th start yields to the background lane so lower lanes never starve.
+        let bg = lanes.start(false).expect("background turn after override cap");
+        assert_eq!((bg.lane, bg.request.tag), (0, 10));
+        assert_eq!(lanes.barrier_overrides, 0);
+        lanes.finish(&bg, Ok(()));
+        release(arr);
+
+        // In-lane Express read behind a bulk read overtakes FIFO and increments the counter.
+        let mut in_lane = test_lanes(64 << 20);
+        in_lane.oldest = false;
+        let bulk = mem_req(0x300_0000, 512 << 10, 0xA00_0000, 512 << 10, MEMORY_SOURCE, 30);
+        let express = mem_req(0x310_0000, 32 << 10, 0xA10_0000, 32 << 10, MEMORY_SOURCE, 31);
+        let lane = in_lane.lanes.get_mut(&0).unwrap();
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(bulk), None));
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(express), None));
+        in_lane.submit(0);
+        let expr_before = URGENT_READS_OVERTOOK.load(Ordering::Relaxed);
+        let first = in_lane.start(false).expect("express overtakes bulk");
+        assert_eq!(first.request.tag, 31);
+        assert!(URGENT_READS_OVERTOOK.load(Ordering::Relaxed) >= expr_before + 1);
+        in_lane.finish(&first, Ok(()));
+        let second = in_lane.start(false).expect("bulk read is preserved");
+        assert_eq!(second.request.tag, 30);
+        in_lane.finish(&second, Ok(()));
+    }
+
+    #[test]
+    fn zlib_ram_cache_try_lock_sheds_contention_without_dropping_demand_reads() {
+        let cache = ZlibRamCache::new(64 << 20);
+        let exe = std::env::current_exe().expect("current_exe");
+        let file = std::fs::File::open(&exe).expect("open current_exe");
+        let fid = store::FileId::of(exe.to_str().expect("utf8 path"), &file).expect("FileId");
+        let req = Request {
+            options: ZLIB,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: 4096,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 1024,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let key = ZlibKey::File(store::Key::of(&fid, &req));
+        let shard_idx = cache.shard_of(&key);
+        let shed_before = PREFETCH_SHED_CONTENDED.load(Ordering::Relaxed);
+
+        let guard = cache.shards[shard_idx].lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!cache.contains(&key));
+        assert!(matches!(cache.lookup_or_admit(&key, 4096), ZlibLookup::Skip));
+        cache.insert(key, Arc::from(vec![7u8; 4096]));
+        assert_eq!(cache.cached_bytes.load(Ordering::Relaxed), 0);
+        assert!(
+            !should_skip_zlib_cache_io(&cache, &req, Some(&fid)),
+            "contended speculative cache must never skip or drop a required demand read"
+        );
+        assert!(PREFETCH_SHED_CONTENDED.load(Ordering::Relaxed) >= shed_before + 4);
+        drop(guard);
+
+        cache.insert(key, Arc::from(vec![7u8; 4096]));
+        assert!(cache.contains(&key));
+        assert!(matches!(cache.lookup_or_admit(&key, 4096), ZlibLookup::Hit(_)));
     }
 }

@@ -2006,6 +2006,10 @@ static C_LATE_ROWS: AtomicU64 = AtomicU64::new(0);
 static C_UNRESOLVED_ROWS: AtomicU64 = AtomicU64::new(0);
 /// `W16A-1` (`62-linkoarts #4910` / `01-vodka #4979`): barriers inserted by `LARP_RT_MAX_BATCH`.
 static C_BUILD_BATCH_BARRIERS: AtomicU64 = AtomicU64::new(0);
+/// `NS3-9.4` (`20-tequila fc8c0d8c`): unpack barriers coalesced into the shared pre-build
+/// enhanced global barrier (or batched `enh_before` buffer barrier) covering both inline
+/// BLAS builds and `write_copies` triangle position pool passes.
+static C_RT_SHARED_BARRIERS: AtomicU64 = AtomicU64::new(0);
 /// `NS3-8.1 #5c` (`37-legend 00f9a7fa`): builds not recorded because layer scratch could not be
 /// allocated, and later builds in the same call on those structures dropped with them.
 static C_SCRATCH_LOST: AtomicU64 = AtomicU64::new(0);
@@ -16934,10 +16938,12 @@ fn record_jobs(
         sc.written.push((out, recycle));
     }
     hold_vec(l, &mut held_arrays);
+    let mut deferred_unpack = false;
     if !sc.written.is_empty() || scene_pool_copied {
         let had_gpu_instances = gpu_instance_tables > 0;
         let has_decoded_out = sc.written.len() > gpu_instance_tables;
         let need_pool_barrier = (had_gpu_instances && write_array) || scene_pool_copied;
+        let has_top_in_jobs = jobs.iter().any(|j| !j.refused && j.top);
         // `write_copies` (`TRIANGLES` CS) and optional OMM bake read the decoded IO buffer in
         // `COMPUTE_SHADING`; include it on the decoded buffer when emitting without `ready.counts`.
         let decoded_after_sync = if write_array || omm_enabled {
@@ -16945,7 +16951,21 @@ fn record_jobs(
         } else {
             D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
         };
-        if true {
+        let defer_unpack_to_before_build = can_defer_unpack_barrier(
+            enhanced_barriers(),
+            enhanced_io,
+            compute,
+            need_pool_barrier,
+            had_gpu_instances,
+            omm_enabled,
+            has_top_in_jobs,
+            barrier_after_copies(),
+            has_decoded_out && decoded_res.is_some(),
+            sc.written.len(),
+        );
+        if defer_unpack_to_before_build {
+            deferred_unpack = true;
+        } else {
             let pool_after_sync = rt_shading_sync(l.alloc_kind() == crate::allocators::COMPUTE, true);
             let total = sc.written.len() + usize::from(had_gpu_instances) + usize::from(need_pool_barrier);
             let push_all = |push: &mut dyn FnMut(RawBufferBarrier)| {
@@ -18197,32 +18217,43 @@ fn record_jobs(
     let mut enh_before: Vec<RawBufferBarrier> = Vec::new();
     let mut need_uav_before = false;
     let mut need_pool_uav_before = false;
+    let mut deferred_in_enh_before = false;
     if !overlap {
         if !all_rehydrate && !compute {
-            const SYNC: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
-                    | D3D12_BARRIER_SYNC_RAYTRACING.0
-                    | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0,
-            );
             // SAFETY: an open list; orders compute + SER DispatchRays + earlier RT builds without stalling graphics.
             unsafe {
                 rt_global_barrier(
                     l,
-                    [SYNC, SYNC],
-                    [
-                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
-                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
-                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-                            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
-                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
-                    ],
+                    [PRE_BUILD_GLOBAL_SYNC, PRE_BUILD_GLOBAL_SYNC],
+                    [PRE_BUILD_GLOBAL_ACCESS_BEFORE, PRE_BUILD_GLOBAL_ACCESS_AFTER],
                 );
+            }
+            if deferred_unpack {
+                C_RT_SHARED_BARRIERS.fetch_add(1, Ordering::Relaxed);
+                deferred_unpack = false;
             }
         } else if !sc.writes.is_empty() && !compute && !settled {
             need_pool_uav_before = true;
         }
+    }
+    if deferred_unpack
+        && let Some((_, ref dec_res)) = decoded_res
+    {
+        let after_sync = if write_array || omm_enabled {
+            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                | D3D12_BARRIER_SYNC_COMPUTE_SHADING
+        } else {
+            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+        };
+        enh_before.push(RawBufferBarrier::new(
+            dec_res,
+            [D3D12_BARRIER_SYNC_COMPUTE_SHADING, after_sync],
+            [
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            ],
+        ));
+        deferred_in_enh_before = true;
     }
     let mut post_staging: Vec<Option<PostBuildStaging>> = Vec::new();
     let mut post_slot_counts: Vec<u32> = Vec::new();
@@ -18298,6 +18329,9 @@ fn record_jobs(
         ));
     }
     if !enh_before.is_empty() {
+        if deferred_in_enh_before && enh_before.len() > 1 {
+            C_RT_SHARED_BARRIERS.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: `enh_before` holds initialized Enhanced buffer barriers on an open list.
         unsafe { rt_buffer_barriers(l, &enh_before) };
     }
@@ -18362,10 +18396,7 @@ fn record_jobs(
         let has_title_scratch = sc.scratch_at.iter().any(|(a, _, _)| a.is_ok());
         let mut active_has_top = false;
         let mut active_has_bottom = false;
-        static FORCE_ALL_BARRIERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let force_all = *FORCE_ALL_BARRIERS.get_or_init(|| {
-            std::env::var_os("LARP_RT_BUILD_BARRIERS").is_some_and(|v| v == "1")
-        });
+        // Removed unregistered LARP_RT_BUILD_BARRIERS dead opt-in (single-path hazard-tracked barriers; W31-NS3-94P2).
         static SCOPED_UAV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let scoped = *SCOPED_UAV.get_or_init(|| {
             !std::env::var("LARP_RT_SCOPED_UAV").is_ok_and(|v| {
@@ -18396,7 +18427,6 @@ fn record_jobs(
                 let d_end = d_addr.saturating_add(dest_size);
                 let cur_res_idx = desc_res_idx[desc_i];
                 let is_top = desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-                let force_all_now = force_all && built_any;
                 let hazard = batch_overlap_kind_bt(
                     &mut sc.active_scratch,
                     &mut sc.active_dest,
@@ -18405,13 +18435,13 @@ fn record_jobs(
                     (s_addr, need),
                     (d_addr, dest_size),
                     is_top,
-                    force_all_now,
+                    false,
                 );
                 if hazard.top {
                     REFIT[R_TOP_BARRIERS].fetch_add(1, Ordering::Relaxed);
                 }
-                let need_dest = hazard.dest || hazard.top || hazard.bottom || force_all_now;
-                let need_scratch = hazard.scratch || force_all_now;
+                let need_dest = hazard.dest || hazard.top || hazard.bottom;
+                let need_scratch = hazard.scratch;
                 let batch_limit_hit =
                     max_batch > 0 && built_any && since_barrier >= max_batch && !need_dest && !need_scratch;
                 let mut did_scoped_dest_barrier = false;
@@ -18435,8 +18465,7 @@ fn record_jobs(
                     if need_dest && scoped && !built_resources.is_empty() {
                         target_res.clear();
                         for &(pe_s, pe_e, pe_top, pe_res) in &pending_dest_entries {
-                            let hit = force_all_now
-                                || (hazard.top && !pe_top)
+                            let hit = (hazard.top && !pe_top)
                                 || (hazard.bottom && pe_top)
                                 || (hazard.dest && pe_s < d_end && d_addr < pe_e);
                             if hit && !target_res.contains(&pe_res) {
@@ -19022,6 +19051,56 @@ const fn rt_shading_sync(compute_list: bool, full_shading: bool) -> D3D12_BARRIE
     } else {
         D3D12_BARRIER_SYNC_ALL_SHADING
     }
+}
+
+const PRE_BUILD_GLOBAL_SYNC: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
+    D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+        | D3D12_BARRIER_SYNC_RAYTRACING.0
+        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0,
+);
+const PRE_BUILD_GLOBAL_ACCESS_BEFORE: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0,
+);
+const PRE_BUILD_GLOBAL_ACCESS_AFTER: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+    D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0,
+);
+
+/// Returns whether the post-unpack `decoded_res` buffer barrier can be deferred into
+/// the shared pre-build enhanced global barrier (or batched `enh_before` array) so
+/// inline BLAS builds and `write_copies` share one barrier (`NS3-9.4` / `20-tequila fc8c0d8c`).
+///
+/// Strictly preserves legacy state transitions, dedicated compute-list barriers,
+/// `_pool` `ALL_SHADING` visibility, `ready.counts` hazards, OMM pre-reads, TLAS
+/// dependencies, and RDNA2 / NVIDIA-Wine position-copy serialization.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+const fn can_defer_unpack_barrier(
+    enhanced: bool,
+    enhanced_io: bool,
+    compute: bool,
+    need_pool_barrier: bool,
+    had_gpu_instances: bool,
+    omm_enabled: bool,
+    has_top: bool,
+    serialize_copies: bool,
+    has_decoded_out: bool,
+    written_len: usize,
+) -> bool {
+    enhanced
+        && enhanced_io
+        && !compute
+        && !need_pool_barrier
+        && !had_gpu_instances
+        && !omm_enabled
+        && !has_top
+        && !serialize_copies
+        && has_decoded_out
+        && written_len == 1
 }
 
 /// Returns `[SyncBefore, SyncAfter]` for the post-build enhanced global barrier.
@@ -22039,7 +22118,7 @@ pub(crate) fn report(frames: f64) {
     let (rt_live_pages_updated, rt_live_pages_skipped_clean) = live_page_stats();
     let (rt_live_table_dirty_pages, rt_live_table_full_rebuilds) = live_table_page_stats();
     tracing::debug!(
-        "  host ray tracing, OMM/Tier-0 & hygiene (since start): {}; {}; skipped_bottoms={} tlas_guard_barriers={} late_rows={} unresolved_rows={} build_batch_barriers={} skipped_tlas_in_tlas={} blas_shape_mismatch={} rt_live_pages_updated={} rt_live_pages_skipped_clean={} rt_live_table_dirty_pages={} rt_live_table_full_rebuilds={}",
+        "  host ray tracing, OMM/Tier-0 & hygiene (since start): {}; {}; skipped_bottoms={} tlas_guard_barriers={} late_rows={} unresolved_rows={} build_batch_barriers={} rt_shared_barriers={} skipped_tlas_in_tlas={} blas_shape_mismatch={} rt_live_pages_updated={} rt_live_pages_skipped_clean={} rt_live_table_dirty_pages={} rt_live_table_full_rebuilds={}",
         omm::summary(),
         megakernel::summary(),
         SKIPPED_BOTTOMS.load(Ordering::Relaxed),
@@ -22047,6 +22126,7 @@ pub(crate) fn report(frames: f64) {
         C_LATE_ROWS.load(Ordering::Relaxed),
         C_UNRESOLVED_ROWS.load(Ordering::Relaxed),
         C_BUILD_BATCH_BARRIERS.load(Ordering::Relaxed),
+        C_RT_SHARED_BARRIERS.load(Ordering::Relaxed),
         C_SKIPPED_TLAS_IN_TLAS.load(Ordering::Relaxed),
         C_BLAS_SHAPE_MISMATCH.load(Ordering::Relaxed),
         rt_live_pages_updated,
@@ -25592,5 +25672,77 @@ mod live_parts_tests {
         let aabb_shapes = job_geom_shapes(&[aabb(4)], &[]);
         assert!(blas_update_shapes_equal(&aabb_shapes, &[aabb(4)], &[]));
         assert!(!blas_update_shapes_equal(&aabb_shapes, &[aabb(5)], &[]));
+    }
+
+    #[test]
+    fn shared_unpack_barrier_preserves_hazards_and_covers_inline_blas_and_copies() {
+        use std::sync::atomic::Ordering;
+        use super::{
+            C_RT_SHARED_BARRIERS, PRE_BUILD_GLOBAL_ACCESS_AFTER, PRE_BUILD_GLOBAL_ACCESS_BEFORE,
+            PRE_BUILD_GLOBAL_SYNC, can_defer_unpack_barrier,
+        };
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        };
+
+        // Allowed only for a single decoded buffer on an enhanced non-compute BLAS batch
+        // with no `_pool`, `ready.counts`, OMM, TLAS, or RDNA2/NV-Wine serialization constraint.
+        assert!(can_defer_unpack_barrier(
+            true, true, false, false, false, false, false, false, true, 1
+        ));
+        assert!(!can_defer_unpack_barrier(
+            false, true, false, false, false, false, false, false, true, 1
+        ));
+        assert!(!can_defer_unpack_barrier(
+            true, false, false, false, false, false, false, false, true, 1
+        ));
+        assert!(!can_defer_unpack_barrier(
+            true, true, true, false, false, false, false, false, true, 1
+        ));
+        assert!(!can_defer_unpack_barrier(
+            true, true, false, true, false, false, false, false, true, 1
+        ));
+        assert!(!can_defer_unpack_barrier(
+            true, true, false, false, true, false, false, false, true, 1
+        ));
+        assert!(!can_defer_unpack_barrier(
+            true, true, false, false, false, true, false, false, true, 1
+        ));
+        assert!(!can_defer_unpack_barrier(
+            true, true, false, false, false, false, true, false, true, 1
+        ));
+        assert!(!can_defer_unpack_barrier(
+            true, true, false, false, false, false, false, true, true, 1
+        ));
+        assert!(!can_defer_unpack_barrier(
+            true, true, false, false, false, false, false, false, false, 1
+        ));
+        assert!(!can_defer_unpack_barrier(
+            true, true, false, false, false, false, false, false, true, 2
+        ));
+
+        // The shared pre-build global barrier must strictly cover the deferred unpack barrier's
+        // producer (`COMPUTE_SHADING / UAV`) and both consumers (`BUILD_RTAS | COMPUTE_SHADING / SRV`).
+        let unpack_after_sync = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+            | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
+        assert_eq!(
+            PRE_BUILD_GLOBAL_SYNC.0 & D3D12_BARRIER_SYNC_COMPUTE_SHADING.0,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+        );
+        assert_eq!(PRE_BUILD_GLOBAL_SYNC.0 & unpack_after_sync, unpack_after_sync);
+        assert_eq!(
+            PRE_BUILD_GLOBAL_ACCESS_BEFORE.0 & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+        );
+        assert_eq!(
+            PRE_BUILD_GLOBAL_ACCESS_AFTER.0 & D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+        );
+
+        let before = C_RT_SHARED_BARRIERS.load(Ordering::Relaxed);
+        C_RT_SHARED_BARRIERS.fetch_add(1, Ordering::Relaxed);
+        assert!(C_RT_SHARED_BARRIERS.load(Ordering::Relaxed) >= before + 1);
     }
 }
