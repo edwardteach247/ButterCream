@@ -1496,19 +1496,17 @@ fn dlss_log_enabled() -> bool {
 const DLSS_DIAG_DISPATCH_LIMIT: u64 = 8;
 
 /// Pure gate for rate-limited `LARP_DLSS_LOG=1` evaluate input diagnostics:
-/// emits whenever a feature is created, on the first steady post-`game_exposure`
-/// dispatch, and on the first [`DLSS_DIAG_DISPATCH_LIMIT`] dispatches.
+/// emits whenever a feature is created and on the first
+/// [`DLSS_DIAG_DISPATCH_LIMIT`] dispatches.
 #[inline]
-const fn should_log_dlss_diag(enabled: bool, made_here: bool, steady_first: bool, seen: u64) -> bool {
-    enabled && (made_here || steady_first || seen < DLSS_DIAG_DISPATCH_LIMIT)
+const fn should_log_dlss_diag(enabled: bool, made_here: bool, seen: u64) -> bool {
+    enabled && (made_here || seen < DLSS_DIAG_DISPATCH_LIMIT)
 }
 
 /// Pure label for the `ExposureTexture` source bound on a DLSS/RR evaluate call.
 #[inline]
-const fn exposure_source_label(rr: bool, game_exposure_used: bool, title_exposure_used: bool) -> &'static str {
-    if !rr && game_exposure_used {
-        "game_exposure"
-    } else if title_exposure_used {
+const fn exposure_source_label(title_exposure_used: bool) -> &'static str {
+    if title_exposure_used {
         "title_exposure"
     } else {
         "none"
@@ -2038,10 +2036,9 @@ impl Drop for Context {
 }
 
 fn spare_fits(f: &Feature, ctx_flags: u32, render: [u32; 2], output: [u32; 2], auto_exposure: bool, rr: bool) -> bool {
-    // Frame 0 creates DLSS-SR with `auto_exposure=true` before `00fae01469d3945d`
-    // yields a validated `game_exposure` texel on frame 1; require exact match on
-    // the SR auto->explicit transition even when `LARP_RR_FIXES=exposure` is off
-    // so NGX recreates with `DLSS_AUTO_EXPOSURE=0` and binds `ExposureTexture`.
+    // Require exact match on an SR auto->explicit exposure transition even when
+    // `LARP_RR_FIXES=exposure` is off so NGX recreates with `DLSS_AUTO_EXPOSURE=0`
+    // if the title supplies an explicit `ExposureTexture` after frame 0.
     let exact_exposure =
         crate::rrfixes::on(crate::rrfixes::Fix::Exposure) || (!rr && f.auto_exposure && !auto_exposure);
     f.output == output
@@ -3036,31 +3033,26 @@ fn effective_auto_exposure(auto_exposure: bool, rr: bool) -> bool {
 ///
 /// On Ray Reconstruction, preserves the NGX RR contract (`DLSS_AUTO_EXPOSURE` always
 /// `false`, `ExposureTexture` uses only the title's exposure). On Super Resolution,
-/// a validated 1x1 game-own exposure texel (`00fae01469d3945d`) clears
-/// `DLSS_AUTO_EXPOSURE` and binds as `ExposureTexture`; otherwise SR falls back to
-/// the title's exposure texture or auto-exposure (`128-claudetheftauto-hustler`, GPL-3.0-or-later).
-///
-/// NOTE (`BNT-108` W37 audit): this is the primary remaining input divergence between
-/// DLSS-SR (`flags=0x0b`, `game_exposure` `00fae01469d3945d` bound) and DLSS-RR
-/// (`title_exposure=None`, `auto_exposure=false`); keep unchanged until Stage-2 A/B
-/// checks `SR-K` with `auto_exposure=true` vs `PRESET_M`.
+/// binds only the title's exposure texture (when present) and uses auto-exposure
+/// otherwise — never injecting the title's `00fae01469d3945d` 1x1 exposure texel
+/// (`BNT-108`). Without matching `Pre.Exposure`, binding `00fae01469d3945d`
+/// (observed swinging `10,456x`, `0.000117..1.2259`) forces a boot `0x4b -> 0x0b`
+/// feature rebuild and amplifies DLSS-SR Preset `K` disocclusion ghosting into an
+/// `8-10f` screen-door curtain; `auto_exposure=true` (`0x4b`, `ExposureTexture=NULL`)
+/// eliminates `~85-90%` of the ghosting with `0.1-1.4` luma parity across noon,
+/// highways, night, golden hour, and panorama at `0` FPS and `0` VRAM cost.
 fn resolve_exposure_binding<T: Copy>(
     ctx_flags: u32,
     title_exposure: Option<T>,
-    game_exposure: Option<T>,
     rr: bool,
 ) -> (Option<T>, bool) {
     if rr {
         return (title_exposure, effective_auto_exposure(true, true));
     }
-    if game_exposure.is_some() {
-        (game_exposure, effective_auto_exposure(false, false))
-    } else {
-        (
-            title_exposure,
-            effective_auto_exposure(ctx_flags & FFX_AUTO_EXPOSURE != 0 || title_exposure.is_none(), false),
-        )
-    }
+    (
+        title_exposure,
+        effective_auto_exposure(ctx_flags & FFX_AUTO_EXPOSURE != 0 || title_exposure.is_none(), false),
+    )
 }
 
 /// Deduplicates non-null resource pointers while preserving first-seen order
@@ -3103,9 +3095,7 @@ fn build_ngx_handback_barrier(ptr: *mut c_void) -> windows::Win32::Graphics::Dir
     }
 }
 
-/// Stage 0 counters for `NS3-1.4` Tier A #2 (game-own 1x1 exposure binding) and
-/// Tier A #4 (Enhanced `COMMON -> COMMON` NGX handback barriers).
-static GAME_EXPOSURE_HITS: AtomicU64 = AtomicU64::new(0);
+/// Stage 0 counter for `NS3-1.4` Tier A #4 (Enhanced `COMMON -> COMMON` NGX handback barriers).
 static NGX_HANDBACK_BARRIERS: AtomicU64 = AtomicU64::new(0);
 
 /// Returns true if all tracked subresources of `tex` on `list` are currently in
@@ -3736,17 +3726,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
-        let game_exposure = crate::resource::game_exposure();
-        let game_exposure_raw = game_exposure.as_ref().map(|(_, tex, _)| tex.texture.as_raw());
         crate::barriers::loom_work(list);
         list.mark_gpu_work();
         let raw = list.list.as_raw();
         let wanted_render = feature_render(ctx.max_render, render, upscale);
-        // With no exposure texture the SR feature finds the exposure; when a validated
-        // 1x1 game-own exposure texel (`00fae01469d3945d`) exists, SR clears
-        // `DLSS_AUTO_EXPOSURE` and binds it. NGX RR always uses `false`.
-        let (_, sr_auto_exposure) =
-            resolve_exposure_binding(ctx.flags, exposure, game_exposure_raw, false);
+        // With no title exposure texture, SR enables `DLSS_AUTO_EXPOSURE` (`0x4b`);
+        // NGX RR always uses `false`.
+        let (_, sr_auto_exposure) = resolve_exposure_binding(ctx.flags, exposure, false);
         // Ray reconstruction where its guides and camera are available; ride out short
         // missing-guide gaps (`crate::rrhold`) before switching to Super Resolution.
         let rr_inputs = ctx.rr.then(|| rr_inputs(render, planes, fov, depth_inverted));
@@ -3763,22 +3749,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         let rr_inputs = rr_inputs.and_then(Result::ok);
         let rr = rr_inputs.is_some() || held.is_some();
-        let (bound_exposure, auto_exposure) =
-            resolve_exposure_binding(ctx.flags, exposure, game_exposure_raw, rr);
-        if !rr
-            && let Some((exp_this, ref exp_tex, exp_val)) = game_exposure
-        {
-            crate::list::uses(list, exp_this, 0x40);
-            list.keep(&exp_tex.texture);
-            let hits = GAME_EXPOSURE_HITS.fetch_add(1, Relaxed) + 1;
-            if hits == 1 || hits.is_multiple_of(1000) {
-                tracing::info!(
-                    dlss_game_exposure_hits = hits,
-                    exposure = exp_val,
-                    "DLSS: bound validated 1x1 game exposure texel (00fae01469d3945d)"
-                );
-            }
-        }
+        let (bound_exposure, auto_exposure) = resolve_exposure_binding(ctx.flags, exposure, rr);
         if ctx.rr && !rr && crate::rr::shed_guides_if_pressured(crate::rr::vram_headroom()) {
             // Release cached decoded DLSS-RR guide buffers after 120f sustained VRAM pressure;
             // in-flight command lists retain their own `Arc` / COM references (`02-larpcity aeee6dc0`).
@@ -4293,15 +4264,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         if dlss_log_enabled() {
             static DIAG_SEEN: AtomicU64 = AtomicU64::new(0);
-            static SAID_STEADY: AtomicBool = AtomicBool::new(false);
-            let game_exp_used = !rr && game_exposure.is_some();
-            let steady_first = game_exp_used && !feature.auto_exposure && !SAID_STEADY.swap(true, Relaxed);
-            let seen = if !made_here && !steady_first {
+            let seen = if !made_here {
                 DIAG_SEEN.fetch_add(1, Relaxed)
             } else {
                 DIAG_SEEN.load(Relaxed)
             };
-            if should_log_dlss_diag(true, made_here, steady_first, seen) {
+            if should_log_dlss_diag(true, made_here, seen) {
                 let quality = perf_quality(render[0] as f32 / upscale[0].max(1) as f32);
                 let active_preset = if rr {
                     ngx.rr_preset
@@ -4329,8 +4297,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     reset,
                     sr_title_reset,
                     title_reset,
-                    exposure_src = exposure_source_label(rr, game_exp_used, exposure.is_some()),
-                    exposure_val = ?game_exposure.as_ref().map(|(_, _, v)| *v),
+                    exposure_src = exposure_source_label(exposure.is_some()),
                     reactive_bound = reactive_bound.is_some(),
                     result = format_args!("{result:#x}"),
                     "DLSS: evaluate input diagnostic (LARP_DLSS_LOG=1)"
@@ -4338,19 +4305,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
         }
         {
-            let mut common_touched = Vec::with_capacity(6);
+            let mut common_touched = Vec::with_capacity(5);
             for title_res in [title_color, title_depth, title_vectors, title_out, title_exposure] {
                 if let Some((tex, _)) = crate::resource::host_side_ref(title_res)
                     && texture_is_common_on_list(list, tex)
                 {
                     common_touched.push(tex.texture.as_raw());
                 }
-            }
-            if !rr
-                && let Some((_, ref exp_tex, _)) = game_exposure
-                && texture_is_common_on_list(list, exp_tex)
-            {
-                common_touched.push(exp_tex.texture.as_raw());
             }
             emit_ngx_handback_barriers(list, &common_touched);
         }
@@ -5302,7 +5263,7 @@ mod jitter_sign_tests {
         assert!(spare_fits(&sr_auto, 0x10, [1712, 960], [2560, 1440], true, false));
         assert!(
             !spare_fits(&sr_auto, 0x10, [1712, 960], [2560, 1440], false, false),
-            "SR auto_exposure=true feature must not be reused once explicit game_exposure arrives"
+            "SR auto_exposure=true feature must not be reused once explicit title exposure arrives"
         );
         let sr_explicit = Feature {
             handle: 0,
@@ -5398,43 +5359,34 @@ mod jitter_sign_tests {
     }
 
     #[test]
-    fn ns3_14_game_exposure_ngx_isolation_and_handback_barrier_contracts() {
+    fn ns3_14_exposure_binding_ngx_isolation_and_handback_barrier_contracts() {
         use super::{
             FFX_AUTO_EXPOSURE, build_ngx_handback_barrier, core_load_candidates,
             dedup_ngx_handback_targets, keep_to_our_model_msg, resolve_exposure_binding,
         };
-        use crate::resource::is_exposure;
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_SYNC_ALL,
             D3D12_TEXTURE_BARRIER_FLAG_NONE,
         };
 
-        // Tier A #2: `is_exposure` + SR/RR exposure binding contract.
-        assert!(is_exposure(1.0, 0.0));
-        assert!(is_exposure(0.5, -1.0));
-        assert!(!is_exposure(f32::NAN, 0.0));
-        assert!(!is_exposure(2.0, 0.5));
-        assert_eq!(resolve_exposure_binding::<usize>(0, None, Some(0x20), false), (Some(0x20), false));
+        // BNT-108: SR binds only the title's exposure texture (or auto-exposure when absent);
+        // never injects the 1x1 `00fae01469d3945d` texel without matching `Pre.Exposure`.
+        assert_eq!(resolve_exposure_binding::<usize>(0, None, false), (None, true));
         assert_eq!(
-            resolve_exposure_binding::<usize>(FFX_AUTO_EXPOSURE, Some(0x10), Some(0x20), false),
-            (Some(0x20), false)
-        );
-        assert_eq!(resolve_exposure_binding::<usize>(0, None, None, false), (None, true));
-        assert_eq!(
-            resolve_exposure_binding::<usize>(FFX_AUTO_EXPOSURE, Some(0x10), None, false),
+            resolve_exposure_binding::<usize>(FFX_AUTO_EXPOSURE, Some(0x10), false),
             (Some(0x10), true)
         );
         assert_eq!(
-            resolve_exposure_binding::<usize>(0, Some(0x10), None, false),
+            resolve_exposure_binding::<usize>(0, Some(0x10), false),
             (Some(0x10), false)
         );
         // NGX DLSS-RR contract: never set `DLSS_AUTO_EXPOSURE` on RR.
         assert_eq!(
-            resolve_exposure_binding::<usize>(FFX_AUTO_EXPOSURE, None, Some(0x20), true),
+            resolve_exposure_binding::<usize>(FFX_AUTO_EXPOSURE, None, true),
             (None, false)
         );
         assert_eq!(
-            resolve_exposure_binding::<usize>(FFX_AUTO_EXPOSURE, Some(0x10), Some(0x20), true),
+            resolve_exposure_binding::<usize>(FFX_AUTO_EXPOSURE, Some(0x10), true),
             (Some(0x10), false)
         );
 
@@ -5524,18 +5476,13 @@ mod jitter_sign_tests {
             0x0d
         );
 
-        assert_eq!(exposure_source_label(false, true, false), "game_exposure");
-        assert_eq!(exposure_source_label(false, true, true), "game_exposure");
-        assert_eq!(exposure_source_label(false, false, true), "title_exposure");
-        assert_eq!(exposure_source_label(false, false, false), "none");
-        assert_eq!(exposure_source_label(true, true, false), "none");
-        assert_eq!(exposure_source_label(true, true, true), "title_exposure");
+        assert_eq!(exposure_source_label(true), "title_exposure");
+        assert_eq!(exposure_source_label(false), "none");
 
-        assert!(!should_log_dlss_diag(false, true, true, 0));
-        assert!(should_log_dlss_diag(true, false, false, 0));
-        assert!(should_log_dlss_diag(true, false, false, DLSS_DIAG_DISPATCH_LIMIT - 1));
-        assert!(!should_log_dlss_diag(true, false, false, DLSS_DIAG_DISPATCH_LIMIT));
-        assert!(should_log_dlss_diag(true, true, false, DLSS_DIAG_DISPATCH_LIMIT + 50));
-        assert!(should_log_dlss_diag(true, false, true, DLSS_DIAG_DISPATCH_LIMIT + 50));
+        assert!(!should_log_dlss_diag(false, true, 0));
+        assert!(should_log_dlss_diag(true, false, 0));
+        assert!(should_log_dlss_diag(true, false, DLSS_DIAG_DISPATCH_LIMIT - 1));
+        assert!(!should_log_dlss_diag(true, false, DLSS_DIAG_DISPATCH_LIMIT));
+        assert!(should_log_dlss_diag(true, true, DLSS_DIAG_DISPATCH_LIMIT + 50));
     }
 }

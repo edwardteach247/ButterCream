@@ -136,113 +136,6 @@ const _: () = assert!(size_of::<ResourceDesc>() == 56);
 const BUFFER: u32 = 1;
 const TEXTURE_2D: u32 = 3;
 const TEXTURE_3D: u32 = 4;
-/// Four 32-bit floats (`DXGI_FORMAT_R32G32B32A32_FLOAT`): the title's 1x1
-/// ping-pong exposure texel written by `00fae01469d3945d` and read by `7c649c422f6208e4`.
-const EXPOSURE_FORMAT: u32 = 2;
-
-/// Whether `(times, stops)` matches a plausible linear exposure multiplier and
-/// its base-2 stop value within `0.01` stops (`128-claudetheftauto-hustler`, GPL-3.0-or-later).
-#[inline]
-pub(crate) fn is_exposure(times: f32, stops: f32) -> bool {
-    times.is_finite() && (1e-5..1e5).contains(&times) && (times.log2() - stops).abs() < 0.01
-}
-
-#[inline]
-fn is_exposure_candidate_desc(desc: &ResourceDesc) -> bool {
-    const TARGET_OR_UAV: u32 = 0x1 | 0x4;
-    const DEPTH: u32 = 0x2;
-    desc.dimension == TEXTURE_2D
-        && desc.width == 1
-        && desc.height == 1
-        && desc.depth_or_array_size <= 1
-        && desc.sample_count <= 1
-        && pc_format(desc.format) == EXPOSURE_FORMAT
-        && desc.flags & TARGET_OR_UAV != 0
-        && desc.flags & DEPTH == 0
-}
-
-struct ExposureCandidate {
-    resource: usize,
-    readback_ptr: usize,
-}
-
-static EXPOSURE_CANDIDATES: std::sync::Mutex<Vec<ExposureCandidate>> =
-    std::sync::Mutex::new(Vec::new());
-static EXPOSURE_CANDIDATE_COUNT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-fn note_exposure_candidate(this: This, readback_ptr: usize) {
-    let key = this as usize;
-    let mut all = EXPOSURE_CANDIDATES.lock().unwrap_or_else(|e| e.into_inner());
-    all.retain(|c| c.resource != key);
-    if all.len() >= 16 {
-        all.remove(0);
-    }
-    all.push(ExposureCandidate {
-        resource: key,
-        readback_ptr,
-    });
-    EXPOSURE_CANDIDATE_COUNT.store(all.len(), std::sync::atomic::Ordering::Release);
-}
-
-fn forget_exposure_candidate(resource: usize) {
-    if EXPOSURE_CANDIDATE_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
-        return;
-    }
-    let mut all = EXPOSURE_CANDIDATES.lock().unwrap_or_else(|e| e.into_inner());
-    let before = all.len();
-    all.retain(|c| c.resource != resource);
-    if all.len() != before {
-        EXPOSURE_CANDIDATE_COUNT.store(all.len(), std::sync::atomic::Ordering::Release);
-    }
-}
-
-/// Returns `true` only once the GPU backing texture has transitioned out of
-/// `D3D12_BARRIER_LAYOUT_UNDEFINED` (matching `rr::is_layout_undefined`).
-#[inline]
-fn exposure_layout_ready(layout: Option<u32>) -> bool {
-    matches!(layout, Some(l) if l != crate::barriers::LAYOUT_UNDEFINED)
-}
-
-/// Returns the most recently read-mapped 1x1 `R32G32B32A32_FLOAT` exposure texel
-/// whose `[times, stops]` pair passes [`is_exposure`]. Safe against concurrent
-/// resource release because `Resource::drop` removes the entry under the same
-/// lock before `copyback::buffers::forget` retires the readback mapping.
-pub(crate) fn game_exposure() -> Option<(This, std::sync::Arc<HostTexture>, f32)> {
-    if EXPOSURE_CANDIDATE_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
-        return None;
-    }
-    let all = EXPOSURE_CANDIDATES.lock().unwrap_or_else(|e| e.into_inner());
-    for c in all.iter().rev() {
-        let Some(host_tex) = host_copy_made(c.resource as This) else {
-            continue;
-        };
-        if !exposure_layout_ready(host_tex.layout_of(0)) {
-            continue;
-        }
-        if c.readback_ptr == 0 {
-            continue;
-        }
-        let ptr = c.readback_ptr as *const u8;
-        // SAFETY: `c.resource` has not reached `copyback::buffers::forget` while
-        // `EXPOSURE_CANDIDATES` is locked; the mapped readback buffer holds at least
-        // one `R32G32B32A32_FLOAT` texel (16 bytes).
-        let (times, stops) = unsafe {
-            let mut bytes = [0u8; 8];
-            for (i, dst) in bytes.iter_mut().enumerate() {
-                *dst = std::ptr::read_volatile(ptr.add(i));
-            }
-            (
-                f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-                f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            )
-        };
-        if is_exposure(times, stops) {
-            return Some((c.resource as This, host_tex, times));
-        }
-    }
-    None
-}
 
 /// Bytes per element and the element's width in texels (4 for block
 /// compression), by DXGI format number. `None` for 1-bit and video
@@ -4779,9 +4672,6 @@ impl Drop for Resource {
         // host resource clone that must drop first.
         crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        // Remove any 1x1 exposure candidate before `copyback::buffers::forget`
-        // retires its mapped readback pointer.
-        forget_exposure_candidate(std::ptr::from_ref::<Resource>(self) as usize);
         // A submission that already took the first copy owns its source.
         // A later submission must not start another copy as the host retires.
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
@@ -5862,9 +5752,6 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
         if resource(this).desc.dimension != BUFFER
             && let Some(buffer) = crate::copyback::mapped(this, read, out)
         {
-            if is_exposure_candidate_desc(&resource(this).desc) {
-                note_exposure_candidate(this, buffer as usize);
-            }
             // SAFETY: as above.
             unsafe { out.write(buffer) };
         }
@@ -7012,51 +6899,6 @@ mod layout_cache_tests {
         assert!(!is_one_plane_depth_desc(&mk(3, 40, 2, 4)));
         assert!(!is_one_plane_depth_desc(&mk(3, 45, 2, 1)));
         assert!(!is_one_plane_depth_desc(&mk(3, 20, 2, 1)));
-    }
-
-    #[test]
-    fn exposure_candidate_and_is_exposure_validation() {
-        assert!(is_exposure(1.0, 0.0));
-        assert!(is_exposure(4.0, 2.0));
-        assert!(is_exposure(0.25, -2.0));
-        assert!(!is_exposure(f32::NAN, 0.0));
-        assert!(!is_exposure(f32::INFINITY, 0.0));
-        assert!(!is_exposure(0.0, 0.0));
-        assert!(!is_exposure(1e-6, (1e-6f32).log2()));
-        assert!(!is_exposure(1e5, (1e5f32).log2()));
-        assert!(!is_exposure(2.0, 1.02));
-        assert!(is_exposure(2.0, 1.005));
-
-        let good = ResourceDesc {
-            dimension: TEXTURE_2D,
-            alignment: 0,
-            width: 1,
-            height: 1,
-            depth_or_array_size: 1,
-            mip_levels: 1,
-            format: EXPOSURE_FORMAT,
-            sample_count: 1,
-            sample_quality: 0,
-            layout: 0,
-            flags: 0x1,
-        };
-        assert!(is_exposure_candidate_desc(&good));
-        let mut bad = good;
-        bad.flags = 0x4;
-        assert!(is_exposure_candidate_desc(&bad));
-        bad.flags = 0x2;
-        assert!(!is_exposure_candidate_desc(&bad));
-        bad = good;
-        bad.width = 2;
-        assert!(!is_exposure_candidate_desc(&bad));
-        bad = good;
-        bad.format = 28;
-        assert!(!is_exposure_candidate_desc(&bad));
-
-        assert!(!exposure_layout_ready(None));
-        assert!(!exposure_layout_ready(Some(crate::barriers::LAYOUT_UNDEFINED)));
-        assert!(exposure_layout_ready(Some(0)));
-        assert!(exposure_layout_ready(Some(crate::barriers::LAYOUT_SHADER_RESOURCE)));
     }
 
     #[test]
