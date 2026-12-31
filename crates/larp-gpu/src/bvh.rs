@@ -67,13 +67,14 @@ pub(crate) enum PackedIndices {
     Invalid,
 }
 
-const PACKED_IB_CACHE_LEN: usize = 512;
+const PACKED_IB_CACHE_LEN: usize = 4096;
 const PACKED_IB_CACHE_SHIFT: u32 = 64 - PACKED_IB_CACHE_LEN.trailing_zeros();
 
 #[derive(Clone, Copy)]
 struct PackedIbTlsEntry {
     ib: u64,
-    epoch: u64,
+    piece_id: u64,
+    content_gen: u64,
     d0: u32,
     d1: u32,
     bytes: u64,
@@ -82,7 +83,8 @@ struct PackedIbTlsEntry {
 impl PackedIbTlsEntry {
     const EMPTY: Self = Self {
         ib: 0,
-        epoch: 0,
+        piece_id: 0,
+        content_gen: 0,
         d0: 0,
         d1: 0,
         bytes: 0,
@@ -116,7 +118,8 @@ fn scan_packed_block_records(slice: &[u8]) -> u64 {
 /// Core packed-index inspector with optional immutable-piece TLS caching (`NS3-4.2`).
 /// Always verifies the live 8-byte header `[d0, d1]` so a cleared/mutated header never
 /// returns a stale byte extent, and uses a zero-alloc stack buffer for `blocks <= 32`.
-fn inspect_packed_indices_with_epoch(ib: u64, sys: u64, piece_epoch: Option<u64>) -> PackedIndices {
+fn inspect_packed_indices_with_key(ib: u64, sys: u64, piece_key: Option<(u64, u64)>) -> PackedIndices {
+    let prof = crate::rt::p78_prof_enabled();
     let Some([d0, d1]) = read_known::<[u32; 2]>(sys) else {
         return PackedIndices::Unreadable;
     };
@@ -127,17 +130,30 @@ fn inspect_packed_indices_with_epoch(ib: u64, sys: u64, piece_epoch: Option<u64>
     if blocks == 0 {
         return PackedIndices::Cleared;
     }
-    if let Some(epoch) = piece_epoch {
+    if let Some((piece_id, content_gen)) = piece_key {
         let slot = packed_ib_cache_slot(ib);
         let hit = PACKED_IB_TLS.with(|cell| {
             // SAFETY: leaf TLS access, never re-entered.
             let e = unsafe { (&*cell.get())[slot] };
-            (e.ib == ib && e.epoch == epoch && e.d0 == d0 && e.d1 == d1 && e.bytes != 0)
+            (e.ib == ib
+                && e.piece_id == piece_id
+                && e.content_gen == content_gen
+                && e.d0 == d0
+                && e.d1 == d1
+                && e.bytes != 0)
                 .then_some(e.bytes)
         });
         if let Some(bytes) = hit {
+            if prof {
+                crate::rt::p78_record_insp(0);
+            }
             return PackedIndices::Bytes(bytes);
         }
+        if prof {
+            crate::rt::p78_record_insp(1);
+        }
+    } else if prof {
+        crate::rt::p78_record_insp(2);
     }
     let triangles = 12 + 16 * blocks;
     let indices = triangles + 4 * u64::from(d1);
@@ -164,14 +180,15 @@ fn inspect_packed_indices_with_epoch(ib: u64, sys: u64, piece_epoch: Option<u64>
         })
     };
     let bytes = indices + 2 * furthest + 256 + 4;
-    if read_ok && let Some(epoch) = piece_epoch {
+    if read_ok && let Some((piece_id, content_gen)) = piece_key {
         let slot = packed_ib_cache_slot(ib);
         PACKED_IB_TLS.with(|cell| {
             // SAFETY: leaf TLS access, never re-entered.
             unsafe {
                 (&mut *cell.get())[slot] = PackedIbTlsEntry {
                     ib,
-                    epoch,
+                    piece_id,
+                    content_gen,
                     d0,
                     d1,
                     bytes,
@@ -187,8 +204,8 @@ fn inspect_packed_indices_with_epoch(ib: u64, sys: u64, piece_epoch: Option<u64>
 /// byte extent or an implausible triangle count.
 pub(crate) fn inspect_packed_indices(ib: u64) -> PackedIndices {
     // A piece's address is not memory: its system copy is read (`crate::pieces`).
-    let (sys, piece_epoch) = crate::pieces::readable_packed_indices(ib, 12);
-    inspect_packed_indices_with_epoch(ib, sys, piece_epoch)
+    let (sys, piece_key) = crate::pieces::readable_packed_indices(ib, 12);
+    inspect_packed_indices_with_key(ib, sys, piece_key)
 }
 
 /// The bytes of an index buffer in the console's packed format (DXGI
@@ -606,24 +623,30 @@ mod tests {
         let fake_ib = 0xCAFE_0000_0000_1234u64;
         let sys = big.as_ptr() as u64;
         assert_eq!(
-            super::inspect_packed_indices_with_epoch(fake_ib, sys, Some(7)),
+            super::inspect_packed_indices_with_key(fake_ib, sys, Some((42, 7))),
             PackedIndices::Bytes(expected_big)
         );
-        // Same `(ib, epoch, d0, d1)` hits TLS cache even if block record were mutated in place.
+        // Same `(ib, piece_id, content_gen, d0, d1)` hits TLS cache even if block record were mutated in place.
         big[3 + 39 * 4 + 1] = 0x0020;
         assert_eq!(
-            super::inspect_packed_indices_with_epoch(fake_ib, sys, Some(7)),
+            super::inspect_packed_indices_with_key(fake_ib, sys, Some((42, 7))),
             PackedIndices::Bytes(expected_big)
         );
-        // Bumping `piece_epoch` invalidates the TLS cache and observes the new extent.
+        // Bumping `content_gen` invalidates the TLS cache and observes the new extent.
         assert_eq!(
-            super::inspect_packed_indices_with_epoch(fake_ib, sys, Some(8)),
+            super::inspect_packed_indices_with_key(fake_ib, sys, Some((42, 8))),
             PackedIndices::Bytes(expected_big + 2 * 0x10)
         );
-        // Clearing `d0` to 0 immediately returns `Cleared` even at the same epoch.
+        // Different `piece_id` at same `content_gen` also invalidates.
+        big[3 + 39 * 4 + 1] = 0x0010;
+        assert_eq!(
+            super::inspect_packed_indices_with_key(fake_ib, sys, Some((43, 8))),
+            PackedIndices::Bytes(expected_big)
+        );
+        // Clearing `d0` to 0 immediately returns `Cleared` even at the same key.
         big[0] = 0;
         assert_eq!(
-            super::inspect_packed_indices_with_epoch(fake_ib, sys, Some(8)),
+            super::inspect_packed_indices_with_key(fake_ib, sys, Some((43, 8))),
             PackedIndices::Cleared
         );
     }

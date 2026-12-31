@@ -1031,6 +1031,11 @@ static COPY_QUEUE: Mutex<CopyQueue> = Mutex::new(CopyQueue { copies: Vec::new(),
 /// Generation bumped (Release) whenever `State::pieces` is inserted, removed,
 /// or marked `written = true`, invalidating the per-thread MRU piece cache.
 static PIECES_GEN: AtomicU64 = AtomicU64::new(1);
+/// Monotonic generation bumped strictly when an existing piece's backing memory
+/// or content can change in place while keeping the same `Piece::id` (`filled`,
+/// alias promotion). Unrelated alloc/release/mark-written ops do NOT bump this,
+/// keeping `bvh::PACKED_IB_TLS` warm across streaming churn (`NS3-4.2`).
+static PIECES_CONTENT_GEN: AtomicU64 = AtomicU64::new(1);
 /// Lock-free mirrors of `CopyQueue::copies` non-empty, whether any pending copy is
 /// an in-place overwrite (`filled`), and the earliest `State::resting` submission
 /// number so [`take_split`] skips locks when idle.
@@ -1736,6 +1741,7 @@ impl State {
             self.register_master(master_address, pid, view.pager_block_gen, view.system, view.used);
         }
         PIECES_GEN.fetch_add(1, Ordering::Release);
+        PIECES_CONTENT_GEN.fetch_add(1, Ordering::Release);
         true
     }
 
@@ -3730,6 +3736,7 @@ pub(crate) fn filled(system: usize, len: usize) {
         add(FILLS_NO_PIECE, 1);
     } else {
         PIECES_GEN.fetch_add(1, Ordering::Release);
+        PIECES_CONTENT_GEN.fetch_add(1, Ordering::Release);
     }
     for (address, id, from, n, at) in found {
         go_up(address, id, from, n, Some(at), true);
@@ -4003,15 +4010,16 @@ pub(crate) fn resolve_header(at: u64, len: u64) -> HeaderProbe {
 }
 
 /// Resolves a packed index buffer address for `bvh::inspect_packed_indices`, returning
-/// `(readable_addr, immutable_piece_epoch)` where `Some(epoch)` is returned strictly
-/// for live, unwritten, non-decommitted `pieces` entries (invalidated by `PIECES_GEN`
-/// on any release, `filled()`, or `gpu_written()`).
+/// `(readable_addr, immutable_piece_key)` where `Some((piece_id, content_gen))` is
+/// returned strictly for live, unwritten, non-decommitted `pieces` entries. Unlike
+/// `PIECES_GEN`, `content_gen` is NOT bumped by unrelated piece alloc/release/write
+/// traffic (`NS3-4.2`).
 #[inline]
-pub(crate) fn readable_packed_indices(at: u64, len: u64) -> (u64, Option<u64>) {
+pub(crate) fn readable_packed_indices(at: u64, len: u64) -> (u64, Option<(u64, u64)>) {
     if !holds(at, len) {
         return (at, None);
     }
-    let Some((e, epoch)) = lookup_piece_cached_with_epoch(at) else {
+    let Some((e, _)) = lookup_piece_cached_with_epoch(at) else {
         add(READ_NO_PIECE, 1);
         return (at, None);
     };
@@ -4021,8 +4029,9 @@ pub(crate) fn readable_packed_indices(at: u64, len: u64) -> (u64, Option<u64>) {
     }
     let sys = e.system + (at - e.addr);
     crate::pager::mark_page_cpu_read(sys as usize, len.max(1) as usize);
-    let cache_epoch = (e.written == 0 && e.decommitted == 0).then_some(epoch);
-    (sys, cache_epoch)
+    let cache_key = (e.written == 0 && e.decommitted == 0)
+        .then(|| (e.id, PIECES_CONTENT_GEN.load(Ordering::Acquire)));
+    (sys, cache_key)
 }
 
 /// [`readable`] for a piece no program was declared to write: None for

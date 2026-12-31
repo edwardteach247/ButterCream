@@ -14805,6 +14805,12 @@ pub(crate) fn p78_record_split_caller(kind: usize, ns: u64) {
     }
 }
 
+pub(crate) fn p78_record_insp(kind: usize) {
+    if kind < 3 {
+        P78_RT_PROF.insp_stats[kind].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 pub(crate) const P78_SPLIT_BOUNDARY: usize = 0;
 pub(crate) const P78_SPLIT_TRACE: usize = 1;
 pub(crate) const P78_SPLIT_OTHER: usize = 2;
@@ -14887,6 +14893,7 @@ struct P78RtProf {
     g_vb_ns: AtomicU64,
     g_ib_ns: AtomicU64,
     g_insp_ns: AtomicU64,
+    insp_stats: [AtomicU64; 3],
     wait_slow_calls: [AtomicU64; WAIT_KINDS],
     wait_slow_ns: [AtomicU64; WAIT_KINDS],
 }
@@ -14938,6 +14945,7 @@ static P78_RT_PROF: P78RtProf = P78RtProf {
     g_vb_ns: AtomicU64::new(0),
     g_ib_ns: AtomicU64::new(0),
     g_insp_ns: AtomicU64::new(0),
+    insp_stats: [const { AtomicU64::new(0) }; 3],
     wait_slow_calls: [const { AtomicU64::new(0) }; WAIT_KINDS],
     wait_slow_ns: [const { AtomicU64::new(0) }; WAIT_KINDS],
 };
@@ -14997,6 +15005,9 @@ fn maybe_log_p78_rt_prof() {
     let gv = P78_RT_PROF.g_vb_ns.load(Ordering::Relaxed) as f64 / 1e6;
     let gi = P78_RT_PROF.g_ib_ns.load(Ordering::Relaxed) as f64 / 1e6;
     let gin = P78_RT_PROF.g_insp_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let ih_c = P78_RT_PROF.insp_stats[0].load(Ordering::Relaxed);
+    let im_c = P78_RT_PROF.insp_stats[1].load(Ordering::Relaxed);
+    let ine_c = P78_RT_PROF.insp_stats[2].load(Ordering::Relaxed);
     let w_ms = |k: usize| P78_RT_PROF.wait_slow_ns[k].load(Ordering::Relaxed) as f64 / 1e6;
     let w_c = |k: usize| P78_RT_PROF.wait_slow_calls[k].load(Ordering::Relaxed);
     tracing::info!(
@@ -15011,7 +15022,7 @@ fn maybe_log_p78_rt_prof() {
         ref_all = format_args!("{ref_all_c}/{ref_all_ms:.1}ms oh={ref_oh} rng={ref_rng_in}->{ref_rng_out}"),
         sh_cache = format_args!("{sh_hits}/{sh_total} ({sh_pct:.1}%)"),
         jh_sub = format_args!("tlas={jh_tlas_ms:.1}ms read={jh_read_ms:.1}ms geom={jh_geom_ms:.1}ms hash={jh_hash_ms:.1}ms sh_miss={sh_miss_ms:.1}ms"),
-        g_sub = format_args!("xf={gx:.1} hdr={gh:.1} vb={gv:.1} ib={gi:.1} insp={gin:.1}"),
+        g_sub = format_args!("xf={gx:.1} hdr={gh:.1} vb={gv:.1} ib={gi:.1} insp={gin:.1}[h={ih_c},m={im_c},ne={ine_c}]"),
         rt_bnd = format_args!("{bnd_c}(u={bnd_u},ih={bnd_ih},nl={bnd_nl})/{bnd_tot:.1}ms mdei={bnd_mdei:.1} fresh={bnd_fresh:.1} close={bnd_close:.1} replay={bnd_replay:.1} pend={bnd_pend:.1} callers=[bnd={}/{:.1},trc={}/{:.1},oth={}/{:.1}]", bc_c(0), bc_ms(0), bc_c(1), bc_ms(1), bc_c(2), bc_ms(2)),
         sync_rec_calls = sc,
         sync_rec_ms = format_args!("{srec:.1}"),
