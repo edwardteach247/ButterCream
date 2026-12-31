@@ -1007,8 +1007,8 @@ impl<H: Send + Sync> SlotTag<H> {
         if left == 0 {
             // SAFETY: last reference to the Box allocated by unknown.
             let tag = unsafe { Box::from_raw(this.cast::<Self>()) };
-            // Retire `slot` until every running submission finishes (`01-vodka 41441a0` F1).
-            crate::host::retire(tag.slot);
+            // Retire `slot` as `CopyHeap` so it waits for live lists and `buildq` (`BNT-138`).
+            crate::host::retire_as(crate::host::Retiring::CopyHeap, 0, tag.slot);
         }
         left
     }

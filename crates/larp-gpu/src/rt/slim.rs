@@ -986,7 +986,7 @@ pub(super) fn compact_waiting(
             l.defer_host(move || {
                 if let Some(mut s) = swap.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     s.armed = true;
-                    crate::host::retire(s);
+                    crate::host::retire_as(crate::host::Retiring::RtStructure, 0, s);
                 }
             });
         }

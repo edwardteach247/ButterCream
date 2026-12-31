@@ -2107,6 +2107,7 @@ fn buffer_in_tracked(
             width,
             rtas_flags,
         ) {
+            crate::host::name(&made, || what.into());
             crate::host::note_buffer(what, &made, size);
             return Some((made, false));
         }
@@ -2159,6 +2160,7 @@ fn buffer_in_tracked(
         state,
         rtas_flags,
     ) {
+        crate::host::name(&made, || what.into());
         crate::host::note_buffer(what, &made, size);
         return Some((made, false));
     }
@@ -8619,7 +8621,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     let resource = shown.resource.clone();
     // What it showed before goes once the submissions running now have finished.
     if let Some((_, Some(old))) = s.by_handle.insert(handle, (title, Some(shown))) {
-        crate::host::retire(old);
+        crate::host::retire_as(crate::host::Retiring::RtStructure, 0, old);
     }
     Some(resource)
 }
@@ -8662,7 +8664,7 @@ fn shown_built(
                 Remake { dest, shown: Some(shown) },
                 |remake: Remake| {
                     H[H_RETIRED].fetch_add(1, Ordering::Relaxed);
-                    crate::host::retire(remake);
+                    crate::host::retire_as(crate::host::Retiring::RtStructure, 0, remake);
                 },
                 |mut remake: Remake| {
                     remake.shown = None;
@@ -8672,7 +8674,7 @@ fn shown_built(
     } else if let Some(l) = defer_list {
         l.defer_host(move || {
             H[H_RETIRED].fetch_add(1, Ordering::Relaxed);
-            crate::host::retire(Remake { dest, shown: Some(shown.clone()) });
+            crate::host::retire_as(crate::host::Retiring::RtStructure, 0, Remake { dest, shown: Some(shown.clone()) });
         });
     }
 }
@@ -8693,7 +8695,7 @@ impl Drop for Remake {
             .and_then(|m| m.get(&self.dest))
             .is_some_and(|st| st.top && st.gpu == shown.gpu);
         if !live {
-            crate::host::retire(shown);
+            crate::host::retire_as(crate::host::Retiring::RtStructure, 0, shown);
             return;
         }
         let mut stale_shown: Option<Shown> = None;
@@ -8708,7 +8710,7 @@ impl Drop for Remake {
                 let holds_new = shown.holds.clone();
                 let span_new = shown.span.clone();
                 if let Some(old) = s.built.insert(self.dest, shown) {
-                    crate::host::retire(old);
+                    crate::host::retire_as(crate::host::Retiring::RtStructure, 0, old);
                 }
                 // Refresh same-GPU `by_handle` entries in place (updating holds/span safely
                 // after submission completion) and collect any entries needing a descriptor remake.
@@ -8721,10 +8723,10 @@ impl Drop for Remake {
                         && n.gpu == gpu
                     {
                         if let Some(old) = std::mem::replace(&mut n.holds, holds_new.clone()) {
-                            crate::host::retire(old);
+                            crate::host::retire_as(crate::host::Retiring::RtStructure, 0, old);
                         }
                         if let Some(old) = std::mem::replace(&mut n.span, span_new.clone()) {
-                            crate::host::retire(old);
+                            crate::host::retire_as(crate::host::Retiring::RtStructure, 0, old);
                         }
                     } else {
                         to_remake.push(h);
@@ -8734,7 +8736,7 @@ impl Drop for Remake {
             }
         };
         if let Some(shown) = stale_shown {
-            crate::host::retire(shown);
+            crate::host::retire_as(crate::host::Retiring::RtStructure, 0, shown);
             return;
         }
         // Only a slot that still holds a view of this top level: one the title wrote with
@@ -8746,7 +8748,7 @@ impl Drop for Remake {
             if let Some(s) = s.as_mut() {
                 for h in &stale {
                     if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                        crate::host::retire(old);
+                        crate::host::retire_as(crate::host::Retiring::RtStructure, 0, old);
                     }
                 }
             }
@@ -8838,7 +8840,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
             if let Some(s) = guard.as_mut() {
                 for &h in &sc.stale {
                     if let Some((_, Some(old))) = s.by_handle.remove(&h) {
-                        crate::host::retire(old);
+                        crate::host::retire_as(crate::host::Retiring::RtStructure, 0, old);
                     }
                 }
             }
@@ -18161,7 +18163,7 @@ fn record_jobs(
                         (None, false, None, None)
                     };
                     let source_keep = if plan.source != 0 && plan.source != gpu {
-                        current.map(|s| (s.resource.clone(), s.lease.clone()))
+                        current.map(|s| (s.resource.clone(), s.lease.clone(), s.span.clone()))
                     } else {
                         None
                     };
@@ -18274,8 +18276,9 @@ fn record_jobs(
             if let Some(lease) = &lease {
                 sc.held_leases.push(lease.clone());
             }
-            if let Some((src_res, src_lease)) = source_keep {
+            if let Some((src_res, src_lease, src_span)) = source_keep {
                 l.keep(&src_res);
+                keep_span(l, &src_span);
                 if let Some(src_lease) = src_lease {
                     sc.held_leases.push(src_lease);
                 }

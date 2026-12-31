@@ -47595,6 +47595,7 @@ impl Host {
             crate::made::at("card buffer (placed)", size);
             MADE[4].fetch_add(1, Ordering::Relaxed);
             MADE[5].fetch_add(size, Ordering::Relaxed);
+            name(&buffer, || "owned_title_buffer (placed)".into());
             note_buffer("unordered access placed", &buffer, size);
             return Some((buffer, false));
         }
@@ -47964,6 +47965,7 @@ impl Host {
             crate::made::at("card buffer (placed)", size);
             MADE[4].fetch_add(1, Ordering::Relaxed);
             MADE[5].fetch_add(size, Ordering::Relaxed);
+            name(&buffer, || "owned_title_buffer (placed)".into());
             note_buffer("unordered access placed", &buffer, size);
             return Some(buffer);
         }

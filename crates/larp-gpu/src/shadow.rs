@@ -3553,7 +3553,9 @@ pub(crate) fn let_go_idle() {
             gone,
             IDLE_SHADOW_BATCH_BYTES,
             |s| s.len as usize,
-            |chunk_bytes, batch| crate::host::retire_release_many(batch.len(), chunk_bytes, batch),
+            |chunk_bytes, batch| {
+                crate::host::retire_as_release(crate::host::Retiring::CopyHeap, chunk_bytes, batch)
+            },
         );
     }
 }
