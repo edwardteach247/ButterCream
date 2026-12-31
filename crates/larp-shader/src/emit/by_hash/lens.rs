@@ -520,8 +520,14 @@ mod tests {
             assert_eq!(r.from % 4, 0);
             assert_eq!(r.to % 4, 0);
             assert_eq!(r.words.len() * 4, r.to - r.from, "{:#018x}", r.fnv);
-            let mut bytes: Vec<u8> = r.words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            bytes.extend_from_slice(&0xBF81_0000u32.to_le_bytes());
+            let mut bytes: Vec<u8> = std::iter::repeat(0xBF80_0000u32.to_le_bytes())
+                .take(r.len / 4)
+                .flatten()
+                .collect();
+            bytes[r.len - 4..].copy_from_slice(&0xBF81_0000u32.to_le_bytes());
+            for (at, &w) in (r.from..r.to).step_by(4).zip(r.words) {
+                bytes[at..at + 4].copy_from_slice(&w.to_le_bytes());
+            }
             crate::gfx10::decode(&bytes)
                 .unwrap_or_else(|e| panic!("UW rule {:#018x} decode failed: {e}", r.fnv));
         }

@@ -36629,13 +36629,18 @@ mod fn2_p4_w3_tests {
         // must annotate as CBV `(13, 0x1_0000)` and emit `cbufferLoadLegacy.i32` (59),
         // never raw SRV `(11, 0)` + `rawBufferLoad.f32` (139).
         let cbv_h = l.s.heap_handle(l.cur, slot, false, false, (13, 0x1_0000));
-        let (row, is_cbv) = l.constants_row(cbv_h, l.s.m.i32(0), 3, true);
+        let zero_row = l.s.m.i32(0);
+        let (row, is_cbv) = l.constants_row(cbv_h, zero_row, 3, true);
         assert!(is_cbv);
         let _ = l.s.m.extract(l.cur, row, 0);
-        let _ = l.constants_dword(cbv_h, l.s.m.i32(0), l.s.m.i32(16), true);
+        let zero_dw = l.s.m.i32(0);
+        let off16 = l.s.m.i32(16);
+        let _ = l.constants_dword(cbv_h, zero_dw, off16, true);
         let ir_cbv = l.s.m.print_ir();
         assert!(
-            ir_cbv.contains("cbufferLoadLegacy.i32"),
+            l.s.m.funcs().iter().any(|f| f.name == "dx.op.cbufferLoadLegacy.i32")
+                && ir_cbv.contains("Int(59)")
+                && ir_cbv.contains("CBufRet.i32"),
             "direct SM 6.6 heap CBV must emit cbufferLoadLegacy.i32:\n{ir_cbv}"
         );
         assert!(
@@ -36643,7 +36648,7 @@ mod fn2_p4_w3_tests {
             "direct SM 6.6 heap CBV must carry CBV resource annotation (13, 0x1_0000):\n{ir_cbv}"
         );
         assert!(
-            !ir_cbv.contains("rawBufferLoad.f32"),
+            !l.s.m.funcs().iter().any(|f| f.name == "dx.op.rawBufferLoad.f32"),
             "direct SM 6.6 heap CBV must never emit rawBufferLoad.f32:\n{ir_cbv}"
         );
         TEST_HOST_AMD.set(prev_amd);
@@ -36688,7 +36693,7 @@ mod fn2_p4_w3_tests {
             prims: Vec::new(),
             mesh_stride: 0,
         };
-        let shared = Shared::of(&parts);
+        let mut shared = Shared::of(&parts);
         let bad = HashMap::new();
         let empty = HashSet::new();
         let direct = Direct::of(&[]);
@@ -36698,6 +36703,7 @@ mod fn2_p4_w3_tests {
             offset: 0,
             dynamic: None,
         };
+        shared.scalar.insert((0, 0), addr);
         // Direct SM 6.6 ON: `listed` passes raw heap slot straight through (no
         // `BYTES_IN_HEAP` bit-31 `SLT`, no `TABLE_SLOT_MASK`) and `listed_shift`
         // emits `shift_at(idx)` (`rawBufferLoad.i32`) instead of `(idx >> 26) & 12`.
@@ -36713,7 +36719,6 @@ mod fn2_p4_w3_tests {
             &direct,
         );
         l.cur = l.s.entry;
-        l.scalar.insert((0, 0), addr);
         assert!(l.through_tables(&src, false));
         let idx = l.s.m.i32(42);
         assert_eq!(l.listed(&src, idx, false, (11, 0)), idx);
@@ -36721,11 +36726,13 @@ mod fn2_p4_w3_tests {
         assert_ne!(sh, idx);
         let ir = l.s.m.print_ir();
         assert!(
-            ir.contains("rawBufferLoad.i32"),
+            l.s.m.funcs().iter().any(|f| f.name == "dx.op.rawBufferLoad.i32")
+                && ir.contains("Int(139)")
+                && ir.contains("Int(255)"),
             "direct SM 6.6 listed_shift must read shift_at (rawBufferLoad.i32):\n{ir}"
         );
         assert!(
-            !ir.contains("Int(26)") && !ir.contains("SLT"),
+            !ir.contains("Int(26)") && !ir.contains("Cmp(40,"),
             "direct SM 6.6 listed/listed_shift must ignore packed_t252 bits 28..29 and BYTES_IN_HEAP bit 31:\n{ir}"
         );
         // Non-SM6.6 `listed` keeps `in_heap` bit-31 `SLT` and `constants_row(..., false)` stays raw SRV.
@@ -36741,16 +36748,16 @@ mod fn2_p4_w3_tests {
             &direct,
         );
         l_off.cur = l_off.s.entry;
-        l_off.scalar.insert((0, 0), addr);
         let idx_off = l_off.s.m.i32(42);
         assert_ne!(l_off.listed(&src, idx_off, false, (11, 0)), idx_off);
         let ir_off = l_off.s.m.print_ir();
         assert!(
-            ir_off.contains("Slt") || ir_off.contains("SLT"),
+            ir_off.contains("Cmp(40,"),
             "legacy non-SM6.6 listed must keep BYTES_IN_HEAP in_heap compare:\n{ir_off}"
         );
         let raw_h = l_off.s.heap_handle(l_off.cur, idx_off, false, false, (11, 0));
-        let (_, row_is_cbv) = l_off.constants_row(raw_h, l_off.s.m.i32(0), 1, false);
+        let zero_off = l_off.s.m.i32(0);
+        let (_, row_is_cbv) = l_off.constants_row(raw_h, zero_off, 1, false);
         assert!(!row_is_cbv);
         super::super::TEST_DIRECT_SM66_BINDLESS.set(prev_sm66);
     }

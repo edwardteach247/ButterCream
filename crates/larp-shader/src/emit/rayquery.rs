@@ -4256,14 +4256,18 @@ mod tests {
         let eval = |tmin: u32, clamp_tmin: bool, tmax: u32, origin: [u32; 3], dir: [u32; 3]| -> (bool, u32, u32, String) {
             let mut s = Shader::new(false);
             let entry = s.entry;
+            let tmin_v = s.m.f32(tmin);
+            let tmax_v = s.m.f32(tmax);
+            let origin_v = origin.map(|b| s.m.f32(b));
+            let dir_v = dir.map(|b| s.m.f32(b));
             let (valid, tmin_out, tmax_out) = emit_ray_valid(
                 &mut s,
                 entry,
-                s.m.f32(tmin),
+                tmin_v,
                 clamp_tmin,
-                s.m.f32(tmax),
-                origin.map(|b| s.m.f32(b)),
-                dir.map(|b| s.m.f32(b)),
+                tmax_v,
+                origin_v,
+                dir_v,
             );
             s.m.terminate(entry, Term::Ret);
             assert!(s.m.verify().is_ok(), "{:?}", s.m.verify());

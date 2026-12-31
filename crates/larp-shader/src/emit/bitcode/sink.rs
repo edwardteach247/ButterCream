@@ -1315,55 +1315,73 @@ mod tests {
         let handle_ty = m.named_struct("dx.types.Handle", vec![i32t]);
         let ret_ty = m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
 
+        let create_ty = m.func_ty(handle_ty, vec![i32t, bind_ty, i32t, i1t]);
         let f_create = m.function(
             "dx.op.createHandleFromBinding",
-            m.func_ty(handle_ty, vec![i32t, bind_ty, i32t, i1t]),
+            create_ty,
             Some(Attr::ReadNone),
             false,
         );
+        let ann_ty = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
         let f_ann = m.function(
             "dx.op.annotateHandle",
-            m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]),
+            ann_ty,
             Some(Attr::ReadNone),
             false,
         );
+        let raw_ty = m.func_ty(ret_ty, vec![i32t, handle_ty, i32t]);
         let f_raw = m.function(
             "dx.op.rawBufferLoad.i32",
-            m.func_ty(ret_ty, vec![i32t, handle_ty, i32t]),
+            raw_ty,
             Some(Attr::ReadNone),
             false,
         );
         let in_ty = m.func_ty(f32t, vec![i32t]);
         let f_load_input = m.function("dx.op.loadInput.f32", in_ty, Some(Attr::ReadNone), false);
-        let f_helper = m.function("dx.op.isHelperLane.i1", m.func_ty(i1t, vec![i32t]), Some(Attr::ReadNone), false);
+        let helper_ty = m.func_ty(i1t, vec![i32t]);
+        let f_helper = m.function("dx.op.isHelperLane.i1", helper_ty, Some(Attr::ReadNone), false);
         let f_lod = m.function("dx.op.calculateLOD.f32", in_ty, Some(Attr::ReadNone), false);
         let f_eval = m.function("dx.op.evalCentroid.f32", in_ty, Some(Attr::ReadNone), false);
         let f_attr = m.function("dx.op.attributeAtVertex.f32", in_ty, Some(Attr::ReadNone), false);
-        let f_unary = m.function("dx.op.unary.f32", m.func_ty(f32t, vec![i32t, f32t]), Some(Attr::ReadNone), false);
+        let unary_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        let f_unary = m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
 
         let slot = m.i32(u32::from(SLOT_TABLES));
-        let bind = m.aggregate(bind_ty, &[slot, slot, m.i32(ROOT_CBV_SPACE), m.i8(0)]);
-        let props = m.aggregate(props_ty, &[m.i32(11), m.i32(0)]);
-        let h_raw = m.call(b, f_create, vec![m.i32(217), bind, slot, m.bool(false)]);
-        let h_srv = m.call(b, f_ann, vec![m.i32(216), h_raw, props]);
-        let raw_call = m.call(b, f_raw, vec![m.i32(139), h_srv, m.i32(0)]);
-        let h_sel = m.select(b, m.bool(true), h_srv, h_raw);
+        let space = m.i32(ROOT_CBV_SPACE);
+        let z8 = m.i8(0);
+        let bind = m.aggregate(bind_ty, &[slot, slot, space, z8]);
         let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k11 = m.i32(11);
+        let k81 = m.i32(81);
+        let k83 = m.i32(83);
+        let k137 = m.i32(137);
+        let k139 = m.i32(139);
+        let k216 = m.i32(216);
+        let k217 = m.i32(217);
+        let k221 = m.i32(221);
+        let bfalse = m.bool(false);
+        let btrue = m.bool(true);
         let f0 = m.f32(0);
+        let props = m.aggregate(props_ty, &[k11, k0]);
+        let h_raw = m.call(b, f_create, vec![k217, bind, slot, bfalse]);
+        let h_srv = m.call(b, f_ann, vec![k216, h_raw, props]);
+        let raw_call = m.call(b, f_raw, vec![k139, h_srv, k0]);
+        let h_sel = m.select(b, btrue, h_srv, h_raw);
         let blocked = [
             raw_call,
             h_sel,
             m.call(b, f_load_input, vec![k0]),
-            m.call(b, f_helper, vec![m.i32(221)]),
-            m.call(b, f_lod, vec![m.i32(81)]),
+            m.call(b, f_helper, vec![k221]),
+            m.call(b, f_lod, vec![k81]),
             m.call(b, f_eval, vec![k0]),
-            m.call(b, f_attr, vec![m.i32(137)]),
-            m.call(b, f_unary, vec![m.i32(83), f0]),
+            m.call(b, f_attr, vec![k137]),
+            m.call(b, f_unary, vec![k83, f0]),
         ];
-        let ok_add = m.bin(b, Bin::Add, k0, m.i32(1));
+        let ok_add = m.bin(b, Bin::Add, k0, k1);
         m.terminate(b, Term::Ret);
 
-        let effects: Vec<Effect> = m.funcs.iter().map(super::opt::effect).collect();
+        let effects: Vec<Effect> = m.funcs.iter().map(crate::emit::bitcode::opt::effect).collect();
         for v in blocked {
             let V::Inst(id) = v else { panic!() };
             assert_eq!(

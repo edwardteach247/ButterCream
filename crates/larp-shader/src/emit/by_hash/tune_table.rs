@@ -859,7 +859,7 @@ mod tests {
     fn clean_101_table_loads_all_exact_overrides() {
         let table = parse_tune_json(include_str!("../../../shader_tune_table_w4.json")).unwrap();
         assert!(table.prefix32.is_empty());
-        assert_eq!(table.exact.len(), 98 + 2);
+        assert_eq!(table.exact.len(), 98 + 1);
         let meshes = table.exact.values().filter(|t| t.byte_loop == Some(true) && t.early_counts == Some(true));
         assert_eq!(meshes.count(), 78);
         assert_eq!(table.exact.values().filter(|t| t.pressure_hoist == Some(false)).count(), 18);

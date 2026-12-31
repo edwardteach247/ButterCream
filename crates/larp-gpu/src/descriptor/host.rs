@@ -13197,7 +13197,7 @@ mod tests {
 
     #[test]
     fn bnt105_probe_and_write_defer_cover_capped_and_uncapped_heaps() {
-        let vmax = super::indirection::VIRTUAL_VIEWS_MAX;
+        let vmax = crate::descriptor::indirection::VIRTUAL_VIEWS_MAX;
         let capped_nv = title_end(PORTABLE_VIEWS);
         let wide_2m = title_end(2_097_152);
         assert!(capped_nv > 0 && capped_nv < vmax);

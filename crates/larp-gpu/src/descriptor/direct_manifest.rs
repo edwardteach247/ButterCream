@@ -825,7 +825,7 @@ mod tests {
         assert!(!direct_sm66_bindless_enabled());
         assert_eq!(
             direct_sm66_bindless_enabled(),
-            super::direct_sm66_native_enabled()
+            crate::grc_flush::direct_sm66_native_enabled()
         );
         match sm66_capability_known() {
             None => {

@@ -32252,7 +32252,8 @@ mod ns3_shd_c_tests {
         let uty = m.func_ty(f32t, vec![i32t, f32t]);
         let unary = m.function("dx.op.unary.f32", uty, Some(Attr::ReadNone), false);
         let x = m.load(entry, ptr);
-        let flag = m.cmp(entry, pred::OGT, x, m.f32(0));
+        let zero_f = m.f32(0);
+        let flag = m.cmp(entry, pred::OGT, x, zero_f);
         let mut deriv_ids = Vec::new();
         for code in 83u32..=86 {
             let op = m.i32(code);
@@ -32264,7 +32265,8 @@ mod ns3_shd_c_tests {
         let V::Inst(cos_id) = m.call(entry, unary, vec![cos_op, x]) else {
             panic!()
         };
-        let d83_dup = m.call(then_b, unary, vec![m.i32(83), x]);
+        let op83 = m.i32(83);
+        let d83_dup = m.call(then_b, unary, vec![op83, x]);
         let V::Inst(d83_dup_id) = d83_dup else { panic!() };
         m.terminate(entry, Term::CondBr(flag, then_b, else_b));
         m.store(then_b, ptr, d83_dup);
@@ -32312,7 +32314,8 @@ mod ns3_shd_c_tests {
         let f_raw = m.function("dx.op.rawBufferLoad.i32", load_ty, Some(Attr::ReadNone), false);
         let in_ty = m.func_ty(f32t, vec![i32t]);
         let f_load_input = m.function("dx.op.loadInput.f32", in_ty, Some(Attr::ReadNone), false);
-        let f_helper = m.function("dx.op.isHelperLane.i1", m.func_ty(i1t, vec![i32t]), Some(Attr::ReadNone), false);
+        let helper_ty = m.func_ty(i1t, vec![i32t]);
+        let f_helper = m.function("dx.op.isHelperLane.i1", helper_ty, Some(Attr::ReadNone), false);
         let f_lod = m.function("dx.op.calculateLOD.f32", in_ty, Some(Attr::ReadNone), false);
         let f_eval_snap = m.function("dx.op.evalSnapped.f32", in_ty, Some(Attr::ReadNone), false);
         let f_eval_cent = m.function("dx.op.evalCentroid.f32", in_ty, Some(Attr::ReadNone), false);
@@ -32321,31 +32324,42 @@ mod ns3_shd_c_tests {
 
         let slot = m.i32(u32::from(SLOT_TABLES));
         let space = m.i32(ROOT_CBV_SPACE);
-        let bind = m.aggregate(bind_ty, &[slot, slot, space, m.i8(0)]);
-        let props = m.aggregate(props_ty, &[m.i32(11), m.i32(0)]);
-        let h_raw = m.call(b, f_create, vec![m.i32(217), bind, slot, m.bool(false)]);
-        let h_srv = m.call(b, f_ann, vec![m.i32(216), h_raw, props]);
-        let raw_call = m.call(b, f_raw, vec![m.i32(139), h_srv, m.i32(0)]);
-        let h_sel = m.select(b, m.bool(true), h_srv, h_raw);
-        let h_nonunif = m.call(b, f_create, vec![m.i32(217), bind, slot, m.bool(true)]);
-        let h_nonunif_ann = m.call(b, f_ann, vec![m.i32(216), h_nonunif, props]);
-        let raw_nonunif = m.call(b, f_raw, vec![m.i32(139), h_nonunif_ann, m.i32(0)]);
-        let h_bad_idx = m.call(b, f_create, vec![m.i32(217), bind, m.i32(0), m.bool(false)]);
-        let h_bad_idx_ann = m.call(b, f_ann, vec![m.i32(216), h_bad_idx, props]);
-        let raw_bad_idx = m.call(b, f_raw, vec![m.i32(139), h_bad_idx_ann, m.i32(0)]);
+        let z8 = m.i8(0);
         let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k11 = m.i32(11);
+        let k81 = m.i32(81);
+        let k137 = m.i32(137);
+        let k139 = m.i32(139);
+        let k216 = m.i32(216);
+        let k217 = m.i32(217);
+        let k221 = m.i32(221);
+        let bfalse = m.bool(false);
+        let btrue = m.bool(true);
+        let bind = m.aggregate(bind_ty, &[slot, slot, space, z8]);
+        let props = m.aggregate(props_ty, &[k11, k0]);
+        let h_raw = m.call(b, f_create, vec![k217, bind, slot, bfalse]);
+        let h_srv = m.call(b, f_ann, vec![k216, h_raw, props]);
+        let raw_call = m.call(b, f_raw, vec![k139, h_srv, k0]);
+        let h_sel = m.select(b, btrue, h_srv, h_raw);
+        let h_nonunif = m.call(b, f_create, vec![k217, bind, slot, btrue]);
+        let h_nonunif_ann = m.call(b, f_ann, vec![k216, h_nonunif, props]);
+        let raw_nonunif = m.call(b, f_raw, vec![k139, h_nonunif_ann, k0]);
+        let h_bad_idx = m.call(b, f_create, vec![k217, bind, k0, bfalse]);
+        let h_bad_idx_ann = m.call(b, f_ann, vec![k216, h_bad_idx, props]);
+        let raw_bad_idx = m.call(b, f_raw, vec![k139, h_bad_idx_ann, k0]);
         let blocked_calls = [
             raw_call,
             h_sel,
             m.call(b, f_load_input, vec![k0]),
-            m.call(b, f_helper, vec![m.i32(221)]),
-            m.call(b, f_lod, vec![m.i32(81)]),
+            m.call(b, f_helper, vec![k221]),
+            m.call(b, f_lod, vec![k81]),
             m.call(b, f_eval_snap, vec![k0]),
             m.call(b, f_eval_cent, vec![k0]),
             m.call(b, f_eval_samp, vec![k0]),
-            m.call(b, f_attr, vec![m.i32(137)]),
+            m.call(b, f_attr, vec![k137]),
         ];
-        let ok_add = m.bin(b, Bin::Add, k0, m.i32(1));
+        let ok_add = m.bin(b, Bin::Add, k0, k1);
         m.terminate(b, Term::Ret);
 
         let V::Inst(raw_call_id) = raw_call else { panic!() };

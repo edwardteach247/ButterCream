@@ -3300,23 +3300,15 @@ mod w12d3_by_hash_tests {
             for (at, &w) in (r.from..r.to).step_by(4).zip(r.words) {
                 buf[at..at + 4].copy_from_slice(&w.to_le_bytes());
             }
-            let slice = &buf[r.from..r.to + 4];
-            let list = crate::gfx10::decode(slice).expect("W37-SH04 stretch must decode");
+            let list = crate::gfx10::decode(&buf).expect("W37-SH04 stretch must decode");
             let jump_idx = list
                 .iter()
-                .position(|i| i.name() == Some("s_setpc_b64"))
+                .position(|i| i.offset >= r.from && i.offset < r.to && i.name() == Some("s_setpc_b64"))
                 .expect("W37-SH04 stretch must exit via s_setpc_b64");
             let jump = &list[jump_idx];
-            match crate::gfx10::control(jump, slice.len() + r.from, |at| {
-                list[..jump_idx].iter().rfind(|b| r.from + b.offset < at)
-            }) {
-                // Note: `control` adds base offset relative to `slice`, so compute directly from `s_add_u32`.
-                _ => {
-                    let pc_at = r.from + jump.offset - 12;
-                    let lit = r.words[r.words.len() - 3] as usize;
-                    assert_eq!(pc_at + lit, want_target, "unexpected jump target at {:#x}", r.from);
-                }
-            }
+            let pc_at = jump.offset - 12;
+            let lit = r.words[r.words.len() - 3] as usize;
+            assert_eq!(pc_at + lit, want_target, "unexpected jump target at {:#x}", r.from);
         }
     }
 
