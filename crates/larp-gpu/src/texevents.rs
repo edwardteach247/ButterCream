@@ -1960,6 +1960,15 @@ struct Registry {
     /// Evicted `Arc<Hosted>` handles from `by_address` / `lingering` drained
     /// outside `REGISTRY` lock into `larp-reaper`.
     evicted_hosted: Vec<Arc<Hosted>>,
+    /// Descriptor slots whose lookup hit `Miss::Creation` for a mip handle
+    /// (either before `handle_shows` or while its first `Op::Shows` waited
+    /// behind a paced `mips_send` cut with `sent_submission() == 0`). Drained
+    /// in `handle_sent_and_slots` once the handle becomes visible so slots
+    /// never remain stuck on null (`#000000`) after `forget_slot`.
+    unsent_slots: crate::host::FastMap<u64, Vec<u64>>,
+    /// Reverse index (`slot_handle -> mip_address`) for O(1) cleanup in
+    /// `forget_slot` / `show` and idempotent `note_unsent_slot`.
+    unsent_by_slot: crate::host::FastMap<u64, u64>,
 }
 
 impl Registry {
@@ -1988,6 +1997,7 @@ impl Registry {
             self.forget_slot(handle);
             return;
         };
+        self.forget_unsent_slot(handle);
         if !self.lingering.is_empty()
             && let Some((_, old)) = self.lingering.remove(&handle)
         {
@@ -2047,7 +2057,45 @@ impl Registry {
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
     }
 
+    fn note_unsent_slot(&mut self, slot: u64, mip_addr: u64) {
+        if self.unsent_by_slot.get(&slot) == Some(&mip_addr) {
+            return;
+        }
+        self.forget_unsent_slot(slot);
+        self.unsent_by_slot.insert(slot, mip_addr);
+        self.unsent_slots.entry(mip_addr).or_default().push(slot);
+    }
+
+    fn forget_unsent_slot(&mut self, slot: u64) {
+        if self.unsent_by_slot.is_empty() {
+            return;
+        }
+        let Some(old_addr) = self.unsent_by_slot.remove(&slot) else { return };
+        if let Some(slots) = self.unsent_slots.get_mut(&old_addr) {
+            if let Some(pos) = slots.iter().position(|&h| h == slot) {
+                slots.swap_remove(pos);
+            }
+            if slots.is_empty() {
+                self.unsent_slots.remove(&old_addr);
+            }
+        }
+    }
+
+    fn drain_unsent_for_addr(&mut self, mip_addr: u64) -> Vec<u64> {
+        if self.unsent_slots.is_empty() {
+            return Vec::new();
+        }
+        let Some(slots) = self.unsent_slots.remove(&mip_addr) else { return Vec::new() };
+        for &slot in &slots {
+            if self.unsent_by_slot.get(&slot) == Some(&mip_addr) {
+                self.unsent_by_slot.remove(&slot);
+            }
+        }
+        slots
+    }
+
     fn forget_slot(&mut self, handle: u64) {
+        self.forget_unsent_slot(handle);
         if !self.lingering.is_empty()
             && let Some((_, old)) = self.lingering.remove(&handle)
         {
@@ -2111,6 +2159,7 @@ impl Registry {
     /// The entry at `address` leaves the registry, and those waiting
     /// behind it (a mip handle's, [`handle_shows`]).
     fn remove_entry(&mut self, address: u64) {
+        let _ = self.drain_unsent_for_addr(address);
         if let Some(e) = self.entries.remove(&address) {
             e.hosted.leave();
             self.evicted.push(e);
@@ -2131,6 +2180,7 @@ impl Registry {
     /// Removes the entry (and any waiting entries) at `address` into `removed`
     /// without dropping them under `REGISTRY` (`02-larpcity #489`).
     fn remove_entry_into(&mut self, address: u64, removed: &mut Vec<Entry>) {
+        let _ = self.drain_unsent_for_addr(address);
         if let Some(e) = self.entries.remove(&address) {
             e.hosted.leave();
             removed.push(e);
@@ -4546,6 +4596,9 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             if !released {
                 r.show(&claim, view, &texture);
             }
+            if matches!(texture.texture, Err(Miss::Creation)) && crate::mips::is_handle(address) {
+                r.note_unsent_slot(handle, address);
+            }
             return (texture, Err(released));
         };
         let own = r.written.get(&handle) == Some(&key);
@@ -4863,6 +4916,9 @@ pub(crate) fn hold_batch(items: &[BatchHoldInput<'_>], reverted: &[u64]) -> Vec<
                 let released = released && showing.is_some();
                 if !released {
                     r.show(claim, view, &texture);
+                }
+                if matches!(texture.texture, Err(Miss::Creation)) && crate::mips::is_handle(address) {
+                    r.note_unsent_slot(handle, address);
                 }
                 if held_nonempty
                     && let Some(h) = held_guard.as_mut().and_then(|hmap| {
@@ -5701,6 +5757,16 @@ pub(crate) fn handle_sent_and_slots(shows: &[(u64, Arc<Hosted>)]) -> (Vec<u64>, 
             if let Some(slots) = r.by_address.get(handle) {
                 remade_count += slots.len() as u64;
                 all_slots.extend(slots.iter().map(|(h, _)| *h));
+            }
+            if r.entries
+                .get(handle)
+                .is_some_and(|e| mip_entry_visible(*handle, &e.hosted))
+            {
+                let unsent = r.drain_unsent_for_addr(*handle);
+                if !unsent.is_empty() {
+                    remade_count += unsent.len() as u64;
+                    all_slots.extend(unsent);
+                }
             }
         }
         (made_handles, all_slots, remade_count)
@@ -9272,9 +9338,21 @@ mod reading_and_filled_tests {
             },
         );
         assert_eq!(find(&reg, &view).texture.err(), Some(Miss::Creation));
+        let slot_a = 0xAA01u64;
+        let slot_b = 0xAA02u64;
+        reg.note_unsent_slot(slot_a, handle);
+        reg.note_unsent_slot(slot_a, handle); // idempotent
+        reg.note_unsent_slot(slot_b, handle);
+        reg.forget_slot(slot_a);
+        assert_eq!(reg.unsent_slots.get(&handle).map(Vec::as_slice), Some([slot_b].as_slice()));
         hosted.set_sent(9);
         assert!(mip_entry_visible(handle, &hosted));
         assert!(find(&reg, &view).texture.is_ok());
+        assert_eq!(reg.drain_unsent_for_addr(handle), vec![slot_b]);
+        assert!(reg.unsent_slots.is_empty() && reg.unsent_by_slot.is_empty());
+        reg.note_unsent_slot(slot_a, handle);
+        reg.remove_entry(handle);
+        assert!(reg.unsent_slots.is_empty() && reg.unsent_by_slot.is_empty());
     }
 
     #[test]
