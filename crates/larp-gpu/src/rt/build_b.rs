@@ -58,6 +58,35 @@ static DEFAULT_CALLS: AtomicU64 = AtomicU64::new(0);
 static MULTISLICE_BATCHES: AtomicU64 = AtomicU64::new(0);
 static ZERO_STALL_COPIES: AtomicU64 = AtomicU64::new(0);
 static DIRECT_GPU_UPLOAD_CALLS: AtomicU64 = AtomicU64::new(0);
+static DIRECT_HOST_BATCHES: AtomicU64 = AtomicU64::new(0);
+static DIRECT_HOST_ITEMS: AtomicU64 = AtomicU64::new(0);
+static DIRECT_HOST_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Pure env parser for `LARP_RT_BUILD_DIRECT_BATCH` (default ON; `0|off|false|no` disables).
+#[inline]
+pub(crate) fn parse_direct_batch_enabled(raw: Option<&str>) -> bool {
+    raw.is_none_or(|v| {
+        !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+/// Whether the zero-barrier direct host batch path is active for `build_b` Loop 1 & Loop 5
+/// when `ExecuteIndirect` is OFF (default ON; kill-switch `LARP_RT_BUILD_DIRECT_BATCH=0`).
+#[inline]
+pub(crate) fn direct_batch_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_direct_batch_enabled(std::env::var("LARP_RT_BUILD_DIRECT_BATCH").ok().as_deref());
+        tracing::info!(
+            on,
+            "rt::build_b: zero-barrier direct host batching (default ON; LARP_RT_BUILD_DIRECT_BATCH=0 kill-switch)"
+        );
+        on
+    })
+}
 
 /// Pure env parser for `LARP_RT_BUILD_B_DEFAULT_INDIRECT` / `LARP_RT_BUILD_INDIRECT`
 /// (default OFF per Bucket 4 §6.27; explicit `=1|on|true|yes` opts in, and
@@ -441,6 +470,69 @@ impl BuildBPlanCache {
 thread_local! {
     static PLAN_CACHE: std::cell::RefCell<BuildBPlanCache> =
         const { std::cell::RefCell::new(BuildBPlanCache::new()) };
+    static DIRECT_PLAN_CACHE: std::cell::RefCell<DirectPlanCache> =
+        const { std::cell::RefCell::new(DirectPlanCache::new()) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CachedDirectPlan {
+    Ready { plan: ConstPlan, host_param_u8: u8 },
+    Rejected(usize),
+}
+
+struct DirectPlanCache {
+    len: usize,
+    victim: usize,
+    keys: [PlanCacheKey; PLAN_CACHE_SLOTS],
+    vals: [CachedDirectPlan; PLAN_CACHE_SLOTS],
+}
+
+impl DirectPlanCache {
+    const fn new() -> Self {
+        Self {
+            len: 0,
+            victim: 0,
+            keys: [PlanCacheKey {
+                pso_raw: 0,
+                root_raw: 0,
+                name_id: 0,
+                title_ridx: 0,
+                num_consts: 0,
+            }; PLAN_CACHE_SLOTS],
+            vals: [CachedDirectPlan::Rejected(0); PLAN_CACHE_SLOTS],
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: PlanCacheKey) -> Option<CachedDirectPlan> {
+        for i in 0..self.len {
+            if self.keys[i] == key {
+                return Some(self.vals[i]);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, key: PlanCacheKey, val: CachedDirectPlan) {
+        for i in 0..self.len {
+            if self.keys[i] == key {
+                self.vals[i] = val;
+                return;
+            }
+        }
+        let slot = if self.len < PLAN_CACHE_SLOTS {
+            let s = self.len;
+            self.len += 1;
+            s
+        } else {
+            let s = self.victim;
+            self.victim = (s + 1) & (PLAN_CACHE_SLOTS - 1);
+            s
+        };
+        self.keys[slot] = key;
+        self.vals[slot] = val;
+    }
 }
 
 /// Enhanced Barrier tuple for `DEFAULT`-VRAM indirect argument staging.
@@ -796,6 +888,9 @@ pub extern "C" fn larp_rt_build_b_dispatch_batch(
         0
     };
     if !enabled() {
+        if direct_batch_enabled() {
+            return dispatch_direct_batch(cmd_list, title_ridx, num_consts, items, count);
+        }
         return 0;
     }
     if cmd_list.is_null()
@@ -1117,6 +1212,192 @@ pub extern "C" fn larp_rt_build_b_dispatch_batch(
     }
 }
 
+/// Zero-barrier direct host batch path for `build_b` Loop 1 & Loop 5 (`NS3-4.2`).
+/// Binds PSO/root signature/descriptor tables/CBVs ONCE per PSO bucket and loops
+/// `SetComputeRoot32BitConstants` (only on changed slices) + `Dispatch` directly on
+/// `ID3D12GraphicsCommandList`, eliminating title `vtbl+0x60/+0x70/+0x160` round-trips
+/// with ZERO GPU arg buffers, ZERO `CopyBufferRegion`, and ZERO Enhanced Barriers.
+fn dispatch_direct_batch(
+    cmd_list: *mut std::ffi::c_void,
+    title_ridx: u32,
+    num_consts: u32,
+    items: *const RtBuildDispatchItem,
+    count: usize,
+) -> u32 {
+    if cmd_list.is_null()
+        || title_ridx > u8::MAX as u32
+        || !(1..=4).contains(&num_consts)
+        || items.is_null()
+        || count < 2
+    {
+        DIRECT_HOST_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+    let hooks = crate::list::direct_list_hooks();
+    // SAFETY: title command lists are COM objects whose first word is their vtable pointer.
+    let vtbl = unsafe { cmd_list.cast::<usize>().read() };
+    if vtbl != hooks.vtable_std && vtbl != hooks.vtable_newer {
+        DIRECT_HOST_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+    // `offset_of!(List, split_active) == 0x980`; never bypass an active split encoder.
+    let split_active = unsafe { cmd_list.cast::<u8>().add(0x980).read() != 0 };
+    if split_active {
+        DIRECT_HOST_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+    let ridx_u8 = title_ridx as u8;
+    // SAFETY: caller supplies `count` initialized `RtBuildDispatchItem` records.
+    let slice = unsafe { std::slice::from_raw_parts(items, count) };
+    let tiny_sim = crate::draw::infinite_gpu_sim() == crate::draw::InfiniteGpuSim::Tiny;
+
+    let mut emitted = false;
+    crate::list::with_state(cmd_list.cast::<crate::object::Object>(), |list, state| {
+        let Some(p) = state.resolve_pipeline() else {
+            return;
+        };
+        if !p.compute
+            || p.stages.len() != 1
+            || p.ser.is_some()
+            || p.group_base.is_some()
+            || p.window_visibility_barrier
+            || p.post_temporal_barrier
+            || p.rt_gather_primary_far
+            || p.rt_gather_irradiance_far
+            || crate::gametaa::follows(p)
+            || (crate::barriers::exposure_wait_active()
+                && p.stages
+                    .iter()
+                    .any(|s| crate::barriers::is_exposure_sums(&s.shader.hash)))
+        {
+            return;
+        }
+        let cache_key = PlanCacheKey {
+            pso_raw: p.pso.as_raw() as usize,
+            root_raw: p.root.as_raw() as usize,
+            name_id: p.name_id,
+            title_ridx: ridx_u8,
+            num_consts: num_consts as u8,
+        };
+        let cached = DIRECT_PLAN_CACHE.with_borrow_mut(|cache| {
+            if let Some(hit) = cache.get(cache_key) {
+                return hit;
+            }
+            let stage = &p.stages[0];
+            let computed = if stage
+                .plan
+                .structure_user
+                .iter()
+                .any(|opt| opt.is_some_and(|(s, _)| s == ridx_u8))
+                || stage
+                    .plan
+                    .tables
+                    .iter()
+                    .any(|tb| tb.indexed.iter().any(|ix| ix.constant_slot == ridx_u8))
+            {
+                CachedDirectPlan::Rejected(5)
+            } else {
+                match plan_stage_const_layout(
+                    stage.user_data,
+                    &stage.translated().host.user_data,
+                    ridx_u8,
+                    num_consts,
+                ) {
+                    Ok((plan, host_param_u8)) => CachedDirectPlan::Ready {
+                        plan,
+                        host_param_u8,
+                    },
+                    Err(why) => CachedDirectPlan::Rejected(why),
+                }
+            };
+            cache.insert(cache_key, computed);
+            computed
+        });
+        let CachedDirectPlan::Ready {
+            plan,
+            host_param_u8,
+        } = cached
+        else {
+            return;
+        };
+        // Flush any deferred Loom barriers BEFORE binding (`id=1003` safety).
+        let cbv_ep_before = crate::barriers::cbv_write_barrier_epoch();
+        crate::barriers::loom_dispatch(list);
+        if crate::barriers::cbv_write_barrier_epoch() != cbv_ep_before {
+            state.host_compute_lost();
+        }
+        if !state.bind(list, p, true) {
+            return;
+        }
+        state.sync_cbvs(list, true);
+        match plan {
+            ConstPlan::PureDispatch => {
+                for it in slice {
+                    let gx = if tiny_sim { 1 } else { it.groups_x };
+                    // SAFETY: open command list with bound compute PSO/descriptors.
+                    unsafe {
+                        list.list.Dispatch(gx, 1, 1);
+                    }
+                }
+            }
+            ConstPlan::ConstSlices { count: sc, slices } => {
+                let sc = usize::from(sc).min(MDEI_MAX_CONSTS);
+                let host_param = u32::from(host_param_u8);
+                let mut prev_vals = [[0u32; 4]; MDEI_MAX_CONSTS];
+                let mut have_prev = [false; MDEI_MAX_CONSTS];
+                for it in slice {
+                    for (si, s) in slices[..sc].iter().enumerate() {
+                        let len = usize::from(s.len).min(4);
+                        let mut vals = [0u32; 4];
+                        for k in 0..len {
+                            vals[k] = it.consts[usize::from(s.src_dwords[k])];
+                        }
+                        if !have_prev[si] || prev_vals[si][..len] != vals[..len] {
+                            // SAFETY: open command list with bound compute root signature.
+                            unsafe {
+                                list.list.SetComputeRoot32BitConstants(
+                                    host_param,
+                                    len as u32,
+                                    vals.as_ptr().cast(),
+                                    u32::from(s.dest_off),
+                                );
+                            }
+                            prev_vals[si][..len].copy_from_slice(&vals[..len]);
+                            have_prev[si] = true;
+                        }
+                    }
+                    let gx = if tiny_sim { 1 } else { it.groups_x };
+                    // SAFETY: open command list with bound compute PSO/descriptors.
+                    unsafe {
+                        list.list.Dispatch(gx, 1, 1);
+                    }
+                }
+            }
+        }
+        list.note_compute_work();
+        let last = slice[slice.len() - 1];
+        state.set_constants(true, title_ridx, &last.consts[..num_consts as usize], 0);
+        state.host_compute_lost();
+        emitted = true;
+    });
+    if emitted {
+        let batches = DIRECT_HOST_BATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+        let items_total = DIRECT_HOST_ITEMS.fetch_add(count as u64, Ordering::Relaxed) + count as u64;
+        if batches == 1 || batches.is_multiple_of(10_000) {
+            tracing::info!(
+                batches,
+                items_total,
+                fallbacks = DIRECT_HOST_FALLBACKS.load(Ordering::Relaxed),
+                "rt::build_b: zero-barrier direct host batching active"
+            );
+        }
+        1
+    } else {
+        DIRECT_HOST_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1145,6 +1426,13 @@ mod tests {
         assert!(!parse_enabled(None, Some("false")));
         assert!(parse_enabled(Some("invalid"), Some("1")));
         assert!(!parse_enabled(Some("invalid"), None));
+
+        assert!(parse_direct_batch_enabled(None));
+        assert!(parse_direct_batch_enabled(Some("1")));
+        assert!(parse_direct_batch_enabled(Some("on")));
+        assert!(!parse_direct_batch_enabled(Some("0")));
+        assert!(!parse_direct_batch_enabled(Some("off")));
+        assert!(!parse_direct_batch_enabled(Some("FALSE")));
 
         let fresh = pre_copy_barrier(false);
         assert_eq!(fresh.sync_before, D3D12_BARRIER_SYNC_NONE);

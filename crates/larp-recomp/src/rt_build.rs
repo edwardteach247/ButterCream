@@ -145,8 +145,20 @@ pub fn batch_indirect_enabled() -> bool {
     })
 }
 
-/// Registers (or clears) the host `ExecuteIndirect` batch callback wired by
-/// `apps/larp/src/p78_parallel.rs`.
+/// Whether the zero-barrier direct host batch path is enabled (`NS3-4.2`, default ON).
+/// `LARP_RT_BUILD_DIRECT_BATCH=0|off|false|no` reverts Loop 1 & Loop 5 to scalar title dispatches.
+#[inline]
+pub fn direct_batch_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_RT_BUILD_DIRECT_BATCH")
+            .ok()
+            .is_none_or(|v| crate::parse_bool(&v) != Some(false))
+    })
+}
+
+/// Registers (or clears) the host batch callback wired by
+/// `apps/larp/src/p78_parallel.rs` (direct host batch default ON; `ExecuteIndirect` opt-in).
 pub fn set_batch_dispatch_cb(cb: Option<RtBuildDispatchBatchFn>) {
     let ptr = cb.map_or(std::ptr::null_mut(), |f| f as *mut ());
     BATCH_DISPATCH_CB.store(ptr, Ordering::Release);
@@ -154,7 +166,7 @@ pub fn set_batch_dispatch_cb(cb: Option<RtBuildDispatchBatchFn>) {
 
 #[inline(always)]
 fn batch_dispatch_cb() -> Option<RtBuildDispatchBatchFn> {
-    if !batch_indirect_enabled() {
+    if !direct_batch_enabled() && !batch_indirect_enabled() {
         return None;
     }
     let ptr = BATCH_DISPATCH_CB.load(Ordering::Acquire);
