@@ -5817,38 +5817,227 @@ pub(crate) fn try_early_out_async_overlap(
     Some(d)
 }
 
-/// Returns `true` when any compute/RT-build pass inside `w` (run indices when
-/// `!one_to_one`, pass indices when `one_to_one`) conflicts with a non-compute
-/// pass outside `w`. Guards live mixed `GRAPHICS` submissions until
-/// `Host::plan_graphics_async_split_ops` emits per-window fork/join fences.
-fn partial_window_has_cross_window_hazard(
+/// True iff `accs` references at least two distinct backing resources (avoiding
+/// double-counting `HostList::entries` + `HostList::named` duplicates for the same
+/// texture while still recognizing disjoint `TITLE_VA_NS` guest buffer intervals).
+#[inline]
+fn has_at_least_two_distinct_resources(accs: &[PassAccess]) -> bool {
+    let Some(first) = accs.first() else {
+        return false;
+    };
+    let first_is_buf = matches!(first.dep.range, ResourceRange::BufferBytes { .. });
+    accs[1..].iter().any(|a| {
+        let is_buf = matches!(a.dep.range, ResourceRange::BufferBytes { .. });
+        a.dep.resource != first.dep.resource
+            || is_buf != first_is_buf
+            || (a.dep.resource == TITLE_VA_NS && !a.dep.range.overlaps(first.dep.range))
+    })
+}
+
+/// True iff a single isolated `pass_idx` in a 1:1 `HostList` submission is heavy
+/// enough to amortize a single fork+join fence pair on mixed `GRAPHICS` submits:
+/// - must be a clean `TYPE_COMPUTE` command list (`list_kind == 2`, `has_gpu_commands`,
+///   `!is_barrier_only`, no RT boundary / queue job / readback / discard), AND
+/// - must be an `RtBuildPass` (BLAS/TLAS build) OR touch >= 2 distinct resources.
+/// Single-resource `ComputePass` stubs and virtual-barrier micro-batches stay gated
+/// by `min_independent_passes` (`NS3-3.2`).
+#[inline]
+fn is_single_heavy_compute_pass(
     dag: &RenderGraphDag,
-    w: AsyncWindow,
+    pass_idx: usize,
+    run_meta: &[AsyncSubmitRunMeta],
     one_to_one: bool,
 ) -> bool {
-    let in_win = |pi: usize| -> bool {
-        let r = if one_to_one { pi } else { dag.passes[pi].run_idx as usize };
-        r >= w.first_pass && r <= w.last_pass
+    if !one_to_one {
+        return false;
+    }
+    let Some(node) = dag.passes.get(pass_idx) else {
+        return false;
     };
-    for (ci, cnode) in dag.passes.iter().enumerate() {
-        if !matches!(cnode.kind, PassKind::ComputePass | PassKind::RtBuildPass) || !in_win(ci) {
-            continue;
-        }
-        let c_accs = dag.pass_accesses(ci);
-        for (di, dnode) in dag.passes.iter().enumerate() {
-            if matches!(dnode.kind, PassKind::ComputePass | PassKind::RtBuildPass) || in_win(di) {
-                continue;
-            }
-            if dag
-                .pass_accesses(di)
-                .iter()
-                .any(|&da| c_accs.iter().any(|&ca| async_access_conflicts(ca, da)))
-            {
-                return true;
+    if !matches!(node.kind, PassKind::ComputePass | PassKind::RtBuildPass)
+        || node.has_discard
+        || node.list_kind != 2
+    {
+        return false;
+    }
+    let Some(m) = run_meta.get(pass_idx) else {
+        return false;
+    };
+    if !m.is_compute_list
+        || !m.has_gpu_commands
+        || m.is_barrier_only
+        || m.has_rt_boundary
+        || m.has_queue_job
+        || m.has_backs
+        || m.has_discard
+    {
+        return false;
+    }
+    let accs = dag.pass_accesses(pass_idx);
+    !accs.is_empty()
+        && (node.kind == PassKind::RtBuildPass || has_at_least_two_distinct_resources(accs))
+}
+
+/// Fixed-point cross-window hazard filter and trimmer for mixed `GRAPHICS` submits.
+///
+/// Drops conflicting compute passes out of `windows` instead of discarding clean
+/// sibling sub-runs when a `BarrierPass` split window mixes hazardous and disjoint
+/// compute lists (`NS3-3.2`), and re-checks every surviving `COMPUTE` pass against
+/// ALL passes outside `in_kept` (including demoted compute passes that fall back to
+/// `GRAPHICS`). Non-1:1 virtual-barrier windows fail closed at whole-window scope.
+/// Returns `(kept_windows, dropped_any_conflict)`.
+fn trim_partial_windows_cross_hazards(
+    dag: &RenderGraphDag,
+    windows: &[AsyncWindow],
+    one_to_one: bool,
+    min_independent_passes: usize,
+    single_heavy_ok: impl Fn(usize) -> bool,
+) -> (Vec<AsyncWindow>, bool) {
+    let n = dag.passes.len();
+    if n == 0 || windows.is_empty() {
+        return (Vec::new(), false);
+    }
+    let mut in_kept = vec![false; n];
+    for &w in windows {
+        for (pi, flag) in in_kept.iter_mut().enumerate() {
+            let r = if one_to_one { pi } else { dag.passes[pi].run_idx as usize };
+            if r >= w.first_pass && r <= w.last_pass {
+                *flag = true;
             }
         }
     }
-    false
+    let min_run = min_independent_passes.max(1);
+    let mut dropped_conflict = false;
+    let mut any_demoted = false;
+    loop {
+        let mut changed = false;
+        if one_to_one {
+            for pi in 0..n {
+                if !in_kept[pi] {
+                    continue;
+                }
+                let node = dag.passes[pi];
+                let accs = dag.pass_accesses(pi);
+                let bad = !matches!(node.kind, PassKind::ComputePass | PassKind::RtBuildPass)
+                    || node.has_discard
+                    || accs.is_empty()
+                    || (0..n).any(|di| {
+                        !in_kept[di]
+                            && dag
+                                .pass_accesses(di)
+                                .iter()
+                                .any(|&da| accs.iter().any(|&ca| async_access_conflicts(ca, da)))
+                    });
+                if bad {
+                    in_kept[pi] = false;
+                    dropped_conflict = true;
+                    any_demoted = true;
+                    changed = true;
+                }
+            }
+            for &w in windows {
+                let end = w.last_pass.min(n - 1);
+                let mut p = w.first_pass;
+                while p <= end {
+                    if !in_kept[p] {
+                        p += 1;
+                        continue;
+                    }
+                    let s = p;
+                    while p <= end && in_kept[p] {
+                        p += 1;
+                    }
+                    let len = p - s;
+                    if len < min_run && !(len == 1 && single_heavy_ok(s)) {
+                        for flag in &mut in_kept[s..p] {
+                            *flag = false;
+                        }
+                        any_demoted = true;
+                        changed = true;
+                    }
+                }
+            }
+        } else {
+            for &w in windows {
+                let mut win_active = false;
+                let mut win_bad = false;
+                for pi in 0..n {
+                    let r = dag.passes[pi].run_idx as usize;
+                    if r < w.first_pass || r > w.last_pass || !in_kept[pi] {
+                        continue;
+                    }
+                    win_active = true;
+                    let node = dag.passes[pi];
+                    let accs = dag.pass_accesses(pi);
+                    if !matches!(node.kind, PassKind::ComputePass | PassKind::RtBuildPass)
+                        || node.has_discard
+                        || accs.is_empty()
+                        || (0..n).any(|di| {
+                            !in_kept[di]
+                                && dag
+                                    .pass_accesses(di)
+                                    .iter()
+                                    .any(|&da| accs.iter().any(|&ca| async_access_conflicts(ca, da)))
+                        })
+                    {
+                        win_bad = true;
+                        break;
+                    }
+                }
+                if win_active && win_bad {
+                    for (pi, flag) in in_kept.iter_mut().enumerate() {
+                        let r = dag.passes[pi].run_idx as usize;
+                        if r >= w.first_pass && r <= w.last_pass {
+                            *flag = false;
+                        }
+                    }
+                    dropped_conflict = true;
+                    any_demoted = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    if !any_demoted {
+        return (windows.to_vec(), false);
+    }
+    let mut kept = Vec::new();
+    if one_to_one {
+        for &w in windows {
+            let end = w.last_pass.min(n - 1);
+            let mut p = w.first_pass;
+            while p <= end {
+                if !in_kept[p] {
+                    p += 1;
+                    continue;
+                }
+                let s = p;
+                while p <= end && in_kept[p] {
+                    p += 1;
+                }
+                kept.push(AsyncWindow {
+                    first_pass: s,
+                    last_pass: p - 1,
+                    pass_count: p - s,
+                    ..w
+                });
+            }
+        }
+    } else {
+        for &w in windows {
+            let still_in = (0..n).any(|pi| {
+                let r = dag.passes[pi].run_idx as usize;
+                r >= w.first_pass && r <= w.last_pass && in_kept[pi]
+            });
+            if still_in {
+                kept.push(w);
+            }
+        }
+    }
+    (kept, dropped_conflict)
 }
 
 pub(crate) fn plan_submission_async_overlap(
@@ -5899,6 +6088,10 @@ pub(crate) fn plan_submission_async_overlap(
         min_independent_passes.max(1)
     };
     let allow_cross_submit_overlap = pure_compute_submit && ctx.compute_queue_enabled && !ctx.one_queue;
+    let one_to_one = !ctx.has_virtual_barriers && dag.passes.len() == run_meta.len();
+    let single_heavy = |pi: usize| is_single_heavy_compute_pass(dag, pi, run_meta, one_to_one);
+    let single_heavy_dyn: &dyn Fn(usize) -> bool = &single_heavy;
+    let single_heavy_opt = (!pure_compute_submit && one_to_one).then_some(single_heavy_dyn);
 
     let mut verified_schedule: Option<rg::CompiledSchedule> = None;
     let mut decision = plan_submission_async_overlap_inner(
@@ -5916,6 +6109,7 @@ pub(crate) fn plan_submission_async_overlap(
                     min_run,
                     allow_cross_submit_overlap,
                     pure_compute_submit,
+                    single_heavy_opt,
                 )?;
             if let Some(s) = sched {
                 count(C_RG_PASS_GRAPH_PASSES, d.passes.len() as u64);
@@ -5937,18 +6131,22 @@ pub(crate) fn plan_submission_async_overlap(
         decision.routed_async = 0;
         decision.fallback_reasons.push(AsyncFallbackReason::Conflict);
     }
-    let one_to_one = !ctx.has_virtual_barriers && dag.passes.len() == run_meta.len();
     if ctx.is_graphics && !pure_compute_submit && !decision.partial_windows.is_empty() {
-        let mut kept = Vec::with_capacity(decision.partial_windows.len());
-        for w in decision.partial_windows.drain(..) {
-            if partial_window_has_cross_window_hazard(dag, w, one_to_one) {
-                decision.fallback_reasons.push(AsyncFallbackReason::Conflict);
-                count(AsyncFallbackReason::Conflict.counter_idx(), 1);
-            } else {
-                kept.push(w);
-            }
+        let (kept, dropped_conflict) = trim_partial_windows_cross_hazards(
+            dag,
+            &decision.partial_windows,
+            one_to_one,
+            eff_min_run,
+            &single_heavy,
+        );
+        if dropped_conflict {
+            decision.fallback_reasons.push(AsyncFallbackReason::Conflict);
+            count(AsyncFallbackReason::Conflict.counter_idx(), 1);
         }
-        decision.partial_windows = kept;
+        if kept != decision.partial_windows {
+            decision.partial_windows = kept;
+            decision.planned_windows = decision.partial_windows.len();
+        }
     }
     let executed_on_compute = if decision.route_submission_to_compute {
         rg_verified_windows.max(decision.planned_windows)
@@ -7191,7 +7389,7 @@ struct DagLowerScratch {
     fg: rg::FrameGraph,
     spare_passes: Vec<rg::PassNode>,
     res_ids: crate::host::FastMap<(usize, bool), rg::ResourceId>,
-    res_spans: Vec<(rg::ResourceId, usize, Span)>,
+    res_spans: Vec<(rg::ResourceId, usize, Span, bool)>,
     first_is_write: crate::host::FastMap<rg::ResourceId, bool>,
     alias_group: crate::host::FastMap<rg::ResourceId, u64>,
     compile_scratch: rg::CompileScratch,
@@ -7247,9 +7445,11 @@ fn lower_dag_to_frame_graph_into(
             }
         };
         let has_unknown_span = !pure_compute_submit
-            && accs
-                .iter()
-                .any(|&a| a.dep.span.is_none() && !is_bounded_title_va_dep(a.dep));
+            && accs.iter().any(|&a| {
+                a.kind != PassAccessKind::Read
+                    && a.dep.span.is_none()
+                    && !is_bounded_title_va_dep(a.dep)
+            });
         #[cfg(test)]
         let spec_opt = pod_specs.and_then(|s| s.get(pass_idx));
         let pass_name = match node.kind {
@@ -7326,11 +7526,17 @@ fn lower_dag_to_frame_graph_into(
                     fg.add_persistent_resource("", rk, 28, byte_size, rg::ResourceLayout::Common)
                 };
                 res_ids.insert(key, id);
-                res_spans.push((id, acc.dep.resource, acc.dep.span));
+                res_spans.push((id, acc.dep.resource, acc.dep.span, false));
                 id
             };
 
             let is_write = !matches!(acc.kind, PassAccessKind::Read);
+            if is_write
+                && let Some(slot) = res_spans.get_mut(res_id.0 as usize)
+                && slot.0 == res_id
+            {
+                slot.3 = true;
+            }
             first_is_write.entry(res_id).or_insert(is_write);
 
             let sync_rg = match rg_kind {
@@ -7405,12 +7611,14 @@ fn lower_dag_to_frame_graph_into(
     // so `larp_rendergraph::cluster` / `async_compute` never miss physical aliasing.
     for i in 0..res_spans.len() {
         for j in (i + 1)..res_spans.len() {
-            let (id_a, ptr_a, span_a) = res_spans[i];
-            let (id_b, ptr_b, span_b) = res_spans[j];
+            let (id_a, ptr_a, span_a, write_a) = res_spans[i];
+            let (id_b, ptr_b, span_b, write_b) = res_spans[j];
             if ptr_a == ptr_b {
                 continue;
             }
             let conflicts = if ptr_a == TITLE_VA_NS && ptr_b == TITLE_VA_NS {
+                false
+            } else if !write_a && !write_b && (span_a.is_none() || span_b.is_none()) {
                 false
             } else {
                 meet(span_a, span_b)
@@ -7513,7 +7721,14 @@ fn evaluate_async_compute_window_with_specs(
     u64,
     Option<rg::CompiledSchedule>,
 )> {
-    evaluate_async_compute_window_with_opts(dag, pod_specs, min_independent_passes, false, false)
+    evaluate_async_compute_window_with_opts(
+        dag,
+        pod_specs,
+        min_independent_passes,
+        false,
+        false,
+        None,
+    )
 }
 
 fn evaluate_async_compute_window_with_opts(
@@ -7522,6 +7737,7 @@ fn evaluate_async_compute_window_with_opts(
     min_independent_passes: usize,
     allow_cross_submit_overlap: bool,
     pure_compute_submit: bool,
+    single_heavy_ok: Option<&dyn Fn(usize) -> bool>,
 ) -> Option<(
     AsyncOverlapPlan,
     PassClusterPlan,
@@ -7532,8 +7748,12 @@ fn evaluate_async_compute_window_with_opts(
     if !on() || !rg_async_overlap_on() || dag.passes.is_empty() {
         return None;
     }
-    let mut plan =
-        classify_async_compute_batches_with_mode(dag, min_independent_passes, pure_compute_submit);
+    let mut plan = classify_async_compute_batches_with_opts(
+        dag,
+        min_independent_passes,
+        pure_compute_submit,
+        single_heavy_ok,
+    );
     let clustered = cluster_passes(dag);
     plan.subchsw_saved = clustered.subchsw_saved;
     let mut rg_verified_windows = 0usize;
@@ -7626,19 +7846,21 @@ fn evaluate_async_compute_window_with_opts(
 }
 
 /// True iff compute access `c_acc` can safely run asynchronously alongside `g_acc`:
+/// - Pure Read-Read (`RAR`) pairs never produce RAW/WAR/WAW hazards (including
+///   `TITLE_VA_NS` guest VA reads or unspanned `heapfeed` read-only buffers paired
+///   with real committed/pooled textures or buffers).
 /// - Two bounded `TITLE_VA_NS` guest VA buffer accesses conflict iff their byte
-///   ranges overlap (pure RAR never conflicts); unbounded `TITLE_VA_NS` or
-///   `TITLE_VA_NS` vs any non-`TITLE_VA_NS` resource fails closed (`true`).
-/// - Any other unknown backing span (`None`) fails closed.
+///   ranges overlap; unbounded `TITLE_VA_NS` or `TITLE_VA_NS` vs any non-`TITLE_VA_NS`
+///   resource where either side writes/discards fails closed (`true`).
+/// - Any other unknown backing span (`None`) where either side writes/discards fails closed.
 /// - Overlapping `(resource, subresource/byte_range, poolheap_span)` where either
 ///   side writes or discards (RAW / WAW / WAR) conflicts.
-/// - Disjoint resources or pure Read-Read pairs do NOT conflict.
 #[inline]
 fn async_access_conflicts(c_acc: PassAccess, g_acc: PassAccess) -> bool {
+    if c_acc.kind == PassAccessKind::Read && g_acc.kind == PassAccessKind::Read {
+        return false;
+    }
     if c_acc.dep.resource == TITLE_VA_NS && g_acc.dep.resource == TITLE_VA_NS {
-        if c_acc.kind == PassAccessKind::Read && g_acc.kind == PassAccessKind::Read {
-            return false;
-        }
         if !is_bounded_title_va_dep(c_acc.dep) || !is_bounded_title_va_dep(g_acc.dep) {
             return true;
         }
@@ -7647,10 +7869,7 @@ fn async_access_conflicts(c_acc: PassAccess, g_acc: PassAccess) -> bool {
     if c_acc.dep.span.is_none() || g_acc.dep.span.is_none() {
         return true;
     }
-    if !c_acc.dep.conflicts_with(g_acc.dep) {
-        return false;
-    }
-    !(c_acc.kind == PassAccessKind::Read && g_acc.kind == PassAccessKind::Read)
+    c_acc.dep.conflicts_with(g_acc.dep)
 }
 
 /// Classifies compute/RT-build passes in `dag` against all graphics/copy/raytrace
@@ -7665,13 +7884,27 @@ pub(crate) fn classify_async_compute_batches(
     dag: &RenderGraphDag,
     min_independent_passes: usize,
 ) -> AsyncOverlapPlan {
-    classify_async_compute_batches_with_mode(dag, min_independent_passes, false)
+    classify_async_compute_batches_with_opts(dag, min_independent_passes, false, None)
 }
 
 fn classify_async_compute_batches_with_mode(
     dag: &RenderGraphDag,
     min_independent_passes: usize,
     pure_compute_submit: bool,
+) -> AsyncOverlapPlan {
+    classify_async_compute_batches_with_opts(
+        dag,
+        min_independent_passes,
+        pure_compute_submit,
+        None,
+    )
+}
+
+fn classify_async_compute_batches_with_opts(
+    dag: &RenderGraphDag,
+    min_independent_passes: usize,
+    pure_compute_submit: bool,
+    single_heavy_ok: Option<&dyn Fn(usize) -> bool>,
 ) -> AsyncOverlapPlan {
     let _zone = larp_tracy::zone_fine!("barrier_graph: classify_async_compute");
     let n = dag.passes.len();
@@ -7716,9 +7949,11 @@ fn classify_async_compute_batches_with_mode(
         // TITLE_VA_NS range, or conflict with any Direct-queue pass in the same
         // `BarrierPass`-delimited split window.
         let has_unknown_span = !pure_compute_submit
-            && accs
-                .iter()
-                .any(|&ca| ca.dep.span.is_none() && !is_bounded_title_va_dep(ca.dep));
+            && accs.iter().any(|&ca| {
+                ca.kind != PassAccessKind::Read
+                    && ca.dep.span.is_none()
+                    && !is_bounded_title_va_dep(ca.dep)
+            });
         let window_direct: &[usize] = direct_by_window
             .get(pass_window[i])
             .map(Vec::as_slice)
@@ -7752,7 +7987,8 @@ fn classify_async_compute_batches_with_mode(
         }
         let end = i - 1;
         let len = end - start + 1;
-        if len < min_run {
+        let allow_single = len == 1 && single_heavy_ok.is_some_and(|f| f(start));
+        if len < min_run && !allow_single {
             for v in &mut verdicts[start..=end] {
                 *v = AsyncPassVerdict::BlockedFenceAmortization;
             }
@@ -7897,6 +8133,288 @@ mod bnt039_window_tests {
         let pp = classify_async_compute_batches_with_mode(&pure_dag, 1, true);
         assert_eq!(pp.windows.len(), 1);
         assert_eq!(pp.verdicts[0], AsyncPassVerdict::AsyncEligible { window_idx: 0 });
+    }
+
+    #[test]
+    fn rar_unknown_span_and_title_va_reads_allow_overlap_while_writes_fail_closed() {
+        let tex_ro = ResourceDep::texture(0xC100, WHOLE, committed_span(0xC100, 1, 1, WHOLE));
+        let tex_w = ResourceDep::texture(0xC200, WHOLE, committed_span(0xC200, 1, 1, WHOLE));
+        let va_ro = ResourceDep::buffer(TITLE_VA_NS, 0x2000, 0x100, None);
+        let heapfeed_ro = ResourceDep::buffer(0xD300, 0, 0x400, None);
+
+        // Pure Read-Read never conflicts even with `TITLE_VA_NS` or unspanned `heapfeed` reads.
+        assert!(!async_access_conflicts(
+            PassAccess { dep: va_ro, kind: PassAccessKind::Read },
+            PassAccess { dep: tex_ro, kind: PassAccessKind::Read },
+        ));
+        assert!(!async_access_conflicts(
+            PassAccess { dep: heapfeed_ro, kind: PassAccessKind::Read },
+            PassAccess { dep: tex_ro, kind: PassAccessKind::Read },
+        ));
+        assert!(!async_access_conflicts(
+            PassAccess { dep: tex_ro, kind: PassAccessKind::Read },
+            PassAccess { dep: va_ro, kind: PassAccessKind::Read },
+        ));
+
+        // Any Write/DiscardWrite paired with `TITLE_VA_NS` or unspanned backing MUST fail closed.
+        assert!(async_access_conflicts(
+            PassAccess { dep: va_ro, kind: PassAccessKind::Write },
+            PassAccess { dep: tex_ro, kind: PassAccessKind::Read },
+        ));
+        assert!(async_access_conflicts(
+            PassAccess { dep: va_ro, kind: PassAccessKind::Read },
+            PassAccess { dep: tex_w, kind: PassAccessKind::Write },
+        ));
+        assert!(async_access_conflicts(
+            PassAccess { dep: heapfeed_ro, kind: PassAccessKind::Read },
+            PassAccess { dep: tex_w, kind: PassAccessKind::Write },
+        ));
+        assert!(async_access_conflicts(
+            PassAccess { dep: heapfeed_ro, kind: PassAccessKind::Write },
+            PassAccess { dep: tex_ro, kind: PassAccessKind::Read },
+        ));
+
+        // Read-only mixed window with unspanned `heapfeed` / `TITLE_VA_NS` reads succeeds
+        // and does not poison `FrameGraph` with a bogus `alias_space`.
+        let mut ro_dag = RenderGraphDag::default();
+        ro_dag.add_pass_with_run(
+            PassKind::RenderPass,
+            &[PassAccess { dep: tex_ro, kind: PassAccessKind::Read }],
+            Some(0),
+            Some(false),
+        );
+        ro_dag.add_pass_with_run(
+            PassKind::ComputePass,
+            &[
+                PassAccess { dep: heapfeed_ro, kind: PassAccessKind::Read },
+                PassAccess { dep: va_ro, kind: PassAccessKind::Read },
+            ],
+            Some(1),
+            Some(true),
+        );
+        ro_dag.add_pass_with_run(
+            PassKind::ComputePass,
+            &[PassAccess { dep: tex_ro, kind: PassAccessKind::Read }],
+            Some(2),
+            Some(true),
+        );
+        let ro_plan = classify_async_compute_batches(&ro_dag, 2);
+        assert_eq!(ro_plan.windows.len(), 1);
+        assert_eq!((ro_plan.windows[0].first_pass, ro_plan.windows[0].last_pass), (1, 2));
+        let fg = lower_dag_to_frame_graph(&ro_dag);
+        assert!(
+            fg.passes
+                .iter()
+                .all(|p| p.reads.iter().all(|u| u.alias_space == 0)),
+            "read-only unspanned resources must not create bogus alias_space edges"
+        );
+
+        // Unspanned write MUST still fail closed in `classify_async_compute_batches`.
+        let mut wr_dag = ro_dag;
+        wr_dag.add_pass_with_run(
+            PassKind::ComputePass,
+            &[PassAccess { dep: heapfeed_ro, kind: PassAccessKind::Write }],
+            Some(3),
+            Some(true),
+        );
+        let wr_plan = classify_async_compute_batches(&wr_dag, 1);
+        assert_eq!(wr_plan.verdicts[3], AsyncPassVerdict::BlockedConflict);
+    }
+
+    #[test]
+    fn single_heavy_compute_list_passes_fence_amort_and_stubs_stay_blocked() {
+        let dep_g = ResourceDep::texture(0xE100, WHOLE, committed_span(0xE100, 1, 1, WHOLE));
+        let dep_a = ResourceDep::texture(0xE200, WHOLE, committed_span(0xE200, 1, 1, WHOLE));
+        let dep_b = ResourceDep::buffer(0xE300, 0, 256, Some((7, 0, 4096)));
+        let va_1 = ResourceDep::buffer(TITLE_VA_NS, 0x1000, 0x100, None);
+        let va_2 = ResourceDep::buffer(TITLE_VA_NS, 0x4000, 0x100, None);
+
+        assert!(!has_at_least_two_distinct_resources(&[
+            PassAccess { dep: dep_a, kind: PassAccessKind::Read },
+            PassAccess { dep: dep_a, kind: PassAccessKind::Write },
+        ]));
+        assert!(has_at_least_two_distinct_resources(&[
+            PassAccess { dep: dep_a, kind: PassAccessKind::Read },
+            PassAccess { dep: dep_b, kind: PassAccessKind::Write },
+        ]));
+        assert!(has_at_least_two_distinct_resources(&[
+            PassAccess { dep: va_1, kind: PassAccessKind::Read },
+            PassAccess { dep: va_2, kind: PassAccessKind::Write },
+        ]));
+
+        let cmp = AsyncSubmitRunMeta {
+            is_compute_list: true,
+            has_rt_boundary: false,
+            has_queue_job: false,
+            has_backs: false,
+            has_discard: false,
+            has_gpu_commands: true,
+            is_barrier_only: false,
+        };
+        let gfx = AsyncSubmitRunMeta { is_compute_list: false, ..cmp };
+
+        // 1. Multi-resource whole `TYPE_COMPUTE` list qualifies as a single-list window.
+        let mut heavy_dag = RenderGraphDag::default();
+        heavy_dag.add_pass_with_run(
+            PassKind::RenderPass,
+            &[PassAccess { dep: dep_g, kind: PassAccessKind::Write }],
+            Some(0),
+            Some(false),
+        );
+        heavy_dag.add_pass_with_run(
+            PassKind::ComputePass,
+            &[
+                PassAccess { dep: dep_a, kind: PassAccessKind::Read },
+                PassAccess { dep: dep_b, kind: PassAccessKind::Write },
+            ],
+            Some(1),
+            Some(true),
+        );
+        heavy_dag.add_pass_with_run(
+            PassKind::RenderPass,
+            &[PassAccess { dep: dep_g, kind: PassAccessKind::Read }],
+            Some(2),
+            Some(false),
+        );
+        let heavy_meta = [gfx, cmp, gfx];
+        assert!(is_single_heavy_compute_pass(&heavy_dag, 1, &heavy_meta, true));
+        assert!(!is_single_heavy_compute_pass(&heavy_dag, 1, &heavy_meta, false));
+        assert!(!is_single_heavy_compute_pass(
+            &heavy_dag,
+            1,
+            &[gfx, AsyncSubmitRunMeta { is_barrier_only: true, ..cmp }, gfx],
+            true,
+        ));
+        assert!(!is_single_heavy_compute_pass(
+            &heavy_dag,
+            1,
+            &[gfx, AsyncSubmitRunMeta { has_gpu_commands: false, ..cmp }, gfx],
+            true,
+        ));
+        if on() && rg_async_overlap_on() {
+            let dec = plan_submission_async_overlap(
+                AsyncSubmitContext {
+                    late: true,
+                    own: false,
+                    is_graphics: true,
+                    one_queue: false,
+                    compute_queue_enabled: true,
+                    has_virtual_barriers: false,
+                },
+                &heavy_dag,
+                &heavy_meta,
+                2,
+            );
+            assert!(!dec.route_submission_to_compute);
+            assert_eq!(dec.partial_windows.len(), 1);
+            assert_eq!((dec.partial_windows[0].first_pass, dec.partial_windows[0].last_pass), (1, 1));
+        }
+
+        // 2. Single-resource `ComputePass` stub stays blocked by `min_independent_passes = 2`,
+        //    whereas a single `RtBuildPass` is eligible.
+        let mut stub_dag = RenderGraphDag::default();
+        stub_dag.add_pass_with_run(
+            PassKind::ComputePass,
+            &[
+                PassAccess { dep: dep_a, kind: PassAccessKind::Read },
+                PassAccess { dep: dep_a, kind: PassAccessKind::Write },
+            ],
+            Some(0),
+            Some(true),
+        );
+        assert!(!is_single_heavy_compute_pass(&stub_dag, 0, &[cmp], true));
+
+        let mut rt_dag = RenderGraphDag::default();
+        rt_dag.add_pass_with_run(
+            PassKind::RtBuildPass,
+            &[PassAccess { dep: dep_b, kind: PassAccessKind::Write }],
+            Some(0),
+            Some(true),
+        );
+        assert!(is_single_heavy_compute_pass(&rt_dag, 0, &[cmp], true));
+        assert!(!is_single_heavy_compute_pass(&rt_dag, 0, &[gfx], true));
+    }
+
+    #[test]
+    fn trim_partial_windows_keeps_disjoint_subruns_and_propagates_demoted_raw_hazards() {
+        let dep_x = ResourceDep::texture(0xF100, WHOLE, committed_span(0xF100, 1, 1, WHOLE));
+        let dep_y = ResourceDep::texture(0xF200, WHOLE, committed_span(0xF200, 1, 1, WHOLE));
+        let dep_z = ResourceDep::texture(0xF300, WHOLE, committed_span(0xF300, 1, 1, WHOLE));
+        let dep_q = ResourceDep::texture(0xF400, WHOLE, committed_span(0xF400, 1, 1, WHOLE));
+        let dep_w = ResourceDep::texture(0xF500, WHOLE, committed_span(0xF500, 1, 1, WHOLE));
+        let dep_a = ResourceDep::texture(0xF600, WHOLE, committed_span(0xF600, 1, 1, WHOLE));
+
+        let win = AsyncWindow {
+            first_pass: 2,
+            last_pass: 4,
+            pass_count: 3,
+            wait_before_fence: true,
+            signal_after_fence: true,
+        };
+
+        // Case 1: `C0` conflicts with `G0`, but `C1..=C2` are completely disjoint -> keep `[3..=4]`.
+        let mut dag_keep = RenderGraphDag::default();
+        dag_keep.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_x, kind: PassAccessKind::Write }]);
+        dag_keep.add_pass(PassKind::BarrierPass, &[]);
+        dag_keep.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_x, kind: PassAccessKind::Read }]);
+        dag_keep.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_y, kind: PassAccessKind::Write }]);
+        dag_keep.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_z, kind: PassAccessKind::Write }]);
+        dag_keep.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_w, kind: PassAccessKind::Write }]);
+        let (kept, dropped) = trim_partial_windows_cross_hazards(&dag_keep, &[win], true, 2, |_| false);
+        assert!(dropped);
+        assert_eq!(kept.len(), 1);
+        assert_eq!((kept[0].first_pass, kept[0].last_pass, kept[0].pass_count), (3, 4, 2));
+
+        // Case 2: `C0` conflicts with `G0` AND writes `Q`, which `C1` & `C2` read -> fixed-point
+        // drops `C1` & `C2` too so no RAW hazard exists against demoted `C0` on `GRAPHICS`!
+        let mut dag_prop = RenderGraphDag::default();
+        dag_prop.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_x, kind: PassAccessKind::Write }]);
+        dag_prop.add_pass(PassKind::BarrierPass, &[]);
+        dag_prop.add_pass(
+            PassKind::ComputePass,
+            &[
+                PassAccess { dep: dep_x, kind: PassAccessKind::Read },
+                PassAccess { dep: dep_q, kind: PassAccessKind::Write },
+            ],
+        );
+        dag_prop.add_pass(
+            PassKind::ComputePass,
+            &[
+                PassAccess { dep: dep_q, kind: PassAccessKind::Read },
+                PassAccess { dep: dep_y, kind: PassAccessKind::Write },
+            ],
+        );
+        dag_prop.add_pass(
+            PassKind::ComputePass,
+            &[
+                PassAccess { dep: dep_q, kind: PassAccessKind::Read },
+                PassAccess { dep: dep_z, kind: PassAccessKind::Write },
+            ],
+        );
+        dag_prop.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_w, kind: PassAccessKind::Write }]);
+        let (kept_prop, dropped_prop) =
+            trim_partial_windows_cross_hazards(&dag_prop, &[win], true, 2, |_| false);
+        assert!(dropped_prop);
+        assert!(kept_prop.is_empty());
+
+        // Case 3: A `ComputePass` outside `partial_windows` (demoted to `GRAPHICS`) sharing
+        // a write on `A` MUST also block `C0..=C1` from running concurrently on `COMPUTE`.
+        let mut dag_ext = RenderGraphDag::default();
+        dag_ext.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_x, kind: PassAccessKind::Write }]);
+        dag_ext.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Write }]);
+        dag_ext.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_y, kind: PassAccessKind::Write }]);
+        dag_ext.add_pass(
+            PassKind::ComputePass,
+            &[
+                PassAccess { dep: dep_a, kind: PassAccessKind::Read },
+                PassAccess { dep: dep_x, kind: PassAccessKind::Read },
+            ],
+        );
+        let ext_win = AsyncWindow { first_pass: 1, last_pass: 2, pass_count: 2, ..win };
+        let (kept_ext, dropped_ext) =
+            trim_partial_windows_cross_hazards(&dag_ext, &[ext_win], true, 2, |_| false);
+        assert!(dropped_ext);
+        assert!(kept_ext.is_empty());
     }
 }
 
