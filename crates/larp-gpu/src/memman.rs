@@ -258,7 +258,12 @@ pub(crate) fn budget_tick() {
         return;
     };
     let avail_ram = crate::host::available_physical_ram();
-    let proc_bytes = crate::host::private_resident();
+    // Use committed private bytes (`PagefileUsage`) rather than `private_resident()`
+    // (`PrivateWorkingSetSize`), which drops when Windows pages cold memory out to
+    // pagefile.sys and previously kept `BUDGET_SOFT` dead across 20.9 GiB commit sessions
+    // (BNT-182). Fall back to `private_resident()` only if `PagefileUsage` returns 0.
+    let pb = crate::host::private_bytes();
+    let proc_bytes = if pb != 0 { pb } else { crate::host::private_resident() };
     let commit_tight = crate::commit_pressure::current() != crate::commit_pressure::CommitPressure::Normal;
     let (staging_live, staging_idle) = crate::staging::pool_bytes();
     let (wc_committed, wc_kept) = crate::wcdemand::live_bytes();
