@@ -34071,6 +34071,70 @@ impl Host {
                             || l.has_card_closed.load(Ordering::Relaxed)
                             || l.has_staged_dirs.load(Ordering::Relaxed)
                     });
+                let tail_reject_reason: Option<&'static str> = if ov_eligible
+                    && ov_split_plan.route
+                        == larp_rendergraph::overlap::SplitQueueRoute::TailGraphics
+                    && !can_route_tail
+                {
+                    if ov_split_plan.hoist_copy_ahead {
+                        Some("hoist")
+                    } else if !ov_split_plan.twin_copies_before_tail.is_empty() {
+                        Some("twin_cp")
+                    } else if !late {
+                        Some("not_late")
+                    } else if own {
+                        Some("own")
+                    } else if queue != crate::queues::GRAPHICS {
+                        Some("non_gfx")
+                    } else if !rt_at.is_empty() {
+                        Some("rt_at")
+                    } else if !async_slices.is_empty() {
+                        Some("async_slices")
+                    } else if !jobs.is_empty() {
+                        Some("jobs")
+                    } else if !ends.is_empty() {
+                        Some("ends")
+                    } else if has_rt_work {
+                        Some("rt_work")
+                    } else if lists.len() <= pre_count {
+                        Some("pre_count")
+                    } else if runs.iter().any(|l| l.has_rr_eval()) {
+                        Some("rr_eval")
+                    } else if runs.iter().any(|l| l.has_rt_boundary.load(Ordering::Relaxed)) {
+                        Some("rt_boundary")
+                    } else if runs.iter().any(|l| l.has_writes.load(Ordering::Relaxed)) {
+                        Some("writes")
+                    } else if runs.iter().any(|l| l.has_gpu_write.load(Ordering::Relaxed)) {
+                        Some("gpu_write")
+                    } else if runs.iter().any(|l| l.has_raw_backs.load(Ordering::Relaxed)) {
+                        Some("raw_backs")
+                    } else if runs.iter().any(|l| l.has_readback_objs.load(Ordering::Relaxed)) {
+                        Some("readback_objs")
+                    } else if runs.iter().any(|l| l.has_texture_backs.load(Ordering::Relaxed)) {
+                        Some("tex_backs")
+                    } else if runs.iter().any(|l| l.has_after_signal.load(Ordering::Relaxed)) {
+                        Some("after_sig")
+                    } else if runs.iter().any(|l| l.has_queue_job.load(Ordering::Relaxed)) {
+                        Some("queue_job")
+                    } else if runs.iter().any(|l| l.has_card_declared.load(Ordering::Relaxed)) {
+                        Some("card_decl")
+                    } else if runs.iter().any(|l| l.has_card_closed.load(Ordering::Relaxed)) {
+                        Some("card_closed")
+                    } else if runs.iter().any(|l| l.has_staged_dirs.load(Ordering::Relaxed)) {
+                        Some("staged_dirs")
+                    } else {
+                        Some("other")
+                    }
+                } else {
+                    None
+                };
+                if let Some(why) = tail_reject_reason {
+                    static REJECT_N: AtomicU64 = AtomicU64::new(0);
+                    let n = REJECT_N.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 16 || n.is_multiple_of(500) {
+                        tracing::info!(why, n, "tail_overlap: can_route_tail rejected Phase 2 list");
+                    }
+                }
                 let res = if !async_slices.is_empty()
                     && queue == crate::queues::GRAPHICS
                     && rt_at.is_empty()
