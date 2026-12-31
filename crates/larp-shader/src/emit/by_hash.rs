@@ -833,7 +833,7 @@ fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
         .chain(haze)
         .chain(lens::UW_RULES)
         .chain(reflected_leaves::RULES)
-        .chain(contact_shadows::RULES)
+        .chain(contact_shadows::active_rules())
         .chain(sun_cull::RULES)
         .chain(amd)
         .chain(opt_in)
@@ -1500,6 +1500,7 @@ const TYPED_COUNTS: [u64; 29] = [
 
 const WEAVE_LANES_TAG: u64 = 69;
 const TYPED_COUNTS_TAG: u64 = 70;
+const CONTACT_SHADOWS_SKIP_TAG: u64 = 71;
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
@@ -2129,6 +2130,10 @@ fn rules_for_with_phone(
         if typed_counts {
             f.u64(TYPED_COUNTS_TAG);
         }
+        any = true;
+    }
+    if contact_shadows::matches_hash(h) && contact_shadows::skip_march() {
+        f.u64(CONTACT_SHADOWS_SKIP_TAG);
         any = true;
     }
     if whole_places_of(h) {
@@ -4054,7 +4059,7 @@ mod w81b_scoped_tests {
             .chain(GI_ULTRA_LIGHT_PROBES)
             .chain(lens::UW_RULES)
             .chain(reflected_leaves::RULES)
-            .chain(contact_shadows::RULES)
+            .chain(contact_shadows::active_rules())
             .chain(sun_cull::RULES)
             .collect();
         for (i, a) in all_rules.iter().enumerate() {
