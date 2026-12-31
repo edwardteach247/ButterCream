@@ -14238,7 +14238,8 @@ fn geometry_from_words_core(
                     Ok(hit) => {
                         vb_base = hit.buffer_gpu;
                         copies.record(hit.held_idx, hit.only_held, header, HEADER + len);
-                        if let Some(ref mut pout) = pool_out
+                        if hit.owned
+                            && let Some(ref mut pout) = pool_out
                             && buildq::needs_pool_vertex_snapshot(header, HEADER + len)
                         {
                             pout.push(PoolVertexSnap {
@@ -14273,7 +14274,8 @@ fn geometry_from_words_core(
                     Ok(hit) => {
                         vb_base = hit.buffer_gpu;
                         copies.record(hit.held_idx, hit.only_held, vb, len);
-                        if let Some(ref mut pout) = pool_out
+                        if hit.owned
+                            && let Some(ref mut pout) = pool_out
                             && buildq::needs_pool_vertex_snapshot(vb, len)
                         {
                             pout.push(PoolVertexSnap {
@@ -14659,6 +14661,7 @@ fn snapshot_pool_vertices(
 ) {
     let any = jobs.iter().any(|j| {
         !j.refused
+            && !j.rehydrate
             && j.cold
                 .as_ref()
                 .is_some_and(|c| !c.pool_vertex_snaps.is_empty())
@@ -14670,7 +14673,7 @@ fn snapshot_pool_vertices(
     // before reading them with `CopyBufferRegion` on `src_list`.
     crate::barriers::wait(src_list, crate::barriers::Wait::BufferCopyBefore);
     for job in jobs.iter_mut() {
-        if job.refused {
+        if job.refused || job.rehydrate {
             continue;
         }
         let Some(cold) = job.cold.as_mut() else {
