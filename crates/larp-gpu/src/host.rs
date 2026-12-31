@@ -34019,6 +34019,36 @@ impl Host {
                             "tail_overlap: phase2 submit after active tail"
                         );
                     }
+                } else if has_rr_eval {
+                    static RR_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = RR_N.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 16 || n.is_multiple_of(500) {
+                        let rt_r = runs.iter().any(|l| l.rt_read.load(Ordering::Relaxed));
+                        let rt_w = runs.iter().any(|l| l.rt_write.load(Ordering::Relaxed));
+                        let rt_bnd = runs.iter().any(|l| l.has_rt_boundary.load(Ordering::Relaxed));
+                        let raw_b = runs.iter().any(|l| l.has_raw_backs.load(Ordering::Relaxed));
+                        let rb_obj = runs.iter().any(|l| l.has_readback_objs.load(Ordering::Relaxed));
+                        let wr = runs.iter().any(|l| l.has_writes.load(Ordering::Relaxed));
+                        let gwr = runs.iter().any(|l| l.has_gpu_write.load(Ordering::Relaxed));
+                        let tex_b = runs.iter().any(|l| l.has_texture_backs.load(Ordering::Relaxed));
+                        tracing::info!(
+                            n,
+                            ov_was_in_tail,
+                            route = ?ov_split_plan.route,
+                            is_cmp = is_compute_queue,
+                            runs = runs.len(),
+                            rt_r,
+                            rt_w,
+                            rt_bnd,
+                            raw_b,
+                            rb_obj,
+                            wr,
+                            gwr,
+                            tex_b,
+                            unsaid = ov_unsaid,
+                            "tail_overlap: rr_eval submit flags"
+                        );
+                    }
                 }
             }
             crate::submitzones::to(crate::submitzones::Place::Execute);
