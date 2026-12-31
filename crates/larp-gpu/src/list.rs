@@ -604,7 +604,7 @@ pub(crate) fn with_state_compute(
             warn_insane_state(this);
             return;
         }
-        let traces_rt = list.state.borrow_ref().traces_structures();
+        let traces_rt = list.state.borrow_mut().traces_structures();
         if traces_rt {
             false
         } else if let Some(h) = list.host.as_deref() {
@@ -7329,7 +7329,7 @@ mod state {
     use super::{
         This, after_direct_draw, try_split_draw, try_split_state, try_split_state_boundary,
         try_split_state_zero_weight,
-        with_state, with_state_only,
+        with_state, with_state_compute, with_state_only,
     };
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;

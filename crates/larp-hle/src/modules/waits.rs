@@ -111,6 +111,7 @@ fn thread_cpu_100ns() -> Option<u64> {
     Some(ft(kernel).saturating_add(ft(user)))
 }
 
+#[derive(Clone, Copy)]
 struct PacerState {
     streak: u32,
     done: bool,

@@ -922,21 +922,12 @@ impl Staging {
     /// backpressure-queue update (`W37-B03`, `02-larpcity c4860202a` `#1670`).
     /// Passing `pieces == 0` leaves the arena untouched.
     pub(crate) fn taken_many(&mut self, arena: Option<usize>, number: u64, pieces: u32) {
-        if pieces == 0 {
-            return;
-        }
-        if let Some(i) = arena
-            && let Some(Some(a)) = self.arenas.get_mut(i)
+        if let Some((bp_id, sent_in)) = apply_taken_many(&mut self.arenas, arena, number, pieces)
+            && bp_id != 0
         {
-            a.usage.waiting = a.usage.waiting.saturating_sub(pieces);
-            a.usage.sent_in = a.usage.sent_in.max(number);
-            let bp_id = a.bp_id;
-            let sent_in = a.usage.sent_in;
-            if bp_id != 0 {
-                let mut q = BACKPRESSURE.lock().unwrap_or_else(|e| e.into_inner());
-                q.reap_completed(crate::host::finished());
-                q.note_submitted(bp_id, ARENA, sent_in);
-            }
+            let mut q = BACKPRESSURE.lock().unwrap_or_else(|e| e.into_inner());
+            q.reap_completed(crate::host::finished());
+            q.note_submitted(bp_id, ARENA, sent_in);
         }
     }
 
@@ -1316,6 +1307,23 @@ impl PinnedStaging {
         }
         self.buffer.take().map(|(buf, _)| buf)
     }
+}
+
+/// Pure accounting step shared by [`Staging::taken_many`] and unit tests.
+fn apply_taken_many<B>(
+    arenas: &mut [Option<Arena<B>>],
+    arena: Option<usize>,
+    number: u64,
+    pieces: u32,
+) -> Option<(u64, u64)> {
+    if pieces == 0 {
+        return None;
+    }
+    let i = arena?;
+    let a = arenas.get_mut(i)?.as_mut()?;
+    a.usage.waiting = a.usage.waiting.saturating_sub(pieces);
+    a.usage.sent_in = a.usage.sent_in.max(number);
+    Some((a.bp_id, a.usage.sent_in))
 }
 
 #[cfg(test)]
@@ -1792,18 +1800,24 @@ mod tests {
 
     #[test]
     fn taken_many_batches_waiting_decrements_and_advances_fence_once() {
-        let mut ring = waiting_ring(5);
-        ring.taken_many(Some(0), 9, 0);
-        assert_eq!(ring.arenas[0].as_ref().unwrap().usage.waiting, 5);
-        assert_eq!(ring.arenas[0].as_ref().unwrap().usage.sent_in, 0);
+        let mut arenas = vec![Some(Arena {
+            buffer: 0usize,
+            data: std::ptr::null_mut(),
+            used: 0,
+            usage: Usage { waiting: 5, sent_in: 0, idle_since: None },
+            bp_id: 77,
+        })];
+        assert_eq!(apply_taken_many(&mut arenas, Some(0), 9, 0), None);
+        assert_eq!(arenas[0].as_ref().unwrap().usage.waiting, 5);
+        assert_eq!(arenas[0].as_ref().unwrap().usage.sent_in, 0);
 
-        ring.taken_many(Some(0), 9, 3);
-        assert_eq!(ring.arenas[0].as_ref().unwrap().usage.waiting, 2);
-        assert_eq!(ring.arenas[0].as_ref().unwrap().usage.sent_in, 9);
+        assert_eq!(apply_taken_many(&mut arenas, Some(0), 9, 3), Some((77, 9)));
+        assert_eq!(arenas[0].as_ref().unwrap().usage.waiting, 2);
+        assert_eq!(arenas[0].as_ref().unwrap().usage.sent_in, 9);
 
         // Saturates cleanly at zero and keeps max submission number.
-        ring.taken_many(Some(0), 4, 5);
-        assert_eq!(ring.arenas[0].as_ref().unwrap().usage.waiting, 0);
-        assert_eq!(ring.arenas[0].as_ref().unwrap().usage.sent_in, 9);
+        assert_eq!(apply_taken_many(&mut arenas, Some(0), 4, 5), Some((77, 9)));
+        assert_eq!(arenas[0].as_ref().unwrap().usage.waiting, 0);
+        assert_eq!(arenas[0].as_ref().unwrap().usage.sent_in, 9);
     }
 }

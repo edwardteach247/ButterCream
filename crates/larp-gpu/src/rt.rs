@@ -16853,7 +16853,7 @@ fn record_jobs(
                     }
                     let n = sc.decode_specs.len() as u64;
                     mega.dispatch_decode(l, &ready.decode, &sc.decode_specs, |va| {
-                        resolve_rt_buffer(va, held_copies, None, &sc.job_decoded, None, None, None)
+                        resolve_rt_buffer(va, held_copies, None, &sc.job_decoded, None, None, &snap_slabs, None)
                     });
                     if n > 0 {
                         C[C_DECODED].fetch_add(n, Ordering::Relaxed);

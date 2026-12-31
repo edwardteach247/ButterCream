@@ -55,11 +55,12 @@ impl MemoryHookSpec {
         self.rva.checked_add(self.expected_len as u32)
     }
 
-    /// Returns `true` when `[rva, rva + expected_len)` lies within `mapped_size`.
+    /// Returns `true` when `[rva, rva + expected_len)` does not overflow 32-bit
+    /// PE32+ RVA space and lies within `mapped_size`.
     #[inline]
     pub const fn fits_in_image(&self, mapped_size: usize) -> bool {
-        match (self.rva as usize).checked_add(self.expected_len) {
-            Some(end) => end <= mapped_size,
+        match self.end_rva() {
+            Some(end) => (end as usize) <= mapped_size,
             None => false,
         }
     }
