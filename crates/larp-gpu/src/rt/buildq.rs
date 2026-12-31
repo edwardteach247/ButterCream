@@ -25,6 +25,8 @@ pub(crate) const COMPUTE: u8 = 1;
 /// trace/TLAS/copy reader. Default ON (`compute`) when late submissions are active;
 /// set `0`/`off` to force inline on the title queue.
 static MODE_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+/// True when the active host adapter is native Windows AMD RDNA 2 (never Wine).
+static NATIVE_RDNA2: AtomicBool = AtomicBool::new(false);
 
 /// Pure policy helper for `LARP_RT_BUILD_QUEUE`: explicit env overrides always
 /// win; default ON (`COMPUTE`) when late submissions are active, except default
@@ -50,15 +52,19 @@ fn mode_init() -> u8 {
     let trimmed = text.trim();
     let late = crate::host::late();
     let explicit = !trimmed.is_empty();
-    let native_rdna2 = if explicit {
-        false
-    } else {
-        let Some(host) = crate::host::host_if_initialized() else {
+    let detected_rdna2 = match crate::host::host_if_initialized() {
+        Some(host) => {
+            let is_rdna2 = host.is_amd_rdna2() && !crate::host::on_wine();
+            NATIVE_RDNA2.store(is_rdna2, Ordering::Release);
+            is_rdna2
+        }
+        None if !explicit => {
             // Defer caching until the host device exists so RDNA 2 detection is exact.
             return OFF;
-        };
-        host.is_amd_rdna2() && !crate::host::on_wine()
+        }
+        None => false,
     };
+    let native_rdna2 = if explicit { false } else { detected_rdna2 };
     let (m, need_late_warn) = buildq_mode_for(trimmed, late, native_rdna2);
     if need_late_warn {
         tracing::warn!("LARP_RT_BUILD_QUEUE=compute requires late submissions (LARP_GPU_TIMING unset); disabled");
@@ -188,6 +194,9 @@ static WAIT_FROM_COPIES_UPLOAD: AtomicU64 = AtomicU64::new(0);
 static WAITS_ELIDED: AtomicU64 = AtomicU64::new(0);
 static WAITS_DOWNGRADED_TO_WRITE: AtomicU64 = AtomicU64::new(0);
 static WAITS_KEPT_CONSERVATIVE: AtomicU64 = AtomicU64::new(0);
+static POOL_VERTEX_SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
+static POOL_VERTEX_SNAPSHOT_BYTES: AtomicU64 = AtomicU64::new(0);
+static POOL_VERTEX_SNAPSHOT_DEDUPED: AtomicU64 = AtomicU64::new(0);
 static WAIT_LOG_LAST_MS: AtomicU64 = AtomicU64::new(0);
 static WAIT_LOG_START: OnceLock<std::time::Instant> = OnceLock::new();
 
@@ -214,6 +223,9 @@ fn maybe_log_wait_stats() {
         waits_elided = WAITS_ELIDED.load(Ordering::Relaxed),
         waits_downgraded_to_write = WAITS_DOWNGRADED_TO_WRITE.load(Ordering::Relaxed),
         waits_kept_conservative = WAITS_KEPT_CONSERVATIVE.load(Ordering::Relaxed),
+        rt_buildq_pool_vertices = POOL_VERTEX_SNAPSHOTS.load(Ordering::Relaxed),
+        rt_buildq_pool_vertex_bytes = POOL_VERTEX_SNAPSHOT_BYTES.load(Ordering::Relaxed),
+        rt_buildq_pool_vertex_deduped = POOL_VERTEX_SNAPSHOT_DEDUPED.load(Ordering::Relaxed),
         "rt::buildq wait-source attribution (Stage 0)"
     );
 }
@@ -914,6 +926,328 @@ pub(crate) struct Pending {
     writes_stream_blas: AtomicBool,
     /// Cross-call RT BLAS super-batch slab & disjointness tracker (`PEG-9`).
     super_batch: Mutex<SuperBatchAccumulator>,
+    /// Dedicated transient pool-vertex snapshot ring (`NS3-4.2` `B-13`).
+    /// Strictly separate from `super_batch` so pre-cut `GRAPHICS`
+    /// `CopyBufferRegion` snapshots never wrap over or alias live `COMPUTE`
+    /// BLAS build scratch slices.
+    snapshot_ring: Mutex<SnapshotRing>,
+}
+
+/// Pure gate helper for `B-13` transient pool-vertex snapshots: enabled only
+/// when `buildq` runs on `COMPUTE` on non-RDNA2 GPUs (keeping native Windows
+/// AMD RDNA 2 safe alongside [`buildq_mode_for`]).
+#[inline]
+pub(crate) const fn pool_vertex_snapshot_enabled_for(mode: u8, native_rdna2: bool) -> bool {
+    mode == COMPUTE && !native_rdna2
+}
+
+/// Returns `true` when `rt::buildq` may snapshot transient alias-pool vertex
+/// buffers into the scratch ring via `CopyBufferRegion` on the pre-cut
+/// `GRAPHICS` list.
+#[inline]
+pub(crate) fn pool_vertex_snapshot_enabled() -> bool {
+    pool_vertex_snapshot_enabled_for(mode(), NATIVE_RDNA2.load(Ordering::Acquire))
+}
+
+/// Pure predicate checking whether a geometry input buffer needs a `B-13`
+/// transient pool-vertex snapshot before moving its BLAS build onto `COMPUTE`.
+#[inline]
+pub(crate) const fn needs_pool_vertex_snapshot_for(
+    in_pool: bool,
+    len: u64,
+    mode: u8,
+    native_rdna2: bool,
+) -> bool {
+    pool_vertex_snapshot_enabled_for(mode, native_rdna2) && in_pool && len > 0
+}
+
+/// Returns `true` when `[guest_va, guest_va + len)` lies inside the title's
+/// transient alias pool (`regions::pool_range_of`) and `B-13` snapshotting is
+/// active on this GPU.
+#[inline]
+pub(crate) fn needs_pool_vertex_snapshot(guest_va: u64, len: u64) -> bool {
+    if !pool_vertex_snapshot_enabled() || len == 0 || guest_va == 0 {
+        return false;
+    }
+    let in_pool = crate::regions::pool_range_of(guest_va as usize).is_some();
+    needs_pool_vertex_snapshot_for(in_pool, len, mode(), NATIVE_RDNA2.load(Ordering::Acquire))
+}
+
+/// Outcome of planning or recording a `B-13` transient pool-vertex snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PoolVertexSnapshot {
+    pub(crate) src_guest_va: u64,
+    pub(crate) src_offset: u64,
+    pub(crate) dst_offset: u64,
+    pub(crate) dst_gpu_va: u64,
+    pub(crate) len: u64,
+    /// True when an earlier geometry in the same `Pending` already snapshotted
+    /// the exact `(src_guest_va, src_offset, len)` span.
+    pub(crate) reused: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SnapshotKey {
+    guest_va: u64,
+    offset: u64,
+    len: u64,
+}
+
+struct SnapshotSlab {
+    resource: ID3D12Resource,
+    recycle: Arc<super::RecycledUav>,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded; `RecycledUav` is `Send + Sync`.
+unsafe impl Send for SnapshotSlab {}
+
+enum SnapshotPlan {
+    Reused(PoolVertexSnapshot),
+    Fresh {
+        snap: PoolVertexSnapshot,
+        new_slab: bool,
+    },
+}
+
+/// Pure, non-wrapping scratch ledger for `B-13` transient pool-vertex snapshots.
+///
+/// Exhausted slabs are retired permanently (never wrapped in place) so earlier
+/// queued `GRAPHICS` `CopyBufferRegion` commands in the same list can never be
+/// overwritten.
+struct SnapshotLedger {
+    active: Option<super::scratch::DisjointScratchCursor>,
+    next_epoch: u64,
+    default_slab_bytes: u64,
+    seen: Vec<(SnapshotKey, u64, u64)>,
+}
+
+impl SnapshotLedger {
+    fn new(default_slab_bytes: u64) -> Self {
+        Self {
+            active: None,
+            next_epoch: 1,
+            default_slab_bytes: default_slab_bytes.max(super::scratch::SCRATCH_ALIGN),
+            seen: Vec::new(),
+        }
+    }
+
+    fn plan_or_reuse(
+        &mut self,
+        src_guest_va: u64,
+        src_offset: u64,
+        len: u64,
+        mut on_retire: impl FnMut(),
+        alloc_slab: impl FnOnce(u64) -> Option<(u64, u64)>,
+    ) -> Option<SnapshotPlan> {
+        if src_guest_va == 0 || len == 0 || src_offset.checked_add(len).is_none() {
+            return None;
+        }
+        let aligned = len.checked_next_multiple_of(super::scratch::SCRATCH_ALIGN)?;
+        let key = SnapshotKey {
+            guest_va: src_guest_va,
+            offset: src_offset,
+            len,
+        };
+        if let Some(&(_, dst_offset, dst_gpu_va)) = self.seen.iter().find(|(k, _, _)| *k == key) {
+            return Some(SnapshotPlan::Reused(PoolVertexSnapshot {
+                src_guest_va,
+                src_offset,
+                dst_offset,
+                dst_gpu_va,
+                len,
+                reused: true,
+            }));
+        }
+        if let Some(mut cursor) = self.active.take() {
+            if let Some(slice) = cursor.alloc(aligned)
+                && !slice.wrapped
+            {
+                let dst_offset = slice.offset;
+                let dst_gpu_va = slice.gpu_va();
+                self.active = Some(cursor);
+                self.seen.push((key, dst_offset, dst_gpu_va));
+                return Some(SnapshotPlan::Fresh {
+                    snap: PoolVertexSnapshot {
+                        src_guest_va,
+                        src_offset,
+                        dst_offset,
+                        dst_gpu_va,
+                        len,
+                        reused: false,
+                    },
+                    new_slab: false,
+                });
+            }
+            // Exhausted (or would wrap): retire permanently before allocating a
+            // fresh slab so a failed allocation can never hand out offset 0.
+            on_retire();
+        }
+        let req_bytes = aligned.max(self.default_slab_bytes);
+        let (base_gpu, cap) = alloc_slab(req_bytes)?;
+        self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
+        let mut cursor = super::scratch::DisjointScratchCursor::new(base_gpu, cap, self.next_epoch);
+        let slice = cursor.alloc(aligned)?;
+        if slice.wrapped {
+            return None;
+        }
+        let dst_offset = slice.offset;
+        let dst_gpu_va = slice.gpu_va();
+        self.active = Some(cursor);
+        self.seen.push((key, dst_offset, dst_gpu_va));
+        Some(SnapshotPlan::Fresh {
+            snap: PoolVertexSnapshot {
+                src_guest_va,
+                src_offset,
+                dst_offset,
+                dst_gpu_va,
+                len,
+                reused: false,
+            },
+            new_slab: true,
+        })
+    }
+
+    fn clear(&mut self) {
+        self.active = None;
+        self.seen.clear();
+    }
+}
+
+struct SnapshotRing {
+    ledger: SnapshotLedger,
+    active_slab: Option<SnapshotSlab>,
+    retired_slabs: Vec<SnapshotSlab>,
+}
+
+impl Default for SnapshotRing {
+    fn default() -> Self {
+        Self {
+            ledger: SnapshotLedger::new(super::scratch::DEFAULT_SUPER_BATCH_SLAB_BYTES),
+            active_slab: None,
+            retired_slabs: Vec::new(),
+        }
+    }
+}
+
+impl SnapshotRing {
+    fn alloc_or_reuse(
+        &mut self,
+        src_guest_va: u64,
+        src_offset: u64,
+        len: u64,
+        take_slab: impl FnOnce(u64) -> Option<(ID3D12Resource, super::RecycledUav)>,
+    ) -> Option<(PoolVertexSnapshot, Option<(ID3D12Resource, Option<Arc<super::RecycledUav>>)>)> {
+        let mut created: Option<SnapshotSlab> = None;
+        let active_slot = &mut self.active_slab;
+        let retired = &mut self.retired_slabs;
+        let plan = self.ledger.plan_or_reuse(
+            src_guest_va,
+            src_offset,
+            len,
+            || {
+                if let Some(slab) = active_slot.take() {
+                    retired.push(slab);
+                }
+            },
+            |req_bytes| {
+                let (resource, recycle) = take_slab(req_bytes)?;
+                let cap = recycle.cap;
+                // SAFETY: live default-heap buffer returned by `take_slab`.
+                let base_gpu = unsafe { resource.GetGPUVirtualAddress() };
+                let recycle = Arc::new(recycle);
+                created = Some(SnapshotSlab { resource, recycle });
+                Some((base_gpu, cap))
+            },
+        )?;
+        match plan {
+            SnapshotPlan::Reused(snap) => {
+                POOL_VERTEX_SNAPSHOT_DEDUPED.fetch_add(1, Ordering::Relaxed);
+                Some((snap, None))
+            }
+            SnapshotPlan::Fresh { snap, new_slab } => {
+                if new_slab {
+                    let slab = created.take()?;
+                    let res = slab.resource.clone();
+                    let hold_on_src = Arc::clone(&slab.recycle);
+                    self.active_slab = Some(slab);
+                    POOL_VERTEX_SNAPSHOTS.fetch_add(1, Ordering::Relaxed);
+                    POOL_VERTEX_SNAPSHOT_BYTES.fetch_add(len, Ordering::Relaxed);
+                    Some((snap, Some((res, Some(hold_on_src)))))
+                } else {
+                    let res = self.active_slab.as_ref()?.resource.clone();
+                    POOL_VERTEX_SNAPSHOTS.fetch_add(1, Ordering::Relaxed);
+                    POOL_VERTEX_SNAPSHOT_BYTES.fetch_add(len, Ordering::Relaxed);
+                    Some((snap, Some((res, None))))
+                }
+            }
+        }
+    }
+
+    fn release(&mut self) -> Vec<Arc<super::RecycledUav>> {
+        let mut out = Vec::with_capacity(
+            self.retired_slabs.len() + usize::from(self.active_slab.is_some()),
+        );
+        for slab in self.retired_slabs.drain(..) {
+            out.push(slab.recycle);
+        }
+        if let Some(slab) = self.active_slab.take() {
+            out.push(slab.recycle);
+        }
+        self.ledger.clear();
+        out
+    }
+}
+
+/// Snapshots a transient alias-pool vertex buffer (`regions::pool_range_of`)
+/// from `src_res` into `p`'s dedicated scratch snapshot ring via
+/// `CopyBufferRegion` on the pre-cut `GRAPHICS` list (`src_list`), returning the
+/// replacement GPU VA (`dst_gpu_va`) for the async `buildq` `COMPUTE` BLAS build.
+///
+/// Lock order: locks only `p.snapshot_ring` (never `p.list`), so it is safe
+/// regardless of whether a caller holds `p.list`. New slabs are retained on
+/// `src_list` immediately via `hold()` and transferred from `p.snapshot_ring`
+/// onto `p`'s compute `HostList` inside [`launch_ready`].
+///
+/// Caller precondition: `src_res` stays alive for `src_list`'s submission and
+/// is in a state valid for `COPY_SOURCE` (or `COMMON` implicit promotion).
+pub(crate) fn record_pool_vertex_snapshot(
+    p: &Pending,
+    src_list: &HostList,
+    src_res: &ID3D12Resource,
+    src_guest_va: u64,
+    src_offset: u64,
+    len: u64,
+    take_slab: impl FnOnce(u64) -> Option<(ID3D12Resource, super::RecycledUav)>,
+) -> Option<PoolVertexSnapshot> {
+    if !needs_pool_vertex_snapshot(src_guest_va, len) {
+        return None;
+    }
+    let (snap, copy_args) = {
+        let mut ring = p.snapshot_ring.lock().unwrap_or_else(|e| e.into_inner());
+        ring.alloc_or_reuse(src_guest_va, src_offset, len, take_slab)?
+    };
+    if let Some((slab_res, hold_on_src)) = copy_args {
+        if let Some(recycle) = hold_on_src {
+            src_list.hold(Box::new(recycle));
+        }
+        // SAFETY: `src_list` is the open pre-cut GRAPHICS command list; `slab_res`
+        // is retained on both `src_list` (above) and `p.snapshot_ring` (until
+        // `launch_ready` moves it onto the COMPUTE `HostList`); `src_res` is kept
+        // alive by the caller; `dst_offset + len <= slab.cap` is guaranteed by
+        // `DisjointScratchCursor`. Running the copy on GRAPHICS before
+        // `buildq::launch` waits on `fences[GRAPHICS]` avoids alias-pool WAR
+        // hazards without stalling GRAPHICS.
+        unsafe {
+            src_list.list.CopyBufferRegion(
+                &slab_res,
+                snap.dst_offset,
+                src_res,
+                src_offset,
+                len,
+            );
+        }
+    }
+    Some(snap)
 }
 
 /// Allocates a disjoint 256-byte-aligned transient-pool scratch slice on `p`
@@ -967,6 +1301,7 @@ impl Pending {
             writes_frame_blas: AtomicBool::new(false),
             writes_stream_blas: AtomicBool::new(false),
             super_batch: Mutex::new(SuperBatchAccumulator::default()),
+            snapshot_ring: Mutex::new(SnapshotRing::default()),
         })
     }
 }
@@ -1198,6 +1533,7 @@ pub(super) fn pending_at(after: &HostList) -> Option<Arc<Pending>> {
         writes_frame_blas: AtomicBool::new(false),
         writes_stream_blas: AtomicBool::new(false),
         super_batch: Mutex::new(SuperBatchAccumulator::default()),
+        snapshot_ring: Mutex::new(SnapshotRing::default()),
     });
     after.rt_launch_before(p.clone());
     Some(p)
@@ -1724,7 +2060,9 @@ fn launch_ready(
     // the entire lifetime of any `PostBuild`/`Boundary` holding `Arc<Pending>`.
     let dropped_slab = p.super_batch.lock().unwrap_or_else(|e| e.into_inner()).release_slab();
     drop(dropped_slab);
+    let snap_slabs = p.snapshot_ring.lock().unwrap_or_else(|e| e.into_inner()).release();
     let Some(list) = list_opt else {
+        drop(snap_slabs);
         p.launched.store(true, Ordering::Release);
         if was_deferred {
             DEFERRED.finish_one();
@@ -1732,6 +2070,9 @@ fn launch_ready(
         PENDING_UNLAUNCHED.fetch_sub(1, Ordering::AcqRel);
         return;
     };
+    if !snap_slabs.is_empty() {
+        list.hold(Box::new(snap_slabs));
+    }
     list.close();
     let mut value = q.value.lock().unwrap_or_else(|e| e.into_inner());
     // Reverse order of `note_gfx_rt_write_fence` so observing `submitted_gen`
@@ -2469,5 +2810,109 @@ mod tests {
         assert!(!should_note_gfx_rt_write(true, false, true));
         assert!(!should_note_gfx_rt_write(false, true, true));
         assert!(!should_note_gfx_rt_write(false, false, false));
+    }
+
+    #[test]
+    fn b13_pool_vertex_snapshot_gates_disable_native_rdna2_and_non_pool() {
+        assert!(pool_vertex_snapshot_enabled_for(COMPUTE, false));
+        assert!(!pool_vertex_snapshot_enabled_for(COMPUTE, true));
+        assert!(!pool_vertex_snapshot_enabled_for(OFF, false));
+        assert!(!pool_vertex_snapshot_enabled_for(OFF, true));
+
+        assert!(needs_pool_vertex_snapshot_for(true, 1024, COMPUTE, false));
+        assert!(!needs_pool_vertex_snapshot_for(true, 0, COMPUTE, false));
+        assert!(!needs_pool_vertex_snapshot_for(false, 1024, COMPUTE, false));
+        assert!(!needs_pool_vertex_snapshot_for(true, 1024, COMPUTE, true));
+        assert!(!needs_pool_vertex_snapshot_for(true, 1024, OFF, false));
+    }
+
+    #[test]
+    fn b13_snapshot_ledger_aligns_dedups_and_retires_without_wrapping() {
+        let mut ledger = SnapshotLedger::new(1024);
+        let mut retired = 0usize;
+        let mut next_base = 0x1000_0000u64;
+        let mut alloc = |req: u64| {
+            let base = next_base;
+            next_base += 0x0010_0000;
+            Some((base, req))
+        };
+
+        // Fail closed on empty / zero VA / overflowing offset+len.
+        assert!(ledger.plan_or_reuse(0, 0, 256, || retired += 1, &mut alloc).is_none());
+        assert!(ledger.plan_or_reuse(0x2000, 0, 0, || retired += 1, &mut alloc).is_none());
+        assert!(ledger.plan_or_reuse(0x2000, u64::MAX - 8, 16, || retired += 1, &mut alloc).is_none());
+        assert_eq!(retired, 0);
+
+        // First slice allocates slab 1 at offset 0 and rounds cursor up to 256 B.
+        let s0 = match ledger.plan_or_reuse(0x2000, 16, 300, || retired += 1, &mut alloc).unwrap() {
+            SnapshotPlan::Fresh { snap, new_slab } => {
+                assert!(new_slab);
+                snap
+            }
+            SnapshotPlan::Reused(_) => panic!("expected fresh snapshot"),
+        };
+        assert_eq!(s0.dst_offset, 0);
+        assert_eq!(s0.dst_gpu_va, 0x1000_0000);
+        assert_eq!(s0.len, 300);
+        assert!(!s0.reused);
+
+        // Exact (guest_va, offset, len) dedups cleanly without consuming extra scratch.
+        let s0_dup = match ledger.plan_or_reuse(0x2000, 16, 300, || retired += 1, &mut alloc).unwrap() {
+            SnapshotPlan::Reused(snap) => snap,
+            SnapshotPlan::Fresh { .. } => panic!("expected reused snapshot"),
+        };
+        assert!(s0_dup.reused);
+        assert_eq!(s0_dup.dst_offset, s0.dst_offset);
+        assert_eq!(s0_dup.dst_gpu_va, s0.dst_gpu_va);
+
+        // Different offset on same guest VA allocates a disjoint 256 B-aligned slice.
+        let s1 = match ledger.plan_or_reuse(0x2000, 512, 400, || retired += 1, &mut alloc).unwrap() {
+            SnapshotPlan::Fresh { snap, new_slab } => {
+                assert!(!new_slab);
+                snap
+            }
+            SnapshotPlan::Reused(_) => panic!("expected fresh snapshot"),
+        };
+        assert_eq!(s1.dst_offset, 512);
+        assert_eq!(s1.dst_gpu_va, 0x1000_0200);
+        assert_eq!(retired, 0);
+
+        // Remaining space is 0 (slab 1 holds 1024 B: 0..512 + 512..1024). Next request
+        // MUST retire slab 1 permanently and allocate slab 2 (never wrap to offset 0).
+        let s2 = match ledger.plan_or_reuse(0x4000, 0, 256, || retired += 1, &mut alloc).unwrap() {
+            SnapshotPlan::Fresh { snap, new_slab } => {
+                assert!(new_slab);
+                snap
+            }
+            SnapshotPlan::Reused(_) => panic!("expected fresh snapshot"),
+        };
+        assert_eq!(retired, 1);
+        assert_eq!(s2.dst_offset, 0);
+        assert_eq!(s2.dst_gpu_va, 0x1010_0000);
+
+        // Oversized request retires slab 2; if slab allocation fails, it returns None
+        // and leaves `active == None` so a later small request cannot reuse slab 2 offset 0.
+        assert!(
+            ledger
+                .plan_or_reuse(0x5000, 0, 2048, || retired += 1, |_| None)
+                .is_none()
+        );
+        assert_eq!(retired, 2);
+        assert!(ledger.active.is_none());
+
+        let s3 = match ledger.plan_or_reuse(0x6000, 0, 128, || retired += 1, &mut alloc).unwrap() {
+            SnapshotPlan::Fresh { snap, new_slab } => {
+                assert!(new_slab);
+                snap
+            }
+            SnapshotPlan::Reused(_) => panic!("expected fresh snapshot"),
+        };
+        assert_eq!(retired, 2);
+        assert_eq!(s3.dst_gpu_va, 0x1020_0000);
+
+        // `clear()` drops active slab and dedup state for the next batch.
+        ledger.clear();
+        assert!(ledger.active.is_none());
+        assert!(ledger.seen.is_empty());
     }
 }

@@ -719,6 +719,7 @@ pub(crate) fn maybe_log_contig_stage0(win: &ContiguousWindow, turns_snapshots: u
         stream_copy_wc_avx512_active,
         whole_retries = win.cached.as_ref().map_or(0, CachedSplit::retries),
         cached_direct_wc = !win.cached_cpu_ptr.is_null(),
+        spill_margin_mib = crate::cardmem::adaptive_spill_margin() >> 20,
         turns_snapshots,
         "fn2_mem3_contig_stats"
     );
@@ -2554,6 +2555,7 @@ impl ContiguousWindow {
             let mut heap: Option<ID3D12Heap> = None;
             // SAFETY: plain GPU_UPLOAD heap creation.
             if let Err(err) = unsafe { device.CreateHeap(&hdesc, &mut heap) } {
+                crate::cardmem::note_allocation_refused();
                 tracing::warn!(%err, rebar_bytes, "heapfeed contiguous: GPU_UPLOAD heap creation failed; falling back");
                 return None;
             }
@@ -2650,6 +2652,7 @@ impl ContiguousWindow {
                 let mut heap: Option<ID3D12Heap> = None;
                 // SAFETY: plain DEFAULT heap creation fallback.
                 if let Err(err) = unsafe { device.CreateHeap(&hdesc, &mut heap) } {
+                    crate::cardmem::note_allocation_refused();
                     tracing::warn!(%err, cached_bytes, "heapfeed contiguous: DEFAULT cached-split heap failed; falling back");
                     return None;
                 }
@@ -2772,6 +2775,7 @@ impl ContiguousWindow {
             cached_direct_wc = !cached_cpu_ptr.is_null(),
             pin_heaps,
             rebar_tiles = rebar_bytes / GRANULE,
+            spill_margin_mib = crate::cardmem::adaptive_spill_margin() >> 20,
             gpu_va = format_args!("{gpu_va:#x}"),
             "heapfeed contiguous: created 4 GiB CreateReservedResource split window"
         );

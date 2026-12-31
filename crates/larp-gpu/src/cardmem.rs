@@ -40,8 +40,9 @@
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -1023,6 +1024,152 @@ impl NonLocalSpillLatch {
     }
 }
 
+/// Adaptive 5 s-drop spill margin for `<= 8 GiB` cards (`W37-A10`, adapted
+/// from `20-tequila @ a3166915` `limit::Falls`, zero env flags).
+///
+/// Tracks the largest drop in remaining local VRAM headroom over any 5 s window
+/// within the last 60 s (`384..=768 MiB`, `512 MiB` floor on `<= 5.5 GiB` 6 GB
+/// cards). Holds `768 MiB` during loading and for 15 s of settled gameplay, and
+/// resets immediately on eviction, refusal, or lost DXGI samples.
+pub(crate) struct Falls {
+    left: VecDeque<(Instant, i64)>,
+    fell: VecDeque<(Instant, u64)>,
+}
+
+impl Falls {
+    pub(crate) const WITHIN: Duration = Duration::from_secs(5);
+    const KEPT: Duration = Duration::from_secs(60);
+    const WARM: Duration = Duration::from_secs(15);
+    const APART: Duration = Duration::from_millis(100);
+    pub(crate) const LEAST: u64 = 384 << 20;
+    pub(crate) const MOST: u64 = 768 << 20;
+    pub(crate) const SMALL_ROOM_MAX: u64 = 8 << 30;
+    pub(crate) const SIX_ROOM: u64 = 5_632 << 20;
+    pub(crate) const SIX_LEAST: u64 = 512 << 20;
+
+    pub(crate) const fn new() -> Self {
+        Self { left: VecDeque::new(), fell: VecDeque::new() }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.left.clear();
+        self.fell.clear();
+    }
+
+    pub(crate) fn observe(&mut self, now: Instant, left: i64, settled: bool) -> u64 {
+        if !settled {
+            self.reset();
+            return Self::MOST;
+        }
+        self.look(now, left)
+    }
+
+    pub(crate) fn look(&mut self, now: Instant, left: i64) -> u64 {
+        match self.left.back_mut() {
+            Some((at, most)) if now.saturating_duration_since(*at) < Self::APART => {
+                *most = (*most).max(left);
+            }
+            _ => self.left.push_back((now, left)),
+        }
+        while self
+            .left
+            .front()
+            .is_some_and(|&(at, _)| now.saturating_duration_since(at) > Self::WITHIN)
+        {
+            self.left.pop_front();
+        }
+        let most = self.left.iter().map(|&(_, m)| m).max().unwrap_or(left);
+        let fell = u64::try_from(i128::from(most) - i128::from(left)).unwrap_or(0);
+        match self.fell.back_mut() {
+            Some((at, most)) if now.saturating_duration_since(*at) < Self::APART => {
+                *most = (*most).max(fell);
+            }
+            _ => self.fell.push_back((now, fell)),
+        }
+        while self
+            .fell
+            .front()
+            .is_some_and(|&(at, _)| now.saturating_duration_since(at) > Self::KEPT)
+        {
+            self.fell.pop_front();
+        }
+        self.margin()
+    }
+
+    fn margin(&self) -> u64 {
+        let enough = self
+            .fell
+            .front()
+            .zip(self.fell.back())
+            .is_some_and(|(first, last)| last.0.saturating_duration_since(first.0) >= Self::WARM);
+        if !enough {
+            return Self::MOST;
+        }
+        self.fell
+            .iter()
+            .map(|&(_, fell)| fell)
+            .max()
+            .unwrap_or(Self::MOST)
+            .clamp(Self::LEAST, Self::MOST)
+    }
+}
+
+/// Floor margin that [`Falls`] never drops below for `budget`: 6 GB cards
+/// reserve `512 MiB` so they stay below what Windows grants; larger `<= 8 GiB`
+/// cards floor at `384 MiB`.
+#[inline]
+const fn falls_least_left(budget: u64) -> u64 {
+    if budget <= Falls::SIX_ROOM {
+        Falls::SIX_LEAST
+    } else {
+        Falls::LEAST
+    }
+}
+
+/// Clamps a measured [`Falls`] margin for `budget`, returning `None` when
+/// `budget` is zero or exceeds `8 GiB`.
+#[inline]
+fn adaptive_spill_margin_for(budget: u64, measured: u64) -> Option<u64> {
+    if budget == 0 || budget > Falls::SMALL_ROOM_MAX {
+        return None;
+    }
+    Some(measured.max(falls_least_left(budget)).min(Falls::MOST))
+}
+
+#[cfg(test)]
+#[inline]
+fn local_spill_room_fits(budget: u64, used: u64, bytes: u64, measured_margin: u64) -> bool {
+    if budget == 0 {
+        return false;
+    }
+    let after = used.saturating_add(bytes);
+    match adaptive_spill_margin_for(budget, measured_margin) {
+        Some(margin) => budget.saturating_sub(after) >= margin,
+        None => after <= budget,
+    }
+}
+
+/// Lock-free shadow of the latest adaptive 5 s-drop spill margin (`W37-A10`).
+static ADAPTIVE_SPILL_MARGIN: AtomicU64 = AtomicU64::new(Falls::MOST);
+/// Lock-free one-shot reset signal raised when a VRAM heap allocation is refused.
+static FALLS_RESET_DUE: AtomicBool = AtomicBool::new(false);
+
+/// Latest adaptive 5 s-drop spill margin in bytes (`384..=768 MiB` on `<= 8 GiB`,
+/// `768 MiB` during load+15 s or after eviction/refusal).
+#[inline]
+pub(crate) fn adaptive_spill_margin() -> u64 {
+    ADAPTIVE_SPILL_MARGIN.load(Relaxed)
+}
+
+/// Resets the adaptive spill margin back to `768 MiB` (`Falls::MOST`) without
+/// acquiring `LOOK`, so callers holding subsystem locks can report a refused
+/// local VRAM heap allocation safely.
+#[inline]
+pub(crate) fn note_allocation_refused() {
+    FALLS_RESET_DUE.store(true, std::sync::atomic::Ordering::Release);
+    ADAPTIVE_SPILL_MARGIN.store(Falls::MOST, Relaxed);
+}
+
 /// The last look at the system: the frame and the time of it, what it
 /// gave, the bytes of the streamed textures' heaps then, and copies admitted
 /// against this exact sample (`63-sixseven 4c003a2`).
@@ -1035,6 +1182,7 @@ struct Look {
     sample_gen: u64,
     seen_budget_epoch: u64,
     non_local_spill: NonLocalSpillLatch,
+    falls: Falls,
 }
 
 impl Look {
@@ -1076,6 +1224,7 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     sample_gen: 0,
     seen_budget_epoch: 0,
     non_local_spill: NonLocalSpillLatch::new(),
+    falls: Falls::new(),
 });
 /// Monotonic counter incremented every time [`look`] refreshes DXGI figures (`02-larpcity #100`),
 /// closing same-frame loading-screen trim blind spots in `mips::Store::trim`.
@@ -1536,9 +1685,10 @@ pub(crate) fn fatal_snapshot_line() -> String {
     let avail = crate::host::available_physical_ram().map_or_else(|| "?".to_owned(), |b| format!("{}MiB", mb(b)));
     let total = crate::host::total_physical_ram().map_or_else(|| "?".to_owned(), |b| format!("{}MiB", mb(b)));
     format!(
-        "{vram} non_local_tight={} non_local_spill_bias={} outside_mib={} moved_off_mib={} moved_off_trim_mib={} budget_events={} ram_avail={avail} ram_total={total}",
+        "{vram} non_local_tight={} non_local_spill_bias={} spill_margin_mib={} outside_mib={} moved_off_mib={} moved_off_trim_mib={} budget_events={} ram_avail={avail} ram_total={total}",
         non_local_tight(),
         non_local_spill_mip_bias(),
+        adaptive_spill_margin() >> 20,
         shared_outside_bytes() >> 20,
         crate::movedoff::moved_bytes() >> 20,
         crate::movedoff::extra_free_bytes() >> 20,
@@ -1842,11 +1992,36 @@ fn commit_look_sample(
         )
     });
     publish_room(&ROOM_LOOK, room_under);
+    let now = Instant::now();
+    let reset_due = FALLS_RESET_DUE.swap(false, std::sync::atomic::Ordering::AcqRel);
+    let evicted = reset_due
+        || l.figures.is_none()
+        || l.figures.is_some_and(|s| {
+            s.local.budget == 0
+                || s.non_local_spill_latched
+                || shared_outside_bytes() >= SHARED_OUTSIDE_MIN_BYTES
+        })
+        || crate::movedoff::moved_bytes() > 0;
+    let settled = !evicted && crate::hdr::world_drawn_for().is_some_and(|d| d >= Falls::WITHIN);
+    if let Some(s) = l.figures
+        && s.local.budget > 0
+        && s.local.budget <= Falls::SMALL_ROOM_MAX
+    {
+        let left = i64::try_from(i128::from(s.local.budget) - i128::from(s.local.used))
+            .unwrap_or(if s.local.budget >= s.local.used { i64::MAX } else { i64::MIN });
+        let measured = l.falls.observe(now, left, settled);
+        if let Some(clamped) = adaptive_spill_margin_for(s.local.budget, measured) {
+            ADAPTIVE_SPILL_MARGIN.store(clamped, Relaxed);
+        }
+    } else {
+        l.falls.reset();
+        ADAPTIVE_SPILL_MARGIN.store(Falls::MOST, Relaxed);
+    }
     l.placed = l.placed.saturating_sub(placed_at_start);
     l.sample_gen = sample_gen;
     l.seen_budget_epoch = sample.budget_epoch;
     PLACED_SINCE.store(l.placed, Relaxed);
-    (l.frame, l.at) = (frame, Some(Instant::now()));
+    (l.frame, l.at) = (frame, Some(now));
     LOOK_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
     add(LOOKS, 1);
     if l.figures.is_some_and(Snapshot::under_pressure) {
@@ -4361,6 +4536,7 @@ mod tests {
             sample_gen: 1,
             seen_budget_epoch: 0,
             non_local_spill: super::NonLocalSpillLatch::new(),
+            falls: super::Falls::new(),
         };
         let normal_cap = 12 * GB;
         // 2 GiB remaining before 12 GiB cap.
@@ -5049,6 +5225,7 @@ mod tests {
             sample_gen: 0,
             seen_budget_epoch: 5,
             non_local_spill: NonLocalSpillLatch::new(),
+            falls: super::Falls::new(),
         };
 
         // Never sampled yet -> first caller claims single-flight.
@@ -5201,5 +5378,105 @@ mod tests {
             ),
             Some(200 * MIB)
         );
+    }
+
+    #[test]
+    fn falls_tracks_five_second_drop_warm_window_and_resets_on_eviction() {
+        use std::time::{Duration, Instant};
+        use super::Falls;
+
+        const MIB: i64 = 1 << 20;
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut falls = Falls::new();
+
+        // Loading drops gigabytes; history clears so load spikes never linger in play.
+        assert_eq!(falls.observe(at(0), 5_300 * MIB, false), Falls::MOST);
+        assert_eq!(falls.observe(at(4_000), 1_300 * MIB, false), Falls::MOST);
+        assert!(falls.left.is_empty() && falls.fell.is_empty());
+
+        // Holds MOST (768 MiB) until 15 s of settled samples accumulate.
+        assert_eq!(falls.observe(at(10_000), 900 * MIB, true), Falls::MOST);
+        assert_eq!(falls.observe(at(20_000), 900 * MIB, true), Falls::MOST);
+        for s in 21..=40 {
+            let got = falls.observe(at(s * 1_000), 900 * MIB, true);
+            assert_eq!(got == Falls::LEAST, s >= 25, "settled at second {s}");
+        }
+
+        // A 450 MiB drop within 2 s lifts the margin to 450 MiB for the next 60 s.
+        assert_eq!(falls.look(at(41_000), 675 * MIB), Falls::LEAST);
+        assert_eq!(falls.look(at(42_000), 450 * MIB), 450 << 20);
+
+        // Slow drain (100 MiB every 6 s) never adds to the 5 s drop window.
+        for (n, s) in (48..=90).step_by(6).enumerate() {
+            assert_eq!(
+                falls.look(at(s * 1_000), (1_500 - 100 * n as i64) * MIB),
+                450 << 20,
+                "slow drain at {s}s"
+            );
+        }
+
+        // Recovery does not record a fall, and old spikes expire after 60 s.
+        assert_eq!(falls.look(at(100_000), 900 * MIB), 450 << 20);
+        assert_eq!(falls.look(at(102_500), 900 * MIB), Falls::LEAST);
+
+        // Negative headroom (over budget) is measured accurately instead of saturating at 0.
+        assert_eq!(falls.look(at(110_000), 200 * MIB), Falls::LEAST);
+        assert_eq!(falls.look(at(112_000), -300 * MIB), 500 << 20);
+        assert_eq!(falls.look(at(120_000), -50 * MIB), 500 << 20);
+        assert_eq!(falls.look(at(123_000), -600 * MIB), 550 << 20);
+
+        // Clamp upper bound at MOST (768 MiB).
+        assert_eq!(falls.look(at(125_000), -2_000 * MIB), Falls::MOST);
+
+        // Eviction / loading resets history and restores MOST immediately.
+        assert_eq!(falls.observe(at(126_000), 1_000 * MIB, false), Falls::MOST);
+        assert!(falls.left.is_empty() && falls.fell.is_empty());
+
+        // Samples closer than 100 ms coalesce into one entry.
+        let mut twice = Falls::new();
+        twice.look(at(0), 500 * MIB);
+        twice.look(at(50), 400 * MIB);
+        assert_eq!((twice.left.len(), twice.fell.len()), (1, 1));
+    }
+
+    #[test]
+    fn falls_clamps_6gb_floor_and_skips_cards_over_8gib() {
+        use super::{
+            ADAPTIVE_SPILL_MARGIN, FALLS_RESET_DUE, Falls, adaptive_spill_margin,
+            adaptive_spill_margin_for, falls_least_left, local_spill_room_fits,
+            note_allocation_refused,
+        };
+        use std::sync::atomic::Ordering::Relaxed;
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        // 6 GB-class cards (<= 5.5 GiB) clamp at 512 MiB; 6.77..8.0 GiB floor at 384 MiB.
+        assert_eq!(falls_least_left(5_120 * MIB), 512 * MIB);
+        assert_eq!(falls_least_left(Falls::SIX_ROOM), 512 * MIB);
+        assert_eq!(falls_least_left(6_771 * MIB), Falls::LEAST);
+        assert_eq!(falls_least_left(8 * GIB), Falls::LEAST);
+
+        assert_eq!(adaptive_spill_margin_for(5_152 * MIB, 384 * MIB), Some(512 * MIB));
+        assert_eq!(adaptive_spill_margin_for(7_400 * MIB, 384 * MIB), Some(384 * MIB));
+        assert_eq!(adaptive_spill_margin_for(7_400 * MIB, 600 * MIB), Some(600 * MIB));
+        assert_eq!(adaptive_spill_margin_for(7_400 * MIB, 1_024 * MIB), Some(Falls::MOST));
+        assert_eq!(adaptive_spill_margin_for(0, 384 * MIB), None);
+        assert_eq!(adaptive_spill_margin_for(8 * GIB + 1, 384 * MIB), None);
+
+        assert!(local_spill_room_fits(7_400 * MIB, 6_900 * MIB, 100 * MIB, 384 * MIB));
+        assert!(!local_spill_room_fits(7_400 * MIB, 6_900 * MIB, 150 * MIB, 384 * MIB));
+        assert!(local_spill_room_fits(5_152 * MIB, 4_540 * MIB, 100 * MIB, 384 * MIB));
+        assert!(!local_spill_room_fits(5_152 * MIB, 4_540 * MIB, 101 * MIB, 384 * MIB));
+        assert!(!local_spill_room_fits(0, 0, 1, 384 * MIB));
+        assert!(local_spill_room_fits(12 * GIB, 11 * GIB, 1 * GIB, Falls::MOST));
+        assert!(!local_spill_room_fits(12 * GIB, 11 * GIB, 1 * GIB + 1, Falls::MOST));
+
+        ADAPTIVE_SPILL_MARGIN.store(Falls::LEAST, Relaxed);
+        FALLS_RESET_DUE.store(false, Relaxed);
+        note_allocation_refused();
+        assert_eq!(adaptive_spill_margin(), Falls::MOST);
+        assert!(FALLS_RESET_DUE.swap(false, Relaxed));
     }
 }
