@@ -936,12 +936,23 @@ pub fn run(
     let rr_at_start = larp_hle::dlss::live()
         && larp_hle::dlss::asked_dlss_rr()
         && larp_hle::rr::active_backend().is_none();
-    if !larp_hle::settings::raw_reflections_active(
-        larp_hle::dlss::live(),
-        rr_at_start,
-        env_raw_refl.as_deref(),
-        menu_raw_refl,
-    ) {
+    let raw_refl_vram_ok =
+        larp_hle::settings::raw_reflections_vram_ok(vram_bytes, env_raw_refl.as_deref());
+    if !raw_refl_vram_ok && rr_at_start {
+        tracing::info!(
+            vram_mib = vram_bytes.unwrap_or(0) >> 20,
+            min_mib = larp_hle::settings::RAW_REFLECTIONS_MIN_VRAM_BYTES >> 20,
+            "raw reflections auto-disabled on <=6 GiB GPU (+380 MB VRAM headroom guard, BNT-187); set LARP_RR_RAW=1 to force"
+        );
+    }
+    if !raw_refl_vram_ok
+        || !larp_hle::settings::raw_reflections_active(
+            larp_hle::dlss::live(),
+            rr_at_start,
+            env_raw_refl.as_deref(),
+            menu_raw_refl,
+        )
+    {
         larp_hle::rrraw::ask(false);
     }
     if build.is_some() {

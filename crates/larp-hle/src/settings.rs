@@ -1116,7 +1116,10 @@ fn ours_status(target: Target) -> String {
     }
 }
 
-pub use extra::{raw_reflections_active, set_by_menu, shader_heap_is};
+pub use extra::{
+    RAW_REFLECTIONS_MIN_VRAM_BYTES, raw_reflections_active, raw_reflections_vram_ok, set_by_menu,
+    shader_heap_is,
+};
 
 /// Cached `raw_reflections` menu choice (`menu_style.ini`, default `true` = on).
 static RAW_REFLECTIONS: AtomicBool = AtomicBool::new(true);

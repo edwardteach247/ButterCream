@@ -414,6 +414,24 @@ pub(super) fn start(key: &str) -> Option<usize> {
     STARTS.iter().position(|s| s.key == key)
 }
 
+/// Minimum dedicated VRAM required for Beer raw reflections (`+380 MB`) to
+/// stay auto-enabled without explicit `LARP_RR_RAW=1` (`BNT-187`). Separates
+/// `6 GiB` cards (e.g., RTX 2060 6GB, `5186 MiB` budget) from `8 GiB+` laptops
+/// (`~7.7+ GiB` reported).
+pub const RAW_REFLECTIONS_MIN_VRAM_BYTES: u64 = 7 << 30;
+
+/// Returns whether Beer raw reflections fit the adapter's dedicated VRAM
+/// unless explicitly forced on via `LARP_RR_RAW=1|on|true|yes`.
+pub fn raw_reflections_vram_ok(vram_bytes: Option<u64>, env_override: Option<&str>) -> bool {
+    let forced_on = env_override
+        .map(str::trim)
+        .is_some_and(|raw| matches!(raw.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+    if forced_on {
+        return true;
+    }
+    !matches!(vram_bytes, Some(b) if b > 0 && b < RAW_REFLECTIONS_MIN_VRAM_BYTES)
+}
+
 /// Evaluates whether `Raw Reflections` should run: default ON (`menu_on=true`),
 /// auto-gated strictly to active DLSS + Ray Reconstruction, cleanly disableable
 /// via F10 or the `LARP_RR_RAW=0` kill-switch (`W17E-1` / `W17D-1`).
@@ -456,8 +474,11 @@ pub(super) fn raw_reflections_status_note(s: &State) -> String {
         });
     let env_override = std::env::var("LARP_RR_RAW").ok();
     let menu_on = start("raw_reflections").is_none_or(|idx| current(s, idx) == 0);
+    let vram_bytes = larp_gpu::probe_max_vram_bytes();
     if !dlss_on || !rr_on {
         "Gated\tInactive until both DLSS and Ray Reconstruction are active.".to_owned()
+    } else if !raw_reflections_vram_ok(vram_bytes, env_override.as_deref()) {
+        "Gated\tAuto-disabled on <=6 GiB VRAM GPUs to prevent OOM/TDR (+380 MB); set LARP_RR_RAW=1 to force.".to_owned()
     } else if raw_reflections_active(dlss_on, rr_on, env_override.as_deref(), menu_on) {
         "Active\tFull-res raw RT reflections fed directly to DLSS Ray Reconstruction; set Off or LARP_RR_RAW=0 to disable.".to_owned()
     } else {
@@ -963,6 +984,16 @@ mod tests {
         assert!(!raw_reflections_active(true, true, Some("0"), true));
         assert!(!raw_reflections_active(true, true, Some("off"), true));
         assert!(raw_reflections_active(true, true, Some("1"), false));
+        // BNT-187: auto-gate <=6 GiB GPUs off unless explicitly forced on.
+        assert!(!raw_reflections_vram_ok(Some(6 << 30), None));
+        assert!(!raw_reflections_vram_ok(Some(6 << 30), Some("auto")));
+        assert!(!raw_reflections_vram_ok(Some(5_900 * (1 << 20)), None));
+        assert!(raw_reflections_vram_ok(Some(6 << 30), Some("1")));
+        assert!(raw_reflections_vram_ok(Some(6 << 30), Some("on")));
+        assert!(raw_reflections_vram_ok(Some((7 << 30) + (700 << 20)), None));
+        assert!(raw_reflections_vram_ok(Some(12 << 30), None));
+        assert!(raw_reflections_vram_ok(None, None));
+        assert!(raw_reflections_vram_ok(Some(0), None));
 
         let sharp = &STARTS[start("upscaler_sharpener").expect("upscaler_sharpener")];
         assert_eq!(sharp.values.iter().map(|v| v.0).collect::<Vec<_>>(), vec!["rcas", "cas", "nis"]);
