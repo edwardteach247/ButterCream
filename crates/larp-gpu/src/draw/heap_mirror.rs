@@ -3034,6 +3034,7 @@ impl Picks {
         all_ptrs.reserve(n);
         let mut direct_bufobjs = Vec::new();
         let mut slab_buffers = crate::host::FastSet::default();
+        let mut raw_vas: Vec<(u64, u64)> = Vec::with_capacity(n);
         let mut total_bytes = 0u64;
         for span in &self.spans {
             let Some((from, to)) = span.ends.bounds() else {
@@ -3050,6 +3051,18 @@ impl Picks {
             };
             let ptr = std::sync::Arc::as_ptr(shadow) as usize;
             all.push(shadow.clone());
+            let (s_start, s_len) = shadow.span();
+            if s_start != 0 {
+                let eff_len = if s_len == 0 {
+                    larp_rendergraph::overlap::UNSAID_RANGE_BYTES
+                } else {
+                    s_len
+                };
+                let s_end = s_start.saturating_add(eff_len);
+                if s_start < s_end {
+                    raw_vas.push((s_start, s_end));
+                }
+            }
             #[cfg(feature = "diagnostics")]
             all_ptrs.insert(ptr);
             if shadow.only_held() {
@@ -3078,6 +3091,14 @@ impl Picks {
         if !self.gathers.is_empty() {
             HAS_HEAP_GATHERS.store(true, Ordering::Relaxed);
         }
+        let mut va_spans = larp_rendergraph::overlap::VaSpans::new();
+        if !raw_vas.is_empty() {
+            let coalesced = joined(raw_vas);
+            va_spans = larp_rendergraph::overlap::VaSpans::with_capacity(coalesced.len());
+            for (s_start, s_end) in coalesced {
+                va_spans.insert(s_start, s_end);
+            }
+        }
         let built = std::sync::Arc::new(crate::host::HeapPassSpans {
             all,
             uploaded,
@@ -3085,6 +3106,7 @@ impl Picks {
             refresh,
             only_held_ptrs,
             slab_buffers,
+            va_spans,
             #[cfg(feature = "diagnostics")]
             all_ptrs,
             total_bytes,

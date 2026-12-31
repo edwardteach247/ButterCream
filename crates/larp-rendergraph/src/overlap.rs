@@ -2406,6 +2406,49 @@ mod tests {
     }
 
     #[test]
+    fn held_va_spans_merged_read_write_preserves_exact_tail_overlap_without_unsaid() {
+        let mut held = VaSpans::new();
+        held.insert(0x10_0000, 0x10_2000);
+        held.insert(0x10_2000, 0x10_4000); // adjacent -> coalesced
+        held.insert(0x20_0000, 0x20_1000);
+        assert_eq!(held.len(), 2);
+
+        let mut tail_touch = Touch::default();
+        tail_touch.read_vas.merge(&held);
+        tail_touch.written_vas.merge(&held);
+        let mut ledger = EndLedger::new();
+        ledger.begin();
+        ledger.add_tail_list(&tail_touch);
+        assert!(!ledger.is_unsaid());
+
+        let twins = TwinPlan::new();
+
+        // Disjoint write and adjacent write both run concurrently.
+        let mut disjoint = Touch::default();
+        disjoint.record_va(0x30_0000, 0x1000, true, None);
+        assert_eq!(ledger.check_next_frame_list(&disjoint, &twins), OverlapDecision::RunConcurrent);
+
+        let mut adjacent = Touch::default();
+        adjacent.record_va(0x10_4000, 0x1000, true, None);
+        assert_eq!(ledger.check_next_frame_list(&adjacent, &twins), OverlapDecision::RunConcurrent);
+
+        // Overlapping write and narrow read both wait with exact VaOverlap.
+        let mut hit_write = Touch::default();
+        hit_write.record_va(0x10_3000, 0x100, true, None);
+        assert_eq!(
+            ledger.check_next_frame_list(&hit_write, &twins),
+            OverlapDecision::WaitForEnd(ConflictReason::VaOverlap)
+        );
+
+        let mut hit_read = Touch::default();
+        hit_read.record_va(0x20_0800, 0x100, false, None);
+        assert_eq!(
+            ledger.check_next_frame_list(&hit_read, &twins),
+            OverlapDecision::WaitForEnd(ConflictReason::VaOverlap)
+        );
+    }
+
+    #[test]
     fn frame_arena_dual_span_crosses_2gib_boundary_safely() {
         let arena = FrameArenaSpans::new(0x10_0000, 0x2000, 0x90_0000, 0x2000, 0x1000, 0x3000, true);
         assert_eq!(arena.offset_of(0x10_0000), Some(0));
