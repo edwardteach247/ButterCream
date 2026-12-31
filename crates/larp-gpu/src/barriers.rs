@@ -10515,10 +10515,43 @@ pub(crate) struct PendingBarriers {
     transitions: Vec<Transition>,
 }
 
+/// Legacy `D3D12_RESOURCE_STATES` bits guaranteed legal on `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+/// without losing graphics-only layout semantics (`BNT-039` / `NS3-3.2`).
+pub(crate) const COMPUTE_SAFE_LEGACY_STATES: u32 =
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32
+        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32
+        | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0 as u32
+        | D3D12_RESOURCE_STATE_COPY_DEST.0 as u32
+        | D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
+
+/// Returns `true` when both `before` and `after` legacy states contain only
+/// `COMMON` or compute-legal bits (rejecting `RT`, `DSV`, `PIXEL_SR`, `VERTEX`/`CBV`,
+/// `INDEX`, `STREAM_OUT`, `RESOLVE`, `SHADING_RATE_SOURCE`, and `GENERIC_READ`).
+#[inline(always)]
+pub(crate) const fn compute_safe_legacy_states(before: u32, after: u32) -> bool {
+    (before & !COMPUTE_SAFE_LEGACY_STATES) == 0 && (after & !COMPUTE_SAFE_LEGACY_STATES) == 0
+}
+
 impl PendingBarriers {
     #[inline(always)]
     pub(crate) fn is_empty(&self) -> bool {
         self.ops.is_empty()
+    }
+
+    /// Returns `true` when every snapshotted barrier op is strictly legal on a
+    /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` list (fail-closed on any enhanced group
+    /// or graphics-only legacy transition state).
+    pub(crate) fn is_compute_safe(&self) -> bool {
+        self.ops.iter().all(|&op| match op {
+            PendingOp::Groups { .. } => false,
+            PendingOp::Transitions { start, len } => {
+                let s = start as usize;
+                let e = s + len as usize;
+                self.transitions[s..e]
+                    .iter()
+                    .all(|t| compute_safe_legacy_states(t.before, t.after))
+            }
+        })
     }
 
     pub(crate) fn clear(&mut self) {
@@ -15507,6 +15540,36 @@ mod scoped_copy_tests {
         assert_eq!(pending.groups.capacity(), grp_cap);
         assert_eq!(pending.words.capacity(), word_cap);
         assert_eq!(pending.transitions.capacity(), tr_cap);
+    }
+
+    #[test]
+    fn pending_barriers_compute_safe_rejects_gfx_states_and_groups() {
+        let mut pb = PendingBarriers::default();
+        assert!(pb.is_compute_safe());
+        // COMMON(0) -> UNORDERED_ACCESS(0x8) -> NON_PIXEL_SHADER_RESOURCE(0x40) -> COPY_DEST(0x400)
+        pb.push_transitions(&[
+            Transition { resource: 1, sub: u32::MAX, before: 0, after: 0x8 },
+            Transition { resource: 1, sub: u32::MAX, before: 0x8, after: 0x40 | 0x800 | 0x200 },
+            Transition { resource: 2, sub: 0, before: 0x400, after: 0x8 },
+        ]);
+        assert!(pb.is_compute_safe());
+        // Graphics-only states must fail closed.
+        for bad in [
+            D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE.0 as u32,
+            D3D12_RESOURCE_STATE_DEPTH_READ.0 as u32,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32,
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0 as u32,
+            D3D12_RESOURCE_STATE_INDEX_BUFFER.0 as u32,
+            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_GENERIC_READ.0 as u32,
+        ] {
+            let mut g = PendingBarriers::default();
+            g.push_transitions(&[Transition { resource: 1, sub: u32::MAX, before: 0x8, after: bad }]);
+            assert!(!g.is_compute_safe(), "state {bad:#x} must not be compute-safe");
+        }
+        // Enhanced barrier groups fail closed.
+        pb.push_groups(1, std::ptr::null());
+        assert!(!pb.is_compute_safe());
     }
 
     #[test]

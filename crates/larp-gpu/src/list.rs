@@ -448,6 +448,194 @@ fn warn_insane_state(this: This) {
     });
 }
 
+/// Per-recording pure-compute eligibility check for deferred-open `kind == 0`
+/// lists (`BNT-039` / `NS3-3.2`). Decided strictly per recording on the first
+/// draw vs dispatch with zero cross-slot state or permanent blacklists.
+#[inline]
+const fn can_open_compute_with(
+    kind: u32,
+    defer_open: bool,
+    async_allowed: bool,
+    split_active: bool,
+    needs_replay: bool,
+    gate_empty: bool,
+    has_uploads: bool,
+    syncs: u32,
+    barriers_compute_safe: bool,
+) -> bool {
+    kind == 0
+        && defer_open
+        && async_allowed
+        && !split_active
+        && !needs_replay
+        && gate_empty
+        && !has_uploads
+        && syncs == 0
+        && barriers_compute_safe
+}
+
+#[inline]
+fn deferred_compute_allowed() -> bool {
+    crate::queues::compute_queue() && crate::barriers::graph::rg_async_overlap_on()
+}
+
+#[inline]
+fn can_open_compute_for_dispatch(list: &List) -> bool {
+    can_open_compute_with(
+        list.kind,
+        defer_list_open(),
+        deferred_compute_allowed(),
+        list.split_active,
+        list.needs_replay,
+        list.gate.is_empty(),
+        list.has_uploads.load(std::sync::atomic::Ordering::Relaxed),
+        list.syncs.load(std::sync::atomic::Ordering::Relaxed),
+        list.pending_barriers
+            .as_ref()
+            .is_none_or(|pb| pb.is_compute_safe()),
+    )
+}
+
+#[inline]
+fn can_continue_compute_legacy_barriers(slice: &[Barrier]) -> bool {
+    slice.iter().all(|b| {
+        if b.kind != 0 {
+            return false;
+        }
+        if b.first.is_null() {
+            return true;
+        }
+        // Reject BEGIN_ONLY / END_ONLY split flags on compute queues and any
+        // graphics-only legacy state bit (fail closed to DIRECT).
+        (b.flags & 3) == 0
+            && crate::barriers::compute_safe_legacy_states((b.second >> 32) as u32, b.last as u32)
+    })
+}
+
+/// Fail-closed mid-recording split when a `kind == 0` list that lazily opened
+/// as `TYPE_COMPUTE` on an earlier dispatch later encounters a non-compute or
+/// graphics-only command (`BNT-039` / `NS3-3.2`).
+///
+/// Unlike slot-level promotion, this NEVER permanently blacklists the Xbox list
+/// slot: the next `Reset()` returns cleanly to `list.host = None` and decides
+/// afresh from that recording's own first GPU command.
+#[cold]
+#[inline(never)]
+fn rescue_compute_to_direct(list: &mut List) {
+    if list.kind != 0
+        || !list
+            .host
+            .as_ref()
+            .is_some_and(|h| h.alloc_kind() == crate::allocators::COMPUTE)
+    {
+        return;
+    }
+    flush_pending_mdei(list);
+    let untouched = list
+        .host
+        .as_ref()
+        .is_some_and(|h| h.untouched() && !h.queries().open());
+    if untouched {
+        if let Some(mut old) = list.host.take() {
+            if !old.released() {
+                crate::barriers::discard_open_guest_splits(&old);
+                let mut reap = crate::host::DeferredReap::default();
+                old.release_owned(&mut reap);
+                reap.flush();
+            }
+            let kind = old.alloc_kind();
+            let (max_count, max_bytes) = idle_most(kind);
+            let bytes = old.idle_bytes();
+            if let Err(rejected) = push_idle_one_into(
+                &IDLE[kind],
+                &IDLE_COUNT[kind],
+                &IDLE_BYTES[kind],
+                thread_shard(),
+                Idle(old, bytes),
+                max_count,
+                max_bytes,
+            ) {
+                crate::host::reap_now(0, rejected);
+            }
+        }
+        list.needs_replay = false;
+        return;
+    }
+    if let Some(current) = list.host.take() {
+        crate::barriers::flush_open_guest_splits(&current);
+        let open = crate::query::hand_over(&current);
+        current.close_title();
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: PartHost::Ready(current, None) });
+        if let Some(fresh) = fresh_list(crate::allocators::DIRECT) {
+            if list.state.is_sane() {
+                list.state.borrow_mut().replay(&fresh);
+            }
+            crate::query::take_over(&fresh, open);
+            list.host = Some(fresh);
+            list.needs_replay = false;
+        } else {
+            list.needs_replay = true;
+        }
+    }
+    tracing::trace!(
+        list = std::ptr::from_ref(list) as usize,
+        "BNT-039: split deferred TYPE_COMPUTE recording back to DIRECT on non-compute op"
+    );
+}
+
+/// Variant of [`with_state`] for compute dispatches (`Dispatch`, `DispatchX`,
+/// `ExecuteIndirect(DISPATCH)`): when a `kind == 0` list has not opened yet
+/// (`list.host.is_none()`), lazily opens `TYPE_COMPUTE` if all deferred state
+/// and barriers are compute-safe and the bound pipeline does not trace RT
+/// structures; keeps an already-open `TYPE_COMPUTE` list; otherwise falls
+/// through to [`with_state`] (`DIRECT`).
+pub(crate) fn with_state_compute(
+    this: This,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) {
+    if this.is_null() {
+        return;
+    }
+    let use_compute = {
+        // SAFETY: the title passes one of our lists, recorded by one thread at a time.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        if !list.state.is_sane() {
+            warn_insane_state(this);
+            return;
+        }
+        let traces_rt = list.state.borrow_ref().traces_structures();
+        if traces_rt {
+            false
+        } else if let Some(h) = list.host.as_deref() {
+            list.kind == 0 && h.alloc_kind() == crate::allocators::COMPUTE
+        } else if can_open_compute_for_dispatch(list) {
+            materialize_host_with_kind(list, crate::allocators::COMPUTE);
+            list.host
+                .as_deref()
+                .is_some_and(|h| h.alloc_kind() == crate::allocators::COMPUTE)
+        } else {
+            false
+        }
+    };
+    if !use_compute {
+        with_state(this, f);
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    // SAFETY: `use_compute` confirmed `this` is non-null, sane, and holds a `TYPE_COMPUTE` host list.
+    let list_ref = unsafe { &*this.cast::<List>() };
+    let Some(host) = list_ref.host.as_deref() else {
+        return;
+    };
+    let mut guard = list_ref.state.borrow_mut();
+    f(host, &mut guard);
+    drop(guard);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::recorded(started);
+}
+
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU, cutting the list first if an RT compute build is pending
 /// and the bound pipeline traces acceleration structures.
@@ -1280,12 +1468,12 @@ fn materialize_closed_pending(list: &mut List) {
     }
 }
 
-/// Lazily materializes an open `HostList` on `list` on first recording call,
-/// draining and replaying any deferred `pending_barriers` and `pending_writes`
-/// in exact FIFO order before the caller records its command.
+/// Lazily materializes an open `HostList` of `alloc_kind` on `list` on first
+/// recording call, draining and replaying any deferred `pending_barriers` and
+/// `pending_writes` in exact FIFO order before the caller records its command.
 #[cold]
-fn materialize_host_mut(list: &mut List) {
-    if let Some(fresh) = fresh_list(crate::queues::title_allocator_kind(list.kind)) {
+fn materialize_host_with_kind(list: &mut List, alloc_kind: usize) {
+    if let Some(fresh) = fresh_list(alloc_kind) {
         if list.needs_replay {
             list.needs_replay = false;
             list.state.borrow_mut().replay(&fresh);
@@ -1307,14 +1495,45 @@ fn materialize_host_mut(list: &mut List) {
     }
 }
 
-/// Ensures `list.host` is materialized (honoring any deferred `needs_replay`
-/// after `end_at_write`), returning `&HostList`.
+#[cold]
+fn materialize_host_mut(list: &mut List) {
+    materialize_host_with_kind(list, crate::queues::title_allocator_kind(list.kind));
+}
+
+/// Ensures `list.host` is materialized on its title queue kind (rescuing any
+/// deferred `TYPE_COMPUTE` recording back to `DIRECT` on non-compute calls).
 #[inline]
 fn ensure_host_mut(list: &mut List) -> Option<&crate::host::HostList> {
+    if list.kind == 0
+        && list
+            .host
+            .as_ref()
+            .is_some_and(|h| h.alloc_kind() == crate::allocators::COMPUTE)
+    {
+        rescue_compute_to_direct(list);
+    }
     if list.host.is_none() {
         materialize_host_mut(list);
     }
     list.host.as_deref()
+}
+
+/// Variant of [`ensure_host`] that preserves an already-open deferred
+/// `TYPE_COMPUTE` host list for compute-safe continuations (e.g. UAV barriers
+/// and unwaited bottom-of-pipe `defer_write`).
+#[inline]
+fn ensure_host_allow_compute<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes one of our lists, recorded by one thread at a time.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if list.host.is_none() {
+        materialize_host_mut(list);
+    }
+    let host = list.host.as_deref()?;
+    flush_pending_mdei(list);
+    Some(host)
 }
 
 #[inline]
@@ -1324,6 +1543,14 @@ fn ensure_host_for_state<'a>(this: This) -> Option<&'a crate::host::HostList> {
     }
     // SAFETY: the title passes one of our lists, recorded by one thread at a time.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if list.kind == 0
+        && list
+            .host
+            .as_ref()
+            .is_some_and(|h| h.alloc_kind() == crate::allocators::COMPUTE)
+    {
+        rescue_compute_to_direct(list);
+    }
     if list.host.is_none() {
         materialize_host_mut(list);
     }
@@ -1382,6 +1609,14 @@ pub(crate) fn with_recording<R>(
         return None;
     }
     exit_split_mode(list);
+    if list.kind == 0
+        && list
+            .host
+            .as_ref()
+            .is_some_and(|h| h.alloc_kind() == crate::allocators::COMPUTE)
+    {
+        rescue_compute_to_direct(list);
+    }
     if list.host.is_none() {
         materialize_host_mut(list);
     }
@@ -4565,6 +4800,17 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 }
                 return 0;
             }
+        } else if list.kind == 0
+            && list
+                .host
+                .as_ref()
+                .is_some_and(|h| h.alloc_kind() == crate::allocators::COMPUTE)
+            && can_continue_compute_legacy_barriers(slice)
+        {
+            if let Some(host) = ensure_host_allow_compute(this) {
+                barrier_on(host, slice);
+            }
+            return 0;
         }
     }
     if let Some(list) = ensure_host(this) {
@@ -7486,7 +7732,7 @@ mod state {
         if crate::gametaa::wanted() {
             crate::gametaa::dispatching(this);
         }
-        with_state(this, |list, s| s.dispatch(list, x, y, z, false));
+        with_state_compute(this, |list, s| s.dispatch(list, x, y, z, false));
         after_direct_draw(this);
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
@@ -7500,7 +7746,7 @@ mod state {
         if crate::gametaa::wanted() {
             crate::gametaa::dispatching(this);
         }
-        with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
+        with_state_compute(this, |list, s| s.dispatch(list, x, y, z, threads));
         after_direct_draw(this);
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
@@ -7692,12 +7938,17 @@ extern "system" fn execute_indirect(
         }) {
             return;
         }
-        with_state(this, |list, s| {
+        let run_ei = |list: &crate::host::HostList, s: &mut crate::draw::State| {
             outcome = s.execute_indirect(list, (kind, stride, max), records, counter);
             if kind != DISPATCH && outcome != crate::draw::IndirectOutcome::MaskedOut {
                 s.queried(list, outcome == crate::draw::IndirectOutcome::Ran);
             }
-        });
+        };
+        if kind == DISPATCH {
+            with_state_compute(this, run_ei);
+        } else {
+            with_state(this, run_ei);
+        }
         after_direct_draw(this);
     } else {
         #[cfg(feature = "diagnostics")]
@@ -8222,7 +8473,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
             return;
         }
     }
-    if let Some(list) = ensure_host(this) {
+    if let Some(list) = ensure_host_allow_compute(this) {
         defer_write_on(list, address, what, bytes);
         return;
     }
@@ -9518,5 +9769,37 @@ mod spec_guard_tests {
         let mut dropped = Vec::new();
         recycle_upload_blocks(vec![vec![1u8; UPLOAD_BUCKET_SIZES[3] + 1]], &mut dropped);
         assert_eq!(dropped.len(), 1);
+    }
+
+    #[test]
+    fn deferred_compute_open_is_strictly_per_recording_and_fail_closed() {
+        use super::{Barrier, can_continue_compute_legacy_barriers, can_open_compute_with};
+        // Eligible pure-compute first dispatch on `kind == 0`.
+        assert!(can_open_compute_with(0, true, true, false, false, true, false, 0, true));
+        // Any disqualifier forces DIRECT cleanly (zero slot blacklist).
+        assert!(!can_open_compute_with(2, true, true, false, false, true, false, 0, true));
+        assert!(!can_open_compute_with(0, false, true, false, false, true, false, 0, true));
+        assert!(!can_open_compute_with(0, true, false, false, false, true, false, 0, true));
+        assert!(!can_open_compute_with(0, true, true, true, false, true, false, 0, true));
+        assert!(!can_open_compute_with(0, true, true, false, true, true, false, 0, true));
+        assert!(!can_open_compute_with(0, true, true, false, false, false, false, 0, true));
+        assert!(!can_open_compute_with(0, true, true, false, false, true, true, 0, true));
+        assert!(!can_open_compute_with(0, true, true, false, false, true, false, 1, true));
+        assert!(!can_open_compute_with(0, true, true, false, false, true, false, 0, false));
+
+        // Compute-safe legacy barrier continuation checks.
+        let mk = |kind: u32, flags: u32, first: usize, before: u32, after: u32| Barrier {
+            kind,
+            flags,
+            first: first as crate::object::This,
+            second: (u64::from(before) << 32) | u64::from(u32::MAX),
+            last: u64::from(after),
+        };
+        assert!(can_continue_compute_legacy_barriers(&[mk(0, 0, 1, 0x8, 0x40)]));
+        assert!(can_continue_compute_legacy_barriers(&[mk(0, 0, 0, 0x4, 0x8)])); // null ignored
+        assert!(!can_continue_compute_legacy_barriers(&[mk(0, 1, 1, 0x8, 0x40)])); // BEGIN_ONLY
+        assert!(!can_continue_compute_legacy_barriers(&[mk(0, 0, 1, 0x8, 0x4)])); // RENDER_TARGET
+        assert!(!can_continue_compute_legacy_barriers(&[mk(1, 0, 1, 0, 0)])); // aliasing
+        assert!(!can_continue_compute_legacy_barriers(&[mk(0, 0, 1, 0x8, 0x80)])); // PIXEL_SR
     }
 }
