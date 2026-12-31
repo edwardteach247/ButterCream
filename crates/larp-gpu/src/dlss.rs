@@ -1546,33 +1546,26 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// Default DLSS SR preset when `LARP_DLSS_PRESET` is unset (`#6611`, `09-darner bf9947db`):
-/// Preset K (11) as the primary quality/DLAA default; per-mode Transformer presets on
-/// Ada/Blackwell assign K on DLAA/UltraQuality/Quality/Balanced, M on Performance, and L on
-/// UltraPerformance via [`sr_mode_presets`].
-fn default_preset_for_device(vendor: u32, device: u32) -> u32 {
-    if crate::vendor::turing_or_ampere(vendor, device) {
-        PRESET_K
-    } else {
-        PRESET_K
-    }
+/// Default DLSS SR preset when `LARP_DLSS_PRESET` is unset (`#6611`, `09-darner bf9947db`,
+/// `BNT-156`): Preset K (11) across all 6 modes on Turing/Ampere/Ada/Blackwell (`PRESET_M`
+/// amplified RTGI ScreenProbes boil catastrophically at `rw/dw <= 0.54x`, e.g. `1024x576`
+/// `ftf=0.95/1.01 -> 0.56/0.61`, `960x540` `0.83 -> 0.56/0.59`, `1440p 0.5x` noon glimmer
+/// `146 -> 119`; `PRESET_K` also outperformed `PRESET_L` `0.90 -> 0.80` and `PRESET_E` `0.98`
+/// at `0.3333x`). Explicit `LARP_DLSS_PRESET` overrides all 6 modes.
+fn default_preset_for_device(_vendor: u32, _device: u32) -> u32 {
+    PRESET_K
 }
 
-/// Official NVIDIA per-mode DLSS SR Transformer presets (`[DLAA, Quality, Balanced,
+/// Per-mode DLSS SR Transformer presets (`[DLAA, Quality, Balanced,
 /// Performance, UltraPerformance, UltraQuality]`):
 /// - Explicit `LARP_DLSS_PRESET` override applies uniformly across all 6 modes.
-/// - Turing/Ampere (RTX 20/30): `PRESET_K` across all modes.
-/// - Ada/Blackwell/Other: `PRESET_K` (DLAA/UltraQuality/Quality/Balanced),
-///   `PRESET_M` (Performance), `PRESET_L` (UltraPerformance).
-fn sr_mode_presets(vendor: u32, device: u32, explicit: Option<u32>) -> [u32; 6] {
+/// - Default: `PRESET_K` across all 6 modes on every RTX generation (`BNT-156`: avoids
+///   `PRESET_M`/`PRESET_L` RTGI ScreenProbes temporal boil at `<= 0.54x`).
+fn sr_mode_presets(_vendor: u32, _device: u32, explicit: Option<u32>) -> [u32; 6] {
     if let Some(p) = explicit {
         return [p; 6];
     }
-    if crate::vendor::turing_or_ampere(vendor, device) {
-        [PRESET_K; 6]
-    } else {
-        [PRESET_K, PRESET_K, PRESET_K, PRESET_M, PRESET_L, PRESET_K]
-    }
+    [PRESET_K; 6]
 }
 
 /// Maps NGX `PerfQualityValue` (`5=DLAA, 2=MaxQuality, 1=Balanced, 0=MaxPerf, 3=UltraPerformance, 4=UltraQuality`)
@@ -4770,16 +4763,15 @@ mod crop_tests {
         assert_eq!(default_preset_for_device(nv, 0x1E04), PRESET_K); // RTX 2080 Ti
         assert_eq!(default_preset_for_device(nv, 0x2684), PRESET_K); // RTX 4090
         assert_eq!(default_preset_for_device(nv, 0x2B85), PRESET_K); // RTX 5090
-        // Turing/Ampere: K across all modes.
+        // Turing/Ampere/Ada/Blackwell: K across all modes (`BNT-156` avoids M/L boil <= 0.54x).
         assert_eq!(sr_mode_presets(nv, 0x2208, None), [PRESET_K; 6]);
-        // Ada/Blackwell: K on DLAA/Quality/Balanced/UltraQuality, M on Performance, L on UltraPerformance.
         let ada = sr_mode_presets(nv, 0x2684, None);
-        assert_eq!(ada, [PRESET_K, PRESET_K, PRESET_K, PRESET_M, PRESET_L, PRESET_K]);
+        assert_eq!(ada, [PRESET_K; 6]);
         assert_eq!(mode_preset_for_quality(ada, 5), PRESET_K); // DLAA
         assert_eq!(mode_preset_for_quality(ada, 2), PRESET_K); // Quality
         assert_eq!(mode_preset_for_quality(ada, 1), PRESET_K); // Balanced
-        assert_eq!(mode_preset_for_quality(ada, 0), PRESET_M); // Performance
-        assert_eq!(mode_preset_for_quality(ada, 3), PRESET_L); // UltraPerformance
+        assert_eq!(mode_preset_for_quality(ada, 0), PRESET_K); // Performance
+        assert_eq!(mode_preset_for_quality(ada, 3), PRESET_K); // UltraPerformance
         assert_eq!(mode_preset_for_quality(ada, 4), PRESET_K); // UltraQuality
         // Explicit override applies uniformly.
         assert_eq!(sr_mode_presets(nv, 0x2B85, Some(PRESET_M)), [PRESET_M; 6]);
