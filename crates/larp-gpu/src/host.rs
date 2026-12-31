@@ -21940,6 +21940,16 @@ fn read_backs(list: &HostList) {
     if !list.has_any_backs() {
         return;
     }
+    let tail_val = list.tail_copy_done.load(Ordering::Acquire);
+    if tail_val != 0
+        && let Some(h) = host_if_initialized()
+        && !presentq::wait_copy_done_cpu(h, tail_val, std::time::Duration::from_secs(2))
+    {
+        tracing::error!(
+            tail_val,
+            "tail_overlap: read_backs timed out waiting for TailQueue::done (NS3-9.2)"
+        );
+    }
     let (texture_backs, readback_backs, backs) = {
         let mut d = list.deferred();
         (
@@ -33941,7 +33951,11 @@ impl Host {
                         || l.has_readback_objs.load(Ordering::Relaxed)
                     {
                         ov_touch.asks_clock_or_query = true;
-                        has_cpu_readback = true;
+                        // `has_readback_objs` is safe on `TailGraphics` because `read_backs()`
+                        // waits on `TailQueue::done` (`l.tail_copy_done`) before landing (`NS3-9.2`).
+                        if l.has_raw_backs.load(Ordering::Relaxed) {
+                            has_cpu_readback = true;
+                        }
                     }
                 }
                 let all_compute_lists =
@@ -33975,7 +33989,11 @@ impl Host {
                         && !has_rt_boundary
                         && !has_cpu_readback
                         && !runs.is_empty()
-                        && runs.iter().any(|r| r.has_gpu_work() && !r.has_any_backs()),
+                        && runs.iter().any(|r| {
+                            r.has_gpu_work()
+                                && !r.has_raw_backs.load(Ordering::Relaxed)
+                                && !r.has_texture_backs.load(Ordering::Relaxed)
+                        }),
                     is_unsaid: ov_unsaid,
                     has_rt_boundary,
                     has_cpu_readback,
@@ -34145,7 +34163,6 @@ impl Host {
                             || l.has_rt_boundary.load(Ordering::Relaxed)
                             || l.has_gpu_write.load(Ordering::Relaxed)
                             || l.has_raw_backs.load(Ordering::Relaxed)
-                            || l.has_readback_objs.load(Ordering::Relaxed)
                             || l.has_texture_backs.load(Ordering::Relaxed)
                             || l.has_after_signal.load(Ordering::Relaxed)
                             || l.has_queue_job.load(Ordering::Relaxed)
