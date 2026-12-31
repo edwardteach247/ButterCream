@@ -1916,7 +1916,7 @@ pub(crate) fn trim_pools() -> u64 {
         for id in empty_ids {
             if let Some(b) = s.by_id.remove(&id) {
                 bytes += b.len;
-                items.push(b.resource);
+                items.push((b.len, b.resource, b._va_reserve));
             }
         }
         if bytes != 0 {
@@ -1932,8 +1932,8 @@ pub(crate) fn trim_pools() -> u64 {
     }
     if !staging_items.is_empty() {
         C[C_SLABS_RELEASED].fetch_add(staging_items.len() as u64, Ordering::Relaxed);
-        for res in staging_items {
-            crate::host::retire_as(crate::host::Retiring::RtPrebuilt, 0, res);
+        for (len, res, va_reserve) in staging_items {
+            crate::host::retire_as(crate::host::Retiring::RtPrebuilt, len, (res, va_reserve));
         }
     }
     uav_bytes + io_bytes + post_bytes + live_bytes + staging_bytes
@@ -1997,7 +1997,7 @@ pub(crate) fn trim_pools_try() -> u64 {
             for id in empty_ids {
                 if let Some(b) = s.by_id.remove(&id) {
                     bytes += b.len;
-                    items.push(b.resource);
+                    items.push((b.len, b.resource, b._va_reserve));
                 }
             }
             if bytes != 0 {
@@ -2014,8 +2014,8 @@ pub(crate) fn trim_pools_try() -> u64 {
     }
     if !staging_items.is_empty() {
         C[C_SLABS_RELEASED].fetch_add(staging_items.len() as u64, Ordering::Relaxed);
-        for res in staging_items {
-            crate::host::retire_as(crate::host::Retiring::RtPrebuilt, 0, res);
+        for (len, res, va_reserve) in staging_items {
+            crate::host::retire_as(crate::host::Retiring::RtPrebuilt, len, (res, va_reserve));
         }
     }
     uav_bytes + io_bytes + post_bytes + live_bytes + staging_bytes
@@ -9399,7 +9399,7 @@ impl Job {
 
 fn clear_destination(dest: u64) {
     let old = map().as_mut().and_then(|m| gone(m, dest));
-    drop(old);
+    retire_structure(old);
 }
 
 /// A later refusal must not evict an earlier update's source or a bottom level
@@ -11340,7 +11340,9 @@ fn record_copy(
     };
     if top && from_range.is_some() && range.is_none() {
         // No room for the instance array: no host structure.
-        gone(m, dest);
+        let old = gone(m, dest);
+        drop(map_guard);
+        retire_structure(old);
         return false;
     }
     let how = if compact.is_some() {
@@ -17981,7 +17983,16 @@ fn record_jobs(
             let mut span_bytes = job.placed_bytes;
             let range = job.block.as_ref().map(|b| b.range);
             let mut may_grow = true;
-            let (plan, compactable, sizes, existing_own_range, existing_resized, existing_compacted, existing_decoded) =
+            let (
+                plan,
+                compactable,
+                sizes,
+                existing_own_range,
+                existing_resized,
+                existing_compacted,
+                existing_decoded,
+                source_keep,
+            ) =
                 loop {
                     let m_guard = batch_map.get_or_insert_with(map);
                     let current = m_guard.as_ref().and_then(|m| m.get(&job.dest));
@@ -18096,7 +18107,21 @@ fn record_jobs(
                     } else {
                         (None, false, None, None)
                     };
-                    break (plan, compactable, sizes, own_range, resized, compacted, decoded);
+                    let source_keep = if plan.source != 0 && plan.source != gpu {
+                        current.map(|s| (s.resource.clone(), s.lease.clone()))
+                    } else {
+                        None
+                    };
+                    break (
+                        plan,
+                        compactable,
+                        sizes,
+                        own_range,
+                        resized,
+                        compacted,
+                        decoded,
+                        source_keep,
+                    );
                 };
             let m = batch_map.as_mut().expect("MAP lock held").get_or_insert_with(StructureMap::new);
             let flags = plan.flags;
@@ -18195,6 +18220,12 @@ fn record_jobs(
             // should its memory be taken back first)
             if let Some(lease) = &lease {
                 sc.held_leases.push(lease.clone());
+            }
+            if let Some((src_res, src_lease)) = source_keep {
+                l.keep(&src_res);
+                if let Some(src_lease) = src_lease {
+                    sc.held_leases.push(src_lease);
+                }
             }
             let holds = instances.map(|t| t.2.clone());
             if let Some(h) = &holds {
