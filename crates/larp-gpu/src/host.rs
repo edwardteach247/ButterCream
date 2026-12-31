@@ -25908,6 +25908,7 @@ impl Host {
             let is_copy_q = |h: &crate::texevents::Hosted| {
                 async_copy_on
                     && !h.ready()
+                    && !h.recycled()
                     && h.copy_queue_eligible()
                     && h.first_state() == D3D12_RESOURCE_STATE_COMMON
                     && h.rest() == D3D12_RESOURCE_STATE_COMMON
@@ -26271,6 +26272,7 @@ impl Host {
                             continue;
                         };
                         if !seen[dst].hosted.copy_queue_eligible()
+                            || seen[dst].hosted.recycled()
                             || seen[dst].state != D3D12_RESOURCE_STATE_COMMON
                             || seen[dst].hosted.rest() != D3D12_RESOURCE_STATE_COMMON
                         {
@@ -27100,6 +27102,7 @@ impl Host {
                             continue;
                         };
                         if !seen[dst].hosted.copy_queue_eligible()
+                            || seen[dst].hosted.recycled()
                             || seen[dst].state != D3D12_RESOURCE_STATE_COMMON
                             || seen[dst].hosted.rest() != D3D12_RESOURCE_STATE_COMMON
                         {

@@ -742,6 +742,10 @@ pub(crate) struct Hosted {
     loaded: bool,
     /// True if eligible for hardware `COPY` DMA queue uploads (`COMMON` state).
     copy_eligible: bool,
+    /// True if the backing `ID3D12Resource` came from `texheap::make::take` (recycled).
+    /// Recycled textures must take the explicit-barrier `DIRECT` upload path instead of
+    /// zero-barrier `stream_copy_queue` (`wait_gfx_fence = 0` in Release, `BNT-190`).
+    recycled: AtomicBool,
     /// Initial D3D12 resource state before first drain (`COMMON` for a fresh
     /// copy-eligible texture, `COPY_DEST` otherwise, or the parked state for a
     /// recycled texture via `LARP_TEX_MAKE=recycle`).
@@ -858,6 +862,7 @@ impl Hosted {
             rest,
             loaded: false,
             copy_eligible,
+            recycled: AtomicBool::new(false),
             first_state: std::sync::atomic::AtomicU32::new(first_state.0 as u32),
             urgent: AtomicBool::new(false),
             heap: AtomicU64::new(0),
@@ -890,6 +895,7 @@ impl Hosted {
             rest: D3D12_RESOURCE_STATE_COMMON,
             loaded: false,
             copy_eligible: true,
+            recycled: AtomicBool::new(false),
             first_state: std::sync::atomic::AtomicU32::new(D3D12_RESOURCE_STATE_COMMON.0 as u32),
             urgent: AtomicBool::new(false),
             heap: AtomicU64::new(0),
@@ -957,6 +963,7 @@ impl Hosted {
             rest,
             loaded: false,
             copy_eligible,
+            recycled: AtomicBool::new(false),
             first_state: std::sync::atomic::AtomicU32::new(first_state.0 as u32),
             urgent: AtomicBool::new(false),
             heap: AtomicU64::new(0),
@@ -1067,6 +1074,12 @@ impl Hosted {
         self.copy_eligible
     }
 
+    /// True if this texture's backing `ID3D12Resource` was recycled from `texheap::make`.
+    #[inline]
+    pub(crate) fn recycled(&self) -> bool {
+        self.recycled.load(Relaxed)
+    }
+
     /// True if this is a loaded-handle texture (`Hosted::for_loaded`), which is
     /// the only kind whose `sent` state `crate::mips::sent_many` updates.
     #[inline]
@@ -1118,6 +1131,7 @@ impl Hosted {
             rest: self.rest,
             loaded: self.loaded,
             copy_eligible: self.copy_eligible,
+            recycled: AtomicBool::new(false),
             first_state: std::sync::atomic::AtomicU32::new(
                 if self.copy_eligible {
                     D3D12_RESOURCE_STATE_COMMON.0 as u32
@@ -1247,6 +1261,7 @@ impl Hosted {
             }
         };
         if let Some(state) = recycled_state {
+            self.recycled.store(true, Relaxed);
             self.first_state.store(state.0 as u32, Relaxed);
         }
         let heap = crate::texheap::heap_of(&texture).unwrap_or(0);
@@ -1337,6 +1352,7 @@ impl Hosted {
             };
             let (texture, bytes) = match crate::texheap::make::take(self.make_kind(), &self.desc) {
                 Some((texture, bytes, state)) => {
+                    self.recycled.store(true, Relaxed);
                     self.first_state.store(state.0 as u32, Relaxed);
                     (texture, bytes)
                 }

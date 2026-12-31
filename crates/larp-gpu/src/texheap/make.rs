@@ -577,16 +577,18 @@ fn push_waiting_park(entry: WaitingPark) {
     }
 }
 
-/// Inserts a ready-to-park `ID3D12Resource` into `SHARDS[s]`, evicting oldest in-shard
-/// entries when over `cap`. Returns `(evicted, total_after)` so callers drop COM handles
-/// and sweep cross-shard excess outside all shard locks.
-fn insert_into_shard_front(
+/// Inserts a ready-to-park `ID3D12Resource` into `SHARDS[s]` (at the front when `front == true`
+/// for `started == 0` entries, or back for newly-stamped `started = submissions().0` entries so
+/// `q.front()` stays monotonically non-decreasing), evicting oldest in-shard entries when over
+/// `cap`. Returns `(evicted, total_after)` so callers drop COM handles outside all shard locks.
+fn insert_into_shard(
     key: Key,
     texture: ID3D12Resource,
     bytes: u64,
     started: u64,
     state: D3D12_RESOURCE_STATES,
     cap: u64,
+    front: bool,
 ) -> Result<(Vec<ID3D12Resource>, u64), ID3D12Resource> {
     let s = shard_idx(key);
     let Ok(mut guard) = SHARDS[s].0.try_lock() else {
@@ -609,7 +611,12 @@ fn insert_into_shard_front(
         EVICT_CAP_DROPS.fetch_add(evicted.len() as u64, Relaxed);
     }
     let seq = NEXT_SEQ.fetch_add(1, Relaxed) + 1;
-    shard.insert_front(key, Parked { seq, texture, bytes, started, state });
+    let parked = Parked { seq, texture, bytes, started, state };
+    if front {
+        shard.insert_front(key, parked);
+    } else {
+        shard.insert_back(key, parked);
+    }
     NONEMPTY_MASK.fetch_or(1u64 << s, Release);
     let after = PARKED_BYTES.fetch_add(bytes, Relaxed).saturating_add(bytes);
     MAX_PARKED_ITEM.fetch_max(bytes, Relaxed);
@@ -648,6 +655,9 @@ fn drain_waiting_park(cap: u64, max_item: u64, force_drop_all: bool) {
     if force_drop_all || cap == 0 || !recycle_on() || !sharded_enabled() {
         let count = batch.len() as u64;
         if count > 0 {
+            for item in &batch {
+                let _ = crate::texheap::mark_leaving(&item.texture);
+            }
             WAIT_DROP.fetch_add(count, Relaxed);
             crate::host::retire_release(0, batch);
         }
@@ -672,7 +682,7 @@ fn drain_waiting_park(cap: u64, max_item: u64, force_drop_all: bool) {
             still_waiting.push(item);
             continue;
         }
-        match insert_into_shard_front(item.key, item.texture, item.bytes, started, item.state, cap)
+        match insert_into_shard(item.key, item.texture, item.bytes, started, item.state, cap, false)
         {
             Ok((mut ev, after)) => {
                 WAIT_OK.fetch_add(1, Relaxed);
@@ -711,10 +721,16 @@ fn drain_waiting_park(cap: u64, max_item: u64, force_drop_all: bool) {
         WAITING_LEN.store(q.len(), Release);
     }
     if !dropped.is_empty() {
+        for tex in &dropped {
+            let _ = crate::texheap::mark_leaving(tex);
+        }
         WAIT_DROP.fetch_add(dropped.len() as u64, Relaxed);
         crate::host::retire_release(0, dropped);
     }
     if !evicted.is_empty() {
+        for tex in &evicted {
+            let _ = crate::texheap::mark_leaving(tex);
+        }
         crate::host::retire_release(0, evicted);
     }
 }
@@ -809,7 +825,7 @@ impl Drop for DeferredPark {
             return;
         }
         let started = crate::host::submissions().0;
-        match insert_into_shard_front(self.key, texture, self.bytes, started, self.state, cap) {
+        match insert_into_shard(self.key, texture, self.bytes, started, self.state, cap, false) {
             Ok((mut evicted, total_after)) => {
                 PARK_DEFERRED_OK.fetch_add(1, Relaxed);
                 if total_after > cap {
@@ -1056,10 +1072,14 @@ pub(crate) fn take(
                 "LARP_TEX_MAKE=recycle: parked texture failed take verification; retiring instead"
             );
         });
+        let _ = crate::texheap::mark_leaving(&p.texture);
         crate::host::retire_release(0, p.texture);
         MISSES.fetch_add(1, Relaxed);
         return None;
     }
+    // Clear any stale cross-list Enhanced Barrier layout cached against this COM pointer
+    // before handing the recycled resource to a new `Hosted` owner (`BNT-190`).
+    crate::barriers::graph::invalidate_cross_list_resource_entries(p.texture.as_raw() as usize);
     HITS.fetch_add(1, Relaxed);
     Some((p.texture, p.bytes, p.state))
 }
