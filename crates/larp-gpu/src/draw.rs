@@ -278,19 +278,33 @@ pub(crate) fn sm66_direct_stats() -> (u64, u64, u64) {
 const fn direct_sm66_skip_allowed(
     native_enabled: bool,
     bypass_ready: bool,
+    indirected_enabled: bool,
     shader_direct: bool,
     indirection_disabled: bool,
+    shader_indirection_disabled: bool,
 ) -> bool {
-    native_enabled && bypass_ready && shader_direct && indirection_disabled
+    if !shader_direct {
+        return false;
+    }
+    let wide_native =
+        native_enabled && bypass_ready && indirection_disabled && shader_indirection_disabled;
+    let capped_indirected =
+        indirected_enabled && !indirection_disabled && !shader_indirection_disabled;
+    wide_native || capped_indirected
 }
 
 #[inline(always)]
 fn direct_sm66_active() -> bool {
+    if !larp_shader::emit::direct_sm66_bindless() {
+        return false;
+    }
     direct_sm66_skip_allowed(
         crate::grc_flush::direct_sm66_native_enabled(),
         crate::descriptor::indirection::direct_bindless_bypass_ready(),
-        larp_shader::emit::direct_sm66_bindless(),
+        crate::grc_flush::direct_sm66_indirected_enabled(),
+        true,
         !crate::descriptor::indirection::indirection_table_enabled(),
+        !larp_shader::emit::indirection_table_enabled(),
     )
 }
 
@@ -23172,40 +23186,21 @@ mod w83_bind_cpu_tests {
 
     #[test]
     fn bnt105_capped_heap_fail_closes_skip_direct() {
-        // Bare shader-side SM 6.6, half-initialized bypass, or active `IndirectionTable`
-        // must NEVER allow `SkipDirect` (all 4 invariants required).
-        assert!(!direct_sm66_skip_allowed(false, false, false, false));
-        assert!(!direct_sm66_skip_allowed(false, true, true, true));
-        assert!(!direct_sm66_skip_allowed(true, false, true, true));
-        assert!(!direct_sm66_skip_allowed(true, true, false, true));
-        assert!(!direct_sm66_skip_allowed(true, true, true, false));
-        assert!(direct_sm66_skip_allowed(true, true, true, true));
+        // Default (`shader_direct = false`): ALWAYS disabled regardless of other flags.
+        assert!(!direct_sm66_skip_allowed(false, false, false, false, false, false));
+        assert!(!direct_sm66_skip_allowed(true, true, true, false, true, true));
+        assert!(!direct_sm66_skip_allowed(false, false, true, false, false, false));
 
-        // Capped heap lockstep (`capped_heap = true`, `indirection = true`, `LARP_DIRECT_SM66_BINDLESS=1`):
-        // native predicate stays false AND `SkipDirect` stays fail-closed (`Legacy`) so `table_lists`
-        // is never half-bypassed into unmapped `IndirectionTable` slots.
-        let shader_on = !true
-            && crate::grc_flush::direct_sm66_native_predicate(true, true, true, true, true, true);
-        let native_on = false;
-        let skip_on = direct_sm66_skip_allowed(native_on, true, shader_on, false);
-        assert!(!shader_on);
-        assert!(!skip_on);
-        for plan_lists in [false, true] {
-            for has_tables in [false, true] {
-                for has_used in [false, true] {
-                    assert_eq!(
-                        classify_sm66_table_bind(
-                            skip_on, plan_lists, has_tables, has_used, false, false, false
-                        ),
-                        Sm66TableBindAction::Legacy
-                    );
-                }
-            }
-        }
-        // Uncapped wide heap (`native_on = true`, `bypass_ready = true`, `shader_on = true`, `indirection = false`):
-        // allows `SkipDirect` only on clean table binds; legacy rewrites stay `FallbackLegacy`.
-        let wide_skip = direct_sm66_skip_allowed(true, true, true, true);
+        // (a) Uncapped wide heap (`native_on = true`, `bypass_ready = true`,
+        // `shader_direct = true`, host & shader `IndirectionTable` both OFF):
+        // allows `SkipDirect` on clean table binds; legacy rewrites stay `FallbackLegacy`.
+        let wide_skip = direct_sm66_skip_allowed(true, true, false, true, true, true);
         assert!(wide_skip);
+        assert!(!direct_sm66_skip_allowed(false, true, false, true, true, true));
+        assert!(!direct_sm66_skip_allowed(true, false, false, true, true, true));
+        assert!(!direct_sm66_skip_allowed(true, true, false, true, false, true));
+        assert!(!direct_sm66_skip_allowed(true, true, false, true, true, false));
+        assert!(!direct_sm66_skip_allowed(true, true, false, true, false, false));
         assert_eq!(
             classify_sm66_table_bind(wide_skip, true, false, true, false, false, false),
             Sm66TableBindAction::SkipDirect
@@ -23214,6 +23209,68 @@ mod w83_bind_cpu_tests {
             classify_sm66_table_bind(wide_skip, true, false, true, true, false, false),
             Sm66TableBindAction::FallbackLegacy
         );
+
+        // (b) Capped 1M heap (`BNT-105` Option 1, `native_on = false`, `bypass_ready = false`,
+        // `indirected_on = true`, `shader_direct = true`, host & shader `IndirectionTable` both ON):
+        // allows `SkipDirect` WITHOUT requiring `direct_manifest_fast_path_active()` while
+        // keeping `tables_param`/`half_dwords`/`old_shadows`/`frameword` on `FallbackLegacy`.
+        let capped_indirected_ok =
+            crate::grc_flush::direct_sm66_indirected_predicate(true, true, true, true, true, true, true);
+        assert!(capped_indirected_ok);
+        let capped_skip =
+            direct_sm66_skip_allowed(false, false, capped_indirected_ok, true, false, false);
+        assert!(capped_skip);
+        assert!(!direct_sm66_skip_allowed(false, false, false, true, false, false));
+        assert_eq!(
+            classify_sm66_table_bind(capped_skip, true, false, true, false, false, false),
+            Sm66TableBindAction::SkipDirect
+        );
+        assert_eq!(
+            classify_sm66_table_bind(capped_skip, true, true, true, false, false, false),
+            Sm66TableBindAction::FallbackLegacy
+        );
+        assert_eq!(
+            classify_sm66_table_bind(capped_skip, true, false, true, true, false, false),
+            Sm66TableBindAction::FallbackLegacy
+        );
+        assert_eq!(
+            classify_sm66_table_bind(capped_skip, true, false, true, false, true, false),
+            Sm66TableBindAction::FallbackLegacy
+        );
+        assert_eq!(
+            classify_sm66_table_bind(capped_skip, true, false, true, false, false, true),
+            Sm66TableBindAction::FallbackLegacy
+        );
+
+        // (c) Capped 1M heap + `LARP_INDIRECTION_TABLE=0` mismatch (`indirection = true`,
+        // `shader_indirection = false`): BOTH predicate AND `SkipDirect` fail closed (`Legacy`).
+        let mismatch_ok = crate::grc_flush::direct_sm66_indirected_predicate(
+            true, true, true, true, true, false, true,
+        );
+        assert!(!mismatch_ok);
+        let mismatch_skip =
+            direct_sm66_skip_allowed(false, false, mismatch_ok, mismatch_ok, false, true);
+        assert!(!mismatch_skip);
+        assert!(!direct_sm66_skip_allowed(false, false, true, true, false, true));
+        assert!(!direct_sm66_skip_allowed(false, false, true, true, true, false));
+        for plan_lists in [false, true] {
+            for has_tables in [false, true] {
+                for has_used in [false, true] {
+                    assert_eq!(
+                        classify_sm66_table_bind(
+                            mismatch_skip,
+                            plan_lists,
+                            has_tables,
+                            has_used,
+                            false,
+                            false,
+                            false
+                        ),
+                        Sm66TableBindAction::Legacy
+                    );
+                }
+            }
+        }
     }
 
     #[test]

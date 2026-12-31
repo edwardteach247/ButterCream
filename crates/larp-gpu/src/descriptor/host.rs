@@ -2272,9 +2272,16 @@ fn wide_view_heap_fits_caps(
 }
 
 /// Pure gate for `probe_view_limit()` deciding whether `direct_sm66_bindless`
-/// may remain enabled on the live host view heap (`BNT-105`, `NS3-3.3`).
-/// Requires an explicitly uncapped heap (`end >= VIRTUAL_VIEWS_MAX`; degenerate
-/// `end == 0` fails closed) plus all [`crate::grc_flush::direct_sm66_native_predicate`] gates.
+/// may remain enabled on the live host view heap (`BNT-105`, `NS3-3.3`):
+/// - Wide uncapped heap (`end >= VIRTUAL_VIEWS_MAX`): requires both host and
+///   shader `IndirectionTable` OFF via [`crate::grc_flush::direct_sm66_native_predicate`].
+/// - Capped heap (`0 < end < VIRTUAL_VIEWS_MAX`, e.g. NVIDIA 1M `title_slots=770,622`):
+///   requires both host and shader `IndirectionTable` ON via
+///   [`crate::grc_flush::direct_sm66_indirected_predicate`] (`IndirectionTable`-indexed
+///   Option 1: `ResourceDescriptorHeap[IndirectionTable[virt]]`).
+/// - Degenerate `end == 0` or any host/shader `IndirectionTable` mismatch
+///   (e.g. `LARP_INDIRECTION_TABLE=0` forcing `emit::indirection_table_enabled()`
+///   false on a capped heap) fails closed (`false`).
 #[inline(always)]
 const fn eval_probe_direct_sm66_on(
     end: u32,
@@ -2283,17 +2290,32 @@ const fn eval_probe_direct_sm66_on(
     user_data_dense_env: bool,
     shader_direct_sm66: bool,
     indirection_enabled: bool,
+    shader_indirection_enabled: bool,
     sm66_capable: bool,
 ) -> bool {
-    end >= super::indirection::VIRTUAL_VIEWS_MAX
-        && crate::grc_flush::direct_sm66_native_predicate(
+    if end >= super::indirection::VIRTUAL_VIEWS_MAX {
+        !shader_indirection_enabled
+            && crate::grc_flush::direct_sm66_native_predicate(
+                flush_mode_native,
+                manifest_direct_sm66_env,
+                user_data_dense_env,
+                shader_direct_sm66,
+                indirection_enabled,
+                sm66_capable,
+            )
+    } else if end > 0 {
+        crate::grc_flush::direct_sm66_indirected_predicate(
             flush_mode_native,
             manifest_direct_sm66_env,
             user_data_dense_env,
             shader_direct_sm66,
             indirection_enabled,
+            shader_indirection_enabled,
             sm66_capable,
         )
+    } else {
+        false
+    }
 }
 
 /// Pure policy for `By::Write` view deferral (`BNT-105`, `NS3-3.3`).
@@ -2406,28 +2428,60 @@ pub(crate) fn probe_view_limit() {
         );
         larp_shader::emit::set_view_title_limit(end);
         let indirection_on = super::indirection::indirection_table_enabled();
+        larp_shader::emit::set_indirection_table(indirection_on);
+        let shader_indirection_on = larp_shader::emit::indirection_table_enabled();
         let sm66_capable = crate::grc_flush::direct_manifest::sm66_capable();
+        let flush_mode_native = matches!(
+            crate::grc_flush::boot_flush_mode(),
+            crate::grc_flush::FlushMode::Native
+        );
+        let direct_sm66_env =
+            crate::grc_flush::direct_manifest::direct_sm66_bindless_env_enabled();
+        let user_data_dense_env = crate::grc_flush::direct_manifest::user_data_dense_env_enabled();
+        let shader_direct_sm66 = larp_shader::emit::direct_sm66_bindless();
         let direct_sm66_on = eval_probe_direct_sm66_on(
             end,
-            matches!(
-                crate::grc_flush::boot_flush_mode(),
-                crate::grc_flush::FlushMode::Native
-            ),
-            crate::grc_flush::direct_manifest::direct_sm66_bindless_env_enabled(),
-            crate::grc_flush::direct_manifest::user_data_dense_env_enabled(),
-            larp_shader::emit::direct_sm66_bindless(),
+            flush_mode_native,
+            direct_sm66_env,
+            user_data_dense_env,
+            shader_direct_sm66,
             indirection_on,
+            shader_indirection_on,
             sm66_capable,
         );
-        larp_shader::emit::set_indirection_table(indirection_on);
+        if capped_heap
+            && flush_mode_native
+            && direct_sm66_env
+            && user_data_dense_env
+            && shader_direct_sm66
+            && sm66_capable
+            && indirection_on
+            && !shader_indirection_on
+        {
+            tracing::warn!(
+                title_slots = end,
+                indirection_on,
+                shader_indirection_on,
+                "host view heaps: failing closed LARP_DIRECT_SM66_BINDLESS=1 on capped heap because LARP_INDIRECTION_TABLE=0 overrides larp-shader emit::indirection_table_enabled() to false; unset LARP_INDIRECTION_TABLE or set LARP_INDIRECTION_TABLE=1"
+            );
+        }
         larp_shader::emit::set_direct_sm66_bindless(direct_sm66_on);
+        let direct_sm66_mode = if !direct_sm66_on {
+            "off"
+        } else if heap_uncapped {
+            "native_wide"
+        } else {
+            "capped_indirected"
+        };
         tracing::info!(
             title_slots = end,
             capped_heap,
             heap_uncapped,
             indirection_on,
+            shader_indirection_on,
             sm66_capable,
             direct_sm66_on,
+            direct_sm66_mode,
             "host view heaps: resolved SM 6.6 bindless / IndirectionTable lockstep"
         );
     });
@@ -13203,21 +13257,45 @@ mod tests {
         assert!(capped_nv > 0 && capped_nv < vmax);
         assert!(wide_2m >= vmax);
 
-        // Degenerate `end == 0` and capped heaps (`770,622`, `vmax - 1`) MUST fail closed.
-        for end in [0, capped_nv, vmax - 1] {
-            for ind_on in [false, true] {
-                assert!(!eval_probe_direct_sm66_on(end, true, true, true, true, ind_on, true));
+        // Degenerate `end == 0` MUST fail closed for all indirection combinations.
+        for ind_on in [false, true] {
+            for shader_ind_on in [false, true] {
+                assert!(!eval_probe_direct_sm66_on(
+                    0, true, true, true, true, ind_on, shader_ind_on, true
+                ));
             }
         }
-        // Uncapped heaps (`vmax`, `wide_2m`) enable only when all paired gates hold.
+        // Capped heaps (`770,622`, `vmax - 1`): Option 1 `IndirectionTable`-indexed
+        // direct SM 6.6 enables ONLY when host AND shader `IndirectionTable` are both ON
+        // and every paired gate holds. `LARP_INDIRECTION_TABLE=0` mismatch (`true, false`)
+        // MUST fail closed.
+        for end in [capped_nv, vmax - 1] {
+            assert!(eval_probe_direct_sm66_on(end, true, true, true, true, true, true, true));
+            assert!(!eval_probe_direct_sm66_on(end, true, true, true, true, true, false, true));
+            assert!(!eval_probe_direct_sm66_on(end, true, true, true, true, false, true, true));
+            assert!(!eval_probe_direct_sm66_on(end, true, true, true, true, false, false, true));
+            assert!(!eval_probe_direct_sm66_on(end, false, true, true, true, true, true, true));
+            assert!(!eval_probe_direct_sm66_on(end, true, false, true, true, true, true, true));
+            assert!(!eval_probe_direct_sm66_on(end, true, true, false, true, true, true, true));
+            assert!(!eval_probe_direct_sm66_on(end, true, true, true, false, true, true, true));
+            assert!(!eval_probe_direct_sm66_on(end, true, true, true, true, true, true, false));
+            // Default (`LARP_DIRECT_SM66_BINDLESS=0`): unchanged OFF.
+            assert!(!eval_probe_direct_sm66_on(end, true, false, true, false, true, true, true));
+        }
+        // Uncapped heaps (`vmax`, `wide_2m`): 1:1 direct enables only when host AND shader
+        // `IndirectionTable` are both OFF and all paired gates hold.
         for end in [vmax, wide_2m] {
-            assert!(eval_probe_direct_sm66_on(end, true, true, true, true, false, true));
-            assert!(!eval_probe_direct_sm66_on(end, true, true, true, true, true, true));
-            assert!(!eval_probe_direct_sm66_on(end, false, true, true, true, false, true));
-            assert!(!eval_probe_direct_sm66_on(end, true, false, true, true, false, true));
-            assert!(!eval_probe_direct_sm66_on(end, true, true, false, true, false, true));
-            assert!(!eval_probe_direct_sm66_on(end, true, true, true, false, false, true));
-            assert!(!eval_probe_direct_sm66_on(end, true, true, true, true, false, false));
+            assert!(eval_probe_direct_sm66_on(end, true, true, true, true, false, false, true));
+            assert!(!eval_probe_direct_sm66_on(end, true, true, true, true, true, true, true));
+            assert!(!eval_probe_direct_sm66_on(end, true, true, true, true, true, false, true));
+            assert!(!eval_probe_direct_sm66_on(end, true, true, true, true, false, true, true));
+            assert!(!eval_probe_direct_sm66_on(end, false, true, true, true, false, false, true));
+            assert!(!eval_probe_direct_sm66_on(end, true, false, true, true, false, false, true));
+            assert!(!eval_probe_direct_sm66_on(end, true, true, false, true, false, false, true));
+            assert!(!eval_probe_direct_sm66_on(end, true, true, true, false, false, false, true));
+            assert!(!eval_probe_direct_sm66_on(end, true, true, true, true, false, false, false));
+            // Default (`LARP_DIRECT_SM66_BINDLESS=0`): unchanged OFF.
+            assert!(!eval_probe_direct_sm66_on(end, true, false, true, false, false, false, true));
         }
 
         // `By::Write` deferral: buffers defer only when `!eager_sm66`; direct SM 6.6

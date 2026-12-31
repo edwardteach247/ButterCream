@@ -94,10 +94,17 @@ const NATIVE_GATE_ON: u8 = 2;
 /// SM 6.6 bypass is inactive.
 static DIRECT_SM66_NATIVE_GATE: AtomicU8 = AtomicU8::new(NATIVE_GATE_UNINIT);
 
+/// Process-wide cached gate (`0` = unknown, `1` = OFF, `2` = ON) for capped-heap
+/// `IndirectionTable`-indexed direct SM 6.6 bindless (`BNT-105`, Option 1).
+/// Strictly disjoint from [`DIRECT_SM66_NATIVE_GATE`]: never enables
+/// un-indirected `native_grc_flush` on capped heaps.
+static DIRECT_SM66_INDIRECTED_GATE: AtomicU8 = AtomicU8::new(NATIVE_GATE_UNINIT);
+
 /// Pure eligibility predicate for direct SM 6.6 native `grcContext::Flush` bypass.
 /// Requires all Step B host gates, actual SM 6.6 shader emission
 /// (`larp_shader::emit::direct_sm66_bindless()`), legacy `IndirectionTable`
-/// disabled (`!indirection_enabled`), and SM 6.6 + Binding Tier 3 hardware.
+/// disabled (`!indirection_enabled`), and SM 6.6 + Binding Tier 3 hardware
+/// (wide uncapped heap where `phys == virt`).
 #[inline(always)]
 pub const fn direct_sm66_native_predicate(
     flush_mode_native: bool,
@@ -113,6 +120,63 @@ pub const fn direct_sm66_native_predicate(
         && shader_direct_sm66
         && !indirection_enabled
         && sm66_capable
+}
+
+/// Pure eligibility predicate for capped-heap `IndirectionTable`-indexed
+/// direct SM 6.6 bindless (`BNT-105`, `NS3-3.3` Option 1).
+/// Requires host AND shader `IndirectionTable` to both remain enabled
+/// (`indirection_enabled && shader_indirection_enabled`) so shaders emit
+/// `ResourceDescriptorHeap[IndirectionTable[virt]]` while un-indirected
+/// `native_grc_flush` (`phys == virt`) stays strictly OFF.
+#[inline(always)]
+pub const fn direct_sm66_indirected_predicate(
+    flush_mode_native: bool,
+    manifest_direct_sm66_env: bool,
+    user_data_dense_env: bool,
+    shader_direct_sm66: bool,
+    indirection_enabled: bool,
+    shader_indirection_enabled: bool,
+    sm66_capable: bool,
+) -> bool {
+    flush_mode_native
+        && manifest_direct_sm66_env
+        && user_data_dense_env
+        && shader_direct_sm66
+        && indirection_enabled
+        && shader_indirection_enabled
+        && sm66_capable
+}
+
+/// Heap-aware gate evaluator for capped-heap `IndirectionTable`-indexed direct
+/// SM 6.6 (`BNT-105`). Strictly OFF on wide uncapped heaps (`capped_heap == Some(false)`)
+/// or when host/shader `IndirectionTable` disagrees (e.g. `LARP_INDIRECTION_TABLE=0`).
+/// Stays `NATIVE_GATE_UNINIT` while heap cap or SM 6.6 capability is unknown.
+#[inline(always)]
+const fn eval_direct_sm66_indirected_gate_for_heap(
+    boot_native: bool,
+    direct_sm66_env: bool,
+    user_data_dense_env: bool,
+    shader_direct_sm66: bool,
+    indirection_enabled: bool,
+    shader_indirection_enabled: bool,
+    capped_heap: Option<bool>,
+    sm66_known: Option<bool>,
+) -> u8 {
+    if !boot_native
+        || !direct_sm66_env
+        || !user_data_dense_env
+        || !shader_direct_sm66
+        || !indirection_enabled
+        || !shader_indirection_enabled
+        || matches!(capped_heap, Some(false))
+    {
+        return NATIVE_GATE_OFF;
+    }
+    match (sm66_known, capped_heap) {
+        (Some(false), _) => NATIVE_GATE_OFF,
+        (Some(true), Some(true)) => NATIVE_GATE_ON,
+        _ => NATIVE_GATE_UNINIT,
+    }
 }
 
 /// Evaluates the cached gate byte without latching `NATIVE_GATE_OFF` while
@@ -267,6 +331,73 @@ pub fn direct_sm66_native_enabled() -> bool {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn direct_sm66_indirected_enabled_slow() -> bool {
+    let boot_native = matches!(boot_flush_mode(), FlushMode::Native);
+    let direct_env = direct_manifest::direct_sm66_bindless_env_enabled();
+    let dense_env = direct_manifest::user_data_dense_env_enabled();
+    let shader_direct = larp_shader::emit::direct_sm66_bindless();
+    let indirection_on = crate::descriptor::indirection::indirection_table_enabled();
+    let shader_indirection_on = larp_shader::emit::indirection_table_enabled();
+    let title_limit = larp_shader::emit::view_title_limit();
+    let capped_heap =
+        (title_limit != 0).then_some(title_limit < crate::descriptor::indirection::VIRTUAL_VIEWS_MAX);
+    let sm66_known = direct_manifest::sm66_capability_known();
+    let next = eval_direct_sm66_indirected_gate_for_heap(
+        boot_native,
+        direct_env,
+        dense_env,
+        shader_direct,
+        indirection_on,
+        shader_indirection_on,
+        capped_heap,
+        sm66_known,
+    );
+    if next != NATIVE_GATE_UNINIT {
+        static LOG_ONCE: std::sync::Once = std::sync::Once::new();
+        LOG_ONCE.call_once(|| {
+            tracing::info!(
+                target: "larp_gpu::grc_flush",
+                indirected_gate = next == NATIVE_GATE_ON,
+                boot_native,
+                direct_env,
+                dense_env,
+                shader_direct,
+                indirection_on,
+                shader_indirection_on,
+                title_limit,
+                capped_heap = ?capped_heap,
+                sm66_capable = ?sm66_known,
+                "grc_flush: resolved capped-heap IndirectionTable-indexed direct SM 6.6 gate (native_grc_flush stays OFF)"
+            );
+        });
+        // Keep the process-global latch clean under `#[cfg(test)]` where
+        // `TEST_DIRECT_SM66_BINDLESS` is a per-thread override.
+        #[cfg(not(test))]
+        DIRECT_SM66_INDIRECTED_GATE.store(next, Ordering::Relaxed);
+        return next == NATIVE_GATE_ON;
+    }
+    false
+}
+
+/// Returns `true` iff capped-heap `IndirectionTable`-indexed direct SM 6.6
+/// bindless (`BNT-105` Option 1) is live on both host and shader.
+/// Strictly disjoint from [`direct_sm66_native_enabled`]: `native_grc_flush` and
+/// `ShardedPersistentBindlessTable` direct-manifest bypass stay OFF here so
+/// nothing assumes `phys == virt` on capped heaps, while
+/// [`eager_sm66_write_mirror`] and [`persistent_bindless_tracking_active`]
+/// remain active for safe `SkipDirect` draws.
+/// Fast path is one relaxed byte load from [`DIRECT_SM66_INDIRECTED_GATE`].
+#[inline(always)]
+pub fn direct_sm66_indirected_enabled() -> bool {
+    match DIRECT_SM66_INDIRECTED_GATE.load(Ordering::Relaxed) {
+        NATIVE_GATE_OFF => false,
+        NATIVE_GATE_ON => true,
+        _ => direct_sm66_indirected_enabled_slow(),
+    }
+}
+
 /// Returns `true` when Step B direct SM 6.6 native flush is live AND at least
 /// one `DirectBindingManifest` (cold-emitted or warm `v6` cached) is registered.
 #[inline(always)]
@@ -380,6 +511,8 @@ pub fn log_snapshot(context: &'static str) -> GrcFlushStatsSnapshot {
         sm66_capable = direct_manifest::sm66_capable(),
         direct_sm66_native = direct_sm66_native_enabled(),
         direct_sm66_gate = DIRECT_SM66_NATIVE_GATE.load(Ordering::Relaxed),
+        direct_sm66_indirected = direct_sm66_indirected_enabled(),
+        direct_sm66_indirected_gate = DIRECT_SM66_INDIRECTED_GATE.load(Ordering::Relaxed),
         shader_direct_sm66 = larp_shader::emit::direct_sm66_bindless(),
         shader_user_data_dense = larp_shader::emit::user_data_layout().0,
         direct_bindless_bypass = crate::descriptor::indirection::direct_bindless_bypass_ready(),
@@ -3236,68 +3369,119 @@ mod tests {
             NATIVE_GATE_OFF
         );
 
-        // (d) Full `BNT-061` + `NS3-3.3` safety matrix over
-        // `(sm66, indirection, capped_heap, verify_mode)`.
+        // (d) Full `BNT-061` + `BNT-105` + `NS3-3.3` safety matrix over
+        // `(sm66, indirection, shader_indirection, capped_heap, verify_mode)`.
         for sm66 in [false, true] {
             for indirection in [false, true] {
-                for capped_heap in [false, true] {
-                    for verify_mode in [false, true] {
-                        let flush_native = !verify_mode;
-                        let native_ok = !capped_heap
-                            && direct_sm66_native_predicate(
+                for shader_indirection in [false, true] {
+                    for capped_heap in [false, true] {
+                        for verify_mode in [false, true] {
+                            let flush_native = !verify_mode;
+                            let native_ok = !capped_heap
+                                && !shader_indirection
+                                && direct_sm66_native_predicate(
+                                    flush_native,
+                                    true,
+                                    true,
+                                    true,
+                                    indirection,
+                                    sm66,
+                                );
+                            let native_gate = eval_direct_sm66_native_gate_for_heap(
                                 flush_native,
                                 true,
                                 true,
                                 true,
                                 indirection,
-                                sm66,
+                                Some(capped_heap),
+                                Some(sm66),
                             );
-                        let shader_ok = !capped_heap
-                            && direct_sm66_native_predicate(
+                            let indirected_ok = capped_heap
+                                && direct_sm66_indirected_predicate(
+                                    flush_native,
+                                    true,
+                                    true,
+                                    true,
+                                    indirection,
+                                    shader_indirection,
+                                    sm66,
+                                );
+                            let indirected_gate = eval_direct_sm66_indirected_gate_for_heap(
                                 flush_native,
                                 true,
                                 true,
                                 true,
                                 indirection,
-                                sm66,
+                                shader_indirection,
+                                Some(capped_heap),
+                                Some(sm66),
                             );
-                        let gate = eval_direct_sm66_native_gate_for_heap(
-                            flush_native,
-                            true,
-                            true,
-                            true,
-                            indirection,
-                            Some(capped_heap),
-                            Some(sm66),
-                        );
-                        if !sm66 || verify_mode {
-                            assert!(!native_ok && !shader_ok && gate == NATIVE_GATE_OFF);
-                        } else if capped_heap {
-                            // Capped heap (`BNT-105`, e.g. `1,000,000 < 1,245,184`):
-                            // ALL-OR-NOTHING lockstep — both native flush AND shader SM 6.6
-                            // bindless MUST stay fail-closed OFF so `table_lists` is never
-                            // half-bypassed into unmapped `title_null` slots.
-                            assert!(!native_ok && !shader_ok && gate == NATIVE_GATE_OFF);
-                        } else {
-                            // Uncapped wide heap: both paths require `indirection == false`.
-                            assert_eq!(native_ok, !indirection);
-                            assert_eq!(shader_ok, !indirection);
-                            assert_eq!(
-                                gate,
-                                if !indirection {
-                                    NATIVE_GATE_ON
-                                } else {
-                                    NATIVE_GATE_OFF
-                                }
-                            );
+                            if !sm66 || verify_mode {
+                                assert!(
+                                    !native_ok
+                                        && !indirected_ok
+                                        && native_gate == NATIVE_GATE_OFF
+                                        && indirected_gate == NATIVE_GATE_OFF
+                                );
+                            } else if capped_heap {
+                                // Capped heap (`BNT-105`, Option 1): un-indirected
+                                // `native_grc_flush` (`phys == virt`) MUST stay OFF.
+                                // Capped-indirected SM 6.6 enables ONLY when host AND
+                                // shader `IndirectionTable` are both ON.
+                                assert!(!native_ok && native_gate == NATIVE_GATE_OFF);
+                                let want = indirection && shader_indirection;
+                                assert_eq!(indirected_ok, want);
+                                assert_eq!(
+                                    indirected_gate,
+                                    if want {
+                                        NATIVE_GATE_ON
+                                    } else {
+                                        NATIVE_GATE_OFF
+                                    }
+                                );
+                            } else {
+                                // Uncapped wide heap: capped-indirected stays OFF;
+                                // native bypass requires host+shader indirection OFF.
+                                assert!(!indirected_ok && indirected_gate == NATIVE_GATE_OFF);
+                                assert_eq!(native_ok, !indirection && !shader_indirection);
+                                assert_eq!(
+                                    native_gate,
+                                    if !indirection {
+                                        NATIVE_GATE_ON
+                                    } else {
+                                        NATIVE_GATE_OFF
+                                    }
+                                );
+                            }
                         }
                     }
                 }
             }
         }
+        // Default (`LARP_DIRECT_SM66_BINDLESS=0` / `shader_direct=false`): both paths OFF.
+        assert!(!direct_sm66_native_predicate(true, false, true, false, false, true));
+        assert!(!direct_sm66_indirected_predicate(true, false, true, false, true, true, true));
+        assert_eq!(
+            eval_direct_sm66_indirected_gate_for_heap(true, false, true, false, true, true, Some(true), Some(true)),
+            NATIVE_GATE_OFF
+        );
+        // Unknown heap cap or SM 6.6 capability stays `NATIVE_GATE_UNINIT`.
         assert_eq!(
             eval_direct_sm66_native_gate_for_heap(true, true, true, true, false, None, Some(true)),
             NATIVE_GATE_UNINIT
+        );
+        assert_eq!(
+            eval_direct_sm66_indirected_gate_for_heap(true, true, true, true, true, true, None, Some(true)),
+            NATIVE_GATE_UNINIT
+        );
+        assert_eq!(
+            eval_direct_sm66_indirected_gate_for_heap(true, true, true, true, true, true, Some(true), None),
+            NATIVE_GATE_UNINIT
+        );
+        // Mismatch (`LARP_INDIRECTION_TABLE=0` on capped heap) fails closed without waiting.
+        assert_eq!(
+            eval_direct_sm66_indirected_gate_for_heap(true, true, true, true, true, false, None, None),
+            NATIVE_GATE_OFF
         );
         // `finalize_direct_sm66_native_gate` forbids latching `NATIVE_GATE_ON`
         // if effective runtime `indirection_table_enabled()` remained `true`.
@@ -3317,6 +3501,7 @@ mod tests {
         let hits_before = GLOBAL_COUNTERS.direct_manifest_hits.load(Ordering::Relaxed);
         let misses_before = GLOBAL_COUNTERS.direct_manifest_misses.load(Ordering::Relaxed);
         assert!(!direct_sm66_native_enabled());
+        assert!(!direct_sm66_indirected_enabled());
         assert!(!try_native_draw_bindings(fake_ctx.as_mut_ptr() as u64, 1));
         assert!(!try_native_compute_wide(fake_ctx.as_mut_ptr() as u64));
         assert!(!try_native_compute_narrow(fake_ctx.as_mut_ptr() as u64));
