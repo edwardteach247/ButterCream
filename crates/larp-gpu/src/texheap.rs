@@ -3097,6 +3097,14 @@ unsafe extern "C" {
         how: *mut u32,
         saved: *mut u64,
     ) -> HRESULT;
+    fn larp_d3d12ma_tex_timing_begin();
+    fn larp_d3d12ma_tex_timing_end(
+        out_info_us: *mut u64,
+        out_alloc_us: *mut u64,
+        out_grow_us: *mut u64,
+        out_placed_us: *mut u64,
+        out_pool_idx: *mut i32,
+    );
     fn larp_d3d12ma_alloc_bytes(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -4053,7 +4061,11 @@ fn texture_inner(
     let mut texture = std::ptr::null_mut();
     let (mut heap_id, mut bytes, mut how, mut saved) = (0u64, 0u64, 0u32, 0u64);
     let t0 = crate::hitch::enabled().then(std::time::Instant::now);
-    let tex_scope = t0.map(|_| CreateTexScope::enter());
+    let tex_scope = t0.map(|_| {
+        // SAFETY: sets thread-local timing flags only.
+        unsafe { larp_d3d12ma_tex_timing_begin() };
+        CreateTexScope::enter()
+    });
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours. `late_may_grow`
     // is invoked only when existing heaps have no free block and a new heap is needed.
@@ -4089,6 +4101,13 @@ fn texture_inner(
     .err()
     .unwrap_or(windows::Win32::Foundation::S_OK);
     let nested_heap_us = tex_scope.as_ref().map_or(0, CreateTexScope::take_nested_heap_us);
+    let (mut info_us, mut alloc_us, mut grow_us, mut placed_us, mut pool_idx) = (0u64, 0u64, 0u64, 0u64, -2i32);
+    if tex_scope.is_some() {
+        // SAFETY: reads and clears thread-local timing fields.
+        unsafe {
+            larp_d3d12ma_tex_timing_end(&mut info_us, &mut alloc_us, &mut grow_us, &mut placed_us, &mut pool_idx);
+        }
+    }
     drop(tex_scope);
     if let Some(t0) = t0 {
         // Avoid double-counting nested synchronous `CreateHeap` time inside `create_tex`.
@@ -4098,6 +4117,11 @@ fn texture_inner(
             tracing::warn!(
                 target: "larp_gpu::hitch",
                 ms = format_args!("{:.1}", us as f64 / 1000.0),
+                info_ms = format_args!("{:.1}", info_us as f64 / 1000.0),
+                alloc_ms = format_args!("{:.1}", alloc_us as f64 / 1000.0),
+                grow_ms = format_args!("{:.1}", grow_us as f64 / 1000.0),
+                placed_ms = format_args!("{:.1}", placed_us as f64 / 1000.0),
+                pool = pool_idx,
                 nested_heap_ms = format_args!("{:.1}", nested_heap_us as f64 / 1000.0),
                 bytes,
                 how,
@@ -4165,7 +4189,11 @@ pub(crate) fn place_texture2(
     let mut piece = std::ptr::null_mut();
     let (mut bytes, mut alignment, mut how, mut saved) = (0u64, 0u64, 0u32, 0u64);
     let t0 = crate::hitch::enabled().then(std::time::Instant::now);
-    let tex_scope = t0.map(|_| CreateTexScope::enter());
+    let tex_scope = t0.map(|_| {
+        // SAFETY: sets thread-local timing flags only.
+        unsafe { larp_d3d12ma_tex_timing_begin() };
+        CreateTexScope::enter()
+    });
     // SAFETY: live allocator/device and valid out pointers. `late_may_grow` is
     // queried only when existing pools cannot fit the allocation.
     let alloc_hr = crate::cardmem::commit::retry_once_with(
@@ -4204,6 +4232,13 @@ pub(crate) fn place_texture2(
     .err()
     .unwrap_or(windows::Win32::Foundation::S_OK);
     let nested_heap_us = tex_scope.as_ref().map_or(0, CreateTexScope::take_nested_heap_us);
+    let (mut info_us, mut alloc_us, mut grow_us, mut placed_us, mut pool_idx) = (0u64, 0u64, 0u64, 0u64, -2i32);
+    if tex_scope.is_some() {
+        // SAFETY: reads and clears thread-local timing fields.
+        unsafe {
+            larp_d3d12ma_tex_timing_end(&mut info_us, &mut alloc_us, &mut grow_us, &mut placed_us, &mut pool_idx);
+        }
+    }
     drop(tex_scope);
     if alloc_hr.is_err() || heap_raw.is_null() || piece.is_null() {
         if alloc_hr.is_err() {
@@ -4221,6 +4256,7 @@ pub(crate) fn place_texture2(
             windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS(placed_desc.Flags.0 | 0x400);
     }
     let mut texture: Option<ID3D12Resource> = None;
+    let t_place = t0.map(|_| std::time::Instant::now());
     // SAFETY: `heap_raw` is non-owning (kept alive by `piece` until attached or
     // released below); wrap in `ManuallyDrop` so Rust never calls `Release()`.
     let created = unsafe {
@@ -4252,6 +4288,9 @@ pub(crate) fn place_texture2(
         unsafe { larp_d3d12ma_release_piece(piece) };
         return None;
     }
+    if let Some(tp) = t_place {
+        placed_us = tp.elapsed().as_micros() as u64;
+    }
     if let Some(t0) = t0 {
         // Avoid double-counting nested synchronous `CreateHeap` time inside `create_tex`.
         let us = (t0.elapsed().as_micros() as u64).saturating_sub(nested_heap_us);
@@ -4260,6 +4299,11 @@ pub(crate) fn place_texture2(
             tracing::warn!(
                 target: "larp_gpu::hitch",
                 ms = format_args!("{:.1}", us as f64 / 1000.0),
+                info_ms = format_args!("{:.1}", info_us as f64 / 1000.0),
+                alloc_ms = format_args!("{:.1}", alloc_us as f64 / 1000.0),
+                grow_ms = format_args!("{:.1}", grow_us as f64 / 1000.0),
+                placed_ms = format_args!("{:.1}", placed_us as f64 / 1000.0),
+                pool = pool_idx,
                 nested_heap_ms = format_args!("{:.1}", nested_heap_us as f64 / 1000.0),
                 bytes,
                 how,

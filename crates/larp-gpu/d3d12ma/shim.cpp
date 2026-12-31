@@ -271,15 +271,69 @@ static D3D12MA::Allocation* alloc_of(ID3D12Resource* texture) {
     return static_cast<D3D12MA::Allocation*>(held);
 }
 
+struct TexTimingTls {
+    UINT64 info_us;
+    UINT64 alloc_us;
+    UINT64 grow_us;
+    UINT64 placed_us;
+    INT32 pool_idx;
+    bool active;
+};
+
+static thread_local TexTimingTls g_tls_tex_timing = {};
+
+static inline UINT64 tex_qpc_now() noexcept {
+    LARGE_INTEGER v = {};
+    QueryPerformanceCounter(&v);
+    return static_cast<UINT64>(v.QuadPart);
+}
+
+static inline UINT64 tex_qpc_us(UINT64 start, UINT64 end) noexcept {
+    static const UINT64 freq = []() -> UINT64 {
+        LARGE_INTEGER f = {};
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart > 0 ? static_cast<UINT64>(f.QuadPart) : 1ULL;
+    }();
+    if (end <= start) return 0;
+    const UINT64 dt = end - start;
+    const UINT64 sec = dt / freq;
+    const UINT64 rem = dt % freq;
+    return sec * 1000000ULL + (rem * 1000000ULL) / freq;
+}
+
+extern "C" void larp_d3d12ma_tex_timing_begin() {
+    g_tls_tex_timing.info_us = 0;
+    g_tls_tex_timing.alloc_us = 0;
+    g_tls_tex_timing.grow_us = 0;
+    g_tls_tex_timing.placed_us = 0;
+    g_tls_tex_timing.pool_idx = -2;
+    g_tls_tex_timing.active = true;
+}
+
+extern "C" void larp_d3d12ma_tex_timing_end(UINT64* out_info_us, UINT64* out_alloc_us, UINT64* out_grow_us,
+                                            UINT64* out_placed_us, INT32* out_pool_idx) {
+    if (out_info_us) *out_info_us = g_tls_tex_timing.info_us;
+    if (out_alloc_us) *out_alloc_us = g_tls_tex_timing.alloc_us;
+    if (out_grow_us) *out_grow_us = g_tls_tex_timing.grow_us;
+    if (out_placed_us) *out_placed_us = g_tls_tex_timing.placed_us;
+    if (out_pool_idx) *out_pool_idx = g_tls_tex_timing.pool_idx;
+    g_tls_tex_timing.active = false;
+}
+
 static HRESULT made_at(ID3D12Device* device, D3D12MA::Allocation* allocation, const D3D12_RESOURCE_DESC* desc,
                        D3D12_RESOURCE_STATES state, ID3D12Resource** texture, UINT64* out_heap) {
     *texture = nullptr;
     if (out_heap) *out_heap = 0;
     ID3D12Heap* const heap = allocation->GetHeap();
     const int pool_idx = decode_pool_idx(allocation->GetPrivateData());
+    const UINT64 tp0 = g_tls_tex_timing.active ? tex_qpc_now() : 0;
     HRESULT hr = device->CreatePlacedResource(heap, allocation->GetOffset(), desc, state, nullptr,
                                               IID_PPV_ARGS(texture));
     if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, allocation);
+    if (g_tls_tex_timing.active) {
+        g_tls_tex_timing.placed_us += tex_qpc_us(tp0, tex_qpc_now());
+        g_tls_tex_timing.pool_idx = static_cast<INT32>(pool_idx);
+    }
     // Destroy an unattached placed resource BEFORE releasing its backing allocation.
     if (FAILED(hr) && *texture) {
         (*texture)->Release();
@@ -379,6 +433,7 @@ static HRESULT allocate_in_pool_group(Heaps* heaps, PoolGroup group, const D3D12
     D3D12MA::ALLOCATION_DESC in = {};
     in.Flags = D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE | fit;
     HRESULT hr = E_OUTOFMEMORY;
+    const UINT64 ta0 = g_tls_tex_timing.active ? tex_qpc_now() : 0;
     for (int k = 0; k < count; ++k) {
         const int idx = group.base + ((s0 + k) % count);
         D3D12MA::Pool* const pool = heaps->pools[idx];
@@ -387,6 +442,10 @@ static HRESULT allocate_in_pool_group(Heaps* heaps, PoolGroup group, const D3D12
         in.pPrivateData = encode_pool_idx(idx);
         hr = heaps->allocator->AllocateMemory(&in, info, out_alloc);
         if (SUCCEEDED(hr) && *out_alloc) {
+            if (g_tls_tex_timing.active) {
+                g_tls_tex_timing.alloc_us += tex_qpc_us(ta0, tex_qpc_now());
+                g_tls_tex_timing.pool_idx = static_cast<INT32>(idx);
+            }
             *out_pool_idx = idx;
             return S_OK;
         }
@@ -395,6 +454,7 @@ static HRESULT allocate_in_pool_group(Heaps* heaps, PoolGroup group, const D3D12
     in.CustomPool = heaps->pools[primary_idx];
     in.pPrivateData = encode_pool_idx(primary_idx);
     in.Flags = fit;
+    const UINT64 tg0 = g_tls_tex_timing.active ? tex_qpc_now() : 0;
     if (late_grow != nullptr) {
         const int may = late_grow(grow_bytes);
         hr = heaps->allocator->AllocateMemory(&in, info, out_alloc);
@@ -406,6 +466,12 @@ static HRESULT allocate_in_pool_group(Heaps* heaps, PoolGroup group, const D3D12
         if (!grow) {
             *out_how = 1;
         }
+    }
+    if (g_tls_tex_timing.active) {
+        const UINT64 now = tex_qpc_now();
+        g_tls_tex_timing.grow_us += tex_qpc_us(tg0, now);
+        g_tls_tex_timing.alloc_us += tex_qpc_us(ta0, now);
+        g_tls_tex_timing.pool_idx = static_cast<INT32>(primary_idx);
     }
     if (SUCCEEDED(hr) && *out_alloc) {
         *out_pool_idx = primary_idx;
@@ -816,7 +882,12 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         own.ExtraHeapFlags = target ? holds(target) : (holds(target) | D3D12MA_RECOMMENDED_HEAP_FLAGS);
         own.Flags = D3D12MA::ALLOCATION_FLAG_COMMITTED;
         own.pPrivateData = encode_pool_idx(-1);
+        const UINT64 ta0 = g_tls_tex_timing.active ? tex_qpc_now() : 0;
         hr = heaps->allocator->AllocateMemory(&own, info, &allocation);
+        if (g_tls_tex_timing.active) {
+            g_tls_tex_timing.alloc_us += tex_qpc_us(ta0, tex_qpc_now());
+            g_tls_tex_timing.pool_idx = -1;
+        }
         *how = 2;
     } else {
         const PoolGroup group = pick_pool_group(heaps, on_small, target, info->SizeInBytes, desc->SampleDesc.Count);
@@ -834,7 +905,12 @@ static HRESULT texture_with(Heaps* heaps, ID3D12Device* device, const D3D12_RESO
     *how = 0;
     *saved = 0;
     AllocInfoCached info_set = {};
-    if (!cached_alloc_info(heaps, device, asked, &info_set)) return E_INVALIDARG;
+    const UINT64 ti0 = g_tls_tex_timing.active ? tex_qpc_now() : 0;
+    const bool got_info = cached_alloc_info(heaps, device, asked, &info_set);
+    if (g_tls_tex_timing.active) {
+        g_tls_tex_timing.info_us += tex_qpc_us(ti0, tex_qpc_now());
+    }
+    if (!got_info) return E_INVALIDARG;
     D3D12_RESOURCE_DESC desc = *asked;
     if (info_set.has_tight) {
         desc.Alignment = 0;
@@ -896,7 +972,12 @@ static HRESULT alloc_with(
     *out_how = 0;
     *out_saved = 0;
     AllocInfoCached info_set = {};
-    if (!cached_alloc_info(heaps, device, asked, &info_set)) return E_INVALIDARG;
+    const UINT64 ti0 = g_tls_tex_timing.active ? tex_qpc_now() : 0;
+    const bool got_info = cached_alloc_info(heaps, device, asked, &info_set);
+    if (g_tls_tex_timing.active) {
+        g_tls_tex_timing.info_us += tex_qpc_us(ti0, tex_qpc_now());
+    }
+    if (!got_info) return E_INVALIDARG;
     D3D12_RESOURCE_DESC desc = *asked;
     const D3D12_RESOURCE_ALLOCATION_INFO whole = info_set.whole;
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
