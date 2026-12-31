@@ -1281,13 +1281,11 @@ fn dispatch_direct_batch(
             reason = 3;
             return;
         };
-        if p.group_base.is_some() {
-            reason = 8;
-            return;
-        }
+        let base_slot = p.group_base;
         if !p.compute
             || p.stages.len() != 1
             || p.ser.is_some()
+            || p.packed_groups.is_some()
             || p.window_visibility_barrier
             || p.post_temporal_barrier
             || p.rt_gather_primary_far
@@ -1358,19 +1356,65 @@ fn dispatch_direct_batch(
         if crate::barriers::cbv_write_barrier_epoch() != cbv_ep_before {
             state.host_compute_lost();
         }
+        let max_1d_x = crate::hostcaps::max_1d_dispatch_size().max(PART);
+        let gb_overlaps_slice = |param: u32, dword: u32, plan: &ConstPlan| -> bool {
+            let ConstPlan::ConstSlices { count: sc, slices } = *plan else {
+                return false;
+            };
+            if param != u32::from(host_param_u8) {
+                return false;
+            }
+            let sc = usize::from(sc).min(MDEI_MAX_CONSTS);
+            slices[..sc].iter().any(|s| {
+                let start = u32::from(s.dest_off);
+                let end = start.saturating_add(u32::from(s.len));
+                dword >= start && dword < end
+            })
+        };
+        if let Some((gb_param, gb_dword)) = base_slot
+            && gb_overlaps_slice(gb_param, gb_dword, &plan)
+        {
+            reason = 8;
+            return;
+        }
         if !state.bind(list, p, true) {
             reason = 10;
             return;
         }
         state.sync_cbvs(list, true);
+        let emit_dispatch = |list: &crate::host::HostList, gx: u32| {
+            // SAFETY: open command list with bound compute PSO/descriptors.
+            unsafe {
+                if let Some((gb_param, gb_dword)) = base_slot
+                    && gx > max_1d_x
+                {
+                    let mut base = 0u32;
+                    let mut rem = gx;
+                    while rem > 0 {
+                        let nx = rem.min(PART);
+                        list.list.SetComputeRoot32BitConstant(gb_param, base, gb_dword);
+                        list.list.Dispatch(nx, 1, 1);
+                        base += nx;
+                        rem -= nx;
+                    }
+                    list.list.SetComputeRoot32BitConstant(gb_param, 0, gb_dword);
+                } else {
+                    list.list.Dispatch(gx, 1, 1);
+                }
+            }
+        };
+        if let Some((gb_param, gb_dword)) = base_slot {
+            // SAFETY: open command list with bound compute root signature; initialize
+            // USER_GROUP_BASE to 0 once for the whole batch (split items restore 0).
+            unsafe {
+                list.list.SetComputeRoot32BitConstant(gb_param, 0, gb_dword);
+            }
+        }
         match plan {
             ConstPlan::PureDispatch => {
                 for it in slice {
                     let gx = if tiny_sim { 1 } else { it.groups_x };
-                    // SAFETY: open command list with bound compute PSO/descriptors.
-                    unsafe {
-                        list.list.Dispatch(gx, 1, 1);
-                    }
+                    emit_dispatch(list, gx);
                 }
             }
             ConstPlan::ConstSlices { count: sc, slices } => {
@@ -1400,10 +1444,7 @@ fn dispatch_direct_batch(
                         }
                     }
                     let gx = if tiny_sim { 1 } else { it.groups_x };
-                    // SAFETY: open command list with bound compute PSO/descriptors.
-                    unsafe {
-                        list.list.Dispatch(gx, 1, 1);
-                    }
+                    emit_dispatch(list, gx);
                 }
             }
         }
