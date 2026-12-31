@@ -118,6 +118,23 @@ pub fn whole_instructions(bytes: &[u8]) -> bool {
     covered == bytes.len()
 }
 
+/// Returns the end offset (within `displaced`) of the instruction containing `at`,
+/// falling back to `at + 4` if decoding fails. Called only on the `DetourError::Reach`
+/// error path so the hot relocation math stays unchanged.
+fn displaced_instr_end(displaced: &[u8], at: usize) -> usize {
+    let mut decoder = iced_x86::Decoder::new(64, displaced, 0);
+    let mut covered = 0usize;
+    while decoder.can_decode() {
+        let instr = decoder.decode();
+        let end = covered + instr.len();
+        if at >= covered && at < end {
+            return end;
+        }
+        covered = end;
+    }
+    at + 4
+}
+
 fn build_detour_code(
     target: usize,
     displaced: &[u8],
@@ -131,12 +148,16 @@ fn build_detour_code(
     code.extend_from_slice(&(hook as u64).to_le_bytes());
     code.extend_from_slice(displaced);
     for &at in rip_relative {
-        // The operand is where it was; the instruction is not.
+        // The operand is where it was; the instruction is not. For relocation,
+        // `(at + 4)` cancels with `-(copy + at + 4)` even when a trailing immediate
+        // follows `disp32`; only the `Err` diagnostic needs the true `ins_end`.
         let field = JUMP_LEN + at;
         let old = i32::from_le_bytes(code[field..field + 4].try_into().expect("four bytes"));
         let aimed = (target + at + 4).wrapping_add_signed(old as isize);
-        let new = i32::try_from(aimed as i64 - (copy + at + 4) as i64)
-            .map_err(|_| DetourError::Reach(aimed))?;
+        let new = i32::try_from(aimed as i64 - (copy + at + 4) as i64).map_err(|_| {
+            let ins_end = displaced_instr_end(displaced, at);
+            DetourError::Reach((target + ins_end).wrapping_add_signed(old as isize))
+        })?;
         code[field..field + 4].copy_from_slice(&new.to_le_bytes());
     }
     code.extend_from_slice(&JUMP);
@@ -465,4 +486,28 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     new[1..5].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reach_error_reports_true_instruction_end_with_trailing_imm32() {
+        // cmp qword ptr [rip + 0x1000], 0 (11 bytes: disp32 at offset 3..7, imm32 at 7..11).
+        let displaced = [0x48, 0x81, 0x3D, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let target: usize = 0x1_0000_0000;
+        let relay: usize = 0x2_0000_0000; // > i32::MAX away from target -> triggers Reach
+        let err = build_detour_code(target, &displaced, &[3], 0x3_0000_0000, relay).unwrap_err();
+        match err {
+            DetourError::Reach(aimed) => assert_eq!(aimed, target + displaced.len() + 0x1000),
+            other => panic!("expected DetourError::Reach, got {other:?}"),
+        }
+        // In-range relocation stays exact because (at + 4) cancels out.
+        let near_relay: usize = target + 0x2000;
+        let (code, _) = build_detour_code(target, &displaced, &[3], 0x3_0000_0000, near_relay).unwrap();
+        let relocated = i32::from_le_bytes(code[JUMP_LEN + 3..JUMP_LEN + 7].try_into().unwrap());
+        let expected_aim = target + displaced.len() + 0x1000;
+        assert_eq!((near_relay + JUMP_LEN + displaced.len()).wrapping_add_signed(relocated as isize), expected_aim);
+    }
 }
