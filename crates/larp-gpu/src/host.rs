@@ -33969,10 +33969,7 @@ impl Host {
                         && has_rr_eval
                         && !has_rt_boundary
                         && !has_cpu_readback,
-                    is_rr_tail_direct: !is_compute_queue
-                        && has_rr_eval
-                        && !has_rt_boundary
-                        && !has_cpu_readback,
+                    is_rr_tail_direct: !is_compute_queue && has_rr_eval,
                     is_postfx_or_ui_tail: !is_compute_queue
                         && !has_rr_eval
                         && !has_rt_boundary
@@ -34309,12 +34306,7 @@ impl Host {
                             == larp_rendergraph::overlap::SplitQueueRoute::TailGraphics
                     {
                         let keep_open_for_phase2 = queue == crate::queues::GRAPHICS
-                            && runs.iter().any(|l| l.has_rr_eval())
-                            && !runs.iter().any(|l| {
-                                l.has_rt_boundary.load(Ordering::Relaxed)
-                                    || l.has_raw_backs.load(Ordering::Relaxed)
-                                    || l.has_readback_objs.load(Ordering::Relaxed)
-                            });
+                            && runs.iter().any(|l| l.has_rr_eval());
                         if keep_open_for_phase2 {
                             // Inline DIRECT DLSS-RR stays on GRAPHICS for NGX safety,
                             // but leaves the tail open so Phase 2 pure post-FX/UI lists
