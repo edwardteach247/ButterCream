@@ -220,8 +220,21 @@ fn is_stock() -> bool {
         && upscale(base).load(SeqCst) == UPSCALE_OWN.load(SeqCst)
 }
 
-/// Writes every site, `old` to `new` of the bytes there. On an error those before it are given
-/// their bytes back; an error of the result: one of them, or the failed one, could not be.
+/// Returns true when the mapped bytes at `site` match either retail stock bytes
+/// or, for data-only sites, the already-applied raw value (for example when
+/// `hooks::reflection_resolution` zeroed `grid_low/medium/high` earlier at boot).
+fn site_already_target(site: &Site, bytes: &[u8]) -> bool {
+    matches!(site.change, Change::Data(raw) if bytes == raw)
+}
+
+fn site_matches(site: &Site, bytes: &[u8]) -> bool {
+    bytes == site.stock || site_already_target(site, bytes)
+}
+
+/// Writes every site, `old` to `new` of the bytes there. Data sites that already
+/// hold their target bytes are left untouched (including on rollback). On an error
+/// those modified before it are given their bytes back; an error of the result:
+/// one of them, or the failed one, could not be.
 ///
 /// # Safety
 /// `base` must be the mapped retail title, with nothing of it running.
@@ -230,9 +243,16 @@ unsafe fn place(
     sites: &[Site],
     write: impl Fn(usize, &Site) -> Result<(), larp_loader::DetourError>,
 ) -> Result<Result<(), (&'static str, String)>, String> {
-    for (at, site) in sites.iter().enumerate() {
-        if let Err(error) = write(base + site.rva, site) {
-            for done in &sites[..at] {
+    let mut written: Vec<&Site> = Vec::with_capacity(sites.len());
+    for site in sites {
+        let target = base + site.rva;
+        // SAFETY: the caller's mapped image, which holds the site.
+        let there = unsafe { std::slice::from_raw_parts(target as *const u8, site.stock.len()) };
+        if site_already_target(site, there) {
+            continue;
+        }
+        if let Err(error) = write(target, site) {
+            for done in written {
                 let target = base + done.rva;
                 // SAFETY: the caller's mapped image, which holds the site.
                 let there = unsafe { std::slice::from_raw_parts(target as *const u8, done.stock.len()) }.to_vec();
@@ -242,6 +262,7 @@ unsafe fn place(
             }
             return Ok(Err((site.name, error.to_string())));
         }
+        written.push(site);
     }
     Ok(Ok(()))
 }
@@ -260,29 +281,38 @@ pub unsafe fn arm_at_boot(base: usize, reconstruction: bool) -> Result<(), Strin
         larp_gpu::rrraw::decline();
     };
     if !reconstruction || !larp_gpu::rrraw::requested() {
-        println!("raw reflections off: they need DLSS with Ray Reconstruction on at the start");
+        tracing::info!("raw reflections off: they need DLSS with Ray Reconstruction on at the start");
         refuse("no_ray_reconstruction");
         return Ok(());
     }
     if !larp_gpu::dlss::live() {
-        println!("raw reflections off: the game's frame reset is not hooked, so they could not be ended while it runs");
+        tracing::warn!("raw reflections off: the game's frame reset is not hooked, so they could not be ended while it runs");
         refuse("no_frame_reset");
         return Ok(());
     }
     // SAFETY: the caller's mapped image, which holds every site.
     let found = |site: &Site| unsafe { std::slice::from_raw_parts((base + site.rva) as *const u8, site.stock.len()) };
-    if let Some(site) = SITES.iter().find(|site| found(site) != site.stock) {
-        println!("raw reflections off: {} at title+{:#x} is not the retail game's ({:02x?})", site.name, site.rva, found(site));
+    if let Some(site) = SITES.iter().find(|site| !site_matches(site, found(site))) {
+        tracing::warn!(
+            site = site.name,
+            rva = format_args!("{:#x}", site.rva),
+            found = ?found(site),
+            "raw reflections off: site bytes do not match retail game (or pre-zeroed full grid)"
+        );
         refuse("site_mismatch");
         return Ok(());
     }
     let (store, stock) = SAMPLES_STORE;
     // SAFETY: as above.
     if unsafe { std::slice::from_raw_parts((base + store) as *const u8, stock.len()) } != stock {
-        println!("raw reflections off: the filter samples at title+{store:#x} are not stored as the retail game does");
+        tracing::warn!(
+            rva = format_args!("{store:#x}"),
+            "raw reflections off: the filter samples are not stored as the retail game does"
+        );
         refuse("site_mismatch");
         return Ok(());
     }
+    let pre_zeroed = SITES.iter().filter(|site| site_already_target(site, found(site))).count();
     UPSCALE_OWN.store(upscale(base).load(Relaxed), Relaxed);
     BASE.store(base, Release);
     // SAFETY: the caller's; the bytes there were just checked, and each stub is made for its site.
@@ -293,7 +323,7 @@ pub unsafe fn arm_at_boot(base: usize, reconstruction: bool) -> Result<(), Strin
         })
     }?;
     if let Err((name, error)) = placed {
-        println!("raw reflections off: {name} not placed: {error}");
+        tracing::warn!(site = name, %error, "raw reflections off: site could not be placed");
         BASE.store(0, Release);
         refuse("patch_failed");
         return Ok(());
@@ -302,7 +332,10 @@ pub unsafe fn arm_at_boot(base: usize, reconstruction: bool) -> Result<(), Strin
     larp_gpu::rrraw::on_stand_down(TitleSwitch { turn: turn_stock, turned: is_stock });
     let report = ArmReport { sites: ArmReport::ALL_SITES, hooks: 0, title: TitleMode::Beer, reason: "ok" };
     if larp_gpu::rrraw::arm(report) {
-        println!("raw reflections on: traced at the render size, cleaned by Ray Reconstruction");
+        tracing::info!(
+            pre_zeroed_data_sites = pre_zeroed,
+            "raw reflections on: traced at the render size, cleaned by Ray Reconstruction"
+        );
     }
     Ok(())
 }
@@ -543,6 +576,50 @@ mod tests {
                 None => assert!(placed.is_ok() && now != start),
             }
         }
+    }
+
+    #[test]
+    fn pre_zeroed_data_sites_are_accepted_and_preserved_on_rollback() {
+        let mut mem = vec![0u8; 0x200];
+        let base = mem.as_mut_ptr() as usize;
+        let data_site = Site {
+            name: "grid_low",
+            rva: 0x00,
+            stock: HALF_GRID,
+            change: Change::Data(FULL_GRID),
+        };
+        let stub_site = Site {
+            name: "spatial_store",
+            rva: 0x40,
+            stock: &[0x8b, 0x8d, 0x38, 0x01, 0x00, 0x00],
+            change: Change::Stub(spatial_stub),
+        };
+        let sites = [data_site, stub_site];
+
+        // Pre-zeroed data site matches, while mismatched bytes on either site fail.
+        mem[0..HALF_GRID.len()].copy_from_slice(FULL_GRID);
+        mem[0x40..0x46].copy_from_slice(sites[1].stock);
+        assert!(site_matches(&sites[0], &mem[0..HALF_GRID.len()]));
+        assert!(site_already_target(&sites[0], &mem[0..HALF_GRID.len()]));
+        assert!(!site_matches(&sites[0], &[2; 12]));
+        assert!(!site_matches(&sites[1], &[0x90; 6]));
+
+        // If the later stub fails to place, the pre-zeroed data site MUST stay FULL_GRID (not rolled back to HALF_GRID).
+        let calls = std::cell::Cell::new(0);
+        // SAFETY: `mem` is a dedicated mutable buffer inside this test.
+        let placed = unsafe {
+            place(base, &sites, |target, site| {
+                calls.set(calls.get() + 1);
+                if site.name == "spatial_store" {
+                    return Err(larp_loader::DetourError::Protect(target));
+                }
+                larp_loader::patch(target, site.stock, FULL_GRID)
+            })
+        }
+        .unwrap();
+        assert_eq!(placed.unwrap_err().0, "spatial_store");
+        assert_eq!(calls.get(), 1, "already-zeroed data site must be skipped");
+        assert_eq!(&mem[0..HALF_GRID.len()], FULL_GRID);
     }
 
     #[test]
