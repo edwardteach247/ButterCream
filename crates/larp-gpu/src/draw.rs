@@ -9333,9 +9333,9 @@ impl State {
             let list_view = if matches!(sm66_action, Sm66TableBindAction::SkipDirect) {
                 SM66_DIRECT_TABLE_SKIPS.fetch_add(1, Ordering::Relaxed);
                 sm66_saw_direct = true;
-                if !plan.table_used.is_empty() {
+                if !plan.table_used.is_empty() || plan.tables.iter().any(|tp| !tp.indexed.is_empty()) {
                     ensure_dir_pin(&mut bctx.dir_pin);
-                    self.sampler_tables(list, &plan.table_used, compute, stage_stores);
+                    self.direct_tables(list, plan, compute, stage_stores);
                 }
                 None
             } else if plan.lists {
@@ -12737,9 +12737,9 @@ impl State {
         );
                     let list_view = if matches!(sm66_action, Sm66TableBindAction::SkipDirect) {
                         SM66_DIRECT_TABLE_SKIPS.fetch_add(1, Ordering::Relaxed);
-                        if !plan.table_used.is_empty() {
+                        if !plan.table_used.is_empty() || plan.tables.iter().any(|tp| !tp.indexed.is_empty()) {
                             ensure_dir_pin(&mut bctx.dir_pin);
-                            self.sampler_tables(list, &plan.table_used, false, writes);
+                            self.direct_tables(list, plan, false, writes);
                         }
                         None
                     } else if plan.lists {
@@ -13346,6 +13346,130 @@ impl State {
         index >= host.count()
     }
 
+    /// Pure filter for whether a table entry should run `host.mirror()` +
+    /// `readable()` during table prep (`BNT-105` H1).
+    #[inline(always)]
+    const fn should_prepare_table_entry(
+        is_sampler: bool,
+        past_host: bool,
+        include_views: bool,
+    ) -> bool {
+        !past_host && (include_views || is_sampler)
+    }
+
+    /// Derives the `ResourceType` of a dynamically indexed view record when
+    /// `TablePlan::named` does not record a static entry kind.
+    #[inline(always)]
+    fn resource_type_of_view(view: &View) -> ResourceType {
+        match view {
+            View::Constant(..) => ResourceType::Cbv,
+            View::Unordered(..) | View::Placed(true, ..) => ResourceType::Uav,
+            View::Shader(..) | View::Placed(false, ..) => ResourceType::Srv,
+            View::Sampler(..) | View::ConsoleSampler(..) => ResourceType::Sampler,
+        }
+    }
+
+    /// Mirrors a single title descriptor slot (if needed) and runs `readable()`
+    /// for barriers, UAV barriers, shadow refresh/upload, and `fed_held_list`
+    /// pinning without allocating or populating `SLOT_TABLES` (`t252`).
+    #[inline]
+    fn direct_table_handle(
+        &mut self,
+        list: &HostList,
+        handle: u64,
+        kind: ResourceType,
+        stores: bool,
+        _slot: u8,
+        _table_offset_dwords: u32,
+    ) {
+        let Some(heap) = self.heap_of(handle) else {
+            return;
+        };
+        let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
+            return;
+        };
+        if !Self::should_prepare_table_entry(heap.samplers(), index >= host.count(), true) {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::nullviews::clear();
+        if let Some(view) = host.mirror(index, handle, true) {
+            #[cfg(feature = "diagnostics")]
+            {
+                let now = crate::nullviews::last();
+                let why = if now != 0 { now } else { host.null_why(index) };
+                crate::nullviews::note(why, _slot, _table_offset_dwords, &view);
+            }
+            readable(
+                list,
+                kind,
+                &view,
+                None,
+                stores,
+                &mut self.cast_use_dirty,
+                &mut self.cast_use,
+                &mut self.fed_held_list,
+            );
+            if kind == ResourceType::Uav {
+                self.seen.textures_now(list);
+            }
+            #[cfg(feature = "diagnostics")]
+            if crate::descriptor::host::is_texture_view(&view) {
+                crate::texlevels::bind(std::ptr::from_ref(list) as usize, handle);
+            }
+        }
+    }
+
+    /// For a `SkipDirect` SM 6.6 stage bind (`BNT-105` H1): skips `SLOT_TABLES`
+    /// (`t252`) list construction while preserving `host.mirror()`, `readable()`
+    /// state transitions / UAV barriers, and `fed_held_list` pinning for ALL
+    /// referenced sampler and CBV/SRV/UAV table entries (static and root-indexed).
+    #[cold]
+    #[inline(never)]
+    fn direct_tables(
+        &mut self,
+        list: &HostList,
+        plan: &crate::pipeline::host::Plan,
+        compute: bool,
+        stores: bool,
+    ) {
+        #[cfg(feature = "diagnostics")]
+        let _whole = {
+            use crate::descriptor::host::drawstat;
+            drawstat::span(drawstat::TABLES, drawstat::TABLES_T)
+        };
+        for u in &plan.table_used {
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+                continue;
+            };
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            self.direct_table_handle(list, handle, u.kind, stores, u.slot, u.table_offset_dwords);
+        }
+        for table_plan in &plan.tables {
+            if table_plan.indexed.is_empty() {
+                continue;
+            }
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_plan.slot)) else {
+                continue;
+            };
+            for index in &table_plan.indexed {
+                let entry = self.indexed_entry(compute, index);
+                if entry >= LIST_MOST {
+                    continue;
+                }
+                if matches!(table_plan.named.get(entry as usize), Some(Some(_))) {
+                    continue;
+                }
+                let handle = table + u64::from(entry) * 32;
+                let Some(view) = crate::descriptor::view(handle) else {
+                    continue;
+                };
+                let kind = Self::resource_type_of_view(&view);
+                self.direct_table_handle(list, handle, kind, stores, table_plan.slot, entry * 8);
+            }
+        }
+    }
+
     /// For a stage that reads no table through lists: the host slots of
     /// the entries `used` names in sampler tables, made from the title's
     /// records. (The translator reads every view descriptor of a table
@@ -13364,7 +13488,8 @@ impl State {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
                 continue;
             };
-            if self.heap_of(table).is_some_and(|h| h.samplers()) && !self.past_host(u, compute) {
+            let is_sampler = self.heap_of(table).is_some_and(|h| h.samplers());
+            if Self::should_prepare_table_entry(is_sampler, self.past_host(u, compute), false) {
                 self.table_entry(list, u, compute, stores);
             }
         }
@@ -23371,5 +23496,51 @@ mod w83_bind_cpu_tests {
             assert!(!force_bounded_raw_srv(true, len), "len={len} SRV keeps short word");
             assert!(!force_bounded_raw_srv(false, len), "len={len} non-SRV keeps short word");
         }
+    }
+
+    #[test]
+    fn bnt105_h1_skip_direct_prepares_views_and_samplers() {
+        // Legacy `sampler_tables` (`include_views = false`) skips non-sampler views.
+        assert!(State::should_prepare_table_entry(true, false, false));
+        assert!(!State::should_prepare_table_entry(false, false, false));
+        assert!(!State::should_prepare_table_entry(true, true, false));
+        assert!(!State::should_prepare_table_entry(false, true, false));
+
+        // SM 6.6 `direct_tables` (`include_views = true`) MUST prepare both in-bounds
+        // sampler and CBV/SRV/UAV view entries while still skipping past-host indices.
+        assert!(State::should_prepare_table_entry(true, false, true));
+        assert!(State::should_prepare_table_entry(false, false, true));
+        assert!(!State::should_prepare_table_entry(true, true, true));
+        assert!(!State::should_prepare_table_entry(false, true, true));
+
+        // Dynamic root-indexed view classification covers every `View` variant.
+        assert_eq!(
+            State::resource_type_of_view(&View::Constant(0x1000, 256)),
+            ResourceType::Cbv
+        );
+        assert_eq!(
+            State::resource_type_of_view(&View::Shader(0x1000, None)),
+            ResourceType::Srv
+        );
+        assert_eq!(
+            State::resource_type_of_view(&View::Unordered(0x1000, 0, None)),
+            ResourceType::Uav
+        );
+        assert_eq!(
+            State::resource_type_of_view(&View::Placed(false, [0; 14], [0; 16])),
+            ResourceType::Srv
+        );
+        assert_eq!(
+            State::resource_type_of_view(&View::Placed(true, [0; 14], [0; 16])),
+            ResourceType::Uav
+        );
+        assert_eq!(
+            State::resource_type_of_view(&View::Sampler([0; 13])),
+            ResourceType::Sampler
+        );
+        assert_eq!(
+            State::resource_type_of_view(&View::ConsoleSampler([0; 27])),
+            ResourceType::Sampler
+        );
     }
 }

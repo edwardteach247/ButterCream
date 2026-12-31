@@ -4264,7 +4264,8 @@ impl HostHeap {
         } else {
             host().map(|h| &h.device)
         };
-        ind.drain_quarantine_capped_batch(landed_frame, max_reclaim, |batch| {
+        let cur_frame = crate::frame::current();
+        ind.drain_quarantine_capped_batch_at(landed_frame, cur_frame, max_reclaim, |batch| {
             // Write identical null descriptors (`copy_null_srv_batch` / `null_sampler`)
             // and clear shift/stride/null_kind unconditionally in Release and Debug before
             // dropping COM refs so no GPU wave or driver can observe a dangling descriptor.

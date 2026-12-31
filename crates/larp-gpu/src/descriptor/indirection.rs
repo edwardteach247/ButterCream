@@ -24,6 +24,61 @@ const FREE_EMPTY: u32 = u32::MAX;
 /// Number of cache-line-padded freelist shards (`virt & 15`).
 const FREELIST_SHARDS: usize = 16;
 
+/// Number of leaf mutex stripes guarding `(virt_to_phys[virt], WC data[virt])`
+/// updates so deferred Phase-1 `title_null` writes never clobber a concurrent
+/// `publish(virt, new_phys)`.
+const ENTRY_LOCK_STRIPES: usize = 64;
+
+/// GPU frame quarantine horizon per phase (`BNT-105` H2b), matching
+/// `larp-bindless`'s `SINGLE_VIEW_QUARANTINE_FRAMES` (`6`):
+/// - Phase 1 (`pending_unmap`): keeps WC `data[virt] == phys` live for 6 frames
+///   after `retire()` so no in-flight wave observes an unfenced `title_null` write.
+/// - Phase 2 (`reclaim`): keeps `phys`'s D3D12 descriptor and COM ref alive for
+///   6 frames after Phase-1 writes `title_null` so any wave that read `data[virt]`
+///   right before the unmap completes before `phys` is nulled/reused.
+pub(crate) const INDIRECTION_QUARANTINE_FRAMES: u64 = 6;
+
+struct QuarantineState {
+    pending_unmap: VecDeque<(u32, u32, u64)>,
+    reclaim: VecDeque<(u32, u64)>,
+}
+
+impl QuarantineState {
+    const fn new() -> Self {
+        Self {
+            pending_unmap: VecDeque::new(),
+            reclaim: VecDeque::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn front_frame(&self) -> u64 {
+        let unmap = self.pending_unmap.front().map_or(u64::MAX, |&(_, _, f)| f);
+        let reclaim = self.reclaim.front().map_or(u64::MAX, |&(_, f)| f);
+        unmap.min(reclaim)
+    }
+
+    #[inline]
+    fn push_unmap(&mut self, virt: u32, phys: u32, frame: u64) {
+        if self.pending_unmap.back().is_none_or(|&(_, _, last)| frame >= last) {
+            self.pending_unmap.push_back((virt, phys, frame));
+        } else {
+            let idx = self.pending_unmap.partition_point(|&(_, _, f)| f <= frame);
+            self.pending_unmap.insert(idx, (virt, phys, frame));
+        }
+    }
+
+    #[inline]
+    fn push_reclaim(&mut self, phys: u32, frame: u64) {
+        if self.reclaim.back().is_none_or(|&(_, last)| frame >= last) {
+            self.reclaim.push_back((phys, frame));
+        } else {
+            let idx = self.reclaim.partition_point(|&(_, f)| f <= frame);
+            self.reclaim.insert(idx, (phys, frame));
+        }
+    }
+}
+
 /// Parses `LARP_INDIRECTION_TABLE` env only (`0`/`off`/`false`/`no` requests
 /// disabling; default ON since Wave C `V4-C3`).
 #[inline]
@@ -254,12 +309,19 @@ pub(crate) struct IndirectionTable {
     shards: [FreelistShard; FREELIST_SHARDS],
     /// Intrusive next-free links indexed by physical slot (`0..phys_cap`).
     next_free: Box<[AtomicU32]>,
-    /// Mandatory GPU frame quarantine: `(phys, retire_frame)` cannot enter the
-    /// freelist until `host::last_landed_frame() >= retire_frame`.
-    quarantine: Mutex<VecDeque<(u32, u64)>>,
+    /// Leaf locks serializing `(virt_to_phys[virt], data[virt])` updates across
+    /// `publish`, `retire`, and deferred Phase-1 `title_null` unmaps.
+    /// Never held while acquiring `quarantine` or any external lock.
+    entry_locks: [Mutex<()>; ENTRY_LOCK_STRIPES],
+    /// Mandatory 2-phase GPU frame quarantine:
+    /// - Phase 1 (`pending_unmap`): keeps `data[virt] == phys` until
+    ///   `landed_frame >= retire_call_frame + INDIRECTION_QUARANTINE_FRAMES`.
+    /// - Phase 2 (`reclaim`): keeps `phys` live until
+    ///   `landed_frame >= unmap_call_frame + INDIRECTION_QUARANTINE_FRAMES`.
+    quarantine: Mutex<QuarantineState>,
     quarantine_len: AtomicU32,
-    /// `retire_frame` of the front quarantine entry (`u64::MAX` when empty) for
-    /// lock-free skip checks on `drain_quarantine*` and saturation retries.
+    /// Minimum `unmap_frame` / `reclaim_frame` across both quarantine queues
+    /// (`u64::MAX` when empty) for lock-free skip checks on `drain_quarantine*`.
     quarantine_front_frame: AtomicU64,
     live_phys: AtomicU32,
     overflows: AtomicU64,
@@ -267,8 +329,9 @@ pub(crate) struct IndirectionTable {
 
 // SAFETY: `ID3D12Resource` is free-threaded; `data` points to a persistently
 // mapped buffer valid for the lifetime of `IndirectionTable` where each dword
-// `data[virt]` is written atomically/volatile under `made_locks[virt & 63]`
-// and read concurrently by GPU waves; all CPU shadows are atomic or mutex-guarded.
+// `data[virt]` is written atomically/volatile under leaf lock
+// `entry_locks[virt & 63]` and read concurrently by GPU waves; all CPU shadows
+// are atomic or mutex-guarded.
 unsafe impl Send for IndirectionTable {}
 unsafe impl Sync for IndirectionTable {}
 
@@ -325,7 +388,8 @@ impl IndirectionTable {
             phys_next: AtomicU32::new(0),
             shards: [const { FreelistShard::new() }; FREELIST_SHARDS],
             next_free: (0..phys_cap as usize).map(|_| AtomicU32::new(FREE_EMPTY)).collect(),
-            quarantine: Mutex::new(VecDeque::new()),
+            entry_locks: [const { Mutex::new(()) }; ENTRY_LOCK_STRIPES],
+            quarantine: Mutex::new(QuarantineState::new()),
             quarantine_len: AtomicU32::new(0),
             quarantine_front_frame: AtomicU64::new(u64::MAX),
             live_phys: AtomicU32::new(0),
@@ -350,7 +414,8 @@ impl IndirectionTable {
             phys_next: AtomicU32::new(0),
             shards: [const { FreelistShard::new() }; FREELIST_SHARDS],
             next_free: (0..phys_cap as usize).map(|_| AtomicU32::new(FREE_EMPTY)).collect(),
-            quarantine: Mutex::new(VecDeque::new()),
+            entry_locks: [const { Mutex::new(()) }; ENTRY_LOCK_STRIPES],
+            quarantine: Mutex::new(QuarantineState::new()),
             quarantine_len: AtomicU32::new(0),
             quarantine_front_frame: AtomicU64::new(u64::MAX),
             live_phys: AtomicU32::new(0),
@@ -516,66 +581,85 @@ impl IndirectionTable {
     pub(crate) fn publish(&self, virt: u32, phys: u32) {
         debug_assert!(virt < self.virtual_count && phys < self.phys_cap);
         self.phys_to_virt[phys as usize].store(virt, Ordering::Release);
+        let _entry = self.entry_locks[(virt as usize) & (ENTRY_LOCK_STRIPES - 1)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.virt_to_phys[virt as usize].store(phys, Ordering::Release);
         // SAFETY: `virt < virtual_count`, write-combined/mapped single dword write.
         unsafe { self.data.add(virt as usize).write_volatile(phys) };
     }
 
-    /// Unmaps `virt` back to `title_null` immediately and places its physical
-    /// slot into the GPU frame quarantine until `cur_frame + 1` has landed.
+    /// Unmaps `virt` from the CPU shadow immediately and enters Phase-1 GPU
+    /// frame quarantine (`cur_frame + INDIRECTION_QUARANTINE_FRAMES`) without
+    /// overwriting WC `data[virt]` with `title_null` while in-flight GPU waves
+    /// may still read `virt` (`BNT-105` H2b).
+    ///
+    /// Once Phase-1 matures, [`Self::drain_quarantine_capped_batch_at`] writes
+    /// `title_null` under leaf lock `entry_locks[virt & 63]` (only if `virt` is
+    /// still `UNMAPPED`) and promotes `phys` into Phase-2 quarantine for another
+    /// `INDIRECTION_QUARANTINE_FRAMES` frames before nulling/reusing `phys`.
     pub(crate) fn retire(&self, virt: u32, cur_frame: u64) -> Option<u32> {
         let slot = self.virt_to_phys.get(virt as usize)?;
-        let phys = slot.swap(UNMAPPED, Ordering::AcqRel);
+        let phys = {
+            let _entry = self.entry_locks[(virt as usize) & (ENTRY_LOCK_STRIPES - 1)]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            slot.swap(UNMAPPED, Ordering::AcqRel)
+        };
         if phys == UNMAPPED {
             return None;
         }
-        // SAFETY: `virt < virtual_count`; point GPU waves at `title_null` immediately.
-        unsafe { self.data.add(virt as usize).write_volatile(self.title_null) };
         self.phys_to_virt[phys as usize].store(UNMAPPED, Ordering::Release);
-        let retire_frame = cur_frame.saturating_add(1);
+        let unmap_frame = cur_frame.saturating_add(INDIRECTION_QUARANTINE_FRAMES);
         let mut q = self.quarantine.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back((phys, retire_frame));
-        if q.len() == 1 {
-            // Publish front frame BEFORE incrementing `quarantine_len` (Release)
-            // so `has_drainable_quarantine` / `drain_quarantine_capped` never see
-            // `len > 0` with a stale `u64::MAX` front frame.
-            self.quarantine_front_frame.store(retire_frame, Ordering::Release);
-        }
+        q.push_unmap(virt, phys, unmap_frame);
+        // Publish front frame BEFORE incrementing `quarantine_len` (Release)
+        // so `has_drainable_quarantine` / `drain_quarantine_capped_batch_at`
+        // never see `len > 0` with a stale `u64::MAX` front frame.
+        self.quarantine_front_frame
+            .store(q.front_frame(), Ordering::Release);
         self.quarantine_len.fetch_add(1, Ordering::Release);
         Some(phys)
     }
 
-    /// Drains all quarantined physical slots whose `retire_frame <= landed_frame`,
-    /// invokes `on_reclaim(phys)` to retire COM refs/null descriptors/strides/shifts,
-    /// and pushes each reclaimed physical slot onto the 16-shard lock-free freelist.
+    /// Drains matured Phase-1/Phase-2 quarantine entries (test convenience).
     #[cfg(test)]
-    pub(crate) fn drain_quarantine(&self, landed_frame: u64, on_reclaim: impl FnMut(u32)) -> u32 {
-        self.drain_quarantine_capped(landed_frame, usize::MAX, on_reclaim)
-    }
-
-    /// Bounded variant of [`Self::drain_quarantine`] so on-saturation callers
-    /// (which may hold a `made_locks` stripe) never reclaim a massive post-pause
-    /// backlog in one burst.
-    #[cfg(test)]
-    pub(crate) fn drain_quarantine_capped(
+    pub(crate) fn drain_quarantine_at(
         &self,
         landed_frame: u64,
+        cur_frame: u64,
+        on_reclaim: impl FnMut(u32),
+    ) -> u32 {
+        self.drain_quarantine_capped_at(landed_frame, cur_frame, usize::MAX, on_reclaim)
+    }
+
+    /// Bounded variant of [`Self::drain_quarantine_at`] (test convenience).
+    #[cfg(test)]
+    pub(crate) fn drain_quarantine_capped_at(
+        &self,
+        landed_frame: u64,
+        cur_frame: u64,
         max_reclaim: usize,
         mut on_reclaim: impl FnMut(u32),
     ) -> u32 {
-        self.drain_quarantine_capped_batch(landed_frame, max_reclaim, |batch| {
+        self.drain_quarantine_capped_batch_at(landed_frame, cur_frame, max_reclaim, |batch| {
             for &phys in batch {
                 on_reclaim(phys);
             }
         })
     }
 
-    /// Batched variant of [`Self::drain_quarantine_capped`] allowing callers to
-    /// issue a single `ID3D12Device::CopyDescriptors` call across all reclaimed
-    /// physical slots before returning them to the lock-free freelist.
-    pub(crate) fn drain_quarantine_capped_batch(
+    /// Two-phase batched quarantine drain (`BNT-105` H2b):
+    /// 1. Promotes up to `max_reclaim` matured Phase-1 entries (`unmap_frame <= landed_frame`),
+    ///    writing `title_null` to WC `data[virt]` under `entry_locks[virt & 63]` iff
+    ///    `virt_to_phys[virt]` is still `UNMAPPED`, then enqueues `phys` for Phase-2
+    ///    until `max(cur_frame, landed_frame) + INDIRECTION_QUARANTINE_FRAMES`.
+    /// 2. Reclaims up to `max_reclaim` matured Phase-2 entries (`reclaim_frame <= landed_frame`),
+    ///    invoking `on_batch` before pushing physical slots back onto the freelist.
+    pub(crate) fn drain_quarantine_capped_batch_at(
         &self,
         landed_frame: u64,
+        cur_frame: u64,
         max_reclaim: usize,
         mut on_batch: impl FnMut(&[u32]),
     ) -> u32 {
@@ -583,33 +667,107 @@ impl IndirectionTable {
             return 0;
         }
         thread_local! {
+            static UNMAP_SCRATCH: std::cell::RefCell<Vec<(u32, u32)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
             static READY_SCRATCH: std::cell::RefCell<Vec<u32>> =
                 const { std::cell::RefCell::new(Vec::new()) };
         }
+        let mut to_unmap = UNMAP_SCRATCH.with(|c| {
+            c.try_borrow_mut()
+                .map(|mut v| std::mem::take(&mut *v))
+                .unwrap_or_default()
+        });
         let mut ready = READY_SCRATCH.with(|c| {
             c.try_borrow_mut()
                 .map(|mut v| std::mem::take(&mut *v))
                 .unwrap_or_default()
         });
+        to_unmap.clear();
         ready.clear();
+
+        let reclaim_frame = cur_frame
+            .max(landed_frame)
+            .saturating_add(INDIRECTION_QUARANTINE_FRAMES);
         {
             let mut q = self.quarantine.lock().unwrap_or_else(|e| e.into_inner());
-            while ready.len() < max_reclaim
-                && let Some(&(_, retire)) = q.front()
+            while to_unmap.len() < max_reclaim
+                && let Some(&(_, _, unmap_frame)) = q.pending_unmap.front()
             {
-                if landed_frame < retire {
+                if landed_frame < unmap_frame {
                     break;
                 }
-                if let Some((phys, _)) = q.pop_front() {
+                if let Some((virt, phys, _)) = q.pending_unmap.pop_front() {
+                    to_unmap.push((virt, phys));
+                }
+            }
+            if to_unmap.is_empty() {
+                while ready.len() < max_reclaim
+                    && let Some(&(_, due)) = q.reclaim.front()
+                {
+                    if landed_frame < due {
+                        break;
+                    }
+                    if let Some((phys, _)) = q.reclaim.pop_front() {
+                        ready.push(phys);
+                    }
+                }
+                self.quarantine_front_frame
+                    .store(q.front_frame(), Ordering::Release);
+                if !ready.is_empty() {
+                    self.quarantine_len
+                        .fetch_sub(ready.len() as u32, Ordering::Release);
+                }
+            }
+        }
+
+        if !to_unmap.is_empty() {
+            // Phase 1 -> Phase 2: write `title_null` to WC memory strictly outside
+            // `self.quarantine` under leaf lock `entry_locks[virt & 63]` so concurrent
+            // `publish(virt, new_phys)` is never clobbered.
+            for &(virt, _) in &to_unmap {
+                let _entry = self.entry_locks[(virt as usize) & (ENTRY_LOCK_STRIPES - 1)]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if self.virt_to_phys[virt as usize].load(Ordering::Acquire) == UNMAPPED {
+                    // SAFETY: `virt < virtual_count`; Phase-1 fence has landed and
+                    // `virt` remains unmapped under `entry_locks`.
+                    unsafe { self.data.add(virt as usize).write_volatile(self.title_null) };
+                }
+            }
+            let mut q = self.quarantine.lock().unwrap_or_else(|e| e.into_inner());
+            for &(_, phys) in &to_unmap {
+                q.push_reclaim(phys, reclaim_frame);
+            }
+            while ready.len() < max_reclaim
+                && let Some(&(_, due)) = q.reclaim.front()
+            {
+                if landed_frame < due {
+                    break;
+                }
+                if let Some((phys, _)) = q.reclaim.pop_front() {
                     ready.push(phys);
                 }
             }
             self.quarantine_front_frame
-                .store(q.front().map_or(u64::MAX, |&(_, retire)| retire), Ordering::Release);
+                .store(q.front_frame(), Ordering::Release);
             if !ready.is_empty() {
-                self.quarantine_len.fetch_sub(ready.len() as u32, Ordering::Release);
+                self.quarantine_len
+                    .fetch_sub(ready.len() as u32, Ordering::Release);
             }
         }
+
+        to_unmap.clear();
+        if to_unmap.capacity() > 16_384 {
+            to_unmap.shrink_to(2048);
+        }
+        let _ = UNMAP_SCRATCH.try_with(|c| {
+            if let Ok(mut slot) = c.try_borrow_mut()
+                && slot.capacity() < to_unmap.capacity()
+            {
+                *slot = to_unmap;
+            }
+        });
+
         let count = ready.len() as u32;
         if !ready.is_empty() {
             on_batch(&ready);
@@ -1147,26 +1305,65 @@ mod tests {
         tbl.publish(200, p1);
         assert_eq!(tbl.alloc_phys(201), None);
 
-        // Retire virtual slot 10 at frame 5 -> immediately points at `title_null`,
-        // but physical slot `p0` is quarantined until frame 6 lands!
+        // Retire virtual slot 10 at frame 5 -> CPU shadow unmaps immediately,
+        // while WC `data[10]` MUST keep `p0` until Phase-1 (`5 + 6 = 11`) lands!
         assert_eq!(tbl.retire(10, 5), Some(p0));
-        assert_eq!(tbl.read_gpu_entry(10), 770_622);
+        assert_eq!(tbl.read_gpu_entry(10), p0);
         assert_eq!(tbl.lookup(10), None);
         assert_eq!(tbl.reverse(p0), None);
 
         let mut reclaimed = Vec::new();
-        assert_eq!(tbl.drain_quarantine(5, |p| reclaimed.push(p)), 0);
+        assert_eq!(tbl.drain_quarantine_at(10, 11, |p| reclaimed.push(p)), 0);
+        assert_eq!(tbl.read_gpu_entry(10), p0);
         assert!(reclaimed.is_empty());
         assert_eq!(tbl.alloc_phys(201), None);
 
-        // Once frame 6 lands, `p0` is reclaimed and reused for virtual slot 201!
-        assert_eq!(tbl.drain_quarantine(6, |p| reclaimed.push(p)), 1);
+        // Once frame 11 lands (cur_frame = 12), Phase-1 writes `title_null` to
+        // WC `data[10]` and promotes `p0` into Phase-2 until frame `12 + 6 = 18`.
+        assert_eq!(tbl.drain_quarantine_at(11, 12, |p| reclaimed.push(p)), 0);
+        assert_eq!(tbl.read_gpu_entry(10), 770_622);
+        assert!(reclaimed.is_empty());
+        assert_eq!(tbl.alloc_phys(201), None);
+        assert_eq!(tbl.drain_quarantine_at(17, 17, |p| reclaimed.push(p)), 0);
+        assert!(reclaimed.is_empty());
+        assert_eq!(tbl.alloc_phys(201), None);
+
+        // Once Phase-2 frame 18 lands, `p0` is reclaimed and reused for virtual slot 201!
+        assert_eq!(tbl.drain_quarantine_at(18, 18, |p| reclaimed.push(p)), 1);
         assert_eq!(reclaimed, vec![p0]);
         let (reused, fresh) = tbl.alloc_phys(201).unwrap();
         assert!(fresh);
         assert_eq!(reused, p0);
         tbl.publish(201, reused);
         assert_eq!(tbl.read_gpu_entry(201), p0);
+    }
+
+    #[test]
+    fn indirection_republish_before_unmap_does_not_clobber_new_entry() {
+        let tbl = IndirectionTable::new_mock(256, 4, 770_622);
+        let (p0, _) = tbl.alloc_phys(10).unwrap();
+        tbl.publish(10, p0);
+        assert_eq!(tbl.retire(10, 5), Some(p0));
+
+        // Republish virtual slot 10 to a fresh physical slot before Phase-1 matures.
+        let (p1, fresh) = tbl.alloc_phys(10).unwrap();
+        assert!(fresh);
+        assert_ne!(p1, p0);
+        tbl.publish(10, p1);
+        assert_eq!(tbl.read_gpu_entry(10), p1);
+
+        // When Phase-1 matures for `p0`, it MUST NOT overwrite `data[10]` with `title_null`.
+        let mut reclaimed = Vec::new();
+        assert_eq!(tbl.drain_quarantine_at(11, 12, |p| reclaimed.push(p)), 0);
+        assert_eq!(tbl.lookup(10), Some(p1));
+        assert_eq!(tbl.read_gpu_entry(10), p1);
+        assert!(reclaimed.is_empty());
+
+        // Phase-2 reclaims only `p0`, leaving `p1` live.
+        assert_eq!(tbl.drain_quarantine_at(18, 18, |p| reclaimed.push(p)), 1);
+        assert_eq!(reclaimed, vec![p0]);
+        assert_eq!(tbl.lookup(10), Some(p1));
+        assert_eq!(tbl.read_gpu_entry(10), p1);
     }
 
     #[test]
@@ -1181,12 +1378,26 @@ mod tests {
             assert_eq!(tbl.retire(v, 10 + u64::from(v)), Some(p));
         }
         let mut batches = Vec::new();
-        // Frame 12 lands retirees from frames 10 and 11 (retire_frame 11 and 12).
-        let n1 = tbl.drain_quarantine_capped_batch(12, 1, |b| batches.push(b.to_vec()));
+        // Frame 17 lands Phase-1 for slots 0 & 1 (unmap_frame 16 and 17); cap=1 promotes only slot 0.
+        let n0 = tbl.drain_quarantine_capped_batch_at(17, 18, 1, |b| batches.push(b.to_vec()));
+        assert_eq!(n0, 0);
+        assert_eq!(tbl.read_gpu_entry(0), 999);
+        assert_eq!(tbl.read_gpu_entry(1), slots[1]);
+        assert!(tbl.has_drainable_quarantine(17));
+        // Promoting the rest at frame 19 unmaps slots 1..=3 into Phase-2 (due frame 26).
+        let n0b = tbl.drain_quarantine_capped_batch_at(19, 20, 8, |b| batches.push(b.to_vec()));
+        assert_eq!(n0b, 0);
+        assert_eq!(tbl.read_gpu_entry(1), 999);
+        assert_eq!(tbl.read_gpu_entry(2), 999);
+        assert_eq!(tbl.read_gpu_entry(3), 999);
+        assert!(batches.is_empty());
+        assert!(!tbl.has_drainable_quarantine(23));
+        // Frame 24 lands slot 0 (reclaim_frame 18+6=24), then frame 26 lands slots 1..=3.
+        let n1 = tbl.drain_quarantine_capped_batch_at(24, 24, 1, |b| batches.push(b.to_vec()));
         assert_eq!(n1, 1);
         assert_eq!(batches, vec![vec![slots[0]]]);
-        assert!(tbl.has_drainable_quarantine(12));
-        let n2 = tbl.drain_quarantine_capped_batch(14, 8, |b| batches.push(b.to_vec()));
+        assert!(!tbl.has_drainable_quarantine(25));
+        let n2 = tbl.drain_quarantine_capped_batch_at(26, 26, 8, |b| batches.push(b.to_vec()));
         assert_eq!(n2, 3);
         assert_eq!(batches[1], vec![slots[1], slots[2], slots[3]]);
         assert_eq!(tbl.quarantine_len(), 0);
@@ -1255,27 +1466,38 @@ mod tests {
         for v in 0..32u32 {
             assert!(tbl.retire(v, 10).is_some());
         }
-        assert!(!tbl.has_drainable_quarantine(10));
-        assert_eq!(tbl.drain_quarantine_capped(10, 8, |_| {}), 0);
+        assert!(!tbl.has_drainable_quarantine(15));
+        assert_eq!(tbl.drain_quarantine_capped_at(15, 16, 8, |_| {}), 0);
         assert_eq!(tbl.try_alloc_phys(100, false), None);
 
-        // Once landed_frame reaches 11, capped drains reclaim all 32 slots cleanly.
-        assert!(tbl.has_drainable_quarantine(11));
+        // Phase-1 matures at frame `10 + 6 = 16`, unmapping WC entries in capped batches.
+        assert!(tbl.has_drainable_quarantine(16));
         assert_eq!(tbl.free_phys_slots(), 0);
         assert_eq!(tbl.quarantine_len(), 32);
+        for _step in 0..4 {
+            assert_eq!(tbl.drain_quarantine_capped_at(16, 17, 8, |_| {}), 0);
+        }
+        for v in 0..32u32 {
+            assert_eq!(tbl.read_gpu_entry(v), 770_622);
+        }
+        assert!(!tbl.has_drainable_quarantine(22));
+        assert_eq!(tbl.quarantine_len(), 32);
+
+        // Phase-2 matures at frame `17 + 6 = 23`; capped drains reclaim all 32 slots cleanly.
+        assert!(tbl.has_drainable_quarantine(23));
         let mut reclaimed = HashSet::new();
         for step in 0..4 {
-            let n = tbl.drain_quarantine_capped(11, 8, |p| {
+            let n = tbl.drain_quarantine_capped_at(23, 23, 8, |p| {
                 assert!(reclaimed.insert(p), "double-reclaimed physical slot {p}");
             });
             assert_eq!(n, 8);
             let done = (step + 1) * 8;
             assert_eq!(tbl.free_phys_slots(), done);
             assert_eq!(tbl.quarantine_len(), 32 - done);
-            assert_eq!(tbl.has_drainable_quarantine(11), done < 32);
+            assert_eq!(tbl.has_drainable_quarantine(23), done < 32);
         }
         assert_eq!(reclaimed.len(), 32);
-        assert!(!tbl.has_drainable_quarantine(11));
+        assert!(!tbl.has_drainable_quarantine(23));
         assert_eq!(tbl.quarantine_len.load(Ordering::Acquire), 0);
         assert_eq!(tbl.quarantine_front_frame.load(Ordering::Acquire), u64::MAX);
         assert_eq!(tbl.live_phys(), 0);
@@ -1313,14 +1535,15 @@ mod tests {
                         assert_eq!(t.lookup(virt), Some(phys));
                         assert_eq!(t.retire(virt, u64::from(round)), Some(phys));
                     }
-                    t.drain_quarantine(u64::from(round) + 1, |_| {});
+                    t.drain_quarantine_at(u64::from(round) + 1, u64::from(round) + 1, |_| {});
                 }
             }));
         }
         for h in handles {
             h.join().unwrap();
         }
-        tbl.drain_quarantine(u64::MAX, |_| {});
+        tbl.drain_quarantine_at(u64::MAX, u64::MAX, |_| {});
+        tbl.drain_quarantine_at(u64::MAX, u64::MAX, |_| {});
         assert_eq!(tbl.live_phys(), 0);
 
         // Verify all 512 physical slots can be freshly allocated with zero duplicates.
