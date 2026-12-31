@@ -1628,7 +1628,12 @@ pub(crate) fn mark_page_cpu_read(at: usize, len: usize) {
     let first_p = first_off / PAGE;
     let last_p = (clamped_end - 1 - bg.base) / PAGE;
     for p64 in first_p..=last_p.min(bg.pages.saturating_sub(1)) {
-        bg.cpu_locked[p64 >> 6].fetch_or(1u64 << (p64 & 63), Ordering::Release);
+        let bit = 1u64 << (p64 & 63);
+        let word = &bg.cpu_locked[p64 >> 6];
+        // Test-and-set: avoid cross-core LOCK OR / MESI RFO storms when already locked (`NS3-4.2`).
+        if (word.load(Ordering::Relaxed) & bit) == 0 {
+            word.fetch_or(bit, Ordering::Release);
+        }
     }
 }
 
