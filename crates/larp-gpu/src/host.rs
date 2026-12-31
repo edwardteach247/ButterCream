@@ -16498,6 +16498,9 @@ struct Sent {
     /// write (at most `fence`: a list that ends at a write a queue may wait
     /// for ends a group of the submission's lists, [`Host::submit`]).
     writes: Vec<(usize, crate::queue::Written, usize, u64)>,
+    /// Non-zero when this flight's lists executed on `presentq::TailQueue` and
+    /// its CPU-side `writes` must wait for `completed_tail_copy >= tail_done`.
+    tail_done: u64,
     /// What its lists touch, for the other host queue's work sent while
     /// it may run (either eager or lazily materialized on demand via `FlightTouch::Later`).
     touch: Option<FlightTouch>,
@@ -17827,6 +17830,7 @@ enum SideEvent {
     Write {
         queue: usize,
         fence: u64,
+        tail_done: u64,
         at: usize,
         what: crate::queue::Written,
         bytes: usize,
@@ -21085,15 +21089,30 @@ fn relay_worker() {
             if SIDE_EVENTS_NONEMPTY.load(Ordering::Acquire) {
                 let mut line = line();
                 let mut remaining = std::collections::VecDeque::new();
+                let mut completed_tail: Option<u64> = None;
                 while let Some(ev) = line.side_events.pop_front() {
                     match ev {
-                        SideEvent::Write { queue, fence, at, what, bytes } => {
-                            if fence <= completed[queue] {
+                        SideEvent::Write { queue, fence, tail_done, at, what, bytes } => {
+                            let done = if tail_done != 0 {
+                                let ct = *completed_tail
+                                    .get_or_insert_with(|| presentq::completed_tail_copy(host));
+                                tail_done <= ct
+                            } else {
+                                fence <= completed[queue]
+                            };
+                            if done {
                                 line.in_hand.push((at, what, bytes));
                                 line.pop_pending_write(at, bytes);
                                 ready_writes.push((at, what, bytes));
                             } else {
-                                remaining.push_back(SideEvent::Write { queue, fence, at, what, bytes });
+                                remaining.push_back(SideEvent::Write {
+                                    queue,
+                                    fence,
+                                    tail_done,
+                                    at,
+                                    what,
+                                    bytes,
+                                });
                             }
                         }
                         SideEvent::Signal { after_number, queue, fence, value, queued_ms } => {
@@ -31489,11 +31508,17 @@ impl Host {
                 line.side_events.push_back(SideEvent::Write {
                     queue: flight_q,
                     fence: flight_f,
+                    tail_done: sent.tail_done,
                     at,
                     what,
                     bytes,
                 });
-                line.push_pending_write(Some((flight_q, flight_f, mark)), at, what, bytes);
+                line.push_pending_write(
+                    (sent.tail_done == 0).then_some((flight_q, flight_f, mark)),
+                    at,
+                    what,
+                    bytes,
+                );
             }
             line.sync_late_met_active();
             drop(line);
@@ -33784,7 +33809,7 @@ impl Host {
             };
             let to = presentq::tail_overlap();
             let mut ov_split_plan = larp_rendergraph::overlap::SplitSubmitPlan::default();
-            let mut ov_tail_submitted = false;
+            let mut ov_tail_submitted_val = 0u64;
             let ov_eligible = to.is_eligible();
             if ov_eligible {
                 let mut ov_touch = larp_rendergraph::overlap::Touch::default();
@@ -34091,7 +34116,6 @@ impl Host {
                     && !runs.iter().any(|l| {
                         l.has_rr_eval()
                             || l.has_rt_boundary.load(Ordering::Relaxed)
-                            || l.has_writes.load(Ordering::Relaxed)
                             || l.has_gpu_write.load(Ordering::Relaxed)
                             || l.has_raw_backs.load(Ordering::Relaxed)
                             || l.has_readback_objs.load(Ordering::Relaxed)
@@ -34134,8 +34158,6 @@ impl Host {
                         Some("rr_eval")
                     } else if runs.iter().any(|l| l.has_rt_boundary.load(Ordering::Relaxed)) {
                         Some("rt_boundary")
-                    } else if runs.iter().any(|l| l.has_writes.load(Ordering::Relaxed)) {
-                        Some("writes")
                     } else if runs.iter().any(|l| l.has_gpu_write.load(Ordering::Relaxed)) {
                         Some("gpu_write")
                     } else if runs.iter().any(|l| l.has_raw_backs.load(Ordering::Relaxed)) {
@@ -34240,7 +34262,7 @@ impl Host {
                                 presentq::TailFenceDomain::PresentCopyDone,
                                 tail_val,
                             );
-                            ov_tail_submitted = true;
+                            ov_tail_submitted_val = tail_val;
                             crate::queues::sent(queue, true);
                             let last = self.signal_with(&mut submitted, queue, true)?;
                             Ok((Vec::new(), last))
@@ -34303,7 +34325,7 @@ impl Host {
             {
                 to.record_rr_compute_fence(fence);
                 to.record_tail_submitted(presentq::TailFenceDomain::ComputeFence, fence);
-            } else if !ov_tail_submitted && ov_eligible && !to.has_active_end() {
+            } else if ov_tail_submitted_val == 0 && ov_eligible && !to.has_active_end() {
                 let _ = ov_split_plan.active_twin_bindings.len();
             }
             {
@@ -34470,6 +34492,7 @@ impl Host {
                 closed,
                 backs,
                 writes,
+                tail_done: ov_tail_submitted_val,
                 touch,
                 layers: crate::cardzones::layers_sent(runs.len(), queue),
                 sent_at: crate::cardzones::sent_at(),
