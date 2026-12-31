@@ -71,15 +71,25 @@ const TIER_HIGH_CAP_16G: u64 = 256 << 20;
 const TIER_HIGH_CAP_12G: u64 = 64 << 20;
 const TIER_MID_CAP_12G: u64 = 48 << 20;
 const TIER_TIGHT_CAP_12G: u64 = 32 << 20;
+/// Bounded tiny-texture floor (`BNT-181`): keeps `<= 64 KiB` (`pool=3` `SMALL_TINY_BASE`)
+/// textures recycled in `<= 4–8 MiB` (`< 0.2%` of VRAM) even on `<= 8 GiB` GPUs and
+/// near/over budget, bypassing fixed ~12–16 ms `CreatePlacedResource` WDDM lock spikes.
+/// Explicit `evict_for_budget` / OOM emergency reclaim still drains all shards to `0 MiB`.
+const TINY_FLOOR_MAX_ITEM: u64 = 64 << 10;
+const TINY_FLOOR_CAP: u64 = 4 << 20;
+const LOW_VRAM_SMALL_CAP: u64 = 8 << 20;
+const LOW_VRAM_5G_TARGET: u64 = 5 << 30;
 
-/// Auto-enable full `recycle` (`1`) on >= 16 GiB GPUs (VRAM target >= 13.5 GiB)
-/// and bounded/dynamic `recycle` (`3`) on 10–13.5 GiB GPUs; stay OFF (`0`) on <= 8 GiB GPUs.
+/// Auto-enable full `recycle` (`1`) on >= 16 GiB GPUs (VRAM target >= 13.5 GiB),
+/// bounded/dynamic `recycle` (`3`) on 10–13.5 GiB GPUs, and tiny `<= 64 KiB`
+/// `recycle` (`4`) on <= 8 GiB GPUs (4–8 MiB cap, `DeferredPark` enabled).
 fn default_mode_for_target(target: Option<u64>) -> u8 {
     const MID_VRAM_SMALL_RECYCLE: u64 = 9 << 30;
     match target {
         Some(t) if t >= HIGH_VRAM_TARGET => 1,
         Some(t) if t >= MID_VRAM_SMALL_RECYCLE => 3,
-        _ => 0,
+        Some(_) => 4,
+        None => 0,
     }
 }
 
@@ -139,6 +149,14 @@ fn mode() -> u8 {
                     "LARP_TEX_MAKE=auto(small-4k): bounded small-texture recycler active"
                 );
             }
+        } else if m == 4 {
+            tracing::info!(
+                cap_mb = LOW_VRAM_SMALL_CAP >> 20,
+                floor_mb = TINY_FLOOR_CAP >> 20,
+                max_kb = TINY_FLOOR_MAX_ITEM >> 10,
+                sharded,
+                "LARP_TEX_MAKE=auto(tiny-64k): bounded <=64KiB sharded texture recycler active for <=8GiB GPU"
+            );
         }
         m
     })
@@ -204,7 +222,23 @@ fn dynamic_limits_for(
     if m == 0 {
         return (0, 0);
     }
+    if m == 4 {
+        let base_cap = if over_target
+            || used_pct.is_some_and(|pct| pct >= 95)
+            || target.is_some_and(|t| t < LOW_VRAM_5G_TARGET)
+        {
+            TINY_FLOOR_CAP
+        } else {
+            LOW_VRAM_SMALL_CAP
+        };
+        let cap = cap_override.map_or(base_cap, |c| c.min(base_cap));
+        return (cap, TINY_FLOOR_MAX_ITEM.min(cap));
+    }
     if over_target || used_pct.is_some_and(|pct| pct >= 95) {
+        if m == 3 {
+            let cap = cap_override.map_or(TINY_FLOOR_CAP, |c| c.min(TINY_FLOOR_CAP));
+            return (cap, TINY_FLOOR_MAX_ITEM.min(cap));
+        }
         return (0, 0);
     }
     if target.is_some_and(|t| t >= HIGH_VRAM_TARGET) {
@@ -230,11 +264,16 @@ fn current_limits() -> (u64, u64) {
         return (0, 0);
     }
     if !sharded_enabled() {
-        return if m == 3 {
-            (recycle_cap_override().unwrap_or(SMALL_ONLY_CAP_BYTES), SMALL_ONLY_MAX_BYTES)
-        } else {
-            let c = recycle_cap();
-            (c, c)
+        return match m {
+            3 => (recycle_cap_override().unwrap_or(SMALL_ONLY_CAP_BYTES), SMALL_ONLY_MAX_BYTES),
+            4 => {
+                let cap = recycle_cap_override().map_or(TINY_FLOOR_CAP, |c| c.min(TINY_FLOOR_CAP));
+                (cap, TINY_FLOOR_MAX_ITEM.min(cap))
+            }
+            _ => {
+                let c = recycle_cap();
+                (c, c)
+            }
         };
     }
     let figs = crate::cardmem::cached_figures();
@@ -935,10 +974,23 @@ mod tests {
         assert_eq!(dynamic_limits_for(3, t12, Some(85), false, false, None), (32 << 20, 128 << 10));
         assert_eq!(dynamic_limits_for(3, t12, Some(94), false, false, None), (32 << 20, 128 << 10));
         assert_eq!(dynamic_limits_for(3, t12, Some(50), false, true, None), (32 << 20, 128 << 10));
-        // >= 95% OR over_target: strictly (0, 0) -> 0 MiB parked!
-        assert_eq!(dynamic_limits_for(3, t12, Some(95), false, false, None), (0, 0));
-        assert_eq!(dynamic_limits_for(3, t12, Some(100), false, false, None), (0, 0));
-        assert_eq!(dynamic_limits_for(3, t12, Some(90), true, false, None), (0, 0));
+        // >= 95% OR over_target on 12 GiB: retains tiny 4 MiB / 64 KiB floor (BNT-181);
+        // explicit cap_override=0 or OOM evict_for_budget still drains to 0.
+        assert_eq!(dynamic_limits_for(3, t12, Some(95), false, false, None), (TINY_FLOOR_CAP, TINY_FLOOR_MAX_ITEM));
+        assert_eq!(dynamic_limits_for(3, t12, Some(100), false, false, None), (TINY_FLOOR_CAP, TINY_FLOOR_MAX_ITEM));
+        assert_eq!(dynamic_limits_for(3, t12, Some(90), true, false, None), (TINY_FLOOR_CAP, TINY_FLOOR_MAX_ITEM));
+        assert_eq!(dynamic_limits_for(3, t12, Some(95), false, false, Some(0)), (0, 0));
+
+        // <= 8 GiB GPU (mode 4): strictly <= 64 KiB, 8 MiB on 5..9 GiB under budget,
+        // 4 MiB on < 5 GiB or >= 95% / over_target.
+        let t4 = Some(3_344u64 << 20);
+        let t6 = Some(5_186u64 << 20);
+        assert_eq!(dynamic_limits_for(4, t6, Some(70), false, false, None), (LOW_VRAM_SMALL_CAP, TINY_FLOOR_MAX_ITEM));
+        assert_eq!(dynamic_limits_for(4, t6, Some(95), false, false, None), (TINY_FLOOR_CAP, TINY_FLOOR_MAX_ITEM));
+        assert_eq!(dynamic_limits_for(4, t6, Some(80), true, false, None), (TINY_FLOOR_CAP, TINY_FLOOR_MAX_ITEM));
+        assert_eq!(dynamic_limits_for(4, t4, Some(50), false, false, None), (TINY_FLOOR_CAP, TINY_FLOOR_MAX_ITEM));
+        assert_eq!(dynamic_limits_for(4, t4, Some(99), true, true, None), (TINY_FLOOR_CAP, TINY_FLOOR_MAX_ITEM));
+        assert_eq!(dynamic_limits_for(4, t6, Some(70), false, false, Some(0)), (0, 0));
     }
 
     #[test]
@@ -962,6 +1014,7 @@ mod tests {
         assert_eq!(resolve_mode(None, None), (0, false, false));
         assert_eq!(resolve_mode(Some(""), None), (0, false, false));
         assert_eq!(resolve_mode(None, Some(11 << 30)), (3, true, false));
+        assert_eq!(resolve_mode(None, Some(6 << 30)), (4, true, false));
         assert_eq!(resolve_mode(None, Some(16 << 30)), (1, true, false));
         assert_eq!(resolve_mode(Some("recycle"), None), (1, true, false));
         assert_eq!(resolve_mode(Some("off"), None), (0, true, false));
