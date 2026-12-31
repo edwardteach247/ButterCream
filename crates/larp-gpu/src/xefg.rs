@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
     D3D12_RESOURCE_STATES, D3D12_VIEWPORT, ID3D12CommandQueue, ID3D12Device,
     ID3D12GraphicsCommandList, ID3D12Resource,
@@ -1326,7 +1326,7 @@ static DRAWN_BARE: Mutex<Option<([u32; 2], i32, ID3D12Resource)>> = Mutex::new(N
 /// exposure, and output scaling) into a cached target resting in
 /// [`crate::dlssfg::XEFG_INPUT_STATE`] (`WL-A18`, `65-sixmoon c8bef5a`,
 /// `GPL-3.0-or-later`, Enhanced Barriers). `ours`: `source` is `hudless`'s copy
-/// resting in `COPY_DEST`; otherwise the title's picture already in `PIXEL_SHADER_RESOURCE`.
+/// resting in `crate::hudless::REST_STATE` (`COMMON`); otherwise the title's picture already in `PIXEL_SHADER_RESOURCE`.
 /// Returns `None` when letterbox/pillarbox bars exist beside the picture.
 #[allow(dead_code)]
 pub(crate) fn draw_bare(
@@ -1369,7 +1369,7 @@ pub(crate) fn draw_bare(
             list,
             &[
                 (&target, rest, D3D12_RESOURCE_STATE_RENDER_TARGET),
-                (source, D3D12_RESOURCE_STATE_COPY_DEST, read),
+                (source, crate::hudless::REST_STATE, read),
             ],
         );
     } else {
@@ -1394,7 +1394,7 @@ pub(crate) fn draw_bare(
             list,
             &[
                 (&target, D3D12_RESOURCE_STATE_RENDER_TARGET, rest),
-                (source, read, D3D12_RESOURCE_STATE_COPY_DEST),
+                (source, read, crate::hudless::REST_STATE),
             ],
         );
     } else {

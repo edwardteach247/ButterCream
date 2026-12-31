@@ -44960,12 +44960,12 @@ impl Host {
                     let d = h.GetDesc();
                     crate::barriers::record_state_transitions(
                         list,
-                        &[(h, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)],
+                        &[(h, crate::hudless::REST_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE)],
                     );
                     let taken = crate::screenshot::record(self, list, h, d.Format, req);
                     crate::barriers::record_state_transitions(
                         list,
-                        &[(h, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)],
+                        &[(h, D3D12_RESOURCE_STATE_COPY_SOURCE, crate::hudless::REST_STATE)],
                     );
                     if taken.is_some() {
                         copy.hold(Box::new(h.clone()));
@@ -45018,7 +45018,7 @@ impl Host {
                             &[
                                 (
                                     h,
-                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                    crate::hudless::REST_STATE,
                                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                                 ),
                                 (
@@ -45045,7 +45045,7 @@ impl Host {
                                 (
                                     h,
                                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                    crate::hudless::REST_STATE,
                                 ),
                                 (
                                     &matched,
@@ -45067,7 +45067,7 @@ impl Host {
                     } else {
                         Some(crate::slfg::HudlessTag {
                             texture: h,
-                            state: D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+                            state: crate::hudless::REST_STATE.0 as u32,
                             extent: [d.Width as u32, d.Height],
                         })
                     }
@@ -45102,7 +45102,7 @@ impl Host {
                         crate::barriers::record_state_transitions(
                             list,
                             &[
-                                (h, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                                (h, crate::hudless::REST_STATE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
                                 (&matched, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
                             ],
                         );
@@ -45120,7 +45120,7 @@ impl Host {
                         crate::barriers::record_state_transitions(
                             list,
                             &[
-                                (h, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                                (h, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, crate::hudless::REST_STATE),
                                 (&matched, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
                             ],
                         );
@@ -45131,7 +45131,7 @@ impl Host {
                     if let Some(m) = xefg_hudless_matched.as_ref() {
                         (m, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
                     } else {
-                        (h, D3D12_RESOURCE_STATE_COPY_DEST)
+                        (h, crate::hudless::REST_STATE)
                     }
                 } else {
                     (&back, state)

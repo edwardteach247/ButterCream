@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON,
     ID3D12Resource,
 };
 use windows::core::Interface;
@@ -333,6 +333,11 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     }
 }
 
+/// Resting D3D12 state of `hudless` ring textures (`COMMON` so legacy `CopyResource`
+/// implicit promotion/decay and Enhanced Barriers interop cleanly with zero `id=1350`).
+pub(crate) const REST_STATE: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES =
+    D3D12_RESOURCE_STATE_COMMON;
+
 /// One of the four textures the colour without the interface is copied to
 /// (the first of them, from `id` on, that no pending or submitted copy
 /// still names), made like `target` in the swap chain's format; `None` if
@@ -379,7 +384,11 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
         let textures = (0..want_slots)
-            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
+            .map(|i| {
+                let t = crate::dlssfg::texture(&ours, REST_STATE)?;
+                crate::host::name(&t, || format!("layer: hudless ring {i}"));
+                Some(t)
+            })
             .collect::<Option<Vec<_>>>()?;
         *slot = Some(HudlessTextures { size, format: format.0, textures });
         HUD_TEXTURES_ALLOCATED.store(true, Ordering::Release);
@@ -589,5 +598,6 @@ mod tests {
         assert_eq!(parse_hudless_ring_override(Some("1")), Some(2));
         assert_eq!(parse_hudless_ring_override(Some("9")), Some(6));
         assert_eq!(parse_hudless_ring_override(Some("bad")), None);
+        assert_eq!(REST_STATE, D3D12_RESOURCE_STATE_COMMON);
     }
 }

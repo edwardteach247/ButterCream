@@ -2240,7 +2240,7 @@ fn settle_pictures(list: &ID3D12GraphicsCommandList, pictures: &Pictures, hudles
         transitions.push((
             hudless,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COPY_DEST,
+            crate::hudless::REST_STATE,
         ));
     }
     transitions.push((
@@ -5028,11 +5028,11 @@ pub(crate) fn present_with_descs(
                     pre_transitions.push((g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 }
                 // The colour without the interface, read by the evaluation
-                // (ours, a copy's destination at rest).
+                // (ours, in `hudless::REST_STATE` = `COMMON`).
                 if let Some(hudless) = &hudless {
                     pre_transitions.push((
                         hudless,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        crate::hudless::REST_STATE,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     ));
                 }
@@ -5194,7 +5194,7 @@ pub(crate) fn present_with_descs(
                     post_transitions.push((
                         hudless,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        crate::hudless::REST_STATE,
                     ));
                 }
                 post_transitions.push((
