@@ -68,8 +68,18 @@ const BUDGET_WC_TIME_MS: u64 = 3;
 const BUDGET_SOFT_AGE_S: u32 = 10;
 const BUDGET_IDLE_AGE_S: u32 = 15;
 const BUDGET_FALLBACK_BYTES: u64 = 8 * GB;
+const BUDGET_SOFT_UPLOAD_TARGET: u64 = 32 * MB;
+const BUDGET_SOFT_UPLOAD_IDLE_FRAMES: u64 = 30;
+const BUDGET_SOFT_SPILL_MIN_COMMIT_FREE: u64 = 3 * GB;
 
 static BUDGET_HINT: AtomicU8 = AtomicU8::new(BUDGET_CALM);
+static ZLIB_RELEASE_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// Registers the lock-free `ZlibRamCache` release signal from `larp-hle` without
+/// reversing the `larp-hle -> larp-gpu` crate dependency (`BNT-182`).
+pub fn register_zlib_release(hook: fn()) {
+    let _ = ZLIB_RELEASE_HOOK.set(hook);
+}
 
 /// Current unified VM budgeter band (`BUDGET_CALM`, `BUDGET_IDLE_EXCESS`, or
 /// `BUDGET_SOFT`), read lock-free by `staging` and `streamed`.
@@ -270,6 +280,11 @@ pub(crate) fn budget_tick() {
     }
     if !decision.should_trim {
         return;
+    }
+    if decision.band == BUDGET_SOFT {
+        if let Some(hook) = ZLIB_RELEASE_HOOK.get() {
+            hook();
+        }
     }
     let t0 = Instant::now();
     let wc_saved = crate::wcdemand::ram_trim_keep_aged(
@@ -575,6 +590,49 @@ fn run(mode: Mode, [enter, leave, red]: [u64; 3]) {
         }
         if band == Band::Normal {
             budget_tick();
+            if budget_hint() == BUDGET_SOFT {
+                let commit_free = crate::host::system_commit()
+                    .map(|(used, limit)| limit.saturating_sub(used));
+                if commit_free.is_some_and(|free_c| free_c > BUDGET_SOFT_SPILL_MIN_COMMIT_FREE) {
+                    let soft_t0 = Instant::now();
+                    let upload_saved = crate::host::trim_upload_pool_pressure(
+                        BUDGET_SOFT_UPLOAD_TARGET,
+                        BUDGET_SOFT_UPLOAD_IDLE_FRAMES,
+                    );
+                    let mut spill_saved = 0u64;
+                    let age_now = now_s();
+                    if age_now > COLD_S
+                        && spill::resident_bytes() > 0
+                        && spill_ready(spill_cooldowns[Kind::Container as usize], soft_t0, free)
+                    {
+                        let spill_deadline = soft_t0 + PRESSURE_PASS_MS;
+                        if let Some(shaders) = crate::pipeline::mem_shaders() {
+                            let got = spill_cold(
+                                &shaders,
+                                Kind::Container,
+                                CAP,
+                                mode == Mode::Verify,
+                                age_now,
+                                spill_deadline,
+                            );
+                            spill_saved = got;
+                            let kind_ms = soft_t0.elapsed().as_millis();
+                            if let Some(wait) = spill_cooldown(kind_ms, got, free) {
+                                spill_cooldowns[Kind::Container as usize] = Some((Instant::now(), wait));
+                            }
+                        }
+                    }
+                    let saved = upload_saved.saturating_add(spill_saved);
+                    if saved > 0 {
+                        tracing::info!(
+                            upload_mb = upload_saved / MB,
+                            spill_mb = spill_saved / MB,
+                            ms = soft_t0.elapsed().as_millis(),
+                            "LARP_VM_BUDGET_MB: background soft trim"
+                        );
+                    }
+                }
+            }
             continue;
         }
         if band == Band::Red {

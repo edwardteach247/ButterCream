@@ -90,6 +90,7 @@ pub mod viewkeep;
 mod bufobj;
 pub(crate) mod bufahead;
 pub(crate) mod memman;
+pub use memman::register_zlib_release as register_memman_zlib_release;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.

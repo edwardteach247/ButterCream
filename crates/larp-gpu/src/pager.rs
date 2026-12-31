@@ -3366,9 +3366,20 @@ impl Caps {
         avail_phys: Option<u64>,
         commit: Option<(u64, u64)>,
         commit_level: crate::commit_pressure::CommitPressure,
+        memman_hint: u8,
     ) -> Self {
         let cap = |avail, com| {
-            if giving { 0 } else { warm_cap_for(keep, avail, com, commit_level) as u64 }
+            if giving {
+                0
+            } else {
+                let c = warm_cap_for(keep, avail, com, commit_level);
+                let c = if memman_hint == crate::memman::BUDGET_SOFT {
+                    c.min(WARM_CAP_LOW)
+                } else {
+                    c
+                };
+                c as u64
+            }
         };
         let target = cap(avail_phys, commit);
         let less_avail = avail_phys.map(|a| a.saturating_sub(CAP_RISE));
@@ -3467,6 +3478,7 @@ fn refresh_headroom_policy() -> (Caps, u64) {
         avail_phys,
         commit,
         commit_level,
+        memman_hint,
     );
     caps.store();
     let cooldown = soft_decommit_cooldown_ms(total_phys, avail_phys, commit, commit_level, memman_hint);
@@ -6358,7 +6370,15 @@ mod tests {
         use crate::commit_pressure::CommitPressure;
         const GB: u64 = 1 << 30;
         let next = |last: Caps, held, phys| {
-            last.next(held, false, false, Some(phys), Some((0, 40 * GB)), CommitPressure::Normal)
+            last.next(
+                held,
+                false,
+                false,
+                Some(phys),
+                Some((0, 40 * GB)),
+                CommitPressure::Normal,
+                crate::memman::BUDGET_CALM,
+            )
         };
         let full = Caps::flat(WARM_CAP_NORMAL as u64);
         let mut caps = full;
@@ -6800,6 +6820,18 @@ mod tests {
         assert_eq!(warm_cap_for(true, Some(10 * g), Some((0, 40 * g)), CommitPressure::Normal), 1 << 30);
         assert_eq!(warm_cap_for(true, Some(80 * g), Some((0, 90 * g)), CommitPressure::Normal), WARM_CAP_KEEP);
         assert_eq!(warm_cap_for(true, Some(10 * g + 5), Some((0, 40 * g)), CommitPressure::Normal) % PAGE, 0);
+        // Under memman BUDGET_SOFT, Caps::next clamps WarmPool target to WARM_CAP_LOW (128 MiB).
+        let soft = Caps::flat(WARM_CAP_NORMAL as u64).next(
+            Some(WARM_CAP_NORMAL as u64),
+            false,
+            true,
+            Some(40 * g),
+            Some((10 * g, 50 * g)),
+            CommitPressure::Normal,
+            crate::memman::BUDGET_SOFT,
+        );
+        assert_eq!(soft.admit, WARM_CAP_LOW as u64);
+        assert!(soft.keep < WARM_CAP_NORMAL as u64);
     }
 }
 

@@ -2884,12 +2884,19 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
         });
         if streak >= 24 {
             let pending = E_PENDING;
+            let wait_t0 = larp_gpu::hitch::enabled().then(std::time::Instant::now);
             let waited = wait_addr::wait(
                 (entry as *const AtomicI32).cast::<c_void>(),
                 std::ptr::from_ref(&pending).cast::<c_void>(),
                 std::mem::size_of::<i32>(),
                 1,
             );
+            if let Some(t0) = wait_t0 {
+                let waited_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                if waited_us > 0 {
+                    larp_gpu::hitch::record_dstorage_wait(waited_us, index as u64);
+                }
+            }
             // Stall watchdog (`34-nvictory` `2430fb0`, GPL-3.0): warn once per
             // 5,000 WaitOnAddress cycles (~5 s) or 1,000,000 raw spins if a
             // DirectStorage status slot never completes.
@@ -3760,6 +3767,7 @@ pub fn install_global_pool_hooks(
         submit_bg,
         schedule_periodic,
     });
+    larp_gpu::register_memman_zlib_release(request_zlib_cache_release);
 }
 
 pub fn global_pool_note_threads_avoided(count: u64) {
@@ -6587,9 +6595,6 @@ fn work(
             let elapsed_us = decode_us.saturating_add(read_us);
             DSTORAGE_WAIT_US_TOTAL.fetch_add(elapsed_us, Ordering::Relaxed);
             DSTORAGE_WAIT_US_MAX.fetch_max(elapsed_us, Ordering::Relaxed);
-            if larp_gpu::hitch::enabled() {
-                larp_gpu::hitch::record_dstorage_wait(elapsed_us, u64::from(job.request.destination_size));
-            }
             let is_large_zlib = is_large_zlib_dst(job.request.options, job.request.destination_size as usize);
             let mut true_decode_us = if matches!(result, Ok(Served::Decoded)) { decode_us } else { 0 };
             let mut stored_hit_us = if matches!(result, Ok(Served::Stored)) { decode_us } else { 0 };
