@@ -4027,9 +4027,11 @@ fn complete(
         let prev_first = r.shown.as_ref().map(|(f, ..)| *f).or_else(|| hosted.virtual_min_lod());
         let safe_first = match prev_first {
             Some(prev) if c.first < prev => {
-                // Mip-in: keep `min_lod` at `prev` until map + upload retire before readers.
+                // Mip-in: keep `min_lod` at `prev` until map + upload retire before readers,
+                // then ramp `ResourceMinLODClamp` smoothly from `prev` to `c.first` over 250 ms.
                 if missing == 0 && !c.virtual_map_failed {
                     hosted.prepare_virtual_mip_in(c.first);
+                    mip_fade_begin(handle, &r.key, layout.desc.mips, prev, c.first, &hosted);
                     VIRTUAL_MIP_UPDATES.fetch_add(1, Relaxed);
                     c.first
                 } else {
@@ -4039,6 +4041,8 @@ fn complete(
             }
             Some(prev) if c.first > prev => {
                 // Mip-out: raise `ResourceMinLODClamp` / `min_lod` immediately; unmap after GPU retirement.
+                mip_fade_cancel(handle);
+                hosted.set_fade_min_lod(0.0);
                 let keep_from = r.changes.iter().map(|ch| ch.first).fold(c.first, u32::min);
                 hosted.virtual_mip_out(c.first, keep_from);
                 VIRTUAL_MIP_UPDATES.fetch_add(1, Relaxed);
@@ -4202,6 +4206,14 @@ fn complete(
             WHOLE_TEX_SWAPS.fetch_add(1, Relaxed);
         }
     }
+    if let Some((prev, ..)) = r.shown.as_ref() {
+        if c.first < *prev {
+            mip_fade_begin(handle, &r.key, layout.desc.mips, *prev, c.first, &hosted);
+        } else if c.first > *prev {
+            mip_fade_cancel(handle);
+            hosted.set_fade_min_lod(0.0);
+        }
+    }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
@@ -4213,6 +4225,208 @@ fn complete(
         store.evicted_hosted.push(prev);
     }
     (r.shown_name, r.shown_whole, r.shown_hashes) = (indexed, whole, hashes);
+}
+
+/// Smooth `250 ms` `ResourceMinLODClamp` mip-in fade state (`W37-A19`,
+/// adapted from LarpSandwich Native by MochaMishu via `20-tequila 6c821b9a`,
+/// `GPL-3.0-or-later`). Uses `Weak<Hosted>` so fades never pin evicted VRAM.
+const MIP_FADE_DURATION: std::time::Duration = std::time::Duration::from_millis(250);
+const MIP_FADE_WAIT_CAP: std::time::Duration = std::time::Duration::from_secs(2);
+const MIP_FADE_MOST: usize = 512;
+const MIP_FADE_EPS: f32 = 1.0 / 256.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MipFadeWay {
+    from: f32,
+    to: u32,
+    began: std::time::Instant,
+    started_at: std::time::Instant,
+}
+
+impl MipFadeWay {
+    fn at(self, now: std::time::Instant) -> Option<f32> {
+        let elapsed = now.saturating_duration_since(self.began);
+        (elapsed < MIP_FADE_DURATION).then(|| {
+            self.from
+                + (self.to as f32 - self.from)
+                    * (elapsed.as_secs_f32() / MIP_FADE_DURATION.as_secs_f32())
+        })
+    }
+
+    fn begin(
+        prev: u32,
+        existing: Option<Self>,
+        to: u32,
+        now: std::time::Instant,
+    ) -> Option<Self> {
+        let from = existing.map_or(prev as f32, |w| w.at(now).unwrap_or(w.to as f32));
+        ((from - to as f32).abs() >= MIP_FADE_EPS).then(|| {
+            existing
+                .filter(|w| w.to == to)
+                .unwrap_or(Self { from, to, began: now, started_at: now })
+        })
+    }
+
+    fn step_virtual_ready(&mut self, virtual_min_lod: Option<u32>, now: std::time::Instant) -> bool {
+        if virtual_min_lod.is_some_and(|v| v > self.to) {
+            if now.saturating_duration_since(self.started_at) >= MIP_FADE_WAIT_CAP {
+                return false;
+            }
+            self.began = now;
+        }
+        true
+    }
+}
+
+struct MipFadeEntry {
+    way: MipFadeWay,
+    hosted: std::sync::Weak<Hosted>,
+    last_lod: f32,
+}
+
+struct MipFadeTable {
+    active: std::collections::HashMap<u64, MipFadeEntry>,
+    last_frame: u64,
+    has_frame: bool,
+}
+
+impl MipFadeTable {
+    fn new() -> Self {
+        Self { active: std::collections::HashMap::new(), last_frame: 0, has_frame: false }
+    }
+
+    fn begin(
+        &mut self,
+        handle: u64,
+        hosted: &Arc<Hosted>,
+        prev: u32,
+        target: u32,
+        now: std::time::Instant,
+    ) -> Option<f32> {
+        let existing_way = self.active.get(&handle).map(|e| e.way);
+        if !self.active.contains_key(&handle) && self.active.len() >= MIP_FADE_MOST {
+            return None;
+        }
+        let way = MipFadeWay::begin(prev, existing_way, target, now)?;
+        let start = way.at(now)?;
+        let weak = Arc::downgrade(hosted);
+        if let Some(old) = self.active.get(&handle)
+            && !std::sync::Weak::ptr_eq(&old.hosted, &weak)
+            && let Some(old_h) = old.hosted.upgrade()
+        {
+            old_h.set_fade_min_lod(0.0);
+        }
+        hosted.set_fade_min_lod(start);
+        self.active.insert(handle, MipFadeEntry { way, hosted: weak, last_lod: start });
+        Some(start)
+    }
+
+    fn cancel(&mut self, handle: u64) -> bool {
+        let Some(old) = self.active.remove(&handle) else { return false };
+        if let Some(h) = old.hosted.upgrade() {
+            h.set_fade_min_lod(0.0);
+        }
+        true
+    }
+
+    fn tick(&mut self, frame: u64, now: std::time::Instant) -> Vec<u64> {
+        if self.active.is_empty() || (self.has_frame && self.last_frame == frame) {
+            return Vec::new();
+        }
+        self.has_frame = true;
+        self.last_frame = frame;
+        let mut changed = Vec::new();
+        let mut remove = Vec::new();
+        for (&handle, entry) in &mut self.active {
+            let Some(hosted) = entry.hosted.upgrade() else {
+                remove.push(handle);
+                continue;
+            };
+            if !entry.way.step_virtual_ready(hosted.virtual_min_lod(), now) {
+                hosted.set_fade_min_lod(0.0);
+                changed.push(handle);
+                remove.push(handle);
+                continue;
+            }
+            match entry.way.at(now) {
+                Some(lod) => {
+                    if (lod - entry.last_lod).abs() >= MIP_FADE_EPS {
+                        hosted.set_fade_min_lod(lod);
+                        entry.last_lod = lod;
+                        changed.push(handle);
+                    }
+                }
+                None => {
+                    hosted.set_fade_min_lod(0.0);
+                    changed.push(handle);
+                    remove.push(handle);
+                }
+            }
+        }
+        for handle in remove {
+            self.active.remove(&handle);
+        }
+        changed
+    }
+}
+
+static MIP_FADES: Mutex<Option<MipFadeTable>> = Mutex::new(None);
+static MIP_FADE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+fn mip_fade_eligible(key: &[u32; 14], mips: u32, prev: u32, target: u32) -> bool {
+    let format = key[8];
+    matches!(format, 70..=84 | 94..=99)
+        && target < prev
+        && mips.saturating_sub(1).saturating_sub(target) >= 3
+}
+
+fn mip_fade_begin(
+    handle: u64,
+    key: &[u32; 14],
+    mips: u32,
+    prev: u32,
+    target: u32,
+    hosted: &Arc<Hosted>,
+) {
+    if !mip_fade_eligible(key, mips, prev, target) {
+        return;
+    }
+    let mut g = MIP_FADES.lock().unwrap_or_else(|e| e.into_inner());
+    let table = g.get_or_insert_with(MipFadeTable::new);
+    if table.begin(handle, hosted, prev, target, std::time::Instant::now()).is_some() {
+        MIP_FADE_ACTIVE.store(true, Ordering::Release);
+    }
+}
+
+fn mip_fade_cancel(handle: u64) {
+    if !MIP_FADE_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let mut g = MIP_FADES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(table) = g.as_mut() {
+        let _ = table.cancel(handle);
+        MIP_FADE_ACTIVE.store(!table.active.is_empty(), Ordering::Release);
+    }
+}
+
+fn mip_fade_tick(frame: u64) {
+    if !MIP_FADE_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let changed = {
+        let Ok(mut g) = MIP_FADES.try_lock() else { return };
+        let Some(table) = g.as_mut() else {
+            MIP_FADE_ACTIVE.store(false, Ordering::Release);
+            return;
+        };
+        let changed = table.tick(frame, std::time::Instant::now());
+        MIP_FADE_ACTIVE.store(!table.active.is_empty(), Ordering::Release);
+        changed
+    };
+    for handle in changed {
+        crate::texevents::notify_handle_lod_fade(handle);
+    }
 }
 
 /// `hosted` (of `shape`, from title level `first`) is `handle`'s texture
@@ -4408,6 +4622,7 @@ fn reclaim_virtual_shell_tiles(hosted: &Hosted) -> bool {
             return false;
         }
         let clamp_lod = vtex.num_standard_mips();
+        hosted.set_fade_min_lod(0.0);
         hosted.virtual_mip_out(clamp_lod, clamp_lod);
         vtex.arm_unmap_after(clamp_lod, crate::host::started().saturating_add(1));
         return true;
@@ -6263,6 +6478,7 @@ pub(crate) fn submission() -> Option<SubmissionTimings> {
         let _ = drain_completed_compact_swaps();
     }
     let frame = crate::frame::current();
+    mip_fade_tick(frame);
     static LAST_VRAM_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     let trim_park = LAST_VRAM_TRIM_FRAME.load(Relaxed) != frame;
     let trim_kept = KEPT_COUNT.load(Relaxed) != 0 && LAST_TRIM_FRAME.load(Relaxed) != frame;
@@ -9917,5 +10133,78 @@ mod paced_tests {
         assert_eq!((st.idle_bytes, st.deferred_free_bytes, st.refill_mask), (0, 0, 0));
         let (q4, s4) = st.queue_frees(vec![vec![0u8; cap16].into_boxed_slice()], Policy::CALM.max_bytes);
         assert_eq!((q4, s4.len()), (0, 1));
+    }
+}
+
+#[cfg(test)]
+mod mip_fade_tests {
+    use super::{
+        MIP_FADE_DURATION, MIP_FADE_MOST, MIP_FADE_WAIT_CAP, MipFadeTable, MipFadeWay,
+        mip_fade_eligible,
+    };
+    use crate::texevents::Hosted;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn fade_ramps_linearly_over_250ms_and_handles_reversal() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let way = MipFadeWay::begin(4, None, 1, t0).unwrap();
+        assert_eq!(way.at(at(0)), Some(4.0));
+        assert_eq!(way.at(at(125)), Some(2.5));
+        assert!(way.at(at(249)).is_some());
+        assert_eq!(way.at(at(250)), None);
+        assert_eq!(MipFadeWay::begin(2, None, 2, t0), None);
+        // Same target does not restart the timer.
+        assert_eq!(MipFadeWay::begin(1, Some(way), 1, at(125)), Some(way));
+        // Reversal starts from current interpolated level.
+        let rev = MipFadeWay::begin(1, Some(way), 3, at(125)).unwrap();
+        assert_eq!(rev.at(at(125)), Some(2.5));
+        assert_eq!(rev.at(at(250)), Some(2.75));
+        assert_eq!(rev.at(at(375)), None);
+        assert_eq!(MIP_FADE_DURATION, Duration::from_millis(250));
+    }
+
+    #[test]
+    fn fade_table_converges_respects_cap_and_holds_until_virtual_ready() {
+        let mut bc_key = [0u32; 14];
+        bc_key[8] = 71; // BC1
+        assert!(mip_fade_eligible(&bc_key, 10, 4, 1));
+        assert!(!mip_fade_eligible(&bc_key, 10, 1, 4));
+        assert!(!mip_fade_eligible(&bc_key, 3, 2, 0));
+        let mut non_bc = bc_key;
+        non_bc[8] = 28; // R8G8B8A8_UNORM
+        assert!(!mip_fade_eligible(&non_bc, 10, 4, 1));
+
+        let t0 = Instant::now();
+        let h = Hosted::dummy_for_test();
+        let mut table = MipFadeTable::new();
+        assert_eq!(table.begin(1, &h, 4, 1, t0), Some(4.0));
+        assert_eq!(h.fade_min_lod(), 4.0);
+        assert_eq!(table.tick(10, t0 + Duration::from_millis(125)), vec![1]);
+        assert_eq!(h.fade_min_lod(), 2.5);
+        // Same frame does not step twice.
+        assert!(table.tick(10, t0 + Duration::from_millis(200)).is_empty());
+        assert_eq!(h.fade_min_lod(), 2.5);
+        assert_eq!(table.tick(11, t0 + Duration::from_millis(250)), vec![1]);
+        assert_eq!(h.fade_min_lod(), 0.0);
+        assert!(table.active.is_empty());
+
+        // Virtual wait holds `began` until ready, then expires safely past wait cap.
+        let mut vw = MipFadeWay::begin(4, None, 1, t0).unwrap();
+        assert!(vw.step_virtual_ready(Some(4), t0 + Duration::from_millis(100)));
+        assert_eq!(vw.began, t0 + Duration::from_millis(100));
+        assert!(!vw.step_virtual_ready(Some(4), t0 + MIP_FADE_WAIT_CAP));
+
+        // Bounded at MIP_FADE_MOST entries.
+        let dummy = Hosted::dummy_for_test();
+        for i in 0..MIP_FADE_MOST as u64 {
+            assert!(table.begin(100 + i, &dummy, 4, 1, t0).is_some());
+        }
+        assert!(table.begin(9999, &dummy, 4, 1, t0).is_none());
+        // Dropping strong refs lets expired Weak entries clean out cleanly.
+        drop(dummy);
+        table.tick(12, t0 + Duration::from_millis(10));
+        assert!(table.active.is_empty());
     }
 }

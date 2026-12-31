@@ -91,7 +91,7 @@ struct Slot {
     arg: AtomicU64,
     /// Milliseconds since the process's clock began, as [`COARSE`] had it.
     since: AtomicU64,
-    /// Notes made ([`doing`]) and locks taken ([`took`]) by the thread
+    /// Notes made ([`doing`]) and locks taken ([`NotedLock::took`]) by the thread
     /// (diagnostics; only the thread itself counts, with a plain store).
     #[cfg(feature = "diagnostics")]
     counts: [AtomicU64; 2],
@@ -235,7 +235,7 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     Noted { before: Some(before), timed, zone }
 }
 
-/// Diagnostics: notes made ([`doing`]) and locks taken ([`took`]) since
+/// Diagnostics: notes made ([`doing`]) and locks taken ([`NotedLock::took`]) since
 /// the last call, all threads: summed from the slots.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn notes() -> [u64; 2] {
@@ -247,24 +247,43 @@ pub(crate) fn notes() -> [u64; 2] {
     })
 }
 
-/// The thread that last took a lock of [`crate::watch`] (0 the guards', 1
-/// the journal's), and when ([`COARSE`]).
-pub(crate) static TAKER: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+/// A lock and, for the stall report, the thread that last took it and when
+/// ([`COARSE`]). The notes lie before the lock's own word in one 64-byte cache
+/// line so the thread that just acquired the lock writes its own line instead
+/// of bouncing a shared global array across cores (`A-05`, `#1689`).
+#[repr(C, align(64))]
+pub(crate) struct NotedLock<L> {
+    thread: AtomicU64,
+    at: AtomicU64,
+    lock: L,
+}
 
-/// This thread took lock `which` of [`TAKER`]. Stored only where it
-/// changes: a thread that takes the lock again and again within the same
-/// tenth of a second reads the line and leaves it shared.
-pub(crate) fn took(which: usize) {
-    #[cfg(feature = "diagnostics")]
-    if let Some(s) = slot() {
-        s.counts[1].store(s.counts[1].load(Relaxed) + 1, Relaxed);
+impl<L> NotedLock<L> {
+    pub(crate) const fn new(lock: L) -> Self {
+        Self { thread: AtomicU64::new(0), at: AtomicU64::new(0), lock }
     }
-    let (thread, at) = (u64::from(thread_id()), coarse());
-    if TAKER[which][0].load(Relaxed) != thread {
-        TAKER[which][0].store(thread, Relaxed);
+
+    /// Notes that this thread took the lock.
+    pub(crate) fn took(&self) {
+        #[cfg(feature = "diagnostics")]
+        if let Some(s) = slot() {
+            s.counts[1].store(s.counts[1].load(Relaxed) + 1, Relaxed);
+        }
+        self.thread.store(u64::from(thread_id()), Relaxed);
+        self.at.store(coarse(), Relaxed);
     }
-    if TAKER[which][1].load(Relaxed) != at {
-        TAKER[which][1].store(at, Relaxed);
+
+    /// The thread that last took it (`0`: none yet), and when ([`COARSE`]).
+    pub(crate) fn taker(&self) -> (u64, u64) {
+        (self.thread.load(Relaxed), self.at.load(Relaxed))
+    }
+}
+
+impl<L> std::ops::Deref for NotedLock<L> {
+    type Target = L;
+    #[inline(always)]
+    fn deref(&self) -> &L {
+        &self.lock
     }
 }
 
@@ -519,8 +538,9 @@ pub(crate) fn say(why: &str) {
     // signal a queue holds behind a wait (`crate::queue::held_report`).
     let queues = crate::queue::held_report();
     let locks = crate::watch::locks_state();
+    let takers = crate::watch::lock_takers();
     let taker = |w: usize| {
-        let (t, at) = (TAKER[w][0].load(Relaxed), TAKER[w][1].load(Relaxed));
+        let (t, at) = takers[w];
         format!("last taken by thread {t} \"{}\" {} ms ago", name_of(t as u32), now.saturating_sub(at))
     };
     let head = format!(
@@ -1246,5 +1266,30 @@ mod submission_stall_tests {
         assert!(!removal_check_due(1, 20, 20));
         assert!(removal_check_due(1, 21, 20));
         assert!(removal_check_due(2, 60, 59));
+    }
+
+    #[test]
+    fn noted_lock_is_64b_aligned_and_tracks_last_taker() {
+        assert_eq!(std::mem::align_of::<NotedLock<std::sync::Mutex<u32>>>(), 64);
+        assert_eq!(std::mem::align_of::<NotedLock<std::sync::RwLock<u32>>>(), 64);
+        let lock = NotedLock::new(std::sync::Mutex::new(0u32));
+        assert_eq!(lock.taker(), (0, 0));
+        assert_eq!(std::mem::align_of_val(&lock), 64);
+        let lock_offset = (&raw const lock.lock as usize) - (&raw const lock as usize);
+        assert_eq!(lock_offset, 16);
+        let other = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _g = lock.lock().unwrap();
+                lock.took();
+                u64::from(thread_id())
+            })
+            .join()
+            .unwrap()
+        });
+        assert_eq!(lock.taker().0, other);
+        let _g = lock.lock().unwrap();
+        lock.took();
+        assert_eq!(lock.taker().0, u64::from(thread_id()));
+        assert_ne!(lock.taker().0, other);
     }
 }

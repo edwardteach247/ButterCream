@@ -770,6 +770,9 @@ pub(crate) struct Hosted {
     present: std::sync::atomic::AtomicU32,
     /// Present only on persistent `CreateReservedResource` virtual streamed mip textures (`FN2-MEM.1`).
     virtual_state: Option<Box<VirtualState>>,
+    /// Active fractional `ResourceMinLODClamp` mip-in fade floor (`f32::to_bits`,
+    /// `0` when inactive; `W37-A19`).
+    fade_min_lod: std::sync::atomic::AtomicU32,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Hosted {}
@@ -864,6 +867,7 @@ impl Hosted {
             first_view: OnceLock::new(),
             present: std::sync::atomic::AtomicU32::new(NEVER_READ),
             virtual_state: None,
+            fade_min_lod: std::sync::atomic::AtomicU32::new(0),
         })
     }
 
@@ -895,6 +899,7 @@ impl Hosted {
             first_view: OnceLock::new(),
             present: std::sync::atomic::AtomicU32::new(NEVER_READ),
             virtual_state: None,
+            fade_min_lod: std::sync::atomic::AtomicU32::new(0),
         })
     }
 
@@ -965,6 +970,7 @@ impl Hosted {
                 min_lod: std::sync::atomic::AtomicU32::new(initial_first),
                 policy: Mutex::new(VirtualLodPolicy::new(initial_first)),
             })),
+            fade_min_lod: std::sync::atomic::AtomicU32::new(0),
         })
     }
 
@@ -981,6 +987,19 @@ impl Hosted {
     #[inline]
     pub(crate) fn virtual_min_lod(&self) -> Option<u32> {
         self.virtual_state.as_ref().map(|vs| vs.min_lod.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Current fractional `ResourceMinLODClamp` mip-in fade floor (`0.0` when inactive).
+    #[inline]
+    pub(crate) fn fade_min_lod(&self) -> f32 {
+        f32::from_bits(self.fade_min_lod.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Sets the fractional `ResourceMinLODClamp` mip-in fade floor (`0.0` clears it).
+    #[inline]
+    pub(crate) fn set_fade_min_lod(&self, lod: f32) {
+        let bits = if lod > 0.0 && lod < 16.0 { lod.to_bits() } else { 0 };
+        self.fade_min_lod.store(bits, std::sync::atomic::Ordering::Release);
     }
 
     /// Prepares a mip-in transition (`target_first < current min_lod`): leaves `min_lod`
@@ -1114,6 +1133,7 @@ impl Hosted {
             first_view: OnceLock::new(),
             present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
             virtual_state: None,
+            fade_min_lod: std::sync::atomic::AtomicU32::new(0),
         })
     }
 
@@ -3888,6 +3908,11 @@ fn told(address: u64) {
     crate::descriptor::stage::placed_texture_changed(address);
 }
 
+/// Requests staged descriptor rebuild for `handle` after a mip-in fade step (`W37-A19`).
+pub(crate) fn notify_handle_lod_fade(handle: u64) {
+    told(handle);
+}
+
 /// Why [`lookup`] found no host texture for a record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Miss {
@@ -4049,6 +4074,10 @@ fn find(r: &Registry, view: &View) -> Found {
     if held > 0 && !from_level(&mut words, e.shape.base, held, e.shape.levels) && (e.shape.held > 0 || is_virtual) {
         return Found { texture: Err(Miss::Other), miss: Some(NO_TEXTURE_OTHER), clamped };
     }
+    let fade_lod = e.hosted.fade_min_lod();
+    if fade_lod > 0.0 {
+        apply_fade_clamp(&mut words, e.shape.base, e.shape.levels, fade_lod);
+    }
     Found { texture: Ok((e.hosted.clone(), words)), miss: None, clamped }
 }
 
@@ -4081,6 +4110,47 @@ fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
     let min_rel = held.saturating_sub(base.saturating_add(host_first)) as f32;
     w[clamp_at] = (clamp - base as f32).max(min_rel).max(0.0).to_bits();
     true
+}
+
+/// Applies a fractional `ResourceMinLODClamp` mip-in fade floor (`W37-A19`)
+/// after [`from_level`], advancing `MostDetailedMip` and capping the
+/// fractional offset at `255.0 / 256.0` per D3D11.3 §5.8.3–5.8.5 so `Load(0)`
+/// never falls below the clamp on 8-bit fractional hardware.
+fn apply_fade_clamp(w: &mut [u32; 10], base: u32, levels: u32, fade_lod: f32) {
+    if !(fade_lod > 0.0 && fade_lod < 16.0) {
+        return;
+    }
+    let clamp_at = match w[1] {
+        2 | 8 | 9 => 6,
+        3 | 10 => 8,
+        4 => 7,
+        5 => 9,
+        _ => return,
+    };
+    if w[5] == 0 || w[5] == 1 {
+        return;
+    }
+    let levels = levels.max(1);
+    let rel = (fade_lod - base as f32).clamp(0.0, (levels - 1) as f32);
+    let host_first = w[4];
+    let target_first = rel.floor() as u32;
+    if target_first > host_first {
+        let skip = target_first - host_first;
+        if w[5] != u32::MAX {
+            if target_first >= host_first.saturating_add(w[5]) {
+                return;
+            }
+            w[5] -= skip;
+        }
+        w[4] = target_first;
+    } else if rel <= host_first as f32 {
+        return;
+    }
+    let frac = (rel - w[4] as f32).clamp(0.0, 255.0 / 256.0);
+    if frac > 0.0 {
+        let prev = f32::from_bits(w[clamp_at]);
+        w[clamp_at] = prev.max(w[4] as f32 + frac).to_bits();
+    }
 }
 
 /// Forgets what the title slot at `handle` shows, skipping `REGISTRY`'s lock
@@ -4742,6 +4812,10 @@ pub(crate) fn hold_batch(items: &[BatchHoldInput<'_>], reverted: &[u64]) -> Vec<
                                         Some(hosted),
                                     )
                                 } else {
+                                    let fade_lod = hosted.fade_min_lod();
+                                    if fade_lod > 0.0 {
+                                        apply_fade_clamp(&mut words, e.shape.base, e.shape.levels, fade_lod);
+                                    }
                                     (
                                         Found { texture: Ok((hosted.clone(), words)), miss: None, clamped },
                                         Some(hosted),
@@ -9831,7 +9905,7 @@ mod arena_tests {
 
     #[test]
     fn virtual_lod_policy_monotonic_clamp_and_deferred_unmap_ordering() {
-        use crate::texevents::{VirtualLodPolicy, from_level};
+        use crate::texevents::{VirtualLodPolicy, apply_fade_clamp, from_level};
         // Initial resident mip 3.
         let mut p = VirtualLodPolicy::new(3);
         assert_eq!(p.min_lod, 3);
@@ -9896,6 +9970,34 @@ mod arena_tests {
         assert!(eff_coarse > eff_fine);
         assert_eq!(coarse[5], 6);
         assert_eq!(fine[5], 9);
+
+        // Verify W37-A19 fractional ResourceMinLODClamp fade converges monotonically.
+        let mut prev_eff = f32::INFINITY;
+        for step in [4.0f32, 3.25, 2.5, 1.99999, 1.25, 1.0] {
+            let mut faded = fine;
+            apply_fade_clamp(&mut faded, 0, 10, step);
+            let clamp = f32::from_bits(faded[7]);
+            let eff = if clamp > 0.0 { clamp } else { faded[4] as f32 };
+            assert!(eff <= prev_eff, "eff {eff} > prev {prev_eff} at step {step}");
+            prev_eff = eff;
+            if step == 1.99999 {
+                assert_eq!(faded[4], 1);
+                assert_eq!(clamp, 1.0 + 255.0 / 256.0);
+            }
+        }
+        assert_eq!(prev_eff, 1.0);
+        // Stricter existing engine clamp is preserved.
+        let mut stricter = fine;
+        stricter[7] = 5.5f32.to_bits();
+        apply_fade_clamp(&mut stricter, 0, 10, 3.25);
+        assert_eq!(f32::from_bits(stricter[7]), 5.5);
+        // Single-mip SRV is untouched.
+        let mut single = [0u32; 10];
+        single[1] = 4;
+        single[4] = 2;
+        single[5] = 1;
+        apply_fade_clamp(&mut single, 0, 10, 4.5);
+        assert_eq!((single[4], single[5], single[7]), (2, 1, 0));
     }
 
     #[test]

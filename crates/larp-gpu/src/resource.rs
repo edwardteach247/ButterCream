@@ -8,6 +8,8 @@
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, fence};
 
 use larp_formats::texture;
 
@@ -2330,6 +2332,40 @@ fn targets_at() -> &'static std::sync::RwLock<crate::host::FastMap<u64, Vec<usiz
     TARGETS_AT.get_or_init(|| std::sync::RwLock::new(crate::host::FastMap::default()))
 }
 
+/// Lock-free written-target bucket counter matching [`TARGETS_AT`] (`A-04`,
+/// `#1687`): most textures the title places lie at none of those addresses, so
+/// callers skip `targets_at().read()` when the bucket is zero.
+static TARGETS_NEAR: Near<{ 1 << 14 }> = Near([const { AtomicU32::new(0) }; 1 << 14]);
+
+/// Counted strictly under `targets_at().write()`: incremented before an entry
+/// is pushed and decremented after it is removed. A reader observing `0` via
+/// `Acquire` synchronizes-with the `Release` decrement and observes the map
+/// after removal.
+struct Near<const N: usize>([AtomicU32; N]);
+
+impl<const N: usize> Near<N> {
+    #[inline]
+    fn place(&self, address: u64) -> &AtomicU32 {
+        &self.0[((address >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize % N]
+    }
+
+    #[inline]
+    fn enters(&self, address: u64) {
+        self.place(address).fetch_add(1, Release);
+    }
+
+    #[inline]
+    fn leaves(&self, address: u64) {
+        self.place(address).fetch_sub(1, Release);
+    }
+
+    /// True iff no live address in [`TARGETS_AT`] hashes to `address`'s bucket.
+    #[inline]
+    fn none(&self, address: u64) -> bool {
+        self.place(address).load(Acquire) == 0
+    }
+}
+
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
 /// same memory, if there is one of the same size, levels and layers with
@@ -2358,6 +2394,9 @@ pub(crate) fn alias_of(this: This) -> Option<TextureRef> {
     }
     let r = resource(this);
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one_texture(&r.desc) {
+        return None;
+    }
+    if TARGETS_NEAR.none(r.data() as u64) {
         return None;
     }
     // Pin the current owner before releasing `targets_at()`'s lock (`W9C-6` /
@@ -2468,6 +2507,9 @@ pub(crate) fn cast_at_checked(
     format: u32,
     live: Option<&TextureTable>,
 ) -> Option<Result<(This, std::sync::Arc<HostTexture>), Left>> {
+    if TARGETS_NEAR.none(address) {
+        return None;
+    }
     // SAFETY: 56 bytes in the description's layout.
     let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let written = {
@@ -2502,6 +2544,9 @@ pub(crate) fn cast_at_checked(
         address: u64,
         texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     ) -> bool {
+        if TARGETS_NEAR.none(address) {
+            return false;
+        }
         let targets = targets_at().read().unwrap_or_else(|e| e.into_inner());
         let Some(&at) = targets.get(&address).and_then(|v| v.last()) else { return false };
         let p = resource(at as This)
@@ -4535,13 +4580,13 @@ fn hand_out_resource_placed(
             }
         }
         if !fills(&desc) {
-            targets_at()
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(data_addr as u64)
-                .or_default()
-                .push(at);
-            object_changed(data_addr as u64);
+            let addr = data_addr as u64;
+            {
+                let mut targets = targets_at().write().unwrap_or_else(|e| e.into_inner());
+                TARGETS_NEAR.enters(addr);
+                targets.entry(addr).or_default().push(at);
+            }
+            object_changed(addr);
         }
     }
     // A buffer at a piece's address (`crate::pieces`) is no title buffer:
@@ -4621,7 +4666,7 @@ impl Drop for Resource {
                     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
                     let all = textures();
                     if !all.0.anchors.contains_key(&addr) {
-                        take_placed_in_range(&mut map, addr, 1)
+                        take_placed_in_range_with(&mut map, addr, 1, Some(&PLACED_READY))
                     } else {
                         (Vec::new(), Vec::new())
                     }
@@ -4638,9 +4683,14 @@ impl Drop for Resource {
                     let mut targets = targets_at().write().unwrap_or_else(|e| e.into_inner());
                     if let Some(writers) = targets.get_mut(&at) {
                         let current = writers.last() == Some(&this);
+                        let before = writers.len();
                         writers.retain(|&o| o != this);
+                        let removed = before - writers.len();
                         if writers.is_empty() {
                             targets.remove(&at);
+                        }
+                        for _ in 0..removed {
+                            TARGETS_NEAR.leaves(at);
                         }
                         current
                     } else {
@@ -5092,7 +5142,9 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
 /// of such memory shows that object's contents, whose events are the
 /// object's (`crate::texevents`).
 pub(crate) fn object_at(address: u64) -> Option<ObjectAt> {
-    if targets_at().read().unwrap_or_else(|e| e.into_inner()).contains_key(&address) {
+    if !TARGETS_NEAR.none(address)
+        && targets_at().read().unwrap_or_else(|e| e.into_inner()).contains_key(&address)
+    {
         return Some(ObjectAt::HostWritten);
     }
     addressed_map()
@@ -5318,6 +5370,137 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::G
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Lock-free 2-way fast-path table mirroring [`PLACED_TEXTURES`] (`A-04`,
+/// `#1687`), invalidated under `PLACED_TEXTURES` lock on every unmap/drop
+/// eviction. Each slot embeds `(addr, key, ptr)` guarded by an even/odd `seq`
+/// word so readers never dereference a potentially-evicted `This` pointer
+/// during probe and writers are strictly serialized (zero stale-put ABA).
+static PLACED_READY: PlacedReady<{ 1 << 14 }> = PlacedReady::new();
+
+struct PlacedSlot {
+    seq: AtomicU64,
+    addr: AtomicU64,
+    ptr: AtomicUsize,
+    key: [AtomicU32; 14],
+}
+
+impl PlacedSlot {
+    const fn empty() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            addr: AtomicU64::new(0),
+            ptr: AtomicUsize::new(0),
+            key: [const { AtomicU32::new(0) }; 14],
+        }
+    }
+
+    fn write(&self, addr: u64, key: &[u32; 14], ptr: usize) {
+        let seq = self.seq.load(Relaxed);
+        self.seq.store(seq.wrapping_add(1), Relaxed);
+        fence(Release);
+        self.addr.store(addr, Relaxed);
+        self.ptr.store(ptr, Relaxed);
+        for (dst, &w) in self.key.iter().zip(key) {
+            dst.store(w, Relaxed);
+        }
+        self.seq.store(seq.wrapping_add(2), Release);
+    }
+
+    fn clear(&self) {
+        if self.ptr.load(Relaxed) == 0 {
+            return;
+        }
+        self.write(0, &[0; 14], 0);
+    }
+
+    fn read_if_match(&self, address: u64, key: &[u32; 14]) -> Option<usize> {
+        let seq1 = self.seq.load(Acquire);
+        if seq1 & 1 != 0 {
+            return None;
+        }
+        let ptr = self.ptr.load(Relaxed);
+        if ptr == 0 {
+            return None;
+        }
+        let mut matched = self.addr.load(Relaxed) == address;
+        if matched {
+            for (src, &want) in self.key.iter().zip(key) {
+                if src.load(Relaxed) != want {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        fence(Acquire);
+        let seq2 = self.seq.load(Relaxed);
+        (seq1 == seq2 && matched).then_some(ptr)
+    }
+
+    /// Reads slot contents while the caller holds `PLACED_TEXTURES`.
+    fn snapshot(&self) -> Option<(u64, [u32; 14], usize)> {
+        let ptr = self.ptr.load(Relaxed);
+        if ptr == 0 {
+            return None;
+        }
+        let addr = self.addr.load(Relaxed);
+        let key = std::array::from_fn(|i| self.key[i].load(Relaxed));
+        Some((addr, key, ptr))
+    }
+}
+
+struct PlacedReady<const N: usize>([[PlacedSlot; 2]; N]);
+
+impl<const N: usize> PlacedReady<N> {
+    const fn new() -> Self {
+        Self([const { [const { PlacedSlot::empty() }; 2] }; N])
+    }
+
+    #[inline]
+    fn places(&self, address: u64, key: &[u32; 14]) -> &[PlacedSlot; 2] {
+        let hash = key.iter().fold(address >> 8, |h, &w| {
+            (h.rotate_left(5) ^ u64::from(w)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        });
+        &self.0[(hash >> 32) as usize % N]
+    }
+
+    #[inline]
+    fn find(&self, address: u64, key: &[u32; 14]) -> Option<usize> {
+        let [newest, before] = self.places(address, key);
+        newest
+            .read_if_match(address, key)
+            .or_else(|| before.read_if_match(address, key))
+    }
+
+    /// Inserts or promotes `(address, key) -> ptr` as newest. Caller MUST hold
+    /// `PLACED_TEXTURES` so `put` and `remove` are strictly serialized.
+    fn put(&self, address: u64, key: &[u32; 14], ptr: usize) {
+        if ptr == 0 {
+            return;
+        }
+        let [newest, before] = self.places(address, key);
+        if let Some((cur_addr, cur_key, cur_ptr)) = newest.snapshot() {
+            if cur_addr == address && cur_key == *key {
+                if cur_ptr != ptr {
+                    newest.write(address, key, ptr);
+                }
+                return;
+            }
+            before.write(cur_addr, &cur_key, cur_ptr);
+        }
+        newest.write(address, key, ptr);
+    }
+
+    /// Invalidates any slot matching `(address, key)` and `ptr`. Caller MUST
+    /// hold `PLACED_TEXTURES` so no stale lookup can re-insert an evicted entry.
+    fn remove(&self, address: u64, key: &[u32; 14], ptr: usize) {
+        for slot in self.places(address, key) {
+            if slot.ptr.load(Relaxed) == ptr {
+                slot.clear();
+            }
+        }
+    }
+}
+
 /// Evicts placed-texture entries from [`PLACED_TEXTURES`] when their backing
 /// streaming-arena range is unmapped (`20-tequila` `e0120c4`, default on;
 /// `0`/`off` disables).
@@ -5349,10 +5532,20 @@ static PLACED_EVICTED: std::sync::Mutex<Vec<EvictedPlaced>> = std::sync::Mutex::
 static PLACED_EVICTED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const PLACED_EVICT_MAX_PER_DRAIN: usize = 256;
 
+#[cfg(test)]
 fn take_placed_in_range(
     map: &mut std::collections::BTreeMap<(u64, [u32; 14]), usize>,
     at: u64,
     len: u64,
+) -> (Vec<u64>, Vec<usize>) {
+    take_placed_in_range_with::<1>(map, at, len, None)
+}
+
+fn take_placed_in_range_with<const N: usize>(
+    map: &mut std::collections::BTreeMap<(u64, [u32; 14]), usize>,
+    at: u64,
+    len: u64,
+    ready: Option<&PlacedReady<N>>,
 ) -> (Vec<u64>, Vec<usize>) {
     if len == 0 || map.is_empty() {
         return (Vec::new(), Vec::new());
@@ -5370,6 +5563,9 @@ fn take_placed_in_range(
     let mut removed = Vec::with_capacity(keys.len());
     for key in keys {
         if let Some(ptr) = map.remove(&key) {
+            if let Some(r) = ready {
+                r.remove(key.0, &key.1, ptr);
+            }
             if changed.last() != Some(&key.0) {
                 changed.push(key.0);
             }
@@ -5404,7 +5600,7 @@ pub(crate) fn placed_unmapped(at: u64, len: u64) {
     }
     let (changed, removed) = {
         let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        take_placed_in_range(&mut map, at, len)
+        take_placed_in_range_with(&mut map, at, len, Some(&PLACED_READY))
     };
     enqueue_placed_evicted(changed, removed);
 }
@@ -5594,9 +5790,6 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let raw = *desc;
     let key = placed_desc_key(desc);
     let desc = &key;
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    // How many resources the filler alone would have added (a count for
-    // the log: `placed_filler_twins`).
     #[cfg(feature = "diagnostics")]
     if raw != key {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
@@ -5612,7 +5805,12 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             }
         }
     }
+    if let Some(r) = PLACED_READY.find(address, desc) {
+        return Some(r as This);
+    }
+    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&r) = map.get(&(address, *desc)) {
+        PLACED_READY.put(address, desc, r);
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.
@@ -5635,6 +5833,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
+    PLACED_READY.put(address, desc, out as usize);
     crate::texture::placed_in_host_written(address, desc);
     // Views placed at the memory of the title's own object there show what
     // that object's events put there: so does this texture's host copy.
@@ -6318,6 +6517,7 @@ mod clearable_desc_tests {
             object::add_ref(ptr); // title's reference, as in hand_out
             textures().0.objects.insert(ptr as usize);
             if flags != 0 {
+                TARGETS_NEAR.enters(data as u64);
                 targets_at().write().unwrap().entry(data as u64).or_default().push(ptr as usize);
             }
             ptr
@@ -6386,6 +6586,7 @@ mod clearable_desc_tests {
             object::add_ref(ptr);
             textures().0.objects.insert(ptr as usize);
             if flags != 0 {
+                TARGETS_NEAR.enters(data as u64);
                 targets_at().write().unwrap().entry(data as u64).or_default().push(ptr as usize);
             }
             ptr
@@ -6495,6 +6696,96 @@ mod placed_unmap_evict_tests {
         assert_eq!(changed, vec![u64::MAX]);
         assert_eq!(removed, vec![6]);
         assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn placed_ready_invalidates_on_unmap_and_preserves_siblings() {
+        let ready = PlacedReady::<1>::new();
+        let key_a: [u32; 14] = [3, 0, 0, 0, 16, 0, 16, 0x1_0001, 28, 1, 0, 0, 0, 0];
+        let mut key_b = key_a;
+        key_b[4] = 32;
+        let mut map = std::collections::BTreeMap::new();
+        map.insert((0x1000, key_a), 101);
+        map.insert((0x2000, key_b), 202);
+        ready.put(0x1000, &key_a, 101);
+        ready.put(0x2000, &key_b, 202);
+        assert_eq!(ready.find(0x1000, &key_a), Some(101));
+        assert_eq!(ready.find(0x2000, &key_b), Some(202));
+
+        // Unmapping [0x1000, 0x2000) evicts key_a from both map and PlacedReady while keeping key_b.
+        let (changed, removed) = take_placed_in_range_with(&mut map, 0x1000, 0x1000, Some(&ready));
+        assert_eq!(changed, vec![0x1000]);
+        assert_eq!(removed, vec![101]);
+        assert_eq!(ready.find(0x1000, &key_a), None);
+        assert_eq!(ready.find(0x2000, &key_b), Some(202));
+
+        // Re-inserting a new pointer at the same key replaces cleanly without returning stale 101.
+        ready.put(0x1000, &key_a, 303);
+        assert_eq!(ready.find(0x1000, &key_a), Some(303));
+        // Wrong word in any non-padding slot misses cleanly.
+        for word in (0..14).filter(|w| ![1, 13].contains(w)) {
+            let mut wrong = key_a;
+            wrong[word] ^= 1;
+            assert_eq!(ready.find(0x1000, &wrong), None, "word {word}");
+        }
+        // Eviction of 3rd colliding key drops oldest slot cleanly.
+        let mut key_c = key_a;
+        key_c[4] = 64;
+        ready.put(0x3000, &key_c, 404);
+        assert_eq!(ready.find(0x3000, &key_c), Some(404));
+        assert_eq!(ready.find(0x1000, &key_a), Some(303));
+        assert_eq!(ready.find(0x2000, &key_b), None);
+    }
+
+    #[test]
+    fn targets_near_tracks_colliding_addresses_and_zeroes_on_leave() {
+        let near = Near::<1>([const { AtomicU32::new(0) }; 1]);
+        assert!(near.none(0x1000));
+        near.enters(0x1000);
+        near.enters(0x2000);
+        near.leaves(0x2000);
+        assert!(!near.none(0x1000));
+        near.leaves(0x1000);
+        assert!(near.none(0x1000));
+    }
+
+    #[test]
+    fn placed_ready_seqlock_concurrent_reads_never_tear() {
+        let ready = PlacedReady::<{ 1 << 8 }>::new();
+        let key_a: [u32; 14] = [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 28, 1, 0, 0, 0, 0];
+        let mut key_b = key_a;
+        key_b[4] = 128;
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for i in 0..4_000usize {
+                    let addr_a = 0x1_0000u64 + ((i & 7) as u64) * 0x100;
+                    let ptr_a = 0x1000 + addr_a as usize;
+                    ready.put(addr_a, &key_a, ptr_a);
+                    if i % 2 == 0 {
+                        ready.put(addr_a, &key_b, ptr_a + 0x10_0000);
+                    } else {
+                        ready.remove(addr_a, &key_a, ptr_a);
+                    }
+                }
+                stop.store(true, Release);
+            });
+            for _ in 0..3 {
+                s.spawn(|| {
+                    while !stop.load(Acquire) {
+                        for k in 0..8u64 {
+                            let addr = 0x1_0000u64 + k * 0x100;
+                            if let Some(p) = ready.find(addr, &key_a) {
+                                assert_eq!(p, 0x1000 + addr as usize);
+                            }
+                            if let Some(p) = ready.find(addr, &key_b) {
+                                assert_eq!(p, 0x1000 + addr as usize + 0x10_0000);
+                            }
+                        }
+                    }
+                });
+            }
+        });
     }
 
     #[test]
@@ -6840,7 +7131,11 @@ mod layout_cache_tests {
                 assert_eq!(resource_release(view), 0);
             }
         } else {
-            PLACED_TEXTURES.lock().unwrap().remove(&(addr, key));
+            let mut map = PLACED_TEXTURES.lock().unwrap();
+            if let Some(ptr) = map.remove(&(addr, key)) {
+                PLACED_READY.remove(addr, &key, ptr);
+            }
+            drop(map);
             assert_eq!(resource_release(view), 0);
         }
     }

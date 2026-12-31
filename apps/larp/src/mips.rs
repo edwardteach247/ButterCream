@@ -150,7 +150,75 @@ fn job_gives(pages_in: i32, small: i32) -> i64 {
 struct At {
     m: &'static larp_game::mips::Mips,
     base: usize,
+    /// Retail `1.0.2.1` render-thread frame counter RVA (`0x0A94_37AC`, or `0`
+    /// when unavailable).
+    frame_stamp_rva: usize,
 }
+
+/// Per-frame time budget (microseconds) for pending mip jobs (`A-15`, ref
+/// `119-tempo 746fa83`, `GPL-3.0-or-later`). Always completes at least one job
+/// per frame; once elapsed hits `3 ms`, defers the next due pending job to the
+/// next render frame via its `+0x88` due-frame word and restores it when run.
+const MIP_FRAME_BUDGET_US: u64 = 3_000;
+const JOB_DUE_FRAME_OFFSET: usize = 0x88;
+const MIP_SAVED_DUE_CAP: usize = 16;
+
+struct MipFrameBudget {
+    frame: u32,
+    spent_us: u64,
+    jobs_run: u32,
+    has_frame: bool,
+    saved_due: Vec<(usize, u32)>,
+}
+
+impl MipFrameBudget {
+    const fn new() -> Self {
+        Self {
+            frame: 0,
+            spent_us: 0,
+            jobs_run: 0,
+            has_frame: false,
+            saved_due: Vec::new(),
+        }
+    }
+
+    fn take_saved(&mut self, job: usize) -> Option<u32> {
+        let idx = self.saved_due.iter().position(|&(j, _)| j == job)?;
+        Some(self.saved_due.swap_remove(idx).1)
+    }
+
+    fn after_job(
+        &mut self,
+        render_frame: u32,
+        elapsed_us: u64,
+        next: usize,
+        next_due: u32,
+    ) -> Option<u32> {
+        if !self.has_frame || self.frame != render_frame {
+            self.has_frame = true;
+            self.frame = render_frame;
+            self.spent_us = 0;
+            self.jobs_run = 0;
+        }
+        self.spent_us = self.spent_us.saturating_add(elapsed_us);
+        self.jobs_run = self.jobs_run.saturating_add(1);
+        if next == 0 || self.spent_us < MIP_FRAME_BUDGET_US {
+            return None;
+        }
+        if (next_due.wrapping_sub(render_frame) as i32) > 0 {
+            return None;
+        }
+        if !self.saved_due.iter().any(|&(j, _)| j == next) {
+            if self.saved_due.len() >= MIP_SAVED_DUE_CAP {
+                return None;
+            }
+            self.saved_due.push((next, next_due));
+        }
+        Some(render_frame.wrapping_add(1))
+    }
+}
+
+static MIP_BUDGET: Mutex<MipFrameBudget> = Mutex::new(MipFrameBudget::new());
 
 static AT: OnceLock<At> = OnceLock::new();
 
@@ -725,10 +793,17 @@ fn set_levels(handle: u64, first: u32) {
 extern "system" fn residency_update(job: u64) -> u64 {
     let t = at();
     let job = job as usize;
+    let started = (t.frame_stamp_rva != 0).then(std::time::Instant::now);
+    let restored_due = (t.frame_stamp_rva != 0)
+        .then(|| MIP_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).take_saved(job))
+        .flatten();
     let mut counter: i32 = 0;
     // SAFETY: the title's job, its ring and entries, its lists; under the
     // title's lock.
     unsafe {
+        if let Some(orig_due) = restored_due {
+            put::<u32>(job + JOB_DUE_FRAME_OFFSET, orig_due);
+        }
         let (read_at, write_at) = (get::<u32>(job + 0x68), get::<u32>(job + 0x6C));
         if write_at != read_at {
             let ring = get::<usize>(job + 0x60);
@@ -832,6 +907,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
         put::<u64>(job + 0x58, u64::MAX);
         let pending = t.g(t.m.globals.jobs_pending);
         put::<usize>(pending, get::<usize>(get::<usize>(pending)));
+        let next_pending = get::<usize>(pending);
         put::<usize>(job, 0);
         let reading = t.g(t.m.globals.jobs_reading);
         let tail = t.g(t.m.globals.jobs_reading_tail);
@@ -840,6 +916,22 @@ extern "system" fn residency_update(job: u64) -> u64 {
         put::<usize>(tail, job);
         let seq = t.call0(t.m.calls.issued_seq);
         put::<u64>(job + 0x58, seq);
+        if let Some(t0) = started {
+            let elapsed_us = t0.elapsed().as_micros() as u64;
+            let render_frame = get::<u32>(t.g(t.frame_stamp_rva));
+            let next_due = if next_pending != 0 {
+                get::<u32>(next_pending + JOB_DUE_FRAME_OFFSET)
+            } else {
+                0
+            };
+            let defer_to = MIP_BUDGET
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .after_job(render_frame, elapsed_us, next_pending, next_due);
+            if let Some(target_due) = defer_to {
+                put::<u32>(next_pending + JOB_DUE_FRAME_OFFSET, target_due);
+            }
+        }
         seq
     }
 }
@@ -2969,7 +3061,21 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
             site.rva
         ));
     }
-    let _ = AT.set(At { m, base });
+    let is_retail = larp_loader::larp_titledb::BuildId::RETAIL_1_0_2_1.matches_hex(blake3_hex);
+    let img_size = if is_retail {
+        larp_loader::mapped_image_size(base).unwrap_or(0)
+    } else {
+        0
+    };
+    let frame_stamp_rva = {
+        let rva = larp_loader::larp_titledb::rvadb::recomp::lookup::FRAME_STAMP_RVA;
+        if is_retail && rva.checked_add(4).is_some_and(|e| e <= img_size) {
+            rva
+        } else {
+            0
+        }
+    };
+    let _ = AT.set(At { m, base, frame_stamp_rva });
     let counts = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts);
     layer::order_signals(base, m.globals.slots, counts.map(|c| c.slots));
     for (name, site, hook) in sites {
@@ -2991,8 +3097,7 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
                               would be half replaced", f.rva),
         }
     }
-    if larp_loader::larp_titledb::BuildId::RETAIL_1_0_2_1.matches_hex(blake3_hex) {
-        let img_size = larp_loader::mapped_image_size(base).unwrap_or(0);
+    if is_retail {
         // SAFETY: retail 1.0.2.1 image mapped at `base` with `img_size` bytes before title threads start.
         unsafe { first_range::install(base, img_size) };
         install_imposter_quality(base, img_size);
@@ -3207,6 +3312,47 @@ mod ramp_tests {
         layer::keep_ramp_in(rk::OFF, handle, rk::FORMAT, &placed);
         assert!(matches!(layer::kept_ramp(handle), rk::Answer::Nothing));
         layer::field_names(handle, false);
+    }
+}
+
+#[cfg(test)]
+mod mip_budget_tests {
+    use super::{MIP_FRAME_BUDGET_US, MIP_SAVED_DUE_CAP, MipFrameBudget};
+
+    #[test]
+    fn budget_guarantees_one_job_defers_past_3ms_and_restores_saved_due() {
+        let mut b = MipFrameBudget::new();
+        // Single job under 3 ms does not defer next.
+        assert_eq!(b.after_job(10, 1_200, 0x2000, 0), None);
+        assert_eq!(b.jobs_run, 1);
+        // Second job pushes frame over 3 ms -> defers 0x2000 (orig due 0) to frame 11.
+        assert_eq!(b.after_job(10, 1_800, 0x2000, 0), Some(11));
+        assert_eq!(b.jobs_run, 2);
+        // Re-evaluating the already-deferred job does not overwrite its saved original 0.
+        assert_eq!(b.after_job(10, 500, 0x2000, 11), None);
+        // Next frame runs 0x2000, restores original 0, and resets spent budget.
+        assert_eq!(b.take_saved(0x2000), Some(0));
+        assert_eq!(b.take_saved(0x2000), None);
+        assert_eq!(b.after_job(11, 500, 0x3000, 11), None);
+        assert_eq!(b.jobs_run, 1);
+        assert_eq!(b.spent_us, 500);
+
+        // Single huge job (>= 3 ms) still ran itself and defers only the next job.
+        assert_eq!(b.after_job(12, MIP_FRAME_BUDGET_US + 4_000, 0x4000, 12), Some(13));
+        assert_eq!(b.jobs_run, 1);
+        // No next job -> never defers.
+        assert_eq!(b.after_job(12, 10_000, 0, 0), None);
+        // Already future-scheduled job is left untouched (wrap-safe at u32::MAX).
+        assert_eq!(b.after_job(u32::MAX, MIP_FRAME_BUDGET_US, 0x5000, 0), None);
+        assert_eq!(b.after_job(u32::MAX, MIP_FRAME_BUDGET_US, 0x6000, u32::MAX), Some(0));
+        assert_eq!(b.take_saved(0x6000), Some(u32::MAX));
+        assert_eq!(b.take_saved(0x4000), Some(12));
+
+        // Saved list cap fails safe rather than losing an original due word.
+        for i in 0..MIP_SAVED_DUE_CAP {
+            assert_eq!(b.after_job(20, MIP_FRAME_BUDGET_US, 0x10_000 + i * 0x100, 20), Some(21));
+        }
+        assert_eq!(b.after_job(20, MIP_FRAME_BUDGET_US, 0x99_0000, 20), None);
     }
 }
 

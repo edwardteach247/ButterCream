@@ -20,6 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 
+use crate::stall::NotedLock;
+
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
 /// big buffers cost more than the copies they saved.
@@ -781,8 +783,8 @@ const JOURNAL_PAGE_STRIPE_SHIFT: usize = WW_STRIPE_SHIFT - 16; // 1024 * 64 KiB 
 const JOURNAL_SHARDS: usize = WW_SHARDS;
 static WRITE_WATCH_LOCKS: [CacheAligned<Mutex<()>>; WW_SHARDS] =
     [const { CacheAligned(Mutex::new(())) }; WW_SHARDS];
-static JOURNALS: [CacheAligned<RwLock<crate::shadow::cold_skip::Written>>; JOURNAL_SHARDS] =
-    [const { CacheAligned(RwLock::new(crate::shadow::cold_skip::Written::new())) }; JOURNAL_SHARDS];
+static JOURNALS: [NotedLock<RwLock<crate::shadow::cold_skip::Written>>; JOURNAL_SHARDS] =
+    [const { NotedLock::new(RwLock::new(crate::shadow::cold_skip::Written::new())) }; JOURNAL_SHARDS];
 /// With `LARP_DIRTY_4K`: `(last_ask, prev_ask, mask_4k)` per 64 KiB page for
 /// writes reported by `GetWriteWatch`, sharded identically to [`JOURNALS`].
 static SUB_JOURNALS: [CacheAligned<RwLock<BTreeMap<usize, (u64, u64, u16)>>>; JOURNAL_SHARDS] =
@@ -851,7 +853,7 @@ fn journal_shard_read(shard: usize) -> std::sync::RwLockReadGuard<'static, crate
             g
         }
     };
-    crate::stall::took(1);
+    lock.took();
     g
 }
 
@@ -872,7 +874,7 @@ fn journal_shard_write(shard: usize) -> std::sync::RwLockWriteGuard<'static, cra
             g
         }
     };
-    crate::stall::took(1);
+    lock.took();
     g
 }
 
@@ -2555,7 +2557,7 @@ fn hot() -> Option<std::time::Duration> {
     })
 }
 
-static GUARDS: RwLock<Guards> = RwLock::new(Guards {
+static GUARDS: NotedLock<RwLock<Guards>> = NotedLock::new(RwLock::new(Guards {
     protected: PageBits::new(),
     clean: PageBits::new(),
     absent: PageBits::new(),
@@ -2567,7 +2569,7 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     views: BTreeSet::new(),
     guarded_at: BTreeMap::new(),
     hot: BTreeMap::new(),
-});
+}));
 
 const BITS_WORDS: usize = 1 << 10;
 const BITS_PIECES: usize = 1 << 15;
@@ -2875,7 +2877,7 @@ fn guards_read() -> std::sync::RwLockReadGuard<'static, Guards> {
             g
         }
     };
-    crate::stall::took(0);
+    GUARDS.took();
     g
 }
 
@@ -2953,7 +2955,7 @@ fn guards_mut() -> GuardsMut {
             g
         }
     };
-    crate::stall::took(0);
+    GUARDS.took();
     GuardsMut(g)
 }
 
@@ -2961,6 +2963,17 @@ fn guards_mut() -> GuardsMut {
 /// for the guards' lock and the journal's (microseconds), and the waits of
 /// 100 us or more.
 pub(crate) static LOCK_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// For [`crate::stall`]: who last took the guards' lock and the journal's
+/// (latest shard by coarse timestamp, zero shared cache-line writes on hot path).
+pub(crate) fn lock_takers() -> [(u64, u64); 2] {
+    let journal = JOURNALS
+        .iter()
+        .map(NotedLock::taker)
+        .max_by_key(|&(thread, at)| (at, thread))
+        .unwrap_or((0, 0));
+    [GUARDS.taker(), journal]
+}
 
 /// For [`crate::stall`]: whether the guards' lock and the journal's are
 /// held now, and what can be seen without waiting (reads in place and
