@@ -749,10 +749,18 @@ pub(crate) fn async_compute_kill_switch_on() -> bool {
     *ON.get_or_init(|| parse_async_compute_switch(std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref()))
 }
 
-/// Burn-in kill-switch for `NS3-9.2` cross-frame tail overlap (`LARP_TAIL_OVERLAP=0` disables).
+/// Parses `LARP_TAIL_OVERLAP` opt-in switch (default OFF until `NS3-9.2` fixes
+/// `TailQueue` cross-queue `GRAPHICS`/NGX fence safety for `BNT-185`).
+pub(crate) fn parse_tail_overlap_switch(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Opt-in gate for `NS3-9.2` cross-frame tail overlap (`LARP_TAIL_OVERLAP=1` enables).
+/// Default OFF (`BNT-185`): routing `dlss-rr` post-RR lists onto `TailQueue` while
+/// `host.rs` signals `GRAPHICS` ahead of `tq.done` hangs `0x887A0006` on Turing & Blackwell.
 pub(crate) fn tail_overlap_kill_switch_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_async_compute_switch(std::env::var("LARP_TAIL_OVERLAP").ok().as_deref()))
+    *ON.get_or_init(|| parse_tail_overlap_switch(std::env::var("LARP_TAIL_OVERLAP").ok().as_deref()))
 }
 
 static RESIZING_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -1882,6 +1890,12 @@ mod tests {
         assert!(parse_async_compute_switch(Some("1")));
         assert!(!parse_async_compute_switch(Some("0")));
         assert!(!parse_async_compute_switch(Some("off")));
+        assert!(!parse_tail_overlap_switch(None));
+        assert!(!parse_tail_overlap_switch(Some("0")));
+        assert!(!parse_tail_overlap_switch(Some("off")));
+        assert!(parse_tail_overlap_switch(Some("1")));
+        assert!(parse_tail_overlap_switch(Some("true")));
+        assert!(parse_tail_overlap_switch(Some("on")));
     }
 
     #[test]
