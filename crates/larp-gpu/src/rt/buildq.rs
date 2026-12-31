@@ -1155,6 +1155,52 @@ static RUNNING: Mutex<VecDeque<(u64, crate::cardzones::Sending, IdleList)>> = Mu
 /// Fence value of `RUNNING.front()` (`0` when `RUNNING` is empty). Updated strictly under
 /// `RUNNING`'s lock so `retire()` skips locking whenever `RUNNING` is empty or `done < front`.
 static RUNNING_FRONT: AtomicU64 = AtomicU64::new(0);
+/// Cached highest completed value on `buildq`'s fence so `host::retire_as` never needs
+/// a COM `GetCompletedValue` call on the hot path (`BNT-165`).
+static RUNNING_COMPLETED_CACHED: AtomicU64 = AtomicU64::new(0);
+/// Non-zero while `launch_ready` is between `queue_execute` and pushing `sig` to `RUNNING`
+/// (exact mirror of `host::SUBMIT_PRE_START`, `BNT-165`).
+static LAUNCH_PRE_START: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+const fn buildq_retire_target(pre_start: bool, signaled: u64, completed: u64) -> Option<u64> {
+    if pre_start {
+        Some(signaled.saturating_add(1))
+    } else if signaled > completed {
+        Some(signaled)
+    } else {
+        None
+    }
+}
+
+/// Returns a `buildq` fence target when an async-compute RT build list is launching
+/// or still executing on `buildq`'s independent queue (`None` when disabled or idle;
+/// 2 atomic loads on the fast path, `BNT-165`).
+#[inline]
+pub(crate) fn running_fence_target() -> Option<u64> {
+    let pre_start = LAUNCH_PRE_START.load(Ordering::SeqCst) != 0;
+    if !pre_start && RUNNING_FRONT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let q = QUEUE.get().and_then(|q| q.as_ref())?;
+    let completed = RUNNING_COMPLETED_CACHED.load(Ordering::Acquire);
+    let signaled = q.signaled.load(Ordering::SeqCst);
+    buildq_retire_target(pre_start, signaled, completed)
+}
+
+/// True iff `buildq`'s independent compute fence has reached `target` (or `buildq` is absent).
+#[inline]
+pub(crate) fn is_target_done(target: u64) -> bool {
+    if target == 0 || RUNNING_COMPLETED_CACHED.load(Ordering::Acquire) >= target {
+        return true;
+    }
+    let Some(q) = QUEUE.get().and_then(|q| q.as_ref()) else {
+        return true;
+    };
+    let done = q.poll_completed();
+    RUNNING_COMPLETED_CACHED.fetch_max(done, Ordering::Release);
+    done >= target
+}
 
 fn take_list() -> Option<Box<HostList>> {
     let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -1705,6 +1751,15 @@ mod rt_gfx_tiles_tests {
         assert_eq!((m_cmp, o_cmp), (Some(9), 42));
         assert_eq!(compute_launch_wait_vals(c, m_cmp, o_cmp), [42, 9]);
     }
+
+    #[test]
+    fn buildq_retire_target_covers_pre_start_and_in_flight() {
+        assert_eq!(super::buildq_retire_target(false, 0, 0), None);
+        assert_eq!(super::buildq_retire_target(false, 10, 10), None);
+        assert_eq!(super::buildq_retire_target(false, 12, 10), Some(12));
+        assert_eq!(super::buildq_retire_target(true, 10, 10), Some(11));
+        assert_eq!(super::buildq_retire_target(true, 12, 10), Some(13));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1744,6 +1799,14 @@ fn launch_ready(
         && (gfx_rt_pending
             || gfx_rt_submitted_fence > q.waited_src[crate::queues::GRAPHICS].load(Ordering::Acquire));
     let mut gfx_wait_target = 0u64;
+    struct PreStartGuard;
+    impl Drop for PreStartGuard {
+        fn drop(&mut self) {
+            LAUNCH_PRE_START.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    LAUNCH_PRE_START.fetch_add(1, Ordering::SeqCst);
+    let _pre_guard = PreStartGuard;
     // SAFETY: closed compute list; `wait_vals` and `rt_tiles` were signalled ahead of this call.
     let mut sending = crate::cardzones::Sending::default();
     let sent = (|| -> windows::core::Result<()> {
@@ -1845,7 +1908,7 @@ fn launch_ready(
     }
     // Publish fence value BEFORE `signaled` and before decrementing `PENDING_UNLAUNCHED`.
     p.fence.store(sig, Ordering::Release);
-    q.signaled.store(sig, Ordering::Release);
+    q.signaled.store(sig, Ordering::SeqCst);
     drop(value);
     p.launched.store(true, Ordering::Release);
     p.post_launched.store(true, Ordering::Release);
@@ -1861,6 +1924,7 @@ fn launch_ready(
             RUNNING_FRONT.store(sig, Ordering::Release);
         }
     }
+    drop(_pre_guard);
     maybe_log_wait_stats();
 }
 
@@ -1881,6 +1945,7 @@ fn retire(q: &Queue) {
         return;
     }
     let done = q.poll_completed();
+    RUNNING_COMPLETED_CACHED.fetch_max(done, Ordering::Release);
     if done < front {
         return;
     }
@@ -1913,6 +1978,7 @@ fn retire(q: &Queue) {
         }
     }
     reap.flush();
+    crate::host::drain_retired_buildq();
 }
 
 /// Fallback if a synchronous submission ever carries RT build boundaries.

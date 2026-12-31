@@ -5797,6 +5797,82 @@ pub(crate) fn drain_retired_tiles(host: &Host) {
     }
 }
 
+struct RetiredBuildqEntry {
+    buildq_target: u64,
+    original_stamp: Option<u64>,
+    object: RetiredListObj,
+}
+
+static RETIRED_BUILDQ: Mutex<std::collections::VecDeque<RetiredBuildqEntry>> =
+    Mutex::new(std::collections::VecDeque::new());
+static RETIRED_BUILDQ_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn push_retired_buildq(buildq_target: u64, original_stamp: Option<u64>, object: RetiredListObj) {
+    let mut q = RETIRED_BUILDQ.lock().unwrap_or_else(|e| e.into_inner());
+    q.push_back(RetiredBuildqEntry {
+        buildq_target,
+        original_stamp,
+        object,
+    });
+    RETIRED_BUILDQ_COUNT.store(q.len(), Ordering::Release);
+}
+
+/// Promotes objects held behind `rt::buildq`'s independent async-compute fence once
+/// `buildq::is_fence_done(target)` holds (`BNT-165`), reusing their original `retire_at()`
+/// stamp so nothing can be freed while an RT build list executes even if `LIVE_LISTS`
+/// evicted or `LARP_HOLD_FREED=0`.
+pub(crate) fn drain_retired_buildq() {
+    if RETIRED_BUILDQ_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut ready = Vec::new();
+    {
+        let mut q = RETIRED_BUILDQ.lock().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < q.len() {
+            if crate::rt::buildq::is_target_done(q[i].buildq_target) {
+                if let Some(entry) = q.remove(i) {
+                    ready.push((entry.original_stamp, entry.object));
+                }
+            } else {
+                i += 1;
+            }
+        }
+        RETIRED_BUILDQ_COUNT.store(q.len(), Ordering::Release);
+    }
+    let finished = FINISHED.load(Ordering::Acquire);
+    for (original_stamp, obj) in ready {
+        let stamp = resolve_retired_tile_stamp(original_stamp, finished);
+        match obj {
+            RetiredListObj::Plain(r) => match stamp {
+                Some(s) => {
+                    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+                    if retirebuckets::on() {
+                        let len = retirebuckets::retire(s, r);
+                        RETIRED_COUNT.store(len, Ordering::Release);
+                    } else {
+                        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+                        retired.push((s, r));
+                        RETIRED_COUNT.store(retired.len(), Ordering::Release);
+                    }
+                }
+                None => {
+                    RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+                    drop(r);
+                }
+            },
+            RetiredListObj::Release(bytes, any) => match stamp {
+                Some(s) => retire_release_boxed(Some(s), bytes, any),
+                None => {
+                    RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+                    reap_now_boxed(bytes, any);
+                }
+            },
+        }
+    }
+}
+
 fn push_retired_for_lists(stamp: u64, bytes: u64, obj: RetiredListObj) {
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     HELD_FOR_LISTS[HELD_N].fetch_add(1, Ordering::Relaxed);
@@ -5844,6 +5920,12 @@ pub(crate) fn retire_as<T: 'static>(kind: Retiring, bytes: u64, object: T) {
             return;
         }
     }
+    if kind.held_by_heaps_hold()
+        && let Some(bt) = crate::rt::buildq::running_fence_target()
+    {
+        push_retired_buildq(bt, retire_at(), RetiredListObj::Plain(Retired(Box::new(object))));
+        return;
+    }
     let Some(started) = retire_at() else {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
@@ -5878,6 +5960,12 @@ pub(crate) fn retire_as_release<T: Send + 'static>(kind: Retiring, bytes: usize,
             );
             return;
         }
+    }
+    if kind.held_by_heaps_hold()
+        && let Some(bt) = crate::rt::buildq::running_fence_target()
+    {
+        push_retired_buildq(bt, retire_at(), RetiredListObj::Release(bytes, Box::new(object)));
+        return;
     }
     retire_release(bytes, object);
 }
@@ -6415,6 +6503,9 @@ fn bury_inner(finished: u64, from_land: bool, allow_overflow: bool) {
     {
         drain_retired_tiles(host);
     }
+    if RETIRED_BUILDQ_COUNT.load(Ordering::Acquire) > 0 {
+        drain_retired_buildq();
+    }
     let bucketed = retirebuckets::on();
     let (pieces_held_bytes, pieces_held_objects) = crate::pieces::resting_lists_held();
     let retired_lists_non_empty = RETIRED_LISTS_COUNT.load(Ordering::Acquire) > 0;
@@ -6436,14 +6527,19 @@ fn bury_inner(finished: u64, from_land: bool, allow_overflow: bool) {
             let mut lists = RETIRED_LISTS.lock().unwrap_or_else(|e| e.into_inner());
             let (_, oldest) = live_list_watermark();
             let at = retire_at().unwrap_or_else(|| STARTED.load(Ordering::Acquire));
+            let buildq_target = crate::rt::buildq::running_fence_target();
             let (mut n, mut bytes) = (0u64, 0u64);
             while lists.front().is_some_and(|(stamp, ..)| *stamp < oldest) {
                 if let Some((_, b, obj)) = lists.pop_front() {
                     n += 1;
                     bytes += b;
-                    match obj {
-                        RetiredListObj::Plain(r) => promoted_plain.push((at, r)),
-                        RetiredListObj::Release(rb, any) => promoted_release.push((at, rb, any)),
+                    if let Some(bt) = buildq_target {
+                        push_retired_buildq(bt, Some(at), obj);
+                    } else {
+                        match obj {
+                            RetiredListObj::Plain(r) => promoted_plain.push((at, r)),
+                            RetiredListObj::Release(rb, any) => promoted_release.push((at, rb, any)),
+                        }
                     }
                 }
             }
