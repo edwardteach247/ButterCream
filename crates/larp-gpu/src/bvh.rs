@@ -119,13 +119,7 @@ fn scan_packed_block_records(slice: &[u8]) -> u64 {
 /// Always verifies the live 8-byte header `[d0, d1]` so a cleared/mutated header never
 /// returns a stale byte extent, and uses a zero-alloc stack buffer for `blocks <= 32`.
 fn inspect_packed_indices_with_key(ib: u64, sys: u64, piece_key: Option<(u64, u64)>) -> PackedIndices {
-    let prof = crate::rt::p78_prof_enabled();
-    let t_hdr = prof.then(std::time::Instant::now);
-    let hdr = read_known::<[u32; 2]>(sys);
-    if let Some(t) = t_hdr {
-        crate::rt::p78_record_insp_ns(1, t.elapsed().as_nanos() as u64);
-    }
-    let Some([d0, d1]) = hdr else {
+    let Some([d0, d1]) = read_known::<[u32; 2]>(sys) else {
         return PackedIndices::Unreadable;
     };
     if d1 > 0x1FFF_FFFF {
@@ -149,21 +143,12 @@ fn inspect_packed_indices_with_key(ib: u64, sys: u64, piece_key: Option<(u64, u6
                 .then_some(e.bytes)
         });
         if let Some(bytes) = hit {
-            if prof {
-                crate::rt::p78_record_insp(0);
-            }
             return PackedIndices::Bytes(bytes);
         }
-        if prof {
-            crate::rt::p78_record_insp(1);
-        }
-    } else if prof {
-        crate::rt::p78_record_insp(2);
     }
     let triangles = 12 + 16 * blocks;
     let indices = triangles + 4 * u64::from(d1);
     let rec_len = (blocks * 16) as usize;
-    let t_scan = prof.then(std::time::Instant::now);
     let (read_ok, furthest) = if rec_len <= 512 {
         let mut stack_buf = [0u8; 512];
         let slice = &mut stack_buf[..rec_len];
@@ -186,9 +171,6 @@ fn inspect_packed_indices_with_key(ib: u64, sys: u64, piece_key: Option<(u64, u6
         })
     };
     let bytes = indices + 2 * furthest + 256 + 4;
-    if let Some(t) = t_scan {
-        crate::rt::p78_record_insp_ns(2, t.elapsed().as_nanos() as u64);
-    }
     if read_ok && let Some((piece_id, content_gen)) = piece_key {
         let slot = packed_ib_cache_slot(ib);
         PACKED_IB_TLS.with(|cell| {
@@ -213,11 +195,7 @@ fn inspect_packed_indices_with_key(ib: u64, sys: u64, piece_key: Option<(u64, u6
 /// byte extent or an implausible triangle count.
 pub(crate) fn inspect_packed_indices(ib: u64) -> PackedIndices {
     // A piece's address is not memory: its system copy is read (`crate::pieces`).
-    let t_pc = crate::rt::p78_prof_enabled().then(std::time::Instant::now);
     let (sys, piece_key) = crate::pieces::readable_packed_indices(ib, 12);
-    if let Some(t) = t_pc {
-        crate::rt::p78_record_insp_ns(0, t.elapsed().as_nanos() as u64);
-    }
     inspect_packed_indices_with_key(ib, sys, piece_key)
 }
 
