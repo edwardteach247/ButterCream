@@ -31081,11 +31081,13 @@ impl Host {
                 crate::queues::untold_send(kind);
             }
         }
-        self.tiles_send(true, |queue| moves.send(queue, &sent));
+        self.tiles_send_after_uploads(true, |queue| moves.send(queue, &sent));
         self.geometry_tiles_sent();
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
-        retire_as(Retiring::PlacedHeap, 0, moves.old);
+        // Wait for both `tiles_fence` (UpdateTileMappings) and the current GRAPHICS
+        // epoch before recycling old `CREATE_NOT_ZEROED` `CardGeometry` tiles (BNT-190).
+        retire_release_behind_tiles(self.tiles_sent_value(), false, moves.old);
     }
 
     /// The copy queue runs nothing sent to it from here on before the

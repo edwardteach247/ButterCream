@@ -808,7 +808,8 @@ impl Drop for DeferredPark {
             });
             return;
         }
-        match insert_into_shard_front(self.key, texture, self.bytes, 0, self.state, cap) {
+        let started = crate::host::submissions().0;
+        match insert_into_shard_front(self.key, texture, self.bytes, started, self.state, cap) {
             Ok((mut evicted, total_after)) => {
                 PARK_DEFERRED_OK.fetch_add(1, Relaxed);
                 if total_after > cap {
