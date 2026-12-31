@@ -2129,11 +2129,14 @@ impl CrossFrameSplitter {
                 ledger.add_tail_list(&desc.touch);
             }
 
-            // Lists with RT boundaries or CPU write-backs serialize cleanly on EngineGraphics
-            // after waiting for the RR compute fence and latch `tail_rejoined` so later
-            // lists stay on EngineGraphics instead of ping-ponging back to TailGraphics.
+            // Lists with RT boundaries serialize on EngineGraphics and latch `tail_rejoined`
+            // so later lists stay on EngineGraphics instead of ping-ponging back to TailGraphics.
+            // Lists with only CPU readbacks (`has_cpu_readback`) stay on EngineGraphics so
+            // `land()` fires on the GRAPHICS fence, WITHOUT latching `tail_rejoined`, so later
+            // pure post-FX/UI submits can still route to TailGraphics behind `execute_tail_list`'s
+            // `GRAPHICS -> hand` fence (`NS3-9.2`).
             if self.tail_rejoined || desc.has_rt_boundary || desc.has_cpu_readback {
-                if !self.tail_rejoined {
+                if !self.tail_rejoined && desc.has_rt_boundary {
                     self.tail_rejoined = true;
                     counters.ends_serialized = counters.ends_serialized.saturating_add(1);
                 }
