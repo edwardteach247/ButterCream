@@ -25261,10 +25261,19 @@ impl Host {
                 ) {
                     self.queue_op(queue);
                     // SAFETY: our host queue and the other host queue's fence at an already-signalled value.
+                    let _gfx_lock = (queue == crate::queues::GRAPHICS).then(lock_graphics_queue);
                     if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.fences[other], target) } {
                         fail(format_args!("host queue could not wait for other host queue ({e})"));
                     }
+                    drop(_gfx_lock);
                     self.causal_clock.record_wait(queue, other, target);
+                    {
+                        let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
+                        if target > waited[queue] {
+                            waited[queue] = target;
+                            self.waited_atomic[queue].store(target, Ordering::Release);
+                        }
+                    }
                     ahead_waited = true;
                 }
             }
@@ -25308,9 +25317,11 @@ impl Host {
                     ) {
                         self.queue_op(queue);
                         // SAFETY: our queue and the copy queue's fence.
+                        let _gfx_lock = (queue == crate::queues::GRAPHICS).then(lock_graphics_queue);
                         if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.copy_fence, value) } {
                             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
                         }
+                        drop(_gfx_lock);
                         self.causal_clock.record_wait(queue, crate::queue::CAUSAL_COPY, value);
                         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
                         waited_copy = true;
@@ -25331,9 +25342,11 @@ impl Host {
                     ) {
                         self.queue_op(queue);
                         // SAFETY: our queue and the stream copy queue's fence.
+                        let _gfx_lock = (queue == crate::queues::GRAPHICS).then(lock_graphics_queue);
                         if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.stream_copy_fence, s_val) } {
                             fail(format_args!("a host queue could not be told to wait for the stream copy queue ({e})"));
                         }
+                        drop(_gfx_lock);
                         self.causal_clock.record_wait(queue, crate::queue::CAUSAL_STREAM, s_val);
                         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
                         waited_stream = true;
@@ -25575,9 +25588,11 @@ impl Host {
         }
         self.queue_op(queue);
         // SAFETY: our queue and upload fence at an already-queued/signalled value.
+        let _gfx_lock = (queue == crate::queues::GRAPHICS).then(lock_graphics_queue);
         if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.upload_fence, target) } {
             fail(format_args!("a host queue could not wait for the async upload queue ({e})"));
         }
+        drop(_gfx_lock);
         self.causal_clock.record_wait(queue, crate::queue::CAUSAL_UPLOAD, target);
         UPLOAD_WAITS[0].fetch_add(1, Ordering::Relaxed);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_UPLOAD);
@@ -29192,8 +29207,11 @@ impl Host {
                     crate::queues::WHY_SEND,
                 );
                 self.queue_op(crate::queues::GRAPHICS);
-                queue_execute(graphics, &lists);
-                queue_signal(graphics, &fence, sent)?;
+                {
+                    let _gfx_lock = lock_graphics_queue();
+                    queue_execute(graphics, &lists);
+                    queue_signal(graphics, &fence, sent)?;
+                }
                 {
                     let mut mark = RELAY_FETCH.lock().unwrap_or_else(|e| e.into_inner());
                     let told = mark.as_ref().map_or(0, |m| m.told);
@@ -29815,9 +29833,11 @@ impl Host {
         self.queue_op(queue);
         // SAFETY: our queue and the other queue's fence, at a value whose
         // signal is on that queue.
+        let _gfx_lock = (queue == crate::queues::GRAPHICS).then(lock_graphics_queue);
         if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.fences[other], value) } {
             fail(format_args!("a host queue could not be told to wait for the other ({e})"));
         }
+        drop(_gfx_lock);
         self.causal_clock.record_wait(queue, other, value);
         waited[queue] = value;
         self.waited_atomic[queue].store(value, Ordering::Release);
@@ -30024,7 +30044,11 @@ impl Host {
             }
             self.queue_op(to);
             // SAFETY: our queue and already-signalled fence value on `from`.
-            match unsafe { queue_wait(&self.queues[to], &self.fences[from], value) } {
+            let wait_res = {
+                let _gfx_lock = (to == crate::queues::GRAPHICS).then(lock_graphics_queue);
+                unsafe { queue_wait(&self.queues[to], &self.fences[from], value) }
+            };
+            match wait_res {
                 Ok(()) => {
                     self.causal_clock.record_wait(to, from, value);
                     let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
