@@ -61,6 +61,10 @@ const MIN_GPU_UTIL_PCT_FOR_SLEEP: u64 = 95;
 const MAX_CAPPED_FPS: u32 = 240;
 /// EMA shift (`alpha = 1 / 8`).
 const EMA_SHIFT: u32 = 3;
+/// Samples required before clamping isolated GPU hitches (`A-38`).
+const GPU_EMA_WARMUP_SAMPLES: u64 = 8;
+/// Floor for the post-warmup hitch clamp (`prev_ema * 2.max(40_000)` us).
+const GPU_EMA_CLAMP_MIN_US: u64 = 40_000;
 /// Asymmetric MAD fast-attack shift (`alpha = 1 / 2` on upward deviation spikes).
 const MAD_ATTACK_SHIFT: u32 = 1;
 /// Asymmetric MAD slow-decay shift (`alpha = 1 / 16` as frame variance settles).
@@ -445,6 +449,7 @@ pub(crate) struct PresentPacer {
     render_start_ns: AtomicU64,
     gpu_tail_ema_us: AtomicU64,
     gpu_mad_us: AtomicU64,
+    gpu_samples: AtomicU64,
     render_cpu_ema_us: AtomicU64,
     frame_wall_ema_us: AtomicU64,
     adaptive_margin_us: AtomicU64,
@@ -476,6 +481,7 @@ impl PresentPacer {
             render_start_ns: AtomicU64::new(0),
             gpu_tail_ema_us: AtomicU64::new(0),
             gpu_mad_us: AtomicU64::new(0),
+            gpu_samples: AtomicU64::new(0),
             render_cpu_ema_us: AtomicU64::new(0),
             frame_wall_ema_us: AtomicU64::new(0),
             adaptive_margin_us: AtomicU64::new(0),
@@ -824,15 +830,24 @@ impl PresentPacer {
             // inflated wall-span gaps into true HW GPU utilization.
             self.gpu_tail_ema_us.store(gpu_us, Release);
             self.gpu_mad_us.store(0, Release);
+            self.gpu_samples.store(1, Release);
             return;
         }
+        let samples = self.gpu_samples.fetch_add(1, AcqRel);
         let mut prev_ema = 0u64;
+        let mut clamped_us = gpu_us;
         let _ = self.gpu_tail_ema_us.fetch_update(AcqRel, Acquire, |prev| {
             prev_ema = prev;
-            Some(ema_update(prev, gpu_us))
+            clamped_us = if samples >= GPU_EMA_WARMUP_SAMPLES && prev > 0 {
+                let cap = prev.saturating_mul(2).max(GPU_EMA_CLAMP_MIN_US);
+                gpu_us.min(cap)
+            } else {
+                gpu_us
+            };
+            Some(ema_update(prev, clamped_us))
         });
         if prev_ema > 0 {
-            let abs_dev = gpu_us.abs_diff(prev_ema);
+            let abs_dev = clamped_us.abs_diff(prev_ema);
             let _ = self.gpu_mad_us.fetch_update(AcqRel, Acquire, |prev| {
                 Some(asymmetric_mad_update(prev, abs_dev))
             });
@@ -1880,5 +1895,41 @@ mod tests {
             pacer.gpu_tail_ema_us.load(Acquire),
             pacer.gpu_time_from_wall_span.load(Acquire),
         ));
+    }
+
+    #[test]
+    fn gpu_ema_and_mad_clamp_isolated_hitches_after_warmup() {
+        let pacer = PresentPacer::new();
+        // Warm up with 8 steady 10 ms HW GPU samples.
+        for _ in 0..GPU_EMA_WARMUP_SAMPLES {
+            pacer.note_hw_gpu_us_on(10_000);
+        }
+        let ema_before = pacer.gpu_tail_ema_us.load(Acquire);
+        let mad_before = pacer.gpu_mad_us.load(Acquire);
+        assert_eq!(ema_before, 10_000);
+        assert_eq!(mad_before, 0);
+
+        // An isolated 249 ms hitch must clamp to `prev_ema * 2.max(40_000)` = 40_000 us.
+        pacer.note_hw_gpu_us_on(249_000);
+        let want_ema = ema_update(ema_before, 40_000);
+        let want_mad = asymmetric_mad_update(mad_before, 40_000u64.abs_diff(ema_before));
+        assert_eq!(pacer.gpu_tail_ema_us.load(Acquire), want_ema);
+        assert_eq!(pacer.gpu_mad_us.load(Acquire), want_mad);
+
+        // Slow GPUs (e.g. 60 ms steady frames) still clamp at `2 * prev` = 120 ms rather than 40 ms.
+        let slow = PresentPacer::new();
+        for _ in 0..GPU_EMA_WARMUP_SAMPLES {
+            slow.note_hw_gpu_us_on(60_000);
+        }
+        assert_eq!(slow.gpu_tail_ema_us.load(Acquire), 60_000);
+        slow.note_hw_gpu_us_on(200_000);
+        assert_eq!(
+            slow.gpu_tail_ema_us.load(Acquire),
+            ema_update(60_000, 120_000)
+        );
+        // Switching sample sources resets warmup so a new regime re-seeds cleanly.
+        slow.note_gpu_timer_us_on(12_000);
+        assert_eq!(slow.gpu_tail_ema_us.load(Acquire), 12_000);
+        assert_eq!(slow.gpu_samples.load(Acquire), 1);
     }
 }
