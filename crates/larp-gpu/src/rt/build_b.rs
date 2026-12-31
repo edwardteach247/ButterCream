@@ -889,7 +889,7 @@ pub extern "C" fn larp_rt_build_b_dispatch_batch(
     };
     if !enabled() {
         if direct_batch_enabled() {
-            return dispatch_direct_batch(cmd_list, title_ridx, num_consts, items, count);
+            return dispatch_direct_batch(cmd_list, title_pso, title_ridx, num_consts, items, count);
         }
         return 0;
     }
@@ -1219,32 +1219,55 @@ pub extern "C" fn larp_rt_build_b_dispatch_batch(
 /// with ZERO GPU arg buffers, ZERO `CopyBufferRegion`, and ZERO Enhanced Barriers.
 fn dispatch_direct_batch(
     cmd_list: *mut std::ffi::c_void,
+    title_pso: usize,
     title_ridx: u32,
     num_consts: u32,
     items: *const RtBuildDispatchItem,
     count: usize,
 ) -> u32 {
+    static DIRECT_FB: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+    let fail = |reason: usize| -> u32 {
+        DIRECT_FB[reason.min(10)].fetch_add(1, Ordering::Relaxed);
+        let total = DIRECT_HOST_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
+        if total == 100 {
+            tracing::info!(
+                args = DIRECT_FB[0].load(Ordering::Relaxed),
+                vtbl = DIRECT_FB[1].load(Ordering::Relaxed),
+                split = DIRECT_FB[2].load(Ordering::Relaxed),
+                no_pso = DIRECT_FB[3].load(Ordering::Relaxed),
+                pso_flags = DIRECT_FB[4].load(Ordering::Relaxed),
+                struct_idx = DIRECT_FB[5].load(Ordering::Relaxed),
+                no_user_data = DIRECT_FB[6].load(Ordering::Relaxed),
+                const_plan = DIRECT_FB[7].load(Ordering::Relaxed),
+                group_base = DIRECT_FB[8].load(Ordering::Relaxed),
+                bind = DIRECT_FB[10].load(Ordering::Relaxed),
+                title_pso,
+                title_ridx,
+                num_consts,
+                count,
+                "rt::build_b: direct host batch first-100 fallback reason breakdown"
+            );
+        }
+        0
+    };
     if cmd_list.is_null()
         || title_ridx > u8::MAX as u32
         || !(1..=4).contains(&num_consts)
         || items.is_null()
         || count < 2
     {
-        DIRECT_HOST_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-        return 0;
+        return fail(0);
     }
     let hooks = crate::list::direct_list_hooks();
     // SAFETY: title command lists are COM objects whose first word is their vtable pointer.
     let vtbl = unsafe { cmd_list.cast::<usize>().read() };
     if vtbl != hooks.vtable_std && vtbl != hooks.vtable_newer {
-        DIRECT_HOST_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-        return 0;
+        return fail(1);
     }
     // `offset_of!(List, split_active) == 0x980`; never bypass an active split encoder.
     let split_active = unsafe { cmd_list.cast::<u8>().add(0x980).read() != 0 };
     if split_active {
-        DIRECT_HOST_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-        return 0;
+        return fail(2);
     }
     let ridx_u8 = title_ridx as u8;
     // SAFETY: caller supplies `count` initialized `RtBuildDispatchItem` records.
@@ -1252,14 +1275,19 @@ fn dispatch_direct_batch(
     let tiny_sim = crate::draw::infinite_gpu_sim() == crate::draw::InfiniteGpuSim::Tiny;
 
     let mut emitted = false;
+    let mut reason = 3usize;
     crate::list::with_state(cmd_list.cast::<crate::object::Object>(), |list, state| {
         let Some(p) = state.resolve_pipeline() else {
+            reason = 3;
             return;
         };
+        if p.group_base.is_some() {
+            reason = 8;
+            return;
+        }
         if !p.compute
             || p.stages.len() != 1
             || p.ser.is_some()
-            || p.group_base.is_some()
             || p.window_visibility_barrier
             || p.post_temporal_barrier
             || p.rt_gather_primary_far
@@ -1270,6 +1298,7 @@ fn dispatch_direct_batch(
                     .iter()
                     .any(|s| crate::barriers::is_exposure_sums(&s.shader.hash)))
         {
+            reason = 4;
             return;
         }
         let cache_key = PlanCacheKey {
@@ -1318,6 +1347,9 @@ fn dispatch_direct_batch(
             host_param_u8,
         } = cached
         else {
+            if let CachedDirectPlan::Rejected(why) = cached {
+                reason = why;
+            }
             return;
         };
         // Flush any deferred Loom barriers BEFORE binding (`id=1003` safety).
@@ -1327,6 +1359,7 @@ fn dispatch_direct_batch(
             state.host_compute_lost();
         }
         if !state.bind(list, p, true) {
+            reason = 10;
             return;
         }
         state.sync_cbvs(list, true);
@@ -1393,8 +1426,7 @@ fn dispatch_direct_batch(
         }
         1
     } else {
-        DIRECT_HOST_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-        0
+        fail(reason)
     }
 }
 
