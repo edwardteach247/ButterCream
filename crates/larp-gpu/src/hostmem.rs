@@ -500,15 +500,28 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, warn_first: bool) {
             .iter()
             .map(|&(p, b)| {
                 if p == Pool::Streamed {
-                    let (hits, misses, parked) = crate::texheap::make::stats();
+                    let s = crate::texheap::make::stats_detail();
                     format!(
-                        "{} {} (kept mip textures {}, recycled park {} [{} hits/{} misses])",
+                        "{} {} (kept mip textures {}, recycled park {} [{} hits/{} misses (empty={} fence={} cont={}) park_drop(max={} q={} st={} cont={} cap={}) def(in={} ok={} ref={} cap={} cont={})])",
                         p.name(),
                         mb(b),
                         mb(kept),
-                        mb(parked),
-                        hits,
-                        misses
+                        mb(s.parked_bytes),
+                        s.hits,
+                        s.misses,
+                        s.miss_empty,
+                        s.miss_fence,
+                        s.miss_contended,
+                        s.park_drop_over_max,
+                        s.park_drop_queued,
+                        s.park_drop_state,
+                        s.park_drop_contended,
+                        s.evict_cap_drops,
+                        s.park_deferred,
+                        s.park_deferred_ok,
+                        s.park_deferred_ref,
+                        s.park_deferred_cap,
+                        s.park_deferred_contended,
                     )
                 } else if p == Pool::Copies {
                     let (slab_live, slab_res) = crate::ownedslab::stage0_bytes();

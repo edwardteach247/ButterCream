@@ -71,17 +71,21 @@ const TIER_HIGH_CAP_16G: u64 = 256 << 20;
 const TIER_HIGH_CAP_12G: u64 = 64 << 20;
 const TIER_MID_CAP_12G: u64 = 48 << 20;
 const TIER_TIGHT_CAP_12G: u64 = 32 << 20;
-/// Bounded tiny-texture floor (`BNT-181`): keeps `<= 64 KiB` (`pool=3` `SMALL_TINY_BASE`)
-/// textures recycled in `<= 4–8 MiB` (`< 0.2%` of VRAM) even on `<= 8 GiB` GPUs and
-/// near/over budget, bypassing fixed ~12–16 ms `CreatePlacedResource` WDDM lock spikes.
-/// Explicit `evict_for_budget` / OOM emergency reclaim still drains all shards to `0 MiB`.
-const TINY_FLOOR_MAX_ITEM: u64 = 64 << 10;
+/// Bounded tiny-texture floor (`BNT-181`/`BNT-179`): keeps `<= 128 KiB` (`pool=3..6`
+/// `SMALL_TINY_BASE` + `pool=7..8` `SMALL_MID_BASE`, matching `shim.cpp`'s
+/// `SMALL_MID_SPLIT_BYTES`) textures recycled in `<= 4–8 MiB` (`< 0.2%` of VRAM)
+/// even on `<= 8 GiB` GPUs and near/over budget, bypassing fixed ~12–55 ms
+/// `CreatePlacedResource` WDDM device-lock spikes that stall `Place::Execute` and
+/// `CardWait`. Routine soft/urgent trims preserve this floor; only true `is_oom`
+/// emergency reclaim or explicit `LARP_TEX_RECYCLE_MB=0` drains shards to `0 MiB`.
+const TINY_FLOOR_MAX_ITEM: u64 = 128 << 10;
 const TINY_FLOOR_CAP: u64 = 4 << 20;
+const TINY_FLOOR_CAP_5G: u64 = 6 << 20;
 const LOW_VRAM_SMALL_CAP: u64 = 8 << 20;
 const LOW_VRAM_5G_TARGET: u64 = 5 << 30;
 
 /// Auto-enable full `recycle` (`1`) on >= 16 GiB GPUs (VRAM target >= 13.5 GiB),
-/// bounded/dynamic `recycle` (`3`) on 10–13.5 GiB GPUs, and tiny `<= 64 KiB`
+/// bounded/dynamic `recycle` (`3`) on 10–13.5 GiB GPUs, and tiny `<= 128 KiB`
 /// `recycle` (`4`) on <= 8 GiB GPUs (4–8 MiB cap, `DeferredPark` enabled).
 fn default_mode_for_target(target: Option<u64>) -> u8 {
     const MID_VRAM_SMALL_RECYCLE: u64 = 9 << 30;
@@ -155,7 +159,7 @@ fn mode() -> u8 {
                 floor_mb = TINY_FLOOR_CAP >> 20,
                 max_kb = TINY_FLOOR_MAX_ITEM >> 10,
                 sharded,
-                "LARP_TEX_MAKE=auto(tiny-64k): bounded <=64KiB sharded texture recycler active for <=8GiB GPU"
+                "LARP_TEX_MAKE=auto(tiny-128k): bounded <=128KiB sharded texture recycler active for <=8GiB GPU"
             );
         }
         m
@@ -211,6 +215,29 @@ pub(crate) fn recycle_cap() -> u64 {
 /// - 12 GiB `75–84%` (not settling): `max_item = 512 KiB` (unpins `pools[1]`), `cap = 48 MiB`.
 /// - 12 GiB `85–94%` OR `settling`: `max_item = 128 KiB` (4K pools only), `cap = 32 MiB`.
 #[inline]
+fn tiny_floor_cap_for(target: Option<u64>, cap_override: Option<u64>) -> u64 {
+    let base = if target.is_some_and(|t| t < LOW_VRAM_5G_TARGET) {
+        TINY_FLOOR_CAP
+    } else {
+        TINY_FLOOR_CAP_5G
+    };
+    cap_override.map_or(base, |c| c.min(base))
+}
+
+/// Active tiny-texture floor preserved across routine soft/non-OOM urgent budget
+/// trims so `pool=3..8` (`<= 128 KiB`) shapes keep bypassing `CreatePlacedResource`
+/// WDDM lock convoys. Returns `0` when recycling or the floor is disabled.
+#[inline]
+pub(crate) fn tiny_floor_bytes() -> u64 {
+    let m = mode();
+    if m == 0 || m == 1 || m == 2 {
+        return 0;
+    }
+    let target = crate::cardmem::cached_figures().map(|f| f.target());
+    tiny_floor_cap_for(target, recycle_cap_override())
+}
+
+#[inline]
 fn dynamic_limits_for(
     m: u8,
     target: Option<u64>,
@@ -227,16 +254,15 @@ fn dynamic_limits_for(
             || used_pct.is_some_and(|pct| pct >= 95)
             || target.is_some_and(|t| t < LOW_VRAM_5G_TARGET)
         {
-            TINY_FLOOR_CAP
+            tiny_floor_cap_for(target, cap_override)
         } else {
-            LOW_VRAM_SMALL_CAP
+            cap_override.map_or(LOW_VRAM_SMALL_CAP, |c| c.min(LOW_VRAM_SMALL_CAP))
         };
-        let cap = cap_override.map_or(base_cap, |c| c.min(base_cap));
-        return (cap, TINY_FLOOR_MAX_ITEM.min(cap));
+        return (base_cap, TINY_FLOOR_MAX_ITEM.min(base_cap));
     }
     if over_target || used_pct.is_some_and(|pct| pct >= 95) {
         if m == 3 {
-            let cap = cap_override.map_or(TINY_FLOOR_CAP, |c| c.min(TINY_FLOOR_CAP));
+            let cap = tiny_floor_cap_for(target, cap_override);
             return (cap, TINY_FLOOR_MAX_ITEM.min(cap));
         }
         return (0, 0);
@@ -393,6 +419,12 @@ impl<T> Default for Shard<T> {
     }
 }
 
+enum PopReady<T> {
+    Hit(Parked<T>),
+    Empty,
+    NotReady,
+}
+
 impl<T> Shard<T> {
     #[inline]
     fn is_empty(&self) -> bool {
@@ -413,17 +445,24 @@ impl<T> Shard<T> {
     }
 
     /// Pops the front entry for `k` if its submission has already completed (`started <= finished`).
-    fn pop_ready(&mut self, k: Key, finished: u64) -> Option<Parked<T>> {
-        let q = self.by.get_mut(&k)?;
-        if q.front().is_none_or(|f| f.started > finished) {
-            return None;
+    fn pop_ready(&mut self, k: Key, finished: u64) -> PopReady<T> {
+        let Some(q) = self.by.get_mut(&k) else {
+            return PopReady::Empty;
+        };
+        let Some(front) = q.front() else {
+            return PopReady::Empty;
+        };
+        if front.started > finished {
+            return PopReady::NotReady;
         }
-        let p = q.pop_front()?;
+        let Some(p) = q.pop_front() else {
+            return PopReady::Empty;
+        };
         if q.is_empty() {
             self.by.remove(&k);
         }
         self.bytes = self.bytes.saturating_sub(p.bytes);
-        Some(p)
+        PopReady::Hit(p)
     }
 
     /// Pops the lowest-`seq` entry in this shard. Deferred re-parks take a
@@ -485,6 +524,19 @@ static MAX_PARKED_ITEM: AtomicU64 = AtomicU64::new(0);
 static MBZ: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+static MISS_EMPTY: AtomicU64 = AtomicU64::new(0);
+static MISS_FENCE: AtomicU64 = AtomicU64::new(0);
+static MISS_CONTENDED: AtomicU64 = AtomicU64::new(0);
+static PARK_DROP_OVER_MAX: AtomicU64 = AtomicU64::new(0);
+static PARK_DROP_QUEUED: AtomicU64 = AtomicU64::new(0);
+static PARK_DROP_STATE: AtomicU64 = AtomicU64::new(0);
+static PARK_DROP_CONTENDED: AtomicU64 = AtomicU64::new(0);
+static PARK_DEFERRED: AtomicU64 = AtomicU64::new(0);
+static PARK_DEFERRED_OK: AtomicU64 = AtomicU64::new(0);
+static PARK_DEFERRED_REF: AtomicU64 = AtomicU64::new(0);
+static PARK_DEFERRED_CAP: AtomicU64 = AtomicU64::new(0);
+static PARK_DEFERRED_CONTENDED: AtomicU64 = AtomicU64::new(0);
+static EVICT_CAP_DROPS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn shard_idx(k: Key) -> usize {
@@ -557,44 +609,68 @@ impl Drop for DeferredPark {
             return;
         }
         let (cap, max_item) = current_limits();
-        if self.bytes == 0
-            || self.bytes > max_item
-            || self.bytes > cap
-            || !valid_park_state(self.state)
-            || com_refcount(&texture) != 1
-        {
+        if self.bytes == 0 || self.bytes > max_item || self.bytes > cap || !valid_park_state(self.state) {
             drop(texture);
             return;
         }
-        if PARKED_BYTES.load(Relaxed).saturating_add(self.bytes) > cap {
+        if com_refcount(&texture) != 1 {
+            PARK_DEFERRED_REF.fetch_add(1, Relaxed);
             drop(texture);
             return;
         }
         let s = shard_idx(self.key);
-        let Ok(mut guard) = SHARDS[s].0.try_lock() else {
-            drop(texture);
-            return;
+        let mut evicted = Vec::new();
+        let total_after = {
+            let Ok(mut guard) = SHARDS[s].0.try_lock() else {
+                PARK_DEFERRED_CONTENDED.fetch_add(1, Relaxed);
+                drop(texture);
+                return;
+            };
+            let shard = guard.get_or_insert_with(Shard::default);
+            let mut cur_total = PARKED_BYTES.load(Relaxed);
+            let mut freed_here = 0u64;
+            while cur_total.saturating_sub(freed_here).saturating_add(self.bytes) > cap
+                && !shard.is_empty()
+            {
+                let Some(p) = shard.pop_oldest() else { break };
+                freed_here += p.bytes;
+                evicted.push(p.texture);
+            }
+            if freed_here > 0 {
+                if shard.is_empty() {
+                    NONEMPTY_MASK.fetch_and(!(1u64 << s), Release);
+                }
+                cur_total = sub_parked_bytes(freed_here);
+                EVICT_CAP_DROPS.fetch_add(evicted.len() as u64, Relaxed);
+            }
+            // Insert even when excess sits in other shards (matching `park()`) and sweep
+            // them non-blockingly outside the lock below; only drop if cap itself is 0.
+            let seq = NEXT_SEQ.fetch_add(1, Relaxed) + 1;
+            shard.insert_front(
+                self.key,
+                Parked {
+                    seq,
+                    texture,
+                    bytes: self.bytes,
+                    started: 0,
+                    state: self.state,
+                },
+            );
+            NONEMPTY_MASK.fetch_or(1u64 << s, Release);
+            let after = PARKED_BYTES.fetch_add(self.bytes, Relaxed).saturating_add(self.bytes);
+            MAX_PARKED_ITEM.fetch_max(self.bytes, Relaxed);
+            PARK_DEFERRED_OK.fetch_add(1, Relaxed);
+            after
         };
-        if PARKED_BYTES.load(Relaxed).saturating_add(self.bytes) > cap {
-            drop(guard);
-            drop(texture);
-            return;
+        if total_after > cap {
+            evict_excess_to_cap(cap, &mut evicted);
+            if PARKED_BYTES.load(Relaxed) > cap {
+                PARK_DEFERRED_CAP.fetch_add(1, Relaxed);
+            }
         }
-        let shard = guard.get_or_insert_with(Shard::default);
-        let seq = NEXT_SEQ.fetch_add(1, Relaxed) + 1;
-        shard.insert_front(
-            self.key,
-            Parked {
-                seq,
-                texture,
-                bytes: self.bytes,
-                started: 0,
-                state: self.state,
-            },
-        );
-        NONEMPTY_MASK.fetch_or(1u64 << s, Release);
-        PARKED_BYTES.fetch_add(self.bytes, Relaxed);
-        MAX_PARKED_ITEM.fetch_max(self.bytes, Relaxed);
+        if !evicted.is_empty() {
+            crate::host::retire_release(0, evicted);
+        }
     }
 }
 
@@ -652,11 +728,20 @@ pub(crate) fn park(
     queued: u32,
 ) -> ParkOutcome {
     let m = mode();
-    if m == 0 || !matches!(kind, KIND_MIP | KIND_LOADED | KIND_PLACED) || queued > 0 {
+    if m == 0 || !matches!(kind, KIND_MIP | KIND_LOADED | KIND_PLACED) {
+        return ParkOutcome::Retire(texture);
+    }
+    if queued > 0 {
+        PARK_DROP_QUEUED.fetch_add(1, Relaxed);
         return ParkOutcome::Retire(texture);
     }
     let (cap, max_item) = current_limits();
-    if bytes == 0 || bytes > max_item || bytes > cap || !valid_park_state(state) {
+    if bytes == 0 || bytes > max_item || bytes > cap {
+        PARK_DROP_OVER_MAX.fetch_add(1, Relaxed);
+        return ParkOutcome::Retire(texture);
+    }
+    if !valid_park_state(state) {
+        PARK_DROP_STATE.fetch_add(1, Relaxed);
         return ParkOutcome::Retire(texture);
     }
     let k = key(desc);
@@ -664,6 +749,7 @@ pub(crate) fn park(
     // hand off a `DeferredPark` so `larp-reaper` re-parks it once the GPU fence finishes.
     if com_refcount(&texture) != 1 {
         if sharded_enabled() {
+            PARK_DEFERRED.fetch_add(1, Relaxed);
             return ParkOutcome::Deferred(DeferredPark {
                 kind,
                 key: k,
@@ -686,6 +772,7 @@ pub(crate) fn park(
                 Ok(g) => g,
                 Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) => {
+                    PARK_DROP_CONTENDED.fetch_add(1, Relaxed);
                     return ParkOutcome::Retire(texture);
                 }
             }
@@ -718,7 +805,11 @@ pub(crate) fn park(
         cur_total
     };
     if total_after > cap && sharded {
+        let before = evicted.len();
         evict_excess_to_cap(cap, &mut evicted);
+        if evicted.len() > before {
+            EVICT_CAP_DROPS.fetch_add((evicted.len() - before) as u64, Relaxed);
+        }
     }
     if !evicted.is_empty() {
         crate::host::retire_release(0, evicted);
@@ -740,6 +831,7 @@ pub(crate) fn take(
     let s = shard_idx(k);
     if NONEMPTY_MASK.load(Acquire) & (1u64 << s) == 0 {
         MISSES.fetch_add(1, Relaxed);
+        MISS_EMPTY.fetch_add(1, Relaxed);
         return None;
     }
     let finished = crate::host::finished();
@@ -750,6 +842,7 @@ pub(crate) fn take(
                 Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) => {
                     MISSES.fetch_add(1, Relaxed);
+                    MISS_CONTENDED.fetch_add(1, Relaxed);
                     return None;
                 }
             }
@@ -758,11 +851,21 @@ pub(crate) fn take(
         };
         let Some(shard) = guard.as_mut() else {
             MISSES.fetch_add(1, Relaxed);
+            MISS_EMPTY.fetch_add(1, Relaxed);
             return None;
         };
-        let Some(p) = shard.pop_ready(k, finished) else {
-            MISSES.fetch_add(1, Relaxed);
-            return None;
+        let p = match shard.pop_ready(k, finished) {
+            PopReady::Hit(p) => p,
+            PopReady::Empty => {
+                MISSES.fetch_add(1, Relaxed);
+                MISS_EMPTY.fetch_add(1, Relaxed);
+                return None;
+            }
+            PopReady::NotReady => {
+                MISSES.fetch_add(1, Relaxed);
+                MISS_FENCE.fetch_add(1, Relaxed);
+                return None;
+            }
         };
         if shard.is_empty() {
             NONEMPTY_MASK.fetch_and(!(1u64 << s), Release);
@@ -867,10 +970,23 @@ pub(crate) fn trim_for_vram() {
 }
 
 /// Evicts up to `need` bytes of oldest parked textures across non-empty shards under VRAM
-/// budget pressure, returning `(freed_bytes, resources_to_retire)` so the caller
-/// (`crate::mips::Store::trim`) can retire COM handles outside `MIPS.lock()`.
+/// budget pressure, draining down to `0 MiB` (reserved for true OOM emergencies and
+/// explicit `cap == 0` shutdown). Returns `(freed_bytes, resources_to_retire)` so the
+/// caller can retire COM handles outside `MIPS.lock()`.
 pub(crate) fn evict_for_budget(need: u64) -> (u64, Vec<ID3D12Resource>) {
-    if !recycle_on() || need == 0 || PARKED_BYTES.load(Relaxed) == 0 {
+    evict_for_budget_above_floor(need, 0)
+}
+
+/// Evicts up to `need` bytes of oldest parked textures while keeping at least `floor`
+/// bytes parked so routine soft/non-OOM urgent budget pressure does not wipe the bounded
+/// `<= 128 KiB` recycler floor.
+pub(crate) fn evict_for_budget_above_floor(need: u64, floor: u64) -> (u64, Vec<ID3D12Resource>) {
+    let parked = PARKED_BYTES.load(Relaxed);
+    if !recycle_on() || need == 0 || parked <= floor {
+        return (0, Vec::new());
+    }
+    let effective_need = need.min(parked.saturating_sub(floor));
+    if effective_need == 0 {
         return (0, Vec::new());
     }
     let mask = NONEMPTY_MASK.load(Acquire);
@@ -881,7 +997,7 @@ pub(crate) fn evict_for_budget(need: u64) -> (u64, Vec<ID3D12Resource>) {
     let mut evicted = Vec::new();
     let start = EVICT_CURSOR.fetch_add(1, Relaxed) & (NUM_SHARDS - 1);
     for step in 0..NUM_SHARDS {
-        if freed >= need {
+        if freed >= effective_need {
             break;
         }
         let idx = (start + step) & (NUM_SHARDS - 1);
@@ -891,7 +1007,7 @@ pub(crate) fn evict_for_budget(need: u64) -> (u64, Vec<ID3D12Resource>) {
         let mut guard = SHARDS[idx].0.lock().unwrap_or_else(|e| e.into_inner());
         let Some(shard) = guard.as_mut() else { continue };
         let mut shard_freed = 0u64;
-        while freed.saturating_add(shard_freed) < need {
+        while freed.saturating_add(shard_freed) < effective_need {
             let Some(p) = shard.pop_oldest() else { break };
             shard_freed += p.bytes;
             evicted.push(p.texture);
@@ -907,9 +1023,52 @@ pub(crate) fn evict_for_budget(need: u64) -> (u64, Vec<ID3D12Resource>) {
     (freed, evicted)
 }
 
+/// Lock-free diagnostic breakdown of recycler misses and park rejections for `hostmem.rs`.
+pub(crate) struct StatsDetail {
+    pub hits: u64,
+    pub misses: u64,
+    pub parked_bytes: u64,
+    pub miss_empty: u64,
+    pub miss_fence: u64,
+    pub miss_contended: u64,
+    pub park_drop_over_max: u64,
+    pub park_drop_queued: u64,
+    pub park_drop_state: u64,
+    pub park_drop_contended: u64,
+    pub park_deferred: u64,
+    pub park_deferred_ok: u64,
+    pub park_deferred_ref: u64,
+    pub park_deferred_cap: u64,
+    pub park_deferred_contended: u64,
+    pub evict_cap_drops: u64,
+}
+
 /// Recycler counters: `(hits, misses, parked_bytes)`.
+#[cfg(test)]
 pub(crate) fn stats() -> (u64, u64, u64) {
     (HITS.load(Relaxed), MISSES.load(Relaxed), PARKED_BYTES.load(Relaxed))
+}
+
+/// Detailed recycler counters including miss and park-rejection causes.
+pub(crate) fn stats_detail() -> StatsDetail {
+    StatsDetail {
+        hits: HITS.load(Relaxed),
+        misses: MISSES.load(Relaxed),
+        parked_bytes: PARKED_BYTES.load(Relaxed),
+        miss_empty: MISS_EMPTY.load(Relaxed),
+        miss_fence: MISS_FENCE.load(Relaxed),
+        miss_contended: MISS_CONTENDED.load(Relaxed),
+        park_drop_over_max: PARK_DROP_OVER_MAX.load(Relaxed),
+        park_drop_queued: PARK_DROP_QUEUED.load(Relaxed),
+        park_drop_state: PARK_DROP_STATE.load(Relaxed),
+        park_drop_contended: PARK_DROP_CONTENDED.load(Relaxed),
+        park_deferred: PARK_DEFERRED.load(Relaxed),
+        park_deferred_ok: PARK_DEFERRED_OK.load(Relaxed),
+        park_deferred_ref: PARK_DEFERRED_REF.load(Relaxed),
+        park_deferred_cap: PARK_DEFERRED_CAP.load(Relaxed),
+        park_deferred_contended: PARK_DEFERRED_CONTENDED.load(Relaxed),
+        evict_cap_drops: EVICT_CAP_DROPS.load(Relaxed),
+    }
 }
 
 #[cfg(test)]
@@ -974,20 +1133,20 @@ mod tests {
         assert_eq!(dynamic_limits_for(3, t12, Some(85), false, false, None), (32 << 20, 128 << 10));
         assert_eq!(dynamic_limits_for(3, t12, Some(94), false, false, None), (32 << 20, 128 << 10));
         assert_eq!(dynamic_limits_for(3, t12, Some(50), false, true, None), (32 << 20, 128 << 10));
-        // >= 95% OR over_target on 12 GiB: retains tiny 4 MiB / 64 KiB floor (BNT-181);
+        // >= 95% OR over_target on 12 GiB: retains tiny 6 MiB / 128 KiB floor (BNT-181/179);
         // explicit cap_override=0 or OOM evict_for_budget still drains to 0.
-        assert_eq!(dynamic_limits_for(3, t12, Some(95), false, false, None), (TINY_FLOOR_CAP, TINY_FLOOR_MAX_ITEM));
-        assert_eq!(dynamic_limits_for(3, t12, Some(100), false, false, None), (TINY_FLOOR_CAP, TINY_FLOOR_MAX_ITEM));
-        assert_eq!(dynamic_limits_for(3, t12, Some(90), true, false, None), (TINY_FLOOR_CAP, TINY_FLOOR_MAX_ITEM));
+        assert_eq!(dynamic_limits_for(3, t12, Some(95), false, false, None), (TINY_FLOOR_CAP_5G, TINY_FLOOR_MAX_ITEM));
+        assert_eq!(dynamic_limits_for(3, t12, Some(100), false, false, None), (TINY_FLOOR_CAP_5G, TINY_FLOOR_MAX_ITEM));
+        assert_eq!(dynamic_limits_for(3, t12, Some(90), true, false, None), (TINY_FLOOR_CAP_5G, TINY_FLOOR_MAX_ITEM));
         assert_eq!(dynamic_limits_for(3, t12, Some(95), false, false, Some(0)), (0, 0));
 
-        // <= 8 GiB GPU (mode 4): strictly <= 64 KiB, 8 MiB on 5..9 GiB under budget,
-        // 4 MiB on < 5 GiB or >= 95% / over_target.
+        // <= 8 GiB GPU (mode 4): strictly <= 128 KiB, 8 MiB on 5..9 GiB under budget,
+        // 6 MiB on >= 5 GiB over_target / >= 95%, 4 MiB on < 5 GiB.
         let t4 = Some(3_344u64 << 20);
         let t6 = Some(5_186u64 << 20);
         assert_eq!(dynamic_limits_for(4, t6, Some(70), false, false, None), (LOW_VRAM_SMALL_CAP, TINY_FLOOR_MAX_ITEM));
-        assert_eq!(dynamic_limits_for(4, t6, Some(95), false, false, None), (TINY_FLOOR_CAP, TINY_FLOOR_MAX_ITEM));
-        assert_eq!(dynamic_limits_for(4, t6, Some(80), true, false, None), (TINY_FLOOR_CAP, TINY_FLOOR_MAX_ITEM));
+        assert_eq!(dynamic_limits_for(4, t6, Some(95), false, false, None), (TINY_FLOOR_CAP_5G, TINY_FLOOR_MAX_ITEM));
+        assert_eq!(dynamic_limits_for(4, t6, Some(80), true, false, None), (TINY_FLOOR_CAP_5G, TINY_FLOOR_MAX_ITEM));
         assert_eq!(dynamic_limits_for(4, t4, Some(50), false, false, None), (TINY_FLOOR_CAP, TINY_FLOOR_MAX_ITEM));
         assert_eq!(dynamic_limits_for(4, t4, Some(99), true, true, None), (TINY_FLOOR_CAP, TINY_FLOOR_MAX_ITEM));
         assert_eq!(dynamic_limits_for(4, t6, Some(70), false, false, Some(0)), (0, 0));
@@ -1061,14 +1220,21 @@ mod tests {
         mask |= 1u64 << s0;
         total_bytes += 128 << 10;
 
-        let got = shards[s0].pop_ready(k0, 10).expect("deferred started=0 item must be ready");
+        let got = match shards[s0].pop_ready(k0, 10) {
+            PopReady::Hit(p) => p,
+            _ => panic!("deferred started=0 item must be ready"),
+        };
         assert_eq!(got.texture, 200);
         total_bytes -= got.bytes;
-        assert!(shards[s0].pop_ready(k0, 10).is_none(), "started=50 item must wait for fence");
+        assert!(matches!(shards[s0].pop_ready(k0, 10), PopReady::NotReady), "started=50 item must wait for fence");
         assert_ne!(mask & (1u64 << s0), 0);
 
-        let got2 = shards[s0].pop_ready(k0, 50).expect("started=50 item ready once finished >= 50");
+        let got2 = match shards[s0].pop_ready(k0, 50) {
+            PopReady::Hit(p) => p,
+            _ => panic!("started=50 item ready once finished >= 50"),
+        };
         assert_eq!(got2.texture, 100);
+        assert!(matches!(shards[s0].pop_ready(k0, 50), PopReady::Empty));
         total_bytes -= got2.bytes;
         if shards[s0].is_empty() {
             mask &= !(1u64 << s0);
@@ -1147,5 +1313,17 @@ mod tests {
 
         assert_eq!(key(&plain), key(&tight));
         assert_eq!(key(&tight).flags, 0);
+    }
+
+    #[test]
+    fn tiny_floor_cap_covers_pool3_and_pool7_without_starving_4gb() {
+        assert_eq!(TINY_FLOOR_MAX_ITEM, 128 << 10);
+        assert_eq!(tiny_floor_cap_for(Some(3_344u64 << 20), None), TINY_FLOOR_CAP);
+        assert_eq!(tiny_floor_cap_for(Some(5_186u64 << 20), None), TINY_FLOOR_CAP_5G);
+        assert_eq!(tiny_floor_cap_for(Some(5_186u64 << 20), Some(2 << 20)), 2 << 20);
+        assert_eq!(tiny_floor_cap_for(Some(5_186u64 << 20), Some(0)), 0);
+        // `evict_for_budget_above_floor` respects floor when parked <= floor.
+        let prev_parked = PARKED_BYTES.load(Relaxed);
+        assert_eq!(evict_for_budget_above_floor(u64::MAX, prev_parked).0, 0);
     }
 }

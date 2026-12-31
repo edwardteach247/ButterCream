@@ -486,7 +486,9 @@ fn run_urgent_pass(
     if allow_wake_compaction {
         crate::texheap::wake_compaction();
     }
-    let (parked_bytes, parked_evicted) = crate::texheap::make::evict_for_budget(u64::MAX);
+    let floor = if is_oom { 0 } else { crate::texheap::make::tiny_floor_bytes() };
+    let (parked_bytes, parked_evicted) =
+        crate::texheap::make::evict_for_budget_above_floor(u64::MAX, floor);
     if !parked_evicted.is_empty() {
         crate::host::retire_release(0, parked_evicted);
     }

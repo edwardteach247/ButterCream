@@ -5314,10 +5314,14 @@ impl Store {
         // the pool lock so pieces awaiting GPU retirement are not double-charged).
         let Some([heaps, taken]) = crate::texheap::sweep_bytes().or_else(crate::texheap::bytes) else { return };
         let mut free = heaps.saturating_sub(taken) + going;
-        // `LARP_TEX_MAKE=recycle`: evict parked recyclable textures in one batch
-        // before dropping kept textures; COM retirement happens after `MIPS.lock()` drops.
+        // `LARP_TEX_MAKE=recycle`: evict parked recyclable textures above the tiny
+        // `<= 128 KiB` floor in one batch before dropping kept textures; COM retirement
+        // happens after `MIPS.lock()` drops. True OOM reclaim drains to `0`.
         if free < asked {
-            let (freed, resources) = crate::texheap::make::evict_for_budget(asked - free);
+            let (freed, resources) = crate::texheap::make::evict_for_budget_above_floor(
+                asked - free,
+                crate::texheap::make::tiny_floor_bytes(),
+            );
             if freed > 0 {
                 self.going.push_back((crate::host::started(), frame, freed));
                 free += freed;
