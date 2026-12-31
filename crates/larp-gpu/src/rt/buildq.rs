@@ -256,11 +256,30 @@ static GFX_RT_WRITE_SUBMITTED_FENCE: AtomicU64 = AtomicU64::new(0);
 /// `GFX_RT_WRITE_SUBMITTED_FENCE` (`BNT-072`).
 static GFX_RT_WRITE_SUBMITTED_GEN: AtomicU64 = AtomicU64::new(0);
 
+/// Returns `true` when a non-movable RT write recorded on `list` executes on
+/// `GRAPHICS` while `buildq` is active on `COMPUTE` and must bump `GFX_RT_WRITE_GEN`.
+#[inline]
+pub(super) const fn should_note_gfx_rt_write(
+    is_compute_pass: bool,
+    is_compute_list: bool,
+    buildq_is_compute: bool,
+) -> bool {
+    !is_compute_pass && !is_compute_list && buildq_is_compute
+}
+
 /// Records that `rt.rs` emitted a non-movable `GRAPHICS` write targeting RT
 /// structure memory while `buildq` is active (`COMPUTE`).
 #[inline]
 pub(super) fn note_gfx_rt_write() {
     GFX_RT_WRITE_GEN.fetch_add(1, Ordering::Release);
+}
+
+/// Calls [`note_gfx_rt_write`] only when `should_note_gfx_rt_write` holds.
+#[inline]
+pub(super) fn note_gfx_rt_write_if(is_compute_pass: bool, is_compute_list: bool) {
+    if should_note_gfx_rt_write(is_compute_pass, is_compute_list, mode() == COMPUTE) {
+        note_gfx_rt_write();
+    }
 }
 
 /// Tags `fence` as the submitted `GRAPHICS` fence covering the latest recorded
@@ -2445,5 +2464,10 @@ mod tests {
         note_gfx_rt_write_fence(42);
         assert!(GFX_RT_WRITE_SUBMITTED_FENCE.load(Ordering::Acquire) >= 42);
         assert!(GFX_RT_WRITE_SUBMITTED_GEN.load(Ordering::Acquire) >= after);
+
+        assert!(should_note_gfx_rt_write(false, false, true));
+        assert!(!should_note_gfx_rt_write(true, false, true));
+        assert!(!should_note_gfx_rt_write(false, true, true));
+        assert!(!should_note_gfx_rt_write(false, false, false));
     }
 }

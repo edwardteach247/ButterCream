@@ -896,6 +896,11 @@ pub(super) fn compact_waiting(
         && let Some(dl) = defer_list
     {
         dl.note_rt_write();
+    } else {
+        buildq::note_gfx_rt_write_if(
+            compute_pending.is_some(),
+            l.alloc_kind() == crate::allocators::COMPUTE,
+        );
     }
     crate::cardzones::own(l, "layer: ray-tracing rehydrate compactions (LARP_RT_REHYDRATE_SLIM)");
     // Scoped per-resource AS buffer barriers on only the deduplicated source/destination

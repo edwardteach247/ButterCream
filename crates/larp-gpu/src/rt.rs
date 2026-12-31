@@ -1216,6 +1216,7 @@ fn make_empty_with(
             let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
             list.mark_gpu_work();
             list.note_rt_write();
+            buildq::note_gfx_rt_write_if(false, list.alloc_kind() == crate::allocators::COMPUTE);
             // SAFETY: an open list of ours and live buffers.
             unsafe {
                 let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -1418,6 +1419,7 @@ fn make_empty_with(
         let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
         list.mark_gpu_work();
         list.note_rt_write();
+        buildq::note_gfx_rt_write_if(false, list.alloc_kind() == crate::allocators::COMPUTE);
         // SAFETY: open list of ours and live buffers; barrier orders BLAS write before TLAS read.
         unsafe {
             let blas_desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -1681,6 +1683,7 @@ fn make_stand_in_blas(
     let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
     list.mark_gpu_work();
     list.note_rt_write();
+    buildq::note_gfx_rt_write_if(false, list.alloc_kind() == crate::allocators::COMPUTE);
     // SAFETY: open list of ours and live buffers (`corners` stays alive on `list` and in `Ready`).
     unsafe {
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -8196,6 +8199,7 @@ fn seed_top(
     // and publish `last_rt_touch_fence[GRAPHICS]` so later `RtTiles` wait (`id=1047`).
     list.mark_gpu_work();
     list.note_rt_write();
+    buildq::note_gfx_rt_write_if(false, list.alloc_kind() == crate::allocators::COMPUTE);
     // SAFETY: `ready.empty` is immortal; destination has full prebuild size and is not published yet.
     unsafe {
         rt_buffer_barriers(

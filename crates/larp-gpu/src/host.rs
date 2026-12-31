@@ -16607,9 +16607,26 @@ struct CopyFenceTracker {
     trailing: Vec<(u64, Vec<std::sync::Arc<crate::shadow::Shadow>>)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PiecesSent {
+    None,
+    /// Enqueued onto `COPY_FRAME` (`copy_fence`).
+    Frame(u64),
+    /// Enqueued onto `COPY_STREAM` (`stream_copy_fence`).
+    Stream(u64),
+}
+
 impl CopyFenceTracker {
     fn new(floor: u64) -> Self {
         Self { floor, stream_floor: 0, trailing: Vec::new() }
+    }
+
+    fn note_pieces_sent(&mut self, sent: PiecesSent) {
+        match sent {
+            PiecesSent::None => {}
+            PiecesSent::Frame(fv) => self.note_required(fv),
+            PiecesSent::Stream(sv) => self.note_stream_required(sv),
+        }
     }
 
     fn with_stream_floor(floor: u64, stream_floor: u64) -> Self {
@@ -25159,11 +25176,11 @@ impl Host {
     /// so far go out first here, which holds those of every copy taken (a
     /// piece takes its chunks before its bytes are queued), and the copy
     /// queue goes behind them ([`Host::copies_behind_tiles`]).
-    fn pieces_send(&self, number: u64) -> u64 {
+    fn pieces_send(&self, number: u64) -> PiecesSent {
         let _zone = larp_tracy::zone!("pieces_send");
         let (copies, pieces_overwrite) = crate::pieces::take_with_overwrite();
         if copies.is_empty() {
-            return 0;
+            return PiecesSent::None;
         }
         crate::sparse::send(self);
         if async_copy_submit_on() {
@@ -25174,12 +25191,13 @@ impl Host {
                 !pieces_overwrite,
             ) {
                 let wait_geo_copy_fence = self.geo_tiles_copy_fence.load(Ordering::Acquire);
-                return self.emit_single_stream_pieces_batch(
+                let sv = self.emit_single_stream_pieces_batch(
                     copies,
                     wait_tiles_fence,
                     wait_geo_copy_fence,
                     pieces_overwrite || d3d12_debug(),
                 );
+                return PiecesSent::Stream(sv);
             }
             crate::pieces::sent(&copies);
             let ahead_waits = self.compute_copy_ahead_barrier(false, pieces_overwrite);
@@ -25199,7 +25217,7 @@ impl Host {
                 staged_dir: None,
                 pieces_after_tiles: false,
             });
-            return 0;
+            return PiecesSent::Frame(copy_val);
         }
         if stream_copy_queue_on() {
             let refs: Vec<CopyRef<'_>> = copies
@@ -25238,7 +25256,7 @@ impl Host {
                 retire(c.to);
             }
         }
-        0
+        PiecesSent::None
     }
 
     /// Ahead of submission `number`'s lists: what waits in
@@ -32768,10 +32786,8 @@ impl Host {
                 slab_zeros_fence = slab_zeros_fence.max(fence);
             }
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
-            let sv = self.pieces_send(this_submission);
-            if sv > 0 {
-                copy_tracker.note_stream_required(sv);
-            }
+            let sent = self.pieces_send(this_submission);
+            copy_tracker.note_pieces_sent(sent);
         }
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
@@ -50321,7 +50337,7 @@ mod prelude_coalesce_tests {
         advance_transitive_compute_wait, can_coalesce_trailing_prelude_into_pending,
         clamp_queued_copy_targets, count_prelude_kinds, merge_prelude_work,
         resolve_pieces_copy_order_mode, should_signal_pieces_order, CopyFenceTracker,
-        PiecesCopyOrderMode, PreludeWork,
+        PiecesCopyOrderMode, PiecesSent, PreludeWork,
     };
 
     #[test]
@@ -50424,6 +50440,15 @@ mod prelude_coalesce_tests {
         tracker.reset_with_stream(12, 9);
         assert_eq!(tracker.floor, 13);
         assert_eq!(tracker.stream_floor, 9);
+        // `PiecesSent::None` is a no-op; `Frame` updates `floor` (and clears trailing);
+        // `Stream` updates `stream_floor` independently (never cross-domain).
+        tracker.note_skippable(14, Vec::new());
+        tracker.note_pieces_sent(PiecesSent::None);
+        assert_eq!((tracker.floor, tracker.stream_floor, tracker.trailing.len()), (13, 9, 1));
+        tracker.note_pieces_sent(PiecesSent::Frame(15));
+        assert_eq!((tracker.floor, tracker.stream_floor, tracker.trailing.len()), (15, 9, 0));
+        tracker.note_pieces_sent(PiecesSent::Stream(11));
+        assert_eq!((tracker.floor, tracker.stream_floor), (15, 11));
     }
 
     #[test]
