@@ -45,6 +45,7 @@ static STATS_DESC_REBINDS: AtomicU64 = AtomicU64::new(0);
 static STATS_PRELUDE_SEGMENTS: AtomicU64 = AtomicU64::new(0);
 static STATS_PRELUDE_NOOPS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static STATS_PRELUDE_COALESCED: AtomicU64 = AtomicU64::new(0);
+static STATS_PRELUDE_TAIL_INLINED: AtomicU64 = AtomicU64::new(0);
 static STATS_TAIL_PREBATCH: AtomicU64 = AtomicU64::new(0);
 static STATS_TRAILING_SIGNALS: AtomicU64 = AtomicU64::new(0);
 /// Stage 0 prelude item breakdown: `[sync, fills, fed, read_bridges, title_barriers, virt_se, mdei]`.
@@ -331,6 +332,7 @@ pub(crate) struct DirectRecorderStats {
     pub(crate) prelude_segments: u64,
     pub(crate) prelude_noops_skipped: u64,
     pub(crate) prelude_coalesced: u64,
+    pub(crate) prelude_tail_inlined: u64,
     pub(crate) tail_prebatch: u64,
     pub(crate) trailing_signals: u64,
     pub(crate) prelude_kinds: [u64; 7],
@@ -397,6 +399,15 @@ pub(crate) fn record_prelude_noop_skipped(count: u64) {
 pub(crate) fn record_prelude_coalesced(count: u64) {
     if count > 0 {
         STATS_PRELUDE_COALESCED.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+/// Records standalone prelude command lists absorbed onto the tail of the preceding
+/// open `DIRECT` title `HostList` (`LARP_TAIL_PRELUDE_INLINE`, `BNT-107`).
+#[inline(always)]
+pub(crate) fn record_prelude_tail_inlined(count: u64) {
+    if count > 0 {
+        STATS_PRELUDE_TAIL_INLINED.fetch_add(count, Ordering::Relaxed);
     }
 }
 
@@ -673,6 +684,7 @@ pub(crate) fn stats() -> DirectRecorderStats {
         prelude_segments,
         prelude_noops_skipped: STATS_PRELUDE_NOOPS_SKIPPED.load(Ordering::Relaxed),
         prelude_coalesced: STATS_PRELUDE_COALESCED.load(Ordering::Relaxed),
+        prelude_tail_inlined: STATS_PRELUDE_TAIL_INLINED.load(Ordering::Relaxed),
         tail_prebatch: STATS_TAIL_PREBATCH.load(Ordering::Relaxed),
         trailing_signals: STATS_TRAILING_SIGNALS.load(Ordering::Relaxed),
         prelude_kinds,
@@ -738,6 +750,7 @@ pub(crate) fn maybe_log_stats() {
         direct_seg_prelude_segments = s.prelude_segments,
         direct_seg_prelude_noops_skipped = s.prelude_noops_skipped,
         prelude_coalesced = s.prelude_coalesced,
+        prelude_tail_inlined = s.prelude_tail_inlined,
         tail_prebatch = s.tail_prebatch,
         trailing_signals = s.trailing_signals,
         prelude_kind_sync = s.prelude_kinds[0],
@@ -751,13 +764,14 @@ pub(crate) fn maybe_log_stats() {
         pool_reused = pool.reused,
         pool_in_flight = pool.in_flight,
         pool_idle = pool.idle_total,
-        "direct_recorder: real_physical_closes={} ({:.2}/f: title={} prelude={}) prelude_noop_skipped={} prelude_coalesced={} tail_prebatch={} trailing_sig={} prelude_kinds=[sync={},fills={},fed={},rb={},tb={},vse={},mdei={}] planner_closes={} ({:.2}/f) cont_absorbed={} cont_would_absorb={} breaks=[dis={},nd={},ww={},rt={},aux={},qc={},heap={},xthr={},cap={}] logical_absorbed={} pass_summaries={} fed_rg={} qi_elided={} desc_rebinds={}",
+        "direct_recorder: real_physical_closes={} ({:.2}/f: title={} prelude={}) prelude_noop_skipped={} prelude_coalesced={} prelude_tail_inlined={} tail_prebatch={} trailing_sig={} prelude_kinds=[sync={},fills={},fed={},rb={},tb={},vse={},mdei={}] planner_closes={} ({:.2}/f) cont_absorbed={} cont_would_absorb={} breaks=[dis={},nd={},ww={},rt={},aux={},qc={},heap={},xthr={},cap={}] logical_absorbed={} pass_summaries={} fed_rg={} qi_elided={} desc_rebinds={}",
         s.real_physical_closes,
         real_closes_per_frame,
         s.real_title_closes,
         s.prelude_segments,
         s.prelude_noops_skipped,
         s.prelude_coalesced,
+        s.prelude_tail_inlined,
         s.tail_prebatch,
         s.trailing_signals,
         s.prelude_kinds[0],

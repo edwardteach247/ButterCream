@@ -494,6 +494,23 @@ fn list_type_guard_detects_mismatched_command_list_types() {
 }
 
 #[test]
+fn tail_append_prelude_accepts_only_pure_tail_ops() {
+    assert!(!can_tail_append_prelude::<u8>(&[]));
+    assert!(can_tail_append_prelude::<u8>(&[PreludeWork::Sync]));
+    assert!(can_tail_append_prelude::<u8>(&[
+        PreludeWork::TitleBarriers(Vec::new()),
+        PreludeWork::VirtSideEffects(Vec::new()),
+        PreludeWork::ReadBridges(Vec::new()),
+        PreludeWork::Sync,
+    ]));
+    assert!(!can_tail_append_prelude::<u8>(&[
+        PreludeWork::TitleBarriers(Vec::new()),
+        PreludeWork::MdeiGather(Vec::new()),
+    ]));
+    assert!(!can_tail_append_prelude::<u8>(&[PreludeWork::Fills(Vec::new())]));
+}
+
+#[test]
 fn swap_chain_policy_disables_tearing_when_oversized_and_requests_recreate() {
     let fit = SwapChainPolicy::new((2560, 1440), Some((2560, 1440)), true);
     assert!(!fit.oversized);

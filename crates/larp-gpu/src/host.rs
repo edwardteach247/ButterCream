@@ -848,6 +848,40 @@ fn prelude_passthrough() -> bool {
     })
 }
 
+/// `LARP_TAIL_PRELUDE_INLINE` (default ON, `=0` disables; `BNT-107`): defers
+/// `ID3D12GraphicsCommandList::Close()` on eligible `DIRECT` title lists from
+/// `close_title()` to `Host::submit` so the immediately following pure-barrier /
+/// side-effect / read-bridge / sync prelude appends onto the tail of the open
+/// `DIRECT` list instead of opening/closing a separate standalone prelude segment.
+#[inline]
+fn tail_prelude_inline_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_TAIL_PRELUDE_INLINE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(
+            on,
+            "submit: deferred DIRECT title close + tail prelude inline (LARP_TAIL_PRELUDE_INLINE)"
+        );
+        on
+    })
+}
+
+#[inline]
+fn can_tail_append_prelude<T>(prelude: &[PreludeWork<T>]) -> bool {
+    !prelude.is_empty()
+        && prelude.iter().all(|w| {
+            matches!(
+                w,
+                PreludeWork::Sync
+                    | PreludeWork::ReadBridges(_)
+                    | PreludeWork::TitleBarriers(_)
+                    | PreludeWork::VirtSideEffects(_)
+            )
+        })
+}
+
 /// Pre-cast direct command list for `Host::small_list` so prelude / sync
 /// recording never invokes COM `QueryInterface` (`ID3D12GraphicsCommandList7` / `List10`).
 pub(crate) struct SmallCmd {
@@ -11001,6 +11035,9 @@ pub(crate) struct HostList {
     /// so `Host::submit`, `prepare_close`, `declared_writes`, and `stage_memory_directories`
     /// skip locking `leases` and `deferred` on empty/unflagged lists.
     list_open: std::sync::atomic::AtomicBool,
+    /// True when `close_title()` deferred the native `ID3D12GraphicsCommandList::Close()`
+    /// so `Host::submit` can tail-append the immediately following prelude (`BNT-107`).
+    deferred_close: std::sync::atomic::AtomicBool,
     ends_at_write: std::sync::atomic::AtomicBool,
     has_budget: std::sync::atomic::AtomicBool,
     has_at_close: std::sync::atomic::AtomicBool,
@@ -11172,6 +11209,11 @@ pub(crate) struct HostList {
 
 impl Drop for HostList {
     fn drop(&mut self) {
+        if *self.deferred_close.get_mut() {
+            *self.deferred_close.get_mut() = false;
+            // SAFETY: list was left open by `close_title()` and never reached `Host::submit`.
+            let _ = unsafe { self.list.Close() };
+        }
         let unsubmitted_gfx_rt = *self.gfx_rt_write_count.get_mut();
         if unsubmitted_gfx_rt > 0 {
             crate::rt::buildq::discard_gfx_rt_writes(unsubmitted_gfx_rt);
@@ -22237,6 +22279,7 @@ impl Host {
                 has_readback_objs: std::sync::atomic::AtomicBool::new(false),
                 has_texture_backs: std::sync::atomic::AtomicBool::new(false),
                 list_open: std::sync::atomic::AtomicBool::new(lease.is_some()),
+                deferred_close: std::sync::atomic::AtomicBool::new(false),
                 ends_at_write: std::sync::atomic::AtomicBool::new(false),
                 has_budget: std::sync::atomic::AtomicBool::new(false),
                 has_at_close: std::sync::atomic::AtomicBool::new(false),
@@ -22822,6 +22865,86 @@ impl Host {
         }
         direct_recorder::record_prelude_segments(closed_segments);
         keep_small_batch(number, to_keep);
+    }
+
+    /// Appends any deferred tail preludes onto their preceding open `DIRECT` title
+    /// `HostList`s and runs `ID3D12GraphicsCommandList::Close()` in parallel (`BNT-107`).
+    fn finish_tail_closes(
+        pending: &mut Vec<(&HostList, Vec<PreludeWork<CardFill>>)>,
+        free_vecs: &mut Vec<Vec<PreludeWork<CardFill>>>,
+    ) {
+        const PARALLEL_TAIL_CLOSE_MIN: usize = 6;
+        if pending.is_empty() {
+            return;
+        }
+        let mut kind_counts = [0u64; 7];
+        for (_, work) in pending.iter() {
+            if !work.is_empty() {
+                count_prelude_kinds(work, &mut kind_counts);
+            }
+        }
+        if kind_counts.iter().any(|&c| c > 0) {
+            direct_recorder::record_prelude_kinds(&kind_counts);
+        }
+        if pending.len() < PARALLEL_TAIL_CLOSE_MIN {
+            for (list, mut work) in pending.drain(..) {
+                if !work.is_empty() {
+                    let cmd = SmallCmd {
+                        list: list.list.clone(),
+                        list7: list.list7.clone(),
+                        list10: list.list10.clone(),
+                    };
+                    Self::record_prelude(&cmd, &mut work);
+                    list.set_bound_view_heap(0);
+                    recycle_prelude_vec(work, free_vecs);
+                }
+                list.close_deferred_only();
+            }
+            return;
+        }
+
+        struct TailCloseTask {
+            list: *const HostList,
+            work: Vec<PreludeWork<CardFill>>,
+        }
+        // SAFETY: each `HostList` pointer is uniquely owned by this submission and
+        // outlives `run_parallel_handles_cfg`; `HostList` and `PreludeWork` are free-threaded.
+        unsafe impl Send for TailCloseTask {}
+
+        fn run_tail_close(ptr: u64) {
+            // SAFETY: unique `&mut TailCloseTask` per handle inside `run_parallel_handles_cfg`.
+            let task = unsafe { &mut *(ptr as *mut TailCloseTask) };
+            // SAFETY: valid for the synchronous `run_parallel_handles_cfg` call.
+            let list = unsafe { &*task.list };
+            if !task.work.is_empty() {
+                let cmd = SmallCmd {
+                    list: list.list.clone(),
+                    list7: list.list7.clone(),
+                    list10: list.list10.clone(),
+                };
+                Host::record_prelude(&cmd, &mut task.work);
+                list.set_bound_view_heap(0);
+            }
+            list.close_deferred_only();
+        }
+
+        let mut tasks: Vec<TailCloseTask> = pending
+            .drain(..)
+            .map(|(list, work)| TailCloseTask {
+                list: std::ptr::from_ref(list),
+                work,
+            })
+            .collect();
+        let mut ptrs: Vec<u64> = tasks
+            .iter_mut()
+            .map(|t| std::ptr::from_mut(t) as u64)
+            .collect();
+        run_parallel_handles_cfg(&ptrs, PARALLEL_TAIL_CLOSE_MIN, 2, run_tail_close);
+        for task in tasks.drain(..) {
+            if !task.work.is_empty() || task.work.capacity() > 0 {
+                recycle_prelude_vec(task.work, free_vecs);
+            }
+        }
     }
 
     fn record_prelude(cmd: &SmallCmd, prelude: &mut Vec<PreludeWork<CardFill>>) {
@@ -32569,6 +32692,9 @@ impl Host {
         let mut active_async_slice_start: Option<usize> = None;
         let mut active_async_window_end: usize = 0;
         let mut async_slices: Vec<(usize, usize)> = Vec::with_capacity(async_partial_ranges.len());
+        let mut pending_tail_closes: Vec<(&HostList, Vec<PreludeWork<CardFill>>)> = Vec::new();
+        let mut prev_tail_idx: Option<usize> = None;
+        let mut prev_async_window: Option<(usize, usize)> = None;
         for (i, list) in runs.iter().enumerate() {
             let async_window = if async_partial_ranges.is_empty() {
                 None
@@ -32782,6 +32908,7 @@ impl Host {
                         }
                         list.layouts_submitted();
                         if write_mark {
+                            prev_tail_idx = None;
                             if lists.is_empty() && pre_lists.is_some() && fold_barriers && !cardzones_on {
                                 leading_solo = Some(list);
                             }
@@ -32803,6 +32930,7 @@ impl Host {
                         queue_barriers(prelude, batches);
                     }
                     let standalone = if write_mark || separate {
+                        prev_tail_idx = None;
                         if !prelude.is_empty() && !prelude_work_is_effective(prelude) {
                             prelude.clear();
                             direct_recorder::record_prelude_noop_skipped(1);
@@ -32860,12 +32988,34 @@ impl Host {
                         false
                     } else {
                         materialize_solo(&mut pending_solo, prelude);
-                        if parallel_preludes && !prelude.is_empty() {
+                        if !prelude.is_empty()
+                            && parallel_preludes
+                            && !separate
+                            && !any_waits
+                            && !cardzones_on
+                            && !lists.is_empty()
+                            && async_window.is_none()
+                            && prev_async_window.is_none()
+                            && can_tail_append_prelude(prelude)
+                            && let Some(t_idx) = prev_tail_idx.take()
+                        {
+                            let spare = free_prelude_vecs.pop().unwrap_or_default();
+                            let tail_work = std::mem::replace(prelude, spare);
+                            let recycled =
+                                merge_prelude_work(&mut pending_tail_closes[t_idx].1, tail_work);
+                            recycle_prelude_vec(recycled, free_prelude_vecs);
+                            direct_recorder::record_prelude_tail_inlined(1);
+                            false
+                        } else if parallel_preludes && !prelude.is_empty() {
+                            prev_tail_idx = None;
                             let spare = free_prelude_vecs.pop().unwrap_or_default();
                             pending_preludes.push((lists.len(), std::mem::replace(prelude, spare)));
                             lists.push(None);
                             true
                         } else {
+                            if !prelude.is_empty() {
+                                prev_tail_idx = None;
+                            }
                             self.flush_prelude(this_submission, prelude, lists)
                         }
                     }
@@ -32880,6 +33030,8 @@ impl Host {
                     rt_at.push((lists.len(), b));
                 }
                 if !send_title_list {
+                    list.close_deferred_only();
+                    prev_tail_idx = None;
                     crate::allocators::skipped();
                 } else {
                     #[cfg(feature = "diagnostics")]
@@ -32917,6 +33069,23 @@ impl Host {
                     if write_mark {
                         cont_prev = None;
                     }
+                    if list.deferred_close.load(Ordering::Acquire) {
+                        let t_idx = pending_tail_closes.len();
+                        pending_tail_closes.push((list, Vec::new()));
+                        prev_tail_idx = if !write_mark
+                            && !has_rt_boundary
+                            && job.is_none()
+                            && async_window.is_none()
+                            && hudless == 0
+                        {
+                            Some(t_idx)
+                        } else {
+                            None
+                        };
+                    } else {
+                        prev_tail_idx = None;
+                    }
+                    prev_async_window = async_window;
                     lists.push(Some(list.list.clone().into()));
                     if hudless != 0 {
                         crate::hudless::submitted(list.take_hudless());
@@ -32933,6 +33102,9 @@ impl Host {
                     jobs.push((lists.len(), job));
                 }
             } else {
+                prev_tail_idx = None;
+                prev_async_window = async_window;
+                list.close_deferred_only();
                 cont_prev = None;
                 direct_recorder::record_cont_break(direct_recorder::ContBreakReason::NonDirect);
                 let _cmp_ends_at_write = self.submit_compute_run(
@@ -33360,6 +33532,7 @@ impl Host {
         if let Some(tail) = tail {
             tail.close(this_submission, lists);
         }
+        Self::finish_tail_closes(&mut pending_tail_closes, free_prelude_vecs);
         let has_card_check = card.as_ref().is_some_and(|c| c.check.is_some());
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
@@ -35188,7 +35361,27 @@ impl HostList {
     /// preludes/copybacks/compares (`SubmissionTail`) still coalesce cleanly.
     pub(crate) fn close_title(&self) {
         self.prepare_close();
+        if tail_prelude_inline_enabled()
+            && self.alloc_kind == crate::allocators::DIRECT
+            && self.has_gpu_work()
+            && !self.is_barrier_only()
+            && !crate::cardzones::active()
+            && !dred_on()
+            && !self.has_away.load(Ordering::Relaxed)
+            && !self.queries.open()
+        {
+            self.finish_record_cache();
+            self.deferred_close.store(true, Ordering::Release);
+            return;
+        }
         self.close_native();
+    }
+
+    #[inline]
+    fn close_deferred_only(&self) {
+        if self.deferred_close.swap(false, Ordering::AcqRel) {
+            self.close_native();
+        }
     }
 
     fn prepare_close(&self) {
@@ -35230,6 +35423,7 @@ impl HostList {
     }
 
     fn close_native(&self) {
+        self.deferred_close.store(false, Ordering::Relaxed);
         if self.has_gpu_work() || self.zones.has_key() {
             crate::cardzones::close(self);
         } else {
@@ -35363,6 +35557,7 @@ impl HostList {
         self.bump_discard_acq_epoch();
         self.discard_tail_kind.store(DISCARD_TAIL_OTHER, Ordering::Relaxed);
         self.bound_view_heap.store(0, Ordering::Relaxed);
+        self.deferred_close.store(false, Ordering::Relaxed);
         self.record_tid.store(thread_id(), Ordering::Relaxed);
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
@@ -35417,6 +35612,7 @@ impl HostList {
         }
         self._alive.used_owned();
         *self.id.get_mut() = new_id;
+        *self.deferred_close.get_mut() = false;
         let cold = std::mem::replace(self.cold_dirty.get_mut(), 0);
         *self.discard_tail_kind.get_mut() = DISCARD_TAIL_OTHER;
         {
