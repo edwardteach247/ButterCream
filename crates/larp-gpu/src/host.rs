@@ -35745,6 +35745,16 @@ impl HostList {
     }
 
     pub(crate) fn release_owned_with_id(&mut self, new_id: u64, reap: &mut DeferredReap) {
+        let tail_val = std::mem::replace(self.tail_copy_done.get_mut(), 0);
+        if tail_val != 0
+            && let Some(h) = host_if_initialized()
+            && !presentq::wait_copy_done_cpu(h, tail_val, std::time::Duration::from_secs(2))
+        {
+            tracing::error!(
+                tail_val,
+                "tail_overlap: HostList::release_owned_with_id timed out waiting for TailQueue::done (NS3-9.2)"
+            );
+        }
         let stamp = std::mem::replace(self.live_stamp.get_mut(), 0);
         if stamp != 0 {
             reap.push_retire_live(stamp);
@@ -35844,6 +35854,7 @@ impl HostList {
         if unsubmitted_gfx_rt > 0 {
             crate::rt::buildq::discard_gfx_rt_writes(unsubmitted_gfx_rt);
         }
+        *self.has_rr_eval.get_mut() = false;
         *self.repeat.get_mut() = 0;
         *self.hudless.get_mut() = 0;
         *self.has_rt_wait.get_mut() = false;
