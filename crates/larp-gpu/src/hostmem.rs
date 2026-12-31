@@ -502,7 +502,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, warn_first: bool) {
                 if p == Pool::Streamed {
                     let s = crate::texheap::make::stats_detail();
                     format!(
-                        "{} {} (kept mip textures {}, recycled park {} [{} hits/{} misses (empty={} fence={} cont={}) park_drop(max={} q={} st={} cont={} cap={}) def(in={} ok={} ref={} cap={} cont={})])",
+                        "{} {} (kept mip textures {}, recycled park {} [{} hits/{} misses (empty={} fence={} cont={}) park_drop(max={} q={} st={} cont={} cap={}) def(in={} ok={} ref={} cap={} cont={}) wait(len={} ok={} drop={})])",
                         p.name(),
                         mb(b),
                         mb(kept),
@@ -522,6 +522,9 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, warn_first: bool) {
                         s.park_deferred_ref,
                         s.park_deferred_cap,
                         s.park_deferred_contended,
+                        s.wait_len,
+                        s.wait_ok,
+                        s.wait_drop,
                     )
                 } else if p == Pool::Copies {
                     let (slab_live, slab_res) = crate::ownedslab::stage0_bytes();

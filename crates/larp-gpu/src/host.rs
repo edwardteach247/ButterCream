@@ -26056,8 +26056,10 @@ impl Host {
         use crate::texevents::Hosted;
         let t_enc0 = std::time::Instant::now();
         struct Seen {
-            hosted: std::sync::Arc<Hosted>,
+            // Drop `texture` before `hosted` so `Hosted::drop` observes refcount 1
+            // when `Seen` is the last owner.
             texture: ID3D12Resource,
+            hosted: std::sync::Arc<Hosted>,
             state: D3D12_RESOURCE_STATES,
         }
         fn find(
@@ -26844,8 +26846,10 @@ impl Host {
         let t_take = hitch_on.then(std::time::Instant::now);
         let _zone = larp_tracy::zone!("mips: the handles' copies");
         struct Seen {
-            hosted: std::sync::Arc<Hosted>,
+            // Drop `texture` before `hosted` so `Hosted::drop` observes refcount 1
+            // when `Seen` is the last owner.
             texture: ID3D12Resource,
+            hosted: std::sync::Arc<Hosted>,
             state: D3D12_RESOURCE_STATES,
         }
         // (A texture the host had no memory for has no copy and no state.)

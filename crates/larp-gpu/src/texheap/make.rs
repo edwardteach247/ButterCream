@@ -537,6 +537,187 @@ static PARK_DEFERRED_REF: AtomicU64 = AtomicU64::new(0);
 static PARK_DEFERRED_CAP: AtomicU64 = AtomicU64::new(0);
 static PARK_DEFERRED_CONTENDED: AtomicU64 = AtomicU64::new(0);
 static EVICT_CAP_DROPS: AtomicU64 = AtomicU64::new(0);
+static WAITING_LEN: AtomicUsize = AtomicUsize::new(0);
+static WAIT_OK: AtomicU64 = AtomicU64::new(0);
+static WAIT_DROP: AtomicU64 = AtomicU64::new(0);
+
+/// Bounded queue holding `DeferredPark` entries that still have an external COM ref
+/// (primarily `descriptor::host::KeptSlots`, which stores raw `ID3D12Resource` without
+/// `Arc<Hosted>`) until that holder drops its ref. Adds `0` extra VRAM while `ref >= 2`
+/// (already pinned alive by the external holder) and `<= ~224 KiB` CPU RAM.
+const WAITING_PARK_CAP: usize = 4096;
+const WAITING_DRAIN_PER_SUBMIT: usize = 256;
+
+struct WaitingPark {
+    kind: u8,
+    key: Key,
+    texture: ID3D12Resource,
+    bytes: u64,
+    state: D3D12_RESOURCE_STATES,
+}
+
+static WAITING_PARK: Mutex<VecDeque<WaitingPark>> = Mutex::new(VecDeque::new());
+
+fn push_waiting_park(entry: WaitingPark) {
+    let mut dropped = None;
+    {
+        let Ok(mut q) = WAITING_PARK.try_lock() else {
+            PARK_DEFERRED_CONTENDED.fetch_add(1, Relaxed);
+            return;
+        };
+        if q.len() >= WAITING_PARK_CAP {
+            dropped = q.pop_front();
+        }
+        q.push_back(entry);
+        WAITING_LEN.store(q.len(), Release);
+    }
+    if let Some(old) = dropped {
+        WAIT_DROP.fetch_add(1, Relaxed);
+        drop(old);
+    }
+}
+
+/// Inserts a ready-to-park `ID3D12Resource` into `SHARDS[s]`, evicting oldest in-shard
+/// entries when over `cap`. Returns `(evicted, total_after)` so callers drop COM handles
+/// and sweep cross-shard excess outside all shard locks.
+fn insert_into_shard_front(
+    key: Key,
+    texture: ID3D12Resource,
+    bytes: u64,
+    started: u64,
+    state: D3D12_RESOURCE_STATES,
+    cap: u64,
+) -> Result<(Vec<ID3D12Resource>, u64), ID3D12Resource> {
+    let s = shard_idx(key);
+    let Ok(mut guard) = SHARDS[s].0.try_lock() else {
+        return Err(texture);
+    };
+    let mut evicted = Vec::new();
+    let shard = guard.get_or_insert_with(Shard::default);
+    let cur_total = PARKED_BYTES.load(Relaxed);
+    let mut freed_here = 0u64;
+    while cur_total.saturating_sub(freed_here).saturating_add(bytes) > cap && !shard.is_empty() {
+        let Some(p) = shard.pop_oldest() else { break };
+        freed_here += p.bytes;
+        evicted.push(p.texture);
+    }
+    if freed_here > 0 {
+        if shard.is_empty() {
+            NONEMPTY_MASK.fetch_and(!(1u64 << s), Release);
+        }
+        let _ = sub_parked_bytes(freed_here);
+        EVICT_CAP_DROPS.fetch_add(evicted.len() as u64, Relaxed);
+    }
+    let seq = NEXT_SEQ.fetch_add(1, Relaxed) + 1;
+    shard.insert_front(key, Parked { seq, texture, bytes, started, state });
+    NONEMPTY_MASK.fetch_or(1u64 << s, Release);
+    let after = PARKED_BYTES.fetch_add(bytes, Relaxed).saturating_add(bytes);
+    MAX_PARKED_ITEM.fetch_max(bytes, Relaxed);
+    Ok((evicted, after))
+}
+
+/// Checks up to `WAITING_DRAIN_PER_SUBMIT` entries (or all entries when `force_drop_all`)
+/// and promotes any whose external COM ref has cleared (`com_refcount == 1`) straight
+/// into `SHARDS[s]` stamped with `submissions().0` so GPU-fence safety holds regardless
+/// of which holder dropped ref #2.
+fn drain_waiting_park(cap: u64, max_item: u64, force_drop_all: bool) {
+    if WAITING_LEN.load(Acquire) == 0 {
+        return;
+    }
+    let batch: Vec<WaitingPark> = {
+        let mut q = if force_drop_all {
+            WAITING_PARK.lock().unwrap_or_else(|e| e.into_inner())
+        } else {
+            let Ok(g) = WAITING_PARK.try_lock() else { return };
+            g
+        };
+        if q.is_empty() {
+            WAITING_LEN.store(0, Release);
+            return;
+        }
+        let n = if force_drop_all { q.len() } else { q.len().min(WAITING_DRAIN_PER_SUBMIT) };
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            if let Some(item) = q.pop_front() {
+                out.push(item);
+            }
+        }
+        WAITING_LEN.store(q.len(), Release);
+        out
+    };
+    if force_drop_all || cap == 0 || !recycle_on() || !sharded_enabled() {
+        let count = batch.len() as u64;
+        if count > 0 {
+            WAIT_DROP.fetch_add(count, Relaxed);
+            crate::host::retire_release(0, batch);
+        }
+        return;
+    }
+    let started = crate::host::submissions().0;
+    let mut still_waiting = Vec::new();
+    let mut evicted = Vec::new();
+    let mut dropped = Vec::new();
+    let mut max_after = 0u64;
+    for item in batch {
+        if item.bytes == 0
+            || item.bytes > max_item
+            || item.bytes > cap
+            || !valid_park_state(item.state)
+            || !matches!(item.kind, KIND_MIP | KIND_LOADED | KIND_PLACED)
+        {
+            dropped.push(item.texture);
+            continue;
+        }
+        if com_refcount(&item.texture) != 1 {
+            still_waiting.push(item);
+            continue;
+        }
+        match insert_into_shard_front(item.key, item.texture, item.bytes, started, item.state, cap)
+        {
+            Ok((mut ev, after)) => {
+                WAIT_OK.fetch_add(1, Relaxed);
+                evicted.append(&mut ev);
+                max_after = max_after.max(after);
+            }
+            Err(texture) => {
+                // Shard contended: retry on a future submission instead of discarding.
+                still_waiting.push(WaitingPark {
+                    kind: item.kind,
+                    key: item.key,
+                    texture,
+                    bytes: item.bytes,
+                    state: item.state,
+                });
+            }
+        }
+    }
+    if max_after > cap {
+        let before = evicted.len();
+        evict_excess_to_cap(cap, &mut evicted);
+        if evicted.len() > before {
+            EVICT_CAP_DROPS.fetch_add((evicted.len() - before) as u64, Relaxed);
+        }
+    }
+    if !still_waiting.is_empty() {
+        let mut q = WAITING_PARK.lock().unwrap_or_else(|e| e.into_inner());
+        for item in still_waiting {
+            if q.len() >= WAITING_PARK_CAP {
+                if let Some(old) = q.pop_front() {
+                    dropped.push(old.texture);
+                }
+            }
+            q.push_back(item);
+        }
+        WAITING_LEN.store(q.len(), Release);
+    }
+    if !dropped.is_empty() {
+        WAIT_DROP.fetch_add(dropped.len() as u64, Relaxed);
+        crate::host::retire_release(0, dropped);
+    }
+    if !evicted.is_empty() {
+        crate::host::retire_release(0, evicted);
+    }
+}
 
 #[inline]
 fn shard_idx(k: Key) -> usize {
@@ -614,62 +795,36 @@ impl Drop for DeferredPark {
             return;
         }
         if com_refcount(&texture) != 1 {
+            // External COM holder (typically `descriptor::host::KeptSlots`) still pins
+            // this resource alive (0 extra VRAM). Keep it in `WAITING_PARK` and promote
+            // once `com_refcount == 1` with `started = submissions().0`.
             PARK_DEFERRED_REF.fetch_add(1, Relaxed);
-            drop(texture);
+            push_waiting_park(WaitingPark {
+                kind: self.kind,
+                key: self.key,
+                texture,
+                bytes: self.bytes,
+                state: self.state,
+            });
             return;
         }
-        let s = shard_idx(self.key);
-        let mut evicted = Vec::new();
-        let total_after = {
-            let Ok(mut guard) = SHARDS[s].0.try_lock() else {
+        match insert_into_shard_front(self.key, texture, self.bytes, 0, self.state, cap) {
+            Ok((mut evicted, total_after)) => {
+                PARK_DEFERRED_OK.fetch_add(1, Relaxed);
+                if total_after > cap {
+                    evict_excess_to_cap(cap, &mut evicted);
+                    if PARKED_BYTES.load(Relaxed) > cap {
+                        PARK_DEFERRED_CAP.fetch_add(1, Relaxed);
+                    }
+                }
+                if !evicted.is_empty() {
+                    crate::host::retire_release(0, evicted);
+                }
+            }
+            Err(texture) => {
                 PARK_DEFERRED_CONTENDED.fetch_add(1, Relaxed);
                 drop(texture);
-                return;
-            };
-            let shard = guard.get_or_insert_with(Shard::default);
-            let mut cur_total = PARKED_BYTES.load(Relaxed);
-            let mut freed_here = 0u64;
-            while cur_total.saturating_sub(freed_here).saturating_add(self.bytes) > cap
-                && !shard.is_empty()
-            {
-                let Some(p) = shard.pop_oldest() else { break };
-                freed_here += p.bytes;
-                evicted.push(p.texture);
             }
-            if freed_here > 0 {
-                if shard.is_empty() {
-                    NONEMPTY_MASK.fetch_and(!(1u64 << s), Release);
-                }
-                let _ = sub_parked_bytes(freed_here);
-                EVICT_CAP_DROPS.fetch_add(evicted.len() as u64, Relaxed);
-            }
-            // Insert even when excess sits in other shards (matching `park()`) and sweep
-            // them non-blockingly outside the lock below; only drop if cap itself is 0.
-            let seq = NEXT_SEQ.fetch_add(1, Relaxed) + 1;
-            shard.insert_front(
-                self.key,
-                Parked {
-                    seq,
-                    texture,
-                    bytes: self.bytes,
-                    started: 0,
-                    state: self.state,
-                },
-            );
-            NONEMPTY_MASK.fetch_or(1u64 << s, Release);
-            let after = PARKED_BYTES.fetch_add(self.bytes, Relaxed).saturating_add(self.bytes);
-            MAX_PARKED_ITEM.fetch_max(self.bytes, Relaxed);
-            PARK_DEFERRED_OK.fetch_add(1, Relaxed);
-            after
-        };
-        if total_after > cap {
-            evict_excess_to_cap(cap, &mut evicted);
-            if PARKED_BYTES.load(Relaxed) > cap {
-                PARK_DEFERRED_CAP.fetch_add(1, Relaxed);
-            }
-        }
-        if !evicted.is_empty() {
-            crate::host::retire_release(0, evicted);
         }
     }
 }
@@ -916,11 +1071,12 @@ pub(crate) fn trim_for_vram() {
     if !recycle_on() {
         return;
     }
+    let (cap, max_item) = current_limits();
+    drain_waiting_park(cap, max_item, cap == 0);
     let parked = PARKED_BYTES.load(Relaxed);
     if parked == 0 {
         return;
     }
-    let (cap, max_item) = current_limits();
     let prev_max = MAX_PARKED_ITEM.load(Relaxed);
     let need_size_evict = prev_max > max_item;
     if parked <= cap && !need_size_evict {
@@ -981,6 +1137,10 @@ pub(crate) fn evict_for_budget(need: u64) -> (u64, Vec<ID3D12Resource>) {
 /// bytes parked so routine soft/non-OOM urgent budget pressure does not wipe the bounded
 /// `<= 128 KiB` recycler floor.
 pub(crate) fn evict_for_budget_above_floor(need: u64, floor: u64) -> (u64, Vec<ID3D12Resource>) {
+    if floor == 0 && need == u64::MAX {
+        // True OOM emergency or shutdown drain: release all waiting refs too.
+        drain_waiting_park(0, 0, true);
+    }
     let parked = PARKED_BYTES.load(Relaxed);
     if !recycle_on() || need == 0 || parked <= floor {
         return (0, Vec::new());
@@ -1041,6 +1201,9 @@ pub(crate) struct StatsDetail {
     pub park_deferred_cap: u64,
     pub park_deferred_contended: u64,
     pub evict_cap_drops: u64,
+    pub wait_len: usize,
+    pub wait_ok: u64,
+    pub wait_drop: u64,
 }
 
 /// Detailed recycler counters including miss and park-rejection causes.
@@ -1062,6 +1225,9 @@ pub(crate) fn stats_detail() -> StatsDetail {
         park_deferred_cap: PARK_DEFERRED_CAP.load(Relaxed),
         park_deferred_contended: PARK_DEFERRED_CONTENDED.load(Relaxed),
         evict_cap_drops: EVICT_CAP_DROPS.load(Relaxed),
+        wait_len: WAITING_LEN.load(Relaxed),
+        wait_ok: WAIT_OK.load(Relaxed),
+        wait_drop: WAIT_DROP.load(Relaxed),
     }
 }
 
