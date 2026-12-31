@@ -1924,6 +1924,19 @@ pub(crate) fn trim_pools() -> u64 {
         }
         (items, bytes)
     };
+    let (decode_items, decode_bytes) = {
+        let mut s = decode_slabs();
+        let empty_ids: Vec<u64> = s.by_id.iter().filter(|(_, b)| b.used == 0).map(|(&id, _)| id).collect();
+        let mut items = Vec::with_capacity(empty_ids.len());
+        let mut bytes = 0u64;
+        for id in empty_ids {
+            if let Some(b) = s.by_id.remove(&id) {
+                bytes += b.len;
+                items.push((b.len, b.resource));
+            }
+        }
+        (items, bytes)
+    };
     drop(uav_items);
     drop(io_items);
     drop(post_items);
@@ -1936,7 +1949,10 @@ pub(crate) fn trim_pools() -> u64 {
             crate::host::retire_as(crate::host::Retiring::RtPrebuilt, len, (res, va_reserve));
         }
     }
-    uav_bytes + io_bytes + post_bytes + live_bytes + staging_bytes
+    for (len, res) in decode_items {
+        crate::host::retire_as(crate::host::Retiring::RtStructure, len, res);
+    }
+    uav_bytes + io_bytes + post_bytes + live_bytes + staging_bytes + decode_bytes
 }
 
 /// Relieves RT transient pools (and inactive BLAS struct cache if still over
@@ -2006,6 +2022,22 @@ pub(crate) fn trim_pools_try() -> u64 {
             (items, bytes)
         })
         .unwrap_or_default();
+    let (decode_items, decode_bytes) = DECODE_SLABS
+        .try_lock()
+        .map(|mut s| {
+            let empty_ids: Vec<u64> =
+                s.by_id.iter().filter(|(_, b)| b.used == 0).map(|(&id, _)| id).collect();
+            let mut items = Vec::with_capacity(empty_ids.len());
+            let mut bytes = 0u64;
+            for id in empty_ids {
+                if let Some(b) = s.by_id.remove(&id) {
+                    bytes += b.len;
+                    items.push((b.len, b.resource));
+                }
+            }
+            (items, bytes)
+        })
+        .unwrap_or_default();
     drop(uav_items);
     drop(io_items);
     drop(post_items);
@@ -2018,7 +2050,10 @@ pub(crate) fn trim_pools_try() -> u64 {
             crate::host::retire_as(crate::host::Retiring::RtPrebuilt, len, (res, va_reserve));
         }
     }
-    uav_bytes + io_bytes + post_bytes + live_bytes + staging_bytes
+    for (len, res) in decode_items {
+        crate::host::retire_as(crate::host::Retiring::RtStructure, len, res);
+    }
+    uav_bytes + io_bytes + post_bytes + live_bytes + staging_bytes + decode_bytes
 }
 
 /// Deadlock-safe non-blocking variant of [`trim_for_vram_pressure`] for
@@ -7202,6 +7237,14 @@ fn pop_idle_matching_slab<T>(
 }
 
 /// Whether a newly emptied slab should stay cached inside its pool instead of being retired.
+/// Retains at most one idle standard-size (`DECODE_SLAB`) cached-decode slab to avoid
+/// `CardPinned` `CreateHeap` + `CreatePlacedResource` thrashing across transient RT waves
+/// (`BNT-170`); `trim_pools()` and `trim_pools_try()` drain it under VRAM pressure.
+#[inline]
+fn retain_empty_decode_slab(slab_len: u64, other_empty_standard: bool) -> bool {
+    slab_len == DECODE_SLAB && !other_empty_standard
+}
+
 /// Retains at most one idle standard-size (`slab_sz`) staging slab to avoid per-frame D3D12
 /// create/retire churn on transient rehydrate batches; `trim_pools()` releases it under pressure.
 #[inline]
@@ -7778,10 +7821,21 @@ impl Drop for CachedDecodes {
                 Some(b) => {
                     b.free.give(self.at, self.len);
                     b.used -= self.len;
-                    if b.used == 0 { s.by_id.remove(&self.slab) } else { None }
+                    (b.used == 0).then_some(b.len)
                 }
                 None => None,
             }
+            .and_then(|slab_len| {
+                let other_empty = slab_len == DECODE_SLAB
+                    && s.by_id
+                        .iter()
+                        .any(|(&id, o)| id != self.slab && o.used == 0 && o.len == DECODE_SLAB);
+                if retain_empty_decode_slab(slab_len, other_empty) {
+                    None
+                } else {
+                    s.by_id.remove(&self.slab)
+                }
+            })
         };
         if let Some(b) = emptied {
             crate::host::retire_as(crate::host::Retiring::RtStructure, b.len, b.resource);
@@ -23686,6 +23740,14 @@ mod live_parts_tests {
         assert!(!retain_empty_staging_slab(true, 3 << 20, sz, false)); // own-slab always releases
         assert!(retain_empty_staging_slab(true, sz, sz, false)); // keep first idle standard staging slab
         assert!(!retain_empty_staging_slab(true, sz, sz, true)); // release second idle standard staging slab
+    }
+
+    #[test]
+    fn retain_empty_decode_slab_keeps_at_most_one_standard_slab() {
+        use super::{DECODE_SLAB, retain_empty_decode_slab};
+        assert!(!retain_empty_decode_slab(DECODE_SLAB * 2, false)); // oversized own-slab releases
+        assert!(retain_empty_decode_slab(DECODE_SLAB, false)); // keep first idle 2 MiB decode slab
+        assert!(!retain_empty_decode_slab(DECODE_SLAB, true)); // release second idle 2 MiB decode slab
     }
 
     #[test]

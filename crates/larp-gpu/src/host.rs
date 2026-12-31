@@ -43873,6 +43873,9 @@ fn run_report_5s(mut r: Report5s) -> (Vec<u32>, Vec<(u64, u32, u64)>) {
         r.indirect,
         making = crate::pipeline::making(),
     );
+    if let Some(summary) = crate::draw::format_silent_drops(&crate::draw::take_silent_drops()) {
+        tracing::warn!("silent graphics/mesh drops (5s): {summary}");
+    }
     crate::list::staged_texture_copy_line();
     crate::cardzones::report();
     crate::shadow::memory_line();

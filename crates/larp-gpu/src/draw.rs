@@ -5742,6 +5742,76 @@ static DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 static LEFT_OUT_TOTAL: AtomicU64 = AtomicU64::new(0);
 
+/// Exact cause breakdown for graphics/mesh draws dropped after pipeline resolution
+/// (`prepare_for`, `bind_inner`, `input_buffers`) so `BNT-170`-style missing-geometry
+/// frames never silently report `dropped=0`.
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SilentDropReason {
+    KindMismatch = 0,
+    RectIndexed = 1,
+    QuadPipeline = 2,
+    BindHeaps = 3,
+    BindRtGuard = 4,
+    BindLists = 5,
+    BindMemory = 6,
+    BindRootCbv = 7,
+    BindHeapTable = 8,
+    BindRootSrv = 9,
+    BindRootUav = 10,
+    BindOther = 11,
+    IbMissing = 12,
+    IbEmpty = 13,
+}
+
+impl SilentDropReason {
+    const COUNT: usize = 14;
+    const NAMES: [&'static str; Self::COUNT] = [
+        "kind_mismatch",
+        "rect_indexed",
+        "quad_pipe",
+        "bind_heaps",
+        "bind_rt_guard",
+        "bind_lists",
+        "bind_memory",
+        "bind_root_cbv",
+        "bind_heap_table",
+        "bind_root_srv",
+        "bind_root_uav",
+        "bind_other",
+        "ib_missing",
+        "ib_empty",
+    ];
+}
+
+static SILENT_DROPS: [AtomicU64; SilentDropReason::COUNT] =
+    [const { AtomicU64::new(0) }; SilentDropReason::COUNT];
+
+#[cold]
+#[inline(never)]
+pub(crate) fn note_silent_drop(reason: SilentDropReason) {
+    SILENT_DROPS[reason as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn take_silent_drops() -> [u64; SilentDropReason::COUNT] {
+    std::array::from_fn(|i| SILENT_DROPS[i].swap(0, Ordering::Relaxed))
+}
+
+pub(crate) fn format_silent_drops(counts: &[u64; SilentDropReason::COUNT]) -> Option<String> {
+    let total: u64 = counts.iter().sum();
+    if total == 0 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for (i, &n) in counts.iter().enumerate() {
+        if n > 0 {
+            parts.push(format!("{}={n}", SilentDropReason::NAMES[i]));
+        }
+    }
+    Some(format!("total={total} ({})", parts.join(", ")))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DropClass {
     Dropped,
@@ -8505,6 +8575,8 @@ impl State {
         }
         if p.compute || p.mesh != mesh {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
+            note_silent_drop(SilentDropReason::KindMismatch);
+            note_dropped();
             return Prepare::Dropped;
         }
         let mut need_ib = indexed;
@@ -8512,6 +8584,8 @@ impl State {
             match p.rects {
                 crate::pipeline::host::RectMode::None => {
                     once!("rectangles: indexed ones not drawn");
+                    note_silent_drop(SilentDropReason::RectIndexed);
+                    note_dropped();
                     return Prepare::Dropped;
                 }
                 crate::pipeline::host::RectMode::ExpandTriangles => {
@@ -8523,6 +8597,7 @@ impl State {
         if self.prepare_with_pipeline(list, p, need_ib) {
             Prepare::Ready(p)
         } else {
+            note_dropped();
             Prepare::Dropped
         }
     }
@@ -8552,7 +8627,10 @@ impl State {
         let p = if resolve_quad && self.quad_mask.is_some() {
             match self.quad_pipeline(p) {
                 Some(v) => v,
-                None => return false,
+                None => {
+                    note_silent_drop(SilentDropReason::QuadPipeline);
+                    return false;
+                }
             }
         } else {
             p
@@ -8701,9 +8779,12 @@ impl State {
             }
             let v = self.index;
             let Some(shadow) = self.memo.find_ref(v.address, u64::from(v.size), Asker::Index) else {
+                note_silent_drop(SilentDropReason::IbMissing);
+                once!("index buffer view: dropped the draw, no host copy found");
                 return false;
             };
             let Some(size) = index_view_size(v.size, shadow.left(v.address)) else {
+                note_silent_drop(SilentDropReason::IbEmpty);
                 once!("index buffer view: dropped the draw, its host copy has no bytes at the view's address");
                 return false;
             };
@@ -9246,6 +9327,9 @@ impl State {
                     compute,
                     bind_idx,
                 ) {
+                    if !compute {
+                        note_silent_drop(SilentDropReason::BindHeaps);
+                    }
                     return false;
                 }
             }
@@ -9293,10 +9377,18 @@ impl State {
             if stage.walks_listed || stage.heap_structures || (plan.memory && !plan.structures) {
                 match check_stage_rt_guards_cold(list, stage, plan) {
                     RtGuardOutcome::Pass => {}
-                    RtGuardOutcome::Drop => return false,
+                    RtGuardOutcome::Drop => {
+                        if !compute {
+                            note_silent_drop(SilentDropReason::BindRtGuard);
+                        }
+                        return false;
+                    }
                     RtGuardOutcome::DropAndClear => {
                         if compute && check_pass_state {
                             self.rt_drop_clear_cold(list, stage);
+                        }
+                        if !compute {
+                            note_silent_drop(SilentDropReason::BindRtGuard);
                         }
                         return false;
                     }
@@ -9421,6 +9513,9 @@ impl State {
             crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
             if lists_failed {
                 warn_bind_lists_failed_cold();
+                if !compute {
+                    note_silent_drop(SilentDropReason::BindLists);
+                }
                 return false;
             }
             // What the shader stores through root views and raw addresses is
@@ -9437,6 +9532,9 @@ impl State {
                 let ready = self.memory_ready(list, compute, writes);
                 if ready.is_none() {
                     warn_bind_memory_failed_cold();
+                    if !compute {
+                        note_silent_drop(SilentDropReason::BindMemory);
+                    }
                     return false;
                 }
                 ready
@@ -9464,11 +9562,17 @@ impl State {
             if let Some(param) = stage.layer_constants_cbv
                 && !self.bind_layer_constants_cbv_cold(list, compute, param)
             {
+                if !compute {
+                    note_silent_drop(SilentDropReason::BindRootCbv);
+                }
                 return false;
             }
             if !stage.root_cbvs.is_empty() {
                 ensure_dir_pin(&mut bctx.dir_pin);
                 if !self.bind_stage_root_cbvs(list, plan, compute, &stage.root_cbvs) {
+                    if !compute {
+                        note_silent_drop(SilentDropReason::BindRootCbv);
+                    }
                     return false;
                 }
             }
@@ -9490,6 +9594,9 @@ impl State {
                     Some(start) => unsafe { self.sent.set_table(list, compute, param, start) },
                     None => {
                         once!("view heap: a shader reads raw buffer views through one that is not set");
+                        if !compute {
+                            note_silent_drop(SilentDropReason::BindHeapTable);
+                        }
                         return false;
                     }
                 }
@@ -9517,6 +9624,9 @@ impl State {
                     Some(gpu) => unsafe { self.sent.set_srv(list, compute, param, gpu) },
                     None => {
                         if !self.bind_heap_table_missing_cold(list, param, compute, false) {
+                            if !compute {
+                                note_silent_drop(SilentDropReason::BindHeapTable);
+                            }
                             return false;
                         }
                     }
@@ -9545,6 +9655,9 @@ impl State {
                     Some(gpu) => unsafe { self.sent.set_srv(list, compute, param, gpu) },
                     None => {
                         if !self.bind_heap_table_missing_cold(list, param, compute, true) {
+                            if !compute {
+                                note_silent_drop(SilentDropReason::BindHeapTable);
+                            }
                             return false;
                         }
                     }
@@ -9553,15 +9666,24 @@ impl State {
             if let Some(param) = stage.sampler_data_srv
                 && !self.bind_sampler_data_srv_cold(list, &p.name, param, compute)
             {
+                if !compute {
+                    note_silent_drop(SilentDropReason::BindOther);
+                }
                 return false;
             }
             if let Some(param) = stage.nvapi_extn_param {
                 let title_this = self.heaps[0];
                 if title_this == 0 {
+                    if !compute {
+                        note_silent_drop(SilentDropReason::BindOther);
+                    }
                     return false;
                 }
                 let title_heap = crate::descriptor::heap(title_this as This);
                 let Some(host_heap) = title_heap.host() else {
+                    if !compute {
+                        note_silent_drop(SilentDropReason::BindOther);
+                    }
                     return false;
                 };
                 // Store monotonic `Heap::key()` (not raw `This`), matching `descriptor::release_dynamic`.
@@ -9572,6 +9694,9 @@ impl State {
                     crate::nvapi::null_extn_view(host_heap, index);
                     Some(index)
                 }) else {
+                    if !compute {
+                        note_silent_drop(SilentDropReason::BindOther);
+                    }
                     return false;
                 };
                 // SAFETY: slot is allocated in `self.dynamic` on the bound view heap for this list.
@@ -9593,6 +9718,9 @@ impl State {
                         &mut arrays,
                     )
                 {
+                    if !compute {
+                        note_silent_drop(SilentDropReason::BindRootSrv);
+                    }
                     return false;
                 }
                 if !stage.root_uavs.is_empty() {
@@ -9605,6 +9733,9 @@ impl State {
                         memory.as_ref(),
                         &arrays,
                     ) {
+                        if !compute {
+                            note_silent_drop(SilentDropReason::BindRootUav);
+                        }
                         return false;
                     }
                 }
@@ -23548,5 +23679,22 @@ mod w83_bind_cpu_tests {
             State::resource_type_of_view(&View::ConsoleSampler([0; 27])),
             ResourceType::Sampler
         );
+    }
+
+    #[test]
+    fn silent_drop_counters_format_and_reset_cleanly() {
+        let _ = take_silent_drops();
+        assert_eq!(format_silent_drops(&take_silent_drops()), None);
+        note_silent_drop(SilentDropReason::IbMissing);
+        note_silent_drop(SilentDropReason::BindMemory);
+        note_silent_drop(SilentDropReason::BindMemory);
+        let snap = take_silent_drops();
+        assert_eq!(snap[SilentDropReason::IbMissing as usize], 1);
+        assert_eq!(snap[SilentDropReason::BindMemory as usize], 2);
+        let msg = format_silent_drops(&snap).expect("non-zero counts should format");
+        assert!(msg.contains("total=3"), "{msg}");
+        assert!(msg.contains("bind_memory=2"), "{msg}");
+        assert!(msg.contains("ib_missing=1"), "{msg}");
+        assert_eq!(format_silent_drops(&take_silent_drops()), None);
     }
 }
