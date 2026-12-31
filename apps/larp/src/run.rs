@@ -933,8 +933,12 @@ pub fn run(
     // when Beer owns reflection globals while keeping the `DESTROY` guard active.
     let menu_raw_refl = larp_hle::settings::raw_reflections();
     let env_raw_refl = std::env::var("LARP_RR_RAW").ok();
+    let env_dlss_rr_low_vram = std::env::var("LARP_DLSS_RR_ALLOW_LOW_VRAM").ok();
+    let dlss_rr_vram_ok =
+        larp_hle::dlss::dlss_rr_vram_ok(vram_bytes, env_dlss_rr_low_vram.as_deref());
     let rr_at_start = larp_hle::dlss::live()
         && larp_hle::dlss::asked_dlss_rr()
+        && dlss_rr_vram_ok
         && larp_hle::rr::active_backend().is_none();
     let raw_refl_vram_ok =
         larp_hle::settings::raw_reflections_vram_ok(vram_bytes, env_raw_refl.as_deref());

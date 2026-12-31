@@ -399,6 +399,25 @@ pub fn shader_cache_format_version() -> u32 {
 }
 
 /// Enables or disables Q3-gated indirect dispatch splitting for full-res SR / 8 px ScreenProbes.
+/// Minimum dedicated VRAM (`7 GiB`) required for VRAM-heavy auto-enabled
+/// features (`BNT-187` Beer raw reflections, `BNT-189` DLSS Ray Reconstruction)
+/// without an explicit env override. Separates `6 GiB` cards (e.g., RTX 2060
+/// 6GB, `5186 MiB` budget) from `8 GiB+` laptops (`~7.7+ GiB` reported).
+pub const LOW_VRAM_GUARD_BYTES: u64 = 7 << 30;
+
+/// Returns whether a VRAM-guarded feature fits `vram_bytes` (allowing
+/// unknown/`0` values), or when `env_override` is explicitly truthy
+/// (`1|on|true|yes`).
+pub fn low_vram_guard_ok(vram_bytes: Option<u64>, env_override: Option<&str>) -> bool {
+    let forced_on = env_override
+        .map(str::trim)
+        .is_some_and(|raw| matches!(raw.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+    if forced_on {
+        return true;
+    }
+    !matches!(vram_bytes, Some(b) if b > 0 && b < LOW_VRAM_GUARD_BYTES)
+}
+
 /// Lightweight DXGI adapter probe returning the maximum dedicated hardware VRAM
 /// in bytes across available GPUs (used before D3D12 device init to auto-scale
 /// `RtBvhHeap` on >= 24 GB VRAM GPUs without overhead on <= 16 GB cards).

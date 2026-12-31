@@ -118,13 +118,45 @@ const GRID: i32 = 16;
 /// (`y << 8 | x` without masking `x`: >4096 px wraps to left edge, `02-larpcity #6127`).
 const MAX_TILES: i32 = 256;
 
+/// Minimum dedicated VRAM required for DLSS Ray Reconstruction without
+/// explicit `LARP_DLSS_RR_ALLOW_LOW_VRAM=1` (`BNT-189`). Reuses
+/// [`crate::LOW_VRAM_GUARD_BYTES`] (`7 GiB`).
+pub const DLSS_RR_MIN_VRAM_BYTES: u64 = crate::LOW_VRAM_GUARD_BYTES;
+
+/// Returns whether DLSS Ray Reconstruction fits the adapter's dedicated VRAM
+/// unless explicitly forced on via `LARP_DLSS_RR_ALLOW_LOW_VRAM=1|on|true|yes`.
+pub fn dlss_rr_vram_ok(vram_bytes: Option<u64>, env_override: Option<&str>) -> bool {
+    crate::low_vram_guard_ok(vram_bytes, env_override)
+}
+
+fn dlss_rr_allow_low_vram_env() -> Option<&'static str> {
+    static RAW: OnceLock<Option<String>> = OnceLock::new();
+    RAW.get_or_init(|| std::env::var("LARP_DLSS_RR_ALLOW_LOW_VRAM").ok())
+        .as_deref()
+}
+
+fn adapter_vram_bytes() -> Option<u64> {
+    let mb = crate::vendor::own_mb();
+    if mb > 0 {
+        Some((mb as u64) << 20)
+    } else {
+        crate::probe_max_vram_bytes()
+    }
+}
+
+fn dlss_rr_vram_allowed_now() -> bool {
+    let mb = crate::vendor::own_mb();
+    let vram = (mb > 0).then(|| (mb as u64) << 20);
+    dlss_rr_vram_ok(vram, dlss_rr_allow_low_vram_env())
+}
+
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
     match upscaler {
         DLSS => NGX.get().is_some(),
         FSR => crate::fsr::ready(crate::ffx::Library::Amd),
         DITTO => crate::fsr::ready(crate::ffx::Library::Ditto),
-        DLSS_RR => NGX.get().is_some_and(|ngx| ngx.rr),
+        DLSS_RR => NGX.get().is_some_and(|ngx| ngx.rr) && dlss_rr_vram_allowed_now(),
         XESS => crate::xess::ready(),
         _ => true,
     }
@@ -150,6 +182,8 @@ fn upscaler_of(taken: u64) -> u32 {
 /// - `DEFAULT`: `DLSS -> FSR -> XESS -> OWN`
 /// - `DLSS` when unavailable (e.g. AMD/Intel/GTX): cleanly falls back
 ///   `DLSS -> FSR -> XESS -> OWN` so DLSS presets still upscale cleanly.
+/// - `DLSS_RR` when unavailable (e.g. `<=6 GiB` VRAM guard `BNT-189` or
+///   missing `nvngx_dlssd.dll`): downgrades to `DLSS` SR when ready, else `OWN`.
 /// - `XESS` when unavailable (e.g. upfront probe failed): cleanly falls back
 ///   `XESS -> FSR -> OWN` (`W11E++-2`, clean Rust implementation).
 /// - Any other requested backend falls back to `OWN` when unavailable.
@@ -157,6 +191,13 @@ fn resolve_upscaler(asked: u32, is_ready: impl Fn(u32) -> bool) -> u32 {
     match asked {
         DEFAULT => [DLSS, FSR, XESS].into_iter().find(|&u| is_ready(u)).unwrap_or(OWN),
         DLSS if !is_ready(DLSS) => [FSR, XESS].into_iter().find(|&u| is_ready(u)).unwrap_or(OWN),
+        DLSS_RR if !is_ready(DLSS_RR) => {
+            if is_ready(DLSS) {
+                DLSS
+            } else {
+                OWN
+            }
+        }
         XESS if !is_ready(XESS) => {
             if is_ready(FSR) {
                 FSR
@@ -497,7 +538,13 @@ pub fn status() -> String {
     }
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
-    if matches!(asked, DLSS | FSR | DITTO | DLSS_RR | XESS) && !ready(asked) {
+    if asked == DLSS_RR && !dlss_rr_vram_allowed_now() {
+        let vram_mib = u64::from(crate::vendor::own_mb());
+        let min_mib = DLSS_RR_MIN_VRAM_BYTES >> 20;
+        said.push(format!(
+            "DLSS Ray Reconstruction auto-disabled on <=6 GiB GPU ({vram_mib} MiB < {min_mib} MiB, BNT-189); set LARP_DLSS_RR_ALLOW_LOW_VRAM=1 to force."
+        ));
+    } else if matches!(asked, DLSS | FSR | DITTO | DLSS_RR | XESS) && !ready(asked) {
         let why = MISSING[asked as usize - 1]
             .get()
             .map(String::as_str)
@@ -1855,12 +1902,25 @@ pub fn prepare() -> Result<String, String> {
     }
     let (preset, mode_presets, preset_source) = preset();
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
+    let rr_vram_bytes = adapter_vram_bytes();
+    let rr_vram_ok = dlss_rr_vram_ok(rr_vram_bytes, dlss_rr_allow_low_vram_env());
     let rr_why = if rr_old_driver.is_some_and(|v| v != 0) {
         Some("DLSS Ray Reconstruction needs a newer driver".to_owned())
     } else if rr_available != Some(1) {
         Some(format!(
             "DLSS Ray Reconstruction is not available (SuperSamplingDenoising.Available {rr_available:?}, \
              FeatureInitResult {rr_init_result:?}; nvngx_dlssd.dll in the model folder?)"
+        ))
+    } else if !rr_vram_ok {
+        let vram_mib = rr_vram_bytes.unwrap_or(0) >> 20;
+        let min_mib = DLSS_RR_MIN_VRAM_BYTES >> 20;
+        tracing::info!(
+            vram_mib,
+            min_mib,
+            "DLSS Ray Reconstruction auto-disabled on <=6 GiB GPU (VRAM headroom guard, BNT-189); falling back to DLSS SR; set LARP_DLSS_RR_ALLOW_LOW_VRAM=1 to force"
+        );
+        Some(format!(
+            "auto-disabled on <=6 GiB GPU ({vram_mib} MiB < {min_mib} MiB, BNT-189); using DLSS SR instead; set LARP_DLSS_RR_ALLOW_LOW_VRAM=1 to force"
         ))
     } else {
         None
@@ -4923,6 +4983,20 @@ fn choice_status_with_vendor(
                     reason: format!("NVIDIA DLSS Ray Reconstruction is GPU manufacturer locked to NVIDIA RTX GPUs (detected: {gpu_name})."),
                 };
             }
+            let vram_bytes = adapter_vram_bytes();
+            if !dlss_rr_vram_ok(vram_bytes, dlss_rr_allow_low_vram_env()) {
+                let vram_mib = vram_bytes.unwrap_or(0) >> 20;
+                let min_mib = DLSS_RR_MIN_VRAM_BYTES >> 20;
+                return BackendStatus {
+                    usable: false,
+                    installed: has_dll,
+                    vendor_locked: false,
+                    badge: "VRAM guard",
+                    reason: format!(
+                        "DLSS Ray Reconstruction auto-disabled on <=6 GiB GPU ({vram_mib} MiB < {min_mib} MiB, BNT-189) to avoid OOM/TDR; falls back to DLSS SR. Set LARP_DLSS_RR_ALLOW_LOW_VRAM=1 to force."
+                    ),
+                };
+            }
             if ready(DLSS_RR) {
                 BackendStatus {
                     usable: true,
@@ -5113,6 +5187,31 @@ mod jitter_sign_tests {
         assert_eq!(resolve_upscaler(DLSS, |u| u == FSR || u == XESS), FSR);
         assert_eq!(resolve_upscaler(DLSS, |u| u == XESS), XESS);
         assert_eq!(resolve_upscaler(DLSS, |_| false), OWN);
+    }
+
+    #[test]
+    fn dlss_rr_low_vram_guard_and_fallback_to_dlss_sr() {
+        use super::{DLSS, DLSS_RR, DLSS_RR_MIN_VRAM_BYTES, FSR, OWN, XESS, dlss_rr_vram_ok, resolve_upscaler};
+        assert_eq!(DLSS_RR_MIN_VRAM_BYTES, crate::LOW_VRAM_GUARD_BYTES);
+        assert_eq!(DLSS_RR_MIN_VRAM_BYTES, 7 << 30);
+        // Unknown / zero VRAM stays allowed.
+        assert!(dlss_rr_vram_ok(None, None));
+        assert!(dlss_rr_vram_ok(Some(0), None));
+        // 6 GiB cards downgrade without explicit override.
+        assert!(!dlss_rr_vram_ok(Some(6 << 30), None));
+        assert!(!dlss_rr_vram_ok(Some(5_900 << 20), Some("auto")));
+        // Explicit override forces DLSS-RR on.
+        assert!(dlss_rr_vram_ok(Some(6 << 30), Some("1")));
+        assert!(dlss_rr_vram_ok(Some(6 << 30), Some("on")));
+        assert!(dlss_rr_vram_ok(Some(6 << 30), Some("true")));
+        assert!(dlss_rr_vram_ok(Some(6 << 30), Some("yes")));
+        // 7.7 GiB+ cards (8 GiB laptops) stay allowed.
+        assert!(dlss_rr_vram_ok(Some((7 << 30) + (700 << 20)), None));
+        // Unavailable DLSS_RR downgrades to DLSS SR (not OWN or FSR), else OWN.
+        assert_eq!(resolve_upscaler(DLSS_RR, |u| u == DLSS || u == DLSS_RR), DLSS_RR);
+        assert_eq!(resolve_upscaler(DLSS_RR, |u| u == DLSS || u == FSR), DLSS);
+        assert_eq!(resolve_upscaler(DLSS_RR, |u| u == FSR || u == XESS), OWN);
+        assert_eq!(resolve_upscaler(DLSS_RR, |_| false), OWN);
     }
 
     #[test]

@@ -415,21 +415,14 @@ pub(super) fn start(key: &str) -> Option<usize> {
 }
 
 /// Minimum dedicated VRAM required for Beer raw reflections (`+380 MB`) to
-/// stay auto-enabled without explicit `LARP_RR_RAW=1` (`BNT-187`). Separates
-/// `6 GiB` cards (e.g., RTX 2060 6GB, `5186 MiB` budget) from `8 GiB+` laptops
-/// (`~7.7+ GiB` reported).
-pub const RAW_REFLECTIONS_MIN_VRAM_BYTES: u64 = 7 << 30;
+/// stay auto-enabled without explicit `LARP_RR_RAW=1` (`BNT-187`). Reuses
+/// [`larp_gpu::LOW_VRAM_GUARD_BYTES`] (`7 GiB`).
+pub const RAW_REFLECTIONS_MIN_VRAM_BYTES: u64 = larp_gpu::LOW_VRAM_GUARD_BYTES;
 
 /// Returns whether Beer raw reflections fit the adapter's dedicated VRAM
 /// unless explicitly forced on via `LARP_RR_RAW=1|on|true|yes`.
 pub fn raw_reflections_vram_ok(vram_bytes: Option<u64>, env_override: Option<&str>) -> bool {
-    let forced_on = env_override
-        .map(str::trim)
-        .is_some_and(|raw| matches!(raw.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
-    if forced_on {
-        return true;
-    }
-    !matches!(vram_bytes, Some(b) if b > 0 && b < RAW_REFLECTIONS_MIN_VRAM_BYTES)
+    larp_gpu::low_vram_guard_ok(vram_bytes, env_override)
 }
 
 /// Evaluates whether `Raw Reflections` should run: default ON (`menu_on=true`),
