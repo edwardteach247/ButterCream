@@ -49462,6 +49462,11 @@ struct AsyncPlanDiag {
     lists: usize,
     va_lookups: usize,
     res_spans: usize,
+    max_contig_cs: usize,
+    snap_us: u64,
+    span_us: u64,
+    dag_us: u64,
+    plan_us: u64,
 }
 
 /// Deduplicates per-run `(addr, len, readonly)` buffer VA lookups while dropping
@@ -49507,6 +49512,11 @@ fn log_begin_hitch(
         async_lists = async_diag.lists,
         async_va_lookups = async_diag.va_lookups,
         async_res_spans = async_diag.res_spans,
+        async_max_contig_cs = async_diag.max_contig_cs,
+        async_snap_ms = format_args!("{:.1}", async_diag.snap_us as f64 / 1000.0),
+        async_span_ms = format_args!("{:.1}", async_diag.span_us as f64 / 1000.0),
+        async_dag_ms = format_args!("{:.1}", async_diag.dag_us as f64 / 1000.0),
+        async_core_plan_ms = format_args!("{:.1}", async_diag.plan_us as f64 / 1000.0),
         "begin_detail"
     );
 }
@@ -49795,7 +49805,8 @@ impl Host {
             let mut has_direct_compute_only = false;
             let mut has_rt_job_back = false;
             let mut has_any_rt_boundary = false;
-            let mut has_eligible_partial_compute = false;
+            let mut cur_contig_cs = 0usize;
+            let mut max_contig_cs = 0usize;
             for r in runs {
                 let is_compute = r.is_compute_list();
                 let rt_boundary = r.has_rt_boundary.load(Ordering::Relaxed);
@@ -49809,10 +49820,18 @@ impl Host {
                     if !rt_boundary && !queue_job && !has_backs && !r.ends_at_write() {
                         let rep = r.repeat();
                         if !(rep.again && rep.syncs) {
-                            has_eligible_partial_compute = true;
+                            cur_contig_cs += 1;
+                            if cur_contig_cs > max_contig_cs {
+                                max_contig_cs = cur_contig_cs;
+                            }
+                        } else {
+                            cur_contig_cs = 0;
                         }
+                    } else {
+                        cur_contig_cs = 0;
                     }
                 } else {
+                    cur_contig_cs = 0;
                     has_direct = true;
                     if !has_direct_compute_only && r.is_pure_compute_work() {
                         has_direct_compute_only = true;
@@ -49821,6 +49840,9 @@ impl Host {
                 if rt_boundary || queue_job || has_backs {
                     has_rt_job_back = true;
                 }
+            }
+            if let Some(d) = diag.as_deref_mut() {
+                d.max_contig_cs = max_contig_cs;
             }
             if let Some(reason) = crate::barriers::graph::classify_graphics_early_fallback(
                 runs.len(),
@@ -49834,16 +49856,16 @@ impl Host {
             }
             // Mixed `GRAPHICS` submissions (`has_direct && has_compute_list`) can never
             // satisfy `route_submission_to_compute`, and `Host::submit` discards
-            // `decision.partial_windows` whenever any run has `has_rt_boundary` or zero
-            // runs pass `sanitize_partial_window_ranges` (eliminating 4-5 ms/f dead
-            // `async_plan_ms` on gameplay submits — `BNT-173`).
+            // `decision.partial_windows` whenever any run has `has_rt_boundary` or fewer
+            // than `min_independent_passes` (= 2) contiguous runs pass
+            // `sanitize_partial_window_ranges` (`BNT-173`).
             if has_direct && has_any_rt_boundary {
                 crate::barriers::graph::record_async_fallback(
                     crate::barriers::graph::AsyncFallbackReason::RtOrJob,
                 );
                 return crate::barriers::graph::AsyncSubmitDecision::default();
             }
-            if has_direct && !has_eligible_partial_compute {
+            if has_direct && max_contig_cs < 2 {
                 crate::barriers::graph::record_async_fallback(
                     crate::barriers::graph::AsyncFallbackReason::DirectListType,
                 );
@@ -49934,6 +49956,7 @@ impl Host {
                 pending_buf_spans.push((key, lo, sz, has_gpu_va));
             }
         }
+        let t_snap0 = diag.is_some().then(std::time::Instant::now);
         let mut snaps: Vec<RunSnapshot> = Vec::with_capacity(runs.len());
         let mut run_meta = run_meta;
         let mut shadow_scratch: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
@@ -50140,6 +50163,7 @@ impl Host {
         }
         // Single batched `PLACED_SPANS.read()` lock for the entire submission,
         // taken strictly outside all `HostList` locks.
+        let t_span0 = t_snap0.map(|_| std::time::Instant::now());
         let mut pool_out: Vec<Option<(usize, u64, u64)>> = Vec::new();
         crate::poolheap::spans_of_raw_into(&pending_pool_raws, &mut pool_out);
         for raw in pending_tex_raws {
@@ -50178,6 +50202,7 @@ impl Host {
             d.va_lookups = va_cache.len();
             d.res_spans = shadow_spans.len();
         }
+        let t_dag0 = t_snap0.map(|_| std::time::Instant::now());
         let dag = with_cross_list_span_lookup(frame, |base_span_of| {
             let base_cache: std::cell::RefCell<
                 FastMap<usize, crate::barriers::discard_zero::Span>,
@@ -50199,7 +50224,18 @@ impl Host {
             };
             build_dag_from_run_snapshots(&snaps, &span_of)
         });
-        plan_submission_async_overlap(ctx, &dag, &run_meta, 2)
+        let t_plan0 = t_snap0.map(|_| std::time::Instant::now());
+        let res = plan_submission_async_overlap(ctx, &dag, &run_meta, 2);
+        if let (Some(d), Some(ts), Some(tsp), Some(td), Some(tp)) =
+            (diag.as_deref_mut(), t_snap0, t_span0, t_dag0, t_plan0)
+        {
+            let now = std::time::Instant::now();
+            d.snap_us = tsp.duration_since(ts).as_micros() as u64;
+            d.span_us = td.duration_since(tsp).as_micros() as u64;
+            d.dag_us = tp.duration_since(td).as_micros() as u64;
+            d.plan_us = now.duration_since(tp).as_micros() as u64;
+        }
+        res
     }
 
     #[inline(never)]
