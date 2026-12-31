@@ -817,6 +817,7 @@ mod tests {
 
     #[test]
     fn expanded_mesh_ram_and_disk_cache_and_clear() {
+        let _guard = crate::shader_cache::lock_legacy_expanded_counts_for_test();
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

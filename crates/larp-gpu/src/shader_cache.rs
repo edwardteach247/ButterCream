@@ -627,6 +627,12 @@ pub(crate) fn legacy_expanded_counts() -> (u64, u64) {
     )
 }
 
+#[cfg(test)]
+pub(crate) fn lock_legacy_expanded_counts_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Logs legacy mesh disk-cache totals when any legacy mesh lookup occurred.
 pub(crate) fn log_legacy_cache_stats() {
     let (ch, cm) = legacy_corner_counts();
@@ -2805,6 +2811,7 @@ fn legacy_corner_disk_cache_roundtrip_and_key_separation() {
 #[cfg(test)]
 #[test]
 fn legacy_expanded_disk_cache_roundtrip_and_key_separation() {
+    let _guard = lock_legacy_expanded_counts_for_test();
     use crate::legacy::LegacyBaryMode;
     use crate::legacy::mesh_expand::{ExpandedCsBindings, ExpandedMeshArtifact};
 
