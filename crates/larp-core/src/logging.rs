@@ -261,6 +261,29 @@ pub fn flush_bounded(timeout: Duration) {
 /// `LARP_SYNC_LOG=1` to force direct synchronous writes for crash debugging).
 struct AsyncStderr {
     tx: Option<SyncSender<LogMsg>>,
+    sync_file: Option<std::sync::Mutex<BufWriter<std::fs::File>>>,
+}
+
+fn open_log_file(path: &std::path::Path) -> Option<BufWriter<std::fs::File>> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()?;
+    Some(BufWriter::with_capacity(64 * 1024, file))
+}
+
+fn open_log_file_from_env() -> Option<BufWriter<std::fs::File>> {
+    let raw = std::env::var_os("LARP_LOG_FILE")?;
+    let trimmed = raw.to_string_lossy();
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    open_log_file(std::path::Path::new(trimmed))
 }
 
 const ERROR_NO_DATA: i32 = 232;
@@ -269,17 +292,21 @@ fn is_dead_pipe_error(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::BrokenPipe || err.raw_os_error() == Some(ERROR_NO_DATA)
 }
 
-fn drain_log_batch<W: Write>(
+fn drain_log_batch<W: Write, F: Write>(
     first: LogMsg,
     rx: &mpsc::Receiver<LogMsg>,
     dropped_lines: &AtomicU64,
     out: &mut W,
     pipe_broken: &mut bool,
+    mut file_out: Option<&mut F>,
 ) {
     let mut acks: Vec<SyncSender<()>> = Vec::new();
     let mut handle = |msg: LogMsg| match msg {
         LogMsg::Line(bytes) => {
             record_ring(&bytes);
+            if let Some(f) = file_out.as_deref_mut() {
+                let _ = f.write_all(&bytes);
+            }
             if !*pipe_broken
                 && let Err(e) = out.write_all(&bytes)
                 && is_dead_pipe_error(&e)
@@ -296,14 +323,22 @@ fn drain_log_batch<W: Write>(
         handle(more);
     }
     let dropped = dropped_lines.swap(0, Ordering::Relaxed);
-    if !*pipe_broken && dropped > 0 {
-        if let Err(e) = writeln!(
-            out,
-            "WARN larp_core::logging: dropped {dropped} log lines (async queue full)"
-        ) && is_dead_pipe_error(&e)
+    if dropped > 0 {
+        if let Some(f) = file_out.as_deref_mut() {
+            let _ = writeln!(f, "WARN larp_core::logging: dropped {dropped} log lines (async queue full)");
+        }
+        if !*pipe_broken
+            && let Err(e) = writeln!(
+                out,
+                "WARN larp_core::logging: dropped {dropped} log lines (async queue full)"
+            )
+            && is_dead_pipe_error(&e)
         {
             *pipe_broken = true;
         }
+    }
+    if let Some(f) = file_out.as_deref_mut() {
+        let _ = f.flush();
     }
     if !*pipe_broken
         && let Err(e) = out.flush()
@@ -323,31 +358,50 @@ impl AsyncStderr {
         let sync_mode = std::env::var("LARP_SYNC_LOG")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"));
+        let log_file = open_log_file_from_env();
         if sync_mode {
-            return Self { tx: None };
+            return Self {
+                tx: None,
+                sync_file: log_file.map(std::sync::Mutex::new),
+            };
         }
         let (tx, rx) = mpsc::sync_channel::<LogMsg>(QUEUE_CAP);
         let spawned = std::thread::Builder::new()
             .name("larp-log".to_owned())
             .spawn(move || {
                 let mut out = BufWriter::with_capacity(64 * 1024, io::stderr());
+                let mut file_out = log_file;
                 let mut pipe_broken = false;
                 while let Ok(first) = rx.recv() {
-                    drain_log_batch(first, &rx, &DROPPED_LINES, &mut out, &mut pipe_broken);
+                    drain_log_batch(
+                        first,
+                        &rx,
+                        &DROPPED_LINES,
+                        &mut out,
+                        &mut pipe_broken,
+                        file_out.as_mut(),
+                    );
                 }
             });
         match spawned {
             Ok(_) => {
                 let _ = FLUSH_TX.set(tx.clone());
-                Self { tx: Some(tx) }
+                Self {
+                    tx: Some(tx),
+                    sync_file: None,
+                }
             }
-            Err(_) => Self { tx: None },
+            Err(_) => Self {
+                tx: None,
+                sync_file: open_log_file_from_env().map(std::sync::Mutex::new),
+            },
         }
     }
 }
 
 struct AsyncLineWriter<'a> {
     tx: Option<&'a SyncSender<LogMsg>>,
+    sync_file: Option<&'a std::sync::Mutex<BufWriter<std::fs::File>>>,
     buf: Vec<u8>,
 }
 
@@ -376,6 +430,12 @@ impl Drop for AsyncLineWriter<'_> {
             }
             None => {
                 record_ring(&self.buf);
+                if let Some(m) = self.sync_file
+                    && let Ok(mut f) = m.lock()
+                {
+                    let _ = f.write_all(&self.buf);
+                    let _ = f.flush();
+                }
                 let _ = io::stderr().write_all(&self.buf);
             }
         }
@@ -388,6 +448,7 @@ impl<'a> MakeWriter<'a> for AsyncStderr {
     fn make_writer(&'a self) -> Self::Writer {
         AsyncLineWriter {
             tx: self.tx.as_ref(),
+            sync_file: self.sync_file.as_ref(),
             buf: Vec::with_capacity(256),
         }
     }
@@ -465,12 +526,15 @@ mod tests {
         let mut out = DeadPipe { writes: 0, flushes: 0, fail_kind: super::ERROR_NO_DATA };
         let mut broken = false;
         let dropped = AtomicU64::new(3);
-        super::drain_log_batch(first, &rx, &dropped, &mut out, &mut broken);
+        let mut file_buf: Vec<u8> = Vec::new();
+        super::drain_log_batch(first, &rx, &dropped, &mut out, &mut broken, Some(&mut file_buf));
         assert!(broken);
         assert_eq!(out.writes, 1, "must stop writing after ERROR_NO_DATA");
         assert_eq!(out.flushes, 0);
         assert_eq!(dropped.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(ack_rx.try_recv().is_ok(), "flush ack must still land after broken pipe");
+        let teed = String::from_utf8(file_buf).unwrap();
+        assert!(teed.contains("first\n") && teed.contains("tail\n") && teed.contains("dropped 3 log lines"), "LARP_LOG_FILE tee must keep lines after broken stderr pipe: {teed}");
     }
 
     #[test]
