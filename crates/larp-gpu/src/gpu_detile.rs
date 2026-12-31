@@ -294,15 +294,26 @@ fn parse_async_compute_flag(raw: Option<&str>) -> bool {
     !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
+fn resolve_async_compute_enabled(raw: Option<&str>, one_queue: bool) -> bool {
+    !one_queue && parse_async_compute_flag(raw)
+}
+
 /// Whether GPU detile batches route to the dedicated async `COMPUTE` queue
-/// (`LARP_GPU_DETILE_ASYNC_COMPUTE=0|1`, default `1` whenever GPU detile runs).
+/// (`LARP_GPU_DETILE_ASYNC_COMPUTE=0|1`, default `1` whenever GPU detile runs,
+/// automatically forced `0` when `LARP_ONE_QUEUE=1` so all compute work stays on
+/// the graphics host queue — `BNT-163`).
 #[inline]
 pub fn async_compute_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_async_compute_flag(std::env::var("LARP_GPU_DETILE_ASYNC_COMPUTE").ok().as_deref());
+        let one_queue = crate::queues::one();
+        let on = resolve_async_compute_enabled(
+            std::env::var("LARP_GPU_DETILE_ASYNC_COMPUTE").ok().as_deref(),
+            one_queue,
+        );
         tracing::info!(
             on,
+            one_queue,
             "gpu_detile: LARP_GPU_DETILE_ASYNC_COMPUTE (async COMPUTE queue default-ON when gpu_detile runs; =0 inline DIRECT fallback)"
         );
         on
@@ -2532,5 +2543,16 @@ mod tests {
         assert_eq!(snap.gpu_detile_async_batches, ASYNC_BATCHES.load(Relaxed));
         assert_eq!(snap.gpu_detile_async_dispatches, ASYNC_DISPATCHES.load(Relaxed));
         assert_eq!(snap.gpu_detile_async_fallbacks, ASYNC_FALLBACKS.load(Relaxed));
+    }
+
+    #[test]
+    fn async_compute_respects_one_queue_override() {
+        assert!(resolve_async_compute_enabled(None, false));
+        assert!(resolve_async_compute_enabled(Some("1"), false));
+        assert!(!resolve_async_compute_enabled(Some("0"), false));
+        assert!(!resolve_async_compute_enabled(Some("off"), false));
+        assert!(!resolve_async_compute_enabled(None, true));
+        assert!(!resolve_async_compute_enabled(Some("1"), true));
+        assert!(!resolve_async_compute_enabled(Some("on"), true));
     }
 }

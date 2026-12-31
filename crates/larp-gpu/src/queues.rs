@@ -255,7 +255,7 @@ fn resolve_one_queue(raw: Option<&str>, is_nvidia: bool, mesh_emul: bool) -> (bo
 /// Auto-enabled on NVIDIA Maxwell/Pascal legacy GPUs (`vendor == NVIDIA && mesh_emul`),
 /// which lack concurrent hardware async compute and suffer `~21 ms/f` (Maxwell) or
 /// `>100 ms` spike (Pascal) cross-queue fence stalls; set `LARP_ONE_QUEUE=0` to opt out.
-fn one() -> bool {
+pub(crate) fn one() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let raw = std::env::var("LARP_ONE_QUEUE").ok();
