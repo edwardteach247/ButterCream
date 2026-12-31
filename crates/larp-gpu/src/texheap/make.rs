@@ -640,7 +640,7 @@ impl Drop for DeferredPark {
                 if shard.is_empty() {
                     NONEMPTY_MASK.fetch_and(!(1u64 << s), Release);
                 }
-                cur_total = sub_parked_bytes(freed_here);
+                let _ = sub_parked_bytes(freed_here);
                 EVICT_CAP_DROPS.fetch_add(evicted.len() as u64, Relaxed);
             }
             // Insert even when excess sits in other shards (matching `park()`) and sweep
@@ -1041,12 +1041,6 @@ pub(crate) struct StatsDetail {
     pub park_deferred_cap: u64,
     pub park_deferred_contended: u64,
     pub evict_cap_drops: u64,
-}
-
-/// Recycler counters: `(hits, misses, parked_bytes)`.
-#[cfg(test)]
-pub(crate) fn stats() -> (u64, u64, u64) {
-    (HITS.load(Relaxed), MISSES.load(Relaxed), PARKED_BYTES.load(Relaxed))
 }
 
 /// Detailed recycler counters including miss and park-rejection causes.
