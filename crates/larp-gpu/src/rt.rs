@@ -11705,6 +11705,8 @@ struct ShadowCache {
     len: usize,
     next: usize,
     last_hit: usize,
+    prof_hits: u32,
+    prof_misses: u32,
 }
 
 impl Default for ShadowCache {
@@ -11716,6 +11718,22 @@ impl Default for ShadowCache {
             len: 0,
             next: 0,
             last_hit: 0,
+            prof_hits: 0,
+            prof_misses: 0,
+        }
+    }
+}
+
+impl Drop for ShadowCache {
+    #[inline]
+    fn drop(&mut self) {
+        if self.prof_hits != 0 || self.prof_misses != 0 {
+            P78_RT_PROF
+                .shadow_cache_hits
+                .fetch_add(u64::from(self.prof_hits), Ordering::Relaxed);
+            P78_RT_PROF
+                .shadow_cache_misses
+                .fetch_add(u64::from(self.prof_misses), Ordering::Relaxed);
         }
     }
 }
@@ -11737,11 +11755,14 @@ impl ShadowCache {
     }
 
     #[inline(always)]
-    fn find_hint(&self, hint: usize, at: u64, len: u64) -> Option<ShadowHit> {
+    fn find_hint(&mut self, hint: usize, at: u64, len: u64) -> Option<ShadowHit> {
         if hint < self.len {
             // SAFETY: `hint < self.len`, so `self.bounds[hint]` is initialized.
             let (start, end) = unsafe { self.bounds[hint].assume_init() };
             if shadow_span_contains(start, end, at, len) {
+                if p78_prof_enabled() {
+                    self.prof_hits = self.prof_hits.saturating_add(1);
+                }
                 return Some(self.hit_at(hint, start, end, at));
             }
         }
@@ -11774,6 +11795,9 @@ impl ShadowCache {
             // SAFETY: `self.len > 0` implies `lh < self.len`.
             let (start, end) = unsafe { self.bounds[lh].assume_init() };
             if shadow_span_contains(start, end, at, len) {
+                if p78_prof_enabled() {
+                    self.prof_hits = self.prof_hits.saturating_add(1);
+                }
                 return Some((lh, self.hit_at(lh, start, end, at)));
             }
             for i in 0..self.len {
@@ -11784,6 +11808,9 @@ impl ShadowCache {
                 let (start, end) = unsafe { self.bounds[i].assume_init() };
                 if shadow_span_contains(start, end, at, len) {
                     self.last_hit = i;
+                    if p78_prof_enabled() {
+                        self.prof_hits = self.prof_hits.saturating_add(1);
+                    }
                     return Some((i, self.hit_at(i, start, end, at)));
                 }
             }
@@ -11801,6 +11828,9 @@ impl ShadowCache {
         dir_pin: &mut Option<crate::shadow::DirPin>,
         pin_on_miss: bool,
     ) -> Option<(usize, ShadowHit)> {
+        if p78_prof_enabled() {
+            self.prof_misses = self.prof_misses.saturating_add(1);
+        }
         if pin_on_miss && dir_pin.is_none() {
             *dir_pin = crate::shadow::dir_pin();
         }
@@ -11852,6 +11882,33 @@ struct CopyMark {
 /// Deduplicates `Arc<Shadow>` ownership by raw pointer once on insert, and collapses repeat
 /// [`crate::shadow::Shadow::only_held`] refreshes to one call per unique shadow in release
 /// builds (diagnostics still records every range for `fed_read`/`regions::kept`/`rings::used`).
+/// Sorts and merges exact-duplicate, contained, overlapping, and directly
+/// touching `(held_idx, at, len)` refresh ranges on the same `held_idx` in
+/// place. Never widens across gaps (`next.at > cur_end`) and never overflows `u64`.
+#[cfg(any(not(feature = "diagnostics"), test))]
+fn coalesce_copy_ranges(ranges: &mut Vec<(u32, u64, u64)>) {
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable_by_key(|&(idx, at, len)| (idx, at, std::cmp::Reverse(len)));
+    let mut w = 0usize;
+    for r in 1..ranges.len() {
+        let cur = ranges[w];
+        let next = ranges[r];
+        if cur.0 == next.0
+            && let Some(cur_end) = cur.1.checked_add(cur.2)
+            && let Some(next_end) = next.1.checked_add(next.2)
+            && next.1 <= cur_end
+        {
+            ranges[w].2 = cur_end.max(next_end) - cur.1;
+        } else {
+            w += 1;
+            ranges[w] = next;
+        }
+    }
+    ranges.truncate(w + 1);
+}
+
 #[derive(Default)]
 struct CopyBatch {
     held: Vec<Arc<crate::shadow::Shadow>>,
@@ -11859,6 +11916,8 @@ struct CopyBatch {
     ranges: Vec<(u32, u64, u64)>,
     only_held_seen: Vec<bool>,
     ptr_map: crate::host::FastMap<usize, u32>,
+    #[cfg(not(feature = "diagnostics"))]
+    deferred_scratch: Vec<(u32, usize, usize)>,
 }
 
 impl CopyBatch {
@@ -11942,12 +12001,59 @@ impl CopyBatch {
     }
 
     #[inline]
-    fn refresh_all(&self, list: &HostList) {
+    fn refresh_all(&mut self, list: &HostList) {
+        let prof_on = p78_prof_enabled();
+        let prof_t0 = prof_on.then(std::time::Instant::now);
+        let oh_count = self.only_held.len() as u64;
+        let rng_in = self.ranges.len() as u64;
         for &(idx, at, len) in &self.only_held {
             self.held[idx as usize].refresh(list, at, len, Ask::sized(Who::RtRange, len));
         }
-        for &(idx, at, len) in &self.ranges {
-            self.held[idx as usize].refresh(list, at, len, Ask::sized(Who::RtRange, len));
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            if self.ranges.len() > 1 {
+                coalesce_copy_ranges(&mut self.ranges);
+            }
+            self.deferred_scratch.clear();
+            let mut last_gathered = None;
+            for &(idx, at, len) in &self.ranges {
+                if let Some(clamped) = self.held[idx as usize].refresh_or_defer(
+                    list,
+                    at,
+                    len,
+                    Ask::sized(Who::RtRange, len),
+                    idx,
+                    &mut last_gathered,
+                ) {
+                    self.deferred_scratch
+                        .push((idx, at as usize, clamped as usize));
+                }
+            }
+            if !self.deferred_scratch.is_empty() {
+                list.defer_refresh_batch(&self.held, &self.deferred_scratch);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            for &(idx, at, len) in &self.ranges {
+                self.held[idx as usize].refresh(list, at, len, Ask::sized(Who::RtRange, len));
+            }
+        }
+        if let Some(t0) = prof_t0 {
+            let rng_out = self.ranges.len() as u64;
+            P78_RT_PROF.refresh_all_calls.fetch_add(1, Ordering::Relaxed);
+            P78_RT_PROF
+                .refresh_all_ns
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            P78_RT_PROF
+                .refresh_only_held
+                .fetch_add(oh_count, Ordering::Relaxed);
+            P78_RT_PROF
+                .refresh_ranges_in
+                .fetch_add(rng_in, Ordering::Relaxed);
+            P78_RT_PROF
+                .refresh_ranges_out
+                .fetch_add(rng_out, Ordering::Relaxed);
         }
     }
 
@@ -11957,6 +12063,8 @@ impl CopyBatch {
         self.ranges.clear();
         self.only_held_seen.clear();
         self.ptr_map.clear();
+        #[cfg(not(feature = "diagnostics"))]
+        self.deferred_scratch.clear();
         std::mem::take(&mut self.held)
     }
 
@@ -11967,6 +12075,8 @@ impl CopyBatch {
         self.ranges.clear();
         self.only_held_seen.clear();
         self.ptr_map.clear();
+        #[cfg(not(feature = "diagnostics"))]
+        self.deferred_scratch.clear();
     }
 }
 
@@ -12076,6 +12186,10 @@ fn put_copies_buf(mut buf: CopyBatch) {
     }
     if buf.ptr_map.capacity() > 1024 {
         buf.ptr_map = crate::host::FastMap::default();
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    if buf.deferred_scratch.capacity() > 4096 {
+        buf.deferred_scratch = Vec::new();
     }
     COPIES.with(|c| {
         let mut g = c.borrow_mut();
@@ -12703,6 +12817,7 @@ fn job_from_header_into(
         let mut empty_count = 0usize;
         let mut first_empty_refusal: Option<Refusal> = None;
         let mut xf_pos = 0usize;
+        let mut last_transform: Option<(u64, [u32; 12])> = None;
         let mut geom_temps: Vec<TempCopy> = Vec::new();
         for i in 0..n {
             if let Some(slice) = bulk_slice
@@ -12730,6 +12845,12 @@ fn job_from_header_into(
                 } else {
                     None
                 }
+            } else if let Some(slice) = bulk_slice
+                && let Some((la, lw)) = last_transform
+                && la != 0
+                && (u64::from(slice[i][2]) | (u64::from(slice[i][3]) << 32)) == la
+            {
+                Some(lw)
             } else {
                 None
             };
@@ -12786,6 +12907,7 @@ fn job_from_header_into(
                         job.positions.push((job.geometries.len(), source, vertices, stride));
                     }
                     if let Some((at, bytes)) = transform {
+                        last_transform = Some((at, bytes));
                         job.transforms.push((job.geometries.len(), at, bytes));
                     }
                     if omm_bake && omm_geom.0 != 0 && omm_eligible_geometry(g.Flags) {
@@ -14657,6 +14779,13 @@ struct P78RtProf {
     rehyd_ns: AtomicU64,
     copy_calls: AtomicU64,
     copy_ns: AtomicU64,
+    refresh_all_calls: AtomicU64,
+    refresh_all_ns: AtomicU64,
+    refresh_only_held: AtomicU64,
+    refresh_ranges_in: AtomicU64,
+    refresh_ranges_out: AtomicU64,
+    shadow_cache_hits: AtomicU64,
+    shadow_cache_misses: AtomicU64,
     wait_slow_calls: [AtomicU64; WAIT_KINDS],
     wait_slow_ns: [AtomicU64; WAIT_KINDS],
 }
@@ -14679,6 +14808,13 @@ static P78_RT_PROF: P78RtProf = P78RtProf {
     rehyd_ns: AtomicU64::new(0),
     copy_calls: AtomicU64::new(0),
     copy_ns: AtomicU64::new(0),
+    refresh_all_calls: AtomicU64::new(0),
+    refresh_all_ns: AtomicU64::new(0),
+    refresh_only_held: AtomicU64::new(0),
+    refresh_ranges_in: AtomicU64::new(0),
+    refresh_ranges_out: AtomicU64::new(0),
+    shadow_cache_hits: AtomicU64::new(0),
+    shadow_cache_misses: AtomicU64::new(0),
     wait_slow_calls: [const { AtomicU64::new(0) }; WAIT_KINDS],
     wait_slow_ns: [const { AtomicU64::new(0) }; WAIT_KINDS],
 };
@@ -14707,6 +14843,15 @@ fn maybe_log_p78_rt_prof() {
     let rc = P78_RT_PROF.rehyd_calls.load(Ordering::Relaxed);
     let copy = P78_RT_PROF.copy_ns.load(Ordering::Relaxed) as f64 / 1e6;
     let cc = P78_RT_PROF.copy_calls.load(Ordering::Relaxed);
+    let ref_all_c = P78_RT_PROF.refresh_all_calls.load(Ordering::Relaxed);
+    let ref_all_ms = P78_RT_PROF.refresh_all_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let ref_oh = P78_RT_PROF.refresh_only_held.load(Ordering::Relaxed);
+    let ref_rng_in = P78_RT_PROF.refresh_ranges_in.load(Ordering::Relaxed);
+    let ref_rng_out = P78_RT_PROF.refresh_ranges_out.load(Ordering::Relaxed);
+    let sh_hits = P78_RT_PROF.shadow_cache_hits.load(Ordering::Relaxed);
+    let sh_misses = P78_RT_PROF.shadow_cache_misses.load(Ordering::Relaxed);
+    let sh_total = sh_hits.saturating_add(sh_misses);
+    let sh_pct = if sh_total > 0 { sh_hits as f64 * 100.0 / sh_total as f64 } else { 0.0 };
     let w_ms = |k: usize| P78_RT_PROF.wait_slow_ns[k].load(Ordering::Relaxed) as f64 / 1e6;
     let w_c = |k: usize| P78_RT_PROF.wait_slow_calls[k].load(Ordering::Relaxed);
     tracing::info!(
@@ -14718,6 +14863,8 @@ fn maybe_log_p78_rt_prof() {
         w_rec_fast = wfast,
         async_enq_calls = ac,
         async_enq_ms = format_args!("{aenq:.1}"),
+        ref_all = format_args!("{ref_all_c}/{ref_all_ms:.1}ms oh={ref_oh} rng={ref_rng_in}->{ref_rng_out}"),
+        sh_cache = format_args!("{sh_hits}/{sh_total} ({sh_pct:.1}%)"),
         sync_rec_calls = sc,
         sync_rec_ms = format_args!("{srec:.1}"),
         rehyd_calls = rc,
@@ -24499,6 +24646,50 @@ mod live_parts_tests {
         assert!(!shadow_span_contains(0x1000, 0x2000, 0x0fff, 1));
         assert!(!shadow_span_contains(u64::MAX - 16, u64::MAX, u64::MAX - 8, u64::MAX));
         assert!(shadow_span_contains(u64::MAX - 16, u64::MAX, u64::MAX - 8, 8));
+    }
+
+    #[test]
+    fn coalesce_copy_ranges_merges_only_touching_or_overlapping_same_shadow() {
+        use super::coalesce_copy_ranges;
+
+        let mut empty: Vec<(u32, u64, u64)> = vec![];
+        coalesce_copy_ranges(&mut empty);
+        assert!(empty.is_empty());
+
+        let mut single = vec![(0, 100, 16)];
+        coalesce_copy_ranges(&mut single);
+        assert_eq!(single, vec![(0, 100, 16)]);
+
+        let mut cases = vec![
+            // Shadow 0: exact dup, same-start shorter/longer, contained, overlapping, touching, 1-byte gap
+            (0, 100, 16),
+            (0, 100, 16),
+            (0, 100, 32),
+            (0, 108, 8),
+            (0, 120, 20),
+            (0, 140, 10),
+            (0, 151, 5),
+            // Shadow 1: unsorted touching/overlapping + zero-len same start
+            (1, 200, 0),
+            (1, 200, 16),
+            (1, 208, 12),
+            // Shadow 2: overflow guard must not wrap or panic
+            (2, u64::MAX - 4, 10),
+            (2, u64::MAX - 4, 10),
+            // Shadow 0 interleaved after Shadow 2
+            (0, 156, 4),
+        ];
+        coalesce_copy_ranges(&mut cases);
+        assert_eq!(
+            cases,
+            vec![
+                (0, 100, 50),
+                (0, 151, 9),
+                (1, 200, 20),
+                (2, u64::MAX - 4, 10),
+                (2, u64::MAX - 4, 10),
+            ]
+        );
     }
 
     #[test]

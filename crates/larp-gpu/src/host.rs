@@ -39259,6 +39259,47 @@ impl HostList {
         }
     }
 
+    /// Batched [`HostList::defer_refresh`]: checks `ensure_live_stamp()` and
+    /// acquires `self.deferred()` once for all validated `(held_idx, address, len)`
+    /// entries in a ray-tracing `CopyBatch`.
+    #[cfg(not(feature = "diagnostics"))]
+    #[inline]
+    pub(crate) fn defer_refresh_batch(
+        &self,
+        held: &[std::sync::Arc<crate::shadow::Shadow>],
+        items: &[(u32, usize, usize)],
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        self.ensure_live_stamp();
+        let mut deferred = self.deferred();
+        let mut any_new = false;
+        let mut any_watched = false;
+        for &(idx, address, len) in items {
+            let shadow = &held[idx as usize];
+            let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+            if deferred.refreshed.insert(key) {
+                deferred.copies.push(Step::Refresh(
+                    shadow.clone(),
+                    address,
+                    len,
+                    Ask::sized(crate::askwhy::Who::RtRange, len as u64),
+                ));
+                any_new = true;
+                if !shadow.unwatched() {
+                    any_watched = true;
+                }
+            }
+        }
+        if any_new {
+            self.has_copies.store(true, Ordering::Relaxed);
+        }
+        if any_watched {
+            self.has_watched_refreshes.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Records that this list bound heap buffer tables under async `HeapPass` stamp `stamp`.
     #[inline]
     pub(crate) fn note_heap_pass_stamp(&self, stamp: u64) {

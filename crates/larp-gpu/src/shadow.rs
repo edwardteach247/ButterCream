@@ -4264,6 +4264,42 @@ impl Shadow {
         list.defer_refresh(self, address as usize, len as usize, ask);
     }
 
+    /// Like [`Shadow::refresh`], but handles `gathered()` and layer-owned shadows
+    /// immediately outside any `HostList::deferred()` lock (deduplicating repeated
+    /// `gathered()` calls on the same `held_idx` when `last_gathered` tracks a
+    /// sorted batch, safe because `gather_into` ignores `(address, len)`), and
+    /// returns `Some(clamped_len)` for regular shadows so batch callers can submit
+    /// all deferred refreshes under a single lock via
+    /// [`HostList::defer_refresh_batch`].
+    #[cfg(not(feature = "diagnostics"))]
+    #[inline]
+    pub(crate) fn refresh_or_defer(
+        self: &Arc<Self>,
+        list: &HostList,
+        address: u64,
+        len: u64,
+        ask: crate::askwhy::Ask,
+        held_idx: u32,
+        last_gathered: &mut Option<u32>,
+    ) -> Option<u64> {
+        let _zone = larp_tracy::zone_fine!("mirror: refresh asked");
+        let Some(logical) = logical_offset(self.span(), address) else {
+            return None;
+        };
+        if self.gathered() {
+            if *last_gathered != Some(held_idx) {
+                *last_gathered = Some(held_idx);
+                self.gather_into(list);
+            }
+            return None;
+        }
+        if self.is_owned_flag() {
+            self.owned_use(list, address, len, ask);
+            return None;
+        }
+        Some(len.min(self.len - logical))
+    }
+
     /// Diagnostics (the bind path's repeat check, `crate::draw`): whether
     /// [`Shadow::refresh`] of `len` bytes at `address` in `list` would push
     /// nothing now: the list asked it since its refreshes were last emptied,
