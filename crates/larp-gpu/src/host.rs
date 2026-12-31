@@ -35369,8 +35369,11 @@ impl HostList {
             self.lease_mask.store(0, Ordering::Release);
             std::mem::replace(&mut *leases, [None, None, None])
         };
-        for lease in old.into_iter().flatten() {
-            reap.leases.push(lease);
+        for (side, lease) in old.into_iter().enumerate() {
+            if let Some(mut lease) = lease {
+                self.close_side_if_recording(side, &mut lease);
+                reap.leases.push(lease);
+            }
         }
     }
 
@@ -35612,9 +35615,10 @@ impl HostList {
         *self.fed_held_ptr.get_mut() = 0;
         *self.heap_pass_stamp.get_mut() = 0;
         if std::mem::replace(self.lease_mask.get_mut(), 0) != 0 {
-            let leases = self.leases.get_mut();
-            for slot in leases.iter_mut() {
-                if let Some(lease) = slot.take() {
+            let old = std::mem::replace(self.leases.get_mut(), [None, None, None]);
+            for (side, lease) in old.into_iter().enumerate() {
+                if let Some(mut lease) = lease {
+                    self.close_side_if_recording(side, &mut lease);
                     reap.leases.push(lease);
                 }
             }
@@ -35821,7 +35825,10 @@ impl HostList {
         let bit = 1u8 << side;
         let cleared_mask = self.lease_mask.load(Ordering::Relaxed) & !bit;
         self.lease_mask.store(cleared_mask, Ordering::Release);
-        leases[side] = None;
+        if let Some(mut old_lease) = leases[side].take() {
+            self.close_side_if_recording(side, &mut old_lease);
+            drop(old_lease);
+        }
         if side == LEASE_LIST {
             self.list_open.store(false, Ordering::Relaxed);
         }
@@ -35834,6 +35841,47 @@ impl HostList {
             self.dirty.store(true, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    fn side_list(&self, side: usize) -> Option<&ID3D12GraphicsCommandList> {
+        match side {
+            LEASE_LIST => Some(&self.list),
+            LEASE_PRELUDE => self.prelude.get().and_then(Option::as_ref),
+            LEASE_BEHIND => self.behind.get().and_then(Option::as_ref),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn close_side_if_recording(&self, side: usize, lease: &mut crate::allocators::Lease) {
+        if lease.is_recording_mut() {
+            self.close_side_recording_cold(side, lease);
+        }
+    }
+
+    /// Closes an abandoned open D3D12 command list before releasing its allocator
+    /// lease or recycling the `HostList` (`BNT-184`: D3D12 returns `E_FAIL`
+    /// `0x80004005` on `CommandAllocator::Reset` or `CommandList::Reset` while open).
+    #[cold]
+    #[inline(never)]
+    fn close_side_recording_cold(&self, side: usize, lease: &crate::allocators::Lease) {
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if let Some(list) = self.side_list(side) {
+            // SAFETY: `lease.is_recording` guarantees `list` was opened and not closed yet.
+            let res = unsafe { list.Close() };
+            let n = LOGGED.fetch_add(1, Ordering::Relaxed);
+            if n < 8 {
+                tracing::warn!(
+                    side,
+                    alloc_kind = self.alloc_kind,
+                    close_ok = res.is_ok(),
+                    error = ?res.err(),
+                    count = n + 1,
+                    "host list: closed still-recording command list before releasing lease (BNT-184)"
+                );
+            }
+        }
+        lease.closed();
     }
 
     /// The side `side` was closed ([`HostList::open_side`]).

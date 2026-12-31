@@ -175,6 +175,12 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
+    /// Lock-free recording check for a uniquely owned `Lease`.
+    #[inline]
+    pub(crate) fn is_recording_mut(&mut self) -> bool {
+        *self.recording.get_mut()
+    }
+
     /// The list was closed: the allocator may take another list (lock-free!).
     #[inline]
     pub(crate) fn closed(&self) {
