@@ -1236,7 +1236,10 @@ fn check_rt_trace_cut_slow(
     alloc_kind: usize,
     own_rt_launches: &[Arc<crate::rt::buildq::Pending>],
 ) {
-    if !host.untouched() && (crate::rt::buildq::has_any_work() || !own_rt_launches.is_empty()) {
+    if !host.untouched()
+        && (crate::rt::buildq::has_any_work_for(host.is_compute_list())
+            || !own_rt_launches.is_empty())
+    {
         if let Some(fresh) = crate::list::fresh_list(alloc_kind) {
             if state.has_pending_mdei() {
                 state.flush_mdei(host);
