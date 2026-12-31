@@ -329,3 +329,37 @@ pub mod dualsense {
         pub const CURRENT: usize = 0x09e2_fecc;
     }
 }
+
+/// `modules/waits.rs` loading-screen tick handover (`W37-B05`, `02-larpcity 33533944a`).
+/// Read-only return-address matching + code-byte verification (`0` binary patches).
+pub mod loadwait {
+    /// Return address RVA of the main thread's `Sleep(1)` inside the loading-screen loop.
+    pub const MAIN_SLEEPS: usize = 0x023c_f729;
+    /// Return address RVA of the render thread's `Sleep(2)` inside the frame limiter.
+    pub const RENDER_SLEEPS: usize = 0x0012_073e;
+    /// Timestamp word written once per loading-screen tick posted by the main thread.
+    pub const TICK: usize = 0x0a21_0d98;
+    /// Loading-screen active flag (`0` when no loading screen is up).
+    pub const SCREEN: usize = 0x0745_3ed0;
+
+    /// Verification signatures establishing the four RVAs above for retail `1.0.2.1`.
+    pub const CODE: [(usize, &[u8]); 4] = [
+        // mov [TICK], rax
+        (0x023c_f6ea, &[0x48, 0x89, 0x05, 0xa7, 0x16, 0xe4, 0x07]),
+        // poll done; Sleep(1); call; loop
+        (
+            0x023c_f716,
+            &[
+                0xe8, 0x65, 0xbb, 0xff, 0xff, 0x84, 0xc0, 0x75, 0x16, 0xb9, 0x01, 0x00, 0x00,
+                0x00, 0xe8, 0x77, 0xf5, 0x55, 0xfe, 0xe8, 0x22, 0x3e, 0xf4, 0xfd, 0xeb, 0xe6,
+            ],
+        ),
+        // Sleep(2); return "not yet"
+        (
+            0x0012_0734,
+            &[0xb9, 0x02, 0x00, 0x00, 0x00, 0xe8, 0x62, 0xe5, 0x80, 0x00, 0xb0, 0x01],
+        ),
+        // mov eax, [SCREEN]
+        (0x0225_72d5, &[0x8b, 0x05, 0xf5, 0xcb, 0x1f, 0x05]),
+    ];
+}

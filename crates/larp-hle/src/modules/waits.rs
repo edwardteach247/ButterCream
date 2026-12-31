@@ -4,11 +4,465 @@
 //! pools has run out, and only the place tells those apart.
 #![allow(non_snake_case)]
 
+use std::cell::{Cell, OnceCell};
+use std::ffi::c_void;
+use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
+use std::time::{Duration, Instant};
 
+use larp_titledb::BuildId;
+use larp_titledb::rvadb::hle::loadwait as lw;
 use larp_titledb::rvadb::hle::waits::MIXER_PACER_RET;
 
 use crate::{HleExport, HleModule, runtime};
+
+#[link(name = "api-ms-win-core-synch-l1-2-0", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn WaitOnAddress(
+        address: *const c_void,
+        compare_address: *const c_void,
+        address_size: usize,
+        dw_milliseconds: u32,
+    ) -> i32;
+    fn WakeByAddressAll(address: *const c_void);
+}
+
+// ---------------------------------------------------------------------------
+// `C-01` (`02-larpcity 754c6831a` `#1688`, reconciled with `apu.rs:483`):
+// Reserves 3 Pro Audio MMCSS slots for idle (<5% CPU) title audio-clock
+// threads so job workers sleeping 1-2 ms cannot exhaust every MMCSS slot.
+// ---------------------------------------------------------------------------
+
+const PACER_SAMPLE_AT: u32 = 100;
+const PACER_PROMOTE_AT: u32 = 600;
+const PACER_MAX_BUSY_PERCENT: u64 = 30;
+const RESERVED_PACER_PLACES: u32 = 3;
+const IDLE_PACER_BUSY_PERCENT: u64 = 5;
+
+static PACERS: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PacerPlaces {
+    most: u32,
+    open: u32,
+}
+
+impl PacerPlaces {
+    fn admits(self, taken: u32, busy: u64) -> bool {
+        let cap = if taken < self.open {
+            PACER_MAX_BUSY_PERCENT
+        } else {
+            IDLE_PACER_BUSY_PERCENT
+        };
+        taken < self.most && busy < cap
+    }
+}
+
+fn pacer_places_for(apu_mmcss_on: bool, logical_cpus: usize) -> PacerPlaces {
+    let open = super::apu::open_pacer_cap_for_apu(apu_mmcss_on, logical_cpus);
+    PacerPlaces {
+        most: open + RESERVED_PACER_PLACES,
+        open,
+    }
+}
+
+fn pacer_places() -> PacerPlaces {
+    static PLACES: OnceLock<PacerPlaces> = OnceLock::new();
+    *PLACES.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        pacer_places_for(super::apu::apu_mmcss_enabled(), cpus)
+    })
+}
+
+struct PacerPlace(&'static AtomicU32);
+
+impl PacerPlace {
+    fn take(counter: &'static AtomicU32, places: PacerPlaces, busy: u64) -> Option<Self> {
+        counter
+            .fetch_update(Relaxed, Relaxed, |n| places.admits(n, busy).then_some(n + 1))
+            .ok()
+            .map(|_| Self(counter))
+    }
+}
+
+impl Drop for PacerPlace {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
+fn thread_cpu_100ns() -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let mut create = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    // SAFETY: queries the calling thread's own CPU times into live stack structs.
+    let ok = unsafe {
+        GetThreadTimes(GetCurrentThread(), &mut create, &mut exit, &mut kernel, &mut user)
+    };
+    if ok == 0 {
+        return None;
+    }
+    let ft = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    Some(ft(kernel).saturating_add(ft(user)))
+}
+
+struct PacerState {
+    streak: u32,
+    done: bool,
+    sample_at: Option<(Instant, u64)>,
+}
+
+thread_local! {
+    static PACER_STATE: Cell<PacerState> = const {
+        Cell::new(PacerState { streak: 0, done: false, sample_at: None })
+    };
+    static PACER_HOLD: OnceCell<(PacerPlace, super::audio::scheduling::AudioClass)> =
+        const { OnceCell::new() };
+}
+
+fn observe_pacer(ms: u32) {
+    if ms != 1 && ms != 2 {
+        return;
+    }
+    let promote = PACER_STATE.with(|cell| {
+        let mut st = cell.get();
+        if st.done {
+            return None;
+        }
+        st.streak = st.streak.saturating_add(1);
+        let result = if st.streak == PACER_SAMPLE_AT {
+            if let Some(cpu) = thread_cpu_100ns() {
+                st.sample_at = Some((Instant::now(), cpu));
+            }
+            None
+        } else if st.streak == PACER_PROMOTE_AT {
+            st.done = true;
+            if let (Some((t0, cpu0)), Some(cpu1)) = (st.sample_at.take(), thread_cpu_100ns()) {
+                let wall_100ns = u64::try_from(t0.elapsed().as_nanos() / 100).unwrap_or(u64::MAX).max(1);
+                let busy = cpu1.saturating_sub(cpu0).saturating_mul(100) / wall_100ns;
+                Some(busy.min(100))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        cell.set(st);
+        result
+    });
+    let Some(busy) = promote else {
+        return;
+    };
+    let places = pacer_places();
+    let Some(slot) = PacerPlace::take(&PACERS, places, busy) else {
+        tracing::debug!(
+            busy_percent = busy,
+            taken = PACERS.load(Relaxed),
+            open = places.open,
+            most = places.most,
+            "waits: short-sleep thread skipped Pro Audio slot (C-01)"
+        );
+        return;
+    };
+    let Some(class) = super::audio::scheduling::AudioClass::pro_audio() else {
+        drop(slot);
+        return;
+    };
+    let _ = PACER_HOLD.with(|hold| hold.set((slot, class)));
+    tracing::info!(
+        busy_percent = busy,
+        open = places.open,
+        most = places.most,
+        "waits: title audio-clock pacer joined Pro Audio (C-01)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `W37-B05` (`02-larpcity 33533944a` `#1719`):
+// Loading-screen `Sleep(1|2)` tick handover via return-address match
+// (`0` binary patches, `bench_ipc` neutral, zero new env flags).
+// ---------------------------------------------------------------------------
+
+trait HandOverCount {
+    fn get(&self) -> u32;
+    fn tell(&self, count: u32);
+    fn sleep_while(&self, seen: u32);
+}
+
+struct HandOver<C> {
+    posted: C,
+    looked: C,
+    main_saw: AtomicU32,
+    render_saw: AtomicU32,
+}
+
+impl<C: HandOverCount> HandOver<C> {
+    fn main_sleeps(&self, new_tick: bool) -> bool {
+        if new_tick {
+            self.main_saw.store(self.looked.get(), Relaxed);
+            self.posted.tell(self.posted.get().wrapping_add(1));
+        }
+        hand_over_sleep(&self.looked, &self.main_saw)
+    }
+
+    fn render_sleeps(&self) -> bool {
+        self.render_looked();
+        hand_over_sleep(&self.posted, &self.render_saw)
+    }
+
+    fn render_looked(&self) {
+        let saw = self.render_saw.load(Relaxed);
+        if self.looked.get() != saw {
+            self.looked.tell(saw);
+        }
+    }
+}
+
+fn hand_over_sleep<C: HandOverCount>(on: &C, saw: &AtomicU32) -> bool {
+    let before = saw.load(Relaxed);
+    on.sleep_while(before);
+    let now = on.get();
+    saw.store(now, Relaxed);
+    now != before
+}
+
+struct SleptCount {
+    count: AtomicU32,
+    ms: u32,
+}
+
+impl HandOverCount for SleptCount {
+    fn get(&self) -> u32 {
+        self.count.load(Acquire)
+    }
+
+    fn tell(&self, count: u32) {
+        self.count.store(count, Release);
+        // SAFETY: `self.count` is a live static atomic key; WakeByAddressAll only uses its address.
+        unsafe { WakeByAddressAll(self.count.as_ptr().cast()) };
+    }
+
+    fn sleep_while(&self, seen: u32) {
+        use windows_sys::Win32::Foundation::{ERROR_TIMEOUT, GetLastError, SetLastError};
+        use windows_sys::Win32::System::Threading::Sleep;
+        // SAFETY: both pointers refer to live 4-byte values for the duration of the wait; last error preserved.
+        unsafe {
+            let error = GetLastError();
+            let ended = WaitOnAddress(
+                self.count.as_ptr().cast(),
+                (&raw const seen).cast(),
+                std::mem::size_of::<u32>(),
+                self.ms,
+            ) != 0;
+            if !ended && GetLastError() != ERROR_TIMEOUT {
+                Sleep(self.ms);
+            }
+            SetLastError(error);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadSide {
+    Main,
+    Render,
+}
+
+fn load_side(place: usize, ms: u32) -> Option<LoadSide> {
+    match (place, ms) {
+        (lw::MAIN_SLEEPS, 1) => Some(LoadSide::Main),
+        (lw::RENDER_SLEEPS, 2) => Some(LoadSide::Render),
+        _ => None,
+    }
+}
+
+struct Seat(AtomicBool);
+struct Seated<'a>(&'a Seat);
+
+impl Seat {
+    fn take(&self) -> Option<Seated<'_>> {
+        // Only construct the drop guard on CAS success so a losing sleeper never releases the winner's seat.
+        self.0
+            .compare_exchange(false, true, Acquire, Relaxed)
+            .ok()
+            .map(|_| Seated(self))
+    }
+}
+
+impl Drop for Seated<'_> {
+    fn drop(&mut self) {
+        self.0.0.store(false, Release);
+    }
+}
+
+struct LoadStand {
+    up: AtomicBool,
+    since: Mutex<Option<Instant>>,
+    main_sleeps: AtomicU64,
+    main_slept_us: AtomicU64,
+    ended_early: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LoadStood {
+    long: Duration,
+    main_sleeps: u64,
+    main_slept: Duration,
+    ended_early: u64,
+}
+
+impl LoadStand {
+    const fn new() -> Self {
+        Self {
+            up: AtomicBool::new(false),
+            since: Mutex::new(None),
+            main_sleeps: AtomicU64::new(0),
+            main_slept_us: AtomicU64::new(0),
+            ended_early: AtomicU64::new(0),
+        }
+    }
+
+    fn slept(&self, side: LoadSide, began: Instant, ended: Instant, early: bool) {
+        if !self.up.load(Relaxed) {
+            let mut since = self.since.lock().unwrap_or_else(|e| e.into_inner());
+            if since.is_none() {
+                *since = Some(began);
+                self.main_sleeps.store(0, Relaxed);
+                self.main_slept_us.store(0, Relaxed);
+                self.ended_early.store(0, Relaxed);
+                self.up.store(true, Relaxed);
+            }
+        }
+        if side == LoadSide::Main {
+            self.main_sleeps.fetch_add(1, Relaxed);
+            self.main_slept_us
+                .fetch_add(ended.duration_since(began).as_micros() as u64, Relaxed);
+        }
+        self.ended_early.fetch_add(u64::from(early), Relaxed);
+    }
+
+    fn over(&self, now: Instant) -> Option<LoadStood> {
+        let since = self.since.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        self.up.store(false, Relaxed);
+        Some(LoadStood {
+            long: now.duration_since(since),
+            main_sleeps: self.main_sleeps.load(Relaxed),
+            main_slept: Duration::from_micros(self.main_slept_us.load(Relaxed)),
+            ended_early: self.ended_early.load(Relaxed),
+        })
+    }
+}
+
+static LOAD_HAND_OVER: HandOver<SleptCount> = HandOver {
+    posted: SleptCount { count: AtomicU32::new(0), ms: 2 },
+    looked: SleptCount { count: AtomicU32::new(0), ms: 1 },
+    main_saw: AtomicU32::new(0),
+    render_saw: AtomicU32::new(0),
+};
+static LOAD_SEATS: [Seat; 2] = [const { Seat(AtomicBool::new(false)) }; 2];
+static LOAD_STAND: LoadStand = LoadStand::new();
+static LOAD_IMAGE: AtomicUsize = AtomicUsize::new(0);
+
+fn other_loadwait_code(at: impl Fn(usize, usize) -> Vec<u8>) -> Option<usize> {
+    lw::CODE
+        .iter()
+        .find(|(place, code)| at(*place, code.len()) != *code)
+        .map(|(place, _)| *place)
+}
+
+fn loadwait_should_arm(blake3_hex: &str, bench_ipc_active: bool) -> bool {
+    !bench_ipc_active && BuildId::RETAIL_1_0_2_1.matches_hex(blake3_hex)
+}
+
+/// Arms read-only loading-screen `Sleep(1|2)` tick handover for retail `1.0.2.1`
+/// (`0` binary patches). Strictly a no-op when `bench_ipc_active == true`.
+///
+/// # Safety
+/// `base` is the mapped title image, which stays live for the process lifetime.
+pub unsafe fn install_loadwait(blake3_hex: &str, base: usize, bench_ipc_active: bool) {
+    if !loadwait_should_arm(blake3_hex, bench_ipc_active) || base == 0 {
+        return;
+    }
+    // SAFETY: retail `1.0.2.1` mapped image verified by BLAKE3 digest.
+    let read = |place: usize, len: usize| unsafe {
+        std::slice::from_raw_parts(base.wrapping_add(place) as *const u8, len)
+    }
+    .to_vec();
+    if let Some(place) = other_loadwait_code(read) {
+        tracing::warn!(
+            rva = format_args!("{place:#x}"),
+            "loading: tick handover skipped (unexpected code bytes)"
+        );
+        return;
+    }
+    LOAD_IMAGE.store(base, Release);
+    tracing::info!(
+        "loading: return-address Sleep(1|2) tick handover armed (W37-B05, 0 binary patches)"
+    );
+}
+
+fn loadwait_screen() -> u32 {
+    match LOAD_IMAGE.load(Acquire) {
+        0 => 0,
+        // SAFETY: aligned word inside the verified retail image (`install_loadwait`).
+        base => unsafe { (base.wrapping_add(lw::SCREEN) as *const u32).read_volatile() },
+    }
+}
+
+#[cold]
+fn say_load_over() {
+    if let Some(stood) = LOAD_STAND.over(Instant::now())
+        && stood.long >= Duration::from_secs(1)
+        && stood.main_sleeps > 0
+    {
+        tracing::info!(
+            seconds = format_args!("{:.1}", stood.long.as_secs_f64()),
+            main_thread_slept_s = format_args!("{:.2}", stood.main_slept.as_secs_f64()),
+            in_sleeps = stood.main_sleeps,
+            ended_early = stood.ended_early,
+            "loading: the title's loading screen is gone (W37-B05)"
+        );
+    }
+}
+
+fn loadwait_sleeps(place: usize, ms: u32) -> bool {
+    if crate::bench_ipc::is_active() || LOAD_IMAGE.load(Acquire) == 0 {
+        return false;
+    }
+    let side = load_side(place, ms);
+    if side.is_none() && !LOAD_STAND.up.load(Relaxed) {
+        return false;
+    }
+    if loadwait_screen() == 0 {
+        if LOAD_STAND.up.load(Relaxed) {
+            say_load_over();
+        }
+        return false;
+    }
+    let Some(side) = side else {
+        return false;
+    };
+    let base = LOAD_IMAGE.load(Acquire);
+    let Some(_seat) = LOAD_SEATS[side as usize].take() else {
+        return false;
+    };
+    let began = Instant::now();
+    let early = if side == LoadSide::Render {
+        LOAD_HAND_OVER.render_sleeps()
+    } else {
+        static LAST_TICK: AtomicU64 = AtomicU64::new(0);
+        // SAFETY: aligned word inside the verified retail image (`install_loadwait`).
+        let tick = unsafe { (base.wrapping_add(lw::TICK) as *const u64).read_volatile() };
+        LOAD_HAND_OVER.main_sleeps(LAST_TICK.swap(tick, Relaxed) != tick)
+    };
+    LOAD_STAND.slept(side, began, Instant::now(), early);
+    true
+}
 
 /// W^X `.pdata`-registered x64 stub emitter shared by `larp-hle` trampolines
 /// (`waits`, `joinwake`, `dualsense/{limiter,speaker,watch}`).
@@ -428,6 +882,12 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     if crate::tequila_retail::FasterStartup::maybe_spin_poll(place, ms) {
         return;
     }
+    if loadwait_sleeps(place, ms) {
+        return;
+    }
+    if place != 0 {
+        observe_pacer(ms);
+    }
     // SAFETY: plain wait.
     larp_gpu::framewaits::title_sleep(place, ms, || {
         if place == MIXER_PACER_RET {
@@ -492,5 +952,117 @@ mod tests {
             RtlLookupFunctionEntry(sleep_addr as u64, &mut sleep_base, std::ptr::null_mut())
         };
         assert!(!sleep_rt.is_null(), "Sleep export stub must have registered .pdata");
+    }
+
+    #[test]
+    fn loadwait_displacements_signatures_and_bench_neutrality() {
+        let leads_to = |idx: usize, from: usize| {
+            let (place, bytes) = lw::CODE[idx];
+            let by = i32::from_le_bytes(bytes[from..from + 4].try_into().unwrap());
+            (place + from + 4).wrapping_add_signed(by as isize)
+        };
+        assert_eq!(leads_to(0, 3), lw::TICK);
+        assert_eq!(leads_to(3, 2), lw::SCREEN);
+        assert_eq!(lw::CODE[1].0 + 19, lw::MAIN_SLEEPS);
+        assert_eq!(lw::CODE[2].0 + 10, lw::RENDER_SLEEPS);
+        assert_eq!(leads_to(1, 15), leads_to(2, 6));
+
+        assert!(loadwait_should_arm(larp_titledb::RETAIL_1_0_2_1_BLAKE3, false));
+        assert!(!loadwait_should_arm(larp_titledb::RETAIL_1_0_2_1_BLAKE3, true));
+        assert!(!loadwait_should_arm("00", false));
+
+        assert_eq!(load_side(lw::MAIN_SLEEPS, 1), Some(LoadSide::Main));
+        assert_eq!(load_side(lw::RENDER_SLEEPS, 2), Some(LoadSide::Render));
+        assert_eq!(load_side(lw::MAIN_SLEEPS, 2), None);
+        assert_eq!(load_side(lw::RENDER_SLEEPS, 1), None);
+
+        let title = |place: usize, _: usize| {
+            lw::CODE.iter().find(|c| c.0 == place).unwrap().1.to_vec()
+        };
+        assert_eq!(other_loadwait_code(title), None);
+        let first_place = lw::CODE[0].0;
+        let bad = |place: usize, len: usize| {
+            let mut b = title(place, len);
+            if place == first_place {
+                b[0] ^= 1;
+            }
+            b
+        };
+        assert_eq!(other_loadwait_code(bad), Some(first_place));
+    }
+
+    #[test]
+    fn loadwait_seat_and_counted_handover_prevent_double_release_and_spin() {
+        let seat = Seat(AtomicBool::new(false));
+        let first = seat.take().expect("free");
+        assert!(seat.take().is_none());
+        assert!(seat.take().is_none());
+        drop(first);
+        assert!(seat.take().is_some());
+
+        #[derive(Default)]
+        struct FakeCount {
+            count: Cell<u32>,
+            slept: Cell<u32>,
+            told: Cell<u32>,
+        }
+        impl HandOverCount for FakeCount {
+            fn get(&self) -> u32 { self.count.get() }
+            fn tell(&self, count: u32) {
+                self.count.set(count);
+                self.told.set(self.told.get() + 1);
+            }
+            fn sleep_while(&self, seen: u32) {
+                if self.count.get() == seen {
+                    self.slept.set(self.slept.get() + 1);
+                }
+            }
+        }
+        let ho = HandOver {
+            posted: FakeCount::default(),
+            looked: FakeCount::default(),
+            main_saw: AtomicU32::new(0),
+            render_saw: AtomicU32::new(0),
+        };
+        // Main posts tick 1 -> render wakes once without sleeping.
+        assert!(!ho.main_sleeps(true));
+        assert_eq!(ho.posted.get(), 1);
+        assert_eq!(ho.main_saw.load(Relaxed), 0);
+        assert!(ho.render_sleeps());
+        assert_eq!(ho.posted.slept.get(), 0);
+        // Second render sleep sees no new tick -> sleeps full timeout.
+        assert!(!ho.render_sleeps());
+        assert_eq!(ho.posted.slept.get(), 1);
+        assert_eq!(ho.looked.get(), 1);
+        // Main sees render looked -> wakes early once.
+        assert!(ho.main_sleeps(false));
+        assert_eq!(ho.looked.slept.get(), 1);
+    }
+
+    #[test]
+    fn pacer_slots_reserve_three_for_idle_audio_clocks_and_reconcile_apu_cap() {
+        static TAKEN: AtomicU32 = AtomicU32::new(0);
+        let default_places = pacer_places_for(false, 24);
+        assert_eq!(default_places, PacerPlaces { most: 6, open: 3 });
+
+        let capped_16t = pacer_places_for(true, 16);
+        assert_eq!(capped_16t, PacerPlaces { most: 5, open: 2 });
+
+        let busy_shares = [0, 8, 1, 0, 0, 23, 22, 24, 19, 21];
+        let held = busy_shares.map(|busy| PacerPlace::take(&TAKEN, default_places, busy));
+        let admitted: Vec<u64> = busy_shares
+            .into_iter()
+            .zip(&held)
+            .filter(|(_, p)| p.is_some())
+            .map(|(b, _)| b)
+            .collect();
+        assert_eq!(admitted, [0, 8, 1, 0, 0]);
+        assert_eq!(TAKEN.load(Relaxed), 5);
+        drop(held);
+        assert_eq!(TAKEN.load(Relaxed), 0);
+
+        assert!(default_places.admits(2, 29) && !default_places.admits(2, 30));
+        assert!(default_places.admits(3, 4) && !default_places.admits(3, 5));
+        assert!(default_places.admits(5, 0) && !default_places.admits(6, 0));
     }
 }

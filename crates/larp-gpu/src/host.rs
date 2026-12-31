@@ -4653,6 +4653,7 @@ fn sweep() {
     trim_card_work(now);
     crate::heaps::trim_idle(now);
     crate::ownedslab::sweep();
+    return_scratch_for_room();
     trim_idle_bind_spares();
     over_budget_reclaim(now);
     let _ = crate::mips::drain_spill_trim(crate::cardmem::trim_spill);
@@ -8846,13 +8847,21 @@ fn create() -> windows::core::Result<Host> {
                 }
             }
             DredMode::Full => {
+                let auto_armed = DRED_AUTO_ARMED.load(Ordering::Relaxed);
                 if let Some((dred, via)) = acquire_dred_settings() {
                     dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                     dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-                    tracing::info!(
-                        via,
-                        "device-removed data on (LARP_D3D12_DRED=1): breadcrumbs and page faults"
-                    );
+                    if auto_armed {
+                        tracing::info!(
+                            via,
+                            "device-removed data auto-armed for this launch from card-lost.txt (one-shot; LARP_D3D12_DRED=0 disables)"
+                        );
+                    } else {
+                        tracing::info!(
+                            via,
+                            "device-removed data on (LARP_D3D12_DRED=1): breadcrumbs and page faults"
+                        );
+                    }
                 } else {
                     tracing::warn!(
                         "device-removed data asked (LARP_D3D12_DRED) but neither D3D12GetInterface nor D3D12GetDebugInterface returned settings"
@@ -13181,13 +13190,64 @@ enum DredMode {
 }
 
 static DRED_MODE_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static DRED_AUTO_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DRED_EXPLICIT_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CARD_LOST_MARKER: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// Registers the one-shot `card-lost.txt` marker beside `crashes.log` (`B-07`,
+/// `02-larpcity d0d936ead`). Call before host device initialization.
+pub fn set_card_lost_marker(path: std::path::PathBuf) {
+    let _ = CARD_LOST_MARKER.set(path);
+}
+
+fn is_explicit_dred_off(env: Option<&str>) -> bool {
+    matches!(
+        env.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn decide_dred_mode(env: Option<&str>, lost_before: bool, bench_active: bool) -> (DredMode, bool) {
+    let trimmed = env.map(|v| v.trim().to_ascii_lowercase());
+    match trimmed.as_deref() {
+        Some("0" | "off" | "false" | "no") => (DredMode::Off, false),
+        Some("auto" | "hw" | "pagefault" | "page_fault" | "pf") => (DredMode::PageFaultOnly, false),
+        Some(v) if !v.is_empty() => (DredMode::Full, false),
+        _ if bench_active => (DredMode::Off, false),
+        _ if lost_before => (DredMode::Full, true),
+        _ => (DredMode::Off, false),
+    }
+}
+
+fn should_write_card_lost_marker(mode: DredMode, explicit_off: bool, bench_active: bool, has_dred1: bool) -> bool {
+    mode == DredMode::Off && !explicit_off && !bench_active && has_dred1
+}
+
+fn note_card_lost_for_dred(device: &ID3D12Device) {
+    static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(path) = CARD_LOST_MARKER.get() else {
+        return;
+    };
+    let has_dred1 = device.cast::<ID3D12DeviceRemovedExtendedData1>().is_ok();
+    if !should_write_card_lost_marker(
+        dred_mode(),
+        DRED_EXPLICIT_OFF.load(Ordering::Relaxed),
+        crate::bench_ipc::is_active(),
+        has_dred1,
+    ) || TOLD.swap(true, Ordering::Relaxed)
+    {
+        return;
+    }
+    let text = "The last run lost the graphics card. The next start records device-removed data once (delete this file or set LARP_D3D12_DRED=0 to skip).\n";
+    if let Err(e) = std::fs::write(path, text) {
+        tracing::warn!(error = %e, path = %path.display(), "card-lost.txt: failed to arm one-shot DRED marker");
+    } else {
+        tracing::info!(path = %path.display(), "card-lost.txt: armed one-shot DRED for next non-bench launch (B-07)");
+    }
+}
 
 fn parse_dred_mode(env: Option<&str>) -> DredMode {
-    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("" | "0" | "off" | "false" | "no") => DredMode::Off,
-        Some("auto" | "hw" | "pagefault" | "page_fault" | "pf") => DredMode::PageFaultOnly,
-        Some(_) => DredMode::Full,
-    }
+    decide_dred_mode(env, false, false).0
 }
 
 #[cold]
@@ -13196,7 +13256,19 @@ fn dred_mode_init() -> DredMode {
     static MODE: OnceLock<DredMode> = OnceLock::new();
     let mode = *MODE.get_or_init(|| {
         let env = std::env::var("LARP_D3D12_DRED").ok();
-        parse_dred_mode(env.as_deref())
+        let explicit_off = is_explicit_dred_off(env.as_deref());
+        DRED_EXPLICIT_OFF.store(explicit_off, Ordering::Relaxed);
+        let bench_active = crate::bench_ipc::is_active();
+        let lost_before = if bench_active {
+            false
+        } else {
+            CARD_LOST_MARKER
+                .get()
+                .is_some_and(|file| std::fs::remove_file(file).is_ok())
+        };
+        let (mode, auto_armed) = decide_dred_mode(env.as_deref(), lost_before, bench_active);
+        DRED_AUTO_ARMED.store(auto_armed, Ordering::Relaxed);
+        mode
     });
     DRED_MODE_CACHE.store(mode as u8, Ordering::Release);
     mode
@@ -13285,9 +13357,11 @@ impl DredGate {
     }
 }
 
-/// Preserved public signature (`larp-hle` / `apps/larp` call site); DRED is no longer
-/// auto-enabled across subsequent runs via a crash mark (`W11E++-1`, `47-clancy-larp ffbf0bb`).
-pub fn dred_mark_folder(_dir: std::path::PathBuf) {}
+/// Registers `<dir>\card-lost.txt` as the one-shot post-loss DRED marker (`B-07`,
+/// `02-larpcity d0d936ead`; skipped under `bench_ipc`, overridden by `LARP_D3D12_DRED=0`).
+pub fn dred_mark_folder(dir: std::path::PathBuf) {
+    set_card_lost_marker(dir.join("card-lost.txt"));
+}
 
 #[cold]
 #[inline(never)]
@@ -13460,6 +13534,9 @@ struct Chunk {
     /// In a GPU upload heap ([`SCRATCH_ON_CARD`]): the card may copy into it
     /// ([`fill_late`]); an upload heap's buffer may only be read.
     card: bool,
+    /// Placed in upload memory solely because the card had no room under its
+    /// target (`W37-B03`): returned one chunk/s once room + 64 MiB reopens.
+    for_room: bool,
 }
 
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
@@ -13561,20 +13638,95 @@ const SPARE_MOST_TIGHT: u64 = 32 << 20;
 ///
 /// Scratch chunks made in the card's memory, and their bytes.
 pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Scratch chunks placed in upload memory because the card had no room under
+/// its target (`W37-B03`, always-on with zero env flag):
+/// `[made_count, made_bytes, returned_count, returned_bytes]`.
+static SCRATCH_FOR_ROOM: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+const SCRATCH_ROOM_AGAIN: u64 = 64 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScratchPlace {
+    Card,
+    Upload,
+    UploadForRoom,
+}
+
+fn scratch_card_room_fits(size: u64, room_under_target: Option<u64>) -> bool {
+    room_under_target.is_none_or(|avail| avail >= size)
+}
 
 /// A buffer of `size` bytes for scratch memory: in the card's memory
-/// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
+/// ([`SCRATCH_ON_CARD`]) if the host can and the card has room under its
+/// target, else upload memory (returning 1 chunk/s when room + 64 MiB returns).
 #[track_caller]
-fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
-    if (!crate::cardmem::low_vram() || crate::cardmem::may_place(size))
+fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, ScratchPlace)> {
+    let low_ok = !crate::cardmem::low_vram() || crate::cardmem::may_place(size);
+    let room_ok = scratch_card_room_fits(size, crate::cardmem::room().1);
+    if low_ok && room_ok
         && let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size)
     {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
-        return Some((buffer, data, true));
+        return Some((buffer, data, ScratchPlace::Card));
     }
-    host.upload_buffer(Pool::Bind, size).map(|(buffer, data)| (buffer, data, false))
+    let (buffer, data) = host.upload_buffer(Pool::Bind, size)?;
+    if low_ok && !room_ok {
+        SCRATCH_FOR_ROOM[0].fetch_add(1, Ordering::Relaxed);
+        SCRATCH_FOR_ROOM[1].fetch_add(size, Ordering::Relaxed);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                bytes = size,
+                "list scratch: card at target; placing new chunk in upload memory (W37-B03)"
+            );
+        });
+        return Some((buffer, data, ScratchPlace::UploadForRoom));
+    }
+    Some((buffer, data, ScratchPlace::Upload))
+}
+
+fn take_for_room<T>(
+    spare: &mut ScratchSpare<T>,
+    stands_in: impl Fn(&T) -> bool,
+    mut room: impl FnMut(u64) -> bool,
+) -> Option<(T, u64)> {
+    let mut refused = u64::MAX;
+    spare.take_first_where(|item, bytes| {
+        if !stands_in(item) || bytes >= refused {
+            return false;
+        }
+        let fits = bytes.checked_add(SCRATCH_ROOM_AGAIN).is_some_and(&mut room);
+        if !fits {
+            refused = bytes;
+        }
+        fits
+    })
+}
+
+fn return_scratch_for_room() {
+    if SCRATCH_FOR_ROOM[0].load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Some(avail) = crate::cardmem::room().1 else {
+        return;
+    };
+    let taken = {
+        let Ok(mut spare) = SPARE.try_lock() else {
+            return;
+        };
+        take_for_room(&mut spare, |chunk| chunk.for_room, |need| avail >= need)
+    };
+    let Some((chunk, bytes)) = taken else {
+        return;
+    };
+    ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+    ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    SCRATCH_FOR_ROOM[2].fetch_add(1, Ordering::Relaxed);
+    SCRATCH_FOR_ROOM[3].fetch_add(bytes, Ordering::Relaxed);
+    reap_now(0, vec![chunk]);
 }
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
@@ -13903,6 +14055,23 @@ impl<T> ScratchSpare<T> {
         Some(item)
     }
 
+    fn take_first_where(&mut self, mut wanted: impl FnMut(&T, u64) -> bool) -> Option<(T, u64)> {
+        for idx in 0..3 {
+            let size = SCRATCH_BINS[idx];
+            if let Some(pos) = self.bins[idx].iter().position(|item| wanted(item, size)) {
+                let item = self.bins[idx].remove(pos);
+                self.bytes = self.bytes.saturating_sub(size);
+                if (self.is_card)(&item) {
+                    self.card_bytes = self.card_bytes.saturating_sub(size);
+                    self.unused[idx] = self.unused[idx].saturating_sub(1);
+                    self.min_unused[idx] = self.min_unused[idx].min(self.unused[idx]);
+                }
+                return Some((item, size));
+            }
+        }
+        None
+    }
+
     fn give(&mut self, item: T, size: u64) -> Option<T> {
         let Some(idx) = scratch_bin(size) else {
             return Some(item);
@@ -14026,7 +14195,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
             pool.last_alloc_frame[idx] = crate::frame::current();
         }
     }
-    let (buffer, data, card) = scratch_buffer(host, size)?;
+    let (buffer, data, place) = scratch_buffer(host, size)?;
     name(&buffer, || "list scratch".into());
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -14036,7 +14205,8 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         buffer,
         data: data as usize,
         gpu,
-        card,
+        card: place == ScratchPlace::Card,
+        for_room: place == ScratchPlace::UploadForRoom,
     })
 }
 
@@ -34208,6 +34378,7 @@ impl Host {
     #[cold]
     #[inline(never)]
     fn collect_removal_data(&self, runs: &[&HostList], lookup_ranges: bool) -> String {
+        note_card_lost_for_dred(&self.device);
         if !dred_any_enabled() {
             return dred_disabled_note().to_owned();
         }
@@ -43790,16 +43961,22 @@ impl Meter {
             {
                 let m = |i: usize| crate::shadow::MAPPED[i].load(Ordering::Relaxed);
                 let c = |i: usize| SCRATCH_ON_CARD[i].load(Ordering::Relaxed);
+                let r = |i: usize| SCRATCH_FOR_ROOM[i].load(Ordering::Relaxed);
                 tracing::debug!(
                     "buffers in the card's memory that the CPU maps (GPU upload heaps), since the start: windows outside buffers \
                      {} MB alive ({} made, {} left in the PC's memory for room), {} declarations of \
-                     shader writes to them (the CPU reads those over the bus); list scratch {} chunks {} MB",
+                     shader writes to them (the CPU reads those over the bus); list scratch {} chunks {} MB \
+                     ({} more, {} MB, in upload memory while card full; {} returned, {} MB)",
                     m(0) >> 20,
                     m(1),
                     m(2),
                     m(3),
                     c(0),
-                    c(1) >> 20
+                    c(1) >> 20,
+                    r(0),
+                    r(1) >> 20,
+                    r(2),
+                    r(3) >> 20
                 );
                 let r = crate::shadow::MAPPED_READ.each_ref().map(|r| r.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
                 tracing::debug!(
@@ -47868,28 +48045,42 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
     let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
         *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
     };
-    let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
+    let is_marker = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER;
+    let waits = done < history.len() && barrier(&history[done]);
+    // When execution stopped at a barrier behind a run of barriers, look back
+    // past the barrier run to name the preceding GPU work it was waiting on (`B-07`).
+    let ahead = if waits {
+        history[..done]
+            .iter()
+            .rposition(|op| !barrier(op) && !is_marker(op))
+            .map_or(done, |work| work + 1)
+    } else {
+        done
+    };
+    let from = history[..ahead].iter().rposition(barrier).map_or(0, |b| b + 1);
     let to = history[done..]
         .iter()
         .position(barrier)
         .map_or(history.len(), |b| (done + b).max(done + 1));
     let mut text = format!(", commands {from}..{to} between its barriers:");
-    let first = from.max(done.saturating_sub(4));
+    let named = |i: &usize| !is_marker(&history[*i]) && (*i == done || !barrier(&history[*i]));
+    let first = if waits {
+        (from..to).rev().filter(named).nth(11).unwrap_or(from)
+    } else {
+        // From just before the command the GPU had not finished: the first
+        // twelve after the barrier named draws long done when a list of 79
+        // mesh draws stopped at its 45th.
+        from.max(done.saturating_sub(4))
+    };
     let (mut shown, mut all) = (0usize, 0usize);
     // Keep the first-seen ordinal for deterministic ordering of equal counts.
     // `markers` is built by enumerating `history` in strictly increasing order.
     let mut programs = std::collections::HashMap::<&str, (usize, usize)>::new();
-    // From just before the command the GPU had not finished: the first
-    // twelve after the barrier named draws long done when a list of 79
-    // mesh draws stopped at its 45th.
-    for i in from..to {
+    for i in (from..to).filter(named) {
         let op = history[i];
-        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER {
-            continue;
-        }
         let marker = i
             .checked_sub(1)
-            .filter(|&m| history[m] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+            .filter(|&m| is_marker(&history[m]))
             .and_then(|m| markers.binary_search_by_key(&m, |(at, _)| *at as usize).ok())
             .map(|idx| markers[idx].1.as_str())
             .unwrap_or("no marker");
@@ -47936,6 +48127,50 @@ mod in_flight_perf_tests {
         assert!(text.contains("; all 32768 by program: 8192 draw [vertex 100000], 1 draw [vertex 0],"), "{text}");
         assert!(text.ends_with(" and 24553 programs more"), "{text}");
         assert!(text.len() < 2000, "{}", text.len());
+    }
+
+    #[test]
+    fn in_flight_looks_back_past_barrier_runs() {
+        const DRAW: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED;
+        const LEGACY: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
+        const ENHANCED: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_BARRIER;
+        const MARKER: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_SETMARKER;
+        const DISPATCH: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_DISPATCH;
+        let history = [DRAW, LEGACY, MARKER, DISPATCH, DISPATCH, ENHANCED, MARKER, LEGACY, ENHANCED, DRAW];
+        let markers = [(2, "dispatch [light]".to_owned())];
+        for done in [5usize, 7, 8] {
+            let text = in_flight(&history, &markers, done);
+            assert!(text.starts_with(&format!(", commands 2..{} between its barriers:", done + 1)), "{text}");
+            assert!(text.contains("dispatch [light]"), "{text}");
+        }
+    }
+
+    #[test]
+    fn card_lost_dred_decision_and_scratch_room_return_policy() {
+        assert_eq!(decide_dred_mode(None, false, false), (DredMode::Off, false));
+        assert_eq!(decide_dred_mode(None, true, false), (DredMode::Full, true));
+        assert_eq!(decide_dred_mode(None, true, true), (DredMode::Off, false));
+        assert_eq!(decide_dred_mode(Some("0"), true, false), (DredMode::Off, false));
+        assert_eq!(decide_dred_mode(Some("hw"), true, false), (DredMode::PageFaultOnly, false));
+        assert!(should_write_card_lost_marker(DredMode::Off, false, false, true));
+        assert!(!should_write_card_lost_marker(DredMode::Off, true, false, true));
+        assert!(!should_write_card_lost_marker(DredMode::Off, false, true, true));
+        assert!(!should_write_card_lost_marker(DredMode::Full, false, false, true));
+        assert!(!should_write_card_lost_marker(DredMode::Off, false, false, false));
+
+        assert!(scratch_card_room_fits(4 << 20, None));
+        assert!(scratch_card_room_fits(4 << 20, Some(4 << 20)));
+        assert!(!scratch_card_room_fits(4 << 20, Some((4 << 20) - 1)));
+
+        let mut spare: ScratchSpare<(u32, bool)> = ScratchSpare::with_budget(|_| false, false);
+        assert!(spare.give((1, false), SCRATCH_FIRST).is_none());
+        assert!(spare.give((2, true), SCRATCH_FIRST).is_none());
+        assert!(spare.give((3, true), SCRATCH_CHUNK).is_none());
+        assert_eq!(take_for_room(&mut spare, |&(_, r)| r, |need| need <= SCRATCH_FIRST), None);
+        assert_eq!(
+            take_for_room(&mut spare, |&(_, r)| r, |need| need <= SCRATCH_FIRST + SCRATCH_ROOM_AGAIN),
+            Some(((2, true), SCRATCH_FIRST))
+        );
     }
 }
 

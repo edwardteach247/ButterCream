@@ -45,6 +45,28 @@ mod warm;
 
 static DEFER_GRAPHICS_WARMUP: AtomicBool = AtomicBool::new(false);
 static OFFLINE_PRECOMPILE: AtomicBool = AtomicBool::new(false);
+static PRECOMPILE_PACE: Mutex<Option<super::timeleft::PrecompileSession>> = Mutex::new(None);
+
+struct PrecompilePaceGuard {
+    slot: usize,
+}
+
+impl PrecompilePaceGuard {
+    fn begin(slot: usize, p: &Arc<Pending>) -> Self {
+        if let Some(session) = PRECOMPILE_PACE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            session.begin(slot, Arc::as_ptr(p) as usize);
+        }
+        Self { slot }
+    }
+}
+
+impl Drop for PrecompilePaceGuard {
+    fn drop(&mut self) {
+        if let Some(session) = PRECOMPILE_PACE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            session.end(self.slot);
+        }
+    }
+}
 /// True once the title leaves the starting menu and begins loading/rendering the
 /// 3D world (`wait_until_all_made` or first world frame).
 static WORLD_ENTERED: AtomicBool = AtomicBool::new(false);
@@ -5893,17 +5915,107 @@ pub(super) fn precompile(used_only: bool) -> Result<u64, &'static str> {
     // cores finish together without single-core straggler tails.
     tasks.sort_unstable_by_key(|(priority, rev_bytes, _)| (*priority, *rev_bytes));
     let started = Instant::now();
-    start_queued_batch(tasks.iter().map(|(_, _, task)| task));
+    // Phase 1 (`W37-B14`, `116-ryuki ad2ee0d`): parallel disk-blob look separates
+    // fast cached hits from pipelines requiring compilation/translation.
+    let task_refs: Vec<Arc<Pending>> = tasks.iter().map(|(_, _, t)| t.clone()).collect();
+    let on_disk = has_blob_batch(&task_refs, None);
+    let mut cached = Vec::new();
+    let mut missing = Vec::new();
+    for ((_, _, task), hit) in tasks.into_iter().zip(on_disk) {
+        if hit {
+            cached.push(task);
+        } else {
+            missing.push(task);
+        }
+    }
+    let total_all = (cached.len() + missing.len()) as u64;
+    eprintln!(
+        "precompile: looked at {total_all} pipelines ({} on disk, {} to build)",
+        cached.len(),
+        missing.len()
+    );
+    if !cached.is_empty() {
+        start_queued_batch(cached.iter());
+        while WAITING.load(Ordering::Relaxed) != 0 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    // Phase 2: classify missing pipelines across 4 size-weighted kinds and run
+    // up to 16 samples of each kind first so early ETA stays accurate.
+    let mut seen_shaders: HashSet<usize> = HashSet::new();
+    let mut kinds_map = std::collections::HashMap::with_capacity(missing.len());
+    let mut left_counts = [0u64; super::timeleft::PRECOMPILE_KINDS];
+    let mut weighs = [0.0f64; super::timeleft::PRECOMPILE_KINDS];
+    let mut meta: Vec<(usize, Vec<usize>)> = Vec::with_capacity(missing.len());
+    for task in &missing {
+        let mut stage_keys = Vec::new();
+        let mut new_weight = 0.0f64;
+        let base_shaders = task.base.as_deref().unwrap_or(task).shaders.iter();
+        for (key, shader) in task.stage_keys().zip(base_shaders) {
+            stage_keys.push(key);
+            if seen_shaders.insert(key) {
+                new_weight += super::timeleft::shader_weight(shader.container_resident_len());
+            }
+        }
+        let computes = task.computes();
+        let kind = 2 * usize::from(!computes) + usize::from(new_weight == 0.0);
+        let w = if new_weight == 0.0 { 1.0 } else { new_weight };
+        kinds_map.insert(Arc::as_ptr(task) as usize, (kind, w));
+        left_counts[kind] += 1;
+        weighs[kind] += w;
+        meta.push((kind, stage_keys));
+    }
+    let meta_refs: Vec<(usize, &[usize])> =
+        meta.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+    let first = super::timeleft::first_of_each(&meta_refs);
+    let is_first: HashSet<usize> = first.iter().copied().collect();
+    let mut ordered: Vec<Arc<Pending>> = Vec::with_capacity(missing.len());
+    for &idx in &first {
+        ordered.push(missing[idx].clone());
+    }
+    for (idx, task) in missing.into_iter().enumerate() {
+        if !is_first.contains(&idx) {
+            ordered.push(task);
+        }
+    }
+    let missing_count = ordered.len() as u64;
+    if missing_count > 0 {
+        *PRECOMPILE_PACE.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(super::timeleft::PrecompileSession::new(
+                left_counts,
+                weighs,
+                kinds_map,
+                missing_count,
+                super::blobs::dir().map(std::path::PathBuf::as_path),
+            ));
+        start_queued_batch(ordered.iter());
+    }
     let total = WAITING.load(Ordering::Relaxed) + FINISHED.load(Ordering::Relaxed);
     let mut next_report = Instant::now();
     while WAITING.load(Ordering::Relaxed) != 0 {
         let now = Instant::now();
         if now >= next_report {
             let finished = FINISHED.load(Ordering::Relaxed);
-            eprintln!("precompile: {finished}/{total} pipelines processed");
+            let workers_n = WORKERS.load(Ordering::Relaxed).max(1) as usize;
+            let pace_note = PRECOMPILE_PACE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|s| {
+                    let (made, of, left) = s.status(workers_n);
+                    let eta = left
+                        .map(|secs| super::timeleft::Left::round(secs).text())
+                        .unwrap_or_else(|| "estimating...".to_owned());
+                    format!(" ({made}/{of} new, {eta})")
+                })
+                .unwrap_or_default();
+            eprintln!("precompile: {finished}/{total} pipelines processed{pace_note}");
             next_report = now + Duration::from_secs(5);
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+    if let Some(session) = PRECOMPILE_PACE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        session.finish(super::blobs::dir().map(std::path::PathBuf::as_path));
     }
     super::blobs::finish_offline_writes()?;
     if !crate::host::lost() {
@@ -9585,6 +9697,9 @@ fn spawn_worker(pool_idx: usize, in_play: usize, total_workers: usize, preload_c
                 let _driver_boost = (requested && p.urgent.load(Ordering::Acquire))
                     .then(super::drivercomp::boost_guard);
                 let _compile = Compile::begin(slot, &p);
+                let _pace = OFFLINE_PRECOMPILE
+                    .load(Ordering::Relaxed)
+                    .then(|| PrecompilePaceGuard::begin(slot, &p));
                 let _ = run_make(&p, &BUSY);
             }
             // Release `compiling` and `bg_workers` before looping back to

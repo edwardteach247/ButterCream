@@ -915,9 +915,20 @@ impl Staging {
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
-        if let Some(i) = arena {
-            let a = self.arenas[i].as_mut().unwrap();
-            a.usage.waiting = a.usage.waiting.saturating_sub(1);
+        self.taken_many(arena, number, 1);
+    }
+
+    /// Records `pieces` cuts from `arena` in submission `number` with one
+    /// backpressure-queue update (`W37-B03`, `02-larpcity c4860202a` `#1670`).
+    /// Passing `pieces == 0` leaves the arena untouched.
+    pub(crate) fn taken_many(&mut self, arena: Option<usize>, number: u64, pieces: u32) {
+        if pieces == 0 {
+            return;
+        }
+        if let Some(i) = arena
+            && let Some(Some(a)) = self.arenas.get_mut(i)
+        {
+            a.usage.waiting = a.usage.waiting.saturating_sub(pieces);
             a.usage.sent_in = a.usage.sent_in.max(number);
             let bp_id = a.bp_id;
             let sent_in = a.usage.sent_in;
@@ -1777,5 +1788,22 @@ mod tests {
         q.note_submitted(201, 1 * MIB, 11);
         assert_eq!(q.try_reserve(1 * MIB, 9, count_limits), Err(10));
         assert_eq!(q.try_reserve(1 * MIB, 10, count_limits), Ok(()));
+    }
+
+    #[test]
+    fn taken_many_batches_waiting_decrements_and_advances_fence_once() {
+        let mut ring = waiting_ring(5);
+        ring.taken_many(Some(0), 9, 0);
+        assert_eq!(ring.arenas[0].as_ref().unwrap().usage.waiting, 5);
+        assert_eq!(ring.arenas[0].as_ref().unwrap().usage.sent_in, 0);
+
+        ring.taken_many(Some(0), 9, 3);
+        assert_eq!(ring.arenas[0].as_ref().unwrap().usage.waiting, 2);
+        assert_eq!(ring.arenas[0].as_ref().unwrap().usage.sent_in, 9);
+
+        // Saturates cleanly at zero and keeps max submission number.
+        ring.taken_many(Some(0), 4, 5);
+        assert_eq!(ring.arenas[0].as_ref().unwrap().usage.waiting, 0);
+        assert_eq!(ring.arenas[0].as_ref().unwrap().usage.sent_in, 9);
     }
 }

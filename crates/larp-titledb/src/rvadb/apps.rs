@@ -213,6 +213,31 @@ pub const SUBRENDER_LIGHTING_STATE_PTR_RVA: usize = 0x08FD_C570;
 /// Frame delta time global (`f32`).
 pub const SUBRENDER_FRAME_DT_RVA: usize = 0x0A94_3794;
 
+// ---------------------------------------------------------------------------
+// `apps/larp/src/queue_turn.rs` (`W37-B04`, `02-larpcity 4c57e10b3` `#1696`)
+// ---------------------------------------------------------------------------
+
+/// Retail `1.0.2.1` ordered spin-queue put backoff site and verification bytes.
+pub mod queue_turn {
+    /// Entry of the queue put (`movzx edi, [rcx+16h]; ...; lock cmpxchg [rsi+12h], dx`).
+    pub const PUT_AT: usize = 0x0024_25d0;
+    pub const PUT: [u8; 57] = [
+        0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x20, 0x0f, 0xb7, 0x79, 0x16, 0x66,
+        0x8b, 0x41, 0x12, 0x48, 0x89, 0xd3, 0x48, 0x89, 0xce, 0x0f, 0xb7, 0xc8, 0x31, 0xd2, 0x8d,
+        0x41, 0x01, 0xf7, 0xf7, 0x89, 0xc8, 0x66, 0xf0, 0x0f, 0xb1, 0x56, 0x12, 0x66, 0x39, 0xc1,
+        0x75, 0xe9, 0x85, 0xd2, 0x48, 0x8b, 0x0e, 0x0f, 0x45, 0xfa, 0xff, 0xcf,
+    ];
+    /// Full-queue check immediately preceding [`WAIT_AT`].
+    pub const FULL_AT: usize = 0x0024_26b9;
+    pub const FULL: [u8; 10] = [0x0f, 0xb7, 0x46, 0x10, 0x66, 0x39, 0xd0, 0x75, 0x01, 0xcc];
+    /// Tight 10-byte `lock cmpxchg [rsi+14h], dx; jne -10` wait replaced via `call_stub`.
+    pub const WAIT_AT: usize = 0x0024_26c3;
+    pub const WAIT: [u8; 10] = [0x89, 0xf8, 0x66, 0xf0, 0x0f, 0xb1, 0x56, 0x14, 0x75, 0xf6];
+    /// Function epilog immediately following [`WAIT_AT`].
+    pub const END_AT: usize = 0x0024_26cd;
+    pub const END: [u8; 11] = [0x48, 0x83, 0xc4, 0x20, 0x5b, 0x5d, 0x5f, 0x5e, 0x41, 0x5e, 0xc3];
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,5 +262,7 @@ mod tests {
             resolve_rva(RETAIL_1_0_2_1_IMAGE_BASE, SUBRENDER_LIGHTING_BODY_RVA),
             0x1_415B_4AB0
         );
+        assert_eq!(queue_turn::FULL_AT + queue_turn::FULL.len(), queue_turn::WAIT_AT);
+        assert_eq!(queue_turn::WAIT_AT + queue_turn::WAIT.len(), queue_turn::END_AT);
     }
 }

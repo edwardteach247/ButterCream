@@ -2,8 +2,9 @@
 //! each thread's unwound stack as `module+rva` that many seconds after
 //! [`dump_stacks_on_schedule`], to find what a title waits on.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -298,11 +299,12 @@ struct BasicInfo {
 #[repr(C, align(16))]
 struct Aligned(CONTEXT);
 
-/// Prints every other thread's stack to stderr. Each thread is suspended
-/// only while its context is read and unwound into a buffer allocated
-/// beforehand (it may hold the heap lock).
+/// Logs every other thread's stack as `tracing::warn!` entries (one warning
+/// per thread so file logs capture hung threads immediately; falls back to
+/// `stderr` when no WARN subscriber is active). Each thread is suspended only
+/// while its context is read and unwound into a pre-allocated buffer.
 pub fn dump_stacks() {
-    let out = {
+    let entries = {
         let _snapshot_guard = SNAPSHOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: plain query of the calling thread ID.
         let me = unsafe { GetCurrentThreadId() };
@@ -312,11 +314,8 @@ pub fn dump_stacks() {
             .collect();
         let watchdog = Watchdog::start();
         let mut copy = vec![0u8; COPY_BYTES + COPY_SLACK];
-        // Assemble the whole dump into a single String before emitting so
-        // concurrent stderr writers cannot interleave thread stack frames (`W12E-2`).
-        use std::fmt::Write as _;
-        let mut out = String::with_capacity(ids.len().saturating_mul(256).max(128));
-        let _ = writeln!(out, "larp: stacks of {} threads", ids.len());
+        let mut out = Vec::with_capacity(ids.len() + 1);
+        out.push(format!("larp: stacks of {} threads", ids.len()));
         for id in ids {
             // SAFETY: opens a thread of our own process.
             let thread = unsafe {
@@ -329,23 +328,310 @@ pub fn dump_stacks() {
             if thread.is_null() {
                 continue;
             }
-            let (frames, (priority, base)) = frames_of(thread, &mut copy, watchdog.as_ref());
-            let _ = writeln!(
-                out,
-                "  thread {id} \"{}\" start {} priority {priority} (base {base})",
-                name_of(thread),
-                locate(start_of(thread))
-            );
-            for (i, pc) in frames.into_iter().enumerate() {
-                let _ = writeln!(out, "    #{i:<2} {}", locate(pc as usize));
-            }
+            let (frames, priority) = frames_of(thread, &mut copy, watchdog.as_ref());
+            let stack = StackRecord {
+                id,
+                name: name_of(thread),
+                start: start_of(thread),
+                priority,
+                frames,
+            };
             // SAFETY: we opened it.
             unsafe { CloseHandle(thread) };
+            out.push(stack.format_entry());
         }
         drop(watchdog);
         out
     };
-    eprint!("{out}");
+    emit_stack_entries(&entries);
+}
+
+fn emit_stack_entries(entries: &[String]) {
+    if tracing::enabled!(tracing::Level::WARN) {
+        for entry in entries {
+            tracing::warn!("{entry}");
+        }
+    } else {
+        let mut joined = String::with_capacity(entries.iter().map(|s| s.len() + 1).sum());
+        for entry in entries {
+            joined.push_str(entry);
+            joined.push('\n');
+        }
+        eprint!("{joined}");
+    }
+}
+
+struct StackRecord {
+    id: u32,
+    name: String,
+    start: usize,
+    priority: (i32, i32),
+    frames: Vec<u64>,
+}
+
+impl StackRecord {
+    fn format_entry(&self) -> String {
+        use std::fmt::Write as _;
+        let (priority, base) = self.priority;
+        let mut text = format!(
+            "  thread {} \"{}\" start {} priority {priority} (base {base})",
+            self.id,
+            self.name,
+            locate(self.start)
+        );
+        for (i, &pc) in self.frames.iter().enumerate() {
+            let _ = write!(text, "\n    #{i:<2} {}", locate(pc as usize));
+        }
+        text
+    }
+}
+
+const KILL_BYTES: usize = 256 << 10;
+const KILL_END_BYTES: usize = 256;
+const KILL_WAIT: Duration = Duration::from_secs(5);
+const NAME_CHARS: usize = 64;
+
+fn plain_name(name: &str) -> String {
+    let file = name.rsplit(['\\', '/']).next().unwrap_or(name);
+    file.chars()
+        .take(NAME_CHARS)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+/// Deduplicated, byte-bounded stack listing for crash/watchdog dumps (`B-06`).
+struct Listing {
+    room: usize,
+    seen: HashMap<Vec<u64>, usize>,
+    alike: Vec<(u32, Vec<String>)>,
+    left_out: usize,
+}
+
+impl Listing {
+    fn new(room: usize) -> Self {
+        Self {
+            room: room.saturating_sub(KILL_END_BYTES),
+            seen: HashMap::new(),
+            alike: Vec::new(),
+            left_out: 0,
+        }
+    }
+
+    fn head(&mut self, threads: usize) -> String {
+        let text = format!("larp: stacks of {threads} threads as the title ends itself, each place once");
+        self.room = self.room.saturating_sub(text.len() + 1);
+        text
+    }
+
+    fn group(first: u32) -> String {
+        format!("  where thread {first} is: ")
+    }
+
+    fn takes(&mut self, bytes: usize) -> bool {
+        if bytes <= self.room {
+            self.room -= bytes;
+            true
+        } else {
+            self.left_out += 1;
+            false
+        }
+    }
+
+    fn add(&mut self, stack: StackRecord) -> Option<String> {
+        if let Some(&at) = self.seen.get(&stack.frames) {
+            let name = format!("{} \"{}\"", stack.id, stack.name);
+            let (first, others) = &self.alike[at];
+            let around = if others.is_empty() { Self::group(*first).len() + 1 } else { 2 };
+            if self.takes(name.len() + around) {
+                self.alike[at].1.push(name);
+            }
+            return None;
+        }
+        let text = stack.format_entry();
+        if !self.takes(text.len() + 1) {
+            return None;
+        }
+        if !stack.frames.is_empty() {
+            self.seen.insert(stack.frames, self.alike.len());
+            self.alike.push((stack.id, Vec::new()));
+        }
+        Some(text)
+    }
+
+    fn end(self) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .alike
+            .into_iter()
+            .filter(|(_, others)| !others.is_empty())
+            .map(|(first, others)| Self::group(first) + &others.join(", "))
+            .collect();
+        if self.left_out != 0 {
+            lines.push(format!(
+                "  {} more threads left out, the list is long enough",
+                self.left_out
+            ));
+        }
+        lines
+    }
+}
+
+struct AtKill {
+    writer: std::sync::OnceLock<std::thread::Thread>,
+    writer_id: AtomicU32,
+    killer: AtomicU32,
+    asked: AtomicBool,
+    done: AtomicBool,
+    late: AtomicBool,
+}
+
+static AT_KILL: AtKill = AtKill::new();
+
+impl AtKill {
+    const fn new() -> Self {
+        Self {
+            writer: std::sync::OnceLock::new(),
+            writer_id: AtomicU32::new(0),
+            killer: AtomicU32::new(0),
+            asked: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+            late: AtomicBool::new(false),
+        }
+    }
+
+    fn write(&self, id: u32, list: impl FnOnce()) {
+        struct Writing<'a>(&'a AtKill);
+        impl Drop for Writing<'_> {
+            fn drop(&mut self) {
+                self.0.writer_id.store(0, Ordering::Relaxed);
+                self.0.done.store(true, Ordering::Release);
+            }
+        }
+        self.writer_id.store(id, Ordering::Relaxed);
+        let _writing = Writing(self);
+        list();
+    }
+
+    fn is_writer(&self, id: u32) -> bool {
+        self.writer_id.load(Ordering::Relaxed) == id
+    }
+
+    fn wait_done(&self, most: Duration) -> bool {
+        let since = Instant::now();
+        while !self.done.load(Ordering::Acquire) {
+            if since.elapsed() >= most {
+                self.late.store(true, Ordering::Relaxed);
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+}
+
+/// Spawns the pre-allocated kill/watchdog stack-dumper thread before title code runs
+/// so crash/hang paths never call `LoadLibrary` or contend on the loader lock (`B-06`).
+pub(crate) fn prepare_at_kill() {
+    if AT_KILL.writer.get().is_some() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("larp-kill-stacks".into())
+        .spawn(|| {
+            let mut copy = vec![0u8; COPY_BYTES + COPY_SLACK];
+            while !AT_KILL.asked.load(Ordering::Acquire) {
+                std::thread::park();
+            }
+            // SAFETY: plain thread ID query.
+            AT_KILL.write(unsafe { GetCurrentThreadId() }, || write_at_kill(&mut copy));
+        });
+    match spawned {
+        Ok(writer) => {
+            let _ = AT_KILL.writer.set(writer.thread().clone());
+        }
+        Err(e) => tracing::warn!(error = %e, "stacks: failed to pre-spawn watchdog dumper"),
+    }
+}
+
+/// Wakes the pre-spawned stack dumper and waits up to [`KILL_WAIT`].
+pub(crate) fn dump_at_kill() {
+    let Some(writer) = AT_KILL.writer.get() else {
+        dump_stacks();
+        return;
+    };
+    // SAFETY: plain thread ID query.
+    AT_KILL.killer.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
+    AT_KILL.asked.store(true, Ordering::Release);
+    writer.unpark();
+    AT_KILL.wait_done(KILL_WAIT);
+}
+
+fn write_at_kill(copy: &mut Vec<u8>) {
+    let since = Instant::now();
+    let killer = AT_KILL.killer.load(Ordering::Relaxed);
+    // SAFETY: plain thread ID query.
+    let me = unsafe { GetCurrentThreadId() };
+    let ids: Vec<u32> = crate::process_thread_ids()
+        .into_iter()
+        .filter(|&id| id != killer && id != me)
+        .collect();
+    let watchdog = Watchdog::start();
+    let mut listing = Listing::new(KILL_BYTES);
+    let mut entries = Vec::with_capacity(ids.len() + 2);
+    entries.push(listing.head(ids.len()));
+    for id in ids {
+        if AT_KILL.late.load(Ordering::Relaxed) {
+            entries.push(format!(
+                "larp: stacks: cut off, they took more than {} s",
+                KILL_WAIT.as_secs()
+            ));
+            emit_stack_entries(&entries);
+            return;
+        }
+        // SAFETY: opens a thread of our own process.
+        let thread = unsafe {
+            OpenThread(
+                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                0,
+                id,
+            )
+        };
+        if thread.is_null() {
+            continue;
+        }
+        let (frames, priority) = frames_of(thread, copy, watchdog.as_ref());
+        let stack = StackRecord {
+            id,
+            name: name_of(thread),
+            start: start_of(thread),
+            priority,
+            frames,
+        };
+        // SAFETY: we opened it.
+        unsafe { CloseHandle(thread) };
+        if let Some(text) = listing.add(stack) {
+            entries.push(text);
+        }
+    }
+    drop(watchdog);
+    entries.extend(listing.end());
+    entries.push(format!("larp: stacks: done in {} ms", since.elapsed().as_millis()));
+    emit_stack_entries(&entries);
+}
+
+pub(crate) fn writing_at_kill() -> bool {
+    // SAFETY: plain thread ID query.
+    AT_KILL.is_writer(unsafe { GetCurrentThreadId() })
+}
+
+pub(crate) fn give_up_at_kill() -> ! {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!("larp: stacks: cut off, a stack could not be read");
+    }
+    AT_KILL.done.store(true, Ordering::Release);
+    loop {
+        std::thread::park();
+    }
 }
 
 /// `STATUS_PENDING` / `STILL_ACTIVE`: `THREAD_BASIC_INFORMATION.ExitStatus`
@@ -535,7 +821,7 @@ fn name_of(thread: HANDLE) -> String {
         let len = (0..).take_while(|&i| *name.add(i) != 0).count();
         let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
         LocalFree(name.cast::<c_void>());
-        text
+        plain_name(&text)
     }
 }
 
@@ -637,5 +923,56 @@ mod tests {
             assert!(st.active.is_none());
         }
         assert!(!inner.mark_suspended());
+    }
+
+    fn make_record(id: u32, name: &str, frames: &[u64]) -> StackRecord {
+        StackRecord {
+            id,
+            name: name.into(),
+            start: 0,
+            priority: (8, 0),
+            frames: frames.to_vec(),
+        }
+    }
+
+    #[test]
+    fn listing_deduplicates_matching_stacks_and_bounds_output() {
+        let mut listing = Listing::new(10_000);
+        let main = listing.add(make_record(1, "main", &[0x10, 0x20])).unwrap();
+        assert!(main.contains("thread 1 \"main\""));
+        assert!(listing.add(make_record(2, "worker", &[0x10, 0x30])).is_some());
+        assert_eq!(listing.add(make_record(3, "idle", &[0x10, 0x20])), None);
+        // Empty stacks never collapse into each other.
+        assert!(listing.add(make_record(4, "", &[])).is_some());
+        assert!(listing.add(make_record(5, "", &[])).is_some());
+        assert_eq!(listing.add(make_record(6, "idle", &[0x10, 0x20])), None);
+        assert_eq!(listing.end(), ["  where thread 1 is: 3 \"idle\", 6 \"idle\""]);
+
+        let mut capped = Listing::new(900);
+        let _ = capped.head(50);
+        for id in 0..50u32 {
+            let _ = capped.add(make_record(id, "t", &[u64::from(id) + 1, 2, 3]));
+        }
+        let tail = capped.end();
+        assert!(tail.iter().any(|l| l.contains("more threads left out")));
+    }
+
+    #[test]
+    fn plain_name_and_at_kill_timeout_behave_safely() {
+        assert_eq!(plain_name("larp-relay"), "larp-relay");
+        assert_eq!(plain_name("C:\\Users\\Alice\\tool.exe"), "tool.exe");
+        assert_eq!(plain_name("a\nb"), "a?b");
+        assert_eq!(plain_name(&"x".repeat(200)).len(), NAME_CHARS);
+
+        let at_kill = AtKill::new();
+        assert!(!at_kill.is_writer(7));
+        at_kill.write(7, || assert!(at_kill.is_writer(7) && !at_kill.is_writer(8)));
+        assert!(!at_kill.is_writer(7) && at_kill.wait_done(Duration::ZERO));
+
+        let stalled = AtKill::new();
+        assert!(!stalled.wait_done(Duration::from_millis(1)));
+        assert!(stalled.late.load(Ordering::Relaxed));
+        stalled.done.store(true, Ordering::Release);
+        assert!(stalled.wait_done(Duration::ZERO));
     }
 }

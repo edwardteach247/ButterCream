@@ -581,6 +581,7 @@ pub fn run(
     let _shortcuts_exit_guard = ShortcutsExitGuard;
     let crash_log = temp.with_file_name("crashes.log");
     crate::set_oom_crash_log(&crash_log);
+    larp_hle::set_card_lost_marker(temp.with_file_name("card-lost.txt"));
     larp_loader::log_crashes_to(crash_log);
     // Ensure StickyKeys/ToggleKeys/FilterKeys are restored immediately even on panic
     // (non-blocking, in-memory session flags only; never touches registry).
@@ -1070,6 +1071,16 @@ pub fn run(
         want_bench || larp_hle::bench_ipc::is_active(),
     ) {
         tracing::warn!(error = %err, "tequila_retail: fast_startup install failed");
+    }
+    // W37-B05: return-address Sleep(1|2) loading-screen tick handover (0 binary patches, bench_ipc neutral).
+    // SAFETY: `image` is our live mapped copy-on-write title image; no title threads run yet.
+    unsafe {
+        larp_hle::install_loadwait(&hash, image.base(), want_bench || larp_hle::bench_ipc::is_active());
+    }
+    // W37-B04: .pdata-safe ordered spin-queue backoff (64 pauses -> 16 yields -> 2 ms WaitOnAddress).
+    // SAFETY: as above.
+    unsafe {
+        crate::queue_turn::install(&hash, image.base());
     }
     // Surgical native-Rust recompilation of verified 1.0.2.1 hot title functions
     // (installed AFTER `joinwake::install` and `viper_load::install`, before `spawn_main`;

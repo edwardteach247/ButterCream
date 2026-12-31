@@ -470,7 +470,7 @@ fn parse_apu_mmcss(apu: Option<&str>, audio: Option<&str>) -> bool {
         .is_some_and(parse_mmcss_on)
 }
 
-fn apu_mmcss_enabled() -> bool {
+pub(in crate::modules) fn apu_mmcss_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         parse_apu_mmcss(
@@ -483,8 +483,17 @@ fn apu_mmcss_enabled() -> bool {
 /// Caps the async APU decoder pool to 1 worker when MMCSS `"Pro Audio"` is
 /// enabled on `<= 16T` CPUs (`20-tequila 0cdb91ee`, `GPL-3.0-or-later`) so two
 /// real-time audio decoder threads do not starve game threads for P-cores.
+/// Reconciled with `waits.rs` (`C-01`): the remaining 3 reserved MMCSS slots
+/// admit only `<5%` CPU title audio clocks so total active audio work stays
+/// bounded alongside the capped APU decoder.
 fn apu_worker_count(mmcss_on: bool, logical_cpus: usize) -> usize {
     if mmcss_on && logical_cpus <= 16 { 1 } else { 2 }
+}
+
+/// Maximum open (up to 30% busy) pacer slots allowed alongside the APU pool on
+/// `logical_cpus` when `apu_mmcss_on` is active (`C-01` + `apu.rs:483` reconciliation).
+pub(in crate::modules) fn open_pacer_cap_for_apu(apu_mmcss_on: bool, logical_cpus: usize) -> u32 {
+    if apu_mmcss_on && logical_cpus <= 16 { 2 } else { 3 }
 }
 
 /// Sets priority and affinity for the calling APU coprocessor thread:
@@ -2706,6 +2715,9 @@ mod tests {
         assert_eq!(apu_worker_count(true, 8), 1);
         assert_eq!(apu_worker_count(true, 16), 1);
         assert_eq!(apu_worker_count(true, 20), 2);
+        assert_eq!(open_pacer_cap_for_apu(true, 16), 2);
+        assert_eq!(open_pacer_cap_for_apu(true, 24), 3);
+        assert_eq!(open_pacer_cap_for_apu(false, 8), 3);
     }
 
     #[test]

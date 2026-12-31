@@ -240,7 +240,8 @@ pub use host::{
     NvHeapTarget, alt_enter, apply_window_icon, ask_heat_haze, dred_mark_folder, erase_background,
     forget_title_window, heat_haze_stripped, is_noted_title_window, is_title_window,
     note_nv_shader_heap, note_title_window, on_bulk_thread, on_every_report, on_failure,
-    on_frame_thread, on_report, presentation_hwnd, set_borderless, window_destroyed,
+    on_frame_thread, on_report, presentation_hwnd, set_borderless, set_card_lost_marker,
+    window_destroyed,
 };
 pub use stall::{notices_from, our_wait_open};
 pub use output_mode::set_present_size;

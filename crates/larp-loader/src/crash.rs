@@ -481,6 +481,10 @@ fn title_output() -> String {
 
 /// Installs the handlers; call once before running title code.
 pub fn report_crashes() {
+    if default_on(std::env::var("LARP_STACKS_AT_KILL").ok().as_deref()) {
+        STACKS_AT_KILL.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::stacks::prepare_at_kill();
+    }
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
         unsafe { report_unhandled(info) };
@@ -1122,6 +1126,9 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     if is_fatal(code) {
+        if crate::stacks::writing_at_kill() {
+            crate::stacks::give_up_at_kill();
+        }
         // SAFETY: `info` points to live exception record and context for this VEH call.
         unsafe { crate::fixup_miss::report(&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
         match REPEATS.note(fault_key(code, at, data)) {
@@ -1135,11 +1142,27 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
             Verdict::Nothing => {}
         }
         // SAFETY: as above.
-        if unsafe { writes_zero(&*(*info).ExceptionRecord) } && stacks_at_kill() {
-            crate::stacks::dump_stacks();
+        if unsafe { kills_itself(&*(*info).ExceptionRecord) } && stacks_at_kill() {
+            crate::stacks::dump_at_kill();
         }
     }
     EXCEPTION_CONTINUE_SEARCH
+}
+
+/// `mov dword ptr [0], <imm32>` prefix used by the title's deliberate self-kill watchdog.
+const KILL_CODE: [u8; 7] = [0xc7, 0x04, 0x25, 0, 0, 0, 0];
+
+/// True when `record` writes to address `0` via `KILL_CODE` (page-checked so
+/// arbitrary null-pointer faults do not trigger full thread-stack dumps).
+///
+/// # Safety
+/// `record` refers to a live exception record being dispatched on this thread.
+unsafe fn kills_itself(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD) -> bool {
+    let at = record.ExceptionAddress as usize;
+    if !writes_zero(record) {
+        return false;
+    }
+    diagnostic_bytes::<7>(at).is_some_and(|bytes| bytes == KILL_CODE)
 }
 
 /// A write to address 0: how the title kills itself on purpose. Its
@@ -1152,12 +1175,13 @@ fn writes_zero(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTIO
         && record.ExceptionInformation[1] == 0
 }
 
-/// `LARP_STACKS_AT_KILL=1`: on the first such write, every other thread's
-/// stack, to name what the frame loop was stuck in.
+static STACKS_AT_KILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Default-ON kill stack dump (pre-spawned in [`report_crashes`]); set
+/// `LARP_STACKS_AT_KILL=0` to disable.
 fn stacks_at_kill() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    *ON.get_or_init(|| std::env::var_os("LARP_STACKS_AT_KILL").is_some_and(|v| v == "1"))
+    STACKS_AT_KILL.load(std::sync::atomic::Ordering::Relaxed)
         && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -1873,8 +1897,8 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     if watchdog.is_some()
         && !WATCHDOG_STACKS_DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed)
     {
-        eprintln!("larp: title hang watchdog triggered; every thread's stack:");
-        crate::stacks::dump_stacks();
+        tracing::warn!("larp: title hang watchdog triggered; every thread's stack:");
+        crate::stacks::dump_at_kill();
     }
     if to_file {
         let said = title_output();
@@ -2186,7 +2210,111 @@ fn module_of(address: usize) -> Option<String> {
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
     let path = String::from_utf16_lossy(&path[..len as usize]);
     let name = path.rsplit('\\').next().unwrap_or(&path);
-    Some(format!("{name}+{:#x}", address - module as usize))
+    let offset = address.checked_sub(module as usize)?;
+    if let Some((sym, sym_off)) = pe_export_symbol(module as usize, offset) {
+        return Some(format!("{name}!{sym}+{sym_off:#x}"));
+    }
+    Some(format!("{name}+{offset:#x}"))
+}
+
+/// Page-checked bounded PE export resolver (`B-06`, adapted from `18-larpcity-neo d11c70e5`).
+/// Never dereferences raw pointers; every header, RVA table entry, and export name
+/// byte span is validated with [`diagnostic_read`] / `checked_*` arithmetic.
+fn pe_export_symbol(module: usize, target_rva: usize) -> Option<(String, usize)> {
+    const MAX_EXPORT_NAME: usize = 128;
+    const MAX_EXPORTS_SCAN: usize = 8192;
+    let mz = diagnostic_bytes::<2>(module)?;
+    if mz != *b"MZ" {
+        return None;
+    }
+    let e_lfanew = u32::from_le_bytes(diagnostic_bytes::<4>(module.checked_add(0x3C)?)?) as usize;
+    let nt = module.checked_add(e_lfanew)?;
+    let sig = diagnostic_bytes::<4>(nt)?;
+    if sig != *b"PE\0\0" {
+        return None;
+    }
+    let size_of_opt = u16::from_le_bytes(diagnostic_bytes::<2>(nt.checked_add(20)?)?) as usize;
+    if size_of_opt < 0x70 {
+        return None;
+    }
+    let opt = nt.checked_add(24)?;
+    let magic = u16::from_le_bytes(diagnostic_bytes::<2>(opt)?);
+    let data_dir_off = match magic {
+        0x20B => 112usize, // PE32+
+        0x10B => 96usize,  // PE32
+        _ => return None,
+    };
+    if size_of_opt < data_dir_off.checked_add(8)? {
+        return None;
+    }
+    let exp_dir_rva =
+        u32::from_le_bytes(diagnostic_bytes::<4>(opt.checked_add(data_dir_off)?)?) as usize;
+    let exp_dir_size =
+        u32::from_le_bytes(diagnostic_bytes::<4>(opt.checked_add(data_dir_off + 4)?)?) as usize;
+    if exp_dir_rva == 0 || exp_dir_size < 40 {
+        return None;
+    }
+    let exp = module.checked_add(exp_dir_rva)?;
+    let num_funcs = u32::from_le_bytes(diagnostic_bytes::<4>(exp.checked_add(20)?)?) as usize;
+    let num_names = u32::from_le_bytes(diagnostic_bytes::<4>(exp.checked_add(24)?)?) as usize;
+    let funcs_rva = u32::from_le_bytes(diagnostic_bytes::<4>(exp.checked_add(28)?)?) as usize;
+    let names_rva = u32::from_le_bytes(diagnostic_bytes::<4>(exp.checked_add(32)?)?) as usize;
+    let ords_rva = u32::from_le_bytes(diagnostic_bytes::<4>(exp.checked_add(36)?)?) as usize;
+    let count = num_names.min(MAX_EXPORTS_SCAN);
+    let funcs = module.checked_add(funcs_rva)?;
+    let names = module.checked_add(names_rva)?;
+    let ords = module.checked_add(ords_rva)?;
+    let exp_end = exp_dir_rva.checked_add(exp_dir_size)?;
+
+    let mut best: Option<(usize, usize)> = None; // (name_index, func_rva)
+    for idx in 0..count {
+        let ord_addr = ords.checked_add(idx.checked_mul(2)?)?;
+        let ord = usize::from(u16::from_le_bytes(diagnostic_bytes::<2>(ord_addr)?));
+        if ord >= num_funcs {
+            continue;
+        }
+        let fn_addr = funcs.checked_add(ord.checked_mul(4)?)?;
+        let fn_rva = u32::from_le_bytes(diagnostic_bytes::<4>(fn_addr)?) as usize;
+        // Skip forwarder exports whose RVA points inside the export directory.
+        if fn_rva == 0 || (fn_rva >= exp_dir_rva && fn_rva < exp_end) || fn_rva > target_rva {
+            continue;
+        }
+        if target_rva - fn_rva > 0x10_000 {
+            continue;
+        }
+        if best.is_none_or(|(_, best_rva)| fn_rva > best_rva) {
+            best = Some((idx, fn_rva));
+        }
+    }
+    let (name_idx, fn_rva) = best?;
+    let name_rva_addr = names.checked_add(name_idx.checked_mul(4)?)?;
+    let name_rva = u32::from_le_bytes(diagnostic_bytes::<4>(name_rva_addr)?) as usize;
+    let name_addr = module.checked_add(name_rva)?;
+    let sym = read_export_name_bounded(name_addr, MAX_EXPORT_NAME)?;
+    Some((sym, target_rva - fn_rva))
+}
+
+fn read_export_name_bounded(addr: usize, max_len: usize) -> Option<String> {
+    let mut buf = [0u8; 128];
+    let limit = max_len.min(buf.len());
+    let mut len = 0usize;
+    while len < limit {
+        let cur = addr.checked_add(len)?;
+        let room_in_page = 0x1000 - (cur & 0xfff);
+        let take = (limit - len).min(room_in_page);
+        if !diagnostic_read(cur, &mut buf[len..len + take]) {
+            return None;
+        }
+        if let Some(nul) = buf[len..len + take].iter().position(|&b| b == 0) {
+            let end = len + nul;
+            if end == 0 {
+                return None;
+            }
+            return std::str::from_utf8(&buf[..end]).ok().map(str::to_owned);
+        }
+        len += take;
+    }
+    None
 }
 
 /// The commit note ([`larp_core::commit::format_crash_note`]) for the
@@ -3166,5 +3294,52 @@ mod pool_tests {
             super::active_pso_line().as_deref(),
             Some("  active PSO on faulting thread: vs_11223344:ps_55667788")
         );
+    }
+
+    #[test]
+    fn b06_pe_export_symbol_walks_valid_pe_and_rejects_bad_headers() {
+        let mut img = vec![0u8; 0x2000];
+        // DOS header: MZ + e_lfanew = 0x80.
+        img[0..2].copy_from_slice(b"MZ");
+        img[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        // NT headers: PE\0\0 + SizeOfOptionalHeader = 0xF0 + PE32+ magic 0x20B.
+        img[0x80..0x84].copy_from_slice(b"PE\0\0");
+        img[0x80 + 20..0x80 + 22].copy_from_slice(&0xF0u16.to_le_bytes());
+        let opt = 0x80 + 24;
+        img[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+        // Export directory at RVA 0x400, size 0x100.
+        img[opt + 112..opt + 116].copy_from_slice(&0x400u32.to_le_bytes());
+        img[opt + 116..opt + 120].copy_from_slice(&0x100u32.to_le_bytes());
+        // IMAGE_EXPORT_DIRECTORY: 2 functions, 2 names (1 forwarder inside export dir, 1 real).
+        let exp = 0x400;
+        img[exp + 20..exp + 24].copy_from_slice(&2u32.to_le_bytes()); // NumberOfFunctions
+        img[exp + 24..exp + 28].copy_from_slice(&2u32.to_le_bytes()); // NumberOfNames
+        img[exp + 28..exp + 32].copy_from_slice(&0x430u32.to_le_bytes()); // AddressOfFunctions
+        img[exp + 32..exp + 36].copy_from_slice(&0x440u32.to_le_bytes()); // AddressOfNames
+        img[exp + 36..exp + 40].copy_from_slice(&0x450u32.to_le_bytes()); // AddressOfNameOrdinals
+        // Functions: [0] = 0x1000 (real), [1] = 0x480 (forwarder inside 0x400..0x500).
+        img[0x430..0x434].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[0x434..0x438].copy_from_slice(&0x480u32.to_le_bytes());
+        // Names: [0] -> 0x460 ("RealEntry"), [1] -> 0x470 ("Fwd").
+        img[0x440..0x444].copy_from_slice(&0x460u32.to_le_bytes());
+        img[0x444..0x448].copy_from_slice(&0x470u32.to_le_bytes());
+        // Ordinals: [0] = 0, [1] = 1.
+        img[0x450..0x452].copy_from_slice(&0u16.to_le_bytes());
+        img[0x452..0x454].copy_from_slice(&1u16.to_le_bytes());
+        img[0x460..0x46A].copy_from_slice(b"RealEntry\0");
+        img[0x470..0x474].copy_from_slice(b"Fwd\0");
+
+        let base = img.as_ptr() as usize;
+        assert_eq!(super::pe_export_symbol(base, 0x1024), Some(("RealEntry".into(), 0x24)));
+        assert_eq!(super::pe_export_symbol(base, 0x488), None);
+        assert_eq!(super::pe_export_symbol(0, 0x10), None);
+        assert_eq!(super::pe_export_symbol(0x1000, 0x10), None);
+
+        img[0] = b'X';
+        assert_eq!(super::pe_export_symbol(img.as_ptr() as usize, 0x1024), None);
+
+        // Unterminated string returns None cleanly.
+        let unterminated = [b'A'; 128];
+        assert_eq!(super::read_export_name_bounded(unterminated.as_ptr() as usize, 128), None);
     }
 }

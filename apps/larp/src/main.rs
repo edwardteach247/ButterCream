@@ -69,6 +69,7 @@ mod poolfix;
 mod poolfull;
 mod precompile;
 mod ps5_pro;
+mod queue_turn;
 mod rr_reflections;
 mod rage_opt;
 mod ramhooks;

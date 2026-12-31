@@ -1429,6 +1429,77 @@ pub(crate) fn land(backs: Vec<Back>) {
     }
 }
 
+/// Maximum retained per-thread scratch buffer size (`1 MiB`) for readback
+/// uploads (`W37-B03`, `02-larpcity c4860202a` `#1670`).
+const UPLOAD_KEEP: usize = 1 << 20;
+
+/// Reads a readback snapshot into `kept[..into.len()]` (or a transient buffer
+/// when `into.len() > UPLOAD_KEEP`) and copies it into write-combined `into`
+/// via `copy_wc`. Always uses `reserve_exact` so capacity never exceeds `1 MiB`.
+pub(crate) fn upload_snapshot_through_with(
+    rb: &Readback,
+    kept: &mut Vec<u8>,
+    into: &mut [u8],
+    copy_wc: impl FnOnce(&[u8], &mut [u8]),
+) {
+    through_kept(kept, into.len(), |beside| {
+        upload_snapshot(rb, beside);
+        copy_wc(beside, into);
+    });
+}
+
+fn through_kept(kept: &mut Vec<u8>, len: usize, f: impl FnOnce(&mut [u8])) {
+    if len > UPLOAD_KEEP {
+        let mut beside = vec![0u8; len];
+        f(&mut beside);
+        return;
+    }
+    if kept.len() < len {
+        kept.reserve_exact(len - kept.len());
+        kept.resize(len, 0);
+    }
+    f(&mut kept[..len]);
+}
+
+#[cfg(test)]
+mod upload_keep_tests {
+    use super::*;
+
+    #[test]
+    fn kept_upload_scratch_caps_at_one_mib_and_never_leaks_prior_bytes() {
+        let mut kept = Vec::new();
+        let mut out = vec![0u8; 64];
+        through_kept(&mut kept, 64, |buf| {
+            buf.fill(0xAA);
+            out.copy_from_slice(buf);
+        });
+        assert_eq!(kept.len(), 64);
+        assert_eq!(kept.capacity(), 64);
+        assert!(out.iter().all(|&b| b == 0xAA));
+
+        // Smaller subsequent upload overwrites completely before copying out.
+        let mut small = vec![0u8; 16];
+        through_kept(&mut kept, 16, |buf| {
+            buf.fill(0x55);
+            small.copy_from_slice(buf);
+        });
+        assert_eq!(kept.len(), 64);
+        assert!(small.iter().all(|&b| b == 0x55));
+
+        // Boundary at UPLOAD_KEEP stays retained; above UPLOAD_KEEP uses transient buffer.
+        through_kept(&mut kept, UPLOAD_KEEP, |buf| buf.fill(0x01));
+        assert_eq!(kept.len(), UPLOAD_KEEP);
+        assert_eq!(kept.capacity(), UPLOAD_KEEP);
+
+        through_kept(&mut kept, UPLOAD_KEEP + 4096, |buf| {
+            assert_eq!(buf.len(), UPLOAD_KEEP + 4096);
+            assert!(buf.iter().all(|&b| b == 0));
+        });
+        assert_eq!(kept.len(), UPLOAD_KEEP);
+        assert_eq!(kept.capacity(), UPLOAD_KEEP);
+    }
+}
+
 /// The object's title memory goes up to its card copy (`crate::shadow`'s
 /// uploads): `out` (the object's length) is given the bytes to send, which
 /// are what the layer left on the card.

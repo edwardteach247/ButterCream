@@ -10772,12 +10772,24 @@ fn fill_owned_upload(
             // A readback object: what goes up is what the layer left on the
             // card, hashed beside (the upload memory is write-combined).
             if let Some(rb) = &shadow.readback {
-                let mut beside = vec![0u8; len as usize];
-                crate::copyback::readbacks::upload_snapshot(rb, &mut beside);
-                // SAFETY: `beside` and `into` are distinct slices of identical length `len`.
-                unsafe {
-                    copy_to_wc(beside.as_ptr(), into.as_mut_ptr(), beside.len());
+                thread_local! {
+                    static READBACK_UPLOAD_SCRATCH: std::cell::RefCell<Vec<u8>> =
+                        const { std::cell::RefCell::new(Vec::new()) };
                 }
+                READBACK_UPLOAD_SCRATCH.with(|cell| {
+                    let mut kept = cell.borrow_mut();
+                    crate::copyback::readbacks::upload_snapshot_through_with(
+                        rb,
+                        &mut kept,
+                        into,
+                        |beside, dst| {
+                            // SAFETY: `beside` and `dst` are distinct slices of identical length `len`.
+                            unsafe {
+                                copy_to_wc(beside.as_ptr(), dst.as_mut_ptr(), beside.len());
+                            }
+                        },
+                    );
+                });
                 drop(_flight);
             } else {
                 #[cfg(not(feature = "diagnostics"))]

@@ -56,13 +56,13 @@ pub(in crate::modules) fn title_policy(rva: usize, requested: i32) -> Option<Mix
 type Join = unsafe extern "system" fn(*const u16, *mut u32) -> HANDLE;
 type Revert = unsafe extern "system" fn(HANDLE) -> i32;
 
-pub(super) struct AudioClass {
+pub(in crate::modules) struct AudioClass {
     handle: HANDLE,
     revert: Revert,
 }
 
 impl AudioClass {
-    pub(super) fn pro_audio() -> Option<Self> {
+    pub(in crate::modules) fn pro_audio() -> Option<Self> {
         static EXPORTS: OnceLock<Option<(Join, Revert)>> = OnceLock::new();
         let &(join, revert) = EXPORTS
             .get_or_init(|| {
