@@ -8125,7 +8125,9 @@ impl ConflictIndex {
                 {
                     return Some(AsyncConflictKind::TitleVa);
                 }
-            } else {
+            } else if !self.va_bounded_writes.items.is_empty()
+                || (is_write && !self.va_bounded_reads.items.is_empty())
+            {
                 return Some(AsyncConflictKind::TitleVa);
             }
             if let Some((space, s0, s1)) = dep.span
