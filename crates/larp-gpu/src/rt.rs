@@ -11828,13 +11828,18 @@ impl ShadowCache {
         dir_pin: &mut Option<crate::shadow::DirPin>,
         pin_on_miss: bool,
     ) -> Option<(usize, ShadowHit)> {
+        let miss_t0 = p78_prof_enabled().then(std::time::Instant::now);
         if p78_prof_enabled() {
             self.prof_misses = self.prof_misses.saturating_add(1);
         }
         if pin_on_miss && dir_pin.is_none() {
             *dir_pin = crate::shadow::dir_pin();
         }
-        let found = crate::shadow::find(at, len)?;
+        let found = crate::shadow::find(at, len);
+        if let Some(t0) = miss_t0 {
+            P78_RT_PROF.sh_miss_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        let found = found?;
         let (start, span_len) = found.span();
         let end = start.saturating_add(span_len);
         if !shadow_span_contains(start, end, at, len) {
@@ -12630,6 +12635,7 @@ fn job_from_header_into(
     let _zone = larp_tracy::zone!("rt::job_from_header");
     let prof_t0 = p78_prof.then(std::time::Instant::now);
     let out = (|| -> Option<Job> {
+        let jh_t0 = prof_t0;
         let refuse = |r: Refusal| -> Option<Job> {
             r.count();
             None
@@ -12785,8 +12791,12 @@ fn job_from_header_into(
                 }
             }
             copies_out.record(hit.held_idx, hit.only_held, at, len);
+            if let Some(t0) = jh_t0 {
+                P78_RT_PROF.jh_tlas_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             return Some(job);
         }
+        let read_t0 = p78_prof.then(std::time::Instant::now);
         let (n, bulk_slice): (usize, Option<&[[u32; 14]]>) = match geoms {
             GeomSource::PreRead(pre) => (pre.len(), Some(pre)),
             GeomSource::Unread(raw_geoms) => {
@@ -12813,6 +12823,10 @@ fn job_from_header_into(
             job.sources = Vec::with_capacity(n);
         }
         let copies_mark = copies_out.mark();
+        if let Some(t0) = read_t0 {
+            P78_RT_PROF.jh_read_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        let geom_t0 = p78_prof.then(std::time::Instant::now);
         let allow_empty_meshlet = allow_empty_refit && !top && (flags & 0x20 != 0) && n > 1;
         let mut empty_count = 0usize;
         let mut first_empty_refusal: Option<Refusal> = None;
@@ -12936,8 +12950,15 @@ fn job_from_header_into(
         if !geom_temps.is_empty() {
             job.push_temp_copies(geom_temps);
         }
+        if let Some(t0) = geom_t0 {
+            P78_RT_PROF.jh_geom_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         if !job.top && let Some(slice) = bulk_slice {
+            let hash_t0 = p78_prof.then(std::time::Instant::now);
             job.template_sem_hash = blas_template_hash_from_words(job.flags, job.count, slice);
+            if let Some(t0) = hash_t0 {
+                P78_RT_PROF.jh_hash_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
         }
         Some(job)
     })();
@@ -14730,8 +14751,27 @@ const T_UNREADABLE: usize = 2;
 
 // ---- `V3-2.2`: Asynchronous FIFO RT compute command-list recording worker ----
 
+pub(crate) fn p78_record_split_here(
+    untouched: bool,
+    total_ns: u64,
+    mdei_ns: u64,
+    fresh_ns: u64,
+    close_ns: u64,
+    replay_ns: u64,
+) {
+    P78_RT_PROF.rt_bnd_calls.fetch_add(1, Ordering::Relaxed);
+    if untouched {
+        P78_RT_PROF.rt_bnd_untouched.fetch_add(1, Ordering::Relaxed);
+    }
+    P78_RT_PROF.rt_bnd_total_ns.fetch_add(total_ns, Ordering::Relaxed);
+    P78_RT_PROF.rt_bnd_mdei_ns.fetch_add(mdei_ns, Ordering::Relaxed);
+    P78_RT_PROF.rt_bnd_fresh_ns.fetch_add(fresh_ns, Ordering::Relaxed);
+    P78_RT_PROF.rt_bnd_close_ns.fetch_add(close_ns, Ordering::Relaxed);
+    P78_RT_PROF.rt_bnd_replay_ns.fetch_add(replay_ns, Ordering::Relaxed);
+}
+
 #[inline(always)]
-fn p78_prof_enabled() -> bool {
+pub(crate) fn p78_prof_enabled() -> bool {
     static CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
     let v = CACHE.load(Ordering::Relaxed);
     if v != u8::MAX {
@@ -14786,6 +14826,19 @@ struct P78RtProf {
     refresh_ranges_out: AtomicU64,
     shadow_cache_hits: AtomicU64,
     shadow_cache_misses: AtomicU64,
+    jh_tlas_ns: AtomicU64,
+    jh_read_ns: AtomicU64,
+    jh_geom_ns: AtomicU64,
+    jh_hash_ns: AtomicU64,
+    sh_miss_ns: AtomicU64,
+    rt_bnd_calls: AtomicU64,
+    rt_bnd_untouched: AtomicU64,
+    rt_bnd_fresh_ns: AtomicU64,
+    rt_bnd_close_ns: AtomicU64,
+    rt_bnd_replay_ns: AtomicU64,
+    rt_bnd_mdei_ns: AtomicU64,
+    rt_bnd_total_ns: AtomicU64,
+    rt_bnd_pending_ns: AtomicU64,
     wait_slow_calls: [AtomicU64; WAIT_KINDS],
     wait_slow_ns: [AtomicU64; WAIT_KINDS],
 }
@@ -14815,6 +14868,19 @@ static P78_RT_PROF: P78RtProf = P78RtProf {
     refresh_ranges_out: AtomicU64::new(0),
     shadow_cache_hits: AtomicU64::new(0),
     shadow_cache_misses: AtomicU64::new(0),
+    jh_tlas_ns: AtomicU64::new(0),
+    jh_read_ns: AtomicU64::new(0),
+    jh_geom_ns: AtomicU64::new(0),
+    jh_hash_ns: AtomicU64::new(0),
+    sh_miss_ns: AtomicU64::new(0),
+    rt_bnd_calls: AtomicU64::new(0),
+    rt_bnd_untouched: AtomicU64::new(0),
+    rt_bnd_fresh_ns: AtomicU64::new(0),
+    rt_bnd_close_ns: AtomicU64::new(0),
+    rt_bnd_replay_ns: AtomicU64::new(0),
+    rt_bnd_mdei_ns: AtomicU64::new(0),
+    rt_bnd_total_ns: AtomicU64::new(0),
+    rt_bnd_pending_ns: AtomicU64::new(0),
     wait_slow_calls: [const { AtomicU64::new(0) }; WAIT_KINDS],
     wait_slow_ns: [const { AtomicU64::new(0) }; WAIT_KINDS],
 };
@@ -14852,6 +14918,19 @@ fn maybe_log_p78_rt_prof() {
     let sh_misses = P78_RT_PROF.shadow_cache_misses.load(Ordering::Relaxed);
     let sh_total = sh_hits.saturating_add(sh_misses);
     let sh_pct = if sh_total > 0 { sh_hits as f64 * 100.0 / sh_total as f64 } else { 0.0 };
+    let jh_tlas_ms = P78_RT_PROF.jh_tlas_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let jh_read_ms = P78_RT_PROF.jh_read_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let jh_geom_ms = P78_RT_PROF.jh_geom_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let jh_hash_ms = P78_RT_PROF.jh_hash_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let sh_miss_ms = P78_RT_PROF.sh_miss_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let bnd_c = P78_RT_PROF.rt_bnd_calls.load(Ordering::Relaxed);
+    let bnd_u = P78_RT_PROF.rt_bnd_untouched.load(Ordering::Relaxed);
+    let bnd_tot = P78_RT_PROF.rt_bnd_total_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let bnd_mdei = P78_RT_PROF.rt_bnd_mdei_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let bnd_fresh = P78_RT_PROF.rt_bnd_fresh_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let bnd_close = P78_RT_PROF.rt_bnd_close_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let bnd_replay = P78_RT_PROF.rt_bnd_replay_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let bnd_pend = P78_RT_PROF.rt_bnd_pending_ns.load(Ordering::Relaxed) as f64 / 1e6;
     let w_ms = |k: usize| P78_RT_PROF.wait_slow_ns[k].load(Ordering::Relaxed) as f64 / 1e6;
     let w_c = |k: usize| P78_RT_PROF.wait_slow_calls[k].load(Ordering::Relaxed);
     tracing::info!(
@@ -14865,6 +14944,8 @@ fn maybe_log_p78_rt_prof() {
         async_enq_ms = format_args!("{aenq:.1}"),
         ref_all = format_args!("{ref_all_c}/{ref_all_ms:.1}ms oh={ref_oh} rng={ref_rng_in}->{ref_rng_out}"),
         sh_cache = format_args!("{sh_hits}/{sh_total} ({sh_pct:.1}%)"),
+        jh_sub = format_args!("tlas={jh_tlas_ms:.1}ms read={jh_read_ms:.1}ms geom={jh_geom_ms:.1}ms hash={jh_hash_ms:.1}ms sh_miss={sh_miss_ms:.1}ms"),
+        rt_bnd = format_args!("{bnd_c}(u={bnd_u})/{bnd_tot:.1}ms mdei={bnd_mdei:.1} fresh={bnd_fresh:.1} close={bnd_close:.1} replay={bnd_replay:.1} pend={bnd_pend:.1}"),
         sync_rec_calls = sc,
         sync_rec_ms = format_args!("{srec:.1}"),
         rehyd_calls = rc,
@@ -16272,7 +16353,11 @@ fn record_inner(
                 populate_instance_arrays(pending_jobs);
             }
             let moved = crate::list::rt_boundary(list as crate::object::This, |t, next_host| {
+                let pend_t0 = p78_prof_enabled().then(std::time::Instant::now);
                 let Some(p) = buildq::pending_at(next_host) else { return false };
+                if let Some(pt0) = pend_t0 {
+                    P78_RT_PROF.rt_bnd_pending_ns.fetch_add(pt0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
                 let Some(jobs) = jobs.take() else { return false };
                 copies.refresh_all(t);
                 let held_copies = copies.take_held();

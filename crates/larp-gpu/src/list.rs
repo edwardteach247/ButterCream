@@ -1121,14 +1121,22 @@ pub(crate) fn flush_and_set_shading_rate(
 }
 
 fn split_here(list: &mut List) -> bool {
+    let prof_on = crate::rt::p78_prof_enabled();
+    let t_total = prof_on.then(std::time::Instant::now);
     exit_split_mode(list);
+    let t_mdei = prof_on.then(std::time::Instant::now);
     flush_pending_mdei(list);
+    let mdei_ns = t_mdei.map_or(0, |t| t.elapsed().as_nanos() as u64);
     let Some(current) = ensure_host_mut(list) else {
         return false;
     };
     if current.untouched() {
+        if let Some(t) = t_total {
+            crate::rt::p78_record_split_here(true, t.elapsed().as_nanos() as u64, mdei_ns, 0, 0, 0);
+        }
         return true;
     }
+    let t_fresh = prof_on.then(std::time::Instant::now);
     let Some(fresh) = fresh_list(current.alloc_kind()) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -1136,15 +1144,30 @@ fn split_here(list: &mut List) -> bool {
         });
         return false;
     };
+    let fresh_ns = t_fresh.map_or(0, |t| t.elapsed().as_nanos() as u64);
+    let t_close = prof_on.then(std::time::Instant::now);
     let open = crate::query::hand_over(current);
     current.close();
+    let close_ns = t_close.map_or(0, |t| t.elapsed().as_nanos() as u64);
     if let Some(done) = list.host.replace(fresh) {
         let waits = std::mem::take(&mut list.gate);
         list.earlier.push(Part { waits, host: PartHost::Ready(done, None) });
     }
+    let t_replay = prof_on.then(std::time::Instant::now);
     if let Some(host) = list.host.as_ref() {
         list.state.borrow_mut().replay(host);
         crate::query::take_over(host, open);
+    }
+    let replay_ns = t_replay.map_or(0, |t| t.elapsed().as_nanos() as u64);
+    if let Some(t) = t_total {
+        crate::rt::p78_record_split_here(
+            false,
+            t.elapsed().as_nanos() as u64,
+            mdei_ns,
+            fresh_ns,
+            close_ns,
+            replay_ns,
+        );
     }
     true
 }
