@@ -34129,7 +34129,7 @@ impl Host {
                     None
                 };
                 if let Some(why) = tail_reject_reason {
-                    static REJECT_N: AtomicU64 = AtomicU64::new(0);
+                    static REJECT_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                     let n = REJECT_N.fetch_add(1, Ordering::Relaxed) + 1;
                     if n <= 16 || n.is_multiple_of(500) {
                         tracing::info!(why, n, "tail_overlap: can_route_tail rejected Phase 2 list");
