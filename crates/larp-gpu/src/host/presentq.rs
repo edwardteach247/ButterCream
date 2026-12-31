@@ -2221,11 +2221,6 @@ mod tests {
         assert_eq!(rt.tail_fence_domain(), TailFenceDomain::ComputeFence);
         assert_eq!(rt.last_tail_copy_fence(), 77);
         assert_eq!(rt.last_rr_compute_fence(), 88);
-        // Cut clears both domains cleanly.
-        let _ = rt.on_camera_cut();
-        assert_eq!(rt.tail_fence_domain(), TailFenceDomain::None);
-        assert_eq!(rt.last_tail_copy_fence(), 0);
-        assert_eq!(rt.last_rr_compute_fence(), 0);
 
         let fin = rt.finalize_split_tail(77, &[99]);
         assert!(fin.overlapped);
@@ -2234,6 +2229,8 @@ mod tests {
 
         let _ = rt.on_camera_cut();
         assert_eq!(rt.tail_fence_domain(), TailFenceDomain::None);
+        assert_eq!(rt.last_tail_copy_fence(), 0);
+        assert_eq!(rt.last_rr_compute_fence(), 0);
     }
 
     #[test]

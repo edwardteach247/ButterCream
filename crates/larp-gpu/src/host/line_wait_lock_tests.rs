@@ -79,6 +79,7 @@ fn queue_flight_ring_mpsc_and_overflow_preserve_fifo_and_visibility() {
             effects: false,
             has_land_work: false,
             send_reader_mask: super::SEND_MASK_ALL,
+            waited_other: 0,
             lists_count: 1,
         })
     }

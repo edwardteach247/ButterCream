@@ -33878,11 +33878,11 @@ impl Host {
                     && ends.is_empty()
                     && !has_rt_work
                     // NS3-9.2: keep opaque NGX DLSS-RR eval/scratch and RT boundaries on GRAPHICS.
-                    && !has_rr_eval
-                    && !has_rt_boundary
                     && lists.len() > pre_count
                     && !runs.iter().any(|l| {
-                        l.has_writes.load(Ordering::Relaxed)
+                        l.has_rr_eval()
+                            || l.has_rt_boundary.load(Ordering::Relaxed)
+                            || l.has_writes.load(Ordering::Relaxed)
                             || l.has_gpu_write.load(Ordering::Relaxed)
                             || l.has_raw_backs.load(Ordering::Relaxed)
                             || l.has_readback_objs.load(Ordering::Relaxed)

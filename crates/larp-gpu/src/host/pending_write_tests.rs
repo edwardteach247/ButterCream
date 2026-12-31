@@ -146,6 +146,7 @@ fn dummy_flight(number: u64, queue: usize, fence: u64) -> Flight {
         effects: false,
         has_land_work: false,
         send_reader_mask: SEND_MASK_ALL,
+        waited_other: 0,
     }
 }
 
