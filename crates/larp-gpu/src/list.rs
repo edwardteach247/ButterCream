@@ -733,7 +733,7 @@ pub(crate) fn rt_boundary<R>(
     // SAFETY: one of our lists, recorded by one thread at a time.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     exit_split_mode(list);
-    if !split_here(list) {
+    if !split_here(list, crate::rt::P78_SPLIT_BOUNDARY) {
         return None;
     }
     let after = list.host.as_deref()?;
@@ -750,7 +750,7 @@ pub(crate) fn rt_trace_cut(this: This) -> bool {
     // SAFETY: one of our lists, recorded by one thread at a time.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     exit_split_mode(list);
-    if !split_here(list) {
+    if !split_here(list, crate::rt::P78_SPLIT_TRACE) {
         return false;
     }
     let own: Vec<std::sync::Arc<crate::rt::buildq::Pending>> = list
@@ -1068,7 +1068,7 @@ fn after_direct_draw(this: This) {
             .as_ref()
             .is_some_and(|h| h.alloc_kind() == crate::allocators::DIRECT && !h.queries().open())
     {
-        let _ = split_here(list);
+        let _ = split_here(list, crate::rt::P78_SPLIT_OTHER);
     }
 }
 
@@ -1120,7 +1120,7 @@ pub(crate) fn flush_and_set_shading_rate(
     true
 }
 
-fn split_here(list: &mut List) -> bool {
+fn split_here(list: &mut List, caller_kind: usize) -> bool {
     let prof_on = crate::rt::p78_prof_enabled();
     let t_total = prof_on.then(std::time::Instant::now);
     exit_split_mode(list);
@@ -1132,12 +1132,14 @@ fn split_here(list: &mut List) -> bool {
     };
     if current.untouched() {
         if let Some(t) = t_total {
-            crate::rt::p78_record_split_here(true, t.elapsed().as_nanos() as u64, mdei_ns, 0, 0, 0);
+            let ns = t.elapsed().as_nanos() as u64;
+            crate::rt::p78_record_split_here(true, false, ns, mdei_ns, 0, 0, 0);
+            crate::rt::p78_record_split_caller(caller_kind, ns);
         }
         return true;
     }
     let t_fresh = prof_on.then(std::time::Instant::now);
-    let Some(fresh) = fresh_list(current.alloc_kind()) else {
+    let Some((fresh, idle_hit)) = fresh_list_tagged(current.alloc_kind()) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!("command lists: no host list for cut at ray-tracing structure builds (said once)")
@@ -1160,14 +1162,17 @@ fn split_here(list: &mut List) -> bool {
     }
     let replay_ns = t_replay.map_or(0, |t| t.elapsed().as_nanos() as u64);
     if let Some(t) = t_total {
+        let ns = t.elapsed().as_nanos() as u64;
         crate::rt::p78_record_split_here(
             false,
-            t.elapsed().as_nanos() as u64,
+            idle_hit,
+            ns,
             mdei_ns,
             fresh_ns,
             close_ns,
             replay_ns,
         );
+        crate::rt::p78_record_split_caller(caller_kind, ns);
     }
     true
 }
@@ -2799,12 +2804,16 @@ fn idle_list(kind: usize) -> Option<Box<crate::host::HostList>> {
 /// A host list of `kind` open for recording on one of this thread's allocators (for
 /// the part after a cut): one that has run, or a new one.
 pub(crate) fn fresh_list(kind: usize) -> Option<Box<crate::host::HostList>> {
+    fresh_list_tagged(kind).map(|(list, _)| list)
+}
+
+fn fresh_list_tagged(kind: usize) -> Option<(Box<crate::host::HostList>, bool)> {
     match idle_list(kind) {
         Some(list) => {
             list.open();
-            Some(list)
+            Some((list, true))
         }
-        None => crate::host::host().and_then(|h| h.new_list_of(kind).ok().map(Box::new)),
+        None => crate::host::host().and_then(|h| h.new_list_of(kind).ok().map(|l| (Box::new(l), false))),
     }
 }
 

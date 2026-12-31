@@ -14292,6 +14292,8 @@ fn geometry_from_words_core(
     let temp_mark = temp_out.as_deref().map_or(0, Vec::len);
     // The title's bytes now: it wrote them before the call and does not again while the
     // record is in use ([`Job::transforms`]).
+    let prof_g = p78_prof_enabled();
+    let xf_t0 = prof_g.then(std::time::Instant::now);
     let transform_bytes = if transform != 0 {
         let words = match pre_transform {
             Some(w) => w,
@@ -14301,11 +14303,15 @@ fn geometry_from_words_core(
     } else {
         None
     };
+    if let Some(t) = xf_t0 {
+        P78_RT_PROF.g_xform_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     // Vertex format 16, the console's quantised position ([`POSITIONS`]): its header, before
     // the vertex buffer, is read with the vertices from the same host copy.
     let quantised = vertex_format == 16;
     let mut positions = None;
     let mut vb_base = 0u64;
+    let vb_t0 = prof_g.then(std::time::Instant::now);
     let vertex_gpu = if vertices > 0 {
         let len = u64::from(vertices - 1) * stride + vertex_bytes(vertex_format);
         let mut vb_copied = false;
@@ -14318,7 +14324,12 @@ fn geometry_from_words_core(
                 // buffer's piece is counted.
                 #[cfg(feature = "diagnostics")]
                 crate::pieces::header(header, vb);
-                match crate::pieces::resolve_header(header, HEADER) {
+                let hdr_t0 = prof_g.then(std::time::Instant::now);
+                let probe = crate::pieces::resolve_header(header, HEADER);
+                if let Some(t) = hdr_t0 {
+                    P78_RT_PROF.g_hdr_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                match probe {
                     crate::pieces::HeaderProbe::ValidDecommitted => {}
                     crate::pieces::HeaderProbe::OutOfBounds => return Err(Refusal::Header),
                     crate::pieces::HeaderProbe::ReadAt(addr) => {
@@ -14421,6 +14432,10 @@ fn geometry_from_words_core(
     } else {
         0
     };
+    if let Some(t) = vb_t0 {
+        P78_RT_PROF.g_vb_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    let ib_t0 = prof_g.then(std::time::Instant::now);
     let mut ib_base = 0u64;
     let (index_gpu, decode) = match index_format {
         0 => (0, None),
@@ -14467,7 +14482,12 @@ fn geometry_from_words_core(
         }
         // 53 ([`describe`] takes no other)
         _ => {
-            let len = match inspect_ib(ib) {
+            let insp_t0 = prof_g.then(std::time::Instant::now);
+            let insp = inspect_ib(ib);
+            if let Some(t) = insp_t0 {
+                P78_RT_PROF.g_insp_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            let len = match insp {
                 crate::bvh::PackedIndices::Bytes(len) => len,
                 crate::bvh::PackedIndices::Cleared
                 | crate::bvh::PackedIndices::Unreadable
@@ -14539,6 +14559,9 @@ fn geometry_from_words_core(
             }
         }
     };
+    if let Some(t) = ib_t0 {
+        P78_RT_PROF.g_ib_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     // SAFETY: triangle descriptions (`describe` makes only those).
     unsafe {
         let t = &mut desc.Anonymous.Triangles;
@@ -14753,6 +14776,7 @@ const T_UNREADABLE: usize = 2;
 
 pub(crate) fn p78_record_split_here(
     untouched: bool,
+    idle_hit: bool,
     total_ns: u64,
     mdei_ns: u64,
     fresh_ns: u64,
@@ -14762,6 +14786,10 @@ pub(crate) fn p78_record_split_here(
     P78_RT_PROF.rt_bnd_calls.fetch_add(1, Ordering::Relaxed);
     if untouched {
         P78_RT_PROF.rt_bnd_untouched.fetch_add(1, Ordering::Relaxed);
+    } else if idle_hit {
+        P78_RT_PROF.rt_bnd_idle_hit.fetch_add(1, Ordering::Relaxed);
+    } else {
+        P78_RT_PROF.rt_bnd_new_list.fetch_add(1, Ordering::Relaxed);
     }
     P78_RT_PROF.rt_bnd_total_ns.fetch_add(total_ns, Ordering::Relaxed);
     P78_RT_PROF.rt_bnd_mdei_ns.fetch_add(mdei_ns, Ordering::Relaxed);
@@ -14769,6 +14797,17 @@ pub(crate) fn p78_record_split_here(
     P78_RT_PROF.rt_bnd_close_ns.fetch_add(close_ns, Ordering::Relaxed);
     P78_RT_PROF.rt_bnd_replay_ns.fetch_add(replay_ns, Ordering::Relaxed);
 }
+
+pub(crate) fn p78_record_split_caller(kind: usize, ns: u64) {
+    if kind < 3 {
+        P78_RT_PROF.rt_bnd_caller_calls[kind].fetch_add(1, Ordering::Relaxed);
+        P78_RT_PROF.rt_bnd_caller_ns[kind].fetch_add(ns, Ordering::Relaxed);
+    }
+}
+
+pub(crate) const P78_SPLIT_BOUNDARY: usize = 0;
+pub(crate) const P78_SPLIT_TRACE: usize = 1;
+pub(crate) const P78_SPLIT_OTHER: usize = 2;
 
 #[inline(always)]
 pub(crate) fn p78_prof_enabled() -> bool {
@@ -14833,12 +14872,21 @@ struct P78RtProf {
     sh_miss_ns: AtomicU64,
     rt_bnd_calls: AtomicU64,
     rt_bnd_untouched: AtomicU64,
+    rt_bnd_idle_hit: AtomicU64,
+    rt_bnd_new_list: AtomicU64,
     rt_bnd_fresh_ns: AtomicU64,
     rt_bnd_close_ns: AtomicU64,
     rt_bnd_replay_ns: AtomicU64,
     rt_bnd_mdei_ns: AtomicU64,
     rt_bnd_total_ns: AtomicU64,
     rt_bnd_pending_ns: AtomicU64,
+    rt_bnd_caller_calls: [AtomicU64; 3],
+    rt_bnd_caller_ns: [AtomicU64; 3],
+    g_xform_ns: AtomicU64,
+    g_hdr_ns: AtomicU64,
+    g_vb_ns: AtomicU64,
+    g_ib_ns: AtomicU64,
+    g_insp_ns: AtomicU64,
     wait_slow_calls: [AtomicU64; WAIT_KINDS],
     wait_slow_ns: [AtomicU64; WAIT_KINDS],
 }
@@ -14875,12 +14923,21 @@ static P78_RT_PROF: P78RtProf = P78RtProf {
     sh_miss_ns: AtomicU64::new(0),
     rt_bnd_calls: AtomicU64::new(0),
     rt_bnd_untouched: AtomicU64::new(0),
+    rt_bnd_idle_hit: AtomicU64::new(0),
+    rt_bnd_new_list: AtomicU64::new(0),
     rt_bnd_fresh_ns: AtomicU64::new(0),
     rt_bnd_close_ns: AtomicU64::new(0),
     rt_bnd_replay_ns: AtomicU64::new(0),
     rt_bnd_mdei_ns: AtomicU64::new(0),
     rt_bnd_total_ns: AtomicU64::new(0),
     rt_bnd_pending_ns: AtomicU64::new(0),
+    rt_bnd_caller_calls: [const { AtomicU64::new(0) }; 3],
+    rt_bnd_caller_ns: [const { AtomicU64::new(0) }; 3],
+    g_xform_ns: AtomicU64::new(0),
+    g_hdr_ns: AtomicU64::new(0),
+    g_vb_ns: AtomicU64::new(0),
+    g_ib_ns: AtomicU64::new(0),
+    g_insp_ns: AtomicU64::new(0),
     wait_slow_calls: [const { AtomicU64::new(0) }; WAIT_KINDS],
     wait_slow_ns: [const { AtomicU64::new(0) }; WAIT_KINDS],
 };
@@ -14925,12 +14982,21 @@ fn maybe_log_p78_rt_prof() {
     let sh_miss_ms = P78_RT_PROF.sh_miss_ns.load(Ordering::Relaxed) as f64 / 1e6;
     let bnd_c = P78_RT_PROF.rt_bnd_calls.load(Ordering::Relaxed);
     let bnd_u = P78_RT_PROF.rt_bnd_untouched.load(Ordering::Relaxed);
+    let bnd_ih = P78_RT_PROF.rt_bnd_idle_hit.load(Ordering::Relaxed);
+    let bnd_nl = P78_RT_PROF.rt_bnd_new_list.load(Ordering::Relaxed);
     let bnd_tot = P78_RT_PROF.rt_bnd_total_ns.load(Ordering::Relaxed) as f64 / 1e6;
     let bnd_mdei = P78_RT_PROF.rt_bnd_mdei_ns.load(Ordering::Relaxed) as f64 / 1e6;
     let bnd_fresh = P78_RT_PROF.rt_bnd_fresh_ns.load(Ordering::Relaxed) as f64 / 1e6;
     let bnd_close = P78_RT_PROF.rt_bnd_close_ns.load(Ordering::Relaxed) as f64 / 1e6;
     let bnd_replay = P78_RT_PROF.rt_bnd_replay_ns.load(Ordering::Relaxed) as f64 / 1e6;
     let bnd_pend = P78_RT_PROF.rt_bnd_pending_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let bc_c = |i: usize| P78_RT_PROF.rt_bnd_caller_calls[i].load(Ordering::Relaxed);
+    let bc_ms = |i: usize| P78_RT_PROF.rt_bnd_caller_ns[i].load(Ordering::Relaxed) as f64 / 1e6;
+    let gx = P78_RT_PROF.g_xform_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let gh = P78_RT_PROF.g_hdr_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let gv = P78_RT_PROF.g_vb_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let gi = P78_RT_PROF.g_ib_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let gin = P78_RT_PROF.g_insp_ns.load(Ordering::Relaxed) as f64 / 1e6;
     let w_ms = |k: usize| P78_RT_PROF.wait_slow_ns[k].load(Ordering::Relaxed) as f64 / 1e6;
     let w_c = |k: usize| P78_RT_PROF.wait_slow_calls[k].load(Ordering::Relaxed);
     tracing::info!(
@@ -14945,7 +15011,8 @@ fn maybe_log_p78_rt_prof() {
         ref_all = format_args!("{ref_all_c}/{ref_all_ms:.1}ms oh={ref_oh} rng={ref_rng_in}->{ref_rng_out}"),
         sh_cache = format_args!("{sh_hits}/{sh_total} ({sh_pct:.1}%)"),
         jh_sub = format_args!("tlas={jh_tlas_ms:.1}ms read={jh_read_ms:.1}ms geom={jh_geom_ms:.1}ms hash={jh_hash_ms:.1}ms sh_miss={sh_miss_ms:.1}ms"),
-        rt_bnd = format_args!("{bnd_c}(u={bnd_u})/{bnd_tot:.1}ms mdei={bnd_mdei:.1} fresh={bnd_fresh:.1} close={bnd_close:.1} replay={bnd_replay:.1} pend={bnd_pend:.1}"),
+        g_sub = format_args!("xf={gx:.1} hdr={gh:.1} vb={gv:.1} ib={gi:.1} insp={gin:.1}"),
+        rt_bnd = format_args!("{bnd_c}(u={bnd_u},ih={bnd_ih},nl={bnd_nl})/{bnd_tot:.1}ms mdei={bnd_mdei:.1} fresh={bnd_fresh:.1} close={bnd_close:.1} replay={bnd_replay:.1} pend={bnd_pend:.1} callers=[bnd={}/{:.1},trc={}/{:.1},oth={}/{:.1}]", bc_c(0), bc_ms(0), bc_c(1), bc_ms(1), bc_c(2), bc_ms(2)),
         sync_rec_calls = sc,
         sync_rec_ms = format_args!("{srec:.1}"),
         rehyd_calls = rc,
