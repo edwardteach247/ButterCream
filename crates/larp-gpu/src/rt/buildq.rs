@@ -245,21 +245,46 @@ struct ResolvedSrcWait {
     kept_conservative: bool,
 }
 
-/// Monotonic counter bumped whenever `rt.rs` records a non-movable `GRAPHICS`
-/// write to `'host ray tracing: structure memory'` (`BNT-072`), so `launch_ready`
-/// attributes the `GRAPHICS -> COMPUTE` wait to `WaitSource::RtWrite` and raises
-/// stale or missing `fences[GRAPHICS]` wait targets to cover the submitted fence.
-static GFX_RT_WRITE_GEN: AtomicU64 = AtomicU64::new(0);
+/// Packed `(open_count: u32) << 32 | (gen: u32)` tracking `GRAPHICS` RT-structure
+/// writes recorded on open `HostList`s that have not yet been submitted and
+/// fenced (`BNT-072` / `BNT-155`). Packing both fields keeps `open_count` and
+/// `gen` atomic across record/submit/discard transitions so unrelated `GRAPHICS`
+/// signals (`rt_tiles`, `sparse_pending`, `execute_split`) can never stamp an
+/// earlier fence as covering an unsubmitted `GRAPHICS` RT write.
+static GFX_RT_WRITE_STATE: AtomicU64 = AtomicU64::new(0);
 /// Highest `GRAPHICS` fence signalled after an RT write was recorded (`BNT-072`).
 static GFX_RT_WRITE_SUBMITTED_FENCE: AtomicU64 = AtomicU64::new(0);
-/// Highest `GFX_RT_WRITE_GEN` observed when `note_gfx_rt_write_fence` recorded
-/// `GFX_RT_WRITE_SUBMITTED_FENCE` (`BNT-072`).
+/// Highest `GFX_RT_WRITE_STATE` gen observed when `open_count` dropped to `0` after
+/// `note_gfx_rt_write_fence` / `discard_gfx_rt_writes` (`BNT-072` / `BNT-155`).
 static GFX_RT_WRITE_SUBMITTED_GEN: AtomicU64 = AtomicU64::new(0);
 
-/// Returns `true` when a non-movable RT write recorded on `list` executes on
-/// `GRAPHICS` while `buildq` is active on `COMPUTE` and must bump `GFX_RT_WRITE_GEN`.
 #[inline]
-pub(super) const fn should_note_gfx_rt_write(
+const fn unpack_gfx_rt_write_state(state: u64) -> (u32, u64) {
+    ((state >> 32) as u32, (state as u32) as u64)
+}
+
+#[inline]
+fn drain_gfx_rt_write_open(count: u32) -> Option<u64> {
+    if count == 0 {
+        return None;
+    }
+    let mut cur = GFX_RT_WRITE_STATE.load(Ordering::Acquire);
+    loop {
+        let open = (cur >> 32) as u32;
+        let epoch = cur as u32;
+        let new_open = open.saturating_sub(count);
+        let next = (u64::from(new_open) << 32) | u64::from(epoch);
+        match GFX_RT_WRITE_STATE.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return (new_open == 0).then_some(u64::from(epoch)),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Returns `true` when a non-movable RT write recorded on `list` executes on
+/// `GRAPHICS` while `buildq` is active on `COMPUTE` and must bump `GFX_RT_WRITE_STATE`.
+#[inline]
+pub(crate) const fn should_note_gfx_rt_write(
     is_compute_pass: bool,
     is_compute_list: bool,
     buildq_is_compute: bool,
@@ -267,37 +292,48 @@ pub(super) const fn should_note_gfx_rt_write(
     !is_compute_pass && !is_compute_list && buildq_is_compute
 }
 
-/// Records that `rt.rs` emitted a non-movable `GRAPHICS` write targeting RT
-/// structure memory while `buildq` is active (`COMPUTE`).
+/// Records that a `HostList` emitted a non-movable `GRAPHICS` write targeting RT
+/// structure memory while `buildq` is active (`COMPUTE`). Callers must pair this
+/// with `HostList::gfx_rt_write_count` so `note_gfx_rt_write_fence` /
+/// `discard_gfx_rt_writes` drain the exact count.
 #[inline]
-pub(super) fn note_gfx_rt_write() {
-    GFX_RT_WRITE_GEN.fetch_add(1, Ordering::Release);
-}
-
-/// Calls [`note_gfx_rt_write`] only when `should_note_gfx_rt_write` holds.
-#[inline]
-pub(super) fn note_gfx_rt_write_if(is_compute_pass: bool, is_compute_list: bool) {
-    if should_note_gfx_rt_write(is_compute_pass, is_compute_list, mode() == COMPUTE) {
-        note_gfx_rt_write();
+pub(crate) fn note_gfx_rt_write() {
+    let mut cur = GFX_RT_WRITE_STATE.load(Ordering::Acquire);
+    loop {
+        let open = (cur >> 32) as u32;
+        let epoch = (cur as u32).wrapping_add(1).max(1);
+        let next = (u64::from(open.saturating_add(1)) << 32) | u64::from(epoch);
+        match GFX_RT_WRITE_STATE.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
     }
 }
 
-/// Tags `fence` as the submitted `GRAPHICS` fence covering the latest recorded
-/// `GFX_RT_WRITE_GEN` (`BNT-072`). Call right alongside
-/// `last_rt_write_fence[GRAPHICS].fetch_max(fence, Ordering::Release)`.
+/// Drops `count` recorded `GRAPHICS` RT writes belonging to a reset or dropped
+/// `HostList` that was never submitted (`BNT-155`).
 #[inline]
-pub(crate) fn note_gfx_rt_write_fence(fence: u64) {
-    if fence == 0 {
+pub(crate) fn discard_gfx_rt_writes(count: u32) {
+    if let Some(drained_gen) = drain_gfx_rt_write_open(count) {
+        GFX_RT_WRITE_SUBMITTED_GEN.fetch_max(drained_gen, Ordering::Release);
+    }
+}
+
+/// Tags `fence` as the submitted `GRAPHICS` fence covering `submitted_count`
+/// `GRAPHICS` RT writes recorded onto the actually-submitted lists (`BNT-072` / `BNT-155`).
+/// Pure tile-map/split signals (`submitted_count == 0`) are ignored so they can
+/// never stamp an earlier fence as covering an unsubmitted `GRAPHICS` RT write.
+#[inline]
+pub(crate) fn note_gfx_rt_write_fence(fence: u64, submitted_count: u32) {
+    if fence == 0 || submitted_count == 0 {
         return;
     }
-    let rec_gen = GFX_RT_WRITE_GEN.load(Ordering::Acquire);
-    if rec_gen == 0 {
-        return;
-    }
-    // Store fence before gen with Release so `launch_ready`'s reverse-order
-    // Acquire loads always see a fence at least as new as `submitted_gen`.
+    // Store fence before draining `open` / advancing `submitted_gen` with Release so
+    // `launch_ready`'s reverse-order Acquire loads always see a fence at least as new.
     GFX_RT_WRITE_SUBMITTED_FENCE.fetch_max(fence, Ordering::Release);
-    GFX_RT_WRITE_SUBMITTED_GEN.fetch_max(rec_gen, Ordering::Release);
+    if let Some(drained_gen) = drain_gfx_rt_write_open(submitted_count) {
+        GFX_RT_WRITE_SUBMITTED_GEN.fetch_max(drained_gen, Ordering::Release);
+    }
 }
 
 /// Resolves the wait target and Stage 0 attribution for one source queue (`src`)
@@ -1793,7 +1829,7 @@ fn launch_ready(
     // guarantees observing its matching `submitted_fence`.
     let gfx_rt_submitted_gen = GFX_RT_WRITE_SUBMITTED_GEN.load(Ordering::Acquire);
     let gfx_rt_submitted_fence = GFX_RT_WRITE_SUBMITTED_FENCE.load(Ordering::Acquire);
-    let gfx_rt_gen = GFX_RT_WRITE_GEN.load(Ordering::Acquire);
+    let (gfx_rt_open, gfx_rt_gen) = unpack_gfx_rt_write_state(GFX_RT_WRITE_STATE.load(Ordering::Acquire));
     let gfx_rt_pending = gfx_rt_gen > q.waited_gfx_rt_write_gen.load(Ordering::Acquire);
     let gfx_rt_wait_needed = gfx_rt_submitted_fence > 0
         && (gfx_rt_pending
@@ -1864,6 +1900,7 @@ fn launch_ready(
                 static WARNED: AtomicU64 = AtomicU64::new(0);
                 if WARNED.fetch_add(1, Ordering::Relaxed) < 8 {
                     tracing::warn!(
+                        gfx_rt_open,
                         gfx_rt_gen,
                         gfx_rt_submitted_gen,
                         gfx_rt_submitted_fence,
@@ -2523,13 +2560,29 @@ mod tests {
         assert!(should_advance_gfx_rt_write_gen(true, 12, 2, 2, 12));
         assert!(should_advance_gfx_rt_write_gen(true, 20, 2, 2, 12));
 
-        let before = GFX_RT_WRITE_GEN.load(Ordering::Acquire);
+        // Regression test (`BNT-155`): unrelated GRAPHICS signal (count=0) must NOT
+        // advance `SUBMITTED_GEN` or `SUBMITTED_FENCE` past an open unsubmitted list,
+        // and out-of-order submit of 2 open lists must keep `SUBMITTED_GEN` held back
+        // until `open` drains to 0.
+        let prev_fence = GFX_RT_WRITE_SUBMITTED_FENCE.load(Ordering::Acquire);
+        let prev_sub_gen = GFX_RT_WRITE_SUBMITTED_GEN.load(Ordering::Acquire);
+        let (_, before) = unpack_gfx_rt_write_state(GFX_RT_WRITE_STATE.load(Ordering::Acquire));
         note_gfx_rt_write();
-        let after = GFX_RT_WRITE_GEN.load(Ordering::Acquire);
-        assert!(after > before);
-        note_gfx_rt_write_fence(42);
-        assert!(GFX_RT_WRITE_SUBMITTED_FENCE.load(Ordering::Acquire) >= 42);
-        assert!(GFX_RT_WRITE_SUBMITTED_GEN.load(Ordering::Acquire) >= after);
+        note_gfx_rt_write();
+        let (open2, after2) = unpack_gfx_rt_write_state(GFX_RT_WRITE_STATE.load(Ordering::Acquire));
+        assert!(open2 >= 2);
+        assert_eq!(after2, before + 2);
+        note_gfx_rt_write_fence(prev_fence + 100, 0);
+        assert_eq!(GFX_RT_WRITE_SUBMITTED_FENCE.load(Ordering::Acquire), prev_fence);
+        assert_eq!(GFX_RT_WRITE_SUBMITTED_GEN.load(Ordering::Acquire), prev_sub_gen);
+        // First of two open writes submits: fence rises immediately, gen stays held back.
+        note_gfx_rt_write_fence(prev_fence + 101, 1);
+        assert!(GFX_RT_WRITE_SUBMITTED_FENCE.load(Ordering::Acquire) >= prev_fence + 101);
+        assert!(GFX_RT_WRITE_SUBMITTED_GEN.load(Ordering::Acquire) < after2);
+        // Second write discarded (reset/drop): open hits 0, submitted_gen catches up.
+        discard_gfx_rt_writes(1);
+        assert_eq!(unpack_gfx_rt_write_state(GFX_RT_WRITE_STATE.load(Ordering::Acquire)).0, 0);
+        assert!(GFX_RT_WRITE_SUBMITTED_GEN.load(Ordering::Acquire) >= after2);
 
         assert!(should_note_gfx_rt_write(false, false, true));
         assert!(!should_note_gfx_rt_write(true, false, true));

@@ -1216,7 +1216,7 @@ fn make_empty_with(
             let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
             list.mark_gpu_work();
             list.note_rt_write();
-            buildq::note_gfx_rt_write_if(false, list.alloc_kind() == crate::allocators::COMPUTE);
+            list.note_gfx_rt_write_if(false);
             // SAFETY: an open list of ours and live buffers.
             unsafe {
                 let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -1419,7 +1419,7 @@ fn make_empty_with(
         let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
         list.mark_gpu_work();
         list.note_rt_write();
-        buildq::note_gfx_rt_write_if(false, list.alloc_kind() == crate::allocators::COMPUTE);
+        list.note_gfx_rt_write_if(false);
         // SAFETY: open list of ours and live buffers; barrier orders BLAS write before TLAS read.
         unsafe {
             let blas_desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -1683,7 +1683,7 @@ fn make_stand_in_blas(
     let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
     list.mark_gpu_work();
     list.note_rt_write();
-    buildq::note_gfx_rt_write_if(false, list.alloc_kind() == crate::allocators::COMPUTE);
+    list.note_gfx_rt_write_if(false);
     // SAFETY: open list of ours and live buffers (`corners` stays alive on `list` and in `Ready`).
     unsafe {
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -8199,7 +8199,7 @@ fn seed_top(
     // and publish `last_rt_touch_fence[GRAPHICS]` so later `RtTiles` wait (`id=1047`).
     list.mark_gpu_work();
     list.note_rt_write();
-    buildq::note_gfx_rt_write_if(false, list.alloc_kind() == crate::allocators::COMPUTE);
+    list.note_gfx_rt_write_if(false);
     // SAFETY: `ready.empty` is immortal; destination has full prebuild size and is not published yet.
     unsafe {
         rt_buffer_barriers(
@@ -11370,7 +11370,7 @@ fn record_copy(
     {
         dl.note_rt_write();
     } else if !compute && l.alloc_kind() != crate::allocators::COMPUTE && buildq::mode() == buildq::COMPUTE {
-        buildq::note_gfx_rt_write();
+        l.note_gfx_rt_write();
     }
     crate::cardzones::own(l, "layer: ray-tracing structure copies");
     // SAFETY: an open list; both structures (and the process-lifetime positions pool)
@@ -16614,7 +16614,7 @@ fn record_jobs(
                 {
                     dl.note_rt_write();
                 } else if !compute && l.alloc_kind() != crate::allocators::COMPUTE && buildq::mode() == buildq::COMPUTE {
-                    buildq::note_gfx_rt_write();
+                    l.note_gfx_rt_write();
                 }
                 if let Some(mega) = &ready.mega {
                     sc.decode_specs.clear();
@@ -17196,7 +17196,7 @@ fn record_jobs(
                     {
                         dl.note_rt_write();
                     } else if !compute && l.alloc_kind() != crate::allocators::COMPUTE && buildq::mode() == buildq::COMPUTE {
-                        buildq::note_gfx_rt_write();
+                        l.note_gfx_rt_write();
                     }
                     l.mark_gpu_work();
                     if !pool_barriered || seen_arrays.contains(&arr.at) {
@@ -17349,7 +17349,7 @@ fn record_jobs(
         {
             dl.note_rt_write();
         } else if !compute && l.alloc_kind() != crate::allocators::COMPUTE && buildq::mode() == buildq::COMPUTE {
-            buildq::note_gfx_rt_write();
+            l.note_gfx_rt_write();
         }
         if let Some(ref arr) = array {
             if write_array {
@@ -18852,7 +18852,7 @@ fn record_jobs(
     {
         dl.note_rt_write();
     } else if !compute && l.alloc_kind() != crate::allocators::COMPUTE && buildq::mode() == buildq::COMPUTE {
-        buildq::note_gfx_rt_write();
+        l.note_gfx_rt_write();
     }
     static RT_BUILDS_PIPE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     l.used_pipeline(*RT_BUILDS_PIPE.get_or_init(|| crate::host::intern_pipe_name("[layer: host ray-tracing builds]")));

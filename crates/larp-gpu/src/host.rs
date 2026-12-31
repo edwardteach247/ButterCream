@@ -11101,6 +11101,9 @@ pub(crate) struct HostList {
     /// (`rt::record_jobs` or `rt::copied`), for cross-queue ordering in [`Touch`].
     rt_read: std::sync::atomic::AtomicBool,
     rt_write: std::sync::atomic::AtomicBool,
+    /// Number of non-movable `GRAPHICS` RT-structure writes recorded onto this
+    /// list that have not yet been submitted/fenced (`BNT-155`).
+    gfx_rt_write_count: std::sync::atomic::AtomicU32,
     /// True when `dlss::dispatch` recorded an inline DLSS Ray Reconstruction
     /// evaluation onto this list (`BNT-103` / `NS3-9.2b`).
     has_rr_eval: std::sync::atomic::AtomicBool,
@@ -11169,6 +11172,10 @@ pub(crate) struct HostList {
 
 impl Drop for HostList {
     fn drop(&mut self) {
+        let unsubmitted_gfx_rt = *self.gfx_rt_write_count.get_mut();
+        if unsubmitted_gfx_rt > 0 {
+            crate::rt::buildq::discard_gfx_rt_writes(unsubmitted_gfx_rt);
+        }
         let unsubmitted_exp_va = *self.exposure_write_va.get_mut();
         *self.exposure_write_va.get_mut() = 0;
         if unsubmitted_exp_va != 0 && *self.has_after_signal.get_mut() {
@@ -22254,6 +22261,7 @@ impl Host {
                 card_constants: Mutex::default(),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
+                gfx_rt_write_count: std::sync::atomic::AtomicU32::new(0),
                 has_rr_eval: std::sync::atomic::AtomicBool::new(false),
                 tail_copy_done: std::sync::atomic::AtomicU64::new(0),
                 exposure_write_va: std::sync::atomic::AtomicU64::new(0),
@@ -29939,7 +29947,6 @@ impl Host {
             let gfx_sig = self.signalled[GRAPHICS].load(Ordering::Acquire);
             self.last_rt_write_fence[GRAPHICS].fetch_max(gfx_sig, Ordering::Release);
             self.last_rt_touch_fence[GRAPHICS].fetch_max(gfx_sig, Ordering::Release);
-            crate::rt::buildq::note_gfx_rt_write_fence(gfx_sig);
         }
         Ok(())
     }
@@ -30119,9 +30126,6 @@ impl Host {
                         if let Some(m) = mark {
                             self.last_rt_write_fence[queue].fetch_max(m, Ordering::Release);
                             self.last_rt_touch_fence[queue].fetch_max(m, Ordering::Release);
-                            if queue == crate::queues::GRAPHICS {
-                                crate::rt::buildq::note_gfx_rt_write_fence(m);
-                            }
                         }
                         crate::sparse::send(self);
                     }
@@ -30587,7 +30591,6 @@ impl Host {
                 if rt_tiles {
                     self.last_rt_write_fence[crate::queues::GRAPHICS].fetch_max(value, Ordering::Release);
                     self.last_rt_touch_fence[crate::queues::GRAPHICS].fetch_max(value, Ordering::Release);
-                    crate::rt::buildq::note_gfx_rt_write_fence(value);
                 }
             }
             Err(e) => fail(format_args!("the sends to the graphics queue could not be followed by a signal ({e})")),
@@ -33960,8 +33963,13 @@ impl Host {
             }
             if has_rt_write {
                 self.last_rt_write_fence[queue].fetch_max(fence, Ordering::Release);
-                if queue == crate::queues::GRAPHICS {
-                    crate::rt::buildq::note_gfx_rt_write_fence(fence);
+                let gfx_rt_writes = runs.iter().fold(0u32, |acc, r| acc.saturating_add(r.take_gfx_rt_writes()));
+                if gfx_rt_writes > 0 {
+                    if queue == crate::queues::GRAPHICS {
+                        crate::rt::buildq::note_gfx_rt_write_fence(fence, gfx_rt_writes);
+                    } else {
+                        crate::rt::buildq::discard_gfx_rt_writes(gfx_rt_writes);
+                    }
                 }
             }
             if has_rt_read {
@@ -34208,7 +34216,11 @@ impl Host {
                     |value| {
                         if has_rt_write {
                             self.last_rt_write_fence[crate::queues::GRAPHICS].fetch_max(value, Ordering::Release);
-                            crate::rt::buildq::note_gfx_rt_write_fence(value);
+                            if i + 1 == groups.len() {
+                                let gfx_rt_writes =
+                                    runs.iter().fold(0u32, |acc, r| acc.saturating_add(r.take_gfx_rt_writes()));
+                                crate::rt::buildq::note_gfx_rt_write_fence(value, gfx_rt_writes);
+                            }
                         }
                         if has_rt_read {
                             self.last_rt_read_fence[crate::queues::GRAPHICS].fetch_max(value, Ordering::Release);
@@ -35421,6 +35433,10 @@ impl HostList {
         *self.last_pipe.get_mut() = 0;
         *self.rt_read.get_mut() = false;
         *self.rt_write.get_mut() = false;
+        let unsubmitted_gfx_rt = std::mem::replace(self.gfx_rt_write_count.get_mut(), 0);
+        if unsubmitted_gfx_rt > 0 {
+            crate::rt::buildq::discard_gfx_rt_writes(unsubmitted_gfx_rt);
+        }
         *self.repeat.get_mut() = 0;
         *self.hudless.get_mut() = 0;
         *self.has_rt_wait.get_mut() = false;
@@ -35947,6 +35963,10 @@ impl HostList {
         self.last_pipe.store(0, Ordering::Relaxed);
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
+        let unsubmitted_gfx_rt = self.take_gfx_rt_writes();
+        if unsubmitted_gfx_rt > 0 {
+            crate::rt::buildq::discard_gfx_rt_writes(unsubmitted_gfx_rt);
+        }
         self.has_rr_eval.store(false, Ordering::Relaxed);
         let unsubmitted_exp_va = self.exposure_write_va.swap(0, Ordering::AcqRel);
         if unsubmitted_exp_va != 0 && self.has_after_signal.load(Ordering::Acquire) {
@@ -36100,6 +36120,31 @@ impl HostList {
         self.note_all_stages();
         self.bump_indirect_epoch();
         self.note_prior_indirect_hazard();
+    }
+
+    /// Notes a non-movable `GRAPHICS` RT-structure write on this specific list
+    /// so `buildq::note_gfx_rt_write_fence` only credits the submission that
+    /// actually carries it (`BNT-155`).
+    pub(crate) fn note_gfx_rt_write(&self) {
+        crate::rt::buildq::note_gfx_rt_write();
+        self.gfx_rt_write_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Calls [`Self::note_gfx_rt_write`] only when `is_compute_pass` is false,
+    /// this list is not a `COMPUTE` allocator list, and `buildq` is in `COMPUTE` mode.
+    pub(crate) fn note_gfx_rt_write_if(&self, is_compute_pass: bool) {
+        if crate::rt::buildq::should_note_gfx_rt_write(
+            is_compute_pass,
+            self.alloc_kind() == crate::allocators::COMPUTE,
+            crate::rt::buildq::mode() == crate::rt::buildq::COMPUTE,
+        ) {
+            self.note_gfx_rt_write();
+        }
+    }
+
+    /// Takes and clears the unsubmitted `GRAPHICS` RT-structure write count for this list.
+    pub(crate) fn take_gfx_rt_writes(&self) -> u32 {
+        self.gfx_rt_write_count.swap(0, Ordering::AcqRel)
     }
 
     /// A command of the title's about to be recorded uses title texture
