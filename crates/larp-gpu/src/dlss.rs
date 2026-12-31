@@ -241,6 +241,12 @@ pub(crate) fn dlss_chosen() -> bool {
     wanted() && matches!(ASKED_UPSCALER.load(Relaxed), DEFAULT | DLSS | DLSS_RR)
 }
 
+/// Whether `LARP_UPSCALER=dlss-rr` (or the menu equivalent) directly selected
+/// DLSS Ray Reconstruction at boot, even without `LARP_RR=auto` (`BNT-183`).
+pub fn asked_dlss_rr() -> bool {
+    wanted() && ASKED_UPSCALER.load(Relaxed) == DLSS_RR
+}
+
 /// The size the title renders at, as its last upscaler dispatch named it (packed; 0: none yet).
 static RENDER: AtomicU64 = AtomicU64::new(0);
 

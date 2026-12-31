@@ -168,10 +168,14 @@ fn spatial_stub(_: usize) -> Vec<u8> {
 }
 
 fn cut_stub(base: usize) -> Vec<u8> {
-    // cmp byte [HISTORY], 0. Raw: cmp rsp, 0, which is never equal.
+    // Preserve `cmp byte [HISTORY], 0` on retail b99f876b74d4a77f (`BNT-183`).
+    // Forcing `cmp rsp, 0` (always NE) cuts the title's reflection history every frame,
+    // which completely eliminates glossy RT reflections (e.g. Set 4a pink lobby floor,
+    // curved ceiling dome, and brass slats) while `spatial_store=0` + `upscale_store=0`
+    // + `FULL_GRID` + DLSS-RR already eliminate Set 5a's dark morphing elevator blotches.
     Code::default().then(&[PUSH_RCX]).by_mode(
         Code::default().at(base + HISTORY).then(&[0x80, 0x39, 0x00, POP_RCX, RET]),
-        Code::default().then(&[0x48, 0x83, 0xfc, 0x00, POP_RCX, RET]),
+        Code::default().at(base + HISTORY).then(&[0x80, 0x39, 0x00, POP_RCX, RET]),
     )
 }
 
@@ -500,7 +504,7 @@ mod tests {
         title.apply(9);
         assert_eq!(samples(title.base).load(Relaxed), 0, "no spatial filter");
         let (rcx, set) = title.run("cut_each_frame", (1, 1), 0.0, 0);
-        assert!(rcx == RCX && !set[1], "the history is cut");
+        assert!(rcx == RCX && set[1], "history check is preserved so glossy RT reflections survive (BNT-183)");
         let (rcx, set) = title.run("no_screen_space", (1, 1), 0.9, 0);
         assert!(rcx == RCX && !set[2], "nothing comes from the screen");
         assert!(!is_stock());

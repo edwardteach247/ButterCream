@@ -79,11 +79,19 @@ pub(super) fn slim() -> Slim {
                  left out while no replacement in use reads them (positions)"
             );
         }
-        if !slim.compact {
+        if !compact_active_for(slim.compact, rehydrate_compact_enabled()) {
             crate::rrraw::state::note_own_compaction_off();
         }
         slim
     })
+}
+
+/// True when either `LARP_RT_REHYDRATE_SLIM=compact` or two-pool
+/// `LARP_RT_REHYDRATE_COMPACT` is active (prevents `rt/slim.rs` from poisoning
+/// `rrraw` on `> 10 GiB` GPUs where `LARP_RT_REHYDRATE_SLIM` defaults off).
+#[inline]
+const fn compact_active_for(slim_compact: bool, rehydrate_compact: bool) -> bool {
+    slim_compact || rehydrate_compact
 }
 
 fn parse_bool_opt(raw: Option<&str>) -> Option<bool> {
@@ -199,7 +207,7 @@ pub(super) fn rehydrate_compact_enabled() -> bool {
 /// Whether static rehydrated BLAS compaction is enabled (either via two-pool
 /// `LARP_RT_REHYDRATE_COMPACT` default-ON or `LARP_RT_REHYDRATE_SLIM=compact`).
 pub(super) fn compact_active() -> bool {
-    slim().compact || rehydrate_compact_enabled()
+    compact_active_for(slim().compact, rehydrate_compact_enabled())
 }
 
 /// Dedicated VRAM ceiling below which eligible leased non-updatable title BLAS spills
@@ -1492,5 +1500,13 @@ mod tests {
         );
         assert_eq!(lq.iter().map(|w| (w.name, w.at)).collect::<Vec<_>>(), vec![(6, 10), (4, 30), (10, 50)]);
         assert_eq!(rq.iter().map(|w| (w.name, w.at)).collect::<Vec<_>>(), vec![(5, 15), (3, 40), (20, 60)]);
+    }
+
+    #[test]
+    fn compact_active_for_matches_both_compaction_paths() {
+        assert!(!compact_active_for(false, false));
+        assert!(compact_active_for(true, false));
+        assert!(compact_active_for(false, true));
+        assert!(compact_active_for(true, true));
     }
 }

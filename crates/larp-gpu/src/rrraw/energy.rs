@@ -847,6 +847,29 @@ impl<'a> WriteView<'a> {
         })
     }
 
+    /// Accepts either `R16G16B16A16_FLOAT` or compact `R11G11B10_FLOAT` allocated by
+    /// `rrdecode` (`LARP_RR_DECODE_R11G11B10`, default ON) for `albedo`/`specular` guides.
+    pub(super) fn guide_texture(
+        resource: &'a ID3D12Resource,
+        extent: [u32; 2],
+    ) -> Result<Self, &'static str> {
+        let desc = texture_desc(resource, extent)?;
+        if !matches!(
+            desc.Format,
+            DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R11G11B10_FLOAT
+        ) {
+            return Err("raw reflection texture format is invalid");
+        }
+        if !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+            return Err("raw reflection texture does not support UAV access");
+        }
+        Ok(Self {
+            resource: Some(resource),
+            format: desc.Format,
+            elements: None,
+        })
+    }
+
     pub(super) fn buffer(resource: &'a ID3D12Resource, first: u64, count: u32) -> Self {
         Self {
             resource: Some(resource),

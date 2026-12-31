@@ -381,7 +381,7 @@ impl crate::rr::Backend {}
 /// Shim for `rr::own_choice` exposed cleanly inside `compat`.
 #[inline]
 pub(crate) fn rr_own_choice() -> bool {
-    crate::rr::own_choice()
+    crate::rr::own_choice() || crate::dlss::asked_dlss_rr()
 }
 
 /// Safe `buffer_copy` helper over `descriptor::host::buffer_range` returning `(shadow, addr, size)`.

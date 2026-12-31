@@ -315,6 +315,7 @@ fn r11g11b10_uav_supported(device: &ID3D12Device) -> bool {
     ok.is_ok()
         && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
         && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
+        && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0 != 0
 }
 
 fn albedo_specular_format(enabled: bool, supported: bool) -> DXGI_FORMAT {

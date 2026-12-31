@@ -104,7 +104,7 @@ fn bindings<'a>(
     let [distance, owners] = ray_views(inputs.distance, inputs.owners, render, inputs.grid)?;
     let depth = depth_view(inputs.scene_depth, render)?;
     let guides = targets.views(render)?;
-    let albedo = WriteView::texture(inputs.diffuse_albedo, render, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
+    let albedo = WriteView::guide_texture(inputs.diffuse_albedo, render)?;
     let reads = [
         ReadView::texture(inputs.layer, DXGI_FORMAT_R32G32_UINT),
         depth,

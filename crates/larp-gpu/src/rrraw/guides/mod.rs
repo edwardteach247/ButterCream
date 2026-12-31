@@ -25,7 +25,7 @@ pub(crate) struct Targets<'a> {
 impl<'a> Targets<'a> {
     fn views(self, render: [u32; 2]) -> Result<[WriteView<'a>; 3], &'static str> {
         Ok([
-            WriteView::texture(self.specular, render, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
+            WriteView::guide_texture(self.specular, render)?,
             WriteView::texture(self.normals, render, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
             WriteView::texture(self.hit, render, DXGI_FORMAT_R16_FLOAT)?,
         ])

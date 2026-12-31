@@ -5282,7 +5282,7 @@ fn sync_reflection_upscale(force: bool) {
     if base == 0 {
         return;
     }
-    let full = larp_hle::settings::full_reflections();
+    let full = larp_hle::settings::full_reflections() || larp_hle::rrraw::running();
     // SAFETY: verified retail 1.0.2.1 `.data` RVAs stored after bounds check in `reflection_tiles`.
     let (tier, cur) = unsafe {
         (
@@ -5298,7 +5298,8 @@ fn sync_reflection_upscale(force: bool) {
     // Re-read under lock so stale thread views cannot overwrite newer tiers.
     unsafe {
         let tier2 = ((base + REFL_GI_TIER_RVA) as *const i32).read_volatile();
-        let want2 = desired_reflection_upscale(tier2, full);
+        let full2 = larp_hle::settings::full_reflections() || larp_hle::rrraw::running();
+        let want2 = desired_reflection_upscale(tier2, full2);
         ((base + REFL_SR_UPSCALE_RVA) as *mut u8).write_volatile(want2);
     }
 }

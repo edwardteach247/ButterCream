@@ -670,7 +670,7 @@ impl Installed {
             let q3_upscale_ok = same(
                 "SR upscale mode",
                 t.sr_upscale_mode,
-                if crate::settings::full_reflections() {
+                if crate::settings::full_reflections() || larp_gpu::rrraw::running() {
                     matches!(upscale_now, 0 | 1)
                 } else {
                     upscale_now == STOCK_SR_UPSCALE_MODE

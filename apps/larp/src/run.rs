@@ -934,7 +934,7 @@ pub fn run(
     let menu_raw_refl = larp_hle::settings::raw_reflections();
     let env_raw_refl = std::env::var("LARP_RR_RAW").ok();
     let rr_at_start = larp_hle::dlss::live()
-        && larp_hle::rr::asked()
+        && larp_hle::dlss::asked_dlss_rr()
         && larp_hle::rr::active_backend().is_none();
     if !larp_hle::settings::raw_reflections_active(
         larp_hle::dlss::live(),
