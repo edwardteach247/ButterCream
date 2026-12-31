@@ -49794,23 +49794,32 @@ impl Host {
             let mut has_direct = false;
             let mut has_direct_compute_only = false;
             let mut has_rt_job_back = false;
+            let mut has_any_rt_boundary = false;
+            let mut has_eligible_partial_compute = false;
             for r in runs {
-                if r.is_compute_list() {
+                let is_compute = r.is_compute_list();
+                let rt_boundary = r.has_rt_boundary.load(Ordering::Relaxed);
+                let queue_job = r.has_queue_job.load(Ordering::Relaxed);
+                let has_backs = r.has_any_backs();
+                if rt_boundary {
+                    has_any_rt_boundary = true;
+                }
+                if is_compute {
                     has_compute_list = true;
+                    if !rt_boundary && !queue_job && !has_backs && !r.ends_at_write() {
+                        let rep = r.repeat();
+                        if !(rep.again && rep.syncs) {
+                            has_eligible_partial_compute = true;
+                        }
+                    }
                 } else {
                     has_direct = true;
                     if !has_direct_compute_only && r.is_pure_compute_work() {
                         has_direct_compute_only = true;
                     }
                 }
-                if r.has_rt_boundary.load(Ordering::Relaxed)
-                    || r.has_queue_job.load(Ordering::Relaxed)
-                    || r.has_any_backs()
-                {
+                if rt_boundary || queue_job || has_backs {
                     has_rt_job_back = true;
-                }
-                if has_compute_list && has_direct {
-                    break;
                 }
             }
             if let Some(reason) = crate::barriers::graph::classify_graphics_early_fallback(
@@ -49821,6 +49830,23 @@ impl Host {
                 has_rt_job_back,
             ) {
                 crate::barriers::graph::record_async_fallback(reason);
+                return crate::barriers::graph::AsyncSubmitDecision::default();
+            }
+            // Mixed `GRAPHICS` submissions (`has_direct && has_compute_list`) can never
+            // satisfy `route_submission_to_compute`, and `Host::submit` discards
+            // `decision.partial_windows` whenever any run has `has_rt_boundary` or zero
+            // runs pass `sanitize_partial_window_ranges` (eliminating 4-5 ms/f dead
+            // `async_plan_ms` on gameplay submits — `BNT-173`).
+            if has_direct && has_any_rt_boundary {
+                crate::barriers::graph::record_async_fallback(
+                    crate::barriers::graph::AsyncFallbackReason::RtOrJob,
+                );
+                return crate::barriers::graph::AsyncSubmitDecision::default();
+            }
+            if has_direct && !has_eligible_partial_compute {
+                crate::barriers::graph::record_async_fallback(
+                    crate::barriers::graph::AsyncFallbackReason::DirectListType,
+                );
                 return crate::barriers::graph::AsyncSubmitDecision::default();
             }
         }
