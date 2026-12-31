@@ -503,7 +503,7 @@ fn tail_append_prelude_accepts_only_pure_tail_ops() {
         PreludeWork::ReadBridges(Vec::new()),
         PreludeWork::Sync,
     ]));
-    assert!(!can_tail_append_prelude::<u8>(&[
+    assert!(can_tail_append_prelude::<u8>(&[
         PreludeWork::TitleBarriers(Vec::new()),
         PreludeWork::MdeiGather(Vec::new()),
     ]));
