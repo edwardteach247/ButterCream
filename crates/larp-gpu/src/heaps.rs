@@ -1631,6 +1631,35 @@ fn card_transient_has_headroom(hs: u64) -> bool {
         .is_some_and(|f| card_transient_has_headroom_for(f.used, hs, f.budget))
 }
 
+/// Live hard-budget headroom check (`used + hs + 64 MiB <= budget`) for card pools
+/// that retain 1 tiny spare on `< 10 GiB` GPUs (`CardTransient`, and `CardTilesFixed`
+/// when `!ultra_low_vram`, keeping `3–4 GB` Maxwell/GTX 1650 strictly at `0`).
+#[inline]
+fn card_pool_has_headroom(kind: usize, hs: u64) -> bool {
+    match kind {
+        x if x == Kind::CardTransient as usize => card_transient_has_headroom(hs),
+        x if x == Kind::CardTilesFixed as usize => {
+            !heap_tier().ultra_low_vram && card_transient_has_headroom(hs)
+        }
+        _ => false,
+    }
+}
+
+/// Effective spare cap honoring the single live-headroom `CardTilesFixed` spare
+/// on non-`ultra_low_vram` tight/`low_vram()` GPUs (`BNT-180`).
+#[inline]
+const fn effective_card_spare_cap(
+    kind: usize,
+    card_pressure: bool,
+    tight_vram: bool,
+    headroom_ok: bool,
+) -> usize {
+    if kind == Kind::CardTilesFixed as usize && !card_pressure && tight_vram && headroom_ok {
+        return 1;
+    }
+    spare_cap_for(kind, card_pressure, tight_vram)
+}
+
 /// Non-OOM over-budget grace window (`2_000 ms`, strictly under `IDLE_MS = 2_500`):
 /// retains already-allocated recycle caps across brief DXGI `used > budget`
 /// excursions on focused, non-critical hosts so `8 GB` DXR `4K` avoids repeated
@@ -1816,13 +1845,17 @@ const fn trim_empty_over_budget_keep_for(
     spare_cap_with_cooldown(kind, burst_keep, creation_ready)
 }
 
-/// Allows `larp-heap-warm` to prewarm the single `CardTransient` spare while
-/// `used + hs + 64 MiB <= budget`, instead of blocking it unconditionally on
-/// `cardmem::may_grow(hs)` (`used <= 90% budget`), which is `false` on 100% of
-/// `8 GB` `4K` looks. All other card pools stay strictly gated by `may_grow`.
+/// Allows `larp-heap-warm` to prewarm the single `CardTransient` (or non-ultra-low
+/// `CardTilesFixed`, `BNT-180`) spare while `used + hs + 64 MiB <= budget`, instead
+/// of blocking it unconditionally on `cardmem::may_grow(hs)` (`used <= 90% budget`),
+/// which is `false` on 100% of `8 GB` `4K` looks. All other card pools stay strictly
+/// gated by `may_grow`. Callers pass `headroom_ok = false` for `CardTilesFixed` on
+/// `ultra_low_vram` (`<= 4.5 GiB`) GPUs.
 #[inline]
 const fn may_prewarm_card_for(kind: usize, may_grow: bool, transient_headroom: bool) -> bool {
-    may_grow || (kind == Kind::CardTransient as usize && transient_headroom)
+    may_grow
+        || ((kind == Kind::CardTransient as usize || kind == Kind::CardTilesFixed as usize)
+            && transient_headroom)
 }
 
 #[inline]
@@ -1858,10 +1891,11 @@ const fn card_pressure_for(
     if !is_card_idx(kind) || !(urgent_trim || low_vram || over_target || settling || used_ge_92) {
         return false;
     }
-    if kind == Kind::CardTransient as usize {
+    if kind == Kind::CardTransient as usize || kind == Kind::CardTilesFixed as usize {
         // `cardmem::low_vram()` is a static `< 10 GiB` tier flag, so gate the single
-        // `CardTransient` spare on live headroom (`>= 64 MiB` below DXGI budget),
-        // `urgent_trim`, and `settling` rather than disabling it permanently on 8 GB GPUs.
+        // `CardTransient` / `CardTilesFixed` (non-`ultra_low_vram`, `BNT-180`) spare on
+        // live headroom (`>= 64 MiB` below DXGI budget), `urgent_trim`, and `settling`
+        // rather than disabling it permanently on 8 GB GPUs.
         urgent_trim || settling || !transient_headroom
     } else {
         true
@@ -2035,8 +2069,7 @@ fn start_warmer() {
                         Some(g)
                     };
                     loop {
-                        let transient_headroom =
-                            kind == Kind::CardTransient && card_transient_has_headroom(hs);
+                        let transient_headroom = card_pool_has_headroom(idx, hs);
                         let card_pressure = card_pressure_for(
                             idx,
                             false,
@@ -2049,7 +2082,7 @@ fn start_warmer() {
                         let tight = tight_card_vram(idx);
                         let target_spares = effective_pc_spare_cap(
                             idx,
-                            spare_cap_for(idx, card_pressure, tight),
+                            effective_card_spare_cap(idx, card_pressure, tight, transient_headroom),
                             if kind.is_card() { 1 } else { pc_spare_limit() },
                             crate::cardmem::over_target(),
                         );
@@ -2057,12 +2090,15 @@ fn start_warmer() {
                             break;
                         }
                         // Never overshoot the card's VRAM budget by speculatively prewarming Card heaps;
-                        // `CardTransient` uses its 64 MiB hard-budget headroom guard instead of `target`.
+                        // `CardTransient` / non-ultra-low `CardTilesFixed` use their 64 MiB hard-budget headroom guard.
                         let may_grow = !kind.is_card() || crate::cardmem::may_grow(hs);
                         if kind.is_card() && !may_prewarm_card_for(idx, may_grow, transient_headroom) {
                             break;
                         }
-                        if kind == Kind::CardTransient && !may_grow && transient_headroom {
+                        if matches!(kind, Kind::CardTransient | Kind::CardTilesFixed)
+                            && !may_grow
+                            && transient_headroom
+                        {
                             PREWARM_HEADROOM_ALLOWED.fetch_add(1, Ordering::Relaxed);
                         }
                         // Re-check under the per-kind pool lock before allocating.
@@ -2219,6 +2255,9 @@ pub(crate) fn prewarm_boot() {
     request_warm(Kind::CardGeometry);
     request_warm(Kind::Card);
     request_warm(Kind::CardTransient);
+    if !heap_tier().ultra_low_vram {
+        request_warm(Kind::CardTilesFixed);
+    }
 }
 
 fn request_warm(kind: Kind) {
@@ -2227,7 +2266,7 @@ fn request_warm(kind: Kind) {
     }
     if kind.is_card() {
         let hs = heap_size(kind);
-        let transient_headroom = kind == Kind::CardTransient && card_transient_has_headroom(hs);
+        let transient_headroom = card_pool_has_headroom(kind as usize, hs);
         let blocked = card_pressure_for(
             kind as usize,
             false,
@@ -2296,7 +2335,12 @@ fn try_take_locked(kind: Kind, len: u64, begin_grow: bool) -> TakeAttempt {
         if was_empty && len > 0 {
             pool.empty_count = pool.empty_count.saturating_sub(1);
         }
-        let target_spares = spare_cap_for(kind as usize, false, tight_card_vram(kind as usize));
+        let target_spares = effective_card_spare_cap(
+            kind as usize,
+            false,
+            tight_card_vram(kind as usize),
+            card_pool_has_headroom(kind as usize, hs),
+        );
         let should_warm = pool_needs_warm(&pool, kind, hs, target_spares);
         return TakeAttempt::Existing(heap, i, at, should_warm, was_demoted);
     }
@@ -2579,6 +2623,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         let settling = crate::cardmem::settling();
         let focused = HEAPS_FOCUSED.load(Ordering::Relaxed);
         let (below_budget, recycle_budget_ok) = recycle_budget_allows_now(now_ms, false, focused);
+        let headroom_ok = card_pool_has_headroom(kind, hs);
         let card_pressure = card_pressure_for(
             kind,
             false,
@@ -2586,7 +2631,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             card_over_target,
             settling,
             crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 92),
-            kind == Kind::CardTransient as usize && card_transient_has_headroom(hs),
+            headroom_ok,
         );
         let (raw_pc_limit, upload_recycle_limit, geom_keep) = if is_card_idx(kind) {
             let gk = if kind == Kind::CardGeometry as usize && hs <= FIXED_TILE_HEAP && focused {
@@ -2618,7 +2663,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             && (raw_pc_limit == 0 || (card_over_target && matches!(kind, 2 | 3)));
         let tight = tight_card_vram(kind);
         let calm = !card_pressure && !tight && calm_card_vram(kind);
-        let raw_base = spare_cap_for(kind, card_pressure, tight);
+        let raw_base = effective_card_spare_cap(kind, card_pressure, tight, headroom_ok);
         let clamped_base = if kind == Kind::Upload as usize && raw_pc_limit == 0 {
             raw_base.min(1)
         } else {
@@ -2718,6 +2763,7 @@ pub(crate) fn trim_idle(now: u64) {
     for kind in 0..KINDS {
         let hs = heap_size_idx(kind);
         let kind_pc_limit = effective_pc_limit_for_kind(kind, pc_limit, upload_recycle_limit);
+        let headroom_ok = card_pool_has_headroom(kind, hs);
         let card_pressure = card_pressure_for(
             kind,
             urgent_trim,
@@ -2725,7 +2771,7 @@ pub(crate) fn trim_idle(now: u64) {
             card_over_target,
             settling,
             crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 92),
-            kind == Kind::CardTransient as usize && card_transient_has_headroom(hs),
+            headroom_ok,
         );
         let pc_pressure = !is_card_idx(kind) && (pc_limit == 0 || (card_over_target && matches!(kind, 2 | 3)));
         let tight = tight_card_vram(kind);
@@ -2751,7 +2797,12 @@ pub(crate) fn trim_idle(now: u64) {
         } else {
             IdleClass::Standard
         };
-        let raw_idle_cap = trim_idle_cap_for(kind, card_pressure, tight, calm, upload_calm);
+        let raw_idle_cap =
+            if kind == Kind::CardTilesFixed as usize && !card_pressure && tight && headroom_ok {
+                1
+            } else {
+                trim_idle_cap_for(kind, card_pressure, tight, calm, upload_calm)
+            };
         let clamped_idle_cap = if kind == Kind::Upload as usize && pc_limit == 0 {
             raw_idle_cap.min(1)
         } else {
@@ -2914,6 +2965,7 @@ pub(crate) fn note_focus_and_pressure_tick(now_ms: u64, focused: bool, pressure_
         let hs = heap_size_idx(kind);
         let is_card = is_card_idx(kind);
         let kind_pc_limit = effective_pc_limit_for_kind(kind, pc_limit, upload_recycle_limit);
+        let headroom_ok = card_pool_has_headroom(kind, hs);
         let card_pressure = card_pressure_for(
             kind,
             false,
@@ -2921,13 +2973,13 @@ pub(crate) fn note_focus_and_pressure_tick(now_ms: u64, focused: bool, pressure_
             card_over_target,
             card_settling,
             pressure_75,
-            kind == Kind::CardTransient as usize && card_transient_has_headroom(hs),
+            headroom_ok,
         );
         let tight = tight_card_vram(kind);
         let base_cap = if !focused {
             0
         } else {
-            let raw_base = spare_cap_for(kind, card_pressure, tight);
+            let raw_base = effective_card_spare_cap(kind, card_pressure, tight, headroom_ok);
             let clamped_base = if kind == Kind::Upload as usize && pc_limit == 0 {
                 raw_base.min(1)
             } else {
@@ -4354,12 +4406,23 @@ mod tests {
         assert_eq!(burst_recycle_cap_for(Kind::Card as usize, 16 * mib, false, true, true, true), 0);
         assert_eq!(burst_recycle_cap_for(Kind::CardGeometry as usize, 8 * mib, false, true, true, true), 0);
 
-        // `may_prewarm_card_for` lifts `may_grow` ONLY for `CardTransient` with 64 MiB headroom.
+        // `may_prewarm_card_for` lifts `may_grow` ONLY for `CardTransient` / non-ultra-low
+        // `CardTilesFixed` (`BNT-180`) with 64 MiB headroom.
         assert!(may_prewarm_card_for(Kind::Card as usize, true, false));
         assert!(!may_prewarm_card_for(Kind::Card as usize, false, true));
         assert!(!may_prewarm_card_for(Kind::CardPinned as usize, false, true));
         assert!(may_prewarm_card_for(Kind::CardTransient as usize, false, true));
         assert!(!may_prewarm_card_for(Kind::CardTransient as usize, false, false));
+        assert!(may_prewarm_card_for(Kind::CardTilesFixed as usize, false, true));
+        assert!(!may_prewarm_card_for(Kind::CardTilesFixed as usize, false, false));
+        assert!(!card_pressure_for(Kind::CardTilesFixed as usize, false, true, true, false, true, true));
+        assert!(card_pressure_for(Kind::CardTilesFixed as usize, false, true, true, false, true, false));
+        assert!(card_pressure_for(Kind::CardTilesFixed as usize, true, false, false, false, false, true));
+        assert!(card_pressure_for(Kind::CardTilesFixed as usize, false, false, false, true, false, true));
+        assert_eq!(effective_card_spare_cap(Kind::CardTilesFixed as usize, false, true, true), 1);
+        assert_eq!(effective_card_spare_cap(Kind::CardTilesFixed as usize, false, true, false), 0);
+        assert_eq!(effective_card_spare_cap(Kind::CardTilesFixed as usize, true, true, true), 0);
+        assert_eq!(effective_card_spare_cap(Kind::CardTilesFixed as usize, false, false, false), RAYS_SPARES);
 
         // Release & trim_idle retain up to `burst_cap` for `IDLE_MS` and shed excess immediately.
         assert!(!release_now_with_burst(Kind::CardPinned as usize, 1, 0, 2, true, false));
