@@ -682,7 +682,11 @@ impl Installed {
                 same("Ultra row probe spacing", t.q3_probe_spacing, self.get::<i32>(t.q3_probe_spacing) == STOCK_Q3_PROBE_SPACING),
                 same("Ultra row probe mult", t.q3_probe_mult, self.get::<i32>(t.q3_probe_mult) == STOCK_Q3_PROBE_MULT),
                 same("Ultra row probe scale", t.q3_probe_scale, self.get::<f32>(t.q3_probe_scale) == STOCK_Q3_PROBE_SCALE),
-                same("RTGI probe clamp", t.rtgi_probe_clamp, self.get::<i32>(t.rtgi_probe_clamp) == STOCK_RTGI_PROBE_CLAMP),
+                same(
+                    "RTGI probe clamp",
+                    t.rtgi_probe_clamp,
+                    matches!(self.get::<i32>(t.rtgi_probe_clamp), 8 | 16 | STOCK_RTGI_PROBE_CLAMP),
+                ),
             ]
             .iter()
             .all(|&b| b);
@@ -1377,15 +1381,25 @@ mod tests {
         assert_eq!(img.get::<i32>(0xD8), STOCK_RTGI_PROBE_CLAMP);
         assert_eq!(probe_clamp_resets(), 1);
         assert_eq!(img.get::<i32>(0x08), STOCK_Q3_PROBE_SPACING, "Stock mode leaves Q3 row untouched");
-        // Verify refused `q3_probes` never writes `rtgi_probe_clamp`.
+        // Verify refused `q3_probes` (unknown non-retail value) never writes `rtgi_probe_clamp`.
         reset_statics();
         let mut bad = Img::new(2);
-        bad.put(0xD8, 8i32);
+        bad.put(0xD8, 7i32);
         unsafe { hooked(bad.base(), &TABLE) };
         before_sr_reset();
         assert!(!installed().as_ref().unwrap().checked.unwrap().q3_probes);
-        assert_eq!(bad.get::<i32>(0xD8), 8i32);
+        assert_eq!(bad.get::<i32>(0xD8), 7i32);
         assert_eq!(probe_clamp_resets(), 0);
+        // Verify GI Ultra having already written 8 before the first reflection reset still passes
+        // verification and resets cleanly to 32 (BNT-160).
+        reset_statics();
+        let mut ultra_boot = Img::new(2);
+        ultra_boot.put(0xD8, 8i32);
+        unsafe { hooked(ultra_boot.base(), &TABLE) };
+        before_sr_reset();
+        assert!(installed().as_ref().unwrap().checked.unwrap().q3_probes);
+        assert_eq!(ultra_boot.get::<i32>(0xD8), STOCK_RTGI_PROBE_CLAMP);
+        assert_eq!(probe_clamp_resets(), 1);
         reset_statics();
     }
 }
