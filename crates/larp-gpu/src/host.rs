@@ -16521,6 +16521,10 @@ struct Flight {
     has_land_work: bool,
     /// Per-`SEND_*`-kind mask of resources this flight may observe (`COMPUTE`).
     send_reader_mask: u8,
+    /// `waited_atomic[queue]` snapshot when this flight was pushed (`BNT-178`),
+    /// distinguishing head-of-line flight waits from the monotonic queue-wide
+    /// `waited_hi` high-water mark printed in `Host::hang_summary`.
+    waited_other: u64,
     /// Wave D.2: immutable list count accounted into `Line::lists` when pushed so
     /// `relay_land` decrements `line.lists` in O(1) without rescanning `line.line`.
     lists_count: usize,
@@ -31379,6 +31383,7 @@ impl Host {
             }
         }
         let publish_guard = sent._publish;
+        let waited_other = self.waited_val(flight_q);
         QUEUE_RINGS[flight_q].push(Box::new(Flight {
             number: flight_num,
             queue: flight_q,
@@ -31397,6 +31402,7 @@ impl Host {
             effects,
             has_land_work,
             send_reader_mask: sent.send_reader_mask,
+            waited_other,
             lists_count,
         }));
         PUSHED_MAX.fetch_max(flight_num, Ordering::Release);
@@ -31755,6 +31761,7 @@ impl Host {
     /// advances `FINISHED` and buries resources only after it lands (`#6189`).
     fn track_graphics(&self, number: u64, fence: u64, layers: Vec<crate::cardzones::Layer>) {
         let sent_at = crate::cardzones::sent_at();
+        let waited_other = self.waited_val(crate::queues::GRAPHICS);
         QUEUE_RINGS[crate::queues::GRAPHICS].push(Box::new(Flight {
             number,
             queue: crate::queues::GRAPHICS,
@@ -31773,6 +31780,7 @@ impl Host {
             effects: false,
             has_land_work: false,
             send_reader_mask: SEND_MASK_ALL,
+            waited_other,
             lists_count: 1,
         }));
         PUSHED_MAX.fetch_max(number, Ordering::Release);
@@ -31855,6 +31863,7 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+        let waited_other = self.waited_val(crate::queues::GRAPHICS);
         QUEUE_RINGS[crate::queues::GRAPHICS].push(Box::new(Flight {
             number: this_submission,
             queue: crate::queues::GRAPHICS,
@@ -31873,6 +31882,7 @@ impl Host {
             effects: false,
             has_land_work: false,
             send_reader_mask: SEND_MASK_ALL,
+            waited_other,
             lists_count: 1,
         }));
         PUSHED_MAX.fetch_max(this_submission, Ordering::Release);
@@ -42086,23 +42096,27 @@ impl Host {
             let done = fmt_fence(&self.fences[q]);
             let w = waited.map_or_else(|| "busy".to_owned(), |arr| arr[q].to_string());
             let head = QUEUE_RINGS[q].with_flights_diag(|fs| {
-                (fs.len(), fs.first().map(|f| (f.number, f.fence)))
+                (fs.len(), fs.first().map(|f| (f.number, f.fence, f.waited_other)))
             });
             match head {
-                Some((len, Some((num, fv)))) => {
-                    let _ = write!(out, " {label}({done}/{sig}, wait={w}, ring={len}, head=#{num}@{fv})");
+                Some((len, Some((num, fv, hw)))) => {
+                    let _ = write!(
+                        out,
+                        " {label}({done}/{sig}, waited_hi={w}, ring={len}, head=#{num}@{fv}, head_wait={hw})"
+                    );
                 }
                 Some((len, None)) => {
-                    let _ = write!(out, " {label}({done}/{sig}, wait={w}, ring={len})");
+                    let _ = write!(out, " {label}({done}/{sig}, waited_hi={w}, ring={len})");
                 }
                 None => {
-                    let _ = write!(out, " {label}({done}/{sig}, wait={w}, ring=busy)");
+                    let _ = write!(out, " {label}({done}/{sig}, waited_hi={w}, ring=busy)");
                 }
             }
         }
+        let buildq_wait = crate::rt::buildq::shared_compute_waited_gfx();
         let _ = write!(
             out,
-            " copy({}/{}, q={}) stream({}/{}) tiles({}/{}) rt_tiles({}/{}) upload({}/{}); {}",
+            " buildq_wait={buildq_wait} copy({}/{}, q={}) stream({}/{}) tiles({}/{}) rt_tiles({}/{}) upload({}/{}); {}",
             fmt_fence(&self.copy_fence),
             self.copy_sent.load(Ordering::Acquire),
             self.copy_queued.load(Ordering::Acquire),

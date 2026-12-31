@@ -726,6 +726,19 @@ pub(crate) fn has_unwaited_on(queue_idx: usize) -> bool {
     })
 }
 
+/// Highest `GRAPHICS` fence value `rt::buildq` waited on when sharing
+/// `Host.queues[COMPUTE]` (`BNT-178`), or `0` when using a dedicated queue.
+#[inline]
+pub(crate) fn shared_compute_waited_gfx() -> u64 {
+    QUEUE.get().and_then(|q| q.as_ref()).map_or(0, |q| {
+        if q.shared_host_compute {
+            q.waited_src[crate::queues::GRAPHICS].load(Ordering::Acquire)
+        } else {
+            0
+        }
+    })
+}
+
 /// A title-queue reader of host acceleration structures (TLAS build, compacted-size build,
 /// or AS copy): cut the list before it with a wait on the RT build compute queue if work
 /// is already in flight, or mark the list to wait at submission time if another parallel
