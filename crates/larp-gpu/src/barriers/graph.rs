@@ -5929,8 +5929,16 @@ fn trim_partial_windows_cross_hazards(
     let min_run = min_independent_passes.max(1);
     let mut dropped_conflict = false;
     let mut any_demoted = false;
+    let mut demoted_idx = ConflictIndex::default();
     loop {
         let mut changed = false;
+        demoted_idx.clear();
+        for (di, &kept) in in_kept.iter().enumerate() {
+            if !kept {
+                demoted_idx.insert_accesses(dag.pass_accesses(di));
+            }
+        }
+        demoted_idx.finalize();
         if one_to_one {
             for pi in 0..n {
                 if !in_kept[pi] {
@@ -5941,13 +5949,7 @@ fn trim_partial_windows_cross_hazards(
                 let bad = !matches!(node.kind, PassKind::ComputePass | PassKind::RtBuildPass)
                     || node.has_discard
                     || accs.is_empty()
-                    || (0..n).any(|di| {
-                        !in_kept[di]
-                            && dag
-                                .pass_accesses(di)
-                                .iter()
-                                .any(|&da| accs.iter().any(|&ca| async_access_conflicts(ca, da)))
-                    });
+                    || demoted_idx.conflicts_with_accesses(accs);
                 if bad {
                     in_kept[pi] = false;
                     dropped_conflict = true;
@@ -5992,13 +5994,7 @@ fn trim_partial_windows_cross_hazards(
                     if !matches!(node.kind, PassKind::ComputePass | PassKind::RtBuildPass)
                         || node.has_discard
                         || accs.is_empty()
-                        || (0..n).any(|di| {
-                            !in_kept[di]
-                                && dag
-                                    .pass_accesses(di)
-                                    .iter()
-                                    .any(|&da| accs.iter().any(|&ca| async_access_conflicts(ca, da)))
-                        })
+                        || demoted_idx.conflicts_with_accesses(accs)
                     {
                         win_bad = true;
                         break;
@@ -6113,7 +6109,7 @@ pub(crate) fn plan_submission_async_overlap(
     let single_heavy_dyn: &dyn Fn(usize) -> bool = &single_heavy;
     let single_heavy_opt = (!pure_compute_submit && one_to_one).then_some(single_heavy_dyn);
 
-    let mut verified_schedule: Option<rg::CompiledSchedule> = None;
+    let mut rg_verified_windows = 0usize;
     let mut decision = plan_submission_async_overlap_inner(
         ctx,
         dag,
@@ -6121,7 +6117,7 @@ pub(crate) fn plan_submission_async_overlap(
         eff_min_run,
         true,
         |d, min_run| {
-            let (plan, _clustered, _rg_ver, _alias_saved, sched) =
+            let (plan, _clustered, rg_ver, _alias_saved, _sched, rg_ok) =
                 evaluate_async_compute_window_with_opts(
                     d,
                     #[cfg(test)]
@@ -6130,21 +6126,19 @@ pub(crate) fn plan_submission_async_overlap(
                     allow_cross_submit_overlap,
                     pure_compute_submit,
                     single_heavy_opt,
+                    false,
                 )?;
-            if let Some(s) = sched {
+            if rg_ok {
                 count(C_RG_PASS_GRAPH_PASSES, d.passes.len() as u64);
                 count(C_RG_SCHEDULES_EXECUTED, 1);
                 // NOTE: Do NOT increment `C_RG_BRIDGE_LISTS_EMITTED` or
                 // `C_RG_SYNC_SPLITS_EMITTED` here — `plan_submission_async_overlap`
                 // only routes queues and does NOT record bridge/split barriers!
-                verified_schedule = Some(s);
+                rg_verified_windows = rg_ver;
             }
             Some(plan)
         },
     );
-    let rg_verified_windows = verified_schedule
-        .as_ref()
-        .map_or(0, |s| s.metrics.async_windows);
     if decision.route_submission_to_compute && rg_verified_windows == 0 {
         // Fail closed if `FrameGraph::compile` did not independently verify an async window.
         decision.route_submission_to_compute = false;
@@ -6260,6 +6254,7 @@ pub(crate) struct PassClusterPlan {
     pub(crate) subchsw_saved: usize,
 }
 
+#[cfg(test)]
 fn passes_conflict(dag: &RenderGraphDag, a: usize, b: usize) -> bool {
     let na = dag.passes[a];
     let nb = dag.passes[b];
@@ -7407,6 +7402,804 @@ fn lower_aliasing_op_to_d3d12(
 /// production pass graphs (`FN2-GFX.2`), preserving `PodStreamPassSpec.dispatch_count`
 /// and `has_global_barrier` when `pod_specs` is supplied.
 #[derive(Default)]
+struct AliasGroupScratch {
+    parent: Vec<usize>,
+    rank: Vec<u8>,
+    size: Vec<u32>,
+    min_id: Vec<u32>,
+    /// `(space, start, end, ptr, idx)` for non-degenerate `Some((space, start, end))` entries.
+    known: Vec<(u64, u64, u64, usize, usize)>,
+    /// `(end, idx)` intervals sharing `best1.ptr` not yet united with an opposing `ptr`.
+    pending: Vec<(u64, usize)>,
+    none_writes: Vec<usize>,
+    none_reads: Vec<usize>,
+    some_writes: Vec<usize>,
+    degenerate: Vec<usize>,
+}
+
+impl AliasGroupScratch {
+    fn clear(&mut self) {
+        self.parent.clear();
+        self.rank.clear();
+        self.size.clear();
+        self.min_id.clear();
+        self.known.clear();
+        self.pending.clear();
+        self.none_writes.clear();
+        self.none_reads.clear();
+        self.some_writes.clear();
+        self.degenerate.clear();
+    }
+
+    fn trim_oversized(&mut self) {
+        if self.parent.capacity() > 2048 {
+            self.parent.shrink_to(512);
+        }
+        if self.rank.capacity() > 2048 {
+            self.rank.shrink_to(512);
+        }
+        if self.size.capacity() > 2048 {
+            self.size.shrink_to(512);
+        }
+        if self.min_id.capacity() > 2048 {
+            self.min_id.shrink_to(512);
+        }
+        if self.known.capacity() > 2048 {
+            self.known.shrink_to(512);
+        }
+        if self.pending.capacity() > 512 {
+            self.pending.shrink_to(128);
+        }
+        if self.none_writes.capacity() > 512 {
+            self.none_writes.shrink_to(128);
+        }
+        if self.none_reads.capacity() > 512 {
+            self.none_reads.shrink_to(128);
+        }
+        if self.some_writes.capacity() > 2048 {
+            self.some_writes.shrink_to(512);
+        }
+        if self.degenerate.capacity() > 128 {
+            self.degenerate.shrink_to(32);
+        }
+    }
+}
+
+#[inline]
+fn dsu_find(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        let p = parent[x];
+        parent[x] = parent[p];
+        x = p;
+    }
+    x
+}
+
+#[inline]
+fn dsu_union(parent: &mut [usize], rank: &mut [u8], a: usize, b: usize) {
+    let ra = dsu_find(parent, a);
+    let rb = dsu_find(parent, b);
+    if ra == rb {
+        return;
+    }
+    if rank[ra] < rank[rb] {
+        parent[ra] = rb;
+    } else if rank[ra] > rank[rb] {
+        parent[rb] = ra;
+    } else {
+        parent[rb] = ra;
+        rank[ra] = rank[ra].saturating_add(1);
+    }
+}
+
+/// Propagates overlapping `poolheap` spans into shared non-zero `alias_space` IDs
+/// via a per-heap sorted interval sweep + union-find (`O(R log R)`), failing closed
+/// on `None` write spans and never merging two `TITLE_VA_NS` entries.
+fn compute_alias_groups_into(
+    res_spans: &[(rg::ResourceId, usize, Span, bool)],
+    alias_group: &mut crate::host::FastMap<rg::ResourceId, u64>,
+    sc: &mut AliasGroupScratch,
+) {
+    let m = res_spans.len();
+    if m < 2 {
+        return;
+    }
+    sc.clear();
+    sc.parent.extend(0..m);
+    sc.rank.resize(m, 0);
+
+    for (idx, &(_, ptr, span, is_write)) in res_spans.iter().enumerate() {
+        match span {
+            Some((space, start, end)) => {
+                if is_write {
+                    sc.some_writes.push(idx);
+                }
+                if start < end {
+                    sc.known.push((space, start, end, ptr, idx));
+                } else {
+                    sc.degenerate.push(idx);
+                }
+            }
+            None => {
+                if is_write {
+                    sc.none_writes.push(idx);
+                } else {
+                    sc.none_reads.push(idx);
+                }
+            }
+        }
+    }
+
+    // 1. Per-space sorted interval sweep (`O(R log R)` amortized).
+    if sc.known.len() >= 2 {
+        sc.known.sort_unstable_by_key(|&(space, start, end, _, _)| (space, start, end));
+        let mut gs = 0usize;
+        while gs < sc.known.len() {
+            let space = sc.known[gs].0;
+            let mut ge = gs + 1;
+            while ge < sc.known.len() && sc.known[ge].0 == space {
+                ge += 1;
+            }
+            if ge - gs >= 2 {
+                let mut best1: Option<(u64, usize, usize)> = None; // (end, ptr, idx)
+                let mut best2: Option<(u64, usize, usize)> = None; // (end, ptr, idx), ptr != best1.ptr
+                sc.pending.clear();
+                for &(_, start, end, ptr, idx) in &sc.known[gs..ge] {
+                    if let Some((e1, p1, i1)) = best1
+                        && e1 > start
+                    {
+                        if p1 != ptr {
+                            dsu_union(&mut sc.parent, &mut sc.rank, idx, i1);
+                            for &(ep, ip) in &sc.pending {
+                                if ep > start {
+                                    dsu_union(&mut sc.parent, &mut sc.rank, idx, ip);
+                                }
+                            }
+                            sc.pending.clear();
+                            if end > e1 {
+                                best2 = best1;
+                                best1 = Some((end, ptr, idx));
+                            } else if best2.is_none_or(|(e2, _, _)| end > e2) {
+                                best2 = Some((end, ptr, idx));
+                            }
+                        } else if let Some((e2, _p2, i2)) = best2
+                            && e2 > start
+                        {
+                            dsu_union(&mut sc.parent, &mut sc.rank, idx, i2);
+                            if end > e1 {
+                                best1 = Some((end, ptr, idx));
+                            }
+                        } else {
+                            sc.pending.push((end, idx));
+                            if end > e1 {
+                                sc.pending.push((e1, i1));
+                                best1 = Some((end, ptr, idx));
+                            }
+                        }
+                    } else {
+                        sc.pending.clear();
+                        best1 = Some((end, ptr, idx));
+                        best2 = None;
+                    }
+                }
+            }
+            gs = ge;
+        }
+    }
+
+    // 2. Degenerate `Some((space, start, end))` with `start >= end` (never occurs in real data).
+    for &di in &sc.degenerate {
+        let (_, ptr_a, span_a, _) = res_spans[di];
+        for (j, &(_, ptr_b, span_b, _)) in res_spans.iter().enumerate() {
+            if j == di || ptr_a == ptr_b || (ptr_a == TITLE_VA_NS && ptr_b == TITLE_VA_NS) {
+                continue;
+            }
+            if span_b.is_some() && meet(span_a, span_b) {
+                dsu_union(&mut sc.parent, &mut sc.rank, di, j);
+            }
+        }
+    }
+
+    // 3. `None` write spans fail closed against every other distinct pointer (`O(R)`).
+    if !sc.none_writes.is_empty() {
+        let mut nw_a: Option<(usize, usize)> = None;
+        let mut nw_b: Option<(usize, usize)> = None;
+        let mut nw_va: Option<usize> = None;
+        for &wi in &sc.none_writes {
+            let ptr = res_spans[wi].1;
+            if ptr == TITLE_VA_NS {
+                nw_va.get_or_insert(wi);
+            } else if let Some((ia, pa)) = nw_a {
+                if ptr != pa && nw_b.is_none() {
+                    nw_b = Some((wi, ptr));
+                    dsu_union(&mut sc.parent, &mut sc.rank, ia, wi);
+                }
+            } else {
+                nw_a = Some((wi, ptr));
+            }
+        }
+        if let Some((ia, _)) = nw_a
+            && nw_b.is_some()
+        {
+            for j in 0..m {
+                dsu_union(&mut sc.parent, &mut sc.rank, ia, j);
+            }
+        } else {
+            if let Some((ia, pa)) = nw_a {
+                let mut any_other = false;
+                for (j, &(_, pj, _, _)) in res_spans.iter().enumerate() {
+                    if pj != pa {
+                        dsu_union(&mut sc.parent, &mut sc.rank, ia, j);
+                        any_other = true;
+                    }
+                }
+                if any_other {
+                    for &wi in &sc.none_writes {
+                        if res_spans[wi].1 == pa {
+                            dsu_union(&mut sc.parent, &mut sc.rank, ia, wi);
+                        }
+                    }
+                }
+            }
+            if let Some(iv) = nw_va {
+                let mut any_non_va = false;
+                for (j, &(_, pj, _, _)) in res_spans.iter().enumerate() {
+                    if pj != TITLE_VA_NS {
+                        dsu_union(&mut sc.parent, &mut sc.rank, iv, j);
+                        any_non_va = true;
+                    }
+                }
+                if any_non_va {
+                    for &wi in &sc.none_writes {
+                        if res_spans[wi].1 == TITLE_VA_NS {
+                            dsu_union(&mut sc.parent, &mut sc.rank, iv, wi);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. `None` read spans conflict with `Some` write spans of distinct pointers (`O(R)`).
+    if !sc.none_reads.is_empty() && !sc.some_writes.is_empty() {
+        let mut nr_a: Option<(usize, usize)> = None;
+        let mut nr_b: Option<(usize, usize)> = None;
+        let mut nr_va: Option<usize> = None;
+        for &ri in &sc.none_reads {
+            let ptr = res_spans[ri].1;
+            if ptr == TITLE_VA_NS {
+                nr_va.get_or_insert(ri);
+            } else if let Some((_, pa)) = nr_a {
+                if ptr != pa {
+                    nr_b.get_or_insert((ri, ptr));
+                }
+            } else {
+                nr_a = Some((ri, ptr));
+            }
+        }
+        let mut sw_a: Option<(usize, usize)> = None;
+        let mut sw_b: Option<(usize, usize)> = None;
+        let mut sw_va: Option<usize> = None;
+        for &wi in &sc.some_writes {
+            let ptr = res_spans[wi].1;
+            if ptr == TITLE_VA_NS {
+                sw_va.get_or_insert(wi);
+            } else if let Some((_, pa)) = sw_a {
+                if ptr != pa {
+                    sw_b.get_or_insert((wi, ptr));
+                }
+            } else {
+                sw_a = Some((wi, ptr));
+            }
+        }
+        for &ri in &sc.none_reads {
+            let pr = res_spans[ri].1;
+            if let Some((ia, pa)) = sw_a
+                && pa != pr
+            {
+                dsu_union(&mut sc.parent, &mut sc.rank, ri, ia);
+            }
+            if let Some((ib, pb)) = sw_b
+                && pb != pr
+            {
+                dsu_union(&mut sc.parent, &mut sc.rank, ri, ib);
+            }
+            if pr != TITLE_VA_NS
+                && let Some(iv) = sw_va
+            {
+                dsu_union(&mut sc.parent, &mut sc.rank, ri, iv);
+            }
+        }
+        for &wi in &sc.some_writes {
+            let pw = res_spans[wi].1;
+            if let Some((ia, pa)) = nr_a
+                && pa != pw
+            {
+                dsu_union(&mut sc.parent, &mut sc.rank, wi, ia);
+            }
+            if let Some((ib, pb)) = nr_b
+                && pb != pw
+            {
+                dsu_union(&mut sc.parent, &mut sc.rank, wi, ib);
+            }
+            if pw != TITLE_VA_NS
+                && let Some(iv) = nr_va
+            {
+                dsu_union(&mut sc.parent, &mut sc.rank, wi, iv);
+            }
+        }
+    }
+
+    // 5. Emit shared `alias_space` IDs only for components of size >= 2.
+    sc.size.resize(m, 0);
+    sc.min_id.resize(m, u32::MAX);
+    for i in 0..m {
+        let r = dsu_find(&mut sc.parent, i);
+        sc.size[r] = sc.size[r].saturating_add(1);
+        let id_u = res_spans[i].0.0;
+        if id_u < sc.min_id[r] {
+            sc.min_id[r] = id_u;
+        }
+    }
+    for (i, &(id, _, _, _)) in res_spans.iter().enumerate() {
+        let r = dsu_find(&mut sc.parent, i);
+        if sc.size[r] >= 2 {
+            alias_group.insert(id, u64::from(sc.min_id[r]) + 1);
+        }
+    }
+}
+
+#[derive(Default)]
+struct IntervalList {
+    /// `(start, end, res, prefix_max_end)`.
+    items: Vec<(u64, u64, usize, u64)>,
+    dirty: bool,
+}
+
+impl IntervalList {
+    #[inline]
+    fn clear(&mut self) {
+        self.items.clear();
+        self.dirty = false;
+    }
+
+    #[inline]
+    fn push(&mut self, start: u64, end: u64, res: usize) {
+        self.items.push((start, end, res, end));
+        self.dirty = true;
+    }
+
+    fn finalize(&mut self) {
+        if !self.dirty || self.items.len() <= 8 {
+            return;
+        }
+        self.items.sort_unstable_by_key(|x| x.0);
+        let mut max_end = 0u64;
+        for it in &mut self.items {
+            if it.1 > max_end {
+                max_end = it.1;
+            }
+            it.3 = max_end;
+        }
+        self.dirty = false;
+    }
+
+    #[inline]
+    fn overlaps(&self, a0: u64, a1: u64, skip_res: Option<usize>) -> bool {
+        if !self.dirty && self.items.len() > 8 {
+            let mut k = self.items.partition_point(|x| x.0 < a1);
+            while k > 0 && self.items[k - 1].3 > a0 {
+                k -= 1;
+                let (_, end, er, _) = self.items[k];
+                if end > a0 && skip_res.is_none_or(|r| r == 0 || er != r) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        for &(start, end, er, _) in &self.items {
+            if start < a1 && end > a0 && skip_res.is_none_or(|r| r == 0 || er != r) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+struct ResConflictBucket {
+    has_buf_write: bool,
+    has_nonzero_buf_write: bool,
+    write_all_buf: bool,
+    has_buf_read: bool,
+    has_nonzero_buf_read: bool,
+    read_all_buf: bool,
+    write_bufs: IntervalList,
+    read_bufs: IntervalList,
+    write_texs: Vec<[u32; 6]>,
+    read_texs: Vec<[u32; 6]>,
+}
+
+impl ResConflictBucket {
+    fn insert(&mut self, range: ResourceRange, is_write: bool) {
+        match range {
+            ResourceRange::BufferBytes { offset, size } => {
+                if is_write {
+                    self.has_buf_write = true;
+                    if size == 0 {
+                        return;
+                    }
+                    self.has_nonzero_buf_write = true;
+                    if size == u64::MAX {
+                        self.write_all_buf = true;
+                    } else {
+                        self.write_bufs.push(offset, offset.saturating_add(size), 0);
+                    }
+                } else {
+                    self.has_buf_read = true;
+                    if size == 0 {
+                        return;
+                    }
+                    self.has_nonzero_buf_read = true;
+                    if size == u64::MAX {
+                        self.read_all_buf = true;
+                    } else {
+                        self.read_bufs.push(offset, offset.saturating_add(size), 0);
+                    }
+                }
+            }
+            ResourceRange::TextureSub(sub) => {
+                let list = if is_write {
+                    &mut self.write_texs
+                } else {
+                    &mut self.read_texs
+                };
+                if !list.contains(&sub) {
+                    list.push(sub);
+                }
+            }
+        }
+    }
+
+    fn finalize(&mut self) {
+        self.write_bufs.finalize();
+        self.read_bufs.finalize();
+    }
+
+    #[inline]
+    fn overlaps(&self, range: ResourceRange, check_writes: bool) -> bool {
+        let (has_buf, has_nonzero, all_buf, bufs, texs) = if check_writes {
+            (
+                self.has_buf_write,
+                self.has_nonzero_buf_write,
+                self.write_all_buf,
+                &self.write_bufs,
+                &self.write_texs,
+            )
+        } else {
+            (
+                self.has_buf_read,
+                self.has_nonzero_buf_read,
+                self.read_all_buf,
+                &self.read_bufs,
+                &self.read_texs,
+            )
+        };
+        match range {
+            ResourceRange::BufferBytes { offset, size } => {
+                if !texs.is_empty() {
+                    return true;
+                }
+                if size == 0 {
+                    return false;
+                }
+                if size == u64::MAX {
+                    return has_nonzero;
+                }
+                if all_buf {
+                    return true;
+                }
+                bufs.overlaps(offset, offset.saturating_add(size), None)
+            }
+            ResourceRange::TextureSub(sub) => {
+                has_buf || texs.iter().any(|&other| sub_ranges_overlap(other, sub))
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct SpaceConflictBucket {
+    writes: IntervalList,
+    reads: IntervalList,
+    single_write_res: usize,
+    multi_write_res: bool,
+    single_read_res: usize,
+    multi_read_res: bool,
+}
+
+impl SpaceConflictBucket {
+    #[inline]
+    fn insert(&mut self, start: u64, end: u64, res: usize, is_write: bool) {
+        if is_write {
+            self.writes.push(start, end, res);
+            if res == 0 {
+                self.multi_write_res = true;
+            } else if self.single_write_res == 0 {
+                self.single_write_res = res;
+            } else if self.single_write_res != res {
+                self.multi_write_res = true;
+            }
+        } else {
+            self.reads.push(start, end, res);
+            if res == 0 {
+                self.multi_read_res = true;
+            } else if self.single_read_res == 0 {
+                self.single_read_res = res;
+            } else if self.single_read_res != res {
+                self.multi_read_res = true;
+            }
+        }
+    }
+
+    fn finalize(&mut self) {
+        self.writes.finalize();
+        self.reads.finalize();
+    }
+
+    #[inline]
+    fn overlaps(&self, start: u64, end: u64, res: usize, check_writes: bool) -> bool {
+        if check_writes {
+            if !self.multi_write_res && res != 0 && self.single_write_res == res {
+                return false;
+            }
+            self.writes.overlaps(start, end, Some(res))
+        } else {
+            if !self.multi_read_res && res != 0 && self.single_read_res == res {
+                return false;
+            }
+            self.reads.overlaps(start, end, Some(res))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AsyncConflictKind {
+    TitleVa,
+    Unspanned,
+    Real,
+}
+
+/// Resource- and span-indexed equivalent of pairwise `async_access_conflicts` checks
+/// replacing `O(P^2 * A^2)` scans in async classification, cross-hazard trimming,
+/// and pass clustering.
+#[derive(Default)]
+struct ConflictIndex {
+    has_unconditional_conflict: bool,
+    any: bool,
+    any_writes: bool,
+    non_va_any: bool,
+    non_va_writes: bool,
+    unspanned_non_va_writes: bool,
+    unspanned_non_va_reads: bool,
+    va_unspanned_writes: bool,
+    va_unspanned_reads: bool,
+    va_unbounded_writes: bool,
+    va_unbounded_reads: bool,
+    va_bounded_writes: IntervalList,
+    va_bounded_reads: IntervalList,
+    by_res: crate::host::FastMap<usize, ResConflictBucket>,
+    by_space: crate::host::FastMap<u64, SpaceConflictBucket>,
+    dirty: bool,
+}
+
+impl ConflictIndex {
+    fn clear(&mut self) {
+        self.has_unconditional_conflict = false;
+        self.any = false;
+        self.any_writes = false;
+        self.non_va_any = false;
+        self.non_va_writes = false;
+        self.unspanned_non_va_writes = false;
+        self.unspanned_non_va_reads = false;
+        self.va_unspanned_writes = false;
+        self.va_unspanned_reads = false;
+        self.va_unbounded_writes = false;
+        self.va_unbounded_reads = false;
+        self.va_bounded_writes.clear();
+        self.va_bounded_reads.clear();
+        self.by_res.clear();
+        self.by_space.clear();
+        self.dirty = false;
+    }
+
+    fn insert_access(&mut self, acc: PassAccess) {
+        let is_write = acc.kind != PassAccessKind::Read;
+        let dep = acc.dep;
+        self.any = true;
+        if is_write {
+            self.any_writes = true;
+        }
+        if dep.resource == TITLE_VA_NS {
+            if dep.span.is_none() {
+                if is_write {
+                    self.va_unspanned_writes = true;
+                } else {
+                    self.va_unspanned_reads = true;
+                }
+            }
+            if is_bounded_title_va_dep(dep)
+                && let ResourceRange::BufferBytes { offset, size } = dep.range
+            {
+                if is_write {
+                    self.va_bounded_writes.push(offset, offset + size, TITLE_VA_NS);
+                } else {
+                    self.va_bounded_reads.push(offset, offset + size, TITLE_VA_NS);
+                }
+            } else if is_write {
+                self.va_unbounded_writes = true;
+            } else {
+                self.va_unbounded_reads = true;
+            }
+            if let Some((space, s0, s1)) = dep.span {
+                self.by_space
+                    .entry(space)
+                    .or_default()
+                    .insert(s0, s1, TITLE_VA_NS, is_write);
+            }
+            self.dirty = true;
+            return;
+        }
+        self.non_va_any = true;
+        if is_write {
+            self.non_va_writes = true;
+        }
+        if let Some((space, s0, s1)) = dep.span {
+            if dep.resource != 0 {
+                self.by_res.entry(dep.resource).or_default().insert(dep.range, is_write);
+            }
+            self.by_space
+                .entry(space)
+                .or_default()
+                .insert(s0, s1, dep.resource, is_write);
+        } else if is_write {
+            self.unspanned_non_va_writes = true;
+        } else {
+            self.unspanned_non_va_reads = true;
+        }
+        self.dirty = true;
+    }
+
+    fn insert_accesses(&mut self, accs: &[PassAccess]) {
+        for &acc in accs {
+            self.insert_access(acc);
+        }
+    }
+
+    fn insert_pass_for_cluster(&mut self, dag: &RenderGraphDag, pass_idx: usize) {
+        let node = dag.passes[pass_idx];
+        let accs = dag.pass_accesses(pass_idx);
+        if node.has_discard || accs.is_empty() {
+            self.has_unconditional_conflict = true;
+            return;
+        }
+        self.insert_accesses(accs);
+    }
+
+    fn finalize(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.va_bounded_writes.finalize();
+        self.va_bounded_reads.finalize();
+        for bucket in self.by_res.values_mut() {
+            bucket.finalize();
+        }
+        for bucket in self.by_space.values_mut() {
+            bucket.finalize();
+        }
+        self.dirty = false;
+    }
+
+    fn conflict_kind_for_access(&self, acc: PassAccess) -> Option<AsyncConflictKind> {
+        let is_write = acc.kind != PassAccessKind::Read;
+        let dep = acc.dep;
+        if self.unspanned_non_va_writes || (is_write && self.unspanned_non_va_reads) {
+            return Some(AsyncConflictKind::Unspanned);
+        }
+        if dep.resource == TITLE_VA_NS {
+            if dep.span.is_none()
+                && if is_write { self.non_va_any } else { self.non_va_writes }
+            {
+                return Some(AsyncConflictKind::Unspanned);
+            }
+            if self.va_unbounded_writes || (is_write && self.va_unbounded_reads) {
+                return Some(AsyncConflictKind::TitleVa);
+            }
+            if is_bounded_title_va_dep(dep)
+                && let ResourceRange::BufferBytes { offset, size } = dep.range
+            {
+                let end = offset + size;
+                if self.va_bounded_writes.overlaps(offset, end, None)
+                    || (is_write && self.va_bounded_reads.overlaps(offset, end, None))
+                {
+                    return Some(AsyncConflictKind::TitleVa);
+                }
+            } else {
+                return Some(AsyncConflictKind::TitleVa);
+            }
+            if let Some((space, s0, s1)) = dep.span
+                && let Some(bucket) = self.by_space.get(&space)
+                && (bucket.overlaps(s0, s1, TITLE_VA_NS, true)
+                    || (is_write && bucket.overlaps(s0, s1, TITLE_VA_NS, false)))
+            {
+                return Some(AsyncConflictKind::Real);
+            }
+            return None;
+        }
+        if dep.span.is_none() {
+            return if (is_write && self.any) || (!is_write && self.any_writes) {
+                Some(AsyncConflictKind::Unspanned)
+            } else {
+                None
+            };
+        }
+        if self.va_unspanned_writes || (is_write && self.va_unspanned_reads) {
+            return Some(AsyncConflictKind::Unspanned);
+        }
+        if let Some((space, s0, s1)) = dep.span {
+            if dep.resource != 0
+                && let Some(bucket) = self.by_res.get(&dep.resource)
+                && (bucket.overlaps(dep.range, true)
+                    || (is_write && bucket.overlaps(dep.range, false)))
+            {
+                return Some(AsyncConflictKind::Real);
+            }
+            if let Some(bucket) = self.by_space.get(&space)
+                && (bucket.overlaps(s0, s1, dep.resource, true)
+                    || (is_write && bucket.overlaps(s0, s1, dep.resource, false)))
+            {
+                return Some(AsyncConflictKind::Real);
+            }
+        }
+        None
+    }
+
+    fn first_conflict_kind(&mut self, accs: &[PassAccess]) -> Option<AsyncConflictKind> {
+        if !self.any {
+            return None;
+        }
+        if self.dirty {
+            self.finalize();
+        }
+        for &acc in accs {
+            if let Some(kind) = self.conflict_kind_for_access(acc) {
+                return Some(kind);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn conflicts_with_accesses(&mut self, accs: &[PassAccess]) -> bool {
+        self.first_conflict_kind(accs).is_some()
+    }
+
+    #[inline]
+    fn conflicts_with_pass_for_cluster(&mut self, dag: &RenderGraphDag, pass_idx: usize) -> bool {
+        if self.has_unconditional_conflict {
+            return true;
+        }
+        let node = dag.passes[pass_idx];
+        let accs = dag.pass_accesses(pass_idx);
+        if node.has_discard || accs.is_empty() {
+            return true;
+        }
+        self.conflicts_with_accesses(accs)
+    }
+}
+
+#[derive(Default)]
 struct DagLowerScratch {
     fg: rg::FrameGraph,
     spare_passes: Vec<rg::PassNode>,
@@ -7414,6 +8207,7 @@ struct DagLowerScratch {
     res_spans: Vec<(rg::ResourceId, usize, Span, bool)>,
     first_is_write: crate::host::FastMap<rg::ResourceId, bool>,
     alias_group: crate::host::FastMap<rg::ResourceId, u64>,
+    alias_scratch: AliasGroupScratch,
     compile_scratch: rg::CompileScratch,
 }
 
@@ -7450,12 +8244,14 @@ fn lower_dag_to_frame_graph_into(
     if scratch.alias_group.capacity() > 2048 {
         scratch.alias_group = crate::host::FastMap::default();
     }
+    scratch.alias_scratch.trim_oversized();
     let fg = &mut scratch.fg;
     let spare_passes = &mut scratch.spare_passes;
     let res_ids = &mut scratch.res_ids;
     let res_spans = &mut scratch.res_spans;
     let first_is_write = &mut scratch.first_is_write;
     let alias_group = &mut scratch.alias_group;
+    let alias_scratch = &mut scratch.alias_scratch;
 
     for (pass_idx, node) in dag.passes.iter().enumerate() {
         let accs = dag.pass_accesses(pass_idx);
@@ -7631,31 +8427,7 @@ fn lower_dag_to_frame_graph_into(
 
     // Propagate overlapping `poolheap` spans into shared non-zero `alias_space` IDs
     // so `larp_rendergraph::cluster` / `async_compute` never miss physical aliasing.
-    for i in 0..res_spans.len() {
-        for j in (i + 1)..res_spans.len() {
-            let (id_a, ptr_a, span_a, write_a) = res_spans[i];
-            let (id_b, ptr_b, span_b, write_b) = res_spans[j];
-            if ptr_a == ptr_b {
-                continue;
-            }
-            let conflicts = if ptr_a == TITLE_VA_NS && ptr_b == TITLE_VA_NS {
-                false
-            } else if !write_a && !write_b && (span_a.is_none() || span_b.is_none()) {
-                false
-            } else {
-                meet(span_a, span_b)
-            };
-            if conflicts {
-                let g = alias_group
-                    .get(&id_a)
-                    .copied()
-                    .or_else(|| alias_group.get(&id_b).copied())
-                    .unwrap_or_else(|| u64::from(id_a.0.min(id_b.0)) + 1);
-                alias_group.insert(id_a, g);
-                alias_group.insert(id_b, g);
-            }
-        }
-    }
+    compute_alias_groups_into(res_spans, alias_group, alias_scratch);
     if !alias_group.is_empty() {
         for p in &mut fg.passes {
             for u in p.reads.iter_mut().chain(p.writes.iter_mut()) {
@@ -7686,30 +8458,64 @@ fn count_engine_switches(seq: impl Iterator<Item = ClusterEngine>) -> usize {
 /// not cross a RAW/WAW/WAR, alias, discard, or unknown-span dependency edge, cutting
 /// GPU subchannel switches (`subchsw`) (`V7-E2`).
 pub(crate) fn cluster_passes(dag: &RenderGraphDag) -> PassClusterPlan {
+    #[inline]
+    fn engine_slot(eng: ClusterEngine) -> Option<usize> {
+        match eng {
+            ClusterEngine::Graphics => Some(0),
+            ClusterEngine::Compute => Some(1),
+            ClusterEngine::Copy => Some(2),
+            ClusterEngine::Barrier => None,
+        }
+    }
     let n = dag.passes.len();
     let subchsw_before = count_engine_switches(dag.passes.iter().map(|p| pass_engine(p.kind)));
     let mut order: Vec<usize> = (0..n).collect();
     // Bounded local clustering: pull pass `j` forward to join the end of an earlier
     // matching-engine cluster if `j` is strictly dependency-free with every pass it skips.
-    for j in 1..n {
-        let eng_j = pass_engine(dag.passes[order[j]].kind);
-        if eng_j == ClusterEngine::Barrier {
+    // `since_last[slot]` indexes all passes strictly after `last_pos[slot]`, keeping
+    // clustering near-linear instead of `O(P^2 * A^2)`.
+    let mut since_last: [ConflictIndex; 3] = [
+        ConflictIndex::default(),
+        ConflictIndex::default(),
+        ConflictIndex::default(),
+    ];
+    let mut last_pos: [Option<usize>; 3] = [None; 3];
+    for j in 0..n {
+        let cur = order[j];
+        let eng_j = pass_engine(dag.passes[cur].kind);
+        let Some(slot) = engine_slot(eng_j) else {
+            for idx in &mut since_last {
+                idx.insert_pass_for_cluster(dag, cur);
+            }
             continue;
-        }
-        let mut insert_at = j;
-        for k in (0..j).rev() {
-            let eng_k = pass_engine(dag.passes[order[k]].kind);
-            if eng_k == eng_j {
-                insert_at = k + 1;
-                break;
+        };
+        if let Some(p) = last_pos[slot]
+            && p + 1 < j
+            && !since_last[slot].conflicts_with_pass_for_cluster(dag, cur)
+        {
+            let moved = order.remove(j);
+            order.insert(p + 1, moved);
+            last_pos[slot] = Some(p + 1);
+            for other in 0..3 {
+                if other == slot {
+                    continue;
+                }
+                if let Some(lp) = last_pos[other] {
+                    if lp > p {
+                        last_pos[other] = Some(lp + 1);
+                    } else {
+                        since_last[other].insert_pass_for_cluster(dag, cur);
+                    }
+                }
             }
-            if passes_conflict(dag, order[k], order[j]) {
-                break;
+        } else {
+            since_last[slot].clear();
+            last_pos[slot] = Some(j);
+            for other in 0..3 {
+                if other != slot && last_pos[other].is_some() {
+                    since_last[other].insert_pass_for_cluster(dag, cur);
+                }
             }
-        }
-        if insert_at < j {
-            let p = order.remove(j);
-            order.insert(insert_at, p);
         }
     }
     let mut clusters: Vec<PassCluster> = Vec::new();
@@ -7743,14 +8549,17 @@ fn evaluate_async_compute_window_with_specs(
     u64,
     Option<rg::CompiledSchedule>,
 )> {
-    evaluate_async_compute_window_with_opts(
-        dag,
-        pod_specs,
-        min_independent_passes,
-        false,
-        false,
-        None,
-    )
+    let (plan, clustered, rg_verified, alias_saved, sched, _rg_ok) =
+        evaluate_async_compute_window_with_opts(
+            dag,
+            pod_specs,
+            min_independent_passes,
+            false,
+            false,
+            None,
+            true,
+        )?;
+    Some((plan, clustered, rg_verified, alias_saved, sched))
 }
 
 fn evaluate_async_compute_window_with_opts(
@@ -7760,12 +8569,14 @@ fn evaluate_async_compute_window_with_opts(
     allow_cross_submit_overlap: bool,
     pure_compute_submit: bool,
     single_heavy_ok: Option<&dyn Fn(usize) -> bool>,
+    need_full_schedule: bool,
 ) -> Option<(
     AsyncOverlapPlan,
     PassClusterPlan,
     usize,
     u64,
     Option<rg::CompiledSchedule>,
+    bool,
 )> {
     if !on() || !rg_async_overlap_on() || dag.passes.is_empty() {
         return None;
@@ -7781,6 +8592,7 @@ fn evaluate_async_compute_window_with_opts(
     let mut rg_verified_windows = 0usize;
     let mut rg_alias_vram_saved_bytes = 0u64;
     let mut compiled_schedule: Option<rg::CompiledSchedule> = None;
+    let mut rg_verified_ok = false;
     let min_passes = if allow_cross_submit_overlap { 1 } else { 2 };
     let has_compute_pass = dag
         .passes
@@ -7790,7 +8602,10 @@ fn evaluate_async_compute_window_with_opts(
     let has_pod_specs = pod_specs.is_some();
     #[cfg(not(test))]
     let has_pod_specs = false;
-    if dag.passes.len() >= min_passes && (has_pod_specs || has_compute_pass) {
+    if dag.passes.len() >= min_passes
+        && (has_pod_specs || has_compute_pass)
+        && (need_full_schedule || !plan.windows.is_empty())
+    {
         let make_rg_cfg = |enable_clustering: bool| rg::ScheduleConfig {
             enable_sync_split: render_graph_split_on(),
             enable_clustering,
@@ -7816,31 +8631,54 @@ fn evaluate_async_compute_window_with_opts(
             let mut verified = 0usize;
             let mut vram_saved = 0u64;
             let mut sched_out = None;
-            if let Ok(sched) = scratch
-                .fg
-                .compile_with_scratch(&make_rg_cfg(true), &mut scratch.compile_scratch)
-            {
-                verified = sched.metrics.async_windows;
-                vram_saved = sched.metrics.alias_vram_saved_bytes;
-                sched_out = Some(sched);
-            }
-            if verified == 0
-                && !plan.windows.is_empty()
-                && let Ok(sched) = scratch
+            let mut verified_ok = false;
+            if need_full_schedule {
+                if let Ok(sched) = scratch
                     .fg
-                    .compile_with_scratch(&make_rg_cfg(false), &mut scratch.compile_scratch)
-            {
-                verified = sched.metrics.async_windows;
-                vram_saved = vram_saved.max(sched.metrics.alias_vram_saved_bytes);
-                sched_out = Some(sched);
+                    .compile_with_scratch(&make_rg_cfg(true), &mut scratch.compile_scratch)
+                {
+                    verified = sched.metrics.async_windows;
+                    vram_saved = sched.metrics.alias_vram_saved_bytes;
+                    sched_out = Some(sched);
+                    verified_ok = true;
+                }
+                if verified == 0
+                    && !plan.windows.is_empty()
+                    && let Ok(sched) = scratch
+                        .fg
+                        .compile_with_scratch(&make_rg_cfg(false), &mut scratch.compile_scratch)
+                {
+                    verified = sched.metrics.async_windows;
+                    vram_saved = vram_saved.max(sched.metrics.alias_vram_saved_bytes);
+                    sched_out = Some(sched);
+                    verified_ok = true;
+                }
+            } else {
+                if let Ok(w) = scratch.fg.verify_async_windows_with_scratch(
+                    &make_rg_cfg(true),
+                    &mut scratch.compile_scratch,
+                ) {
+                    verified = w;
+                    verified_ok = true;
+                }
+                if verified == 0
+                    && !plan.windows.is_empty()
+                    && let Ok(w) = scratch.fg.verify_async_windows_with_scratch(
+                        &make_rg_cfg(false),
+                        &mut scratch.compile_scratch,
+                    )
+                {
+                    verified = w;
+                    verified_ok = true;
+                }
             }
             scratch.fg.reset_for_reuse(&mut scratch.spare_passes);
-            (verified, vram_saved, sched_out)
+            (verified, vram_saved, sched_out, verified_ok)
         };
         thread_local! {
             static DAG_LOWER_SCRATCH: std::cell::RefCell<DagLowerScratch> = Default::default();
         }
-        let (v, s, sched_opt) = DAG_LOWER_SCRATCH.with(|cell| {
+        let (v, s, sched_opt, v_ok) = DAG_LOWER_SCRATCH.with(|cell| {
             if let Ok(mut scratch) = cell.try_borrow_mut() {
                 run_compile(&mut scratch)
             } else {
@@ -7851,6 +8689,7 @@ fn evaluate_async_compute_window_with_opts(
         rg_verified_windows = v;
         rg_alias_vram_saved_bytes = s;
         compiled_schedule = sched_opt;
+        rg_verified_ok = v_ok;
         if rg_verified_windows > 0 {
             count(C_RG_RG_VERIFIED_WINDOWS, rg_verified_windows as u64);
         }
@@ -7864,6 +8703,7 @@ fn evaluate_async_compute_window_with_opts(
         rg_verified_windows,
         rg_alias_vram_saved_bytes,
         compiled_schedule,
+        rg_verified_ok,
     ))
 }
 
@@ -7877,6 +8717,7 @@ fn evaluate_async_compute_window_with_opts(
 /// - Any other unknown backing span (`None`) where either side writes/discards fails closed.
 /// - Overlapping `(resource, subresource/byte_range, poolheap_span)` where either
 ///   side writes or discards (RAW / WAW / WAR) conflicts.
+#[cfg(test)]
 #[inline]
 fn async_access_conflicts(c_acc: PassAccess, g_acc: PassAccess) -> bool {
     if c_acc.kind == PassAccessKind::Read && g_acc.kind == PassAccessKind::Read {
@@ -7939,7 +8780,7 @@ fn classify_async_compute_batches_with_opts(
     // rather than every Direct pass in the entire submission (`BNT-039`).
     // Same-window RAW/WAR/WAW/alias hazards, unknown spans, `has_discard`, and
     // bindless-only (`accs.is_empty()`) mixed-submit compute passes still fail closed.
-    let mut direct_by_window: Vec<Vec<usize>> = Vec::new();
+    let mut win_has_compute: Vec<bool> = Vec::new();
     let mut pass_window = vec![0usize; n];
     let mut cur_win = 0usize;
     for (i, node) in dag.passes.iter().enumerate() {
@@ -7948,11 +8789,24 @@ fn classify_async_compute_batches_with_opts(
             cur_win += 1;
             continue;
         }
-        if !matches!(node.kind, PassKind::ComputePass | PassKind::RtBuildPass) {
-            if direct_by_window.len() <= cur_win {
-                direct_by_window.resize_with(cur_win + 1, Vec::new);
+        if matches!(node.kind, PassKind::ComputePass | PassKind::RtBuildPass) {
+            if win_has_compute.len() <= cur_win {
+                win_has_compute.resize(cur_win + 1, false);
             }
-            direct_by_window[cur_win].push(i);
+            win_has_compute[cur_win] = true;
+        }
+    }
+    let mut direct_idx_by_window: Vec<ConflictIndex> =
+        (0..win_has_compute.len()).map(|_| ConflictIndex::default()).collect();
+    for (i, node) in dag.passes.iter().enumerate() {
+        if node.kind == PassKind::BarrierPass
+            || matches!(node.kind, PassKind::ComputePass | PassKind::RtBuildPass)
+        {
+            continue;
+        }
+        let w = pass_window[i];
+        if win_has_compute.get(w).copied().unwrap_or(false) {
+            direct_idx_by_window[w].insert_accesses(dag.pass_accesses(i));
         }
     }
 
@@ -7982,26 +8836,17 @@ fn classify_async_compute_batches_with_opts(
                     && ca.dep.span.is_none()
                     && !is_bounded_title_va_dep(ca.dep)
             });
-        let window_direct: &[usize] = direct_by_window
-            .get(pass_window[i])
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
         if has_unknown_span {
             count(C_RG_ASYNC_CFB_UNKNOWN_SPAN, 1);
             verdicts[i] = AsyncPassVerdict::BlockedConflict;
-        } else if let Some((ca, da)) = window_direct.iter().find_map(|&di| {
-            dag.pass_accesses(di).iter().find_map(|&da| {
-                accs.iter()
-                    .find(|&&ca| async_access_conflicts(ca, da))
-                    .map(|&ca| (ca, da))
-            })
-        }) {
-            if ca.dep.resource == TITLE_VA_NS && da.dep.resource == TITLE_VA_NS {
-                count(C_RG_ASYNC_CFB_HAZ_TITLE_VA, 1);
-            } else if ca.dep.span.is_none() || da.dep.span.is_none() {
-                count(C_RG_ASYNC_CFB_HAZ_UNSPANNED, 1);
-            } else {
-                count(C_RG_ASYNC_CFB_HAZ_REAL, 1);
+        } else if let Some(kind) = direct_idx_by_window
+            .get_mut(pass_window[i])
+            .and_then(|idx| idx.first_conflict_kind(accs))
+        {
+            match kind {
+                AsyncConflictKind::TitleVa => count(C_RG_ASYNC_CFB_HAZ_TITLE_VA, 1),
+                AsyncConflictKind::Unspanned => count(C_RG_ASYNC_CFB_HAZ_UNSPANNED, 1),
+                AsyncConflictKind::Real => count(C_RG_ASYNC_CFB_HAZ_REAL, 1),
             }
             verdicts[i] = AsyncPassVerdict::BlockedConflict;
         } else {
@@ -12746,5 +13591,255 @@ mod tests {
             assert_eq!(rs.metrics, fs.metrics);
             fg.reset_for_reuse(&mut spare_passes);
         }
+    }
+
+    #[test]
+    fn alias_sweep_matches_brute_force_oracle() {
+        let cases: Vec<Vec<(u32, usize, Span, bool)>> = vec![
+            // 1. Overlapping, disjoint, and touching half-open intervals on two heaps.
+            vec![
+                (0, 0x100, Some((1, 0, 100)), true),
+                (1, 0x200, Some((1, 50, 150)), false),
+                (2, 0x300, Some((1, 150, 200)), true), // touches 1 at 150 -> NOT overlapping
+                (3, 0x400, Some((2, 0, 100)), true),   // different heap
+                (4, 0x500, Some((2, 10, 90)), false),
+            ],
+            // 2. Nested same-ptr intervals shadowed by outer interval before distinct ptr arrives.
+            vec![
+                (0, 0xAAA, Some((1, 0, 100)), true),
+                (1, 0xAAA, Some((1, 10, 90)), false),
+                (2, 0xBBB, Some((1, 20, 30)), false),
+                (3, 0xCCC, Some((1, 120, 150)), false),
+            ],
+            // 3. Same-ptr extended end while best2 is expired, then hit by opposing ptr.
+            vec![
+                (0, 0x10, Some((7, 0, 100)), false),
+                (1, 0x20, Some((7, 10, 20)), false),
+                (2, 0x10, Some((7, 30, 120)), false),
+                (3, 0x10, Some((7, 40, 80)), false),
+                (4, 0x30, Some((7, 50, 60)), false),
+                (5, 0x40, Some((7, 150, 160)), false),
+            ],
+            // 4. `None` write span fails closed against all other pointers (incl. TITLE_VA_NS).
+            vec![
+                (0, 0x100, None, true),
+                (1, 0x200, Some((1, 0, 64)), false),
+                (2, TITLE_VA_NS, None, false),
+                (3, 0x300, Some((2, 0, 64)), false),
+            ],
+            // 5. `None` read spans vs `Some` write spans (bipartite `{P, Q}` split).
+            vec![
+                (0, 0x111, None, false),
+                (1, 0x222, None, false),
+                (2, 0x111, Some((1, 0, 16)), true),
+                (3, 0x222, Some((2, 0, 16)), true),
+                (4, 0x333, Some((3, 0, 16)), false), // read-only Some span -> stays isolated
+            ],
+            // 6. TITLE_VA_NS pairs never conflict with each other, even with None write.
+            vec![
+                (0, TITLE_VA_NS, None, true),
+                (1, TITLE_VA_NS, None, false),
+                (2, TITLE_VA_NS, Some((9, 0, 64)), true),
+            ],
+            // 7. TITLE_VA_NS write vs non-VA read (conflicts) + degenerate span.
+            vec![
+                (0, TITLE_VA_NS, None, true),
+                (1, 0x555, Some((5, 0, 64)), false),
+                (2, 0x666, Some((5, 32, 32)), false), // degenerate start == end inside [0, 64)
+                (3, 0x777, Some((8, 0, 10)), false),
+            ],
+            // 8. Two distinct non-VA None writes collapse everything into one component.
+            vec![
+                (0, 0x1, None, true),
+                (1, 0x2, None, true),
+                (2, 0x3, Some((1, 0, 10)), false),
+                (3, TITLE_VA_NS, None, false),
+            ],
+            // 9. Mixed `None` read + `TITLE_VA_NS` None read + `TITLE_VA_NS` Some write.
+            vec![
+                (0, 0xA, None, false),
+                (1, TITLE_VA_NS, None, false),
+                (2, TITLE_VA_NS, Some((1, 0, 16)), true),
+                (3, 0xB, Some((2, 0, 16)), false),
+            ],
+        ];
+
+        let mut scratch = AliasGroupScratch::default();
+        for (ci, raw_case) in cases.iter().enumerate() {
+            let res_spans: Vec<(rg::ResourceId, usize, Span, bool)> = raw_case
+                .iter()
+                .map(|&(id, ptr, sp, w)| (rg::ResourceId(id), ptr, sp, w))
+                .collect();
+            let m = res_spans.len();
+            // Brute-force O(R^2) connected-components oracle.
+            let mut oracle_p: Vec<usize> = (0..m).collect();
+            let mut oracle_r: Vec<u8> = vec![0; m];
+            for i in 0..m {
+                for j in (i + 1)..m {
+                    let (_, ptr_a, span_a, write_a) = res_spans[i];
+                    let (_, ptr_b, span_b, write_b) = res_spans[j];
+                    if ptr_a == ptr_b {
+                        continue;
+                    }
+                    let conflicts = if ptr_a == TITLE_VA_NS && ptr_b == TITLE_VA_NS {
+                        false
+                    } else if !write_a && !write_b && (span_a.is_none() || span_b.is_none()) {
+                        false
+                    } else {
+                        meet(span_a, span_b)
+                    };
+                    if conflicts {
+                        dsu_union(&mut oracle_p, &mut oracle_r, i, j);
+                    }
+                }
+            }
+            let mut oracle_sz = vec![0u32; m];
+            let mut oracle_min = vec![u32::MAX; m];
+            for i in 0..m {
+                let r = dsu_find(&mut oracle_p, i);
+                oracle_sz[r] += 1;
+                oracle_min[r] = oracle_min[r].min(res_spans[i].0.0);
+            }
+            let mut expected = crate::host::FastMap::default();
+            for i in 0..m {
+                let r = dsu_find(&mut oracle_p, i);
+                if oracle_sz[r] >= 2 {
+                    expected.insert(res_spans[i].0, u64::from(oracle_min[r]) + 1);
+                }
+            }
+            let mut actual = crate::host::FastMap::default();
+            compute_alias_groups_into(&res_spans, &mut actual, &mut scratch);
+            assert_eq!(actual, expected, "alias sweep mismatch on case {ci}");
+        }
+    }
+
+    #[test]
+    fn conflict_index_and_cluster_match_brute_force_oracle() {
+        let mk_tex = |res: usize, sub: [u32; 6], span: Span, kind: PassAccessKind| PassAccess {
+            dep: ResourceDep::texture(res, sub, span),
+            kind,
+        };
+        let mk_buf = |res: usize, off: u64, sz: u64, span: Span, kind: PassAccessKind| PassAccess {
+            dep: ResourceDep::buffer(res, off, sz, span),
+            kind,
+        };
+        let corpus: Vec<PassAccess> = vec![
+            mk_tex(0x100, [0, 1, 0, 1, 0, 1], Some((1, 0, 64)), PassAccessKind::Read),
+            mk_tex(0x100, [0, 1, 0, 1, 0, 1], Some((1, 0, 64)), PassAccessKind::Write),
+            mk_tex(0x100, [1, 1, 0, 1, 0, 1], Some((1, 0, 64)), PassAccessKind::Write), // disjoint mip
+            mk_tex(0x200, WHOLE, Some((1, 32, 96)), PassAccessKind::Read), // aliases 0x100 on heap 1
+            mk_tex(0x200, WHOLE, Some((1, 64, 128)), PassAccessKind::Write), // touches 0x100 at 64
+            mk_tex(0x300, WHOLE, None, PassAccessKind::Read), // unspanned non-VA read
+            mk_tex(0x300, WHOLE, None, PassAccessKind::Write), // unspanned non-VA write
+            mk_buf(0x400, 0, 64, Some((2, 0, 256)), PassAccessKind::Write),
+            mk_buf(0x400, 64, 64, Some((2, 0, 256)), PassAccessKind::Read), // disjoint slice
+            mk_buf(0x400, 32, 64, Some((2, 0, 256)), PassAccessKind::Read), // overlapping slice
+            mk_buf(0x400, 0, 0, Some((2, 0, 256)), PassAccessKind::Write), // zero-size buf
+            mk_buf(0x400, 0, u64::MAX, Some((2, 0, 256)), PassAccessKind::Read), // unbounded buf
+            mk_tex(0x400, WHOLE, Some((2, 0, 256)), PassAccessKind::Read), // mismatched kind
+            mk_buf(0, 0, 32, Some((3, 0, 64)), PassAccessKind::Write), // resource == 0
+            mk_buf(0x500, 0, 32, Some((3, 32, 96)), PassAccessKind::Read), // aliases res 0
+            mk_buf(TITLE_VA_NS, 0x1000, 0x100, None, PassAccessKind::Read),
+            mk_buf(TITLE_VA_NS, 0x1000, 0x100, None, PassAccessKind::Write),
+            mk_buf(TITLE_VA_NS, 0x1100, 0x100, None, PassAccessKind::Write), // disjoint VA
+            mk_buf(TITLE_VA_NS, 0, u64::MAX, None, PassAccessKind::Read), // unbounded VA read
+            mk_buf(TITLE_VA_NS, 0, u64::MAX, None, PassAccessKind::Write), // unbounded VA write
+            mk_buf(TITLE_VA_NS, 0x2000, 0x40, Some((4, 0, 64)), PassAccessKind::Read), // spanned VA
+            mk_buf(0x600, 0, 64, Some((4, 0, 64)), PassAccessKind::Write),
+        ];
+
+        // Check every single corpus item + >8 overlapping intervals for binary search path.
+        let mut idx = ConflictIndex::default();
+        for (i, &b) in corpus.iter().enumerate() {
+            idx.clear();
+            idx.insert_access(b);
+            idx.finalize();
+            for (j, &a) in corpus.iter().enumerate() {
+                let want = async_access_conflicts(a, b);
+                let got = idx.conflicts_with_accesses(&[a]);
+                assert_eq!(got, want, "single conflict mismatch a={j} ({a:?}) vs b={i} ({b:?})");
+            }
+        }
+        // Build a large index (>8 intervals in one space and one resource).
+        let big: Vec<PassAccess> = (0..16u64)
+            .map(|k| {
+                mk_buf(
+                    0x700 + k as usize,
+                    k * 100,
+                    50,
+                    Some((42, k * 100, k * 100 + 50)),
+                    if k % 2 == 0 {
+                        PassAccessKind::Write
+                    } else {
+                        PassAccessKind::Read
+                    },
+                )
+            })
+            .collect();
+        idx.clear();
+        idx.insert_accesses(&big);
+        idx.finalize();
+        for q_off in (0..1700u64).step_by(17) {
+            let q = mk_buf(0x999, q_off, 25, Some((42, q_off, q_off + 25)), PassAccessKind::Write);
+            let want = big.iter().any(|&b| async_access_conflicts(q, b));
+            let got = idx.conflicts_with_accesses(&[q]);
+            assert_eq!(got, want, "big space mismatch at q_off={q_off}");
+        }
+
+        // Verify `cluster_passes` matches brute-force local clustering order.
+        let mut dag = RenderGraphDag::default();
+        let specs = [
+            (PassKind::RenderPass, vec![mk_tex(0x10, WHOLE, Some((1, 0, 64)), PassAccessKind::Write)]),
+            (PassKind::ComputePass, vec![mk_buf(0x20, 0, 64, Some((2, 0, 64)), PassAccessKind::Write)]),
+            (PassKind::RenderPass, vec![mk_tex(0x30, WHOLE, Some((3, 0, 64)), PassAccessKind::Write)]),
+            (PassKind::CopyPass, vec![mk_buf(0x20, 0, 64, Some((2, 0, 64)), PassAccessKind::Read)]),
+            (PassKind::ComputePass, vec![mk_buf(0x40, 0, 64, Some((4, 0, 64)), PassAccessKind::Read)]),
+            (PassKind::BarrierPass, vec![]),
+            (PassKind::RenderPass, vec![mk_tex(0x50, WHOLE, Some((5, 0, 64)), PassAccessKind::Write)]),
+            (PassKind::ComputePass, vec![mk_buf(0x40, 0, 64, Some((4, 0, 64)), PassAccessKind::Write)]),
+        ];
+        for (kind, accs) in specs {
+            let start = dag.accesses.len() as u32;
+            dag.accesses.extend(accs);
+            let len = dag.accesses.len() as u32 - start;
+            dag.passes.push(PassNode {
+                kind,
+                accesses_start: start,
+                accesses_len: len,
+                has_discard: false,
+                run_idx: 0,
+                list_kind: 0,
+            });
+        }
+        let n = dag.passes.len();
+        let mut brute_order: Vec<usize> = (0..n).collect();
+        for j in 1..n {
+            let eng_j = pass_engine(dag.passes[brute_order[j]].kind);
+            if eng_j == ClusterEngine::Barrier {
+                continue;
+            }
+            let mut insert_at = j;
+            for k in (0..j).rev() {
+                let eng_k = pass_engine(dag.passes[brute_order[k]].kind);
+                if eng_k == eng_j {
+                    insert_at = k + 1;
+                    break;
+                }
+                if passes_conflict(&dag, brute_order[k], brute_order[j]) {
+                    break;
+                }
+            }
+            if insert_at < j {
+                let p = brute_order.remove(j);
+                brute_order.insert(insert_at, p);
+            }
+        }
+        let fast = cluster_passes(&dag);
+        let fast_order: Vec<usize> = fast
+            .clusters
+            .iter()
+            .flat_map(|c| c.pass_indices.iter().copied())
+            .collect();
+        assert_eq!(fast_order, brute_order);
     }
 }

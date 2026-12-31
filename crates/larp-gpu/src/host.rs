@@ -32193,6 +32193,8 @@ impl Host {
         if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
             crate::barriers::graph::replay_submit_discard_events_interleaved(runs, vb_meta);
         }
+        let t_after_discard = begin_hitch.then(std::time::Instant::now);
+        let mut async_diag = begin_hitch.then(AsyncPlanDiag::default);
         // V7-E2 (`LARP_RG_ASYNC_OVERLAP`, default ON; `=0` disables): hoisted async-compute
         // window planning executed strictly BEFORE queue selection, `title_ordered`,
         // `compute_lists`/`graphics_lists`, and `send_groups`.
@@ -32204,6 +32206,7 @@ impl Host {
                     own,
                     runs,
                     vb_batches.as_deref(),
+                    async_diag.as_mut(),
                 );
                 if decision.route_submission_to_compute {
                     queue = crate::queues::COMPUTE;
@@ -32245,6 +32248,7 @@ impl Host {
             } else {
                 (false, Vec::new())
             };
+        let t_after_async = begin_hitch.then(std::time::Instant::now);
         let is_graphics = queue == crate::queues::GRAPHICS;
         if is_graphics {
             self.order(crate::queues::GRAPHICS, after[crate::queues::COMPUTE], crate::queues::WHY_TITLE);
@@ -32272,6 +32276,7 @@ impl Host {
             };
             self.order(crate::queues::GRAPHICS, compute_sub, crate::queues::WHY_SETUP);
         }
+        let t_after_order = begin_hitch.then(std::time::Instant::now);
         // Kick off already-queued geometry `pieces` (with any required tile
         // mappings), buffer-object / taken-buffer, and fed-heap DMA on the copy
         // queue immediately so PCIe transfers overlap with submission preparation.
@@ -32331,10 +32336,37 @@ impl Host {
         } else {
             Vec::new()
         };
-        if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t_begin0, t_begin1, t_begin2, t_begin3) {
+        if let (
+            Some(t0),
+            Some(t1),
+            Some(t2),
+            Some(t_discard),
+            Some(t_async),
+            Some(t_order),
+            Some(t3),
+        ) = (
+            t_begin0,
+            t_begin1,
+            t_begin2,
+            t_after_discard,
+            t_after_async,
+            t_after_order,
+            t_begin3,
+        ) {
             let total = t0.elapsed();
             if total.as_micros() >= 4_000 {
-                log_begin_hitch(queue, total, t0, t1, t2, t3);
+                log_begin_hitch(
+                    queue,
+                    total,
+                    t0,
+                    t1,
+                    t2,
+                    t_discard,
+                    t_async,
+                    t_order,
+                    t3,
+                    async_diag.unwrap_or_default(),
+                );
             }
         }
         // The ranges shaders write are counted for it (with the relay).
@@ -49425,15 +49457,40 @@ fn dedup_layout_entry_indices_small<const N: usize>(
     keep_len
 }
 
+#[derive(Default, Clone, Copy)]
+struct AsyncPlanDiag {
+    lists: usize,
+    va_lookups: usize,
+    res_spans: usize,
+}
+
+/// Deduplicates per-run `(addr, len, readonly)` buffer VA lookups while dropping
+/// zero-length entries and preserving first-seen order.
+fn dedupe_va_lookups(
+    lookups: &mut Vec<(usize, usize, bool)>,
+    seen: &mut FastSet<(usize, usize, bool)>,
+) {
+    if lookups.is_empty() {
+        return;
+    }
+    seen.clear();
+    lookups.retain(|&item| item.1 != 0 && seen.insert(item));
+}
+
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn log_begin_hitch(
     queue: usize,
     total: std::time::Duration,
     t0: std::time::Instant,
     t1: std::time::Instant,
     t2: std::time::Instant,
+    t_discard: std::time::Instant,
+    t_async: std::time::Instant,
+    t_order: std::time::Instant,
     t3: std::time::Instant,
+    async_diag: AsyncPlanDiag,
 ) {
     tracing::warn!(
         target: "larp_gpu::hitch",
@@ -49442,8 +49499,14 @@ fn log_begin_hitch(
         total_ms = format_args!("{:.1}", total.as_secs_f64() * 1000.0),
         make_waiting_ms = format_args!("{:.1}", t1.duration_since(t0).as_secs_f64() * 1000.0),
         slotfree_ms = format_args!("{:.1}", t2.duration_since(t1).as_secs_f64() * 1000.0),
-        early_kick_ms = format_args!("{:.1}", t3.duration_since(t2).as_secs_f64() * 1000.0),
+        discard_replay_ms = format_args!("{:.1}", t_discard.duration_since(t2).as_secs_f64() * 1000.0),
+        async_plan_ms = format_args!("{:.1}", t_async.duration_since(t_discard).as_secs_f64() * 1000.0),
+        order_ms = format_args!("{:.1}", t_order.duration_since(t_async).as_secs_f64() * 1000.0),
+        early_kick_ms = format_args!("{:.1}", t3.duration_since(t_order).as_secs_f64() * 1000.0),
         object_send_ms = format_args!("{:.1}", t3.elapsed().as_secs_f64() * 1000.0),
+        async_lists = async_diag.lists,
+        async_va_lookups = async_diag.va_lookups,
+        async_res_spans = async_diag.res_spans,
         "begin_detail"
     );
 }
@@ -49692,7 +49755,11 @@ impl Host {
         own: bool,
         runs: &[&HostList],
         vb_batches: Option<&[Vec<crate::barriers::Batch>]>,
+        mut diag: Option<&mut AsyncPlanDiag>,
     ) -> crate::barriers::graph::AsyncSubmitDecision {
+        if let Some(d) = diag.as_deref_mut() {
+            d.lists = runs.len();
+        }
         use crate::barriers::graph::{
             AsyncSubmitContext, AsyncSubmitRunMeta, RunBufferAccessSnap, RunSnapshot,
             build_dag_from_batches_with_runs, build_dag_from_run_snapshots,
@@ -49778,44 +49845,86 @@ impl Host {
             return plan_submission_async_overlap(ctx, &dag, &run_meta, 2);
         }
         // Snapshot per-list texture and buffer accesses without holding `HostList`
-        // locks across `CROSS_LIST_STATE` or `shadow::existing_copies_with` so lock
-        // order stays strictly acyclic.
+        // locks across `CROSS_LIST_STATE`, `PLACED_SPANS`, or `shadow::existing_copies_with`
+        // so lock order stays strictly acyclic and `PLACED_SPANS.read()` runs once per submit.
         const TITLE_VA_NS: *mut core::ffi::c_void = 1usize as *mut core::ffi::c_void;
         /// Disjoint span-space tag (bit 62 set, bit 63 clear) distinguishing
         /// non-`poolheap`, non-`heapfeed` shadow buffers from both `poolheap`
         /// pointers (bits 62..63 clear) and `COMMITTED_SPACE_BIT` textures (bit 63 set).
         const NON_POOLED_SHADOW_SPACE_BIT: u64 = 1u64 << 62;
-        let record_shadow_span =
-            |shadow: &crate::shadow::Shadow,
-             lo: u64,
-             sz: u64,
-             spans: &mut FastMap<usize, crate::barriers::discard_zero::Span>| {
-                let raw = shadow.buffer.as_raw();
-                let key = raw as usize;
-                if spans.contains_key(&key) {
-                    return;
-                }
-                if let Some((heap_raw, h_start, h_end)) = crate::poolheap::span_of(&shadow.buffer) {
-                    if let Some(sp) =
-                        crate::barriers::discard_zero::pooled_exact_span(heap_raw, h_start, h_end)
-                    {
-                        spans.insert(key, Some(sp));
-                    }
-                } else if sz > 0
-                    && shadow.buffer_gpu() != 0
-                    && (crate::heapfeed::copy_holding(lo, sz).is_none()
-                        || crate::heapfeed::fed_shadow()
-                            .is_some_and(|f| f.buffer.as_raw() == raw))
-                {
-                    spans.insert(key, Some((raw as u64 | NON_POOLED_SHADOW_SPACE_BIT, 0, u64::MAX)));
-                }
-            };
+        #[inline]
+        fn enqueue_pool_raw(
+            raw: usize,
+            pending_pool_idx: &mut FastMap<usize, usize>,
+            pending_pool_raws: &mut Vec<usize>,
+        ) {
+            if !pending_pool_idx.contains_key(&raw) {
+                pending_pool_idx.insert(raw, pending_pool_raws.len());
+                pending_pool_raws.push(raw);
+            }
+        }
+        #[inline]
+        fn enqueue_tex_span(
+            raw: usize,
+            aliased: bool,
+            shadow_spans: &mut FastMap<usize, crate::barriers::discard_zero::Span>,
+            pending_tex_seen: &mut FastSet<usize>,
+            pending_tex_raws: &mut Vec<usize>,
+            pending_pool_idx: &mut FastMap<usize, usize>,
+            pending_pool_raws: &mut Vec<usize>,
+        ) {
+            if raw == 0 {
+                shadow_spans.entry(0).or_insert(None);
+                return;
+            }
+            if !aliased {
+                shadow_spans.entry(raw).or_insert(Some((
+                    raw as u64 | crate::barriers::discard_zero::COMMITTED_SPACE_BIT,
+                    0,
+                    u64::MAX,
+                )));
+            } else if !shadow_spans.contains_key(&raw) && pending_tex_seen.insert(raw) {
+                enqueue_pool_raw(raw, pending_pool_idx, pending_pool_raws);
+                pending_tex_raws.push(raw);
+            }
+        }
+        #[inline]
+        #[allow(clippy::too_many_arguments)]
+        fn enqueue_buf_span(
+            key: usize,
+            lo: u64,
+            sz: u64,
+            has_gpu_va: bool,
+            pending_buf_seen: &mut FastSet<(usize, u64, u64)>,
+            pending_buf_spans: &mut Vec<(usize, u64, u64, bool)>,
+            pending_pool_idx: &mut FastMap<usize, usize>,
+            pending_pool_raws: &mut Vec<usize>,
+        ) {
+            if key == 0 {
+                return;
+            }
+            enqueue_pool_raw(key, pending_pool_idx, pending_pool_raws);
+            if pending_buf_seen.insert((key, lo, sz)) {
+                pending_buf_spans.push((key, lo, sz, has_gpu_va));
+            }
+        }
         let mut snaps: Vec<RunSnapshot> = Vec::with_capacity(runs.len());
         let mut run_meta = run_meta;
         let mut shadow_scratch: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
         let mut va_lookups: Vec<(usize, usize, bool)> = Vec::new();
+        let mut va_seen: FastSet<(usize, usize, bool)> = FastSet::default();
+        // Submission-wide cache `(addr, len) -> (is_scoped, start, end)` into `va_cache_hits`
+        // so repeated buffer VAs across runs never re-enter `shadow::existing_copies_with`.
+        let mut va_cache: FastMap<(usize, usize), (bool, usize, usize)> = FastMap::default();
+        let mut va_cache_hits: Vec<(usize, u64, u64, bool)> = Vec::new();
         let mut shadow_spans: FastMap<usize, crate::barriers::discard_zero::Span> =
             FastMap::default();
+        let mut pending_pool_idx: FastMap<usize, usize> = FastMap::default();
+        let mut pending_pool_raws: Vec<usize> = Vec::new();
+        let mut pending_tex_seen: FastSet<usize> = FastSet::default();
+        let mut pending_tex_raws: Vec<usize> = Vec::new();
+        let mut pending_buf_seen: FastSet<(usize, u64, u64)> = FastSet::default();
+        let mut pending_buf_spans: Vec<(usize, u64, u64, bool)> = Vec::new();
         for (idx, r) in runs.iter().enumerate() {
             let mut sync_after = 0u32;
             let mut has_discard = false;
@@ -49825,9 +49934,15 @@ impl Host {
                 let entries = r.entries.lock();
                 for (held, sub, layout, s_after) in entries.iter() {
                     let raw = held.texture.as_raw();
-                    shadow_spans
-                        .entry(raw as usize)
-                        .or_insert_with(|| crate::barriers::discard_zero::fast_resource_backing_span(held));
+                    enqueue_tex_span(
+                        raw as usize,
+                        held.aliased(),
+                        &mut shadow_spans,
+                        &mut pending_tex_seen,
+                        &mut pending_tex_raws,
+                        &mut pending_pool_idx,
+                        &mut pending_pool_raws,
+                    );
                     sync_after |= *s_after;
                     let discard = *layout == crate::barriers::LAYOUT_UNDEFINED;
                     has_discard |= discard;
@@ -49839,9 +49954,15 @@ impl Host {
                 let named = r.named.lock();
                 for entry in named.values() {
                     let raw = entry._copy.texture.as_raw();
-                    shadow_spans.entry(raw as usize).or_insert_with(|| {
-                        crate::barriers::discard_zero::fast_resource_backing_span(&entry._copy)
-                    });
+                    enqueue_tex_span(
+                        raw as usize,
+                        entry._copy.aliased(),
+                        &mut shadow_spans,
+                        &mut pending_tex_seen,
+                        &mut pending_tex_raws,
+                        &mut pending_pool_idx,
+                        &mut pending_pool_raws,
+                    );
                     textures.push((raw, crate::barriers::WHOLE, !entry.write, false));
                 }
             }
@@ -49862,28 +49983,38 @@ impl Host {
                             match step {
                                 Step::Refresh(shadow, addr, len, _)
                                 | Step::Exact(shadow, addr, len, _) => {
-                                    record_shadow_span(
-                                        shadow,
+                                    let raw = shadow.buffer.as_raw();
+                                    enqueue_buf_span(
+                                        raw as usize,
                                         *addr as u64,
                                         *len as u64,
-                                        &mut shadow_spans,
+                                        shadow.buffer_gpu() != 0,
+                                        &mut pending_buf_seen,
+                                        &mut pending_buf_spans,
+                                        &mut pending_pool_idx,
+                                        &mut pending_pool_raws,
                                     );
                                     buffers.push(RunBufferAccessSnap {
-                                        raw: shadow.buffer.as_raw(),
+                                        raw,
                                         offset: *addr as u64,
                                         size: *len as u64,
                                         readonly: true,
                                     });
                                 }
                                 Step::GpuWrite(shadow, addr, len) => {
-                                    record_shadow_span(
-                                        shadow,
+                                    let raw = shadow.buffer.as_raw();
+                                    enqueue_buf_span(
+                                        raw as usize,
                                         *addr as u64,
                                         *len as u64,
-                                        &mut shadow_spans,
+                                        shadow.buffer_gpu() != 0,
+                                        &mut pending_buf_seen,
+                                        &mut pending_buf_spans,
+                                        &mut pending_pool_idx,
+                                        &mut pending_pool_raws,
                                     );
                                     buffers.push(RunBufferAccessSnap {
-                                        raw: shadow.buffer.as_raw(),
+                                        raw,
                                         offset: *addr as u64,
                                         size: *len as u64,
                                         readonly: false,
@@ -49902,42 +50033,65 @@ impl Host {
                     }
                     if has_buf_card_reads {
                         // `d.card_reads` stores `(shadow_ref_ptr, guest_from, guest_end)` —
-                        // resolve via `va_lookups` -> `existing_copies_with` + `record_shadow_span`
+                        // resolve via `va_lookups` -> `existing_copies_with` + `enqueue_buf_span`
                         // (or bounded `TITLE_VA_NS`) instead of passing `&Shadow` as a raw D3D12 pointer.
                         for &(_shadow_ptr, from, end) in d.card_reads.iter() {
                             va_lookups.push((from, end.saturating_sub(from), true));
                         }
                     }
                 }
+                dedupe_va_lookups(&mut va_lookups, &mut va_seen);
                 for &(addr, len, readonly) in &va_lookups {
-                    if len == 0 {
-                        continue;
-                    }
-                    let mut hit = false;
-                    let res = crate::shadow::existing_copies_with(
-                        addr as u64,
-                        len as u64,
-                        &mut shadow_scratch,
-                        |s| {
-                            let (s_start, s_len) = s.span();
-                            let lo = (addr as u64).max(s_start);
-                            let hi = (addr as u64)
-                                .saturating_add(len as u64)
-                                .min(s_start.saturating_add(s_len));
-                            let sz = hi.saturating_sub(lo);
-                            if sz > 0 {
-                                hit = true;
-                                record_shadow_span(s, lo, sz, &mut shadow_spans);
-                                buffers.push(RunBufferAccessSnap {
-                                    raw: s.buffer.as_raw(),
-                                    offset: lo,
-                                    size: sz,
-                                    readonly,
-                                });
-                            }
-                        },
-                    );
-                    if !matches!(res, crate::shadow::ExistingCopies::Scoped(_)) || !hit {
+                    let (is_scoped, start, end) = if let Some(&cached) = va_cache.get(&(addr, len)) {
+                        cached
+                    } else {
+                        let s0 = va_cache_hits.len();
+                        let res = crate::shadow::existing_copies_with(
+                            addr as u64,
+                            len as u64,
+                            &mut shadow_scratch,
+                            |s| {
+                                let (s_start, s_len) = s.span();
+                                let lo = (addr as u64).max(s_start);
+                                let hi = (addr as u64)
+                                    .saturating_add(len as u64)
+                                    .min(s_start.saturating_add(s_len));
+                                let sz = hi.saturating_sub(lo);
+                                if sz > 0 {
+                                    let key = s.buffer.as_raw() as usize;
+                                    let has_gpu_va = s.buffer_gpu() != 0;
+                                    va_cache_hits.push((key, lo, sz, has_gpu_va));
+                                }
+                            },
+                        );
+                        let entry = (
+                            matches!(res, crate::shadow::ExistingCopies::Scoped(_)),
+                            s0,
+                            va_cache_hits.len(),
+                        );
+                        va_cache.insert((addr, len), entry);
+                        entry
+                    };
+                    if is_scoped && start < end {
+                        for &(key, lo, sz, has_gpu_va) in &va_cache_hits[start..end] {
+                            enqueue_buf_span(
+                                key,
+                                lo,
+                                sz,
+                                has_gpu_va,
+                                &mut pending_buf_seen,
+                                &mut pending_buf_spans,
+                                &mut pending_pool_idx,
+                                &mut pending_pool_raws,
+                            );
+                            buffers.push(RunBufferAccessSnap {
+                                raw: key as *mut core::ffi::c_void,
+                                offset: lo,
+                                size: sz,
+                                readonly,
+                            });
+                        }
+                    } else {
                         buffers.push(RunBufferAccessSnap {
                             raw: TITLE_VA_NS,
                             offset: addr as u64,
@@ -49958,18 +50112,66 @@ impl Host {
                 buffers,
             });
         }
-        let dag = with_cross_list_span_lookup(frame, |base_span_of| {
-            if shadow_spans.is_empty() {
-                build_dag_from_run_snapshots(&snaps, base_span_of)
-            } else {
-                let span_of = |raw: *mut core::ffi::c_void| {
-                    if let Some(&sp) = shadow_spans.get(&(raw as usize)) {
-                        return sp;
-                    }
-                    base_span_of(raw)
-                };
-                build_dag_from_run_snapshots(&snaps, &span_of)
+        // Single batched `PLACED_SPANS.read()` lock for the entire submission,
+        // taken strictly outside all `HostList` locks.
+        let mut pool_out: Vec<Option<(usize, u64, u64)>> = Vec::new();
+        crate::poolheap::spans_of_raw_into(&pending_pool_raws, &mut pool_out);
+        for raw in pending_tex_raws {
+            let sp = pending_pool_idx
+                .get(&raw)
+                .and_then(|&i| pool_out.get(i).copied().flatten())
+                .and_then(|(h, s, e)| crate::barriers::discard_zero::pooled_exact_span(h, s, e));
+            shadow_spans.entry(raw).or_insert(sp);
+        }
+        let mut fed_shadow_raw: Option<Option<usize>> = None;
+        for (key, lo, sz, has_gpu_va) in pending_buf_spans {
+            if shadow_spans.contains_key(&key) {
+                continue;
             }
+            if let Some((h, s, e)) = pending_pool_idx
+                .get(&key)
+                .and_then(|&i| pool_out.get(i).copied().flatten())
+            {
+                if let Some(sp) = crate::barriers::discard_zero::pooled_exact_span(h, s, e) {
+                    shadow_spans.insert(key, Some(sp));
+                }
+            } else if sz > 0
+                && has_gpu_va
+                && (crate::heapfeed::copy_holding(lo, sz).is_none()
+                    || *fed_shadow_raw.get_or_insert_with(|| {
+                        crate::heapfeed::fed_shadow().map(|f| f.buffer.as_raw() as usize)
+                    }) == Some(key))
+            {
+                shadow_spans.insert(
+                    key,
+                    Some((key as u64 | NON_POOLED_SHADOW_SPACE_BIT, 0, u64::MAX)),
+                );
+            }
+        }
+        if let Some(d) = diag.as_deref_mut() {
+            d.va_lookups = va_cache.len();
+            d.res_spans = shadow_spans.len();
+        }
+        let dag = with_cross_list_span_lookup(frame, |base_span_of| {
+            let base_cache: std::cell::RefCell<
+                FastMap<usize, crate::barriers::discard_zero::Span>,
+            > = std::cell::RefCell::new(FastMap::default());
+            let span_of = |raw: *mut core::ffi::c_void| {
+                if raw == TITLE_VA_NS {
+                    return None;
+                }
+                let key = raw as usize;
+                if let Some(&sp) = shadow_spans.get(&key) {
+                    return sp;
+                }
+                if let Some(sp) = base_cache.borrow().get(&key).copied() {
+                    return sp;
+                }
+                let sp = base_span_of(raw);
+                base_cache.borrow_mut().insert(key, sp);
+                sp
+            };
+            build_dag_from_run_snapshots(&snaps, &span_of)
         });
         plan_submission_async_overlap(ctx, &dag, &run_meta, 2)
     }
@@ -52179,5 +52381,73 @@ mod bnt146_eviction_flight_cap_tests {
         );
         assert!(late_backpressure_hit(100, 2048, 3, 2_964 << 20, b_15gib, 250));
         assert!(!late_backpressure_hit(100, 2048, 2, 2_964 << 20, b_15gib, 250));
+    }
+}
+
+#[cfg(test)]
+mod bnt173_rg_plan_tests {
+    use super::{FastMap, FastSet, dedupe_va_lookups};
+
+    #[test]
+    fn dedupe_va_lookups_preserves_order_and_res_spans() {
+        let mut lookups = vec![
+            (0x1000, 0x40, true),
+            (0x2000, 0, false),    // zero-length dropped
+            (0x1000, 0x40, true),  // exact duplicate dropped
+            (0x1000, 0x40, false), // different readonly preserved
+            (0x3000, 0x80, true),
+            (0x1000, 0x40, false), // duplicate write dropped
+            (0x3000, 0x80, true),  // duplicate read dropped
+        ];
+        let mut seen = FastSet::default();
+        dedupe_va_lookups(&mut lookups, &mut seen);
+        assert_eq!(
+            lookups,
+            vec![
+                (0x1000, 0x40, true),
+                (0x1000, 0x40, false),
+                (0x3000, 0x80, true),
+            ]
+        );
+
+        // Simulate submission-wide VA cache mapping `(addr, len)` -> resolved spans
+        // and verify deduped lookups produce the exact same span map keys as raw lookups.
+        let raw_lookups = [
+            (0x1000, 0x40, true),
+            (0x2000, 0, false),
+            (0x1000, 0x40, true),
+            (0x1000, 0x40, false),
+            (0x3000, 0x80, true),
+        ];
+        let resolve = |addr: usize, len: usize| -> Vec<(usize, u64, u64)> {
+            match addr {
+                0x1000 => vec![(0xA100, addr as u64, len as u64)],
+                0x3000 => vec![(0xA300, addr as u64, len as u64)],
+                _ => Vec::new(),
+            }
+        };
+        let mut raw_spans: FastMap<usize, (u64, u64)> = FastMap::default();
+        for &(a, l, _) in &raw_lookups {
+            if l == 0 {
+                continue;
+            }
+            for (k, lo, sz) in resolve(a, l) {
+                raw_spans.entry(k).or_insert((lo, sz));
+            }
+        }
+        let mut dedup_spans: FastMap<usize, (u64, u64)> = FastMap::default();
+        let mut calls = 0usize;
+        let mut cache: FastMap<(usize, usize), Vec<(usize, u64, u64)>> = FastMap::default();
+        for &(a, l, _) in &lookups {
+            let hits = cache.entry((a, l)).or_insert_with(|| {
+                calls += 1;
+                resolve(a, l)
+            });
+            for &(k, lo, sz) in hits.iter() {
+                dedup_spans.entry(k).or_insert((lo, sz));
+            }
+        }
+        assert_eq!(calls, 2);
+        assert_eq!(dedup_spans, raw_spans);
     }
 }

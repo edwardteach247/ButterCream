@@ -55,7 +55,7 @@ pub(crate) type Span = Option<(u64, u64, u64)>;
 
 /// Namespace bit separating dedicated committed `ID3D12Resource` pointers from
 /// shared `poolheap` `ID3D12Heap` pointers (user-mode Win64 pointers leave bit 63 clear).
-pub(super) const COMMITTED_SPACE_BIT: u64 = 1u64 << 63;
+pub(crate) const COMMITTED_SPACE_BIT: u64 = 1u64 << 63;
 
 /// Span for a dedicated committed texture (never aliased with another resource):
 /// distinct resources are always disjoint; contiguous single-slice or full-mip

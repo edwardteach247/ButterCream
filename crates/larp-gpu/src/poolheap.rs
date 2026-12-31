@@ -862,6 +862,25 @@ pub(crate) fn span_of(resource: &ID3D12Resource) -> Option<(usize, u64, u64)> {
     g.as_ref()?.lookup(res_raw)
 }
 
+/// Batch lookup of exact `(heap_raw, start, end)` placement spans under a single
+/// `PLACED_SPANS.read()` lock acquisition (zero D3D12 COM calls).
+pub(crate) fn spans_of_raw_into(res_raws: &[usize], out: &mut Vec<Option<(usize, u64, u64)>>) {
+    out.clear();
+    if res_raws.is_empty() {
+        return;
+    }
+    let g = PLACED_SPANS.read().unwrap_or_else(|e| e.into_inner());
+    match g.as_ref() {
+        Some(table) => {
+            out.reserve(res_raws.len());
+            for &r in res_raws {
+                out.push(if r == 0 { None } else { table.lookup(r) });
+            }
+        }
+        None => out.resize(res_raws.len(), None),
+    }
+}
+
 /// V3-1.1.3: 128 MiB alias-heap slab size (`LARP_POOLHEAP_SLAB_MB`, `0` disables slabbing).
 /// Splitting the 1.03-1.51 GiB alias heap into connected-component 128 MiB slabs backed by
 /// asynchronously boot-preallocated `ID3D12Heap`s eliminates the `83-122 ms` mid-frame
@@ -5358,9 +5377,36 @@ fn incompatible_float_alias(
 mod tests {
     use std::collections::HashMap;
     use super::{
-        Layout, Member, PAGE, Place, State, allowed_overlap, held, incompatible_float_alias,
-        page_entries_alias, shared_depth,
+        Layout, Member, PAGE, Place, SpanTable, State, allowed_overlap, held,
+        incompatible_float_alias, page_entries_alias, shared_depth,
     };
+
+    #[test]
+    fn span_table_batch_lookup_matches_individual() {
+        let mut table = SpanTable::default();
+        table.insert(1, 0x1000, 0xA000, 0x100, 0x400);
+        table.insert(2, 0x2000, 0xA000, 0x800, 0x200);
+        // Replace pointer 0x1000 with a newer watch_id (ABA-safe).
+        table.insert(3, 0x1000, 0xB000, 0x0, 0x1000);
+        // Stale watch_id=1 removal must NOT evict watch_id=3.
+        table.remove_by_id(1);
+        let queries = [0usize, 0x1000, 0x2000, 0x3000];
+        let got: Vec<_> = queries
+            .iter()
+            .map(|&r| if r == 0 { None } else { table.lookup(r) })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                None,
+                Some((0xB000, 0x0, 0x1000)),
+                Some((0xA000, 0x800, 0xA00)),
+                None,
+            ]
+        );
+        table.remove_by_id(3);
+        assert_eq!(table.lookup(0x1000), None);
+    }
 
     #[test]
     fn shoreline_partial_float_alias_is_disallowed() {

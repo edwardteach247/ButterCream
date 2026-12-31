@@ -196,12 +196,7 @@ impl FrameGraph {
         self.compile_with_scratch(cfg, &mut scratch)
     }
 
-    /// Compiles the logical DAG reusing caller-owned [`CompileScratch`] allocations.
-    pub fn compile_with_scratch(
-        &self,
-        cfg: &ScheduleConfig,
-        scratch: &mut CompileScratch,
-    ) -> Result<CompiledSchedule, CompileError> {
+    fn validate_with_scratch(&self, scratch: &mut CompileScratch) -> Result<(), CompileError> {
         // Validate resource references and uniqueness up front via a flat dense map
         // (avoids oversized bitsets if sparse high `PassId`s appear in decoded traces).
         scratch.seen_passes.clear();
@@ -224,6 +219,68 @@ impl FrameGraph {
         }
         scratch.seen_passes.clear();
         scratch.seen_passes.trim_if_oversized(1024, 64);
+        Ok(())
+    }
+
+    /// Lightweight async-window verification helper that validates pass/resource IDs,
+    /// optionally runs pass clustering, and runs [`async_compute::plan_async_compute_windows`]
+    /// WITHOUT aliasing, Enhanced Barrier solving, `BoundaryBridgePlan` synthesis, or
+    /// cloning `ResourceArena`/`PassNode`s into a full [`CompiledSchedule`].
+    pub fn verify_async_windows_with_scratch(
+        &self,
+        cfg: &ScheduleConfig,
+        scratch: &mut CompileScratch,
+    ) -> Result<usize, CompileError> {
+        self.validate_with_scratch(scratch)?;
+        if !cfg.enable_async_compute || self.passes.is_empty() {
+            return Ok(0);
+        }
+        let order: Vec<usize> = if cfg.enable_clustering {
+            cluster::cluster_passes_with_scratch(&self.passes, &mut scratch.cluster).order
+        } else {
+            (0..self.passes.len()).collect()
+        };
+        let mut scheduled: Vec<ScheduledPass> = order
+            .iter()
+            .enumerate()
+            .map(|(slot, &idx)| {
+                let p = &self.passes[idx];
+                ScheduledPass {
+                    slot,
+                    pass_id: p.id,
+                    name: String::new(),
+                    kind: p.kind,
+                    queue: if p.kind == PassKind::Copy {
+                        PassKind::Copy
+                    } else {
+                        PassKind::Graphics
+                    },
+                    async_window: None,
+                    pre_barriers: Vec::new(),
+                    post_barriers: Vec::new(),
+                    pre_fences: Vec::new(),
+                    post_fences: Vec::new(),
+                    clears_required: Vec::new(),
+                    clears_elided: Vec::new(),
+                }
+            })
+            .collect();
+        let async_stats = async_compute::plan_async_compute_windows(
+            &self.passes,
+            &order,
+            &mut scheduled,
+            cfg.async_cost_model,
+        );
+        Ok(async_stats.windows.len())
+    }
+
+    /// Compiles the logical DAG reusing caller-owned [`CompileScratch`] allocations.
+    pub fn compile_with_scratch(
+        &self,
+        cfg: &ScheduleConfig,
+        scratch: &mut CompileScratch,
+    ) -> Result<CompiledSchedule, CompileError> {
+        self.validate_with_scratch(scratch)?;
 
         // 1. Pass clustering to minimize Graphics <-> Compute `subchsw` & `go_idle`.
         let cluster_res = if cfg.enable_clustering {
@@ -442,5 +499,59 @@ mod compile_scratch_tests {
         fg.reset_for_reuse(&mut spare_passes);
         assert!(fg.passes.is_empty());
         assert_eq!(spare_passes.len(), 3);
+    }
+
+    #[test]
+    fn verify_async_windows_matches_full_compile() {
+        let mut fg = FrameGraph::new();
+        let mut scratch = CompileScratch::new();
+        let r0 = fg.add_transient_resource("rt0", ResourceKind::TextureRtDs, 28, 128 << 10, 64 << 10);
+        let r1 = fg.add_transient_resource("uav0", ResourceKind::TextureNonRtDs, 28, 128 << 10, 64 << 10);
+        let r2 = fg.add_persistent_resource("buf0", ResourceKind::Buffer, 0, 64 << 10, ResourceLayout::Common);
+        let p0 = fg.new_pass("g0", PassKind::Graphics);
+        fg.pass_mut(p0).unwrap().writes.push(ResourceUsage::texture(r0, sync::RENDER_TARGET, access::RENDER_TARGET, ResourceLayout::RenderTarget));
+        let p1 = fg.new_pass("BesideAsync_Compute", PassKind::Compute);
+        {
+            let cp = fg.pass_mut(p1).unwrap();
+            cp.allow_async = true;
+            cp.dispatch_count = 1;
+            cp.estimated_gpu_us = 250;
+            cp.reads.push(ResourceUsage::buffer(r2, sync::COMPUTE_SHADING, access::SHADER_RESOURCE));
+            cp.writes.push(ResourceUsage::texture(r1, sync::COMPUTE_SHADING, access::UNORDERED_ACCESS, ResourceLayout::UnorderedAccess));
+        }
+        let p2 = fg.new_pass("g1", PassKind::Graphics);
+        {
+            let gp = fg.pass_mut(p2).unwrap();
+            gp.estimated_gpu_us = 300;
+            gp.reads.push(ResourceUsage::texture(r0, sync::PIXEL_SHADING, access::SHADER_RESOURCE, ResourceLayout::ShaderResource));
+        }
+
+        for enable_clustering in [true, false] {
+            for allow_cross_submit_overlap in [false, true] {
+                for enable_async_compute in [true, false] {
+                    let cfg = ScheduleConfig {
+                        enable_clustering,
+                        enable_async_compute,
+                        async_cost_model: AsyncCostModel {
+                            min_dispatches: 1,
+                            min_window_gpu_us: 0,
+                            fence_overhead_us: 0,
+                            allow_cross_submit_overlap,
+                        },
+                        ..ScheduleConfig::default()
+                    };
+                    let full = fg.compile(&cfg).expect("full compile");
+                    let fast = fg
+                        .verify_async_windows_with_scratch(&cfg, &mut scratch)
+                        .expect("fast verify");
+                    assert_eq!(fast, full.metrics.async_windows);
+                }
+            }
+        }
+        // Invalid resource reference still fails with the same CompileError.
+        let bad = fg.new_pass("bad", PassKind::Compute);
+        fg.pass_mut(bad).unwrap().reads.push(ResourceUsage::buffer(ResourceId(999), sync::COMPUTE_SHADING, access::SHADER_RESOURCE));
+        let err = fg.verify_async_windows_with_scratch(&ScheduleConfig::default(), &mut scratch);
+        assert_eq!(err, Err(CompileError::UnknownResource { pass: bad, resource: ResourceId(999) }));
     }
 }
