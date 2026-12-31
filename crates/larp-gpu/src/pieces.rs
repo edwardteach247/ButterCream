@@ -1207,7 +1207,34 @@ struct PieceTlsEntry {
 
 const PIECE_TLS_EMPTY: PieceTlsEntry =
     PieceTlsEntry { addr: 0, end: 0, used: 0, system: 0, id: 0, written: 0, decommitted: 0 };
-const PIECE_TLS_SLOTS: usize = 64;
+const PIECE_TLS_SLOTS: usize = 16;
+
+const IB_PIECE_TLS_LEN: usize = 1024;
+const IB_PIECE_TLS_SHIFT: u32 = 64 - IB_PIECE_TLS_LEN.trailing_zeros();
+
+#[derive(Clone, Copy)]
+struct IbPieceTlsEntry {
+    at: u64,
+    epoch: u64,
+    entry: PieceTlsEntry,
+}
+
+const IB_PIECE_TLS_EMPTY: IbPieceTlsEntry = IbPieceTlsEntry {
+    at: 0,
+    epoch: 0,
+    entry: PIECE_TLS_EMPTY,
+};
+
+#[inline(always)]
+fn ib_piece_tls_slot(at: u64) -> usize {
+    let h = (at ^ (at >> 27)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((h >> IB_PIECE_TLS_SHIFT) as usize) & (IB_PIECE_TLS_LEN - 1)
+}
+
+thread_local! {
+    static IB_PIECE_TLS: std::cell::UnsafeCell<[IbPieceTlsEntry; IB_PIECE_TLS_LEN]> =
+        const { std::cell::UnsafeCell::new([IB_PIECE_TLS_EMPTY; IB_PIECE_TLS_LEN]) };
+}
 
 struct PieceTlsCache {
     epoch: u64,
@@ -4039,9 +4066,30 @@ pub(crate) fn readable_packed_indices(at: u64, len: u64) -> (u64, Option<(u64, u
     if !holds(at, len) {
         return (at, None);
     }
-    let Some((e, _)) = lookup_piece_cached_with_epoch(at) else {
-        add(READ_NO_PIECE, 1);
-        return (at, None);
+    let epoch = PIECES_INVALIDATE_GEN.load(Ordering::Acquire);
+    let slot = ib_piece_tls_slot(at);
+    let fast_hit = IB_PIECE_TLS.with(|cell| {
+        // SAFETY: leaf TLS access, never re-entered.
+        let e = unsafe { (&*cell.get())[slot] };
+        (e.epoch == epoch && e.at == at).then_some(e.entry)
+    });
+    let e = match fast_hit {
+        Some(e) => e,
+        None => {
+            let Some((e, cur_epoch)) = lookup_piece_cached_with_epoch(at) else {
+                add(READ_NO_PIECE, 1);
+                return (at, None);
+            };
+            if cur_epoch == epoch {
+                IB_PIECE_TLS.with(|cell| {
+                    // SAFETY: leaf TLS access, never re-entered.
+                    unsafe {
+                        (&mut *cell.get())[slot] = IbPieceTlsEntry { at, epoch, entry: e };
+                    }
+                });
+            }
+            e
+        }
     };
     add(READS + Reader::PackedIndices as usize, 1);
     if e.written != 0 {
