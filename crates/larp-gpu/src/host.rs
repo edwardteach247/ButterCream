@@ -17041,6 +17041,10 @@ pub(crate) struct HeapPassSpans {
     /// Underlying `ID3D12Resource` raw pointers of any `is_slab()` shadow in `all`,
     /// for exact cross-queue slab-resource overlap detection without global stalls.
     pub(crate) slab_buffers: FastSet<usize>,
+    /// Pre-coalesced title GPU VA intervals covering every shadow in `all`,
+    /// merged conservatively into both `read_vas` and `written_vas` for
+    /// cross-frame tail/head overlap checks (`NS3-9.2`).
+    pub(crate) va_spans: larp_rendergraph::overlap::VaSpans,
     /// Pointer set of all shadows for O(1) diagnostic `HostList::holds_copy`.
     #[cfg(feature = "diagnostics")]
     pub(crate) all_ptrs: FastSet<usize>,
@@ -33852,6 +33856,11 @@ impl Host {
                 let mut has_rr_eval = false;
                 let mut exposure_write_va = 0u64;
                 let mut ov_unsaid = false;
+                let mut has_held_spans_any = false;
+                let mut held_spans_cnt = 0usize;
+                let mut va_spans_cnt = 0usize;
+                let mut step_run = false;
+                let mut seen_held_spans: Vec<usize> = Vec::new();
                 for l in runs {
                     if l.has_rr_eval() {
                         has_rr_eval = true;
@@ -33887,16 +33896,28 @@ impl Host {
                             }
                         }
                     }
-                    if l.has_held_spans.load(Ordering::Relaxed) {
-                        ov_unsaid = true;
-                    }
-                    let need_deferred = l.has_writes.load(Ordering::Relaxed)
+                    let list_has_held_spans = l.has_held_spans.load(Ordering::Relaxed);
+                    let need_deferred = list_has_held_spans
+                        || l.has_writes.load(Ordering::Relaxed)
                         || l.has_copies.load(Ordering::Relaxed)
                         || l.has_card_reads.load(Ordering::Relaxed)
                         || l.has_held_ranges.load(Ordering::Relaxed)
                         || (l.held_flags.load(Ordering::Relaxed) & HELD_FLAG_COPIES) != 0;
                     if need_deferred {
                         let d = l.deferred_ro();
+                        if list_has_held_spans {
+                            has_held_spans_any = true;
+                            for spans in &d.held_spans {
+                                let ptr = std::sync::Arc::as_ptr(spans) as usize;
+                                if !seen_held_spans.contains(&ptr) {
+                                    seen_held_spans.push(ptr);
+                                    held_spans_cnt += 1;
+                                    va_spans_cnt += spans.va_spans.len();
+                                    ov_touch.read_vas.merge(&spans.va_spans);
+                                    ov_touch.written_vas.merge(&spans.va_spans);
+                                }
+                            }
+                        }
                         if l.has_writes.load(Ordering::Relaxed) {
                             for &(addr, _, bytes) in d.writes.iter() {
                                 ov_touch.record_va(addr as u64, bytes as u64, true, None);
@@ -33918,7 +33939,10 @@ impl Host {
                                     Step::GpuWrite(_, addr, len) => {
                                         ov_touch.record_va(*addr as u64, *len as u64, true, None);
                                     }
-                                    Step::Run(_) => ov_unsaid = true,
+                                    Step::Run(_) => {
+                                        ov_unsaid = true;
+                                        step_run = true;
+                                    }
                                     Step::Host(_) => {}
                                 }
                             }
@@ -34089,6 +34113,30 @@ impl Host {
                         );
                     }
                 }
+                if (ov_unsaid || has_held_spans_any) && (ov_was_in_tail || has_rr_eval) {
+                    static UNSAID_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = UNSAID_N.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 16 || n.is_multiple_of(500) {
+                        let va_hit = matches!(
+                            ov_split_plan.decision,
+                            Some(larp_rendergraph::overlap::OverlapDecision::WaitForEnd(
+                                larp_rendergraph::overlap::ConflictReason::VaOverlap
+                            ))
+                        );
+                        tracing::info!(
+                            n,
+                            is_phase2 = ov_was_in_tail,
+                            has_rr_eval,
+                            held_spans_cnt,
+                            va_spans_cnt,
+                            step_run,
+                            va_hit,
+                            unsaid = ov_unsaid,
+                            route = ?ov_split_plan.route,
+                            "tail_overlap: held_spans / unsaid diagnostic"
+                        );
+                    }
+                }
             }
             crate::submitzones::to(crate::submitzones::Place::Execute);
             crate::watchdog::mark(crate::watchdog::SUBMIT, crate::watchdog::SUBMIT_EXEC);
@@ -34230,8 +34278,6 @@ impl Host {
                         Some("gpu_write")
                     } else if runs.iter().any(|l| l.has_raw_backs.load(Ordering::Relaxed)) {
                         Some("raw_backs")
-                    } else if runs.iter().any(|l| l.has_readback_objs.load(Ordering::Relaxed)) {
-                        Some("readback_objs")
                     } else if runs.iter().any(|l| l.has_texture_backs.load(Ordering::Relaxed)) {
                         Some("tex_backs")
                     } else if runs.iter().any(|l| l.has_after_signal.load(Ordering::Relaxed)) {
