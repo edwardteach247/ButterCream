@@ -4047,6 +4047,22 @@ impl Found {
     }
 }
 
+/// True once a mip handle's backing `Hosted` texture has had its first upload/copy
+/// batch submitted (`sent_submission() != 0`), or for non-mip / virtual entries
+/// (virtual mip-in readiness is gated separately by `virtual_min_lod()`).
+/// Prevents `lookup()` / `hold()` (`SHOWED_OTHER`, `SHOWED_COPIED`) / `hold_batch()`
+/// from exposing unwritten recycled `CREATE_NOT_ZEROED` D3D12MA memory while a
+/// first `Op::Shows` sits in `r.entries` behind a paced `mips_send` cut.
+#[inline]
+fn mip_entry_visible(address: u64, hosted: &Hosted) -> bool {
+    !crate::mips::is_handle(address) || hosted.is_virtual() || hosted.sent_submission() != 0
+}
+
+#[inline]
+fn should_invalidate_on_sent(promoted: bool, is_virtual: bool, is_active_entry: bool) -> bool {
+    promoted || (!is_virtual && is_active_entry)
+}
+
 /// [`lookup`], in the registry as it stands under its lock.
 fn find(r: &Registry, view: &View) -> Found {
     let View::Placed(false, resource, desc) = view else { return Found::none(Miss::Other, None) };
@@ -4056,6 +4072,9 @@ fn find(r: &Registry, view: &View) -> Found {
     }
     let key = crate::resource::placed_desc_key(resource);
     let e = match r.entries.get(&address) {
+        Some(e) if e.key == key && !mip_entry_visible(address, &e.hosted) => {
+            return Found::none(Miss::Creation, Some(CREATION_NULL));
+        }
         Some(e) if e.key == key => e,
         Some(_) => return Found::none(Miss::Other, Some(NO_TEXTURE_OTHER)),
         None if crate::mips::is_handle(address) => return Found::none(Miss::Creation, Some(CREATION_NULL)),
@@ -4784,6 +4803,9 @@ pub(crate) fn hold_batch(items: &[BatchHoldInput<'_>], reverted: &[u64]) -> Vec<
                 (Found::none(Miss::NoMemory, None), None)
             } else {
                 match r.entries.get(&address) {
+                    Some(e) if e.key == new_key && !mip_entry_visible(address, &e.hosted) => {
+                        (Found::none(Miss::Creation, Some(CREATION_NULL)), None)
+                    }
                     Some(e) if e.key == new_key => {
                         let clamped = e.first != crate::resource::first_mip(desc);
                         let hosted = e.hosted.clone();
@@ -5668,7 +5690,12 @@ pub(crate) fn handle_sent_and_slots(shows: &[(u64, Arc<Hosted>)]) -> (Vec<u64>, 
         let mut all_slots = Vec::new();
         let mut remade_count = 0u64;
         for (handle, hosted) in shows {
-            if handle_sent_in(r, *handle, hosted) {
+            let promoted = handle_sent_in(r, *handle, hosted);
+            let is_active = !promoted
+                && r.entries
+                    .get(handle)
+                    .is_some_and(|e| Arc::ptr_eq(&e.hosted, hosted));
+            if should_invalidate_on_sent(promoted, hosted.is_virtual(), is_active) {
                 made_handles.push(*handle);
             }
             if let Some(slots) = r.by_address.get(handle) {
@@ -9205,6 +9232,49 @@ mod reading_and_filled_tests {
         h.set_unlanded(true);
         h.set_sent(42);
         assert!(!h.unlanded());
+    }
+
+    #[test]
+    fn unsent_mip_handle_returns_creation_until_set_sent() {
+        let resource = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let key = crate::resource::placed_desc_key(&resource);
+        let Some(shape) = handle_shape(&key, 0) else { return };
+        let handle = crate::mips::HANDLE | (1u64 << 24) | 7u64;
+        let mut desc = [0u32; 16];
+        desc[1] = 2; // 2D SRV
+        desc[5] = u32::MAX;
+        desc[10] = handle as u32;
+        desc[11] = (handle >> 32) as u32;
+        let view = View::Placed(false, resource, desc);
+        let hosted = Hosted::dummy_for_test();
+
+        assert!(!mip_entry_visible(handle, &hosted));
+        assert!(mip_entry_visible(0x1000_0000, &hosted));
+        assert!(should_invalidate_on_sent(false, false, true));
+        assert!(!should_invalidate_on_sent(false, true, true));
+        assert!(should_invalidate_on_sent(true, true, false));
+        assert!(!should_invalidate_on_sent(false, false, false));
+
+        let mut reg = Registry::default();
+        reg.entries.insert(
+            handle,
+            Entry {
+                key,
+                first: 0,
+                serial: 1,
+                kind: LEVELS,
+                shape,
+                hosted: Arc::clone(&hosted),
+                hash: None,
+                frame: 1,
+                #[cfg(feature = "diagnostics")]
+                chain: Default::default(),
+            },
+        );
+        assert_eq!(find(&reg, &view).texture.err(), Some(Miss::Creation));
+        hosted.set_sent(9);
+        assert!(mip_entry_visible(handle, &hosted));
+        assert!(find(&reg, &view).texture.is_ok());
     }
 
     #[test]
