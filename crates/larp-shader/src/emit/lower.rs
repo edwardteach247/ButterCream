@@ -27496,8 +27496,10 @@ impl<'a> Lower<'a> {
             let Operand::Vector { reg, .. } = *data else {
                 return Err("image store data");
             };
-            let int_store =
-                !*d16 && (uint_image || self.image_store_written_as_int(inst, (b, i)));
+            let int_store = !*d16
+                && (uint_image
+                    || self.image_store_written_as_int(inst, (b, i))
+                    || self.has_int_image_store_on(src, (b, i)));
             let lit = self.shadow_lit == Some(ShadowLit::Tracer) && self.lit_atlas_store(inst, site);
             let mut vals = Vec::new();
             for k in 0..4u8 {
@@ -28707,6 +28709,97 @@ impl<'a> Lower<'a> {
         false
     }
 
+    /// Whether any other non-d16 `image_store` on the same image descriptor `src`
+    /// (directly or via the same fixed table slot) is proven integer-only. A UAV
+    /// descriptor has a single `DXGI_FORMAT`, so proving one store integer proves all
+    /// stores through that descriptor integer (avoids mixed `textureStore.i32`/`.f32`
+    /// and `NanGuard::RawStore` bitmask corruption such as `11eeb27c` slices `1..12`).
+    fn has_int_image_store_on(&self, src: &Source, cur: (usize, usize)) -> bool {
+        let place = self.table_place(src);
+        for (b, block) in self.x.p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if (b, i) == cur || inst.name() != "image_store" {
+                    continue;
+                }
+                let Some(&other) = self.descriptors.get(&((b, i), false)) else {
+                    continue;
+                };
+                if (other == src || (place.is_some() && self.table_place(other) == place))
+                    && self.image_store_written_as_int(inst, (b, i))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether every non-read LDS write in this program is integer-only (at least one
+    /// commutative 32-bit integer LDS atomic, no buffer/flat-to-LDS loads, and no float
+    /// `ds_write*` / float atomic values). Used so `ds_read_b32` / `ds_read2_b32` feeding
+    /// an integer UAV `image_store` (e.g. `bad01f53` depth-slice occupancy mask `c240`)
+    /// lowers as `textureStore.i32` instead of `textureStore.f32` + `NanGuard::RawStore`.
+    fn lds_is_int_only(&self) -> bool {
+        let mut saw_atomic = false;
+        for (b, block) in self.x.p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                match lds_use(inst) {
+                    LdsUse::None | LdsUse::Read | LdsUse::Barrier => continue,
+                    LdsUse::CommAtomic(kind) => {
+                        let Fields::Ds { data, gds: false, .. } = &inst.fields else {
+                            return false;
+                        };
+                        // `ds_add_u32` (0) and bitwise atomics `ds_or`/`ds_and`/`ds_xor` (1..=3)
+                        // operate on integer counters/bitmasks; min/max atomics (4..=7) must
+                        // also prove integer operand origin so float-bit reductions stay `f32`.
+                        if kind > 3 {
+                            let mut roots = Vec::new();
+                            for op in data {
+                                let Operand::Vector { reg, .. } = *op else {
+                                    return false;
+                                };
+                                let Some(v) = inst.read(Reg::V(reg)) else {
+                                    return false;
+                                };
+                                roots.push((v, true));
+                            }
+                            if roots.is_empty()
+                                || !self.val_is_int_only(&roots, (b, i), false, false, false)
+                            {
+                                return false;
+                            }
+                        }
+                        saw_atomic = true;
+                    }
+                    LdsUse::Write => {
+                        let Fields::Ds { data, gds: false, .. } = &inst.fields else {
+                            return false;
+                        };
+                        if !matches!(inst.name(), "ds_write_b32" | "ds_write2_b32") {
+                            return false;
+                        }
+                        let mut roots = Vec::new();
+                        for op in data {
+                            let Operand::Vector { reg, .. } = *op else {
+                                return false;
+                            };
+                            let Some(v) = inst.read(Reg::V(reg)) else {
+                                return false;
+                            };
+                            roots.push((v, true));
+                        }
+                        if roots.is_empty()
+                            || !self.val_is_int_only(&roots, (b, i), false, true, true)
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        saw_atomic
+    }
+
     /// Whether `inst` is a non-d16 `image_store` whose stored channels are produced exclusively
     /// by integer operations or integer constants (`02-larpcity d35c29981`, `#1072`).
     /// Preserves ambiguous literals (`0x00000001..=0x007fffff` subnormals), float
@@ -28725,15 +28818,30 @@ impl<'a> Lower<'a> {
         if *d16 || inst.name() != "image_store" || *dmask != 0xF {
             return false;
         }
-        let p = self.x.p;
-        let mut seen = HashSet::new();
-        let mut work = Vec::new();
+        let mut roots = Vec::new();
         for k in 0..4u8 {
             let Some(v) = inst.read(Reg::V(reg + k)) else {
                 return false;
             };
-            if seen.insert((v, true)) {
-                work.push((v, true));
+            roots.push((v, true));
+        }
+        self.val_is_int_only(&roots, store, true, false, false)
+    }
+
+    fn val_is_int_only(
+        &self,
+        roots: &[(crate::ir::Value, bool)],
+        site: (usize, usize),
+        allow_lds: bool,
+        allow_zero_or_mask_init: bool,
+        allow_empty_int: bool,
+    ) -> bool {
+        let p = self.x.p;
+        let mut seen = HashSet::new();
+        let mut work = Vec::new();
+        for &(v, local) in roots {
+            if seen.insert((v, local)) {
+                work.push((v, local));
             }
         }
         let mut saw_int = false;
@@ -28761,17 +28869,24 @@ impl<'a> Lower<'a> {
             else {
                 return false;
             };
-            let local = local && b == store.0 && di < store.1;
+            let local = local && b == site.0 && di < site.1;
             if def
                 .writes
                 .iter()
                 .any(|&(r, w)| w == val && matches!(r, Reg::V(_)))
                 && let Some(g) = self.x.st.guards[b][di]
-                && !(local && self.x.st.guards[store.0][store.1] == Some(g))
+                && !(local && self.x.st.guards[site.0][site.1] == Some(g))
             {
                 return false;
             }
             if is_int_only_producer(def) {
+                saw_int = true;
+                continue;
+            }
+            if allow_lds
+                && matches!(def.name(), "ds_read_b32" | "ds_read2_b32")
+                && self.lds_is_int_only()
+            {
                 saw_int = true;
                 continue;
             }
@@ -28803,6 +28918,9 @@ impl<'a> Lower<'a> {
                         }
                     }
                     Operand::Const(_) => return false,
+                    Operand::Literal(lit)
+                        if allow_zero_or_mask_init
+                            && matches!(lit, 0 | 0xFFFF | 0xFFFF_FFFF) => {}
                     Operand::Literal(_) if !is_bitwise => return false,
                     Operand::Literal(_) => {}
                     Operand::Vector { reg: sr, .. } => {
@@ -28825,7 +28943,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        saw_int
+        saw_int || allow_empty_int
     }
 
     /// Whether `inst` is an `image_load`/`image_load_mip` (non-d16) whose
@@ -36917,7 +37035,7 @@ mod fn2_p4_w3_tests {
                 ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
             ]
         };
-        let emit_uav = |body: &[u32], lowering: Lowering| -> Vec<String> {
+        let emit_uav_rsrc = |body: &[u32], lowering: Lowering, rsrc2: u32| -> Vec<String> {
             let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
             words.extend_from_slice(&s_load_x4(8, 4));
             words.extend_from_slice(&s_load_x8(16, 6));
@@ -36941,7 +37059,7 @@ mod fn2_p4_w3_tests {
                     UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0, lower_bound: 6, stride: 4, dwords: 8, user_data: 6, slot: 2 },
                     UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 8, lower_bound: 7, stride: 4, dwords: 8, user_data: 6, slot: 2 },
                 ],
-                io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [64, 1, 1] }),
+                io: StageIo::Cs(ComputeIo { rsrc2, threads: [64, 1, 1] }),
                 code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
             };
             let _l = enter_lowering(lowering);
@@ -36957,6 +37075,7 @@ mod fn2_p4_w3_tests {
             .dxil;
             int_image_load_tests::dxil_names(&dxil)
         };
+        let emit_uav = |body: &[u32], lowering: Lowering| emit_uav_rsrc(body, lowering, 0);
         let def = Lowering::default();
 
         // 1. Integer ALU -> textureStore.i32
@@ -37027,6 +37146,55 @@ mod fn2_p4_w3_tests {
                 .iter()
                 .any(|n| n == "dx.op.textureStore.f32")
         );
+
+        // 7. Same-UAV propagation: one proven int store promotes sibling stores on the same UAV
+        let mut sibling_int = vec![
+            vop1(0x007, 5, 256 + 1),
+            vop1(0x001, 6, 256 + 5),
+            vop1(0x001, 7, 256 + 5),
+            vop1(0x001, 8, 256 + 5),
+        ];
+        sibling_int.extend_from_slice(&img_store(5, 1, 16));
+        sibling_int.extend([
+            vop1(0x001, 5, 255),
+            0x0000_0001, // ambiguous literal on second store to the same descriptor
+            vop1(0x001, 6, 256 + 5),
+            vop1(0x001, 7, 256 + 5),
+            vop1(0x001, 8, 256 + 5),
+        ]);
+        sibling_int.extend_from_slice(&img_store(5, 1, 16));
+        let names = emit_uav(&sibling_int, def);
+        assert!(names.iter().any(|n| n == "dx.op.textureStore.i32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureStore.f32"), "{names:?}");
+
+        // 8. Integer-only LDS (ds_write_b32(0) + ds_or_b32 + ds_read_b32) -> textureStore.i32;
+        //    float LDS write (1.0f) keeps textureStore.f32
+        let ds_write = |addr: u8, data: u8| [0xD834_0000u32, ((data as u32) << 8) | addr as u32];
+        let ds_or = |addr: u8, data: u8| [0xD828_0000u32, ((data as u32) << 8) | addr as u32];
+        let ds_read = |dst: u8, addr: u8| [0xD8D8_0000u32, ((dst as u32) << 24) | addr as u32];
+        let s_barrier = 0xBF8A_0000u32;
+        let mut int_lds = vec![vop1(0x001, 9, 128), vop1(0x001, 10, 128)];
+        int_lds.extend_from_slice(&ds_write(9, 10));
+        int_lds.push(vop1(0x007, 11, 256 + 1));
+        int_lds.extend_from_slice(&ds_or(9, 11));
+        int_lds.push(s_barrier);
+        int_lds.extend_from_slice(&ds_read(5, 9));
+        int_lds.extend([vop1(0x001, 6, 256 + 5), vop1(0x001, 7, 256 + 5), vop1(0x001, 8, 256 + 5)]);
+        int_lds.extend_from_slice(&img_store(5, 1, 16));
+        let names = emit_uav_rsrc(&int_lds, def, 1 << 15);
+        assert!(names.iter().any(|n| n == "dx.op.textureStore.i32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureStore.f32"), "{names:?}");
+
+        let mut float_lds = vec![vop1(0x001, 9, 128), vop1(0x001, 10, 242)]; // 1.0f
+        float_lds.extend_from_slice(&ds_write(9, 10));
+        float_lds.push(vop1(0x007, 11, 256 + 1));
+        float_lds.extend_from_slice(&ds_or(9, 11));
+        float_lds.push(s_barrier);
+        float_lds.extend_from_slice(&ds_read(5, 9));
+        float_lds.extend([vop1(0x001, 6, 256 + 5), vop1(0x001, 7, 256 + 5), vop1(0x001, 8, 256 + 5)]);
+        float_lds.extend_from_slice(&img_store(5, 1, 16));
+        let names = emit_uav_rsrc(&float_lds, def, 1 << 15);
+        assert!(names.iter().any(|n| n == "dx.op.textureStore.f32"), "{names:?}");
     }
 
     #[test]
