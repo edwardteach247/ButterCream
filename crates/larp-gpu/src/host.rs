@@ -34160,7 +34160,22 @@ impl Host {
                         && ov_split_plan.route
                             == larp_rendergraph::overlap::SplitQueueRoute::TailGraphics
                     {
-                        to.cancel_active_end();
+                        let keep_open_for_phase2 = queue == crate::queues::GRAPHICS
+                            && runs.iter().any(|l| l.has_rr_eval())
+                            && !runs.iter().any(|l| {
+                                l.has_rt_boundary.load(Ordering::Relaxed)
+                                    || l.has_raw_backs.load(Ordering::Relaxed)
+                                    || l.has_readback_objs.load(Ordering::Relaxed)
+                            });
+                        if keep_open_for_phase2 {
+                            // Inline DIRECT DLSS-RR stays on GRAPHICS for NGX safety,
+                            // but leaves the tail open so Phase 2 pure post-FX/UI lists
+                            // can execute on TailGraphics behind `execute_tail_list`'s
+                            // `GRAPHICS -> hand` fence (`NS3-9.2`).
+                            to.defer_tail_open_on_graphics();
+                        } else {
+                            to.cancel_active_end();
+                        }
                     }
                     if rt_at.is_empty() {
                         self.send_groups(&mut submitted, queue, &lists, &ends, jobs)
@@ -45896,14 +45911,18 @@ impl Host {
                         for plane in &over {
                             present_reads.push(std::ptr::from_ref(plane.0) as usize as u64);
                         }
-                        let tail_fence = match to.tail_fence_domain() {
-                            presentq::TailFenceDomain::PresentCopyDone => {
-                                to.last_tail_copy_fence()
+                        let tail_fence = if to.has_tail_submitted_this_frame() {
+                            match to.tail_fence_domain() {
+                                presentq::TailFenceDomain::PresentCopyDone => {
+                                    to.last_tail_copy_fence()
+                                }
+                                presentq::TailFenceDomain::ComputeFence => {
+                                    to.last_rr_compute_fence()
+                                }
+                                presentq::TailFenceDomain::None => 0,
                             }
-                            presentq::TailFenceDomain::ComputeFence => {
-                                to.last_rr_compute_fence()
-                            }
-                            presentq::TailFenceDomain::None => 0,
+                        } else {
+                            0
                         };
                         if tail_fence > 0 {
                             let _ = to.finalize_split_tail(tail_fence, &present_reads);

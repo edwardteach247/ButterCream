@@ -1888,6 +1888,14 @@ impl CrossFrameSplitter {
         }
     }
 
+    /// Marks the active tail window as opened on `EngineGraphics` (e.g. inline
+    /// `DIRECT` DLSS-RR eval kept on `GRAPHICS`), deferring `tail_routed_any`
+    /// until a real Phase 2 list actually executes on `TailGraphics` (`NS3-9.2`).
+    #[inline]
+    pub fn set_tail_routed_any(&mut self, routed: bool) {
+        self.tail_routed_any = routed;
+    }
+
     /// Plans queue routing, cross-queue waits, twin snapshots/restores, and deferred
     /// exposure actions for one submission.
     #[allow(clippy::too_many_arguments)]

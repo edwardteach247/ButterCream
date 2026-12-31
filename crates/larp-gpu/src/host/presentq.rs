@@ -1157,6 +1157,7 @@ pub(crate) struct TailOverlapRuntime {
     /// an in-flight `PresentCopyDone` fence (`NS3-9.2`).
     last_tail_copy_fence: AtomicU64,
     last_rr_compute_fence: AtomicU64,
+    tail_submitted_this_frame: AtomicBool,
     next_tail_epoch: AtomicU64,
     retired_twins: TwinRetirementQueue<ID3D12Resource>,
 }
@@ -1179,6 +1180,7 @@ impl TailOverlapRuntime {
             last_tail_domain: std::sync::atomic::AtomicU8::new(TailFenceDomain::None as u8),
             last_tail_copy_fence: AtomicU64::new(0),
             last_rr_compute_fence: AtomicU64::new(0),
+            tail_submitted_this_frame: AtomicBool::new(false),
             next_tail_epoch: AtomicU64::new(1),
             retired_twins: TwinRetirementQueue::new(),
         }
@@ -1202,7 +1204,34 @@ impl TailOverlapRuntime {
             }
             self.last_tail_domain
                 .store(domain as u8, std::sync::atomic::Ordering::Release);
+            self.tail_submitted_this_frame.store(true, std::sync::atomic::Ordering::Release);
+            self.planner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .splitter
+                .set_tail_routed_any(true);
         }
+    }
+
+    /// True iff a real overlapped tail list executed during the current frame (`NS3-9.2`).
+    /// Prevents `Present` from finalizing against a stale Frame N-1 fence.
+    #[inline]
+    pub(crate) fn has_tail_submitted_this_frame(&self) -> bool {
+        self.tail_submitted_this_frame.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Keeps the active tail open after an inline `DIRECT` DLSS-RR submission executes
+    /// on `GRAPHICS` (required to keep opaque NGX eval/scratch off `TailGraphics`) so
+    /// subsequent pure Phase 2 post-FX/UI lists can still route to `TailGraphics`
+    /// behind `execute_tail_list`'s `GRAPHICS -> hand` fence (`NS3-9.2`).
+    pub(crate) fn defer_tail_open_on_graphics(&self) {
+        self.tail_submitted_this_frame.store(false, std::sync::atomic::Ordering::Release);
+        self.planner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .splitter
+            .set_tail_routed_any(false);
+        self.end_active.store(true, Relaxed);
     }
 
     /// Latest submitted `PresentCopyDone` / `TailQueue::done` fence value.
@@ -1351,6 +1380,7 @@ impl TailOverlapRuntime {
         present_reads: &[u64],
     ) -> TailFinalizeResult {
         self.end_active.store(false, Relaxed);
+        self.tail_submitted_this_frame.store(false, std::sync::atomic::Ordering::Release);
         let mut guard = self.planner.lock().unwrap_or_else(|e| e.into_inner());
         let p = &mut *guard;
         p.splitter
@@ -1643,6 +1673,7 @@ impl TailOverlapRuntime {
             .store(0, std::sync::atomic::Ordering::Release);
         self.eligible_cached.store(false, Relaxed);
         self.end_active.store(false, Relaxed);
+        self.tail_submitted_this_frame.store(false, std::sync::atomic::Ordering::Release);
         self.gate.lock().unwrap_or_else(|e| e.into_inner()).on_resize_or_format_change();
         let (pending_job, retired) = {
             let mut guard = self.planner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1678,6 +1709,7 @@ impl TailOverlapRuntime {
             .store(0, std::sync::atomic::Ordering::Release);
         self.eligible_cached.store(false, Relaxed);
         self.end_active.store(false, Relaxed);
+        self.tail_submitted_this_frame.store(false, std::sync::atomic::Ordering::Release);
         if self.remaps_applied.swap(false, std::sync::atomic::Ordering::AcqRel) {
             crate::descriptor::stage::clear_all_twin_slot_remaps();
         }
@@ -1705,6 +1737,7 @@ impl TailOverlapRuntime {
 
     pub(crate) fn cancel_active_end(&self) {
         self.end_active.store(false, Relaxed);
+        self.tail_submitted_this_frame.store(false, std::sync::atomic::Ordering::Release);
         let job = {
             let mut guard = self.planner.lock().unwrap_or_else(|e| e.into_inner());
             let p = &mut *guard;
@@ -2231,6 +2264,66 @@ mod tests {
         assert_eq!(rt.tail_fence_domain(), TailFenceDomain::None);
         assert_eq!(rt.last_tail_copy_fence(), 0);
         assert_eq!(rt.last_rr_compute_fence(), 0);
+        assert!(!rt.has_tail_submitted_this_frame());
+    }
+
+    #[test]
+    fn ns3_92_direct_rr_deferred_open_does_not_self_cancel_or_use_stale_fence() {
+        use larp_rendergraph::overlap::SplitQueueRoute;
+        let rt = TailOverlapRuntime::new(false);
+        for _ in 0..RR_STEADY_WARMUP_FRAMES {
+            let _ = rt.evaluate_frame(clean_overlap_inputs());
+        }
+        // Seed a stale Frame N-1 PresentCopyDone fence.
+        rt.record_tail_submitted(TailFenceDomain::PresentCopyDone, 77);
+        assert!(rt.has_tail_submitted_this_frame());
+
+        // Frame N opens with inline DIRECT DLSS-RR kept on GRAPHICS (defer_tail_open_on_graphics).
+        let mut rr_direct = SubmitListDesc {
+            is_compute: false,
+            is_rr_compute: false,
+            is_rr_tail_direct: true,
+            ..Default::default()
+        };
+        rr_direct.touch.record_write_tex(99);
+        let p0 = rt.plan_submit(false, 77, &mut rr_direct);
+        assert_eq!(p0.route, SplitQueueRoute::TailGraphics);
+        rt.defer_tail_open_on_graphics();
+        assert!(rt.has_active_end());
+        assert!(!rt.has_tail_submitted_this_frame());
+
+        // Finalizing before any Phase 2 TailGraphics list ran must NOT bump ends_ov.
+        let fin_none = rt.finalize_split_tail(77, &[99]);
+        assert!(!fin_none.overlapped);
+        assert_eq!(rt.snapshot_counters().ends_overlapped, 0);
+
+        // Re-open Frame N, defer on GRAPHICS, then route a real Phase 2 post-FX list.
+        let mut rr_direct2 = SubmitListDesc {
+            is_compute: false,
+            is_rr_compute: false,
+            is_rr_tail_direct: true,
+            ..Default::default()
+        };
+        rr_direct2.touch.record_write_tex(99);
+        let _ = rt.plan_submit(false, 77, &mut rr_direct2);
+        rt.defer_tail_open_on_graphics();
+
+        let mut postfx = SubmitListDesc {
+            is_compute: false,
+            is_postfx_or_ui_tail: true,
+            ..Default::default()
+        };
+        postfx.touch.record_read_tex(99, larp_rendergraph::overlap::ReadKind::View(0));
+        let p1 = rt.plan_submit(false, 77, &mut postfx);
+        assert_eq!(p1.route, SplitQueueRoute::TailGraphics);
+        rt.record_tail_submitted(TailFenceDomain::PresentCopyDone, 78);
+        assert!(rt.has_tail_submitted_this_frame());
+
+        let fin_ok = rt.finalize_split_tail(78, &[99]);
+        assert!(fin_ok.overlapped);
+        assert_eq!(fin_ok.tail_fence, 78);
+        assert_eq!(rt.snapshot_counters().ends_overlapped, 1);
+        assert!(!rt.has_tail_submitted_this_frame());
     }
 
     #[test]
