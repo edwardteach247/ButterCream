@@ -2033,8 +2033,6 @@ impl CrossFrameSplitter {
         if !self.in_tail
             && !desc.is_compute
             && desc.is_rr_tail_direct
-            && !desc.has_rt_boundary
-            && !desc.has_cpu_readback
             && !desc.is_unsaid
         {
             if self.tail_in_flight && self.last_end_fence != 0 && !self.engine_waited_tail {
