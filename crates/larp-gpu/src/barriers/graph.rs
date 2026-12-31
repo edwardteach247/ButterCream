@@ -392,7 +392,15 @@ pub(super) const C_RG_SYNC_SPLITS_EMITTED: usize = 47;
 pub(super) const C_RG_ASYNC_WINDOWS_EXECUTED: usize = 48;
 pub(super) const C_RG_DIRECT_SUMMARIES_FED: usize = 49;
 pub(super) const C_RG_BRIDGE_LAYOUT_RECONCILED: usize = 50;
-const COUNTERS: usize = 51;
+pub(super) const C_RG_ASYNC_CFB_DISCARD: usize = 51;
+pub(super) const C_RG_ASYNC_CFB_EMPTY: usize = 52;
+pub(super) const C_RG_ASYNC_CFB_UNKNOWN_SPAN: usize = 53;
+pub(super) const C_RG_ASYNC_CFB_HAZ_TITLE_VA: usize = 54;
+pub(super) const C_RG_ASYNC_CFB_HAZ_UNSPANNED: usize = 55;
+pub(super) const C_RG_ASYNC_CFB_HAZ_REAL: usize = 56;
+pub(super) const C_RG_ASYNC_CFB_RG_ZERO: usize = 57;
+pub(super) const C_RG_ASYNC_CFB_TRIM: usize = 58;
+const COUNTERS: usize = 59;
 
 /// Stage-0 telemetry proving `larp_rendergraph::CompiledSchedule` is executed
 /// live rather than discarded (`NS3-3.2`).
@@ -547,6 +555,17 @@ pub(super) fn report(frames: f64) {
                 vals[C_RG_ASYNC_FB_RT_OR_JOB],
                 vals[C_RG_ASYNC_FB_EMPTY_DAG],
                 vals[C_RG_ASYNC_FB_NO_COMPUTE_PASSES]
+            ),
+            conflict_breakdown = format_args!(
+                "discard={:.1},empty={:.1},unk_span={:.1},title_va={:.1},haz_unsp={:.1},haz_real={:.1},rg_zero={:.1},trim={:.1}",
+                vals[C_RG_ASYNC_CFB_DISCARD],
+                vals[C_RG_ASYNC_CFB_EMPTY],
+                vals[C_RG_ASYNC_CFB_UNKNOWN_SPAN],
+                vals[C_RG_ASYNC_CFB_HAZ_TITLE_VA],
+                vals[C_RG_ASYNC_CFB_HAZ_UNSPANNED],
+                vals[C_RG_ASYNC_CFB_HAZ_REAL],
+                vals[C_RG_ASYNC_CFB_RG_ZERO],
+                vals[C_RG_ASYNC_CFB_TRIM]
             ),
             "barriers: async-compute overlap per frame over the last 30 s"
         );
@@ -5339,6 +5358,7 @@ pub(crate) fn build_dag_from_batches_with_runs(
                 });
             }
             let kind = if is_cmp == Some(true)
+                && !accs.is_empty()
                 && matches!(infer_batch_pass_kind(batch), PassKind::BarrierPass)
             {
                 PassKind::ComputePass
@@ -6130,6 +6150,7 @@ pub(crate) fn plan_submission_async_overlap(
         decision.route_submission_to_compute = false;
         decision.routed_async = 0;
         decision.fallback_reasons.push(AsyncFallbackReason::Conflict);
+        count(C_RG_ASYNC_CFB_RG_ZERO, 1);
     }
     if ctx.is_graphics && !pure_compute_submit && !decision.partial_windows.is_empty() {
         let (kept, dropped_conflict) = trim_partial_windows_cross_hazards(
@@ -6142,6 +6163,7 @@ pub(crate) fn plan_submission_async_overlap(
         if dropped_conflict {
             decision.fallback_reasons.push(AsyncFallbackReason::Conflict);
             count(AsyncFallbackReason::Conflict.counter_idx(), 1);
+            count(C_RG_ASYNC_CFB_TRIM, 1);
         }
         if kept != decision.partial_windows {
             decision.partial_windows = kept;
@@ -7939,7 +7961,13 @@ fn classify_async_compute_batches_with_opts(
             continue;
         }
         let accs = dag.pass_accesses(i);
-        if node.has_discard || (!pure_compute_submit && accs.is_empty()) {
+        if node.has_discard {
+            count(C_RG_ASYNC_CFB_DISCARD, 1);
+            verdicts[i] = AsyncPassVerdict::BlockedConflict;
+            continue;
+        }
+        if !pure_compute_submit && accs.is_empty() {
+            count(C_RG_ASYNC_CFB_EMPTY, 1);
             verdicts[i] = AsyncPassVerdict::BlockedConflict;
             continue;
         }
@@ -7958,13 +7986,23 @@ fn classify_async_compute_batches_with_opts(
             .get(pass_window[i])
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let conflicts = has_unknown_span
-            || window_direct.iter().any(|&di| {
-                dag.pass_accesses(di)
-                    .iter()
-                    .any(|&da| accs.iter().any(|&ca| async_access_conflicts(ca, da)))
-            });
-        if conflicts {
+        if has_unknown_span {
+            count(C_RG_ASYNC_CFB_UNKNOWN_SPAN, 1);
+            verdicts[i] = AsyncPassVerdict::BlockedConflict;
+        } else if let Some((ca, da)) = window_direct.iter().find_map(|&di| {
+            dag.pass_accesses(di).iter().find_map(|&da| {
+                accs.iter()
+                    .find(|&&ca| async_access_conflicts(ca, da))
+                    .map(|&ca| (ca, da))
+            })
+        }) {
+            if ca.dep.resource == TITLE_VA_NS && da.dep.resource == TITLE_VA_NS {
+                count(C_RG_ASYNC_CFB_HAZ_TITLE_VA, 1);
+            } else if ca.dep.span.is_none() || da.dep.span.is_none() {
+                count(C_RG_ASYNC_CFB_HAZ_UNSPANNED, 1);
+            } else {
+                count(C_RG_ASYNC_CFB_HAZ_REAL, 1);
+            }
             verdicts[i] = AsyncPassVerdict::BlockedConflict;
         } else {
             raw_eligible[i] = true;
