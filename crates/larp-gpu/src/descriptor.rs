@@ -6750,7 +6750,7 @@ fn copy_run<'a>(
     }
     let skip_persistent_mirror = host::should_skip_persistent_mirror_run(
         kind == VIEWS_KIND,
-        kind == VIEWS_KIND && crate::grc_flush::persistent_bindless_tracking_active(),
+        kind == VIEWS_KIND && crate::grc_flush::mirror_persistent_tables_active(),
     );
     let persistent_skipped = if let Some((heap, base)) = resolved {
         if u64::from(base) + u64::from(count) <= u64::from(heap.desc.count)

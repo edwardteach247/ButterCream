@@ -7252,6 +7252,13 @@ fn view_object_addr(view: &View) -> u64 {
                 }
                 return need_view.then_some(view);
             };
+            if fresh_phys && self.indirection.is_some() {
+                super::indirection::note_make_from_fresh_phys(
+                    by == By::Write,
+                    for_draw,
+                    crate::tablefill::persistent_slot(handle),
+                );
+            }
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
                 drawstat::add(drawstat::MADE_BUFFERS, u64::from(view.is_buffer()));
@@ -7637,6 +7644,11 @@ fn view_object_addr(view: &View) -> u64 {
             self.store_made(index, 0);
             return;
         };
+        if fresh_phys && self.indirection.is_some() {
+            super::indirection::note_apply_resolved_fresh_phys(
+                crate::tablefill::persistent_slot(handle),
+            );
+        }
         #[cfg(feature = "diagnostics")]
         {
             use crate::nullviews as n;

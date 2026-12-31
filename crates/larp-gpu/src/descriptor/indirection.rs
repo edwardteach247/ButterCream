@@ -11,6 +11,110 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
 
+const LIVE_MILESTONES: [u32; 3] = [250_000, 400_000, 550_000];
+static LIVE_MILESTONE_MASK: AtomicU8 = AtomicU8::new(0);
+static ALLOC_BY_WRITE: AtomicU64 = AtomicU64::new(0);
+static ALLOC_BY_DRAW: AtomicU64 = AtomicU64::new(0);
+static ALLOC_BY_OTHER: AtomicU64 = AtomicU64::new(0);
+static ALLOC_PERSISTENT_MIRROR: AtomicU64 = AtomicU64::new(0);
+static ALLOC_DIRECT_TABLES: AtomicU64 = AtomicU64::new(0);
+static ALLOC_TABLE_PLAN_INDEXED: AtomicU64 = AtomicU64::new(0);
+static ALLOC_MAKE_FROM_WITH: AtomicU64 = AtomicU64::new(0);
+static ALLOC_APPLY_RESOLVED: AtomicU64 = AtomicU64::new(0);
+static ALLOC_DISCARDED: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// `0` = none, `1` = `State::direct_tables` (`plan.table_used`),
+    /// `2` = `State::direct_tables` (`table_plan.indexed`).
+    static DIRECT_TABLE_SCOPE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// RAII thread-local tag attributing `fresh_phys` allocations inside
+/// `State::direct_tables` for the one-shot `250k / 400k / 550k` live-slot log.
+pub(crate) struct DirectTableAllocScope(u8);
+
+impl DirectTableAllocScope {
+    #[inline(always)]
+    pub(crate) fn enter(indexed: bool) -> Self {
+        let prev = DIRECT_TABLE_SCOPE.with(|c| c.replace(if indexed { 2 } else { 1 }));
+        Self(prev)
+    }
+}
+
+impl Drop for DirectTableAllocScope {
+    #[inline(always)]
+    fn drop(&mut self) {
+        DIRECT_TABLE_SCOPE.with(|c| c.set(self.0));
+    }
+}
+
+/// Records caller attribution for a `fresh_phys == true` allocation from
+/// `HostHeap::make_from_with` (`BNT-105` saturation diagnostics).
+#[inline(always)]
+pub(crate) fn note_make_from_fresh_phys(
+    is_write: bool,
+    is_draw: bool,
+    is_persistent_slot: bool,
+) {
+    ALLOC_MAKE_FROM_WITH.fetch_add(1, Ordering::Relaxed);
+    if is_write {
+        ALLOC_BY_WRITE.fetch_add(1, Ordering::Relaxed);
+    } else if is_draw {
+        ALLOC_BY_DRAW.fetch_add(1, Ordering::Relaxed);
+    } else {
+        ALLOC_BY_OTHER.fetch_add(1, Ordering::Relaxed);
+    }
+    if is_persistent_slot {
+        ALLOC_PERSISTENT_MIRROR.fetch_add(1, Ordering::Relaxed);
+    }
+    let scope = DIRECT_TABLE_SCOPE.with(|c| c.get());
+    if scope != 0 {
+        ALLOC_DIRECT_TABLES.fetch_add(1, Ordering::Relaxed);
+        if scope == 2 {
+            ALLOC_TABLE_PLAN_INDEXED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Records caller attribution for a `fresh_phys == true` allocation from
+/// `HostHeap::apply_resolved` (`BNT-105` saturation diagnostics).
+#[inline(always)]
+pub(crate) fn note_apply_resolved_fresh_phys(is_persistent_slot: bool) {
+    ALLOC_APPLY_RESOLVED.fetch_add(1, Ordering::Relaxed);
+    if is_persistent_slot {
+        ALLOC_PERSISTENT_MIRROR.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn log_live_milestone_cold(live: u32, phys_cap: u32, quarantined: u32) {
+    for (idx, &threshold) in LIVE_MILESTONES.iter().enumerate() {
+        if live < threshold {
+            break;
+        }
+        let bit = 1u8 << idx;
+        if (LIVE_MILESTONE_MASK.fetch_or(bit, Ordering::Relaxed) & bit) == 0 {
+            tracing::warn!(
+                milestone = threshold,
+                live,
+                phys_cap,
+                quarantined,
+                by_write = ALLOC_BY_WRITE.load(Ordering::Relaxed),
+                by_draw = ALLOC_BY_DRAW.load(Ordering::Relaxed),
+                by_other = ALLOC_BY_OTHER.load(Ordering::Relaxed),
+                persistent_mirror = ALLOC_PERSISTENT_MIRROR.load(Ordering::Relaxed),
+                direct_tables = ALLOC_DIRECT_TABLES.load(Ordering::Relaxed),
+                table_plan_indexed = ALLOC_TABLE_PLAN_INDEXED.load(Ordering::Relaxed),
+                make_from_with = ALLOC_MAKE_FROM_WITH.load(Ordering::Relaxed),
+                apply_resolved = ALLOC_APPLY_RESOLVED.load(Ordering::Relaxed),
+                discarded = ALLOC_DISCARDED.load(Ordering::Relaxed),
+                "views: IndirectionTable live_phys milestone breakdown (BNT-105)"
+            );
+        }
+    }
+}
+
 /// Maximum virtual title view slots supported by the `4.75 MiB`
 /// `IndirectionTable` (`1,245,184 × 4 B = 4,980,736 B`; strictly `<= SLOT_STRIDES_COUNT`).
 pub(crate) const VIRTUAL_VIEWS_MAX: u32 = 1_245_184;
@@ -544,7 +648,16 @@ impl IndirectionTable {
                 Ordering::Relaxed,
             ) {
                 Ok(phys) => {
-                    self.live_phys.fetch_add(1, Ordering::Relaxed);
+                    let live = self.live_phys.fetch_add(1, Ordering::Relaxed) + 1;
+                    if live >= LIVE_MILESTONES[0]
+                        && LIVE_MILESTONE_MASK.load(Ordering::Relaxed) != 0b111
+                    {
+                        log_live_milestone_cold(
+                            live,
+                            self.phys_cap,
+                            self.quarantine_len.load(Ordering::Relaxed),
+                        );
+                    }
                     return Some((phys, true));
                 }
                 Err(actual) => next = actual,
@@ -555,7 +668,16 @@ impl IndirectionTable {
         for probe in 0..FREELIST_SHARDS {
             let shard = &self.shards[(start + probe) & (FREELIST_SHARDS - 1)];
             if let Some(phys) = self.pop_shard(shard) {
-                self.live_phys.fetch_add(1, Ordering::Relaxed);
+                let live = self.live_phys.fetch_add(1, Ordering::Relaxed) + 1;
+                if live >= LIVE_MILESTONES[0]
+                    && LIVE_MILESTONE_MASK.load(Ordering::Relaxed) != 0b111
+                {
+                    log_live_milestone_cold(
+                        live,
+                        self.phys_cap,
+                        self.quarantine_len.load(Ordering::Relaxed),
+                    );
+                }
                 return Some((phys, true));
             }
         }
@@ -586,6 +708,7 @@ impl IndirectionTable {
     pub(crate) fn discard_unpublished(&self, phys: u32) {
         debug_assert!(phys < self.phys_cap);
         debug_assert_eq!(self.phys_to_virt[phys as usize].load(Ordering::Acquire), UNMAPPED);
+        ALLOC_DISCARDED.fetch_add(1, Ordering::Relaxed);
         self.live_phys.fetch_sub(1, Ordering::Relaxed);
         self.push_shard(&self.shards[(phys as usize) & (FREELIST_SHARDS - 1)], phys);
     }

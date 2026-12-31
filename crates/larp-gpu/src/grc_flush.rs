@@ -66,6 +66,35 @@ pub fn persistent_bindless_tracking_active() -> bool {
     )
 }
 
+/// Pure policy for whether `S-08` (`descriptor.rs:6751`) must mirror
+/// persistent title table copies eagerly instead of skipping them.
+/// Uncapped 1:1 native SM 6.6 and `LARP_VERIFY_FLUSH=1` stay eager;
+/// capped-heap `IndirectionTable` SM 6.6 defers persistent title table copies
+/// to `By::Draw` (`State::direct_tables` / `table_lists`), matching default
+/// `SM66=0` (`SATURATED=0`).
+#[inline(always)]
+const fn eval_mirror_persistent_tables(
+    direct_native: bool,
+    verify_flush: bool,
+    shader_direct_sm66: bool,
+    indirection_enabled: bool,
+) -> bool {
+    direct_native || verify_flush || (shader_direct_sm66 && !indirection_enabled)
+}
+
+/// Returns `true` when `S-08` (`descriptor.rs:6751`) must mirror persistent
+/// title table copies eagerly at `By::Write` instead of letting them go until
+/// `By::Draw` (`BNT-105` `f5304..f5320` world-entry saturation fix).
+#[inline(always)]
+pub fn mirror_persistent_tables_active() -> bool {
+    eval_mirror_persistent_tables(
+        direct_sm66_native_enabled(),
+        verify_flush_enabled(),
+        larp_shader::emit::direct_sm66_bindless(),
+        crate::descriptor::indirection::indirection_table_enabled(),
+    )
+}
+
 /// Pure policy for whether `By::Write` buffer descriptors materialize eagerly.
 /// Uncapped 1:1 native SM 6.6 (`!indirection_enabled`) stays eager so
 /// `ResourceDescriptorHeap` holds live descriptors directly. Capped-heap
@@ -3735,5 +3764,20 @@ mod tests {
         assert!(eval_eager_sm66_write_mirror(false, true, false));
         assert!(eval_eager_sm66_write_mirror(true, true, false));
         assert!(eval_eager_sm66_write_mirror(true, false, false));
+    }
+
+    #[test]
+    fn bnt105_mirror_persistent_tables_skips_on_indirection_heap() {
+        // Default OFF -> skip persistent table mirroring (`false`).
+        assert!(!eval_mirror_persistent_tables(false, false, false, false));
+        assert!(!eval_mirror_persistent_tables(false, false, false, true));
+        // Capped-heap `IndirectionTable` SM 6.6 -> MUST skip persistent table mirroring
+        // at `By::Write` so world-entry table copies never saturate the 770k physical heap.
+        assert!(!eval_mirror_persistent_tables(false, false, true, true));
+        // Uncapped 1:1 SM 6.6, native flush, or `LARP_VERIFY_FLUSH=1` -> stays eager.
+        assert!(eval_mirror_persistent_tables(false, false, true, false));
+        assert!(eval_mirror_persistent_tables(true, false, true, false));
+        assert!(eval_mirror_persistent_tables(true, false, false, true));
+        assert!(eval_mirror_persistent_tables(false, true, false, true));
     }
 }

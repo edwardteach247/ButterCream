@@ -13438,34 +13438,40 @@ impl State {
             use crate::descriptor::host::drawstat;
             drawstat::span(drawstat::TABLES, drawstat::TABLES_T)
         };
-        for u in &plan.table_used {
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-                continue;
-            };
-            let handle = table + u64::from(u.table_offset_dwords) * 4;
-            self.direct_table_handle(list, handle, u.kind, stores, u.slot, u.table_offset_dwords);
-        }
-        for table_plan in &plan.tables {
-            if table_plan.indexed.is_empty() {
-                continue;
-            }
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_plan.slot)) else {
-                continue;
-            };
-            for index in &table_plan.indexed {
-                let entry = self.indexed_entry(compute, index);
-                if entry >= LIST_MOST {
-                    continue;
-                }
-                if matches!(table_plan.named.get(entry as usize), Some(Some(_))) {
-                    continue;
-                }
-                let handle = table + u64::from(entry) * 32;
-                let Some(view) = crate::descriptor::view(handle) else {
+        {
+            let _scope = crate::descriptor::indirection::DirectTableAllocScope::enter(false);
+            for u in &plan.table_used {
+                let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
                     continue;
                 };
-                let kind = Self::resource_type_of_view(&view);
-                self.direct_table_handle(list, handle, kind, stores, table_plan.slot, entry * 8);
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                self.direct_table_handle(list, handle, u.kind, stores, u.slot, u.table_offset_dwords);
+            }
+        }
+        {
+            let _scope = crate::descriptor::indirection::DirectTableAllocScope::enter(true);
+            for table_plan in &plan.tables {
+                if table_plan.indexed.is_empty() {
+                    continue;
+                }
+                let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_plan.slot)) else {
+                    continue;
+                };
+                for index in &table_plan.indexed {
+                    let entry = self.indexed_entry(compute, index);
+                    if entry >= LIST_MOST {
+                        continue;
+                    }
+                    if matches!(table_plan.named.get(entry as usize), Some(Some(_))) {
+                        continue;
+                    }
+                    let handle = table + u64::from(entry) * 32;
+                    let Some(view) = crate::descriptor::view(handle) else {
+                        continue;
+                    };
+                    let kind = Self::resource_type_of_view(&view);
+                    self.direct_table_handle(list, handle, kind, stores, table_plan.slot, entry * 8);
+                }
             }
         }
     }
