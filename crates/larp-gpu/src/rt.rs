@@ -1709,6 +1709,9 @@ struct RecycledUav {
     resource: Option<ID3D12Resource>,
     cap: u64,
     drain_gen: u64,
+    /// `true` for `D3D12_RESOURCE_STATE_COMMON` snapshot slabs (`B-13`), which
+    /// recycle in `TRANSIENT_COMMON_POOL` so they never mix with UAV-state scratch.
+    common: bool,
 }
 // SAFETY: `ID3D12Resource` is free-threaded.
 unsafe impl Send for RecycledUav {}
@@ -1724,6 +1727,7 @@ struct TransientUavPool {
 /// drain so late buffer returns sampled before a pressure drain are dropped
 /// instead of refilling the emptied pool (`W23A-14`, ref `11-larp-rtx 06f656dc`).
 static TRANSIENT_UAV_DRAINS: AtomicU64 = AtomicU64::new(0);
+static TRANSIENT_COMMON_DRAINS: AtomicU64 = AtomicU64::new(0);
 static TRANSIENT_RT_IO_DRAINS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
@@ -1761,9 +1765,29 @@ static TRANSIENT_UAV_POOL: Mutex<TransientUavPool> = Mutex::new(TransientUavPool
     total_bytes: 0,
 });
 
+const TRANSIENT_COMMON_MAX_BYTES: u64 = 32 << 20;
+
+static TRANSIENT_COMMON_POOL: Mutex<TransientUavPool> = Mutex::new(TransientUavPool {
+    items: Vec::new(),
+    total_bytes: 0,
+});
+
 impl Drop for RecycledUav {
     fn drop(&mut self) {
         let Some(res) = self.resource.take() else { return };
+        if self.common {
+            let mut pool = TRANSIENT_COMMON_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if !return_allowed(self.drain_gen, TRANSIENT_COMMON_DRAINS.load(Ordering::Acquire)) {
+                return;
+            }
+            if pool.items.len() < TRANSIENT_UAV_MAX_ITEMS
+                && pool.total_bytes.saturating_add(self.cap) <= TRANSIENT_COMMON_MAX_BYTES
+            {
+                pool.total_bytes += self.cap;
+                pool.items.push((self.cap, res));
+            }
+            return;
+        }
         let vram = host().map_or(0, |h| h.adapter_memory());
         let limit = transient_uav_max_bytes_for(crate::cardmem::low_vram(), vram);
         let mut pool = TRANSIENT_UAV_POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1794,12 +1818,39 @@ fn take_transient_uav(size: u64, what: &'static str) -> Option<(ID3D12Resource, 
         if let Some(idx) = best {
             let (cap, res) = pool.items.swap_remove(idx);
             pool.total_bytes = pool.total_bytes.saturating_sub(cap);
-            return Some((res.clone(), RecycledUav { resource: Some(res), cap, drain_gen }));
+            return Some((res.clone(), RecycledUav { resource: Some(res), cap, drain_gen, common: false }));
         }
     }
     let cap = need.next_power_of_two().max(64 << 10);
     let res = buffer(cap, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, what)?;
-    Some((res.clone(), RecycledUav { resource: Some(res), cap, drain_gen }))
+    Some((res.clone(), RecycledUav { resource: Some(res), cap, drain_gen, common: false }))
+}
+
+/// Allocates or recycles a default-heap buffer in `D3D12_RESOURCE_STATE_COMMON`
+/// for `B-13` transient pool-vertex snapshots so `CopyBufferRegion` on GRAPHICS
+/// and `BuildRaytracingAccelerationStructure`/SRV reads on COMPUTE both promote
+/// implicitly from `COMMON` and decay back to `COMMON` with zero extra barriers.
+fn take_transient_common(size: u64, what: &'static str) -> Option<(ID3D12Resource, RecycledUav)> {
+    let need = size.max(256).next_multiple_of(256);
+    let drain_gen = TRANSIENT_COMMON_DRAINS.load(Ordering::Acquire);
+    {
+        let mut pool = TRANSIENT_COMMON_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let best = pool
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, (cap, _))| *cap >= need && *cap <= need.saturating_mul(4).max(512 << 10))
+            .min_by_key(|(_, (cap, _))| *cap)
+            .map(|(idx, _)| idx);
+        if let Some(idx) = best {
+            let (cap, res) = pool.items.swap_remove(idx);
+            pool.total_bytes = pool.total_bytes.saturating_sub(cap);
+            return Some((res.clone(), RecycledUav { resource: Some(res), cap, drain_gen, common: true }));
+        }
+    }
+    let cap = need.next_power_of_two().max(64 << 10);
+    let res = buffer(cap, D3D12_RESOURCE_STATE_COMMON, what)?;
+    Some((res.clone(), RecycledUav { resource: Some(res), cap, drain_gen, common: true }))
 }
 
 /// Bounded free-list of recycled RT compute-output buffers (`decoded inputs` and
@@ -1890,6 +1941,13 @@ pub(crate) fn trim_pools() -> u64 {
         pool.total_bytes = 0;
         (std::mem::take(&mut pool.items), bytes)
     };
+    let (common_items, common_bytes) = {
+        let mut pool = TRANSIENT_COMMON_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        TRANSIENT_COMMON_DRAINS.fetch_add(1, Ordering::Release);
+        let bytes = pool.total_bytes;
+        pool.total_bytes = 0;
+        (std::mem::take(&mut pool.items), bytes)
+    };
     let (io_items, io_bytes) = {
         let mut pool = TRANSIENT_RT_IO_POOL.lock().unwrap_or_else(|e| e.into_inner());
         TRANSIENT_RT_IO_DRAINS.fetch_add(1, Ordering::Release);
@@ -1925,6 +1983,7 @@ pub(crate) fn trim_pools() -> u64 {
         (items, bytes)
     };
     drop(uav_items);
+    drop(common_items);
     drop(io_items);
     drop(post_items);
     for slab in live_items {
@@ -1936,7 +1995,7 @@ pub(crate) fn trim_pools() -> u64 {
             crate::host::retire_as(crate::host::Retiring::RtPrebuilt, 0, res);
         }
     }
-    uav_bytes + io_bytes + post_bytes + live_bytes + staging_bytes
+    uav_bytes + common_bytes + io_bytes + post_bytes + live_bytes + staging_bytes
 }
 
 /// Relieves RT transient pools (and inactive BLAS struct cache if still over
@@ -1958,6 +2017,15 @@ pub(crate) fn trim_pools_try() -> u64 {
         .try_lock()
         .map(|mut pool| {
             TRANSIENT_UAV_DRAINS.fetch_add(1, Ordering::Release);
+            let bytes = pool.total_bytes;
+            pool.total_bytes = 0;
+            (std::mem::take(&mut pool.items), bytes)
+        })
+        .unwrap_or_default();
+    let (common_items, common_bytes) = TRANSIENT_COMMON_POOL
+        .try_lock()
+        .map(|mut pool| {
+            TRANSIENT_COMMON_DRAINS.fetch_add(1, Ordering::Release);
             let bytes = pool.total_bytes;
             pool.total_bytes = 0;
             (std::mem::take(&mut pool.items), bytes)
@@ -2007,6 +2075,7 @@ pub(crate) fn trim_pools_try() -> u64 {
         })
         .unwrap_or_default();
     drop(uav_items);
+    drop(common_items);
     drop(io_items);
     drop(post_items);
     for slab in live_items {
@@ -2018,7 +2087,7 @@ pub(crate) fn trim_pools_try() -> u64 {
             crate::host::retire_as(crate::host::Retiring::RtPrebuilt, 0, res);
         }
     }
-    uav_bytes + io_bytes + post_bytes + live_bytes + staging_bytes
+    uav_bytes + common_bytes + io_bytes + post_bytes + live_bytes + staging_bytes
 }
 
 /// Deadlock-safe non-blocking variant of [`trim_for_vram_pressure`] for
@@ -9178,13 +9247,27 @@ struct TempCopy {
     bytes: Box<[u8]>,
 }
 
+/// Deferred `B-13` transient alias-pool vertex buffer snapshot recorded on the
+/// pre-cut `GRAPHICS` list inside `rt_boundary` before `buildq` launches on `COMPUTE`.
+#[derive(Clone, Copy)]
+struct PoolVertexSnap {
+    geom: usize,
+    held_idx: u32,
+    src_guest_va: u64,
+    src_offset: u64,
+    len: u64,
+    quantised: bool,
+}
+
 /// Cold per-job storage keeping `size_of::<Job>()` strictly unchanged (`<= 512` bytes).
 #[derive(Default)]
 struct JobCold {
     rehydrate_hdr: Option<([u32; 6], u64)>,
     temp_copies: Vec<TempCopy>,
-    /// Set once `temp_copies` were uploaded to transient per-list scratch so
-    /// `CachedDecodes` / `BLAS_TEMPLATES` never cache transient upload VAs.
+    /// Transient alias-pool vertex ranges to snapshot on `GRAPHICS` (`B-13`).
+    pool_vertex_snaps: Vec<PoolVertexSnap>,
+    /// Set once `temp_copies` or `pool_vertex_snaps` were redirected into transient
+    /// scratch so `CachedDecodes` / `BLAS_TEMPLATES` never cache transient VAs.
     used_temp_copies: bool,
 }
 
@@ -9328,6 +9411,18 @@ impl Job {
                 cold.temp_copies = items;
             } else {
                 cold.temp_copies.append(&mut items);
+            }
+        }
+    }
+
+    #[inline]
+    fn push_pool_vertex_snaps(&mut self, mut items: Vec<PoolVertexSnap>) {
+        if !items.is_empty() {
+            let cold = self.cold.get_or_insert_default();
+            if cold.pool_vertex_snaps.is_empty() {
+                cold.pool_vertex_snaps = items;
+            } else {
+                cold.pool_vertex_snaps.append(&mut items);
             }
         }
     }
@@ -12646,6 +12741,7 @@ fn job_from_header_into(
         let mut first_empty_refusal: Option<Refusal> = None;
         let mut xf_pos = 0usize;
         let mut geom_temps: Vec<TempCopy> = Vec::new();
+        let mut geom_pool_snaps: Vec<PoolVertexSnap> = Vec::new();
         for i in 0..n {
             if let Some(slice) = bulk_slice
                 && let Some(next) = slice.get(i + 4)
@@ -12676,6 +12772,7 @@ fn job_from_header_into(
                 None
             };
             let temp_mark = geom_temps.len();
+            let pool_mark = geom_pool_snaps.len();
             let res = if let Some(slice) = bulk_slice {
                 geometry_from_words(
                     slice[i],
@@ -12688,6 +12785,7 @@ fn job_from_header_into(
                     allow_empty_meshlet,
                     job.geometries.len(),
                     Some(&mut geom_temps),
+                    Some(&mut geom_pool_snaps),
                 )
             } else {
                 geometry(
@@ -12700,12 +12798,14 @@ fn job_from_header_into(
                     allow_empty_meshlet,
                     job.geometries.len(),
                     Some(&mut geom_temps),
+                    Some(&mut geom_pool_snaps),
                 )
             };
             match res {
                 Ok((g, decode, positions, transform, omm_geom, buf_base, seen, empty_why)) => {
                     if let Some(why) = empty_why {
                         discard_empty_geom_temps(&mut geom_temps, temp_mark);
+                        geom_pool_snaps.truncate(pool_mark);
                         empty_count += 1;
                         first_empty_refusal.get_or_insert(why);
                         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -12755,6 +12855,9 @@ fn job_from_header_into(
         }
         if !geom_temps.is_empty() {
             job.push_temp_copies(geom_temps);
+        }
+        if !geom_pool_snaps.is_empty() {
+            job.push_pool_vertex_snaps(geom_pool_snaps);
         }
         if !job.top && let Some(slice) = bulk_slice {
             job.template_sem_hash = blas_template_hash_from_words(job.flags, job.count, slice);
@@ -13891,6 +13994,7 @@ fn geometry(
     allow_empty_meshlet: bool,
     geom_idx: usize,
     temp_out: Option<&mut Vec<TempCopy>>,
+    pool_out: Option<&mut Vec<PoolVertexSnap>>,
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
@@ -13925,6 +14029,7 @@ fn geometry(
         allow_empty_meshlet,
         geom_idx,
         temp_out,
+        pool_out,
     )
 }
 
@@ -13941,6 +14046,7 @@ fn geometry_from_words(
     allow_empty_meshlet: bool,
     geom_idx: usize,
     temp_out: Option<&mut Vec<TempCopy>>,
+    pool_out: Option<&mut Vec<PoolVertexSnap>>,
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
@@ -13962,6 +14068,7 @@ fn geometry_from_words(
         allow_empty_meshlet,
         geom_idx,
         temp_out,
+        pool_out,
         |batch, cache, at, len| {
             if let Some(cache) = cache {
                 cache.find(at, len, batch, dir_pin, pin_on_miss).ok_or(Refusal::NoCopy)
@@ -14005,6 +14112,7 @@ fn geometry_from_words_with(
         None,
         allow_empty_meshlet,
         0,
+        None,
         None,
         |batch, _, at, len| {
             let c = find_shadow(at, len)?;
@@ -14069,6 +14177,7 @@ fn geometry_from_words_core(
     allow_empty_meshlet: bool,
     geom_idx: usize,
     mut temp_out: Option<&mut Vec<TempCopy>>,
+    mut pool_out: Option<&mut Vec<PoolVertexSnap>>,
     mut find_shadow: impl FnMut(&mut CopyBatch, Option<&mut ShadowCache>, u64, u64) -> Result<ShadowHit, Refusal>,
     mut copy_for_now: impl FnMut(u64, u64) -> Option<Vec<u8>>,
     mut inspect_ib: impl FnMut(u64) -> crate::bvh::PackedIndices,
@@ -14089,6 +14198,7 @@ fn geometry_from_words_core(
         describe_words(w, 0)?;
     let copies_mark = copies.mark();
     let temp_mark = temp_out.as_deref().map_or(0, Vec::len);
+    let pool_mark = pool_out.as_deref().map_or(0, Vec::len);
     // The title's bytes now: it wrote them before the call and does not again while the
     // record is in use ([`Job::transforms`]).
     let transform_bytes = if transform != 0 {
@@ -14128,6 +14238,18 @@ fn geometry_from_words_core(
                     Ok(hit) => {
                         vb_base = hit.buffer_gpu;
                         copies.record(hit.held_idx, hit.only_held, header, HEADER + len);
+                        if let Some(ref mut pout) = pool_out
+                            && buildq::needs_pool_vertex_snapshot(header, HEADER + len)
+                        {
+                            pout.push(PoolVertexSnap {
+                                geom: geom_idx,
+                                held_idx: hit.held_idx,
+                                src_guest_va: header,
+                                src_offset: hit.gpu.saturating_sub(hit.buffer_gpu),
+                                len: HEADER + len,
+                                quantised: true,
+                            });
+                        }
                         Ok(hit.gpu + HEADER)
                     }
                     Err(Refusal::NoCopy) => {
@@ -14151,6 +14273,18 @@ fn geometry_from_words_core(
                     Ok(hit) => {
                         vb_base = hit.buffer_gpu;
                         copies.record(hit.held_idx, hit.only_held, vb, len);
+                        if let Some(ref mut pout) = pool_out
+                            && buildq::needs_pool_vertex_snapshot(vb, len)
+                        {
+                            pout.push(PoolVertexSnap {
+                                geom: geom_idx,
+                                held_idx: hit.held_idx,
+                                src_guest_va: vb,
+                                src_offset: hit.gpu.saturating_sub(hit.buffer_gpu),
+                                len,
+                                quantised: false,
+                            });
+                        }
                         Ok(hit.gpu)
                     }
                     Err(Refusal::NoCopy) => {
@@ -14201,6 +14335,9 @@ fn geometry_from_words_core(
         if !vb_copied && gpu % comp != 0 {
             if let Some(out) = temp_out.as_deref_mut() {
                 out.truncate(temp_mark);
+            }
+            if let Some(pout) = pool_out.as_deref_mut() {
+                pout.truncate(pool_mark);
             }
             return Err(Refusal::Alignment);
         }
@@ -14507,6 +14644,78 @@ fn place_temp_copies(
         }
     }
     (Some((res, chunk_gpu, chunk_width)), false)
+}
+
+/// Snapshots any `B-13` transient alias-pool vertex buffers in `jobs` from
+/// `held` onto `p`'s dedicated `D3D12_RESOURCE_STATE_COMMON` snapshot ring via
+/// `CopyBufferRegion` on the pre-cut `GRAPHICS` list `src_list`, rewriting
+/// `VertexBuffer.StartAddress` / `job.positions` and `job.buf_bases` to point
+/// at the stable snapshot slice before `buildq` launches on `COMPUTE`.
+fn snapshot_pool_vertices(
+    p: &buildq::Pending,
+    src_list: &HostList,
+    held: &[Arc<crate::shadow::Shadow>],
+    jobs: &mut [Job],
+) {
+    let any = jobs.iter().any(|j| {
+        !j.refused
+            && j.cold
+                .as_ref()
+                .is_some_and(|c| !c.pool_vertex_snaps.is_empty())
+    });
+    if !any {
+        return;
+    }
+    // Flush any prior GRAPHICS/COMPUTE UAV skinning writes into the alias pool
+    // before reading them with `CopyBufferRegion` on `src_list`.
+    crate::barriers::wait(src_list, crate::barriers::Wait::BufferCopyBefore);
+    for job in jobs.iter_mut() {
+        if job.refused {
+            continue;
+        }
+        let Some(cold) = job.cold.as_mut() else {
+            continue;
+        };
+        if cold.pool_vertex_snaps.is_empty() {
+            continue;
+        }
+        let snaps = std::mem::take(&mut cold.pool_vertex_snaps);
+        let mut rewrote = false;
+        for snap in snaps {
+            let Some(shadow) = held.get(snap.held_idx as usize) else {
+                continue;
+            };
+            let Some(done) = buildq::record_pool_vertex_snapshot(
+                p,
+                src_list,
+                &shadow.buffer,
+                snap.src_guest_va,
+                snap.src_offset,
+                snap.len,
+                |sz| take_transient_common(sz, "rt pool-vertex snapshot"),
+            ) else {
+                continue;
+            };
+            let slab_base = done.dst_gpu_va - done.dst_offset;
+            rewrote = true;
+            if snap.quantised {
+                let (win_base, win_bias) =
+                    megakernel::window_for(slab_base, done.dst_gpu_va, snap.len);
+                if let Some(pos) = job.positions.iter_mut().find(|entry| entry.0 == snap.geom) {
+                    pos.1 = (win_base, u64::from(win_bias));
+                }
+            } else {
+                job.geometries[snap.geom].Anonymous.Triangles.VertexBuffer.StartAddress =
+                    done.dst_gpu_va;
+            }
+            if let Some(bases) = job.buf_bases.get_mut(snap.geom) {
+                bases.0 = slab_base;
+            }
+        }
+        if rewrote {
+            cold.used_temp_copies = true;
+        }
+    }
 }
 
 /// The transforms' check (diagnostics builds), at the
@@ -16015,8 +16224,9 @@ fn record_inner(
             }
             let moved = crate::list::rt_boundary(list as crate::object::This, |t, next_host| {
                 let Some(p) = buildq::pending_at(next_host) else { return false };
-                let Some(jobs) = jobs.take() else { return false };
+                let Some(mut jobs) = jobs.take() else { return false };
                 copies.refresh_all(t);
+                snapshot_pool_vertices(&p, t, &copies.held, &mut jobs);
                 let held_copies = copies.take_held();
                 t.note_rt_write();
                 let cache_after = keyed.take().filter(|v| !v.is_empty()).map(|v| {
@@ -16044,6 +16254,7 @@ fn record_inner(
                 buildq::with_list(&p, |c| {
                     let Some(mut jobs) = jobs.take() else { return false };
                     copies.refresh_all(t);
+                    snapshot_pool_vertices(&p, t, &copies.held, &mut jobs);
                     let held = copies.take_held();
                     for run in build_runs(&mut jobs) {
                         record_jobs(ready, c, Some(t), run, Some(&p), &[], &held);
@@ -16468,6 +16679,7 @@ fn record_jobs(
         (0, None)
     };
     let (temp_res, temp_refused) = place_temp_copies(l, jobs);
+    let snap_slabs = compute_pending.map(|p| buildq::snapshot_slabs(p)).unwrap_or_default();
     if temp_refused {
         // Upload-scratch OOM converted temp-copy jobs into refusals; recount.
         (
@@ -16906,14 +17118,14 @@ fn record_jobs(
             }
             if !sc.decode_specs.is_empty() {
                 mega.dispatch_decode(l, &ready.decode, &sc.decode_specs, |va| {
-                    resolve_rt_buffer(va, held_copies, Some((base, &out)), &sc.job_decoded, None, temp_res.as_ref(), None)
+                    resolve_rt_buffer(va, held_copies, Some((base, &out)), &sc.job_decoded, None, temp_res.as_ref(), &snap_slabs, None)
                 });
                 C[C_DECODED].fetch_add(sc.decode_specs.len() as u64, Ordering::Relaxed);
                 decode_bound = true;
             }
             if !sc.pos_specs.is_empty() {
                 mega.dispatch_positions(l, &ready.positions, &sc.pos_specs, |va| {
-                    resolve_rt_buffer(va, held_copies, Some((base, &out)), &sc.job_decoded, None, temp_res.as_ref(), None)
+                    resolve_rt_buffer(va, held_copies, Some((base, &out)), &sc.job_decoded, None, temp_res.as_ref(), &snap_slabs, None)
                 });
                 C[C_POSITIONS].fetch_add(sc.pos_specs.len() as u64, Ordering::Relaxed);
                 C[C_POSITION_VERTICES].fetch_add(pos_vertices, Ordering::Relaxed);
@@ -18841,6 +19053,7 @@ fn record_jobs(
             sc.job_decoded.as_slice(),
             tf_res.as_ref(),
             temp_res.as_ref(),
+            &snap_slabs,
         );
         passes = true;
         if barrier_after_copies() {
@@ -20031,6 +20244,7 @@ fn triangle_copy_groups(triangles: u32) -> u32 {
 /// SM 6.6 bindless `ResourceDescriptorHeap[]` descriptors (`GPU-2d`). Exact `res_gpu == va`
 /// checks run first (zero COM `GetDesc()` calls on the common `window_for` fast path); range
 /// containment runs only as fallback for >3.75 GiB or unbased slices.
+#[allow(clippy::too_many_arguments)]
 fn resolve_rt_buffer<'a>(
     va: u64,
     held_copies: &'a [Arc<crate::shadow::Shadow>],
@@ -20038,6 +20252,7 @@ fn resolve_rt_buffer<'a>(
     job_decoded: &'a [Option<Arc<CachedDecodes>>],
     tf_res: Option<&'a (ID3D12Resource, u64, u64)>,
     temp_res: Option<&'a (ID3D12Resource, u64, u64)>,
+    snap_slabs: &'a [(ID3D12Resource, u64, u64)],
     pool: Option<(&'a ID3D12Resource, u64, u64)>,
 ) -> Option<(&'a ID3D12Resource, u64)> {
     if let Some((base, res)) = decoded_buf
@@ -20062,6 +20277,11 @@ fn resolve_rt_buffer<'a>(
         && va < base.saturating_add(*bytes)
     {
         return Some((res, *base));
+    }
+    for (res, base, bytes) in snap_slabs {
+        if va >= *base && va < base.saturating_add(*bytes) {
+            return Some((res, *base));
+        }
     }
     for s in held_copies {
         if s.buffer_gpu() == va {
@@ -20117,6 +20337,7 @@ fn write_copies(
     job_decoded: &[Option<Arc<CachedDecodes>>],
     tf_res: Option<&(ID3D12Resource, u64, u64)>,
     temp_res: Option<&(ID3D12Resource, u64, u64)>,
+    snap_slabs: &[(ID3D12Resource, u64, u64)],
 ) {
     let copies = &ready.copies;
     static POS_COPIES_PIPE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -20206,6 +20427,7 @@ fn write_copies(
                 job_decoded,
                 tf_res,
                 temp_res,
+                snap_slabs,
                 Some((&copies._pool, copies.gpu, copies.pool_bytes)),
             )
         });

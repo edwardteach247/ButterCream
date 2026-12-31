@@ -1250,6 +1250,30 @@ pub(crate) fn record_pool_vertex_snapshot(
     Some(snap)
 }
 
+/// Returns `(resource, base_gpu_va, cap)` for every active/retired `B-13`
+/// pool-vertex snapshot slab attached to `p` so `resolve_rt_buffer` can bind
+/// bindless SRVs over snapshotted vertex ranges. Returns an empty `Vec` (zero
+/// allocation) when no snapshots were recorded on `p`.
+pub(super) fn snapshot_slabs(p: &Pending) -> Vec<(ID3D12Resource, u64, u64)> {
+    let ring = p.snapshot_ring.lock().unwrap_or_else(|e| e.into_inner());
+    let n = ring.retired_slabs.len() + usize::from(ring.active_slab.is_some());
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(n);
+    for slab in &ring.retired_slabs {
+        // SAFETY: live default-heap buffer retained in `p.snapshot_ring`.
+        let base = unsafe { slab.resource.GetGPUVirtualAddress() };
+        out.push((slab.resource.clone(), base, slab.recycle.cap));
+    }
+    if let Some(slab) = &ring.active_slab {
+        // SAFETY: live default-heap buffer retained in `p.snapshot_ring`.
+        let base = unsafe { slab.resource.GetGPUVirtualAddress() };
+        out.push((slab.resource.clone(), base, slab.recycle.cap));
+    }
+    out
+}
+
 /// Allocates a disjoint 256-byte-aligned transient-pool scratch slice on `p`
 /// for cross-call RT BLAS super-batching (`PEG-9`).
 pub(super) fn alloc_super_batch_scratch(
