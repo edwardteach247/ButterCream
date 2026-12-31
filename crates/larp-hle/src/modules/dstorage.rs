@@ -166,22 +166,13 @@ type Factory = *const Object;
 
 /// Opens `path` for reading; the file object owns the handle.
 extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out: Out) -> HRESULT {
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const FILE_SHARE_READ: u32 = 1;
-    const OPEN_EXISTING: u32 = 3;
     if path.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
-    // Goes through `files`, so paths on our virtual drives work too.
-    let handle = super::files::CreateFileW(
-        path,
-        GENERIC_READ,
-        FILE_SHARE_READ,
-        std::ptr::null(),
-        OPEN_EXISTING,
-        0,
-        std::ptr::null_mut(),
-    );
+    // Goes through `files::open_for_storage` (`black_box(CreateFileW)` + TLS `AS_GIVEN`),
+    // so virtual drives, overlay paths, and mod-loader `CreateFileW` detours (ViceRPF)
+    // all apply while keeping flags as given.
+    let handle = super::files::open_for_storage(path);
     // SAFETY: the title passes a NUL-terminated path.
     let name = unsafe {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
@@ -2514,19 +2505,147 @@ fn open_unbuffered_handle(
     Some((unsafe { std::fs::File::from_raw_handle(handle) }, sector))
 }
 
+/// Combines per-extent seek-penalty query results for a multi-extent volume.
+/// Conservatively reports `Some(true)` if any extent incurs a seek penalty,
+/// `Some(false)` only when every extent is confirmed seek-penalty-free (and none
+/// were truncated past our buffer), and `None` otherwise.
+fn combine_extent_seek_penalties(
+    total_extents: usize,
+    results: impl IntoIterator<Item = Option<bool>>,
+) -> Option<bool> {
+    if total_extents == 0 {
+        return None;
+    }
+    let mut seen = 0usize;
+    let mut all_ssd = true;
+    for res in results {
+        seen += 1;
+        match res {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => all_ssd = false,
+        }
+    }
+    if all_ssd && seen == total_extents {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Queries `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceSeekPenaltyProperty`)
+/// on an already-opened volume or physical drive handle.
+fn query_seek_penalty_handle(handle: std::os::windows::io::RawHandle) -> Option<bool> {
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+        STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
+    };
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut size = 0u32;
+    // SAFETY: synchronous query with accurately sized input/output structs.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of_val(&query) as u32,
+            (&raw mut answer).cast(),
+            size_of_val(&answer) as u32,
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
+}
+
+/// Clean-room Windows Dynamic Disk fallback: resolves the physical disk extents
+/// backing `volume` (`IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`, up to 32 extents)
+/// and queries each `\\.\PhysicalDrive{N}` directly for seek penalty.
+fn seek_penalty_via_disk_extents(volume: std::os::windows::io::RawHandle) -> Option<bool> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+        OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::DISK_EXTENT;
+
+    const MAX_EXTENTS: usize = 32;
+    #[repr(C)]
+    struct DiskExtents32 {
+        number_of_disk_extents: u32,
+        _pad: u32,
+        extents: [DISK_EXTENT; MAX_EXTENTS],
+    }
+    // SAFETY: `DISK_EXTENT` is plain-old-data (`u32`, `u32`, `i64`, `i64`).
+    let mut buf: DiskExtents32 = unsafe { std::mem::zeroed() };
+    let mut size = 0u32;
+    // SAFETY: `buf` matches the Win32 `VOLUME_DISK_EXTENTS` layout with capacity for 32 extents.
+    let ok = unsafe {
+        DeviceIoControl(
+            volume,
+            IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+            std::ptr::null(),
+            0,
+            (&raw mut buf).cast(),
+            size_of_val(&buf) as u32,
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let total = buf.number_of_disk_extents as usize;
+    let header = std::mem::offset_of!(DiskExtents32, extents);
+    if total == 0 || (size as usize) < header {
+        return None;
+    }
+    let avail = ((size as usize) - header) / size_of::<DISK_EXTENT>();
+    let count = total.min(MAX_EXTENTS).min(avail);
+    let results = (0..count).map(|i| {
+        let disk_num = buf.extents[i].DiskNumber;
+        let wide: Vec<u16> = format!(r"\\.\PhysicalDrive{disk_num}")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        // SAFETY: NUL-terminated physical drive path; access=0 queries metadata only.
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            return None;
+        }
+        // SAFETY: freshly opened handle owned exclusively here; closed on drop.
+        let disk = unsafe { std::fs::File::from_raw_handle(h) };
+        query_seek_penalty_handle(disk.as_raw_handle())
+    });
+    combine_extent_seek_penalties(total, results)
+}
+
 /// Whether the drive under `file` incurs a seek penalty (spinning HDD), where
 /// concurrent reopened handles could thrash seeks instead of scaling IOPS.
-/// Returns `None` if the host cannot determine it (`larpcity/larp`).
+/// Falls back to `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` (up to 32 extents) so
+/// Windows Dynamic Disk SSDs are not misclassified. Returns `None` if unknown.
 pub(super) fn seek_penalty(file: &std::fs::File) -> Option<bool> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, VOLUME_NAME_GUID,
-    };
-    use windows_sys::Win32::System::IO::DeviceIoControl;
-    use windows_sys::Win32::System::Ioctl::{
-        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
-        STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
     };
     let mut path = final_path_wide(file, VOLUME_NAME_GUID)?;
     let end = path.iter().enumerate().filter(|&(_, &c)| c == u16::from(b'\\')).nth(3)?.0;
@@ -2549,27 +2668,8 @@ pub(super) fn seek_penalty(file: &std::fs::File) -> Option<bool> {
     }
     // SAFETY: freshly opened volume handle owned exclusively here; closed on drop.
     let volume = unsafe { std::fs::File::from_raw_handle(handle) };
-    let query = STORAGE_PROPERTY_QUERY {
-        PropertyId: StorageDeviceSeekPenaltyProperty,
-        QueryType: PropertyStandardQuery,
-        AdditionalParameters: [0],
-    };
-    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
-    let mut size = 0u32;
-    // SAFETY: synchronous query with accurately sized input/output structs.
-    let ok = unsafe {
-        DeviceIoControl(
-            volume.as_raw_handle(),
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            (&raw const query).cast(),
-            size_of_val(&query) as u32,
-            (&raw mut answer).cast(),
-            size_of_val(&answer) as u32,
-            &mut size,
-            std::ptr::null_mut(),
-        )
-    };
-    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
+    query_seek_penalty_handle(volume.as_raw_handle())
+        .or_else(|| seek_penalty_via_disk_extents(volume.as_raw_handle()))
 }
 
 impl Drop for File {
@@ -13723,5 +13823,81 @@ mod queue_tests {
         cache.insert(key, Arc::from(vec![7u8; 4096]));
         assert!(cache.contains(&key));
         assert!(matches!(cache.lookup_or_admit(&key, 4096), ZlibLookup::Hit(_)));
+    }
+
+    #[test]
+    fn dynamic_disk_extent_seek_penalty_combines_conservatively() {
+        assert_eq!(combine_extent_seek_penalties(0, []), None);
+        assert_eq!(combine_extent_seek_penalties(1, [Some(false)]), Some(false));
+        assert_eq!(combine_extent_seek_penalties(1, [Some(true)]), Some(true));
+        assert_eq!(combine_extent_seek_penalties(2, [Some(false), Some(false)]), Some(false));
+        assert_eq!(combine_extent_seek_penalties(2, [Some(false), Some(true)]), Some(true));
+        assert_eq!(combine_extent_seek_penalties(2, [Some(true), None]), Some(true));
+        assert_eq!(combine_extent_seek_penalties(2, [Some(false), None]), None);
+        // Truncated past MAX_EXTENTS must not misclassify an uninspected HDD as SSD.
+        assert_eq!(combine_extent_seek_penalties(33, std::iter::repeat_n(Some(false), 32)), None);
+    }
+
+    /// ViceRPF detours `files::CreateFileW` to redirect `.rpf` opens; `open_file`
+    /// must enter through its function address rather than an inlined copy.
+    /// Runs in a child process because it patches executable code in-memory.
+    #[test]
+    fn mod_loader_create_file_w_detour_reaches_directstorage() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+        const NAME: &str = "modules::dstorage::queue_tests::mod_loader_create_file_w_detour_reaches_directstorage";
+        const ALONE: &str = "LARP_TEST_OPEN_HOOK";
+        if std::env::var_os(ALONE).is_none() {
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        static REBUILT: OnceLock<std::path::PathBuf> = OnceLock::new();
+        extern "system" fn hooked(
+            _: *const u16,
+            _: u32,
+            _: u32,
+            _: *const c_void,
+            _: u32,
+            _: u32,
+            _: *mut c_void,
+        ) -> *mut c_void {
+            use std::os::windows::io::IntoRawHandle;
+            std::fs::File::open(REBUILT.get().unwrap()).unwrap().into_raw_handle()
+        }
+        let path = std::env::temp_dir().join(format!("larp-dstorage-orig-{}", std::process::id()));
+        let rebuilt = path.with_extension("rebuilt");
+        std::fs::write(&path, [1u8; 32]).unwrap();
+        std::fs::write(&rebuilt, [2u8; 64]).unwrap();
+        REBUILT.set(rebuilt.clone()).unwrap();
+
+        let mut jump = [0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0];
+        jump[2..10].copy_from_slice(&(hooked as *const () as usize).to_le_bytes());
+        let at = super::super::files::CreateFileW as *const () as *mut u8;
+        let mut old = 0;
+        // SAFETY: isolated child test process; `CreateFileW` is non-inlined and longer than 12 bytes.
+        unsafe {
+            assert_ne!(VirtualProtect(at.cast(), jump.len(), PAGE_EXECUTE_READWRITE, &mut old), 0);
+            std::ptr::copy_nonoverlapping(jump.as_ptr(), at, jump.len());
+        }
+
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut raw), 0);
+        // SAFETY: exclusively owned newly created instance.
+        let state = &unsafe { &*raw.cast::<Instance<File>>() }.state;
+        assert_eq!(state.file.metadata().unwrap().len(), 64);
+        let mut out = [0u8; 8];
+        let n = std::os::windows::fs::FileExt::seek_read(&state.file, &mut out, 40).unwrap();
+        assert_eq!(n, 8);
+        assert_eq!(out, [2; 8]);
+        release::<File>(raw.cast());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&rebuilt);
     }
 }

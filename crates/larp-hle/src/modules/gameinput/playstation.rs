@@ -1180,8 +1180,8 @@ mod host {
         HidD_GetSerialNumberString, HidP_GetCaps,
     };
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-        INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+        CloseHandle, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE,
+        GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -1395,40 +1395,227 @@ mod host {
             .flatten()
     }
 
-    /// Writes one output report, waiting at most [`WRITE_MS`] for it;
-    /// `false` when it did not go out (the reader then notices a pad that
-    /// went away on its own).
-    fn write(handle: HANDLE, event: HANDLE, report: &[u8]) -> bool {
-        // SAFETY: plain data; only the event is set.
-        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-        overlapped.hEvent = event;
-        let mut put = 0;
-        // SAFETY: the report and `overlapped` outlive the write: every way
-        // out below waits for it to end first.
-        let started = unsafe {
-            WriteFile(
+    /// Metadata belonging to the output report currently in flight.
+    #[derive(Clone, Copy)]
+    struct PendingWrite {
+        speeds: (u16, u16),
+        triggers: Triggers,
+        lightbar: Option<[u8; 3]>,
+        streaming: bool,
+        fresh: Triggers,
+    }
+
+    /// One overlapped output report in flight while the reader thread keeps
+    /// polling input (`02-larpcity @ e6e33d990`, `#1619`). Eliminates up to
+    /// `WRITE_MS` (100 ms) input stalls during combat rumble/trigger updates.
+    struct Sending {
+        handle: HANDLE,
+        event: HANDLE,
+        /// Boxed so `OVERLAPPED` never moves while Windows holds its address.
+        overlapped: Box<OVERLAPPED>,
+        report: Vec<u8>,
+        since: Option<Instant>,
+        pending: Option<PendingWrite>,
+        limit: Duration,
+    }
+
+    impl Sending {
+        fn new(handle: HANDLE, event: HANDLE) -> Self {
+            Self {
                 handle,
-                report.as_ptr(),
-                report.len() as u32,
+                event,
+                // SAFETY: plain zero-initializable Win32 struct.
+                overlapped: Box::new(unsafe { std::mem::zeroed() }),
+                report: Vec::new(),
+                since: None,
+                pending: None,
+                limit: Duration::from_millis(u64::from(WRITE_MS)),
+            }
+        }
+
+        fn in_flight(&self) -> bool {
+            self.since.is_some()
+        }
+
+        /// Starts sending `report` asynchronously; returns `false` on immediate failure.
+        fn start(&mut self, report: Vec<u8>, pending: Option<PendingWrite>) -> bool {
+            assert!(self.since.is_none(), "one output report at a time");
+            self.report = report;
+            // SAFETY: plain zero-initializable Win32 struct.
+            *self.overlapped = unsafe { std::mem::zeroed() };
+            self.overlapped.hEvent = self.event;
+            // SAFETY: `self.report` and boxed `self.overlapped` stay valid and unmoved
+            // until `wait`/`give_up` observes completion (enforced by `Drop`).
+            let started = unsafe {
+                WriteFile(
+                    self.handle,
+                    self.report.as_ptr(),
+                    self.report.len() as u32,
+                    std::ptr::null_mut(),
+                    &mut *self.overlapped,
+                )
+            };
+            // SAFETY: plain Win32 query.
+            if started == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
+                self.pending = None;
+                return false;
+            }
+            self.since = Some(Instant::now());
+            self.pending = pending;
+            true
+        }
+
+        /// Polls completion, waiting at most `ms` ms; `None` while still pending.
+        fn wait(&mut self, ms: u32) -> Option<(bool, Option<PendingWrite>)> {
+            let mut put = 0;
+            // SAFETY: overlapped write was started in `start`.
+            let ended =
+                unsafe { GetOverlappedResultEx(self.handle, &*self.overlapped, &mut put, ms, 0) }
+                    != 0;
+            // SAFETY: plain Win32 query.
+            if !ended && matches!(unsafe { GetLastError() }, WAIT_TIMEOUT | ERROR_IO_INCOMPLETE) {
+                return None;
+            }
+            self.since = None;
+            let pending = self.pending.take();
+            Some((ended, pending))
+        }
+
+        /// Cancels an in-flight write and waits for it to finish so Windows
+        /// stops referencing `report` and `overlapped`.
+        fn give_up(&mut self) -> (bool, Option<PendingWrite>) {
+            let mut put = 0;
+            // SAFETY: overlapped write was started in `start`.
+            let ended = unsafe {
+                CancelIoEx(self.handle, &*self.overlapped);
+                GetOverlappedResult(self.handle, &*self.overlapped, &mut put, 1) != 0
+            };
+            self.since = None;
+            let pending = self.pending.take();
+            (ended, pending)
+        }
+
+        /// Non-blocking completion check; cancels if past `limit`.
+        fn look(&mut self) -> Option<(bool, Option<PendingWrite>)> {
+            let since = self.since?;
+            match self.wait(0) {
+                None if since.elapsed() >= self.limit => Some(self.give_up()),
+                done => done,
+            }
+        }
+    }
+
+    impl Drop for Sending {
+        fn drop(&mut self) {
+            if self.since.is_some() {
+                let _ = self.give_up();
+            }
+        }
+    }
+
+    /// Writes one output report synchronously, waiting at most [`WRITE_MS`];
+    /// used only during teardown/preemption after any in-flight write ends.
+    fn write(handle: HANDLE, event: HANDLE, report: &[u8]) -> bool {
+        let mut sending = Sending::new(handle, event);
+        sending.start(report.to_vec(), None)
+            && sending
+                .wait(WRITE_MS)
+                .map_or_else(|| sending.give_up().0, |(ok, _)| ok)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn async_sending_does_not_block_input_and_cancels_past_limit() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateNamedPipeW(
+                name: *const u16,
+                open_mode: u32,
+                pipe_mode: u32,
+                max_instances: u32,
+                out_buf: u32,
+                in_buf: u32,
+                default_timeout: u32,
+                security: *const core::ffi::c_void,
+            ) -> HANDLE;
+            fn ConnectNamedPipe(pipe: HANDLE, overlapped: *mut OVERLAPPED) -> i32;
+        }
+        const PIPE_ACCESS_DUPLEX: u32 = 3;
+        const PIPE_TYPE_MESSAGE: u32 = 4;
+        const PIPE_READMODE_MESSAGE: u32 = 2;
+        const LENGTH: usize = 32;
+        let name: Vec<u16> = format!(r"\\.\pipe\larp-ps-async-{}", std::process::id())
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        // SAFETY: unique named pipe per test process with overlapped handles on both ends.
+        let (pad, far, event, wrote) = unsafe {
+            let pad = CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE,
+                1,
+                0,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            assert_ne!(pad, INVALID_HANDLE_VALUE);
+            let mut ov: OVERLAPPED = std::mem::zeroed();
+            let conn = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+            ov.hEvent = conn;
+            let _ = ConnectNamedPipe(pad, &mut ov);
+            let far = CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
                 std::ptr::null_mut(),
-                &mut overlapped,
-            )
+            );
+            assert_ne!(far, INVALID_HANDLE_VALUE);
+            let mut n = 0;
+            assert_ne!(GetOverlappedResult(pad, &ov, &mut n, 1), 0);
+            CloseHandle(conn);
+            let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+            let wrote = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+            (pad, far, event, wrote)
         };
-        // SAFETY: plain query.
-        if started == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
-            return false;
-        }
-        // SAFETY: the write started above.
-        if unsafe { GetOverlappedResultEx(handle, &overlapped, &mut put, WRITE_MS, 0) } != 0 {
-            return true;
-        }
-        // SAFETY: cancel the write and wait for it to end, so nothing reads
-        // the report once we return.
+        let mut sending = Sending::new(pad, wrote);
+        let p1 = PendingWrite {
+            speeds: (100, 200),
+            triggers: Triggers::default(),
+            lightbar: None,
+            streaming: false,
+            fresh: Triggers::default(),
+        };
+        assert!(sending.start(vec![1u8; LENGTH], Some(p1)));
+        assert!(sending.in_flight());
+        // An input read succeeds while the output report is still in flight.
+        // SAFETY: buffers and `OVERLAPPED` outlive the awaited read.
         unsafe {
-            CancelIoEx(handle, &overlapped);
-            GetOverlappedResult(handle, &overlapped, &mut put, 1);
+            let (mut ov, mut input): (OVERLAPPED, [u8; 8]) = (std::mem::zeroed(), [0u8; 8]);
+            ov.hEvent = event;
+            let mut count = 0;
+            let started = ReadFile(pad, input.as_mut_ptr(), 8, std::ptr::null_mut(), &mut ov);
+            assert!(started != 0 || GetLastError() == ERROR_IO_PENDING);
+            assert_ne!(WriteFile(far, [7u8; 8].as_ptr(), 8, &mut count, std::ptr::null_mut()), 0);
+            assert_ne!(GetOverlappedResult(pad, &ov, &mut count, 1), 0);
+            assert_eq!((count, input), (8, [7; 8]));
         }
-        false
+        // Past `limit`, `look()` cancels cleanly and reports completion without hanging.
+        sending.limit = Duration::ZERO;
+        let res = sending.look();
+        assert!(res.is_some());
+        assert!(!sending.in_flight());
+        drop(sending);
+        // SAFETY: handles created above; no I/O remains in flight.
+        unsafe {
+            for h in [event, wrote, far, pad] {
+                CloseHandle(h);
+            }
+        }
     }
 
     /// Opens the pads not open yet, each with a reader thread.
@@ -1678,13 +1865,58 @@ mod host {
                 let _ = write(handle, wrote, &stop);
             }
         };
+        let mut sending = Sending::new(handle, wrote);
+        let apply_outcome =
+            |ok: bool,
+             pending: PendingWrite,
+             sent: &mut (u16, u16),
+             sent_triggers: &mut Triggers,
+             sent_lightbar: &mut Option<[u8; 3]>,
+             sent_streaming: &mut bool,
+             retry: &mut super::ReleaseRetry,
+             write_failed: &mut bool| {
+                if ok {
+                    *sent = pending.speeds;
+                    *sent_triggers = pending.triggers;
+                    *sent_lightbar = pending.lightbar;
+                    *sent_streaming = pending.streaming;
+                } else {
+                    if kind == Sony::DualSense {
+                        retry.failed(*sent_triggers, pending.fresh);
+                    }
+                    *sent_triggers = pending.triggers;
+                    if !*write_failed {
+                        *write_failed = true;
+                        tracing::info!(
+                            pad = kind.name(),
+                            bluetooth,
+                            "a PlayStation pad rumble report did not go out"
+                        );
+                    }
+                }
+            };
         let why = 'pad: loop {
             if event.is_null() {
                 break 'pad "no event";
             }
             if preempted.load(Ordering::Acquire) {
+                if sending.in_flight() {
+                    let _ = sending.give_up();
+                }
                 silence_on_preempt(wrote, sent);
                 break 'pad "preempted by USB";
+            }
+            if let Some((ok, Some(pending))) = sending.look() {
+                apply_outcome(
+                    ok,
+                    pending,
+                    &mut sent,
+                    &mut sent_triggers,
+                    &mut sent_lightbar,
+                    &mut sent_streaming,
+                    &mut retry,
+                    &mut write_failed,
+                );
             }
             let wanted_triggers = triggers();
             let lightbar = lightbar();
@@ -1695,7 +1927,11 @@ mod host {
                 || wanted_triggers != sent_triggers
                 || need_lightbar
                 || audio_haptics != sent_streaming;
-            if retry.needs_write(changed) && reports.output > 0 && !wrote.is_null() {
+            if !sending.in_flight()
+                && retry.needs_write(changed)
+                && reports.output > 0
+                && !wrote.is_null()
+            {
                 let fresh = resolve_trigger_transition(sent_triggers, wanted_triggers);
                 let outgoing_triggers = retry.prepare(fresh);
                 let report = rumble_report_with_lightbar(
@@ -1708,25 +1944,24 @@ mod host {
                     lightbar,
                     audio_haptics,
                 );
-                let ok = write(handle, wrote, &report);
-                if ok {
-                    sent = wanted;
-                    sent_triggers = wanted_triggers;
-                    sent_lightbar = lightbar;
-                    sent_streaming = audio_haptics;
-                } else {
-                    if kind == Sony::DualSense {
-                        retry.failed(sent_triggers, fresh);
-                    }
-                    sent_triggers = wanted_triggers;
-                    if !write_failed {
-                        write_failed = true;
-                        tracing::info!(
-                            pad = kind.name(),
-                            bluetooth,
-                            "a PlayStation pad rumble report did not go out"
-                        );
-                    }
+                let pending = PendingWrite {
+                    speeds: wanted,
+                    triggers: wanted_triggers,
+                    lightbar,
+                    streaming: audio_haptics,
+                    fresh,
+                };
+                if !sending.start(report, Some(pending)) {
+                    apply_outcome(
+                        false,
+                        pending,
+                        &mut sent,
+                        &mut sent_triggers,
+                        &mut sent_lightbar,
+                        &mut sent_streaming,
+                        &mut retry,
+                        &mut write_failed,
+                    );
                 }
             }
             // SAFETY: plain data; only the event is set.
@@ -1768,8 +2003,24 @@ mod host {
                         CancelIoEx(handle, &overlapped);
                         GetOverlappedResult(handle, &overlapped, &mut got, 1);
                     }
+                    if sending.in_flight() {
+                        let _ = sending.give_up();
+                    }
                     silence_on_preempt(wrote, sent);
                     break 'pad "preempted by USB";
+                }
+                // Complete/cancel any expired rumble write before issuing a feature report.
+                if let Some((ok, Some(pending))) = sending.look() {
+                    apply_outcome(
+                        ok,
+                        pending,
+                        &mut sent,
+                        &mut sent_triggers,
+                        &mut sent_lightbar,
+                        &mut sent_streaming,
+                        &mut retry,
+                        &mut write_failed,
+                    );
                 }
                 // Silent: whatever was held is not held any more, and the
                 // pad may be gone without the read failing. Keep non-dongle
@@ -1852,6 +2103,11 @@ mod host {
                 wanted = asked;
             }
         };
+        // Cancel any in-flight write before closing its handle and event.
+        if sending.in_flight() {
+            let _ = sending.give_up();
+        }
+        drop(sending);
         tracing::info!(
             why,
             pad = kind.name(),

@@ -2233,6 +2233,7 @@ struct State {
     view_tap_pulse: [(u32, u64); PADS],
     pad_pressure: [mouse::PadPressure; PADS],
     taps: [taps::Taps; FALLBACK + 1],
+    pad_taps: [taps::PadTaps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
@@ -2337,6 +2338,7 @@ impl Hub {
                 view_tap_pulse: [(0, 0); PADS],
                 pad_pressure: Default::default(),
                 taps: Default::default(),
+                pad_taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
@@ -2623,11 +2625,13 @@ impl State {
         blocked: bool,
     ) -> (Vec<Event>, [Option<usize>; 2]) {
         let devices = &hub.devices;
-        // Drain lock-free tap read acknowledgements recorded by `current_reading()` (`V3-2.9`).
+        // Drain lock-free tap read acknowledgements recorded by `current_reading()` (`V3-2.9`, `#1619`).
         for (slot, pending) in hub.tap_reads.iter().enumerate() {
             let v = pending.swap(0, Ordering::AcqRel);
             if (v & 0x8000_0000) != 0 {
-                self.taps[slot].read_bits((v & 0xFFFF) as u16);
+                let (kbm_bits, pad_bits) = taps::decode_read_ack(v);
+                self.taps[slot].read_bits(kbm_bits);
+                self.pad_taps[slot].read_bits(pad_bits);
             }
         }
         let now = now();
@@ -2725,9 +2729,13 @@ impl State {
         let capture = mapped && mouse::mouse_captured();
         if merge_pads() {
             let keys_pad = self.taps[0].poll(typed, capture, now);
-            let pad = with_keys(merged(&pads), &keys_pad);
+            let source = pads.iter().position(Option::is_some);
+            let raw_pad = merged(&pads);
+            let buffered_pad = self.pad_taps[0].poll(raw_pad, source, !blocked && source.is_some(), now);
+            let pad = with_keys(buffered_pad, &keys_pad);
             self.update(hub, devices, 0, Some(Value::Pad(pad)), now, &mut events);
             for slot in 1..=FALLBACK {
+                self.pad_taps[slot] = taps::PadTaps::default();
                 self.update(hub, devices, slot, None, now, &mut events);
             }
         } else {
@@ -2756,7 +2764,21 @@ impl State {
                 // stand-in is gone, so a title waiting on "its" pad (at its
                 // start screen) never heard the keyboard.
                 let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
-                let pad = pad.map(|p| with_keys(p, &keys));
+                let pad = match pad {
+                    Some(p) => {
+                        let source = if slot < PADS {
+                            Some(slot)
+                        } else {
+                            self.takeover.slot()
+                        };
+                        let p = self.pad_taps[slot].poll(p, source, !blocked && source.is_some(), now);
+                        Some(with_keys(p, &keys))
+                    }
+                    None => {
+                        self.pad_taps[slot] = taps::PadTaps::default();
+                        None
+                    }
+                };
                 self.update(hub, devices, slot, pad.map(Value::Pad), now, &mut events);
             }
             let title_keys = if mouse::mnk_enabled() || truekeys || native_active {
@@ -3845,7 +3867,7 @@ extern "system" fn current_reading(
             stats::pad_reading(picked_slot, picked_seq, picked_ts, newest, true);
             if picked_slot <= FALLBACK {
                 hub.tap_reads[picked_slot]
-                    .store(0x8000_0000 | u32::from(taps::bits(pad)), Ordering::Release);
+                    .store(taps::encode_read_ack(pad), Ordering::Release);
             }
         }
         // SAFETY: `out` checked non-null; caller owns the `reading_add_ref` added above.

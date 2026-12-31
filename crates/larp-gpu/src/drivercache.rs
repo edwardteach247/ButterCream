@@ -492,6 +492,7 @@ fn cache_prefix(nt: &str) -> Option<String> {
 
 /// Starts the thread once (the frame line's second calls this).
 pub(crate) fn second() {
+    spawn_dxcache_prune_once();
     crate::memman::start();
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
@@ -874,10 +875,255 @@ fn find_mapped_cache_paths() -> Vec<String> {
     paths
 }
 
+/// NVIDIA `DXCache` 4 GiB `.toc` overflow guard constants (`WL30-A05` Part 2,
+/// clean-room, zero `winsqlite3.dll`).
+const DXCACHE_PRUNE_TRIGGER_BYTES: u64 = 3_900 << 20;
+const DXCACHE_PRUNE_TARGET_BYTES: u64 = 3 << 30;
+const DXCACHE_PRUNE_MIN_AGE: Duration = Duration::from_secs(3600);
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DxcachePruneReport {
+    total_before: u64,
+    remaining_bytes: u64,
+    freed_bytes: u64,
+    pruned_groups: usize,
+    pruned_files: usize,
+    skipped_locked: usize,
+}
+
+fn dxcache_group_stem(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem.to_ascii_lowercase(),
+        _ => name.to_ascii_lowercase(),
+    }
+}
+
+/// Atomically locks every file in `paths` with `DELETE` access and `share_mode=0`,
+/// marks them `FileDispositionInfo { DeleteFile: 1 }`, and closes the handles so
+/// locked/in-use files are skipped cleanly with zero TOCTOU race and zero partial
+/// group deletions (keeping `.nvph`/`.bin` + `.toc` pairs coherent).
+#[cfg(windows)]
+fn delete_group_if_unlocked(paths: &[std::path::PathBuf]) -> Result<(), ()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_DISPOSITION_INFO, FILE_FLAGS_AND_ATTRIBUTES, FileDispositionInfo,
+        OPEN_EXISTING, SetFileInformationByHandle,
+    };
+    const DELETE_ACCESS: u32 = 0x0001_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+
+    struct OwnedHandles(Vec<HANDLE>);
+    impl Drop for OwnedHandles {
+        fn drop(&mut self) {
+            for h in self.0.drain(..) {
+                // SAFETY: each handle in `self.0` was opened here and is closed once.
+                unsafe { CloseHandle(h) };
+            }
+        }
+    }
+
+    let mut handles = OwnedHandles(Vec::with_capacity(paths.len()));
+    for path in paths {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: NUL-terminated path; `share_mode = 0` rejects any file held open by another process.
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                DELETE_ACCESS | FILE_READ_ATTRIBUTES,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0 as FILE_FLAGS_AND_ATTRIBUTES,
+                std::ptr::null_mut(),
+            )
+        };
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            return Err(());
+        }
+        handles.0.push(h);
+    }
+
+    let mark = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let unmark = FILE_DISPOSITION_INFO { DeleteFile: false };
+    for (idx, &h) in handles.0.iter().enumerate() {
+        // SAFETY: valid handle opened with `DELETE` access and initialized disposition struct.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                h,
+                FileDispositionInfo,
+                (&raw const mark).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            for &prev in &handles.0[..idx] {
+                // SAFETY: rollback earlier marks in this group so no half-deleted pair remains.
+                unsafe {
+                    SetFileInformationByHandle(
+                        prev,
+                        FileDispositionInfo,
+                        (&raw const unmark).cast(),
+                        size_of::<FILE_DISPOSITION_INFO>() as u32,
+                    );
+                }
+            }
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn delete_group_if_unlocked(_paths: &[std::path::PathBuf]) -> Result<(), ()> {
+    Err(())
+}
+
+/// Scans top-level regular files in `dir` and, when total size exceeds
+/// `trigger_bytes`, removes oldest unlocked stem groups strictly older than
+/// `min_age` until remaining bytes drop to `<= target_bytes`.
+fn prune_dxcache_dir(
+    dir: &std::path::Path,
+    now: std::time::SystemTime,
+    trigger_bytes: u64,
+    target_bytes: u64,
+    min_age: Duration,
+) -> DxcachePruneReport {
+    use std::collections::HashMap;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return DxcachePruneReport::default();
+    };
+    struct Group {
+        bytes: u64,
+        newest: Option<std::time::SystemTime>,
+        all_dated: bool,
+        paths: Vec<std::path::PathBuf>,
+    }
+    let mut groups: HashMap<String, Group> = HashMap::new();
+    let mut total_before = 0u64;
+    for (i, entry) in entries.enumerate() {
+        if i >= 65_536 {
+            return DxcachePruneReport::default();
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        // Never traverse directories, symlinks, or NTFS junctions.
+        if !ft.is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let len = meta.len();
+        total_before = total_before.saturating_add(len);
+        let modified = meta.modified().ok();
+        let name = entry.file_name();
+        let stem = dxcache_group_stem(&name.to_string_lossy());
+        let g = groups.entry(stem).or_insert_with(|| Group {
+            bytes: 0,
+            newest: None,
+            all_dated: true,
+            paths: Vec::new(),
+        });
+        g.bytes = g.bytes.saturating_add(len);
+        g.paths.push(entry.path());
+        match modified {
+            Some(t) => g.newest = Some(g.newest.map_or(t, |cur| cur.max(t))),
+            None => g.all_dated = false,
+        }
+    }
+
+    let mut report = DxcachePruneReport {
+        total_before,
+        remaining_bytes: total_before,
+        ..DxcachePruneReport::default()
+    };
+    if total_before <= trigger_bytes {
+        return report;
+    }
+
+    let mut eligible: Vec<(std::time::SystemTime, Group)> = groups
+        .into_values()
+        .filter_map(|g| {
+            let newest = g.newest?;
+            if !g.all_dated {
+                return None;
+            }
+            let age = now.duration_since(newest).ok()?;
+            (age > min_age).then_some((newest, g))
+        })
+        .collect();
+    eligible.sort_by_key(|(newest, _)| *newest);
+
+    for (_, g) in eligible {
+        if report.remaining_bytes <= target_bytes {
+            break;
+        }
+        if delete_group_if_unlocked(&g.paths).is_ok() {
+            report.pruned_groups += 1;
+            report.pruned_files += g.paths.len();
+            report.freed_bytes = report.freed_bytes.saturating_add(g.bytes);
+            report.remaining_bytes = report.remaining_bytes.saturating_sub(g.bytes);
+        } else {
+            report.skipped_locked += 1;
+        }
+    }
+    report
+}
+
+/// One-shot below-normal startup guard keeping NVIDIA `DXCache` under the 4 GiB
+/// `.toc` overflow cliff (`> 3,900 MiB` -> oldest unlocked `> 1 h` pruned to
+/// `3 GiB`; zero `winsqlite3.dll`).
+fn spawn_dxcache_prune_once() {
+    if crate::host::on_wine() || !crate::host::host().is_some_and(|h| h.is_nvidia()) {
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("larp-dxcache-prune".into())
+            .spawn(|| {
+                // SAFETY: standard Win32 priority adjustment for current background thread.
+                unsafe {
+                    windows_sys::Win32::System::Threading::SetThreadPriority(
+                        windows_sys::Win32::System::Threading::GetCurrentThread(),
+                        windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL as i32,
+                    );
+                }
+                let Some(dir) = cache_dir() else {
+                    return;
+                };
+                let report = prune_dxcache_dir(
+                    &dir,
+                    std::time::SystemTime::now(),
+                    DXCACHE_PRUNE_TRIGGER_BYTES,
+                    DXCACHE_PRUNE_TARGET_BYTES,
+                    DXCACHE_PRUNE_MIN_AGE,
+                );
+                if report.total_before > DXCACHE_PRUNE_TRIGGER_BYTES {
+                    tracing::info!(
+                        before_mb = report.total_before >> 20,
+                        after_mb = report.remaining_bytes >> 20,
+                        freed_mb = report.freed_bytes >> 20,
+                        pruned_groups = report.pruned_groups,
+                        pruned_files = report.pruned_files,
+                        skipped_locked = report.skipped_locked,
+                        "driver shader cache: startup NVIDIA DXCache 4 GiB .toc overflow guard pruned oldest unlocked entries"
+                    );
+                }
+            });
+    });
+}
+
 pub(crate) fn warm_at_startup() {
     if crate::host::on_wine() || !crate::host::host().is_some_and(|h| h.is_nvidia()) {
         return;
     }
+    spawn_dxcache_prune_once();
     let env_warm = std::env::var("LARP_DXCACHE_WARM").ok();
     let mode = env_warm.as_deref().map(str::trim);
     if matches!(mode, Some("0" | "off" | "false" | "no")) {
@@ -2302,9 +2548,11 @@ fn record_driver_store_probe(dir: &std::path::Path, exe_hash: u64, now_bytes: u6
 }
 
 /// Returns `true` when Windows' `D3DSCache` file is healthy relative to our
-/// compiled pipeline code cache (`code_bytes < 512 MiB || cache_bytes >= code_bytes / 4`).
+/// compiled pipeline code cache (`code_bytes < 512 MiB || cache_bytes >= code_bytes / 32`).
+/// Using `/ 32` (instead of `/ 4`) avoids false truncation alarms on compact
+/// healthy driver stores (e.g. `298 MiB` driver cache vs `3.7 GiB` code cache, `W37-B26a`).
 pub(crate) fn d3dscache_healthy(cache_bytes: u64, code_bytes: u64) -> bool {
-    code_bytes < MIN_CODE_FOR_CACHE_RATIO || cache_bytes >= code_bytes / 4
+    code_bytes < MIN_CODE_FOR_CACHE_RATIO || cache_bytes >= code_bytes / 32
 }
 
 /// True when the active `D3DSCache` file was detected as truncated or emptied
@@ -3213,38 +3461,112 @@ mod tests {
         const MIB: u64 = 1 << 20;
         assert!(d3dscache_healthy(0, 0));
         assert!(d3dscache_healthy(10 * MIB, 511 * MIB));
-        assert!(!d3dscache_healthy(298 * MIB, 3715 * MIB));
+        // Compact healthy store (298 MiB vs 3,715 MiB code cache) must not trip `/ 32` (`W37-B26a`).
+        assert!(d3dscache_healthy(298 * MIB, 3715 * MIB));
+        assert!(!d3dscache_healthy(100 * MIB, 3715 * MIB));
         assert!(d3dscache_healthy(1500 * MIB, 3715 * MIB));
         let code = 4000 * MIB;
-        assert!(d3dscache_healthy(code / 4, code));
-        assert!(!d3dscache_healthy(code / 4 - 1, code));
+        assert!(d3dscache_healthy(code / 32, code));
+        assert!(!d3dscache_healthy(code / 32 - 1, code));
     }
 
     #[test]
     fn judge_driver_store_forgives_emptied_store_and_caps_unexplained_losses() {
         const MIB: u64 = 1 << 20;
-        let code = 2000 * MIB;
+        let code = 16_000 * MIB; // code / 32 = 500 MiB
         // Healthy initial store records size cleanly.
         let v0 = judge_driver_store(DriverStoreRecord::default(), 1000 * MIB, code);
         assert!(!v0.emptied && !v0.truncated);
         assert_eq!(v0.next, DriverStoreRecord { last_bytes: 1000 * MIB, losses: 0, gave_up: false });
 
-        // First unexplained truncation (still >= prev / 4) is forgiven once.
+        // First unexplained truncation (still >= prev / 4 = 250 MiB, < code / 32 = 500 MiB) is forgiven once.
         let v1 = judge_driver_store(v0.next, 400 * MIB, code);
         assert!(!v1.emptied && v1.truncated && v1.refill_allowed && !v1.next.gave_up);
         assert_eq!(v1.next.losses, 1);
 
-        // Second unexplained truncation without store emptying marks gave_up.
+        // Second unexplained truncation (still >= prev / 4 = 100 MiB, < code / 32 = 500 MiB) marks gave_up.
         let v2 = judge_driver_store(v1.next, 350 * MIB, code);
         assert!(!v2.emptied && v2.truncated && !v2.refill_allowed && v2.next.gave_up);
         assert_eq!(v2.next.losses, 2);
 
-        // Externally emptied store (< prev / 4) resets gave_up and allows refill again.
-        let v3 = judge_driver_store(v2.next, 100 * MIB, code);
+        // Externally emptied store (< prev / 4 = 87.5 MiB with prev >= MIN_PREV_FOR_EMPTIED) resets gave_up.
+        let v3 = judge_driver_store(v2.next, 80 * MIB, code);
         assert!(v3.emptied && v3.truncated && v3.refill_allowed && !v3.next.gave_up);
-        assert_eq!(v3.next, DriverStoreRecord { last_bytes: 100 * MIB, losses: 0, gave_up: false });
+        assert_eq!(v3.next, DriverStoreRecord { last_bytes: 80 * MIB, losses: 0, gave_up: false });
+
+        // Prior store below MIN_PREV_FOR_EMPTIED (64 MiB) must not trigger emptied forgiveness.
+        let tiny = DriverStoreRecord { last_bytes: 63 * MIB, losses: 1, gave_up: false };
+        let v4 = judge_driver_store(tiny, 10 * MIB, code);
+        assert!(!v4.emptied && v4.truncated && v4.next.gave_up);
 
         // Round-trip serialization.
         assert_eq!(parse_driver_store_record(&format_driver_store_record(v2.next)), v2.next);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dxcache_prune_guards_4gib_cliff_skips_recent_and_locked_groups() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::{Duration, SystemTime};
+        let root = std::env::temp_dir().join(format!("larp-dxcache-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let make = |name: &str, bytes: usize, age_secs: u64| {
+            let p = root.join(name);
+            let f = std::fs::File::create(&p).unwrap();
+            f.set_len(bytes as u64).unwrap();
+            let t = SystemTime::now() - Duration::from_secs(age_secs);
+            f.set_modified(t).unwrap();
+            p
+        };
+
+        // Group A (oldest, unlocked, >1h): should be pruned first (pair .nvph + .toc).
+        let a_nvph = make("aaa.nvph", 4096, 7200);
+        let a_toc = make("aaa.toc", 512, 7100);
+        // Group B (older than C, locked by open handle): must be skipped cleanly, keeping .toc.
+        let b_nvph = make("bbb.nvph", 4096, 6500);
+        let b_toc = make("bbb.toc", 512, 6400);
+        let _b_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&b_nvph)
+            .unwrap();
+        // Group C (unlocked, >1h, next oldest): pruned to reach target.
+        let c_nvph = make("ccc.nvph", 4096, 5400);
+        // Group D (young, <1h): must stay untouched even if we still exceed target.
+        let d_nvph = make("ddd.nvph", 4096, 600);
+        // Total = 4*4096 + 2*512 = 17,408 bytes. Trigger = 10,000, target = 10,000.
+        let report = prune_dxcache_dir(
+            &root,
+            SystemTime::now(),
+            10_000,
+            10_000,
+            Duration::from_secs(3600),
+        );
+        assert_eq!(report.total_before, 17_408);
+        assert_eq!(report.pruned_groups, 2);
+        assert_eq!(report.pruned_files, 3);
+        assert_eq!(report.skipped_locked, 1);
+        assert_eq!(report.freed_bytes, 4096 + 512 + 4096);
+        assert_eq!(report.remaining_bytes, 4096 + 512 + 4096);
+        assert!(!a_nvph.exists() && !a_toc.exists());
+        assert!(b_nvph.exists() && b_toc.exists());
+        assert!(!c_nvph.exists());
+        assert!(d_nvph.exists());
+
+        // Below trigger: no deletions occur.
+        let noop = prune_dxcache_dir(
+            &root,
+            SystemTime::now(),
+            report.remaining_bytes,
+            0,
+            Duration::from_secs(0),
+        );
+        assert_eq!(noop.pruned_files, 0);
+        assert!(d_nvph.exists());
+
+        drop(_b_lock);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

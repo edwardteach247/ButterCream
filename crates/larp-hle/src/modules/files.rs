@@ -1205,7 +1205,7 @@ fn create_file_w_impl(
     flags: u32,
     template: Handle,
 ) -> Handle {
-    let flags = flags_for(access, flags, buffered());
+    let flags = if AS_GIVEN.get() { flags } else { flags_for(access, flags, buffered()) };
     if let Some(slice) = read_wide_slice(path) {
         let mutates = is_write_access(access, flags) || disposition != OPEN_EXISTING;
         if (mutates || OVERLAY_HAS_FILES.load(Ordering::Acquire))
@@ -1295,6 +1295,34 @@ fn flags_for(access: u32, flags: u32, buffered: bool) -> u32 {
 
 // kernel32 and its file API sets.
 
+thread_local! {
+    /// Set while [`open_for_storage`] calls [`CreateFileW`] so flags remain untouched.
+    static AS_GIVEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct ResetAsGiven(bool);
+
+impl Drop for ResetAsGiven {
+    fn drop(&mut self) {
+        AS_GIVEN.set(self.0);
+    }
+}
+
+/// DirectStorage's read open. Enters through the real [`CreateFileW`] entry
+/// point (preventing ThinLTO inlining) so mod loaders such as ViceRPF that
+/// detour `CreateFileW` redirect DirectStorage to rebuilt `.rpf` archives,
+/// while preserving flags as given via [`AS_GIVEN`] (`03-gimzzy @ d475067b`).
+pub(crate) fn open_for_storage(path: *const u16) -> Handle {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 1;
+    const OPEN_EXISTING: u32 = 3;
+    type Open = extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle;
+    let open: Open = std::hint::black_box(CreateFileW as Open);
+    let _reset = ResetAsGiven(AS_GIVEN.replace(true));
+    open(path, GENERIC_READ, FILE_SHARE_READ, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
+}
+
+#[inline(never)]
 pub extern "system" fn CreateFileW(
     path: *const u16,
     access: u32,

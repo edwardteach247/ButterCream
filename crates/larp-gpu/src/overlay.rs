@@ -138,11 +138,219 @@ struct Slot {
 /// solid each pixel is over the frame), or none if it does not fit.
 pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8; 4]>)> + Send + Sync>;
 
-/// What a place shows: a panel of text, or a picture painted by its owner.
+/// What a place shows: a panel of text, a live painter closure, or a picture
+/// already painted and squeezed off-thread by [`panels_ahead`].
 #[derive(Clone)]
 enum Content {
     Panel(Panel),
     Painted(Painter),
+    Prepainted(std::sync::Arc<Prepainted>),
+}
+
+/// Off-thread painted RGBA picture tagged with the output/squeeze/theme it was
+/// rendered for, plus its source painter in case present conditions change.
+struct Prepainted {
+    output: (u32, u32),
+    squeeze: (u32, u32),
+    theme_epoch: u64,
+    width: u32,
+    height: u32,
+    rgba: Vec<[u8; 4]>,
+    again: Painter,
+}
+
+/// 1-slot-per-place coalescing async painter (`larp-panels`, `116-ryuki @ a54a976`).
+/// Moves expensive 4K F10 painted-card generation + squeeze off the present thread;
+/// only the newest requested painter per slot runs, preserving Whipped ButterCream
+/// styling and leaving the previous picture visible until the replacement is ready.
+mod panels_ahead {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread::JoinHandle;
+
+    use super::{CHANGING, Content, PLACES, Painter, Place, Prepainted, THEME_EPOCH, picture_from_rgba, put_now, squeeze_of};
+
+    /// Last present output packed as `width << 32 | height` (0 = unset).
+    static OUTPUT: AtomicU64 = AtomicU64::new(0);
+    /// Monotonic generation per slot; bumped under [`CHANGING`] on every put/hide.
+    static NEWEST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    struct Queue {
+        slots: [Option<(u64, Painter)>; 4],
+        stop: bool,
+    }
+
+    static QUEUE: Mutex<Queue> = Mutex::new(Queue {
+        slots: [const { None }; 4],
+        stop: false,
+    });
+    static ASKED: Condvar = Condvar::new();
+    static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+    pub(super) fn note_output(width: u32, height: u32) {
+        if width > 0 && height > 0 {
+            OUTPUT.store((u64::from(width) << 32) | u64::from(height), Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn output_known() -> Option<(u32, u32)> {
+        let packed = OUTPUT.load(Ordering::Relaxed);
+        (packed != 0).then(|| ((packed >> 32) as u32, packed as u32))
+    }
+
+    /// Invalidates any queued or in-flight paint for `place`. Call under [`CHANGING`].
+    pub(super) fn dropped(place: Place) -> u64 {
+        if let Ok(mut q) = QUEUE.lock() {
+            q.slots[place as usize] = None;
+        }
+        NEWEST[place as usize].fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Submits `painter` for `place` onto the 1-slot coalescing `larp-panels` worker.
+    /// Falls back synchronously to `put_now` when output size is not yet known or
+    /// the worker cannot be started / has been shut down.
+    pub(super) fn put(place: Place, painter: Painter) {
+        if output_known().is_none() || !ensure_started() {
+            let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+            dropped(place);
+            put_now(place, Content::Painted(painter));
+            return;
+        }
+        ask(place, painter);
+    }
+
+    fn ask(place: Place, painter: Painter) -> u64 {
+        let number = {
+            let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+            NEWEST[place as usize].fetch_add(1, Ordering::Relaxed) + 1
+        };
+        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if q.stop {
+            drop(q);
+            let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+            if NEWEST[place as usize].load(Ordering::Relaxed) == number {
+                put_now(place, Content::Painted(painter));
+            }
+            return number;
+        }
+        // Guard against a slower caller overwriting a newer queued paint or `take_away`.
+        if NEWEST[place as usize].load(Ordering::Acquire) == number
+            && q.slots[place as usize].as_ref().is_none_or(|(prev, _)| *prev < number)
+        {
+            q.slots[place as usize] = Some((number, painter));
+            ASKED.notify_one();
+        }
+        number
+    }
+
+    fn ensure_started() -> bool {
+        let mut handle = THREAD.lock().unwrap_or_else(|e| e.into_inner());
+        if handle.is_some() {
+            return !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).stop;
+        }
+        if QUEUE.lock().unwrap_or_else(|e| e.into_inner()).stop {
+            return false;
+        }
+        match std::thread::Builder::new().name("larp-panels".into()).spawn(|| {
+            while paint_next() {}
+        }) {
+            Ok(j) => {
+                *handle = Some(j);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Cleanly stops and joins the `larp-panels` worker thread, discarding stale queued work.
+    pub(super) fn shutdown() {
+        let handle = {
+            let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            q.stop = true;
+            q.slots = [const { None }; 4];
+            ASKED.notify_all();
+            drop(q);
+            THREAD.lock().unwrap_or_else(|e| e.into_inner()).take()
+        };
+        if let Some(j) = handle {
+            let _ = j.join();
+        }
+    }
+
+    /// Pops and paints one pending slot. Returns `false` when asked to stop.
+    pub(super) fn paint_next() -> bool {
+        let (place, number, painter) = {
+            let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if q.stop {
+                    return false;
+                }
+                let next = PLACES.into_iter().find_map(|place| {
+                    q.slots[place as usize].take().map(|(n, p)| (place, n, p))
+                });
+                match next {
+                    Some(item) => break item,
+                    None => q = ASKED.wait(q).unwrap_or_else(|e| e.into_inner()),
+                }
+            }
+        };
+        let Some(output) = output_known() else {
+            publish(place, number, Content::Painted(painter));
+            return true;
+        };
+        let theme_epoch = THEME_EPOCH.load(Ordering::Acquire);
+        let sq = squeeze_of(output.0, output.1);
+        let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
+        let content = match painter(output.0, output.1) {
+            Some((width, height, pixels))
+                if width > 0 && height > 0 && pixels.len() == (width * height) as usize =>
+            {
+                let pic = picture_from_rgba(width, height, pixels, false, (fx, fy));
+                Content::Prepainted(Arc::new(Prepainted {
+                    output,
+                    squeeze: sq,
+                    theme_epoch,
+                    width: pic.width,
+                    height: pic.height,
+                    rgba: pic.rgba.unwrap_or_default(),
+                    again: painter,
+                }))
+            }
+            _ => Content::Painted(painter),
+        };
+        publish(place, number, content);
+        true
+    }
+
+    fn publish(place: Place, number: u64, content: Content) {
+        let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+        if NEWEST[place as usize].load(Ordering::Relaxed) == number {
+            put_now(place, content);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_ask(place: Place, painter: Painter) -> u64 {
+        ask(place, painter)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_paint_one() -> bool {
+        paint_next()
+    }
+
+    #[cfg(test)]
+    pub(super) fn reset_for_test() {
+        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        q.stop = false;
+        q.slots = [const { None }; 4];
+    }
+}
+
+/// Cleanly stops and joins the async `larp-panels` painter thread.
+#[allow(dead_code)]
+pub(crate) fn shutdown_panels() {
+    panels_ahead::shutdown();
 }
 
 static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
@@ -153,14 +361,19 @@ static SHOWN: AtomicBool = AtomicBool::new(false);
 static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
-fn put_content(place: Place, panel: Content) -> u64 {
+fn put_now(place: Place, panel: Content) -> u64 {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
     *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
-    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     slot.shown.store(true, Ordering::Release);
     SHOWN.store(true, Ordering::Release);
     number
+}
+
+fn put_content(place: Place, panel: Content) -> u64 {
+    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    panels_ahead::dropped(place);
+    put_now(place, panel)
 }
 
 fn put(place: Place, panel: Panel) -> u64 {
@@ -180,6 +393,7 @@ fn put_dedup(place: Place, panel: Panel) -> u64 {
     {
         return *existing_number;
     }
+    panels_ahead::dropped(place);
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
     *guard = Some((number, Content::Panel(panel)));
     slot.shown.store(true, Ordering::Release);
@@ -190,6 +404,7 @@ fn put_dedup(place: Place, panel: Panel) -> u64 {
 
 fn take_away(place: Place) {
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    panels_ahead::dropped(place);
     SLOTS[place as usize].shown.store(false, Ordering::Release);
     SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
 }
@@ -209,9 +424,10 @@ pub fn show(panel: Panel) {
 }
 
 /// Shows in the middle, from the next present on, the picture `painter`
-/// paints for the output (called again on each show and output change).
+/// paints for the output (painted asynchronously off the present thread via
+/// [`panels_ahead`] when the output size is known).
 pub fn show_painted(painter: Painter) {
-    put_content(Place::Middle, Content::Painted(painter));
+    panels_ahead::put(Place::Middle, painter);
 }
 
 /// Shows no panel in the middle from the next present on.
@@ -222,7 +438,7 @@ pub fn hide() {
 /// Shows a painted RGBA picture in the low meter slot (used by `larp-native` gym / rev gauges).
 /// Drawn directly inside the swapchain frame across windowed, borderless, fullscreen, and HDR.
 pub fn show_painted_low(painter: Painter) {
-    put_content(Place::Low, Content::Painted(painter));
+    panels_ahead::put(Place::Low, painter);
 }
 
 /// Clears the low meter slot.
@@ -238,7 +454,7 @@ pub(crate) fn show_in_corner(panel: Panel) {
 
 /// Shows a painted RGBA picture in the active corner (sleek F9 telemetry pill).
 pub(crate) fn show_painted_in_corner(painter: Painter) {
-    put_content(Place::Corner, Content::Painted(painter));
+    panels_ahead::put(Place::Corner, painter);
 }
 
 /// Shows no panel in the corner from the next present on.
@@ -1865,6 +2081,22 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
     unsafe { encode_hdr(picture, texel, to, pitch, None) };
 }
 
+fn picture_from_rgba(
+    width: u32,
+    height: u32,
+    pixels: Vec<[u8; 4]>,
+    need_rgb: bool,
+    squeeze_by: (f32, f32),
+) -> Picture {
+    // Skip allocating/copying RGB when the blend pass consumes RGBA directly (`#2268`).
+    let rgb = if need_rgb {
+        pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect()
+    } else {
+        Vec::new()
+    };
+    squeeze(Picture { width, height, pixels: rgb, rgba: Some(pixels) }, squeeze_by.0, squeeze_by.1)
+}
+
 /// The panel to draw at `place`: its number, its picture and the look it
 /// was drawn with (`look_of` gives it, or none if the panel does not fit),
 /// unless it is the one numbered `drawn`. Drawn outside the place's lock,
@@ -1890,19 +2122,39 @@ fn picture(
             let (picture, inset) = draw(&panel)?;
             Some((number, picture, inset))
         }
+        Content::Prepainted(ready) => {
+            let sq = squeeze_of(output.0, output.1);
+            let cur_theme = THEME_EPOCH.load(Ordering::Acquire);
+            if ready.output == output && ready.squeeze == sq && ready.theme_epoch == cur_theme {
+                let rgb = if need_rgb {
+                    ready.rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect()
+                } else {
+                    Vec::new()
+                };
+                Some((
+                    number,
+                    Picture {
+                        width: ready.width,
+                        height: ready.height,
+                        pixels: rgb,
+                        rgba: Some(ready.rgba.clone()),
+                    },
+                    0,
+                ))
+            } else {
+                let (width, height, pixels) = (ready.again)(output.0, output.1)?;
+                if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
+                    return None;
+                }
+                Some((number, picture_from_rgba(width, height, pixels, need_rgb, squeeze_by), 0))
+            }
+        }
         Content::Painted(paint) => {
             let (width, height, pixels) = paint(output.0, output.1)?;
             if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
                 return None;
             }
-            // Skip allocating/copying RGB when the blend pass consumes RGBA directly (`#2268`).
-            let rgb = if need_rgb {
-                pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect()
-            } else {
-                Vec::new()
-            };
-            let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+            Some((number, picture_from_rgba(width, height, pixels, need_rgb, squeeze_by), 0))
         }
     }
 }
@@ -2837,6 +3089,7 @@ mod copy {
         width: u32,
         height: u32,
     ) -> CompositePrep {
+        super::panels_ahead::note_output(width, height);
         if !super::shown() {
             return CompositePrep::Empty;
         }
@@ -2898,6 +3151,7 @@ mod copy {
         height: u32,
         after: CompositeAfter,
     ) -> Option<Vec<Held>> {
+        super::panels_ahead::note_output(width, height);
         if !super::shown() {
             return None;
         }
@@ -2926,6 +3180,7 @@ mod copy {
         width: u32,
         height: u32,
     ) -> Option<Vec<Held>> {
+        super::panels_ahead::note_output(width, height);
         if !super::shown() {
             return None;
         }
@@ -3642,5 +3897,82 @@ mod palette_and_slider_tests {
             let row = impact.meter_row(&p);
             assert!(matches!(row.band, Band::Meter { .. }));
         }
+    }
+
+    #[test]
+    fn panels_ahead_coalesces_respects_hide_resize_theme_and_shuts_down() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use super::{Content, Place, Prepainted, SLOTS, THEME_EPOCH, panels_ahead, picture, squeeze_of, take_away};
+
+        let place = Place::Low;
+        let paints = Arc::new(AtomicU32::new(0));
+        let of = |shade: u8, count: &Arc<AtomicU32>| -> super::Painter {
+            let count = count.clone();
+            Arc::new(move |w, h| {
+                count.fetch_add(1, Ordering::Relaxed);
+                Some((w, h, vec![[shade; 4]; (w * h) as usize]))
+            })
+        };
+        let is_shown = |p: Place| SLOTS[p as usize].shown.load(Ordering::Acquire);
+        let draw_at = |p: Place, w: u32, h: u32| -> Option<(u32, u32, u8)> {
+            let sq = squeeze_of(w, h);
+            let by = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
+            let (_, pic, _) = picture(p, 0, (w, h), by, false, |_| None)?;
+            Some((pic.width, pic.height, pic.rgba?[0][0]))
+        };
+
+        panels_ahead::reset_for_test();
+        panels_ahead::note_output(64, 36);
+        take_away(place);
+
+        // First request stays hidden until painted; once painted, present skips repaint.
+        panels_ahead::test_ask(place, of(11, &paints));
+        assert!(!is_shown(place));
+        assert!(panels_ahead::test_paint_one());
+        assert!(is_shown(place));
+        assert_eq!((paints.load(Ordering::Relaxed), draw_at(place, 64, 36)), (1, Some((64, 36, 11))));
+        assert_eq!(paints.load(Ordering::Relaxed), 1);
+
+        // Two updates before worker pops: coalesced to 1 paint of the newest item.
+        panels_ahead::test_ask(place, of(22, &paints));
+        panels_ahead::test_ask(place, of(33, &paints));
+        assert_eq!(draw_at(place, 64, 36), Some((64, 36, 11)));
+        assert!(panels_ahead::test_paint_one());
+        assert_eq!((paints.load(Ordering::Relaxed), draw_at(place, 64, 36)), (2, Some((64, 36, 33))));
+
+        // Output resize falls back to re-running `again`.
+        assert_eq!(draw_at(place, 32, 18), Some((32, 18, 33)));
+        assert_eq!(paints.load(Ordering::Relaxed), 3);
+
+        // Theme epoch bump invalidates cached Prepainted image and re-runs `again`.
+        let prev_theme = THEME_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = prev_theme;
+        assert_eq!(draw_at(place, 64, 36), Some((64, 36, 33)));
+        assert_eq!(paints.load(Ordering::Relaxed), 4);
+
+        // Hide while painted: stale result must not re-show the panel.
+        let closes: super::Painter = Arc::new(move |w, h| {
+            take_away(place);
+            Some((w, h, vec![[55; 4]; (w * h) as usize]))
+        });
+        panels_ahead::test_ask(place, closes);
+        assert!(panels_ahead::test_paint_one());
+        assert!(!is_shown(place));
+
+        // Returning None falls back to Content::Painted (present produces None).
+        panels_ahead::test_ask(place, Arc::new(|_, _| None));
+        assert!(panels_ahead::test_paint_one());
+        assert!(is_shown(place));
+        assert!(matches!(
+            SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, c)| c),
+            Some(Content::Painted(_))
+        ));
+        assert_eq!(draw_at(place, 64, 36), None);
+        let _: Option<Arc<Prepainted>> = None;
+
+        take_away(place);
+        panels_ahead::shutdown();
+        panels_ahead::reset_for_test();
     }
 }
