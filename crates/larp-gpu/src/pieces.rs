@@ -1031,6 +1031,11 @@ static COPY_QUEUE: Mutex<CopyQueue> = Mutex::new(CopyQueue { copies: Vec::new(),
 /// Generation bumped (Release) whenever `State::pieces` is inserted, removed,
 /// or marked `written = true`, invalidating the per-thread MRU piece cache.
 static PIECES_GEN: AtomicU64 = AtomicU64::new(1);
+/// Monotonic generation bumped strictly when an existing piece's metadata or
+/// backing memory is invalidated (remove, alias promote, decommit/recommit,
+/// filled, gpu_written, or overwrite). Pure fresh inserts do NOT bump this,
+/// preventing streaming churn from thrashing `PIECE_TLS` / `IB_PIECE_TLS` (`NS3-4.2`).
+static PIECES_INVALIDATE_GEN: AtomicU64 = AtomicU64::new(1);
 /// Monotonic generation bumped strictly when an existing piece's backing memory
 /// or content can change in place while keeping the same `Piece::id` (`filled`,
 /// alias promotion). Unrelated alloc/release/mark-written ops do NOT bump this,
@@ -1202,7 +1207,7 @@ struct PieceTlsEntry {
 
 const PIECE_TLS_EMPTY: PieceTlsEntry =
     PieceTlsEntry { addr: 0, end: 0, used: 0, system: 0, id: 0, written: 0, decommitted: 0 };
-const PIECE_TLS_SLOTS: usize = 16;
+const PIECE_TLS_SLOTS: usize = 64;
 
 struct PieceTlsCache {
     epoch: u64,
@@ -1280,7 +1285,7 @@ fn tls_put_piece(found: PieceTlsEntry, epoch: u64) {
 
 #[inline]
 fn lookup_piece_cached_with_epoch(at: u64) -> Option<(PieceTlsEntry, u64)> {
-    let epoch = PIECES_GEN.load(Ordering::Acquire);
+    let epoch = PIECES_INVALIDATE_GEN.load(Ordering::Acquire);
     if let Some(hit) = tls_get_piece(at, epoch) {
         return Some((hit, epoch));
     }
@@ -1297,7 +1302,7 @@ fn lookup_piece_cached_with_epoch(at: u64) -> Option<(PieceTlsEntry, u64)> {
             decommitted: u8::from(p.decommitted),
         }
     };
-    let cur = PIECES_GEN.load(Ordering::Acquire);
+    let cur = PIECES_INVALIDATE_GEN.load(Ordering::Acquire);
     if cur == epoch {
         tls_put_piece(found, epoch);
     }
@@ -1741,6 +1746,7 @@ impl State {
             self.register_master(master_address, pid, view.pager_block_gen, view.system, view.used);
         }
         PIECES_GEN.fetch_add(1, Ordering::Release);
+        PIECES_INVALIDATE_GEN.fetch_add(1, Ordering::Release);
         PIECES_CONTENT_GEN.fetch_add(1, Ordering::Release);
         true
     }
@@ -2166,6 +2172,7 @@ impl State {
             }
         }
         PIECES_GEN.fetch_add(1, Ordering::Release);
+        PIECES_INVALIDATE_GEN.fetch_add(1, Ordering::Release);
         self.unindex_system(address, p.system, p.used);
         if self.by_object.get(&p.object) == Some(&address) {
             self.by_object.remove(&p.object);
@@ -2679,7 +2686,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 let address = slot_address(slot) + offset;
                 s.next_id += 1;
                 let id = s.next_id;
-                s.pieces.insert(
+                let prev_piece = s.pieces.insert(
                     address,
                     Piece {
                         id,
@@ -2705,6 +2712,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                         bound: false,
                     },
                 );
+                if prev_piece.is_some() {
+                    PIECES_INVALIDATE_GEN.fetch_add(1, Ordering::Release);
+                }
                 s.index_system(address, system, len);
                 s.by_object.insert(object, address);
                 if pager_block_gen != 0 {
@@ -2852,7 +2862,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             let address = start;
             s.next_id += 1;
             let id = s.next_id;
-            s.pieces.insert(
+            let prev_piece = s.pieces.insert(
                 address,
                 Piece {
                     id,
@@ -2878,6 +2888,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                     bound: false,
                 },
             );
+            if prev_piece.is_some() {
+                PIECES_INVALIDATE_GEN.fetch_add(1, Ordering::Release);
+            }
             s.index_system(address, system, len);
             s.by_object.insert(object, address);
             if pager_block_gen != 0 {
@@ -2942,7 +2955,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             let address = slot_address(slot) + offset;
             s.next_id += 1;
             let id = s.next_id;
-            s.pieces.insert(
+            let prev_piece = s.pieces.insert(
                 address,
                 Piece {
                     id,
@@ -2968,6 +2981,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                     bound: false,
                 },
             );
+            if prev_piece.is_some() {
+                PIECES_INVALIDATE_GEN.fetch_add(1, Ordering::Release);
+            }
             s.index_system(address, system, len);
             s.by_object.insert(object, address);
             if pager_block_gen != 0 {
@@ -3030,6 +3046,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                             p.decommitted = true;
                             if !was_decommitted {
                                 PIECES_GEN.fetch_add(1, Ordering::Release);
+                                PIECES_INVALIDATE_GEN.fetch_add(1, Ordering::Release);
                             }
                             Some(!was_decommitted)
                         } else {
@@ -3304,6 +3321,7 @@ fn plan_gpu_only_page_in(
     }
     if !newly_marked.is_empty() {
         PIECES_GEN.fetch_add(1, Ordering::Release);
+        PIECES_INVALIDATE_GEN.fetch_add(1, Ordering::Release);
     }
     Some(GpuOnlyPagePlan { ranges, newly_marked })
 }
@@ -3334,6 +3352,7 @@ fn unmark_gpu_only_pieces_in(table: &RwLock<Option<State>>, targets: &[(u64, u64
     }
     if changed {
         PIECES_GEN.fetch_add(1, Ordering::Release);
+        PIECES_INVALIDATE_GEN.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -3736,6 +3755,7 @@ pub(crate) fn filled(system: usize, len: usize) {
         add(FILLS_NO_PIECE, 1);
     } else {
         PIECES_GEN.fetch_add(1, Ordering::Release);
+        PIECES_INVALIDATE_GEN.fetch_add(1, Ordering::Release);
         PIECES_CONTENT_GEN.fetch_add(1, Ordering::Release);
     }
     for (address, id, from, n, at) in found {
@@ -4157,6 +4177,7 @@ pub(crate) fn gpu_written(address: u64, len: u64) {
         if !p.written {
             p.written = true;
             PIECES_GEN.fetch_add(1, Ordering::Release);
+            PIECES_INVALIDATE_GEN.fetch_add(1, Ordering::Release);
         }
         let prev_q = p.quick_sig;
         p.quick_sig = 0;
