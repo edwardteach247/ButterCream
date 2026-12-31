@@ -507,6 +507,14 @@ const LIB_GC_MAX_SPARSE_EVICT_KEYS: u32 = 256;
 const LIB_GC_MAX_SHARDS: usize = 256;
 const LIB_SHARD_SEAL_COUNT: usize = 2048;
 const LIB_SHARD_MAX_BYTES: usize = 96 << 20;
+/// Minimum active keys before `finish_warm()` seals a partial shard mid-session
+/// (clean exit `end()` / `finish_offline_writes()` still flush `min_keys = 1`).
+const LIB_SHARD_FLUSH_WARM_MIN_KEYS: usize = 64;
+/// Keys-per-shard threshold for `tiny_shards` fragmentation telemetry in `open_indexed`.
+const LIB_TINY_SHARD_KEYS: u32 = 64;
+/// Cap on speculative `CreatePipelineLibrary` opens during empty-manifest fallback
+/// (matches full-catalog shard counts; remaining shards lazy-load on key hit).
+const PREMAP_EMPTY_MANIFEST_MAX_SHARDS: usize = 64;
 
 /// Respects the existing `LARP_CACHE_PRUNE` and `LARP_CACHE_CLEANUP` kill switches
 /// (no new env vars).
@@ -927,6 +935,76 @@ impl LibShardVault {
         }
         shard_files.sort_unstable_by_key(|(id, _, _)| *id);
 
+        enum ScannedShard {
+            Ok {
+                id: u64,
+                lib_path: PathBuf,
+                idx_path: PathBuf,
+                map_len: usize,
+                keys: Vec<[u8; 16]>,
+            },
+            Bad {
+                lib_path: PathBuf,
+                idx_path: PathBuf,
+            },
+            Skip,
+        }
+        let scan_one = |item: &(u64, PathBuf, PathBuf)| -> ScannedShard {
+            let (id, lib_path, idx_path) = item;
+            let Some(keys) = Self::read_idx(idx_path) else {
+                return ScannedShard::Bad {
+                    lib_path: lib_path.clone(),
+                    idx_path: idx_path.clone(),
+                };
+            };
+            let Ok(meta) = std::fs::metadata(lib_path) else {
+                return ScannedShard::Skip;
+            };
+            let Ok(map_len) = usize::try_from(meta.len()) else {
+                return ScannedShard::Skip;
+            };
+            if !meta.is_file() || map_len == 0 {
+                return ScannedShard::Bad {
+                    lib_path: lib_path.clone(),
+                    idx_path: idx_path.clone(),
+                };
+            }
+            ScannedShard::Ok {
+                id: *id,
+                lib_path: lib_path.clone(),
+                idx_path: idx_path.clone(),
+                map_len,
+                keys,
+            }
+        };
+        let scan_t0 = Instant::now();
+        let scanned: Vec<ScannedShard> = if shard_files.len() >= 16 {
+            let workers = crate::cpus::usable().clamp(1, 8).min(shard_files.len());
+            let next = AtomicUsize::new(0);
+            let mut results: Vec<Option<ScannedShard>> = (0..shard_files.len()).map(|_| None).collect();
+            let slots: Vec<Mutex<Option<ScannedShard>>> =
+                results.drain(..).map(Mutex::new).collect();
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let next = &next;
+                    let shard_files = &shard_files;
+                    let slots = &slots;
+                    scope.spawn(move || loop {
+                        let i = next.fetch_add(1, Relaxed);
+                        let Some(item) = shard_files.get(i) else { break };
+                        let out = scan_one(item);
+                        *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
+                    });
+                }
+            });
+            slots
+                .into_iter()
+                .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap_or(ScannedShard::Skip))
+                .collect()
+        } else {
+            shard_files.iter().map(scan_one).collect()
+        };
+
         let mut sealed = Vec::with_capacity(shard_files.len());
         let mut idx_maps: [crate::host::FastMap<[u8; 16], u32>; PACK_INDEX_SHARDS] =
             std::array::from_fn(|_| crate::host::FastMap::default());
@@ -934,49 +1012,46 @@ impl LibShardVault {
         let mut total_bytes = 0usize;
         let mut stale_removed = 0u32;
         let mut skipped_unloaded = 0u32;
+        let mut tiny_shards = 0u32;
 
-        for (id, lib_path, idx_path) in shard_files {
-            let Some(keys) = Self::read_idx(&idx_path) else {
-                if prune_on_err {
-                    let _ = std::fs::remove_file(&lib_path);
-                    let _ = std::fs::remove_file(&idx_path);
-                    stale_removed += 1;
-                } else {
-                    skipped_unloaded += 1;
+        for item in scanned {
+            match item {
+                ScannedShard::Bad { lib_path, idx_path } => {
+                    if prune_on_err {
+                        let _ = std::fs::remove_file(&lib_path);
+                        let _ = std::fs::remove_file(&idx_path);
+                        stale_removed += 1;
+                    } else {
+                        skipped_unloaded += 1;
+                    }
                 }
-                continue;
-            };
-            let Ok(meta) = std::fs::metadata(&lib_path) else { continue };
-            let Ok(map_len) = usize::try_from(meta.len()) else { continue };
-            if !meta.is_file() || map_len == 0 {
-                if prune_on_err {
-                    let _ = std::fs::remove_file(&lib_path);
-                    let _ = std::fs::remove_file(&idx_path);
-                    stale_removed += 1;
-                } else {
-                    skipped_unloaded += 1;
+                ScannedShard::Skip => {}
+                ScannedShard::Ok { id, lib_path, idx_path, map_len, keys } => {
+                    let shard_idx = sealed.len() as u32;
+                    let key_count = u32::try_from(keys.len()).unwrap_or(u32::MAX);
+                    if key_count < LIB_TINY_SHARD_KEYS {
+                        tiny_shards += 1;
+                    }
+                    total_keys += keys.len();
+                    total_bytes += map_len;
+                    for k in keys {
+                        idx_maps[(k[0] as usize) & (PACK_INDEX_SHARDS - 1)].insert(k, shard_idx);
+                    }
+                    sealed.push(Arc::new(ShardSlot {
+                        id,
+                        path: lib_path,
+                        idx_path,
+                        len: map_len,
+                        key_count,
+                        loaded: RwLock::new(None),
+                        failed: AtomicBool::new(false),
+                        hits_this_session: AtomicU32::new(0),
+                        last_used_frame: AtomicU64::new(0),
+                    }));
                 }
-                continue;
             }
-            let shard_idx = sealed.len() as u32;
-            let key_count = u32::try_from(keys.len()).unwrap_or(u32::MAX);
-            total_keys += keys.len();
-            total_bytes += map_len;
-            for k in keys {
-                idx_maps[(k[0] as usize) & (PACK_INDEX_SHARDS - 1)].insert(k, shard_idx);
-            }
-            sealed.push(Arc::new(ShardSlot {
-                id,
-                path: lib_path,
-                idx_path,
-                len: map_len,
-                key_count,
-                loaded: RwLock::new(None),
-                failed: AtomicBool::new(false),
-                hits_this_session: AtomicU32::new(0),
-                last_used_frame: AtomicU64::new(0),
-            }));
         }
+        let scan_ms = scan_t0.elapsed().as_millis() as u64;
 
         if skipped_unloaded > 0 {
             tracing::warn!(
@@ -989,9 +1064,11 @@ impl LibShardVault {
         if !sealed.is_empty() || stale_removed > 0 {
             tracing::info!(
                 shards = sealed.len(),
+                tiny_shards,
                 pipelines = total_keys,
                 mb = format_args!("{:.1}", total_bytes as f64 / (1024.0 * 1024.0)),
                 stale_removed,
+                scan_ms,
                 "pipeline library: indexed sharded ID3D12PipelineLibrary1 vault (lazy-mapped on hit)"
             );
         }
@@ -3049,8 +3126,9 @@ pub(super) fn warm_vault_pipeline_count() -> usize {
     pack.saturating_add(lib)
 }
 
-/// Selects manifest-referenced sealed shards when present, falling back to all
-/// non-failed sealed shards when the current build's warm manifest is empty.
+/// Selects manifest-referenced sealed shards when present, falling back to the
+/// largest `PREMAP_EMPTY_MANIFEST_MAX_SHARDS` non-failed sealed shards when the
+/// current build's warm manifest is empty (remaining shards lazy-map on hit).
 fn select_premap_shard_indices(
     manifest_indices: Vec<usize>,
     all_indices: impl FnOnce() -> Vec<usize>,
@@ -3058,7 +3136,9 @@ fn select_premap_shard_indices(
     if !manifest_indices.is_empty() {
         manifest_indices
     } else {
-        all_indices()
+        let mut fallback = all_indices();
+        fallback.truncate(PREMAP_EMPTY_MANIFEST_MAX_SHARDS);
+        fallback
     }
 }
 
@@ -5656,7 +5736,8 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
 /// `shaders-ready.txt` once all earlier blobs and `save_created()` succeed.
 pub(super) fn finish_warm(path: PathBuf, stamp: String) {
     if let Some(vault) = store().and_then(|s| s.lib_vault.get()).and_then(|v| v.as_ref()) {
-        vault.flush_active(1);
+        // Avoid mid-session tiny-shard sprawl; `end()` still flushes `min_keys = 1`.
+        vault.flush_active(LIB_SHARD_FLUSH_WARM_MIN_KEYS);
         let hits = vault.lib_hits.load(Relaxed);
         let misses = vault.lib_misses.load(Relaxed);
         let refused = vault.lib_refused.load(Relaxed);
@@ -8049,6 +8130,35 @@ mod w11_blobs_tests {
         });
         assert!(premapped > 0, "expected shards_premapped > 0 on empty-manifest fallback");
         assert_eq!(premapped, 2);
+        // Empty-manifest fallback must cap speculative opens at PREMAP_EMPTY_MANIFEST_MAX_SHARDS
+        // while keeping exact manifest hits uncapped.
+        let many: Vec<usize> = (0..(PREMAP_EMPTY_MANIFEST_MAX_SHARDS + 25)).collect();
+        assert_eq!(select_premap_shard_indices(Vec::new(), || many.clone()).len(), PREMAP_EMPTY_MANIFEST_MAX_SHARDS);
+        assert_eq!(select_premap_shard_indices(many.clone(), || panic!("must not scan all")).len(), many.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_indexed_parallel_preserves_order_and_prunes_corrupt_idx() {
+        let dir = temp_dir("open-indexed-parallel");
+        std::fs::create_dir_all(&dir).unwrap();
+        let total = 20u64;
+        for id in 0..total {
+            let key = [id as u8 + 10; 16];
+            std::fs::write(dir.join(format!("shard-{id:04}.lib")), vec![0xCD; 64 + id as usize]).unwrap();
+            if id == 7 {
+                std::fs::write(dir.join(format!("shard-{id:04}.idx")), b"BADIDX").unwrap();
+            } else {
+                std::fs::write(dir.join(format!("shard-{id:04}.idx")), LibShardVault::write_idx_bytes(&[key])).unwrap();
+            }
+        }
+        let vault = LibShardVault::open_indexed(dir.clone(), true);
+        let sealed = vault.sealed.read().unwrap();
+        assert_eq!(sealed.len(), (total - 1) as usize);
+        assert!(sealed.windows(2).all(|w| w[0].id < w[1].id));
+        assert_eq!(vault.indexed_key_count(), (total - 1) as usize);
+        assert!(!dir.join("shard-0007.idx").exists());
+        assert!(!dir.join("shard-0007.lib").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

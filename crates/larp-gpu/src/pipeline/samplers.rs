@@ -586,13 +586,35 @@ fn encode_probes(all: &[KeptProbe]) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
 fn advance_probes(
     file: &[u8],
     ask: &mut dyn FnMut(&KeptProbe) -> Result<Option<usize>, String>,
     make: &mut dyn FnMut(bool) -> Result<KeptProbe, String>,
 ) -> Result<(usize, Vec<KeptProbe>), String> {
+    let (others, mut ready, refill) = split_probe_check(file, ask, make)?;
+    for _ in 0..refill {
+        ready.push(make(false)?);
+    }
+    Ok((others, ready))
+}
+
+/// Runs the synchronous drift check portion of `HPCPLAC2` and returns
+/// `(mismatched_samplers, remaining_ready_probes, async_refill_needed)`:
+/// - Warm `places.bin` (1..6 cached probes): validates ONE probe via `ask()`
+///   synchronously with **zero** cold `CreateComputePipelineState` on the
+///   startup critical path blocking pipeline workers.
+/// - Empty `places.bin` (first boot): creates and verifies `make(true)` once
+///   synchronously and defers the remaining `PLACES_READY - 1` probes.
+/// - Drift (`others > 0`) or exhausted marker (`PLACES_TAG` alone): returns
+///   `refill_needed = 0`.
+fn split_probe_check(
+    file: &[u8],
+    ask: &mut dyn FnMut(&KeptProbe) -> Result<Option<usize>, String>,
+    make: &mut dyn FnMut(bool) -> Result<KeptProbe, String>,
+) -> Result<(usize, Vec<KeptProbe>, usize), String> {
     if file == PLACES_TAG {
-        return Ok((TITLE.len(), Vec::new()));
+        return Ok((TITLE.len(), Vec::new(), 0));
     }
     let mut left = parse_probes(file).into_iter();
     let mut said = None;
@@ -602,10 +624,55 @@ fn advance_probes(
         said = ask(&one)?;
     }
     let (others, mut ready) = (said.unwrap_or(0), left.collect::<Vec<_>>());
-    while others == 0 && ready.len() < PLACES_READY {
-        ready.push(make(said.is_none() && ready.is_empty())?);
+    if others != 0 {
+        return Ok((others, ready, 0));
     }
-    Ok((others, ready))
+    if said.is_none() && ready.is_empty() {
+        ready.push(make(true)?);
+    }
+    let refill_needed = PLACES_READY.saturating_sub(ready.len());
+    Ok((0, ready, refill_needed))
+}
+
+fn write_probes_atomic(path: &Path, ready: &[KeptProbe]) {
+    let tmp = path.with_extension(format!("bin.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, encode_probes(ready)).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+fn make_probe_pair(
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    bc_lo: &[u8],
+    bc_hi: &[u8],
+    seq: &mut u32,
+    first: bool,
+) -> Result<KeptProbe, String> {
+    *seq = seq.wrapping_add(1);
+    let number = std::time::UNIX_EPOCH
+        .elapsed()
+        .map_or(*seq, |t| ((t.as_nanos() / 100) as u32).wrapping_add(*seq));
+    let triple = build_probe_pair(device, bc_lo, bc_hi, number, &[], &[])?;
+    if first {
+        let read = run_probe_pair(device, queue, &triple.0, &triple.1, &triple.2)?;
+        let n = read
+            .iter()
+            .zip(&PROBE_READS)
+            .filter(|(a, b)| (*a - *b).abs() > 1e-3)
+            .count();
+        if n > 0 {
+            return Err(format!("{n}/{} samplers mismatched on fresh probe", PROBE_READS.len()));
+        }
+    }
+    let get_blob = |pso: &ID3D12PipelineState| -> Result<Vec<u8>, String> {
+        // SAFETY: live PSO returning its cached blob.
+        unsafe {
+            let b = pso.GetCachedBlob().map_err(|e| format!("probe GetCachedBlob: {e}"))?;
+            Ok(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()).to_vec())
+        }
+    };
+    Ok((number, get_blob(&triple.1)?, get_blob(&triple.2)?))
 }
 
 fn probe_root_sig(device: &ID3D12Device, number: u32) -> Result<ID3D12RootSignature, String> {
@@ -913,6 +980,8 @@ pub(crate) fn verify_probes_once(device: &ID3D12Device, scope_dir: &Path) {
         return;
     }
     PROBES_CHECKED.get_or_init(|| {
+        let total_t0 = std::time::Instant::now();
+        let fxc_t0 = std::time::Instant::now();
         let (Ok(bc_lo), Ok(bc_hi)) = (
             crate::host::compile(PROBE_LO_HLSL, windows::core::s!("main"), windows::core::s!("cs_5_1")),
             crate::host::compile(PROBE_HI_HLSL, windows::core::s!("main"), windows::core::s!("cs_5_1")),
@@ -920,6 +989,7 @@ pub(crate) fn verify_probes_once(device: &ID3D12Device, scope_dir: &Path) {
             tracing::warn!("static samplers (HPCPLAC2): probe shader compile unavailable; skipping check");
             return;
         };
+        let fxc_ms = fxc_t0.elapsed().as_millis() as u64;
         let queue: ID3D12CommandQueue = match unsafe {
             device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -942,53 +1012,95 @@ pub(crate) fn verify_probes_once(device: &ID3D12Device, scope_dir: &Path) {
                 .filter(|(a, b)| (*a - *b).abs() > 1e-3)
                 .count())
         };
+        let mut ask_ms = 0u64;
         let mut ask = |(number, blob_lo, blob_hi): &KeptProbe| {
-            build_probe_pair(device, &bc_lo, &bc_hi, *number, blob_lo, blob_hi)
+            let t0 = std::time::Instant::now();
+            let res = build_probe_pair(device, &bc_lo, &bc_hi, *number, blob_lo, blob_hi)
                 .ok()
                 .map(|triple| wrong(&triple))
-                .transpose()
+                .transpose();
+            ask_ms = ask_ms.saturating_add(t0.elapsed().as_millis() as u64);
+            res
         };
         let mut seq = 0u32;
+        let mut make_ms = 0u64;
         let mut make = |first: bool| -> Result<KeptProbe, String> {
-            seq = seq.wrapping_add(1);
-            let number = std::time::UNIX_EPOCH
-                .elapsed()
-                .map_or(seq, |t| ((t.as_nanos() / 100) as u32).wrapping_add(seq));
-            let triple = build_probe_pair(device, &bc_lo, &bc_hi, number, &[], &[])?;
-            if first {
-                let n = wrong(&triple)?;
-                if n > 0 {
-                    return Err(format!("{n}/{} samplers mismatched on fresh probe", PROBE_READS.len()));
-                }
-            }
-            let get_blob = |pso: &ID3D12PipelineState| -> Result<Vec<u8>, String> {
-                // SAFETY: live PSO returning its cached blob.
-                unsafe {
-                    let b = pso.GetCachedBlob().map_err(|e| format!("probe GetCachedBlob: {e}"))?;
-                    Ok(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()).to_vec())
-                }
-            };
-            Ok((number, get_blob(&triple.1)?, get_blob(&triple.2)?))
+            let t0 = std::time::Instant::now();
+            let res = make_probe_pair(device, &queue, &bc_lo, &bc_hi, &mut seq, first);
+            make_ms = make_ms.saturating_add(t0.elapsed().as_millis() as u64);
+            res
         };
-        match advance_probes(&existing, &mut ask, &mut make) {
-            Ok((others, ready)) => {
-                let tmp = path.with_extension(format!("bin.{}.tmp", std::process::id()));
-                if std::fs::write(&tmp, encode_probes(&ready)).is_ok() {
-                    let _ = std::fs::rename(&tmp, &path);
-                }
+        match split_probe_check(&existing, &mut ask, &mut make) {
+            Ok((others, ready, refill_needed)) => {
+                write_probes_atomic(&path, &ready);
+                let total_ms = total_t0.elapsed().as_millis() as u64;
                 if others > 0 {
                     SAMPLER_DRIFTED.store(true, Ordering::Release);
                     tracing::warn!(
                         mismatched_samplers = others,
                         probes_remaining = ready.len(),
+                        fxc_ms,
+                        ask_ms,
+                        make_ms,
+                        total_ms,
                         "static samplers (HPCPLAC2): NVIDIA sampler table drifted (overlay/mod registered samplers first); bypassing disk PSO blobs for this run (LARP_SAMPLER_PROBES=0 disables)"
                     );
                 } else {
                     tracing::info!(
                         mismatched_samplers = 0usize,
                         probes_ready = ready.len(),
+                        refill_queued = refill_needed,
+                        fxc_ms,
+                        ask_ms,
+                        make_ms,
+                        total_ms,
                         "static samplers (HPCPLAC2): 6-probe NVIDIA sampler-order check passed (LARP_SAMPLER_PROBES=0 disables)"
                     );
+                    // Replenish consumed probes off the blocking `PROBES_CHECKED` path so
+                    // warm boots never stall pipeline workers on a cold random-space PSO compile.
+                    if refill_needed > 0 && !crate::pipeline::exiting() {
+                        let dev_bg = device.clone();
+                        let mut ready_bg = ready;
+                        let path_bg = path;
+                        let _ = std::thread::Builder::new()
+                            .name("larp-sampler-probe-refill".into())
+                            .spawn(move || {
+                                // SAFETY: drop priority on current background refill thread.
+                                unsafe {
+                                    windows::Win32::System::Threading::SetThreadPriority(
+                                        windows::Win32::System::Threading::GetCurrentThread(),
+                                        windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                                    )
+                                    .ok();
+                                }
+                                let refill_t0 = std::time::Instant::now();
+                                let mut made = 0usize;
+                                for _ in 0..refill_needed {
+                                    if crate::pipeline::exiting() {
+                                        return;
+                                    }
+                                    match make_probe_pair(&dev_bg, &queue, &bc_lo, &bc_hi, &mut seq, false) {
+                                        Ok(probe) => {
+                                            ready_bg.push(probe);
+                                            made += 1;
+                                        }
+                                        Err(e) => {
+                                            tracing::debug!(error = %e, "static samplers (HPCPLAC2): async probe refill stopped");
+                                            break;
+                                        }
+                                    }
+                                }
+                                if made > 0 && !crate::pipeline::exiting() {
+                                    write_probes_atomic(&path_bg, &ready_bg);
+                                    tracing::debug!(
+                                        probes_added = made,
+                                        probes_ready = ready_bg.len(),
+                                        ms = refill_t0.elapsed().as_millis() as u64,
+                                        "static samplers (HPCPLAC2): async probe refill complete"
+                                    );
+                                }
+                            });
+                    }
                 }
             }
             Err(e) => {
@@ -1206,6 +1318,54 @@ mod tests {
         let (others4, ready4) = advance_probes(PLACES_TAG, &mut |_| Ok(None), &mut |_| panic!("exhausted")).unwrap();
         assert_eq!(others4, TITLE.len());
         assert!(ready4.is_empty());
+    }
+
+    #[test]
+    fn split_probe_check_skips_sync_make_on_warm_boot() {
+        let mut seed = 10u32;
+        let (others0, ready0, refill0) = split_probe_check(
+            &[],
+            &mut |_| Ok(None),
+            &mut |first| {
+                assert!(first, "first boot must verify fresh probe synchronously");
+                seed += 1;
+                Ok((seed, vec![seed as u8; 8], vec![(seed + 100) as u8; 6]))
+            },
+        )
+        .unwrap();
+        assert_eq!(others0, 0);
+        assert_eq!(ready0.len(), 1);
+        assert_eq!(refill0, PLACES_READY - 1);
+
+        let full: Vec<KeptProbe> = (1..=PLACES_READY as u32)
+            .map(|id| (id, vec![id as u8; 8], vec![(id + 100) as u8; 6]))
+            .collect();
+        let encoded = encode_probes(&full);
+        let mut asked = Vec::new();
+        let (others1, ready1, refill1) = split_probe_check(
+            &encoded,
+            &mut |p| {
+                asked.push(p.0);
+                Ok(Some(0))
+            },
+            &mut |_| panic!("warm boot must not create a cold probe synchronously"),
+        )
+        .unwrap();
+        assert_eq!(others1, 0);
+        assert_eq!(asked, vec![1]);
+        assert_eq!(ready1.len(), PLACES_READY - 1);
+        assert_eq!(ready1[0].0, 2);
+        assert_eq!(refill1, 1);
+
+        let (others2, ready2, refill2) = split_probe_check(
+            &encoded,
+            &mut |_| Ok(Some(2)),
+            &mut |_| panic!("drift must not create probes"),
+        )
+        .unwrap();
+        assert_eq!(others2, 2);
+        assert_eq!(ready2.len(), PLACES_READY - 1);
+        assert_eq!(refill2, 0);
     }
 
     #[test]

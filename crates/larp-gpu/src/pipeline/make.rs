@@ -7324,12 +7324,14 @@ fn on_frame_presented_slow(dt_us: u32) {
 
 /// Whether the current batch is predominantly loading cached blobs from disk
 /// rather than compiling shaders from scratch (`<= 5%` fresh compiles per `B-08`,
-/// `02-larpcity 6c8b49d4e` `#1603`).
-fn is_loading_cache(loaded: u64, compiled: u64, warmed_queued: u64, of: u64) -> bool {
+/// `02-larpcity 6c8b49d4e` `#1603`). When no completions have arrived yet on a
+/// warm cache (`warming_from_cache = true`), reports "Loading" instead of
+/// falsely claiming "Compiling" during driver init / shard opens.
+fn is_loading_cache(loaded: u64, compiled: u64, warmed_queued: u64, of: u64, warming_from_cache: bool) -> bool {
     if loaded > 0 || compiled > 0 {
         compiled.saturating_mul(20) <= loaded.saturating_add(compiled)
     } else {
-        warmed_queued > 0 && warmed_queued >= of
+        warming_from_cache || (warmed_queued > 0 && warmed_queued >= of)
     }
 }
 
@@ -7589,7 +7591,13 @@ fn progress() {
                 super::blobs::SLOW_LIB_LOADS.load(Ordering::Relaxed).saturating_sub(batch_slow_lib_from);
             let skipped = super::blobs::PASSED_OVER.load(Ordering::Relaxed).saturating_sub(batch_skipped_from);
             let warmed_queued = WARMED_QUEUED.load(Ordering::Relaxed).saturating_sub(batch_warmed_from);
-            let loading_cache = is_loading_cache(loaded, compiled, warmed_queued, of);
+            let loading_cache = is_loading_cache(
+                loaded,
+                compiled,
+                warmed_queued,
+                of,
+                WARMING_FROM_CACHE.load(Ordering::Relaxed),
+            );
             let hold = HOLD.load(Ordering::Relaxed);
             if hold
                 && made > 0
@@ -11302,14 +11310,15 @@ mod tests {
         assert!(blocking_frame_stutter(55_000, 10_050_000, 0, 0, 10_000_000));
 
         // Cached-blob micro-batch shows "Loading" immediately before first blob completes.
-        assert!(is_loading_cache(0, 0, 4, 4));
-        assert!(!is_loading_cache(0, 0, 1, 4));
-        assert!(!is_loading_cache(0, 0, 0, 4));
+        assert!(is_loading_cache(0, 0, 4, 4, false));
+        assert!(is_loading_cache(0, 0, 0, 4, true));
+        assert!(!is_loading_cache(0, 0, 1, 4, false));
+        assert!(!is_loading_cache(0, 0, 0, 4, false));
         // Once completions arrive, <= 5% (1 in 20) fresh compiles qualifies as loading cache.
-        assert!(is_loading_cache(19, 1, 0, 20));
-        assert!(!is_loading_cache(18, 2, 0, 20));
-        assert!(!is_loading_cache(3, 1, 0, 4));
-        assert!(!is_loading_cache(1, 3, 4, 4));
+        assert!(is_loading_cache(19, 1, 0, 20, false));
+        assert!(!is_loading_cache(18, 2, 0, 20, true));
+        assert!(!is_loading_cache(3, 1, 0, 4, true));
+        assert!(!is_loading_cache(1, 3, 4, 4, true));
     }
 
     #[test]
