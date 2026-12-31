@@ -88,7 +88,7 @@ const D918_SLAB_SIZE: u32 = 1024;
 // and `~1,750` shared dynamic refill slots.
 const D918_SLAB_SIZE_WIDE: u32 = 768;
 const D918_MID_SLAB_SIZE: u32 = 512;
-const D918_TAIL_SLAB_SIZE: u32 = 256;
+const D918_TAIL_SLAB_SIZE: u32 = 128;
 const D918_MID_THRESHOLD: u32 = 4096;
 const D918_TAIL_THRESHOLD: u32 = 1536;
 const D918_REFILL_HEADROOM: u32 = 384;
@@ -353,7 +353,7 @@ static PARALLEL_TIGHT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static PARALLEL_FALLBACK_6W: AtomicU64 = AtomicU64::new(0);
 static PARALLEL_FALLBACK_4W: AtomicU64 = AtomicU64::new(0);
 
-/// Pure gate recording why a bucket chose single-threaded vs 4-way execution (`NS3-4.2`).
+/// Pure gate recording why a bucket chose single-threaded vs multi-worker execution (`NS3-4.2`).
 #[inline]
 const fn can_parallelize_bucket(total: u32, min_slice_items: u32) -> bool {
     total >= min_slice_items
@@ -1393,7 +1393,7 @@ fn span_within_rel32(from_base: usize, from_len: usize, to_base: usize, to_len: 
 }
 
 /// Called by Worker 0 right at `title+0x3265E57` (end of `b0`'s main loop, BEFORE running
-/// `b0`'s epilogue) to guarantee Workers 1..3 have finished appending all `b0` instances.
+/// `b0`'s epilogue) to guarantee Workers 1..W-1 have finished appending all `b0` instances.
 /// Clears `B0_SLICED_ACTIVE` once all workers have reported done so the post-`w0_entry`
 /// defensive call in `p78_hook_3261fd0_entry` exits in 1 ns without opening a duplicate zone.
 extern "win64" fn p78_w0_join_b0_slices() {
@@ -1658,7 +1658,7 @@ const fn snapshot_tap_needed(soa_verify: bool) -> bool {
     soa_verify
 }
 
-/// Pure spin-budget selector for persistent `larp-p78-1..3` workers: spin long enough to
+/// Pure spin-budget selector for persistent `larp-p78-1..W-1` workers: spin long enough to
 /// ride out the ~80 us `b0 -> b1` gap in userspace (0 kernel wakes), then park promptly
 /// after the final bucket so idle workers free cores for the rest of the frame.
 #[inline]
@@ -1897,9 +1897,9 @@ fn emit_spinlock_call_wrapper(
 /// Emits a per-worker cold refill helper for `d918` material staging (`V5-A4`):
 /// - Clobbers only `eax` and `EFLAGS` (saves/restores `rcx`, `rdx`, `r8`, `r9`;
 ///   zero XMM touches and stack-alignment-agnostic).
-/// - Adaptive slab tapering (`1024` -> `512` below 4096 remaining -> `256` below
+/// - Adaptive slab tapering (`1024` -> `512` below 4096 remaining -> `128` below
 ///   1536 remaining), clamped to `min(slab, remaining)` via `lock cmpxchg` so
-///   `[d918_next]` NEVER overshoots `[d918_gcap]` (`16384` on build 1.0.2.1).
+///   `[d918_next]` NEVER overshoots `[d918_gcap]` (`8192` on build 1.0.2.1).
 /// - Contiguous in-place extension when `[w_d918_cap] == [d918_next]` (`0`
 ///   abandoned slots).
 /// - Tail-preservation guard: never abandons `have` slots in the current slab
@@ -1927,7 +1927,7 @@ fn emit_d918_refill_fn(
 
     // Re-check headroom (keeps standalone calls & fast-path consistent; imm32 for >=128).
     cw.emit(&[0x41, 0x81, 0xF9]);
-    cw.emit(&D918_REFILL_HEADROOM.to_le_bytes()); // cmp r9d, 256
+    cw.emit(&D918_REFILL_HEADROOM.to_le_bytes()); // cmp r9d, 384
     let jae_done_headroom = cw.buf.len();
     cw.emit(&[0x0F, 0x83, 0, 0, 0, 0]); // jae .done
 
@@ -1940,21 +1940,21 @@ fn emit_d918_refill_fn(
     cw.emit(&[0x0F, 0x83, 0, 0, 0, 0]); // jae .done
     cw.emit(&[0x29, 0xC1]); // sub ecx, eax (ecx = rem = gcap - next > 0)
 
-    // Adaptive slab taper in edx: 1024 (>= 4096), 512 (1536..4096), 256 (< 1536).
+    // Adaptive slab taper in edx: 1024 (>= 4096), 512 (1536..4096), 128 (< 1536).
     cw.emit(&[0xBA]);
-    cw.emit(&D918_SLAB_SIZE.to_le_bytes()); // mov edx, 256
+    cw.emit(&D918_SLAB_SIZE.to_le_bytes()); // mov edx, 1024
     cw.emit(&[0x81, 0xF9]);
-    cw.emit(&D918_MID_THRESHOLD.to_le_bytes()); // cmp ecx, 2048
+    cw.emit(&D918_MID_THRESHOLD.to_le_bytes()); // cmp ecx, 4096
     let jae_slab_1 = cw.buf.len();
     cw.emit(&[0x73, 0x00]); // jae .slab_chosen
     cw.emit(&[0xBA]);
-    cw.emit(&D918_MID_SLAB_SIZE.to_le_bytes()); // mov edx, 128
+    cw.emit(&D918_MID_SLAB_SIZE.to_le_bytes()); // mov edx, 512
     cw.emit(&[0x81, 0xF9]);
-    cw.emit(&D918_TAIL_THRESHOLD.to_le_bytes()); // cmp ecx, 512
+    cw.emit(&D918_TAIL_THRESHOLD.to_le_bytes()); // cmp ecx, 1536
     let jae_slab_2 = cw.buf.len();
     cw.emit(&[0x73, 0x00]); // jae .slab_chosen
     cw.emit(&[0xBA]);
-    cw.emit(&D918_TAIL_SLAB_SIZE.to_le_bytes()); // mov edx, 64
+    cw.emit(&D918_TAIL_SLAB_SIZE.to_le_bytes()); // mov edx, 128
 
     let slab_chosen_off = cw.buf.len();
     cw.buf[jae_slab_1 + 1] = (slab_chosen_off - (jae_slab_1 + 2)) as u8;
@@ -3639,7 +3639,7 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         let _pg = larp_tracy::zone!("p78: pre_grow");
         unsafe { ensure_scratch_seeded(base) };
         // Pre-grow double-buffered SwissTables A (`title+0x840D870`) and B (`title+0x840D850`) on Worker 0
-        // BEFORE waking Workers 1..3 so `groups` pointers never reallocate during unlocked inline probes!
+        // BEFORE waking Workers 1..W-1 so `groups` pointers never reallocate during unlocked inline probes!
         unsafe {
             let rehash_a: extern "win64" fn(*mut u8, u32) = std::mem::transmute(base + FN_SWISS_A_REHASH);
             let rehash_b: extern "win64" fn(*mut u8, u32) = std::mem::transmute(base + FN_SWISS_B_REHASH);
@@ -4924,10 +4924,10 @@ mod tests {
         call_refill();
         assert_eq!(get_state(), (13512, 13000, 13512));
 
-        // 5. Tail taper (`rem = 1084 < 1536`, non-contiguous): grants 256 slab.
+        // 5. Tail taper (`rem = 1084 < 1536`, non-contiguous): grants 128 slab.
         set_state(15300, 16384, 14000, 14010);
         call_refill();
-        assert_eq!(get_state(), (15556, 15300, 15556));
+        assert_eq!(get_state(), (15428, 15300, 15428));
 
         // 6. Tail-preservation guard: never abandon 100 slots just to claim 64 remaining slots!
         set_state(16320, 16384, 15000, 15100);
