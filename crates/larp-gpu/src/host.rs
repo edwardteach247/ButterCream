@@ -33959,11 +33959,41 @@ impl Host {
                     exposure_write_va: 0,
                     touch: ov_touch,
                 };
+                let ov_was_in_tail = to.has_active_end();
                 ov_split_plan = to.plan_submit(
                     is_compute_queue,
                     completed_tail_fence,
                     &mut ov_desc,
                 );
+                if ov_was_in_tail && !has_rr_eval {
+                    static P2_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = P2_N.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 16 || n.is_multiple_of(500) {
+                        let rt_r = runs.iter().any(|l| l.rt_read.load(Ordering::Relaxed));
+                        let rt_w = runs.iter().any(|l| l.rt_write.load(Ordering::Relaxed));
+                        let raw_b = runs.iter().any(|l| l.has_raw_backs.load(Ordering::Relaxed));
+                        let rb_obj = runs.iter().any(|l| l.has_readback_objs.load(Ordering::Relaxed));
+                        let wr = runs.iter().any(|l| l.has_writes.load(Ordering::Relaxed));
+                        let gwr = runs.iter().any(|l| l.has_gpu_write.load(Ordering::Relaxed));
+                        let tex_b = runs.iter().any(|l| l.has_texture_backs.load(Ordering::Relaxed));
+                        tracing::info!(
+                            n,
+                            route = ?ov_split_plan.route,
+                            hoist = ov_split_plan.hoist_copy_ahead,
+                            is_cmp = is_compute_queue,
+                            runs = runs.len(),
+                            rt_r,
+                            rt_w,
+                            raw_b,
+                            rb_obj,
+                            wr,
+                            gwr,
+                            tex_b,
+                            unsaid = ov_unsaid,
+                            "tail_overlap: phase2 submit after active tail"
+                        );
+                    }
+                }
             }
             crate::submitzones::to(crate::submitzones::Place::Execute);
             crate::watchdog::mark(crate::watchdog::SUBMIT, crate::watchdog::SUBMIT_EXEC);
@@ -34075,6 +34105,7 @@ impl Host {
                     && ov_split_plan.route
                         == larp_rendergraph::overlap::SplitQueueRoute::TailGraphics
                     && !can_route_tail
+                    && !runs.iter().any(|l| l.has_rr_eval())
                 {
                     if ov_split_plan.hoist_copy_ahead {
                         Some("hoist")
