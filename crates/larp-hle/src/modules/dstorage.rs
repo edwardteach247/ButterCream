@@ -528,7 +528,7 @@ fn current_pressure_low() -> bool {
 fn par_large_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = true;
+        let on = default_on_flag(std::env::var("LARP_DSTORAGE_PAR_LARGE").ok().as_deref());
         let ram = total_ram_gib();
         let headroom = larp_gpu::commit_pressure::last_headroom_bytes().map(|b| b >> 30);
         let scale_on = commit_scale_enabled();
@@ -3525,7 +3525,11 @@ fn scheduler() -> Option<&'static Scheduler> {
     STARTED.call_once(|| {
         let base_workers = larp_gpu::cpus::threads(larp_gpu::cpus::Pool::Storage).clamp(2, 8);
         let shared_behind = crate::modules::placement::intel_hybrid_shared_behind();
-        let shield_env_present = std::env::var_os("LARP_DSTORAGE_SHIELD").is_some();
+        let shield_raw = std::env::var("LARP_DSTORAGE_SHIELD").ok();
+        let shield_env_present = shield_raw.is_some();
+        let shield_off = shield_raw.as_deref().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
         let default_workers = effective_default_worker_count(
             base_workers,
             larp_gpu::probe_max_vram_bytes().unwrap_or(0) >> 20,
@@ -3560,7 +3564,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         );
         let is_hybrid = larp_gpu::cpus::is_hybrid();
         let ecores = larp_gpu::cpus::e_core_mask().count_ones() as usize;
-        let pin_bulk_ecores = should_pin_bulk_ecores(is_hybrid, ecores);
+        let pin_bulk_ecores = !shield_off && should_pin_bulk_ecores(is_hybrid, ecores);
         let mut started_fast = 0usize;
         let mut started_bulk = 0usize;
         for i in 0..workers {
@@ -8630,7 +8634,7 @@ const ZLIB_CACHE_MAX_ENTRIES_PER_SHARD: usize = 4096;
 fn large_zlib_cache_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = true;
+        let on = default_on_flag(std::env::var("LARP_DSTORAGE_LARGE_ZLIB_CACHE").ok().as_deref());
         tracing::info!(
             on,
             max_entry_mib = zlib_cache_max_entry_for_host(

@@ -768,6 +768,9 @@ pub enum BulkMode {
 pub fn bulk_mode() -> BulkMode {
     static MODE: OnceLock<BulkMode> = OnceLock::new();
     *MODE.get_or_init(|| {
+        if mode() == Mode::Free {
+            return BulkMode::Off;
+        }
         let raw = std::env::var("LARP_BULK_CORES")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -837,6 +840,9 @@ fn split_lesser_cores(lesser: u64, share_pct: u32) -> (u64, u64) {
 pub fn slow_cores() -> Option<usize> {
     static SLOW: OnceLock<Option<usize>> = OnceLock::new();
     *SLOW.get_or_init(|| {
+        if mode() == Mode::Free {
+            return None;
+        }
         let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
         let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
         let (mut allowed, mut system) = (0usize, 0usize);
