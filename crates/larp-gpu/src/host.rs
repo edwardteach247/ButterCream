@@ -41423,12 +41423,16 @@ fn list_type_guard_enabled() -> bool {
     })
 }
 
-fn queue_list_type(queue: usize) -> D3D12_COMMAND_LIST_TYPE {
-    if queue == crate::queues::COMPUTE {
+fn queue_list_type_for(queue: usize, compute_queue_on: bool) -> D3D12_COMMAND_LIST_TYPE {
+    if queue == crate::queues::COMPUTE && compute_queue_on {
         D3D12_COMMAND_LIST_TYPE_COMPUTE
     } else {
         D3D12_COMMAND_LIST_TYPE_DIRECT
     }
+}
+
+fn queue_list_type(queue: usize) -> D3D12_COMMAND_LIST_TYPE {
+    queue_list_type_for(queue, crate::queues::compute_queue())
 }
 
 #[cfg(test)]

@@ -476,7 +476,13 @@ fn dedup_layout_entry_indices_preserves_order_and_whole_dominance() {
 #[test]
 fn list_type_guard_detects_mismatched_command_list_types() {
     assert_eq!(queue_list_type(crate::queues::GRAPHICS), D3D12_COMMAND_LIST_TYPE_DIRECT);
-    assert_eq!(queue_list_type(crate::queues::COMPUTE), D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    assert_eq!(queue_list_type(crate::queues::COMPUTE), crate::queues::compute_type());
+    assert_eq!(queue_list_type_for(crate::queues::GRAPHICS, true), D3D12_COMMAND_LIST_TYPE_DIRECT);
+    assert_eq!(queue_list_type_for(crate::queues::GRAPHICS, false), D3D12_COMMAND_LIST_TYPE_DIRECT);
+    assert_eq!(queue_list_type_for(crate::queues::COMPUTE, true), D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    // BNT-188: when LARP_COMPUTE_QUEUE=direct (or Intel XeSS-FG auto-defer), host queue
+    // COMPUTE is created as DIRECT, so the guard must accept DIRECT lists instead of dropping 100%.
+    assert_eq!(queue_list_type_for(crate::queues::COMPUTE, false), D3D12_COMMAND_LIST_TYPE_DIRECT);
     assert!(!mistyped(
         D3D12_COMMAND_LIST_TYPE_DIRECT,
         &[D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_DIRECT],
