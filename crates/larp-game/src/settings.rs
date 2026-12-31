@@ -1097,7 +1097,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "reflection_resolution",
         page: Page::Picture,
         label: "Reflection resolution (all)",
-        about: "Always use full render resolution (full) instead of console half for all ray-traced reflections: eliminates glossy-floor/glass boiling and disables the half-size spatial filter. Supersedes car-paint-only full-size reflections. Takes effect at the next start.",
+        about: "Always use full render resolution (full) instead of console half for all ray-traced reflections: eliminates glossy-floor/glass boiling while keeping native spatial filters on unless DLSS Ray Reconstruction bypasses them. Supersedes car-paint-only full-size reflections. Takes effect at the next start.",
         target: Target::ReflectionResolution,
         choices: &[c("half", 0.0), c("full", 1.0)],
         when: When::Start("the title reads its reflection profiles before the game starts"),

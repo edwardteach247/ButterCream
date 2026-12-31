@@ -35,7 +35,6 @@ const SCOPED_SOURCES: &[&str] = &[
     "emit/bvh_lift.rs",
     "emit/by_hash/contact_shadows.rs",
     "emit/by_hash/lens.rs",
-    "emit/by_hash/probe_places.rs",
     "emit/by_hash/reflected_leaves.rs",
     "emit/by_hash/sample_grad_bias.rs",
     "emit/by_hash/sun_cull.rs",

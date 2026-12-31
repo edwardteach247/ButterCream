@@ -1707,8 +1707,9 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // GPL-3.0-or-later). Lower the unrolled 8-cell free check (13,500 of 13,900 blocks, 320 of
     // 326 KiB) to an 8-iteration loop at both sites (`0x23c8..0x24fc` -> `0x2a068` and
     // `0x2b358..0x2b48c` -> `0x50708`), avoiding AMD's 5.6 KB/lane spill (-3 ms/f on RX 6600).
-    // Offset-disjoint from `gi_ultra_probes.rs` (`0xc50..0xc68`, `0x517c0..0x517fc`) and
-    // `probe_places.rs` (`0x0fd4..0x10ec`, `0x2a138..0x2a13c`).
+    // Offset-disjoint from `gi_ultra_probes.rs` (`0xc50..0xc68`, `0x517c0..0x517fc`).
+    // (`probe_places.rs` removed for BNT-128: sequential `frame & 15` ordering caused lockstep
+    // period-16 specular stipple pops on metal facing bright lights.)
     Code {
         len: 333760,
         fnv: 0x8631_d364_a1b0_2e46,

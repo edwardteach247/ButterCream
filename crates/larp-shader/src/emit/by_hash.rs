@@ -50,8 +50,6 @@ pub(crate) mod hair_rdna;
 pub(crate) mod haze_blur;
 #[path = "by_hash/lens.rs"]
 pub(crate) mod lens;
-#[path = "by_hash/probe_places.rs"]
-pub(crate) mod probe_places;
 #[path = "by_hash/probe_temporal_32f.rs"]
 pub(crate) mod probe_temporal_32f;
 #[path = "by_hash/reflected_leaves.rs"]
@@ -833,7 +831,6 @@ fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
         .chain(GI_ULTRA_LIGHT_PROBES)
         .chain(probe_32f)
         .chain(haze)
-        .chain(probe_places::RULES)
         .chain(lens::UW_RULES)
         .chain(reflected_leaves::RULES)
         .chain(contact_shadows::RULES)
@@ -882,7 +879,6 @@ pub(crate) fn replace_code(code: &mut Vec<u8>) {
     for rule in rules {
         probe_temporal_32f::note_hit(rule.fnv);
         haze_blur::note_hit(rule.fnv);
-        probe_places::note_hit(rule.fnv);
         reflected_leaves::note_hit(rule.fnv);
         contact_shadows::note_hit(rule.fnv);
         sun_cull::note_hit(rule.fnv);
@@ -2376,7 +2372,7 @@ fn scoped_gates_with_lowering(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     l: &Lowering,
-) -> [(&'static str, bool); 48] {
+) -> [(&'static str, bool); 47] {
     scoped_gates_eval(
         h,
         program,
@@ -2394,7 +2390,7 @@ fn scoped_gates_eval(
     l: &Lowering,
     scene_opt_on: bool,
     tile_balance_on: bool,
-) -> [(&'static str, bool); 48] {
+) -> [(&'static str, bool); 47] {
     let all = program.is_none() || sited;
     let ms = program.as_ref().is_none_or(|p| {
         p.stage == crate::HwStage::Ms || matches!(p.io, crate::native::StageIo::Ms(_))
@@ -2468,7 +2464,6 @@ fn scoped_gates_eval(
         ("emit/bitcode/pairs.rs", needs_pairs),
         ("emit/by_hash/contact_shadows.rs", contact_shadows::matches_program(program)),
         ("emit/by_hash/lens.rs", lens::matches_scoped(h, program)),
-        ("emit/by_hash/probe_places.rs", probe_places::matches_program(program)),
         ("emit/by_hash/reflected_leaves.rs", reflected_leaves::matches_program(program)),
         ("emit/by_hash/sample_grad_bias.rs", h == 0xd4f7_cbbb_f181_e452),
         ("emit/by_hash/sun_cull.rs", sun_cull::matches_program(program)),
@@ -2520,7 +2515,7 @@ fn scoped_gates(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     alike: bool,
-) -> [(&'static str, bool); 48] {
+) -> [(&'static str, bool); 47] {
     let mut l = lowering_for(h, &[]);
     l.alike = alike;
     scoped_gates_with_lowering(h, program, sited, &l)
@@ -2540,7 +2535,7 @@ pub(crate) fn scoped_gates_for_test(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     alike: bool,
-) -> [(&'static str, bool); 48] {
+) -> [(&'static str, bool); 47] {
     scoped_gates(h, program, sited, alike)
 }
 
@@ -3279,8 +3274,8 @@ mod w12d3_by_hash_tests {
         for (r, want_target) in loop_rules.iter().zip(expected_targets) {
             assert!(r.every_host);
             assert_eq!(r.words.len() * 4, r.to - r.from);
-            // Disjoint from `gi_ultra_probes.rs` and `probe_places.rs`.
-            for other in GI_ULTRA_PROBES.iter().chain(probe_places::RULES) {
+            // Disjoint from `gi_ultra_probes.rs`.
+            for other in GI_ULTRA_PROBES.iter() {
                 if (other.len, other.fnv) == (r.len, r.fnv) {
                     assert!(
                         r.to <= other.from || other.to <= r.from,
@@ -4057,7 +4052,6 @@ mod w81b_scoped_tests {
             .chain(SUN_TILE_PACK)
             .chain(GI_ULTRA_PROBES)
             .chain(GI_ULTRA_LIGHT_PROBES)
-            .chain(probe_places::RULES)
             .chain(lens::UW_RULES)
             .chain(reflected_leaves::RULES)
             .chain(contact_shadows::RULES)
