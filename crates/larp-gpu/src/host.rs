@@ -878,6 +878,7 @@ fn can_tail_append_prelude<T>(prelude: &[PreludeWork<T>]) -> bool {
                     | PreludeWork::ReadBridges(_)
                     | PreludeWork::TitleBarriers(_)
                     | PreludeWork::VirtSideEffects(_)
+                    | PreludeWork::MdeiGather(_)
             )
         })
 }
