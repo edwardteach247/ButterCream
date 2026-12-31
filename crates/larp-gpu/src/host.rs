@@ -16816,10 +16816,17 @@ fn plan_copy_batches(
 fn rt_boundaries_leave_unwaited_launch(
     launched_any: bool,
     has_unwaited_on_queue: bool,
+    has_deferred: bool,
     queue: usize,
     shared_host_compute: bool,
 ) -> bool {
-    if !launched_any || (shared_host_compute && queue == crate::queues::COMPUTE) {
+    if !launched_any {
+        return false;
+    }
+    if has_deferred {
+        return true;
+    }
+    if shared_host_compute && queue == crate::queues::COMPUTE {
         return false;
     }
     has_unwaited_on_queue
@@ -29903,6 +29910,7 @@ impl Host {
                     // `Host::submit` only placed copy/upload/rt_tiles/fetch waits on `GRAPHICS`;
                     // a `COMPUTE` list split onto `COMPUTE` must also wait on them directly.
                     _gfx_to_cmp_order = Some(QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+                    crate::rt::buildq::drain_deferred_on_submit();
                     self.behind_fetch();
                     self.behind_copies(COMPUTE);
                     self.behind_upload(COMPUTE);
@@ -33736,6 +33744,7 @@ impl Host {
                 // queues one at a time ([`Host::behind_fetch`]).
                 let _order = (queue == crate::queues::COMPUTE).then(|| {
                     let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                    crate::rt::buildq::drain_deferred_on_submit();
                     self.behind_fetch();
                     order
                 });
@@ -33836,7 +33845,9 @@ impl Host {
                     && crate::queues::compute_queue()
                 {
                     let _order = card_order_guard.is_none().then(|| {
-                        QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+                        let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                        crate::rt::buildq::drain_deferred_on_submit();
+                        order
                     });
                     let split_send_mask = {
                         let mut mask = 0u8;
@@ -33999,6 +34010,7 @@ impl Host {
             let rt_unwaited = rt_boundaries_leave_unwaited_launch(
                 rt_launched_any,
                 rt_launched_any && crate::rt::buildq::has_unwaited_on(queue),
+                rt_launched_any && crate::rt::buildq::has_deferred(),
                 queue,
                 crate::queues::compute_queue(),
             );

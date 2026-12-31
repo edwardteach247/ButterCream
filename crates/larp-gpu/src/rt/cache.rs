@@ -51,11 +51,14 @@ pub(crate) fn mode() -> u8 {
     })
 }
 
-fn default_cache_mb(adapter_vram: u64) -> u64 {
-    // Tier by dedicated VRAM so 12 GB cards stay tight while 16/24/32 GB GPUs
-    // (RTX 4080/4090/5090) retain the Vice City BLAS working set across districts.
-    if adapter_vram > 0 && adapter_vram <= (13 << 30) {
+fn default_cache_mb_for(adapter_vram: u64, tight_vram: bool) -> u64 {
+    // Tier by dedicated VRAM so <=9 GiB cards stay tight, >9..=13 GiB GPUs get 128 MiB
+    // while headroom >= 1 GiB (clamping to 48 MiB under tight VRAM, matching sparse.rs:854),
+    // and 16/24/32 GB GPUs (RTX 4080/4090/5090) retain the Vice City BLAS working set.
+    if adapter_vram > 0 && adapter_vram <= (9 << 30) {
         48
+    } else if adapter_vram > (9 << 30) && adapter_vram <= (13 << 30) {
+        if tight_vram { 48 } else { 128 }
     } else if adapter_vram == 0 || adapter_vram <= (18 << 30) {
         256
     } else if adapter_vram <= (26 << 30) {
@@ -63,6 +66,13 @@ fn default_cache_mb(adapter_vram: u64) -> u64 {
     } else {
         1024
     }
+}
+
+#[cfg(test)]
+fn default_cache_mb(adapter_vram: u64) -> u64 {
+    let tight_vram = crate::cardmem::cached_figures()
+        .is_some_and(|f| f.budget.saturating_sub(f.used) < (1u64 << 30));
+    default_cache_mb_for(adapter_vram, tight_vram)
 }
 
 fn default_cache_secs(adapter_vram: u64) -> u64 {
@@ -83,15 +93,21 @@ fn tiered_setting(env: &str, tier: impl Fn(u64) -> u64) -> Option<u64> {
 }
 
 fn bound() -> u64 {
-    static MB: OnceLock<u64> = OnceLock::new();
-    if let Some(&mb) = MB.get() {
+    static ENV_MB: OnceLock<Option<u64>> = OnceLock::new();
+    let env_mb = *ENV_MB.get_or_init(|| {
+        std::env::var("LARP_RT_STRUCT_CACHE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    });
+    if let Some(mb) = env_mb {
         return mb << 20;
     }
-    let Some(mb) = tiered_setting("LARP_RT_STRUCT_CACHE_MB", default_cache_mb) else {
-        return default_cache_mb(0) << 20;
+    let Some(adapter_vram) = crate::host::host_if_initialized().map(|h| h.adapter_memory()) else {
+        return default_cache_mb_for(0, false) << 20;
     };
-    let _ = MB.set(mb);
-    mb << 20
+    let tight_vram = crate::cardmem::cached_figures()
+        .is_some_and(|f| f.budget.saturating_sub(f.used) < (1u64 << 30));
+    default_cache_mb_for(adapter_vram, tight_vram) << 20
 }
 
 fn age() -> std::time::Duration {
@@ -934,7 +950,7 @@ pub(crate) fn log(frames: f64) {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{Cache, Entry, Key, OmmBundleLink, default_cache_mb, default_cache_secs};
+    use super::{Cache, Entry, Key, OmmBundleLink, default_cache_mb, default_cache_mb_for, default_cache_secs};
 
     fn dummy_entry(bytes: u64, used: Instant) -> Entry {
         Entry { bytes, used, seq: 0, places: 0, full: None, kept: None, omm_bundle: None }
@@ -960,13 +976,19 @@ mod tests {
 
     #[test]
     fn rt_struct_cache_default_scales_across_vram_tiers() {
+        assert_eq!(default_cache_mb_for(8 << 30, false), 48);
+        assert_eq!(default_cache_mb_for(9 << 30, false), 48);
+        assert_eq!(default_cache_mb_for((9 << 30) + 1, false), 128);
+        assert_eq!(default_cache_mb_for(12 << 30, false), 128);
+        assert_eq!(default_cache_mb_for(13 << 30, false), 128);
+        assert_eq!(default_cache_mb_for(12 << 30, true), 48);
+        assert_eq!(default_cache_mb_for(13 << 30, true), 48);
+        assert_eq!(default_cache_mb_for(16 << 30, false), 256);
+        assert_eq!(default_cache_mb_for(24 << 30, false), 512);
+        assert_eq!(default_cache_mb_for(32 << 30, false), 1024);
+        assert_eq!(default_cache_mb_for(0, false), 256);
         assert_eq!(default_cache_mb(8 << 30), 48);
-        assert_eq!(default_cache_mb(12 << 30), 48);
-        assert_eq!(default_cache_mb(13 << 30), 48);
         assert_eq!(default_cache_mb(16 << 30), 256);
-        assert_eq!(default_cache_mb(24 << 30), 512);
-        assert_eq!(default_cache_mb(32 << 30), 1024);
-        assert_eq!(default_cache_mb(0), 256);
         assert_eq!(default_cache_secs(12 << 30), 60);
         assert_eq!(default_cache_secs(16 << 30), 60);
         assert_eq!(default_cache_secs(24 << 30), 180);

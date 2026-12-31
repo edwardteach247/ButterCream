@@ -974,17 +974,19 @@ fn plane_slot_pool_spills_to_overflow_and_plans_single_rebind() {
 fn copy_tier_rt_boundaries_require_unwaited_launch() {
     use crate::queues::{COMPUTE, GRAPHICS};
     // Wait-only RT boundaries never leave unwaited async launches.
-    assert!(!rt_boundaries_leave_unwaited_launch(false, true, GRAPHICS, false));
-    assert!(!rt_boundaries_leave_unwaited_launch(false, true, COMPUTE, true));
+    assert!(!rt_boundaries_leave_unwaited_launch(false, true, false, GRAPHICS, false));
+    assert!(!rt_boundaries_leave_unwaited_launch(false, true, true, COMPUTE, true));
     // Launched on dedicated buildq, already waited on GRAPHICS before final signal.
-    assert!(!rt_boundaries_leave_unwaited_launch(true, false, GRAPHICS, false));
+    assert!(!rt_boundaries_leave_unwaited_launch(true, false, false, GRAPHICS, false));
     // Launched on dedicated buildq, still unwaited on GRAPHICS -> fail closed.
-    assert!(rt_boundaries_leave_unwaited_launch(true, true, GRAPHICS, false));
-    assert!(rt_boundaries_leave_unwaited_launch(true, true, GRAPHICS, true));
-    // Unified COMPUTE queue: same D3D12 queue FIFO order covers the launch.
-    assert!(!rt_boundaries_leave_unwaited_launch(true, true, COMPUTE, true));
+    assert!(rt_boundaries_leave_unwaited_launch(true, true, false, GRAPHICS, false));
+    assert!(rt_boundaries_leave_unwaited_launch(true, true, false, GRAPHICS, true));
+    // Unified COMPUTE queue: FIFO covers already-launched work, but deferred (not-yet-executed)
+    // launches must fail closed until submitted onto Host.queues[COMPUTE].
+    assert!(!rt_boundaries_leave_unwaited_launch(true, true, false, COMPUTE, true));
+    assert!(rt_boundaries_leave_unwaited_launch(true, true, true, COMPUTE, true));
     // Separate COMPUTE queue with unwaited launch -> fail closed.
-    assert!(rt_boundaries_leave_unwaited_launch(true, true, COMPUTE, false));
+    assert!(rt_boundaries_leave_unwaited_launch(true, true, false, COMPUTE, false));
 }
 
 #[test]

@@ -15472,6 +15472,40 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
     })
 }
 
+/// Fail-closed check matching the exact two sparse-allocation sites inside `record_jobs`:
+/// - `rt.rs:17621`: bottom-level `allocate()` when `write_array && !top`.
+/// - `rt.rs:18021-18026`: `BlockRange::sparse_span` when `has_span`, `placed_bytes < range`,
+///   and either `may_update` (standing `s.bytes` not statically bounded here) or
+///   `placed_bytes < full_bytes` (`ResultDataMaxSizeInBytes`).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn job_may_alloc_sparse(
+    rt_sparse: bool,
+    write_array: bool,
+    refused: bool,
+    top: bool,
+    has_span: bool,
+    placed_bytes: u64,
+    block_range: Option<u64>,
+    full_bytes: u64,
+    may_update: bool,
+) -> bool {
+    if !rt_sparse || refused {
+        return false;
+    }
+    if write_array && !top {
+        return true;
+    }
+    if has_span
+        && let Some(range) = block_range
+        && placed_bytes < range
+        && (may_update || placed_bytes < full_bytes)
+    {
+        return true;
+    }
+    false
+}
+
 fn enqueue_async_record(
     ready: &'static Ready,
     pending: Arc<buildq::Pending>,
@@ -15584,9 +15618,27 @@ fn enqueue_async_record(
             }
         }
     }
+    let rt_sparse = crate::sparse::rt_enabled();
+    let write_array_any = if rt_sparse { writes_position_arrays() } else { false };
+    let full_tlas = if rt_sparse && has_top { full_tlas_builds() } else { false };
+    let batch_may_alloc_sparse = rt_sparse
+        && jobs.iter().any(|j| {
+            let may_update = (j.flags & 0x20) != 0 && !j.forbids_update() && !(j.top && full_tlas);
+            job_may_alloc_sparse(
+                true,
+                write_array_any,
+                j.refused,
+                j.top,
+                j.span.is_some(),
+                j.placed_bytes,
+                j.block.as_ref().map(|b| b.range),
+                j.info.ResultDataMaxSizeInBytes,
+                may_update,
+            )
+        });
     let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
     let seq = next_record_seq_locked();
-    pending.note_async_record(seq);
+    pending.note_async_record(seq, batch_may_alloc_sparse);
     let mut pending_keeps = TopKeeps::Empty;
     if eligible_len > 0 {
         let layout_ok = TOP_CACHE_LAYOUT_GEN.load(Ordering::Acquire) == layout_gen;
@@ -15658,9 +15710,10 @@ fn enqueue_async_copy(
     let w = async_record_worker();
     // Track both `dest` AND `source` so `rt::freed(source)` / `rt::released` cannot
     // destroy the copy source before `larp-rt-record` executes `record_copy`.
+    let copy_may_alloc_sparse = crate::sparse::rt_enabled() && !crate::perf_flags::rt_copy_share_pos();
     let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
     let seq = next_record_seq_locked();
-    pending.note_async_record(seq);
+    pending.note_async_record(seq, copy_may_alloc_sparse);
     st.invalidate_top_hold(dest);
     st.inflight_dests.insert(dest, seq);
     if source != dest {
@@ -26344,5 +26397,27 @@ mod live_parts_tests {
         slab_bytes_slot(true).fetch_sub(4 << 20, Ordering::Relaxed);
         assert_eq!(s1 - s0, 8 << 20);
         assert_eq!(st1 - st0, 4 << 20);
+    }
+
+    #[test]
+    fn job_may_alloc_sparse_fails_closed_for_possible_allocs() {
+        use crate::rt::job_may_alloc_sparse;
+        // Sparse disabled or refused job -> never allocates.
+        assert!(!job_may_alloc_sparse(false, true, false, false, true, 0, Some(4096), 4096, true));
+        assert!(!job_may_alloc_sparse(true, true, true, false, true, 0, Some(4096), 4096, true));
+        // Bottom-level build with position arrays -> fail closed (may call allocate()).
+        assert!(job_may_alloc_sparse(true, true, false, false, false, 0, None, 4096, false));
+        // Bottom-level build without position arrays and no sparse span -> safe.
+        assert!(!job_may_alloc_sparse(true, false, false, false, false, 0, None, 4096, false));
+        // Full TLAS build already placed at full ResultDataMaxSizeInBytes -> cannot grow.
+        assert!(!job_may_alloc_sparse(true, true, false, true, true, 4096, Some(8192), 4096, false));
+        // Full TLAS build placed below ResultDataMaxSizeInBytes and block range -> may grow.
+        assert!(job_may_alloc_sparse(true, true, false, true, true, 2048, Some(8192), 4096, false));
+        // Update TLAS below block range -> fail closed even if placed_bytes >= full_bytes.
+        assert!(job_may_alloc_sparse(true, true, false, true, true, 4096, Some(8192), 4096, true));
+        // Placed at/above block range -> mathematically impossible to enter grow branch.
+        assert!(!job_may_alloc_sparse(true, true, false, true, true, 8192, Some(8192), 16384, true));
+        // No sparse span (e.g., slab lease or non-sparse block) -> cannot grow.
+        assert!(!job_may_alloc_sparse(true, true, false, true, false, 0, Some(8192), 4096, true));
     }
 }

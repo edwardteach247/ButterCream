@@ -930,6 +930,10 @@ pub(crate) struct Pending {
     /// Highest `larp-rt-record` sequence number enqueued onto this `Pending` (`0` = none).
     /// `launch()` waits until `RT_RECORD_DONE >= record_seq` before closing & submitting `list`.
     record_seq: AtomicU64,
+    /// Sticky fail-closed flag set `true` (`Release`, before advancing `record_seq`) whenever
+    /// any async batch appended to this `Pending` might allocate new sparse RT chunks
+    /// (`Class::Positions` or `Class::Structures`) inside `larp-rt-record`.
+    may_alloc_sparse: AtomicBool,
     /// Shared post-launch completion flag (e.g. `rt::cache` `sent = true` publication,
     /// `shown_built` `Remake` `LaunchGate` arming), set `true` (`Release`) inside `launch()`
     /// ONLY AFTER `queue_execute`, dual-lane BLAS fences, `p.fence`, and `q.signaled` have all
@@ -979,8 +983,18 @@ pub(super) fn note_super_batch_build(
 
 impl Pending {
     #[inline]
-    pub(super) fn note_async_record(&self, seq: u64) {
+    pub(super) fn note_async_record(&self, seq: u64, may_alloc_sparse: bool) {
+        // Publish `may_alloc_sparse` (Release) BEFORE advancing `record_seq` (AcqRel)
+        // so `wait_boundary_records` observing `rec_seq > 0` (Acquire) always sees it.
+        if may_alloc_sparse {
+            self.may_alloc_sparse.store(true, Ordering::Release);
+        }
         self.record_seq.fetch_max(seq, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub(super) fn may_alloc_sparse(&self) -> bool {
+        self.may_alloc_sparse.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -995,6 +1009,7 @@ impl Pending {
             claimed: AtomicBool::new(false),
             launched: AtomicBool::new(true),
             record_seq: AtomicU64::new(0),
+            may_alloc_sparse: AtomicBool::new(false),
             post_launched: Arc::new(AtomicBool::new(false)),
             fence: Arc::new(AtomicU64::new(0)),
             ready_fence: Arc::new(AtomicU64::new(0)),
@@ -1272,6 +1287,7 @@ pub(super) fn pending_at(after: &HostList) -> Option<Arc<Pending>> {
         claimed: AtomicBool::new(false),
         launched: AtomicBool::new(false),
         record_seq: AtomicU64::new(0),
+        may_alloc_sparse: AtomicBool::new(false),
         post_launched: Arc::new(AtomicBool::new(false)),
         fence: Arc::new(AtomicU64::new(0)),
         ready_fence: Arc::new(AtomicU64::new(READY_PENDING)),
@@ -1352,18 +1368,42 @@ fn compute_wait_target(
     target
 }
 
-/// Returns `true` when an unready `Pending` at a `boundary()` may be deferred to
-/// `larp-rt-record` (or a later flush) instead of stalling `larp-submit` in
-/// `wait_async_record`:
-/// - `wait` must be `false` (the following title list does not wait on `buildq`);
-/// - must not share `Host.queues[COMPUTE]` (`larp-rt-record` draining concurrently
-///   would submit directly onto `Host.queues[COMPUTE]` outside `Host::submit` / `QUEUE_ORDER`);
-/// - must not use sparse RT reserved buffers (`record_jobs` can allocate new sparse tiles
-///   and `larp-rt-record` cannot invoke `sparse::send` without holding the submission lock);
-/// - disabled under `d3d12_debug()` so cross-queue validation stays lockstep.
+/// True when any deferred (not-yet-launched) RT batch is queued in `DEFERRED`.
 #[inline]
-fn can_defer_launch(wait: bool, shared_host_compute: bool, rt_uses_sparse: bool, d3d12_debug: bool) -> bool {
-    !wait && !shared_host_compute && !rt_uses_sparse && !d3d12_debug
+pub(crate) fn has_deferred() -> bool {
+    !DEFERRED.is_empty()
+}
+
+/// Returns `true` when an unready `Pending` at a `boundary()` may be deferred
+/// instead of stalling `larp-submit` in `wait_async_record`:
+/// - `wait` must be `false` (the following title list does not wait on `buildq`);
+/// - this batch must not be able to allocate new sparse RT reserved-buffer chunks
+///   (`record_jobs` cannot invoke `sparse::send` without holding the submission lock);
+/// - disabled under `d3d12_debug()` so cross-queue validation stays lockstep.
+///
+/// When `shared_host_compute == true`, `larp-rt-record` is strictly forbidden from
+/// draining `DEFERRED` (see [`should_drain_from_record_thread`]); deferred launches
+/// drain solely on `larp-submit` (under `Host::submit` / `QUEUE_ORDER` before any
+/// `COMPUTE` `Execute`/`Signal`).
+#[inline]
+fn can_defer_launch(wait: bool, rt_uses_sparse_for_batch: bool, d3d12_debug: bool) -> bool {
+    !wait && !rt_uses_sparse_for_batch && !d3d12_debug
+}
+
+/// Pure policy: `larp-rt-record` may drain ready deferred launches ONLY when
+/// `buildq` owns a dedicated hardware compute queue (`!shared_host_compute`).
+/// When unified onto `Host.queues[COMPUTE]`, draining is restricted to
+/// `larp-submit` so `Execute`/`Signal` never race outside `Host::submit`/`QUEUE_ORDER`.
+#[inline]
+fn should_drain_from_record_thread(shared_host_compute: bool) -> bool {
+    !shared_host_compute
+}
+
+/// Pure policy for `wait_boundary_records`: only wait on `larp-rt-record` ahead of
+/// `sparse::has_pending()` when this unclaimed batch may allocate new sparse RT chunks.
+#[inline]
+fn should_wait_boundary_record(claimed: bool, rec_seq: u64, may_alloc_sparse: bool) -> bool {
+    !claimed && rec_seq > 0 && may_alloc_sparse
 }
 
 struct DeferredLaunch {
@@ -1522,7 +1562,9 @@ fn flush_deferred_blocking(q: &Queue) {
 fn ensure_deferred_visible(q: &Queue) {
     if !DEFERRED.is_empty() {
         if super::on_async_record_thread() {
-            drain_deferred_ready_inner(q);
+            if should_drain_from_record_thread(q.shared_host_compute) {
+                drain_deferred_ready_inner(q);
+            }
         } else {
             flush_deferred_blocking(q);
         }
@@ -1532,9 +1574,25 @@ fn ensure_deferred_visible(q: &Queue) {
 /// Called by `larp-rt-record` right after advancing `RT_RECORD_DONE` (`SeqCst`) and
 /// unlocking `AsyncRecordWorker::state`, draining any deferred launches whose
 /// `rec_seq <= RT_RECORD_DONE` without ever waiting on unfinished sequences.
+/// Strictly skipped when `shared_host_compute == true` so `larp-rt-record` never
+/// submits onto `Host.queues[COMPUTE]` outside `Host::submit` / `QUEUE_ORDER`.
 #[inline]
 pub(super) fn drain_deferred_ready() {
     if DEFERRED.is_empty_seqcst() {
+        return;
+    }
+    if let Some(q) = QUEUE.get().and_then(|q| q.as_ref()) {
+        if should_drain_from_record_thread(q.shared_host_compute) {
+            drain_deferred_ready_inner(q);
+        }
+    }
+}
+
+/// Non-blocking drain of ready deferred RT launches invoked from `larp-submit`
+/// under `QUEUE_ORDER` before any `COMPUTE` `Execute`/`Signal`.
+#[inline]
+pub(crate) fn drain_deferred_on_submit() {
+    if DEFERRED.is_empty() {
         return;
     }
     if let Some(q) = QUEUE.get().and_then(|q| q.as_ref()) {
@@ -1566,7 +1624,7 @@ pub(crate) fn wait_boundary_records(boundaries: &[(usize, Boundary)], at: Option
                 continue;
             }
             let rec_seq = p.record_seq.load(Ordering::Acquire);
-            if rec_seq > 0 {
+            if should_wait_boundary_record(false, rec_seq, p.may_alloc_sparse()) {
                 super::wait_async_record(rec_seq);
             }
         }
@@ -1591,12 +1649,9 @@ pub(crate) fn boundary(
         return;
     };
     let slot = queue_idx.min(1);
-    let can_defer = can_defer_launch(
-        b.wait,
-        q.shared_host_compute,
-        crate::sparse::rt_enabled(),
-        crate::host::d3d12_debug(),
-    );
+    let any_sparse_launch =
+        crate::sparse::rt_enabled() && b.launches.iter().any(|p| p.may_alloc_sparse());
+    let can_defer = can_defer_launch(b.wait, any_sparse_launch, crate::host::d3d12_debug());
     if !can_defer {
         ensure_deferred_visible(q);
     }
@@ -2188,12 +2243,38 @@ mod tests {
     }
 
     #[test]
-    fn can_defer_launch_respects_wait_shared_compute_and_debug() {
-        assert!(can_defer_launch(false, false, false, false));
-        assert!(!can_defer_launch(true, false, false, false));
-        assert!(!can_defer_launch(false, true, false, false));
-        assert!(!can_defer_launch(false, false, true, false));
-        assert!(!can_defer_launch(false, false, false, true));
+    fn can_defer_launch_respects_wait_batch_sparse_and_debug() {
+        assert!(can_defer_launch(false, false, false));
+        assert!(!can_defer_launch(true, false, false));
+        assert!(!can_defer_launch(false, true, false));
+        assert!(!can_defer_launch(false, false, true));
+    }
+
+    #[test]
+    fn shared_host_compute_restricts_drain_to_submit_thread() {
+        assert!(should_drain_from_record_thread(false));
+        assert!(!should_drain_from_record_thread(true));
+    }
+
+    #[test]
+    fn pending_may_alloc_sparse_is_sticky_and_gates_boundary_wait() {
+        assert!(!should_wait_boundary_record(true, 10, true));
+        assert!(!should_wait_boundary_record(false, 0, true));
+        assert!(!should_wait_boundary_record(false, 10, false));
+        assert!(should_wait_boundary_record(false, 10, true));
+
+        let p = Pending::test_pending();
+        assert!(!p.may_alloc_sparse());
+        p.note_async_record(5, false);
+        assert_eq!(p.record_seq.load(Ordering::Acquire), 5);
+        assert!(!p.may_alloc_sparse());
+        p.note_async_record(8, true);
+        assert_eq!(p.record_seq.load(Ordering::Acquire), 8);
+        assert!(p.may_alloc_sparse());
+        // Sticky: a subsequent non-sparse batch on the same Pending never clears the flag.
+        p.note_async_record(12, false);
+        assert_eq!(p.record_seq.load(Ordering::Acquire), 12);
+        assert!(p.may_alloc_sparse());
     }
 
     #[test]
