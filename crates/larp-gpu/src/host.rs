@@ -49746,7 +49746,9 @@ impl Host {
                     }
                 } else if sz > 0
                     && shadow.buffer_gpu() != 0
-                    && crate::heapfeed::copy_holding(lo, sz).is_none()
+                    && (crate::heapfeed::copy_holding(lo, sz).is_none()
+                        || crate::heapfeed::fed_shadow()
+                            .is_some_and(|f| f.buffer.as_raw() == raw))
                 {
                     spans.insert(key, Some((raw as u64 | NON_POOLED_SHADOW_SPACE_BIT, 0, u64::MAX)));
                 }
