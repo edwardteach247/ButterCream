@@ -161,6 +161,10 @@ const fn should_block_for_tight_over(tight_over: bool, local_room_ok: bool) -> b
 }
 
 static LOCAL_ROOM: Mutex<LocalRoom> = Mutex::new(LocalRoom::new());
+/// Monotonically accumulated slab bytes created via [`make_sized_with`] so freed
+/// slabs (which may still be queued or uncollected by WDDM) never cancel out new
+/// allocations within [`LOCAL_ROOM_LOOK_MS`] (`20-tequila 029679d3`).
+static LOCAL_ALLOCATED: AtomicU64 = AtomicU64::new(0);
 static LOCAL_IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
 
 struct LocalInFlight(u64);
@@ -172,12 +176,36 @@ impl Drop for LocalInFlight {
 }
 
 #[inline]
-fn local_reserved_bytes() -> u64 {
-    COUNTS
-        .reserved
+fn local_allocated_bytes() -> u64 {
+    LOCAL_ALLOCATED
         .load(Relaxed)
-        .saturating_add(WINDOW_COUNTS.reserved.load(Relaxed))
         .saturating_add(LOCAL_IN_FLIGHT.load(Relaxed))
+}
+
+#[inline]
+const fn should_drop_slab_sync(over_budget: bool, commit_critical: bool, device_lost: bool) -> bool {
+    over_budget || commit_critical || device_lost
+}
+
+#[inline]
+fn slab_vram_short() -> bool {
+    let over_budget = crate::cardmem::cached_figures().is_some_and(|f| f.over_budget());
+    let commit_critical =
+        crate::commit_pressure::current() >= crate::commit_pressure::CommitPressure::Critical;
+    let device_lost = crate::heaps::device_lost();
+    should_drop_slab_sync(over_budget, commit_critical, device_lost)
+}
+
+/// Drops an already-settled slab heap strictly outside pool locks when VRAM or
+/// commit is short (`20-tequila 278bccfa`), bypassing `larp-reaper`'s coalesce
+/// queue so WDDM reclaims memory immediately; otherwise offloads to `larp-reaper`.
+#[inline]
+fn reap_slab<T: Send + 'static>(heap: T) {
+    if slab_vram_short() {
+        drop(heap);
+    } else {
+        crate::host::reap_now(0, heap);
+    }
 }
 
 fn try_admit_local_room(heap_sz: u64) -> Option<LocalInFlight> {
@@ -202,12 +230,12 @@ fn try_admit_local_room(heap_sz: u64) -> Option<LocalInFlight> {
         let moved_now = crate::movedoff::moved_bytes();
         let mut lr = LOCAL_ROOM.lock().unwrap_or_else(|e| e.into_inner());
         if lr.refresh_due(now_ms, is_uma, budget_hint) {
-            lr.record(now_ms, is_uma, sample, local_reserved_bytes(), moved_now);
+            lr.record(now_ms, is_uma, sample, local_allocated_bytes(), moved_now);
         }
     }
     let lr = LOCAL_ROOM.lock().unwrap_or_else(|e| e.into_inner());
     let moved_now = crate::movedoff::moved_bytes();
-    if lr.fits(now_ms, is_uma, local_reserved_bytes(), moved_now, heap_sz) {
+    if lr.fits(now_ms, is_uma, local_allocated_bytes(), moved_now, heap_sz) {
         LOCAL_IN_FLIGHT.fetch_add(heap_sz, Relaxed);
         Some(LocalInFlight(heap_sz))
     } else {
@@ -514,7 +542,7 @@ fn place_in(
             let gone = slabs.now.take().map(|n| n.heap);
             drop(slabs);
             if let Some(h) = gone {
-                crate::host::reap_now(0, h);
+                reap_slab(h);
             }
             return None;
         }
@@ -535,7 +563,7 @@ fn place_in(
         let gone = still_full.then(|| slabs.now.take().map(|n| n.heap)).flatten();
         drop(slabs);
         if let Some(h) = gone {
-            crate::host::reap_now(0, h);
+            reap_slab(h);
         }
         return None;
     }
@@ -543,6 +571,8 @@ fn place_in(
     // Zero-initialized by D3D12 because `Shadow::owned_copy` callers may read
     // bump-placed buffers without an initial CPU upload (prevents stale VRAM).
     let new_heap = make_sized_with(heap_sz, label, true)?;
+    // `make_sized_with` already recorded `heap_sz` in `LOCAL_ALLOCATED`.
+    drop(local_guard);
     let mut slabs = pool.lock().unwrap_or_else(|e| e.into_inner());
     let counts = slabs.counts;
     // Re-check in case a peer already installed a fresh slab while we were in CreateHeap.
@@ -559,21 +589,20 @@ fn place_in(
         };
         let res = (n.heap.clone(), at, placed);
         drop(slabs);
-        crate::host::reap_now(0, new_heap);
+        reap_slab(new_heap);
         return Some(res);
     }
     let gone = slabs.now.take().map(|n| n.heap);
     let Some((at, end)) = fit_in(0, bytes, heap_sz) else {
         drop(slabs);
         if let Some(h) = gone {
-            crate::host::reap_now(0, h);
+            reap_slab(h);
         }
-        crate::host::reap_now(0, new_heap);
+        reap_slab(new_heap);
         return None;
     };
     counts.reserved.fetch_add(heap_sz, Relaxed);
     counts.kept.fetch_add(heap_sz, Relaxed);
-    drop(local_guard);
     let book = Arc::new(Book { counts, heap_bytes: heap_sz, published: true });
     counts.live.fetch_add(bytes, Relaxed);
     let placed = Placed {
@@ -589,7 +618,7 @@ fn place_in(
     });
     drop(slabs);
     if let Some(h) = gone {
-        crate::host::reap_now(0, h);
+        reap_slab(h);
     }
     Some((new_heap, at, placed))
 }
@@ -652,6 +681,7 @@ fn make_sized_with(heap_sz: u64, label: &'static str, zeroed: bool) -> Option<ID
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    LOCAL_ALLOCATED.fetch_add(heap_sz, Relaxed);
     if let Some(prio) = slab_hold_priority() {
         crate::residency::set_heap(&host.device, &heap, prio);
     }
@@ -746,17 +776,17 @@ struct ReuseSlabs<H> {
 }
 
 fn reap_reuse_heap(heap: ReuseHeap<ID3D12Heap>) {
-    crate::host::reap_now(0, heap);
+    reap_slab(heap);
 }
 
 fn reap_reuse_heaps(heaps: Vec<ReuseHeap<ID3D12Heap>>) {
     if !heaps.is_empty() {
-        crate::host::reap_now(0, heaps);
+        reap_slab(heaps);
     }
 }
 
 fn reap_raw_heap(heap: ID3D12Heap) {
-    crate::host::reap_now(0, heap);
+    reap_slab(heap);
 }
 
 static REUSE_SLABS: ReuseSlabs<ID3D12Heap> = ReuseSlabs::new_with_reap(
@@ -1093,7 +1123,7 @@ fn take_drained<H>(slabs: &Mutex<Slabs<H>>, idle: impl Fn(u64) -> bool) -> Optio
 
 fn trim_idle<H: Send + 'static>(slabs: &Mutex<Slabs<H>>, idle: impl Fn(u64) -> bool) {
     if let Some(gone) = take_drained(slabs, idle) {
-        crate::host::reap_now(0, gone);
+        reap_slab(gone);
     }
 }
 
@@ -1695,5 +1725,37 @@ mod tests {
         assert!(!should_block_for_tight_over(false, true));
         assert!(!should_block_for_tight_over(true, true));
         assert!(should_block_for_tight_over(true, false));
+    }
+
+    #[test]
+    fn local_room_monotonic_counter_does_not_credit_freed_slabs() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let budget = 8 * GIB;
+        let used = budget - LOCAL_ROOM_MARGIN - HEAP_SMALL; // exactly 1 slab of headroom
+
+        let mut lr = LocalRoom::new();
+        let start_alloc = 1_000 * MIB;
+        lr.record(10_000, false, Some((used, budget)), start_alloc, 0);
+        // Slab A (4 MiB) is created and freed (queued on reaper, still counted by WDDM).
+        // A monotonic counter advances to `start_alloc + 4 MiB` and never decrements,
+        // so allocating slab B (4 MiB) within 50 ms is correctly refused.
+        let after_alloc_and_free = start_alloc + HEAP_SMALL;
+        assert!(
+            !lr.fits(10_010, false, after_alloc_and_free, 0, HEAP_SMALL),
+            "freed slab must not offset new allocation within 50 ms DXGI window"
+        );
+        // Once the next DXGI sample (>= 50 ms) reports the freed slab, headroom returns.
+        lr.record(10_050, false, Some((used, budget)), after_alloc_and_free, 0);
+        assert!(lr.fits(10_050, false, after_alloc_and_free, 0, HEAP_SMALL));
+    }
+
+    #[test]
+    fn should_drop_slab_sync_bypasses_reaper_when_short() {
+        assert!(!should_drop_slab_sync(false, false, false));
+        assert!(should_drop_slab_sync(true, false, false));
+        assert!(should_drop_slab_sync(false, true, false));
+        assert!(should_drop_slab_sync(false, false, true));
+        assert!(should_drop_slab_sync(true, true, true));
     }
 }
