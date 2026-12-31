@@ -7313,10 +7313,11 @@ fn view_object_addr(view: &View) -> u64 {
                 }
                 res
             };
-            let mut skip_keep_none = false;
+            let discard_fresh_null = fresh_phys && kept.is_none() && self.indirection.is_some();
+            let mut skip_keep_none = discard_fresh_null;
             let mut stand_in: Option<&'static ID3D12Resource> = None;
             let mut publish_null_kind: Option<u8> = None;
-            if kept.is_none() && !self.sampler {
+            if kept.is_none() && !self.sampler && !discard_fresh_null {
                 let wanted = null_kind_for(&view);
                 if crate::perf_flags::opt_view_mirror()
                     && prev_made == 0
@@ -7348,19 +7349,23 @@ fn view_object_addr(view: &View) -> u64 {
                     super::MAKINGS[super::PLACED_AT_WRITE_NULL].fetch_add(1, Relaxed);
                 }
             }
-            self.set_shift(phys, kept.as_ref().map_or(0, |k| k.1));
-            if let Some(stride_val) = deferred_stride {
-                self.write_stride_lockfree_phys(phys, stride_val);
-            } else if fresh_phys {
-                let stride_val = view_stride_and_kind(&view).unwrap_or(0);
-                self.write_stride_lockfree_phys(phys, stride_val);
+            if !discard_fresh_null {
+                self.set_shift(phys, kept.as_ref().map_or(0, |k| k.1));
+                if let Some(stride_val) = deferred_stride {
+                    self.write_stride_lockfree_phys(phys, stride_val);
+                } else if fresh_phys {
+                    let stride_val = view_stride_and_kind(&view).unwrap_or(0);
+                    self.write_stride_lockfree_phys(phys, stride_val);
+                }
             }
             let made_ok = kept.is_some();
             let kept = kept.map(|k| k.0);
             // A title slot keeps why it reads nothing for the draws that
             // read it later; a texture not copied yet is copied by then.
             #[cfg(feature = "diagnostics")]
-            self.set_null_why(phys, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
+            if !discard_fresh_null {
+                self.set_null_why(phys, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
+            }
             // A null slot shows no copy (`#6873`). Only a deterministic refusal
             // is cached weakly for this record and backing; transient placement
             // failures (`BufferFailure::Retry`) retry on the next pass or drain.
@@ -7415,13 +7420,21 @@ fn view_object_addr(view: &View) -> u64 {
                 // `Acquire` observers see a fully-nulled slot.
                 self.null_kind[phys as usize].store(wanted, std::sync::atomic::Ordering::Release);
             }
-            if !self.sampler
+            if !discard_fresh_null
+                && !self.sampler
                 && let Some(k) = self.slot_kind.get(phys as usize)
             {
                 let next = slot_kind_for(&view, made_ok);
                 store_u8_if_changed(k, next, std::sync::atomic::Ordering::Relaxed);
             }
-            if fresh_phys {
+            if discard_fresh_null {
+                // `IndirectionTable[index]` already maps to `title_null`; return
+                // the unpublished slot immediately without consuming physical cap.
+                if let Some(ind) = &self.indirection {
+                    ind.discard_unpublished(phys);
+                }
+                final_made = 0;
+            } else if fresh_phys {
                 self.publish_phys_slot(index, phys);
             }
             if paging.blocked {
@@ -7432,15 +7445,17 @@ fn view_object_addr(view: &View) -> u64 {
             } else if need_dirty {
                 self.dirty_ring.record_dirty(index);
             }
-            self.bindless_register_slot(
-                index,
-                phys,
-                prev_made,
-                final_made,
-                fresh_phys,
-                again,
-                Self::view_object_addr(&view),
-            );
+            if !discard_fresh_null {
+                self.bindless_register_slot(
+                    index,
+                    phys,
+                    prev_made,
+                    final_made,
+                    fresh_phys,
+                    again,
+                    Self::view_object_addr(&view),
+                );
+            }
             if let Some(fence) = paging.fence {
                 queue_paging_slot((self.paging_id, index), handle, record, fence, paging.source);
             }
@@ -7648,10 +7663,11 @@ fn view_object_addr(view: &View) -> u64 {
             (Some(_), Some(m)) => crate::texevents::slot_made(m),
             (Some(_), None) => {}
         }
-        let mut skip_keep_none = false;
+        let discard_fresh_null = fresh_phys && event.is_none() && self.indirection.is_some();
+        let mut skip_keep_none = discard_fresh_null;
         let mut stand_in: Option<&'static ID3D12Resource> = None;
         let mut publish_null_kind: Option<u8> = None;
-        if event.is_none() && !self.sampler {
+        if event.is_none() && !self.sampler && !discard_fresh_null {
             let wanted = null_kind_for(&item.view);
             if crate::perf_flags::opt_view_mirror()
                 && item.prev_made == 0
@@ -7670,18 +7686,20 @@ fn view_object_addr(view: &View) -> u64 {
         } else if event.is_some() {
             self.null_kind[phys as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Release);
         }
-        self.set_shift(phys, 0);
-        if fresh_phys {
-            let stride_val = view_stride_and_kind(&item.view).unwrap_or(0);
-            self.write_stride_lockfree_phys(phys, stride_val);
+        if !discard_fresh_null {
+            self.set_shift(phys, 0);
+            if fresh_phys {
+                let stride_val = view_stride_and_kind(&item.view).unwrap_or(0);
+                self.write_stride_lockfree_phys(phys, stride_val);
+            }
+            #[cfg(feature = "diagnostics")]
+            self.set_null_why(
+                phys,
+                Some(crate::nullviews::last())
+                    .filter(|&w| w != crate::nullviews::NOT_FILLED)
+                    .unwrap_or(0),
+            );
         }
-        #[cfg(feature = "diagnostics")]
-        self.set_null_why(
-            phys,
-            Some(crate::nullviews::last())
-                .filter(|&w| w != crate::nullviews::NOT_FILLED)
-                .unwrap_or(0),
-        );
         if !skip_keep_none {
             match (event.map(|(t, _)| t), stand_in) {
                 (Some(t), _) => self.keep_shown(phys, t),
@@ -7693,7 +7711,8 @@ fn view_object_addr(view: &View) -> u64 {
             // `apply_resolved` only mirrors registry texture views (never sweepable).
             k.store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
         }
-        if !self.sampler
+        if !discard_fresh_null
+            && !self.sampler
             && let Some(k) = self.slot_kind.get(phys as usize)
         {
             store_u8_if_changed(k, 0, std::sync::atomic::Ordering::Relaxed);
@@ -7701,22 +7720,29 @@ fn view_object_addr(view: &View) -> u64 {
         if let Some(wanted) = publish_null_kind {
             self.null_kind[phys as usize].store(wanted, std::sync::atomic::Ordering::Release);
         }
-        if fresh_phys {
+        if discard_fresh_null {
+            if let Some(ind) = &self.indirection {
+                ind.discard_unpublished(phys);
+            }
+            final_made = 0;
+        } else if fresh_phys {
             self.publish_phys_slot(index, phys);
         }
         if paging.blocked {
             final_made = 0;
         }
         self.store_made(index, final_made);
-        self.bindless_register_slot(
-            index,
-            phys,
-            item.prev_made,
-            final_made,
-            fresh_phys,
-            true,
-            Self::view_object_addr(&item.view),
-        );
+        if !discard_fresh_null {
+            self.bindless_register_slot(
+                index,
+                phys,
+                item.prev_made,
+                final_made,
+                fresh_phys,
+                true,
+                Self::view_object_addr(&item.view),
+            );
+        }
         if let Some(fence) = paging.fence {
             let record = [VIEW_TAG, item.key as u32, (item.key >> 32) as u32];
             queue_paging_slot((self.paging_id, index), handle, record, fence, paging.source);

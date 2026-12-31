@@ -575,6 +575,21 @@ impl IndirectionTable {
         None
     }
 
+    /// Returns an unpublished physical slot straight to the 16-shard freelist
+    /// with zero quarantine delay (`BNT-105` saturation fix).
+    ///
+    /// # Invariant
+    /// Callers MUST only invoke this for a `fresh_phys == true` slot returned by
+    /// [`Self::try_alloc_phys`] for which [`Self::publish`] was NOT called (so
+    /// no GPU wave, `virt_to_phys`, or `phys_to_virt` ever observed `phys`).
+    #[inline]
+    pub(crate) fn discard_unpublished(&self, phys: u32) {
+        debug_assert!(phys < self.phys_cap);
+        debug_assert_eq!(self.phys_to_virt[phys as usize].load(Ordering::Acquire), UNMAPPED);
+        self.live_phys.fetch_sub(1, Ordering::Relaxed);
+        self.push_shard(&self.shards[(phys as usize) & (FREELIST_SHARDS - 1)], phys);
+    }
+
     /// Publishes `IndirectionTable[virt] = phys` AFTER the physical descriptor,
     /// stride, shift, and `kept` reference are fully initialized.
     #[inline]
@@ -1364,6 +1379,30 @@ mod tests {
         assert_eq!(reclaimed, vec![p0]);
         assert_eq!(tbl.lookup(10), Some(p1));
         assert_eq!(tbl.read_gpu_entry(10), p1);
+    }
+
+    #[test]
+    fn indirection_discard_unpublished_reuses_slot_without_quarantine_or_leak() {
+        let tbl = IndirectionTable::new_mock(256, 2, 770_622);
+        let (p0, fresh0) = tbl.alloc_phys(10).unwrap();
+        assert!(fresh0);
+        assert_eq!(tbl.live_phys(), 1);
+        assert_eq!(tbl.read_gpu_entry(10), 770_622);
+
+        // Discarding an unpublished slot immediately frees it with zero quarantine
+        // and leaves `data[10]` at `title_null`.
+        tbl.discard_unpublished(p0);
+        assert_eq!(tbl.live_phys(), 0);
+        assert_eq!(tbl.quarantine_len(), 0);
+        assert_eq!(tbl.lookup(10), None);
+        assert_eq!(tbl.read_gpu_entry(10), 770_622);
+
+        // Both physical slots remain allocatable with no leak.
+        let (p1, fresh1) = tbl.alloc_phys(20).unwrap();
+        let (p2, fresh2) = tbl.alloc_phys(21).unwrap();
+        assert!(fresh1 && fresh2 && p1 != p2);
+        assert_eq!(tbl.live_phys(), 2);
+        assert_eq!(tbl.alloc_phys(22), None);
     }
 
     #[test]

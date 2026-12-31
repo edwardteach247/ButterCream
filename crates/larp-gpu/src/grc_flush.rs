@@ -66,13 +66,35 @@ pub fn persistent_bindless_tracking_active() -> bool {
     )
 }
 
+/// Pure policy for whether `By::Write` buffer descriptors materialize eagerly.
+/// Uncapped 1:1 native SM 6.6 (`!indirection_enabled`) stays eager so
+/// `ResourceDescriptorHeap` holds live descriptors directly. Capped-heap
+/// `IndirectionTable` SM 6.6 (`indirection_enabled == true`) MUST defer
+/// `By::Write` buffers to `By::Draw` (`direct_tables` on `SkipDirect`,
+/// `table_lists` on `FallbackLegacy`) so unused streaming buffers never
+/// exhaust the physical descriptor heap (`BNT-105` saturation on `59bfaf47`).
+#[inline(always)]
+const fn eval_eager_sm66_write_mirror(
+    direct_native: bool,
+    shader_direct_sm66: bool,
+    indirection_enabled: bool,
+) -> bool {
+    direct_native || (shader_direct_sm66 && !indirection_enabled)
+}
+
 /// Returns `true` when `By::Write` buffer descriptors must materialize eagerly
-/// instead of deferring to `By::Draw` (`table_lists`) so direct SM 6.6 shaders
-/// never observe `neutral_for` null slots on `SkipDirect` (`BNT-105`).
-/// Excludes `LARP_VERIFY_FLUSH=1` so shadow verification stays non-intrusive.
+/// instead of deferring to `By::Draw` so direct uncapped SM 6.6 shaders never
+/// observe `neutral_for` null slots (`BNT-105`).
+/// Excludes `LARP_VERIFY_FLUSH=1` (non-intrusive shadow verify) and capped-heap
+/// `IndirectionTable` mode (where `State::direct_tables` mirrors every drawn
+/// view lazily at `By::Draw`).
 #[inline(always)]
 pub fn eager_sm66_write_mirror() -> bool {
-    direct_sm66_native_enabled() || larp_shader::emit::direct_sm66_bindless()
+    eval_eager_sm66_write_mirror(
+        direct_sm66_native_enabled(),
+        larp_shader::emit::direct_sm66_bindless(),
+        crate::descriptor::indirection::indirection_table_enabled(),
+    )
 }
 
 /// Returns whether `LARP_NATIVE_GRC_FLUSH` is active on the live GPU
@@ -3699,5 +3721,19 @@ mod tests {
         assert_eq!(local_counters.flush_verify_gfx_checked.load(Ordering::Relaxed), 1);
         assert_eq!(local_counters.flush_verify_mismatches.load(Ordering::Relaxed), 0);
         let _ = prog.len();
+    }
+
+    #[test]
+    fn bnt105_eager_sm66_write_mirror_defers_on_indirection_heap() {
+        // Default OFF -> always lazy.
+        assert!(!eval_eager_sm66_write_mirror(false, false, false));
+        assert!(!eval_eager_sm66_write_mirror(false, false, true));
+        // Capped-heap `IndirectionTable` SM 6.6 -> MUST defer `By::Write` buffers
+        // to `By::Draw` (`direct_tables` / `table_lists`) so physical heap never saturates.
+        assert!(!eval_eager_sm66_write_mirror(false, true, true));
+        // Uncapped 1:1 SM 6.6 (no `IndirectionTable`) -> stays eager.
+        assert!(eval_eager_sm66_write_mirror(false, true, false));
+        assert!(eval_eager_sm66_write_mirror(true, true, false));
+        assert!(eval_eager_sm66_write_mirror(true, false, false));
     }
 }
