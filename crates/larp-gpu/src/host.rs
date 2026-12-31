@@ -11184,8 +11184,12 @@ impl Drop for HostList {
         let tail_val = *self.tail_copy_done.get_mut();
         if tail_val != 0
             && let Some(h) = host_if_initialized()
+            && !presentq::wait_copy_done_cpu(h, tail_val, std::time::Duration::from_secs(2))
         {
-            let _ = presentq::wait_copy_done_cpu(h, tail_val, std::time::Duration::from_secs(2));
+            tracing::error!(
+                tail_val,
+                "tail_overlap: HostList::Drop timed out waiting for TailQueue::done (NS3-9.2)"
+            );
         }
         let stamp = *self.live_stamp.get_mut();
         if stamp != 0 {
@@ -33873,9 +33877,13 @@ impl Host {
                     && jobs.is_empty()
                     && ends.is_empty()
                     && !has_rt_work
+                    // NS3-9.2: keep opaque NGX DLSS-RR eval/scratch and RT boundaries on GRAPHICS.
+                    && !has_rr_eval
+                    && !has_rt_boundary
                     && lists.len() > pre_count
                     && !runs.iter().any(|l| {
                         l.has_writes.load(Ordering::Relaxed)
+                            || l.has_gpu_write.load(Ordering::Relaxed)
                             || l.has_raw_backs.load(Ordering::Relaxed)
                             || l.has_readback_objs.load(Ordering::Relaxed)
                             || l.has_texture_backs.load(Ordering::Relaxed)
@@ -33936,6 +33944,9 @@ impl Host {
                     }
                     out.map(|(marks, last, _)| (marks, last))
                 } else if can_route_tail {
+                    let _order = card_order_guard
+                        .is_none()
+                        .then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
                     if pre_count > 0 {
                         self.notify_title_send(queue);
                         presentq::title_send(self, queue);
@@ -35984,8 +35995,12 @@ impl HostList {
         let tail_val = self.tail_copy_done.swap(0, Ordering::AcqRel);
         if tail_val != 0
             && let Some(h) = host_if_initialized()
+            && !presentq::wait_copy_done_cpu(h, tail_val, std::time::Duration::from_secs(2))
         {
-            let _ = presentq::wait_copy_done_cpu(h, tail_val, std::time::Duration::from_secs(2));
+            tracing::error!(
+                tail_val,
+                "tail_overlap: HostList::clear_into timed out waiting for TailQueue::done (NS3-9.2)"
+            );
         }
         if self.live_stamp.load(Ordering::Relaxed) != 0 {
             let stamp = self.live_stamp.swap(0, Ordering::AcqRel);
@@ -42113,6 +42128,7 @@ impl Host {
                 }
             }
         }
+        out.push_str(&presentq::hang_summary(self));
         let buildq_wait = crate::rt::buildq::shared_compute_waited_gfx();
         let _ = write!(
             out,
@@ -45677,10 +45693,10 @@ impl Host {
                         }
                         let tail_fence = match to.tail_fence_domain() {
                             presentq::TailFenceDomain::PresentCopyDone => {
-                                presentq::copy_done_sent(self)
+                                to.last_tail_copy_fence()
                             }
                             presentq::TailFenceDomain::ComputeFence => {
-                                self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire)
+                                to.last_rr_compute_fence()
                             }
                             presentq::TailFenceDomain::None => 0,
                         };

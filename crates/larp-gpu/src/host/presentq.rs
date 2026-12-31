@@ -504,6 +504,45 @@ pub(crate) fn completed_tail_copy(host: &Host) -> u64 {
         .map_or(0, |tq| super::fence_completed_value(&tq.done))
 }
 
+/// Non-blocking snapshot of the active tail queue fences for `Host::hang_summary` (`NS3-9.2`).
+pub(crate) fn hang_summary(host: &Host) -> String {
+    let to = tail_overlap();
+    let dom = match to.tail_fence_domain() {
+        TailFenceDomain::None => "none",
+        TailFenceDomain::PresentCopyDone => "tail",
+        TailFenceDomain::ComputeFence => "cmp",
+    };
+    let fmt_hand = |hand: &ID3D12Fence, sent: &Mutex<u64>| -> String {
+        let h_done = super::fence_completed_value(hand);
+        let h_sent = sent.try_lock().ok().map_or_else(|| "busy".to_owned(), |g| g.to_string());
+        format!("{h_done}/{h_sent}")
+    };
+    if present_live() {
+        if let Some(s) = side(host) {
+            let d_done = super::fence_completed_value(&s.copy_done);
+            let d_sent = s.copy_done_sent.load(std::sync::atomic::Ordering::Acquire);
+            let hand = fmt_hand(&s.hand, &s.hand_sent);
+            return format!(
+                " present({d_done}/{d_sent}, hand={hand}, dom={dom}, tf={}, cf={})",
+                to.last_tail_copy_fence(),
+                to.last_rr_compute_fence()
+            );
+        }
+        return String::new();
+    }
+    let Some(tq) = to.tail_queue.get().and_then(Option::as_ref) else {
+        return String::new();
+    };
+    let d_done = super::fence_completed_value(&tq.done);
+    let d_sent = tq.done_sent.load(std::sync::atomic::Ordering::Acquire);
+    let hand = fmt_hand(&tq.hand, &tq.hand_sent);
+    format!(
+        " tail({d_done}/{d_sent}, hand={hand}, dom={dom}, tf={}, cf={})",
+        to.last_tail_copy_fence(),
+        to.last_rr_compute_fence()
+    )
+}
+
 /// Orders `host.queues[queue]` behind the active tail queue's completion fence
 /// (`Side::copy_done` or `TailQueue::done`) reaching `value`. NEVER calls
 /// `Host::order` (which always waits on `host.fences[other(queue)]`).
@@ -523,6 +562,11 @@ pub(crate) fn wait_queue_on_copy_done(host: &Host, queue: usize, value: u64) -> 
         return false;
     }
     let target_q = queue.min(1);
+    let _gfx_lock = if target_q == crate::queues::GRAPHICS {
+        super::lock_graphics_queue()
+    } else {
+        None
+    };
     host.queue_op(target_q);
     // SAFETY: live host queue and live tail fence with already-signalled `value`.
     if let Err(e) = unsafe { super::queue_wait(&host.queues[target_q], done, value) } {
@@ -585,10 +629,12 @@ pub(crate) fn execute_tail_list(
     let main = &host.queues[crate::queues::GRAPHICS];
     let hand_val = {
         let mut sent = hand_sent.lock().unwrap_or_else(|e| e.into_inner());
-        *sent += 1;
-        // SAFETY: main graphics queue and live `hand` fence.
-        unsafe { super::queue_signal(main, hand, *sent)? };
-        *sent
+        let next = *sent + 1;
+        let _gfx_lock = super::lock_graphics_queue();
+        // SAFETY: main graphics queue and live `hand` fence; only bump `*sent` on Ok.
+        unsafe { super::queue_signal(main, hand, next)? };
+        *sent = next;
+        next
     };
     wait(tq, hand, hand_val, hand_val, "tail queue behind graphics frame");
     if let Some(rr_val) = wait_rr_fence
@@ -601,12 +647,15 @@ pub(crate) fn execute_tail_list(
             unsafe { super::queue_wait(tq, cmp_fence, rr_val)? };
         }
     }
-    let tail_val = done_sent.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    let tail_val = done_sent.load(std::sync::atomic::Ordering::Acquire) + 1;
     // SAFETY: every `Some` list verified `DIRECT`; `done` is our live tail fence.
+    // Caller holds `QUEUE_ORDER`; bump `done_sent` only after `queue_signal` succeeds
+    // so a signal error never desyncs `done_sent` ahead of the GPU fence (`NS3-9.2`).
     unsafe {
         super::queue_execute(tq, lists);
         super::queue_signal(tq, done, tail_val)?;
     }
+    done_sent.store(tail_val, std::sync::atomic::Ordering::Release);
     Ok(tail_val)
 }
 
@@ -1104,6 +1153,10 @@ pub(crate) struct TailOverlapRuntime {
     end_active: AtomicBool,
     remaps_applied: AtomicBool,
     last_tail_domain: std::sync::atomic::AtomicU8,
+    /// Per-domain tail fences tracked independently so `RrCompute` never clobbers
+    /// an in-flight `PresentCopyDone` fence (`NS3-9.2`).
+    last_tail_copy_fence: AtomicU64,
+    last_rr_compute_fence: AtomicU64,
     next_tail_epoch: AtomicU64,
     retired_twins: TwinRetirementQueue<ID3D12Resource>,
 }
@@ -1124,18 +1177,44 @@ impl TailOverlapRuntime {
             end_active: AtomicBool::new(false),
             remaps_applied: AtomicBool::new(false),
             last_tail_domain: std::sync::atomic::AtomicU8::new(TailFenceDomain::None as u8),
+            last_tail_copy_fence: AtomicU64::new(0),
+            last_rr_compute_fence: AtomicU64::new(0),
             next_tail_epoch: AtomicU64::new(1),
             retired_twins: TwinRetirementQueue::new(),
         }
     }
 
-    /// Records the real fence domain of the most recently submitted overlapped tail.
+    /// Records the real fence domain and value of a submitted overlapped tail
+    /// without clobbering the other domain's fence (`NS3-9.2`).
     #[inline]
     pub(crate) fn record_tail_submitted(&self, domain: TailFenceDomain, fence: u64) {
         if fence > 0 {
+            match domain {
+                TailFenceDomain::PresentCopyDone => {
+                    self.last_tail_copy_fence
+                        .fetch_max(fence, std::sync::atomic::Ordering::AcqRel);
+                }
+                TailFenceDomain::ComputeFence => {
+                    self.last_rr_compute_fence
+                        .fetch_max(fence, std::sync::atomic::Ordering::AcqRel);
+                }
+                TailFenceDomain::None => {}
+            }
             self.last_tail_domain
                 .store(domain as u8, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// Latest submitted `PresentCopyDone` / `TailQueue::done` fence value.
+    #[inline]
+    pub(crate) fn last_tail_copy_fence(&self) -> u64 {
+        self.last_tail_copy_fence.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Latest submitted `RrCompute` fence value.
+    #[inline]
+    pub(crate) fn last_rr_compute_fence(&self) -> u64 {
+        self.last_rr_compute_fence.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Returns the fence domain of the most recently submitted overlapped tail.
@@ -1558,6 +1637,10 @@ impl TailOverlapRuntime {
         }
         self.last_tail_domain
             .store(TailFenceDomain::None as u8, std::sync::atomic::Ordering::Release);
+        self.last_tail_copy_fence
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.last_rr_compute_fence
+            .store(0, std::sync::atomic::Ordering::Release);
         self.eligible_cached.store(false, Relaxed);
         self.end_active.store(false, Relaxed);
         self.gate.lock().unwrap_or_else(|e| e.into_inner()).on_resize_or_format_change();
@@ -1589,6 +1672,10 @@ impl TailOverlapRuntime {
     pub(crate) fn on_camera_cut(&self) -> Option<ExposureCopyPlan> {
         self.last_tail_domain
             .store(TailFenceDomain::None as u8, std::sync::atomic::Ordering::Release);
+        self.last_tail_copy_fence
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.last_rr_compute_fence
+            .store(0, std::sync::atomic::Ordering::Release);
         self.eligible_cached.store(false, Relaxed);
         self.end_active.store(false, Relaxed);
         if self.remaps_applied.swap(false, std::sync::atomic::Ordering::AcqRel) {
@@ -2128,6 +2215,17 @@ mod tests {
         assert!(!plan.fork_gfx_to_rr);
         rt.record_tail_submitted(TailFenceDomain::PresentCopyDone, 77);
         assert_eq!(rt.tail_fence_domain(), TailFenceDomain::PresentCopyDone);
+        assert_eq!(rt.last_tail_copy_fence(), 77);
+        // Recording RrCompute must NOT clobber the still-tracked PresentCopyDone fence (NS3-9.2).
+        rt.record_tail_submitted(TailFenceDomain::ComputeFence, 88);
+        assert_eq!(rt.tail_fence_domain(), TailFenceDomain::ComputeFence);
+        assert_eq!(rt.last_tail_copy_fence(), 77);
+        assert_eq!(rt.last_rr_compute_fence(), 88);
+        // Cut clears both domains cleanly.
+        let _ = rt.on_camera_cut();
+        assert_eq!(rt.tail_fence_domain(), TailFenceDomain::None);
+        assert_eq!(rt.last_tail_copy_fence(), 0);
+        assert_eq!(rt.last_rr_compute_fence(), 0);
 
         let fin = rt.finalize_split_tail(77, &[99]);
         assert!(fin.overlapped);
