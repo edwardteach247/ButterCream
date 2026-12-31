@@ -39,6 +39,14 @@ const PRIORITY_STEP_CAP: u32 = 0xC000_0000;
 const PRIORITY_STEP_BYTES: u64 = 10 * 1024 * 1024;
 /// Priority increment per [`PRIORITY_STEP_BYTES`] chunk (64 KiB steps fit 1000+ chunks under cap).
 const PRIORITY_STEP_DELTA: u32 = 0x0001_0000;
+/// Sub-priority rank within `D3D12_RESIDENCY_PRIORITY_LOW` placing live
+/// read-only streamed texture heaps strictly above cold spares (`Low`) and
+/// strictly below DLSS/FSR/FG/driver allocations (`Normal`) (`W37-A03` /
+/// `02-larpcity #1654`).
+const STREAMED_RANK: i32 = 0x8000;
+/// Dedicated VRAM cutoff (`7 GiB`): 8 GB+ cards report `>= 7,168 MiB`, while
+/// 6 GB and smaller cards stay below so streamed textures are not demoted there.
+const STREAMED_FIRST_MIN_MB: u32 = 7 * 1024;
 
 /// A residency tier for a committed resource or heap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,7 +57,9 @@ pub(crate) enum Priority {
     Elevated,
     /// Default WDDM priority (used to restore demoted heaps without pinning them above streamed textures).
     Normal,
-    /// Cold upload/readback buffers.
+    /// Live read-only streamed texture heaps (`D3D12_RESIDENCY_PRIORITY_LOW | 0x8000`).
+    Streamed,
+    /// Cold upload/readback buffers and cold idle spare texture heaps.
     Low,
     /// Minimum guaranteed residency priority.
     Minimum,
@@ -64,6 +74,7 @@ impl Priority {
             Self::Critical => PRIORITY_CRITICAL,
             Self::Elevated => D3D12_RESIDENCY_PRIORITY_HIGH,
             Self::Normal => D3D12_RESIDENCY_PRIORITY_NORMAL,
+            Self::Streamed => D3D12_RESIDENCY_PRIORITY(D3D12_RESIDENCY_PRIORITY_LOW.0 | STREAMED_RANK),
             Self::Low => D3D12_RESIDENCY_PRIORITY_LOW,
             Self::Minimum | Self::Last => D3D12_RESIDENCY_PRIORITY_MINIMUM,
         }
@@ -1117,9 +1128,84 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
     }
 }
 
+#[inline]
+const fn streamed_first_for(explicitly_off: bool, own_mb: u32, wine: bool) -> bool {
+    !explicitly_off && !wine && own_mb >= STREAMED_FIRST_MIN_MB
+}
+
+/// Whether live read-only streamed texture heaps use [`Priority::Streamed`]
+/// (`LOW | 0x8000`, `W37-A03` / `02-larpcity #1654`): active on native Windows
+/// GPUs with `>= 7 GiB` dedicated VRAM unless `LARP_RESIDENCY_PRIORITY=0`.
+/// Reconciled with the `4,097..=12,800 MiB` `enabled()` guard (which only gates
+/// raising RT/DS/UAV above `NORMAL`) so 8–12 GB cards still keep DLSS/FSR/FG
+/// allocations at `NORMAL` above streamed texture heaps while leaving `<= 6 GiB`
+/// cards untouched.
+pub(crate) fn streamed_first_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = explicitly_off();
+        let own_mb = crate::vendor::own_mb();
+        let wine = crate::host::on_wine();
+        let on = streamed_first_for(off, own_mb, wine);
+        tracing::info!(
+            on,
+            own_mb,
+            min_mb = STREAMED_FIRST_MIN_MB,
+            wine,
+            explicitly_off = off,
+            "residency: live read-only streamed texture heaps use LOW|0x8000 (above cold spares, below DLSS/FSR/FG)"
+        );
+        on
+    })
+}
+
+#[inline]
+const fn texheap_target_priority(cold: bool, enabled: bool, streamed_first: bool) -> Option<Priority> {
+    if cold {
+        if enabled || streamed_first {
+            Some(Priority::Low)
+        } else {
+            None
+        }
+    } else if streamed_first {
+        Some(Priority::Streamed)
+    } else if enabled {
+        Some(Priority::Normal)
+    } else {
+        None
+    }
+}
+
+/// Applies residency priority for a non-RT/DS texture heap (`cold = true`
+/// demotes idle spares to `Low`; `cold = false` sets/restores live heaps to
+/// `Streamed` when active, or `Normal` when only `enabled()` is on).
+/// Returns `true` when a priority was submitted to a supported device.
+pub(crate) fn set_texheap_residency(
+    device: &ID3D12Device,
+    heap: &ID3D12Heap,
+    cold: bool,
+) -> bool {
+    if explicitly_off() || !SUPPORTED.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some(priority) = texheap_target_priority(cold, enabled(), streamed_first_enabled()) else {
+        return false;
+    };
+    let Ok(pageable) = heap.cast::<ID3D12Pageable>() else {
+        return false;
+    };
+    set_pageable_raw(device, &pageable, priority.raw(), Some(priority));
+    SUPPORTED.load(Ordering::Relaxed)
+}
+
 /// Sets the priority of a heap, covering all resources placed in it.
 pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) {
-    if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
+    let allowed = if priority == Priority::Streamed {
+        !explicitly_off() && streamed_first_enabled()
+    } else {
+        enabled()
+    };
+    if !allowed || !SUPPORTED.load(Ordering::Relaxed) {
         return;
     }
     let bytes = if (priority.raw().0 as u32) >= (D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32) {
@@ -1414,6 +1500,40 @@ mod tests {
         assert_eq!(super::restore_priority_raw(Some(Priority::Critical), 100 << 20, false).0 as u32, normal);
         assert_eq!(super::restore_priority_raw(None, 100 << 20, true).0 as u32, normal);
         assert_eq!(super::restore_priority_raw(None, 0, false).0 as u32, normal);
+    }
+
+    #[test]
+    fn residency_streamed_tex_tier_and_card_policy() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW,
+            D3D12_RESIDENCY_PRIORITY_MINIMUM, D3D12_RESIDENCY_PRIORITY_NORMAL,
+        };
+        let streamed = Priority::Streamed.raw().0 as u32;
+        assert_eq!(streamed, (D3D12_RESIDENCY_PRIORITY_LOW.0 as u32) | 0x8000);
+        assert_eq!(super::stepped_priority(Priority::Streamed, 500 << 20).0 as u32, streamed);
+        assert!((D3D12_RESIDENCY_PRIORITY_MINIMUM.0 as u32) < (D3D12_RESIDENCY_PRIORITY_LOW.0 as u32));
+        assert!((D3D12_RESIDENCY_PRIORITY_LOW.0 as u32) < streamed);
+        assert!(streamed < (D3D12_RESIDENCY_PRIORITY_NORMAL.0 as u32));
+        assert!((D3D12_RESIDENCY_PRIORITY_NORMAL.0 as u32) < (D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32));
+
+        // Active on native Windows >= 7 GiB unless explicitly turned off.
+        for own_mb in [0, 3_017, 4_096, 5_980, 6_144, 7_167] {
+            assert!(!super::streamed_first_for(false, own_mb, false), "{own_mb}");
+        }
+        for own_mb in [7_168, 7_891, 8_192, 12_288, 16_384, 24_576] {
+            assert!(super::streamed_first_for(false, own_mb, false), "{own_mb}");
+            assert!(!super::streamed_first_for(true, own_mb, false), "explicitly off {own_mb}");
+            assert!(!super::streamed_first_for(false, own_mb, true), "wine {own_mb}");
+        }
+
+        // Cold spares drop to Low; live heaps target Streamed when active or Normal on <= 4 GiB.
+        assert_eq!(super::texheap_target_priority(true, false, true), Some(Priority::Low));
+        assert_eq!(super::texheap_target_priority(true, true, false), Some(Priority::Low));
+        assert_eq!(super::texheap_target_priority(true, false, false), None);
+        assert_eq!(super::texheap_target_priority(false, false, true), Some(Priority::Streamed));
+        assert_eq!(super::texheap_target_priority(false, true, true), Some(Priority::Streamed));
+        assert_eq!(super::texheap_target_priority(false, true, false), Some(Priority::Normal));
+        assert_eq!(super::texheap_target_priority(false, false, false), None);
     }
 
     #[test]

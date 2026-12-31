@@ -48,8 +48,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_LAYOUT, D3D12_CLEAR_VALUE, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
     D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
     D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES, D3D12_HEAP_FLAGS,
-    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESIDENCY_PRIORITY_NORMAL, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DESC1, D3D12_RESOURCE_STATES, ID3D12Device1, ID3D12Device10, ID3D12Heap, ID3D12Pageable,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DESC1, D3D12_RESOURCE_STATES, ID3D12Device10, ID3D12Heap,
     ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -1111,26 +1111,32 @@ const fn should_demote_spare_cold(
     now_ms.saturating_sub(last_used_ms) >= SPARE_IDLE_REAP_MS
 }
 
-/// Restores a previously `LOW`-demoted non-RT/DS texture spare heap back to
-/// `D3D12_RESIDENCY_PRIORITY_NORMAL` when popped for active allocation.
-/// Must be called strictly outside `pool.state` (never on descriptor heaps).
-fn restore_spare_heap_normal_residency(heap: &ID3D12Heap) {
-    if !crate::residency::enabled() {
-        return;
+/// Priority assigned to newly pre-warmed spare texture heaps: RT/DS stays
+/// `Critical`; non-RT/DS read-only streamed texture heaps use `Streamed`
+/// (`LOW | 0x8000`) when active (above cold spares, below DLSS/FSR/FG).
+#[inline]
+const fn spare_heap_creation_priority(
+    is_rtds_bucket: bool,
+    streamed_first: bool,
+) -> Option<crate::residency::Priority> {
+    if is_rtds_bucket {
+        Some(crate::residency::Priority::Critical)
+    } else if streamed_first {
+        Some(crate::residency::Priority::Streamed)
+    } else {
+        None
     }
+}
+
+/// Restores a previously `LOW`-demoted non-RT/DS texture spare heap back to
+/// `Priority::Streamed` (`LOW | 0x8000`) when streamed-first is active, or
+/// `D3D12_RESIDENCY_PRIORITY_NORMAL` otherwise, when popped for active allocation.
+/// Must be called strictly outside `pool.state` (never on descriptor heaps).
+fn restore_spare_heap_residency(heap: &ID3D12Heap) {
     let Some(host) = crate::host::host_if_initialized() else {
         return;
     };
-    let Ok(device1) = host.device.cast::<ID3D12Device1>() else {
-        return;
-    };
-    let Ok(pageable) = heap.cast::<ID3D12Pageable>() else {
-        return;
-    };
-    let objects = [Some(pageable)];
-    let priorities = [D3D12_RESIDENCY_PRIORITY_NORMAL];
-    // SAFETY: one live texture `ID3D12Heap` pageable and one matching priority.
-    let _ = unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    let _ = crate::residency::set_texheap_residency(&host.device, heap, false);
 }
 
 /// Pure policy returning how many idle heaps to reap from a spare bucket:
@@ -2424,13 +2430,17 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                 // Demote retained cold non-RT/DS spare heaps (`>= 15 s` idle or
                                 // unfocused) to `D3D12_RESIDENCY_PRIORITY_LOW` strictly outside
                                 // `pool.state` so WDDM evicts idle spares before active heaps.
+                                let demote_active = crate::residency::enabled()
+                                    || crate::residency::streamed_first_enabled();
                                 let mut to_demote: Vec<ID3D12Heap> = Vec::new();
-                                for b in &mut st.buckets {
-                                    if should_demote_spare_cold(b.last_used_ms, now_reap, focused, is_rtds(b.spec)) {
-                                        for entry in &mut b.heaps {
-                                            if !entry.cold_demoted {
-                                                entry.cold_demoted = true;
-                                                to_demote.push(entry.heap.clone());
+                                if demote_active {
+                                    for b in &mut st.buckets {
+                                        if should_demote_spare_cold(b.last_used_ms, now_reap, focused, is_rtds(b.spec)) {
+                                            for entry in &mut b.heaps {
+                                                if !entry.cold_demoted {
+                                                    entry.cold_demoted = true;
+                                                    to_demote.push(entry.heap.clone());
+                                                }
                                             }
                                         }
                                     }
@@ -2438,15 +2448,16 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                 if !to_demote.is_empty() {
                                     drop(st);
                                     if let Some(host) = crate::host::host_if_initialized() {
+                                        let mut demoted = 0u64;
                                         for heap in &to_demote {
-                                            crate::residency::set_heap(
-                                                &host.device,
-                                                heap,
-                                                crate::residency::Priority::Low,
-                                            );
+                                            if crate::residency::set_texheap_residency(&host.device, heap, true) {
+                                                demoted += 1;
+                                            }
                                         }
-                                        SPARE_COLD_DEMOTED_LOW
-                                            .fetch_add(to_demote.len() as u64, Ordering::Relaxed);
+                                        if demoted > 0 {
+                                            SPARE_COLD_DEMOTED_LOW
+                                                .fetch_add(demoted, Ordering::Relaxed);
+                                        }
                                     }
                                     drop(to_demote);
                                     effective = effective_spare_target();
@@ -2630,7 +2641,10 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                 Alignment: spec.alignment,
                                 Flags: D3D12_HEAP_FLAGS(spec.flags as i32),
                             };
-                            let prio = is_rtds(spec).then_some(crate::residency::Priority::Critical);
+                            let prio = spare_heap_creation_priority(
+                                is_rtds(spec),
+                                crate::residency::streamed_first_enabled(),
+                            );
                             // Runs off-thread on `larp-texheap-warm` so intentionally excluded from
                             // foreground `Extra::CreateHeap` hitch attribution; pre-warms WDDM
                             // residency via `EnqueueMakeResident` before entering the spare pool.
@@ -2948,7 +2962,7 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
     match popped {
         Some(entry) => {
             if entry.cold_demoted {
-                restore_spare_heap_normal_residency(&entry.heap);
+                restore_spare_heap_residency(&entry.heap);
             }
             let hits = SPARE_HITS.fetch_add(1, Ordering::Relaxed) + 1;
             SPARE_HITS_BY_KIND[kind as usize].fetch_add(1, Ordering::Relaxed);
@@ -6330,6 +6344,17 @@ mod tests {
         // Cold non-RT/DS spares (>= 15 s idle) demote to LOW whether focused or unfocused.
         assert!(should_demote_spare_cold(10_000, 10_000 + SPARE_IDLE_REAP_MS, true, false));
         assert!(should_demote_spare_cold(10_000, 10_000 + SPARE_IDLE_REAP_MS, false, false));
+    }
+
+    #[test]
+    fn residency_streamed_tex_spare_creation_keeps_rtds_critical() {
+        use super::spare_heap_creation_priority;
+        use crate::residency::Priority;
+
+        assert_eq!(spare_heap_creation_priority(true, false), Some(Priority::Critical));
+        assert_eq!(spare_heap_creation_priority(true, true), Some(Priority::Critical));
+        assert_eq!(spare_heap_creation_priority(false, true), Some(Priority::Streamed));
+        assert_eq!(spare_heap_creation_priority(false, false), None);
     }
 
     #[test]

@@ -5871,10 +5871,10 @@ fn view_bias_uncached(roots: &[Root], blocks: &[UploadBlock], slot: u8) -> u32 {
 /// Brings a root shader resource view at `address` in `shadow` up to date
 /// for a draw: with a `size` from the engine's setter (`crate::rootsize`)
 /// that many bytes, copied whole at submission with nothing asked of the
-/// guards (`Shadow::refresh_exact`); without one `len` bytes from there,
+/// guards (`Shadow::refresh_exact`); without one `left` bytes from there,
 /// as root views always were. Counted either way (diagnostics).
-fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, size: u64, len: u64) {
-    let left = shadow.left(address);
+/// Callers pass `left = shadow.left(address)`, avoiding a redundant lookup.
+fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, size: u64, left: u64) {
     if size != 0 {
         let len = size.min(left);
         #[cfg(feature = "diagnostics")]
@@ -5886,8 +5886,8 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
         return;
     }
     #[cfg(feature = "diagnostics")]
-    crate::rootsize::used(false, address, size, len, left);
-    shadow.refresh(list, address, len, Ask::sizeless(Who::RootSrv));
+    crate::rootsize::used(false, address, size, left, left);
+    shadow.refresh(list, address, left, Ask::sizeless(Who::RootSrv));
 }
 
 /// The address a root view reads: `resolved` where the title's view came to in

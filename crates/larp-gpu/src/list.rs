@@ -7555,6 +7555,7 @@ mod state {
     /// use it. Diagnostics: the bind is counted, and with
     /// `LARP_WRITERS=1` its binder noted, apart if the hooks are in and
     /// gave no size.
+    #[inline]
     fn root_size(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
         let size = crate::rootsize::bound(compute, uav, slot, address);
         #[cfg(feature = "diagnostics")]
@@ -7566,7 +7567,20 @@ mod state {
     }
     /// Root shader resource and unordered access views have entries of
     /// their own: bound as the views above, with the size the engine has
-    /// for a shader resource view (`crate::rootsize`).
+    /// for a shader resource view (`crate::rootsize`). UAV binds never
+    /// consume a root SRV size, so skip `root_size` on non-diagnostics builds.
+    #[inline]
+    pub(super) fn uav_root_size(compute: bool, slot: u32, address: u64) -> u64 {
+        #[cfg(feature = "diagnostics")]
+        {
+            root_size(compute, true, slot, address)
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let _ = (compute, slot, address);
+            0
+        }
+    }
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, false, slot, address);
@@ -7585,7 +7599,7 @@ mod state {
     }
     pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
-        let size = root_size(true, true, slot, address);
+        let size = uav_root_size(true, slot, address);
         if try_split_state(this, |enc| enc.push_view(true, slot, address, size)) {
             return;
         }
@@ -7593,7 +7607,7 @@ mod state {
     }
     pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
-        let size = root_size(false, true, slot, address);
+        let size = uav_root_size(false, slot, address);
         if try_split_state(this, |enc| enc.push_view(false, slot, address, size)) {
             return;
         }
@@ -9801,5 +9815,18 @@ mod spec_guard_tests {
         assert!(!can_continue_compute_legacy_barriers(&[mk(0, 0, 1, 0x8, 0x4)])); // RENDER_TARGET
         assert!(!can_continue_compute_legacy_barriers(&[mk(1, 0, 1, 0, 0)])); // aliasing
         assert!(!can_continue_compute_legacy_barriers(&[mk(0, 0, 1, 0x8, 0x80)])); // PIXEL_SR
+    }
+
+    #[test]
+    fn b12_rootsize_uav_binds_bypass_pending_srv_size() {
+        crate::rootsize::hooked();
+        let addr = 0x0000_0040_0030_0000;
+        crate::rootsize::learned(false, addr, 0x800);
+        crate::rootsize::learned(true, addr, 0x900);
+        assert_eq!(super::state::uav_root_size(false, 0, addr), 0);
+        assert_eq!(super::state::uav_root_size(true, 0, addr), 0);
+        // Pending SRV sizes remain intact for the actual SRV binds.
+        assert_eq!(crate::rootsize::bound(false, false, 0, addr), Some(0x800));
+        assert_eq!(crate::rootsize::bound(true, false, 0, addr), Some(0x900));
     }
 }

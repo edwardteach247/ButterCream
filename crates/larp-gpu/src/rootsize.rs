@@ -179,7 +179,23 @@ fn size_of_view(address: u64) -> Option<u64> {
 /// no bind took it yet (it is used up now); never for an unordered access
 /// view. Nothing without the hooks.
 #[inline]
+pub(crate) fn entry_matches(
+    at: u64,
+    size: u64,
+    stored_frame: u64,
+    address: u64,
+    current_frame: u64,
+) -> bool {
+    at == address && size > 0 && current_frame.saturating_sub(stored_frame) <= 1
+}
+
+#[inline]
 pub(crate) fn bound(compute: bool, uav: bool, slot: u32, address: u64) -> Option<u64> {
+    #[cfg(not(feature = "diagnostics"))]
+    if uav || address == 0 {
+        let _ = slot;
+        return None;
+    }
     if !HOOKED.load(Relaxed) {
         return None;
     }
@@ -189,7 +205,7 @@ pub(crate) fn bound(compute: bool, uav: bool, slot: u32, address: u64) -> Option
         SET.with(|set| {
             let entry = &set[usize::from(compute)];
             let (at, size, frame) = entry.get();
-            if at == address && size > 0 && crate::frame::current().saturating_sub(frame) <= 1 {
+            if entry_matches(at, size, frame, address, crate::frame::current()) {
                 entry.set((0, 0, 0));
                 Some(size)
             } else {
@@ -323,5 +339,49 @@ pub(crate) fn report(frames: f64) {
             tally.past
         ),
         None => tracing::debug!("  root view sizes past the end of our copy of the buffer: none"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bound, entry_matches, hooked, learned};
+
+    #[test]
+    fn b12_rootsize_entry_matches_frame_window_and_nonzero_size() {
+        assert!(entry_matches(0x1000, 0x400, 10, 0x1000, 10));
+        assert!(entry_matches(0x1000, 0x400, 10, 0x1000, 11));
+        assert!(!entry_matches(0x1000, 0x400, 10, 0x1000, 12));
+        assert!(!entry_matches(0x1000, 0, 10, 0x1000, 10));
+        assert!(!entry_matches(0x1000, 0x400, 10, 0x2000, 10));
+        // Saturating sub preserves current-frame wrapping safety (`9 - 10 == 0 <= 1`).
+        assert!(entry_matches(0x1000, 0x400, 10, 0x1000, 9));
+    }
+
+    #[test]
+    fn b12_rootsize_bound_fast_path_preserves_pending_and_consumes_once() {
+        hooked();
+        let gfx_addr = 0x0000_0040_0010_0000;
+        let cmp_addr = 0x0000_0040_0020_0000;
+        learned(false, gfx_addr, 0x1800);
+        learned(true, cmp_addr, 0x2400);
+
+        // UAV and null-address fast paths return None without consuming pending TLS entries.
+        assert_eq!(bound(false, true, 0, gfx_addr), None);
+        assert_eq!(bound(true, true, 0, cmp_addr), None);
+        assert_eq!(bound(false, false, 0, 0), None);
+        assert_eq!(bound(true, false, 0, 0), None);
+
+        // Mismatched address returns None without consuming the pending entry.
+        assert_eq!(bound(false, false, 0, 0x9999), None);
+
+        // Exact match consumes once and keeps graphics/compute TLS slots disjoint.
+        assert_eq!(bound(false, false, 0, gfx_addr), Some(0x1800));
+        assert_eq!(bound(false, false, 0, gfx_addr), None);
+        assert_eq!(bound(true, false, 0, cmp_addr), Some(0x2400));
+        assert_eq!(bound(true, false, 0, cmp_addr), None);
+
+        // Zero-address `learned` is ignored.
+        learned(false, 0, 0x100);
+        assert_eq!(bound(false, false, 0, 0), None);
     }
 }
