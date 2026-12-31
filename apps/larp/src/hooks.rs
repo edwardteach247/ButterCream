@@ -7,6 +7,38 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use larp_loader::larp_titledb::rvadb::{self, resolve_rva};
 
+fn active_title_registry() -> &'static larp_title_api::TitleRegistry {
+    static REGISTRY: std::sync::OnceLock<larp_title_api::TitleRegistry> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(larp_title_gtavi::default_registry)
+}
+
+/// Returns the non-fallback [`larp_title_api::TitleProfile`] cartridge owning
+/// `blake3_hex`, or `None` so unknown Scarlett binaries under
+/// `DefaultScarlettProfile` install zero title-specific detours.
+fn matched_title_profile(blake3_hex: &str) -> Option<&'static dyn larp_title_api::TitleProfile> {
+    active_title_registry()
+        .profiles()
+        .iter()
+        .map(|p| p.as_ref())
+        .find(|p| !p.is_fallback() && p.matches_digest(blake3_hex))
+}
+
+/// Returns the GTA VI `1.0.2.1` cartridge handle when `blake3_hex` matches
+/// `GtaViProfile` through the active [`larp_title_api::TitleRegistry`].
+fn gtavi_hook_profile(blake3_hex: &str) -> Option<larp_title_gtavi::GtaViProfile> {
+    matched_title_profile(blake3_hex)
+        .filter(|p| p.id() == larp_title_gtavi::GtaViProfile::PROFILE_ID)
+        .map(|_| larp_title_gtavi::GtaViProfile::new())
+}
+
+/// Resolves legacy `larp_game::hooks::Hooks` strictly through the active
+/// `GtaViProfile` cartridge seam (`None` for any non-GTA-VI Scarlett title).
+#[inline]
+fn gtavi_game_hooks(blake3_hex: &str) -> Option<&'static larp_game::hooks::Hooks> {
+    gtavi_hook_profile(blake3_hex).and_then(|profile| profile.game_hooks_by_digest(blake3_hex))
+}
+
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SYSDEP_WAKE: AtomicUsize = AtomicUsize::new(0);
@@ -206,7 +238,7 @@ fn pack_sysdep_wait_cfg(is_hybrid: bool, in_run_phases: bool, iters: u32) -> u32
 /// Adapted from `02-larpcity 2094185ad` (`PengVIn` `job_workers.rs`, GPL-3.0-or-later).
 /// Default-ON on retail `1.0.2.1` (zero new env flags).
 pub fn install_job_wake(blake3_hex: &str, base: usize) {
-    if larp_game::hooks::hooks(blake3_hex).is_none() {
+    if gtavi_game_hooks(blake3_hex).is_none() {
         return;
     }
     let addr = resolve_rva(base, rvadb::apps::SYSDEP_JOB_WAKE_RVA);
@@ -236,7 +268,7 @@ pub fn install_job_wake(blake3_hex: &str, base: usize) {
 /// recheck on retail build 1.0.2.1 (baked ON; `LARP_JOB_FUTEX` retired in NS3-4.4).
 /// Must be called AFTER `joinwake::install` (which verifies `0x4da4240` bytes first).
 pub fn install_sysdep_futex(blake3_hex: &str, base: usize) {
-    if larp_game::hooks::hooks(blake3_hex).is_none() {
+    if gtavi_game_hooks(blake3_hex).is_none() {
         return;
     }
     SYSDEP_LINKED_RECHECK.store(crate::thread_policy::linked_recheck_enabled(), Ordering::Relaxed);
@@ -301,7 +333,7 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
     if !larp_hle::opt_fence_wait() {
         return;
     }
-    let Some(hook) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.fence_wait) else {
+    let Some(hook) = gtavi_game_hooks(blake3_hex).and_then(|h| h.fence_wait) else {
         tracing::debug!("hook: fence wait is unavailable for this build");
         return;
     };
@@ -433,7 +465,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
 /// copied into the list's scratch memory there, as any view off 256 bytes
 /// is. Call before the title runs.
 pub fn constant_uploads(blake3_hex: &str, base: usize) {
-    let Some(hooks) = larp_game::hooks::hooks(blake3_hex).filter(|h| !h.constant_alignments.is_empty()) else {
+    let Some(hooks) = gtavi_game_hooks(blake3_hex).filter(|h| !h.constant_alignments.is_empty()) else {
         tracing::warn!("hook: none for this build (constant buffer uploads): tables' constant views are copied");
         return;
     };
@@ -491,7 +523,7 @@ unsafe extern "C" fn audio_output_mode(regs: *mut larp_loader::callhook::Regs) {
 /// breaks when an effect command buffer is full. Call before the title
 /// runs.
 pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
-    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_mix_unlock.as_ref()) else {
+    let Some(p) = gtavi_game_hooks(blake3_hex).and_then(|h| h.audio_mix_unlock.as_ref()) else {
         tracing::warn!(
             "hook: none for this build (audio mix lock): without a playback device the title's audio stalls and it breaks"
         );
@@ -559,8 +591,6 @@ pub(crate) fn ui_pool_bytes_with_interface_plane(w: u32, h: u32) -> u32 {
     ui_pool_bytes_for_layout((3840, 2160), (w, h))
 }
 
-const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-
 /// The settings collection's copy (`0x1D70750`), which every settings store
 /// goes through (the init's apply, the runtime updates, the backups): its
 /// last store of the video block and the `vzeroupper` after it (11 bytes).
@@ -568,13 +598,13 @@ const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f
 /// at `+0x638` (settings `+0x1E8`, byte), the legacy UI size at
 /// `+0x63C/+0x640` (`+0x1EC/+0x1F0`) and the output size at `+0x654/+0x658`
 /// (`+0x204/+0x208`).
-const SETTINGS_COPY: u32 = 0x01d7_0b98;
-const STOCK_SETTINGS_COPY: &str = "9d8829e6720f7624fd7004b8905ccfd6e1d9c6610ec186100f8350e091344038";
-const SETTINGS_COPY_LEN: usize = 11;
+const SETTINGS_COPY: u32 = larp_title_gtavi::hooks::SETTINGS_CAVE_SPEC.copy_rva;
+const STOCK_SETTINGS_COPY: &str = larp_title_gtavi::hooks::SETTINGS_CAVE_SPEC.stock_copy_blake3;
+const SETTINGS_COPY_LEN: usize = larp_title_gtavi::hooks::SETTINGS_CAVE_SPEC.copy_len;
 /// Padding (`int3`, 60 bytes from `0x55FF284`) between two functions, inside
 /// the mapped code.
-const SETTINGS_CAVE: u32 = 0x055f_f285;
-const SETTINGS_CAVE_LEN: usize = 59;
+const SETTINGS_CAVE: u32 = larp_title_gtavi::hooks::SETTINGS_CAVE_SPEC.cave_rva;
+const SETTINGS_CAVE_LEN: usize = larp_title_gtavi::hooks::SETTINGS_CAVE_SPEC.cave_len;
 /// Tracks whether `SETTINGS_COPY` (`+0x1d70b98`) has already been redirected
 /// into `SETTINGS_CAVE` (`+0x55ff285`) so `ultrawide_output`, `ui_pool_for_resolution`,
 /// and `ensure_two_plane_ui_for_default_4k` never double-patch the site.
@@ -615,10 +645,12 @@ fn peek_u64(addr: usize) -> Option<u64> {
 /// raising `g_frame_reset_request` (prevents the `+0x577d480` / `+0x2a615de` NULL deref
 /// when changing `upscaler`, `upscaler_mode`, or `resolution` live).
 fn reset_listeners_ready() -> bool {
-    const SETTINGS_LISTENER_SINGLETON: usize = 0x07b9_7610;
-    const RADAR_TXD_SINGLETON: usize = 0x0861_5fe8;
-    const RESET_LISTENER_35_SINGLETON: usize = 0x07bc_7e78;
-    const BOOT_INIT_DAG: usize = 0x0984_4898;
+    const SETTINGS_LISTENER_SINGLETON: usize =
+        larp_title_gtavi::hooks::RESET_LISTENER_GLOBALS.settings_listener;
+    const RADAR_TXD_SINGLETON: usize = larp_title_gtavi::hooks::RESET_LISTENER_GLOBALS.radar_txd;
+    const RESET_LISTENER_35_SINGLETON: usize =
+        larp_title_gtavi::hooks::RESET_LISTENER_GLOBALS.reset_listener_35;
+    const BOOT_INIT_DAG: usize = larp_title_gtavi::hooks::RESET_LISTENER_GLOBALS.boot_init_dag;
     if LISTENERS_READY_DONE.load(Ordering::Acquire) {
         return true;
     }
@@ -662,7 +694,10 @@ fn recreate_ui_compare_stub(request: usize, title_flag: usize) -> Vec<u8> {
 
 /// Installs the shared `HudRecreateUiCompare` (`0x0248_D829`) stub at most once.
 pub(crate) fn install_recreate_ui_compare_stub(blake3_hex: &str, base: usize) -> anyhow::Result<bool> {
-    anyhow::ensure!(blake3_hex == RETAIL_BUILD, "unsupported build for live UI recreate stub");
+    anyhow::ensure!(
+        gtavi_hook_profile(blake3_hex).is_some(),
+        "unsupported build for live UI recreate stub"
+    );
     if RECREATE_UI_INSTALLED.load(Ordering::Acquire) {
         return Ok(true);
     }
@@ -712,7 +747,7 @@ fn install_two_plane_ui_cave(
     legacy: (u32, u32),
     image_size: Option<usize>,
 ) -> bool {
-    if blake3_hex != RETAIL_BUILD {
+    if gtavi_hook_profile(blake3_hex).is_none() {
         return false;
     }
     if SETTINGS_COPY_INSTALLED.load(Ordering::Acquire) {
@@ -932,17 +967,23 @@ fn applied_live_output(w: u32, h: u32) {
 pub fn install_live_output(blake3_hex: &str, base: usize, series_s: bool, image_size: usize) {
     LIVE_OUTPUT_BASE.store(base, Ordering::Release);
     LIVE_OUTPUT_SERIES_S.store(series_s, Ordering::Release);
-    if blake3_hex != RETAIL_BUILD {
+    if gtavi_hook_profile(blake3_hex).is_none() {
         return;
     }
     larp_hle::dlss::set_reset_listeners_ready(reset_listeners_ready);
-    const UI_POOL_END: usize = 0x0247_AD4A + 5;
-    const UI_POOL_CHECK_END: usize = 0x0247_AF2B + 2;
+    const UI_POOL_END: usize =
+        larp_title_gtavi::hooks::UI_POOL_SITES.series_x_rva + larp_title_gtavi::hooks::UI_POOL_SITES.series_x_len;
+    const UI_POOL_CHECK_END: usize =
+        larp_title_gtavi::hooks::UI_POOL_SITES.slack_check_rva + larp_title_gtavi::hooks::UI_POOL_SITES.slack_check_len;
     if UI_POOL_END > image_size || UI_POOL_CHECK_END > image_size {
         tracing::warn!("resolution: live UI pool patch bounds exceed mapped image size {image_size:#x}");
         return;
     }
-    let stock_bytes = if series_s { UI_POOL_FLOOR_SERIES_S_LOW } else { 0x0400_0000 };
+    let stock_bytes = if series_s {
+        UI_POOL_FLOOR_SERIES_S_LOW
+    } else {
+        larp_title_gtavi::hooks::UI_POOL_SITES.series_x_stock_bytes
+    };
     if let Err(e) = install_live_ui_pool_stub(base, series_s, stock_bytes) {
         tracing::warn!("resolution: live UI pool stub not installed ({e}); resolution stays restart-only");
         return;
@@ -958,7 +999,10 @@ pub fn install_live_output(blake3_hex: &str, base: usize, series_s: bool, image_
 /// Darner's native output profile (GPL-3.0-or-later). Verify the mode, scale
 /// and pool together before changing the mapped image or starting title threads.
 pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<()> {
-    anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide output");
+    anyhow::ensure!(
+        gtavi_hook_profile(hash).is_some(),
+        "unsupported build for native ultrawide output"
+    );
     let mode = resolve_rva(base, rvadb::apps::ULTRAWIDE_SDR_MODE_RVA);
     let scale = resolve_rva(base, rvadb::apps::ULTRAWIDE_TEMPORAL_SCALE_RVA);
     let (pool, stock_pool) = if series_s {
@@ -1009,7 +1053,7 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
 /// Minimum UI pool size (`82 MiB`, stock Series S allocation) enforced when
 /// Series S or Low presets run on 4K output (`Panzanella/linux-native` `39ad84b`
 /// `UI_POOL` offset/budget reference; avoids allocator OOM on Series S target layout).
-const UI_POOL_FLOOR_SERIES_S_LOW: u32 = 0x0520_0000;
+const UI_POOL_FLOOR_SERIES_S_LOW: u32 = larp_title_gtavi::hooks::UI_POOL_SITES.series_s_floor_bytes;
 
 /// Retail `1.0.2.1` cutscene letterbox blend factor (`0.0..=1.0`, `09-darner 3f015d91`).
 #[allow(dead_code)]
@@ -1181,15 +1225,17 @@ fn two_plane_ui_pool_needed((w, h): (u32, u32)) -> bool {
 /// `128 MiB` and activate RAGE's 2-plane UI switch (`[rsi+0x638] = 1`) whenever FG,
 /// HDR10, Frame Warp, or `LARP_SM86_HUD` is enabled (`NS3-0.9` / `FN2-DSP.2`).
 pub(crate) fn ensure_two_plane_ui_for_default_4k(blake3_hex: &str, base: usize, image_size: usize) -> bool {
-    if blake3_hex != RETAIL_BUILD
+    if gtavi_hook_profile(blake3_hex).is_none()
         || SETTINGS_COPY_INSTALLED.load(Ordering::Acquire)
         || larp_hle::console::current() != larp_hle::console::Console::SeriesX
         || !two_plane_ui_pool_needed((3840, 2160))
     {
         return false;
     }
-    const UI_POOL_X_END: usize = 0x0247_AD4A + 5;
-    const UI_POOL_CHECK_END: usize = 0x0247_AF2B + 2;
+    const UI_POOL_X_END: usize =
+        larp_title_gtavi::hooks::UI_POOL_SITES.series_x_rva + larp_title_gtavi::hooks::UI_POOL_SITES.series_x_len;
+    const UI_POOL_CHECK_END: usize =
+        larp_title_gtavi::hooks::UI_POOL_SITES.slack_check_rva + larp_title_gtavi::hooks::UI_POOL_SITES.slack_check_len;
     if UI_POOL_X_END > image_size
         || UI_POOL_CHECK_END > image_size
         || (SETTINGS_CAVE as usize).saturating_add(SETTINGS_CAVE_LEN) > image_size
@@ -1219,10 +1265,10 @@ fn ui_pool_for_resolution_with_size(
     (w, h): (u32, u32),
     image_size: Option<usize>,
 ) {
-    const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
-    const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
-    const UI_POOL_CHECK: usize = 0x0247_AF2B; // jbe +1 over int3 (slack <= 2 MiB)
-    if blake3_hex != RETAIL_BUILD {
+    const UI_POOL_X: usize = larp_title_gtavi::hooks::UI_POOL_SITES.series_x_rva; // mov ecx, 0x04000000 (64 MiB)
+    const UI_POOL_S: usize = larp_title_gtavi::hooks::UI_POOL_SITES.series_s_rva; // mov eax, 0x05200000 (82 MiB)
+    const UI_POOL_CHECK: usize = larp_title_gtavi::hooks::UI_POOL_SITES.slack_check_rva; // jbe +1 over int3 (slack <= 2 MiB)
+    if gtavi_hook_profile(blake3_hex).is_none() {
         return;
     }
     let low_preset = larp_hle::settings::low_preset();
@@ -1630,7 +1676,7 @@ extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
 /// four instructions that address it are aimed there; without that the
 /// pool keeps the console's size. Call before the title runs.
 pub fn capacities(blake3_hex: &str, base: usize) -> Result<(), String> {
-    let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
+    let Some(c) = gtavi_game_hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
         tracing::warn!("hook: none for this build (capacities): the write-combined heap and the alias pool are the console's");
         return Ok(());
     };
@@ -1985,7 +2031,7 @@ pub fn note_mouse_camera_turn_u32(frame: u32, turns: bool) {
 ///   `1.0.2.1` that bypasses easing only while `MOUSE_TURNING` is set (15-frame
 ///   mouse window), keeping controller stick easing intact (`46-ravana 8cfd4755`).
 pub fn turn_limit(blake3_hex: &str, base: usize) {
-    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+    let Some(l) = gtavi_game_hooks(blake3_hex).and_then(|h| h.turn_limit) else {
         tracing::warn!("hook: none for this build (camera frame): the motion vectors of fast turns stay short");
         return;
     };
@@ -2101,7 +2147,7 @@ unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize
 /// own lock and makes its free-node check reject the -1 link (issue #395 / PR #466).
 pub fn range_allocator(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "#395's hang and its -1 crash are not fixed";
-    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.range_allocator.as_ref()) else {
+    let Some(r) = gtavi_game_hooks(blake3_hex).and_then(|h| h.range_allocator.as_ref()) else {
         tracing::warn!("hook: none for this build (range allocator): {WITHOUT}");
         return;
     };
@@ -2149,10 +2195,11 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod range_allocator_tests {
-    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-
     fn range_allocator() -> larp_game::hooks::RangeAllocator {
-        larp_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.range_allocator).expect("the build's entry")
+        larp_title_gtavi::GtaViProfile::new()
+            .game_hooks_by_digest(larp_title_gtavi::hooks::RETAIL_1_0_2_1_BLAKE3)
+            .and_then(|h| h.range_allocator)
+            .expect("the build's entry")
     }
 
     #[test]
@@ -2339,7 +2386,7 @@ extern "system" fn vertex_copy_filled_2(owner: u64, b: u64, c: u64, d: u64) -> u
 /// physical chunks final for the host copies (`larp_gpu::streamed`).
 /// Call before the title runs.
 pub fn streamed_final(blake3_hex: &str, base: usize) {
-    let Some(chunks) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.streamed) else {
+    let Some(chunks) = gtavi_game_hooks(blake3_hex).and_then(|h| h.streamed) else {
         tracing::warn!("hook: none for this build (streamed chunks): no streamed chunk is final");
         return;
     };
@@ -2613,7 +2660,7 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
 /// `budget`: the pool budget the launch asked for in the title's place, in
 /// bytes (`larp_gpu::pager`, `lower_budget`).
 pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Result<(), String> {
-    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_pager) else {
+    let Some(p) = gtavi_game_hooks(blake3_hex).and_then(|h| h.stream_pager) else {
         return Err("no table of the streaming pager's entry points for this build (stream pager): the layer serves \
                     streamed memory only through its allocator in the pager's place"
             .into());
@@ -2712,7 +2759,7 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
-    let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
+    let Some(phases) = gtavi_game_hooks(blake3_hex).and_then(|h| h.render_phases) else {
         tracing::warn!("hook: none for this build (render phases): {WITHOUT}");
         return;
     };
@@ -2761,7 +2808,7 @@ extern "system" fn phases_created() -> u64 {
 /// are made. Call before the title runs.
 pub fn render_phases_create(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "a first run's world starts while its pipelines are still being made";
-    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases_create) else {
+    let Some(f) = gtavi_game_hooks(blake3_hex).and_then(|h| h.render_phases_create) else {
         tracing::warn!("hook: none for this build (frame_render_phases_create): {WITHOUT}");
         return;
     };
@@ -2846,7 +2893,7 @@ pub fn wave17_title_hooks(blake3_hex: &str, base: usize) {
 /// (the third place, the frame heaps' flip, is a heap event's hook). Call
 /// before the title runs.
 pub fn reflex(blake3_hex: &str, base: usize) {
-    let hooks = larp_game::hooks::hooks(blake3_hex);
+    let hooks = gtavi_game_hooks(blake3_hex);
     const NO_TICK: &str = "Reflex's markers have no simulation and its sleep is not called";
     const NO_POST: &str = "no present carries its tick's frame number, and a change of upscaler waits for the next start";
     let places = [
@@ -2878,20 +2925,17 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 
 // `LARP_FRAME_AHEAD` (`larp_gpu::queue::ahead`, exported via `larp_hle::ahead`):
 // render thread's frame-end wait, using ButterCream's YMM-safe `callhook` / `call_site`.
-const AHEAD_LOOP: usize = 0x0247_4799;
-const AHEAD_LOOP_BYTES: [u8; 22] = [
-    0x89, 0xf8, 0x83, 0xe0, 0x01, 0x48, 0x8b, 0x0c, 0xc3, 0x48, 0x83, 0xf9, 0xff, 0x74, 0x07, 0xb2, 0x01, 0xe8, 0xa1,
-    0xc2, 0xb3, 0x02,
-];
-const AHEAD_WAIT_CALL: usize = 0x0247_47aa;
-const AHEAD_WAIT_CALL_BYTES: [u8; 5] = [0xe8, 0xa1, 0xc2, 0xb3, 0x02];
-const AHEAD_WAIT: usize = 0x04fb_0a50;
-const AHEAD_WAIT_PROLOGUE: [u8; 6] = [0x48, 0x89, 0xc8, 0x41, 0x89, 0xd0];
-const AHEAD_ARM_FROM: usize = 0x0248_48bd;
-const AHEAD_ARM_BYTES: [u8; 14] = [0x48, 0x8B, 0x0E, 0xE8, 0x7B, 0xFE, 0xFE, 0xFF, 0x41, 0xBF, 0x01, 0x00, 0x00, 0x00];
-const AHEAD_FRAME_WAIT: usize = 0x0247_4740;
-const AHEAD_POLL: usize = 0x04da_d000;
-const AHEAD_POLL_PROLOGUE: [u8; 6] = [0x48, 0x89, 0xc8, 0x48, 0x89, 0xca];
+const AHEAD_LOOP: usize = larp_title_gtavi::hooks::FRAME_AHEAD_SITES.loop_rva;
+const AHEAD_LOOP_BYTES: [u8; 22] = larp_title_gtavi::hooks::FRAME_AHEAD_SITES.loop_bytes;
+const AHEAD_WAIT_CALL: usize = larp_title_gtavi::hooks::FRAME_AHEAD_SITES.wait_call_rva;
+const AHEAD_WAIT_CALL_BYTES: [u8; 5] = larp_title_gtavi::hooks::FRAME_AHEAD_SITES.wait_call_bytes;
+const AHEAD_WAIT: usize = larp_title_gtavi::hooks::FRAME_AHEAD_SITES.wait_rva;
+const AHEAD_WAIT_PROLOGUE: [u8; 6] = larp_title_gtavi::hooks::FRAME_AHEAD_SITES.wait_prologue;
+const AHEAD_ARM_FROM: usize = larp_title_gtavi::hooks::FRAME_AHEAD_SITES.arm_from_rva;
+const AHEAD_ARM_BYTES: [u8; 14] = larp_title_gtavi::hooks::FRAME_AHEAD_SITES.arm_bytes;
+const AHEAD_FRAME_WAIT: usize = larp_title_gtavi::hooks::FRAME_AHEAD_SITES.frame_wait_rva;
+const AHEAD_POLL: usize = larp_title_gtavi::hooks::FRAME_AHEAD_SITES.poll_rva;
+const AHEAD_POLL_PROLOGUE: [u8; 6] = larp_title_gtavi::hooks::FRAME_AHEAD_SITES.poll_prologue;
 
 static AHEAD_BASE: AtomicUsize = AtomicUsize::new(0);
 
@@ -2944,7 +2988,7 @@ fn frame_ahead(blake3_hex: &str, base: usize) {
     if !larp_hle::ahead::on() {
         return;
     }
-    if larp_game::hooks::hooks(blake3_hex).is_none() {
+    if gtavi_game_hooks(blake3_hex).is_none() {
         tracing::warn!("frame ahead (LARP_FRAME_AHEAD): unknown build; not hooked");
         larp_hle::ahead::frame_end_hooked(false);
         return;
@@ -3120,13 +3164,13 @@ extern "system" fn global_table_bound_compute(context: u64, block: u64) -> u64 {
 /// from it meanwhile. Call before the title runs.
 pub fn global_tables(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "threads that record may rewrite a shared table of views while another reads it";
-    let Some(tables) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.global_tables) else {
+    let Some(tables) = gtavi_game_hooks(blake3_hex).and_then(|h| h.global_tables) else {
         tracing::warn!("hook: none for this build (global tables): {WITHOUT}");
         return;
     };
     GLOBAL_TABLE_WRITTEN[0].store(base + tables.written, Ordering::Relaxed);
     GLOBAL_TABLE_WRITTEN[1].store(tables.blocks, Ordering::Relaxed);
-    if let Some(f) = larp_game::hooks::hooks(blake3_hex)
+    if let Some(f) = gtavi_game_hooks(blake3_hex)
         .and_then(|h| h.heap_events)
         .map(|e| e.frame_heaps)
     {
@@ -3658,7 +3702,7 @@ pub fn install_grc_flush_relays(blake3_hex: &str, base: usize, image_size: usize
     use larp_loader::larp_titledb::rvadb::resolve_rva;
     use larp_loader::larp_titledb::{SymbolId, TitleDb};
     let db = TitleDb::retail_1_0_2_1();
-    if !db.build().matches_hex(blake3_hex) {
+    if gtavi_hook_profile(blake3_hex).is_none() {
         return 0;
     }
     if mode == FlushRelayMode::Native
@@ -3765,7 +3809,7 @@ pub fn install_grc_flush_relays(blake3_hex: &str, base: usize, image_size: usize
 /// other way to a table's contents. Call before the title runs.
 pub fn descriptor_tables(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "every draw or dispatch that reads a transient descriptor table is dropped";
-    let Some(tables) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.descriptor_tables) else {
+    let Some(tables) = gtavi_game_hooks(blake3_hex).and_then(|h| h.descriptor_tables) else {
         tracing::error!("hook: none for this build (descriptor table fills): {WITHOUT}");
         return;
     };
@@ -4069,7 +4113,7 @@ extern "system" fn buffer_parts_released(parts: *const u8) -> u64 {
 /// say makes buffers there final for the host copies
 /// (`larp_gpu::wcheap`). Call before the title runs.
 pub fn wcheap_final(blake3_hex: &str, base: usize) {
-    let Some(writes) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.wcheap) else {
+    let Some(writes) = gtavi_game_hooks(blake3_hex).and_then(|h| h.wcheap) else {
         tracing::warn!("hook: none for this build (write-combined heap): nothing in the write-combined heap is final");
         return;
     };
@@ -4286,7 +4330,7 @@ fn camera_pose_fallback() -> Option<larp_hle::overlay::perf::CameraPose> {
 /// Gives frame generation the title's camera, if this build's viewport
 /// records are known; false if not. Call before the title runs.
 pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
-    let Some(viewports) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.viewports) else {
+    let Some(viewports) = gtavi_game_hooks(blake3_hex).and_then(|h| h.viewports) else {
         return false;
     };
     let Some(tls_index) = larp_loader::title_tls_index() else {
@@ -4642,7 +4686,7 @@ extern "system" fn bvh_freed(memory: u64) -> u64 {
 /// is the layer's buffers exactly when the layer builds the title's structures. Until the
 /// imports are hooked the detours run the functions as they were. Call before the title runs.
 pub fn bvh_memory(blake3_hex: &str, base: usize) -> bool {
-    let hooks = larp_game::hooks::hooks(blake3_hex);
+    let hooks = gtavi_game_hooks(blake3_hex);
     let (Some(alloc), Some(free), Some(arena)) =
         (hooks.and_then(|h| h.bvh_alloc), hooks.and_then(|h| h.bvh_free), hooks.and_then(|h| h.bvh_arena))
     else {
@@ -4702,7 +4746,7 @@ extern "system" fn view_pool_freed(slot: u64) -> u64 {
 /// no device call does. Call before the title runs.
 pub fn view_pool_free(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "a freed view slot is found by the sweep of the buffer views picked by index";
-    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.view_pool_free) else {
+    let Some(f) = gtavi_game_hooks(blake3_hex).and_then(|h| h.view_pool_free) else {
         tracing::warn!("hook: none for this build (desc_view_pool_free): {WITHOUT}");
         return;
     };
@@ -4772,7 +4816,7 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
 /// detail of the menu then takes effect. Call before the title runs.
 pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "the texture detail option does nothing";
-    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_band) else {
+    let Some(f) = gtavi_game_hooks(blake3_hex).and_then(|h| h.stream_band) else {
         tracing::warn!("hook: none for this build (tex_stream_band_from_thresholds): {WITHOUT}");
         return;
     };
@@ -4860,7 +4904,7 @@ pub fn motion_demote_choice(blake3_hex: &str, base: usize, vram_bytes: Option<u6
         );
         return;
     }
-    let Some(h) = larp_game::hooks::hooks(blake3_hex) else {
+    let Some(h) = gtavi_game_hooks(blake3_hex) else {
         tracing::warn!("hook: none for this build (tex_stream_band_motion_demote_q): {WITHOUT}");
         return;
     };
@@ -5070,8 +5114,8 @@ extern "system" fn rain_height_range_read() -> usize {
 /// five ranges of four floats at +0x60..+0xB0, each `[1, 1, 1, 1]` as shipped.
 /// Reflections divide by `end - start = 0`, producing NaNs at Ultra (`13-larp-rt`
 /// `bb6e5732`, credit `sov87/larp-rt-ultra`). Patch each range to `[1, 2, 1, 1]`.
-const ULTRA_RANGES: usize = 0x06b4_dac0;
-const ULTRA_RANGE_FLOATS: usize = 5 * 4;
+const ULTRA_RANGES: usize = larp_title_gtavi::hooks::ULTRA_REFL_RANGES.rva;
+const ULTRA_RANGE_FLOATS: usize = larp_title_gtavi::hooks::ULTRA_REFL_RANGES.float_count;
 
 fn ultra_range_bytes() -> ([u8; ULTRA_RANGE_FLOATS * 4], [u8; ULTRA_RANGE_FLOATS * 4]) {
     let (mut old, mut new) = ([0u8; ULTRA_RANGE_FLOATS * 4], [0u8; ULTRA_RANGE_FLOATS * 4]);
@@ -5084,7 +5128,7 @@ fn ultra_range_bytes() -> ([u8; ULTRA_RANGE_FLOATS * 4], [u8; ULTRA_RANGE_FLOATS
 }
 
 pub fn ultra_reflection_ranges(blake3_hex: &str, base: usize) {
-    if blake3_hex != RETAIL_BUILD {
+    if gtavi_hook_profile(blake3_hex).is_none() {
         tracing::debug!("hook: none for this build (GI Ultra reflection ranges)");
         return;
     }
@@ -5119,7 +5163,10 @@ mod ultra_range_tests {
         for range in new.chunks_exact(4) {
             assert_eq!(range, &[1.0f32, 2.0, 1.0, 1.0][..]);
         }
-        assert_eq!(super::ULTRA_RANGES, 0x06b4_d760 + 3 * 0x100 + 0x60);
+        assert_eq!(
+            super::ULTRA_RANGES,
+            larp_loader::larp_titledb::w22_b2::REFL_ULTRA_ROW_RVA + 0x60
+        );
     }
 }
 
@@ -5286,7 +5333,7 @@ extern "system" fn reflection_setup(reset: *const c_void) {
 /// both tile lists pointing at the same buffer (`W16A-3`, `01-vodka` `f00685b`).
 pub fn reflection_tiles(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "reflections can break into squares after global illumination leaves ultra";
-    if blake3_hex != RETAIL_BUILD {
+    if gtavi_hook_profile(blake3_hex).is_none() {
         tracing::debug!("hook: none for this build (the reflections' tile lists): {WITHOUT}");
         return;
     }
@@ -5440,7 +5487,7 @@ extern "system" fn global_cbuf_upload_guarded(ctx: u64, table: u64, buf: u64) ->
 }
 
 pub fn global_cbuf_upload(blake3_hex: &str, base: usize) {
-    if blake3_hex != RETAIL_BUILD {
+    if gtavi_hook_profile(blake3_hex).is_none() {
         return;
     }
     GLOBAL_CBUF_RING1[0].store(base + GLOBAL_CBUF_RING1_BASE_RVA, Ordering::Relaxed);
@@ -5514,7 +5561,7 @@ extern "system" fn interior_aabb_guarded(obj: usize) -> usize {
 }
 
 pub fn interior_pool_aabb(blake3_hex: &str, base: usize, image_size: usize) {
-    if blake3_hex != RETAIL_BUILD {
+    if gtavi_hook_profile(blake3_hex).is_none() {
         return;
     }
     if INTERIOR_CTX_RVA + INTERIOR_CTX_BYTES.len() > image_size
@@ -5556,7 +5603,7 @@ pub fn interior_pool_aabb(blake3_hex: &str, base: usize, image_size: usize) {
 }
 
 pub fn fw_pool_guard(blake3_hex: &str, base: usize, image_size: usize) {
-    if blake3_hex != RETAIL_BUILD {
+    if gtavi_hook_profile(blake3_hex).is_none() {
         return;
     }
     use larp_loader::fwpool::{FWPOOL_PROLOGUE, FWPOOL_RVA, InstallResult, NO_FWPOOL_GUARD_ENV};
@@ -5601,18 +5648,15 @@ fn env_on_unless_zero(name: &str) -> bool {
 /// `bfed0eb95`, issue #2989): catches `+0x8F67E7` when pool `+0x99AAD38` reads `0x1FFFE`
 /// and waits for a context to return before resuming at `+0x8F6607`.
 pub fn frame_batch_take(blake3_hex: &str, base: usize) {
-    const POOL_RVA: usize = 0x099A_AD38;
-    const FREE_HEAD: usize = 0x20;
-    const FREE_INDEX: u64 = 0x1_FFFF;
-    const FREE_NONE: u64 = 0x1_FFFE;
-    const RETEST_RVA: usize = 0x008F_6607;
-    const BREAKS_RVA: usize = 0x008F_67E7;
-    const EMPTY_RSI: u64 = 0xFFFF_FFFF_0000_0000;
-    const RETEST_OLD: [u8; 22] = [
-        0x48, 0x8B, 0x0D, 0x2A, 0x47, 0x0B, 0x09, 0x48, 0x8B, 0x41, 0x20, 0x3D, 0xFE, 0xFF, 0x01,
-        0x00, 0x0F, 0x84, 0xCA, 0x01, 0x00, 0x00,
-    ];
-    if blake3_hex != RETAIL_BUILD {
+    const POOL_RVA: usize = larp_title_gtavi::hooks::FRAME_BATCH_TAKE.pool_rva;
+    const FREE_HEAD: usize = larp_title_gtavi::hooks::FRAME_BATCH_TAKE.free_head;
+    const FREE_INDEX: u64 = larp_title_gtavi::hooks::FRAME_BATCH_TAKE.free_index;
+    const FREE_NONE: u64 = larp_title_gtavi::hooks::FRAME_BATCH_TAKE.free_none;
+    const RETEST_RVA: usize = larp_title_gtavi::hooks::FRAME_BATCH_TAKE.retest_rva;
+    const BREAKS_RVA: usize = larp_title_gtavi::hooks::FRAME_BATCH_TAKE.breaks_rva;
+    const EMPTY_RSI: u64 = larp_title_gtavi::hooks::FRAME_BATCH_TAKE.empty_rsi;
+    const RETEST_OLD: [u8; 22] = larp_title_gtavi::hooks::FRAME_BATCH_TAKE.retest_old;
+    if gtavi_hook_profile(blake3_hex).is_none() {
         return;
     }
     if !env_on_unless_zero("LARP_FRAME_BATCH_RECOVERY") {
@@ -5627,7 +5671,7 @@ pub fn frame_batch_take(blake3_hex: &str, base: usize) {
             *(breaks as *const u8),
         )
     };
-    if test != RETEST_OLD || int3 != 0xCC {
+    if test != RETEST_OLD || int3 != larp_title_gtavi::hooks::FRAME_BATCH_TAKE.breaks_byte {
         tracing::warn!(
             rva = format_args!("{RETEST_RVA:#x}"),
             "hook: frame batch take not placed: test or int3 bytes differ from retail 1.0.2.1"
@@ -5660,7 +5704,7 @@ pub fn frame_batch_take(blake3_hex: &str, base: usize) {
 
 /// Retail 1.0.2.1 cold `vtable_guard` at `title+0x4dfa590` (`WL-A15`, `36-revictory-punk` `7af42a5`).
 pub fn vtable_guard(blake3_hex: &str, base: usize, image_size: usize) {
-    if blake3_hex != RETAIL_BUILD {
+    if gtavi_hook_profile(blake3_hex).is_none() {
         return;
     }
     use larp_loader::vtable_guard::Patched;
@@ -5682,7 +5726,7 @@ pub fn underwater_glass(blake3_hex: &str, base: usize) {
     const TEST_CODE: [u8; 8] = [0x89, 0xF0, 0x83, 0xC8, 0x20, 0x83, 0xF8, 0x2B];
     const JUMP_CODE: [u8; 6] = [0x0F, 0x84, 0xEA, 0x02, 0x00, 0x00];
     const FLAG_READ: [u8; 8] = [0x8D, 0x46, 0xF5, 0x24, 0xDF, 0x40, 0x08, 0xF8];
-    if blake3_hex != RETAIL_BUILD {
+    if gtavi_hook_profile(blake3_hex).is_none() {
         return;
     }
     // SAFETY: verified retail 1.0.2.1 image mapped at `base`.
@@ -5776,7 +5820,7 @@ pub fn phone_exposure(blake3_hex: &str, base: usize) {
         ans
     }
 
-    if blake3_hex != RETAIL_BUILD {
+    if gtavi_hook_profile(blake3_hex).is_none() {
         return;
     }
     let sites: [(usize, &[u8]); 5] = [
@@ -5933,7 +5977,7 @@ pub fn hdr_calibration_delay(blake3_hex: &str, base: usize) {
                 "1" | "true" | "on" | "yes" | "hdr10" | "pq" | "scrgb"
             )
         });
-    if blake3_hex != RETAIL_BUILD
+    if gtavi_hook_profile(blake3_hex).is_none()
         || !env_on_unless_zero("LARP_HDR_CALIBRATION")
         || !hdr_requested
     {
@@ -6045,7 +6089,7 @@ pub fn weather_cycle_day0(blake3_hex: &str, base: usize) {
         0xE3, 0x61, 0x4A, 0xC9, 0x20, 0xC5, 0xD2, 0x58, 0xC1, 0xC5, 0xFA, 0x11, 0x01, 0xC3, 0xCC,
         0xC5, 0xFA, 0x11, 0x01, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
     ];
-    if blake3_hex != RETAIL_BUILD || !env_on_unless_zero("LARP_WEATHER_CYCLE") {
+    if gtavi_hook_profile(blake3_hex).is_none() || !env_on_unless_zero("LARP_WEATHER_CYCLE") {
         return;
     }
     let checks: [(usize, &[u8], &[u8]); 4] = [
@@ -6131,7 +6175,7 @@ mod retail_crash_guard_tests {
 /// Call before the title runs.
 pub fn rain_height_range(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "the height map's build reads the range as the tick leaves it (heights off for a frame when it changes)";
-    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.rain_height_range.as_ref()) else {
+    let Some(r) = gtavi_game_hooks(blake3_hex).and_then(|h| h.rain_height_range.as_ref()) else {
         tracing::warn!("hook: none for this build (rain height range): {WITHOUT}");
         return;
     };
@@ -6193,7 +6237,7 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
 /// at its own points. Call before the title runs, after the settings are
 /// loaded.
 pub fn settings(blake3_hex: &str, base: usize) -> bool {
-    let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.settings.as_ref()) else {
+    let Some(m) = gtavi_game_hooks(blake3_hex).and_then(|h| h.settings.as_ref()) else {
         tracing::warn!("hook: none for this build (frame_settings_mgr_apply): the title's settings are not changed");
         return false;
     };
@@ -6251,7 +6295,7 @@ pub fn settings(blake3_hex: &str, base: usize) -> bool {
 /// a build we have offsets for (`larp_game::hooks::FirstPerson`).
 /// Call before the title runs.
 pub fn first_person(blake3_hex: &str, base: usize) {
-    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.first_person.as_ref()) else {
+    let Some(p) = gtavi_game_hooks(blake3_hex).and_then(|h| h.first_person.as_ref()) else {
         tracing::warn!("hook: none for this build (first-person view): the first-person option does nothing");
         return;
     };
@@ -6348,7 +6392,7 @@ pub fn mip_level_pace(blake3_hex: &str, base: usize) {
     if !larp_hle::mips::level_pace::enabled() {
         return;
     }
-    let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) else {
+    let Some(m) = gtavi_game_hooks(blake3_hex).and_then(|h| h.mip_counts) else {
         return;
     };
     if MIP_ELIGIBLE.load(Ordering::Acquire) != 0 {
@@ -6469,7 +6513,7 @@ extern "system" fn mip_set_band(owner: u64, band: u64) -> u64 {
 /// state (`larp_gpu::texevents::mips`). Call before the title runs.
 #[cfg(feature = "diagnostics")]
 pub fn mip_counts(blake3_hex: &str, base: usize) {
-    let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) else {
+    let Some(m) = gtavi_game_hooks(blake3_hex).and_then(|h| h.mip_counts) else {
         tracing::debug!("hook: none for this build (mip counts): mip slots are not followed");
         return;
     };
@@ -6598,7 +6642,7 @@ extern "system" fn planes_written_back(player: u64, _b: u64, _c: u64, _d: u64) -
 /// (`larp_gpu::texevents`). Call after `streamed_final`, before the
 /// title runs.
 pub fn video_planes(blake3_hex: &str, base: usize) {
-    let Some(v) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.video_planes) else {
+    let Some(v) = gtavi_game_hooks(blake3_hex).and_then(|h| h.video_planes) else {
         tracing::warn!("hook: none for this build (video planes): video planes get no statement of their write-back (texture events)");
         return;
     };
@@ -6741,7 +6785,7 @@ extern "system" fn speech_prepare_with_dsp(owner: usize, slot: usize, a3: usize)
 /// Call before the title runs.
 #[cfg(feature = "diagnostics")]
 pub fn speech(blake3_hex: &str, base: usize) {
-    let Some(s) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.speech) else {
+    let Some(s) = gtavi_game_hooks(blake3_hex).and_then(|h| h.speech) else {
         tracing::warn!("hook: none for this build (speech): no speech lines are logged");
         return;
     };
@@ -7035,7 +7079,7 @@ pub fn rt_clarity(blake3_hex: &str, base: usize) {
         tracing::debug!("rt tuning: nothing asked; no hooks placed");
         return;
     }
-    let Some(table) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.rt_clarity.as_ref()) else {
+    let Some(table) = gtavi_game_hooks(blake3_hex).and_then(|h| h.rt_clarity.as_ref()) else {
         tracing::warn!("rt tuning: no table for this build; Ultra RT 2.0 tuning inactive");
         return;
     };
@@ -7336,7 +7380,7 @@ static POP_DENSITY_THUNKS: std::sync::OnceLock<Result<PopDensityThunkSlab, Strin
 
 /// Detours the title's population density getters so crowd/traffic sliders adjust live (`larpcity` #2563 / `vodka`).
 pub fn population(blake3_hex: &str, base: usize) {
-    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
+    let Some(p) = gtavi_game_hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
         tracing::warn!("hook: none for this build (population): crowd/traffic sliders do nothing");
         larp_hle::population::mark_hooked(false, false);
         return;
@@ -7385,7 +7429,7 @@ pub fn population(blake3_hex: &str, base: usize) {
 
 /// Installs the spatial audio virtual-device fallback detour (`DropItLikeItsHot` / `larpcity` v1.2.6-rc.1).
 pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
-    let Some(spec) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.spatial_audio_init) else {
+    let Some(spec) = gtavi_game_hooks(blake3_hex).and_then(|h| h.spatial_audio_init) else {
         return;
     };
     // SAFETY: verified prologue in mapped image `base` before title runs.
@@ -7409,7 +7453,7 @@ pub fn install_instance_list_guard(hash: &str, base: usize, size_of_image: usize
     if let Err(e) = unsafe { crate::reverb_free::install(hash, base) } {
         tracing::warn!("{e}");
     }
-    if larp_game::hooks::hooks(hash).is_some() {
+    if gtavi_hook_profile(hash).is_some() {
         let db = larp_loader::larp_titledb::TitleDb::retail_1_0_2_1();
         if let Some(entry) = db.get(larp_loader::larp_titledb::SymbolId::WatchdogHeartbeat) {
             let rva = entry.rva as usize;
@@ -7711,5 +7755,25 @@ mod fence_wait_tests {
         let pop_addr0 = pop_slab.thunk_addr(0);
         drop(pop_slab);
         assert!(unsafe { RtlLookupFunctionEntry(pop_addr0 as u64, &mut after_base, std::ptr::null_mut()) }.is_null());
+    }
+
+    #[test]
+    fn title_profile_seam_gates_gtavi_hooks_and_skips_other_scarlett_titles() {
+        use larp_title_api::TitleProfile;
+
+        let retail_hex = larp_title_gtavi::hooks::RETAIL_1_0_2_1_BLAKE3;
+        let other_hex = "1111111111111111111111111111111111111111111111111111111111111111";
+
+        let gtavi = super::gtavi_hook_profile(retail_hex)
+            .expect("retail 1.0.2.1 digest must resolve GtaViProfile");
+        assert!(gtavi.hook_spec(retail_hex, "settings_copy_site").is_some());
+        assert!(gtavi.hook_spec(&retail_hex.to_uppercase(), "frame_ahead_wait").is_some());
+        assert!(super::gtavi_game_hooks(retail_hex).is_some());
+
+        // Non-GTA-VI Scarlett digest installs zero GTA VI detours through the seam.
+        assert!(super::matched_title_profile(other_hex).is_none());
+        assert!(super::gtavi_hook_profile(other_hex).is_none());
+        assert!(super::gtavi_game_hooks(other_hex).is_none());
+        assert!(gtavi.hook_spec(other_hex, "settings_copy_site").is_none());
     }
 }

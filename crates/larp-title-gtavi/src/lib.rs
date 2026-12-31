@@ -6,13 +6,18 @@
 //! title) return `None` from [`GtaViRetailProfile::match_executable`] so
 //! [`TitleRegistry`] degrades gracefully to [`larp_title_api::DefaultScarlettProfile`].
 
+pub mod hooks;
+
 use larp_pe::ImageInfo;
 use larp_title_api::{
-    HookInstallReport, HostPolicy, ImageIdentity, MatchConfidence, ShaderPatchDecision,
-    ShaderPatchProvider, ShaderPatchQuery, TitleApiError, TitleContext, TitleMatch, TitleProfile,
-    TitleRegistry, ensure_artifact_dir_distinct,
+    HleQuirkDescriptor, HookInstallReport, HostPolicy, ImageIdentity, MatchConfidence,
+    MemoryHookSpec, ShaderPatchDecision, ShaderPatchProvider, ShaderPatchQuery, TitleApiError,
+    TitleContext, TitleMatch, TitleProfile, TitleRegistry, ensure_artifact_dir_distinct,
 };
 use larp_titledb::{BuildId, TitleDb};
+
+/// Concise alias for [`GtaViRetailProfile`] matching NorthStar V4 `NS4-5` naming.
+pub type GtaViProfile = GtaViRetailProfile;
 
 /// Shader patch provider seam for GTA VI `1.0.2.1` scoped `by_hash` rules.
 ///
@@ -60,7 +65,17 @@ impl GtaViRetailProfile {
     /// Looks up the legacy [`larp_game::hooks::Hooks`] descriptor table for `identity`.
     #[inline]
     pub fn game_hooks(&self, identity: &ImageIdentity) -> Option<&'static larp_game::hooks::Hooks> {
-        larp_game::hooks::hooks(&identity.blake3_hex())
+        self.game_hooks_by_digest(&identity.blake3_hex())
+    }
+
+    /// Looks up the legacy [`larp_game::hooks::Hooks`] descriptor table for a hex digest,
+    /// returning `None` unless `blake3_hex` matches retail GTA VI `1.0.2.1`.
+    #[inline]
+    pub fn game_hooks_by_digest(&self, blake3_hex: &str) -> Option<&'static larp_game::hooks::Hooks> {
+        if !BuildId::RETAIL_1_0_2_1.matches_hex(blake3_hex) {
+            return None;
+        }
+        larp_game::hooks::hooks(blake3_hex)
     }
 
     /// Looks up the [`larp_game::KnownBuild`] record matching `identity`.
@@ -92,11 +107,13 @@ impl TitleProfile for GtaViRetailProfile {
         })
     }
 
-    /// Verifies retail `1.0.2.1` symbol prologues against a copy-on-write RAM mapping.
+    /// Verifies retail `1.0.2.1` symbol prologues and cartridge hook specs against
+    /// a copy-on-write RAM mapping (§7.0).
     ///
-    /// Concrete detour writes still execute from `apps/larp/src/hooks.rs` until the
-    /// follow-up `NS4-5` migration slice; verified sites are intentionally recorded
-    /// in `notes` rather than counted as `installed`.
+    /// Returns without inspecting memory if `ctx.identity()` does not match
+    /// `BuildId::RETAIL_1_0_2_1`, preventing GTA VI RVAs from ever touching a
+    /// different executable. Concrete detour writes execute from
+    /// `apps/larp/src/hooks.rs` gated through this cartridge seam.
     fn install_memory_hooks(
         &self,
         ctx: &TitleContext<'_>,
@@ -106,13 +123,25 @@ impl TitleProfile for GtaViRetailProfile {
             return Err(TitleApiError::NonCopyOnWriteMapping);
         }
 
-        let db = self.titledb();
         let mut report = HookInstallReport::empty();
+        let digest_hex = ctx.identity().blake3_hex();
+        if !self.matches_digest(&digest_hex) {
+            report.notes.push(format!(
+                "skipped: digest {} does not match retail {}",
+                ctx.identity().blake3_short_hex(),
+                BuildId::RETAIL_1_0_2_1.version
+            ));
+            return Ok(report);
+        }
+
+        let db = self.titledb();
+        let specs = self.memory_hook_specs();
         if ctx.mapped_base() == 0 || ctx.mapped_size() == 0 {
             report.notes.push(format!(
-                "dry-run: {} retail {} symbols registered (no mapped image supplied)",
+                "dry-run: {} retail {} symbols + {} hook specs registered (no mapped image supplied)",
                 db.entries().len(),
-                db.build().version
+                db.build().version,
+                specs.len()
             ));
             return Ok(report);
         }
@@ -143,10 +172,50 @@ impl TitleProfile for GtaViRetailProfile {
                 }
             }
         }
+
+        let mut specs_verified = 0usize;
+        for spec in specs {
+            if !spec.requires_cow || !spec.pdata_verified {
+                report.failed += 1;
+                report.notes.push(format!(
+                    "policy violation: hook spec {} lacks requires_cow/pdata_verified",
+                    spec.id
+                ));
+                continue;
+            }
+            if !spec.fits_in_image(ctx.mapped_size()) {
+                report.skipped_mismatch += 1;
+                report.notes.push(format!("out of bounds: spec {}", spec.id));
+                continue;
+            }
+            if let Some(expected) = hooks::expected_bytes_for_spec(spec.id) {
+                // SAFETY: `spec.fits_in_image(ctx.mapped_size())` and
+                // `expected.len() == spec.expected_len` (verified by unit tests;
+                // re-checked below for defense in depth).
+                if expected.len() != spec.expected_len {
+                    report.failed += 1;
+                    report.notes.push(format!(
+                        "policy violation: spec {} expected byte len mismatch",
+                        spec.id
+                    ));
+                    continue;
+                }
+                let ptr = (ctx.mapped_base() + spec.rva as usize) as *const u8;
+                let actual = unsafe { std::slice::from_raw_parts(ptr, expected.len()) };
+                if actual != expected {
+                    report.skipped_mismatch += 1;
+                    report.notes.push(format!("mismatch spec {}", spec.id));
+                    continue;
+                }
+            }
+            specs_verified += 1;
+        }
+
         report.notes.push(format!(
-            "verified {verified}/{} retail {} symbol prologues (detour migration pending)",
+            "verified {verified}/{} retail {} symbol prologues and {specs_verified}/{} cartridge hook specs",
             db.entries().len(),
-            db.build().version
+            db.build().version,
+            specs.len()
         ));
         Ok(report)
     }
@@ -156,9 +225,19 @@ impl TitleProfile for GtaViRetailProfile {
     }
 
     fn configure_hle_quirks(&self, policy: &mut HostPolicy) {
-        // Conservative baseline matching current certified defaults; `NS4-4` and
-        // `S-03` own promoting frame-ahead / audio-slot / async overrides.
-        *policy = HostPolicy::stock();
+        *policy = hooks::gtavi_1_0_2_1_policy();
+    }
+
+    fn matches_digest(&self, blake3_hex: &str) -> bool {
+        BuildId::RETAIL_1_0_2_1.matches_hex(blake3_hex)
+    }
+
+    fn hle_quirks(&self) -> &'static [HleQuirkDescriptor] {
+        hooks::GTAVI_1_0_2_1_QUIRKS
+    }
+
+    fn memory_hook_specs(&self) -> &'static [MemoryHookSpec] {
+        hooks::GTAVI_1_0_2_1_HOOK_SPECS
     }
 }
 
@@ -258,6 +337,21 @@ mod tests {
         );
         assert!(gtavi.game_hooks(&retail_id).is_some());
         assert!(gtavi.known_build(&retail_id).is_some());
+        assert!(profile.matches_digest(larp_titledb::RETAIL_1_0_2_1_BLAKE3));
+        assert!(!profile.hle_quirks().is_empty());
+        assert_eq!(profile.memory_hook_specs().len(), hooks::GTAVI_1_0_2_1_HOOK_SPECS.len());
+        assert!(
+            profile
+                .hook_spec(larp_titledb::RETAIL_1_0_2_1_BLAKE3, "settings_copy_site")
+                .is_some()
+        );
+        let mut gtavi_policy = HostPolicy::stock();
+        profile.configure_hle_quirks(&mut gtavi_policy);
+        assert_eq!(gtavi_policy, hooks::gtavi_1_0_2_1_policy());
+        assert_ne!(gtavi_policy, HostPolicy::stock());
+        assert_eq!(gtavi_policy.audio_slots_floor, 8);
+        assert_eq!(gtavi_policy.frame_ahead_cap, 2);
+        assert!(gtavi_policy.allow_async_compute);
 
         // Synthetic GTA VI 1.0.3 title update must degrade gracefully to fallback.
         let tu_digest = [0x33u8; 32];
@@ -269,6 +363,10 @@ mod tests {
         assert_eq!(tu_match.confidence, MatchConfidence::Fallback);
         assert!(tu_profile.is_fallback());
         assert!(gtavi.game_hooks(&tu_id).is_none());
+        assert!(!tu_profile.matches_digest(&tu_id.blake3_hex()));
+        assert!(tu_profile.hle_quirks().is_empty());
+        assert!(tu_profile.memory_hook_specs().is_empty());
+        assert!(tu_profile.hook_spec(&tu_id.blake3_hex(), "settings_copy_site").is_none());
 
         // Unrelated Scarlett PE32+ title must also route to DefaultScarlettProfile.
         let other_pe = synthetic_scarlett_pe64(0x6800_1234, 0x2000);
@@ -281,6 +379,8 @@ mod tests {
         assert_eq!(other_profile.id(), DefaultScarlettProfile::PROFILE_ID);
         assert_eq!(other_match.confidence, MatchConfidence::Fallback);
         assert!(other_profile.is_fallback());
+        assert!(other_profile.memory_hook_specs().is_empty());
+        assert!(other_profile.hle_quirks().is_empty());
     }
 
     #[test]
@@ -330,8 +430,46 @@ mod tests {
             .install_memory_hooks(&cow_ctx)
             .expect("bounds-checked hook report");
         assert_eq!(report.installed, 0);
-        assert_eq!(report.skipped_mismatch, gtavi.titledb().entries().len());
+        assert_eq!(
+            report.skipped_mismatch,
+            gtavi.titledb().entries().len() + hooks::GTAVI_1_0_2_1_HOOK_SPECS.len()
+        );
         assert_eq!(report.failed, 0);
+
+        // Non-COW mapping must fail closed before inspecting any guest bytes (§7.0).
+        let non_cow_err = unsafe {
+            TitleContext::with_mapped_image(
+                &id,
+                retail_exe,
+                cache_dir,
+                mapped.as_ptr() as usize,
+                mapped.len(),
+                false,
+            )
+        }
+        .expect_err("non-COW mapping must be rejected");
+        assert!(matches!(non_cow_err, TitleApiError::NonCopyOnWriteMapping));
+
+        // Direct invocation with a non-matching digest installs/touches 0 hooks.
+        let other_id = ImageIdentity::from_image_info("other.exe", &info, [0x77u8; 32]);
+        let other_ctx = unsafe {
+            TitleContext::with_mapped_image(
+                &other_id,
+                retail_exe,
+                cache_dir,
+                mapped.as_ptr() as usize,
+                mapped.len(),
+                true,
+            )
+        }
+        .expect("valid COW context");
+        let skipped = gtavi
+            .install_memory_hooks(&other_ctx)
+            .expect("mismatched digest must skip cleanly");
+        assert_eq!(skipped.installed, 0);
+        assert_eq!(skipped.skipped_mismatch, 0);
+        assert_eq!(skipped.failed, 0);
+        assert!(skipped.notes.iter().any(|n| n.starts_with("skipped: digest ")));
     }
 
     #[test]
@@ -403,6 +541,9 @@ mod tests {
         other_profile.configure_hle_quirks(&mut policy);
         assert_eq!(policy, HostPolicy::stock());
         assert_eq!(other_profile.shader_patch_provider().scoped_rule_count(), 0);
+        assert!(other_profile.hle_quirks().is_empty());
+        assert!(other_profile.memory_hook_specs().is_empty());
+        assert!(!other_profile.matches_digest(larp_titledb::RETAIL_1_0_2_1_BLAKE3));
         verify_retail_file_blake3(&retail_path, other_id.source_blake3)
             .expect("retail PE must remain byte-identical on disk (§7.0)");
         let _ = std::fs::remove_dir_all(&retail_dir);

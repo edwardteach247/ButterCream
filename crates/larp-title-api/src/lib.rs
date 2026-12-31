@@ -16,6 +16,7 @@
 //! [`TitleContext`].
 
 pub mod default_profile;
+pub mod hooks;
 pub mod immutability;
 pub mod registry;
 pub mod shader;
@@ -25,6 +26,7 @@ use std::path::{Path, PathBuf};
 use larp_pe::{ImageInfo, PeError};
 
 pub use default_profile::DefaultScarlettProfile;
+pub use hooks::{HleQuirkDescriptor, HookKind, MemoryHookSpec, QuirkCategory};
 pub use immutability::{
     cache_artifact_path, ensure_artifact_dir_distinct, ensure_artifact_path_safe,
     verify_retail_file_blake3, verify_source_blake3,
@@ -387,6 +389,36 @@ pub trait TitleProfile: Send + Sync {
     /// Applies title-specific HLE/GPU policy overrides onto `policy`.
     fn configure_hle_quirks(&self, policy: &mut HostPolicy);
 
+    /// Returns `true` when this cartridge owns the executable identified by
+    /// `blake3_hex` (case-insensitive 64-character hex digest).
+    ///
+    /// Generic fallback profiles return `false` so title-specific hook sites
+    /// never activate on unrelated Scarlett executables.
+    fn matches_digest(&self, blake3_hex: &str) -> bool {
+        let _ = blake3_hex;
+        false
+    }
+
+    /// Declarative title-specific HLE/runtime quirks owned by this cartridge.
+    fn hle_quirks(&self) -> &'static [HleQuirkDescriptor] {
+        &[]
+    }
+
+    /// Declarative `.pdata`-verified memory hook and site specs owned by this cartridge.
+    fn memory_hook_specs(&self) -> &'static [MemoryHookSpec] {
+        &[]
+    }
+
+    /// Looks up a [`MemoryHookSpec`] owned by this cartridge for `blake3_hex`
+    /// and logical `hook_id`, returning `None` if the digest does not belong to
+    /// this cartridge.
+    fn hook_spec(&self, blake3_hex: &str, hook_id: &str) -> Option<&'static MemoryHookSpec> {
+        if !self.matches_digest(blake3_hex) {
+            return None;
+        }
+        self.memory_hook_specs().iter().find(|s| s.id == hook_id)
+    }
+
     /// Returns `true` only for generic fallback profiles (such as [`DefaultScarlettProfile`]).
     fn is_fallback(&self) -> bool {
         false
@@ -502,5 +534,91 @@ mod tests {
         assert!(name.starts_with("buttercream-recomp-v2-"));
         assert!(name.ends_with(".dll"));
         assert!(name.contains(&id.blake3_short_hex()));
+    }
+
+    #[test]
+    fn hook_spec_lookup_gates_strictly_on_matching_digest() {
+        const SPEC: &[MemoryHookSpec] = &[MemoryHookSpec {
+            id: "test_hook",
+            subsystem: "scheduler",
+            kind: HookKind::Detour,
+            rva: 0x2000,
+            expected_len: 8,
+            pdata_verified: true,
+            requires_cow: true,
+        }];
+        const QUIRKS: &[HleQuirkDescriptor] = &[HleQuirkDescriptor {
+            id: "test-quirk",
+            category: QuirkCategory::Scheduler,
+            summary: "test",
+            default_enabled: true,
+            requires_cow_ram: true,
+        }];
+        const NOOP: NoopShaderPatchProvider = NoopShaderPatchProvider;
+        const MATCH_HEX: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+        struct DigestGatedProfile;
+        impl TitleProfile for DigestGatedProfile {
+            fn id(&self) -> &'static str {
+                "digest-gated"
+            }
+
+            fn match_executable(
+                &self,
+                _info: &ImageInfo,
+                identity: &ImageIdentity,
+            ) -> Option<TitleMatch> {
+                self.matches_digest(&identity.blake3_hex()).then_some(TitleMatch {
+                    profile_id: "digest-gated",
+                    title_name: "Test Title",
+                    build_label: "1.0",
+                    confidence: MatchConfidence::ExactDigest,
+                })
+            }
+
+            fn install_memory_hooks(
+                &self,
+                ctx: &TitleContext<'_>,
+            ) -> Result<HookInstallReport, TitleApiError> {
+                if ctx.mapped_base() != 0 && !ctx.is_copy_on_write() {
+                    return Err(TitleApiError::NonCopyOnWriteMapping);
+                }
+                Ok(HookInstallReport::empty())
+            }
+
+            fn shader_patch_provider(&self) -> &dyn ShaderPatchProvider {
+                &NOOP
+            }
+
+            fn configure_hle_quirks(&self, policy: &mut HostPolicy) {
+                policy.audio_slots_floor = 8;
+            }
+
+            fn matches_digest(&self, blake3_hex: &str) -> bool {
+                blake3_hex.eq_ignore_ascii_case(MATCH_HEX)
+            }
+
+            fn hle_quirks(&self) -> &'static [HleQuirkDescriptor] {
+                QUIRKS
+            }
+
+            fn memory_hook_specs(&self) -> &'static [MemoryHookSpec] {
+                SPEC
+            }
+        }
+
+        let profile = DigestGatedProfile;
+        assert!(profile.hook_spec(MATCH_HEX, "test_hook").is_some());
+        assert!(profile.hook_spec(&MATCH_HEX.to_uppercase(), "test_hook").is_some());
+        assert!(profile.hook_spec(MATCH_HEX, "missing").is_none());
+        assert!(
+            profile
+                .hook_spec(
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "test_hook"
+                )
+                .is_none()
+        );
+        assert_eq!(profile.hle_quirks().len(), 1);
     }
 }

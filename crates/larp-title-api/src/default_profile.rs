@@ -145,6 +145,10 @@ mod tests {
         assert_eq!(matched.profile_id, DefaultScarlettProfile::PROFILE_ID);
         assert_eq!(matched.confidence, MatchConfidence::Fallback);
         assert!(profile.is_fallback());
+        assert!(!profile.matches_digest(&id.blake3_hex()));
+        assert!(profile.hle_quirks().is_empty());
+        assert!(profile.memory_hook_specs().is_empty());
+        assert!(profile.hook_spec(&id.blake3_hex(), "settings_copy_site").is_none());
 
         let ctx = TitleContext::dry_run(
             &id,
