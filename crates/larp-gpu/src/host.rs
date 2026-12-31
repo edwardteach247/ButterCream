@@ -219,6 +219,20 @@ const fn should_signal_pieces_order(mode: PiecesCopyOrderMode, needs_order: bool
     }
 }
 
+/// Whether `signal_pieces_order_for` must synchronously wait on its dedicated
+/// host-queue order fences on the CPU after signalling. Always `false` in Release
+/// unless `LARP_PIECES_COPY_CPU_WAIT=1`; enabled for `pieces` batches under an
+/// active D3D12 debug layer (`d3d12_debug()`) to close `d3d12sdklayers`'s
+/// cross-queue write-write lag on large `pieces` slabs (`BNT-155` `id=1047`).
+#[inline]
+const fn should_cpu_wait_pieces_order(
+    explicit_cpu_wait: bool,
+    debug_layer: bool,
+    has_pieces: bool,
+) -> bool {
+    explicit_cpu_wait || (debug_layer && has_pieces)
+}
+
 /// Whether non-`CopyClass::Heap` COPY-queue uploads wait behind in-flight host queue
 /// writes via dedicated fences (`04-jaxe 251ce4f` error 1047 fix for AMD without ReBAR,
 /// plus `!is_amd` when `d3d12_debug()` is active in `BNT-072`).
@@ -24107,10 +24121,12 @@ impl Host {
             } else {
                 ([0; 2], step.waits)
             };
-            let allow_order = order_pending && (!b_up.is_empty() || !b_pieces.is_empty());
+            let batch_has_pieces_debug = !b_pieces.is_empty() && d3d12_debug();
+            let allow_order = (order_pending && (!b_up.is_empty() || !b_pieces.is_empty()))
+                || batch_has_pieces_debug;
             let batch_needs_order = self
                 .copy_batch_needs_pieces_order(&b_up, step.ahead && ahead_has_piece_overwrites)
-                || (!b_pieces.is_empty() && d3d12_debug());
+                || batch_has_pieces_debug;
             if allow_order
                 && should_signal_pieces_order(pieces_copy_ordered_mode(self.is_amd()), batch_needs_order)
             {
@@ -24164,7 +24180,7 @@ impl Host {
         let stream_fence_val = self.stream_copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
         crate::pieces::sent(&pieces);
         let ahead_waits = self.compute_copy_ahead_barrier(true, false);
-        let order_waits = self.signal_pieces_order_for(needs_order);
+        let order_waits = self.signal_pieces_order_for(needs_order, true);
         enqueue_copy_job(CopyJob::Batch {
             use_stream: true,
             signal_val: stream_fence_val,
@@ -24206,7 +24222,7 @@ impl Host {
             crate::pieces::sent(&pieces);
         }
         let order_waits = if allow_order && (!up.is_empty() || !pieces.is_empty()) {
-            self.signal_pieces_order_for(needs_order)
+            self.signal_pieces_order_for(needs_order, !pieces.is_empty())
         } else {
             None
         };
@@ -24463,8 +24479,9 @@ impl Host {
                 })
                 .collect();
             let has_non_heap = copies.iter().any(|c| !matches!(c.class, CopyClass::Heap));
+            let has_pieces = copies.iter().any(|c| matches!(c.class, CopyClass::Pieces));
             let order_waits = if has_non_heap {
-                self.signal_pieces_order_for(needs_pieces_order)
+                self.signal_pieces_order_for(needs_pieces_order || (has_pieces && d3d12_debug()), has_pieces)
             } else {
                 None
             };
@@ -24492,7 +24509,12 @@ impl Host {
         }
         let target_queue = if use_stream { &self.stream_copy_queue } else { &self.copy_queue };
         if copies.iter().any(|c| !matches!(c.class, CopyClass::Heap)) {
-            self.copies_behind_queues_on(target_queue, needs_pieces_order);
+            let has_pieces = copies.iter().any(|c| matches!(c.class, CopyClass::Pieces));
+            self.copies_behind_queues_on(
+                target_queue,
+                needs_pieces_order || (has_pieces && d3d12_debug()),
+                has_pieces,
+            );
         }
         let unsignalled = if use_stream { &STREAM_COPIES_UNSIGNALLED } else { &COPIES_UNSIGNALLED };
         // `LARP_FRAME_AHEAD=1`: after an early frame-end release whose card work may
@@ -25372,7 +25394,7 @@ impl Host {
             crate::pieces::sent(&copies);
             let ahead_waits = self.compute_copy_ahead_barrier(false, pieces_overwrite);
             let copy_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
-            let order_waits = self.signal_pieces_order_for(pieces_overwrite || d3d12_debug());
+            let order_waits = self.signal_pieces_order_for(pieces_overwrite || d3d12_debug(), true);
             enqueue_copy_job(CopyJob::Batch {
                 use_stream: false,
                 signal_val: copy_val,
@@ -46786,7 +46808,11 @@ impl Host {
     /// requires ordering for this batch (default `InflightOnly` on non-AMD and AMD
     /// without ReBAR for D3D12 error 1047, `Off` on AMD `heapfeed::is_direct()`
     /// so async copy overlap stays untouched).
-    fn signal_pieces_order_for(&self, needs_order: bool) -> Option<([ID3D12Fence; 2], [u64; 2])> {
+    fn signal_pieces_order_for(
+        &self,
+        needs_order: bool,
+        has_pieces: bool,
+    ) -> Option<([ID3D12Fence; 2], [u64; 2])> {
         let mode = pieces_copy_ordered_mode(self.is_amd());
         if !should_signal_pieces_order(mode, needs_order) {
             if matches!(mode, PiecesCopyOrderMode::InflightOnly) {
@@ -46841,8 +46867,20 @@ impl Host {
                     fail(format_args!("a host queue could not signal the pieces' fence ({e})"));
                 }
             }
-            if cpu_wait() {
-                // SAFETY: our fence; null event waits synchronously on this thread.
+        }
+        let out_fences = [fences[0].clone(), fences[1].clone()];
+        let out_values = *values;
+        drop(state);
+        if async_copy_submit_on() && cmp_sig_snapshot > 0 {
+            self.record_order_cmp_sig(out_values[crate::queues::COMPUTE], cmp_sig_snapshot);
+        }
+        if should_cpu_wait_pieces_order(cpu_wait(), d3d12_debug(), has_pieces) {
+            for (fence, value) in out_fences.iter().zip(out_values) {
+                // SAFETY: our dedicated pieces-order fence; null event waits synchronously
+                // on this thread so prior GRAPHICS/COMPUTE writes finish before copy-queue
+                // DMA begins (closes `d3d12sdklayers` tracker lag on `pieces`, `id=1047`).
+                // Safe against deadlock under `d3d12_debug()` because
+                // `copy_wait_before_signal_on()` is forced `false` there.
                 unsafe {
                     let cur = fence.GetCompletedValue();
                     if cur != u64::MAX && cur < value {
@@ -46850,12 +46888,6 @@ impl Host {
                     }
                 }
             }
-        }
-        let out_fences = [fences[0].clone(), fences[1].clone()];
-        let out_values = *values;
-        drop(state);
-        if async_copy_submit_on() && cmp_sig_snapshot > 0 {
-            self.record_order_cmp_sig(out_values[crate::queues::COMPUTE], cmp_sig_snapshot);
         }
         let n = PIECES_ORDER_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
         if n == 1 || n.is_multiple_of(4096) {
@@ -46868,8 +46900,13 @@ impl Host {
         Some((out_fences, out_values))
     }
 
-    fn copies_behind_queues_on(&self, target_queue: &ID3D12CommandQueue, needs_order: bool) {
-        let Some((fences, values)) = self.signal_pieces_order_for(needs_order) else {
+    fn copies_behind_queues_on(
+        &self,
+        target_queue: &ID3D12CommandQueue,
+        needs_order: bool,
+        has_pieces: bool,
+    ) {
+        let Some((fences, values)) = self.signal_pieces_order_for(needs_order, has_pieces) else {
             return;
         };
         for (fence, value) in fences.iter().zip(values) {
@@ -50571,8 +50608,8 @@ mod prelude_coalesce_tests {
     use super::{
         advance_transitive_compute_wait, can_coalesce_trailing_prelude_into_pending,
         clamp_queued_copy_targets, count_prelude_kinds, merge_prelude_work,
-        resolve_pieces_copy_order_mode, should_signal_pieces_order, CopyFenceTracker,
-        PiecesCopyOrderMode, PiecesSent, PreludeWork,
+        resolve_pieces_copy_order_mode, should_cpu_wait_pieces_order, should_signal_pieces_order,
+        CopyFenceTracker, PiecesCopyOrderMode, PiecesSent, PreludeWork,
     };
 
     #[test]
@@ -50650,6 +50687,12 @@ mod prelude_coalesce_tests {
             resolve_pieces_copy_order_mode(false, false, true, None, true),
             PiecesCopyOrderMode::Off
         );
+        // CPU wait stays off in Release and engages strictly for explicit override or `d3d12_debug() && has_pieces`.
+        assert!(!should_cpu_wait_pieces_order(false, false, false));
+        assert!(!should_cpu_wait_pieces_order(false, false, true));
+        assert!(!should_cpu_wait_pieces_order(false, true, false));
+        assert!(should_cpu_wait_pieces_order(false, true, true));
+        assert!(should_cpu_wait_pieces_order(true, false, false));
     }
 
     #[test]

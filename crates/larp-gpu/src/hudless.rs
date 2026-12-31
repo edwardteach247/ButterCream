@@ -281,10 +281,9 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         return;
     }
     let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
-    // The target's host copy and the layout it is in at this point of the
-    // list's recording: the copy's barriers bracket from and back to it.
+    // The target's host copy: keep it alive until the list finishes.
     let Some(host_texture) = crate::resource::host_copy(target) else { return };
-    let Some(layout) = list.layout_now(&host_texture) else {
+    if host_texture.shape() != [1, 1, 1] {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(
@@ -293,19 +292,38 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
             );
         }
         return;
-    };
+    }
     let Some(copy) = hudless_texture(texture, id) else { return };
-    // To a layout that holds the copy's read, the copy, back to the layout
-    // the draw's own preparation finds it in.
-    let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
+    // `target` is bound as RTV0 right before `INTERFACE_COMPOSITE` `DrawInstanced`,
+    // so at GPU execution time it is always in `LAYOUT_RENDER_TARGET`. Do NOT query
+    // `list.layout_now(&host_texture)`: when the title transitions `target` on a
+    // parallel list or `first_uses` prelude not yet submitted at recording time,
+    // `layout_now` returns stale `LAYOUT_COMMON`, emitting `COMMON -> COPY_SOURCE -> COMMON`
+    // and breaking both `DrawInstanced` and subsequent `RENDER_TARGET` barriers (`BNT-155` `id=1334`;
+    // matches `fsr_reactive.rs`). Bracket `copy` explicitly in Enhanced Barriers
+    // `REST_LAYOUT (COMMON) -> COPY_DEST -> REST_LAYOUT (COMMON)` so `CopyResource`
+    // never leaves `copy` implicitly promoted in legacy `D3D12_RESOURCE_STATE_COPY_DEST`
+    // (`BNT-155` `id=1350`). Both pairs fuse into two `Barrier()` calls total.
+    let [to_src, back_src] = crate::barriers::around(
+        texture,
+        crate::barriers::WHOLE,
+        COMPOSITE_RT_LAYOUT,
+        crate::barriers::ACCESS_COPY_SOURCE,
+    );
+    let [to_dst, back_dst] = crate::barriers::around(
+        &copy,
+        crate::barriers::WHOLE,
+        REST_LAYOUT,
+        crate::barriers::ACCESS_COPY_DEST,
+    );
     crate::barriers::loom_work(list);
     list.mark_gpu_work();
-    crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
+    crate::barriers::record_textures(&list.list, &[to_src, to_dst]);
     // SAFETY: an open list; the source is in a copy-source layout in it,
-    // ours is a copy's destination; same size, one level, formats of one
-    // family.
+    // ours is explicitly transitioned into a copy-dest layout; same size, one
+    // level, formats of one family.
     unsafe { list.list.CopyResource(&copy, texture) };
-    crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
+    crate::barriers::record_textures(&list.list, &[back_src, back_dst]);
     list.keep(&copy);
     // The host copy outlives the title's release of its resource until the
     // list has run.
@@ -337,6 +355,13 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
 /// implicit promotion/decay and Enhanced Barriers interop cleanly with zero `id=1350`).
 pub(crate) const REST_STATE: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES =
     D3D12_RESOURCE_STATE_COMMON;
+
+/// Matching Enhanced Barrier resting layout for `hudless` ring textures.
+pub(crate) const REST_LAYOUT: u32 = crate::barriers::LAYOUT_COMMON;
+
+/// Active Enhanced Barrier layout of the presented single-RT target right before
+/// `INTERFACE_COMPOSITE` `DrawInstanced` (matches `fsr_reactive.rs`).
+const COMPOSITE_RT_LAYOUT: u32 = crate::barriers::LAYOUT_RENDER_TARGET;
 
 /// One of the four textures the colour without the interface is copied to
 /// (the first of them, from `id` on, that no pending or submitted copy
@@ -599,5 +624,9 @@ mod tests {
         assert_eq!(parse_hudless_ring_override(Some("9")), Some(6));
         assert_eq!(parse_hudless_ring_override(Some("bad")), None);
         assert_eq!(REST_STATE, D3D12_RESOURCE_STATE_COMMON);
+        assert_eq!(REST_LAYOUT, crate::barriers::LAYOUT_COMMON);
+        assert_ne!(REST_LAYOUT, crate::barriers::LAYOUT_COPY_DEST);
+        assert_eq!(COMPOSITE_RT_LAYOUT, crate::barriers::LAYOUT_RENDER_TARGET);
+        assert_ne!(COMPOSITE_RT_LAYOUT, crate::barriers::LAYOUT_COMMON);
     }
 }
