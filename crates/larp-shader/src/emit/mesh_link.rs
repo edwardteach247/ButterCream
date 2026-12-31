@@ -235,21 +235,36 @@ pub fn mesh(source: &[u8], pixel: Option<&[u8]>) -> Result<HostShader, ShaderErr
     Ok(ms)
 }
 
+pub use super::bitcode::bary_compact::bary_pairs_unlocked;
+
+/// Compacts a paired `(mesh_dxil, pixel_dxil)` atomically across BOTH containers,
+/// routing `SV_Barycentrics` pixel consumers through pinned `bary_compact` and all
+/// other pairs (including depth-only `None`) through [`mesh_stage_compact::compact_pair_dxil`].
+///
+/// Fails closed to originals on refusal so MS and PS never diverge.
+pub fn compact_pair_dxil(
+    mesh_dxil: &[u8],
+    pixel_dxil: Option<&[u8]>,
+) -> Result<(Vec<u8>, Option<Vec<u8>>, mesh_stage_compact::PairCompactionSummary), ShaderError> {
+    if let Some(ps) = pixel_dxil {
+        if super::bitcode::bary_compact::pixel_uses_barycentrics(ps) {
+            return super::bitcode::bary_compact::compact_bary_pair_dxil(mesh_dxil, ps)
+                .map(|(new_ms, new_ps, summary)| (new_ms, Some(new_ps), summary));
+        }
+    }
+    mesh_stage_compact::compact_pair_dxil(mesh_dxil, pixel_dxil)
+}
+
 /// Translates and compacts a paired `(mesh_source, pixel_dxil)`, applying real
 /// column narrowing, dense row compaction, and same-qualifier sub-vec4 packing
 /// atomically across BOTH containers (failing closed to originals on refusal).
+///
+/// Note: `larp-gpu::pipeline::host` caches `mesh()` via `shader_cache::linked_mesh`
+/// and invokes [`compact_pair_dxil`] directly so warm-disk caching is preserved while
+/// sharing the exact same `SV_Barycentrics` dispatch.
 pub fn link_pair(mesh_source: &[u8], pixel_dxil: &[u8]) -> Result<(HostShader, Vec<u8>), ShaderError> {
     let mut ms = mesh(mesh_source, Some(pixel_dxil))?;
-    if super::bitcode::bary_compact::pixel_uses_barycentrics(pixel_dxil) {
-        return match super::bitcode::bary_compact::compact_bary_pair_dxil(&ms.dxil, pixel_dxil) {
-            Ok((new_ms, new_ps, _)) => {
-                ms.dxil = new_ms;
-                Ok((ms, new_ps))
-            }
-            Err(_) => Ok((ms, pixel_dxil.to_vec())),
-        };
-    }
-    match mesh_stage_compact::compact_pair_dxil(&ms.dxil, Some(pixel_dxil)) {
+    match compact_pair_dxil(&ms.dxil, Some(pixel_dxil)) {
         Ok((new_ms, Some(new_ps), _)) => {
             ms.dxil = new_ms;
             Ok((ms, new_ps))

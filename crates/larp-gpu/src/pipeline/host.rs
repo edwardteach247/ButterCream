@@ -143,7 +143,12 @@ pub(super) fn hold_host_timing_stats() -> (u64, u64) {
 /// emits a single Stage 0 summary of paired mesh+pixel compaction counters.
 pub(super) fn clear_mesh_link_cache() {
     let c = larp_shader::emit::mesh_link::mesh_stage_compact::counters();
-    if c.pairs_analyzed > 0 || c.bary_bitcode_scanned > 0 || c.hpairs_mixed_split > 0 {
+    let bary_pairs_unlocked = larp_shader::emit::mesh_link::bary_pairs_unlocked();
+    if c.pairs_analyzed > 0
+        || c.bary_bitcode_scanned > 0
+        || c.hpairs_mixed_split > 0
+        || bary_pairs_unlocked > 0
+    {
         tracing::info!(
             pairs_analyzed = c.pairs_analyzed,
             over_32k = c.pairs_compacted_over_32k,
@@ -154,6 +159,7 @@ pub(super) fn clear_mesh_link_cache() {
             occupancy_groups_gained = c.occupancy_groups_gained,
             bytes_saved = c.bytes_saved_total,
             bary_bitcode_scanned = c.bary_bitcode_scanned,
+            bary_pairs_unlocked = bary_pairs_unlocked,
             hpairs_mixed_split = c.hpairs_mixed_split,
             "mesh_link: paired stage compaction summary (NS3-9.3)"
         );
@@ -303,9 +309,7 @@ fn mesh_code_with(
         link_pixel,
         link_mesh,
         |mesh_dxil, consumer| {
-            larp_shader::emit::mesh_link::mesh_stage_compact::compact_pair_dxil(
-                mesh_dxil, consumer,
-            )
+            larp_shader::emit::mesh_link::compact_pair_dxil(mesh_dxil, consumer)
             .map(|(ms_out, ps_out, summary)| {
                 if summary.rows_compacted > 0 || summary.channels_trimmed > 0 {
                     tracing::debug!(

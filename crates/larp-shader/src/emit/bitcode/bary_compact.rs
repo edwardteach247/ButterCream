@@ -2133,4 +2133,27 @@ mod tests {
             assert_ne!(ms_t2.col, ms_t3.col, "packed float2 outputs must occupy disjoint columns");
         }
     }
+
+    #[test]
+    fn mesh_link_compact_pair_routes_bary_pairs_through_bary_compact() {
+        let (ms_dxil, ps_dxil) = build_bary_pair(true);
+        let before_unlocked = bary_pairs_unlocked();
+        let (new_ms, new_ps_opt, summary) =
+            crate::emit::mesh_link::compact_pair_dxil(&ms_dxil, Some(&ps_dxil))
+                .expect("mesh_link::compact_pair_dxil dispatches bary pair");
+        let new_ps = new_ps_opt.expect("paired pixel output preserved");
+        assert!(
+            bary_pairs_unlocked() > before_unlocked,
+            "mesh_link::compact_pair_dxil must route SV_Barycentrics pairs to compact_bary_pair_dxil"
+        );
+        assert!(summary.packed_row_bytes < summary.raw_row_bytes);
+        let mc = Container::parse(&new_ms).expect("valid MS DXBC");
+        let pc = Container::parse(&new_ps).expect("valid PS DXBC");
+        let new_osg = parse_sig_with_psv_interp(&mc, FourCC::OSG1, false, 1).unwrap();
+        let new_isg = parse_sig_with_psv_interp(&pc, FourCC::ISG1, true, 0).unwrap();
+        let ms_t0 = new_osg.iter().find(|e| e.name == "TEXCOORD" && e.index == 0).unwrap();
+        let ps_t0 = new_isg.iter().find(|e| e.name == "TEXCOORD" && e.index == 0).unwrap();
+        assert_eq!((ms_t0.row, ms_t0.col, ms_t0.cols), (Some(1), 0, 2));
+        assert_eq!((ps_t0.row, ps_t0.col, ps_t0.cols), (Some(1), 0, 2));
+    }
 }
