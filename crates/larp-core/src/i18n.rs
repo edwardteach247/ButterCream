@@ -137,6 +137,31 @@ pub fn language() -> &'static str {
     current_catalog().tag
 }
 
+/// Uppercases `text` respecting Turkish dotted-`İ` when `tag` is `tr`/`tr-*` (`W37-C16`).
+pub fn upper_for(tag: &str, text: &str) -> String {
+    let is_tr = tag.eq_ignore_ascii_case("tr")
+        || tag
+            .get(..3)
+            .is_some_and(|p| p.eq_ignore_ascii_case("tr-") || p.eq_ignore_ascii_case("tr_"));
+    if !is_tr {
+        return text.to_uppercase();
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == 'i' {
+            out.push('\u{0130}');
+        } else {
+            out.extend(c.to_uppercase());
+        }
+    }
+    out
+}
+
+/// Uppercases `text` using the currently selected display language (`W37-C16`).
+pub fn upper(text: &str) -> String {
+    upper_for(language(), text)
+}
+
 pub fn lookup(key: &str) -> Option<&'static str> {
     lookup_in(current_catalog(), key)
 }
@@ -203,6 +228,12 @@ pub fn display_width(text: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn upper_for_respects_turkish_dotted_i() {
+        assert_eq!(super::upper_for("tr-TR", "görüntüleyici"), "GÖRÜNTÜLEYİCİ");
+        assert_eq!(super::upper_for("tr", "ilgi"), "İLGİ");
+        assert_eq!(super::upper_for("en-US", "ilgi"), "ILGI");
+    }
     use super::*;
     use std::collections::BTreeSet;
 

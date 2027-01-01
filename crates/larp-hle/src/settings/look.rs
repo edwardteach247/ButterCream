@@ -953,7 +953,7 @@ struct Words {
 }
 
 fn upper(text: &str, chinese: bool) -> String {
-    if chinese { text.to_owned() } else { text.to_uppercase() }
+    if chinese { text.to_owned() } else { larp_core::i18n::upper(text) }
 }
 
 /// The sizes of the new look's text: kept value, message key, scale (as Darner's).

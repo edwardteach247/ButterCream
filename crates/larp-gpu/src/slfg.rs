@@ -821,25 +821,54 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
         });
         return;
     }
-    static SAID: AtomicU64 = AtomicU64::new(0);
     let quiet = streamline_quiet() && std::env::var_os("LARP_STREAMLINE_LOG").is_none_or(|v| v.is_empty() || v == "0");
     match kind {
         abi::LOG_ERROR => {
-            let n = SAID.fetch_add(1, Relaxed);
-            if n < 200 || n.is_multiple_of(1000) {
+            if streamline_log_allowed(kind, &text) {
                 tracing::error!(target: "streamline", "{text}");
             }
         }
         abi::LOG_WARN if !quiet => {
-            // A bound: Streamline repeats itself every frame when unhappy.
-            let n = SAID.fetch_add(1, Relaxed);
-            if n < 200 || n.is_multiple_of(1000) {
+            // Per-key bound (`C-13`): one noisy Streamline warning cannot silence others.
+            if streamline_log_allowed(kind, &text) {
                 tracing::warn!(target: "streamline", "{text}");
             }
         }
         _ if !quiet => tracing::debug!(target: "streamline", "{text}"),
         _ => {}
     }
+}
+
+fn should_log_streamline_key(counts: &mut crate::host::FastMap<u64, u64>, key: u64) -> bool {
+    let n = if let Some(entry) = counts.get_mut(&key) {
+        let prev = *entry;
+        *entry = prev.saturating_add(1);
+        prev
+    } else if counts.len() < 64 {
+        counts.insert(key, 1);
+        0
+    } else {
+        // Bounded 64-key map (`C-13`): fall back to bucket 0 once saturated.
+        let entry = counts.entry(0).or_insert(0);
+        let prev = *entry;
+        *entry = prev.saturating_add(1);
+        prev
+    };
+    n < 200 || n.is_multiple_of(1000)
+}
+
+fn streamline_log_allowed(kind: u32, text: &str) -> bool {
+    static COUNTS: std::sync::OnceLock<Mutex<crate::host::FastMap<u64, u64>>> = std::sync::OnceLock::new();
+    let mut hash = u64::from(kind) ^ 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes().take(64) {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mut map = COUNTS
+        .get_or_init(|| Mutex::new(crate::host::FastMap::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    should_log_streamline_key(&mut map, hash)
 }
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -2907,6 +2936,21 @@ mod slfg_stability_tests {
         assert_eq!(calls, 8);
         cache.clear();
         assert_eq!(cache.get_or_fetch(2, || None), None);
+    }
+
+    #[test]
+    fn streamline_log_backoff_is_per_key_and_bounded() {
+        let mut map = crate::host::FastMap::default();
+        for _ in 0..200 {
+            assert!(should_log_streamline_key(&mut map, 1));
+        }
+        assert!(!should_log_streamline_key(&mut map, 1));
+        // A distinct warning key is not silenced by key 1 hitting 200.
+        assert!(should_log_streamline_key(&mut map, 2));
+        for k in 3..=80 {
+            let _ = should_log_streamline_key(&mut map, k);
+        }
+        assert!(map.len() <= 65, "bounded map grew to {}", map.len());
     }
 
     #[test]

@@ -604,8 +604,10 @@ impl ShardEpochLedger {
 
     fn write(&self, path: &Path) -> std::io::Result<()> {
         use std::io::Write;
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         let bytes = self.encode();
-        let tmp = path.with_extension(format!("bin.{}.tmp", std::process::id()));
+        let seq = SEQ.fetch_add(1, Relaxed);
+        let tmp = path.with_extension(format!("bin.{}.{seq}.tmp", std::process::id()));
         let res = std::fs::File::create(&tmp)
             .and_then(|mut f| {
                 f.write_all(&bytes)?;
@@ -1807,7 +1809,10 @@ impl LibShardVault {
         let Some((id, mut lib_file, lib_path, idx_path)) = claimed else {
             return;
         };
-        let idx_tmp = self.dir.join(format!("shard-{id:04}.idx.{pid}.tmp"));
+        static IDX_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let idx_tmp = self
+            .dir
+            .join(format!("shard-{id:04}.idx.{pid}.{}.tmp", IDX_TMP_SEQ.fetch_add(1, Relaxed)));
         let wrote = std::io::Write::write_all(&mut lib_file, &buf)
             .and_then(|()| {
                 drop(lib_file);
@@ -5512,7 +5517,12 @@ fn send(job: Job) -> bool {
                             );
                             continue;
                         }
-                        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+                        static READY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+                        let tmp = path.with_extension(format!(
+                            "{}.{}.tmp",
+                            std::process::id(),
+                            READY_TMP_SEQ.fetch_add(1, Relaxed)
+                        ));
                         let wrote = std::fs::write(&tmp, &stamp)
                             .and_then(|()| std::fs::rename(&tmp, &path));
                         if let Err(e) = wrote {
@@ -5671,7 +5681,12 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
         return;
     }
     let began = Instant::now();
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    static BLOB_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        BLOB_TMP_SEQ.fetch_add(1, Relaxed)
+    ));
     thread_local! {
         static MADE_DIRS: std::cell::RefCell<crate::host::FastSet<PathBuf>> =
             std::cell::RefCell::new(crate::host::FastSet::default());
@@ -6509,7 +6524,12 @@ fn write_warm_cursor(pipelines_dir: &Path, mark: &str, scope: &str, next_idx: us
         return;
     }
     let path = pipelines_dir.join(WARM_DRIVER_BLOBS_CURSOR_FILE);
-    let tmp = pipelines_dir.join(format!("{WARM_DRIVER_BLOBS_CURSOR_FILE}.{}.tmp", std::process::id()));
+    static CURSOR_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp = pipelines_dir.join(format!(
+        "{WARM_DRIVER_BLOBS_CURSOR_FILE}.{}.{}.tmp",
+        std::process::id(),
+        CURSOR_TMP_SEQ.fetch_add(1, Relaxed)
+    ));
     let body = format!("{mark} {scope} {next_idx}\n");
     if std::fs::write(&tmp, body).is_err() {
         let _ = std::fs::remove_file(&tmp);

@@ -149,7 +149,19 @@ impl Block {
             )
         };
         if let Err(e) = made {
-            once!(error = %e, size, "readback buffers: none could be made for a texture the card writes and the CPU reads (said once)");
+            // Check device removal before reporting generic readback failure (`WL30-S02b`).
+            // SAFETY: plain HRESULT query on live device.
+            let removed = unsafe { host.device.GetDeviceRemovedReason() };
+            if removed.is_err() {
+                once!(
+                    error = %e,
+                    removed = ?removed,
+                    size,
+                    "readback buffers: device removed while creating readback buffer (said once)"
+                );
+            } else {
+                once!(error = %e, size, "readback buffers: none could be made for a texture the card writes and the CPU reads (said once)");
+            }
             return None;
         }
         let buffer = buffer?;
