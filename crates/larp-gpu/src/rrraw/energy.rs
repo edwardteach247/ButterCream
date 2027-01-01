@@ -47,11 +47,13 @@ const ROOT: &str = "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV
 
 const COUNTS_ROOT: &str = "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=3))";
 
-/// Default roughness cutoff above which raw rays yield to the engine's resolve
-/// (`NS3-9.1` / `20-tequila 5a7d2b66`).
-const DEFAULT_ROUGH_CUTOFF: f32 = 0.35;
-/// Minimum alike pixels in the 9x9 window before trusting raw rays (`20-tequila 5a7d2b66`).
-const DEFAULT_MIN_ALIKE: u32 = 20;
+/// Default roughness cutoff (`1.0` = disabled so Beer's energy weighting covers all
+/// surfaces; `0.35` skipped weighting after `spatial_store=0` and caused `BNT-204`
+/// `curved_ramp_floor_boil` `0.00% -> 1.63%`, `2.88%` at `0.01`).
+const DEFAULT_ROUGH_CUTOFF: f32 = 1.0;
+/// Minimum alike pixels in the 9x9 window (`0` = disabled; `20` skipped weighting on
+/// thin/curved edges and regressed `BNT-204`).
+const DEFAULT_MIN_ALIKE: u32 = 0;
 
 static RR_RAW_GUARDS_APPLIED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -2497,17 +2499,17 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     #[test]
     fn rrraw_energy_rough_and_alike_guards_and_zero_sm6_finite_intrinsic() {
-        assert_eq!(rough_from(None), (0.35, None));
+        assert_eq!(rough_from(None), (1.0, None));
         assert_eq!(rough_from(Some("off")), (1.0, None));
         assert_eq!(rough_from(Some("all")), (1.0, None));
         assert_eq!(rough_from(Some("0.5")), (0.5, None));
         assert!(rough_from(Some("nan")).1.is_some());
-        assert_eq!(rough_from(Some("nan")).0, 0.35);
-        assert_eq!(alike_from(None), (20, None));
+        assert_eq!(rough_from(Some("nan")).0, 1.0);
+        assert_eq!(alike_from(None), (0, None));
         assert_eq!(alike_from(Some("off")), (0, None));
         assert_eq!(alike_from(Some("32")), (32, None));
         assert!(alike_from(Some("82")).1.is_some());
-        assert_eq!(alike_from(Some("82")).0, 20);
+        assert_eq!(alike_from(Some("82")).0, 0);
         assert!(ROOT.contains("num32BitConstants=14"));
         assert!(COUNTS_ROOT.contains("num32BitConstants=14"));
         assert!(SOURCE.contains("rough_cutoff < 1.0 && yr0.y > rough_cutoff"));
