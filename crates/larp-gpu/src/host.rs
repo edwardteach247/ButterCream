@@ -25478,13 +25478,25 @@ impl Host {
         &self,
         number: u64,
         next_val: u64,
-        (lease, list): CopySmall,
+        copy: CopySmall,
         bytes: usize,
         payload: Box<dyn std::any::Any + Send>,
     ) {
+        self.submit_copy_upload_list_checked(number, next_val, copy, bytes, payload, false);
+    }
+
+    fn submit_copy_upload_list_checked(
+        &self,
+        number: u64,
+        next_val: u64,
+        (lease, list): CopySmall,
+        bytes: usize,
+        payload: Box<dyn std::any::Any + Send>,
+        wait_gfx_on_overwrite: bool,
+    ) {
         lease.closed();
         let wait_tiles_fence = self.tiles_sent.load(Ordering::Acquire);
-        let wait_gfx_fence = if d3d12_debug() {
+        let wait_gfx_fence = if d3d12_debug() || wait_gfx_on_overwrite {
             self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire)
         } else {
             0
@@ -26796,19 +26808,19 @@ impl Host {
         }
         let t_exec = hitch_on.then(std::time::Instant::now);
         let deferred_upload_val = deferred_copy_cmd.as_ref().map(|_| self.alloc_upload_fence());
+        // Track whether any uploaded texture was already shown so `COPY_STREAM` waits
+        // on `GRAPHICS` in Release before overwriting (`BNT-191`).
+        let has_overwrite = deferred_copy_cmd.is_some()
+            && (batch.seen_hosted.iter().any(|h| h.sent_submission() != 0)
+                || batch.shows.iter().any(|(_, h)| h.sent_submission() != 0));
         if let Some(upload_val) = deferred_upload_val {
-            // Only first-fill textures (`sent_submission() == 0`) or persistent
-            // virtual mip textures (which re-upload finer mips after initial show)
-            // wait on `upload_val`.
+            // Stamp `upload_val` on every texture in this async copy batch (including
+            // non-virtual upgrades/re-uploads) so `GRAPHICS` never samples mid-DMA (`BNT-191`).
             for h in &batch.seen_hosted {
-                if h.sent_submission() == 0 || h.is_virtual() {
-                    h.set_stream_fence(upload_val);
-                }
+                h.set_stream_fence(upload_val);
             }
             for (_, hosted) in &batch.shows {
-                if hosted.sent_submission() == 0 || hosted.is_virtual() {
-                    hosted.set_stream_fence(upload_val);
-                }
+                hosted.set_stream_fence(upload_val);
             }
         }
         for h in &batch.seen_hosted {
@@ -26836,8 +26848,43 @@ impl Host {
                 }
             }
         }
-        let (all_slots, remade_count, t_reg) = if !batch.shows.is_empty() {
-            let res = crate::texevents::handle_sent_and_slots(&batch.shows);
+        if let Some((scratch, scratch_size)) = batch.gpu_scratch {
+            retire_release(0, scratch.clone());
+            crate::gpu_detile::return_scratch(scratch, scratch_size, D3D12_RESOURCE_STATE_COPY_SOURCE, number);
+        }
+        // Submit `COPY_STREAM` strictly BEFORE `handle_sent_and_slots` publishes new
+        // descriptor slots (`BNT-191`: prevents 1-frame black un-uploaded mip/wall flashes).
+        let shows_for_slots = if let (Some(copy_cmd), Some(upload_val)) = (deferred_copy_cmd, deferred_upload_val) {
+            let shows_clone = if !batch.shows.is_empty() { batch.shows.clone() } else { Vec::new() };
+            let (unique_bufs, bytes) = dedup_buffers_by_key(
+                batch.upload_buffers,
+                |b| std::sync::Arc::as_ptr(b) as usize,
+                |b| usize::try_from(b.capacity_bytes()).unwrap_or(usize::MAX),
+            );
+            self.submit_copy_upload_list_checked(
+                number,
+                upload_val,
+                copy_cmd,
+                bytes,
+                Box::new((unique_bufs, batch.seen_hosted, batch.compact_copied, batch.shows, batch.ops)),
+                has_overwrite,
+            );
+            if !shows_clone.is_empty() {
+                self.require_upload_fence_local(upload_val);
+            }
+            shows_clone
+        } else {
+            retire_unique_pooled_uploads(batch.upload_buffers);
+            if !batch.seen_hosted.is_empty()
+                || !batch.compact_copied.is_empty()
+                || !batch.ops.is_empty()
+            {
+                reap_now(0, (batch.seen_hosted, batch.compact_copied, batch.ops));
+            }
+            batch.shows
+        };
+        let (all_slots, remade_count, t_reg) = if !shows_for_slots.is_empty() {
+            let res = crate::texevents::handle_sent_and_slots(&shows_for_slots);
             let t_reg = hitch_on.then(std::time::Instant::now);
             if !loaded_show_handles.is_empty() {
                 reap_now(0, DeferredSent(loaded_show_handles));
@@ -26850,33 +26897,6 @@ impl Host {
             crate::mips::remade(remade_count);
         }
         let t_sent = hitch_on.then(std::time::Instant::now);
-        if let Some((scratch, scratch_size)) = batch.gpu_scratch {
-            retire_release(0, scratch.clone());
-            crate::gpu_detile::return_scratch(scratch, scratch_size, D3D12_RESOURCE_STATE_COPY_SOURCE, number);
-        }
-        if let (Some(copy_cmd), Some(upload_val)) = (deferred_copy_cmd, deferred_upload_val) {
-            let (unique_bufs, bytes) = dedup_buffers_by_key(
-                batch.upload_buffers,
-                |b| std::sync::Arc::as_ptr(b) as usize,
-                |b| usize::try_from(b.capacity_bytes()).unwrap_or(usize::MAX),
-            );
-            self.submit_copy_upload_list_at(
-                number,
-                upload_val,
-                copy_cmd,
-                bytes,
-                Box::new((unique_bufs, batch.seen_hosted, batch.compact_copied, batch.shows, batch.ops)),
-            );
-        } else {
-            retire_unique_pooled_uploads(batch.upload_buffers);
-            if !batch.seen_hosted.is_empty()
-                || !batch.compact_copied.is_empty()
-                || !batch.shows.is_empty()
-                || !batch.ops.is_empty()
-            {
-                reap_now(0, (batch.seen_hosted, batch.compact_copied, batch.shows, batch.ops));
-            }
-        }
         Self::finish_mips_slots(all_slots);
         if let (Some(t0), Some(t_ex), Some(t4)) = (t0, t_exec, t_sent) {
             let total = t0.elapsed();
@@ -27219,16 +27239,15 @@ impl Host {
                     None
                 };
                 let inline_upload_val = copy_cmd.as_ref().map(|_| self.alloc_upload_fence());
+                let has_overwrite = copy_cmd.is_some()
+                    && (seen.iter().any(|s| s.hosted.sent_submission() != 0)
+                        || shows.iter().any(|(_, h)| h.sent_submission() != 0));
                 if let Some(upload_val) = inline_upload_val {
                     for s in &seen {
-                        if s.hosted.sent_submission() == 0 || s.hosted.is_virtual() {
-                            s.hosted.set_stream_fence(upload_val);
-                        }
+                        s.hosted.set_stream_fence(upload_val);
                     }
                     for (_, hosted) in &shows {
-                        if hosted.sent_submission() == 0 || hosted.is_virtual() {
-                            hosted.set_stream_fence(upload_val);
-                        }
+                        hosted.set_stream_fence(upload_val);
                     }
                 }
                 for s in &seen {
@@ -27249,8 +27268,36 @@ impl Host {
                         }
                     }
                 }
-                let (all_slots, remade_count) = if !shows.is_empty() {
-                    let res = crate::texevents::handle_sent_and_slots(&shows);
+                let seen_hosted: Vec<_> = seen.into_iter().map(|s| s.hosted).collect();
+                // Submit `COPY_STREAM` strictly BEFORE `handle_sent_and_slots` (`BNT-191`).
+                let shows_for_slots = if let (Some(copy_cmd), Some(upload_val)) = (copy_cmd, inline_upload_val) {
+                    let shows_clone = if !shows.is_empty() { shows.clone() } else { Vec::new() };
+                    let (unique_bufs, bytes) = dedup_buffers_by_key(
+                        buffers,
+                        |b| std::sync::Arc::as_ptr(b) as usize,
+                        |b| usize::try_from(b.capacity_bytes()).unwrap_or(usize::MAX),
+                    );
+                    self.submit_copy_upload_list_checked(
+                        number,
+                        upload_val,
+                        copy_cmd,
+                        bytes,
+                        Box::new((unique_bufs, seen_hosted, shows, ops)),
+                        has_overwrite,
+                    );
+                    if !shows_clone.is_empty() {
+                        self.require_upload_fence_local(upload_val);
+                    }
+                    shows_clone
+                } else {
+                    retire_unique_pooled_uploads(buffers);
+                    if !seen_hosted.is_empty() || !ops.is_empty() {
+                        reap_now(0, (seen_hosted, ops));
+                    }
+                    shows
+                };
+                let (all_slots, remade_count) = if !shows_for_slots.is_empty() {
+                    let res = crate::texevents::handle_sent_and_slots(&shows_for_slots);
                     if !loaded_show_handles.is_empty() {
                         reap_now(0, DeferredSent(loaded_show_handles));
                     }
@@ -27260,26 +27307,6 @@ impl Host {
                 };
                 if remade_count > 0 {
                     crate::mips::remade(remade_count);
-                }
-                let seen_hosted: Vec<_> = seen.into_iter().map(|s| s.hosted).collect();
-                if let (Some(copy_cmd), Some(upload_val)) = (copy_cmd, inline_upload_val) {
-                    let (unique_bufs, bytes) = dedup_buffers_by_key(
-                        buffers,
-                        |b| std::sync::Arc::as_ptr(b) as usize,
-                        |b| usize::try_from(b.capacity_bytes()).unwrap_or(usize::MAX),
-                    );
-                    self.submit_copy_upload_list_at(
-                        number,
-                        upload_val,
-                        copy_cmd,
-                        bytes,
-                        Box::new((unique_bufs, seen_hosted, shows, ops)),
-                    );
-                } else {
-                    retire_unique_pooled_uploads(buffers);
-                    if !seen_hosted.is_empty() || !shows.is_empty() || !ops.is_empty() {
-                        reap_now(0, (seen_hosted, shows, ops));
-                    }
                 }
                 Self::finish_mips_slots(all_slots);
                 return;
