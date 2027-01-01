@@ -116,6 +116,10 @@ static COMMIT: OnceLock<&'static str> = OnceLock::new();
 static SAVE_GUARD: OnceLock<fn(&mut dyn FnMut())> = OnceLock::new();
 static SUMMARY_LINES: OnceLock<fn() -> Vec<String>> = OnceLock::new();
 static START_TIME: OnceLock<Instant> = OnceLock::new();
+static START_WALL: OnceLock<SystemTime> = OnceLock::new();
+
+/// Grace window before process start so logs created right at launch stay eligible.
+const STALE_LOG_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -123,6 +127,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn elapsed_s() -> f64 {
     START_TIME.get_or_init(Instant::now).elapsed().as_secs_f64()
+}
+
+fn is_fresh_for_session(modified: SystemTime, session_start: Option<SystemTime>) -> bool {
+    let Some(start) = session_start else {
+        return true;
+    };
+    let cutoff = start.checked_sub(STALE_LOG_GRACE).unwrap_or(UNIX_EPOCH);
+    modified >= cutoff
 }
 
 /// Marks this process as a benchmark run (disables bug-bundle capture).
@@ -147,6 +159,7 @@ pub fn set_save_guard(guard: fn(&mut dyn FnMut())) {
 
 /// The source commit this build was compiled from, for `summary.txt`.
 pub fn set_commit(commit: &'static str) {
+    let _ = START_WALL.set(SystemTime::now());
     let _ = COMMIT.set(commit);
 }
 
@@ -1074,12 +1087,16 @@ impl Places {
     }
 
     fn logs(&self, look: &Look) -> [(&'static str, Vec<PathBuf>); 5] {
+        let session_start = START_WALL.get().copied();
         let err = [
             self.std_err.clone(),
             self.log_file.clone(),
-            self.log("play.log.err", look),
+            self.fresh_log("play.log.err", session_start, look),
         ];
-        let out = [self.std_out.clone(), self.log("play.log", look)];
+        let out = [
+            self.std_out.clone(),
+            self.fresh_log("play.log", session_start, look),
+        ];
         let system = [&self.root, &self.exe_dir]
             .map(|d| d.join("logs").join("system.log"))
             .into_iter()
@@ -1132,6 +1149,12 @@ impl Places {
             }
         }
         best.map(|(_, p)| p)
+    }
+
+    fn fresh_log(&self, file: &str, session_start: Option<SystemTime>, look: &Look) -> Option<PathBuf> {
+        self.log(file, look).filter(|p| {
+            look(p).is_ok_and(|k| is_fresh_for_session(k.modified, session_start))
+        })
     }
 
     fn log(&self, file: &str, look: &Look) -> Option<PathBuf> {
@@ -2296,5 +2319,17 @@ mod tests {
         assert_ne!(first, second);
         assert!(first.is_file() && second.is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_log_skips_stale_previous_day_play_log() {
+        let now = UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let stale = now - std::time::Duration::from_secs(86_400);
+        let just_before_start = now - std::time::Duration::from_secs(30);
+        let after_start = now + std::time::Duration::from_secs(120);
+        assert!(!is_fresh_for_session(stale, Some(now)));
+        assert!(is_fresh_for_session(just_before_start, Some(now)));
+        assert!(is_fresh_for_session(after_start, Some(now)));
+        assert!(is_fresh_for_session(stale, None));
     }
 }

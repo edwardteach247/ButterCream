@@ -259,7 +259,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "raw_reflections",
         store: Store::Menu,
-        values: ON_OFF,
+        values: OFF_ON,
         first: Some("LARP_RR_RAW"),
     },
     Start {
@@ -425,9 +425,10 @@ pub fn raw_reflections_vram_ok(vram_bytes: Option<u64>, env_override: Option<&st
     larp_gpu::low_vram_guard_ok(vram_bytes, env_override)
 }
 
-/// Evaluates whether `Raw Reflections` should run: default ON (`menu_on=true`),
-/// auto-gated strictly to active DLSS + Ray Reconstruction, cleanly disableable
-/// via F10 or the `LARP_RR_RAW=0` kill-switch (`W17E-1` / `W17D-1`).
+/// Evaluates whether `Raw Reflections` should run: default OFF (`menu_on=false`) because
+/// Beer's disabled title spatial filter (`spatial_store=0`) introduces glossy-floor 1-spp
+/// sparkle under DLSS-RR (`BNT-204`/`BNT-205`, +6.7% FPS when off). Auto-gated strictly
+/// to active DLSS + Ray Reconstruction; opt-in via F10 or `LARP_RR_RAW=1`.
 pub fn raw_reflections_active(
     dlss_on: bool,
     rr_on: bool,
@@ -438,7 +439,11 @@ pub fn raw_reflections_active(
         return false;
     }
     if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
-        return !matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no");
+        return match raw.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => true,
+            "0" | "off" | "false" | "no" => false,
+            _ => menu_on,
+        };
     }
     menu_on
 }
@@ -466,16 +471,16 @@ pub(super) fn raw_reflections_status_note(s: &State) -> String {
                 .unwrap_or_else(|| o.wanted.is_some_and(|i| !o.def.choices[i].text.eq_ignore_ascii_case("off")))
         });
     let env_override = std::env::var("LARP_RR_RAW").ok();
-    let menu_on = start("raw_reflections").is_none_or(|idx| current(s, idx) == 0);
+    let menu_on = start("raw_reflections").is_some_and(|idx| current(s, idx) == 1);
     let vram_bytes = larp_gpu::probe_max_vram_bytes();
     if !dlss_on || !rr_on {
         "Gated\tInactive until both DLSS and Ray Reconstruction are active.".to_owned()
     } else if !raw_reflections_vram_ok(vram_bytes, env_override.as_deref()) {
         "Gated\tAuto-disabled on <=6 GiB VRAM GPUs to prevent OOM/TDR (+380 MB); set LARP_RR_RAW=1 to force.".to_owned()
     } else if raw_reflections_active(dlss_on, rr_on, env_override.as_deref(), menu_on) {
-        "Active\tFull-res raw RT reflections fed directly to DLSS Ray Reconstruction; set Off or LARP_RR_RAW=0 to disable.".to_owned()
+        "Active\tOpt-in full-res raw RT reflections fed directly to DLSS Ray Reconstruction (may sparkle on glossy concrete, BNT-204/205); set Off or LARP_RR_RAW=0 for stock filter.".to_owned()
     } else {
-        "Disabled\tTurned off by menu setting or LARP_RR_RAW=0 kill-switch.".to_owned()
+        "Off (default)\tStock title spatial reflection filter feeds DLSS Ray Reconstruction (cleanest & fastest); set On or LARP_RR_RAW=1 to opt in.".to_owned()
     }
 }
 
@@ -964,9 +969,9 @@ mod tests {
     }
 
     #[test]
-    fn raw_reflections_is_default_on_gated_to_dlss_plus_rr_and_kill_switchable() {
+    fn raw_reflections_is_default_off_opt_in_gated_to_dlss_plus_rr() {
         let rr = &STARTS[start("raw_reflections").expect("raw_reflections in STARTS")];
-        assert_eq!(rr.values[0].0, "1");
+        assert_eq!(rr.values[0].0, "0");
         assert_eq!(rr.first, Some("LARP_RR_RAW"));
 
         assert!(!raw_reflections_active(false, false, None, true));
@@ -976,6 +981,8 @@ mod tests {
         assert!(!raw_reflections_active(true, true, None, false));
         assert!(!raw_reflections_active(true, true, Some("0"), true));
         assert!(!raw_reflections_active(true, true, Some("off"), true));
+        assert!(!raw_reflections_active(true, true, Some("auto"), false));
+        assert!(raw_reflections_active(true, true, Some("auto"), true));
         assert!(raw_reflections_active(true, true, Some("1"), false));
         // BNT-187: auto-gate <=6 GiB GPUs off unless explicitly forced on.
         assert!(!raw_reflections_vram_ok(Some(6 << 30), None));
