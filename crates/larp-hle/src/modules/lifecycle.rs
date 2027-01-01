@@ -152,6 +152,27 @@ const SIZE_MOVE_HEARTBEAT_MS: u32 = 1_000;
 const WM_POPUPSYSTEMMENU: u32 = 0x0313;
 
 static WATCHDOG_HEARTBEAT_FN: AtomicUsize = AtomicUsize::new(0);
+/// Nesting depth of active modal move/size or menu loops (`B-09`).
+static MODAL_LOOP_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+fn enter_modal_loop(hwnd: HWND) {
+    if MODAL_LOOP_DEPTH.fetch_add(1, Ordering::AcqRel) == 0 {
+        larp_gpu::watchdog::set_title_window_held(true);
+        // SAFETY: valid hooked window on its owning thread.
+        unsafe { wm::SetTimer(hwnd, SIZE_MOVE_TIMER_ID, SIZE_MOVE_HEARTBEAT_MS, None) };
+    }
+}
+
+fn exit_modal_loop(hwnd: HWND) {
+    let prev = MODAL_LOOP_DEPTH.fetch_update(Ordering::AcqRel, Ordering::Acquire, |d| {
+        Some(d.saturating_sub(1))
+    });
+    if prev == Ok(1) {
+        // SAFETY: valid hooked window on its owning thread.
+        unsafe { wm::KillTimer(hwnd, SIZE_MOVE_TIMER_ID) };
+        larp_gpu::watchdog::set_title_window_held(false);
+    }
+}
 
 /// Registers the title's watchdog heartbeat callback (`title+0x221_59F0`,
 /// `extern "C" fn()`) fired once per second during `WM_ENTERSIZEMOVE` so
@@ -620,14 +641,14 @@ extern "system" fn window_proc(
     if is_modal_menu_message(message, wparam) {
         return 0;
     }
-    // Keep RAGE's watchdog alive while Windows owns the modal drag/resize loop.
-    if message == wm::WM_ENTERSIZEMOVE {
-        // SAFETY: valid hooked window on its owning thread.
-        unsafe { wm::SetTimer(hwnd, SIZE_MOVE_TIMER_ID, SIZE_MOVE_HEARTBEAT_MS, None) };
+    // Keep RAGE's watchdog alive while Windows owns a modal drag/resize or menu loop (`B-09`).
+    if message == wm::WM_ENTERSIZEMOVE || message == wm::WM_ENTERMENULOOP {
+        enter_modal_loop(hwnd);
     } else if message == wm::WM_EXITSIZEMOVE {
-        // SAFETY: valid hooked window on its owning thread.
-        unsafe { wm::KillTimer(hwnd, SIZE_MOVE_TIMER_ID) };
+        exit_modal_loop(hwnd);
         save_window_geom_if_windowed(hwnd);
+    } else if message == wm::WM_EXITMENULOOP {
+        exit_modal_loop(hwnd);
     } else if message == wm::WM_TIMER && wparam == SIZE_MOVE_TIMER_ID {
         feed_watchdog_during_sizemove();
         return 0;

@@ -23,7 +23,22 @@ static SLOTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static LAST_PRESENT_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
 static DUMPED_ONCE: AtomicBool = AtomicBool::new(false);
+static TITLE_WINDOW_HELD: AtomicBool = AtomicBool::new(false);
 static EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// Marks whether the title's window thread is currently inside a modal drag/size
+/// or menu loop (`WM_ENTERSIZEMOVE`/`WM_ENTERMENULOOP`, `B-09`) so the render
+/// watchdog suppresses false stall warnings while Windows pauses the loop.
+#[inline]
+pub fn set_title_window_held(held: bool) {
+    TITLE_WINDOW_HELD.store(held, Ordering::Release);
+}
+
+/// True while Windows owns a modal move/size or menu loop on the title window.
+#[inline]
+pub fn title_window_held() -> bool {
+    TITLE_WINDOW_HELD.load(Ordering::Acquire)
+}
 
 // Lock-free DirectStorage I/O stall attribution counters (BNT-210 / re-opened BNT-198).
 static IO_INFLIGHT: AtomicU64 = AtomicU64::new(0);
@@ -143,7 +158,7 @@ fn monitor() {
     loop {
         std::thread::sleep(Duration::from_secs(2));
         let last = LAST_PRESENT_MS.load(Ordering::Relaxed);
-        if last == 0 || crate::pipeline::holding_input() {
+        if last == 0 || crate::pipeline::holding_input() || title_window_held() {
             continue;
         }
         let now = now_ms();
