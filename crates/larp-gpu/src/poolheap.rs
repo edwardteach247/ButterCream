@@ -2629,6 +2629,39 @@ fn left(layout: &Replaced) -> usize {
 /// across upscaler / mode switches.
 struct Evicted(Vec<ID3D12Heap>);
 
+// SAFETY: D3D12 heaps are free-threaded, and held here by their COM refcount.
+unsafe impl Send for Evicted {}
+
+impl Evicted {
+    /// Do not evict: a pre-recorded list may still reference resources placed
+    /// in these heaps. Release our heap references off-thread so each heap
+    /// stays resident until its last resource goes.
+    fn stay(mut self, why: &str) {
+        let heaps = std::mem::take(&mut self.0);
+        if !heaps.is_empty() {
+            COUNT[NOT_EVICTED].fetch_add(1, Relaxed);
+            tracing::info!(
+                "alias pool: the heaps of a replaced layout are not evicted: {why}; they go with their last resource"
+            );
+            heap_dropper::drop_heaps(heaps);
+        }
+    }
+}
+
+/// Dispatches a deferred eviction outcome from `crate::listgate::after`.
+#[inline]
+fn route_evicted<T>(
+    waited: crate::listgate::Waited,
+    item: T,
+    on_ready: impl FnOnce(T),
+    on_given_up: impl FnOnce(T),
+) {
+    match waited {
+        crate::listgate::Waited::Out => on_ready(item),
+        crate::listgate::Waited::GivenUp => on_given_up(item),
+    }
+}
+
 /// Whether a replaced layout's heaps may be `Evict()`-ed safely after GPU
 /// retirement (`47-clancy-larp a05a56c` + `e288abe`): requires `evict_enabled`,
 /// `left_refs > 0` (zombie COM references still pin the heap), and
@@ -2704,9 +2737,20 @@ impl Ended {
             "freed once in-flight lists land"
         } else if can_evict_replaced(evict_on(), self.left, self.live_tokens) {
             // Live zombie COM refs still hold these heaps, but zero layer
-            // `PlacementToken`s remain; schedule GPU-retired `Evict()`.
-            crate::host::retire_as(crate::host::Retiring::PlacedHeap, bytes, Evicted(heaps));
-            "not freed, evicted once in-flight lists land"
+            // `PlacementToken`s remain. Wait for every pre-recorded list
+            // (including copy/clear-only lists even when `LARP_HOLD_FREED=0`)
+            // before scheduling GPU-retired `Evict()`; give up after 10 s so
+            // an unsubmitted list never causes `Evict()` under live references.
+            let evicted = Evicted(heaps);
+            crate::listgate::after(move |waited| {
+                route_evicted(
+                    waited,
+                    evicted,
+                    |evicted| crate::host::retire_as(crate::host::Retiring::PlacedHeap, bytes, evicted),
+                    |evicted| evicted.stay("a list the title recorded before was neither submitted nor reset"),
+                );
+            });
+            "not freed, evicted once pre-recorded and in-flight lists land"
         } else {
             COUNT[NOT_EVICTED].fetch_add(1, Relaxed);
             heap_dropper::drop_heaps(heaps);
@@ -6063,6 +6107,32 @@ mod tests {
         assert!(!parse_alias_evict(Some("0"), Some("1")));
         assert!(!parse_alias_evict(None, Some("0")));
         assert!(parse_alias_evict(Some("1"), Some("0")));
+
+        // `Evicted` must be `Send` for `listgate::after`, and timeout cancels eviction
+        // without calling `device.Evict()` or bumping `NOT_EVICTED` for empty vecs.
+        fn assert_send<T: Send>() {}
+        assert_send::<super::Evicted>();
+        let mut ready = false;
+        let mut given_up = false;
+        super::route_evicted(
+            crate::listgate::Waited::Out,
+            (),
+            |()| ready = true,
+            |()| given_up = true,
+        );
+        assert!(ready && !given_up);
+        let mut ready = false;
+        let mut given_up = false;
+        super::route_evicted(
+            crate::listgate::Waited::GivenUp,
+            (),
+            |()| ready = true,
+            |()| given_up = true,
+        );
+        assert!(!ready && given_up);
+        let before = super::COUNT[super::NOT_EVICTED].load(Ordering::Relaxed);
+        super::Evicted(Vec::new()).stay("empty test");
+        assert_eq!(super::COUNT[super::NOT_EVICTED].load(Ordering::Relaxed), before);
 
         let mut d2 = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,

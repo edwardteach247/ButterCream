@@ -73,6 +73,7 @@ mod hostmem;
 mod ownedslab;
 pub mod onewriter;
 mod placedrt;
+mod listgate;
 mod poolheap;
 mod residency;
 pub mod heapfeed;

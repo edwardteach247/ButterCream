@@ -734,6 +734,10 @@ pub fn run(
     // and guard vehicle GPU buffer pool free-list walks & double-allocs (vehfree + vehlock).
     crate::jobpool::install(&hash, image.base());
     crate::poolfix::install(&hash, image.base());
+    // SAFETY: mapped title image; no title thread runs yet. Expands the stock
+    // 18 MiB material-constant heap into R3's unused ~9 MiB tail when poolfix's
+    // +46 MiB matcb growth is inactive (`W37-A21`, 0 extra alloc).
+    unsafe { crate::record_room::install_constant_room(&hash, image.base()) };
     if build.is_some() {
         let db = larp_loader::larp_titledb::TitleDb::retail_1_0_2_1();
         if let (Some(made), Some(maker)) = (

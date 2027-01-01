@@ -238,10 +238,92 @@ pub mod queue_turn {
     pub const END: [u8; 11] = [0x48, 0x83, 0xc4, 0x20, 0x5b, 0x5d, 0x5f, 0x5e, 0x41, 0x5e, 0xc3];
 }
 
+// ---------------------------------------------------------------------------
+// `apps/larp/src/record_room.rs` (`W37-A21`, `02-larpcity 8003180e3` `#1635`)
+// ---------------------------------------------------------------------------
+
+/// Retail `1.0.2.1` material-constant heap layout & maker guards.
+///
+/// Expands the stock `18 MiB` material-constant heap into the unused `~9 MiB`
+/// tail of the pre-committed R3 region (`~27 MiB`, zero extra allocation) when
+/// `poolfix`'s `+46 MiB` (`18 -> 64 MiB`) R3 slab growth is not active.
+/// The unsafe last-MiB block-reuse fallback is intentionally excluded.
+pub mod constant_room {
+    /// `call 0x05AC_F0E0` inside `FUN_140cc8170` that initializes the heap.
+    pub const MAKES_AT: usize = 0x00CC_8863;
+    pub const MAKES_CALL_ORIG: [u8; 5] = [0xE8, 0x78, 0x68, 0xE0, 0x04];
+
+    /// 48-byte window around [`MAKES_AT`] (`0x00CC_883F..0x00CC_886F`): stores
+    /// heap bytes to [`LAID_BYTES_RVA`], calls [`MAKER_RVA`], reads bytes back.
+    pub const LAYOUT_WINDOW_RVA: usize = 0x00CC_883F;
+    pub const LAYOUT_WINDOW_ORIG: [u8; 48] = [
+        0x48, 0x8B, 0x54, 0x24, 0x78, 0x48, 0x8B, 0x74, 0x24, 0x48, 0x48, 0x85, 0xD2, 0x74, 0x21,
+        0x49, 0x8D, 0x0C, 0x2F, 0x48, 0x89, 0x15, 0x2F, 0x5B, 0xAE, 0x06, 0x48, 0x89, 0x0D, 0x20,
+        0x5B, 0xAE, 0x06, 0xC5, 0xF8, 0x77, 0xE8, 0x78, 0x68, 0xE0, 0x04, 0x48, 0x03, 0x2D, 0x19,
+        0x5B, 0xAE, 0x06,
+    ];
+    pub const LAYOUT_WINDOW_FNV: u64 = 0x73E3_D4CF_2A50_BF65;
+
+    /// Material-constant heap maker `(heap, bytes)` called at [`MAKES_AT`].
+    pub const MAKER_RVA: usize = 0x05AC_F0E0;
+    pub const MAKER_ORIG: [u8; 21] = [
+        0x48, 0x83, 0xEC, 0x28, 0xE8, 0x17, 0x00, 0x00, 0x00, 0xC6, 0x05, 0xF0, 0xF0, 0xB3, 0x01,
+        0x01, 0x48, 0x83, 0xC4, 0x28, 0xC3,
+    ];
+    pub const MAKER_FNV: u64 = 0xEF9B_C41F_1A07_68A9;
+
+    /// Secondary verification spans (FNV-1a 64-bit, exact retail `1.0.2.1`).
+    pub const INIT_WORDS_RVA: usize = 0x05AC_F100;
+    pub const INIT_WORDS_LEN: usize = 0x58;
+    pub const INIT_WORDS_FNV: u64 = 0x4360_25B7_B9BB_F67F;
+
+    pub const ALLOC_RVA: usize = 0x000F_9F00;
+    pub const ALLOC_LEN: usize = 0x1B0;
+    pub const ALLOC_FNV: u64 = 0xBAC6_E52E_40EF_44CB;
+
+    pub const FREE_RVA: usize = 0x04FB_0330;
+    pub const FREE_LEN: usize = 0x50;
+    pub const FREE_FNV: u64 = 0x1819_86E7_8645_F48E;
+
+    /// Retail `.data`/`.bss` globals read/written during R3 layout.
+    pub const LAID_BYTES_RVA: usize = 0x077A_E388;
+    pub const REGION_BASE_RVA: usize = 0x077A_EB08;
+    pub const REGION_SIZE_RVA: usize = 0x077A_EB18;
+
+    /// Stock R3 reservation (`47 MiB`) and `poolfix`-without-`matcb` (`47 + 4 MiB`).
+    pub const STOCK_REGION_SIZE: usize = 49_283_072;
+    pub const POOLFIX_R3_EXTRA_BYTES: usize = 4 << 20;
+    pub const KNOWN_REGION_SIZES: [usize; 2] = [
+        STOCK_REGION_SIZE,
+        STOCK_REGION_SIZE + POOLFIX_R3_EXTRA_BYTES,
+    ];
+
+    /// Stock material-constant heap size (`18 MiB`), alignment unit, and page step.
+    pub const STOCK_MATCB_BYTES: usize = 18 << 20;
+    pub const PAGE: usize = 64 << 10;
+    pub const UNIT: usize = 16;
+    /// Reserve full space for the 40,000-entry 48-byte draw record pool plus one page.
+    pub const RECORD48_MOST: usize = 40_000;
+    pub const RECORD48_SIZE: usize = 48;
+    /// Reserved tail kept behind the expanded material-constant heap.
+    pub const RECORD48_RESERVE_BYTES: usize = RECORD48_MOST * RECORD48_SIZE + PAGE;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::rvadb::{RETAIL_1_0_2_1_IMAGE_BASE, resolve_rva, retail_va, retail_va_u64};
+
+    fn fnv1a64(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3)
+        })
+    }
+
+    fn decode_rel32(site: usize, len: usize, disp: [u8; 4]) -> usize {
+        site.wrapping_add(len)
+            .wrapping_add_signed(i32::from_le_bytes(disp) as isize)
+    }
 
     #[test]
     fn retail_apps_rvas_match_preferred_vas() {
@@ -264,5 +346,54 @@ mod tests {
         );
         assert_eq!(queue_turn::FULL_AT + queue_turn::FULL.len(), queue_turn::WAIT_AT);
         assert_eq!(queue_turn::WAIT_AT + queue_turn::WAIT.len(), queue_turn::END_AT);
+    }
+
+    #[test]
+    fn constant_room_byte_guards_and_targets_match_retail() {
+        let call_off = constant_room::MAKES_AT - constant_room::LAYOUT_WINDOW_RVA;
+        assert_eq!(call_off, 0x24);
+        assert_eq!(
+            &constant_room::LAYOUT_WINDOW_ORIG[call_off..call_off + 5],
+            &constant_room::MAKES_CALL_ORIG
+        );
+        assert_eq!(
+            decode_rel32(
+                constant_room::MAKES_AT,
+                5,
+                constant_room::MAKES_CALL_ORIG[1..5].try_into().unwrap()
+            ),
+            constant_room::MAKER_RVA
+        );
+        assert_eq!(
+            decode_rel32(
+                constant_room::LAYOUT_WINDOW_RVA + 0x13,
+                7,
+                constant_room::LAYOUT_WINDOW_ORIG[0x16..0x1A].try_into().unwrap()
+            ),
+            constant_room::LAID_BYTES_RVA
+        );
+        assert_eq!(
+            decode_rel32(
+                constant_room::LAYOUT_WINDOW_RVA + 0x29,
+                7,
+                constant_room::LAYOUT_WINDOW_ORIG[0x2C..0x30].try_into().unwrap()
+            ),
+            constant_room::LAID_BYTES_RVA
+        );
+        assert_eq!(
+            decode_rel32(
+                constant_room::MAKER_RVA + 4,
+                5,
+                constant_room::MAKER_ORIG[5..9].try_into().unwrap()
+            ),
+            constant_room::INIT_WORDS_RVA
+        );
+        assert_eq!(fnv1a64(&constant_room::LAYOUT_WINDOW_ORIG), constant_room::LAYOUT_WINDOW_FNV);
+        assert_eq!(fnv1a64(&constant_room::MAKER_ORIG), constant_room::MAKER_FNV);
+        assert_eq!(retail_va(constant_room::MAKES_AT), 0x1_40CC_8863);
+        assert_eq!(retail_va(constant_room::MAKER_RVA), 0x1_45AC_F0E0);
+        // Zero TLS `mov r64, gs:[0x58]` patterns inside exact byte windows.
+        assert!(!constant_room::LAYOUT_WINDOW_ORIG.windows(3).any(|w| w == [0x65, 0x48, 0x8B]));
+        assert!(!constant_room::MAKER_ORIG.windows(3).any(|w| w == [0x65, 0x48, 0x8B]));
     }
 }

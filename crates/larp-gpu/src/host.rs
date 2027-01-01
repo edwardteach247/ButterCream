@@ -4665,6 +4665,8 @@ fn sweep() {
     tick();
     // Staged views, every few frames (`crate::descriptor::stage`).
     crate::descriptor::stage::sweep();
+    // Expire any alias-pool heap evictions that waited >10 s for unsubmitted lists.
+    crate::listgate::frame();
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -11170,6 +11172,10 @@ pub(crate) struct HostList {
     /// `W12A-5a`: live-list serial held in [`LIVE_LISTS`] while this list is
     /// open/unreleased on AMD (`0` on NVIDIA/Intel -> zero cost).
     live_stamp: std::sync::atomic::AtomicU64,
+    /// Unconditional membership token in [`crate::listgate`] so `poolheap`
+    /// never evicts replaced alias heaps while a pre-recorded copy/clear-only
+    /// list remains unsubmitted (even when `LARP_HOLD_FREED=0`).
+    eviction_hold: crate::listgate::AtomicHeld,
     /// Moved wherever `Deferred::refreshed` is emptied while the list
     /// records: with [`HostList::id`], [`HostList::refresh_key`].
     refresh_epoch: std::sync::atomic::AtomicU64,
@@ -11237,6 +11243,7 @@ impl Drop for HostList {
                 "tail_overlap: HostList::Drop timed out waiting for TailQueue::done (NS3-9.2)"
             );
         }
+        self.eviction_hold.leave();
         let stamp = *self.live_stamp.get_mut();
         if stamp != 0 {
             live_list_end(stamp);
@@ -15666,6 +15673,7 @@ pub(crate) struct DeferredReap {
     dynamic: Vec<(usize, u32, u32)>,
     live_serials: Vec<u64>,
     retire_live_stamps: Vec<u64>,
+    eviction_gens: Vec<u64>,
     buffer_reads: Vec<crate::descriptor::host::BufferRead>,
     indirect_spares: Vec<(ID3D12Resource, u64)>,
 }
@@ -15722,6 +15730,13 @@ impl DeferredReap {
         }
     }
 
+    #[inline]
+    fn push_eviction_gen(&mut self, generation: u64) {
+        if generation != 0 {
+            self.eviction_gens.push(generation);
+        }
+    }
+
     pub(crate) fn upload_bytes(&self) -> usize {
         self.upload_bytes
     }
@@ -15741,6 +15756,10 @@ impl DeferredReap {
         if !self.retire_live_stamps.is_empty() {
             live_list_end_batch(&self.retire_live_stamps);
             self.retire_live_stamps.clear();
+        }
+        if !self.eviction_gens.is_empty() {
+            crate::listgate::leave_batch(&self.eviction_gens);
+            self.eviction_gens.clear();
         }
         if !self.chunks.is_empty() {
             give_chunks(std::mem::take(&mut self.chunks));
@@ -22365,6 +22384,7 @@ impl Host {
                 card_fills: Mutex::default(),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 live_stamp: std::sync::atomic::AtomicU64::new(0),
+                eviction_hold: crate::listgate::AtomicHeld::new(),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 has_mdei_pre: std::sync::atomic::AtomicBool::new(false),
@@ -31604,13 +31624,19 @@ impl Host {
         let jt_pub0 = jprof.then(std::time::Instant::now);
         let lists_count = order.len().max(1);
         let mut submitted_live_stamps: Vec<u64> = Vec::new();
-        if retire_hold_any() {
-            for det in &lists {
-                if let Some(h) = det.as_host() {
+        let mut submitted_eviction_gens: Vec<u64> = Vec::new();
+        let hold_any = retire_hold_any();
+        for det in &lists {
+            if let Some(h) = det.as_host() {
+                if hold_any {
                     let stamp = h.take_live_stamp();
                     if stamp != 0 {
                         submitted_live_stamps.push(stamp);
                     }
+                }
+                let generation = h.eviction_hold.take();
+                if generation != 0 {
+                    submitted_eviction_gens.push(generation);
                 }
             }
         }
@@ -31650,6 +31676,9 @@ impl Host {
         // (Win32 `SetEvent`), and `relay_wait(WHY_MOST)` so `execute_present_copy`
         // and the other queue never block behind post-enqueue work or the 256-list cap (`V4-A6`/`V6-E1`).
         release_submission_lock(submitted);
+        if !submitted_eviction_gens.is_empty() {
+            crate::listgate::leave_batch(&submitted_eviction_gens);
+        }
         crate::relaywatch::note_submit();
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         wake_relay_for_queue(flight_q);
@@ -32155,8 +32184,12 @@ impl Host {
             lists_count: 1,
         }));
         PUSHED_MAX.fetch_max(this_submission, Ordering::Release);
+        let eviction_gen = list.eviction_hold.take();
         list.end_live_stamp_submitted();
         drop(submitted);
+        if eviction_gen != 0 {
+            crate::listgate::leave_batch(&[eviction_gen]);
+        }
         crate::relaywatch::note_submit();
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         wake_relay_for_queue(crate::queues::GRAPHICS);
@@ -35140,6 +35173,16 @@ impl Host {
                 HOLD_FREED_STAGE0[HF_ENDED_SUBMIT].fetch_add(n, Ordering::Relaxed);
             }
         }
+        let mut eviction_gens: Vec<u64> = Vec::new();
+        for list in runs {
+            let generation = list.eviction_hold.take();
+            if generation != 0 {
+                eviction_gens.push(generation);
+            }
+        }
+        if !eviction_gens.is_empty() {
+            crate::listgate::leave_batch(&eviction_gens);
+        }
         bury(this_submission);
     }
 
@@ -35906,11 +35949,16 @@ impl HostList {
         self.closed_side(LEASE_LIST);
         self.finish_record_cache();
         direct_recorder::record_real_title_close();
-        if self.live_stamp.load(Ordering::Relaxed) != 0 && self.is_empty_for_retire() {
-            let stamp = self.live_stamp.swap(0, Ordering::AcqRel);
-            if stamp != 0 {
-                live_list_end(stamp);
-                HOLD_FREED_STAGE0[HF_ENDED_EMPTY_CLOSE].fetch_add(1, Ordering::Relaxed);
+        let has_stamp = self.live_stamp.load(Ordering::Relaxed) != 0;
+        let has_eviction_hold = self.eviction_hold.is_active();
+        if (has_stamp || has_eviction_hold) && self.is_empty_for_retire() {
+            self.eviction_hold.leave();
+            if has_stamp {
+                let stamp = self.live_stamp.swap(0, Ordering::AcqRel);
+                if stamp != 0 {
+                    live_list_end(stamp);
+                    HOLD_FREED_STAGE0[HF_ENDED_EMPTY_CLOSE].fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -35980,6 +36028,7 @@ impl HostList {
         // empty/state-only lists acquire a live stamp lazily on their first GPU
         // command or resource hold (`ensure_live_stamp`). Still clear any stale
         // stamp left from a prior recording if `open()` was called without `clear()`.
+        self.eviction_hold.leave();
         end_live_stamp_slot(&self.live_stamp);
         self.mesh_bound.store(false, Ordering::Relaxed);
         if crate::legacy::is_active() {
@@ -36062,6 +36111,10 @@ impl HostList {
         let stamp = std::mem::replace(self.live_stamp.get_mut(), 0);
         if stamp != 0 {
             reap.push_retire_live(stamp);
+        }
+        let eviction_gen = self.eviction_hold.take_mut();
+        if eviction_gen != 0 {
+            reap.push_eviction_gen(eviction_gen);
         }
         self._alive.used_owned();
         *self.id.get_mut() = new_id;
@@ -36581,15 +36634,19 @@ impl HostList {
     /// Ends this list's live-list retirement stamp once closed and known idle
     /// (never submitted, or its last GPU submission has finished).
     pub(crate) fn end_live_stamp(&self) {
+        self.eviction_hold.leave();
         end_live_stamp_slot(&self.live_stamp);
     }
 
     /// Lazily pins `LIVE_LISTS` on the first GPU command or resource hold recorded
-    /// into this list (`NS3-1.2`). Steady-state cost after first command: one
-    /// relaxed L1-hot atomic load + predicted-not-taken branch.
+    /// into this list (`NS3-1.2`), and unconditionally counts the list in
+    /// [`crate::listgate`] so `poolheap` never evicts replaced heaps out from
+    /// under a pre-recorded copy/clear-only list. Steady-state cost after first
+    /// command: two relaxed L1-hot atomic loads + predicted-not-taken branches.
     #[inline(always)]
     #[track_caller]
     fn ensure_live_stamp(&self) {
+        self.eviction_hold.enter();
         if self.live_stamp.load(Ordering::Relaxed) == 0 && retire_hold_any() {
             self.ensure_live_stamp_cold();
         }
@@ -36620,6 +36677,7 @@ impl HostList {
 
     #[inline]
     fn end_live_stamp_submitted(&self) {
+        self.eviction_hold.leave();
         let stamp = self.take_live_stamp();
         if stamp != 0 {
             live_list_end(stamp);
@@ -36658,6 +36716,10 @@ impl HostList {
             if stamp != 0 {
                 reap.push_retire_live(stamp);
             }
+        }
+        let eviction_gen = self.eviction_hold.take();
+        if eviction_gen != 0 {
+            reap.push_eviction_gen(eviction_gen);
         }
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);

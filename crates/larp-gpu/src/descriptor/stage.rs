@@ -6648,6 +6648,7 @@ fn range(view: &View) -> Option<(u64, u64)> {
 /// the sets of threads that make views no more. Called before a submission
 /// starts, by the thread that submits.
 pub(crate) fn sweep() {
+    crate::listgate::frame();
     static SWEPT: AtomicU64 = AtomicU64::new(0);
     let frame = crate::frame::current();
     let last = SWEPT.load(Relaxed);
