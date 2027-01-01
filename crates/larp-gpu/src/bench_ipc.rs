@@ -802,6 +802,9 @@ fn on_frame_end_active(now_unix_ms: u64, world_frames: u64) {
                 crate::pipeline::blobs::end();
                 crate::shader_cache::flush();
                 crate::hdrauto::restore();
+                // BNT-207: wait (bounded) for submitted GPU work so `ExitProcess` does not
+                // abort DLSS-RR Tensor Core kernels mid-flight (`nvlddmkm` ID 13/153).
+                crate::host::drain_queues_before_exit(2000);
                 std::process::exit(0);
             });
         }

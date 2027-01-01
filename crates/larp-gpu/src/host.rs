@@ -43714,6 +43714,55 @@ impl Drop for LocalFenceEvent {
     }
 }
 
+/// Best-effort bounded wait for all submitted host GPU queues to finish before
+/// `bench_ipc` calls `std::process::exit(0)` (`BNT-207`). Prevents `ExitProcess`
+/// from tearing down D3D12 while NVIDIA DLSS-RR Tensor Core kernels are still
+/// in flight (observed 3/3 as 50x `nvlddmkm` ID 13 + 3x ID 153 on RTX 3080 Ti).
+pub(crate) fn drain_queues_before_exit(timeout_ms: u32) {
+    if timeout_ms == 0 || lost() || crate::draw::is_null_exec() {
+        return;
+    }
+    let Some(host) = host_if_initialized() else {
+        return;
+    };
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
+    // SAFETY: plain anonymous auto-reset event owned by this function.
+    let Ok(ev) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        return;
+    };
+    for q in 0..host.fences.len() {
+        if lost() {
+            break;
+        }
+        let target = host.signalled[q].load(Ordering::Acquire);
+        if target == 0 {
+            continue;
+        }
+        // SAFETY: `ID3D12Fence::GetCompletedValue` is free-threaded.
+        let cur = unsafe { host.fences[q].GetCompletedValue() };
+        if cur >= target || cur == u64::MAX {
+            continue;
+        }
+        let rem = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_millis() as u32;
+        if rem == 0 {
+            break;
+        }
+        // SAFETY: free-threaded `SetEventOnCompletion` with our local event handle.
+        if unsafe { host.fences[q].SetEventOnCompletion(target, ev) }.is_ok() {
+            unsafe {
+                WaitForSingleObject(ev, rem);
+            }
+        }
+    }
+    // SAFETY: valid event handle created above.
+    unsafe {
+        let _ = windows::Win32::Foundation::CloseHandle(ev);
+    }
+}
+
 /// Lock-free bounded GPU fence wait on `host.fences[GRAPHICS]` using a per-thread
 /// auto-reset Win32 event (zero mutex contention; single `GetCompletedValue` fast path).
 fn wait_graphics_fence_bounded(target: u64) {
