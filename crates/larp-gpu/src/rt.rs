@@ -4996,7 +4996,7 @@ impl Drop for LiveSlab {
                 });
             } else {
                 drop(free);
-                crate::host::retire(resource);
+                crate::host::retire_as(crate::host::Retiring::RtStructure, self.cap, resource);
             }
         }
     }
@@ -5556,7 +5556,7 @@ fn take_stale_live<T>(
 pub(crate) fn trim_live_tables() {
     static PREVIOUS: AtomicU64 = AtomicU64::new(0);
     if let Some((_, old)) = take_stale_live(&LIVE, BOTTOMS.load(Ordering::Acquire), &PREVIOUS) {
-        crate::host::retire(old);
+        crate::host::retire_as(crate::host::Retiring::RtStructure, 0, old);
     }
     if let Ok(mut cache) = LIVE_HASH_CACHE.try_lock() {
         cache.last_gpu = None;

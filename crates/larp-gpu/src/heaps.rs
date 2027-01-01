@@ -2172,12 +2172,8 @@ const fn should_bypass_heap_deferral(
     force_sync || (is_card && (flush_active || vram_short))
 }
 
-fn retire_heap_with_bypass(
-    heap: ID3D12Heap,
-    place: crate::hostmem::Place,
-    bytes: u64,
-    force_sync: bool,
-) {
+fn finish_retire_heap(item: RetiredHeap, force_sync: bool) {
+    let RetiredHeap { heap, place, bytes } = item;
     let is_card = matches!(place, crate::hostmem::Place::Card);
     let flush_active = RETIRE_FLUSH_DEPTH.load(Ordering::Acquire) > 0;
     let vram_short = is_card && is_heaps_vram_short();
@@ -2203,6 +2199,41 @@ fn retire_heap_with_bypass(
     if was_empty {
         RETIRE_WAKE.notify_one();
     }
+}
+
+struct SafeRetiredHeap {
+    inner: Option<RetiredHeap>,
+    force_sync: bool,
+}
+
+impl Drop for SafeRetiredHeap {
+    fn drop(&mut self) {
+        if let Some(item) = self.inner.take() {
+            finish_retire_heap(item, self.force_sync);
+        }
+    }
+}
+
+fn retire_heap_with_bypass(
+    heap: ID3D12Heap,
+    place: crate::hostmem::Place,
+    bytes: u64,
+    force_sync: bool,
+) {
+    // Always pass empty placed-buffer heaps through `Retiring::PlacedHeap` so no
+    // `ID3D12Heap` can be destroyed while live command lists, `rt::buildq`, or
+    // submitted GPU fences can still reference a virtual address inside it
+    // (`BNT-138`: RDNA2 `0x887A0006` inside freed `"a heap of placed buffers"`).
+    // Once those clear, `SafeRetiredHeap::drop` hands off to `RETIRE` / `reap_now`
+    // for off-thread paced teardown.
+    crate::host::retire_as(
+        crate::host::Retiring::PlacedHeap,
+        bytes,
+        SafeRetiredHeap {
+            inner: Some(RetiredHeap { heap, place, bytes }),
+            force_sync,
+        },
+    );
 }
 
 fn retire_heap(heap: ID3D12Heap, place: crate::hostmem::Place, bytes: u64) {
@@ -2473,7 +2504,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     }
     crate::made::at("heap of placed buffers", hs);
     crate::hostmem::heap_of_pieces(kind.place(), hs);
-    crate::host::name(&heap, || "a heap of placed buffers".into());
+    crate::host::name(&heap, || format!("a heap of placed buffers ({kind:?})"));
     let mut free = BTreeMap::new();
     let free_bytes = hs - len;
     if free_bytes > 0 {
@@ -3371,9 +3402,7 @@ pub(crate) fn drain_empty_heaps_now(include_pc: bool, is_oom: bool) -> u64 {
     for (kind, heap, place, hs) in to_drop {
         note_heap_gone(kind, hs);
         if is_oom {
-            drop(heap);
-            crate::hostmem::heap_of_pieces_gone(place, hs);
-            COUNT[3].fetch_add(1, Ordering::Relaxed);
+            retire_heap_with_bypass(heap, place, hs, true);
         } else {
             retire_heap(heap, place, hs);
         }
@@ -3639,6 +3668,8 @@ pub(crate) fn buffer(
         });
         return None;
     };
+    let caller = std::panic::Location::caller();
+    crate::host::name(&buffer, || format!("placed buf {used_kind:?} {caller}"));
     attach_piece(buffer, pool, used_kind, number, at, len)
 }
 
@@ -3699,6 +3730,8 @@ pub(crate) fn buffer_enhanced(
         });
         return None;
     };
+    let caller = std::panic::Location::caller();
+    crate::host::name(&buffer, || format!("placed buf2 {used_kind:?} {caller}"));
     attach_piece(buffer, pool, used_kind, number, at, len)
 }
 

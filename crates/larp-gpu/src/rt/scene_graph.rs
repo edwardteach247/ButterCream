@@ -1587,7 +1587,7 @@ impl Drop for InstanceSlab {
                 });
             } else {
                 drop(free);
-                crate::host::retire(resource);
+                crate::host::retire_as(crate::host::Retiring::RtStructure, self.cap, resource);
             }
         }
     }
