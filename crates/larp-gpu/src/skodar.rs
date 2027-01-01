@@ -165,12 +165,16 @@ static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
 /// last said (1 until it says).
 static MOST: AtomicU32 = AtomicU32::new(1);
 
+/// Consecutive valid frames required before (re-)enabling Streamline DLSS-G (`W37-B13`).
+const ENOUGH: u32 = 4;
+
 /// What the options last given say: on, and frames generated to each of the
 /// title's (0 off). One caller at a time.
 struct Given {
     on: bool,
     count: u32,
     generated: u32,
+    ready_frames: u32,
     last_size: [u32; 2],
     last_set: i32,
 }
@@ -179,6 +183,7 @@ static GIVEN: Mutex<Given> = Mutex::new(Given {
     on: false,
     count: 0,
     generated: 0,
+    ready_frames: 0,
     last_size: [0, 0],
     last_set: 0,
 });
@@ -881,7 +886,10 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
     let mut given = given();
     let tagged = match frame {
         Some(f) if count > 0 => {
-            let constants = constants(f);
+            let mut constants = constants(f);
+            if !given.on {
+                constants.reset = abi::TRUE;
+            }
             // SAFETY: constants for this frame and viewport.
             let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
             if code != abi::RESULT_OK {
@@ -937,7 +945,13 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             false
         }
     };
-    let on = tagged && count > 0;
+    if frame.is_some() && tagged && count > 0 {
+        given.ready_frames = given.ready_frames.saturating_add(1);
+    } else {
+        given.ready_frames = 0;
+    }
+    let warming_fg = frame.is_some() && tagged && count > 0 && !given.on && given.ready_frames < ENOUGH;
+    let on = tagged && count > 0 && (given.on || given.ready_frames >= ENOUGH);
     let wanted = if on { count } else { 0 };
     if on != given.on || wanted != given.count || (on && size != given.last_size) {
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
@@ -993,7 +1007,7 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
     let active = given.on;
     let last_set = given.last_set;
     drop(given);
-    if count > 0 && !active {
+    if count > 0 && !active && !warming_fg {
         let why = if frame.is_none() {
             crate::fgresume::Why::NoWorld
         } else if !tagged {
@@ -1106,6 +1120,7 @@ fn rearm() {
     }
     let Some(functions) = FUNCTIONS.get() else { return };
     let mut given = given();
+    given.ready_frames = 0;
     if given.on {
         let mut options = abi::DlssgOptions::new(abi::DLSSG_OFF);
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
@@ -1128,6 +1143,7 @@ pub(crate) fn resizing() {
     }
     let Some(functions) = FUNCTIONS.get() else { return };
     let mut given = given();
+    given.ready_frames = 0;
     if given.on {
         let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
         let viewport = abi::ViewportHandle::new(VIEWPORT);

@@ -2277,7 +2277,7 @@ fn car_field<'a>(
     inputs: &Inputs,
     reset: bool,
     shadow: bool,
-) -> Option<&'a ID3D12Resource> {
+) -> Option<(&'a ID3D12Resource, crate::fgcar::mask::Table<'static>)> {
     static SAID: AtomicBool = AtomicBool::new(false);
     let said = |why: &String| {
         if !SAID.swap(true, Relaxed) {
@@ -4988,6 +4988,7 @@ pub(crate) fn present_with_descs(
     let mut replaced_history = None;
     let mut car = p.car.take();
     let mut old_car = None;
+    let mut car_table = None;
     // SAFETY: our fence; only MVFG tracks table reuse slots.
     let tables_in_use = if generator == Generator::Mvfg {
         p.mvfg_tables.in_use(unsafe { p.fence.GetCompletedValue() })
@@ -5107,6 +5108,10 @@ pub(crate) fn present_with_descs(
                                 reset,
                                 context.patched.interpolation && crate::fgcar::shadow_on(),
                             )
+                            .map(|(field, table)| {
+                                car_table = Some(table);
+                                field
+                            })
                         } else {
                             None
                         };
@@ -5248,6 +5253,10 @@ pub(crate) fn present_with_descs(
                     reset,
                     context.patched.interpolation && crate::fgcar::shadow_on(),
                 )
+                .map(|(field, table)| {
+                    car_table = Some(table);
+                    field
+                })
             } else {
                 None
             };
@@ -5303,9 +5312,18 @@ pub(crate) fn present_with_descs(
     if ran {
         p.mvfg_tables.hold(p.sent, tables_taken);
     }
+    if let Some(mask) = &mut car {
+        mask.finish_frame(car_table.as_ref().filter(|_| ran));
+    }
     p.car = car;
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    p.retire(Box::new((
+        pictures.clone(),
+        inputs.copies.clone(),
+        feature.clone(),
+        hudless.clone(),
+        car_table,
+    )));
     if let Some(old) = replaced_history {
         p.retire(Box::new(old));
     }

@@ -6,7 +6,7 @@
 //! Zero DXC, zero SM6 finite intrinsics. Uses ButterCream's Enhanced Barrier helpers.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, Ordering::{Acquire, Relaxed, Release}};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -38,8 +38,37 @@ const LINES_BYTES: u64 = 3 * ARGUMENTS;
 /// (u4, the lines buffer, is a root descriptor.)
 const TABLE: u32 = 8;
 const SRVS: u32 = 4;
-/// A ring of tables, each in use until its list has run.
-const TABLES: u32 = 32;
+/// One bit per table in the shared heap, held until the recording's fence retires (`W37-C02`).
+const TABLES: u32 = u32::BITS;
+
+/// Lease for one descriptor table in [`Shared::views`], released when its list retires.
+pub(crate) struct Table<'a> {
+    busy: &'a AtomicU32,
+    index: u32,
+}
+
+impl<'a> Table<'a> {
+    fn take(busy: &'a AtomicU32) -> Option<Self> {
+        let mut bits = busy.load(Relaxed);
+        loop {
+            if bits == u32::MAX {
+                return None;
+            }
+            let index = bits.trailing_ones();
+            let next = bits | (1u32 << index);
+            match busy.compare_exchange_weak(bits, next, Acquire, Relaxed) {
+                Ok(_) => return Some(Table { busy, index }),
+                Err(cur) => bits = cur,
+            }
+        }
+    }
+}
+
+impl Drop for Table<'_> {
+    fn drop(&mut self) {
+        self.busy.fetch_and(!(1u32 << self.index), Release);
+    }
+}
 
 /// Stencil: any vehicle part, and a vehicle's body (`stencil & BODY_MASK == BODY`).
 const VEHICLE_STENCIL: u32 = 0x40;
@@ -75,7 +104,7 @@ struct Shared {
     cpu: usize,
     gpu: u64,
     step: u32,
-    next: AtomicU32,
+    busy: AtomicU32,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -167,7 +196,7 @@ impl Shared {
                 root,
                 pipelines,
                 indirect,
-                next: AtomicU32::new(0),
+                busy: AtomicU32::new(0),
             })
         }
     }
@@ -304,8 +333,25 @@ impl Mask {
         self.size
     }
 
-    /// Records this frame's mark into `list`; returns the field, left in [`REST`].
-    pub(crate) fn record(&mut self, list: &ID3D12GraphicsCommandList, f: &Inputs) -> Result<&ID3D12Resource, String> {
+    /// Clears previous-frame mark and camera history when a frame completed without
+    /// recording a mask (e.g. skipped/cut/proxy present), while leaving textures and
+    /// table leases owned by earlier lists untouched (`W37-C02`).
+    pub(crate) fn finish_frame(&mut self, table: Option<&Table<'_>>) {
+        if table.is_none() {
+            self.before_valid = false;
+            self.fov_before = None;
+        }
+    }
+
+    /// Records this frame's mark into `list`; returns the field, left in [`REST`],
+    /// together with the descriptor table lease that must outlive the GPU list.
+    pub(crate) fn record(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        f: &Inputs,
+    ) -> Result<(&ID3D12Resource, Table<'static>), String> {
+        let before_valid = std::mem::take(&mut self.before_valid) && !f.reset;
+        let previous_fov = self.fov_before.take().filter(|_| before_valid);
         let host = crate::host::host().ok_or("no host device")?;
         let device = &host.device;
         let shared = shared(device)?;
@@ -324,11 +370,8 @@ impl Mask {
         if vectors_desc.Width < u64::from(f.vectors_size[0]) || vectors_desc.Height < f.vectors_size[1] {
             return Err("the motion vectors are smaller than their size in use".to_owned());
         }
-        if f.reset {
-            self.before_valid = false;
-            self.fov_before = None;
-        }
-        let zoom = self.fov_before.map_or(1.0, |before| zoom(before, f.fov));
+        let held = Table::take(&shared.busy).ok_or("all mask tables are still in use")?;
+        let zoom = previous_fov.map_or(1.0, |before| zoom(before, f.fov));
         self.fov_before = sane_fov(f.fov).then_some(f.fov);
         let write = self.next;
         let before = 1 - write;
@@ -340,14 +383,14 @@ impl Mask {
             seed_mask: BODY_MASK,
             seed_value: BODY,
             depth_inverted: u32::from(f.depth_inverted),
-            before_valid: u32::from(self.before_valid),
+            before_valid: u32::from(before_valid),
             unit: super::field_unit(f.render),
             zone_unit: super::zone_unit(f.render),
             shadow_zone: u32::from(f.shadow),
             zoom,
         };
 
-        let slot = shared.next.fetch_add(1, Relaxed) % TABLES * TABLE;
+        let slot = held.index * TABLE;
         let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
         let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) };
         let srv = |resource: &ID3D12Resource, format: DXGI_FORMAT, plane: u32, at: u32| {
@@ -435,13 +478,29 @@ impl Mask {
         }
         self.next = before;
         self.before_valid = true;
-        Ok(&self.field)
+        Ok((&self.field, held))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mask_table_waits_for_its_own_list_even_across_masks() {
+        let busy = AtomicU32::new(0);
+        let mut pending: Vec<_> = (0..TABLES).map(|_| Table::take(&busy).expect("a free table")).collect();
+        assert!(Table::take(&busy).is_none());
+        let freed = pending.remove(7);
+        let index = freed.index;
+        drop(freed);
+        let next = Table::take(&busy).expect("one retired list");
+        assert_eq!(next.index, index);
+        assert!(pending.iter().all(|held| held.index != next.index));
+        assert!(Table::take(&busy).is_none());
+        drop((pending, next));
+        assert_eq!(busy.load(Relaxed), 0);
+    }
 
     #[test]
     fn seed_groups_cover_anchor_box_and_all_8_fxc_cs_5_1_passes_compile_without_isfinite() {

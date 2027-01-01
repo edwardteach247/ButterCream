@@ -702,6 +702,8 @@ pub(crate) struct Pending {
     /// Cached per-pipeline `warm-manifest-v2.bin` scope (rules + active replacements +
     /// quad/rect topology) so unrelated replacement edits leave unaffected entries warm.
     entry_scope: OnceLock<[u8; 16]>,
+    /// Whether this pipeline draws once what the title keeps (decoration bake / blend).
+    bakes: OnceLock<bool>,
     /// Intentional `left_out` reason (`LARP_LEAVE_OUT`, AMD workarounds,
     /// `glass_resolve`, etc.) separating policy skips from compile failures.
     left_out_reason: OnceLock<&'static str>,
@@ -1031,6 +1033,7 @@ impl Pending {
             maker_tid: AtomicU32::new(0),
             lazy: AtomicBool::new(false),
             entry_scope: OnceLock::new(),
+            bakes: OnceLock::new(),
             left_out_reason: OnceLock::new(),
         }
     }
@@ -1076,6 +1079,7 @@ impl Pending {
             maker_tid: AtomicU32::new(0),
             lazy: AtomicBool::new(false),
             entry_scope: OnceLock::new(),
+            bakes: OnceLock::new(),
             left_out_reason: OnceLock::new(),
         }
     }
@@ -1114,6 +1118,7 @@ impl Pending {
             maker_tid: AtomicU32::new(0),
             lazy: AtomicBool::new(false),
             entry_scope: OnceLock::new(),
+            bakes: OnceLock::new(),
             left_out_reason: OnceLock::new(),
         }
     }
@@ -1536,8 +1541,21 @@ impl Pending {
     /// results are read by later passes and frames, and the title's
     /// decoration bake draws its characters' skin once, while it loads.
     fn lasting(&self) -> bool {
-        self.computes()
-            || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+        self.computes() || self.bakes()
+    }
+
+    /// Whether it draws something once that the title then keeps: a hash in
+    /// [`crate::draw::BAKE_PIXEL_SHADERS`], or any `PS_BakeDecorations_*` /
+    /// `PS_DecorationBlend_*` pixel shader matched by container name (`W37-A23(c)`,
+    /// adapted from `47-clancy-larp @ 45a05dbc`). Cached once per `Pending`.
+    fn bakes(&self) -> bool {
+        *self.bakes.get_or_init(|| {
+            self.shaders.iter().any(|s| {
+                crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
+                    || (s.stage == "pixel"
+                        && decorates(&s.container.get(crate::memman::Kind::Container)))
+            })
+        })
     }
 
     /// Graphics state for this pipeline, following quad-mask and A/B variants back to
@@ -1588,6 +1606,14 @@ impl Pending {
             .collect();
         named.join(", ")
     }
+}
+
+/// Whether a pixel shader container draws character decorations (`PS_BakeDecorations_*`
+/// or `PS_DecorationBlend_*`) based on the compiler name embedded in the container.
+fn decorates(container: &[u8]) -> bool {
+    [&b"PS_BakeDecorations_"[..], b"PS_DecorationBlend_"]
+        .into_iter()
+        .any(|name| container.windows(name.len()).any(|w| w == name))
 }
 
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None` if
@@ -11192,6 +11218,20 @@ fn late_compile_hashes(shaders: &[Arc<Shader>]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decorates_matches_bake_and_blend_names_only() {
+        for n in 0..4u8 {
+            let bake = format!("DXBC..\0PS_BakeDecorations_{n:04b}_583f45fe\0..").into_bytes();
+            let blend = format!("DXBC..\0PS_DecorationBlend_{n:04b}_ff00f5de\0..").into_bytes();
+            assert!(decorates(&bake));
+            assert!(decorates(&blend));
+        }
+        for name in ["PS_DeferredTextured_c5fd36bb", "PS_Decal_Dynamic_Forward_0123abcd", "PS_Bake"] {
+            let bytes = format!("DXBC..\0{name}\0..").into_bytes();
+            assert!(!decorates(&bytes), "{name}");
+        }
+    }
 
     #[test]
     fn progress_stage_keys_are_distinct_across_phases() {

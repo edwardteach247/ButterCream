@@ -10181,7 +10181,9 @@ fn into_destination(
             return fill(out).map(drop);
         }
         // (None: a page destination, which `execute` fails before.)
-        Some(Destination::Refused) | None => return Err(E_INVALIDARG),
+        Some(Destination::Refused) | None => {
+            return Err(fail(request, E_INVALIDARG, "its destination is no memory to write"));
+        }
     }
     // Opens the guarded blocks. `fill` writes from user mode (a file read is
     // read beside first, see `execute`), so a block guarded again meanwhile
