@@ -463,7 +463,7 @@ fn active_tail_queue(host: &Host) -> Option<(&ID3D12CommandQueue, &ID3D12Fence, 
         return Some((pq, &s.hand, &s.hand_sent, &s.copy_done, &s.copy_done_sent));
     }
     let to = tail_overlap();
-    if to.hybrid_risk || !async_compute_kill_switch_on() || !tail_overlap_kill_switch_on() {
+    if to.hybrid_risk || !tail_overlap_kill_switch_on() {
         return None;
     }
     let tq = to
@@ -864,7 +864,7 @@ impl TailOverlapInputs {
         non_dlss_fg: bool,
     ) -> Self {
         Self {
-            async_compute_enabled: async_compute_kill_switch_on() && tail_overlap_kill_switch_on(),
+            async_compute_enabled: tail_overlap_kill_switch_on(),
             is_hybrid_present_risk: cached_hybrid_present_risk(),
             streamline_window,
             intel_xess_fg: crate::xefg::on() || crate::xefg::wanted_now(),
@@ -1333,6 +1333,46 @@ impl TailOverlapRuntime {
                 p.exposure.defer_mut(),
                 &mut p.counters,
             );
+            if matches!(
+                plan.decision,
+                Some(larp_rendergraph::overlap::OverlapDecision::WaitForEnd(
+                    larp_rendergraph::overlap::ConflictReason::TextureWriteRead
+                ))
+            ) {
+                static WR_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = WR_N.fetch_add(1, Relaxed) + 1;
+                if n <= 16 || n.is_multiple_of(200) {
+                    let raw = p.ledger.collect_conflicts(&desc.touch);
+                    let wr_n = raw
+                        .iter()
+                        .filter(|c| {
+                            c.reason == larp_rendergraph::overlap::ConflictReason::TextureWriteRead
+                        })
+                        .count();
+                    let waw_n = raw
+                        .iter()
+                        .filter(|c| {
+                            c.reason == larp_rendergraph::overlap::ConflictReason::TextureWriteRead
+                                && matches!(c.reader, larp_rendergraph::overlap::ReadKind::Ours)
+                        })
+                        .count();
+                    let sample = raw
+                        .iter()
+                        .find(|c| {
+                            c.reason == larp_rendergraph::overlap::ConflictReason::TextureWriteRead
+                        })
+                        .map(|c| (c.tex_id, c.reader));
+                    tracing::info!(
+                        n,
+                        total = raw.len(),
+                        wr_n,
+                        waw_n,
+                        learned = plan.learned_conflicts,
+                        ?sample,
+                        "tail_overlap: WaitForEnd(TextureWriteRead) breakdown"
+                    );
+                }
+            }
             let flush_job = p
                 .exposure
                 .sync_after_split_plan(plan.exposure_copy_before_tail, plan.exposure_write_plan);

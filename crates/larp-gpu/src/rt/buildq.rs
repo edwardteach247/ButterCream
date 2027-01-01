@@ -726,20 +726,40 @@ fn should_cut_for_work(
     }
 }
 
+static TRC_BY_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TRC_BY_WAITED0: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TRC_BY_WAITED1: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn trc_why_counts() -> (u64, u64, u64) {
+    (
+        TRC_BY_PENDING.load(Ordering::Relaxed),
+        TRC_BY_WAITED0.load(Ordering::Relaxed),
+        TRC_BY_WAITED1.load(Ordering::Relaxed),
+    )
+}
+
 #[inline]
 pub(crate) fn has_any_work_for(is_compute_list: bool) -> bool {
     if PENDING_UNLAUNCHED.load(Ordering::Acquire) > 0 {
+        if super::p78_prof_enabled() {
+            TRC_BY_PENDING.fetch_add(1, Ordering::Relaxed);
+        }
         return true;
     }
     QUEUE.get().and_then(|q| q.as_ref()).is_some_and(|q| {
-        should_cut_for_work(
-            0,
-            q.signaled.load(Ordering::Acquire),
-            q.waited[0].load(Ordering::Acquire),
-            q.waited[1].load(Ordering::Acquire),
-            q.shared_host_compute,
-            is_compute_list,
-        )
+        let sig = q.signaled.load(Ordering::Acquire);
+        let w0 = q.waited[0].load(Ordering::Acquire);
+        let w1 = q.waited[1].load(Ordering::Acquire);
+        let cut = should_cut_for_work(0, sig, w0, w1, q.shared_host_compute, is_compute_list);
+        if cut && super::p78_prof_enabled() {
+            if !is_compute_list {
+                TRC_BY_WAITED0.fetch_add(1, Ordering::Relaxed);
+            } else {
+                TRC_BY_WAITED1.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        cut
     })
 }
 

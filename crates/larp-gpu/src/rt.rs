@@ -14999,6 +14999,7 @@ fn maybe_log_p78_rt_prof() {
     let gin = P78_RT_PROF.g_insp_ns.load(Ordering::Relaxed) as f64 / 1e6;
     let w_ms = |k: usize| P78_RT_PROF.wait_slow_ns[k].load(Ordering::Relaxed) as f64 / 1e6;
     let w_c = |k: usize| P78_RT_PROF.wait_slow_calls[k].load(Ordering::Relaxed);
+    let (trc_p, trc_w0, trc_w1) = buildq::trc_why_counts();
     tracing::info!(
         built_calls = bc,
         built_prep_ms = format_args!("{prep:.1}"),
@@ -15012,7 +15013,7 @@ fn maybe_log_p78_rt_prof() {
         sh_cache = format_args!("{sh_hits}/{sh_total} ({sh_pct:.1}%)"),
         jh_sub = format_args!("tlas={jh_tlas_ms:.1}ms read={jh_read_ms:.1}ms geom={jh_geom_ms:.1}ms hash={jh_hash_ms:.1}ms sh_miss={sh_miss_ms:.1}ms"),
         g_sub = format_args!("xf={gx:.1} hdr={gh:.1} vb={gv:.1} ib={gi:.1} insp={gin:.1}"),
-        rt_bnd = format_args!("{bnd_c}(u={bnd_u},ih={bnd_ih},nl={bnd_nl})/{bnd_tot:.1}ms mdei={bnd_mdei:.1} fresh={bnd_fresh:.1} close={bnd_close:.1} replay={bnd_replay:.1} pend={bnd_pend:.1} callers=[bnd={}/{:.1},trc={}/{:.1},oth={}/{:.1}]", bc_c(0), bc_ms(0), bc_c(1), bc_ms(1), bc_c(2), bc_ms(2)),
+        rt_bnd = format_args!("{bnd_c}(u={bnd_u},ih={bnd_ih},nl={bnd_nl})/{bnd_tot:.1}ms mdei={bnd_mdei:.1} fresh={bnd_fresh:.1} close={bnd_close:.1} replay={bnd_replay:.1} pend={bnd_pend:.1} callers=[bnd={}/{:.1},trc={}/{:.1},oth={}/{:.1}] trc_why=[p={trc_p},w0={trc_w0},w1={trc_w1}]", bc_c(0), bc_ms(0), bc_c(1), bc_ms(1), bc_c(2), bc_ms(2)),
         sync_rec_calls = sc,
         sync_rec_ms = format_args!("{srec:.1}"),
         rehyd_calls = rc,
