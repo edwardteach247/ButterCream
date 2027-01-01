@@ -258,6 +258,18 @@ fn host_float_bits_gating_and_legacy_mul_shortcut() {
     assert_eq!(resolve_host_float_bits(0b101, true), 0b101);
     assert_eq!(resolve_host_float_bits(0xff, true), 0xff);
     assert_eq!(resolve_host_float_bits(0x1ff, true), 0xff);
+    // BNT-220: bit 3 (8) drops the `0 * NaN/Inf = 0` guard in `Cs`/`Ps` and causes
+    // 18.3x noon interior darkening on NVIDIA RTX; keep it OFF by default while
+    // preserving explicit `LARP_HOST_FLOAT=255|8|1` overrides for A/B.
+    assert_eq!(parse_host_float_bits(None), DEFAULT_HOST_FLOAT_BITS);
+    assert_eq!(DEFAULT_HOST_FLOAT_BITS, 0b1111_0111);
+    assert_eq!(DEFAULT_HOST_FLOAT_BITS & 8, 0);
+    assert_eq!(parse_host_float_bits(Some("0")), 0);
+    assert_eq!(parse_host_float_bits(Some("off")), 0);
+    assert_eq!(parse_host_float_bits(Some("1")), 0b1111_1111);
+    assert_eq!(parse_host_float_bits(Some("on")), 0b1111_1111);
+    assert_eq!(parse_host_float_bits(Some("8")), 8);
+    assert_eq!(parse_host_float_bits(Some("247")), 247);
 
     let prev = set_test_host_float_bits(Some(0b010));
     let mut m = Module::default();
@@ -9211,18 +9223,43 @@ pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
     if is_nvidia { raw_bits & 0b1111_1111 } else { 0 }
 }
 
+/// Default NVIDIA `LARP_HOST_FLOAT` bitmask (`247 = 0b1111_0111`).
+///
+/// Bit 3 (`8`: plain `FMul` for `legacy_mul` in `Cs`/`Ps`) is OFF by default because
+/// dropping the `0 * NaN/Inf = 0` guard poisons GI/interior lighting on NVIDIA RTX
+/// (BNT-220: 18.3x noon darkening `0.43 -> 7.69` on `pc-5060ti`, matching AMD `12.60`,
+/// and previously required 58 hardcoded entries in `SOUND_LEGACY_MULS`). Sound zero-cost
+/// `legacy_mul` paths (`0 * x = +0`, `finite_nonzero`/`bounded`, `FloatSign`, and
+/// `fmad(x, k, +0)` for normal constant `k`) remain active.
+pub(crate) const DEFAULT_HOST_FLOAT_BITS: u32 = 0b1111_0111;
+
+pub(crate) fn parse_host_float_bits(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| {
+            let s = v.trim();
+            if s == "0" || s.eq_ignore_ascii_case("off") {
+                Some(0)
+            } else if s == "1" || s.eq_ignore_ascii_case("on") {
+                Some(0b1111_1111)
+            } else {
+                s.parse::<u32>().ok().map(|b| b & 0b1111_1111)
+            }
+        })
+        .unwrap_or(DEFAULT_HOST_FLOAT_BITS)
+}
+
 /// Bitmask of enabled NVIDIA host float fast-paths (`53-vercetti 97496c82..d29dd7b7`, W9D-6):
 /// - bit 0: exact `FMax`/`FMin` zero-sign shortcut
 /// - bit 1: exact `legacy_mul` normal-constant shortcut
 /// - bit 2: `med3` clamp shortcut
-/// - bit 3: plain `FMul` for `legacy_mul` in `Cs`/`Ps` (preserving `0*NaN=0` in `Ms`/`Vs` and
-///   NEVER contracting unfused `v_mac`/`v_mad` to `FMad`)
+/// - bit 3: plain `FMul` for `legacy_mul` in `Cs`/`Ps` (OFF by default since BNT-220;
+///   explicit `LARP_HOST_FLOAT=255|8|1` opts back in for A/B)
 /// - bit 4: stage-scoped LLVM 3.7 FastMathFlags (`Cs: 0x1F`, `Ps: 0x18`/`0x19`, `Ms/Vs: 0x18`)
 /// - bit 5: hardware `dx.op.legacyF32ToF16` for RTZ f32->f16 packing
 /// - bit 6: `Cs`/`Ps` native `med3` in IEEE mode, 1-op `fract`, and 4-op `trig_turns`
 ///   (RNE f32->f16 stays on exact `use_w6` `fptrunc` because DXIL `legacyF32ToF16` is RTZ)
 /// - bit 7: DXIL `0x19` (`UnsafeAlgebra|nsz|arcp`) on `Ps` and `0x18` (`nsz|arcp`) on `Ms`/`Vs`.
-/// Defaults to `255` (`0b1111_1111`) on NVIDIA and `0` on non-NVIDIA (`resolve_host_float_bits`).
+/// Defaults to `247` (`0b1111_0111`) on NVIDIA and `0` on non-NVIDIA (`resolve_host_float_bits`).
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
@@ -9230,19 +9267,7 @@ pub fn host_float_bits() -> u32 {
     }
     static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let bits = *ASKED.get_or_init(|| {
-        std::env::var("LARP_HOST_FLOAT")
-            .ok()
-            .and_then(|v| {
-                let s = v.trim();
-                if s == "0" || s.eq_ignore_ascii_case("off") {
-                    Some(0)
-                } else if s == "1" || s.eq_ignore_ascii_case("on") {
-                    Some(0b1111_1111)
-                } else {
-                    s.parse::<u32>().ok().map(|b| b & 0b1111_1111)
-                }
-            })
-            .unwrap_or(0b1111_1111)
+        parse_host_float_bits(std::env::var("LARP_HOST_FLOAT").ok().as_deref())
     });
     resolve_host_float_bits(bits, HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))
 }
