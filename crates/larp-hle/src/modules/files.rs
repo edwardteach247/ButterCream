@@ -24,6 +24,8 @@ use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
 use crate::{HleExport, HleModule, hle_export};
 
+mod read_again;
+
 /// The host's own function: what the import would have been bound to.
 macro_rules! host {
     ($dll:literal, $name:literal: $ty:ty) => {{
@@ -1864,7 +1866,28 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
 // threads) fails that `ReadFile`, and the title's retry opens it again;
 // `fread` has no such retry and reads beside instead (see there).
 
+type HostRead = extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32;
+
 pub extern "system" fn ReadFile(
+    file: *mut c_void,
+    buffer: *mut u8,
+    len: u32,
+    read: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    read_file_by(
+        host!("kernel32.dll", "ReadFile": HostRead),
+        file,
+        buffer,
+        len,
+        read,
+        overlapped,
+    )
+}
+
+/// [`ReadFile`] parameterized over the host implementation for unit testing.
+fn read_file_by(
+    host_read: HostRead,
     file: *mut c_void,
     buffer: *mut u8,
     len: u32,
@@ -1882,9 +1905,7 @@ pub extern "system" fn ReadFile(
         // away whole and mapped again to change one page of it, `xmem.rs`).
         // A read that completes later (overlapped) is not held.
         let _held = larp_gpu::title_memory_reading(buffer as usize, len as usize);
-        let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
-            file, buffer, len, read, overlapped,
-        );
+        let done = host_read(file, buffer, len, read, overlapped);
         // SAFETY: plain call.
         (done, unsafe { GetLastError() })
     };
@@ -1905,6 +1926,18 @@ pub extern "system" fn ReadFile(
         }
     }
     larp_gpu::kernel_wrote(buffer as usize, len as usize);
+    // Recover mid-file short/ERROR_HANDLE_EOF/ERROR_INVALID_PARAMETER reads via a buffered handle (NS3-10 B-01).
+    let (done, error) = read_again::answer(
+        &read_again::Read {
+            file,
+            buffer,
+            len,
+            read,
+            overlapped,
+        },
+        done,
+        error,
+    );
     // The title reads the read's own error, not one of the telling's.
     // SAFETY: plain call.
     unsafe { SetLastError(error) };
