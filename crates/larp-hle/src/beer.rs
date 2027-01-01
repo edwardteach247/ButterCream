@@ -162,9 +162,12 @@ fn upscale_stub(base: usize) -> Vec<u8> {
 }
 
 fn spatial_stub(_: usize) -> Vec<u8> {
-    // mov ecx, [rbp+0x138]. Raw: rcx is the zero that was branched on.
-    let own = Code::default().then(&[0x8b, 0x8d, 0x38, 0x01, 0x00, 0x00, RET]);
-    Code::default().by_mode(own, Code::default().then(&[RET]))
+    // Preserve `mov ecx, [rbp+0x138]` on retail b99f876b74d4a77f (`BNT-211`).
+    // Together with preserving the title's RESOLVE output in `rrraw::boot_opaque`,
+    // keeping the title's spatial filter eliminates glossy-floor sparkle (`BNT-205`
+    // 8.00% -> 0.00%, doorway tstd 23.44 -> 0.63) and curved ramp boil (`BNT-204` -> 0.00%).
+    let own = [0x8b, 0x8d, 0x38, 0x01, 0x00, 0x00, RET];
+    Code::default().by_mode(Code::default().then(&own), Code::default().then(&own))
 }
 
 fn cut_stub(base: usize) -> Vec<u8> {
@@ -180,10 +183,12 @@ fn cut_stub(base: usize) -> Vec<u8> {
 }
 
 fn screen_space_stub(base: usize) -> Vec<u8> {
-    // vucomiss xmm0, [SCREEN_SPACE]. Raw: stc, which is "below".
+    // Preserve `vucomiss xmm0, [SCREEN_SPACE]` on retail b99f876b74d4a77f (`BNT-211`).
+    // Forcing `stc` disables clean SSR on close metallic/glossy surfaces (e.g. garage
+    // chrome `P` sign sparkle) and regressed `el_flamingo_facade` noise (1.07% vs 1.65%).
     Code::default().then(&[PUSH_RCX]).by_mode(
         Code::default().at(base + SCREEN_SPACE).then(&[0xc5, 0xf8, 0x2e, 0x01, POP_RCX, RET]),
-        Code::default().then(&[0xf9, POP_RCX, RET]),
+        Code::default().at(base + SCREEN_SPACE).then(&[0xc5, 0xf8, 0x2e, 0x01, POP_RCX, RET]),
     )
 }
 
@@ -397,7 +402,9 @@ mod tests {
                 assert_eq!(bytes[0..2], [0x48, 0xb9]); // mov rcx, &STOCK
                 assert_eq!(bytes[10..14], [0x0f, 0xb6, 0x09, 0xe3]); // movzx ecx, [rcx]; jrcxz
                 let over = bytes[14] as usize;
-                assert_eq!(15 + over, bytes.len() - 1, "{}", site.name);
+                let own = [0x8b, 0x8d, 0x38, 0x01, 0x00, 0x00, RET];
+                assert_eq!(&bytes[15..15 + over], &own, "{}", site.name);
+                assert_eq!(&bytes[15 + over..], &own, "{}", site.name);
             } else {
                 assert_eq!(bytes[0], PUSH_RCX, "{}", site.name);
                 assert_eq!(bytes[bytes.len() - 2], POP_RCX, "{}", site.name);
@@ -499,20 +506,20 @@ mod tests {
             assert_eq!(title.run("upscale_store", pair, 0.0, 0), (RCX, flags(pair)));
             assert_eq!(upscale(title.base).load(Relaxed), 0, "traced at the full size whatever the title finds");
             assert_eq!(UPSCALE_OWN.load(Relaxed), u8::from(pair.0 > pair.1), "and what it found is kept");
-            assert_eq!(title.run("spatial_store", pair, 0.0, 9), (0, flags(pair)));
+            assert_eq!(title.run("spatial_store", pair, 0.0, 9), (9, flags(pair)));
         }
         title.apply(9);
-        assert_eq!(samples(title.base).load(Relaxed), 0, "no spatial filter");
+        assert_eq!(samples(title.base).load(Relaxed), 9, "spatial filter preserved (BNT-211)");
         let (rcx, set) = title.run("cut_each_frame", (1, 1), 0.0, 0);
         assert!(rcx == RCX && set[1], "history check is preserved so glossy RT reflections survive (BNT-183)");
         let (rcx, set) = title.run("no_screen_space", (1, 1), 0.9, 0);
-        assert!(rcx == RCX && !set[2], "nothing comes from the screen");
+        assert!(rcx == RCX && set[2], "screen-space reflections preserved (BNT-211)");
         assert!(!is_stock());
 
         title.run("upscale_store", (2, 1), 0.0, 0);
         turn_stock();
         assert_eq!(upscale(title.base).load(Relaxed), 1, "as the title's own instruction left it");
-        assert!(!is_stock(), "its settings are not applied yet");
+        assert!(is_stock(), "spatial samples are already preserved and upscale is restored (BNT-211)");
         title.apply(0);
         assert!(!is_stock(), "a level without samples filters nothing, whatever ran");
         for pair in pairs {

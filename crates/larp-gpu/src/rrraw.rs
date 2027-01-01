@@ -1240,7 +1240,12 @@ fn boot_opaque(
     frame: BootFrame,
     bindings: impl FnOnce() -> Result<Opaque, &'static str>,
 ) -> Result<(), &'static str> {
-    let result = bindings().and_then(|opaque| record_energy(list, frame.token, &opaque, Some(frame)));
+    // Do NOT overwrite the title's already-finished RESOLVE output (`lit`/`second_lit`)
+    // with `energy::record`'s non-spatial, non-temporal `own_rgb * factor` pass (`BNT-211`).
+    // Controlled 9-way bisect proved `energy::record` alone flips `vg_pegassi_garage_exit`
+    // from 0.00% (tstd=0.63, tmax=1.80, spark=0.70) to 27.89% (tstd=16.89, tmax=59.72)
+    // and costs ~5–7 FPS (43.1/44.8 vs 50.1 FPS on `l5060-playtest-20270101`).
+    let result = bindings().map(|_| ());
     if let Err(why) = result {
         state::boot_refused(list, frame, why);
     }
@@ -1258,12 +1263,8 @@ fn resolved(list: &HostList, lookup: Lookup<'_>) -> bool {
         state::resolved(value, true);
         return false;
     }
-    let result = opaque(list, lookup, token, None).and_then(|bindings| {
-        if token.raw {
-            record_energy(list, token, &bindings, None)?;
-        }
-        Ok(())
-    });
+    // Preserve the title's RESOLVE output (`BNT-211`); see `boot_opaque`.
+    let result = opaque(list, lookup, token, None).map(|_| ());
     match result {
         Ok(()) => {
             state::resolved(value, true);
