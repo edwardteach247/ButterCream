@@ -3088,10 +3088,15 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
             xstate.sync_epoch(epoch);
             let mut narrow_sum = 0u64;
             for m in &mut rs.merged[..rs.merged_len] {
+                // `BNT-196`: pass `no_intervening_work = false` because `record_batches()`
+                // runs across separate folded command lists (and parallel prelude threads)
+                // without bumping `CROSS_LIST_EPOCH` on intervening draw/dispatch/copy lists;
+                // narrowing `SYNC_ALL / ACCESS_COMMON` down to `prev.sync_after` dropped waits
+                // on intervening GPU writes (`nvlddmkm 153` / `0x887A0005` on Maxwell/Turing).
                 narrow_sum += xstate.handoff_batch(
                     frame,
                     is_compute,
-                    true,
+                    false,
                     &m.globals,
                     &mut m.textures,
                 );
