@@ -10004,12 +10004,14 @@ mod spec_guard_tests {
 
     #[test]
     fn clear_state_slot_is_wired_in_both_tables() {
+        use super::{LIST_FUNCTIONS, NEWER_LIST_FUNCTIONS, clear_state};
         assert_eq!(LIST_FUNCTIONS.0[11], clear_state as *const ());
         assert_eq!(NEWER_LIST_FUNCTIONS.0[11], clear_state as *const ());
     }
 
     #[test]
     fn clear_rects_arg_rejects_null_ptr_with_nonzero_count_and_preserves_all_rects() {
+        use super::{Rect, clear_rects_arg};
         assert!(matches!(clear_rects_arg(0, std::ptr::null()), Some(None)));
         assert!(clear_rects_arg(1, std::ptr::null()).is_none());
         assert!(clear_rects_arg(4, std::ptr::null()).is_none());
