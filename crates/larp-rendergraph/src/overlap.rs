@@ -214,8 +214,9 @@ impl VaSpans {
         self.spans.get(idx).is_some_and(|s| s.start < end)
     }
 
-    /// Returns `true` iff any span in `self` strictly overlaps any span in `other`.
-    pub fn overlaps_spans(&self, other: &Self) -> bool {
+    /// Returns the first strictly overlapping sub-range `(ov_start, ov_end)`
+    /// between `self` and `other`, or `None` if disjoint/adjacent.
+    pub fn first_overlap_spans(&self, other: &Self) -> Option<(u64, u64)> {
         let (mut i, mut j) = (0usize, 0usize);
         while i < self.spans.len() && j < other.spans.len() {
             let a = self.spans[i];
@@ -225,16 +226,22 @@ impl VaSpans {
             } else if b.end <= a.start {
                 j += 1;
             } else {
-                return true;
+                return Some((a.start.max(b.start), a.end.min(b.end)));
             }
         }
-        false
+        None
     }
 
-    /// Returns `true` iff any span in `self` narrower than `wide_threshold`
-    /// (excluding whole-heap `WIDE = 16 MiB` shader views) strictly overlaps
-    /// any span in `other`.
-    pub fn overlaps_narrow_spans(&self, other: &Self, wide_threshold: u64) -> bool {
+    /// Returns `true` iff any span in `self` strictly overlaps any span in `other`.
+    #[inline]
+    pub fn overlaps_spans(&self, other: &Self) -> bool {
+        self.first_overlap_spans(other).is_some()
+    }
+
+    /// Returns the first strictly overlapping sub-range `(ov_start, ov_end)`
+    /// where `self`'s span is narrower than `wide_threshold` (excluding
+    /// whole-heap `WIDE = 16 MiB` shader views), or `None` if none overlap.
+    pub fn first_overlap_narrow_spans(&self, other: &Self, wide_threshold: u64) -> Option<(u64, u64)> {
         let (mut i, mut j) = (0usize, 0usize);
         while i < self.spans.len() && j < other.spans.len() {
             let a = self.spans[i];
@@ -248,10 +255,18 @@ impl VaSpans {
             } else if b.end <= a.start {
                 j += 1;
             } else {
-                return true;
+                return Some((a.start.max(b.start), a.end.min(b.end)));
             }
         }
-        false
+        None
+    }
+
+    /// Returns `true` iff any span in `self` narrower than `wide_threshold`
+    /// (excluding whole-heap `WIDE = 16 MiB` shader views) strictly overlaps
+    /// any span in `other`.
+    #[inline]
+    pub fn overlaps_narrow_spans(&self, other: &Self, wide_threshold: u64) -> bool {
+        self.first_overlap_narrow_spans(other, wide_threshold).is_some()
     }
 
     /// Merges all intervals from `other` into `self` while preserving sorted,
@@ -442,6 +457,33 @@ impl FrameArenaSpans {
     }
 }
 
+/// Bitmask tags identifying which list metadata source populated `read_vas`/`written_vas` (`BNT-230b`).
+pub const VA_SRC_HELD_SPANS: u8 = 1 << 0;
+pub const VA_SRC_WRITES: u8 = 1 << 1;
+pub const VA_SRC_COPIES: u8 = 1 << 2;
+pub const VA_SRC_CARD_READS: u8 = 1 << 3;
+pub const VA_SRC_HELD_RANGES: u8 = 1 << 4;
+pub const VA_SRC_COPIES_HELD: u8 = 1 << 5;
+pub const VA_SRC_FED_COPY: u8 = 1 << 6;
+pub const VA_SRC_OWNED_COPY: u8 = 1 << 7;
+
+/// Diagnostic snapshot of the first VA overlap between [`EndLedger`] and a candidate [`Touch`] (`BNT-230b`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VaOverlapDiag {
+    pub kind: &'static str,
+    pub ov_start: u64,
+    pub ov_end: u64,
+    pub ov_len: u64,
+    pub self_r_src: u8,
+    pub self_w_src: u8,
+    pub next_r_src: u8,
+    pub next_w_src: u8,
+    pub self_r_cnt: usize,
+    pub self_w_cnt: usize,
+    pub next_r_cnt: usize,
+    pub next_w_cnt: usize,
+}
+
 /// Per-command-list summary of resources touched for cross-frame overlap analysis.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Touch {
@@ -453,6 +495,10 @@ pub struct Touch {
     pub read_vas: VaSpans,
     /// Title-memory GPU VA ranges written by this list.
     pub written_vas: VaSpans,
+    /// Source bitmask of metadata sites that populated `read_vas` (`VA_SRC_*`).
+    pub va_read_src: u8,
+    /// Source bitmask of metadata sites that populated `written_vas` (`VA_SRC_*`).
+    pub va_write_src: u8,
     /// True when the list builds, updates, or traces ray-tracing structures.
     pub ray_structures_touched: bool,
     /// True when a shader can read unknown/indirect addresses not listed here.
@@ -485,6 +531,8 @@ impl Touch {
         self.write_textures.clear();
         self.read_vas.clear();
         self.written_vas.clear();
+        self.va_read_src = 0;
+        self.va_write_src = 0;
         self.ray_structures_touched = false;
         self.unsaid_unknown_reads = false;
         self.copies_only = false;
@@ -1069,6 +1117,8 @@ pub struct EndLedger {
     tail_lists_n: u32,
     read_vas: VaSpans,
     written_vas: VaSpans,
+    va_read_src: u8,
+    va_write_src: u8,
     ray_structures_touched: bool,
     unsaid: bool,
     wrote_exposure: bool,
@@ -1098,6 +1148,8 @@ impl EndLedger {
         self.tail_lists_n = 0;
         self.read_vas.clear();
         self.written_vas.clear();
+        self.va_read_src = 0;
+        self.va_write_src = 0;
         self.ray_structures_touched = false;
         self.unsaid = false;
         self.wrote_exposure = false;
@@ -1152,6 +1204,8 @@ impl EndLedger {
         }
         self.read_vas.merge(&touch.read_vas);
         self.written_vas.merge(&touch.written_vas);
+        self.va_read_src |= touch.va_read_src;
+        self.va_write_src |= touch.va_write_src;
         self.ray_structures_touched |= touch.ray_structures_touched;
         self.wrote_exposure |= touch.wrote_exposure;
         self.wrote_frame_own |= touch.wrote_frame_own;
@@ -1296,6 +1350,39 @@ impl EndLedger {
         !(self.written_vas.overlaps_spans(&next.read_vas)
             || self.read_vas.overlaps_spans(&next.written_vas)
             || self.written_vas.overlaps_spans(&next.written_vas))
+    }
+
+    /// Returns a diagnostic snapshot of the first VA overlap between this tail
+    /// ledger and Frame N+1's `next` list, matching [`Self::collect_conflicts`] order.
+    #[inline]
+    pub fn va_overlap_diag(&self, next: &Touch) -> Option<VaOverlapDiag> {
+        let (kind, (ov_start, ov_end)) =
+            if let Some(ov) = next.written_vas.first_overlap_spans(&self.written_vas) {
+                ("waw", ov)
+            } else if let Some(ov) = next.written_vas.first_overlap_spans(&self.read_vas) {
+                ("war", ov)
+            } else if let Some(ov) = next
+                .read_vas
+                .first_overlap_narrow_spans(&self.written_vas, WHOLE_HEAP_VIEW_BYTES)
+            {
+                ("raw_narrow", ov)
+            } else {
+                return None;
+            };
+        Some(VaOverlapDiag {
+            kind,
+            ov_start,
+            ov_end,
+            ov_len: ov_end.saturating_sub(ov_start),
+            self_r_src: self.va_read_src,
+            self_w_src: self.va_write_src,
+            next_r_src: next.va_read_src,
+            next_w_src: next.va_write_src,
+            self_r_cnt: self.read_vas.len(),
+            self_w_cnt: self.written_vas.len(),
+            next_r_cnt: next.read_vas.len(),
+            next_w_cnt: next.written_vas.len(),
+        })
     }
 
     /// Collects all raw conflicts between Frame N's tail and Frame N+1's `next` list.
@@ -2544,6 +2631,83 @@ mod tests {
             ledger.check_next_frame_list(&hit_read, &twins),
             OverlapDecision::WaitForEnd(ConflictReason::VaOverlap)
         );
+    }
+
+    #[test]
+    fn va_overlap_diag_reports_exact_subrange_kind_and_sources() {
+        let mut a = VaSpans::new();
+        a.insert(0x1000, 0x1000 + WHOLE_HEAP_VIEW_BYTES); // wide span skipped by narrow check
+        a.insert(0x2000_0000, 0x2000_0200);
+        let mut b = VaSpans::new();
+        b.insert(0x2000, 0x3000); // overlaps only wide span in `a`
+        b.insert(0x2000_0180, 0x2000_0400);
+        assert_eq!(a.first_overlap_spans(&b), Some((0x2000, 0x3000)));
+        assert_eq!(
+            a.first_overlap_narrow_spans(&b, WHOLE_HEAP_VIEW_BYTES),
+            Some((0x2000_0180, 0x2000_0200))
+        );
+
+        let mut tail_write = Touch {
+            va_write_src: VA_SRC_COPIES_HELD | VA_SRC_FED_COPY,
+            ..Default::default()
+        };
+        tail_write.record_va(0x5000_0000, 0x1000, true, None);
+        let mut tail_read = Touch {
+            va_read_src: VA_SRC_CARD_READS,
+            ..Default::default()
+        };
+        tail_read.record_va(0x6000_0000, 0x800, false, None);
+
+        let mut ledger = EndLedger::new();
+        ledger.begin();
+        ledger.add_tail_list(&tail_write);
+        ledger.add_tail_list(&tail_read);
+
+        // WAW check.
+        let mut next_waw = Touch {
+            va_write_src: VA_SRC_WRITES,
+            ..Default::default()
+        };
+        next_waw.record_va(0x5000_0400, 0x200, true, None);
+        let d = ledger.va_overlap_diag(&next_waw).expect("expected WAW diag");
+        assert_eq!(d.kind, "waw");
+        assert_eq!((d.ov_start, d.ov_end, d.ov_len), (0x5000_0400, 0x5000_0600, 0x200));
+        assert_eq!(d.self_r_src, VA_SRC_CARD_READS);
+        assert_eq!(d.self_w_src, VA_SRC_COPIES_HELD | VA_SRC_FED_COPY);
+        assert_eq!(d.next_r_src, 0);
+        assert_eq!(d.next_w_src, VA_SRC_WRITES);
+        assert_eq!((d.self_r_cnt, d.self_w_cnt, d.next_r_cnt, d.next_w_cnt), (1, 1, 0, 1));
+
+        // WAR check.
+        let mut next_war = Touch {
+            va_write_src: VA_SRC_COPIES,
+            ..Default::default()
+        };
+        next_war.record_va(0x6000_0600, 0x400, true, None);
+        let d = ledger.va_overlap_diag(&next_war).expect("expected WAR diag");
+        assert_eq!(d.kind, "war");
+        assert_eq!((d.ov_start, d.ov_end, d.ov_len), (0x6000_0600, 0x6000_0800, 0x200));
+        assert_eq!(d.next_w_src, VA_SRC_COPIES);
+
+        // RAW narrow check skips wide read span, hits narrow read span.
+        let mut next_raw = Touch {
+            va_read_src: VA_SRC_HELD_RANGES,
+            ..Default::default()
+        };
+        next_raw.record_va(0x5000_0000, WHOLE_HEAP_VIEW_BYTES, false, None);
+        assert_eq!(ledger.va_overlap_diag(&next_raw), None);
+        next_raw.read_vas.clear();
+        next_raw.record_va(0x5000_0e00, 0x400, false, None);
+        let d = ledger.va_overlap_diag(&next_raw).expect("expected raw_narrow diag");
+        assert_eq!(d.kind, "raw_narrow");
+        assert_eq!((d.ov_start, d.ov_end, d.ov_len), (0x5000_0e00, 0x5000_1000, 0x200));
+        assert_eq!(d.next_r_src, VA_SRC_HELD_RANGES);
+
+        // `begin()` clears source bitmasks.
+        ledger.begin();
+        assert_eq!(ledger.va_overlap_diag(&next_waw), None);
+        assert_eq!(ledger.va_read_src, 0);
+        assert_eq!(ledger.va_write_src, 0);
     }
 
     #[test]

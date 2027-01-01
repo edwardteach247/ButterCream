@@ -1465,6 +1465,39 @@ impl TailOverlapRuntime {
                         );
                     }
                 }
+                Some(larp_rendergraph::overlap::OverlapDecision::WaitForEnd(
+                    larp_rendergraph::overlap::ConflictReason::VaOverlap,
+                )) => {
+                    static VA_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = VA_N.fetch_add(1, Relaxed) + 1;
+                    if n <= 16 || n.is_multiple_of(200) {
+                        if let Some(d) = p.ledger.va_overlap_diag(&desc.touch) {
+                            tracing::info!(
+                                n,
+                                kind = d.kind,
+                                ov_start = %format_args!("{:#x}", d.ov_start),
+                                ov_end = %format_args!("{:#x}", d.ov_end),
+                                ov_len = d.ov_len,
+                                self_r_src = %format_args!("{:#04x}", d.self_r_src),
+                                self_w_src = %format_args!("{:#04x}", d.self_w_src),
+                                next_r_src = %format_args!("{:#04x}", d.next_r_src),
+                                next_w_src = %format_args!("{:#04x}", d.next_w_src),
+                                self_r_cnt = d.self_r_cnt,
+                                self_w_cnt = d.self_w_cnt,
+                                next_r_cnt = d.next_r_cnt,
+                                next_w_cnt = d.next_w_cnt,
+                                tail_lists_n = p.ledger.tail_lists_n(),
+                                "tail_overlap: WaitForEnd(VaOverlap) breakdown"
+                            );
+                        } else {
+                            tracing::info!(
+                                n,
+                                tail_lists_n = p.ledger.tail_lists_n(),
+                                "tail_overlap: WaitForEnd(VaOverlap) breakdown (no active overlap)"
+                            );
+                        }
+                    }
+                }
                 _ => {}
             }
             let flush_job = p

@@ -34019,12 +34019,22 @@ impl Host {
                                     va_spans_cnt += spans.va_spans.len();
                                     ov_touch.read_vas.merge(&spans.va_spans);
                                     ov_touch.written_vas.merge(&spans.va_spans);
+                                    if !spans.va_spans.is_empty() {
+                                        ov_touch.va_read_src |=
+                                            larp_rendergraph::overlap::VA_SRC_HELD_SPANS;
+                                        ov_touch.va_write_src |=
+                                            larp_rendergraph::overlap::VA_SRC_HELD_SPANS;
+                                    }
                                 }
                             }
                         }
                         if l.has_writes.load(Ordering::Relaxed) {
                             for &(addr, _, bytes) in d.writes.iter() {
                                 ov_touch.record_va(addr as u64, bytes as u64, true, None);
+                                if addr != 0 {
+                                    ov_touch.va_write_src |=
+                                        larp_rendergraph::overlap::VA_SRC_WRITES;
+                                }
                             }
                         }
                         if l.has_copies.load(Ordering::Relaxed) {
@@ -34033,20 +34043,44 @@ impl Host {
                                     Step::Copy(dst, src, len, _) => {
                                         ov_touch.record_va(*src as u64, *len as u64, false, None);
                                         ov_touch.record_va(*dst as u64, *len as u64, true, None);
+                                        if *src != 0 {
+                                            ov_touch.va_read_src |=
+                                                larp_rendergraph::overlap::VA_SRC_COPIES;
+                                        }
+                                        if *dst != 0 {
+                                            ov_touch.va_write_src |=
+                                                larp_rendergraph::overlap::VA_SRC_COPIES;
+                                        }
                                     }
                                     Step::Fill(_, src, len, _) => {
                                         ov_touch.record_va(*src as u64, *len as u64, false, None);
+                                        if *src != 0 {
+                                            ov_touch.va_read_src |=
+                                                larp_rendergraph::overlap::VA_SRC_COPIES;
+                                        }
                                     }
                                     Step::HostRead(src, len, _) => {
                                         has_step_host = true;
                                         ov_touch.record_va(*src as u64, *len as u64, false, None);
+                                        if *src != 0 {
+                                            ov_touch.va_read_src |=
+                                                larp_rendergraph::overlap::VA_SRC_COPIES;
+                                        }
                                     }
                                     Step::Refresh(_, addr, len, _) | Step::Exact(_, addr, len, _) => {
                                         ov_touch.record_va(*addr as u64, *len as u64, false, None);
+                                        if *addr != 0 {
+                                            ov_touch.va_read_src |=
+                                                larp_rendergraph::overlap::VA_SRC_COPIES;
+                                        }
                                     }
                                     Step::GpuWrite(_, addr, len) => {
                                         has_step_gpu_write = true;
                                         ov_touch.record_va(*addr as u64, *len as u64, true, None);
+                                        if *addr != 0 {
+                                            ov_touch.va_write_src |=
+                                                larp_rendergraph::overlap::VA_SRC_COPIES;
+                                        }
                                     }
                                     Step::Run(_) => {
                                         ov_unsaid = true;
@@ -34066,6 +34100,10 @@ impl Host {
                                     false,
                                     None,
                                 );
+                                if from != 0 {
+                                    ov_touch.va_read_src |=
+                                        larp_rendergraph::overlap::VA_SRC_CARD_READS;
+                                }
                             }
                         }
                         if l.has_held_ranges.load(Ordering::Relaxed) {
@@ -34077,6 +34115,10 @@ impl Host {
                                         false,
                                         None,
                                     );
+                                    if from != 0 {
+                                        ov_touch.va_read_src |=
+                                            larp_rendergraph::overlap::VA_SRC_HELD_RANGES;
+                                    }
                                 }
                             }
                             for ranges in d.held_writes.values() {
@@ -34087,18 +34129,34 @@ impl Host {
                                         true,
                                         None,
                                     );
+                                    if from != 0 {
+                                        ov_touch.va_write_src |=
+                                            larp_rendergraph::overlap::VA_SRC_HELD_RANGES;
+                                    }
                                 }
                             }
                         }
                         if (l.held_flags.load(Ordering::Relaxed) & HELD_FLAG_COPIES) != 0 {
                             for shadow in d.copies_held.values() {
                                 let (s_start, s_len) = shadow.span();
-                                ov_touch.record_va(
-                                    s_start,
-                                    s_len,
-                                    shadow.writes_stay() || shadow.owned(),
-                                    None,
-                                );
+                                let is_fed = shadow.writes_stay();
+                                let is_owned = shadow.owned();
+                                let is_write = is_fed || is_owned;
+                                ov_touch.record_va(s_start, s_len, is_write, None);
+                                if s_start != 0 {
+                                    let mut bits = larp_rendergraph::overlap::VA_SRC_COPIES_HELD;
+                                    if is_fed {
+                                        bits |= larp_rendergraph::overlap::VA_SRC_FED_COPY;
+                                    }
+                                    if is_owned {
+                                        bits |= larp_rendergraph::overlap::VA_SRC_OWNED_COPY;
+                                    }
+                                    if is_write {
+                                        ov_touch.va_write_src |= bits;
+                                    } else {
+                                        ov_touch.va_read_src |= bits;
+                                    }
+                                }
                             }
                         }
                     }
