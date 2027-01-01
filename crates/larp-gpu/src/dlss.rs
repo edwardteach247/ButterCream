@@ -4480,6 +4480,36 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 RECONSTRUCTED.fetch_add(u64::from(rr), Relaxed);
                 RESETS.fetch_add(u64::from(reset), Relaxed);
                 code = FFX_OK;
+                if rr {
+                    crate::stabilise::skipped();
+                } else {
+                    let output_layout = if sharpen_src.is_some() {
+                        crate::barriers::LAYOUT_UNORDERED_ACCESS
+                    } else if crate::resource::host_side_ref(title_out)
+                        .is_some_and(|(tex, _)| texture_is_common_on_list(list, tex))
+                    {
+                        crate::barriers::LAYOUT_COMMON
+                    } else {
+                        crate::barriers::LAYOUT_UNORDERED_ACCESS
+                    };
+                    crate::stabilise::record(
+                        list,
+                        state,
+                        &crate::stabilise::Frame {
+                            output: dlss_out,
+                            output_key: out as usize,
+                            output_layout,
+                            vectors,
+                            render,
+                            upscale,
+                            vectors_scale: safe_scale,
+                            vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                            vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                            hdr,
+                            reset: title_reset || reset,
+                        },
+                    );
+                }
                 if let Some((src, strength, mode)) = sharpen_src {
                     crate::sharpen::record_from(list, state, &src, out, hdr, strength, mode);
                 }

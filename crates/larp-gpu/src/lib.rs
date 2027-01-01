@@ -205,6 +205,7 @@ pub use sampler::{ask_texture_sharpness, parse_texture_sharpness};
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
+pub mod stabilise;
 pub mod shortcuts;
 mod memory;
 mod shadow;

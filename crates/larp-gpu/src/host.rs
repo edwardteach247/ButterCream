@@ -4701,6 +4701,7 @@ fn sweep() {
     crate::heapfeed::trim_uploads(finished, now);
     trim_card_work(now);
     crate::heaps::trim_idle(now);
+    crate::stabilise::reclaim_idle();
     crate::ownedslab::sweep();
     return_scratch_for_room();
     trim_idle_bind_spares();

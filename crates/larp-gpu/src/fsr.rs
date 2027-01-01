@@ -1482,6 +1482,39 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         }
         EVALUATED.fetch_add(1, Relaxed);
         code = ffx::OK;
+        if let Some(out_tex) = host[OUTPUT] {
+            let mv_ptr = host[MOTION_VECTORS]
+                .map_or(std::ptr::null_mut(), windows::core::Interface::as_raw);
+            let output_layout = crate::resource::host_side_ref(named[OUTPUT])
+                .and_then(|(tex, _)| {
+                    let layouts = list.layouts_now_sourced(tex);
+                    let first = layouts.first()?.1;
+                    layouts.iter().all(|&(_, l, _)| l == first).then_some(first)
+                })
+                .unwrap_or(crate::barriers::LAYOUT_UNORDERED_ACCESS);
+            if matches!(
+                output_layout,
+                crate::barriers::LAYOUT_COMMON | crate::barriers::LAYOUT_UNORDERED_ACCESS
+            ) {
+                crate::stabilise::record(
+                    list,
+                    state,
+                    &crate::stabilise::Frame {
+                        output: out_tex.as_raw(),
+                        output_key: out_tex.as_raw() as usize,
+                        output_layout,
+                        vectors: mv_ptr,
+                        render: title.render,
+                        upscale: title.upscale,
+                        vectors_scale: title.vectors_scale,
+                        vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
+                        vectors_jittered: ctx_flags & MV_JITTERED != 0,
+                        hdr: ctx_flags & 1 != 0,
+                        reset: effective_reset,
+                    },
+                );
+            }
+        }
         // The frame's depth, motion vectors and camera, for the frame
         // generated at its present.
         crate::dlssfg::dispatched(
