@@ -2455,14 +2455,13 @@ pub(crate) fn probe_view_limit() {
             && user_data_dense_env
             && shader_direct_sm66
             && sm66_capable
-            && indirection_on
-            && !shader_indirection_on
+            && !direct_sm66_on
         {
             tracing::warn!(
                 title_slots = end,
                 indirection_on,
                 shader_indirection_on,
-                "host view heaps: failing closed LARP_DIRECT_SM66_BINDLESS=1 on capped heap because LARP_INDIRECTION_TABLE=0 overrides larp-shader emit::indirection_table_enabled() to false; unset LARP_INDIRECTION_TABLE or set LARP_INDIRECTION_TABLE=1"
+                "host view heaps: failing closed LARP_DIRECT_SM66_BINDLESS=1 on capped heap (BNT-105: capped_indirected saturates phys_cap without non-aliasing CORE inline support; set LARP_VIEW_HEAP=uncapped LARP_INDIRECTION_TABLE=0 on 2M+-capable GPUs)"
             );
         }
         larp_shader::emit::set_direct_sm66_bindless(direct_sm66_on);
@@ -13312,20 +13311,16 @@ mod tests {
                 ));
             }
         }
-        // Capped heaps (`770,622`, `vmax - 1`): Option 1 `IndirectionTable`-indexed
-        // direct SM 6.6 enables ONLY when host AND shader `IndirectionTable` are both ON
-        // and every paired gate holds. `LARP_INDIRECTION_TABLE=0` mismatch (`true, false`)
-        // MUST fail closed.
+        // Capped heaps (`770,622`, `vmax - 1`): fail closed (`false`) in `Cache: NONE`
+        // (`BNT-105`: prevents `phys_cap=770,622` saturation -> `title_null` -> `0x887A0006`).
         for end in [capped_nv, vmax - 1] {
-            assert!(eval_probe_direct_sm66_on(end, true, true, true, true, true, true, true));
-            assert!(!eval_probe_direct_sm66_on(end, true, true, true, true, true, false, true));
-            assert!(!eval_probe_direct_sm66_on(end, true, true, true, true, false, true, true));
-            assert!(!eval_probe_direct_sm66_on(end, true, true, true, true, false, false, true));
-            assert!(!eval_probe_direct_sm66_on(end, false, true, true, true, true, true, true));
-            assert!(!eval_probe_direct_sm66_on(end, true, false, true, true, true, true, true));
-            assert!(!eval_probe_direct_sm66_on(end, true, true, false, true, true, true, true));
-            assert!(!eval_probe_direct_sm66_on(end, true, true, true, false, true, true, true));
-            assert!(!eval_probe_direct_sm66_on(end, true, true, true, true, true, true, false));
+            for ind_on in [false, true] {
+                for shader_ind_on in [false, true] {
+                    assert!(!eval_probe_direct_sm66_on(
+                        end, true, true, true, true, ind_on, shader_ind_on, true
+                    ));
+                }
+            }
             // Default (`LARP_DIRECT_SM66_BINDLESS=0`): unchanged OFF.
             assert!(!eval_probe_direct_sm66_on(end, true, false, true, false, true, true, true));
         }

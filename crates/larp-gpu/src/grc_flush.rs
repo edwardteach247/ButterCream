@@ -175,59 +175,44 @@ pub const fn direct_sm66_native_predicate(
 
 /// Pure eligibility predicate for capped-heap `IndirectionTable`-indexed
 /// direct SM 6.6 bindless (`BNT-105`, `NS3-3.3` Option 1).
-/// Requires host AND shader `IndirectionTable` to both remain enabled
-/// (`indirection_enabled && shader_indirection_enabled`) so shaders emit
-/// `ResourceDescriptorHeap[IndirectionTable[virt]]` while un-indirected
-/// `native_grc_flush` (`phys == virt`) stays strictly OFF.
+///
+/// Fail-closed (`false`) in `Cache: NONE`: without shader-side bit-31
+/// `CONSTANTS_IN_HEAP` / `BYTES_IN_HEAP` decoding, `direct_tables` mirrors
+/// ~491k+ transient CBV/buffer slots into `phys_cap=770,622`, saturating the
+/// capped heap (`overflows=131,072` -> `title_null` -> `0x887A0006` in
+/// `20270101-000911`). Single-global `IndirectionTable` bit-31 inlining was
+/// parked in `w46-core-int` due to slot-reuse aliasing (`0x50000+`). Keep
+/// disabled until a non-aliasing `Cache: CORE` design lands; wide uncapped
+/// heaps (`LARP_VIEW_HEAP=uncapped LARP_INDIRECTION_TABLE=0`) remain available
+/// via [`direct_sm66_native_predicate`].
 #[inline(always)]
 pub const fn direct_sm66_indirected_predicate(
-    flush_mode_native: bool,
-    manifest_direct_sm66_env: bool,
-    user_data_dense_env: bool,
-    shader_direct_sm66: bool,
-    indirection_enabled: bool,
-    shader_indirection_enabled: bool,
-    sm66_capable: bool,
+    _flush_mode_native: bool,
+    _manifest_direct_sm66_env: bool,
+    _user_data_dense_env: bool,
+    _shader_direct_sm66: bool,
+    _indirection_enabled: bool,
+    _shader_indirection_enabled: bool,
+    _sm66_capable: bool,
 ) -> bool {
-    flush_mode_native
-        && manifest_direct_sm66_env
-        && user_data_dense_env
-        && shader_direct_sm66
-        && indirection_enabled
-        && shader_indirection_enabled
-        && sm66_capable
+    false
 }
 
 /// Heap-aware gate evaluator for capped-heap `IndirectionTable`-indexed direct
-/// SM 6.6 (`BNT-105`). Strictly OFF on wide uncapped heaps (`capped_heap == Some(false)`)
-/// or when host/shader `IndirectionTable` disagrees (e.g. `LARP_INDIRECTION_TABLE=0`).
-/// Stays `NATIVE_GATE_UNINIT` while heap cap or SM 6.6 capability is unknown.
+/// SM 6.6 (`BNT-105`). Fail-closed (`NATIVE_GATE_OFF`) — see
+/// [`direct_sm66_indirected_predicate`].
 #[inline(always)]
 const fn eval_direct_sm66_indirected_gate_for_heap(
-    boot_native: bool,
-    direct_sm66_env: bool,
-    user_data_dense_env: bool,
-    shader_direct_sm66: bool,
-    indirection_enabled: bool,
-    shader_indirection_enabled: bool,
-    capped_heap: Option<bool>,
-    sm66_known: Option<bool>,
+    _boot_native: bool,
+    _direct_sm66_env: bool,
+    _user_data_dense_env: bool,
+    _shader_direct_sm66: bool,
+    _indirection_enabled: bool,
+    _shader_indirection_enabled: bool,
+    _capped_heap: Option<bool>,
+    _sm66_known: Option<bool>,
 ) -> u8 {
-    if !boot_native
-        || !direct_sm66_env
-        || !user_data_dense_env
-        || !shader_direct_sm66
-        || !indirection_enabled
-        || !shader_indirection_enabled
-        || matches!(capped_heap, Some(false))
-    {
-        return NATIVE_GATE_OFF;
-    }
-    match (sm66_known, capped_heap) {
-        (Some(false), _) => NATIVE_GATE_OFF,
-        (Some(true), Some(true)) => NATIVE_GATE_ON,
-        _ => NATIVE_GATE_UNINIT,
-    }
+    NATIVE_GATE_OFF
 }
 
 /// Evaluates the cached gate byte without latching `NATIVE_GATE_OFF` while
@@ -3475,21 +3460,11 @@ mod tests {
                                         && indirected_gate == NATIVE_GATE_OFF
                                 );
                             } else if capped_heap {
-                                // Capped heap (`BNT-105`, Option 1): un-indirected
-                                // `native_grc_flush` (`phys == virt`) MUST stay OFF.
-                                // Capped-indirected SM 6.6 enables ONLY when host AND
-                                // shader `IndirectionTable` are both ON.
+                                // Capped heap (`BNT-105`): both un-indirected `native_grc_flush`
+                                // AND `capped_indirected` fail closed (`NATIVE_GATE_OFF`) to prevent
+                                // `phys_cap=770,622` saturation -> `title_null` -> `0x887A0006`.
                                 assert!(!native_ok && native_gate == NATIVE_GATE_OFF);
-                                let want = indirection && shader_indirection;
-                                assert_eq!(indirected_ok, want);
-                                assert_eq!(
-                                    indirected_gate,
-                                    if want {
-                                        NATIVE_GATE_ON
-                                    } else {
-                                        NATIVE_GATE_OFF
-                                    }
-                                );
+                                assert!(!indirected_ok && indirected_gate == NATIVE_GATE_OFF);
                             } else {
                                 // Uncapped wide heap: capped-indirected stays OFF;
                                 // native bypass requires host+shader indirection OFF.
@@ -3516,18 +3491,19 @@ mod tests {
             eval_direct_sm66_indirected_gate_for_heap(true, false, true, false, true, true, Some(true), Some(true)),
             NATIVE_GATE_OFF
         );
-        // Unknown heap cap or SM 6.6 capability stays `NATIVE_GATE_UNINIT`.
+        // Unknown heap cap or SM 6.6 capability stays `NATIVE_GATE_UNINIT` for native_wide;
+        // `capped_indirected` is unconditionally fail-closed (`NATIVE_GATE_OFF`, `BNT-105`).
         assert_eq!(
             eval_direct_sm66_native_gate_for_heap(true, true, true, true, false, None, Some(true)),
             NATIVE_GATE_UNINIT
         );
         assert_eq!(
             eval_direct_sm66_indirected_gate_for_heap(true, true, true, true, true, true, None, Some(true)),
-            NATIVE_GATE_UNINIT
+            NATIVE_GATE_OFF
         );
         assert_eq!(
             eval_direct_sm66_indirected_gate_for_heap(true, true, true, true, true, true, Some(true), None),
-            NATIVE_GATE_UNINIT
+            NATIVE_GATE_OFF
         );
         // Mismatch (`LARP_INDIRECTION_TABLE=0` on capped heap) fails closed without waiting.
         assert_eq!(

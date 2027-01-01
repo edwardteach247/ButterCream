@@ -343,6 +343,24 @@ const fn classify_sm66_table_bind(
     }
 }
 
+/// Filters `made_mask` before emitting `RootType::Table` user-data dwords (`BNT-105`):
+/// when `direct_sm66_on` is active and the stage has no `SLOT_TABLES` (`t252`) root SRV
+/// (`!has_tables_param`), the compiled shader ignores `t252` and indexes `IndirectionTable`
+/// (or the uncapped view heap directly) by `user_data[slot] >> 5`. Passing `t252` ring
+/// `made_offsets` after `FallbackLegacy` would corrupt every table index for that stage.
+#[inline(always)]
+const fn made_mask_for_stage(
+    direct_sm66_on: bool,
+    has_tables_param: bool,
+    made_mask: u64,
+) -> u64 {
+    if direct_sm66_on && !has_tables_param {
+        0
+    } else {
+        made_mask
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn note_sm66_draw_cold(direct: bool) {
@@ -9542,6 +9560,8 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
+                let stage_made_mask =
+                    made_mask_for_stage(direct_sm66_on, stage.tables_param.is_some(), bctx.made_mask);
                 self.bind_stage_user_data(
                     list,
                     compute,
@@ -9549,7 +9569,7 @@ impl State {
                     param,
                     dwords as usize,
                     &t.host.user_data,
-                    bctx.made_mask,
+                    stage_made_mask,
                     &bctx.made_offsets,
                     memory.as_ref(),
                 );
@@ -12922,6 +12942,11 @@ impl State {
                             &mut heap_vals
                         };
                         let rc = &self.root_constants[0];
+                        let stage_made_mask = made_mask_for_stage(
+                            direct_sm66_on,
+                            stage.tables_param.is_some(),
+                            bctx.made_mask,
+                        );
                         // BNT-076: bind ExpandedCs's own RPO `user_data` layout (not CornerVs's
                         // `Pass A -> Pass B` order, which differs under default-ON `LARP_USER_DATA_DENSE`).
                         for u in &pipe.cs_user_data {
@@ -12936,10 +12961,10 @@ impl State {
                                 },
                                 RootType::Table => {
                                     let s = u.slot as usize;
-                                    if s < MADE_INLINE_SLOTS && (bctx.made_mask & (1u64 << s)) != 0 {
+                                    if s < MADE_INLINE_SLOTS && (stage_made_mask & (1u64 << s)) != 0 {
                                         // SAFETY: bit set after init of `made_offsets[s]`.
                                         unsafe { bctx.made_offsets[s].assume_init() }
-                                    } else if s < 64 && (bctx.made_mask & (1u64 << s)) != 0 {
+                                    } else if s < 64 && (stage_made_mask & (1u64 << s)) != 0 {
                                         find_made_offset(&self.scratch.made, u.slot).unwrap_or_else(|| {
                                             self.user_value(false, u.slot, RootType::Table, u.dword)
                                         })
@@ -23444,6 +23469,13 @@ mod w83_bind_cpu_tests {
             classify_sm66_table_bind(true, true, false, true, false, false, true),
             Sm66TableBindAction::FallbackLegacy
         );
+        // `BNT-105` Bug B: `direct_sm66` shaders without a `SLOT_TABLES` (`t252`) root SRV
+        // ignore `t252` and index by raw title descriptor-table offset, so `made_offsets`
+        // must be masked out after `FallbackLegacy`.
+        assert_eq!(made_mask_for_stage(false, false, 0b1011), 0b1011);
+        assert_eq!(made_mask_for_stage(false, true, 0b1011), 0b1011);
+        assert_eq!(made_mask_for_stage(true, true, 0b1011), 0b1011);
+        assert_eq!(made_mask_for_stage(true, false, 0b1011), 0);
     }
 
     #[test]
@@ -23472,36 +23504,18 @@ mod w83_bind_cpu_tests {
             Sm66TableBindAction::FallbackLegacy
         );
 
-        // (b) Capped 1M heap (`BNT-105` Option 1, `native_on = false`, `bypass_ready = false`,
-        // `indirected_on = true`, `shader_direct = true`, host & shader `IndirectionTable` both ON):
-        // allows `SkipDirect` WITHOUT requiring `direct_manifest_fast_path_active()` while
-        // keeping `tables_param`/`half_dwords`/`old_shadows`/`frameword` on `FallbackLegacy`.
+        // (b) Capped 1M heap (`BNT-105` fail-close): `direct_sm66_indirected_predicate`
+        // MUST stay `false` until a non-aliasing `Cache: CORE` design exists so
+        // `direct_tables` cannot saturate `phys_cap=770,622`.
         let capped_indirected_ok =
             crate::grc_flush::direct_sm66_indirected_predicate(true, true, true, true, true, true, true);
-        assert!(capped_indirected_ok);
+        assert!(!capped_indirected_ok);
         let capped_skip =
             direct_sm66_skip_allowed(false, false, capped_indirected_ok, true, false, false);
-        assert!(capped_skip);
-        assert!(!direct_sm66_skip_allowed(false, false, false, true, false, false));
+        assert!(!capped_skip);
         assert_eq!(
             classify_sm66_table_bind(capped_skip, true, false, true, false, false, false),
-            Sm66TableBindAction::SkipDirect
-        );
-        assert_eq!(
-            classify_sm66_table_bind(capped_skip, true, true, true, false, false, false),
-            Sm66TableBindAction::FallbackLegacy
-        );
-        assert_eq!(
-            classify_sm66_table_bind(capped_skip, true, false, true, true, false, false),
-            Sm66TableBindAction::FallbackLegacy
-        );
-        assert_eq!(
-            classify_sm66_table_bind(capped_skip, true, false, true, false, true, false),
-            Sm66TableBindAction::FallbackLegacy
-        );
-        assert_eq!(
-            classify_sm66_table_bind(capped_skip, true, false, true, false, false, true),
-            Sm66TableBindAction::FallbackLegacy
+            Sm66TableBindAction::Legacy
         );
 
         // (c) Capped 1M heap + `LARP_INDIRECTION_TABLE=0` mismatch (`indirection = true`,
