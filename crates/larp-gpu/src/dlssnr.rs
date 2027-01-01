@@ -465,7 +465,10 @@ float3 ratio_blend_linear(float3 base_lin, float3 nr_lin, float ref_white, float
     float hi_w = 1.0 / (1.0 + max(b_l - knee, 0.0) / knee);
     // Near-black weighting (`A-22`): suppress NR ratio amplification in deep blacks.
     float lo_w = saturate(b_l / (0.002 * knee));
-    float blend_s = s * hi_w * lo_w;
+    // Hue-preserving highlight guard (`B-23`): protect bright lamps/neon in sRGB 0.6..0.9.
+    float hi_srgb = sqrt(saturate(max(b_l, 0.0) / knee));
+    float keep_lights = smoothstep(0.6, 0.9, hi_srgb);
+    float blend_s = s * hi_w * lo_w * (1.0 - keep_lights);
     float target_l = lerp(b_l, n_l, blend_s);
     float ratio = (b_l > 1e-5) ? clamp(target_l / b_l, 0.0, 4.0) : 1.0;
     float3 scaled = b * ratio;
@@ -854,7 +857,11 @@ fn ratio_blend_linear(base: [f32; 3], nr: [f32; 3], ref_white: f32, strength: f3
     let hi_w = 1.0 / (1.0 + (b_l - knee).max(0.0) / knee);
     // Near-black weighting (`A-22`): matches HLSL `lo_w = saturate(b_l / (0.002 * knee))`.
     let lo_w = (b_l / (0.002 * knee)).clamp(0.0, 1.0);
-    let blend_s = s * hi_w * lo_w;
+    // Hue-preserving highlight guard (`B-23`): matches HLSL `smoothstep(0.6, 0.9, hi_srgb)`.
+    let hi_srgb = (b_l.max(0.0) / knee).clamp(0.0, 1.0).sqrt();
+    let t = ((hi_srgb - 0.6) / 0.3).clamp(0.0, 1.0);
+    let keep_lights = t * t * (3.0 - 2.0 * t);
+    let blend_s = s * hi_w * lo_w * (1.0 - keep_lights);
     let target_l = b_l + (n_l - b_l) * blend_s;
     let ratio = if b_l > 1e-5 { (target_l / b_l).clamp(0.0, 4.0) } else { 1.0 };
     [0, 1, 2].map(|i| {

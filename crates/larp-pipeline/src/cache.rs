@@ -454,11 +454,19 @@ fn spawn_writer(inner: &CacheInner) -> Option<SyncSender<WriteJob>> {
     let spawned = std::thread::Builder::new()
         .name("larp-pipeline-cache".into())
         .spawn(move || {
+            let mut warned_write_fail = false;
             for job in rx {
                 match job {
                     WriteJob::Entry { path, bytes, replace } => {
                         if let Err(e) = write_entry(&path, &bytes, replace) {
-                            tracing::warn!(error = %e, path = %path.display(), "cache: background write failed");
+                            if !warned_write_fail {
+                                warned_write_fail = true;
+                                tracing::warn!(
+                                    error = %e,
+                                    path = %path.display(),
+                                    "cache: background write failed; keeping translated entries in memory (further failures suppressed)"
+                                );
+                            }
                         }
                         let mut state = pending.lock().unwrap_or_else(|e| e.into_inner());
                         if state.entries.get(&path).is_some_and(|cur| Arc::ptr_eq(cur, &bytes)) {
