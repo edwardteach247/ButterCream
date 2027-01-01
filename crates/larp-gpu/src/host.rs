@@ -33907,7 +33907,13 @@ impl Host {
                         let d = l.deferred_ro();
                         if list_has_held_spans {
                             has_held_spans_any = true;
+                            if d.held_spans.is_empty() {
+                                ov_unsaid = true;
+                            }
                             for spans in &d.held_spans {
+                                if spans.va_spans.is_empty() {
+                                    ov_unsaid = true;
+                                }
                                 let ptr = std::sync::Arc::as_ptr(spans) as usize;
                                 if !seen_held_spans.contains(&ptr) {
                                     seen_held_spans.push(ptr);
@@ -34018,13 +34024,11 @@ impl Host {
                     }
                     presentq::TailFenceDomain::None => 0,
                 };
-                if exposure_write_va != 0 {
-                    // Strip the already-redirected exposure VA from `written_vas` without
-                    // passing it into `ov_desc.exposure_write_va` (draw.rs already called
-                    // `plan_exposure_write`; re-planning would wipe `staged_owned_offset` /
-                    // `staged_producer_fence` in `sync_after_split_plan`).
-                    ov_touch.clear_deferred_exposure_va(exposure_write_va);
-                }
+                // BNT-195: keep redirected `exposure_write_va` in `ov_touch.written_vas`
+                // while `TailQueue` overlap cannot track `TailQueue::done` inside
+                // `presentq::cross_queue_producer_ready`, preventing cross-frame
+                // bright/dark exposure oscillation on `TailGraphics`.
+                let _ = exposure_write_va;
                 let mut ov_desc = larp_rendergraph::overlap::SubmitListDesc {
                     is_compute: is_compute_queue || all_compute_lists,
                     is_rr_compute: is_compute_queue
@@ -34496,9 +34500,13 @@ impl Host {
                 COPY_TIER_STATS[if rt_unwaited { CT_RT_UNFENCED } else { CT_RT_FENCED }]
                     .fetch_add(1, Ordering::Relaxed);
             }
+            let tail_unwaited = ov_tail_submitted_val > 0;
             let record_shadow_read = |shadow: &crate::shadow::Shadow| {
                 if shadow.tracks_inflight() {
-                    if rt_unwaited {
+                    if rt_unwaited || tail_unwaited {
+                        // BNT-195: `TailQueue` work executes asynchronously behind
+                        // `GRAPHICS`'s `fence`; never stamp it with the premature
+                        // `(GRAPHICS, fence)` domain.
                         shadow.note_unfenced_submitted(this_submission);
                     } else {
                         shadow.note_read_fence(this_submission, queue, fence);
